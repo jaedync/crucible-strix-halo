@@ -587,6 +587,7 @@ struct Glm5NextDeviceWorkspace {
     uint64_t state_uid = 0;
     const void* dw_ptr = nullptr;
     const void* snap_ptr = nullptr;
+    const void* abl_ptr = nullptr;
     int T = 0;
     bool last_row_only = false;
     hipGraphExec_t exec = nullptr;
@@ -612,11 +613,11 @@ struct Glm5NextDeviceWorkspace {
   }
 
   hipGraphExec_t FindDecodeGraph(uint64_t uid, const void* dw_p, const void* snap_p, int T,
-                                 bool last_row_only) const noexcept {
+                                 bool last_row_only, const void* abl_p = nullptr) const noexcept {
     for (int i = 0; i < kMaxDecodeGraphs; ++i) {
       const auto& e = decode_graphs[i];
-      if (e.exec && e.state_uid == uid && e.dw_ptr == dw_p && e.snap_ptr == snap_p && e.T == T &&
-          e.last_row_only == last_row_only) {
+      if (e.exec && e.state_uid == uid && e.dw_ptr == dw_p && e.snap_ptr == snap_p && e.abl_ptr == abl_p &&
+          e.T == T && e.last_row_only == last_row_only) {
         return e.exec;
       }
     }
@@ -624,11 +625,11 @@ struct Glm5NextDeviceWorkspace {
   }
 
   void StoreDecodeGraph(uint64_t uid, const void* dw_p, const void* snap_p, int T, bool last_row_only,
-                        hipGraphExec_t exec) noexcept {
+                        hipGraphExec_t exec, const void* abl_p = nullptr) noexcept {
     const int idx = decode_graph_next;
     decode_graph_next = (decode_graph_next + 1) % kMaxDecodeGraphs;
     if (decode_graphs[idx].exec) (void)hipGraphExecDestroy(decode_graphs[idx].exec);
-    decode_graphs[idx] = DecodeGraphEntry{uid, dw_p, snap_p, T, last_row_only, exec};
+    decode_graphs[idx] = DecodeGraphEntry{uid, dw_p, snap_p, abl_p, T, last_row_only, exec};
   }
 
   Glm5NextDeviceWorkspace() = default;

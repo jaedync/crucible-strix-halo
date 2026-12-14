@@ -8,6 +8,7 @@
 //   - Standalone glm5_next_vision encoder (split EXL3 q/k/v_proj or dense qkv fallback)
 #pragma once
 
+#include "../../layers/ablation_inplace_device.h"
 #include "../../layers/numerics.h"
 #include "cpu_ref.h"
 #include "draft_chain.h"
@@ -2368,7 +2369,8 @@ inline void Glm5NextForwardTokensCoreGpu(const Glm5NextDeviceWeights& dw, const 
                                          const std::vector<int>* image_slot_map, Glm5NextDeviceState& st,
                                          Glm5NextDeviceWorkspace& ws, bool last_row_only, bool warm_mtp,
                                          hipStream_t stream, const Glm5NextKdaRollbackBuffer* verify_snap,
-                                         std::vector<float>* out_logits, std::vector<int>* out_argmax) {
+                                         std::vector<float>* out_logits, std::vector<int>* out_argmax,
+                                         crucible::FamilyAblationPass abl = {}) {
   const auto& g = dw.cfg.geom;
   const int T = static_cast<int>(tokens.size());
   if (T <= 0 || T > ws.max_r) throw std::invalid_argument("glm5_next gpu: token batch exceeds workspace max_r");
@@ -2404,7 +2406,7 @@ inline void Glm5NextForwardTokensCoreGpu(const Glm5NextDeviceWeights& dw, const 
 #ifdef GLM5NEXT_HIP_PROFILE
   const bool can_use_graph = false;
 #else
-  const bool can_use_graph = (use_dev_pos && all_moe_exl3);
+  const bool can_use_graph = (use_dev_pos && all_moe_exl3 && (!abl.Active() || abl.stock_mask == 0));
 #endif
   hipStream_t exec_stream = can_use_graph ? (stream ? stream : ws.EnsureGraphStream()) : stream;
 
@@ -2484,6 +2486,8 @@ inline void Glm5NextForwardTokensCoreGpu(const Glm5NextDeviceWeights& dw, const 
                                      &prof);
       }
 
+      abl.ApplyAttn(l, T, ws.sub_out, s);
+
       prof.Start();
       if (use_fp16_streams) {
         detail::LaunchMhcPostResUpdateFastF16Streams(cur_streams_h, ws.sub_out, ws.h_res, ws.h_post, T, H,
@@ -2523,9 +2527,12 @@ inline void Glm5NextForwardTokensCoreGpu(const Glm5NextDeviceWeights& dw, const 
         LaunchGlm5NextLinear(lw.dense_mlp.down, ws.mlp_mid, T, H, ws.sub_out, ws.exl3, s);
         prof.Stop(prof.dense_ms);
       } else {
-        const auto streams = use_fp16_streams ? detail::MoePostF16{cur_streams_h, nxt_streams_h} : detail::MoePostF16{};
+        const auto streams =
+            (use_fp16_streams && !abl.HasMlp(l)) ? detail::MoePostF16{cur_streams_h, nxt_streams_h} : detail::MoePostF16{};
         wrote_streams = detail::RunMoeSublayerGpu(g, lw.moe, ws.sub_norm, T, ws.sub_out, ws, s, false, &prof, streams);
       }
+
+      if (!wrote_streams) abl.ApplyMlp(l, T, ws.sub_out, s);
 
       prof.Start();
       if (use_fp16_streams) {
@@ -2588,7 +2595,8 @@ inline void Glm5NextForwardTokensCoreGpu(const Glm5NextDeviceWeights& dw, const 
 
   if (can_use_graph) {
     const int gkey_t = T | (need_all_norm ? 0x100 : 0);
-    hipGraphExec_t exec = ws.FindDecodeGraph(st.state_uid, &dw, verify_snap, gkey_t, last_row_only);
+    const void* abl_key = abl.Active() ? static_cast<const void*>(abl.abl) : nullptr;
+    hipGraphExec_t exec = ws.FindDecodeGraph(st.state_uid, &dw, verify_snap, gkey_t, last_row_only, abl_key);
     if (!exec) {
       HIP_OK(hipStreamBeginCapture(exec_stream, hipStreamCaptureModeThreadLocal));
       hipGraph_t graph = nullptr;
@@ -2603,7 +2611,7 @@ inline void Glm5NextForwardTokensCoreGpu(const Glm5NextDeviceWeights& dw, const 
       const hipError_t inst_err = hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0);
       (void)hipGraphDestroy(graph);
       HIP_OK(inst_err);
-      ws.StoreDecodeGraph(st.state_uid, &dw, verify_snap, gkey_t, last_row_only, exec);
+      ws.StoreDecodeGraph(st.state_uid, &dw, verify_snap, gkey_t, last_row_only, exec, abl_key);
     }
     HIP_OK(hipGraphLaunch(exec, exec_stream));
   } else {
@@ -2653,10 +2661,11 @@ inline std::vector<float> Glm5NextForwardTokensGpu(const Glm5NextDeviceWeights& 
                                                    const std::vector<int>* image_slot_map, Glm5NextDeviceState& st,
                                                    Glm5NextDeviceWorkspace& ws, bool last_row_only = true,
                                                    bool warm_mtp = true, hipStream_t stream = nullptr,
-                                                   const Glm5NextKdaRollbackBuffer* verify_snap = nullptr) {
+                                                   const Glm5NextKdaRollbackBuffer* verify_snap = nullptr,
+                                                   crucible::FamilyAblationPass abl = {}) {
   std::vector<float> host_logits;
   Glm5NextForwardTokensCoreGpu(dw, tokens, image_embeds, image_slot_map, st, ws, last_row_only, warm_mtp, stream,
-                               verify_snap, &host_logits, nullptr);
+                               verify_snap, &host_logits, nullptr, abl);
   return host_logits;
 }
 
@@ -2665,10 +2674,11 @@ inline std::vector<int> Glm5NextForwardTokensArgmaxGpu(const Glm5NextDeviceWeigh
                                                        const std::vector<int>* image_slot_map, Glm5NextDeviceState& st,
                                                        Glm5NextDeviceWorkspace& ws, bool last_row_only = true,
                                                        bool warm_mtp = true, hipStream_t stream = nullptr,
-                                                       const Glm5NextKdaRollbackBuffer* verify_snap = nullptr) {
+                                                       const Glm5NextKdaRollbackBuffer* verify_snap = nullptr,
+                                                       crucible::FamilyAblationPass abl = {}) {
   std::vector<int> host_argmax;
   Glm5NextForwardTokensCoreGpu(dw, tokens, image_embeds, image_slot_map, st, ws, last_row_only, warm_mtp, stream,
-                               verify_snap, nullptr, &host_argmax);
+                               verify_snap, nullptr, &host_argmax, abl);
   return host_argmax;
 }
 
@@ -2678,14 +2688,15 @@ inline void Glm5NextForwardBatchedDecodeCoreGpu(const Glm5NextDeviceWeights& dw,
                                                 const std::vector<Glm5NextDeviceState*>& states,
                                                 const std::vector<int>& tokens, Glm5NextDeviceWorkspace& ws,
                                                 bool warm_mtp, hipStream_t stream, std::vector<float>* out_logits,
-                                                std::vector<int>* out_argmax) {
+                                                std::vector<int>* out_argmax,
+                                                crucible::FamilyAblationPass abl = {}) {
   const int B = static_cast<int>(tokens.size());
   if (B <= 0 || B != static_cast<int>(states.size())) {
     throw std::invalid_argument("glm5_next batched decode: mismatched states and tokens");
   }
   if (B == 1) {
     Glm5NextForwardTokensCoreGpu(dw, tokens, nullptr, nullptr, *states[0], ws, /*last_row_only=*/true, warm_mtp, stream,
-                                 nullptr, out_logits, out_argmax);
+                                 nullptr, out_logits, out_argmax, abl);
     return;
   }
   if (B > ws.max_r || B > ws.max_logit_rows || B > ws.streams_f32_rows) {
@@ -2924,6 +2935,8 @@ inline void Glm5NextForwardBatchedDecodeCoreGpu(const Glm5NextDeviceWeights& dw,
       LaunchGlm5NextLinear(mla.o_proj, ws.mla_attn_out, B, H, ws.sub_out, ws.exl3, stream, exact_decode);
     }
 
+    abl.ApplyAttn(l, B, ws.sub_out, stream);
+
     if (g.mhc) {
       detail::LaunchMhcPostResUpdateFast(cur_streams, ws.sub_out, ws.h_res, ws.h_post, B, M, H, nxt_streams, stream);
       std::swap(cur_streams, nxt_streams);
@@ -2952,6 +2965,8 @@ inline void Glm5NextForwardBatchedDecodeCoreGpu(const Glm5NextDeviceWeights& dw,
     } else {
       detail::RunMoeSublayerGpu(g, lw.moe, ws.sub_norm, B, ws.sub_out, ws, stream, exact_decode);
     }
+
+    abl.ApplyMlp(l, B, ws.sub_out, stream);
 
     if (g.mhc) {
       detail::LaunchMhcPostResUpdateFast(cur_streams, ws.sub_out, ws.h_res, ws.h_post, B, M, H, nxt_streams, stream);
@@ -3019,9 +3034,10 @@ inline void Glm5NextForwardBatchedDecodeCoreGpu(const Glm5NextDeviceWeights& dw,
 inline std::vector<float> Glm5NextForwardBatchedDecodeGpu(const Glm5NextDeviceWeights& dw,
                                                           const std::vector<Glm5NextDeviceState*>& states,
                                                           const std::vector<int>& tokens, Glm5NextDeviceWorkspace& ws,
-                                                          bool warm_mtp = true, hipStream_t stream = nullptr) {
+                                                          bool warm_mtp = true, hipStream_t stream = nullptr,
+                                                          crucible::FamilyAblationPass abl = {}) {
   std::vector<float> host_logits;
-  Glm5NextForwardBatchedDecodeCoreGpu(dw, states, tokens, ws, warm_mtp, stream, &host_logits, nullptr);
+  Glm5NextForwardBatchedDecodeCoreGpu(dw, states, tokens, ws, warm_mtp, stream, &host_logits, nullptr, abl);
   return host_logits;
 }
 
@@ -3029,9 +3045,10 @@ inline std::vector<int> Glm5NextForwardBatchedDecodeArgmaxGpu(const Glm5NextDevi
                                                               const std::vector<Glm5NextDeviceState*>& states,
                                                               const std::vector<int>& tokens,
                                                               Glm5NextDeviceWorkspace& ws, bool warm_mtp = true,
-                                                              hipStream_t stream = nullptr) {
+                                                              hipStream_t stream = nullptr,
+                                                              crucible::FamilyAblationPass abl = {}) {
   std::vector<int> host_argmax;
-  Glm5NextForwardBatchedDecodeCoreGpu(dw, states, tokens, ws, warm_mtp, stream, nullptr, &host_argmax);
+  Glm5NextForwardBatchedDecodeCoreGpu(dw, states, tokens, ws, warm_mtp, stream, nullptr, &host_argmax, abl);
   return host_argmax;
 }
 
@@ -3043,7 +3060,8 @@ inline void Glm5NextForwardBatchedVerifyCoreGpu(
     const Glm5NextDeviceWeights& dw, const std::vector<Glm5NextDeviceState*>& states,
     const std::vector<std::vector<int>>& tokens_per_slot,
     const std::vector<const Glm5NextKdaRollbackBuffer*>& verify_snaps, Glm5NextDeviceWorkspace& ws,
-    hipStream_t stream, std::vector<float>* out_logits, std::vector<int>* out_argmax) {
+    hipStream_t stream, std::vector<float>* out_logits, std::vector<int>* out_argmax,
+    crucible::FamilyAblationPass abl = {}) {
   const int B = static_cast<int>(states.size());
   if (B <= 0 || B != static_cast<int>(tokens_per_slot.size()) ||
       (!verify_snaps.empty() && static_cast<int>(verify_snaps.size()) != B)) {
@@ -3498,6 +3516,8 @@ inline void Glm5NextForwardBatchedVerifyCoreGpu(
       prof.Stop(prof.mla_o_ms);
     }
 
+    abl.ApplyAttn(l, T_tot, ws.sub_out, stream);
+
     prof.Start();
     if (g.mhc) {
       detail::LaunchMhcPostResUpdateFast(cur_streams, ws.sub_out, ws.h_res, ws.h_post, T_tot, M, H, nxt_streams, stream);
@@ -3531,6 +3551,8 @@ inline void Glm5NextForwardBatchedVerifyCoreGpu(
     } else {
       detail::RunMoeSublayerGpu(g, lw.moe, ws.sub_norm, T_tot, ws.sub_out, ws, stream, exact_decode, &prof);
     }
+
+    abl.ApplyMlp(l, T_tot, ws.sub_out, stream);
 
     prof.Start();
     if (g.mhc) {
@@ -3591,9 +3613,9 @@ inline std::vector<float> Glm5NextForwardBatchedVerifyGpu(
     const Glm5NextDeviceWeights& dw, const std::vector<Glm5NextDeviceState*>& states,
     const std::vector<std::vector<int>>& tokens_per_slot,
     const std::vector<const Glm5NextKdaRollbackBuffer*>& verify_snaps, Glm5NextDeviceWorkspace& ws,
-    hipStream_t stream = nullptr) {
+    hipStream_t stream = nullptr, crucible::FamilyAblationPass abl = {}) {
   std::vector<float> host_logits;
-  Glm5NextForwardBatchedVerifyCoreGpu(dw, states, tokens_per_slot, verify_snaps, ws, stream, &host_logits, nullptr);
+  Glm5NextForwardBatchedVerifyCoreGpu(dw, states, tokens_per_slot, verify_snaps, ws, stream, &host_logits, nullptr, abl);
   return host_logits;
 }
 
@@ -3601,9 +3623,9 @@ inline std::vector<int> Glm5NextForwardBatchedVerifyArgmaxGpu(
     const Glm5NextDeviceWeights& dw, const std::vector<Glm5NextDeviceState*>& states,
     const std::vector<std::vector<int>>& tokens_per_slot,
     const std::vector<const Glm5NextKdaRollbackBuffer*>& verify_snaps, Glm5NextDeviceWorkspace& ws,
-    hipStream_t stream = nullptr) {
+    hipStream_t stream = nullptr, crucible::FamilyAblationPass abl = {}) {
   std::vector<int> host_argmax;
-  Glm5NextForwardBatchedVerifyCoreGpu(dw, states, tokens_per_slot, verify_snaps, ws, stream, nullptr, &host_argmax);
+  Glm5NextForwardBatchedVerifyCoreGpu(dw, states, tokens_per_slot, verify_snaps, ws, stream, nullptr, &host_argmax, abl);
   return host_argmax;
 }
 

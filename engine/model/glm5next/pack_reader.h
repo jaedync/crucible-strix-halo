@@ -324,7 +324,18 @@ inline void ValidateMlaDsaAttn(st::Checkpoint& ck, const std::string& lp, const 
 
   // DSA pooled Lightning Indexer (verified against real sc_2.60bpw headers: ape is F32 [4, 128],
   // gate is F16 [128, 4096] = [index_head_dim, hidden_size]).
-  ValidateLinear(ck, ap + "indexer.wq_b", g.q_lora_rank, g.IndexerQWidth(), exl3, false, false, out);
+  // Community EXL3 packs (e.g. tekosML/GLM-5.3-Flash-EXL3-91GB) store indexer.wq_b.weight as
+  // unquantized F16/BF16/F32 instead of an EXL3 trellis; fall back when .weight is present without EXL3 tensors.
+  const std::string wq_b = ap + "indexer.wq_b";
+  const bool wq_b_has_trellis = ck.Has(wq_b + ".trellis");
+  const bool wq_b_has_weight = ck.Has(wq_b + ".weight");
+  const bool wq_b_exl3 = exl3 && (wq_b_has_trellis || !wq_b_has_weight);
+  if ((wq_b_exl3 && wq_b_has_weight) ||
+      (!wq_b_exl3 && (wq_b_has_trellis || ck.Has(wq_b + ".suh") || ck.Has(wq_b + ".svh") ||
+                      ck.Has(wq_b + ".mul1") || ck.Has(wq_b + ".mcg") || ck.Has(wq_b + ".out_scales")))) {
+    throw std::runtime_error("glm5_next pack: mixed dense/EXL3 tensors on " + wq_b);
+  }
+  ValidateLinear(ck, wq_b, g.q_lora_rank, g.IndexerQWidth(), wq_b_exl3, false, false, out);
   RequireFloatShape(ck, ap + "indexer.wk.weight", {g.index_head_dim, g.hidden_size}, out);
   RequireFloatShape(ck, ap + "indexer.k_norm.weight", {g.index_head_dim}, out);
   RequireFloatShape(ck, ap + "indexer.k_norm.bias", {g.index_head_dim}, out);

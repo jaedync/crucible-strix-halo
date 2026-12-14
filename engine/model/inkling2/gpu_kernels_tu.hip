@@ -8,6 +8,7 @@
 #define MODULAR_SKIP_SHARED_GLOBALS 1
 #endif
 
+#define MODULAR_ABLATION_INPLACE_DEFINE 1
 #include "gpu_forward.h"
 #include "gpu_forward_graph.h"
 #include "gpu_mtp_kernels.h"
@@ -22,8 +23,9 @@ std::vector<float> RunInkling2ForwardTu(
     Inkling2DeviceState& st, Inkling2DeviceWorkspace& ws,
     bool bf16_act_rounding, hipStream_t stream,
     ForwardLogitsMode logits_mode, Inkling2MtpDeviceWorkspace* taps, Inkling2VerifyStaging* verify,
-    DFlashTapBuffer capture) {
-  return ForwardTokensGpu(dw, tokens, st, ws, bf16_act_rounding, nullptr, stream, logits_mode, 0, taps, verify, capture);
+    DFlashTapBuffer capture, crucible::FamilyAblationPass abl) {
+  return ForwardTokensGpu(dw, tokens, st, ws, bf16_act_rounding, nullptr, stream, logits_mode, 0, taps, verify, capture,
+                          abl);
 }
 
 std::shared_ptr<Inkling2ForwardGraphs> CreateInkling2Graphs(const Inkling2DeviceWeights& dw) {
@@ -34,31 +36,35 @@ std::shared_ptr<Inkling2ForwardGraphs> CreateInkling2Graphs(const Inkling2Device
 std::vector<float> RunInkling2ForwardGraphTu(
     Inkling2ForwardGraphs& graphs, const Inkling2DeviceWeights& dw, const std::vector<int>& tokens,
     Inkling2DeviceState& st, Inkling2DeviceWorkspace& ws, bool bf16_act_rounding, hipStream_t stream,
-    ForwardLogitsMode logits_mode, Inkling2MtpDeviceWorkspace* taps, Inkling2VerifyStaging* verify, DFlashTapBuffer capture) {
-  return graphs.Forward(dw, tokens, st, ws, bf16_act_rounding, stream, logits_mode, taps, verify, capture);
+    ForwardLogitsMode logits_mode, Inkling2MtpDeviceWorkspace* taps, Inkling2VerifyStaging* verify,
+    DFlashTapBuffer capture, crucible::FamilyAblationPass abl) {
+  return graphs.Forward(dw, tokens, st, ws, bf16_act_rounding, stream, logits_mode, taps, verify, capture, abl);
 }
 
 std::vector<float> RunInkling2SlotBatchTu(
     Inkling2ForwardGraphs& graphs,
     const Inkling2DeviceWeights& dw, const std::vector<int>& tokens,
     const std::vector<Inkling2DeviceState*>& slots, Inkling2DeviceWorkspace& ws,
-    bool bf16_act_rounding, hipStream_t stream, DFlashTapBuffer capture) {
-  return graphs.ForwardSlots(dw, tokens, slots, ws, bf16_act_rounding, stream, ForwardLogitsMode::kAllRows, capture);
+    bool bf16_act_rounding, hipStream_t stream, DFlashTapBuffer capture, crucible::FamilyAblationPass abl) {
+  return graphs.ForwardSlots(dw, tokens, slots, ws, bf16_act_rounding, stream, ForwardLogitsMode::kAllRows, capture,
+                             abl);
 }
 
 void RunInkling2ForwardOnDeviceTu(
     Inkling2ForwardGraphs& graphs, const Inkling2DeviceWeights& dw, const std::vector<int>& tokens,
     Inkling2DeviceState& st, Inkling2DeviceWorkspace& ws, bool bf16_act_rounding, hipStream_t stream,
-    ForwardLogitsMode logits_mode, Inkling2MtpDeviceWorkspace* taps, Inkling2VerifyStaging* verify, DFlashTapBuffer capture) {
-  graphs.ForwardOnDevice(dw, tokens, st, ws, bf16_act_rounding, stream, logits_mode, taps, verify, capture);
+    ForwardLogitsMode logits_mode, Inkling2MtpDeviceWorkspace* taps, Inkling2VerifyStaging* verify,
+    DFlashTapBuffer capture, crucible::FamilyAblationPass abl) {
+  graphs.ForwardOnDevice(dw, tokens, st, ws, bf16_act_rounding, stream, logits_mode, taps, verify, capture, abl);
 }
 
 void RunInkling2SlotBatchOnDeviceTu(
     Inkling2ForwardGraphs& graphs,
     const Inkling2DeviceWeights& dw, const std::vector<int>& tokens,
     const std::vector<Inkling2DeviceState*>& slots, Inkling2DeviceWorkspace& ws,
-    bool bf16_act_rounding, hipStream_t stream, DFlashTapBuffer capture) {
-  graphs.ForwardSlotsOnDevice(dw, tokens, slots, ws, bf16_act_rounding, stream, ForwardLogitsMode::kAllRows, capture);
+    bool bf16_act_rounding, hipStream_t stream, DFlashTapBuffer capture, crucible::FamilyAblationPass abl) {
+  graphs.ForwardSlotsOnDevice(dw, tokens, slots, ws, bf16_act_rounding, stream, ForwardLogitsMode::kAllRows, capture,
+                              abl);
 }
 
 void RunInkling2VerifySlotBatchOnDeviceTu(
@@ -66,8 +72,8 @@ void RunInkling2VerifySlotBatchOnDeviceTu(
     const std::vector<Inkling2DeviceState*>& slots,
     const std::vector<Inkling2VerifyStaging*>& stagings, int kv_rows,
     Inkling2DeviceWorkspace& ws, bool bf16_act_rounding, hipStream_t stream,
-    DFlashTapBuffer capture) {
-  ForwardVerifySlotBatchOnDevice(dw, tokens, slots, stagings, kv_rows, ws, bf16_act_rounding, stream, capture);
+    DFlashTapBuffer capture, crucible::FamilyAblationPass abl) {
+  ForwardVerifySlotBatchOnDevice(dw, tokens, slots, stagings, kv_rows, ws, bf16_act_rounding, stream, capture, abl);
 }
 
 std::vector<int> SampleInkling2LogitsGpuTu(

@@ -266,6 +266,13 @@ pub fn prepare_serve_with(
     if !(0..=crate::api::MAX_MTP_WINDOW).contains(&window) {
         return Err(format!("--mtp-window must be in [0,{}]", crate::api::MAX_MTP_WINDOW));
     }
+    let explicit_margin = parsed.int("prompt_cache_ram_margin_gib");
+    if explicit_margin.is_some_and(|g| !(0..=crate::sched::slot_lru::MAX_PROMPT_CACHE_RAM_MARGIN_GIB).contains(&g)) {
+        return Err(format!(
+            "--prompt-cache-ram-margin-gib must be in [0,{}]",
+            crate::sched::slot_lru::MAX_PROMPT_CACHE_RAM_MARGIN_GIB
+        ));
+    }
     if explicit_window.is_none() && (qwen4 || is_glm5next || formats::is_flashnext(&ckpt)) {
         out.splice(1..1, ["--mtp-window".into(), window.to_string()]);
     }
@@ -419,6 +426,66 @@ pub fn prepare_serve_with(
                     }
                 }
             }
+            let mut chosen_cache_mib = rec.conversation_cache_mib;
+            let mut chosen_reserve_mib = rec.host_reserve_mib;
+            let mut ple_margin_note: Option<String> = None;
+            if ple_host_active && fp.ple_bytes > 0 && !flags.has_dflash {
+                let eff_streams = flags.explicit_streams.unwrap_or(rec.streams);
+                let eff_ctx = flags.explicit_ctx.unwrap_or(if inject_ctx { rec.ctx } else { CTX_DEFAULT });
+                let eff_short_streams = flags.explicit_short_streams.unwrap_or(rec.short_streams);
+                let eff_short_ctx = flags.explicit_short_ctx.unwrap_or(rec.short_ctx);
+                let full_streams = (eff_streams - eff_short_streams).max(0) as u64;
+                let full_slot_bytes =
+                    fp.slot_256k_bytes.saturating_mul(eff_ctx.max(1) as u64) / (CTX_DEFAULT as u64);
+                let short_slot_bytes = if eff_short_streams > 0 {
+                    fp.slot_256k_bytes.saturating_mul(eff_short_ctx.max(1) as u64) / (CTX_DEFAULT as u64)
+                } else {
+                    0
+                };
+                let slots_bytes = full_streams
+                    .saturating_mul(full_slot_bytes)
+                    .saturating_add((eff_short_streams.max(0) as u64).saturating_mul(short_slot_bytes));
+                let available_for_cache_and_reserve_mib = uma_fit::effective_budget_bytes(host)
+                    .map(|budget| budget.saturating_sub(fp.weights_bytes).saturating_sub(slots_bytes) / (1u64 << 20));
+                let margin_gib =
+                    explicit_margin.unwrap_or(crate::sched::slot_lru::DEFAULT_PROMPT_CACHE_RAM_MARGIN_GIB);
+                let req_cache = flags.explicit_cache_mib.unwrap_or(rec.conversation_cache_mib);
+                let req_reserve = flags.explicit_host_reserve_mib.unwrap_or(rec.host_reserve_mib);
+                let dec = crate::sched::slot_lru::guard_prompt_cache_ram_margin(
+                    crate::sched::slot_lru::PromptCacheRamMarginRequest {
+                        available_for_cache_and_reserve_mib,
+                        requested_cache_mib: req_cache,
+                        host_reserve_mib: req_reserve,
+                        explicit_host_reserve: flags.has_host_reserve,
+                        ple_host_streaming: true,
+                        prompt_cache_ram_margin_gib: margin_gib,
+                        explicit_margin: explicit_margin.is_some(),
+                    },
+                );
+                if !flags.has_cache_mib {
+                    chosen_cache_mib = dec.effective_cache_mib;
+                }
+                if !flags.has_host_reserve {
+                    chosen_reserve_mib = dec.effective_host_reserve_mib;
+                }
+                if dec.clamped_cache || dec.raised_reserve {
+                    let eff_cache = if flags.has_cache_mib { req_cache } else { chosen_cache_mib };
+                    let eff_reserve = if flags.has_host_reserve && explicit_margin.is_none() {
+                        req_reserve
+                    } else {
+                        dec.effective_host_reserve_mib
+                    };
+                    if eff_cache > 0 {
+                        ple_margin_note = Some(format!(
+                            "crucible: PLE page-cache RAM margin ({margin_gib} GiB): --conversation-cache-mib {eff_cache} --host-reserve-mib {eff_reserve}"
+                        ));
+                    } else {
+                        ple_margin_note = Some(format!(
+                            "crucible: PLE page-cache RAM margin ({margin_gib} GiB): --conversation-cache-mib 0"
+                        ));
+                    }
+                }
+            }
             let mut injected: Vec<String> = Vec::new();
             let mut applied = Vec::new();
             if !flags.has_streams {
@@ -447,13 +514,27 @@ pub fn prepare_serve_with(
             }
             if !flags.has_cache_mib && !flags.has_dflash {
                 injected.push("--conversation-cache-mib".into());
-                injected.push(rec.conversation_cache_mib.to_string());
-                applied.push(format!("--conversation-cache-mib {}", rec.conversation_cache_mib));
-                if !flags.has_host_reserve && rec.conversation_cache_mib > 0 {
+                injected.push(chosen_cache_mib.to_string());
+                applied.push(format!("--conversation-cache-mib {chosen_cache_mib}"));
+                if !flags.has_host_reserve && chosen_cache_mib > 0 {
                     injected.push("--host-reserve-mib".into());
-                    injected.push(rec.host_reserve_mib.to_string());
-                    applied.push(format!("--host-reserve-mib {}", rec.host_reserve_mib));
+                    injected.push(chosen_reserve_mib.to_string());
+                    applied.push(format!("--host-reserve-mib {chosen_reserve_mib}"));
                 }
+            } else if flags.has_cache_mib
+                && !flags.has_host_reserve
+                && !flags.has_dflash
+                && flags.explicit_cache_mib.is_some_and(|c| c > 0)
+                && ple_host_active
+                && fp.ple_bytes > 0
+                && chosen_reserve_mib > 8192
+            {
+                injected.push("--host-reserve-mib".into());
+                injected.push(chosen_reserve_mib.to_string());
+                applied.push(format!("--host-reserve-mib {chosen_reserve_mib}"));
+            }
+            if let Some(note) = ple_margin_note {
+                notes.push(note);
             }
             if !injected.is_empty() {
                 let insert_pos = usize::from(!out.is_empty());
@@ -906,6 +987,77 @@ mod tests {
             "expected skip note for unrecognized MTP pack, got {:?}",
             prep_unk.notes
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ple_page_cache_ram_margin_applies_default_14_gib_and_respects_flags() {
+        let dir = std::env::temp_dir().join(format!("crucible-zc-ple-margin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("config.json"), r#"{"model_type":"qwen4_moe","hidden_size":2048}"#).unwrap();
+        std::fs::write(dir.join("ngram_embedding.safetensors"), vec![0u8; 64]).unwrap();
+        // 74 GiB weights on 96 GiB UMA => tight RAM where 14 GiB PLE margin must clamp cache and raise reserve.
+        std::fs::write(
+            dir.join("model.safetensors.index.json"),
+            r#"{"metadata":{"total_size":79456894976}}"#,
+        )
+        .unwrap();
+
+        let host_96 = HostMemory {
+            mem_total_kb: Some(94 * 1024 * 1024),
+            mem_available_kb: Some(90 * 1024 * 1024),
+            kfd_gfx: vec!["gfx1151".into()],
+            class: MemoryClass::Mid96G,
+        };
+        let argv_def: Vec<String> =
+            ["crucible", "--no-auto-mtp", dir.to_str().unwrap()].iter().map(|s| s.to_string()).collect();
+        let prep_def =
+            prepare_serve_with(&argv_def, None, &host_96, &HfOptions::default(), &MtpFetchOptions::default()).unwrap();
+        assert!(prep_def.set_ple_host);
+        let cache_pos = prep_def.argv.iter().position(|a| a == "--conversation-cache-mib").unwrap();
+        let cache_val: i64 = prep_def.argv[cache_pos + 1].parse().unwrap();
+        assert!(cache_val < 4096, "expected PLE 14 GiB margin to clamp cache below 4096 MiB, got {cache_val}");
+        if cache_val > 0 {
+            let res_pos = prep_def.argv.iter().position(|a| a == "--host-reserve-mib").unwrap();
+            let res_val: i64 = prep_def.argv[res_pos + 1].parse().unwrap();
+            assert_eq!(res_val, 14 * 1024);
+        }
+
+        // Opt-out with --prompt-cache-ram-margin-gib 0 keeps standard auto-fit cache/reserve.
+        let argv_zero: Vec<String> = [
+            "crucible",
+            "--no-auto-mtp",
+            "--prompt-cache-ram-margin-gib",
+            "0",
+            dir.to_str().unwrap(),
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let prep_zero =
+            prepare_serve_with(&argv_zero, None, &host_96, &HfOptions::default(), &MtpFetchOptions::default()).unwrap();
+        assert!(
+            !prep_zero.notes.iter().any(|n| n.contains("PLE page-cache RAM margin")),
+            "margin 0 must disable PLE margin guard: {:?}",
+            prep_zero.notes
+        );
+
+        // Out-of-range margin fails cleanly.
+        let argv_bad: Vec<String> = [
+            "crucible",
+            "--no-auto-mtp",
+            "--prompt-cache-ram-margin-gib",
+            "200",
+            dir.to_str().unwrap(),
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert!(
+            prepare_serve_with(&argv_bad, None, &host_96, &HfOptions::default(), &MtpFetchOptions::default()).is_err()
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

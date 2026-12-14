@@ -1,8 +1,10 @@
 old_path	new_path	module	reason	decide
 bench/safetensors.h	engine/exl3/safetensors.h	exl3	Checkpoint container reader (mmap, JSON header, tensor bounds). Six engine headers include it from bench/.	Decision (Oct 10): move it.
 engine/ablation.h	engine/layers/ablation.h	layers	Host half of the opt-in HC write-back edit (CRUCIBLE_ABLATE).	
+engine/layers/ablation_core.h	engine/layers/ablation_core.h	layers	Family-agnostic pure-host Rank-1/Rank-2 ablation parser, SHA-256, packing, and FP32/FP64 references.	New file (ablate-v04424); tests/ablation_test.cpp.
 engine/ablation_device.h	engine/layers/ablation_device.h	layers	Device half of the HC write-back edit.	
 engine/layers/ablation_ext_device.h	engine/layers/ablation_ext_device.h	layers	Device half of the extended Qwen4 ablation write (abl_attn_in, abl_routed, abl_shexp).	New file (qwen4-ablate); tests/qwen4_ablation_kernel_test.hip.
+engine/layers/ablation_inplace_device.h	engine/layers/ablation_inplace_device.h	layers	Standalone gfx1151 in-place Rank-1/Rank-2 ablation kernels for GLM-5.3-Flash and Inkling-2-Mini.	New file (ablate-v04424); tests/ablation_inplace_kernel_test.hip.
 engine/model/flashnext/active_config.h	engine/model/flashnext/active_config.h	model/flashnext	One stderr line at engine start: set CRUCIBLE_* switches and the MTP sidecar by size and sha prefix.	
 engine/balanced_items.h	engine/exl3/balanced_items.h	exl3	Dense EXL3 work lists per column block.	
 engine/batch_admission.h	engine/runtime/batch_admission.h	runtime	Memory admission for batched streams.	

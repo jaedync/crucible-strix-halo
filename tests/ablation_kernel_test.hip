@@ -60,12 +60,77 @@ void Check(int R, int ldh, uint32_t stock = 0) {
   for (float* p : {dy, dab, dpost, dH}) HIP_OK(hipFree(p));
 }
 
+void CheckRank2(int R, int ldh, uint32_t stock = 0, bool zero_b = false) {
+  auto unit = [](unsigned seed) {
+    std::vector<float> v = Values(kHidden, 1.f, seed);
+    double n = 0;
+    for (float x : v) n += double(x) * x;
+    for (float& x : v) x = float(x / std::sqrt(n));
+    return v;
+  };
+  const std::vector<float> a0 = unit(101), a1 = unit(102);
+  const std::vector<float> b0 = zero_b ? std::vector<float>(kHidden, 0.f) : Values(kHidden, 2.5f, 103);
+  const std::vector<float> b1 = zero_b ? std::vector<float>(kHidden, 0.f) : Values(kHidden, 1.8f, 104);
+  std::vector<float> a_cat(a0);
+  a_cat.insert(a_cat.end(), a1.begin(), a1.end());
+  std::vector<float> b_cat(b0);
+  b_cat.insert(b_cat.end(), b1.begin(), b1.end());
+  const std::vector<float> ab = PackAblationPair(a_cat, b_cat, 2, kHidden, kHidden);
+
+  const std::vector<float> y = Values((size_t)R * kHidden, 4.f, 200 + R);
+  const std::vector<float> post = Values((size_t)R * kStreams, 3.f, 300 + R);
+  std::vector<float> H = Values((size_t)R * ldh, 50.f, 400 + R);
+  std::vector<float> want(H), stock_want(H);
+  for (int r = 0; r < R; ++r) {
+    const float* yr = y.data() + (size_t)r * kHidden;
+    const float* pr = post.data() + r * kStreams;
+    AblateWriteStockRef(yr, pr, stock_want.data() + (size_t)r * ldh);
+    if (r < 32 && (stock >> r & 1u)) {
+      AblateWriteStockRef(yr, pr, want.data() + (size_t)r * ldh);
+    } else {
+      AblateWriteRankRef(yr, a_cat.data(), b_cat.data(), 2, pr, want.data() + (size_t)r * ldh);
+      // Verify against independent CPU FP64 linear reference.
+      std::vector<double> y_fp64_d(kHidden);
+      AblateLinearRefFp64(yr, yr, kHidden, kHidden, a_cat.data(), b_cat.data(), 2, y_fp64_d.data());
+      std::vector<float> y_fp64(kHidden);
+      for (int i = 0; i < kHidden; ++i) y_fp64[i] = static_cast<float>(y_fp64_d[i]);
+      std::vector<float> h_fp64(H.begin() + (size_t)r * ldh, H.begin() + (size_t)(r + 1) * ldh);
+      AblateWriteStockRef(y_fp64.data(), pr, h_fp64.data());
+      float max_diff = 0.f;
+      for (int i = 0; i < kWide; ++i) {
+        max_diff = std::max(max_diff, std::fabs(want[(size_t)r * ldh + i] - h_fp64[i]));
+      }
+      if (!(max_diff < 5e-4f)) {
+        std::fprintf(stderr, "FAIL: rank-2 FP64 parity max_diff=%g\n", max_diff);
+        std::exit(1);
+      }
+    }
+  }
+  if (zero_b && std::memcmp(want.data(), stock_want.data(), want.size() * sizeof(float))) {
+    std::fprintf(stderr, "FAIL: rank-2 b=0 reference is not stock write\n");
+    std::exit(1);
+  }
+  float *dy = Device(y), *dab = Device(ab), *dpost = Device(post), *dH = Device(H);
+  LaunchAblateWriteRank2(R, dy, dab, dpost, dH, ldh, stock);
+  HIP_OK(hipGetLastError());
+  std::vector<float> got(H.size());
+  HIP_OK(hipMemcpy(got.data(), dH, got.size() * sizeof(float), hipMemcpyDeviceToHost));
+  if (std::memcmp(got.data(), want.data(), got.size() * sizeof(float))) {
+    std::fprintf(stderr, "FAIL: rank-2 R=%d ldh=%d stock=%x zero_b=%d differs from reference\n", R, ldh, stock, zero_b);
+    std::exit(1);
+  }
+  for (float* p : {dy, dab, dpost, dH}) HIP_OK(hipFree(p));
+}
+
 }  // namespace
 
 int main() {
   for (int R : {1, 3, 8, 37}) {
     Check(R, kWide);
     Check(R, kWide + 64);  // padded prefill stride; the padding must stay unchanged
+    CheckRank2(R, kWide, 0, false);
+    CheckRank2(R, kWide + 64, 0, false);
+    CheckRank2(R, kWide, 0, true);
   }
   // Mixed passes of per-request mode: stock rows first, last, alternating, and all but one.
   for (int R : {2, 4, 8, 16}) {
@@ -73,6 +138,10 @@ int main() {
     Check(R, kWide, 1u << (R - 1));
     Check(R, kWide, 0x5555u & ((1u << R) - 1));
     Check(R, kWide, ((1u << R) - 1) & ~2u);
+    CheckRank2(R, kWide, 1u, false);
+    CheckRank2(R, kWide, 1u << (R - 1), false);
+    CheckRank2(R, kWide, 0x5555u & ((1u << R) - 1), false);
+    CheckRank2(R, kWide, ((1u << R) - 1) & ~2u, false);
   }
-  std::puts("ablation_kernel_test: ok");
+  std::puts("ablation_kernel_test: ok (rank-1 + rank-2 0-ULP + FP64 parity)");
 }

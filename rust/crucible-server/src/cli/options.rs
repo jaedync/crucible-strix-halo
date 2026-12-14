@@ -348,6 +348,18 @@ fn actions() -> Vec<Action> {
             required: false,
         },
         Action {
+            option_strings: vec!["--prompt-cache-ram-margin-gib".into()],
+            dest: "prompt_cache_ram_margin_gib".into(),
+            kind: Kind::Store,
+            convert: Some(to_int),
+            choices: None,
+            default: Arg::None,
+            default_is_str: false,
+            metavar: Some("0..128".into()),
+            help: Some("Free host RAM headroom in GiB kept for Linux page cache when SSD-streamed PLE tables (CRUCIBLE_PLE_HOST=1) are active (default 14 in crucible serve; 0 disables the PLE margin guard). Respects --host-reserve-mib and --conversation-cache-mib.".into()),
+            required: false,
+        },
+        Action {
             option_strings: vec!["--admission-reserve-mib".into()],
             dest: "admission_reserve_mib".into(),
             kind: Kind::Store,
@@ -1089,5 +1101,19 @@ mod tests {
         let d3 = Args(p.parse_args(&["/tmp/ckpt".into(), "--kv-cache-dtype".into(), "q8-q4_1".into()]).expect("q8-q4_1"));
         assert_eq!(d3.str("kv_cache_dtype").as_deref(), Some("q8-q4_1"));
         assert!(p.parse_args(&["/tmp/ckpt".into(), "--kv-cache-dtype".into(), "fp8".into()]).is_err());
+    }
+
+    #[test]
+    fn prompt_cache_ram_margin_gib_parses_integer_or_omitted() {
+        let p = parser("crucible-server", "0.44.24", 80);
+        let d0 = Args(p.parse_args(&["/tmp/ckpt".into()]).expect("default"));
+        assert_eq!(d0.int("prompt_cache_ram_margin_gib"), None);
+        let d1 = Args(
+            p.parse_args(&["/tmp/ckpt".into(), "--prompt-cache-ram-margin-gib".into(), "14".into()]).expect("14"),
+        );
+        assert_eq!(d1.int("prompt_cache_ram_margin_gib"), Some(14));
+        assert!(
+            p.parse_args(&["/tmp/ckpt".into(), "--prompt-cache-ram-margin-gib".into(), "notanint".into()]).is_err()
+        );
     }
 }

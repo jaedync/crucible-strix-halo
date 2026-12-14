@@ -2403,7 +2403,11 @@ class BatchSession {
       return {3, common, 0};
     if (common > size_t(request.shared_prefix_tokens)) return {1, common, 0};
     if (header_point && held->key.size() <= kHeaderSlotTail) return {1, point, 0};
-    return {0, keep, std::numeric_limits<uint64_t>::max() - held->used};
+    // Size-aware effective idle: protect large resident KV tails (for example 200K coding sessions)
+    // against eviction by short 1K..2K helper bursts while allowing long-idle slots to expire.
+    const uint64_t size_bonus = std::min<uint64_t>(held->key.size() / 32768u, 8u) * 8u;
+    const uint64_t eff_used = held->used + size_bonus;
+    return {0, keep, std::numeric_limits<uint64_t>::max() - eff_used};
   }
   // The slot checkpoint to resume from, when it is longer than what the host cache would restore.
   // `key`: the request's prompt key.

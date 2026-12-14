@@ -60,6 +60,8 @@ int main() {
     assert(changed([](ForwardGraphKey& k) { k.bf16_act = true; }));
     assert(changed([](ForwardGraphKey& k) { k.numerics_exact = true; }));
     assert(changed([](ForwardGraphKey& k) { k.pos_dev = 0x5004; }));
+    assert(changed([](ForwardGraphKey& k) { k.ablate = 0x6000; }));
+    assert(changed([](ForwardGraphKey& k) { k.ablate_stock_mask = 1ull; }));
     assert(cache.stats().replays == 0);
     // Touch 1, so 2 is the least recently used entry.
     auto* e1 = cache.Find(Key(1));

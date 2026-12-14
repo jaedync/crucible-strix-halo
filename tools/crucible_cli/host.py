@@ -24,6 +24,18 @@ def _disk_free(path):
     return shutil.disk_usage(p).free
 
 
+def _fs_usage(path):
+    """Total, used, and available bytes of the mounted filesystem at PATH, or None on OSError."""
+    try:
+        st = os.statvfs(path)
+    except OSError:
+        return None
+    total = int(st.f_blocks) * int(st.f_frsize)
+    free = int(st.f_bfree) * int(st.f_frsize)
+    avail = int(st.f_bavail) * int(st.f_frsize)
+    return {"total": total, "used": max(total - free, 0), "avail": avail}
+
+
 def _bind_error(addr, port):
     """The errno of a test bind to (addr, port), or 0 when it binds. The address family follows the address (IPv6 binds
     need AF_INET6). SO_REUSEADDR, as the server sets it: after a crash the server side of its connections stays in
@@ -101,6 +113,7 @@ class Host:
     platform: str = sys.platform
     which: Callable[[str], Any] = shutil.which
     disk_free: Callable[[Path], int] = _disk_free
+    fs_usage: Callable[[Path], Any] = None  # _fs_usage (set in real()); fake hosts keep None unless provided
     port_free: Callable[[str, int], bool] = _port_free
     disk_measure: Callable[[Path, int], Any] = None  # diskmeasure.measure (set in real()); tests give a fake
     port_in_use: Callable[[str, int], bool] = _port_in_use
@@ -122,4 +135,4 @@ class Host:
         is_tty = sys.stdin.isatty() and sys.stdout.isatty()
         from .diskmeasure import measure
         return cls(runner=Runner(), http=Http(), is_tty=is_tty, tty_prompt=None if is_tty else _tty_prompt(),
-                   disk_measure=measure)
+                   disk_measure=measure, fs_usage=_fs_usage)

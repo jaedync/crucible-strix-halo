@@ -16,8 +16,12 @@ struct LinJob;
 struct PrefillMoe;
 void LaunchAblateWriteAttnIn(int R, const float* y, const __half* x, int ldx, const float* ab, const float* post,
                              float* H, int ldh, uint32_t stock);
+void LaunchAblateWriteAttnInRank2(int R, const float* y, const __half* x, int ldx, const float* ab, const float* post,
+                                  float* H, int ldh, uint32_t stock);
 void LaunchAblateWriteMoe(int R, const float* y, const float* ys, int ldys, const float* ab, bool shexp,
                           const float* wts, const float* post, float* H, int ldh, uint32_t stock);
+void LaunchAblateWriteMoeRank2(int R, const float* y, const float* ys, int ldys, const float* ab, int routed_rank,
+                               int shexp_rank, const float* wts, const float* post, float* H, int ldh, uint32_t stock);
 void LaunchMoeRowsSharedY(const LinJob* dn, float* ys, int R);
 void LaunchPrefillMoeSharedY(bool half, const PrefillMoe& a, float* ys, int R);
 }  // namespace crucible
@@ -142,6 +146,96 @@ __global__ void __launch_bounds__(kAblateThreads) AblateWriteMoeKernel(const flo
   }
 }
 
+// Rank-2 abl_attn_in. ab layout: [a0 (kMixerOutWidth), b0 (kHidden), a1 (kMixerOutWidth), b1 (kHidden)].
+__global__ void __launch_bounds__(kAblateThreads) AblateWriteAttnInRank2Kernel(const float* __restrict__ y,
+                                                                               const __half* __restrict__ x, int ldx,
+                                                                               const float* __restrict__ ab,
+                                                                               const float* __restrict__ post,
+                                                                               float* __restrict__ H, int ldh,
+                                                                               uint32_t stock) {
+  const int r = blockIdx.x, t = threadIdx.x;
+  const float* yr = y + (size_t)r * kHidden;
+  float* hr = H + (size_t)r * ldh;
+  if (r < 32 && (stock >> r & 1u)) {
+    ablation_ext::StockRow(yr, post + r * kStreams, hr);
+    return;
+  }
+  __shared__ float part[kAblateThreads];
+  const __half* xr = x + (size_t)r * ldx;
+  const float* a0 = ab;
+  const float* b0 = ab + kMixerOutWidth;
+  const float* a1 = ab + kMixerOutWidth + kHidden;
+  const float* b1 = ab + 2 * kMixerOutWidth + kHidden;
+  const float c0 = ablation_ext::BlockDot<kMixerOutWidth>(xr, a0, part);
+  const float c1 = ablation_ext::BlockDot<kMixerOutWidth>(xr, a1, part);
+  float g[kStreams];
+#pragma unroll
+  for (int s = 0; s < kStreams; ++s) g[s] = post[r * kStreams + s];
+#pragma unroll
+  for (int k = 0; k < kAblatePer; ++k) {
+    const int d = t + kAblateThreads * k;
+    const float v0 = __fmaf_rn(-c0, b0[d], yr[d]);
+    const float v = __fmaf_rn(-c1, b1[d], v0);
+#pragma unroll
+    for (int s = 0; s < kStreams; ++s) hr[s * kHidden + d] = __fmaf_rn(g[s], v, hr[s * kHidden + d]);
+  }
+}
+
+// Rank-2 abl_routed (+ abl_shexp). ab layout: [a_r0, b_r0, a_r1, b_r1, a_s0, b_s0, a_s1, b_s1], each [kHidden].
+__global__ void __launch_bounds__(kAblateThreads) AblateWriteMoeRank2Kernel(const float* __restrict__ y,
+                                                                            const float* __restrict__ ys, int ldys,
+                                                                            const float* __restrict__ ab,
+                                                                            int routed_rank, int shexp_rank,
+                                                                            const float* __restrict__ wts,
+                                                                            const float* __restrict__ post,
+                                                                            float* __restrict__ H, int ldh,
+                                                                            uint32_t stock) {
+  const int r = blockIdx.x, t = threadIdx.x;
+  const float* yr = y + (size_t)r * kHidden;
+  float* hr = H + (size_t)r * ldh;
+  if (r < 32 && (stock >> r & 1u)) {
+    ablation_ext::StockRow(yr, post + r * kStreams, hr);
+    return;
+  }
+  __shared__ float part[kAblateThreads];
+  const float* ysr = ys + (size_t)r * ldys;
+  const float* a_r0 = ab;
+  const float* b_r0 = ab + kHidden;
+  const float* a_r1 = ab + 2 * kHidden;
+  const float* b_r1 = ab + 3 * kHidden;
+  const float* a_s0 = ab + 4 * kHidden;
+  const float* b_s0 = ab + 5 * kHidden;
+  const float* a_s1 = ab + 6 * kHidden;
+  const float* b_s1 = ab + 7 * kHidden;
+  const float g = wts[(size_t)r * kSlots + kTopK];
+  const float c_r0 = routed_rank >= 1 ? ablation_ext::BlockDot<kHidden>(yr, a_r0, part) : 0.f;
+  const float gr0 = routed_rank >= 1 ? __fmul_rn(g, ablation_ext::BlockDot<kHidden>(ysr, a_r0, part)) : 0.f;
+  const float c_r1 = routed_rank >= 2 ? ablation_ext::BlockDot<kHidden>(yr, a_r1, part) : 0.f;
+  const float gr1 = routed_rank >= 2 ? __fmul_rn(g, ablation_ext::BlockDot<kHidden>(ysr, a_r1, part)) : 0.f;
+  const float gs0 = shexp_rank >= 1 ? __fmul_rn(g, ablation_ext::BlockDot<kHidden>(ysr, a_s0, part)) : 0.f;
+  const float gs1 = shexp_rank >= 2 ? __fmul_rn(g, ablation_ext::BlockDot<kHidden>(ysr, a_s1, part)) : 0.f;
+  float gp[kStreams];
+#pragma unroll
+  for (int s = 0; s < kStreams; ++s) gp[s] = post[r * kStreams + s];
+#pragma unroll
+  for (int k = 0; k < kAblatePer; ++k) {
+    const int d = t + kAblateThreads * k;
+    float v = yr[d];
+    if (routed_rank >= 1) {
+      v = __fmaf_rn(-c_r0, b_r0[d], v);
+      v = __fmaf_rn(gr0, b_r0[d], v);
+    }
+    if (routed_rank >= 2) {
+      v = __fmaf_rn(-c_r1, b_r1[d], v);
+      v = __fmaf_rn(gr1, b_r1[d], v);
+    }
+    if (shexp_rank >= 1) v = __fmaf_rn(-gs0, b_s0[d], v);
+    if (shexp_rank >= 2) v = __fmaf_rn(-gs1, b_s1[d], v);
+#pragma unroll
+    for (int s = 0; s < kStreams; ++s) hr[s * kHidden + d] = __fmaf_rn(gp[s], v, hr[s * kHidden + d]);
+  }
+}
+
 // The shared slot of MoeRowsCombineKernel, alone: the same loads, Hadamard and scale, so ys holds the exact value
 // that the combine weights with wts[r * kSlots + kTopK]. ys: [R][kHidden].
 __global__ void __launch_bounds__(256) MoeRowsSharedYKernel(const LinJob* __restrict__ dn, float* __restrict__ ys,
@@ -190,9 +284,26 @@ void LaunchAblateWriteAttnIn(int R, const float* y, const __half* x, int ldx, co
 #ifndef MODULAR_BUILD
 inline
 #endif
+void LaunchAblateWriteAttnInRank2(int R, const float* y, const __half* x, int ldx, const float* ab,
+                                         const float* post, float* H, int ldh, uint32_t stock) {
+  AblateWriteAttnInRank2Kernel<<<R, kAblateThreads>>>(y, x, ldx, ab, post, H, ldh, stock);
+}
+
+#ifndef MODULAR_BUILD
+inline
+#endif
 void LaunchAblateWriteMoe(int R, const float* y, const float* ys, int ldys, const float* ab, bool shexp,
                                  const float* wts, const float* post, float* H, int ldh, uint32_t stock) {
   AblateWriteMoeKernel<<<R, kAblateThreads>>>(y, ys, ldys, ab, shexp ? 1 : 0, wts, post, H, ldh, stock);
+}
+
+#ifndef MODULAR_BUILD
+inline
+#endif
+void LaunchAblateWriteMoeRank2(int R, const float* y, const float* ys, int ldys, const float* ab, int routed_rank,
+                                      int shexp_rank, const float* wts, const float* post, float* H, int ldh,
+                                      uint32_t stock) {
+  AblateWriteMoeRank2Kernel<<<R, kAblateThreads>>>(y, ys, ldys, ab, routed_rank, shexp_rank, wts, post, H, ldh, stock);
 }
 
 

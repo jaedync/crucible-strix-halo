@@ -1,5 +1,6 @@
 // Pure-host C++20 unit tests for GLM-5.3-Flash (glm5_next) 151,554-tensor schema and fail-closed EXL3 pack reader.
 #include "../../engine/model/glm5next/pack_reader.h"
+#include "../../engine/model/glm5next/stream_loader.h"
 
 #include <cmath>
 #include <cstdint>
@@ -509,6 +510,135 @@ void TestSyntheticExl3AndDensePacks() {
     WriteSafetensorsCheckpoint(dir, tensors);
     st::Checkpoint ck(dir.string());
     ExpectThrows([&] { (void)ValidateGlm5NextPack(ck, cfg); }, "wrong index_kpool_compress_gate shape rejected");
+  }
+
+  // 9. Unquantized F16 / BF16 indexer.wq_b.weight fallback in EXL3 packs (e.g. tekosML/GLM-5.3-Flash-EXL3-91GB).
+  for (const char* dtype : {"F16", "BF16"}) {
+    auto tensors = BuildSyntheticPack(cfg, /*exl3=*/true, /*include_qkv_fallback=*/false);
+    const std::vector<std::string> targets = {
+        "model.language_model.layers.3.self_attn.indexer.wq_b",
+        "model.language_model.layers.4.self_attn.indexer.wq_b",
+    };
+    const size_t wq_elems = static_cast<size_t>(cfg.geom.IndexerQWidth()) * static_cast<size_t>(cfg.geom.q_lora_rank);
+    std::vector<uint16_t> raw_bits(wq_elems);
+    std::vector<float> expected_f32(wq_elems);
+    for (size_t i = 0; i < wq_elems; ++i) {
+      if (std::string(dtype) == "F16") {
+        // Cover normal, negative, subnormal, and zero IEEE-754 F16 patterns.
+        const uint16_t bits = (i == 0) ? 0x0000u
+                              : (i == 1) ? 0x8000u
+                              : (i == 2) ? 0x0001u
+                              : (i == 3) ? 0x03FFu
+                              : detail::HostF32ToF16Bits(0.015625f * float(int(i % 19) - 9));
+        raw_bits[i] = bits;
+        expected_f32[i] = crucible::EmbedF16ToF32(bits);
+      } else {
+        const uint16_t bits = detail::HostF32ToBf16Bits(0.03125f * float(int(i % 17) - 8));
+        raw_bits[i] = bits;
+        expected_f32[i] = detail::Bf16BitsToF32(bits);
+      }
+    }
+    tensors.erase(std::remove_if(tensors.begin(), tensors.end(),
+                                 [&](const TensorSpec& t) {
+                                   for (const auto& p : targets) {
+                                     if (t.name == p + ".trellis" || t.name == p + ".suh" || t.name == p + ".svh" ||
+                                         t.name == p + ".mul1") {
+                                       return true;
+                                     }
+                                   }
+                                   return false;
+                                 }),
+                  tensors.end());
+    for (const auto& p : targets) {
+      TensorSpec w;
+      w.name = p + ".weight";
+      w.dtype = dtype;
+      w.shape = {cfg.geom.IndexerQWidth(), cfg.geom.q_lora_rank};
+      w.data.resize(wq_elems * sizeof(uint16_t));
+      std::memcpy(w.data.data(), raw_bits.data(), w.data.size());
+      tensors.push_back(std::move(w));
+    }
+    const auto dir = tmp_root / (std::string("exl3_dense_wq_b_") + dtype);
+    WriteSafetensorsCheckpoint(dir, tensors);
+    st::Checkpoint ck(dir.string());
+    const Glm5NextPackSummary sum = ValidateGlm5NextPack(ck, cfg);
+    Expect(sum.format == PackFormat::kExl3Mul1, "hybrid EXL3 pack with dense indexer.wq_b stays kExl3Mul1");
+    Expect(sum.total_tensors_validated == tensors.size(), "all hybrid EXL3 tensors validated");
+    for (const auto& lin : sum.linears) {
+      Expect(lin.prefix.find("indexer.wq_b") == std::string::npos, "dense indexer.wq_b not recorded as EXL3 linear");
+    }
+    for (const auto& p : targets) {
+      const auto loaded = LoadTensorF32(ck, p + ".weight", wq_elems);
+      Expect(std::memcmp(loaded.data(), expected_f32.data(), wq_elems * sizeof(float)) == 0,
+             "LoadTensorF32 0-ULP parity for indexer.wq_b.weight");
+      std::vector<float> streamed(wq_elems, -1.0f);
+      std::vector<Glm5NextUploadOp> ops{
+          MakeToF32Op(ck, p + ".weight", reinterpret_cast<uint8_t*>(streamed.data()), wq_elems)};
+      struct HostSink {
+        void Copy1D(uint8_t* dst, const uint8_t* src, size_t n, int) { std::memcpy(dst, src, n); }
+        void Copy2D(uint8_t*, size_t, const uint8_t*, size_t, size_t, size_t, int) {
+          throw std::logic_error("unexpected Copy2D");
+        }
+      } sink;
+      Glm5NextStreamConfig sc;
+      sc.num_workers = 1;
+      (void)ExecuteGlm5NextStreamPlan(dir.string(), ops, sc, sink);
+      Expect(std::memcmp(streamed.data(), expected_f32.data(), wq_elems * sizeof(float)) == 0,
+             "stream loader 0-ULP parity for indexer.wq_b.weight");
+    }
+  }
+
+  // 10. Fail closed on mixed EXL3 + dense indexer.wq_b, wrong shape, and bad dtype.
+  {
+    auto tensors = BuildSyntheticPack(cfg, /*exl3=*/true, /*include_qkv_fallback=*/false);
+    const std::string p = "model.language_model.layers.3.self_attn.indexer.wq_b";
+    tensors.erase(std::remove_if(tensors.begin(), tensors.end(),
+                                 [&](const TensorSpec& t) { return t.name == p + ".trellis"; }),
+                  tensors.end());
+    tensors.push_back(MakeZeroTensor(p + ".weight", "F16", {cfg.geom.IndexerQWidth(), cfg.geom.q_lora_rank}));
+    const auto dir = tmp_root / "exl3_mixed_wq_b_bad";
+    WriteSafetensorsCheckpoint(dir, tensors);
+    st::Checkpoint ck(dir.string());
+    ExpectThrows([&] { (void)ValidateGlm5NextPack(ck, cfg); }, "mixed dense+EXL3 indexer.wq_b rejected");
+  }
+  {
+    auto tensors = BuildSyntheticPack(cfg, /*exl3=*/true, /*include_qkv_fallback=*/false);
+    const std::string p = "model.language_model.layers.3.self_attn.indexer.wq_b";
+    tensors.erase(std::remove_if(tensors.begin(), tensors.end(),
+                                 [&](const TensorSpec& t) {
+                                   return t.name == p + ".trellis" || t.name == p + ".suh" || t.name == p + ".svh" ||
+                                          t.name == p + ".mul1";
+                                 }),
+                  tensors.end());
+    tensors.push_back(MakeZeroTensor(p + ".weight", "F16", {cfg.geom.q_lora_rank, cfg.geom.IndexerQWidth()}));
+    const auto dir = tmp_root / "exl3_bad_shape_wq_b";
+    WriteSafetensorsCheckpoint(dir, tensors);
+    st::Checkpoint ck(dir.string());
+    ExpectThrows([&] { (void)ValidateGlm5NextPack(ck, cfg); }, "transposed F16 indexer.wq_b.weight rejected");
+  }
+  {
+    auto tensors = BuildSyntheticPack(cfg, /*exl3=*/true, /*include_qkv_fallback=*/false);
+    const std::string p = "model.language_model.layers.3.self_attn.indexer.wq_b";
+    tensors.erase(std::remove_if(tensors.begin(), tensors.end(),
+                                 [&](const TensorSpec& t) {
+                                   return t.name == p + ".trellis" || t.name == p + ".suh" || t.name == p + ".svh" ||
+                                          t.name == p + ".mul1";
+                                 }),
+                  tensors.end());
+    tensors.push_back(MakeZeroTensor(p + ".weight", "I16", {cfg.geom.IndexerQWidth(), cfg.geom.q_lora_rank}));
+    const auto dir = tmp_root / "exl3_bad_dtype_wq_b";
+    WriteSafetensorsCheckpoint(dir, tensors);
+    st::Checkpoint ck(dir.string());
+    ExpectThrows([&] { (void)ValidateGlm5NextPack(ck, cfg); }, "non-float I16 indexer.wq_b.weight rejected");
+  }
+  {
+    auto tensors = BuildSyntheticPack(cfg, /*exl3=*/false, /*include_qkv_fallback=*/false);
+    const std::string p = "model.language_model.layers.3.self_attn.indexer.wq_b";
+    tensors.push_back(MakeZeroTensor(p + ".trellis", "I16", {1, 1, 64}));
+    const auto dir = tmp_root / "dense_stray_trellis_wq_b";
+    WriteSafetensorsCheckpoint(dir, tensors);
+    st::Checkpoint ck(dir.string());
+    ExpectThrows([&] { (void)ValidateGlm5NextPack(ck, cfg); }, "dense pack with stray indexer.wq_b.trellis rejected");
   }
 
   std::filesystem::remove_all(tmp_root);

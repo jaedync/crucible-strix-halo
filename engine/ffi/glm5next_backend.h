@@ -33,6 +33,7 @@
 #include "../model/glm5next/arena_plan.h"
 #include "../model/glm5next/config.h"
 #include "../model/glm5next/geometry.h"
+#include "../runtime/ablate_request.h"
 #include "../runtime/fatal.h"
 #include "../runtime/sampling.h"
 #include "../runtime/sampling_penalty.h"
@@ -620,8 +621,15 @@ inline OpenRequest ParseGlm5NextServeRequest(std::string_view json_obj, int voca
       const auto tenant = ParseTenantHex(s.Str());
       if (!tenant) throw std::runtime_error("tenant must be 64 hex characters");
       req.tenant = *tenant;
+    } else if (key == "ablate") {
+      const int v = ReadServeInt32(s, "ablate");
+      if (v != 0 && v != 1) throw std::runtime_error("ablate must be 0 or 1");
+      if (v == 1 && !crucible::AblateRequestMode()) {
+        throw std::runtime_error("ablate requires CRUCIBLE_ABLATE_MODE=request");
+      }
+      req.ablate = (v == 1);
     } else if (key == "constraint" || key == "constraint_from" || key == "output_sampling" || key == "think_end_id" ||
-               key == "in_thinking" || key == "top_logprobs" || key == "ablate" || key == "ablate_id" ||
+               key == "in_thinking" || key == "top_logprobs" || key == "ablate_id" ||
                key == "loop_passes" || key == "loop_id" || key == "lora_ids" || key == "steer_ids") {
       s.Skip();
       throw std::runtime_error("glm5next serve: request feature \"" + key + "\" is not supported");
@@ -641,6 +649,7 @@ inline OpenRequest ParseGlm5NextServeRequest(std::string_view json_obj, int voca
   if (req.penalty_prompt > int64_t(req.ids.size())) {
     throw std::runtime_error("penalty_prompt must be -1 or a prompt length");
   }
+  if (req.ablate) req.tenant = crucible::AblatedTenant(req.tenant);
   return req;
 }
 
@@ -922,6 +931,7 @@ class Glm5NextHostServe final : public ServeBackend {
         std::to_string(streams_) + R"(,"prefill_rows":)" + std::to_string(info_.prefill_rows) +
         R"(,"slot_contexts":)" + slot_ctxs + R"(,"slot_bytes":)" + std::to_string(slot_bytes) +
         R"(,"has_vision":)" + (ready_vision ? "true" : "false") +
+        (info_.ablate_request ? R"(,"ablate_request":1)" : "") +
         R"(,"ping":true,"cache_tail":false,"prefill_interleave":false,"line_bytes":)" + std::to_string(kGlm5NextServeLineBytes) +
         R"(,"model":{"arch":"glm5_next","vocab":)" + std::to_string(info_.vocab) + R"(,"eos":)" +
         std::to_string(info_.eos) + R"(,"layers":)" + std::to_string(info_.layers) + R"(,"hidden":)" +
@@ -956,6 +966,10 @@ class Glm5NextHostServe final : public ServeBackend {
         open_recoverable = true;
         if (cmd.open_error) throw std::runtime_error(*cmd.open_error);
         OpenRequest req = *cmd.open_req;
+        if (req.ablate && !info_.ablate_request) {
+          throw Failure(CRUCIBLE_E_REFUSED,
+                        "glm5next serve: ablate=1 requires CRUCIBLE_ABLATE=FILE and CRUCIBLE_ABLATE_MODE=request");
+        }
         if (!cmd.open_images.empty()) {
           if (!vision_enabled_) {
             throw Failure(CRUCIBLE_E_REFUSED, "glm5next serve: request contains images but --vision 1 is not enabled");

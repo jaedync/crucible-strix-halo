@@ -6,6 +6,7 @@
 #include <cstring>
 #include <fstream>
 #include <string>
+#include <tuple>
 #include <vector>
 
 using crucible::kHidden;
@@ -244,6 +245,137 @@ void TestReference() {
   for (int i = 0; i < kHidden; ++i) assert(H[3 * size_t(kHidden) + i] == 1.f);
 }
 
+void TestRank2AndFamilies() {
+  // Rank-2 pair on Flash-Next geometry: shape [2, kHidden] for both a and b.
+  const std::vector<float> a0 = Unit(11), a1 = Unit(29);
+  std::vector<float> a2(a0);
+  a2.insert(a2.end(), a1.begin(), a1.end());
+  std::vector<float> b2 = Scaled(a0, 1.3f);
+  const std::vector<float> b1 = Scaled(a1, 0.7f);
+  b2.insert(b2.end(), b1.begin(), b1.end());
+
+  std::vector<Tensor> t = {
+      {Key(12, "attn", 'a'), "F32", {2, kHidden}, a2},
+      {Key(12, "attn", 'b'), "F32", {2, kHidden}, b2},
+      Pair(12, "mlp", 0.5f)[0],
+      Pair(12, "mlp", 0.5f)[1],
+  };
+  const auto bytes = Safetensors(t, "", "\"format\":\"crucible.ablate.3\",\"hidden\":\"2560\"");
+  const crucible::AblationSet set = crucible::ParseAblation(bytes);
+  assert(set.sites.size() == 2);
+  assert(set.sites[0].layer == 12 && !set.sites[0].mlp && set.sites[0].rank == 2);
+  assert(set.sites[1].layer == 12 && set.sites[1].mlp && set.sites[1].rank == 1);
+  assert(set.MaxRank() == 2);
+  assert(crucible::AblationIsZeroExpertTouch(set));
+  assert(set.format == "crucible.ablate.3");
+
+  // Reject rank 3, mismatched rank between a and b, non-unit second row, and wrong hidden metadata.
+  {
+    std::vector<float> a3(a2);
+    a3.insert(a3.end(), a0.begin(), a0.end());
+    std::vector<Tensor> bad3 = {
+        {Key(5, "attn", 'a'), "F32", {3, kHidden}, a3},
+        {Key(5, "attn", 'b'), "F32", {3, kHidden}, a3},
+    };
+    Rejects(Safetensors(bad3), "shape");
+  }
+  {
+    std::vector<Tensor> mismatch = {
+        {Key(5, "attn", 'a'), "F32", {2, kHidden}, a2},
+        {Key(5, "attn", 'b'), "F32", {kHidden}, a0},
+    };
+    Rejects(Safetensors(mismatch), "different ranks");
+  }
+  {
+    std::vector<float> bad_a2(a0);
+    const std::vector<float> bad_row = Scaled(a1, 1.05f);
+    bad_a2.insert(bad_a2.end(), bad_row.begin(), bad_row.end());
+    std::vector<Tensor> non_unit = {
+        {Key(5, "attn", 'a'), "F32", {2, kHidden}, bad_a2},
+        {Key(5, "attn", 'b'), "F32", {2, kHidden}, b2},
+    };
+    Rejects(Safetensors(non_unit), "unit");
+  }
+  {
+    Rejects(Safetensors(t, "", "\"hidden\":\"4096\""), "metadata hidden");
+  }
+
+  // Rank-2 CPU reference matches FP64 reference and gives 0-ULP identity when b = 0.
+  std::vector<float> y(kHidden);
+  for (int i = 0; i < kHidden; ++i) y[i] = std::sin(0.17f * i) + 0.4f * a0[i] - 0.3f * a1[i];
+  const float post[kStreams] = {1.f, 0.5f, -0.75f, 0.f};
+  std::vector<float> H(size_t(kStreams) * kHidden, 0.25f);
+  crucible::AblateWriteRankRef(y.data(), a2.data(), b2.data(), 2, post, H.data());
+  std::vector<double> y_fp64(kHidden);
+  crucible::AblateLinearRefFp64(y.data(), y.data(), kHidden, kHidden, a2.data(), b2.data(), 2, y_fp64.data());
+  for (int s = 0; s < kStreams; ++s) {
+    for (int d = 0; d < kHidden; ++d) {
+      const double want = 0.25 + double(post[s]) * y_fp64[size_t(d)];
+      assert(std::fabs(double(H[size_t(s) * kHidden + d]) - want) < 1e-4);
+    }
+  }
+  std::vector<float> stock(size_t(kStreams) * kHidden, 0.25f), ident(stock);
+  const std::vector<float> zero2(2 * size_t(kHidden), 0.f);
+  crucible::AblateWriteStockRef(y.data(), post, stock.data());
+  crucible::AblateWriteRankRef(y.data(), a2.data(), zero2.data(), 2, post, ident.data());
+  assert(std::memcmp(stock.data(), ident.data(), stock.size() * sizeof(float)) == 0);
+
+  // Family-agnostic parser and AblateInplaceRef for GLM-5.3-Flash (45L, H=4096) and Inkling-2-Mini (24L, H=2304).
+  for (const auto& [family, layers, hidden] :
+       std::vector<std::tuple<const char*, int, int>>{{"glm5next", 45, 4096}, {"inkling2", 24, 2304}}) {
+    auto unit_n = [](int n, int seed) {
+      std::vector<float> v(static_cast<size_t>(n));
+      double sum = 0.0;
+      for (int i = 0; i < n; ++i) {
+        v[size_t(i)] = float(std::sin(0.23 * (i + 1) * (seed + 1)) + 0.02 * seed);
+        sum += double(v[size_t(i)]) * v[size_t(i)];
+      }
+      for (float& x : v) x = float(x / std::sqrt(sum));
+      return v;
+    };
+    std::vector<float> fa = unit_n(hidden, 3), fa1 = unit_n(hidden, 7);
+    fa.insert(fa.end(), fa1.begin(), fa1.end());
+    std::vector<float> fb = Scaled(unit_n(hidden, 3), 0.9f), fb1 = Scaled(unit_n(hidden, 7), -0.4f);
+    fb.insert(fb.end(), fb1.begin(), fb1.end());
+    std::vector<Tensor> ft = {
+        {Key(layers - 1, "attn", 'a'), "F32", {2, hidden}, fa},
+        {Key(layers - 1, "attn", 'b'), "F32", {2, hidden}, fb},
+    };
+    const std::string meta = std::string("\"format\":\"crucible.ablate.3\",\"family\":\"") + family +
+                             "\",\"hidden\":\"" + std::to_string(hidden) + "\"";
+    const crucible::AblationGeometry geom{layers, hidden, 0, false, family};
+    const crucible::AblationSet fset = crucible::ParseAblationForGeometry(Safetensors(ft, "", meta), geom);
+    assert(fset.sites.size() == 1 && fset.sites[0].rank == 2 && fset.sites[0].layer == layers - 1);
+    const std::vector<float> packed = crucible::PackAblationPair(fset.sites[0].a, fset.sites[0].b, 2, hidden, hidden);
+    std::vector<float> fy(static_cast<size_t>(hidden));
+    for (int i = 0; i < hidden; ++i) fy[size_t(i)] = float(std::cos(0.07 * i) + 0.3 * fa[size_t(i)]);
+    std::vector<double> fy_fp64(static_cast<size_t>(hidden));
+    crucible::AblateLinearRefFp64(fy.data(), fy.data(), hidden, hidden, fa.data(), fb.data(), 2, fy_fp64.data());
+    std::vector<float> fy_got = fy;
+    crucible::AblateInplaceRef(fy_got.data(), hidden, packed.data(), 2);
+    for (int i = 0; i < hidden; ++i) assert(std::fabs(double(fy_got[size_t(i)]) - fy_fp64[size_t(i)]) < 1e-4);
+    // Zero b leaves fy unchanged bit for bit.
+    std::vector<float> fy_ident = fy;
+    const std::vector<float> packed_zero =
+        crucible::PackAblationPair(fset.sites[0].a, std::vector<float>(2 * size_t(hidden), 0.f), 2, hidden, hidden);
+    crucible::AblateInplaceRef(fy_ident.data(), hidden, packed_zero.data(), 2);
+    assert(std::memcmp(fy.data(), fy_ident.data(), fy.size() * sizeof(float)) == 0);
+
+    // Extended expert site must be rejected when allow_extended == false.
+    std::vector<Tensor> bad_ext = {
+        {Key(0, "routed", 'a'), "F32", {hidden}, unit_n(hidden, 1)},
+        {Key(0, "routed", 'b'), "F32", {hidden}, unit_n(hidden, 1)},
+    };
+    bool threw = false;
+    try {
+      (void)crucible::ParseAblationForGeometry(Safetensors(bad_ext, "", meta), geom);
+    } catch (const std::invalid_argument&) {
+      threw = true;
+    }
+    assert(threw);
+  }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -252,6 +384,7 @@ int main(int argc, char** argv) {
   TestPackLayout();
   TestPin();
   TestReference();
+  TestRank2AndFamilies();
   std::puts("ablation_test: ok");
   int refused = 0;
   for (int i = 1; i < argc; ++i) refused += CheckPackFile(argv[i]) ? 0 : 1;
