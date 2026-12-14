@@ -3486,6 +3486,170 @@ int main() {
       for (size_t i = 0; i < sz2; ++i) bad += (gl[i] != h_last[i]);
       CheckParity("M5 RestoreVerifyKernel byte-exact D2D multi-copy", static_cast<float>(bad), 0.0f);
     }
+
+    // 4. Roofline GEMV kernels: StagB128 K=6 (S=1/2/4 + AR==MTP3 bits), SharedGateUp StagB128,
+    //    Coop/Stag DecodeWmma K=6 (M=7,16), and K=25 MoE ArFast / DedupFast (cnt=1..6 + AR==Dedup bits).
+    {
+      auto rand_u32 = [&](size_t n) {
+        std::vector<uint32_t> v(n);
+        for (auto& x : v) x = rng();
+        return v;
+      };
+      auto to_f16 = [](const std::vector<float>& v) {
+        std::vector<__half> out(v.size());
+        for (size_t i = 0; i < v.size(); ++i) out[i] = __float2half(v[i]);
+        return out;
+      };
+
+      // 4a. StagB128 K=6 (S=1, S=2, S=4) + AR==MTP3 bit-exact check
+      struct K6Case { int I, O, S; const char* tag; };
+      for (const K6Case& kc : std::vector<K6Case>{
+               {1024, 3072, 1, "StagB128 K6 S=1"},
+               {1024, 2048, 2, "StagB128 K6 S=2"},
+               {1024,  512, 4, "StagB128 K6 S=4"}}) {
+        const int I = kc.I, O = kc.O, S = kc.S, A = I / 16, G = O / 128;
+        const auto ht = rand_u32(size_t(A) * (O / 16) * 48u);
+        const auto hxh = to_f16(RandVec(rng, size_t(4 * I), -0.3f, 0.3f));
+        const auto hsv = to_f16(RandVec(rng, size_t(O), -0.5f, 0.5f));
+        const auto hbi = RandVec(rng, size_t(O), -0.2f, 0.2f);
+        DevBuf<uint32_t> dt(ht);
+        DevBuf<__half> dxh(hxh), dsv(hsv);
+        DevBuf<float> dbi(hbi), dpart{size_t(4 * S * O)}, dref{size_t(4 * O)}, dgot4{size_t(4 * O)}, dgot1{size_t(O)};
+        DevBuf<unsigned> ddone{size_t(G)};
+        HIP_CHECK(hipMemset(ddone.ptr, 0, size_t(G) * sizeof(unsigned)));
+        const size_t lds4 = size_t(4) * size_t(A / S) * 32u;
+        const size_t lds1 = size_t(A / S) * 32u;
+        hipLaunchKernelGGL((Glm5NextExl3FusedGemvKernel<4, false>), dim3(G, S), dim3(256), lds4, nullptr,
+                           dt.ptr, nullptr, dsv.ptr, dbi.ptr, nullptr, dxh.ptr, dpart.ptr, ddone.ptr, dref.ptr,
+                           I, O, O, 6, S);
+        const unsigned sg = static_cast<unsigned>(std::min(40, G * S));
+        hipLaunchKernelGGL(Glm5NextExl3StagB128K6Kernel<4>, dim3(sg), dim3(256), lds4, nullptr,
+                           dt.ptr, dsv.ptr, dbi.ptr, dxh.ptr, dpart.ptr, ddone.ptr, dgot4.ptr, I, O, O, S);
+        hipLaunchKernelGGL(Glm5NextExl3StagB128K6Kernel<1>, dim3(sg), dim3(256), lds1, nullptr,
+                           dt.ptr, dsv.ptr, dbi.ptr, dxh.ptr, dpart.ptr, ddone.ptr, dgot1.ptr, I, O, O, S);
+        HIP_CHECK(hipDeviceSynchronize());
+        const auto ref = dref.ToHost(), g4 = dgot4.ToHost(), g1 = dgot1.ToHost();
+        CheckParity(kc.tag, MaxAbsDiff(ref, g4), 5.0e-4f);
+        CheckParity("StagB128 K6 R=1 == R=4 row0 (bits)",
+                    std::memcmp(g1.data(), g4.data(), size_t(O) * sizeof(float)) == 0 ? 0.0f : 1.0f, 0.0f);
+      }
+
+      // 4b. SharedGateUp StagB128 K=6 vs baseline + AR==MTP3 bits
+      {
+        const int I = 1024, O = 512, A = I / 16, G = O / 128;
+        const auto htg = rand_u32(size_t(A) * (O / 16) * 48u), htu = rand_u32(size_t(A) * (O / 16) * 48u);
+        const auto hsug = to_f16(RandVec(rng, I, -0.5f, 0.5f)), hsuu = to_f16(RandVec(rng, I, -0.5f, 0.5f));
+        const auto hsvg = to_f16(RandVec(rng, O, -0.5f, 0.5f)), hsvu = to_f16(RandVec(rng, O, -0.5f, 0.5f));
+        const auto hsrc = RandVec(rng, size_t(4 * I), -0.3f, 0.3f);
+        DevBuf<uint32_t> dtg(htg), dtu(htu);
+        DevBuf<__half> dsug(hsug), dsuu(hsuu), dsvg(hsvg), dsvu(hsvu);
+        DevBuf<float> dsrc(hsrc), dpg(size_t(4 * O)), dpu(size_t(4 * O));
+        DevBuf<float> drg(size_t(4 * O)), dru(size_t(4 * O)), dgg4(size_t(4 * O)), dgu4(size_t(4 * O));
+        DevBuf<float> dgg1{size_t(O)}, dgu1{size_t(O)};
+        DevBuf<unsigned> ddone{size_t(2 * G)};
+        HIP_CHECK(hipMemset(ddone.ptr, 0, size_t(2 * G) * sizeof(unsigned)));
+        const size_t lds4 = size_t(4 * A) * 32u, lds1 = size_t(A) * 32u;
+        hipLaunchKernelGGL(Glm5NextSharedGateUpFusedGemvKernel<4>, dim3(G, 1, 2), dim3(256), lds4, nullptr,
+                           dtg.ptr, dsug.ptr, dsvg.ptr, dtu.ptr, dsuu.ptr, dsvu.ptr,
+                           dsrc.ptr, dpg.ptr, dpu.ptr, ddone.ptr, drg.ptr, dru.ptr, I, O, 6, 6, 1);
+        hipLaunchKernelGGL(Glm5NextSharedGateUpStagB128K6Kernel<4>, dim3(2 * G), dim3(256), lds4, nullptr,
+                           dtg.ptr, dsug.ptr, dsvg.ptr, dtu.ptr, dsuu.ptr, dsvu.ptr,
+                           dsrc.ptr, dgg4.ptr, dgu4.ptr, I, O);
+        hipLaunchKernelGGL(Glm5NextSharedGateUpStagB128K6Kernel<1>, dim3(2 * G), dim3(256), lds1, nullptr,
+                           dtg.ptr, dsug.ptr, dsvg.ptr, dtu.ptr, dsuu.ptr, dsvu.ptr,
+                           dsrc.ptr, dgg1.ptr, dgu1.ptr, I, O);
+        HIP_CHECK(hipDeviceSynchronize());
+        const auto gg4 = dgg4.ToHost(), gu4 = dgu4.ToHost(), gg1 = dgg1.ToHost(), gu1 = dgu1.ToHost();
+        CheckParity("SharedGateUp StagB128 K6 vs base",
+                    std::max(MaxAbsDiff(drg.ToHost(), gg4), MaxAbsDiff(dru.ToHost(), gu4)), 5.0e-4f);
+        CheckParity("SharedGateUp StagB128 R1==R4 (bits)",
+                    (std::memcmp(gg1.data(), gg4.data(), size_t(O) * sizeof(float)) == 0 &&
+                     std::memcmp(gu1.data(), gu4.data(), size_t(O) * sizeof(float)) == 0) ? 0.0f : 1.0f, 0.0f);
+      }
+
+      // 4c. CoopDecodeWmmaK6 & StagDecodeWmmaK6 (M=7 odd & M=16) vs baseline DecodeWmma<6>
+      {
+        const int I = 1536, O = 512, A = I / 16, G = O / 128;
+        const auto ht = rand_u32(size_t(A) * (O / 16) * 48u);
+        const auto hsu = to_f16(RandVec(rng, I, -0.5f, 0.5f)), hsv = to_f16(RandVec(rng, O, -0.5f, 0.5f));
+        const auto hbi = RandVec(rng, O, -0.2f, 0.2f);
+        const auto hsrc = RandVec(rng, size_t(16 * I), -0.3f, 0.3f);
+        DevBuf<uint32_t> dt(ht);
+        DevBuf<__half> dsu(hsu), dsv(hsv), dxhp(size_t(16 * I));
+        DevBuf<float> dbi(hbi), dsrc(hsrc), dref(size_t(16 * O)), dcoop(size_t(16 * O)), dstag(size_t(16 * O));
+        for (int M : {7, 16}) {
+          hipLaunchKernelGGL(Glm5NextExl3InPackedKernel, dim3((M * (I / 128) + 7) / 8), dim3(256), 0, nullptr,
+                             dsrc.ptr, dsu.ptr, dxhp.ptr, M, I);
+          hipLaunchKernelGGL(Glm5NextExl3DecodeWmmaKernel<6>, dim3(G), dim3(256), 0, nullptr,
+                             dt.ptr, dxhp.ptr, dsv.ptr, dbi.ptr, dref.ptr, I, O, O, M);
+          hipLaunchKernelGGL(Glm5NextExl3CoopDecodeWmmaK6Kernel, dim3(G), dim3(256), 0, nullptr,
+                             dt.ptr, dxhp.ptr, dsv.ptr, dbi.ptr, dcoop.ptr, I, O, O, M);
+          hipLaunchKernelGGL(Glm5NextExl3StagDecodeWmmaK6Kernel, dim3(G), dim3(256), 0, nullptr,
+                             dt.ptr, dxhp.ptr, dsv.ptr, dbi.ptr, dstag.ptr, I, O, O, M);
+          HIP_CHECK(hipDeviceSynchronize());
+          const auto ref = dref.ToHost(), c = dcoop.ToHost(), s = dstag.ToHost();
+          const size_t n = size_t(M * O);
+          CheckParity(M == 7 ? "CoopDecodeWmmaK6 M=7 vs base" : "CoopDecodeWmmaK6 M=16 vs base",
+                      MaxAbsDiff(std::vector<float>(ref.begin(), ref.begin() + n),
+                                 std::vector<float>(c.begin(), c.begin() + n)), 5.0e-4f);
+          CheckParity(M == 7 ? "StagDecodeWmmaK6 M=7 vs base" : "StagDecodeWmmaK6 M=16 vs base",
+                      MaxAbsDiff(std::vector<float>(ref.begin(), ref.begin() + n),
+                                 std::vector<float>(s.begin(), s.begin() + n)), 5.0e-4f);
+        }
+      }
+
+      // 4d. MoE K=25 ArFast & DedupFast (cnt=1,2,3,4,6 + AR == Dedup bit-exactness!)
+      {
+        const int I = 512, O = 256, A = I / 16;
+        const auto htg0 = rand_u32(size_t(A) * (O / 16) * 20u), htu0 = rand_u32(size_t(A) * (O / 16) * 20u);
+        const auto htg1 = rand_u32(size_t(A) * (O / 16) * 20u), htu1 = rand_u32(size_t(A) * (O / 16) * 20u);
+        DevBuf<uint32_t> dtg0(htg0), dtu0(htu0), dtg1(htg1), dtu1(htu1);
+        Glm5NextDeviceExpert exps[2]{};
+        exps[0].gate = {I, O, 25, dtg0.ptr, nullptr, nullptr, nullptr, nullptr};
+        exps[0].up = {I, O, 25, dtu0.ptr, nullptr, nullptr, nullptr, nullptr};
+        exps[0].down = {I, O, 25, dtg0.ptr, nullptr, nullptr, nullptr, nullptr};
+        exps[1].gate = {I, O, 25, dtg1.ptr, nullptr, nullptr, nullptr, nullptr};
+        exps[1].up = {I, O, 25, dtu1.ptr, nullptr, nullptr, nullptr, nullptr};
+        exps[1].down = {I, O, 25, dtg1.ptr, nullptr, nullptr, nullptr, nullptr};
+        DevBuf<Glm5NextDeviceExpert> d_exps(std::vector<Glm5NextDeviceExpert>{exps[0], exps[1]});
+        const int T_b = 7;
+        const std::vector<int> h_ids = {0, 1, 0, 0, 0, 0, 0};  // e=0 has cnt=6 (>4!), e=1 has cnt=1!
+        const auto hxg = to_f16(RandVec(rng, size_t(T_b * I), -0.4f, 0.4f));
+        const auto hxu = to_f16(RandVec(rng, size_t(T_b * I), -0.4f, 0.4f));
+        DevBuf<int> dids(h_ids), dnu(1);
+        DevBuf<__half> dxg(hxg), dxu(hxu);
+        DevBuf<float> dpg_ref(size_t(T_b * O)), dpu_ref(size_t(T_b * O));
+        DevBuf<float> dpg_ar(size_t(T_b * O)), dpu_ar(size_t(T_b * O));
+        DevBuf<float> dpg_dd(size_t(T_b * O)), dpu_dd(size_t(T_b * O));
+        DevBuf<float> dpd_ar(size_t(T_b * O)), dpd_dd(size_t(T_b * O));
+        DevBuf<Glm5NextMoeDedupBucket> dbkts(kGlm5NextMoeDedupMaxBuckets);
+        hipLaunchKernelGGL(Glm5NextMoeDedupSmallBatchKernel, dim3(1), dim3(256), 0, nullptr,
+                           dids.ptr, T_b, dbkts.ptr, dnu.ptr);
+        hipLaunchKernelGGL((Glm5NextMoeDedupHalfGemvKernel<8, true>), dim3(2 * (O / 128), T_b, 1), dim3(256), 0, nullptr,
+                           d_exps.ptr, dbkts.ptr, dnu.ptr, dxg.ptr, dxu.ptr, dpg_ref.ptr, dpu_ref.ptr, I, O, 0, 1);
+        hipLaunchKernelGGL(Glm5NextMoeK25ArFastKernel, dim3(16), dim3(256), 0, nullptr,
+                           d_exps.ptr, dids.ptr, T_b, dxg.ptr, dxu.ptr, dpg_ar.ptr, dpu_ar.ptr, I, O, 0);
+        hipLaunchKernelGGL(Glm5NextMoeK25DedupFastKernel, dim3(16), dim3(256), 0, nullptr,
+                           d_exps.ptr, dbkts.ptr, dnu.ptr, dxg.ptr, dxu.ptr, dpg_dd.ptr, dpu_dd.ptr, I, O, 0);
+        hipLaunchKernelGGL(Glm5NextMoeK25ArFastKernel, dim3(16), dim3(256), 0, nullptr,
+                           d_exps.ptr, dids.ptr, T_b, dxg.ptr, dxg.ptr, dpd_ar.ptr, dpd_ar.ptr, I, O, 1);
+        hipLaunchKernelGGL(Glm5NextMoeK25DedupFastKernel, dim3(16), dim3(256), 0, nullptr,
+                           d_exps.ptr, dbkts.ptr, dnu.ptr, dxg.ptr, dxg.ptr, dpd_dd.ptr, dpd_dd.ptr, I, O, 1);
+        HIP_CHECK(hipDeviceSynchronize());
+        const auto rg = dpg_ref.ToHost(), ru = dpu_ref.ToHost();
+        const auto ag = dpg_ar.ToHost(), au = dpu_ar.ToHost(), dg = dpg_dd.ToHost(), du = dpu_dd.ToHost();
+        const auto ad = dpd_ar.ToHost(), dd = dpd_dd.ToHost();
+        CheckParity("MoeK25 DedupFast gu (cnt=1,6) vs base",
+                    std::max(MaxAbsDiff(rg, dg), MaxAbsDiff(ru, du)), 5.0e-4f);
+        CheckParity("MoeK25 ArFast == DedupFast gu (bits)",
+                    (std::memcmp(ag.data(), dg.data(), ag.size() * sizeof(float)) == 0 &&
+                     std::memcmp(au.data(), du.data(), au.size() * sizeof(float)) == 0) ? 0.0f : 1.0f, 0.0f);
+        CheckParity("MoeK25 ArFast == DedupFast dn (bits)",
+                    std::memcmp(ad.data(), dd.data(), ad.size() * sizeof(float)) == 0 ? 0.0f : 1.0f, 0.0f);
+        CheckParity("MoeK25 DedupFast dn == base (bits)",
+                    std::memcmp(rg.data(), dd.data(), rg.size() * sizeof(float)) == 0 ? 0.0f : 1.0f, 0.0f);
+      }
+    }
   }
 
   std::printf("test_glm5next_gpu_parity: ALL PASS\n");
