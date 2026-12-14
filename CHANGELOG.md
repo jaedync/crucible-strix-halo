@@ -3,6 +3,38 @@
 Releases are numbered `v0.<train>.<fix>`. This file lists the newest release first.
 The same text is in the notes of each release on GitHub.
 
+## v0.44.23 (2026-12-13)
+
+Release v0.44.23 delivers coordinated gfx1151 kernel optimizations across all four model families (GLM-5.3-Flash `+24.9%` `C=1` AR and `+19.3%` `C=1` MTP-3 sampled, Inkling-2-Mini `+23.9%` `B=8 --dflash` greedy and `+5.8%` sampled, Qwen4-35B-A3B `+11.3%` `C=16` greedy mean / `506 tok/s` peak and `+3.5%` sampled with `-6.6%`/`-5.9%` `nostall_ms_pass`, and Qwen3.8-Flash-Next `+4.4%` `16K` prefill, `+5.9%` `C=1` MTP-7, and `+6.4%` `C=8` greedy), standardizes runtime detection, CLI tooling, installer guidance, and setup documentation on ROCm 10.2+ (retiring ROCm 7.2.4 with direct guidance to `./crucible setup --private-runtime yes`), and prints complete failing test output in `rust/test_sanitized.sh`.
+
+### GLM-5.3-Flash channel-staggered EXL3 GEMV and zero-barrier MoE K=25 (`engine/model/glm5next/`, `tests/glm5next/`)
+
+- Added persistent staggered `b128` dense `K=6` GEMV (`Glm5NextExl3StagB128K6Kernel`, `Glm5NextSharedGateUpStagB128K6Kernel`), cooperative/staggered `K=6` decode WMMA down to `O >= 512` (`Glm5NextExl3CoopDecodeWmmaK6Kernel`, `Glm5NextExl3StagDecodeWmmaK6Kernel`), and persistent zero-barrier `K=25` MoE AR/dedup GEMV kernels (`Glm5NextMoeK25ArFastKernel`, `Glm5NextMoeK25DedupFastKernel`) for default decode (`!NumericsExact`), lifting cold `lm_head` bandwidth to `238.0 GB/s` (`96.9%` of the `245.5 GB/s` measured peak).
+- Pipelined GLM verify WMMA input prefetch, specialized 5- and 7-fragment expert tails, padded expanded MLA score rows, and rotated transpose strips across LDS banks.
+- Measured vs `v0.44.22` on `GLM-5.3-Flash` `sc_2.60bpw` (`gfx1151`, ROCm 10.2, `performance` profile): `C=1` AR sampled `15.91 -> 19.87 tok/s` (`+24.93%`), `C=1` MTP-3 sampled `20.48 -> 24.42 tok/s` (`+19.27%`), `C=4` MTP-3 sampled `35.45 -> 40.24 tok/s` (`+13.51%`). Preserves `CRUCIBLE_EXACT=1` bit-exactness.
+
+### Inkling-2-Mini batched multi-stream DFlash2, specialized K=4 MoE, and GPU sampling (`engine/model/inkling2/`, `engine/ffi/inkling2_ffi.hip`, `tests/inkling2/`)
+
+- Added batched multi-stream DFlash2 (`B=2..8` in non-exact mode) across `ProposeDFlashBatchGpu`, `CommitDFlashContextBatchGpu`, multi-row `DFlashWmmaKernel<1/2/4>`, vectorized `DFlashBlockAttnBatchKernel`, register-cached `DFlashTopKChunkKernel`, batched causal target verify (`ForwardVerifySlotBatchOnDevice`, `InklingAttnVerifySlotsWmmaKernel`), `InklingExl3Wmma64ProjKernel`, and `BatchedDFlashStep`.
+- Added specialized EXL3 `K=4` MoE kernels with fused softcapped SwiGLU (`InklingRoutedExl3K4Row1Kernel`, `InklingRoutedExl3K4GroupedKernel` with `ChunkTiles=72` raising occupancy to 3 WGs/CU) with fail-closed launcher precondition guards, inline verify conv staging, and exact GPU argmax/keyed-noise sampling (`SampleLogitsOnGpu`).
+- Measured 2-round ABBA vs `v0.44.22` on `Inkling-2-Mini` `SAGE 4.09 bpw` + `--dflash`: `B=8 --dflash` greedy `153.78 -> 190.59 tok/s` decode (`+23.94%`, `+20.20%` e2e), `B=8 --dflash` sampled `147.48 -> 156.09 tok/s` (`+5.84%`), `B=1 --dflash` `+1.80%` greedy / `+2.75%` sampled, `B=1` AR `+1.25%` / `+1.72%`.
+
+### Qwen4-35B-A3B wide-verify WMMA, pipelined HC, dense Dyn32, and BF16 GDN streaming (`engine/exl3/prefill_linear.h`, `engine/layers/hc_wmma2.h`, `engine/layers/dense_rows.h`, `engine/runtime/batch_spec_forward.h`, `engine/engine.hip`)
+
+- Added 4-tile front-order `VerifyWmmaK6FrontKernel<2>`, Split-K row-major `VerifyWmmaOutSplitK6Kernel`, single-pass `DenseRowsDyn32Kernel` (`R=17..32`), upgraded `HcQ8Wmma32` kernels (`kHcW32Ks=8`, `16 KiB` LDS, 2-stage pipelined `LoadNT`), and enabled `gdn_sc=6` streaming loads/stores for BF16 GDN at `grid.y >= 8`.
+- Measured 2-round ABBA vs `v0.44.22` on `Qwen4-35B-A3B` `4.08 HQ`: `C=16` MTP-7 greedy `436.95 -> 486.40 tok/s` mean (`+11.3%`, peak `506.23 tok/s`, `-6.6%` `nostall_ms_pass`), `C=16` MTP-7 sampled `447.33 -> 463.10 tok/s` (`+3.5%`, `-5.9%` `nostall_ms_pass`).
+
+### Qwen3.8-Flash-Next prefill QSA/GDN/MoE and concurrent decode (`engine/layers/`, `engine/exl3/`, `engine/runtime/`, `engine/engine.hip`)
+
+- Raised Flash-Next `kDefaultPrefillJoinRows` to `3584` for single-launch `16K` prefill, compacted `GdnPrefillWyWmmaKernel` LDS to `25,856 B`, enabled 8-row `QsaUnionBuild8Kernel` + `QsaUnionStage8Kernel` (`59,536 B` LDS, `0` spills), and upgraded `PrefillMoeCombineKernel` with wave-coalesced preload and 4-deep `LoadNT`.
+- Enabled BF16 GDN state default in numerics B (`gdn_sc=6` at `grid.y >= 4`, `CRUCIBLE_EXACT=1` keeps bit-exact FP32), `CRUCIBLE_DRAFT_HEAD=q2` (`n=1..8`), `Front6Kernel<1..4>`, `LinRingRowsDyn32Kernel`, `R=32` packed `C=8` MoE stream-grid with expert-ordered compaction, and coalesced 512 B `LoadNT` in `HcQ8WmmaDots`/`Mix`.
+- Measured paired `A1/B1` vs `v0.44.22` on `Qwen3.8-Flash-Next` `4.05 bpw`: `16K` cold prefill `2,306.1 -> 2,408.3 tok/s` (`+4.43%`), `C=1` AR `+3.01%`, `C=1` MTP-7 greedy `71.09 -> 75.25 tok/s` (`+5.85%`), `C=8` MTP-7 greedy `163.14 -> 173.62 tok/s` (`+6.42%`), and `C=8` MTP-7 sampled `161.83 -> 168.36 tok/s` (`+4.04%`).
+
+### ROCm 10.2+ standardization and sanitized test diagnostics (`tools/crucible_cli/`, `rust/`, `install.sh`, `docs/`)
+
+- Retired ROCm `7.2.4` from tested runtime lists across Python CLI (`rocm.py`, `doctor.py`, `runtime.py`, `cli.py`, `steps.py`, `update.py`), Rust CLI (`rocm_setup.rs`), `install.sh`, and setup documentation (`BUILD.md`, `QUICKSTART.md`, `WHY_CRUCIBLE.md`), guiding machines on older system ROCm (such as `7.x`) to `./crucible setup --private-runtime yes` or ROCm `10.2+`.
+- Updated `rust/test_sanitized.sh` to print complete failing test logs whenever any ASan/UBSan/LSan test binary fails.
+
 ## v0.44.22 (2026-12-13)
 
 Release v0.44.22 fixes two causes of long-context GLM-5.3-Flash watchdog kills and adds silence diagnostics for Issue #83: applying the `gfx1151` runtime memory defaults (`HSA_USERPTR_FOR_PAGED_MEM=0`, `HSA_USE_SVM=0`, `GPU_PINNED_MIN_XFER_SIZE=65536`) across server startup and both `libcrucible_glm5next.so` and `libcrucible_inkling2.so`, pre-allocating concurrent GLM-5.3-Flash MTP rollback buffers at session init, and reporting lock-safe in-flight command and active slot metadata in watchdog silence logs.

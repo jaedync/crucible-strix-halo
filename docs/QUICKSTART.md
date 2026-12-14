@@ -244,7 +244,7 @@ Fallback: if `make` stops with `argument facts drift` (another ROCm build), run 
 **Check:**
 
 ```sh
-test -x build/engine/crucible && build/crucible --version   # expect: crucible 0.44.22 or newer
+test -x build/engine/crucible && build/crucible --version   # expect: crucible 0.44.23 or newer
 ```
 
 ## Step 5: download the 4.05 pack

@@ -28,7 +28,7 @@ build/crucible serve <checkpoint-or-hf-repo> --port 8790
 
 <!-- results:start clone -->
 ```sh
-git clone --branch v0.44.22 https://github.com/jaedync/crucible-strix-halo.git
+git clone --branch v0.44.23 https://github.com/jaedync/crucible-strix-halo.git
 cd crucible-strix-halo
 ./crucible setup
 ```
