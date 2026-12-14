@@ -77,7 +77,7 @@ struct Dsv41HipStream {
   Dsv41HipStream& operator=(const Dsv41HipStream&) = delete;
 };
 
-class DeepseekV41GpuSession final : public SessionBackend {
+class DeepseekV41GpuSession final : public SessionBackend, public EngramTokenMapTarget {
  public:
   struct Slot {
     bool active = false;
@@ -141,6 +141,32 @@ class DeepseekV41GpuSession final : public SessionBackend {
 
   SessionInfo Info() const override { return info_; }
   bool Poisoned() const override { return poisoned_; }
+
+  void SetEngramTokenMap(std::vector<int> token_map) override {
+    std::lock_guard<std::mutex> model_lk(*model_mu_);
+    CheckNotPoisoned();
+    if (token_map.size() != static_cast<size_t>(cfg_.geom.vocab_size)) {
+      throw Failure(CRUCIBLE_E_INVALID_ARGUMENT,
+                    "deepseekv41 gpu set_engram_token_map: map length must equal vocab_size");
+    }
+    const int cvocab = cfg_.geom.engram_compressed_vocab_size;
+    for (int cid : token_map) {
+      if (cid < 0 || cid >= cvocab) {
+        throw Failure(CRUCIBLE_E_INVALID_ARGUMENT,
+                      "deepseekv41 gpu set_engram_token_map: compressed token id out of range");
+      }
+    }
+    for (const Slot& sl : slots_) {
+      if (sl.active) {
+        throw Failure(CRUCIBLE_E_INVALID_ARGUMENT,
+                      "deepseekv41 gpu set_engram_token_map: cannot update while requests are active");
+      }
+    }
+    engram_token_map_ = std::move(token_map);
+    for (Slot& sl : slots_) {
+      sl.dev_state.engram_hash.Init(cfg_, engram_token_map_);
+    }
+  }
 
   Events Open(uint64_t id, const OpenRequest& request) override {
     CheckNotPoisoned();
@@ -545,6 +571,7 @@ class DeepseekV41GpuSession final : public SessionBackend {
   bool poisoned_ = false;
   SessionInfo info_;
   std::vector<Slot> slots_;
+  std::vector<int> engram_token_map_;
   uint64_t next_gen_ = 0;
 };
 

@@ -368,6 +368,55 @@ int main(int argc, char** argv) {
     }
   }
 
+  // Regression: set_engram_token_map installs valid compressed vocab map and fails closed on invalid maps.
+  {
+    std::vector<std::string> elines;
+    const char* e_argv[] = {"--ctx", "128", "--streams", "1"};
+    crucible_serve_cfg_t ec{};
+    ec.struct_size = sizeof(ec);
+    ec.checkpoint = valid_str.c_str();
+    ec.args = e_argv;
+    ec.n_args = 4;
+    crucible_serve_t* es = nullptr;
+    int32_t eexit = -1;
+    CHECK(vt.serve_start(&ec, &CollectLine, &elines, &es, &eexit) == CRUCIBLE_OK);
+    if (es) {
+      CHECK(!elines.empty() && elines[0].find("\"engram_token_map\":true") != std::string::npos);
+      std::string good_ids = "[";
+      for (int k = 0; k < 256; ++k) {
+        if (k > 0) good_ids += ',';
+        good_ids += std::to_string((k * 7) % 64);
+      }
+      good_ids += "]";
+      const std::string good_cmd = R"({"op":"set_engram_token_map","ids":)" + good_ids + "}";
+      const size_t before_good = elines.size();
+      CHECK(vt.serve_command(es, good_cmd.c_str(), good_cmd.size()) == CRUCIBLE_OK);
+      bool good_ok = false;
+      for (size_t i = before_good; i < elines.size(); ++i) {
+        CHECK(elines[i].find("\"event\":\"error\"") == std::string::npos);
+        if (elines[i].find("\"event\":\"batch_end\"") != std::string::npos &&
+            elines[i].find("\"op\":\"set_engram_token_map\"") != std::string::npos) {
+          good_ok = true;
+        }
+      }
+      CHECK(good_ok);
+
+      const std::string bad_len = R"({"op":"set_engram_token_map","ids":[0,1,2]})";
+      const size_t before_bad = elines.size();
+      CHECK(vt.serve_command(es, bad_len.c_str(), bad_len.size()) == CRUCIBLE_OK);
+      bool saw_bad_err = false;
+      for (size_t i = before_bad; i < elines.size(); ++i) {
+        if (elines[i].find("\"event\":\"error\"") != std::string::npos) saw_bad_err = true;
+      }
+      CHECK(saw_bad_err);
+
+      const std::string sd = R"({"op":"shutdown"})";
+      CHECK(vt.serve_command(es, sd.c_str(), sd.size()) == CRUCIBLE_OK);
+      CHECK(vt.serve_stop(es, &eexit) == CRUCIBLE_OK);
+      CHECK(eexit == 0);
+    }
+  }
+
   // Unknown serve flag must fail closed.
   {
     const char* bad_argv[] = {"--ctx", "128", "--streams", "1", "--unknown-flag", "1"};

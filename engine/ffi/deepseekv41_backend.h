@@ -110,7 +110,15 @@ inline crucible::sampling::Options SamplingOptionsFromRequest(const OpenRequest&
   return o;
 }
 
-class DeepseekV41HostSession final : public SessionBackend {
+// Internal deepseekv41-only session extension for installing the tokenizer-derived compressed Engram token map
+// without widening the cross-family SessionBackend ABI.
+class EngramTokenMapTarget {
+ public:
+  virtual ~EngramTokenMapTarget() = default;
+  virtual void SetEngramTokenMap(std::vector<int> token_map) = 0;
+};
+
+class DeepseekV41HostSession final : public SessionBackend, public EngramTokenMapTarget {
  public:
   struct Slot {
     bool active = false;
@@ -161,6 +169,30 @@ class DeepseekV41HostSession final : public SessionBackend {
 
   SessionInfo Info() const override { return info_; }
   bool Poisoned() const override { return false; }
+
+  void SetEngramTokenMap(std::vector<int> token_map) override {
+    if (token_map.size() != static_cast<size_t>(cfg_.geom.vocab_size)) {
+      throw Failure(CRUCIBLE_E_INVALID_ARGUMENT,
+                    "deepseekv41 set_engram_token_map: map length must equal vocab_size");
+    }
+    const int cvocab = cfg_.geom.engram_compressed_vocab_size;
+    for (int cid : token_map) {
+      if (cid < 0 || cid >= cvocab) {
+        throw Failure(CRUCIBLE_E_INVALID_ARGUMENT,
+                      "deepseekv41 set_engram_token_map: compressed token id out of range");
+      }
+    }
+    for (const Slot& sl : slots_) {
+      if (sl.active) {
+        throw Failure(CRUCIBLE_E_INVALID_ARGUMENT,
+                      "deepseekv41 set_engram_token_map: cannot update while requests are active");
+      }
+    }
+    engram_token_map_ = std::move(token_map);
+    for (Slot& sl : slots_) {
+      if (model_) sl.cpu_state.engram_hash.Init(cfg_, engram_token_map_);
+    }
+  }
 
   Events Open(uint64_t id, const OpenRequest& request) override {
     if (request.ids.empty()) {
@@ -495,6 +527,7 @@ class DeepseekV41HostSession final : public SessionBackend {
   std::shared_ptr<const crucible::deepseekv41::DeepseekV41DsparkCpuModel> dspark_;
   SessionInfo info_;
   std::vector<Slot> slots_;
+  std::vector<int> engram_token_map_;
   uint64_t next_gen_ = 0;
 };
 
@@ -643,7 +676,7 @@ class DeepseekV41HostServe final : public ServeBackend {
          std::to_string(ei.eos) + R"(,"layers":)" + std::to_string(ei.layers) + R"(,"streams":)" +
          std::to_string(si.slots) + R"(,"prefill_rows":)" + std::to_string(ei.prefill_rows) +
          R"(,"slot_contexts":)" + slot_ctxs + R"(,"slot_bytes":)" + std::to_string(slot_bytes) +
-         R"(,"has_vision":false,"ping":true,"cache_tail":false,"prefill_interleave":false,"line_bytes":)" +
+         R"(,"has_vision":false,"ping":true,"engram_token_map":true,"cache_tail":false,"prefill_interleave":false,"line_bytes":)" +
          std::to_string(kDsv41ServeLineBytes) + R"(,"model":{"arch":"deepseek_v41","vocab":)" +
          std::to_string(ei.vocab) + R"(,"eos":)" + std::to_string(ei.eos) + R"(,"layers":)" +
          std::to_string(ei.layers) + R"(,"hidden":)" + std::to_string(ei.hidden) + "}}");
@@ -655,6 +688,8 @@ class DeepseekV41HostServe final : public ServeBackend {
     std::string op;
     uint64_t req_id = 0;
     std::vector<uint64_t> req_ids;
+    std::vector<int> token_map_ids;
+    bool has_token_map_ids = false;
     OpenRequest open_req;
     open_req.max_tokens = 32;
     bool has_open = false;
@@ -703,6 +738,12 @@ class DeepseekV41HostServe final : public ServeBackend {
             s.Separator(']');
           }
           s.Expect(']');
+        } else if (k == "ids") {
+          has_token_map_ids = true;
+          const auto arr = s.IntArray();
+          token_map_ids.clear();
+          token_map_ids.reserve(arr.size());
+          for (int64_t v : arr) token_map_ids.push_back(read_i32(v, "ids"));
         } else if (k == "request") {
           has_open = true;
           bool explicit_default_stop = false;
@@ -791,12 +832,20 @@ class DeepseekV41HostServe final : public ServeBackend {
         emit_end(op);
         return std::nullopt;
       }
-      if (op == "shutdown") {
+      if (op == "set_engram_token_map") {
+        if (!has_token_map_ids) {
+          throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "deepseekv41 serve: set_engram_token_map requires ids");
+        }
+        auto* target = dynamic_cast<EngramTokenMapTarget*>(session_.get());
+        if (!target) {
+          throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "deepseekv41 serve: session does not support set_engram_token_map");
+        }
+        target->SetEngramTokenMap(std::move(token_map_ids));
+      } else if (op == "shutdown") {
         stopped_ = true;
         emit_end(op);
         return std::nullopt;
-      }
-      if (op == "open") {
+      } else if (op == "open") {
         open_recoverable = true;
         if (!has_open || req_id == 0) throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "deepseekv41 serve: invalid open");
         EmitEvents(session_->Open(req_id, open_req));

@@ -24,7 +24,9 @@ use regex::Regex;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use tokenizers::Tokenizer;
+use tokenizers::normalizers::replace::ReplacePattern;
+use tokenizers::normalizers::{Lowercase, NormalizerWrapper, Replace, Sequence, Strip, StripAccents, NFD, NFKC};
+use tokenizers::{NormalizedString, Normalizer, Tokenizer};
 
 pub use dsml::{
     closed_json, hold_block_open, param_value, parse_dsml_block, parse_dsml_reply, schema_types, typed_value,
@@ -958,6 +960,55 @@ impl DeepseekV41Tokenizer {
             return Ok(String::new());
         }
         self.pair.full.decode(ids, false).map_err(|e| Error::Tokenizer(e.to_string()))
+    }
+
+    /// Build the deterministic Engram compressed token lookup matching upstream
+    /// `deepseek-ai/DeepSeek-V4.1-Flash-1214/inference/engram.py::build_compressed_token_map`.
+    ///
+    /// Returns `(lookup, compressed_vocab_size)` where `lookup.len() == vocab_size` and
+    /// every token ID maps into `0..compressed_vocab_size`.
+    pub fn build_engram_token_map(&self) -> Result<(Vec<i32>, usize)> {
+        const SENTINEL: &str = "\u{e000}";
+        let mk_replace = |pattern: ReplacePattern, content: &str| -> Result<NormalizerWrapper> {
+            Replace::new(pattern, content)
+                .map(NormalizerWrapper::Replace)
+                .map_err(|e| Error::Tokenizer(e.to_string()))
+        };
+        let normalizer = Sequence::new(vec![
+            NormalizerWrapper::NFKC(NFKC),
+            NormalizerWrapper::NFD(NFD),
+            NormalizerWrapper::StripAccents(StripAccents),
+            NormalizerWrapper::Lowercase(Lowercase),
+            mk_replace(ReplacePattern::Regex(r"[ \t\r\n]+".into()), " ")?,
+            mk_replace(ReplacePattern::Regex(r"^ $".into()), SENTINEL)?,
+            NormalizerWrapper::StripNormalizer(Strip::new(true, true)),
+            mk_replace(ReplacePattern::String(SENTINEL.into()), " ")?,
+        ]);
+
+        let vocab_size = self.pair.full.get_vocab_size(true);
+        let mut key_to_new: HashMap<String, i32> = HashMap::with_capacity(vocab_size);
+        let mut lookup: Vec<i32> = Vec::with_capacity(vocab_size);
+        for token_id in 0..vocab_size {
+            let tid = token_id as u32;
+            let text = self.pair.full.decode(&[tid], false).map_err(|e| Error::Tokenizer(e.to_string()))?;
+            let key = if text.contains('\u{fffd}') {
+                self.pair.full.id_to_token(tid).unwrap_or_default()
+            } else {
+                let mut ns = NormalizedString::from(text.as_str());
+                normalizer.normalize(&mut ns).map_err(|e| Error::Tokenizer(e.to_string()))?;
+                let normalized = ns.get();
+                if normalized.is_empty() {
+                    text
+                } else {
+                    normalized.to_owned()
+                }
+            };
+            let next_id = i32::try_from(key_to_new.len())
+                .map_err(|_| Error::Tokenizer("Engram compressed vocab exceeds i32 range.".into()))?;
+            let new_id = *key_to_new.entry(key).or_insert(next_id);
+            lookup.push(new_id);
+        }
+        Ok((lookup, key_to_new.len()))
     }
 }
 
