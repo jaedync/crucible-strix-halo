@@ -106,9 +106,10 @@ int main() {
   assert(PrefillLaunchSetting("8192+128", 4096) == 8192);
   assert(PrefillJoinSetting("8192+128", 4096) == 128);
   assert(PrefillJoinSetting("16384+4095", 4096) == 4095);
-  assert(PrefillJoinSetting(nullptr, 4096) == 128 && kDefaultPrefillJoinRows == 128);  // the default is "16384+128"
+  assert(PrefillJoinSetting(nullptr, 4096) == kDefaultPrefillJoinRows);
   assert(PrefillJoinSetting(nullptr, 2048) == 0 && PrefillJoinSetting(nullptr, 0) == 0);  // other grids: no join
-  assert(PrefillLaunchSetting(nullptr, 4096) + PrefillJoinSetting(nullptr, 4096) == 16512);
+  assert(PrefillLaunchSetting(nullptr, 4096) + PrefillJoinSetting(nullptr, 4096) ==
+         kDefaultPrefillLaunchRows + kDefaultPrefillJoinRows);
   assert(PrefillJoinSetting("8192", 4096) == 0);
   assert(PrefillJoinSetting("4096", 4096) == 0);
   for (const char* bad : {"8192+", "8192+0", "8192+-5", "8192++5", "8192+4096", "4096+128", "32768+1", "8192+12x",

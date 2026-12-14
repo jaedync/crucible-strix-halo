@@ -163,7 +163,6 @@ __global__ void __launch_bounds__(512) PrefillMoeFxPlanKernel(PrefillMoe a,
   const int sh_tiles=(R+T-1)/T;
   const int sh_xs=2*((R+15)/16);
   const int per_down=kMoeDownGroups/PrefillMoeNb(a);
-#ifdef QWEN4_MODEL_TARGET
   if (e < kExperts) {
     PrefillFxUnits(a,e,M,ut,ux);
     PrefillDownItemsOrdered(a,e,M,ut);
@@ -175,18 +174,6 @@ __global__ void __launch_bounds__(512) PrefillMoeFxPlanKernel(PrefillMoe a,
     a.item_counts[1]=(tiles+sh_tiles)*per_down;
     a.fx_count[0]=0; a.fx_count[1]=0; a.fx_count[2]=xs+sh_xs;
   }
-#else
-  if (e < kExperts) {
-    PrefillFxUnits(a,e,M,ut,ux);
-    PrefillDownItems(a,e,M);
-  }
-  if (e==0) {
-    PrefillFxUnits(a,kExperts,R,tiles,xs);
-    PrefillDownItems(a,kExperts,R);
-    a.item_counts[0]=(tiles+sh_tiles)*PrefillGateUpPer(a);
-    a.fx_count[0]=0; a.fx_count[1]=0; a.fx_count[2]=xs+sh_xs;
-  }
-#endif
 }
 
 __global__ void __launch_bounds__(256) PrefillMoeInputKernel(PrefillMoe a) {
@@ -739,10 +726,12 @@ __global__ void __launch_bounds__(256) PrefillMoeMidKernel(PrefillMoe a) {
 
 // LinOutBlock (S = 1) over an fp16 partial: 0 + p, then the same transform. Wht128Dpp gives Wht128's bits
 // without the ds_bpermute round trips; the combine calls it with whole waves.
-__device__ __forceinline__ void LinOutBlockHalf(const LinJob& j, int r, int blk, float v[4]) {
-  const int c0 = blk * 128 + (threadIdx.x & 31) * 4;
-  const uint2 pw = *reinterpret_cast<const uint2*>(reinterpret_cast<const __half*>(j.partial) + (size_t)r * j.O + c0);
-  const uint2 sw = *reinterpret_cast<const uint2*>(&j.svh[c0]);
+__device__ __forceinline__ uint2 MoeCombLoadNT64(const void* p) {
+  using U32x2 = uint32_t __attribute__((ext_vector_type(2)));
+  const U32x2 v = __builtin_nontemporal_load(reinterpret_cast<const U32x2*>(p));
+  return make_uint2(v.x, v.y);
+}
+__device__ __forceinline__ void LinOutBlockHalfFromWords(uint2 pw, uint2 sw, float v[4]) {
   const float2 p01 = __half22float2(*reinterpret_cast<const __half2*>(&pw.x));
   const float2 p23 = __half22float2(*reinterpret_cast<const __half2*>(&pw.y));
   v[0] = 0.f + p01.x;
@@ -757,6 +746,12 @@ __device__ __forceinline__ void LinOutBlockHalf(const LinJob& j, int r, int blk,
   v[2] *= kHadNorm * s23.x;
   v[3] *= kHadNorm * s23.y;
 }
+__device__ __forceinline__ void LinOutBlockHalf(const LinJob& j, int r, int blk, float v[4]) {
+  const int c0 = blk * 128 + (threadIdx.x & 31) * 4;
+  const uint2 pw = *reinterpret_cast<const uint2*>(reinterpret_cast<const __half*>(j.partial) + (size_t)r * j.O + c0);
+  const uint2 sw = *reinterpret_cast<const uint2*>(&j.svh[c0]);
+  LinOutBlockHalfFromWords(pw, sw, v);
+}
 
 // HALF: the down projection stored pd as fp16 (approved prefill numerics).
 // STORE_Y (ablation.h): store y to H as [R][kHidden]; post and ldh are unused.
@@ -769,16 +764,51 @@ __global__ void __launch_bounds__(256) PrefillMoeCombineKernel(PrefillMoe a,
   if (w>=a.dispatch.rows*kCombBlocks) return;
   const int r=w/kCombBlocks, blk=w%kCombBlocks;
   float y[4]={};
-  for (int k=0; k<kSlots; ++k) {
-    const int pair=r*kTopK+k;
-    const int e=k<kTopK ? PrefillUniform(a.dispatch.selected[pair]) : kExperts;
-    const int local=k<kTopK ? PrefillUniform(a.inverse[pair]-a.dispatch.offsets[e]) : r;
-    float v[4];
-    if constexpr (HALF) LinOutBlockHalf(a.down[e],local,blk,v);
-    else LinOutBlock(a.down[e],local,blk,v);
-    const float weight=weights[r*kSlots+k];
+  if constexpr (HALF) {
+    // Coalesced wave-wide metadata preload + 4-deep non-temporal pd loads keep 923 MB/layer
+    // of one-use pd out of MALL and hide pointer-chase + DRAM latency (bit-exact k=0..kSlots-1 order).
+    const int c0 = blk * 128 + lane * 4;
+    const int sel_lane = lane < kTopK ? a.dispatch.selected[r * kTopK + lane] : kExperts;
+    const int inv_lane = lane < kTopK ? a.inverse[r * kTopK + lane] : r;
+    const float wt_lane = lane < kSlots ? weights[r * kSlots + lane] : 0.f;
+    const int off_lane = lane < kTopK ? a.dispatch.offsets[sel_lane] : 0;
+    const int loc_lane = lane < kTopK ? (inv_lane - off_lane) : r;
+    for (int k0 = 0; k0 < kSlots; k0 += 4) {
+      uint2 pw[4], sw[4];
+      float wt[4];
 #pragma unroll
-    for (int i=0; i<4; ++i) y[i]+=weight*v[i];
+      for (int q = 0; q < 4; ++q) {
+        const int k = k0 + q;
+        if (k < kSlots) {
+          const int e = PrefillUniform(__shfl(sel_lane, k));
+          const int local = PrefillUniform(__shfl(loc_lane, k));
+          wt[q] = __shfl(wt_lane, k);
+          const LinJob& j = a.down[e];
+          pw[q] = MoeCombLoadNT64(reinterpret_cast<const __half*>(j.partial) + (size_t)local * j.O + c0);
+          sw[q] = *reinterpret_cast<const uint2*>(&j.svh[c0]);
+        }
+      }
+#pragma unroll
+      for (int q = 0; q < 4; ++q) {
+        if (k0 + q < kSlots) {
+          float v[4];
+          LinOutBlockHalfFromWords(pw[q], sw[q], v);
+#pragma unroll
+          for (int i = 0; i < 4; ++i) y[i] += wt[q] * v[i];
+        }
+      }
+    }
+  } else {
+    for (int k=0; k<kSlots; ++k) {
+      const int pair=r*kTopK+k;
+      const int e=k<kTopK ? PrefillUniform(a.dispatch.selected[pair]) : kExperts;
+      const int local=k<kTopK ? PrefillUniform(a.inverse[pair]-a.dispatch.offsets[e]) : r;
+      float v[4];
+      LinOutBlock(a.down[e],local,blk,v);
+      const float weight=weights[r*kSlots+k];
+#pragma unroll
+      for (int i=0; i<4; ++i) y[i]+=weight*v[i];
+    }
   }
   const int c=blk*128+lane*4;
   if constexpr (STORE_Y) {

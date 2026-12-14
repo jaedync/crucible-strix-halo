@@ -27,7 +27,7 @@ constexpr bool PrefillMoeTileKmax(int kmax) {
 constexpr int kPrefillMoeTileRows = 3072;
 constexpr bool PrefillMoePcKmax(int kmax) { return kmax == 5 || kmax == 6 || kmax == 7 || kmax == 8; }
 #else
-constexpr int kPrefillMoeTileRows = 8192;
+constexpr int kPrefillMoeTileRows = 1536;
 constexpr bool PrefillMoePcKmax(int kmax) { return kmax == 5 || kmax == 6; }
 #endif
 constexpr bool PrefillMoeTileLaunch(int rows) { return rows >= kPrefillMoeTileRows; }

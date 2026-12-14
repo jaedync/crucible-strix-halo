@@ -282,11 +282,8 @@ void TestInPlace48HeadRoundTripInvariant() {
 void TestSwitchSemantics() {
   unsetenv("CRUCIBLE_EXACT");
   unsetenv("CRUCIBLE_GDN_STATE_BF16");
-#ifdef QWEN4_MODEL_TARGET
   assert(GdnStateBf16On());
-#else
-  assert(!GdnStateBf16On());
-#endif
+  assert(!GdnStateBf16On(/*use_pgdn=*/true));
 
   setenv("CRUCIBLE_GDN_STATE_BF16", "0", 1);
   assert(!GdnStateBf16On());

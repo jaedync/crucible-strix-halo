@@ -32,8 +32,11 @@ inline constexpr int PackedPassRowCap(int pass_rows, int wide_from, int decoders
   if (wide_from <= 0) return pass_rows;
 #ifdef QWEN4_MODEL_TARGET
   if (decoders >= kBatchedMtpDecoders && pass_rows > kMaxRows) return kPackedRows;
-#endif
   if (decoders == kArDecoders && decoders >= wide_from) return pass_rows;
+#else
+  if (decoders == kArDecoders && decoders >= wide_from)
+    return pass_rows > kMaxRows ? kPackedRows : pass_rows;
+#endif
   if (decoders >= kArDecoders) return decoders;
   return decoders < wide_from ? kMaxRows : pass_rows;
 }

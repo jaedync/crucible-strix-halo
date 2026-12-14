@@ -60,9 +60,7 @@
 #include "layers/dense_rows.h"
 #include "exl3/exl3_ring.h"
 #include "exl3/ring_rows.h"
-#ifdef QWEN4_MODEL_TARGET
 #include "exl3/front6.h"
-#endif
 #include "runtime/pass_rows.h"
 #include "runtime/verify_dispatch.h"
 
@@ -389,8 +387,7 @@ class Engine {
     RebuildDraftHead();
     std::fprintf(stderr, "draft head %d tokens, %.2f MB, original EXL3 blocks\n",
                  draft_head_.O, (double)draft_head_.O * (m_.head.I * m_.head.K / 8 + 2) / 1e6);
-    // CRUCIBLE_DRAFT_HEAD=q4|q2 (draft_quant.h): on Qwen4 defaults to q2 and supports adaptive block append.
-#ifdef QWEN4_MODEL_TARGET
+    // CRUCIBLE_DRAFT_HEAD=q4|q2 (draft_quant.h): defaults to q2 and supports adaptive block append.
     const int exl3_q_bits = [] {
       const char* raw = crucible::SwitchText("CRUCIBLE_DRAFT_HEAD");
       if (!raw || !*raw) return 2;
@@ -404,14 +401,6 @@ class Engine {
       std::fprintf(stderr, "draft head q%d (CRUCIBLE_DRAFT_HEAD): %d tokens, %.2f MB coarse copy, %d blocks rescored\n",
                    exl3_q_bits, draft_q_->Vocabulary(), draft_q_->Bytes() / 1e6, kDraftQBlocks);
     }
-#else
-    if (draft_q_bits_ && !adapt) {
-      draft_q_ = std::make_unique<DraftQuantHead>(m_.head, block_head_->Weights(), blocks, draft_q_bits_);
-      HIP_OK(hipDeviceSynchronize());
-      std::fprintf(stderr, "draft head q%d (CRUCIBLE_DRAFT_HEAD): %d tokens, %.2f MB coarse copy, %d blocks rescored\n",
-                   draft_q_bits_, draft_q_->Vocabulary(), draft_q_->Bytes() / 1e6, kDraftQBlocks);
-    }
-#endif
   }
 
   void ObserveDraft(const int* tokens, int count) {
@@ -2652,11 +2641,7 @@ class Engine {
   // True when an EXL3 dense group in wide verify fits the fused packed WMMA path:
   // Qwen4 uses R > 16 (RM=2); Flash-Next uses R > 8 (RM=1 for R=9..16, RM=2 for R=17..32).
   static bool CanUseVerifyWmma(const std::vector<LinJob>& jobs, const std::vector<int>& front_s) {
-#ifdef QWEN4_MODEL_TARGET
     constexpr int kMinWmmaRows = ring_rows::kRingChunkRows;
-#else
-    constexpr int kMinWmmaRows = kMaxRows;
-#endif
     if (NumericsExact() || jobs.empty() || jobs[0].R <= kMinWmmaRows) return false;
     std::vector<int> widths;
     widths.reserve(jobs.size());
@@ -2994,12 +2979,10 @@ class Engine {
   void RunGroup(const Group& g, bool in, bool out) {
     const bool fi = in && (g.fuse & 1), fo = out && (g.fuse & 2);
     if (in && !fi) LinInKernel<<<(g.nin + 7) / 8, 256>>>(g.d_jobs, g.d_in, g.nin);
-#ifdef QWEN4_MODEL_TARGET
     if (!in && fo && ReadsFront(g) && g.jobs.size() == 1 && g.jobs.front().dst && Front6Fits(g.jobs.front(), g.R)) {
       LaunchFront6(g.R, g.d_front, g.d_items, g.nitems, g.lds);
       return;
     }
-#endif
 #ifdef MODULAR_BUILD
     const bool front = ReadsFront(g);
     const LinJob* jobs = front ? g.d_front : g.d_jobs;
@@ -3613,7 +3596,7 @@ class Engine {
     }
     return bits;
   }
-  const int draft_q_bits_ = DraftHeadBits();
+  [[maybe_unused]] const int draft_q_bits_ = DraftHeadBits();
   // CRUCIBLE_DRAFT_CHAIN (draft_chain_switch.h): proposer-only changes to the MTP draft calls.
   static DraftChain DraftChainFromEnv() {
     DraftChain d;

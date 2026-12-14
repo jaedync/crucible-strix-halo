@@ -72,9 +72,9 @@ constexpr int kPrefillHalfMinRows = 1024;
 constexpr bool PrefillHalfWidthSupported(int K) { return K >= 3 && K <= 8; }
 constexpr int PrefillMoeRowTiles(int R) { return R >= 1024 ? 6 : (R >= 512 ? 4 : 2); }
 #else
-constexpr int kPrefillHalfMinRows = 2048;
+constexpr int kPrefillHalfMinRows = 1024;
 constexpr bool PrefillHalfWidthSupported(int K) { return K >= 3 && K <= 6; }
-constexpr int PrefillMoeRowTiles(int R) { return R >= 1024 ? 6 : 2; }
+constexpr int PrefillMoeRowTiles(int R) { return R >= 1024 ? 6 : (R >= 512 ? 4 : 2); }
 #endif
 constexpr bool PrefillHalfGroupAllowed(bool has_dst, bool fused, int wide) {
   return has_dst && fused && (wide == 0 || PrefillHalfWidthSupported(wide));

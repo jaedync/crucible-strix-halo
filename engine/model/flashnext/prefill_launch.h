@@ -30,7 +30,14 @@ constexpr int kDefaultPrefillLaunchRows = 16384;
 // Join rows when CRUCIBLE_PF_LAUNCH_ROWS is unset (x4-tail): a cold prompt's last partial chunk
 // of up to this many rows joins the last launch ("16384+128"; the daily env pins its own value). A set value
 // without "+T" ("8192") has no join; "4096" turns the merge and the join off.
+#ifdef QWEN4_MODEL_TARGET
 constexpr int kDefaultPrefillJoinRows = 128;
+#else
+// Join tails up to 3,584 rows on Flash-Next (19,968 room rows, +470 MiB arena):
+// 16K cold prompts (17,943 tok) run in 1 launch and 32K (35,863 tok) in 2 launches,
+// saving an entire 60.87 GB cold routed-expert DRAM read per avoided tail launch.
+constexpr int kDefaultPrefillJoinRows = 3584;
+#endif
 constexpr int kDefaultPrefillLaunchGrid = 4096;
 
 // A tail of at most this many rows runs the small-row kernels alone (Engine::Prefill: fp32 x, PleMixKernel), and in

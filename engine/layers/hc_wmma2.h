@@ -855,7 +855,12 @@ __global__ void __launch_bounds__(128) HcQ8WmmaDotsKernel(
   if (nt * 16 >= M) return;
 
   const int j_base = (s * kHidden + kc * KC) / 16;
-  const uint4* qp = reinterpret_cast<const uint4*>(fnq) + ((size_t)nt * (kWide / 16) + j_base) * 16 + row;
+  const int half = lane >> 4;
+  // Fragment-order fnq tiles are padded to full 16-row tiles, so pairs of adjacent K tiles
+  // (2p, 2p+1) form contiguous 512 B blocks: lanes 0..15 load tile 2p and lanes 16..31 load
+  // tile 2p+1 in one coalesced 512 B LoadNT (halving VMEM instructions and eliminating duplicate
+  // half-wave NT traffic), then __shfl_xor(..., 16) broadcasts both tiles to all 32 lanes.
+  const uint4* qp_base = reinterpret_cast<const uint4*>(fnq) + ((size_t)nt * (kWide / 16) + j_base) * 16;
   const _Float16* sp = reinterpret_cast<const _Float16*>(fnq + Hc8ScaleOffset(M, kWide)) +
                        (size_t)m * (kWide / G) + (j_base >> 2);
   const bool live0 = row < R;
@@ -864,22 +869,40 @@ __global__ void __launch_bounds__(128) HcQ8WmmaDotsKernel(
   const int r1_sw = (16 + row) & 7;
   typedef unsigned U4 __attribute__((ext_vector_type(4)));
 
+  auto load_grp = [&](int grp, uint4& q01, uint4& q23, _Float16& sc) {
+    q01 = LoadNT(qp_base + (grp * 4 + 0) * 16 + lane);
+    q23 = LoadNT(qp_base + (grp * 4 + 2) * 16 + lane);
+    sc = active ? sp[grp] : (_Float16)0;
+  };
+  auto split_pair = [&](uint4 qpair, uint4& qa, uint4& qb) {
+    const uint32_t p0 = __shfl_xor(qpair.x, 16);
+    const uint32_t p1 = __shfl_xor(qpair.y, 16);
+    const uint32_t p2 = __shfl_xor(qpair.z, 16);
+    const uint32_t p3 = __shfl_xor(qpair.w, 16);
+    const uint4 peer = make_uint4(p0, p1, p2, p3);
+    qa = half ? peer : qpair;
+    qb = half ? qpair : peer;
+  };
+
+  uint4 c01 = {}, c23 = {};
+  _Float16 s_cur = 0;
+  load_grp(0, c01, c23, s_cur);
+
   prefill::F8 acc0 = {}, acc1 = {};
 #pragma unroll 1
   for (int grp = 0; grp < kGrps; ++grp) {
-    uint4 q_cur[4] = {};
-    _Float16 s_cur = 0;
-    if (active) {
-      s_cur = sp[grp];
-#pragma unroll
-      for (int i = 0; i < 4; ++i) q_cur[i] = LoadNT(qp + (grp * 4 + i) * 16);
-    }
+    uint4 n01 = {}, n23 = {};
+    _Float16 s_nxt = 0;
+    if (grp + 1 < kGrps) load_grp(grp + 1, n01, n23, s_nxt);
+    uint4 q_cur[4];
+    split_pair(c01, q_cur[0], q_cur[1]);
+    split_pair(c23, q_cur[2], q_cur[3]);
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
       const int st = grp * 4 + i;
       const int c0 = st * 2;
       const int c1 = c0 + 1;
-      const prefill::H16 bw = Hc8Dequant(q_cur[i], s_cur);
+      const prefill::H16 bw = active ? Hc8Dequant(q_cur[i], s_cur) : prefill::H16{};
       prefill::H16 af0 = {};
       if (live0) {
         U4* ap = reinterpret_cast<U4*>(&af0);
@@ -898,6 +921,9 @@ __global__ void __launch_bounds__(128) HcQ8WmmaDotsKernel(
       }
       __builtin_amdgcn_sched_barrier(0);
     }
+    c01 = n01;
+    c23 = n23;
+    s_cur = s_nxt;
   }
   if (publish && ntg == 0) PublishWeights(upq);
 
@@ -970,10 +996,19 @@ __global__ void __launch_bounds__(256) HcQ8WmmaMixKernel(
   static_assert((ROW_TILES == 1 || ROW_TILES == 2) && kRank % 64 == 0 && (kChunks % 8) == 0 && G == 32 && kStreams == 4);
   const int b = blockIdx.x;
   const int t = threadIdx.x;
-  const int wave = t >> 5, lane = t & 31, row = lane & 15;
+  const int wave = t >> 5, lane = t & 31, half = lane >> 4, row = lane & 15;
   const int s = wave & 3, kh = wave >> 2;
 
   if (publish && b == 0) PublishWeights(upq);
+
+  // Prefetch the first coalesced 512 B upq tile pair while staging ts/inv_s/w1_s into LDS.
+  const int d0 = b * 16;
+  const size_t urow = (size_t)s * kHidden + d0;
+  const uint4* qp_base = reinterpret_cast<const uint4*>(upq) + ((urow / 16) * (kRank / 16) + kh * STEPS) * 16;
+  const _Float16* sp = reinterpret_cast<const _Float16*>(upq + Hc8ScaleOffset(kWide, kRank)) +
+                       (urow + row) * (kRank / G) + kh * NG;
+  uint4 q_cur = LoadNT(qp_base + lane);
+  _Float16 s_cur = sp[0];
 
   __shared__ __align__(16) _Float16 ts[R_CAP][kRank];
   __shared__ float inv_s[R_CAP][kStreams];
@@ -989,7 +1024,7 @@ __global__ void __launch_bounds__(256) HcQ8WmmaMixKernel(
   if (t < R * kStreams) inv_s[t >> 2][t & 3] = inv32[t];
   if (t < kStreams * 16) {
     const int st = t >> 4, ec = t & 15;
-    w1_s[st][ec] = w1[st * kHidden + b * 16 + ec];
+    w1_s[st][ec] = w1[st * kHidden + d0 + ec];
   }
   __syncthreads();
 
@@ -1000,24 +1035,28 @@ __global__ void __launch_bounds__(256) HcQ8WmmaMixKernel(
   const int er = t >> 4, ec = t & 15;
   typedef unsigned U4 __attribute__((ext_vector_type(4)));
 
-  const int d0 = b * 16;
-  const size_t urow = (size_t)s * kHidden + d0;
-  const uint4* qp = reinterpret_cast<const uint4*>(upq) + ((urow / 16) * (kRank / 16) + kh * STEPS) * 16 + row;
-  const _Float16* sp = reinterpret_cast<const _Float16*>(upq + Hc8ScaleOffset(kWide, kRank)) +
-                       (urow + row) * (kRank / G) + kh * NG;
-
   prefill::F8 acc0 = {}, acc1 = {};
 #pragma unroll 1
   for (int gg = 0; gg < NG; ++gg) {
-    const _Float16 sv = sp[gg];
-    const uint4 q0 = LoadNT(qp + (gg * 2) * 16);
-    const uint4 q1 = LoadNT(qp + (gg * 2 + 1) * 16);
+    uint4 q_nxt = {};
+    _Float16 s_nxt = 0;
+    if (gg + 1 < NG) {
+      q_nxt = LoadNT(qp_base + ((gg + 1) * 2) * 16 + lane);
+      s_nxt = sp[gg + 1];
+    }
+    const uint32_t p0 = __shfl_xor(q_cur.x, 16);
+    const uint32_t p1 = __shfl_xor(q_cur.y, 16);
+    const uint32_t p2 = __shfl_xor(q_cur.z, 16);
+    const uint32_t p3 = __shfl_xor(q_cur.w, 16);
+    const uint4 peer = make_uint4(p0, p1, p2, p3);
+    const uint4 q0 = half ? peer : q_cur;
+    const uint4 q1 = half ? q_cur : peer;
 #pragma unroll
     for (int i = 0; i < 2; ++i) {
       const int st = gg * 2 + i;
       const int c0 = kh * (kChunks / 2) + st * 2;
       const int c1 = c0 + 1;
-      const prefill::H16 bw = Hc8Dequant(i == 0 ? q0 : q1, sv);
+      const prefill::H16 bw = Hc8Dequant(i == 0 ? q0 : q1, s_cur);
       prefill::H16 af0 = {};
       if (live0) {
         U4* ap = reinterpret_cast<U4*>(&af0);
@@ -1036,6 +1075,8 @@ __global__ void __launch_bounds__(256) HcQ8WmmaMixKernel(
       }
       __builtin_amdgcn_sched_barrier(0);
     }
+    q_cur = q_nxt;
+    s_cur = s_nxt;
   }
 
   const int d = d0 + ec;
