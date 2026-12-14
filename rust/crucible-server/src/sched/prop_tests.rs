@@ -672,6 +672,29 @@ proptest! {
 }
 
 #[test]
+fn tool_heat_is_independent_of_http_and_engine_finish_order() {
+    use super::slot_lru::SlotFinishReason;
+
+    for early in [false, true] {
+        let mut h = Harness::new(128, &[64]);
+        let job = h.submit(4, 2, None, (0, false, false)).unwrap();
+        h.round();
+        let id = job.get_session_key().unwrap();
+        assert!(h.batch.running(&job));
+        // A client stop string can finish a parsed call while the engine still has a token to emit.
+        if early {
+            h.shared.push_slot_outcome(id, SlotFinishReason::ToolCalls);
+        }
+        h.settle();
+        if !early {
+            h.shared.push_slot_outcome(id, SlotFinishReason::ToolCalls);
+        }
+        h.batch.apply_pending_slot_outcomes();
+        assert_eq!(h.batch.slot_lru.slots()[0].heat, 1, "early={early}");
+    }
+}
+
+#[test]
 fn refused_and_pending_opens_preserve_the_resident_tool_session() {
     use super::slot_lru::SlotFinishReason;
 

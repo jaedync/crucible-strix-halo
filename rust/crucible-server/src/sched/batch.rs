@@ -101,6 +101,7 @@ pub struct LiveRequest {
     pub(super) prefix_cut: usize,
     pub slot_context: i64,
     pub slot_id: Option<usize>,
+    http_outcome: Option<SlotFinishReason>,
     pub restored: bool,
     pub vision_slices: i64,
     pub last_step: Option<f64>,
@@ -121,6 +122,7 @@ impl LiveRequest {
             prefix_cut: 0,
             slot_context: 0,
             slot_id: None,
+            http_outcome: None,
             restored: false,
             vision_slices: 0,
             last_step: None,
@@ -380,8 +382,13 @@ impl Batch {
     }
 
     pub fn apply_pending_slot_outcomes(&mut self) {
-        for (session_key, outcome, at) in self.shared.drain_slot_outcomes() {
-            self.slot_lru.apply_session_outcome(session_key, outcome, at);
+        for (id, outcome, at) in self.shared.drain_slot_outcomes() {
+            // A client stop string can finish the HTTP response before the engine emits done.
+            if let Some(entry) = self.active.get_mut(&id) {
+                entry.http_outcome = Some(outcome);
+            } else {
+                self.slot_lru.apply_session_outcome(id, outcome, at);
+            }
         }
     }
 
@@ -707,8 +714,10 @@ impl Batch {
                         return protocol("The engine returned a non-object batch event.");
                     };
                     let finish_reason = done.get("finish_reason").and_then(Value::as_str);
-                    let has_tool_calls = job.turn_get("tool_calls").is_some_and(|v| v.truthy());
-                    let outcome = SlotFinishReason::from_finish_reason(finish_reason, has_tool_calls);
+                    let outcome = entry.http_outcome.unwrap_or_else(|| {
+                        let has_tool_calls = job.turn_get("tool_calls").is_some_and(|v| v.truthy());
+                        SlotFinishReason::from_finish_reason(finish_reason, has_tool_calls)
+                    });
                     self.slot_lru.finish_request(id, outcome, Some(total_tokens), mono);
                     done.insert("slot_context".into(), Value::Int(slot_context));
                     let stamped = self.shared.stamp(&job, Value::Dict(done));
