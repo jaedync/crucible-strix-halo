@@ -1042,7 +1042,6 @@ __device__ __forceinline__ void GdnGateRow(const GdnPrefill& a, int r, int h, fl
   ss += XorLane<1>(ss); ss += XorLane<2>(ss); ss += XorLane<4>(ss); ss += XorLane<8>(ss); ss += XorLane<16>(ss);
   const float inv = rsqrtf(ss / 128.f + kEps);
   const float z[4] = {zv.x, zv.y, zv.z, zv.w};
-#ifdef QWEN4_MODEL_TARGET
   if (!a.input.suh_out) {
     union { __half h[4]; uint2 u; } out;
 #pragma unroll
@@ -1053,7 +1052,6 @@ __device__ __forceinline__ void GdnGateRow(const GdnPrefill& a, int r, int h, fl
     *reinterpret_cast<uint2*>(a.input.xh_out + OutProjIndex(r, h * 128 + j, a.input.pack_rows, a.input.pack_off)) = out.u;
     return;
   }
-#endif
   // LinInLane<false, true>'s arithmetic, written per element: through LinInLane the fused kernel is
   // 85 us per 2,048-row part slower (bench/gdn_pipe run11; the same values).
   float v[4];

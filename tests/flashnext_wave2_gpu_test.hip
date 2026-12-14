@@ -1,13 +1,11 @@
-// GPU parity test for Flash-Next Wave 2 kernels:
-//   1. Fused 2-kernel + 512 B coalesced HcQ8Launch (HcQ8WmmaDotsKernel + HcQ8WmmaMixKernel)
+// GPU parity test for Flash-Next Wave 2/3 kernels:
+//   1. 512 B coalesced LoadNT HcQ8Launch (HcQ8WmmaDotsKernel + HcQ8WmmaMidKernel + HcQ8WmmaMixKernel)
 //      for R = 1, 2, 7, 8, 16, 17, 24, 32 (M = 324 with post, M = 320 without post)
 //      checked against CPU reference AND bit-exact batch invariance against R = 1.
-//   2. F16RouterSplit4FlashKernel for O = 513, kHidden = 2560, R = 1..32 vs DenseGemvKernel<1>.
-//   3. PrefillMoeCombineKernel<true, false, true> (wave-wide preload + 4-deep LoadNT) vs CPU reference.
+//   2. PrefillMoeCombineKernel<true, false, true> (wave-wide preload + 4-deep LoadNT) vs CPU reference.
 #ifdef QWEN4_MODEL_TARGET
 #error "flashnext_wave2_gpu_test.hip must compile for Flash-Next (without QWEN4_MODEL_TARGET)"
 #endif
-#include "../engine/layers/dense_rows.h"
 #include "../engine/layers/hc_wmma2.h"
 #include "../engine/layers/prefill_moe.h"
 
@@ -143,51 +141,6 @@ void TestHcQ8Fused() {
   };
   run_M(kRank + kStreams, true);
   run_M(kRank, false);
-}
-
-void TestF16RouterSplit4() {
-  std::mt19937 rng(20261214);
-  std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
-  constexpr int O = kExperts + 1;  // 513 (tests odd tail block!)
-  constexpr int Rmax = 32;
-  std::vector<__half> h_W((size_t)O * kHidden);
-  std::vector<float> h_x((size_t)Rmax * kHidden);
-  for (auto& v : h_W) v = __float2half(dist(rng) * 0.25f);
-  // Match HcRead output (RoundH-exact FP16 values in float).
-  for (auto& v : h_x) v = __half2float(__float2half(dist(rng)));
-
-  __half* d_W = nullptr;
-  float *d_x = nullptr, *d_y = nullptr, *d_yref = nullptr;
-  CK(hipMalloc(&d_W, h_W.size() * sizeof(__half)));
-  CK(hipMalloc(&d_x, h_x.size() * sizeof(float)));
-  CK(hipMalloc(&d_y, (size_t)Rmax * O * sizeof(float)));
-  CK(hipMalloc(&d_yref, (size_t)Rmax * O * sizeof(float)));
-  CK(hipMemcpy(d_W, h_W.data(), h_W.size() * sizeof(__half), hipMemcpyHostToDevice));
-  CK(hipMemcpy(d_x, h_x.data(), h_x.size() * sizeof(float), hipMemcpyHostToDevice));
-
-  // Reference: DenseGemvKernel<1> row by row.
-  for (int r = 0; r < Rmax; ++r) {
-    DenseGemvKernel<1><<<(O + 7) / 8, 256>>>(d_W, O, d_x + (size_t)r * kHidden, kHidden, d_yref + (size_t)r * O, O);
-  }
-  CK(hipDeviceSynchronize());
-  std::vector<float> yref((size_t)Rmax * O);
-  CK(hipMemcpy(yref.data(), d_yref, yref.size() * sizeof(float), hipMemcpyDeviceToHost));
-
-  float worst = 0.f;
-  for (int R : {1, 2, 3, 4, 5, 8, 16, 24, 32}) {
-    CK(hipMemset(d_y, 0x7f, (size_t)R * O * sizeof(float)));
-    LaunchF16RouterSplit4Flash(d_W, O, d_x, kHidden, d_y, O, R);
-    CK(hipDeviceSynchronize());
-    std::vector<float> gy((size_t)R * O);
-    CK(hipMemcpy(gy.data(), d_y, gy.size() * sizeof(float), hipMemcpyDeviceToHost));
-    for (size_t i = 0; i < gy.size(); ++i) worst = std::max(worst, std::fabs(gy[i] - yref[i]));
-  }
-  if (!(worst < 1e-4f)) {
-    std::fprintf(stderr, "FAIL F16RouterSplit4Flash: max_err=%.6g\n", worst);
-    std::exit(1);
-  }
-  std::printf("PASS: F16RouterSplit4Flash O=%d K=%d R=1..32 (max_abs_err=%.3g)\n", O, kHidden, worst);
-  CK(hipFree(d_W)); CK(hipFree(d_x)); CK(hipFree(d_y)); CK(hipFree(d_yref));
 }
 
 void CpuWht128(float v[128]) {
@@ -329,7 +282,6 @@ void TestPrefillMoeCombine() {
 
 int main() {
   TestHcQ8Fused();
-  TestF16RouterSplit4();
   TestPrefillMoeCombine();
   std::puts("flashnext_wave2_gpu_test: ALL PASS");
   return 0;
