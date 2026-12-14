@@ -401,16 +401,16 @@ inline Glm5NextWeightArenaPlan PlanGlm5NextWeightArenas(const Glm5NextConfig& cf
   return plan;
 }
 
-// Calibrated per-request adaptive MTP draft depth controller for GLM-5.3-Flash (k in 0..3):
+// Calibrated per-request adaptive MTP draft depth controller for GLM-5.3-Flash (k in 0..7):
 //   - Stage A (ChooseDraftDepth): maximizes expected emitted tokens / relative step cost using per-position
 //     survival probability EMA + periodic upward probe when acceptance recovers.
 //   - Stage B (PruneByConfidence): trims low-probability tail drafts BEFORE the 45-layer trunk verify pass using
 //     top-one probabilities for greedy drafts or measured survival for coupled draws.
-//   - Always respects user's k_cap = min(req.spec, 3) ceiling (and req.spec == 0 => pure AR).
+//   - Always respects user's k_cap = min(req.spec, kMaxDepth) ceiling (and req.spec == 0 => pure AR).
 struct Glm5NextAdaptiveDraftState {
-  static constexpr int kMaxDepth = 3;
+  static constexpr int kMaxDepth = 7;
   static constexpr int kProbeInterval = 12;
-  float survival[kMaxDepth] = {0.90f, 0.72f, 0.56f};
+  float survival[kMaxDepth] = {0.90f, 0.72f, 0.56f, 0.42f, 0.30f, 0.20f, 0.12f};
   int steps_since_probe = 0;
   int full_accept_streak = 0;
 
@@ -418,18 +418,18 @@ struct Glm5NextAdaptiveDraftState {
     if (k <= 0) return 1.0f;
     if (k > kMaxDepth) k = kMaxDepth;
     if (batch_size <= 1) {
-      constexpr float kC1[4] = {1.00f, 1.24f, 1.46f, 1.66f};
+      constexpr float kC1[kMaxDepth + 1] = {1.00f, 1.24f, 1.46f, 1.66f, 1.84f, 2.01f, 2.17f, 2.32f};
       return kC1[k];
     }
     if (batch_size == 2) {
-      constexpr float kC2[4] = {1.00f, 1.28f, 1.54f, 1.80f};
+      constexpr float kC2[kMaxDepth + 1] = {1.00f, 1.28f, 1.54f, 1.80f, 2.04f, 2.26f, 2.48f, 2.68f};
       return kC2[k];
     }
     if (batch_size == 3) {
-      constexpr float kC3[4] = {1.00f, 1.30f, 1.60f, 1.90f};
+      constexpr float kC3[kMaxDepth + 1] = {1.00f, 1.30f, 1.60f, 1.90f, 2.18f, 2.44f, 2.68f, 2.92f};
       return kC3[k];
     }
-    constexpr float kC4[4] = {1.00f, 1.32f, 1.64f, 1.96f};
+    constexpr float kC4[kMaxDepth + 1] = {1.00f, 1.32f, 1.64f, 1.96f, 2.26f, 2.54f, 2.80f, 3.06f};
     return kC4[k];
   }
 
@@ -437,10 +437,10 @@ struct Glm5NextAdaptiveDraftState {
     if (pos < 0) pos = 0;
     if (pos >= kMaxDepth) pos = kMaxDepth - 1;
     if (batch_size <= 1) {
-      constexpr float kFloorC1[kMaxDepth] = {0.18f, 0.28f, 0.36f};
+      constexpr float kFloorC1[kMaxDepth] = {0.18f, 0.28f, 0.36f, 0.40f, 0.42f, 0.44f, 0.46f};
       return kFloorC1[pos];
     }
-    constexpr float kFloorConc[kMaxDepth] = {0.26f, 0.36f, 0.46f};
+    constexpr float kFloorConc[kMaxDepth] = {0.26f, 0.36f, 0.46f, 0.50f, 0.52f, 0.54f, 0.56f};
     return kFloorConc[pos];
   }
 

@@ -455,6 +455,23 @@ int main() {
     const float p_border[3] = {0.22f, 0.90f, 0.90f};
     CHECK(st.PruneByConfidence(p_border, 3, 1) == 1);
     CHECK(st.PruneByConfidence(p_border, 3, 4) == 0);
+
+    // v0.44.26: Adaptive MTP depth up to k=7 climbs on high acceptance and prunes weak tails cleanly.
+    CHECK(Glm5NextAdaptiveDraftState::kMaxDepth == 7);
+    Glm5NextAdaptiveDraftState deep_st;
+    const float high_p7[7] = {0.97f, 0.96f, 0.95f, 0.94f, 0.93f, 0.92f, 0.91f};
+    for (int i = 0; i < 16; ++i) {
+      const int kd = deep_st.ChooseDraftDepth(7, 1);
+      deep_st.Observe(kd, kd, kd, high_p7, 7);
+    }
+    CHECK(deep_st.ChooseDraftDepth(7, 1) == 7);
+    CHECK(deep_st.PruneByConfidence(high_p7, 7, 1) == 7);
+    const float tail_drop7[7] = {0.95f, 0.92f, 0.90f, 0.85f, 0.25f, 0.90f, 0.90f};
+    CHECK(deep_st.PruneByConfidence(tail_drop7, 7, 1) == 4);
+    Glm5NextAdaptiveDraftState prose7;
+    const float prose_p7[7] = {0.82f, 0.40f, 0.25f, 0.20f, 0.15f, 0.10f, 0.10f};
+    for (int i = 0; i < 16; ++i) prose7.Observe(4, 4, 1, prose_p7, 7);
+    CHECK(prose7.ChooseDraftDepth(7, 1) <= 2);
   }
 
   // 8. v0.44.7 Prefill MALL-strip K=6 sizing + MLA chunk=1024 scratch + 4K UMA budget checks.
@@ -510,13 +527,38 @@ int main() {
     CHECK(mla_decode >= size_t(32) * 64u * 512u * 4u);
 
     // Independent lower bound: disjoint stream, KDA, MLA, dense, MoE and shared scratch only.
+    CHECK(Glm5NextRollbackLayout::kMaxDraftTokens == 15);
+    CHECK(Glm5NextLogitRows(1) == 16);
+    CHECK(Glm5NextLogitRows(4) == 16);
+    CHECK(Glm5NextLogitRows(8) == 32);
+    CHECK(Glm5NextLogitRows(20) == 32);
+    // H2 regression: VerifyStep draft-row allocation must stay <= ws_budget even when B < ws_budget < 2 * B!
+    for (int B : {1, 2, 4, 8, 16, 17, 20, 31, 32}) {
+      const int ws_budget = Glm5NextLogitRows(B);
+      const int per_slot_ws = std::max(0, (ws_budget / B) - 1);
+      int used = 0;
+      for (int b = 0; b < B; ++b) {
+        const int avail = std::max(0, (ws_budget - B) - used);
+        const int base_keep = std::min({15, std::max(1, per_slot_ws), avail});
+        used += base_keep;
+      }
+      CHECK(B + used <= ws_budget);
+    }
+    {
+      const Glm5NextRollbackLayout rb_layout(cfg);
+      CHECK(rb_layout.max_drafts_cap == 15);
+      CHECK(rb_layout.n_saved_blocks == 5);
+      CHECK(rb_layout.verify_kda_replay_offset >= rb_layout.verify_snap_offset);
+      CHECK(rb_layout.verify_mla_offset >= rb_layout.verify_kda_replay_offset);
+      CHECK(rb_layout.total_bytes < 270u * 1024u * 1024u);  // Smaller than old 310.5 MiB k=3 layout while supporting k=15!
+    }
     for (int rows : {2048, 4096}) {
       const auto plan = PlanGlm5NextMemoryBytes(cfg, weights_101_3g, reserve_10g, 4, 262144, 2048, rows);
       const size_t minimum = size_t(rows) * 1081344 + (128u << 20);
-      const size_t rollback = 4 * (81330176u + 11 * (4096u + 512u)) + 4096u * 4;
+      const Glm5NextRollbackLayout rb_ref(cfg);
       CHECK(plan.workspace_bytes >= minimum);
-      CHECK(plan.workspace_bytes == (rows == 2048 ? 2580411648ull : 4920988928ull));
-      CHECK(plan.rollback_bytes == 4 * rollback);
+      CHECK(plan.workspace_bytes == (rows == 2048 ? 2580412160ull : 4920989440ull));
+      CHECK(plan.rollback_bytes == 4 * rb_ref.total_bytes);
       CHECK(plan.per_slot_bytes == 1889136640u);
       CHECK(plan.slot_breakdown.TotalBytes() == plan.per_slot_bytes);
       // Each 28x28 tile needs four patches. A rectangular image can use all 5,349 tiles.
@@ -527,9 +569,9 @@ int main() {
       const auto ar = PlanGlm5NextMemoryBytes(cfg, weights_101_3g, reserve_10g, 4, 262144, 2048, rows, no_draft);
       CHECK(ar.rollback_bytes == 0 && ar.total_need_bytes + plan.rollback_bytes == plan.total_need_bytes);
       const auto exact = PlanGlm5NextMemoryBytes(cfg, 0, 0, 4, 262144, 0, rows, {}, 128, true);
-      CHECK(exact.workspace_bytes == (rows == 2048 ? 2714629376ull : 5189424384ull));
+      CHECK(exact.workspace_bytes == (rows == 2048 ? 2714629888ull : 5189424896ull));
       CHECK(plan.total_need_bytes >= plan.weights_bytes + plan.reserve_bytes + plan.slots_total_bytes +
-            plan.conversation_cache_bytes + plan.vision_workspace_bytes + minimum + 4 * rollback);
+            plan.conversation_cache_bytes + plan.vision_workspace_bytes + minimum + 4 * rb_ref.total_bytes);
       CHECK(plan.FitsBudget(plan.total_need_bytes));
       CHECK(!plan.FitsBudget(plan.total_need_bytes - 1));
     }

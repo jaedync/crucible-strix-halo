@@ -306,8 +306,10 @@ std::vector<int> RunGlm5NextMtpDraftChainTu(const Glm5NextDeviceWeights& dw, Glm
 Glm5NextMtpDraftChainResult RunGlm5NextMtpDraftChainProbsTu(const Glm5NextDeviceWeights& dw, Glm5NextDeviceState& st,
                                                             int anchor_token, int max_drafts,
                                                             Glm5NextDeviceWorkspace& ws, bool compute_probs,
-                                                            hipStream_t stream, DraftSelector* selector) {
-  return Glm5NextProposeMtpDraftChainWithProbsGpu(dw, st, anchor_token, max_drafts, ws, compute_probs, stream, selector);
+                                                            hipStream_t stream, DraftSelector* selector,
+                                                            const float* early_stop_floors) {
+  return Glm5NextProposeMtpDraftChainWithProbsGpu(dw, st, anchor_token, max_drafts, ws, compute_probs, stream, selector,
+                                                  early_stop_floors);
 }
 
 std::vector<std::vector<int>> RunGlm5NextMtpDraftBatchChainTu(

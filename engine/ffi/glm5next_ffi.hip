@@ -100,7 +100,8 @@ std::vector<int> RunGlm5NextMtpDraftChainTu(const Glm5NextDeviceWeights& dw, Glm
 Glm5NextMtpDraftChainResult RunGlm5NextMtpDraftChainProbsTu(const Glm5NextDeviceWeights& dw, Glm5NextDeviceState& st,
                                                             int anchor_token, int max_drafts,
                                                             Glm5NextDeviceWorkspace& ws, bool compute_probs,
-                                                            hipStream_t stream, DraftSelector* selector);
+                                                            hipStream_t stream, DraftSelector* selector,
+                                                            const float* early_stop_floors = nullptr);
 
 std::vector<std::vector<int>> RunGlm5NextMtpDraftBatchChainTu(
     const Glm5NextDeviceWeights& dw, const std::vector<Glm5NextDeviceState*>& states,
@@ -193,11 +194,15 @@ struct Glm5NextGpuRequest {
   }
 
   std::vector<int> CopyDraft(int limit, const crucible::glm5next::Glm5NextConfig& cfg) const {
-    if (!history) return {};
-    auto copy = history->Direct(std::min(req.lookup, limit));
-    for (int token : copy) {
+    if (!history || limit < 2) return {};
+    auto copy = history->StackedDraft(std::min(req.lookup, limit));
+    for (size_t i = 0; i < copy.size(); ++i) {
+      const int token = copy[i];
       if ((req.default_stop && glm5next::IsGlm5NextEos(cfg, token)) ||
-          std::find(req.stop_ids.begin(), req.stop_ids.end(), token) != req.stop_ids.end()) return {};
+          std::find(req.stop_ids.begin(), req.stop_ids.end(), token) != req.stop_ids.end()) {
+        copy.resize(i);
+        break;
+      }
     }
     return copy;
   }
@@ -677,9 +682,16 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
       std::vector<int> draft_anchors;
       int max_k_batch = 0;
       std::vector<bool> copied(B, false);
+      std::vector<std::vector<int>> copy_cands(static_cast<size_t>(B));
+      std::vector<int> copy_keep(static_cast<size_t>(B), 0);
       bool all_greedy = true;
       int max_top_k = 0;
       bool can_compact = true;
+      const int ws_budget = std::min(ws_.max_r, ws_.max_logit_rows);
+      const int per_slot_ws = std::max(0, (ws_budget / B) - 1);
+      const int max_copy_any = std::max(0, std::min(crucible::glm5next::Glm5NextKdaRollbackBuffer::kMaxDraftTokens,
+                                                    ws_budget - B));
+      int used_draft_rows = 0;
       for (int b = 0; b < B; ++b) {
         Glm5NextGpuRequest& r = requests_.at(ids[static_cast<size_t>(b)]);
         if (r.sampling_opts.HostDraw()) {
@@ -691,23 +703,28 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
         saved_pos[static_cast<size_t>(b)] = r.state.pos;
         const int remaining = r.req.max_tokens - r.generated;
         const int room_ctx = r.state.max_ctx - r.state.pos;
-        const int per_slot_ws = std::max(0, (std::min(ws_.max_r, ws_.max_logit_rows) / B) - 1);
-        const int k_cap = std::min({r.req.spec, 3, remaining - 1, room_ctx - 1, per_slot_ws});
-        if (r.req.spec > 0 && k_cap > 0) {
-          auto copy = r.CopyDraft(k_cap, dw_.cfg);
+        const int k_cap = std::min({r.req.spec, crucible::glm5next::Glm5NextAdaptiveDraftState::kMaxDepth,
+                                    remaining - 1, room_ctx - 1, per_slot_ws});
+        const int k_copy_room = std::min({r.req.lookup, max_copy_any, remaining - 1, room_ctx - 1});
+        if (r.req.spec > 0 && k_copy_room > 0) {
+          auto copy = r.CopyDraft(k_copy_room, dw_.cfg);
           if (!copy.empty()) {
-            get_rb(b)->CaptureMtpOnly(r.state, nullptr);
-            mutated = true;
-            copied[b] = true;
-            tokens_per_slot[b] = {r.last_token};
-            tokens_per_slot[b].insert(tokens_per_slot[b].end(), copy.begin(), copy.end());
-            drafts_per_slot[b] = std::move(copy);
-            snaps[b] = get_rb(b);
-            continue;
+            const int avail_draft = std::max(0, (ws_budget - B) - used_draft_rows);
+            const int base_keep = std::min({static_cast<int>(copy.size()), std::max(1, per_slot_ws), avail_draft});
+            if (base_keep > 0) {
+              copied[b] = true;
+              copy_keep[static_cast<size_t>(b)] = base_keep;
+              copy_cands[static_cast<size_t>(b)] = std::move(copy);
+              used_draft_rows += base_keep;
+              continue;
+            }
           }
+        }
+        if (r.req.spec > 0 && k_cap > 0) {
           spec_k_cap[static_cast<size_t>(b)] = k_cap;
           const int k_draft = exact_mode ? k_cap : r.adaptive_draft.ChooseDraftDepth(k_cap, B);
           spec_k_draft[static_cast<size_t>(b)] = k_draft;
+          used_draft_rows += k_draft;
           if (k_draft > 0) {
             get_rb(b)->CaptureMtpOnly(r.state, nullptr);
             mutated = true;
@@ -718,6 +735,30 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
             if (k_draft > max_k_batch) max_k_batch = k_draft;
           }
         }
+      }
+      // Donate unused verify rows in mixed batches to zero-cost StackedDraft copies (capped by ws_budget).
+      int slack = (ws_budget - B) - used_draft_rows;
+      for (bool grew = true; slack > 0 && grew;) {
+        grew = false;
+        for (int b = 0; b < B && slack > 0; ++b) {
+          if (copied[b] && copy_keep[static_cast<size_t>(b)] < static_cast<int>(copy_cands[static_cast<size_t>(b)].size())) {
+            ++copy_keep[static_cast<size_t>(b)];
+            --slack;
+            grew = true;
+          }
+        }
+      }
+      for (int b = 0; b < B; ++b) {
+        if (!copied[b]) continue;
+        Glm5NextGpuRequest& r = requests_.at(ids[static_cast<size_t>(b)]);
+        auto& copy = copy_cands[static_cast<size_t>(b)];
+        copy.resize(static_cast<size_t>(copy_keep[static_cast<size_t>(b)]));
+        get_rb(b)->CaptureMtpOnly(r.state, nullptr);
+        mutated = true;
+        tokens_per_slot[b] = {r.last_token};
+        tokens_per_slot[b].insert(tokens_per_slot[b].end(), copy.begin(), copy.end());
+        drafts_per_slot[b] = std::move(copy);
+        snaps[b] = get_rb(b);
       }
 
       crucible::glm5next::Glm5NextMtpDraftBatchChainResult batch_chain;
@@ -846,12 +887,16 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
         if (copied[b]) r.history->ObserveCopy(k, n_accepted);
         if (!exact_mode && spec_k_cap[static_cast<size_t>(b)] > 0) {
           const int di = slot_to_di[static_cast<size_t>(b)];
+          const int k_drafted =
+              (di >= 0) ? std::min(spec_k_draft[static_cast<size_t>(b)],
+                                   static_cast<int>(batch_chain.tokens[static_cast<size_t>(di)].size()))
+                        : 0;
           const float* probs_ptr =
-              (di >= 0 && !batch_chain.probs[static_cast<size_t>(di)].empty())
+              (di >= 0 && k_drafted > 0 &&
+               static_cast<int>(batch_chain.probs[static_cast<size_t>(di)].size()) >= k_drafted)
                   ? batch_chain.probs[static_cast<size_t>(di)].data()
                   : nullptr;
-          r.adaptive_draft.Observe(spec_k_draft[static_cast<size_t>(b)], k, n_accepted, probs_ptr,
-                                   spec_k_cap[static_cast<size_t>(b)]);
+          r.adaptive_draft.Observe(k_drafted, k, n_accepted, probs_ptr, spec_k_cap[static_cast<size_t>(b)]);
         }
 
         if (!done && k > 0) {
@@ -965,10 +1010,14 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
 
     const int vocab = dw_.cfg.geom.vocab_size;
     const bool exact_mode = crucible::NumericsExact();
-    const int k_cap = std::min({r.req.spec, 3, remaining - 1, room_ctx - 1, ws_.max_r - 1, ws_.max_logit_rows - 1});
-    if (k_cap <= 0) return Step({id});
+    const int max_ws_drafts = std::min(ws_.max_r, ws_.max_logit_rows) - 1;
+    const int k_copy_cap = std::min({r.req.lookup, crucible::glm5next::Glm5NextKdaRollbackBuffer::kMaxDraftTokens,
+                                     remaining - 1, room_ctx - 1, max_ws_drafts});
+    const int k_cap = std::min({r.req.spec, crucible::glm5next::Glm5NextAdaptiveDraftState::kMaxDepth, remaining - 1,
+                                room_ctx - 1, max_ws_drafts});
+    if (k_copy_cap <= 0 && k_cap <= 0) return Step({id});
 
-    auto drafts = r.CopyDraft(k_cap, dw_.cfg);
+    auto drafts = (k_copy_cap > 0) ? r.CopyDraft(k_copy_cap, dw_.cfg) : std::vector<int>{};
     const bool copied = !drafts.empty();
     const int k_draft = exact_mode ? k_cap : r.adaptive_draft.ChooseDraftDepth(k_cap, 1);
     if (!copied && k_draft <= 0) {
@@ -987,8 +1036,17 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
       if (!copied) {
         {
           auto sampler = r.NewSampler(k_draft);
+          float early_floors[crucible::glm5next::Glm5NextAdaptiveDraftState::kMaxDepth]{};
+          const float* early_ptr = nullptr;
+          if (!exact_mode && !sampler && !r.adaptive_draft.ProbeDue() && k_draft > 1) {
+            for (int j = 0; j < crucible::glm5next::Glm5NextAdaptiveDraftState::kMaxDepth; ++j) {
+              early_floors[j] = crucible::glm5next::Glm5NextAdaptiveDraftState::VerifyConfidenceFloor(j, 1);
+            }
+            early_ptr = early_floors;
+          }
           chain = crucible::glm5next::RunGlm5NextMtpDraftChainProbsTu(
-              dw_, r.state, r.last_token, k_draft, ws_, /*compute_probs=*/!exact_mode, nullptr, sampler.get());
+              dw_, r.state, r.last_token, k_draft, ws_, /*compute_probs=*/!exact_mode, nullptr, sampler.get(),
+              early_ptr);
         }
         if (!exact_mode) r.draft_feedback.Calibrate(chain.probs, r.adaptive_draft);
         const int avail_raw = static_cast<int>(chain.tokens.size());
@@ -1003,7 +1061,7 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
       }
       if (drafts.empty()) {
         rollback_->RestoreMtpOnly(r.state, nullptr);
-        if (!exact_mode) r.adaptive_draft.Observe(k_draft, 0, 0, chain.probs.data(), k_cap);
+        if (!exact_mode) r.adaptive_draft.Observe(static_cast<int>(chain.tokens.size()), 0, 0, chain.probs.data(), k_cap);
         mutated = false;
         return Step({id});
       }
@@ -1035,7 +1093,7 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
 
       if (copied) r.history->ObserveCopy(k, n_accepted);
       else if (!exact_mode) {
-        r.adaptive_draft.Observe(k_draft, k, n_accepted, chain.probs.data(), k_cap);
+        r.adaptive_draft.Observe(static_cast<int>(chain.tokens.size()), k, n_accepted, chain.probs.data(), k_cap);
       }
 
       if (!done) {

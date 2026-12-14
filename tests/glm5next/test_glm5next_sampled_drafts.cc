@@ -136,16 +136,16 @@ static void ProbeGuardrails() {
 
 static void RecoveryAfterMixedOutcomes() {
   std::minstd_rand rng(427);
-  for (int batch = 1; batch <= 4; ++batch) for (int cap = 1; cap <= 3; ++cap) {
+  for (int batch = 1; batch <= 4; ++batch) for (int cap : {1, 2, 3, 5, 7}) {
     for (int trial = 0; trial < 100; ++trial) {
       glm::AdaptiveDraft state;
       for (int j = 0; j < 64; ++j) {
         const int streams = 1 + rng() % 4;
-        const int depth = 1 + rng() % 3;
-        CoupledStep(state, streams, depth, rng() % 4);
+        const int depth = 1 + rng() % 7;
+        CoupledStep(state, streams, depth, rng() % (depth + 1));
       }
       // Sustained agreement must recover even after changes in batch size and context limits.
-      for (int j = 0; j < 64; ++j) CoupledStep(state, batch, cap, cap);
+      for (int j = 0; j < 96; ++j) CoupledStep(state, batch, cap, cap);
       assert(CoupledStep(state, batch, cap, cap) == cap);
     }
   }
@@ -342,11 +342,29 @@ static void SerialParity() {
   std::printf("spec=0 comparisons=%u rejects=%d stops=%d mismatches=0\n", 3 * seeds, rejects, stopped);
 }
 
+static void TruncatedBatchDraftObserve() {
+  // H1 regression: heterogeneous room_ctx can truncate batch_chain to actual_steps < spec_k_draft[b].
+  crucible::glm5next::Glm5NextAdaptiveDraftState st;
+  const std::vector<float> trunc_probs = {0.85f, 0.72f, 0.61f};  // actual_steps == 3 while spec_k_draft == 7
+  const int spec_k_draft = 7;
+  const int k_drafted = std::min(spec_k_draft, static_cast<int>(trunc_probs.size()));
+  const float* probs_ptr =
+      (k_drafted > 0 && static_cast<int>(trunc_probs.size()) >= k_drafted) ? trunc_probs.data() : nullptr;
+  st.Observe(k_drafted, /*k_verified=*/2, /*n_accepted=*/2, probs_ptr, /*k_cap=*/7);
+  for (int j = 0; j < crucible::glm5next::Glm5NextAdaptiveDraftState::kMaxDepth; ++j) {
+    assert(std::isfinite(st.survival[j]) && st.survival[j] >= 0.02f && st.survival[j] <= 0.99f);
+  }
+  // Also check zero-draft probe skip (di < 0 -> k_drafted == 0, probs_ptr == nullptr).
+  st.Observe(0, 0, 0, nullptr, 7);
+  assert(st.ChooseDraftDepth(7, 2) >= 0 && st.ChooseDraftDepth(7, 2) <= 7);
+}
+
 int main() {
   ProbeRecovery(2);
   ProbeRecovery(1);
   ProbeGuardrails();
   RecoveryAfterMixedOutcomes();
+  TruncatedBatchDraftObserve();
   Gates();
   MixedBatch();
   UnequalDraftDepths();

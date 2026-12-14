@@ -67,13 +67,14 @@ __global__ void __launch_bounds__(256) Glm5NextKdaShortConvStepKernel(
 
 // Batched causal depthwise short conv1d prefill (conv4 + optional SiLU) across T tokens in ONE kernel launch!
 // Keeps the (kernel_size - 1) sliding history in registers per channel (zero global conv_state round-trips per t).
-// Optional snap0/snap1/snap2 capture post-step-0/1/2 conv_state for zero-replay spec=3 MTP verify!
+// Optional snap0 captures post-step-0 conv_state and raw_qkv_dst captures raw inputs x[1..T-2] so partial rejection
+// at any step n in 1..14 reconstructs conv_state bit-identically with ZERO extra DRAM reads!
 // Grid: ceil(channels / 256) blocks, Block: 256 threads (SCRATCH=0).
 __global__ void __launch_bounds__(256) Glm5NextKdaShortConvPrefillKernel(
     const float* __restrict__ x_txc, const float* __restrict__ conv_weight_cxk,
     const float* __restrict__ conv_bias_c, int T, int channels, int kernel_size, int apply_silu,
     float* __restrict__ conv_state_k1xc, float* __restrict__ out_txc,
-    float* __restrict__ snap0 = nullptr, float* __restrict__ snap1 = nullptr, float* __restrict__ snap2 = nullptr) {
+    float* __restrict__ snap0 = nullptr, float* __restrict__ raw_qkv_dst = nullptr, size_t raw_qkv_stride_f = 0) {
   const int c = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
   if (c >= channels || T <= 0 || kernel_size <= 0) return;
 
@@ -94,11 +95,12 @@ __global__ void __launch_bounds__(256) Glm5NextKdaShortConvPrefillKernel(
       h0 = h1;
       h1 = h2;
       h2 = xv;
-      float* sp = (t == 0) ? snap0 : ((t == 1) ? snap1 : ((t == 2) ? snap2 : nullptr));
-      if (sp && t + 1 < T) {
-        sp[c] = h0;
-        sp[static_cast<size_t>(channels) + c] = h1;
-        sp[2u * static_cast<size_t>(channels) + c] = h2;
+      if (t == 0 && snap0 && t + 1 < T) {
+        snap0[c] = h0;
+        snap0[static_cast<size_t>(channels) + c] = h1;
+        snap0[2u * static_cast<size_t>(channels) + c] = h2;
+      } else if (t >= 1 && raw_qkv_dst && t + 1 < T) {
+        raw_qkv_dst[static_cast<size_t>(t - 1) * raw_qkv_stride_f + static_cast<size_t>(c)] = xv;
       }
     }
     conv_state_k1xc[c] = h0;
@@ -122,12 +124,13 @@ __global__ void __launch_bounds__(256) Glm5NextKdaShortConvPrefillKernel(
             conv_state_k1xc[static_cast<size_t>(k + 1) * static_cast<size_t>(channels) + c];
       }
       conv_state_k1xc[static_cast<size_t>(hist - 1) * static_cast<size_t>(channels) + c] = xv;
-      float* sp = (t == 0) ? snap0 : ((t == 1) ? snap1 : ((t == 2) ? snap2 : nullptr));
-      if (sp && t + 1 < T) {
+      if (t == 0 && snap0 && t + 1 < T) {
         for (int k = 0; k < hist; ++k) {
-          sp[static_cast<size_t>(k) * static_cast<size_t>(channels) + c] =
+          snap0[static_cast<size_t>(k) * static_cast<size_t>(channels) + c] =
               conv_state_k1xc[static_cast<size_t>(k) * static_cast<size_t>(channels) + c];
         }
+      } else if (t >= 1 && raw_qkv_dst && t + 1 < T) {
+        raw_qkv_dst[static_cast<size_t>(t - 1) * raw_qkv_stride_f + static_cast<size_t>(c)] = xv;
       }
     }
   }
@@ -612,6 +615,127 @@ __global__ void __launch_bounds__(256) Glm5NextKdaFgaBProjF16Kernel(
   }
 }
 
+// High-occupancy LDS-staged fused 3-matrix FP16 projection for T in 1..16 (KDA b_proj+f_a+g_a AND MLA idx_*).
+// Supports nh == 0 (for 2-matrix MLA wk + compress_gate when skipping dead weights_proj at pos+T <= index_topk!).
+// 128 threads (4 warps -> 64..80 blocks on 40 CUs), TILE_K = 256, uint4 8-half loads, 0-ULP bit-exact! SCRATCH=0.
+template <int NT_CAP>
+__global__ void __launch_bounds__(128) Glm5NextKdaFgaBProjF16LdsKernel(
+    const __half* __restrict__ b_w_f16, const __half* __restrict__ fa_w_f16, const __half* __restrict__ ga_w_f16,
+    const float* __restrict__ x_txh, int T, int H, int nh, int f_rank, int g_rank,
+    float* __restrict__ out_b_txnh, float* __restrict__ out_fa_txfr, float* __restrict__ out_ga_txgr) {
+  static_assert(NT_CAP == 1 || NT_CAP == 4 || NT_CAP == 8 || NT_CAP == 16);
+  constexpr int kTileK = 256;
+  constexpr int kStride4 = 65;
+  const int t0 = static_cast<int>(blockIdx.y) * NT_CAP;
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int g_row = static_cast<int>(blockIdx.x) * 4 + warp;
+  const int total_o = nh + f_rank + g_rank;
+  if (t0 >= T || (H & 255) != 0) return;
+
+  const int nt = ((t0 + NT_CAP) <= T) ? NT_CAP : (T - t0);
+  const bool active = (g_row < total_o);
+  const __half* row = nullptr;
+  float* dst = nullptr;
+  int out_dim = 0;
+  int local_o = 0;
+  if (active) {
+    if (g_row < nh) {
+      local_o = g_row;
+      out_dim = nh;
+      row = b_w_f16 + static_cast<size_t>(local_o) * static_cast<size_t>(H);
+      dst = out_b_txnh;
+    } else if (g_row < nh + f_rank) {
+      local_o = g_row - nh;
+      out_dim = f_rank;
+      row = fa_w_f16 + static_cast<size_t>(local_o) * static_cast<size_t>(H);
+      dst = out_fa_txfr;
+    } else {
+      local_o = g_row - nh - f_rank;
+      out_dim = g_rank;
+      row = ga_w_f16 + static_cast<size_t>(local_o) * static_cast<size_t>(H);
+      dst = out_ga_txgr;
+    }
+  }
+
+  alignas(16) __shared__ float4 s_x[NT_CAP * kStride4];
+  const uint4* r8 = reinterpret_cast<const uint4*>(row);
+  float acc[NT_CAP];
+#pragma unroll
+  for (int i = 0; i < NT_CAP; ++i) acc[i] = 0.0f;
+
+  const int total_f4 = nt * 64;
+  for (int k0 = 0; k0 < H; k0 += kTileK) {
+    for (int idx = tid; idx < total_f4; idx += 128) {
+      const int ti = idx >> 6;
+      const int c4 = idx & 63;
+      s_x[ti * kStride4 + c4] = *reinterpret_cast<const float4*>(
+          x_txh + static_cast<size_t>(t0 + ti) * static_cast<size_t>(H) + static_cast<size_t>(k0 + (c4 << 2)));
+    }
+    __syncthreads();
+    if (active) {
+      const uint4 rw = r8[(k0 >> 3) + lane];
+      const float2 w01 = __half22float2(*reinterpret_cast<const __half2*>(&rw.x));
+      const float2 w23 = __half22float2(*reinterpret_cast<const __half2*>(&rw.y));
+      const float2 w45 = __half22float2(*reinterpret_cast<const __half2*>(&rw.z));
+      const float2 w67 = __half22float2(*reinterpret_cast<const __half2*>(&rw.w));
+      const int c4 = lane << 1;
+#pragma unroll
+      for (int i = 0; i < NT_CAP; ++i) {
+        if (i < nt) {
+          const float4 u0 = s_x[i * kStride4 + c4];
+          const float4 u1 = s_x[i * kStride4 + c4 + 1];
+          acc[i] = fmaf(w01.x, u0.x, fmaf(w01.y, u0.y, fmaf(w23.x, u0.z, fmaf(w23.y, u0.w, acc[i]))));
+          acc[i] = fmaf(w45.x, u1.x, fmaf(w45.y, u1.y, fmaf(w67.x, u1.z, fmaf(w67.y, u1.w, acc[i]))));
+        }
+      }
+    }
+    __syncthreads();
+  }
+
+  if (!active) return;
+#pragma unroll
+  for (int i = 0; i < NT_CAP; ++i) {
+    if (i < nt) {
+      float s = acc[i];
+#pragma unroll
+      for (int off = 16; off > 0; off >>= 1) s += __shfl_xor(s, off, 32);
+      if (lane == 0) {
+        dst[static_cast<size_t>(t0 + i) * static_cast<size_t>(out_dim) + static_cast<size_t>(local_o)] = s;
+      }
+    }
+  }
+}
+
+inline void LaunchGlm5NextTripleF16Lds(const __half* b_w_f16, const __half* fa_w_f16, const __half* ga_w_f16,
+                                       const float* x_txh, int T, int H, int nh, int f_rank, int g_rank,
+                                       float* out_b, float* out_fa, float* out_ga, hipStream_t stream) {
+  const int total_o = nh + f_rank + g_rank;
+  if (total_o <= 0 || T <= 0) return;
+  if ((H & 255) == 0) {
+    const unsigned gx = static_cast<unsigned>((total_o + 3) / 4);
+    if (T == 1) {
+      hipLaunchKernelGGL(Glm5NextKdaFgaBProjF16LdsKernel<1>, dim3(gx, 1u), dim3(128), 0, stream, b_w_f16, fa_w_f16,
+                         ga_w_f16, x_txh, T, H, nh, f_rank, g_rank, out_b, out_fa, out_ga);
+    } else if (T <= 4) {
+      hipLaunchKernelGGL(Glm5NextKdaFgaBProjF16LdsKernel<4>, dim3(gx, 1u), dim3(128), 0, stream, b_w_f16, fa_w_f16,
+                         ga_w_f16, x_txh, T, H, nh, f_rank, g_rank, out_b, out_fa, out_ga);
+    } else if (T <= 8) {
+      hipLaunchKernelGGL(Glm5NextKdaFgaBProjF16LdsKernel<8>, dim3(gx, 1u), dim3(128), 0, stream, b_w_f16, fa_w_f16,
+                         ga_w_f16, x_txh, T, H, nh, f_rank, g_rank, out_b, out_fa, out_ga);
+    } else {
+      hipLaunchKernelGGL(Glm5NextKdaFgaBProjF16LdsKernel<16>, dim3(gx, static_cast<unsigned>((T + 15) / 16)), dim3(128),
+                         0, stream, b_w_f16, fa_w_f16, ga_w_f16, x_txh, T, H, nh, f_rank, g_rank, out_b, out_fa,
+                         out_ga);
+    }
+    return;
+  }
+  hipLaunchKernelGGL(Glm5NextKdaFgaBProjF16Kernel,
+                     dim3(static_cast<unsigned>((total_o + 7) / 8), static_cast<unsigned>((T + 3) / 4)), dim3(256), 0,
+                     stream, b_w_f16, fa_w_f16, ga_w_f16, x_txh, T, H, nh, f_rank, g_rank, out_b, out_fa, out_ga);
+}
+
 // Fused f_b + KdaLogDecay AND g_b in ONE launch for decode/verify (T <= 4): cuts 34 launches/token! SCRATCH=0.
 // Grid: (ceil(2 * kw / 8), ceil(T / 4)), Block: 256 threads.
 __global__ void __launch_bounds__(256) Glm5NextKdaFbGbLogDecayF16Kernel(
@@ -763,6 +887,117 @@ __global__ void __launch_bounds__(256) Glm5NextKdaFbGbLogDecayF16Batch16Kernel(
             (gate_lower_bound < 0.0f) ? (gate_lower_bound / (1.0f + expf(-(a * g)))) : (-a * KdaSoftplusF(g));
       }
     }
+  }
+}
+
+// LDS-resident fused f_b+LogDecay and g_b for rank == 128 (stages entire fa/ga[nt, 128] in <= 8 KiB LDS ONCE per
+// block -> ZERO global activation reads inside dot loop, uint4 8-half loads, 16-lane warp-half -> 2 rows/warp!).
+// Grid: (2 * kw / 16, ceil(T / NT_CAP)), Block: 256 threads (8 warps x 2 rows/warp = 16 rows/block). SCRATCH=0.
+template <int NT_CAP>
+__global__ void __launch_bounds__(256) Glm5NextKdaFbGbLogDecayF16Lds128Kernel(
+    const __half* __restrict__ fb_w_f16, const float* __restrict__ fa_txfr,
+    const __half* __restrict__ gb_w_f16, const float* __restrict__ ga_txgr,
+    const float* __restrict__ a_log_h, const float* __restrict__ dt_bias_hxd,
+    int T, int n_heads, int head_dim, int dt_bias_per_head, float gate_lower_bound,
+    float* __restrict__ out_log_decay_txkw, float* __restrict__ out_g_txkw) {
+  static_assert(NT_CAP == 1 || NT_CAP == 4 || NT_CAP == 8 || NT_CAP == 16);
+  constexpr int kRank = 128;
+  constexpr int kStride4 = 33;  // 33 float4s = 132 floats -> bank-conflict-free!
+  const int kw = n_heads * head_dim;
+  const int t0 = static_cast<int>(blockIdx.y) * NT_CAP;
+  const int blk_x = static_cast<int>(blockIdx.x);
+  const int kw_blks = kw >> 4;  // kw is a multiple of 16 (8192 -> 512 blocks)
+  if (t0 >= T || blk_x >= 2 * kw_blks) return;
+
+  const bool is_g = (blk_x >= kw_blks);
+  const int local_blk = is_g ? (blk_x - kw_blks) : blk_x;
+  const int nt = ((t0 + NT_CAP) <= T) ? NT_CAP : (T - t0);
+  const int tid = static_cast<int>(threadIdx.x);
+  const int half_w = tid >> 4;   // 0..15 (16 output rows per block, 16 lanes per row -> 16 * 8 = 128!)
+  const int lane16 = tid & 15;
+  const int o = local_blk * 16 + half_w;
+
+  alignas(16) __shared__ float4 s_x[NT_CAP * kStride4];  // <= 8,448 B at NT_CAP=16 -> 4 WGs/CU!
+  const float* x_base = is_g ? ga_txgr : fa_txfr;
+  const int total_f4 = nt * 32;
+  for (int idx = tid; idx < total_f4; idx += 256) {
+    const int ti = idx >> 5;
+    const int c4 = idx & 31;
+    s_x[ti * kStride4 + c4] =
+        *reinterpret_cast<const float4*>(x_base + static_cast<size_t>(t0 + ti) * kRank + static_cast<size_t>(c4 << 2));
+  }
+  __syncthreads();
+
+  const __half* row = (is_g ? gb_w_f16 : fb_w_f16) + static_cast<size_t>(o) * kRank;
+  const uint4 rw = reinterpret_cast<const uint4*>(row)[lane16];  // 128-bit coalesced load (16 lanes = 256B = full row!)
+  const float2 w01 = __half22float2(*reinterpret_cast<const __half2*>(&rw.x));
+  const float2 w23 = __half22float2(*reinterpret_cast<const __half2*>(&rw.y));
+  const float2 w45 = __half22float2(*reinterpret_cast<const __half2*>(&rw.z));
+  const float2 w67 = __half22float2(*reinterpret_cast<const __half2*>(&rw.w));
+  const int c4 = lane16 << 1;
+
+  const int h = o / head_dim;
+  const float a = is_g ? 0.0f : expf(a_log_h[h]);
+  const float bias = is_g ? 0.0f : (dt_bias_per_head ? dt_bias_hxd[h] : dt_bias_hxd[o]);
+
+#pragma unroll
+  for (int i = 0; i < NT_CAP; ++i) {
+    if (i < nt) {
+      const float4 u0 = s_x[i * kStride4 + c4];
+      const float4 u1 = s_x[i * kStride4 + c4 + 1];
+      float s = fmaf(w01.x, u0.x, fmaf(w01.y, u0.y, fmaf(w23.x, u0.z, w23.y * u0.w)));
+      s = fmaf(w45.x, u1.x, fmaf(w45.y, u1.y, fmaf(w67.x, u1.z, fmaf(w67.y, u1.w, s))));
+      s += __shfl_xor(s, 8, 16);
+      s += __shfl_xor(s, 4, 16);
+      s += __shfl_xor(s, 2, 16);
+      s += __shfl_xor(s, 1, 16);
+      if (lane16 == 0) {
+        const size_t dst_off = static_cast<size_t>(t0 + i) * static_cast<size_t>(kw) + static_cast<size_t>(o);
+        if (is_g) {
+          out_g_txkw[dst_off] = s;
+        } else {
+          const float g = s + bias;
+          out_log_decay_txkw[dst_off] =
+              (gate_lower_bound < 0.0f) ? (gate_lower_bound / (1.0f + expf(-(a * g)))) : (-a * KdaSoftplusF(g));
+        }
+      }
+    }
+  }
+}
+
+inline void LaunchGlm5NextKdaFbGbFast(const __half* fb_w, const float* fa, const __half* gb_w, const float* ga,
+                                      const float* a_log, const float* dt_bias, int T, int f_rank, int g_rank,
+                                      int n_heads, int head_dim, int dt_bias_per_head, float gate_lower_bound,
+                                      float* out_ld, float* out_g, hipStream_t stream) {
+  const int kw = n_heads * head_dim;
+  if (f_rank == 128 && g_rank == 128 && (kw & 15) == 0) {
+    const unsigned gx = static_cast<unsigned>(2 * (kw >> 4));
+    if (T == 1) {
+      hipLaunchKernelGGL(Glm5NextKdaFbGbLogDecayF16Lds128Kernel<1>, dim3(gx, 1u), dim3(256), 0, stream, fb_w, fa, gb_w,
+                         ga, a_log, dt_bias, T, n_heads, head_dim, dt_bias_per_head, gate_lower_bound, out_ld, out_g);
+    } else if (T <= 4) {
+      hipLaunchKernelGGL(Glm5NextKdaFbGbLogDecayF16Lds128Kernel<4>, dim3(gx, 1u), dim3(256), 0, stream, fb_w, fa, gb_w,
+                         ga, a_log, dt_bias, T, n_heads, head_dim, dt_bias_per_head, gate_lower_bound, out_ld, out_g);
+    } else if (T <= 8) {
+      hipLaunchKernelGGL(Glm5NextKdaFbGbLogDecayF16Lds128Kernel<8>, dim3(gx, 1u), dim3(256), 0, stream, fb_w, fa, gb_w,
+                         ga, a_log, dt_bias, T, n_heads, head_dim, dt_bias_per_head, gate_lower_bound, out_ld, out_g);
+    } else {
+      hipLaunchKernelGGL(Glm5NextKdaFbGbLogDecayF16Lds128Kernel<16>, dim3(gx, static_cast<unsigned>((T + 15) / 16)),
+                         dim3(256), 0, stream, fb_w, fa, gb_w, ga, a_log, dt_bias, T, n_heads, head_dim,
+                         dt_bias_per_head, gate_lower_bound, out_ld, out_g);
+    }
+    return;
+  }
+  if (T >= 5) {
+    hipLaunchKernelGGL(Glm5NextKdaFbGbLogDecayF16Batch16Kernel,
+                       dim3(static_cast<unsigned>((2 * kw + 7) / 8), static_cast<unsigned>((T + 15) / 16)), dim3(256),
+                       0, stream, fb_w, fa, gb_w, ga, a_log, dt_bias, T, f_rank, g_rank, n_heads, head_dim,
+                       dt_bias_per_head, gate_lower_bound, out_ld, out_g);
+  } else {
+    hipLaunchKernelGGL(Glm5NextKdaFbGbLogDecayF16Kernel,
+                       dim3(static_cast<unsigned>((2 * kw + 7) / 8), static_cast<unsigned>((T + 3) / 4)), dim3(256), 0,
+                       stream, fb_w, fa, gb_w, ga, a_log, dt_bias, T, f_rank, g_rank, n_heads, head_dim,
+                       dt_bias_per_head, gate_lower_bound, out_ld, out_g);
   }
 }
 
@@ -956,12 +1191,13 @@ __global__ void __launch_bounds__(128) Glm5NextKdaPrefillBf16Kernel(
     const float* __restrict__ v_txhxd, const float* __restrict__ log_decay_txhxd,
     const float* __restrict__ beta_txh, int T, int n_heads, int head_dim, float scale,
     uint16_t* __restrict__ state_bf16_hxdxd, float* __restrict__ out_txhxd,
-    uint16_t* __restrict__ snap0 = nullptr, uint16_t* __restrict__ snap1 = nullptr,
-    uint16_t* __restrict__ snap2 = nullptr) {
+    uint16_t* __restrict__ snap0 = nullptr, uint8_t* __restrict__ replay_base = nullptr,
+    size_t replay_step_stride = 0, size_t vec_stride = 0) {
   const int h = static_cast<int>(blockIdx.x);
   if (h >= n_heads || head_dim <= 0 || head_dim > kKdaMaxHeadDim || T <= 0) return;
 
   const int tid = static_cast<int>(threadIdx.x);
+  const size_t h_off = static_cast<size_t>(h) * static_cast<size_t>(head_dim);
   const size_t s_off = static_cast<size_t>(h) * static_cast<size_t>(head_dim) * static_cast<size_t>(head_dim);
   uint16_t* S = state_bf16_hxdxd + s_off;
 
@@ -969,6 +1205,25 @@ __global__ void __launch_bounds__(128) Glm5NextKdaPrefillBf16Kernel(
   __shared__ float s_k[kKdaMaxHeadDim];
   __shared__ float s_decay[kKdaMaxHeadDim];
   __shared__ uint16_t s_S[128 * 128];
+
+  auto save_replay = [&](int t, float beta) {
+    if (t >= 1 && t + 1 < T && replay_base != nullptr) {
+      uint8_t* rstep = replay_base + static_cast<size_t>(t - 1) * replay_step_stride;
+      float* rk = reinterpret_cast<float*>(rstep);
+      float* rv = reinterpret_cast<float*>(rstep + vec_stride);
+      float* rld = reinterpret_cast<float*>(rstep + 2u * vec_stride);
+      float* rbeta = reinterpret_cast<float*>(rstep + 3u * vec_stride);
+      const size_t row_off =
+          (static_cast<size_t>(t) * static_cast<size_t>(n_heads) + static_cast<size_t>(h)) *
+          static_cast<size_t>(head_dim);
+      for (int i = tid; i < head_dim; i += 128) {
+        rk[h_off + i] = k_txhxd[row_off + i];
+        rv[h_off + i] = v_txhxd[row_off + i];
+        rld[h_off + i] = log_decay_txhxd[row_off + i];
+      }
+      if (tid == 0) rbeta[h] = beta;
+    }
+  };
 
   if (head_dim <= 128) {
     if (tid < head_dim) {
@@ -988,8 +1243,8 @@ __global__ void __launch_bounds__(128) Glm5NextKdaPrefillBf16Kernel(
       __syncthreads();
 
       const float beta = beta_txh[static_cast<size_t>(t) * static_cast<size_t>(n_heads) + h];
-      uint16_t* sp_base = (t == 0) ? snap0 : ((t == 1) ? snap1 : ((t == 2) ? snap2 : nullptr));
-      uint16_t* sp = (sp_base && t + 1 < T) ? (sp_base + s_off) : nullptr;
+      save_replay(t, beta);
+      uint16_t* sp = (t == 0 && snap0 && t + 1 < T) ? (snap0 + s_off) : nullptr;
       if (tid < head_dim) {
         float v_pred = 0.0f;
         for (int i = 0; i < head_dim; ++i) {
@@ -1031,8 +1286,8 @@ __global__ void __launch_bounds__(128) Glm5NextKdaPrefillBf16Kernel(
     __syncthreads();
 
     const float beta = beta_txh[static_cast<size_t>(t) * static_cast<size_t>(n_heads) + h];
-    uint16_t* sp_base = (t == 0) ? snap0 : ((t == 1) ? snap1 : ((t == 2) ? snap2 : nullptr));
-    uint16_t* sp = (sp_base && t + 1 < T) ? (sp_base + s_off) : nullptr;
+    save_replay(t, beta);
+    uint16_t* sp = (t == 0 && snap0 && t + 1 < T) ? (snap0 + s_off) : nullptr;
     for (int j = tid; j < head_dim; j += 128) {
       float v_pred = 0.0f;
       for (int i = 0; i < head_dim; ++i) {
@@ -2270,13 +2525,14 @@ __device__ __forceinline__ void Glm5NextKdaDecodeGateNormBf16Body(
     const float* __restrict__ beta_txh, const float* __restrict__ g_txhxd,
     const float* __restrict__ o_norm, int T, int n_heads, int head_dim, int o_norm_per_head,
     float scale, float rms_eps, uint16_t* __restrict__ state_bf16_hxdxd, float* __restrict__ out_txhxd,
-    uint16_t* __restrict__ snap0, uint16_t* __restrict__ snap1, uint16_t* __restrict__ snap2) {
+    uint16_t* __restrict__ snap0, uint8_t* __restrict__ replay_base, size_t replay_step_stride, size_t vec_stride) {
   const int h = static_cast<int>(blockIdx.x);
   if (h >= n_heads || head_dim <= 0 || head_dim > 128 || T <= 0) return;
 
   const int tid = static_cast<int>(threadIdx.x);
   const int lane = tid & 31;
   const int warp = tid >> 5;
+  const size_t h_off = static_cast<size_t>(h) * static_cast<size_t>(head_dim);
   const size_t s_off = static_cast<size_t>(h) * static_cast<size_t>(head_dim) * static_cast<size_t>(head_dim);
   uint16_t* S = state_bf16_hxdxd + s_off;
 
@@ -2311,8 +2567,20 @@ __device__ __forceinline__ void Glm5NextKdaDecodeGateNormBf16Body(
     __syncthreads();
 
     const float beta = beta_txh[static_cast<size_t>(t) * static_cast<size_t>(n_heads) + h];
-    uint16_t* sp_base = (t == 0) ? snap0 : ((t == 1) ? snap1 : ((t == 2) ? snap2 : nullptr));
-    uint16_t* sp = (sp_base && t + 1 < T) ? (sp_base + s_off) : nullptr;
+    if (t >= 1 && t + 1 < T && replay_base != nullptr) {
+      uint8_t* rstep = replay_base + static_cast<size_t>(t - 1) * replay_step_stride;
+      float* rk = reinterpret_cast<float*>(rstep);
+      float* rv = reinterpret_cast<float*>(rstep + vec_stride);
+      float* rld = reinterpret_cast<float*>(rstep + 2u * vec_stride);
+      float* rbeta = reinterpret_cast<float*>(rstep + 3u * vec_stride);
+      if (tid < head_dim) {
+        rk[h_off + tid] = s_k[tid];
+        rv[h_off + tid] = v_txhxd[row_off + tid];
+        rld[h_off + tid] = log_decay_txhxd[row_off + tid];
+      }
+      if (tid == 0) rbeta[h] = beta;
+    }
+    uint16_t* sp = (t == 0 && snap0 && t + 1 < T) ? (snap0 + s_off) : nullptr;
     float out_v = 0.0f;
     if (tid < head_dim) {
       float v_pred = 0.0f;
@@ -2364,36 +2632,30 @@ __device__ __forceinline__ void Glm5NextKdaDecodeGateNormBf16Body(
   }
 }
 
-// Single-pass LDS-resident BF16 KDA recurrence + fused o_norm RMSNorm + sigmoid(g) gating for decode/verify
-// (T >= 1, head_dim <= 128). Reads S[128, 128] ONCE from DRAM into 32 KiB LDS (instead of 2x DRAM reads on T=1 ->
-// saves 68 MB/token!), uses identical arithmetic for T=1 and T=2..4 (100% bit-exact AR == MTP1 == MTP3!), supports
-// snap0/snap1/snap2 zero-replay verify snapshots, and eliminates 34 Glm5NextKdaGateNormKernel launches/token!
-// Grid: n_heads blocks, Block: 128 threads. SCRATCH=0.
 __global__ void __launch_bounds__(128) Glm5NextKdaDecodeGateNormBf16Kernel(
     const float* __restrict__ q_txhxd, const float* __restrict__ k_txhxd,
     const float* __restrict__ v_txhxd, const float* __restrict__ log_decay_txhxd,
     const float* __restrict__ beta_txh, const float* __restrict__ g_txhxd,
     const float* __restrict__ o_norm, int T, int n_heads, int head_dim, int o_norm_per_head,
     float scale, float rms_eps, uint16_t* __restrict__ state_bf16_hxdxd, float* __restrict__ out_txhxd,
-    uint16_t* __restrict__ snap0 = nullptr, uint16_t* __restrict__ snap1 = nullptr,
-    uint16_t* __restrict__ snap2 = nullptr) {
+    uint16_t* __restrict__ snap0 = nullptr, uint8_t* __restrict__ replay_base = nullptr,
+    size_t replay_step_stride = 0, size_t vec_stride = 0) {
   Glm5NextKdaDecodeGateNormBf16Body(q_txhxd, k_txhxd, v_txhxd, log_decay_txhxd, beta_txh, g_txhxd, o_norm, T, n_heads,
                                     head_dim, o_norm_per_head, scale, rms_eps, state_bf16_hxdxd, out_txhxd, snap0,
-                                    snap1, snap2);
+                                    replay_base, replay_step_stride, vec_stride);
 }
 
 constexpr int kGlm5NextKdaMaxBatchSlots = 8;
 struct Glm5NextKdaBatchSlotArgs {
   uint16_t* state_bf16[kGlm5NextKdaMaxBatchSlots];
   uint16_t* snap0[kGlm5NextKdaMaxBatchSlots];
-  uint16_t* snap1[kGlm5NextKdaMaxBatchSlots];
-  uint16_t* snap2[kGlm5NextKdaMaxBatchSlots];
+  uint8_t* replay_base[kGlm5NextKdaMaxBatchSlots];
+  size_t replay_step_stride[kGlm5NextKdaMaxBatchSlots];
+  size_t vec_stride[kGlm5NextKdaMaxBatchSlots];
   int off[kGlm5NextKdaMaxBatchSlots];
   int tc[kGlm5NextKdaMaxBatchSlots];
 };
 
-// Multi-slot 1-launch KDA recurrence + GateNorm across B concurrent slots (grid=(nh, B), 100% bit-exact vs 1-slot!).
-// Overlaps DRAM fetches across all B slots and eliminates 34*(B-1) launches per concurrent verify step! SCRATCH=0.
 __global__ void __launch_bounds__(128) Glm5NextKdaDecodeGateNormBatchBf16Kernel(
     const float* __restrict__ q_txhxd, const float* __restrict__ k_txhxd,
     const float* __restrict__ v_txhxd, const float* __restrict__ log_decay_txhxd,
@@ -2410,20 +2672,21 @@ __global__ void __launch_bounds__(128) Glm5NextKdaDecodeGateNormBatchBf16Kernel(
       v_txhxd + static_cast<size_t>(off) * kw, log_decay_txhxd + static_cast<size_t>(off) * kw,
       beta_txh + static_cast<size_t>(off) * static_cast<size_t>(n_heads), g_txhxd + static_cast<size_t>(off) * kw,
       o_norm, tc, n_heads, head_dim, o_norm_per_head, scale, rms_eps, args.state_bf16[b],
-      out_txhxd + static_cast<size_t>(off) * kw, args.snap0[b], args.snap1[b], args.snap2[b]);
+      out_txhxd + static_cast<size_t>(off) * kw, args.snap0[b], args.replay_base[b], args.replay_step_stride[b],
+      args.vec_stride[b]);
 }
 
 // Split-head (2 x 64-col blocks per head) LDS-resident BF16 KDA recurrence for head_dim == 128!
-// Cuts static LDS from 34 KiB (1 WG/CU, 37.5% CU idle tail on 40 CUs) to 17.5 KiB (3 WGs/CU, 128 blocks = full wave!),
-// uses coalesced 128B uint4 row-half loads/stores, and is 100% bit-exact with Glm5NextKdaDecodeGateNormBf16Body when
-// followed by Glm5NextKdaGateNormKernel! Grid: (2 * n_heads), Block: 64 threads. SCRATCH=0.
+// Writes ONLY S_after_0 (snap0) at t == 0 + lightweight (k, v, log_decay, beta) replay inputs for t = 1..T-2,
+// cutting mid-verify KDA DRAM writes 2.7x-8x while supporting zero-trunk-replay rollback up to k = 15 (T = 16)!
+// Grid: (2 * n_heads), Block: 64 threads. SCRATCH=0.
 template <bool StreamState>
 __device__ __forceinline__ void Glm5NextKdaDecodeSplitHalfBf16Body(
     const float* __restrict__ q_txhxd, const float* __restrict__ k_txhxd,
     const float* __restrict__ v_txhxd, const float* __restrict__ log_decay_txhxd,
     const float* __restrict__ beta_txh, int T, int n_heads, float scale,
     uint16_t* __restrict__ state_bf16_hxdxd, float* __restrict__ out_txhxd,
-    uint16_t* __restrict__ snap0, uint16_t* __restrict__ snap1, uint16_t* __restrict__ snap2) {
+    uint16_t* __restrict__ snap0, uint8_t* __restrict__ replay_base, size_t replay_step_stride, size_t vec_stride) {
   constexpr int D = 128;
   constexpr int HalfD = 64;
   const int blk = static_cast<int>(blockIdx.x);
@@ -2434,6 +2697,7 @@ __device__ __forceinline__ void Glm5NextKdaDecodeSplitHalfBf16Body(
   const int tid = static_cast<int>(threadIdx.x);  // 0..63
   const int col0 = half_idx * HalfD;
   const int col = col0 + tid;
+  const size_t h_off = static_cast<size_t>(h) * D;
   const size_t s_off = static_cast<size_t>(h) * static_cast<size_t>(D) * static_cast<size_t>(D);
   uint16_t* S = state_bf16_hxdxd + s_off;
 
@@ -2442,7 +2706,6 @@ __device__ __forceinline__ void Glm5NextKdaDecodeSplitHalfBf16Body(
   __shared__ float s_decay[D];
   alignas(16) __shared__ uint16_t s_S[D * HalfD];  // 16 KiB (total LDS = 17.5 KiB -> 3 WGs/CU!)
 
-  // Coalesced 128B cache-line uint4 load (NT=4 streaming for multi-stream batches to preserve MALL; cached for C=1).
   using KdaB128 = uint32_t __attribute__((ext_vector_type(4)));
   const int r_in_grp = tid >> 3;  // 0..7
   const int c_u4 = tid & 7;       // 0..7
@@ -2463,24 +2726,41 @@ __device__ __forceinline__ void Glm5NextKdaDecodeSplitHalfBf16Body(
   for (int t = 0; t < T; ++t) {
     const size_t row_off =
         (static_cast<size_t>(t) * static_cast<size_t>(n_heads) + static_cast<size_t>(h)) * static_cast<size_t>(D);
+    const float ld0 = log_decay_txhxd[row_off + tid];
+    const float ld1 = log_decay_txhxd[row_off + tid + HalfD];
     s_q[tid] = q_txhxd[row_off + tid];
     s_q[tid + HalfD] = q_txhxd[row_off + tid + HalfD];
     s_k[tid] = k_txhxd[row_off + tid];
     s_k[tid + HalfD] = k_txhxd[row_off + tid + HalfD];
-    s_decay[tid] = expf(log_decay_txhxd[row_off + tid]);
-    s_decay[tid + HalfD] = expf(log_decay_txhxd[row_off + tid + HalfD]);
+    s_decay[tid] = expf(ld0);
+    s_decay[tid + HalfD] = expf(ld1);
     __syncthreads();
 
     const float beta = beta_txh[static_cast<size_t>(t) * static_cast<size_t>(n_heads) + h];
-    uint16_t* sp_base = (t == 0) ? snap0 : ((t == 1) ? snap1 : ((t == 2) ? snap2 : nullptr));
-    uint16_t* sp = (sp_base && t + 1 < T) ? (sp_base + s_off) : nullptr;
+    const float v_col = v_txhxd[row_off + col];
+    if (t >= 1 && t + 1 < T && replay_base != nullptr) {
+      uint8_t* rstep = replay_base + static_cast<size_t>(t - 1) * replay_step_stride;
+      float* rk = reinterpret_cast<float*>(rstep);
+      float* rv = reinterpret_cast<float*>(rstep + vec_stride);
+      float* rld = reinterpret_cast<float*>(rstep + 2u * vec_stride);
+      float* rbeta = reinterpret_cast<float*>(rstep + 3u * vec_stride);
+      rv[h_off + col] = v_col;
+      if (half_idx == 0) {
+        rk[h_off + tid] = s_k[tid];
+        rk[h_off + tid + HalfD] = s_k[tid + HalfD];
+        rld[h_off + tid] = ld0;
+        rld[h_off + tid + HalfD] = ld1;
+        if (tid == 0) rbeta[h] = beta;
+      }
+    }
+    uint16_t* sp = (t == 0 && snap0 && t + 1 < T) ? (snap0 + s_off) : nullptr;
 
     float v_pred = 0.0f;
     for (int i = 0; i < D; ++i) {
       const float decayed = s_decay[i] * KdaBf16ToF32(s_S[i * HalfD + tid]);
       v_pred = fmaf(s_k[i], decayed, v_pred);
     }
-    const float delta = beta * (v_txhxd[row_off + col] - v_pred);
+    const float delta = beta * (v_col - v_pred);
     float out_acc = 0.0f;
     for (int i = 0; i < D; ++i) {
       const int pos = i * HalfD + tid;
@@ -2531,10 +2811,11 @@ __global__ void __launch_bounds__(64) Glm5NextKdaDecodeSplitHalfBf16Kernel(
     const float* __restrict__ v_txhxd, const float* __restrict__ log_decay_txhxd,
     const float* __restrict__ beta_txh, int T, int n_heads, float scale,
     uint16_t* __restrict__ state_bf16_hxdxd, float* __restrict__ out_txhxd,
-    uint16_t* __restrict__ snap0 = nullptr, uint16_t* __restrict__ snap1 = nullptr,
-    uint16_t* __restrict__ snap2 = nullptr) {
+    uint16_t* __restrict__ snap0 = nullptr, uint8_t* __restrict__ replay_base = nullptr,
+    size_t replay_step_stride = 0, size_t vec_stride = 0) {
   Glm5NextKdaDecodeSplitHalfBf16Body<false>(q_txhxd, k_txhxd, v_txhxd, log_decay_txhxd, beta_txh, T, n_heads, scale,
-                                            state_bf16_hxdxd, out_txhxd, snap0, snap1, snap2);
+                                            state_bf16_hxdxd, out_txhxd, snap0, replay_base, replay_step_stride,
+                                            vec_stride);
 }
 
 template <bool StreamState = true>
@@ -2552,7 +2833,166 @@ __global__ void __launch_bounds__(64) Glm5NextKdaDecodeSplitHalfBatchBf16Kernel(
       q_txhxd + static_cast<size_t>(off) * kw, k_txhxd + static_cast<size_t>(off) * kw,
       v_txhxd + static_cast<size_t>(off) * kw, log_decay_txhxd + static_cast<size_t>(off) * kw,
       beta_txh + static_cast<size_t>(off) * static_cast<size_t>(n_heads), tc, n_heads, scale, args.state_bf16[b],
-      out_txhxd + static_cast<size_t>(off) * kw, args.snap0[b], args.snap1[b], args.snap2[b]);
+      out_txhxd + static_cast<size_t>(off) * kw, args.snap0[b], args.replay_base[b], args.replay_step_stride[b],
+      args.vec_stride[b]);
+}
+
+// ---------------------------------------------------------------------------
+// Zero-trunk-replay KDA rollback replay kernels (k in 1..15, 0-ULP bit-exact!)
+// ---------------------------------------------------------------------------
+constexpr int kGlm5NextMaxKdaReplayLayers = 64;
+struct Glm5NextKdaReplayArgs {
+  int n_layers;
+  float* dst_conv[kGlm5NextMaxKdaReplayLayers];
+  uint16_t* dst_state[kGlm5NextMaxKdaReplayLayers];
+  const float* src_conv0[kGlm5NextMaxKdaReplayLayers];
+  const uint16_t* src_state0[kGlm5NextMaxKdaReplayLayers];
+  const float* raw_qkv_base[kGlm5NextMaxKdaReplayLayers];
+  const uint8_t* replay_base[kGlm5NextMaxKdaReplayLayers];
+};
+
+// Reconstructs exact conv_state [hist, channels] after step_idx (1..14) from conv_after_0 + raw_qkv[0..step_idx-1].
+// Grid: (ceil(channels / 256), n_kda_layers), Block: 256 threads. SCRATCH=0.
+__global__ void __launch_bounds__(256) Glm5NextRestoreKdaConvReplayKernel(
+    Glm5NextKdaReplayArgs args, int step_idx, int channels, int hist, size_t raw_qkv_stride_f) {
+  const int ki = static_cast<int>(blockIdx.y);
+  const int c = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+  if (ki >= args.n_layers || c >= channels || hist <= 0 || step_idx <= 0) return;
+  float* dst = args.dst_conv[ki];
+  const float* conv0 = args.src_conv0[ki];
+  const float* rq = args.raw_qkv_base[ki];
+  if (!dst || !conv0 || !rq) return;
+  for (int r = 0; r < hist; ++r) {
+    const int idx = step_idx - (hist - 1 - r);
+    const float val = (idx <= 0)
+                          ? conv0[static_cast<size_t>(hist - 1 + idx) * static_cast<size_t>(channels) + c]
+                          : rq[static_cast<size_t>(idx - 1) * raw_qkv_stride_f + static_cast<size_t>(c)];
+    dst[static_cast<size_t>(r) * static_cast<size_t>(channels) + c] = val;
+  }
+}
+
+// Replays KDA BF16 state from S_after_0 through steps 1..step_idx in LDS ONCE across all 34 KDA layers (hd == 128).
+// Uses the exact same BF16/FP32 FMA order as Glm5NextKdaDecodeSplitHalfBf16Body -> 0-ULP bit-exact!
+// Grid: (2 * n_heads, n_kda_layers), Block: 64 threads. SCRATCH=0.
+__global__ void __launch_bounds__(64) Glm5NextRestoreKdaStateReplaySplitHalfKernel(
+    Glm5NextKdaReplayArgs args, int step_idx, int n_heads, size_t replay_step_stride, size_t vec_stride) {
+  constexpr int D = 128;
+  constexpr int HalfD = 64;
+  const int ki = static_cast<int>(blockIdx.y);
+  const int blk = static_cast<int>(blockIdx.x);
+  const int h = blk >> 1;
+  const int half_idx = blk & 1;
+  if (ki >= args.n_layers || h >= n_heads || step_idx <= 0) return;
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int col0 = half_idx * HalfD;
+  const int col = col0 + tid;
+  const size_t h_off = static_cast<size_t>(h) * D;
+  const size_t s_off = static_cast<size_t>(h) * static_cast<size_t>(D * D);
+  const uint16_t* S0 = args.src_state0[ki] + s_off;
+  uint16_t* S_dst = args.dst_state[ki] + s_off;
+  const uint8_t* rbase = args.replay_base[ki];
+
+  __shared__ float s_k[D];
+  __shared__ float s_decay[D];
+  alignas(16) __shared__ uint16_t s_S[D * HalfD];
+
+  const int r_in_grp = tid >> 3;
+  const int c_u4 = tid & 7;
+#pragma unroll
+  for (int r0 = 0; r0 < D; r0 += 8) {
+    const int r = r0 + r_in_grp;
+    reinterpret_cast<uint4*>(s_S + r * HalfD)[c_u4] = reinterpret_cast<const uint4*>(S0 + r * D + col0)[c_u4];
+  }
+  __syncthreads();
+
+  for (int ri = 0; ri < step_idx; ++ri) {
+    const uint8_t* rstep = rbase + static_cast<size_t>(ri) * replay_step_stride;
+    const float* rk = reinterpret_cast<const float*>(rstep) + h_off;
+    const float* rv = reinterpret_cast<const float*>(rstep + vec_stride) + h_off;
+    const float* rld = reinterpret_cast<const float*>(rstep + 2u * vec_stride) + h_off;
+    const float beta = reinterpret_cast<const float*>(rstep + 3u * vec_stride)[h];
+    s_k[tid] = rk[tid];
+    s_k[tid + HalfD] = rk[tid + HalfD];
+    s_decay[tid] = expf(rld[tid]);
+    s_decay[tid + HalfD] = expf(rld[tid + HalfD]);
+    __syncthreads();
+
+    float v_pred = 0.0f;
+    for (int i = 0; i < D; ++i) {
+      const float decayed = s_decay[i] * KdaBf16ToF32(s_S[i * HalfD + tid]);
+      v_pred = fmaf(s_k[i], decayed, v_pred);
+    }
+    const float delta = beta * (rv[col] - v_pred);
+    for (int i = 0; i < D; ++i) {
+      const int pos = i * HalfD + tid;
+      const float decayed = s_decay[i] * KdaBf16ToF32(s_S[pos]);
+      s_S[pos] = KdaF32ToBf16(fmaf(s_k[i], delta, decayed));
+    }
+    __syncthreads();
+  }
+
+#pragma unroll
+  for (int r0 = 0; r0 < D; r0 += 8) {
+    const int r = r0 + r_in_grp;
+    reinterpret_cast<uint4*>(S_dst + r * D + col0)[c_u4] = reinterpret_cast<const uint4*>(s_S + r * HalfD)[c_u4];
+  }
+}
+
+// General head_dim KDA state replay for synthetic tests (head_dim != 128).
+// Grid: (n_heads, n_kda_layers), Block: 128 threads. SCRATCH=0.
+__global__ void __launch_bounds__(128) Glm5NextRestoreKdaStateReplayGeneralKernel(
+    Glm5NextKdaReplayArgs args, int step_idx, int n_heads, int head_dim, size_t replay_step_stride, size_t vec_stride) {
+  const int ki = static_cast<int>(blockIdx.y);
+  const int h = static_cast<int>(blockIdx.x);
+  if (ki >= args.n_layers || h >= n_heads || head_dim <= 0 || head_dim > kKdaMaxHeadDim || step_idx <= 0) return;
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const size_t h_off = static_cast<size_t>(h) * static_cast<size_t>(head_dim);
+  const size_t s_off = static_cast<size_t>(h) * static_cast<size_t>(head_dim) * static_cast<size_t>(head_dim);
+  const uint16_t* S0 = args.src_state0[ki] + s_off;
+  uint16_t* S_dst = args.dst_state[ki] + s_off;
+  const uint8_t* rbase = args.replay_base[ki];
+
+  __shared__ float s_k[kKdaMaxHeadDim];
+  __shared__ float s_decay[kKdaMaxHeadDim];
+
+  for (int j = tid; j < head_dim; j += 128) {
+    for (int i = 0; i < head_dim; ++i) {
+      const size_t pos = static_cast<size_t>(i) * static_cast<size_t>(head_dim) + static_cast<size_t>(j);
+      S_dst[pos] = S0[pos];
+    }
+  }
+  __syncthreads();
+
+  for (int ri = 0; ri < step_idx; ++ri) {
+    const uint8_t* rstep = rbase + static_cast<size_t>(ri) * replay_step_stride;
+    const float* rk = reinterpret_cast<const float*>(rstep) + h_off;
+    const float* rv = reinterpret_cast<const float*>(rstep + vec_stride) + h_off;
+    const float* rld = reinterpret_cast<const float*>(rstep + 2u * vec_stride) + h_off;
+    const float beta = reinterpret_cast<const float*>(rstep + 3u * vec_stride)[h];
+    for (int i = tid; i < head_dim; i += 128) {
+      s_k[i] = rk[i];
+      s_decay[i] = expf(rld[i]);
+    }
+    __syncthreads();
+
+    for (int j = tid; j < head_dim; j += 128) {
+      float v_pred = 0.0f;
+      for (int i = 0; i < head_dim; ++i) {
+        const size_t pos = static_cast<size_t>(i) * static_cast<size_t>(head_dim) + static_cast<size_t>(j);
+        const float decayed = s_decay[i] * KdaBf16ToF32(S_dst[pos]);
+        v_pred = fmaf(s_k[i], decayed, v_pred);
+      }
+      const float delta = beta * (rv[j] - v_pred);
+      for (int i = 0; i < head_dim; ++i) {
+        const size_t pos = static_cast<size_t>(i) * static_cast<size_t>(head_dim) + static_cast<size_t>(j);
+        const float decayed = s_decay[i] * KdaBf16ToF32(S_dst[pos]);
+        S_dst[pos] = KdaF32ToBf16(fmaf(s_k[i], delta, decayed));
+      }
+    }
+    __syncthreads();
+  }
 }
 
 }  // namespace crucible::glm5next

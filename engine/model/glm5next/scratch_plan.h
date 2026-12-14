@@ -80,7 +80,7 @@ inline constexpr int kGlm5NextMoeTaskBuckets = 6;  // [0:guh_lo, 1:guh_hi, 2:gui
 inline constexpr int kGlm5NextMaxMoeTasks = kGlm5NextMoeTaskBuckets * kGlm5NextMaxMoeTasksPerBucket;
 
 struct Glm5NextRollbackLayout {
-  static constexpr int kMaxDraftTokens = 3;
+  static constexpr int kMaxDraftTokens = 15;
   size_t total_bytes = 0;
   size_t conv_bytes = 0;
   size_t state_bytes = 0;
@@ -91,13 +91,26 @@ struct Glm5NextRollbackLayout {
   size_t per_mla_bytes = 0;
   size_t mtp_idx_offset = 0;
   size_t hidden_offset = 0;
-  // Zero-replay verify step snapshots (s = 0..kMaxDraftTokens-1): stores post-step-s trunk KDA + MLA state!
+  // Step-0 KDA snapshots + lightweight per-step KDA replay inputs (t = 1..max_drafts_cap-1) + per-step MLA snapshots:
+  // Supports zero-trunk-replay partial-rejection rollback up to k = 15 (T = 16) in 245 MiB/slot (smaller than old k=3)!
   size_t verify_snap_offset = 0;
-  size_t verify_step_stride = 0;
-  size_t verify_mla_rel_offset = 0;
+  size_t verify_kda_replay_offset = 0;
+  size_t verify_mla_offset = 0;
+  size_t verify_mla_step_stride = 0;
+  size_t kda_raw_qkv_bytes = 0;
+  size_t kda_raw_qkv_stride = 0;
+  size_t kda_vec_bytes = 0;
+  size_t kda_vec_stride = 0;
+  size_t kda_beta_bytes = 0;
+  size_t kda_replay_step_stride = 0;
+  size_t per_kda_replay_bytes = 0;
   int max_drafts_cap = kMaxDraftTokens;
+  int replay_steps = kMaxDraftTokens - 1;
+  int kda_conv_kernel = 4;
+  int kda_num_heads = 0;
+  int kda_head_dim = 0;
   int kpool = 4;
-  int n_saved_blocks = 2;
+  int n_saved_blocks = 5;
   int idx_dim = 0;
   bool save_mtp_idx = false;
   std::vector<size_t> kda_layers;
@@ -109,13 +122,26 @@ struct Glm5NextRollbackLayout {
   explicit Glm5NextRollbackLayout(const Glm5NextConfig& cfg, int max_drafts = kMaxDraftTokens) {
     const auto& g = cfg.geom;
     max_drafts_cap = std::clamp(max_drafts, 1, kMaxDraftTokens);
+    replay_steps = std::max(0, max_drafts_cap - 1);
+    kda_conv_kernel = std::max(1, g.kda_short_conv_kernel);
+    kda_num_heads = g.kda_num_heads;
+    kda_head_dim = g.kda_head_dim;
     kpool = std::max(1, g.index_kpool);
     n_saved_blocks = 2 + (max_drafts_cap / kpool);
     idx_dim = g.index_head_dim;
+    const size_t kw = static_cast<size_t>(g.KdaProjWidth());
     conv_bytes = CheckedMul3(static_cast<size_t>(std::max(0, g.kda_short_conv_kernel - 1)),
-                             CheckedMulBytes(3u, static_cast<size_t>(g.KdaProjWidth())), sizeof(float));
+                             CheckedMulBytes(3u, kw), sizeof(float));
     state_bytes = CheckedMul4(static_cast<size_t>(g.kda_num_heads), static_cast<size_t>(g.kda_head_dim),
                               static_cast<size_t>(g.kda_head_dim), sizeof(uint16_t));
+    kda_raw_qkv_bytes = CheckedMul3(3u, kw, sizeof(float));
+    kda_raw_qkv_stride = Align256(kda_raw_qkv_bytes);
+    kda_vec_bytes = CheckedMulBytes(kw, sizeof(float));
+    kda_vec_stride = Align256(kda_vec_bytes);
+    kda_beta_bytes = CheckedMulBytes(static_cast<size_t>(g.kda_num_heads), sizeof(float));
+    kda_replay_step_stride = CheckedAddBytes(CheckedMulBytes(3u, kda_vec_stride), Align256(kda_beta_bytes));
+    per_kda_replay_bytes = CheckedMulBytes(static_cast<size_t>(replay_steps),
+                                           CheckedAddBytes(kda_raw_qkv_stride, kda_replay_step_stride));
     tail_bytes = CheckedMul3(static_cast<size_t>(kpool), static_cast<size_t>(idx_dim), sizeof(float));
     pool_row_bytes = CheckedMulBytes(static_cast<size_t>(idx_dim), sizeof(uint16_t));
     hidden_bytes = CheckedMulBytes(static_cast<size_t>(g.hidden_size), sizeof(float));
@@ -139,10 +165,12 @@ struct Glm5NextRollbackLayout {
     mtp_idx_offset = CheckedAddBytes(kda_tot, trunk_mla_tot);
     hidden_offset = save_mtp_idx ? CheckedAddBytes(mtp_idx_offset, per_mla_bytes) : mtp_idx_offset;
     verify_snap_offset = CheckedAddBytes(hidden_offset, Align256(hidden_bytes));
-    verify_mla_rel_offset = kda_tot;
-    verify_step_stride = CheckedAddBytes(kda_tot, trunk_mla_tot);
-    total_bytes = CheckedAddBytes(verify_snap_offset,
-                                  CheckedMulBytes(static_cast<size_t>(max_drafts_cap), verify_step_stride));
+    verify_kda_replay_offset = CheckedAddBytes(verify_snap_offset, kda_tot);
+    verify_mla_offset = CheckedAddBytes(verify_kda_replay_offset,
+                                        CheckedMulBytes(kda_layers.size(), per_kda_replay_bytes));
+    verify_mla_step_stride = trunk_mla_tot;
+    total_bytes = CheckedAddBytes(verify_mla_offset,
+                                  CheckedMulBytes(static_cast<size_t>(max_drafts_cap), verify_mla_step_stride));
   }
 };
 
@@ -210,8 +238,8 @@ struct Glm5NextWorkspaceLayout {
       return cur;
     };
 
-    const size_t tok_cap = std::max<size_t>(R, 32u);
-    const size_t argmax_cap = std::max<size_t>(static_cast<size_t>(max_logit_rows), 32u);
+    const size_t tok_cap = std::max<size_t>(R, 128u);
+    const size_t argmax_cap = std::max<size_t>(static_cast<size_t>(max_logit_rows), 128u);
     d_tokens_cap = static_cast<int>(tok_cap);
     d_argmax_prob_cap = static_cast<int>(argmax_cap);
     o_tok = bump(tok_cap * sizeof(int));
@@ -337,8 +365,8 @@ struct Glm5NextWorkspaceLayout {
   }
 };
 
-// Concurrent verification uses up to four rows per participating slot.
-inline int Glm5NextLogitRows(int slots) { return 4 * std::clamp(slots, 1, 8); }
+// Allow up to 16 logit rows even at slots == 1 (unlocks k <= 15 stacked lookup / MTP-7) while keeping 4x256K unchanged.
+inline int Glm5NextLogitRows(int slots) { return std::max(16, 4 * std::clamp(slots, 1, 8)); }
 inline int Glm5NextWorkspaceRows(int slots, int prefill) {
   return std::max({16, prefill, Glm5NextLogitRows(slots)});
 }
