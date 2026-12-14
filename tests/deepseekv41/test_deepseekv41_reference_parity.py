@@ -32,13 +32,28 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-import torch
-import torch.nn.functional as F
-from safetensors.torch import save_file as st_save_file
+
+try:
+    import torch
+    import torch.nn.functional as F
+    from safetensors.torch import save_file as st_save_file
+except ImportError:
+    torch = None
+    F = None
+    st_save_file = None
+
+pytestmark = pytest.mark.skipif(
+    torch is None or st_save_file is None,
+    reason="needs torch and safetensors",
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 MUL1_CONST = 0x83DCD12D
-FP4_MAG = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0], dtype=torch.float32)
+FP4_MAG = (
+    torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0], dtype=torch.float32)
+    if torch is not None
+    else None
+)
 
 
 def _find_build_artifacts() -> tuple[Path, Path]:
