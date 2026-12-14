@@ -276,6 +276,8 @@ fn uma_fit_respects_the_available_budget_grid_and_mtp_mode() {
         inkling2_config: None,
         is_glm5next: true,
         glm5next_config: Some(cfg),
+        is_deepseekv41: false,
+        deepseekv41_config: None,
         slot_256k_bytes: slot_256k,
     };
     let rec = uma_fit::recommend_defaults(&host_128, &fp, false).unwrap();

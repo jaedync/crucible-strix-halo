@@ -202,6 +202,8 @@ fn uma_fit_and_zero_config_enforce_96g_and_128g_inkling2_budgets() {
         inkling2_config: Some(Inkling2Config::mini(true)),
         is_glm5next: false,
         glm5next_config: None,
+        is_deepseekv41: false,
+        deepseekv41_config: None,
         slot_256k_bytes: 0,
     };
 

@@ -202,6 +202,13 @@ pub fn engine_environment(environ: &Environ, checkpoint: Option<&Path>) -> (Envi
 pub fn family_stop_ids(checkpoint: &Path) -> Vec<i64> {
     if is_hy4(checkpoint) {
         HY4_STOP_IDS.to_vec()
+    } else if crate::cli::formats::is_deepseekv41(checkpoint) {
+        if let Ok(cfg) = crate::cli::formats::deepseekv41_config(checkpoint) {
+            if !cfg.eos_token_ids.is_empty() {
+                return cfg.eos_token_ids;
+            }
+        }
+        vec![1]
     } else if crate::cli::formats::is_glm5next(checkpoint) {
         if let Ok(cfg) = crate::cli::formats::glm5next_config(checkpoint) {
             if !cfg.eos_token_ids.is_empty() {

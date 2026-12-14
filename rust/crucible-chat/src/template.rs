@@ -60,6 +60,9 @@ pub fn model_family(root: &Path) -> &'static str {
         return "other";
     };
     let model_type = config.get("model_type").and_then(Value::as_str);
+    if matches!(model_type, Some("deepseek_v41" | "deepseek_v41_text")) {
+        return "deepseekv41";
+    }
     if glm5next::is_model_type(model_type) {
         return "glm5next";
     }

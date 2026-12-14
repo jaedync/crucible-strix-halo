@@ -1,0 +1,660 @@
+// Streaming NVMe SSD reader for DeepSeek-V4.1 Engram n-gram tables (ngram_embedding.safetensors),
+// exact NumPy PCG64 hash multiplier generator, prime bucket layout, NgramHashState, and FP8/FP4 helpers.
+// Pure host C++20 with zero HIP dependency.
+#pragma once
+
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <cerrno>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <limits>
+#include <stdexcept>
+#include <string>
+#include <unordered_set>
+#include <utility>
+#include <vector>
+
+#include "../../exl3/host_exl3.h"
+#include "../../exl3/safetensors.h"
+#include "config.h"
+
+namespace crucible::deepseekv41 {
+
+// ---------------------------------------------------------------------------
+// Exact FP8 E4M3FN, UE8M0FNU, and FP4 E2M1FN conversion & block quantization
+// matching ds1214/inference/kernel.py and PyTorch float8/float4 dtypes.
+// ---------------------------------------------------------------------------
+
+inline float F8E8M0ToF32(uint8_t b) noexcept {
+  uint32_t bits = 0;
+  if (b == 0u) {
+    bits = 0x00400000u;  // 2^-127 (subnormal float32)
+  } else if (b == 255u) {
+    bits = 0x7FC00000u;  // NaN
+  } else {
+    bits = static_cast<uint32_t>(b) << 23;
+  }
+  float out = 0.0f;
+  std::memcpy(&out, &bits, sizeof(out));
+  return out;
+}
+
+inline float F8E4M3FnToF32(uint8_t b) noexcept {
+  const uint32_t sign = static_cast<uint32_t>(b & 0x80u) << 24;
+  const uint32_t exp = (b >> 3) & 0x0Fu;
+  const uint32_t man = b & 0x07u;
+  uint32_t bits = 0;
+  if (exp == 0x0Fu && man == 0x07u) {
+    bits = sign | 0x7FC00000u;  // NaN (no infinities in E4M3FN)
+  } else if (exp == 0u) {
+    if (man == 0u) {
+      bits = sign;
+    } else {
+      int e = -6;
+      uint32_t m = man;
+      while ((m & 0x08u) == 0u) {
+        m <<= 1;
+        --e;
+      }
+      m &= 0x07u;
+      bits = sign | (static_cast<uint32_t>(e + 127) << 23) | (m << 20);
+    }
+  } else {
+    bits = sign | ((exp + 120u) << 23) | (man << 20);
+  }
+  float out = 0.0f;
+  std::memcpy(&out, &bits, sizeof(out));
+  return out;
+}
+
+inline uint8_t F32ToF8E4M3Fn(float x) noexcept {
+  if (std::isnan(x)) return 0x7Fu;
+  const uint8_t sign = std::signbit(x) ? 0x80u : 0x00u;
+  float ax = std::fabs(x);
+  if (ax >= 448.0f) return static_cast<uint8_t>(sign | 0x7Eu);
+  if (ax == 0.0f) return sign;
+  // Nearest even among the 127 finite non-negative E4M3FN magnitudes.
+  uint8_t best_code = 0;
+  float best_err = ax;
+  for (uint8_t code = 1; code <= 0x7Eu; ++code) {
+    const float v = F8E4M3FnToF32(code);
+    const float err = std::fabs(ax - v);
+    if (err < best_err || (err == best_err && (code & 1u) == 0u)) {
+      best_err = err;
+      best_code = code;
+    }
+  }
+  return static_cast<uint8_t>(sign | best_code);
+}
+
+inline float QuantizeDequantizeFp4Scalar(float x) noexcept {
+  static constexpr float kFp4Mag[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
+  const float s = std::signbit(x) ? -1.0f : 1.0f;
+  const float ax = std::fabs(x);
+  int best = 0;
+  float best_err = ax;
+  for (int i = 1; i < 8; ++i) {
+    const float err = std::fabs(ax - kFp4Mag[i]);
+    if (err < best_err || (err == best_err && (i & 1) == 0)) {
+      best_err = err;
+      best = i;
+    }
+  }
+  return s * kFp4Mag[best];
+}
+
+// IEEE-754 exact fast_round_scale from ds1214/inference/kernel.py: 2^ceil(log2(val)).
+inline float FastRoundPow2Scale(float val) noexcept {
+  uint32_t bits = 0;
+  std::memcpy(&bits, &val, sizeof(bits));
+  int32_t exp = static_cast<int32_t>((bits >> 23) & 0xFFu) - 127;
+  const uint32_t man = bits & 0x007FFFFFu;
+  if (man != 0u) ++exp;
+  if (exp < -126) exp = -126;
+  if (exp > 127) exp = 127;
+  const uint32_t out_bits = static_cast<uint32_t>(exp + 127) << 23;
+  float out = 0.0f;
+  std::memcpy(&out, &out_bits, sizeof(out));
+  return out;
+}
+
+// Block-wise FP8 E4M3FN quant+dequant with UE8M0 power-of-2 scales (kernel.py act_quant inplace=True).
+inline void ActQuantFp8Ue8m0Inplace(float* x, int n, int block_size = 32) noexcept {
+  constexpr float kFp8Max = 448.0f;
+  constexpr float kFp8MaxInv = 1.0f / kFp8Max;
+  for (int base = 0; base < n; base += block_size) {
+    const int len = std::min(block_size, n - base);
+    float amax = 1e-4f;
+    for (int i = 0; i < len; ++i) amax = std::max(amax, std::fabs(x[base + i]));
+    const float scale = FastRoundPow2Scale(amax * kFp8MaxInv);
+    for (int i = 0; i < len; ++i) {
+      const float clamped = std::clamp(x[base + i] / scale, -kFp8Max, kFp8Max);
+      const float q = F8E4M3FnToF32(F32ToF8E4M3Fn(clamped));
+      x[base + i] = crucible::exl3_host::Bf16BitsToF32(crucible::exl3_host::F32ToBf16Bits(q * scale));
+    }
+  }
+}
+
+// Block-wise FP4 E2M1FN quant+dequant with UE8M0 (indexer) or E4M3FN (compressed KV) scales.
+inline void Fp4ActQuantInplace(float* x, int n, int block_size, bool scale_e4m3) noexcept {
+  constexpr float kFp4Max = 6.0f;
+  constexpr float kFp4MaxInv = 1.0f / kFp4Max;
+  const float min_amax = scale_e4m3 ? (6.0f * std::ldexp(1.0f, -9)) : (6.0f * std::ldexp(1.0f, -126));
+  for (int base = 0; base < n; base += block_size) {
+    const int len = std::min(block_size, n - base);
+    float amax = min_amax;
+    for (int i = 0; i < len; ++i) amax = std::max(amax, std::fabs(x[base + i]));
+    const float scale = scale_e4m3 ? F8E4M3FnToF32(F32ToF8E4M3Fn(amax / kFp4Max))
+                                   : FastRoundPow2Scale(amax * kFp4MaxInv);
+    for (int i = 0; i < len; ++i) {
+      const float clamped = std::clamp(x[base + i] / scale, -kFp4Max, kFp4Max);
+      const float q = QuantizeDequantizeFp4Scalar(clamped);
+      x[base + i] = crucible::exl3_host::Bf16BitsToF32(crucible::exl3_host::F32ToBf16Bits(q * scale));
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Exact NumPy SeedSequence + PCG64 multipliers & prime bucket layout
+// matching ds1214/inference/engram.py bit-for-bit.
+// ---------------------------------------------------------------------------
+
+namespace engram_detail {
+
+inline bool IsPrime64(int64_t n) noexcept {
+  if (n < 2) return false;
+  if (n == 2 || n == 3) return true;
+  if ((n % 2) == 0 || (n % 3) == 0) return false;
+  for (int64_t d = 5; d <= n / d; d += 6) {
+    if ((n % d) == 0 || (n % (d + 2)) == 0) return false;
+  }
+  return true;
+}
+
+inline int64_t FindNextPrime(int64_t start, std::unordered_set<int64_t>& seen) {
+  int64_t cand = start + 1;
+  while (!IsPrime64(cand) || seen.count(cand) != 0) ++cand;
+  seen.insert(cand);
+  return cand;
+}
+
+// Exact NumPy SeedSequence(seed).generate_state(8, dtype=uint32) for single non-negative integer seed.
+inline void NumPySeedSequenceGenerateU32(uint64_t seed, uint32_t out[8]) noexcept {
+  constexpr uint32_t kInitA = 0x43B0D7E5u;
+  constexpr uint32_t kMultA = 0x931E8875u;
+  constexpr uint32_t kInitB = 0x8B51F9DDu;
+  constexpr uint32_t kMultB = 0x58F38DEDu;
+  constexpr uint32_t kMixL = 0xCA01F9DDu;
+  constexpr uint32_t kMixR = 0x4973F715u;
+
+  uint32_t ent[2] = {static_cast<uint32_t>(seed & 0xFFFFFFFFu), static_cast<uint32_t>(seed >> 32)};
+  const int ent_len = (ent[1] != 0u) ? 2 : 1;
+
+  uint32_t pool[4] = {0, 0, 0, 0};
+  uint32_t hc = kInitA;
+  auto hashmix = [&](uint32_t val) noexcept -> uint32_t {
+    val ^= hc;
+    hc *= kMultA;
+    val *= hc;
+    val ^= (val >> 16);
+    return val;
+  };
+  auto mix = [&](uint32_t x, uint32_t y) noexcept -> uint32_t {
+    uint32_t r = kMixL * x - kMixR * y;
+    r ^= (r >> 16);
+    return r;
+  };
+
+  for (int i = 0; i < 4; ++i) pool[i] = hashmix(i < ent_len ? ent[i] : 0u);
+  for (int src = 0; src < 4; ++src) {
+    for (int dst = 0; dst < 4; ++dst) {
+      if (src != dst) pool[dst] = mix(pool[dst], hashmix(pool[src]));
+    }
+  }
+
+  hc = kInitB;
+  for (int i = 0; i < 8; ++i) {
+    uint32_t val = pool[i & 3];
+    val ^= hc;
+    hc *= kMultB;
+    val *= hc;
+    val ^= (val >> 16);
+    out[i] = val;
+  }
+}
+
+struct NumPyPcg64 {
+  __uint128_t state = 0;
+  __uint128_t inc = 0;
+
+  explicit NumPyPcg64(uint64_t seed) noexcept {
+    uint32_t u32[8];
+    NumPySeedSequenceGenerateU32(seed, u32);
+    const uint64_t g0 = static_cast<uint64_t>(u32[0]) | (static_cast<uint64_t>(u32[1]) << 32);
+    const uint64_t g1 = static_cast<uint64_t>(u32[2]) | (static_cast<uint64_t>(u32[3]) << 32);
+    const uint64_t g2 = static_cast<uint64_t>(u32[4]) | (static_cast<uint64_t>(u32[5]) << 32);
+    const uint64_t g3 = static_cast<uint64_t>(u32[6]) | (static_cast<uint64_t>(u32[7]) << 32);
+    const __uint128_t init_state = (static_cast<__uint128_t>(g0) << 64) | g1;
+    const __uint128_t init_seq = (static_cast<__uint128_t>(g2) << 64) | g3;
+    inc = (init_seq << 1) | 1u;
+    state = 0;
+    Step();
+    state += init_state;
+    Step();
+  }
+
+  static constexpr __uint128_t kMult =
+      (static_cast<__uint128_t>(2549297995355413924ULL) << 64) | 4865540595714422341ULL;
+
+  void Step() noexcept { state = state * kMult + inc; }
+
+  uint64_t NextU64() noexcept {
+    Step();
+    const uint64_t x = static_cast<uint64_t>((state >> 64) ^ state);
+    const unsigned rot = static_cast<unsigned>(state >> 122);
+    return (rot == 0u) ? x : ((x >> rot) | (x << (64u - rot)));
+  }
+
+  // Matches NumPy random_bounded_uint64 (Lemire) for [0, bound).
+  uint64_t BoundedU64(uint64_t bound) noexcept {
+    if (bound <= 1u) return 0u;
+    __uint128_t m = static_cast<__uint128_t>(NextU64()) * bound;
+    uint64_t low = static_cast<uint64_t>(m);
+    if (low < bound) {
+      const uint64_t thresh = (0u - bound) % bound;
+      while (low < thresh) {
+        m = static_cast<__uint128_t>(NextU64()) * bound;
+        low = static_cast<uint64_t>(m);
+      }
+    }
+    return static_cast<uint64_t>(m >> 64);
+  }
+};
+
+}  // namespace engram_detail
+
+struct EngramBucketLayout {
+  int max_ngram_size = 1;
+  int n_heads = 0;
+  int head_dim = 0;
+  std::vector<int> layer_ids;
+  std::vector<int64_t> num_embeddings;
+  // primes[layer_idx][col] where col = (ngram_idx * n_heads + head), ngram_idx in 0..max_ngram_size-2.
+  std::vector<std::vector<int64_t>> primes;
+  std::vector<std::vector<int64_t>> offsets;
+  // multipliers[layer_idx][shift], shift in 0..max_ngram_size-1.
+  std::vector<std::vector<int64_t>> multipliers;
+
+  int NumLayers() const noexcept { return static_cast<int>(layer_ids.size()); }
+  int NumHashCols() const noexcept { return (max_ngram_size > 1) ? ((max_ngram_size - 1) * n_heads) : 0; }
+};
+
+inline EngramBucketLayout BuildEngramBucketLayout(const DeepseekV41Config& cfg) {
+  EngramBucketLayout layout;
+  layout.max_ngram_size = cfg.geom.engram_max_ngram_size;
+  layout.n_heads = cfg.geom.engram_n_heads;
+  layout.head_dim = cfg.geom.engram_head_dim;
+  layout.layer_ids = cfg.engram_layer_ids;
+  layout.num_embeddings = cfg.engram_num_embeddings;
+  if (layout.layer_ids.empty() || layout.max_ngram_size <= 1 || layout.n_heads <= 0) return layout;
+
+  const int n_layers = layout.NumLayers();
+  const int n_ngrams = layout.max_ngram_size - 1;
+  const int n_cols = layout.NumHashCols();
+  layout.primes.assign(static_cast<size_t>(n_layers), std::vector<int64_t>(static_cast<size_t>(n_cols), 0));
+  layout.offsets.assign(static_cast<size_t>(n_layers), std::vector<int64_t>(static_cast<size_t>(n_cols), 0));
+  layout.multipliers.assign(static_cast<size_t>(n_layers),
+                            std::vector<int64_t>(static_cast<size_t>(layout.max_ngram_size), 0));
+
+  std::unordered_set<int64_t> seen;
+  for (int li = 0; li < n_layers; ++li) {
+    int64_t cum = 0;
+    for (int ng = 0; ng < n_ngrams; ++ng) {
+      int64_t cur = static_cast<int64_t>(cfg.geom.engram_vocab_size) - 1;
+      for (int h = 0; h < layout.n_heads; ++h) {
+        cur = engram_detail::FindNextPrime(cur, seen);
+        const size_t col = static_cast<size_t>(ng * layout.n_heads + h);
+        layout.primes[static_cast<size_t>(li)][col] = cur;
+        layout.offsets[static_cast<size_t>(li)][col] = cum;
+        cum += cur;
+      }
+    }
+    if (cum > layout.num_embeddings[static_cast<size_t>(li)]) {
+      throw std::runtime_error("deepseek_v41 engram: prime bucket sum exceeds engram_num_embeddings");
+    }
+  }
+
+  const int64_t max_long = std::numeric_limits<int64_t>::max();
+  const int64_t vocab_sz = std::max(1, cfg.geom.engram_compressed_vocab_size);
+  const uint64_t mult_bound = static_cast<uint64_t>(std::max<int64_t>(1, (max_long / vocab_sz) / 2));
+  for (int li = 0; li < n_layers; ++li) {
+    const uint64_t seed = 10007ULL * static_cast<uint64_t>(layout.layer_ids[static_cast<size_t>(li)]);
+    engram_detail::NumPyPcg64 rng(seed);
+    for (int s = 0; s < layout.max_ngram_size; ++s) {
+      layout.multipliers[static_cast<size_t>(li)][static_cast<size_t>(s)] =
+          static_cast<int64_t>(rng.BoundedU64(mult_bound) * 2ULL + 1ULL);
+    }
+  }
+  return layout;
+}
+
+// Per-sequence Engram n-gram hash state across prefill and decode (matches engram.py::NgramHashState).
+class EngramHashState {
+ public:
+  static constexpr int64_t kDead = -1;
+
+  EngramHashState() = default;
+
+  void Init(const DeepseekV41Config& cfg, std::vector<int> token_map) {
+    layout_ = BuildEngramBucketLayout(cfg);
+    if (token_map.empty()) {
+      // Identity compressed map fallback (used by synthetic checkpoints without tokenizer normalization).
+      const int v = std::max(cfg.geom.vocab_size, cfg.geom.engram_compressed_vocab_size);
+      token_map.resize(static_cast<size_t>(v));
+      for (int i = 0; i < v; ++i) token_map[static_cast<size_t>(i)] = i % std::max(1, cfg.geom.engram_compressed_vocab_size);
+    }
+    token_map_ = std::move(token_map);
+    const int pad_raw = cfg.geom.engram_pad_token_id;
+    pad_id_ = (pad_raw >= 0 && static_cast<size_t>(pad_raw) < token_map_.size()) ? token_map_[static_cast<size_t>(pad_raw)] : 0;
+    cache_.clear();
+  }
+
+  void Reset() noexcept { cache_.clear(); }
+  const EngramBucketLayout& Layout() const noexcept { return layout_; }
+
+  // Computes [seqlen][n_engram_layers][n_hash_cols] flat int64 hash IDs for tokens starting at start_pos.
+  // token_mask (optional, length seqlen): 1 for text tokens, 0 for image-span tokens (cached as kDead).
+  std::vector<int64_t> ComputeHashes(const std::vector<int>& input_ids, int start_pos,
+                                     const std::vector<uint8_t>* token_mask = nullptr) {
+    if (start_pos < 0) {
+      throw std::invalid_argument("deepseek_v41 engram: start_pos must be non-negative");
+    }
+    if (token_mask != nullptr && token_mask->size() < input_ids.size()) {
+      throw std::invalid_argument("deepseek_v41 engram: token_mask shorter than input_ids");
+    }
+    const int seqlen = static_cast<int>(input_ids.size());
+    const int n_layers = layout_.NumLayers();
+    const int n_cols = layout_.NumHashCols();
+    const int max_ng = layout_.max_ngram_size;
+    std::vector<int64_t> out(static_cast<size_t>(seqlen) * static_cast<size_t>(n_layers) * static_cast<size_t>(n_cols), 0);
+    if (seqlen == 0 || n_layers == 0 || n_cols == 0) return out;
+
+    const size_t need = static_cast<size_t>(start_pos) + static_cast<size_t>(seqlen);
+    if (cache_.size() < need) cache_.resize(need, kDead);
+    for (int t = 0; t < seqlen; ++t) {
+      const int raw = input_ids[static_cast<size_t>(t)];
+      if (raw < 0 || static_cast<size_t>(raw) >= token_map_.size()) {
+        throw std::out_of_range("deepseek_v41 engram: token id out of compressed token_map range");
+      }
+      const bool alive = (token_mask == nullptr) || ((*token_mask)[static_cast<size_t>(t)] != 0);
+      cache_[static_cast<size_t>(start_pos + t)] = alive ? static_cast<int64_t>(token_map_[static_cast<size_t>(raw)]) : kDead;
+    }
+
+    std::vector<int64_t> lookback(static_cast<size_t>(max_ng), pad_id_);
+    for (int t = 0; t < seqlen; ++t) {
+      const int pos = start_pos + t;
+      bool blocked = false;
+      for (int shift = 0; shift < max_ng; ++shift) {
+        const int src_pos = std::max(0, pos - shift);
+        const int64_t src_val = cache_[static_cast<size_t>(src_pos)];
+        blocked = blocked || (pos < shift) || (src_val == kDead);
+        lookback[static_cast<size_t>(shift)] = blocked ? pad_id_ : src_val;
+      }
+      for (int li = 0; li < n_layers; ++li) {
+        const auto& mults = layout_.multipliers[static_cast<size_t>(li)];
+        const auto& primes = layout_.primes[static_cast<size_t>(li)];
+        const auto& offsets = layout_.offsets[static_cast<size_t>(li)];
+        // Rolling int64 XOR matches PyTorch int64 bitwise_xor and Euclidean/non-negative modulo
+        // (both lookback >= 0 and mults > 0 and lookback * mults <= INT64_MAX, so values are strictly >= 0).
+        int64_t rolling = lookback[0] * mults[0];
+        const size_t base = (static_cast<size_t>(t) * static_cast<size_t>(n_layers) + static_cast<size_t>(li)) *
+                            static_cast<size_t>(n_cols);
+        for (int i = 1; i < max_ng; ++i) {
+          rolling ^= (lookback[static_cast<size_t>(i)] * mults[static_cast<size_t>(i)]);
+          const int ng_idx = i - 1;
+          for (int h = 0; h < layout_.n_heads; ++h) {
+            const size_t col = static_cast<size_t>(ng_idx * layout_.n_heads + h);
+            const int64_t p = primes[col];
+            int64_t rem = rolling % p;
+            if (rem < 0) rem += p;
+            out[base + col] = rem + offsets[col];
+          }
+        }
+      }
+    }
+    return out;
+  }
+
+ private:
+  EngramBucketLayout layout_;
+  std::vector<int> token_map_;
+  int64_t pad_id_ = 0;
+  std::vector<int64_t> cache_;
+};
+
+// Streaming NVMe SSD reader for ngram_embedding.safetensors (zero full-file mmap, POSIX_FADV_RANDOM pread).
+class EngramSsdTable {
+ public:
+  struct LayerSlice {
+    int layer_id = -1;
+    int64_t rows = 0;
+    int head_dim = 0;
+    int scale_cols = 0;
+    uint64_t weight_file_offset = 0;
+    uint64_t scale_file_offset = 0;
+  };
+
+  EngramSsdTable() = default;
+  ~EngramSsdTable() { Close(); }
+  EngramSsdTable(const EngramSsdTable&) = delete;
+  EngramSsdTable& operator=(const EngramSsdTable&) = delete;
+  EngramSsdTable(EngramSsdTable&& other) noexcept
+      : fd_(other.fd_), file_size_(other.file_size_), layers_(std::move(other.layers_)) {
+    other.fd_ = -1;
+    other.file_size_ = 0;
+  }
+  EngramSsdTable& operator=(EngramSsdTable&& other) noexcept {
+    if (this != &other) {
+      Close();
+      fd_ = other.fd_;
+      file_size_ = other.file_size_;
+      layers_ = std::move(other.layers_);
+      other.fd_ = -1;
+      other.file_size_ = 0;
+    }
+    return *this;
+  }
+
+  void Close() noexcept {
+    if (fd_ >= 0) {
+      ::close(fd_);
+      fd_ = -1;
+    }
+    file_size_ = 0;
+    layers_.clear();
+  }
+
+  bool IsOpen() const noexcept { return fd_ >= 0; }
+  const std::vector<LayerSlice>& Layers() const noexcept { return layers_; }
+
+  void Open(const std::string& path, const DeepseekV41Config& cfg) {
+    Close();
+    struct ScopedFd {
+      int fd = -1;
+      ~ScopedFd() {
+        if (fd >= 0) ::close(fd);
+      }
+      int Release() noexcept {
+        const int out = fd;
+        fd = -1;
+        return out;
+      }
+    };
+    ScopedFd guard;
+    guard.fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (guard.fd < 0) {
+      throw std::runtime_error("deepseek_v41 engram: cannot open " + path + ": " + std::strerror(errno));
+    }
+    struct stat sb{};
+    if (::fstat(guard.fd, &sb) != 0 || !S_ISREG(sb.st_mode) || sb.st_size < 8) {
+      throw std::runtime_error("deepseek_v41 engram: invalid safetensors file " + path);
+    }
+    // Disable kernel 128 KiB readahead amplification on 264-byte random row fetches.
+    ::posix_fadvise(guard.fd, 0, 0, POSIX_FADV_RANDOM);
+    const uint64_t file_size = static_cast<uint64_t>(sb.st_size);
+
+    uint8_t len_buf[8];
+    PreadExact(guard.fd, len_buf, 8, 0, path);
+    uint64_t hlen = 0;
+    for (int i = 0; i < 8; ++i) hlen |= static_cast<uint64_t>(len_buf[i]) << (8 * i);
+    if (hlen == 0 || hlen > (64u << 20) || hlen > file_size - 8) {
+      throw std::runtime_error("deepseek_v41 engram: invalid header length in " + path);
+    }
+    std::string header(static_cast<size_t>(hlen), '\0');
+    PreadExact(guard.fd, reinterpret_cast<uint8_t*>(header.data()), static_cast<size_t>(hlen), 8, path);
+    const uint64_t data0 = 8 + hlen;
+    const uint64_t payload_bytes = file_size - data0;
+
+    struct ParsedMeta {
+      std::string dtype;
+      std::vector<int64_t> shape;
+      uint64_t begin = 0;
+      uint64_t end = 0;
+    };
+    std::unordered_map<std::string, ParsedMeta> metas;
+    st::Scanner sc(header, path, /*recover=*/true);
+    sc.Expect('{');
+    while (!sc.Peek('}')) {
+      const std::string name = sc.Str();
+      sc.Expect(':');
+      if (name == "__metadata__") {
+        sc.Skip();
+      } else {
+        ParsedMeta pm;
+        std::vector<int64_t> offsets;
+        sc.Expect('{');
+        while (!sc.Peek('}')) {
+          const std::string key = sc.Str();
+          sc.Expect(':');
+          if (key == "dtype") pm.dtype = sc.Str();
+          else if (key == "shape") pm.shape = sc.IntArray();
+          else if (key == "data_offsets") offsets = sc.IntArray();
+          else sc.Skip();
+          sc.Separator('}');
+        }
+        sc.Expect('}');
+        if (offsets.size() != 2 || offsets[0] < 0 || offsets[1] < offsets[0] ||
+            static_cast<uint64_t>(offsets[1]) > payload_bytes) {
+          throw std::runtime_error("deepseek_v41 engram: invalid data_offsets for " + name);
+        }
+        pm.begin = data0 + static_cast<uint64_t>(offsets[0]);
+        pm.end = data0 + static_cast<uint64_t>(offsets[1]);
+        metas.emplace(name, std::move(pm));
+      }
+      sc.Separator('}');
+    }
+    sc.Expect('}');
+    sc.Finish();
+
+    std::vector<LayerSlice> slices;
+    slices.reserve(cfg.engram_layer_ids.size());
+    for (size_t i = 0; i < cfg.engram_layer_ids.size(); ++i) {
+      const int lid = cfg.engram_layer_ids[i];
+      const int64_t want_rows = cfg.engram_num_embeddings[i];
+      const int want_dim = cfg.geom.engram_head_dim;
+      const int want_scols = want_dim / 32;
+      if (want_rows <= 0 || want_dim <= 0 || (want_dim % 32) != 0 || want_scols <= 0) {
+        throw std::runtime_error("deepseek_v41 engram: invalid configured table dimensions for layer " +
+                                 std::to_string(lid));
+      }
+      const std::string base = "layers." + std::to_string(lid) + ".engram.embed.";
+      const auto wit = metas.find(base + "weight");
+      const auto sit = metas.find(base + "scale");
+      if (wit == metas.end() || sit == metas.end()) {
+        throw std::runtime_error("deepseek_v41 engram: missing weight/scale tensors for layer " + std::to_string(lid));
+      }
+      const ParsedMeta& wm = wit->second;
+      const ParsedMeta& sm = sit->second;
+      if (wm.dtype != "F8_E4M3" || sm.dtype != "F8_E8M0") {
+        throw std::runtime_error("deepseek_v41 engram: expected F8_E4M3/F8_E8M0 for layer " + std::to_string(lid));
+      }
+      if (wm.shape.size() != 2 || wm.shape[0] != want_rows || wm.shape[1] != want_dim ||
+          sm.shape.size() != 2 || sm.shape[0] != want_rows || sm.shape[1] != want_scols) {
+        throw std::runtime_error("deepseek_v41 engram: shape mismatch for layer " + std::to_string(lid));
+      }
+      // Check against payload_bytes before multiplying to prevent uint64_t wraparound.
+      if (static_cast<uint64_t>(want_rows) > payload_bytes / static_cast<uint64_t>(want_dim) ||
+          static_cast<uint64_t>(want_rows) > payload_bytes / static_cast<uint64_t>(want_scols)) {
+        throw std::runtime_error("deepseek_v41 engram: table size exceeds file payload for layer " +
+                                 std::to_string(lid));
+      }
+      const uint64_t want_wbytes = static_cast<uint64_t>(want_rows) * static_cast<uint64_t>(want_dim);
+      const uint64_t want_sbytes = static_cast<uint64_t>(want_rows) * static_cast<uint64_t>(want_scols);
+      if ((wm.end - wm.begin) != want_wbytes || (sm.end - sm.begin) != want_sbytes) {
+        throw std::runtime_error("deepseek_v41 engram: byte size mismatch for layer " + std::to_string(lid));
+      }
+      slices.push_back({lid, want_rows, want_dim, want_scols, wm.begin, sm.begin});
+    }
+
+    fd_ = guard.Release();
+    file_size_ = file_size;
+    layers_ = std::move(slices);
+  }
+
+  // Fetches `n_cols` rows via pread for one token at `layer_slot`, dequantizes F8_E4M3 * F8_E8M0 into BF16-rounded
+  // float32 output of length `n_cols * head_dim` (matching ParallelEngramEmbedding.forward).
+  void LookupTokenRows(int layer_slot, const int64_t* hash_ids, int n_cols, float* out_f32) const {
+    if (fd_ < 0 || layer_slot < 0 || static_cast<size_t>(layer_slot) >= layers_.size()) {
+      throw std::invalid_argument("deepseek_v41 engram: invalid table state or layer_slot");
+    }
+    const LayerSlice& ls = layers_[static_cast<size_t>(layer_slot)];
+    std::vector<uint8_t> wbuf(static_cast<size_t>(ls.head_dim));
+    std::vector<uint8_t> sbuf(static_cast<size_t>(ls.scale_cols));
+    for (int c = 0; c < n_cols; ++c) {
+      const int64_t row = hash_ids[c];
+      if (row < 0 || row >= ls.rows) {
+        throw std::out_of_range("deepseek_v41 engram: hash row out of range");
+      }
+      const uint64_t w_off = ls.weight_file_offset + static_cast<uint64_t>(row) * static_cast<uint64_t>(ls.head_dim);
+      const uint64_t s_off = ls.scale_file_offset + static_cast<uint64_t>(row) * static_cast<uint64_t>(ls.scale_cols);
+      PreadExact(fd_, wbuf.data(), wbuf.size(), w_off, "ngram_embedding.safetensors");
+      PreadExact(fd_, sbuf.data(), sbuf.size(), s_off, "ngram_embedding.safetensors");
+      float* dst = out_f32 + static_cast<size_t>(c) * static_cast<size_t>(ls.head_dim);
+      for (int blk = 0; blk < ls.scale_cols; ++blk) {
+        const float sc = F8E8M0ToF32(sbuf[static_cast<size_t>(blk)]);
+        for (int j = 0; j < 32; ++j) {
+          const float v = F8E4M3FnToF32(wbuf[static_cast<size_t>(blk * 32 + j)]) * sc;
+          dst[blk * 32 + j] = crucible::exl3_host::Bf16BitsToF32(crucible::exl3_host::F32ToBf16Bits(v));
+        }
+      }
+    }
+  }
+
+ private:
+  static void PreadExact(int fd, uint8_t* dst, size_t n, uint64_t offset, const std::string& label) {
+    size_t done = 0;
+    while (done < n) {
+      const ssize_t r = ::pread(fd, dst + done, n - done, static_cast<off_t>(offset + done));
+      if (r < 0) {
+        if (errno == EINTR) continue;
+        throw std::runtime_error("deepseek_v41 engram pread failed on " + label + ": " + std::strerror(errno));
+      }
+      if (r == 0) {
+        throw std::runtime_error("deepseek_v41 engram unexpected EOF on " + label);
+      }
+      done += static_cast<size_t>(r);
+    }
+  }
+
+  int fd_ = -1;
+  uint64_t file_size_ = 0;
+  std::vector<LayerSlice> layers_;
+};
+
+}  // namespace crucible::deepseekv41

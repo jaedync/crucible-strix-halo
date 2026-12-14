@@ -85,6 +85,102 @@ impl Inkling2Config {
     }
 }
 
+// ---- deepseekv41_format ----
+pub const DEEPSEEKV41_MODEL_TYPE: &str = "deepseek_v41";
+pub const DEEPSEEKV41_TEXT_MODEL_TYPE: &str = "deepseek_v41_text";
+pub const DEEPSEEKV41_VISION_MODEL_TYPE: &str = "deepseek_v41_vision";
+pub const DEEPSEEKV41_ENGINE_NAME: &str = "crucible-deepseekv41";
+pub const DEEPSEEKV41_MODEL_NAME: &str = "deepseek-v4.1-flash";
+pub const DEEPSEEKV41_HIDDEN_SIZE: i64 = 5120;
+pub const DEEPSEEKV41_NUM_LAYERS: i64 = 40;
+pub const DEEPSEEKV41_HEAD_DIM: i64 = 512;
+pub const DEEPSEEKV41_INDEX_HEAD_DIM: i64 = 128;
+pub const DEEPSEEKV41_SLIDING_WINDOW: i64 = 128;
+pub const DEEPSEEKV41_MAX_POSITION_EMBEDDINGS: i64 = 1_048_576;
+
+/// Validated DeepSeek-V4.1-Flash (`deepseek_v41`) config.json fields used by CLI discovery and 128 GiB UMA memory fit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeepseekV41Config {
+    pub hidden_size: i64,
+    pub num_hidden_layers: i64,
+    pub num_attention_heads: i64,
+    pub head_dim: i64,
+    pub q_lora_rank: i64,
+    pub o_lora_rank: i64,
+    pub o_groups: i64,
+    pub qk_rope_head_dim: i64,
+    pub sliding_window: i64,
+    pub index_n_heads: i64,
+    pub index_head_dim: i64,
+    pub index_topk: i64,
+    pub candidate_topk_blocks: i64,
+    pub candidate_block_size: i64,
+    pub hc_mult: i64,
+    pub hc_sinkhorn_iters: i64,
+    pub n_routed_experts: i64,
+    pub num_experts_per_tok: i64,
+    pub n_shared_experts: i64,
+    pub moe_intermediate_size: i64,
+    pub num_nextn_predict_layers: i64,
+    pub max_position_embeddings: i64,
+    pub vocab_size: i64,
+    pub compress_ratios: Vec<i64>,
+    pub kv_source_layer_ids: Vec<i64>,
+    pub engram_layer_ids: Vec<i64>,
+    pub eos_token_ids: Vec<i64>,
+    pub has_vision: bool,
+}
+
+impl DeepseekV41Config {
+    /// Canonical DeepSeek-V4.1-Flash geometry (`deepseek-ai/DeepSeek-V4.1-Flash-1214` / `1017-exl3@1.68bpw`).
+    pub fn flash_41(with_vision: bool) -> Self {
+        let mut compress_ratios = vec![0i64; 43];
+        for r in &mut compress_ratios[2..20] {
+            *r = 2;
+        }
+        for r in &mut compress_ratios[20..40] {
+            *r = 1;
+        }
+        DeepseekV41Config {
+            hidden_size: DEEPSEEKV41_HIDDEN_SIZE,
+            num_hidden_layers: DEEPSEEKV41_NUM_LAYERS,
+            num_attention_heads: 64,
+            head_dim: DEEPSEEKV41_HEAD_DIM,
+            q_lora_rank: 1280,
+            o_lora_rank: 1024,
+            o_groups: 8,
+            qk_rope_head_dim: 64,
+            sliding_window: DEEPSEEKV41_SLIDING_WINDOW,
+            index_n_heads: 32,
+            index_head_dim: DEEPSEEKV41_INDEX_HEAD_DIM,
+            index_topk: 512,
+            candidate_topk_blocks: 2048,
+            candidate_block_size: 8,
+            hc_mult: 4,
+            hc_sinkhorn_iters: 20,
+            n_routed_experts: 384,
+            num_experts_per_tok: 6,
+            n_shared_experts: 1,
+            moe_intermediate_size: 2304,
+            num_nextn_predict_layers: 3,
+            max_position_embeddings: DEEPSEEKV41_MAX_POSITION_EMBEDDINGS,
+            vocab_size: 129_280,
+            compress_ratios,
+            kv_source_layer_ids: vec![2, 8, 14, 20],
+            engram_layer_ids: vec![1, 14],
+            eos_token_ids: vec![1],
+            has_vision: with_vision,
+        }
+    }
+
+    pub fn compress_ratio(&self, layer_id: i64) -> i64 {
+        if layer_id < 0 || (layer_id as usize) >= self.compress_ratios.len() {
+            return 0;
+        }
+        self.compress_ratios[layer_id as usize]
+    }
+}
+
 // ---- glm5next_format ----
 pub const GLM5NEXT_MODEL_TYPE: &str = "glm5_next";
 pub const GLM5NEXT_TEXT_MODEL_TYPE: &str = "glm5_next_text";
@@ -1287,6 +1383,281 @@ pub fn glm5next_config(checkpoint: &Path) -> Result<Glm5NextConfig, String> {
         vocab_size,
         eos_token_ids,
         vision,
+    })
+}
+
+/// is_deepseekv41: config.json names top-level model_type `"deepseek_v41"` or `"deepseek_v41_text"`.
+pub fn is_deepseekv41(checkpoint: &Path) -> bool {
+    let Ok(Value::Dict(config)) = read_json(&checkpoint.join("config.json")) else { return false };
+    matches!(config.get("model_type").and_then(Value::as_str), Some(DEEPSEEKV41_MODEL_TYPE | DEEPSEEKV41_TEXT_MODEL_TYPE))
+}
+
+fn require_dsv41_int(cfg: &crucible_chat::Dict, key: &str, default: i64) -> Result<i64, String> {
+    let Some(val) = cfg.get(key) else { return Ok(default) };
+    match val {
+        Value::Int(i) if (0..=MAX_DENSE_INT).contains(i) => Ok(*i),
+        Value::Int(i) => Err(format!("deepseek_v41 field {key} out of range: {i}")),
+        Value::Big(s) => Err(format!("deepseek_v41 field {key} out of range: {s}")),
+        other => Err(format!("deepseek_v41 field {key} must be an integer, got {}", value_type_name(other))),
+    }
+}
+
+fn parse_dsv41_int_list(cfg: &crucible_chat::Dict, key: &str, default: Vec<i64>) -> Result<Vec<i64>, String> {
+    let Some(raw) = cfg.get(key) else { return Ok(default) };
+    if raw.is_null() {
+        return Ok(default);
+    }
+    let Value::List(items) = raw else {
+        return Err(format!("deepseek_v41 field {key} must be a list of integers"));
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for entry in items {
+        let Value::Int(v) = entry else {
+            return Err(format!("deepseek_v41 field {key} entries must be integers"));
+        };
+        out.push(*v);
+    }
+    Ok(out)
+}
+
+/// Parse and fail-closed validate a DeepSeek-V4.1-Flash (`deepseek_v41`) config.json for CLI startup and 128 GiB UMA fit.
+pub fn deepseekv41_config(checkpoint: &Path) -> Result<DeepseekV41Config, String> {
+    let Ok(Value::Dict(config)) = read_json(&checkpoint.join("config.json")) else {
+        return Err(format!("checkpoint {} is not a deepseek_v41 model", checkpoint.display()));
+    };
+    let Some(outer_type) = config.get("model_type").and_then(Value::as_str) else {
+        return Err(format!("checkpoint {} is not a deepseek_v41 model", checkpoint.display()));
+    };
+    if outer_type != DEEPSEEKV41_MODEL_TYPE && outer_type != DEEPSEEKV41_TEXT_MODEL_TYPE {
+        return Err(format!("checkpoint {} is not a deepseek_v41 model", checkpoint.display()));
+    }
+    let text_cfg = match config.get("text_config") {
+        None | Some(Value::Null) => &config,
+        Some(Value::Dict(t)) => t,
+        Some(_) => return Err("deepseek_v41 text_config must be an object or null".into()),
+    };
+    match text_cfg.get("model_type") {
+        None | Some(Value::Null) => {}
+        Some(Value::Str(s)) if s == DEEPSEEKV41_TEXT_MODEL_TYPE || s == DEEPSEEKV41_MODEL_TYPE => {}
+        Some(other) => return Err(format!("unsupported deepseek_v41 text model_type: {other:?}")),
+    }
+
+    let hidden_size = require_dsv41_int(text_cfg, "hidden_size", DEEPSEEKV41_HIDDEN_SIZE)?;
+    let num_layers = require_dsv41_int(text_cfg, "num_hidden_layers", DEEPSEEKV41_NUM_LAYERS)?;
+    let num_attention_heads = require_dsv41_int(text_cfg, "num_attention_heads", 64)?;
+    let head_dim = require_dsv41_int(text_cfg, "head_dim", DEEPSEEKV41_HEAD_DIM)?;
+    let q_lora_rank = require_dsv41_int(text_cfg, "q_lora_rank", 1280)?;
+    let o_lora_rank = require_dsv41_int(text_cfg, "o_lora_rank", 1024)?;
+    let o_groups = require_dsv41_int(text_cfg, "o_groups", 8)?;
+    let qk_rope_head_dim = require_dsv41_int(text_cfg, "qk_rope_head_dim", 64)?;
+    let sliding_window = require_dsv41_int(text_cfg, "sliding_window", DEEPSEEKV41_SLIDING_WINDOW)?;
+    let index_n_heads = require_dsv41_int(text_cfg, "index_n_heads", 32)?;
+    let index_head_dim = require_dsv41_int(text_cfg, "index_head_dim", DEEPSEEKV41_INDEX_HEAD_DIM)?;
+    let index_topk = require_dsv41_int(text_cfg, "index_topk", 512)?;
+    let candidate_topk_blocks = require_dsv41_int(text_cfg, "candidate_topk_blocks", 2048)?;
+    let candidate_block_size = require_dsv41_int(text_cfg, "candidate_block_size", 8)?;
+    let hc_mult = require_dsv41_int(text_cfg, "hc_mult", 4)?;
+    let hc_sinkhorn_iters = require_dsv41_int(text_cfg, "hc_sinkhorn_iters", 20)?;
+    let n_routed_experts = require_dsv41_int(text_cfg, "n_routed_experts", 384)?;
+    let num_experts_per_tok = require_dsv41_int(text_cfg, "num_experts_per_tok", 6)?;
+    let n_shared_experts = require_dsv41_int(text_cfg, "n_shared_experts", 1)?;
+    let moe_intermediate_size = require_dsv41_int(text_cfg, "moe_intermediate_size", 2304)?;
+    let num_nextn_predict_layers = require_dsv41_int(text_cfg, "num_nextn_predict_layers", 3)?;
+    let max_pos = require_dsv41_int(text_cfg, "max_position_embeddings", DEEPSEEKV41_MAX_POSITION_EMBEDDINGS)?;
+    let vocab_size = require_dsv41_int(text_cfg, "vocab_size", 129_280)?;
+
+    if hidden_size <= 0
+        || !(1..=1024).contains(&num_layers)
+        || vocab_size <= 0
+        || num_attention_heads <= 0
+        || head_dim <= 0
+        || head_dim % 32 != 0
+        || q_lora_rank <= 0
+        || o_lora_rank <= 0
+        || o_groups <= 0
+        || num_attention_heads % o_groups != 0
+        || qk_rope_head_dim <= 0
+        || qk_rope_head_dim % 2 != 0
+        || qk_rope_head_dim > head_dim
+        || sliding_window <= 0
+    {
+        return Err("deepseek_v41 invalid core attention dimensions".into());
+    }
+    if index_n_heads <= 0
+        || index_head_dim <= 0
+        || index_head_dim % 32 != 0
+        || qk_rope_head_dim > index_head_dim
+        || index_topk <= 0
+        || candidate_topk_blocks <= 0
+        || candidate_block_size <= 0
+    {
+        return Err("deepseek_v41 invalid sparse indexer dimensions".into());
+    }
+    if !(1..=16).contains(&hc_mult) || !(1..=256).contains(&hc_sinkhorn_iters) {
+        return Err("deepseek_v41 invalid HC configuration".into());
+    }
+    if n_routed_experts <= 0
+        || num_experts_per_tok <= 0
+        || num_experts_per_tok > n_routed_experts
+        || n_shared_experts < 0
+        || moe_intermediate_size <= 0
+    {
+        return Err("deepseek_v41 invalid MoE configuration".into());
+    }
+    if max_pos <= 0 || max_pos > DEEPSEEKV41_MAX_POSITION_EMBEDDINGS {
+        return Err(format!("deepseek_v41 max_position_embeddings out of range: {max_pos}"));
+    }
+    if !(0..=8).contains(&num_nextn_predict_layers) {
+        return Err(format!("deepseek_v41 num_nextn_predict_layers out of range: {num_nextn_predict_layers}"));
+    }
+
+    match text_cfg.get("scoring_func") {
+        None | Some(Value::Null) => {}
+        Some(Value::Str(s)) if s == "sqrtsoftplus" => {}
+        Some(other) => return Err(format!("deepseek_v41 unsupported scoring_func: {other:?}")),
+    }
+    match text_cfg.get("topk_method") {
+        None | Some(Value::Null) => {}
+        Some(Value::Str(s)) if s == "noaux_tc" => {}
+        Some(other) => return Err(format!("deepseek_v41 unsupported topk_method: {other:?}")),
+    }
+    match text_cfg.get("hidden_act") {
+        None | Some(Value::Null) => {}
+        Some(Value::Str(s)) if s == "silu" => {}
+        Some(other) => return Err(format!("deepseek_v41 unsupported hidden_act: {other:?}")),
+    }
+
+    let default_ratios = if num_layers == DEEPSEEKV41_NUM_LAYERS {
+        DeepseekV41Config::flash_41(false).compress_ratios
+    } else {
+        vec![0; num_layers as usize]
+    };
+    let compress_ratios = parse_dsv41_int_list(text_cfg, "compress_ratios", default_ratios)?;
+    let expected_with_mtp = (num_layers + num_nextn_predict_layers) as usize;
+    if compress_ratios.len() != num_layers as usize && compress_ratios.len() != expected_with_mtp {
+        return Err(
+            "deepseek_v41 compress_ratios length must equal num_hidden_layers or num_hidden_layers + num_nextn_predict_layers"
+                .into(),
+        );
+    }
+    for &r in &compress_ratios {
+        if !(0..=16).contains(&r) {
+            return Err(format!("deepseek_v41 invalid compress_ratio: {r}"));
+        }
+    }
+
+    let default_kv_sources = if num_layers == DEEPSEEKV41_NUM_LAYERS {
+        vec![2, 8, 14, 20]
+    } else {
+        vec![]
+    };
+    let kv_source_layer_ids = parse_dsv41_int_list(text_cfg, "kv_source_layer_ids", default_kv_sources)?;
+    let mut kv_seen = std::collections::BTreeSet::new();
+    for &lid in &kv_source_layer_ids {
+        if lid < 0 || lid >= num_layers {
+            return Err(format!("deepseek_v41 kv_source_layer_id out of range: {lid}"));
+        }
+        if !kv_seen.insert(lid) {
+            return Err(format!("deepseek_v41 duplicate kv_source_layer_id: {lid}"));
+        }
+        if compress_ratios[lid as usize] <= 0 {
+            return Err(format!("deepseek_v41 kv_source_layer_id {lid} has compress_ratio 0"));
+        }
+    }
+
+    let default_engram = if num_layers == DEEPSEEKV41_NUM_LAYERS { vec![1, 14] } else { vec![] };
+    let engram_layer_ids = parse_dsv41_int_list(text_cfg, "engram_layer_ids", default_engram)?;
+    for &lid in &engram_layer_ids {
+        if lid < 0 || lid >= num_layers {
+            return Err(format!("deepseek_v41 engram_layer_id out of range: {lid}"));
+        }
+    }
+
+    let eos_val = text_cfg.get("eos_token_id").or_else(|| config.get("eos_token_id"));
+    let eos_token_ids = match eos_val {
+        None | Some(Value::Null) => vec![1],
+        Some(Value::Int(i)) if *i >= 0 && *i < vocab_size => vec![*i],
+        Some(Value::List(arr)) if !arr.is_empty() => {
+            let mut ids = Vec::with_capacity(arr.len());
+            for v in arr {
+                let Value::Int(id) = v else {
+                    return Err("deepseek_v41 eos_token_id list must contain integers".into());
+                };
+                if *id < 0 || *id >= vocab_size {
+                    return Err(format!("deepseek_v41 eos_token_id {id} out of vocab range"));
+                }
+                ids.push(*id);
+            }
+            ids
+        }
+        Some(other) => return Err(format!("deepseek_v41 invalid eos_token_id: {other:?}")),
+    };
+
+    match config.get("quantization_config") {
+        None | Some(Value::Null) => {}
+        Some(Value::Dict(qc)) => match qc.get("quant_method") {
+            None | Some(Value::Null) => {}
+            Some(Value::Str(m)) if m == "exl3" => {
+                match qc.get("codebook") {
+                    None | Some(Value::Null) => {}
+                    Some(Value::Str(cb)) if cb == "mul1" => {}
+                    Some(other) => return Err(format!("deepseek_v41 unsupported EXL3 codebook: {other:?}")),
+                }
+                for key in ["head_bits", "vision_bits", "mtp_bits"] {
+                    let bits = require_dsv41_int(qc, key, 0)?;
+                    if !(0..=8).contains(&bits) {
+                        return Err(format!("deepseek_v41 quantization_config.{key} out of range: {bits}"));
+                    }
+                }
+            }
+            Some(Value::Str(m)) if m == "fp8" => {}
+            Some(other) => return Err(format!("deepseek_v41 unsupported quant_method: {other:?}")),
+        },
+        Some(_) => return Err("deepseek_v41 quantization_config must be an object or null".into()),
+    }
+
+    let has_vision = match config.get("vision_config") {
+        None | Some(Value::Null) => false,
+        Some(Value::Dict(vc)) => {
+            match vc.get("model_type") {
+                None | Some(Value::Null) => {}
+                Some(Value::Str(vt)) if vt == DEEPSEEKV41_VISION_MODEL_TYPE => {}
+                Some(other) => return Err(format!("deepseek_v41 unsupported vision_config.model_type: {other:?}")),
+            }
+            true
+        }
+        Some(_) => return Err("deepseek_v41 vision_config must be an object or null".into()),
+    };
+
+    Ok(DeepseekV41Config {
+        hidden_size,
+        num_hidden_layers: num_layers,
+        num_attention_heads,
+        head_dim,
+        q_lora_rank,
+        o_lora_rank,
+        o_groups,
+        qk_rope_head_dim,
+        sliding_window,
+        index_n_heads,
+        index_head_dim,
+        index_topk,
+        candidate_topk_blocks,
+        candidate_block_size,
+        hc_mult,
+        hc_sinkhorn_iters,
+        n_routed_experts,
+        num_experts_per_tok,
+        n_shared_experts,
+        moe_intermediate_size,
+        num_nextn_predict_layers,
+        max_position_embeddings: max_pos,
+        vocab_size,
+        compress_ratios,
+        kv_source_layer_ids,
+        engram_layer_ids,
+        eos_token_ids,
+        has_vision,
     })
 }
 

@@ -28,6 +28,7 @@ RANKS = {
     'model/flashnext': 3,
     'model/inkling2': 3,
     'model/glm5next': 3,
+    'model/deepseekv41': 3,
     'runtime': 4,
     'serve': 5,
     'cli': 6,
@@ -40,7 +41,7 @@ RANKS = {
 # it into the model config); every switch read goes through the registry;
 # image and state digests use SHA-256 (design decision, Oct 10).
 LEAVES = frozenset({'engine/model/flashnext/geometry.h', 'engine/model/inkling2/geometry.h',
-                    'engine/model/glm5next/geometry.h',
+                    'engine/model/glm5next/geometry.h', 'engine/model/deepseekv41/geometry.h',
                     'engine/switches.h', 'engine/runtime/sha256.h', 'engine/runtime/fatal.h'})
 INCLUDE_RE = re.compile(r'^[ \t]*#[ \t]*include[ \t]*"([^"]+)"', re.M)
 

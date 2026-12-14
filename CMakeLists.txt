@@ -188,6 +188,24 @@ target_link_libraries(glm5next_stream_loader_test PRIVATE crucible_host Threads:
 target_compile_options(glm5next_stream_loader_test PRIVATE -O2 -UNDEBUG)
 add_test(NAME glm5next_stream_loader_test COMMAND glm5next_stream_loader_test)
 
+# DeepSeek-V4.1-Flash (deepseek_v41) pure-host C++20 unit tests and synthetic parity driver.
+add_executable(deepseekv41_config_arena_test tests/deepseekv41/test_deepseekv41_config_arena.cc)
+target_include_directories(deepseekv41_config_arena_test PRIVATE "${CMAKE_SOURCE_DIR}")
+target_link_libraries(deepseekv41_config_arena_test PRIVATE crucible_host Threads::Threads)
+target_compile_options(deepseekv41_config_arena_test PRIVATE -O2 -UNDEBUG)
+add_test(NAME deepseekv41_config_arena_test COMMAND deepseekv41_config_arena_test)
+
+add_executable(deepseekv41_math_engram_test tests/deepseekv41/test_deepseekv41_math_engram.cc)
+target_include_directories(deepseekv41_math_engram_test PRIVATE "${CMAKE_SOURCE_DIR}")
+target_link_libraries(deepseekv41_math_engram_test PRIVATE crucible_host Threads::Threads)
+target_compile_options(deepseekv41_math_engram_test PRIVATE -O2 -UNDEBUG)
+add_test(NAME deepseekv41_math_engram_test COMMAND deepseekv41_math_engram_test)
+
+add_executable(deepseekv41_parity_driver tests/deepseekv41/deepseekv41_parity_driver.cc)
+target_include_directories(deepseekv41_parity_driver PRIVATE "${CMAKE_SOURCE_DIR}")
+target_link_libraries(deepseekv41_parity_driver PRIVATE crucible_host Threads::Threads)
+target_compile_options(deepseekv41_parity_driver PRIVATE -O2 -UNDEBUG)
+
 # ---------------------------------------------------------------------------
 # 2. Pure host C++20 static library: crucible_constraint (vendored xgrammar)
 # ---------------------------------------------------------------------------
@@ -628,3 +646,63 @@ add_custom_command(
   COMMAND_EXPAND_LISTS
 )
 add_custom_target(crucible_plugin_glm5next DEPENDS "${CRUCIBLE_PLUGIN_GLM5NEXT_SO}")
+
+# ---------------------------------------------------------------------------
+# 8. DeepSeek-V4.1-Flash (deepseek_v41) per-family dynamic engine plugin (Phase 1):
+#    - crucible_plugin_deepseekv41: lib/libcrucible_deepseekv41.so (HIP gfx1151, independent of engine.hip)
+#    - crucible_plugin_deepseekv41_host: lib/libcrucible_deepseekv41_host.so (pure host C++20 for CPU CI dlopen tests)
+# ---------------------------------------------------------------------------
+add_library(crucible_plugin_v1_deepseekv41_obj OBJECT engine/ffi/plugin_v1.cc)
+target_compile_options(crucible_plugin_v1_deepseekv41_obj PRIVATE -O2 -g -fPIC -fvisibility=hidden)
+target_compile_definitions(crucible_plugin_v1_deepseekv41_obj PRIVATE
+  CRUCIBLE_PLUGIN_FAMILY="deepseekv41"
+)
+
+add_library(crucible_plugin_deepseekv41_host SHARED
+  $<TARGET_OBJECTS:crucible_plugin_v1_deepseekv41_obj>
+  $<TARGET_OBJECTS:crucible_c_api>
+  engine/ffi/deepseekv41_backend.cc
+)
+target_compile_options(crucible_plugin_deepseekv41_host PRIVATE -O2 -g -fPIC -fvisibility=hidden)
+target_link_libraries(crucible_plugin_deepseekv41_host PRIVATE crucible_host Threads::Threads)
+target_link_options(crucible_plugin_deepseekv41_host PRIVATE
+  "-Wl,--version-script=${CMAKE_SOURCE_DIR}/engine/ffi/plugin_v1.map"
+)
+set_target_properties(crucible_plugin_deepseekv41_host PROPERTIES
+  LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib"
+  OUTPUT_NAME "crucible_deepseekv41_host"
+  LINK_DEPENDS "${CMAKE_SOURCE_DIR}/engine/ffi/plugin_v1.map"
+)
+
+add_executable(deepseekv41_plugin_abi_test tests/deepseekv41/test_deepseekv41_plugin_abi.cc)
+target_include_directories(deepseekv41_plugin_abi_test PRIVATE "${CMAKE_SOURCE_DIR}")
+target_link_libraries(deepseekv41_plugin_abi_test PRIVATE ${CMAKE_DL_LIBS})
+add_test(NAME deepseekv41_plugin_abi_test
+         COMMAND deepseekv41_plugin_abi_test "$<TARGET_FILE:crucible_plugin_deepseekv41_host>")
+
+add_hip_tu(crucible_deepseekv41_kernels engine/model/deepseekv41/deepseekv41_kernels_tu.hip DEEPSEEKV41_KERNELS_OBJ)
+add_hip_tu(crucible_deepseekv41_ffi     engine/ffi/deepseekv41_ffi.hip                    DEEPSEEKV41_FFI_OBJ)
+
+set(CRUCIBLE_PLUGIN_DEEPSEEKV41_SO "${CMAKE_BINARY_DIR}/lib/libcrucible_deepseekv41.so")
+add_custom_command(
+  OUTPUT "${CRUCIBLE_PLUGIN_DEEPSEEKV41_SO}"
+  COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/lib"
+  COMMAND "${HIPCC}" -shared -fPIC --offload-arch=${GPU_ARCH} --rocm-path=${ROCM_PATH}
+          $<TARGET_OBJECTS:crucible_plugin_v1_deepseekv41_obj>
+          $<TARGET_OBJECTS:crucible_c_api>
+          "${DEEPSEEKV41_FFI_OBJ}"
+          "${DEEPSEEKV41_KERNELS_OBJ}"
+          -Wl,--start-group
+          "$<TARGET_FILE:crucible_host>"
+          -Wl,--end-group
+          "-Wl,--version-script=${CMAKE_SOURCE_DIR}/engine/ffi/plugin_v1.map"
+          ${CRUCIBLE_LINK_RPATH} -pthread
+          -o "${CRUCIBLE_PLUGIN_DEEPSEEKV41_SO}"
+  DEPENDS crucible_plugin_v1_deepseekv41_obj crucible_c_api crucible_deepseekv41_ffi crucible_deepseekv41_kernels crucible_host
+          "${DEEPSEEKV41_FFI_OBJ}" "${DEEPSEEKV41_KERNELS_OBJ}"
+          "${CMAKE_SOURCE_DIR}/engine/ffi/plugin_v1.map"
+          $<TARGET_OBJECTS:crucible_plugin_v1_deepseekv41_obj> $<TARGET_OBJECTS:crucible_c_api>
+  COMMENT "LINK ${CRUCIBLE_PLUGIN_DEEPSEEKV41_SO} (crucible_plugin_v1 family=deepseekv41)"
+  COMMAND_EXPAND_LISTS
+)
+add_custom_target(crucible_plugin_deepseekv41 DEPENDS "${CRUCIBLE_PLUGIN_DEEPSEEKV41_SO}")
