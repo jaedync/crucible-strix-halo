@@ -295,7 +295,7 @@ pub fn prepare_serve_with(
         flags.has_short_ctx = flags.explicit_short_ctx.is_some();
         flags.has_short_streams = flags.explicit_short_streams.is_some();
         let dtype = parsed.str("kv_cache_dtype");
-        let fp = uma_fit::measure_checkpoint_for_window(&ckpt, window, dtype.as_deref());
+        let (fp, storage) = uma_fit::measure_checkpoint_for_window(&ckpt, window, dtype.as_deref());
         let run = memory_fit::GlmRun {
             prefill: parsed.int("prefill").unwrap_or(0),
             mtp: window != 0,
@@ -426,25 +426,27 @@ pub fn prepare_serve_with(
                     }
                 }
             }
+            let inject_short = rec.short_streams > 0
+                && !flags.has_streams
+                && !flags.has_ctx
+                && !flags.has_short_streams
+                && !flags.has_short_ctx;
             let mut chosen_cache_mib = rec.conversation_cache_mib;
             let mut chosen_reserve_mib = rec.host_reserve_mib;
             let mut ple_margin_note: Option<String> = None;
             if ple_host_active && fp.ple_bytes > 0 && !flags.has_dflash {
                 let eff_streams = flags.explicit_streams.unwrap_or(rec.streams);
                 let eff_ctx = flags.explicit_ctx.unwrap_or(if inject_ctx { rec.ctx } else { CTX_DEFAULT });
-                let eff_short_streams = flags.explicit_short_streams.unwrap_or(rec.short_streams);
-                let eff_short_ctx = flags.explicit_short_ctx.unwrap_or(rec.short_ctx);
-                let full_streams = (eff_streams - eff_short_streams).max(0) as u64;
-                let full_slot_bytes =
-                    fp.slot_256k_bytes.saturating_mul(eff_ctx.max(1) as u64) / (CTX_DEFAULT as u64);
-                let short_slot_bytes = if eff_short_streams > 0 {
-                    fp.slot_256k_bytes.saturating_mul(eff_short_ctx.max(1) as u64) / (CTX_DEFAULT as u64)
-                } else {
-                    0
-                };
-                let slots_bytes = full_streams
-                    .saturating_mul(full_slot_bytes)
-                    .saturating_add((eff_short_streams.max(0) as u64).saturating_mul(short_slot_bytes));
+                // Only charge short slots when the final argv requests them. Fixed state and bounded
+                // MTP do not scale with context. SlotContext adds one verify span to each short slot.
+                let short = if inject_short { rec.short_streams } else { flags.explicit_short_streams.unwrap_or(0) };
+                let short_ctx = if inject_short { rec.short_ctx } else { flags.explicit_short_ctx.unwrap_or(0) };
+                let full_ctx = eff_ctx.clamp(1, crate::rope::ROPE_MAX_POSITIONS);
+                let short_ctx = short_ctx.clamp(0, full_ctx) + crate::sched::batch::PASS_ROWS;
+                let short = short.clamp(0, eff_streams);
+                let full = eff_streams - short;
+                let slots_bytes = (full as u64) * storage.serve_slot_bytes(fp.is_qwen4, full_ctx, full_ctx)
+                    + (short as u64) * storage.serve_slot_bytes(fp.is_qwen4, short_ctx, full_ctx);
                 let available_for_cache_and_reserve_mib = uma_fit::effective_budget_bytes(host)
                     .map(|budget| budget.saturating_sub(fp.weights_bytes).saturating_sub(slots_bytes) / (1u64 << 20));
                 let margin_gib =
@@ -499,13 +501,7 @@ pub fn prepare_serve_with(
                 injected.push(rec.ctx.to_string());
                 applied.push(format!("--ctx {}", rec.ctx));
             }
-            // Only inject short-streams when the user did not override streams/ctx/short-streams/short-ctx.
-            if rec.short_streams > 0
-                && !flags.has_streams
-                && !flags.has_ctx
-                && !flags.has_short_streams
-                && !flags.has_short_ctx
-            {
+            if inject_short {
                 injected.push("--short-streams".into());
                 injected.push(rec.short_streams.to_string());
                 injected.push("--short-ctx".into());
@@ -988,6 +984,37 @@ mod tests {
             prep_unk.notes
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ple_margin_charges_the_slots_that_serve_will_start() {
+        let dir = std::env::temp_dir().join(format!("crucible-zc-layout-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("config.json"), r#"{"model_type":"qwen4_moe","hidden_size":2048}"#).unwrap();
+        std::fs::write(dir.join("ngram_embedding.safetensors"), [0u8; 64]).unwrap();
+        std::fs::write(dir.join("model.safetensors.index.json"), r#"{"metadata":{"total_size":64424509440}}"#).unwrap();
+        let host = HostMemory {
+            mem_total_kb: Some(94 * 1024 * 1024),
+            mem_available_kb: None,
+            kfd_gfx: vec![],
+            class: MemoryClass::Mid96G,
+        };
+        // The recommendation includes a short slot, but --streams alone starts four full slots.
+        // After 60 GiB of weights and a 14 GiB reserve, 20 GiB remain for state and cache.
+        let cache = |short: bool, window: &str| {
+            let mut args = vec!["crucible", "--no-auto-mtp", dir.to_str().unwrap()];
+            args.extend(["--streams", "4", "--mtp-window", window]);
+            if short {
+                args.extend(["--short-streams", "1", "--short-ctx", "65536"]);
+            }
+            let argv = args.into_iter().map(str::to_owned).collect::<Vec<_>>();
+            let prep = prepare_serve_with(&argv, None, &host, &HfOptions::default(), &MtpFetchOptions::default()).unwrap();
+            let pos = prep.argv.iter().position(|a| a == "--conversation-cache-mib").unwrap();
+            prep.argv[pos + 1].parse::<i64>().unwrap()
+        };
+        // ServeBytes charges 20,741,830,656 bytes with one short slot, or 19,211,008,000 with bounded MTP.
+        assert_eq!([cache(false, "0"), cache(true, "0"), cache(true, "4096")], [0, 699, 2158]);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

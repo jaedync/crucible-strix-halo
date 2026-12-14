@@ -86,7 +86,7 @@ pub const fn qwen4_moe_slot_bytes(ctx: u64, compact: bool, kv_layout: KvCacheLay
 
 /// Match QsaCacheBytes and SequenceState::FixedBytes for the default eight pending rows.
 #[derive(Clone, Copy)]
-struct SlotStorage {
+pub(super) struct SlotStorage {
     compact: bool,
     pool_bf16: bool,
     kv_layout: KvCacheLayout,
@@ -99,8 +99,13 @@ impl SlotStorage {
     }
 
     fn moe_slot_bytes(self, qwen4: bool) -> u64 {
+        self.serve_slot_bytes(qwen4, CTX_DEFAULT, CTX_DEFAULT)
+    }
+
+    pub(super) fn serve_slot_bytes(self, qwen4: bool, ctx: i64, full_ctx: i64) -> u64 {
         let (qsa_layers, heads, wide) = if qwen4 { (10, 32, 8192) } else { (12, 48, 10240) };
-        let qsa = qsa_layers * self.qsa_layer_bytes(CTX_DEFAULT) + self.qsa_layer_bytes(mtp_rows(CTX_DEFAULT, self.window));
+        let rows = mtp_rows(full_ctx, self.window).min(ctx);
+        let qsa = qsa_layers * self.qsa_layer_bytes(ctx) + self.qsa_layer_bytes(rows);
         let gdn = (heads * 128 * 128 + 64 + 16 * wide + heads * 8 * 258) * 4;
         let ple_ring = 16 * wide * 4;
         qsa + 3 * qsa_layers * gdn + ple_ring
@@ -205,10 +210,14 @@ pub fn probe_host(proc_root: &Path, sysfs_root: &Path) -> HostMemory {
 /// Compute checkpoint weight footprint and n-gram PLE table size on disk using the active `CRUCIBLE_COMPACT_STATE`
 /// and `CRUCIBLE_QSA_KV_QUANT` environment settings (`CRUCIBLE_EXACT=1` forces FP16 KV).
 pub fn measure_checkpoint(checkpoint: &Path) -> CheckpointFootprint {
-    measure_checkpoint_for_window(checkpoint, crate::request::default_mtp_window(formats::is_qwen4(checkpoint)), None)
+    measure_checkpoint_for_window(checkpoint, crate::request::default_mtp_window(formats::is_qwen4(checkpoint)), None).0
 }
 
-pub(super) fn measure_checkpoint_for_window(checkpoint: &Path, window: i64, dtype: Option<&str>) -> CheckpointFootprint {
+pub(super) fn measure_checkpoint_for_window(
+    checkpoint: &Path,
+    window: i64,
+    dtype: Option<&str>,
+) -> (CheckpointFootprint, SlotStorage) {
     let compact = std::env::var("CRUCIBLE_COMPACT_STATE").ok().as_deref() != Some("0");
     let exact = std::env::var("CRUCIBLE_EXACT").ok();
     let env_kv = std::env::var("CRUCIBLE_QSA_KV_QUANT").ok();
@@ -224,7 +233,7 @@ pub fn measure_checkpoint_with(checkpoint: &Path, compact: bool) -> CheckpointFo
 
 pub fn measure_checkpoint_with_kv(checkpoint: &Path, compact: bool, kv_layout: KvCacheLayout) -> CheckpointFootprint {
     let window = crate::request::default_mtp_window(formats::is_qwen4(checkpoint));
-    measure_storage(checkpoint, compact, window, false, "auto", kv_layout)
+    measure_storage(checkpoint, compact, window, false, "auto", kv_layout).0
 }
 
 /// True when `name` is a single or sharded PLE n-gram sidecar (`ngram_embedding.safetensors` or
@@ -271,7 +280,14 @@ pub fn has_ple_sidecar(checkpoint: &Path) -> bool {
     ple_sidecar_bytes(checkpoint).is_some()
 }
 
-fn measure_storage(checkpoint: &Path, compact: bool, window: i64, exact: bool, pool: &str, kv_layout: KvCacheLayout) -> CheckpointFootprint {
+fn measure_storage(
+    checkpoint: &Path,
+    compact: bool,
+    window: i64,
+    exact: bool,
+    pool: &str,
+    kv_layout: KvCacheLayout,
+) -> (CheckpointFootprint, SlotStorage) {
     let is_qwen4_dense = formats::is_qwen4_dense(checkpoint);
     let is_qwen4 = is_qwen4_dense || formats::is_qwen4_moe(checkpoint);
     let is_hy4 = formats::is_hy4(checkpoint);
@@ -382,7 +398,7 @@ fn measure_storage(checkpoint: &Path, compact: bool, window: i64, exact: bool, p
             }
         }
     }
-    CheckpointFootprint {
+    let footprint = CheckpointFootprint {
         weights_bytes,
         ple_bytes,
         is_qwen4,
@@ -394,7 +410,8 @@ fn measure_storage(checkpoint: &Path, compact: bool, window: i64, exact: bool, p
         glm5next_config,
         slot_256k_bytes,
         mtp_window: window,
-    }
+    };
+    (footprint, storage)
 }
 
 /// Effective UMA budget in bytes using `MemTotal` capped by `MemAvailable + 4 GiB` when both are known.
@@ -865,14 +882,14 @@ mod tests {
         // EXL3: ten trunk layers plus full MTP, with two bytes per pooled key element.
         let fixed = 30 * (32 * 128 * 128 + 64 + 16 * 8192 + 32 * 8 * 258) * 4 + 16 * 8192 * 4;
         assert_eq!(before.slot_256k_bytes, fixed + 11 * (262_144 * 2112 + 8192));
-        assert_eq!(measure_storage(&dir, true, 0, true, "1", KvCacheLayout::Q8).slot_256k_bytes, 6_361_869_824);
-        assert_eq!(measure_storage(&dir, true, 0, true, "1", KvCacheLayout::Q8Q4_1).slot_256k_bytes, 6_361_869_824);
-        assert_eq!(measure_storage(&dir, true, 4096, false, "0", KvCacheLayout::Fp16).slot_256k_bytes, 5_872_217_600);
+        assert_eq!(measure_storage(&dir, true, 0, true, "1", KvCacheLayout::Q8).0.slot_256k_bytes, 6_361_869_824);
+        assert_eq!(measure_storage(&dir, true, 0, true, "1", KvCacheLayout::Q8Q4_1).0.slot_256k_bytes, 6_361_869_824);
+        assert_eq!(measure_storage(&dir, true, 4096, false, "0", KvCacheLayout::Fp16).0.slot_256k_bytes, 5_872_217_600);
 
         // Dropping an unindexed 1207 mtp4.safetensors sidecar must add its bytes to weights_bytes.
         fs::write(dir.join("mtp4.safetensors"), vec![0u8; 2048]).unwrap();
         assert_eq!(measure_checkpoint_with_kv(&dir, true, KvCacheLayout::Q8).slot_256k_bytes, 3_409_079_808);
-        assert_eq!(measure_storage(&dir, true, 4096, false, "auto", KvCacheLayout::Q8).slot_256k_bytes, 3_149_852_160);
+        assert_eq!(measure_storage(&dir, true, 4096, false, "auto", KvCacheLayout::Q8).0.slot_256k_bytes, 3_149_852_160);
         // Hybrid Q8/Q4_1 saves 224 B/pos vs Q8 across 11 layers at 256K (616 MiB/slot -> 9.625 GiB at C=16).
         assert_eq!(
             measure_checkpoint_with_kv(&dir, true, KvCacheLayout::Q8Q4_1).slot_256k_bytes,
