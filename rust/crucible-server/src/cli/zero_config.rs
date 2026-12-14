@@ -1013,7 +1013,12 @@ mod tests {
             prep.argv[pos + 1].parse::<i64>().unwrap()
         };
         // ServeBytes charges 20,741,830,656 bytes with one short slot, or 19,211,008,000 with bounded MTP.
-        assert_eq!([cache(false, "0"), cache(true, "0"), cache(true, "4096")], [0, 699, 2158]);
+        // Spans above eight double the pending GDN rows in each slot (SpecPendRows).
+        let expected = match std::env::var("CRUCIBLE_SPEC_SPAN").as_deref() {
+            Ok("9" | "10" | "11" | "12" | "13") => [0, 668, 2128],
+            _ => [0, 699, 2158],
+        };
+        assert_eq!([cache(false, "0"), cache(true, "0"), cache(true, "4096")], expected);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
