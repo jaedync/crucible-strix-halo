@@ -48,7 +48,8 @@ def check(label, ok, detail=""):
 
 
 def _check_bundle_record(root, version):
-    tools_dir = str(ROOT / "tools")
+    candidate = root / "tools"
+    tools_dir = str(candidate if candidate.is_dir() else ROOT / "tools")
     if tools_dir not in sys.path:
         sys.path.insert(0, tools_dir)
     from crucible_cli import release

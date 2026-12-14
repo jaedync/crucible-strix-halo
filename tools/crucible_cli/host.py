@@ -96,14 +96,20 @@ def _tty_prompt(path="/dev/tty"):
         try:
             tty_in = os.fdopen(rfd, "r", encoding="utf-8", errors="replace")
         except BaseException:
-            os.close(rfd)
-            os.close(wfd)
+            for fd in (rfd, wfd):
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
             raise
         with tty_in:
             try:
                 tty_out = os.fdopen(wfd, "w", encoding="utf-8")
             except BaseException:
-                os.close(wfd)
+                try:
+                    os.close(wfd)
+                except OSError:
+                    pass
                 raise
             with tty_out:
                 tty_out.write(f"{question}{suffix}: ")

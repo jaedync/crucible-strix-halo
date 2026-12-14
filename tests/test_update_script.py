@@ -566,7 +566,7 @@ def test_the_marker_is_gone_after_a_good_update_and_after_a_failed_build(repo):
 def test_a_kill_after_the_checkout_and_before_the_build_is_healed_by_the_next_run(repo):
     stopped_update(repo)
     marker = (repo.work / "build/update-running").read_text()
-    assert marker == "v0.22.1\n1\n"
+    assert marker == "v0.22.1\n1\n0\n"
     assert repo.binary() == "binary 0.22.1"  # the checkout is new, the binary is the old one: do not start a server now
     healed = repo.run(**OFFLINE)
     assert "stopped before it finished" in healed.stdout

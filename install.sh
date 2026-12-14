@@ -1037,7 +1037,12 @@ try:
     elif action == "hash":
         print(sums_hash((root / "SHA256SUMS").read_bytes(), asset_name(tag)))
     elif action == "compat":
-        if root.is_symlink() or not root.is_file() or not bundle_compat(root):
+        cur = Path(args[0]) if args else Path.cwd()
+        for part in ("tools", "crucible_cli", "bundle.py"):
+            cur = cur / part
+            if cur.is_symlink():
+                sys.exit(1)
+        if not cur.is_file() or not bundle_compat(cur):
             sys.exit(1)
     elif action == "verify":
         name = asset_name(tag)
@@ -1527,8 +1532,10 @@ needs_legacy_upgrade() {
     return 0
   fi
   # Format-1 release records (compact or pretty-printed JSON) always bridge through the verified target tag.
+  local py
+  py="$(pick_python 2>/dev/null || echo python3)"
   if [ -f build/engine/release.json ] &&
-     python3 -I -c 'import json, sys
+     "$py" -I -c 'import json, sys
 try:
     d = json.load(open(sys.argv[1]))
 except (OSError, ValueError):
@@ -1538,7 +1545,7 @@ sys.exit(0 if isinstance(d, dict) and d.get("format") == 1 else 1)' build/engine
   fi
   # Bundle installs without stage-bundle delegation bridge when the target bundle schema differs.
   if ! grep -q '_load_stage_bundle' tools/crucible_cli/update.py 2>/dev/null; then
-    if ! bundle_tool compat tools/crucible_cli/bundle.py "$TAG" 2>/dev/null; then
+    if ! bundle_tool compat tools/crucible_cli/bundle.py "$TAG" "$PWD" 2>/dev/null; then
       return 0
     fi
   fi

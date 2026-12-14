@@ -444,21 +444,18 @@ class Update:
             if not callable(getattr(mod, attr, None)):
                 raise CheckFailed(f"The release bundle verifier lacks required function {attr}.")
         files = getattr(mod, "FILES", None)
-        if not isinstance(files, (tuple, list)) or not files or not all(_safe_member_name(n) for n in files):
+        if (not isinstance(files, (tuple, list)) or not files
+                or not all(_safe_member_name(n) for n in files)
+                or len(set(files)) != len(files)):
             raise CheckFailed("The release bundle verifier has an invalid FILES list.")
         return mod
 
     def stage_release(self, work, stage, tag, pinned):
         stage_bundle = self._load_stage_bundle(stage)
-        archive_name = stage_bundle.asset_name(tag)
-        if not _safe_member_name(archive_name):
-            raise CheckFailed(f"Invalid release archive name: {archive_name!r}.")
         dl = work / "dl"
         self.box.mkdir(dl)
         base = self.release_base(tag)
         sums = dl / "SHA256SUMS"
-        archive = dl / archive_name
-        self.say(f"Downloading the release files of {tag} ...")
 
         def open_member(name):
             if not _safe_member_name(name):
@@ -466,6 +463,11 @@ class Update:
             return self.box.open_out(dl / name, "xb")
 
         try:
+            archive_name = stage_bundle.asset_name(tag)
+            if not _safe_member_name(archive_name):
+                raise CheckFailed(f"Invalid release archive name: {archive_name!r}.")
+            archive = dl / archive_name
+            self.say(f"Downloading the release files of {tag} ...")
             fetch(f"{base}/SHA256SUMS", sums, 1024, self.box)
             if self.sums_pin and sha256_file(sums) != self.sums_pin:
                 raise CheckFailed("SHA256SUMS does not match the hash that you pinned with CRUCIBLE_SUMS_SHA256.")
@@ -487,12 +489,18 @@ class Update:
             raise CheckFailed("The release checkout already contains a build folder.")
         self.box.mkdir(build / "lib")
         destinations = []
-        for name in stage_bundle.FILES:
-            src = dl / name
-            if src.is_symlink() or not src.is_file():
-                raise CheckFailed(f"The release archive did not unpack {name}.")
-            dst = _safe_install_dest(build, stage_bundle.installed_path(build, name))
-            destinations.append((src, dst))
+        try:
+            for name in stage_bundle.FILES:
+                src = dl / name
+                if src.is_symlink() or not src.is_file():
+                    raise CheckFailed(f"The release archive did not unpack {name}.")
+                dst = _safe_install_dest(build, stage_bundle.installed_path(build, name))
+                destinations.append((src, dst))
+        except (CheckFailed, ValueError, KeyError, TypeError) as exc:
+            raise CheckFailed(
+                f"{exc} If the release format changed, update once with: {self._bridge_command()}. "
+                "To build from source instead, run: ./crucible update --source-build"
+            ) from None
         for src, dst in destinations:
             self.box.mkdir(dst.parent)
             self.box.chmod(src, 0o755)
