@@ -728,9 +728,12 @@ struct MoeRouteResult {
 //   gather UNBIASED raw[id], optionally normalize by sum(raw) + 1e-20, and multiply by routed_scaling_factor.
 inline MoeRouteResult RouteMoeSigmoidNoAuxTc(const float* logits, const float* correction_bias, int n_experts,
                                              int top_k, int n_group, int topk_group, bool norm_topk_prob,
-                                             float routed_scaling_factor) {
-  if (n_experts <= 0 || top_k <= 0 || top_k > n_experts || n_group <= 0 || topk_group <= 0 ||
-      topk_group > n_group || (n_experts % n_group) != 0 || top_k > (n_experts / n_group) * topk_group) {
+                                             float routed_scaling_factor, int native_top_k = 0,
+                                             bool alpha_norm = false) {
+  const int denom_k = (alpha_norm && native_top_k > 0) ? native_top_k : top_k;
+  const int sel_k = std::max(top_k, denom_k);
+  if (n_experts <= 0 || top_k <= 0 || sel_k > n_experts || n_group <= 0 || topk_group <= 0 ||
+      topk_group > n_group || (n_experts % n_group) != 0 || sel_k > (n_experts / n_group) * topk_group) {
     throw std::invalid_argument("glm5next: invalid MoE router dimensions");
   }
   std::vector<double> raw(static_cast<size_t>(n_experts));
@@ -780,7 +783,7 @@ inline MoeRouteResult RouteMoeSigmoidNoAuxTc(const float* logits, const float* c
       cand.push_back({e, biased[size_t(e)]});
     }
   }
-  std::partial_sort(cand.begin(), cand.begin() + top_k, cand.end(),
+  std::partial_sort(cand.begin(), cand.begin() + sel_k, cand.end(),
                     [](const EScore& a, const EScore& b) {
                       if (a.s != b.s) return a.s > b.s;
                       return a.id < b.id;
@@ -790,10 +793,10 @@ inline MoeRouteResult RouteMoeSigmoidNoAuxTc(const float* logits, const float* c
   res.expert_ids.resize(size_t(top_k));
   res.expert_weights.resize(size_t(top_k));
   double denom = 0.0;
-  for (int k = 0; k < top_k; ++k) {
+  for (int k = 0; k < sel_k; ++k) {
     const int id = cand[size_t(k)].id;
-    res.expert_ids[size_t(k)] = id;
-    denom += raw[size_t(id)];
+    if (k < top_k) res.expert_ids[size_t(k)] = id;
+    if (k < denom_k) denom += raw[size_t(id)];
   }
   for (int k = 0; k < top_k; ++k) {
     double w = raw[size_t(res.expert_ids[size_t(k)])];
@@ -830,11 +833,13 @@ struct SparseMoeWeightsRef {
 
 inline MoeRouteResult SparseMoeForward(const float* x_d, const SparseMoeWeightsRef& w, int hidden, int moe_inter,
                                        int n_experts, int top_k, int n_group, int topk_group, bool norm_topk_prob,
-                                       float routed_scaling_factor, float swiglu_limit, float* out_d) {
+                                       float routed_scaling_factor, float swiglu_limit, float* out_d,
+                                       int native_top_k = -1, bool alpha_norm = false) {
   std::vector<float> router_logits(static_cast<size_t>(n_experts));
   MatVec(w.router_w, x_d, n_experts, hidden, router_logits.data());
   MoeRouteResult route = RouteMoeSigmoidNoAuxTc(router_logits.data(), w.correction_bias, n_experts, top_k, n_group,
-                                                topk_group, norm_topk_prob, routed_scaling_factor);
+                                                topk_group, norm_topk_prob, routed_scaling_factor,
+                                                native_top_k, alpha_norm);
 
   std::vector<double> acc(static_cast<size_t>(hidden), 0.0);
   std::vector<float> exp_out(static_cast<size_t>(hidden));

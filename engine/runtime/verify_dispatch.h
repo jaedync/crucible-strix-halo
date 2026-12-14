@@ -64,20 +64,20 @@ struct VerifyScratchDemand {
 };
 
 // Computes and bounds-checks every Engine scratch buffer requirement for a pass of R rows.
-constexpr VerifyScratchDemand VerifyScratchFor(int R) {
-  if (R < 1 || R > kPackedRows) return {};
-  const int jobs = MoeExpertJobs(R);
-  const size_t gu_halves = MoeGateUpHalves(R);
-  const size_t dn_halves = MoeDownHalves(R);
+constexpr VerifyScratchDemand VerifyScratchFor(int R, int top_k = kTopK) {
+  if (R < 1 || R > kPackedRows || top_k < 1) return {};
+  const int jobs = MoeExpertJobs(R, top_k);
+  const size_t gu_halves = MoeGateUpHalves(R, top_k);
+  const size_t dn_halves = MoeDownHalves(R, top_k);
   const int ctl_words = 2 + 8 * jobs;
   const int hc_rows = R < kHcWRowsMax ? R : kHcWRowsMax;
-  const bool fits = R <= kPackedRows && hc_rows <= kHcWRowsMax && jobs <= MoeExpertJobs(kPackedRows) &&
-                    gu_halves <= MoeGateUpHalves(kPackedRows) && dn_halves <= MoeDownHalves(kPackedRows) &&
-                    ctl_words <= 2 + 8 * (kPackedRows * kTopK + MoeSharedChunks(kPackedRows));
+  const bool fits = R <= kPackedRows && hc_rows <= kHcWRowsMax && jobs <= MoeExpertJobs(kPackedRows, top_k) &&
+                    gu_halves <= MoeGateUpHalves(kPackedRows, top_k) && dn_halves <= MoeDownHalves(kPackedRows, top_k) &&
+                    ctl_words <= 2 + 8 * (kPackedRows * top_k + MoeSharedChunks(kPackedRows));
   return {fits, R, hc_rows, jobs, gu_halves, dn_halves, ctl_words};
 }
 
-constexpr bool VerifyScratchFits(int R) { return VerifyScratchFor(R).valid; }
+constexpr bool VerifyScratchFits(int R, int top_k = kTopK) { return VerifyScratchFor(R, top_k).valid; }
 
 // Decode/verify passes at R = 9..16 must stay on exact decode kernels (HcW2, DenseRows, PleMixSpan)
 // instead of falling through to bulk prefill kernels when VerificationSpansActive() is false.
@@ -106,7 +106,7 @@ inline bool OverlappingMtpWindowFits(int mtp_pos, int R, int mtp_capacity) {
 // Mirrors Build() descriptor tables (LinJob=96B, GemvItem=16B, XfItem=12B) for dense attention, LM head, and MoE.
 // Skipping unused XfItem tables on MoE fixedS expert groups (include_moe_xf = false) keeps r = 1..32 well within
 // kAdmissionPlanReserve (512 MiB) for both Qwen4-35B-A3B and Flash-Next.
-constexpr size_t EstimateWarmPlanDeviceBytes(int max_rows, bool include_moe_xf = false) {
+constexpr size_t EstimateWarmPlanDeviceBytes(int max_rows, bool include_moe_xf = false, int top_k = kTopK) {
   if (max_rows < 1 || max_rows > kPackedRows) return 0;
   constexpr size_t kLinJobBytes = 96;
   constexpr size_t kGemvItemBytes = 16;
@@ -117,7 +117,7 @@ constexpr size_t EstimateWarmPlanDeviceBytes(int max_rows, bool include_moe_xf =
   for (int R = 1; R <= max_rows; ++R) {
     const int N = VerifyStaticRows(R);
     const int expert_rows = R < kMaxRows ? R : kMaxRows;
-    const size_t moe_jobs = size_t(MoeExpertJobs(R));
+    const size_t moe_jobs = size_t(MoeExpertJobs(R, top_k));
     const size_t layers_in_plan = size_t(kLayers + (R <= kMaxRows ? 1 : 0));
     // MoE G.gu (2 * moe_jobs) + G.dn (moe_jobs), fixedS=1, item_blocks=16 (gu_items=2, dn_items=kHidden/256).
     const size_t gu_jobs = 2 * moe_jobs;

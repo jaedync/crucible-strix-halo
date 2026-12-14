@@ -116,6 +116,9 @@ inline std::string GenJobsIssue(std::vector<GenJob>& jobs) {
       return name + " needs --lora " + (o.lora.empty() ? "none" : o.lora) +
              ", but this process loads --lora " + (first.lora.empty() ? "none" : first.lora) +
              " (job 0); run it in a separate process";
+    if (o.moe_top_k_set != first.moe_top_k_set || o.moe_top_k != first.moe_top_k ||
+        o.moe_alpha_norm_set != first.moe_alpha_norm_set || o.moe_alpha_norm != first.moe_alpha_norm)
+      return name + " needs different --moe-top-k / --moe-alpha-norm settings than job 0; run it in a separate process";
     for (const std::string* path : std::initializer_list<const std::string*>{
              &o.dump, &o.state_dump, &o.logits_dump, &job.stdout_path, &job.stderr_path}) {
       if (path->empty()) continue;

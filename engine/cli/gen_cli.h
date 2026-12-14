@@ -12,6 +12,7 @@
 #include "../runtime/draft_accept.h"
 #include "../runtime/draft_value.h"
 #include "../runtime/dflash_lookup_greedy.h"
+#include "../layers/moe_routing_config.h"
 #include "../runtime/gen_options.h"
 #include "version.h"
 
@@ -33,12 +34,25 @@ template <class T> T GenNumber(const std::string& value) {
   return result;
 }
 
-// Parses option pairs argv[first..argc) into o. Returns false on a bad pair.
+// Parses option flags/pairs argv[first..argc) into o. Returns false on a bad flag or pair.
 bool ParseGenOptions(int argc, char** argv, int first, GenOptions& o) {
-  if ((argc - first) % 2) return false;
   try {
-  for (int i = first; i + 1 < argc; i += 2) {
-    const std::string k = argv[i], v = argv[i + 1];
+  for (int i = first; i < argc; ) {
+    const std::string k = argv[i];
+    if (k == "--moe-alpha-norm") {
+      o.moe_alpha_norm_set = true;
+      if (i + 1 < argc && (std::string(argv[i + 1]) == "0" || std::string(argv[i + 1]) == "1")) {
+        o.moe_alpha_norm = std::stoi(argv[i + 1]);
+        i += 2;
+      } else {
+        o.moe_alpha_norm = 1;
+        i += 1;
+      }
+      continue;
+    }
+    if (i + 1 >= argc) return false;
+    const std::string v = argv[i + 1];
+    i += 2;
     if (k == "--ids") o.ids = ParseIds(v);
     else if (k == "--stop-ids") o.stop_ids = ParseIds(v);  // the tree-draft spec_sweep had it; heads_ab.py passes it
     else if (k == "--ids-file") {
@@ -94,6 +108,7 @@ bool ParseGenOptions(int argc, char** argv, int first, GenOptions& o) {
     else if (k == "--presence-penalty") o.sampling.presence_penalty = GenNumber<double>(v);
     else if (k == "--frequency-penalty") o.sampling.frequency_penalty = GenNumber<double>(v);
     else if (k == "--repetition-penalty") o.sampling.repetition_penalty = GenNumber<double>(v);
+    else if (k == "--moe-top-k") { o.moe_top_k_set = true; o.moe_top_k = GenNumber<int>(v); }
     else return false;
   }
   } catch (const std::exception&) { return false; }
@@ -143,7 +158,9 @@ int CheckGenOptions(const GenOptions& o, std::vector<int>& blocks) {
       (o.last_head != 0 && o.last_head != 1) || (o.overlap != 0 && o.overlap != 1) ||
       (o.draft_value != 0 && o.draft_value != 1) ||
       o.prefill_rows < kPrefillAuto || o.prefill_rows > kMaxPrefillRows ||
-      o.mtp_prefix < 0 || o.mtp_prefix > 262144) {
+      o.mtp_prefix < 0 || o.mtp_prefix > 262144 ||
+      (o.moe_top_k_set && (o.moe_top_k < 1 || o.moe_top_k > crucible::kMaxRuntimeMoeTopK)) ||
+      (o.moe_alpha_norm_set && o.moe_alpha_norm != 0 && o.moe_alpha_norm != 1)) {
     std::fprintf(stderr, "bad arguments\n");
     return 2;
   }
@@ -658,6 +675,8 @@ inline int GenJobsCommand(int argc, char** argv) {
     return 2;
   }
   const GenOptions& load = jobs.front().options;
+  if (load.moe_top_k_set) setenv("CRUCIBLE_MOE_TOP_K", std::to_string(load.moe_top_k).c_str(), 1);
+  if (load.moe_alpha_norm_set) setenv("CRUCIBLE_MOE_ALPHA_NORM", load.moe_alpha_norm ? "1" : "0", 1);
   std::optional<crucible::LmHeadLoraHost> lora_host;
   if (!load.lora.empty()) {
     try {
@@ -740,7 +759,8 @@ int ENGINE_CLI_ENTRY(int argc, char** argv) {
                  "[--draft-last-head 0|1] [--draft-overlap 0|1] [--draft-value 0|1] [--draft-q Q] [--steps 0|1] "
                  "[--temperature T] [--top-k K] [--top-p P] [--min-p P] [--seed S] "
                  "[--presence-penalty P] [--frequency-penalty F] [--repetition-penalty R] "
-                 "[--draft-head-auto 0|1] [--draft-head full|64k] [--mtp-prefix N]\n"
+                 "[--draft-head-auto 0|1] [--draft-head full|64k] [--mtp-prefix N] "
+                 "[--moe-top-k N] [--moe-alpha-norm [0|1]]\n"
 #ifdef QWEN4_MODEL_TARGET
                  "       (default: --spec 7 --draft-q 0.3 --draft-head 64k --mtp-prefix 0;\n"
 #else
@@ -768,6 +788,8 @@ int ENGINE_CLI_ENTRY(int argc, char** argv) {
     return 2;
   }
   if (const int rc = CheckGenOptions(o, blocks)) return rc;
+  if (o.moe_top_k_set) setenv("CRUCIBLE_MOE_TOP_K", std::to_string(o.moe_top_k).c_str(), 1);
+  if (o.moe_alpha_norm_set) setenv("CRUCIBLE_MOE_ALPHA_NORM", o.moe_alpha_norm ? "1" : "0", 1);
   std::optional<crucible::LmHeadLoraHost> lora_host;
   if (!o.lora.empty()) {
     try {

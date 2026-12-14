@@ -6,12 +6,12 @@
 
 namespace crucible {
 
-// acc[2R] += distinct experts among the R * kTopK selections; acc[2R+1] += 1.
+// acc[2R] += distinct experts among the R * top_k selections; acc[2R+1] += 1.
 __global__ void CountExpertsKernel(const int* __restrict__ sel, int R,
-                                   unsigned long long* __restrict__ acc) {
+                                   unsigned long long* __restrict__ acc, int top_k = kTopK) {
   if (threadIdx.x != 0) return;
   int u = 0;
-  for (int i = 0; i < R * kTopK; ++i) {
+  for (int i = 0; i < R * top_k; ++i) {
     bool seen = false;
     for (int j = 0; j < i && !seen; ++j) seen = sel[j] == sel[i];
     u += !seen;

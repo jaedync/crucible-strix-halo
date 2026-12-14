@@ -8,8 +8,10 @@
 #include "../exl3/row_policy.h"
 #include "../layers/cache_storage.h"
 #include "../layers/hc_mix_hi.h"
+#include "../layers/moe_routing_config.h"
 #include "../layers/numerics.h"
 #include "../layers/persistent_decode.h"
+#include "../model/flashnext/geometry.h"
 #include "fatal.h"
 #include "rope_mode.h"
 
@@ -21,6 +23,7 @@ struct EngineStartSwitches {
   bool compact_state = true;
   int qsa_kv_layout = kQsaKvLayoutFp16;
   RopeSetting rope;
+  MoeRoutingConfig moe_routing;
 };
 
 // hc_wmma: the engine's CRUCIBLE_HC_WMMA setting; context: the requested --ctx.
@@ -56,6 +59,11 @@ inline EngineStartSwitches ReadEngineStartSwitches(bool hc_wmma, int context) {
   try {
     s.rope = RopeSettingFromEnv();
     CheckRopeContext(context, s.rope, "context");
+  } catch (const std::exception& error) {
+    SwitchFatal(error.what());
+  }
+  try {
+    s.moe_routing = MoeRoutingConfigFromEnv(kTopK, kExperts, kMaxRuntimeMoeTopK);
   } catch (const std::exception& error) {
     SwitchFatal(error.what());
   }

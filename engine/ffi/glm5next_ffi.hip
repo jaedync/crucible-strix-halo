@@ -12,6 +12,7 @@
 
 #include "../gfx1151/runtime_memory_policy.h"
 #include "../layers/ablation_inplace_device.h"
+#include "../layers/moe_routing_config.h"
 #include "../layers/numerics.h"
 #include "../model/glm5next/gpu_state.h"
 #include "../model/glm5next/gpu_weights.h"
@@ -1271,6 +1272,26 @@ class Glm5NextGpuEngine final : public EngineBackend {
  public:
   explicit Glm5NextGpuEngine(const LoadConfig& config)
       : cfg_(glm5next::LoadValidatedConfig(config.checkpoint)), mtp_enabled_(config.mtp_window != 0) {
+    if (cfg_.geom.n_routed_experts > 0 && cfg_.geom.num_experts_per_tok > 0) {
+      const int group_cap = (cfg_.geom.n_group > 0)
+                                ? (cfg_.geom.n_routed_experts / cfg_.geom.n_group) * cfg_.geom.topk_group
+                                : cfg_.geom.n_routed_experts;
+      const int max_top_k = std::min({cfg_.geom.n_routed_experts, group_cap, crucible::kMaxRuntimeMoeTopK});
+      try {
+        const auto moe_cfg = crucible::MoeRoutingConfigFromEnv(
+            cfg_.geom.num_experts_per_tok, cfg_.geom.n_routed_experts, max_top_k);
+        cfg_.geom.native_num_experts_per_tok = cfg_.geom.num_experts_per_tok;
+        cfg_.geom.num_experts_per_tok = moe_cfg.top_k;
+        cfg_.geom.moe_alpha_norm = moe_cfg.alpha_norm;
+        if (moe_cfg.IsOverride() || moe_cfg.alpha_norm) {
+          std::fprintf(stderr, "glm5next moe routing: top_k=%d (native=%d) alpha_norm=%d\n",
+                       cfg_.geom.num_experts_per_tok, cfg_.geom.native_num_experts_per_tok,
+                       cfg_.geom.moe_alpha_norm ? 1 : 0);
+        }
+      } catch (const std::invalid_argument& e) {
+        throw Failure(CRUCIBLE_E_CONFIG, e.what());
+      }
+    }
     const int ctx = config.context > 0 ? config.context : cfg_.geom.max_position_embeddings;
     if (ctx <= 0 || ctx > cfg_.geom.max_position_embeddings) {
       throw Failure(CRUCIBLE_E_CONFIG, "glm5next GPU plugin: requested context exceeds max_position_embeddings");

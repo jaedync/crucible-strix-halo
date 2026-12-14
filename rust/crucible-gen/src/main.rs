@@ -27,6 +27,8 @@ struct Args {
     batch: bool,
     fail_load_first: Option<String>,
     mem: bool,
+    moe_top_k: Option<i32>,
+    moe_alpha_norm: bool,
 }
 
 unsafe extern "C" {
@@ -66,6 +68,8 @@ fn parse_args() -> Result<Args, String> {
         batch: false,
         fail_load_first: None,
         mem: false,
+        moe_top_k: None,
+        moe_alpha_norm: false,
     };
     while let Some(flag) = argv.next() {
         if flag == "--batch" {
@@ -74,6 +78,10 @@ fn parse_args() -> Result<Args, String> {
         }
         if flag == "--mem" {
             args.mem = true;
+            continue;
+        }
+        if flag == "--moe-alpha-norm" {
+            args.moe_alpha_norm = true;
             continue;
         }
         let value = argv.next().ok_or_else(|| format!("{flag} needs a value"))?;
@@ -90,6 +98,13 @@ fn parse_args() -> Result<Args, String> {
             "--n" => args.n = number()?,
             "--ctx" => args.ctx = number()?,
             "--spec" => args.spec = number()?,
+            "--moe-top-k" => {
+                let k = number()?;
+                if !(1..=32).contains(&k) {
+                    return Err("--moe-top-k must be in 1..=32".into());
+                }
+                args.moe_top_k = Some(k);
+            }
             "--prefill" => {
                 args.prefill = match value.as_str() {
                     "auto" => PrefillRows::Auto,
@@ -155,11 +170,18 @@ fn main() -> ExitCode {
             eprintln!("crucible-gen: {message}");
             eprintln!(
                 "usage: crucible-gen CKPT (--ids a,b,c | --prompts FILE) [--n 64] [--ctx 4096] [--spec 0] \
-                 [--prefill auto|0|R] [--batch] [--fail-load-first BAD_CKPT] [--mem]"
+                 [--prefill auto|0|R] [--batch] [--fail-load-first BAD_CKPT] [--mem] \
+                 [--moe-top-k N] [--moe-alpha-norm]"
             );
             return ExitCode::from(2);
         }
     };
+    if let Some(k) = args.moe_top_k {
+        std::env::set_var("CRUCIBLE_MOE_TOP_K", k.to_string());
+    }
+    if args.moe_alpha_norm {
+        std::env::set_var("CRUCIBLE_MOE_ALPHA_NORM", "1");
+    }
     let mut config = LoadConfig::new(args.checkpoint.clone(), args.ctx);
     config.prefill_rows = args.prefill;
     if let Some(bad) = &args.fail_load_first {

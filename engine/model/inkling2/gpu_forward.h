@@ -452,6 +452,10 @@ inline void EnqueueForwardBody(
                               size_t(d) * sizeof(__half) <= size_t(g.moe_inter) * sizeof(float);
     const bool exl3_wmma32 = exl3_wmma_ok && !exl3_wmma128;
     const bool grouped = exl3_wmma_ok || (n_tokens > 1 && slots <= kMaxGroupedSlots && (packed_tiles || exl3_tiles));
+    if (!grouped && slots > 65535) {
+      throw std::invalid_argument("inkling2 MoE ungrouped slots (" + std::to_string(slots) +
+                                  ") exceed HIP gridDim.y limit 65535");
+    }
     const bool wide_groups = !lw.exl3_experts || exl3_wide;
     const bool k4_uniform = !exact && lw.exl3_experts && lw.exl3_moe_min_k == 4 && lw.exl3_moe_max_k == 4 &&
                             (d % 128) == 0 && (g.moe_inter % 128) == 0;

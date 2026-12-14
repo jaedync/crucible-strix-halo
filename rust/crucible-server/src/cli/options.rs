@@ -214,6 +214,30 @@ fn actions() -> Vec<Action> {
             required: false,
         },
         Action {
+            option_strings: vec!["--moe-top-k".into()],
+            dest: "moe_top_k".into(),
+            kind: Kind::Store,
+            convert: Some(to_int),
+            choices: None,
+            default: Arg::None,
+            default_is_str: false,
+            metavar: Some("N".into()),
+            help: Some("Override MoE active experts per token at runtime (maps to CRUCIBLE_MOE_TOP_K; default: checkpoint native top_k). Valid range 1..min(num_experts, 32).".into()),
+            required: false,
+        },
+        Action {
+            option_strings: vec!["--moe-alpha-norm".into()],
+            dest: "moe_alpha_norm".into(),
+            kind: Kind::StoreTrue,
+            convert: None,
+            choices: None,
+            default: Arg::Bool(false),
+            default_is_str: false,
+            metavar: None,
+            help: Some("Enable Ebing & Glavas (arXiv:2612.13386 Eq. 4) per-token MoE alpha_norm (maps to CRUCIBLE_MOE_ALPHA_NORM=1): preserves native top-k denominator Z_k when --moe-top-k overrides active experts.".into()),
+            required: false,
+        },
+        Action {
             option_strings: vec!["--model-id".into()],
             dest: "model_id".into(),
             kind: Kind::Store,
@@ -1115,5 +1139,20 @@ mod tests {
         assert!(
             p.parse_args(&["/tmp/ckpt".into(), "--prompt-cache-ram-margin-gib".into(), "notanint".into()]).is_err()
         );
+    }
+
+    #[test]
+    fn moe_top_k_and_alpha_norm_parse_cleanly() {
+        let p = parser("crucible-server", "0.44.24", 80);
+        let d0 = Args(p.parse_args(&["/tmp/ckpt".into()]).expect("default"));
+        assert_eq!(d0.int("moe_top_k"), None);
+        assert!(!d0.flag("moe_alpha_norm"));
+        let d1 = Args(
+            p.parse_args(&["/tmp/ckpt".into(), "--moe-top-k".into(), "16".into(), "--moe-alpha-norm".into()])
+                .expect("override"),
+        );
+        assert_eq!(d1.int("moe_top_k"), Some(16));
+        assert!(d1.flag("moe_alpha_norm"));
+        assert!(p.parse_args(&["/tmp/ckpt".into(), "--moe-top-k".into(), "abc".into()]).is_err());
     }
 }

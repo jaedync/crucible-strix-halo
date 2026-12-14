@@ -1722,6 +1722,77 @@ inline void LaunchBf16DraftLinear(const uint16_t* W, const int* sel, int V, cons
 
 // ---- FP8 E4M3FN 128x128 block-scaled MoE decode (unique-expert grouped) ------------------------
 
+// Groups sel[R * top_k] by unique expert on 1 block of kExperts=256 threads via warp-parallel scan.
+__global__ void __launch_bounds__(kExperts) Fp8MoeUniqueDynKernel(const int* __restrict__ sel, int R, int top_k,
+                                                                  int* __restrict__ u_exp,
+                                                                  int* __restrict__ u_off,
+                                                                  int* __restrict__ u_rows,
+                                                                  int* __restrict__ slot_map,
+                                                                  int* __restrict__ num_unique) {
+  static_assert(kExperts == 256);
+  __shared__ int s_sel[kPackedRows * kMaxRuntimeMoeTopK];
+  __shared__ int w_cnt[8];
+  __shared__ int w_uni[8];
+  const int e = threadIdx.x;
+  const int total = R * top_k;
+  if (R < 1 || R > kPackedRows || top_k < 1 || top_k > kMaxRuntimeMoeTopK) __builtin_trap();
+  for (int i = e; i < total; i += kExperts) s_sel[i] = sel[i];
+  __syncthreads();
+  int my_cnt = 0;
+  for (int i = 0; i < total; ++i) my_cnt += (s_sel[i] == e);
+  const int my_uni = (my_cnt > 0) ? 1 : 0;
+  const int wave = e >> 5;
+  const int lane = e & 31;
+  int c_inc = my_cnt;
+  int u_inc = my_uni;
+#pragma unroll
+  for (int d = 1; d < 32; d <<= 1) {
+    const int nc = __shfl_up(c_inc, d, 32);
+    const int nu = __shfl_up(u_inc, d, 32);
+    if (lane >= d) {
+      c_inc += nc;
+      u_inc += nu;
+    }
+  }
+  if (lane == 31) {
+    w_cnt[wave] = c_inc;
+    w_uni[wave] = u_inc;
+  }
+  __syncthreads();
+  if (e == 0) {
+    int cs = 0, us = 0;
+#pragma unroll
+    for (int w = 0; w < 8; ++w) {
+      const int tc = w_cnt[w], tu = w_uni[w];
+      w_cnt[w] = cs;
+      w_uni[w] = us;
+      cs += tc;
+      us += tu;
+    }
+  }
+  __syncthreads();
+  const int off = w_cnt[wave] + (c_inc - my_cnt);
+  const int uid = w_uni[wave] + (u_inc - my_uni);
+  if (my_cnt > 0) {
+    u_exp[uid] = e;
+    u_off[uid] = off;
+  }
+  if (e == kExperts - 1) {
+    u_off[uid + my_uni] = off + my_cnt;
+    num_unique[0] = uid + my_uni;
+  }
+  if (my_cnt > 0) {
+    int pos = off;
+    for (int i = 0; i < total; ++i) {
+      if (s_sel[i] == e) {
+        u_rows[pos] = i / top_k;
+        slot_map[i] = pos;
+        ++pos;
+      }
+    }
+  }
+}
+
 // Groups sel[R * kTopK] by unique expert on 1 block of kExperts=256 threads via warp-parallel scan.
 __global__ void __launch_bounds__(kExperts) Fp8MoeUniqueKernel(const int* __restrict__ sel, int R,
                                                                int* __restrict__ u_exp,
@@ -2244,6 +2315,32 @@ __global__ void __launch_bounds__(256) SwigluKernel(const float* g, const float*
                                                     float* mid, size_t n) {
   const size_t i = (size_t)blockIdx.x * 256 + threadIdx.x;
   if (i < n) mid[i] = Silu(g[i]) * u[i];
+}
+
+// Combine routed experts + shared expert into H (or abl_y when ABLATE=true) for runtime top_k.
+template <bool ABLATE>
+__global__ void __launch_bounds__(256) Fp8MoeCombineDynKernel(const float* __restrict__ dn,
+                                                              const float* __restrict__ shared_dn,
+                                                              const int* __restrict__ slot_map,
+                                                              const float* __restrict__ wts,
+                                                              const float* __restrict__ post,
+                                                              float* __restrict__ out, int ldo, int R, int top_k) {
+  const int d = blockIdx.x * 256 + threadIdx.x;
+  const int r = blockIdx.y;
+  if (d >= kHidden || r >= R) return;
+  const float* wr = wts + (size_t)r * (top_k + 1);
+  float sum = wr[top_k] * shared_dn[(size_t)r * kHidden + d];
+  for (int k = 0; k < top_k; ++k) {
+    const int idx = slot_map[(size_t)r * top_k + k];
+    sum = fmaf(wr[k], dn[(size_t)idx * kHidden + d], sum);
+  }
+  if constexpr (ABLATE) {
+    out[(size_t)r * ldo + d] = sum;
+  } else {
+    const float* pr = post + (size_t)r * kStreams;
+#pragma unroll
+    for (int s = 0; s < kStreams; ++s) out[(size_t)r * ldo + s * kHidden + d] += pr[s] * sum;
+  }
 }
 
 // Combine routed experts + shared expert into H (or abl_y when ABLATE=true).

@@ -522,7 +522,8 @@ inline bool RunMoeSublayerGpu(const Glm5NextGeometry& g, const Glm5NextDeviceMoe
   }
   hipLaunchKernelGGL(Glm5NextMoeRouterNoAuxTcKernel, dim3(static_cast<unsigned>(T)), dim3(256), 0, stream,
                      ws.router_logits, moe.correction_bias, T, E, K, g.n_group, g.topk_group,
-                     g.norm_topk_prob ? 1 : 0, g.routed_scaling_factor, ws.topk_ids, ws.topk_weights);
+                     g.norm_topk_prob ? 1 : 0, g.routed_scaling_factor, ws.topk_ids, ws.topk_weights,
+                     g.NativeTopK(), g.moe_alpha_norm ? 1 : 0);
   if (prof) prof->Stop(prof->moe_router_ms);
 
   // 2. Ungated shared expert (fused 128-block gate+up single launch for T in {1, 2, 4} decode/verify, WMMA for prefill).

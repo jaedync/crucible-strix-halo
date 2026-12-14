@@ -604,6 +604,9 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
     if max_thinking.is_some_and(|v| !(1..=262144).contains(&v)) {
         return Err(m.error("--max-thinking-tokens must be in [1,262144]"));
     }
+    if args.int("moe_top_k").is_some_and(|v| !(1..=32).contains(&v)) {
+        return Err(m.error("--moe-top-k must be an integer in 1..=32"));
+    }
     // Y2: above native_positions the engine needs a YaRN word; at or below it every request stays plain.
     let native = family.native_positions;
     let ctx = args.int("ctx").unwrap_or(CTX_DEFAULT);
@@ -894,6 +897,12 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
     }
     if let Some(kv_dtype) = args.str("kv_cache_dtype") {
         m.s.env_set("CRUCIBLE_QSA_KV_QUANT", &kv_dtype);
+    }
+    if let Some(moe_top_k) = args.int("moe_top_k") {
+        m.s.env_set("CRUCIBLE_MOE_TOP_K", &moe_top_k.to_string());
+    }
+    if args.flag("moe_alpha_norm") {
+        m.s.env_set("CRUCIBLE_MOE_ALPHA_NORM", "1");
     }
     // REPORT C #8: the first SIGTERM or SIGINT starts the stop; later ones are ignored.
     let old_handlers = m.s.install_stop().map_err(Flow::Raise)?;

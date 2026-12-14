@@ -133,6 +133,13 @@ struct Glm5NextGeometry {
   int topk_group = 1;
   bool norm_topk_prob = true;
   float routed_scaling_factor = 2.5f;
+  // Runtime MoE top_k override + Eq. 4 alpha_norm (0 native_num_experts_per_tok means native == num_experts_per_tok).
+  int native_num_experts_per_tok = 0;
+  bool moe_alpha_norm = false;
+
+  constexpr int NativeTopK() const noexcept {
+    return native_num_experts_per_tok > 0 ? native_num_experts_per_tok : num_experts_per_tok;
+  }
 
   // Multimodal special token IDs (top-level config.json).
   int image_token_id = 154854;

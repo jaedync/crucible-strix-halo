@@ -163,10 +163,13 @@ __global__ void __launch_bounds__(64) InklingRouterScoresKernel(
 
 // One wave per token. Compare biased scores but sum unmodified scores in selection order.
 __global__ void __launch_bounds__(32) InklingRouterTopKKernel(
-    const float* scores, const float* bias, int experts, int top_k, float scale, int* ids, float* weights) {
+    const float* scores, const float* bias, int experts, int top_k, float scale, int* ids, float* weights,
+    int native_top_k = 0, int alpha_norm = 0) {
   const int lane = threadIdx.x;
   const size_t base = size_t(blockIdx.x) * top_k;
   scores += size_t(blockIdx.x) * experts;
+  const int denom_k = (alpha_norm && native_top_k > 0) ? native_top_k : top_k;
+  const int sel_k = top_k > denom_k ? top_k : denom_k;
   constexpr int stripes = kMaxMoeExperts / 32;
   static_assert(kMaxMoeExperts % 32 == 0 && stripes <= 32);
   float raw[stripes], biased[stripes];
@@ -178,7 +181,7 @@ __global__ void __launch_bounds__(32) InklingRouterTopKKernel(
     biased[j] = e < experts ? raw[j] + bias[e] : -INFINITY;
   }
   float sum = 0;
-  for (int k = 0; k < top_k; ++k) {
+  for (int k = 0; k < sel_k; ++k) {
     int best = kMaxMoeExperts;
     float value = -INFINITY, score = 0;
 #pragma unroll
@@ -205,9 +208,11 @@ __global__ void __launch_bounds__(32) InklingRouterTopKKernel(
     score = __shfl(score, 0);
     if (lane == (best & 31)) used |= 1u << (best / 32);
     if (!lane) {
-      ids[base + k] = best;
-      weights[base + k] = score;
-      sum += score;
+      if (k < top_k) {
+        ids[base + k] = best;
+        weights[base + k] = score;
+      }
+      if (k < denom_k) sum += score;
     }
   }
   if (!lane) {
@@ -289,7 +294,8 @@ inline void LaunchInklingRouter(const InklingAttnPrepParams& p, const DeviceLaye
   }
   HIP_OK(hipGetLastError());
   InklingRouterTopKKernel<<<p.n_tokens, 32, 0, stream>>>(
-      p.scratch, lw.router_bias, g.n_experts, g.top_k, g.route_scale, ids, weights);
+      p.scratch, lw.router_bias, g.n_experts, g.top_k, g.route_scale, ids, weights,
+      g.NativeTopK(), g.moe_alpha_norm ? 1 : 0);
   HIP_OK(hipGetLastError());
 }
 

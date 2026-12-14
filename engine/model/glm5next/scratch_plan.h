@@ -195,7 +195,9 @@ struct Glm5NextWorkspaceLayout {
     exl3_partial_elems = std::max(
         CheckedMulBytes(static_cast<size_t>(exl3_r), max_non_vocab_io),
         CheckedMulBytes(static_cast<size_t>(max_logit_rows), static_cast<size_t>(g.vocab_size)));
-    moe_chunk_tokens = std::min(max_r, kGlm5NextMoeChunkTokens);
+    const int moe_k = std::max(1, g.num_experts_per_tok);
+    const int moe_chunk_cap = std::max(1, (kGlm5NextMoeChunkTokens * 8) / std::max(8, moe_k));
+    moe_chunk_tokens = std::min(max_r, moe_chunk_cap);
     mla_prefill_chunk = std::min(max_r, kGlm5NextMlaPrefillChunk);
     const size_t moe_tk = static_cast<size_t>(moe_chunk_tokens) * static_cast<size_t>(std::max(1, g.num_experts_per_tok));
     const size_t moe_i = static_cast<size_t>(std::max(1, g.moe_intermediate_size));

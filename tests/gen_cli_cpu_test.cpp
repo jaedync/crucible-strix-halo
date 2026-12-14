@@ -83,6 +83,16 @@ int main() {
     assert(CheckGenOptions(val_bad, blocks) == 2);
     const auto ovl_sampled_explicit = parse({"--ids", "1,2", "--temperature", "0.7", "--draft-overlap", "1"});
     assert(CheckGenOptions(ovl_sampled_explicit, blocks) == 2);
+    // H3 regression: --moe-top-k -1, 0, and 33 must be rejected; valid 16 + --moe-alpha-norm accepted.
+    const auto moe_neg1 = parse({"--ids", "1,2", "--moe-top-k", "-1"});
+    assert(moe_neg1.moe_top_k_set && CheckGenOptions(moe_neg1, blocks) == 2);
+    const auto moe_zero = parse({"--ids", "1,2", "--moe-top-k", "0"});
+    assert(moe_zero.moe_top_k_set && CheckGenOptions(moe_zero, blocks) == 2);
+    const auto moe_33 = parse({"--ids", "1,2", "--moe-top-k", "33"});
+    assert(moe_33.moe_top_k_set && CheckGenOptions(moe_33, blocks) == 2);
+    const auto moe_ok = parse({"--ids", "1,2", "--moe-top-k", "16", "--moe-alpha-norm"});
+    assert(moe_ok.moe_top_k_set && moe_ok.moe_top_k == 16 && moe_ok.moe_alpha_norm_set && moe_ok.moe_alpha_norm == 1);
+    assert(CheckGenOptions(moe_ok, blocks) == 0);
     auto ovl_sampled_auto = parse({"--ids", "1,2", "--temperature", "0.7"});
     ovl_sampled_auto.overlap = 1;
     ovl_sampled_auto.overlap_set = false;

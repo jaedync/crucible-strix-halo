@@ -230,12 +230,12 @@ __global__ void __launch_bounds__(256) LoopSharedSiluMulKernel(
   mid[i] = (gv / (1.f + expf(-gv))) * u[i];
 }
 
-// Save shared-expert sigmoid weights wts[r * kSlots + kTopK] into saved[r] and zero them in wts.
+// Save shared-expert sigmoid weights wts[r * (top_k + 1) + top_k] into saved[r] and zero them in wts.
 __global__ void __launch_bounds__(256) LoopZeroSharedWeightKernel(
-    float* __restrict__ wts, float* __restrict__ saved, int n_tok) {
+    float* __restrict__ wts, float* __restrict__ saved, int n_tok, int top_k = kTopK) {
   const int r = blockIdx.x * 256 + threadIdx.x;
   if (r >= n_tok) return;
-  float& slot = wts[(size_t)r * kSlots + kTopK];
+  float& slot = wts[(size_t)r * (top_k + 1) + top_k];
   saved[r] = slot;
   slot = 0.f;
 }

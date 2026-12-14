@@ -413,13 +413,15 @@ inline void RunMoeStep(const Inkling2Geometry& g, const LayerWeights& lw, int sl
     scores[size_t(e)] = Sigmoid(router_logits[size_t(e)]);
     idx[size_t(e)] = e;
   }
-  std::partial_sort(idx.begin(), idx.begin() + g.top_k, idx.end(), [&](int a, int b) {
+  const int denom_k = g.moe_alpha_norm ? g.NativeTopK() : g.top_k;
+  const int sel_k = std::max(g.top_k, denom_k);
+  std::partial_sort(idx.begin(), idx.begin() + sel_k, idx.end(), [&](int a, int b) {
     const float sa = scores[size_t(a)] + lw.router_bias[size_t(a)];
     const float sb = scores[size_t(b)] + lw.router_bias[size_t(b)];
     return sa != sb ? (sa > sb) : (a < b);
   });
   float w_sum = 0.0f;
-  for (int k = 0; k < g.top_k; ++k) w_sum += scores[size_t(idx[size_t(k)])];
+  for (int k = 0; k < denom_k; ++k) w_sum += scores[size_t(idx[size_t(k)])];
   const float inv_sum = g.route_scale / (w_sum + 1e-20f);
 
   std::vector<float> accum(size_t(g.hidden), 0.0f);

@@ -101,6 +101,12 @@ target_compile_definitions(qwen4_moe_sg_stage_test PRIVATE QWEN4_MODEL_TARGET=1)
 target_compile_options(qwen4_moe_sg_stage_test PRIVATE -O2 -UNDEBUG)
 add_test(NAME qwen4_moe_sg_stage_test COMMAND qwen4_moe_sg_stage_test)
 
+add_executable(moe_alpha_norm_test tests/moe_alpha_norm_test.cpp)
+target_link_libraries(moe_alpha_norm_test PRIVATE crucible_host Threads::Threads)
+target_compile_definitions(moe_alpha_norm_test PRIVATE QWEN4_MODEL_TARGET=1)
+target_compile_options(moe_alpha_norm_test PRIVATE -O2 -UNDEBUG)
+add_test(NAME moe_alpha_norm_test COMMAND moe_alpha_norm_test)
+
 # Inkling 2 Mini pure-host C++20 unit tests (pack reader, 3-arena planner, DSpark MTP oracle, plugin ABI).
 add_executable(inkling2_pack_reader_test tests/inkling2/test_inkling2_pack_reader.cc)
 target_link_libraries(inkling2_pack_reader_test PRIVATE crucible_host Threads::Threads)

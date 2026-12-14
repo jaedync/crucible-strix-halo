@@ -15,6 +15,7 @@
 #include "../model/inkling2/gpu_state.h"
 #include "../model/inkling2/mtp_cpu_forward.h"
 #include "../layers/ablation_inplace_device.h"
+#include "../layers/moe_routing_config.h"
 #include "../layers/numerics.h"
 #include "inkling2_backend.h"
 
@@ -1154,6 +1155,19 @@ class Inkling2GpuEngine final : public EngineBackend {
  public:
   explicit Inkling2GpuEngine(const LoadConfig& config, const std::string& draft_path = {}) {
     geom_ = inkling2::ResolveInkling2Geometry(config.checkpoint);
+    try {
+      const int max_top_k = std::min(geom_.n_experts, crucible::kMaxRuntimeMoeTopK);
+      const auto moe_cfg = crucible::MoeRoutingConfigFromEnv(geom_.top_k, geom_.n_experts, max_top_k);
+      geom_.native_top_k = geom_.top_k;
+      geom_.top_k = moe_cfg.top_k;
+      geom_.moe_alpha_norm = moe_cfg.alpha_norm;
+      if (moe_cfg.IsOverride() || moe_cfg.alpha_norm) {
+        std::fprintf(stderr, "inkling2 moe routing: top_k=%d (native=%d) alpha_norm=%d\n",
+                     geom_.top_k, geom_.native_top_k, geom_.moe_alpha_norm ? 1 : 0);
+      }
+    } catch (const std::invalid_argument& e) {
+      throw Failure(CRUCIBLE_E_CONFIG, e.what());
+    }
     if (config.context < 0) {
       throw Failure(CRUCIBLE_E_INVALID_ARGUMENT,
                     "inkling2 plugin: requested context must be positive, got " + std::to_string(config.context));
@@ -1202,6 +1216,9 @@ class Inkling2GpuEngine final : public EngineBackend {
     info_.vocab = geom_.unpadded_vocab;
     info_.context = ctx;
     info_.prefill_rows = config.prefill_rows >= 0 ? config.prefill_rows : (crucible::NumericsExact() ? 256 : 2048);
+    if (geom_.top_k != geom_.NativeTopK()) {
+      info_.prefill_rows = crucible::inkling2::Inkling2MaxPrefillRowsForTopK(info_.prefill_rows, geom_.top_k);
+    }
     info_.eos = geom_.eos;
     info_.layers = geom_.layers;
     info_.hidden = geom_.hidden;
