@@ -71,7 +71,15 @@ void LaunchMoeSgStageModeK8Modular(int R, int mode, int kr, const MoeSgStageArgs
     case 1: LaunchK8Stage<1>(mode, kr, a); break;
     case 2: LaunchK8Stage<2>(mode, kr, a); break;
     case 3: LaunchK8Stage<3>(mode, kr, a); break;
+#ifdef QWEN4_MODEL_TARGET
+    case 4: LaunchK8Stage<4>(mode, kr, a); break;
+    case 5: LaunchK8Stage<5>(mode, kr, a); break;
+    case 6: LaunchK8Stage<6>(mode, kr, a); break;
+    case 7: LaunchK8Stage<7>(mode, kr, a); break;
+    default: LaunchK8Stage<8>(mode, kr, a); break;
+#else
     default: LaunchK8Stage<4>(mode, kr, a); break;
+#endif
   }
 }
 }  // namespace crucible

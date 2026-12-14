@@ -492,7 +492,7 @@ int main() {
     assert(src.find("hipMemcpyAsync(proposal_hidden_out") == std::string::npos);
     //    (b) DFlashCtxKvWriteKernel / DFlashBlockQkNormRopeKernel use precomputed rope_inv_freq + cosf/sinf, not FP64 pow/cos/sin.
     const size_t kv_pos = src.find("DFlashCtxKvWriteKernel(");
-    const size_t attn_pos = src.find("DFlashSlidingAttnKernel(");
+    const size_t attn_pos = src.find("DFlashSlidingAttnGqaKernel(");
     assert(kv_pos != std::string::npos && attn_pos != std::string::npos && kv_pos < attn_pos);
     const std::string rope_kernels = src.substr(kv_pos, attn_pos - kv_pos);
     assert(rope_kernels.find("pow(") == std::string::npos);
@@ -860,7 +860,7 @@ int main() {
     assert(qsrc.find("__shared__ uint4 xs_lo[2][NR][32]") != std::string::npos);
     assert(qsrc.find("__shared__ uint4 xs_hi[2][NR][32]") != std::string::npos);
     assert(qsrc.find("__builtin_amdgcn_wmma_f32_16x16x16_bf16_w32") != std::string::npos);
-    const size_t a0 = src.find("DFlashSlidingAttnKernel(");
+    const size_t a0 = src.find("DFlashSlidingAttnGqaKernel(");
     const size_t a1 = src.find("DFlashSlidingAttnReduceKernel(", a0);
     assert(a0 != std::string::npos && a1 != std::string::npos && a0 < a1);
     const std::string attn_src = src.substr(a0, a1 - a0);
@@ -870,6 +870,15 @@ int main() {
     assert(attn_src.find("expf(") == std::string::npos);
     assert(src.find("DFlashCaptureMixedKernel") != std::string::npos);
     assert(src.find("LaunchDFlashQ4GateUpSwiglu(") != std::string::npos);
+    assert(qsrc.find("DFlashQ4WmmaKernel") != std::string::npos);
+    assert(qsrc.find("DFlashQ4WmmaGateUpSwigluKernel") != std::string::npos);
+    // Regression check (review C1): kDraftQMaxRows=16 requires both DraftQuantHead and Bf16DraftQuantHead
+    // to chunk DraftQGemvKernel (NR <= 8) in steps of 8 rows so rows 8..15 never read uninitialized wave_max LDS.
+    const std::string dq_src = read_src("engine/runtime/draft_quant.h");
+    const std::string bq_src = read_src("engine/runtime/qwen4_draft_quant.h");
+    assert(dq_src.find("for (int r0 = 0; r0 < n; r0 += kDraftQMaxRows)") != std::string::npos);
+    assert(dq_src.find("for (int r0 = 0; r0 < n; r0 += 8)") != std::string::npos);
+    assert(bq_src.find("for (int r0 = 0; r0 < n; r0 += 8)") != std::string::npos);
   }
 
   // 14. Calibrated 16-slot Logistic Dinkelbach verify-width selector & burst-gating hysteresis.

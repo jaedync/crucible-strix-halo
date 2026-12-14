@@ -1352,57 +1352,89 @@ __global__ void __launch_bounds__(256) PleSideCommitKernel(float* ring, const fl
 
 // ---- MTP input fusion ------------------------------------------------------------
 
-// E = CN(embed[tok], 1 + w_e) over 2560 and N = CN(stack, 1 + w_h) over all
-// 10240 features (one full-width norm, not grouped). One block per row.
-__global__ void __launch_bounds__(1024) MtpPrepKernel(const uint16_t* __restrict__ embed,
-                                                      const int* __restrict__ tok,
-                                                      const float* __restrict__ stack,
-                                                      const float* __restrict__ ne1,
-                                                      const float* __restrict__ nh1,
-                                                      float* __restrict__ E,
-                                                      float* __restrict__ N) {
-  __shared__ float red[32];
-  const int r = blockIdx.x, t = threadIdx.x;
+// E = CN(embed[tok], 1 + w_e) over kHidden and N = CN(stack, 1 + w_h) over all
+// kWide features (one full-width norm, not grouped). One 256-thread (8-wave) block per row
+// using the exact 1024-thread BlockSum<1024> reduction tree order (0-ULP identical to the
+// former 1024-thread kernel while avoiding 32-wave WGP starvation behind overlapped lm_head!).
+__global__ void __launch_bounds__(256) MtpPrepKernel(const uint16_t* __restrict__ embed,
+                                                     const int* __restrict__ tok,
+                                                     const float* __restrict__ stack,
+                                                     const float* __restrict__ ne1,
+                                                     const float* __restrict__ nh1,
+                                                     float* __restrict__ E,
+                                                     float* __restrict__ N) {
+  __shared__ float red_e[32], red_h[32];
+  const int r = blockIdx.x, t = threadIdx.x, w = t >> 5, lane = t & 31;
   const uint16_t* er = embed + (size_t)tok[r] * kHidden;
-  float se = 0.f, sh = 0.f;
-  for (int d = t; d < kHidden; d += 1024) {
-    const float v = Bf16(er[d]);
-    se += v * v;
-  }
   const float* hr = stack + (size_t)r * kWide;
-  for (int c = t; c < kWide; c += 1024) sh += hr[c] * hr[c];
-  se = BlockSum<1024>(se, red);
-  sh = BlockSum<1024>(sh, red);
+#pragma unroll
+  for (int q = 0; q < 4; ++q) {
+    const int vt = t + 256 * q;
+    float se_q = 0.f, sh_q = 0.f;
+    for (int d = vt; d < kHidden; d += 1024) {
+      const float v = Bf16(er[d]);
+      se_q += v * v;
+    }
+    for (int c = vt; c < kWide; c += 1024) sh_q += hr[c] * hr[c];
+    se_q = WaveSum(se_q);
+    sh_q = WaveSum(sh_q);
+    if (lane == 0) {
+      red_e[q * 8 + w] = se_q;
+      red_h[q * 8 + w] = sh_q;
+    }
+  }
+  __syncthreads();
+  float se = 0.f, sh = 0.f;
+#pragma unroll
+  for (int i = 0; i < 32; ++i) {
+    se += red_e[i];
+    sh += red_h[i];
+  }
   const float ie = rsqrtf(se / kHidden + kEps), ih = rsqrtf(sh / kWide + kEps);
-  for (int d = t; d < kHidden; d += 1024) E[(size_t)r * kHidden + d] = Bf16(er[d]) * ie * ne1[d];
-  for (int c = t; c < kWide; c += 1024) N[(size_t)r * kWide + c] = hr[c] * ih * nh1[c];
+  for (int d = t; d < kHidden; d += 256) E[(size_t)r * kHidden + d] = Bf16(er[d]) * ie * ne1[d];
+  for (int c = t; c < kWide; c += 256) N[(size_t)r * kWide + c] = hr[c] * ih * nh1[c];
 }
 
 // MtpPrepKernel for the bulk MTP warm-up (mtp_bulk.h): row 0's stack is `first` when set, and the other rows are
 // consecutive rows of `rows` (row 0, or row 1 after `first`).
-__global__ void __launch_bounds__(1024) MtpPrepPairsKernel(const uint16_t* __restrict__ embed,
-                                                           const int* __restrict__ tok,
-                                                           const float* __restrict__ first,
-                                                           const float* __restrict__ rows,
-                                                           const float* __restrict__ ne1,
-                                                           const float* __restrict__ nh1,
-                                                           float* __restrict__ E,
-                                                           float* __restrict__ N) {
-  __shared__ float red[32];
-  const int r = blockIdx.x, t = threadIdx.x;
+__global__ void __launch_bounds__(256) MtpPrepPairsKernel(const uint16_t* __restrict__ embed,
+                                                          const int* __restrict__ tok,
+                                                          const float* __restrict__ first,
+                                                          const float* __restrict__ rows,
+                                                          const float* __restrict__ ne1,
+                                                          const float* __restrict__ nh1,
+                                                          float* __restrict__ E,
+                                                          float* __restrict__ N) {
+  __shared__ float red_e[32], red_h[32];
+  const int r = blockIdx.x, t = threadIdx.x, w = t >> 5, lane = t & 31;
   const uint16_t* er = embed + (size_t)tok[r] * kHidden;
-  float se = 0.f, sh = 0.f;
-  for (int d = t; d < kHidden; d += 1024) {
-    const float v = Bf16(er[d]);
-    se += v * v;
-  }
   const float* hr = first ? (r == 0 ? first : rows + (size_t)(r - 1) * kWide) : rows + (size_t)r * kWide;
-  for (int c = t; c < kWide; c += 1024) sh += hr[c] * hr[c];
-  se = BlockSum<1024>(se, red);
-  sh = BlockSum<1024>(sh, red);
+#pragma unroll
+  for (int q = 0; q < 4; ++q) {
+    const int vt = t + 256 * q;
+    float se_q = 0.f, sh_q = 0.f;
+    for (int d = vt; d < kHidden; d += 1024) {
+      const float v = Bf16(er[d]);
+      se_q += v * v;
+    }
+    for (int c = vt; c < kWide; c += 1024) sh_q += hr[c] * hr[c];
+    se_q = WaveSum(se_q);
+    sh_q = WaveSum(sh_q);
+    if (lane == 0) {
+      red_e[q * 8 + w] = se_q;
+      red_h[q * 8 + w] = sh_q;
+    }
+  }
+  __syncthreads();
+  float se = 0.f, sh = 0.f;
+#pragma unroll
+  for (int i = 0; i < 32; ++i) {
+    se += red_e[i];
+    sh += red_h[i];
+  }
   const float ie = rsqrtf(se / kHidden + kEps), ih = rsqrtf(sh / kWide + kEps);
-  for (int d = t; d < kHidden; d += 1024) E[(size_t)r * kHidden + d] = Bf16(er[d]) * ie * ne1[d];
-  for (int c = t; c < kWide; c += 1024) N[(size_t)r * kWide + c] = hr[c] * ih * nh1[c];
+  for (int d = t; d < kHidden; d += 256) E[(size_t)r * kHidden + d] = Bf16(er[d]) * ie * ne1[d];
+  for (int c = t; c < kWide; c += 256) N[(size_t)r * kWide + c] = hr[c] * ih * nh1[c];
 }
 
 // MtpFuseKernel into a strided H (the bulk prefill layout).

@@ -1210,7 +1210,7 @@ bool Engine::MtpWarm(const float* first, const float* rows, const int* tokens, i
   const std::string saved_scope = profile_scope_;
   profile_scope_="mtp_bulk:";
   Mark("start");
-  MtpPrepPairsKernel<<<count,1024>>>(m_.embed,tok_,first,rows,m_.mtp.ne1,m_.mtp.nh1,eple_,qkv_);
+  MtpPrepPairsKernel<<<count,256>>>(m_.embed,tok_,first,rows,m_.mtp.ne1,m_.mtp.nh1,eple_,qkv_);
 #ifdef QWEN4_MODEL_TARGET
   if (m_.mtp.fe.IsBf16())
     qwen4::LaunchBf16Linear(m_.mtp.fe.bf16,kHidden,kHidden,eple_,kHidden,z_,kHidden,nullptr,count,false,false);

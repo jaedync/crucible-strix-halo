@@ -92,7 +92,15 @@ void LaunchMoeSgStageModeModular(int R, int mode, int kr, int ks, const MoeSgSta
     case 1: MoeSgStageModeLaunch<1, 0, 4, 6>(mode, a); break;
     case 2: MoeSgStageModeLaunch<2, 0, 4, 6>(mode, a); break;
     case 3: MoeSgStageModeLaunch<3, 0, 4, 6>(mode, a); break;
+#ifdef QWEN4_MODEL_TARGET
+    case 4: MoeSgStageModeLaunch<4, 0, 4, 6>(mode, a); break;
+    case 5: MoeSgStageModeLaunch<5, 0, 4, 6>(mode, a); break;
+    case 6: MoeSgStageModeLaunch<6, 0, 4, 6>(mode, a); break;
+    case 7: MoeSgStageModeLaunch<7, 0, 4, 6>(mode, a); break;
+    default: MoeSgStageModeLaunch<8, 0, 4, 6>(mode, a); break;
+#else
     default: MoeSgStageModeLaunch<4, 0, 4, 6>(mode, a); break;
+#endif
   }
 }
 }  // namespace crucible

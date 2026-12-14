@@ -322,7 +322,7 @@ void TestWorkItemScheduleAndCombineCounters() {
 }
 
 void TestEligibilityAndFallbacks() {
-  static_assert(kMoeSgStageMaxR == 4);
+  static_assert(kMoeSgStageMaxR == 8);
   // Clean stock EXL3 supported (kr, ks) pairs at R = 1..4 with mode 13 are eligible (including under CRUCIBLE_EXACT=1).
   const std::pair<int, int> supported_k[] = {{4, 6}, {4, 8}, {5, 8}, {6, 8}, {3, 7}, {35, 7}, {4, 7}};
   for (auto [kr, ks] : supported_k) {
@@ -339,8 +339,8 @@ void TestEligibilityAndFallbacks() {
     assert(!MoeSgStageEligible(kMoeB128Stage, r, 3, 8, 4, false, false, false, false, false, false, false, 5));
     assert(!MoeSgStageEligible(kMoeB128Stage, r, 35, 8, 4, false, false, false, false, false, false, false, 5));
   }
-  // R outside 1..4 falls back (R = 5..32 use unfused MoeSgKernel).
-  for (int r : {0, 5, 6, 8, 12, 16, 32}) {
+  // R outside 1..8 falls back (R = 9..32 use unfused MoeSgKernel).
+  for (int r : {0, 9, 12, 16, 32}) {
     for (auto [kr, ks] : supported_k) {
       assert(!MoeSgStageEligible(kMoeB128Stage, r, kr, ks, 4, false, false, false, false, false, false, false));
     }

@@ -316,12 +316,19 @@ class Bf16DraftQuantHead {
   template <int BITS>
   void LaunchCoarse(const __half* xh, int n, int V, float* logits, hipStream_t stream) const {
     const auto* w = reinterpret_cast<const uint4*>(words_);
-    const int rows = n <= 1 ? 1 : n <= 2 ? 2 : n <= 4 ? 4 : 8;
-    const size_t lds = (size_t)rows * kHidden * sizeof(__half);
-    if (rows == 1) DraftQGemvKernel<BITS, 1><<<blocks_, 256, lds, stream>>>(w, scales_, xh, n, V, logits, maxima_);
-    else if (rows == 2) DraftQGemvKernel<BITS, 2><<<blocks_, 256, lds, stream>>>(w, scales_, xh, n, V, logits, maxima_);
-    else if (rows == 4) DraftQGemvKernel<BITS, 4><<<blocks_, 256, lds, stream>>>(w, scales_, xh, n, V, logits, maxima_);
-    else DraftQGemvKernel<BITS, 8><<<blocks_, 256, lds, stream>>>(w, scales_, xh, n, V, logits, maxima_);
+    // DraftQGemvKernel supports NR <= 8, so chunk n > 8 cleanly in steps of 8 rows (matches DraftQuantHead::Launch).
+    for (int r0 = 0; r0 < n; r0 += 8) {
+      const int cn = std::min(8, n - r0);
+      const __half* xh_c = xh + (size_t)r0 * kHidden;
+      float* log_c = logits + (size_t)r0 * V;
+      float* max_c = maxima_ + (size_t)r0 * blocks_;
+      const int rows = cn <= 1 ? 1 : cn <= 2 ? 2 : cn <= 4 ? 4 : 8;
+      const size_t lds = (size_t)rows * kHidden * sizeof(__half);
+      if (rows == 1) DraftQGemvKernel<BITS, 1><<<blocks_, 256, lds, stream>>>(w, scales_, xh_c, cn, V, log_c, max_c);
+      else if (rows == 2) DraftQGemvKernel<BITS, 2><<<blocks_, 256, lds, stream>>>(w, scales_, xh_c, cn, V, log_c, max_c);
+      else if (rows == 4) DraftQGemvKernel<BITS, 4><<<blocks_, 256, lds, stream>>>(w, scales_, xh_c, cn, V, log_c, max_c);
+      else DraftQGemvKernel<BITS, 8><<<blocks_, 256, lds, stream>>>(w, scales_, xh_c, cn, V, log_c, max_c);
+    }
   }
 
   const uint16_t* W_bf16_;

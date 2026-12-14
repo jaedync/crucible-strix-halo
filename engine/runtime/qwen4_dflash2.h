@@ -648,98 +648,133 @@ __global__ void __launch_bounds__(64) DFlashBlockQkNormRopeKernel(float* __restr
   ptr[i + 64] = DFlashRoundBf16(n1 * cs + n0 * sn);
 }
 
-// Vectorized Split-K causal sliding-window (2048) GQA attention over [ctx_kv | block_kv].
-// Uses float4 Q/O, uint2 BF16 K/V loads, 2x software pipelining, and fast exp2f(dot * scale * log2(e)).
-// Grid: (kDFlashQHeads=16, kDFlashBlock=8, splits), 32 threads (1 lane owns 4 head_dim elements, zero LDS/spills).
+// GQA-grouped vectorized Split-K causal sliding-window (2048) attention over [ctx_kv | block_kv].
+// One 256-thread block owns 1 KV head (all 8 Q heads across 8 waves) and up to 4 block rows,
+// staging 8 consecutive KV tokens into 4 KiB LDS so global KV traffic drops up to 32x.
+// Grid: (kDFlashKvHeads=2, ceil(rows/4), splits), 256 threads, zero spills.
 template <bool kSplitOut>
-__global__ void __launch_bounds__(32) DFlashSlidingAttnKernel(const float* __restrict__ Q,
-                                                              const uint16_t* __restrict__ K_ctx,
-                                                              const uint16_t* __restrict__ V_ctx,
-                                                              const float* __restrict__ K_blk,
-                                                              const float* __restrict__ V_blk,
-                                                              float* __restrict__ out,
-                                                              float* __restrict__ part_acc,
-                                                              float* __restrict__ part_ml,
-                                                              DFlashStep step, int splits) {
-  const int qh = blockIdx.x, r = blockIdx.y, s = blockIdx.z, lane = threadIdx.x;
-  const int kvh = qh / kDFlashGqaRatio;
-  const float4 q4 = *reinterpret_cast<const float4*>(Q + (size_t)r * kDFlashHidden + qh * kDFlashHeadDim + lane * 4);
-  float acc[4] = {0.f, 0.f, 0.f, 0.f};
-  float m = -INFINITY, l = 0.f;
+__global__ void __launch_bounds__(256) DFlashSlidingAttnGqaKernel(const float* __restrict__ Q,
+                                                                  const uint16_t* __restrict__ K_ctx,
+                                                                  const uint16_t* __restrict__ V_ctx,
+                                                                  const float* __restrict__ K_blk,
+                                                                  const float* __restrict__ V_blk,
+                                                                  float* __restrict__ out,
+                                                                  float* __restrict__ part_acc,
+                                                                  float* __restrict__ part_ml,
+                                                                  DFlashStep step, int rows, int splits) {
+  __shared__ uint2 ks[8][32];
+  __shared__ uint2 vs[8][32];
 
+  const int kvh = blockIdx.x;
+  const int r0 = blockIdx.y * 4;
+  const int s = blockIdx.z;
+  const int t = threadIdx.x;
+  const int w = t >> 5, lane = t & 31;
+  const int qh = kvh * kDFlashGqaRatio + w;
+  const int nr = min(4, rows - r0);
+
+  float4 q4[4];
+  float acc[4][4];
+  float m[4], l[4];
+  int start_p[4];
   const int end_ctx = step.Position();
-  const int start_p = max(step.Start(), end_ctx + r - kDFlashWindow + 1);
-  const int win_len = max(0, end_ctx - start_p);
-  const int chunk = kSplitOut ? ((win_len + splits - 1) / splits) : win_len;
-  const int p0 = kSplitOut ? (start_p + s * chunk) : start_p;
-  const int p1 = kSplitOut ? min(end_ctx, p0 + chunk) : end_ctx;
+#pragma unroll
+  for (int u = 0; u < 4; ++u) {
+    const int r = r0 + u;
+    if (u < nr) {
+      q4[u] = *reinterpret_cast<const float4*>(Q + (size_t)r * kDFlashHidden + qh * kDFlashHeadDim + lane * 4);
+      start_p[u] = max(step.Start(), end_ctx + r - kDFlashWindow + 1);
+    } else {
+      q4[u] = make_float4(0.f, 0.f, 0.f, 0.f);
+      start_p[u] = end_ctx;
+    }
+    m[u] = -INFINITY;
+    l[u] = 0.f;
+    acc[u][0] = acc[u][1] = acc[u][2] = acc[u][3] = 0.f;
+  }
 
-  auto step_kv = [&](uint2 ku, uint2 vu) {
-    const float k0 = __uint_as_float(ku.x << 16);
-    const float k1 = __uint_as_float(ku.x & 0xFFFF0000u);
-    const float k2 = __uint_as_float(ku.y << 16);
-    const float k3 = __uint_as_float(ku.y & 0xFFFF0000u);
-    float dot = fmaf(q4.x, k0, fmaf(q4.y, k1, fmaf(q4.z, k2, q4.w * k3)));
+  const int p_min = start_p[0];
+  const int win_len = max(0, end_ctx - p_min);
+  const int chunk = kSplitOut ? ((win_len + splits - 1) / splits) : win_len;
+  const int p0 = kSplitOut ? (p_min + s * chunk) : p_min;
+  const int p1 = kSplitOut ? min(end_ctx, p0 + chunk) : end_ctx;
+  const int kv_lane_off = kvh * kDFlashHeadDim + lane * 4;
+
+  auto step_kv_row = [&](int u, float k0, float k1, float k2, float k3, float v0, float v1, float v2, float v3) {
+    float dot = fmaf(q4[u].x, k0, fmaf(q4[u].y, k1, fmaf(q4[u].z, k2, q4[u].w * k3)));
     const float sc = WaveSum(dot) * kDFlashAttnScaleLog2E;
-    const float m_new = fmaxf(m, sc);
-    const float alpha = exp2f(m - m_new);
+    const float m_new = fmaxf(m[u], sc);
+    const float alpha = exp2f(m[u] - m_new);
     const float beta = exp2f(sc - m_new);
-    l = fmaf(l, alpha, beta);
-    acc[0] = fmaf(acc[0], alpha, beta * __uint_as_float(vu.x << 16));
-    acc[1] = fmaf(acc[1], alpha, beta * __uint_as_float(vu.x & 0xFFFF0000u));
-    acc[2] = fmaf(acc[2], alpha, beta * __uint_as_float(vu.y << 16));
-    acc[3] = fmaf(acc[3], alpha, beta * __uint_as_float(vu.y & 0xFFFF0000u));
-    m = m_new;
+    l[u] = fmaf(l[u], alpha, beta);
+    acc[u][0] = fmaf(acc[u][0], alpha, beta * v0);
+    acc[u][1] = fmaf(acc[u][1], alpha, beta * v1);
+    acc[u][2] = fmaf(acc[u][2], alpha, beta * v2);
+    acc[u][3] = fmaf(acc[u][3], alpha, beta * v3);
+    m[u] = m_new;
   };
 
-  if (p0 < p1) {
-    const int kv_lane_off = kvh * kDFlashHeadDim + lane * 4;
-    int slot = p0 & (kDFlashWindow - 1);
-    uint2 ku = *reinterpret_cast<const uint2*>(K_ctx + (size_t)slot * kDFlashKvWidth + kv_lane_off);
-    uint2 vu = *reinterpret_cast<const uint2*>(V_ctx + (size_t)slot * kDFlashKvWidth + kv_lane_off);
-    for (int p = p0; p + 1 < p1; ++p) {
-      const int nslot = (p + 1) & (kDFlashWindow - 1);
-      const uint2 ku_next = *reinterpret_cast<const uint2*>(K_ctx + (size_t)nslot * kDFlashKvWidth + kv_lane_off);
-      const uint2 vu_next = *reinterpret_cast<const uint2*>(V_ctx + (size_t)nslot * kDFlashKvWidth + kv_lane_off);
-      step_kv(ku, vu);
-      ku = ku_next;
-      vu = vu_next;
+#pragma unroll 1
+  for (int pb = p0; pb < p1; pb += 8) {
+    const int p_load = pb + w;
+    if (p_load < p1) {
+      const int slot = p_load & (kDFlashWindow - 1);
+      ks[w][lane] = *reinterpret_cast<const uint2*>(K_ctx + (size_t)slot * kDFlashKvWidth + kv_lane_off);
+      vs[w][lane] = *reinterpret_cast<const uint2*>(V_ctx + (size_t)slot * kDFlashKvWidth + kv_lane_off);
     }
-    step_kv(ku, vu);
+    __syncthreads();
+    const int lim = min(8, p1 - pb);
+    for (int k = 0; k < lim; ++k) {
+      const uint2 ku = ks[k][lane];
+      const uint2 vu = vs[k][lane];
+      const float k0 = __uint_as_float(ku.x << 16);
+      const float k1 = __uint_as_float(ku.x & 0xFFFF0000u);
+      const float k2 = __uint_as_float(ku.y << 16);
+      const float k3 = __uint_as_float(ku.y & 0xFFFF0000u);
+      const float v0 = __uint_as_float(vu.x << 16);
+      const float v1 = __uint_as_float(vu.x & 0xFFFF0000u);
+      const float v2 = __uint_as_float(vu.y << 16);
+      const float v3 = __uint_as_float(vu.y & 0xFFFF0000u);
+      const int p_tok = pb + k;
+#pragma unroll
+      for (int u = 0; u < 4; ++u) {
+        if (u < nr && p_tok >= start_p[u]) step_kv_row(u, k0, k1, k2, k3, v0, v1, v2, v3);
+      }
+    }
+    __syncthreads();
   }
 
   // Causal block attention (only on the final split so every block token is counted once).
   if (!kSplitOut || s == splits - 1) {
-    for (int j = 0; j <= r; ++j) {
-      const float4 k4 = *reinterpret_cast<const float4*>(K_blk + (size_t)j * kDFlashKvWidth + kvh * kDFlashHeadDim + lane * 4);
-      const float4 v4 = *reinterpret_cast<const float4*>(V_blk + (size_t)j * kDFlashKvWidth + kvh * kDFlashHeadDim + lane * 4);
-      float dot = fmaf(q4.x, k4.x, fmaf(q4.y, k4.y, fmaf(q4.z, k4.z, q4.w * k4.w)));
-      const float sc = WaveSum(dot) * kDFlashAttnScaleLog2E;
-      const float m_new = fmaxf(m, sc);
-      const float alpha = exp2f(m - m_new);
-      const float beta = exp2f(sc - m_new);
-      l = fmaf(l, alpha, beta);
-      acc[0] = fmaf(acc[0], alpha, beta * v4.x);
-      acc[1] = fmaf(acc[1], alpha, beta * v4.y);
-      acc[2] = fmaf(acc[2], alpha, beta * v4.z);
-      acc[3] = fmaf(acc[3], alpha, beta * v4.w);
-      m = m_new;
+    const int max_j = r0 + nr - 1;
+    for (int j = 0; j <= max_j; ++j) {
+      const float4 k4 = *reinterpret_cast<const float4*>(K_blk + (size_t)j * kDFlashKvWidth + kv_lane_off);
+      const float4 v4 = *reinterpret_cast<const float4*>(V_blk + (size_t)j * kDFlashKvWidth + kv_lane_off);
+#pragma unroll
+      for (int u = 0; u < 4; ++u) {
+        if (u < nr && j <= r0 + u) step_kv_row(u, k4.x, k4.y, k4.z, k4.w, v4.x, v4.y, v4.z, v4.w);
+      }
     }
   }
 
-  if constexpr (kSplitOut) {
-    const size_t idx = ((size_t)r * kDFlashQHeads + qh) * splits + s;
-    *reinterpret_cast<float4*>(part_acc + idx * kDFlashHeadDim + lane * 4) =
-        make_float4(acc[0], acc[1], acc[2], acc[3]);
-    if (lane == 0) {
-      part_ml[idx * 2 + 0] = m;
-      part_ml[idx * 2 + 1] = l;
+#pragma unroll
+  for (int u = 0; u < 4; ++u) {
+    if (u >= nr) break;
+    const int r = r0 + u;
+    if constexpr (kSplitOut) {
+      const size_t idx = ((size_t)r * kDFlashQHeads + qh) * splits + s;
+      *reinterpret_cast<float4*>(part_acc + idx * kDFlashHeadDim + lane * 4) =
+          make_float4(acc[u][0], acc[u][1], acc[u][2], acc[u][3]);
+      if (lane == 0) {
+        part_ml[idx * 2 + 0] = m[u];
+        part_ml[idx * 2 + 1] = l[u];
+      }
+    } else {
+      const float inv_l = 1.f / l[u];
+      *reinterpret_cast<float4*>(out + (size_t)r * kDFlashHidden + qh * kDFlashHeadDim + lane * 4) =
+          make_float4(DFlashRoundBf16(acc[u][0] * inv_l), DFlashRoundBf16(acc[u][1] * inv_l),
+                      DFlashRoundBf16(acc[u][2] * inv_l), DFlashRoundBf16(acc[u][3] * inv_l));
     }
-  } else {
-    const float inv_l = 1.f / l;
-    *reinterpret_cast<float4*>(out + (size_t)r * kDFlashHidden + qh * kDFlashHeadDim + lane * 4) =
-        make_float4(DFlashRoundBf16(acc[0] * inv_l), DFlashRoundBf16(acc[1] * inv_l),
-                    DFlashRoundBf16(acc[2] * inv_l), DFlashRoundBf16(acc[3] * inv_l));
   }
 }
 
@@ -1060,14 +1095,15 @@ class DFlash2Drafter {
     const float* k = blk_k_ + first * kDFlashKvWidth;
     const float* v = blk_v_ + first * kDFlashKvWidth;
     float* out = blk_attn_ + first * kDFlashHidden;
+    const int r_groups = (rows + 3) / 4;
     if (splits > 1) {
-      DFlashSlidingAttnKernel<true><<<dim3(kDFlashQHeads, rows, splits), 32, 0, stream>>>(
-          q, kv.k[l], kv.v[l], k, v, out, attn_part_acc_, attn_part_ml_, step, splits);
+      DFlashSlidingAttnGqaKernel<true><<<dim3(kDFlashKvHeads, r_groups, splits), 256, 0, stream>>>(
+          q, kv.k[l], kv.v[l], k, v, out, attn_part_acc_, attn_part_ml_, step, rows, splits);
       DFlashSlidingAttnReduceKernel<<<dim3(kDFlashQHeads, rows), 32, 0, stream>>>(
           attn_part_acc_, attn_part_ml_, out, splits);
     } else {
-      DFlashSlidingAttnKernel<false><<<dim3(kDFlashQHeads, rows), 32, 0, stream>>>(
-          q, kv.k[l], kv.v[l], k, v, out, nullptr, nullptr, step, 1);
+      DFlashSlidingAttnGqaKernel<false><<<dim3(kDFlashKvHeads, r_groups, 1), 256, 0, stream>>>(
+          q, kv.k[l], kv.v[l], k, v, out, nullptr, nullptr, step, rows, 1);
     }
   }
 
@@ -1467,7 +1503,7 @@ class DFlash2Drafter {
       }
       for (const auto& qi : q4plan) {
         HIP_OK(hipMemcpy(stage.ptr, payload + qi.e->begin, (size_t)(qi.e->end - qi.e->begin), hipMemcpyHostToDevice));
-        auto* w_dst = reinterpret_cast<uint2*>(static_cast<uint8_t*>(q4_arena_) + qi.w_off);
+        auto* w_dst = reinterpret_cast<uint4*>(static_cast<uint8_t*>(q4_arena_) + qi.w_off);
         auto* s_dst = reinterpret_cast<__half*>(static_cast<uint8_t*>(q4_arena_) + qi.s_off);
         DFlashQuantizeBf16ToQ4Kernel<<<qi.O, 256>>>(stage.ptr, qi.O, qi.I, w_dst, s_dst);
         qi.dst->words = w_dst;

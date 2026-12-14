@@ -151,7 +151,7 @@
     host_tokens_.CopyTo(tok_,tokens.data(),rows);
     profile_scope_="mtp_spans:";
     Mark("start");
-    MtpPrepKernel<<<rows,1024>>>(m_.embed,tok_,mtp_stacks_,m_.mtp.ne1,m_.mtp.nh1,mE_,mN_);
+    MtpPrepKernel<<<rows,256>>>(m_.embed,tok_,mtp_stacks_,m_.mtp.ne1,m_.mtp.nh1,mE_,mN_);
 #ifdef QWEN4_MODEL_TARGET
     if (m_.mtp.fe.IsBf16())
       qwen4::LaunchBf16Linear(m_.mtp.fe.bf16,kHidden,kHidden,mE_,kHidden,mep_,kHidden,nullptr,rows,false,false);
@@ -299,6 +299,24 @@
       if (!gdn_sc_override && grid.y >= 8u) gdn_sc = 6;
 #else
       if (!gdn_sc_override && grid.y >= 4u) gdn_sc = 6;
+#endif
+#ifdef QWEN4_MODEL_TARGET
+      if (!NumericsExact() && !loop_ab_delta_active_) {
+        int max_r = 0, max_kr = 0;
+        for (const auto& span : verify_spans_) {
+          max_r = std::max(max_r, span.rows);
+          max_kr = std::max(max_kr, span.replay + span.rows);
+        }
+        if (max_r >= 1 && max_r <= kSpecSpanMax && max_kr <= 31) {
+          GdnSplitScratch sc = gdn_split_;
+          sc.xh_base = G.a_out.jobs[0].xh;
+          if (pend_rows_ != kMaxRows)
+            LaunchGdnVerifySplit(GdnSpanPackedArgs{args}, grid.y, max_r, max_kr, gdn_sc, sc, 0, gdn_state_bf16_);
+          else
+            LaunchGdnVerifySplit(args, grid.y, max_r, max_kr, gdn_sc, sc, 0, gdn_state_bf16_);
+          return;
+        }
+      }
 #endif
       if (pend_rows_!=kMaxRows) LaunchGdnSpan(GdnSpanPackedArgs{args},grid,gdn_sc,0,gdn_state_bf16_);
       else if (!loop_ab_delta_active_ && GdnVerifyOn(last.row+last.rows)) LaunchGdnVerify(args,grid.y,gdn_sc,0,gdn_state_bf16_);
