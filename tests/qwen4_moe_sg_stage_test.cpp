@@ -176,11 +176,11 @@ void CheckRouteDedupAndPack(int R, const std::vector<int>& sel) {
     }
   }
   assert(sum_rows == slots);
-  // Shared expert mapping for R <= 4 always targets the lone shared chunk u = R * kTopK.
+  // Shared expert mapping for R <= 8 always targets the lone shared chunk u = R * kTopK.
   for (int r = 0; r < R; ++r) {
     assert(MoeSharedJob(R, r) == R * kTopK);
     assert(MoeSharedRow(r) == r);
-    assert(MoeSgStageUnpackRow(0x03020100u, r) == r);
+    assert(MoeSgStageUnpackRow(kMoeSgStageSharedRowPack, r) == r);
   }
 }
 
@@ -199,7 +199,13 @@ void TestRoutingDedupAndPacking() {
     for (int i = 0; i < R * kTopK; ++i) disj[i] = i;
     CheckRouteDedupAndPack(R, disj);
 
-    // Case 3: randomized heavy-collision & sparse-collision fuzzing (200 trials per R).
+    // Case 3: pathological all-NaN fallback produces distinct lane indices (0..kTopK-1) per row -> count[u] == R.
+    std::vector<int> nan_fallback(R * kTopK);
+    for (int r = 0; r < R; ++r)
+      for (int k = 0; k < kTopK; ++k) nan_fallback[r * kTopK + k] = k;
+    CheckRouteDedupAndPack(R, nan_fallback);
+
+    // Case 4: randomized heavy-collision & sparse-collision fuzzing (200 trials per R).
     for (int trial = 0; trial < 200; ++trial) {
       const int pool_sz = (trial % 2 == 0) ? (kTopK + 4) : kExperts;
       std::vector<int> sel(R * kTopK);
@@ -316,23 +322,29 @@ void TestWorkItemScheduleAndCombineCounters() {
 }
 
 void TestEligibilityAndFallbacks() {
-  // Clean stock EXL3 K4/K6 decode at R = 1..4 with mode 13 is eligible (including under CRUCIBLE_EXACT=1).
-  for (int r = 1; r <= 4; ++r) {
-    assert(MoeSgStageEligible(kMoeB128Stage, r, 4, 6, 4, false, false, false, false, false, false, false));
+  static_assert(kMoeSgStageMaxR == 4);
+  // Clean stock EXL3 supported (kr, ks) pairs at R = 1..4 with mode 13 are eligible (including under CRUCIBLE_EXACT=1).
+  const std::pair<int, int> supported_k[] = {{4, 6}, {4, 8}, {5, 8}, {6, 8}, {3, 7}, {35, 7}, {4, 7}};
+  for (auto [kr, ks] : supported_k) {
+    for (int r = 1; r <= kMoeSgStageMaxR; ++r) {
+      assert(MoeSgStageEligible(kMoeB128Stage, r, kr, ks, 4, false, false, false, false, false, false, false));
+    }
   }
   // R outside 1..4 falls back (R = 5..32 use unfused MoeSgKernel).
-  for (int r : {0, 5, 6, 8, 16, 32}) {
-    assert(!MoeSgStageEligible(kMoeB128Stage, r, 4, 6, 4, false, false, false, false, false, false, false));
+  for (int r : {0, 5, 6, 8, 12, 16, 32}) {
+    for (auto [kr, ks] : supported_k) {
+      assert(!MoeSgStageEligible(kMoeB128Stage, r, kr, ks, 4, false, false, false, false, false, false, false));
+    }
   }
   // Modes other than 13 fall back cleanly (mode 12 -> unfused MoeSgKernel / legacy MoeStageKernel).
   for (int m : {0, 1, 2, 3, 12}) {
     assert(!MoeSgStageEligible(m, 1, 4, 6, 4, false, false, false, false, false, false, false));
-    assert(!MoeSgStageEligible(m, 4, 4, 6, 4, false, false, false, false, false, false, false));
+    assert(!MoeSgStageEligible(m, 4, 5, 8, 4, false, false, false, false, false, false, false));
   }
-  // Unsupported K pairs (5.05bpw K5/K8, 3.17bpw K3/K5, 2.17bpw K2/K6, K25/K6, K35/K6, K4/K8) fall back cleanly.
-  const std::pair<int, int> unsupported_k[] = {{5, 8}, {3, 5}, {2, 6}, {25, 6}, {35, 6}, {4, 8}, {4, 7}, {3, 6}};
+  // Unsupported K pairs (3.05bpw K3/K5, 2.17/2.65bpw K2/K2.5/K3+K6, K4/K5, K25/K5) fall back cleanly.
+  const std::pair<int, int> unsupported_k[] = {{3, 5}, {2, 6}, {25, 6}, {3, 6}, {35, 6}, {4, 5}, {25, 5}, {5, 6}};
   for (auto [kr, ks] : unsupported_k) {
-    for (int r = 1; r <= 4; ++r) {
+    for (int r = 1; r <= kMoeSgStageMaxR; ++r) {
       assert(!MoeSgStageEligible(kMoeB128Stage, r, kr, ks, 4, false, false, false, false, false, false, false));
     }
   }

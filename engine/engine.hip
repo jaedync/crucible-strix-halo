@@ -1531,6 +1531,7 @@ class Engine {
     GemvItem* d_gu8 = nullptr;
     int n_gu8 = 0;
     bool moe_chunk_fits = false;  // every expert split span is whole kMoeChunk stages
+    bool moe_uniform_k = false;  // all routed experts and shared projections share G.kr and G.ks
     int moe_ib = 16;  // column blocks per expert item: 16, or 20 for the Q4 body (CRUCIBLE_MOE_B128=2, R > 1)
     int state_cache = 0;
   };
@@ -2493,7 +2494,7 @@ class Engine {
 #endif
   }
 
-  // Unified fused-stage stream-grid MoE for R = 1..4 (CRUCIBLE_MOE_B128=13, K4 routed + K6 shared, cache 4).
+  // Unified fused-stage stream-grid MoE for R = 1..4 (CRUCIBLE_MOE_B128=13, supported (kr, ks) pairs, cache 4).
   bool MoeSgStageOn(int li, int R, const LayerGroups& G) const {
     if (MoeOverrideActive()) return false;
 #if CRUCIBLE_DEBUG_NONFINITE & 1
@@ -2503,8 +2504,7 @@ class Engine {
 #endif
     const auto& moe = li == kLayers ? m_.mtp.L.moe : m_.L[li].moe;
     const bool layer_fp8 = moe.is_fp8;
-    const bool uniform_k = G.kr == G.kr_dn && moe.sg.K == moe.su.K && moe.sg.K == moe.sd.K;
-    return uniform_k &&
+    return G.moe_uniform_k && G.kr == G.kr_dn &&
            MoeSgStageEligible(moe_b128_, R, G.kr, G.ks, G.gu.cache, m_.native_fp8_bf16, layer_fp8,
                               route_dump_ != nullptr, ecount_ != nullptr, AblMlp(li) != nullptr,
                               loop_active_passes_ > 0, kDebugNonfinite);
@@ -2513,13 +2513,13 @@ class Engine {
   void MoeSgStage(const Layer& L, const LayerGroups& G, int R) {
     const MoeSgStageArgs a{G.gu.d_jobs, G.dn.d_jobs, rlog_, L.moe.d_experts, post_, H_, moe_sg_ctl_};
 #ifdef MODULAR_BUILD
-    LaunchMoeSgStageModeModular(R, moe_b128_, a);
+    LaunchMoeSgStageModeModular(R, moe_b128_, G.kr, G.ks, a);
 #else
     switch (R) {
-      case 1: MoeSgStageModeLaunch<1>(moe_b128_, a); break;
-      case 2: MoeSgStageModeLaunch<2>(moe_b128_, a); break;
-      case 3: MoeSgStageModeLaunch<3>(moe_b128_, a); break;
-      default: MoeSgStageModeLaunch<4>(moe_b128_, a); break;
+      case 1: MoeSgStageDispatchWidths<1>(moe_b128_, G.kr, G.ks, a); break;
+      case 2: MoeSgStageDispatchWidths<2>(moe_b128_, G.kr, G.ks, a); break;
+      case 3: MoeSgStageDispatchWidths<3>(moe_b128_, G.kr, G.ks, a); break;
+      default: MoeSgStageDispatchWidths<4>(moe_b128_, G.kr, G.ks, a); break;
     }
 #endif
   }
@@ -2554,7 +2554,15 @@ class Engine {
   // pass_rows: rows of the forward (up to kPackedRows); R = min(pass_rows, kMaxRows).
   template <int R>
   void MoeFusedR(const LayerGroups& G, int pass_rows) {
-    if (NarrowMoeWidths(MoeWidths::Split(G.kr, G.kr_dn, G.ks))) {
+    const MoeWidths w = MoeWidths::Split(G.kr, G.kr_dn, G.ks);
+    if constexpr (R <= kMaxRows) {
+      if (G.moe_uniform_k && w.UniformRouted() && G.gu.cache == 4 && MoeB128UsesStreamGrid(moe_b128_, pass_rows) &&
+          MoeSgModeSupportsWidths(moe_b128_, G.kr, G.ks)) {
+        MoeSgLaunch<R>(G, pass_rows);
+        return;
+      }
+    }
+    if (NarrowMoeWidths(w)) {
       if (G.kr == 4) MoeFusedLaunch<R, 4>(G, pass_rows);
       else MoeFusedLaunch<R, 3>(G, pass_rows);
     } else {
@@ -2594,11 +2602,11 @@ class Engine {
         G.gu.d_jobs, G.gu.d_items, G.gu.nitems, G.dn.d_jobs, G.dn.d_items, G.dn.nitems, moe_done_);
   }
 
-  // CRUCIBLE_MOE_B128=12 (default) and 3: the stream-grid kernel (moe_sg.h) on the jobs of BuildLayer (it ignores
-  // the items); 12 the grid-capped shape that holds the lookahead helper (moe-r35b, MoeSgModeShape, bitwise equal to 3).
+  // CRUCIBLE_MOE_B128=13 (default), 12 and 3: the stream-grid kernel (moe_sg.h) on the jobs of BuildLayer (it ignores
+  // the items); 12/13 use the grid-capped shape with LookaheadHold across all supported multi-K width pairs.
   template <int R>
   void MoeSgLaunch(const LayerGroups& G, int pass_rows) {
-    MoeSgModeLaunch<R>(moe_b128_, G.gu.d_jobs, G.dn.d_jobs, moe_sg_ctl_, pass_rows, 0, moe_top_k_);
+    MoeSgDispatchWidths<R>(moe_b128_, G.kr, G.ks, G.gu.d_jobs, G.dn.d_jobs, moe_sg_ctl_, pass_rows, 0, moe_top_k_);
   }
 
   template <int R, int KR>
@@ -2607,12 +2615,6 @@ class Engine {
     // staging. 1: the B64 body on the engine items; 2: the Q4 body on the 20-block items of BuildLayer.
     if constexpr (KR == 4) {
       if (moe_b128_ != 0 && G.ks == 6 && G.gu.cache == 4) {
-        if constexpr (R <= kMaxRows) {
-          if (MoeB128UsesStreamGrid(moe_b128_, pass_rows)) {
-            MoeSgLaunch<R>(G, pass_rows);
-            return;
-          }
-        }
         if (G.moe_ib == 20) {
           hipLaunchKernelGGL((MoeQ4Kernel<R, 4, 5, 0>), dim3(G.gu.nitems + G.dn.nitems), dim3(160),
                              MoeFusedLds(R, 0, G.gu.lds, G.dn.lds), 0, G.gu.d_jobs, G.gu.d_items, G.gu.nitems,
@@ -2651,6 +2653,11 @@ class Engine {
 #ifdef MODULAR_BUILD
     const int r = std::min(R, kMaxRows);
     const MoeWidths w = MoeWidths::Split(G.kr, G.kr_dn, G.ks);
+    if (G.moe_uniform_k && w.UniformRouted() && G.gu.cache == 4 && MoeB128UsesStreamGrid(moe_b128_, R) &&
+        MoeSgModeSupportsWidths(moe_b128_, G.kr, G.ks)) {
+      LaunchMoeSgModeModular(r, moe_b128_, G.kr, G.ks, G.gu.d_jobs, G.dn.d_jobs, moe_sg_ctl_, R, moe_top_k_);
+      return;
+    }
     const MoeFusedLaunchArgs a{G.kr, G.ks, G.gu.cache, G.moe_ib, moe_b128_, G.moe_chunk_fits, G.gu.lds, G.dn.lds,
                                G.gu.d_jobs, G.gu.d_items, G.gu.nitems, G.dn.d_jobs, G.dn.d_items, G.dn.nitems,
                                moe_done_, moe_sg_ctl_, moe_top_k_, G.kr_dn};
@@ -2858,6 +2865,12 @@ class Engine {
     G.kr = e0.K[0];
     G.kr_dn = e0.K[2];
     G.ks = L.moe.sg.K;
+    bool uniform_k = L.moe.sg.K == L.moe.su.K && L.moe.sg.K == L.moe.sd.K;
+    for (int e = 0; uniform_k && e < kExperts; ++e) {
+      const ExpertPtrs& ep = L.moe.experts[e];
+      uniform_k = ep.K[0] == G.kr && ep.K[1] == G.kr && ep.K[2] == G.kr;
+    }
+    G.moe_uniform_k = uniform_k;
     // MoeFusedKernel<..., kMoeCols> items span kMoeItemBlocks columns.
     // CRUCIBLE_MOE_B128=2: the Q4 body takes 20-block items (MoeQ4Kernel W = 5) at R > 1. R = 1 keeps 16-block
     // items, because MoeStage needs one combine group per down item.

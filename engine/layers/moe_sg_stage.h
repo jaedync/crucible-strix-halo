@@ -7,10 +7,10 @@
 //        per-wave x staging array in a __shared__ union so total LDS stays <= 11.1 KB on Qwen4).
 //      - MoeSgStageSlots<R>: precomputes combine partial/svh pointers and packs per-job row lists.
 //   2. Stream-grid gate/up, mid and down (wave-claimed, LookaheadHold active):
-//      - Gate/up units run MoeSgUnitK4 / MoeSgUnitK6 with StageX = true (on-the-fly Wht128Dpp into
+//      - Gate/up units run MoeSgUnitRouted<KR> / MoeSgUnitShared<KS> with StageX = true (on-the-fly Wht128Dpp into
 //        per-wave LDS, eliminating global gu.xh writes and reads).
 //      - The last gate/up unit of each (job, 128-col block) runs MoeSgMidRowsDispatchJobs<R> into dn.xh.
-//      - Down units run MoeSgUnitK4 / MoeSgUnitK6 with CBD consecutive column blocks (CBD=2 on Qwen4).
+//      - Down units run MoeSgUnitRouted<KR> / MoeSgUnitShared<KS> with CBD consecutive column blocks (CBD=2).
 //   3. Fused epilogue (per 128-col Hadamard block, deterministic arrival counter):
 //      - Each down unit increments comb_cnt[cb / 8]; the last arriving wave of that 128-col block
 //        runs MoeSgStageCombineBlock<R> in exact MoeRowsCombineKernel slot order (0..kSlots-1).
@@ -36,42 +36,48 @@ struct MoeSgStageArgs {
 };
 
 // Persistent per-block routing state (survives the prologue for all claimed units and combines).
+// Temporary arrays (sel, map, mapj, rows) live in MoeSgRouteScratch so persistent LDS stays <= 1.5 KB at R = 4.
 template <int R>
 struct MoeSgRouteState {
   static_assert(R >= 1 && R <= kMoeSgStageMaxR && kMoeSgStageMaxR <= kMaxRows);
-  int sel[R * kTopK];
   float wts[R * kSlots];
-  int map[R * kTopK];
-  int mapj[R * kTopK];
   int list[R * kTopK];
   int count[R * kTopK];
-  int rows[R * kTopK * R];
   uint32_t row_pack[R * kTopK];
   int n;
   const float* cpart[R * kSlots];
   const __half* csvh[R * kSlots];
 };
 
-// Temporary routing scratch used only during the prologue; aliased with per-wave x LDS (`xl`).
+// Route up to 4 rows concurrently (R <= kMoeSgStageMaxR = 4) with bounded candidate-buffer LDS.
+constexpr int kSgRouteWaves = kExperts <= 256 ? 8 : 4;
+
+// Temporary routing scratch used only during the prologue; aliased with per-wave x/weight LDS (`smem.run`).
 template <int R>
 struct MoeSgRouteScratch {
-  float cv[R * kExperts];
-  int ci[R * kExperts];
+  static constexpr int kBufRows = R < kSgRouteWaves ? R : kSgRouteWaves;
+  float cv[kBufRows * kExperts];
+  int ci[kBufRows * kExperts];
+  int sel[R * kTopK];
   float top[R * kTopK];
   int occ[R * kTopK];
+  int map[R * kTopK];
+  int mapj[R * kTopK];
+  int rows[R * kTopK * R];
 };
 
-// Bit-exact top-K + softmax for row `r` (one wave), matching MoeRouteKernel and MoeStageRouteRow.
+// Bit-exact top-K + softmax for row `r` (one wave using candidate buffer `slot_r`), matching MoeRouteKernel.
 template <int R>
-__device__ __forceinline__ void MoeSgStageRouteRow(const float* __restrict__ lg, int r, MoeSgRouteState<R>& st,
-                                                   MoeSgRouteScratch<R>& rt) {
+__device__ __forceinline__ void MoeSgStageRouteRow(const float* __restrict__ lg, int r, int slot_r,
+                                                   MoeSgRouteState<R>& st, MoeSgRouteScratch<R>& rt) {
   const int lane = threadIdx.x & 31;
   constexpr int kPer = kExperts / 32;
   float v[kPer];
 #pragma unroll
   for (int j = 0; j < kPer; ++j) v[j] = lg[lane + 32 * j];
   if (lane < kTopK) {
-    st.sel[r * kTopK + lane] = 0;
+    // Distinct fallback indices (0..kTopK-1) keep MoeRowsUnique count[u] <= R even on pathological all-NaN logits.
+    rt.sel[r * kTopK + lane] = lane;
     rt.top[r * kTopK + lane] = 0.f;
   }
   float mx = v[0];
@@ -85,8 +91,8 @@ __device__ __forceinline__ void MoeSgStageRouteRow(const float* __restrict__ lg,
   }
   const unsigned at = (unsigned)__ballot(rk == kTopK - 1);
   const float T = at ? __int_as_float(__builtin_amdgcn_readlane(__float_as_int(mx), __builtin_ctz(at))) : -INFINITY;
-  float* cv = rt.cv + r * kExperts;
-  int* ci = rt.ci + r * kExperts;
+  float* cv = rt.cv + slot_r * kExperts;
+  int* ci = rt.ci + slot_r * kExperts;
   const unsigned lower = (1u << lane) - 1;
   int n = 0;
 #pragma unroll
@@ -110,7 +116,7 @@ __device__ __forceinline__ void MoeSgStageRouteRow(const float* __restrict__ lg,
       rank += (o > x) || (o == x && ci[q] < e);
     }
     if (rank < kTopK) {
-      st.sel[r * kTopK + rank] = e;
+      rt.sel[r * kTopK + rank] = e;
       rt.top[r * kTopK + rank] = x;
     }
   }
@@ -128,31 +134,34 @@ __device__ __forceinline__ void MoeSgStageRouteRow(const float* __restrict__ lg,
 template <int R>
 __device__ __forceinline__ void MoeSgStagePrologue(const MoeSgStageArgs& a, MoeSgRouteState<R>& st,
                                                    MoeSgRouteScratch<R>& rt) {
-  const int t = threadIdx.x, slots = R * kTopK;
+  const int t = threadIdx.x, w = t >> 5, slots = R * kTopK;
   static_assert(R * kTopK <= 256 && R * kSlots <= 256, "prologue assumes single-pass slot threads");
-  for (int r = t >> 5; r < R; r += blockDim.x >> 5)
-    MoeSgStageRouteRow<R>(a.logits + (size_t)r * (kExperts + 1), r, st, rt);
+  for (int r0 = 0; r0 < R; r0 += kSgRouteWaves) {
+    if (w < kSgRouteWaves && r0 + w < R)
+      MoeSgStageRouteRow<R>(a.logits + (size_t)(r0 + w) * (kExperts + 1), r0 + w, w, st, rt);
+    if constexpr (R > kSgRouteWaves) __syncthreads();
+  }
   if (t == 0) st.n = 0;
   __syncthreads();
-  if (t < slots) rt.occ[t] = MoeSlotOcc(st.sel, t);
+  if (t < slots) rt.occ[t] = MoeSlotOcc(rt.sel, t);
   __syncthreads();
   if (t < slots) {
-    const int u = MoeSlotJob(st.sel, rt.occ, t), j = rt.occ[t] % kMaxRows;
-    st.map[t] = u;
-    st.mapj[t] = j;
-    st.rows[u * R + j] = t / kTopK;
+    const int u = MoeSlotJob(rt.sel, rt.occ, t), j = rt.occ[t] % kMaxRows;
+    rt.map[t] = u;
+    rt.mapj[t] = j;
+    rt.rows[u * R + j] = t / kTopK;
     if (j == 0) {
-      st.list[u] = st.sel[t];
-      st.count[u] = MoeSlotCount(st.sel, rt.occ, R, t);
+      st.list[u] = rt.sel[t];
+      st.count[u] = MoeSlotCount(rt.sel, rt.occ, R, t);
       atomicAdd(&st.n, 1);
     }
   }
   __syncthreads();
-  if (t < st.n) st.row_pack[t] = MoeSgStagePackRows(&st.rows[t * R], st.count[t]);
+  if (t < st.n) st.row_pack[t] = MoeSgStagePackRows(&rt.rows[t * R], st.count[t]);
   if (t < R * kSlots) {
     const int r = t / kSlots, k = t - r * kSlots;
-    const int u = k < kTopK ? st.map[r * kTopK + k] : MoeSharedJob(R, r);
-    const int j = k < kTopK ? st.mapj[r * kTopK + k] : MoeSharedRow(r);
+    const int u = k < kTopK ? rt.map[r * kTopK + k] : MoeSharedJob(R, r);
+    const int j = k < kTopK ? rt.mapj[r * kTopK + k] : MoeSharedRow(r);
     const LinJob& d = a.dn[u];
     st.cpart[t] = d.partial + (size_t)j * d.O;
     st.csvh[t] = k < kTopK ? LinExpertOutScale(a.experts[st.list[u]], 2) : d.svh;
@@ -236,13 +245,14 @@ __device__ __forceinline__ void MoeSgStageCombineBlock(const MoeSgStageArgs& a, 
   }
 }
 
-// Persistent fused-stage stream-grid kernel for R = 1..4.
+// Persistent fused-stage stream-grid kernel for R = 1..8 across supported (KR, KS) width pairs.
 // Control word layout in a.ctl (all zeroed on entry and reset to zero by the last exiting wave):
 //   [0]                        claim counter
 //   [1]                        exiting-wave counter
 //   [2 .. 2 + 8*J - 1]         per-job gate/up block counters [0..4] and mid-done counter [5]
 //   [2 + 8*J .. +kSgCombBlocks) per-128-col-block combine arrival counters
-template <int R, int D, int DS, int CACHE = 4, int MUT = 0, int WPE = 1, int CBG = 1, int CBD = 1, int NPO = 0>
+template <int R, int D, int DS, int CACHE = 4, int MUT = 0, int WPE = 1, int CBG = 1, int CBD = 1, int NPO = 0,
+          int KR = 4, int KS = 6>
 __global__ void __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(WPE)))
 MoeSgStageKernel(MoeSgStageArgs a) {
   static_assert(R >= 1 && R <= kMoeSgStageMaxR);
@@ -259,9 +269,14 @@ MoeSgStageKernel(MoeSgStageArgs a) {
   static_assert(!kDefer, "MoeSgStageKernel uses synchronous gate/up completion");
   static_assert(NP >= 2 && NP <= 5, "MoeSgStageKernel uses MoeSgRowsSet bodies");
 
+  constexpr bool kStagedK6 = MoeSgStageUseStagedK6(R, KS);
+  constexpr int kWtDwords = SgWtLdsDwords(KR, KS, kStagedK6);
   __shared__ MoeSgRouteState<R> st;
-  __shared__ union {
-    uint32_t xl[8][2 * R * 32 + 32];
+  alignas(16) __shared__ union {
+    struct {
+      alignas(16) uint32_t xl[8][2 * R * 32 + 32];
+      alignas(16) uint32_t wt[kWtDwords > 0 ? 8 : 1][kWtDwords > 0 ? kWtDwords : 1];
+    } run;
     MoeSgRouteScratch<R> rt;
   } smem;
 
@@ -272,7 +287,8 @@ MoeSgStageKernel(MoeSgStageArgs a) {
 
   const int lane = threadIdx.x & 31;
   const int wave = threadIdx.x >> 5;
-  uint32_t* xw = smem.xl[wave];
+  uint32_t* xw = smem.run.xl[wave];
+  uint32_t* wt_w = kWtDwords > 0 ? smem.run.wt[wave] : nullptr;
   unsigned* ctl = a.ctl;
 
   constexpr int U = R * kTopK, J = MoeExpertJobs(R), NS = J - U;
@@ -321,11 +337,13 @@ MoeSgStageKernel(MoeSgStageArgs a) {
       // Using even kGuD avoids odd-D 2*D=10-step round pairing on Flash-Next (zero VGPR spills on both targets).
       constexpr int kGuD = (D & 1) ? (D - 1) : D;
       static_assert((kHidden / 64) % kGuD == 0, "gate/up depth must divide kHidden / 64");
-      const uint32_t row_pack = u < U ? __builtin_amdgcn_readfirstlane(st.row_pack[u]) : 0x03020100u;
+      const uint32_t row_pack = u < U ? __builtin_amdgcn_readfirstlane(st.row_pack[u]) : kMoeSgStageSharedRowPack;
       if constexpr (kLate)
-        MoeSgRowsSet<R, NP, kGuD, DS, CACHE, MUT, CBG, true, SgLate, true>(K, rows, j, cb, xw, lt, row_pack);
+        MoeSgRowsSet<R, NP, kGuD, DS, CACHE, MUT, CBG, true, SgLate, true, KR, KS, kStagedK6>(
+            K, rows, j, cb, xw, lt, row_pack, wt_w);
       else
-        MoeSgRowsSet<R, NP, kGuD, DS, CACHE, MUT, CBG, false, SgLate, true>(K, rows, j, cb, xw, {}, row_pack);
+        MoeSgRowsSet<R, NP, kGuD, DS, CACHE, MUT, CBG, false, SgLate, true, KR, KS, kStagedK6>(
+            K, rows, j, cb, xw, {}, row_pack, wt_w);
 
       __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
       unsigned old = 0;
@@ -338,16 +356,20 @@ MoeSgStageKernel(MoeSgStageArgs a) {
         const LinJob jd = MoeSgStageJob<R>(a.dn, u, u, 2, a.experts, st);
         const int drows = __builtin_amdgcn_readfirstlane(jd.R);
         const int mrows = rows < drows ? rows : drows;
+        __builtin_amdgcn_sched_barrier(0);
         if constexpr (kFastMid) MoeSgMidRowsDispatchJobs<R>(jg, ju, jd, blk, mrows);
         else MoeSgMidJobs(jg, ju, jd, blk, mrows);
+        __builtin_amdgcn_sched_barrier(0);
         __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
         if (lane == 0) __hip_atomic_fetch_add(jc + 5, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
       }
     } else {
       if constexpr (kLate)
-        MoeSgRowsSet<R, NP, D, DS, CACHE, MUT, CBD, true, SgLate, false>(K, rows, j, cb, xw, lt);
+        MoeSgRowsSet<R, NP, D, DS, CACHE, MUT, CBD, true, SgLate, false, KR, KS, kStagedK6>(
+            K, rows, j, cb, xw, lt, 0u, wt_w);
       else
-        MoeSgRowsSet<R, NP, D, DS, CACHE, MUT, CBD, false, SgLate, false>(K, rows, j, cb, xw);
+        MoeSgRowsSet<R, NP, D, DS, CACHE, MUT, CBD, false, SgLate, false, KR, KS, kStagedK6>(
+            K, rows, j, cb, xw, {}, 0u, wt_w);
 
       __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
       const int comb_blk = cb >> 3;  // 128-col Hadamard block (8 column blocks)
@@ -356,7 +378,9 @@ MoeSgStageKernel(MoeSgStageArgs a) {
       old = __builtin_amdgcn_readfirstlane(__shfl(old, 0));
       if (old == comb_target) {
         __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+        __builtin_amdgcn_sched_barrier(0);
         MoeSgStageCombineBlock<R>(a, comb_blk, st);
+        __builtin_amdgcn_sched_barrier(0);
       }
     }
     c = __builtin_amdgcn_readfirstlane(__shfl(kLate ? cn_late : cn_raw, 0));
@@ -379,11 +403,12 @@ MoeSgStageKernel(MoeSgStageArgs a) {
 }
 
 template <int R, int MUT = 0, int D = kSgModeShape12.depth, int WPE = kSgModeShape12.waves,
-          int NP = kSgModeShape12.np, int DS = kSgDepthK6, int OPT = kSgModeShape12.opt, int CBD_ = kSgModeShape12.cbd>
+          int NP = kSgModeShape12.np, int DS = kSgDepthK6, int OPT = kSgModeShape12.opt, int CBD_ = kSgModeShape12.cbd,
+          int KR = 4, int KS = 6>
 int MoeSgStageGrid() {
   static_assert(NP >= 2 && NP <= 5);
   static const int grid = [] {
-    const auto kernel = MoeSgStageKernel<R, D, DS, 4, MUT, WPE, 1, CBD_, NP | OPT << 4>;
+    const auto kernel = MoeSgStageKernel<R, D, DS, 4, MUT, WPE, 1, CBD_, NP | OPT << 4, KR, KS>;
     int per = 0, dev = 0;
     HIP_OK(hipGetDevice(&dev));
     hipDeviceProp_t p{};
@@ -399,33 +424,63 @@ int MoeSgStageGrid() {
   return grid;
 }
 
-template <int R, int MUT = 0>
+template <int R, int MUT = 0, int KR = 4, int KS = 6>
 int MoeSgStageModeGrid() {
   constexpr MoeSgShape s = kSgModeShape12;
-  return MoeSgStageGrid<R, MUT, s.depth, s.waves, s.np, kSgDepthK6, s.opt, s.cbd>();
+  constexpr int kD = MoeSgStageRoutedDepth(R, KR, s.depth);
+  constexpr int kDs = MoeSgStageSharedDepth(R, KS);
+  constexpr int kW = MoeSgStageWaves(R, KR, s.waves);
+  return MoeSgStageGrid<R, MUT, kD, kW, s.np, kDs, s.opt, s.cbd, KR, KS>();
 }
 
-template <int R, int MUT = 0>
+template <int R, int MUT = 0, int KR = 4, int KS = 6>
 void MoeSgStageModeLaunch(int mode, const MoeSgStageArgs& a, int grid_cap = 0) {
   constexpr MoeSgShape s = kSgModeShape12;
-  const auto kernel = MoeSgStageKernel<R, s.depth, kSgDepthK6, 4, MUT, s.waves, 1, s.cbd, s.np | s.opt << 4>;
-  const int grid = MoeSgStageModeGrid<R, MUT>();
+  constexpr int kD = MoeSgStageRoutedDepth(R, KR, s.depth);
+  constexpr int kDs = MoeSgStageSharedDepth(R, KS);
+  constexpr int kW = MoeSgStageWaves(R, KR, s.waves);
+  const auto kernel = MoeSgStageKernel<R, kD, kDs, 4, MUT, kW, 1, s.cbd, s.np | s.opt << 4, KR, KS>;
+  const int grid = MoeSgStageModeGrid<R, MUT, KR, KS>();
   const int cap = grid_cap > 0 ? grid_cap : MoeSgGridCap(mode, R);
   hipLaunchKernelGGL(kernel, dim3(cap > 0 ? std::min(grid, cap) : grid), dim3(256), 0, 0, a);
 }
 
-#if defined(MODULAR_BUILD) && !defined(MODULAR_DECODE_MOE_SG_TU)
-void MoeSgStageCheckGrids();
-void LaunchMoeSgStageModeModular(int R, int mode, const MoeSgStageArgs& a);
-#else
-template <int... I>
-void MoeSgStageCheckGridsOf(std::integer_sequence<int, I...>) {
-  (MoeSgStageModeGrid<1 + I>(), ...);
+template <int R, int MUT = 0>
+void MoeSgStageDispatchWidths(int mode, int kr, int ks, const MoeSgStageArgs& a, int grid_cap = 0) {
+  if (kr == 4 && ks == 6) MoeSgStageModeLaunch<R, MUT, 4, 6>(mode, a, grid_cap);
+  else if (kr == 4 && ks == 8) MoeSgStageModeLaunch<R, MUT, 4, 8>(mode, a, grid_cap);
+  else if (kr == 5 && ks == 8) MoeSgStageModeLaunch<R, MUT, 5, 8>(mode, a, grid_cap);
+  else if (kr == 6 && ks == 8) MoeSgStageModeLaunch<R, MUT, 6, 8>(mode, a, grid_cap);
+  else if (kr == 3 && ks == 7) MoeSgStageModeLaunch<R, MUT, 3, 7>(mode, a, grid_cap);
+  else if (kr == 35 && ks == 7) MoeSgStageModeLaunch<R, MUT, 35, 7>(mode, a, grid_cap);
+  else if (kr == 4 && ks == 7) MoeSgStageModeLaunch<R, MUT, 4, 7>(mode, a, grid_cap);
+  else {
+    std::fprintf(stderr, "internal error: MoeSgStage unsupported widths kr=%d ks=%d\n", kr, ks);
+    std::abort();
+  }
 }
-#ifndef MODULAR_BUILD
-inline
-#endif
-void MoeSgStageCheckGrids() {
+
+template <int KR, int KS, int... I>
+void MoeSgStageCheckGridsPairOf(std::integer_sequence<int, I...>) {
+  (MoeSgStageModeGrid<1 + I, 0, KR, KS>(), ...);
+}
+
+#if defined(MODULAR_BUILD) && !defined(MODULAR_DECODE_MOE_SG_TU) && !defined(MODULAR_DECODE_MOE_SG_K8_TU) && \
+    !defined(MODULAR_DECODE_MOE_SG_K7_TU)
+void MoeSgStageCheckGrids();
+void LaunchMoeSgStageModeModular(int R, int mode, int kr, int ks, const MoeSgStageArgs& a);
+#elif !defined(MODULAR_BUILD)
+template <int... I>
+void MoeSgStageCheckGridsOf(std::integer_sequence<int, I...> seq) {
+  MoeSgStageCheckGridsPairOf<4, 6>(seq);
+  MoeSgStageCheckGridsPairOf<4, 8>(seq);
+  MoeSgStageCheckGridsPairOf<5, 8>(seq);
+  MoeSgStageCheckGridsPairOf<6, 8>(seq);
+  MoeSgStageCheckGridsPairOf<3, 7>(seq);
+  MoeSgStageCheckGridsPairOf<35, 7>(seq);
+  MoeSgStageCheckGridsPairOf<4, 7>(seq);
+}
+inline void MoeSgStageCheckGrids() {
   MoeSgStageCheckGridsOf(std::make_integer_sequence<int, kMoeSgStageMaxR>());
 }
 #endif  // MODULAR_BUILD && !MODULAR_DECODE_MOE_SG_TU

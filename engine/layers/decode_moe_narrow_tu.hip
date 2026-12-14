@@ -1,6 +1,6 @@
 // Standalone decode MoE rows, stage, and Q4/B64 kernel translation unit for modular CMake + Ninja builds
 // (zero -fgpu-rdc). Owns MoeRowsUniqueKernel, MoeRowsInSlotsKernel, MoeRowsCombineKernel, MoeStageKernel,
-// MoeQ4Kernel, and dispatches narrow MoeFusedKernel to K3/K4 TUs and MoeSgKernel to decode_moe_sg_tu.
+// MoeQ4Kernel, and dispatches narrow MoeFusedKernel to K3/K4 TUs (MoeSgKernel dispatches from engine.hip).
 #define MODULAR_BUILD 1
 #define MODULAR_DECODE_MOE_NARROW_TU 1
 #define MODULAR_SKIP_SHARED_GLOBALS 1
@@ -8,20 +8,13 @@
 #include "moe_rows.h"
 #include "moe_b128.h"
 #include "moe_b128_switch.h"
-#include "moe_sg.h"
 #include "moe_stage.h"
 
 namespace crucible {
 namespace {
 template <int R>
 bool LaunchMoeQ4OrSg(int pass_rows, const MoeFusedLaunchArgs& a) {
-  if (a.kr != 4 || a.moe_b128 == 0 || a.ks != 6 || a.cache != 4) return false;
-  if constexpr (R <= kMaxRows) {
-    if (MoeB128UsesStreamGrid(a.moe_b128, pass_rows)) {
-      LaunchMoeSgModeModular(R, a.moe_b128, a.gu, a.dn, a.sg_ctl, pass_rows, a.top_k);
-      return true;
-    }
-  }
+  if (a.moe_b128 == 0 || a.cache != 4 || a.kr != 4 || a.ks != 6) return false;
   if (a.moe_ib == 20) {
     hipLaunchKernelGGL((MoeQ4Kernel<R, 4, 5, 0>), dim3(a.n_gu + a.n_dn), dim3(160),
                        MoeFusedLds(R, 0, a.gu_lds, a.dn_lds), 0, a.gu, a.gu_items, a.n_gu, a.dn, a.dn_items, a.n_dn,

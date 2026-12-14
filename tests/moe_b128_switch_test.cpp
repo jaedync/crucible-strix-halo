@@ -6,8 +6,10 @@
 #include "../engine/switches.h"
 #include <cassert>
 #include <cstring>
+#include <initializer_list>
 #include <iostream>
 #include <string>
+#include <utility>
 
 using namespace crucible;
 
@@ -29,12 +31,28 @@ int main() {
            MoeB128UsesStreamGrid(m, 24) && MoeB128UsesStreamGrid(m, 32) &&
            !MoeB128UsesStreamGrid(m, 1) && !MoeB128UsesStreamGrid(m, 33) && MoeSgCtlNeeded(m));
   }
-  // Unified fused-stage stream-grid kernel serves R = 1..4 in mode 13 only.
+  // Unified fused-stage stream-grid kernel serves R = 1..4 in mode 13 only (R = 5..32 use unfused MoeSgKernel).
+  static_assert(kMoeSgStageMaxR == 4);
   for (int r = 1; r <= kMoeSgStageMaxR; ++r) {
     assert(MoeB128UsesSgStage(13, r));
     assert(!MoeB128UsesSgStage(12, r) && !MoeB128UsesSgStage(3, r) && !MoeB128UsesSgStage(0, r));
   }
-  assert(!MoeB128UsesSgStage(13, 0) && !MoeB128UsesSgStage(13, 5) && !MoeB128UsesSgStage(13, 8));
+  assert(!MoeB128UsesSgStage(13, 0) && !MoeB128UsesSgStage(13, 5) && !MoeB128UsesSgStage(13, 8) &&
+         !MoeB128UsesSgStage(13, 16));
+  // Multi-K stream-grid width support: K4+K6, K4/K5/K6+K8, and K3/K3.5/K4+K7.
+  for (auto [kr, ks] : std::initializer_list<std::pair<int, int>>{
+           {4, 6}, {4, 8}, {5, 8}, {6, 8}, {3, 7}, {35, 7}, {4, 7}}) {
+    assert(MoeSgSupportedWidths(kr, ks));
+    assert(MoeSgModeSupportsWidths(12, kr, ks) && MoeSgModeSupportsWidths(13, kr, ks));
+    assert(MoeSgModeSupportsWidths(3, kr, ks) == (kr == 4 && ks == 6));
+    assert(!MoeSgModeSupportsWidths(0, kr, ks) && !MoeSgModeSupportsWidths(1, kr, ks) &&
+           !MoeSgModeSupportsWidths(2, kr, ks));
+  }
+  for (auto [kr, ks] : std::initializer_list<std::pair<int, int>>{
+           {3, 5}, {2, 6}, {25, 6}, {3, 6}, {4, 5}, {25, 5}, {5, 6}, {6, 6}, {7, 8}, {8, 8}}) {
+    assert(!MoeSgSupportedWidths(kr, ks));
+    assert(!MoeSgModeSupportsWidths(12, kr, ks) && !MoeSgModeSupportsWidths(13, kr, ks));
+  }
   assert(!MoeB128UsesStreamGrid(0, 2) && !MoeB128UsesStreamGrid(0, 16));
   assert(!MoeB128UsesStreamGrid(1, 4) && !MoeB128UsesStreamGrid(2, 4));
   // The stream-grid grid: all 120 blocks when they fit, fewer when not, 0 when the occupancy query gives 0 blocks.
@@ -51,16 +69,21 @@ int main() {
   static_assert(MoeSgModeShape(3).depth == 2 && MoeSgModeShape(3).np == 1 && MoeSgModeShape(3).waves == 0);
   static_assert(MoeSgModeShape(3).opt == 0 && MoeSgModeShape(3).grid == 0 && MoeSgModeShape(3).cbd == 1 &&
                 MoeSgModeShape(3).packed_grid == 0 && !MoeSgHoldsLookahead(3));
-  // 12 and 13 share the hold-mode shape: Flash-Next keeps D5, NP=3, CBD=1, packed_grid=0 unchanged;
-  // Qwen4 uses D4, NP=2 (compact 1/2/4/R bodies), CBD=2 (8 KB down units), packed_grid=60 for 9..16.
+  // 12 and 13 share the hold-mode shape: Flash-Next keeps D5, NP=2, CBD=2, packed_grid=60;
+  // Qwen4 uses D2, NP=2 (compact 1/2/4/R bodies), CBD=2 (8 KB down units), grid=40 at R=1, 50 at R=2..8, packed_grid=60 at R=9..32.
 #ifdef QWEN4_MODEL_TARGET
   for (int m : {12, 13}) {
-    assert(MoeSgModeShape(m).depth == 4 && MoeSgModeShape(m).np == 2 && MoeSgModeShape(m).waves == 6);
+    assert(MoeSgModeShape(m).depth == 2 && MoeSgModeShape(m).np == 2 && MoeSgModeShape(m).waves == 6);
     assert(MoeSgModeShape(m).opt == (16 << 8 | 27) && MoeSgModeShape(m).grid == 50);
     assert(MoeSgModeShape(m).cbd == 2 && MoeSgModeShape(m).packed_grid == 60);
-    assert(MoeSgGridCap(m, 1) == 50 && MoeSgGridCap(m, 2) == 50 && MoeSgGridCap(m, 8) == 50);
-    assert(MoeSgGridCap(m, 9) == 60 && MoeSgGridCap(m, 12) == 60 && MoeSgGridCap(m, 16) == 60);
+    assert(MoeSgGridCap(m, 1) == 40 && MoeSgGridCap(m, 2) == 50 && MoeSgGridCap(m, 8) == 50);
+    assert(MoeSgGridCap(m, 9) == 60 && MoeSgGridCap(m, 12) == 60 && MoeSgGridCap(m, 16) == 60 &&
+           MoeSgGridCap(m, 32) == 60);
   }
+  static_assert(MoeSgStageUseStagedK6(1, 6) && MoeSgStageUseStagedK6(2, 6) && !MoeSgStageUseStagedK6(3, 6) &&
+                !MoeSgStageUseStagedK6(1, 8));
+  static_assert(MoeSgStageSharedDepth(1, 6) == 2 && MoeSgStageSharedDepth(2, 6) == 2 &&
+                MoeSgStageSharedDepth(3, 6) == 1 && MoeSgStageSharedDepth(1, 8) == 2);
   static_assert(MoeSgGridCap(3, 4) == 0 && MoeSgGridCap(3, 12) == 0);
 #else
   for (int m : {12, 13}) {
