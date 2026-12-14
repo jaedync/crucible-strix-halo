@@ -78,7 +78,7 @@ static void TestDFlashWmma() {
   std::vector<uint16_t> w(in * out);
   for (size_t i = 0; i < w.size(); ++i) w[i] = DFlashF32ToBf16(float(int(i * 17 % 13) - 6));
   const auto* dw = Up(w);
-  for (int rows : {1, 2, 7, 8, 15, 16, 17, 32}) {
+  for (int rows : {1, 2, 7, 8, 15, 16, 17, 32, 33, 48, 56, 63, 64, 65}) {
     std::vector<float> x(rows * in), ref(rows * out);
     for (size_t i = 0; i < x.size(); ++i) x[i] = float(int(i * 11 % 17) - 8);
     dflash_ops::Linear(x.data(), rows, w.data(), out, in, ref.data());
@@ -403,6 +403,137 @@ int main() {
     st_deferred.Reset();
     CHECK(st_deferred.end == 0 && st_deferred.valid == 0 && st_deferred.pending_count == 0);
     unsetenv("CRUCIBLE_EXACT");
+  }
+  // Batched Multi-Stream DFlash2 parity (B = 4 and B = 8): ProposeDFlashBatchGpu + CommitDFlashContextBatchGpu
+  // with mixed positions across ring wraps, mixed greedy/sampled temperatures, and mixed max_tokens vs serial.
+  {
+    Inkling2DFlashDeviceWeights dw_b;
+    dw_b.geom = g;
+    dw_b.fc = d_fc;
+    dw_b.hidden_norm = d_hn;
+    dw_b.norm = d_norm;
+    dw_b.sel_hidden_proj = Up(w.sel_hidden_proj);
+    dw_b.sel_pred = d_pred;
+    dw_b.sel_succ = d_succ;
+    dw_b.layers.resize(size_t(g.layers));
+    for (int l = 0; l < g.layers; ++l) {
+      auto& L = dw_b.layers[size_t(l)];
+      L.attn_conv_base = dl[size_t(l)].acb;
+      L.attn_conv_proj = dl[size_t(l)].acp;
+      L.input_norm = dl[size_t(l)].inn;
+      L.down_proj = dl[size_t(l)].down;
+      L.gate_proj = dl[size_t(l)].gate;
+      L.up_proj = dl[size_t(l)].up;
+      L.mlp_conv_base = dl[size_t(l)].mcb;
+      L.mlp_conv_proj = dl[size_t(l)].mcp;
+      L.post_attn_norm = dl[size_t(l)].pan;
+      L.k_norm = dl[size_t(l)].kn;
+      L.k_proj = dl[size_t(l)].kp;
+      L.o_proj = dl[size_t(l)].op;
+      L.q_norm = dl[size_t(l)].qn;
+      L.q_proj = dl[size_t(l)].qp;
+      L.v_proj = dl[size_t(l)].vp;
+    }
+    std::vector<float> dense_emb(size_t(g.vocab) * D);
+    for (auto& v : dense_emb) v = DFlashRoundBf16(rng.Next() * 0.25f);
+    std::vector<float> emb_norm(D, 1.0f);
+    DFlashTargetHead th{};
+    th.quant_embed = false;
+    th.dense_embed = Up(dense_emb);
+    th.embed_norm = Up(emb_norm);
+    th.eps = g.rms_norm_eps;
+    th.unembed = head;
+
+    const int F = g.FeatureWidth();
+    constexpr int kB = 8;
+    constexpr int kKvRows = 8;
+    std::vector<float> batch_taps(size_t(kB * kKvRows) * F);
+    for (auto& v : batch_taps) v = rng.Next() * 0.5f;
+    float* d_btaps = Up(batch_taps);
+
+    Inkling2DFlashDeviceWorkspace ws_batch(g, 256, kB);
+    Inkling2DFlashDeviceWorkspace ws_ser(g, 256, 1);
+    std::vector<std::unique_ptr<Inkling2DFlashDeviceState>> st_b, st_s;
+    for (int b = 0; b < kB; ++b) {
+      st_b.push_back(std::make_unique<Inkling2DFlashDeviceState>(g));
+      st_s.push_back(std::make_unique<Inkling2DFlashDeviceState>(g));
+    }
+
+    // Warm each slot to a distinct starting position (crossing sliding_window = 16).
+    const int init_lens[kB] = {3, 7, 15, 16, 18, 20, 4, 17};
+    for (int b = 0; b < kB; ++b) {
+      CommitDFlashContextGpu(dw_b, d_feats, init_lens[b], 0, *st_b[b], ws_ser, s);
+      CommitDFlashContextGpu(dw_b, d_feats, init_lens[b], 0, *st_s[b], ws_ser, s);
+    }
+
+    // Batched commit of varying accepted row counts (1..7) per slot vs serial commits.
+    const int keep_counts[kB] = {2, 5, 7, 1, 4, 6, 3, 5};
+    std::vector<DFlashBatchCommitReq> creqs;
+    for (int b = 0; b < kB; ++b) {
+      creqs.push_back({st_b[b].get(), b * kKvRows, init_lens[b], keep_counts[b]});
+      CommitDFlashContextGpu(dw_b, d_btaps + size_t(b * kKvRows) * F, keep_counts[b], init_lens[b], *st_s[b], ws_ser, s);
+    }
+    CommitDFlashContextBatchGpu(dw_b, d_btaps, creqs, ws_batch, s);
+    HIP_OK(hipDeviceSynchronize());
+    const size_t ring_elems = size_t(g.sliding_window) * KV;
+    int batch_ring_bad = 0;
+    for (int b = 0; b < kB; ++b) {
+      CHECK(st_b[b]->end == st_s[b]->end && st_b[b]->valid == st_s[b]->valid);
+      for (int l = 0; l < g.layers; ++l) {
+        const auto kb = Down(st_b[b]->KRing(l), ring_elems), ks = Down(st_s[b]->KRing(l), ring_elems);
+        const auto vb = Down(st_b[b]->VRing(l), ring_elems), vs = Down(st_s[b]->VRing(l), ring_elems);
+        for (size_t i = 0; i < ring_elems; ++i) {
+          if (std::abs(int(kb[i]) - int(ks[i])) > 1 || std::abs(int(vb[i]) - int(vs[i])) > 1) ++batch_ring_bad;
+        }
+      }
+    }
+    CHECK(batch_ring_bad <= int(0.01 * double(kB * g.layers) * ring_elems));
+
+    // Batched proposal (B = 4 and B = 8) with mixed greedy/sampled temperatures & seeds vs serial.
+    for (int sub_b : {4, 8}) {
+      std::vector<DFlashBatchSlotReq> preqs;
+      for (int b = 0; b < sub_b; ++b) {
+        DFlashBatchSlotReq rq{};
+        rq.state = st_s[b].get();  // identical rings to isolate ProposeDFlashBatchGpu parity
+        rq.anchor_token = 17 + b * 31;
+        rq.pos = init_lens[b] + keep_counts[b];
+        rq.temperature = (b % 3 == 0) ? 0.0f : ((b % 3 == 1) ? 1.0f : 0.75f);
+        rq.seed = 1000u + uint64_t(b);
+        rq.max_tokens = 3 + (b % 5);
+        preqs.push_back(rq);
+      }
+      const auto batch_props = ProposeDFlashBatchGpu(dw_b, th, nullptr, preqs, ws_batch, s);
+      CHECK(int(batch_props.size()) == sub_b);
+      for (int b = 0; b < sub_b; ++b) {
+        DFlashProposeOptions opt;
+        opt.temperature = preqs[b].temperature;
+        opt.seed = preqs[b].seed;
+        opt.max_tokens = preqs[b].max_tokens;
+        const auto ser_prop =
+            ProposeDFlashBlockGpu(dw_b, th, nullptr, *preqs[b].state, ws_ser, preqs[b].anchor_token, preqs[b].pos, opt, s);
+        CHECK(batch_props[b] == ser_prop);
+      }
+    }
+
+    // Large-vocab register-cached DFlashTopKChunkKernel parity (n = 100480 across all 32 chunks).
+    constexpr int kBigVocab = 100480;
+    std::vector<float> big_logits(kBigVocab);
+    for (int i = 0; i < kBigVocab; ++i) big_logits[size_t(i)] = rng.Next() * 10.0f;
+    // Plant deterministic distinct top-K spikes across different chunks & register cache slots.
+    for (int j = 0; j < K; ++j) big_logits[size_t((j * 6131 + 17) % kBigVocab)] = 50.0f - float(j) * 0.5f;
+    float* d_big = Up(big_logits);
+    int* d_btmp_i = Alloc<int>(size_t(kDFlashTopKChunks) * K);
+    float* d_btmp_v = Alloc<float>(size_t(kDFlashTopKChunks) * K);
+    int* d_bcand = Alloc<int>(size_t(K));
+    float* d_bunary = Alloc<float>(size_t(K));
+    DFlashTopKChunkKernel<<<dim3(kDFlashTopKChunks, 1), 256, 0, s>>>(d_big, kBigVocab, kBigVocab, K, d_btmp_i, d_btmp_v);
+    DFlashTopKMergeKernel<<<1, 256, 0, s>>>(d_btmp_i, d_btmp_v, K, d_bcand, d_bunary);
+    HIP_OK(hipDeviceSynchronize());
+    const auto got_big_c = Down(d_bcand, size_t(K));
+    for (int j = 0; j < K; ++j) {
+      CHECK(got_big_c[size_t(j)] == (j * 6131 + 17) % kBigVocab);
+    }
+    std::printf("PASS: Batched DFlash2 (B=4,8 commit+propose) and 100K register-cached TopK parity\n");
   }
   for (void* p : g_allocs) HIP_OK(hipFree(p));
   if (g_fail) {

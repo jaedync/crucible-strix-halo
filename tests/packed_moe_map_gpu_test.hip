@@ -72,11 +72,7 @@ int main() {
                                      device->map, device->mapj, device->rows, device->done);
       HIP_OK(hipGetLastError());
       HIP_OK(hipMemcpy(&d, device, sizeof(d), hipMemcpyDeviceToHost));
-#ifdef QWEN4_MODEL_TARGET
       Check(d, r, mode != 2 && r > kMaxRows);
-#else
-      Check(d, r, false);
-#endif
     }
   }
   HIP_OK(hipFree(device));

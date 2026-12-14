@@ -35,9 +35,9 @@ void TestMoeTileAndPcThresholds() {
   static_assert(!PrefillMoePcKmax(0) && !PrefillMoePcKmax(4) && !PrefillMoePcKmax(9));
   static_assert(!PrefillMoePcKmax(kPrefillMoeK7Half) && !PrefillMoePcKmax(kPrefillMoeK6Low));
 #else
-  static_assert(kPrefillMoeTileRows == 8192);
-  static_assert(!PrefillMoeTileLaunch(4096));
-  static_assert(!PrefillMoeTileLaunch(8191));
+  static_assert(kPrefillMoeTileRows == 1536);
+  static_assert(!PrefillMoeTileLaunch(1535));
+  static_assert(PrefillMoeTileLaunch(1536));
   static_assert(PrefillMoeTileLaunch(8192));
   static_assert(PrefillMoePcKmax(5));
   static_assert(PrefillMoePcKmax(6));
@@ -64,14 +64,15 @@ void TestHalfPathAndMoeRowTiles() {
   assert(PrefillMoeRowTiles(1024) == 6);
   assert(PrefillMoeRowTiles(4096) == 6);
 #else
-  static_assert(kPrefillHalfMinRows == 2048);
+  static_assert(kPrefillHalfMinRows == 1024);
   for (int k : {3, 4, 5, 6}) assert(PrefillHalfWidthSupported(k));
   for (int k : {0, 1, 2, 7, 8, 9}) assert(!PrefillHalfWidthSupported(k));
   assert(PrefillHalfGroupAllowed(true, true, 0));
   assert(!PrefillHalfGroupAllowed(true, true, 7));
   assert(!PrefillHalfGroupAllowed(true, true, 8));
-  assert(PrefillMoeRowTiles(512) == 2);
-  assert(PrefillMoeRowTiles(983) == 2);
+  assert(PrefillMoeRowTiles(511) == 2);
+  assert(PrefillMoeRowTiles(512) == 4);
+  assert(PrefillMoeRowTiles(983) == 4);
   assert(PrefillMoeRowTiles(1024) == 6);
 #endif
 }

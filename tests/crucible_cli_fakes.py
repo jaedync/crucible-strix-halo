@@ -171,7 +171,7 @@ SHELL_CGROUP = "0::/user.slice/user-1000.slice/app.slice/app-term-1234.scope\n"
 TIMER_CGROUP = "0::/user.slice/user-1000.slice/app.slice/crucible-update.service\n"
 
 
-def make_machine(tmp, *, gtt=GTT_OK, gtt_used=2_000_000, vram_used=600_000_000, version="7.2.4", rocm=True,
+def make_machine(tmp, *, gtt=GTT_OK, gtt_used=2_000_000, vram_used=600_000_000, version="10.2.0", rocm=True,
                  hipcc=True, mem_total_kb=130_000_000, cmdline="root=/dev/nvme0n1p2 rw", py=(3, 14, 0),
                  free=2_000_000_000_000, busy_ports=(), deny=(), tools=("make", "g++", "git", "sudo"),
                  groups=("video", "render"), platform="linux", libs=(), kfd_gfx=None, rocminfo=True, env=None,

@@ -15,12 +15,11 @@
 
 namespace crucible {
 
-#ifdef QWEN4_MODEL_TARGET
 // Keep adjacent chunks of one expert together. Each row normally selects distinct experts,
 // so a mask preserves both multiplicity and row order. Duplicate slots require the general map.
 __device__ __forceinline__ bool MoeExpertOrder(const int* sel, int slots, int* base, int* list, int* count,
                                               int* map, int* mapj, int* rows, int* n) {
-  static_assert(kExperts <= kPackedRows * kTopK && kExperts % 32 == 0 && kPackedRows <= 32);
+  static_assert(kExperts <= 512 && kExperts % 32 == 0 && kPackedRows <= 32);
   __shared__ unsigned hits[kExperts];
   __shared__ int wave_jobs[kExperts / 32];
   const int t = threadIdx.x;
@@ -65,7 +64,6 @@ __device__ __forceinline__ bool MoeExpertOrder(const int* sel, int slots, int* b
   }
   return true;
 }
-#endif
 
 // rows[u * kMaxRows + j]: activation row of compact row j of unique job u.
 // mapj[r * kTopK + k]: compact row of row r inside its k-th expert's job.
@@ -75,7 +73,8 @@ __device__ __forceinline__ void MoeRowsUniqueBody(const int* __restrict__ sel, i
                                                   int* __restrict__ map, int* __restrict__ mapj,
                                                   int* __restrict__ rows, unsigned* __restrict__ done) {
   if (done && (int)threadIdx.x < MoeExpertJobs(R)) done[threadIdx.x] = 0;
-  __shared__ int ss[kPackedRows * kTopK], occ[kPackedRows * kTopK];
+  constexpr int kOccLen = kExperts > kPackedRows * kTopK ? kExperts : kPackedRows * kTopK;
+  __shared__ int ss[kPackedRows * kTopK], occ[kOccLen];
   __shared__ int list[kPackedRows * kTopK];
   __shared__ int count[kPackedRows * kTopK];
   __shared__ int n;
@@ -87,9 +86,7 @@ __device__ __forceinline__ void MoeRowsUniqueBody(const int* __restrict__ sel, i
     if (ss[t] < 0 || ss[t] >= kExperts) __builtin_trap();
   }
   __syncthreads();
-#ifdef QWEN4_MODEL_TARGET
   if (R <= kMaxRows || !MoeExpertOrder(ss, slots, occ, list, count, map, mapj, rows, &n))
-#endif
   {
     // BuildMoeChunkMap in first-slot order for short passes and duplicate selections.
     if (t < slots) occ[t] = MoeSlotOcc(ss, t);

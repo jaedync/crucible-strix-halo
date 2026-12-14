@@ -230,6 +230,18 @@ struct Inkling2DeviceWorkspace {
   __half* exl3_xh = nullptr;
   float* exl3_partial = nullptr;
 
+  // Auxiliary zero-initialized arena for exact GPU argmax and keyed-noise sampling scratch.
+  static constexpr int kSampleChunks = 32;
+  static constexpr int kSampleMaxRows = 64;
+  DeviceArena aux_arena;
+  int* sample_chunk_ids = nullptr;
+  float* sample_chunk_vals = nullptr;
+  double* sample_chunk_rates = nullptr;
+  int* sample_out_ids = nullptr;
+  uint64_t* sample_seeds = nullptr;
+  uint64_t* sample_positions = nullptr;
+  float* sample_temps = nullptr;
+
   Inkling2DeviceWorkspace(const Inkling2Geometry& g, int max_r, int max_logit_r = 0)
       : geom(g), max_tokens(max_r) {
     const auto plan = PlanInkling2WorkspaceBytes(g, max_r, max_logit_r);
@@ -294,6 +306,25 @@ struct Inkling2DeviceWorkspace {
 
     exl3_xh = reinterpret_cast<__half*>(alloc(CheckedMul3(size_t(exl3_r), max_io, sizeof(__half))));
     exl3_partial = reinterpret_cast<float*>(alloc(CheckedMul3(size_t(exl3_r), max_io, sizeof(float))));
+
+    const size_t aux_bytes =
+        Align256(size_t(kSampleMaxRows * kSampleChunks) * sizeof(int)) +
+        Align256(size_t(kSampleMaxRows * kSampleChunks) * sizeof(float)) +
+        Align256(size_t(kSampleMaxRows * kSampleChunks) * sizeof(double)) +
+        Align256(size_t(kSampleMaxRows) * sizeof(int)) +
+        Align256(size_t(kSampleMaxRows) * sizeof(uint64_t)) +
+        Align256(size_t(kSampleMaxRows) * sizeof(uint64_t)) +
+        Align256(size_t(kSampleMaxRows) * sizeof(float));
+    aux_arena = DeviceArena(aux_bytes);
+    HIP_OK(hipMemset(aux_arena.base, 0, aux_arena.capacity));
+    auto aux_alloc = [&](size_t bytes) { return aux_arena.AllocBytes(bytes); };
+    sample_chunk_ids = reinterpret_cast<int*>(aux_alloc(size_t(kSampleMaxRows * kSampleChunks) * sizeof(int)));
+    sample_chunk_vals = reinterpret_cast<float*>(aux_alloc(size_t(kSampleMaxRows * kSampleChunks) * sizeof(float)));
+    sample_chunk_rates = reinterpret_cast<double*>(aux_alloc(size_t(kSampleMaxRows * kSampleChunks) * sizeof(double)));
+    sample_out_ids = reinterpret_cast<int*>(aux_alloc(size_t(kSampleMaxRows) * sizeof(int)));
+    sample_seeds = reinterpret_cast<uint64_t*>(aux_alloc(size_t(kSampleMaxRows) * sizeof(uint64_t)));
+    sample_positions = reinterpret_cast<uint64_t*>(aux_alloc(size_t(kSampleMaxRows) * sizeof(uint64_t)));
+    sample_temps = reinterpret_cast<float*>(aux_alloc(size_t(kSampleMaxRows) * sizeof(float)));
   }
 
   Inkling2DeviceWorkspace(const Inkling2DeviceWorkspace&) = delete;

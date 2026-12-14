@@ -98,11 +98,7 @@ constexpr bool TileAStoresBankFree(int p) {
 // order, so the outputs are bitwise equal. MUT kTileMutPlane32 (bench only) is the old skew with the switch on.
 // OFF (Flash-Next; enabled on Qwen4): the LDS bank bench of Nov 24 (layer 24, 16,512 rows) gave a MoE save of -0.56%,
 // below the kill line of 1.25%, so Flash-Next keeps the 32-word skew (the trunk device code).
-#ifdef QWEN4_MODEL_TARGET
 constexpr bool kTileAPlaneSkew16 = true;
-#else
-constexpr bool kTileAPlaneSkew16 = false;
-#endif
 constexpr int kTileMutPlane32 = 35;
 template <int MUT> constexpr int TileAPlane() {
   return 16 * kTileRm * 4 + (kTileAPlaneSkew16 && MUT != kTileMutPlane32 ? 16 : 32);
@@ -1001,15 +997,10 @@ struct PcNoXProd {
 // 16-unit MALL-resident ring buffer for xg/xu on Qwen4 (16 * 2 * 192 * 2048 * 2 B = 24 MiB <= 32 MiB MALL).
 // Eliminates ~128 GB of dead dirty xg/xu DRAM writebacks across 40 layers at 43K while staying 100% bit-exact.
 // Low 16 bits of fx_ready[u] count completed X items (<= 24); high 16 bits count completed G pairs (<= per = 4).
-#ifdef QWEN4_MODEL_TARGET
 constexpr int kPcRingUnits = 16;
 constexpr int kPcRingLead = 48;  // up to 2 full 192-row units ahead; clamped per-unit by ring_xcap at u + 3 (< 16)
 static_assert((size_t)kPrefillMoeTileRows * kSlots * kHidden >= (size_t)kPcRingUnits * 2 * kTileRows * kHidden,
               "xg buffer must fit the 16-unit ring for every tile-path launch");
-#else
-constexpr int kPcRingUnits = 0;
-constexpr int kPcRingLead = kTileFxLead;
-#endif
 
 template <bool RING>
 __device__ __forceinline__ void PcFxPairTransform(const PrefillMoe& a, int x, int t) {
@@ -1516,7 +1507,6 @@ __device__ __forceinline__ void PcFatPairEpilogue(const PrefillMoe& a, int e, in
                                                   const GemmF8 (&acc)[kFatSlots][kTileCols], float* stage, int t) {
   const int lane = t & 31, w = __builtin_amdgcn_readfirstlane(t >> 5);
   const int side = (w >> 1) & 1, cg = w & 1, g = FatGroup<2>(w), c = b0 * 16 + lane * 4;
-#ifdef QWEN4_MODEL_TARGET
   // Vectorized 64-bit scale loads (uint2 = 4 halves) and LDS-transposed coalesced uint4 xd stores.
   constexpr int kXdLdsStride = 144;  // 72 dwords = +8 banks/row -> 0 bank conflicts on uint4 transpose
   static_assert((kTilePairWords + kPcRowWords) * 4 >= 32 * kPairPad * 4 + 32 * kXdLdsStride * 2);
@@ -1527,12 +1517,6 @@ __device__ __forceinline__ void PcFatPairEpilogue(const PrefillMoe& a, int e, in
   const __half* gs = reinterpret_cast<const __half*>(&gsw);
   const __half* us = reinterpret_cast<const __half*>(&usw);
   const __half* ds = reinterpret_cast<const __half*>(&dsw);
-#else
-  __half gs[4], us[4], ds[4];
-  LinScaleLane(PrefillUniform(a.gu[e * 2].svh), c, gs);
-  LinScaleLane(PrefillUniform(a.gu[e * 2 + 1].svh), c, us);
-  LinScaleLane(PrefillUniform(a.down[e].suh), c, ds);
-#endif
   __half* xd = PrefillUniform(a.down[e].xh);
   bool done = false;
   TileFor<0, kTileRm / 2>([&](auto qc) {
@@ -1580,23 +1564,16 @@ __device__ __forceinline__ void PcFatPairEpilogue(const PrefillMoe& a, int e, in
         for (int i = 0; i < 4; ++i) PcFakeUse(v[i]);
         continue;
       }
-#ifdef QWEN4_MODEL_TARGET
       const __half2 h01 = __floats2half2_rn(v[0] * kHadNorm, v[1] * kHadNorm);
       const __half2 h23 = __floats2half2_rn(v[2] * kHadNorm, v[3] * kHadNorm);
       *reinterpret_cast<uint2*>(xd_lds + lr * kXdLdsStride + lane * 4) =
           make_uint2(*reinterpret_cast<const uint32_t*>(&h01), *reinterpret_cast<const uint32_t*>(&h23));
-#else
-      __half* dst = xd + PackedIndex(row, c, M);
-#pragma unroll
-      for (int i = 0; i < 4; ++i) dst[i] = __float2half(v[i] * kHadNorm);
-#endif
     }
-#ifdef QWEN4_MODEL_TARGET
     if constexpr (MUT != kPcMutNoOut) {
       __syncthreads();
 #if defined(__clang_major__) && __clang_major__ >= 24
       // Fresh PcTid() after PcFatConsume so clang 24 does not keep the epilogue's t live across the K-loop
-      // (eliminates 772 B/lane, 848 VGPR spills in PrefillMoePcFatPairKernel<5..8> on Qwen4).
+      // (eliminates 772 B/lane, 848 VGPR spills in PrefillMoePcFatPairKernel<5..8>).
       const int te = PcTid();
 #else
       const int te = t;
@@ -1611,7 +1588,6 @@ __device__ __forceinline__ void PcFatPairEpilogue(const PrefillMoe& a, int e, in
         }
       }
     }
-#endif
   });
 }
 
@@ -1768,22 +1744,16 @@ __device__ __forceinline__ void PcPairLoop(const PrefillMoe& a, int lead, uint32
       }
       TileDispatchK<KMAX>(jp.K, [&](auto kc) {
         constexpr int K = decltype(kc)::value;
-#ifdef QWEN4_MODEL_TARGET
         if constexpr (K == 4 && FAT) {
           if (jp.M - m0_prod <= 96) PcProduce<K, 2, D, MUT, PRIO, 3>(jp, m0_prod, it.b0, lds, w - P0, xp);
           else PcProduce<K, 2, D, MUT, PRIO, kPcChunks>(jp, m0_prod, it.b0, lds, w - P0, xp);
         } else
-#endif
         PcProduce<K, 2, D, MUT, PRIO>(jp, m0_prod, it.b0, lds, w - P0, xp);
       });
-#ifdef QWEN4_MODEL_TARGET
 #if defined(__clang_major__) && __clang_major__ >= 24
       PcEpilogueIdle<FAT && MUT != kPcMutNoOut>((PrefillUniform(claim) >> 24) * 32, 0);
 #else
       PcEpilogueIdle<FAT && MUT != kPcMutNoOut>(j.M, it.m0);
-#endif
-#else
-      PcEpilogueIdle<false>(j.M, it.m0);
 #endif
     } else if constexpr (FAT) {
       switch (FatLive((min(T, j.M - it.m0) + 15) / 16, FatGroup<2>(w))) {
@@ -1928,12 +1898,10 @@ __device__ __forceinline__ void PcFatDownLoop(const Exl3GemmJob* jobs, const Exl
     if constexpr (PROD) {
       TileDispatchK<KMAX>(j.K, [&](auto kc) {
         constexpr int K = decltype(kc)::value;
-#ifdef QWEN4_MODEL_TARGET
         if constexpr (K == 4) {
           if (j.M - it.m0 <= 96) PcProduce<K, 1, D, MUT, PRIO, 3>(j, it.m0, it.b0, lds, w - 4, nox);
           else PcProduce<K, 1, D, MUT, PRIO, kPcChunks>(j, it.m0, it.b0, lds, w - 4, nox);
         } else
-#endif
         PcProduce<K, 1, D, MUT, PRIO>(j, it.m0, it.b0, lds, w - 4, nox);
       });
     } else {

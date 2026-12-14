@@ -228,6 +228,208 @@ __global__ void __launch_bounds__(128) InklingAttnPrefillWmmaKernel(
   }
 }
 
+// Multi-slot batched verification WMMA attention (BQ=16 x BK=32, 1 WG per (q_head, slot), kv_rows <= 16).
+// Reads each slot's KV cache ONCE across all kv_rows (8x fewer KV reads and 8x fewer WGs than per-row GatedVerifySlots).
+__global__ void __launch_bounds__(128) InklingAttnVerifySlotsWmmaKernel(
+    const float* __restrict__ q, SlotBatchPtrs8 kv_ks, SlotBatchPtrs8 kv_vs,
+    SlotBatchPtrs8 stage_ks, SlotBatchPtrs8 stage_vs,
+    const float* __restrict__ bias_table, const float* __restrict__ sinks,
+    const float* __restrict__ gate_lin,
+    SlotBatchMeta8 meta, int n_slots, int kv_rows,
+    int q_heads, int kv_heads, int rel_ext, int sliding_window,
+    bool is_full, bool bf16_act, float* __restrict__ attn_gated_out) {
+  constexpr int HD = 128;
+  constexpr int BQ = 16;
+  constexpr int BK = 32;
+  const int h = blockIdx.x;
+  const int b = blockIdx.y;
+  if (h >= q_heads || b >= n_slots) return;
+
+  const int tid = threadIdx.x;
+  const int w = tid >> 5, lane = tid & 31, row16 = lane & 15;
+  const int gqa = q_heads / kv_heads;
+  const int kvh = h / gqa;
+  const int kv_dim = kv_heads * HD;
+  const int q_row0 = b * kv_rows;
+  const int n_q = kv_rows;
+  const int pos0 = meta.pos[b];
+  const int kv_cap = meta.kv_cap[b];
+  const float* kv_k = kv_ks.ptr[b];
+  const float* kv_v = kv_vs.ptr[b];
+  const float* k_chunk = is_full ? nullptr : stage_ks.ptr[b];
+  const float* v_chunk = is_full ? nullptr : stage_vs.ptr[b];
+  const float inv_sqrt_hd = rsqrtf(float(HD));
+
+  __shared__ __align__(16) _Float16 s_q[BQ][HD];
+  __shared__ __align__(16) _Float16 s_k[BK][HD];
+  __shared__ __align__(16) _Float16 s_v[HD][BK + 8];
+  __shared__ float s_s[2][BQ][BK];
+  __shared__ __align__(16) _Float16 s_p[BQ][BK];
+  __shared__ float s_m[BQ], s_l[BQ], s_alpha[BQ];
+
+  typedef _Float16 H4 __attribute__((ext_vector_type(4)));
+  typedef uint32_t U4 __attribute__((ext_vector_type(4)));
+
+  {
+    const int r_step = tid >> 5;
+    const int chunk = lane >> 1;
+    const int sub = lane & 1;
+    for (int r = r_step; r < BQ; r += 4) {
+      H4 h4 = {};
+      if (r < n_q) {
+        const float* qp = q + (size_t(q_row0 + r) * q_heads + h) * HD + lane * 4;
+        const float4 qv = *reinterpret_cast<const float4*>(qp);
+        h4 = {(_Float16)(qv.x * inv_sqrt_hd), (_Float16)(qv.y * inv_sqrt_hd),
+              (_Float16)(qv.z * inv_sqrt_hd), (_Float16)(qv.w * inv_sqrt_hd)};
+      }
+      const int sc_c = chunk ^ (r & 7);
+      *reinterpret_cast<H4*>(&s_q[r][sc_c * 8 + sub * 4]) = h4;
+    }
+  }
+  if (tid < BQ) {
+    s_m[tid] = -INFINITY;
+    s_l[tid] = 0.0f;
+  }
+  __syncthreads();
+
+  const int pos_min = pos0;
+  const int pos_max = pos0 + n_q - 1;
+  const int k_min = is_full ? 0 : max(0, pos_min - sliding_window + 1);
+  const int k_max = pos_max;
+
+  const int k_half = w & 1;
+  const int d_half = w >> 1;
+  const int r16_sw = row16 & 7;
+
+  crucible::GemmF8 o_acc[2] = {};
+
+  for (int k0 = k_min; k0 <= k_max; k0 += BK) {
+    {
+      const int chunk = lane >> 1;
+      const int sub = lane & 1;
+      for (int kk = w; kk < BK; kk += 4) {
+        const int pk = k0 + kk;
+        H4 kh4 = {}, vh4 = {};
+        if (pk <= k_max) {
+          const bool from_chunk = (k_chunk != nullptr) && (pk >= pos0);
+          const size_t k_idx = from_chunk ? size_t(pk - pos0) : size_t(is_full ? pk : (pk % kv_cap));
+          const size_t base_off = k_idx * kv_dim + size_t(kvh) * HD + lane * 4;
+          const float4 kv = *reinterpret_cast<const float4*>((from_chunk ? k_chunk : kv_k) + base_off);
+          const float4 vv = *reinterpret_cast<const float4*>((from_chunk ? v_chunk : kv_v) + base_off);
+          kh4 = {(_Float16)kv.x, (_Float16)kv.y, (_Float16)kv.z, (_Float16)kv.w};
+          vh4 = {(_Float16)vv.x, (_Float16)vv.y, (_Float16)vv.z, (_Float16)vv.w};
+        }
+        const int sc_c = chunk ^ (kk & 7);
+        *reinterpret_cast<H4*>(&s_k[kk][sc_c * 8 + sub * 4]) = kh4;
+        s_v[lane * 4 + 0][kk] = vh4[0];
+        s_v[lane * 4 + 1][kk] = vh4[1];
+        s_v[lane * 4 + 2][kk] = vh4[2];
+        s_v[lane * 4 + 3][kk] = vh4[3];
+      }
+    }
+    __syncthreads();
+
+    crucible::GemmF8 sc_acc = {};
+    const int k_row = k_half * 16 + row16;
+    const int kr_sw = k_row & 7;
+#pragma unroll 1
+    for (int st = 0; st < 4; ++st) {
+      const int c0 = d_half * 8 + st * 2;
+      const int c1 = c0 + 1;
+      crucible::GemmH16 af, bf;
+      U4* ap = reinterpret_cast<U4*>(&af);
+      U4* bp = reinterpret_cast<U4*>(&bf);
+      ap[0] = *reinterpret_cast<const U4*>(&s_q[row16][(c0 ^ r16_sw) * 8]);
+      ap[1] = *reinterpret_cast<const U4*>(&s_q[row16][(c1 ^ r16_sw) * 8]);
+      bp[0] = *reinterpret_cast<const U4*>(&s_k[k_row][(c0 ^ kr_sw) * 8]);
+      bp[1] = *reinterpret_cast<const U4*>(&s_k[k_row][(c1 ^ kr_sw) * 8]);
+      sc_acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(af, bf, sc_acc);
+    }
+#pragma unroll
+    for (int z = 0; z < 8; ++z) {
+      s_s[d_half][crucible::prefill::FragmentRow(z)][k_row] = sc_acc[z];
+    }
+    __syncthreads();
+
+    for (int r = w * 4; r < w * 4 + 4; ++r) {
+      const int qt = q_row0 + r;
+      const int pos_q = pos0 + r;
+      const int pk = k0 + lane;
+      const bool valid = (r < n_q) && (pk <= pos_q) && (is_full || pk >= pos_q - sliding_window + 1);
+      float sc = valid ? (s_s[0][r][lane] + s_s[1][r][lane]) : -INFINITY;
+      if (valid) {
+        const int dist = pos_q - pk;
+        if (dist >= 0 && dist < rel_ext) {
+          sc += bias_table[(size_t(qt) * q_heads + h) * rel_ext + dist];
+        }
+      }
+      const float rmax = WaveMax32(sc);
+      const float m_old = s_m[r];
+      const float m_new = fmaxf(m_old, rmax);
+      const float l_old = s_l[r];
+      const float alpha = (l_old > 0.0f && m_new > -INFINITY) ? expf(m_old - m_new) : 0.0f;
+      const float pval = (valid && m_new > -INFINITY) ? expf(sc - m_new) : 0.0f;
+      const float psum = crucible::WaveSum(pval);
+      s_p[r][lane] = (_Float16)pval;
+      if (lane == 0) {
+        s_m[r] = m_new;
+        s_l[r] = l_old * alpha + psum;
+        s_alpha[r] = alpha;
+      }
+    }
+    __syncthreads();
+
+#pragma unroll
+    for (int z = 0; z < 8; ++z) {
+      const float a = s_alpha[crucible::prefill::FragmentRow(z)];
+      o_acc[0][z] *= a;
+      o_acc[1][z] *= a;
+    }
+#pragma unroll
+    for (int kh = 0; kh < 2; ++kh) {
+      crucible::GemmH16 af;
+      U4* ap = reinterpret_cast<U4*>(&af);
+      ap[0] = *reinterpret_cast<const U4*>(&s_p[row16][kh * 16 + 0]);
+      ap[1] = *reinterpret_cast<const U4*>(&s_p[row16][kh * 16 + 8]);
+#pragma unroll
+      for (int u = 0; u < 2; ++u) {
+        const int d_col = (w * 2 + u) * 16 + row16;
+        crucible::GemmH16 bf;
+        U4* bp = reinterpret_cast<U4*>(&bf);
+        bp[0] = *reinterpret_cast<const U4*>(&s_v[d_col][kh * 16 + 0]);
+        bp[1] = *reinterpret_cast<const U4*>(&s_v[d_col][kh * 16 + 8]);
+        o_acc[u] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(af, bf, o_acc[u]);
+      }
+    }
+    __syncthreads();
+  }
+
+  if (tid < n_q) {
+    const float sink = sinks[size_t(q_row0 + tid) * q_heads + h];
+    const float m_old = s_m[tid];
+    const float l_old = s_l[tid];
+    const float m_fin = fmaxf(m_old, sink);
+    const float ws_o = (l_old > 0.0f) ? expf(m_old - m_fin) : 0.0f;
+    const float l_fin = l_old * ws_o + expf(sink - m_fin);
+    s_alpha[tid] = ws_o / l_fin;
+  }
+  __syncthreads();
+
+#pragma unroll
+  for (int u = 0; u < 2; ++u) {
+    const int d_col = (w * 2 + u) * 16 + row16;
+#pragma unroll
+    for (int z = 0; z < 8; ++z) {
+      const int r = crucible::prefill::FragmentRow(z);
+      if (r < n_q) {
+        const size_t oidx = (size_t(q_row0 + r) * q_heads + h) * HD + d_col;
+        const float gated = (o_acc[u][z] * s_alpha[r]) * DevSigmoid(gate_lin[oidx]);
+        attn_gated_out[oidx] = DevMaybeBf16(gated, bf16_act);
+      }
+    }
+  }
+}
+
 // ---------------------------------------------------------------------------
 // 2. 32-Row Inline & 128-Row Pre-Transformed Fused-WHT128 EXL3 Wave32 WMMA (K = 2..8, !NumericsExact)
 // ---------------------------------------------------------------------------
@@ -254,6 +456,15 @@ __device__ __forceinline__ void Exl3Wmma32Body(
   const int o1 = (o0 + 1 < T) ? (o0 + 1) : (o0 + 1 - T);
   const int o2 = (o0 + 2 < T) ? (o0 + 2) : (o0 + 2 - T);
   const uint32_t* tile_base = tiles + size_t(b_tile) * size_t(A) * size_t(T);
+  const __amdgpu_buffer_rsrc_t rs = crucible::StreamRsrc(tile_base, uint32_t(A) * uint32_t(T) * 4u);
+  const int bo0 = o0 * 4, bo1 = o1 * 4, bo2 = o2 * 4;
+  auto load_tile = [&](int a_idx, uint32_t& lw0, uint32_t& lw1, uint32_t& lw2) {
+    const int so = a_idx * (T * 4);
+    lw0 = __builtin_amdgcn_raw_buffer_load_b32(rs, bo0, so, 4);
+    lw1 = __builtin_amdgcn_raw_buffer_load_b32(rs, bo1, so, 4);
+    if constexpr (K >= 5) lw2 = __builtin_amdgcn_raw_buffer_load_b32(rs, bo2, so, 4);
+    else lw2 = 0u;
+  };
 
   typedef _Float16 H4 __attribute__((ext_vector_type(4)));
   typedef uint32_t U4 __attribute__((ext_vector_type(4)));
@@ -278,19 +489,12 @@ __device__ __forceinline__ void Exl3Wmma32Body(
     __syncthreads();
 
     const int a_base = c0 >> 4;
-    const uint32_t* tp0 = tile_base + size_t(a_base) * size_t(T);
-    uint32_t w0 = tp0[o0];
-    uint32_t w1 = tp0[o1];
-    uint32_t w2 = (K >= 5) ? tp0[o2] : 0u;
+    uint32_t w0, w1, w2;
+    load_tile(a_base, w0, w1, w2);
 #pragma unroll
     for (int sub_a = 0; sub_a < 8; ++sub_a) {
       uint32_t nw0 = 0u, nw1 = 0u, nw2 = 0u;
-      if (sub_a + 1 < 8) {
-        const uint32_t* ntp = tile_base + size_t(a_base + sub_a + 1) * size_t(T);
-        nw0 = ntp[o0];
-        nw1 = ntp[o1];
-        nw2 = (K >= 5) ? ntp[o2] : 0u;
-      }
+      if (sub_a + 1 < 8) load_tile(a_base + sub_a + 1, nw0, nw1, nw2);
       __half2 p[4];
       crucible::DecodeLane<K, crucible::kMulTrue16>(w0, w1, w2, win.shift, p);
       const crucible::GemmH16 bw = crucible::GemmBFragment<false>(p, nullptr, lane);
@@ -404,6 +608,24 @@ __device__ __forceinline__ void Exl3WmmaBody(
   const int o1 = (o0 + 1 < T) ? (o0 + 1) : (o0 + 1 - T);
   const int o2 = (o0 + 2 < T) ? (o0 + 2) : (o0 + 2 - T);
   const uint32_t* tile_base = tiles + size_t(b_tile) * size_t(A) * size_t(T);
+  const __amdgpu_buffer_rsrc_t rs = crucible::StreamRsrc(tile_base, uint32_t(A) * uint32_t(T) * 4u);
+  const int bo0 = o0 * 4, bo1 = o1 * 4, bo2 = o2 * 4;
+  constexpr int kCache = (RM == 8) ? 0 : 4;
+  auto load_tile = [&](int a_idx, uint32_t& lw0, uint32_t& lw1, uint32_t& lw2) {
+    if constexpr (kCache == 0) {
+      const uint32_t* tp = tile_base + size_t(a_idx) * size_t(T);
+      lw0 = tp[o0];
+      lw1 = tp[o1];
+      if constexpr (K >= 5) lw2 = tp[o2];
+      else lw2 = 0u;
+    } else {
+      const int so = a_idx * (T * 4);
+      lw0 = __builtin_amdgcn_raw_buffer_load_b32(rs, bo0, so, kCache);
+      lw1 = __builtin_amdgcn_raw_buffer_load_b32(rs, bo1, so, kCache);
+      if constexpr (K >= 5) lw2 = __builtin_amdgcn_raw_buffer_load_b32(rs, bo2, so, kCache);
+      else lw2 = 0u;
+    }
+  };
 
   typedef uint32_t U4 __attribute__((ext_vector_type(4)));
   const int r_in = tid >> 4;  // 0..15 (16 rows loaded in parallel, 16 threads x 8 FP16s = 128 cols)
@@ -421,19 +643,12 @@ __device__ __forceinline__ void Exl3WmmaBody(
     __syncthreads();
 
     const int a_base = c0 >> 4;
-    const uint32_t* tp0 = tile_base + size_t(a_base) * size_t(T);
-    uint32_t w0 = tp0[o0];
-    uint32_t w1 = tp0[o1];
-    uint32_t w2 = (K >= 5) ? tp0[o2] : 0u;
+    uint32_t w0, w1, w2;
+    load_tile(a_base, w0, w1, w2);
 #pragma unroll 1
     for (int sub_a = 0; sub_a < 8; ++sub_a) {
       uint32_t nw0 = 0u, nw1 = 0u, nw2 = 0u;
-      if (sub_a + 1 < 8) {
-        const uint32_t* ntp = tile_base + size_t(a_base + sub_a + 1) * size_t(T);
-        nw0 = ntp[o0];
-        nw1 = ntp[o1];
-        nw2 = (K >= 5) ? ntp[o2] : 0u;
-      }
+      if (sub_a + 1 < 8) load_tile(a_base + sub_a + 1, nw0, nw1, nw2);
       __half2 p[4];
       crucible::DecodeLane<K, crucible::kMulTrue16>(w0, w1, w2, win.shift, p);
       const crucible::GemmH16 bw = crucible::GemmBFragment<false>(p, nullptr, lane);
@@ -515,6 +730,25 @@ __global__ void __launch_bounds__(256) InklingExl3WhtInProjKernel(
   const H4 h4 = {(_Float16)(v[0] * crucible::kHadNorm), (_Float16)(v[1] * crucible::kHadNorm),
                  (_Float16)(v[2] * crucible::kHadNorm), (_Float16)(v[3] * crucible::kHadNorm)};
   *reinterpret_cast<H4*>(xh_base + (size_t(j) * rows_total + size_t(r)) * batch.in + c0 + lane * 4) = h4;
+}
+
+__global__ void __launch_bounds__(256) InklingExl3Wmma64ProjKernel(
+    const Exl3ProjectionBatch batch, int rows_total, const __half* __restrict__ xh_base) {
+  __shared__ __align__(16) Exl3WmmaSmem<4> smem;
+  int index = 0;
+#pragma unroll
+  for (int i = 1; i < 5; ++i) {
+    if (i < batch.count && int(blockIdx.x) >= batch.jobs[i].first) index = i;
+  }
+  const auto& p = batch.jobs[index];
+  const int blk = int(blockIdx.x) - p.first;
+  const int r0 = int(blockIdx.y) * 64;
+  const int rows = min(64, rows_total - r0);
+  if (rows <= 0) return;
+  DispatchExl3Wmma<4>(p.k, p.tiles, p.svh,
+                      xh_base + (size_t(index) * rows_total + size_t(r0)) * batch.in,
+                      p.output + size_t(r0) * p.width,
+                      batch.in, p.width, rows, blk, smem);
 }
 
 __global__ void __launch_bounds__(256) InklingExl3Wmma128ProjKernel(
@@ -622,6 +856,19 @@ inline int GroupExpertInputsWmma(Inkling2DeviceWorkspace& ws, int slots, int max
 inline void LaunchExl3Wmma32Projections(const Exl3ProjectionBatch& batch, int rows, hipStream_t stream) {
   const dim3 grid(batch.blocks, (rows + 31) / 32);
   InklingExl3Wmma32ProjKernel<<<grid, 256, 0, stream>>>(batch, rows);
+  HIP_OK(hipGetLastError());
+}
+
+inline void LaunchExl3Wmma64Projections(const Exl3ProjectionBatch& batch, int rows, __half* xh_scratch,
+                                        hipStream_t stream) {
+  if (!xh_scratch || rows <= 0 || batch.count <= 0 || batch.blocks <= 0 || batch.in <= 0 || (batch.in % 128) != 0) {
+    throw std::invalid_argument("inkling2: invalid LaunchExl3Wmma64Projections arguments");
+  }
+  const dim3 in_grid(batch.in / 128, (rows + 7) / 8, batch.count);
+  InklingExl3WhtInProjKernel<<<in_grid, 256, 0, stream>>>(batch, rows, xh_scratch);
+  HIP_OK(hipGetLastError());
+  const dim3 grid(batch.blocks, (rows + 63) / 64);
+  InklingExl3Wmma64ProjKernel<<<grid, 256, 0, stream>>>(batch, rows, xh_scratch);
   HIP_OK(hipGetLastError());
 }
 

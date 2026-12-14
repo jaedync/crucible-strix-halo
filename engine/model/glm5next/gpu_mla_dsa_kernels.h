@@ -3110,6 +3110,8 @@ __device__ __forceinline__ void Glm5NextMlaFlash64HeadWmmaBody(
   constexpr int R = 512;
   constexpr int kStride = R + 8;    // 520: 16B aligned & zero LDS bank conflicts for Q@K^T
   constexpr int BC = 32;
+  // Four heads share a softmax wave. Offset their score rows by eight banks instead of zero.
+  constexpr int kScoreStride = EXPANDED ? BC + 8 : BC;
   constexpr int kVTStride = BC + 8;  // 40: 16B aligned & bank-conflict-free uint4 loads for P@V!
   constexpr float kLog2E = 1.4426950408889634f;
 
@@ -3125,16 +3127,16 @@ __device__ __forceinline__ void Glm5NextMlaFlash64HeadWmmaBody(
   const int col16 = lane & 15;
   const float scale = rsqrtf(static_cast<float>(qk_dim));
 
-  // Union aliases transposed s_v_T[512, 40] (40.96 KiB) over s_kv[32, 520] + dead s_S_part[2*64*32] (49.66 KiB) -> 0 extra LDS!
+  // The transpose reuses the key and score storage after softmax.
   union SharedMla64Buf {
     struct {
-      alignas(16) uint16_t kv[BC * kStride];   // 33.28 KiB
-      alignas(16) float s_part[2 * NH * BC];   // 16.38 KiB (total 49.66 KiB)
+      alignas(16) uint16_t kv[BC * kStride];
+      alignas(16) float s_part[2 * NH][kScoreStride];
     } qk;
-    alignas(16) uint16_t v_t[R * kVTStride];   // 40.96 KiB <= 49.66 KiB
+    alignas(16) uint16_t v_t[R * kVTStride];
   };
   alignas(16) __shared__ SharedMla64Buf s_shared;
-  alignas(16) __shared__ uint16_t s_P[NH * BC];  //  4.10 KiB
+  alignas(16) __shared__ uint16_t s_P[NH][kScoreStride];
   __shared__ float s_fp8_lut[256];               //  1.02 KiB (bit-exact E4M3FN LUT, replaces branchy ldexpf!)
   __shared__ float s_m[NH];
   __shared__ float s_l[NH];
@@ -3162,7 +3164,10 @@ __device__ __forceinline__ void Glm5NextMlaFlash64HeadWmmaBody(
   const int r_blk = warp & 3;
   const int q_head = hg * 16 + col16;
   const uint16_t* q_row = q_tok + static_cast<size_t>(q_head) * static_cast<size_t>(R);
-  const int tr_rb = (tid >> 7) * 8;
+  // The four-column step hits just two bank groups on transposed stores. Rotate the four
+  // eight-key strips within each column without changing the source or destination pair.
+  const int strip = EXPANDED ? ((tid >> 1) & 3) : 0;
+  const int tr_rb = ((tid >> 7) ^ strip) * 8;
   const int tr_cb = (tid & 127) * 4;
 
   F32x8 acc_o[8] = {};
@@ -3298,8 +3303,8 @@ __device__ __forceinline__ void Glm5NextMlaFlash64HeadWmmaBody(
 #pragma unroll
         for (int z = 0; z < 8; ++z) {
           const int h_idx = hg * 16 + row0 + 2 * z;
-          s_shared.qk.s_part[(wk4 * NH + h_idx) * BC + col16] = s_acc0[z];
-          s_shared.qk.s_part[(wk4 * NH + h_idx) * BC + 16 + col16] = s_acc1[z];
+          s_shared.qk.s_part[wk4 * NH + h_idx][col16] = s_acc0[z];
+          s_shared.qk.s_part[wk4 * NH + h_idx][16 + col16] = s_acc1[z];
         }
       }
       __syncthreads();
@@ -3308,8 +3313,8 @@ __device__ __forceinline__ void Glm5NextMlaFlash64HeadWmmaBody(
 #pragma unroll
         for (int z = 0; z < 8; ++z) {
           const int h_idx = hg * 16 + row0 + 2 * z;
-          s_shared.qk.s_part[(slot * NH + h_idx) * BC + col16] += s_acc0[z];
-          s_shared.qk.s_part[(slot * NH + h_idx) * BC + 16 + col16] += s_acc1[z];
+          s_shared.qk.s_part[slot * NH + h_idx][col16] += s_acc0[z];
+          s_shared.qk.s_part[slot * NH + h_idx][16 + col16] += s_acc1[z];
         }
       }
       __syncthreads();
@@ -3332,7 +3337,7 @@ __device__ __forceinline__ void Glm5NextMlaFlash64HeadWmmaBody(
 #pragma unroll
       for (int z = 0; z < 8; ++z) {
         const int h_idx = hg * 16 + row0 + 2 * z;
-        s_shared.qk.s_part[(wk * NH + h_idx) * BC + c_off] = s_acc[z];
+        s_shared.qk.s_part[wk * NH + h_idx][c_off] = s_acc[z];
       }
       __syncthreads();
     }
@@ -3345,13 +3350,13 @@ __device__ __forceinline__ void Glm5NextMlaFlash64HeadWmmaBody(
       const int c2 = c0 + 16;
       const int c3 = c0 + 24;
       const float v0 =
-          (c0 < nk) ? ((s_shared.qk.s_part[h * BC + c0] + s_shared.qk.s_part[(NH + h) * BC + c0]) * scale) : -1e30f;
+          (c0 < nk) ? ((s_shared.qk.s_part[h][c0] + s_shared.qk.s_part[NH + h][c0]) * scale) : -1e30f;
       const float v1 =
-          (c1 < nk) ? ((s_shared.qk.s_part[h * BC + c1] + s_shared.qk.s_part[(NH + h) * BC + c1]) * scale) : -1e30f;
+          (c1 < nk) ? ((s_shared.qk.s_part[h][c1] + s_shared.qk.s_part[NH + h][c1]) * scale) : -1e30f;
       const float v2 =
-          (c2 < nk) ? ((s_shared.qk.s_part[h * BC + c2] + s_shared.qk.s_part[(NH + h) * BC + c2]) * scale) : -1e30f;
+          (c2 < nk) ? ((s_shared.qk.s_part[h][c2] + s_shared.qk.s_part[NH + h][c2]) * scale) : -1e30f;
       const float v3 =
-          (c3 < nk) ? ((s_shared.qk.s_part[h * BC + c3] + s_shared.qk.s_part[(NH + h) * BC + c3]) * scale) : -1e30f;
+          (c3 < nk) ? ((s_shared.qk.s_part[h][c3] + s_shared.qk.s_part[NH + h][c3]) * scale) : -1e30f;
       float mx = fmaxf(fmaxf(v0, v1), fmaxf(v2, v3));
       mx = fmaxf(mx, __shfl_xor(mx, 4, 8));
       mx = fmaxf(mx, __shfl_xor(mx, 2, 8));
@@ -3364,10 +3369,10 @@ __device__ __forceinline__ void Glm5NextMlaFlash64HeadWmmaBody(
       const float p1 = (c1 < nk) ? exp2f((v1 - m_new) * kLog2E) : 0.0f;
       const float p2 = (c2 < nk) ? exp2f((v2 - m_new) * kLog2E) : 0.0f;
       const float p3 = (c3 < nk) ? exp2f((v3 - m_new) * kLog2E) : 0.0f;
-      s_P[h * BC + c0] = DsaF32ToBf16(p0);
-      s_P[h * BC + c1] = DsaF32ToBf16(p1);
-      s_P[h * BC + c2] = DsaF32ToBf16(p2);
-      s_P[h * BC + c3] = DsaF32ToBf16(p3);
+      s_P[h][c0] = DsaF32ToBf16(p0);
+      s_P[h][c1] = DsaF32ToBf16(p1);
+      s_P[h][c2] = DsaF32ToBf16(p2);
+      s_P[h][c3] = DsaF32ToBf16(p3);
       float ps = (p0 + p1) + (p2 + p3);
       ps += __shfl_xor(ps, 4, 8);
       ps += __shfl_xor(ps, 2, 8);
@@ -3411,7 +3416,7 @@ __device__ __forceinline__ void Glm5NextMlaFlash64HeadWmmaBody(
     for (int kb = 0; kb < BC; kb += 16) {
       Bf16x16 a;
       uint4* ap = reinterpret_cast<uint4*>(&a);
-      const uint4* sp4 = reinterpret_cast<const uint4*>(&s_P[q_head * BC + kb]);
+      const uint4* sp4 = reinterpret_cast<const uint4*>(&s_P[q_head][kb]);
       ap[0] = sp4[0];
       ap[1] = sp4[1];
 #pragma unroll

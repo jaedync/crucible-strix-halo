@@ -58,7 +58,10 @@ int main() {
         # Repinned on purpose by v0.44.9 Qwen4 expert-ordered route compaction (MoeExpertOrder in moe_rows.h;
         # 1,155/1,155 zero-spill ROCm 10.2 kernels, 100% CRUCIBLE_EXACT=1 raw token-ID parity across 16 streams,
         # +3.73% C12 and +4.34% C16 on Qwen4 4.08 HQ; Flash-Next MoE kernels unchanged).
-        expected="c94b705a06d9879ad4846f689a7d1ffe9a2db5022b5a5242cf9b7b4fcd22f15d"
+        # Repinned on purpose by Flash-Next expert-ordered route compaction (MoeExpertOrder generalized to
+        # kExperts with 512-int occ in moe_rows.h; 974/974 zero-spill ROCm 10.2 kernels, 11/11 CRUCIBLE_EXACT=1
+        # SHA-256 parity across 16K/C1/C8, packed_moe_map_gpu_test PASS; Qwen4 MoE kernels unchanged).
+        expected="e0fc7cbb8c62221f6eae0412ea1ff6e41aa0e90cf00a3ddf4188af7088ecceb7"
         # A LIVE contract, not the bytes of one commit: this pin must change only with an ISA review. It stays a working-tree
         # check on purpose.
         self.assertEqual(hashlib.sha256((ROOT/"engine/layers/moe_rows.h").read_bytes()).hexdigest(),expected,

@@ -90,7 +90,6 @@ void Check(int pos0, int R, bool null_suh = false) {
     std::fprintf(stderr, "FAIL: pos0=%d R=%d null_suh=%d context=%d xh=%d\n", pos0, R, null_suh, context_same, xh_same);
     std::exit(1);
   }
-#ifdef QWEN4_MODEL_TARGET
   // Check 8-row 8-wave union flash parity against the 4-row reference (dense, sparse, non-multiple-of-8 tails).
   QsaPrefill f8 = f;
   f8.allow_union8 = true;
@@ -111,9 +110,6 @@ void Check(int pos0, int R, bool null_suh = false) {
   }
   std::printf("PASS: union flash pos0=%d R=%d null_suh=%d (union8 ctx_err=%.3g xh_err=%.3g)\n",
               pos0, R, null_suh, c8_err, x8_err);
-#else
-  std::printf("PASS: union flash pos0=%d R=%d\n", pos0, R);
-#endif
 }
 }  // namespace
 

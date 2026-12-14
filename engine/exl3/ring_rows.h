@@ -437,8 +437,7 @@ __global__ void __launch_bounds__(320) LinRingRowsKernel(const LinJob* __restric
   }
 }
 
-#ifdef QWEN4_MODEL_TARGET
-// Single-pass R=17..32 front-order ring kernel for Qwen4 packed verify projections (G.a_out):
+// Single-pass R=17..32 front-order ring kernel for packed verify projections (G.a_out):
 // reads weights once instead of twice across two 16-row chunks, bitwise equal to LinRingRowsKernel<16>.
 template <bool Front = true>
 __global__ void __launch_bounds__(320) LinRingRowsDyn32Kernel(const LinJob* __restrict__ jobs,
@@ -502,6 +501,7 @@ __global__ void __launch_bounds__(320) LinRingRowsDyn32Kernel(const LinJob* __re
   }
 }
 
+#ifdef QWEN4_MODEL_TARGET
 // Wide (K7/K8) R-row ring kernel: Qwen4-only symbol so Flash-Next and narrow K <= 6 ISA stay identical to the v0.42.9 narrow ring.
 template <int R, bool Front = true>
 __global__ void __launch_bounds__(320) LinRingRowsWideKernel(const LinJob* __restrict__ jobs,

@@ -713,8 +713,7 @@ __device__ __forceinline__ void MoeSgMidRows(const LinJob* gu, const LinJob& d, 
   MoeSgMidRowsJobs<N>(gu[u * 2], gu[u * 2 + 1], d, blk, rows);
 }
 
-#ifdef QWEN4_MODEL_TARGET
-// Compact mid row dispatch on Qwen4 so 1..4-row routed experts avoid loading 8 rows of partials.
+// Compact mid row dispatch so 1..4-row routed experts avoid loading 8 rows of partials.
 // Bitwise identical to MoeSgMidRows<R> for all r < rows.
 template <int R>
 __device__ __forceinline__ void MoeSgMidRowsDispatchJobs(const LinJob& jg, const LinJob& ju, const LinJob& d, int blk,
@@ -738,17 +737,6 @@ template <int R>
 __device__ __forceinline__ void MoeSgMidRowsDispatch(const LinJob* gu, const LinJob& d, int u, int blk, int rows) {
   MoeSgMidRowsDispatchJobs<R>(gu[u * 2], gu[u * 2 + 1], d, blk, rows);
 }
-#else
-template <int R>
-__device__ __forceinline__ void MoeSgMidRowsDispatchJobs(const LinJob& jg, const LinJob& ju, const LinJob& d, int blk,
-                                                         int rows) {
-  MoeSgMidRowsJobs<R>(jg, ju, d, blk, rows);
-}
-template <int R>
-__device__ __forceinline__ void MoeSgMidRowsDispatch(const LinJob* gu, const LinJob& d, int u, int blk, int rows) {
-  MoeSgMidRowsJobs<R>(gu[u * 2], gu[u * 2 + 1], d, blk, rows);
-}
-#endif
 
 __device__ __forceinline__ unsigned SgClaim(unsigned* ctl, int lane) {
   unsigned c = 0;

@@ -679,7 +679,7 @@ class TargetRocmTest(InstallTestCase):
         self.assertEqual(r.returncode, 0, self.out(r))
         self.assertEqual(self.w.calls("sudo"), [])
 
-    # The HIP runtime note: the latest ROCm and 7.2.4 give no warning and no request for an older version.
+    # The HIP runtime note: ROCm 10.2+ gives no warning; older versions guide to --private-runtime yes or ROCm 10.2+.
     def note(self, version=None, lib=None, rocm=True):
         self.release(self.elf())
         if version is not None:
@@ -693,36 +693,39 @@ class TargetRocmTest(InstallTestCase):
         self.assertEqual(self.w.calls("sudo"), [])
         return self.out(r)
 
-    def test_rocm_10_1_is_current_and_gives_no_warning(self):
-        text = self.note("10.1.0")
-        self.assertIn("HIP runtime: ROCm 10.1.0 (current)", text)
+    def test_rocm_10_2_is_current_and_gives_no_warning(self):
+        text = self.note("10.2.0")
+        self.assertIn("HIP runtime: ROCm 10.2.0 (current)", text)
         self.assertNotIn("only 7.2", text.lower())
         self.assertNotIn("older version", text.lower())
 
     def test_a_later_major_version_is_current(self):
         self.assertIn("HIP runtime: ROCm 11.0.2 (current)", self.note("11.0.2"))
 
-    def test_rocm_7_2_4_is_tested_and_gives_no_warning(self):
+    def test_rocm_7_2_4_guides_to_private_runtime_or_10_2_plus(self):
         text = self.note("7.2.4")
-        self.assertIn("HIP runtime: ROCm 7.2.4 (tested)", text)
-        # the one WARN line of an empty SHA256SUMS pin (trust root Part A) is not about ROCm
-        self.assertNotIn("warn", "\n".join(ln for ln in text.lower().splitlines() if "sha256sums" not in ln))
+        self.assertIn("HIP runtime: ROCm 7.2.4", text)
+        self.assertIn("Requires ROCm 10.2+", text)
+        self.assertIn("--private-runtime yes", text)
 
     def test_the_library_name_names_the_version_when_there_is_no_version_file(self):
         self.assertIn("HIP runtime: ROCm 10.2 (current)", self.note(lib="libamdhip64.so.7.17.26434"))
 
-    def test_the_10_1_library_name_is_also_recognized(self):
-        self.assertIn("HIP runtime: ROCm 10.1 (current)", self.note(lib="libamdhip64.so.7.16.26385"))
+    def test_older_10_1_library_name_is_identified_as_requiring_10_2_plus(self):
+        text = self.note(lib="libamdhip64.so.7.16.26385")
+        self.assertIn("HIP runtime: ROCm 10.1", text)
+        self.assertIn("Requires ROCm 10.2+", text)
 
-    def test_another_version_is_named_with_the_tested_ones(self):
+    def test_another_version_is_named_with_10_2_plus_guidance(self):
         text = self.note("7.1.0")
         self.assertIn("HIP runtime: ROCm 7.1.0", text)
-        self.assertIn("Tested: 10.2, 10.1 and 7.2.4", text)
+        self.assertIn("Requires ROCm 10.2+", text)
+        self.assertIn("--private-runtime yes", text)
 
     def test_no_runtime_says_what_setup_can_do_and_does_not_stop(self):
         text = self.note(rocm=False)
         self.assertIn("HIP runtime: none found", text)
-        self.assertIn("current ROCm (10.2 tested)", text)
+        self.assertIn("current ROCm (10.2+ tested)", text)
 
     def test_glog_package_names_match_the_soname_of_the_distribution(self):
         text = INSTALL.read_text()

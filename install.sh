@@ -7,7 +7,7 @@
 # What it does, in order:
 #   1. checks this system and the tools it needs (git, curl, python3, sha256sum)
 #   2. downloads SHA256SUMS and checks its pin
-#   3. downloads the release archive (gfx1151, built with ROCm 10.2; it runs on 10.2, 10.1 and 7.2.4) into the same folder
+#   3. downloads the release archive (gfx1151, built with ROCm 10.2; requires ROCm 10.2+) into the same folder
 #   4. checks the archive and each file against manifest.json before installation
 #   5. checks that the libraries of the engine exist on this machine. A missing package is shown as an exact command,
 #      and the installer asks once before it runs sudo
@@ -26,8 +26,8 @@
 #   it makes a replaced release file visible as a commit on main (who replaces SHA256SUMS must change this line too);
 #   it does not protect against a person who can push to main.
 # An empty pin gives a WARN line; a pin that is present and does not match stops the install (exit 4).
-PIN_TAG="v0.44.22"
-PIN_SUMS_SHA256="0e03d3bc732160fde3d999a80c13b3e449e240e5f69a9492d566eaa3e062e852"
+PIN_TAG="v0.44.23"
+PIN_SUMS_SHA256=""
 REPO_URL_DEFAULT="https://github.com/jaedync/crucible-strix-halo.git"
 RELEASE_BASE_DEFAULT="https://github.com/jaedync/crucible-strix-halo/releases/download"
 GPU_ARCH_NAME="gfx1151"
@@ -104,7 +104,7 @@ Usage:
 Options:
   --dir DIR         install folder (default $HOME/crucible)
   --tag vX.Y.Z      install this release (alias: --version); overrides CRUCIBLE_TAG
-  --source-build    verify the archive but skip binary installation; ./crucible setup builds it from source (about 16 minutes with the ROCm 7.2.4 compiler)
+  --source-build    verify the archive but skip binary installation; ./crucible setup builds it from source with the ROCm 10.2+ compiler
   --dry-run         show the plan and run the read-only machine checks; change nothing (exit 6: this machine cannot run Crucible)
   --yes, -y         no questions in ./crucible setup (the sudo question is never answered for you)
   --remove-models   with uninstall: also remove the model pack and the state folder
@@ -1131,10 +1131,10 @@ check_target() {
 }
 
 # hip_runtime_note: one line about the HIP runtime of this machine. It never stops the install and never asks for an older
-# version. The latest ROCm (major 10 or later) is current, 7.2.4 is tested, any other version is named with the tested ones.
+# version. ROCm 10.2 or later is current; any older or unknown version is named with the ROCm 10.2+ requirement and private-runtime hint.
 # The version comes from $ROCM_DIR/.info/version, else from the file name of libamdhip64 (7.17.26434 is 10.2, 7.16.26385 is 10.1, 7.2.53211 is 7.2.4).
 hip_runtime_note() {
-  local ver="" f name major
+  local ver="" f name major minor rest
   if [ -r "$ROCM_DIR/.info/version" ]; then
     ver=$(head -n 1 "$ROCM_DIR/.info/version" 2>/dev/null | tr -d '[:space:]')
   fi
@@ -1152,22 +1152,25 @@ hip_runtime_note() {
   fi
   if [ -z "$ver" ]; then
     if ls "$ROCM_DIR"/lib/libamdhip64.so.* >/dev/null 2>&1; then
-      say "  HIP runtime: found under $ROCM_DIR, version not known. Tested: 10.2, 10.1 and 7.2.4."
+      say "  HIP runtime: found under $ROCM_DIR, version not known. Requires ROCm 10.2+ (run ./crucible setup --private-runtime yes or install ROCm 10.2+)."
     else
-      say "  HIP runtime: none found under $ROCM_DIR. Install the current ROCm (10.2 tested), or let ./crucible setup offer a private runtime."
+      say "  HIP runtime: none found under $ROCM_DIR. Install the current ROCm (10.2+ tested), or let ./crucible setup offer a private runtime."
     fi
     return 0
   fi
   major=${ver%%.*}
+  rest=${ver#*.}
+  if [ "$rest" = "$ver" ]; then minor=0; else minor=${rest%%[.-]*}; fi
   case "$major" in
-    '' | *[!0-9]*) say "  HIP runtime: ROCm $ver. Tested: 10.2, 10.1 and 7.2.4."; return 0 ;;
+    '' | *[!0-9]*) say "  HIP runtime: ROCm $ver. Requires ROCm 10.2+ (run ./crucible setup --private-runtime yes or install ROCm 10.2+)."; return 0 ;;
   esac
-  if [ "$major" -ge 10 ]; then
+  case "$minor" in
+    '' | *[!0-9]*) minor=0 ;;
+  esac
+  if [ "$major" -gt 10 ] || { [ "$major" -eq 10 ] && [ "$minor" -ge 2 ]; }; then
     say "  HIP runtime: ROCm $ver (current)."
-  elif [ "${ver%%-*}" = "7.2.4" ]; then
-    say "  HIP runtime: ROCm $ver (tested)."
   else
-    say "  HIP runtime: ROCm $ver. Tested: 10.2, 10.1 and 7.2.4."
+    say "  HIP runtime: ROCm $ver. Requires ROCm 10.2+ (run ./crucible setup --private-runtime yes or upgrade to ROCm 10.2+)."
   fi
 }
 
@@ -1385,7 +1388,7 @@ cmd_install() {
       say "  Release engine placed in $DIR/build/crucible and $DIR/build/lib"
     fi
   elif [ "$SOURCE_BUILD" = 0 ]; then
-    say "  Setup will build the engine from source (about 16 minutes with the ROCm 7.2.4 compiler), because the release engine cannot run here."
+    say "  Setup will build the engine from source with the ROCm 10.2+ compiler, because the release engine cannot run here."
   fi
   hand_over
 }

@@ -620,13 +620,13 @@ mod tests {
         // A supported system ROCm runtime (/opt/rocm) must win over the private fallback.
         let sys_rocm = dir.join("sys-rocm");
         std::fs::create_dir_all(sys_rocm.join(".info")).unwrap();
-        std::fs::write(sys_rocm.join(".info/version"), "10.1.0\n").unwrap();
+        std::fs::write(sys_rocm.join(".info/version"), "10.2.0\n").unwrap();
         assert_eq!(private_runtime_reexec_ld_path_with_candidates(None, &cands, &sys_rocm), None);
 
         // A supported user LD_LIBRARY_PATH runtime (even alongside a non-UTF-8 entry) must win over private fallback.
         let env_rocm = dir.join("env-rocm");
         std::fs::create_dir_all(&env_rocm).unwrap();
-        std::fs::write(env_rocm.join("libamdhip64.so.7.16.26385"), b"").unwrap();
+        std::fs::write(env_rocm.join("libamdhip64.so.7.17.26434"), b"").unwrap();
         let mut mixed_ld = b"/opt/\xff/lib:".to_vec();
         mixed_ld.extend_from_slice(env_rocm.as_os_str().as_bytes());
         let mixed_os = OsString::from_vec(mixed_ld);

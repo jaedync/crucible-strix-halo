@@ -154,9 +154,10 @@ struct Inkling2DFlashDeviceState {
 struct Inkling2DFlashDeviceWorkspace {
   Inkling2DFlashGeometry geom;
   int max_commit_rows = 0;
+  int max_batch = 1;
   int logits_stride_cap = 0;
   DeviceArena arena;
-  float *ctx_proj = nullptr, *ctx_hidden = nullptr, *ctx_k = nullptr, *ctx_v = nullptr;
+  float *ctx_taps = nullptr, *ctx_proj = nullptr, *ctx_hidden = nullptr, *ctx_k = nullptr, *ctx_v = nullptr;
   int* tokens = nullptr;
   float *res = nullptr, *h = nullptr, *y = nullptr, *m = nullptr, *cp = nullptr, *mp = nullptr;
   float *q = nullptr, *kb = nullptr, *vb = nullptr, *att = nullptr, *gate = nullptr, *up = nullptr, *hid = nullptr;
@@ -166,24 +167,35 @@ struct Inkling2DFlashDeviceWorkspace {
   int* cand = nullptr;
   float *unary = nullptr, *hproj = nullptr, *lattice = nullptr, *qrows = nullptr;
   int *path = nullptr, *out_tokens = nullptr;
-  std::array<int, kDFlashRtMaxBlock> host_tokens{};
+  int *commit_src_row = nullptr, *commit_dst_slot = nullptr, *commit_dst_pos = nullptr;
+  std::array<int, kDFlashRtMaxBlock * kDFlashMaxSlotBatch> host_tokens{};
+  std::array<int, kDFlashRtMaxBlock * kDFlashMaxSlotBatch> host_commit_src{};
+  std::array<int, kDFlashRtMaxBlock * kDFlashMaxSlotBatch> host_commit_slot{};
+  std::array<int, kDFlashRtMaxBlock * kDFlashMaxSlotBatch> host_commit_pos{};
 
-  explicit Inkling2DFlashDeviceWorkspace(const Inkling2DFlashGeometry& g, int commit_rows = 256) : geom(g) {
+  explicit Inkling2DFlashDeviceWorkspace(const Inkling2DFlashGeometry& g, int commit_rows = 256, int batch = 1)
+      : geom(g) {
     if (!DFlashKernelShapesSupported(g)) throw std::invalid_argument("inkling2 dflash: geometry unsupported");
     if (commit_rows < 1) throw std::invalid_argument("inkling2 dflash: commit_rows must be positive");
+    if (batch < 1 || batch > kDFlashMaxSlotBatch) throw std::invalid_argument("inkling2 dflash: invalid batch size");
     max_commit_rows = commit_rows;
+    max_batch = batch;
     // The EXL3 head stores complete 128-column tiles, including the padded tail.
     logits_stride_cap = CheckedIntSize(CheckedAlignUp(size_t(g.vocab), 128));
-    const size_t Bk = size_t(g.block_size), P = size_t(g.Proposals()), D = size_t(g.hidden), K = size_t(g.selector_top_k);
+    const size_t B = size_t(batch);
+    const size_t Bk = size_t(g.block_size) * B, P = size_t(g.Proposals()) * B, D = size_t(g.hidden),
+                 K = size_t(g.selector_top_k);
     const size_t C = size_t(commit_rows);
+    const size_t batch_commit = size_t(kDFlashRtMaxBlock * kDFlashMaxSlotBatch);
     const std::vector<size_t> f32 = {
-        C * D, C * D, C * g.KvDim(), C * g.KvDim(),                             // ctx
-        Bk * D, Bk * D, Bk * D, Bk * D, Bk * g.ConvProjOut(), Bk * g.ConvProjOut(),  // res h y m cp mp
-        Bk * g.QDim(), Bk * g.KvDim(), Bk * g.KvDim(), Bk * g.QDim(),           // q kb vb att
-        Bk * g.intermediate, Bk * g.intermediate, P * D,                         // gate up hid
-        P * size_t(logits_stride_cap), P * kDFlashRtTopKChunks * K,              // logits tmp_vals
-        P * K, P * g.selector_rank, P * K * K, P * K};                           // unary hproj lattice q
-    const std::vector<size_t> i32 = {Bk, P * kDFlashRtTopKChunks * K, P * K, P, P};
+        batch_commit * size_t(g.FeatureWidth()), C * D, C * D, C * g.KvDim(), C * g.KvDim(),  // ctx
+        Bk * D, Bk * D, Bk * D, Bk * D, Bk * g.ConvProjOut(), Bk * g.ConvProjOut(),           // res h y m cp mp
+        Bk * g.QDim(), Bk * g.KvDim(), Bk * g.KvDim(), Bk * g.QDim(),                         // q kb vb att
+        Bk * g.intermediate, Bk * g.intermediate, P * D,                                      // gate up hid
+        P * size_t(logits_stride_cap), P * kDFlashRtTopKChunks * K,                           // logits tmp_vals
+        P * K, P * g.selector_rank, P * K * K, P * K};                                        // unary hproj lattice q
+    const std::vector<size_t> i32 = {Bk, P * kDFlashRtTopKChunks * K, P * K, P, P,
+                                     batch_commit, batch_commit, batch_commit};
     size_t total = 0;
     for (size_t n : f32) total += Align256(n * sizeof(float) + 16);
     for (size_t n : i32) total += Align256(n * sizeof(int) + 16);
@@ -193,13 +205,14 @@ struct Inkling2DFlashDeviceWorkspace {
     auto F = [&]() { return reinterpret_cast<float*>(arena.AllocBytes(f32[fi++] * sizeof(float) + 16)); };
     size_t ii = 0;
     auto I = [&]() { return reinterpret_cast<int*>(arena.AllocBytes(i32[ii++] * sizeof(int) + 16)); };
-    ctx_proj = F(); ctx_hidden = F(); ctx_k = F(); ctx_v = F();
+    ctx_taps = F(); ctx_proj = F(); ctx_hidden = F(); ctx_k = F(); ctx_v = F();
     res = F(); h = F(); y = F(); m = F(); cp = F(); mp = F();
     q = F(); kb = F(); vb = F(); att = F();
     gate = F(); up = F(); hid = F();
     logits = F(); tmp_vals = F();
     unary = F(); hproj = F(); lattice = F(); qrows = F();
     tokens = I(); tmp_ids = I(); cand = I(); path = I(); out_tokens = I();
+    commit_src_row = I(); commit_dst_slot = I(); commit_dst_pos = I();
   }
 };
 
@@ -248,5 +261,31 @@ std::vector<int> ProposeDFlashBlockTu(const Inkling2DFlashDeviceWeights& w, cons
                                       Inkling2DeviceWorkspace* target_ws, const Inkling2DFlashDeviceState& st,
                                       Inkling2DFlashDeviceWorkspace& ws, int anchor_token, int pos,
                                       const DFlashProposeOptions& opt, hipStream_t stream);
+
+struct DFlashBatchSlotReq {
+  const Inkling2DFlashDeviceState* state = nullptr;
+  int anchor_token = 0;
+  int pos = 0;
+  float temperature = 0.0f;
+  uint64_t seed = 0;
+  int max_tokens = kDFlashRtMaxBlock - 1;
+};
+
+struct DFlashBatchCommitReq {
+  Inkling2DFlashDeviceState* state = nullptr;
+  int src_row0 = 0;
+  int pos0 = 0;
+  int count = 0;
+};
+
+std::vector<std::vector<int>> ProposeDFlashBatchTu(
+    const Inkling2DFlashDeviceWeights& w, const DFlashTargetHead& head,
+    Inkling2DeviceWorkspace* target_ws, const std::vector<DFlashBatchSlotReq>& reqs,
+    Inkling2DFlashDeviceWorkspace& ws, hipStream_t stream);
+
+void CommitDFlashContextBatchTu(
+    const Inkling2DFlashDeviceWeights& w, const float* d_src_taps,
+    const std::vector<DFlashBatchCommitReq>& reqs,
+    Inkling2DFlashDeviceWorkspace& ws, hipStream_t stream);
 
 }  // namespace crucible::inkling2

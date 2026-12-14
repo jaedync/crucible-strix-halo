@@ -1,8 +1,4 @@
-"""Review L3 (rel-delta-review, Nov 12): the program strings that give the source build time name the compiler.
-
-The 16 minutes is the split build with the ROCm 7.2.4 compiler; a plain build with ROCm 10.1 takes about 30 minutes.
-"""
-import re
+"""Verify source-build copy across installer and CLI references ROCm 10.2+ with no retired ROCm 7.2.4 wording."""
 import unittest
 from pathlib import Path
 
@@ -11,14 +7,14 @@ FILES = ("install.sh", "tools/crucible_cli/steps.py", "tools/crucible_cli/update
 
 
 class BuildMinutesTextTest(unittest.TestCase):
-    def test_each_16_minutes_names_the_724_compiler(self):
+    def test_source_build_messages_reference_rocm_10_2_plus_not_7_2_4(self):
         seen = 0
         for rel in FILES:
             for n, line in enumerate((ROOT / rel).read_text().splitlines(), 1):
-                if "16 minutes" in line:
+                self.assertNotIn("ROCm 7.2.4", line, f"{rel}:{n}")
+                if "ROCm 10.2+ compiler" in line:
                     seen += 1
-                    self.assertRegex(line, r"16 minutes with the ROCm 7\.2\.4 compiler", f"{rel}:{n}")
-        self.assertEqual(seen, 5, "the five strings of review L3")
+        self.assertEqual(seen, 5, "the five source-build compiler messages")
 
 
 if __name__ == "__main__":

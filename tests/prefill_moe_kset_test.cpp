@@ -60,8 +60,9 @@ int main() {
     assert(crucible::PrefillMoeTileKmax(crucible::PrefillMoeKmax(std::array<int,2>{w.kr,w.ks})));
   }
   for (const int k : {0,1,2,3,4,9,25,35,55,85}) assert(!crucible::PrefillMoeTileKmax(k));
-  // prefill-rows: the tile path starts at 8,192 launch rows (the 8192+128 default and larger launches).
-  static_assert(!crucible::PrefillMoeTileLaunch(4096) && !crucible::PrefillMoeTileLaunch(8191));
-  static_assert(crucible::PrefillMoeTileLaunch(8192) && crucible::PrefillMoeTileLaunch(8320) &&
+  // prefill-rows: the tile path starts at kPrefillMoeTileRows (1,536 on Flash-Next, 3,072 on Qwen4).
+  static_assert(!crucible::PrefillMoeTileLaunch(crucible::kPrefillMoeTileRows - 1));
+  static_assert(crucible::PrefillMoeTileLaunch(crucible::kPrefillMoeTileRows) &&
+                crucible::PrefillMoeTileLaunch(8192) && crucible::PrefillMoeTileLaunch(8320) &&
                 crucible::PrefillMoeTileLaunch(32768));
 }

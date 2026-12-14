@@ -21,7 +21,7 @@ struct QsaUnion {
 };
 
 inline size_t QsaUnionListInts(int rows) {
-  return (size_t)((rows + kUnionRows - 1) / kUnionRows) * kUnionCap;
+  return (size_t)((rows + 7) / 8) * 2 * kUnionCap;
 }
 
 #if defined(MODULAR_BUILD) && !defined(MODULAR_QSA_TU)
@@ -1108,18 +1108,17 @@ __global__ void __launch_bounds__(256) QsaUnionStageKernel(QsaPrefill a, QsaUnio
   QsaStageGateEpilogue<kUnionM, kUnionMTiles, 2, kStageWaves>(q, smem, sums, out, r0, rows, g, wave, lane);
 }
 
-#ifdef QWEN4_MODEL_TARGET
-// 8-row (M = 64, 4 WMMA row tiles) 8-wave QSA union prefill for Qwen4 (kQsaGqa = 8).
+// 8-row 8-wave QSA union prefill for Qwen4 (kQsaGqa = 8, M = 64, 4 compute + 4 loader waves)
+// and Flash-Next (kQsaGqa = 12, M = 96, 6 compute + 2 loader waves, 59,536 B static LDS <= 64 KiB).
 // Shares one key union across 8 consecutive rows instead of 4, cutting K+V global traffic and
-// barriers while keeping 8 waves/WGP: 4 compute waves (each owns 1 M-tile x both key-tiles 0..1,
-// reusing qf[16] across two independent WMMA accumulators h0/h1 to hide 32-cycle WMMA latency)
-// and 4 loader waves (64 dims = 128B full L0/L2 cache line per wave, zero cross-CU split, SMEM
-// s_load for u.list with zero vmcnt stalls, ~51.3 KiB static LDS, zero extra VRAM).
+// barriers while keeping 8 waves/WGP: each compute wave owns 1 M-tile x both key-tiles 0..1
+// and reuses q fragments across two independent WMMA accumulators h0/h1.
 constexpr int kUnion8Rows = 8;
 constexpr int kUnion8Cap = kUnion8Rows * kSelBlocks + 2 * kUnion8Rows;
 constexpr int kUnion8M = kUnion8Rows * kQsaGqa;
 constexpr int kUnion8MTiles = kUnion8M / 16;
-static_assert(kQsaGqa == 8 && kUnion8M == 64 && kUnion8MTiles == 4);
+static_assert((kQsaGqa == 8 && kUnion8M == 64 && kUnion8MTiles == 4) ||
+              (kQsaGqa == 12 && kUnion8M == 96 && kUnion8MTiles == 6));
 static_assert(kUnion8Cap == 2 * kUnionCap);
 constexpr int kUnion8ScoreBytes = kUnion8M * kUnionKeys * 4;
 constexpr int kUnion8PhiBytes = kUnion8M * kUnionPad * 2;
@@ -1130,7 +1129,8 @@ constexpr int kStage8Waves = kQsaStageWaves;
 constexpr int kStage8Loaders = QsaStage8LoadersForMTiles(kUnion8MTiles);
 constexpr int kStage8LoaderDims = QsaStageLoaderDims(kStage8Loaders);
 constexpr int kStage8LoaderVecs = QsaStageLoaderVecs(kStage8Loaders);
-static_assert(kStage8Loaders == 4 && kStage8LoaderDims == 64 && kStage8LoaderVecs == 8);
+static_assert((kStage8Loaders == 4 && kStage8LoaderDims == 64 && kStage8LoaderVecs == 8) ||
+              (kStage8Loaders == 2 && kStage8LoaderDims == 128 && kStage8LoaderVecs == 16));
 static_assert(kUnion8MTiles + kStage8Loaders == kStage8Waves);
 
 // Build the 8-row union list in u.list (reusing QsaUnionListInts(R) storage with zero extra VRAM).
@@ -1294,28 +1294,47 @@ __global__ void __launch_bounds__(256) QsaUnionStage8Kernel(QsaPrefill a, QsaUni
     load_k(a0, b0);
     store_k();
     load_v(a0, b0);
-    load_k(ka = a1, kb = b1);
+    ka = a1;
+    kb = b1;
+    if constexpr (kStage8LoaderVecs <= 8) load_k(ka, kb);
     StageBarrier();
     for (int s = 0; s < steps; ++s) {
-      store_v();
-      int a2, b2;
-      keys(s + 2, a2, b2);
-      load_v(ka, kb);
-      StageBarrier();
-      store_k();
-      load_k(ka = a2, kb = b2);
-      StageBarrier();
-      pv(s);
-      StageBarrier();
+      if constexpr (kStage8LoaderVecs > 8) {
+        // Flash-Next (2 loader waves, 16 vecs/wave): keep kr and vr disjoint across barriers
+        // so loader waves hold 64 VGPRs (not 128) alongside out[6][2] (96 VGPRs) -> 0 spills.
+        store_v();
+        load_k(ka, kb);
+        StageBarrier();
+        store_k();
+        load_v(ka, kb);
+        keys(s + 2, ka, kb);
+        StageBarrier();
+        pv(s);
+        StageBarrier();
+      } else {
+        store_v();
+        int a2, b2;
+        keys(s + 2, a2, b2);
+        load_v(ka, kb);
+        StageBarrier();
+        store_k();
+        load_k(ka = a2, kb = b2);
+        StageBarrier();
+        pv(s);
+        StageBarrier();
+      }
     }
   } else {
-    // 4 compute waves: wave = mt (0..3), owns both key tiles nt=0..1 and reuses qf[16] across two accumulators.
+    // Compute waves: wave = mt (0..kUnion8MTiles-1), owns both key tiles nt=0..1 and reuses q across h0/h1.
+    // On Flash-Next (kUnion8MTiles == 6, out[6][2] = 96 VGPRs), keep qf[0..7] in VGPRs and stream
+    // q[8..15] from L0 cache (8 KiB/wave = 24 KiB/CU, 100% L0-resident) to keep VGPRs <= 208 with 0 spills.
+    constexpr int kQRegs = (kUnion8MTiles > 4) ? 8 : 16;
     const int mt = wave;
     const int qm = mt * 16 + (lane & 15), qrow = qm / kQsaGqa, qhead = qm % kQsaGqa;
     const size_t qi = ((size_t)(r0 + min(qrow, rows - 1)) * kQHeads + g * kQsaGqa + qhead) * 256;
-    H16 qf[16];
+    H16 qf[kQRegs];
 #pragma unroll
-    for (int c = 0; c < 16; ++c) qf[c] = HalfFragment(a.q_hi + qi + c * 16);
+    for (int c = 0; c < kQRegs; ++c) qf[c] = HalfFragment(a.q_hi + qi + c * 16);
     unsigned rowpack = 0;
 #pragma unroll
     for (int z = 0; z < 8; ++z) rowpack |= (unsigned)((mt * 16 + FragmentRow(z)) / kQsaGqa) << (4 * z);
@@ -1328,16 +1347,24 @@ __global__ void __launch_bounds__(256) QsaUnionStage8Kernel(QsaPrefill a, QsaUni
         const _Float16* kp1 = kst[k1];
         H16 b0 = *reinterpret_cast<const H16*>(kp0);
         H16 b1 = *reinterpret_cast<const H16*>(kp1);
+        H16 q_hi_cur = {};
         F8 h0 = {}, h1 = {};
 #pragma unroll
         for (int cc = 0; cc < 16; ++cc) {
           const int c = Mut == 1 && cc < 2 ? 1 - cc : cc;
-          h0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(qf[c], b0, h0);
-          h1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(qf[c], b1, h1);
+          if constexpr (kQRegs < 16) {
+            if (cc == kQRegs - 1) q_hi_cur = HalfFragment(a.q_hi + qi + kQRegs * 16);
+          }
+          const H16 qv = (c < kQRegs) ? qf[c < kQRegs ? c : 0] : q_hi_cur;
+          h0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(qv, b0, h0);
+          h1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(qv, b1, h1);
           if (cc + 1 < 16) {
             const int cn = Mut == 1 && cc + 1 < 2 ? 1 - (cc + 1) : cc + 1;
             b0 = *reinterpret_cast<const H16*>(kp0 + cn * 16);
             b1 = *reinterpret_cast<const H16*>(kp1 + cn * 16);
+            if constexpr (kQRegs < 16) {
+              if (cc >= kQRegs) q_hi_cur = HalfFragment(a.q_hi + qi + cn * 16);
+            }
           }
           __builtin_amdgcn_sched_barrier(0);
         }
@@ -1404,7 +1431,6 @@ __global__ void __launch_bounds__(256) QsaUnionStage8Kernel(QsaPrefill a, QsaUni
   }
   QsaStageGateEpilogue<kUnion8M, kUnion8MTiles, 2, kStage8Waves>(q, smem, sums, out, r0, rows, g, wave, lane);
 }
-#endif  // QWEN4_MODEL_TARGET
 
 // qsa-attn: QsaUnionStageKernel in place of QsaUnionHalfQKernel (same bits). On since its gate of Oct 31
 // (token gates 4.05 and 3.05 pass, exact-extend load 6 of 6, cold prefill +2.62% at 32K and +3.86% at 130K);
@@ -1412,12 +1438,7 @@ __global__ void __launch_bounds__(256) QsaUnionStage8Kernel(QsaPrefill a, QsaUni
 constexpr bool kQsaUnionStage = true;
 
 inline bool UseQsaUnion8(const QsaPrefill& a) {
-#ifdef QWEN4_MODEL_TARGET
   return kQsaUnionStage && a.allow_union8 && !a.q_lo && a.input.R > kUnionRows;
-#else
-  (void)a;
-  return false;
-#endif
 }
 
 // Same work as LaunchQsaFlash for one part (pos0 + R <= context).
@@ -1425,7 +1446,6 @@ inline void LaunchQsaUnionFlash(QsaPrefill a, QsaUnion u, hipStream_t stream = n
   const auto q = a.input;
   const int blocks = (q.pos0 + q.R - 1) / 4 + 1;
   const int kvl = q.c.kv_layout;
-#ifdef QWEN4_MODEL_TARGET
   if (UseQsaUnion8(a)) {
     const int tiles8 = (q.R + kUnion8Rows - 1) / kUnion8Rows;
     QsaUnionBuild8Kernel<<<tiles8, 256, blocks, stream>>>(q, u);
@@ -1434,7 +1454,6 @@ inline void LaunchQsaUnionFlash(QsaPrefill a, QsaUnion u, hipStream_t stream = n
     else QsaUnionStage8Kernel<false, 0, 1, kQsaKvLayoutFp16><<<dim3(2, tiles8), 256, 0, stream>>>(a, u);
     return;
   }
-#endif
   const int tiles = (q.R + kUnionRows - 1) / kUnionRows;
   QsaUnionBuildKernel<<<tiles, 256, blocks, stream>>>(q, u);
   if (a.q_lo) {
@@ -1465,7 +1484,6 @@ inline void LaunchQsaUnionFlashGate(QsaPrefill a, QsaUnion u, hipStream_t stream
     QsaPrefillGateKernel<<<dim3(kQHeads, q.R), 256, 0, stream>>>(a);
     return;
   }
-#ifdef QWEN4_MODEL_TARGET
   if (UseQsaUnion8(a)) {
     const int tiles8 = (q.R + kUnion8Rows - 1) / kUnion8Rows;
     QsaUnionBuild8Kernel<<<tiles8, 256, blocks, stream>>>(q, u);
@@ -1474,7 +1492,6 @@ inline void LaunchQsaUnionFlashGate(QsaPrefill a, QsaUnion u, hipStream_t stream
     else QsaUnionStage8Kernel<true, 0, 1, kQsaKvLayoutFp16><<<dim3(2, tiles8), 256, 0, stream>>>(a, u);
     return;
   }
-#endif
   const int tiles = (q.R + kUnionRows - 1) / kUnionRows;
   QsaUnionBuildKernel<<<tiles, 256, blocks, stream>>>(q, u);
   if constexpr (kQsaUnionStage) {

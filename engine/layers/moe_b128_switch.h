@@ -35,11 +35,7 @@ inline int ResolveMoeB128(const char* v) {
 // The stream-grid kernel serves passes of 2..16 rows on Flash-Next and 2..32 rows (kPackedRows) on Qwen4.
 // A pass of 1 row uses MoeSgStageKernel (mode 13), MoeStageKernel (MoeStageOn), or the v0 body.
 inline constexpr bool MoeB128UsesStreamGrid(int mode, int pass_rows) {
-#ifdef QWEN4_MODEL_TARGET
   return (mode == kMoeB128Stream || mode == kMoeB128Hold || mode == kMoeB128Stage) && pass_rows >= 2 && pass_rows <= 32;
-#else
-  return (mode == kMoeB128Stream || mode == kMoeB128Hold || mode == kMoeB128Stage) && pass_rows >= 2 && pass_rows <= 16;
-#endif
 }
 
 // The unified fused-stage stream-grid kernel serves single-launch MoE for passes of 1..kMoeSgStageMaxR rows.
@@ -79,7 +75,10 @@ inline constexpr MoeSgShape MoeSgModeShape(int mode) {
   // packed_grid=60 caps R=9..16 persistent blocks below 2/CU (80) to curb global atomic and L2 contention.
   return hold ? MoeSgShape{4, 2, 6, 16 << 8 | 27, 50, 2, 60} : MoeSgShape{2, 1};
 #else
-  return hold ? MoeSgShape{5, 3, 6, 20 << 8 | 27, 50} : MoeSgShape{2, 1};
+  // Flash-Next has kHidden=2560 (steps=40, kSgDnUnits=40) and kMoeInter=640 (steps=10): D=5 divides both 40 and 10,
+  // NP=2 (compact 1/2/4/R K4 bodies) + cbd=2 (8 KB down units) + packed_grid=60 won -1.41 ms/pass at C=1 MTP-7 and
+  // -3.34 ms/pass at C=8 R=32 over NP=3/cbd=1/packed_grid=0 on gfx1151.
+  return hold ? MoeSgShape{5, 2, 6, 20 << 8 | 27, 50, 2, 60} : MoeSgShape{2, 1};
 #endif
 }
 

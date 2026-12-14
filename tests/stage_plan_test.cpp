@@ -151,10 +151,20 @@ int main() {
     assert(m.bytes < OldMoeBytes(room));
   }
 
-  // The default launch (4096+128) and a tile pack: the plain buffers are the whole launch (fewer than 8192 rows).
+  // Launch at 4096+128 and a tile pack: plain buffers are capped at kStagePlainRows (kPrefillMoeTileRows - 1).
   {
     StageInputs in;
     in.capacity = in.launch = 4224; in.bulk = true; in.wcopy_halves = Wcopy();
+    in.decode_partial = kPartial; in.moe_all_tile = true;
+    const MoePlan m = PlanMoe(in);
+    assert(m.plain_slots == std::min(m.slots, size_t(kStagePlainRows) * kSlots));
+    CheckMoe(in, m);
+    CheckAttention(in, PlanAttention(in));
+  }
+  // A launch below kPrefillMoeTileRows keeps the plain buffers at the whole launch.
+  {
+    StageInputs in;
+    in.capacity = in.launch = kStagePlainRows; in.bulk = true; in.wcopy_halves = Wcopy();
     in.decode_partial = kPartial; in.moe_all_tile = true;
     const MoePlan m = PlanMoe(in);
     assert(m.plain_slots == m.slots);

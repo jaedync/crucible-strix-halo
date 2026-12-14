@@ -60,9 +60,7 @@
 #include "layers/dense_rows.h"
 #include "exl3/exl3_ring.h"
 #include "exl3/ring_rows.h"
-#ifdef QWEN4_MODEL_TARGET
 #include "exl3/front6.h"
-#endif
 #include "runtime/pass_rows.h"
 #include "runtime/verify_dispatch.h"
 
@@ -389,8 +387,7 @@ class Engine {
     RebuildDraftHead();
     std::fprintf(stderr, "draft head %d tokens, %.2f MB, original EXL3 blocks\n",
                  draft_head_.O, (double)draft_head_.O * (m_.head.I * m_.head.K / 8 + 2) / 1e6);
-    // CRUCIBLE_DRAFT_HEAD=q4|q2 (draft_quant.h): on Qwen4 defaults to q2 and supports adaptive block append.
-#ifdef QWEN4_MODEL_TARGET
+    // CRUCIBLE_DRAFT_HEAD=q4|q2 (draft_quant.h): defaults to q2 and supports adaptive block append.
     const int exl3_q_bits = [] {
       const char* raw = crucible::SwitchText("CRUCIBLE_DRAFT_HEAD");
       if (!raw || !*raw) return 2;
@@ -404,14 +401,6 @@ class Engine {
       std::fprintf(stderr, "draft head q%d (CRUCIBLE_DRAFT_HEAD): %d tokens, %.2f MB coarse copy, %d blocks rescored\n",
                    exl3_q_bits, draft_q_->Vocabulary(), draft_q_->Bytes() / 1e6, kDraftQBlocks);
     }
-#else
-    if (draft_q_bits_ && !adapt) {
-      draft_q_ = std::make_unique<DraftQuantHead>(m_.head, block_head_->Weights(), blocks, draft_q_bits_);
-      HIP_OK(hipDeviceSynchronize());
-      std::fprintf(stderr, "draft head q%d (CRUCIBLE_DRAFT_HEAD): %d tokens, %.2f MB coarse copy, %d blocks rescored\n",
-                   draft_q_bits_, draft_q_->Vocabulary(), draft_q_->Bytes() / 1e6, kDraftQBlocks);
-    }
-#endif
   }
 
   void ObserveDraft(const int* tokens, int count) {
@@ -2245,7 +2234,24 @@ class Engine {
                                 true);
     } else
 #endif
+#ifdef QWEN4_MODEL_TARGET
+    {
+      const Group& aout = abl_attn && abl_request_ ? G.a_out_abl : G.a_out;
+      if (!NumericsExact() && R > ring_rows::kRingChunkRows && R <= kPackedRows && ReadsFront(aout) &&
+          aout.jobs.size() == 1 && aout.jobs[0].K == 6 && aout.jobs[0].O % 128 == 0 && aout.jobs[0].S >= 1 &&
+          (aout.jobs[0].I / 16) % (aout.jobs[0].S * kFrontTiles) == 0 && aout.jobs[0].epi != kEpiResidualFp16) {
+#ifdef MODULAR_BUILD
+        LaunchVerifyWmmaOutSplitK6Modular(aout.d_front, R, aout.jobs[0].O / 128, aout.jobs[0].S);
+#else
+        VerifyWmmaOutSplitK6Kernel<<<dim3(aout.jobs[0].O / 128, aout.jobs[0].S), 256>>>(aout.d_front, R);
+#endif
+      } else {
+        RunGroup(aout, false, true);
+      }
+    }
+#else
     RunGroup(abl_attn && abl_request_ ? G.a_out_abl : G.a_out, false, true);
+#endif
     if (loop_active_passes_ > 0 && li < kLayers) {
       const LoopTarget out_t = L.attn ? LoopTarget::kQsaO : LoopTarget::kGdnOut;
       const int out_in = L.attn ? kQsaOutWidth : kGdnValueWidth;
@@ -2635,11 +2641,7 @@ class Engine {
   // True when an EXL3 dense group in wide verify fits the fused packed WMMA path:
   // Qwen4 uses R > 16 (RM=2); Flash-Next uses R > 8 (RM=1 for R=9..16, RM=2 for R=17..32).
   static bool CanUseVerifyWmma(const std::vector<LinJob>& jobs, const std::vector<int>& front_s) {
-#ifdef QWEN4_MODEL_TARGET
     constexpr int kMinWmmaRows = ring_rows::kRingChunkRows;
-#else
-    constexpr int kMinWmmaRows = kMaxRows;
-#endif
     if (NumericsExact() || jobs.empty() || jobs[0].R <= kMinWmmaRows) return false;
     std::vector<int> widths;
     widths.reserve(jobs.size());
@@ -2977,12 +2979,10 @@ class Engine {
   void RunGroup(const Group& g, bool in, bool out) {
     const bool fi = in && (g.fuse & 1), fo = out && (g.fuse & 2);
     if (in && !fi) LinInKernel<<<(g.nin + 7) / 8, 256>>>(g.d_jobs, g.d_in, g.nin);
-#ifdef QWEN4_MODEL_TARGET
     if (!in && fo && ReadsFront(g) && g.jobs.size() == 1 && g.jobs.front().dst && Front6Fits(g.jobs.front(), g.R)) {
       LaunchFront6(g.R, g.d_front, g.d_items, g.nitems, g.lds);
       return;
     }
-#endif
 #ifdef MODULAR_BUILD
     const bool front = ReadsFront(g);
     const LinJob* jobs = front ? g.d_front : g.d_jobs;
@@ -3242,6 +3242,12 @@ class Engine {
       LaunchDenseHalf(W,O,xh_,y,ldy,R);
       return;
     }
+#ifdef QWEN4_MODEL_TARGET
+    if (R > kHcWRowsMax && R <= kPackedRows && I == kHidden) {
+      LaunchDenseRowsDyn32(W, O, x, ldx, y, ldy, R);
+      return;
+    }
+#endif
     if (VerifyDenseRows(R) < 0) std::abort();
     // Chunk R > 16 into <=16-row bit-exact passes (0 VGPR spill, 0 new DenseR instantiations).
     for (int r0 = 0; r0 < R; r0 += kHcWRowsMax) {
@@ -3590,7 +3596,7 @@ class Engine {
     }
     return bits;
   }
-  const int draft_q_bits_ = DraftHeadBits();
+  [[maybe_unused]] const int draft_q_bits_ = DraftHeadBits();
   // CRUCIBLE_DRAFT_CHAIN (draft_chain_switch.h): proposer-only changes to the MTP draft calls.
   static DraftChain DraftChainFromEnv() {
     DraftChain d;

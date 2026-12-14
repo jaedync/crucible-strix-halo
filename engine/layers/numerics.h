@@ -95,16 +95,12 @@ inline bool QsaPoolBf16FromEnv(bool native_fp8_bf16) {
   return ResolveQsaPoolBf16(raw, NumericsExact(), native_fp8_bf16);
 }
 
-// Runtime CRUCIBLE_GDN_STATE_BF16 resolution: unset enables BF16 on Qwen4 (when not using persistent GDN)
-// and keeps FP32 on Flash-Next; "1" forces BF16; "0" forces FP32; CRUCIBLE_EXACT=1 forces FP32 unconditionally.
+// Runtime CRUCIBLE_GDN_STATE_BF16 resolution: unset enables BF16 on both Qwen4 and Flash-Next
+// (when not using persistent GDN); "1" forces BF16; "0" forces FP32; CRUCIBLE_EXACT=1 forces FP32 unconditionally.
 inline bool GdnStateBf16FromEnv([[maybe_unused]] bool use_pgdn = false) {
   const char* v = NumericsEnv("CRUCIBLE_GDN_STATE_BF16");
   if (!v || !*v) {
-#ifdef QWEN4_MODEL_TARGET
     return !NumericsExact() && !use_pgdn;
-#else
-    return false;
-#endif
   }
   if (std::string(v) == "0") return false;
   if (std::string(v) == "1") return true;

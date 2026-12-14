@@ -389,7 +389,7 @@ class Setup:
         env = process_env(h.env, env) if env else None
         log = self._log("build.log")
         if s.jobs <= 1:
-            self.say("  Building with 1 compile job; this takes about 16 minutes with the ROCm 7.2.4 compiler on our machine. "
+            self.say("  Building with 1 compile job with the ROCm 10.2+ compiler. "
                      f"More jobs are faster: --jobs N (each job needs its own memory). Log: {s.work / 'build.log'}")
         else:
             self.say(f"  Building with {s.jobs} compile jobs; with 8 jobs a first build took 4 to 6 minutes on our "

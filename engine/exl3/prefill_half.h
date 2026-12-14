@@ -243,7 +243,6 @@ __device__ __forceinline__ void HalfGemmOutBody(const LinJob* __restrict__ lin,
   float svh[4];
 #pragma unroll
   for (int i = 0; i < 4; ++i) svh[i] = __half2float(L.svh[c + i]);
-#ifdef QWEN4_MODEL_TARGET
   if constexpr (sizeof...(EPI) == 1) {
     if ((epi.StreamQk(L.dst, c0) && ...)) {
       // Streaming GDN q/k epilogue: transform 16 rows at a time in-place inside stage[0..15],
@@ -334,7 +333,6 @@ __device__ __forceinline__ void HalfGemmOutBody(const LinJob* __restrict__ lin,
       return;
     }
   }
-#endif
 #pragma unroll
   for (int rt = 0; rt < 4; ++rt) {
     if (rt > 0) __syncthreads();  // the readers of the last stage are done
@@ -385,10 +383,7 @@ __device__ __forceinline__ void HalfGemmOutBody(const LinJob* __restrict__ lin,
     }
   }
   if constexpr (sizeof...(EPI) == 1) {
-#ifndef QWEN4_MODEL_TARGET
-    __syncthreads();  // the block's stores are visible to the whole block
-    (epi.Run(L.dst, L.ldd, it.m0, min(it.m0 + 128, j.M), c0), ...);
-#endif
+    // StreamQk handled all q/k blocks above; non-q/k jobs return immediately in epi.Run.
   }
 }
 

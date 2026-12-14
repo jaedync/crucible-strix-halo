@@ -3,6 +3,7 @@
 
 #include "../../exl3/exl3.h"
 #include "../../gfx1151/common.h"
+#include "../../layers/keyed_noise.h"
 #include "gpu_kernels.h"
 #include "gpu_packed_experts.h"
 #include "gpu_projections.h"
@@ -23,7 +24,7 @@ __global__ void __launch_bounds__(256) InklingPostAttnConvResidualKernel(
     const float* __restrict__ o_lin, const float* __restrict__ post_attn_conv,
     float* __restrict__ conv_attn_ring, const float* __restrict__ block_residual,
     int n_tokens, int hidden, int sconv_k, bool is_boundary,
-    float* __restrict__ residual_out) {
+    float* __restrict__ residual_out, float* __restrict__ stage_conv_attn = nullptr) {
   const int c = blockIdx.x * 256 + threadIdx.x;
   const int t = blockIdx.y;
   if (c >= hidden || t >= n_tokens) return;
@@ -32,6 +33,7 @@ __global__ void __launch_bounds__(256) InklingPostAttnConvResidualKernel(
   const float inv_norm = rsqrtf(float(sconv_k + 1));
   const float* wc = post_attn_conv + size_t(c) * size_t(sconv_k);
   const float x0 = o_lin[size_t(t) * size_t(hidden) + size_t(c)];
+  if (stage_conv_attn && hist_len > 0) stage_conv_attn[size_t(t) * size_t(hidden) + size_t(c)] = x0;
   float acc = x0 * wc[sconv_k - 1];
   for (int lag = 1; lag < sconv_k; ++lag) {
     const float xl = (t >= lag)
@@ -80,6 +82,38 @@ __global__ void __launch_bounds__(256) InklingPostAttnConvResidualSlotsKernel(
     }
     conv_attn_ring[size_t(hist_len - 1) * size_t(hidden) + size_t(c)] = x0;
   }
+}
+
+__global__ void __launch_bounds__(256) InklingPostAttnConvResidualVerifySlotsKernel(
+    const float* __restrict__ o_lin_base, const float* __restrict__ post_attn_conv,
+    SlotBatchPtrs8 conv_attn_rings, SlotBatchPtrs8 stage_conv_attn,
+    const float* __restrict__ block_residual,
+    int n_slots, int kv_rows, int hidden, int sconv_k, bool is_boundary,
+    float* __restrict__ residual_out) {
+  const int c = blockIdx.x * 256 + threadIdx.x;
+  const int row = blockIdx.y;
+  const int b = row / kv_rows;
+  const int t = row - b * kv_rows;
+  if (c >= hidden || b >= n_slots) return;
+  const float* conv_attn_ring = conv_attn_rings.ptr[b];
+  const float* o_lin = o_lin_base + size_t(b * kv_rows) * size_t(hidden);
+  const int hist_len = sconv_k > 1 ? (sconv_k - 1) : 0;
+  const float inv_norm = rsqrtf(float(sconv_k + 1));
+  const float* wc = post_attn_conv + size_t(c) * size_t(sconv_k);
+  const float x0 = o_lin[size_t(t) * size_t(hidden) + size_t(c)];
+  if (hist_len > 0 && stage_conv_attn.ptr[b]) {
+    stage_conv_attn.ptr[b][size_t(t) * size_t(hidden) + size_t(c)] = x0;
+  }
+  float acc = x0 * wc[sconv_k - 1];
+  for (int lag = 1; lag < sconv_k; ++lag) {
+    const float xl = (t >= lag)
+                         ? o_lin[size_t(t - lag) * size_t(hidden) + size_t(c)]
+                         : conv_attn_ring[size_t(hist_len - (lag - t)) * size_t(hidden) + size_t(c)];
+    acc += xl * wc[sconv_k - 1 - lag];
+  }
+  const float y = (acc + x0) * inv_norm;
+  const size_t idx = size_t(row) * size_t(hidden) + size_t(c);
+  residual_out[idx] = is_boundary ? y : (block_residual[idx] + y);
 }
 
 // ---------------------------------------------------------------------------
@@ -302,7 +336,7 @@ __global__ void __launch_bounds__(256) InklingPostMlpConvResidualKernel(
     const float* __restrict__ mlp_accum, const float* __restrict__ post_mlp_conv,
     float* __restrict__ conv_mlp_ring, const float* __restrict__ residual,
     int n_tokens, int hidden, int sconv_k, bool bf16_act, float* __restrict__ h_out,
-    float* __restrict__ tap, int num_taps) {
+    float* __restrict__ tap, int num_taps, float* __restrict__ stage_conv_mlp = nullptr) {
   const int c = blockIdx.x * 256 + threadIdx.x;
   const int t = blockIdx.y;
   if (c >= hidden || t >= n_tokens) return;
@@ -310,6 +344,7 @@ __global__ void __launch_bounds__(256) InklingPostMlpConvResidualKernel(
   const float inv_norm = rsqrtf(float(sconv_k + 1));
   const float* wc = post_mlp_conv + size_t(c) * size_t(sconv_k);
   const float x0 = mlp_accum[size_t(t) * size_t(hidden) + size_t(c)];
+  if (stage_conv_mlp && hist_len > 0) stage_conv_mlp[size_t(t) * size_t(hidden) + size_t(c)] = x0;
   float acc = x0 * wc[sconv_k - 1];
   for (int lag = 1; lag < sconv_k; ++lag) {
     const float xl = (t >= lag)
@@ -330,6 +365,40 @@ __global__ void __launch_bounds__(256) InklingPostMlpConvResidualKernel(
     }
     conv_mlp_ring[size_t(hist_len - 1) * size_t(hidden) + size_t(c)] = x0;
   }
+}
+
+__global__ void __launch_bounds__(256) InklingPostMlpConvResidualVerifySlotsKernel(
+    const float* __restrict__ mlp_accum_base, const float* __restrict__ post_mlp_conv,
+    SlotBatchPtrs8 conv_mlp_rings, SlotBatchPtrs8 stage_conv_mlp,
+    const float* __restrict__ residual,
+    int n_slots, int kv_rows, int hidden, int sconv_k, bool bf16_act, float* __restrict__ h_out,
+    float* __restrict__ tap, int num_taps) {
+  const int c = blockIdx.x * 256 + threadIdx.x;
+  const int row = blockIdx.y;
+  const int b = row / kv_rows;
+  const int t = row - b * kv_rows;
+  if (c >= hidden || b >= n_slots) return;
+  const float* conv_mlp_ring = conv_mlp_rings.ptr[b];
+  const float* mlp_accum = mlp_accum_base + size_t(b * kv_rows) * size_t(hidden);
+  const int hist_len = sconv_k > 1 ? (sconv_k - 1) : 0;
+  const float inv_norm = rsqrtf(float(sconv_k + 1));
+  const float* wc = post_mlp_conv + size_t(c) * size_t(sconv_k);
+  const float x0 = mlp_accum[size_t(t) * size_t(hidden) + size_t(c)];
+  if (hist_len > 0 && stage_conv_mlp.ptr[b]) {
+    stage_conv_mlp.ptr[b][size_t(t) * size_t(hidden) + size_t(c)] = x0;
+  }
+  float acc = x0 * wc[sconv_k - 1];
+  for (int lag = 1; lag < sconv_k; ++lag) {
+    const float xl = (t >= lag)
+                         ? mlp_accum[size_t(t - lag) * size_t(hidden) + size_t(c)]
+                         : conv_mlp_ring[size_t(hist_len - (lag - t)) * size_t(hidden) + size_t(c)];
+    acc += xl * wc[sconv_k - 1 - lag];
+  }
+  const float y = (acc + x0) * inv_norm;
+  const size_t idx = size_t(row) * size_t(hidden) + size_t(c);
+  const float value = DevMaybeBf16(residual[idx] + y, bf16_act);
+  h_out[idx] = value;
+  if (tap) tap[size_t(row) * size_t(num_taps) * size_t(hidden) + size_t(c)] = value;
 }
 
 // Fused MoE weighted sum + multi-slot post-MLP ShortConv + residual + optional DFlash tap capture
@@ -645,6 +714,248 @@ inline void LaunchInkling2Exl3Linear(
     HIP_OK(hipGetLastError());
     r0 += chunk;
   }
+}
+
+// ---------------------------------------------------------------------------
+// Exact GPU Argmax and Keyed-Noise Sampler (unpenalized T>0, top_k=0, top_p=1, min_p=0)
+// ---------------------------------------------------------------------------
+// Encodes errors identically to SampleInkling2Token:
+//   -1 => NaN or +Inf logit ("nonfinite model logits")
+//   -2 => no finite logit   ("model logits have no finite value")
+__global__ void __launch_bounds__(256) InklingLogitMaxChunkKernel(
+    const float* __restrict__ logits, int stride, int vocab,
+    int* __restrict__ chunk_ids, float* __restrict__ chunk_vals) {
+  constexpr int kChunks = Inkling2DeviceWorkspace::kSampleChunks;
+  const int ch = int(blockIdx.x);
+  const int r = int(blockIdx.y);
+  const int tid = int(threadIdx.x);
+  const int chunk = (vocab + kChunks - 1) / kChunks;
+  const int begin = ch * chunk;
+  const int end = min(vocab, begin + chunk);
+  const float* row = logits + size_t(r) * size_t(stride);
+
+  bool nonfinite = false;
+  bool found = false;
+  float best_v = -INFINITY;
+  int best_id = -2;
+  for (int i = begin + tid; i < end; i += 256) {
+    const float v = row[i];
+    if (isnan(v) || v == INFINITY) {
+      nonfinite = true;
+      break;
+    }
+    if (!isfinite(v)) continue;
+    if (!found || v > best_v || (v == best_v && i < best_id)) {
+      found = true;
+      best_v = v;
+      best_id = i;
+    }
+  }
+  if (nonfinite) best_id = -1;
+
+  // Wave reduction: -1 (nonfinite) strictly dominates; otherwise higher value, lower id.
+  auto better = [](int id_a, float v_a, int id_b, float v_b) -> bool {
+    if (id_a == -1) return id_b != -1;
+    if (id_b == -1) return false;
+    if (id_a < 0) return false;
+    if (id_b < 0) return true;
+    return v_a > v_b || (v_a == v_b && id_a < id_b);
+  };
+#pragma unroll
+  for (int m = 1; m < 32; m <<= 1) {
+    const int oid = __shfl_xor(best_id, m);
+    const float ov = __shfl_xor(best_v, m);
+    if (better(oid, ov, best_id, best_v)) {
+      best_id = oid;
+      best_v = ov;
+    }
+  }
+  __shared__ int s_id[8];
+  __shared__ float s_val[8];
+  const int lane = tid & 31, wave = tid >> 5;
+  if (lane == 0) {
+    s_id[wave] = best_id;
+    s_val[wave] = best_v;
+  }
+  __syncthreads();
+  if (tid == 0) {
+    int rid = s_id[0];
+    float rv = s_val[0];
+    for (int w = 1; w < 8; ++w) {
+      if (better(s_id[w], s_val[w], rid, rv)) {
+        rid = s_id[w];
+        rv = s_val[w];
+      }
+    }
+    chunk_ids[r * kChunks + ch] = rid;
+    chunk_vals[r * kChunks + ch] = rv;
+  }
+}
+
+__global__ void __launch_bounds__(32) InklingLogitMaxMergeKernel(
+    int* __restrict__ chunk_ids, float* __restrict__ chunk_vals, int* __restrict__ out_ids) {
+  constexpr int kChunks = Inkling2DeviceWorkspace::kSampleChunks;
+  const int r = int(blockIdx.x);
+  const int lane = int(threadIdx.x);
+  int best_id = chunk_ids[r * kChunks + lane];
+  float best_v = chunk_vals[r * kChunks + lane];
+  auto better = [](int id_a, float v_a, int id_b, float v_b) -> bool {
+    if (id_a == -1) return id_b != -1;
+    if (id_b == -1) return false;
+    if (id_a < 0) return false;
+    if (id_b < 0) return true;
+    return v_a > v_b || (v_a == v_b && id_a < id_b);
+  };
+#pragma unroll
+  for (int m = 1; m < 32; m <<= 1) {
+    const int oid = __shfl_xor(best_id, m);
+    const float ov = __shfl_xor(best_v, m);
+    if (better(oid, ov, best_id, best_v)) {
+      best_id = oid;
+      best_v = ov;
+    }
+  }
+  if (lane == 0) {
+    out_ids[r] = best_id;
+    chunk_vals[r * kChunks] = best_v;
+  }
+}
+
+__global__ void __launch_bounds__(256) InklingLogitKeyedChunkKernel(
+    const float* __restrict__ logits, int stride, int vocab,
+    const int* __restrict__ max_ids, const float* __restrict__ chunk_vals,
+    const uint64_t* __restrict__ seeds, const uint64_t* __restrict__ positions,
+    const float* __restrict__ temps,
+    int* __restrict__ chunk_ids, double* __restrict__ chunk_rates) {
+  constexpr int kChunks = Inkling2DeviceWorkspace::kSampleChunks;
+  const int ch = int(blockIdx.x);
+  const int r = int(blockIdx.y);
+  const int tid = int(threadIdx.x);
+  const int top_id = max_ids[r];
+  const float temp = temps[r];
+  if (top_id < 0 || !(temp > 0.0f)) {
+    if (tid == 0) {
+      chunk_ids[r * kChunks + ch] = top_id;
+      chunk_rates[r * kChunks + ch] = -1.0;
+    }
+    return;
+  }
+  const float max_v = chunk_vals[r * kChunks];
+  const uint64_t seed = seeds[r];
+  const uint64_t pos = positions[r];
+  const double top_u = crucible::sampling::KeyedUniform(seed, pos, top_id);
+  const double top_rate = 1.0 / -log(top_u);
+  // kMinExponential = -log((2^52 - 0.5) * 2^-52) ~= 1.110223e-16; factor 0.25 gives safe margin.
+  constexpr double kMinExp = 1.1102230246251565e-16;
+  const double w_floor = top_rate * kMinExp * 0.25;
+  const float v_cut = (w_floor > 0.0) ? float(double(max_v) + double(temp) * log(w_floor)) - 1e-3f : -INFINITY;
+
+  const int chunk = (vocab + kChunks - 1) / kChunks;
+  const int begin = ch * chunk;
+  const int end = min(vocab, begin + chunk);
+  const float* row = logits + size_t(r) * size_t(stride);
+
+  double best_rate = -1.0;
+  int best_id = -2;
+  const double inv_t = 1.0 / double(temp);
+  for (int i = begin + tid; i < end; i += 256) {
+    const float v = row[i];
+    if (v < v_cut || !isfinite(v)) continue;
+    const double w = exp((double(v) - double(max_v)) * inv_t);
+    if (!(w > 0.0)) continue;
+    const double rate = w / -log(crucible::sampling::KeyedUniform(seed, pos, i));
+    if (rate > best_rate || (rate == best_rate && (best_id < 0 || i < best_id))) {
+      best_rate = rate;
+      best_id = i;
+    }
+  }
+#pragma unroll
+  for (int m = 1; m < 32; m <<= 1) {
+    const double orate = __shfl_xor(best_rate, m);
+    const int oid = __shfl_xor(best_id, m);
+    if (oid >= 0 && (best_id < 0 || orate > best_rate || (orate == best_rate && oid < best_id))) {
+      best_rate = orate;
+      best_id = oid;
+    }
+  }
+  __shared__ int s_id[8];
+  __shared__ double s_rate[8];
+  const int lane = tid & 31, wave = tid >> 5;
+  if (lane == 0) {
+    s_id[wave] = best_id;
+    s_rate[wave] = best_rate;
+  }
+  __syncthreads();
+  if (tid == 0) {
+    int rid = s_id[0];
+    double rr = s_rate[0];
+    for (int w = 1; w < 8; ++w) {
+      if (s_id[w] >= 0 && (rid < 0 || s_rate[w] > rr || (s_rate[w] == rr && s_id[w] < rid))) {
+        rr = s_rate[w];
+        rid = s_id[w];
+      }
+    }
+    chunk_ids[r * kChunks + ch] = rid;
+    chunk_rates[r * kChunks + ch] = rr;
+  }
+}
+
+__global__ void __launch_bounds__(32) InklingLogitKeyedMergeKernel(
+    const int* __restrict__ chunk_ids, const double* __restrict__ chunk_rates,
+    const float* __restrict__ temps, int* __restrict__ out_ids) {
+  constexpr int kChunks = Inkling2DeviceWorkspace::kSampleChunks;
+  const int r = int(blockIdx.x);
+  if (out_ids[r] < 0 || !(temps[r] > 0.0f)) return;
+  const int lane = int(threadIdx.x);
+  int best_id = chunk_ids[r * kChunks + lane];
+  double best_rate = chunk_rates[r * kChunks + lane];
+#pragma unroll
+  for (int m = 1; m < 32; m <<= 1) {
+    const double orate = __shfl_xor(best_rate, m);
+    const int oid = __shfl_xor(best_id, m);
+    if (oid >= 0 && (best_id < 0 || orate > best_rate || (orate == best_rate && oid < best_id))) {
+      best_rate = orate;
+      best_id = oid;
+    }
+  }
+  if (lane == 0 && best_id >= 0) out_ids[r] = best_id;
+}
+
+inline std::vector<int> SampleLogitsOnGpu(
+    Inkling2DeviceWorkspace& ws, int n_rows, int vocab, int stride,
+    const uint64_t* seeds, const uint64_t* positions, const float* temps, bool any_sampled,
+    hipStream_t stream) {
+  if (n_rows <= 0 || n_rows > Inkling2DeviceWorkspace::kSampleMaxRows || vocab <= 0 || stride < vocab) {
+    throw std::invalid_argument("inkling2: invalid GPU sampling dimensions");
+  }
+  struct SampleSyncGuard {
+    hipStream_t s;
+    bool active = true;
+    ~SampleSyncGuard() {
+      if (active) (void)hipStreamSynchronize(s);
+    }
+  } guard{stream};
+  InklingLogitMaxChunkKernel<<<dim3(Inkling2DeviceWorkspace::kSampleChunks, n_rows), 256, 0, stream>>>(
+      ws.logits, stride, vocab, ws.sample_chunk_ids, ws.sample_chunk_vals);
+  InklingLogitMaxMergeKernel<<<n_rows, 32, 0, stream>>>(
+      ws.sample_chunk_ids, ws.sample_chunk_vals, ws.sample_out_ids);
+  if (any_sampled) {
+    HIP_OK(hipMemcpyAsync(ws.sample_seeds, seeds, size_t(n_rows) * sizeof(uint64_t), hipMemcpyHostToDevice, stream));
+    HIP_OK(hipMemcpyAsync(ws.sample_positions, positions, size_t(n_rows) * sizeof(uint64_t), hipMemcpyHostToDevice, stream));
+    HIP_OK(hipMemcpyAsync(ws.sample_temps, temps, size_t(n_rows) * sizeof(float), hipMemcpyHostToDevice, stream));
+    InklingLogitKeyedChunkKernel<<<dim3(Inkling2DeviceWorkspace::kSampleChunks, n_rows), 256, 0, stream>>>(
+        ws.logits, stride, vocab, ws.sample_out_ids, ws.sample_chunk_vals,
+        ws.sample_seeds, ws.sample_positions, ws.sample_temps,
+        ws.sample_chunk_ids, ws.sample_chunk_rates);
+    InklingLogitKeyedMergeKernel<<<n_rows, 32, 0, stream>>>(
+        ws.sample_chunk_ids, ws.sample_chunk_rates, ws.sample_temps, ws.sample_out_ids);
+  }
+  HIP_OK(hipGetLastError());
+  std::vector<int> out(static_cast<size_t>(n_rows));
+  HIP_OK(hipMemcpyAsync(out.data(), ws.sample_out_ids, size_t(n_rows) * sizeof(int), hipMemcpyDeviceToHost, stream));
+  HIP_OK(hipStreamSynchronize(stream));
+  guard.active = false;
+  return out;
 }
 
 }  // namespace crucible::inkling2

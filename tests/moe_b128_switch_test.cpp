@@ -23,16 +23,11 @@ int main() {
   for (const char* bad : {"", "4", "5", "6", "7", "8", "9", "10", "11", "14", "20", "24", "25", "-1", "01", "012",
                           "013", "on", "off", "3 ", " 3", "12 ", "13 ", "30", "120", "130"})
     assert(ResolveMoeB128(bad) == -1);
-  // The unfused stream-grid kernel serves passes of 2..16 rows (2..32 on Qwen4); modes 3, 12, and 13 need ctl words.
+  // The unfused stream-grid kernel serves passes of 2..32 rows; modes 3, 12, and 13 need ctl words.
   for (int m : {3, 12, 13}) {
-#ifdef QWEN4_MODEL_TARGET
     assert(MoeB128UsesStreamGrid(m, 2) && MoeB128UsesStreamGrid(m, 8) && MoeB128UsesStreamGrid(m, 16) &&
            MoeB128UsesStreamGrid(m, 24) && MoeB128UsesStreamGrid(m, 32) &&
            !MoeB128UsesStreamGrid(m, 1) && !MoeB128UsesStreamGrid(m, 33) && MoeSgCtlNeeded(m));
-#else
-    assert(MoeB128UsesStreamGrid(m, 2) && MoeB128UsesStreamGrid(m, 8) && MoeB128UsesStreamGrid(m, 16) &&
-           !MoeB128UsesStreamGrid(m, 1) && !MoeB128UsesStreamGrid(m, 17) && MoeSgCtlNeeded(m));
-#endif
   }
   // Unified fused-stage stream-grid kernel serves R = 1..4 in mode 13 only.
   for (int r = 1; r <= kMoeSgStageMaxR; ++r) {
@@ -69,11 +64,11 @@ int main() {
   static_assert(MoeSgGridCap(3, 4) == 0 && MoeSgGridCap(3, 12) == 0);
 #else
   for (int m : {12, 13}) {
-    assert(MoeSgModeShape(m).depth == 5 && MoeSgModeShape(m).np == 3 && MoeSgModeShape(m).waves == 6);
+    assert(MoeSgModeShape(m).depth == 5 && MoeSgModeShape(m).np == 2 && MoeSgModeShape(m).waves == 6);
     assert(MoeSgModeShape(m).opt == (20 << 8 | 27) && MoeSgModeShape(m).grid == 50);
-    assert(MoeSgModeShape(m).cbd == 1 && MoeSgModeShape(m).packed_grid == 0);
+    assert(MoeSgModeShape(m).cbd == 2 && MoeSgModeShape(m).packed_grid == 60);
     assert(MoeSgGridCap(m, 1) == 50 && MoeSgGridCap(m, 2) == 50 && MoeSgGridCap(m, 8) == 50);
-    assert(MoeSgGridCap(m, 9) == 0 && MoeSgGridCap(m, 16) == 0);
+    assert(MoeSgGridCap(m, 9) == 60 && MoeSgGridCap(m, 16) == 60 && MoeSgGridCap(m, 32) == 60);
   }
   static_assert(MoeSgGridCap(3, 4) == 0);
 #endif

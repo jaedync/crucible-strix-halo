@@ -226,24 +226,16 @@
       }
     }
     Mark("hc_mix");
-#ifdef QWEN4_MODEL_TARGET
-    // Qwen4 (kHidden=2048): DraftQGemvKernel<2|4, 1|2|4|8> has 0 spills and reads 38 MB vs 101-268 MB full draft head.
+    // DraftQGemvKernel<2|4, 1|2|4|8> has 0 spills under ROCm 10.2 on both Qwen4 and Flash-Next.
     if (draft_q_ && n <= kMaxStreams) {
       const Group& head=DraftGroup(n);
       LinInKernel<<<(head.nin+7)/8,256>>>(head.d_jobs,head.d_in,head.nin);
       draft_q_->Score(head.jobs[0].xh,n,logits_,draft_blocks_,choice_);
+#ifdef QWEN4_MODEL_TARGET
     } else if (m_.head.IsBf16() && bf16_draft_q_ && n <= kMaxStreams) {
       bf16_draft_q_->Score(x_,xh_,n,logits_,draft_blocks_,choice_);
-    } else {
-#else
-    if (draft_q_ && n == 1) {
-      // CRUCIBLE_DRAFT_HEAD=q4|q2: the block head's input transform, then the low-bit head (draft_quant.h). One row
-      // only: for 2..8 rows the EXL3 group reads its tiles once for all rows, and the coarse pass spills (draft-cost.md).
-      const Group& head=DraftGroup(n);
-      LinInKernel<<<(head.nin+7)/8,256>>>(head.d_jobs,head.d_in,head.nin);
-      draft_q_->Score(head.jobs[0].xh,n,logits_,draft_blocks_,choice_);
-    } else {
 #endif
+    } else {
 #ifdef QWEN4_MODEL_TARGET
       if (m_.head.IsBf16())
         qwen4::LaunchBf16DraftLinear(m_.head.bf16,draft_blocks_,draft_head_.O,x_,kHidden,logits_,draft_head_.O,n,
@@ -302,11 +294,14 @@
       const dim3 grid(kGdnHeads,unsigned(verify_spans_.size()));
       const auto& last=verify_spans_.back();
       int gdn_sc = G.state_cache;
-#ifdef QWEN4_MODEL_TARGET
-      // At >=8 packed spans, one GDN layer's FP32 state R+W is >=32 MiB (Strix Halo MALL size).
       // Streaming loads and stores (state_cache=6, bitwise equal) keep EXL3 weights and HC tables hot in MALL.
+      // Qwen4: at >=8 packed spans, one GDN layer's state R+W exceeds or approaches the 32 MiB Strix Halo MALL
+      // (FP32 >=32 MiB, BF16 >=16..33.5 MiB). Flash-Next: 48 V heads (3 MiB FP32 / 1.5 MiB BF16 per stream); >=4 spans.
       static const bool gdn_sc_override = crucible::SwitchText("CRUCIBLE_STATE_CACHE") != nullptr;
-      if (!gdn_sc_override && !gdn_state_bf16_ && grid.y >= 8u) gdn_sc = 6;
+#ifdef QWEN4_MODEL_TARGET
+      if (!gdn_sc_override && grid.y >= 8u) gdn_sc = 6;
+#else
+      if (!gdn_sc_override && grid.y >= 4u) gdn_sc = 6;
 #endif
       if (pend_rows_!=kMaxRows) LaunchGdnSpan(GdnSpanPackedArgs{args},grid,gdn_sc,0,gdn_state_bf16_);
       else if (!loop_ab_delta_active_ && GdnVerifyOn(last.row+last.rows)) LaunchGdnVerify(args,grid.y,gdn_sc,0,gdn_state_bf16_);

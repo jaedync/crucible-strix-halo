@@ -15,12 +15,11 @@ n-gram table are options at the end.
 | Machine | Ryzen AI Max+ 395 with Radeon 8060S (gfx1151) and 128 GB of memory. A 96 GB machine (88 GiB to 120 GiB) runs the 3.05 pack with 2 sessions of 262,144 tokens. Other machines are not supported. |
 | Download | About 107 GB (the 4.05 pack). The 3.05 pack is about 85 GB, the 4.18 pack about 122 GB. |
 | Disk | About 110 GB for the pack (90 GB for 3.05, 125 GB for 4.18), plus up to 200 GiB (215 GB) for the conversation cache. Use an SSD. |
-| Time | One command: the pack download, plus about 1 to 2 minutes (it downloads the server and four plugins). Steps 3 to 6 by hand: the download, plus a build of about 16 minutes with the ROCm 7.2.4 compiler. |
+| Time | One command: the pack download, plus about 1 to 2 minutes (it downloads the server and four plugins). Steps 3 to 6 by hand: the download, plus a source build with ROCm 10.2+. |
 
 ## One command
 
-Use ROCm 10.2 (recommended) or ROCm 7.2.4 for a source build. The release engine runs on ROCm 10.2, 10.1 and 7.2.4.
-The machine needs GPU access (step 1 below). Without ROCm, use the private runtime that setup offers below:
+Use ROCm 10.2+ for both the release engine and source builds. If the machine has no ROCm or runs an older system ROCm (such as 7.x), use the isolated private ROCm 10.2 runtime that setup offers below (`./crucible setup --private-runtime yes`):
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/jaedync/crucible-strix-halo/main/install.sh | bash
@@ -41,7 +40,7 @@ What the one command checks for steps 1 and 2:
 
 - The installer checks the tools (`git`, `curl`, `python3`, `sha256sum`) and the libraries of the engine.
   It does not install ROCm. It does not change the kernel command line (only setup can, after you type yes: see step 2).
-- Setup then prints `[check] done: N of N checks without a failure`. The checks cover the Linux system, the ROCm version (10.2, 10.1 and 7.2.4 pass with no message; an older or unknown version is a warning), `rocminfo` with `gfx1151`, access to `/dev/kfd` and a
+- Setup then prints `[check] done: N of N checks without a failure`. The checks cover the Linux system, the ROCm version (10.2+ passes with no message; older or unknown versions print a warning and offer `./crucible setup --private-runtime yes`), `rocminfo` with `gfx1151`, access to `/dev/kfd` and a
   render node (the result of the `groups` check of step 1), 120 GiB or more of memory, and the GPU memory limit
   (`mem_info_gtt_total` is 130 GB or more, the check of step 2). They also cover free GPU memory, disk space, the state
   folder and the port.
@@ -89,7 +88,7 @@ The best way is to install the current ROCm from your system (step 1). If the ma
 the other way. It asks once (the default is yes):
 
 ```text
-No HIP runtime (ROCm) was found on this machine. Setup can download a private copy of the ROCm 10.1 runtime for Crucible:
+No HIP runtime (ROCm) was found on this machine. Setup can download a private copy of the ROCm 10.2 runtime for Crucible:
 90 MB from stable.repo.amd.com, into <install folder>/.crucible/rocm-runtime. It needs no root and changes no system package.
 ```
 
@@ -122,7 +121,7 @@ same install in single steps, for a person or an agent that does not use the scr
 
 ## Step 1: ROCm, the HIP compiler and GPU access
 
-Install ROCm 10.2 (or 7.2.4) for a source build. The release engine runs on ROCm 10.2, 10.1 and 7.2.4, and setup passes them with no message.
+Install ROCm 10.2+ for a source build or to use system ROCm directly. On systems with older ROCm (such as 7.x) or no system ROCm, use `./crucible setup --private-runtime yes` for an isolated ROCm 10.2 runtime.
 The engine needs the HIP runtime. A source build (step 4) also needs the HIP compiler. It uses no ROCm libraries (no rocBLAS, no
 hipBLAS). The tested system is Arch Linux with kernel 7.2.
 
@@ -150,7 +149,7 @@ Then log out and log in again (or restart).
 **Check:**
 
 ```sh
-pacman -Q hip-runtime-amd                      # Arch: expect a version, for example 7.2.4-1
+pacman -Q hip-runtime-amd                      # Arch: check installed HIP runtime version (ROCm 10.2+ or use --private-runtime yes)
 /opt/rocm/bin/hipcc --version | head -1
 /opt/rocm/bin/rocminfo | grep -m1 -o gfx1151   # expect: gfx1151
 groups                                         # expect: render and video in the list
@@ -235,8 +234,7 @@ Building from source requires Rust (`cargo` 1.91 or newer) and the C++20/ROCm to
 make && make crucible
 ```
 
-The build uses one compile job and takes about 16 minutes with the ROCm 7.2.4 compiler. More jobs (`make -j2`) need more
-memory; see [BUILD](BUILD.md).
+The build uses one compile job by default. More jobs (`make -j2`) need more memory; see [BUILD](BUILD.md).
 
 With a ROCm 10.2 compiler, `make` builds with plain `hipcc` (or CMake/Ninja builds the modular per-family plugins). `ALLOW_ROCM10=1` is still accepted and has no effect.
 
@@ -246,7 +244,7 @@ Fallback: if `make` stops with `argument facts drift` (another ROCm build), run 
 **Check:**
 
 ```sh
-test -x build/engine/crucible && build/crucible --version   # expect: crucible 0.44.22 or newer
+test -x build/engine/crucible && build/crucible --version   # expect: crucible 0.44.23 or newer
 ```
 
 ## Step 5: download the 4.05 pack

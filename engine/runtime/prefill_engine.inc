@@ -319,12 +319,8 @@ void Engine::PrefillBlock(int li, const Layer& L, const PrefillLayer& P, int R, 
   const bool bf16_attn = L.attn ? L.qsa.k.IsBf16() : L.gdn.qkv.IsBf16();
   // The micro, eager, and WY WMMA scans read and write S_true only.
   const bool use_wy_wmma =
-#ifdef QWEN4_MODEL_TARGET
       !L.attn && !cache_only && !NumericsExact() && !pf_gdn_micro_ && !prefill::GdnEager() &&
       pf_gdn_prog_ && prefill::GdnWyWmmaFits();
-#else
-      false;
-#endif
   // GDN q/k prep in the input GEMM epilogue, on the vscan path (not micro, not eager).
   const bool gdn_epi=!bf16_attn && !L.attn && !cache_only && !pf_gdn_micro_ && !prefill::GdnEager() &&
                      P.input.fused && !loop_qkv_lora;
@@ -344,13 +340,8 @@ void Engine::PrefillBlock(int li, const Layer& L, const PrefillLayer& P, int R, 
   } else
 #endif
   if (gdn_epi)
-#ifdef QWEN4_MODEL_TARGET
     P.input.Run(true,true,lin,false,half_x ? pf_x_ : nullptr,
                 prefill::GdnPrepEpi{qkv_,pf_gdn_.q,pf_gdn_.k,L.gdn.conv,R,use_wy_wmma,!NumericsExact(),pf_cut_.cut});
-#else
-    P.input.Run(true,true,lin,false,half_x ? pf_x_ : nullptr,
-                prefill::GdnPrepEpi{qkv_,pf_gdn_.q,pf_gdn_.k,L.gdn.conv,R});
-#endif
   else P.input.Run(true,true,lin,false,half_x ? pf_x_ : nullptr);
   if (loop_active_passes_ > 0 && li < kLayers) {
     auto add_in = [&](float* dst, int dst_ld, LoopTarget t) {
@@ -405,12 +396,7 @@ void Engine::PrefillBlock(int li, const Layer& L, const PrefillLayer& P, int R, 
       if (direct) { a.pack_rows=R; a.pack_off=o; }
       a.q+=(size_t)o*kQsaQWidth; a.k+=(size_t)o*kQsaKvWidth; a.v+=(size_t)o*kQsaKvWidth; a.idx+=(size_t)o*kQsaIdxWidth;
       const auto mark=[&](const char* n) { Mark(n); };
-      const bool use_union8 =
-#ifdef QWEN4_MODEL_TARGET
-          !NumericsExact() && !pf_split_;
-#else
-          false;
-#endif
+      const bool use_union8 = !NumericsExact() && !pf_split_;
       const prefill::QsaPrefill qp{a,pf_context_,pf_qhi_,pf_qlo_,pf_qsa_select_,use_union8};
       if (pf_qsa_union_.list) prefill::LaunchQsaPrefillUnion(qp,pf_qsa_union_,mark,nullptr,skip);
       else prefill::LaunchQsaPrefill(qp,mark,nullptr,skip);
@@ -442,9 +428,7 @@ void Engine::PrefillBlock(int li, const Layer& L, const PrefillLayer& P, int R, 
                direct ? out : out+(size_t)o*kGdnValueWidth,sequence_->gpend.at(sli),pos0+o,n,0,n};
       if (direct) { a.input.pack_rows=R; a.input.pack_off=o; }
       a.ab_logits=pf_ab_+(size_t)o*(2*kGdnHeads); a.chunks=(n+63)/64;
-#ifdef QWEN4_MODEL_TARGET
       a.qk_fp16=use_wy_wmma;
-#endif
       return a;
     };
     const int halo=gdn_epi ? (P.input.half ? 128 : P.input.shape.rm*16) : 0;
@@ -455,13 +439,10 @@ void Engine::PrefillBlock(int li, const Layer& L, const PrefillLayer& P, int R, 
         // GdnPrepEpi wrote q and k per whole part: a piece reads them from its row in the part (qk_rows).
         const size_t part=(size_t)(piece.part/kPrefillCoreRows)*prefill::kGdnPrepPartFloats;
         const size_t row_off=(size_t)(o-piece.part)*128;
-#ifdef QWEN4_MODEL_TARGET
         if (a.qk_fp16) {
           a.q=reinterpret_cast<float*>(reinterpret_cast<__half*>(pf_gdn_.q)+part+row_off);
           a.k=reinterpret_cast<float*>(reinterpret_cast<__half*>(pf_gdn_.k)+part+row_off);
-        } else
-#endif
-        {
+        } else {
           a.q=pf_gdn_.q+part+row_off;
           a.k=pf_gdn_.k+part+row_off;
         }
@@ -470,13 +451,10 @@ void Engine::PrefillBlock(int li, const Layer& L, const PrefillLayer& P, int R, 
           // The halo rows of the whole part, from the history at the part start (before its first piece's scan).
           if (o==piece.part) {
             auto w=args(o,piece.part_rows);
-#ifdef QWEN4_MODEL_TARGET
             if (w.qk_fp16) {
               w.q=reinterpret_cast<float*>(reinterpret_cast<__half*>(pf_gdn_.q)+part);
               w.k=reinterpret_cast<float*>(reinterpret_cast<__half*>(pf_gdn_.k)+part);
-            } else
-#endif
-            {
+            } else {
               w.q=pf_gdn_.q+part; w.k=pf_gdn_.k+part;
             }
             prefill::LaunchGdnPrepQkHalo(w,nullptr,halo);
@@ -946,12 +924,7 @@ void Engine::PrefillBlockBatch(int li, const Layer& L, const PrefillLayer& P, co
       a.k += (size_t)o * kQsaKvWidth;
       a.v += (size_t)o * kQsaKvWidth;
       a.idx += (size_t)o * kQsaIdxWidth;
-      const bool use_union8 =
-#ifdef QWEN4_MODEL_TARGET
-          !NumericsExact() && !pf_split_;
-#else
-          false;
-#endif
+      const bool use_union8 = !NumericsExact() && !pf_split_;
       const prefill::QsaPrefill qp{a, pf_context_, pf_qhi_, pf_qlo_, pf_qsa_select_, use_union8};
       if (pf_qsa_union_.list) prefill::LaunchQsaPrefillUnion(qp, pf_qsa_union_, mark, nullptr, 0);
       else prefill::LaunchQsaPrefill(qp, mark, nullptr, 0);
@@ -961,11 +934,7 @@ void Engine::PrefillBlockBatch(int li, const Layer& L, const PrefillLayer& P, co
     LaunchDenseHalf(L.gdn.ab, 2 * kGdnHeads, pf_x_, pf_ab_, 2 * kGdnHeads, R);
     Mark("gdn_ab");
     const bool use_wy_wmma =
-#ifdef QWEN4_MODEL_TARGET
         !NumericsExact() && !pf_gdn_micro_ && !prefill::GdnEager() && pf_gdn_prog_ && prefill::GdnWyWmmaFits();
-#else
-        false;
-#endif
     const bool lazy = !use_wy_wmma && !pf_gdn_micro_ && !prefill::GdnEager() && pf_gdn_.anchor > 0;
     for (size_t i = 0; i < spans.size(); ++i) {
       SelectStream(spans[i].stream);
@@ -982,9 +951,7 @@ void Engine::PrefillBlockBatch(int li, const Layer& L, const PrefillLayer& P, co
       if (pf_gdn_micro_) prefill::LaunchGdnMicro(a, pf_y_);
       else if (use_wy_wmma) {
         a.anchor = 0;
-#ifdef QWEN4_MODEL_TARGET
         a.qk_fp16 = true;
-#endif
         prefill::LaunchGdnWyWmma(a, pf_gdn_prog_, ++pf_gdn_gen_ ? pf_gdn_gen_ : ++pf_gdn_gen_, nullptr, 0);
       } else if (pf_gdn_prog_) prefill::LaunchGdnScanGate(a, pf_gdn_prog_, ++pf_gdn_gen_ ? pf_gdn_gen_ : ++pf_gdn_gen_, nullptr, 0);
       else prefill::LaunchGdnLanes(a, nullptr, true, 0);

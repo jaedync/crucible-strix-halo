@@ -2059,7 +2059,11 @@ int main() {
     assert(crucible::kArDecoders == 8 && crucible::kBatchedMtpDecoders == 9);
     for (int c = 1; c <= 3; ++c) assert(crucible::PackedPassRowCap(16, 4, c) == 8);
     for (int c = 4; c <= 7; ++c) assert(crucible::PackedPassRowCap(16, 4, c) == 16);
+#ifdef QWEN4_MODEL_TARGET
     assert(crucible::PackedPassRowCap(16, 4, 8) == 16);
+#else
+    assert(crucible::PackedPassRowCap(16, 4, 8) == crucible::kPackedRows);
+#endif
     assert(crucible::PackedPassRowCap(8, 4, 8) == 8);
 #ifdef QWEN4_MODEL_TARGET
     for (int c = 9; c <= 16; ++c) {
@@ -2147,7 +2151,7 @@ int main() {
         assert(width == crucible::kPackedRows);
         assert(want_calls > want_before);
       } else if (ids.size() >= size_t(crucible::kWideDecoders)) {
-        assert(width == 16);
+        assert(width == expected_cap);
         assert(want_calls > want_before);
         if (ids.size() == 8) saw_c8 = true;
         if (ids.size() == 4) saw_c4_spec = true;

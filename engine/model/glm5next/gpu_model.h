@@ -543,7 +543,31 @@ inline bool RunMoeSublayerGpu(const Glm5NextGeometry& g, const Glm5NextDeviceMoe
          !moe.shared.gate.bias && !moe.shared.up.bias && (H % 128) == 0 && (sw % 128) == 0 &&
          (((a_blks / split_s) & 7) == 0) && ws.exl3.done != nullptr &&
          static_cast<size_t>(2 * sw_groups) <= (ws.exl3.max_io / 128u) && part_need <= part_cap && lds_sh <= 49152u);
-    if (fused_sh_gu) {
+    const size_t lds_sh_stag = CheckedMulBytes(static_cast<size_t>(T) * static_cast<size_t>(a_blks) * 8u, sizeof(uint32_t));
+    const bool fast_sh_gu_k6 =
+        (!crucible::NumericsExact() && (T >= 1 && T <= 4) && moe.shared.gate.IsExl3() && moe.shared.up.IsExl3() &&
+         moe.shared.gate.k == 6 && moe.shared.up.k == 6 && !moe.shared.gate.bias && !moe.shared.up.bias &&
+         (H % 128) == 0 && (sw % 128) == 0 && ((a_blks & 7) == 0) && lds_sh_stag <= 32768u);
+    if (fast_sh_gu_k6) {
+      const dim3 sh_grid(static_cast<unsigned>(std::min(40, 2 * sw_groups)));
+      if (T == 4) {
+        hipLaunchKernelGGL(Glm5NextSharedGateUpStagB128K6Kernel<4>, sh_grid, dim3(256), lds_sh_stag, stream,
+                           moe.shared.gate.tiles, moe.shared.gate.suh, moe.shared.gate.svh, moe.shared.up.tiles,
+                           moe.shared.up.suh, moe.shared.up.svh, d_in_txh, ws.mlp_g, ws.mlp_u, H, sw);
+      } else if (T == 3) {
+        hipLaunchKernelGGL(Glm5NextSharedGateUpStagB128K6Kernel<3>, sh_grid, dim3(256), lds_sh_stag, stream,
+                           moe.shared.gate.tiles, moe.shared.gate.suh, moe.shared.gate.svh, moe.shared.up.tiles,
+                           moe.shared.up.suh, moe.shared.up.svh, d_in_txh, ws.mlp_g, ws.mlp_u, H, sw);
+      } else if (T == 2) {
+        hipLaunchKernelGGL(Glm5NextSharedGateUpStagB128K6Kernel<2>, sh_grid, dim3(256), lds_sh_stag, stream,
+                           moe.shared.gate.tiles, moe.shared.gate.suh, moe.shared.gate.svh, moe.shared.up.tiles,
+                           moe.shared.up.suh, moe.shared.up.svh, d_in_txh, ws.mlp_g, ws.mlp_u, H, sw);
+      } else {
+        hipLaunchKernelGGL(Glm5NextSharedGateUpStagB128K6Kernel<1>, sh_grid, dim3(256), lds_sh_stag, stream,
+                           moe.shared.gate.tiles, moe.shared.gate.suh, moe.shared.gate.svh, moe.shared.up.tiles,
+                           moe.shared.up.suh, moe.shared.up.svh, d_in_txh, ws.mlp_g, ws.mlp_u, H, sw);
+      }
+    } else if (fused_sh_gu) {
       const dim3 sh_grid(static_cast<unsigned>(sw_groups), static_cast<unsigned>(split_s), 2u);
       if (T == 4) {
         hipLaunchKernelGGL(Glm5NextSharedGateUpFusedGemvKernel<4>, sh_grid, dim3(256), lds_sh, stream,
@@ -790,7 +814,11 @@ inline bool RunMoeSublayerGpu(const Glm5NextGeometry& g, const Glm5NextDeviceMoe
         if (prof) prof->Start();
         const dim3 gu_grid(static_cast<unsigned>(2 * (I / 128)), static_cast<unsigned>(tk * s_gu), 1u);
         if (moe.has_half_experts) {
-          if (moe.all_k25 && tc <= 4) {
+          if (!crucible::NumericsExact() && moe.all_k25 && s_gu == 1 && (H % 256) == 0) {
+            hipLaunchKernelGGL(Glm5NextMoeK25DedupFastKernel, dim3(40u), dim3(256), 0, stream,
+                               moe.d_experts, ws.moe_dedup_buckets, ws.moe_dedup_count, ws.moe_xh_g, ws.moe_xh_u,
+                               ws.moe_part_g, ws.moe_part_u, H, I, 0);
+          } else if (moe.all_k25 && tc <= 4) {
             hipLaunchKernelGGL((Glm5NextMoeDedupHalfGemvKernel<4, true>), gu_grid, dim3(256), lds_h_dedup_half,
                                stream, moe.d_experts, ws.moe_dedup_buckets, ws.moe_dedup_count, ws.moe_xh_g, ws.moe_xh_u,
                                ws.moe_part_g, ws.moe_part_u, H, I, 0, s_gu);
@@ -820,8 +848,15 @@ inline bool RunMoeSublayerGpu(const Glm5NextGeometry& g, const Glm5NextDeviceMoe
         // Stage 1b: Fused gate (z=0) + up (z=1) EXL3 GEMV across all active experts with K-split s_gu.
         const dim3 gu_grid(static_cast<unsigned>(I / 128), static_cast<unsigned>(tk * s_gu), 2u);
         if (moe.has_half_experts) {
-          hipLaunchKernelGGL(Glm5NextMoeExl3HalfGemvKernel, gu_grid, dim3(256), lds_h, stream, moe.d_experts,
-                             ids_c, ws.moe_xh_g, ws.moe_xh_u, ws.moe_part_g, ws.moe_part_u, H, I, 0, s_gu);
+          if (!crucible::NumericsExact() && moe.all_k25 && s_gu == 1 && (H % 256) == 0) {
+            const unsigned ar_g = static_cast<unsigned>(std::min(80, tk * 2 * (I / 128)));
+            hipLaunchKernelGGL(Glm5NextMoeK25ArFastKernel, dim3(ar_g), dim3(256), 0, stream,
+                               moe.d_experts, ids_c, tk, ws.moe_xh_g, ws.moe_xh_u,
+                               ws.moe_part_g, ws.moe_part_u, H, I, 0);
+          } else {
+            hipLaunchKernelGGL(Glm5NextMoeExl3HalfGemvKernel, gu_grid, dim3(256), lds_h, stream, moe.d_experts,
+                               ids_c, ws.moe_xh_g, ws.moe_xh_u, ws.moe_part_g, ws.moe_part_u, H, I, 0, s_gu);
+          }
         }
         if (moe.has_int_experts) {
           hipLaunchKernelGGL(Glm5NextMoeExl3IntGemvKernel, gu_grid, dim3(256), lds_h, stream, moe.d_experts, ids_c,
@@ -843,7 +878,11 @@ inline bool RunMoeSublayerGpu(const Glm5NextGeometry& g, const Glm5NextDeviceMoe
       const dim3 dn_grid(static_cast<unsigned>(H / 128), static_cast<unsigned>(tk * s_dn), 1u);
       if (use_dedup) {
         if (moe.has_half_experts) {
-          if (moe.all_k25 && tc <= 4) {
+          if (!crucible::NumericsExact() && moe.all_k25 && s_dn == 1 && (I % 256) == 0 && tc <= 4) {
+            hipLaunchKernelGGL(Glm5NextMoeK25DedupFastKernel, dim3(40u), dim3(256), 0, stream,
+                               moe.d_experts, ws.moe_dedup_buckets, ws.moe_dedup_count, ws.moe_xh_d, ws.moe_xh_d,
+                               ws.moe_part_d, ws.moe_part_d, I, H, 1);
+          } else if (moe.all_k25 && tc <= 4) {
             hipLaunchKernelGGL((Glm5NextMoeDedupHalfGemvKernel<4, true>), dn_grid, dim3(256), lds_i_dedup_half,
                                stream, moe.d_experts, ws.moe_dedup_buckets, ws.moe_dedup_count, ws.moe_xh_d, ws.moe_xh_d,
                                ws.moe_part_d, ws.moe_part_d, I, H, 1, s_dn);
@@ -868,8 +907,15 @@ inline bool RunMoeSublayerGpu(const Glm5NextGeometry& g, const Glm5NextDeviceMoe
         }
       } else {
         if (moe.has_half_experts) {
-          hipLaunchKernelGGL(Glm5NextMoeExl3HalfGemvKernel, dn_grid, dim3(256), lds_i, stream, moe.d_experts,
-                             ids_c, ws.moe_xh_d, ws.moe_xh_d, ws.moe_part_d, ws.moe_part_d, I, H, 1, s_dn);
+          if (!crucible::NumericsExact() && moe.all_k25 && s_dn == 1 && (I % 256) == 0) {
+            const unsigned ar_d = static_cast<unsigned>(std::min(40, tk * (H / 128)));
+            hipLaunchKernelGGL(Glm5NextMoeK25ArFastKernel, dim3(ar_d), dim3(256), 0, stream,
+                               moe.d_experts, ids_c, tk, ws.moe_xh_d, ws.moe_xh_d,
+                               ws.moe_part_d, ws.moe_part_d, I, H, 1);
+          } else {
+            hipLaunchKernelGGL(Glm5NextMoeExl3HalfGemvKernel, dn_grid, dim3(256), lds_i, stream, moe.d_experts,
+                               ids_c, ws.moe_xh_d, ws.moe_xh_d, ws.moe_part_d, ws.moe_part_d, I, H, 1, s_dn);
+          }
         }
         if (moe.has_int_experts) {
           hipLaunchKernelGGL(Glm5NextMoeExl3IntGemvKernel, dn_grid, dim3(256), lds_i, stream, moe.d_experts, ids_c,
