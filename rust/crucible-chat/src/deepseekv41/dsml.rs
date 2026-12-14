@@ -1,0 +1,2110 @@
+//! Spaced DSML markup scanner, JSON-schema typed parameter coercion, whole-reply parser,
+//! incremental chunk-split-invariant streaming extractor, and `ToolOutput`/`ToolCallStream`
+//! (`Flavor::DeepseekV41`) integration.
+use crate::deepseekv41::{EOS, THINK_END};
+use crate::pyjson::{self, DumpOptions, Duplicates, LoadOptions};
+use crate::pystr;
+use crate::tools::frame::Definitions;
+use crate::tools::output::{call_value, pass_name, tool_calls_delta, unchecked, Soft};
+use crate::tools::schema::{json_value, matches, nested_past_limit, resolve, TypeSet, WorkBudget};
+use crate::tools::{dict_get, malformed, new_call_id, ToolError, ToolResult, EMPTY_DICT};
+use crate::value::{Dict, Value};
+use std::collections::{HashMap, HashSet};
+
+const MARK: &str = "<\u{ff5c}DSML\u{ff5c}";
+const MARK_CLOSE: &str = "</\u{ff5c}DSML\u{ff5c}";
+const BLOCK_NAMES: [&str; 3] = ["calls", "tool_calls", "function_calls"];
+const BLOCK_OPEN_TAILS: [&str; 3] = ["calls>", "tool_calls>", "function_calls>"];
+const MAX_ATTR_NAME_CHARS: usize = 256;
+const MAX_TAG_SPACE: usize = 64;
+// Maximum byte length of `</｜DSML｜\s?parameter>` (12 + 4-byte Unicode space + 10 = 26).
+const PARAM_CLOSE_LOOKBACK: usize = MARK_CLOSE.len() + 4 + "parameter>".len();
+
+fn floor_char_boundary(s: &str, i: usize) -> usize {
+    let mut pos = i.min(s.len());
+    while pos > 0 && !s.is_char_boundary(pos) {
+        pos -= 1;
+    }
+    pos
+}
+
+/// Scan a quoted DSML attribute value (`name="..."`), rejecting structural delimiters and newlines
+/// and enforcing [`MAX_ATTR_NAME_CHARS`] Unicode scalar values so malformed tags fail fast instead
+/// of stalling on `Probe::More`.
+fn scan_attr_name(t: &str, start: usize, allow_empty: bool) -> Probe<(usize, &str)> {
+    let mut chars = 0usize;
+    for (off, ch) in t[start..].char_indices() {
+        if ch == '"' {
+            if off == 0 && !allow_empty {
+                return Probe::No;
+            }
+            return Probe::Ok((start + off, &t[start..start + off]));
+        }
+        if matches!(ch, '<' | '>' | '\r' | '\n') {
+            return Probe::No;
+        }
+        chars += 1;
+        if chars > MAX_ATTR_NAME_CHARS {
+            return Probe::No;
+        }
+    }
+    Probe::More
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Span {
+    pub start: usize,
+    pub end: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InvokeHead {
+    pub span: Span,
+    pub name: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParamHead {
+    pub start: usize,
+    pub end: usize,
+    pub name: String,
+    pub is_string: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Got {
+    Ok,
+    No,
+    More,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Step {
+    got: Got,
+    at: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Probe<T> {
+    Ok(T),
+    No,
+    More,
+}
+
+fn first_space_len(s: &str, at: usize) -> usize {
+    s.get(at..).and_then(|rest| rest.chars().next()).filter(|&c| pystr::is_space(c)).map_or(0, char::len_utf8)
+}
+
+fn skip_spaces(s: &str, mut at: usize) -> Option<usize> {
+    let start = at;
+    while let Some(ch) = s.get(at..).and_then(|r| r.chars().next()) {
+        if !pystr::is_space(ch) {
+            break;
+        }
+        at += ch.len_utf8();
+        if at - start > MAX_TAG_SPACE {
+            return None;
+        }
+    }
+    Some(at)
+}
+
+fn mark_at(s: &str, i: usize, close: bool) -> Option<usize> {
+    let m = if close { MARK_CLOSE } else { MARK };
+    s.get(i..)?.starts_with(m).then_some(i + m.len())
+}
+
+fn spaced_word(s: &str, at: usize, names: &[&str]) -> Option<usize> {
+    let sp = first_space_len(s, at);
+    let starts = if sp > 0 { [at + sp, at] } else { [at, at] };
+    let count = if sp > 0 { 2 } else { 1 };
+    for &from in &starts[..count] {
+        if let Some(rest) = s.get(from..) {
+            for &name in names {
+                if rest.starts_with(name) {
+                    return Some(from + name.len());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn word_step(t: &str, at: usize, w: &str) -> Step {
+    let have = &t[at..];
+    if have.starts_with(w) {
+        return Step { got: Got::Ok, at: at + w.len() };
+    }
+    if have.len() < w.len() && w.starts_with(have) {
+        Step { got: Got::More, at: 0 }
+    } else {
+        Step { got: Got::No, at: 0 }
+    }
+}
+
+fn spaced_step(t: &str, at: usize, names: &[&str]) -> Step {
+    if at >= t.len() {
+        return Step { got: Got::More, at: 0 };
+    }
+    let sp = first_space_len(t, at);
+    let mut more = false;
+    for &name in names {
+        let st = word_step(t, at + sp, name);
+        if st.got == Got::Ok {
+            return st;
+        }
+        more |= st.got == Got::More;
+    }
+    if sp > 0 {
+        for &name in names {
+            let st = word_step(t, at, name);
+            if st.got == Got::Ok {
+                return st;
+            }
+        }
+    }
+    Step { got: if more { Got::More } else { Got::No }, at: 0 }
+}
+
+fn spaced_char(t: &str, at: usize, plus: bool, c: u8) -> Step {
+    let Some(sp) = skip_spaces(t, at) else {
+        return Step { got: Got::No, at: 0 };
+    };
+    if sp >= t.len() {
+        return Step { got: Got::More, at: 0 };
+    }
+    if plus && sp == at {
+        return Step { got: Got::No, at: 0 };
+    }
+    if t.as_bytes()[sp] == c {
+        Step { got: Got::Ok, at: sp + 1 }
+    } else {
+        Step { got: Got::No, at: 0 }
+    }
+}
+
+fn spaced_then(t: &str, at: usize, w: &str) -> Step {
+    let Some(sp) = skip_spaces(t, at) else {
+        return Step { got: Got::No, at: 0 };
+    };
+    if sp >= t.len() {
+        return Step { got: Got::More, at: 0 };
+    }
+    if sp == at {
+        return Step { got: Got::No, at: 0 };
+    }
+    word_step(t, sp, w)
+}
+
+/// Find the first `<｜DSML｜\s?(calls|tool_calls|function_calls)>` (or `</...>` when `close`) in `s[from..to]`.
+pub fn block_tag(s: &str, from: usize, to: usize, close: bool) -> Option<Span> {
+    if from > to || to > s.len() || !s.is_char_boundary(from) || !s.is_char_boundary(to) {
+        return None;
+    }
+    let t = &s[..to];
+    let mark = if close { MARK_CLOSE } else { MARK };
+    let mut i = from;
+    while let Some(rel) = t[i..].find(mark) {
+        let p = i + rel;
+        let after_mark = mark_at(t, p, close)?;
+        if let Some(end_name) = spaced_word(t, after_mark, &BLOCK_NAMES) {
+            if t.as_bytes().get(end_name) == Some(&b'>') {
+                return Some(Span { start: p, end: end_name + 1 });
+            }
+        }
+        i = p + mark.len();
+    }
+    None
+}
+
+/// Probe `<｜DSML｜\s?(calls|tool_calls|function_calls)>` (or closing tag) at exact byte offset `p`.
+pub(crate) fn block_tag_at(t: &str, p: usize, close: bool) -> Probe<Span> {
+    let Some(after_mark) = mark_at(t, p, close) else { return Probe::No };
+    let st = spaced_step(t, after_mark, &BLOCK_OPEN_TAILS);
+    match st.got {
+        Got::Ok => Probe::Ok(Span { start: p, end: st.at }),
+        Got::More => Probe::More,
+        Got::No => Probe::No,
+    }
+}
+
+/// Probe `<｜DSML｜\s?invoke\s+name="([^"]*)"\s*>` at exact byte offset `p`.
+pub(crate) fn invoke_at(t: &str, p: usize) -> Probe<InvokeHead> {
+    let Some(n) = mark_at(t, p, false) else { return Probe::No };
+    let e = spaced_step(t, n, &["invoke"]);
+    if e.got != Got::Ok {
+        return if e.got == Got::More { Probe::More } else { Probe::No };
+    }
+    let q = spaced_then(t, e.at, "name=\"");
+    if q.got != Got::Ok {
+        return if q.got == Got::More { Probe::More } else { Probe::No };
+    }
+    let (close, name) = match scan_attr_name(t, q.at, false) {
+        Probe::Ok(found) => found,
+        Probe::More => return Probe::More,
+        Probe::No => return Probe::No,
+    };
+    let gt = spaced_char(t, close + 1, false, b'>');
+    if gt.got != Got::Ok {
+        return if gt.got == Got::More { Probe::More } else { Probe::No };
+    }
+    Probe::Ok(InvokeHead { span: Span { start: p, end: gt.at }, name: name.to_string() })
+}
+
+/// Probe `</｜DSML｜\s?invoke>` at exact byte offset `p`.
+pub(crate) fn invoke_end_at(t: &str, p: usize) -> Probe<Span> {
+    let Some(n) = mark_at(t, p, true) else { return Probe::No };
+    let st = spaced_step(t, n, &["invoke>"]);
+    match st.got {
+        Got::Ok => Probe::Ok(Span { start: p, end: st.at }),
+        Got::More => Probe::More,
+        Got::No => Probe::No,
+    }
+}
+
+/// Probe `<｜DSML｜\s?parameter\s+name="([^"]*)"\s+string="(true|false)"\s*>` at exact byte offset `p`.
+pub(crate) fn param_head_at(t: &str, p: usize) -> Probe<ParamHead> {
+    let Some(n) = mark_at(t, p, false) else { return Probe::No };
+    let e = spaced_step(t, n, &["parameter"]);
+    if e.got != Got::Ok {
+        return if e.got == Got::More { Probe::More } else { Probe::No };
+    }
+    let q = spaced_then(t, e.at, "name=\"");
+    if q.got != Got::Ok {
+        return if q.got == Got::More { Probe::More } else { Probe::No };
+    }
+    let (close, name) = match scan_attr_name(t, q.at, false) {
+        Probe::Ok(found) => found,
+        Probe::More => return Probe::More,
+        Probe::No => return Probe::No,
+    };
+    let v = spaced_then(t, close + 1, "string=\"");
+    if v.got != Got::Ok {
+        return if v.got == Got::More { Probe::More } else { Probe::No };
+    }
+    let yes = word_step(t, v.at, "true\"");
+    let no = word_step(t, v.at, "false\"");
+    let flag = if yes.got == Got::Ok {
+        yes
+    } else if no.got == Got::Ok {
+        no
+    } else if yes.got == Got::More || no.got == Got::More {
+        return Probe::More;
+    } else {
+        return Probe::No;
+    };
+    let gt = spaced_char(t, flag.at, false, b'>');
+    if gt.got != Got::Ok {
+        return if gt.got == Got::More { Probe::More } else { Probe::No };
+    }
+    Probe::Ok(ParamHead { start: p, end: gt.at, name: name.to_string(), is_string: yes.got == Got::Ok })
+}
+
+/// Find the first `</｜DSML｜\s?parameter>` in `t[from..]`.
+pub fn param_close(t: &str, from: usize) -> Option<Span> {
+    if from > t.len() || !t.is_char_boundary(from) {
+        return None;
+    }
+    let mut i = from;
+    while let Some(rel) = t[i..].find(MARK_CLOSE) {
+        let p = i + rel;
+        let after_mark = mark_at(t, p, true)?;
+        if let Some(end) = spaced_word(t, after_mark, &["parameter>"]) {
+            return Some(Span { start: p, end });
+        }
+        i = p + MARK_CLOSE.len();
+    }
+    None
+}
+
+/// Byte length of the longest proper prefix of `tag` that `text` ends with.
+pub fn partial_suffix(text: &str, tag: &str) -> usize {
+    let cap = tag.len().saturating_sub(1).min(text.len());
+    for k in (1..=cap).rev() {
+        let start = text.len() - k;
+        if text.is_char_boundary(start) && tag.starts_with(&text[start..]) {
+            return k;
+        }
+    }
+    0
+}
+
+fn is_partial_block_open(suffix: &str, single_nl: bool) -> bool {
+    if suffix.is_empty() {
+        return false;
+    }
+    // Optional leading "\n\n" separator before "<｜DSML｜..." (or single "\n" while thinking).
+    if suffix == "\n" || suffix == "\n\n" {
+        return true;
+    }
+    let body = if let Some(rest) = suffix.strip_prefix("\n\n") {
+        rest
+    } else if single_nl {
+        suffix.strip_prefix('\n').unwrap_or(suffix)
+    } else {
+        suffix
+    };
+    if body.is_empty() {
+        return true;
+    }
+    if MARK.starts_with(body) {
+        return true;
+    }
+    let Some(after) = body.strip_prefix(MARK) else {
+        return false;
+    };
+    if after.is_empty() {
+        return true;
+    }
+    let sp = first_space_len(after, 0);
+    let tail = &after[sp..];
+    if tail.is_empty() {
+        return true;
+    }
+    BLOCK_OPEN_TAILS.iter().any(|w| tail.len() < w.len() && w.starts_with(tail))
+}
+
+fn hold_block_open_mode(text: &str, single_nl: bool) -> usize {
+    // Max proper prefix: "\n\n" (2) + "<｜DSML｜" (11) + 3-byte Unicode space + "function_calls" (14) = 30 bytes.
+    const MAX_HOLD: usize = 32;
+    let cap = MAX_HOLD.min(text.len());
+    for len in (1..=cap).rev() {
+        let start = text.len() - len;
+        if !text.is_char_boundary(start) {
+            continue;
+        }
+        if is_partial_block_open(&text[start..], single_nl) {
+            return len;
+        }
+    }
+    0
+}
+
+/// Byte length of trailing `text` that can still grow into `(?:\n\n)?<｜DSML｜\s?(?:calls|tool_calls|function_calls)>`.
+pub fn hold_block_open(text: &str) -> usize {
+    hold_block_open_mode(text, false)
+}
+
+// ---- JSON-schema typed parameter coercion (matches tool_types.zig) ----
+
+fn type_of_value(v: &Value) -> TypeSet {
+    let name = match v {
+        Value::Bool(_) => "boolean",
+        Value::Int(_) | Value::Big(_) => "integer",
+        Value::Float(_) => "number",
+        Value::Str(_) => "string",
+        Value::List(_) => "array",
+        Value::Dict(_) => "object",
+        Value::Null => "null",
+    };
+    TypeSet::of(name).expect("valid JSON type name")
+}
+
+const MAX_SCHEMA_TYPE_STEPS: usize = 4096;
+
+struct SchemaTypeWalker<'a> {
+    root: Option<&'a Value>,
+    memo: HashMap<usize, Option<TypeSet>>,
+    active: HashSet<usize>,
+    steps: usize,
+    depth_cut: bool,
+}
+
+impl<'a> SchemaTypeWalker<'a> {
+    fn new(root: Option<&'a Value>) -> Self {
+        Self { root, memo: HashMap::new(), active: HashSet::new(), steps: 0, depth_cut: false }
+    }
+
+    fn walk(&mut self, prop: &'a Value, depth: usize, budget: &mut WorkBudget) -> ToolResult<Option<TypeSet>> {
+        if depth > 64 {
+            self.depth_cut = true;
+            return Ok(None);
+        }
+        if self.steps >= MAX_SCHEMA_TYPE_STEPS {
+            return Ok(None);
+        }
+        self.steps += 1;
+        let orig_key = prop as *const Value as usize;
+        if let Some(&cached) = self.memo.get(&orig_key) {
+            return Ok(cached);
+        }
+        if !self.active.insert(orig_key) {
+            return Ok(None);
+        }
+        let cut_before = self.depth_cut;
+        let res = self.walk_inner(prop, depth, budget);
+        self.active.remove(&orig_key);
+        if let Ok(val) = res {
+            if self.depth_cut == cut_before && self.steps < MAX_SCHEMA_TYPE_STEPS {
+                self.memo.insert(orig_key, val);
+            }
+        }
+        res
+    }
+
+    fn walk_inner(&mut self, prop: &'a Value, depth: usize, budget: &mut WorkBudget) -> ToolResult<Option<TypeSet>> {
+        let mut node = prop;
+        if let Some(r) = self.root {
+            if node.as_dict().is_some_and(|d| d.contains_key("$ref")) {
+                node = resolve(node, r, 0, budget)?;
+                let resolved_key = node as *const Value as usize;
+                if let Some(&cached) = self.memo.get(&resolved_key) {
+                    return Ok(cached);
+                }
+                if !self.active.insert(resolved_key) {
+                    return Ok(None);
+                }
+                let cut_before = self.depth_cut;
+                let res = self.walk_resolved(node, depth, budget);
+                self.active.remove(&resolved_key);
+                if let Ok(val) = res {
+                    if self.depth_cut == cut_before && self.steps < MAX_SCHEMA_TYPE_STEPS {
+                        self.memo.insert(resolved_key, val);
+                    }
+                }
+                return res;
+            }
+        }
+        self.walk_resolved(node, depth, budget)
+    }
+
+    fn walk_resolved(&mut self, node: &'a Value, depth: usize, budget: &mut WorkBudget) -> ToolResult<Option<TypeSet>> {
+        let Some(p) = node.as_dict() else {
+            return Ok(None);
+        };
+        if let Some(kind) = p.get("type") {
+            if let Some(name) = kind.as_str() {
+                return Ok(Some(TypeSet::of(name).unwrap_or_default()));
+            }
+            if let Some(items) = kind.as_list().filter(|l| !l.is_empty()) {
+                if items.iter().all(|k| matches!(k, Value::Str(_))) {
+                    let mut set = TypeSet::default();
+                    for k in items {
+                        if let Some(t) = k.as_str().and_then(TypeSet::of) {
+                            set = set.union(t);
+                        }
+                    }
+                    return Ok(Some(set));
+                }
+            }
+        }
+        for key in ["anyOf", "oneOf"] {
+            if let Some(Value::List(members)) = p.get(key) {
+                if !members.is_empty() {
+                    let mut set = TypeSet::default();
+                    for m in members {
+                        let Some(sub) = self.walk(m, depth + 1, budget)? else {
+                            return Ok(None);
+                        };
+                        set = set.union(sub);
+                    }
+                    return Ok(Some(set));
+                }
+            }
+        }
+        if let Some(Value::List(items)) = p.get("enum") {
+            if !items.is_empty() {
+                let mut set = TypeSet::default();
+                for item in items {
+                    set = set.union(type_of_value(item));
+                }
+                return Ok(Some(set));
+            }
+        }
+        if let Some(c) = p.get("const") {
+            return Ok(Some(type_of_value(c)));
+        }
+        if p.contains_key("properties") {
+            return Ok(Some(TypeSet::of("object").expect("valid JSON type name")));
+        }
+        Ok(None)
+    }
+}
+
+/// JSON types allowed by a parameter schema property, resolving `$ref` against `root` with DAG memoization and `budget`.
+fn schema_types_with_root_budget(
+    prop: Option<&Value>,
+    root: Option<&Value>,
+    budget: &mut WorkBudget,
+) -> ToolResult<Option<TypeSet>> {
+    let Some(node) = prop else {
+        return Ok(None);
+    };
+    SchemaTypeWalker::new(root).walk(node, 0, budget)
+}
+
+/// JSON types allowed by a parameter schema property, resolving `$ref` against `root` when provided.
+fn schema_types_with_root(prop: Option<&Value>, root: Option<&Value>) -> Option<TypeSet> {
+    let mut budget = WorkBudget::new();
+    schema_types_with_root_budget(prop, root, &mut budget).ok().flatten()
+}
+
+/// JSON types allowed by a parameter schema property, or `None` when the schema is silent.
+pub fn schema_types(prop: Option<&Value>) -> Option<TypeSet> {
+    schema_types_with_root(prop, None)
+}
+
+fn fits_types(v: &Value, allowed: TypeSet) -> bool {
+    let actual = type_of_value(v);
+    (allowed.has("string") && actual.has("string"))
+        || (allowed.has("integer") && actual.has("integer"))
+        || (allowed.has("number") && (actual.has("number") || actual.has("integer")))
+        || (allowed.has("boolean") && actual.has("boolean"))
+        || (allowed.has("array") && actual.has("array"))
+        || (allowed.has("object") && actual.has("object"))
+        || (allowed.has("null") && actual.has("null"))
+}
+
+/// Close unclosed trailing JSON `[` / `{` brackets when `text` only stops short, or `None`.
+pub fn closed_json(text: &str) -> Option<String> {
+    let mut closers = Vec::new();
+    let mut in_string = false;
+    let mut escaped = false;
+    for b in text.bytes() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else {
+                escaped = b == b'\\';
+                in_string = b != b'"';
+            }
+        } else if b == b'"' {
+            in_string = true;
+        } else if b == b'[' {
+            closers.push(']');
+        } else if b == b'{' {
+            closers.push('}');
+        } else if (b == b']' || b == b'}') && closers.pop() != Some(b as char) {
+            return None;
+        }
+    }
+    if closers.is_empty() || in_string {
+        return None;
+    }
+    let mut out = pystr::rstrip(text).to_string();
+    for ch in closers.into_iter().rev() {
+        out.push(ch);
+    }
+    Some(out)
+}
+
+fn dsml_json_options() -> LoadOptions {
+    LoadOptions { duplicates: Duplicates::LastWins, finite_only: true, replace_surrogates: true }
+}
+
+fn load_json_report(text: &str, opts: LoadOptions) -> Option<(Value, bool)> {
+    pyjson::loads_report(text, opts).ok()
+}
+
+fn float_to_integral(f: f64) -> Option<Value> {
+    if !f.is_finite() || f.fract() != 0.0 || f.abs() >= 1.7e38 {
+        return None;
+    }
+    let n = f as i128;
+    if let Ok(i) = i64::try_from(n) {
+        Some(Value::Int(i))
+    } else {
+        Some(Value::Big(n.to_string()))
+    }
+}
+
+/// Coerce an already-parsed JSON value toward `types` (integral float -> integer, double-encoded string -> JSON).
+fn coerce_parsed_to_types(val: Value, tainted: bool, types: TypeSet, opts: LoadOptions) -> (Value, bool) {
+    if let Value::Float(f) = val {
+        if types.has("integer") && !types.has("number") {
+            if let Some(int_v) = float_to_integral(f) {
+                return (int_v, tainted);
+            }
+        }
+    }
+    if fits_types(&val, types) {
+        return (val, tainted);
+    }
+    if let Value::Str(ref inner) = val {
+        if !types.has("string") {
+            if let Some((mut unwrapped, inner_tainted)) = load_json_report(pystr::strip(inner), opts) {
+                if let Value::Float(f) = unwrapped {
+                    if types.has("integer") && !types.has("number") {
+                        if let Some(int_v) = float_to_integral(f) {
+                            unwrapped = int_v;
+                        }
+                    }
+                }
+                if fits_types(&unwrapped, types) {
+                    return (unwrapped, tainted || inner_tainted);
+                }
+            }
+        }
+    }
+    (val, tainted)
+}
+
+fn typed_value_with_types(raw: &str, allowed: Option<TypeSet>, opts: LoadOptions) -> (Value, bool) {
+    let Some(types) = allowed else {
+        return load_json_report(raw, opts).unwrap_or_else(|| (Value::str(raw), false));
+    };
+    if types.has("string") {
+        if types.has("null") && pystr::strip(raw) == "null" {
+            return (Value::Null, false);
+        }
+        return (Value::str(raw), false);
+    }
+    let text = pystr::strip(raw);
+    let mut candidates: Vec<(Value, bool)> = Vec::new();
+    if let Some(v) = load_json_report(text, opts) {
+        candidates.push(v);
+    }
+    if types.has("array") || types.has("object") {
+        if let Some(fixed) = closed_json(text) {
+            if let Some(v) = load_json_report(&fixed, opts) {
+                candidates.push(v);
+            }
+        }
+    }
+    if let Some((Value::Str(inner), t0)) = candidates.first().cloned() {
+        if let Some((v, t1)) = load_json_report(pystr::strip(&inner), opts) {
+            candidates.push((v, t0 || t1));
+        }
+    }
+    match text {
+        "True" => candidates.push((Value::Bool(true), false)),
+        "False" => candidates.push((Value::Bool(false), false)),
+        "None" => candidates.push((Value::Null, false)),
+        _ => {}
+    }
+    for (mut v, tainted) in candidates {
+        if let Value::Float(f) = v {
+            if types.has("integer") && !types.has("number") {
+                if let Some(int_v) = float_to_integral(f) {
+                    v = int_v;
+                }
+            }
+        }
+        if fits_types(&v, types) {
+            return (v, tainted);
+        }
+    }
+    (Value::str(raw), false)
+}
+
+fn param_value_with_types(raw: &str, is_string: bool, allowed: Option<TypeSet>, opts: LoadOptions) -> (Value, bool) {
+    if is_string {
+        if allowed.is_none_or(|t| t.has("string")) {
+            return (Value::str(raw), false);
+        }
+        return typed_value_with_types(raw, allowed, opts);
+    }
+    if let Some((v, tainted)) = load_json_report(raw, opts) {
+        return match allowed {
+            Some(types) => coerce_parsed_to_types(v, tainted, types, opts),
+            None => (v, tainted),
+        };
+    }
+    if let Some(fixed) = closed_json(pystr::strip(raw)) {
+        if let Some((v, tainted)) = load_json_report(&fixed, opts) {
+            return match allowed {
+                Some(types) => coerce_parsed_to_types(v, tainted, types, opts),
+                None => (v, tainted),
+            };
+        }
+    }
+    if allowed.is_some() { typed_value_with_types(raw, allowed, opts) } else { (Value::str(raw), false) }
+}
+
+fn all_floats_finite(v: &Value) -> bool {
+    let mut stack = vec![v];
+    while let Some(cur) = stack.pop() {
+        match cur {
+            Value::Float(f) if !f.is_finite() => return false,
+            Value::List(items) => stack.extend(items.iter()),
+            Value::Dict(map) => stack.extend(map.values()),
+            _ => {}
+        }
+    }
+    true
+}
+
+fn lenient_param_value(raw: &str, is_string: bool, prop: Option<&Value>, root: Option<&Value>) -> Value {
+    let allowed = schema_types_with_root(prop, root);
+    let (val, tainted) = param_value_with_types(raw, is_string, allowed, dsml_json_options());
+    if !all_floats_finite(&val) || json_value(&val, tainted, 1).is_err() {
+        Value::str(raw)
+    } else {
+        val
+    }
+}
+
+/// Coerce a raw parameter text according to its schema property.
+pub fn typed_value(raw: &str, prop: Option<&Value>) -> Value {
+    let (val, tainted) = typed_value_with_types(raw, schema_types(prop), dsml_json_options());
+    if !all_floats_finite(&val) || json_value(&val, tainted, 1).is_err() { Value::str(raw) } else { val }
+}
+
+/// Coerce a DSML parameter from its raw text, `string="true|false"` attribute, and optional schema property.
+pub fn param_value(raw: &str, is_string: bool, prop: Option<&Value>) -> Value {
+    lenient_param_value(raw, is_string, prop, None)
+}
+
+pub(crate) fn write_arg_fragment(out: &mut String, first: bool, key: &str, value: &Value) -> Result<(), String> {
+    let compact = pyjson::dumps_with(value, &DumpOptions::compact()).map_err(|e| e.to_string())?;
+    out.push(if first { '{' } else { ',' });
+    pyjson::write_string(out, key, false);
+    out.push(':');
+    out.push_str(&compact);
+    Ok(())
+}
+
+// ---- Tool catalog & name resolution (exact, case-insensitive, :: suffix) ----
+
+#[derive(Clone, Debug, Default)]
+pub struct DsmlTools {
+    names: Vec<String>,
+    props: Vec<Option<Value>>,
+    roots: Vec<Option<Value>>,
+    /// When true (default), invokes of unadvertised tools still emit calls; when false, they are skipped.
+    pub unknown_calls: bool,
+}
+
+impl DsmlTools {
+    fn extract_props(params: Option<&Value>) -> Option<Value> {
+        let root = params?;
+        let resolved = resolve(root, root, 0, &mut WorkBudget::new()).ok().unwrap_or(root);
+        resolved.as_dict()?.get("properties").filter(|p| p.truthy()).cloned()
+    }
+
+    pub fn from_tools(tools: &[Value]) -> Self {
+        let mut names: Vec<String> = Vec::new();
+        let mut props: Vec<Option<Value>> = Vec::new();
+        let mut roots: Vec<Option<Value>> = Vec::new();
+        for t in tools {
+            let Some(td) = t.as_dict() else { continue };
+            let f = match td.get("function") {
+                Some(Value::Dict(inner)) => inner,
+                _ => td,
+            };
+            if f.get("name").is_none_or(|v| !v.truthy()) {
+                continue;
+            }
+            let ns = td.get("namespace").filter(|v| !v.is_null()).or_else(|| f.get("namespace"));
+            let Some(name) = crate::deepseekv41::qualified_name(f, ns) else { continue };
+            let root = f.get("parameters").cloned();
+            let properties = Self::extract_props(root.as_ref());
+            if let Some(pos) = names.iter().position(|seen| seen == &name) {
+                props[pos] = properties;
+                roots[pos] = root;
+            } else {
+                names.push(name);
+                props.push(properties);
+                roots.push(root);
+            }
+        }
+        DsmlTools { names, props, roots, unknown_calls: true }
+    }
+
+    pub fn from_definitions(definitions: &Definitions) -> Self {
+        let mut names = Vec::with_capacity(definitions.len());
+        let mut props = Vec::with_capacity(definitions.len());
+        let mut roots = Vec::with_capacity(definitions.len());
+        for (name, def) in definitions {
+            let root = def.get("parameters").cloned();
+            let properties = Self::extract_props(root.as_ref());
+            names.push(name.clone());
+            props.push(properties);
+            roots.push(root);
+        }
+        DsmlTools { names, props, roots, unknown_calls: true }
+    }
+
+    pub fn offered(&self) -> bool {
+        !self.names.is_empty()
+    }
+
+    /// Index of the offered tool matching `name` (exact, else last case-insensitive, else last `::` suffix).
+    pub fn known(&self, name: &str) -> Option<usize> {
+        if let Some(i) = self.names.iter().position(|n| n == name) {
+            return Some(i);
+        }
+        let mut found = None;
+        for (i, n) in self.names.iter().enumerate() {
+            if n.eq_ignore_ascii_case(name) {
+                found = Some(i);
+            }
+        }
+        if found.is_some() {
+            return found;
+        }
+        let tail = name.rsplit_once("::").map_or(name, |(_, t)| t);
+        for (i, n) in self.names.iter().enumerate() {
+            if n.eq_ignore_ascii_case(tail) {
+                found = Some(i);
+            }
+        }
+        found
+    }
+
+    pub fn resolve<'a>(&'a self, name: &'a str) -> Option<&'a str> {
+        if let Some(i) = self.known(name) {
+            return Some(self.names[i].as_str());
+        }
+        if self.unknown_calls && !name.is_empty() { Some(name) } else { None }
+    }
+
+    pub fn prop(&self, call_name: &str, key: &str) -> Option<&Value> {
+        let i = self.known(call_name)?;
+        self.props[i].as_ref()?.as_dict()?.get(key)
+    }
+
+    pub fn prop_with_root(&self, call_name: &str, key: &str) -> (Option<&Value>, Option<&Value>) {
+        let Some(i) = self.known(call_name) else {
+            return (None, None);
+        };
+        let prop = self.props[i].as_ref().and_then(Value::as_dict).and_then(|d| d.get(key));
+        (prop, self.roots[i].as_ref())
+    }
+}
+
+/// Resolve an invoke name against `Definitions` (exact, case-insensitive, or `::` suffix).
+pub(crate) fn resolve_definition_name<'a>(definitions: &'a Definitions, name: &'a str) -> Option<&'a str> {
+    if let Some((k, _)) = definitions.get_key_value(name) {
+        return Some(k.as_str());
+    }
+    let mut found = None;
+    for k in definitions.keys() {
+        if k.eq_ignore_ascii_case(name) {
+            found = Some(k.as_str());
+        }
+    }
+    if found.is_some() {
+        return found;
+    }
+    let tail = name.rsplit_once("::").map_or(name, |(_, t)| t);
+    for k in definitions.keys() {
+        if k.eq_ignore_ascii_case(tail) {
+            found = Some(k.as_str());
+        }
+    }
+    found
+}
+
+// ---- Structural parameter-aware block event scanner ----
+
+#[derive(Clone, Debug)]
+enum BlockEvent {
+    InvokeOpen(InvokeHead),
+    InvokeClose(Span),
+    ParamOpen(ParamHead),
+    BlockClose(Span),
+}
+
+/// Probe a structural DSML tag starting at exact byte offset `p` (where `text[p..]` begins with `<`).
+fn probe_structural_at(text: &str, p: usize) -> Probe<BlockEvent> {
+    let rest = &text[p..];
+    if rest.starts_with(MARK_CLOSE) {
+        match invoke_end_at(text, p) {
+            Probe::Ok(span) => return Probe::Ok(BlockEvent::InvokeClose(span)),
+            Probe::More => return Probe::More,
+            Probe::No => {}
+        }
+        match block_tag_at(text, p, true) {
+            Probe::Ok(span) => return Probe::Ok(BlockEvent::BlockClose(span)),
+            Probe::More => return Probe::More,
+            Probe::No => return Probe::No,
+        }
+    }
+    if rest.starts_with(MARK) {
+        match invoke_at(text, p) {
+            Probe::Ok(head) => return Probe::Ok(BlockEvent::InvokeOpen(head)),
+            Probe::More => return Probe::More,
+            Probe::No => {}
+        }
+        match param_head_at(text, p) {
+            Probe::Ok(head) => return Probe::Ok(BlockEvent::ParamOpen(head)),
+            Probe::More => return Probe::More,
+            Probe::No => return Probe::No,
+        }
+    }
+    if MARK.starts_with(rest) || MARK_CLOSE.starts_with(rest) {
+        Probe::More
+    } else {
+        Probe::No
+    }
+}
+
+/// Scan `text[from..]` for the next structural tag outside a parameter value.
+/// Returns `(Some((event, pos)), pos)` on a complete tag, or `(None, resume_at)` when waiting on a
+/// partial tag at `resume_at` or at `text.len()` on EOF (preventing O(N^2) rescans).
+fn next_structural_event_resume(text: &str, from: usize) -> (Option<(BlockEvent, usize)>, usize) {
+    let mut i = from;
+    while i < text.len() {
+        let Some(rel) = text[i..].find('<') else {
+            return (None, text.len());
+        };
+        let p = i + rel;
+        match probe_structural_at(text, p) {
+            Probe::Ok(ev) => return (Some((ev, p)), p),
+            Probe::More => return (None, p),
+            Probe::No => {
+                let rest = &text[p..];
+                if rest.starts_with(MARK_CLOSE) {
+                    i = p + MARK_CLOSE.len();
+                } else if rest.starts_with(MARK) {
+                    i = p + MARK.len();
+                } else {
+                    i = p + 1;
+                }
+            }
+        }
+    }
+    (None, text.len())
+}
+
+/// Scan `text[from..]` for the next structural tag outside a parameter value.
+fn next_structural_event(text: &str, from: usize) -> Option<(BlockEvent, usize)> {
+    next_structural_event_resume(text, from).0
+}
+
+// ---- Whole-reply parser & standalone incremental streaming extractor ----
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct DsmlCall {
+    pub id: String,
+    pub name: String,
+    pub arguments: String,
+    pub closed: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct DsmlReply {
+    pub reasoning: String,
+    pub content: String,
+    pub calls: Vec<DsmlCall>,
+}
+
+fn split_thinking(text: &str, thinking: bool, offered: bool) -> (&str, usize, bool) {
+    if !thinking {
+        return ("", 0, false);
+    }
+    let end = text.find(THINK_END);
+    let blk = if offered { block_tag(text, 0, text.len(), false) } else { None };
+    if let Some(e) = end {
+        if blk.is_none_or(|b| e < b.start) {
+            return (&text[..e], e + THINK_END.len(), false);
+        }
+    }
+    if let Some(b) = blk {
+        let head = &text[..b.start];
+        let r = head.strip_suffix("\n\n").unwrap_or_else(|| head.trim_end_matches('\n'));
+        return (r, r.len(), true);
+    }
+    (text, text.len(), false)
+}
+
+/// Parse a complete DeepSeek-V4.1 assistant reply into reasoning, content, and typed DSML tool calls.
+pub fn parse_dsml_reply(text: &str, thinking: bool, tools: &DsmlTools) -> DsmlReply {
+    let text = text.split(EOS).next().unwrap_or(text);
+    let offered = tools.offered();
+    let (reasoning, rest_at, closed_by_block) = split_thinking(text, thinking, offered);
+    let rest = &text[rest_at..];
+    let Some(blk) = (if offered { block_tag(rest, 0, rest.len(), false) } else { None }) else {
+        return DsmlReply { reasoning: reasoning.to_string(), content: rest.to_string(), calls: Vec::new() };
+    };
+    let content = if closed_by_block {
+        ""
+    } else {
+        rest[..blk.start].strip_suffix("\n\n").unwrap_or(&rest[..blk.start])
+    };
+    let raw_calls = parse_invokes_lenient(rest, blk.end, tools);
+    let mut usable = Vec::new();
+    for mut c in raw_calls {
+        if let Some(resolved) = tools.resolve(&c.name) {
+            c.name = resolved.to_string();
+            usable.push(c);
+        }
+    }
+    if usable.is_empty() {
+        return DsmlReply { reasoning: reasoning.to_string(), content: rest.to_string(), calls: Vec::new() };
+    }
+    DsmlReply { reasoning: reasoning.to_string(), content: content.to_string(), calls: usable }
+}
+
+struct PendingInvoke {
+    id: String,
+    name: String,
+    args: Vec<(String, Value)>,
+    seen: HashSet<String>,
+    closed: bool,
+}
+
+fn parse_invokes_lenient(text: &str, start: usize, tools: &DsmlTools) -> Vec<DsmlCall> {
+    let mut calls = Vec::new();
+    let mut pos = start;
+    let mut current: Option<PendingInvoke> = None;
+
+    let flush_current = |calls: &mut Vec<DsmlCall>, cur: Option<PendingInvoke>| {
+        if let Some(inv) = cur {
+            let arguments = if inv.args.is_empty() {
+                "{}".to_string()
+            } else {
+                let mut s = String::new();
+                for (i, (k, v)) in inv.args.iter().enumerate() {
+                    let _ = write_arg_fragment(&mut s, i == 0, k, v);
+                }
+                s.push('}');
+                s
+            };
+            calls.push(DsmlCall { id: inv.id, name: inv.name, arguments, closed: inv.closed });
+        }
+    };
+
+    while let Some((event, _)) = next_structural_event(text, pos) {
+        match event {
+            BlockEvent::BlockClose(_) => {
+                flush_current(&mut calls, current.take());
+                break;
+            }
+            BlockEvent::InvokeOpen(head) => {
+                flush_current(&mut calls, current.take());
+                let id = format!("call_{}", calls.len());
+                pos = head.span.end;
+                current = Some(PendingInvoke {
+                    id,
+                    name: head.name,
+                    args: Vec::new(),
+                    seen: HashSet::new(),
+                    closed: false,
+                });
+            }
+            BlockEvent::InvokeClose(span) => {
+                if let Some(cur) = current.as_mut() {
+                    cur.closed = true;
+                }
+                flush_current(&mut calls, current.take());
+                pos = span.end;
+            }
+            BlockEvent::ParamOpen(head) => {
+                let Some(close) = param_close(text, head.end) else {
+                    // Unterminated parameter at EOF.
+                    break;
+                };
+                if let Some(cur) = current.as_mut() {
+                    if cur.seen.insert(head.name.clone()) {
+                        let raw = &text[head.end..close.start];
+                        let (prop, root) = tools.prop_with_root(&cur.name, &head.name);
+                        let val = lenient_param_value(raw, head.is_string, prop, root);
+                        cur.args.push((head.name, val));
+                    }
+                }
+                pos = close.end;
+            }
+        }
+    }
+    flush_current(&mut calls, current.take());
+    calls
+}
+
+/// Incremental deltas produced by one `feed` / `feed_bytes` call on [`DeepseekV41StreamParser`].
+#[derive(Clone, Debug, Default)]
+pub struct DeepseekV41Delta {
+    pub reasoning_content: String,
+    pub content: String,
+    /// OpenAI streaming delta objects: `{"tool_calls": [{"index": i, ...}]}`.
+    pub tool_calls: Vec<Value>,
+}
+
+/// Final accumulated result returned by [`DeepseekV41StreamParser::finish`].
+#[derive(Clone, Debug)]
+pub struct DeepseekV41Finished {
+    pub reasoning_content: String,
+    pub content: String,
+    pub tool_calls: Vec<Value>,
+    pub tail_reasoning_content: String,
+    pub tail_content: String,
+    pub tail_tool_calls: Vec<Value>,
+    pub finish_reason: String,
+}
+
+#[derive(Clone, Debug)]
+struct ActiveInvoke {
+    name: String,
+    resolved: Option<String>,
+    call_index: Option<usize>,
+    seen: HashSet<String>,
+    arg_count: usize,
+    args_text: String,
+    closed: bool,
+    pending_param: Option<ParamHead>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StreamPhase {
+    Thinking,
+    Content,
+    InCalls,
+    /// Block closed with 0 usable calls: remaining text until EOS is emitted verbatim as content.
+    PostFallbackContent,
+    /// Block closed after usable calls: keep watching only for trailing EOS so `stopped()` stays split-invariant.
+    AfterCalls,
+    Done,
+}
+
+/// Chunk-split-invariant streaming parser for DeepSeek-V4.1 replies (thinking + content + spaced DSML tool calls).
+///
+/// Supports arbitrary UTF-8 string splits via [`feed`](Self::feed) as well as raw byte splits inside
+/// multi-byte UTF-8 characters (including 3-byte `｜` `U+FF5C`) via [`feed_bytes`](Self::feed_bytes).
+/// [`finish`](Self::finish) is idempotent.
+#[derive(Clone, Debug)]
+pub struct DeepseekV41StreamParser {
+    tools: DsmlTools,
+    tool_choice_none: bool,
+    phase: StreamPhase,
+    eos_seen: bool,
+    finish_reason: Option<String>,
+    utf8_buf: Vec<u8>,
+    buf: String,
+    /// Opening separator + `<｜DSML｜ calls>` tag kept until at least one usable call is emitted,
+    /// enabling lossless content fallback if the block yields zero usable calls.
+    block_prefix: String,
+    scan_pos: usize,
+    eos_scan_from: usize,
+    param_close_scan: usize,
+    reasoning_content: String,
+    content: String,
+    active: Option<ActiveInvoke>,
+    skip_param_from: Option<usize>,
+    calls: Vec<(String, String, String)>,
+}
+
+impl DeepseekV41StreamParser {
+    pub fn new(thinking: bool, tools: DsmlTools) -> Self {
+        DeepseekV41StreamParser {
+            tools,
+            tool_choice_none: false,
+            phase: if thinking { StreamPhase::Thinking } else { StreamPhase::Content },
+            eos_seen: false,
+            finish_reason: None,
+            utf8_buf: Vec::new(),
+            buf: String::new(),
+            block_prefix: String::new(),
+            scan_pos: 0,
+            eos_scan_from: 0,
+            param_close_scan: 0,
+            reasoning_content: String::new(),
+            content: String::new(),
+            active: None,
+            skip_param_from: None,
+            calls: Vec::new(),
+        }
+    }
+
+    /// Disable tool-call extraction (e.g. `tool_choice: "none"`), routing any DSML markup to content.
+    pub fn with_tool_choice_none(mut self, none: bool) -> Self {
+        self.tool_choice_none = none;
+        self
+    }
+
+    pub fn stopped(&self) -> bool {
+        self.eos_seen
+    }
+
+    fn tools_enabled(&self) -> bool {
+        !self.tool_choice_none && self.tools.offered()
+    }
+
+    /// Feed raw UTF-8 bytes, holding incomplete multi-byte sequences (such as split `｜` `U+FF5C`)
+    /// until the character completes.
+    pub fn feed_bytes(&mut self, bytes: &[u8]) -> DeepseekV41Delta {
+        if self.phase == StreamPhase::Done || bytes.is_empty() {
+            return DeepseekV41Delta::default();
+        }
+        self.utf8_buf.extend_from_slice(bytes);
+        let ready = drain_utf8_prefix(&mut self.utf8_buf);
+        if ready.is_empty() {
+            DeepseekV41Delta::default()
+        } else {
+            self.feed(&ready)
+        }
+    }
+
+    /// Feed a UTF-8 text chunk and return incremental deltas.
+    pub fn feed(&mut self, text: &str) -> DeepseekV41Delta {
+        let mut delta = DeepseekV41Delta::default();
+        if self.phase == StreamPhase::Done || text.is_empty() {
+            return delta;
+        }
+        self.buf.push_str(text);
+        self.pump(&mut delta, false);
+        delta
+    }
+
+    /// Finalize the stream at EOF, flushing any held bytes/text and closing open calls.
+    /// Idempotent: subsequent calls return the cached result with empty `tail_*` fields.
+    pub fn finish(&mut self, upstream_reason: &str) -> DeepseekV41Finished {
+        let mut delta = DeepseekV41Delta::default();
+        if self.finish_reason.is_none() {
+            if !self.utf8_buf.is_empty() {
+                self.utf8_buf.clear();
+                self.buf.push('\u{fffd}');
+            }
+            self.pump(&mut delta, true);
+            if let Some(inv) = self.active.take() {
+                self.close_active_invoke(inv, &mut delta);
+            }
+            self.buf.clear();
+            self.block_prefix.clear();
+            self.phase = StreamPhase::Done;
+            let reason = if !self.calls.is_empty() && matches!(upstream_reason, "stop" | "eos" | "") {
+                "tool_calls".to_string()
+            } else if upstream_reason.is_empty() || upstream_reason == "eos" {
+                "stop".to_string()
+            } else {
+                upstream_reason.to_string()
+            };
+            self.finish_reason = Some(reason);
+        }
+        let tool_calls = self
+            .calls
+            .iter()
+            .map(|(id, name, args)| {
+                let mut func = Dict::new();
+                func.insert("name".into(), Value::Str(name.clone()));
+                func.insert("arguments".into(), Value::Str(args.clone()));
+                let mut entry = Dict::new();
+                entry.insert("id".into(), Value::Str(id.clone()));
+                entry.insert("type".into(), Value::str("function"));
+                entry.insert("function".into(), Value::Dict(func));
+                Value::Dict(entry)
+            })
+            .collect();
+        DeepseekV41Finished {
+            reasoning_content: self.reasoning_content.clone(),
+            content: self.content.clone(),
+            tool_calls,
+            tail_reasoning_content: delta.reasoning_content,
+            tail_content: delta.content,
+            tail_tool_calls: delta.tool_calls,
+            finish_reason: self.finish_reason.clone().unwrap_or_else(|| "stop".into()),
+        }
+    }
+
+    fn pump(&mut self, delta: &mut DeepseekV41Delta, finished: bool) {
+        let offered = self.tools_enabled();
+        loop {
+            match self.phase {
+                StreamPhase::Done => return,
+                StreamPhase::Thinking => {
+                    let eos_pos = self.buf.find(EOS);
+                    let end_pos = self.buf.find(THINK_END);
+                    let blk = if offered { block_tag(&self.buf, 0, self.buf.len(), false) } else { None };
+                    // EOS inside thinking ends generation immediately.
+                    if let Some(ep) = eos_pos {
+                        let before_end = end_pos.is_none_or(|e| ep < e);
+                        let before_blk = blk.is_none_or(|b| ep < b.start);
+                        if before_end && before_blk {
+                            let piece = self.buf[..ep].to_string();
+                            self.reasoning_content.push_str(&piece);
+                            delta.reasoning_content.push_str(&piece);
+                            self.buf.clear();
+                            self.eos_seen = true;
+                            self.phase = StreamPhase::Done;
+                            return;
+                        }
+                    }
+                    if let Some(e) = end_pos {
+                        if blk.is_none_or(|b| e < b.start) {
+                            let piece = self.buf[..e].to_string();
+                            self.reasoning_content.push_str(&piece);
+                            delta.reasoning_content.push_str(&piece);
+                            self.buf.drain(..e + THINK_END.len());
+                            self.phase = StreamPhase::Content;
+                            continue;
+                        }
+                    }
+                    if let Some(b) = blk {
+                        let head = &self.buf[..b.start];
+                        let cut = head
+                            .strip_suffix("\n\n")
+                            .map(|h| h.len())
+                            .unwrap_or_else(|| head.trim_end_matches('\n').len());
+                        if cut > 0 {
+                            let piece = self.buf[..cut].to_string();
+                            self.reasoning_content.push_str(&piece);
+                            delta.reasoning_content.push_str(&piece);
+                        }
+                        // Keep the separator + opening block tag in `block_prefix` so valid calls emit
+                        // empty content (no leaked "\n"), while zero-call blocks still fall back losslessly.
+                        self.block_prefix = self.buf[cut..b.end].to_string();
+                        self.buf.drain(..b.end);
+                        self.scan_pos = 0;
+                        self.eos_scan_from = 0;
+                        self.param_close_scan = 0;
+                        self.phase = StreamPhase::InCalls;
+                        continue;
+                    }
+                    let hold = if finished {
+                        0
+                    } else {
+                        let mut h = partial_suffix(&self.buf, THINK_END).max(partial_suffix(&self.buf, EOS));
+                        if offered {
+                            h = h.max(hold_block_open_mode(&self.buf, true));
+                        }
+                        h
+                    };
+                    let emit = self.buf.len() - hold;
+                    if emit > 0 {
+                        let piece = self.buf[..emit].to_string();
+                        self.reasoning_content.push_str(&piece);
+                        delta.reasoning_content.push_str(&piece);
+                        self.buf.drain(..emit);
+                    }
+                    return;
+                }
+                StreamPhase::Content => {
+                    let eos_pos = self.buf.find(EOS);
+                    let blk = if offered { block_tag(&self.buf, 0, self.buf.len(), false) } else { None };
+                    if let Some(ep) = eos_pos {
+                        if blk.is_none_or(|b| ep < b.start) {
+                            let piece = self.buf[..ep].to_string();
+                            self.content.push_str(&piece);
+                            delta.content.push_str(&piece);
+                            self.buf.clear();
+                            self.eos_seen = true;
+                            self.phase = StreamPhase::Done;
+                            return;
+                        }
+                    }
+                    if let Some(b) = blk {
+                        let cut = if self.buf[..b.start].ends_with("\n\n") { b.start - 2 } else { b.start };
+                        if cut > 0 {
+                            let piece = self.buf[..cut].to_string();
+                            self.content.push_str(&piece);
+                            delta.content.push_str(&piece);
+                        }
+                        self.block_prefix = self.buf[cut..b.end].to_string();
+                        self.buf.drain(..b.end);
+                        self.scan_pos = 0;
+                        self.eos_scan_from = 0;
+                        self.param_close_scan = 0;
+                        self.phase = StreamPhase::InCalls;
+                        continue;
+                    }
+                    let hold = if finished {
+                        0
+                    } else {
+                        let mut h = partial_suffix(&self.buf, EOS);
+                        if offered {
+                            h = h.max(hold_block_open(&self.buf));
+                        }
+                        h
+                    };
+                    let emit = self.buf.len() - hold;
+                    if emit > 0 {
+                        let piece = self.buf[..emit].to_string();
+                        self.content.push_str(&piece);
+                        delta.content.push_str(&piece);
+                        self.buf.drain(..emit);
+                    }
+                    return;
+                }
+                StreamPhase::InCalls => {
+                    if !self.eos_seen {
+                        let start = floor_char_boundary(&self.buf, self.eos_scan_from.saturating_sub(EOS.len()));
+                        if let Some(rel) = self.buf[start..].find(EOS) {
+                            self.buf.truncate(start + rel);
+                            self.eos_seen = true;
+                        }
+                        self.eos_scan_from = self.buf.len();
+                    }
+                    let phase_changed = self.pump_calls(delta);
+                    if phase_changed {
+                        continue;
+                    }
+                    if self.eos_seen || finished {
+                        if let Some(inv) = self.active.take() {
+                            self.close_active_invoke(inv, delta);
+                        }
+                        if self.calls.is_empty() {
+                            if !self.block_prefix.is_empty() {
+                                self.content.push_str(&self.block_prefix);
+                                delta.content.push_str(&self.block_prefix);
+                                self.block_prefix.clear();
+                            }
+                            if !self.buf.is_empty() {
+                                self.content.push_str(&self.buf);
+                                delta.content.push_str(&self.buf);
+                            }
+                        }
+                        self.buf.clear();
+                        self.block_prefix.clear();
+                        self.phase = StreamPhase::Done;
+                    }
+                    return;
+                }
+                StreamPhase::PostFallbackContent => {
+                    if self.eos_seen {
+                        if !self.buf.is_empty() {
+                            self.content.push_str(&self.buf);
+                            delta.content.push_str(&self.buf);
+                            self.buf.clear();
+                        }
+                        self.phase = StreamPhase::Done;
+                        return;
+                    }
+                    if let Some(ep) = self.buf.find(EOS) {
+                        if ep > 0 {
+                            let piece = self.buf[..ep].to_string();
+                            self.content.push_str(&piece);
+                            delta.content.push_str(&piece);
+                        }
+                        self.buf.clear();
+                        self.eos_seen = true;
+                        self.phase = StreamPhase::Done;
+                        return;
+                    }
+                    let hold = if finished { 0 } else { partial_suffix(&self.buf, EOS) };
+                    let emit = self.buf.len() - hold;
+                    if emit > 0 {
+                        let piece = self.buf[..emit].to_string();
+                        self.content.push_str(&piece);
+                        delta.content.push_str(&piece);
+                        self.buf.drain(..emit);
+                    }
+                    if finished {
+                        self.phase = StreamPhase::Done;
+                    }
+                    return;
+                }
+                StreamPhase::AfterCalls => {
+                    if self.eos_seen || finished {
+                        self.buf.clear();
+                        self.phase = StreamPhase::Done;
+                        return;
+                    }
+                    if self.buf.contains(EOS) {
+                        self.eos_seen = true;
+                        self.buf.clear();
+                        self.phase = StreamPhase::Done;
+                        return;
+                    }
+                    let keep = partial_suffix(&self.buf, EOS);
+                    let drop = self.buf.len() - keep;
+                    if drop > 0 {
+                        self.buf.drain(..drop);
+                    }
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Returns `true` when `self.phase` transitioned out of `InCalls` so `pump` should continue immediately.
+    fn pump_calls(&mut self, delta: &mut DeepseekV41Delta) -> bool {
+        loop {
+            if let Some(from) = self.skip_param_from {
+                let search_from = self.param_close_scan.max(from);
+                let Some(close) = param_close(&self.buf, search_from) else {
+                    self.param_close_scan =
+                        floor_char_boundary(&self.buf, self.buf.len().saturating_sub(PARAM_CLOSE_LOOKBACK)).max(from);
+                    return false;
+                };
+                self.skip_param_from = None;
+                self.param_close_scan = close.end;
+                self.scan_pos = close.end;
+                continue;
+            }
+            if let Some(ref mut inv) = self.active {
+                if let Some(param) = inv.pending_param.clone() {
+                    let search_from = self.param_close_scan.max(param.end);
+                    let Some(close) = param_close(&self.buf, search_from) else {
+                        self.param_close_scan =
+                            floor_char_boundary(&self.buf, self.buf.len().saturating_sub(PARAM_CLOSE_LOOKBACK))
+                                .max(param.end);
+                        return false;
+                    };
+                    let raw = &self.buf[param.end..close.start];
+                    if inv.seen.insert(param.name.clone()) {
+                        let lookup_name = inv.resolved.as_deref().unwrap_or(&inv.name);
+                        let (prop, root) = self.tools.prop_with_root(lookup_name, &param.name);
+                        let val = lenient_param_value(raw, param.is_string, prop, root);
+                        let mut frag = String::new();
+                        if write_arg_fragment(&mut frag, inv.arg_count == 0, &param.name, &val).is_ok() {
+                            inv.arg_count += 1;
+                            inv.args_text.push_str(&frag);
+                            if let Some(idx) = inv.call_index {
+                                self.calls[idx].2.push_str(&frag);
+                                push_args_delta(&mut delta.tool_calls, idx, &frag);
+                            }
+                        }
+                    }
+                    inv.pending_param = None;
+                    self.param_close_scan = close.end;
+                    self.scan_pos = close.end;
+                    continue;
+                }
+            }
+
+            let (ev, resume_at) = next_structural_event_resume(&self.buf, self.scan_pos);
+            let Some((event, _)) = ev else {
+                self.scan_pos = resume_at;
+                return false;
+            };
+            match event {
+                BlockEvent::BlockClose(span) => {
+                    if let Some(inv) = self.active.take() {
+                        self.close_active_invoke(inv, delta);
+                    }
+                    if self.calls.is_empty() {
+                        // Zero usable calls: emit full raw block verbatim and continue emitting trailing text.
+                        if !self.block_prefix.is_empty() {
+                            self.content.push_str(&self.block_prefix);
+                            delta.content.push_str(&self.block_prefix);
+                            self.block_prefix.clear();
+                        }
+                        let block_body = self.buf[..span.end].to_string();
+                        self.content.push_str(&block_body);
+                        delta.content.push_str(&block_body);
+                        self.buf.drain(..span.end);
+                        self.scan_pos = 0;
+                        self.eos_scan_from = 0;
+                        self.param_close_scan = 0;
+                        self.skip_param_from = None;
+                        self.phase = StreamPhase::PostFallbackContent;
+                    } else {
+                        self.block_prefix.clear();
+                        self.buf.drain(..span.end);
+                        self.scan_pos = 0;
+                        self.eos_scan_from = 0;
+                        self.param_close_scan = 0;
+                        self.phase = StreamPhase::AfterCalls;
+                    }
+                    return true;
+                }
+                BlockEvent::InvokeOpen(head) => {
+                    if let Some(prev) = self.active.take() {
+                        self.close_active_invoke(prev, delta);
+                    }
+                    let resolved = self.tools.resolve(&head.name).map(str::to_string);
+                    let call_index = resolved.as_ref().map(|rname| {
+                        self.block_prefix.clear();
+                        let idx = self.calls.len();
+                        let id = new_call_id();
+                        self.calls.push((id.clone(), rname.clone(), String::new()));
+                        push_open_delta(&mut delta.tool_calls, idx, &id, rname);
+                        idx
+                    });
+                    self.scan_pos = head.span.end;
+                    self.active = Some(ActiveInvoke {
+                        name: head.name,
+                        resolved,
+                        call_index,
+                        seen: HashSet::new(),
+                        arg_count: 0,
+                        args_text: String::new(),
+                        closed: false,
+                        pending_param: None,
+                    });
+                }
+                BlockEvent::InvokeClose(span) => {
+                    if let Some(mut inv) = self.active.take() {
+                        inv.closed = true;
+                        self.close_active_invoke(inv, delta);
+                    }
+                    self.scan_pos = span.end;
+                }
+                BlockEvent::ParamOpen(head) => {
+                    self.scan_pos = head.end;
+                    self.param_close_scan = head.end;
+                    if let Some(inv) = self.active.as_mut() {
+                        inv.pending_param = Some(head);
+                    } else {
+                        self.skip_param_from = Some(head.end);
+                    }
+                }
+            }
+        }
+    }
+
+    fn close_active_invoke(&mut self, inv: ActiveInvoke, delta: &mut DeepseekV41Delta) {
+        if let Some(idx) = inv.call_index {
+            let tail = if inv.arg_count == 0 { "{}" } else { "}" };
+            self.calls[idx].2.push_str(tail);
+            push_args_delta(&mut delta.tool_calls, idx, tail);
+        }
+    }
+}
+
+fn drain_utf8_prefix(buf: &mut Vec<u8>) -> String {
+    let mut out = String::new();
+    loop {
+        match std::str::from_utf8(buf) {
+            Ok(s) => {
+                out.push_str(s);
+                buf.clear();
+                break;
+            }
+            Err(e) => {
+                let valid = e.valid_up_to();
+                if valid > 0 {
+                    out.push_str(std::str::from_utf8(&buf[..valid]).expect("validated UTF-8 prefix"));
+                    buf.drain(..valid);
+                }
+                match e.error_len() {
+                    Some(bad) => {
+                        out.push('\u{fffd}');
+                        buf.drain(..bad);
+                    }
+                    None => break,
+                }
+            }
+        }
+    }
+    out
+}
+
+fn push_open_delta(out: &mut Vec<Value>, index: usize, id: &str, name: &str) {
+    let mut func = Dict::new();
+    func.insert("name".into(), Value::str(name));
+    func.insert("arguments".into(), Value::str(""));
+    let mut item = Dict::new();
+    item.insert("index".into(), Value::Int(index as i64));
+    item.insert("id".into(), Value::str(id));
+    item.insert("type".into(), Value::str("function"));
+    item.insert("function".into(), Value::Dict(func));
+    out.push(tool_calls_delta(item));
+}
+
+fn push_args_delta(out: &mut Vec<Value>, index: usize, piece: &str) {
+    if piece.is_empty() {
+        return;
+    }
+    let mut func = Dict::new();
+    func.insert("arguments".into(), Value::str(piece));
+    let mut item = Dict::new();
+    item.insert("index".into(), Value::Int(index as i64));
+    item.insert("function".into(), Value::Dict(func));
+    out.push(tool_calls_delta(item));
+}
+
+// ---- ToolOutput / ToolCallStream (`Flavor::DeepseekV41`) integration ----
+
+/// True if `raw` contains a DSML block close (`</｜DSML｜ calls>`) immediately followed
+/// (allowing only optional whitespace) by a new block open (`<｜DSML｜ calls>`),
+/// indicating a cut parameter whose closing tag is missing.
+fn param_crosses_block_boundary(raw: &str) -> bool {
+    let mut pos = 0;
+    while let Some(close) = block_tag(raw, pos, raw.len(), true) {
+        let rest = pystr::lstrip(&raw[close.end..]);
+        if mark_at(rest, 0, false).and_then(|n| spaced_word(rest, n, &BLOCK_OPEN_TAILS)).is_some() {
+            return true;
+        }
+        pos = close.end;
+    }
+    false
+}
+
+/// Check whether `calls_text` (starting at optional `\n\n` + `<｜DSML｜ calls>`) is still inside
+/// an unclosed DSML calls block.
+pub(crate) fn block_is_open(calls_text: &str) -> bool {
+    let Some(open) = block_tag(calls_text, 0, calls_text.len(), false) else {
+        return true;
+    };
+    let mut pos = open.end;
+    while let Some((event, _)) = next_structural_event(calls_text, pos) {
+        match event {
+            BlockEvent::BlockClose(_) => return false,
+            BlockEvent::InvokeOpen(h) => pos = h.span.end,
+            BlockEvent::InvokeClose(s) => pos = s.end,
+            BlockEvent::ParamOpen(h) => match param_close(calls_text, h.end) {
+                Some(c) => {
+                    if param_crosses_block_boundary(&calls_text[h.end..c.start]) {
+                        return false;
+                    }
+                    pos = c.end;
+                }
+                None => return !param_crosses_block_boundary(&calls_text[h.end..]),
+            },
+        }
+    }
+    true
+}
+
+/// Shared parameter coercion + schema validation used by both `parse_dsml_block` and `ToolCallStream`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn coerce_and_validate_param(
+    raw: &str,
+    is_string: bool,
+    schema: &Value,
+    root: &Value,
+    strict: bool,
+    b: &mut WorkBudget,
+    mut soft: Soft<'_>,
+) -> ToolResult<Value> {
+    let load_opts = if strict { crate::tools::output::strict_json() } else { dsml_json_options() };
+    if !is_string {
+        if let Err(err) = pyjson::loads_report(raw, load_opts) {
+            if err.is_too_deep() {
+                let fake = nested_past_limit(raw.trim_start().starts_with('{'));
+                if let Err(depth_err) = json_value(&fake, false, 1) {
+                    if let Some(list) = soft.as_deref_mut() {
+                        list.push("parameter_json");
+                        return Ok(Value::str(raw));
+                    }
+                    return Err(depth_err);
+                }
+            } else if strict && err.0 == "duplicate JSON field" {
+                return Err(malformed("duplicate JSON key in strict parameter.", "parameter_json"));
+            }
+        }
+    }
+    let declared = crate::tools::schema::types(schema, root, 0, b)?;
+    let allowed = if !declared.is_empty() {
+        Some(declared)
+    } else {
+        let resolved_prop = resolve(schema, root, 0, b)?;
+        schema_types_with_root_budget(Some(resolved_prop), Some(root), b)?
+    };
+    let (parsed, tainted) = param_value_with_types(raw, is_string, allowed, load_opts);
+    let parsed = match json_value(&parsed, tainted, 1) {
+        Ok(()) => parsed,
+        Err(error) => {
+            if let Some(list) = soft.as_deref_mut() {
+                list.push("parameter_json");
+                Value::str(raw)
+            } else {
+                return Err(error);
+            }
+        }
+    };
+    if !matches(&parsed, schema, root, b)? {
+        unchecked(&mut soft, "schema_mismatch", "a parameter does not match its advertised schema.")?;
+    }
+    Ok(parsed)
+}
+
+/// Strict schema-aware parser for `ToolOutput(Flavor::DeepseekV41)`.
+///
+/// `text` starts at the optional `"\n\n"` separator followed by `<｜DSML｜ calls>` (or `tool_calls` / `function_calls`).
+pub fn parse_dsml_block(
+    text: &str,
+    definitions: &Definitions,
+    b: &mut WorkBudget,
+    mut soft: Soft<'_>,
+) -> ToolResult<Vec<Value>> {
+    let start_slice = text.strip_prefix("\n\n").unwrap_or(text);
+    let Some(open) = block_tag(start_slice, 0, start_slice.len(), false) else {
+        return Err(malformed("expected a DSML calls opening tag.", "function_tag"));
+    };
+    if open.start != 0 {
+        return Err(malformed("expected a DSML calls opening tag.", "function_tag"));
+    }
+
+    let mut calls: Vec<Value> = Vec::new();
+    let mut pos = open.end;
+    let mut closed_block = false;
+    let mut current_name: Option<String> = None;
+    let mut current_args = Dict::new();
+    let mut current_strict = false;
+    let mut current_root: &Value = &EMPTY_DICT;
+    let mut current_props: &Value = &EMPTY_DICT;
+    let mut current_first_soft: usize = 0;
+
+    let finalize_invoke = |name: String,
+                               args: Dict,
+                               root: &Value,
+                               strict: bool,
+                               first_soft: usize,
+                               soft: &mut Soft<'_>,
+                               b: &mut WorkBudget|
+     -> ToolResult<Value> {
+        let mut invoke_soft = if strict { None } else { soft.as_deref_mut() };
+        if !matches(&Value::Dict(args.clone()), root, root, b)?
+            && invoke_soft.as_ref().is_none_or(|s| s.len() == first_soft)
+        {
+            unchecked(&mut invoke_soft, "schema_mismatch", "arguments do not match the advertised object schema.")?;
+        }
+        call_value(new_call_id(), &name, &args)
+    };
+
+    while let Some((event, event_pos)) = next_structural_event(start_slice, pos) {
+        if current_name.is_none() && !pystr::strip(&start_slice[pos..event_pos]).is_empty() {
+            return Err(malformed("unexpected text inside DSML calls block.", "function_tag"));
+        }
+        match event {
+            BlockEvent::BlockClose(span) => {
+                if current_name.is_some() {
+                    return Err(malformed("an invoke end tag is missing.", "incomplete_call"));
+                }
+                if !pystr::strip(&start_slice[span.end..]).is_empty() {
+                    return Err(malformed("unexpected text after the DSML calls block.", "unexpected_text"));
+                }
+                closed_block = true;
+                break;
+            }
+            BlockEvent::InvokeOpen(head) => {
+                if current_name.is_some() {
+                    return Err(malformed("an invoke end tag is missing.", "incomplete_call"));
+                }
+                let raw_name = head.name.trim();
+                if raw_name.is_empty() {
+                    return Err(malformed("expected a function name.", "function_tag"));
+                }
+                let resolved_name = resolve_definition_name(definitions, raw_name);
+                let final_name = resolved_name.unwrap_or(raw_name).to_string();
+                let definition = resolved_name.and_then(|n| definitions.get(n));
+                current_strict = definition.is_some_and(|d| matches!(d.get("strict"), Some(Value::Bool(true))));
+                let mut invoke_soft = if current_strict { None } else { soft.as_deref_mut() };
+                if definition.is_none() {
+                    if pass_name(&final_name) {
+                        unchecked(&mut invoke_soft, "unknown_function", "the function is not advertised.")?;
+                    } else {
+                        unchecked(&mut None, "unknown_function", "the function is not advertised.")?;
+                    }
+                }
+                current_root = match definition {
+                    Some(d) => dict_get(d, "parameters", &EMPTY_DICT)?,
+                    None => &EMPTY_DICT,
+                };
+                let resolved_root = resolve(current_root, current_root, 0, b)?;
+                current_props = match resolved_root {
+                    Value::Dict(_) => dict_get(resolved_root, "properties", &EMPTY_DICT)?,
+                    _ => &EMPTY_DICT,
+                };
+                current_first_soft = soft.as_ref().map_or(0, |s| s.len());
+                current_args = Dict::new();
+                current_name = Some(final_name);
+                pos = head.span.end;
+            }
+            BlockEvent::InvokeClose(span) => {
+                let Some(name) = current_name.take() else {
+                    return Err(malformed("unexpected invoke end tag.", "function_tag"));
+                };
+                if !pystr::strip(&start_slice[pos..event_pos]).is_empty() {
+                    return Err(malformed("unexpected text between DSML parameters.", "parameter_tag"));
+                }
+                let call = finalize_invoke(
+                    name,
+                    std::mem::take(&mut current_args),
+                    current_root,
+                    current_strict,
+                    current_first_soft,
+                    &mut soft,
+                    b,
+                )?;
+                calls.push(call);
+                if calls.len() > 128 {
+                    return Err(malformed("at most 128 calls are supported.", "too_many_calls"));
+                }
+                pos = span.end;
+            }
+            BlockEvent::ParamOpen(head) => {
+                if current_name.is_none() {
+                    return Err(malformed("parameter tag outside DSML invoke.", "parameter_tag"));
+                }
+                if head.name.is_empty() {
+                    return Err(malformed("expected a parameter name.", "parameter_tag"));
+                }
+                if !pystr::strip(&start_slice[pos..event_pos]).is_empty() {
+                    return Err(malformed("unexpected text between DSML parameters.", "parameter_tag"));
+                }
+                let Some(close) = param_close(start_slice, head.end) else {
+                    return Err(malformed("a parameter end tag is missing.", "incomplete_call"));
+                };
+                if current_args.contains_key(&head.name) {
+                    return Err(malformed("parameter names must be unique.", "duplicate_parameter"));
+                }
+                let prop = dict_get(current_props, &head.name, &EMPTY_DICT)?;
+                let raw = &start_slice[head.end..close.start];
+                if param_crosses_block_boundary(raw) {
+                    return Err(malformed("a parameter end tag is missing.", "incomplete_call"));
+                }
+                let invoke_soft = if current_strict { None } else { soft.as_deref_mut() };
+                let value =
+                    coerce_and_validate_param(raw, head.is_string, prop, current_root, current_strict, b, invoke_soft)?;
+                current_args.insert(head.name, value);
+                pos = close.end;
+            }
+        }
+    }
+
+    if !closed_block {
+        return Err(malformed("the DSML tool block is not closed.", "incomplete_call"));
+    }
+    if calls.is_empty() {
+        return Err(malformed("the DSML tool block holds no call.", "function_tag"));
+    }
+    Ok(calls)
+}
+
+/// Incremental state step used by `crate::tools::stream::ToolCallStream` for `Flavor::DeepseekV41`.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct DsmlStreamState {
+    pub(crate) block_opened: bool,
+    pub(crate) block_closed: bool,
+    pub(crate) pos: usize,
+    pub(crate) param_scan_from: usize,
+    pub(crate) in_invoke: bool,
+    pub(crate) pending_param: Option<ParamHead>,
+    pub(crate) current_args: Dict,
+}
+
+impl DsmlStreamState {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn step(
+        &mut self,
+        text: &str,
+        request: &crate::tools::output::ToolRequest,
+        definitions: &Definitions,
+        calls: &mut Vec<crate::tools::output::SentCall>,
+        name_buf: &mut String,
+        strict: &mut bool,
+        keys: &mut HashSet<String>,
+        budget: &mut WorkBudget,
+        deltas: &mut Vec<Value>,
+    ) -> ToolResult<bool> {
+        let start_offset = if text.starts_with("\n\n") { 2 } else { 0 };
+        let body = &text[start_offset..];
+
+        if !self.block_opened {
+            let Some(open) = block_tag(body, 0, body.len(), false) else {
+                return Err(ToolError::Stopped);
+            };
+            if open.start != 0 {
+                return Err(ToolError::Stopped);
+            }
+            self.block_opened = true;
+            self.pos = open.end;
+            return Ok(true);
+        }
+        if self.block_closed {
+            let stripped = pystr::lstrip(&body[self.pos..]);
+            if !stripped.is_empty() {
+                return Err(ToolError::Stopped);
+            }
+            self.pos = body.len();
+            return Ok(false);
+        }
+
+        if let Some(param) = self.pending_param.clone() {
+            let search_from = self.param_scan_from.max(param.end);
+            let Some(close) = param_close(body, search_from) else {
+                self.param_scan_from =
+                    floor_char_boundary(body, body.len().saturating_sub(PARAM_CLOSE_LOOKBACK)).max(param.end);
+                return Ok(false);
+            };
+            let raw = &body[param.end..close.start];
+            if param_crosses_block_boundary(raw) {
+                return Err(ToolError::Stopped);
+            }
+            let schema = dict_get(&definitions[name_buf.as_str()], "parameters", &EMPTY_DICT)?;
+            let resolved_root = resolve(schema, schema, 0, &mut WorkBudget::new())?;
+            let properties = match resolved_root {
+                Value::Dict(_) => dict_get(resolved_root, "properties", &EMPTY_DICT)?,
+                _ => &EMPTY_DICT,
+            };
+            let prop = dict_get(properties, &param.name, &EMPTY_DICT)?;
+            let mut soft = Vec::new();
+            let soft_opt = if *strict { None } else { Some(&mut soft) };
+            let parsed = coerce_and_validate_param(raw, param.is_string, prop, schema, *strict, budget, soft_opt)?;
+            let mut piece = String::new();
+            write_arg_fragment(&mut piece, keys.len() == 1, &param.name, &parsed).map_err(ToolError::Value)?;
+            let idx = calls.len() - 1;
+            calls[idx].sent.push_str(&piece);
+            push_args_delta(deltas, idx, &piece);
+            self.current_args.insert(param.name, parsed);
+            self.pending_param = None;
+            self.pos = close.end;
+            self.param_scan_from = close.end;
+            return Ok(true);
+        }
+
+        let rest = &body[self.pos..];
+        let stripped = pystr::lstrip(rest);
+        if stripped.is_empty() {
+            self.pos = body.len();
+            return Ok(false);
+        }
+        self.pos += rest.len() - stripped.len();
+        if !body[self.pos..].starts_with('<') {
+            return Err(ToolError::Stopped);
+        }
+        let event = match probe_structural_at(body, self.pos) {
+            Probe::Ok(ev) => ev,
+            Probe::More => return Ok(false),
+            Probe::No => return Err(ToolError::Stopped),
+        };
+        match event {
+            BlockEvent::BlockClose(span) => {
+                if self.in_invoke {
+                    return Err(ToolError::Stopped);
+                }
+                self.pos = span.end;
+                self.block_closed = true;
+                Ok(true)
+            }
+            BlockEvent::InvokeOpen(head) => {
+                if self.in_invoke {
+                    return Err(ToolError::Stopped);
+                }
+                let raw_name = head.name.trim();
+                let Some(resolved) = resolve_definition_name(definitions, raw_name) else {
+                    return Err(ToolError::Stopped);
+                };
+                let choice = &request.tool_choice;
+                let named_other = matches!(choice, Value::Dict(_)) && request.choice_name() != Some(resolved);
+                if choice.as_str() == Some("none")
+                    || calls.len() >= 128
+                    || named_other
+                    || (!request.parallel_tool_calls && !calls.is_empty())
+                {
+                    return Err(ToolError::Stopped);
+                }
+                let def = &definitions[resolved];
+                *strict = matches!(def.get("strict"), Some(Value::Bool(true)));
+                let schema = dict_get(def, "parameters", &EMPTY_DICT)?;
+                resolve(schema, schema, 0, budget)?;
+                *name_buf = resolved.to_string();
+                keys.clear();
+                self.current_args.clear();
+                let id = new_call_id();
+                let idx = calls.len();
+                calls.push(crate::tools::output::SentCall {
+                    id: id.clone(),
+                    name: resolved.to_string(),
+                    sent: String::new(),
+                });
+                push_open_delta(deltas, idx, &id, resolved);
+                self.in_invoke = true;
+                self.pos = head.span.end;
+                Ok(true)
+            }
+            BlockEvent::InvokeClose(span) => {
+                if !self.in_invoke {
+                    return Err(ToolError::Stopped);
+                }
+                if *strict {
+                    let schema = dict_get(&definitions[name_buf.as_str()], "parameters", &EMPTY_DICT)?;
+                    if !matches(&Value::Dict(self.current_args.clone()), schema, schema, budget)? {
+                        return Err(ToolError::Stopped);
+                    }
+                }
+                let idx = calls.len() - 1;
+                let tail = if keys.is_empty() { "{}" } else { "}" };
+                calls[idx].sent.push_str(tail);
+                push_args_delta(deltas, idx, tail);
+                self.in_invoke = false;
+                self.current_args.clear();
+                self.pos = span.end;
+                Ok(true)
+            }
+            BlockEvent::ParamOpen(head) => {
+                if !self.in_invoke || head.name.is_empty() || keys.contains(&head.name) {
+                    return Err(ToolError::Stopped);
+                }
+                keys.insert(head.name.clone());
+                self.pos = head.end;
+                self.param_scan_from = head.end;
+                self.pending_param = Some(head);
+                Ok(true)
+            }
+        }
+    }
+}

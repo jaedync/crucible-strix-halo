@@ -364,10 +364,11 @@ impl Service {
 
     /// Service.fit
     pub fn fit(&self, request: &Request, prompt_count: i64) -> Res<Request> {
-        // The GLM plugin admits only native slots (context <= max_position_embeddings).
+        // The GLM and DeepSeek-V4.1 plugins admit only native slots (context <= max_position_embeddings).
         // Neither the Flash-Next position limit nor its YaRN reserve applies to them.
         let glm5next = self.tokenizer.flag("glm5next");
-        if self.opt.rope_reserve.is_some() && !glm5next {
+        let deepseekv41 = self.tokenizer.flag("deepseekv41");
+        if self.opt.rope_reserve.is_some() && !glm5next && !deepseekv41 {
             return self.fit_reserve(request, prompt_count);
         }
         if !(request.max_tokens_all || self.opt.clamp_max_tokens) {
@@ -378,7 +379,7 @@ impl Service {
         if request.max_tokens_all {
             let native = if glm5next {
                 context
-            } else if self.tokenizer.flag("qwen4") {
+            } else if self.tokenizer.flag("qwen4") || deepseekv41 {
                 MAX_POSITION_EMBEDDINGS
             } else {
                 crate::rope::ROPE_NATIVE_POSITIONS

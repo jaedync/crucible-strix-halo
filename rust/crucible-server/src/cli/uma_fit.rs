@@ -376,10 +376,17 @@ fn measure_storage(
     let slot_256k_bytes = if is_deepseekv41 {
         deepseekv41_config
             .as_ref()
-            .map(|cfg| memory_fit::deepseekv41_stream_bytes(cfg, CTX_DEFAULT, cfg.num_nextn_predict_layers > 0))
+            .map(|cfg| {
+                memory_fit::deepseekv41_stream_bytes_with_tier(
+                    cfg,
+                    CTX_DEFAULT,
+                    cfg.num_nextn_predict_layers > 0,
+                    memory_fit::DeepseekV41KvTier::Bf16,
+                )
+            })
             .unwrap_or_else(|| {
                 let d = formats::DeepseekV41Config::flash_41(false);
-                memory_fit::deepseekv41_stream_bytes(&d, CTX_DEFAULT, true)
+                memory_fit::deepseekv41_stream_bytes_with_tier(&d, CTX_DEFAULT, true, memory_fit::DeepseekV41KvTier::Bf16)
             })
     } else if is_glm5next {
         glm5next_config

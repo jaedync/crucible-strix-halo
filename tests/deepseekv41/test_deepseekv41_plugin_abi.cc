@@ -236,10 +236,137 @@ int main(int argc, char** argv) {
   send_cmd(R"({"op":"close","request_id":6})");
   // Active request 1 must still prefill and step cleanly!
   send_cmd(R"({"op":"prefill","request_id":1})");
+  // Regression H4: duplicate / unknown request_id in step must fail closed WITHOUT advancing request 1 and emit recoverable=false.
+  const size_t before_bad_step = lines.size();
+  send_cmd(R"({"op":"step","request_ids":[1,1]})");
+  send_cmd(R"({"op":"step","request_ids":[1,999]})");
+  int nonrec_step_errs = 0;
+  int stray_toks = 0;
+  for (size_t i = before_bad_step; i < lines.size(); ++i) {
+    if (lines[i].find("\"event\":\"error\"") != std::string::npos &&
+        lines[i].find("\"recoverable\":false") != std::string::npos) {
+      ++nonrec_step_errs;
+    }
+    if (lines[i].find("\"event\":\"token\"") != std::string::npos) ++stray_toks;
+  }
+  CHECK(nonrec_step_errs == 2);
+  CHECK(stray_toks == 0);
+  // Unsupported open field, max_tokens=0, spec=17, empty step/verify_step, and "request" before "op" order.
+  const size_t before_unsup = lines.size();
+  send_cmd(R"({"op":"open","request_id":7,"request":{"ids":[3,4],"max_tokens":1,"constraint":{}}})");
+  send_cmd(R"({"op":"open","request_id":7,"request":{"ids":[3,4],"max_tokens":0}})");
+  send_cmd(R"({"op":"open","request_id":7,"request":{"ids":[3,4],"max_tokens":1,"spec":17}})");
+  send_cmd(R"({"request":{"ids":[3,4],"max_tokens":1,"constraint":{}},"op":"open","request_id":7})");
+  int open_rec_errs = 0;
+  bool saw_req_before_op_open = false;
+  for (size_t i = before_unsup; i < lines.size(); ++i) {
+    if (lines[i].find("\"event\":\"error\"") != std::string::npos &&
+        lines[i].find("\"recoverable\":true") != std::string::npos) {
+      ++open_rec_errs;
+    }
+    if (lines[i].find("\"event\":\"batch_end\"") != std::string::npos &&
+        lines[i].find("\"op\":\"open\"") != std::string::npos) {
+      saw_req_before_op_open = true;
+    }
+  }
+  CHECK(open_rec_errs == 4);
+  CHECK(saw_req_before_op_open);
+  // Regression M-R2-2 & L-R3-1: empty request_ids and non-open ops carrying stray "request" must emit recoverable=false.
+  const size_t before_empty = lines.size();
+  send_cmd(R"({"op":"step","request_ids":[]})");
+  send_cmd(R"({"op":"verify_step","request_ids":[]})");
+  send_cmd(R"({"request":{"ids":[3],"max_tokens":1},"op":"prefill","request_id":999})");
+  int empty_errs = 0;
+  for (size_t i = before_empty; i < lines.size(); ++i) {
+    if (lines[i].find("\"event\":\"error\"") != std::string::npos &&
+        lines[i].find("\"recoverable\":false") != std::string::npos) {
+      ++empty_errs;
+    }
+  }
+  CHECK(empty_errs == 3);
+  // Regression H4: exact-fit open (prompt_len=128, max_tokens=1 -> need = 128 + 1 - 1 = 128) & stop_ids:[] clears default_stop.
+  {
+    std::string exact_ids = "[";
+    for (int k = 0; k < 128; ++k) {
+      if (k > 0) exact_ids += ',';
+      exact_ids += "3";
+    }
+    exact_ids += "]";
+    const size_t b_ex = lines.size();
+    send_cmd(R"({"op":"open","request_id":8,"request":{"ids":)" + exact_ids + R"(,"max_tokens":1,"stop_ids":[]}})");
+    bool opened_exact = false;
+    for (size_t i = b_ex; i < lines.size(); ++i) {
+      if (lines[i].find("\"event\":\"opened\"") != std::string::npos &&
+          lines[i].find("\"request_id\":8") != std::string::npos) {
+        opened_exact = true;
+      }
+    }
+    CHECK(opened_exact);
+    send_cmd(R"({"op":"prefill","request_id":8})");
+    // Regression H4: stop_ids:[] clears default_stop so EOS token (1) does NOT trigger finish_reason="stop".
+    // With base=255: emitted=0 -> (255+0+1)%256=0; emitted=1 -> (255+1+1)%256=1 (EOS!); emitted=2 -> 2 (length!).
+    const size_t b_eos = lines.size();
+    send_cmd(R"({"op":"open","request_id":9,"request":{"ids":[255],"max_tokens":3,"stop_ids":[]}})");
+    send_cmd(R"({"op":"prefill","request_id":9})");
+    send_cmd(R"({"op":"step","request_ids":[9]})");
+    send_cmd(R"({"op":"step","request_ids":[9]})");
+    bool saw_eos_tok = false;
+    bool saw_len_done = false;
+    for (size_t i = b_eos; i < lines.size(); ++i) {
+      if (lines[i].find("\"event\":\"token\"") != std::string::npos && lines[i].find("\"id\":1") != std::string::npos) {
+        saw_eos_tok = true;
+      }
+      if (lines[i].find("\"event\":\"done\"") != std::string::npos &&
+          lines[i].find("\"request_id\":9") != std::string::npos &&
+          lines[i].find("\"completion_tokens\":3") != std::string::npos &&
+          lines[i].find("\"finish_reason\":\"length\"") != std::string::npos) {
+        saw_len_done = true;
+      }
+    }
+    CHECK(saw_eos_tok);
+    CHECK(saw_len_done);
+  }
   send_cmd(R"({"op":"step","request_ids":[1]})");
   send_cmd(R"({"op":"shutdown"})");
   CHECK(vt.serve_stop(srv, &exit_status) == CRUCIBLE_OK);
   CHECK(exit_status == 0);
+
+  // Regression H4: short-slot lease math (prompt_len + max_tokens - 1 == short_ctx leases short_ctx).
+  {
+    std::vector<std::string> slines;
+    const char* s_argv[] = {"--ctx", "256", "--streams", "2", "--short-streams", "1", "--short-ctx", "128"};
+    crucible_serve_cfg_t sc{};
+    sc.struct_size = sizeof(sc);
+    sc.checkpoint = valid_str.c_str();
+    sc.args = s_argv;
+    sc.n_args = 8;
+    crucible_serve_t* ss = nullptr;
+    int32_t sexit = -1;
+    CHECK(vt.serve_start(&sc, &CollectLine, &slines, &ss, &sexit) == CRUCIBLE_OK);
+    if (ss) {
+      std::string ids100 = "[";
+      for (int k = 0; k < 100; ++k) {
+        if (k > 0) ids100 += ',';
+        ids100 += "3";
+      }
+      ids100 += "]";
+      const std::string cmd =
+          R"({"op":"open","request_id":1,"request":{"ids":)" + ids100 + R"(,"max_tokens":29,"stop_ids":[]}})";
+      CHECK(vt.serve_command(ss, cmd.c_str(), cmd.size()) == CRUCIBLE_OK);
+      bool leased_128 = false;
+      for (const auto& l : slines) {
+        if (l.find("\"event\":\"opened\"") != std::string::npos &&
+            l.find("\"slot_context\":128") != std::string::npos) {
+          leased_128 = true;
+        }
+      }
+      CHECK(leased_128);
+      const std::string sd = R"({"op":"shutdown"})";
+      CHECK(vt.serve_command(ss, sd.c_str(), sd.size()) == CRUCIBLE_OK);
+      CHECK(vt.serve_stop(ss, &sexit) == CRUCIBLE_OK);
+      CHECK(sexit == 0);
+    }
+  }
 
   // Unknown serve flag must fail closed.
   {
@@ -262,8 +389,8 @@ int main(int argc, char** argv) {
     if (l.find("\"event\":\"token\"") != std::string::npos) ++token_events;
     if (l.find("\"event\":\"done\"") != std::string::npos) ++done_events;
   }
-  CHECK(token_events == 2);
-  CHECK(done_events == 1);
+  CHECK(token_events == 6);  // req 1 (2) + req 8 (1) + req 9 (3)
+  CHECK(done_events == 3);   // req 1 + req 8 + req 9
 
   fs::remove_all(base);
   dlclose(handle);

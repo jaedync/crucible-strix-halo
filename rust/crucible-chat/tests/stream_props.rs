@@ -151,6 +151,10 @@ fn final_arguments(message: &str) -> Vec<String> {
 fn two_calls(flavor: Flavor, value: &str) -> String {
     if flavor == Flavor::Glm5Next {
         format!("<tool_call>read<arg_key>path</arg_key><arg_value>{value}</arg_value></tool_call><tool_call>ping</tool_call>")
+    } else if flavor == Flavor::DeepseekV41 {
+        format!(
+            "<\u{ff5c}DSML\u{ff5c} calls>\n<\u{ff5c}DSML\u{ff5c} invoke name=\"read\">\n<\u{ff5c}DSML\u{ff5c} parameter name=\"path\" string=\"true\">{value}</\u{ff5c}DSML\u{ff5c} parameter>\n</\u{ff5c}DSML\u{ff5c} invoke>\n<\u{ff5c}DSML\u{ff5c} invoke name=\"ping\">\n</\u{ff5c}DSML\u{ff5c} invoke>\n</\u{ff5c}DSML\u{ff5c} calls>"
+        )
     } else {
         format!("<tool_call>\n<function=read>\n<parameter=path>\n{value}\n</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=ping>\n</function>\n</tool_call>")
     }
@@ -186,6 +190,26 @@ fn glm_calls_allow_a_literal_end_tag_in_a_string() {
 }
 
 #[test]
+fn deepseekv41_calls_allow_a_literal_end_tag_in_a_string() {
+    check_call_boundaries(Flavor::DeepseekV41);
+    // Also allow the flavor's own closing block delimiter inside a string="true" value.
+    let value = "match \"</\u{ff5c}DSML\u{ff5c} calls>\" in é.rs";
+    let text = two_calls(Flavor::DeepseekV41, value);
+    let complete = run_output(Flavor::DeepseekV41, false, std::slice::from_ref(&text));
+    assert_eq!(complete.reason, "tool_calls", "{:?}", complete.invalid);
+    let expected = final_arguments(&complete.message);
+    assert_eq!(expected.len(), 2);
+    assert_eq!(pyjson::loads(&expected[0]).unwrap().get("path").and_then(Value::as_str), Some(value));
+    assert_eq!(expected[1], "{}");
+    for (split, _) in text.char_indices() {
+        let pieces = [text[..split].to_string(), text[split..].to_string()];
+        let run = run_output(Flavor::DeepseekV41, true, &pieces);
+        assert_eq!(run.message, complete.message, "DeepseekV41 at {split}");
+        assert_eq!(run.arguments, expected, "DeepseekV41 at {split}");
+    }
+}
+
+#[test]
 fn standalone_glm_stream_keeps_a_literal_end_tag() {
     let text = two_calls(Flavor::Glm5Next, "literal </tool_call> here");
     let mut parser = crucible_chat::glm5next::Glm5NextStreamParser::new(false);
@@ -201,9 +225,10 @@ fn standalone_glm_stream_keeps_a_literal_end_tag() {
 
 #[test]
 fn a_cut_parameter_cannot_consume_the_next_call() {
-    for flavor in [Flavor::Checkpoint, Flavor::Qwen4, Flavor::Glm5Next] {
+    for flavor in [Flavor::Checkpoint, Flavor::Qwen4, Flavor::Glm5Next, Flavor::DeepseekV41] {
         let truncated = match flavor {
             Flavor::Glm5Next => "<tool_call>read<arg_key>path</arg_key><arg_value>cut</tool_call>",
+            Flavor::DeepseekV41 => "<\u{ff5c}DSML\u{ff5c} calls><\u{ff5c}DSML\u{ff5c} invoke name=\"read\"><\u{ff5c}DSML\u{ff5c} parameter name=\"path\" string=\"true\">cut</\u{ff5c}DSML\u{ff5c} calls>",
             _ => "<tool_call><function=read><parameter=path>cut</tool_call>",
         };
         let pieces = [truncated.to_string(), two_calls(flavor, "later")];
@@ -222,7 +247,7 @@ proptest! {
     #[test]
     fn tool_output_ignores_the_split(text in model_text(), cuts in prop::collection::vec(0.0f64..1.0, 0..12)) {
         let pieces = split(&text, &cuts);
-        for flavor in [Flavor::Checkpoint, Flavor::Qwen4, Flavor::Glm5Next] {
+        for flavor in [Flavor::Checkpoint, Flavor::Qwen4, Flavor::Glm5Next, Flavor::DeepseekV41] {
             for stream in [false, true] {
                 let one = run_output(flavor, stream, std::slice::from_ref(&text));
                 let many = run_output(flavor, stream, &pieces);

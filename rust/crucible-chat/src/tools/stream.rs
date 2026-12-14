@@ -55,6 +55,7 @@ pub struct ToolCallStream {
     value_sent: usize,
     raw: Option<bool>,
     scan: usize,
+    dsml: crate::deepseekv41::dsml::DsmlStreamState,
 }
 
 fn dumps(value: &Value) -> ToolResult<String> {
@@ -88,6 +89,7 @@ impl ToolCallStream {
             value_sent: 0,
             raw: None,
             scan: 0,
+            dsml: crate::deepseekv41::dsml::DsmlStreamState::default(),
         }
     }
 
@@ -103,6 +105,17 @@ impl ToolCallStream {
                 // read them as Checkpoint only to stay exhaustive.
                 _ if self.flavor == Flavor::Hy4 => self.hy4_step(text, &mut deltas),
                 _ if self.flavor == Flavor::Glm5Next => self.glm5next_step(text, &mut deltas),
+                _ if self.flavor == Flavor::DeepseekV41 => self.dsml.step(
+                    text,
+                    &self.request,
+                    &self.definitions,
+                    &mut self.calls,
+                    &mut self.name,
+                    &mut self.strict,
+                    &mut self.keys,
+                    &mut self.budget,
+                    &mut deltas,
+                ),
                 State::Open | State::Key | State::Done => unreachable!("only the Hy4 stream has these states"),
                 State::Between => self.between(text),
                 State::Function => self.function(text, &mut deltas),
@@ -305,7 +318,7 @@ impl ToolCallStream {
             None => {
                 let mut ready = &raw[..raw.len() - held_suffix(raw, &[PARAMETER_CLOSE, END])];
                 match self.flavor {
-                    Flavor::Checkpoint | Flavor::Hy4 | Flavor::Glm5Next => {
+                    Flavor::Checkpoint | Flavor::Hy4 | Flavor::Glm5Next | Flavor::DeepseekV41 => {
                         ready = ready.strip_suffix('\n').unwrap_or(ready)
                     }
                     Flavor::Qwen4 => {
@@ -319,13 +332,13 @@ impl ToolCallStream {
                     return Ok(false);
                 }
                 let ready = match self.flavor {
-                    Flavor::Checkpoint | Flavor::Hy4 | Flavor::Glm5Next => ready.to_string(),
+                    Flavor::Checkpoint | Flavor::Hy4 | Flavor::Glm5Next | Flavor::DeepseekV41 => ready.to_string(),
                     Flavor::Qwen4 => ready.replace("\r\n", "\n"),
                 };
                 ready.strip_prefix('\n').map(str::to_string).unwrap_or(ready)
             }
             Some(close) => match self.flavor {
-                Flavor::Checkpoint | Flavor::Hy4 | Flavor::Glm5Next => {
+                Flavor::Checkpoint | Flavor::Hy4 | Flavor::Glm5Next | Flavor::DeepseekV41 => {
                     let value = &raw[..close];
                     let value = value.strip_prefix('\n').unwrap_or(value);
                     value.strip_suffix('\n').unwrap_or(value).to_string()
@@ -356,7 +369,7 @@ impl ToolCallStream {
         let mut soft = Vec::new();
         let soft = if self.strict { None } else { Some(&mut soft) };
         let parsed = match self.flavor {
-            Flavor::Checkpoint | Flavor::Hy4 | Flavor::Glm5Next => {
+            Flavor::Checkpoint | Flavor::Hy4 | Flavor::Glm5Next | Flavor::DeepseekV41 => {
                 argument_value(&raw[..close], property, schema, &mut self.budget, soft, self.whole)?
             }
             Flavor::Qwen4 => {
@@ -387,7 +400,7 @@ impl ToolCallStream {
         let definitions = self.definitions.clone();
         let mut soft = Vec::new();
         let call = match self.flavor {
-            Flavor::Checkpoint | Flavor::Hy4 | Flavor::Glm5Next => {
+            Flavor::Checkpoint | Flavor::Hy4 | Flavor::Glm5Next | Flavor::DeepseekV41 => {
                 parse_function(block, &definitions, &mut self.budget, Some(&mut soft), &CHECKPOINT, self.whole)?
             }
             Flavor::Qwen4 => {

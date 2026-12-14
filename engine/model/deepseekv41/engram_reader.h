@@ -366,6 +366,11 @@ class EngramHashState {
   }
 
   void Reset() noexcept { cache_.clear(); }
+  void Truncate(size_t new_len) noexcept {
+    if (cache_.size() > new_len) cache_.resize(new_len);
+  }
+  const std::vector<int64_t>& Cache() const noexcept { return cache_; }
+  void RestoreCache(const std::vector<int64_t>& saved) { cache_ = saved; }
   const EngramBucketLayout& Layout() const noexcept { return layout_; }
 
   // Computes [seqlen][n_engram_layers][n_hash_cols] flat int64 hash IDs for tokens starting at start_pos.

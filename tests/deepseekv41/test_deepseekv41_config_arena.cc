@@ -254,6 +254,48 @@ int main() {
       PlanDeepseekV41MemoryBytes(cfg, kTextDsparkBytes, 1, 1048576, 1024, true, 6ULL * kGiB, kUma125GiB);
   CHECK(plan_1x1m.fits);
 
+  // Regression M-R2-4: out-of-range dspark_target_layer_ids and dspark_num_experts_per_tok > dspark_n_routed_experts must fail closed.
+  {
+    std::string bad_tap = MakeOfficialDeepseekV41Exl3ConfigJson();
+    bad_tap.replace(bad_tap.find("[37, 38, 39]"), 12, "[37, 38, 99]");
+    bool threw = false;
+    try {
+      (void)ParseDeepseekV41ConfigJson(bad_tap);
+    } catch (const std::exception&) {
+      threw = true;
+    }
+    CHECK(threw);
+
+    std::string bad_dk = MakeOfficialDeepseekV41Exl3ConfigJson();
+    bad_dk.replace(bad_dk.find("\"dspark_num_experts_per_tok\": 3"), 31, "\"dspark_num_experts_per_tok\": 200");
+    threw = false;
+    try {
+      (void)ParseDeepseekV41ConfigJson(bad_dk);
+    } catch (const std::exception&) {
+      threw = true;
+    }
+    CHECK(threw);
+  }
+
+  // Regression H-R3-1 & M-R3-2: untrusted config bounds and DSpark invariants must fail closed.
+  {
+    auto must_throw = [&](const std::string& from, const std::string& to) {
+      std::string bad = MakeOfficialDeepseekV41Exl3ConfigJson();
+      const size_t p = bad.find(from);
+      CHECK(p != std::string::npos);
+      if (p != std::string::npos) bad.replace(p, from.size(), to);
+      CHECK(ParseThrows(bad));
+    };
+    must_throw("\"candidate_block_size\": 8", "\"candidate_block_size\": 2147483647");
+    must_throw("\"index_topk\": 512", "\"index_topk\": 2147483647");
+    must_throw("\"dspark_markov_rank\": 256", "\"dspark_markov_rank\": 1000000");
+    must_throw("\"dspark_block_size\": 5", "\"dspark_block_size\": 1000");
+    must_throw("\"dspark_block_size\": 5", "\"dspark_block_size\": 0");
+    must_throw("\"dspark_target_layer_ids\": [37, 38, 39]", "\"dspark_target_layer_ids\": []");
+    must_throw("\"dspark_n_routed_experts\": 128", "\"dspark_n_routed_experts\": -1");
+    must_throw("\"engram_compressed_vocab_size\": 99092", "\"engram_compressed_vocab_size\": 2000000000");
+  }
+
   // 4. Directory detector check.
   const fs::path tmp = fs::temp_directory_path() / ("crucible_dsv41_cfg_" + std::to_string(::getpid()));
   fs::create_directories(tmp);

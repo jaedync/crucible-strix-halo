@@ -165,23 +165,33 @@ struct DeepseekV41Geometry {
     if (n_shared_experts < 0 || n_shared_experts > 4) return false;
     if (!IsFinite(gate_temp) || !(gate_temp > 0.0f)) return false;
     if (!IsFinite(routed_scaling_factor) || !(routed_scaling_factor > 0.0f)) return false;
-    if (index_n_heads < 0 || index_n_heads > 256 || index_head_dim < 0 || index_head_dim > 4096 || index_topk < 0) {
+    if (index_n_heads < 0 || index_n_heads > 256 || index_head_dim < 0 || index_head_dim > 4096 ||
+        index_topk < 0 || index_topk > max_position_embeddings) {
       return false;
     }
     if (index_n_heads > 0 &&
         (index_head_dim <= 0 || (index_head_dim % 32) != 0 || qk_rope_head_dim > index_head_dim)) {
       return false;
     }
-    if (candidate_source_layer_id >= 0 && (candidate_topk_blocks <= 0 || candidate_block_size <= 0)) return false;
+    if (candidate_source_layer_id >= 0 &&
+        (candidate_topk_blocks <= 0 || candidate_topk_blocks > max_position_embeddings ||
+         candidate_block_size <= 0 || candidate_block_size > max_position_embeddings)) {
+      return false;
+    }
     if (engram_max_ngram_size < 1 || engram_max_ngram_size > 8) return false;
     if (engram_n_heads < 0 || engram_n_heads > 128 || engram_head_dim < 0 || engram_head_dim > 4096) return false;
     if (engram_max_ngram_size > 1 && engram_n_heads > 0) {
       if (engram_head_dim <= 0 || (engram_head_dim % 32) != 0 || engram_vocab_size <= 0 ||
-          engram_compressed_vocab_size <= 0) {
+          engram_vocab_size > 64000000 || engram_compressed_vocab_size <= 0 ||
+          engram_compressed_vocab_size > 2000000) {
         return false;
       }
     }
-    if (dspark_block_size < 0 || dspark_markov_rank < 0) return false;
+    if (dspark_block_size < 0 || dspark_block_size > 64 || dspark_markov_rank < 0 || dspark_markov_rank > 16384 ||
+        dspark_n_routed_experts < 0 || dspark_n_routed_experts > 16384 ||
+        dspark_num_experts_per_tok < 0 || dspark_num_experts_per_tok > 16384) {
+      return false;
+    }
     return true;
   }
 

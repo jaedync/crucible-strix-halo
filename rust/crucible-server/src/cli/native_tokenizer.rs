@@ -66,6 +66,9 @@ enum Kind {
         segment: Box<SegmentTokenizer>,
         encoder: Qwen4ChatEncoder,
     },
+    DeepseekV41 {
+        tokenizer: Box<crucible_chat::deepseekv41::DeepseekV41Tokenizer>,
+    },
     Hf {
         tokenizer: Box<HfTokenizer>,
         template: Box<ChatTemplate>,
@@ -125,6 +128,7 @@ pub struct NativeTokenizer {
     qwen4: bool,
     hy4: bool,
     glm5next: bool,
+    deepseekv41: bool,
     stop_ids: Vec<i64>,
     think_end_id: Option<i64>,
     turn_start: &'static str,
@@ -207,9 +211,37 @@ impl NativeTokenizer {
                 qwen4: true,
                 hy4: false,
                 glm5next: false,
+                deepseekv41: false,
                 stop_ids: QWEN4_STOP_IDS.to_vec(),
                 think_end_id: Some(QWEN4_THINK_CLOSE_ID),
                 turn_start: QWEN4_IM_START,
+                vision: QWEN_VISION,
+                think_close: OnceLock::new(),
+                end_of_turn_cache: Mutex::new(HashMap::new()),
+                prefix_marks_state: PrefixMarks::new(),
+                pieces: None,
+            });
+        }
+        if family == "deepseekv41" {
+            let tokenizer = crucible_chat::deepseekv41::DeepseekV41Tokenizer::load(checkpoint)
+                .map_err(|e| Raised::native("ValueError", e.to_string()))?;
+            let stop_ids = match crate::cli::formats::deepseekv41_config(checkpoint) {
+                Ok(cfg) if !cfg.eos_token_ids.is_empty() => cfg.eos_token_ids,
+                _ => {
+                    let ids = to_i64(tokenizer.stop_ids());
+                    if ids.is_empty() { vec![1] } else { ids }
+                }
+            };
+            let think_end_id = tokenizer.think_end_id().map(i64::from);
+            return Ok(NativeTokenizer {
+                kind: Kind::DeepseekV41 { tokenizer: Box::new(tokenizer) },
+                qwen4: false,
+                hy4: false,
+                glm5next: false,
+                deepseekv41: true,
+                stop_ids,
+                think_end_id,
+                turn_start: crucible_chat::deepseekv41::USER,
                 vision: QWEN_VISION,
                 think_close: OnceLock::new(),
                 end_of_turn_cache: Mutex::new(HashMap::new()),
@@ -283,6 +315,7 @@ impl NativeTokenizer {
             qwen4: false,
             hy4,
             glm5next,
+            deepseekv41: false,
             stop_ids,
             think_end_id,
             turn_start: if inkling {
@@ -314,7 +347,7 @@ impl NativeTokenizer {
         let deterministic = self.hf_tokenizer().is_none_or(
             |tok| matches!(tok.get_model(), ModelWrapper::BPE(bpe) if bpe.dropout.unwrap_or_default() == 0.0),
         );
-        if deterministic && (self.qwen4 || self.glm5next) {
+        if deterministic && (self.qwen4 || self.glm5next || self.deepseekv41) {
             self.pieces = Some(PieceCache::default());
         }
     }
@@ -373,6 +406,74 @@ impl NativeTokenizer {
         encoder.encode(&prepared, &available, &opts).map_err(|e| map_chat_err(e, request))
     }
 
+    fn deepseekv41_segments(
+        &self,
+        request: &Request,
+        add_generation_prompt: bool,
+        messages: Option<&[Value]>,
+    ) -> Res<Vec<crucible_chat::deepseekv41::Segment>> {
+        let msgs = messages.unwrap_or(&request.messages);
+        let tools = Value::List(Self::tools_of(request).to_vec());
+        let (prepared, available) =
+            prepare_chat_inputs(msgs, &tools, &request.tool_choice).map_err(|e| map_chat_err(e, request))?;
+        let avail_tools = match available {
+            Value::List(list) => list,
+            _ => Vec::new(),
+        };
+        let (thinking, budget) = crucible_chat::deepseekv41::resolve_thinking_controls(
+            request.enable_thinking,
+            request.effort_word.as_deref(),
+            &request.reasoning_effort,
+        )
+        .map_err(|e| map_chat_err(e, request))?;
+        let close_early = add_generation_prompt && thinking && request.in_thinking == Some(false);
+        let opts = crucible_chat::deepseekv41::PromptOptions {
+            tools: avail_tools,
+            response_format: None,
+            thinking,
+            budget,
+            add_generation_prompt: add_generation_prompt && !close_early,
+            drop_thinking: true,
+            preserve_thinking: request.preserve_thinking,
+            escape_image_tokens: true,
+            omit_empty_reasoning: true,
+            image_placeholder: None,
+        };
+        let mut segs = crucible_chat::deepseekv41::encode_segments(&prepared, &opts)
+            .map_err(|e| map_chat_err(e, request))?;
+        if close_early {
+            let prefix = crucible_chat::deepseekv41::generation_prefix(false);
+            if let Some(last) = segs.last_mut().filter(|s| s.allow_special) {
+                last.text.push_str(prefix);
+            } else {
+                segs.push(crucible_chat::deepseekv41::Segment { text: prefix.to_string(), allow_special: true });
+            }
+        }
+        Ok(segs)
+    }
+
+    fn deepseekv41_ids(
+        &self,
+        request: &Request,
+        segs: &[crucible_chat::deepseekv41::Segment],
+    ) -> crucible_chat::Result<Vec<i64>> {
+        let Kind::DeepseekV41 { tokenizer } = &self.kind else { unreachable!() };
+        let Some(cache) = self.chat_cache(request) else {
+            return tokenizer.encode_segments(segs).map(to_i64);
+        };
+        let mut ids = Vec::new();
+        for s in segs {
+            if let Some(hit) = cache.get(&s.text, s.allow_special) {
+                ids.extend(hit.iter().copied().map(i64::from));
+            } else {
+                let piece = tokenizer.tokenize_segment(&s.text, s.allow_special)?;
+                cache.insert(&s.text, s.allow_special, &piece);
+                ids.extend(piece.into_iter().map(i64::from));
+            }
+        }
+        Ok(ids)
+    }
+
     fn render_prompt_parts(
         &self,
         request: &Request,
@@ -381,6 +482,11 @@ impl NativeTokenizer {
     ) -> Res<(String, Restore)> {
         if self.qwen4 {
             let segs = self.qwen4_segments(request, add_generation_prompt, messages)?;
+            let text: String = segs.iter().map(|s| s.text.as_str()).collect();
+            return Ok((text, BTreeMap::new()));
+        }
+        if self.deepseekv41 {
+            let segs = self.deepseekv41_segments(request, add_generation_prompt, messages)?;
             let text: String = segs.iter().map(|s| s.text.as_str()).collect();
             return Ok((text, BTreeMap::new()));
         }
@@ -419,6 +525,9 @@ impl NativeTokenizer {
         }
         match &self.kind {
             Kind::Qwen4 { segment, .. } => segment.tokenize_segment(text, true).map(to_i64).map_err(|e| e.to_string()),
+            Kind::DeepseekV41 { tokenizer } => {
+                tokenizer.tokenize_segment(text, true).map(to_i64).map_err(|e| e.to_string())
+            }
             Kind::Hf { tokenizer, content, .. } => match content {
                 Some(c) => c
                     .encode_with_cache(text, restore, cache.map(|c| c as &dyn crucible_chat::content::EncodingCache))
@@ -442,6 +551,13 @@ impl NativeTokenizer {
             }
             return self.qwen4_ids(request, &segs).map_err(|_| tokenize_err(request));
         }
+        if self.deepseekv41 {
+            let segs = self.deepseekv41_segments(request, add_generation_prompt, messages)?;
+            if segs.iter().any(|s| has_surrogate(&s.text)) {
+                return Err(tokenize_err(request));
+            }
+            return self.deepseekv41_ids(request, &segs).map_err(|_| tokenize_err(request));
+        }
         let (text, restore) = self.render_prompt_parts(request, add_generation_prompt, messages)?;
         self.encode_pieces(&text, &restore, self.chat_cache(request)).map_err(|_| tokenize_err(request))
     }
@@ -449,6 +565,7 @@ impl NativeTokenizer {
     fn hf_tokenizer(&self) -> Option<&HfTokenizer> {
         match &self.kind {
             Kind::Hf { tokenizer, .. } => Some(tokenizer.as_ref()),
+            Kind::DeepseekV41 { tokenizer } => Some(tokenizer.hf_tokenizer()),
             Kind::Qwen4 { segment, .. } => match &segment.backend {
                 SegBackend::Hf(pair) => Some(&pair.full),
                 SegBackend::Tiktoken(_) => None,
@@ -480,7 +597,7 @@ fn value_to_restore(v: &Value) -> Restore {
 impl HeadTokenizer for NativeTokenizer {
     fn render_template(&self, messages: &[Value], request: &Request) -> Result<String, String> {
         match &self.kind {
-            Kind::Qwen4 { .. } => {
+            Kind::Qwen4 { .. } | Kind::DeepseekV41 { .. } => {
                 let mut r = request.clone();
                 r.tools = vec![];
                 r.render_tools = None;
@@ -540,6 +657,7 @@ impl Tokenizer for NativeTokenizer {
             "qwen4" => self.qwen4,
             "hy4" => self.hy4,
             "glm5next" => self.glm5next,
+            "deepseekv41" => self.deepseekv41,
             "inkling2" => matches!(&self.kind, Kind::Hf { template, .. } if template.inkling2),
             _ => false,
         }
@@ -644,6 +762,9 @@ impl Tokenizer for NativeTokenizer {
             Kind::Qwen4 { segment, .. } => {
                 segment.decode(&filtered).map_err(|e| Fail::unexpected("RuntimeError", &e.to_string()))
             }
+            Kind::DeepseekV41 { tokenizer } => {
+                tokenizer.decode(&filtered).map_err(|e| Fail::unexpected("RuntimeError", &e.to_string()))
+            }
             Kind::Hf { tokenizer, .. } => {
                 tokenizer.decode(&filtered, false).map_err(|e| Fail::unexpected("RuntimeError", &e.to_string()))
             }
@@ -662,6 +783,15 @@ impl Tokenizer for NativeTokenizer {
                 |s| segment.tokenize_segment(s, false),
                 THINK_END_TAG,
                 Some(QWEN4_THINK_CLOSE_ID as u32),
+                "",
+                "",
+            )
+            .map(to_i64)
+            .map_err(|e| e.to_string()),
+            Kind::DeepseekV41 { tokenizer } => crucible_chat::thinking::close_ids(
+                |s| tokenizer.tokenize_segment(s, false),
+                THINK_END_TAG,
+                tokenizer.think_end_id(),
                 "",
                 "",
             )
@@ -699,6 +829,17 @@ impl Tokenizer for NativeTokenizer {
                     .map(to_i64)
                     .map_err(|e| Fail::unexpected("RuntimeError", &e.to_string()))?;
                 out.push(QWEN4_THINK_CLOSE_ID);
+                Ok(Some(out))
+            }
+            Kind::DeepseekV41 { tokenizer } => {
+                let end_id = tokenizer
+                    .think_end_id()
+                    .ok_or_else(|| Fail::unexpected("ValueError", "The tokenizer has no </think> token."))?;
+                let mut out = tokenizer
+                    .tokenize_segment(trimmed, false)
+                    .map(to_i64)
+                    .map_err(|e| Fail::unexpected("RuntimeError", &e.to_string()))?;
+                out.push(i64::from(end_id));
                 Ok(Some(out))
             }
             Kind::Hf { tokenizer, content, .. } => {
@@ -775,11 +916,40 @@ impl Tokenizer for NativeTokenizer {
         }
         let mut probe: Vec<Value> = Vec::new();
         if let Some(first) = request.messages.first() {
-            if first.get("role").and_then(Value::as_str) == Some("system") {
+            let role = first.get("role").and_then(Value::as_str);
+            if role == Some("system") || (self.deepseekv41 && role == Some("developer")) {
                 probe.push(first.clone());
             }
         }
         probe.push(Value::Dict(crate::dict! {"role" => "user", "content" => SHARED_SENTINEL}));
+        if self.deepseekv41 {
+            let Ok(segs) = self.deepseekv41_segments(request, false, Some(&probe)) else {
+                return Ok(Value::Int(0));
+            };
+            let Some(sentinel_idx) = segs.iter().rposition(|s| s.text.contains(SHARED_SENTINEL)) else {
+                return Ok(Value::Int(0));
+            };
+            if sentinel_idx == 0 {
+                return Ok(Value::Int(0));
+            }
+            let prev = &segs[sentinel_idx - 1];
+            let Some(head) = prev.allow_special.then(|| prev.text.strip_suffix(crucible_chat::deepseekv41::USER)).flatten() else {
+                return Ok(Value::Int(0));
+            };
+            let mut prefix_segs = segs[..sentinel_idx - 1].to_vec();
+            if !head.is_empty() {
+                prefix_segs.push(crucible_chat::deepseekv41::Segment { text: head.to_string(), allow_special: true });
+            }
+            if prefix_segs.is_empty() {
+                return Ok(Value::Int(0));
+            }
+            let Ok(prefix) = self.deepseekv41_ids(request, &prefix_segs) else {
+                return Ok(Value::Int(0));
+            };
+            let n =
+                if ids.len() >= prefix.len() && ids[..prefix.len()] == prefix[..] { prefix.len() as i64 } else { 0 };
+            return Ok(Value::Int(n));
+        }
         if self.qwen4 {
             let Ok(segs) = self.qwen4_segments(request, false, Some(&probe)) else {
                 return Ok(Value::Int(0));
@@ -838,6 +1008,16 @@ impl Tokenizer for NativeTokenizer {
             Kind::Qwen4 { segment, .. } => {
                 let name = segment.id_to_control(id).unwrap_or("");
                 segment.tokenize_segment(name, false).map(to_i64).unwrap_or_default()
+            }
+            Kind::DeepseekV41 { tokenizer } => {
+                let name = tokenizer
+                    .id_to_control(id)
+                    .map(str::to_string)
+                    .or_else(|| tokenizer.hf_tokenizer().id_to_token(id));
+                match name {
+                    Some(name) => tokenizer.tokenize_segment(&name, false).map(to_i64).unwrap_or_default(),
+                    None => Vec::new(),
+                }
             }
             Kind::Hf { tokenizer, content, plain_fallback, tokenizer_json, .. } => {
                 let Some(name) = tokenizer.id_to_token(id) else {

@@ -492,6 +492,26 @@ inline void ValidateDeepseekV41Config(const DeepseekV41Config& cfg) {
       throw std::runtime_error("deepseek_v41 config: engram_num_embeddings must be positive");
     }
   }
+  if (cfg.geom.num_nextn_predict_layers > 0) {
+    if (cfg.geom.dspark_block_size <= 0) {
+      throw std::runtime_error("deepseek_v41 config: dspark_block_size must be positive when num_nextn_predict_layers > 0");
+    }
+    if (cfg.dspark_target_layer_ids.empty() ||
+        cfg.dspark_target_layer_ids.size() > static_cast<size_t>(kMaxDeepseekV41DsparkTargets)) {
+      throw std::runtime_error("deepseek_v41 config: dspark_target_layer_ids count out of range");
+    }
+    for (int tid : cfg.dspark_target_layer_ids) {
+      if (tid < 0 || tid >= cfg.geom.num_hidden_layers) {
+        throw std::runtime_error("deepseek_v41 config: dspark_target_layer_id out of range");
+      }
+    }
+    const int d_e = cfg.geom.dspark_n_routed_experts > 0 ? cfg.geom.dspark_n_routed_experts : cfg.geom.n_routed_experts;
+    const int d_k =
+        cfg.geom.dspark_num_experts_per_tok > 0 ? cfg.geom.dspark_num_experts_per_tok : cfg.geom.num_experts_per_tok;
+    if (d_k <= 0 || d_k > d_e) {
+      throw std::runtime_error("deepseek_v41 config: dspark_num_experts_per_tok exceeds dspark_n_routed_experts");
+    }
+  }
   if (cfg.quant.quant_method == "exl3" && !cfg.quant.codebook.empty() && cfg.quant.codebook != "mul1") {
     throw std::runtime_error("deepseek_v41 config: unsupported EXL3 codebook \"" + cfg.quant.codebook + "\"");
   }

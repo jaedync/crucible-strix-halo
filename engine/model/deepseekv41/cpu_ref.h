@@ -38,11 +38,8 @@ struct RopeTable {
   std::vector<float> sin_v;
 };
 
-inline RopeTable PrecomputeRopeTable(int dim, int max_len, int original_seq_len, float base, float factor,
-                                     float beta_fast, float beta_slow) {
-  RopeTable tbl;
-  tbl.dim = dim;
-  tbl.max_len = max_len;
+inline std::vector<double> ComputeRopeFreqs(int dim, int original_seq_len, float base, float factor, float beta_fast,
+                                            float beta_slow) {
   const int half = dim / 2;
   std::vector<double> freqs(static_cast<size_t>(half));
   for (int i = 0; i < half; ++i) {
@@ -65,6 +62,16 @@ inline RopeTable PrecomputeRopeTable(int dim, int max_len, int original_seq_len,
           freqs[static_cast<size_t>(i)] * smooth;
     }
   }
+  return freqs;
+}
+
+inline RopeTable PrecomputeRopeTable(int dim, int max_len, int original_seq_len, float base, float factor,
+                                     float beta_fast, float beta_slow) {
+  RopeTable tbl;
+  tbl.dim = dim;
+  tbl.max_len = max_len;
+  const int half = dim / 2;
+  const std::vector<double> freqs = ComputeRopeFreqs(dim, original_seq_len, base, factor, beta_fast, beta_slow);
   tbl.cos_v.resize(static_cast<size_t>(max_len) * static_cast<size_t>(half));
   tbl.sin_v.resize(static_cast<size_t>(max_len) * static_cast<size_t>(half));
   for (int p = 0; p < max_len; ++p) {
@@ -186,34 +193,36 @@ inline std::vector<uint8_t> SelectCandidateBlocks(const std::vector<float>& logi
   std::vector<uint8_t> keep_pos(static_cast<size_t>(width), 0);
   if (width == 0 || compress_len <= 0 || topk_blocks <= 0 || block_size <= 0) return keep_pos;
 
-  const int num_blocks = (width + block_size - 1) / block_size;
-  std::vector<float> bscores(static_cast<size_t>(num_blocks), -std::numeric_limits<float>::infinity());
-  for (int b = 0; b < num_blocks; ++b) {
+  const size_t w_sz = static_cast<size_t>(width);
+  const size_t bs_sz = static_cast<size_t>(block_size);
+  const size_t num_blocks = (w_sz + bs_sz - 1u) / bs_sz;
+  std::vector<float> bscores(num_blocks, -std::numeric_limits<float>::infinity());
+  for (size_t b = 0; b < num_blocks; ++b) {
     float best = -std::numeric_limits<float>::infinity();
-    const int p0 = b * block_size;
-    const int p1 = std::min(width, p0 + block_size);
-    for (int p = p0; p < p1; ++p) best = std::max(best, logits[static_cast<size_t>(p)]);
-    bscores[static_cast<size_t>(b)] = best;
+    const size_t p0 = b * bs_sz;
+    const size_t p1 = std::min(w_sz, p0 + bs_sz);
+    for (size_t p = p0; p < p1; ++p) best = std::max(best, logits[p]);
+    bscores[b] = best;
   }
-  const int last = (compress_len - 1) / block_size;
-  if (last >= 0 && last < num_blocks) {
-    bscores[static_cast<size_t>(last)] = std::numeric_limits<float>::infinity();
+  const size_t last = static_cast<size_t>(compress_len - 1) / bs_sz;
+  if (last < num_blocks) {
+    bscores[last] = std::numeric_limits<float>::infinity();
   }
-  std::vector<int> order(static_cast<size_t>(num_blocks));
+  std::vector<int> order(num_blocks);
   std::iota(order.begin(), order.end(), 0);
-  const int k = std::min(topk_blocks, num_blocks);
-  std::partial_sort(order.begin(), order.begin() + k, order.end(), [&](int a, int b) {
+  const size_t k = std::min(static_cast<size_t>(topk_blocks), num_blocks);
+  std::partial_sort(order.begin(), order.begin() + static_cast<std::ptrdiff_t>(k), order.end(), [&](int a, int b) {
     const float sa = bscores[static_cast<size_t>(a)];
     const float sb = bscores[static_cast<size_t>(b)];
     if (sa != sb) return sa > sb;
     return a < b;
   });
-  for (int i = 0; i < k; ++i) {
-    const int blk = order[static_cast<size_t>(i)];
+  for (size_t i = 0; i < k; ++i) {
+    const int blk = order[i];
     if (bscores[static_cast<size_t>(blk)] > -std::numeric_limits<float>::infinity()) {
-      const int p0 = blk * block_size;
-      const int p1 = std::min(width, p0 + block_size);
-      for (int p = p0; p < p1; ++p) keep_pos[static_cast<size_t>(p)] = 1;
+      const size_t p0 = static_cast<size_t>(blk) * bs_sz;
+      const size_t p1 = std::min(w_sz, p0 + bs_sz);
+      for (size_t p = p0; p < p1; ++p) keep_pos[p] = 1;
     }
   }
   return keep_pos;
@@ -304,6 +313,65 @@ struct DeepseekV41CpuState {
     for (auto& v : comp_score_state) std::fill(v.begin(), v.end(), -std::numeric_limits<float>::infinity());
     engram_hash.Reset();
   }
+
+  // Per-step rollback trace captured during a multi-token verify pass so rejecting after `keep_steps`
+  // restores exact post-step sliding-window rings, compressor partial states, and Engram cache with zero replay.
+  struct VerifyStepTrace {
+    int saved_pos = 0;
+    int steps = 0;
+    std::vector<std::vector<float>> init_window_kv;               // [n_layers][W * HD]
+    std::vector<std::vector<float>> init_comp_kv;                 // [n_kv_src][ratio * HD]
+    std::vector<std::vector<float>> init_comp_sc;                 // [n_kv_src][ratio * HD]
+    std::vector<std::vector<std::vector<float>>> step_win_write;  // [n_layers][steps][HD]
+    std::vector<std::vector<std::vector<float>>> step_comp_kv;    // [n_kv_src][steps][ratio * HD]
+    std::vector<std::vector<std::vector<float>>> step_comp_sc;    // [n_kv_src][steps][ratio * HD]
+    std::vector<int64_t> saved_engram_cache;
+    std::vector<int64_t> post_engram_cache;
+  };
+
+  void RestoreVerifyStep(const VerifyStepTrace& tr, int keep_steps, const DeepseekV41Config& cfg) {
+    if (keep_steps < 0 || keep_steps > tr.steps) {
+      throw std::out_of_range("deepseek_v41 cpu_ref: RestoreVerifyStep keep_steps out of range");
+    }
+    const DeepseekV41Geometry& g = cfg.geom;
+    const int W = g.sliding_window;
+    const int HD = g.head_dim;
+    pos = tr.saved_pos + keep_steps;
+    window_kv_cache = tr.init_window_kv;
+    for (int layer_idx = 0; layer_idx < g.num_hidden_layers; ++layer_idx) {
+      float* ring = window_kv_cache[static_cast<size_t>(layer_idx)].data();
+      for (int s = 0; s < keep_steps; ++s) {
+        const int slot = (tr.saved_pos + s) % W;
+        std::memcpy(ring + static_cast<size_t>(slot * HD),
+                    tr.step_win_write[static_cast<size_t>(layer_idx)][static_cast<size_t>(s)].data(),
+                    static_cast<size_t>(HD) * sizeof(float));
+      }
+    }
+    for (size_t src_i = 0; src_i < cfg.kv_source_layer_ids.size(); ++src_i) {
+      const int r = cfg.CompressRatio(cfg.kv_source_layer_ids[src_i]);
+      if (r > 1) {
+        if (keep_steps == 0) {
+          comp_kv_state[src_i] = tr.init_comp_kv[src_i];
+          comp_score_state[src_i] = tr.init_comp_sc[src_i];
+        } else {
+          comp_kv_state[src_i] = tr.step_comp_kv[src_i][static_cast<size_t>(keep_steps - 1)];
+          comp_score_state[src_i] = tr.step_comp_sc[src_i][static_cast<size_t>(keep_steps - 1)];
+        }
+      }
+      const int keep_comp = pos / std::max(1, r);
+      const int end_comp = (tr.saved_pos + tr.steps) / std::max(1, r);
+      for (int c = keep_comp; c < end_comp; ++c) {
+        std::fill_n(compress_kv_cache[src_i].data() + static_cast<size_t>(c * HD), HD, 0.0f);
+        std::fill_n(index_k_cache[src_i].data() + static_cast<size_t>(c * g.index_head_dim), g.index_head_dim, 0.0f);
+      }
+    }
+    if (keep_steps == 0) {
+      engram_hash.RestoreCache(tr.saved_engram_cache);
+    } else {
+      engram_hash.RestoreCache(tr.post_engram_cache);
+      engram_hash.Truncate(static_cast<size_t>(pos));
+    }
+  }
 };
 
 class DeepseekV41CpuModel {
@@ -330,8 +398,12 @@ class DeepseekV41CpuModel {
 
   // Runs prefill (seqlen >= 1) or single-token decode (seqlen == 1) starting at st.pos, updates st in place,
   // and returns FP32 logits for the last token (`[vocab_size]`) or all tokens (`[seqlen * vocab_size]`).
+  // Optional `out_dspark_taps` captures [seqlen, n_taps * hidden_size] mean-stream taps at dspark_target_layer_ids.
+  // Optional `out_trace` captures per-step window & compressor states for zero-replay lossless speculative rollback.
   std::vector<float> Forward(const std::vector<int>& input_ids, DeepseekV41CpuState& st, bool full_logits = false,
-                             const std::vector<uint8_t>* image_mask = nullptr) const {
+                             const std::vector<uint8_t>* image_mask = nullptr,
+                             std::vector<float>* out_dspark_taps = nullptr,
+                             DeepseekV41CpuState::VerifyStepTrace* out_trace = nullptr) const {
     const DeepseekV41Geometry& g = w_.cfg.geom;
     const int seqlen = static_cast<int>(input_ids.size());
     if (seqlen <= 0) throw std::invalid_argument("deepseek_v41 cpu_ref: empty input_ids");
@@ -342,6 +414,20 @@ class DeepseekV41CpuModel {
     const int end_pos = start_pos + seqlen;
     if (end_pos > st.max_seq_len || end_pos > max_seq_len_) {
       throw std::out_of_range("deepseek_v41 cpu_ref: sequence exceeds max_seq_len");
+    }
+
+    if (out_trace != nullptr) {
+      out_trace->saved_pos = start_pos;
+      out_trace->steps = seqlen;
+      out_trace->init_window_kv = st.window_kv_cache;
+      out_trace->init_comp_kv = st.comp_kv_state;
+      out_trace->init_comp_sc = st.comp_score_state;
+      out_trace->step_win_write.assign(static_cast<size_t>(g.num_hidden_layers),
+                                       std::vector<std::vector<float>>(static_cast<size_t>(seqlen)));
+      const size_t n_src = w_.cfg.kv_source_layer_ids.size();
+      out_trace->step_comp_kv.assign(n_src, std::vector<std::vector<float>>(static_cast<size_t>(seqlen)));
+      out_trace->step_comp_sc.assign(n_src, std::vector<std::vector<float>>(static_cast<size_t>(seqlen)));
+      out_trace->saved_engram_cache = st.engram_hash.Cache();
     }
 
     // 1. Engram n-gram hash IDs.
@@ -355,6 +441,15 @@ class DeepseekV41CpuModel {
     const std::vector<int64_t> engram_hashes =
         !w_.cfg.engram_layer_ids.empty() ? st.engram_hash.ComputeHashes(input_ids, start_pos, engram_mask_ptr)
                                          : std::vector<int64_t>{};
+    if (out_trace != nullptr) {
+      out_trace->post_engram_cache = st.engram_hash.Cache();
+    }
+
+    const int n_dspark_taps = static_cast<int>(w_.cfg.dspark_target_layer_ids.size());
+    if (out_dspark_taps != nullptr) {
+      out_dspark_taps->assign(static_cast<size_t>(seqlen) * static_cast<size_t>(std::max(1, n_dspark_taps) * g.hidden_size),
+                              0.0f);
+    }
 
     // 2. Token embedding + expand to hc_mult streams [seqlen, hc_mult, dim].
     const int H = g.hidden_size;
@@ -398,6 +493,26 @@ class DeepseekV41CpuModel {
         RunEngramLayer(layer, engram_hashes, seqlen, engram_mask_ptr, h);
       }
 
+      // 3a-bis. Capture stream-mean tap h.mean(dim=2) before target layers for DSpark drafter.
+      if (out_dspark_taps != nullptr) {
+        for (int ti = 0; ti < n_dspark_taps; ++ti) {
+          if (w_.cfg.dspark_target_layer_ids[static_cast<size_t>(ti)] == l) {
+            const float inv_hc = 1.0f / static_cast<float>(HC);
+            for (int t = 0; t < seqlen; ++t) {
+              const float* ht = h.data() + static_cast<size_t>(t) * static_cast<size_t>(HC * H);
+              float* dst_tap = out_dspark_taps->data() +
+                               (static_cast<size_t>(t) * static_cast<size_t>(n_dspark_taps) + static_cast<size_t>(ti)) *
+                                   static_cast<size_t>(H);
+              for (int d = 0; d < H; ++d) {
+                float acc = 0.0f;
+                for (int c = 0; c < HC; ++c) acc += ht[static_cast<size_t>(c * H + d)];
+                dst_tap[d] = RoundBf16(acc * inv_hc);
+              }
+            }
+          }
+        }
+      }
+
       // 3b. Attention sub-block (shifted HC: uses incoming pre_mix, computes attn_pre for FFN).
       for (int t = 0; t < seqlen; ++t) {
         const float* ht = h.data() + static_cast<size_t>(t) * static_cast<size_t>(HC * H);
@@ -411,7 +526,7 @@ class DeepseekV41CpuModel {
         RmsNormBf16(x_t, layer.attn_norm.data(), H, g.rms_norm_eps, x_t);
       }
       RunAttentionLayer(layer, sub_in, start_pos, seqlen, st, shared_kv_src_slot, shared_topk_idxs, shared_candidates,
-                        sub_out);
+                        sub_out, out_trace);
       for (int t = 0; t < seqlen; ++t) {
         HcPost(sub_out.data() + static_cast<size_t>(t) * static_cast<size_t>(H),
                h.data() + static_cast<size_t>(t) * static_cast<size_t>(HC * H),
@@ -519,7 +634,8 @@ class DeepseekV41CpuModel {
   void RunAttentionLayer(const HostLayer& layer, const std::vector<float>& x, int start_pos, int seqlen,
                          DeepseekV41CpuState& st, int& shared_kv_src_slot,
                          std::vector<std::vector<int>>& shared_topk_idxs,
-                         std::vector<std::vector<uint8_t>>& shared_candidates, std::vector<float>& out) const {
+                         std::vector<std::vector<uint8_t>>& shared_candidates, std::vector<float>& out,
+                         DeepseekV41CpuState::VerifyStepTrace* out_trace = nullptr) const {
     const DeepseekV41Geometry& g = w_.cfg.geom;
     const int H = g.hidden_size;
     const int NH = g.num_attention_heads;
@@ -555,6 +671,9 @@ class DeepseekV41CpuModel {
       RmsNormBf16(kvt, layer.kv_norm.data(), HD, g.rms_norm_eps, kvt);
       ApplyRopeAdjacentInplace(kvt + (HD - RD), RD, rope, start_pos + t, /*inverse=*/false);
       if (simulate_act_quant_) ActQuantFp8Ue8m0Inplace(kvt, HD, 32);
+      if (out_trace != nullptr) {
+        out_trace->step_win_write[static_cast<size_t>(layer.layer_id)][static_cast<size_t>(t)].assign(kvt, kvt + HD);
+      }
     }
 
     // Build causal window KV bank before updating the ring buffer so chunked prefill (start_pos > 0, seqlen > 1)
@@ -669,6 +788,10 @@ class DeepseekV41CpuModel {
                         static_cast<size_t>(HD) * sizeof(float));
             std::memcpy(sc_st.data() + static_cast<size_t>(slot) * static_cast<size_t>(HD), sc_tmp.data(),
                         static_cast<size_t>(HD) * sizeof(float));
+            if (out_trace != nullptr) {
+              out_trace->step_comp_kv[static_cast<size_t>(shared_kv_src_slot)][static_cast<size_t>(t)] = kv_st;
+              out_trace->step_comp_sc[static_cast<size_t>(shared_kv_src_slot)][static_cast<size_t>(t)] = sc_st;
+            }
             if (((pos + 1) % ratio) == 0) {
               if (n_new_groups == 0) first_new_group = pos / ratio;
               const size_t base = new_latents.size();
@@ -861,18 +984,23 @@ class DeepseekV41CpuModel {
     const int E = g.n_routed_experts;
     const int K = g.num_experts_per_tok;
 
+    const int buf_I = std::max(I, I * std::max(1, g.n_shared_experts));
     std::vector<float> logits(static_cast<size_t>(E));
     std::vector<float> scores(static_cast<size_t>(E));
-    std::vector<float> gate_buf(static_cast<size_t>(I));
-    std::vector<float> up_buf(static_cast<size_t>(I));
-    std::vector<float> act_buf(static_cast<size_t>(I));
+    std::vector<float> gate_buf(static_cast<size_t>(buf_I));
+    std::vector<float> up_buf(static_cast<size_t>(buf_I));
+    std::vector<float> act_buf(static_cast<size_t>(buf_I));
     std::vector<float> exp_out(static_cast<size_t>(H));
     std::vector<float> acc(static_cast<size_t>(H));
 
     auto run_expert = [&](const HostExpert& ex, const float* xt, float route_w, bool has_w, float* dst) {
+      const int ex_I = ex.w1.out_dim;
+      if (ex_I <= 0 || ex_I > buf_I || ex.w3.out_dim != ex_I || ex.w2.in_dim != ex_I) {
+        throw std::invalid_argument("deepseek_v41 cpu_ref: expert intermediate dimension mismatch");
+      }
       ex.w1.ApplyRow(xt, gate_buf.data(), /*round_out_bf16=*/true);
       ex.w3.ApplyRow(xt, up_buf.data(), /*round_out_bf16=*/true);
-      for (int i = 0; i < I; ++i) {
+      for (int i = 0; i < ex_I; ++i) {
         float gv = gate_buf[static_cast<size_t>(i)];
         float uv = up_buf[static_cast<size_t>(i)];
         if (g.swiglu_limit > 0.0f) {
@@ -896,14 +1024,17 @@ class DeepseekV41CpuModel {
       }
 
       if (w_.cfg.scoring_func == "softmax") {
-        float m = logits[0];
-        for (int e = 1; e < E; ++e) m = std::max(m, logits[static_cast<size_t>(e)]);
+        float m = -std::numeric_limits<float>::infinity();
+        for (int e = 0; e < E; ++e) {
+          if (!std::isnan(logits[static_cast<size_t>(e)])) m = std::max(m, logits[static_cast<size_t>(e)]);
+        }
         float s = 0.0f;
         for (int e = 0; e < E; ++e) {
-          scores[static_cast<size_t>(e)] = std::exp(logits[static_cast<size_t>(e)] - m);
+          const float v = logits[static_cast<size_t>(e)];
+          scores[static_cast<size_t>(e)] = std::isnan(v) ? 0.0f : std::exp(v - m);
           s += scores[static_cast<size_t>(e)];
         }
-        for (int e = 0; e < E; ++e) scores[static_cast<size_t>(e)] /= s;
+        for (int e = 0; e < E; ++e) scores[static_cast<size_t>(e)] /= (s + 1e-20f);
       } else if (w_.cfg.scoring_func == "sigmoid") {
         for (int e = 0; e < E; ++e) scores[static_cast<size_t>(e)] = 1.0f / (1.0f + std::exp(-logits[static_cast<size_t>(e)]));
       } else {
@@ -923,6 +1054,10 @@ class DeepseekV41CpuModel {
       std::partial_sort(order.begin(), order.begin() + K, order.end(), [&](int a, int b) {
         const float sa = scores[static_cast<size_t>(a)] + bias[a];
         const float sb = scores[static_cast<size_t>(b)] + bias[b];
+        const bool na = std::isnan(sa);
+        const bool nb = std::isnan(sb);
+        if (na != nb) return !na;
+        if (na) return a < b;
         if (sa != sb) return sa > sb;
         return a < b;
       });

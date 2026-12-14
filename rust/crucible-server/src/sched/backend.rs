@@ -237,6 +237,8 @@ pub fn family_stop_ids(checkpoint: &Path) -> Vec<i64> {
 pub fn family_markers(checkpoint: &Path) -> [i64; 3] {
     if is_hy4(checkpoint) {
         HY4_MARKER_IDS
+    } else if crate::cli::formats::is_deepseekv41(checkpoint) {
+        crucible_chat::deepseekv41::marker_ids(checkpoint)
     } else if crate::cli::formats::is_glm5next(checkpoint) {
         GLM5NEXT_MARKER_IDS
     } else {
@@ -1003,7 +1005,7 @@ pub fn build_job(
             }
             let in_thinking = request.in_thinking.unwrap_or(think_open);
             let resolved_think_end = match options.think_end_id {
-                None => Some(config.markers[0]),
+                None => (config.markers[0] >= 0).then_some(config.markers[0]),
                 Some(v) => v,
             };
             if in_thinking && resolved_think_end.is_none() {

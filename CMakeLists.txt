@@ -201,6 +201,18 @@ target_link_libraries(deepseekv41_math_engram_test PRIVATE crucible_host Threads
 target_compile_options(deepseekv41_math_engram_test PRIVATE -O2 -UNDEBUG)
 add_test(NAME deepseekv41_math_engram_test COMMAND deepseekv41_math_engram_test)
 
+add_executable(deepseekv41_stream_loader_test tests/deepseekv41/test_deepseekv41_stream_loader.cc)
+target_include_directories(deepseekv41_stream_loader_test PRIVATE "${CMAKE_SOURCE_DIR}")
+target_link_libraries(deepseekv41_stream_loader_test PRIVATE crucible_host Threads::Threads)
+target_compile_options(deepseekv41_stream_loader_test PRIVATE -O2 -UNDEBUG)
+add_test(NAME deepseekv41_stream_loader_test COMMAND deepseekv41_stream_loader_test)
+
+add_executable(deepseekv41_dspark_test tests/deepseekv41/test_deepseekv41_dspark.cc)
+target_include_directories(deepseekv41_dspark_test PRIVATE "${CMAKE_SOURCE_DIR}")
+target_link_libraries(deepseekv41_dspark_test PRIVATE crucible_host Threads::Threads)
+target_compile_options(deepseekv41_dspark_test PRIVATE -O2 -UNDEBUG)
+add_test(NAME deepseekv41_dspark_test COMMAND deepseekv41_dspark_test)
+
 add_executable(deepseekv41_parity_driver tests/deepseekv41/deepseekv41_parity_driver.cc)
 target_include_directories(deepseekv41_parity_driver PRIVATE "${CMAKE_SOURCE_DIR}")
 target_link_libraries(deepseekv41_parity_driver PRIVATE crucible_host Threads::Threads)

@@ -184,6 +184,8 @@ pub struct ValidateOptions {
     pub format_field: String,
     pub render_strict: bool,
     pub call_form: Option<String>,
+    /// Allow numeric `reasoning_effort` (`1..=100` int or digit string); enabled only for DeepSeek-V4.1.
+    pub allow_numeric_reasoning_effort: bool,
 }
 
 impl ValidateOptions {
@@ -206,6 +208,7 @@ impl ValidateOptions {
             format_field: "response_format".into(),
             render_strict: true,
             call_form: None,
+            allow_numeric_reasoning_effort: false,
         }
     }
 }
@@ -430,8 +433,77 @@ fn effort_level(word: &str) -> Option<Option<&'static str>> {
     })
 }
 
+fn budget_level(budget: u8) -> &'static str {
+    if budget <= 50 {
+        "low"
+    } else if budget < 75 {
+        "medium"
+    } else {
+        "xhigh"
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ParsedEffort {
+    Word(String, Option<&'static str>),
+    Budget(u8, &'static str),
+}
+
+impl ParsedEffort {
+    fn parse(v: &Value, allow_numeric: bool) -> Option<Self> {
+        match v {
+            Value::Int(n) if allow_numeric && (1..=100).contains(n) => {
+                let b = *n as u8;
+                Some(ParsedEffort::Budget(b, budget_level(b)))
+            }
+            Value::Str(s) => {
+                if let Some(level) = effort_level(s) {
+                    return Some(ParsedEffort::Word(s.clone(), level));
+                }
+                if allow_numeric
+                    && !s.is_empty()
+                    && s.as_bytes()[0] != b'0'
+                    && s.bytes().all(|b| b.is_ascii_digit())
+                {
+                    if let Ok(b) = s.parse::<u8>() {
+                        if (1..=100).contains(&b) {
+                            return Some(ParsedEffort::Budget(b, budget_level(b)));
+                        }
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    fn level(&self) -> Option<&'static str> {
+        match self {
+            ParsedEffort::Word(_, l) => *l,
+            ParsedEffort::Budget(_, l) => Some(*l),
+        }
+    }
+
+    fn agrees(&self, other: &Self) -> bool {
+        match (self, other) {
+            (ParsedEffort::Word(_, a), ParsedEffort::Word(_, b)) => a == b,
+            (ParsedEffort::Budget(a, _), ParsedEffort::Budget(b, _)) => a == b,
+            _ => false,
+        }
+    }
+}
+
 /// thinking_controls: (enable_thinking, reasoning_effort, preserve_thinking, effort word).
 pub fn thinking_controls(body: &Dict, default: bool) -> Result<(bool, String, Option<bool>, Option<String>), ApiError> {
+    thinking_controls_with(body, default, false)
+}
+
+/// thinking_controls with explicit opt-in for numeric `1..=100` budgets (DeepSeek-V4.1 only).
+pub fn thinking_controls_with(
+    body: &Dict,
+    default: bool,
+    allow_numeric: bool,
+) -> Result<(bool, String, Option<bool>, Option<String>), ApiError> {
     let empty = Dict::new();
     let kwargs = match body.get("chat_template_kwargs") {
         None => &empty,
@@ -456,28 +528,28 @@ pub fn thinking_controls(body: &Dict, default: bool) -> Result<(bool, String, Op
             "enable_thinking",
         ));
     }
-    let mut efforts: Vec<String> = vec![];
+    let mut efforts: Vec<ParsedEffort> = vec![];
     for source in [body, kwargs] {
         match source.get("reasoning_effort") {
             None | Some(Value::Null) => {}
-            Some(Value::Str(s)) if effort_level(s).is_some() => efforts.push(s.clone()),
-            Some(_) => {
-                return Err(ApiError::param(
-                    "reasoning_effort must be off, none, minimal, low, medium, high, xhigh, or max.",
-                    "reasoning_effort",
-                ))
-            }
+            Some(v) => match ParsedEffort::parse(v, allow_numeric) {
+                Some(parsed) => efforts.push(parsed),
+                None => {
+                    return Err(ApiError::param(
+                        "reasoning_effort must be off, none, minimal, low, medium, high, xhigh, or max.",
+                        "reasoning_effort",
+                    ))
+                }
+            },
         }
     }
-    let mut levels: Vec<Option<&str>> = efforts.iter().map(|e| effort_level(e).unwrap()).collect();
-    levels.dedup();
-    if levels.len() > 1 {
+    if efforts.len() == 2 && !efforts[0].agrees(&efforts[1]) {
         return Err(ApiError::param(
             "reasoning_effort and chat_template_kwargs.reasoning_effort disagree.",
             "reasoning_effort",
         ));
     }
-    let level = levels.first().copied().unwrap_or(Some("xhigh"));
+    let level = efforts.first().map(ParsedEffort::level).unwrap_or(Some("xhigh"));
     let thinking = if let Some(s) = switches.first() {
         *s
     } else if !efforts.is_empty() {
@@ -490,7 +562,18 @@ pub fn thinking_controls(body: &Dict, default: bool) -> Result<(bool, String, Op
     } else {
         None
     };
-    let word = efforts.iter().max_by_key(|e| EFFORT_WORDS.iter().position(|w| w == e)).cloned();
+    let word = match efforts.first() {
+        Some(ParsedEffort::Budget(b, _)) => Some(b.to_string()),
+        Some(ParsedEffort::Word(..)) => efforts
+            .iter()
+            .filter_map(|e| match e {
+                ParsedEffort::Word(w, _) => Some(w),
+                ParsedEffort::Budget(..) => None,
+            })
+            .max_by_key(|e| EFFORT_WORDS.iter().position(|w| w == e))
+            .cloned(),
+        None => None,
+    };
     Ok((thinking, level.unwrap_or("xhigh").to_string(), preserve, word))
 }
 
@@ -752,7 +835,8 @@ pub fn validate_request(body: &Value, kind: &str, o: &ValidateOptions) -> Result
             ));
         }
     }
-    let (thinking, effort, preserve, effort_word) = thinking_controls(&controls, o.default_thinking)?;
+    let (thinking, effort, preserve, effort_word) =
+        thinking_controls_with(&controls, o.default_thinking, o.allow_numeric_reasoning_effort)?;
     let output_preset = o.defaults.output_sampling_preset.as_str();
     let defaults = o.defaults.for_mode(thinking);
     let supplied =
