@@ -249,3 +249,76 @@ fn disconnect_cancels_the_job_and_releases_admission() {
         svc.release_client(&address);
     }
 }
+
+#[test]
+fn qwen4_think_close_immediately_followed_by_tool_call_without_newline_parses_stream_and_json() {
+    let output = concat!(
+        "inspect file</think><tool_call>\n<function=read>\n<parameter=path>\nsrc/lib.rs\n</parameter>\n</function>\n</tool_call>",
+        "<tool_call><function=ping></function></tool_call>"
+    );
+    for stream in [false, true] {
+        let job = QueueJob::new(completion());
+        let backend = FakeBackend::new(Value::Int(4096)).with_submit(Submit::Job(job));
+        let mut tokenizer = FakeTokenizer::new(vec![1, 2, 3]);
+        tokenizer.flags.push("qwen4");
+        tokenizer.text = output.into();
+        let options = ServiceOptions { max_requests_per_client: 1, ..ServiceOptions::default() };
+        let (svc, _) = service(backend, tokenizer, options);
+        let body = format!(
+            r#"{{"messages":[{{"role":"user","content":"edit"}}],"stream":{stream},"max_tokens":64,
+               "tools":[{{"type":"function","function":{{"name":"read","parameters":{{"type":"object","properties":{{"path":{{"type":"string"}}}}}}}}}},
+                        {{"type":"function","function":{{"name":"ping","parameters":{{"type":"object","properties":{{}}}}}}}}],
+               "parallel_tool_calls":true,"enable_thinking":true}}"#
+        );
+        let reply = send(&svc, "/v1/chat/completions", &body, None);
+        assert_eq!(reply.status, 200, "stream={stream}: {}", reply.output);
+        if !stream {
+            let doc = j(&reply.output);
+            let choice = &doc.get("choices").unwrap().as_list().unwrap()[0];
+            assert_eq!(choice.get("finish_reason").and_then(Value::as_str), Some("tool_calls"));
+            let msg = choice.get("message").unwrap();
+            assert_eq!(msg.get("reasoning_content").and_then(Value::as_str), Some("inspect file"));
+            assert!(msg.get("content").unwrap().is_null());
+            let calls = msg.get("tool_calls").unwrap().as_list().unwrap();
+            assert_eq!(calls.len(), 2);
+            assert_eq!(calls[0].get("function").unwrap().get("name").and_then(Value::as_str), Some("read"));
+            assert_py_eq(
+                &j(calls[0].get("function").unwrap().get("arguments").and_then(Value::as_str).unwrap()),
+                &j(r#"{"path":"src/lib.rs"}"#),
+            );
+            assert_eq!(calls[1].get("function").unwrap().get("name").and_then(Value::as_str), Some("ping"));
+            assert_eq!(calls[1].get("function").unwrap().get("arguments").and_then(Value::as_str), Some("{}"));
+        } else {
+            let data = reply.output.strip_suffix("data: [DONE]\n\n").unwrap();
+            let chunks: Vec<_> = data.split_terminator("\n\n").map(|s| j(s.strip_prefix("data: ").unwrap())).collect();
+            let mut reasoning = String::new();
+            let mut content = String::new();
+            let mut names = vec![];
+            let mut args = [String::new(), String::new()];
+            for chunk in &chunks {
+                let delta = chunk.get("choices").unwrap().as_list().unwrap()[0].get("delta").unwrap();
+                if let Some(r) = delta.get("reasoning_content").and_then(Value::as_str) {
+                    reasoning.push_str(r);
+                }
+                if let Some(c) = delta.get("content").and_then(Value::as_str) {
+                    content.push_str(c);
+                }
+                for call in delta.get("tool_calls").and_then(Value::as_list).unwrap_or_default() {
+                    let Value::Int(idx) = call.get("index").unwrap() else { panic!("missing index") };
+                    let f = call.get("function").unwrap();
+                    if let Some(name) = f.get("name").and_then(Value::as_str) {
+                        names.push(name.to_string());
+                    }
+                    if let Some(a) = f.get("arguments").and_then(Value::as_str) {
+                        args[*idx as usize].push_str(a);
+                    }
+                }
+            }
+            assert_eq!(reasoning, "inspect file");
+            assert_eq!(content, "");
+            assert_eq!(names, vec!["read", "ping"]);
+            assert_py_eq(&j(&args[0]), &j(r#"{"path":"src/lib.rs"}"#));
+            assert_eq!(args[1], "{}");
+        }
+    }
+}

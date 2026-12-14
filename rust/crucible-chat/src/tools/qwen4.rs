@@ -250,16 +250,33 @@ pub fn parse_qwen4_function(
 }
 
 static TOOLCALL_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?s)<tool_call>\r?\n<function=(?P<name>.*?)>\r?\n(?P<body>.*?)</function>\r?\n</tool_call>")
-        .expect("pattern")
+    Regex::new(
+        r"(?s)<tool_call>(?:\r?\n<function=(?P<name>[^<>\r\n]*?)>(?:\r?\n(?P<body>.*?))?\r?\n</function>\r?\n</tool_call>|(?:\r?\n)?<function=(?P<name2>[^<>\r\n]*?)>(?:\r?\n)?(?P<body2>.*?)</function>(?:\r?\n)?</tool_call>)",
+    )
+    .expect("pattern")
 });
 static TOOLCALL_FULL: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?s)\A(?:<tool_call>\r?\n<function=(?P<name>.*?)>\r?\n(?P<body>.*?)</function>\r?\n</tool_call>)\z")
-        .expect("pattern")
+    Regex::new(
+        r"(?s)\A<tool_call>(?:\r?\n<function=(?P<name>[^<>\r\n]*?)>(?:\r?\n(?P<body>.*?))?\r?\n</function>\r?\n</tool_call>|(?:\r?\n)?<function=(?P<name2>[^<>\r\n]*?)>(?:\r?\n)?(?P<body2>.*?)</function>(?:\r?\n)?</tool_call>)\z",
+    )
+    .expect("pattern")
 });
 static PARAMETER_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?s)(?:\A|\r?\n)<parameter=(?P<key>.*?)>\r?\n(?P<value>.*?)\r?\n</parameter>").expect("pattern")
+    Regex::new(
+        r"(?s)(?:(?:\A|\r?\n)<parameter=(?P<key>[^<>\r\n]*?)>(?:\r?\n(?P<value>.*?))?\r?\n</parameter>|<parameter=(?P<key2>[^<>\r\n]*?)>(?P<value2>.*?)</parameter>)",
+    )
+    .expect("pattern")
 });
+
+fn capture_pair<'a>(caps: &'a regex::Captures<'a>, first: &str, second: &str) -> (&'a str, &'a str) {
+    if let Some(a) = caps.name(first) {
+        let b = caps.name(second).map_or("", |m| m.as_str());
+        return (a.as_str(), b);
+    }
+    let a = caps.name(&format!("{first}2")).map_or("", |m| m.as_str());
+    let b = caps.name(&format!("{second}2")).map_or("", |m| m.as_str());
+    (a, b)
+}
 
 /// _get: dict.get, or getattr (None) for any other value.
 fn get<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
@@ -289,8 +306,7 @@ fn tool_properties<'t>(name: &str, tools: &'t [Value]) -> (Option<&'t Value>, Op
 fn parse_parameters(body: &str, schemas: Option<&Value>, root: Option<&Value>) -> ToolResult<Dict> {
     let mut args = Dict::new();
     for caps in PARAMETER_RE.captures_iter(body) {
-        let key = &caps["key"];
-        let value = &caps["value"];
+        let (key, value) = capture_pair(&caps, "key", "value");
         let schema = schemas.and_then(|s| s.get(key));
         // A {} root is falsy in Python's isinstance check only by type, so it still resolves.
         let decoded = decode_parameter_value(value, schema, root.or(Some(&super::EMPTY_DICT)), None)?;
@@ -312,7 +328,8 @@ fn decode_detector_call(name: &str, body: &str, tools: &[Value]) -> ToolResult<O
 fn detector_calls(text: &str, tools: &[Value]) -> ToolResult<Vec<(String, Dict)>> {
     let mut calls = Vec::new();
     for caps in TOOLCALL_RE.captures_iter(text) {
-        if let Some(call) = decode_detector_call(&caps["name"], &caps["body"], tools)? {
+        let (name, body) = capture_pair(&caps, "name", "body");
+        if let Some(call) = decode_detector_call(name, body, tools)? {
             calls.push(call);
         }
     }
@@ -369,6 +386,14 @@ pub fn parse_assistant_response_ids(ids: &[u32], tok: &SegmentTokenizer, tools: 
         let close = close_after(think_close, THINK_CLOSE, 1)?;
         reasoning = Some(decode(1, close)?);
         start = close + 1;
+    } else {
+        // Generated Qwen4 turns start after the prompt's <think> token and can emit </think><tool_call>
+        // directly with no intervening newline.
+        let before_call = ids.iter().position(|&t| t == call_open).unwrap_or(ids.len());
+        if let Some(close) = ids[..before_call].iter().position(|&t| t == think_close) {
+            reasoning = Some(decode(0, close)?);
+            start = close + 1;
+        }
     }
     let next_open = |from: usize| ids[from..].iter().position(|&t| t == call_open).map_or(ids.len(), |i| from + i);
     let first = next_open(start);
@@ -385,9 +410,10 @@ pub fn parse_assistant_response_ids(ids: &[u32], tok: &SegmentTokenizer, tools: 
         let Some(caps) = TOOLCALL_FULL.captures(&text) else {
             return Err(Error::Value("invalid tool-call function/parameter markup".into()));
         };
-        let name = pystr::strip(&caps["name"]).to_string();
+        let (raw_name, raw_body) = capture_pair(&caps, "name", "body");
+        let name = pystr::strip(raw_name).to_string();
         let (schemas, root) = tool_properties(&name, tools);
-        let arguments = parse_parameters(&caps["body"], schemas, root).map_err(tool_error)?;
+        let arguments = parse_parameters(raw_body, schemas, root).map_err(tool_error)?;
         result.tool_calls.push((name, arguments));
         pos = next_open(close + 1);
     }
@@ -486,5 +512,156 @@ impl Qwen4ToolParser {
             self.normal_pos = self.buffer.len();
         }
         Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::thinking::{ThinkSplitter, END as THINK_END};
+    use crate::tools::output::{Flavor, ToolOutput, ToolRequest};
+    use crate::tokenizer::SegmentTokenizer;
+
+    fn sample_tools() -> Vec<Value> {
+        pyjson::loads(
+            r#"[
+              {"type":"function","function":{"name":"read","parameters":{"type":"object","properties":{"path":{"type":"string"},"line":{"type":"integer"}},"required":["path"]}}},
+              {"type":"function","function":{"name":"ping","parameters":{"type":"object","properties":{}}}}
+            ]"#,
+        )
+        .unwrap()
+        .as_list()
+        .unwrap()
+        .to_vec()
+    }
+
+    #[test]
+    fn qwen4_parser_handles_think_close_immediately_followed_by_tool_call() {
+        let tools = sample_tools();
+        // No newline between </think> and <tool_call>, and both newline-framed and compact XML forms.
+        let standard = "plan</think><tool_call>\n<function=read>\n<parameter=path>\nsrc/main.rs\n</parameter>\n<parameter=line>\n42\n</parameter>\n</function>\n</tool_call>";
+        let compact = "plan</think><tool_call><function=read><parameter=path>src/main.rs</parameter><parameter=line>42</parameter></function></tool_call>";
+        let parallel = "plan</think><tool_call><function=ping></function></tool_call><tool_call>\n<function=read>\n<parameter=path>\na.rs\n</parameter>\n</function>\n</tool_call>";
+
+        for input in [standard, compact] {
+            let parsed = Qwen4ToolParser::detect_and_parse(input, &tools).unwrap();
+            assert_eq!(parsed.normal_text, "plan</think>");
+            assert_eq!(parsed.calls.len(), 1, "input={input}");
+            assert_eq!(parsed.calls[0].name, "read");
+            let args = pyjson::loads(&parsed.calls[0].parameters).unwrap();
+            assert_eq!(args.get("path").and_then(Value::as_str), Some("src/main.rs"));
+            assert!(matches!(args.get("line"), Some(Value::Int(42))));
+        }
+
+        // Streaming across the </think><tool_call> boundary with character-level chunks.
+        let mut split = ThinkSplitter::new(true, THINK_END, None);
+        let req = ToolRequest {
+            tools: tools.clone(),
+            tool_choice: Value::str("auto"),
+            parallel_tool_calls: true,
+            constraint: false,
+        };
+        let mut out = ToolOutput::new(Flavor::Qwen4, req, true, false).unwrap();
+        for ch in parallel.chars() {
+            let mut s = String::new();
+            s.push(ch);
+            let (_, answer) = split.feed(&s, None);
+            if !answer.is_empty() {
+                let shown = out.feed(&answer).unwrap();
+                assert!(shown.is_empty(), "unexpected visible content: {shown:?}");
+            }
+        }
+        let (msg, _, reason) = out.finish("stop").unwrap();
+        assert_eq!(reason, "tool_calls");
+        assert_eq!(split.reasoning, "plan");
+        assert!(msg.get("content").unwrap().is_null());
+        let calls = msg.get("tool_calls").unwrap().as_list().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].get("function").unwrap().get("name").and_then(Value::as_str), Some("ping"));
+        assert_eq!(calls[1].get("function").unwrap().get("name").and_then(Value::as_str), Some("read"));
+    }
+
+    #[test]
+    fn parse_assistant_response_ids_handles_generated_think_close_to_tool_call_without_newline() {
+        let dir = std::env::temp_dir().join(format!("crucible-q4-parse-ids-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut vocab = Dict::new();
+        for (i, tok) in [
+            "plan", "src/a.rs", "<function=read>", "<parameter=path>", "</parameter>", "</function>", "\n",
+        ]
+        .iter()
+        .enumerate()
+        {
+            vocab.insert((*tok).to_string(), Value::Int(i as i64));
+        }
+        let added = [
+            ("<|endoftext|>", 248044),
+            ("<|im_start|>", 248045),
+            ("<|im_end|>", 248046),
+            ("<tool_call>", 248058),
+            ("</tool_call>", 248059),
+            ("<think>", 248068),
+            ("</think>", 248069),
+        ];
+        for (t, id) in added {
+            vocab.insert(t.to_string(), Value::Int(id));
+        }
+        let added_json: Vec<String> = added
+            .iter()
+            .map(|(t, id)| {
+                format!(r#"{{"id":{id},"content":"{t}","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true}}"#)
+            })
+            .collect();
+        let tok_json = format!(
+            r#"{{"version":"1.0","truncation":null,"padding":null,"added_tokens":[{}],"normalizer":null,"pre_tokenizer":null,"post_processor":null,"decoder":{{"type":"Fuse"}},"model":{{"type":"WordLevel","vocab":{},"unk_token":"plan"}}}}"#,
+            added_json.join(","),
+            pyjson::dumps(&Value::Dict(vocab))
+        );
+        std::fs::write(dir.join("tokenizer.json"), tok_json).unwrap();
+        let tok = SegmentTokenizer::load(&dir, true).unwrap();
+        let tools = sample_tools();
+
+        // Generated Qwen4 body: prompt already contained <think>, so output is reasoning + </think><tool_call> (no newline).
+        let ids_standard = vec![0, 248069, 248058, 6, 2, 6, 3, 6, 1, 6, 4, 6, 5, 6, 248059, 248046];
+        let parsed = parse_assistant_response_ids(&ids_standard, &tok, &tools).unwrap();
+        assert_eq!(parsed.reasoning_content.as_deref(), Some("plan"));
+        assert_eq!(parsed.content, None);
+        assert_eq!(parsed.tool_calls.len(), 1);
+        assert_eq!(parsed.tool_calls[0].0, "read");
+        assert_eq!(parsed.tool_calls[0].1.get("path").and_then(Value::as_str), Some("src/a.rs"));
+
+        // Compact XML directly after </think> with no newlines at all.
+        let ids_compact = vec![0, 248069, 248058, 2, 3, 1, 4, 5, 248059, 248046];
+        let parsed_compact = parse_assistant_response_ids(&ids_compact, &tok, &tools).unwrap();
+        assert_eq!(parsed_compact.reasoning_content.as_deref(), Some("plan"));
+        assert_eq!(parsed_compact.content, None);
+        assert_eq!(parsed_compact.tool_calls.len(), 1);
+        assert_eq!(parsed_compact.tool_calls[0].0, "read");
+        assert_eq!(parsed_compact.tool_calls[0].1.get("path").and_then(Value::as_str), Some("src/a.rs"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn newline_framed_parameter_preserves_inline_closing_tags() {
+        let tools = sample_tools();
+        let payload = concat!(
+            "<tool_call>\n",
+            "<function=read>\n",
+            "<parameter=path>\n",
+            "const CLOSE = \"</parameter></function></tool_call>\";\n",
+            "</parameter>\n",
+            "</function>\n",
+            "</tool_call>",
+        );
+        let out = Qwen4ToolParser::detect_and_parse(payload, &tools).unwrap();
+        assert_eq!(out.calls.len(), 1);
+        assert_eq!(out.calls[0].name, "read");
+        assert!(
+            out.calls[0].parameters.contains("</parameter></function></tool_call>"),
+            "inline closing tags must not truncate standard newline-framed parameters: {}",
+            out.calls[0].parameters
+        );
     }
 }
