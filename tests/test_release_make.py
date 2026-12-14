@@ -87,7 +87,7 @@ class MakeTargetTest(unittest.TestCase):
         self.assertIn("CRUCIBLE_STATIC_CODECS=1 cargo build", r.stdout)
         self.assertIn("GPU_ARCH=gfx1151 bash tools/build_release_plugins.sh", r.stdout)
         self.assertIn("--server-binary build/crucible", r.stdout)
-        for family in ("flashnext", "qwen4", "glm5next", "inkling2"):
+        for family in ("flashnext", "qwen4", "glm5next", "inkling2", "deepseekv41"):
             self.assertIn(f"--{family}-plugin build/lib/libcrucible_{family}.so", r.stdout)
         self.assertIn("--rocm-path /opt/rocm-x", r.stdout)
         self.assertIn("--tag v" + (ROOT / "VERSION").read_text().strip(), r.stdout)

@@ -3,6 +3,28 @@
 Releases are numbered `v0.<train>.<fix>`. This file lists the newest release first.
 The same text is in the notes of each release on GitHub.
 
+## v0.44.27 (2026-12-14)
+
+Release v0.44.27 adds `DeepSeek-V4.1-Flash` (`libcrucible_deepseekv41.so`) as the fifth bundled Crucible model plugin. The release updates the installer, updater, and bundle verification bridge for five-plugin upgrades and rollbacks. The core engine (`engine/engine.hip`) and the four existing model plugins (`qwen4`, `flashnext`, `glm5next`, `inkling2`) stay unchanged from v0.44.26.
+
+### DeepSeek-V4.1-Flash 5th bundled plugin (`engine/model/deepseekv41/`, `engine/ffi/deepseekv41_*`, `rust/crucible-chat/`, `rust/crucible-server/`, `tests/deepseekv41/`)
+
+- Added the standalone `libcrucible_deepseekv41.so` plugin for the 40-layer `DeepseekV41ForCausalLM` architecture with EXL3 (`K=1.5..8`) and dense tensor support.
+- Added a bounded streaming shard loader (`<= 64 MiB` host staging, `1` open shard file descriptor) and overlapped NVMe Engram `pread` streaming with `POSIX_FADV_RANDOM`.
+- Sized the `1.68bpw` checkpoint layout for 128 GiB UMA systems: `110.655 GiB` GPU text weights (`114.350 GiB` with DSpark) plus `188.833 GiB` NVMe-streamed Engram tables (`ngram_embedding.safetensors`), excluded from GPU VRAM accounting in `uma_fit.rs`.
+- Added on-the-fly FP64 rotary position embeddings (`512 B`), shifted 4-stream Hyper-Connections, shared-KV latent attention with grouped `wo_a` output projection, and the two-level sparse indexer.
+- Added the `deepseek-recipe` prompt encoder and spaced DSML chat and tool-call parser in `rust/crucible-chat/src/deepseekv41/`.
+- Added the DSpark 3-layer speculative drafter (`mtp.0..2`) with 0-ULP state rollback.
+- Added `ClampGridDimY` (`<= 65535`) grid-stride bounds on high-`top_k` DeepSeek-V4.1 MoE prefill kernels (`M-R3-3`) with 64-bit block-count indexing.
+- Verified on `gfx1151` (ROCm 10.2) across synthetic and PyTorch-reference weights: `76/76` zero-spill kernels (`0` scratch, `0` VGPR spills, `0` SGPR spills), sole `crucible_plugin_v1` symbol export, `CRUCIBLE_EXACT=1` synthetic GPU parity, `AR vs DSpark verify_step exact_match=1`, Engram `pread`, and in-process `dlopen` server execution.
+- Real-weight `1.68bpw` checkpoint testing requires approximately `300 GiB` of disk (`110.7 GiB` GPU shards plus `188.8 GiB` NVMe Engram). Verification as of v0.44.27 covers all 76 kernels, Engram `pread`, DSpark verification and rollback, high-`gridDim.y` MoE prefill bounds, and server `dlopen` end to end on `gfx1151` against synthetic and PyTorch-reference weights.
+
+### Five-plugin installer, updater, and bundle upgrade bridge (`tools/release_engine.py`, `tools/crucible_cli/`, `install.sh`, `tools/build_release_plugins.sh`, `Dockerfile`, `Makefile`, `CMakeLists.txt`)
+
+- Added `deepseekv41` (`libcrucible_deepseekv41.so`) to `FAMILIES`, the unified Linux release archive, `tools/build_release_plugins.sh`, `Makefile`, `CMakeLists.txt`, `Dockerfile`, and Rust CLI plugin discovery.
+- Added opt-in prior-bundle SHA-256 verification (`allow_prior_bundle=True` in `tools/crucible_cli/release.py` and 4-arg `status` fallback in `install.sh`) so piped `install.sh` upgrades 4-plugin `v0.44.21..v0.44.26` installs to 5-plugin releases cleanly with automatic rollback.
+- Added TDD regression tests for 4-to-5 plugin upgrade and rollback, 5-to-6 forward compatibility, real 4-plugin bridged upgrades, and tampered-binary rejection.
+
 ## v0.44.26 (2026-12-14)
 
 Release v0.44.26 delivers silicon-calibrated kernel breakthroughs across GLM-5.3-Flash and Qwen4-35B-A3B alongside comprehensive installer and updater hardening. GLM-5.3-Flash lifts `16K` prefill by `+19.50%` (`561.28 -> 670.75 tok/s`) and `coding_edit` throughput by `+36.8%` (`32.27 -> 44.13 tok/s`; pure decode `+48.7%` to `64.1 tok/s`) on `tekosML 91GB`, and lifts `coding_edit` by `+28.9%` (`32.80 -> 42.28 tok/s`) on `sc_2.60bpw` while cutting per-slot KDA rollback memory by `65.1 MiB/slot`. Qwen4-35B-A3B adds WMMA DFlash2 drafting, split GDN verify (`R >= 2`), and fused hi+lo WMMA HC (`R >= 7`), lifting `DF2-S13` on `4.08bpw-hq` by `+5.37%` (`166.35 -> 175.28 tok/s`) and `DF2` on `ProCreations 4.5bpw` by `+4.16%` (`155.80 -> 162.29 tok/s`), and cutting `ProCreations 4.5bpw` MTP-7 per-pass time by `-3.15%`. Updater hardening fixes the Python 3.13/3.14 piped `/dev/tty` prompt crash reported in issue #91 and delegates release archive staging to the verified target tag's `bundle.py` for forward-compatible plugin upgrades.

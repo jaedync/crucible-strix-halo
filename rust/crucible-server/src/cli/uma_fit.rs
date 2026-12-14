@@ -171,6 +171,8 @@ pub struct CheckpointFootprint {
     pub inkling2_config: Option<formats::Inkling2Config>,
     pub is_glm5next: bool,
     pub glm5next_config: Option<formats::Glm5NextConfig>,
+    pub is_deepseekv41: bool,
+    pub deepseekv41_config: Option<formats::DeepseekV41Config>,
     pub slot_256k_bytes: u64,
     pub mtp_window: i64,
 }
@@ -309,6 +311,8 @@ fn measure_storage(
     let inkling2_config = if is_inkling2 { formats::inkling2_config(checkpoint).ok() } else { None };
     let is_glm5next = formats::is_glm5next(checkpoint);
     let mut glm5next_config = if is_glm5next { formats::glm5next_config(checkpoint).ok() } else { None };
+    let is_deepseekv41 = formats::is_deepseekv41(checkpoint);
+    let deepseekv41_config = if is_deepseekv41 { formats::deepseekv41_config(checkpoint).ok() } else { None };
     // Qwen4-27B dense has no PLE table (has_ple=false); never charge stray files as PLE overhead.
     let ple_bytes = if !is_qwen4_dense { ple_sidecar_bytes(checkpoint).unwrap_or(0) } else { 0 };
 
@@ -369,7 +373,22 @@ fn measure_storage(
     let pool_bf16 = !exact && (pool == "1" || (matches!(pool, "" | "auto") && exl3));
     let eff_kv = if exact || is_qwen4_dense { KvCacheLayout::Fp16 } else { kv_layout };
     let storage = SlotStorage { pending_rows, compact, pool_bf16, window, kv_layout: eff_kv };
-    let slot_256k_bytes = if is_glm5next {
+    let slot_256k_bytes = if is_deepseekv41 {
+        deepseekv41_config
+            .as_ref()
+            .map(|cfg| {
+                memory_fit::deepseekv41_stream_bytes_with_tier(
+                    cfg,
+                    CTX_DEFAULT,
+                    cfg.num_nextn_predict_layers > 0,
+                    memory_fit::DeepseekV41KvTier::Bf16,
+                )
+            })
+            .unwrap_or_else(|| {
+                let d = formats::DeepseekV41Config::flash_41(false);
+                memory_fit::deepseekv41_stream_bytes_with_tier(&d, CTX_DEFAULT, true, memory_fit::DeepseekV41KvTier::Bf16)
+            })
+    } else if is_glm5next {
         glm5next_config
             .as_ref()
             .map(|cfg| memory_fit::glm5next_stream_bytes(cfg, CTX_DEFAULT, window != 0 && cfg.num_nextn_predict_layers > 0))
@@ -422,6 +441,8 @@ fn measure_storage(
         inkling2_config,
         is_glm5next,
         glm5next_config,
+        is_deepseekv41,
+        deepseekv41_config,
         slot_256k_bytes,
         mtp_window: window,
     };
@@ -578,6 +599,82 @@ fn recommend_glm5next_defaults(
     }
 }
 
+/// DeepSeek-V4.1-Flash reserves 6 GiB on 128 GiB UMA (leaving 6 to 9 GiB for OS and NVMe Engram page cache)
+/// because `ngram_embedding.safetensors` (`188.833 GiB`) is streamed via `pread` and never loaded into VRAM.
+pub const DEEPSEEKV41_RESERVE_MIB_128G: i64 = 6144;
+
+fn recommend_deepseekv41_defaults(
+    host: &HostMemory,
+    ckpt: &CheckpointFootprint,
+    budget_bytes: u64,
+    prefill_rows: i64,
+) -> UmaDefaults {
+    let cfg = ckpt.deepseekv41_config.clone().unwrap_or_else(|| formats::DeepseekV41Config::flash_41(false));
+    let reserve_mib = match host.class {
+        MemoryClass::Full128G | MemoryClass::Unknown => DEEPSEEKV41_RESERVE_MIB_128G,
+        MemoryClass::Mid96G | MemoryClass::Small => 6144,
+    };
+    let reserve_bytes = (reserve_mib as u64).saturating_mul(BYTES_PER_MIB);
+    let cap = |c: i64| c.min(cfg.max_position_embeddings);
+    let include_mtp = cfg.num_nextn_predict_layers > 0;
+    let candidates: &[(i64, i64, i64)] = match host.class {
+        MemoryClass::Full128G | MemoryClass::Unknown => &[
+            (4, cap(CTX_DEFAULT), CACHE_TIGHT_MIB),
+            (4, cap(CTX_DEFAULT), 0),
+            (2, cap(524_288), 0),
+            (1, cap(1_048_576), 0),
+            (2, cap(CTX_DEFAULT), 0),
+            (1, cap(CTX_DEFAULT), 0),
+            (1, cap(65_536), 0),
+            (1, cap(16_384), 0),
+        ],
+        MemoryClass::Mid96G => &[
+            (2, cap(CTX_DEFAULT), 0),
+            (1, cap(CTX_DEFAULT), 0),
+            (1, cap(65_536), 0),
+            (1, cap(16_384), 0),
+        ],
+        MemoryClass::Small => &[(1, cap(65_536), 0), (1, cap(16_384), 0)],
+    };
+    for &(streams, ctx, cache_mib) in candidates {
+        if ckpt.weights_bytes == 0
+            || memory_fit::deepseekv41_layout_fits_uma(
+                budget_bytes,
+                ckpt.weights_bytes,
+                reserve_bytes,
+                &cfg,
+                streams,
+                ctx,
+                0,
+                0,
+                cache_mib,
+                prefill_rows,
+                include_mtp,
+            )
+            .is_ok()
+        {
+            return UmaDefaults {
+                class: host.class,
+                streams,
+                ctx,
+                short_streams: 0,
+                short_ctx: 0,
+                conversation_cache_mib: cache_mib,
+                host_reserve_mib: reserve_mib,
+            };
+        }
+    }
+    UmaDefaults {
+        class: host.class,
+        streams: 1,
+        ctx: cap(16_384),
+        short_streams: 0,
+        short_ctx: 0,
+        conversation_cache_mib: 0,
+        host_reserve_mib: reserve_mib,
+    }
+}
+
 /// Pick safe UMA defaults for `host` and `ckpt` (respecting `ple_host` residency).
 /// Returns `None` for Hy4 checkpoints (single-slot fixed contract).
 pub fn recommend_defaults(host: &HostMemory, ckpt: &CheckpointFootprint, ple_host: bool) -> Option<UmaDefaults> {
@@ -597,6 +694,10 @@ pub(super) fn recommend_with_run(
         return Some(full_128g_defaults(host.class));
     };
     let reserve_mib = reserve_mib_for_class(host.class);
+    if ckpt.is_deepseekv41 {
+        let budget = glm5next_budget_bytes(host)?;
+        return Some(recommend_deepseekv41_defaults(host, ckpt, budget, run.prefill));
+    }
     if ckpt.is_glm5next {
         let budget = glm5next_budget_bytes(host)?;
         return Some(recommend_glm5next_defaults(run, host, ckpt, budget, reserve_mib));
@@ -797,6 +898,8 @@ mod tests {
             inkling2_config: None,
             is_glm5next: false,
             glm5next_config: None,
+            is_deepseekv41: false,
+            deepseekv41_config: None,
             slot_256k_bytes: qwen4_moe_slot_256k_bytes(true),
         };
         let fn_305 = CheckpointFootprint {
@@ -810,6 +913,8 @@ mod tests {
             inkling2_config: None,
             is_glm5next: false,
             glm5next_config: None,
+            is_deepseekv41: false,
+            deepseekv41_config: None,
             slot_256k_bytes: flashnext_slot_256k_bytes(true),
         };
         let hy4 = CheckpointFootprint {
@@ -823,6 +928,8 @@ mod tests {
             inkling2_config: None,
             is_glm5next: false,
             glm5next_config: None,
+            is_deepseekv41: false,
+            deepseekv41_config: None,
             slot_256k_bytes: qwen4_moe_slot_256k_bytes(true),
         };
 
@@ -844,6 +951,8 @@ mod tests {
             inkling2_config: None,
             is_glm5next: false,
             glm5next_config: None,
+            is_deepseekv41: false,
+            deepseekv41_config: None,
             slot_256k_bytes: SlotStorage { pending_rows: 8, compact: true, kv_layout: KvCacheLayout::Fp16, pool_bf16: false, window: 0 }.moe_slot_bytes(true),
         };
         assert_eq!(q4_fp8_ple20.slot_256k_bytes, 6_361_869_824);

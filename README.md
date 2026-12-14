@@ -12,7 +12,7 @@ It serves OpenAI and Anthropic APIs with exact speculative decoding and a tiered
 
 ## Install and serve
 
-**One archive.** Install the server and all four model plugins (SHA-256 verified):
+**One archive.** Install the server and all five model plugins (SHA-256 verified):
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/jaedync/crucible-strix-halo/main/install.sh | bash
@@ -28,7 +28,7 @@ build/crucible serve <checkpoint-or-hf-repo> --port 8790
 
 <!-- results:start clone -->
 ```sh
-git clone --branch v0.44.26 https://github.com/jaedync/crucible-strix-halo.git
+git clone --branch v0.44.27 https://github.com/jaedync/crucible-strix-halo.git
 cd crucible-strix-halo
 ./crucible setup
 ```

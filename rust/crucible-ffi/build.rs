@@ -5,7 +5,7 @@ use std::env;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const FFI_FILES: [&str; 13] = [
+const FFI_FILES: [&str; 15] = [
     "crucible_c_api.h",
     "crucible_c_api.cc",
     "crucible_plugin_v1.h",
@@ -19,6 +19,8 @@ const FFI_FILES: [&str; 13] = [
     "inkling2_backend.cc",
     "glm5next_backend.h",
     "glm5next_backend.cc",
+    "deepseekv41_backend.h",
+    "deepseekv41_backend.cc",
 ];
 const ENGINE_LIBS: [&str; 4] = ["crucible_engine", "crucible_constraint", "crucible_xgr_core", "crucible_host"];
 
@@ -30,8 +32,17 @@ fn main() {
     }
     println!("cargo:rerun-if-changed={}", manifest.join("tests/layout_probe.c").display());
     println!("cargo:rerun-if-changed={}", manifest.join("../../engine/serve/batch_conversation_cache.h").display());
-    // The fake, Inkling 2, and GLM-5.3-Flash host plugins include runtime/exl3/model headers.
-    for dir in ["runtime", "layers", "exl3", "model/flashnext", "model/inkling2", "model/glm5next", "switches.h"] {
+    // The fake, Inkling 2, GLM-5.3-Flash, and DeepSeek-V4.1 host plugins include runtime/exl3/model headers.
+    for dir in [
+        "runtime",
+        "layers",
+        "exl3",
+        "model/flashnext",
+        "model/inkling2",
+        "model/glm5next",
+        "model/deepseekv41",
+        "switches.h",
+    ] {
         println!("cargo:rerun-if-changed={}", manifest.join("../../engine").join(dir).display());
     }
     for var in ["CRUCIBLE_ENGINE_BUILD_DIR", "ROCM_PATH", "CRUCIBLE_FFI_SANITIZE", "CXX", "CC", "AR"] {
@@ -191,6 +202,38 @@ fn build_fake(ffi: &Path, manifest: &Path) {
             .arg(library));
     }
     println!("cargo:rustc-env=CRUCIBLE_GLM5NEXT_HOST_SO={}", glm5_so.display());
+
+    // Build pure-host libcrucible_deepseekv41_host.so (family="deepseekv41") for live Rust plugin tests.
+    let dsv41_plugin_obj = out.join("plugin_v1_deepseekv41.o");
+    run(Command::new(&cxx)
+        .arg("-std=c++20")
+        .args(&flags)
+        .arg("-fvisibility=hidden")
+        .arg("-DCRUCIBLE_PLUGIN_FAMILY=\"deepseekv41\"")
+        .arg("-c")
+        .arg(ffi.join("plugin_v1.cc"))
+        .arg("-o")
+        .arg(&dsv41_plugin_obj));
+    let dsv41_so = out.join("libcrucible_deepseekv41_host.so");
+    let _ = std::fs::remove_file(&dsv41_so);
+    let mut dsv41_cmd = Command::new(&cxx);
+    dsv41_cmd
+        .arg("-std=c++20")
+        .args(&flags)
+        .arg("-fvisibility=hidden")
+        .arg("-shared")
+        .arg(format!("-Wl,--version-script={}", ffi.join("plugin_v1.map").display()))
+        .arg(&objects[0]) // crucible_c_api.o
+        .arg(ffi.join("deepseekv41_backend.cc"))
+        .arg(&dsv41_plugin_obj)
+        .arg("-pthread")
+        .arg("-o")
+        .arg(&dsv41_so);
+    if sanitize {
+        dsv41_cmd.args(["-fsanitize=address,undefined", "-fno-sanitize-recover=undefined"]);
+    }
+    run(&mut dsv41_cmd);
+    println!("cargo:rustc-env=CRUCIBLE_DEEPSEEKV41_HOST_SO={}", dsv41_so.display());
 
     println!("cargo:rustc-link-search=native={}", out.display());
     println!("cargo:rustc-link-lib=static=crucible_engine_fake");

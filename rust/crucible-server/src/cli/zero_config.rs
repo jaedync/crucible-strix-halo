@@ -219,9 +219,10 @@ pub fn prepare_serve_with(
 
     let is_inkling2 = formats::is_inkling2(&ckpt);
     let is_glm5next = formats::is_glm5next(&ckpt);
+    let is_deepseekv41 = formats::is_deepseekv41(&ckpt);
 
-    // 3. Native Rust Qwen4 mtp_fc_hidden_bf16.safetensors fetch (not applicable to Inkling 2 or GLM-5.3-Flash)
-    if !flags.no_auto_mtp && !flags.has_dflash && !is_inkling2 && !is_glm5next {
+    // 3. Native Rust Qwen4 mtp_fc_hidden_bf16.safetensors fetch (not applicable to Inkling 2, GLM-5.3-Flash, or DeepSeek-V4.1)
+    if !flags.no_auto_mtp && !flags.has_dflash && !is_inkling2 && !is_glm5next && !is_deepseekv41 {
         let mut m_opts = mtp_opts.clone();
         m_opts.offline = m_opts.offline || flags.offline;
         if let Some(applied) = mtp_fetch::ensure_mtp_patch(&ckpt, &m_opts)? {
@@ -305,6 +306,67 @@ pub fn prepare_serve_with(
         if let Some(rec) = uma_fit::recommend_with_run(host, &fp, ple_host_active, run) {
             let inject_ctx = !flags.has_ctx && !(flags.has_short_ctx && rec.ctx < CTX_DEFAULT);
             // Check the final layout, including the smallest fallback when no candidate fits.
+            if fp.is_deepseekv41 {
+                if let (Some(budget), Some(ref cfg)) = (uma_fit::glm5next_budget_bytes(host), &fp.deepseekv41_config) {
+                    let eff_streams = flags.explicit_streams.unwrap_or(rec.streams);
+                    let eff_ctx = flags.explicit_ctx.unwrap_or(if inject_ctx { rec.ctx } else { CTX_DEFAULT });
+                    let eff_short_streams = flags.explicit_short_streams.unwrap_or(rec.short_streams);
+                    let eff_short_ctx = flags.explicit_short_ctx.unwrap_or(rec.short_ctx);
+                    let eff_cache = flags.explicit_cache_mib.unwrap_or(rec.conversation_cache_mib);
+                    let eff_reserve_mib = flags.explicit_host_reserve_mib.unwrap_or(rec.host_reserve_mib);
+                    let reserve_bytes = (eff_reserve_mib.max(0) as u64).saturating_mul(1u64 << 20);
+                    if eff_ctx > cfg.max_position_embeddings {
+                        return Err(format!(
+                            "DeepSeek-V4.1 requested --ctx {eff_ctx} exceeds max_position_embeddings {}",
+                            cfg.max_position_embeddings
+                        ));
+                    }
+                    if eff_short_streams < 0 || (eff_short_streams > 0 && eff_short_streams >= eff_streams) {
+                        return Err(format!(
+                            "DeepSeek-V4.1 --short-streams {eff_short_streams} must be in 0..{eff_streams}"
+                        ));
+                    }
+                    if eff_short_streams > 0 && (eff_short_ctx <= 0 || eff_short_ctx >= eff_ctx) {
+                        return Err(format!(
+                            "DeepSeek-V4.1 --short-ctx {eff_short_ctx} must be in 1..{eff_ctx} when --short-streams > 0"
+                        ));
+                    }
+                    if fp.weights_bytes > 0 {
+                        let full_streams = eff_streams - eff_short_streams;
+                        if let Err(need) = memory_fit::deepseekv41_layout_fits_uma(
+                            budget,
+                            fp.weights_bytes,
+                            reserve_bytes,
+                            cfg,
+                            full_streams,
+                            eff_ctx,
+                            eff_short_streams,
+                            eff_short_ctx,
+                            eff_cache,
+                            run.prefill,
+                            cfg.num_nextn_predict_layers > 0,
+                        ) {
+                            if need == u64::MAX {
+                                return Err(format!(
+                                    "DeepSeek-V4.1 UMA memory fit refused: layout parameters out of range \
+                                     ({eff_streams} streams, ctx {eff_ctx}, prefill {}). \
+                                     Use --streams 1..8 and --prefill <= 4096.",
+                                    run.prefill
+                                ));
+                            }
+                            return Err(format!(
+                                "DeepSeek-V4.1 UMA memory fit refused: {full_streams} full x {eff_ctx} ctx + \
+                                 {eff_short_streams} short x {eff_short_ctx} ctx + {eff_cache} MiB cache + \
+                                 {eff_reserve_mib} MiB reserve needs {:.1} GiB, exceeding {:.1} GiB {} budget. \
+                                 Lower --prefill, --streams, --ctx or --conversation-cache-mib.",
+                                need as f64 / (1u64 << 30) as f64,
+                                budget as f64 / (1u64 << 30) as f64,
+                                host.class.label()
+                            ));
+                        }
+                    }
+                }
+            }
             if fp.is_glm5next {
                 if let (Some(budget), Some(ref cfg)) = (uma_fit::glm5next_budget_bytes(host), &fp.glm5next_config) {
                     let eff_streams = flags.explicit_streams.unwrap_or(rec.streams);
@@ -434,7 +496,7 @@ pub fn prepare_serve_with(
             let mut chosen_cache_mib = rec.conversation_cache_mib;
             let mut chosen_reserve_mib = rec.host_reserve_mib;
             let mut ple_margin_note: Option<String> = None;
-            if ple_host_active && fp.ple_bytes > 0 && !flags.has_dflash {
+            if ple_host_active && fp.ple_bytes > 0 && !flags.has_dflash && !fp.is_deepseekv41 {
                 let eff_streams = flags.explicit_streams.unwrap_or(rec.streams).max(0);
                 let eff_ctx = flags.explicit_ctx.unwrap_or(if inject_ctx { rec.ctx } else { CTX_DEFAULT });
                 // Only charge short slots when the final argv requests them. Fixed state and bounded
@@ -672,7 +734,7 @@ pub fn run_setup(args: &[String]) -> i32 {
         rt.lib.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "none".into()),
     );
     println!("Pinned fallback runtime: ROCm {} (HIP {}, {} files)", pin.rocm, pin.hip, pin.members.len());
-    for fam in ["qwen4", "flashnext", "hy4", "inkling2", "glm5next"] {
+    for fam in ["qwen4", "flashnext", "hy4", "inkling2", "glm5next", "deepseekv41"] {
         if let Some(p) = plugin_link::find_plugin(fam, plugin_env.as_deref(), exe_path.as_deref()) {
             println!("Plugin {fam}: {}", p.display());
         }

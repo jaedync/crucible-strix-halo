@@ -17,7 +17,7 @@ import unittest
 import unittest.mock
 from pathlib import Path
 
-from bundle_fakes import STEM as ASSET_STEM, write_bundle
+from bundle_fakes import FOUR_PLUGINS, STEM as ASSET_STEM, write_bundle
 
 ROOT = Path(__file__).resolve().parents[1]
 INSTALL = ROOT / "install.sh"
@@ -1296,7 +1296,7 @@ class EntryPointsTest(InstallTestCase):
 class LegacyUpdateBridgeTest(InstallTestCase):
     """install.sh | bash -s -- update bridges every pre-bundle and incompatible layout without running the old updater."""
 
-    def _prepare_legacy_repo(self, *, old_bundle=None, old_update="# legacy\n", future_five_plugin=False):
+    def _prepare_legacy_repo(self, *, old_bundle=None, old_update="# legacy\n"):
         env = self.w
         old_tag, new_tag = "v0.1.0", "v0.2.0"
         cli_dir = env.src / "tools/crucible_cli"
@@ -1324,39 +1324,12 @@ class LegacyUpdateBridgeTest(InstallTestCase):
         (env.dir / ".git/crucible-install").write_text(f"installed by install.sh, tag {old_tag}\n")
 
         shutil.copytree(ROOT / "tools/crucible_cli", cli_dir, dirs_exist_ok=True, ignore=shutil.ignore_patterns("__pycache__"))
-        if future_five_plugin:
-            bpath = cli_dir / "bundle.py"
-            bpath.write_text(bpath.read_text().replace(
-                'FAMILIES = ("flashnext", "glm5next", "inkling2", "qwen4")',
-                'FAMILIES = ("deepseek_v41", "flashnext", "glm5next", "inkling2", "qwen4")',
-                1,
-            ))
         (env.src / "VERSION").write_text("0.2.0\n")
         g("add", "-A")
         g("commit", "-q", "-m", "new bundle")
         g("tag", new_tag)
         new_commit = g("rev-parse", "HEAD").stdout.strip()
-        if future_five_plugin:
-            import io
-            import tarfile
-            from bundle_fakes import PLUGINS
-            plugins = (*PLUGINS, "libcrucible_deepseek_v41.so")
-            payload = {"crucible": b"server5", **{n: n.encode() for n in plugins}}
-            manifest = {
-                "schema_version": 2, "tag": new_tag, "commit": new_commit, "arch": "gfx1151", "rocm_series": "10.2",
-                "glibc_floor": "2.1", "glibcxx_floor": "3.4", "needs_extra": [], "rocm_needs": [], "build_info": {},
-                "members": {k: {"sha256": hashlib.sha256(v).hexdigest(), "size": len(v)} for k, v in payload.items()},
-            }
-            entries = [(tarfile.TarInfo(k), v) for k, v in sorted(payload.items())]
-            entries.append((tarfile.TarInfo("manifest.json"), json.dumps(manifest).encode()))
-            arc = env.release / (ASSET_STEM.format(tag=new_tag) + ".gz")
-            with tarfile.open(arc, "w:gz", format=tarfile.USTAR_FORMAT) as tf:
-                for member, data in entries:
-                    member.size = len(data)
-                    tf.addfile(member, io.BytesIO(data))
-            (env.release / "SHA256SUMS").write_text(f"{sha256(arc)}  {arc.name}\n")
-        else:
-            write_bundle(env.release, new_tag, new_commit)
+        write_bundle(env.release, new_tag, new_commit)
         return old_tag, old_commit, new_tag, new_commit
 
     def test_piped_update_bridges_pretty_printed_format1_release_json(self):
@@ -1398,22 +1371,76 @@ class LegacyUpdateBridgeTest(InstallTestCase):
         self.assertNotIn("OLD_UPDATER_CALLED", self.out(r))
         self.assertEqual(json.loads(rec.read_text())["tag"], new_tag)
 
+    def _install_four_plugin_build(self, tag, commit):
+        build = self.w.dir / "build"
+        (build / "lib").mkdir(parents=True, exist_ok=True)
+        (build / "engine").mkdir(parents=True, exist_ok=True)
+        members = {}
+        srv = build / "crucible"
+        srv.write_bytes(b"old-four-plugin-server\n")
+        srv.chmod(0o755)
+        members["crucible"] = {"size": srv.stat().st_size, "sha256": sha256(srv)}
+        for name in FOUR_PLUGINS:
+            p = build / "lib" / name
+            p.write_bytes(f"old-{name}\n".encode())
+            p.chmod(0o755)
+            members[name] = {"size": p.stat().st_size, "sha256": sha256(p)}
+        record = {
+            "schema_version": 2,
+            "format": 2,
+            "tag": tag,
+            "commit": commit,
+            "arch": "gfx1151",
+            "rocm_series": "10.2",
+            "asset": f"crucible-{tag}-linux-x86_64-gfx1151.tar.gz",
+            "glibc_floor": "",
+            "glibcxx_floor": "",
+            "needs_extra": [],
+            "rocm_needs": ["libamdhip64.so.7"],
+            "build_info": {},
+            "members": members,
+        }
+        (build / "engine/release.json").write_text(json.dumps(record) + "\n")
+
     def test_piped_update_bridges_stale_four_plugin_bundle_to_five_plugin_install_sh(self):
-        old_bundle = (ROOT / "tools/crucible_cli/bundle.py").read_text()
-        _, _, new_tag, _ = self._prepare_legacy_repo(
-            old_bundle=old_bundle, old_update="# v0.44.25 updater without stage delegation\n", future_five_plugin=True,
+        five_families = 'FAMILIES = ("deepseekv41", "flashnext", "glm5next", "inkling2", "qwen4")'
+        four_families = 'FAMILIES = ("flashnext", "glm5next", "inkling2", "qwen4")'
+        current_bundle = (ROOT / "tools/crucible_cli/bundle.py").read_text()
+        self.assertIn(five_families, current_bundle)
+        old_bundle = current_bundle.replace(five_families, four_families, 1)
+        old_tag, old_commit, new_tag, _ = self._prepare_legacy_repo(
+            old_bundle=old_bundle, old_update="# v0.44.25 updater without stage delegation\n",
         )
-        future_install = self.w.t / "install-future.sh"
-        future_install.write_text(INSTALL.read_text().replace(
-            'FAMILIES = ("flashnext", "glm5next", "inkling2", "qwen4")',
-            'FAMILIES = ("deepseek_v41", "flashnext", "glm5next", "inkling2", "qwen4")',
-            1,
-        ))
-        r = self.w.install("update", "--yes", "--tag", new_tag, via_pipe=True, script=future_install,
+        self._install_four_plugin_build(old_tag, old_commit)
+        st = self.w.install("status")
+        self.assertEqual(st.returncode, 0, self.out(st))
+        self.assertIn(f"release engine {old_tag} (sha256 checked)", st.stdout)
+        r = self.w.install("update", "--yes", "--tag", new_tag, via_pipe=True,
                            CRUCIBLE_SUMS_SHA256=sha256(self.w.release / "SHA256SUMS"))
         self.assertEqual(r.returncode, 0, self.out(r))
         self.assertNotIn("OLD_UPDATER_CALLED", self.out(r))
-        self.assertTrue((self.w.dir / "build/lib/libcrucible_deepseek_v41.so").is_file())
+        self.assertNotIn("Building the engine from source", self.out(r))
+        self.assertTrue((self.w.dir / "build/lib/libcrucible_deepseekv41.so").is_file())
+        record = json.loads((self.w.dir / "build/engine/release.json").read_text())
+        self.assertEqual(record["tag"], new_tag)
+        self.assertIn("libcrucible_deepseekv41.so", record["members"])
+
+    def test_piped_update_keeps_source_build_when_four_plugin_binary_is_tampered(self):
+        five_families = 'FAMILIES = ("deepseekv41", "flashnext", "glm5next", "inkling2", "qwen4")'
+        four_families = 'FAMILIES = ("flashnext", "glm5next", "inkling2", "qwen4")'
+        current_bundle = (ROOT / "tools/crucible_cli/bundle.py").read_text()
+        old_bundle = current_bundle.replace(five_families, four_families, 1)
+        old_tag, old_commit, new_tag, _ = self._prepare_legacy_repo(
+            old_bundle=old_bundle, old_update="# v0.44.25 updater without stage delegation\n",
+        )
+        self._install_four_plugin_build(old_tag, old_commit)
+        (self.w.dir / "build/crucible").write_bytes(b"locally-rebuilt-server\n")
+        r = self.w.install("update", "--yes", "--tag", new_tag, via_pipe=True,
+                           CRUCIBLE_SUMS_SHA256=sha256(self.w.release / "SHA256SUMS"))
+        self.assertNotEqual(r.returncode, 0, self.out(r))
+        self.assertNotIn("OLD_UPDATER_CALLED", self.out(r))
+        self.assertIn("Building the engine from source", self.out(r))
+        self.assertFalse((self.w.dir / "build/lib/libcrucible_deepseekv41.so").exists())
 
 
 class StaticTest(unittest.TestCase):

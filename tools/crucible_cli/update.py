@@ -5,7 +5,7 @@
   1. Name the release once. The tag comes from --tag or from the newest `vX.Y.Z` tag of the repository list. The commit of
      that tag is read at the same time and pinned: the clone and the release manifest must show the same commit.
   2. Clone the tag next to the install folder. Check its commit and history before staging any release files.
-  3. For a release install, check SHA256SUMS and verify the archive and all five files in private staging.
+  3. For a release install, check SHA256SUMS and verify the archive and all bundle files in private staging.
      For a source install, run make in the staging folder. The live tree is not touched.
   4. Only then stop the server. A journal file records what must be undone. The folders that are not in git (the work folder,
      the venv, the models, your own files) move to the staging tree, and one atomic exchange (renameat2 RENAME_EXCHANGE)
@@ -339,7 +339,7 @@ class Update:
             or (self.real / "build/crucible").exists()
         )
         release_mode = (not args.source_build) and (
-            release.engine_release(self.real) is not None
+            release.engine_release(self.real, allow_prior_bundle=True) is not None
             or not has_local_build
         )
         work = self.box.mkdtemp(WORK_PREFIX.format(name=self.name), self.parent)

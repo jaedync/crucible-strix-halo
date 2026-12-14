@@ -278,6 +278,27 @@ fn hy4_start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Family, Ear
     }
     let path_text = |p: PathBuf| normalize_path(&p.to_string_lossy());
     if !formats::is_hy4(&ckpt) {
+        if formats::is_deepseekv41(&ckpt) {
+            let info = formats::deepseekv41_config(&ckpt).map_err(|msg| m.error(&msg))?;
+            if args.get("dflash").str().is_some() {
+                return Err(m.error("--dflash is only supported for Qwen4-35B-A3B checkpoints"));
+            }
+            if args.get("lora").str().is_some() {
+                return Err(m.error("--lora is only supported for Flash-Next and Qwen4 MoE checkpoints"));
+            }
+            if let Some(dt @ ("q8" | "q8-q4_1")) = args.str("kv_cache_dtype").as_deref() {
+                return Err(m.error(&format!("--kv-cache-dtype {dt} is only supported for Qwen4 MoE and Flash-Next checkpoints")));
+            }
+            if args.get("engine").is_none() {
+                args.set("engine", Arg::Str(path_text(build.join(formats::DEEPSEEKV41_ENGINE_NAME))));
+            }
+            if args.str("model_name").unwrap_or_default().is_empty() {
+                args.set("model_name", Arg::Str(formats::DEEPSEEKV41_MODEL_NAME.into()));
+            }
+            family.native_positions = info.max_position_embeddings;
+            family.model = ModelFamily::DeepseekV41;
+            return Ok(family);
+        }
         if formats::is_glm5next(&ckpt) {
             let info = formats::glm5next_config(&ckpt).map_err(|msg| m.error(&msg))?;
             if args.get("dflash").str().is_some() {
@@ -670,7 +691,7 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
     if let Some(margin_gib) = prompt_cache_ram_margin_gib {
         if margin_gib > 0 && conversation_cache_mib > 0 {
             let ple_streaming = m.s.env("CRUCIBLE_PLE_HOST").as_deref() == Some("1")
-                || (family.model != ModelFamily::Qwen4Dense
+                || (!matches!(family.model, ModelFamily::Qwen4Dense | ModelFamily::DeepseekV41)
                     && super::uma_fit::has_ple_sidecar(&checkpoint_path));
             if ple_streaming {
                 let dec = crate::sched::slot_lru::guard_prompt_cache_ram_margin(
@@ -813,7 +834,7 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
     if let Some(l) = args.str("lora") {
         engine_options.extend(["--lora".into(), l]);
     }
-    if serial && !matches!(family.model, ModelFamily::Glm | ModelFamily::Inkling) {
+    if serial && !matches!(family.model, ModelFamily::Glm | ModelFamily::Inkling | ModelFamily::DeepseekV41) {
         engine_options.extend(["--mtp-prefix".into(), mtp_window.to_string()]);
     }
     engine_options.extend(family.hy4_engine_options.iter().cloned());
@@ -934,9 +955,10 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
             m.say(&notice);
         }
     }
-    if let Some(notice) =
-        ngram_notice_for_family(m.s.env("CRUCIBLE_PLE_HOST").as_deref(), family.model == ModelFamily::Qwen4Dense)
-    {
+    if let Some(notice) = ngram_notice_for_family(
+        m.s.env("CRUCIBLE_PLE_HOST").as_deref(),
+        matches!(family.model, ModelFamily::Qwen4Dense | ModelFamily::DeepseekV41),
+    ) {
         m.say(notice);
     }
     notifier.send("STATUS=loading the model");

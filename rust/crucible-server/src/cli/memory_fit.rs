@@ -290,6 +290,329 @@ pub fn glm5next_fits_uma(
     )
 }
 
+/// DeepSeek-V4.1-Flash KV storage precision tier matching `engine/model/deepseekv41/arena_plan.h::KvPrecisionTier`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeepseekV41KvTier {
+    /// FP4 E2M1 + group-16 E4M3 compressed KV (288 B), FP4 + group-32 UE8M0 indexer K (68 B), FP8 window KV (528 B).
+    NativeFp4Fp8,
+    /// FP8 E4M3 + group-32 UE8M0 everywhere (528 B KV, 132 B indexer K, 528 B window KV).
+    Fp8,
+    /// BF16 everywhere (1024 B KV, 256 B indexer K, 1024 B window KV).
+    Bf16,
+}
+
+fn align_up_256(n: u64) -> u64 {
+    n.saturating_add(255) & !255u64
+}
+
+/// Exact per-slot byte footprint for DeepSeek-V4.1-Flash, mirroring `engine/model/deepseekv41/arena_plan.h::PlanDeepseekV41SlotBytes`
+/// byte-for-byte. Note that `ngram_embedding.safetensors` (`188.833 GiB`) is NVMe-streamed via `pread` and is NOT included here.
+pub fn deepseekv41_stream_bytes_with_tier(
+    cfg: &super::formats::DeepseekV41Config,
+    ctx: i64,
+    include_mtp: bool,
+    tier: DeepseekV41KvTier,
+) -> u64 {
+    if ctx <= 0 {
+        return 0;
+    }
+    let hd = cfg.head_dim.max(0) as u64;
+    let ihd = cfg.index_head_dim.max(0) as u64;
+    let (win_pos, comp_pos, idx_pos) = match tier {
+        DeepseekV41KvTier::NativeFp4Fp8 => (hd + hd / 32, hd / 2 + hd / 16, ihd / 2 + ihd / 32),
+        DeepseekV41KvTier::Fp8 => (hd + hd / 32, hd + hd / 32, ihd + ihd / 32),
+        DeepseekV41KvTier::Bf16 => (hd * 2, hd * 2, ihd * 2),
+    };
+    let win_cap = cfg.sliding_window.max(0) as u64;
+    let per_layer_win = win_cap.saturating_mul(win_pos);
+    let window_kv_bytes = align_up_256((cfg.num_hidden_layers.max(0) as u64).saturating_mul(per_layer_win));
+    let mtp_window_kv_bytes = if include_mtp && cfg.num_nextn_predict_layers > 0 {
+        align_up_256((cfg.num_nextn_predict_layers as u64).saturating_mul(per_layer_win))
+    } else {
+        0
+    };
+    let mut total_comp_slots: u64 = 0;
+    let mut pooled_state_bytes: u64 = 0;
+    for &src in &cfg.kv_source_layer_ids {
+        let r = cfg.compress_ratio(src);
+        if r <= 0 {
+            continue;
+        }
+        total_comp_slots = total_comp_slots.saturating_add((ctx / r).max(1) as u64);
+        if r > 1 {
+            pooled_state_bytes = pooled_state_bytes.saturating_add((2 * r as u64).saturating_mul(hd).saturating_mul(4));
+        }
+    }
+    let compress_kv_bytes = align_up_256(total_comp_slots.saturating_mul(comp_pos));
+    let indexer_k_bytes = align_up_256(total_comp_slots.saturating_mul(idx_pos));
+    let compressor_state_bytes = align_up_256(pooled_state_bytes);
+    let engram_history_bytes =
+        if !cfg.engram_layer_ids.is_empty() { align_up_256((ctx as u64).saturating_mul(4)) } else { 0 };
+    window_kv_bytes
+        .saturating_add(mtp_window_kv_bytes)
+        .saturating_add(compress_kv_bytes)
+        .saturating_add(indexer_k_bytes)
+        .saturating_add(compressor_state_bytes)
+        .saturating_add(engram_history_bytes)
+}
+
+/// Default per-slot byte footprint for DeepSeek-V4.1-Flash using the native FP4-KV + FP4-Idx + FP8-Window precision tier.
+pub fn deepseekv41_stream_bytes(cfg: &super::formats::DeepseekV41Config, ctx: i64, include_mtp: bool) -> u64 {
+    deepseekv41_stream_bytes_with_tier(cfg, ctx, include_mtp, DeepseekV41KvTier::NativeFp4Fp8)
+}
+
+/// Shared execution workspace bytes matching `engine/model/deepseekv41/arena_plan.h::PlanDeepseekV41WorkspaceBytes`.
+pub fn deepseekv41_workspace_bytes(cfg: &super::formats::DeepseekV41Config, max_prefill_rows: i64) -> u64 {
+    let t = max_prefill_rows.max(1) as u64;
+    let hc_flat = (cfg.hc_mult.max(1) as u64).saturating_mul(cfg.hidden_size.max(0) as u64);
+    let hc_bytes = align_up_256(t.saturating_mul(hc_flat).saturating_mul(8));
+    let qo_dim = (cfg.num_attention_heads.max(0) as u64).saturating_mul(cfg.head_dim.max(0) as u64);
+    let q_o_bytes = align_up_256(t.saturating_mul(qo_dim).saturating_mul(4));
+    let o_total = (cfg.o_groups.max(0) as u64).saturating_mul(cfg.o_lora_rank.max(0) as u64);
+    let olora_bytes = align_up_256(t.saturating_mul(o_total).saturating_mul(4));
+    let moe_rows = t.saturating_mul(cfg.num_experts_per_tok.max(0) as u64);
+    let moe_bytes = align_up_256(moe_rows.saturating_mul(cfg.moe_intermediate_size.max(0) as u64).saturating_mul(4));
+    let logits_bytes = align_up_256((cfg.vocab_size.max(0) as u64).saturating_mul(4));
+    let exl3_staging: u64 = 64u64 << 20;
+    hc_bytes
+        .saturating_add(q_o_bytes)
+        .saturating_add(olora_bytes)
+        .saturating_add(moe_bytes)
+        .saturating_add(logits_bytes)
+        .saturating_add(exl3_staging)
+}
+
+/// Live phase-aliased GPU execution workspace bytes mirroring `Dsv41DeviceWorkspace::DeviceBytes`
+/// in `engine/model/deepseekv41/gpu_state.h` (persistent HC/EXL3-a/DSpark + union of Engram/Attn/MoE
+/// phases, 32 MiB indexer score cap, on-the-fly RoPE frequencies, and chunked lm_head rows).
+pub fn deepseekv41_live_workspace_bytes(
+    cfg: &super::formats::DeepseekV41Config,
+    max_prefill_rows: i64,
+    max_ctx: i64,
+) -> u64 {
+    const IDX_SCORE_BUDGET_BYTES: u64 = 32u64 << 20;
+    const MOE_BUCKET_BYTES: u64 = 12; // struct Dsv41MoeWmmaBucket { int expert_id, start, count; }
+
+    let has_mtp = cfg.num_nextn_predict_layers > 0;
+    let dspark_block_size: u64 = if has_mtp { 5 } else { 0 };
+    let blk_min = (dspark_block_size + 1).max(1);
+    let m_rows = (max_prefill_rows.max(1) as u64).max(blk_min);
+    let m_seq = (max_ctx.max(1) as u64).max(m_rows.saturating_add(1));
+    let m_comp = m_seq.max(1);
+    let idx_topk = cfg.index_topk.max(0) as u64;
+    let m_topk = (cfg.sliding_window.max(0) as u64).saturating_add(idx_topk.max(blk_min));
+    let max_score_rows = (IDX_SCORE_BUDGET_BYTES / m_comp.saturating_mul(4).max(1)).max(1);
+    let score_rows = m_rows.min(max_score_rows);
+    let lm_rows = m_rows.min(blk_min.max(16));
+
+    let t = m_rows;
+    let t_lm = lm_rows;
+    let t_idx = score_rows;
+    let h = cfg.hidden_size.max(0) as u64;
+    let hc = cfg.hc_mult.max(1) as u64;
+    let nh = cfg.num_attention_heads.max(0) as u64;
+    let hd = cfg.head_dim.max(0) as u64;
+    let rd_half = (cfg.qk_rope_head_dim.max(0) / 2) as u64;
+    let ql = cfg.q_lora_rank.max(0) as u64;
+    let ot = (cfg.o_groups.max(0) as u64).saturating_mul(cfg.o_lora_rank.max(0) as u64);
+    let ogroup_in = if cfg.o_groups > 0 { nh.saturating_mul(hd) / (cfg.o_groups as u64) } else { 0 };
+    let ihd = cfg.index_head_dim.max(1) as u64;
+    let inh = cfg.index_n_heads.max(1) as u64;
+    let dspark_e = if has_mtp { 128u64 } else { 0 };
+    let dspark_k = if has_mtp { 3u64 } else { 0 };
+    let e_max = (cfg.n_routed_experts.max(0) as u64).max(dspark_e);
+    let k_max = (cfg.num_experts_per_tok.max(0) as u64).max(dspark_k);
+    let i_dim = cfg.moe_intermediate_size.max(0) as u64;
+    let si = i_dim.saturating_mul(cfg.n_shared_experts.max(1) as u64);
+    let v = cfg.vocab_size.max(0) as u64;
+    let n_taps = cfg.num_nextn_predict_layers.max(1) as u64;
+    let eng_cat: u64 = if !cfg.engram_layer_ids.is_empty() { 3 * 8 * 256 } else { 1 };
+    let blk_sz = blk_min;
+    let m_rank: u64 = if has_mtp { 256 } else { 0 };
+    let cbs = cfg.candidate_block_size.max(1) as u64;
+    let max_cblocks = m_comp.saturating_add(cbs - 1) / cbs;
+
+    let max_exl3_in = [h, ql, ot, i_dim, si, eng_cat, n_taps.saturating_mul(h), m_rank, ogroup_in]
+        .into_iter()
+        .max()
+        .unwrap_or(0);
+    let non_vocab_out =
+        [h, ql, nh.saturating_mul(hd), ot, i_dim, si, (hc + 1).saturating_mul(h), inh.saturating_mul(ihd), e_max]
+            .into_iter()
+            .max()
+            .unwrap_or(0);
+    let moe_slots = t.saturating_mul(k_max);
+    let exl3_xh_a = t.saturating_mul(max_exl3_in).max(moe_slots.saturating_mul(h.max(i_dim)));
+    let exl3_xh_b = moe_slots.saturating_mul(h);
+    let exl3_part_a =
+        t.saturating_mul(non_vocab_out).max(moe_slots.saturating_mul(h.max(i_dim))).max(t_lm.saturating_mul(v));
+    let exl3_part_b = moe_slots.saturating_mul(i_dim);
+    let kv_bank_rows = (cfg.sliding_window.max(0) as u64).saturating_add(t);
+
+    let add = |acc: u64, bytes: u64| acc.saturating_add(align_up_256(bytes));
+    let persist = [
+        rd_half.saturating_mul(8),
+        rd_half.saturating_mul(8),
+        t.saturating_mul(4),
+        t.saturating_mul(4),
+        t.saturating_mul(4),
+        t.saturating_mul(4),
+        t,
+        t,
+        t.saturating_mul(hc).saturating_mul(h).saturating_mul(4),
+        t.saturating_mul(hc).saturating_mul(h).saturating_mul(4),
+        t.saturating_mul(hc).saturating_mul(4),
+        t.saturating_mul(hc).saturating_mul(4),
+        t.saturating_mul(hc).saturating_mul(4),
+        t.saturating_mul(hc).saturating_mul(hc).saturating_mul(4),
+        t.saturating_mul(hc).saturating_mul(4),
+        t.saturating_mul(hc).saturating_mul(4),
+        t.saturating_mul(hc).saturating_mul(hc).saturating_mul(4),
+        t.saturating_mul(h).max(m_rank).saturating_mul(4),
+        t.saturating_mul(h).saturating_mul(4),
+        t.saturating_mul(m_topk).saturating_mul(4),
+        exl3_xh_a.saturating_mul(2),
+        exl3_part_a.saturating_mul(4),
+        t.saturating_mul(h).saturating_mul(4),
+        t.saturating_mul(h).saturating_mul(4),
+        t_lm.saturating_mul(v).saturating_mul(4),
+        t.saturating_mul(n_taps).saturating_mul(h).saturating_mul(4),
+        t.saturating_mul(h).saturating_mul(4),
+        v.saturating_mul(4),
+        blk_sz.saturating_mul(h.saturating_add(m_rank)).saturating_mul(4),
+        blk_sz.saturating_mul(4),
+        blk_sz.saturating_add(1).saturating_mul(4),
+    ]
+    .into_iter()
+    .fold(0u64, add);
+
+    let phase_engram = [
+        t.saturating_mul(eng_cat).saturating_mul(4),
+        t.saturating_mul(hc + 1).saturating_mul(h).saturating_mul(4),
+    ]
+    .into_iter()
+    .fold(0u64, add);
+
+    let phase_attn = [
+        t.saturating_mul(ql).saturating_mul(4),
+        t.saturating_mul(nh).saturating_mul(hd).saturating_mul(4),
+        t.saturating_mul(hd).saturating_mul(4),
+        kv_bank_rows.saturating_mul(hd).saturating_mul(4),
+        t.saturating_mul(nh).saturating_mul(hd).saturating_mul(4),
+        t.saturating_mul(ot).saturating_mul(4),
+        t.saturating_mul(hd).saturating_mul(4),
+        t.saturating_mul(hd).saturating_mul(4),
+        t.saturating_mul(hd).saturating_mul(4),
+        t.saturating_mul(ihd).saturating_mul(4),
+        t.saturating_mul(inh).saturating_mul(ihd).saturating_mul(4),
+        t.saturating_mul(inh).saturating_mul(4),
+        t_idx.saturating_mul(m_comp).saturating_mul(4),
+        t_idx.saturating_mul(max_cblocks).saturating_mul(4),
+        t_idx.saturating_mul(m_comp),
+    ]
+    .into_iter()
+    .fold(0u64, add);
+
+    let phase_moe = [
+        t.saturating_mul(e_max).saturating_mul(4),
+        moe_slots.saturating_mul(4),
+        moe_slots.saturating_mul(4),
+        moe_slots.saturating_mul(i_dim).saturating_mul(4),
+        moe_slots.saturating_mul(i_dim).saturating_mul(4),
+        moe_slots.saturating_mul(i_dim).saturating_mul(4),
+        moe_slots.saturating_mul(h).saturating_mul(4),
+        moe_slots.saturating_mul(4),
+        moe_slots.saturating_mul(MOE_BUCKET_BYTES),
+        moe_slots.saturating_mul(h.max(i_dim)).saturating_mul(2),
+        moe_slots.saturating_mul(h.max(i_dim)).saturating_mul(4),
+        t.saturating_mul(si).saturating_mul(4),
+        t.saturating_mul(si).saturating_mul(4),
+        t.saturating_mul(si).saturating_mul(4),
+        t.saturating_mul(h).saturating_mul(4),
+        exl3_xh_b.saturating_mul(2),
+        exl3_part_b.saturating_mul(4),
+    ]
+    .into_iter()
+    .fold(0u64, add);
+
+    persist.saturating_add(phase_engram.max(phase_attn).max(phase_moe))
+}
+
+/// Check whether a DeepSeek-V4.1-Flash serving layout fits within `budget_bytes`.
+/// Budgets the live BF16 compressed-KV / indexer-K slot footprint and phase-aliased GPU workspace.
+#[allow(clippy::too_many_arguments)]
+pub fn deepseekv41_layout_fits_uma(
+    budget_bytes: u64,
+    weights_bytes: u64,
+    reserve_bytes: u64,
+    cfg: &super::formats::DeepseekV41Config,
+    full_streams: i64,
+    full_ctx: i64,
+    short_streams: i64,
+    short_ctx: i64,
+    cache_mib: i64,
+    max_prefill_rows: i64,
+    include_mtp: bool,
+) -> Result<u64, u64> {
+    let streams = full_streams.saturating_add(short_streams);
+    if !(1..=8).contains(&streams)
+        || full_streams <= 0
+        || short_streams < 0
+        || full_ctx <= 0
+        || full_ctx > cfg.max_position_embeddings
+        || (short_streams > 0 && !(1..full_ctx).contains(&short_ctx))
+        || !(0..=4096).contains(&max_prefill_rows)
+        || cache_mib < 0
+    {
+        return Err(u64::MAX);
+    }
+    let prefill = if max_prefill_rows > 0 { max_prefill_rows } else { full_ctx.min(256) };
+    let full_bytes = (full_streams as u64)
+        .saturating_mul(deepseekv41_stream_bytes_with_tier(cfg, full_ctx, include_mtp, DeepseekV41KvTier::Bf16));
+    let short_bytes = (short_streams as u64)
+        .saturating_mul(deepseekv41_stream_bytes_with_tier(cfg, short_ctx, include_mtp, DeepseekV41KvTier::Bf16));
+    let workspace = deepseekv41_live_workspace_bytes(cfg, prefill, full_ctx);
+    let cache_bytes = (cache_mib as u64).saturating_mul(1u64 << 20);
+    let need = weights_bytes
+        .saturating_add(reserve_bytes)
+        .saturating_add(workspace)
+        .saturating_add(full_bytes)
+        .saturating_add(short_bytes)
+        .saturating_add(cache_bytes);
+    if need < u64::MAX && need <= budget_bytes {
+        Ok(need)
+    } else {
+        Err(need)
+    }
+}
+
+/// Check whether a uniform DeepSeek-V4.1-Flash serving layout fits within `budget_bytes`.
+#[allow(clippy::too_many_arguments)]
+pub fn deepseekv41_fits_uma(
+    budget_bytes: u64,
+    weights_bytes: u64,
+    reserve_bytes: u64,
+    cfg: &super::formats::DeepseekV41Config,
+    streams: i64,
+    ctx: i64,
+    cache_mib: i64,
+    include_mtp: bool,
+) -> Result<u64, u64> {
+    deepseekv41_layout_fits_uma(
+        budget_bytes,
+        weights_bytes,
+        reserve_bytes,
+        cfg,
+        streams,
+        ctx,
+        0,
+        0,
+        cache_mib,
+        256,
+        include_mtp,
+    )
+}
+
 /// _fields of a "name: value" file.
 fn fields(path: &std::path::Path) -> Vec<(String, String)> {
     let Ok(text) = std::fs::read_to_string(path) else { return vec![] };

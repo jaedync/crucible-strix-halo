@@ -15,6 +15,9 @@ use std::time::{Duration, Instant};
 
 /// Map a checkpoint folder's detected model family to its canonical plugin family name.
 pub fn checkpoint_family(checkpoint: &Path) -> &'static str {
+    if super::formats::is_deepseekv41(checkpoint) {
+        return "deepseekv41";
+    }
     if super::formats::is_glm5next(checkpoint) {
         return "glm5next";
     }
@@ -26,6 +29,7 @@ pub fn checkpoint_family(checkpoint: &Path) -> &'static str {
         "hy4" => "hy4",
         "inkling2" => "inkling2",
         "glm5next" => "glm5next",
+        "deepseekv41" => "deepseekv41",
         _ => "flashnext",
     }
 }
@@ -44,7 +48,7 @@ pub fn is_plugin_path(executable: &str) -> bool {
 pub fn is_default_engine_target(executable: &str, repo_root: &Path) -> bool {
     let target = Path::new(executable);
     let build = repo_root.join("build/engine");
-    ["crucible", "crucible-qwen4", "crucible-hy4", "crucible-inkling2", "crucible-glm5next"]
+    ["crucible", "crucible-qwen4", "crucible-hy4", "crucible-inkling2", "crucible-glm5next", "crucible-deepseekv41"]
         .iter()
         .any(|name| target == build.join(name))
 }
@@ -494,6 +498,7 @@ mod tests {
         assert!(is_default_engine_target("/repo/build/engine/crucible-qwen4", root));
         assert!(is_default_engine_target("/repo/build/engine/crucible", root));
         assert!(is_default_engine_target("/repo/build/engine/crucible-hy4", root));
+        assert!(is_default_engine_target("/repo/build/engine/crucible-deepseekv41", root));
         // Review M3a H2: explicit --engine in another worktree's build/engine/ must NOT be replaced by a plugin.
         assert!(!is_default_engine_target("/other/worktree/build/engine/crucible-qwen4", root));
         assert!(!is_default_engine_target("/usr/bin/python3", root));
@@ -512,14 +517,17 @@ mod tests {
         let env_so = env_dir.join("libcrucible_qwen4.so");
         let lib_so = lib_dir.join("libcrucible_qwen4.so");
         let fn_so = lib_dir.join("libcrucible_flashnext.so");
+        let ds_so = lib_dir.join("libcrucible_deepseekv41.so");
         std::fs::write(&env_so, b"").unwrap();
         std::fs::write(&lib_so, b"").unwrap();
         std::fs::write(&fn_so, b"").unwrap();
+        std::fs::write(&ds_so, b"").unwrap();
         let exe = exe_dir.join("crucible");
 
         assert_eq!(find_plugin("qwen4", Some(env_dir.to_str().unwrap()), Some(&exe)), Some(env_so));
         assert_eq!(find_plugin("qwen4", None, Some(&exe)), Some(lib_so));
         assert_eq!(find_plugin("flashnext", Some(env_dir.to_str().unwrap()), Some(&exe)), Some(fn_so));
+        assert_eq!(find_plugin("deepseekv41", Some(env_dir.to_str().unwrap()), Some(&exe)), Some(ds_so));
         assert_eq!(find_plugin("inkling2", Some(env_dir.to_str().unwrap()), Some(&exe)), None);
         let _ = std::fs::remove_dir_all(&dir);
     }

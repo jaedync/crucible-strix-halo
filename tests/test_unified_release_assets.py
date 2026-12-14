@@ -37,6 +37,7 @@ def damage(case):
 
 class BundleTest(unittest.TestCase):
     def test_standalone_installer_uses_the_same_verifier(self):
+        self.assertEqual(bundle.FAMILIES, ("deepseekv41", "flashnext", "glm5next", "inkling2", "qwen4"))
         self.assertIn(Path(bundle.__file__).read_text(), ish.INSTALL.read_text())
 
     def test_rejects_bad_archives_before_install_or_swap(self):
@@ -145,7 +146,19 @@ class PluginBuildTest(unittest.TestCase):
             )
             self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
             self.assertIn("10.2.0-full", r2.stdout)
+            self.assertIn("libcrucible_deepseekv41.so", r2.stdout)
             self.assertFalse(target.exists())
+
+            fake_bin = Path(td) / "crucible"
+            fake_bin.write_bytes(b"")
+            r_gate = subprocess.run(
+                ["bash", str(ROOT / "tools/build_release_plugins.sh"), "--out", str(target),
+                 "--crucible-bin", str(fake_bin), "--dry-run"],
+                capture_output=True, text=True, check=False,
+                env={"PATH": "/usr/bin:/bin", "CONTAINER_RUNTIME": "podman"},
+            )
+            self.assertEqual(r_gate.returncode, 0, r_gate.stdout + r_gate.stderr)
+            self.assertIn(f"{target}/libcrucible_deepseekv41.so", r_gate.stdout)
 
             r_bad_rocm = subprocess.run(
                 ["bash", str(ROOT / "tools/build_release_plugins.sh"), "--out", str(target),

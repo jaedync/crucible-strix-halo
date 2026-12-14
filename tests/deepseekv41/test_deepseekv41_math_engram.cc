@@ -1,0 +1,390 @@
+// Pure-host C++20 unit tests for DeepSeek-V4.1 math operators (Sinkhorn HC, adjacent RoPE, candidate blocks),
+// Engram PCG64 multipliers / prime bucket layout / SSD pread table, and EXL3 mul1 K=1.5..8 bit-exact decoding.
+#include "../../engine/exl3/host_exl3.h"
+#include "../../engine/model/deepseekv41/cpu_ref.h"
+#include "../../engine/model/deepseekv41/engram_reader.h"
+#include "../../engine/model/deepseekv41/pack_reader.h"
+
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <random>
+#include <string>
+#include <unistd.h>
+#include <vector>
+
+namespace fs = std::filesystem;
+using namespace crucible::deepseekv41;
+
+static int g_failures = 0;
+
+#define CHECK(cond)                                                        \
+  do {                                                                     \
+    if (!(cond)) {                                                         \
+      std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+      ++g_failures;                                                        \
+    }                                                                      \
+  } while (0)
+
+// Bit-by-bit reference EXL3 trellis state reader (matching tests/lane_window_test.cpp & exllamav3).
+static uint32_t RefExl3State(const std::vector<uint32_t>& words, int k, int pos) {
+  if (crucible::IsHalfK(k)) {
+    const int ka = k / 10;
+    const int bpb = 16 * ka + 8;
+    int s = (pos >> 4) * bpb;
+    for (int j = 0; j <= (pos & 15); ++j) s += ka + ((0xAAAAu >> j) & 1u);
+    const int total_bits = static_cast<int>(words.size()) * 32;
+    int start = (s - 16) % total_bits;
+    if (start < 0) start += total_bits;
+    const int wi = start >> 5;
+    const int o = start & 31;
+    const uint64_t v = (static_cast<uint64_t>(words[static_cast<size_t>(wi)]) << 32) |
+                       words[static_cast<size_t>((wi + 1) % words.size())];
+    return static_cast<uint32_t>((v >> (48 - o)) & 0xFFFFu);
+  }
+  const int bits = 256 * k;
+  uint32_t st = 0;
+  for (int m = 0; m < 16; ++m) {
+    const int x = (((pos + 1) * k - 16 + m) % bits + bits) % bits;
+    st = (st << 1) | ((words[static_cast<size_t>(x / 32)] >> (31 - (x % 32))) & 1u);
+  }
+  return st;
+}
+
+static void CheckExl3WidthBitExact(int k, std::mt19937& rng) {
+  constexpr int I = 128;
+  constexpr int O = 128;
+  const int A = I / 16;
+  const int B = O / 16;
+  const int T = crucible::TileDwords(k);
+  const size_t total_dwords = static_cast<size_t>(A) * static_cast<size_t>(B) * static_cast<size_t>(T);
+
+  // Build row-major [A, B, T] safetensors bytes.
+  std::vector<uint32_t> row_major(total_dwords);
+  for (uint32_t& w : row_major) w = rng();
+  std::vector<uint32_t> crucible_tiles(total_dwords);
+  crucible::exl3_host::RepackTrellisToCrucible(reinterpret_cast<const uint8_t*>(row_major.data()), I, O, k,
+                                               crucible_tiles.data());
+
+  std::vector<uint16_t> suh(I), svh(O);
+  std::vector<float> x(I);
+  std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+  for (int i = 0; i < I; ++i) {
+    suh[static_cast<size_t>(i)] = crucible::exl3_host::F32ToHalfBits(0.5f + 0.5f * dist(rng));
+    svh[static_cast<size_t>(i)] = crucible::exl3_host::F32ToHalfBits(0.5f + 0.5f * dist(rng));
+    x[static_cast<size_t>(i)] = dist(rng);
+  }
+
+  std::vector<float> got(O, 0.0f);
+  crucible::exl3_host::HostMul1MatVec(crucible_tiles.data(), suh.data(), svh.data(), nullptr, x.data(), I, O, k,
+                                      got.data(), /*match_device_f16_rounding=*/true);
+
+  // Reference matvec using bit-by-bit RefExl3State + explicit TilePos.
+  std::vector<float> xh(I);
+  for (int i = 0; i < I; ++i) {
+    xh[static_cast<size_t>(i)] = crucible::exl3_host::RoundF32ToHalf(
+        crucible::exl3_host::RoundF32ToHalf(x[static_cast<size_t>(i)]) *
+        crucible::exl3_host::HalfBitsToF32(suh[static_cast<size_t>(i)]));
+  }
+  crucible::exl3_host::HostWht128Norm(xh.data());
+  for (int i = 0; i < I; ++i) xh[static_cast<size_t>(i)] = crucible::exl3_host::RoundF32ToHalf(xh[static_cast<size_t>(i)]);
+
+  std::vector<float> partial(O, 0.0f);
+  for (int b = 0; b < B; ++b) {
+    float col_acc[16] = {};
+    for (int a = 0; a < A; ++a) {
+      const size_t src_tile = static_cast<size_t>(a) * static_cast<size_t>(B) + static_cast<size_t>(b);
+      std::vector<uint32_t> tw(row_major.begin() + static_cast<ptrdiff_t>(src_tile * static_cast<size_t>(T)),
+                               row_major.begin() + static_cast<ptrdiff_t>((src_tile + 1) * static_cast<size_t>(T)));
+      for (int lane = 0; lane < 32; ++lane) {
+        for (int e = 0; e < 4; ++e) {
+          const int r0 = 2 * (lane & 3);
+          const int c0 = lane >> 2;
+          const int rows[4] = {r0, r0 + 1, r0 + 8, r0 + 9};
+          const float xv = xh[static_cast<size_t>(a * 16 + rows[e])];
+          const uint32_t s_lo = RefExl3State(tw, k, 8 * lane + e);
+          const uint32_t s_hi = RefExl3State(tw, k, 8 * lane + e + 4);
+          col_acc[c0] += crucible::exl3_host::DecodeMul1State(s_lo) * xv;
+          col_acc[c0 + 8] += crucible::exl3_host::DecodeMul1State(s_hi) * xv;
+        }
+      }
+    }
+    for (int c = 0; c < 16; ++c) partial[static_cast<size_t>(b * 16 + c)] = col_acc[c];
+  }
+  crucible::exl3_host::HostWht128Norm(partial.data());
+  int bit_diffs = 0;
+  for (int i = 0; i < O; ++i) {
+    const float want = partial[static_cast<size_t>(i)] * crucible::exl3_host::HalfBitsToF32(svh[static_cast<size_t>(i)]);
+    uint32_t b_got = 0, b_want = 0;
+    std::memcpy(&b_got, &got[static_cast<size_t>(i)], 4);
+    std::memcpy(&b_want, &want, 4);
+    if (b_got != b_want) ++bit_diffs;
+  }
+  CHECK(bit_diffs == 0);
+}
+
+static void WriteSyntheticEngramFile(const fs::path& path, int64_t rows, int dim, const std::vector<uint8_t>& wbytes,
+                                     const std::vector<uint8_t>& sbytes) {
+  const uint64_t w_sz = wbytes.size();
+  const uint64_t s_sz = sbytes.size();
+  const std::string hdr =
+      "{\"layers.1.engram.embed.weight\":{\"dtype\":\"F8_E4M3\",\"shape\":[" + std::to_string(rows) + "," +
+      std::to_string(dim) + "],\"data_offsets\":[0," + std::to_string(w_sz) +
+      "]},\"layers.1.engram.embed.scale\":{\"dtype\":\"F8_E8M0\",\"shape\":[" + std::to_string(rows) + "," +
+      std::to_string(dim / 32) + "],\"data_offsets\":[" + std::to_string(w_sz) + "," + std::to_string(w_sz + s_sz) +
+      "]}}";
+  const uint64_t hlen = hdr.size();
+  std::ofstream out(path, std::ios::binary);
+  out.write(reinterpret_cast<const char*>(&hlen), 8);
+  out.write(hdr.data(), static_cast<std::streamsize>(hlen));
+  out.write(reinterpret_cast<const char*>(wbytes.data()), static_cast<std::streamsize>(wbytes.size()));
+  out.write(reinterpret_cast<const char*>(sbytes.data()), static_cast<std::streamsize>(sbytes.size()));
+}
+
+int main() {
+  // 1. Sinkhorn doubly-stochastic check + HcPost transpose contraction check.
+  {
+    float mixes[24];
+    for (int i = 0; i < 24; ++i) mixes[i] = 0.1f * static_cast<float>(i - 10);
+    const float hc_scale[3] = {0.2f, 0.3f, 0.5f};
+    float hc_base[24] = {};
+    for (int i = 0; i < 24; ++i) hc_base[i] = -0.05f * static_cast<float>(i % 5);
+    float pre[4], post[4], comb[16];
+    HcSplitSinkhorn(mixes, hc_scale, hc_base, 4, 20, 1e-6f, pre, post, comb);
+    for (int j = 0; j < 4; ++j) {
+      float rsum = 0.0f, csum = 0.0f;
+      for (int k = 0; k < 4; ++k) {
+        rsum += comb[j * 4 + k];
+        csum += comb[k * 4 + j];
+      }
+      CHECK(std::fabs(rsum - 1.0f) < 1e-4f);
+      CHECK(std::fabs(csum - 1.0f) < 1e-4f);
+    }
+    // Check HcPost contracts comb[j, k] * residual[j, d] (non-symmetric comb!).
+    const float sub[2] = {1.0f, 2.0f};
+    const float res[4] = {10.0f, 20.0f, 30.0f, 40.0f};  // hc=2, dim=2: stream0=[10,20], stream1=[30,40]
+    const float post2[2] = {0.5f, 1.5f};
+    const float comb2[4] = {0.2f, 0.8f, 0.7f, 0.3f};  // comb[0,0]=0.2, comb[0,1]=0.8, comb[1,0]=0.7, comb[1,1]=0.3
+    float out_s[4] = {};
+    HcPost(sub, res, post2, comb2, 2, 2, out_s);
+    // k=0: 0.5*1 + 0.2*10 + 0.7*30 = 23.5
+    // k=1: 1.5*1 + 0.8*10 + 0.3*30 = 18.5
+    CHECK(std::fabs(out_s[0] - 23.5f) < 0.2f);
+    CHECK(std::fabs(out_s[2] - 18.5f) < 0.2f);
+  }
+
+  // 2. Adjacent-pair RoPE forward + inverse round-trip (YaRN & plain).
+  {
+    const RopeTable tbl = PrecomputeRopeTable(64, 32, 65536, 160000.0f, 16.0f, 32.0f, 1.0f);
+    std::vector<float> orig(64), rot(64);
+    for (int i = 0; i < 64; ++i) orig[static_cast<size_t>(i)] = rot[static_cast<size_t>(i)] = 0.25f * (i - 32);
+    ApplyRopeAdjacentInplace(rot.data(), 64, tbl, 19, /*inverse=*/false, /*round_bf16=*/false);
+    ApplyRopeAdjacentInplace(rot.data(), 64, tbl, 19, /*inverse=*/true, /*round_bf16=*/false);
+    for (int i = 0; i < 64; ++i) {
+      CHECK(std::fabs(rot[static_cast<size_t>(i)] - orig[static_cast<size_t>(i)]) < 1e-5f);
+    }
+  }
+
+  // 3. Level-1 SelectCandidateBlocks newest-block pinning & -inf exclusion.
+  {
+    // 10 positions, block_size=4 => 3 blocks ([0..3], [4..7], [8..9]).
+    // Block 0 max=10, Block 1 max=20, Block 2 (newest, compress_len=9 -> last=2) max=-5.
+    // topk_blocks=2 MUST keep Block 2 (pinned +inf!) and Block 1 (max=20), dropping Block 0.
+    const std::vector<float> logits = {1.0f, 10.0f, 2.0f, 3.0f, 20.0f, 0.0f, 0.0f, 0.0f, -5.0f,
+                                       -std::numeric_limits<float>::infinity()};
+    const std::vector<uint8_t> keep = SelectCandidateBlocks(logits, /*compress_len=*/9, /*topk_blocks=*/2, /*block_size=*/4);
+    CHECK(keep.size() == 10);
+    CHECK(keep[0] == 0 && keep[3] == 0);
+    CHECK(keep[4] == 1 && keep[7] == 1);
+    CHECK(keep[8] == 1 && keep[9] == 1);
+  }
+
+  // 4. Official DeepSeek-V4.1 Engram PCG64 multipliers & primes (bit-exact vs ds1214/inference/engram.py).
+  {
+    DeepseekV41Config flash_cfg;
+    const EngramBucketLayout layout = BuildEngramBucketLayout(flash_cfg);
+    CHECK(layout.NumLayers() == 2);
+    CHECK(layout.NumHashCols() == 24);
+    CHECK(layout.primes[0][0] == 16000057LL);
+    CHECK(layout.primes[0][1] == 16000079LL);
+    CHECK(layout.primes[0][2] == 16000081LL);
+    CHECK(layout.primes[0][3] == 16000097LL);
+    CHECK(layout.multipliers[0] ==
+          std::vector<int64_t>({76632096046245LL, 4839876093313LL, 35959672319349LL, 73987337458391LL}));
+    CHECK(layout.multipliers[1] ==
+          std::vector<int64_t>({67716810739261LL, 51510806800915LL, 30921347202721LL, 82619226485591LL}));
+  }
+
+  // 5. EngramHashState prefill + decode invariance & DEAD image-span blocking + SSD pread lookup.
+  {
+    DeepseekV41Config tiny;
+    tiny.geom = kDeepseekV41Tiny;
+    tiny.compress_ratios = {0, 0, 2, 2, 1, 1};
+    tiny.kv_source_layer_ids = {2, 4};
+    tiny.index_source_layer_ids = {2, 4, 5};
+    tiny.engram_layer_ids = {1};
+    tiny.engram_num_embeddings = {1024};
+
+    EngramHashState h_full, h_split;
+    h_full.Init(tiny, {});
+    h_split.Init(tiny, {});
+    const std::vector<int> ids = {5, 11, 23, 7, 19, 31};
+    const std::vector<uint8_t> mask = {1, 1, 0, 1, 1, 1};  // token 2 is DEAD (image span)
+    const auto full_out = h_full.ComputeHashes(ids, 0, &mask);
+
+    const std::vector<int> pf(ids.begin(), ids.begin() + 4);
+    const std::vector<uint8_t> pf_m(mask.begin(), mask.begin() + 4);
+    const auto pf_out = h_split.ComputeHashes(pf, 0, &pf_m);
+    const std::vector<int> d1 = {ids[4]};
+    const std::vector<uint8_t> d1_m = {mask[4]};
+    const auto d1_out = h_split.ComputeHashes(d1, 4, &d1_m);
+    const std::vector<int> d2 = {ids[5]};
+    const std::vector<uint8_t> d2_m = {mask[5]};
+    const auto d2_out = h_split.ComputeHashes(d2, 5, &d2_m);
+
+    std::vector<int64_t> cat = pf_out;
+    cat.insert(cat.end(), d1_out.begin(), d1_out.end());
+    cat.insert(cat.end(), d2_out.begin(), d2_out.end());
+    CHECK(cat == full_out);
+
+    // SSD pread round-trip check.
+    const fs::path tmp = fs::temp_directory_path() / ("crucible_dsv41_eng_" + std::to_string(::getpid()) + ".safetensors");
+    const int64_t rows = 1024;
+    const int dim = 32;
+    std::vector<uint8_t> wb(static_cast<size_t>(rows * dim), 0x38u);  // 0x38 in E4M3FN == 1.0
+    std::vector<uint8_t> sb(static_cast<size_t>(rows), 127u);         // 127 in UE8M0 == 2^0 == 1.0
+    // Set row 42 to value 2.0 (E4M3 0x40) * scale 4.0 (UE8M0 129) == 8.0.
+    std::fill(wb.begin() + 42 * dim, wb.begin() + 43 * dim, 0x40u);
+    sb[42] = 129u;
+    WriteSyntheticEngramFile(tmp, rows, dim, wb, sb);
+
+    EngramSsdTable tbl;
+    tbl.Open(tmp.string(), tiny);
+    CHECK(tbl.IsOpen());
+    const int64_t qrows[2] = {0, 42};
+    std::vector<float> fetched(2 * dim, 0.0f);
+    tbl.LookupTokenRows(0, qrows, 2, fetched.data());
+    CHECK(std::fabs(fetched[0] - 1.0f) < 1e-6f);
+    CHECK(std::fabs(fetched[dim] - 8.0f) < 1e-6f);
+    tbl.Close();
+    fs::remove(tmp);
+  }
+
+  // 6. Bit-exact 0-ULP EXL3 mul1 host decode across K=1.5 (15), 2, 2.5, 3, 3.5, 4, 5, 6, 7, 8!
+  {
+    std::mt19937 rng(20261214u);
+    for (int k : {15, 2, 25, 3, 35, 4, 5, 6, 7, 8}) {
+      CheckExl3WidthBitExact(k, rng);
+    }
+  }
+
+  // 7. Regression tests for EngramSsdTable FD leak on bad JSON and uint64 overflow bypass (High #2).
+  {
+    auto count_open_fds = []() -> int {
+      int n = 0;
+      for (const auto& _ : fs::directory_iterator("/proc/self/fd")) {
+        (void)_;
+        ++n;
+      }
+      return n;
+    };
+    DeepseekV41Config tiny;
+    tiny.geom = kDeepseekV41Tiny;
+    tiny.compress_ratios = {0, 0, 2, 2, 1, 1};
+    tiny.kv_source_layer_ids = {2, 4};
+    tiny.index_source_layer_ids = {2, 4, 5};
+    tiny.engram_layer_ids = {1};
+    tiny.engram_num_embeddings = {1024};
+
+    const fs::path bad_json =
+        fs::temp_directory_path() / ("crucible_dsv41_badeng_" + std::to_string(::getpid()) + ".safetensors");
+    {
+      std::ofstream out(bad_json, std::ios::binary);
+      const uint64_t hlen = 5;
+      out.write(reinterpret_cast<const char*>(&hlen), 8);
+      out.write("{bad!", 5);
+    }
+    const int fds_before = count_open_fds();
+    for (int i = 0; i < 8; ++i) {
+      EngramSsdTable tbl;
+      bool threw = false;
+      try {
+        tbl.Open(bad_json.string(), tiny);
+      } catch (...) {
+        threw = true;
+      }
+      CHECK(threw && !tbl.IsOpen());
+    }
+    const int fds_after = count_open_fds();
+    CHECK(fds_after == fds_before);
+    fs::remove(bad_json);
+
+    // Crafted uint64 overflow: rows = 2^61, dim = 256 -> rows * dim == 0 (mod 2^64).
+    tiny.geom.engram_head_dim = 256;
+    const int64_t huge_rows = (1LL << 61);
+    tiny.engram_num_embeddings = {huge_rows};
+    const fs::path ovf_file =
+        fs::temp_directory_path() / ("crucible_dsv41_ovfeng_" + std::to_string(::getpid()) + ".safetensors");
+    {
+      const std::string hdr =
+          "{\"layers.1.engram.embed.weight\":{\"dtype\":\"F8_E4M3\",\"shape\":[" + std::to_string(huge_rows) +
+          ",256],\"data_offsets\":[0,0]},\"layers.1.engram.embed.scale\":{\"dtype\":\"F8_E8M0\",\"shape\":[" +
+          std::to_string(huge_rows) + ",8],\"data_offsets\":[0,0]}}";
+      const uint64_t hlen = hdr.size();
+      std::ofstream out(ovf_file, std::ios::binary);
+      out.write(reinterpret_cast<const char*>(&hlen), 8);
+      out.write(hdr.data(), static_cast<std::streamsize>(hlen));
+    }
+    {
+      EngramSsdTable tbl;
+      bool threw = false;
+      try {
+        tbl.Open(ovf_file.string(), tiny);
+      } catch (...) {
+        threw = true;
+      }
+      CHECK(threw && !tbl.IsOpen());
+    }
+    fs::remove(ovf_file);
+  }
+
+  // 8. Regression test for 0-byte I32 .mul1 tensor OOB guard in pack_reader.h (High #3).
+  {
+    const fs::path dir = fs::temp_directory_path() / ("crucible_dsv41_badmul1_" + std::to_string(::getpid()));
+    fs::create_directories(dir);
+    const std::string hdr =
+        "{\"head.trellis\":{\"dtype\":\"I16\",\"shape\":[8,8,24],\"data_offsets\":[0,3072]},"
+        "\"head.mul1\":{\"dtype\":\"I32\",\"shape\":[0],\"data_offsets\":[3072,3072]}}";
+    {
+      const uint64_t hlen = hdr.size();
+      std::ofstream out(dir / "shard.safetensors", std::ios::binary);
+      out.write(reinterpret_cast<const char*>(&hlen), 8);
+      out.write(hdr.data(), static_cast<std::streamsize>(hlen));
+      std::vector<uint8_t> zeros(3072, 0);
+      out.write(reinterpret_cast<const char*>(zeros.data()), static_cast<std::streamsize>(zeros.size()));
+    }
+    {
+      std::ofstream idx(dir / "model.safetensors.index.json");
+      idx << "{\"weight_map\":{\"head.trellis\":\"shard.safetensors\",\"head.mul1\":\"shard.safetensors\"}}";
+    }
+    st::Checkpoint ck(dir.string());
+    bool threw = false;
+    try {
+      (void)pack_detail::LoadLinear(ck, "head", 128, 128);
+    } catch (const std::exception&) {
+      threw = true;
+    }
+    CHECK(threw);
+    fs::remove_all(dir);
+  }
+
+  if (g_failures != 0) {
+    std::fprintf(stderr, "deepseekv41_math_engram_test: %d failure(s)\n", g_failures);
+    return 1;
+  }
+  std::printf("deepseekv41_math_engram_test: ALL PASS (including K=1.5..8 0-ULP + official Engram PCG64)\n");
+  return 0;
+}

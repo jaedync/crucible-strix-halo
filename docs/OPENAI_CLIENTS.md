@@ -9,7 +9,7 @@ These tests use recorded token scripts, not model quality or GPU performance tes
 ## Connection settings
 
 - Base URL: `http://127.0.0.1:8790/v1`
-- Model: the detected model name (for example `qwen4-35b-a3b`, `qwen4-27b`, `qwen3.8-flash-next`, `glm-5.3-flash`, `inkling2-mini`, or `hy4-flash`), or `crucible` when no model family is detected, unless `--model-id` overrides it. When `--model-id` is omitted, requests that send `"model": "crucible"` are still accepted for backwards compatibility.
+- Model: the detected model name (for example `qwen4-35b-a3b`, `qwen4-27b`, `qwen3.8-flash-next`, `glm-5.3-flash`, `inkling2-mini`, `deepseek-v4.1-flash`, or `hy4-flash`), or `crucible` when no model family is detected, unless `--model-id` overrides it. When `--model-id` is omitted, requests that send `"model": "crucible"` are still accepted for backwards compatibility.
 - API key: any dummy value, such as `unused`.
 - API: Chat Completions, or the Responses API with no server-side state.
 - Model discovery: `GET /v1/models` returns the loaded model and available variants. Query parameters do not change the list.

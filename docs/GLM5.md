@@ -65,7 +65,7 @@ mkdir -p build/lib
 cp build/glm5next/lib/libcrucible_glm5next.so build/lib/libcrucible_glm5next.so
 ```
 
-`install.sh` and `./crucible update` install the prebuilt `build/lib/libcrucible_glm5next.so` plugin alongside `build/crucible`, `build/lib/libcrucible_flashnext.so`, `build/lib/libcrucible_qwen4.so`, and `build/lib/libcrucible_inkling2.so` (verified by SHA-256 against `SHA256SUMS` and the release manifest).
+`install.sh` and `./crucible update` install the prebuilt `build/lib/libcrucible_glm5next.so` plugin alongside `build/crucible`, `build/lib/libcrucible_flashnext.so`, `build/lib/libcrucible_qwen4.so`, `build/lib/libcrucible_inkling2.so`, and `build/lib/libcrucible_deepseekv41.so` (verified by SHA-256 against `SHA256SUMS` and the release manifest).
 
 ## Download the weights and start the server
 

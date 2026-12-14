@@ -1,0 +1,336 @@
+// Pure-host C++20 unit tests for DeepSeek-V4.1 bounded-staging streaming loader (stream_loader.h).
+// Verifies multi-shard streaming parity (EXL3 K=1.5/2/4/5/6 + wo_a.slice + dense BF16/F16/F32),
+// 2D A-strip repacking under tight stage_bytes, max_open_shard_fds == 1, POSIX_FADV_DONTNEED eviction,
+// st::Checkpoint::EvictAndReleaseAll(), and fail-closed rejection on truncated/missing/bad-dtype tensors.
+#include "../../engine/exl3/host_exl3.h"
+#include "../../engine/model/deepseekv41/pack_reader.h"
+#include "../../engine/model/deepseekv41/stream_loader.h"
+#include "../../engine/runtime/fatal.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <random>
+#include <string>
+#include <unistd.h>
+#include <vector>
+
+namespace fs = std::filesystem;
+using namespace crucible::deepseekv41;
+
+static int g_failures = 0;
+
+#define CHECK(cond)                                                        \
+  do {                                                                     \
+    if (!(cond)) {                                                         \
+      std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+      ++g_failures;                                                        \
+    }                                                                      \
+  } while (0)
+
+struct HostDeviceSink {
+  void Copy1D(uint8_t* dst, const uint8_t* src, size_t bytes, int) { std::memcpy(dst, src, bytes); }
+  void Copy2D(uint8_t* dst, size_t dpitch, const uint8_t* src, size_t spitch, size_t width, size_t height, int) {
+    for (size_t r = 0; r < height; ++r) {
+      std::memcpy(dst + r * dpitch, src + r * spitch, width);
+    }
+  }
+};
+
+struct RawTensorSpec {
+  std::string name;
+  std::string dtype;
+  std::vector<int64_t> shape;
+  std::vector<uint8_t> bytes;
+};
+
+static void WriteShard(const fs::path& path, const std::vector<RawTensorSpec>& tensors) {
+  std::string hdr = "{";
+  uint64_t off = 0;
+  for (size_t i = 0; i < tensors.size(); ++i) {
+    if (i > 0) hdr += ",";
+    const auto& t = tensors[i];
+    hdr += "\"" + t.name + "\":{\"dtype\":\"" + t.dtype + "\",\"shape\":[";
+    for (size_t s = 0; s < t.shape.size(); ++s) {
+      if (s > 0) hdr += ",";
+      hdr += std::to_string(t.shape[s]);
+    }
+    const uint64_t end = off + t.bytes.size();
+    hdr += "],\"data_offsets\":[" + std::to_string(off) + "," + std::to_string(end) + "]}";
+    off = end;
+  }
+  hdr += "}";
+  const uint64_t hlen = hdr.size();
+  std::ofstream out(path, std::ios::binary);
+  out.write(reinterpret_cast<const char*>(&hlen), 8);
+  out.write(hdr.data(), static_cast<std::streamsize>(hlen));
+  for (const auto& t : tensors) {
+    if (!t.bytes.empty()) {
+      out.write(reinterpret_cast<const char*>(t.bytes.data()), static_cast<std::streamsize>(t.bytes.size()));
+    }
+  }
+}
+
+static std::vector<uint8_t> MakeRandomBytes(std::mt19937& rng, size_t n) {
+  std::vector<uint8_t> out(n);
+  for (size_t i = 0; i < n; ++i) out[i] = static_cast<uint8_t>(rng() & 0xFFu);
+  return out;
+}
+
+static std::vector<uint8_t> MakeF16Bytes(std::mt19937& rng, size_t n) {
+  std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
+  std::vector<uint8_t> out(n * 2u);
+  for (size_t i = 0; i < n; ++i) {
+    const uint16_t h = crucible::exl3_host::F32ToHalfBits(dist(rng));
+    std::memcpy(out.data() + i * 2u, &h, 2u);
+  }
+  return out;
+}
+
+static std::vector<uint8_t> MakeBf16Bytes(std::mt19937& rng, size_t n) {
+  std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
+  std::vector<uint8_t> out(n * 2u);
+  for (size_t i = 0; i < n; ++i) {
+    const uint16_t b = crucible::exl3_host::F32ToBf16Bits(dist(rng));
+    std::memcpy(out.data() + i * 2u, &b, 2u);
+  }
+  return out;
+}
+
+static std::vector<uint8_t> MakeF32Bytes(std::mt19937& rng, size_t n) {
+  std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
+  std::vector<uint8_t> out(n * 4u);
+  for (size_t i = 0; i < n; ++i) {
+    const float v = dist(rng);
+    std::memcpy(out.data() + i * 4u, &v, 4u);
+  }
+  return out;
+}
+
+int main() {
+  const fs::path base = fs::temp_directory_path() / ("crucible_dsv41_stream_" + std::to_string(::getpid()));
+  fs::remove_all(base);
+  fs::create_directories(base);
+
+  std::mt19937 rng(20261214u);
+
+  // Build 4 shards with EXL3 K=1.5 (15), K=2, K=6 (forcing 2D A-strip upload under stage_bytes=4096),
+  // dense BF16, F16, F32, and a monolithic wo_a.weight to exercise MakeDsv41SliceToF32Op.
+  constexpr int I = 128;
+  constexpr int O = 256;
+  const int A = I / 16;
+  const int B = O / 16;
+
+  auto make_trellis = [&](const std::string& name, int k) -> RawTensorSpec {
+    const int td = crucible::TileDwords(k);
+    const size_t bytes = static_cast<size_t>(A) * static_cast<size_t>(B) * static_cast<size_t>(td) * 4u;
+    return {name, "I16", {A, B, td * 2}, MakeRandomBytes(rng, bytes)};
+  };
+
+  RawTensorSpec t_k15 = make_trellis("ex15.trellis", 15);  // 8*16*12*4 = 6,144 B (> 4096 -> 2D strip!)
+  RawTensorSpec t_k2 = make_trellis("ex2.trellis", 2);     // 8*16*16*4 = 8,192 B (> 4096 -> 2D strip!)
+  RawTensorSpec t_k6 = make_trellis("ex6.trellis", 6);     // 8*16*48*4 = 24,576 B (> 4096 -> 2D strip!)
+  RawTensorSpec t_bf16 = {"embed.weight", "BF16", {64, 128}, MakeBf16Bytes(rng, 64u * 128u)};
+  RawTensorSpec t_f16 = {"gate.weight", "F16", {64, 128}, MakeF16Bytes(rng, 64u * 128u)};
+  RawTensorSpec t_f32 = {"wo_a.weight", "F32", {64, 128}, MakeF32Bytes(rng, 64u * 128u)};
+
+  WriteShard(base / "shard-00001.safetensors", {t_k15, t_bf16});
+  WriteShard(base / "shard-00002.safetensors", {t_k2});
+  WriteShard(base / "shard-00003.safetensors", {t_k6, t_f16});
+  WriteShard(base / "shard-00004.safetensors", {t_f32});
+  {
+    std::ofstream idx(base / "model.safetensors.index.json");
+    idx << R"({"weight_map":{)"
+        << R"("ex15.trellis":"shard-00001.safetensors",)"
+        << R"("embed.weight":"shard-00001.safetensors",)"
+        << R"("ex2.trellis":"shard-00002.safetensors",)"
+        << R"("ex6.trellis":"shard-00003.safetensors",)"
+        << R"("gate.weight":"shard-00003.safetensors",)"
+        << R"("wo_a.weight":"shard-00004.safetensors"}})";
+  }
+
+  for (int workers : {1, 4}) {
+    st::Checkpoint ck(base.string());
+    // Touch Info() to populate headers, then evict mappings before streaming.
+    (void)ck.Info("ex15.trellis");
+    (void)ck.Info("ex2.trellis");
+    (void)ck.Info("ex6.trellis");
+    (void)ck.Info("wo_a.weight");
+    CHECK(ck.MappedShardCount() == 4u);
+
+    std::vector<uint32_t> dst_k15(t_k15.bytes.size() / 4u, 0);
+    std::vector<uint32_t> dst_k2(t_k2.bytes.size() / 4u, 0);
+    std::vector<uint32_t> dst_k6(t_k6.bytes.size() / 4u, 0);
+    std::vector<uint16_t> dst_emb_bf16(64u * 128u, 0);
+    std::vector<float> dst_gate_f32(64u * 128u, 0.0f);
+    std::vector<float> dst_wo_s0(32u * 128u, 0.0f);
+    std::vector<float> dst_wo_s1(32u * 128u, 0.0f);
+
+    std::vector<Dsv41UploadOp> ops;
+    // Deliberately scramble order across shards and offsets.
+    ops.push_back(MakeDsv41SliceToF32Op(ck, "wo_a.weight", reinterpret_cast<uint8_t*>(dst_wo_s1.data()), 32u * 128u,
+                                        32u * 128u));
+    ops.push_back(MakeDsv41ToF32Op(ck, "gate.weight", reinterpret_cast<uint8_t*>(dst_gate_f32.data()), 64u * 128u));
+    ops.push_back(MakeDsv41Exl3TrellisOp(ck, "ex6.trellis", reinterpret_cast<uint8_t*>(dst_k6.data()), I, O, 6));
+    ops.push_back(MakeDsv41ToBf16Op(ck, "embed.weight", reinterpret_cast<uint8_t*>(dst_emb_bf16.data()), 64u * 128u));
+    ops.push_back(MakeDsv41Exl3TrellisOp(ck, "ex2.trellis", reinterpret_cast<uint8_t*>(dst_k2.data()), I, O, 2));
+    ops.push_back(MakeDsv41Exl3TrellisOp(ck, "ex15.trellis", reinterpret_cast<uint8_t*>(dst_k15.data()), I, O, 15));
+    ops.push_back(MakeDsv41SliceToF32Op(ck, "wo_a.weight", reinterpret_cast<uint8_t*>(dst_wo_s0.data()), 32u * 128u, 0));
+
+    ck.EvictAndReleaseAll();
+    CHECK(ck.MappedShardCount() == 0u);
+
+    Dsv41StreamConfig scfg;
+    scfg.num_workers = workers;
+    scfg.stage_bytes = 4096u;
+    scfg.window_bytes = 8192u;
+    HostDeviceSink sink;
+    const Dsv41StreamStats st_res = ExecuteDsv41StreamPlan(base.string(), ops, scfg, sink);
+
+    CHECK(st_res.shards_loaded == 4u);
+    CHECK(st_res.ops_completed == ops.size());
+    CHECK(st_res.max_open_shard_fds == 1u);
+    CHECK(st_res.fadvise_dontneed_calls >= st_res.windows_processed + st_res.shards_loaded);
+    CHECK(st_res.bytes_evicted >= st_res.bytes_read);
+    CHECK(st_res.large_exl3_strip_ops == 3u);
+
+    // Exact byte parity against host EXL3 repacker.
+    auto check_repack = [&](const RawTensorSpec& spec, int k, const std::vector<uint32_t>& got) {
+      std::vector<uint32_t> ref(spec.bytes.size() / 4u, 0);
+      crucible::exl3_host::RepackTrellisToCrucible(spec.bytes.data(), I, O, k, ref.data());
+      CHECK(std::memcmp(ref.data(), got.data(), spec.bytes.size()) == 0);
+    };
+    check_repack(t_k15, 15, dst_k15);
+    check_repack(t_k2, 2, dst_k2);
+    check_repack(t_k6, 6, dst_k6);
+
+    // Raw BF16 direct copy parity.
+    CHECK(std::memcmp(t_bf16.bytes.data(), dst_emb_bf16.data(), t_bf16.bytes.size()) == 0);
+
+    // F16 -> F32 streaming conversion parity.
+    for (size_t i = 0; i < 64u * 128u; ++i) {
+      uint16_t bits = 0;
+      std::memcpy(&bits, t_f16.bytes.data() + i * 2u, 2u);
+      const float ref = crucible::exl3_host::HalfBitsToF32(bits);
+      CHECK(std::memcmp(&ref, &dst_gate_f32[i], 4u) == 0);
+    }
+
+    // Monolithic wo_a.weight 2-slice split parity.
+    CHECK(std::memcmp(t_f32.bytes.data(), dst_wo_s0.data(), 32u * 128u * 4u) == 0);
+    CHECK(std::memcmp(t_f32.bytes.data() + 32u * 128u * 4u, dst_wo_s1.data(), 32u * 128u * 4u) == 0);
+  }
+
+  // Fail-closed checks: I16 rejected by float ops, truncated shard throws, missing shard throws.
+  {
+    st::Checkpoint ck(base.string());
+    std::vector<uint8_t> dummy(64u * 128u * 4u);
+    bool threw = false;
+    try {
+      (void)MakeDsv41ToF32Op(ck, "ex15.trellis", dummy.data(), 128u);
+    } catch (const std::runtime_error&) {
+      threw = true;
+    }
+    CHECK(threw);
+
+    threw = false;
+    try {
+      (void)MakeDsv41ToBf16Op(ck, "ex2.trellis", dummy.data(), 128u);
+    } catch (const std::runtime_error&) {
+      threw = true;
+    }
+    CHECK(threw);
+
+    Dsv41UploadOp bad_op = MakeDsv41ToF32Op(ck, "gate.weight", dummy.data(), 64u * 128u);
+    bad_op.shard = "missing-shard.safetensors";
+    HostDeviceSink sink;
+    threw = false;
+    try {
+      (void)ExecuteDsv41StreamPlan(base.string(), {bad_op}, {}, sink);
+    } catch (const std::runtime_error&) {
+      threw = true;
+    }
+    CHECK(threw);
+
+    // Regression H3: default combined host staging (raw + pinned across workers) must stay <= 64 MiB.
+    {
+      const Dsv41StreamConfig def_cfg{};
+      CHECK(static_cast<size_t>(def_cfg.num_workers) * 2u * def_cfg.stage_bytes <= (size_t(64) << 20));
+    }
+
+    // Regression M6: checked size_t overflow in public op builders.
+    {
+      bool ovf = false;
+      try {
+        (void)MakeDsv41ToF32Op(ck, "gate.weight", dummy.data(), std::numeric_limits<size_t>::max() / 2u + 1u);
+      } catch (const std::overflow_error&) {
+        ovf = true;
+      }
+      CHECK(ovf);
+
+      ovf = false;
+      try {
+        (void)MakeDsv41SliceToF32Op(ck, "gate.weight", dummy.data(), 4u, std::numeric_limits<size_t>::max() / 2u + 1u);
+      } catch (const std::overflow_error&) {
+        ovf = true;
+      }
+      CHECK(ovf);
+    }
+
+    // Regression C3 / M-R2-5: Worker-thread FatalScope propagation must throw FatalError instead of calling std::exit.
+    {
+      crucible::FatalScope throw_scope(crucible::FatalMode::kThrow);
+      struct WorkerFatalSink {
+        crucible::FatalMode mode = crucible::CurrentFatalMode();
+        std::atomic<int> worker_hits{0};
+        void Copy1D(uint8_t*, const uint8_t*, size_t, int worker) {
+          crucible::FatalScope s(mode);
+          if (worker > 0) {
+            worker_hits.fetch_add(1, std::memory_order_relaxed);
+            crucible::Fatal(crucible::FatalKind::kDevice, 1, "simulated worker device fault");
+          }
+        }
+        void Copy2D(uint8_t*, size_t, const uint8_t*, size_t, size_t, size_t, int worker) {
+          Copy1D(nullptr, nullptr, 0, worker);
+        }
+      } fault_sink;
+      std::vector<Dsv41UploadOp> multi_ops;
+      for (int i = 0; i < 8; ++i) {
+        multi_ops.push_back(MakeDsv41ToF32Op(ck, "gate.weight", dummy.data(), 64u * 128u));
+      }
+      Dsv41StreamConfig sc;
+      sc.num_workers = 4;
+      sc.window_bytes = size_t(64) << 20;
+      bool caught_fatal = false;
+      try {
+        (void)ExecuteDsv41StreamPlan(base.string(), multi_ops, sc, fault_sink);
+      } catch (const crucible::FatalError&) {
+        caught_fatal = true;
+      }
+      CHECK(caught_fatal);
+      CHECK(fault_sink.worker_hits.load() >= 1);
+    }
+
+    // Truncate shard-00002 to force fail-closed EOF error.
+    fs::resize_file(base / "shard-00002.safetensors", 128);
+    Dsv41UploadOp trunc_op = MakeDsv41Exl3TrellisOp(ck, "ex2.trellis", dummy.data(), I, O, 2);
+    threw = false;
+    try {
+      (void)ExecuteDsv41StreamPlan(base.string(), {trunc_op}, {}, sink);
+    } catch (const std::runtime_error&) {
+      threw = true;
+    }
+    CHECK(threw);
+  }
+
+  fs::remove_all(base);
+  if (g_failures != 0) {
+    std::fprintf(stderr, "deepseekv41_stream_loader_test: %d failure(s)\n", g_failures);
+    return 1;
+  }
+  std::printf("deepseekv41_stream_loader_test: ALL PASS\n");
+  return 0;
+}

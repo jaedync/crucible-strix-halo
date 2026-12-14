@@ -70,6 +70,9 @@ pub trait HeadTokenizer {
 pub struct HeadEntry {
     pub fields: Dict,
     pub prefixes: Vec<(usize, [u8; 16])>,
+    /// True when the family renders tools after system content (e.g. DeepSeek-V4.1 `## Tools`),
+    /// so the tools block terminates at `system_end` rather than before system content.
+    pub tools_at_system_end: bool,
 }
 
 /// The marks state of one tokenizer (tokenizer._prefix_marks_cache) with the hash key.
@@ -187,7 +190,11 @@ impl PrefixMarks {
             fields.insert("prefix_system_end_tokens".into(), Value::Int(system_end));
         }
         if !tools.is_empty() {
-            if let Some(end) = self.exact_tokens(&entry, ids)? {
+            if entry.tools_at_system_end {
+                if system_end > 0 {
+                    fields.insert("prefix_tools_end_tokens".into(), Value::Int(system_end));
+                }
+            } else if let Some(end) = self.exact_tokens(&entry, ids)? {
                 fields.insert("prefix_tools_end_tokens".into(), Value::Int(end as i64));
             }
         }
@@ -214,8 +221,29 @@ impl PrefixMarks {
             "prefix_reasoning_hash" => self.keyed_hash("reasoning", reasoning),
             "prefix_tool_count" => tools.len() as i64,
         };
+        let mut tools_at_system_end = false;
         if !tools.is_empty() {
-            let block = head.strip_prefix(reasoning).unwrap_or(head);
+            let block = if let Some(after) = head.strip_prefix(reasoning).filter(|b| !b.is_empty()) {
+                after
+            } else if head == reasoning {
+                // Families like DeepSeek-V4.1 render tools after system content, between the system and user sentinels.
+                let sys_sent = system_sentinel();
+                let usr_sent = user_sentinel();
+                fn between<'a>(rendered: &'a str, sys_sent: &str, usr_sent: &str) -> Option<&'a str> {
+                    let s_end = rendered.rfind(sys_sent)? + sys_sent.len();
+                    let u_pos = rendered[s_end..].rfind(usr_sent)? + s_end;
+                    Some(&rendered[s_end..u_pos])
+                }
+                match (between(&text, &sys_sent, &usr_sent), between(&reasoning_text, &sys_sent, &usr_sent)) {
+                    (Some(with_tools), Some(without_tools)) if with_tools != without_tools => {
+                        tools_at_system_end = true;
+                        with_tools.strip_suffix(without_tools).unwrap_or(with_tools)
+                    }
+                    _ => "",
+                }
+            } else {
+                head
+            };
             fields.insert("prefix_tools_hash".into(), Value::str(self.keyed_hash("tools", block)));
             let hashes =
                 tools.iter().take(TOOL_HASH_CAP).map(|t| Value::str(self.keyed_hash("tool", &tool_text(t)))).collect();
@@ -223,16 +251,18 @@ impl PrefixMarks {
         }
         // The count stops before the template's separator when the tokens split there; else the full head is the
         // second try. A hit compares a digest of every prompt token before the count, not a length.
-        let stripped = crucible_chat::pystr::rstrip(head);
-        let candidates: Vec<&str> = if stripped == head { vec![head] } else { vec![stripped, head] };
         let mut prefixes = vec![];
-        for candidate in candidates {
-            let prefix = tokenizer.encode_prompt(candidate, &restore)?;
-            if !prefix.is_empty() {
-                prefixes.push((prefix.len(), self.digest(&prefix)?));
+        if !tools_at_system_end {
+            let stripped = crucible_chat::pystr::rstrip(head);
+            let candidates: Vec<&str> = if stripped == head { vec![head] } else { vec![stripped, head] };
+            for candidate in candidates {
+                let prefix = tokenizer.encode_prompt(candidate, &restore)?;
+                if !prefix.is_empty() {
+                    prefixes.push((prefix.len(), self.digest(&prefix)?));
+                }
             }
         }
-        Ok(Some(HeadEntry { fields, prefixes }))
+        Ok(Some(HeadEntry { fields, prefixes, tools_at_system_end }))
     }
 
     /// _exact_tokens: the token count of the first head encode that is an exact prefix of the prompt IDs.
@@ -729,6 +759,7 @@ mod tests {
         let entry = HeadEntry {
             fields: Dict::new(),
             prefixes: vec![(3, p.digest(&[5, 6, 70]).expect("digest")), (5, p.digest(&ids[..5]).expect("digest"))],
+            tools_at_system_end: false,
         };
         assert_eq!(p.exact_tokens(&entry, &ids).expect("ids"), Some(5));
         assert_eq!(p.exact_tokens(&entry, &[5, 6, 7, 8, 90, 10]).expect("ids"), None);

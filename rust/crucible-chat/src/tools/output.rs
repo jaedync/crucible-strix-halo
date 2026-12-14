@@ -27,6 +27,8 @@ pub enum Flavor {
     Hy4,
     /// GLM-5.3-Flash: `<tool_call>{name}<arg_key>{k}</arg_key><arg_value>{v}</arg_value></tool_call>`.
     Glm5Next,
+    /// DeepSeek-V4.1: spaced DSML `<｜DSML｜ calls><｜DSML｜ invoke ...><｜DSML｜ parameter ...>`.
+    DeepseekV41,
 }
 
 /// The fields of api.Request that the tool output reads.
@@ -335,6 +337,7 @@ impl ToolOutput {
             Flavor::Checkpoint => held_suffix(text, &[START, INVOKE_START]),
             Flavor::Qwen4 | Flavor::Glm5Next => held_suffix(text, &[START]),
             Flavor::Hy4 => super::hy4::held(text),
+            Flavor::DeepseekV41 => crate::deepseekv41::hold_block_open(text),
         }
     }
 
@@ -343,6 +346,7 @@ impl ToolOutput {
             Flavor::Checkpoint => first_start(text, start),
             Flavor::Qwen4 | Flavor::Glm5Next => text[start..].find(START).map(|i| start + i),
             Flavor::Hy4 => text[start..].find(super::hy4::CALLS).map(|i| start + i),
+            Flavor::DeepseekV41 => crate::deepseekv41::dsml::block_tag(text, start, text.len(), false).map(|s| s.start),
         }
     }
 
@@ -350,6 +354,9 @@ impl ToolOutput {
     pub fn open_call(&self) -> ToolResult<bool> {
         if self.flavor == Flavor::Hy4 {
             return self.hy4_open_call();
+        }
+        if self.flavor == Flavor::DeepseekV41 {
+            return Ok(self.calls_text.as_deref().is_some_and(crate::deepseekv41::dsml::block_is_open));
         }
         let Some(text) = &self.calls_text else { return Ok(false) };
         let (mut pos, mut free) = (0, self.flavor == Flavor::Checkpoint);
@@ -414,7 +421,10 @@ impl ToolOutput {
 
     /// tool_output.ToolOutput.prose_start: text starts with a "<tool_call>" that cannot open a call.
     pub fn prose_start(&self, text: &str) -> bool {
-        if self.flavor == Flavor::Glm5Next || self.request.constraint || !text.starts_with(START) {
+        if matches!(self.flavor, Flavor::Glm5Next | Flavor::DeepseekV41)
+            || self.request.constraint
+            || !text.starts_with(START)
+        {
             return false;
         }
         let pos = space_end(text, START.len());
@@ -434,7 +444,9 @@ impl ToolOutput {
                     // The stream read only the start tag and white space (feed releases before advance): no delta.
                     self.stream = Some(self.new_stream());
                 }
-            } else if matches!(self.flavor, Flavor::Qwen4 | Flavor::Glm5Next) || !text.starts_with(INVOKE_START) {
+            } else if matches!(self.flavor, Flavor::Qwen4 | Flavor::Glm5Next | Flavor::DeepseekV41)
+                || !text.starts_with(INVOKE_START)
+            {
                 break;
             } else {
                 let chars = text.chars().count();
@@ -470,6 +482,9 @@ impl ToolOutput {
         if self.flavor == Flavor::Hy4 {
             return self.hy4_feed(text);
         }
+        if self.flavor == Flavor::DeepseekV41 {
+            return self.deepseekv41_feed(text);
+        }
         let mut delta = String::new();
         if let Some(calls) = &mut self.calls_text {
             calls.push_str(text);
@@ -497,6 +512,40 @@ impl ToolOutput {
         }
         self.content.push_str(&delta);
         Ok(delta)
+    }
+
+    fn deepseekv41_feed(&mut self, text: &str) -> ToolResult<String> {
+        if let Some(calls) = &mut self.calls_text {
+            calls.push_str(text);
+            self.advance()?;
+            return Ok(String::new());
+        }
+        let combined = format!("{}{}", self.pending, text);
+        let delta = match crate::deepseekv41::dsml::block_tag(&combined, 0, combined.len(), false) {
+            None => {
+                let keep = crate::deepseekv41::hold_block_open(&combined);
+                self.pending = combined[combined.len() - keep..].to_string();
+                combined[..combined.len() - keep].to_string()
+            }
+            Some(span) => {
+                let cut = if combined[..span.start].ends_with("\n\n") { span.start - 2 } else { span.start };
+                self.calls_text = Some(combined[cut..].to_string());
+                self.pending.clear();
+                self.advance()?;
+                combined[..cut].to_string()
+            }
+        };
+        self.content.push_str(&delta);
+        Ok(delta)
+    }
+
+    fn deepseekv41_parse_calls(&mut self) -> ToolResult<Vec<Value>> {
+        let Some(text) = self.calls_text.clone() else {
+            let pending = std::mem::take(&mut self.pending);
+            self.content.push_str(&pending);
+            return Ok(Vec::new());
+        };
+        crate::deepseekv41::parse_dsml_block(&text, &self.definitions, &mut WorkBudget::new(), Some(&mut self.unchecked))
     }
 
     /// The message, its tool-call deltas and the finish reason. Output that does not parse as valid calls under the
@@ -644,6 +693,9 @@ impl ToolOutput {
         if self.flavor == Flavor::Hy4 {
             return self.hy4_parse_calls();
         }
+        if self.flavor == Flavor::DeepseekV41 {
+            return self.deepseekv41_parse_calls();
+        }
         let released = self.release(true)?;
         self.content.push_str(&released);
         let Some(text) = self.calls_text.clone() else {
@@ -678,7 +730,7 @@ impl ToolOutput {
                 };
                 let block = &remaining[START.len()..end];
                 calls.push(match self.flavor {
-                    Flavor::Checkpoint | Flavor::Hy4 => parse_function(
+                    Flavor::Checkpoint | Flavor::Hy4 | Flavor::DeepseekV41 => parse_function(
                         block,
                         &self.definitions,
                         &mut b,

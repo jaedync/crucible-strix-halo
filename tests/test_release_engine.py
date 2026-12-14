@@ -26,7 +26,7 @@ READELF = shutil.which("readelf")
 TAG = "v9.9.9"
 COMMIT = "a" * 40
 ASSET = f"crucible-{TAG}-linux-x86_64-gfx1151.tar.gz"
-FAMILIES = ("flashnext", "qwen4", "glm5next", "inkling2")
+FAMILIES = ("deepseekv41", "flashnext", "glm5next", "inkling2", "qwen4")
 
 
 def sha256_file(p):
@@ -194,6 +194,9 @@ class LibraryListTest(Fixture):
         plugin = self.t / "qwen4.so"
         self.cc(plugin, "int q(void){return 0;}", "-shared", "-fPIC", "-lz")
         args[args.index("--qwen4-plugin") + 1] = str(plugin)
+        dsv41_plugin = self.t / "deepseekv41.so"
+        self.cc(dsv41_plugin, "int dsv41(void){return 41;}", "-shared", "-fPIC")
+        args[args.index("--deepseekv41-plugin") + 1] = str(dsv41_plugin)
         r = self.tool(*args)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual({p.name for p in out.iterdir()}, {"SHA256SUMS", ASSET})
@@ -209,7 +212,9 @@ class LibraryListTest(Fixture):
             manifest = json.load(tar.extractfile("manifest.json"))
             self.assertEqual(set(manifest["members"]), names)
             for name in names:
-                expected = plugin if name == "libcrucible_qwen4.so" else binary
+                expected = plugin if name == "libcrucible_qwen4.so" else (
+                    dsv41_plugin if name == "libcrucible_deepseekv41.so" else binary
+                )
                 self.assertEqual(tar.extractfile(name).read(), expected.read_bytes())
                 self.assertEqual(manifest["members"][name], {"sha256": sha256_file(expected), "size": expected.stat().st_size})
         self.assertEqual((manifest["tag"], manifest["commit"], manifest["schema_version"]), (TAG, COMMIT, 2))
@@ -219,6 +224,15 @@ class LibraryListTest(Fixture):
         self.assertIn("glibcxx_floor", manifest)
         self.assertEqual(manifest["needs_extra"], ["libz.so.1"])
         self.assertEqual(manifest["rocm_needs"], ["libzstd.so.1"])
+
+    def test_release_requires_deepseekv41_plugin_argument(self):
+        binary, rocm = self.world()
+        args = self.release_args(binary, self.t / "dist", "--rocm-path", str(rocm))
+        idx = args.index("--deepseekv41-plugin")
+        del args[idx:idx + 2]
+        r = self.tool(*args)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("--deepseekv41-plugin", r.stderr)
 
     def test_release_is_reproducible(self):
         binary, rocm = self.world()
@@ -274,12 +288,15 @@ class LibraryListTest(Fixture):
         tty.write_text("")
         proc, sys_dir, shims = self.strix_machine()
         r = sh(["bash", str(ROOT / "install.sh"), "--yes"], stdin=subprocess.DEVNULL, start_new_session=True, env={
-            "HOME": str(home), "PATH": f"{shims}:{os.environ['PATH']}", "CRUCIBLE_RELEASE_BASE": f"file://{out2}",
+            "HOME": str(home), "TMPDIR": str(self.t), "PATH": f"{shims}:{os.environ['PATH']}",
+            "CRUCIBLE_RELEASE_BASE": f"file://{out2}",
             "CRUCIBLE_REPO_URL": f"file://{src}", "CRUCIBLE_TAG": TAG, "CRUCIBLE_DIR": str(home / "c"),
             "CRUCIBLE_TTY": str(tty), "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_SYSTEM": "/dev/null",
             "CRUCIBLE_PROC": str(proc), "CRUCIBLE_SYS": str(sys_dir)})
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(sha256_file(home / "c/build/crucible"), sha256_file(binary))
+        for family in FAMILIES:
+            self.assertEqual(sha256_file(home / f"c/build/lib/libcrucible_{family}.so"), sha256_file(binary))
         self.assertIn("Libraries: all", r.stdout)
 
 
@@ -609,6 +626,68 @@ class EngineReleaseRecordTest(unittest.TestCase):
         self.engine.unlink()
         self.engine.symlink_to(real)
         self.assertIsNone(release.engine_release(self.repo))
+
+    def _write_four_plugin_format2(self, bundle_text=None):
+        self.engine.unlink()
+        (self.repo / "build/lib").mkdir(parents=True, exist_ok=True)
+        cli_dir = self.repo / "tools/crucible_cli"
+        cli_dir.mkdir(parents=True, exist_ok=True)
+        four_families = ("flashnext", "glm5next", "inkling2", "qwen4")
+        if bundle_text is None:
+            bundle_text = (
+                'ARCH = "gfx1151"\n'
+                'ROCM_SERIES = "10.2"\n'
+                f"FAMILIES = {four_families!r}\n"
+            )
+        (cli_dir / "bundle.py").write_text(bundle_text)
+        members = {}
+        srv = self.repo / "build/crucible"
+        srv.write_bytes(b"server-v4425")
+        members["crucible"] = {"size": srv.stat().st_size, "sha256": hashlib.sha256(srv.read_bytes()).hexdigest()}
+        for family in four_families:
+            name = f"libcrucible_{family}.so"
+            p = self.repo / "build/lib" / name
+            data = f"plugin-{family}".encode()
+            p.write_bytes(data)
+            members[name] = {"size": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+        rec = {
+            "schema_version": 2,
+            "format": 2,
+            "tag": "v0.44.25",
+            "commit": "c" * 40,
+            "arch": "gfx1151",
+            "rocm_series": "10.2",
+            "asset": "crucible-v0.44.25-linux-x86_64-gfx1151.tar.gz",
+            "glibc_floor": "",
+            "glibcxx_floor": "",
+            "needs_extra": [],
+            "rocm_needs": ["libamdhip64.so.7"],
+            "build_info": {},
+            "members": members,
+        }
+        self.write(rec)
+
+    def test_prior_four_plugin_format2_requires_opt_in_and_checks_hashes(self):
+        self._write_four_plugin_format2()
+        self.assertIsNone(release.engine_release(self.repo))
+        info = release.engine_release(self.repo, allow_prior_bundle=True)
+        self.assertIsNotNone(info)
+        self.assertEqual(info["tag"], "v0.44.25")
+        (self.repo / "build/crucible").write_bytes(b"locally-rebuilt")
+        self.assertIsNone(release.engine_release(self.repo, allow_prior_bundle=True))
+
+    def test_prior_format2_refuses_symlink_and_unsafe_family_names(self):
+        self._write_four_plugin_format2()
+        bundle_path = self.repo / "tools/crucible_cli/bundle.py"
+        real_bundle = self.repo / "real_bundle.py"
+        bundle_path.rename(real_bundle)
+        bundle_path.symlink_to(real_bundle)
+        self.assertIsNone(release.engine_release(self.repo, allow_prior_bundle=True))
+        bundle_path.unlink()
+        bundle_path.write_text('ARCH = "gfx1151"\nROCM_SERIES = "10.2"\nFAMILIES = ("../evil",)\n')
+        self.assertIsNone(release.engine_release(self.repo, allow_prior_bundle=True))
+        bundle_path.write_text('ARCH = "gfx1151"\nROCM_SERIES = "10.2"\nFAMILIES = ([],)\n')
+        self.assertIsNone(release.engine_release(self.repo, allow_prior_bundle=True))
 
 
 if __name__ == "__main__":

@@ -86,19 +86,21 @@ pub(super) enum ModelFamily {
     Qwen4Dense,
     Glm,
     Inkling,
+    DeepseekV41,
     Hy4,
     Unknown,
 }
 
 impl ModelFamily {
     pub(super) fn thinking(self) -> bool {
-        matches!(self, Self::Qwen4Moe | Self::Qwen4Dense | Self::Glm | Self::Inkling)
+        matches!(self, Self::Qwen4Moe | Self::Qwen4Dense | Self::Glm | Self::Inkling | Self::DeepseekV41)
     }
 
     fn profile(self) -> &'static [(&'static str, Num)] {
         match self {
             Self::FlashNext | Self::Qwen4Moe | Self::Qwen4Dense => &formats::VENDOR_THINKING,
             Self::Glm => &[("temperature", Num::Float(1.0)), ("top_p", Num::Float(0.95))],
+            Self::DeepseekV41 => &[("temperature", Num::Float(1.0)), ("top_p", Num::Float(1.0))],
             Self::Inkling => &[("temperature", Num::Float(1.0))],
             Self::Hy4 => &[("temperature", Num::Float(0.9)), ("top_p", Num::Float(1.0))],
             Self::Unknown => &[],

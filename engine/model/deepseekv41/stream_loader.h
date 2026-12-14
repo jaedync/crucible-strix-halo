@@ -1,0 +1,794 @@
+// Bounded-staging, single-shard-at-a-time streaming checkpoint validator and uploader for deepseek_v41.
+// Pure host C++20 with zero HIP dependency so CPU unit tests verify exact byte parity, shard/offset ordering,
+// open-fd cap (<= 1), POSIX_FADV_DONTNEED eviction, wo_a.slice.{0..7}, EXL3 K=1.5..8, and fail-closed I/O.
+#pragma once
+
+#include <fcntl.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cerrno>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <exception>
+#include <map>
+#include <mutex>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <type_traits>
+#include <vector>
+
+#include "../../exl3/host_exl3.h"
+#include "../../exl3/safetensors.h"
+#include "config.h"
+
+namespace crucible::deepseekv41 {
+
+enum class Dsv41UploadOpKind : uint8_t {
+  kRawDirect = 0,
+  kExl3Trellis = 1,
+  kToF32 = 2,
+  kToF16 = 3,
+  kToBf16 = 4,
+};
+
+enum class Dsv41SrcDtype : uint8_t {
+  kF32 = 0,
+  kBf16 = 1,
+  kF16 = 2,
+  kI16 = 3,
+};
+
+inline Dsv41SrcDtype ParseDsv41SrcDtype(const std::string& dt, const std::string& name) {
+  if (dt == "F32") return Dsv41SrcDtype::kF32;
+  if (dt == "BF16") return Dsv41SrcDtype::kBf16;
+  if (dt == "F16") return Dsv41SrcDtype::kF16;
+  if (dt == "I16") return Dsv41SrcDtype::kI16;
+  throw std::runtime_error("deepseek_v41 stream_loader: unsupported dtype " + dt + " on " + name);
+}
+
+inline size_t Dsv41SrcElemBytes(Dsv41SrcDtype dt) noexcept { return dt == Dsv41SrcDtype::kF32 ? 4u : 2u; }
+
+struct Dsv41UploadOp {
+  std::string shard;
+  uint64_t file_offset = 0;
+  size_t file_bytes = 0;
+  uint8_t* dst = nullptr;
+  size_t dst_bytes = 0;
+  size_t elems = 0;
+  Dsv41UploadOpKind kind = Dsv41UploadOpKind::kRawDirect;
+  Dsv41SrcDtype src_dtype = Dsv41SrcDtype::kF16;
+  int p0 = 0;  // in_dim (EXL3)
+  int p1 = 0;  // out_dim (EXL3)
+  int p2 = 0;  // k (EXL3)
+};
+
+// Defaults enforce <= 64 MiB combined host staging across 4 workers (8 MiB raw + 8 MiB pinned per worker)
+// and a 64 MiB POSIX_FADV_DONTNEED eviction window.
+struct Dsv41StreamConfig {
+  int num_workers = 4;
+  size_t stage_bytes = size_t(8) << 20;
+  size_t window_bytes = size_t(64) << 20;
+};
+
+inline size_t CheckedStreamMul(size_t a, size_t b, const char* what) {
+  if (a != 0u && b > std::numeric_limits<size_t>::max() / a) {
+    throw std::overflow_error(std::string("deepseek_v41 stream_loader overflow: ") + what);
+  }
+  return a * b;
+}
+
+struct Dsv41StreamStats {
+  size_t shards_loaded = 0;
+  size_t ops_completed = 0;
+  size_t windows_processed = 0;
+  size_t max_open_shard_fds = 0;
+  size_t fadvise_dontneed_calls = 0;
+  size_t bytes_read = 0;
+  size_t bytes_evicted = 0;
+  size_t large_exl3_strip_ops = 0;
+};
+
+inline Dsv41UploadOp MakeDsv41RawDirectOp(st::Checkpoint& ck, const std::string& name, uint8_t* dst, size_t bytes) {
+  const st::TensorInfo& ti = ck.Info(name);
+  if (static_cast<size_t>(ti.end - ti.begin) != bytes) {
+    throw std::runtime_error("deepseek_v41 stream_loader: raw byte count mismatch on " + name);
+  }
+  Dsv41UploadOp op;
+  op.shard = ti.file;
+  op.file_offset = ti.begin;
+  op.file_bytes = bytes;
+  op.dst = dst;
+  op.dst_bytes = bytes;
+  op.kind = Dsv41UploadOpKind::kRawDirect;
+  op.src_dtype = ParseDsv41SrcDtype(ti.dtype, name);
+  return op;
+}
+
+inline Dsv41UploadOp MakeDsv41Exl3TrellisOp(st::Checkpoint& ck, const std::string& name, uint8_t* dst, int in_dim,
+                                            int out_dim, int k) {
+  if (!crucible::exl3_host::IsSupportedHostExl3K(k) || in_dim <= 0 || out_dim <= 0 || (in_dim % 128) != 0 ||
+      (out_dim % 128) != 0) {
+    throw std::runtime_error("deepseek_v41 stream_loader: invalid EXL3 shape/width on " + name);
+  }
+  const st::TensorInfo& ti = ck.Info(name);
+  if (ti.dtype != "I16" || ti.shape.size() != 3 || ti.shape[0] != (in_dim / 16) || ti.shape[1] != (out_dim / 16)) {
+    throw std::runtime_error("deepseek_v41 stream_loader: invalid EXL3 trellis metadata on " + name);
+  }
+  const size_t n_tiles = CheckedStreamMul(static_cast<size_t>(in_dim / 16), static_cast<size_t>(out_dim / 16), "exl3_tiles");
+  const size_t bytes =
+      CheckedStreamMul(n_tiles, CheckedStreamMul(static_cast<size_t>(crucible::TileDwords(k)), sizeof(uint32_t), "exl3_tbytes"),
+                       "exl3_bytes");
+  if (static_cast<size_t>(ti.end - ti.begin) != bytes) {
+    throw std::runtime_error("deepseek_v41 stream_loader: trellis byte count mismatch on " + name);
+  }
+  Dsv41UploadOp op;
+  op.shard = ti.file;
+  op.file_offset = ti.begin;
+  op.file_bytes = bytes;
+  op.dst = dst;
+  op.dst_bytes = bytes;
+  op.kind = Dsv41UploadOpKind::kExl3Trellis;
+  op.src_dtype = Dsv41SrcDtype::kI16;
+  op.p0 = in_dim;
+  op.p1 = out_dim;
+  op.p2 = k;
+  return op;
+}
+
+inline Dsv41UploadOp MakeDsv41ToF32Op(st::Checkpoint& ck, const std::string& name, uint8_t* dst, size_t elems,
+                                      size_t elem_offset = 0) {
+  const st::TensorInfo& ti = ck.Info(name);
+  const Dsv41SrcDtype sdt = ParseDsv41SrcDtype(ti.dtype, name);
+  if (sdt == Dsv41SrcDtype::kI16) {
+    throw std::runtime_error("deepseek_v41 stream_loader: integer dtype I16 not allowed for F32 op on " + name);
+  }
+  const size_t eb = Dsv41SrcElemBytes(sdt);
+  const size_t file_bytes = CheckedStreamMul(elems, eb, "to_f32_file_bytes");
+  const size_t byte_off = CheckedStreamMul(elem_offset, eb, "to_f32_byte_off");
+  const size_t dst_bytes = CheckedStreamMul(elems, sizeof(float), "to_f32_dst_bytes");
+  const size_t total_tensor_bytes = static_cast<size_t>(ti.end - ti.begin);
+  if (byte_off > total_tensor_bytes || file_bytes > total_tensor_bytes - byte_off) {
+    throw std::runtime_error("deepseek_v41 stream_loader: F32 source byte mismatch on " + name);
+  }
+  if (elem_offset == 0 && file_bytes != total_tensor_bytes) {
+    throw std::runtime_error("deepseek_v41 stream_loader: F32 full tensor byte mismatch on " + name);
+  }
+  Dsv41UploadOp op;
+  op.shard = ti.file;
+  op.file_offset = ti.begin + byte_off;
+  op.file_bytes = file_bytes;
+  op.dst = dst;
+  op.dst_bytes = dst_bytes;
+  op.elems = elems;
+  op.kind = (sdt == Dsv41SrcDtype::kF32) ? Dsv41UploadOpKind::kRawDirect : Dsv41UploadOpKind::kToF32;
+  op.src_dtype = sdt;
+  return op;
+}
+
+inline Dsv41UploadOp MakeDsv41SliceToF32Op(st::Checkpoint& ck, const std::string& name, uint8_t* dst, size_t elems,
+                                           size_t elem_offset) {
+  const st::TensorInfo& ti = ck.Info(name);
+  const Dsv41SrcDtype sdt = ParseDsv41SrcDtype(ti.dtype, name);
+  if (sdt == Dsv41SrcDtype::kI16) {
+    throw std::runtime_error("deepseek_v41 stream_loader: integer dtype I16 not allowed for slice F32 op on " + name);
+  }
+  const size_t eb = Dsv41SrcElemBytes(sdt);
+  const size_t file_bytes = CheckedStreamMul(elems, eb, "slice_f32_file_bytes");
+  const size_t byte_off = CheckedStreamMul(elem_offset, eb, "slice_f32_byte_off");
+  const size_t dst_bytes = CheckedStreamMul(elems, sizeof(float), "slice_f32_dst_bytes");
+  const size_t total_tensor_bytes = static_cast<size_t>(ti.end - ti.begin);
+  if (byte_off > total_tensor_bytes || file_bytes > total_tensor_bytes - byte_off) {
+    throw std::runtime_error("deepseek_v41 stream_loader: slice F32 byte range exceeds tensor on " + name);
+  }
+  Dsv41UploadOp op;
+  op.shard = ti.file;
+  op.file_offset = ti.begin + byte_off;
+  op.file_bytes = file_bytes;
+  op.dst = dst;
+  op.dst_bytes = dst_bytes;
+  op.elems = elems;
+  op.kind = (sdt == Dsv41SrcDtype::kF32) ? Dsv41UploadOpKind::kRawDirect : Dsv41UploadOpKind::kToF32;
+  op.src_dtype = sdt;
+  return op;
+}
+
+inline Dsv41UploadOp MakeDsv41ToF16Op(st::Checkpoint& ck, const std::string& name, uint8_t* dst, size_t elems) {
+  const st::TensorInfo& ti = ck.Info(name);
+  const Dsv41SrcDtype sdt = ParseDsv41SrcDtype(ti.dtype, name);
+  if (sdt == Dsv41SrcDtype::kI16) {
+    throw std::runtime_error("deepseek_v41 stream_loader: integer dtype I16 not allowed for F16 op on " + name);
+  }
+  const size_t file_bytes = CheckedStreamMul(elems, Dsv41SrcElemBytes(sdt), "to_f16_file_bytes");
+  const size_t dst_bytes = CheckedStreamMul(elems, sizeof(uint16_t), "to_f16_dst_bytes");
+  if (static_cast<size_t>(ti.end - ti.begin) != file_bytes) {
+    throw std::runtime_error("deepseek_v41 stream_loader: F16 source byte mismatch on " + name);
+  }
+  Dsv41UploadOp op;
+  op.shard = ti.file;
+  op.file_offset = ti.begin;
+  op.file_bytes = file_bytes;
+  op.dst = dst;
+  op.dst_bytes = dst_bytes;
+  op.elems = elems;
+  op.kind = (sdt == Dsv41SrcDtype::kF16) ? Dsv41UploadOpKind::kRawDirect : Dsv41UploadOpKind::kToF16;
+  op.src_dtype = sdt;
+  return op;
+}
+
+inline Dsv41UploadOp MakeDsv41ToBf16Op(st::Checkpoint& ck, const std::string& name, uint8_t* dst, size_t elems) {
+  const st::TensorInfo& ti = ck.Info(name);
+  const Dsv41SrcDtype sdt = ParseDsv41SrcDtype(ti.dtype, name);
+  if (sdt == Dsv41SrcDtype::kI16) {
+    throw std::runtime_error("deepseek_v41 stream_loader: integer dtype I16 not allowed for BF16 op on " + name);
+  }
+  const size_t file_bytes = CheckedStreamMul(elems, Dsv41SrcElemBytes(sdt), "to_bf16_file_bytes");
+  const size_t dst_bytes = CheckedStreamMul(elems, sizeof(uint16_t), "to_bf16_dst_bytes");
+  if (static_cast<size_t>(ti.end - ti.begin) != file_bytes) {
+    throw std::runtime_error("deepseek_v41 stream_loader: BF16 source byte mismatch on " + name);
+  }
+  Dsv41UploadOp op;
+  op.shard = ti.file;
+  op.file_offset = ti.begin;
+  op.file_bytes = file_bytes;
+  op.dst = dst;
+  op.dst_bytes = dst_bytes;
+  op.elems = elems;
+  op.kind = (sdt == Dsv41SrcDtype::kBf16) ? Dsv41UploadOpKind::kRawDirect : Dsv41UploadOpKind::kToBf16;
+  op.src_dtype = sdt;
+  return op;
+}
+
+// Fail-closed metadata + EXL3 mul1 marker validation (zero full-shard payload reads via st::NoMappedReads).
+struct Dsv41ValidatedLinear {
+  int in_dim = 0;
+  int out_dim = 0;
+  int exl3_k = 0;  // 0 => dense; >0 => EXL3 mul1 K in {15, 2, 25, 3, 35, 4..8}
+  std::string prefix;
+};
+
+namespace stream_detail {
+
+inline void PreadExact(int fd, uint8_t* dst, size_t n, uint64_t offset, const std::string& shard) {
+  for (size_t done = 0; done < n;) {
+    const ssize_t got = ::pread(fd, dst + done, n - done, static_cast<off_t>(offset + done));
+    if (got < 0 && errno == EINTR) continue;
+    if (got < 0) {
+      throw std::runtime_error("deepseek_v41 stream_loader: pread failed on " + shard + ": " + std::strerror(errno));
+    }
+    if (got == 0) {
+      throw std::runtime_error("deepseek_v41 stream_loader: truncated read (EOF) on " + shard);
+    }
+    done += static_cast<size_t>(got);
+  }
+}
+
+inline float DecodeSrcFloat(const uint8_t* src, size_t idx, Dsv41SrcDtype dt) noexcept {
+  if (dt == Dsv41SrcDtype::kF32) {
+    float v = 0.0f;
+    std::memcpy(&v, src + idx * 4u, 4u);
+    return v;
+  }
+  uint16_t b = 0;
+  std::memcpy(&b, src + idx * 2u, 2u);
+  return (dt == Dsv41SrcDtype::kBf16) ? crucible::exl3_host::Bf16BitsToF32(b) : crucible::exl3_host::HalfBitsToF32(b);
+}
+
+struct ScopedFd {
+  int fd = -1;
+  explicit ScopedFd(int f) : fd(f) {}
+  ~ScopedFd() {
+    if (fd >= 0) ::close(fd);
+  }
+  ScopedFd(const ScopedFd&) = delete;
+  ScopedFd& operator=(const ScopedFd&) = delete;
+};
+
+struct DefaultStageProvider {
+  std::vector<std::vector<uint8_t>> stages;
+  void Init(int workers, size_t stage_bytes) {
+    stages.resize(static_cast<size_t>(workers));
+    for (auto& s : stages) s.resize(stage_bytes);
+  }
+  uint8_t* StageFor(int worker, size_t need_bytes) {
+    auto& s = stages[static_cast<size_t>(worker)];
+    if (s.size() < need_bytes) s.resize(need_bytes);
+    return s.data();
+  }
+};
+
+inline std::string PickExistingName(const st::Checkpoint& ck, const std::string& a, const std::string& b) {
+  if (ck.Has(a)) return a;
+  if (ck.Has(b)) return b;
+  return a;
+}
+
+inline void ValidateDenseShape(st::Checkpoint& ck, const std::string& name, const std::vector<int64_t>& shape) {
+  const st::TensorInfo& ti = ck.Info(name);
+  if (ti.dtype != "F32" && ti.dtype != "BF16" && ti.dtype != "F16") {
+    throw std::runtime_error("deepseek_v41 validate: expected F32/BF16/F16 on " + name + ", got " + ti.dtype);
+  }
+  if (ti.shape != shape) {
+    throw std::runtime_error("deepseek_v41 validate: shape mismatch on " + name);
+  }
+}
+
+inline Dsv41ValidatedLinear ValidateLinearMeta(st::Checkpoint& ck, const std::string& prefix, int in_dim, int out_dim) {
+  Dsv41ValidatedLinear out;
+  out.in_dim = in_dim;
+  out.out_dim = out_dim;
+  out.prefix = prefix;
+
+  if (ck.Has(prefix + ".mcg")) {
+    throw std::runtime_error("deepseek_v41 validate: unsupported .mcg codebook on " + prefix);
+  }
+  if (ck.Has(prefix + ".out_scales")) {
+    throw std::runtime_error("deepseek_v41 validate: unfused .out_scales not supported on " + prefix);
+  }
+  const std::string trellis_name = prefix + ".trellis";
+  if (ck.Has(trellis_name)) {
+    if ((in_dim % 128) != 0 || (out_dim % 128) != 0) {
+      throw std::runtime_error("deepseek_v41 validate: EXL3 dims must be multiples of 128 on " + prefix);
+    }
+    const st::TensorInfo& ti = ck.Info(trellis_name);
+    if (ti.dtype != "I16" || ti.shape.size() != 3 || ti.shape[0] != (in_dim / 16) || ti.shape[1] != (out_dim / 16)) {
+      throw std::runtime_error("deepseek_v41 validate: invalid EXL3 trellis shape/dtype on " + trellis_name);
+    }
+    const int k = crucible::exl3_host::WidthCodeFromTrellisWords(ti.shape[2]);
+    if (!crucible::exl3_host::IsSupportedHostExl3K(k)) {
+      throw std::runtime_error("deepseek_v41 validate: unsupported EXL3 trellis width on " + trellis_name);
+    }
+    const std::string mul1_name = prefix + ".mul1";
+    if (!ck.Has(mul1_name)) {
+      throw std::runtime_error("deepseek_v41 validate: missing .mul1 codebook marker on " + prefix);
+    }
+    const st::TensorInfo& mi = ck.Info(mul1_name);
+    if (mi.dtype != "I32" || (mi.end - mi.begin) != sizeof(uint32_t)) {
+      throw std::runtime_error("deepseek_v41 validate: .mul1 marker must be 4-byte I32 scalar on " + prefix);
+    }
+    uint32_t marker = 0;
+    ck.ReadBytes(mul1_name, &marker, sizeof(marker));
+    const int cb = crucible::Exl3CodebookOfMarker(marker, false, prefix);
+    if (cb != crucible::kCbMul1) {
+      throw std::runtime_error("deepseek_v41 validate: non-mul1 codebook on " + prefix);
+    }
+    const st::TensorInfo& in_sc = ck.Info(prefix + ".suh");
+    const st::TensorInfo& out_sc = ck.Info(prefix + ".svh");
+    if (in_sc.dtype != "F16" || in_sc.shape.size() != 1 || in_sc.shape[0] != in_dim || out_sc.dtype != "F16" ||
+        out_sc.shape.size() != 1 || out_sc.shape[0] != out_dim) {
+      throw std::runtime_error("deepseek_v41 validate: invalid EXL3 scale shapes/dtypes on " + prefix);
+    }
+    out.exl3_k = k;
+    return out;
+  }
+
+  ValidateDenseShape(ck, prefix + ".weight", {out_dim, in_dim});
+  out.exl3_k = 0;
+  return out;
+}
+
+inline Dsv41ValidatedLinear ValidateLinearAlt(st::Checkpoint& ck, const std::string& p1, const std::string& p2,
+                                              int in_dim, int out_dim) {
+  if (ck.Has(p1 + ".trellis") || ck.Has(p1 + ".weight")) return ValidateLinearMeta(ck, p1, in_dim, out_dim);
+  return ValidateLinearMeta(ck, p2, in_dim, out_dim);
+}
+
+}  // namespace stream_detail
+
+struct Dsv41PackValidationSummary {
+  size_t exl3_matrices = 0;
+  size_t dense_matrices = 0;
+  bool has_dspark = false;
+};
+
+// Fail-closed validation of all backbone (and optional DSpark MTP) tensors under st::NoMappedReads.
+// Strictly never maps or validates ngram_embedding.safetensors into GPU weights.
+inline Dsv41PackValidationSummary ValidateDeepseekV41Pack(st::Checkpoint& ck, const DeepseekV41Config& cfg,
+                                                          bool include_mtp) {
+  const DeepseekV41Geometry& g = cfg.geom;
+  st::NoMappedReads no_map(ck);
+  (void)ck.Prefetch(ck.NamesEndingWith(".mul1"), /*threads=*/16, /*max_bytes=*/sizeof(uint32_t));
+
+  Dsv41PackValidationSummary sum;
+  auto count_lin = [&](const Dsv41ValidatedLinear& vl) {
+    if (vl.exl3_k > 0) ++sum.exl3_matrices;
+    else ++sum.dense_matrices;
+  };
+
+  stream_detail::ValidateDenseShape(
+      ck, stream_detail::PickExistingName(ck, "embed.weight", "model.embed_tokens.weight"),
+      {g.vocab_size, g.hidden_size});
+  stream_detail::ValidateDenseShape(
+      ck, stream_detail::PickExistingName(ck, "norm.weight", "model.norm.weight"), {g.hidden_size});
+  count_lin(stream_detail::ValidateLinearAlt(ck, "head", "lm_head", g.hidden_size, g.vocab_size));
+
+  const int grp_in = g.OGroupInDim();
+  for (int layer_idx = 0; layer_idx < g.num_hidden_layers; ++layer_idx) {
+    const std::string lp = ck.Has("layers." + std::to_string(layer_idx) + ".attn_norm.weight")
+                               ? ("layers." + std::to_string(layer_idx))
+                               : ("model.layers." + std::to_string(layer_idx));
+    const std::string ap = ck.Has(lp + ".attn.attn_sink") ? (lp + ".attn") : (lp + ".self_attn");
+    const std::string fp =
+        (ck.Has(lp + ".ffn.gate.weight") || ck.Has(lp + ".ffn.gate.trellis")) ? (lp + ".ffn") : (lp + ".mlp");
+
+    stream_detail::ValidateDenseShape(ck, lp + ".attn_norm.weight", {g.hidden_size});
+    stream_detail::ValidateDenseShape(ck, lp + ".ffn_norm.weight", {g.hidden_size});
+    stream_detail::ValidateDenseShape(ck, lp + ".hc_attn_fn", {g.MixHcDim(), g.HcFlatDim()});
+    stream_detail::ValidateDenseShape(ck, lp + ".hc_attn_base", {g.MixHcDim()});
+    stream_detail::ValidateDenseShape(ck, lp + ".hc_attn_scale", {3});
+    stream_detail::ValidateDenseShape(ck, lp + ".hc_ffn_fn", {g.MixHcDim(), g.HcFlatDim()});
+    stream_detail::ValidateDenseShape(ck, lp + ".hc_ffn_base", {g.MixHcDim()});
+    stream_detail::ValidateDenseShape(ck, lp + ".hc_ffn_scale", {3});
+
+    stream_detail::ValidateDenseShape(ck, ap + ".attn_sink", {g.num_attention_heads});
+    count_lin(stream_detail::ValidateLinearMeta(ck, ap + ".wq_a", g.hidden_size, g.q_lora_rank));
+    stream_detail::ValidateDenseShape(ck, ap + ".q_norm.weight", {g.q_lora_rank});
+    count_lin(stream_detail::ValidateLinearMeta(ck, ap + ".wq_b", g.q_lora_rank, g.num_attention_heads * g.head_dim));
+    count_lin(stream_detail::ValidateLinearMeta(ck, ap + ".wkv", g.hidden_size, g.head_dim));
+    stream_detail::ValidateDenseShape(ck, ap + ".kv_norm.weight", {g.head_dim});
+
+    if (ck.Has(ap + ".wo_a.slice.0.trellis") || ck.Has(ap + ".wo_a.slice.0.weight")) {
+      for (int grp = 0; grp < g.o_groups; ++grp) {
+        count_lin(stream_detail::ValidateLinearMeta(ck, ap + ".wo_a.slice." + std::to_string(grp), grp_in, g.o_lora_rank));
+      }
+    } else {
+      stream_detail::ValidateDenseShape(ck, ap + ".wo_a.weight", {g.OTotalRank(), grp_in});
+      sum.dense_matrices += static_cast<size_t>(g.o_groups);
+    }
+    count_lin(stream_detail::ValidateLinearMeta(ck, ap + ".wo_b", g.OTotalRank(), g.hidden_size));
+
+    if (cfg.IsKvSource(layer_idx)) {
+      count_lin(stream_detail::ValidateLinearMeta(ck, ap + ".compressor.wkv", g.hidden_size, g.head_dim));
+      if (cfg.CompressRatio(layer_idx) > 1) {
+        count_lin(stream_detail::ValidateLinearMeta(ck, ap + ".compressor.wgate", g.hidden_size, g.head_dim));
+      }
+      stream_detail::ValidateDenseShape(ck, ap + ".compressor.norm.weight", {g.head_dim});
+    }
+    if (cfg.IsIndexSource(layer_idx)) {
+      count_lin(stream_detail::ValidateLinearMeta(ck, ap + ".indexer.wq_b", g.q_lora_rank,
+                                                  g.index_n_heads * g.index_head_dim));
+      count_lin(stream_detail::ValidateLinearMeta(ck, ap + ".indexer.weights_proj", g.hidden_size, g.index_n_heads));
+      if (cfg.IsKvSource(layer_idx)) {
+        count_lin(stream_detail::ValidateLinearMeta(ck, ap + ".indexer.wk", g.head_dim, g.index_head_dim));
+        stream_detail::ValidateDenseShape(ck, ap + ".indexer.k_norm.weight", {g.index_head_dim});
+      }
+    }
+    if (cfg.EngramSlotIndex(layer_idx) >= 0) {
+      count_lin(stream_detail::ValidateLinearMeta(ck, lp + ".engram.wkv", g.EngramConcatDim(),
+                                                  g.hidden_size * (g.hc_mult + 1)));
+      stream_detail::ValidateDenseShape(ck, lp + ".engram.q_weight", {g.hc_mult, g.hidden_size});
+      stream_detail::ValidateDenseShape(ck, lp + ".engram.k_weight", {g.hc_mult, g.hidden_size});
+    }
+
+    count_lin(stream_detail::ValidateLinearMeta(ck, fp + ".gate", g.hidden_size, g.n_routed_experts));
+    stream_detail::ValidateDenseShape(
+        ck, stream_detail::PickExistingName(ck, fp + ".gate.bias", fp + ".gate.e_score_correction_bias"),
+        {g.n_routed_experts});
+    if (ck.Has(fp + ".gate.bias_vl")) {
+      stream_detail::ValidateDenseShape(ck, fp + ".gate.bias_vl", {g.n_routed_experts});
+    }
+    for (int e = 0; e < g.n_routed_experts; ++e) {
+      const std::string ep = fp + ".experts." + std::to_string(e);
+      count_lin(stream_detail::ValidateLinearMeta(ck, ep + ".w1", g.hidden_size, g.moe_intermediate_size));
+      count_lin(stream_detail::ValidateLinearMeta(ck, ep + ".w2", g.moe_intermediate_size, g.hidden_size));
+      count_lin(stream_detail::ValidateLinearMeta(ck, ep + ".w3", g.hidden_size, g.moe_intermediate_size));
+    }
+    if (g.n_shared_experts > 0) {
+      const int shared_inter = g.moe_intermediate_size * g.n_shared_experts;
+      count_lin(stream_detail::ValidateLinearMeta(ck, fp + ".shared_experts.w1", g.hidden_size, shared_inter));
+      count_lin(stream_detail::ValidateLinearMeta(ck, fp + ".shared_experts.w2", shared_inter, g.hidden_size));
+      count_lin(stream_detail::ValidateLinearMeta(ck, fp + ".shared_experts.w3", g.hidden_size, shared_inter));
+    }
+  }
+
+  if (include_mtp && g.num_nextn_predict_layers > 0 &&
+      (ck.Has("mtp.0.main_proj.trellis") || ck.Has("mtp.0.main_proj.weight"))) {
+    const int n_taps = std::max<int>(1, static_cast<int>(cfg.dspark_target_layer_ids.size()));
+    const int dspark_e = g.dspark_n_routed_experts > 0 ? g.dspark_n_routed_experts : g.n_routed_experts;
+    count_lin(stream_detail::ValidateLinearMeta(ck, "mtp.0.main_proj", n_taps * g.hidden_size, g.hidden_size));
+    stream_detail::ValidateDenseShape(ck, "mtp.0.main_norm.weight", {g.hidden_size});
+
+    for (int m = 0; m < g.num_nextn_predict_layers; ++m) {
+      const std::string mp = "mtp." + std::to_string(m);
+      const std::string ap = mp + ".attn";
+      const std::string fp = mp + ".ffn";
+      stream_detail::ValidateDenseShape(ck, mp + ".attn_norm.weight", {g.hidden_size});
+      stream_detail::ValidateDenseShape(ck, mp + ".ffn_norm.weight", {g.hidden_size});
+      stream_detail::ValidateDenseShape(ck, mp + ".hc_attn_fn", {g.MixHcDim(), g.HcFlatDim()});
+      stream_detail::ValidateDenseShape(ck, mp + ".hc_attn_base", {g.MixHcDim()});
+      stream_detail::ValidateDenseShape(ck, mp + ".hc_attn_scale", {3});
+      stream_detail::ValidateDenseShape(ck, mp + ".hc_ffn_fn", {g.MixHcDim(), g.HcFlatDim()});
+      stream_detail::ValidateDenseShape(ck, mp + ".hc_ffn_base", {g.MixHcDim()});
+      stream_detail::ValidateDenseShape(ck, mp + ".hc_ffn_scale", {3});
+      stream_detail::ValidateDenseShape(ck, ap + ".attn_sink", {g.num_attention_heads});
+      count_lin(stream_detail::ValidateLinearMeta(ck, ap + ".wq_a", g.hidden_size, g.q_lora_rank));
+      stream_detail::ValidateDenseShape(ck, ap + ".q_norm.weight", {g.q_lora_rank});
+      count_lin(stream_detail::ValidateLinearMeta(ck, ap + ".wq_b", g.q_lora_rank, g.num_attention_heads * g.head_dim));
+      count_lin(stream_detail::ValidateLinearMeta(ck, ap + ".wkv", g.hidden_size, g.head_dim));
+      stream_detail::ValidateDenseShape(ck, ap + ".kv_norm.weight", {g.head_dim});
+      if (ck.Has(ap + ".wo_a.slice.0.trellis") || ck.Has(ap + ".wo_a.slice.0.weight")) {
+        for (int grp = 0; grp < g.o_groups; ++grp) {
+          count_lin(stream_detail::ValidateLinearMeta(ck, ap + ".wo_a.slice." + std::to_string(grp), grp_in, g.o_lora_rank));
+        }
+      } else {
+        stream_detail::ValidateDenseShape(ck, ap + ".wo_a.weight", {g.OTotalRank(), grp_in});
+        sum.dense_matrices += static_cast<size_t>(g.o_groups);
+      }
+      count_lin(stream_detail::ValidateLinearMeta(ck, ap + ".wo_b", g.OTotalRank(), g.hidden_size));
+      count_lin(stream_detail::ValidateLinearMeta(ck, fp + ".gate", g.hidden_size, dspark_e));
+      stream_detail::ValidateDenseShape(
+          ck, stream_detail::PickExistingName(ck, fp + ".gate.bias", fp + ".gate.e_score_correction_bias"), {dspark_e});
+      for (int e = 0; e < dspark_e; ++e) {
+        const std::string ep = fp + ".experts." + std::to_string(e);
+        count_lin(stream_detail::ValidateLinearMeta(ck, ep + ".w1", g.hidden_size, g.moe_intermediate_size));
+        count_lin(stream_detail::ValidateLinearMeta(ck, ep + ".w2", g.moe_intermediate_size, g.hidden_size));
+        count_lin(stream_detail::ValidateLinearMeta(ck, ep + ".w3", g.hidden_size, g.moe_intermediate_size));
+      }
+      if (g.n_shared_experts > 0) {
+        const int shared_inter = g.moe_intermediate_size * g.n_shared_experts;
+        count_lin(stream_detail::ValidateLinearMeta(ck, fp + ".shared_experts.w1", g.hidden_size, shared_inter));
+        count_lin(stream_detail::ValidateLinearMeta(ck, fp + ".shared_experts.w2", shared_inter, g.hidden_size));
+        count_lin(stream_detail::ValidateLinearMeta(ck, fp + ".shared_experts.w3", g.hidden_size, shared_inter));
+      }
+    }
+
+    const std::string last = "mtp." + std::to_string(g.num_nextn_predict_layers - 1);
+    stream_detail::ValidateDenseShape(ck, last + ".norm.weight", {g.hidden_size});
+    if (g.dspark_markov_rank > 0) {
+      stream_detail::ValidateDenseShape(
+          ck,
+          stream_detail::PickExistingName(ck, last + ".markov_head.markov_w1.weight", last + ".markov_head.embed.weight"),
+          {g.vocab_size, g.dspark_markov_rank});
+      count_lin(stream_detail::ValidateLinearAlt(ck, last + ".markov_head.markov_w2", last + ".markov_head.head",
+                                                 g.dspark_markov_rank, g.vocab_size));
+    }
+    if (ck.Has(last + ".confidence_head.proj.weight") || ck.Has(last + ".confidence_head.proj.trellis")) {
+      count_lin(stream_detail::ValidateLinearMeta(ck, last + ".confidence_head.proj",
+                                                  g.hidden_size + g.dspark_markov_rank, 1));
+    }
+    sum.has_dspark = true;
+  }
+
+  return sum;
+}
+
+// Executes upload ops strictly one shard at a time in ascending file-offset order.
+// Evicts Linux page cache via POSIX_FADV_DONTNEED after every large chunk, every bounded window, and each shard.
+// DeviceSink must provide Copy1D(dst, src, bytes, worker) and Copy2D(dst, dpitch, src, spitch, width, height, worker).
+template <class DeviceSink, class StageProvider = stream_detail::DefaultStageProvider>
+inline Dsv41StreamStats ExecuteDsv41StreamPlan(const std::string& dir, const std::vector<Dsv41UploadOp>& ops,
+                                               const Dsv41StreamConfig& cfg, DeviceSink& sink,
+                                               StageProvider* stage_provider = nullptr) {
+  Dsv41StreamStats stats;
+  if (ops.empty()) return stats;
+
+  const int workers = std::max(1, cfg.num_workers);
+  const size_t stage_bytes = std::max<size_t>(4096u, cfg.stage_bytes);
+  const size_t window_bytes = std::max<size_t>(stage_bytes, cfg.window_bytes);
+
+  stream_detail::DefaultStageProvider default_stages;
+  if constexpr (std::is_same_v<StageProvider, stream_detail::DefaultStageProvider>) {
+    if (!stage_provider) {
+      default_stages.Init(workers, stage_bytes);
+      stage_provider = &default_stages;
+    }
+  } else {
+    if (!stage_provider) throw std::invalid_argument("deepseek_v41 stream_loader: null StageProvider");
+  }
+
+  std::map<std::string, std::vector<size_t>> by_shard;
+  for (size_t i = 0; i < ops.size(); ++i) by_shard[ops[i].shard].push_back(i);
+  for (auto& [shard, indices] : by_shard) {
+    std::sort(indices.begin(), indices.end(), [&](size_t a, size_t b) {
+      return ops[a].file_offset < ops[b].file_offset;
+    });
+  }
+
+  // Lazy raw staging buffers (unused by kRawDirect); combined with StageProvider <= 64 MiB at defaults (4 * 2 * 8 MiB).
+  std::vector<std::vector<uint8_t>> raw_bufs(static_cast<size_t>(workers));
+
+  std::atomic<size_t> fadvise_calls{0};
+  std::atomic<size_t> bytes_read{0};
+  std::atomic<size_t> bytes_evicted{0};
+  std::atomic<size_t> large_exl3_ops{0};
+
+  auto run_op = [&](int fd, const Dsv41UploadOp& op, int w) {
+    auto& raw_vec = raw_bufs[static_cast<size_t>(w)];
+    auto ensure_raw = [&](size_t n) -> uint8_t* {
+      if (raw_vec.size() < n) raw_vec.resize(n);
+      return raw_vec.data();
+    };
+
+    if (op.kind == Dsv41UploadOpKind::kRawDirect) {
+      const bool per_chunk_evict = op.file_bytes > stage_bytes;
+      for (size_t off = 0; off < op.file_bytes; off += stage_bytes) {
+        const size_t n = std::min(stage_bytes, op.file_bytes - off);
+        uint8_t* stage = stage_provider->StageFor(w, n);
+        stream_detail::PreadExact(fd, stage, n, op.file_offset + off, op.shard);
+        bytes_read.fetch_add(n, std::memory_order_relaxed);
+        sink.Copy1D(op.dst + off, stage, n, w);
+        if (per_chunk_evict) {
+          (void)::posix_fadvise(fd, static_cast<off_t>(op.file_offset + off), static_cast<off_t>(n),
+                                POSIX_FADV_DONTNEED);
+          fadvise_calls.fetch_add(1, std::memory_order_relaxed);
+          bytes_evicted.fetch_add(n, std::memory_order_relaxed);
+        }
+      }
+      return;
+    }
+
+    if (op.kind == Dsv41UploadOpKind::kExl3Trellis) {
+      const int A = op.p0 / 16;
+      const int B = op.p1 / 16;
+      const size_t t_bytes = static_cast<size_t>(crucible::TileDwords(op.p2)) * sizeof(uint32_t);
+      const size_t row_bytes = static_cast<size_t>(B) * t_bytes;
+      if (op.file_bytes <= stage_bytes) {
+        uint8_t* raw = ensure_raw(op.file_bytes);
+        uint8_t* stage = stage_provider->StageFor(w, op.file_bytes);
+        stream_detail::PreadExact(fd, raw, op.file_bytes, op.file_offset, op.shard);
+        bytes_read.fetch_add(op.file_bytes, std::memory_order_relaxed);
+        for (int a = 0; a < A; ++a) {
+          const uint8_t* src_row = raw + static_cast<size_t>(a) * row_bytes;
+          for (int b = 0; b < B; ++b) {
+            std::memcpy(stage + (static_cast<size_t>(b) * static_cast<size_t>(A) + static_cast<size_t>(a)) * t_bytes,
+                        src_row + static_cast<size_t>(b) * t_bytes, t_bytes);
+          }
+        }
+        sink.Copy1D(op.dst, stage, op.file_bytes, w);
+      } else {
+        large_exl3_ops.fetch_add(1, std::memory_order_relaxed);
+        const int a_chunk = std::max(1, std::min(A, static_cast<int>(stage_bytes / std::max<size_t>(1u, row_bytes))));
+        const size_t need = static_cast<size_t>(a_chunk) * row_bytes;
+        uint8_t* raw = ensure_raw(need);
+        uint8_t* stage = stage_provider->StageFor(w, need);
+        for (int a0 = 0; a0 < A; a0 += a_chunk) {
+          const int ac = std::min(a_chunk, A - a0);
+          const size_t strip_bytes = static_cast<size_t>(ac) * row_bytes;
+          const uint64_t strip_off = op.file_offset + static_cast<uint64_t>(a0) * row_bytes;
+          stream_detail::PreadExact(fd, raw, strip_bytes, strip_off, op.shard);
+          bytes_read.fetch_add(strip_bytes, std::memory_order_relaxed);
+          for (int a = 0; a < ac; ++a) {
+            const uint8_t* src_row = raw + static_cast<size_t>(a) * row_bytes;
+            for (int b = 0; b < B; ++b) {
+              std::memcpy(
+                  stage + (static_cast<size_t>(b) * static_cast<size_t>(ac) + static_cast<size_t>(a)) * t_bytes,
+                  src_row + static_cast<size_t>(b) * t_bytes, t_bytes);
+            }
+          }
+          sink.Copy2D(op.dst + static_cast<size_t>(a0) * t_bytes, static_cast<size_t>(A) * t_bytes, stage,
+                      static_cast<size_t>(ac) * t_bytes, static_cast<size_t>(ac) * t_bytes, static_cast<size_t>(B), w);
+          (void)::posix_fadvise(fd, static_cast<off_t>(strip_off), static_cast<off_t>(strip_bytes),
+                                POSIX_FADV_DONTNEED);
+          fadvise_calls.fetch_add(1, std::memory_order_relaxed);
+          bytes_evicted.fetch_add(strip_bytes, std::memory_order_relaxed);
+        }
+      }
+      return;
+    }
+
+    if (op.kind == Dsv41UploadOpKind::kToF32 || op.kind == Dsv41UploadOpKind::kToF16 ||
+        op.kind == Dsv41UploadOpKind::kToBf16) {
+      const size_t src_eb = Dsv41SrcElemBytes(op.src_dtype);
+      const size_t dst_eb = (op.kind == Dsv41UploadOpKind::kToF32) ? 4u : 2u;
+      const size_t max_eb = std::max(src_eb, dst_eb);
+      const size_t chunk_elems = std::max<size_t>(1u, stage_bytes / max_eb);
+      const bool per_chunk_evict = op.elems > chunk_elems;
+      for (size_t e0 = 0; e0 < op.elems; e0 += chunk_elems) {
+        const size_t ec = std::min(chunk_elems, op.elems - e0);
+        const size_t sb = ec * src_eb;
+        const size_t db = ec * dst_eb;
+        const uint64_t chunk_off = op.file_offset + e0 * src_eb;
+        uint8_t* raw = ensure_raw(sb);
+        uint8_t* stage = stage_provider->StageFor(w, db);
+        stream_detail::PreadExact(fd, raw, sb, chunk_off, op.shard);
+        bytes_read.fetch_add(sb, std::memory_order_relaxed);
+        if (op.kind == Dsv41UploadOpKind::kToF32) {
+          float* out = reinterpret_cast<float*>(stage);
+          for (size_t i = 0; i < ec; ++i) out[i] = stream_detail::DecodeSrcFloat(raw, i, op.src_dtype);
+        } else if (op.kind == Dsv41UploadOpKind::kToF16) {
+          uint16_t* out = reinterpret_cast<uint16_t*>(stage);
+          for (size_t i = 0; i < ec; ++i) {
+            out[i] = crucible::exl3_host::F32ToHalfBits(stream_detail::DecodeSrcFloat(raw, i, op.src_dtype));
+          }
+        } else {
+          uint16_t* out = reinterpret_cast<uint16_t*>(stage);
+          for (size_t i = 0; i < ec; ++i) {
+            out[i] = crucible::exl3_host::F32ToBf16Bits(stream_detail::DecodeSrcFloat(raw, i, op.src_dtype));
+          }
+        }
+        sink.Copy1D(op.dst + e0 * dst_eb, stage, db, w);
+        if (per_chunk_evict) {
+          (void)::posix_fadvise(fd, static_cast<off_t>(chunk_off), static_cast<off_t>(sb), POSIX_FADV_DONTNEED);
+          fadvise_calls.fetch_add(1, std::memory_order_relaxed);
+          bytes_evicted.fetch_add(sb, std::memory_order_relaxed);
+        }
+      }
+      return;
+    }
+  };
+
+  for (const auto& [shard, indices] : by_shard) {
+    const std::string path = (shard.find('/') == std::string::npos) ? (dir + "/" + shard) : shard;
+    const int raw_fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (raw_fd < 0) {
+      throw std::runtime_error("deepseek_v41 stream_loader: cannot open shard " + shard + ": " + std::strerror(errno));
+    }
+    stream_detail::ScopedFd fd_guard(raw_fd);
+    stats.max_open_shard_fds = std::max<size_t>(stats.max_open_shard_fds, 1u);
+    (void)::posix_fadvise(raw_fd, 0, 0, POSIX_FADV_SEQUENTIAL);
+
+    for (size_t pos = 0; pos < indices.size();) {
+      const size_t win_start_idx = pos;
+      const uint64_t win_file_begin = ops[indices[pos]].file_offset;
+      uint64_t win_file_end = win_file_begin;
+      size_t win_bytes = 0;
+      while (pos < indices.size()) {
+        const auto& op = ops[indices[pos]];
+        if (pos > win_start_idx && win_bytes + op.file_bytes > window_bytes) break;
+        win_bytes += op.file_bytes;
+        win_file_end = std::max(win_file_end, op.file_offset + op.file_bytes);
+        ++pos;
+        if (win_bytes >= window_bytes) break;
+      }
+      const size_t win_count = pos - win_start_idx;
+      const int active_workers = std::min<int>(workers, static_cast<int>(win_count));
+      if (active_workers <= 1) {
+        for (size_t k = 0; k < win_count; ++k) run_op(raw_fd, ops[indices[win_start_idx + k]], 0);
+      } else {
+        std::atomic<size_t> next{0};
+        std::exception_ptr first_err;
+        std::mutex err_mu;
+        auto worker_fn = [&](int w) {
+          try {
+            for (size_t k; (k = next.fetch_add(1, std::memory_order_relaxed)) < win_count;) {
+              run_op(raw_fd, ops[indices[win_start_idx + k]], w);
+            }
+          } catch (...) {
+            next.store(win_count, std::memory_order_relaxed);
+            std::lock_guard<std::mutex> lock(err_mu);
+            if (!first_err) first_err = std::current_exception();
+          }
+        };
+        std::vector<std::thread> pool;
+        pool.reserve(static_cast<size_t>(active_workers - 1));
+        try {
+          for (int w = 1; w < active_workers; ++w) pool.emplace_back(worker_fn, w);
+        } catch (...) {
+          next.store(win_count, std::memory_order_relaxed);
+          for (auto& t : pool) {
+            if (t.joinable()) t.join();
+          }
+          throw;
+        }
+        worker_fn(0);
+        for (auto& t : pool) t.join();
+        if (first_err) std::rethrow_exception(first_err);
+      }
+
+      if (win_file_end > win_file_begin) {
+        const size_t span = static_cast<size_t>(win_file_end - win_file_begin);
+        (void)::posix_fadvise(raw_fd, static_cast<off_t>(win_file_begin), static_cast<off_t>(span),
+                              POSIX_FADV_DONTNEED);
+        fadvise_calls.fetch_add(1, std::memory_order_relaxed);
+        bytes_evicted.fetch_add(span, std::memory_order_relaxed);
+      }
+      ++stats.windows_processed;
+      stats.ops_completed += win_count;
+    }
+
+    (void)::posix_fadvise(raw_fd, 0, 0, POSIX_FADV_DONTNEED);
+    fadvise_calls.fetch_add(1, std::memory_order_relaxed);
+    ++stats.shards_loaded;
+  }
+
+  stats.fadvise_dontneed_calls = fadvise_calls.load(std::memory_order_relaxed);
+  stats.bytes_read = bytes_read.load(std::memory_order_relaxed);
+  stats.bytes_evicted = bytes_evicted.load(std::memory_order_relaxed);
+  stats.large_exl3_strip_ops = large_exl3_ops.load(std::memory_order_relaxed);
+  return stats;
+}
+
+}  // namespace crucible::deepseekv41

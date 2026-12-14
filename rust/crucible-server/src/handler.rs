@@ -584,6 +584,7 @@ impl<'s> Handler<'s> {
             format_field: format_field.unwrap_or("response_format").to_string(),
             render_strict,
             call_form: if s.call_form_hy4() { Some("hy4".into()) } else { None },
+            allow_numeric_reasoning_effort: s.tokenizer.flag("deepseekv41"),
         })
     }
 

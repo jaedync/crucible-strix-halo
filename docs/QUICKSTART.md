@@ -15,7 +15,7 @@ n-gram table are options at the end.
 | Machine | Ryzen AI Max+ 395 with Radeon 8060S (gfx1151) and 128 GB of memory. A 96 GB machine (88 GiB to 120 GiB) runs the 3.05 pack with 2 sessions of 262,144 tokens. Other machines are not supported. |
 | Download | About 107 GB (the 4.05 pack). The 3.05 pack is about 85 GB, the 4.18 pack about 122 GB. |
 | Disk | About 110 GB for the pack (90 GB for 3.05, 125 GB for 4.18), plus up to 200 GiB (215 GB) for the conversation cache. Use an SSD. |
-| Time | One command: the pack download, plus about 1 to 2 minutes (it downloads the server and four plugins). Steps 3 to 6 by hand: the download, plus a source build with ROCm 10.2+. |
+| Time | One command: the pack download, plus about 1 to 2 minutes (it downloads the server and five plugins). Steps 3 to 6 by hand: the download, plus a source build with ROCm 10.2+. |
 
 ## One command
 

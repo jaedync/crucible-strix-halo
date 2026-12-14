@@ -718,8 +718,11 @@ def test_selftest_cpu_accepts_format2_release_bundle_and_rejects_version_mismatc
         bundle.installed_path(root / "build", name).chmod(0o755)
     (root / "build/engine/release.json").write_text(json.dumps({**manifest, "format": 2, "asset": arc.name}) + "\n")
     assert not (root / "build/engine/crucible").exists()
+    assert (root / "build/lib/libcrucible_deepseekv41.so").is_file()
     assert selftest.cpu("0.44.26", root, root / "build/engine/crucible") == 0
     assert selftest.cpu("0.44.27", root, root / "build/engine/crucible") == 1
+    (root / "build/lib/libcrucible_deepseekv41.so").unlink()
+    assert selftest.cpu("0.44.26", root, root / "build/engine/crucible") == 1
 
 
 def test_update_sh_backs_up_and_restores_build_crucible_and_passes_engine_crucible_to_default_make(repo):

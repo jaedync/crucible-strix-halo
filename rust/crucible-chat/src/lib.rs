@@ -5,6 +5,7 @@
 //! the docs so a reader can find the original.
 
 pub mod content;
+pub mod deepseekv41;
 pub mod glm5next;
 pub mod inkling2;
 pub mod pyjson;
