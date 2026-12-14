@@ -367,8 +367,8 @@ inline void EnqueueSlotBatch(const Inkling2DeviceWeights& dw, const std::vector<
     const bool grouped = rows <= kMaxGroupedSlots && (packed_tiles || exl3_tiles);
     const bool wide_groups = !lw.exl3_experts || exl3_wide;
     const bool k4_grouped = !crucible::NumericsExact() && grouped && exl3_wide && lw.exl3_experts &&
-                            lw.exl3_moe_min_k == 4 && lw.exl3_moe_max_k == 4 && (d % 1152) == 0 &&
-                            (g.moe_inter % 1152) == 0;
+                            lw.exl3_moe_min_k == 4 && lw.exl3_moe_max_k == 4 &&
+                            d >= 1152 && g.moe_inter >= 1152 && (d % 1152) == 0 && (g.moe_inter % 1152) == 0;
     const int bound = grouped ? GroupExpertInputs(ws, rows, wide_groups, stream, exl3_wide) : 0;
     auto project = [&](bool down) {
       const float* x = down ? (k4_grouped ? ws.expert_gu : ws.expert_act) : (grouped ? ws.expert_out : ws.mlp_in);

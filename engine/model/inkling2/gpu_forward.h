@@ -373,7 +373,6 @@ inline void EnqueueForwardBody(
     const size_t gu_bytes_o = CheckedMul4(size_t(ws.max_tokens), size_t(g.top_k),
                                           size_t(2 * g.moe_inter), sizeof(float));
     const size_t xh_need_o = CheckedMul3(size_t(n_tokens), size_t(q_dim), sizeof(__half));
-    bool fused_post_attn = false;
     if (!crucible::NumericsExact() && n_tokens >= 64 && lw.wo.IsExl3() && (q_dim % 128) == 0 && (d % 128) == 0 &&
         xh_need_o <= gu_bytes_o) {
       Exl3ProjectionBatch obatch;
@@ -403,16 +402,14 @@ inline void EnqueueForwardBody(
       RunInkling2Linear(lw.wo, ws.attn_gated, n_tokens, d, ws.o_lin, ws, stream);
     }
     const int d_blocks = (d + 255) / 256;
-    if (!fused_post_attn) {
-      InklingPostAttnConvResidualKernel<<<dim3(d_blocks, n_tokens), 256, 0, stream>>>(
-          ws.o_lin, lw.post_attn_conv, conv_slot.attn, ws.h_cur,
-          n_tokens, d, g.sconv_kernel, step.is_boundary, ws.residual,
-          (verify && hist_len > 0) ? verify->Rows(st, conv_slot.attn, false) : nullptr);
-      if (!verify && n_tokens > 1 && hist_len > 0) {
-        update_conv(ws.o_lin, conv_slot.attn, d);
-      }
-      HIP_OK(hipGetLastError());
+    InklingPostAttnConvResidualKernel<<<dim3(d_blocks, n_tokens), 256, 0, stream>>>(
+        ws.o_lin, lw.post_attn_conv, conv_slot.attn, ws.h_cur,
+        n_tokens, d, g.sconv_kernel, step.is_boundary, ws.residual,
+        (verify && hist_len > 0) ? verify->Rows(st, conv_slot.attn, false) : nullptr);
+    if (!verify && n_tokens > 1 && hist_len > 0) {
+      update_conv(ws.o_lin, conv_slot.attn, d);
     }
+    HIP_OK(hipGetLastError());
     if (step.is_boundary) ++n_blocks;
 
     // 8. MLP Prep (AttnRes + ctrl_mlp + mlp_norm) + FP32 Top-K Router (n_shared_experts = 0).
@@ -457,8 +454,13 @@ inline void EnqueueForwardBody(
     const bool k4_uniform = !exact && lw.exl3_experts && lw.exl3_moe_min_k == 4 && lw.exl3_moe_max_k == 4 &&
                             (d % 128) == 0 && (g.moe_inter % 128) == 0;
     const bool k4_grouped = k4_uniform && !exl3_wmma_ok && grouped && exl3_wide && n_tokens <= 8 &&
+                            d >= 1152 && g.moe_inter >= 1152 &&
                             (d % 1152) == 0 && (g.moe_inter % 1152) == 0;
-    const bool k4_row1 = k4_uniform && !grouped && n_tokens == 1;
+    const bool k4_row1 = k4_uniform && !grouped && n_tokens == 1 &&
+                         d >= 256 && g.moe_inter >= 256 &&
+                         size_t(std::max(d, g.moe_inter)) * sizeof(__half) <= 49152u &&
+                         ((d >> 4) % crucible::kPrefetch) == 0 &&
+                         ((g.moe_inter >> 4) % crucible::kPrefetch) == 0;
     const int bound = exl3_wmma_ok
                           ? GroupExpertInputsWmma(ws, slots, exl3_wmma128 ? 128 : 32, stream)
                           : (grouped ? GroupExpertInputs(ws, slots, wide_groups, stream, exl3_wide && n_tokens <= 8)
@@ -481,10 +483,12 @@ inline void EnqueueForwardBody(
         LaunchRoutedExl3K4Grouped(lw.exl3_experts, x, y, slots, in, down ? d : g.moe_inter, down,
                                   ws.groups, bound, down && fuse_act_k4, g.mlp_gate_softcap, g.mlp_up_softcap,
                                   bf16_act_rounding, stream);
-      } else if (k4_row1 &&
-                 LaunchRoutedExl3K4Row1(lw.exl3_experts, ws.top_k_idx, x, y, slots, in, down ? d : g.moe_inter,
-                                        down, down && fuse_act_k4, g.mlp_gate_softcap, g.mlp_up_softcap,
-                                        bf16_act_rounding, stream)) {
+      } else if (k4_row1) {
+        if (!LaunchRoutedExl3K4Row1(lw.exl3_experts, ws.top_k_idx, x, y, slots, in, down ? d : g.moe_inter,
+                                    down, down && fuse_act_k4, g.mlp_gate_softcap, g.mlp_up_softcap,
+                                    bf16_act_rounding, stream)) {
+          throw std::logic_error("inkling2: LaunchRoutedExl3K4Row1 precondition mismatch");
+        }
       } else if (lw.exl3_experts) {
         LaunchRoutedExl3(lw.exl3_experts, ws.top_k_idx, x, y, slots, g.top_k, in,
                           down ? d : g.moe_inter, down, stream, grouped ? ws.groups : nullptr, bound, exl3_wide);

@@ -375,6 +375,21 @@ void TestUpload(const fs::path& dir, bool hybrid) {
       }
       restore_exact();
       std::puts("PASS: Inline verify staging (CRUCIBLE_EXACT=1) and ForwardVerifySlotBatchOnDevice (B=4,8) parity");
+
+      // C1 regression: d = 128, moe_inter = 128 with uniform K = 4 experts under CRUCIBLE_EXACT=0 must NOT
+      // skip InklingMoeSoftcapActKernel when LaunchRoutedExl3K4Row1 preconditions (A >= 16) are unmet.
+      setenv("CRUCIBLE_EXACT", "0", 1);
+      ink::Inkling2DeviceState st_c1_ser(g, g.max_context), st_c1_blk(g, g.max_context);
+      const std::vector<int> c1_toks{7, 3, 6, 9};
+      const auto c1_blk = ink::ForwardTokensGpu(dw, c1_toks, st_c1_blk, wide_ws, true);
+      std::vector<float> c1_ser;
+      for (int tok : c1_toks) {
+        const auto row = ink::ForwardTokensGpu(dw, {tok}, st_c1_ser, wide_ws, true);
+        c1_ser.insert(c1_ser.end(), row.begin(), row.end());
+      }
+      assert(c1_blk.size() == c1_ser.size() && std::memcmp(c1_blk.data(), c1_ser.data(), c1_blk.size() * sizeof(float)) == 0);
+      restore_exact();
+      std::puts("PASS: C1 regression (d=128, moe_inter=128, K=4 experts under CRUCIBLE_EXACT=0 serial==bulk)");
     }
   }
 }

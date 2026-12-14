@@ -157,7 +157,8 @@ inline bool CanGpuSample(const crucible::sampling::Options& o, const crucible::s
   if (pen.Active() || o.Penalized()) return false;
   if (!o.HostDraw()) return true;  // Exact GPU argmax matches host bit-for-bit.
   if (crucible::NumericsExact()) return false;
-  return o.temperature > 0.0 && o.top_k == 0 && o.top_p == 1.0 && o.min_p == 0.0;
+  return o.temperature > 0.0 && static_cast<float>(o.temperature) > 0.0f &&
+         o.top_k == 0 && o.top_p == 1.0 && o.min_p == 0.0;
 }
 
 inline int CheckGpuSampledToken(int tok) {
