@@ -435,7 +435,7 @@ pub fn prepare_serve_with(
             let mut chosen_reserve_mib = rec.host_reserve_mib;
             let mut ple_margin_note: Option<String> = None;
             if ple_host_active && fp.ple_bytes > 0 && !flags.has_dflash {
-                let eff_streams = flags.explicit_streams.unwrap_or(rec.streams);
+                let eff_streams = flags.explicit_streams.unwrap_or(rec.streams).max(0);
                 let eff_ctx = flags.explicit_ctx.unwrap_or(if inject_ctx { rec.ctx } else { CTX_DEFAULT });
                 // Only charge short slots when the final argv requests them. Fixed state and bounded
                 // MTP do not scale with context. SlotContext adds one verify span to each short slot.
@@ -445,8 +445,11 @@ pub fn prepare_serve_with(
                 let short_ctx = short_ctx.clamp(0, full_ctx) + crate::sched::batch::PASS_ROWS;
                 let short = short.clamp(0, eff_streams);
                 let full = eff_streams - short;
-                let slots_bytes = (full as u64) * storage.serve_slot_bytes(fp.is_qwen4, full_ctx, full_ctx)
-                    + (short as u64) * storage.serve_slot_bytes(fp.is_qwen4, short_ctx, full_ctx);
+                let slots_bytes = (full as u64)
+                    .saturating_mul(storage.serve_slot_bytes(fp.is_qwen4, full_ctx, full_ctx))
+                    .saturating_add(
+                        (short as u64).saturating_mul(storage.serve_slot_bytes(fp.is_qwen4, short_ctx, full_ctx)),
+                    );
                 let available_for_cache_and_reserve_mib = uma_fit::effective_budget_bytes(host)
                     .map(|budget| budget.saturating_sub(fp.weights_bytes).saturating_sub(slots_bytes) / (1u64 << 20));
                 let margin_gib =

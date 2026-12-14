@@ -34,10 +34,20 @@ inline constexpr bool MoeSgSupportedWidths(int kr, int ks) {
   return false;
 }
 
+// Split-routed layers (kr != kr_dn, e.g. Vemloir Split(3, 5, 8) or Split(35, 5, 8)) must route fail-closed to
+// MoeFusedKernelWide because stream-grid kernels decode gate/up and down with one routed width kr.
+inline constexpr bool MoeSgSupportedWidths(int kr, int kr_dn, int ks) {
+  return kr == kr_dn && MoeSgSupportedWidths(kr, ks);
+}
+
 // Mode 12 and 13 support all multi-K stream-grid width pairs; legacy mode 3 keeps (4, 6) only.
 inline constexpr bool MoeSgModeSupportsWidths(int mode, int kr, int ks) {
   if (mode == kMoeB128Hold || mode == kMoeB128Stage) return MoeSgSupportedWidths(kr, ks);
   return mode == kMoeB128Stream && kr == 4 && ks == 6;
+}
+
+inline constexpr bool MoeSgModeSupportsWidths(int mode, int kr, int kr_dn, int ks) {
+  return kr == kr_dn && MoeSgModeSupportsWidths(mode, kr, ks);
 }
 
 // Steps in flight for routed width `kr` in unfused MoeSgKernel (must divide both kHidden/64 and kMoeInter/64).
@@ -117,9 +127,10 @@ inline constexpr bool MoeB128UsesSgStage(int mode, int pass_rows) {
 // ablation, loop adapter, or nonfinite route probe) enter MoeSgStageKernel; all other cases fall back cleanly.
 inline constexpr bool MoeSgStageEligible(int mode, int pass_rows, int kr, int ks, int cache, bool native_fp8_bf16,
                                          bool layer_fp8, bool route_dump, bool ecount, bool abl_mlp, bool loop_active,
-                                         bool debug_nonfinite) {
-  return MoeB128UsesSgStage(mode, pass_rows) && MoeSgSupportedWidths(kr, ks) && cache == 4 && !native_fp8_bf16 &&
-         !layer_fp8 && !route_dump && !ecount && !abl_mlp && !loop_active && !debug_nonfinite;
+                                         bool debug_nonfinite, int kr_dn = -1) {
+  return (kr_dn < 0 || kr == kr_dn) && MoeB128UsesSgStage(mode, pass_rows) && MoeSgSupportedWidths(kr, ks) &&
+         cache == 4 && !native_fp8_bf16 && !layer_fp8 && !route_dump && !ecount && !abl_mlp && !loop_active &&
+         !debug_nonfinite;
 }
 
 // The modes that launch MoeSgKernel or MoeSgStageKernel need the stream-grid control words.

@@ -14,7 +14,8 @@ namespace crucible {
 namespace {
 template <int R>
 bool LaunchMoeQ4OrSg(int pass_rows, const MoeFusedLaunchArgs& a) {
-  if (a.moe_b128 == 0 || a.cache != 4 || a.kr != 4 || a.ks != 6) return false;
+  const int kr_dn = a.kr_dn ? a.kr_dn : a.kr;
+  if (a.moe_b128 == 0 || a.cache != 4 || a.kr != 4 || kr_dn != 4 || a.ks != 6) return false;
   if (a.moe_ib == 20) {
     hipLaunchKernelGGL((MoeQ4Kernel<R, 4, 5, 0>), dim3(a.n_gu + a.n_dn), dim3(160),
                        MoeFusedLds(R, 0, a.gu_lds, a.dn_lds), 0, a.gu, a.gu_items, a.n_gu, a.dn, a.dn_items, a.n_dn,

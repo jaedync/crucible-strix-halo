@@ -43,11 +43,23 @@ int main() {
   for (auto [kr, ks] : std::initializer_list<std::pair<int, int>>{
            {4, 6}, {4, 8}, {5, 8}, {6, 8}, {3, 7}, {35, 7}, {4, 7}}) {
     assert(MoeSgSupportedWidths(kr, ks));
+    assert(MoeSgSupportedWidths(kr, kr, ks));
     assert(MoeSgModeSupportsWidths(12, kr, ks) && MoeSgModeSupportsWidths(13, kr, ks));
+    assert(MoeSgModeSupportsWidths(12, kr, kr, ks) && MoeSgModeSupportsWidths(13, kr, kr, ks));
     assert(MoeSgModeSupportsWidths(3, kr, ks) == (kr == 4 && ks == 6));
+    assert(MoeSgModeSupportsWidths(3, kr, kr, ks) == (kr == 4 && ks == 6));
     assert(!MoeSgModeSupportsWidths(0, kr, ks) && !MoeSgModeSupportsWidths(1, kr, ks) &&
            !MoeSgModeSupportsWidths(2, kr, ks));
+    // Split-routed layers (kr != kr_dn) must route fail-closed out of MoeSg even when (kr, ks) is supported.
+    const int diff_dn = kr == 5 ? 4 : 5;
+    assert(!MoeSgSupportedWidths(kr, diff_dn, ks));
+    assert(!MoeSgModeSupportsWidths(3, kr, diff_dn, ks) && !MoeSgModeSupportsWidths(12, kr, diff_dn, ks) &&
+           !MoeSgModeSupportsWidths(13, kr, diff_dn, ks));
   }
+  // Vemloir Flash-Next split-routed widths Split(3, 5, 8) and Split(35, 5, 8) never enter stream-grid MoE.
+  assert(!MoeSgSupportedWidths(3, 5, 8) && !MoeSgSupportedWidths(35, 5, 8));
+  assert(!MoeSgModeSupportsWidths(12, 3, 5, 8) && !MoeSgModeSupportsWidths(13, 3, 5, 8));
+  assert(!MoeSgModeSupportsWidths(12, 35, 5, 8) && !MoeSgModeSupportsWidths(13, 35, 5, 8));
   for (auto [kr, ks] : std::initializer_list<std::pair<int, int>>{
            {3, 5}, {2, 6}, {25, 6}, {3, 6}, {4, 5}, {25, 5}, {5, 6}, {6, 6}, {7, 8}, {8, 8}}) {
     assert(!MoeSgSupportedWidths(kr, ks));

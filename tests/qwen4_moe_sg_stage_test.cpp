@@ -328,7 +328,16 @@ void TestEligibilityAndFallbacks() {
   for (auto [kr, ks] : supported_k) {
     for (int r = 1; r <= kMoeSgStageMaxR; ++r) {
       assert(MoeSgStageEligible(kMoeB128Stage, r, kr, ks, 4, false, false, false, false, false, false, false));
+      assert(MoeSgStageEligible(kMoeB128Stage, r, kr, ks, 4, false, false, false, false, false, false, false, kr));
+      // Split-routed layers (kr != kr_dn) must never enter MoeSgStageKernel even when (kr, ks) is supported.
+      const int diff_dn = kr == 5 ? 4 : 5;
+      assert(!MoeSgStageEligible(kMoeB128Stage, r, kr, ks, 4, false, false, false, false, false, false, false, diff_dn));
     }
+  }
+  // Vemloir Flash-Next Split(3, 5, 8) and Split(35, 5, 8) never enter MoeSgStageKernel.
+  for (int r = 1; r <= kMoeSgStageMaxR; ++r) {
+    assert(!MoeSgStageEligible(kMoeB128Stage, r, 3, 8, 4, false, false, false, false, false, false, false, 5));
+    assert(!MoeSgStageEligible(kMoeB128Stage, r, 35, 8, 4, false, false, false, false, false, false, false, 5));
   }
   // R outside 1..4 falls back (R = 5..32 use unfused MoeSgKernel).
   for (int r : {0, 5, 6, 8, 12, 16, 32}) {

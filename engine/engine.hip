@@ -2507,7 +2507,15 @@ class Engine {
     return G.moe_uniform_k && G.kr == G.kr_dn &&
            MoeSgStageEligible(moe_b128_, R, G.kr, G.ks, G.gu.cache, m_.native_fp8_bf16, layer_fp8,
                               route_dump_ != nullptr, ecount_ != nullptr, AblMlp(li) != nullptr,
-                              loop_active_passes_ > 0, kDebugNonfinite);
+                              loop_active_passes_ > 0, kDebugNonfinite, G.kr_dn);
+  }
+
+  // Unfused stream-grid MoE (R = 2..32): requires uniform routed widths (kr == kr_dn) so split-routed layers
+  // (e.g. Vemloir Split(3, 5, 8) / Split(35, 5, 8)) always route fail-closed to MoeFusedKernelWide.
+  bool MoeSgOn(const LayerGroups& G, int pass_rows) const {
+    return G.moe_uniform_k && G.kr == G.kr_dn && G.gu.cache == 4 &&
+           MoeB128UsesStreamGrid(moe_b128_, pass_rows) &&
+           MoeSgModeSupportsWidths(moe_b128_, G.kr, G.kr_dn, G.ks);
   }
 
   void MoeSgStage(const Layer& L, const LayerGroups& G, int R) {
@@ -2556,8 +2564,7 @@ class Engine {
   void MoeFusedR(const LayerGroups& G, int pass_rows) {
     const MoeWidths w = MoeWidths::Split(G.kr, G.kr_dn, G.ks);
     if constexpr (R <= kMaxRows) {
-      if (G.moe_uniform_k && w.UniformRouted() && G.gu.cache == 4 && MoeB128UsesStreamGrid(moe_b128_, pass_rows) &&
-          MoeSgModeSupportsWidths(moe_b128_, G.kr, G.ks)) {
+      if (MoeSgOn(G, pass_rows)) {
         MoeSgLaunch<R>(G, pass_rows);
         return;
       }
@@ -2614,7 +2621,7 @@ class Engine {
     // CRUCIBLE_MOE_B128 (moe_b128.h, bitwise equal): K4 routed and K6 shared experts, cache policy 4, full
     // staging. 1: the B64 body on the engine items; 2: the Q4 body on the 20-block items of BuildLayer.
     if constexpr (KR == 4) {
-      if (moe_b128_ != 0 && G.ks == 6 && G.gu.cache == 4) {
+      if (moe_b128_ != 0 && G.kr_dn == 4 && G.ks == 6 && G.gu.cache == 4) {
         if (G.moe_ib == 20) {
           hipLaunchKernelGGL((MoeQ4Kernel<R, 4, 5, 0>), dim3(G.gu.nitems + G.dn.nitems), dim3(160),
                              MoeFusedLds(R, 0, G.gu.lds, G.dn.lds), 0, G.gu.d_jobs, G.gu.d_items, G.gu.nitems,
@@ -2653,8 +2660,7 @@ class Engine {
 #ifdef MODULAR_BUILD
     const int r = std::min(R, kMaxRows);
     const MoeWidths w = MoeWidths::Split(G.kr, G.kr_dn, G.ks);
-    if (G.moe_uniform_k && w.UniformRouted() && G.gu.cache == 4 && MoeB128UsesStreamGrid(moe_b128_, R) &&
-        MoeSgModeSupportsWidths(moe_b128_, G.kr, G.ks)) {
+    if (MoeSgOn(G, R)) {
       LaunchMoeSgModeModular(r, moe_b128_, G.kr, G.ks, G.gu.d_jobs, G.dn.d_jobs, moe_sg_ctl_, R, moe_top_k_);
       return;
     }
