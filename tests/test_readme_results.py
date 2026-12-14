@@ -91,7 +91,9 @@ class ReadmeResultsTest(unittest.TestCase):
     def test_sweep_charts_from_results_json_and_detects_stale_svg(self):
         import readme_charts as rc
         sweep = rc.load_sweep(ROOT / "docs/results.json")
-        self.assertEqual(sweep["release"], "v0.44.22")
+        self.assertRegex(sweep["release"], r"^v\d+\.\d+\.\d+$")
+        known_releases = {r["release"] for r in rr.load_releases(ROOT / "docs/releases.tsv")}
+        self.assertIn(sweep["release"], known_releases)
         self.assertEqual(len(sweep["families"]), 4)
         rows = rr.load(ROOT / "docs/results.tsv")
         version = (ROOT / "VERSION").read_text(encoding="utf-8").strip()
