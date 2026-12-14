@@ -349,7 +349,7 @@ def view_problems(root, version):
         text = readme.read_text()
         want = render_targets(readme, root / "docs/LONG_CONTEXT.md", rows, version)
         want[root / "docs/HISTORY.md"] = history(rows)
-        for name, svg in readme_charts.files(rows, version).items():
+        for name, svg in readme_charts.files(rows, version, sweep_path=root / "docs/results.json").items():
             want[root / "docs/img" / name] = svg
     except (DataError, OSError) as e:
         return [f"the view cannot be made: {e}"]
@@ -604,7 +604,8 @@ def main(argv=None):
         version = version.strip().removeprefix("v")
         want = render_targets(readme, long_doc, rows, version)
         want[Path(args.history)] = history(rows)
-        for name, text in readme_charts.files(rows, version).items():
+        sweep_path = Path(args.data).resolve().parent / "results.json"
+        for name, text in readme_charts.files(rows, version, sweep_path=sweep_path).items():
             want[Path(args.img) / name] = text
     except DataError as e:
         print(f"readme_results: {e}", file=sys.stderr)

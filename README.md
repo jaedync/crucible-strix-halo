@@ -5,10 +5,10 @@ It serves OpenAI and Anthropic APIs with speculative decoding and a memory and S
 
 | Model family | Formats and memory | Latest speed (greedy / vendor-sampled) |
 |---|---|---|
-| **Qwen4-35B-A3B** | EXL3 (4.08 HQ, 5.05 bpw), FP8, opt-in `q8-q4_1` KV · 96 to 128 GB · 1M | [Guide](docs/QWEN4.md) · `4.08 HQ` (`v0.44.20` `q8-q4_1` KV: `-9.65 GiB` vs `q8` at `C=16 256K`, `12/12` `32K`/`128K` NIAH, `128K` prefill `-4.6%`; `v0.44.16` BF16 GDN: `449.4` sampled `C=16` `+8.3%` `57.9 ms/pass`, `110.5` `C=1` `+3.0%`, `4,490` `16K` prefill; `v0.44.8` sweep): 4,616 prefill, 138.1 / 121.4 (`C=1`), 386.7 / 370.5 (`C=12`), 399.3 / 383.1 (`C=16`) |
-| **GLM-5.3-Flash** | EXL3 `sc_2.60bpw` (101.4 GiB, vision) · 128 GB · 1M | [Guide](docs/GLM5.md) · `v0.44.13` ABBA: `C=4` MTP-3 `-6.9%` full-16 / `-8.9%` no-stall `ms/pass` (`41.7 tok/s` sampled); `v0.44.10` ABAB: `666` prefill (`16K`, `+9.2%`), `40 s` cold boot; `v0.44.8` sweep: 28.7 / 27.3 (`C=1`), 57.0 / 49.6 (`C=4`) |
-| **Qwen3.8-Flash-Next** | EXL3 ([`turboderp/Qwen3.8-Flash-Next-exl3`](https://huggingface.co/turboderp/Qwen3.8-Flash-Next-exl3): `3.05bpw_h5_ng5`, `4.05bpw_h6_ng6`, `4.18bpw_h6_ng8`) · 96 to 128 GB · 262K / 524K | [Setup](docs/QUICKSTART.md) · `4.05` (`v0.44.15` ABBA: `153.7` `C=8` `+29.1%`, `128.6` `C=4` `+8.9%`, `73.4` `C=1` `+3.1%`, `2,369` `16K` prefill; `v0.44.8` sweep): 90.2 / 82.8 (`C=1`), 142.7 / 132.1 (`C=4`) |
-| **Inkling-2-Mini** | EXL3 (`4.09`, `sc_5.10`), Native NVFP4/MXFP8, `--dflash` · 96 GB | [Benchmarks](docs/BENCHMARKS.md) · `v0.44.21` SAGE `4.09` prefill: `4K` `1,126` (`+38%`), `16K` `1,030` (`+38%`), `32K` `907` (`+34%`); `v0.44.19`: `B=8` `--dflash` `158.7` / `151.0` (`+82%` / `+92%`), `B=1` `--dflash` `103.7` (`142.3` math); `v0.44.18`: `B=8` OpenAI `156.0` / `159.7`, `B=1` AR `49.8` |
+| **Qwen4-35B-A3B** | EXL3 (4.08 HQ, 5.05 bpw), FP8, opt-in `q8-q4_1` KV · 96 to 128 GB · 1M | [Guide](docs/QWEN4.md) · `4.08 HQ` (`v0.44.22` sweep): `4,389 / 4,517 / 4,449` prefill (`4K/16K/32K`), `113.5 / 108.0` (`C=1`), `374.9 / 393.8` (`C=12`), `439.4 / 449.3` (`C=16`); `q8-q4_1` KV (`-9.65 GiB` at `C=16 256K`) |
+| **GLM-5.3-Flash** | EXL3 `sc_2.60bpw` (101.4 GiB, vision) · 128 GB · 1M | [Guide](docs/GLM5.md) · `sc_2.60bpw` (`v0.44.22` sweep): `676` prefill (`16K`), `23.1 / 20.4` (`C=1` MTP-3), `39.0 / 35.5` (`C=4` MTP-3, `161.1 ms/pass` sampled), `31 s` load |
+| **Qwen3.8-Flash-Next** | EXL3 ([`turboderp/Qwen3.8-Flash-Next-exl3`](https://huggingface.co/turboderp/Qwen3.8-Flash-Next-exl3): `3.05bpw_h5_ng5`, `4.05bpw_h6_ng6`, `4.18bpw_h6_ng8`) · 96 to 128 GB · 262K / 524K | [Setup](docs/QUICKSTART.md) · `4.05` (`v0.44.22` sweep): `2,268 / 2,263` prefill (`16K/32K`), `70.9 / 72.4` (`C=1`), `126.8 / 128.6` (`C=4`), `162.1 / 154.4` (`C=8`) |
+| **Inkling-2-Mini** | EXL3 (`4.09`, `sc_5.10`), Native NVFP4/MXFP8, `--dflash` · 96 GB | [Benchmarks](docs/BENCHMARKS.md) · `SAGE 4.09` + `--dflash` (`v0.44.22` sweep): `1,108 / 1,024 / 900` prefill (`4K/16K/32K`), `49.0 / 48.5` (`B=1` AR), `88.8 / 85.0` (`B=1` `--dflash`; `142.0 / 134.9` math), `153.6 / 147.0` (`B=8` `--dflash`) |
 | **Source-build** | Qwen4-27B, HY4-Flash | [Benchmarks](docs/BENCHMARKS.md) · [Changelog](CHANGELOG.md) · [Architecture](docs/ARCHITECTURE.md) |
 
 ## Install and serve
@@ -61,20 +61,22 @@ See all measured arms, watts, and clocks in [Benchmarks](docs/BENCHMARKS.md).
 
 ## Benchmarks
 
-### Qwen4-35B-A3B
+### Unified v0.44.22 sweep (all four families)
 
 <p>
-<picture><source media="(prefers-color-scheme: dark)" srcset="docs/img/qwen4-prefill-by-context-dark.svg"><img src="docs/img/qwen4-prefill-by-context-light.svg" width="412" alt="Line chart: Qwen4-35B-A3B: Prefill (whole-prompt avg), average over the whole prompt (median of the 3 workloads (prose, code, copy), 1 run each; performance profile, ROCm 7.2.4) in tokens per second: 5.05 bpw from 3,358 at 4K to 1,908 at 1M; FP8 from 1,385 at 4K to 1,059 at 1M. v0.42.6, Dec 4, 2026."></picture>
-<picture><source media="(prefers-color-scheme: dark)" srcset="docs/img/qwen4-decode-by-context-dark.svg"><img src="docs/img/qwen4-decode-by-context-light.svg" width="412" alt="Line chart: Qwen4-35B-A3B: Decode at depth, greedy decode speed at this context depth (5.05 bpw · K8 MTP + lookup, --spec 7 --lookup 7), in tokens per second: copy from 178.3 at 4K to 140.5 at 1M; code from 107.7 at 4K to 73.7 at 1M; prose from 69.4 at 4K to 55.6 at 1M. v0.42.6, Dec 4, 2026."></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset="docs/img/sweep-decode-c1-dark.svg"><img src="docs/img/sweep-decode-c1-light.svg" width="412" alt="Grouped bar chart: Single-stream decode throughput (greedy vs vendor-sampled), in tokens per second: Qwen4 4.08 (C=1) 113.5 greedy / 108.0 sampled; Flash-Next 4.05 (C=1) 70.9 greedy / 72.4 sampled; Inkling-2 4.09 (B=1) 88.8 greedy / 85.0 sampled; GLM-5.3 2.60 (C=1) 23.1 greedy / 20.4 sampled. v0.44.22, Dec 13, 2026."></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset="docs/img/sweep-decode-batch-dark.svg"><img src="docs/img/sweep-decode-batch-light.svg" width="412" alt="Grouped bar chart: Multi-stream decode throughput (greedy vs vendor-sampled), in tokens per second: Qwen4 4.08 (C=16) 439.4 greedy / 449.3 sampled; Flash-Next 4.05 (C=8) 162.1 greedy / 154.4 sampled; Inkling-2 4.09 (B=8) 153.6 greedy / 147.0 sampled; GLM-5.3 2.60 (C=4) 39.0 greedy / 35.5 sampled. v0.44.22, Dec 13, 2026."></picture>
 </p>
 
-<sub>As of v0.42.6 (Dec 4, 2026): Radeon 8060S, performance, greedy, `--spec 7 --lookup 7`.</sub>
+<p>
+<picture><source media="(prefers-color-scheme: dark)" srcset="docs/img/sweep-prefill-16k-dark.svg"><img src="docs/img/sweep-prefill-16k-light.svg" width="412" alt="Bar chart: Cold 16K prefill throughput across four model families, in tokens per second: Qwen4-35B 4.08 HQ 4,517; Flash-Next 4.05bpw 2,268; Inkling-2 SAGE 4.09 1,024; GLM-5.3 sc_2.60bpw 676. v0.44.22, Dec 13, 2026."></picture>
+</p>
 
-`v0.44.16` (`4.08 HQ`): 449.4 (`C=16`, `57.9 ms`, `+8.3%`), 110.5 (`C=1`), 4,490 `16K`; `v0.44.8`: 4,616, 138.1 / 121.4 ([Qwen4](docs/QWEN4.md)).
+<sub>As of v0.44.22 (Dec 13, 2026): Radeon 8060S, ROCm 10.2, performance, greedy and vendor-sampled.</sub>
 
-### GLM-5.3-Flash
-
-`v0.44.13` (`sc_2.60bpw`): `-8.9%` `C=4` `ms/pass` (`41.7`); `v0.44.10`: 666 `16K`; `v0.44.8`: 28.7 / 27.3 (`C=1`), 57.0 / 49.6 (`C=4`) ([GLM5](docs/GLM5.md)).
+[Qwen4](docs/QWEN4.md) (`4.08 HQ`): 439.4 / 449.3 (`C=16`), 4,517 `16K`.
+[GLM5](docs/GLM5.md) (`sc_2.60bpw`): 39.0 / 35.5 (`C=4`), 676 `16K`.
+Inkling-2 (`SAGE 4.09`): 153.6 / 147.0 (`B=8`), 1,024 `16K` ([results.json](docs/results.json)).
 
 ### Qwen3.8-Flash-Next
 
@@ -108,7 +110,7 @@ See all measured arms, watts, and clocks in [Benchmarks](docs/BENCHMARKS.md).
 <sub>As of v0.40.0 (Nov 27, 2026): median of 6 texts (decode: mean, 3 runs a text), balanced.</sub>
 <!-- results:end table -->
 
-`v0.44.15` (`4.05`): 153.7 (`C=8`, `+29%`), 128.6 (`C=4`, `+8.9%`), 73.4 (`C=1`, `+3.1%`), 2,369 `16K`. [Benchmarks](docs/BENCHMARKS.md) · [Long context](docs/LONG_CONTEXT.md) · [Method](docs/RESULTS.md) · [Rivals](docs/RIVALS.md)
+`v0.44.22` (`4.05`): 162.1 / 154.4 (`C=8`), 126.8 / 128.6 (`C=4`), 70.9 / 72.4 (`C=1`), 2,268 `16K`. [Benchmarks](docs/BENCHMARKS.md) · [Long context](docs/LONG_CONTEXT.md) · [Method](docs/RESULTS.md) · [Rivals](docs/RIVALS.md)
 
 ## Features
 

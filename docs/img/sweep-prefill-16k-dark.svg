@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 480 286" width="480" height="286" role="img" aria-label="Bar chart: Cold 16K prefill throughput across four model families, in tokens per second: Qwen4-35B 4.08 HQ 4,517; Flash-Next 4.05bpw 2,268; Inkling-2 SAGE 4.09 1,024; GLM-5.3 sc_2.60bpw 676. v0.44.22, Dec 13, 2026." font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif">
+<title>Bar chart: Cold 16K prefill throughput across four model families, in tokens per second: Qwen4-35B 4.08 HQ 4,517; Flash-Next 4.05bpw 2,268; Inkling-2 SAGE 4.09 1,024; GLM-5.3 sc_2.60bpw 676. v0.44.22, Dec 13, 2026.</title>
+<rect x="0.5" y="0.5" width="479" height="285" rx="6" fill="#0d1117" stroke="#30363d"/>
+<text x="16" y="27" font-size="16" font-weight="600" fill="#e6edf3">Cold 16K prefill by model family</text>
+<text x="464" y="27" font-size="14" text-anchor="end" fill="#9198a1">tok/s</text>
+<text x="16" y="46" font-size="13.5" fill="#9198a1">v0.44.22 · Dec 13, 2026 · ROCm 10.2 · performance</text>
+<rect x="16.0" y="57" width="11" height="11" rx="2" fill="#f0875a"/>
+<text x="32.0" y="67" font-size="13" fill="#e6edf3">Cold 16K prefill (cache=0)</text>
+<line x1="166.0" y1="82" x2="166.0" y2="252" stroke="#21262d" stroke-width="1"/>
+<text x="166.0" y="271" font-size="13" text-anchor="middle" fill="#9198a1">0</text>
+<line x1="217.6" y1="82" x2="217.6" y2="252" stroke="#21262d" stroke-width="1"/>
+<text x="217.6" y="271" font-size="13" text-anchor="middle" fill="#9198a1">1,000</text>
+<line x1="269.2" y1="82" x2="269.2" y2="252" stroke="#21262d" stroke-width="1"/>
+<text x="269.2" y="271" font-size="13" text-anchor="middle" fill="#9198a1">2,000</text>
+<line x1="320.8" y1="82" x2="320.8" y2="252" stroke="#21262d" stroke-width="1"/>
+<text x="320.8" y="271" font-size="13" text-anchor="middle" fill="#9198a1">3,000</text>
+<line x1="372.4" y1="82" x2="372.4" y2="252" stroke="#21262d" stroke-width="1"/>
+<text x="372.4" y="271" font-size="13" text-anchor="middle" fill="#9198a1">4,000</text>
+<line x1="424.0" y1="82" x2="424.0" y2="252" stroke="#21262d" stroke-width="1"/>
+<text x="424.0" y="271" font-size="13" text-anchor="middle" fill="#9198a1">5,000</text>
+<text x="156" y="107.8" font-size="13" font-weight="600" text-anchor="end" fill="#e6edf3">Qwen4-35B 4.08 HQ</text>
+<rect x="166" y="93.2" width="233.1" height="20.0" rx="2" fill="#f0875a"/>
+<text x="405.1" y="107.5" font-size="12.5" font-weight="600" fill="#e6edf3">4,517</text>
+<text x="156" y="150.2" font-size="13" font-weight="600" text-anchor="end" fill="#e6edf3">Flash-Next 4.05bpw</text>
+<rect x="166" y="135.8" width="117.1" height="20.0" rx="2" fill="#f0875a"/>
+<text x="289.1" y="150.1" font-size="12.5" font-weight="600" fill="#e6edf3">2,268</text>
+<text x="156" y="192.8" font-size="13" font-weight="600" text-anchor="end" fill="#e6edf3">Inkling-2 SAGE 4.09</text>
+<rect x="166" y="178.2" width="52.8" height="20.0" rx="2" fill="#f0875a"/>
+<text x="224.8" y="192.6" font-size="12.5" font-weight="600" fill="#e6edf3">1,024</text>
+<text x="156" y="235.2" font-size="13" font-weight="600" text-anchor="end" fill="#e6edf3">GLM-5.3 sc_2.60bpw</text>
+<rect x="166" y="220.8" width="34.9" height="20.0" rx="2" fill="#f0875a"/>
+<text x="206.9" y="235.1" font-size="12.5" font-weight="600" fill="#e6edf3">676</text>
+</svg>

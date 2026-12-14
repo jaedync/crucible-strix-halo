@@ -37,6 +37,7 @@ class ReadmeResultsTest(unittest.TestCase):
             (t / "docs").mkdir()
             shutil.copy2(ROOT / "README.md", t / "README.md")
             shutil.copy2(ROOT / "docs/results.tsv", t / "docs/results.tsv")
+            shutil.copy2(ROOT / "docs/results.json", t / "docs/results.json")
             shutil.copy2(ROOT / "docs/HISTORY.md", t / "docs/HISTORY.md")
             shutil.copy2(ROOT / "docs/LONG_CONTEXT.md", t / "docs/LONG_CONTEXT.md")
             shutil.copytree(ROOT / "docs/img", t / "docs/img")
@@ -85,6 +86,36 @@ class ReadmeResultsTest(unittest.TestCase):
                 rr.render_targets(readme, long_doc, rows, version)
             self.assertIn("docs/LONG_CONTEXT.md", str(ctx2.exception))
             self.assertIn("bogus", str(ctx2.exception))
+
+
+    def test_sweep_charts_from_results_json_and_detects_stale_svg(self):
+        import readme_charts as rc
+        sweep = rc.load_sweep(ROOT / "docs/results.json")
+        self.assertEqual(sweep["release"], "v0.44.22")
+        self.assertEqual(len(sweep["families"]), 4)
+        rows = rr.load(ROOT / "docs/results.tsv")
+        version = (ROOT / "VERSION").read_text(encoding="utf-8").strip()
+        svgs = rc.files(rows, version, sweep_path=ROOT / "docs/results.json")
+        for stem in ("sweep-decode-c1", "sweep-decode-batch", "sweep-prefill-16k"):
+            for theme in ("light", "dark"):
+                name = f"{stem}-{theme}.svg"
+                self.assertIn(name, svgs)
+                self.assertEqual((ROOT / "docs/img" / name).read_text(encoding="utf-8"), svgs[name])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            (t / "docs").mkdir()
+            shutil.copy2(ROOT / "README.md", t / "README.md")
+            shutil.copy2(ROOT / "docs/results.tsv", t / "docs/results.tsv")
+            shutil.copy2(ROOT / "docs/results.json", t / "docs/results.json")
+            shutil.copy2(ROOT / "docs/HISTORY.md", t / "docs/HISTORY.md")
+            shutil.copy2(ROOT / "docs/LONG_CONTEXT.md", t / "docs/LONG_CONTEXT.md")
+            shutil.copytree(ROOT / "docs/img", t / "docs/img")
+            self.assertEqual(rr.view_problems(t, version), [])
+
+            (t / "docs/img/sweep-decode-c1-light.svg").write_text("<svg/>", encoding="utf-8")
+            problems = rr.view_problems(t, version)
+            self.assertTrue(any("sweep-decode-c1-light.svg" in p for p in problems), problems)
 
 
 if __name__ == "__main__":

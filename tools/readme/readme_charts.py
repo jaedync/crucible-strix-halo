@@ -213,23 +213,188 @@ def chart_svg(spec, theme):
     return "\n".join(out) + "\n"
 
 
-def files(rows, version):
+def _sweep_date_words(iso_day):
+    y, m, d = (int(x) for x in iso_day.split("-"))
+    return f"{rr.MONTHS[m - 1]} {d}, {y}"
+
+
+def load_sweep(path):
+    """Load and validate docs/results.json for the 4-family greedy vs vendor-sampled sweep."""
+    import json
+    data = json.loads(Path(path).read_text(encoding="utf-8"))
+    for key in ("release", "date", "rocm_runtime", "platform_profile", "families"):
+        if key not in data:
+            raise rr.DataError(f"{path}: missing required key {key!r}")
+    if not data["families"]:
+        raise rr.DataError(f"{path}: families must be non-empty")
+    return data
+
+
+def sweep_specs(sweep):
+    """Chart specs for the unified 4-family greedy vs vendor-sampled sweep in docs/results.json."""
+    rel = sweep["release"]
+    when = _sweep_date_words(sweep["date"])
+    sub = f"{rel} · {when} · ROCm {sweep['rocm_runtime']} · {sweep['platform_profile']}"
+    fams = sweep["families"]
+
+    c1_rows = [
+        (f["summary_chart"]["c1_label"], [float(f["summary_chart"]["c1_greedy_tok_s"]),
+                                          float(f["summary_chart"]["c1_sampled_tok_s"])])
+        for f in fams
+    ]
+    c1_alt = ("Grouped bar chart: Single-stream decode throughput (greedy vs vendor-sampled), in tokens per second: "
+              + "; ".join(f"{lbl} {v[0]:.1f} greedy / {v[1]:.1f} sampled" for lbl, v in c1_rows)
+              + f". {rel}, {when}.")
+
+    batch_rows = [
+        (f["summary_chart"]["batch_label"], [float(f["summary_chart"]["batch_greedy_tok_s"]),
+                                             float(f["summary_chart"]["batch_sampled_tok_s"])])
+        for f in fams
+    ]
+    batch_alt = ("Grouped bar chart: Multi-stream decode throughput (greedy vs vendor-sampled), in tokens per second: "
+                 + "; ".join(f"{lbl} {v[0]:.1f} greedy / {v[1]:.1f} sampled" for lbl, v in batch_rows)
+                 + f". {rel}, {when}.")
+
+    pf_rows = [
+        (f"{f['summary_chart']['label']} {f['pack']}", [float(f["summary_chart"]["prefill_16k_tok_s"])])
+        for f in fams
+    ]
+    pf_alt = ("Bar chart: Cold 16K prefill throughput across four model families, in tokens per second: "
+              + "; ".join(f"{lbl} {v[0]:,.0f}" for lbl, v in pf_rows)
+              + f". {rel}, {when}.")
+
+    return [
+        {
+            "file": "sweep-decode-c1",
+            "title": "Single-stream decode: greedy vs sampled",
+            "subtitle": sub,
+            "unit": "tok/s",
+            "series_names": ["Greedy (T=0)", "Vendor-sampled"],
+            "rows": c1_rows,
+            "digits": 1,
+            "alt": c1_alt,
+        },
+        {
+            "file": "sweep-decode-batch",
+            "title": "Multi-stream decode: greedy vs sampled",
+            "subtitle": sub,
+            "unit": "tok/s",
+            "series_names": ["Greedy (T=0)", "Vendor-sampled"],
+            "rows": batch_rows,
+            "digits": 1,
+            "alt": batch_alt,
+        },
+        {
+            "file": "sweep-prefill-16k",
+            "title": "Cold 16K prefill by model family",
+            "subtitle": sub,
+            "unit": "tok/s",
+            "series_names": ["Cold 16K prefill (cache=0)"],
+            "rows": pf_rows,
+            "digits": 0,
+            "alt": pf_alt,
+        },
+    ]
+
+
+def grouped_bar_svg(spec, theme):
+    """Horizontal grouped bar chart (1 or 2 series), zero-based axis, deterministic SVG."""
+    c = THEMES[theme]
+    rows = spec["rows"]
+    series_names = spec["series_names"]
+    digits = spec["digits"]
+    n_series = len(series_names)
+    if n_series not in (1, 2):
+        raise ValueError(f"grouped_bar_svg supports 1 or 2 series, got {n_series}")
+
+    left = 166
+    right = 56
+    top = 82
+    bottom = 34
+    ch = H
+    pw = W - left - right
+    ph = ch - top - bottom
+
+    max_val = max(v for _, vals in rows for v in vals)
+    _, x1, step = zero_axis(max_val)
+
+    def px(v):
+        return left + (v / x1) * pw
+
+    out = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {W} {ch}" width="{W}" height="{ch}" role="img" '
+        f'aria-label="{esc(spec["alt"])}" font-family="{FONT}">',
+        f'<title>{esc(spec["alt"])}</title>',
+        f'<rect x="0.5" y="0.5" width="{W - 1}" height="{ch - 1}" rx="6" fill="{c["bg"]}" stroke="{c["border"]}"/>',
+        f'<text x="16" y="27" font-size="16" font-weight="600" fill="{c["text"]}">{esc(spec["title"])}</text>',
+        f'<text x="{W - 16}" y="27" font-size="14" text-anchor="end" fill="{c["muted"]}">{esc(spec["unit"])}</text>',
+        f'<text x="16" y="46" font-size="13.5" fill="{c["muted"]}">{esc(spec["subtitle"])}</text>',
+    ]
+
+    # Legend row below subtitle
+    lx = 16.0
+    for si, sname in enumerate(series_names):
+        col = c[f"s{si}"]
+        out.append(f'<rect x="{lx:.1f}" y="57" width="11" height="11" rx="2" fill="{col}"/>')
+        out.append(f'<text x="{lx + 16:.1f}" y="67" font-size="13" fill="{c["text"]}">{esc(sname)}</text>')
+        lx += 16 + len(sname) * 7.6 + 18
+
+    # Vertical grid lines and bottom x-axis ticks
+    ticks = round(x1 / step)
+    tick_digits = 0 if step >= 1 else 1
+    for i in range(ticks + 1):
+        v = i * step
+        x = px(v)
+        out.append(f'<line x1="{x:.1f}" y1="{top}" x2="{x:.1f}" y2="{top + ph}" stroke="{c["grid"]}" stroke-width="1"/>')
+        out.append(f'<text x="{x:.1f}" y="{top + ph + 19}" font-size="13" text-anchor="middle" fill="{c["muted"]}">'
+                   f'{fmt(v, tick_digits)}</text>')
+
+    # Horizontal bars per category
+    row_h = ph / len(rows)
+    bar_h = 13.0 if n_series == 2 else 20.0
+    bar_gap = 3.0
+    group_h = n_series * bar_h + (n_series - 1) * bar_gap
+    for ridx, (label, vals) in enumerate(rows):
+        gy = top + ridx * row_h + (row_h - group_h) / 2.0
+        cy = gy + group_h / 2.0 + 4.5
+        out.append(f'<text x="{left - 10}" y="{cy:.1f}" font-size="13" font-weight="600" text-anchor="end" '
+                   f'fill="{c["text"]}">{esc(label)}</text>')
+        for si, val in enumerate(vals):
+            by = gy + si * (bar_h + bar_gap)
+            bw = max(2.0, px(val) - left)
+            col = c[f"s{si}"]
+            out.append(f'<rect x="{left}" y="{by:.1f}" width="{bw:.1f}" height="{bar_h:.1f}" rx="2" fill="{col}"/>')
+            out.append(f'<text x="{left + bw + 6:.1f}" y="{by + bar_h / 2.0 + 4.3:.1f}" font-size="12.5" font-weight="600" '
+                       f'fill="{c["text"]}">{fmt(val, digits)}</text>')
+
+    out.append("</svg>")
+    return "\n".join(out) + "\n"
+
+
+def files(rows, version, sweep_path=None):
     """{file name: SVG text} for every chart of the README, light and dark."""
     out = {}
     for spec in rr.chart_specs(rows, version):
         for theme in THEMES:
             out[f'{spec["file"]}-{theme}.svg'] = chart_svg(spec, theme)
+    sp = Path(sweep_path) if sweep_path is not None else (ROOT / "docs/results.json")
+    if sp.is_file():
+        for spec in sweep_specs(load_sweep(sp)):
+            for theme in THEMES:
+                out[f'{spec["file"]}-{theme}.svg'] = grouped_bar_svg(spec, theme)
     return out
 
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--data", default=str(ROOT / "docs/results.tsv"))
+    ap.add_argument("--sweep", default=None, help="optional JSON sweep file (default: sibling results.json if present)")
     ap.add_argument("--out", default=str(ROOT / "docs/img"))
     ap.add_argument("--version", default=None, help="the release, for example 0.37.0 (default: VERSION)")
     ap.add_argument("--check", action="store_true", help="write nothing; exit 1 when a committed chart differs")
     args = ap.parse_args(argv)
     rows = rr.load(args.data)
+    sweep_path = Path(args.sweep) if args.sweep else (Path(args.data).resolve().parent / "results.json")
     raw_ver = args.version
     if raw_ver is None:
         vfile = ROOT / "VERSION"
@@ -238,7 +403,7 @@ def main(argv=None):
         raw_ver = vfile.read_text(encoding="utf-8")
     version = raw_ver.strip().removeprefix("v")
     stale = []
-    for name, text in files(rows, version).items():
+    for name, text in files(rows, version, sweep_path=sweep_path).items():
         path = Path(args.out) / name
         if args.check:
             if not path.exists() or path.read_text() != text:
