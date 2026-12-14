@@ -825,6 +825,202 @@ static void TestFullModelParity(const fs::path& ckpt_dir, const char* label, boo
               exact_mode ? 1 : 0, pf_cos, min_ar_cos, conf_diff);
 }
 
+// 3. Regression M-R3-3: non-Flash MoE geometries with num_experts_per_tok >= 9 at --prefill 4096
+//    (and total_slots > 65535) must stay within HIP gridDim.y <= 65535 and match single-row execution across
+//    EXL3 exact GEMV, EXL3 grouped WMMA gather/scatter, dense MoE linear, and clamped SwiGLU.
+static void TestMoeHighGridYBounds(hipStream_t stream) {
+  constexpr int kRows = 4096;
+  constexpr int kH = 128;
+  constexpr int kI = 128;
+  constexpr int kExperts = 18;
+  constexpr int kTopk = 17;  // total_slots = 69,632 > 65,535; up/gate total_y = 139,264 > 2 * 65,535
+
+  DeepseekV41Config cfg;
+  cfg.geom = kDeepseekV41Tiny;
+  cfg.geom.hidden_size = kH;
+  cfg.geom.moe_intermediate_size = kI;
+  cfg.geom.num_hidden_layers = 1;
+  cfg.geom.num_nextn_predict_layers = 0;
+  cfg.geom.n_routed_experts = kExperts;
+  cfg.geom.num_experts_per_tok = kTopk;
+  cfg.geom.n_shared_experts = 0;
+  cfg.geom.dspark_n_routed_experts = 0;
+  cfg.geom.dspark_num_experts_per_tok = 0;
+  cfg.geom.dspark_block_size = 0;
+  cfg.geom.dspark_markov_rank = 0;
+  cfg.compress_ratios = {0};
+  cfg.kv_source_layer_ids.clear();
+  cfg.index_source_layer_ids.clear();
+  cfg.engram_layer_ids.clear();
+  cfg.engram_num_embeddings.clear();
+  cfg.dspark_target_layer_ids.clear();
+
+  Dsv41DeviceWorkspace ws;
+  ws.Init(cfg, kRows, kRows + 16);
+
+  std::mt19937 rng(20261214u);
+  std::uniform_real_distribution<float> dist(-0.25f, 0.25f);
+
+  std::vector<float> h_in(static_cast<size_t>(kRows) * kH);
+  for (float& v : h_in) v = dist(rng);
+  std::vector<float> h_gate_w(static_cast<size_t>(kExperts) * kH);
+  for (float& v : h_gate_w) v = dist(rng);
+  std::vector<float> h_bias(kExperts);
+  for (int e = 0; e < kExperts; ++e) h_bias[static_cast<size_t>(e)] = 0.05f * static_cast<float>(e);
+
+  Dsv41DeviceArena arena(size_t(64) << 20);
+  auto alloc_f32 = [&](const std::vector<float>& src) -> float* {
+    float* p = reinterpret_cast<float*>(arena.AllocBytes(src.size() * sizeof(float)));
+    HIP_OK(hipMemcpyWithStream(p, src.data(), src.size() * sizeof(float), hipMemcpyHostToDevice, stream));
+    return p;
+  };
+  float* d_in = alloc_f32(h_in);
+  float* d_gate_w = alloc_f32(h_gate_w);
+  float* d_bias = alloc_f32(h_bias);
+  float* d_out_bulk = reinterpret_cast<float*>(arena.AllocBytes(static_cast<size_t>(kRows) * kH * sizeof(float)));
+  float* d_out_ref = reinterpret_cast<float*>(arena.AllocBytes(static_cast<size_t>(kH) * sizeof(float)));
+
+  Dsv41DeviceLinear gate_proj;
+  gate_proj.in_dim = kH;
+  gate_proj.out_dim = kExperts;
+  gate_proj.weight_f32 = d_gate_w;
+
+  Dsv41DeviceExpert no_shared;
+  const int sample_rows[] = {0, 1, 2048, 3855, 4094, 4095};
+  std::vector<float> h_bulk(static_cast<size_t>(kRows) * kH);
+  std::vector<float> h_ref(kH);
+  const size_t total_slots = static_cast<size_t>(kRows) * static_cast<size_t>(kTopk);
+  const size_t max_hi = static_cast<size_t>(std::max(kH, kI));
+  // 0xFF bytes form quiet NaNs in both FP32 (0xFFFFFFFF) and FP16 (0xFFFF), catching skipped rows >= 65535.
+  auto poison_moe = [&]() {
+    HIP_OK(hipMemsetAsync(d_out_bulk, 0xFF, static_cast<size_t>(kRows) * kH * sizeof(float), stream));
+    HIP_OK(hipMemsetAsync(ws.exl3_xh_a, 0xFF, total_slots * max_hi * sizeof(__half), stream));
+    HIP_OK(hipMemsetAsync(ws.exl3_part_a, 0xFF, total_slots * max_hi * sizeof(float), stream));
+    HIP_OK(hipMemsetAsync(ws.exl3_xh_b, 0xFF, total_slots * kH * sizeof(__half), stream));
+    HIP_OK(hipMemsetAsync(ws.exl3_part_b, 0xFF, total_slots * kI * sizeof(float), stream));
+    HIP_OK(hipMemsetAsync(ws.moe_gate, 0xFF, total_slots * kI * sizeof(float), stream));
+    HIP_OK(hipMemsetAsync(ws.moe_up, 0xFF, total_slots * kI * sizeof(float), stream));
+    HIP_OK(hipMemsetAsync(ws.moe_act, 0xFF, total_slots * kI * sizeof(float), stream));
+    HIP_OK(hipMemsetAsync(ws.moe_exp_out, 0xFF, total_slots * kH * sizeof(float), stream));
+    HIP_OK(hipMemsetAsync(ws.moe_wmma_xh_pack, 0xFF, total_slots * max_hi * sizeof(__half), stream));
+    HIP_OK(hipMemsetAsync(ws.moe_wmma_part_pack, 0xFF, total_slots * max_hi * sizeof(float), stream));
+  };
+
+  // Path A: Dense MoE (Dsv41MoeDenseLinearKernel + Dsv41SwigluClampedKernel, total_slots = 69,632 > 65,535).
+  {
+    std::vector<Dsv41DeviceExpert> host_dense(kExperts);
+    std::vector<float> tmp_w(static_cast<size_t>(kI) * kH);
+    for (int e = 0; e < kExperts; ++e) {
+      auto make_dense = [&](int in_d, int out_d) {
+        tmp_w.resize(static_cast<size_t>(out_d) * static_cast<size_t>(in_d));
+        for (float& v : tmp_w) v = dist(rng);
+        Dsv41DeviceLinear lin;
+        lin.in_dim = in_d;
+        lin.out_dim = out_d;
+        lin.weight_f32 = alloc_f32(tmp_w);
+        return lin;
+      };
+      host_dense[static_cast<size_t>(e)].w1 = make_dense(kH, kI);
+      host_dense[static_cast<size_t>(e)].w3 = make_dense(kH, kI);
+      host_dense[static_cast<size_t>(e)].w2 = make_dense(kI, kH);
+    }
+    Dsv41DeviceExpert* d_dense =
+        reinterpret_cast<Dsv41DeviceExpert*>(arena.AllocBytes(host_dense.size() * sizeof(Dsv41DeviceExpert)));
+    HIP_OK(hipMemcpyWithStream(d_dense, host_dense.data(), host_dense.size() * sizeof(Dsv41DeviceExpert),
+                               hipMemcpyHostToDevice, stream));
+
+    poison_moe();
+    gpu_detail::RunDeviceMoeSublayer(gate_proj, d_bias, nullptr, d_dense, host_dense, /*all_exl3=*/false,
+                                     /*all_dense=*/true, /*all_k15=*/false, /*all_k2=*/false, no_shared, kExperts,
+                                     kTopk, /*has_shared=*/false, cfg.geom, /*scoring_mode=*/0, d_in, nullptr, kRows,
+                                     /*exact_mode=*/true, ws, d_out_bulk, stream);
+    HIP_OK(hipMemcpyWithStream(h_bulk.data(), d_out_bulk, h_bulk.size() * sizeof(float), hipMemcpyDeviceToHost, stream));
+    for (float v : h_bulk) CHECK(std::isfinite(v));
+    for (int r : sample_rows) {
+      gpu_detail::RunDeviceMoeSublayer(gate_proj, d_bias, nullptr, d_dense, host_dense, /*all_exl3=*/false,
+                                       /*all_dense=*/true, /*all_k15=*/false, /*all_k2=*/false, no_shared, kExperts,
+                                       kTopk, /*has_shared=*/false, cfg.geom, /*scoring_mode=*/0,
+                                       d_in + static_cast<size_t>(r) * kH, nullptr, 1, /*exact_mode=*/true, ws,
+                                       d_out_ref, stream);
+      HIP_OK(hipMemcpyWithStream(h_ref.data(), d_out_ref, h_ref.size() * sizeof(float), hipMemcpyDeviceToHost, stream));
+      CHECK(std::memcmp(h_bulk.data() + static_cast<size_t>(r) * kH, h_ref.data(), kH * sizeof(float)) == 0);
+    }
+  }
+
+  // Path B & C: EXL3 K=2.0 MoE (exact GEMV total_y=139,264 > 65,535 AND grouped WMMA gather/scatter total_slots=69,632 > 65,535).
+  {
+    std::vector<Dsv41DeviceExpert> host_exl3(kExperts);
+    auto make_exl3 = [&](int in_d, int out_d, uint32_t seed) {
+      const size_t n_tiles = static_cast<size_t>(out_d / 16) * static_cast<size_t>(in_d / 16);
+      const size_t t_words = n_tiles * static_cast<size_t>(crucible::TileDwords(2));
+      std::mt19937 erng(seed);
+      std::vector<uint32_t> tiles(t_words);
+      for (uint32_t& w : tiles) w = erng();
+      std::vector<uint16_t> suh(static_cast<size_t>(in_d), 0x3800u);   // 0.5f in FP16
+      std::vector<uint16_t> svh(static_cast<size_t>(out_d), 0x3800u);  // 0.5f in FP16
+      Dsv41DeviceLinear lin;
+      lin.in_dim = in_d;
+      lin.out_dim = out_d;
+      lin.exl3_k = 2;
+      uint32_t* d_tiles = reinterpret_cast<uint32_t*>(arena.AllocBytes(tiles.size() * sizeof(uint32_t)));
+      __half* d_suh = reinterpret_cast<__half*>(arena.AllocBytes(suh.size() * sizeof(uint16_t)));
+      __half* d_svh = reinterpret_cast<__half*>(arena.AllocBytes(svh.size() * sizeof(uint16_t)));
+      HIP_OK(hipMemcpyWithStream(d_tiles, tiles.data(), tiles.size() * sizeof(uint32_t), hipMemcpyHostToDevice, stream));
+      HIP_OK(hipMemcpyWithStream(d_suh, suh.data(), suh.size() * sizeof(uint16_t), hipMemcpyHostToDevice, stream));
+      HIP_OK(hipMemcpyWithStream(d_svh, svh.data(), svh.size() * sizeof(uint16_t), hipMemcpyHostToDevice, stream));
+      lin.tiles = d_tiles;
+      lin.in_scale = d_suh;
+      lin.out_scale = d_svh;
+      return lin;
+    };
+    for (int e = 0; e < kExperts; ++e) {
+      const uint32_t base_s = 70000u + static_cast<uint32_t>(e) * 10u;
+      host_exl3[static_cast<size_t>(e)].w1 = make_exl3(kH, kI, base_s + 1u);
+      host_exl3[static_cast<size_t>(e)].w3 = make_exl3(kH, kI, base_s + 2u);
+      host_exl3[static_cast<size_t>(e)].w2 = make_exl3(kI, kH, base_s + 3u);
+    }
+    Dsv41DeviceExpert* d_exl3 =
+        reinterpret_cast<Dsv41DeviceExpert*>(arena.AllocBytes(host_exl3.size() * sizeof(Dsv41DeviceExpert)));
+    HIP_OK(hipMemcpyWithStream(d_exl3, host_exl3.data(), host_exl3.size() * sizeof(Dsv41DeviceExpert),
+                               hipMemcpyHostToDevice, stream));
+
+    // Path B: exact_mode = true (Dsv41MoeExactGemvKernel<2>, gridDim.y clamped from 139,264 and 69,632 to 65,535).
+    poison_moe();
+    gpu_detail::RunDeviceMoeSublayer(gate_proj, d_bias, nullptr, d_exl3, host_exl3, /*all_exl3=*/true,
+                                     /*all_dense=*/false, /*all_k15=*/false, /*all_k2=*/true, no_shared, kExperts,
+                                     kTopk, /*has_shared=*/false, cfg.geom, /*scoring_mode=*/0, d_in, nullptr, kRows,
+                                     /*exact_mode=*/true, ws, d_out_bulk, stream);
+    HIP_OK(hipMemcpyWithStream(h_bulk.data(), d_out_bulk, h_bulk.size() * sizeof(float), hipMemcpyDeviceToHost, stream));
+    for (float v : h_bulk) CHECK(std::isfinite(v));
+    for (int r : sample_rows) {
+      gpu_detail::RunDeviceMoeSublayer(gate_proj, d_bias, nullptr, d_exl3, host_exl3, /*all_exl3=*/true,
+                                       /*all_dense=*/false, /*all_k15=*/false, /*all_k2=*/true, no_shared, kExperts,
+                                       kTopk, /*has_shared=*/false, cfg.geom, /*scoring_mode=*/0,
+                                       d_in + static_cast<size_t>(r) * kH, nullptr, 1, /*exact_mode=*/true, ws,
+                                       d_out_ref, stream);
+      HIP_OK(hipMemcpyWithStream(h_ref.data(), d_out_ref, h_ref.size() * sizeof(float), hipMemcpyDeviceToHost, stream));
+      CHECK(std::memcmp(h_bulk.data() + static_cast<size_t>(r) * kH, h_ref.data(), kH * sizeof(float)) == 0);
+    }
+
+    // Path C: exact_mode = false (grouped WMMA + Dsv41GatherHalfRowsKernel + Dsv41ScatterF32RowsKernel at 69,632 slots).
+    poison_moe();
+    std::vector<float> h_wmma(static_cast<size_t>(kRows) * kH);
+    gpu_detail::RunDeviceMoeSublayer(gate_proj, d_bias, nullptr, d_exl3, host_exl3, /*all_exl3=*/true,
+                                     /*all_dense=*/false, /*all_k15=*/false, /*all_k2=*/true, no_shared, kExperts,
+                                     kTopk, /*has_shared=*/false, cfg.geom, /*scoring_mode=*/0, d_in, nullptr, kRows,
+                                     /*exact_mode=*/false, ws, d_out_bulk, stream);
+    HIP_OK(hipMemcpyWithStream(h_wmma.data(), d_out_bulk, h_wmma.size() * sizeof(float), hipMemcpyDeviceToHost, stream));
+    for (float v : h_wmma) CHECK(std::isfinite(v));
+    for (int r : sample_rows) {
+      const float cos_sim = CosineSim(h_wmma.data() + static_cast<size_t>(r) * kH,
+                                      h_bulk.data() + static_cast<size_t>(r) * kH, kH);
+      CHECK(cos_sim > 0.995f);
+    }
+  }
+  std::printf("  [OK] M-R3-3 high-gridDim.y MoE (rows=%d, topk=%d, slots=%d, total_y=%d): dense/exact/WMMA PASS\n",
+              kRows, kTopk, kRows * kTopk, kRows * kTopk * 2);
+}
+
 int main() {
   const bool exact_mode = crucible::NumericsExact();
   std::printf("test_deepseekv41_gpu_parity: starting (exact_mode=%d)\n", exact_mode ? 1 : 0);
@@ -833,6 +1029,7 @@ int main() {
   HIP_OK(hipStreamCreate(&stream));
 
   TestOperatorKernels(stream);
+  TestMoeHighGridYBounds(stream);
 
   const fs::path base = fs::temp_directory_path() / ("crucible_dsv41_gpu_" + std::to_string(::getpid()));
   fs::remove_all(base);

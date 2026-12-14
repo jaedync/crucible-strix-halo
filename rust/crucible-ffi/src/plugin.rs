@@ -1,6 +1,6 @@
 //! Dynamic per-family engine plugin loader (`dlopen` + `crucible_plugin_v1` vtable) and `PluginServeLine`.
 //!
-//! Each engine family (`libcrucible_qwen4.so`, `libcrucible_flashnext.so`, `libcrucible_fake.so`, ...) exports ONLY
+//! Each engine family (`libcrucible_qwen4.so`, `libcrucible_flashnext.so`, `libcrucible_glm5next.so`, `libcrucible_inkling2.so`, `libcrucible_deepseekv41.so`, `libcrucible_fake.so`, ...) exports ONLY
 //! `crucible_plugin_v1` via `-fvisibility=hidden` and `plugin_v1.map`. The unified `crucible` executable loads the
 //! required family library at runtime with `RTLD_NOW | RTLD_LOCAL` and runs its batch-v1 serve loop through
 //! [`PluginServeLine`].

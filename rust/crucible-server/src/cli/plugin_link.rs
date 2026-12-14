@@ -498,6 +498,7 @@ mod tests {
         assert!(is_default_engine_target("/repo/build/engine/crucible-qwen4", root));
         assert!(is_default_engine_target("/repo/build/engine/crucible", root));
         assert!(is_default_engine_target("/repo/build/engine/crucible-hy4", root));
+        assert!(is_default_engine_target("/repo/build/engine/crucible-deepseekv41", root));
         // Review M3a H2: explicit --engine in another worktree's build/engine/ must NOT be replaced by a plugin.
         assert!(!is_default_engine_target("/other/worktree/build/engine/crucible-qwen4", root));
         assert!(!is_default_engine_target("/usr/bin/python3", root));
@@ -516,14 +517,17 @@ mod tests {
         let env_so = env_dir.join("libcrucible_qwen4.so");
         let lib_so = lib_dir.join("libcrucible_qwen4.so");
         let fn_so = lib_dir.join("libcrucible_flashnext.so");
+        let ds_so = lib_dir.join("libcrucible_deepseekv41.so");
         std::fs::write(&env_so, b"").unwrap();
         std::fs::write(&lib_so, b"").unwrap();
         std::fs::write(&fn_so, b"").unwrap();
+        std::fs::write(&ds_so, b"").unwrap();
         let exe = exe_dir.join("crucible");
 
         assert_eq!(find_plugin("qwen4", Some(env_dir.to_str().unwrap()), Some(&exe)), Some(env_so));
         assert_eq!(find_plugin("qwen4", None, Some(&exe)), Some(lib_so));
         assert_eq!(find_plugin("flashnext", Some(env_dir.to_str().unwrap()), Some(&exe)), Some(fn_so));
+        assert_eq!(find_plugin("deepseekv41", Some(env_dir.to_str().unwrap()), Some(&exe)), Some(ds_so));
         assert_eq!(find_plugin("inkling2", Some(env_dir.to_str().unwrap()), Some(&exe)), None);
         let _ = std::fs::remove_dir_all(&dir);
     }

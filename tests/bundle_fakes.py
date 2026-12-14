@@ -5,11 +5,12 @@ import json
 import tarfile
 
 STEM = "crucible-{tag}-linux-x86_64-gfx1151.tar"
-PLUGINS = tuple(f"libcrucible_{family}.so" for family in ("flashnext", "qwen4", "glm5next", "inkling2"))
+FOUR_PLUGINS = tuple(f"libcrucible_{family}.so" for family in ("flashnext", "glm5next", "inkling2", "qwen4"))
+PLUGINS = tuple(f"libcrucible_{family}.so" for family in ("deepseekv41", "flashnext", "glm5next", "inkling2", "qwen4"))
 
 
-def write_bundle(folder, tag, commit, server=b"server", *, change=None, **fields):
-    payload = {"crucible": server, **{name: name.encode() for name in PLUGINS}}
+def write_bundle(folder, tag, commit, server=b"server", *, change=None, plugins=PLUGINS, **fields):
+    payload = {"crucible": server, **{name: name.encode() for name in plugins}}
     manifest = {
         "schema_version": 2, "tag": tag, "commit": commit, "arch": "gfx1151", "rocm_series": "10.2",
         "glibc_floor": "2.1", "glibcxx_floor": "3.4", "needs_extra": [], "rocm_needs": [], "build_info": {},

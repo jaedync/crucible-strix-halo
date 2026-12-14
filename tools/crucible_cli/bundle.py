@@ -9,7 +9,7 @@ import zlib
 
 ARCH = "gfx1151"
 ROCM_SERIES = "10.2"
-FAMILIES = ("flashnext", "glm5next", "inkling2", "qwen4")
+FAMILIES = ("deepseekv41", "flashnext", "glm5next", "inkling2", "qwen4")
 FILES = ("crucible", *(f"libcrucible_{family}.so" for family in FAMILIES))
 MAX_UNPACKED = 4 << 30
 MAX_MANIFEST = 1 << 20
@@ -33,7 +33,8 @@ def _unique(pairs):
     return result
 
 
-def check_manifest(m, tag, commit=None):
+def check_manifest(m, tag, commit=None, files=None):
+    expected_files = FILES if files is None else tuple(files)
     if not isinstance(m, dict) or type(m.get("schema_version")) is not int or m["schema_version"] != 2:
         raise ValueError("Unknown release manifest format.")
     for key, expected in (("tag", tag), ("arch", ARCH), ("rocm_series", ROCM_SERIES)):
@@ -51,8 +52,9 @@ def check_manifest(m, tag, commit=None):
             isinstance(n, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+-]*", n) for n in m[key]
         ):
             raise ValueError(f"Invalid library list: {key}.")
-    if not isinstance(m.get("build_info"), dict) or not isinstance(m.get("members"), dict) or set(m["members"]) != set(FILES):
-        raise ValueError(f"The release manifest must include build_info, the server and all {len(FAMILIES)} plugins.")
+    if not isinstance(m.get("build_info"), dict) or not isinstance(m.get("members"), dict) or set(m["members"]) != set(expected_files):
+        plugin_count = sum(1 for n in expected_files if n != "crucible")
+        raise ValueError(f"The release manifest must include build_info, the server and all {plugin_count} plugins.")
     for name, entry in m["members"].items():
         if (not isinstance(entry, dict) or type(entry.get("size")) is not int or entry["size"] <= 0
                 or not isinstance(entry.get("sha256"), str) or not re.fullmatch(r"[0-9a-f]{64}", entry["sha256"])):
@@ -113,13 +115,14 @@ def installed_path(build, name):
     return build / name if name == "crucible" else build / "lib" / name
 
 
-def check_install(build, record, tag):
-    check_manifest(record, tag)
+def check_install(build, record, tag, files=None):
+    expected_files = FILES if files is None else tuple(files)
+    check_manifest(record, tag, files=expected_files)
     if record.get("asset") != asset_name(tag) or record.get("format") != 2:
         raise ValueError("Invalid release record.")
     if any(d.is_symlink() for d in (build, build / "lib", build / "engine")):
         raise ValueError("Linked build folder.")
-    for name in FILES:
+    for name in expected_files:
         path = installed_path(build, name)
         entry = record["members"][name]
         if path.is_symlink() or not path.is_file() or path.stat().st_size != entry["size"]:

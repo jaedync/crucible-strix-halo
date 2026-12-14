@@ -142,7 +142,8 @@ void LaunchDsv41SwigluClamped(const float* gate, const float* up, const float* r
                               float limit, float* out, hipStream_t stream) {
   if (rows <= 0 || inter_dim <= 0) return;
   const unsigned gx = static_cast<unsigned>((inter_dim + 255) / 256);
-  hipLaunchKernelGGL(Dsv41SwigluClampedKernel, dim3(gx, static_cast<unsigned>(rows)), dim3(256), 0, stream,
+  const unsigned gy = ClampGridDimY(static_cast<size_t>(rows));
+  hipLaunchKernelGGL(Dsv41SwigluClampedKernel, dim3(gx, gy), dim3(256), 0, stream,
                      gate, up, route_w, rows, inter_dim, limit, 0, out);
   CheckHipLaunch("SwigluClamped");
 }

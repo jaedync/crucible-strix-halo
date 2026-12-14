@@ -15,6 +15,14 @@ inline constexpr int kMaxDeepseekV41KvSources = 16;
 inline constexpr int kMaxDeepseekV41IndexSources = 32;
 inline constexpr int kMaxDeepseekV41EngramLayers = 8;
 inline constexpr int kMaxDeepseekV41DsparkTargets = 8;
+inline constexpr uint32_t kDsv41MaxGridDimY = 65535u;
+
+// Clamps a 2D kernel launch gridDim.y count to HIP's 16-bit hardware limit (65535) for grid-strided kernels.
+constexpr uint32_t ClampGridDimY(size_t count, uint32_t max_grid_y = kDsv41MaxGridDimY) noexcept {
+  if (count == 0u) return 0u;
+  const uint32_t cap = (max_grid_y == 0u || max_grid_y > kDsv41MaxGridDimY) ? kDsv41MaxGridDimY : max_grid_y;
+  return (count > static_cast<size_t>(cap)) ? cap : static_cast<uint32_t>(count);
+}
 
 struct DeepseekV41VisionGeometry {
   int num_hidden_layers = 0;

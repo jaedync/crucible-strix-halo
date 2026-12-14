@@ -296,6 +296,28 @@ int main() {
     must_throw("\"engram_compressed_vocab_size\": 99092", "\"engram_compressed_vocab_size\": 2000000000");
   }
 
+  // Regression M-R3-3: HIP gridDim.y cap (<= 65535) for arbitrary non-Flash MoE geometries (topk >= 9 at prefill 4096).
+  {
+    CHECK(kDsv41MaxGridDimY == 65535u);
+    CHECK(ClampGridDimY(0u) == 0u);
+    CHECK(ClampGridDimY(1u) == 1u);
+    CHECK(ClampGridDimY(49152u) == 49152u);  // Flash prefill 4096 * topk 6 * 2
+    CHECK(ClampGridDimY(65535u) == 65535u);
+    CHECK(ClampGridDimY(65536u) == 65535u);
+    for (int topk : {6, 9, 10, 16, 17, 64, 512}) {
+      const size_t total_slots = size_t(4096) * static_cast<size_t>(topk);
+      const uint32_t gy_down = ClampGridDimY(total_slots);
+      const uint32_t gy_up = ClampGridDimY(total_slots * 2u);
+      CHECK(gy_down >= 1u && gy_down <= 65535u);
+      CHECK(gy_up >= 1u && gy_up <= 65535u);
+      if (total_slots > 65535u) CHECK(gy_down == 65535u);
+      if (total_slots * 2u > 65535u) CHECK(gy_up == 65535u);
+    }
+    CHECK(ClampGridDimY(100u, 7u) == 7u);
+    CHECK(ClampGridDimY(100u, 0u) == 100u);
+    CHECK(ClampGridDimY(100000u, 100000u) == 65535u);
+  }
+
   // 4. Directory detector check.
   const fs::path tmp = fs::temp_directory_path() / ("crucible_dsv41_cfg_" + std::to_string(::getpid()));
   fs::create_directories(tmp);

@@ -48,3 +48,17 @@ def test_the_version_file_is_not_older_than_the_newest_release_tag():
     version = (ROOT / "VERSION").read_text().strip()
     assert tuple(map(int, version.split("."))) >= newest, \
         f"VERSION is {version}, the newest release is v{'.'.join(map(str, newest))}"
+
+
+def test_bundled_plugin_families_match_across_release_bundle_and_installer():
+    import sys
+
+    sys.path.insert(0, str(ROOT / "tools"))
+    import release_engine
+    from crucible_cli import bundle
+
+    expected = ("deepseekv41", "flashnext", "glm5next", "inkling2", "qwen4")
+    assert release_engine.FAMILIES == expected
+    assert bundle.FAMILIES == expected
+    joined = ", ".join(f'"{family}"' for family in expected)
+    assert f"FAMILIES = ({joined})" in (ROOT / "install.sh").read_text()

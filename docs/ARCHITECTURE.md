@@ -13,11 +13,13 @@ Commit hashes in the comments and in `docs/BENCHMARKS.md` name that history. The
 ## Overview
 
 Crucible is an inference engine for AMD Strix Halo (gfx1151).
-It runs two model families: Qwen3.8-Flash-Next (EXL3 weight packs, exact speculative and batched decode) and
-Qwen4-35B-A3B (EXL3 and FP8 checkpoints; see [Qwen4 batch exactness](QWEN4.md#batch-exactness)).
+It runs five bundled model families: Qwen3.8-Flash-Next (EXL3 weight packs, exact speculative and batched decode),
+Qwen4-35B-A3B (EXL3 and FP8 checkpoints; see [Qwen4 batch exactness](QWEN4.md#batch-exactness)),
+GLM-5.3-Flash ([GLM-5.3-Flash](GLM5.md)), Inkling 2 Mini, and
+DeepSeek-V4.1-Flash ([DeepSeek-V4.1-Flash design](DEEPSEEK_V41_DESIGN.md)).
 It has two parts:
 
-- The engine plugins: C++20 and HIP shared libraries `libcrucible_qwen4.so` and `libcrucible_flashnext.so` loaded in-process through `crucible_plugin_v1`.
+- The engine plugins: C++20 and HIP shared libraries (`libcrucible_flashnext.so`, `libcrucible_qwen4.so`, `libcrucible_glm5next.so`, `libcrucible_inkling2.so`, and `libcrucible_deepseekv41.so`) loaded in-process through `crucible_plugin_v1`.
 - The unified binary: a zero-Python Rust binary (`rust/crucible-server`, `crucible serve`) speaking the OpenAI Chat Completions, Responses, and Anthropic Messages APIs on `127.0.0.1`.
 
 The request path, from HTTP to the kernels and back:
@@ -28,7 +30,7 @@ The request path, from HTTP to the kernels and back:
    tokenizes the prompt, and prepares tool requests. `rust/crucible-server/src/vision/` encodes image inputs.
 3. The Rust scheduler (`rust/crucible-server/src/sched/`) queues the request on the batched backend (the default,
    `--streams N`) or serial backend (`--serial`).
-4. The backend writes JSON lines into the in-process engine plugin (`libcrucible_qwen4.so` or `libcrucible_flashnext.so`
+4. The backend writes JSON lines into the in-process engine plugin (`libcrucible_<family>.so`
    via `crucible_plugin_v1`) or an explicit `--engine` subprocess (`crucible serve CKPT`).
 5. `main` (`engine/cli/gen_cli.h`) starts `BatchedServe` or `Serve` (`engine/serve/`).
 6. The serve loop calls the runtime: prefill, decode, MTP drafts, verification and sampling.

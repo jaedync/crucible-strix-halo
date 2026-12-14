@@ -14,16 +14,17 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/*
 RUN git clone --depth 1 --branch "${CRUCIBLE_VERSION}" "${CRUCIBLE_REPO}" /opt/crucible
 WORKDIR /opt/crucible
-# Build the per-family engine plugins (libcrucible_qwen4.so, libcrucible_flashnext.so, libcrucible_glm5next.so, libcrucible_inkling2.so) with zero RPATH.
+# Build the per-family engine plugins (libcrucible_qwen4.so, libcrucible_flashnext.so, libcrucible_glm5next.so, libcrucible_inkling2.so, libcrucible_deepseekv41.so) with zero RPATH.
 RUN cmake -S . -B build/qwen4 -G Ninja -DGPU_ARCH=gfx1151 -DQWEN4_MODEL_TARGET=ON -DCRUCIBLE_EMBED_RPATH=OFF \
  && ninja -C build/qwen4 -j "${BUILD_JOBS}" crucible_plugin \
  && cmake -S . -B build/flashnext -G Ninja -DGPU_ARCH=gfx1151 -DQWEN4_MODEL_TARGET=OFF -DCRUCIBLE_EMBED_RPATH=OFF \
- && ninja -C build/flashnext -j "${BUILD_JOBS}" crucible_plugin crucible_plugin_glm5next crucible_plugin_inkling2 \
+ && ninja -C build/flashnext -j "${BUILD_JOBS}" crucible_plugin crucible_plugin_glm5next crucible_plugin_inkling2 crucible_plugin_deepseekv41 \
  && mkdir -p /opt/crucible/lib/crucible \
  && cp build/qwen4/lib/libcrucible_qwen4.so /opt/crucible/lib/crucible/libcrucible_qwen4.so \
  && cp build/flashnext/lib/libcrucible_flashnext.so /opt/crucible/lib/crucible/libcrucible_flashnext.so \
  && cp build/flashnext/lib/libcrucible_glm5next.so /opt/crucible/lib/crucible/libcrucible_glm5next.so \
  && cp build/flashnext/lib/libcrucible_inkling2.so /opt/crucible/lib/crucible/libcrucible_inkling2.so \
+ && cp build/flashnext/lib/libcrucible_deepseekv41.so /opt/crucible/lib/crucible/libcrucible_deepseekv41.so \
  && rm -rf build/qwen4 build/flashnext .git
 
 FROM ${RUST_IMAGE} AS rust-build

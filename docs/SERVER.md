@@ -52,7 +52,7 @@ Use `GET /v1/models` to get the loaded model ID.
 Each entry reports the active context limit in tokens per slot as `max_model_len` and `context_length` when the limit is known.
 Looped models use the lower of the slot limit and the loop limit.
 By default, the served model ID is the detected model name (for example `qwen4-35b-a3b`, `qwen4-27b`,
-`qwen3.8-flash-next`, `glm-5.3-flash`, `inkling2-mini`, or `hy4-flash`), or `crucible` when unknown.
+`qwen3.8-flash-next`, `glm-5.3-flash`, `inkling2-mini`, `deepseek-v4.1-flash`, or `hy4-flash`), or `crucible` when unknown.
 Use `--model-id NAME` to override it. When `--model-id` is omitted, requests that send `"model": "crucible"`
 continue to work for backwards compatibility.
 An engine started in request mode (`CRUCIBLE_ABLATE=<file> CRUCIBLE_ABLATE_MODE=request`) serves the stock and
@@ -741,7 +741,7 @@ bash rust/test_sanitized.sh
 
 - **Interface:** the local HTTP API (OpenAI Chat Completions, Responses, and Anthropic Messages), the chat
   template, tokenization, structured output, and tool-call checks (`rust/crucible-server`, `rust/crucible-chat`).
-  In-process per-family engine plugins (`libcrucible_qwen4.so`, `libcrucible_flashnext.so`) load via `crucible_plugin_v1`.
+  In-process per-family engine plugins (`libcrucible_qwen4.so`, `libcrucible_flashnext.so`, `libcrucible_glm5next.so`, `libcrucible_inkling2.so`, `libcrucible_deepseekv41.so`) load via `crucible_plugin_v1`.
 - **Invariants:** binds to `127.0.0.1` unless `--host` says otherwise. A request's output depends only
   on the request, except with session replay ([session replay](SESSION_REPLAY.md)). The serial backend is
   behind `--serial`.

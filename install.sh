@@ -824,7 +824,7 @@ import zlib
 
 ARCH = "gfx1151"
 ROCM_SERIES = "10.2"
-FAMILIES = ("flashnext", "glm5next", "inkling2", "qwen4")
+FAMILIES = ("deepseekv41", "flashnext", "glm5next", "inkling2", "qwen4")
 FILES = ("crucible", *(f"libcrucible_{family}.so" for family in FAMILIES))
 MAX_UNPACKED = 4 << 30
 MAX_MANIFEST = 1 << 20
@@ -848,7 +848,8 @@ def _unique(pairs):
     return result
 
 
-def check_manifest(m, tag, commit=None):
+def check_manifest(m, tag, commit=None, files=None):
+    expected_files = FILES if files is None else tuple(files)
     if not isinstance(m, dict) or type(m.get("schema_version")) is not int or m["schema_version"] != 2:
         raise ValueError("Unknown release manifest format.")
     for key, expected in (("tag", tag), ("arch", ARCH), ("rocm_series", ROCM_SERIES)):
@@ -866,8 +867,9 @@ def check_manifest(m, tag, commit=None):
             isinstance(n, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+-]*", n) for n in m[key]
         ):
             raise ValueError(f"Invalid library list: {key}.")
-    if not isinstance(m.get("build_info"), dict) or not isinstance(m.get("members"), dict) or set(m["members"]) != set(FILES):
-        raise ValueError(f"The release manifest must include build_info, the server and all {len(FAMILIES)} plugins.")
+    if not isinstance(m.get("build_info"), dict) or not isinstance(m.get("members"), dict) or set(m["members"]) != set(expected_files):
+        plugin_count = sum(1 for n in expected_files if n != "crucible")
+        raise ValueError(f"The release manifest must include build_info, the server and all {plugin_count} plugins.")
     for name, entry in m["members"].items():
         if (not isinstance(entry, dict) or type(entry.get("size")) is not int or entry["size"] <= 0
                 or not isinstance(entry.get("sha256"), str) or not re.fullmatch(r"[0-9a-f]{64}", entry["sha256"])):
@@ -928,13 +930,14 @@ def installed_path(build, name):
     return build / name if name == "crucible" else build / "lib" / name
 
 
-def check_install(build, record, tag):
-    check_manifest(record, tag)
+def check_install(build, record, tag, files=None):
+    expected_files = FILES if files is None else tuple(files)
+    check_manifest(record, tag, files=expected_files)
     if record.get("asset") != asset_name(tag) or record.get("format") != 2:
         raise ValueError("Invalid release record.")
     if any(d.is_symlink() for d in (build, build / "lib", build / "engine")):
         raise ValueError("Linked build folder.")
-    for name in FILES:
+    for name in expected_files:
         path = installed_path(build, name)
         entry = record["members"][name]
         if path.is_symlink() or not path.is_file() or path.stat().st_size != entry["size"]:
@@ -951,8 +954,10 @@ import tempfile
 from pathlib import Path
 
 
-def bundle_compat(path):
+def _read_bundle_meta(path):
     # Parse statically with AST; never import or execute code from an existing checkout.
+    if path.stat().st_size > MAX_MANIFEST:
+        raise ValueError("Bundle verifier is too large.")
     tree = ast.parse(Path(path).read_text())
     values = {}
     for node in tree.body:
@@ -960,12 +965,42 @@ def bundle_compat(path):
             name = node.targets[0].id
             if name in ("ARCH", "ROCM_SERIES", "FAMILIES"):
                 values[name] = ast.literal_eval(node.value)
+    return values
+
+
+def bundle_compat(path):
+    values = _read_bundle_meta(Path(path))
     return (
         values.get("ARCH") == ARCH
         and values.get("ROCM_SERIES") == ROCM_SERIES
         and isinstance(values.get("FAMILIES"), (tuple, list))
         and tuple(values["FAMILIES"]) == tuple(FAMILIES)
     )
+
+
+def prior_bundle_files(repo):
+    cur = Path(repo)
+    for part in ("tools", "crucible_cli", "bundle.py"):
+        cur = cur / part
+        if cur.is_symlink():
+            return None
+    if not cur.is_file():
+        return None
+    try:
+        values = _read_bundle_meta(cur)
+    except (OSError, UnicodeDecodeError, ValueError, SyntaxError, RecursionError):
+        return None
+    families = values.get("FAMILIES")
+    if (
+        values.get("ARCH") != ARCH
+        or values.get("ROCM_SERIES") != ROCM_SERIES
+        or not isinstance(families, (tuple, list))
+        or not families
+        or not all(isinstance(f, str) and re.fullmatch(r"[a-z0-9][a-z0-9_-]*", f) for f in families)
+        or len(set(families)) != len(families)
+    ):
+        return None
+    return ("crucible", *(f"libcrucible_{family}.so" for family in families))
 
 
 def retired_engines(engines):
@@ -1031,7 +1066,16 @@ try:
         record = root / "engine/release.json"
         if record.is_symlink() or not record.is_file():
             sys.exit(1)
-        check_install(root, json.loads(record.read_text(), object_pairs_hook=_unique), tag)
+        data = json.loads(record.read_text(), object_pairs_hook=_unique)
+        try:
+            check_install(root, data, tag)
+        except ValueError:
+            if not args:
+                raise
+            prior = prior_bundle_files(Path(args[0]))
+            if not prior or prior == FILES:
+                raise
+            check_install(root, data, tag, files=prior)
     elif action == "place":
         place(root, Path(args[0]))
     elif action == "hash":
@@ -1483,12 +1527,9 @@ print("%d of 7 steps done" % n + "".join("; %s: %s" % (k, v.get("status")) for k
 }
 
 engine_record_ok_any() {
-  local saved=$TAG
-  TAG=$(json_get "$DIR/build/engine/release.json" tag)
-  [ -n "$TAG" ] && engine_record_ok
-  local rc=$?
-  TAG=$saved
-  return $rc
+  local tag
+  tag=$(json_get "$DIR/build/engine/release.json" tag)
+  [ -n "$tag" ] && bundle_tool status "$DIR/build" "$tag" "$DIR" 2>/dev/null
 }
 
 # An old launcher cannot read a newer bundle format. Import the new updater only after checking the tag and its commit.

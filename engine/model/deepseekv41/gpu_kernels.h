@@ -907,34 +907,36 @@ __global__ void __launch_bounds__(256)
 Dsv41SwigluClampedKernel(const float* __restrict__ gate, const float* __restrict__ up,
                          const float* __restrict__ route_w, int rows, int inter_dim, float limit, int round_bf16,
                          float* __restrict__ out) {
-  const int row = static_cast<int>(blockIdx.y);
   const int i = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
-  if (row >= rows || i >= inter_dim) return;
-  const size_t idx = static_cast<size_t>(row) * static_cast<size_t>(inter_dim) + i;
-  float gv = gate[idx];
-  float uv = up[idx];
-  if (limit > 0.0f) {
-    uv = fminf(fmaxf(uv, -limit), limit);
-    gv = fminf(gv, limit);
+  if (i >= inter_dim) return;
+  for (int row = static_cast<int>(blockIdx.y); row < rows; row += static_cast<int>(gridDim.y)) {
+    const size_t idx = static_cast<size_t>(row) * static_cast<size_t>(inter_dim) + i;
+    float gv = gate[idx];
+    float uv = up[idx];
+    if (limit > 0.0f) {
+      uv = fminf(fmaxf(uv, -limit), limit);
+      gv = fminf(gv, limit);
+    }
+    const float silu = gv / (1.0f + __expf(-gv));
+    const float rw = (route_w != nullptr) ? route_w[row] : 1.0f;
+    const float v = rw * silu * uv;
+    out[idx] = round_bf16 ? Dsv41RoundBf16(v) : v;
   }
-  const float silu = gv / (1.0f + __expf(-gv));
-  const float rw = (route_w != nullptr) ? route_w[row] : 1.0f;
-  const float v = rw * silu * uv;
-  out[idx] = round_bf16 ? Dsv41RoundBf16(v) : v;
 }
 
 __global__ void __launch_bounds__(256)
 Dsv41MoeReduceAddKernel(const float* __restrict__ exp_out, const float* __restrict__ shared_out, int rows, int topk,
                         int dim, int round_bf16, float* __restrict__ out) {
-  const int row = static_cast<int>(blockIdx.y);
   const int d = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
-  if (row >= rows || d >= dim) return;
-  float acc = 0.0f;
-  for (int k = 0; k < topk; ++k) {
-    acc += exp_out[(static_cast<size_t>(row) * static_cast<size_t>(topk) + k) * static_cast<size_t>(dim) + d];
+  if (d >= dim) return;
+  for (int row = static_cast<int>(blockIdx.y); row < rows; row += static_cast<int>(gridDim.y)) {
+    float acc = 0.0f;
+    for (int k = 0; k < topk; ++k) {
+      acc += exp_out[(static_cast<size_t>(row) * static_cast<size_t>(topk) + k) * static_cast<size_t>(dim) + d];
+    }
+    if (shared_out != nullptr) acc += shared_out[static_cast<size_t>(row) * static_cast<size_t>(dim) + d];
+    out[static_cast<size_t>(row) * static_cast<size_t>(dim) + d] = round_bf16 ? Dsv41RoundBf16(acc) : acc;
   }
-  if (shared_out != nullptr) acc += shared_out[static_cast<size_t>(row) * static_cast<size_t>(dim) + d];
-  out[static_cast<size_t>(row) * static_cast<size_t>(dim) + d] = round_bf16 ? Dsv41RoundBf16(acc) : acc;
 }
 
 // ---------------------------------------------------------------------------
@@ -997,11 +999,11 @@ __global__ void __launch_bounds__(256)
 Dsv41MoeExl3InTransformKernel(const Dsv41DeviceExpert* __restrict__ experts, const int* __restrict__ ids,
                               const float* __restrict__ src, int total_slots, int topk, int in_dim, int is_down,
                               __half* __restrict__ xh_a, __half* __restrict__ xh_b) {
-  const int blk_per_row = in_dim >> 7;
-  const int w = static_cast<int>(blockIdx.x) * 8 + static_cast<int>(threadIdx.x >> 5);
-  if (w >= total_slots * blk_per_row) return;
-  const int slot = w / blk_per_row;
-  const int blk = w - slot * blk_per_row;
+  const size_t blk_per_row = static_cast<size_t>(in_dim >> 7);
+  const size_t w = static_cast<size_t>(blockIdx.x) * 8u + static_cast<size_t>(threadIdx.x >> 5);
+  if (w >= static_cast<size_t>(total_slots) * blk_per_row) return;
+  const int slot = static_cast<int>(w / blk_per_row);
+  const int blk = static_cast<int>(w - static_cast<size_t>(slot) * blk_per_row);
   const int lane = threadIdx.x & 31;
   const int c0 = blk * 128 + lane * 4;
   const int e = __builtin_amdgcn_readfirstlane(ids[slot]);
@@ -1050,11 +1052,11 @@ Dsv41MoeExl3OutTransformKernel(const Dsv41DeviceExpert* __restrict__ experts, co
                                const float* __restrict__ part_a, const float* __restrict__ part_b, int total_slots,
                                int out_dim, int is_down, int round_bf16, float* __restrict__ dst_a,
                                float* __restrict__ dst_b) {
-  const int blk_per_row = out_dim >> 7;
-  const int w = static_cast<int>(blockIdx.x) * 8 + static_cast<int>(threadIdx.x >> 5);
-  if (w >= total_slots * blk_per_row) return;
-  const int slot = w / blk_per_row;
-  const int blk = w - slot * blk_per_row;
+  const size_t blk_per_row = static_cast<size_t>(out_dim >> 7);
+  const size_t w = static_cast<size_t>(blockIdx.x) * 8u + static_cast<size_t>(threadIdx.x >> 5);
+  if (w >= static_cast<size_t>(total_slots) * blk_per_row) return;
+  const int slot = static_cast<int>(w / blk_per_row);
+  const int blk = static_cast<int>(w - static_cast<size_t>(slot) * blk_per_row);
   const int lane = threadIdx.x & 31;
   const int c0 = blk * 128 + lane * 4;
   const int e = __builtin_amdgcn_readfirstlane(ids[slot]);
@@ -1197,7 +1199,7 @@ Dsv41Exl3PrefillGemmKernel(const uint32_t* __restrict__ tiles, const __half* __r
 
 // Exact MoE EXL3 GEMV over device-resident experts[ids[slot]] for K in {15, 2, 25, 3, 35, 4..8}.
 // Strict ascending a = 0..A-1 accumulation order: 0-ULP contract under exact mode!
-// Grid: (out_dim / 128, total_slots * (is_down ? 1 : 2)), Block: 256.
+// Grid: (out_dim / 128, min(total_slots * (is_down ? 1 : 2), 65535)), Block: 256 (grid-strided over y).
 template <int K>
 __global__ void __launch_bounds__(256)
 Dsv41MoeExactGemvKernel(const Dsv41DeviceExpert* __restrict__ experts, const int* __restrict__ ids, int total_slots,
@@ -1207,15 +1209,6 @@ Dsv41MoeExactGemvKernel(const Dsv41DeviceExpert* __restrict__ experts, const int
   const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x >> 5);
   const int b = static_cast<int>(blockIdx.x) * 8 + wave;
   if (b * 16 >= out_dim) return;
-  const int y_idx = static_cast<int>(blockIdx.y);
-  const int slot = is_down ? y_idx : (y_idx >> 1);
-  const int z = is_down ? 0 : (y_idx & 1);
-  if (slot >= total_slots) return;
-
-  const int e = __builtin_amdgcn_readfirstlane(ids[slot]);
-  if (e < 0) return;
-  const Dsv41DeviceLinear lin = is_down ? experts[e].w2 : (z == 0 ? experts[e].w1 : experts[e].w3);
-  if (__builtin_amdgcn_readfirstlane(lin.exl3_k) != K) return;
 
   const int A = in_dim >> 4;
   constexpr int T = crucible::TileDwords(K);
@@ -1226,39 +1219,52 @@ Dsv41MoeExactGemvKernel(const Dsv41DeviceExpert* __restrict__ experts, const int
   const int o1 = 4 * ((win.d0 + 1) % T);
   const int o2 = 4 * ((win.d0 + 2) % T);
 
-  const __amdgpu_buffer_rsrc_t rs =
-      crucible::StreamRsrc(Dsv41UniformPtr(lin.tiles) + static_cast<size_t>(b) * static_cast<size_t>(A) * T,
-                           static_cast<uint32_t>(static_cast<size_t>(A) * T * 4));
-  const __half* xh_ptr = Dsv41UniformPtr((z == 0) ? xh_a : xh_b);
-  const uint32_t* xg = reinterpret_cast<const uint32_t*>(xh_ptr + static_cast<size_t>(slot) * static_cast<size_t>(in_dim));
+  const size_t total_y = static_cast<size_t>(total_slots) * (is_down ? 1u : 2u);
+  for (size_t y_idx = static_cast<size_t>(blockIdx.y); y_idx < total_y; y_idx += static_cast<size_t>(gridDim.y)) {
+    const int slot = static_cast<int>(is_down ? y_idx : (y_idx >> 1));
+    const int z = is_down ? 0 : static_cast<int>(y_idx & 1u);
+    if (slot >= total_slots) continue;
 
-  float acc0 = 0.0f;
-  float acc1 = 0.0f;
-  for (int a = 0; a < A; ++a) {
-    const int so = a * T * 4;
-    const uint32_t w0 = __builtin_amdgcn_raw_buffer_load_b32(rs, o0, so, 4);
-    const uint32_t w1 = __builtin_amdgcn_raw_buffer_load_b32(rs, o1, so, 4);
-    const uint32_t w2 = kNeedW2 ? __builtin_amdgcn_raw_buffer_load_b32(rs, o2, so, 4) : 0u;
-    __half2 P[4];
-    crucible::DecodeLane<K, crucible::kMulTrue16, crucible::kCbMul1>(w0, w1, w2, win.shift, P);
-    const uint32_t xa = xg[a * 8 + q];
-    const uint32_t xb = xg[a * 8 + 4 + q];
-    const __half2 ha = *reinterpret_cast<const __half2*>(&xa);
-    const __half2 hb = *reinterpret_cast<const __half2*>(&xb);
-    acc0 = crucible::Dot2(P[0], ha, acc0);
-    acc0 = crucible::Dot2(P[1], hb, acc0);
-    acc1 = crucible::Dot2(P[2], ha, acc1);
-    acc1 = crucible::Dot2(P[3], hb, acc1);
-  }
-  acc0 += __shfl_xor(acc0, 1);
-  acc0 += __shfl_xor(acc0, 2);
-  acc1 += __shfl_xor(acc1, 1);
-  acc1 += __shfl_xor(acc1, 2);
-  if (q == 0) {
-    const int c0 = lane >> 2;
-    float* dst = ((z == 0) ? part_a : part_b) + static_cast<size_t>(slot) * static_cast<size_t>(out_dim);
-    dst[b * 16 + c0] = acc0;
-    dst[b * 16 + c0 + 8] = acc1;
+    const int e = __builtin_amdgcn_readfirstlane(ids[slot]);
+    if (e < 0) continue;
+    const Dsv41DeviceLinear lin = is_down ? experts[e].w2 : (z == 0 ? experts[e].w1 : experts[e].w3);
+    if (__builtin_amdgcn_readfirstlane(lin.exl3_k) != K) continue;
+
+    const __amdgpu_buffer_rsrc_t rs =
+        crucible::StreamRsrc(Dsv41UniformPtr(lin.tiles) + static_cast<size_t>(b) * static_cast<size_t>(A) * T,
+                             static_cast<uint32_t>(static_cast<size_t>(A) * T * 4));
+    const __half* xh_ptr = Dsv41UniformPtr((z == 0) ? xh_a : xh_b);
+    const uint32_t* xg =
+        reinterpret_cast<const uint32_t*>(xh_ptr + static_cast<size_t>(slot) * static_cast<size_t>(in_dim));
+
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+    for (int a = 0; a < A; ++a) {
+      const int so = a * T * 4;
+      const uint32_t w0 = __builtin_amdgcn_raw_buffer_load_b32(rs, o0, so, 4);
+      const uint32_t w1 = __builtin_amdgcn_raw_buffer_load_b32(rs, o1, so, 4);
+      const uint32_t w2 = kNeedW2 ? __builtin_amdgcn_raw_buffer_load_b32(rs, o2, so, 4) : 0u;
+      __half2 P[4];
+      crucible::DecodeLane<K, crucible::kMulTrue16, crucible::kCbMul1>(w0, w1, w2, win.shift, P);
+      const uint32_t xa = xg[a * 8 + q];
+      const uint32_t xb = xg[a * 8 + 4 + q];
+      const __half2 ha = *reinterpret_cast<const __half2*>(&xa);
+      const __half2 hb = *reinterpret_cast<const __half2*>(&xb);
+      acc0 = crucible::Dot2(P[0], ha, acc0);
+      acc0 = crucible::Dot2(P[1], hb, acc0);
+      acc1 = crucible::Dot2(P[2], ha, acc1);
+      acc1 = crucible::Dot2(P[3], hb, acc1);
+    }
+    acc0 += __shfl_xor(acc0, 1);
+    acc0 += __shfl_xor(acc0, 2);
+    acc1 += __shfl_xor(acc1, 1);
+    acc1 += __shfl_xor(acc1, 2);
+    if (q == 0) {
+      const int c0 = lane >> 2;
+      float* dst = ((z == 0) ? part_a : part_b) + static_cast<size_t>(slot) * static_cast<size_t>(out_dim);
+      dst[b * 16 + c0] = acc0;
+      dst[b * 16 + c0 + 8] = acc1;
+    }
   }
 }
 
@@ -1414,32 +1420,33 @@ Dsv41MoeGroupedWmmaKernel(const Dsv41DeviceExpert* __restrict__ experts,
   crucible::Exl3GemmBody<K, 2, true, false, 2, false, false, true, false>(j, it, ws);
 }
 
-// Dense MoE expert fallback kernel (for synthetic dense checkpoints): processes all slots in 1 launch.
+// Dense MoE expert fallback kernel (for synthetic dense checkpoints): processes all slots in 1 grid-strided launch.
 __global__ void __launch_bounds__(256)
 Dsv41MoeDenseLinearKernel(const Dsv41DeviceExpert* __restrict__ experts, const int* __restrict__ ids,
                           const float* __restrict__ src, int total_slots, int topk, int in_dim, int out_dim,
                           int mat_kind, int round_bf16, float* __restrict__ out) {
   const int lane = threadIdx.x & 31;
   const int wave = threadIdx.x >> 5;
-  const int slot = static_cast<int>(blockIdx.y);
   const int o = static_cast<int>(blockIdx.x) * 8 + wave;
-  if (slot >= total_slots || o >= out_dim) return;
-  const int e = __builtin_amdgcn_readfirstlane(ids[slot]);
-  if (e < 0) {
-    if (lane == 0) out[static_cast<size_t>(slot) * static_cast<size_t>(out_dim) + o] = 0.0f;
-    return;
-  }
-  const Dsv41DeviceLinear lin =
-      (mat_kind == 0) ? experts[e].w1 : ((mat_kind == 1) ? experts[e].w3 : experts[e].w2);
-  if (lin.IsExl3() || lin.weight_f32 == nullptr) return;
-  const int src_row = (mat_kind == 2) ? slot : (slot / topk);
-  const float* xr = src + static_cast<size_t>(src_row) * static_cast<size_t>(in_dim);
-  const float* wr = Dsv41UniformPtr(lin.weight_f32) + static_cast<size_t>(o) * static_cast<size_t>(in_dim);
-  float acc = 0.0f;
-  for (int i = lane; i < in_dim; i += 32) acc = fmaf(xr[i], wr[i], acc);
-  acc = Dsv41WaveSum(acc);
-  if (lane == 0) {
-    out[static_cast<size_t>(slot) * static_cast<size_t>(out_dim) + o] = round_bf16 ? Dsv41RoundBf16(acc) : acc;
+  if (o >= out_dim) return;
+  for (int slot = static_cast<int>(blockIdx.y); slot < total_slots; slot += static_cast<int>(gridDim.y)) {
+    const int e = __builtin_amdgcn_readfirstlane(ids[slot]);
+    if (e < 0) {
+      if (lane == 0) out[static_cast<size_t>(slot) * static_cast<size_t>(out_dim) + o] = 0.0f;
+      continue;
+    }
+    const Dsv41DeviceLinear lin =
+        (mat_kind == 0) ? experts[e].w1 : ((mat_kind == 1) ? experts[e].w3 : experts[e].w2);
+    if (lin.IsExl3() || lin.weight_f32 == nullptr) continue;
+    const int src_row = (mat_kind == 2) ? slot : (slot / topk);
+    const float* xr = src + static_cast<size_t>(src_row) * static_cast<size_t>(in_dim);
+    const float* wr = Dsv41UniformPtr(lin.weight_f32) + static_cast<size_t>(o) * static_cast<size_t>(in_dim);
+    float acc = 0.0f;
+    for (int i = lane; i < in_dim; i += 32) acc = fmaf(xr[i], wr[i], acc);
+    acc = Dsv41WaveSum(acc);
+    if (lane == 0) {
+      out[static_cast<size_t>(slot) * static_cast<size_t>(out_dim) + o] = round_bf16 ? Dsv41RoundBf16(acc) : acc;
+    }
   }
 }
 
@@ -1512,23 +1519,25 @@ Dsv41AddBiasArgmaxKernel(float* __restrict__ logits, const float* __restrict__ b
 __global__ void __launch_bounds__(256)
 Dsv41GatherHalfRowsKernel(const __half* __restrict__ src, const int* __restrict__ slot_order, int total_slots,
                           int dim, __half* __restrict__ dst) {
-  const int row = static_cast<int>(blockIdx.y);
   const int d = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
-  if (row >= total_slots || d >= dim) return;
-  const int src_slot = slot_order[row];
-  dst[static_cast<size_t>(row) * static_cast<size_t>(dim) + d] =
-      src[static_cast<size_t>(src_slot) * static_cast<size_t>(dim) + d];
+  if (d >= dim) return;
+  for (int row = static_cast<int>(blockIdx.y); row < total_slots; row += static_cast<int>(gridDim.y)) {
+    const int src_slot = slot_order[row];
+    dst[static_cast<size_t>(row) * static_cast<size_t>(dim) + d] =
+        src[static_cast<size_t>(src_slot) * static_cast<size_t>(dim) + d];
+  }
 }
 
 __global__ void __launch_bounds__(256)
 Dsv41ScatterF32RowsKernel(const float* __restrict__ src, const int* __restrict__ slot_order, int total_slots,
                           int dim, float* __restrict__ dst) {
-  const int row = static_cast<int>(blockIdx.y);
   const int d = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
-  if (row >= total_slots || d >= dim) return;
-  const int dst_slot = slot_order[row];
-  dst[static_cast<size_t>(dst_slot) * static_cast<size_t>(dim) + d] =
-      src[static_cast<size_t>(row) * static_cast<size_t>(dim) + d];
+  if (d >= dim) return;
+  for (int row = static_cast<int>(blockIdx.y); row < total_slots; row += static_cast<int>(gridDim.y)) {
+    const int dst_slot = slot_order[row];
+    dst[static_cast<size_t>(dst_slot) * static_cast<size_t>(dim) + d] =
+        src[static_cast<size_t>(row) * static_cast<size_t>(dim) + d];
+  }
 }
 
 __global__ void __launch_bounds__(256)

@@ -36,6 +36,9 @@ def test_the_release_engine_is_the_rocm_10_2_series():
     assert re.search(r'^ROCM_SERIES="10\.2"$', (ROOT / "install.sh").read_text(), re.M)
     assert release_engine.ROCM_SERIES == "10.2"
     assert update.bundle.ROCM_SERIES == "10.2"
+    expected_families = ("deepseekv41", "flashnext", "glm5next", "inkling2", "qwen4")
+    assert release_engine.FAMILIES == expected_families
+    assert update.bundle.FAMILIES == expected_families
     assert update.bundle.asset_name("v0.44.26") == "crucible-v0.44.26-linux-x86_64-gfx1151.tar.gz"
 
 

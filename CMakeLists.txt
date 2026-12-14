@@ -660,7 +660,7 @@ add_custom_command(
 add_custom_target(crucible_plugin_glm5next DEPENDS "${CRUCIBLE_PLUGIN_GLM5NEXT_SO}")
 
 # ---------------------------------------------------------------------------
-# 8. DeepSeek-V4.1-Flash (deepseek_v41) per-family dynamic engine plugin (Phase 1):
+# 8. DeepSeek-V4.1-Flash (deepseek_v41) per-family dynamic engine plugin:
 #    - crucible_plugin_deepseekv41: lib/libcrucible_deepseekv41.so (HIP gfx1151, independent of engine.hip)
 #    - crucible_plugin_deepseekv41_host: lib/libcrucible_deepseekv41_host.so (pure host C++20 for CPU CI dlopen tests)
 # ---------------------------------------------------------------------------

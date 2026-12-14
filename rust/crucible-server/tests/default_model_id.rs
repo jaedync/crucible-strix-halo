@@ -293,6 +293,13 @@ fn default_model_id_tracks_detected_model_name_across_families() {
             want_aliases: &["crucible"],
         },
         FamilyCase {
+            tag: "deepseekv41",
+            cfg: Some(r#"{"model_type":"deepseek_v41","text_config":{"model_type":"deepseek_v41_text"}}"#),
+            want_id: "deepseek-v4.1-flash",
+            want_name: "deepseek-v4.1-flash",
+            want_aliases: &["crucible"],
+        },
+        FamilyCase {
             tag: "hy4",
             cfg: Some(r#"{"model_type":"hy_v4_flash","vocab_size":120832}"#),
             want_id: "hy4-flash",

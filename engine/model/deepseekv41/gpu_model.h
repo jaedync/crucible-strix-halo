@@ -100,8 +100,9 @@ inline void RunDeviceLinear(const Dsv41DeviceLinear& lin, const float* src, int 
 inline void LaunchMoeExactForK(int k, const Dsv41DeviceExpert* d_experts, const int* d_ids, int total_slots,
                                const __half* xh_a, const __half* xh_b, int in_dim, int out_dim, int is_down,
                                float* part_a, float* part_b, hipStream_t stream) {
-  const dim3 grid(static_cast<unsigned>((out_dim + 127) / 128),
-                  static_cast<unsigned>(total_slots * (is_down ? 1 : 2)));
+  if (total_slots <= 0 || out_dim <= 0) return;
+  const size_t total_y = static_cast<size_t>(total_slots) * (is_down ? 1u : 2u);
+  const dim3 grid(static_cast<unsigned>((out_dim + 127) / 128), ClampGridDimY(total_y));
   switch (k) {
     case 15: hipLaunchKernelGGL(Dsv41MoeExactGemvKernel<15>, grid, dim3(256), 0, stream, d_experts, d_ids, total_slots, xh_a, xh_b, in_dim, out_dim, is_down, part_a, part_b); break;
     case 2: hipLaunchKernelGGL(Dsv41MoeExactGemvKernel<2>, grid, dim3(256), 0, stream, d_experts, d_ids, total_slots, xh_a, xh_b, in_dim, out_dim, is_down, part_a, part_b); break;
@@ -158,7 +159,10 @@ inline void RunDeviceMoeSublayer(const Dsv41DeviceLinear& gate_proj, const float
                                  float* sub_out, hipStream_t stream) {
   const int H = g.hidden_size;
   const int I = g.moe_intermediate_size;
+  if (rows <= 0 || topk <= 0) return;
   const int total_slots = rows * topk;
+  const unsigned slot_grid_y = ClampGridDimY(static_cast<size_t>(total_slots));
+  const unsigned row_grid_y = ClampGridDimY(static_cast<size_t>(rows));
 
   // 1. Router gate projection + scoring_func + noaux_tc top-k selection.
   RunDeviceLinear(gate_proj, sub_in, rows, /*round_bf16=*/false, exact_mode, ws.exl3_xh_a, ws.exl3_part_a,
@@ -217,8 +221,8 @@ inline void RunDeviceMoeSublayer(const Dsv41DeviceLinear& gate_proj, const float
   // 2. Routed experts w1, w3 -> SwiGLU -> w2.
   if (all_exl3) {
     // Transform input rows into xh_a (w1.in_scale) and xh_b (w3.in_scale).
-    const int in_blks = total_slots * (H >> 7);
-    hipLaunchKernelGGL(Dsv41MoeExl3InTransformKernel, dim3(static_cast<unsigned>((in_blks + 7) / 8)), dim3(256), 0,
+    const size_t in_blks = static_cast<size_t>(total_slots) * static_cast<size_t>(H >> 7);
+    hipLaunchKernelGGL(Dsv41MoeExl3InTransformKernel, dim3(static_cast<unsigned>((in_blks + 7u) / 8u)), dim3(256), 0,
                        stream, d_experts, ws.moe_topk_ids, sub_in, total_slots, topk, H, /*is_down=*/0, ws.exl3_xh_a,
                        ws.exl3_xh_b);
     CheckLaunch("MoeExl3InUp");
@@ -239,8 +243,8 @@ inline void RunDeviceMoeSublayer(const Dsv41DeviceLinear& gate_proj, const float
       CheckLaunch("MoeStaggeredUp");
     } else if (use_grouped_wmma) {
       const int k_code = all_k15 ? 15 : 2;
-      const dim3 g_h(static_cast<unsigned>((H + 255) / 256), static_cast<unsigned>(total_slots));
-      const dim3 g_i(static_cast<unsigned>((I + 255) / 256), static_cast<unsigned>(total_slots));
+      const dim3 g_h(static_cast<unsigned>((H + 255) / 256), slot_grid_y);
+      const dim3 g_i(static_cast<unsigned>((I + 255) / 256), slot_grid_y);
       // w1 grouped WMMA
       hipLaunchKernelGGL(Dsv41GatherHalfRowsKernel, g_h, dim3(256), 0, stream, ws.exl3_xh_a, ws.moe_wmma_order,
                          total_slots, H, ws.moe_wmma_xh_pack);
@@ -274,13 +278,13 @@ inline void RunDeviceMoeSublayer(const Dsv41DeviceLinear& gate_proj, const float
       }
     }
 
-    const int out_up_blks = total_slots * (I >> 7);
-    hipLaunchKernelGGL(Dsv41MoeExl3OutTransformKernel, dim3(static_cast<unsigned>((out_up_blks + 7) / 8)), dim3(256), 0,
-                       stream, d_experts, ws.moe_topk_ids, ws.exl3_part_a, ws.exl3_part_b, total_slots, I, 0,
+    const size_t out_up_blks = static_cast<size_t>(total_slots) * static_cast<size_t>(I >> 7);
+    hipLaunchKernelGGL(Dsv41MoeExl3OutTransformKernel, dim3(static_cast<unsigned>((out_up_blks + 7u) / 8u)), dim3(256),
+                       0, stream, d_experts, ws.moe_topk_ids, ws.exl3_part_a, ws.exl3_part_b, total_slots, I, 0,
                        /*round_bf16=*/1, ws.moe_gate, ws.moe_up);
     CheckLaunch("MoeExl3OutUp");
   } else if (all_dense) {
-    const dim3 g_up(static_cast<unsigned>((I + 7) / 8), static_cast<unsigned>(total_slots));
+    const dim3 g_up(static_cast<unsigned>((I + 7) / 8), slot_grid_y);
     hipLaunchKernelGGL(Dsv41MoeDenseLinearKernel, g_up, dim3(256), 0, stream, d_experts, ws.moe_topk_ids, sub_in,
                        total_slots, topk, H, I, 0, 1, ws.moe_gate);
     hipLaunchKernelGGL(Dsv41MoeDenseLinearKernel, g_up, dim3(256), 0, stream, d_experts, ws.moe_topk_ids, sub_in,
@@ -306,14 +310,14 @@ inline void RunDeviceMoeSublayer(const Dsv41DeviceLinear& gate_proj, const float
 
   // Clamped SwiGLU with route weights + BF16 rounding.
   hipLaunchKernelGGL(Dsv41SwigluClampedKernel,
-                     dim3(static_cast<unsigned>((I + 255) / 256), static_cast<unsigned>(total_slots)), dim3(256), 0,
+                     dim3(static_cast<unsigned>((I + 255) / 256), slot_grid_y), dim3(256), 0,
                      stream, ws.moe_gate, ws.moe_up, ws.moe_topk_w, total_slots, I, g.swiglu_limit, 1, ws.moe_act);
   CheckLaunch("MoeSwiglu");
 
   // Routed experts down projection w2.
   if (all_exl3) {
-    const int in_dn_blks = total_slots * (I >> 7);
-    hipLaunchKernelGGL(Dsv41MoeExl3InTransformKernel, dim3(static_cast<unsigned>((in_dn_blks + 7) / 8)), dim3(256), 0,
+    const size_t in_dn_blks = static_cast<size_t>(total_slots) * static_cast<size_t>(I >> 7);
+    hipLaunchKernelGGL(Dsv41MoeExl3InTransformKernel, dim3(static_cast<unsigned>((in_dn_blks + 7u) / 8u)), dim3(256), 0,
                        stream, d_experts, ws.moe_topk_ids, ws.moe_act, total_slots, topk, I, /*is_down=*/1,
                        ws.exl3_xh_a, nullptr);
     CheckLaunch("MoeExl3InDown");
@@ -335,13 +339,13 @@ inline void RunDeviceMoeSublayer(const Dsv41DeviceLinear& gate_proj, const float
     } else if (use_grouped_wmma) {
       const int k_code = all_k15 ? 15 : 2;
       hipLaunchKernelGGL(Dsv41GatherHalfRowsKernel,
-                         dim3(static_cast<unsigned>((I + 255) / 256), static_cast<unsigned>(total_slots)), dim3(256), 0,
+                         dim3(static_cast<unsigned>((I + 255) / 256), slot_grid_y), dim3(256), 0,
                          stream, ws.exl3_xh_a, ws.moe_wmma_order, total_slots, I, ws.moe_wmma_xh_pack);
       CheckLaunch("GatherHalfW2");
       LaunchMoeGroupedWmmaForK(k_code, d_experts, ws.moe_wmma_buckets, wmma_n_buckets, wmma_max_cnt,
                                ws.moe_wmma_xh_pack, I, H, 2, ws.moe_wmma_part_pack, stream);
       hipLaunchKernelGGL(Dsv41ScatterF32RowsKernel,
-                         dim3(static_cast<unsigned>((H + 255) / 256), static_cast<unsigned>(total_slots)), dim3(256), 0,
+                         dim3(static_cast<unsigned>((H + 255) / 256), slot_grid_y), dim3(256), 0,
                          stream, ws.moe_wmma_part_pack, ws.moe_wmma_order, total_slots, H, ws.exl3_part_a);
       CheckLaunch("ScatterPartW2");
     } else {
@@ -356,13 +360,13 @@ inline void RunDeviceMoeSublayer(const Dsv41DeviceLinear& gate_proj, const float
       }
     }
 
-    const int out_dn_blks = total_slots * (H >> 7);
-    hipLaunchKernelGGL(Dsv41MoeExl3OutTransformKernel, dim3(static_cast<unsigned>((out_dn_blks + 7) / 8)), dim3(256), 0,
-                       stream, d_experts, ws.moe_topk_ids, ws.exl3_part_a, nullptr, total_slots, H, 1, /*round_bf16=*/1,
-                       ws.moe_exp_out, nullptr);
+    const size_t out_dn_blks = static_cast<size_t>(total_slots) * static_cast<size_t>(H >> 7);
+    hipLaunchKernelGGL(Dsv41MoeExl3OutTransformKernel, dim3(static_cast<unsigned>((out_dn_blks + 7u) / 8u)), dim3(256),
+                       0, stream, d_experts, ws.moe_topk_ids, ws.exl3_part_a, nullptr, total_slots, H, 1,
+                       /*round_bf16=*/1, ws.moe_exp_out, nullptr);
     CheckLaunch("MoeExl3OutDown");
   } else if (all_dense) {
-    const dim3 g_dn(static_cast<unsigned>((H + 7) / 8), static_cast<unsigned>(total_slots));
+    const dim3 g_dn(static_cast<unsigned>((H + 7) / 8), slot_grid_y);
     hipLaunchKernelGGL(Dsv41MoeDenseLinearKernel, g_dn, dim3(256), 0, stream, d_experts, ws.moe_topk_ids, ws.moe_act,
                        total_slots, topk, I, H, 2, 1, ws.moe_exp_out);
     CheckLaunch("MoeDenseDown");
@@ -388,7 +392,7 @@ inline void RunDeviceMoeSublayer(const Dsv41DeviceLinear& gate_proj, const float
     RunDeviceLinear(shared_expert.w3, sub_in, rows, true, exact_mode, ws.exl3_xh_a, ws.exl3_part_a, ws.shared_up,
                     stream);
     hipLaunchKernelGGL(Dsv41SwigluClampedKernel,
-                       dim3(static_cast<unsigned>((shared_inter + 255) / 256), static_cast<unsigned>(rows)), dim3(256),
+                       dim3(static_cast<unsigned>((shared_inter + 255) / 256), row_grid_y), dim3(256),
                        0, stream, ws.shared_gate, ws.shared_up, nullptr, rows, shared_inter, g.swiglu_limit, 1,
                        ws.shared_act);
     CheckLaunch("SharedSwiglu");
@@ -396,7 +400,7 @@ inline void RunDeviceMoeSublayer(const Dsv41DeviceLinear& gate_proj, const float
                     ws.shared_out, stream);
   }
   hipLaunchKernelGGL(Dsv41MoeReduceAddKernel,
-                     dim3(static_cast<unsigned>((H + 255) / 256), static_cast<unsigned>(rows)), dim3(256), 0, stream,
+                     dim3(static_cast<unsigned>((H + 255) / 256), row_grid_y), dim3(256), 0, stream,
                      ws.moe_exp_out, has_shared ? ws.shared_out : nullptr, rows, topk, H, 1, sub_out);
   CheckLaunch("MoeReduceAdd");
 }

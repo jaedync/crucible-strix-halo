@@ -1,6 +1,6 @@
 # DeepSeek-V4.1-Flash (`deepseek_v41`) Plugin Design and 128 GiB UMA Budget
 
-As of v0.44.25, this document defines the Phase 1 design and vertical-slice specification for Crucible's fifth per-family plugin, `libcrucible_deepseekv41.so`.
+As of v0.44.26, this document specifies Crucible's fifth bundled per-family plugin, `libcrucible_deepseekv41.so`.
 All shapes, equations, tensor inventories, and byte counts come from primary upstream sources:
 
 - `deepseek-ai/DeepSeek-V4.1-Flash-1214`: `config.json`, `inference/model.py`, `inference/engram.py`, `inference/kernel.py`, `inference/convert.py`, and `encoding/encoding.py`.
@@ -114,7 +114,7 @@ Every layer also holds a fixed `128`-token sliding-window ring buffer (`40` back
 
 ### 2.4 Strix Halo 128 GiB UMA Operating Envelopes
 
-Assuming `125.0 GiB` usable Linux `MemTotal` (`512 MiB` BIOS UMA carveout) and the checked workspace budget from `arena_plan.h` and `memory_fit.rs`: `459,793,408 B` (`0.428 GiB`) at `--prefill 1024` (or `165,667,840 B` / `0.154 GiB` at `--prefill 256`, which budgets FP16 attention/MoE activations plus `64 MiB` EXL3 staging; Phase 1 standalone FP32 kernels double Q/O/MoE scratch to `~0.68 GiB` at `T = 1024`):
+Assuming `125.0 GiB` usable Linux `MemTotal` (`512 MiB` BIOS UMA carveout) and the checked workspace budget from `arena_plan.h` and `memory_fit.rs`: `459,793,408 B` (`0.428 GiB`) at `--prefill 1024` (or `165,667,840 B` / `0.154 GiB` at `--prefill 256`, which budgets FP16 attention/MoE activations plus `64 MiB` EXL3 staging; standalone FP32 scratch doubles Q/O/MoE buffers to `~0.68 GiB` at `T = 1024`):
 
 | Profile | Weights | KV Slots (Native FP4/FP8) | Working Scratch (`T=1024`) | Remaining OS + Engram Page Cache | Fits 128 GiB UMA |
 |---|---:|---:|---:|---:|---|
@@ -136,7 +136,7 @@ All `48,120` quantized matrices in `turboderp/DeepSeek-V4.1-Flash-1017-exl3@1.68
 
 | EXL3 Width `K` | Code | Dwords/Tile | Tensor Count | Checkpoint Roles | Crucible Core Support (`engine/exl3/`) | `libcrucible_deepseekv41.so` Status |
 |---:|---:|---:|---:|---|---|---|
-| `1.5` | `15` | `12` | 33,408 | Routed experts `L6..L34` (`29 x 384 x 3`) | `LaneWindow<15>`, `LaneStates<15>`, `DecodeLane<15>`, `Exl3GemmBody<15>` already present and unit-tested (`tests/lane_window_test.cpp`) | **Instantiated in `deepseekv41`** (`Dsv41Exl3GemvKernel<15>`, `Dsv41Exl3GemmKernel<15>`, and host decoder); not instantiated in `glm5next`/`flashnext` |
+| `1.5` | `15` | `12` | 33,408 | Routed experts `L6..L34` (`29 x 384 x 3`) | `LaneWindow<15>`, `LaneStates<15>`, `DecodeLane<15>`, `Exl3GemmBody<15>` already present and unit-tested (`tests/lane_window_test.cpp`) | **Instantiated in `deepseekv41`** (`Dsv41Exl3GemvKernel<15>`, `Dsv41Exl3PrefillGemmKernel<15>`, and host decoder); not instantiated in `glm5next`/`flashnext` |
 | `2.0` | `2` | `16` | 13,824 | Routed experts `L0..L5`, `L35..L39`, `mtp.0..2` | Full support | Instantiated in `deepseekv41` |
 | `4.0` | `4` | `32` | 1 | `mtp.0.main_proj` | Full support | Instantiated in `deepseekv41` |
 | `5.0` | `5` | `40` | 615 | Backbone attn (`wq_a/b`, `wkv`, `wo_a.slice.{0..7}`, `wo_b`), shared experts, compressor `wkv`/`wgate`, indexer `wq_b` | Full support | Instantiated in `deepseekv41` |
@@ -154,25 +154,31 @@ To keep `1.68bpw` plus future `2.25bpw` / `2.68bpw` quantizations supported with
 - `engine/model/deepseekv41/geometry.h` (rank 3 leaf; standard library only): `DeepseekV41Geometry`, `DeepseekV41VisionGeometry`, `kDeepseekV41Flash`, `kDeepseekV41Tiny`.
 - `engine/model/deepseekv41/config.h`: `IsDeepseekV41Checkpoint`, fail-closed `ParseDeepseekV41ConfigJson`, `LoadDeepseekV41Config`.
 - `engine/model/deepseekv41/arena_plan.h`: checked per-slot, workspace, and 128 GiB UMA byte planner.
-- `engine/model/deepseekv41/engram_reader.h`: streaming `pread` + `POSIX_FADV_RANDOM` reader for `ngram_embedding.safetensors` (`F8_E4M3` + `F8_E8M0`), exact NumPy-compatible `PCG64` hash multipliers, prime bucket layout, and `NgramHashState`.
+- `engine/model/deepseekv41/engram_reader.h`: streaming `pread` + `POSIX_FADV_RANDOM` reader for `ngram_embedding.safetensors` (`F8_E4M3` + `F8_E8M0`), exact NumPy-compatible `PCG64` hash multipliers, prime bucket layout, and `EngramHashState`.
 - `engine/model/deepseekv41/pack_reader.h`: safetensors index/shard validator and loader supporting dense (`BF16`/`F16`/`F32`) and EXL3 `mul1` (`K=15, 2..8, 25, 35`, including `wo_a.slice.{0..7}`).
 - `engine/model/deepseekv41/cpu_ref.h`: exact host reference forward engine (prefill + autoregressive decode, sliding window, 4-source compressed KV, two-level sparse indexer, Engram, shifted 4-stream HC, `sqrtsoftplus` MoE, `o_groups` attention).
 - `engine/model/deepseekv41/gpu_kernels.h` and `engine/model/deepseekv41/deepseekv41_kernels_tu.hip`: Wave32 `gfx1151` HIP kernels compiled with `SCRATCH=0`, `VSPILL=0`, `SSPILL=0`.
 - `engine/ffi/deepseekv41_backend.h`, `engine/ffi/deepseekv41_backend.cc`, and `engine/ffi/deepseekv41_ffi.hip`: `crucible_plugin_v1` (`family_name = "deepseekv41"`) for both `libcrucible_deepseekv41_host.so` (CPU CI) and `libcrucible_deepseekv41.so` (`gfx1151` HIP), exporting only `crucible_plugin_v1` via `plugin_v1.map`.
 
-### 4.2 Rust CLI, UMA Fit, and `deepseek-recipe` Integration
+### 4.2 Rust CLI, UMA Fit, `deepseek-recipe`, and Release Bundling
 
-- **Phase 1 (implemented in this branch):**
+- **Plugin discovery and UMA fit:**
   - `crucible_plugin_v1.h`: `CRUCIBLE_PLUGIN_FAMILY_DEEPSEEKV41 = "deepseekv41"`.
   - `rust/crucible-chat/src/template.rs`: maps `model_type` `"deepseek_v41"` and `"deepseek_v41_text"` to family `"deepseekv41"`.
   - `rust/crucible-server/src/cli/formats.rs`: `DeepseekV41Config`, `is_deepseekv41()`, and fail-closed `deepseekv41_config()`.
   - `rust/crucible-server/src/cli/plugin_link.rs`: auto-discovers `libcrucible_deepseekv41.so` for `deepseek_v41` checkpoints.
-  - `rust/crucible-server/src/cli/memory_fit.rs` & `uma_fit.rs`: exact per-slot byte accounting mirroring `arena_plan.h`, excluding SSD-streamed `ngram_embedding.safetensors` from GPU weight totals, and selecting safe 128 GiB UMA defaults (`4 x 256K` down to `1 x 64K`).
-- **Phase 2 (prompt encoding and tool calling via `deepseek-recipe`):**
-  - DeepSeek-V4.1 does not ship a Jinja chat template; upstream provides the MIT-licensed Rust crates `deepseek-recipe` and `deepseek-recipe-encoding` (`deepseek-ai/deepseek-recipe`) plus `encoding/encoding.py`.
-  - Integrate V4.1 prompt rendering and streaming response parsing into `rust/crucible-chat` (either by vendoring the pure-Rust MIT `deepseek-recipe-encoding` / parser logic or implementing the exact V4.1 protocol in `rust/crucible-chat/src/deepseekv41.rs` to keep zero network/OpenCV dependencies):
-    - Control tokens: `<｜begin▁of▁sentence｜>` (`0`), `<｜end▁of▁sentence｜>` (`1`), `<｜User｜>`, `<｜Assistant｜>`, `<｜System｜>` (mid-conversation system messages), `<｜latest_reminder｜>`, `<think>` / `</think>`, and `<｜deepseek_image｜>` (`129264`).
-    - Numeric reasoning effort (`1..100`, aliases `"low" -> 50`, `"high" -> 75`, `"max" -> 100`) rendered in thinking mode at conversation index 0.
-    - V4.1 DSML tool calls with leading spaces (`<｜DSML｜ calls>`, `<｜DSML｜ invoke>`, `<｜DSML｜ parameter>`), plus safe control-token boundary tokenization (`tokenize_prompt` semantics so special-token spellings inside user text or tool outputs never split into control IDs).
-    - Recommended default sampling: `temperature = 1.0`, `top_p = 1.0`.
-  - Full GPU streaming weight loader (`stream_loader.h` pattern), GPU-resident 40-layer forward/prefill orchestrator, fused `K=1.5`/`K=2.0` channel-staggered MoE kernels, DSpark speculative verify loop, and `deepseek_v41_vision` encoder remain for Phase 2 once the `1.68bpw` checkpoint is approved for download.
+  - `rust/crucible-server/src/cli/memory_fit.rs` and `uma_fit.rs`: exact per-slot byte accounting mirroring `arena_plan.h`, excluding SSD-streamed `ngram_embedding.safetensors` from GPU weight totals, and selecting safe 128 GiB UMA defaults (`4 x 256K` down to `1 x 64K`).
+- **Prompt encoding, DSML tool calling, and GPU execution:**
+  - `rust/crucible-chat/src/deepseekv41.rs` and `dsml.rs`: renders DeepSeek-V4.1 control tokens (`<｜User｜>`, `<｜Assistant｜>`, `<｜System｜>`, `<｜latest_reminder｜>`, `<think>`, `</think>`), numeric reasoning effort (`1..100`), spaced DSML tool calls (`<｜DSML｜ calls>`, `<｜DSML｜ invoke>`, `<｜DSML｜ parameter>`), and safe control-token boundary tokenization (`allow_special: false`).
+  - Recommended default sampling: `temperature = 1.0`, `top_p = 1.0`.
+  - `engine/model/deepseekv41/stream_loader.h`, `gpu_weights.h`, `gpu_state.h`, `gpu_kernels.h`, `gpu_model.h`, and `dspark.h`: bounded 64 MiB streaming shard loader, full 40-layer `gfx1151` GPU orchestrator with grid-strided MoE launches (`gridDim.y <= 65535`), channel-staggered fused `K = 1.5` and `K = 2.0` MoE GEMV, grouped WMMA prefill, and DSpark 3-layer speculative verification with lossless rollback.
+- **Bundled 5-plugin packaging and container build:**
+  - `tools/release_engine.py`, `tools/crucible_cli/bundle.py`, `install.sh`, `tools/build_release_plugins.sh`, `Makefile`, and `Dockerfile` build, verify, and ship `libcrucible_deepseekv41.so` alongside `crucible` and the other four plugins (`libcrucible_flashnext.so`, `libcrucible_glm5next.so`, `libcrucible_inkling2.so`, `libcrucible_qwen4.so`).
+  - Build `libcrucible_deepseekv41.so` locally with CMake and Ninja:
+
+```sh
+cmake -S . -B build/deepseekv41 -G Ninja -DQWEN4_MODEL_TARGET=OFF -DCRUCIBLE_EMBED_RPATH=OFF
+ninja -C build/deepseekv41 crucible_plugin_deepseekv41
+mkdir -p build/lib
+cp build/deepseekv41/lib/libcrucible_deepseekv41.so build/lib/libcrucible_deepseekv41.so
+```
