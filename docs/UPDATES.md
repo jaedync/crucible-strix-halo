@@ -9,38 +9,42 @@ checkout. The server shows it at start, in `GET /v1/crucible/version`, and in `G
 
 Each bundle release has two files:
 
-- `crucible-<TAG>-linux-x86_64-gfx1151.tar.gz` contains the Rust server, four plugins and `manifest.json`.
+- `crucible-<TAG>-linux-x86_64-gfx1151.tar.gz` contains the Rust server, the per-family plugins and `manifest.json`.
 - `SHA256SUMS` contains the SHA-256 hash of the archive.
 
-For installations through `v0.44.20`, use the current installer once. The old updater expects separate downloads.
-Run this command from the parent folder of the installation. Replace `$HOME/crucible` if necessary.
+For installations through `v0.44.20`, run the current installer once.
+The installer also bridges older bundle installations when a newer release changes the bundle file list.
+Run this command from the parent folder of the installation, and replace `$HOME/crucible` if necessary.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/jaedync/crucible-strix-halo/main/install.sh | bash -s -- update --dir "$HOME/crucible"
 ```
 
-The installer checks the archive and the tag commit before it runs the updater from that tag.
-For later releases, run `./crucible update` in the installation folder.
-The updater checks each file's size and SHA-256 hash before it stops the service.
-It installs `build/crucible`, the four plugins in `build/lib/` and the record in `build/engine/release.json`.
-If the new service fails to start or answer a test request, the updater restores the previous installation.
-This includes both standalone binaries from an older release.
+Interactive piped runs prompt on `/dev/tty`. Add `--yes` to skip the confirmation prompt in scripts or non-interactive terminals.
+
+The installer verifies `SHA256SUMS`, the archive and the tag commit before it runs the updater from that tag.
+On `v0.44.26` and later, `./crucible update` loads the bundle verifier from the verified target tag, so future releases with new plugins update directly with `./crucible update`.
+The updater verifies each file's size and SHA-256 hash before it stops the service.
+It installs `build/crucible`, the per-family plugins in `build/lib/` and the record in `build/engine/release.json`.
+If the new service fails to start or answer a test request, the updater restores the previous installation automatically.
+This rollback restores both standalone binaries from an older release.
+
+To build from source during an update, run `./crucible update --source-build`.
+That builds `build/crucible` and the Flash-Next engine `build/engine/crucible`.
+To build per-family `.so` plugins locally from source, use CMake and Ninja (`CMakeLists.txt`) or `tools/build_release_plugins.sh`.
 
 ## Release notifications
 
 **Watch for releases.** On GitHub, select Watch, then Custom, then Releases. GitHub sends you a message for each
 new release.
 
-**Start notice.** The server asks GitHub once in 24 hours if a newer release exists. It sends one plain request and
-nothing else. If a newer release exists, the server prints two lines at start:
+**Check from the CLI.** The unified Rust server (`build/crucible`) makes no outbound network requests at start.
+It accepts `--no-update-check` and `CRUCIBLE_NO_UPDATE_CHECK=1` for compatibility.
+To check GitHub for a newer release without changing any files, run:
 
-```text
-Crucible v0.32.0 is available (you run v0.31.0). Update: make update. Release notes: <link>
-Automatic updates are off unless you turned on the timer. See "Updates" in the README.
+```sh
+./crucible update --check
 ```
-
-The notice never changes anything. A failed check prints nothing. To turn the check off, set
-`CRUCIBLE_NO_UPDATE_CHECK=1` or start the server with `--no-update-check`.
 
 ## Source builds
 
@@ -50,9 +54,9 @@ The notice never changes anything. A failed check prints nothing. To turn the ch
 make update
 ```
 
-The command gets the newest release tag, builds it, and runs a short self-test. It stops and changes nothing when
+The command gets the newest release tag, builds `build/engine/crucible` and `build/crucible`, and runs a short self-test. It stops and changes nothing when
 you have local changes, or when your checkout is not on the release line. If the build or the self-test fails, the
-command restores the previous release by itself. It keeps the previous binary as `build/engine/crucible.prev`.
+command restores the previous release by itself. It keeps the previous engine binary as `build/engine/crucible.prev` and the previous server binary as `build/crucible.prev`.
 
 A kill or a power loss can stop an update half way. The next `make update` or `make rollback` finds the file
 `build/update-running` and restores the previous release and its binary first, and it says so. It does not build again:
@@ -73,7 +77,7 @@ make rollback
 ```
 
 `make rollback` undoes one update, once, and needs a clean tree. It then holds the release that you left. `make update`
-and the timer skip that release until a newer one exists. To install the held release anyway, delete the file
+skips that release until a newer one exists. To install the held release anyway, delete the file
 `build/update-hold` and run `make update`.
 
 The self-test checks the CPU part only. To add a short GPU test (a few greedy tokens against the stored token IDs),
@@ -81,7 +85,7 @@ stop the server and run `make update CKPT="$CKPT"`. This release stores token ID
 with no stored token IDs is skipped, and the command says so.
 
 **Automatic updates (off by default).** Nothing in this repository turns them on. To turn them on, run these three
-commands in your clone. They install a systemd user timer that runs `make update` once a day at about 04:00:
+commands in your clone. They install a systemd user timer that runs `./crucible update --yes --unattended` once a day at about 04:00:
 
 ```sh
 mkdir -p ~/.config/systemd/user
@@ -92,22 +96,16 @@ systemctl --user enable --now crucible-update.timer
 A user timer runs only while you are logged in. To let it run when you are logged out, run
 `loginctl enable-linger "$USER"` once.
 
-The build runs next to your loaded model. A build with one job peaked at 1.4 GB of memory in a test. The service
-file limits the build to 4 GB (`MemoryMax`) and tells the kernel to stop the build first if memory runs out
+For source-build installations, the build runs next to your loaded model. A build with one job peaked at 1.4 GB of memory in a test. The service
+file limits the job to 4 GB (`MemoryMax`) and tells the kernel to stop the job first if memory runs out
 (`OOMScoreAdjust`).
 
-The 4 GB limit covers the split build, which is the default. If that build cannot run, the build falls back to the plain
-build, which can need more memory. If the plain build hits the limit, the kernel stops it, `make update` restores the
-previous release (`OOMPolicy=continue` in the service file lets it do so), and the timer tries again the next night.
+If a source build hits the limit, the kernel stops the build, `./crucible update` leaves the live release intact (`OOMPolicy=continue` lets it clean up), and the timer tries again the next night.
 
-To turn them off:
+To turn automatic updates off:
 
 ```sh
 systemctl --user disable --now crucible-update.timer
 ```
 
-After a good update, the timer job restarts the user unit `crucible-server.service` if that unit runs. A restart
-stops the requests that are in progress. Run `./crucible service install` to write the unit from the current
-template in `deploy/user-systemd/`.
-Use no restart if you start the server in another way: delete the `CRUCIBLE_RESTART_UNIT` line in the installed
-service file. The timer job does not run the GPU self-test.
+After a good update, `./crucible update --yes --unattended` restarts `crucible-server.service` if that unit runs, and rolls back automatically if the health check or test request fails. A restart stops the requests that are in progress. Run `./crucible service install` to write the unit from the current template in `deploy/user-systemd/`. When `kiln-crucible.service` exists, the unattended timer changes nothing; run `./crucible update` by hand to update a Kiln-managed engine.

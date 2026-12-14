@@ -25,20 +25,23 @@ import errno
 import fcntl
 import hashlib
 import http.client
+import importlib.util
 import io
 import json
 import os
 import re
+import shlex
 import signal
 import urllib.error
 import urllib.request
 from pathlib import Path
 
-from . import bundle, packs, release, rocm, service, settings as settings_mod, state_root, steps
+from . import bundle, launch, packs, release, rocm, service, settings as settings_mod, state_root, steps
 from .files import SYSTEM_PREFIXES, OutsideRoots, Sandbox
 
 REPO_URL_DEFAULT = "https://github.com/jaedync/crucible-strix-halo.git"
 RELEASE_BASE_DEFAULT = "https://github.com/jaedync/crucible-strix-halo/releases/download"
+INSTALL_SH_URL = "https://raw.githubusercontent.com/jaedync/crucible-strix-halo/main/install.sh"
 TAG_RE = re.compile(r"^v[0-9]+\.[0-9]+\.[0-9]+\Z")
 HEX40 = re.compile(r"^[0-9a-f]{40}\Z")
 MAX_DOWNLOAD_BYTES = 3 << 30
@@ -331,7 +334,14 @@ class Update:
                               f"{MIN_FREE_BYTES >> 20} MiB needed).")
         if not os.access(self.parent, os.W_OK | os.X_OK):
             raise CheckFailed(f"Cannot write next to the install folder: {self.parent}. The new release is staged there.")
-        release_mode = (not args.source_build) and release.engine_release(self.real) is not None
+        has_local_build = (
+            (self.real / "build/engine/crucible").exists()
+            or (self.real / "build/crucible").exists()
+        )
+        release_mode = (not args.source_build) and (
+            release.engine_release(self.real) is not None
+            or not has_local_build
+        )
         work = self.box.mkdtemp(WORK_PREFIX.format(name=self.name), self.parent)
         self.box.chmod(work, 0o700)
         keep_work = False
@@ -355,7 +365,7 @@ class Update:
                     return EXIT_OK
             self.refuse_own_files()
             keep_work = True
-            return self.swap_in(work, stage, carry, target, shown, pip_req)
+            return self.swap_in(work, stage, carry, target, shown, pip_req, release_mode=release_mode)
         finally:
             if not keep_work or not self.journal_path.exists():
                 self.box.rmtree(work, ignore_errors=True)
@@ -404,35 +414,94 @@ class Update:
     def release_base(self, tag):
         return (self.base_override or f"{RELEASE_BASE_DEFAULT}/{tag}").rstrip("/")
 
+    def _bridge_command(self):
+        return f"curl -fsSL {INSTALL_SH_URL} | bash -s -- update --dir {shlex.quote(str(self.real))}"
+
+    def _load_stage_bundle(self, stage):
+        """Load bundle.py from the verified staging clone, or fall back to the local module when absent."""
+        cur = stage
+        for part in ("tools", "crucible_cli", "bundle.py"):
+            cur = cur / part
+            if cur.is_symlink():
+                raise CheckFailed(f"The release checkout has a linked bundle verifier ({cur.relative_to(stage)}).")
+            if not cur.exists():
+                return bundle
+        if not cur.is_file():
+            raise CheckFailed("The release checkout bundle verifier is not a regular file.")
+        stage_real = os.path.realpath(stage)
+        file_real = os.path.realpath(cur)
+        if not file_real.startswith(stage_real + os.sep):
+            raise CheckFailed("The release checkout bundle verifier resolves outside the staging folder.")
+        spec = importlib.util.spec_from_file_location("_crucible_stage_bundle", cur)
+        if spec is None or spec.loader is None:
+            raise CheckFailed("Could not load the release bundle verifier from the staging checkout.")
+        mod = importlib.util.module_from_spec(spec)
+        try:
+            spec.loader.exec_module(mod)
+        except Exception as exc:  # noqa: BLE001 - report bad target verifier cleanly without traceback
+            raise CheckFailed(f"Could not load the release bundle verifier ({type(exc).__name__}: {exc}).") from None
+        for attr in ("asset_name", "sums_hash", "verify", "installed_path"):
+            if not callable(getattr(mod, attr, None)):
+                raise CheckFailed(f"The release bundle verifier lacks required function {attr}.")
+        files = getattr(mod, "FILES", None)
+        if not isinstance(files, (tuple, list)) or not files or not all(_safe_member_name(n) for n in files):
+            raise CheckFailed("The release bundle verifier has an invalid FILES list.")
+        return mod
+
     def stage_release(self, work, stage, tag, pinned):
+        stage_bundle = self._load_stage_bundle(stage)
+        archive_name = stage_bundle.asset_name(tag)
+        if not _safe_member_name(archive_name):
+            raise CheckFailed(f"Invalid release archive name: {archive_name!r}.")
         dl = work / "dl"
         self.box.mkdir(dl)
         base = self.release_base(tag)
         sums = dl / "SHA256SUMS"
-        archive = dl / bundle.asset_name(tag)
+        archive = dl / archive_name
         self.say(f"Downloading the release files of {tag} ...")
+
+        def open_member(name):
+            if not _safe_member_name(name):
+                raise ValueError(f"Invalid archive member name: {name!r}.")
+            return self.box.open_out(dl / name, "xb")
+
         try:
             fetch(f"{base}/SHA256SUMS", sums, 1024, self.box)
             if self.sums_pin and sha256_file(sums) != self.sums_pin:
                 raise CheckFailed("SHA256SUMS does not match the hash that you pinned with CRUCIBLE_SUMS_SHA256.")
-            digest = bundle.sums_hash(sums.read_bytes(), archive.name)
+            digest = stage_bundle.sums_hash(sums.read_bytes(), archive.name)
             fetch(f"{base}/{archive.name}", archive, MAX_DOWNLOAD_BYTES, self.box)
             if sha256_file(archive) != digest:
                 raise CheckFailed(f"The SHA-256 of {archive.name} does not match SHA256SUMS.")
-            manifest = bundle.verify(archive, tag, pinned, lambda name: self.box.open_out(dl / name, "xb"))
-        except (CheckFailed, ValueError) as exc:
-            raise CheckFailed(f"{exc} To build from source instead, run: ./crucible update --source-build") from None
+            manifest = stage_bundle.verify(archive, tag, pinned, open_member)
+            if not isinstance(manifest, dict) or manifest.get("tag") != tag or manifest.get("commit") != pinned:
+                raise ValueError("The release manifest does not match the checked tag commit.")
+        except (CheckFailed, ValueError, KeyError, TypeError) as exc:
+            raise CheckFailed(
+                f"{exc} If the release format changed, update once with: {self._bridge_command()}. "
+                "To build from source instead, run: ./crucible update --source-build"
+            ) from None
         self.check_target(manifest)
         build = stage / "build"
         if build.exists() or build.is_symlink():
             raise CheckFailed("The release checkout already contains a build folder.")
         self.box.mkdir(build / "lib")
-        for name in bundle.FILES:
-            self.box.chmod(dl / name, 0o755)
-            self.box.replace(dl / name, bundle.installed_path(build, name))
+        destinations = []
+        for name in stage_bundle.FILES:
+            src = dl / name
+            if src.is_symlink() or not src.is_file():
+                raise CheckFailed(f"The release archive did not unpack {name}.")
+            dst = _safe_install_dest(build, stage_bundle.installed_path(build, name))
+            destinations.append((src, dst))
+        for src, dst in destinations:
+            self.box.mkdir(dst.parent)
+            self.box.chmod(src, 0o755)
+            self.box.replace(src, dst)
         record = {**manifest, "format": 2, "asset": archive.name}
         self.box.write_json(stage / release.RECORD, record)
-        self.say(f"  Verified {archive.name}, the server and all four plugins.")
+        plugin_count = sum(1 for n in stage_bundle.FILES if n != "crucible")
+        noun = "plugin" if plugin_count == 1 else "plugins"
+        self.say(f"  Verified {archive.name} (server and {plugin_count} {noun}).")
 
     def check_target(self, manifest):
         """The libraries and the C library that the engine needs. The engine file is never run; ldd is not used."""
@@ -803,7 +872,7 @@ class Update:
                 out[rel] = [None, 0]
         return out
 
-    def swap_in(self, work, stage, carry, target, shown, pip_req=None):
+    def swap_in(self, work, stage, carry, target, shown, pip_req=None, release_mode=True):
         host, say = self.host, self.say
         mode = self.detect_mode()
         unit = None
@@ -850,7 +919,7 @@ class Update:
                 crash_point("carried")
                 swap_dirs(self.real, stage)
                 crash_point("swapped")
-                reason = self.start_new(mode, target)
+                reason = self.start_new(mode, target, release_mode=release_mode)
                 if not reason:
                     crash_point("started")
                     return self.commit(work, j, target)
@@ -877,11 +946,12 @@ class Update:
         say("The rollback failed. Look at: ./crucible service status    and: ./crucible service logs")
         return EXIT_ROLLBACK_FAILED
 
-    def start_new(self, mode, target):
+    def start_new(self, mode, target, release_mode=True):
         """Refresh the unit with the new code, start the server and prove it. Returns "" or the sentence that says what failed."""
         host = self.host
         self.s = settings_mod.build(self.real, host)
         base = self.s.base_url
+        refreshed_serve = False
         if mode.startswith("service") and service.installed(host, service.KILN_UNIT):
             # service install refuses next to Kiln's unit; the unit file names only paths that the swap keeps.
             self.say(f"The unit {service.UNIT} stays as it was ({service.KILN_UNIT} exists).")
@@ -889,6 +959,11 @@ class Update:
             res = self.run_new("service", "install", "--no-start")
             if res.rc != 0:
                 return "The new release could not write its service unit (service install failed): " + res.out[-200:].strip()
+            refreshed_serve = True
+        serve_path = self.real / ".crucible/serve.sh"
+        if not refreshed_serve and not serve_path.is_symlink() and serve_path.is_file() and (self.real / ".crucible/config.json").is_file():
+            # Keep serve.sh aligned with plugin vs standalone layout in non-service and Kiln modes.
+            self.box.write_text(serve_path, launch.serve_script(self.s, self.s.venv_python, is_plugin_bundle=release_mode), executable=True)
         crash_point("refreshed")
         if mode == "service-active":
             if service.start(host, self.s, restart=True) != 0:
@@ -937,6 +1012,44 @@ def in_timer_unit(host):
     if not any(p.startswith("/") for p in paths):
         return True
     return any(p.split("/")[-1] == TIMER_UNIT for p in paths)
+
+
+def _safe_member_name(name):
+    return (
+        isinstance(name, str)
+        and bool(name)
+        and name not in (".", "..")
+        and "/" not in name
+        and "\\" not in name
+        and "\0" not in name
+    )
+
+
+def _safe_install_dest(build, dest):
+    """Validate that DEST is a non-symlink path strictly inside BUILD with no symlinked ancestors under BUILD."""
+    build_real = Path(os.path.realpath(build))
+    p = Path(dest)
+    if not p.is_absolute():
+        p = build_real / p
+    if ".." in p.parts:
+        raise CheckFailed(f"Invalid release install destination: {dest}")
+    try:
+        rel = p.relative_to(build)
+    except ValueError:
+        try:
+            rel = p.relative_to(build_real)
+        except ValueError:
+            raise CheckFailed(f"Release install destination leaves build/: {dest}") from None
+    if not rel.parts:
+        raise CheckFailed(f"Invalid release install destination: {dest}")
+    cur = build
+    for part in rel.parts:
+        if not _safe_member_name(part):
+            raise CheckFailed(f"Invalid release install destination: {dest}")
+        cur = cur / part
+        if cur.is_symlink():
+            raise CheckFailed(f"Linked release install destination: {cur}")
+    return build / rel
 
 
 def rel_path(root, rel):

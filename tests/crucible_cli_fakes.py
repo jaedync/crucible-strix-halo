@@ -80,6 +80,10 @@ class FakeRunner:
             exe.parent.mkdir(parents=True, exist_ok=True)
             exe.write_text("#!/bin/sh\n")
             exe.chmod(0o755)
+            if "crucible" in argv:
+                srv = Path(cwd) / "build" / "crucible"
+                srv.write_text("#!/bin/sh\n")
+                srv.chmod(0o755)
             return hostmod.Result(0, "")
         return hostmod.Result(0, "")
 

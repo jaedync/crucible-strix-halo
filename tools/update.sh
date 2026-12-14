@@ -19,7 +19,7 @@
 
 main() {
   set -u
-  local root remote make_cmd python prev_file hold_file running_file engine prev_engine
+  local root remote make_cmd python prev_file hold_file running_file engine prev_engine server prev_server
   root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P) || return 1  # git reports the physical path
   cd "$root" || return 1
   remote=${CRUCIBLE_UPDATE_REMOTE:-origin}
@@ -30,6 +30,8 @@ main() {
   running_file=build/update-running
   engine=build/engine/crucible
   prev_engine=build/engine/crucible.prev
+  server=build/crucible
+  prev_server=build/crucible.prev
 
   fail() { echo "update: $*" >&2; return 1; }
 
@@ -77,9 +79,12 @@ main() {
     elif [ "$had" = 0 ]; then
       rm -f "$engine"
     fi
+    if [ -f "$prev_server" ]; then
+      mv -f "$prev_server" "$server" || return 1
+    fi
     # The linker writes build/engine/crucible.tmpXXXXXXX and renames it, so a kill leaves the old binary or none, never
     # half of one. Only the leftover temporary files go here.
-    rm -f "$prev_file" "$engine".tmp* "$prev_engine.tmp" || return 1
+    rm -f "$prev_file" "$engine".tmp* "$prev_engine.tmp" "$prev_server.tmp" || return 1
     rm -f "$running_file"
   }
 
@@ -184,17 +189,29 @@ main() {
     # The marker comes first. From here on, a kill at any point leaves what heal needs. The old copy goes before the
     # new one lands: an old copy (of an earlier release) must never be moved over the engine of this release.
     write_whole "$running_file" "$previous" "$had" || return 1
-    rm -f "$prev_engine" || return 1
+    rm -f "$prev_engine" "$prev_server" || return 1
     if [ "$had" = 1 ]; then
-      cp -p "$engine" "$prev_engine.tmp" && flush "$prev_engine.tmp" && mv -f "$prev_engine.tmp" "$prev_engine" ||
-        { rm -f "$prev_engine.tmp" "$running_file"; return 1; }
+      if ! { cp -p "$engine" "$prev_engine.tmp" && flush "$prev_engine.tmp" && mv -f "$prev_engine.tmp" "$prev_engine"; }; then
+        rm -f "$prev_engine.tmp" "$running_file"
+        return 1
+      fi
+    fi
+    if [ -f "$server" ]; then
+      if ! { cp -p "$server" "$prev_server.tmp" && flush "$prev_server.tmp" && mv -f "$prev_server.tmp" "$prev_server"; }; then
+        rm -f "$prev_server.tmp" "$running_file"
+        return 1
+      fi
     fi
     write_whole "$prev_file" "$previous" || { rm -f "$running_file"; return 1; }
 
     echo "update: $previous -> $target"
     git checkout --quiet --detach "$target" || { fail "The checkout of $target failed. Nothing was changed."; rm -f "$prev_file" "$running_file"; return 1; }
     echo "update: building (this takes a while)."
-    if ! "$make_cmd"; then
+    local build_cmd=("$make_cmd")
+    if [ "$make_cmd" = make ]; then
+      build_cmd+=(engine crucible)
+    fi
+    if ! "${build_cmd[@]}"; then
       echo "update: the build of $target failed." >&2
       restore "$previous" "$had" || fail "The restore failed. Run git status to see the state of the checkout."
       return 1

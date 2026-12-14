@@ -47,6 +47,16 @@ def check(label, ok, detail=""):
     return ok
 
 
+def _check_bundle_record(root, version):
+    tools_dir = str(ROOT / "tools")
+    if tools_dir not in sys.path:
+        sys.path.insert(0, tools_dir)
+    from crucible_cli import release
+
+    rec = release.engine_release(root)
+    return bool(rec and rec.get("format") == 2 and rec.get("tag") == f"v{version}")
+
+
 def cpu(version, root=ROOT, engine=ENGINE):
     print(f"CPU self-test for v{version}")
     results = []
@@ -56,12 +66,22 @@ def cpu(version, root=ROOT, engine=ENGINE):
     found = re.search(r'#define ENGINE_BUILD_VERSION "([^"]+)"', header.read_text()) if header.is_file() else None
     results.append(check("engine/cli/version.h matches", bool(found) and found.group(1) == version,
                          found.group(1) if found else "no version line"))
-    if not (engine.is_file() and engine.stat().st_mode & 0o111):
-        results.append(check("engine binary exists", False, str(engine)))
-    else:
+    server = root / "build" / "crucible"
+    default_engine = engine == ENGINE or engine == root / "build" / "engine" / "crucible"
+    if engine.is_file() and engine.stat().st_mode & 0o111:
         done = subprocess.run([str(engine), "--version"], capture_output=True, text=True, timeout=60)
         results.append(check("engine binary reports the version", done.returncode == 0 and
                              done.stdout.strip() == f"crucible {version}", (done.stdout + done.stderr).strip()[:200]))
+        if server != engine and server.is_file() and server.stat().st_mode & 0o111:
+            done = subprocess.run([str(server), "--version"], capture_output=True, text=True, timeout=60)
+            results.append(check("server binary reports the version", done.returncode == 0 and
+                                 done.stdout.strip() == f"crucible {version}", (done.stdout + done.stderr).strip()[:200]))
+    elif default_engine and server.is_file() and server.stat().st_mode & 0o111 and _check_bundle_record(root, version):
+        done = subprocess.run([str(server), "--version"], capture_output=True, text=True, timeout=60)
+        results.append(check("release server binary reports the version", done.returncode == 0 and
+                             done.stdout.strip() == f"crucible {version}", (done.stdout + done.stderr).strip()[:200]))
+    else:
+        results.append(check("engine binary exists", False, str(engine)))
     return 0 if all(results) else 1
 
 

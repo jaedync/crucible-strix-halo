@@ -52,7 +52,7 @@ def check_manifest(m, tag, commit=None):
         ):
             raise ValueError(f"Invalid library list: {key}.")
     if not isinstance(m.get("build_info"), dict) or not isinstance(m.get("members"), dict) or set(m["members"]) != set(FILES):
-        raise ValueError("The release manifest must include build_info, the server and all four plugins.")
+        raise ValueError(f"The release manifest must include build_info, the server and all {len(FAMILIES)} plugins.")
     for name, entry in m["members"].items():
         if (not isinstance(entry, dict) or type(entry.get("size")) is not int or entry["size"] <= 0
                 or not isinstance(entry.get("sha256"), str) or not re.fullmatch(r"[0-9a-f]{64}", entry["sha256"])):

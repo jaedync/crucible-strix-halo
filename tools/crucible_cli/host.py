@@ -78,20 +78,37 @@ def _ask(question, default=""):
     return answer or default
 
 
-def _tty_prompt():
+def _tty_prompt(path="/dev/tty"):
     """A prompt that reads the terminal device, for a run where stdin is a pipe (curl | bash). None when there is no terminal."""
     try:
-        os.close(os.open("/dev/tty", os.O_RDWR | os.O_NOCTTY))
+        os.close(os.open(path, os.O_RDWR | os.O_NOCTTY))
     except OSError:
         return None
 
     def ask(question, default=""):
         suffix = f" [{default}]" if default else ""
-        fd = os.open("/dev/tty", os.O_RDWR | os.O_NOCTTY)
-        with os.fdopen(fd, "r+") as tty:
-            tty.write(f"{question}{suffix}: ")
-            tty.flush()
-            answer = tty.readline().strip()
+        rfd = os.open(path, os.O_RDWR | os.O_NOCTTY)
+        try:
+            wfd = os.dup(rfd)
+        except BaseException:
+            os.close(rfd)
+            raise
+        try:
+            tty_in = os.fdopen(rfd, "r", encoding="utf-8", errors="replace")
+        except BaseException:
+            os.close(rfd)
+            os.close(wfd)
+            raise
+        with tty_in:
+            try:
+                tty_out = os.fdopen(wfd, "w", encoding="utf-8")
+            except BaseException:
+                os.close(wfd)
+                raise
+            with tty_out:
+                tty_out.write(f"{question}{suffix}: ")
+                tty_out.flush()
+                answer = tty_in.readline().strip()
         return answer or default
     return ask
 

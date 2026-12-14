@@ -1054,3 +1054,19 @@ class RocmFixWordingTest(unittest.TestCase):
         self.assertTrue(line.endswith("To build the engine from source, use ROCm 10.2+ (see docs/QUICKSTART.md)."), line)
         self.assertNotIn("7.2.4", doctor.ROCM_FIX)
         self.assertNotIn("for now", doctor.ROCM_FIX)
+
+
+class StepBuildUnifiedBinaryTest(Base):
+    def test_step_build_requires_both_engine_and_crucible_binaries(self):
+        class EngineOnlyRunner(FakeRunner):
+            def run(self, argv, cwd=None, env=None, log=None, echo=False):
+                res = super().run(argv, cwd=cwd, env=env, log=log, echo=echo)
+                if Path(str(argv[0])).name == "make":
+                    (Path(cwd) / "build/crucible").unlink(missing_ok=True)
+                return res
+
+        host = wire(self.t, runner=EngineOnlyRunner())
+        code = cli.main(["setup", "--yes", "--no-disk-check"], host=host, repo=self.repo)
+        out = "\n".join(host.lines)
+        self.assertEqual(code, 1, out)
+        self.assertIn("build/crucible", out)

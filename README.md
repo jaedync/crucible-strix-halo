@@ -123,7 +123,7 @@ Flash-Next EXL3 packs ([`turboderp/Qwen3.8-Flash-Next-exl3`](https://huggingface
 - [Qwen4-35B-A3B](docs/QWEN4.md), [GLM-5.3-Flash](docs/GLM5.md), [Why Crucible](docs/WHY_CRUCIBLE.md), [Architecture](docs/ARCHITECTURE.md), [Server](docs/SERVER.md), and [all documents](docs/README.md).
 - [Changelog](CHANGELOG.md): changes and known limits for each release.
 - [Security](SECURITY.md) and [remote access](docs/REMOTE_ACCESS.md). The server listens on `127.0.0.1` without TLS or a key; public binds require a key.
-- [Updates](docs/UPDATES.md): checks GitHub for newer releases every 24 hours (`--no-update-check` disables this).
+- [Updates](docs/UPDATES.md): update with `./crucible update` (`./crucible update --check` checks GitHub without changing files; automatic rollback on failure).
 
 This is research software for one GPU architecture.
 

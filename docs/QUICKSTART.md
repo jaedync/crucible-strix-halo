@@ -312,8 +312,8 @@ What each part does:
 
 If the server stops with an out-of-memory message, lower `--streams` or `--ctx`. The server needs no key on
 `127.0.0.1`, and it has no TLS. Keep the default address, or read "Other machines and the API key" below
-([security](../SECURITY.md)). Once a day at start, the server asks GitHub if
-a newer release exists; `--no-update-check` turns this off.
+([security](../SECURITY.md)). The server makes no outbound update requests at start (run `./crucible update --check`
+to check for newer releases; `--no-update-check` is accepted for compatibility).
 
 **Check:**
 

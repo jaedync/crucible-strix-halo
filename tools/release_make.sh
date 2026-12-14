@@ -11,4 +11,4 @@ if [ -f build/engine/release.json ] && [ -f install.sh ]; then
   fi
   echo "release_make: no release engine for this version, so make builds the engine from source with the ROCm 10.2+ compiler." >&2
 fi
-exec make
+exec make engine crucible
