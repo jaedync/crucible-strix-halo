@@ -3,6 +3,33 @@
 Releases are numbered `v0.<train>.<fix>`. This file lists the newest release first.
 The same text is in the notes of each release on GitHub.
 
+## v0.44.25 (2026-12-14)
+
+Release v0.44.25 delivers four verified upgrades across the Qwen4-35B-A3B and Qwen3.8-Flash-Next engine and server stack. Multi-K stream-grid MoE kernels raise Qwen4-35B-A3B throughput up to `+4.05%` on `4.08bpw-hq` Solo AR (`75.08 tok/s`) and `+10.01%` on `ProCreations 4.5bpw` `C=16` MTP-7 (`416.18 tok/s`). Per-slot fixed GDN and PLE slab coalescing saves `64.00 MiB/slot` (`998.00 MiB` at `C=16`) on Qwen4 and `42.00 MiB/slot` (`672.00 MiB` at `C=16`) on Flash-Next. New EXL3 width and sharded PLE loaders unlock `Mia-AiLab Qwen4 v2-24GB/16GB` and `Vemloir Flash-Next` checkpoints. Six concurrency fixes harden slot LRU retention, HTTP outcome ordering, and PLE memory budgeting.
+
+### Multi-K stream-grid MoE and Qwen4 R=1..16 tuning (`engine/layers/`, `engine/engine.hip`, `CMakeLists.txt`, `tests/`)
+
+- Unlocked persistent stream-grid `MoeSgKernel` (`R = 2..32`) and single-launch `MoeSgStageKernel` (`R = 1..4`, exact silicon crossover `kMoeSgStageMaxR = 4`) across seven EXL3 width pairs: `(4, 6)`, `(4, 8)`, `(5, 8)`, `(6, 8)`, `(3, 7)`, `(35, 7)`, and `(4, 7)`.
+- Added `SgWtChunk<K>`, `MoeSgUnitK8` (in-register 4-tile `b128` loads with `v_permlane16` window recovery and zero weight LDS), `MoeSgUnitStaged<K>` (2-half `P[2][4]` register split keeping VGPRs at or below 168 with 0 spills), Qwen4 `D = 2` routed depth, coalesced per-wave LDS K6 staging at `R = 1..2`, grid caps (`40` at `R = 1`, `50` at `R = 2..8`, `60` at `R = 9..32`), and split `decode_moe_sg_k8_tu.hip` and `decode_moe_sg_k7_tu.hip` translation units.
+- Added explicit `kr == kr_dn` guards across `MoeSgSupportedWidths`, `MoeSgModeSupportsWidths`, `MoeSgStageEligible`, `MoeSgStageOn`, `MoeSgOn`, `MoeFusedLaunch`, and `LaunchMoeQ4OrSg` so split-routed layers always route to `MoeFusedKernelWide`.
+- Measured paired ABBA vs `v0.44.24` on `gfx1151` (ROCm 10.2, `performance` profile): `Qwen4-35B-A3B` `4.08bpw-hq` Solo AR `72.15 -> 75.08 tok/s` (`+4.05%`), Solo MTP-7 `111.90 -> 114.20 tok/s` (`+2.06%`), Solo DFlash2 `128.26 -> 130.33 tok/s` (`+1.61%`), and `C=16` MTP-7 `496.45 -> 496.30 tok/s` (`-0.03%`). `ProCreations 4.5bpw` measured Solo AR `63.18 -> 64.45 tok/s` (`+2.01%`), Solo MTP-7 `108.26 -> 112.49 tok/s` (`+3.91%`), Solo DFlash2 `107.42 -> 111.28 tok/s` (`+3.59%`), and `C=16` MTP-7 `378.31 -> 416.18 tok/s` (`+10.01%`). `Flash-Next 4.05bpw` measured Solo AR `+0.13%`, Solo MTP-7 `-0.15%`, and `C=8` MTP-7 `164.38 -> 167.74 tok/s` (`+2.04%`). Verified `0-ULP` bitwise parity across `R = 1..8` and 11/11 live `CRUCIBLE_EXACT=1` checks.
+
+### Contiguous GDN and PLE fixed-state slab coalescing (`engine/model/flashnext/fixed_state.h`, `engine/runtime/sequence_state.h`, `tests/`)
+
+- Coalesced all owned per-slot GDN recurrent buffers (`gstate`, `ghist`, `gpend`) and `ple_ring` into one 256-byte-aligned device slab (`ScopedFixedSlab`) with overflow-checked offset planning, leak-free constructor rollback, `noexcept` borrowed-layer detach, and single-call `hipMemset` reset.
+- Measured live `hipMemGetInfo` savings on `gfx1151` (ROCm 10.2): `64.00 MiB/slot` (`998.00 MiB` across 16 concurrent slots) on `Qwen4-35B-A3B` (`88,080,384 B` vs `155,189,248 B` legacy per slot, `+1.12%` vs `+78.17%` allocator overhead) and `42.00 MiB/slot` (`672.00 MiB` across 16 concurrent slots) on `Qwen3.8-Flash-Next` (`153,092,096 B` vs `197,132,288 B` legacy per slot).
+- Preserved all snapshot wire formats, admission byte counts, and `CRUCIBLE_EXACT=1` outputs bit-for-bit (`0-ULP` across all `248,320` logits and all GDN and PLE state tensors).
+
+### EXL3 v2 and split-routed format unlock, sharded PLE sidecars, and v0.44.24 hardening (`engine/exl3/`, `engine/layers/`, `engine/model/flashnext/`, `engine/runtime/`, `engine/cli/`, `rust/`)
+
+- Unlocked `Mia-AiLab/Qwen4-35B-A3B-EXL3-v2-24GB` and `v2-16GB` (`MoeWidths{4, 5}`, `{25, 5}`, `{4, 4}`, and `K=5` in `kPrefillMoeK6Low`) plus `Vemloir/Qwen3.8-Flash-Next-sc-exl3` split-routed widths (`MoeWidths::Split(3, 5, 8)` and `Split(35, 5, 8)` with `KRDN` in `MoeFusedKernelWide`, `kPrefillMoeK8Half = 85`, and balanced 7+7 wide TU groups).
+- Added sharded `ngram_embedding-*.safetensors` PLE sidecar discovery and multi-file host mapping across `AttachCheckpointSidecars`, `Loader::HostPle`, and Rust CLI memory helpers (`uma_fit.rs`, `zero_config.rs`, `run.rs`, `hf_hub.rs`).
+- Hardened `ablation_core.h` `data_offsets` overflow checks, guarded `MakeBatchAblationPass` bitmask shifts for `R >= 64`, pinned exact `LookupIndex` byte sizes (`2,621,440 B` dual-table, `1,441,792 B` single-table) with compile-time checks, and refused `--moe-top-k` and `--moe-alpha-norm` on dense checkpoints across all three CLIs (exit code 2).
+
+### Concurrent scheduler, slot-LRU, and PLE cache-budget fixes (`rust/crucible-server/`, `engine/runtime/conversation_resume.h`, `tests/`)
+
+- Fixed six reproduced concurrency failures verified across `15,360` randomized schedules under ASan/UBSan/LSan and `30/30` live `CRUCIBLE_EXACT=1` GPU comparisons (`3,840` identical tokens): update slot history only after engine lease acceptance, budget the final configured short/full slot layout and wide-verify pending GDN rows (`CRUCIBLE_SPEC_SPAN=9..13`, 16 rows) in the PLE cache margin with saturating arithmetic, retain early HTTP tool outcomes until engine completion, keep cancelled slots cold after delayed HTTP outcomes, and prevent short shared-header helpers from displacing large resident tails while preserving small-tail affinity.
+
 ## v0.44.24 (2026-12-14)
 
 Release v0.44.24 integrates four major upgrades across all four model families: Qwen4-35B-A3B DFlash2 Beat-Loom drafting (`+39.1%` greedy and `+36.3%` sampled non-thinking, `+32.7%` greedy and `+30.7%` sampled thinking) with a bounded host suffix lookup drafter (`+25.1%` exact coding-edit throughput to `300.77 tok/s`), Dec 7 (`1207`) MTP sidecar verification, and `</think><tool_call>` zero-newline parsing; GLM-5.3-Flash integer `K=2/3/4` MoE grouped WMMA prefill (`17.50x` faster `K=2` prefill at `T=2048`) and channel-staggered streaming decode (`1.72x` `K=2` AR, `1.51x` `K=3`/`K=4` AR) plus `F16 indexer.wq_b` fallback; Rank-2 runtime per-request abliteration across all four families, six Strix Halo host-trap checks in `crucible doctor`, and size-aware/heat-aware slot LRU with `--prompt-cache-ram-margin-gib`; and opt-in runtime MoE `top_k` override with Eq. 4 per-token `alpha_norm` (`--moe-top-k`, `--moe-alpha-norm`).
