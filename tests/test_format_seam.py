@@ -71,7 +71,9 @@ ALLOWED = {
     'engine/layers/kernels/prefill_qsa_union.h': {'wht': 2, 'scale': 2},
     # +1 wht, +1 scale (packs): MoeFusedKernelWide copies MoeFusedKernel's down prep, because a
     # shared function changed the train 23 kernels' ISA (5842e3bb).
-    'engine/layers/moe_rows.h': {'wht': 4, 'scale': 8},
+    # +2 wht, +6 scale (v0.44.24 moe-alpha-norm): MoeRowsUniqueDynKernel, MoeRowsInSlotsDynKernel, and
+    # MoeRowsCombineDynKernel keep the native kTopK path 0-ULP unchanged.
+    'engine/layers/moe_rows.h': {'wht': 6, 'scale': 14},
     # New (decode-fuse 0d12f8cb): the R=1 MoE stage does the input transform inside the expert launch, so the
     # launch count drops; moving its transform calls to engine/exl3/ is an earlier change and must keep the stage's ISA.
     'engine/layers/moe_stage.h': {'wht': 4, 'scale': 6},
@@ -82,7 +84,9 @@ ALLOWED = {
     'engine/layers/ops.h': {'wht': 1, 'scale': 3, 'type': 1},
     'engine/layers/persistent_ops.h': {'wht': 2, 'scale': 2},
     # +1 scale (v0.44.23 Flash-Next): PrefillMoeCombineKernel wave-wide preload + 4-deep LoadNT.
-    'engine/layers/prefill_moe.h': {'wht': 5, 'scale': 11},
+    # +3 wht, +9 scale (v0.44.24 moe-alpha-norm): PrefillMoePlanDynKernel, PrefillMoeInputDynKernel,
+    # PrefillMoeInputPackedDynKernel, and PrefillMoeMidDynKernel keep the native kTopK path 0-ULP unchanged.
+    'engine/layers/prefill_moe.h': {'wht': 8, 'scale': 20},
     'engine/layers/qsa_long.h': {'wht': 1, 'scale': 1},
     'engine/model/flashnext/model.h': {'scale': 2, 'type': 1},
     # Pillar-3 standalone plugin (libcrucible_glm5next.so, zero link/header coupling to engine/exl3/):

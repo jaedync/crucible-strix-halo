@@ -61,7 +61,10 @@ int main() {
         # Repinned on purpose by Flash-Next expert-ordered route compaction (MoeExpertOrder generalized to
         # kExperts with 512-int occ in moe_rows.h; 974/974 zero-spill ROCm 10.2 kernels, 11/11 CRUCIBLE_EXACT=1
         # SHA-256 parity across 16K/C1/C8, packed_moe_map_gpu_test PASS; Qwen4 MoE kernels unchanged).
-        expected="e0fc7cbb8c62221f6eae0412ea1ff6e41aa0e90cf00a3ddf4188af7088ecceb7"
+        # Repinned on purpose by v0.44.24 runtime MoE top_k override (MoeRowsUniqueDynKernel, MoeRowsInSlotsDynKernel,
+        # MoeRowsCombineDynKernel added for CRUCIBLE_MOE_TOP_K != kTopK; all native kTopK kernels unchanged, 0-ULP
+        # default invariance verified, 0 scratch/VGPR/SGPR spills across Qwen4 and Flash-Next plugins).
+        expected="7cd182f85f1f1282995f99f74d154ec7fba61c184cc414cd56395f35be0a91a8"
         # A LIVE contract, not the bytes of one commit: this pin must change only with an ISA review. It stays a working-tree
         # check on purpose.
         self.assertEqual(hashlib.sha256((ROOT/"engine/layers/moe_rows.h").read_bytes()).hexdigest(),expected,
