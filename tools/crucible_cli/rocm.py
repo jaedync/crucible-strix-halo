@@ -1,15 +1,17 @@
 """Which HIP runtime does this machine have, and is it one that Crucible supports?
 
-Crucible recommends the latest ROCm (10.2 is the current tested version). Versions 10.1 and 7.2.4 stay supported. A user
-on the latest ROCm sees no warning and no message that asks for an older version. The code only reads files.
+Crucible requires ROCm 10.2 or later (10.2 is the tested version). A user on ROCm 10.2+ sees no warning.
+Users on older system ROCm (such as 7.x) are guided to `./crucible setup --private-runtime yes` or ROCm 10.2+.
+The code only reads files.
 """
 import re
 from pathlib import Path
 from typing import NamedTuple, Optional
 
 RECOMMENDED = "10.2"                  # tested, and what the guide says to install
-TESTED = ("10.2", "10.1", "7.2.4")   # the versions that the release engine was run on
-CURRENT_MAJOR = 10                    # this major version and every later one count as current
+TESTED = ("10.2",)                    # the versions that the release engine is qualified on
+CURRENT_MAJOR = 10                    # minimum major version
+CURRENT_MIN = (10, 2)                 # this (major, minor) and every later version count as current
 SONAME_MIN = 7                        # the release engine links libamdhip64.so.7
 PRIVATE_DIR = "rocm-runtime"          # inside the work folder (.crucible)
 
@@ -23,7 +25,7 @@ class Runtime(NamedTuple):
     root: Optional[Path]     # the ROCm folder (system), or the private runtime folder; None for an env folder
     lib: Optional[Path]      # the folder that holds libamdhip64
     version: Optional[str]   # the ROCm version, when known
-    state: str               # current | tested | other | unknown | none
+    state: str               # current | other | unknown | none
     source: str              # system | env | private | none
 
 
@@ -33,14 +35,12 @@ def _parse(text):
 
 
 def classify(version):
-    """current: major 10 or later. tested: 7.2.4. other: every other version, and text that is not a version."""
+    """current: ROCm 10.2 or later. other: every older version (including 7.x and 10.1), and text that is not a version."""
     v = _parse(version)
     if v is None:
         return "other"
-    if v[0] >= CURRENT_MAJOR:
+    if (v[0], v[1]) >= CURRENT_MIN:
         return "current"
-    if v == (7, 2, 4):
-        return "tested"
     return "other"
 
 

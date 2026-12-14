@@ -16,7 +16,7 @@ import make_runtime_pin  # noqa: E402  (tools/ is on the path through crucible_c
 from crucible_cli import cli, doctor, launch, rocm, runtime  # noqa: E402
 from crucible_cli import settings as settings_mod  # noqa: E402
 
-URL = "https://example.invalid/whl/rocm_sdk_core-10.1.0-py3-none-linux_x86_64.whl"
+URL = "https://example.invalid/whl/rocm_sdk_core-10.2.0-py3-none-linux_x86_64.whl"
 HIP = "_rocm_sdk_core/lib/libamdhip64.so.7"
 FILES = {
     HIP: b"HIPLIB" * 9000,
@@ -45,7 +45,7 @@ WHEEL = make_wheel()
 
 
 def make_pin():
-    return make_runtime_pin.build_pin(make_runtime_pin.BytesSource(WHEEL), URL, rocm="10.1", hip="7.16.26385",
+    return make_runtime_pin.build_pin(make_runtime_pin.BytesSource(WHEEL), URL, rocm="10.2", hip="7.17.26434",
                                       want=WANT, licenses=LICENSES)
 
 
@@ -103,12 +103,12 @@ class PinBuilderTest(Base):
         self.assertEqual(by["lib/rocm_sysdeps/share/libdrm/amdgpu.ids"]["method"], 0)
 
     def test_the_pin_names_the_runtime_and_the_source(self):
-        self.assertEqual((self.pin["rocm"], self.pin["hip"], self.pin["url"]), ("10.1", "7.16.26385", URL))
+        self.assertEqual((self.pin["rocm"], self.pin["hip"], self.pin["url"]), ("10.2", "7.17.26434", URL))
         self.assertEqual(self.pin["licenses"][0]["to"], "licenses/rocr-LICENSE.md")
 
     def test_a_member_that_is_not_in_the_wheel_is_an_error(self):
         with self.assertRaises(make_runtime_pin.PinError):
-            make_runtime_pin.build_pin(make_runtime_pin.BytesSource(WHEEL), URL, "10.1", "7.16.26385",
+            make_runtime_pin.build_pin(make_runtime_pin.BytesSource(WHEEL), URL, "10.2", "7.17.26434",
                                        want=[("_rocm_sdk_core/lib/nothing.so", "lib/nothing.so")], licenses=[])
 
     def test_the_command_answers_help(self):
@@ -151,14 +151,14 @@ class InstallTest(Base):
         host, s = self.machine()
         runtime.install(host, s, self.pin)
         doc = json.loads((s.work / "rocm-runtime/runtime.json").read_text())
-        self.assertEqual((doc["rocm"], doc["hip"], doc["url"]), ("10.1", "7.16.26385", URL))
+        self.assertEqual((doc["rocm"], doc["hip"], doc["url"]), ("10.2", "7.17.26434", URL))
         self.assertRegex(doc["pin_sha256"], r"^[0-9a-f]{64}$")
 
     def test_the_detector_finds_it_as_a_current_private_runtime(self):
         host, s = self.machine(rocm=False, hipcc=False)
         runtime.install(host, s, self.pin)
         rt = rocm.detect(host, s.work)
-        self.assertEqual((rt.version, rt.state, rt.source), ("10.1", "current", "private"))
+        self.assertEqual((rt.version, rt.state, rt.source), ("10.2", "current", "private"))
         self.assertEqual(rt.lib, s.work / "rocm-runtime/lib")
 
     def test_a_wrong_hash_stops_the_install_and_leaves_nothing(self):
@@ -279,7 +279,7 @@ class InstallTest(Base):
 
     def test_the_text_for_the_question_names_size_source_and_place(self):
         text = runtime.offer_text(self.pin, Path("/x/.crucible"))
-        for word in ("10.1", "example.invalid", "/x/.crucible/rocm-runtime", "no root"):
+        for word in ("10.2", "example.invalid", "/x/.crucible/rocm-runtime", "no root"):
             self.assertIn(word, text)
         self.assertIn("system", text)
 
@@ -348,7 +348,7 @@ class SettingsTest(Base):
         self.assertEqual(settings_mod.build(self.repo, host).runtime_lib, s.work / "rocm-runtime/lib")
 
     def test_a_system_runtime_wins_over_a_private_one(self):
-        host, s = self.machine(version="10.1.0")
+        host, s = self.machine(version="10.2.0")
         runtime.install(host, s, self.pin)
         self.assertIsNone(settings_mod.build(self.repo, host).runtime_lib)
 
@@ -363,7 +363,7 @@ class SettingsTest(Base):
         self.assertEqual(env["LD_LIBRARY_PATH"], lib)
 
     def test_without_a_private_runtime_the_library_path_is_left_alone(self):
-        host, s = self.machine(version="7.2.4")
+        host, s = self.machine(version="10.2.0")
         script = launch.serve_script(s, s.venv_python)
         self.assertNotIn("LD_LIBRARY_PATH", script)
         self.assertNotIn("LD_LIBRARY_PATH", launch.server_command(s, s.venv_python)[0])
@@ -407,7 +407,7 @@ class SetupOfferTest(SetupBase):
         self.assertEqual(code, 1, out)
         self.assertFalse(self.downloaded(host))
         self.assertIn("--private-runtime yes", out)
-        self.assertIn("10.1", out)
+        self.assertIn("10.2", out)
 
     def test_yes_without_the_flag_does_not_download_and_says_how(self):
         code, host, out = self.run_setup(["--yes"])
@@ -426,16 +426,22 @@ class SetupOfferTest(SetupBase):
         self.assertFalse(self.downloaded(host))
         self.assertNotIn("--private-runtime yes", out)
 
-    def test_a_system_runtime_is_never_replaced(self):
-        for version in ("10.1.0", "7.2.4"):
+    def test_a_supported_system_runtime_is_never_replaced(self):
+        for version in ("10.2.0", "11.0.0"):
             code, host, out = self.run_setup(["--yes", "--private-runtime", "yes"], rocm=True, version=version)
             self.assertFalse(self.downloaded(host), version)
             self.assertFalse((self.repo / ".crucible/rocm-runtime").exists(), version)
             self.assertNotIn("older ROCm", out)
             self.assertNotIn("older version", out)
 
+    def test_retired_rocm_7_2_4_steers_to_private_runtime(self):
+        code, host, out = self.run_setup(["--yes"], rocm=True, version="7.2.4")
+        self.assertFalse(self.downloaded(host))
+        self.assertIn("ROCm 10.2+", out)
+        self.assertIn("--private-runtime yes", out)
+
     def test_a_system_runtime_means_no_question(self):
-        code, host, out = self.run_setup([], interactive=True, rocm=True, version="10.1.0")
+        code, host, out = self.run_setup([], interactive=True, rocm=True, version="10.2.0")
         self.assertFalse(any("runtime" in q.lower() for q in host.prompt.asked), host.prompt.asked)
 
     def test_a_source_build_gets_no_offer(self):

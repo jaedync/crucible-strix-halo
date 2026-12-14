@@ -73,11 +73,10 @@ class DoctorTest(Base):
         self.assertIn("10.2", res["hipcc"].fix)  # the current ROCm is the one to install
 
     def test_other_rocm_version_is_a_warning_not_a_failure(self):
-        r = self.checks(version="7.1.0")["rocm-version"]
+        r = self.checks(version="7.2.4")["rocm-version"]
         self.assertEqual(r.status, "warn")
-        self.assertIn("10.2", r.detail)
-        self.assertIn("10.1", r.detail)
-        self.assertIn("7.2.4", r.detail)
+        self.assertIn("10.2+", r.detail)
+        self.assertIn("--private-runtime yes", r.fix)
 
     def test_wrong_gpu_architecture_fails(self):
         host = wire(self.t)
@@ -385,7 +384,7 @@ class SetupTest(Base):
         self.assertIn("huggingface_hub", sum(pips, []))
 
     def test_build_line_names_the_jobs_the_time_and_the_memory_rule(self):
-        for argv, words in (([], ("1 compile job", "about 16 minutes")), (["--jobs", "8"], ("8 compile jobs", "memory"))):
+        for argv, words in (([], ("1 compile job", "ROCm 10.2+ compiler")), (["--jobs", "8"], ("8 compile jobs", "memory"))):
             with self.subTest(argv=argv):
                 self.repo = self.fresh_repo(f"jobs{len(argv)}")
                 code, host, out = self.setup(["--yes", *argv])
@@ -456,7 +455,7 @@ class SetupTest(Base):
         self.assertEqual(code, 1)
         self.assertFalse([c for c in host.runner.calls if Path(c[0]).name == "hf"])
         self.assertFalse([c for c in host.runner.calls if Path(c[0]).name == "make"])
-        self.assertIn("7.2.4", out)
+        self.assertIn("10.2+", out)
 
     def test_each_machine_check_that_cannot_wait_stops_the_download(self):
         host = wire(self.t)
@@ -1052,6 +1051,6 @@ class StepWordingTest(unittest.TestCase):
 class RocmFixWordingTest(unittest.TestCase):
     def test_the_rocm_fix_names_the_compiler_for_a_source_build(self):
         line = doctor.ROCM_FIX.splitlines()[0]
-        self.assertTrue(line.endswith("ROCm 10.1 and 7.2.4 work too. To build the engine from source, use ROCm 10.2 or 7.2.4 "
-                                      "(see docs/QUICKSTART.md)."), line)
+        self.assertTrue(line.endswith("To build the engine from source, use ROCm 10.2+ (see docs/QUICKSTART.md)."), line)
+        self.assertNotIn("7.2.4", doctor.ROCM_FIX)
         self.assertNotIn("for now", doctor.ROCM_FIX)

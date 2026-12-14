@@ -35,7 +35,7 @@ OS_RELEASES = {
     "silverblue": 'NAME="Fedora Linux"\nPRETTY_NAME="Fedora Linux 42 (Silverblue)"\nID=fedora\nVARIANT_ID=silverblue\nVERSION_ID=42\n',
 }
 
-URL = "https://example.invalid/whl/rocm_sdk_core-10.1.0-py3-none-linux_x86_64.whl"
+URL = "https://example.invalid/whl/rocm_sdk_core-10.2.0-py3-none-linux_x86_64.whl"
 HIP = "_rocm_sdk_core/lib/libamdhip64.so.7"
 WHEEL_FILES = {
     HIP: b"HIPLIB" * 4000,
@@ -93,7 +93,7 @@ class OnboardingBase(unittest.TestCase):
         self.t = Path(self.tmp.name)
         self.repo = make_repo(self.t)
         self.pin = make_runtime_pin.build_pin(
-            make_runtime_pin.BytesSource(WHEEL), URL, rocm="10.1", hip="7.16.26385", want=WANT, licenses=LICENSES
+            make_runtime_pin.BytesSource(WHEEL), URL, rocm="10.2", hip="7.17.26434", want=WANT, licenses=LICENSES
         )
         self.pin_file = self.t / "pin.json"
         self.pin_file.write_text(json.dumps(self.pin))
@@ -150,8 +150,8 @@ class PrivateRocmSteeringTest(OnboardingBase):
         self.assertIn("--private-runtime yes", r.fix)
         self.assertIn("rocm-runtime", r.fix)
 
-    def test_doctor_steers_unsupported_system_rocm_6x_and_unknown_to_private_runtime(self):
-        for kwargs in (dict(version="6.4.0"), dict(rocm=False, libs=("libamdhip64.so.7.99.1",), hipcc=False)):
+    def test_doctor_steers_unsupported_system_rocm_6x_7x_and_unknown_to_private_runtime(self):
+        for kwargs in (dict(version="6.4.0"), dict(version="7.2.4"), dict(rocm=False, libs=("libamdhip64.so.7.99.1",), hipcc=False)):
             with self.subTest(kwargs=kwargs):
                 res, _ = self.checks(distro="arch", **kwargs)
                 r = res["rocm-version"]
@@ -161,11 +161,11 @@ class PrivateRocmSteeringTest(OnboardingBase):
                 self.assertNotIn("—", r.detail + r.fix)
 
     def test_installed_private_runtime_wins_over_unsupported_system_rocm(self):
-        host = wire(self.t, http=FakeRangeHttp(), version="6.4.0")
+        host = wire(self.t, http=FakeRangeHttp(), version="7.2.4")
         s = settings_mod.build(self.repo, host)
         runtime.install(host, s, self.pin)
         rt = rocm.detect(host, s.work)
-        self.assertEqual((rt.source, rt.version, rt.state), ("private", "10.1", "current"))
+        self.assertEqual((rt.source, rt.version, rt.state), ("private", "10.2", "current"))
         s2 = settings_mod.build(self.repo, host)
         self.assertEqual(s2.runtime_lib, s.work / "rocm-runtime/lib")
         res = {r.id: r for r in doctor.run_checks(host, s2)}

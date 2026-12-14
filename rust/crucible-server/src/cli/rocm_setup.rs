@@ -17,6 +17,7 @@ pub const EMBEDDED_RUNTIME_PIN_JSON: &str = include_str!("../../../../tools/cruc
 pub const RUNTIME_URL_ENV: &str = "CRUCIBLE_RUNTIME_URL";
 pub const PRIVATE_DIR_NAME: &str = "rocm-runtime";
 const CURRENT_MAJOR: u32 = 10;
+const CURRENT_MINOR: u32 = 2;
 const SONAME_MIN: u32 = 7;
 const INFLATE_CHUNK_BYTES: usize = 256 * 1024;
 const DISK_RESERVE_BYTES: u64 = 64 << 20;
@@ -209,7 +210,7 @@ fn version_from_lib_dir(dir: &Path) -> Option<String> {
     None
 }
 
-/// Classify a ROCm version string (`current` >= 10, `tested` == 7.2.4, else `other`).
+/// Classify a ROCm version string (`current` >= 10.2, else `other`).
 pub fn classify_rocm_version(version: &str) -> &'static str {
     let nums: Vec<u32> = version
         .trim()
@@ -219,11 +220,9 @@ pub fn classify_rocm_version(version: &str) -> &'static str {
         .filter_map(|s| s.parse::<u32>().ok())
         .collect();
     let Some(&major) = nums.first() else { return "other" };
-    if major >= CURRENT_MAJOR {
+    let minor = nums.get(1).copied().unwrap_or(0);
+    if major > CURRENT_MAJOR || (major == CURRENT_MAJOR && minor >= CURRENT_MINOR) {
         return "current";
-    }
-    if major == 7 && nums.get(1) == Some(&2) && nums.get(2) == Some(&4) {
-        return "tested";
     }
     "other"
 }
@@ -561,8 +560,10 @@ mod tests {
     #[test]
     fn kfd_and_rocm_classification() {
         assert_eq!(classify_rocm_version("10.2.0"), "current");
-        assert_eq!(classify_rocm_version("10.1.0"), "current");
-        assert_eq!(classify_rocm_version("7.2.4"), "tested");
+        assert_eq!(classify_rocm_version("10.3.0"), "current");
+        assert_eq!(classify_rocm_version("11.0.0"), "current");
+        assert_eq!(classify_rocm_version("10.1.0"), "other");
+        assert_eq!(classify_rocm_version("7.2.4"), "other");
         assert_eq!(classify_rocm_version("6.4.0"), "other");
         assert_eq!(version_from_hip_lib("libamdhip64.so.7.17.26434"), Some("10.2"));
         assert_eq!(version_from_hip_lib("libamdhip64.so.7.16.26385"), Some("10.1"));
@@ -625,8 +626,8 @@ mod tests {
         });
 
         let pin = RuntimePin {
-            rocm: "10.1".into(),
-            hip: "7.16.26385".into(),
+            rocm: "10.2".into(),
+            hip: "7.17.26434".into(),
             url: format!("http://127.0.0.1:{}/wheel.whl", addr.port()),
             download_bytes: compressed.len() as u64,
             disk_bytes: payload.len() as u64,
@@ -647,7 +648,7 @@ mod tests {
         let mut logs = Vec::new();
         let msg = install_pinned_runtime(&dest, &pin, None, true, &mut |s| logs.push(s.to_string())).unwrap();
         let _ = server.join();
-        assert!(msg.contains("ROCm 10.1"), "msg={msg}");
+        assert!(msg.contains("ROCm 10.2"), "msg={msg}");
         assert!(installed_ok(&dest, &pin));
         assert_eq!(fs::read(dest.join("lib/libamdhip64.so.7")).unwrap(), payload);
 

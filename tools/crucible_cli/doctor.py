@@ -18,7 +18,7 @@ GTT_PARAMS = machine.FULL.gtt_params          # the 128 GB class: "amdgpu.gttsiz
 GTT_MIN_BYTES = machine.FULL.gtt_min_bytes    # 130 GB: the tested machine shows about 133 GB
 GPU_BUSY_BYTES = 8 * 1024 ** 3        # more than this in use: another program holds the GPU memory
 MEM_MIN_KB = machine.FULL_MIN_KB      # 120 GiB: the guide expects "total 120 or more" in free -g
-ROCM_VERSION = "7.2.4"   # the older tested version; rocm.RECOMMENDED is the one to install
+ROCM_VERSION = "10.2"   # minimum tested ROCm series; rocm.RECOMMENDED is the one to install
 PY_MIN = (3, 12)
 STEPS_ALL = ("venv", "download", "build", "start")
 GB = 1_000_000_000
@@ -41,9 +41,8 @@ def release_engine(repo):
 NOT_NEEDED = "not needed: the release engine is installed"
 
 ROCM_FIX = (
-    f"Install the current ROCm ({rocm.RECOMMENDED} tested): the HIP runtime, the HIP compiler (hipcc) and rocminfo. "
-    f"ROCm {rocm.TESTED[1]} and {rocm.TESTED[2]} work too. To build the engine from source, use ROCm {rocm.RECOMMENDED} or {rocm.TESTED[2]} "
-    "(see docs/QUICKSTART.md).\n"
+    f"Install the current ROCm ({rocm.RECOMMENDED}+ tested): the HIP runtime, the HIP compiler (hipcc) and rocminfo. "
+    f"To build the engine from source, use ROCm {rocm.RECOMMENDED}+ (see docs/QUICKSTART.md).\n"
     "Arch Linux: sudo pacman -Syu --needed base-devel git python hip-runtime-amd rocm-llvm rocminfo\n"
     "Ubuntu or Debian: follow AMD's install page for your release (https://rocm.docs.amd.com), then: sudo apt install build-essential git\n"
     "Fedora: follow AMD's install page (https://rocm.docs.amd.com), then: sudo dnf install make gcc-c++ git\n"
@@ -187,10 +186,10 @@ def rocm_runtime_fix(rt, rel, distro=None, offer_private=True):
             return ROCM_FIX
         return private_cmd + "\nOr use a system ROCm runtime:\n" + ROCM_FIX
     why = (
-        f"System ROCm {rt.version} is not a tested version (tested: {', '.join(rocm.TESTED)}). "
-        "Do not replace your distro ROCm packages."
+        f"System ROCm {rt.version} is not a tested version (requires ROCm {rocm.RECOMMENDED}+). "
+        f"Upgrade to ROCm {rocm.RECOMMENDED}+ or use the private runtime without replacing your distro ROCm packages."
         if rt.state == "other"
-        else f"System HIP libraries have an unknown ROCm version (tested: {', '.join(rocm.TESTED)}). "
+        else f"System HIP libraries have an unknown ROCm version (requires ROCm {rocm.RECOMMENDED}+). "
              "Do not replace your distro ROCm packages."
     )
     return f"{why}\n{private_cmd}" if offer_private else why
@@ -415,10 +414,10 @@ def run_checks(host, s, measure=False, offer_private_runtime=True):
     else:
         add("python", "Python 3.12 or newer", "fail", f"this Python is {ver}", python_fix(distro), STEPS_ALL)
 
-    # HIP runtime (the latest ROCm and 7.2.4 both pass)
+    # HIP runtime (ROCm 10.2+ passes)
     hipcc = Path(host.rocm) / "bin/hipcc"
     rt = rocm.detect(host, work=s.work)
-    tested = ", ".join(rocm.TESTED[:-1]) + " and " + rocm.TESTED[-1]
+    tested = f"{rocm.RECOMMENDED}+"
     if rt.state == "none":
         add("rocm-version", "HIP runtime (ROCm)", "fail", f"no ROCm found under {host.rocm}",
             rocm_runtime_fix(rt, rel, distro, offer_private=offer_private_runtime), ("start",) if rel else ("build", "start"))

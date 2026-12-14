@@ -537,7 +537,7 @@ class Update:
         if h.which("systemd-run") and service.manager_ok(h):
             argv = ["systemd-run", "--user", "--scope", "--quiet", "-p", "MemoryMax=4G", *argv]
         env = dict(self.env)
-        say("Building the engine from source in the staging folder (about 16 minutes with the ROCm 7.2.4 compiler). "
+        say("Building the engine from source in the staging folder with the ROCm 10.2+ compiler. "
             "The server keeps running.")
         with self.box.open_log(work / "build.log") as log:
             res = h.runner.run(argv, cwd=str(stage), env=env, log=log)
