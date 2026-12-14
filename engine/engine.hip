@@ -2245,7 +2245,24 @@ class Engine {
                                 true);
     } else
 #endif
+#ifdef QWEN4_MODEL_TARGET
+    {
+      const Group& aout = abl_attn && abl_request_ ? G.a_out_abl : G.a_out;
+      if (!NumericsExact() && R > ring_rows::kRingChunkRows && R <= kPackedRows && ReadsFront(aout) &&
+          aout.jobs.size() == 1 && aout.jobs[0].K == 6 && aout.jobs[0].O % 128 == 0 && aout.jobs[0].S >= 1 &&
+          (aout.jobs[0].I / 16) % (aout.jobs[0].S * kFrontTiles) == 0 && aout.jobs[0].epi != kEpiResidualFp16) {
+#ifdef MODULAR_BUILD
+        LaunchVerifyWmmaOutSplitK6Modular(aout.d_front, R, aout.jobs[0].O / 128, aout.jobs[0].S);
+#else
+        VerifyWmmaOutSplitK6Kernel<<<dim3(aout.jobs[0].O / 128, aout.jobs[0].S), 256>>>(aout.d_front, R);
+#endif
+      } else {
+        RunGroup(aout, false, true);
+      }
+    }
+#else
     RunGroup(abl_attn && abl_request_ ? G.a_out_abl : G.a_out, false, true);
+#endif
     if (loop_active_passes_ > 0 && li < kLayers) {
       const LoopTarget out_t = L.attn ? LoopTarget::kQsaO : LoopTarget::kGdnOut;
       const int out_in = L.attn ? kQsaOutWidth : kGdnValueWidth;
@@ -3242,6 +3259,12 @@ class Engine {
       LaunchDenseHalf(W,O,xh_,y,ldy,R);
       return;
     }
+#ifdef QWEN4_MODEL_TARGET
+    if (R > kHcWRowsMax && R <= kPackedRows && I == kHidden) {
+      LaunchDenseRowsDyn32(W, O, x, ldx, y, ldy, R);
+      return;
+    }
+#endif
     if (VerifyDenseRows(R) < 0) std::abort();
     // Chunk R > 16 into <=16-row bit-exact passes (0 VGPR spill, 0 new DenseR instantiations).
     for (int r0 = 0; r0 < R; r0 += kHcWRowsMax) {

@@ -75,4 +75,64 @@ inline void LaunchDenseRows(const __half* W, int O, const float* x, int ldx, flo
   DenseRowsKernel<R, Outputs><<<(O + 8 * Outputs - 1) / (8 * Outputs), 256, 0, stream>>>(W, O, x, ldx, y, ldy);
 }
 
+#ifdef QWEN4_MODEL_TARGET
+// Single-pass 17..32-row fp16 matvec (PLE kv at R = 17..32): reads W once via LoadNT instead of
+// twice across two 16-row slices (32 KiB LDS, bitwise equal to DenseRowsKernel<16, 1>).
+__global__ void __launch_bounds__(256) DenseRowsDyn32Kernel(const __half* __restrict__ W, int O,
+                                                            const float* __restrict__ x, int ldx,
+                                                            float* __restrict__ y, int ldy, int R) {
+  PublishWeights(W);
+  __shared__ float act[32][256];
+  const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
+  const int o = __builtin_amdgcn_readfirstlane(blockIdx.x * 8 + wave);
+  constexpr int KSteps = kHidden / 256;
+  static_assert(kHidden % 256 == 0);
+  uint4 raw[KSteps];
+  if (o < O) {
+    const __half* w = W + (size_t)o * kHidden + lane * 8;
+#pragma unroll
+    for (int k = 0; k < KSteps; ++k) raw[k] = LoadNT(w + k * 256);
+  }
+  float acc[32];
+#pragma unroll
+  for (int r = 0; r < 32; ++r) acc[r] = 0.f;
+#pragma unroll
+  for (int k = 0; k < KSteps; ++k) {
+    for (int r = 0; r < R; ++r) act[r][threadIdx.x] = x[(size_t)r * ldx + k * 256 + threadIdx.x];
+    __syncthreads();
+    if (o < O) {
+      const __half* h = reinterpret_cast<const __half*>(&raw[k]);
+      float wf[8];
+#pragma unroll
+      for (int i = 0; i < 8; ++i) wf[i] = __half2float(h[i]);
+#pragma unroll
+      for (int r = 0; r < 32; ++r) {
+        if (r < R) {
+          asm volatile("" ::: "memory");
+          const float4* xr = reinterpret_cast<const float4*>(&act[r][lane * 8]);
+          const float4 a = xr[0], b = xr[1];
+          acc[r] += wf[0] * a.x + wf[1] * a.y + wf[2] * a.z + wf[3] * a.w +
+                    wf[4] * b.x + wf[5] * b.y + wf[6] * b.z + wf[7] * b.w;
+        }
+        asm volatile("" : "+v"(acc[r]));
+      }
+    }
+    __syncthreads();
+  }
+  if (o < O) {
+#pragma unroll
+    for (int r = 0; r < 32; ++r) {
+      if (r >= R) break;
+      const float v = WaveSum(acc[r]);
+      if (lane == 0) y[(size_t)r * ldy + o] = v;
+    }
+  }
+}
+
+inline void LaunchDenseRowsDyn32(const __half* W, int O, const float* x, int ldx, float* y, int ldy, int R,
+                                 hipStream_t stream = 0) {
+  DenseRowsDyn32Kernel<<<(O + 7) / 8, 256, 0, stream>>>(W, O, x, ldx, y, ldy, R);
+}
+#endif
+
 }  // namespace crucible
