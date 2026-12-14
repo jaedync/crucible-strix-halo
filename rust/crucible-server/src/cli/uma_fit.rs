@@ -227,6 +227,50 @@ pub fn measure_checkpoint_with_kv(checkpoint: &Path, compact: bool, kv_layout: K
     measure_storage(checkpoint, compact, window, false, "auto", kv_layout)
 }
 
+/// True when `name` is a single or sharded PLE n-gram sidecar (`ngram_embedding.safetensors` or
+/// `ngram_embedding-*.safetensors`).
+pub fn is_ple_sidecar_name(name: &str) -> bool {
+    name == "ngram_embedding.safetensors"
+        || (name.starts_with("ngram_embedding-")
+            && name.ends_with(".safetensors")
+            && name.len() > "ngram_embedding-.safetensors".len())
+}
+
+/// Returns total byte size of PLE sidecar file(s) in `checkpoint`, or `None` when none exist.
+pub fn ple_sidecar_bytes(checkpoint: &Path) -> Option<u64> {
+    let single = checkpoint.join("ngram_embedding.safetensors");
+    if single.is_file() {
+        return Some(fs::metadata(&single).map(|m| m.len()).unwrap_or(QWEN4_PLE_FALLBACK_BYTES));
+    }
+    let mut found = false;
+    let mut total: u64 = 0;
+    if let Ok(entries) = fs::read_dir(checkpoint) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let s = name.to_string_lossy();
+            if s.starts_with("ngram_embedding-")
+                && s.ends_with(".safetensors")
+                && s.len() > "ngram_embedding-.safetensors".len()
+            {
+                let path = entry.path();
+                if path.is_file() {
+                    found = true;
+                    total = total.saturating_add(fs::metadata(&path).map(|m| m.len()).unwrap_or(0));
+                }
+            }
+        }
+    }
+    if found {
+        Some(if total > 0 { total } else { QWEN4_PLE_FALLBACK_BYTES })
+    } else {
+        None
+    }
+}
+
+pub fn has_ple_sidecar(checkpoint: &Path) -> bool {
+    ple_sidecar_bytes(checkpoint).is_some()
+}
+
 fn measure_storage(checkpoint: &Path, compact: bool, window: i64, exact: bool, pool: &str, kv_layout: KvCacheLayout) -> CheckpointFootprint {
     let is_qwen4_dense = formats::is_qwen4_dense(checkpoint);
     let is_qwen4 = is_qwen4_dense || formats::is_qwen4_moe(checkpoint);
@@ -235,13 +279,8 @@ fn measure_storage(checkpoint: &Path, compact: bool, window: i64, exact: bool, p
     let inkling2_config = if is_inkling2 { formats::inkling2_config(checkpoint).ok() } else { None };
     let is_glm5next = formats::is_glm5next(checkpoint);
     let mut glm5next_config = if is_glm5next { formats::glm5next_config(checkpoint).ok() } else { None };
-    let ple_path = checkpoint.join("ngram_embedding.safetensors");
     // Qwen4-27B dense has no PLE table (has_ple=false); never charge stray files as PLE overhead.
-    let ple_bytes = if !is_qwen4_dense && ple_path.is_file() {
-        fs::metadata(&ple_path).map(|m| m.len()).unwrap_or(QWEN4_PLE_FALLBACK_BYTES)
-    } else {
-        0
-    };
+    let ple_bytes = if !is_qwen4_dense { ple_sidecar_bytes(checkpoint).unwrap_or(0) } else { 0 };
 
     let mut weights_bytes: u64 = 0;
     let mut counted_mtp = false;
@@ -321,7 +360,7 @@ fn measure_storage(checkpoint: &Path, compact: bool, window: i64, exact: bool, p
             for entry in entries.flatten() {
                 let name = entry.file_name();
                 let s = name.to_string_lossy();
-                if s.ends_with(".safetensors") && s != "ngram_embedding.safetensors" {
+                if s.ends_with(".safetensors") && !is_ple_sidecar_name(&s) {
                     // Follow symlinks (HF hub snapshots symlink to ../../blobs/<oid>).
                     if let Ok(meta) = fs::metadata(entry.path()) {
                         weights_bytes = weights_bytes.saturating_add(meta.len());
@@ -841,6 +880,22 @@ mod tests {
         );
         let after = measure_checkpoint_with(&dir, true);
         assert_eq!(after.weights_bytes, 4096 + 2048);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn measure_checkpoint_sums_sharded_ple_sidecars_and_excludes_from_fallback_weights() {
+        let dir = std::env::temp_dir().join(format!("crucible-uma-sharded-ple-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("config.json"), r#"{"model_type":"qwen4_exp","hidden_size":2560}"#).unwrap();
+        fs::write(dir.join("model.safetensors"), vec![0u8; 8192]).unwrap();
+        fs::write(dir.join("ngram_embedding-00001-of-00002.safetensors"), vec![0u8; 3000]).unwrap();
+        fs::write(dir.join("ngram_embedding-00002-of-00002.safetensors"), vec![0u8; 4500]).unwrap();
+        assert!(has_ple_sidecar(&dir));
+        let fp = measure_checkpoint_with(&dir, true);
+        assert_eq!(fp.ple_bytes, 7500);
+        assert_eq!(fp.weights_bytes, 8192);
         let _ = fs::remove_dir_all(&dir);
     }
 

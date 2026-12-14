@@ -16,8 +16,8 @@ std::string Engine::PrefillWidthIssue() const {
       check(L.gdn.qkv,p+"qkv"); check(L.gdn.z,p+"z"); check(L.gdn.out,p+"out");
     }
     check(L.moe.sg,p+"sg"); check(L.moe.su,p+"su"); check(L.moe.sd,p+"sd");
-    // Routed experts may also be K3.5 (code 35), which only the kPrefillMoeK7Half kernels hold, or K2
-    // and K2.5 (code 25), which only the kPrefillMoeK6Low kernels hold (PrefillMoeKmax below).
+    // Routed experts may also be K3.5 (code 35; kPrefillMoeK7Half / kPrefillMoeK8Half) or K2 and
+    // K2.5 (code 25; kPrefillMoeK6Low) (PrefillMoeKmax below).
     for (const auto& e : L.moe.experts)
       for (int i=0; i<3; ++i)
         if (!PrefillWidthSupported(e.K[i]) && !HalfDecodeK(e.K[i]) && e.K[i]!=2) {
@@ -580,8 +580,8 @@ void Engine::PrefillMoeHalf(int li, const Layer& L, const PrefillLayer& P, int R
 #endif
   const bool moe_override = MoeOverrideActive();
   // K6 projections (4.05 shared expert) select the K6 kernel instantiations, K7 and K8 (h6_ng8
-  // shared experts) the wide ones, K3.5 experts with K7 the kPrefillMoeK7Half ones, K2 and K2.5 experts
-  // with K6 the kPrefillMoeK6Low ones (PrefillWidthIssue rejects any other set before the GEMM path runs).
+  // shared experts) the wide ones, K3.5 with K7/K8 the kPrefillMoeK7Half/kPrefillMoeK8Half ones, and
+  // K2/K2.5 with K5/K6 the kPrefillMoeK6Low ones (PrefillWidthIssue rejects any other set before GEMM runs).
   const int kmax=PrefillMoeKmax(MoeLayerWidths(L));
   const bool k6=kmax==6;
   // prefill-moe: packed RM6 shapes with the fp16 pd run 192-row items on the

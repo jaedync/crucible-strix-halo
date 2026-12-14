@@ -1041,25 +1041,28 @@ class Loader {
                  e.is_fp8 ? "FP8-E4M3" : "BF16", total, e.host->Segments(), file_idx.size());
   }
 
-  // The shards stay in the checkpoint file; ple_host.h maps it read-only.
+  // The shards stay in the checkpoint file(s); ple_host.h maps them read-only.
   void HostPle(const std::vector<std::string>& shards, Ple& e, size_t total) {
     const size_t row = size_t((kPleRowDim / 16) * e.K + 1) * 2;
+    std::vector<std::string> paths;
+    std::unordered_map<std::string, int> file_idx;
     std::vector<PleSegment> segments;
     int64_t first = 0;
     for (const auto& s : shards) {
       const auto& ti = Info(s);
-      if (ti.file != Info(shards[0]).file) Die("PLE shards span several files");
-      segments.push_back({first, ti.shape[0], ti.begin});
+      auto [it, ins] = file_idx.emplace(ti.file, int(paths.size()));
+      if (ins) paths.push_back(dir_ + "/" + ti.file);
+      segments.push_back({first, ti.shape[0], ti.begin, it->second});
       first += ti.shape[0];
     }
     try {
-      e.host = std::make_shared<PleHostTable>(dir_ + "/" + Info(shards[0]).file, row, segments);
+      e.host = std::make_shared<PleHostTable>(std::move(paths), row, std::move(segments));
       e.host->SetFetch(PleFetch());
     } catch (const std::exception& error) {
       Die(error.what());
     }
-    std::fprintf(stderr, "PLE table on host: %zu bytes not resident, %zu segment(s)\n", total,
-                 e.host->Segments());
+    std::fprintf(stderr, "PLE table on host: %zu bytes not resident, %zu segment(s) across %zu file(s)\n", total,
+                 e.host->Segments(), file_idx.size());
   }
 
   void Run() {

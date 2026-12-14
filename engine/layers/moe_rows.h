@@ -602,8 +602,12 @@ __device__ __forceinline__ void MoeAnyBody(int K, int rows, const LinJob& job, c
                                            uint32_t* xs, Prep prep) {
   if (K == KR) MoeRowsBodyP<KR, R, PF, C, CACHE>(rows, job, item, xs, prep);
   // A packed pass pads its last shared chunk to kMaxRows rows (BuildLayer).
-  else if (K == KS && rows == R) MoeGemvCore<KS, R, PF, C, CACHE>(job, item, xs, prep);
-  else __builtin_trap();  // ValidateMoe admits no other widths
+  else if constexpr (KS != KR) {
+    if (K == KS && rows == R) MoeGemvCore<KS, R, PF, C, CACHE>(job, item, xs, prep);
+    else __builtin_trap();  // ValidateMoe admits no other widths
+  } else {
+    __builtin_trap();
+  }
 }
 
 template <int K, int N, int PF, int C, int CACHE, int XC>
@@ -619,8 +623,12 @@ template <int R, int KR, int KS, int PF, int C, int CACHE, int XC>
 __device__ __forceinline__ void MoeAnyBodyChunked(int K, int rows, const LinJob& job, const GemvItem& item,
                                                   uint32_t* xs) {
   if (K == KR) MoeRowsBodyChunked<KR, R, PF, C, CACHE, XC>(rows, job, item, xs);
-  else if (K == KS && rows == R) MoeGemvCoreChunked<KS, R, PF, C, CACHE, XC>(job, item, xs);
-  else __builtin_trap();
+  else if constexpr (KS != KR) {
+    if (K == KS && rows == R) MoeGemvCoreChunked<KS, R, PF, C, CACHE, XC>(job, item, xs);
+    else __builtin_trap();
+  } else {
+    __builtin_trap();
+  }
 }
 
 // Dynamic LDS of MoeFusedKernel: with XC > 0 the gate/up items need two XC-tile
@@ -711,17 +719,17 @@ __global__ void __launch_bounds__(256) MoeFusedKernel(const LinJob* __restrict__
   MoeAnyBody<R, KR, KR + 2, PF, C, CACHE>(K, rows, d, item, xs, prep);
 }
 
-// MoeFusedKernel for the h6_ng8 packs: shared expert KS (6, 7 or 8), routed experts KR (KS 6: K2, K2.5
-// or K3, the 2.18 and 2.68 packs). A copy of
+// MoeFusedKernel for non-narrow packs (h6_ng8, Qwen4 EXL3 v2, Flash-Next sc): shared expert KS
+// (4, 5, 6, 7 or 8), routed gate/up width KR and routed down width KRDN (default KR). A copy of
 // MoeFusedKernel's body, not a shared inline function: moving that body into a function changed the
 // code of the train 23 kernels (isa_same), so the old kernel stays verbatim.
-template <int R, int KR, int KS, int PF = kMoePf, int CACHE = 0, int C = kMoeCols, int XC = 0>
+template <int R, int KR, int KS, int PF = kMoePf, int CACHE = 0, int C = kMoeCols, int XC = 0, int KRDN = KR>
 __global__ void __launch_bounds__(256) MoeFusedKernelWide(const LinJob* __restrict__ gu,
                                                           const GemvItem* __restrict__ gu_items, int n_gu,
                                                           const LinJob* __restrict__ dn,
                                                           const GemvItem* __restrict__ dn_items, int n_dn,
                                                           unsigned* __restrict__ done) {
-  static_assert(KS == 6 || KS == 7 || KS == 8);
+  static_assert(KS == 4 || KS == 5 || KS == 6 || KS == 7 || KS == 8);
   extern __shared__ uint32_t xs[];
   if ((int)blockIdx.x < n_gu) {
     const GemvItem item = gu_items[blockIdx.x];
@@ -769,7 +777,7 @@ __global__ void __launch_bounds__(256) MoeFusedKernelWide(const LinJob* __restri
     }
     __syncthreads();
   };
-  MoeAnyBody<R, KR, KS, PF, C, CACHE>(K, rows, d, item, xs, prep);
+  MoeAnyBody<R, KRDN, KS, PF, C, CACHE>(K, rows, d, item, xs, prep);
 }
 
 // MoeCombineKernel (bench/kernels/moe_rows.h) with compact expert rows. All slot loads issue before the
@@ -882,6 +890,7 @@ struct MoeFusedLaunchArgs {
   unsigned* done;
   unsigned* sg_ctl;
   int top_k = kTopK;
+  int kr_dn = 0;
 };
 
 void LaunchMoeRowsUniqueModular(const int* sel, int R, const ExpertPtrs* experts, LinJob* gu, LinJob* dn, int* map,
@@ -920,36 +929,41 @@ inline void LaunchMoeFusedNarrowExact(const MoeFusedLaunchArgs& a) {
                      a.n_dn, a.done);
 }
 
-template <int R, int KR, int KS>
+template <int R, int KR, int KS, int KRDN = KR>
 inline void LaunchMoeFusedWideExact(const MoeFusedLaunchArgs& a) {
   bool chunk = false;
-  auto kernel = a.cache == 4 ? MoeFusedKernelWide<R, KR, KS, kMoePf, 4> : MoeFusedKernelWide<R, KR, KS>;
+  auto kernel = a.cache == 4 ? MoeFusedKernelWide<R, KR, KS, kMoePf, 4, kMoeCols, 0, KRDN>
+                             : MoeFusedKernelWide<R, KR, KS, kMoePf, 0, kMoeCols, 0, KRDN>;
   if constexpr (R > 1 && (KR == 2 || KR == 25 || KR == 3 || KR == 35)) {
     chunk = a.chunk_fits;
     if (chunk)
-      kernel = a.cache == 4 ? MoeFusedKernelWide<R, KR, KS, kMoePf, 4, kMoeCols, kMoeChunk>
-                            : MoeFusedKernelWide<R, KR, KS, kMoePf, 0, kMoeCols, kMoeChunk>;
+      kernel = a.cache == 4 ? MoeFusedKernelWide<R, KR, KS, kMoePf, 4, kMoeCols, kMoeChunk, KRDN>
+                            : MoeFusedKernelWide<R, KR, KS, kMoePf, 0, kMoeCols, kMoeChunk, KRDN>;
   }
   const size_t lds = MoeFusedLds(R, chunk ? kMoeChunk : 0, a.gu_lds, a.dn_lds);
   hipLaunchKernelGGL(kernel, dim3(a.n_gu + a.n_dn), dim3(256), lds, 0, a.gu, a.gu_items, a.n_gu, a.dn, a.dn_items,
                      a.n_dn, a.done);
 }
 
+inline constexpr size_t kWideMoeGroupASize = kWideMoeWidths.size() / 2;
+
 template <int R, size_t N, size_t End>
 inline void LaunchMoeFusedWideRange(const MoeFusedLaunchArgs& a) {
   if constexpr (N < End) {
     constexpr MoeWidths w = kWideMoeWidths[N];
-    if (a.kr == w.kr && a.ks == w.ks) LaunchMoeFusedWideExact<R, w.kr, w.ks>(a);
+    const int kr_dn = a.kr_dn ? a.kr_dn : a.kr;
+    if (a.kr == w.kr && kr_dn == w.kr_dn && a.ks == w.ks) LaunchMoeFusedWideExact<R, w.kr, w.ks, w.kr_dn>(a);
     else LaunchMoeFusedWideRange<R, N + 1, End>(a);
   } else {
-    std::fprintf(stderr, "internal error: MoE widths routed %d shared %d\n", a.kr, a.ks);
+    const int kr_dn = a.kr_dn ? a.kr_dn : a.kr;
+    std::fprintf(stderr, "internal error: MoE widths routed %d/%d shared %d\n", a.kr, kr_dn, a.ks);
     std::abort();
   }
 }
 
-inline bool WideMoeIsGroupA(int kr, int ks) {
-  for (size_t i = 0; i < 4; ++i)
-    if (kWideMoeWidths[i].kr == kr && kWideMoeWidths[i].ks == ks) return true;
+inline bool WideMoeIsGroupA(MoeWidths w) {
+  for (size_t i = 0; i < kWideMoeGroupASize; ++i)
+    if (kWideMoeWidths[i] == w) return true;
   return false;
 }
 #endif

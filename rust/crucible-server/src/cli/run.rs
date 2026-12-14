@@ -666,7 +666,7 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
         if margin_gib > 0 && conversation_cache_mib > 0 {
             let ple_streaming = m.s.env("CRUCIBLE_PLE_HOST").as_deref() == Some("1")
                 || (family.model != ModelFamily::Qwen4Dense
-                    && checkpoint_path.join("ngram_embedding.safetensors").is_file());
+                    && super::uma_fit::has_ple_sidecar(&checkpoint_path));
             if ple_streaming {
                 let dec = crate::sched::slot_lru::guard_prompt_cache_ram_margin(
                     crate::sched::slot_lru::PromptCacheRamMarginRequest {

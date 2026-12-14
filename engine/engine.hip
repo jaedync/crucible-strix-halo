@@ -1523,8 +1523,9 @@ class Engine {
     Group a_out_abl;
     // CRUCIBLE_LOOP_ADAPTER: standalone shared-expert groups for layers with shared_expert LoRAs.
     Group sh_gu, sh_dn;
-    int kr = 3;  // routed expert K; the shared expert has kr + 2
-    // The shared expert's width: kr + 2 on the K3..6 packs, 7 or 8 on the h6_ng8 packs.
+    int kr = 3;     // routed expert gate/up K
+    int kr_dn = 3;  // routed expert down K (equals kr for uniform routed packs)
+    // The shared expert's width: kr + 2 on the K3..6 packs, or 4..8 on wide/v2/sc packs.
     int ks = 5;
     // R = 1: the gate/up items again in 8-block items (MoeStageKernel).
     GemvItem* d_gu8 = nullptr;
@@ -2332,9 +2333,10 @@ class Engine {
   void BlockMoe(int li, const Layer& L, const LayerGroups& G, int R) {
     HcRead(L.hcm, R, true, nullptr, false, nullptr, kWide, 0, false, true);
     Mark("hc_mix");
-    // The stage has the K3 and K4 instances only (MoeFusedKernelWide keeps the h6_ng8 packs).
+    // The stage has the K3 and K4 instances only (MoeFusedKernelWide keeps wide and split packs).
     const bool sg_stage = MoeSgStageOn(li, R, G);
-    const bool stage = !sg_stage && MoeStageOn(li, R) && G.gu.cache == 4 && NarrowMoeWidths({G.kr, G.ks});
+    const bool stage = !sg_stage && MoeStageOn(li, R) && G.gu.cache == 4 &&
+                       NarrowMoeWidths(MoeWidths::Split(G.kr, G.kr_dn, G.ks));
 #ifdef QWEN4_MODEL_TARGET
     if (R <= kPackedRows)
       qwen4::LaunchF16RouterSplit4(L.moe.router, kExperts + 1, x_, kHidden, rlog_, kExperts + 1, R);
@@ -2501,8 +2503,8 @@ class Engine {
 #endif
     const auto& moe = li == kLayers ? m_.mtp.L.moe : m_.L[li].moe;
     const bool layer_fp8 = moe.is_fp8;
-    const bool uniform_shared_k = moe.sg.K == moe.su.K && moe.sg.K == moe.sd.K;
-    return uniform_shared_k &&
+    const bool uniform_k = G.kr == G.kr_dn && moe.sg.K == moe.su.K && moe.sg.K == moe.sd.K;
+    return uniform_k &&
            MoeSgStageEligible(moe_b128_, R, G.kr, G.ks, G.gu.cache, m_.native_fp8_bf16, layer_fp8,
                               route_dump_ != nullptr, ecount_ != nullptr, AblMlp(li) != nullptr,
                               loop_active_passes_ > 0, kDebugNonfinite);
@@ -2552,7 +2554,7 @@ class Engine {
   // pass_rows: rows of the forward (up to kPackedRows); R = min(pass_rows, kMaxRows).
   template <int R>
   void MoeFusedR(const LayerGroups& G, int pass_rows) {
-    if (NarrowMoeWidths({G.kr, G.ks})) {
+    if (NarrowMoeWidths(MoeWidths::Split(G.kr, G.kr_dn, G.ks))) {
       if (G.kr == 4) MoeFusedLaunch<R, 4>(G, pass_rows);
       else MoeFusedLaunch<R, 3>(G, pass_rows);
     } else {
@@ -2560,31 +2562,32 @@ class Engine {
     }
   }
 
-  // One MoeFusedKernelWide launch for each pair of kWideMoeWidths (moe_widths_test checks the list).
+  // One MoeFusedKernelWide launch for each entry of kWideMoeWidths (moe_widths_test checks the list).
   template <int R, size_t N = 0>
   void MoeFusedWideR(const LayerGroups& G) {
     if constexpr (N < kWideMoeWidths.size()) {
       constexpr MoeWidths w = kWideMoeWidths[N];
-      if (G.kr == w.kr && G.ks == w.ks) MoeFusedWideLaunch<R, w.kr, w.ks>(G);
+      if (G.kr == w.kr && G.kr_dn == w.kr_dn && G.ks == w.ks) MoeFusedWideLaunch<R, w.kr, w.ks, w.kr_dn>(G);
       else MoeFusedWideR<R, N + 1>(G);
     } else {
       // ValidateLayer admits no other set of widths.
-      std::fprintf(stderr, "internal error: MoE widths routed %d shared %d\n", G.kr, G.ks);
+      std::fprintf(stderr, "internal error: MoE widths routed %d/%d shared %d\n", G.kr, G.kr_dn, G.ks);
       std::abort();
     }
   }
 
-  // MoeFusedLaunch for the h6_ng8 packs (MoeFusedKernelWide), with the same chunk rule; K2, K2.5 and
+  // MoeFusedLaunch for non-narrow packs (MoeFusedKernelWide), with the same chunk rule; K2, K2.5 and
   // K3.5 routed experts (codes 25, 35) stage in chunks as K3 does (not measured against full staging).
-  template <int R, int KR, int KS>
+  template <int R, int KR, int KS, int KRDN = KR>
   void MoeFusedWideLaunch(const LayerGroups& G) {
     bool chunk = false;
-    auto kernel = G.gu.cache == 4 ? MoeFusedKernelWide<R, KR, KS, kMoePf, 4> : MoeFusedKernelWide<R, KR, KS>;
+    auto kernel = G.gu.cache == 4 ? MoeFusedKernelWide<R, KR, KS, kMoePf, 4, kMoeCols, 0, KRDN>
+                                  : MoeFusedKernelWide<R, KR, KS, kMoePf, 0, kMoeCols, 0, KRDN>;
     if constexpr (R > 1 && (KR == 2 || KR == 25 || KR == 3 || KR == 35)) {
       chunk = G.moe_chunk_fits;
       if (chunk)
-        kernel = G.gu.cache == 4 ? MoeFusedKernelWide<R, KR, KS, kMoePf, 4, kMoeCols, kMoeChunk>
-                                 : MoeFusedKernelWide<R, KR, KS, kMoePf, 0, kMoeCols, kMoeChunk>;
+        kernel = G.gu.cache == 4 ? MoeFusedKernelWide<R, KR, KS, kMoePf, 4, kMoeCols, kMoeChunk, KRDN>
+                                 : MoeFusedKernelWide<R, KR, KS, kMoePf, 0, kMoeCols, kMoeChunk, KRDN>;
     }
     const size_t lds = MoeFusedLds(R, chunk ? kMoeChunk : 0, G.gu.lds, G.dn.lds);
     hipLaunchKernelGGL(kernel, dim3(G.gu.nitems + G.dn.nitems), dim3(256), lds, 0,
@@ -2647,27 +2650,28 @@ class Engine {
   void MoeFused(const LayerGroups& G, int R) {
 #ifdef MODULAR_BUILD
     const int r = std::min(R, kMaxRows);
+    const MoeWidths w = MoeWidths::Split(G.kr, G.kr_dn, G.ks);
     const MoeFusedLaunchArgs a{G.kr, G.ks, G.gu.cache, G.moe_ib, moe_b128_, G.moe_chunk_fits, G.gu.lds, G.dn.lds,
                                G.gu.d_jobs, G.gu.d_items, G.gu.nitems, G.dn.d_jobs, G.dn.d_items, G.dn.nitems,
-                               moe_done_, moe_sg_ctl_, moe_top_k_};
-    if (NarrowMoeWidths({G.kr, G.ks})) {
+                               moe_done_, moe_sg_ctl_, moe_top_k_, G.kr_dn};
+    if (NarrowMoeWidths(w)) {
       LaunchMoeFusedNarrowModular(r, R, a);
     } else if (r <= 2) {
       LaunchMoeFusedWideR12Modular(r, a);
     } else if (r <= 4) {
-      if (WideMoeIsGroupA(G.kr, G.ks)) LaunchMoeFusedWideR34AModular(r, a);
+      if (WideMoeIsGroupA(w)) LaunchMoeFusedWideR34AModular(r, a);
       else LaunchMoeFusedWideR34BModular(r, a);
     } else if (r == 5) {
-      if (WideMoeIsGroupA(G.kr, G.ks)) LaunchMoeFusedWideR5AModular(a);
+      if (WideMoeIsGroupA(w)) LaunchMoeFusedWideR5AModular(a);
       else LaunchMoeFusedWideR5BModular(a);
     } else if (r == 6) {
-      if (WideMoeIsGroupA(G.kr, G.ks)) LaunchMoeFusedWideR6AModular(a);
+      if (WideMoeIsGroupA(w)) LaunchMoeFusedWideR6AModular(a);
       else LaunchMoeFusedWideR6BModular(a);
     } else if (r == 7) {
-      if (WideMoeIsGroupA(G.kr, G.ks)) LaunchMoeFusedWideR7AModular(a);
+      if (WideMoeIsGroupA(w)) LaunchMoeFusedWideR7AModular(a);
       else LaunchMoeFusedWideR7BModular(a);
     } else {
-      if (WideMoeIsGroupA(G.kr, G.ks)) LaunchMoeFusedWideR8AModular(a);
+      if (WideMoeIsGroupA(w)) LaunchMoeFusedWideR8AModular(a);
       else LaunchMoeFusedWideR8BModular(a);
     }
 #else
@@ -2852,11 +2856,12 @@ class Engine {
       dn.push_back(Job(sh ? L.moe.sd : rd, nullptr, 0, nullptr, 0, kEpiStore, nullptr, nr));
     }
     G.kr = e0.K[0];
+    G.kr_dn = e0.K[2];
     G.ks = L.moe.sg.K;
     // MoeFusedKernel<..., kMoeCols> items span kMoeItemBlocks columns.
     // CRUCIBLE_MOE_B128=2: the Q4 body takes 20-block items (MoeQ4Kernel W = 5) at R > 1. R = 1 keeps 16-block
     // items, because MoeStage needs one combine group per down item.
-    const bool q4 = moe_b128_ == 2 && R > 1 && G.kr == 4 && G.ks == 6;
+    const bool q4 = moe_b128_ == 2 && R > 1 && G.kr == 4 && G.kr_dn == 4 && G.ks == 6;
     const int ib = q4 ? 20 : kMoeItemBlocks<kMoeCols>;
     G.moe_ib = ib;
     const int gu_items = q4 ? 2 * ((kMoeInter / 16 + 19) / 20) : kMoeGuItems<kMoeCols>;

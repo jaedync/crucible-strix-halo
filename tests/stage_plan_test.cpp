@@ -137,9 +137,9 @@ int main() {
     }
   }
 
-  // A pack with a layer that has no tile kernel set (kmax 4: routed K3/K4 with a K4 shared expert) keeps the plain
+  // A pack with a layer that has no tile kernel set (K2.5 routed with K7 shared -> kmax 0) keeps the plain
   // buffers at full size; the live-range sharing still holds.
-  assert(!PrefillMoeTileKmax(PrefillMoeKmax(std::vector<int>{4, 4, 4, 3, 3, 3})));
+  assert(!PrefillMoeTileKmax(PrefillMoeKmax(std::vector<int>{7, 7, 7, 25, 25, 25})));
   for (const size_t room : {size_t(4224), size_t(8320), size_t(16512)}) {
     StageInputs in;
     in.capacity = in.launch = room; in.bulk = true; in.wcopy_halves = Wcopy();

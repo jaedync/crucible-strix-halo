@@ -64,7 +64,11 @@ int main() {
         # Repinned on purpose by v0.44.24 runtime MoE top_k override (MoeRowsUniqueDynKernel, MoeRowsInSlotsDynKernel,
         # MoeRowsCombineDynKernel added for CRUCIBLE_MOE_TOP_K != kTopK; all native kTopK kernels unchanged, 0-ULP
         # default invariance verified, 0 scratch/VGPR/SGPR spills across Qwen4 and Flash-Next plugins).
-        expected="7cd182f85f1f1282995f99f74d154ec7fba61c184cc414cd56395f35be0a91a8"
+        # Repinned on purpose by v0.44.25 EXL3 format unlocks (MoeFusedKernelWide adds trailing KRDN=KR and KS in 4..8,
+        # MoeAnyBody/MoeAnyBodyChunked guard KS!=KR for K4+K4 MTP0, kWideMoeGroupASize balances Group A/B; ROCm 10.2
+        # isa_diff verifies 26/26 narrow and 46/46 existing wide R1-2 kernels ISA- and resource-identical on both Qwen4
+        # and Flash-Next, with 0 scratch/VGPR/SGPR spills across 1,353 Qwen4 and 1,121 Flash-Next kernels).
+        expected="2fef9495f59ed2c6d2f99c01892abd1aff17a801f92a816c6682882a44f3e0a3"
         # A LIVE contract, not the bytes of one commit: this pin must change only with an ISA review. It stays a working-tree
         # check on purpose.
         self.assertEqual(hashlib.sha256((ROOT/"engine/layers/moe_rows.h").read_bytes()).hexdigest(),expected,

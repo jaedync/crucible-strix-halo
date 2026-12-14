@@ -383,6 +383,7 @@ template <int KMAX, class F> __device__ __forceinline__ void TileDispatchK(int K
     if (K == 2) f(integral_constant<int, 2>{});
     else if (K == 25) f(integral_constant<int, 25>{});
     else if (K == 3) f(integral_constant<int, 3>{});
+    else if (K == 5) f(integral_constant<int, 5>{});
     else if (K == 6) f(integral_constant<int, 6>{});
     else __builtin_trap();
   } else {
@@ -392,6 +393,11 @@ template <int KMAX, class F> __device__ __forceinline__ void TileDispatchK(int K
     else if constexpr (KMAX == 6) { if (K == 6) f(integral_constant<int, 6>{}); else __builtin_trap(); }
     else if constexpr (KMAX == kPrefillMoeK7Half) {
       if (K == 7) f(integral_constant<int, 7>{});
+      else if (K == 35) f(integral_constant<int, 35>{});
+      else __builtin_trap();
+    }
+    else if constexpr (KMAX == kPrefillMoeK8Half) {
+      if (K == 8) f(integral_constant<int, 8>{});
       else if (K == 35) f(integral_constant<int, 35>{});
       else __builtin_trap();
     }
@@ -934,6 +940,7 @@ template <int MUT = 0> inline void LaunchPrefillMoeTilePair(int kmax, const Pref
     case 7: PrefillMoeTilePairKernel<7, MUT><<<512, 512>>>(a, lead); break;
     case 8: PrefillMoeTilePairKernel<8, MUT><<<512, 512>>>(a, lead); break;
     case kPrefillMoeK7Half: PrefillMoeTilePairKernel<kPrefillMoeK7Half, MUT><<<512, 512>>>(a, lead); break;
+    case kPrefillMoeK8Half: PrefillMoeTilePairKernel<kPrefillMoeK8Half, MUT><<<512, 512>>>(a, lead); break;
     case kPrefillMoeK6Low: PrefillMoeTilePairKernel<kPrefillMoeK6Low, MUT><<<512, 512>>>(a, lead); break;
     default: std::fprintf(stderr, "MoE tile path: no kernel set for KMAX %d\n", kmax); std::abort();
   }
@@ -946,6 +953,7 @@ inline void LaunchPrefillMoeTileDown(int kmax, const Exl3GemmJob* jobs, const Ex
     case 7: PrefillMoeTileDownKernel<7, MUT><<<1024, 256>>>(jobs, items, count); break;
     case 8: PrefillMoeTileDownKernel<8, MUT><<<1024, 256>>>(jobs, items, count); break;
     case kPrefillMoeK7Half: PrefillMoeTileDownKernel<kPrefillMoeK7Half, MUT><<<1024, 256>>>(jobs, items, count); break;
+    case kPrefillMoeK8Half: PrefillMoeTileDownKernel<kPrefillMoeK8Half, MUT><<<1024, 256>>>(jobs, items, count); break;
     case kPrefillMoeK6Low: PrefillMoeTileDownKernel<kPrefillMoeK6Low, MUT><<<1024, 256>>>(jobs, items, count); break;
     default: std::fprintf(stderr, "MoE tile path: no kernel set for KMAX %d\n", kmax); std::abort();
   }
@@ -2016,17 +2024,18 @@ void LaunchPrefillMoeTilePairHiModular(int kmax, const PrefillMoe& a, int lead) 
 }
 #endif
 #ifdef MODULAR_MOE_TILE_PAIR_K75_TU
-void LaunchPrefillMoeTilePairK75Modular(const PrefillMoe& a, int lead) {
-  PrefillMoeTilePairKernel<kPrefillMoeK7Half, 0><<<512, 512>>>(a, lead);
+void LaunchPrefillMoeTilePairK75Modular(int kmax, const PrefillMoe& a, int lead) {
+  if (kmax == kPrefillMoeK8Half) PrefillMoeTilePairKernel<kPrefillMoeK8Half, 0><<<512, 512>>>(a, lead);
+  else PrefillMoeTilePairKernel<kPrefillMoeK7Half, 0><<<512, 512>>>(a, lead);
 }
 #endif
 #ifdef MODULAR_MOE_TILE_TU
 void LaunchPrefillMoeTilePairLoModular(int kmax, const PrefillMoe& a, int lead);
 void LaunchPrefillMoeTilePairHiModular(int kmax, const PrefillMoe& a, int lead);
-void LaunchPrefillMoeTilePairK75Modular(const PrefillMoe& a, int lead);
+void LaunchPrefillMoeTilePairK75Modular(int kmax, const PrefillMoe& a, int lead);
 void LaunchPrefillMoeTilePairModular(int kmax, const PrefillMoe& a, int lead) {
   if (kmax == 5 || kmax == 6 || kmax == 7) LaunchPrefillMoeTilePairLoModular(kmax, a, lead);
-  else if (kmax == kPrefillMoeK7Half) LaunchPrefillMoeTilePairK75Modular(a, lead);
+  else if (kmax == kPrefillMoeK7Half || kmax == kPrefillMoeK8Half) LaunchPrefillMoeTilePairK75Modular(kmax, a, lead);
   else LaunchPrefillMoeTilePairHiModular(kmax, a, lead);
 }
 void LaunchPrefillMoeTileDownModular(int kmax, const Exl3GemmJob* jobs, const Exl3GemmItem* items, const int* count) {
