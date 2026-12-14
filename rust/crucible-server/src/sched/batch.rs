@@ -648,17 +648,26 @@ impl Batch {
             let id = as_id(event.get("request_id")).ok_or_else(|| key_error("batch_backend.py: _publish"))?;
             let kind = str_of(&event, "event").unwrap_or_default();
             let mono = self.mono();
-            let entry = self.entry_mut(id)?;
+            let entry = self.active.get_mut(&id).ok_or_else(|| key_error("batch_backend.py: self.active[id]"))?;
             match kind {
                 "opened" => {
+                    // A pending grammar or refused open never takes a lease or evicts the previous resident.
+                    let job = &entry.job;
+                    job.set_session_key(id);
+                    entry.slot_id = self.slot_lru.acquire_in_class_with_prefix(
+                        entry.slot_context,
+                        id,
+                        Self::job_session_key(job),
+                        job.ids_len().max(0) as u64,
+                        &Self::job_prefix_tokens(job),
+                        mono,
+                    );
                     entry.generation = as_id(event.get("slot_generation")).unwrap_or_default();
-                    let mut cached_progress: Option<u64> = None;
                     if let Some(cached) = int_of(event.get("cached_tokens")) {
                         if (0..=entry.job.ids_len()).contains(&cached) {
                             entry.job.turn_set("opened_cached", Value::Int(cached));
                             entry.prefilled = cached;
                             entry.restored = cached > 0;
-                            cached_progress = Some(cached as u64);
                         }
                     }
                     if let Some(slices) = int_of(event.get("vision_slices")) {
@@ -667,9 +676,6 @@ impl Batch {
                         {
                             entry.vision_slices = slices;
                         }
-                    }
-                    if let Some(cached) = cached_progress {
-                        self.slot_lru.record_progress(id, cached, mono);
                     }
                 }
                 "token" => {
@@ -966,7 +972,6 @@ impl Batch {
             let error = rejection.get("error").and_then(Value::as_str);
             if op == "open" && constraint::pending(error) {
                 let entry = self.active.shift_remove(&id).ok_or_else(|| key_error("batch_backend.py: active.pop"))?;
-                self.slot_lru.release_if_busy(id, SlotFinishReason::Cancelled, self.mono());
                 self.compile_pending(entry)?;
                 return Ok((start, end));
             }
@@ -1526,19 +1531,6 @@ impl Batch {
         entry.admitted_at = self.mono();
         entry.slot_context = slot_context;
         self.apply_pending_slot_outcomes();
-        let session_key = Self::job_session_key(job);
-        let prefix_tokens = Self::job_prefix_tokens(job);
-        // Key HTTP finish_reason notifications by exact engine request_id so a reused slot never
-        // collides with another idle slot sharing a coarse session_key prefix.
-        job.set_session_key(id);
-        entry.slot_id = self.slot_lru.acquire_in_class_with_prefix(
-            slot_context,
-            id,
-            session_key,
-            job.ids_len().max(0) as u64,
-            &prefix_tokens,
-            entry.admitted_at,
-        );
         self.active.insert(id, entry);
         let now = self.now();
         job.with_turn(|turn| {

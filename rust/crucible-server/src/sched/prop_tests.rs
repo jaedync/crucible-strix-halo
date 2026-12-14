@@ -272,6 +272,7 @@ impl Harness {
         let responder = engine.clone();
         link.respond(move |command| lock(&responder).respond(command));
         let mut batch = Batch::new(shared.clone(), link.clone());
+        batch.slot_lru.configure_slots(contexts, 100.0);
         batch.expected_contexts = contexts.to_vec();
         batch.free_contexts = contexts.to_vec();
         batch.streams = contexts.len() as i64;
@@ -462,6 +463,13 @@ impl Harness {
             b.kept.len()
         );
         if self.failed.is_none() && !self.died {
+            assert_eq!(b.slot_lru.stats().opens, engine.generation as u64, "only accepted leases count as opens");
+            assert_eq!(b.slot_lru.busy_count(), b.active.len());
+            for (&id, entry) in &b.active {
+                let slot = &b.slot_lru.slots()[entry.slot_id.expect("tracked lease")];
+                assert_eq!(slot.active_request_id, Some(id));
+                assert_eq!(slot.slot_context, entry.slot_context);
+            }
             let mut server: Vec<(i64, i64)> = b.active.iter().map(|(id, e)| (*id as i64, e.slot_context)).collect();
             let mut leases: Vec<(i64, i64)> =
                 engine.active.iter().map(|(id, l)| (*id, engine.contexts[l.slot])).collect();
@@ -661,6 +669,27 @@ proptest! {
     ) {
         run_case(limit, &MIXED, &ops, death_at);
     }
+}
+
+#[test]
+fn refused_and_pending_opens_preserve_the_resident_tool_session() {
+    use super::slot_lru::SlotFinishReason;
+
+    let mut h = Harness::new(1_000_000, &[262_144]);
+    let tracker = &mut h.batch.slot_lru;
+    tracker.acquire_slot(0, 42, 17, 200_000, 1.0).unwrap();
+    tracker.finish_request(42, SlotFinishReason::ToolCalls, None, 2.0);
+    let resident = tracker.slots()[0].clone();
+    let stats = tracker.stats();
+    h.submit(4, 4, None, (1, true, false)).unwrap();
+    for _ in 0..2 {
+        assert!(h.batch.admit().unwrap());
+        assert!(lock(&h.engine).active.is_empty());
+        assert_eq!(h.batch.slot_lru.slots()[0], resident);
+        assert_eq!(h.batch.slot_lru.stats(), stats);
+        h.clock.advance(constraint::COMPILE_POLL_SECONDS);
+    }
+    assert_eq!(h.shared.pending_tokens(), 0);
 }
 
 /// Risk 4 as a fixed case: the head turn's grammar compiles (three constraint_pending refusals) while two later
