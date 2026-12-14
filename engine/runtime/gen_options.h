@@ -62,7 +62,10 @@ bool AdaptiveDraft(const GenOptions& o) {
 // Serving can call RunGen directly. Resolve builtins before any sampler dispatch.
 std::vector<int> ResolveDraftBlocks(const GenOptions& o, const std::vector<int>& supplied) {
   if (o.spec == 0 || o.n == 1) return {};
-  if (supplied.empty() && BuiltinDraft(o))
+  if (supplied.empty() && BuiltinDraft(o)) {
+    if (!o.dflash.empty())
+      return {crucible::kDFlashDraftBlocks98k.begin(), crucible::kDFlashDraftBlocks98k.end()};
     return {crucible::kDefaultDraftBlocks.begin(), crucible::kDefaultDraftBlocks.end()};
+  }
   return supplied;
 }

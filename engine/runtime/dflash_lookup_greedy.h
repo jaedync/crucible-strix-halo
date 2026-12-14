@@ -37,7 +37,7 @@ inline int RunGreedyDFlashLookupLoop(EngineT& eng, const OptsT& o, ResT& res, St
     std::vector<int> drafts;
     bool use_lookup = false;
     if (max_lu > 1) {
-      std::vector<int> copied = history.Draft(max_lu);
+      std::vector<int> copied = history.StackedDraft(max_lu);
       if (copied.size() > 1) {
         drafts = std::move(copied);
         use_lookup = true;
@@ -54,11 +54,11 @@ inline int RunGreedyDFlashLookupLoop(EngineT& eng, const OptsT& o, ResT& res, St
       // (default kDFlashDefaultDraftQ = 0.15f; explicit --draft-q 0 disables trimming).
       if constexpr (requires { props.tokens; props.margins; }) {
         float dq = 0.f, dm = 0.f;
+        if constexpr (requires { o.draft_margin; }) dm = static_cast<float>(o.draft_margin);
         if constexpr (requires { o.draft_q_set; o.draft_q; })
-          dq = o.draft_q_set ? static_cast<float>(o.draft_q) : kDFlashDefaultDraftQ;
+          dq = o.draft_q_set ? static_cast<float>(o.draft_q) : (dm > 0.f ? 0.f : kDFlashDefaultDraftQ);
         else if constexpr (requires { o.draft_q; })
           dq = static_cast<float>(o.draft_q);
-        if constexpr (requires { o.draft_margin; }) dm = static_cast<float>(o.draft_margin);
         const int keep = DFlashAdaptiveProposalCount(
             props.tokens.data(), props.margins.data(), static_cast<int>(props.tokens.size()), dq, dm);
         const int kept = std::min(max_df, keep);
@@ -87,7 +87,10 @@ inline int RunGreedyDFlashLookupLoop(EngineT& eng, const OptsT& o, ResT& res, St
     eng.ObserveDraft(ys.data(), a + 1);
     replay = a;
     accepted += a;
-    if (use_lookup) res.lookup_accepted += a;
+    if (use_lookup) {
+      res.lookup_accepted += a;
+      history.ObserveCopy(depth, a);
+    }
     ++forwards;
     st.Accepted(depth, a);
     st.StepDone();

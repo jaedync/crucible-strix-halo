@@ -229,7 +229,7 @@ inline GenResult RunSampledGen(Engine& eng, const GenOptions& o, const std::vect
 #if defined(__HIPCC__) && defined(QWEN4_MODEL_TARGET)
   if (eng.HasDFlash2()) {
     const bool full_head = (o.draft_head == "full");
-    const float draft_q = o.draft_q_set ? o.draft_q : crucible::kDFlashDefaultDraftQ;
+    const float draft_q = o.draft_q_set ? o.draft_q : (o.draft_margin > 0.f ? 0.f : crucible::kDFlashDefaultDraftQ);
     const float draft_margin = o.draft_margin;
     options.dflash_block = crucible::qwen4::kDFlashBlock;
     options.dflash_draft = [&eng, full_head, draft_q, draft_margin](
@@ -432,7 +432,7 @@ GenResult RunGen(Engine& eng, const GenOptions& o, const std::vector<int>& block
       draft_buckets.clear();
       bool use_lookup = false;
       const int copy_depth = std::min({lookup, limit, room});
-      std::vector<int> drafts = history.Direct(std::min({copy_span, limit, room}));
+      std::vector<int> drafts = history.StackedDraft(std::min({copy_span, limit, room}));
       if (!drafts.empty()) {
         // Populate the MTP cache even when a long suffix makes the scored head redundant.
         st.Begin();

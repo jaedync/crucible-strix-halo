@@ -1192,6 +1192,11 @@ class BatchSpecDecoder : public BatchMtpSlots {
                    crucible::SpecSpanRows());
     // One head for every request in last-row mode (draft_q > 0), never adapted. It changes only the drafts.
     if (blocks.empty()) {
+#ifdef QWEN4_MODEL_TARGET
+      if (engine_.HasDFlash2()) {
+        engine_.DraftHead({kDFlashDraftBlocks98k.begin(), kDFlashDraftBlocks98k.end()}, true, false, false);
+      } else
+#endif
       engine_.DraftHead({kDefaultDraftBlocks.begin(), kDefaultDraftBlocks.end()}, true, false, false);
     } else {
       engine_.DraftHead(blocks, true, false, false);
@@ -1324,6 +1329,8 @@ class BatchSpecDecoder : public BatchMtpSlots {
     bool dflash = false;
 #ifdef QWEN4_MODEL_TARGET
     std::optional<qwen4::DFlashSelection> paired;
+    crucible::DFlashBurstState dflash_burst;
+    int dflash_block = qwen4::kDFlashBlock;
 #endif
     // Set when the draft depth bound reaches zero: later steps are plain rows, and packed rows skip the catch-up.
     bool mtp_off = false;
@@ -1397,6 +1404,11 @@ class BatchSpecDecoder : public BatchMtpSlots {
       state.dflash = true;
       state.mtp_off = true;
       state.value = false;
+      // HTTP API defaults omitted draft_q to kDefaultDraftQ (0.30, MTP default); route default DFlash2
+      // requests through the calibrated Logistic Dinkelbach verify-width selector (kDFlashDefaultDraftQ).
+      if (std::fabs(r.draft_q - double(crucible::kDefaultDraftQ)) < 1e-6) {
+        state.draft_q = crucible::kDFlashDefaultDraftQ;
+      }
       state.mtp_start = r.ids.size();
       state.cached = cached;
       states_[id] = std::move(state);
@@ -1607,7 +1619,7 @@ class BatchSpecDecoder : public BatchMtpSlots {
   // The copied continuation of the longest earlier match of the history suffix (draft_policy.h).
   std::vector<int> Lookup(const State& s, int depth) const {
     if (!s.lookup || depth < 2) return {};
-    return s.history.Continue(std::min(s.lookup, depth));
+    return s.history.StackedDraft(std::min(s.lookup, depth));
   }
   void Flush(State& s) {
     if (s.mtp_off || s.ctoks.size() <= size_t(kMaxRows)) return;
@@ -1742,9 +1754,16 @@ class BatchSpecDecoder : public BatchMtpSlots {
     p.lookup = drafts.size() > 1;
     if (!p.lookup) {
       if (!s.spec) return;
-      const auto block = paired ? *paired : Timed(s, [&] { return engine_.DFlashDraft(last, int(p.base), false); });
+      const bool solo = !paired && cap > qwen4::kDFlashProposals;
+      const int block_sz = paired ? qwen4::kDFlashBlock
+                                  : s.dflash_burst.BlockSize(std::min(room + 1, engine_.SpanRows()), solo);
+      s.dflash_block = block_sz;
+      const auto block = paired ? *paired : Timed(s, [&] {
+        return engine_.DFlashDraft(last, int(p.base), false, {}, block_sz);
+      });
+      const int max_props = std::min(int(block.tokens.size()), block_sz - 1);
       const int n = crucible::DFlashAdaptiveProposalCount(block.tokens.data(), block.margins.data(),
-                                                         int(block.tokens.size()), s.draft_q);
+                                                         max_props, s.draft_q);
       drafts.assign(block.tokens.begin(), block.tokens.begin() + std::min({n, s.spec, room}));
     }
     crucible::TrimDrafts(drafts, s.stops, room);
@@ -1783,7 +1802,7 @@ class BatchSpecDecoder : public BatchMtpSlots {
         const int copy_depth = std::min({std::max(s.spec, s.lookup), limit, cap, room});
         if (s.lookup && (s.history.Empty() || s.history.Back() != last))
           throw std::logic_error("lookup history does not match the emitted tokens");
-        auto drafts = s.history.Direct(std::min(s.lookup, copy_depth));
+        auto drafts = s.history.StackedDraft(std::min(s.lookup, copy_depth));
         if (!drafts.empty()) {
           // A lead already in flight uses the same stream. The KV-only write supersedes it.
           s.lead = 0;
@@ -2276,6 +2295,12 @@ class BatchSpecDecoder : public BatchMtpSlots {
       s.lookup_accepted += accepted;
       s.history.ObserveCopy(depth, accepted);
     }
+#ifdef QWEN4_MODEL_TARGET
+    if (s.dflash) {
+      if (p.lookup) s.dflash_burst.Reset();
+      else s.dflash_burst.Observe(s.dflash_block, depth, accepted, !packed);
+    }
+#endif
     if (s.value && !p.lookup && depth > 0) (sampled ? s.sampled_cal : s.greedy_cal).Observe(s.buckets, depth, accepted);
     Emit(s, verified);
     if (s.mtp_off) return verified;

@@ -315,6 +315,14 @@ void Engine::PrefillBlock(int li, const Layer& L, const PrefillLayer& P, int R, 
   const bool half_x=R>8;
   const bool h_fp16=UseFp16PrefillH(R);
   HcRead(L.hca,R,!cache_only,half_x ? pf_x_ : nullptr,half_x,PrefillH(R),PrefillHStride(R),0,h_fp16); Mark("hc_mix");
+#ifdef QWEN4_MODEL_TARGET
+  if (li > 0 && li < kLayers && dflash2_ && prefill_draft_skip_ < R && qwen4::DFlashAuxSlot(li - 1) >= 0) {
+    const void* src = half_x
+        ? static_cast<const void*>(pf_x_ + size_t(prefill_draft_skip_) * kHidden)
+        : static_cast<const void*>(x_ + size_t(prefill_draft_skip_) * kHidden);
+    dflash2_->CaptureMixed(li - 1, src, R - prefill_draft_skip_, half_x, true);
+  }
+#endif
   const auto lin=[&](const char* n) { Mark(n); };
   const bool bf16_attn = L.attn ? L.qsa.k.IsBf16() : L.gdn.qkv.IsBf16();
   // The micro, eager, and WY WMMA scans read and write S_true only.
@@ -791,6 +799,9 @@ std::vector<int> Engine::Prefill(const int* tokens, int R, const std::string& du
   Mark("embed"); Dump(dump,0,R,bulk_H,ldh,h_fp16);
   const bool prune=PrefillPrunes(R,predict,keep,dump);
   const int first=prune ? 0 : PrefillFirstRow(R,predict,keep,dump);
+#ifdef QWEN4_MODEL_TARGET
+  prefill_draft_skip_ = draft_skip;
+#endif
   RunActiveTrunk(R, bulk_H, ldh,
                  [&](int) { Ple(R,pos0,bulk_H,ldh,h_fp16); PrefillCutPle(pos0); Mark("ple"); },
                  [&](int l) {
@@ -799,13 +810,6 @@ std::vector<int> Engine::Prefill(const int* tokens, int R, const std::string& du
                  },
                  [&](int l) {
                    Dump(dump,l+1,R,bulk_H,ldh,h_fp16);
-#ifdef QWEN4_MODEL_TARGET
-                   if (draft_skip < R) {
-                     const float* src = h_fp16 ? reinterpret_cast<const float*>(PrefillHFp16(R, draft_skip))
-                                               : bulk_H + size_t(draft_skip) * ldh;
-                     dflash2_->CaptureLayer(l, src, ldh, R - draft_skip, h_fp16, true);
-                   }
-#endif
                    if (between && InterleaveAfterLayer(l,between->every,kLayers)) {
                      // The decode pass selects its own streams and profile scope; the chunk continues on this sequence.
                      SequenceState* const prefilling=sequence_;
@@ -816,6 +820,9 @@ std::vector<int> Engine::Prefill(const int* tokens, int R, const std::string& du
                      loop_active_passes_ = saved_active; loop_pass_ = saved_pass;
                    }
                  });
+#ifdef QWEN4_MODEL_TARGET
+  prefill_draft_skip_ = 0;
+#endif
   // x4-tail: every cut copy ran once (a source that no part reached is a plan fault).
   for (const char done : pf_cut_done_) if (!done) std::abort();
   pf_cut_={}; pf_cut_done_.clear();
@@ -893,6 +900,11 @@ void Engine::PrefillBlockBatch(int li, const Layer& L, const PrefillLayer& P, co
   const bool h_fp16 = UseFp16PrefillH(R);
   HcRead(L.hca, R, true, pf_x_, true, PrefillH(R), PrefillHStride(R), 0, h_fp16);
   Mark("hc_mix");
+#ifdef QWEN4_MODEL_TARGET
+  if (li > 0 && li < kLayers && dflash2_ && qwen4::DFlashAuxSlot(li - 1) >= 0) {
+    dflash2_->CaptureMixed(li - 1, pf_x_, R, true, true);
+  }
+#endif
   const auto lin = [&](const char* n) { Mark(n); };
   const bool bf16_attn = L.attn ? L.qsa.q.IsBf16() : L.gdn.qkv.IsBf16();
 #ifdef QWEN4_MODEL_TARGET
@@ -1021,11 +1033,7 @@ std::vector<int> Engine::PrefillBatch(const std::vector<PrefillSpan>& spans) {
   loop_pass_ = 0;
   RunTrunk([&](int) { PleBatch(spans, offsets, pos0s, R, bulk_H, ldh); Mark("ple"); },
            [&](int l) { PrefillBlockBatch(l, m_.L[l], plans.layers[l], spans, offsets, pos0s, R); },
-           [&]([[maybe_unused]] int l) {
-#ifdef QWEN4_MODEL_TARGET
-             if (dflash2_) dflash2_->CaptureLayer(l, bulk_H, ldh, R, h_fp16, true);
-#endif
-           });
+           [&]([[maybe_unused]] int l) {});
 #ifdef QWEN4_MODEL_TARGET
   if (dflash2_) {
     for (size_t i = 0; i < spans.size(); ++i) {

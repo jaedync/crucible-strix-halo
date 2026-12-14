@@ -38,6 +38,10 @@ inline constexpr int kDFlashQ8GroupSize = 64;
 inline constexpr int kDFlashQ8MaxAbs = 127;
 inline constexpr int kDFlashQ8Bias = 128;
 inline constexpr int kDFlashQ8TileK = 512;  // 32 lanes * 16 weights/lane = 8 groups of 64
+inline constexpr int kDFlashQ4GroupSize = 64;
+inline constexpr int kDFlashQ4MaxAbs = 7;
+inline constexpr int kDFlashQ4Bias = 8;
+inline constexpr int kDFlashQ4TileK = 512;  // 32 lanes * 16 weights/lane (uint2 = 8 B) = 8 groups of 64
 inline constexpr int kDFlashAttnSplits = 8;
 inline constexpr int kDFlashAttnSplitMinWin = 256;
 // 1 / sqrt(128) * log2(e), so exp2f(dot * kDFlashAttnScaleLog2E) == expf(dot / sqrt(128)).
@@ -52,6 +56,12 @@ constexpr size_t DFlashQ8WordsBytes(int O, int I) {
 }
 constexpr size_t DFlashQ8ScalesBytes(int O, int I) {
   return size_t(O) * size_t(DFlashQ8Groups(I)) * sizeof(uint16_t);
+}
+constexpr size_t DFlashQ4WordsBytes(int O, int I) {
+  return size_t(O) * size_t(I / 2);
+}
+constexpr size_t DFlashQ4ScalesBytes(int O, int I) {
+  return size_t(O) * size_t(I / kDFlashQ4GroupSize) * sizeof(uint16_t);
 }
 
 // Host IEEE-754 float <-> fp16 conversion (round-to-nearest-even) so CPU unit tests match GPU __half bit-for-bit.
@@ -138,6 +148,106 @@ inline void DFlashQ8UnpackWordHost(uint32_t word, float out4[4]) {
   out4[1] = DFlashFp16ToFloatHost(uint16_t(p0 >> 16)) - 1152.f;
   out4[2] = DFlashFp16ToFloatHost(uint16_t(p1 & 0xFFFFu)) - 1152.f;
   out4[3] = DFlashFp16ToFloatHost(uint16_t(p1 >> 16)) - 1152.f;
+}
+
+// Packs 8 unsigned-biased 4-bit weights (u0..u7 in [1..15], q = u - 8 in [-7..7]) into one uint32_t
+// for 2-op FP16 magic-bias unpack: ((word >> shift) & 0x000F000Fu) | 0x64006400u minus 1032.0h.
+inline constexpr uint32_t DFlashQ4PackWord(uint8_t u0, uint8_t u1, uint8_t u2, uint8_t u3,
+                                           uint8_t u4, uint8_t u5, uint8_t u6, uint8_t u7) {
+  return uint32_t(u0 & 0xFu) | (uint32_t(u2 & 0xFu) << 4) | (uint32_t(u4 & 0xFu) << 8) |
+         (uint32_t(u6 & 0xFu) << 12) | (uint32_t(u1 & 0xFu) << 16) | (uint32_t(u3 & 0xFu) << 20) |
+         (uint32_t(u5 & 0xFu) << 24) | (uint32_t(u7 & 0xFu) << 28);
+}
+
+// Host exact magic-bias FP16 unpack mirroring the GPU Q4_64 kernel bit-for-bit.
+inline void DFlashQ4UnpackWordHost(uint32_t word, float out8[8]) {
+  for (int p = 0; p < 4; ++p) {
+    const uint32_t pair = ((word >> (4 * p)) & 0x000F000Fu) | 0x64006400u;
+    out8[2 * p + 0] = DFlashFp16ToFloatHost(uint16_t(pair & 0xFFFFu)) - 1032.f;
+    out8[2 * p + 1] = DFlashFp16ToFloatHost(uint16_t(pair >> 16)) - 1032.f;
+  }
+}
+
+// Quantizes one contiguous 64-element row group into 8 uint32_t words (4 uint2 chunks) + 1 fp16 scale.
+// Non-finite inputs sanitize cleanly to zero.
+inline void DFlashQ4QuantizeGroupHost(const float* src64, uint32_t* words8_out, uint16_t* scale_out) {
+  float amax = 0.f;
+  bool ok = true;
+  for (int i = 0; i < kDFlashQ4GroupSize; ++i) {
+    if (!std::isfinite(src64[i])) ok = false;
+    amax = std::max(amax, std::fabs(src64[i]));
+  }
+  uint16_t sc_h = 0;
+  float sc = 0.f;
+  if (ok && amax > 0.f) {
+    sc_h = DFlashFloatToFp16Host(amax / float(kDFlashQ4MaxAbs));
+    sc = DFlashFp16ToFloatHost(sc_h);
+    if (!(sc > 0.f) || !std::isfinite(sc)) {
+      sc_h = 0;
+      sc = 0.f;
+    }
+  }
+  *scale_out = sc_h;
+  const float inv_s = (sc > 0.f) ? (1.f / sc) : 0.f;
+  for (int wi = 0; wi < 8; ++wi) {
+    uint8_t u[8] = {8, 8, 8, 8, 8, 8, 8, 8};
+    if (sc > 0.f) {
+      for (int k = 0; k < 8; ++k) {
+        const float qf = std::clamp(std::nearbyint(src64[wi * 8 + k] * inv_s),
+                                    -float(kDFlashQ4MaxAbs), float(kDFlashQ4MaxAbs));
+        u[k] = uint8_t(int(qf) + kDFlashQ4Bias);
+      }
+    }
+    words8_out[wi] = DFlashQ4PackWord(u[0], u[1], u[2], u[3], u[4], u[5], u[6], u[7]);
+  }
+}
+
+inline void DFlashQ4QuantizeMatrixHost(const uint16_t* w_bf16, int O, int I,
+                                       std::vector<uint32_t>& words_out,
+                                       std::vector<uint16_t>& scales_out) {
+  const int G = I / kDFlashQ4GroupSize;
+  words_out.assign(size_t(O) * size_t(I / 8), 0u);
+  scales_out.assign(size_t(O) * size_t(G), 0u);
+  float buf[kDFlashQ4GroupSize];
+  for (int o = 0; o < O; ++o) {
+    for (int g = 0; g < G; ++g) {
+      for (int i = 0; i < kDFlashQ4GroupSize; ++i) {
+        const uint32_t bits = uint32_t(w_bf16[size_t(o) * I + g * kDFlashQ4GroupSize + i]) << 16;
+        std::memcpy(&buf[i], &bits, sizeof(float));
+      }
+      DFlashQ4QuantizeGroupHost(buf, words_out.data() + (size_t(o) * G + g) * 8,
+                                &scales_out[size_t(o) * G + g]);
+    }
+  }
+}
+
+inline void DFlashQ4GemvRefHost(const uint32_t* words, const uint16_t* scales,
+                                const float* x, int ldx, float* y, int O, int I, int R,
+                                bool round_bf16_out = false) {
+  const int G = I / kDFlashQ4GroupSize;
+  std::vector<float> xh(size_t(R) * size_t(I));
+  for (int r = 0; r < R; ++r)
+    for (int i = 0; i < I; ++i)
+      xh[size_t(r) * I + i] = DFlashFp16ToFloatHost(DFlashFloatToFp16Host(x[size_t(r) * ldx + i]));
+  float q8[8];
+  for (int o = 0; o < O; ++o) {
+    for (int r = 0; r < R; ++r) {
+      float acc = 0.f;
+      const float* xr = xh.data() + size_t(r) * I;
+      for (int g = 0; g < G; ++g) {
+        const float sc = DFlashFp16ToFloatHost(scales[size_t(o) * G + g]);
+        const uint32_t* w8 = words + (size_t(o) * G + g) * 8;
+        float part = 0.f;
+        for (int wi = 0; wi < 8; ++wi) {
+          DFlashQ4UnpackWordHost(w8[wi], q8);
+          const int base = g * kDFlashQ4GroupSize + wi * 8;
+          for (int k = 0; k < 8; ++k) part += q8[k] * xr[base + k];
+        }
+        acc += part * sc;
+      }
+      y[size_t(r) * O + o] = round_bf16_out ? DFlashQuantRoundBf16Host(acc) : acc;
+    }
+  }
 }
 
 // Quantizes one contiguous 64-element row group from float (already BF16-decoded) into 16 uint32_t words
@@ -995,6 +1105,395 @@ inline void LaunchDFlashQ8GateUpSwigluR8(const DFlashQ8Matrix& Wg, const DFlashQ
                                          hipStream_t stream = nullptr) {
   DFlashQ8GateUpSwigluR8Kernel<<<(Wg.O + 7) / 8, 256, 0, stream>>>(
       Wg.words, Wg.scales, Wu.words, Wu.scales, x_fp32, Wg.O, out);
+}
+
+// ---- Hybrid Q4_64 (4.25 bpw) propose-only kernels for DFlash2 5-layer body --------------------
+// Cuts per-step draft-body DRAM reads nearly in half (~230 MB -> ~122 MB) while keeping fc.weight,
+// CommitContext k/v, sel_proj in Q8_64 and codebooks in BF16. Zero impact on target quality.
+
+struct DFlashQ4Matrix {
+  const uint2* words = nullptr;    // [O, I/16] uint2 (16 packed 4-bit weights per uint2)
+  const __half* scales = nullptr;  // [O, I/64] __half (1 scale per 64-element group)
+  int O = 0;
+  int I = 0;
+};
+
+__device__ __forceinline__ uint2 DFlashLoadNT2(const uint2* p) {
+  const uint64_t raw = __builtin_nontemporal_load(reinterpret_cast<const uint64_t*>(p));
+  return make_uint2(static_cast<uint32_t>(raw), static_cast<uint32_t>(raw >> 32));
+}
+
+__global__ void __launch_bounds__(256) DFlashQuantizeBf16ToQ4Kernel(const uint16_t* __restrict__ w_bf16,
+                                                                    int O, int I,
+                                                                    uint2* __restrict__ words_out,
+                                                                    __half* __restrict__ scales_out) {
+  const int row = blockIdx.x;
+  if (row >= O) return;
+  const int G = I / kDFlashQ4GroupSize;
+  const int C = I / 16;  // uint2 chunks per row (= 4 * G)
+  const uint4* w_row_u4 = reinterpret_cast<const uint4*>(w_bf16 + (size_t)row * I);
+
+  for (int g = threadIdx.x; g < G; g += 256) {
+    float amax = 0.f;
+    bool ok = true;
+#pragma unroll
+    for (int wi = 0; wi < 8; ++wi) {
+      const uint4 raw = w_row_u4[g * 8 + wi];
+      const uint32_t u[4] = {raw.x, raw.y, raw.z, raw.w};
+#pragma unroll
+      for (int jj = 0; jj < 4; ++jj) {
+        const float v0 = __uint_as_float(u[jj] << 16);
+        const float v1 = __uint_as_float(u[jj] & 0xFFFF0000u);
+        if (!isfinite(v0) || !isfinite(v1)) ok = false;
+        amax = fmaxf(amax, fmaxf(fabsf(v0), fabsf(v1)));
+      }
+    }
+
+    __half sc_h = __float2half(0.f);
+    float sc = 0.f;
+    if (ok && amax > 0.f) {
+      sc_h = __float2half(amax / float(kDFlashQ4MaxAbs));
+      sc = __half2float(sc_h);
+      if (!(sc > 0.f) || !isfinite(sc)) {
+        sc_h = __float2half(0.f);
+        sc = 0.f;
+      }
+    }
+    const float inv_s = (sc > 0.f) ? (1.f / sc) : 0.f;
+
+    auto q4 = [&](float f) -> uint32_t {
+      return sc > 0.f ? uint32_t(int(fminf(fmaxf(rintf(f * inv_s), -7.f), 7.f)) + 8) : 8u;
+    };
+#pragma unroll
+    for (int ch = 0; ch < 4; ++ch) {
+      uint32_t packed[2];
+#pragma unroll
+      for (int half = 0; half < 2; ++half) {
+        const uint4 r = w_row_u4[g * 8 + ch * 2 + half];
+        const uint32_t u0 = q4(__uint_as_float(r.x << 16));
+        const uint32_t u1 = q4(__uint_as_float(r.x & 0xFFFF0000u));
+        const uint32_t u2 = q4(__uint_as_float(r.y << 16));
+        const uint32_t u3 = q4(__uint_as_float(r.y & 0xFFFF0000u));
+        const uint32_t u4 = q4(__uint_as_float(r.z << 16));
+        const uint32_t u5 = q4(__uint_as_float(r.z & 0xFFFF0000u));
+        const uint32_t u6 = q4(__uint_as_float(r.w << 16));
+        const uint32_t u7 = q4(__uint_as_float(r.w & 0xFFFF0000u));
+        packed[half] = u0 | (u2 << 4) | (u4 << 8) | (u6 << 12) |
+                       (u1 << 16) | (u3 << 20) | (u5 << 24) | (u7 << 28);
+      }
+      words_out[(size_t)row * C + g * 4 + ch] = make_uint2(packed[0], packed[1]);
+    }
+    scales_out[(size_t)row * G + g] = sc_h;
+  }
+}
+
+template <int NR>
+__device__ __forceinline__ void DFlashQ4Accum16(const uint2 w2, float scale,
+                                                const uint4 xs_lo[NR][32], const uint4 xs_hi[NR][32],
+                                                int lane, float (&acc)[NR]) {
+  const __half2 bias = __float2half2_rn(1032.f);
+  const __half2 w0 = __hsub2(__builtin_bit_cast(__half2, (w2.x & 0x000F000Fu) | 0x64006400u), bias);
+  const __half2 w1 = __hsub2(__builtin_bit_cast(__half2, ((w2.x >> 4) & 0x000F000Fu) | 0x64006400u), bias);
+  const __half2 w2h = __hsub2(__builtin_bit_cast(__half2, ((w2.x >> 8) & 0x000F000Fu) | 0x64006400u), bias);
+  const __half2 w3 = __hsub2(__builtin_bit_cast(__half2, ((w2.x >> 12) & 0x000F000Fu) | 0x64006400u), bias);
+  const __half2 w4 = __hsub2(__builtin_bit_cast(__half2, (w2.y & 0x000F000Fu) | 0x64006400u), bias);
+  const __half2 w5 = __hsub2(__builtin_bit_cast(__half2, ((w2.y >> 4) & 0x000F000Fu) | 0x64006400u), bias);
+  const __half2 w6 = __hsub2(__builtin_bit_cast(__half2, ((w2.y >> 8) & 0x000F000Fu) | 0x64006400u), bias);
+  const __half2 w7 = __hsub2(__builtin_bit_cast(__half2, ((w2.y >> 12) & 0x000F000Fu) | 0x64006400u), bias);
+
+#pragma unroll
+  for (int r = 0; r < NR; ++r) {
+    const uint4 lo = xs_lo[r][lane];
+    const uint4 hi = xs_hi[r][lane];
+    float part = 0.f;
+    part = crucible::Dot2(w0, __builtin_bit_cast(__half2, lo.x), part);
+    part = crucible::Dot2(w1, __builtin_bit_cast(__half2, lo.y), part);
+    part = crucible::Dot2(w2h, __builtin_bit_cast(__half2, lo.z), part);
+    part = crucible::Dot2(w3, __builtin_bit_cast(__half2, lo.w), part);
+    part = crucible::Dot2(w4, __builtin_bit_cast(__half2, hi.x), part);
+    part = crucible::Dot2(w5, __builtin_bit_cast(__half2, hi.y), part);
+    part = crucible::Dot2(w6, __builtin_bit_cast(__half2, hi.z), part);
+    part = crucible::Dot2(w7, __builtin_bit_cast(__half2, hi.w), part);
+    acc[r] = fmaf(part, scale, acc[r]);
+    __builtin_amdgcn_sched_barrier(0);
+  }
+}
+
+template <int NR, int kWaves, bool kRoundOut>
+__global__ void __launch_bounds__(kWaves * 32) DFlashQ4GemvKernel(const uint2* __restrict__ words,
+                                                                  const __half* __restrict__ scales,
+                                                                  const float* __restrict__ x, int ldx,
+                                                                  int O, int I, int R,
+                                                                  float* __restrict__ out) {
+  __shared__ uint4 xs_lo[2][NR][32];
+  __shared__ uint4 xs_hi[2][NR][32];
+
+  const int tid = threadIdx.x;
+  const int lane = tid & 31;
+  const int wave = tid >> 5;
+  const int o = blockIdx.x * kWaves + wave;
+  const bool valid_o = (o < O);
+  const int C = I >> 4;
+  const int G = I >> 6;
+  const int n_tiles = I >> 9;
+  const int g_lane = lane >> 2;
+  const uint2* w_row = valid_o ? (words + (size_t)o * C) : nullptr;
+  const __half* s_row = valid_o ? (scales + (size_t)o * G) : nullptr;
+
+  float acc[NR];
+#pragma unroll
+  for (int r = 0; r < NR; ++r) acc[r] = 0.f;
+
+  DFlashQ8StageXTile<NR, kWaves>(x, ldx, 0, R, wave, lane, xs_lo[0], xs_hi[0]);
+  uint2 w_cur = valid_o ? DFlashLoadNT2(w_row + lane) : make_uint2(0u, 0u);
+  float s_cur = valid_o ? __half2float(s_row[g_lane]) : 0.f;
+
+#pragma nounroll
+  for (int t = 0; t < n_tiles; ++t) {
+    __syncthreads();
+    const int buf = t & 1;
+    uint2 w_next = make_uint2(0u, 0u);
+    float s_next = 0.f;
+    if (t + 1 < n_tiles) {
+      const int nt = t + 1;
+      DFlashQ8StageXTile<NR, kWaves>(x, ldx, nt * kDFlashQ4TileK, R, wave, lane,
+                                     xs_lo[buf ^ 1], xs_hi[buf ^ 1]);
+      if (valid_o) {
+        w_next = DFlashLoadNT2(w_row + nt * 32 + lane);
+        s_next = __half2float(s_row[nt * 8 + g_lane]);
+      }
+    }
+    if (valid_o) DFlashQ4Accum16<NR>(w_cur, s_cur, xs_lo[buf], xs_hi[buf], lane, acc);
+    w_cur = w_next;
+    s_cur = s_next;
+  }
+
+  if (valid_o) {
+#pragma unroll
+    for (int r = 0; r < NR; ++r) {
+      if (r >= R) break;
+      const float v = WaveSum(acc[r]);
+      if (lane == 0) out[(size_t)r * O + o] = kRoundOut ? DFlashRoundBf16(v) : v;
+    }
+  }
+}
+
+// Fused Hybrid Q4_64 (Q) + Q8_64 (K, V) projection for ForwardBlock (1..8 rows per chunk, uniform per-WG branch).
+template <int NR>
+__global__ void __launch_bounds__(256) DFlashQ4Q8FusedQkvKernel(
+    const uint2* __restrict__ wq4, const __half* __restrict__ sq4,
+    const uint4* __restrict__ wk8, const __half* __restrict__ sk8,
+    const uint4* __restrict__ wv8, const __half* __restrict__ sv8,
+    const float* __restrict__ x, int R,
+    float* __restrict__ yq, float* __restrict__ yk, float* __restrict__ yv) {
+  constexpr int kO_Q = 2048, kO_KV = 256;
+  constexpr int kC = 2048 >> 4;
+  constexpr int kG = 2048 >> 6;
+  constexpr int kTiles = 2048 >> 9;
+  __shared__ uint4 xs_lo[2][NR][32];
+  __shared__ uint4 xs_hi[2][NR][32];
+
+  const int tid = threadIdx.x;
+  const int lane = tid & 31;
+  const int wave = tid >> 5;
+  const int g_lane = lane >> 2;
+  const int g_row = blockIdx.x * 8 + wave;
+  const bool is_q = (blockIdx.x < kO_Q / 8);
+
+  float acc[NR];
+#pragma unroll
+  for (int r = 0; r < NR; ++r) acc[r] = 0.f;
+
+  DFlashQ8StageXTile<NR, 8>(x, 2048, 0, R, wave, lane, xs_lo[0], xs_hi[0]);
+
+  if (is_q) {
+    const uint2* w_row = wq4 + (size_t)g_row * kC;
+    const __half* s_row = sq4 + (size_t)g_row * kG;
+    uint2 w_cur = DFlashLoadNT2(w_row + lane);
+    float s_cur = __half2float(s_row[g_lane]);
+#pragma nounroll
+    for (int t = 0; t < kTiles; ++t) {
+      __syncthreads();
+      const int buf = t & 1;
+      uint2 w_next = make_uint2(0u, 0u);
+      float s_next = 0.f;
+      if (t + 1 < kTiles) {
+        const int nt = t + 1;
+        DFlashQ8StageXTile<NR, 8>(x, 2048, nt * kDFlashQ4TileK, R, wave, lane,
+                                  xs_lo[buf ^ 1], xs_hi[buf ^ 1]);
+        w_next = DFlashLoadNT2(w_row + nt * 32 + lane);
+        s_next = __half2float(s_row[nt * 8 + g_lane]);
+      }
+      DFlashQ4Accum16<NR>(w_cur, s_cur, xs_lo[buf], xs_hi[buf], lane, acc);
+      w_cur = w_next;
+      s_cur = s_next;
+    }
+#pragma unroll
+    for (int r = 0; r < NR; ++r) {
+      if (r >= R) break;
+      const float v = WaveSum(acc[r]);
+      if (lane == 0) yq[(size_t)r * kO_Q + g_row] = v;
+    }
+  } else {
+    const bool is_v = (g_row >= kO_Q + kO_KV);
+    const int local_o = is_v ? (g_row - kO_Q - kO_KV) : (g_row - kO_Q);
+    const uint4* w_row = (is_v ? wv8 : wk8) + (size_t)local_o * kC;
+    const __half* s_row = (is_v ? sv8 : sk8) + (size_t)local_o * kG;
+    float* y_ptr = is_v ? yv : yk;
+    uint4 w_cur = LoadNT(w_row + lane);
+    float s_cur = __half2float(s_row[g_lane]);
+#pragma nounroll
+    for (int t = 0; t < kTiles; ++t) {
+      __syncthreads();
+      const int buf = t & 1;
+      uint4 w_next = make_uint4(0u, 0u, 0u, 0u);
+      float s_next = 0.f;
+      if (t + 1 < kTiles) {
+        const int nt = t + 1;
+        DFlashQ8StageXTile<NR, 8>(x, 2048, nt * kDFlashQ8TileK, R, wave, lane,
+                                  xs_lo[buf ^ 1], xs_hi[buf ^ 1]);
+        w_next = LoadNT(w_row + nt * 32 + lane);
+        s_next = __half2float(s_row[nt * 8 + g_lane]);
+      }
+      DFlashQ8Accum16<NR>(w_cur, s_cur, xs_lo[buf], xs_hi[buf], lane, acc);
+      w_cur = w_next;
+      s_cur = s_next;
+    }
+#pragma unroll
+    for (int r = 0; r < NR; ++r) {
+      if (r >= R) break;
+      const float v = WaveSum(acc[r]);
+      if (lane == 0) y_ptr[(size_t)r * kO_KV + local_o] = v;
+    }
+  }
+}
+
+// Fused Q4_64 Gate+Up SwiGLU (O=6144, I=2048, 1..8 rows per chunk, 16 KB double-buffered LDS, SCRATCH=0).
+template <int NR>
+__global__ void __launch_bounds__(256) DFlashQ4GateUpSwigluKernel(
+    const uint2* __restrict__ wg, const __half* __restrict__ sg,
+    const uint2* __restrict__ wu, const __half* __restrict__ su,
+    const float* __restrict__ x, int O, int R, float* __restrict__ out) {
+  constexpr int kC = 2048 >> 4;
+  constexpr int kG = 2048 >> 6;
+  constexpr int kTiles = 2048 >> 9;
+  __shared__ uint4 xs_lo[2][NR][32];
+  __shared__ uint4 xs_hi[2][NR][32];
+
+  const int tid = threadIdx.x;
+  const int lane = tid & 31;
+  const int wave = tid >> 5;
+  const int g_lane = lane >> 2;
+  const int o = blockIdx.x * 8 + wave;
+  const bool valid_o = (o < O);
+  const uint2* wg_row = valid_o ? (wg + (size_t)o * kC) : nullptr;
+  const uint2* wu_row = valid_o ? (wu + (size_t)o * kC) : nullptr;
+  const __half* sg_row = valid_o ? (sg + (size_t)o * kG) : nullptr;
+  const __half* su_row = valid_o ? (su + (size_t)o * kG) : nullptr;
+
+  float acc_g[NR];
+  float acc_u[NR];
+#pragma unroll
+  for (int r = 0; r < NR; ++r) acc_g[r] = 0.f, acc_u[r] = 0.f;
+
+  DFlashQ8StageXTile<NR, 8>(x, 2048, 0, R, wave, lane, xs_lo[0], xs_hi[0]);
+  uint2 wg_cur = valid_o ? DFlashLoadNT2(wg_row + lane) : make_uint2(0u, 0u);
+  uint2 wu_cur = valid_o ? DFlashLoadNT2(wu_row + lane) : make_uint2(0u, 0u);
+  float sg_cur = valid_o ? __half2float(sg_row[g_lane]) : 0.f;
+  float su_cur = valid_o ? __half2float(su_row[g_lane]) : 0.f;
+
+#pragma nounroll
+  for (int t = 0; t < kTiles; ++t) {
+    __syncthreads();
+    const int buf = t & 1;
+    uint2 wg_next = make_uint2(0u, 0u), wu_next = make_uint2(0u, 0u);
+    float sg_next = 0.f, su_next = 0.f;
+    if (t + 1 < kTiles) {
+      const int nt = t + 1;
+      DFlashQ8StageXTile<NR, 8>(x, 2048, nt * kDFlashQ4TileK, R, wave, lane,
+                                xs_lo[buf ^ 1], xs_hi[buf ^ 1]);
+      if (valid_o) {
+        wg_next = DFlashLoadNT2(wg_row + nt * 32 + lane);
+        wu_next = DFlashLoadNT2(wu_row + nt * 32 + lane);
+        sg_next = __half2float(sg_row[nt * 8 + g_lane]);
+        su_next = __half2float(su_row[nt * 8 + g_lane]);
+      }
+    }
+    if (valid_o) {
+      DFlashQ4Accum16<NR>(wg_cur, sg_cur, xs_lo[buf], xs_hi[buf], lane, acc_g);
+      DFlashQ4Accum16<NR>(wu_cur, su_cur, xs_lo[buf], xs_hi[buf], lane, acc_u);
+    }
+    wg_cur = wg_next; wu_cur = wu_next;
+    sg_cur = sg_next; su_cur = su_next;
+  }
+
+  if (valid_o) {
+#pragma unroll
+    for (int r = 0; r < NR; ++r) {
+      if (r >= R) break;
+      const float gv = WaveSum(acc_g[r]);
+      const float uv = WaveSum(acc_u[r]);
+      if (lane == 0) {
+        const float silu = gv / (1.f + __expf(-gv));
+        out[(size_t)r * O + o] = silu * uv;
+      }
+    }
+  }
+}
+
+template <bool kRoundOut = false>
+inline void LaunchDFlashQ4Linear(const DFlashQ4Matrix& W, const float* x_fp32, int ldx,
+                                 float* out, int R, hipStream_t stream = nullptr) {
+  if (R <= 0) return;
+  assert(W.I % kDFlashQ4TileK == 0);
+  for (int r0 = 0; r0 < R; r0 += 8) {
+    const int n = std::min(8, R - r0);
+    const float* xc = x_fp32 + (size_t)r0 * ldx;
+    float* yc = out + (size_t)r0 * W.O;
+    if (W.O <= 512) {
+      const int blocks = (W.O + 3) / 4;
+      if (n <= 4) DFlashQ4GemvKernel<4, 4, kRoundOut><<<blocks, 128, 0, stream>>>(W.words, W.scales, xc, ldx, W.O, W.I, n, yc);
+      else DFlashQ4GemvKernel<8, 4, kRoundOut><<<blocks, 128, 0, stream>>>(W.words, W.scales, xc, ldx, W.O, W.I, n, yc);
+    } else {
+      const int blocks = (W.O + 7) / 8;
+      if (n <= 4) DFlashQ4GemvKernel<4, 8, kRoundOut><<<blocks, 256, 0, stream>>>(W.words, W.scales, xc, ldx, W.O, W.I, n, yc);
+      else DFlashQ4GemvKernel<8, 8, kRoundOut><<<blocks, 256, 0, stream>>>(W.words, W.scales, xc, ldx, W.O, W.I, n, yc);
+    }
+  }
+}
+
+inline void LaunchDFlashQ4Q8FusedQkv(const DFlashQ4Matrix& Wq, const DFlashQ8Matrix& Wk, const DFlashQ8Matrix& Wv,
+                                     const float* x_fp32, int R, float* yq, float* yk, float* yv,
+                                     hipStream_t stream = nullptr) {
+  for (int r0 = 0; r0 < R; r0 += 8) {
+    const int n = std::min(8, R - r0);
+    const float* xc = x_fp32 + (size_t)r0 * 2048;
+    float* yqc = yq + (size_t)r0 * 2048;
+    float* ykc = yk + (size_t)r0 * 256;
+    float* yvc = yv + (size_t)r0 * 256;
+    if (n <= 4)
+      DFlashQ4Q8FusedQkvKernel<4><<<(2048 + 256 + 256) / 8, 256, 0, stream>>>(
+          Wq.words, Wq.scales, Wk.words, Wk.scales, Wv.words, Wv.scales, xc, n, yqc, ykc, yvc);
+    else
+      DFlashQ4Q8FusedQkvKernel<8><<<(2048 + 256 + 256) / 8, 256, 0, stream>>>(
+          Wq.words, Wq.scales, Wk.words, Wk.scales, Wv.words, Wv.scales, xc, n, yqc, ykc, yvc);
+  }
+}
+
+inline void LaunchDFlashQ4GateUpSwiglu(const DFlashQ4Matrix& Wg, const DFlashQ4Matrix& Wu,
+                                       const float* x_fp32, int R, float* out,
+                                       hipStream_t stream = nullptr) {
+  for (int r0 = 0; r0 < R; r0 += 8) {
+    const int n = std::min(8, R - r0);
+    const float* xc = x_fp32 + (size_t)r0 * 2048;
+    float* yc = out + (size_t)r0 * Wg.O;
+    if (n <= 4)
+      DFlashQ4GateUpSwigluKernel<4><<<(Wg.O + 7) / 8, 256, 0, stream>>>(
+          Wg.words, Wg.scales, Wu.words, Wu.scales, xc, Wg.O, n, yc);
+    else
+      DFlashQ4GateUpSwigluKernel<8><<<(Wg.O + 7) / 8, 256, 0, stream>>>(
+          Wg.words, Wg.scales, Wu.words, Wu.scales, xc, Wg.O, n, yc);
+  }
 }
 
 #endif  // __HIPCC__

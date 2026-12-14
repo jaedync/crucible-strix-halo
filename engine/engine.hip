@@ -487,33 +487,38 @@ class Engine {
   }
   // On the EXL3 block head the entire diffusion pass, vocabulary projection, rescoring and
   // transition walk need one launch and one readback. Verification remains target-only.
-  qwen4::DFlashSelection ReplayDFlash(int slot, qwen4::DFlashStep step) {
-    const int rows = qwen4::kDFlashProposals;
+  qwen4::DFlashSelection ReplayDFlash(int slot, qwen4::DFlashStep step, int block_size = qwen4::kDFlashBlock) {
+    const int B = std::clamp(block_size, qwen4::kDFlashBlock, qwen4::kDFlashMaxBlock);
+    const int rows = B - 1;
     const Group& hg = PlansFor(rows).head;
     const int width = draft_q_->Vocabulary();
-    const auto stream = draft_graph_.Replay({slot, dflash2_->Splits(step), width}, step,
+    const auto stream = draft_graph_.Replay({slot, dflash2_->Splits(step), width, B}, step,
         [&](hipStream_t capture, qwen4::DFlashStep params) {
-          dflash2_->ForwardBlock(m_.embed, nullptr, true, slot, params, x_, capture);
+          dflash2_->ForwardBlock(m_.embed, nullptr, true, slot, params, x_, capture, {}, B);
           LinInKernel<<<(hg.nin + 7) / 8, 256, 0, capture>>>(hg.d_jobs, hg.d_in, hg.nin);
           draft_q_->Score(hg.jobs[0].xh, rows, logits_, draft_blocks_, nullptr, capture);
-          dflash2_->LaunchSelector(x_, logits_, width, width, draft_blocks_, params, capture);
+          dflash2_->LaunchSelector(x_, logits_, width, width, draft_blocks_, params, capture, -1, rows);
         });
-    return dflash2_->ReadSelection(stream);
+    return dflash2_->ReadSelection(stream, rows);
   }
   std::array<qwen4::DFlashSelection, 2> DFlashPair(int slot, int token, int other, int other_token) {
     SelectStream(slot);
     const int other_pos = int(sequences_.at(other)->hist.size());
     const qwen4::DFlashPartner peer{other, dflash2_->Step(other, other_pos, other_token)};
-    return qwen4::DFlashUnpackPair(DFlashDraft(token, int(Length()), false, peer));
+    return qwen4::DFlashUnpackPair(DFlashDraft(token, int(Length()), false, peer, qwen4::kDFlashBlock));
   }
-  qwen4::DFlashSelection DFlashDraft(int anchor_tok, int cur_pos, bool full_head, qwen4::DFlashPartner peer = {}) {
+  qwen4::DFlashSelection DFlashDraft(int anchor_tok, int cur_pos, bool full_head, qwen4::DFlashPartner peer = {},
+                                     int block_size = qwen4::kDFlashBlock) {
     const int slot = ActiveStream();
+    const int B = peer.slot >= 0 ? qwen4::kDFlashBlock
+                                 : std::clamp(block_size, qwen4::kDFlashBlock, qwen4::kDFlashMaxBlock);
+    const int proposals = B - 1;
     const auto step = dflash2_->Step(slot, cur_pos, anchor_tok);
     if (peer.slot < 0 && !prof_ && !full_head && draft_blocks_ && draft_q_ && !m_.head.IsBf16())
-      return ReplayDFlash(slot, step);
+      return ReplayDFlash(slot, step, B);
     profile_scope_ = "dflash2:";
     Mark("start");
-    dflash2_->ForwardBlock(m_.embed, nullptr, true, slot, step, x_, nullptr, peer);
+    dflash2_->ForwardBlock(m_.embed, nullptr, true, slot, step, x_, nullptr, peer, B);
     Mark("dflash_body");
     const bool block_head = draft_blocks_ && !full_head;
     const bool bf16_q_head = m_.head.IsBf16() && block_head && bf16_draft_q_;
@@ -522,36 +527,37 @@ class Engine {
     const int* b_ids = nullptr;
     if (m_.head.IsBf16()) {
       if (bf16_q_head) {
-        bf16_draft_q_->Score(x_, xh_, qwen4::kDFlashProposals, logits_, draft_blocks_, nullptr);
+        bf16_draft_q_->Score(x_, xh_, proposals, logits_, draft_blocks_, nullptr);
         stride = draft_head_.O;
         V = draft_head_.O;
         b_ids = draft_blocks_;
       } else {
         qwen4::LaunchBf16Linear(m_.head.bf16, kVocab, kHidden, x_, kHidden, logits_, kVocab, nullptr,
-                                qwen4::kDFlashProposals, false, false);
+                                proposals, false, false);
         if (lm_head_lora_.dev.Valid())
           crucible::LaunchLmHeadLoraAdd(lm_head_lora_.dev, x_, kHidden, logits_, kVocab, lm_head_lora_.mid,
-                                        qwen4::kDFlashProposals, 0);
+                                        proposals, 0);
       }
     } else if (exl3_q_head) {
-      const Group& hg = PlansFor(qwen4::kDFlashProposals).head;
+      const Group& hg = PlansFor(proposals).head;
       LinInKernel<<<(hg.nin + 7) / 8, 256>>>(hg.d_jobs, hg.d_in, hg.nin);
-      draft_q_->Score(hg.jobs[0].xh, qwen4::kDFlashProposals, logits_, draft_blocks_, nullptr);
+      draft_q_->Score(hg.jobs[0].xh, proposals, logits_, draft_blocks_, nullptr);
       stride = draft_head_.O;
       V = draft_head_.O;
       b_ids = draft_blocks_;
     } else {
-      const Plans& P7 = PlansFor(qwen4::kDFlashProposals);
+      const Plans& P7 = PlansFor(proposals);
       lookahead_.Start(P7.policy);
       RunGroup(P7.head, true, true);
       lookahead_.Stop();
       if (lm_head_lora_.dev.Valid())
         crucible::LaunchLmHeadLoraAdd(lm_head_lora_.dev, x_, kHidden, logits_, kVocab, lm_head_lora_.mid,
-                                      qwen4::kDFlashProposals, 0);
+                                      proposals, 0);
     }
     Mark("dflash_head");
-    dflash2_->LaunchSelector(x_, logits_, stride, V, b_ids, step, nullptr, peer.slot < 0 ? -1 : peer.step.anchor);
-    auto out = dflash2_->ReadSelection();
+    dflash2_->LaunchSelector(x_, logits_, stride, V, b_ids, step, nullptr, peer.slot < 0 ? -1 : peer.step.anchor,
+                             proposals);
+    auto out = dflash2_->ReadSelection(nullptr, proposals);
     Mark("dflash_select");
     Collect();
     return out;
@@ -739,13 +745,6 @@ class Engine {
                    [&](int l) { Block(l, m_.L[l], P.L[l], R, pos0, replay, commit); },
                    [&](int l) {
                      Dump(dump, l + 1, R);
-#ifdef QWEN4_MODEL_TARGET
-                     if (dflash2_ && qwen4::DFlashAuxSlot(l) >= 0) {
-                       if (prof_) Mark("before_tap");
-                       dflash2_->CaptureLayer(l, H_, kWide, R);
-                       if (prof_) Mark("dflash_tap");
-                     }
-#endif
                    });
 #ifdef QWEN4_MODEL_TARGET
     if (dflash2_ && commit == R) DFlashCommit(pos0, R);
@@ -2026,6 +2025,14 @@ class Engine {
         PersistentGdnOn() && !abl_attn && loop_active_passes_ == 0) {
       PersistentGdnSide(li, L, G, pos0);
       Mark("gdn_side");
+#ifdef QWEN4_MODEL_TARGET
+      // PersistentGdnKernel writes L.hca's exact mixed output to x_ and does not overwrite it before BlockMoe.
+      if (li > 0 && dflash2_ && qwen4::DFlashAuxSlot(li - 1) >= 0) {
+        if (prof_) Mark("before_tap");
+        dflash2_->CaptureMixed(li - 1, x_, 1, false, false);
+        if (prof_) Mark("dflash_tap");
+      }
+#endif
       BlockMoe(li, L, G, R);
       return;
     }
@@ -2180,6 +2187,14 @@ class Engine {
     const float* const abl_attn = AblAttn(li);
     HcRead(L.hca, R, true);
     Mark("hc_mix");
+#ifdef QWEN4_MODEL_TARGET
+    // Exact %next_mixed DFlash2 feature tap: layer[l+1].hca output x_[R, 2048] for l in {19, 23, 27, 31, 35}.
+    if (li > 0 && li < kLayers && dflash2_ && qwen4::DFlashAuxSlot(li - 1) >= 0) {
+      if (prof_) Mark("before_tap");
+      dflash2_->CaptureMixed(li - 1, x_, R, false, false);
+      if (prof_) Mark("dflash_tap");
+    }
+#endif
 #ifdef QWEN4_MODEL_TARGET
     const bool bf16_attn = L.attn ? L.qsa.q.IsBf16() : L.gdn.qkv.IsBf16();
     if (bf16_attn) {
@@ -4332,6 +4347,7 @@ class Engine {
   std::unique_ptr<qwen4::Bf16DraftQuantHead> bf16_draft_q_;
   std::unique_ptr<qwen4::DFlash2Drafter> dflash2_;
   qwen4::DFlashGraphRuntime draft_graph_;
+  int prefill_draft_skip_ = 0;
 #endif
   std::vector<int64_t> ple_host_rows_;
   // Destroyed before the rows and the stages: a forward that threw between
