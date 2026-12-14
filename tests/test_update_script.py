@@ -566,7 +566,7 @@ def test_the_marker_is_gone_after_a_good_update_and_after_a_failed_build(repo):
 def test_a_kill_after_the_checkout_and_before_the_build_is_healed_by_the_next_run(repo):
     stopped_update(repo)
     marker = (repo.work / "build/update-running").read_text()
-    assert marker == "v0.22.1\n1\n"
+    assert marker == "v0.22.1\n1\n0\n"
     assert repo.binary() == "binary 0.22.1"  # the checkout is new, the binary is the old one: do not start a server now
     healed = repo.run(**OFFLINE)
     assert "stopped before it finished" in healed.stdout
@@ -695,3 +695,52 @@ def test_a_kill_after_the_linker_removed_the_old_binary_restores_the_previous_on
     repo.run(**OFFLINE)
     assert repo.tag_of_head() == "v0.22.1" and repo.binary() == "binary 0.22.1"
     assert repo.run().returncode == 0 and repo.binary() == "binary 0.22.2"
+
+
+def test_selftest_cpu_accepts_format2_release_bundle_and_rejects_version_mismatch(tmp_path):
+    from bundle_fakes import PLUGINS, write_bundle
+    import sys
+
+    sys.path.insert(0, str(ROOT / "tools"))
+    from crucible_cli import bundle
+
+    selftest = load_selftest()
+    root = selftest_root(tmp_path, version="0.44.26")
+    (root / "build/lib").mkdir(parents=True)
+    (root / "build/engine").mkdir(parents=True)
+    server = f'#!/bin/sh\nif [ "$1" = "--version" ]; then echo "crucible 0.44.26"; exit 0; fi\n'.encode()
+    rel_dir = tmp_path / "rel"
+    rel_dir.mkdir()
+    arc = write_bundle(rel_dir, "v0.44.26", "a" * 40, server)
+    manifest = bundle.verify(arc, "v0.44.26", "a" * 40,
+                             lambda name: (root / "build" / (name if name == "crucible" else f"lib/{name}")).open("wb"))
+    for name in bundle.FILES:
+        bundle.installed_path(root / "build", name).chmod(0o755)
+    (root / "build/engine/release.json").write_text(json.dumps({**manifest, "format": 2, "asset": arc.name}) + "\n")
+    assert not (root / "build/engine/crucible").exists()
+    assert selftest.cpu("0.44.26", root, root / "build/engine/crucible") == 0
+    assert selftest.cpu("0.44.27", root, root / "build/engine/crucible") == 1
+
+
+def test_update_sh_backs_up_and_restores_build_crucible_and_passes_engine_crucible_to_default_make(repo):
+    release(repo.origin, "v0.22.2", behavior="build-fail")
+    repo.clone("v0.22.1")
+    srv = repo.work / "build/crucible"
+    srv.write_text("server 0.22.1\n")
+    srv.chmod(0o755)
+    # Overwrite make to clobber build/crucible before failing.
+    repo.make.write_text("#!/bin/sh\necho broken > build/crucible\nrm -f build/engine/crucible\nexit 1\n")
+    done = repo.run()
+    assert done.returncode == 1
+    assert srv.read_text() == "server 0.22.1\n"
+    assert not (repo.work / "build/crucible.prev").exists()
+
+    # Default CRUCIBLE_MAKE=make passes `engine crucible`.
+    args_log = repo.tmp / "make.args"
+    make_shim = repo.bin / "make"
+    make_shim.write_text(f'#!/bin/sh\necho "$*" > "{args_log}"\nmkdir -p build/engine\necho ok > build/engine/crucible\necho ok > build/crucible\n')
+    make_shim.chmod(0o755)
+    release(repo.origin, "v0.22.3")
+    done = repo.run(CRUCIBLE_MAKE="make")
+    assert done.returncode == 0, done.stderr
+    assert args_log.read_text().strip() == "engine crucible"

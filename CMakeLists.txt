@@ -101,6 +101,12 @@ target_compile_definitions(qwen4_moe_sg_stage_test PRIVATE QWEN4_MODEL_TARGET=1)
 target_compile_options(qwen4_moe_sg_stage_test PRIVATE -O2 -UNDEBUG)
 add_test(NAME qwen4_moe_sg_stage_test COMMAND qwen4_moe_sg_stage_test)
 
+add_executable(qwen4_2x_kernels_host_test tests/qwen4_2x_kernels_host_test.cpp)
+target_link_libraries(qwen4_2x_kernels_host_test PRIVATE crucible_host Threads::Threads)
+target_compile_definitions(qwen4_2x_kernels_host_test PRIVATE QWEN4_MODEL_TARGET=1)
+target_compile_options(qwen4_2x_kernels_host_test PRIVATE -O2 -UNDEBUG)
+add_test(NAME qwen4_2x_kernels_host_test COMMAND qwen4_2x_kernels_host_test)
+
 add_executable(moe_alpha_norm_test tests/moe_alpha_norm_test.cpp)
 target_link_libraries(moe_alpha_norm_test PRIVATE crucible_host Threads::Threads)
 target_compile_definitions(moe_alpha_norm_test PRIVATE QWEN4_MODEL_TARGET=1)

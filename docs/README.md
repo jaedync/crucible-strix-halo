@@ -41,7 +41,7 @@ Each module also has a charter `README.md` in its directory.
 - Image input, opt-in with `--vision`. No video.
 - EXL3 packs from 2.18 to 4.18 bits per weight load. The qualified packs are 3.05 and 4.05 ([changelog](../CHANGELOG.md)).
 - Opt-in 16-bit n-gram table, built with one command ([NGRAM16](NGRAM16.md)).
-- Update by hand with `make update`, with a rollback; an optional timer ([Updates](UPDATES.md)).
+- Update by hand with `./crucible update` (automatic rollback on failure) or an optional timer ([Updates](UPDATES.md)).
 - Hardware ceilings measured on the chip, and each speed claim names its ceiling ([calibration](CALIBRATION.md)).
 
 ## Limits

@@ -23,7 +23,7 @@
 namespace crucible::glm5next {
 
 // Unified linear weight reference (POD, no __global__ kernels so FFI and kernel TUs share it cleanly):
-//   k == 0         => dense FP32 [out_dim, in_dim] (+ optional bias [out_dim])
+//   k == 0         => dense FP32 (dense_w) or lossless FP16 (dense_w_f16) [out_dim, in_dim] (+ optional bias [out_dim])
 //   k in 2..8      => EXL3 mul1 integer width (8*k dwords/tile)
 //   k in {25, 35}  => EXL3 mul1 half-integer width (K2.5 = 20 dwords/tile, K3.5 = 28 dwords/tile)
 struct Glm5NextLinearRef {
@@ -35,9 +35,11 @@ struct Glm5NextLinearRef {
   const __half* svh = nullptr;
   const float* dense_w = nullptr;
   const float* bias = nullptr;
+  const __half* dense_w_f16 = nullptr;
 
   bool IsExl3() const noexcept { return k > 0 && tiles != nullptr; }
-  bool IsValid() const noexcept { return in_dim > 0 && out_dim > 0 && (IsExl3() || dense_w != nullptr); }
+  bool IsDenseF16() const noexcept { return !IsExl3() && dense_w_f16 != nullptr; }
+  bool IsValid() const noexcept { return in_dim > 0 && out_dim > 0 && (IsExl3() || dense_w != nullptr || dense_w_f16 != nullptr); }
 };
 
 struct Glm5NextExl3Scratch {
@@ -268,28 +270,43 @@ struct Glm5NextKdaRollbackBuffer : Glm5NextRollbackLayout {
   Glm5NextKdaRollbackBuffer& operator=(const Glm5NextKdaRollbackBuffer&) = delete;
 
   float* VerifyKdaConvPtr(int step_idx, size_t layer_idx) const noexcept {
-    if (step_idx < 0 || step_idx >= max_drafts_cap || layer_idx >= layer_to_kda_idx.size()) return nullptr;
+    if (step_idx != 0 || layer_idx >= layer_to_kda_idx.size() || !base) return nullptr;
     const int ki = layer_to_kda_idx[layer_idx];
     if (ki < 0 || conv_bytes == 0) return nullptr;
-    const size_t off = verify_snap_offset + static_cast<size_t>(step_idx) * verify_step_stride +
-                       static_cast<size_t>(ki) * per_kda_bytes;
+    const size_t off = verify_snap_offset + static_cast<size_t>(ki) * per_kda_bytes;
     return reinterpret_cast<float*>(base + off);
   }
 
   uint16_t* VerifyKdaStatePtr(int step_idx, size_t layer_idx) const noexcept {
-    if (step_idx < 0 || step_idx >= max_drafts_cap || layer_idx >= layer_to_kda_idx.size()) return nullptr;
+    if (step_idx != 0 || layer_idx >= layer_to_kda_idx.size() || !base) return nullptr;
     const int ki = layer_to_kda_idx[layer_idx];
     if (ki < 0) return nullptr;
-    const size_t off = verify_snap_offset + static_cast<size_t>(step_idx) * verify_step_stride +
-                       static_cast<size_t>(ki) * per_kda_bytes + Align256(conv_bytes);
+    const size_t off = verify_snap_offset + static_cast<size_t>(ki) * per_kda_bytes + Align256(conv_bytes);
     return reinterpret_cast<uint16_t*>(base + off);
   }
 
+  float* VerifyKdaRawQkvBasePtr(size_t layer_idx) const noexcept {
+    if (replay_steps <= 0 || layer_idx >= layer_to_kda_idx.size() || !base) return nullptr;
+    const int ki = layer_to_kda_idx[layer_idx];
+    if (ki < 0) return nullptr;
+    const size_t off = verify_kda_replay_offset + static_cast<size_t>(ki) * per_kda_replay_bytes;
+    return reinterpret_cast<float*>(base + off);
+  }
+
+  uint8_t* VerifyKdaReplayBasePtr(size_t layer_idx) const noexcept {
+    if (replay_steps <= 0 || layer_idx >= layer_to_kda_idx.size() || !base) return nullptr;
+    const int ki = layer_to_kda_idx[layer_idx];
+    if (ki < 0) return nullptr;
+    const size_t off = verify_kda_replay_offset + static_cast<size_t>(ki) * per_kda_replay_bytes +
+                       static_cast<size_t>(replay_steps) * kda_raw_qkv_stride;
+    return base + off;
+  }
+
   uint8_t* VerifyMlaBasePtr(size_t layer_idx) const noexcept {
-    if (layer_idx >= layer_to_mla_idx.size()) return nullptr;
+    if (layer_idx >= layer_to_mla_idx.size() || !base) return nullptr;
     const int mi = layer_to_mla_idx[layer_idx];
-    if (mi < 0 || !base) return nullptr;
-    const size_t off = verify_snap_offset + verify_mla_rel_offset + static_cast<size_t>(mi) * per_mla_bytes;
+    if (mi < 0) return nullptr;
+    const size_t off = verify_mla_offset + static_cast<size_t>(mi) * per_mla_bytes;
     return base + off;
   }
 
@@ -298,7 +315,7 @@ struct Glm5NextKdaRollbackBuffer : Glm5NextRollbackLayout {
     if (step_idx < 0 || step_idx >= max_drafts_cap || layer_idx >= layer_to_mla_idx.size()) return;
     const int mi = layer_to_mla_idx[layer_idx];
     if (mi < 0) return;
-    size_t off = verify_snap_offset + static_cast<size_t>(step_idx) * verify_step_stride + verify_mla_rel_offset +
+    size_t off = verify_mla_offset + static_cast<size_t>(step_idx) * verify_mla_step_stride +
                  static_cast<size_t>(mi) * per_mla_bytes;
     HIP_OK(hipMemcpyAsync(base + off, m.idx_tail_k, tail_bytes, hipMemcpyDeviceToDevice, stream));
     off += Align256(tail_bytes);
@@ -312,15 +329,18 @@ struct Glm5NextKdaRollbackBuffer : Glm5NextRollbackLayout {
     }
   }
 
-  // Zero-replay partial-rejection restore: restores trunk KDA + MLA indexer to the EXACT post-step-(step_idx) state
-  // (st.pos = saved_pos + step_idx + 1) in < 1 ms without re-running the 45-layer trunk!
+  // Host-visible direct restore for step_idx == 0 (all drafts rejected -> pure step-0 snapshot copy);
+  // step_idx >= 1 replays KDA steps 1..step_idx on GPU via Glm5NextRestoreVerifyStepGpu.
   void RestoreVerifyStep(int step_idx, Glm5NextDeviceState& st, const float* trunk_h_at_step,
                          hipStream_t stream = nullptr) const {
     if (step_idx < 0 || step_idx >= max_drafts_cap) {
       throw std::invalid_argument("glm5_next rollback: verify step_idx out of range");
     }
+    if (step_idx != 0 && !kda_layers.empty()) {
+      throw std::logic_error("glm5_next rollback: step_idx > 0 requires Glm5NextRestoreVerifyStepGpu replay");
+    }
     st.pos = saved_pos + step_idx + 1;
-    size_t off = verify_snap_offset + static_cast<size_t>(step_idx) * verify_step_stride;
+    size_t off = verify_snap_offset;
     for (size_t l : kda_layers) {
       if (conv_bytes > 0) {
         HIP_OK(hipMemcpyAsync(st.kda[l].conv_state, base + off, conv_bytes, hipMemcpyDeviceToDevice, stream));
@@ -329,17 +349,18 @@ struct Glm5NextKdaRollbackBuffer : Glm5NextRollbackLayout {
       HIP_OK(hipMemcpyAsync(st.kda[l].recurrent_state_bf16, base + off, state_bytes, hipMemcpyDeviceToDevice, stream));
       off += Align256(state_bytes);
     }
+    size_t moff = verify_mla_offset + static_cast<size_t>(step_idx) * verify_mla_step_stride;
     for (size_t l : mla_layers) {
       auto& m = st.mla[l];
-      HIP_OK(hipMemcpyAsync(m.idx_tail_k, base + off, tail_bytes, hipMemcpyDeviceToDevice, stream));
-      off += Align256(tail_bytes);
-      HIP_OK(hipMemcpyAsync(m.idx_tail_gate, base + off, tail_bytes, hipMemcpyDeviceToDevice, stream));
-      off += Align256(tail_bytes);
+      HIP_OK(hipMemcpyAsync(m.idx_tail_k, base + moff, tail_bytes, hipMemcpyDeviceToDevice, stream));
+      moff += Align256(tail_bytes);
+      HIP_OK(hipMemcpyAsync(m.idx_tail_gate, base + moff, tail_bytes, hipMemcpyDeviceToDevice, stream));
+      moff += Align256(tail_bytes);
       for (int bi = 0; bi < n_saved_blocks; ++bi) {
         const int blk = std::min(saved_tail_block + bi, saved_max_blocks - 1);
-        HIP_OK(hipMemcpyAsync(m.idx_kpool_bf16 + static_cast<size_t>(blk) * static_cast<size_t>(idx_dim), base + off,
+        HIP_OK(hipMemcpyAsync(m.idx_kpool_bf16 + static_cast<size_t>(blk) * static_cast<size_t>(idx_dim), base + moff,
                               pool_row_bytes, hipMemcpyDeviceToDevice, stream));
-        off += Align256(pool_row_bytes);
+        moff += Align256(pool_row_bytes);
       }
     }
     if (trunk_h_at_step && hidden_bytes > 0) {
@@ -592,7 +613,7 @@ struct Glm5NextDeviceWorkspace {
     bool last_row_only = false;
     hipGraphExec_t exec = nullptr;
   };
-  static constexpr int kMaxDecodeGraphs = 6;
+  static constexpr int kMaxDecodeGraphs = 16;
   DecodeGraphEntry decode_graphs[kMaxDecodeGraphs]{};
   int decode_graph_next = 0;
   hipStream_t graph_stream = nullptr;

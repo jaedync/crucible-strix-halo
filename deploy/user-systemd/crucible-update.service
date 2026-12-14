@@ -1,5 +1,5 @@
-# Template. Off until you install it (see "Updates" in the README). Nothing in the repository installs or enables it.
-# Replace @CHECKOUT@ with the folder of your clone; the install command in the README does it with sed.
+# Template. Off until you install it (see docs/UPDATES.md). Nothing in the repository installs or enables it.
+# Replace @CHECKOUT@ with the folder of your clone; the install command in docs/UPDATES.md does it with sed.
 [Unit]
 Description=Update Crucible to the newest release (./crucible update --yes --unattended)
 

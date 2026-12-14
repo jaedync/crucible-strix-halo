@@ -47,7 +47,7 @@ class ReleaseMakeTest(unittest.TestCase):
         self.installer(0)
         r = self.run_it()
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(self.calls(), ["make "])
+        self.assertEqual(self.calls(), ["make engine crucible"])
 
     def test_release_install_fetches_the_release_engine_and_skips_make(self):
         self.mark_release()
@@ -61,7 +61,7 @@ class ReleaseMakeTest(unittest.TestCase):
         self.installer(5)
         r = self.run_it()
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(self.calls()[-1], "make ")
+        self.assertEqual(self.calls()[-1], "make engine crucible")
         self.assertIn("builds the engine from source", r.stdout + r.stderr)
 
     def test_make_failure_is_passed_on(self):
@@ -73,7 +73,7 @@ class ReleaseMakeTest(unittest.TestCase):
     def test_no_installer_in_the_checkout_runs_make(self):
         self.mark_release()
         r = self.run_it()
-        self.assertEqual((r.returncode, self.calls()), (0, ["make "]))
+        self.assertEqual((r.returncode, self.calls()), (0, ["make engine crucible"]))
 
 
 class MakeTargetTest(unittest.TestCase):

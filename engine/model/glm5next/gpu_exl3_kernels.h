@@ -4180,6 +4180,20 @@ inline void LaunchGlm5NextLinearEx(const Glm5NextLinearRef& lin, const void* d_s
   const float* d_src = reinterpret_cast<const float*>(d_src_v);
   float* d_dst = reinterpret_cast<float*>(d_dst_v);
   if (!lin.IsExl3()) {
+    if (lin.IsDenseF16()) {
+      if (out_stride == lin.out_dim) {
+        LaunchGlm5NextLinearF16Impl(lin.dense_w_f16, lin.bias, d_src, n_tokens, lin.out_dim, lin.in_dim, d_dst, stream,
+                                    exact_decode || crucible::NumericsExact());
+      } else {
+        for (int t = 0; t < n_tokens; ++t) {
+          LaunchGlm5NextLinearF16Impl(lin.dense_w_f16, lin.bias, d_src + static_cast<size_t>(t) * lin.in_dim, 1,
+                                      lin.out_dim, lin.in_dim, d_dst + static_cast<size_t>(t) * out_stride, stream,
+                                      true);
+        }
+      }
+      HIP_OK(hipGetLastError());
+      return;
+    }
     const dim3 grid(static_cast<unsigned>((lin.out_dim + 7) / 8), static_cast<unsigned>(n_tokens));
     if (out_stride == lin.out_dim) {
       hipLaunchKernelGGL(Glm5NextLinearBiasKernel, grid, dim3(256), 0, stream,

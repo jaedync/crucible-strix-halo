@@ -19,7 +19,7 @@
 
 main() {
   set -u
-  local root remote make_cmd python prev_file hold_file running_file engine prev_engine
+  local root remote make_cmd python prev_file hold_file running_file engine prev_engine server prev_server
   root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P) || return 1  # git reports the physical path
   cd "$root" || return 1
   remote=${CRUCIBLE_UPDATE_REMOTE:-origin}
@@ -30,6 +30,8 @@ main() {
   running_file=build/update-running
   engine=build/engine/crucible
   prev_engine=build/engine/crucible.prev
+  server=build/crucible
+  prev_server=build/crucible.prev
 
   fail() { echo "update: $*" >&2; return 1; }
 
@@ -69,7 +71,7 @@ main() {
   #   (or the copy never started, and the engine is still the previous one), so the engine stays.
   # - $2 is 0: there was no binary before the update, so none should remain, and a half-built one goes with it.
   restore() {
-    local ref=$1 had=${2:-1}
+    local ref=$1 had=${2:-1} had_server=${3:-1}
     echo "update: restoring $ref and the previous binary."
     git checkout --quiet --detach "$ref" || return 1
     if [ -f "$prev_engine" ]; then
@@ -77,9 +79,14 @@ main() {
     elif [ "$had" = 0 ]; then
       rm -f "$engine"
     fi
+    if [ -f "$prev_server" ]; then
+      mv -f "$prev_server" "$server" || return 1
+    elif [ "$had_server" = 0 ]; then
+      rm -f "$server"
+    fi
     # The linker writes build/engine/crucible.tmpXXXXXXX and renames it, so a kill leaves the old binary or none, never
     # half of one. Only the leftover temporary files go here.
-    rm -f "$prev_file" "$engine".tmp* "$prev_engine.tmp" || return 1
+    rm -f "$prev_file" "$engine".tmp* "$prev_engine.tmp" "$prev_server.tmp" || return 1
     rm -f "$running_file"
   }
 
@@ -88,16 +95,18 @@ main() {
   # run then ends in a known release, and the restore leaves the checkout and the binary of one release.
   heal() {
     [ -f "$running_file" ] || return 0
-    local ref had
+    local ref had had_server
     ref=$(sed -n 1p "$running_file")
     had=$(sed -n 2p "$running_file")
-    if ! { [[ $ref =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || [[ $ref =~ ^[0-9a-f]{40}$ ]]; } || ! [[ $had =~ ^[01]$ ]]; then
+    had_server=$(sed -n 3p "$running_file")
+    [ -n "$had_server" ] || had_server=1
+    if ! { [[ $ref =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || [[ $ref =~ ^[0-9a-f]{40}$ ]]; } || ! [[ $had =~ ^[01]$ ]] || ! [[ $had_server =~ ^[01]$ ]]; then
       echo "update: $running_file is not valid. Removing it." >&2
       rm -f "$running_file"
       return 0
     fi
     echo "update: an earlier update was stopped before it finished. Going back to $ref first."
-    restore "$ref" "$had" || { fail "The restore failed. Run git status to see the state of the checkout. Nothing else was changed."; return 1; }
+    restore "$ref" "$had" "$had_server" || { fail "The restore failed. Run git status to see the state of the checkout. Nothing else was changed."; return 1; }
   }
 
   self_test() {
@@ -112,17 +121,18 @@ main() {
   }
 
   rollback() {
-    local left target had
+    local left target had had_server
     check_checkout || return 1
     heal || return 1
     [ -f "$prev_file" ] || { fail "There is no earlier update to undo."; return 1; }
     target=$(cat "$prev_file")
     left=$(current_ref)
     had=0; [ -f "$prev_engine" ] && had=1
+    had_server=0; [ -f "$prev_server" ] && had_server=1
     # Hold the release that the user left first, so a rollback that a kill stops half way is still held.
     if [[ $left =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then write_whole "$hold_file" "$left" || return 1; fi
-    write_whole "$running_file" "$target" "$had" || return 1
-    if ! restore "$target" "$had"; then
+    write_whole "$running_file" "$target" "$had" "$had_server" || return 1
+    if ! restore "$target" "$had" "$had_server"; then
       fail "The rollback failed. Run git status to see the state of the checkout."
       return 1
     fi
@@ -177,31 +187,44 @@ main() {
       return 1
     fi
 
-    local previous had=0
+    local previous had=0 had_server=0
     previous=$(current_ref)
     mkdir -p build/engine || return 1
     [ -f "$engine" ] && had=1
+    [ -f "$server" ] && had_server=1
     # The marker comes first. From here on, a kill at any point leaves what heal needs. The old copy goes before the
     # new one lands: an old copy (of an earlier release) must never be moved over the engine of this release.
-    write_whole "$running_file" "$previous" "$had" || return 1
-    rm -f "$prev_engine" || return 1
+    write_whole "$running_file" "$previous" "$had" "$had_server" || return 1
+    rm -f "$prev_engine" "$prev_server" || return 1
     if [ "$had" = 1 ]; then
-      cp -p "$engine" "$prev_engine.tmp" && flush "$prev_engine.tmp" && mv -f "$prev_engine.tmp" "$prev_engine" ||
-        { rm -f "$prev_engine.tmp" "$running_file"; return 1; }
+      if ! { cp -p "$engine" "$prev_engine.tmp" && flush "$prev_engine.tmp" && mv -f "$prev_engine.tmp" "$prev_engine"; }; then
+        rm -f "$prev_engine.tmp" "$running_file"
+        return 1
+      fi
+    fi
+    if [ "$had_server" = 1 ]; then
+      if ! { cp -p "$server" "$prev_server.tmp" && flush "$prev_server.tmp" && mv -f "$prev_server.tmp" "$prev_server"; }; then
+        rm -f "$prev_server.tmp" "$prev_engine" "$running_file"
+        return 1
+      fi
     fi
     write_whole "$prev_file" "$previous" || { rm -f "$running_file"; return 1; }
 
     echo "update: $previous -> $target"
     git checkout --quiet --detach "$target" || { fail "The checkout of $target failed. Nothing was changed."; rm -f "$prev_file" "$running_file"; return 1; }
     echo "update: building (this takes a while)."
-    if ! "$make_cmd"; then
+    local build_cmd=("$make_cmd")
+    if [ "$make_cmd" = make ]; then
+      build_cmd+=(engine crucible)
+    fi
+    if ! "${build_cmd[@]}"; then
       echo "update: the build of $target failed." >&2
-      restore "$previous" "$had" || fail "The restore failed. Run git status to see the state of the checkout."
+      restore "$previous" "$had" "$had_server" || fail "The restore failed. Run git status to see the state of the checkout."
       return 1
     fi
     if ! self_test "$target"; then
       echo "update: $target did not pass the self-test." >&2
-      restore "$previous" "$had" || fail "The restore failed. Run git status to see the state of the checkout."
+      restore "$previous" "$had" "$had_server" || fail "The restore failed. Run git status to see the state of the checkout."
       return 1
     fi
     rm -f "$running_file" || return 1  # the update passed: the checkout and the binary are of one release

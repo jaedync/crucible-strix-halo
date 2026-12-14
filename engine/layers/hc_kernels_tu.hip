@@ -7,6 +7,7 @@
 #include "prefill_hc.h"
 #include "prefill_hc_hi.h"
 #include "hc_wmma2.h"
+#include "hc_wmma_hilo.h"
 
 namespace crucible {
 namespace {

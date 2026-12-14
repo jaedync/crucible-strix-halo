@@ -1,4 +1,4 @@
-# Template. Off until you install it (see "Updates" in the README).
+# Template. Off until you install it (see docs/UPDATES.md).
 [Unit]
 Description=Check for a newer Crucible release once a day
 

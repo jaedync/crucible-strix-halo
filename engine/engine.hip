@@ -65,6 +65,9 @@
 #include "runtime/verify_dispatch.h"
 
 #include "layers/gdn_rows.h"
+#ifdef QWEN4_MODEL_TARGET
+#include "layers/gdn_verify_split.h"
+#endif
 #include "layers/persistent_decode.h"
 #include "layers/persistent_gdn.h"
 #include "layers/ablation_device.h"
@@ -97,6 +100,9 @@ static_assert(!crucible::kAblationExtWriteBuild, "only the Qwen4 engine has the 
 #include "layers/prefill_hc_hi.h"
 #include "runtime/prefill_interleave.h"
 #include "layers/hc_wmma2.h"
+#ifdef QWEN4_MODEL_TARGET
+#include "layers/hc_wmma_hilo.h"
+#endif
 #include "layers/kernels/prefill_gdn.h"
 #include "layers/numerics.h"
 #include "layers/kernels/prefill_qsa.h"
@@ -276,6 +282,9 @@ class Engine {
     qsa_sync_ = Zeros<unsigned>(4);
     hcw_ = HcW2Alloc();
     hcw_.hi_only = hc_mix_hi_;
+#ifdef QWEN4_MODEL_TARGET
+    gdn_split_ = GdnSplitAlloc();
+#endif
     LoadAblation(capacity);
     if (prefill_rows_) InitPrefill();
     std::fprintf(stderr, "weights %.2f GB, context %d, prefill rows %d\n", m_.bytes / 1e9, ctx_, prefill_rows_);
@@ -404,7 +413,9 @@ class Engine {
     if (exl3_q_bits > 0) {
       const int cap_blocks = adapt ? std::min(kDraftQMaxBlocks, std::max((int)blocks.size() + 256, 768))
                                    : (int)blocks.size();
-      draft_q_ = std::make_unique<DraftQuantHead>(m_.head, block_head_->Weights(), blocks, exl3_q_bits, cap_blocks);
+      // Use WMMA tile-pair layout for DFlash2 multi-row drafting (n=3..16); keep DraftQGemv for MTP (n=1).
+      draft_q_ = std::make_unique<DraftQuantHead>(m_.head, block_head_->Weights(), blocks, exl3_q_bits, cap_blocks,
+                                                  !build_front);
       HIP_OK(hipDeviceSynchronize());
       std::fprintf(stderr, "draft head q%d (CRUCIBLE_DRAFT_HEAD): %d tokens, %.2f MB coarse copy, %d blocks rescored\n",
                    exl3_q_bits, draft_q_->Vocabulary(), draft_q_->Bytes() / 1e6, kDraftQBlocks);
@@ -3295,8 +3306,14 @@ class Engine {
         //   does not contend with multi-row routed MoE traffic immediately following BlockMoe's HC read.
         const bool pub_dots = (R == 1) || !is_hcm;
         const bool pub_mix = (R == 1);
-        qwen4::LaunchHcQ8Rows(hc.q8, hc.M, hc.w1, H_, R, x_, inject ? post_ : nullptr, hcw_, nullptr, pub_dots,
-                              pub_mix);
+        // HcQ8WmmaHiLo wins from R >= 7 on gfx1151 silicon (R=8: 1.12x, R=12: 1.73x, R=16: 2.01x);
+        // R = 1..6 stays on LaunchHcQ8Rows (scalar VALU avoids WMMA tile waste and atomic Mid overhead).
+        if (!NumericsExact() && R >= 7 && R <= kHcWRowsMax) {
+          HcQ8WmmaHiLoLaunch(hc.M, hc.w1, H_, R, x_, inject ? post_ : nullptr, hcw_, hc.q8, pub_dots, pub_mix);
+        } else {
+          qwen4::LaunchHcQ8Rows(hc.q8, hc.M, hc.w1, H_, R, x_, inject ? post_ : nullptr, hcw_, nullptr, pub_dots,
+                                pub_mix);
+        }
         return;
       }
       if (hc.q8.fn && !NumericsExact() && R > kHcWRowsMax && R <= kPackedRows) {
@@ -3990,6 +4007,9 @@ class Engine {
   bool hc_mix_hi_ = false;
   HcWScratch hcw_{};
   unsigned hcw_epoch_ = 0;
+#ifdef QWEN4_MODEL_TARGET
+  GdnSplitScratch gdn_split_{};
+#endif
   float *H_, *x_, *dots_, *ss_, *post_, *qkv_, *z_, *q_, *k_, *v_, *idx_, *rlog_, *wts_;
   // CRUCIBLE_ABLATE: per layer [a; b] (or Rank-2 [a0; b0; a1; b1]) on the device, or null; y scratch [rows][kHidden].
   std::array<const float*, kLayers> abl_attn_{}, abl_mlp_{};

@@ -1954,8 +1954,8 @@ int main(int argc, char** argv) {
     st::Checkpoint ck_f16(f16_dir.string());
     const Glm5NextDeviceWeights dw_f16 = LoadGlm5NextGpuWeightsFromCheckpoint(f16_dir.string(), cfg_f16);
     CHECK(dw_f16.format == PackFormat::kExl3Mul1);
-    CHECK(!dw_f16.layers[1].mla.idx_wq_b.IsExl3() && dw_f16.layers[1].mla.idx_wq_b.dense_w != nullptr);
-    CHECK(!dw_f16.mtp_layers[0].mla.idx_wq_b.IsExl3() && dw_f16.mtp_layers[0].mla.idx_wq_b.dense_w != nullptr);
+    CHECK(dw_f16.layers[1].mla.idx_wq_b.IsDenseF16() && dw_f16.layers[1].mla.idx_wq_b.dense_w == nullptr);
+    CHECK(dw_f16.mtp_layers[0].mla.idx_wq_b.IsDenseF16() && dw_f16.mtp_layers[0].mla.idx_wq_b.dense_w == nullptr);
     HostState hst_f16;
     hst_f16.kda_conv.assign(3 * 3 * 128, 0.0f);
     hst_f16.kda_s.assign(2 * 64 * 64, 0.0f);
@@ -2074,6 +2074,63 @@ int main(int argc, char** argv) {
     float t32_err = 0.0f;
     for (size_t i = 0; i < l32_stock.size(); ++i) t32_err = std::max(t32_err, std::fabs(l32_stock[i] - l32_zero[i]));
     CHECK(t32_err < 1e-5f);
+  }
+
+  // 11. v0.44.26 regressions: MTP-7 chain + early-stop pruning AND KDA-replay rollback up to k = 15 (0-ULP vs AR!).
+  {
+    Glm5NextDeviceWorkspace ws16(cfg, 32, 64, dw.max_kda_rank, 16);
+    Glm5NextDeviceState s7_a(cfg, 64), s7_b(cfg, 64), s7_es(cfg, 64);
+    (void)Glm5NextForwardTokensGpu(dw, {5, 13, 19, 23}, nullptr, nullptr, s7_a, ws16, true, true);
+    (void)Glm5NextForwardTokensGpu(dw, {5, 13, 19, 23}, nullptr, nullptr, s7_b, ws16, true, true);
+    (void)Glm5NextForwardTokensGpu(dw, {5, 13, 19, 23}, nullptr, nullptr, s7_es, ws16, true, true);
+    const auto ch7 = Glm5NextProposeMtpDraftChainWithProbsGpu(dw, s7_a, 31, 7, ws16, true, nullptr);
+    CHECK(ch7.tokens.size() == 7u && ch7.probs.size() == 7u);
+    const auto ch7_b = Glm5NextProposeMtpDraftBatchChainWithProbsGpu(dw, {&s7_b}, {31}, 7, ws16, true, nullptr);
+    CHECK(ch7_b.tokens.size() == 1u && ch7_b.tokens[0] == ch7.tokens);
+    const float high_floors[7] = {0.9999f, 0.9999f, 0.9999f, 0.9999f, 0.9999f, 0.9999f, 0.9999f};
+    const auto ch7_es = Glm5NextProposeMtpDraftChainWithProbsGpu(dw, s7_es, 31, 7, ws16, true, nullptr, nullptr,
+                                                                 high_floors);
+    CHECK(ch7_es.tokens.size() == 1u && ch7_es.tokens[0] == ch7.tokens[0]);
+
+    // End-to-end k=15 verify + Glm5NextRestoreVerifyStepGpu for step_idx in {0, 1, 7, 14}: 0-ULP bit-exact vs AR!
+    const std::vector<int> prefix_15 = {3, 7, 11, 17, 23, 29};
+    const std::vector<int> verify_16 = {31, 37, 41, 43, 47, 53, 59, 61, 67, 71, 73, 79, 83, 89, 97, 101};
+    Glm5NextKdaRollbackBuffer rb15(cfg);
+    for (int step_idx : {0, 1, 7, 14}) {
+      Glm5NextDeviceState st_ver(cfg, 64), st_ar(cfg, 64);
+      (void)Glm5NextForwardTokensGpu(dw, prefix_15, nullptr, nullptr, st_ver, ws16, true, false);
+      (void)Glm5NextForwardTokensGpu(dw, prefix_15, nullptr, nullptr, st_ar, ws16, true, false);
+      rb15.CaptureMtpOnly(st_ver, nullptr);
+      const auto ver_logits =
+          Glm5NextForwardTokensGpu(dw, verify_16, nullptr, nullptr, st_ver, ws16, false, false, nullptr, &rb15);
+      Glm5NextRestoreVerifyStepGpu(rb15, step_idx, st_ver,
+                                   ws16.mtp_trunk_h + static_cast<size_t>(step_idx) * cfg.geom.hidden_size, nullptr);
+      const int vocab_16 = cfg.geom.vocab_size;
+      for (int s = 0; s <= step_idx; ++s) {
+        const auto ar_row =
+            Glm5NextForwardTokensGpu(dw, {verify_16[static_cast<size_t>(s)]}, nullptr, nullptr, st_ar, ws16, true,
+                                     false);
+        // C1 regression: T=16 EXL3 verify logits at EVERY row must be 0-ULP bit-exact with T=1 AR under
+        // CRUCIBLE_EXACT=1, and stay within tight float tolerance when fast non-exact kernels differ by T.
+        const float* ver_row = ver_logits.data() + static_cast<size_t>(s) * static_cast<size_t>(vocab_16);
+        if (crucible::NumericsExact()) {
+          CHECK(std::memcmp(ver_row, ar_row.data(), static_cast<size_t>(vocab_16) * sizeof(float)) == 0);
+        } else {
+          float row_diff = 0.0f;
+          for (int vi = 0; vi < vocab_16; ++vi) {
+            row_diff = std::max(row_diff, std::fabs(ver_row[vi] - ar_row[static_cast<size_t>(vi)]));
+          }
+          if (!(row_diff <= 5e-4f)) {
+            std::fprintf(stderr, "T=16 verify vs AR diff at step_idx=%d s=%d: max_abs=%.6g\n", step_idx, s, row_diff);
+          }
+          CHECK(row_diff <= 5e-4f);
+        }
+      }
+      CHECK(st_ver.pos == st_ar.pos);
+      const auto next_ver = Glm5NextForwardTokensGpu(dw, {103}, nullptr, nullptr, st_ver, ws16, true, false);
+      const auto next_ar = Glm5NextForwardTokensGpu(dw, {103}, nullptr, nullptr, st_ar, ws16, true, false);
+      CHECK(std::memcmp(next_ver.data(), next_ar.data(), next_ver.size() * sizeof(float)) == 0);
+    }
   }
 
   fs::remove_all(tmp);

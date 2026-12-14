@@ -4,8 +4,8 @@ Opt-in service templates for a Crucible checkout.
 
 ## Interface
 
-- `user-systemd/`: templates of a systemd user timer that runs `make update` once a day, and of a user unit for the
-  server. They are off by default. "Updates" in the main README shows the commands that install them.
+- `user-systemd/`: templates of a systemd user timer that runs `./crucible update --yes --unattended` once a day, and of a user unit for the
+  server. They are off by default. `docs/UPDATES.md` shows the commands that install them.
 
 ## Invariants
 

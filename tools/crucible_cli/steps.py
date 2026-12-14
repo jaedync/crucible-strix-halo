@@ -379,7 +379,8 @@ class Setup:
 
     def step_build(self, results):
         h, s = self.host, self.s
-        if s.engine.exists() and self.state["steps"].get("build", {}).get("status") == "done":
+        srv_bin = s.repo / "build/crucible"
+        if s.engine.is_file() and srv_bin.is_file() and self.state["steps"].get("build", {}).get("status") == "done":
             return "already built (delete build/ to build again)"
         rel = doctor.release_engine(s.repo)
         if rel:
@@ -400,11 +401,14 @@ class Setup:
         if res.rc != 0 and "argument facts drift" in res.out:
             self.say("  The build stopped with 'argument facts drift' (another ROCm build). Building again with SPLIT=0 (slower).")
             res = h.runner.run(argv + ["SPLIT=0"], cwd=s.repo, env=env, log=log)
-        if res.rc != 0 or not s.engine.exists():
-            raise StepFailed(f"make failed (log: {s.work / 'build.log'}). Last lines: " + res.out[-400:])
+        if res.rc != 0 or s.engine.is_symlink() or not s.engine.is_file() or srv_bin.is_symlink() or not srv_bin.is_file():
+            raise StepFailed(
+                f"make failed to build build/engine/crucible and build/crucible (log: {s.work / 'build.log'}). "
+                "Last lines: " + res.out[-400:]
+            )
         results[:] = [r for r in results if r.id != "engine"] + doctor.engine_results(s)
         self._block(results)
-        return "built build/engine/crucible"
+        return "built build/engine/crucible and build/crucible"
 
     def step_config(self, results):
         s = self.s

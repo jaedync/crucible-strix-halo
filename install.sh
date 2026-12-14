@@ -26,8 +26,8 @@
 #   it makes a replaced release file visible as a commit on main (who replaces SHA256SUMS must change this line too);
 #   it does not protect against a person who can push to main.
 # An empty pin gives a WARN line; a pin that is present and does not match stops the install (exit 4).
-PIN_TAG="v0.44.25"
-PIN_SUMS_SHA256="369e7ca0bcc3fec76683e3f3b0148db33904cb57f9a3bed6b59384abe79c7710"
+PIN_TAG="v0.44.26"
+PIN_SUMS_SHA256=""
 REPO_URL_DEFAULT="https://github.com/jaedync/crucible-strix-halo.git"
 RELEASE_BASE_DEFAULT="https://github.com/jaedync/crucible-strix-halo/releases/download"
 GPU_ARCH_NAME="gfx1151"
@@ -867,7 +867,7 @@ def check_manifest(m, tag, commit=None):
         ):
             raise ValueError(f"Invalid library list: {key}.")
     if not isinstance(m.get("build_info"), dict) or not isinstance(m.get("members"), dict) or set(m["members"]) != set(FILES):
-        raise ValueError("The release manifest must include build_info, the server and all four plugins.")
+        raise ValueError(f"The release manifest must include build_info, the server and all {len(FAMILIES)} plugins.")
     for name, entry in m["members"].items():
         if (not isinstance(entry, dict) or type(entry.get("size")) is not int or entry["size"] <= 0
                 or not isinstance(entry.get("sha256"), str) or not re.fullmatch(r"[0-9a-f]{64}", entry["sha256"])):
@@ -943,11 +943,29 @@ def check_install(build, record, tag):
             if _copy(src, entry["size"], None) != entry["sha256"]:
                 raise ValueError(f"Invalid SHA-256: {path}")
 
+import ast
 import os
 import shutil
 import sys
 import tempfile
 from pathlib import Path
+
+
+def bundle_compat(path):
+    # Parse statically with AST; never import or execute code from an existing checkout.
+    tree = ast.parse(Path(path).read_text())
+    values = {}
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+            name = node.targets[0].id
+            if name in ("ARCH", "ROCM_SERIES", "FAMILIES"):
+                values[name] = ast.literal_eval(node.value)
+    return (
+        values.get("ARCH") == ARCH
+        and values.get("ROCM_SERIES") == ROCM_SERIES
+        and isinstance(values.get("FAMILIES"), (tuple, list))
+        and tuple(values["FAMILIES"]) == tuple(FAMILIES)
+    )
 
 
 def retired_engines(engines):
@@ -1018,13 +1036,21 @@ try:
         place(root, Path(args[0]))
     elif action == "hash":
         print(sums_hash((root / "SHA256SUMS").read_bytes(), asset_name(tag)))
+    elif action == "compat":
+        cur = Path(args[0]) if args else Path.cwd()
+        for part in ("tools", "crucible_cli", "bundle.py"):
+            cur = cur / part
+            if cur.is_symlink():
+                sys.exit(1)
+        if not cur.is_file() or not bundle_compat(cur):
+            sys.exit(1)
     elif action == "verify":
         name = asset_name(tag)
         output = None if args[0] == "1" else lambda n: (root / n).open("xb")
         m = verify(root / name, tag, output=output)
         (root / "release.json").write_text(json.dumps({**m, "format": 2, "asset": name}) + "\n")
         print(m["commit"], m["glibc_floor"], m["glibcxx_floor"], *m["needs_extra"], sep="\n")
-except (OSError, ValueError, RecursionError) as exc:
+except (OSError, ValueError, RecursionError, SyntaxError) as exc:
     sys.exit(str(exc))
 PYTHON
 }
@@ -1465,20 +1491,65 @@ engine_record_ok_any() {
   return $rc
 }
 
-# An old launcher cannot read a bundle. Import the new updater only after checking the tag and its commit.
+# An old launcher cannot read a newer bundle format. Import the new updater only after checking the tag and its commit.
 upgrade_legacy() {
   local py
+  check_platform
+  start_log
   trap cleanup EXIT
+  check_tools
+  settle_packages
   get_pin 1
   clone_checked "$WORK/src"
   [ -f "$WORK/src/tools/crucible_cli/bundle.py" ] || die 4 "This tag has no bundle updater."
   py=$(pick_python)
   [ -n "$TAG_ARG" ] || PASS+=(--tag "$TAG")
-  CRUCIBLE_RELEASE_BASE="file://$WORK" CRUCIBLE_SUMS_SHA256="$SUMS_PIN" \
-    "${py:-python3}" -I -c 'import sys
+  if [ ! -t 0 ] && have_tty; then
+    CRUCIBLE_RELEASE_BASE="file://$WORK" CRUCIBLE_SUMS_SHA256="$SUMS_PIN" \
+      "${py:-python3}" -I -c 'import sys
+sys.path.insert(0, sys.argv[1])
+from crucible_cli.cli import main
+sys.exit(main(["update", *sys.argv[3:]], repo=sys.argv[2]))' "$WORK/src/tools" "$DIR" "${PASS[@]}" <"$(tty_file)"
+  else
+    CRUCIBLE_RELEASE_BASE="file://$WORK" CRUCIBLE_SUMS_SHA256="$SUMS_PIN" \
+      "${py:-python3}" -I -c 'import sys
 sys.path.insert(0, sys.argv[1])
 from crucible_cli.cli import main
 sys.exit(main(["update", *sys.argv[3:]], repo=sys.argv[2]))' "$WORK/src/tools" "$DIR" "${PASS[@]}"
+  fi
+}
+
+# 0 when the installed updater must be bridged through the verified target tag's updater instead of running locally.
+needs_legacy_upgrade() {
+  local a
+  for a in "${PASS[@]}"; do
+    case "$a" in
+      --check | --rollback | --source-build) return 1 ;;
+    esac
+  done
+  # Pre-bundle installs (through v0.44.20) have no tools/crucible_cli/bundle.py.
+  if [ ! -f tools/crucible_cli/bundle.py ]; then
+    return 0
+  fi
+  # Format-1 release records (compact or pretty-printed JSON) always bridge through the verified target tag.
+  local py
+  py="$(pick_python 2>/dev/null || echo python3)"
+  if [ -f build/engine/release.json ] &&
+     "$py" -I -c 'import json, sys
+try:
+    d = json.load(open(sys.argv[1]))
+except (OSError, ValueError):
+    sys.exit(1)
+sys.exit(0 if isinstance(d, dict) and d.get("format") == 1 else 1)' build/engine/release.json 2>/dev/null; then
+    return 0
+  fi
+  # Bundle installs without stage-bundle delegation bridge when the target bundle schema differs.
+  if ! grep -q '_load_stage_bundle' tools/crucible_cli/update.py 2>/dev/null; then
+    if ! bundle_tool compat tools/crucible_cli/bundle.py "$TAG" "$PWD" 2>/dev/null; then
+      return 0
+    fi
+  fi
+  return 1
 }
 
 cmd_update() {
@@ -1486,12 +1557,12 @@ cmd_update() {
   cd "$DIR" || return 1
   if [ -f tools/crucible_cli/update.py ]; then
     [ "$SOURCE_BUILD" = 0 ] || PASS+=(--source-build)
-    if [ ! -f tools/crucible_cli/bundle.py ] && [ -f build/engine/release.json ] &&
-       grep -qE '"format"[[:space:]]*:[[:space:]]*1[,}]' build/engine/release.json; then
-      case " ${PASS[*]} " in
-        *" --check "* | *" --rollback "* | *" --source-build "*) ;;
-        *) upgrade_legacy; return $? ;;
-      esac
+    if needs_legacy_upgrade; then
+      upgrade_legacy
+      return $?
+    fi
+    if [ ! -t 0 ] && have_tty; then
+      exec ./crucible update "${PASS[@]}" <"$(tty_file)"
     fi
     exec ./crucible update "${PASS[@]}"
   fi

@@ -78,7 +78,7 @@ def allowed_hosts(s):
     return ",".join(dict.fromkeys(name.lower() for name in names))
 
 
-def server_command(s, python=None):
+def server_command(s, python=None, is_plugin_bundle=None):
     env = {**measured.ENV, **s.spec.extra_env, **own_head_env(s)}
     if getattr(s, "abliterated", False):
         env["CRUCIBLE_ABLATE"] = os.fspath(s.ablation_file)   # --abliterated: one engine serves stock and ablated requests
@@ -96,8 +96,10 @@ def server_command(s, python=None):
         release = Path(s.repo) / "rust" / "target" / "release" / "crucible"
         crucible_bin = built if built.exists() or not release.exists() else release
     # An explicit --engine disables the Rust server's per-family plugin discovery.
-    record = engine_release(s.repo)
-    engine = [] if record and record["format"] == 2 else ["--engine", str(s.engine)]
+    if is_plugin_bundle is None:
+        record = engine_release(s.repo)
+        is_plugin_bundle = bool(record and record["format"] == 2)
+    engine = [] if is_plugin_bundle else ["--engine", str(s.engine)]
     argv = [str(crucible_bin), "serve", str(s.ckpt), *engine, "--host", s.bind,
             "--port", str(s.port), "--streams", str(s.streams), "--ctx", str(s.ctx), "--prefill", flags["--prefill"],
             "--conversation-cache-mib", cache, "--host-reserve-mib", flags["--host-reserve-mib"]]
@@ -130,9 +132,9 @@ def process_env(base, env):
     return merged
 
 
-def serve_script(s, python):
+def serve_script(s, python, is_plugin_bundle=None):
     """The script resolves the own head each time it runs, so a head installed later is used at the next start."""
-    env, argv = server_command(s, python)
+    env, argv = server_command(s, python, is_plugin_bundle=is_plugin_bundle)
     env.pop("CRUCIBLE_MTP_SIDECAR", None)  # resolved below, at each start
     lib = env.pop("LD_LIBRARY_PATH", None)  # the private runtime goes before the library path of the caller
     libline = f"LD_LIBRARY_PATH={shlex.quote(lib)}${{LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}}\nexport LD_LIBRARY_PATH\n" if lib else ""

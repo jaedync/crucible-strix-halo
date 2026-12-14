@@ -270,6 +270,200 @@ __global__ void __launch_bounds__(256) Glm5NextLinearBiasF16PrefillKernel(
   }
 }
 
+// High-occupancy LDS-staged FP16-weight linear projection for T in 1..16 (eliminates L1 cache thrashing on
+// MoE router 288x4096 & F16 indexer.wq_b 4096x1536, 4 warps/block -> 72+ blocks on 40 CUs, 0-ULP bit-exact!).
+// Requires (in_dim % 256) == 0. Grid: (ceil(out_dim / 4), ceil(T / NT_CAP)), Block: 128 threads. SCRATCH=0.
+template <int NT_CAP>
+__global__ void __launch_bounds__(128) Glm5NextLinearBiasF16LdsKernel(
+    const __half* __restrict__ w_oxk, const float* __restrict__ bias_o,
+    const float* __restrict__ x_txk, int T, int out_dim, int in_dim,
+    float* __restrict__ out_txo) {
+  static_assert(NT_CAP == 1 || NT_CAP == 4 || NT_CAP == 8 || NT_CAP == 16);
+  constexpr int kTileK = 256;
+  constexpr int kStride4 = 65;  // 65 float4s = 260 floats -> bank-conflict-free LDS reads!
+  const int t0 = static_cast<int>(blockIdx.y) * NT_CAP;
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int o = static_cast<int>(blockIdx.x) * 4 + warp;
+  if (t0 >= T || (in_dim & 255) != 0) return;
+  const int nt = ((t0 + NT_CAP) <= T) ? NT_CAP : (T - t0);
+  const bool active = (o < out_dim);
+
+  alignas(16) __shared__ float4 s_x[NT_CAP * kStride4];  // <= 16,640 B at NT_CAP=16 -> 3 WGs/CU!
+  const uint4* r8 = active ? reinterpret_cast<const uint4*>(w_oxk + static_cast<size_t>(o) * static_cast<size_t>(in_dim))
+                           : nullptr;
+  float acc[NT_CAP];
+#pragma unroll
+  for (int i = 0; i < NT_CAP; ++i) acc[i] = 0.0f;
+
+  const int total_f4 = nt * 64;
+  for (int k0 = 0; k0 < in_dim; k0 += kTileK) {
+    for (int idx = tid; idx < total_f4; idx += 128) {
+      const int ti = idx >> 6;
+      const int c4 = idx & 63;
+      s_x[ti * kStride4 + c4] = *reinterpret_cast<const float4*>(
+          x_txk + static_cast<size_t>(t0 + ti) * static_cast<size_t>(in_dim) + static_cast<size_t>(k0 + (c4 << 2)));
+    }
+    __syncthreads();
+    if (active) {
+      const uint4 rw = r8[(k0 >> 3) + lane];
+      const float2 w01 = __half22float2(*reinterpret_cast<const __half2*>(&rw.x));
+      const float2 w23 = __half22float2(*reinterpret_cast<const __half2*>(&rw.y));
+      const float2 w45 = __half22float2(*reinterpret_cast<const __half2*>(&rw.z));
+      const float2 w67 = __half22float2(*reinterpret_cast<const __half2*>(&rw.w));
+      const int c4 = lane << 1;
+#pragma unroll
+      for (int i = 0; i < NT_CAP; ++i) {
+        if (i < nt) {
+          const float4 u0 = s_x[i * kStride4 + c4];
+          const float4 u1 = s_x[i * kStride4 + c4 + 1];
+          acc[i] = fmaf(w01.x, u0.x, fmaf(w01.y, u0.y, fmaf(w23.x, u0.z, fmaf(w23.y, u0.w, acc[i]))));
+          acc[i] = fmaf(w45.x, u1.x, fmaf(w45.y, u1.y, fmaf(w67.x, u1.z, fmaf(w67.y, u1.w, acc[i]))));
+        }
+      }
+    }
+    __syncthreads();
+  }
+
+  if (!active) return;
+  const float b = bias_o ? bias_o[o] : 0.0f;
+#pragma unroll
+  for (int i = 0; i < NT_CAP; ++i) {
+    if (i < nt) {
+      const float s = MoeWarpReduceSumF(acc[i]);
+      if (lane == 0) {
+        out_txo[static_cast<size_t>(t0 + i) * static_cast<size_t>(out_dim) + static_cast<size_t>(o)] = s + b;
+      }
+    }
+  }
+}
+
+// Native gfx1151 8-wave Wave32 FP16 WMMA dense F16 linear (64x128 tile, 1 float4 + 1 uint4/thread -> 2x fewer input
+// reads vs 64x64!). Computes out[T, out_dim] = x[T, in_dim] @ w_f16[out_dim, in_dim]^T.
+// Requires (in_dim % 16) == 0. Grid: (ceil(out_dim / 128), ceil(T / 64)), Block: 256 threads (8 waves). SCRATCH=0.
+__global__ void __launch_bounds__(256) Glm5NextLinearF16WmmaKernel(
+    const __half* __restrict__ w_f16_oxi, const float* __restrict__ x_txi,
+    int T, int out_dim, int in_dim, float* __restrict__ out_txo) {
+#if defined(__HIP_DEVICE_COMPILE__)
+  using F16x16 = _Float16 __attribute__((ext_vector_type(16)));
+  using F32x8 = float __attribute__((ext_vector_type(8)));
+
+  const int o0 = static_cast<int>(blockIdx.x) * 128;
+  const int t0 = static_cast<int>(blockIdx.y) * 64;
+  if (o0 >= out_dim || t0 >= T || in_dim <= 0 || (in_dim & 15) != 0) return;
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+  const int row0 = lane >> 4;
+  const int col16 = lane & 15;
+
+  alignas(16) __shared__ _Float16 s_x[64 * 16];   // 2 KiB
+  alignas(16) __shared__ _Float16 s_w[128 * 16];  // 4 KiB
+
+  F32x8 acc[4] = {};
+#pragma nounroll
+  for (int kb = 0; kb < in_dim; kb += 16) {
+    {
+      const int r = tid >> 2;
+      const int k4 = (tid & 3) << 2;
+      const int tg = t0 + r;
+      if (tg < T) {
+        const float4 xv =
+            *reinterpret_cast<const float4*>(x_txi + static_cast<size_t>(tg) * static_cast<size_t>(in_dim) + kb + k4);
+        const __half2 h01 = __floats2half2_rn(xv.x, xv.y);
+        const __half2 h23 = __floats2half2_rn(xv.z, xv.w);
+        *reinterpret_cast<uint2*>(&s_x[r * 16 + k4]) =
+            make_uint2(*reinterpret_cast<const uint32_t*>(&h01), *reinterpret_cast<const uint32_t*>(&h23));
+      } else {
+        *reinterpret_cast<uint2*>(&s_x[r * 16 + k4]) = make_uint2(0u, 0u);
+      }
+    }
+    {
+      const int c = tid >> 1;
+      const int k8 = (tid & 1) << 3;
+      const int og = o0 + c;
+      if (og < out_dim) {
+        *reinterpret_cast<uint4*>(&s_w[c * 16 + k8]) =
+            *reinterpret_cast<const uint4*>(w_f16_oxi + static_cast<size_t>(og) * static_cast<size_t>(in_dim) + kb + k8);
+      } else {
+        *reinterpret_cast<uint4*>(&s_w[c * 16 + k8]) = make_uint4(0u, 0u, 0u, 0u);
+      }
+    }
+    __syncthreads();
+
+    F16x16 b;
+    const int wc = warp * 16 + col16;
+    {
+      uint4* bp = reinterpret_cast<uint4*>(&b);
+      const uint4* sw4 = reinterpret_cast<const uint4*>(&s_w[wc * 16]);
+      bp[0] = sw4[0];
+      bp[1] = sw4[1];
+    }
+#pragma unroll
+    for (int rm = 0; rm < 4; ++rm) {
+      F16x16 a;
+      uint4* ap = reinterpret_cast<uint4*>(&a);
+      const uint4* sx4 = reinterpret_cast<const uint4*>(&s_x[(rm * 16 + col16) * 16]);
+      ap[0] = sx4[0];
+      ap[1] = sx4[1];
+      acc[rm] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, acc[rm]);
+    }
+    __syncthreads();
+  }
+
+  const int col = o0 + warp * 16 + col16;
+  if (col < out_dim) {
+#pragma unroll
+    for (int rm = 0; rm < 4; ++rm) {
+#pragma unroll
+      for (int z = 0; z < 8; ++z) {
+        const int r = t0 + rm * 16 + row0 + 2 * z;
+        if (r < T) out_txo[static_cast<size_t>(r) * static_cast<size_t>(out_dim) + static_cast<size_t>(col)] = acc[rm][z];
+      }
+    }
+  }
+#endif
+}
+
+inline void LaunchGlm5NextLinearF16Impl(const __half* w_f16, const float* bias_o, const float* x_txi, int T,
+                                        int out_dim, int in_dim, float* out_txo, hipStream_t stream,
+                                        bool exact_decode = false) {
+  if (!exact_decode && !bias_o && T >= 32 && (in_dim & 15) == 0) {
+    const dim3 grid(static_cast<unsigned>((out_dim + 127) / 128), static_cast<unsigned>((T + 63) / 64));
+    hipLaunchKernelGGL(Glm5NextLinearF16WmmaKernel, grid, dim3(256), 0, stream, w_f16, x_txi, T, out_dim, in_dim,
+                       out_txo);
+    return;
+  }
+  if ((in_dim & 255) == 0) {
+    const unsigned gx = static_cast<unsigned>((out_dim + 3) / 4);
+    if (T == 1) {
+      hipLaunchKernelGGL(Glm5NextLinearBiasF16LdsKernel<1>, dim3(gx, 1u), dim3(128), 0, stream, w_f16, bias_o, x_txi, T,
+                         out_dim, in_dim, out_txo);
+    } else if (T <= 4) {
+      hipLaunchKernelGGL(Glm5NextLinearBiasF16LdsKernel<4>, dim3(gx, 1u), dim3(128), 0, stream, w_f16, bias_o, x_txi, T,
+                         out_dim, in_dim, out_txo);
+    } else if (T <= 8) {
+      hipLaunchKernelGGL(Glm5NextLinearBiasF16LdsKernel<8>, dim3(gx, 1u), dim3(128), 0, stream, w_f16, bias_o, x_txi, T,
+                         out_dim, in_dim, out_txo);
+    } else {
+      hipLaunchKernelGGL(Glm5NextLinearBiasF16LdsKernel<16>, dim3(gx, static_cast<unsigned>((T + 15) / 16)), dim3(128), 0,
+                         stream, w_f16, bias_o, x_txi, T, out_dim, in_dim, out_txo);
+    }
+    return;
+  }
+  if (T >= 5) {
+    hipLaunchKernelGGL(Glm5NextLinearBiasF16PrefillKernel,
+                       dim3(static_cast<unsigned>((out_dim + 7) / 8), static_cast<unsigned>((T + 15) / 16)),
+                       dim3(256), 0, stream, w_f16, bias_o, x_txi, T, out_dim, in_dim, out_txo);
+  } else {
+    hipLaunchKernelGGL(Glm5NextLinearBiasF16Kernel,
+                       dim3(static_cast<unsigned>((out_dim + 7) / 8), static_cast<unsigned>((T + 3) / 4)),
+                       dim3(256), 0, stream, w_f16, bias_o, x_txi, T, out_dim, in_dim, out_txo);
+  }
+}
+
 // Clamped SwiGLU (swiglu_limit = 10.0):
 //   out[i] = silu(min(gate[i], limit)) * clamp(up[i], -limit, limit).
 // Grid: ceil(N / 256), Block: 256.

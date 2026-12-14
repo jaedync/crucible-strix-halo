@@ -421,7 +421,20 @@
 #endif
       if (!warming_) CaptureQsa(a, li);
     } else {
-      LaunchGdnCore(GdnRow(li, L, G, R, pos0, replay, commit, state, row), G.state_cache, 0, pend_rows_,
-                    gdn_state_bf16_);
+      const GdnArgs ga = GdnRow(li, L, G, R, pos0, replay, commit, state, row);
+#ifdef QWEN4_MODEL_TARGET
+      // Gate GdnVerifySplit to R >= 2: at R == 1 (Solo AR), 32-block GdnVerifyKernel leaves 8 CUs
+      // open for concurrent Lookahead MALL prefetching; at R >= 2, 128-block split cuts GDN ~31%.
+      if (!NumericsExact() && !ga.ab_delta && ga.R >= 2 && ga.R <= kSpecSpanMax && (ga.replay + ga.R) <= 31) {
+        GdnSplitScratch sc = gdn_split_;
+        sc.xh_base = ga.xh_out;
+        if (pend_rows_ != kMaxRows)
+          LaunchGdnVerifySplit(GdnSpanArgs{ga}, 1, ga.R, ga.replay + ga.R, G.state_cache, sc, 0, gdn_state_bf16_);
+        else
+          LaunchGdnVerifySplit(ga, 1, ga.R, ga.replay + ga.R, G.state_cache, sc, 0, gdn_state_bf16_);
+        return;
+      }
+#endif
+      LaunchGdnCore(ga, G.state_cache, 0, pend_rows_, gdn_state_bf16_);
     }
   }

@@ -1112,25 +1112,46 @@ inline void LaunchDFlashQ8GateUpSwigluR8(const DFlashQ8Matrix& Wg, const DFlashQ
 // CommitContext k/v, sel_proj in Q8_64 and codebooks in BF16. Zero impact on target quality.
 
 struct DFlashQ4Matrix {
-  const uint2* words = nullptr;    // [O, I/16] uint2 (16 packed 4-bit weights per uint2)
-  const __half* scales = nullptr;  // [O, I/64] __half (1 scale per 64-element group)
+  const uint4* words = nullptr;    // [O/16][I/64][32] uint4 (coalesced 512 B WMMA tile-major Q4_64)
+  const __half* scales = nullptr;  // [O/16][I/64][16] __half (coalesced per-tile group scales)
   int O = 0;
   int I = 0;
 };
 
-__device__ __forceinline__ uint2 DFlashLoadNT2(const uint2* p) {
-  const uint64_t raw = __builtin_nontemporal_load(reinterpret_cast<const uint64_t*>(p));
-  return make_uint2(static_cast<uint32_t>(raw), static_cast<uint32_t>(raw >> 32));
+__device__ __forceinline__ crucible::prefill::H16 DFlashQ4Unpack16(uint2 w2, _Float16 sc) {
+  typedef _Float16 H2 __attribute__((ext_vector_type(2)));
+  const H2 bias = {(_Float16)1032.f, (_Float16)1032.f};
+  const H2 sc2 = {sc, sc};
+  crucible::prefill::H16 out;
+  const uint32_t ww[2] = {w2.x, w2.y};
+#pragma unroll
+  for (int h = 0; h < 2; ++h) {
+    const uint32_t w = ww[h];
+#pragma unroll
+    for (int p = 0; p < 4; ++p) {
+      const uint32_t raw = ((w >> (4 * p)) & 0x000F000Fu) | 0x64006400u;
+      const H2 v = (__builtin_bit_cast(H2, raw) - bias) * sc2;
+      out[h * 8 + p * 2 + 0] = v[0];
+      out[h * 8 + p * 2 + 1] = v[1];
+    }
+  }
+  return out;
 }
 
+// Quantizes [O, I] BF16 into coalesced 512 B WMMA tile-major Q4_64:
+//   words_out[((tile * G + g) * 32) + r16]      = uint4(k=0..31)   (lanes 0..15)
+//   words_out[((tile * G + g) * 32) + 16 + r16] = uint4(k=32..63)  (lanes 16..31)
+//   scales_out[((tile * G + g) * 16) + r16]     = __half scale
+// Exact same byte footprint (O*I/2 + O*I/64*2) as row-major Q4_64, zero extra VRAM.
 __global__ void __launch_bounds__(256) DFlashQuantizeBf16ToQ4Kernel(const uint16_t* __restrict__ w_bf16,
                                                                     int O, int I,
-                                                                    uint2* __restrict__ words_out,
+                                                                    uint4* __restrict__ words_out,
                                                                     __half* __restrict__ scales_out) {
   const int row = blockIdx.x;
   if (row >= O) return;
+  const int tile = row >> 4;
+  const int r16 = row & 15;
   const int G = I / kDFlashQ4GroupSize;
-  const int C = I / 16;  // uint2 chunks per row (= 4 * G)
   const uint4* w_row_u4 = reinterpret_cast<const uint4*>(w_bf16 + (size_t)row * I);
 
   for (int g = threadIdx.x; g < G; g += 256) {
@@ -1164,279 +1185,232 @@ __global__ void __launch_bounds__(256) DFlashQuantizeBf16ToQ4Kernel(const uint16
     auto q4 = [&](float f) -> uint32_t {
       return sc > 0.f ? uint32_t(int(fminf(fmaxf(rintf(f * inv_s), -7.f), 7.f)) + 8) : 8u;
     };
+    uint32_t packed[8];
 #pragma unroll
-    for (int ch = 0; ch < 4; ++ch) {
-      uint32_t packed[2];
-#pragma unroll
-      for (int half = 0; half < 2; ++half) {
-        const uint4 r = w_row_u4[g * 8 + ch * 2 + half];
-        const uint32_t u0 = q4(__uint_as_float(r.x << 16));
-        const uint32_t u1 = q4(__uint_as_float(r.x & 0xFFFF0000u));
-        const uint32_t u2 = q4(__uint_as_float(r.y << 16));
-        const uint32_t u3 = q4(__uint_as_float(r.y & 0xFFFF0000u));
-        const uint32_t u4 = q4(__uint_as_float(r.z << 16));
-        const uint32_t u5 = q4(__uint_as_float(r.z & 0xFFFF0000u));
-        const uint32_t u6 = q4(__uint_as_float(r.w << 16));
-        const uint32_t u7 = q4(__uint_as_float(r.w & 0xFFFF0000u));
-        packed[half] = u0 | (u2 << 4) | (u4 << 8) | (u6 << 12) |
-                       (u1 << 16) | (u3 << 20) | (u5 << 24) | (u7 << 28);
-      }
-      words_out[(size_t)row * C + g * 4 + ch] = make_uint2(packed[0], packed[1]);
+    for (int half = 0; half < 8; ++half) {
+      const uint4 r = w_row_u4[g * 8 + half];
+      const uint32_t u0 = q4(__uint_as_float(r.x << 16));
+      const uint32_t u1 = q4(__uint_as_float(r.x & 0xFFFF0000u));
+      const uint32_t u2 = q4(__uint_as_float(r.y << 16));
+      const uint32_t u3 = q4(__uint_as_float(r.y & 0xFFFF0000u));
+      const uint32_t u4 = q4(__uint_as_float(r.z << 16));
+      const uint32_t u5 = q4(__uint_as_float(r.z & 0xFFFF0000u));
+      const uint32_t u6 = q4(__uint_as_float(r.w << 16));
+      const uint32_t u7 = q4(__uint_as_float(r.w & 0xFFFF0000u));
+      packed[half] = u0 | (u2 << 4) | (u4 << 8) | (u6 << 12) |
+                     (u1 << 16) | (u3 << 20) | (u5 << 24) | (u7 << 28);
     }
-    scales_out[(size_t)row * G + g] = sc_h;
+    const size_t base_g = (size_t)tile * G + g;
+    words_out[base_g * 32 + r16] = make_uint4(packed[0], packed[1], packed[2], packed[3]);
+    words_out[base_g * 32 + 16 + r16] = make_uint4(packed[4], packed[5], packed[6], packed[7]);
+    scales_out[base_g * 16 + r16] = sc_h;
   }
 }
 
-template <int NR>
-__device__ __forceinline__ void DFlashQ4Accum16(const uint2 w2, float scale,
-                                                const uint4 xs_lo[NR][32], const uint4 xs_hi[NR][32],
-                                                int lane, float (&acc)[NR]) {
-  const __half2 bias = __float2half2_rn(1032.f);
-  const __half2 w0 = __hsub2(__builtin_bit_cast(__half2, (w2.x & 0x000F000Fu) | 0x64006400u), bias);
-  const __half2 w1 = __hsub2(__builtin_bit_cast(__half2, ((w2.x >> 4) & 0x000F000Fu) | 0x64006400u), bias);
-  const __half2 w2h = __hsub2(__builtin_bit_cast(__half2, ((w2.x >> 8) & 0x000F000Fu) | 0x64006400u), bias);
-  const __half2 w3 = __hsub2(__builtin_bit_cast(__half2, ((w2.x >> 12) & 0x000F000Fu) | 0x64006400u), bias);
-  const __half2 w4 = __hsub2(__builtin_bit_cast(__half2, (w2.y & 0x000F000Fu) | 0x64006400u), bias);
-  const __half2 w5 = __hsub2(__builtin_bit_cast(__half2, ((w2.y >> 4) & 0x000F000Fu) | 0x64006400u), bias);
-  const __half2 w6 = __hsub2(__builtin_bit_cast(__half2, ((w2.y >> 8) & 0x000F000Fu) | 0x64006400u), bias);
-  const __half2 w7 = __hsub2(__builtin_bit_cast(__half2, ((w2.y >> 12) & 0x000F000Fu) | 0x64006400u), bias);
+// Single-pass R = 1..16 FP16 WMMA Q4_64 linear kernel:
+// Grid: (O / 16) blocks of 128 threads (4 K-quarter waves per 16-row tile, 16 KiB LDS -> 4 blocks/CU).
+// Each 64-element group issues one coalesced 512 B LoadNT(uint4) + __shfl_xor(16) -> 4 native WMMAs
+// covering all R = 1..16 rows in one DRAM pass (~225 GB/s vs ~96 GB/s VALU).
+template <bool kRoundOut>
+__global__ void __launch_bounds__(128) DFlashQ4WmmaKernel(
+    const uint4* __restrict__ words, const __half* __restrict__ scales,
+    const float* __restrict__ x, int ldx, int O, int I, int R, float* __restrict__ out) {
+  constexpr int kChunkK = 512;  // 4 waves * 2 groups of 64 = 512 inputs per chunk
+  __shared__ __align__(16) _Float16 as[16][kChunkK];
 
-#pragma unroll
-  for (int r = 0; r < NR; ++r) {
-    const uint4 lo = xs_lo[r][lane];
-    const uint4 hi = xs_hi[r][lane];
-    float part = 0.f;
-    part = crucible::Dot2(w0, __builtin_bit_cast(__half2, lo.x), part);
-    part = crucible::Dot2(w1, __builtin_bit_cast(__half2, lo.y), part);
-    part = crucible::Dot2(w2h, __builtin_bit_cast(__half2, lo.z), part);
-    part = crucible::Dot2(w3, __builtin_bit_cast(__half2, lo.w), part);
-    part = crucible::Dot2(w4, __builtin_bit_cast(__half2, hi.x), part);
-    part = crucible::Dot2(w5, __builtin_bit_cast(__half2, hi.y), part);
-    part = crucible::Dot2(w6, __builtin_bit_cast(__half2, hi.z), part);
-    part = crucible::Dot2(w7, __builtin_bit_cast(__half2, hi.w), part);
-    acc[r] = fmaf(part, scale, acc[r]);
-    __builtin_amdgcn_sched_barrier(0);
-  }
-}
-
-template <int NR, int kWaves, bool kRoundOut>
-__global__ void __launch_bounds__(kWaves * 32) DFlashQ4GemvKernel(const uint2* __restrict__ words,
-                                                                  const __half* __restrict__ scales,
-                                                                  const float* __restrict__ x, int ldx,
-                                                                  int O, int I, int R,
-                                                                  float* __restrict__ out) {
-  __shared__ uint4 xs_lo[2][NR][32];
-  __shared__ uint4 xs_hi[2][NR][32];
-
-  const int tid = threadIdx.x;
-  const int lane = tid & 31;
-  const int wave = tid >> 5;
-  const int o = blockIdx.x * kWaves + wave;
-  const bool valid_o = (o < O);
-  const int C = I >> 4;
+  const int tile = blockIdx.x;
+  const int t = threadIdx.x;
+  const int w = t >> 5, lane = t & 31, half = lane >> 4, row = lane & 15;
   const int G = I >> 6;
-  const int n_tiles = I >> 9;
-  const int g_lane = lane >> 2;
-  const uint2* w_row = valid_o ? (words + (size_t)o * C) : nullptr;
-  const __half* s_row = valid_o ? (scales + (size_t)o * G) : nullptr;
+  const int n_chunks = I >> 9;
+  const int r_sw = row & 7;
+  const bool live_a = row < R;
 
-  float acc[NR];
-#pragma unroll
-  for (int r = 0; r < NR; ++r) acc[r] = 0.f;
+  typedef _Float16 H4 __attribute__((ext_vector_type(4)));
+  typedef unsigned U4 __attribute__((ext_vector_type(4)));
+  const int st_chunk = t >> 1, st_sub = t & 1;
 
-  DFlashQ8StageXTile<NR, kWaves>(x, ldx, 0, R, wave, lane, xs_lo[0], xs_hi[0]);
-  uint2 w_cur = valid_o ? DFlashLoadNT2(w_row + lane) : make_uint2(0u, 0u);
-  float s_cur = valid_o ? __half2float(s_row[g_lane]) : 0.f;
+  auto stage_x = [&](int k0) {
+    const float* xb = x + k0 + t * 4;
+#pragma unroll 1
+    for (int r = 0; r < R; ++r) {
+      const float4 v = *reinterpret_cast<const float4*>(xb + (size_t)r * ldx);
+      const H4 h4 = {(_Float16)v.x, (_Float16)v.y, (_Float16)v.z, (_Float16)v.w};
+      *reinterpret_cast<H4*>(&as[r][(st_chunk ^ (r & 7)) * 8 + st_sub * 4]) = h4;
+    }
+  };
+  auto split_pair = [&](uint4 qpair, uint4& qa, uint4& qb) {
+    const uint4 peer = make_uint4(__shfl_xor(qpair.x, 16), __shfl_xor(qpair.y, 16),
+                                  __shfl_xor(qpair.z, 16), __shfl_xor(qpair.w, 16));
+    qa = half ? peer : qpair;
+    qb = half ? qpair : peer;
+  };
 
-#pragma nounroll
-  for (int t = 0; t < n_tiles; ++t) {
+  crucible::prefill::F8 acc = {};
+  const size_t tile_base = (size_t)tile * G;
+
+#pragma unroll 1
+  for (int ch = 0; ch < n_chunks; ++ch) {
+    const int g0 = ch * 8 + w * 2;
+    const uint4 q_a = LoadNT(words + (tile_base + g0) * 32 + lane);
+    const uint4 q_b = LoadNT(words + (tile_base + g0 + 1) * 32 + lane);
+    const _Float16 s_a = static_cast<_Float16>(scales[(tile_base + g0) * 16 + row]);
+    const _Float16 s_b = static_cast<_Float16>(scales[(tile_base + g0 + 1) * 16 + row]);
+    if (ch > 0) __syncthreads();
+    stage_x(ch * kChunkK);
     __syncthreads();
-    const int buf = t & 1;
-    uint2 w_next = make_uint2(0u, 0u);
-    float s_next = 0.f;
-    if (t + 1 < n_tiles) {
-      const int nt = t + 1;
-      DFlashQ8StageXTile<NR, kWaves>(x, ldx, nt * kDFlashQ4TileK, R, wave, lane,
-                                     xs_lo[buf ^ 1], xs_hi[buf ^ 1]);
-      if (valid_o) {
-        w_next = DFlashLoadNT2(w_row + nt * 32 + lane);
-        s_next = __half2float(s_row[nt * 8 + g_lane]);
+
+    uint4 qa0, qa1, qb0, qb1;
+    split_pair(q_a, qa0, qa1);
+    split_pair(q_b, qb0, qb1);
+    const uint2 ktiles[8] = {
+        make_uint2(qa0.x, qa0.y), make_uint2(qa0.z, qa0.w),
+        make_uint2(qa1.x, qa1.y), make_uint2(qa1.z, qa1.w),
+        make_uint2(qb0.x, qb0.y), make_uint2(qb0.z, qb0.w),
+        make_uint2(qb1.x, qb1.y), make_uint2(qb1.z, qb1.w),
+    };
+#pragma unroll
+    for (int s = 0; s < 8; ++s) {
+      const crucible::prefill::H16 bw = DFlashQ4Unpack16(ktiles[s], s < 4 ? s_a : s_b);
+      crucible::prefill::H16 af = {};
+      if (live_a) {
+        const int c0 = w * 16 + s * 2;
+        U4* ap = reinterpret_cast<U4*>(&af);
+        ap[0] = *reinterpret_cast<const U4*>(&as[row][(c0 ^ r_sw) * 8]);
+        ap[1] = *reinterpret_cast<const U4*>(&as[row][((c0 + 1) ^ r_sw) * 8]);
       }
+      acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(af, bw, acc);
+      __builtin_amdgcn_sched_barrier(0);
     }
-    if (valid_o) DFlashQ4Accum16<NR>(w_cur, s_cur, xs_lo[buf], xs_hi[buf], lane, acc);
-    w_cur = w_next;
-    s_cur = s_next;
   }
 
-  if (valid_o) {
+  // Reduce 4 K-quarter waves in dead `as` LDS (4 * 16 * 17 * 4 = 4,352 B <= 16,384 B).
+  __syncthreads();
+  float* red = reinterpret_cast<float*>(&as[0][0]);
 #pragma unroll
-    for (int r = 0; r < NR; ++r) {
-      if (r >= R) break;
-      const float v = WaveSum(acc[r]);
-      if (lane == 0) out[(size_t)r * O + o] = kRoundOut ? DFlashRoundBf16(v) : v;
-    }
+  for (int z = 0; z < 8; ++z) {
+    const int rr = crucible::prefill::FragmentRow(z);
+    red[(w * 16 + rr) * 17 + row] = acc[z];
   }
-}
+  __syncthreads();
 
-// Fused Hybrid Q4_64 (Q) + Q8_64 (K, V) projection for ForwardBlock (1..8 rows per chunk, uniform per-WG branch).
-template <int NR>
-__global__ void __launch_bounds__(256) DFlashQ4Q8FusedQkvKernel(
-    const uint2* __restrict__ wq4, const __half* __restrict__ sq4,
-    const uint4* __restrict__ wk8, const __half* __restrict__ sk8,
-    const uint4* __restrict__ wv8, const __half* __restrict__ sv8,
-    const float* __restrict__ x, int R,
-    float* __restrict__ yq, float* __restrict__ yk, float* __restrict__ yv) {
-  constexpr int kO_Q = 2048, kO_KV = 256;
-  constexpr int kC = 2048 >> 4;
-  constexpr int kG = 2048 >> 6;
-  constexpr int kTiles = 2048 >> 9;
-  __shared__ uint4 xs_lo[2][NR][32];
-  __shared__ uint4 xs_hi[2][NR][32];
-
-  const int tid = threadIdx.x;
-  const int lane = tid & 31;
-  const int wave = tid >> 5;
-  const int g_lane = lane >> 2;
-  const int g_row = blockIdx.x * 8 + wave;
-  const bool is_q = (blockIdx.x < kO_Q / 8);
-
-  float acc[NR];
+  const int er0 = t >> 4, ec = t & 15;
+  const int col = tile * 16 + ec;
 #pragma unroll
-  for (int r = 0; r < NR; ++r) acc[r] = 0.f;
-
-  DFlashQ8StageXTile<NR, 8>(x, 2048, 0, R, wave, lane, xs_lo[0], xs_hi[0]);
-
-  if (is_q) {
-    const uint2* w_row = wq4 + (size_t)g_row * kC;
-    const __half* s_row = sq4 + (size_t)g_row * kG;
-    uint2 w_cur = DFlashLoadNT2(w_row + lane);
-    float s_cur = __half2float(s_row[g_lane]);
-#pragma nounroll
-    for (int t = 0; t < kTiles; ++t) {
-      __syncthreads();
-      const int buf = t & 1;
-      uint2 w_next = make_uint2(0u, 0u);
-      float s_next = 0.f;
-      if (t + 1 < kTiles) {
-        const int nt = t + 1;
-        DFlashQ8StageXTile<NR, 8>(x, 2048, nt * kDFlashQ4TileK, R, wave, lane,
-                                  xs_lo[buf ^ 1], xs_hi[buf ^ 1]);
-        w_next = DFlashLoadNT2(w_row + nt * 32 + lane);
-        s_next = __half2float(s_row[nt * 8 + g_lane]);
-      }
-      DFlashQ4Accum16<NR>(w_cur, s_cur, xs_lo[buf], xs_hi[buf], lane, acc);
-      w_cur = w_next;
-      s_cur = s_next;
-    }
-#pragma unroll
-    for (int r = 0; r < NR; ++r) {
-      if (r >= R) break;
-      const float v = WaveSum(acc[r]);
-      if (lane == 0) yq[(size_t)r * kO_Q + g_row] = v;
-    }
-  } else {
-    const bool is_v = (g_row >= kO_Q + kO_KV);
-    const int local_o = is_v ? (g_row - kO_Q - kO_KV) : (g_row - kO_Q);
-    const uint4* w_row = (is_v ? wv8 : wk8) + (size_t)local_o * kC;
-    const __half* s_row = (is_v ? sv8 : sk8) + (size_t)local_o * kG;
-    float* y_ptr = is_v ? yv : yk;
-    uint4 w_cur = LoadNT(w_row + lane);
-    float s_cur = __half2float(s_row[g_lane]);
-#pragma nounroll
-    for (int t = 0; t < kTiles; ++t) {
-      __syncthreads();
-      const int buf = t & 1;
-      uint4 w_next = make_uint4(0u, 0u, 0u, 0u);
-      float s_next = 0.f;
-      if (t + 1 < kTiles) {
-        const int nt = t + 1;
-        DFlashQ8StageXTile<NR, 8>(x, 2048, nt * kDFlashQ8TileK, R, wave, lane,
-                                  xs_lo[buf ^ 1], xs_hi[buf ^ 1]);
-        w_next = LoadNT(w_row + nt * 32 + lane);
-        s_next = __half2float(s_row[nt * 8 + g_lane]);
-      }
-      DFlashQ8Accum16<NR>(w_cur, s_cur, xs_lo[buf], xs_hi[buf], lane, acc);
-      w_cur = w_next;
-      s_cur = s_next;
-    }
-#pragma unroll
-    for (int r = 0; r < NR; ++r) {
-      if (r >= R) break;
-      const float v = WaveSum(acc[r]);
-      if (lane == 0) y_ptr[(size_t)r * kO_KV + local_o] = v;
+  for (int rt = 0; rt < 2; ++rt) {
+    const int r = rt * 8 + er0;
+    if (r < R && col < O) {
+      const float v = (red[(0 * 16 + r) * 17 + ec] + red[(1 * 16 + r) * 17 + ec]) +
+                      (red[(2 * 16 + r) * 17 + ec] + red[(3 * 16 + r) * 17 + ec]);
+      out[(size_t)r * O + col] = kRoundOut ? DFlashRoundBf16(v) : v;
     }
   }
 }
 
-// Fused Q4_64 Gate+Up SwiGLU (O=6144, I=2048, 1..8 rows per chunk, 16 KB double-buffered LDS, SCRATCH=0).
-template <int NR>
-__global__ void __launch_bounds__(256) DFlashQ4GateUpSwigluKernel(
-    const uint2* __restrict__ wg, const __half* __restrict__ sg,
-    const uint2* __restrict__ wu, const __half* __restrict__ su,
+// Single-pass R = 1..16 FP16 WMMA fused Q4_64 Gate+Up SwiGLU kernel (O=6144, I=2048 -> 384 blocks x 128 threads).
+__global__ void __launch_bounds__(128) DFlashQ4WmmaGateUpSwigluKernel(
+    const uint4* __restrict__ wg, const __half* __restrict__ sg,
+    const uint4* __restrict__ wu, const __half* __restrict__ su,
     const float* __restrict__ x, int O, int R, float* __restrict__ out) {
-  constexpr int kC = 2048 >> 4;
-  constexpr int kG = 2048 >> 6;
-  constexpr int kTiles = 2048 >> 9;
-  __shared__ uint4 xs_lo[2][NR][32];
-  __shared__ uint4 xs_hi[2][NR][32];
+  constexpr int kI = 2048;
+  constexpr int kG = kI >> 6;       // 32
+  constexpr int kChunkK = 512;
+  constexpr int kChunks = kI >> 9;  // 4
+  __shared__ __align__(16) _Float16 as[16][kChunkK];
 
-  const int tid = threadIdx.x;
-  const int lane = tid & 31;
-  const int wave = tid >> 5;
-  const int g_lane = lane >> 2;
-  const int o = blockIdx.x * 8 + wave;
-  const bool valid_o = (o < O);
-  const uint2* wg_row = valid_o ? (wg + (size_t)o * kC) : nullptr;
-  const uint2* wu_row = valid_o ? (wu + (size_t)o * kC) : nullptr;
-  const __half* sg_row = valid_o ? (sg + (size_t)o * kG) : nullptr;
-  const __half* su_row = valid_o ? (su + (size_t)o * kG) : nullptr;
+  const int tile = blockIdx.x;
+  const int t = threadIdx.x;
+  const int w = t >> 5, lane = t & 31, half = lane >> 4, row = lane & 15;
+  const int r_sw = row & 7;
+  const bool live_a = row < R;
 
-  float acc_g[NR];
-  float acc_u[NR];
-#pragma unroll
-  for (int r = 0; r < NR; ++r) acc_g[r] = 0.f, acc_u[r] = 0.f;
+  typedef _Float16 H4 __attribute__((ext_vector_type(4)));
+  typedef unsigned U4 __attribute__((ext_vector_type(4)));
+  const int st_chunk = t >> 1, st_sub = t & 1;
 
-  DFlashQ8StageXTile<NR, 8>(x, 2048, 0, R, wave, lane, xs_lo[0], xs_hi[0]);
-  uint2 wg_cur = valid_o ? DFlashLoadNT2(wg_row + lane) : make_uint2(0u, 0u);
-  uint2 wu_cur = valid_o ? DFlashLoadNT2(wu_row + lane) : make_uint2(0u, 0u);
-  float sg_cur = valid_o ? __half2float(sg_row[g_lane]) : 0.f;
-  float su_cur = valid_o ? __half2float(su_row[g_lane]) : 0.f;
+  auto split_pair = [&](uint4 qpair, uint4& qa, uint4& qb) {
+    const uint4 peer = make_uint4(__shfl_xor(qpair.x, 16), __shfl_xor(qpair.y, 16),
+                                  __shfl_xor(qpair.z, 16), __shfl_xor(qpair.w, 16));
+    qa = half ? peer : qpair;
+    qb = half ? qpair : peer;
+  };
 
-#pragma nounroll
-  for (int t = 0; t < kTiles; ++t) {
+  crucible::prefill::F8 acc_g = {}, acc_u = {};
+  const size_t tile_base = (size_t)tile * kG;
+
+#pragma unroll 1
+  for (int ch = 0; ch < kChunks; ++ch) {
+    const int g0 = ch * 8 + w * 2;
+    const uint4 qg0 = LoadNT(wg + (tile_base + g0) * 32 + lane);
+    const uint4 qu0 = LoadNT(wu + (tile_base + g0) * 32 + lane);
+    const _Float16 sg0 = static_cast<_Float16>(sg[(tile_base + g0) * 16 + row]);
+    const _Float16 su0 = static_cast<_Float16>(su[(tile_base + g0) * 16 + row]);
+    if (ch > 0) __syncthreads();
+    const float* xb = x + ch * kChunkK + t * 4;
+#pragma unroll 1
+    for (int r = 0; r < R; ++r) {
+      const float4 v = *reinterpret_cast<const float4*>(xb + (size_t)r * kI);
+      const H4 h4 = {(_Float16)v.x, (_Float16)v.y, (_Float16)v.z, (_Float16)v.w};
+      *reinterpret_cast<H4*>(&as[r][(st_chunk ^ (r & 7)) * 8 + st_sub * 4]) = h4;
+    }
     __syncthreads();
-    const int buf = t & 1;
-    uint2 wg_next = make_uint2(0u, 0u), wu_next = make_uint2(0u, 0u);
-    float sg_next = 0.f, su_next = 0.f;
-    if (t + 1 < kTiles) {
-      const int nt = t + 1;
-      DFlashQ8StageXTile<NR, 8>(x, 2048, nt * kDFlashQ4TileK, R, wave, lane,
-                                xs_lo[buf ^ 1], xs_hi[buf ^ 1]);
-      if (valid_o) {
-        wg_next = DFlashLoadNT2(wg_row + nt * 32 + lane);
-        wu_next = DFlashLoadNT2(wu_row + nt * 32 + lane);
-        sg_next = __half2float(sg_row[nt * 8 + g_lane]);
-        su_next = __half2float(su_row[nt * 8 + g_lane]);
+
+    // Prefetch group 1 while processing group 0 (keeps VGPRs low and hides DRAM latency).
+    const uint4 qg1 = LoadNT(wg + (tile_base + g0 + 1) * 32 + lane);
+    const uint4 qu1 = LoadNT(wu + (tile_base + g0 + 1) * 32 + lane);
+    const _Float16 sg1 = static_cast<_Float16>(sg[(tile_base + g0 + 1) * 16 + row]);
+    const _Float16 su1 = static_cast<_Float16>(su[(tile_base + g0 + 1) * 16 + row]);
+
+    auto run_grp = [&](uint4 qg, _Float16 scg, uint4 qu, _Float16 scu, int s_off) {
+      uint4 ga, gb, ua, ub;
+      split_pair(qg, ga, gb);
+      split_pair(qu, ua, ub);
+      const uint2 gt[4] = {make_uint2(ga.x, ga.y), make_uint2(ga.z, ga.w),
+                           make_uint2(gb.x, gb.y), make_uint2(gb.z, gb.w)};
+      const uint2 ut[4] = {make_uint2(ua.x, ua.y), make_uint2(ua.z, ua.w),
+                           make_uint2(ub.x, ub.y), make_uint2(ub.z, ub.w)};
+#pragma unroll
+      for (int s = 0; s < 4; ++s) {
+        crucible::prefill::H16 af = {};
+        if (live_a) {
+          const int c0 = w * 16 + (s_off + s) * 2;
+          U4* ap = reinterpret_cast<U4*>(&af);
+          ap[0] = *reinterpret_cast<const U4*>(&as[row][(c0 ^ r_sw) * 8]);
+          ap[1] = *reinterpret_cast<const U4*>(&as[row][((c0 + 1) ^ r_sw) * 8]);
+        }
+        acc_g = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(af, DFlashQ4Unpack16(gt[s], scg), acc_g);
+        acc_u = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(af, DFlashQ4Unpack16(ut[s], scu), acc_u);
+        __builtin_amdgcn_sched_barrier(0);
       }
-    }
-    if (valid_o) {
-      DFlashQ4Accum16<NR>(wg_cur, sg_cur, xs_lo[buf], xs_hi[buf], lane, acc_g);
-      DFlashQ4Accum16<NR>(wu_cur, su_cur, xs_lo[buf], xs_hi[buf], lane, acc_u);
-    }
-    wg_cur = wg_next; wu_cur = wu_next;
-    sg_cur = sg_next; su_cur = su_next;
+    };
+    run_grp(qg0, sg0, qu0, su0, 0);
+    run_grp(qg1, sg1, qu1, su1, 4);
   }
 
-  if (valid_o) {
+  // Reduce gate and up partials in dead `as` LDS (2 * 4 * 16 * 17 * 4 = 8,704 B <= 16,384 B).
+  __syncthreads();
+  float* red_g = reinterpret_cast<float*>(&as[0][0]);
+  float* red_u = red_g + 4 * 16 * 17;
 #pragma unroll
-    for (int r = 0; r < NR; ++r) {
-      if (r >= R) break;
-      const float gv = WaveSum(acc_g[r]);
-      const float uv = WaveSum(acc_u[r]);
-      if (lane == 0) {
-        const float silu = gv / (1.f + __expf(-gv));
-        out[(size_t)r * O + o] = silu * uv;
-      }
+  for (int z = 0; z < 8; ++z) {
+    const int rr = crucible::prefill::FragmentRow(z);
+    red_g[(w * 16 + rr) * 17 + row] = acc_g[z];
+    red_u[(w * 16 + rr) * 17 + row] = acc_u[z];
+  }
+  __syncthreads();
+
+  const int er0 = t >> 4, ec = t & 15;
+  const int col = tile * 16 + ec;
+#pragma unroll
+  for (int rt = 0; rt < 2; ++rt) {
+    const int r = rt * 8 + er0;
+    if (r < R && col < O) {
+      const float gv = (red_g[(0 * 16 + r) * 17 + ec] + red_g[(1 * 16 + r) * 17 + ec]) +
+                       (red_g[(2 * 16 + r) * 17 + ec] + red_g[(3 * 16 + r) * 17 + ec]);
+      const float uv = (red_u[(0 * 16 + r) * 17 + ec] + red_u[(1 * 16 + r) * 17 + ec]) +
+                       (red_u[(2 * 16 + r) * 17 + ec] + red_u[(3 * 16 + r) * 17 + ec]);
+      const float silu = gv / (1.f + __expf(-gv));
+      out[(size_t)r * O + col] = silu * uv;
     }
   }
 }
@@ -1445,54 +1419,34 @@ template <bool kRoundOut = false>
 inline void LaunchDFlashQ4Linear(const DFlashQ4Matrix& W, const float* x_fp32, int ldx,
                                  float* out, int R, hipStream_t stream = nullptr) {
   if (R <= 0) return;
-  assert(W.I % kDFlashQ4TileK == 0);
-  for (int r0 = 0; r0 < R; r0 += 8) {
-    const int n = std::min(8, R - r0);
+  if (W.I <= 0 || W.O <= 0 || (W.I % kDFlashQ4TileK) != 0 || (W.O % 16) != 0) std::abort();
+  for (int r0 = 0; r0 < R; r0 += 16) {
+    const int n = std::min(16, R - r0);
     const float* xc = x_fp32 + (size_t)r0 * ldx;
     float* yc = out + (size_t)r0 * W.O;
-    if (W.O <= 512) {
-      const int blocks = (W.O + 3) / 4;
-      if (n <= 4) DFlashQ4GemvKernel<4, 4, kRoundOut><<<blocks, 128, 0, stream>>>(W.words, W.scales, xc, ldx, W.O, W.I, n, yc);
-      else DFlashQ4GemvKernel<8, 4, kRoundOut><<<blocks, 128, 0, stream>>>(W.words, W.scales, xc, ldx, W.O, W.I, n, yc);
-    } else {
-      const int blocks = (W.O + 7) / 8;
-      if (n <= 4) DFlashQ4GemvKernel<4, 8, kRoundOut><<<blocks, 256, 0, stream>>>(W.words, W.scales, xc, ldx, W.O, W.I, n, yc);
-      else DFlashQ4GemvKernel<8, 8, kRoundOut><<<blocks, 256, 0, stream>>>(W.words, W.scales, xc, ldx, W.O, W.I, n, yc);
-    }
+    DFlashQ4WmmaKernel<kRoundOut><<<W.O / 16, 128, 0, stream>>>(W.words, W.scales, xc, ldx, W.O, W.I, n, yc);
   }
 }
 
 inline void LaunchDFlashQ4Q8FusedQkv(const DFlashQ4Matrix& Wq, const DFlashQ8Matrix& Wk, const DFlashQ8Matrix& Wv,
                                      const float* x_fp32, int R, float* yq, float* yk, float* yv,
                                      hipStream_t stream = nullptr) {
-  for (int r0 = 0; r0 < R; r0 += 8) {
-    const int n = std::min(8, R - r0);
-    const float* xc = x_fp32 + (size_t)r0 * 2048;
-    float* yqc = yq + (size_t)r0 * 2048;
-    float* ykc = yk + (size_t)r0 * 256;
-    float* yvc = yv + (size_t)r0 * 256;
-    if (n <= 4)
-      DFlashQ4Q8FusedQkvKernel<4><<<(2048 + 256 + 256) / 8, 256, 0, stream>>>(
-          Wq.words, Wq.scales, Wk.words, Wk.scales, Wv.words, Wv.scales, xc, n, yqc, ykc, yvc);
-    else
-      DFlashQ4Q8FusedQkvKernel<8><<<(2048 + 256 + 256) / 8, 256, 0, stream>>>(
-          Wq.words, Wq.scales, Wk.words, Wk.scales, Wv.words, Wv.scales, xc, n, yqc, ykc, yvc);
-  }
+  if (R <= 0) return;
+  LaunchDFlashQ4Linear<false>(Wq, x_fp32, 2048, yq, R, stream);
+  LaunchDFlashQ8FusedKvCtx(Wk, Wv, x_fp32, yk, yv, R, stream);
 }
 
 inline void LaunchDFlashQ4GateUpSwiglu(const DFlashQ4Matrix& Wg, const DFlashQ4Matrix& Wu,
                                        const float* x_fp32, int R, float* out,
                                        hipStream_t stream = nullptr) {
-  for (int r0 = 0; r0 < R; r0 += 8) {
-    const int n = std::min(8, R - r0);
+  if (R <= 0) return;
+  if (Wg.O <= 0 || (Wg.O % 16) != 0 || Wg.I != 2048 || Wu.O != Wg.O || Wu.I != 2048) std::abort();
+  for (int r0 = 0; r0 < R; r0 += 16) {
+    const int n = std::min(16, R - r0);
     const float* xc = x_fp32 + (size_t)r0 * 2048;
     float* yc = out + (size_t)r0 * Wg.O;
-    if (n <= 4)
-      DFlashQ4GateUpSwigluKernel<4><<<(Wg.O + 7) / 8, 256, 0, stream>>>(
-          Wg.words, Wg.scales, Wu.words, Wu.scales, xc, Wg.O, n, yc);
-    else
-      DFlashQ4GateUpSwigluKernel<8><<<(Wg.O + 7) / 8, 256, 0, stream>>>(
-          Wg.words, Wg.scales, Wu.words, Wu.scales, xc, Wg.O, n, yc);
+    DFlashQ4WmmaGateUpSwigluKernel<<<Wg.O / 16, 128, 0, stream>>>(
+        Wg.words, Wg.scales, Wu.words, Wu.scales, xc, Wg.O, n, yc);
   }
 }
 

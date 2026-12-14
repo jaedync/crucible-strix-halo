@@ -259,8 +259,10 @@ inline size_t LinearUploadBytes(st::Checkpoint& ck, const std::string& prefix, i
     total = CheckedAddBytes(total, Align256(CheckedMulBytes(static_cast<size_t>(in_dim), sizeof(uint16_t))));
     total = CheckedAddBytes(total, Align256(CheckedMulBytes(static_cast<size_t>(out_dim), sizeof(uint16_t))));
   } else {
+    const st::TensorInfo wi = ck.Info(prefix + ".weight");
+    const size_t elem_b = (wi.dtype == "F16") ? sizeof(uint16_t) : sizeof(float);
     total = CheckedAddBytes(total, Align256(CheckedMul3(static_cast<size_t>(out_dim), static_cast<size_t>(in_dim),
-                                                        sizeof(float))));
+                                                        elem_b)));
   }
   if (check_bias && ck.Has(prefix + ".bias")) {
     total = CheckedAddBytes(total, Align256(CheckedMulBytes(static_cast<size_t>(out_dim), sizeof(float))));
@@ -340,7 +342,13 @@ inline Glm5NextLinearRef PlanLinear(st::Checkpoint& ck, Glm5NextDeviceArena& are
     ref.svh = reinterpret_cast<const __half*>(dst_svh);
   } else {
     ref.k = 0;
-    ref.dense_w = PlanTensorF32(ck, arena, prefix + ".weight", ops);
+    const st::TensorInfo wi = ck.Info(prefix + ".weight");
+    if (wi.dtype == "F16") {
+      // Native F16 on disk (for example tekosML 91GB indexer.wq_b): upload losslessly as FP16 (2x smaller + WMMA).
+      ref.dense_w_f16 = PlanTensorF16(ck, arena, prefix + ".weight", ops);
+    } else {
+      ref.dense_w = PlanTensorF32(ck, arena, prefix + ".weight", ops);
+    }
   }
   if (check_bias && ck.Has(prefix + ".bias")) {
     ref.bias = PlanTensorF32(ck, arena, prefix + ".bias", ops);

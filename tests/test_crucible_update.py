@@ -1365,5 +1365,217 @@ class UninstallTest(Base):
         self.assertEqual((w.pack / "weights.safetensors").read_text(), "WEIGHTS\n")
 
 
+class CrossVersionBundleTest(Base):
+    """A 4-plugin updater delegates staging to the verified target tag's bundle.py, refuses unsafe stage modules,
+    keeps serve.sh aligned across format transitions, and prompts cleanly on non-seekable /dev/tty."""
+
+    FUTURE_FAMILY = "deepseek_v41"
+    FUTURE_PLUGIN = f"libcrucible_{FUTURE_FAMILY}.so"
+
+    def _five_plugin_bundle_source(self):
+        src = Path(bundle.__file__).read_text()
+        old = 'FAMILIES = ("flashnext", "glm5next", "inkling2", "qwen4")'
+        new = f'FAMILIES = ("{self.FUTURE_FAMILY}", "flashnext", "glm5next", "inkling2", "qwen4")'
+        self.assertIn(old, src)
+        return src.replace(old, new, 1)
+
+    def _write_five_plugin_release(self, w, tag=NEW, commit=None, server=b"#!/bin/sh\necho server5\n"):
+        import io
+        import tarfile
+        from bundle_fakes import PLUGINS
+
+        for p in w.release.iterdir():
+            p.unlink()
+        plugins = (*PLUGINS, self.FUTURE_PLUGIN)
+        payload = {"crucible": server, **{name: f"plugin:{name}".encode() for name in plugins}}
+        manifest = {
+            "schema_version": 2, "tag": tag, "commit": commit or w.new_commit, "arch": "gfx1151",
+            "rocm_series": "10.2", "glibc_floor": "2.1", "glibcxx_floor": "3.4",
+            "needs_extra": [], "rocm_needs": [], "build_info": {},
+            "members": {k: {"sha256": sha256_bytes(v), "size": len(v)} for k, v in payload.items()},
+        }
+        entries = [(tarfile.TarInfo(k), v) for k, v in sorted(payload.items())]
+        entries.append((tarfile.TarInfo("manifest.json"), json.dumps(manifest).encode()))
+        archive = w.release / (STEM.format(tag=tag) + ".gz")
+        with tarfile.open(archive, "w:gz", format=tarfile.USTAR_FORMAT) as tf:
+            for member, data in entries:
+                member.size = len(data)
+                tf.addfile(member, io.BytesIO(data))
+        digest = sha256_file(archive)
+        (w.release / "SHA256SUMS").write_text(f"{digest}  {archive.name}\n")
+        return payload
+
+    def _make_format2_four_plugin_install(self, w):
+        from bundle_fakes import PLUGINS, write_bundle
+
+        shutil_rm = __import__("shutil").rmtree
+        shutil_rm(w.dir / "build")
+        (w.dir / "build/lib").mkdir(parents=True)
+        (w.dir / "build/engine").mkdir(parents=True)
+        tmp_rel = w.t / "old-release"
+        tmp_rel.mkdir(exist_ok=True)
+        archive = write_bundle(tmp_rel, OLD, w.old_src_commit, b"#!/bin/sh\necho old-server\n")
+        manifest = bundle.verify(archive, OLD, w.old_src_commit,
+                                 lambda name: (w.dir / "build" / (name if name == "crucible" else f"lib/{name}")).open("wb"))
+        for name in bundle.FILES:
+            bundle.installed_path(w.dir / "build", name).chmod(0o755)
+        (w.dir / "build/engine/release.json").write_text(json.dumps({**manifest, "format": 2, "asset": archive.name}) + "\n")
+        self.assertEqual(release.engine_release(w.dir)["tag"], OLD)
+
+    def _commit_future_bundle(self, w, bundle_text=None, *, symlink_target=None):
+        git(w.src, "checkout", "-q", "main")
+        dest = w.src / "tools/crucible_cli/bundle.py"
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        if dest.exists() or dest.is_symlink():
+            dest.unlink()
+        if symlink_target is not None:
+            dest.symlink_to(symlink_target)
+        else:
+            dest.write_text(bundle_text if bundle_text is not None else self._five_plugin_bundle_source())
+        git(w.src, "add", "-A")
+        git(w.src, "commit", "-q", "-m", "future bundle")
+        git(w.src, "tag", "-f", NEW)
+        w.new_commit = git(w.src, "rev-parse", "HEAD")
+
+    def test_four_plugin_updater_upgrades_to_future_five_plugin_release(self):
+        import importlib.util
+
+        w = self.world()
+        self._make_format2_four_plugin_install(w)
+        self._commit_future_bundle(w)
+        payload = self._write_five_plugin_release(w)
+        self.before = snapshot(w.dir)
+
+        self.assertEqual(self.update("--yes"), 0, self.out)
+        self.assertEqual((w.dir / "VERSION").read_text(), "0.2.0\n")
+        self.assertEqual(git(w.dir, "rev-parse", "HEAD"), w.new_commit)
+        for name, data in payload.items():
+            dst = (w.dir / "build/crucible") if name == "crucible" else (w.dir / "build/lib" / name)
+            self.assertTrue(dst.is_file(), f"missing {dst}")
+            self.assertTrue(os.access(dst, os.X_OK), f"not executable: {dst}")
+            self.assertEqual(dst.read_bytes(), data)
+        record = json.loads((w.dir / "build/engine/release.json").read_text())
+        self.assertEqual(set(record["members"]), set(payload))
+        self.assertIn("5 plugins", self.out)
+        spec = importlib.util.spec_from_file_location("installed_future_bundle", w.dir / "tools/crucible_cli/bundle.py")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        mod.check_install(w.dir / "build", record, NEW)
+
+    def test_five_plugin_upgrade_rolls_back_cleanly_on_health_failure(self):
+        w = self.world(bad_health=True)
+        self._make_format2_four_plugin_install(w)
+        self._commit_future_bundle(w)
+        self._write_five_plugin_release(w)
+        self.before = snapshot(w.dir)
+
+        self.assertEqual(self.update("--yes"), 4, self.out)
+        self.assertFalse((w.dir / "build/lib" / self.FUTURE_PLUGIN).exists())
+        snap = snapshot(w.dir)
+        snap.pop(".crucible/update-hold")
+        self.assertEqual(snap, self.before)
+        self.assertEqual(release.engine_release(w.dir)["tag"], OLD)
+        self.assertEqual((w.dir / ".crucible/update-hold").read_text().strip(), NEW)
+        self.assertTrue(w.machine.active)
+        self.assertEqual(w.leftovers(), [])
+
+    def test_stage_bundle_symlink_is_refused(self):
+        w = self.world()
+        outside = w.t / "outside_bundle.py"
+        outside.write_text(self._five_plugin_bundle_source())
+        self._commit_future_bundle(w, symlink_target=str(outside))
+        self._write_five_plugin_release(w)
+        self.before = snapshot(w.dir)
+
+        self.assertEqual(self.update("--yes"), 1, self.out)
+        self.assertRegex(self.out, r"(?i)link|symlink")
+        self.assertUntouched()
+
+    def test_stage_bundle_path_traversal_is_refused(self):
+        base_src = self._five_plugin_bundle_source()
+        cases = (
+            ("installed_path_escape", base_src.replace(
+                'return build / name if name == "crucible" else build / "lib" / name',
+                'return build / "../escaped" if name == "crucible" else build / "lib" / name')),
+            ("bad_file_name", base_src.replace(
+                'FILES = ("crucible", *(f"libcrucible_{family}.so" for family in FAMILIES))',
+                'FILES = ("../escaped",)')),
+            ("bad_asset_name", base_src.replace(
+                'return f"crucible-{tag}-linux-x86_64-{ARCH}.tar.gz"',
+                'return "../evil.tar.gz"')),
+        )
+        for label, bad_src in cases:
+            with self.subTest(case=label):
+                w = self.world()
+                self._commit_future_bundle(w, bundle_text=bad_src)
+                self._write_five_plugin_release(w)
+                self.before = snapshot(w.dir)
+                self.assertEqual(self.update("--yes"), 1, self.out)
+                self.assertRegex(self.out, r"(?i)invalid|leaves build")
+                self.assertUntouched()
+                self.assertFalse((w.parent / "escaped").exists())
+                self.assertFalse((w.t / "escaped").exists())
+
+    def test_failed_release_download_suggests_install_sh_bridge_and_source_build(self):
+        w = self.world()
+        w.asset("gz").unlink()
+        self.assertEqual(self.update("--yes"), 1, self.out)
+        self.assertIn("install.sh", self.out)
+        self.assertIn("update --dir", self.out)
+        self.assertIn(str(w.dir.resolve()), self.out)
+        self.assertIn("--source-build", self.out)
+        self.assertUntouched()
+
+    def test_update_refreshes_serve_sh_across_format_and_source_build_transitions(self):
+        # Format 1 -> Format 2 in non-service mode drops dead --engine build/engine/crucible from serve.sh.
+        w = self.world()
+        w.unit.unlink()
+        w.machine.active = False
+        (w.dir / ".crucible/serve.sh").write_text(f"#!/bin/sh\nexec {w.dir}/build/crucible serve x --engine {w.dir}/build/engine/crucible\n")
+        self.assertEqual(self.update("--yes"), 0, self.out)
+        serve_v2 = (w.dir / ".crucible/serve.sh").read_text()
+        self.assertIn("build/crucible", serve_v2)
+        self.assertNotIn("--engine", serve_v2)
+        # Format 2 -> --source-build restores --engine build/engine/crucible in serve.sh.
+        self.assertEqual(self.update("--yes", "--tag", OLD, "--source-build"), 0, self.out)
+        serve_src = (w.dir / ".crucible/serve.sh").read_text()
+        self.assertIn("--engine", serve_src)
+        self.assertIn("build/engine/crucible", serve_src)
+
+    def test_tty_prompt_works_on_non_seekable_pty_without_fd_leak(self):
+        import pty
+        import threading
+        from crucible_cli import host as hostmod
+
+        master, slave = pty.openpty()
+        try:
+            slave_path = os.ttyname(slave)
+            before_fds = len(os.listdir("/proc/self/fd"))
+            ask = hostmod._tty_prompt(slave_path)
+            self.assertIsNotNone(ask)
+
+            def respond():
+                buf = b""
+                while b":" not in buf:
+                    chunk = os.read(master, 256)
+                    if not chunk:
+                        break
+                    buf += chunk
+                os.write(master, b"yes\n")
+
+            t = threading.Thread(target=respond)
+            t.start()
+            try:
+                answer = ask("Update now?", "y")
+            finally:
+                t.join(timeout=5)
+            self.assertEqual(answer, "yes")
+            after_fds = len(os.listdir("/proc/self/fd"))
+            self.assertEqual(after_fds, before_fds, "tty_prompt leaked a file descriptor")
+        finally:
+            os.close(master)
+            os.close(slave)
+
+
 if __name__ == "__main__":
     unittest.main()
