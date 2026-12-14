@@ -228,7 +228,7 @@ struct SequenceState {
     ghist.clear();
     gpend.clear();
     ple_ring = nullptr;
-    fixed_slab_.Reset();
+    fixed_slab_.Release();
     if (mrope) {
       HIP_OK_CLEANUP(hipFree(mrope));
       mrope = nullptr;

@@ -235,7 +235,7 @@ void TestScopedSlabRaiiOnPartialFailure() {
     ScopedFixedSlab second(std::move(first));
     assert(first.ptr == nullptr && first.bytes == 0);
     assert(second.ptr == raw2 && second.bytes == 512);
-    second.Reset();
+    second.Release();
     assert(MockFreeTracker::frees == 1);
     assert(second.ptr == nullptr && second.bytes == 0);
   }

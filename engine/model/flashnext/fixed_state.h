@@ -117,7 +117,7 @@ struct ScopedFixedSlab {
   }
   ScopedFixedSlab& operator=(ScopedFixedSlab&& other) noexcept {
     if (this != &other) {
-      Reset();
+      Release();
       ptr = other.ptr;
       bytes = other.bytes;
       release = other.release;
@@ -127,9 +127,9 @@ struct ScopedFixedSlab {
     }
     return *this;
   }
-  ~ScopedFixedSlab() { Reset(); }
+  ~ScopedFixedSlab() { Release(); }
 
-  void Reset() noexcept {
+  void Release() noexcept {
     if (ptr && release) release(ptr);
     ptr = nullptr;
     bytes = 0;
