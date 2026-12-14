@@ -3,12 +3,12 @@
 A native C++/HIP and Rust EXL3 inference engine for AMD Strix Halo (`gfx1151`).
 It serves OpenAI and Anthropic APIs with exact speculative decoding and a tiered memory/SSD KV cache.
 
-| Model | Pack & Memory | `v0.44.22` Speed (greedy / sampled, tok/s) |
+| Model | Pack & Memory | `v0.44.23` Speed (greedy / sampled, tok/s) |
 |---|---|---|
-| **[Qwen4-35B-A3B](docs/QWEN4.md)** | EXL3 **`4.08`**, `5.05 bpw`<br>96 to 128 GB · 1M ctx | 16K prefill: **4,517**<br>1-stream: **113.5 / 108.0**<br>16-stream: **439.4 / 449.3** |
-| **[Qwen3.8-Flash-Next](docs/QUICKSTART.md)** | EXL3 `3.05`, **`4.05`**, `4.18 bpw`<br>96 to 128 GB · 524K ctx | 16K prefill: **2,268**<br>1-stream: **70.9 / 72.4**<br>8-stream: **162.1 / 154.4** |
-| **[Inkling-2-Mini](docs/BENCHMARKS.md)** | EXL3 **`4.09`**, `5.10 bpw`<br>96 GB · 128K ctx | 16K prefill: **1,024**<br>1-stream (`--dflash`): **88.8 / 85.0**<br>8-stream (`--dflash`): **153.6 / 147.0** |
-| **[GLM-5.3-Flash](docs/GLM5.md)** | EXL3 **`2.60 bpw`** (vision)<br>128 GB · 1M ctx | 16K prefill: **676**<br>1-stream (MTP-3): **23.1 / 20.4**<br>4-stream (MTP-3): **39.0 / 35.5** |
+| **[Qwen4-35B-A3B](docs/QWEN4.md)** | EXL3 **`4.08`**, `5.05 bpw`<br>96 to 128 GB · 1M ctx | 16K prefill: **4,513**<br>1-stream: **113.6 / 107.9**<br>16-stream: **470.2 / 462.1** |
+| **[Qwen3.8-Flash-Next](docs/QUICKSTART.md)** | EXL3 `3.05`, **`4.05`**, `4.18 bpw`<br>96 to 128 GB · 524K ctx | 16K prefill: **2,372**<br>1-stream: **74.9 / 72.5**<br>8-stream: **169.2 / 169.6** |
+| **[Inkling-2-Mini](docs/BENCHMARKS.md)** | EXL3 **`4.09`**, `5.10 bpw`<br>96 GB · 128K ctx | 16K prefill: **1,026**<br>1-stream (`--dflash`): **91.1 / 87.9**<br>8-stream (`--dflash`): **192.4 / 156.6** |
+| **[GLM-5.3-Flash](docs/GLM5.md)** | EXL3 **`2.60 bpw`** (vision)<br>128 GB · 1M ctx | 16K prefill: **683**<br>1-stream (MTP-3): **27.0 / 24.2**<br>4-stream (MTP-3): **42.8 / 40.5** |
 
 ## Install and serve
 
@@ -48,7 +48,7 @@ curl -sS http://127.0.0.1:8790/v1/chat/completions -H 'Content-Type: application
 - **Hardware:** AMD Ryzen AI Max+ 395 (Radeon 8060S, `gfx1151`), 96 GB memory (Qwen4-35B-A3B, Inkling-2-Mini, Flash-Next `3.05`) or 128 GB (GLM-5.3-Flash, Flash-Next `4.05`/`4.18`).
 - **OS:** Linux x86_64 (`GLIBC >= 2.36`).
 - **ROCm:** Built with ROCm 10.2. `./crucible setup` installs the private ROCm 10.2 runtime.
-- **GPU memory:** Two kernel parameters expose unified memory to the GPU ([setup steps](docs/QUICKSTART.md#step-1-rocm-the-hip-compiler-and-gpu-access)).
+- **GPU memory:** Two kernel parameters expose unified memory to the GPU ([setup steps](docs/QUICKSTART.md#step-2-let-the-gpu-use-the-memory)).
 - **Disk:** SSD with 31 to 125 GB per model and up to 200 GiB for the KV cache.
 
 ## Greedy vs sampled
@@ -60,18 +60,18 @@ See every arm, power draw, and clock in [Benchmarks](docs/BENCHMARKS.md).
 
 ## Benchmarks
 
-### Unified v0.44.22 sweep (all four families)
+### Unified v0.44.23 sweep (all four families)
 
 <p>
-<picture><source media="(prefers-color-scheme: dark)" srcset="docs/img/sweep-decode-c1-dark.svg"><img src="docs/img/sweep-decode-c1-light.svg" width="412" alt="Grouped bar chart: Single-stream decode throughput (greedy vs vendor-sampled), in tokens per second: Qwen4 4.08 (C=1) 113.5 greedy / 108.0 sampled; Flash-Next 4.05 (C=1) 70.9 greedy / 72.4 sampled; Inkling-2 4.09 (B=1) 88.8 greedy / 85.0 sampled; GLM-5.3 2.60 (C=1) 23.1 greedy / 20.4 sampled. v0.44.22, Dec 13, 2026."></picture>
-<picture><source media="(prefers-color-scheme: dark)" srcset="docs/img/sweep-decode-batch-dark.svg"><img src="docs/img/sweep-decode-batch-light.svg" width="412" alt="Grouped bar chart: Multi-stream decode throughput (greedy vs vendor-sampled), in tokens per second: Qwen4 4.08 (C=16) 439.4 greedy / 449.3 sampled; Flash-Next 4.05 (C=8) 162.1 greedy / 154.4 sampled; Inkling-2 4.09 (B=8) 153.6 greedy / 147.0 sampled; GLM-5.3 2.60 (C=4) 39.0 greedy / 35.5 sampled. v0.44.22, Dec 13, 2026."></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset="docs/img/sweep-decode-c1-dark.svg"><img src="docs/img/sweep-decode-c1-light.svg" width="412" alt="Grouped bar chart: Single-stream decode throughput (greedy vs vendor-sampled), in tokens per second: Qwen4 4.08 (C=1) 113.6 greedy / 107.9 sampled; Flash-Next 4.05 (C=1) 74.9 greedy / 72.5 sampled; Inkling-2 4.09 (B=1) 91.1 greedy / 87.9 sampled; GLM-5.3 2.60 (C=1) 27.0 greedy / 24.2 sampled. v0.44.23, Dec 14, 2026."></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset="docs/img/sweep-decode-batch-dark.svg"><img src="docs/img/sweep-decode-batch-light.svg" width="412" alt="Grouped bar chart: Multi-stream decode throughput (greedy vs vendor-sampled), in tokens per second: Qwen4 4.08 (C=16) 470.2 greedy / 462.1 sampled; Flash-Next 4.05 (C=8) 169.2 greedy / 169.6 sampled; Inkling-2 4.09 (B=8) 192.4 greedy / 156.6 sampled; GLM-5.3 2.60 (C=4) 42.8 greedy / 40.5 sampled. v0.44.23, Dec 14, 2026."></picture>
 </p>
 
 <p>
-<picture><source media="(prefers-color-scheme: dark)" srcset="docs/img/sweep-prefill-16k-dark.svg"><img src="docs/img/sweep-prefill-16k-light.svg" width="412" alt="Bar chart: Cold 16K prefill throughput across four model families, in tokens per second: Qwen4-35B 4.08 HQ 4,517; Flash-Next 4.05bpw 2,268; Inkling-2 SAGE 4.09 1,024; GLM-5.3 sc_2.60bpw 676. v0.44.22, Dec 13, 2026."></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset="docs/img/sweep-prefill-16k-dark.svg"><img src="docs/img/sweep-prefill-16k-light.svg" width="412" alt="Bar chart: Cold 16K prefill throughput across four model families, in tokens per second: Qwen4-35B 4.08 HQ 4,513; Flash-Next 4.05bpw 2,372; Inkling-2 SAGE 4.09 1,026; GLM-5.3 sc_2.60bpw 683. v0.44.23, Dec 14, 2026."></picture>
 </p>
 
-<sub>As of v0.44.22 (Dec 13, 2026): Radeon 8060S, ROCm 10.2, performance, greedy and vendor-sampled.</sub>
+<sub>As of v0.44.23 (Dec 14, 2026): Radeon 8060S, ROCm 10.2, performance, greedy and vendor-sampled.</sub>
 
 Full raw data in [Benchmarks](docs/BENCHMARKS.md) and [results.json](docs/results.json).
 Flash-Next EXL3 packs ([`turboderp/Qwen3.8-Flash-Next-exl3`](https://huggingface.co/turboderp/Qwen3.8-Flash-Next-exl3)): `3.05bpw_h5_ng5`, `4.05bpw_h6_ng6`, `4.18bpw_h6_ng8`.

@@ -89,7 +89,7 @@ the other way. It asks once (the default is yes):
 
 ```text
 No HIP runtime (ROCm) was found on this machine. Setup can download a private copy of the ROCm 10.2 runtime for Crucible:
-90 MB from stable.repo.amd.com, into <install folder>/.crucible/rocm-runtime. It needs no root and changes no system package.
+134 MB from stable.repo.amd.com, into <install folder>/.crucible/rocm-runtime. It needs no root and changes no system package.
 ```
 
 - The files come from AMD's own package index. Setup checks the sha256 of each file against a list that is in this release, and
