@@ -21,6 +21,65 @@ The tables identify each source commit of the private development history. Those
 GB uses decimal bytes. TFLOPS uses decimal floating-point operations per second.
 These are measured chip limits, not the theoretical rates on a product page.
 
+## Crucible v0.44.22: Unified Greedy vs Vendor-Sampled Sweep (All 4 Families, ROCm 10.2)
+
+As of `v0.44.22` (Dec 13, 2026, commit `3c09a4f`), all four shipped model families ran in one unified greedy and vendor-sampled sweep on one AMD Ryzen AI Max+ 395 system (Radeon 8060S `gfx1151`, 128 GB LPDDR5X unified memory, ROCm 10.2 runtime, Linux `7.2.11-arch1-1`, `platform_profile=performance`, isolated single-process runs).
+Every run used the verified `v0.44.22` release binary and plugins with `--conversation-cache-mib 0` (`cached_tokens=0` on every prefill).
+Power and GPU clock telemetry sampled `power1_average` and `pp_dpm_sclk` at 100 ms intervals during every arm.
+The structured dataset lives in [results.json](results.json).
+
+<p>
+<picture><source media="(prefers-color-scheme: dark)" srcset="img/sweep-decode-c1-dark.svg"><img src="img/sweep-decode-c1-light.svg" width="412" alt="Grouped bar chart: Single-stream decode throughput (greedy vs vendor-sampled), in tokens per second: Qwen4 4.08 (C=1) 113.5 greedy / 108.0 sampled; Flash-Next 4.05 (C=1) 70.9 greedy / 72.4 sampled; Inkling-2 4.09 (B=1) 88.8 greedy / 85.0 sampled; GLM-5.3 2.60 (C=1) 23.1 greedy / 20.4 sampled. v0.44.22, Dec 13, 2026."></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset="img/sweep-decode-batch-dark.svg"><img src="img/sweep-decode-batch-light.svg" width="412" alt="Grouped bar chart: Multi-stream decode throughput (greedy vs vendor-sampled), in tokens per second: Qwen4 4.08 (C=16) 439.4 greedy / 449.3 sampled; Flash-Next 4.05 (C=8) 162.1 greedy / 154.4 sampled; Inkling-2 4.09 (B=8) 153.6 greedy / 147.0 sampled; GLM-5.3 2.60 (C=4) 39.0 greedy / 35.5 sampled. v0.44.22, Dec 13, 2026."></picture>
+</p>
+
+<p>
+<picture><source media="(prefers-color-scheme: dark)" srcset="img/sweep-prefill-16k-dark.svg"><img src="img/sweep-prefill-16k-light.svg" width="412" alt="Bar chart: Cold 16K prefill throughput across four model families, in tokens per second: Qwen4-35B 4.08 HQ 4,517; Flash-Next 4.05bpw 2,268; Inkling-2 SAGE 4.09 1,024; GLM-5.3 sc_2.60bpw 676. v0.44.22, Dec 13, 2026."></picture>
+</p>
+
+### Decode: greedy vs vendor-sampled (`v0.44.22`)
+
+Vendor-sampled presets match each family's published coding settings:
+- **Qwen4-35B-A3B** (`4.08 HQ`) and **Qwen3.8-Flash-Next** (`4.05bpw`): thinking off, `temperature=0.7`, `top_p=0.80`, `top_k=20`, `presence_penalty=1.5`.
+- **GLM-5.3-Flash** (`sc_2.60bpw`): thinking off, `temperature=1.0`, `top_p=0.95`, `top_k=0`, `presence_penalty=0`.
+- **Inkling-2-Mini** (`SAGE 4.09` + `--dflash`): `temperature=1.0`.
+
+| Model family and pack | Mode | Greedy (tok/s) | Vendor-sampled (tok/s) | No-stall ms/pass (G / S) | PPT mean W (G / S) | Median clock (G / S) |
+|---|---|---:|---:|---:|---:|---:|
+| **Qwen4-35B-A3B** (`4.08 HQ`) | `C=1` AR (`spec=0`) | `71.18` | `71.31` | `14.05 / 14.02` | `106.1 / 99.6` | `2,897 / 2,900 MHz` |
+| **Qwen4-35B-A3B** (`4.08 HQ`) | `C=1` MTP-7 | `113.45` | `108.05` | `19.64 / 19.19` | `107.5 / 108.4` | `2,899 / 2,899 MHz` |
+| **Qwen4-35B-A3B** (`4.08 HQ`) | `C=12` MTP-7 | `374.87` | `393.83` | `52.89 / 54.04` | `107.7 / 120.2` | `2,833 / 2,899 MHz` |
+| **Qwen4-35B-A3B** (`4.08 HQ`) | `C=16` MTP-7 | `439.41` | `449.34` | `56.74 / 58.01` | `110.6 / 122.6` | `2,858 / 2,899 MHz` |
+| **Qwen3.8-Flash-Next** (`4.05bpw`) | `C=1` AR (`spec=0`) | `39.43` | `39.51` | `25.36 / 25.31` | `112.8 / 110.8` | `2,899 / 2,900 MHz` |
+| **Qwen3.8-Flash-Next** (`4.05bpw`) | `C=1` MTP-7 | `70.94` | `72.41` | `37.66 / 37.73` | `119.6 / 120.1` | `2,900 / 2,899 MHz` |
+| **Qwen3.8-Flash-Next** (`4.05bpw`) | `C=4` MTP-7 | `126.82` | `128.56` | `68.58 / 67.13` | `117.6 / 128.2` | `2,831 / 2,898 MHz` |
+| **Qwen3.8-Flash-Next** (`4.05bpw`) | `C=8` MTP-7 | `162.05` | `154.42` | `79.46 / 83.16` | `121.4 / 131.9` | `2,886 / 2,898 MHz` |
+| **GLM-5.3-Flash** (`sc_2.60bpw`) | `C=1` AR (`spec=0`) | `15.29` | `15.90` | `65.94 / 63.43` | `98.7 / 89.4` | `2,898 / 2,900 MHz` |
+| **GLM-5.3-Flash** (`sc_2.60bpw`) | `C=1` MTP-3 | `23.06` | `20.43` | `91.54 / 92.41` | `99.9 / 100.4` | `2,897 / 2,885 MHz` |
+| **GLM-5.3-Flash** (`sc_2.60bpw`) | `C=4` MTP-3 | `38.97` | `35.46` | `170.61 / 161.13` | `117.4 / 116.4` | `2,899 / 2,862 MHz` |
+| **Inkling-2-Mini** (`SAGE 4.09`) | `B=1` AR (`spec=0`) | `49.04` | `48.51` | `20.56 / 20.79` | `89.5 / 86.5` | `2,893 / 2,893 MHz` |
+| **Inkling-2-Mini** (`SAGE 4.09`) | `B=1` `--dflash` (pooled) | `88.84` | `85.01` | `49.69 / 51.56` | `108.4 / 113.5` | `2,865 / 2,820 MHz` |
+| **Inkling-2-Mini** (`SAGE 4.09`) | `B=8` `--dflash` (decode / e2e) | `153.56 / 138.95` | `147.02 / 133.62` | `52.45 / 54.79` | `112.0 / 121.0` | `2,882 / 2,805 MHz` |
+
+Notes on decode arms:
+- Inkling-2-Mini `B=1 --dflash` pooled throughput combines the math and code prompts (`192` tokens each): greedy measured `142.00 tok/s` on math and `64.64 tok/s` on code (`103.32 tok/s` unweighted mean); vendor-sampled (`T=1.0`) measured `134.94 tok/s` on math and `62.05 tok/s` on code (`98.50 tok/s` unweighted mean).
+- Concurrent decode speeds report steady-state aggregate decode throughput across all streams (`192` tokens per stream); Inkling-2-Mini `B=8` also lists end-to-end throughput including prompt prefill.
+- GLM-5.3-Flash `C=4` MTP-3 sampled ran with full-vocabulary `top_k=0` (`accept=1.78`, `161.13 ms/pass` no-stall).
+
+### Cold prefill (`v0.44.22`, median of 2 runs, `cached_tokens=0`)
+
+| Model family and pack | Tier | Prompt tokens | Speed (tok/s) | TTFT | PPT mean (min to max) | Median clock |
+|---|---|---:|---:|---:|---:|---:|
+| **Qwen4-35B-A3B** (`4.08 HQ`) | `4K` | `4,402` | `4,388.54` | `1.003 s` | `110.4 W` (`53 to 138`) | `2,132 MHz` |
+| **Qwen4-35B-A3B** (`4.08 HQ`) | `16K` | `17,954` | `4,517.28` | `3.974 s` | `146.9 W` (`134 to 151`) | `2,795 MHz` |
+| **Qwen4-35B-A3B** (`4.08 HQ`) | `32K` | `35,874` | `4,449.44` | `8.062 s` | `141.6 W` (`132 to 150`) | `2,757 MHz` |
+| **Qwen3.8-Flash-Next** (`4.05bpw`) | `16K` | `17,943` | `2,268.47` | `7.910 s` | `142.9 W` (`34 to 159`) | `2,608 MHz` |
+| **Qwen3.8-Flash-Next** (`4.05bpw`) | `32K` | `35,863` | `2,263.38` | `15.845 s` | `140.0 W` (`131 to 143`) | `2,620 MHz` |
+| **GLM-5.3-Flash** (`sc_2.60bpw`) | `16K` | `16,997` | `676.30` | `25.133 s` | `140.4 W` (`85 to 149`) | `2,761 MHz` |
+| **Inkling-2-Mini** (`SAGE 4.09`) | `4K` | `4,283` | `1,107.81` | `3.867 s` | `119.0 W` (`42 to 132`) | `2,769 MHz` |
+| **Inkling-2-Mini** (`SAGE 4.09`) | `16K` | `17,051` | `1,023.53` | `16.659 s` | `130.5 W` (`111 to 137`) | `2,890 MHz` |
+| **Inkling-2-Mini** (`SAGE 4.09`) | `32K` | `34,075` | `900.32` | `37.847 s` | `129.6 W` (`110 to 138`) | `2,892 MHz` |
+
 ## Crucible v0.44.21: Inkling-2-Mini `+34%` to `+38%` Cold Prefill (`1,126 / 1,030 / 907 tok/s`) (ROCm 10.2)
 
 As of `v0.44.21` (Dec 13, 2026, Radeon 8060S `gfx1151`, 128 GB UMA, ROCm 10.2, `platform_profile=performance`), Inkling-2-Mini replaces inline WHT-128 input transforms in wide (`>= 64` rows) EXL3 prefill projections and routed MoE with once-per-matrix/expert-group pre-transform kernels and 128-row `RM=8` Wave32 WMMA (`119` VGPRs, `32 KiB` LDS, `0` spills), raises default non-exact prefill chunk size from `512` to `2048` rows (`0` dynamic LDS in both MoE grouping kernels), and enables 2-WG/CU overlapped-LDS `InklingAttnFlashKernel` on SWA and within-rel chunks (`123/123` zero-spill kernels on both ROCm 10.2 and ROCm 7.2, `10/10` `CRUCIBLE_EXACT=1` SHA-256 parity). All measurements are 2-round interleaved ABBA runs on live `crucible serve` against shipped `v0.44.20` on `Inkling-2-Mini` SAGE EXL3 `4.09 bpw`.
