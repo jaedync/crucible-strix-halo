@@ -93,9 +93,11 @@ struct Dsv41PinnedHostBuf {
   }
 };
 
-// Background host helper thread overlapping NVMe Engram pread fetches for L1 (during L0) and L14 (during L2..L13).
+// Parallel host helper pool (QD=8 NVMe pread) overlapping Engram fetches for L1 (during L0) and L14 (during L2..L13).
 class EngramPrefetchWorker {
  public:
+  static constexpr int kPoolThreads = 8;
+
   EngramPrefetchWorker() = default;
   ~EngramPrefetchWorker() { Stop(); }
 
@@ -113,22 +115,40 @@ class EngramPrefetchWorker {
     slots_.clear();
     slots_.resize(static_cast<size_t>(n_engram_layers_));
     stop_ = false;
-    worker_ = std::thread([this]() { ThreadMain(); });
+    gen_ = 0;
+    const int n_threads = std::min(kPoolThreads, std::max(1, n_hash_cols_));
+    idle_threads_ = 0;
+    workers_.reserve(static_cast<size_t>(n_threads));
+    try {
+      for (int w = 0; w < n_threads; ++w) {
+        {
+          std::lock_guard<std::mutex> lk(mu_);
+          ++idle_threads_;
+        }
+        workers_.emplace_back([this]() { ThreadMain(); });
+      }
+    } catch (...) {
+      Stop();
+      throw;
+    }
   }
 
   void Stop() noexcept {
     {
       std::lock_guard<std::mutex> lk(mu_);
       stop_ = true;
-      queue_.clear();
     }
     cv_work_.notify_all();
-    if (worker_.joinable()) worker_.join();
+    cv_done_.notify_all();
+    for (auto& th : workers_) {
+      if (th.joinable()) th.join();
+    }
+    workers_.clear();
     slots_.clear();
     table_ = nullptr;
   }
 
-  bool Active() const noexcept { return worker_.joinable(); }
+  bool Active() const noexcept { return !workers_.empty(); }
 
   // Enqueues all configured Engram layers for the current pass [seqlen, n_engram_layers, n_hash_cols].
   // Must be called when no previous pass is still in flight.
@@ -141,23 +161,29 @@ class EngramPrefetchWorker {
     }
     const size_t concat_dim = static_cast<size_t>(n_hash_cols_) * static_cast<size_t>(head_dim_);
     const size_t per_layer_floats = static_cast<size_t>(seqlen) * concat_dim;
+    const int total_items = seqlen * n_hash_cols_;
     {
-      std::lock_guard<std::mutex> lk(mu_);
-      // Pre-resize all staging buffers before mutating readiness/queue so an OOM cannot deadlock DrainAll().
+      std::unique_lock<std::mutex> lk(mu_);
+      cv_done_.wait(lk, [&]() { return stop_ || idle_threads_ == workers_.size(); });
+      if (stop_) return;
+      // Pre-resize all staging buffers before mutating readiness so an OOM cannot deadlock DrainAll().
       for (int slot = 0; slot < n_engram_layers_; ++slot) {
         slots_[static_cast<size_t>(slot)].buf.Resize(per_layer_floats * sizeof(float));
       }
       hashes_ = engram_hashes;
       seqlen_ = seqlen;
-      queue_.clear();
       for (int slot = 0; slot < n_engram_layers_; ++slot) {
         SlotState& st = slots_[static_cast<size_t>(slot)];
         st.ready = false;
         st.err = nullptr;
-        queue_.push_back(slot);
+        st.total_items = total_items;
+        st.next_item.store(0, std::memory_order_relaxed);
+        st.remaining.store(total_items, std::memory_order_relaxed);
       }
+      idle_threads_ = 0;
+      ++gen_;
     }
-    cv_work_.notify_one();
+    cv_work_.notify_all();
   }
 
   // Blocks until NVMe pread for `engram_slot` finishes and returns pointer to [seqlen, n_hash_cols * head_dim] floats.
@@ -179,56 +205,78 @@ class EngramPrefetchWorker {
   void DrainAll() noexcept {
     if (!Active()) return;
     std::unique_lock<std::mutex> lk(mu_);
-    cv_done_.wait(lk, [&]() {
-      if (stop_) return true;
-      for (const auto& s : slots_) {
-        if (!s.ready) return false;
-      }
-      return true;
-    });
+    cv_done_.wait(lk, [&]() { return stop_ || idle_threads_ == workers_.size(); });
   }
 
  private:
   struct SlotState {
     bool ready = true;
+    int total_items = 0;
+    std::atomic<int> next_item{0};
+    std::atomic<int> remaining{0};
     std::exception_ptr err;
     Dsv41PinnedHostBuf buf;
+
+    SlotState() = default;
+    SlotState(SlotState&& o) noexcept
+        : ready(o.ready),
+          total_items(o.total_items),
+          next_item(o.next_item.load(std::memory_order_relaxed)),
+          remaining(o.remaining.load(std::memory_order_relaxed)),
+          err(std::move(o.err)),
+          buf(std::move(o.buf)) {}
   };
 
   void ThreadMain() {
     const size_t concat_dim = static_cast<size_t>(n_hash_cols_) * static_cast<size_t>(head_dim_);
+    uint64_t my_gen = 0;
     while (true) {
-      int slot = -1;
-      int seqlen = 0;
       {
         std::unique_lock<std::mutex> lk(mu_);
-        cv_work_.wait(lk, [&]() { return stop_ || !queue_.empty(); });
+        cv_work_.wait(lk, [&]() { return stop_ || gen_ != my_gen; });
         if (stop_) return;
-        slot = queue_.front();
-        queue_.pop_front();
-        seqlen = seqlen_;
+        my_gen = gen_;
       }
 
-      std::exception_ptr err;
-      try {
-        float* dst = reinterpret_cast<float*>(slots_[static_cast<size_t>(slot)].buf.ptr);
-        for (int t = 0; t < seqlen; ++t) {
+      // Process slots in ascending order (slot 0 = L1 first, then slot 1 = L14) at QD=8 across all threads.
+      for (int slot = 0; slot < n_engram_layers_; ++slot) {
+        SlotState& st = slots_[static_cast<size_t>(slot)];
+        float* dst_base = reinterpret_cast<float*>(st.buf.ptr);
+        const int total = st.total_items;
+        while (true) {
+          const int item = st.next_item.fetch_add(1, std::memory_order_relaxed);
+          if (item >= total) break;
+          const int t = item / n_hash_cols_;
+          const int c = item - t * n_hash_cols_;
           const size_t h_off = (static_cast<size_t>(t) * static_cast<size_t>(n_engram_layers_) +
                                 static_cast<size_t>(slot)) *
-                               static_cast<size_t>(n_hash_cols_);
-          table_->LookupTokenRows(slot, hashes_.data() + h_off, n_hash_cols_,
-                                  dst + static_cast<size_t>(t) * concat_dim);
+                                   static_cast<size_t>(n_hash_cols_) +
+                               static_cast<size_t>(c);
+          float* dst = dst_base + static_cast<size_t>(t) * concat_dim + static_cast<size_t>(c) * static_cast<size_t>(head_dim_);
+          std::exception_ptr err;
+          try {
+            table_->LookupSingleRow(slot, hashes_[h_off], dst);
+          } catch (...) {
+            err = std::current_exception();
+          }
+          if (err) {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (!st.err) st.err = err;
+          }
+          if (st.remaining.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+            {
+              std::lock_guard<std::mutex> lk(mu_);
+              st.ready = true;
+            }
+            cv_done_.notify_all();
+          }
         }
-      } catch (...) {
-        err = std::current_exception();
       }
-
       {
         std::lock_guard<std::mutex> lk(mu_);
-        slots_[static_cast<size_t>(slot)].err = err;
-        slots_[static_cast<size_t>(slot)].ready = true;
+        ++idle_threads_;
+        if (idle_threads_ == workers_.size()) cv_done_.notify_all();
       }
-      cv_done_.notify_all();
     }
   }
 
@@ -236,12 +284,13 @@ class EngramPrefetchWorker {
   int n_engram_layers_ = 0;
   int n_hash_cols_ = 0;
   int head_dim_ = 0;
-  std::thread worker_;
+  std::vector<std::thread> workers_;
   std::mutex mu_;
   std::condition_variable cv_work_;
   std::condition_variable cv_done_;
   bool stop_ = false;
-  std::deque<int> queue_;
+  uint64_t gen_ = 0;
+  size_t idle_threads_ = 0;
   std::vector<int64_t> hashes_;
   int seqlen_ = 0;
   std::vector<SlotState> slots_;
@@ -506,6 +555,13 @@ struct Dsv41MoeWmmaBucket {
   int count = 0;
 };
 
+// On-GPU small-row (rows <= 8) expert-deduplicated bucket descriptor (aliased into dead WMMA pack scratch).
+struct alignas(16) Dsv41MoeSmallBucket {
+  int expert_id;
+  int count;      // 1..8
+  int slots[8];
+};
+
 // Reusable GPU forward/prefill/DSpark workspace in 1 contiguous UMA arena.
 struct Dsv41DeviceWorkspace {
   int max_rows = 0;
@@ -538,6 +594,8 @@ struct Dsv41DeviceWorkspace {
   float* ffn_pre = nullptr;   // [max_rows, hc_mult]
   float* ffn_post = nullptr;  // [max_rows, hc_mult]
   float* ffn_comb = nullptr;  // [max_rows, hc_mult * hc_mult]
+  float* hc_part = nullptr;   // [4, max_rows, mix_hc_dim] multi-CU K-split dot partials
+  float* hc_inv_rms = nullptr; // [max_rows]
   float* sub_in = nullptr;    // [max_rows, H]
   float* sub_out = nullptr;   // [max_rows, H]
 
@@ -557,7 +615,10 @@ struct Dsv41DeviceWorkspace {
   float* idx_scores = nullptr;   // [max_rows, max_comp_len]
   float* cand_bscores = nullptr; // [max_rows, max_cand_blocks]
   uint8_t* cand_mask = nullptr;  // [max_rows, max_comp_len]
-  int* attn_idxs = nullptr;      // [max_rows, max_topk_total]
+  int* attn_idxs = nullptr;           // [max_rows, max_topk_total]
+  int* shared_topk_raw = nullptr;     // [max_rows, index_topk] persistent across layers
+  int* shared_cand_blocks = nullptr;  // [max_rows, candidate_topk_blocks] persistent across layers
+  int* shared_cand_counts = nullptr;  // [max_rows] persistent across layers
 
   // Engram device staging.
   float* engram_emb = nullptr;  // [max_rows, EngramConcatDim]
@@ -585,6 +646,8 @@ struct Dsv41DeviceWorkspace {
   __half* exl3_xh_b = nullptr;   // [max_exl3_rows * max_exl3_in]
   float* exl3_part_a = nullptr;  // [max_exl3_rows * max_exl3_out]
   float* exl3_part_b = nullptr;  // [max_exl3_rows * max_exl3_out]
+  size_t exl3_part_a_cap = 0;    // float element capacity of exl3_part_a
+  size_t exl3_part_b_cap = 0;    // float element capacity of exl3_part_b
 
   // Output logits & DSpark buffers.
   float* collapsed = nullptr;      // [max_rows, H]
@@ -617,10 +680,12 @@ struct Dsv41DeviceWorkspace {
     d_token_ids = d_positions = d_comp_positions = d_comp_lens = nullptr;
     d_image_mask = d_engram_mask = nullptr;
     h_a = h_b = pre_mix = attn_pre = attn_post = attn_comb = ffn_pre = ffn_post = ffn_comb = nullptr;
+    hc_part = hc_inv_rms = nullptr;
     sub_in = sub_out = qr = q = cur_win_kv = kv_bank = attn_o = o_mid = nullptr;
     comp_kv_tmp = comp_sc_tmp = comp_latents = idx_k_tmp = idx_q = idx_head_w = idx_scores = cand_bscores = nullptr;
     cand_mask = nullptr;
     attn_idxs = nullptr;
+    shared_topk_raw = shared_cand_blocks = shared_cand_counts = nullptr;
     engram_emb = engram_kv = nullptr;
     moe_logits = moe_topk_w = moe_gate = moe_up = moe_act = moe_exp_out = nullptr;
     moe_topk_ids = moe_wmma_order = nullptr;
@@ -630,6 +695,8 @@ struct Dsv41DeviceWorkspace {
     shared_gate = shared_up = shared_act = shared_out = nullptr;
     exl3_xh_a = exl3_xh_b = nullptr;
     exl3_part_a = exl3_part_b = nullptr;
+    exl3_part_a_cap = 0;
+    exl3_part_b_cap = 0;
     collapsed = normed = logits = dspark_taps = dspark_main_x = dspark_markov_bias = nullptr;
     dspark_conf_in = dspark_conf_out = nullptr;
     dspark_draft_ids = nullptr;
@@ -704,9 +771,14 @@ struct Dsv41DeviceWorkspace {
     add_p(T * HC * sizeof(float));
     add_p(T * HC * sizeof(float));
     add_p(T * HC * HC * sizeof(float));
+    add_p(4u * T * static_cast<size_t>(g.MixHcDim()) * sizeof(float));
+    add_p(T * sizeof(float));
     add_p(sub_in_elems * sizeof(float));
     add_p(T * H * sizeof(float));
     add_p(T * m_topk * sizeof(int));  // attn_idxs (persists across DSpark layers)
+    add_p(T * std::max<size_t>(1u, idx_topk) * sizeof(int));
+    add_p(T * static_cast<size_t>(std::max(1, g.candidate_topk_blocks)) * sizeof(int));
+    add_p(T * sizeof(int));
     add_p(exl3_xh_a_elems * sizeof(__half));
     add_p(exl3_part_a_elems * sizeof(float));
     add_p(T * H * sizeof(float));
@@ -847,12 +919,19 @@ struct Dsv41DeviceWorkspace {
       ffn_pre = alloc_t.template operator()<float>(T * HC);
       ffn_post = alloc_t.template operator()<float>(T * HC);
       ffn_comb = alloc_t.template operator()<float>(T * HC * HC);
+      hc_part = alloc_t.template operator()<float>(4u * T * static_cast<size_t>(g.MixHcDim()));
+      hc_inv_rms = alloc_t.template operator()<float>(T);
       sub_in = alloc_t.template operator()<float>(sub_in_elems);
       sub_out = alloc_t.template operator()<float>(T * H);
       attn_idxs = alloc_t.template operator()<int>(T * m_topk);
+      shared_topk_raw = alloc_t.template operator()<int>(T * std::max<size_t>(1u, idx_topk));
+      shared_cand_blocks =
+          alloc_t.template operator()<int>(T * static_cast<size_t>(std::max(1, g.candidate_topk_blocks)));
+      shared_cand_counts = alloc_t.template operator()<int>(T);
 
       exl3_xh_a = alloc_t.template operator()<__half>(exl3_xh_a_elems);
       exl3_part_a = alloc_t.template operator()<float>(exl3_part_a_elems);
+      exl3_part_a_cap = exl3_part_a_elems;
 
       collapsed = alloc_t.template operator()<float>(T * H);
       normed = alloc_t.template operator()<float>(T * H);
@@ -912,6 +991,7 @@ struct Dsv41DeviceWorkspace {
       shared_out = alloc_t.template operator()<float>(T * H);
       exl3_xh_b = alloc_t.template operator()<__half>(exl3_xh_b_elems);
       exl3_part_b = alloc_t.template operator()<float>(exl3_part_b_elems);
+      exl3_part_b_cap = exl3_part_b_elems;
       phase_high = std::max(phase_high, arena.offset);
       arena.offset = phase_high;
 

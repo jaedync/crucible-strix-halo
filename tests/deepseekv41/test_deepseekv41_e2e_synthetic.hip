@@ -207,8 +207,21 @@ int main(int argc, char** argv) {
       };
 
       bool dummy_draft = false;
-      parse(send(R"({"op":"prefill","request_id":1})"), ar_toks, ar_done, dummy_draft);
-      parse(send(R"({"op":"prefill","request_id":2})"), sp_toks, sp_done, sp_had_draft_stats);
+      // Chunked prefill yields cursor progress between 4-token chunks so the scheduler watchdog stays alive.
+      int ar_pf_chunks = 0;
+      int sp_pf_chunks = 0;
+      bool saw_cursor = false;
+      while (ar_toks.empty() && !ar_done && ++ar_pf_chunks < 16) {
+        auto pf_lines = send(R"({"op":"prefill","request_id":1})");
+        for (const auto& l : pf_lines) {
+          if (l.find("\"cursor\":4") != std::string::npos) saw_cursor = true;
+        }
+        parse(pf_lines, ar_toks, ar_done, dummy_draft);
+      }
+      while (sp_toks.empty() && !sp_done && ++sp_pf_chunks < 16) {
+        parse(send(R"({"op":"prefill","request_id":2})"), sp_toks, sp_done, sp_had_draft_stats);
+      }
+      CHECK(ar_pf_chunks >= 2 && sp_pf_chunks >= 2 && saw_cursor);
 
       int guard = 0;
       while (!ar_done && ++guard < 64) {

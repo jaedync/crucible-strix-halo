@@ -87,17 +87,20 @@ struct Dsv41DeviceArena {
   }
 };
 
-// Device-copyable linear weight descriptor supporting EXL3 mul1 (K=15, 2, 25, 3, 35, 4..8) and dense FP32.
+// Device-copyable linear weight descriptor supporting EXL3 mul1 (K=15, 2, 25, 3, 35, 4..8),
+// native dense F16 (exl3_k == -1), and dense FP32 (exl3_k == 0).
 struct Dsv41DeviceLinear {
   int in_dim = 0;
   int out_dim = 0;
-  int exl3_k = 0;  // 0 => dense weight_f32 [out_dim, in_dim]; >0 => EXL3 mul1 tiles + in_scale/out_scale
+  int exl3_k = 0;  // 0 => weight_f32; -1 => native weight_f16; >0 => EXL3 mul1 tiles + in_scale/out_scale
   const uint32_t* tiles = nullptr;
   const __half* in_scale = nullptr;
   const __half* out_scale = nullptr;
   const float* weight_f32 = nullptr;
+  const __half* weight_f16 = nullptr;
 
   __host__ __device__ bool IsExl3() const noexcept { return exl3_k > 0; }
+  __host__ __device__ bool IsDenseF16() const noexcept { return exl3_k == -1 && weight_f16 != nullptr; }
 };
 
 struct Dsv41DeviceExpert {
@@ -156,6 +159,8 @@ struct Dsv41DeviceLayerWeights {
   Dsv41DeviceLinear wkv;
   const float* kv_norm = nullptr;
   std::vector<Dsv41DeviceLinear> wo_a_groups;
+  const Dsv41DeviceLinear* d_wo_a_groups = nullptr;  // device-resident table [o_groups]
+  int wo_a_exl3_k = 0;                               // >0 when all wo_a slices share EXL3 K
   Dsv41DeviceLinear wo_b;
 
   Dsv41DeviceCompressor compressor;
@@ -192,6 +197,8 @@ struct Dsv41DeviceDsparkLayer {
   Dsv41DeviceLinear wkv;
   const float* kv_norm = nullptr;
   std::vector<Dsv41DeviceLinear> wo_a_groups;
+  const Dsv41DeviceLinear* d_wo_a_groups = nullptr;  // device-resident table [o_groups]
+  int wo_a_exl3_k = 0;                               // >0 when all wo_a slices share EXL3 K
   Dsv41DeviceLinear wo_b;
 
   Dsv41DeviceLinear gate_proj;
@@ -209,8 +216,9 @@ struct Dsv41DeviceDsparkWeights {
   const float* main_norm = nullptr;
   std::vector<Dsv41DeviceDsparkLayer> layers;
   const float* final_norm = nullptr;
-  const float* markov_w1_f32 = nullptr;  // [vocab_size, markov_rank]
-  Dsv41DeviceLinear markov_w2;           // [markov_rank -> vocab_size]
+  const float* markov_w1_f32 = nullptr;     // [vocab_size, markov_rank] (when F32/F16)
+  const uint16_t* markov_w1_bf16 = nullptr; // [vocab_size, markov_rank] (native BF16)
+  Dsv41DeviceLinear markov_w2;              // [markov_rank -> vocab_size]
   Dsv41DeviceLinear confidence_proj;     // [hidden_size + markov_rank -> 1]
   bool has_confidence = false;
 };
@@ -257,6 +265,10 @@ inline size_t LinearArenaBytes(st::Checkpoint& ck, const std::string& prefix, in
            AlignSz(static_cast<size_t>(out_dim) * sizeof(uint16_t));
   }
   const size_t elems = static_cast<size_t>(out_dim) * static_cast<size_t>(in_dim);
+  const std::string wname = prefix + ".weight";
+  if (ck.Has(wname) && ck.Info(wname).dtype == "F16") {
+    return AlignSz(elems * sizeof(uint16_t));
+  }
   return AlignSz(elems * sizeof(float));
 }
 
@@ -290,8 +302,16 @@ inline Dsv41DeviceLinear PlanLinearUpload(st::Checkpoint& ck, const std::string&
     return lin;
   }
   const size_t elems = static_cast<size_t>(out_dim) * static_cast<size_t>(in_dim);
+  const std::string wname = prefix + ".weight";
+  if (ck.Info(wname).dtype == "F16") {
+    uint8_t* dst_w = arena.AllocBytes(elems * sizeof(uint16_t));
+    ops.push_back(MakeDsv41ToF16Op(ck, wname, dst_w, elems));
+    lin.exl3_k = -1;
+    lin.weight_f16 = reinterpret_cast<const __half*>(dst_w);
+    return lin;
+  }
   uint8_t* dst_w = arena.AllocBytes(elems * sizeof(float));
-  ops.push_back(MakeDsv41ToF32Op(ck, prefix + ".weight", dst_w, elems));
+  ops.push_back(MakeDsv41ToF32Op(ck, wname, dst_w, elems));
   lin.exl3_k = 0;
   lin.weight_f32 = reinterpret_cast<const float*>(dst_w);
   return lin;
@@ -479,6 +499,7 @@ inline Dsv41DeviceWeights LoadDeepseekV41GpuWeights(const std::string& dir, bool
       arena2_bytes += AlignSz(static_cast<size_t>(g.n_routed_experts) * sizeof(float));
     }
     arena2_bytes += AlignSz(static_cast<size_t>(g.n_routed_experts) * sizeof(Dsv41DeviceExpert));
+    arena2_bytes += AlignSz(static_cast<size_t>(g.o_groups) * sizeof(Dsv41DeviceLinear));
 
     arena1_bytes += LinearArenaBytes(ck, ap + ".wq_a", g.hidden_size, g.q_lora_rank);
     arena1_bytes += LinearArenaBytes(ck, ap + ".wq_b", g.q_lora_rank, g.num_attention_heads * g.head_dim);
@@ -553,6 +574,7 @@ inline Dsv41DeviceWeights LoadDeepseekV41GpuWeights(const std::string& dir, bool
       arena2_bytes += LinearArenaBytes(ck, fp + ".gate", g.hidden_size, dspark_e);
       arena2_bytes += AlignSz(static_cast<size_t>(dspark_e) * sizeof(float));
       arena2_bytes += AlignSz(static_cast<size_t>(dspark_e) * sizeof(Dsv41DeviceExpert));
+      arena2_bytes += AlignSz(static_cast<size_t>(g.o_groups) * sizeof(Dsv41DeviceLinear));
 
       arena1_bytes += LinearArenaBytes(ck, ap + ".wq_a", g.hidden_size, g.q_lora_rank);
       arena1_bytes += LinearArenaBytes(ck, ap + ".wq_b", g.q_lora_rank, g.num_attention_heads * g.head_dim);
@@ -586,7 +608,10 @@ inline Dsv41DeviceWeights LoadDeepseekV41GpuWeights(const std::string& dir, bool
     const std::string last = "mtp." + std::to_string(n_mtp - 1);
     arena2_bytes += AlignSz(static_cast<size_t>(g.hidden_size) * sizeof(float));
     if (g.dspark_markov_rank > 0) {
-      arena2_bytes += AlignSz(static_cast<size_t>(g.vocab_size) * static_cast<size_t>(g.dspark_markov_rank) * sizeof(float));
+      const std::string w1_name = stream_detail::PickExistingName(ck, last + ".markov_head.markov_w1.weight",
+                                                                  last + ".markov_head.embed.weight");
+      const size_t w1_eb = (ck.Info(w1_name).dtype == "BF16") ? sizeof(uint16_t) : sizeof(float);
+      arena2_bytes += AlignSz(static_cast<size_t>(g.vocab_size) * static_cast<size_t>(g.dspark_markov_rank) * w1_eb);
       arena1_bytes += LinearAltArenaBytes(ck, last + ".markov_head.markov_w2", last + ".markov_head.head",
                                           g.dspark_markov_rank, g.vocab_size);
     }
@@ -684,6 +709,17 @@ inline Dsv41DeviceWeights LoadDeepseekV41GpuWeights(const std::string& dir, bool
         sl.exl3_k = 0;
         sl.weight_f32 = reinterpret_cast<const float*>(dst_w);
       }
+    }
+    dl.d_wo_a_groups = out.arena2_small_embed.UploadVector(dl.wo_a_groups);
+    if (!dl.wo_a_groups.empty() && dl.wo_a_groups[0].IsExl3()) {
+      int common_k = dl.wo_a_groups[0].exl3_k;
+      for (const auto& sl : dl.wo_a_groups) {
+        if (sl.exl3_k != common_k) {
+          common_k = 0;
+          break;
+        }
+      }
+      dl.wo_a_exl3_k = common_k;
     }
     dl.wo_b = gpu_weights_detail::PlanLinearUpload(ck, ap + ".wo_b", g.OTotalRank(), g.hidden_size,
                                                    out.arena1_attn_head, ops);
@@ -837,6 +873,17 @@ inline Dsv41DeviceWeights LoadDeepseekV41GpuWeights(const std::string& dir, bool
           sl.weight_f32 = reinterpret_cast<const float*>(dst_w);
         }
       }
+      ml.d_wo_a_groups = out.arena2_small_embed.UploadVector(ml.wo_a_groups);
+      if (!ml.wo_a_groups.empty() && ml.wo_a_groups[0].IsExl3()) {
+        int common_k = ml.wo_a_groups[0].exl3_k;
+        for (const auto& sl : ml.wo_a_groups) {
+          if (sl.exl3_k != common_k) {
+            common_k = 0;
+            break;
+          }
+        }
+        ml.wo_a_exl3_k = common_k;
+      }
       ml.wo_b = gpu_weights_detail::PlanLinearUpload(ck, ap + ".wo_b", g.OTotalRank(), g.hidden_size,
                                                      out.arena1_attn_head, ops);
       ml.gate_proj =
@@ -882,9 +929,15 @@ inline Dsv41DeviceWeights LoadDeepseekV41GpuWeights(const std::string& dir, bool
     if (g.dspark_markov_rank > 0) {
       const std::string w1_name = stream_detail::PickExistingName(ck, last + ".markov_head.markov_w1.weight",
                                                                   last + ".markov_head.embed.weight");
-      out.dspark.markov_w1_f32 = gpu_weights_detail::PlanF32Upload(
-          ck, w1_name, static_cast<size_t>(g.vocab_size) * static_cast<size_t>(g.dspark_markov_rank),
-          out.arena2_small_embed, ops);
+      const size_t w1_elems = static_cast<size_t>(g.vocab_size) * static_cast<size_t>(g.dspark_markov_rank);
+      if (ck.Info(w1_name).dtype == "BF16") {
+        uint8_t* dst = out.arena2_small_embed.AllocBytes(w1_elems * sizeof(uint16_t));
+        ops.push_back(MakeDsv41ToBf16Op(ck, w1_name, dst, w1_elems));
+        out.dspark.markov_w1_bf16 = reinterpret_cast<const uint16_t*>(dst);
+      } else {
+        out.dspark.markov_w1_f32 =
+            gpu_weights_detail::PlanF32Upload(ck, w1_name, w1_elems, out.arena2_small_embed, ops);
+      }
       out.dspark.markov_w2 = gpu_weights_detail::PlanLinearAltUpload(
           ck, last + ".markov_head.markov_w2", last + ".markov_head.head", g.dspark_markov_rank, g.vocab_size,
           out.arena1_attn_head, ops);

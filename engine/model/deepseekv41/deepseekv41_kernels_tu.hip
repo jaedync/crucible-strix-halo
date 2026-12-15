@@ -181,8 +181,9 @@ void DestroyDsv41GpuModelTu(DeepseekV41GpuModel* model) noexcept { delete model;
 std::vector<float> RunDsv41ForwardTu(DeepseekV41GpuModel& model, const std::vector<int>& input_ids,
                                      Dsv41DeviceState& st, bool full_logits, bool exact_mode, hipStream_t stream,
                                      const std::vector<uint8_t>* image_mask, bool capture_dspark_taps,
-                                     Dsv41VerifyRollback* rb) {
-  return model.Forward(input_ids, st, full_logits, exact_mode, stream, image_mask, capture_dspark_taps, rb);
+                                     Dsv41VerifyRollback* rb, bool compute_logits = true) {
+  return model.Forward(input_ids, st, full_logits, exact_mode, stream, image_mask, capture_dspark_taps, rb,
+                       compute_logits);
 }
 
 void RunDsv41RestoreVerifyStepTu(const DeepseekV41GpuModel& model, Dsv41DeviceState& st, const Dsv41VerifyRollback& rb,

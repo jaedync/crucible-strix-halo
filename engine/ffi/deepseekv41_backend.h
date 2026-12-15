@@ -118,6 +118,13 @@ class EngramTokenMapTarget {
   virtual void SetEngramTokenMap(std::vector<int> token_map) = 0;
 };
 
+// Internal deepseekv41-only session extension for chunked prefill progress yields (feeds scheduler watchdog & cancel).
+class PrefillCursorTarget {
+ public:
+  virtual ~PrefillCursorTarget() = default;
+  virtual Events PrefillChunk(uint64_t id, std::optional<size_t>& cursor) = 0;
+};
+
 class DeepseekV41HostSession final : public SessionBackend, public EngramTokenMapTarget {
  public:
   struct Slot {
@@ -712,11 +719,16 @@ class DeepseekV41HostServe final : public ServeBackend {
       }
       throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, std::string("deepseekv41 serve: ") + what + " must be a boolean");
     };
+    std::optional<size_t> cursor;
     auto emit_end = [&](const std::string& end_op) {
       char sec[64];
       std::snprintf(sec, sizeof(sec), "%.6f", std::max(0.0, SteadyNowSeconds() - t0));
-      Emit("{\"event\":\"batch_end\",\"op\":" + JsonQuote(end_op.empty() ? std::string("invalid") : end_op) +
-           ",\"engine_s\":" + sec + "}");
+      std::string out = "{\"event\":\"batch_end\",\"op\":" + JsonQuote(end_op.empty() ? std::string("invalid") : end_op);
+      if (cursor.has_value()) out += ",\"cursor\":" + std::to_string(*cursor);
+      out += ",\"engine_s\":";
+      out += sec;
+      out += "}";
+      Emit(out);
     };
 
     bool open_recoverable = false;
@@ -850,7 +862,11 @@ class DeepseekV41HostServe final : public ServeBackend {
         if (!has_open || req_id == 0) throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "deepseekv41 serve: invalid open");
         EmitEvents(session_->Open(req_id, open_req));
       } else if (op == "prefill") {
-        EmitEvents(session_->Prefill(req_id, {}, 0, {}));
+        if (auto* chunked = dynamic_cast<PrefillCursorTarget*>(session_.get())) {
+          EmitEvents(chunked->PrefillChunk(req_id, cursor));
+        } else {
+          EmitEvents(session_->Prefill(req_id, {}, 0, {}));
+        }
       } else if (op == "step") {
         EmitEvents(session_->Step(req_ids));
       } else if (op == "verify_step") {

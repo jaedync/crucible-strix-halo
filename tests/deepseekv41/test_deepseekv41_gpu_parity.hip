@@ -216,9 +216,11 @@ static void TestOperatorKernels(hipStream_t stream) {
       h_exp[0].w2 = lin;
       h_exp[1] = h_exp[0];
       std::vector<int> h_ids = {0, 1};
-      Dsv41DeviceArena ma(64u * 1024u);
+      std::vector<int> h_ids_dup = {0, 0};
+      Dsv41DeviceArena ma(256u * 1024u);
       Dsv41DeviceExpert* d_exp = ma.UploadVector(h_exp);
       int* d_ids = ma.UploadVector(h_ids);
+      int* d_ids_dup = ma.UploadVector(h_ids_dup);
       __half* d_m_xh_a = reinterpret_cast<__half*>(ma.AllocBytes(2u * I * 2u));
       __half* d_m_xh_b = reinterpret_cast<__half*>(ma.AllocBytes(2u * I * 2u));
       float* d_pa_ex = reinterpret_cast<float*>(ma.AllocBytes(2u * O * 4u));
@@ -228,23 +230,69 @@ static void TestOperatorKernels(hipStream_t stream) {
       hipLaunchKernelGGL(Dsv41MoeExl3InTransformKernel, dim3(1), dim3(256), 0, stream, d_exp, d_ids, d_x, 2, 2, I, 0,
                          d_m_xh_a, d_m_xh_b);
       gpu_detail::LaunchMoeExactForK(k, d_exp, d_ids, 2, d_m_xh_a, d_m_xh_b, I, O, 0, d_pa_ex, d_pb_ex, stream);
+      float* d_oa_ex = reinterpret_cast<float*>(ma.AllocBytes(2u * O * 4u));
+      float* d_ob_ex = reinterpret_cast<float*>(ma.AllocBytes(2u * O * 4u));
+      hipLaunchKernelGGL(Dsv41MoeExl3OutTransformKernel, dim3(1), dim3(256), 0, stream, d_exp, d_ids, d_pa_ex, d_pb_ex,
+                         2, O, 1, 0, /*round_bf16=*/0, d_oa_ex, d_ob_ex);
       if (k == 15) {
         hipLaunchKernelGGL(Dsv41MoeStaggeredGemvKernel<15>, dim3(8), dim3(256), 0, stream, d_exp, d_ids, 2, d_m_xh_a,
-                           d_m_xh_b, I, O, 0, d_pa_st, d_pb_st);
+                           d_m_xh_b, I, O, 0, /*round_bf16=*/0, d_pa_st, d_pb_st);
       } else {
         hipLaunchKernelGGL(Dsv41MoeStaggeredGemvKernel<2>, dim3(8), dim3(256), 0, stream, d_exp, d_ids, 2, d_m_xh_a,
-                           d_m_xh_b, I, O, 0, d_pa_st, d_pb_st);
+                           d_m_xh_b, I, O, 0, /*round_bf16=*/0, d_pa_st, d_pb_st);
       }
+      // Also test Wave 3 K-split R1 + on-GPU deduplicated Multi MoE kernels (S=2, duplicate experts [0, 0]).
+      const int S_test = 2;
+      float* d_pa_r1 = reinterpret_cast<float*>(ma.AllocBytes(static_cast<size_t>(S_test) * 2u * O * 4u));
+      float* d_pb_r1 = reinterpret_cast<float*>(ma.AllocBytes(static_cast<size_t>(S_test) * 2u * O * 4u));
+      float* d_oa_r1 = reinterpret_cast<float*>(ma.AllocBytes(2u * O * 4u));
+      float* d_ob_r1 = reinterpret_cast<float*>(ma.AllocBytes(2u * O * 4u));
+      if (k == 15) {
+        hipLaunchKernelGGL(Dsv41MoeFastGemvR1Kernel<15>, dim3(O >> 7, 2 * S_test, 2), dim3(256), 0, stream, d_exp, d_ids,
+                           2, d_m_xh_a, d_m_xh_b, I, O, S_test, 0, d_pa_r1, d_pb_r1);
+      } else {
+        hipLaunchKernelGGL(Dsv41MoeFastGemvR1Kernel<2>, dim3(O >> 7, 2 * S_test, 2), dim3(256), 0, stream, d_exp, d_ids,
+                           2, d_m_xh_a, d_m_xh_b, I, O, S_test, 0, d_pa_r1, d_pb_r1);
+      }
+      hipLaunchKernelGGL(Dsv41MoeExl3OutTransformKernel, dim3(1), dim3(256), 0, stream, d_exp, d_ids, d_pa_r1, d_pb_r1,
+                         2, O, S_test, 0, /*round_bf16=*/0, d_oa_r1, d_ob_r1);
+
+      Dsv41MoeSmallBucket* d_sb = reinterpret_cast<Dsv41MoeSmallBucket*>(ma.AllocBytes(4u * sizeof(Dsv41MoeSmallBucket)));
+      int* d_nu = reinterpret_cast<int*>(ma.AllocBytes(16u));
+      float* d_oa_ml = reinterpret_cast<float*>(ma.AllocBytes(2u * O * 4u));
+      float* d_ob_ml = reinterpret_cast<float*>(ma.AllocBytes(2u * O * 4u));
+      // Test both distinct experts (cnt=1) and duplicate experts (cnt=2) in Multi MoE kernel!
+      hipLaunchKernelGGL(Dsv41MoeGroupSmallRowsKernel, dim3(1), dim3(32), 0, stream, d_ids_dup, 2, d_sb, d_nu);
+      if (k == 15) {
+        hipLaunchKernelGGL(Dsv41MoeFastGemvMultiKernel<15>, dim3(O >> 7, 2 * S_test, 2), dim3(256), 0, stream, d_exp,
+                           d_sb, d_nu, 2, d_m_xh_a, d_m_xh_b, I, O, S_test, 0, d_pa_r1, d_pb_r1);
+      } else {
+        hipLaunchKernelGGL(Dsv41MoeFastGemvMultiKernel<2>, dim3(O >> 7, 2 * S_test, 2), dim3(256), 0, stream, d_exp,
+                           d_sb, d_nu, 2, d_m_xh_a, d_m_xh_b, I, O, S_test, 0, d_pa_r1, d_pb_r1);
+      }
+      hipLaunchKernelGGL(Dsv41MoeExl3OutTransformKernel, dim3(1), dim3(256), 0, stream, d_exp, d_ids_dup, d_pa_r1,
+                         d_pb_r1, 2, O, S_test, 0, /*round_bf16=*/0, d_oa_ml, d_ob_ml);
+
       std::vector<float> pa_ex(2u * O), pb_ex(2u * O), pa_st(2u * O), pb_st(2u * O);
-      HIP_OK(hipMemcpyAsync(pa_ex.data(), d_pa_ex, pa_ex.size() * 4u, hipMemcpyDeviceToHost, stream));
-      HIP_OK(hipMemcpyAsync(pb_ex.data(), d_pb_ex, pb_ex.size() * 4u, hipMemcpyDeviceToHost, stream));
+      std::vector<float> oa_r1(2u * O), ob_r1(2u * O), oa_ml(2u * O), ob_ml(2u * O);
+      HIP_OK(hipMemcpyAsync(pa_ex.data(), d_oa_ex, pa_ex.size() * 4u, hipMemcpyDeviceToHost, stream));
+      HIP_OK(hipMemcpyAsync(pb_ex.data(), d_ob_ex, pb_ex.size() * 4u, hipMemcpyDeviceToHost, stream));
       HIP_OK(hipMemcpyAsync(pa_st.data(), d_pa_st, pa_st.size() * 4u, hipMemcpyDeviceToHost, stream));
       HIP_OK(hipMemcpyAsync(pb_st.data(), d_pb_st, pb_st.size() * 4u, hipMemcpyDeviceToHost, stream));
+      HIP_OK(hipMemcpyAsync(oa_r1.data(), d_oa_r1, oa_r1.size() * 4u, hipMemcpyDeviceToHost, stream));
+      HIP_OK(hipMemcpyAsync(ob_r1.data(), d_ob_r1, ob_r1.size() * 4u, hipMemcpyDeviceToHost, stream));
+      HIP_OK(hipMemcpyAsync(oa_ml.data(), d_oa_ml, oa_ml.size() * 4u, hipMemcpyDeviceToHost, stream));
+      HIP_OK(hipMemcpyAsync(ob_ml.data(), d_ob_ml, ob_ml.size() * 4u, hipMemcpyDeviceToHost, stream));
       HIP_OK(hipStreamSynchronize(stream));
       const float md_a = MaxAbsDiff(pa_ex.data(), pa_st.data(), pa_ex.size());
       const float md_b = MaxAbsDiff(pb_ex.data(), pb_st.data(), pb_ex.size());
-      if (!(md_a < 1e-4f && md_b < 1e-4f)) {
-        std::fprintf(stderr, "FAIL MoeStaggered K=%d vs Exact: md_a=%g md_b=%g\n", k, md_a, md_b);
+      const float md_r1a = MaxAbsDiff(pa_ex.data(), oa_r1.data(), pa_ex.size());
+      const float md_r1b = MaxAbsDiff(pb_ex.data(), ob_r1.data(), pb_ex.size());
+      const float md_mla = MaxAbsDiff(pa_ex.data(), oa_ml.data(), pa_ex.size());
+      const float md_mlb = MaxAbsDiff(pb_ex.data(), ob_ml.data(), pb_ex.size());
+      if (!(md_a < 1e-4f && md_b < 1e-4f && md_r1a < 1e-4f && md_r1b < 1e-4f && md_mla < 1e-4f && md_mlb < 1e-4f)) {
+        std::fprintf(stderr, "FAIL MoeFast K=%d vs Exact: st=%g/%g r1=%g/%g ml=%g/%g\n", k, md_a, md_b, md_r1a, md_r1b,
+                     md_mla, md_mlb);
         ++g_failures;
       }
     }
@@ -284,6 +332,203 @@ static void TestOperatorKernels(hipStream_t stream) {
     if (!(d_hc < 1e-4f)) {
       std::fprintf(stderr, "FAIL HcMixesSinkhorn max_diff=%g\n", d_hc);
       ++g_failures;
+    }
+
+    // Multi-CU K-split HC + 16-lane Wave32 Sinkhorn parity vs CPU ref & 0-ULP row-invariance across R=1 vs R=4.
+    float* d_hc_part = reinterpret_cast<float*>(op_a.AllocBytes(4u * R_op * 24u * 4u));
+    float* d_hc_irms = reinterpret_cast<float*>(op_a.AllocBytes(R_op * 4u));
+    std::vector<float> h_nw(H_op, 1.0f);
+    float* d_nw = op_a.UploadVector(h_nw);
+    float* d_sub = reinterpret_cast<float*>(op_a.AllocBytes(R_op * H_op * 4u));
+    gpu_detail::RunHcMixesAndPreNormGpu(d_str, d_fn, d_sc, d_bs, d_pre, d_nw, R_op, HC_op, H_op, 10, 1e-20f, 1e-20f,
+                                        crucible::NumericsExact(), d_hc_part, d_hc_irms, d_pre, d_post, d_comb, d_sub,
+                                        stream);
+    HIP_OK(hipMemcpyAsync(g_pre.data(), d_pre, c_pre.size() * 4u, hipMemcpyDeviceToHost, stream));
+    HIP_OK(hipMemcpyAsync(g_post.data(), d_post, c_post.size() * 4u, hipMemcpyDeviceToHost, stream));
+    HIP_OK(hipMemcpyAsync(g_comb.data(), d_comb, c_comb.size() * 4u, hipMemcpyDeviceToHost, stream));
+    HIP_OK(hipStreamSynchronize(stream));
+    const float d_hc_fast = std::max({MaxAbsDiff(c_pre.data(), g_pre.data(), c_pre.size()),
+                                      MaxAbsDiff(c_post.data(), g_post.data(), c_post.size()),
+                                      MaxAbsDiff(c_comb.data(), g_comb.data(), c_comb.size())});
+    if (!(d_hc_fast < 1e-4f)) {
+      std::fprintf(stderr, "FAIL MultiCuHcSinkhorn max_diff=%g\n", d_hc_fast);
+      ++g_failures;
+    }
+
+    // BF16 WMMA SparseAttnSplitWmmaKernel (head_dim=512, n_heads=16, split win+comp banks + -1 padding) vs scalar!
+    {
+      const int Wr = 2, Wh = 16, Wd = 512, Wwin = 20, Wcomp = 30, Wtk = 70;
+      std::vector<float> hq(Wr * Wh * Wd), hwin(Wwin * Wd), hsink(Wh);
+      std::vector<uint16_t> hcomp(Wcomp * Wd);
+      std::vector<int> hidx(Wr * Wtk, -1);
+      for (float& v : hq) v = crucible::exl3_host::Bf16BitsToF32(crucible::exl3_host::F32ToBf16Bits(norm(rng) * 0.4f));
+      for (float& v : hwin) v = crucible::exl3_host::Bf16BitsToF32(crucible::exl3_host::F32ToBf16Bits(norm(rng) * 0.4f));
+      for (uint16_t& v : hcomp) v = crucible::exl3_host::F32ToBf16Bits(norm(rng) * 0.4f);
+      for (float& v : hsink) v = norm(rng) * 0.3f;
+      for (int r = 0; r < Wr; ++r) {
+        for (int j = 0; j < Wwin; ++j) hidx[r * Wtk + j] = (j % 5 == 0 && r == 1) ? -1 : j;
+        for (int j = 0; j < Wcomp; ++j) hidx[r * Wtk + Wwin + j] = Wwin + j;
+      }
+      Dsv41DeviceArena sa(8u << 20);
+      float* d_wq = sa.UploadVector(hq);
+      float* d_wwin = sa.UploadVector(hwin);
+      uint16_t* d_wcomp = sa.UploadVector(hcomp);
+      float* d_wsink = sa.UploadVector(hsink);
+      int* d_widx = sa.UploadVector(hidx);
+      float* d_wo_ref = reinterpret_cast<float*>(sa.AllocBytes(hq.size() * 4u));
+      float* d_wo_wmma = reinterpret_cast<float*>(sa.AllocBytes(hq.size() * 4u));
+      const float sc = 1.0f / std::sqrt(static_cast<float>(Wd));
+      hipLaunchKernelGGL(Dsv41SparseAttnSplitKernel, dim3(Wr * Wh), dim3(256), 0, stream, d_wq, d_wwin, Wwin, d_wcomp,
+                         d_wsink, d_widx, Wr, Wh, Wd, Wtk, sc, 1, d_wo_ref);
+      hipLaunchKernelGGL(Dsv41SparseAttnSplitWmmaKernel, dim3(Wh / 16, Wr), dim3(256), 0, stream, d_wq, d_wwin, Wwin,
+                         d_wcomp, d_wsink, d_widx, Wr, Wh, Wd, Wtk, sc, 1, d_wo_wmma);
+      std::vector<float> o_ref(hq.size()), o_wmma(hq.size());
+      HIP_OK(hipMemcpyAsync(o_ref.data(), d_wo_ref, o_ref.size() * 4u, hipMemcpyDeviceToHost, stream));
+      HIP_OK(hipMemcpyAsync(o_wmma.data(), d_wo_wmma, o_wmma.size() * 4u, hipMemcpyDeviceToHost, stream));
+      HIP_OK(hipStreamSynchronize(stream));
+      const float d_wmma = MaxAbsDiff(o_ref.data(), o_wmma.data(), o_ref.size());
+      if (!(d_wmma < 2e-2f)) {
+        std::fprintf(stderr, "FAIL SparseAttnSplitWmma max_diff=%g\n", d_wmma);
+        ++g_failures;
+      }
+    }
+
+    // Zero-sync RadixTopKSelectKernel bit-exact check (with ties, -0.0f, -inf, +inf, NaN) vs CPU std::partial_sort!
+    {
+      const int Nr = 2, Nn = 1100, Nk = 512;
+      std::vector<float> hsc(Nr * Nn);
+      std::vector<int> hclen = {1050, 900};
+      for (int r = 0; r < Nr; ++r) {
+        for (int i = 0; i < Nn; ++i) {
+          if (i >= hclen[r]) hsc[r * Nn + i] = -std::numeric_limits<float>::infinity();
+          else if (i % 97 == 0) hsc[r * Nn + i] = 0.0f;
+          else if (i % 97 == 1) hsc[r * Nn + i] = -0.0f;
+          else if (i % 131 == 0) hsc[r * Nn + i] = 1.25f;  // ties
+          else if (i % 503 == 0) hsc[r * Nn + i] = std::numeric_limits<float>::quiet_NaN();
+          else hsc[r * Nn + i] = norm(rng);
+        }
+      }
+      Dsv41DeviceArena ra(4u << 20);
+      float* d_rsc = ra.UploadVector(hsc);
+      int* d_rcl = ra.UploadVector(hclen);
+      int* d_rout = reinterpret_cast<int*>(ra.AllocBytes(Nr * Nk * 4u));
+      hipLaunchKernelGGL(Dsv41RadixTopKSelectKernel, dim3(Nr), dim3(256), 0, stream, d_rsc, d_rcl, 0, Nr, Nn, Nk, Nk, 0,
+                         d_rout, nullptr);
+      std::vector<int> got(Nr * Nk);
+      HIP_OK(hipMemcpyAsync(got.data(), d_rout, got.size() * 4u, hipMemcpyDeviceToHost, stream));
+      HIP_OK(hipStreamSynchronize(stream));
+      for (int r = 0; r < Nr; ++r) {
+        const float* sc = hsc.data() + r * Nn;
+        std::vector<int> ord(Nn);
+        std::iota(ord.begin(), ord.end(), 0);
+        std::partial_sort(ord.begin(), ord.begin() + Nk, ord.end(), [&](int a, int b) {
+          const bool na = std::isnan(sc[a]), nb = std::isnan(sc[b]);
+          if (na != nb) return !na;
+          if (na) return a < b;
+          return (sc[a] != sc[b]) ? (sc[a] > sc[b]) : (a < b);
+        });
+        std::vector<int> exp_sel(ord.begin(), ord.begin() + Nk);
+        std::sort(exp_sel.begin(), exp_sel.end());
+        for (int& v : exp_sel) {
+          if (v >= hclen[r] || !(sc[v] > -std::numeric_limits<float>::infinity())) v = -1;
+        }
+        CHECK(std::memcmp(exp_sel.data(), got.data() + r * Nk, Nk * sizeof(int)) == 0);
+      }
+    }
+    // Check R=1 vs row 0 of R=4 is 0-ULP identical!
+    std::vector<float> g1_pre(HC_op), g1_post(HC_op), g1_comb(HC_op * HC_op);
+    gpu_detail::RunHcMixesAndPreNormGpu(d_str, d_fn, d_sc, d_bs, d_pre, d_nw, 1, HC_op, H_op, 10, 1e-20f, 1e-20f,
+                                        crucible::NumericsExact(), d_hc_part, d_hc_irms, d_pre, d_post, d_comb, d_sub,
+                                        stream);
+    HIP_OK(hipMemcpyAsync(g1_pre.data(), d_pre, g1_pre.size() * 4u, hipMemcpyDeviceToHost, stream));
+    HIP_OK(hipMemcpyAsync(g1_post.data(), d_post, g1_post.size() * 4u, hipMemcpyDeviceToHost, stream));
+    HIP_OK(hipMemcpyAsync(g1_comb.data(), d_comb, g1_comb.size() * 4u, hipMemcpyDeviceToHost, stream));
+    HIP_OK(hipStreamSynchronize(stream));
+    CHECK(std::memcmp(g_pre.data(), g1_pre.data(), g1_pre.size() * 4u) == 0);
+    CHECK(std::memcmp(g_post.data(), g1_post.data(), g1_post.size() * 4u) == 0);
+    CHECK(std::memcmp(g_comb.data(), g1_comb.data(), g1_comb.size() * 4u) == 0);
+
+    // Regression H2: under exact_mode=true, rows=12 (>8) vs rows=1 on flat=2048 (>1024) must be 0-ULP bit-identical!
+    {
+      const int Rh = 12, Hh = 512, HCh = 4, Mh = (2 + HCh) * HCh;
+      std::vector<float> h_s(Rh * HCh * Hh), h_f(Mh * HCh * Hh), h_w(Hh, 1.0f), h_p0(Rh * HCh, 0.25f);
+      for (float& v : h_s) v = norm(rng);
+      for (float& v : h_f) v = norm(rng) * 0.1f;
+      Dsv41DeviceArena ha(4u * 1024u * 1024u);
+      float* ds = ha.UploadVector(h_s);
+      float* df = ha.UploadVector(h_f);
+      float* dsc = ha.UploadVector(hc_sc);
+      float* dbs = ha.UploadVector(hc_base);
+      float* dnw = ha.UploadVector(h_w);
+      float* dp0 = ha.UploadVector(h_p0);
+      float* dpt = reinterpret_cast<float*>(ha.AllocBytes(4u * Rh * Mh * 4u));
+      float* dir = reinterpret_cast<float*>(ha.AllocBytes(Rh * 4u));
+      float* dpr = reinterpret_cast<float*>(ha.AllocBytes(Rh * HCh * 4u));
+      float* dpo = reinterpret_cast<float*>(ha.AllocBytes(Rh * HCh * 4u));
+      float* dcb = reinterpret_cast<float*>(ha.AllocBytes(Rh * HCh * HCh * 4u));
+      float* dsb = reinterpret_cast<float*>(ha.AllocBytes(Rh * Hh * 4u));
+      gpu_detail::RunHcMixesAndPreNormGpu(ds, df, dsc, dbs, dp0, dnw, Rh, HCh, Hh, 10, 1e-20f, 1e-20f,
+                                          /*exact_mode=*/true, dpt, dir, dpr, dpo, dcb, dsb, stream);
+      std::vector<float> r12_pre(HCh), r12_sub(Hh), r1_pre(HCh), r1_sub(Hh);
+      HIP_OK(hipMemcpyAsync(r12_pre.data(), dpr, r12_pre.size() * 4u, hipMemcpyDeviceToHost, stream));
+      HIP_OK(hipMemcpyAsync(r12_sub.data(), dsb, r12_sub.size() * 4u, hipMemcpyDeviceToHost, stream));
+      gpu_detail::RunHcMixesAndPreNormGpu(ds, df, dsc, dbs, dp0, dnw, 1, HCh, Hh, 10, 1e-20f, 1e-20f,
+                                          /*exact_mode=*/true, dpt, dir, dpr, dpo, dcb, dsb, stream);
+      HIP_OK(hipMemcpyAsync(r1_pre.data(), dpr, r1_pre.size() * 4u, hipMemcpyDeviceToHost, stream));
+      HIP_OK(hipMemcpyAsync(r1_sub.data(), dsb, r1_sub.size() * 4u, hipMemcpyDeviceToHost, stream));
+      HIP_OK(hipStreamSynchronize(stream));
+      CHECK(std::memcmp(r12_pre.data(), r1_pre.data(), r1_pre.size() * 4u) == 0);
+      CHECK(std::memcmp(r12_sub.data(), r1_sub.data(), r1_sub.size() * 4u) == 0);
+    }
+
+    // Native F16 Dense Linear Tiled (R=1, R=6) & FP16 WMMA (R=32, O=1024) parity vs FP32 reference!
+    {
+      const int Df_in = 128, Df_out = 1024, Df_r = 32;
+      std::vector<float> hx(Df_r * Df_in), hw_f32(Df_out * Df_in), href(Df_r * Df_out, 0.0f);
+      std::vector<__half> hw_f16(Df_out * Df_in);
+      for (float& v : hx) v = norm(rng) * 0.5f;
+      for (size_t i = 0; i < hw_f32.size(); ++i) {
+        hw_f16[i] = __float2half(norm(rng) * 0.25f);
+        hw_f32[i] = __half2float(hw_f16[i]);
+      }
+      for (int r = 0; r < Df_r; ++r) {
+        for (int o = 0; o < Df_out; ++o) {
+          float acc = 0.0f;
+          for (int i = 0; i < Df_in; ++i) acc += hx[r * Df_in + i] * hw_f32[o * Df_in + i];
+          href[r * Df_out + o] = acc;
+        }
+      }
+      Dsv41DeviceArena fa(4u << 20);
+      float* d_fx = fa.UploadVector(hx);
+      __half* d_fw = fa.UploadVector(hw_f16);
+      float* d_fo = reinterpret_cast<float*>(fa.AllocBytes(Df_r * Df_out * 4u));
+      Dsv41DeviceLinear flin;
+      flin.in_dim = Df_in;
+      flin.out_dim = Df_out;
+      flin.exl3_k = -1;
+      flin.weight_f16 = d_fw;
+      // R=1 exact tiled
+      gpu_detail::RunDeviceLinear(flin, d_fx, 1, false, true, nullptr, nullptr, d_fo, stream);
+      std::vector<float> g1(Df_out);
+      HIP_OK(hipMemcpyAsync(g1.data(), d_fo, Df_out * 4u, hipMemcpyDeviceToHost, stream));
+      HIP_OK(hipStreamSynchronize(stream));
+      CHECK(MaxAbsDiff(href.data(), g1.data(), Df_out) < 1e-4f);
+      // R=6 exact tiled: row 0 MUST be 0-ULP identical to R=1!
+      gpu_detail::RunDeviceLinear(flin, d_fx, 6, false, true, nullptr, nullptr, d_fo, stream);
+      std::vector<float> g6(6 * Df_out);
+      HIP_OK(hipMemcpyAsync(g6.data(), d_fo, 6 * Df_out * 4u, hipMemcpyDeviceToHost, stream));
+      HIP_OK(hipStreamSynchronize(stream));
+      CHECK(std::memcmp(g1.data(), g6.data(), Df_out * 4u) == 0);
+      // R=32 FP16 WMMA prefill (!exact_mode)
+      gpu_detail::RunDeviceLinear(flin, d_fx, Df_r, false, false, nullptr, nullptr, d_fo, stream);
+      std::vector<float> g32(Df_r * Df_out);
+      HIP_OK(hipMemcpyAsync(g32.data(), d_fo, g32.size() * 4u, hipMemcpyDeviceToHost, stream));
+      HIP_OK(hipStreamSynchronize(stream));
+      const float md_wmma = MaxAbsDiff(href.data(), g32.data(), g32.size());
+      if (!(md_wmma < 2e-2f)) {
+        std::fprintf(stderr, "FAIL DenseLinearF16Wmma max_diff=%g\n", md_wmma);
+        ++g_failures;
+      }
     }
 
     // SparseAttnSplit vs cpu_ref::SparseAttnToken

@@ -43,7 +43,7 @@ void DestroyDsv41GpuModelTu(DeepseekV41GpuModel* model) noexcept;
 std::vector<float> RunDsv41ForwardTu(DeepseekV41GpuModel& model, const std::vector<int>& input_ids,
                                      Dsv41DeviceState& st, bool full_logits, bool exact_mode, hipStream_t stream,
                                      const std::vector<uint8_t>* image_mask, bool capture_dspark_taps,
-                                     Dsv41VerifyRollback* rb);
+                                     Dsv41VerifyRollback* rb, bool compute_logits = true);
 void RunDsv41RestoreVerifyStepTu(const DeepseekV41GpuModel& model, Dsv41DeviceState& st, const Dsv41VerifyRollback& rb,
                                  int keep_steps, hipStream_t stream);
 void RunDsv41UpdateDsparkKvTu(DeepseekV41GpuModel& model, Dsv41DeviceState& st, int n_rows, bool exact_mode,
@@ -77,7 +77,7 @@ struct Dsv41HipStream {
   Dsv41HipStream& operator=(const Dsv41HipStream&) = delete;
 };
 
-class DeepseekV41GpuSession final : public SessionBackend, public EngramTokenMapTarget {
+class DeepseekV41GpuSession final : public SessionBackend, public EngramTokenMapTarget, public PrefillCursorTarget {
  public:
   struct Slot {
     bool active = false;
@@ -86,6 +86,7 @@ class DeepseekV41GpuSession final : public SessionBackend, public EngramTokenMap
     int capacity = 0;
     OpenRequest req;
     bool prefilled = false;
+    size_t prefill_cursor = 0;
     int last_token = -1;
     uint64_t emitted = 0;
     double prefill_s = 0.0;
@@ -103,12 +104,13 @@ class DeepseekV41GpuSession final : public SessionBackend, public EngramTokenMap
   DeepseekV41GpuSession(const crucible::deepseekv41::DeepseekV41Config& cfg,
                         std::shared_ptr<const crucible::deepseekv41::Dsv41DeviceWeights> weights,
                         std::shared_ptr<crucible::deepseekv41::DeepseekV41GpuModel> model,
-                        std::shared_ptr<std::mutex> model_mu, int default_ctx, int prefill_rows, bool enable_dspark,
-                        const SessionConfig& sc)
+                        std::shared_ptr<std::mutex> model_mu, std::shared_ptr<Dsv41HipStream> stream, int default_ctx,
+                        int prefill_rows, bool enable_dspark, const SessionConfig& sc)
       : cfg_(cfg),
         weights_(std::move(weights)),
         model_(std::move(model)),
         model_mu_(std::move(model_mu)),
+        stream_(std::move(stream)),
         prefill_rows_(std::max(1, prefill_rows)),
         dspark_enabled_(enable_dspark && weights_ && weights_->dspark.loaded) {
     if (sc.slots <= 0 || sc.slots > kDsv41MaxServeStreams) {
@@ -134,8 +136,9 @@ class DeepseekV41GpuSession final : public SessionBackend, public EngramTokenMap
   }
 
   ~DeepseekV41GpuSession() override {
-    if (stream_.handle != nullptr) {
-      HIP_OK_CLEANUP(hipStreamSynchronize(stream_.handle));
+    if (stream_ && stream_->handle != nullptr) {
+      std::lock_guard<std::mutex> model_lk(*model_mu_);
+      HIP_OK_CLEANUP(hipStreamSynchronize(stream_->handle));
     }
   }
 
@@ -216,7 +219,8 @@ class DeepseekV41GpuSession final : public SessionBackend, public EngramTokenMap
     }
     auto pen = crucible::sampling::RequestPenalties(request.ids, opt, cfg_.geom.vocab_size);
     try {
-      chosen->dev_state.Reset(stream_.handle);
+      std::lock_guard<std::mutex> model_lk(*model_mu_);
+      chosen->dev_state.Reset(stream_->handle);
     } catch (...) {
       poisoned_ = true;
       throw;
@@ -226,6 +230,7 @@ class DeepseekV41GpuSession final : public SessionBackend, public EngramTokenMap
     chosen->generation = ++next_gen_;
     chosen->req = request;
     chosen->prefilled = false;
+    chosen->prefill_cursor = 0;
     chosen->last_token = -1;
     chosen->emitted = 0;
     chosen->prefill_s = 0.0;
@@ -246,7 +251,7 @@ class DeepseekV41GpuSession final : public SessionBackend, public EngramTokenMap
     return {ev};
   }
 
-  Events Prefill(uint64_t id, const std::vector<uint64_t>&, int, const PartCallback&) override {
+  Events PrefillChunk(uint64_t id, std::optional<size_t>& cursor) override {
     std::lock_guard<std::mutex> model_lk(*model_mu_);
     CheckNotPoisoned();
     Slot& sl = FindSlot(id);
@@ -260,24 +265,45 @@ class DeepseekV41GpuSession final : public SessionBackend, public EngramTokenMap
     bool mutated = false;
     try {
       mutated = true;
-      for (size_t off = 0; off < total; off += chunk) {
-        const size_t n = std::min(chunk, total - off);
-        std::vector<int> slice(sl.req.ids.begin() + static_cast<ptrdiff_t>(off),
-                               sl.req.ids.begin() + static_cast<ptrdiff_t>(off + n));
-        sl.pending_logits = crucible::deepseekv41::RunDsv41ForwardTu(
-            *model_, slice, sl.dev_state, /*full_logits=*/false, exact_mode, stream_.handle, nullptr,
-            /*capture_dspark_taps=*/dspark_enabled_, nullptr);
-        if (dspark_enabled_) {
-          crucible::deepseekv41::RunDsv41UpdateDsparkKvTu(*model_, sl.dev_state, static_cast<int>(n), exact_mode,
-                                                          stream_.handle);
-        }
+      const bool use_dspark = dspark_enabled_ && sl.req.spec > 0;
+      const size_t dspark_win = static_cast<size_t>(std::max(1, cfg_.geom.sliding_window));
+      const size_t off = sl.prefill_cursor;
+      const size_t n = std::min(chunk, total - off);
+      const bool is_last_chunk = (off + n >= total);
+      // DSpark MTP only retains the trailing sliding_window (128) tokens; earlier chunks just advance mtp_pos.
+      const bool need_dspark_kv = use_dspark && (off + n + dspark_win > total);
+      std::vector<int> slice(sl.req.ids.begin() + static_cast<ptrdiff_t>(off),
+                             sl.req.ids.begin() + static_cast<ptrdiff_t>(off + n));
+      std::vector<float> chunk_logits = crucible::deepseekv41::RunDsv41ForwardTu(
+          *model_, slice, sl.dev_state, /*full_logits=*/false, exact_mode, stream_->handle, nullptr,
+          /*capture_dspark_taps=*/need_dspark_kv, nullptr, /*compute_logits=*/is_last_chunk);
+      if (is_last_chunk) sl.pending_logits = std::move(chunk_logits);
+      if (need_dspark_kv) {
+        crucible::deepseekv41::RunDsv41UpdateDsparkKvTu(*model_, sl.dev_state, static_cast<int>(n), exact_mode,
+                                                        stream_->handle);
+      } else if (use_dspark) {
+        sl.dev_state.mtp_pos += static_cast<int>(n);
       }
-      sl.prefill_s = SteadyNowSeconds() - t0;
+      sl.prefill_cursor = off + n;
+      sl.prefill_s += SteadyNowSeconds() - t0;
+      cursor = sl.prefill_cursor;
+      if (!is_last_chunk) {
+        // Yield after every prefill chunk so batch-v1 feeds the watchdog and checks cancellations.
+        return {};
+      }
       sl.prefilled = true;
       return EmitNextToken(sl);
     } catch (...) {
       if (mutated) poisoned_ = true;
       throw;
+    }
+  }
+
+  Events Prefill(uint64_t id, const std::vector<uint64_t>&, int, const PartCallback&) override {
+    while (true) {
+      std::optional<size_t> cursor;
+      Events evs = PrefillChunk(id, cursor);
+      if (!evs.empty()) return evs;
     }
   }
 
@@ -340,11 +366,12 @@ class DeepseekV41GpuSession final : public SessionBackend, public EngramTokenMap
         Slot& sl = FindSlot(id);
         const double t0 = SteadyNowSeconds();
         mutated = true;
+        const bool use_dspark = dspark_enabled_ && sl.req.spec > 0;
         sl.pending_logits = crucible::deepseekv41::RunDsv41ForwardTu(
-            *model_, {sl.last_token}, sl.dev_state, /*full_logits=*/false, exact_mode, stream_.handle, nullptr,
-            /*capture_dspark_taps=*/dspark_enabled_, nullptr);
-        if (dspark_enabled_) {
-          crucible::deepseekv41::RunDsv41UpdateDsparkKvTu(*model_, sl.dev_state, 1, exact_mode, stream_.handle);
+            *model_, {sl.last_token}, sl.dev_state, /*full_logits=*/false, exact_mode, stream_->handle, nullptr,
+            /*capture_dspark_taps=*/use_dspark, nullptr, /*compute_logits=*/true);
+        if (use_dspark) {
+          crucible::deepseekv41::RunDsv41UpdateDsparkKvTu(*model_, sl.dev_state, 1, exact_mode, stream_->handle);
         }
         sl.decode_s += (SteadyNowSeconds() - t0);
         Events evs = EmitNextToken(sl);
@@ -379,7 +406,7 @@ class DeepseekV41GpuSession final : public SessionBackend, public EngramTokenMap
     crucible::deepseekv41::DsparkProposal prop;
     try {
       prop = crucible::deepseekv41::RunDsv41ProposeDsparkTu(*model_, sl.last_token, sl.dev_state, k_max,
-                                                            /*conf_threshold=*/0.0f, exact_mode, stream_.handle);
+                                                            /*conf_threshold=*/0.0f, exact_mode, stream_->handle);
     } catch (...) {
       poisoned_ = true;
       throw;
@@ -398,7 +425,7 @@ class DeepseekV41GpuSession final : public SessionBackend, public EngramTokenMap
     try {
       mutated = true;
       const std::vector<float> all_logits = crucible::deepseekv41::RunDsv41ForwardTu(
-          *model_, verify_ids, sl.dev_state, /*full_logits=*/true, exact_mode, stream_.handle, nullptr,
+          *model_, verify_ids, sl.dev_state, /*full_logits=*/true, exact_mode, stream_->handle, nullptr,
           /*capture_dspark_taps=*/true, &sl.rollback);
 
       const int V = cfg_.geom.vocab_size;
@@ -452,10 +479,9 @@ class DeepseekV41GpuSession final : public SessionBackend, public EngramTokenMap
       }
 
       crucible::deepseekv41::RunDsv41RestoreVerifyStepTu(*model_, sl.dev_state, sl.rollback, keep_steps,
-                                                         stream_.handle);
-      crucible::deepseekv41::RunDsv41UpdateDsparkKvTu(*model_, sl.dev_state, keep_steps, exact_mode, stream_.handle);
-
+                                                         stream_->handle);
       if (!finished) {
+        crucible::deepseekv41::RunDsv41UpdateDsparkKvTu(*model_, sl.dev_state, keep_steps, exact_mode, stream_->handle);
         sl.has_draft = true;
         sl.draft_proposed += k_draft;
         sl.draft_accepted += accepted;
@@ -473,9 +499,9 @@ class DeepseekV41GpuSession final : public SessionBackend, public EngramTokenMap
   void Settle() override {
     std::lock_guard<std::mutex> model_lk(*model_mu_);
     CheckNotPoisoned();
-    if (stream_.handle != nullptr) {
+    if (stream_ && stream_->handle != nullptr) {
       try {
-        HIP_OK(hipStreamSynchronize(stream_.handle));
+        HIP_OK(hipStreamSynchronize(stream_->handle));
       } catch (...) {
         poisoned_ = true;
         throw;
@@ -565,7 +591,8 @@ class DeepseekV41GpuSession final : public SessionBackend, public EngramTokenMap
   std::shared_ptr<const crucible::deepseekv41::Dsv41DeviceWeights> weights_;
   std::shared_ptr<crucible::deepseekv41::DeepseekV41GpuModel> model_;
   std::shared_ptr<std::mutex> model_mu_;
-  Dsv41HipStream stream_;
+  // Shared engine-wide HIP stream serialized by model_mu_ so sibling sessions never race on model_->ws_.
+  std::shared_ptr<Dsv41HipStream> stream_;
   int prefill_rows_ = 256;
   bool dspark_enabled_ = false;
   bool poisoned_ = false;
@@ -602,6 +629,7 @@ class DeepseekV41GpuEngine final : public EngineBackend {
       gpu_model_ = std::shared_ptr<crucible::deepseekv41::DeepseekV41GpuModel>(
           raw.release(), crucible::deepseekv41::Dsv41GpuModelDeleter{});
       gpu_weights_ = std::move(loaded);
+      shared_stream_ = std::make_shared<Dsv41HipStream>();
     }
   }
 
@@ -616,9 +644,9 @@ class DeepseekV41GpuEngine final : public EngineBackend {
   int LogitRows() const override { return 0; }
 
   std::unique_ptr<SessionBackend> CreateSession(const SessionConfig& config) override {
-    if (gpu_weights_ && gpu_model_) {
-      return std::make_unique<DeepseekV41GpuSession>(cfg_, gpu_weights_, gpu_model_, model_mu_, info_.context,
-                                                     info_.prefill_rows, enable_dspark_, config);
+    if (gpu_weights_ && gpu_model_ && shared_stream_) {
+      return std::make_unique<DeepseekV41GpuSession>(cfg_, gpu_weights_, gpu_model_, model_mu_, shared_stream_,
+                                                     info_.context, info_.prefill_rows, enable_dspark_, config);
     }
     return std::make_unique<DeepseekV41HostSession>(cfg_, nullptr, nullptr, info_.context, config);
   }
@@ -628,6 +656,7 @@ class DeepseekV41GpuEngine final : public EngineBackend {
   std::shared_ptr<const crucible::deepseekv41::Dsv41DeviceWeights> gpu_weights_;
   std::shared_ptr<crucible::deepseekv41::DeepseekV41GpuModel> gpu_model_;
   std::shared_ptr<std::mutex> model_mu_ = std::make_shared<std::mutex>();
+  std::shared_ptr<Dsv41HipStream> shared_stream_;
   bool enable_dspark_ = false;
   EngineInfo info_;
 };
