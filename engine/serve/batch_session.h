@@ -885,10 +885,7 @@ class BatchSession {
       if (!request.images.empty()) opened.vision_slices = active_.at(id)->vision_slices;
       return {opened};
     }
-    for (;;) {
-      auto events = Prefill(id);
-      if (!events.empty()) return events;
-    }
+    return PrefillUntilEvent(id);
   }
 
   // every Frontier point as (slot, buffer index, point), the longest of each slot first. A stopping engine
@@ -1373,7 +1370,7 @@ class BatchSession {
     }
     for (uint64_t id : fallback) {
       if (!active_.contains(id)) continue;
-      auto ev = Prefill(id);
+      auto ev = PrefillUntilEvent(id);
       all_events.insert(all_events.end(), std::make_move_iterator(ev.begin()), std::make_move_iterator(ev.end()));
     }
     return all_events;
@@ -1534,6 +1531,14 @@ class BatchSession {
   }
 
  private:
+  // Both synchronous open and prefill_batch owe each request a token or a terminal event.
+  // A route boundary or the expert scratch limit can split even a short prompt.
+  std::vector<BatchEvent> PrefillUntilEvent(uint64_t id) {
+    for (;;) {
+      auto events = Prefill(id);
+      if (!events.empty()) return events;
+    }
+  }
   std::vector<bool> CheckVerify(const std::vector<uint64_t>& ids) const {
     RequireHealthy();
     if (ids.empty() || ids.size() > size_t(slots_))

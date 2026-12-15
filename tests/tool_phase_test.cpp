@@ -175,6 +175,38 @@ void TestBoundedPrefill() {
   assert(native == engine.chunks);
 }
 
+// The batch protocol requires a first token for each selected ID, even when a route splits its prefill.
+void TestRoutedPrefillBatch() {
+  RoutedEngine engine;
+  engine.context = 2048;
+  engine.prefill_rows = 1024;
+  BatchSession<RoutedEngine> session(engine, 4);
+  auto cold = Request(1, 3);
+  cold.ids.assign(513, 1);
+  cold.in_thinking = true;
+  cold.think_end_id = 2;
+  cold.think_moe_top_k = 4;
+  auto resumed = Request(3, 3);
+  resumed.ids.assign(48, 3);
+  resumed.think_moe_top_k = 4;
+  resumed.think_moe_end = 17;
+  auto peer = Request(5, 3);
+  peer.ids.assign(32, 5);
+  session.Open(1, cold, true);
+  session.Open(2, resumed, true);
+  session.Open(3, peer, true);
+  session.Open(4, peer, true);
+  std::map<uint64_t, int> first;
+  for (const auto& ev : session.PrefillBatch({1, 2, 3, 4})) {
+    if (ev.token) assert(first.emplace(ev.request_id, *ev.token).second);
+  }
+  assert(first.size() == 4);
+  assert(first.at(1) == 2 && first.at(2) == 4 && first.at(3) == 6 && first.at(4) == 6);
+  assert(engine.histories.at(0) == cold.ids && engine.histories.at(1) == resumed.ids);
+  assert(engine.prefill_batch_widths == std::vector<int>{64});
+  assert(session.Step({1, 2, 3, 4}).size() == 4);
+}
+
 void TestDraftBoundary() {
   Phases p;
   p.think_moe_top_k = 3;
@@ -200,4 +232,5 @@ int main() {
   TestBatch();
   TestDraftBoundary();
   TestBoundedPrefill();
+  TestRoutedPrefillBatch();
 }
