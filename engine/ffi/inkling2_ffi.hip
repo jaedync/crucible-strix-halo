@@ -78,6 +78,7 @@ MtpProposal RunInkling2MtpProposeTu(
 #include <new>
 #include <optional>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -832,6 +833,8 @@ class Inkling2GpuSession final : public SessionBackend {
       std::fprintf(stderr, "inkling2 head screen: K=%d, Q2 g64, %zu bytes\n", head.k, need);
     } catch (const std::bad_alloc&) {
       std::fprintf(stderr, "inkling2: insufficient memory for the head screen, using the full head\n");
+    } catch (const std::domain_error& e) {
+      std::fprintf(stderr, "inkling2: %s, using the full head\n", e.what());
     }
   }
 

@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
+#include <stdexcept>
 #include <vector>
 
 #include <hip/hip_fp16.h>
@@ -119,6 +120,28 @@ std::vector<float> ExactExl3Reference(const uint32_t* d_tiles, const __half* d_s
   return res;
 }
 
+void TestNonfiniteScales(const uint32_t* tiles, __half* suh, __half* svh, int I, int O, int K, int front_s) {
+  for (__half* last : {suh + I - 1, svh + O - 1}) {
+    __half saved;
+    HIP_OK(hipMemcpy(&saved, last, sizeof(saved), hipMemcpyDeviceToHost));
+    for (float value : {NAN, INFINITY, -INFINITY}) {
+      const __half bad = __float2half(value);
+      HIP_OK(hipMemcpy(last, &bad, sizeof(bad), hipMemcpyHostToDevice));
+      bool rejected = false;
+      try {
+        HeadScreenWeights weights(tiles, suh, svh, I, O, K, front_s);
+      } catch (const std::domain_error&) {
+        rejected = true;
+      }
+      if (!rejected) {
+        std::fprintf(stderr, "FAIL: head screen accepted a nonfinite %s scale\n", last == suh + I - 1 ? "input" : "output");
+        std::exit(1);
+      }
+    }
+    HIP_OK(hipMemcpy(last, &saved, sizeof(saved), hipMemcpyHostToDevice));
+  }
+}
+
 void TestShape(int I, int O, int K) {
   std::printf("Testing H=%d O=%d K=%d...\n", I, O, K);
   uint64_t rng = 0x123456789abcdef0ull ^ (uint64_t(I) << 16) ^ uint64_t(K);
@@ -145,8 +168,10 @@ void TestShape(int I, int O, int K) {
     std::fill(h_svh.begin() + valid, h_svh.end(), __float2half(16.0f));
     HIP_OK(hipMemcpy(d_svh, h_svh.data(), sizeof(__half) * O, hipMemcpyHostToDevice));
   }
-  // Build 2-bit screen weights on GPU.
-  HeadScreenWeights weights(d_tiles, d_suh, d_svh, I, O, K, I == kHeadScreenDimInkling2 ? 0 : 1);
+  const int front_s = I == kHeadScreenDimInkling2 ? 0 : 1;
+  TestNonfiniteScales(d_tiles, d_suh, d_svh, I, O, K, front_s);
+  // Build the screen after restoring both finite scales.
+  HeadScreenWeights weights(d_tiles, d_suh, d_svh, I, O, K, front_s);
   HeadScreenWorkspace ws;
   ws.Init(I, O);
 
