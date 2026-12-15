@@ -62,7 +62,7 @@ struct StageInputs {
   size_t wcopy_halves = 0;     // the half path's decode copy, 0 when there is none
   size_t decode_partial = 0;   // the floor of the split-K workspace (decode plans)
   bool unfused = false;        // an unfused prefill group is possible (CRUCIBLE_PF_TILES): keep the full workspace
-  bool moe_all_tile = false;   // every layer takes the MoE tile path on launches of kPrefillMoeTileRows rows or more
+  bool moe_all_tile = false;   // every layer can use tiles for large native-width launches
   size_t phase_capacity = 0;  // batch-v1: alternate routes use short, unmerged launches
   size_t moe_slots = kSlots;   // routed top_k + shared expert (overrideable by CRUCIBLE_MOE_TOP_K)
 };
@@ -126,7 +126,11 @@ inline MoePlan PlanMoe(const StageInputs& in) {
   p.xu = p.xg + StageAlignUp(s * kHidden * kStageHalfBytes);
   p.pd = p.xg;  // s * kHidden floats = the bytes of xg and xu together
   const size_t end = p.xu + StageAlignUp(s * kHidden * kStageHalfBytes);
-  p.plain_slots = in.moe_all_tile ? std::max(phase, std::min(s, kStagePlainRows * slots_per_row)) : s;
+  const size_t plain_rows = in.moe_all_tile ? std::min(in.launch, kStagePlainRows) : in.launch;
+  // Native output can use tiles even if a smaller process override needs the plain grid.
+  const size_t native_plain = in.phase_capacity ? plain_rows * kSlots : 0;
+  const size_t stock_plain = (stock == kSlots ? plain_rows : in.launch) * stock;
+  p.plain_slots = std::max({phase, native_plain, stock_plain});
   p.pg = p.xu + StageAlignUp(p.plain_slots * kHidden * kStageHalfBytes);
   p.pu = p.pg + StageAlignUp(p.plain_slots * kMoeInter * sizeof(float));
   p.bytes = std::max(end, p.pu + StageAlignUp(p.plain_slots * kMoeInter * sizeof(float)));

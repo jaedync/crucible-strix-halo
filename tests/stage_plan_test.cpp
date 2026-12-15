@@ -123,6 +123,13 @@ void CheckPhaseScratch() {
       assert(m.plain_slots >= std::min(room, size_t(512)) * 33);
       if (k != kTopK) assert(m.plain_slots == m.slots);
       if (room > 4096 && k == kTopK) assert(m.slots == room * kSlots);
+      // A smaller global k uses the plain kernels. Only the native route uses tiles.
+      in.moe_all_tile = true;
+      const auto tiled = PlanMoe(in);
+      const size_t native = std::min(room, kStagePlainRows) * kSlots;
+      const size_t stock = k == kTopK ? native : room * (k + 1);
+      assert(tiled.plain_slots == std::max({native, stock, std::min(room, size_t(512)) * 33}));
+      CheckMoe(in, tiled);
     }
   }
 }

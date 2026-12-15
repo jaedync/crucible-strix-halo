@@ -1542,7 +1542,7 @@ class Engine {
         (size_t)MoeExpertJobs(kPackedRows, moe_capacity_) * kMaxRows * (2 * kMoeInter + kHidden);
     in.decode_partial = std::max(kPartial, moe_decode_partial);
     in.unfused = crucible::SwitchText("CRUCIBLE_PF_TILES") != nullptr;
-    in.moe_all_tile = !MoeOverrideActive() && MoeAllTile();
+    in.moe_all_tile = (phase_routing_ || !MoeOverrideActive()) && MoeAllTile();
     in.moe_slots = (size_t)moe_slots_;
     in.phase_capacity = phase_routing_ ? moe_capacity_ : 0;
     partial_capacity_ = crucible::StagePartialFloats(in);
