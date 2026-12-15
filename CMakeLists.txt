@@ -591,6 +591,7 @@ add_custom_command(
           $<TARGET_OBJECTS:crucible_c_api>
           "${INKLING2_FFI_OBJ}"
           "${INKLING2_KERNELS_OBJ}"
+          "${HEAD_SCREEN_TU_OBJ}"
           -Wl,--start-group
           "$<TARGET_FILE:crucible_host>"
           -Wl,--end-group
@@ -598,7 +599,7 @@ add_custom_command(
           ${CRUCIBLE_LINK_RPATH} -pthread
           -o "${CRUCIBLE_PLUGIN_INKLING2_SO}"
   DEPENDS crucible_plugin_v1_inkling2_obj crucible_c_api crucible_inkling2_ffi crucible_inkling2_kernels crucible_host
-          "${INKLING2_FFI_OBJ}" "${INKLING2_KERNELS_OBJ}"
+          "${INKLING2_FFI_OBJ}" "${INKLING2_KERNELS_OBJ}" crucible_head_screen "${HEAD_SCREEN_TU_OBJ}"
           "${CMAKE_SOURCE_DIR}/engine/ffi/plugin_v1.map"
           $<TARGET_OBJECTS:crucible_plugin_v1_inkling2_obj> $<TARGET_OBJECTS:crucible_c_api>
   COMMENT "LINK ${CRUCIBLE_PLUGIN_INKLING2_SO} (crucible_plugin_v1 family=inkling2)"

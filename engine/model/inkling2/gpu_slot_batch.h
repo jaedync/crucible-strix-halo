@@ -87,8 +87,8 @@ inline int ValidateSlotBatch(const Inkling2DeviceWeights& dw, const std::vector<
   if (b < 1 || b > kInkling2MaxDecodeSlots || slots.size() != tokens.size()) {
     throw std::invalid_argument("inkling2: slot batch needs 1..8 tokens and one state per token");
   }
-  if (logits_mode == ForwardLogitsMode::kLastRowOnly) {
-    throw std::invalid_argument("inkling2: slot batch returns one row per slot, not kLastRowOnly");
+  if (logits_mode != ForwardLogitsMode::kAllRows && logits_mode != ForwardLogitsMode::kSkipLogits) {
+    throw std::invalid_argument("inkling2: slot batch needs all logits or no logits");
   }
   if (!(ws.geom == g)) throw std::invalid_argument("inkling2: slot batch workspace mismatch");
   if (b > ws.max_tokens) throw std::out_of_range("inkling2: slot batch exceeds workspace max_tokens");

@@ -27,15 +27,24 @@ impl MoeFit {
 
     // Inkling2GpuSession reserves one shared target pool. DFlash can verify eight slots in one pass.
     pub fn inkling_workspace(self, slots: i64, exact: bool) -> u64 {
-        let k = self.top_k.unwrap_or(8) as u64;
+        let k = self.top_k.unwrap_or(8);
         let logit_rows = 17 * if self.dflash { slots.clamp(1, 8) as u64 } else { 1 };
-        let requested = self.prefill.unwrap_or(if exact { 256 } else { 2048 }).clamp(0, 4096) as u64;
-        let rows = if k == 8 { requested } else { requested.min(16_384 / k) }.max(logit_rows);
-        inkling_pool(rows, logit_rows, k)
+        let requested = self.prefill.unwrap_or(if exact { 256 } else { 2048 }).clamp(0, 4096);
+        let rows = inkling_prefill(requested, self.top_k) as u64;
+        inkling_pool(rows.max(logit_rows), logit_rows, k as u64)
     }
 }
 
-fn routing_k(cli: Option<i64>, env: Option<&str>) -> Option<i64> {
+// The reported grid and the fit must both match Inkling2MaxPrefillRowsForTopK.
+// Preserve out-of-range requests for validation rather than making them valid by clamping.
+pub(super) fn inkling_prefill(rows: i64, top_k: Option<i64>) -> i64 {
+    match top_k {
+        Some(k @ 1..=32) if k != 8 && (1..=4096).contains(&rows) => rows.min(16_384 / k),
+        _ => rows,
+    }
+}
+
+pub(super) fn routing_k(cli: Option<i64>, env: Option<&str>) -> Option<i64> {
     // Invalid values are rejected by the CLI or plugin. Never use them in allocation arithmetic.
     cli.or_else(|| env.filter(|s| s.bytes().all(|c| c.is_ascii_digit()))?.parse().ok()).filter(|k| (1..=32).contains(k))
 }

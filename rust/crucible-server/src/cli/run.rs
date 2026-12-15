@@ -337,6 +337,11 @@ fn hy4_start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Family, Ear
             if args.str("model_name").unwrap_or_default().is_empty() {
                 args.set("model_name", Arg::Str(formats::INKLING2_MODEL_NAME.into()));
             }
+            if let Some(rows) = args.int("prefill") {
+                let env = m.s.env("CRUCIBLE_MOE_TOP_K");
+                let k = super::moe_fit::routing_k(args.int("moe_top_k"), env.as_deref());
+                args.set("prefill", Arg::Int(super::moe_fit::inkling_prefill(rows, k)));
+            }
             family.native_positions = info.max_position_embeddings;
             family.model = ModelFamily::Inkling;
             return Ok(family);
@@ -1580,6 +1585,27 @@ mod tests {
                 assert!(matches!(job.payload["mtp_prefix"], Value::Int(n) if n == prefix.unwrap_or(expected)),
                     "{model} {flag:?}: {:?}", job.payload["mtp_prefix"]);
             }
+        }
+    }
+
+    #[test]
+    fn inkling_prefill_matches_the_grid_checked_at_ready() {
+        let s = Scratch::new("inkling-grid");
+        std::fs::write(s.0.join("config.json"), r#"{"model_type":"inkling2_loop","eos_token_id":200006}"#).unwrap();
+        let cases = [(16, 2048, 1024), (24, 4096, 682), (8, 4096, 4096), (32, 0, 0), (16, 4097, 4097)];
+        for (k, prefill, reported) in cases {
+            let argv = vec![
+                "crucible-server".to_owned(),
+                s.0.to_string_lossy().into_owned(),
+                format!("--moe-top-k={k}"),
+                format!("--prefill={prefill}"),
+            ];
+            let mut startup = super::super::native::NativeStartup::new(argv.clone());
+            let parser = super::super::options::parser("crucible-server", "test", 80);
+            let mut args = Args(parser.parse_args(&argv[1..]).unwrap());
+            let mut m = Main { s: &mut startup, parser };
+            assert_eq!(hy4_start(&mut m, &mut args).unwrap().model, ModelFamily::Inkling);
+            assert_eq!(args.int("prefill"), Some(reported));
         }
     }
 

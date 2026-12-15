@@ -19,6 +19,15 @@
 
 namespace crucible {
 
+// Inkling keeps its K6 head in engine order. The physical stride includes 1,030 padding rows.
+inline constexpr int kHeadScreenDimInkling2 = 36 * kHeadScreenGroupSize;
+inline constexpr int kHeadScreenInkling2Tokens = 200058;
+inline constexpr int kHeadScreenInkling2Stride = 201088;
+
+constexpr bool HeadScreenSupportsEngineOrder(int I, int O, int K) {
+  return I == kHeadScreenDimInkling2 && O == kHeadScreenInkling2Stride && K == 6;
+}
+
 // Modular launch wrappers (implemented in engine/exl3/head_screen_tu.hip when MODULAR_BUILD=1).
 #if defined(MODULAR_BUILD) && !defined(MODULAR_HEAD_SCREEN_TU)
 void LaunchBuildHeadScreenQ2(int K, const uint32_t* tiles, const __half* svh, int I, int O, int front_s,
@@ -89,7 +98,7 @@ __global__ void __launch_bounds__(256) BuildHeadScreenQ2Kernel(
   for (int grp = 0; grp < L; ++grp) {
     for (int da = 0; da < 4; ++da) {
       const int a = grp * 4 + da;
-      const size_t tidx = FrontTile(b, a, A, B, front_s);
+      const size_t tidx = front_s ? FrontTile(b, a, A, B, front_s) : static_cast<size_t>(b) * A + a;
       const uint32_t* tp = tiles + tidx * T;
       __half2 P[4];
       DecodeLane<K, kMulTrue16>(tp[d0], tp[d1], tp[d2], win.shift, P);
@@ -271,6 +280,9 @@ __global__ void __launch_bounds__(256) HeadScreenQ2TileVecKernel(
     if (r < n) {
       const float val = acc[r] + __shfl_xor(acc[r], 16);
       float mx = val;
+      if constexpr (H == kHeadScreenDimInkling2) {
+        if (tile * 16 + (lane & 15) >= kHeadScreenInkling2Tokens) mx = -INFINITY;
+      }
 #pragma unroll
       for (int o = 1; o < 16; o <<= 1) mx = fmaxf(mx, __shfl_xor(mx, o));
       if (lane == 0) wave_max[wave][r] = mx;
@@ -307,8 +319,9 @@ __global__ void __launch_bounds__(256) HeadScreenQ2WmmaKernel(
     const uint4* __restrict__ words_t, const __half* __restrict__ scales_t,
     const __half* __restrict__ xh, int n, int V, float* __restrict__ maxima) {
   constexpr int L = H / 64;
-  constexpr int kChunks = L / 8;  // 4 (Qwen4) or 5 (Flash-Next)
-  static_assert(L % 8 == 0);
+  // The final Inkling chunk contains four groups. Never read past the last input row or weight pair.
+  constexpr int kChunks = (L + 7) / 8;
+  static_assert(L % 4 == 0);
   __shared__ __align__(16) _Float16 xs[16][512];  // exact 16 KiB LDS
 
   const int t = static_cast<int>(threadIdx.x);
@@ -337,6 +350,7 @@ __global__ void __launch_bounds__(256) HeadScreenQ2WmmaKernel(
 #pragma unroll 1
   for (int ch = 0; ch < kChunks; ++ch) {
     const int gp0 = ch * 4;
+    const int pairs = L / 2 - gp0 < 4 ? L / 2 - gp0 : 4;
     const size_t idx0 = (static_cast<size_t>(gp0) * n_tiles + static_cast<size_t>(tile)) * 32u + lane;
     uint4 q_cur = LoadNT(words_t + idx0);
     _Float16 s_cur = static_cast<_Float16>(scales_t[idx0]);
@@ -346,16 +360,17 @@ __global__ void __launch_bounds__(256) HeadScreenQ2WmmaKernel(
     const int sub2 = t & 3;
 #pragma unroll 1
     for (int r = 0; r < n; ++r) {
+      if (t >= pairs * 64) continue;
       const uint32_t h2 = reinterpret_cast<const uint32_t*>(xh + static_cast<size_t>(r) * H + ch * 512)[t];
       *reinterpret_cast<uint32_t*>(&xs[r][(c8 ^ (r & 7)) * 8 + sub2 * 2]) = h2;
     }
     __syncthreads();
 
 #pragma unroll 1
-    for (int p = 0; p < 4; ++p) {
+    for (int p = 0; p < pairs; ++p) {
       uint4 q_nxt = make_uint4(0u, 0u, 0u, 0u);
       _Float16 s_nxt = static_cast<_Float16>(0.0f);
-      if (p + 1 < 4) {
+      if (p + 1 < pairs) {
         const size_t inxt = (static_cast<size_t>(gp0 + p + 1) * n_tiles + static_cast<size_t>(tile)) * 32u + lane;
         q_nxt = LoadNT(words_t + inxt);
         s_nxt = static_cast<_Float16>(scales_t[inxt]);
@@ -392,6 +407,9 @@ __global__ void __launch_bounds__(256) HeadScreenQ2WmmaKernel(
     const int r = prefill::FragmentRow(z);
     if (r < n) {
       float mx = acc[z];
+      if constexpr (H == kHeadScreenDimInkling2) {
+        if (tile * 16 + row >= kHeadScreenInkling2Tokens) mx = -INFINITY;
+      }
 #pragma unroll
       for (int o = 1; o < 16; o <<= 1) mx = fmaxf(mx, __shfl_xor(mx, o));
       if (row == 0) wave_max[wave * 16 + r] = mx;
@@ -463,6 +481,28 @@ __global__ void __launch_bounds__(256) HeadScreenSelectTopBKernel(
     }
     __syncthreads();
   }
+}
+
+// One selected engine-order block is a contiguous 128-output GEMV. Keep the full head's S=1
+// accumulation order: a split sum can change the probabilities even if every selected ID matches.
+__global__ void __launch_bounds__(256) HeadScreenEngineK6RescoreKernel(
+    const uint32_t* tiles, const __half* svh, const __half* xh, const int* chosen, float* rescored) {
+  constexpr int H = kHeadScreenDimInkling2;
+  __shared__ uint32_t xs[H / 2];
+  const int slot = blockIdx.y * gridDim.x + blockIdx.x;
+  const int g = chosen[slot];
+  if (g < 0) return;
+  LinJob job{};
+  job.tiles = tiles + static_cast<size_t>(g) * 8 * (H / 16) * (8 * 6);
+  job.svh = svh + g * 128;
+  job.xh = const_cast<__half*>(xh + blockIdx.y * H);
+  job.partial = job.dst = rescored + slot * 128;
+  job.I = H;
+  job.O = job.ldd = 128;
+  job.R = job.S = 1;
+  job.epi = kEpiStore;
+  LinGemvBody<6, 1, 4, false, true>(job, {0, 0, 0, 8}, xs);
+  if (threadIdx.x < 32) LinWriteBlock(job, 0, 0);
 }
 
 // Sparse exact EXL3 block-128 rescore directly from front-ordered (S=1) lm_head tiles.
@@ -649,6 +689,10 @@ void LaunchHeadScreenQ2Coarse(int I, const uint4* words_t, const __half* scales_
     if (R == 1) HeadScreenQ2TileVecKernel<kHeadScreenDimQwen4, 1><<<n_blocks, 256, 0, stream>>>(words_t, scales_t, xh, R, O, maxima);
     else if (R == 2) HeadScreenQ2TileVecKernel<kHeadScreenDimQwen4, 2><<<n_blocks, 256, 0, stream>>>(words_t, scales_t, xh, R, O, maxima);
     else HeadScreenQ2WmmaKernel<kHeadScreenDimQwen4><<<n_blocks, 256, 0, stream>>>(words_t, scales_t, xh, R, O, maxima);
+  } else if (I == kHeadScreenDimInkling2) {
+    if (R == 1) HeadScreenQ2TileVecKernel<kHeadScreenDimInkling2, 1><<<n_blocks, 256, 0, stream>>>(words_t, scales_t, xh, R, O, maxima);
+    else if (R == 2) HeadScreenQ2TileVecKernel<kHeadScreenDimInkling2, 2><<<n_blocks, 256, 0, stream>>>(words_t, scales_t, xh, R, O, maxima);
+    else HeadScreenQ2WmmaKernel<kHeadScreenDimInkling2><<<n_blocks, 256, 0, stream>>>(words_t, scales_t, xh, R, O, maxima);
   } else if (I == kHeadScreenDimFlashNext) {
     if (R == 1) HeadScreenQ2TileVecKernel<kHeadScreenDimFlashNext, 1><<<n_blocks, 256, 0, stream>>>(words_t, scales_t, xh, R, O, maxima);
     else if (R == 2) HeadScreenQ2TileVecKernel<kHeadScreenDimFlashNext, 2><<<n_blocks, 256, 0, stream>>>(words_t, scales_t, xh, R, O, maxima);
@@ -678,6 +722,8 @@ void LaunchHeadScreenSparseRescore(int K, int I, const uint32_t* tiles, const __
     else if (K == 6) HeadScreenSparseRescoreKernel<6, kHeadScreenDimQwen4><<<grid, 256, 0, stream>>>(tiles, svh, xh, chosen, top_b, O, partial, done, rescored);
     else if (K == 5) HeadScreenSparseRescoreKernel<5, kHeadScreenDimQwen4><<<grid, 256, 0, stream>>>(tiles, svh, xh, chosen, top_b, O, partial, done, rescored);
     else std::abort();
+  } else if (I == kHeadScreenDimInkling2 && K == 6) {
+    HeadScreenEngineK6RescoreKernel<<<dim3(top_b, R), 256, 0, stream>>>(tiles, svh, xh, chosen, rescored);
   } else if (I == kHeadScreenDimFlashNext) {
     if (K == 8) HeadScreenSparseRescoreKernel<8, kHeadScreenDimFlashNext><<<grid, 256, 0, stream>>>(tiles, svh, xh, chosen, top_b, O, partial, done, rescored);
     else if (K == 7) HeadScreenSparseRescoreKernel<7, kHeadScreenDimFlashNext><<<grid, 256, 0, stream>>>(tiles, svh, xh, chosen, top_b, O, partial, done, rescored);
@@ -764,7 +810,8 @@ class HeadScreenWeights {
  public:
   HeadScreenWeights(const uint32_t* tiles, const __half* suh, const __half* svh, int I, int O, int K, int front_s)
       : tiles_(tiles), suh_(suh), svh_(svh), I_(I), O_(O), K_(K), front_s_(front_s) {
-    if (!HeadScreenSupportsLinear(I_, O_, K_, front_s_)) {
+    if (!HeadScreenSupportsLinear(I_, O_, K_, front_s_) &&
+        !(front_s_ == 0 && HeadScreenSupportsEngineOrder(I_, O_, K_))) {
       throw std::invalid_argument("unsupported lm_head geometry for 2-bit head screen");
     }
     const size_t groups = static_cast<size_t>(I_ / kHeadScreenGroupSize);
@@ -797,7 +844,8 @@ class HeadScreenWeights {
     LaunchHeadScreenSelectTopB(ws.maxima, O_ >> 7, top_b, R, ws.chosen, stream);
     LaunchHeadScreenSparseRescore(K_, I_, tiles_, svh_, xh, ws.chosen, top_b, R, O_,
                                   ws.partial, ws.done, ws.rescored, stream);
-    LaunchHeadScreenArgmax(ws.rescored, ws.chosen, top_b, R, O_, out_ids, stream);
+    const int vocab = I_ == kHeadScreenDimInkling2 ? kHeadScreenInkling2Tokens : O_;
+    if (out_ids) LaunchHeadScreenArgmax(ws.rescored, ws.chosen, top_b, R, vocab, out_ids, stream);
     ws.active = true;
     ws.active_rows = R;
     ws.active_top_b = top_b;

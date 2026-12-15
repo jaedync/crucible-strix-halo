@@ -9,6 +9,7 @@
 #define MODULAR_ABLATION_INPLACE_DECL_ONLY 1
 
 #include "../gfx1151/runtime_memory_policy.h"
+#include "../runtime/batch_admission.h"
 #include "../model/inkling2/dflash_device_state.h"
 #include "../model/inkling2/gpu_checkpoint.h"
 #include "../model/inkling2/gpu_mtp_state.h"
@@ -21,6 +22,7 @@
 
 namespace crucible::inkling2 {
 class Inkling2ForwardGraphs;
+void RestoreInkling2LogitsTu(const Inkling2DeviceWeights&, Inkling2DeviceWorkspace&, int, hipStream_t);
 std::shared_ptr<Inkling2ForwardGraphs> CreateInkling2Graphs(const Inkling2DeviceWeights& dw);
 std::vector<float> RunInkling2ForwardGraphTu(
     Inkling2ForwardGraphs& graphs,
@@ -135,20 +137,28 @@ struct Inkling2GpuLogitView {
   const float* gpu_logits = nullptr;
   int gpu_stride = 0;
   std::vector<int> gpu_row_indices;
+  std::function<void()> restore;
 
+  void Materialize() {
+    if (restore) restore();
+    restore = {};
+  }
   void SetHost(std::vector<float> rows) {
+    restore = {};
     gpu_logits = nullptr;
     gpu_stride = 0;
     gpu_row_indices.clear();
     host_logits = std::move(rows);
   }
   void SetDevice(const float* base, int stride, std::vector<int> rows) {
+    restore = {};
     host_logits.clear();
     gpu_logits = base;
     gpu_stride = stride;
     gpu_row_indices = std::move(rows);
   }
   void Clear() {
+    restore = {};
     host_logits.clear();
     gpu_logits = nullptr;
     gpu_stride = 0;
@@ -210,6 +220,7 @@ class Inkling2GpuSession final : public SessionBackend {
       staging_ = std::make_unique<crucible::inkling2::Inkling2VerifyStaging>(
           dw_.geom, crucible::inkling2::kInkling2MaxSpecDrafts + 1);
     }
+    InitScreen();
   }
 
   SessionInfo Info() const override { return info_; }
@@ -308,9 +319,10 @@ class Inkling2GpuSession final : public SessionBackend {
         const double t0 = inkling2::SteadyNowSeconds();
         mutated = true;
         auto* taps = r.mtp_state ? mtp_ws_.get() : nullptr;
+        const auto mode = TargetMode(r, 1);
         crucible::inkling2::RunInkling2ForwardOnDeviceTu(
             *r.graphs, dw_, {r.last_token}, r.state, ws_, true, stream_.handle,
-            crucible::inkling2::ForwardLogitsMode::kAllRows, taps, nullptr, Capture(r),
+            mode, taps, nullptr, Capture(r),
             crucible::MakeSingleRowAblationPass(abl_, r.req.ablate));
         const uint64_t draw_pos = uint64_t(r.req.ids.size()) + uint64_t(r.generated);
         const uint64_t seed = r.sampling_opts.seed;
@@ -322,7 +334,7 @@ class Inkling2GpuSession final : public SessionBackend {
           crucible::inkling2::RunInkling2MtpWarmTu(*mtp_dw_, 1, *r.mtp_state, *taps, &ws_, stream_.handle);
         }
         r.decode_seconds += std::max(0.0, inkling2::SteadyNowSeconds() - t0);
-        logit_view_->SetDevice(ws_.logits, unembed_stride, {0});
+        PublishTarget(mode, 0, unembed_stride);
         return EmitToken(r, CheckGpuSampledToken(drawn[0]));
       } catch (...) {
         if (mutated) poisoned_ = true;
@@ -442,8 +454,13 @@ class Inkling2GpuSession final : public SessionBackend {
           Inkling2GpuRequest& r = requests_.find(ids[i])->second;
           const double t0 = inkling2::SteadyNowSeconds();
           mutated = true;
-          const auto logits = ForwardAndWarm(r, {r.last_token}, crucible::inkling2::ForwardLogitsMode::kAllRows);
+          const auto mode = ids.size() == 1 ? TargetMode(r, 1) : crucible::inkling2::ForwardLogitsMode::kAllRows;
+          const auto logits = ForwardAndWarm(r, {r.last_token}, mode);
           r.decode_seconds += std::max(0.0, inkling2::SteadyNowSeconds() - t0);
+          if (ScreenBlocks(mode)) {
+            PublishTarget(mode, 0, unembed_stride);
+            return EmitSampled(r, logits.data(), vocab);
+          }
           step_logits.insert(step_logits.end(), logits.begin(), logits.end());
           Events step_events = EmitSampled(r, logits.data(), vocab);
           out.insert(out.end(), step_events.begin(), step_events.end());
@@ -586,6 +603,7 @@ class Inkling2GpuSession final : public SessionBackend {
         agg_logits.reserve(ids.size() * vocab);
         for (uint64_t id : ids) {
           Events sub = requests_.at(id).HasDraft() ? SpecStep(id) : Step({id});
+          logit_view_->Materialize();
           if (!logit_view_->host_logits.empty()) {
             agg_logits.insert(agg_logits.end(), logit_view_->host_logits.begin(), logit_view_->host_logits.end());
           } else if (logit_view_->gpu_logits && !logit_view_->gpu_row_indices.empty()) {
@@ -668,11 +686,12 @@ class Inkling2GpuSession final : public SessionBackend {
         if (r.penalties.Active()) r.penalties.Remove(tok);
       };
       crucible::inkling2::SpecVerifyResult res;
+      const auto mode = TargetMode(r, int(verify_tokens.size()));
       const crucible::FamilyAblationPass abl_pass = crucible::MakeSingleRowAblationPass(abl_, r.req.ablate);
       if (CanGpuSample(r.sampling_opts, r.penalties)) {
         crucible::inkling2::RunInkling2ForwardOnDeviceTu(
             *r.graphs, dw_, verify_tokens, r.state, ws_, true, stream_.handle,
-            crucible::inkling2::ForwardLogitsMode::kAllRows, mtp_ws_.get(), staging_.get(), Capture(r), abl_pass);
+            mode, mtp_ws_.get(), staging_.get(), Capture(r), abl_pass);
         const int n_ver = int(verify_tokens.size());
         std::array<uint64_t, crucible::inkling2::Inkling2DeviceWorkspace::kSampleMaxRows> seeds{}, positions{};
         std::array<float, crucible::inkling2::Inkling2DeviceWorkspace::kSampleMaxRows> temps{};
@@ -702,11 +721,11 @@ class Inkling2GpuSession final : public SessionBackend {
           }
         }
         r.decode_seconds += std::max(0.0, inkling2::SteadyNowSeconds() - t0);
-        logit_view_->SetDevice(ws_.logits, unembed_stride, {res.committed_rows - 1});
+        PublishTarget(mode, res.committed_rows - 1, unembed_stride);
       } else {
         const std::vector<float> verify_logits = crucible::inkling2::RunInkling2ForwardGraphTu(
             *r.graphs, dw_, verify_tokens, r.state, ws_, true, stream_.handle,
-            crucible::inkling2::ForwardLogitsMode::kAllRows, mtp_ws_.get(), staging_.get(), Capture(r), abl_pass);
+            mode, mtp_ws_.get(), staging_.get(), Capture(r), abl_pass);
         auto draw_row = [&](size_t row, const float* row_logits, int v) -> int {
           return inkling2::SampleInkling2Token(row_logits, v, r.sampling_opts, r.penalties, base_pos + uint64_t(row));
         };
@@ -724,8 +743,12 @@ class Inkling2GpuSession final : public SessionBackend {
           }
         }
         r.decode_seconds += std::max(0.0, inkling2::SteadyNowSeconds() - t0);
-        const float* tail_row = verify_logits.data() + size_t(res.committed_rows - 1) * size_t(vocab);
-        logit_view_->SetHost(std::vector<float>(tail_row, tail_row + vocab));
+        if (ScreenBlocks(mode)) {
+          PublishTarget(mode, res.committed_rows - 1, unembed_stride);
+        } else {
+          const float* tail_row = verify_logits.data() + size_t(res.committed_rows - 1) * size_t(vocab);
+          logit_view_->SetHost(std::vector<float>(tail_row, tail_row + vocab));
+        }
       }
 
       if (res.proposed > 0) {
@@ -796,6 +819,34 @@ class Inkling2GpuSession final : public SessionBackend {
   }
 
  private:
+  void InitScreen() {
+    const auto& head = dw_.unembed;
+    if (!crucible::HeadScreenFromEnv() || abl_ || !head.IsExl3() ||
+        !crucible::HeadScreenSupportsEngineOrder(head.in_dim, head.out_dim, head.k)) return;
+    const size_t need = crucible::HeadScreenTotalBytes(head.in_dim, head.out_dim);
+    size_t free = 0, total = 0;
+    HIP_OK(hipMemGetInfo(&free, &total));
+    if (!crucible::HeadScreenFitsMemory(free, crucible::AvailableHostMemory().value_or(free), need)) return;
+    try {
+      ws_.screen = std::make_unique<crucible::inkling2::Inkling2HeadScreen>(head);
+      std::fprintf(stderr, "inkling2 head screen: K=%d, Q2 g64, %zu bytes\n", head.k, need);
+    } catch (const std::bad_alloc&) {
+      std::fprintf(stderr, "inkling2: insufficient memory for the head screen, using the full head\n");
+    }
+  }
+
+  crucible::inkling2::ForwardLogitsMode TargetMode(const Inkling2GpuRequest& r, int rows) const {
+    return crucible::inkling2::DecodeHeadMode(r.sampling_opts, rows, ws_.screen && !r.penalties.Active());
+  }
+
+  void PublishTarget(crucible::inkling2::ForwardLogitsMode mode, int row, int stride) {
+    logit_view_->SetDevice(ws_.logits, stride, {row});
+    if (ScreenBlocks(mode)) {
+      // The public logit view lives until the next draw or session destruction, not just request close.
+      logit_view_->restore = [this, row] { RestoreInkling2LogitsTu(dw_, ws_, row, stream_.handle); };
+    }
+  }
+
   Events BatchedDFlashStep(const std::vector<uint64_t>& ids) {
     const int B = int(ids.size());
     const int vocab = dw_.geom.unpadded_vocab;
@@ -1242,6 +1293,7 @@ class Inkling2GpuEngine final : public EngineBackend {
     }
     if (rows == 0) return;
     const size_t vocab = size_t(info_.vocab);
+    logit_view_.Materialize();
     if (!logit_view_.host_logits.empty()) {
       std::copy_n(logit_view_.host_logits.data() + size_t(first_row) * vocab, size_t(rows) * vocab, dst);
       return;

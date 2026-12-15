@@ -471,7 +471,9 @@ pub fn prepare_serve_with(
                         if let Err(need) = memory_fit::inkling2_layout_fits_uma(
                             budget,
                             fp.weights_bytes.saturating_add(dflash_bytes),
-                            reserve_bytes.saturating_add(moe.inkling_workspace(eff_streams, run.exact)),
+                            reserve_bytes
+                                .saturating_add(fp.head_screen_bytes)
+                                .saturating_add(moe.inkling_workspace(eff_streams, run.exact)),
                             cfg,
                             full_streams,
                             eff_ctx,

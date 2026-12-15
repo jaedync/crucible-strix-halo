@@ -325,6 +325,19 @@ pub fn has_ple_sidecar(checkpoint: &Path) -> bool {
     ple_sidecar_bytes(checkpoint).is_some()
 }
 
+const INKLING_HEAD: &str = "model.llm.unembed.trellis";
+
+// The device accepts only the Mini engine-order K6 shape. The index alone does not encode K.
+fn inkling_screen_shape(path: &Path) -> Option<bool> {
+    let (_, header) = super::mtp_fetch::read_safetensors_header(path)?;
+    let Some(tensor) = header.get(INKLING_HEAD) else { return Some(false) };
+    let Value::List(shape) = tensor.get("shape")? else { return Some(false) };
+    Some(
+        tensor.get("dtype").and_then(Value::as_str) == Some("I16")
+            && matches!(shape.as_slice(), [Value::Int(144), Value::Int(12_568), Value::Int(96)]),
+    )
+}
+
 struct StorageModes<'a> {
     exact: bool,
     pool: &'a str,
@@ -356,6 +369,8 @@ fn measure_storage(
     let mut counted_mtp4 = false;
     let mut has_mtp = false;
     let mut exl3 = false;
+    let check_inkling_head = is_inkling2 && !exact && head_screen != "0";
+    let mut inkling_exl3_head = false;
     let mut pack = MoePack::default();
     let index_path = checkpoint.join("model.safetensors.index.json");
     if let Ok(text) = fs::read_to_string(&index_path) {
@@ -363,7 +378,8 @@ fn measure_storage(
             if let Some(Value::Dict(wm)) = doc.get("weight_map") {
                 // CheckpointIsNativeFp8Bf16 uses the trunk, not the optional MTP sidecar.
                 exl3 = wm.contains_key("model.language_model.layers.0.linear_attn.in_proj_qkv.trellis");
-                pack.native_fp8 = !exl3 && wm.contains_key("model.language_model.layers.0.linear_attn.in_proj_qkv.weight");
+                pack.native_fp8 =
+                    !exl3 && wm.contains_key("model.language_model.layers.0.linear_attn.in_proj_qkv.weight");
                 pack.mtp_fp8 = !wm.contains_key("mtp.layers.0.self_attn.q_proj.trellis")
                     && (wm.contains_key("mtp.layers.0.self_attn.q_proj.weight")
                         || wm.contains_key("mtp.layers.0.mlp.experts.0.gate_proj.weight_scale_inv"));
@@ -379,6 +395,10 @@ fn measure_storage(
                                 counted_mtp = true;
                             } else if name == "mtp4.safetensors" {
                                 counted_mtp4 = true;
+                            }
+                            if check_inkling_head && k == INKLING_HEAD {
+                                // Reserve conservatively when only the index is present during preflight.
+                                inkling_exl3_head = inkling_screen_shape(&checkpoint.join(name)).unwrap_or(true);
                             }
                             if is_glm5next && super::glm5next_fit::is_kda_projection(k) {
                                 rank_shards.insert(name);
@@ -450,6 +470,9 @@ fn measure_storage(
                 let name = entry.file_name();
                 let s = name.to_string_lossy();
                 if s.ends_with(".safetensors") && !is_ple_sidecar_name(&s) {
+                    if check_inkling_head && !inkling_exl3_head {
+                        inkling_exl3_head = inkling_screen_shape(&entry.path()).unwrap_or(false);
+                    }
                     // Follow symlinks (HF hub snapshots symlink to ../../blobs/<oid>).
                     if let Ok(meta) = fs::metadata(entry.path()) {
                         weights_bytes = weights_bytes.saturating_add(meta.len());
@@ -479,7 +502,10 @@ fn measure_storage(
         && !is_inkling2
         && !is_glm5next
         && !is_deepseekv41;
-    let head_screen_bytes = if head_screen_on {
+    // Inkling stores the padded projection, not just the 200,058 valid output scores.
+    let head_screen_bytes = if inkling_exl3_head {
+        head_screen_total_bytes(2304, 201_088)
+    } else if head_screen_on {
         head_screen_total_bytes(if is_qwen4 { 2048 } else { 2560 }, 248_320)
     } else {
         0
@@ -559,7 +585,9 @@ fn recommend_inkling2_defaults(
             || memory_fit::inkling2_fits_uma(
                 budget_bytes,
                 ckpt.weights_bytes,
-                reserve_bytes.saturating_add(moe.inkling_workspace(streams, exact)),
+                reserve_bytes
+                    .saturating_add(ckpt.head_screen_bytes)
+                    .saturating_add(moe.inkling_workspace(streams, exact)),
                 &cfg,
                 streams,
                 ctx,
@@ -1064,6 +1092,33 @@ mod tests {
         assert_eq!(full.moe_slot_bytes(true) - bounded.moe_slot_bytes(true), 225_024 * 2112);
         assert_eq!(full.qsa_layer_bytes(129), 129 * 2048 + 16 * 512 + 2 * 8192);
         assert_eq!(bounded.moe_slot_bytes(false), flashnext_slot_256k_bytes(true));
+    }
+
+    #[test]
+    fn inkling_screen_prices_the_padded_exl3_head_only() {
+        let dir = std::env::temp_dir().join(format!("crucible-uma-inkling-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("config.json"), r#"{"model_type":"inkling2_loop"}"#).unwrap();
+        let measure = |exact, head_screen| {
+            let modes = StorageModes { exact, pool: "auto", head_screen };
+            measure_storage(&dir, true, 0, modes, KvCacheLayout::Fp16, 8).0.head_screen_bytes
+        };
+        let index = dir.join("model.safetensors.index.json");
+        fs::write(&index, r#"{"weight_map":{"model.llm.unembed.weight":"dense.safetensors"}}"#).unwrap();
+        assert_eq!(measure(false, "1"), 0);
+        fs::write(&index, r#"{"weight_map":{"model.llm.unembed.trellis":"head.safetensors"}}"#).unwrap();
+        assert_eq!(measure(false, "auto"), 133_182_656);
+        assert_eq!(measure(false, "1"), head_screen_total_bytes(2304, 201_088));
+        assert_eq!(measure(false, "0"), 0);
+        assert_eq!(measure(true, "1"), 0);
+        for (shape, eligible) in [("144,12568,128", false), ("144,12512,96", false), ("144,12568,96", true)] {
+            let header = format!(r#"{{"model.llm.unembed.trellis":{{"dtype":"I16","shape":[{shape}]}}}}"#);
+            let mut data = (header.len() as u64).to_le_bytes().to_vec();
+            data.extend_from_slice(header.as_bytes());
+            fs::write(dir.join("head.safetensors"), data).unwrap();
+            assert_eq!(measure(false, "auto") > 0, eligible, "{shape}");
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

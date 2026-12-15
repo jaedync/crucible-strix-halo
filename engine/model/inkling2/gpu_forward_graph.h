@@ -147,6 +147,7 @@ class Inkling2ForwardGraphs {
     k.conv_base = addr(st.conv_arena.base);
     k.max_ctx = st.max_ctx;
     k.ws_base = addr(ws.pool_arena.base);
+    if (ScreenBlocks(mode)) k.screen = addr(ws.screen.get());
     k.ws_max_tokens = ws.max_tokens;
     k.ws_max_logit_rows = ws.max_logit_rows;
     k.h_cur = addr(ws.h_cur);

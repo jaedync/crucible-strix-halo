@@ -49,6 +49,10 @@ static void TestGeometryAndMemoryBudget() {
   assert(HeadScreenSupportsLinear(2560, 248320, 6, 1));
   assert(HeadScreenSupportsLinear(2560, 248320, 5, 1));
 
+  // Inkling keeps engine-order K6 tiles. The physical stride includes padding after the last token.
+  assert(HeadScreenWeightBytes(2304, 201088) == 130305024ull);
+  assert(HeadScreenTotalBytes(2304, 201088) == 133182656ull);
+
   // Rejects unsupported K, non-front order, unsupported H, and oversized vocab.
   assert(!HeadScreenSupportsLinear(2048, 248320, 4, 1));
   assert(!HeadScreenSupportsLinear(2048, 248320, 8, 0));

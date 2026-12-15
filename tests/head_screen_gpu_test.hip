@@ -40,7 +40,7 @@ T* DevAlloc(size_t n) {
   return p;
 }
 
-// Reference full-EXL3 decode for one front_s=1 matrix [I, O] using production LinIn + LinGemv<1> + LinOut.
+// Full EXL3 reference in the checkpoint layout, using the production input, GEMV and output transforms.
 std::vector<float> ExactExl3Reference(const uint32_t* d_tiles, const __half* d_suh, const __half* d_svh,
                                       const float* d_x, int I, int O, int K, int R) {
   __half* d_xh = DevAlloc<__half>(static_cast<size_t>(R) * I);
@@ -91,14 +91,18 @@ std::vector<float> ExactExl3Reference(const uint32_t* d_tiles, const __half* d_s
   HIP_OK(hipMemcpy(d_out_items, h_out.data(), sizeof(XfItem) * h_out.size(), hipMemcpyHostToDevice));
 
   const size_t lds = static_cast<size_t>(R) * static_cast<size_t>(I) * sizeof(__half);
-  switch (R) {
-    case 1: LinGemvKernel<1, kMaxWideDecodeK, true><<<n_blocks, 256, lds>>>(d_job, d_items, n_blocks); break;
-    case 2: LinGemvKernel<2, kMaxWideDecodeK, true><<<n_blocks, 256, lds>>>(d_job, d_items, n_blocks); break;
-    case 3: LinGemvKernel<3, kMaxWideDecodeK, true><<<n_blocks, 256, lds>>>(d_job, d_items, n_blocks); break;
-    case 4: LinGemvKernel<4, kMaxWideDecodeK, true><<<n_blocks, 256, lds>>>(d_job, d_items, n_blocks); break;
-    case 8: LinGemvKernel<8, kMaxWideDecodeK, true><<<n_blocks, 256, lds>>>(d_job, d_items, n_blocks); break;
-    default: std::abort();
-  }
+  auto project = [&]<bool Front>() {
+    switch (R) {
+      case 1: LinGemvKernel<1, kMaxWideDecodeK, Front><<<n_blocks, 256, lds>>>(d_job, d_items, n_blocks); break;
+      case 2: LinGemvKernel<2, kMaxWideDecodeK, Front><<<n_blocks, 256, lds>>>(d_job, d_items, n_blocks); break;
+      case 3: LinGemvKernel<3, kMaxWideDecodeK, Front><<<n_blocks, 256, lds>>>(d_job, d_items, n_blocks); break;
+      case 4: LinGemvKernel<4, kMaxWideDecodeK, Front><<<n_blocks, 256, lds>>>(d_job, d_items, n_blocks); break;
+      case 8: LinGemvKernel<8, kMaxWideDecodeK, Front><<<n_blocks, 256, lds>>>(d_job, d_items, n_blocks); break;
+      default: std::abort();
+    }
+  };
+  if (I == kHeadScreenDimInkling2) project.template operator()<false>();
+  else project.template operator()<true>();
   LinOutKernel<<<(static_cast<int>(h_out.size()) + 7) / 8, 256>>>(d_job, d_out_items, static_cast<int>(h_out.size()));
   HIP_OK(hipGetLastError());
   HIP_OK(hipDeviceSynchronize());
@@ -135,8 +139,14 @@ void TestShape(int I, int O, int K) {
   HIP_OK(hipMemcpy(d_suh, h_suh.data(), sizeof(__half) * I, hipMemcpyHostToDevice));
   HIP_OK(hipMemcpy(d_svh, h_svh.data(), sizeof(__half) * O, hipMemcpyHostToDevice));
 
+  const int valid = I == kHeadScreenDimInkling2 ? 200058 : O;
+  // Artificially large padding must not enter the coarse maxima or displace real candidates.
+  if (valid != O) {
+    std::fill(h_svh.begin() + valid, h_svh.end(), __float2half(16.0f));
+    HIP_OK(hipMemcpy(d_svh, h_svh.data(), sizeof(__half) * O, hipMemcpyHostToDevice));
+  }
   // Build 2-bit screen weights on GPU.
-  HeadScreenWeights weights(d_tiles, d_suh, d_svh, I, O, K, 1);
+  HeadScreenWeights weights(d_tiles, d_suh, d_svh, I, O, K, I == kHeadScreenDimInkling2 ? 0 : 1);
   HeadScreenWorkspace ws;
   ws.Init(I, O);
 
@@ -166,6 +176,12 @@ void TestShape(int I, int O, int K) {
 
     // Verify SelectTopB matches CPU reference exactly.
     for (int r = 0; r < R; ++r) {
+      for (int g = (valid + 127) / 128; g < n_blocks; ++g) {
+        if (h_max[r * n_blocks + g] != -INFINITY) {
+          std::fprintf(stderr, "FAIL: padding entered the head screen at block %d\n", g);
+          std::exit(1);
+        }
+      }
       std::vector<int> ref(n_blocks);
       for (int g = 0; g < n_blocks; ++g) ref[g] = g;
       std::partial_sort(ref.begin(), ref.begin() + top_b, ref.end(), [&](int a, int b) {
@@ -188,6 +204,7 @@ void TestShape(int I, int O, int K) {
         const int g = h_chosen[r * top_b + slot];
         for (int j = 0; j < 128; ++j) {
           const int tok = g * 128 + j;
+          if (tok >= valid) continue;
           const float v = h_rescored[(r * top_b + slot) * 128 + j];
           if (bi < 0 || v > bv || (v == bv && tok < bi)) {
             bv = v;
@@ -215,7 +232,7 @@ void TestShape(int I, int O, int K) {
           }
         }
       }
-      if (!(max_abs_err < 1e-4f)) {
+      if (!(max_abs_err < 1e-4f) || (I == kHeadScreenDimInkling2 && max_abs_err != 0.0f)) {
         std::fprintf(stderr, "FAIL SparseRescore H=%d K=%d R=%d max_abs_err=%g\n", I, K, R, max_abs_err);
         std::exit(1);
       }
@@ -430,6 +447,10 @@ int main() {
   TestShape(2048, 16384, 6);
   TestShape(2048, 16384, 5);
   TestShape(2560, 16384, 6);
+  static_assert(HeadScreenSupportsEngineOrder(2304, 201088, 6));
+  static_assert(!HeadScreenSupportsEngineOrder(2304, 201024, 6));
+  static_assert(!HeadScreenSupportsEngineOrder(2304, 201088, 8));
+  TestShape(2304, 201088, 6);
   std::printf("ALL head_screen_gpu_test PASSED\n");
   return 0;
 }
