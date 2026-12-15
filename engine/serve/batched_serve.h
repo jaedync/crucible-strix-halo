@@ -1346,11 +1346,10 @@ class BatchSpecDecoder : public BatchMtpSlots {
     bool resumed = false;
     size_t mtp_start = 0;
     crucible::sampling::Options sampling;
-    std::optional<crucible::sampling::Options> output_sampling;
-    int think_end_id = -1;
-    bool in_thinking = false;
+    crucible::sampling::Phases phases;
+    crucible::sampling::Phase phase{};
     const crucible::sampling::Options& ActiveSampling() const {
-      return crucible::sampling::ActiveSampling(sampling, output_sampling, in_thinking);
+      return phases.Active(sampling, phase);
     }
     // The prompt and the emitted tokens of a penalized request (sampling_penalty.h); inactive for neutral ones.
     crucible::sampling::PenaltyHistory penalties;
@@ -1387,10 +1386,9 @@ class BatchSpecDecoder : public BatchMtpSlots {
     // CRUCIBLE_SPEC_SPAN: a request at spec 7 drafts up to span - 1 tokens in a solo step (spec_span.h).
     state.slot = slot; state.spec = crucible::SpanDraftDepth(r.spec, engine_.SpanRows()); state.draft_q = float(r.draft_q); state.ids = r.ids; state.stops = r.stop_ids;
     state.sampling = r.sampling;
-    state.output_sampling = r.output_sampling;
-    state.think_end_id = r.think_end_id;
-    state.in_thinking = r.in_thinking;
-    state.penalties = crucible::sampling::RequestPenalties(r.ids, r.sampling, r.output_sampling, kVocab);
+    state.phases = r;
+    state.phase = r.Initial();
+    state.penalties = crucible::sampling::RequestPenalties(r.ids, r.sampling, r, kVocab);
     // The lookup copy depth maps as spec does: the serve default (7, server/backend.py LOOKUP_DEPTH) copies up to span - 1.
     state.lookup = crucible::SpanDraftDepth(r.lookup, engine_.SpanRows()); state.lookup_min = r.lookup_min;
     state.value = r.draft_value != 0;
@@ -1568,14 +1566,7 @@ class BatchSpecDecoder : public BatchMtpSlots {
   }
   static crucible::HeadScreenHint StateHeadScreenHint(const State& s) {
     if (s.grammar) return crucible::HeadScreenHint::kExact;
-    const auto for_opts = [](const sampling::Options& o) {
-      if (!o.HostDraw()) return crucible::HeadScreenHint::kGreedy;
-      return sampling::CanPenaltyShortlist(o) ? crucible::HeadScreenHint::kTopK : crucible::HeadScreenHint::kExact;
-    };
-    auto hint = for_opts(s.ActiveSampling());
-    if (s.in_thinking && s.output_sampling)
-      hint = crucible::CombineHeadScreenHint(hint, for_opts(*s.output_sampling));
-    return hint;
+    return crucible::PhaseHeadScreenHint(s.sampling, s.phases, s.phase);
   }
   std::optional<int> Commit(State& s, int last) {
     Pending(s, last);
@@ -1624,7 +1615,7 @@ class BatchSpecDecoder : public BatchMtpSlots {
     if (s.lookup) s.history.Append(tokens);
     for (const int token : tokens) {
       if (s.penalties.Active()) s.penalties.Add(token);
-      if (s.in_thinking && s.think_end_id >= 0 && token == s.think_end_id) s.in_thinking = false;
+      s.phase = s.phases.Next(s.phase, token);
     }
   }
   // The copied continuation of the longest earlier match of the history suffix (draft_policy.h).
@@ -1670,6 +1661,7 @@ class BatchSpecDecoder : public BatchMtpSlots {
 #endif
     crucible::ScopedHeadScreenHint hs_scope(engine_, StateHeadScreenHint(s));
     const auto greedy = engine_.Forward(input.data(), int(input.size()), s.replay, 1, "", overlap ? s.mpos : -1);
+    const auto verified_phase = s.phase;
     auto output = Accept(s, 0, greedy, overlap);
     if (s.resumed && s.proposal.consumed) {
       ++s.resumed_steps;
@@ -1678,7 +1670,7 @@ class BatchSpecDecoder : public BatchMtpSlots {
       if (s.resumed_steps % 8 == 0) s.resumed = false;
     }
     s.lead = 0;
-    if (engine_.DraftLead()) Lead(s);
+    if (engine_.DraftLead() && crucible::PhaseAllowsDraftLead(s.sampling, s.phases, verified_phase, s.phase)) Lead(s);
     return output;
   }
   // CRUCIBLE_DRAFT_CHAIN lead: launches the first MTP pass of the next greedy Propose now (the step's tokens go to
@@ -1686,7 +1678,7 @@ class BatchSpecDecoder : public BatchMtpSlots {
   // the depth bound. The pass writes the MTP cache rows of the pending pairs, as the next Propose would; its choice
   // and its last stack (stk row kMaxRows) wait for GreedyDrafts. A step that never comes leaves only those rows.
   void Lead(State& s) {
-    if (s.mtp_off || s.mtp_needs_reset || s.spec <= 0 || s.ActiveSampling().HostDraw() || !s.proposal.consumed ||
+    if (s.mtp_off || s.mtp_needs_reset || s.spec <= 0 || !s.proposal.consumed ||
         s.ctoks.empty() || s.ctoks.size() > size_t(kMaxRows))
       return;
     const int rc = int(s.ctoks.size());
@@ -1779,6 +1771,7 @@ class BatchSpecDecoder : public BatchMtpSlots {
       drafts.assign(block.tokens.begin(), block.tokens.begin() + std::min({n, s.spec, room}));
     }
     crucible::TrimDrafts(drafts, s.stops, room);
+    s.phases.LimitDrafts(drafts, s.phase, kTopK);
     if (s.grammar) CutConstrained(s, drafts);
     p.input.insert(p.input.end(), drafts.begin(), drafts.end());
   }
@@ -1827,6 +1820,7 @@ class BatchSpecDecoder : public BatchMtpSlots {
           drafts = sampled ? SampledDrafts(s, depth, copy_depth, next, p.lookup)
                            : GreedyDrafts(s, depth, copy_depth, p.lookup);
         }
+        s.phases.LimitDrafts(drafts, s.phase, kTopK);
         if (s.grammar) CutConstrained(s, drafts);
         p.input.insert(p.input.end(), drafts.begin(), drafts.end());
         p.consumed = true;
@@ -1846,7 +1840,8 @@ class BatchSpecDecoder : public BatchMtpSlots {
     struct Chain {
       State* s; size_t index; int rc = 0, depth = 0, copy_depth = 0, offset = 0;
       std::vector<int> drafts; float margin = 0, q = 1; crucible::DraftValue value;
-      bool open = true, draft_thinking = false;
+      bool open = true;
+      sampling::Phase draft_phase{};
     };
     std::vector<crucible::VerifySpan> out(ids.size());
     // High-concurrency pure AR pass (C >= kArDecoders with zero draft budget): skip MTP catch-up and Flush().
@@ -1906,7 +1901,7 @@ class BatchSpecDecoder : public BatchMtpSlots {
         throw std::logic_error("lookup history does not match the emitted tokens");
       Chain c{&s, i};
       c.rc = int(s.ctoks.size());
-      c.draft_thinking = s.in_thinking;
+      c.draft_phase = s.phase;
       const int room = crucible::DraftRoom(remaining[i]);
       c.depth = std::min({s.spec, limit, cap[i], room});
       c.copy_depth = std::min({std::max(s.spec, s.lookup), limit, cap[i], room});
@@ -1923,7 +1918,7 @@ class BatchSpecDecoder : public BatchMtpSlots {
         for (size_t j = 0; j < choices.size(); ++j) {
           const Chain& c = chain_at(j);
           const State& s = *c.s;
-          const auto& active = sampling::ActiveSampling(s.sampling, s.output_sampling, c.draft_thinking);
+          const auto& active = s.phases.Active(s.sampling, c.draft_phase);
           if (!active.HostDraw() || !sampling::CanPenaltyShortlist(active)) continue;
           specs.k[j] = uint8_t(active.top_k);
           specs.margin[j] = sampling::PenaltyShortlistMargin(active);
@@ -1936,7 +1931,7 @@ class BatchSpecDecoder : public BatchMtpSlots {
           if (!specs.k[j]) continue;
           Chain& c = chain_at(j);
           State& s = *c.s;
-          const auto& active = sampling::ActiveSampling(s.sampling, s.output_sampling, c.draft_thinking);
+          const auto& active = s.phases.Active(s.sampling, c.draft_phase);
           sampling::ProvisionalTokens prov(s.penalties);
           for (int tok : c.drafts) prov.Add(tok);
           if (auto dist = sampling::VerifyShortlistPacket(packets[j], active, s.penalties))
@@ -1969,8 +1964,7 @@ class BatchSpecDecoder : public BatchMtpSlots {
         Chain& c = chains[k];
         c.drafts = {choices[k - begin].token};
         c.margin = choices[k - begin].margin;
-        if (c.draft_thinking && c.s->think_end_id >= 0 && c.drafts.back() == c.s->think_end_id)
-          c.draft_thinking = false;
+        c.draft_phase = c.s->phases.Next(c.draft_phase, c.drafts.back());
         c.s->mpos += c.rc;
         CopyRows(engine_, stk_[c.s->slot], kMaxRows, c.offset + c.rc - 1, 1);
       }
@@ -2070,7 +2064,7 @@ class BatchSpecDecoder : public BatchMtpSlots {
           }
           if (keep) {
             c.drafts.push_back(next);
-            if (c.draft_thinking && s.think_end_id >= 0 && next == s.think_end_id) c.draft_thinking = false;
+            c.draft_phase = s.phases.Next(c.draft_phase, next);
           } else c.open = false;
           if (keep && crucible::IsStopToken(s.stops, next)) c.open = false;
         }
@@ -2079,6 +2073,7 @@ class BatchSpecDecoder : public BatchMtpSlots {
     for (Chain& c : chains) {
       State& s = *c.s;
       Proposal& p = s.proposal;
+      s.phases.LimitDrafts(c.drafts, s.phase, kTopK);
       if (s.grammar) CutConstrained(s, c.drafts);
       p.input.insert(p.input.end(), c.drafts.begin(), c.drafts.end());
       p.consumed = true;
@@ -2141,11 +2136,11 @@ class BatchSpecDecoder : public BatchMtpSlots {
     };
     // A penalized draft sees the emitted tokens and the drafts before it, as its verify row does (chain.Add).
     crucible::sampling::ProvisionalTokens chain(s.penalties);
-    bool draft_thinking = s.in_thinking;
+    auto draft_phase = s.phase;
     const auto draw = [&](int count, uint64_t position) {
-      const auto& active = crucible::sampling::ActiveSampling(s.sampling, s.output_sampling, draft_thinking);
+      const auto& active = s.phases.Active(s.sampling, draft_phase);
       const auto pick = crucible::SampledDraftPick(engine_, count, active, s.penalties, position);
-      if (draft_thinking && s.think_end_id >= 0 && pick.first == s.think_end_id) draft_thinking = false;
+      draft_phase = s.phases.Next(draft_phase, pick.first);
       return pick;
     };
     const auto [first, margin] = Timed(s, [&] {
@@ -2244,12 +2239,12 @@ class BatchSpecDecoder : public BatchMtpSlots {
     std::vector<float> logits;
     const auto& o = s.ActiveSampling();
     const bool sampled = o.HostDraw();
-    const bool independent = !s.grammar && !s.output_sampling && !o.Penalized() && o.temperature > 0;
+    const bool independent = !s.grammar && !s.phases.HasSampling() && !o.Penalized() && o.temperature > 0;
     const size_t vocab = size_t(engine_.Vocabulary());
     const auto copy_row = [&](int row) { return engine_.CopyLogits(1, first + row); };
     std::vector<int> verified;
-    const bool row_eligible = sampling::CanPenaltyShortlist(o) ||
-                              (s.in_thinking && s.output_sampling && sampling::CanPenaltyShortlist(*s.output_sampling));
+    bool row_eligible = false;
+    s.phases.Reachable(s.sampling, s.phase, [&](const auto& opts) { row_eligible |= sampling::CanPenaltyShortlist(opts); });
     bool use_packets = !s.grammar && !packets.empty() && row_eligible;
     if (!use_packets && !s.grammar && depth + 1 <= sampling::kShortlistMaxRows) {
       if constexpr (requires { engine_.TargetShortlistPackets(depth + 1, first, sampling::ShortlistRowSpecs{}); }) {
@@ -2257,7 +2252,7 @@ class BatchSpecDecoder : public BatchMtpSlots {
         sampling::FillShortlistRowSpec(specs, 0, o, std::nullopt, false);
         bool any = specs.k[0] > 0;
         for (int r = 1; r <= depth; ++r) {
-          sampling::FillShortlistRowSpec(specs, r, o, s.output_sampling, s.in_thinking);
+          sampling::FillPhaseShortlist(specs, r, s.sampling, s.phases, s.phase);
           any |= specs.k[r] > 0;
         }
         if (any) {
@@ -2285,12 +2280,12 @@ class BatchSpecDecoder : public BatchMtpSlots {
     if (s.grammar) {
       // Structured output: the masked targets (constraint.h), committed to the grammar.
       verified = crucible::AcceptRows(s.grammar.get(), p.input, greedy, s.sampling, p.next, logits, vocab,
-                                      copy_row, &s.penalties, &s.output_sampling, s.think_end_id, s.in_thinking);
+                                      copy_row, &s.penalties, s.phases, s.phase);
     } else if (verified.empty()) {
       // The penalties of row r see the drafts before r (MatchAcceptPhased), as a run without drafts would see them.
       verified = crucible::sampling::MatchAcceptPhased(
-          std::span<const int>(p.input).subspan(1), greedy, s.sampling, s.output_sampling,
-          s.think_end_id, s.in_thinking, p.next, logits, vocab, copy_row, &s.penalties, lazy_penalties, packets);
+          std::span<const int>(p.input).subspan(1), greedy, s.sampling, s.phases,
+          s.phase, p.next, logits, vocab, copy_row, &s.penalties, lazy_penalties, packets);
     }
     const int accepted = int(verified.size()) - 1;
     engine_.SelectStream(s.slot);
@@ -2488,7 +2483,7 @@ class BatchedServeLoop {
       std::fprintf(stderr, "serve error: --vision: %s\n", fault.c_str());
       return 2;
     }
-  engine_ = std::make_unique<Engine>(checkpoint, context, prefill_rows, mtp_rows);
+  engine_ = std::make_unique<Engine>(checkpoint, context, prefill_rows, mtp_rows, /*phase_routing=*/true);
   Engine& engine = *engine_;
   if (lora_host) engine.LoadLmHeadLora(*lora_host);
   if (vision) engine.EnableVision(checkpoint);

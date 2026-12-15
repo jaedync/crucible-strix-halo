@@ -584,6 +584,9 @@ fn deepseekv41_native_tokenizer_loads_without_jinja_and_blocks_control_injection
     assert_eq!(tok.stop_ids().unwrap(), vec![1]);
     assert!(matches!(tok.think_end_id(), Value::Int(128_799)));
     assert_eq!(family_markers(&dir), [128_799, 128_806, -1]);
+    // The bare DSML token is not a single-token opening or closing tag.
+    assert!(tok.has("tool_start_id") && tok.has("tool_end_id"));
+    assert!(tok.tool_start_id().is_null() && tok.tool_end_id().is_null());
     assert_eq!(family_parsers_for(false, false, false, true), (Flavor::DeepseekV41, THINK_END));
 
     // think_close_ids & closed_think_ids & end_of_turn_text_ids

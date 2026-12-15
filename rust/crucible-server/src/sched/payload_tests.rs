@@ -362,6 +362,36 @@ fn long_ids() -> Vec<i64> {
 }
 
 #[test]
+fn phase_fields_reach_both_stage_and_open_for_a_compact_prompt() {
+    let f = Fixture { scratch: Scratch::new() };
+    let disk = f.scratch.file("disk.json");
+    let b = f.start(&[("FAKE_STATE_DISK", "1"), ("FAKE_DISK_FILE", disk.as_str()), ("FAKE_STAGE_READS", "1")], true);
+    {
+        let mut config = b.shared.config_mut();
+        config.output_sampling_ready = true;
+        config.tool_sampling_ready = true;
+        config.think_moe_top_k_max = 32;
+    }
+    let request = request_kind(
+        r#"{"messages":[{"role":"user","content":"hi"}],"max_tokens":4,"spec":0,"enable_thinking":true,
+        "output_sampling":{"temperature":0.6},"tool_sampling":{"top_k":4},"think_moe_top_k":16,"think_moe_alpha_norm":true}"#,
+        "chat",
+    );
+    let job = b.submit_job(&long_ids(), &request, &none()).expect("submit");
+    finish(&job);
+    assert!(!job.payload.prompt.as_ref().unwrap().is_expanded());
+    let opens = f.requests("open");
+    assert_eq!(opens.len(), 1);
+    let stages = f.requests("stage");
+    assert!(!stages.is_empty());
+    assert!(stages.iter().all(|stage| crucible_chat::value::py_eq(stage, &opens[0])));
+    assert!(same(opens[0].get("think_moe_top_k"), "16"));
+    assert!(same(opens[0].get("think_moe_alpha_norm"), "1"));
+    assert!(same(opens[0].get("in_thinking"), "1"));
+    assert!(same(opens[0].get("tool_sampling").unwrap().get("temperature"), "0.6"));
+}
+
+#[test]
 fn test_the_stage_carries_the_mode() {
     let f = Fixture { scratch: Scratch::new() };
     let disk = f.scratch.file("disk.json");

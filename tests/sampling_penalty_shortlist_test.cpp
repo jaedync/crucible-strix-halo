@@ -222,11 +222,11 @@ void TestPhasedAndRollback() {
 
   std::vector<int> copied_rows;
   const auto copy_row = [&](int r) { copied_rows.push_back(r); return logits[size_t(r)]; };
-  const auto expected = MatchAcceptPhased(drafts, {}, base, output, think_end, true, 4096, flat, n, copy_row, &history);
+  const auto expected = MatchAcceptPhased(drafts, {}, base, Phases{.output_sampling=output, .think_end_id=think_end}, Phase::Thinking, 4096, flat, n, copy_row, &history);
   assert(copied_rows.empty());
   assert((expected == std::vector<int>{7, 5, 3}));
 
-  const auto got = MatchAcceptPhased(drafts, {}, base, output, think_end, true, 4096, {}, n, copy_row, &history, false,
+  const auto got = MatchAcceptPhased(drafts, {}, base, Phases{.output_sampling=output, .think_end_id=think_end}, Phase::Thinking, 4096, {}, n, copy_row, &history, false,
                                      packets);
   assert(got == expected);
   assert((copied_rows == std::vector<int>{2}));  // ONLY row 2 fell back; rows 0, 1 certified; 3, 4 skipped!
@@ -243,7 +243,7 @@ void TestPhasedAndRollback() {
   assert(bad_pkts[1].invalid == 1);
   bool threw = false;
   try {
-    (void)MatchAcceptPhased(std::vector<int>{7}, {}, output, std::nullopt, -1, false, 123, {}, n,
+    (void)MatchAcceptPhased(std::vector<int>{7}, {}, output, {}, Phase::Output, 123, {}, n,
                             [&](int r) { return bad_logits[size_t(r)]; }, &history, false, bad_pkts);
   } catch (const std::invalid_argument& e) {
     threw = std::string(e.what()) == "nonfinite model logits";

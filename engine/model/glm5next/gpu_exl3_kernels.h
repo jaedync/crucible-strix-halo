@@ -2097,7 +2097,8 @@ __global__ void __launch_bounds__(32) Glm5NextDraftQ2TopKBlocksKernel(
   const int lane = static_cast<int>(threadIdx.x);
   const int nb = (n_blocks < 2048) ? n_blocks : 2048;
   for (int j = lane; j < nb; j += 32) {
-    s_m[j] = maxima[static_cast<size_t>(r) * static_cast<size_t>(n_blocks) + static_cast<size_t>(j)];
+    const float v = maxima[static_cast<size_t>(r) * static_cast<size_t>(n_blocks) + static_cast<size_t>(j)];
+    s_m[j] = isfinite(v) ? v : -INFINITY;
     s_used[j] = 0u;
   }
   __syncthreads();

@@ -138,10 +138,10 @@ fn vision(c: &Glm5NextConfig, ctx: u128) -> (u128, u128) {
 
 fn moe(c: &Glm5NextConfig, rows: u128, inter: u128) -> u128 {
     let h = c.hidden_size as u128;
-    let experts = c.num_experts_per_tok.max(1) as u128;
-    // Glm5NextWorkspaceLayout caps the routed chunk, but keeps the index and weight arrays at full length.
-    let chunk = (4096 * 8 / experts.max(8)).max(1);
-    let tk = rows.min(chunk) * experts;
+    let phase_limit = c.n_routed_experts.min(crate::request::MAX_THINK_MOE_TOP_K);
+    let experts = c.num_experts_per_tok.max(phase_limit).max(1) as u128;
+    // Glm5NextWorkspaceLayout caps route scratch, but keeps the index and weight arrays at full length.
+    let tk = (rows * experts).min(4096 * 8);
     let decode = rows.min(16) * experts;
     let i = c.moe_intermediate_size.max(1) as u128;
     let partial = (2 * tk).max(8 * decode);
@@ -270,10 +270,10 @@ mod tests {
             }
         }
         for (prefill, exact, workspace) in [
-            (2048, false, 2_580_412_160_u64),
-            (4096, false, 4_920_989_440),
-            (2048, true, 2_714_629_888),
-            (4096, true, 5_189_424_896),
+            (2048, false, 3_184_981_760_u64),
+            (4096, false, 4_921_775_872),
+            (2048, true, 3_319_199_488),
+            (4096, true, 5_190_211_328),
         ] {
             for mtp in [false, true] {
                 let run = GlmRun { prefill, exact, mtp, vision: false, head_screen: true };

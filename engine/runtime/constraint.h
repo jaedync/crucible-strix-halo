@@ -446,19 +446,15 @@ template <class CopyRow>
 std::vector<int> AcceptRows(Constraint* c, std::span<const int> input, std::span<const int> greedy,
                             const sampling::Options& options, uint64_t next, std::span<const float> logits, size_t vocab,
                             CopyRow&& copy_row, sampling::PenaltyHistory* penalties = nullptr,
-                            const std::optional<sampling::Options>* output_sampling = nullptr,
-                            int think_end_id = -1, bool in_thinking = false) {
+                            const sampling::Phases& phases = {}, sampling::Phase phase = sampling::Phase::Output) {
   if (!c) throw std::logic_error("AcceptRows needs a constraint");
-  static const std::optional<sampling::Options> kNoOutput;
-  const auto& output_opt = output_sampling ? *output_sampling : kNoOutput;
   const int depth = int(input.size()) - 1;
   const bool history_active = penalties && penalties->Active();
   std::optional<sampling::ProvisionalTokens> drafts_seen;
   if (history_active) drafts_seen.emplace(*penalties);
-  bool thinking = in_thinking;
   std::vector<int> verified;
   for (int row = 0; row <= depth; ++row) {
-    const sampling::Options& active = sampling::ActiveSampling(options, output_opt, thinking);
+    const sampling::Options& active = phases.Active(options, phase);
     const bool row_penalized = active.Penalized();
     const bool row_sampled = active.temperature > 0;
     std::vector<float> lazy_row;
@@ -484,7 +480,7 @@ std::vector<int> AcceptRows(Constraint* c, std::span<const int> input, std::span
       target = ChooseGreedy(*c, greedy[size_t(row)], row_copy);
     }
     verified.push_back(target);
-    if (thinking && think_end_id >= 0 && target == think_end_id) thinking = false;
+    phase = phases.Next(phase, target);
     if (row == depth || target != input[size_t(row) + 1] || target == c->StopToken() || c->Terminated() ||
         c->DeadEnd())
       break;

@@ -6,6 +6,8 @@
 // the same allocations, with the same layout, as at capture time.
 #pragma once
 
+#include "geometry.h"
+
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -23,6 +25,7 @@ struct ForwardGraphKey {
   int n_tokens = 0;
   int logits_mode = 0;
   int kv_splits = 0;
+  Inkling2Route route;  // The router and expert launches capture the active count and normalization.
   bool bf16_act = false;
   bool numerics_exact = false;
   uintptr_t weights = 0;      // Inkling2DeviceWeights identity (bound at construction).

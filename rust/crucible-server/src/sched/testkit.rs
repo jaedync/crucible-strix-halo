@@ -99,6 +99,18 @@ pub fn start(mut options: BatchOptions) -> Started {
     }
 }
 
+/// Keep the decode deadline from expiring between the two prefill commands under load.
+pub fn freeze_clock(options: &mut BatchOptions) {
+    options.clock = Some(Arc::new(FakeClock::at(1.0)));
+}
+
+/// The worker takes the state lock before each admission pass. Queue both jobs before it can start.
+pub fn submit_pair(b: &Started, first: (i64, &Request), peer: (i64, &Request)) -> [Arc<SchedJob>; 2] {
+    b.with_state(|_| {
+        [first, peer].map(|(id, req)| b.submit_job(&[id], req, &super::backend::SubmitOptions::new()).expect("submit"))
+    })
+}
+
 /// The collect loop: token IDs until done (an error event fails the test); returns the IDs and the done event.
 pub fn collect_done(job: &SchedJob) -> (Vec<i64>, Value) {
     let mut ids = vec![];

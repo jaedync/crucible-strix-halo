@@ -338,6 +338,54 @@ fn skipping_thinking_resolves_null_fields_again_and_keeps_explicit_values() {
 }
 
 #[test]
+fn skipped_thinking_rebases_omitted_tool_fields_without_losing_explicit_values() {
+    let mut defaults = vendor_thinking_defaults("vendor-non-thinking");
+    defaults.non_thinking =
+        Some(Box::new(ServerDefaults { temperature: 0.3, top_p: 0.6, top_k: 12, ..Default::default() }));
+    let mut opts = ValidateOptions::new("crucible");
+    opts.defaults = defaults.clone();
+    let mut tokenizer = FakeTokenizer::new(vec![1, 2]);
+    tokenizer.has = vec!["think_close_ids"];
+    let service = Service::new(
+        Arc::new(FakeBackend::new(Value::Int(128))),
+        Arc::new(tokenizer),
+        ServiceOptions { min_thinking_tokens: 100, defaults, ..Default::default() },
+        None,
+        None,
+        Arc::new(StderrLog),
+    );
+    let req = validate_request(
+        &chat_body(r#", "tool_sampling": {"temperature":0.7, "top_p":null, "presence_penalty":1.5}"#),
+        "chat",
+        &opts,
+    )
+    .unwrap();
+    let (planned, _, _) = service.plan(&req).unwrap();
+    assert!(!planned.enable_thinking && planned.output_sampling.is_none());
+    let wire = planned.to_value();
+    let tool = wire.get("tool_sampling").expect("tool phase");
+    let expected = pyjson::loads(
+        r#"{"temperature":0.7,"top_k":12,"top_p":0.6,"min_p":0,
+        "presence_penalty":1.5,"frequency_penalty":0,"repetition_penalty":1}"#,
+    )
+    .unwrap();
+    e1_common::assert_py_eq(tool, &expected);
+
+    // A partial explicit output object still inherits the new base values. The tool inherits those in turn.
+    let req = validate_request(
+        &chat_body(r#", "output_sampling": {"temperature":1.0}, "tool_sampling": {"top_k":20}"#),
+        "chat",
+        &opts,
+    )
+    .unwrap();
+    let (planned, _, _) = service.plan(&req).unwrap();
+    let output = planned.output_sampling.unwrap();
+    let tool = planned.tool_sampling.unwrap();
+    assert_eq!((output.temperature, output.top_k, output.top_p), (1.0, 12, 0.6));
+    assert_eq!((tool.temperature, tool.top_k, tool.top_p), (1.0, 20, 0.6));
+}
+
+#[test]
 fn skips_thinking_clears_preset_output_sampling_but_keeps_explicit() {
     let s_opts = ServiceOptions {
         min_thinking_tokens: 100,

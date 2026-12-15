@@ -359,6 +359,50 @@ static std::vector<int> RunMixedBatch(const crucible_plugin_v1_t& p, const fs::p
   return ids;
 }
 
+// Compare complete host logits with fixed-route oracles. Switch the oracle weights back to
+// native after the delimiter, without changing any KV or convolution history.
+static void TestPhaseRouting(const Inkling2Weights& stock) {
+  using namespace crucible::ffi::inkling2;
+  const int vocab = stock.geom.unpadded_vocab;
+  const std::vector<int> prompt = {3, 5, 7};
+  const auto baseline = ForwardTokens(stock, prompt);
+  for (int k = 1; k <= stock.geom.n_experts; ++k) {
+    for (int alpha : {0, 1}) {
+      auto routed = stock;
+      routed.geom.native_top_k = stock.geom.top_k;
+      routed.geom.top_k = k;
+      routed.geom.moe_alpha_norm = alpha;
+      Inkling2State oracle(routed.geom, 32);
+      const auto prefill = ForwardTokens(routed, prompt, &oracle);
+      CHECK((std::memcmp(prefill.data(), baseline.data(), prefill.size() * sizeof(float)) == 0) ==
+            (k == stock.geom.top_k));
+      const int delimiter = ArgMaxLogits(prefill.data() + prefill.size() - vocab, vocab);
+      const auto open = ParseInkling2BatchCommand(
+          R"({"op":"open","request_id":1,"request":{"ids":[3,5,7],"max_tokens":3,"stop_ids":[],"in_thinking":1,)"
+          R"("think_end_id":)" + std::to_string(delimiter) + R"(,"think_moe_top_k":)" + std::to_string(k) +
+          R"(,"think_moe_alpha_norm":)" + std::to_string(alpha) + "}}", vocab);
+      CHECK(open.open_req.has_value());
+      if (!open.open_req) continue;
+      std::vector<float> logits;
+      Inkling2HostSession session(stock, 2, 32, &logits);
+      session.Open(1, *open.open_req);
+      session.Open(2, ParseInkling2ServeRequest(R"({"ids":[3,5,7],"max_tokens":3,"stop_ids":[]})", vocab));
+      auto first = session.Prefill(1, {}, 0, {});
+      CHECK(first.front().token == delimiter);
+      CHECK(logits.size() == size_t(vocab) &&
+            std::memcmp(logits.data(), prefill.data() + prefill.size() - vocab, sizeof(float) * vocab) == 0);
+      session.Prefill(2, {}, 0, {});
+      CHECK(std::equal(logits.begin(), logits.end(), baseline.end() - vocab));
+      oracle.geom = stock.geom;
+      const auto next = ForwardTokens(stock, {delimiter}, &oracle);
+      auto step = session.Step({2, 1});
+      CHECK(step.back().request_id == 1 && step.back().token == ArgMaxLogits(next.data(), vocab));
+      CHECK(logits.size() == size_t(2 * vocab) &&
+            std::memcmp(next.data(), logits.data() + vocab, sizeof(float) * vocab) == 0);
+    }
+  }
+}
+
 int main(int argc, char** argv) {
   if (argc < 2) {
     std::fprintf(stderr, "usage: %s /path/to/libcrucible_inkling2_host.so\n", argv[0]);
@@ -651,6 +695,9 @@ int main(int argc, char** argv) {
     if (!lines.empty()) {
       CHECK(lines[0].find("\"family\":\"inkling2\"") != std::string::npos);
       CHECK(lines[0].find("\"prefill_rows\":128") != std::string::npos);
+      CHECK(lines[0].find("\"output_sampling\":1") != std::string::npos);
+      CHECK(lines[0].find("\"tool_sampling\":1") != std::string::npos);
+      CHECK(lines[0].find("\"think_moe_top_k_max\":4") != std::string::npos);
       CHECK(lines[0].find("\"slot_contexts\":[32,32]") != std::string::npos);
       CHECK(lines[0].find("\"ping\":true") != std::string::npos);
       CHECK(lines[0].find("\"line_bytes\":") != std::string::npos);
@@ -667,6 +714,7 @@ int main(int argc, char** argv) {
       st::Checkpoint ck(tiny_s);
       tiny_w = crucible::inkling2::LoadDenseWeights(ck, kInkling2Tiny);
     }
+    TestPhaseRouting(tiny_w);
     crucible::inkling2::Inkling2State oracle_st(kInkling2Tiny, 32);
     const std::vector<int> prompt = {3, 5, 7};
     auto oracle_logits = crucible::inkling2::ForwardTokens(tiny_w, prompt, &oracle_st, false);
@@ -822,15 +870,19 @@ int main(int argc, char** argv) {
     CHECK(srv != nullptr);
 
     auto run_serve_req = [&](int req_id, int spec, double temp, uint64_t seed, double rep_pen,
-                             std::string* done_line_out) -> std::vector<int> {
+                             std::string* done_line_out, std::string phases = {}) -> std::vector<int> {
       std::vector<int> toks;
       const std::string open_cmd =
           std::string(R"({"op":"open","request_id":)") + std::to_string(req_id) +
           R"(,"request":{"ids":[3,5,7,9],"max_tokens":10,"spec":)" + std::to_string(spec) +
           R"(,"stop_ids":[],"temperature":)" + std::to_string(temp) +
           R"(,"top_k":10,"top_p":0.9,"min_p":0.02,"seed":)" + std::to_string(seed) +
-          R"(,"repetition_penalty":)" + std::to_string(rep_pen) + R"(}})";
+          R"(,"repetition_penalty":)" + std::to_string(rep_pen) + phases + R"(}})";
+      const size_t opened = lines.size();
       CHECK(p.serve_command(srv, open_cmd.data(), open_cmd.size()) == CRUCIBLE_OK);
+      const bool accepted = lines.size() > opened && lines[opened].find("\"event\":\"opened\"") != std::string::npos;
+      CHECK(accepted);
+      if (!accepted) return {};
 
       size_t cursor = lines.size();
       const std::string pref_cmd = std::string(R"({"op":"prefill","request_id":)") + std::to_string(req_id) + "}";
@@ -876,6 +928,59 @@ int main(int argc, char** argv) {
     CHECK(s0.size() == 10 && s0 == s3);
     CHECK(done_s3.find("\"draft_proposed\":") != std::string::npos);
 
+    // The first three draws define distinct delimiters. The tool penalty must count both
+    // earlier phases. Compare ordinary and speculative requests with independent serial draws.
+    {
+      st::Checkpoint ck(mtp_s);
+      const auto w = LoadDenseWeights(ck, kInkling2Tiny);
+      const std::vector<int> prompt = {3, 5, 7, 9};
+      const int vocab = w.geom.unpadded_vocab;
+      bool covered = false;
+      for (int seed = 1; seed <= 64 && !covered; ++seed) {
+        crucible::sampling::Options base;
+        base.seed = seed;
+        base.top_k = 10;
+        base.top_p = 0.9;
+        base.min_p = 0.02;
+        auto output = base;
+        output.temperature = 1.1;
+        auto tool = output;
+        tool.temperature = 0;
+        tool.presence_penalty = 2;
+        auto history = crucible::sampling::RequestPenalties(prompt, tool, vocab);
+        Inkling2State state(w.geom, 64);
+        std::vector<int> expected;
+        bool in_tool = false;
+        int calls = 0;
+        for (int i = 0; i < 10; ++i) {
+          const auto logits = ForwardTokens(w, i == 0 ? prompt : std::vector<int>{expected.back()}, &state);
+          const auto& opts = i == 0 ? base : in_tool ? tool : output;
+          const int tok = crucible::sampling::Draw(std::span(logits).last(vocab), opts, history, prompt.size() + i);
+          history.Add(tok);
+          expected.push_back(tok);
+          if (!in_tool && i >= 1 && tok == expected[1]) {
+            in_tool = true;
+            ++calls;
+          } else if (in_tool && i >= 2 && tok == expected[2]) {
+            in_tool = false;
+          }
+        }
+        if (calls < 2 || expected[0] == expected[1] || expected[0] == expected[2] || expected[1] == expected[2]) {
+          continue;
+        }
+        const std::string phases =
+            R"(,"in_thinking":1,"output_sampling":{"temperature":1.1},)"
+            R"("tool_sampling":{"temperature":0,"presence_penalty":2},"think_end_id":)" + std::to_string(expected[0]) +
+            R"(,"tool_start_id":)" + std::to_string(expected[1]) + R"(,"tool_end_id":)" + std::to_string(expected[2]);
+        std::string done;
+        CHECK(run_serve_req(105, 0, 0.0, seed, 1.0, nullptr, phases) == expected);
+        CHECK(run_serve_req(106, 3, 0.0, seed, 1.0, &done, phases) == expected);
+        CHECK(done.find(proposed) != std::string::npos);
+        covered = true;
+      }
+      CHECK(covered);
+    }
+
     // Phase 4A R1-H1 regression: out-of-range OpenRequest::spec (-1 or > kInkling2MaxSpecDrafts) must fail closed
     // as a recoverable error on Open without poisoning active co-tenant streams!
     {
@@ -896,6 +1001,15 @@ int main(int argc, char** argv) {
           CHECK(lines[before_bad].find("\"event\":\"error\"") != std::string::npos);
           CHECK(lines[before_bad].find("\"recoverable\":true") != std::string::npos);
         }
+      }
+      for (const auto* fields : {R"("think_moe_top_k":5,"in_thinking":1,"think_end_id":8)",
+                                 R"("output_sampling":{"top_k":41})",
+                                 R"("tool_sampling":{"min_p":1.2},"tool_start_id":1,"tool_end_id":2)"}) {
+        const auto bad = std::string(R"({"op":"open","request_id":202,"request":{"ids":[3],"max_tokens":1,)") +
+                         fields + "}}";
+        const auto before = lines.size();
+        CHECK(p.serve_command(srv, bad.data(), bad.size()) == CRUCIBLE_OK);
+        CHECK(lines.size() == before + 2 && lines[before].find("\"recoverable\":true") != std::string::npos);
       }
       // Co-tenant stream 201 must still complete cleanly (session NOT poisoned!).
       const size_t before_finish = lines.size();
@@ -943,6 +1057,24 @@ int main(int argc, char** argv) {
         }
         CHECK(saw_invalid);
       }
+      // Direct callers can bypass the JSON parser. Reject invalid phases before any slot changes.
+      auto refused = [&](crucible::ffi::OpenRequest request) {
+        try {
+          (void)sess->Open(2, request);
+          sess->Close(2);
+          return false;
+        } catch (const crucible::ffi::Failure& f) {
+          return f.Status() == CRUCIBLE_E_INVALID_ARGUMENT;
+        }
+      };
+      auto invalid = r_ok;
+      invalid.phases.in_thinking = true;
+      invalid.phases.think_end_id = 6;
+      invalid.phases.think_moe_top_k = 5;
+      CHECK(refused(invalid));
+      invalid.phases.think_moe_top_k = 4;
+      invalid.phases.output_sampling.emplace().temperature = -1;
+      CHECK(refused(invalid));
       CHECK(!sess->Poisoned());
       auto ev_ok = sess->Step({1});
       CHECK(ev_ok.size() == 2 && ev_ok[1].kind == CRUCIBLE_EVENT_DONE);

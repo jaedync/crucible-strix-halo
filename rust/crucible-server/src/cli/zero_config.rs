@@ -952,7 +952,7 @@ mod tests {
     }
 
     #[test]
-    fn runtime_moe_fit_changes_the_qwen_stream_recommendation() {
+    fn batch_moe_fit_reserves_phase_scratch_at_every_launch_width() {
         let dir = std::env::temp_dir().join(format!("crucible-zc-moe-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("config.json"), r#"{"model_type":"qwen4_moe","hidden_size":2048}"#).unwrap();
@@ -960,14 +960,16 @@ mod tests {
         let checkpoint = dir.to_str().unwrap();
         let (fp, _, _) =
             uma_fit::measure_checkpoint_for_window(&dir, 4096, None, crate::cli::moe_fit::MoeFit::default());
-        let budget = fp.weights_bytes + 12 * fp.slot_256k_bytes + ((11264 + 9700 + 4096 + 512) << 20);
+        // Native K fits the phase arena in the remaining 512 MiB. A wider launch also needs its full grid.
+        let budget =
+            fp.weights_bytes + fp.head_screen_bytes + 12 * fp.slot_256k_bytes + ((11264 + 9700 + 4096 + 512) << 20);
         let host = HostMemory {
             mem_total_kb: Some(budget / 1024),
             mem_available_kb: None,
             kfd_gfx: vec![],
             class: MemoryClass::Full128G,
         };
-        for (k, streams) in [("8", "12"), ("16", "8")] {
+        for (k, streams) in [("8", "12"), ("16", "8"), ("32", "8")] {
             let argv =
                 ["crucible", "--no-auto-mtp", "--mtp-window=4096", "--moe-top-k", k, checkpoint].map(String::from);
             let launch =
@@ -982,7 +984,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("crucible-zc-window-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("config.json"), r#"{"model_type":"qwen4_moe","hidden_size":2048}"#).unwrap();
-        // 122 GiB minus 11 GiB reserve, 9700 MiB cache, 4 GiB scratch and 30 GiB weights:
+        // 122 GiB minus 11 GiB reserve, 9700 MiB cache, 4 GiB cushion, phase scratch and 30 GiB weights:
         // 12 bounded slots fit, but 12 full slots do not (both BF16 and FP32 pools).
         std::fs::write(dir.join("model.safetensors.index.json"), r#"{"metadata":{"total_size":32212254720}}"#).unwrap();
         let host = HostMemory {
@@ -1099,7 +1101,7 @@ mod tests {
             class: MemoryClass::Mid96G,
         };
         // The recommendation includes a short slot, but --streams alone starts four full slots.
-        // After 60 GiB of weights and a 14 GiB reserve, 20 GiB remain for state and cache.
+        // A 14 GiB reserve leaves 20 GiB for state, phase scratch and cache after 60 GiB of weights.
         let cache = |short: bool, window: &str| {
             let mut args = vec!["crucible", "--no-auto-mtp", dir.to_str().unwrap()];
             args.extend(["--streams", "4", "--mtp-window", window]);
@@ -1112,10 +1114,10 @@ mod tests {
             prep.argv[pos + 1].parse::<i64>().unwrap()
         };
         // ServeBytes charges 20,741,830,656 bytes with one short slot, or 19,211,008,000 with bounded MTP.
-        // Spans above eight double the pending GDN rows in each slot (SpecPendRows).
+        // Charge 428,371,200 more bytes for phase routes. Spans above eight double the pending GDN rows.
         let expected = match std::env::var("CRUCIBLE_SPEC_SPAN").as_deref() {
-            Ok("9" | "10" | "11" | "12" | "13") => [0, 668, 2128],
-            _ => [0, 699, 2158],
+            Ok("9" | "10" | "11" | "12" | "13") => [0, 260, 1720],
+            _ => [0, 290, 1750],
         };
         assert_eq!([cache(false, "0"), cache(true, "0"), cache(true, "4096")], expected);
         std::fs::remove_dir_all(dir).unwrap();

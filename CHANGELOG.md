@@ -3,6 +3,34 @@
 Releases are numbered `v0.<train>.<fix>`. This file lists the newest release first.
 The same text is in the notes of each release on GitHub.
 
+## v0.44.29 (2026-12-15)
+
+### Sampling and expert routing
+
+- All five plugins support three phases: Thinking, Output and ToolCall. Use `output_sampling` after thinking ends and `tool_sampling` inside a tool call. Only committed tokens change the phase.
+- On Qwen4, Flash-Next, GLM-5.3 and Inkling-2, set `think_moe_top_k` from 1 to 32 to change the expert count during thinking. Set `think_moe_alpha_norm=true` to keep the native denominator in Eq. 4. Output and tool calls use the native expert count.
+- DeepSeek-V4.1 uses six experts. The server returns HTTP 400 for a routing override or for tool sampling with multi-token DSML delimiters.
+
+### Qwen4 MTP-7 throughput
+
+Wide batches bypass the GDN split. When capacity permits, each speculative stream gets one draft before lookup matches get extra rows. The scheduler groups short cold prompts for prefill.
+
+Six paired runs compared v0.44.28 with the batch changes. The table shows median decode rates in tok/s (greedy / sampled).
+
+| Checkpoint | Streams | Before | After |
+|---|---:|---:|---:|
+| 4.08 bpw HQ | 16 | 412.1 / 404.4 | 525.7 / 476.6 |
+| 4.08 bpw HQ | 12 | 372.8 / 357.9 | 434.7 / 418.0 |
+| ProCreations 4.5 bpw | 16 | 374.4 / 382.4 | 435.4 / 409.6 |
+
+### Corrections
+
+- Batched prefill now completes each short prompt through its first token or terminal event. This includes splits at expert limits, replay boundaries and prefix copies.
+- Scheduler tests synchronize paired submissions before dispatch. Both scheduler modules passed 50 consecutive sanitizer runs.
+- DeepSeek invalidates Engram slots before a resize and updates the generation before it wakes workers. Sparse attention now uses `size_t` for offset products.
+- GLM ranks nonfinite head blocks last. EXL3 bypasses head screening for nonfinite scales.
+- The Inkling guide explains the `CRUCIBLE_` prefix for screening switches.
+
 ## v0.44.28 (2026-12-14)
 
 ### DeepSeek-V4.1-Flash

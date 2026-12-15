@@ -32,6 +32,11 @@
 namespace fs = std::filesystem;
 using namespace crucible::deepseekv41;
 
+// Check both sides of the signed offset limit without allocating an 8 GiB query tensor.
+static_assert(Dsv41SparseHeadOffset(65535, 64, 63, 512) == (size_t{1} << 31) - 512);
+static_assert(Dsv41SparseHeadOffset(65536, 64, 0, 512) == (size_t{1} << 31));
+static_assert(Dsv41SparseHeadOffset(131072, 64, 1, 512) == (size_t{1} << 32) + 512);
+
 static int g_failures = 0;
 
 #define CHECK(cond)                                                        \

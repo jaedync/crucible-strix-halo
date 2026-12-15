@@ -10,7 +10,7 @@ use super::link::{EngineLink, LinkObserver};
 use super::slot_lru::SlotFinishReason;
 use super::sync::{lock, BoundedQueue, Event};
 use crate::error::ApiError;
-use crate::request::Request;
+use crate::request::{Request, MAX_THINK_MOE_TOP_K};
 use crucible_chat::pyjson::{self, DumpOptions};
 use crucible_chat::{Dict, Value};
 use indexmap::IndexMap;
@@ -242,6 +242,9 @@ pub fn family_markers(checkpoint: &Path) -> [i64; 3] {
         crucible_chat::deepseekv41::marker_ids(checkpoint)
     } else if crate::cli::formats::is_glm5next(checkpoint) {
         GLM5NEXT_MARKER_IDS
+    } else if crate::cli::formats::is_inkling2(checkpoint) {
+        use crucible_chat::inkling2::{CONTENT_INVOKE_TOOL_JSON_ID, END_MESSAGE_ID};
+        [END_MESSAGE_ID, CONTENT_INVOKE_TOOL_JSON_ID, END_MESSAGE_ID].map(i64::from)
     } else {
         lines::MARKERS
     }
@@ -317,6 +320,8 @@ pub struct EngineConfig {
     pub loop_ctx: i64,
     pub constraint_ready: bool,
     pub output_sampling_ready: bool,
+    pub tool_sampling_ready: bool,
+    pub think_moe_top_k_max: i64,
     pub model: ModelInfo,
     pub ping_op: bool,
 }
@@ -344,6 +349,8 @@ impl Default for EngineConfig {
             loop_ctx: 0,
             constraint_ready: false,
             output_sampling_ready: false,
+            tool_sampling_ready: false,
+            think_moe_top_k_max: 0,
             model: legacy_model(),
             ping_op: false,
         }
@@ -406,6 +413,12 @@ pub fn validate_ready_base(config: &mut EngineConfig, ready: &Value) -> SchedRes
     config.constraint_ready = ready.get("constraint").is_some_and(|v| crucible_chat::value::py_eq(v, &Value::Int(1)));
     config.output_sampling_ready =
         ready.get("output_sampling").is_some_and(|v| crucible_chat::value::py_eq(v, &Value::Int(1)));
+    config.tool_sampling_ready = int_of(ready.get("tool_sampling")) == Some(1);
+    config.think_moe_top_k_max = match ready.get("think_moe_top_k_max") {
+        None => 0,
+        Some(Value::Int(n)) if (0..=MAX_THINK_MOE_TOP_K).contains(n) => *n,
+        _ => return Err(SchedError::protocol("The engine did not return a valid think_moe_top_k_max value.")),
+    };
     if let Some(model) = ready.get("model") {
         config.model = ready_model(model, &config.stop_ids)?;
     }
@@ -817,8 +830,10 @@ pub struct SubmitOptions {
     pub client_request_id: Option<Value>,
     pub constraint_from: Option<Value>,
     pub prefix_marks: Option<Value>,
-    /// None = UNSET_THINK_END (fall back to markers[0]); Some(None) = tokenizer has think_end_id=None; Some(Some(id)) = explicit ID.
+    /// Unset uses the family default. An explicit null means the tokenizer has no single-token marker.
     pub think_end_id: Option<Option<i64>>,
+    pub tool_start_id: Option<Option<i64>>,
+    pub tool_end_id: Option<Option<i64>>,
 }
 
 impl SubmitOptions {
@@ -844,6 +859,8 @@ impl SubmitOptions {
             constraint_from: some("constraint_from"),
             prefix_marks: some("prefix_marks"),
             think_end_id: options.get("think_end_id").map(|v| int_of(Some(v))),
+            tool_start_id: options.get("tool_start_id").map(|v| int_of(Some(v))),
+            tool_end_id: options.get("tool_end_id").map(|v| int_of(Some(v))),
         }
     }
 }
@@ -860,8 +877,7 @@ pub fn engine_penalties(request: &Request) -> Dict {
             fields.insert(name.into(), Value::Float(value));
         }
     }
-    let has_penalty = !fields.is_empty() || request.output_sampling.as_ref().is_some_and(|o| o.penalized());
-    if has_penalty {
+    if request.penalized() {
         if let Some(prompt) = request.penalty_prompt {
             fields.insert("penalty_prompt".into(), Value::Int(prompt));
         }
@@ -873,6 +889,116 @@ pub fn engine_penalties(request: &Request) -> Dict {
 pub fn dumps_line(value: &Value, allow_nan: bool) -> Option<String> {
     let options = DumpOptions { ensure_ascii: true, allow_nan, ..DumpOptions::compact() };
     pyjson::dumps_with(value, &options).ok()
+}
+
+/// Replay only committed output in the actual continuation prompt, after any canonicalization.
+/// The close token itself is the first row with native routing. Ignore tool tags before that token.
+fn resume_phases(
+    request: &Request,
+    ids: &[i64],
+    [end, start, stop]: [i64; 3],
+    glm: bool,
+    policy: &mut Dict,
+) -> Result<(), ApiError> {
+    let Some(prompt) = request.phase_prompt else { return Ok(()) };
+    let Some(generated) = usize::try_from(prompt).ok().and_then(|n| ids.get(n..)) else {
+        return Err(ApiError::new("The original prompt exceeds the continuation length."));
+    };
+    let mut output = generated;
+    if crate::response::should_split_thinking(request.is_chat(), request.enable_thinking, glm) {
+        if let Some(index) = generated.iter().position(|&token| token == end) {
+            if request.think_moe_top_k.is_some() {
+                policy.insert("think_moe_end".into(), Value::Int(prompt + index as i64));
+            }
+            output = &generated[index + 1..];
+        }
+    }
+    if request.tool_sampling.is_some() && output.iter().rev().find(|&&id| id == start || id == stop) == Some(&start) {
+        policy.insert("in_tool_call".into(), Value::Int(1));
+    }
+    Ok(())
+}
+
+/// Resolve phase markers once for both the engine and the token counters. The tokenizer takes precedence.
+fn phase_fields(
+    config: &EngineConfig,
+    request: &Request,
+    options: &SubmitOptions,
+    ids: &[i64],
+    thinking: bool,
+    policy: &mut Dict,
+) -> Result<[i64; 3], ApiError> {
+    if request.think_moe_alpha_norm && request.think_moe_top_k.is_none() {
+        return Err(ApiError::param("think_moe_alpha_norm requires think_moe_top_k.", "think_moe_alpha_norm"));
+    }
+    if !request.phased() {
+        return Ok(config.markers);
+    }
+    let marker = |explicit: Option<Option<i64>>, index: usize| {
+        explicit.unwrap_or(Some(config.markers[index])).filter(|id| (0..config.model.vocab).contains(id))
+    };
+    let end = marker(options.think_end_id, 0);
+    let mut markers = config.markers;
+    markers[0] = end.unwrap_or(-1);
+    if let Some(output) = &request.output_sampling {
+        if !config.output_sampling_ready {
+            return Err(ApiError::param("This engine does not support output_sampling.", "output_sampling")
+                .with_code("output_sampling_unsupported"));
+        }
+        policy.insert("output_sampling".into(), output.to_value());
+    }
+    if let Some(tool) = &request.tool_sampling {
+        if !config.tool_sampling_ready {
+            return Err(ApiError::param("This engine does not support tool_sampling.", "tool_sampling")
+                .with_code("tool_sampling_unsupported"));
+        }
+        let ids = marker(options.tool_start_id, 1).zip(marker(options.tool_end_id, 2));
+        // Inkling ends both reasoning and a tool message with the same token.
+        let Some((start, stop)) = ids.filter(|(a, b)| a != b && Some(*a) != end) else {
+            return Err(ApiError::param(
+                "tool_sampling requires distinct single-token tool delimiters in the model vocabulary.",
+                "tool_sampling",
+            )
+            .with_code("tool_sampling_unsupported"));
+        };
+        markers[1] = start;
+        markers[2] = stop;
+        policy.insert("tool_sampling".into(), tool.to_value());
+        policy.insert("tool_start_id".into(), Value::Int(start));
+        policy.insert("tool_end_id".into(), Value::Int(stop));
+    }
+    if let Some(k) = request.think_moe_top_k {
+        let cap = config.think_moe_top_k_max;
+        if cap == 0 {
+            return Err(ApiError::param("This engine does not support think_moe_top_k.", "think_moe_top_k")
+                .with_code("think_moe_top_k_unsupported"));
+        }
+        if !(1..=cap).contains(&k) {
+            return Err(ApiError::param(
+                format!("This engine requires think_moe_top_k in [1,{cap}]."),
+                "think_moe_top_k",
+            ));
+        }
+        policy.insert("think_moe_top_k".into(), Value::Int(k));
+        policy.insert("think_moe_alpha_norm".into(), Value::Int(i64::from(request.think_moe_alpha_norm)));
+    }
+    policy.insert("in_thinking".into(), Value::Int(i64::from(thinking)));
+    if let Some(id) = end {
+        policy.insert("think_end_id".into(), Value::Int(id));
+    } else if thinking {
+        let field = if request.output_sampling.is_some() {
+            "output_sampling"
+        } else if request.tool_sampling.is_some() {
+            "tool_sampling"
+        } else {
+            "think_moe_top_k"
+        };
+        return Err(ApiError::param(format!("This model has no think-end token for {field}."), field));
+    }
+    if !thinking {
+        resume_phases(request, ids, markers, config.markers == GLM5NEXT_MARKER_IDS, policy)?;
+    }
+    Ok(markers)
 }
 
 /// server/backend.py: EngineBackend.submit up to the queue: the checks, the engine payload and the job.
@@ -964,6 +1090,10 @@ pub fn build_job(
     if request.enable_thinking && config.cache_tail {
         policy.insert("cache_tail".into(), Value::str("guard"));
     }
+    let think_open = request.in_thinking.unwrap_or_else(|| {
+        options.after.is_none() && crate::response::opens_thinking(request, config.markers == GLM5NEXT_MARKER_IDS)
+    });
+    let markers = phase_fields(&config, request, options, ids, think_open, &mut policy)?;
     let mut pixels = None;
     if !request.images.is_empty() {
         let files = shared.pixels.write(&request.images)?;
@@ -995,32 +1125,6 @@ pub fn build_job(
         pixels = Some(files);
     }
     let result = (|| {
-        let think_open = options.after.is_none()
-            && crate::response::opens_thinking(request, config.markers == GLM5NEXT_MARKER_IDS);
-        if let Some(out_sampling) = &request.output_sampling {
-            if !config.output_sampling_ready {
-                return Err(SchedError::Api(
-                    ApiError::param("This engine does not support output_sampling.", "output_sampling")
-                        .with_code("output_sampling_unsupported"),
-                ));
-            }
-            let in_thinking = request.in_thinking.unwrap_or(think_open);
-            let resolved_think_end = match options.think_end_id {
-                None => (config.markers[0] >= 0).then_some(config.markers[0]),
-                Some(v) => v,
-            };
-            if in_thinking && resolved_think_end.is_none() {
-                return Err(SchedError::Api(ApiError::param(
-                    "This model has no think-end token for output_sampling.",
-                    "output_sampling",
-                )));
-            }
-            policy.insert("output_sampling".into(), Value::Dict(out_sampling.engine_dict()));
-            policy.insert("in_thinking".into(), Value::Int(i64::from(in_thinking)));
-            if let Some(id) = resolved_think_end {
-                policy.insert("think_end_id".into(), Value::Int(id));
-            }
-        }
         let mut scoring = Dict::new();
         if request.top_logprobs != 0 {
             scoring.insert("top_logprobs".into(), Value::Int(request.top_logprobs));
@@ -1071,7 +1175,9 @@ pub fn build_job(
         turn.insert(
             "sampled".into(),
             Value::Int(i64::from(
-                request.temperature > 0.0 || request.output_sampling.as_ref().is_some_and(|o| o.temperature > 0.0),
+                request.temperature > 0.0
+                    || request.output_sampling.as_ref().is_some_and(|o| o.temperature > 0.0)
+                    || request.tool_sampling.as_ref().is_some_and(|o| o.temperature > 0.0),
             )),
         );
         if let Some(crid) = lines::client_request_id(options.client_request_id.as_ref()) {
@@ -1092,6 +1198,9 @@ pub fn build_job(
             turn.insert("prefix_marks".into(), marks.clone());
         }
         turn.insert("think_open".into(), Value::Bool(think_open));
+        if payload.fields.contains_key("in_tool_call") {
+            turn.insert("in_tool".into(), Value::Bool(true));
+        }
         if let Some(mode) = request.rope_mode.as_ref().filter(|m| !m.is_empty()) {
             turn.insert("rope_mode".into(), Value::str(mode));
         }
@@ -1122,7 +1231,7 @@ pub fn build_job(
             pixels,
             think_cap: options.think_cap,
             bounded_at: if bounded { options.think_cap } else { None },
-            markers: config.markers,
+            markers,
         },
         payload.prompt,
     );

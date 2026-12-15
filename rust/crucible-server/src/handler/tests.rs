@@ -98,8 +98,25 @@ struct Script {
 }
 
 impl Tokenizer for Script {
-    fn has(&self, _: &str) -> bool {
-        false
+    fn has(&self, name: &str) -> bool {
+        self.family.starts_with("phase_") && matches!(name, "think_end_id" | "tool_start_id" | "tool_end_id")
+    }
+    fn think_end_id(&self) -> Value {
+        if self.family.starts_with("phase_") {
+            Value::Int(99)
+        } else {
+            Value::Null
+        }
+    }
+    fn tool_start_id(&self) -> Value {
+        Value::Int(101)
+    }
+    fn tool_end_id(&self) -> Value {
+        if self.family == "phase_missing" {
+            Value::Null
+        } else {
+            Value::Int(102)
+        }
     }
     fn flag(&self, name: &str) -> bool {
         name == self.family
@@ -145,6 +162,24 @@ impl Job for Events {
 
 impl Backend for Script {
     fn submit(&self, ids: &[i64], request: &Request, options: &Dict) -> Res<JobRef> {
+        if self.family.starts_with("phase_") {
+            use crate::sched::backend::{build_job, validate_ready_base, EngineConfig, Shared, SubmitOptions};
+            let mut config = EngineConfig::default();
+            let ready = if self.family == "phase_old" {
+                json(r#"{"event":"ready","context":32768,"output_sampling":1}"#)
+            } else {
+                json(
+                    r#"{"event":"ready","context":32768,"output_sampling":1,"tool_sampling":1,"think_moe_top_k_max":16}"#,
+                )
+            };
+            validate_ready_base(&mut config, &ready)?;
+            let shared = Shared::new(
+                config,
+                Arc::new(crate::sched::clock::SystemClock),
+                Arc::new(crate::sched::lines::CaptureSink::default()),
+            );
+            build_job(&shared, ids, request, &SubmitOptions::from_dict(options))?;
+        }
         let record = Value::Dict(dict! {"request" => request.to_value(), "options" => options.clone()});
         self.record.0.lock().unwrap().submissions.push((ids.to_vec(), pyjson::dumps(&record)));
         let mut events = VecDeque::from(vec![Value::Null; self.empty_polls]);
@@ -216,6 +251,46 @@ fn check_heartbeats(trace: &Trace, expected: usize) {
         last = time;
     }
     assert_eq!(count, expected);
+}
+
+#[test]
+fn chat_passes_only_the_requested_phase_markers_to_the_scheduler() {
+    for (controls, keys) in [
+        (r#""tool_sampling":{}"#, vec![("think_end_id", 99), ("tool_start_id", 101), ("tool_end_id", 102)]),
+        (r#""think_moe_top_k":16"#, vec![("think_end_id", 99)]),
+        (r#""output_sampling":{}"#, vec![("think_end_id", 99)]),
+        (r#""temperature":0"#, vec![]),
+    ] {
+        let body = json(&format!(r#"{{"messages":[{{"role":"user","content":"test"}}],{controls}}}"#));
+        let trace = run(CHAT, &body, true, &["OK"], "phase_test", 0);
+        assert_eq!(trace.status, [200], "{controls}: {:?}", trace.writes);
+        let entry = json(&trace.submissions[0].1);
+        let options = entry.get("options").unwrap().as_dict().unwrap();
+        assert_eq!(options.len(), keys.len());
+        for (key, id) in keys {
+            assert!(matches!(options.get(key), Some(Value::Int(actual)) if *actual == id), "{key}");
+        }
+    }
+}
+
+#[test]
+fn unsupported_phases_return_http_400_before_stream_headers_or_enqueue() {
+    for (family, key, value, hint) in [
+        ("phase_old", "tool_sampling", "{}", "does not support"),
+        ("phase_old", "think_moe_top_k", "4", "does not support"),
+        ("phase_missing", "tool_sampling", "{}", "single-token"),
+        ("phase_test", "think_moe_top_k", "17", "[1,16]"),
+    ] {
+        let body =
+            json(&format!(r#"{{"messages":[{{"role":"user","content":"test"}}],"stream":true,"{key}":{value}}}"#));
+        let trace = run(CHAT, &body, false, &[], family, 0);
+        assert_eq!(trace.status, [400]);
+        assert!(trace.submissions.is_empty());
+        let response = json(&trace.writes[0]);
+        let error = response.get("error").unwrap();
+        assert_eq!(error.get("param").and_then(Value::as_str), Some(key));
+        assert!(error.get("message").unwrap().as_str().unwrap().contains(hint));
+    }
 }
 
 #[test]

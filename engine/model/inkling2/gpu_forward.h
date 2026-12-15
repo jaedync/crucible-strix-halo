@@ -167,6 +167,7 @@ inline void ValidateForwardTokensGpu(
     throw std::invalid_argument("inkling2: incompatible MTP tap workspace");
   }
   if (n_tokens > ws.max_tokens) throw std::out_of_range("inkling2: token batch exceeds workspace max_tokens");
+  ws.ValidateRoute(st.route, tokens.size());
   if (all_rows && n_tokens > ws.max_logit_rows) {
     throw std::out_of_range("inkling2: kAllRows token batch exceeds workspace max_logit_rows");
   }
@@ -192,7 +193,7 @@ inline void EnqueueForwardBody(
     const std::function<void(int, const std::vector<float>&)>& on_app, hipStream_t stream,
     ForwardLogitsMode logits_mode, uint64_t on_app_mask, Inkling2MtpDeviceWorkspace* tap_ws,
     Inkling2VerifyStaging* verify, DFlashTapBuffer capture = {}, crucible::FamilyAblationPass abl = {}) {
-  const auto& g = dw.geom;
+  const auto g = dw.geom.WithRoute(st.route);
   const size_t final_smem = CheckedMulBytes(size_t(g.hidden), sizeof(float));
   const int d = g.hidden;
   const int q_dim = g.q_heads * g.head_dim;
@@ -306,7 +307,7 @@ inline void EnqueueForwardBody(
       batch.Add(lw.wr, ws.q_in, ws.rel_lin, d, r_dim);
       batch.Add(lw.gate_attn, ws.q_in, ws.gate_lin, d, q_dim);
       const size_t partial_cap = size_t(ws.exl3_r) * size_t(ws.max_io);
-      const size_t gu_bytes = CheckedMul4(size_t(ws.max_tokens), size_t(g.top_k),
+      const size_t gu_bytes = CheckedMul4(size_t(ws.max_tokens), size_t(ws.geom.top_k),
                                           size_t(2 * g.moe_inter), sizeof(float));
       const size_t xh_need = CheckedMul3(size_t(batch.count), size_t(n_tokens), size_t(d) * sizeof(__half));
       if (!crucible::NumericsExact() && n_tokens >= 64 && xh_need <= gu_bytes) {
@@ -404,7 +405,7 @@ inline void EnqueueForwardBody(
     HIP_OK(hipGetLastError());
 
     // 7. o_proj + post-attn ShortConv + boundary residual update.
-    const size_t gu_bytes_o = CheckedMul4(size_t(ws.max_tokens), size_t(g.top_k),
+    const size_t gu_bytes_o = CheckedMul4(size_t(ws.max_tokens), size_t(ws.geom.top_k),
                                           size_t(2 * g.moe_inter), sizeof(float));
     const size_t xh_need_o = CheckedMul3(size_t(n_tokens), size_t(q_dim), sizeof(__half));
     if (!crucible::NumericsExact() && n_tokens >= 64 && lw.wo.IsExl3() && (q_dim % 128) == 0 && (d % 128) == 0 &&
@@ -501,8 +502,8 @@ inline void EnqueueForwardBody(
                          ((d >> 4) % crucible::kPrefetch) == 0 &&
                          ((g.moe_inter >> 4) % crucible::kPrefetch) == 0;
     const int bound = exl3_wmma_ok
-                          ? GroupExpertInputsWmma(ws, slots, exl3_wmma128 ? 128 : 32, stream)
-                          : (grouped ? GroupExpertInputs(ws, slots, wide_groups, stream, exl3_wide && n_tokens <= 8)
+                          ? GroupExpertInputsWmma(ws, g, slots, exl3_wmma128 ? 128 : 32, stream)
+                          : (grouped ? GroupExpertInputs(ws, g, slots, wide_groups, stream, exl3_wide && n_tokens <= 8)
                                      : 0);
     const bool fuse_act_k4 = k4_grouped || k4_row1;
     auto project = [&](bool down) {

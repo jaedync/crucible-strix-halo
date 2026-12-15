@@ -121,13 +121,12 @@ void TestActiveSamplingHelper() {
   sampling::Options out;
   out.temperature = 0.0;
   out.presence_penalty = 1.5;
-  const std::optional<sampling::Options> some_out = out;
-  const std::optional<sampling::Options> no_out = std::nullopt;
-
-  assert(&sampling::ActiveSampling(think, no_out, true) == &think);
-  assert(&sampling::ActiveSampling(think, no_out, false) == &think);
-  assert(&sampling::ActiveSampling(think, some_out, true) == &think);
-  assert(&sampling::ActiveSampling(think, some_out, false) == &(*some_out));
+  sampling::Phases phases;
+  assert(&phases.Active(think, sampling::Phase::Thinking) == &think);
+  assert(&phases.Active(think, sampling::Phase::Output) == &think);
+  phases.output_sampling = out;
+  assert(&phases.Active(think, sampling::Phase::Thinking) == &think);
+  assert(&phases.Active(think, sampling::Phase::Output) == &*phases.output_sampling);
 }
 
 // Fake speculative decoder mirroring BatchSpecDecoder's exact phase-dependent sampling calls:
@@ -137,7 +136,7 @@ struct PhasedSpec {
     ServeRequest req;
     std::shared_ptr<Constraint> grammar;
     sampling::PenaltyHistory penalties;
-    bool in_thinking = false;
+    sampling::Phase phase{};
   };
   std::map<uint64_t, SlotState> states;
   std::map<uint64_t, std::pair<std::vector<int>, uint64_t>> pending;
@@ -150,8 +149,8 @@ struct PhasedSpec {
       SlotState s;
       s.req = r;
       s.grammar = r.grammar;
-      s.in_thinking = r.in_thinking;
-      s.penalties = sampling::RequestPenalties(r.ids, r.sampling, r.output_sampling, kVocabMock);
+      s.phase = r.Initial();
+      s.penalties = sampling::RequestPenalties(r.ids, r.sampling, r, kVocabMock);
       states[id] = std::move(s);
     };
     hooks.chunk = [](uint64_t, size_t, int, bool) {};
@@ -175,7 +174,7 @@ struct PhasedSpec {
   static void Emit(SlotState& s, std::span<const int> tokens) {
     for (const int token : tokens) {
       if (s.penalties.Active()) s.penalties.Add(token);
-      if (s.in_thinking && s.req.think_end_id >= 0 && token == s.req.think_end_id) s.in_thinking = false;
+      s.phase = s.req.Next(s.phase, token);
     }
   }
 
@@ -194,7 +193,7 @@ struct PhasedSpec {
   std::vector<int> Accept(MockEngine& engine, uint64_t id, int first, std::span<const int> greedy) {
     SlotState& s = states.at(id);
     const auto& [rows, position] = pending.at(id);
-    const auto& start_sampling = sampling::ActiveSampling(s.req.sampling, s.req.output_sampling, s.in_thinking);
+    const auto& start_sampling = s.req.Active(s.req.sampling, s.phase);
     const bool pre_copy = start_sampling.HostDraw();
     std::vector<float> logits;
     if (pre_copy) {
@@ -207,11 +206,10 @@ struct PhasedSpec {
     std::vector<int> verified;
     if (s.grammar) {
       verified = AcceptRows(s.grammar.get(), rows, greedy, s.req.sampling, position, logits, kVocabMock,
-                            copy_row, &s.penalties, &s.req.output_sampling, s.req.think_end_id, s.in_thinking);
+                            copy_row, &s.penalties, s.req, s.phase);
     } else {
       verified = sampling::MatchAcceptPhased(
-          std::span<const int>(rows).subspan(1), greedy, s.req.sampling, s.req.output_sampling,
-          s.req.think_end_id, s.in_thinking, position, logits, kVocabMock, copy_row, &s.penalties);
+          std::span<const int>(rows).subspan(1), greedy, s.req.sampling, s.req, s.phase, position, logits, kVocabMock, copy_row, &s.penalties);
     }
     Emit(s, verified);
     return verified;
@@ -277,7 +275,7 @@ void TestBoundaryTransitionInOneSpan() {
 
   int lazy_copies = 0;
   const auto verified = sampling::MatchAcceptPhased(
-      std::span<const int>(input).subspan(1), greedy, think, out_opt, kThinkEnd, /*in_thinking=*/true,
+      std::span<const int>(input).subspan(1), greedy, think, sampling::Phases{.output_sampling=out_opt, .think_end_id=kThinkEnd}, sampling::Phase::Thinking,
       /*next=*/10, /*logits=*/{}, kVocabMock,
       [&](int row) {
         assert(row >= 2 && "rows before </think> must not copy logits");
@@ -477,8 +475,23 @@ void TestDefaultUnsetZeroCopyOverhead() {
   assert(copies_spec7 == 0);
 }
 
+void TestToolSamplingInSpans() {
+  auto req = Request(11, 36);
+  req.think_end_id = 14;
+  req.in_thinking = true;
+  req.tool_start_id = 15;
+  req.tool_end_id = 3;
+  req.tool_sampling = sampling::Options{.temperature = 1, .top_k = 3, .presence_penalty = 1.5};
+  for (int seed = 1; seed <= 16; ++seed) {
+    req.tool_sampling->seed = seed;
+    const auto tokens = RunMode(req, 0, kMaxRows);
+    assert(tokens == RunMode(req, 7, kMaxRows));
+    assert(tokens == RunMode(req, 7, 16));
+  }
+}
+
 void TestReadyField() {
-  assert(BatchReadyOutputSamplingField() == ",\"output_sampling\":1");
+  assert(BatchReadyOutputSamplingField() == R"(,"output_sampling":1,"tool_sampling":1,"think_moe_top_k_max":32)");
 }
 
 }  // namespace
@@ -491,6 +504,7 @@ int main() {
   TestPenaltyContinuityExactness();
   TestConstrainedWithPhaseSampling();
   TestDefaultUnsetZeroCopyOverhead();
+  TestToolSamplingInSpans();
   TestReadyField();
   std::puts("PASS: phase_sampling_test");
   return 0;

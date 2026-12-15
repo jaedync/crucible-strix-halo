@@ -1,12 +1,26 @@
 //! Extra scratch for a Qwen4 MoE or Flash-Next routing override. The reserve covers native K.
+use super::moe_fit::MoePack;
+use crate::request::MAX_THINK_MOE_TOP_K;
 use std::env;
 
 const PACKED: u64 = 32;
 const JOB_ROWS: u64 = 8;
+const PHASE_ROWS: u64 = 512;
+// Additional expert plan descriptors for up to 49 layers, after shared tables and the native plan.
+const PHASE_PLAN_BYTES: u64 = 384 << 20;
+
+fn native_k(qwen4: bool) -> i64 {
+    if qwen4 {
+        8
+    } else {
+        10
+    }
+}
 
 #[derive(Default)]
 struct Stage<'a> {
     qwen4: bool,
+    batch: bool,
     launch: Option<&'a str>,
     unfused: bool,
     exact_split: bool,
@@ -15,18 +29,19 @@ struct Stage<'a> {
     mtp_fp8: bool,
 }
 
-pub(super) fn extra_bytes(qwen4: bool, prefill: Option<i64>, top_k: i64, native_fp8: bool, mtp_fp8: bool) -> u64 {
+pub(super) fn batch_extra_bytes(qwen4: bool, prefill: Option<i64>, stock_k: Option<i64>, pack: MoePack) -> u64 {
     Stage {
         qwen4,
+        batch: true,
         launch: env::var("CRUCIBLE_PF_LAUNCH_ROWS").ok().as_deref(),
         unfused: env::var_os("CRUCIBLE_PF_TILES").is_some(),
         exact_split: env::var("CRUCIBLE_EXACT").as_deref() != Ok("1")
             && env::var("CRUCIBLE_PF_EXACT_SPLIT").as_deref() == Ok("1"),
         legacy: matches!(env::var("CRUCIBLE_MOE_B128").as_deref(), Ok("0" | "1" | "2")),
-        native_fp8: qwen4 && native_fp8,
-        mtp_fp8: qwen4 && mtp_fp8,
+        native_fp8: qwen4 && pack.native_fp8,
+        mtp_fp8: qwen4 && pack.mtp_fp8,
     }
-    .extra(prefill, top_k)
+    .extra(prefill, stock_k.unwrap_or(native_k(qwen4)))
 }
 
 impl Stage<'_> {
@@ -57,8 +72,9 @@ impl Stage<'_> {
             return 0; // The serve parser rejects these values.
         }
         // geometry.h: GDN has the widest layer. PLE adds five hidden vectors per row.
-        let (native, hidden, experts, layer, tile_rows) =
-            if self.qwen4 { (8, 2048, 256, 12_288, 3072) } else { (10, 2560, 512, 16_384, 1536) };
+        let native = native_k(self.qwen4) as u64;
+        let (hidden, experts, layer, tile_rows) =
+            if self.qwen4 { (2048, 256, 12_288, 3072) } else { (2560, 512, 16_384, 1536) };
         let inter = hidden / 4;
         let room = self.room_rows(grid as u64);
         let capacity = room.max(PACKED);
@@ -72,16 +88,20 @@ impl Stage<'_> {
             0
         };
         let sg_words = if self.native_fp8 || self.legacy { 0 } else { 8 };
-        let bytes = |k: u64| {
+        let view = |k: u64| {
+            let slots = room * (k + 1);
+            let tiled = k == native && !self.native_fp8 && !self.exact_split && !self.unfused;
+            let plain = if tiled { room.min(tile_rows - 1) * (k + 1) } else { slots };
+            (slots, plain)
+        };
+        let bytes = |k: u64, (whole, plain): (u64, u64)| {
             let jobs = PACKED * k + PACKED / JOB_ROWS;
             let routes = room * k;
             let slots = room * (k + 1);
             // AllocateStageArena and runtime/stage_plan.h. All widths already align to 256 bytes.
             let partial = (jobs * JOB_ROWS * (2 * inter + hidden)).max(16 << 20).max(partial_rows * 16_384);
             let attention = 4 * (capacity * (layer + 5 * hidden) + partial) + wcopy;
-            let tiled = k == native && !self.native_fp8 && !self.exact_split && !self.unfused;
-            let plain = if tiled { room.min(tile_rows - 1) * (k + 1) } else { slots };
-            let moe = slots * 2 * (inter + hidden) + (slots * 2 * hidden).max(plain * (2 * hidden + 8 * inter));
+            let moe = whole * 2 * (inter + hidden) + (whole * 2 * hidden).max(plain * (2 * hidden + 8 * inter));
             // engine.hip: xh, weights, selected experts, maps, job rows, done and stream-grid counters.
             let xh_halves = (jobs * JOB_ROWS * (2 * hidden + inter)).max(4 << 20).max(capacity * 4 * hidden);
             let decode_words = capacity * (2 * k + 1) + 2 * PACKED * k + jobs * (JOB_ROWS + 1 + sg_words);
@@ -92,7 +112,21 @@ impl Stage<'_> {
             let tiles = if self.native_fp8 { routes.div_ceil(16) * ((inter + hidden) / 64) * 16 } else { 0 };
             attention.max(moe) + 2 * xh_halves + 4 * (decode_words + dispatch_words) + items + fp8 + tiles
         };
-        bytes(top_k as u64).saturating_sub(bytes(native))
+        let baseline = bytes(native, view(native));
+        let stock = top_k as u64;
+        if !self.batch {
+            return bytes(stock, view(stock)).saturating_sub(baseline);
+        }
+        // Only the phase MoE view splits at 512 rows. A launch override and the native output path
+        // must still fit the original grid. Decode and dispatch tables use the full route width.
+        let cap = MAX_THINK_MOE_TOP_K as u64;
+        let phase = room.min(PHASE_ROWS) * (cap + 1);
+        let (stock_all, stock_plain) = view(stock);
+        let (native_all, native_plain) = view(native);
+        let whole = phase.max(stock_all).max(native_all);
+        let plain = phase.max(stock_plain).max(native_plain);
+        let plans = if self.native_fp8 { 0 } else { PHASE_PLAN_BYTES };
+        bytes(cap, (whole, plain)).saturating_sub(baseline) + plans
     }
 }
 
@@ -105,14 +139,43 @@ mod tests {
     fn default_launch_includes_the_join_and_only_charges_growth() {
         let flash = Stage::default();
         let qwen = Stage { qwen4: true, ..Stage::default() };
-        assert_eq!(extra_bytes(true, None, 8, false, false), 0);
-        assert_eq!(extra_bytes(false, None, 10, false, false), 0);
+        assert_eq!(qwen.extra(None, 8), 0);
+        assert_eq!(flash.extra(None, 10), 0);
         assert_eq!(qwen.extra(None, 7), 0);
         assert_eq!(qwen.extra(None, 9), 392_453_088);
         assert_eq!(qwen.extra(Some(4096), 32), 5_472_677_120);
         // A smaller K can cost more. A non-native K disables the tile path.
         assert_eq!(flash.extra(None, 9), 637_993_984);
         assert_eq!(flash.extra(None, 32), 8_311_777_280);
+    }
+
+    // PlanAttention, PlanMoe and the job geometry for the launch, native and 512-row phase views.
+    #[test]
+    fn only_the_phase_moe_view_uses_the_512_row_cap() {
+        let flash = Stage { batch: true, ..Stage::default() };
+        let qwen = Stage { qwen4: true, ..flash };
+        for (prefill, stock, q_bytes, f_bytes) in [
+            (Some(0), 1, 493_288_448, 526_804_736),
+            (Some(512), 1, 571_803_648, 622_633_472),
+            (Some(513), 1, 571_715_320, 622_518_480),
+            (Some(513), 32, 572_154_616, 623_067_600),
+            (Some(2048), 16, 542_503_936, 580_760_832),
+            (None, 1, 428_371_200, 432_908_288),
+            (None, 16, 2_358_406_400, 3_398_150_144),
+            (None, 32, 5_875_330_304, 8_714_430_464),
+        ] {
+            assert_eq!(qwen.extra(prefill, stock), q_bytes);
+            assert_eq!(flash.extra(prefill, stock), f_bytes);
+        }
+        // Even a smaller launch K can force the plain view. The native total must still fit.
+        assert_eq!(qwen.extra(None, 7), 464_678_144);
+        assert_eq!(flash.extra(None, 9), 1_200_072_704);
+        assert_eq!(Stage { native_fp8: true, ..qwen }.extra(None, 8), 49_415_424);
+        assert_eq!(Stage { mtp_fp8: true, ..qwen }.extra(None, 8), 430_338_816);
+        assert_eq!(Stage { exact_split: true, ..qwen }.extra(None, 16), 2_186_833_152);
+        assert_eq!(Stage { unfused: true, ..qwen }.extra(None, 16), 1_544_711_424);
+        assert_eq!(Stage { legacy: true, ..qwen }.extra(None, 16), 2_358_381_824);
+        assert_eq!(Stage { launch: Some("8192+33"), ..qwen }.extra(None, 16), 1_216_905_528);
     }
 
     #[test]

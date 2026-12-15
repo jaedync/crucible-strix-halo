@@ -3,7 +3,7 @@ pub(crate) mod sampling;
 use crate::ablation;
 use crate::error::ApiError;
 use crate::looped;
-use crate::request::{OutputSampling, Request, MTP_WINDOW};
+use crate::request::{OutputSampling, Request, MAX_THINK_MOE_TOP_K, MTP_WINDOW};
 use crucible_chat::pyjson::{self, Duplicates, LoadOptions};
 use crucible_chat::{Dict, Value};
 
@@ -31,7 +31,7 @@ pub const PENALTY_FIELDS: [(&str, f64); 3] =
 pub const EFFORT_WORDS: [&str; 8] = ["off", "none", "minimal", "low", "medium", "high", "xhigh", "max"];
 
 /// REQUEST_FIELDS: the top-level fields of a chat or completion body.
-pub const REQUEST_FIELDS: [&str; 47] = [
+pub const REQUEST_FIELDS: [&str; 50] = [
     "model",
     "messages",
     "prompt",
@@ -68,6 +68,9 @@ pub const REQUEST_FIELDS: [&str; 47] = [
     "crucible_metrics",
     "response_format",
     "output_sampling",
+    "tool_sampling",
+    "think_moe_top_k",
+    "think_moe_alpha_norm",
     "presence_penalty",
     "frequency_penalty",
     "repetition_penalty",
@@ -376,41 +379,38 @@ fn penalty(body: &Dict, field: &str, param: &str, neutral: f64) -> Result<f64, A
     }
 }
 
-/// Validate an output_sampling object and inherit any omitted fields from `base`.
-fn validate_output_sampling(
-    raw: Option<&Value>,
+/// A missing or null field inherits the preceding phase's value.
+fn validate_phase_sampling(
+    controls: &Dict,
+    phase: &str,
     base: &OutputSampling,
     vocab: i64,
 ) -> Result<Option<OutputSampling>, ApiError> {
-    let Some(raw) = raw else { return Ok(None) };
-    if raw.is_null() {
-        return Ok(None);
-    }
+    let Some(raw) = controls.get(phase) else { return Ok(None) };
     let Value::Dict(raw) = raw else {
-        return Err(ApiError::param("output_sampling must be a JSON object.", "output_sampling"));
+        return Err(ApiError::param(format!("{phase} must be a JSON object."), phase));
     };
     let mut unknown: Vec<&String> = raw.keys().filter(|k| !OUTPUT_SAMPLING_FIELDS.contains(&k.as_str())).collect();
     if !unknown.is_empty() {
         unknown.sort_by(|a, b| crucible_chat::surrogates::py_cmp(a, b));
         let name = unknown[0];
-        return Err(ApiError::param(format!("output_sampling.{name} is not supported."), "output_sampling"));
+        return Err(ApiError::param(format!("{phase}.{name} is not supported."), phase));
     }
     let optional = |key: &str, default: f64, high| match raw.get(key).filter(|v| !v.is_null()) {
-        Some(v) => number(Some(v), &format!("output_sampling.{key}"), "0", high),
+        Some(v) => number(Some(v), &format!("{phase}.{key}"), "0", high),
         None => Ok(default),
     };
     let temperature = optional("temperature", base.temperature, "2")?;
     let top_k = match raw.get("top_k").filter(|v| !v.is_null()) {
-        Some(v) => integer(Some(v), "output_sampling.top_k", 0, vocab)?,
+        Some(v) => integer(Some(v), &format!("{phase}.top_k"), 0, vocab)?,
         None => base.top_k,
     };
     let top_p = optional("top_p", base.top_p, "1")?;
     let min_p = optional("min_p", base.min_p, "1")?;
-    let presence_penalty = penalty(raw, "presence_penalty", "output_sampling.presence_penalty", base.presence_penalty)?;
-    let frequency_penalty =
-        penalty(raw, "frequency_penalty", "output_sampling.frequency_penalty", base.frequency_penalty)?;
-    let repetition_penalty =
-        penalty(raw, "repetition_penalty", "output_sampling.repetition_penalty", base.repetition_penalty)?;
+    let phase_penalty = |key: &str, default| penalty(raw, key, &format!("{phase}.{key}"), default);
+    let presence_penalty = phase_penalty("presence_penalty", base.presence_penalty)?;
+    let frequency_penalty = phase_penalty("frequency_penalty", base.frequency_penalty)?;
+    let repetition_penalty = phase_penalty("repetition_penalty", base.repetition_penalty)?;
     Ok(Some(OutputSampling {
         temperature,
         top_k,
@@ -420,6 +420,39 @@ fn validate_output_sampling(
         frequency_penalty,
         repetition_penalty,
     }))
+}
+
+fn resolve_phase_sampling(r: &mut Request, controls: &Dict, vocab: i64, preset: &str) -> Result<(), ApiError> {
+    let base = r.base_sampling();
+    r.output_sampling = validate_phase_sampling(controls, "output_sampling", &base, vocab)?;
+    r.supplied_output_sampling = r.output_sampling.is_some();
+    let client_set_sampling = OUTPUT_SAMPLING_FIELDS.iter().any(|name| controls.contains_key(*name));
+    if !r.supplied_output_sampling
+        && !client_set_sampling
+        && r.temperature > 0.0
+        && r.is_chat()
+        && r.enable_thinking
+        && preset == "vendor-non-thinking"
+    {
+        r.output_sampling = Some(OutputSampling {
+            temperature: 0.7,
+            top_k: 20_i64.min(vocab),
+            top_p: 0.8,
+            min_p: 0.0,
+            presence_penalty: 1.5,
+            frequency_penalty: 0.0,
+            repetition_penalty: 1.0,
+        });
+    }
+    let output = r.output_sampling.as_ref().unwrap_or(&base);
+    r.tool_sampling = validate_phase_sampling(controls, "tool_sampling", output, vocab)?;
+    for phase in ["output_sampling", "tool_sampling"] {
+        if let Some(Value::Dict(patch)) = controls.get(phase) {
+            r.supplied_sampling
+                .extend(patch.iter().filter(|(_, v)| !v.is_null()).map(|(key, _)| format!("{phase}.{key}")));
+        }
+    }
+    Ok(())
 }
 
 /// EFFORTS: the client word -> the template level (None: thinking off).
@@ -980,38 +1013,24 @@ pub fn validate_request(body: &Value, kind: &str, o: &ValidateOptions) -> Result
         }
         constraint = None;
     }
-    if kind != "chat" && body.get("output_sampling").is_some_and(|v| !v.is_null()) {
-        return Err(ApiError::param("output_sampling is supported by chat completions only.", "output_sampling"));
+    if kind != "chat" {
+        for name in ["output_sampling", "tool_sampling", "think_moe_top_k", "think_moe_alpha_norm"] {
+            if controls.contains_key(name) {
+                return Err(ApiError::param(format!("{name} is supported by chat completions only."), name));
+            }
+        }
     }
-    let base_sampling = OutputSampling {
-        temperature,
-        top_k,
-        top_p,
-        min_p,
-        presence_penalty: penalties[0],
-        frequency_penalty: penalties[1],
-        repetition_penalty: penalties[2],
+    let think_moe_top_k = controls
+        .get("think_moe_top_k")
+        .map(|v| integer(Some(v), "think_moe_top_k", 1, MAX_THINK_MOE_TOP_K))
+        .transpose()?;
+    let think_moe_alpha_norm = match controls.get("think_moe_alpha_norm") {
+        None => false,
+        Some(_) if think_moe_top_k.is_none() => {
+            return Err(ApiError::param("think_moe_alpha_norm requires think_moe_top_k.", "think_moe_alpha_norm"));
+        }
+        Some(value) => boolean(Some(value), "think_moe_alpha_norm")?,
     };
-    let mut output_sampling = validate_output_sampling(body.get("output_sampling"), &base_sampling, o.vocab)?;
-    let supplied_output_sampling = output_sampling.is_some();
-    let client_set_sampling = OUTPUT_SAMPLING_FIELDS.iter().any(|name| controls.contains_key(*name));
-    if output_sampling.is_none()
-        && !client_set_sampling
-        && temperature > 0.0
-        && kind == "chat"
-        && thinking
-        && output_preset == "vendor-non-thinking"
-    {
-        output_sampling = Some(OutputSampling {
-            temperature: 0.7,
-            top_k: 20_i64.min(o.vocab),
-            top_p: 0.8,
-            min_p: 0.0,
-            presence_penalty: 1.5,
-            frequency_penalty: 0.0,
-            repetition_penalty: 1.0,
-        });
-    }
     if constraint.is_some() && top != 0 {
         return Err(ApiError::param("logprobs is not supported with structured output.", "logprobs"));
     }
@@ -1049,10 +1068,11 @@ pub fn validate_request(body: &Value, kind: &str, o: &ValidateOptions) -> Result
     r.loop_passes = loop_passes;
     r.constraint = constraint;
     r.supplied_sampling = supplied;
-    r.output_sampling = output_sampling;
-    r.supplied_output_sampling = supplied_output_sampling;
+    r.think_moe_top_k = think_moe_top_k;
+    r.think_moe_alpha_norm = think_moe_alpha_norm;
     r.presence_penalty = penalties[0];
     r.frequency_penalty = penalties[1];
     r.repetition_penalty = penalties[2];
+    resolve_phase_sampling(&mut r, &controls, o.vocab, output_preset)?;
     Ok(r)
 }

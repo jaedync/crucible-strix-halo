@@ -1441,6 +1441,29 @@ int main() {
         for (const int cap : caps) { assert(cap >= 0 && cap < crucible::kMaxRows); total += cap; }
         assert(total <= std::max(rows, n));
       }
+  // A short suffix match can ask for seven copy rows before MTP checks its first token.
+  // At 16 streams that must not displace six other streams' first proposals.
+  std::vector<int> copy_wants(16, 0);
+  copy_wants[0] = 7;
+  assert(crucible::DraftCapsFor(std::vector<bool>(16, true), copy_wants, 32, 0) == std::vector<int>(16, 1));
+  for (int n = crucible::kBatchedMtpDecoders; n <= crucible::kMaxStreams; ++n) {
+    for (int turn = 0; turn < 128; ++turn) {
+      std::vector<bool> spec(n);
+      std::vector<int> want(n);
+      for (int i = 0; i < n; ++i) {
+        spec[i] = (turn + i) % 5 != 0;
+        want[i] = (turn * 7 + i * 3) % 11;
+      }
+      const int rows = n + int(std::count(spec.begin(), spec.end(), true));
+      for (int budget = rows; budget <= crucible::kPackedRows; ++budget) {
+        const auto caps = crucible::DraftCapsFor(spec, want, budget, turn);
+        assert(n + std::accumulate(caps.begin(), caps.end(), 0) <= budget);
+        for (int i = 0; i < n; ++i) {
+          assert(spec[i] ? caps[i] >= 1 && caps[i] < crucible::kMaxRows : caps[i] == 0);
+        }
+      }
+    }
+  }
   // Pass rows (CRUCIBLE_PACKED_ROWS): unset or empty is automatic (16 rows from 4 decoders, else 8); a value
   // 8..32 is a fixed cap; 9..32 only when the engine can run such passes.
   using Setting = crucible::PackedRowsSetting;
@@ -2322,6 +2345,38 @@ int main() {
       const auto evs2 = s2.PrefillBatch({1, 2});
       assert(evs2.size() == 2);
       assert(e2.prefill_batch_calls == 0);
+    }
+
+    // A twin copy is only visible after admission. Exact resume splits a 65-row
+    // fallback at row 56, but the batch protocol still requires both first tokens.
+    {
+      MockEngine e; e.context = 8192; e.prefill_rows = 4096; e.launch_rows = 4096;
+      crucible::BatchSession<MockEngine> s(e, 16, 0, 2, 128);
+      int copies = 0;
+      crucible::BatchCacheHooks ch;
+      ch.restore = [](const crucible::ServeRequest&) { return crucible::BatchRestore{}; };
+      ch.checkpoint_save = [](int, int) {};
+      ch.checkpoint_load = [](int, int, const crucible::SlotCheckpoint&) {};
+      ch.point_copy = [&](const crucible::ServeRequest&, int, int, const crucible::SlotCheckpoint& point) {
+        ++copies;
+        e.histories[e.selected] = point.hist;
+        return point.hist.size();
+      };
+      s.SetCacheHooks(ch);
+      s.SetExactResume(true);
+      s.SetTwin(true);
+      auto donor = Request(1, 256); donor.ids.assign(32, 1);
+      s.Open(1, donor, true);
+      while (s.Prefill(1).empty()) {}
+      s.Close(1);
+      auto a = Request(1, 3); a.ids.assign(65, 1);
+      auto b = Request(3, 3); b.ids.assign(65, 3);
+      s.Open(2, a, true);
+      s.Open(3, b, true);
+      const auto events = s.PrefillBatch({2, 3});
+      assert(copies == 1 && e.prefill_batch_calls == 0);
+      assert(events.size() == 2 && events[0].request_id != events[1].request_id);
+      assert(e.histories[14].size() == 65 && e.histories[15].size() == 65);
     }
 
     // Regression (MEDIUM-4): Phase 1 ResumeEnd producing a done event in PrefillBatch must trigger SaveTails.

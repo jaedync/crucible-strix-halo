@@ -46,9 +46,8 @@ __global__ void __launch_bounds__(256) InklingGatherExpertInputsKernel(
   if (i < d) output[size_t(row) * d + i] = input[size_t(perm[row] / top_k) * d + i];
 }
 
-inline int GroupExpertInputs(Inkling2DeviceWorkspace& ws, int slots, bool wide, hipStream_t stream,
-                             bool single_read = false) {
-  const auto& g = ws.geom;
+inline int GroupExpertInputs(Inkling2DeviceWorkspace& ws, const Inkling2Geometry& g, int slots, bool wide,
+                             hipStream_t stream, bool single_read = false) {
   const int bound = ExpertGroupBound(slots, g.n_experts, wide);
   InklingMoeGroupKernel<<<1, 128, 0, stream>>>(
       ws.top_k_idx, slots, wide, bound, ws.groups, ws.sorted_slots, ws.packed_rows, single_read);

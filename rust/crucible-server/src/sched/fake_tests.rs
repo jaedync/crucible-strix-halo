@@ -132,16 +132,15 @@ fn test_speculative_steps_publish_windows() {
 
 #[test]
 fn test_speculative_requests_join_the_packed_pass_under_load() {
-    let b = start(fake_options(&[]));
+    let mut options = fake_options(&[]);
+    freeze_clock(&mut options);
+    let b = start(options);
     b.with_state(|s| {
         s.pack_enter = 2;
         s.packed_op = "step".into();
     });
     let spec = request_kind(r#"{"prompt": "x", "max_tokens": 8, "spec": 7}"#, "completion");
-    let jobs = [
-        b.submit_job(&[1], &spec, &none()).expect("submit"),
-        b.submit_job(&[9], &request(8), &none()).expect("submit"),
-    ];
+    let jobs = submit_pair(&b, (1, &spec), (9, &request(8)));
     assert_eq!(collect(&jobs[0]), range(2, 10));
     assert_eq!(collect(&jobs[1]), range(10, 18));
     let entries = trace_ops(&b, 0.0);
@@ -154,13 +153,12 @@ fn test_speculative_requests_join_the_packed_pass_under_load() {
 
 #[test]
 fn test_packed_verify_publishes_windows() {
-    let b = start(fake_options(&[]));
+    let mut options = fake_options(&[]);
+    freeze_clock(&mut options);
+    let b = start(options);
     assert_eq!(b.with_state(|s| (s.pack_enter, s.packed_op.clone())), (2, "verify_step".to_string()));
     let spec = request_kind(r#"{"prompt": "x", "max_tokens": 9, "spec": 7}"#, "completion");
-    let jobs = [
-        b.submit_job(&[1], &spec, &none()).expect("submit"),
-        b.submit_job(&[20], &request(8), &none()).expect("submit"),
-    ];
+    let jobs = submit_pair(&b, (1, &spec), (20, &request(8)));
     assert_eq!(collect(&jobs[0]), range(2, 11));
     assert_eq!(collect(&jobs[1]), range(21, 29));
     assert!(trace_ops(&b, 0.0).iter().any(|(op, ids)| op == "verify_step" && ids.len() == 2));

@@ -1,14 +1,14 @@
 //! server/engine_messages.py: the engine error texts that the server may log (RA-14), and the fixed client texts.
 //!
 //! A text outside KNOWN, BUILT and the PREFIXES rule could quote request content, so the server never logs it.
-//! KNOWN is generated from the Python set (sorted); test_known_matches_the_python_list checks the count.
+//! The serve-path regression test checks the sorted list against the engine sources.
 
 /// server/engine_messages.py: PREFIXES (serve messages that the engine completes with a protocol field or HIP error name)
 pub const PREFIXES: [&str; 3] =
     ["duplicate request field: ", "MTP cache allocation failed: ", "MTP cache initialization failed: "];
 
 /// server/engine_messages.py: KNOWN
-pub const KNOWN: [&str; 317] = [
+pub const KNOWN: [&str; 331] = [
     "--dflash is only supported on Qwen4 GPU builds",
     "BindSlotLoopBanks: bank ID out of range",
     "BindSlotLoopBanks: no such stream",
@@ -137,6 +137,7 @@ pub const KNOWN: [&str; 317] = [
     "duplicate constraint field",
     "duplicate output_sampling field",
     "duplicate serve option",
+    "duplicate tool_sampling field",
     "each batch prompt and output must fit --ctx",
     "empty logits or mismatched token mapping",
     "empty or mismatched distribution",
@@ -158,7 +159,8 @@ pub const KNOWN: [&str; 317] = [
     "image sides must be multiples of 32 within 4194304 pixels",
     "images must be ordered, disjoint, and inside the prompt",
     "in_thinking must be 0 or 1",
-    "in_thinking with output_sampling requires think_end_id",
+    "in_thinking with a phase override requires think_end_id",
+    "in_tool_call must be 0 or 1",
     "incorrect shortlist packet width",
     "interleaved prefill cannot decode its own request",
     "interleaved prefill needs a layer interval and a sink",
@@ -171,6 +173,7 @@ pub const KNOWN: [&str; 317] = [
     "invalid distribution IDs or weights",
     "invalid generation number",
     "invalid generation request; check prompt IDs, output length, chunk, spec, and context",
+    "invalid in_tool_call phase",
     "invalid sampled draft head",
     "invalid sampled generation request; check sampling, IDs, lengths, and context",
     "invalid sampling logit count",
@@ -286,6 +289,14 @@ pub const KNOWN: [&str; 317] = [
     "the request's RoPE mode does not match its state tenant",
     "the request's addons do not match its state tenant",
     "think_end_id must be in [0, vocabulary)",
+    "think_moe_alpha_norm must be 0 or 1",
+    "think_moe_alpha_norm requires think_moe_top_k",
+    "think_moe_end exceeds prompt",
+    "think_moe_end must be nonnegative",
+    "think_moe_end requires a routed continuation",
+    "think_moe_top_k exceeds the model routing limit",
+    "think_moe_top_k exceeds the scratch plan",
+    "think_moe_top_k must be positive",
     "this engine does not support the requested addons",
     "this engine runs packed verify passes of at most 8 rows",
     "this engine runs without the vision tower; start serve with --vision 1",
@@ -298,8 +309,10 @@ pub const KNOWN: [&str; 317] = [
     "this worker decodes a speculative request only with spec_step",
     "this worker has no packed verification",
     "token integer exceeds the supported range",
+    "tool token IDs must be in [0, vocabulary)",
+    "tool_sampling requires distinct tool_start_id and tool_end_id",
     "top_k must be in [0, vocabulary]",
-    "top_logprobs is not supported with output_sampling",
+    "top_logprobs is not supported with phase sampling",
     "top_logprobs must be 0 to 20 and needs max_tokens 1 and temperature 0",
     "top_p must be in [0, 1]",
     "unknown batch command field",
@@ -308,6 +321,7 @@ pub const KNOWN: [&str; 317] = [
     "unknown output_sampling field; check the serve protocol documentation",
     "unknown request field; check the serve protocol documentation",
     "unknown serve option",
+    "unknown tool_sampling field; check the serve protocol documentation",
     "unsupported batch option",
     "unsupported raw cache layout",
     "use one prompt source; --batch-list sets the stream count",
@@ -380,8 +394,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_known_matches_the_python_list() {
-        assert_eq!(KNOWN.len(), 317);
+    fn test_known_messages_are_sorted() {
+        assert_eq!(KNOWN.len(), 331);
         assert!(KNOWN.windows(2).all(|w| w[0] < w[1]), "sorted for the binary search");
     }
 

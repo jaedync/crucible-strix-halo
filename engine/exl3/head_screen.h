@@ -3,8 +3,12 @@
 // Off unconditionally under CRUCIBLE_EXACT=1, LoRA, grammar, logprobs, unrestricted top_k=0, or tight UMA.
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <stdexcept>
+#include <vector>
+
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 
@@ -66,7 +70,7 @@ __global__ void __launch_bounds__(256) HeadScreenLinInKernel(
 }
 
 // GPU load-time 2-bit quantizer directly from front-ordered EXL3 tiles into front-ordered tile-paired layout
-// [gp][tile][half*16 + r16]. Zero host RAM, 32 KiB LDS, ~62 ms on V=248,320 H=2048.
+// [gp][tile][half*16 + r16]. No host weight matrix, 32 KiB LDS, ~62 ms on V=248,320 H=2048.
 template <int K>
 __global__ void __launch_bounds__(256) BuildHeadScreenQ2Kernel(
     const uint32_t* __restrict__ tiles, const __half* __restrict__ svh,
@@ -814,6 +818,9 @@ class HeadScreenWeights {
         !(front_s_ == 0 && HeadScreenSupportsEngineOrder(I_, O_, K_))) {
       throw std::invalid_argument("unsupported lm_head geometry for 2-bit head screen");
     }
+    // Screening can hide nonfinite logits outside the shortlist. Check both FP16 arrays before quantization.
+    CheckScales(suh_, I_);
+    CheckScales(svh_, O_);
     const size_t groups = static_cast<size_t>(I_ / kHeadScreenGroupSize);
     const size_t words_bytes = static_cast<size_t>(O_) * groups * sizeof(uint4);
     const size_t scales_bytes = static_cast<size_t>(O_) * groups * sizeof(__half);
@@ -857,6 +864,14 @@ class HeadScreenWeights {
   size_t WeightBytes() const { return HeadScreenWeightBytes(I_, O_); }
 
  private:
+  static void CheckScales(const __half* values, size_t count) {
+    std::vector<uint16_t> bits(count);
+    HIP_OK(hipMemcpy(bits.data(), values, count * sizeof(uint16_t), hipMemcpyDeviceToHost));
+    if (std::any_of(bits.begin(), bits.end(), [](uint16_t v) { return (v & 0x7c00u) == 0x7c00u; })) {
+      throw std::domain_error("nonfinite EXL3 lm_head scale");
+    }
+  }
+
   void Release() noexcept {
     if (words_t_) HIP_OK_CLEANUP(hipFree(words_t_));
     if (scales_t_) HIP_OK_CLEANUP(hipFree(scales_t_));
