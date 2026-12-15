@@ -1,4 +1,5 @@
 #include "../engine/model/flashnext/geometry.h"
+#include "../engine/runtime/draft_policy.h"
 #include "../engine/model/flashnext/fixed_state.h"
 #include "../engine/runtime/retained_prefix.h"
 #include "../engine/runtime/bounds.h"
@@ -81,6 +82,9 @@ struct Engine {
   std::vector<std::unique_ptr<SequenceState>> sequences_;
   std::vector<float> logits = std::vector<float>(kVocab);
   float* logits_ = logits.data();
+  OverlapLogitsState overlap_logits_;
+  struct { bool active = false; } head_screen_ws_;
+  const void* head_screen_plan_ = nullptr;
   bool mtp_fail = false;
   void EnsureMtpCache(SequenceState& state, int position) {
     if (mtp_fail || position != 0) throw std::runtime_error("MTP allocation failed");
@@ -139,7 +143,12 @@ int main() {
   std::fill(a.k.begin(), a.k.end(), 99); std::fill(stk.begin(), stk.end(), 51);
   std::fill(a.trunk_k.begin(), a.trunk_k.end(), 98);
   std::fill(carry.begin(), carry.end(), 52);
+  // A restored prefix must not read overlap or screened logits from the previous pass.
+  e.overlap_logits_.Set(&a, a.hist.size());
+  e.head_screen_ws_.active = true;
+  e.head_screen_plan_ = &a;
   const auto restored = ConversationStateIO::Restore(e, a, *snapshot, stk.data(), carry.data());
+  assert(!e.overlap_logits_.sequence && !e.head_screen_ws_.active && !e.head_screen_plan_);
   assert(restored.mpos == 3 && restored.length == 2 && restored.pending_tokens == r.pending_tokens);
   assert(a.hist == std::vector<int>({1, 2}) && a.g[0] == 11 && a.h[0] == 12 && a.p[0] == 13 && a.ple[0] == 14);
   assert(a.k[3 * 512 - 1] == 19 && a.k[3 * 512] == 99);

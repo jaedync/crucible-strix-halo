@@ -1,5 +1,6 @@
 // The real cache and snapshot code must preserve pinned compact rings at every wrap boundary.
 #include "../engine/model/flashnext/geometry.h"
+#include "../engine/runtime/draft_policy.h"
 #include "../engine/model/flashnext/fixed_state.h"
 #include "../engine/runtime/retained_prefix.h"
 #include "../engine/runtime/bounds.h"
@@ -92,6 +93,9 @@ struct Engine {
   std::vector<std::unique_ptr<SequenceState>> sequences_;
   std::vector<float> logits = std::vector<float>(kVocab);
   float* logits_ = logits.data();
+  OverlapLogitsState overlap_logits_;
+  struct { bool active = false; } head_screen_ws_;
+  const void* head_screen_plan_ = nullptr;
   bool fail_mtp = false;
   void EnsureMtpCache(SequenceState& state, int position) {
     if (fail_mtp || position != 0) throw std::runtime_error("MTP allocation failed");

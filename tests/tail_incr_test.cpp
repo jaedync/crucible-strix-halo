@@ -1,6 +1,7 @@
 // an incremental save (ConversationStateIO::Save with a base) gives the same bytes as a full save, and a
 // restore of it writes the same device bytes. Fake device memory, as compact_snapshot_cache_test.
 #include "../engine/model/flashnext/geometry.h"
+#include "../engine/runtime/draft_policy.h"
 #include "../engine/model/flashnext/fixed_state.h"
 #include "../engine/runtime/retained_prefix.h"
 #include "../engine/runtime/bounds.h"
@@ -112,6 +113,9 @@ struct Engine {
   std::vector<std::unique_ptr<SequenceState>> sequences_;
   std::vector<float> logits = std::vector<float>(kVocab);
   float* logits_ = logits.data();
+  OverlapLogitsState overlap_logits_;
+  struct { bool active = false; } head_screen_ws_;
+  const void* head_screen_plan_ = nullptr;
   void EnsureMtpCache(SequenceState& state, int) { state.qc[kLayers] = state.layers[kLayers].Allocate(state.capacity, state.compact_state); }
 };
 #include "../engine/runtime/conversation_snapshot.h"

@@ -9,7 +9,7 @@
 #include <stdexcept>
 #include <vector>
 
-#include "exl3/head_screen_policy.h"
+#include "../engine/exl3/head_screen_policy.h"
 
 using namespace crucible;
 
