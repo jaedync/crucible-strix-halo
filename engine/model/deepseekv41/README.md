@@ -18,11 +18,26 @@ Geometry, configuration parser, 128 GiB UMA memory planner, NVMe Engram n-gram r
 - `gpu_model.h`: full 40-layer GPU forward, chunked prefill, overlapped NVMe Engram prefetch, DSpark proposal, and zero-replay rollback orchestrator.
 - `deepseekv41_kernels_tu.hip`: standalone `gfx1151` translation unit compiling all `deepseek_v41` kernels and GPU model entry points for `libcrucible_deepseekv41.so`.
 
+## KV storage for Flash
+
+The GPU stores one 288-byte row per compressed latent and one 68-byte row per index key.
+Both formats store two E2M1 values per byte, with the even dimension in the low nibble.
+The scales follow the values. Latents use E4M3 per 16 dimensions. Keys use UE8M0 per 32 dimensions.
+Each window row holds 512 E4M3 values and 16 UE8M0 scales.
+The target and DSpark use the same window format, including in exact mode.
+Each partial compressor group keeps its FP32 values and scores.
+
+The Engram reader shares one four-way cache across slots for the life of the open table.
+It stores raw 256-byte rows and eight scale bytes per row.
+The cache, tags, locks and counters use less than 256 MiB in total.
+
 ## Prefill for Flash
 
 For a prompt longer than 140 tokens, the default GPU session runs layers 0 through 19 on every row.
 Layer 20 also writes compressed KV and index keys for every row.
-The decoder computes attention and expert outputs only for the final 140 rows.
+The decoder computes attention for the final 140 rows.
+Layer 39 runs routed experts only for rows that produce logits.
+The layer keeps the original batch size for the router and shared projections to preserve the arithmetic.
 Those rows still use the full compressed history.
 The local decoder window starts empty and has 128 entries after the first 128 rows.
 DSpark uses the same absolute positions for its last 128 entries.
@@ -40,7 +55,7 @@ The GPU session resets each slot when a request opens.
 
 ## Invariants
 
-- Pure-host headers (`geometry.h`, `config.h`, `arena_plan.h`, `engram_reader.h`, `pack_reader.h`, `cpu_ref.h`, `dspark.h`, `stream_loader.h`) carry zero HIP dependency and compile on CPU-only hosts under ASan and UBSan.
+- Pure-host headers (`native_kv.h`, `geometry.h`, `config.h`, `arena_plan.h`, `engram_reader.h`, `pack_reader.h`, `cpu_ref.h`, `dspark.h`, `stream_loader.h`) carry zero HIP dependency and compile on CPU-only hosts under ASan and UBSan.
 - `geometry.h` is a leaf and includes only C++ standard library headers.
 - Includes stay within `model/deepseekv41/` and lower ranks (`gfx1151/`, `exl3/`, `layers/`).
 - No cross-family includes into `model/flashnext/`, `model/inkling2/`, or `model/glm5next/`, and zero edits to `engine/engine.hip`.

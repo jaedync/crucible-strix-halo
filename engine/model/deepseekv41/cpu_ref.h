@@ -325,8 +325,8 @@ struct DeepseekV41CpuState {
     std::vector<std::vector<std::vector<float>>> step_win_write;  // [n_layers][steps][HD]
     std::vector<std::vector<std::vector<float>>> step_comp_kv;    // [n_kv_src][steps][ratio * HD]
     std::vector<std::vector<std::vector<float>>> step_comp_sc;    // [n_kv_src][steps][ratio * HD]
-    std::vector<int64_t> saved_engram_cache;
-    std::vector<int64_t> post_engram_cache;
+    EngramHashState::History saved_engram_cache;
+    EngramHashState::History post_engram_cache;
   };
 
   void RestoreVerifyStep(const VerifyStepTrace& tr, int keep_steps, const DeepseekV41Config& cfg) {

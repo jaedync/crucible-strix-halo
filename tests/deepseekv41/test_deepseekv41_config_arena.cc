@@ -3,6 +3,8 @@
 #include "../../engine/model/deepseekv41/config.h"
 #include "../../engine/model/deepseekv41/geometry.h"
 
+#include "../../engine/model/deepseekv41/native_kv.h"
+#include "../../engine/model/deepseekv41/engram_reader.h"
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -136,6 +138,31 @@ static bool ParseThrows(const std::string& json) {
   }
 }
 
+static void CheckLastLayerRoutes() {
+  DeepseekV41Config cfg;
+  // A chunk can straddle the decoder boundary, or end before the last token.
+  for (int total : {1, 6, 9, 140, 141, 257, 320, 2048, 2049, 65536}) {
+    for (bool exact : {false, true}) {
+      for (bool all : {false, true}) {
+        for (int pos = 0; pos < total; pos += 256) {
+          const int n = std::min(total - pos, 256);
+          const bool emit = pos + n == total;
+          const auto plan = PlanDsv41Prefill(cfg, total, exact, all, emit);
+          const int rows = n - plan.Skip(pos, n);
+          CHECK(plan.RoutedRows(38, rows) == rows);
+          CHECK(plan.RoutedRows(39, rows) == ((exact || all) ? rows : int(emit)));
+        }
+      }
+    }
+  }
+  // Unbounded prefill can still omit routes. Only L39 of a 40-layer model qualifies.
+  CHECK(PlanDsv41Prefill(cfg, 0, false, false, true).RoutedRows(39, 32) == 1);
+  cfg.geom.num_hidden_layers = 41;
+  CHECK(PlanDsv41Prefill(cfg, 0, false, false, false).RoutedRows(39, 32) == 32);
+  cfg.geom = kDeepseekV41Tiny;
+  CHECK(PlanDsv41Prefill(cfg, 0, false, false, true).RoutedRows(5, 32) == 32);
+}
+
 static void CheckDecoderPrefill() {
   DeepseekV41Config cfg;
   for (int total : {1, 127, 128, 139, 140, 141, 256, 513, 2047, 2048, 2049, 2187, 2188, 8192, 65536}) {
@@ -210,7 +237,29 @@ static void CheckDecoderPrefill() {
   CHECK(PlanDsv41Prefill(cfg, 2048, false, false).begin == 0);
 }
 
+static void TestNativeKv() {
+  constexpr float mag[] = {0, 0.5f, 1, 1.5f, 2, 3, 4, 6};
+  for (int i = 0; i < 16; ++i) {
+    const float v = (i & 8) ? -mag[i & 7] : mag[i];
+    CHECK(Dsv41Fp4Code(v) == i);
+    CHECK(Dsv41Fp4Value(i) == v);
+    if (i < 7) CHECK(Dsv41Fp4Code((mag[i] + mag[i + 1]) / 2) == ((i + 1) & ~1));
+  }
+  CHECK(Dsv41Fp4Code(1e30f) == 7);
+  CHECK(Dsv41Fp4Code(-0x1p-126f) == 8);
+  for (int i = 0; i < 127; ++i) {
+    const float a = F8E4M3FnToF32(i);
+    CHECK(Dsv41KvScaleCode(a * 6) == std::max(i, 1));
+    CHECK(std::isfinite(Dsv41Fp4Value(7) * a));
+  }
+  CHECK(Dsv41KvScaleCode(1e30f) == 126);
+  CHECK(Dsv41KvScaleCode(0.0f) == 1);
+  CHECK(Dsv41KvScaleCode(6 * 0x1p-9f) == 1);
+}
+
 int main() {
+  TestNativeKv();
+  CheckLastLayerRoutes();
   CheckDecoderPrefill();
   // 1. Official 1.68bpw config parse matches kDeepseekV41Flash exactly.
   const DeepseekV41Config cfg = ParseDeepseekV41ConfigJson(MakeOfficialDeepseekV41Exl3ConfigJson());
@@ -312,6 +361,9 @@ int main() {
   const DeepseekV41SlotPlan s1m = PlanDeepseekV41SlotBytes(cfg, 1048576, true, KvPrecisionTier::kNativeFp4Fp8);
 
   // Native FP4-KV (288 B/slot * 2.5*ctx) + FP4-Idx (68 B/slot * 2.5*ctx) + FP8-Win (528 B * 128 * 43) + Engram hist.
+  CHECK(s1m.total_bytes == 940357632);
+  const auto tiny = PlanDeepseekV41SlotBytes(cfg, 1, true);
+  CHECK(tiny.compress_kv_bytes == 4 * 512 && tiny.indexer_k_bytes == 4 * 256);
   CHECK(s16k.compress_kv_bytes == 40960ULL * 288ULL);
   CHECK(s256k.compress_kv_bytes == 655360ULL * 288ULL);
   CHECK(s1m.compress_kv_bytes == 2621440ULL * 288ULL);  // 720 MiB exact
@@ -328,6 +380,15 @@ int main() {
   const DeepseekV41MemoryPlan plan_1x1m =
       PlanDeepseekV41MemoryBytes(cfg, kTextDsparkBytes, 1, 1048576, 1024, true, 6ULL * kGiB, kUma125GiB);
   CHECK(plan_1x1m.fits);
+  CHECK(plan_1x1m.total_bytes == 131692258208ULL);
+  CHECK(plan_4x256k.total_bytes == 131701965728ULL);
+  const auto large = PlanDeepseekV41MemoryBytes(cfg, kTextDsparkBytes, 1, 1048576, 4096, true, 6ULL * kGiB, kUma125GiB);
+  CHECK(large.total_bytes == 134881221536ULL && !large.fits);
+  CHECK(plan_1x1m.rollback_bytes == 305152);
+  CHECK(plan_4x256k.rollback_bytes == 4 * plan_1x1m.rollback_bytes);
+  CHECK(plan_4x256k.engram_cache_bytes == 256 * kMiB);
+  CHECK(plan_1x1m.engram_cache_bytes == plan_4x256k.engram_cache_bytes);
+  CHECK(s1m.total_bytes + plan_1x1m.rollback_bytes <= 900 * kMiB);
 
   // Regression M-R2-4: out-of-range dspark_target_layer_ids and dspark_num_experts_per_tok > dspark_n_routed_experts must fail closed.
   {

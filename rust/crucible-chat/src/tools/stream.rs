@@ -95,6 +95,14 @@ impl ToolCallStream {
 
     /// Deltas for the new part of text (everything from the first "<tool_call>").
     pub fn advance(&mut self, text: &str) -> ToolResult<Vec<Value>> {
+        self.advance_marked(text, crate::deepseekv41::dsml::Markers::default())
+    }
+
+    pub(crate) fn advance_marked(
+        &mut self,
+        text: &str,
+        markers: crate::deepseekv41::dsml::Markers<'_>,
+    ) -> ToolResult<Vec<Value>> {
         let mut deltas = Vec::new();
         if self.stopped {
             return Ok(deltas);
@@ -107,6 +115,7 @@ impl ToolCallStream {
                 _ if self.flavor == Flavor::Glm5Next => self.glm5next_step(text, &mut deltas),
                 _ if self.flavor == Flavor::DeepseekV41 => self.dsml.step(
                     text,
+                    markers,
                     &self.request,
                     &self.definitions,
                     &mut self.calls,

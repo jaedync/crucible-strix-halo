@@ -274,6 +274,7 @@ pub struct ToolOutput {
     pub whole: bool,
     pub definitions: Rc<Definitions>,
     pub pending: String,
+    dsml_prose: crate::deepseekv41::dsml::DsmlProse,
     pub content: String,
     pub calls_text: Option<String>,
     /// The output did not parse as valid calls and is returned as content.
@@ -310,6 +311,7 @@ impl ToolOutput {
             whole,
             definitions,
             pending: String::new(),
+            dsml_prose: crate::deepseekv41::dsml::DsmlProse::default(),
             content: String::new(),
             calls_text: None,
             fallback: false,
@@ -356,7 +358,10 @@ impl ToolOutput {
             return self.hy4_open_call();
         }
         if self.flavor == Flavor::DeepseekV41 {
-            return Ok(self.calls_text.as_deref().is_some_and(crate::deepseekv41::dsml::block_is_open));
+            return Ok(self
+                .calls_text
+                .as_deref()
+                .is_some_and(|text| crate::deepseekv41::dsml::block_is_open(text, self.dsml_prose.markers())));
         }
         let Some(text) = &self.calls_text else { return Ok(false) };
         let (mut pos, mut free) = (0, self.flavor == Flavor::Checkpoint);
@@ -413,7 +418,7 @@ impl ToolOutput {
             return Ok(());
         }
         if let Some(stream) = &mut self.stream {
-            let deltas = stream.advance(text)?;
+            let deltas = stream.advance_marked(text, self.dsml_prose.markers())?;
             self.deltas.extend(deltas);
         }
         Ok(())
@@ -514,38 +519,63 @@ impl ToolOutput {
         Ok(delta)
     }
 
+    /// Split a decoded V4.1 token before stop filtering. Feed only the returned answer to `feed`.
+    /// The filter can delay that answer, but it must not rewrite its bytes.
+    pub fn deepseek_token(
+        &mut self,
+        think: &mut crate::thinking::ThinkSplitter,
+        text: &str,
+        token: Option<u32>,
+        dsml_id: u32,
+        finished: bool,
+    ) -> (String, String) {
+        self.dsml_prose.record(text, token, dsml_id, think.end_id);
+        if !think.thinking {
+            think.answer.push_str(text);
+            return (String::new(), text.to_string());
+        }
+        self.pending.push_str(text);
+        let offered = self.request.tool_choice.as_str() != Some("none");
+        let (reasoning, answer) = self.dsml_prose.reasoning(&mut self.pending, offered, finished);
+        think.reasoning.push_str(&reasoning);
+        if let Some(answer) = answer {
+            think.thinking = false;
+            think.answer.push_str(&answer);
+            (reasoning, answer)
+        } else {
+            (reasoning, String::new())
+        }
+    }
+
     fn deepseekv41_feed(&mut self, text: &str) -> ToolResult<String> {
         if let Some(calls) = &mut self.calls_text {
             calls.push_str(text);
             self.advance()?;
             return Ok(String::new());
         }
-        let combined = format!("{}{}", self.pending, text);
-        let delta = match crate::deepseekv41::dsml::block_tag(&combined, 0, combined.len(), false) {
-            None => {
-                let keep = crate::deepseekv41::hold_block_open(&combined);
-                self.pending = combined[combined.len() - keep..].to_string();
-                combined[..combined.len() - keep].to_string()
-            }
-            Some(span) => {
-                let cut = if combined[..span.start].ends_with("\n\n") { span.start - 2 } else { span.start };
-                self.calls_text = Some(combined[cut..].to_string());
-                self.pending.clear();
-                self.advance()?;
-                combined[..cut].to_string()
-            }
-        };
+        self.pending.push_str(text);
+        let (delta, opened) = self.dsml_prose.answer(&mut self.pending, false);
+        if opened {
+            self.calls_text = Some(std::mem::take(&mut self.pending));
+            self.advance()?;
+        }
         self.content.push_str(&delta);
         Ok(delta)
     }
 
     fn deepseekv41_parse_calls(&mut self) -> ToolResult<Vec<Value>> {
-        let Some(text) = self.calls_text.clone() else {
-            let pending = std::mem::take(&mut self.pending);
-            self.content.push_str(&pending);
+        let Some(text) = self.calls_text.as_deref() else {
+            let (tail, _) = self.dsml_prose.answer(&mut self.pending, true);
+            self.content.push_str(&tail);
             return Ok(Vec::new());
         };
-        crate::deepseekv41::parse_dsml_block(&text, &self.definitions, &mut WorkBudget::new(), Some(&mut self.unchecked))
+        crate::deepseekv41::dsml::parse_marked_block(
+            text,
+            &self.definitions,
+            &mut WorkBudget::new(),
+            Some(&mut self.unchecked),
+            self.dsml_prose.markers(),
+        )
     }
 
     /// The message, its tool-call deltas and the finish reason. Output that does not parse as valid calls under the

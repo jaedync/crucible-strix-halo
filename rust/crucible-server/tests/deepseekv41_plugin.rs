@@ -251,12 +251,18 @@ fn deepseekv41_128g_uma_fit_and_engram_ssd_exclusion() {
     assert_eq!(memory_fit::deepseekv41_live_workspace_bytes(&cfg, 256, 16_896), 262_085_120);
 
     // From Dsv41DeviceState::DeviceBytes and Dsv41VerifyRollback::Init for Flash.
-    let state = 3_366_739_968;
-    let rollback = 11_149_312;
-    let history = 2 * 1_048_576 * 8;
+    let state = 936_163_328;
+    let rollback = 305_152;
+    let history = 1_048_576 * 4;
+    assert_eq!(memory_fit::deepseekv41_stream_bytes(&cfg, 1_048_576, true), state + history);
+    assert!(state + rollback + history < 900 * MIB);
+    let row_cache = 256 * MIB;
+    // Each source starts at a 256-byte boundary, even for a one-token context.
+    assert_eq!(memory_fit::deepseekv41_stream_bytes(&cfg, 1, true),
+               43 * 128 * 528 + 4 * (512 + 256) + 24 * 1024 + 256);
     let pins = 2 * 256 * 6144 * 4;
     let screen = 186_250_496;
-    let need = weights_text_dspark + reserve_6g + ws_256 + state + rollback + history + pins + screen;
+    let need = weights_text_dspark + reserve_6g + ws_256 + state + rollback + history + pins + screen + row_cache;
     assert_eq!(memory_fit::deepseekv41_layout_fits_uma(
         need, weights_text_dspark, reserve_6g, &cfg, 1, 1_048_576, 0, 0, 0, 256, true
     ), Ok(need));
@@ -264,10 +270,19 @@ fn deepseekv41_128g_uma_fit_and_engram_ssd_exclusion() {
         need - 1, weights_text_dspark, reserve_6g, &cfg, 1, 1_048_576, 0, 0, 0, 256, true
     ), Err(need));
 
+    // Flash device arenas and rollback buffers from the native C++ layout.
+    // Exercise both sides of an alignment boundary and count the shared cache only once.
+    for (streams, ctx, expected) in [(4, 262_144, 130_918_352_288), (1, 1_048_575, 130_908_643_744)] {
+        let fit = |budget| memory_fit::deepseekv41_layout_fits_uma(
+            budget, weights_text_dspark, reserve_6g, &cfg, streams, ctx, 0, 0, 0, 256, true,
+        );
+        assert_eq!(fit(expected), Ok(expected));
+        assert_eq!(fit(expected - 1), Err(expected));
+    }
     // Both 4 x 256K and 1 x 1M fit inside the budget at prefill=256.
     assert!(memory_fit::deepseekv41_fits_uma(budget_128, weights_text_dspark, reserve_6g, &cfg, 4, 262_144, 0, true).is_ok());
     assert!(memory_fit::deepseekv41_fits_uma(budget_128, weights_text_dspark, reserve_6g, &cfg, 1, 1_048_576, 0, true).is_ok());
-    // Larger chunks exceed the budget for one 1M slot with DSpark and a 6 GiB reserve.
+    // Native KV leaves room for 2048 prefill rows, but not 4096.
     assert!(memory_fit::deepseekv41_layout_fits_uma(
         budget_128, weights_text_dspark, reserve_6g, &cfg, 1, 1_048_576, 0, 0, 0, 256, true
     )
@@ -275,7 +290,7 @@ fn deepseekv41_128g_uma_fit_and_engram_ssd_exclusion() {
     assert!(memory_fit::deepseekv41_layout_fits_uma(
         budget_128, weights_text_dspark, reserve_6g, &cfg, 1, 1_048_576, 0, 0, 0, 2048, true
     )
-    .is_err());
+    .is_ok());
     assert!(memory_fit::deepseekv41_layout_fits_uma(
         budget_128, weights_text_dspark, reserve_6g, &cfg, 1, 1_048_576, 0, 0, 0, 4096, true
     )
@@ -301,7 +316,7 @@ fn deepseekv41_128g_uma_fit_and_engram_ssd_exclusion() {
             &DeepseekV41Config::flash_41(false),
             262_144,
             true,
-            DeepseekV41KvTier::Bf16,
+            DeepseekV41KvTier::NativeFp4Fp8,
         ),
         mtp_window: 0,
     };
@@ -309,7 +324,7 @@ fn deepseekv41_128g_uma_fit_and_engram_ssd_exclusion() {
     assert_eq!((rec.streams, rec.ctx, rec.conversation_cache_mib), (4, 262_144, 0));
 
     // Zero-config pre-flight injects 4 x 256K and accepts explicit 1 x 1M at default/256 prefill;
-    // refuses 1 x 1M at prefill 2048/4096 and 8 x 1M.
+    // accepts 2048 prefill rows and refuses 4096 rows and 8 x 1M.
     let ckpt = scratch("zcfg");
     write_flash_ckpt(&ckpt, weights_text_dspark);
     let ckpt_s = ckpt.to_string_lossy().into_owned();
@@ -321,6 +336,10 @@ fn deepseekv41_128g_uma_fit_and_engram_ssd_exclusion() {
     assert!(!prep.set_ple_host);
     assert!(prep.argv.windows(2).any(|p| p == ["--streams", "4"]));
     assert!(prep.argv.windows(2).any(|p| p == ["--ctx", "262144"]));
+    // A fresh GPU slot resets its prefix. Enabling replay would enqueue a
+    // second, useless full prefill after each tool call.
+    assert!(prep.argv.windows(2).any(|p| p == ["--conversation-cache-mib", "0"]));
+    assert!(!prep.argv.windows(2).any(|p| p == ["--session-replay", "1"] || p == ["--extend-tool-tails", "1"]));
 
     let argv_1m: Vec<String> =
         ["crucible-server", &ckpt_s, "--streams", "1", "--ctx", "1048576"].iter().map(|s| s.to_string()).collect();
@@ -331,7 +350,7 @@ fn deepseekv41_128g_uma_fit_and_engram_ssd_exclusion() {
             .iter()
             .map(|s| s.to_string())
             .collect();
-    assert!(zero_config::prepare_serve_with(&argv_1m_p2048, None, &host_128, &hf, &mtp).is_err());
+    assert!(zero_config::prepare_serve_with(&argv_1m_p2048, None, &host_128, &hf, &mtp).is_ok());
 
     let argv_1m_p4096: Vec<String> =
         ["crucible-server", &ckpt_s, "--streams", "1", "--ctx", "1048576", "--prefill", "4096"]
@@ -972,6 +991,240 @@ fn deepseekv41_service_fit_and_completion_response_streaming_and_json() {
     assert_eq!(s_content, "Looking it up.");
     assert_eq!(s_name, "lookup");
     assert_eq!(s_args, r#"{"query":"hello｜world","limit":5}"#);
+}
+
+// A true flag permits control IDs. A false flag uses plain ByteLevel tokens, even for identical text.
+fn dsml_http(tag: &str, parts: &[(&str, bool)], stream: bool, history: &str) -> (String, String) {
+    static TOKENIZER: std::sync::OnceLock<Arc<NativeTokenizer>> = std::sync::OnceLock::new();
+    let file = std::env::var_os("CRUCIBLE_TEST_V41_TOKENIZER");
+    let tok = TOKENIZER.get_or_init(|| {
+        let dir = scratch("dsml-http");
+        fs::write(dir.join("config.json"), deepseek_v41_flash_config_json()).unwrap();
+        if let Some(path) = &file {
+            fs::copy(path, dir.join("tokenizer.json")).unwrap();
+        } else {
+            fs::write(dir.join("tokenizer.json"), synthetic_deepseekv41_tokenizer_json()).unwrap();
+        }
+        let tok = Arc::new(NativeTokenizer::load(&dir, "text").unwrap());
+        fs::remove_dir_all(&dir).unwrap();
+        tok
+    });
+    let mut ids = Vec::new();
+    for &(part, controls) in parts {
+        if controls {
+            let mut req = Request::new("completion", "deepseek-v4.1-flash", 8, 0);
+            req.prompt = Value::str(part);
+            ids.extend(tok.encode(&req).unwrap());
+        } else if file.is_some() {
+            // Use one character per encode to prevent the Recipe tokenizer from merging a marker.
+            let mut req = Request::new("completion", "deepseek-v4.1-flash", 8, 0);
+            for ch in part.chars() {
+                req.prompt = Value::str(ch.to_string());
+                ids.extend(tok.encode(&req).unwrap());
+            }
+        } else {
+            ids.extend(part.bytes().map(|b| 10 + i64::from(b)));
+        }
+    }
+    ids.push(1);
+    let backend = Arc::new(ScriptedBackend::new(8192, ids));
+    let svc = Service::new(
+        backend.clone(),
+        tok.clone(),
+        ServiceOptions {
+            model: "deepseek-v4.1-flash".into(),
+            default_thinking: true,
+            stream_tool_calls: true,
+            ..Default::default()
+        },
+        None,
+        None,
+        Arc::new(StubLog),
+    );
+    let body = format!(
+        r#"{{
+        "model":"deepseek-v4.1-flash", "stream":{stream}, "max_tokens":2048,
+        "messages":[{{"role":"user","content":"Go."}}{history}],
+        "tools":[{{"type":"function","function":{{"name":"lookup","parameters":{{
+            "type":"object","properties":{{"query":{{"type":"string"}}}}
+        }}}}}}]
+    }}"#
+    )
+    .into_bytes();
+    let req = Incoming {
+        command: "POST".into(),
+        path: "/v1/chat/completions".into(),
+        headers: Some(Headers::new(vec![
+            ("Content-Type".into(), "application/json".into()),
+            ("Content-Length".into(), body.len().to_string()),
+        ])),
+    };
+    let status = Arc::new(Mutex::new(0u16));
+    let reply = Arc::new(Mutex::new(Vec::new()));
+    let wire = Wire {
+        conn: Box::new(BufConn { body, status: status.clone(), reply: reply.clone() }),
+        response_started: false,
+        close_connection: false,
+        last_write: 0.0,
+        jobs: vec![],
+        client_request_id: None,
+        log: Arc::new(StubLog),
+        canary: false,
+    };
+    Handler::new(&svc, wire, req).dispatch_raising().unwrap();
+    let text = String::from_utf8(reply.lock().unwrap().clone()).unwrap();
+    assert_eq!(*status.lock().unwrap(), 200, "{text}");
+    // Without replay, even a non-canonical tool reply must not enqueue a tool-tail extension.
+    let prompts = backend.captured_prompts.lock().unwrap();
+    assert_eq!(prompts.len(), 1, "unexpected tool-tail extension in {tag}");
+    (text, tok.decode(&prompts[0]).unwrap())
+}
+
+const PARALLEL_LOOKUP: &str = r#"<｜DSML｜ calls>
+<｜DSML｜ invoke name="lookup">
+<｜DSML｜ parameter name="query" string="true">東京🤭</｜DSML｜ parameter>
+</｜DSML｜ invoke>
+<｜DSML｜ invoke name="lookup">
+</｜DSML｜ invoke>
+</｜DSML｜ calls>"#;
+
+#[derive(Debug, Default, PartialEq)]
+struct DsmlOutput {
+    reasoning: String,
+    content: String,
+    calls: Vec<(String, String)>,
+    reason: String,
+}
+
+fn dsml_output(reply: &str, stream: bool) -> DsmlOutput {
+    let mut out = DsmlOutput::default();
+    let mut apply = |data: &str| {
+        let obj = pyjson::loads(data).unwrap();
+        let choice = &obj.get("choices").unwrap().as_list().unwrap()[0];
+        if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
+            out.reason = reason.into();
+        }
+        let item = choice.get(if stream { "delta" } else { "message" }).unwrap();
+        out.reasoning.push_str(item.get("reasoning_content").and_then(Value::as_str).unwrap_or(""));
+        out.content.push_str(item.get("content").and_then(Value::as_str).unwrap_or(""));
+        for call in item.get("tool_calls").and_then(Value::as_list).unwrap_or(&[]) {
+            let function = call.get("function").unwrap();
+            if let Some(name) = function.get("name").and_then(Value::as_str) {
+                out.calls.push((name.into(), String::new()));
+            }
+            if stream {
+                assert!(matches!(call.get("index"), Some(Value::Int(i)) if *i == out.calls.len() as i64 - 1));
+            }
+            out.calls.last_mut().unwrap().1.push_str(function.get("arguments").and_then(Value::as_str).unwrap());
+        }
+    };
+    if stream {
+        assert!(reply.contains("data: [DONE]"));
+        for data in reply.lines().filter_map(|s| s.strip_prefix("data: ")).filter(|d| *d != "[DONE]") {
+            apply(data);
+        }
+    } else {
+        apply(reply);
+    }
+    out
+}
+
+fn dsml_pair(tag: &str, parts: &[(&str, bool)], expected: DsmlOutput) {
+    for stream in [true, false] {
+        let (reply, _) = dsml_http(tag, parts, stream, "");
+        assert_eq!(dsml_output(&reply, stream), expected, "stream={stream}");
+    }
+}
+
+fn lookup_result(reasoning: &str, content: &str) -> DsmlOutput {
+    DsmlOutput {
+        reasoning: reasoning.into(),
+        content: content.into(),
+        calls: vec![("lookup".into(), r#"{"query":"東京🤭"}"#.into()), ("lookup".into(), "{}".into())],
+        reason: "tool_calls".into(),
+    }
+}
+
+#[test]
+fn dsml_http_fenced_plain_tokens_are_not_calls() {
+    let example = format!("```xml\n{PARALLEL_LOOKUP}\n```");
+    dsml_pair(
+        "plain-fence",
+        &[(THINK_END, true), (&example, false)],
+        DsmlOutput { content: example.clone(), reason: "stop".into(), ..Default::default() },
+    );
+    dsml_pair("real-fence", &[(THINK_END, true), (&example, true)], lookup_result("", "```xml"));
+}
+
+#[test]
+fn dsml_http_plain_reasoning_example_is_not_a_recovery_call() {
+    let example = format!("```xml\n{PARALLEL_LOOKUP}\n```");
+    dsml_pair(
+        "plain-reasoning",
+        &[(&example, false), (THINK_END, true)],
+        DsmlOutput { reasoning: example.clone(), reason: "stop".into(), ..Default::default() },
+    );
+}
+
+#[test]
+fn dsml_http_plain_example_before_real_calls_and_plain_think_end() {
+    let example = format!("```xml\n{PARALLEL_LOOKUP}\n``` {THINK_END}");
+    dsml_pair(
+        "plain-prefix",
+        &[(THINK_END, true), (&example, false), (PARALLEL_LOOKUP, true)],
+        lookup_result("", &example),
+    );
+}
+
+#[test]
+fn dsml_http_plain_inner_tags_do_not_invoke() {
+    let inner = PARALLEL_LOOKUP.strip_prefix(CALLS_OPEN).unwrap().strip_suffix(CALLS_CLOSE).unwrap();
+    dsml_pair(
+        "plain-inner",
+        &[(THINK_END, true), (CALLS_OPEN, true), (inner, false), (CALLS_CLOSE, true)],
+        DsmlOutput { content: PARALLEL_LOOKUP.into(), reason: "stop".into(), ..Default::default() },
+    );
+}
+
+#[test]
+fn dsml_http_plain_parameter_close_is_data() {
+    let (head, tail) = PARALLEL_LOOKUP.split_once("東京🤭").unwrap();
+    let literal = format!("</{DSML} parameter>{CALLS_CLOSE}{CALLS_OPEN}");
+    let mut want = lookup_result("", "");
+    want.calls[0].1 = format!(r#"{{"query":"{literal}"}}"#);
+    dsml_pair("plain-param", &[(THINK_END, true), (head, true), (&literal, false), (tail, true)], want);
+}
+
+#[test]
+fn dsml_http_sse_trims_newlines_before_think_end() {
+    dsml_pair(
+        "trim-end",
+        &[("思考\n</think>\n\nAnswer.\n", true), (PARALLEL_LOOKUP, true)],
+        lookup_result("思考", "Answer."),
+    );
+}
+
+#[test]
+fn dsml_http_sse_implicit_end_keeps_calls_out_of_reasoning() {
+    dsml_pair("implicit-end", &[("思考\n\n\n", true), (PARALLEL_LOOKUP, true)], lookup_result("思考", ""));
+}
+
+#[test]
+fn dsml_http_tool_history_preserves_empty_reasoning() {
+    for field in ["", r#""reasoning_content":"","#] {
+        let history = format!(
+            r#",
+            {{"role":"assistant","content":"",{field}"tool_calls":[
+                {{"id":"a","type":"function","function":{{"name":"lookup","arguments":"{{}}"}}}},
+                {{"id":"b","type":"function","function":{{"name":"lookup","arguments":"{{}}"}}}}
+            ]}},
+            {{"role":"tool","tool_call_id":"b","content":"B"}},
+            {{"role":"tool","tool_call_id":"a","content":"A"}}"#
+        );
+        let (_, prompt) = dsml_http("history", &[("ok</think>done", true)], false, &history);
+        assert!(prompt.contains(&format!("{ASSISTANT}{THINK_OPEN}{THINK_END}\n\n{CALLS_OPEN}")));
+        assert!(prompt.contains("<tool_result>A</tool_result>\n\n<tool_result>B</tool_result>"));
+    }
 }
 
 #[test]

@@ -135,10 +135,11 @@ class EngramPrefetchPool {
   void ReadLayer(int layer) noexcept {
     Slot& slot = slots_[layer];
     auto* out = reinterpret_cast<float*>(slot.buf.ptr);
-    // Keep a bounded queue of random reads ahead of the synchronous preads.
-    // An unsupported hint only disables read-ahead. Lookup still checks every row.
+    // Hint only known hashes in this prefill batch. AdviseRow skips cached
+    // rows. Decode and DSpark verify issue no hints or expert predictions.
     constexpr int kAhead = 32 * kWorkers;
-    bool ahead = count_ / cols_ >= 128;
+    constexpr int kMinHintRows = 128;
+    bool ahead = count_ / cols_ >= kMinHintRows;
     auto hash = [&](int item) {
       const size_t row = item / cols_;
       return hashes_[(row * layers_ + layer) * cols_ + item % cols_];

@@ -1375,7 +1375,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn glm_prefix_reuse_skips_tool_tail_jobs_by_default() {
+    fn replay_off_and_glm_prefix_reuse_skip_tool_tail_jobs_by_default() {
+        assert_eq!(extend_tool_tails(None, 0, false), Ok(false));
         assert_eq!(extend_tool_tails(None, 1, true), Ok(false));
         assert_eq!(extend_tool_tails(Some(1), 1, true), Ok(true));
         assert_eq!(extend_tool_tails(None, 1, false), Ok(true));

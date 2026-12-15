@@ -15,6 +15,9 @@ use crucible_chat::Error;
 use proptest::prelude::*;
 use std::collections::HashMap;
 
+#[path = "deepseekv41/recipe.rs"]
+mod recipe;
+
 fn json(s: &str) -> Value {
     pyjson::loads(s).expect("valid test json")
 }

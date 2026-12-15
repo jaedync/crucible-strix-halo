@@ -436,17 +436,10 @@ fn measure_storage(
     let slot_256k_bytes = if is_deepseekv41 {
         deepseekv41_config
             .as_ref()
-            .map(|cfg| {
-                memory_fit::deepseekv41_stream_bytes_with_tier(
-                    cfg,
-                    CTX_DEFAULT,
-                    cfg.num_nextn_predict_layers > 0,
-                    memory_fit::DeepseekV41KvTier::Bf16,
-                )
-            })
+            .map(|cfg| memory_fit::deepseekv41_stream_bytes(cfg, CTX_DEFAULT, cfg.num_nextn_predict_layers > 0))
             .unwrap_or_else(|| {
                 let d = formats::DeepseekV41Config::flash_41(false);
-                memory_fit::deepseekv41_stream_bytes_with_tier(&d, CTX_DEFAULT, true, memory_fit::DeepseekV41KvTier::Bf16)
+                memory_fit::deepseekv41_stream_bytes(&d, CTX_DEFAULT, true)
             })
     } else if is_glm5next {
         glm5next_config
@@ -713,26 +706,28 @@ fn recommend_deepseekv41_defaults(
     let reserve_bytes = (reserve_mib as u64).saturating_mul(BYTES_PER_MIB);
     let cap = |c: i64| c.min(cfg.max_position_embeddings);
     let include_mtp = cfg.num_nextn_predict_layers > 0;
-    let candidates: &[(i64, i64, i64)] = match host.class {
+    // The GPU session resets each slot. Automatic conversation caching
+    // would schedule a second full prefill for tool turns without reusing it.
+    let cache_mib = 0;
+    let candidates: &[(i64, i64)] = match host.class {
         MemoryClass::Full128G | MemoryClass::Unknown => &[
-            (4, cap(CTX_DEFAULT), CACHE_TIGHT_MIB),
-            (4, cap(CTX_DEFAULT), 0),
-            (2, cap(524_288), 0),
-            (1, cap(1_048_576), 0),
-            (2, cap(CTX_DEFAULT), 0),
-            (1, cap(CTX_DEFAULT), 0),
-            (1, cap(65_536), 0),
-            (1, cap(16_384), 0),
+            (4, cap(CTX_DEFAULT)),
+            (2, cap(524_288)),
+            (1, cap(1_048_576)),
+            (2, cap(CTX_DEFAULT)),
+            (1, cap(CTX_DEFAULT)),
+            (1, cap(65_536)),
+            (1, cap(16_384)),
         ],
         MemoryClass::Mid96G => &[
-            (2, cap(CTX_DEFAULT), 0),
-            (1, cap(CTX_DEFAULT), 0),
-            (1, cap(65_536), 0),
-            (1, cap(16_384), 0),
+            (2, cap(CTX_DEFAULT)),
+            (1, cap(CTX_DEFAULT)),
+            (1, cap(65_536)),
+            (1, cap(16_384)),
         ],
-        MemoryClass::Small => &[(1, cap(65_536), 0), (1, cap(16_384), 0)],
+        MemoryClass::Small => &[(1, cap(65_536)), (1, cap(16_384))],
     };
-    for &(streams, ctx, cache_mib) in candidates {
+    for &(streams, ctx) in candidates {
         if ckpt.weights_bytes == 0
             || memory_fit::deepseekv41_layout_fits_uma(
                 budget_bytes,

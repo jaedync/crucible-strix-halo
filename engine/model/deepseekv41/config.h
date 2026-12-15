@@ -108,7 +108,12 @@ struct Dsv41PrefillPlan {
   static constexpr int kWindow = kDeepseekV41Flash.sliding_window;
   static constexpr int kTail = kWindow + 12;
   int begin = 0;
+  int last_route_limit = std::numeric_limits<int>::max();
 
+  // Apply the limit to the decoder rows left after Skip(), not to the original chunk.
+  int RoutedRows(int layer, int rows) const noexcept {
+    return layer == kDeepseekV41Flash.num_hidden_layers - 1 ? std::min(rows, last_route_limit) : rows;
+  }
   int Skip(int pos, int rows) const noexcept { return std::clamp(begin - pos, 0, rows); }
   int History(int pos) const noexcept { return std::max(0, pos - begin); }
   bool HasWindow(int pos) const noexcept { return History(pos) >= std::min(pos, kWindow); }
@@ -126,16 +131,21 @@ struct Dsv41PrefillPlan {
   }
 };
 
-inline Dsv41PrefillPlan PlanDsv41Prefill(const DeepseekV41Config& cfg, int total, bool exact, bool full_logits) {
+inline Dsv41PrefillPlan PlanDsv41Prefill(const DeepseekV41Config& cfg, int total, bool exact, bool full_logits,
+                                         bool compute_logits = true) {
   using Plan = Dsv41PrefillPlan;
-  if (exact || full_logits || total <= Plan::kTail || cfg.geom.num_hidden_layers != 40 ||
-      cfg.geom.sliding_window != Plan::kWindow || cfg.geom.candidate_source_layer_id != Plan::kDecoder ||
-      cfg.kv_source_layer_ids.empty() || cfg.kv_source_layer_ids.back() != Plan::kDecoder ||
-      !cfg.IsIndexSource(Plan::kDecoder) || cfg.CompressRatio(Plan::kDecoder) != 1) return {};
+  if (exact || full_logits || cfg.geom.num_hidden_layers != kDeepseekV41Flash.num_hidden_layers) return {};
+  Plan plan;
+  plan.last_route_limit = compute_logits ? 1 : 0;
+  if (total <= Plan::kTail || cfg.geom.sliding_window != Plan::kWindow ||
+      cfg.geom.candidate_source_layer_id != Plan::kDecoder || cfg.kv_source_layer_ids.empty() ||
+      cfg.kv_source_layer_ids.back() != Plan::kDecoder || !cfg.IsIndexSource(Plan::kDecoder) ||
+      cfg.CompressRatio(Plan::kDecoder) != 1) return plan;
   // An injection or a tap outside the supported split needs the full stack.
-  for (int layer : cfg.engram_layer_ids) if (layer >= Plan::kDecoder) return {};
-  for (int layer : cfg.dspark_target_layer_ids) if (layer <= Plan::kDecoder) return {};
-  return {total - Plan::kTail};
+  for (int layer : cfg.engram_layer_ids) if (layer >= Plan::kDecoder) return plan;
+  for (int layer : cfg.dspark_target_layer_ids) if (layer <= Plan::kDecoder) return plan;
+  plan.begin = total - Plan::kTail;
+  return plan;
 }
 
 namespace detail {

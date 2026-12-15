@@ -245,8 +245,66 @@ static void TestPackedDense(hipStream_t stream) {
   }
 }
 
-// The indexer feeds a discontinuous top-k selection. A small numeric tolerance
-// can hide a changed cache selection, so compare every score bit instead.
+static void TestNativeBanks(hipStream_t stream) {
+  constexpr int width = 512, rows = 17, window = 8;
+  std::vector<float> values(width * rows), active(values.size());
+  std::mt19937 rng(991);
+  std::uniform_real_distribution<float> draw(-4, 4);
+  for (auto& x : values) x = draw(rng);
+  // Put all edge groups in the last window, including a strictly zero group.
+  const int base = (rows - 1) * width;
+  std::fill_n(values.begin() + base, 128, 0.0f);
+  values[base + 32] = -0x1p-20f;
+  values[base + 64] = 0x1p-9f;
+  values[base + 96] = 4096.0f;
+  Dsv41DeviceArena arena(2u << 20);
+  auto* src = arena.UploadVector(values);
+  auto* packed = arena.AllocBytes((rows + 1) * 528);
+  auto* dst = arena.UploadVector(active);
+  for (bool index : {false, true}) {
+    const int stride = index ? 272 : 288;
+    const auto* positions = arena.UploadVector(std::vector<int>{2});
+    hipLaunchKernelGGL(Dsv41StoreFp4Kernel, dim3(rows), dim3(256), 0, stream, src, packed, rows, width,
+                       index, 0, positions, 2);
+    std::vector<uint8_t> codes(stride * rows);
+    HIP_OK(hipMemcpyWithStream(codes.data(), packed + stride, codes.size(), hipMemcpyDeviceToHost, stream));
+    auto expected = values;
+    Fp4ActQuantInplace(expected.data(), expected.size(), index ? 32 : 16, !index);
+    for (int i = 0; i < int(values.size()); ++i) {
+      const auto* row = codes.data() + (i / width) * stride;
+      const int d = i % width;
+      const auto scale = row[width / 2 + d / (index ? 32 : 16)];
+      const float s = index ? F8E8M0ToF32(scale) : F8E4M3FnToF32(scale);
+      const float v = Dsv41Fp4Value((row[d / 2] >> ((d & 1) * 4)) & 15) * s;
+      CHECK(std::isfinite(v) && v == expected[i]);
+    }
+  }
+  hipLaunchKernelGGL(Dsv41WindowRingWriteKernel, dim3(rows), dim3(256), 0, stream, src, 5, rows, window, width,
+                     packed, true, nullptr, nullptr);
+  hipLaunchKernelGGL(Dsv41WindowRingCopyKernel, dim3(window), dim3(256), 0, stream, packed, 5 + rows, window,
+                     window, width, dst, true, nullptr);
+  HIP_OK(hipMemcpyWithStream(active.data(), dst, window * width * sizeof(float), hipMemcpyDeviceToHost, stream));
+  ActQuantFp8Ue8m0Inplace(values.data(), values.size());
+  CHECK(std::memcmp(active.data(), values.data() + (rows - window) * width, window * width * sizeof(float)) == 0);
+}
+
+// Compare packed strided reads with an independently quantized BF16 bank.
+static Dsv41KvBank NativeReference(Dsv41DeviceArena& arena, std::vector<uint16_t>& cache, int width,
+                                   bool index, hipStream_t stream) {
+  std::vector<float> input(cache.size());
+  for (size_t i = 0; i < input.size(); ++i) input[i] = crucible::exl3_host::Bf16BitsToF32(cache[i]);
+  const auto* src = arena.UploadVector(input);
+  const auto group = index ? 32 : 16;
+  const int rows = static_cast<int>(input.size()) / width;
+  auto* packed = arena.AllocBytes(rows * (width / 2 + width / group));
+  hipLaunchKernelGGL(Dsv41StoreFp4Kernel, dim3(rows), dim3(256), 0, stream, src, packed, rows, width,
+                     index, 0, nullptr, 1);
+  Fp4ActQuantInplace(input.data(), input.size(), group, !index);
+  for (size_t i = 0; i < input.size(); ++i) cache[i] = crucible::exl3_host::F32ToBf16Bits(input[i]);
+  return {packed, true};
+}
+
+// Compare score bits because a small difference can change top-k selection.
 static void TestTiledIndexer(hipStream_t stream) {
   constexpr int rows = 5, heads = 32, width = 128, keys = 1031;
   std::mt19937 rng(912);
@@ -261,6 +319,7 @@ static void TestTiledIndexer(hipStream_t stream) {
   Dsv41DeviceArena arena(2u << 20);
   auto* q = arena.UploadVector(query);
   auto* w = arena.UploadVector(weights);
+  const auto packed = NativeReference(arena, cache, width, true, stream);
   auto* k = arena.UploadVector(cache);
   auto* lengths = arena.UploadVector(std::vector<int>{0, 1, 17, 1024, keys});
   auto* candidate = arena.UploadVector(mask);
@@ -270,7 +329,7 @@ static void TestTiledIndexer(hipStream_t stream) {
     const uint8_t* m = masked ? candidate : nullptr;
     hipLaunchKernelGGL(Dsv41IndexerScoreKernel, dim3(keys, rows), dim3(256), 0, stream, q, w, k,
                        lengths, m, rows, keys, heads, width, 0.015625f, expected);
-    hipLaunchKernelGGL(Dsv41TiledIndexKernel, dim3((keys + 7) / 8, rows), dim3(256), 0, stream, q, w, k,
+    hipLaunchKernelGGL(Dsv41TiledIndexKernel, dim3((keys + 7) / 8, rows), dim3(256), 0, stream, q, w, packed,
                        lengths, m, keys, 0.015625f, actual);
     HIP_OK(hipMemcpyAsync(ref.data(), expected, ref.size() * sizeof(float), hipMemcpyDeviceToHost, stream));
     HIP_OK(hipMemcpyAsync(got.data(), actual, got.size() * sizeof(float), hipMemcpyDeviceToHost, stream));
@@ -293,15 +352,19 @@ static void TestByteIndexer(hipStream_t stream) {
   for (auto& x : cache) x = crucible::exl3_host::F32ToBf16Bits(float(value(rng)) * 0.03125f);
   for (auto& bit : mask) bit = (rng() % 4) != 0;
   query[3 * heads * width] = 0.001f;
-  cache[(keys - 1) * width] = crucible::exl3_host::F32ToBf16Bits(0x1p-24f);
+  std::fill_n(cache.end() - width, 32, crucible::exl3_host::F32ToBf16Bits(0x1p-24f));
   Dsv41DeviceArena arena(2u << 20);
   auto* q = arena.UploadVector(query);
   auto* w = arena.UploadVector(weights);
+  const auto packed = NativeReference(arena, cache, width, true, stream);
   auto* k = arena.UploadVector(cache);
   auto* lengths = arena.UploadVector(std::vector<int>{0, 1, 17, 1024, keys});
   auto* candidate = arena.UploadVector(mask);
   auto* expected = arena.UploadVector(ref);
   auto* actual = arena.UploadVector(got);
+  CHECK(gpu_detail::UseByteIndex(2048, 8, 524288, 2048u * 32768));
+  CHECK(!gpu_detail::UseByteIndex(8, 8, 524288, 2048u * 32768));
+  CHECK(!gpu_detail::UseByteIndex(2048, 8, 524288, 1024));
   const size_t words = gpu_detail::ByteIndexFloats(rows, keys);
   auto* scratch = reinterpret_cast<float*>(arena.AllocBytes(words * sizeof(float)));
   const float scale = 1.0f / std::sqrt(float(width)) / std::sqrt(float(heads));
@@ -309,7 +372,7 @@ static void TestByteIndexer(hipStream_t stream) {
     const uint8_t* m = masked ? candidate : nullptr;
     hipLaunchKernelGGL(Dsv41IndexerScoreKernel, dim3(keys, rows), dim3(256), 0, stream, q, w, k,
                        lengths, m, rows, keys, heads, width, scale, expected);
-    gpu_detail::RunByteIndex(q, w, k, lengths, m, rows, keys, scale, scratch, actual, stream);
+    gpu_detail::RunByteIndex(q, w, packed, lengths, m, rows, keys, scale, scratch, actual, stream);
     HIP_OK(hipMemcpyAsync(ref.data(), expected, ref.size() * sizeof(float), hipMemcpyDeviceToHost, stream));
     HIP_OK(hipMemcpyAsync(got.data(), actual, got.size() * sizeof(float), hipMemcpyDeviceToHost, stream));
     HIP_OK(hipStreamSynchronize(stream));
@@ -594,6 +657,7 @@ static void TestOperatorKernels(hipStream_t stream) {
   TestByteIndexer(stream);
   TestRouterPrefill(stream);
   TestHcPrefill(stream);
+  TestNativeBanks(stream);
   TestTiledIndexer(stream);
   TestGroupedRoutes(stream);
   TestPackedSum(stream);
@@ -958,7 +1022,18 @@ static void TestOperatorKernels(hipStream_t stream) {
       Dsv41DeviceArena sa(16u << 20);
       float* d_wq = sa.UploadVector(hq);
       float* d_wwin = sa.UploadVector(hwin);
-      uint16_t* d_wcomp = sa.UploadVector(hcomp);
+      const auto d_wcomp = NativeReference(sa, hcomp, Wd, false, stream);
+      auto* reference_bank = sa.UploadVector(hcomp);
+      // Pre-expansion must use the dead workspace only. One word short
+      // selects direct reads. Include a final, partial block of keys.
+      const auto words = hcomp.size() / 2;
+      auto* staging = reinterpret_cast<float*>(sa.AllocBytes(words * sizeof(float)));
+      CHECK(gpu_detail::StagePrefillKeys(d_wcomp, Wcomp, staging, words - 1, stream).native);
+      const auto staged = gpu_detail::StagePrefillKeys(d_wcomp, Wcomp, staging, words, stream);
+      CHECK(!staged.native);
+      std::vector<uint16_t> expanded(hcomp.size());
+      HIP_OK(hipMemcpyWithStream(expanded.data(), staged.data, words * sizeof(float), hipMemcpyDeviceToHost, stream));
+      CHECK(expanded == hcomp);
       float* d_wsink = sa.UploadVector(hsink);
       int* d_widx = sa.UploadVector(hidx);
       float* d_wo_ref = reinterpret_cast<float*>(sa.AllocBytes(hq.size() * 4u));
@@ -967,7 +1042,7 @@ static void TestOperatorKernels(hipStream_t stream) {
       hipLaunchKernelGGL(Dsv41SparseAttnSplitKernel, dim3(Wr * Wh), dim3(256), 0, stream, d_wq, d_wwin, Wwin, d_wcomp,
                          d_wsink, d_widx, Wr, Wh, Wd, Wtk, sc, 1, d_wo_ref);
       hipLaunchKernelGGL(Dsv41SparseAttnSplitWmmaKernel<16>, dim3(Wh / 16, Wr), dim3(256), 0, stream, d_wq, d_wwin, Wwin,
-                         d_wcomp, d_wsink, d_widx, Wr, Wh, Wd, Wtk, sc, 1, d_wo_wmma);
+                         reference_bank, d_wsink, d_widx, Wr, Wh, Wd, Wtk, sc, 1, d_wo_wmma);
       std::vector<float> o_ref(hq.size()), o_wmma(hq.size());
       HIP_OK(hipMemcpyAsync(o_ref.data(), d_wo_ref, o_ref.size() * 4u, hipMemcpyDeviceToHost, stream));
       HIP_OK(hipMemcpyAsync(o_wmma.data(), d_wo_wmma, o_wmma.size() * 4u, hipMemcpyDeviceToHost, stream));
@@ -992,6 +1067,11 @@ static void TestOperatorKernels(hipStream_t stream) {
       HIP_OK(hipMemcpyAsync(o_ref.data(), d_wo_ref, o_ref.size() * sizeof(float), hipMemcpyDeviceToHost, stream));
       HIP_OK(hipStreamSynchronize(stream));
       CHECK(std::memcmp(o_ref.data(), o_wmma.data(), o_ref.size() * 4u) == 0);
+
+      hipLaunchKernelGGL((Dsv41SparseAttnSplitWmmaKernel<32, true, true>), dim3(Wh / 32, Wr), dim3(512), 0, stream,
+                         d_wq, d_wwin, Wwin, staged, d_wsink, d_widx, Wr, Wh, Wd, Wtk, sc, 1, d_wo_ref);
+      HIP_OK(hipMemcpyWithStream(o_ref.data(), d_wo_ref, o_ref.size() * sizeof(float), hipMemcpyDeviceToHost, stream));
+      CHECK(std::memcmp(o_ref.data(), o_wmma.data(), o_ref.size() * sizeof(float)) == 0);
 
       // The first replay may have just one live window key and no compressed bank.
       auto* live_count = sa.UploadVector(std::vector<int>{1});
@@ -1559,15 +1639,16 @@ static void TestDecoderReplay(const fs::path& dir, hipStream_t stream) {
   auto state = model.CreateState(1024, true);
   std::vector<int> ids(513);
   for (int i = 0; i < 513; ++i) ids[i] = (i * 19 + 8) % 251;
-  auto prefill = [&](int total, int stop) {
+  const std::vector<uint8_t> text_mask(256, 0);
+  auto prefill = [&](int total, int stop, bool all_routes = false) {
     std::vector<float> result;
     const auto plan = PlanDsv41Prefill(cfg, total, false, false);
     while (state.pos < stop) {
       const int end = std::min(stop, state.pos + 256);
       const int rows = end - state.pos, skip = plan.Skip(state.pos, rows);
       const std::vector<int> chunk(ids.begin() + state.pos, ids.begin() + end);
-      result = model.Forward(chunk, state, false, false, stream, nullptr, end + 128 > total,
-                             nullptr, end == total, crucible::HeadScreenHint::kExact, total);
+      result = model.Forward(chunk, state, false, false, stream, all_routes ? &text_mask : nullptr,
+                             end + 128 > total, nullptr, end == total, crucible::HeadScreenHint::kExact, total);
       if (end + 128 > total) {
         state.mtp_pos += skip;
         model.UpdateDsparkKvFromTaps(state, rows - skip, false, stream);
@@ -1582,6 +1663,20 @@ static void TestDecoderReplay(const fs::path& dir, hipStream_t stream) {
     HIP_OK(hipMemcpyWithStream(bytes.data(), state.arena.base, bytes.size(), hipMemcpyDeviceToHost, stream));
     return bytes;
   };
+  // An all-text mask forces full routing without changing the LM head batch or decoder boundary.
+  // Exercise a no-logit chunk, the emitting chunk, the ring wrap and all three DSpark taps.
+  CHECK(prefill(140, 65, true).empty());
+  const auto reference = prefill(140, 140, true);
+  const auto expected = snapshot();
+  state.Reset(stream);
+  CHECK(prefill(140, 65).empty());
+  const auto final = prefill(140, 140);
+  CHECK(final.size() == static_cast<size_t>(cfg.geom.vocab_size));
+  for (float x : final) CHECK(std::isfinite(x));
+  CHECK(!final.empty() && final.size() == reference.size() &&
+        std::memcmp(final.data(), reference.data(), final.size() * sizeof(float)) == 0);
+  CHECK(snapshot() == expected);
+  state.Reset(stream);
   CHECK(prefill(513, 256).empty());
   bool rejected = false;
   try {
@@ -1627,6 +1722,40 @@ static void TestFullModelParity(const fs::path& ckpt_dir, const char* label, boo
   if (std::string(label) == "exl3-k15-6L-engram-dspark") TestGraphReplay(gpu_w, exact_mode, stream);
 
   DeepseekV41GpuModel gpu_model(&gpu_w, /*max_batch_rows=*/32, /*max_seq_len=*/256, /*simulate_act_quant=*/true);
+
+  // Compare the compact last route with its full-batch result, including the shared expert.
+  // Cover short GEMV, grouped WMMA, dense and mixed experts with the same synthetic weights.
+  if (!exact_mode) {
+    const auto& dl = gpu_w.layers.back();
+    const auto& g = cfg.geom;
+    auto& ws = gpu_model.Workspace();
+    std::vector<float> input(32 * g.hidden_size);
+    std::mt19937 rng(1017);
+    for (auto& v : input) v = std::uniform_real_distribution<float>(-0.5f, 0.5f)(rng);
+    HIP_OK(hipMemcpyWithStream(ws.sub_in, input.data(), input.size() * sizeof(float), hipMemcpyHostToDevice, stream));
+    for (int rows : {2, 3, 4, 5, 6, 7, 8, 9, 32}) {
+      auto run = [&](int skip) {
+        gpu_detail::RunDeviceMoeSublayer(dl.gate_proj, dl.gate_bias, dl.gate_bias_vl, dl.d_experts, dl.experts,
+            dl.all_experts_exl3, dl.all_experts_dense, dl.all_experts_k15, dl.all_experts_k2, dl.shared_expert,
+            g.n_routed_experts, g.num_experts_per_tok, g.n_shared_experts > 0, g, 0, ws.sub_in, nullptr, rows,
+            false, ws, ws.sub_out, stream, nullptr, skip);
+        std::vector<float> result(g.hidden_size);
+        HIP_OK(hipMemcpyWithStream(result.data(), ws.sub_out + (rows - skip - 1) * g.hidden_size,
+                                   result.size() * sizeof(float), hipMemcpyDeviceToHost, stream));
+        return result;
+      };
+      const auto full = run(0);
+      // The compact route must not write a second row of expert slots.
+      const size_t bytes = dl.all_experts_exl3 && rows > 8 ? sizeof(uint16_t) : sizeof(float);
+      auto* guard = reinterpret_cast<uint8_t*>(ws.moe_exp_out) + g.num_experts_per_tok * g.hidden_size * bytes;
+      HIP_OK(hipMemsetAsync(guard, 0xff, sizeof(uint32_t), stream));
+      const auto last = run(rows - 1);
+      CHECK(std::memcmp(last.data(), full.data(), full.size() * sizeof(float)) == 0);
+      uint32_t bits;
+      HIP_OK(hipMemcpyWithStream(&bits, guard, sizeof(bits), hipMemcpyDeviceToHost, stream));
+      CHECK(bits == 0xffffffffu);
+    }
+  }
 
   const std::vector<int> prompt = {5, 11, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61};  // 13 tokens (> W=8, odd!)
 
@@ -1763,6 +1892,8 @@ static void TestFullModelParity(const fs::path& ckpt_dir, const char* label, boo
   rb.Init(cfg, 6);
   for (int keep = 0; keep <= 6; ++keep) {
     Dsv41DeviceState sp_st = gpu_model.CreateState(256, true);
+    const auto layout = PlanDeepseekV41SlotBytes(cfg, 256, true);
+    CHECK(sp_st.arena.capacity == layout.total_bytes - layout.engram_history_bytes);
     (void)gpu_model.Forward(prompt, sp_st, false, exact_mode, stream, nullptr, true, nullptr);
     gpu_model.UpdateDsparkKvFromTaps(sp_st, static_cast<int>(prompt.size()), exact_mode, stream);
 
@@ -1807,6 +1938,35 @@ static void TestFullModelParity(const fs::path& ckpt_dir, const char* label, boo
       } else {
         CHECK(CosineSim(lg.data(), ref, static_cast<size_t>(V)) > 0.95f);
       }
+    }
+  }
+  // An odd prefix leaves a partial compressor group. Force more steps
+  // than fit in the ring and compare the entire restored arena with AR.
+  if (exact_mode && std::string(label) == "dense-6L-engram-pinned") {
+    const auto snapshot = [&](const Dsv41DeviceState& st) {
+      std::vector<uint8_t> bytes(st.arena.capacity);
+      HIP_OK(hipMemcpyWithStream(bytes.data(), st.arena.base, bytes.size(), hipMemcpyDeviceToHost, stream));
+      return bytes;
+    };
+    Dsv41VerifyRollback wide;
+    wide.Init(cfg, 13);
+    auto state = gpu_model.CreateState(255, false);
+    auto ar = gpu_model.CreateState(255, false);
+    gpu_model.Forward(prompt, state, false, true, stream);
+    gpu_model.Forward(prompt, ar, false, true, stream);
+    std::vector<std::vector<uint8_t>> expected{snapshot(ar)};
+    for (int id : prompt) {
+      gpu_model.Forward({id}, ar, false, true, stream);
+      expected.push_back(snapshot(ar));
+    }
+    // The same wide allocation must also handle short delta restores.
+    gpu_model.Forward({17, 21}, state, true, true, stream, nullptr, false, &wide);
+    gpu_model.RestoreVerifyStep(state, wide, 0, stream);
+    CHECK(snapshot(state) == expected[0]);
+    gpu_model.Forward(prompt, state, true, true, stream, nullptr, false, &wide);
+    for (int keep = 13; keep >= 0; --keep) {
+      gpu_model.RestoreVerifyStep(state, wide, keep, stream);
+      CHECK(snapshot(state) == expected[keep]);
     }
   }
   // Regression H1, H5, H6, M6 on dense-6L-engram-pinned:
@@ -1857,7 +2017,7 @@ static void TestFullModelParity(const fs::path& ckpt_dir, const char* label, boo
     std::vector<int> p20(20, 7);
     auto lg20 = gpu_model.Forward(p20, st_fl, /*full_logits=*/true, exact_mode, stream);
     CHECK(lg20.size() == static_cast<size_t>(20 * V));
-    // H6 + H-R2-4: Verify Flash 1M DeviceBytes (BF16 KV ~3.14 GiB) & phase-aliased workspace (< 600 MiB at T=256, < 2.6 GiB at T=2048).
+    // H6 + H-R2-4: Verify Flash 1M DeviceBytes (native KV) & phase-aliased workspace (< 600 MiB at T=256, < 2.6 GiB at T=2048).
     DeepseekV41Config flash_cfg;
     flash_cfg.geom = kDeepseekV41Flash;
     flash_cfg.kv_source_layer_ids = {2, 8, 14, 20};
@@ -1867,7 +2027,8 @@ static void TestFullModelParity(const fs::path& ckpt_dir, const char* label, boo
     for (int l = 2; l < 20; ++l) flash_cfg.compress_ratios[static_cast<size_t>(l)] = 2;
     for (int l = 20; l < 40; ++l) flash_cfg.compress_ratios[static_cast<size_t>(l)] = 1;
     const uint64_t flash_slot_1m = Dsv41DeviceState::DeviceBytes(flash_cfg, 1048576, true);
-    CHECK(flash_slot_1m > (uint64_t(3) << 30) && flash_slot_1m < (uint64_t(4) << 30));
+    CHECK(flash_slot_1m == 936163328);
+    CHECK(flash_slot_1m + 4 * 1048576 == PlanDeepseekV41SlotBytes(flash_cfg, 1048576, true).total_bytes);
     const uint64_t flash_ws_256 = Dsv41DeviceWorkspace::DeviceBytes(flash_cfg, 256, 1048576);
     const uint64_t flash_ws_2048 = Dsv41DeviceWorkspace::DeviceBytes(flash_cfg, 2048, 1048576);
     CHECK(flash_ws_256 < (uint64_t(600) << 20));

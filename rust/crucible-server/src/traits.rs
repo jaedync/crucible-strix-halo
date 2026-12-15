@@ -192,6 +192,10 @@ pub trait Tokenizer: Send + Sync {
     fn think_end_id(&self) -> Value {
         Value::Null
     }
+    /// The DSML control inside a multi-token tag. Text-only tokenizers have no ID.
+    fn deepseek_dsml_id(&self) -> Option<u32> {
+        None
+    }
     /// A missing single-token delimiter is an explicit null, not an inferred ID.
     fn tool_start_id(&self) -> Value {
         Value::Null

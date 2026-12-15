@@ -18,7 +18,7 @@ __device__ __forceinline__ Dsv41B16 Dsv41ReadBf16(const float* x) {
 // One workgroup computes a 16-head by 32-key block. As in the flash kernel,
 // four wave pairs reduce 128 dimensions each. The head blocks share the V transpose.
 __global__ void __launch_bounds__(256) Dsv41SplitScoreKernel(
-    const float* __restrict__ q, const float* __restrict__ win, int win_len, const uint16_t* __restrict__ comp,
+    const float* __restrict__ q, const float* __restrict__ win, int win_len, Dsv41KvBank comp,
     const int* __restrict__ indices, int heads, int count, float scale, float* __restrict__ scores,
     uint16_t* __restrict__ values, const int* live_count) {
   // Graph replay can shorten the packed index stride. Keep the launch stride for
@@ -38,7 +38,12 @@ __global__ void __launch_bounds__(256) Dsv41SplitScoreKernel(
     const int d = part * 128 + k;
     Dsv41B16 b = {};
     if (key >= 0 && key < win_len) b = Dsv41ReadBf16(win + key * 512 + d);
-    if (key >= win_len) b = *reinterpret_cast<const Dsv41B16*>(comp + (key - win_len) * 512 + d);
+    if (key >= win_len) {
+      const uint4 lo = comp.Load8(key - win_len, d);
+      const uint4 hi = comp.Load8(key - win_len, d + 8);
+      __builtin_memcpy(&b, &lo, sizeof(lo));
+      __builtin_memcpy(reinterpret_cast<char*>(&b) + sizeof(lo), &hi, sizeof(hi));
+    }
     acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, acc);
     // Every head group sees the same key. Assign disjoint columns to groups.
     const int v = ((row * gridDim.x + tile) * 2 + (warp & 1)) * 512 + d;
