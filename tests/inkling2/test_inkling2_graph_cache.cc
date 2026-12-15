@@ -79,6 +79,8 @@ int main() {
     assert(changed([](ForwardGraphKey& k) { k.logits_mode = int(ForwardLogitsMode::kScreenGreedy); }));
     assert(changed([](ForwardGraphKey& k) { k.logits_mode = int(ForwardLogitsMode::kScreenSampled); }));
     assert(changed([](ForwardGraphKey& k) { k.kv_splits = 64; }));
+    assert(changed([](ForwardGraphKey& k) { k.route.top_k = 16; }));
+    assert(changed([](ForwardGraphKey& k) { k.route.alpha_norm = true; }));
     assert(changed([](ForwardGraphKey& k) { k.screen = 0x3200; }));
     for (size_t i = 0; i < kMaxGraphForwardTokens; ++i) {
       assert(changed([i](ForwardGraphKey& k) { k.slot_ctx[i] = 128; }));

@@ -449,9 +449,8 @@ inline int ExpertGroupBound(int slots, int experts, bool wide = false) {
   return std::min(slots, wide ? (slots + 17 * experts) / 8 : (slots + 5 * experts) / 4);
 }
 
-inline size_t ExpertPlanBytes(size_t tokens, size_t top_k) {
-  const size_t slots = std::min(CheckedMulBytes(tokens, top_k), size_t(kMaxGroupedSlots));
-  return CheckedMulBytes(slots, sizeof(ExpertGroup) + 2 * sizeof(int));
+inline size_t ExpertPlanBytes(size_t slots) {
+  return CheckedMulBytes(std::min(slots, size_t(kMaxGroupedSlots)), sizeof(ExpertGroup) + 2 * sizeof(int));
 }
 
 struct Inkling2WorkspacePlan {
@@ -459,6 +458,7 @@ struct Inkling2WorkspacePlan {
   size_t max_io = 0;
   size_t exl3_r = 0;
   size_t max_logit_rows = 0;
+  size_t expert_slots = 0;
   size_t pool_bytes = 0;
 };
 
@@ -516,18 +516,22 @@ inline Inkling2WorkspacePlan PlanInkling2WorkspaceBytes(
   add(CheckedMul3(r, d, sizeof(float)));          // residual
 
   add(CheckedMul3(r, d, sizeof(float)));                                // mlp_in
-  add(CheckedMul3(r, size_t(g.top_k), sizeof(int)));                    // top_k_idx
-  add(CheckedMul3(r, size_t(g.top_k), sizeof(float)));                  // top_k_w
-  add(ExpertPlanBytes(r, g.top_k));
-  add(CheckedMul4(r, size_t(g.top_k), two_inter, sizeof(float)));       // expert_gu
-  add(CheckedMul4(r, size_t(g.top_k), size_t(g.moe_inter), sizeof(float)));  // expert_act
-  add(CheckedMul4(r, size_t(g.top_k), d, sizeof(float)));               // expert_out
+  // Keep the stock prefill grid, including its ungrouped fallback. Per-request overrides
+  // split the prompt at kMaxGroupedSlots / k. Match cli/moe_fit.rs::inkling_pool.
+  const size_t slots = std::max(CheckedMulBytes(r, g.top_k),
+                                std::min(CheckedMulBytes(r, g.MaxRouteK()), size_t(kMaxGroupedSlots)));
+  add(CheckedMulBytes(slots, sizeof(int)));                            // top_k_idx
+  add(CheckedMulBytes(slots, sizeof(float)));                          // top_k_w
+  add(ExpertPlanBytes(slots));
+  add(CheckedMul3(slots, two_inter, sizeof(float)));                   // expert_gu
+  add(CheckedMul3(slots, size_t(g.moe_inter), sizeof(float)));         // expert_act
+  add(CheckedMul3(slots, d, sizeof(float)));                           // expert_out
   add(CheckedMul3(logit_r, max_vocab_pad, sizeof(float)));              // logits
 
   add(CheckedMul3(exl3_r, max_io, sizeof(uint16_t)));  // exl3_xh
   add(CheckedMul3(exl3_r, max_io, sizeof(float)));     // exl3_partial
 
-  return {max_vocab_pad, max_io, exl3_r, logit_r, off};
+  return {max_vocab_pad, max_io, exl3_r, logit_r, slots, off};
 }
 
 }  // namespace crucible::inkling2

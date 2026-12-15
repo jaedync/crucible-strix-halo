@@ -106,6 +106,7 @@ inline int ValidateSlotBatch(const Inkling2DeviceWeights& dw, const std::vector<
       throw std::invalid_argument("inkling2: duplicate slot state in batch");
     }
     if (!(st->geom == g)) throw std::invalid_argument("inkling2: slot state geometry mismatch");
+    if (st->route != slots.front()->route) throw std::invalid_argument("inkling2: mixed routes in slot batch");
     if (st->pos < 0 || st->pos >= st->max_ctx) throw std::out_of_range("inkling2: slot state is full");
     if (st->kv.size() != size_t(g.LogicalApps()) || st->conv.size() != size_t(g.LogicalApps())) {
       throw std::invalid_argument("inkling2: slot state has wrong cache slot count");
@@ -114,6 +115,7 @@ inline int ValidateSlotBatch(const Inkling2DeviceWeights& dw, const std::vector<
       throw std::out_of_range("inkling2: token_id out of vocab");
     }
   }
+  ws.ValidateRoute(slots.front()->route, tokens.size());
   return b;
 }
 
@@ -121,13 +123,12 @@ inline void EnqueueSlotBatch(const Inkling2DeviceWeights& dw, const std::vector<
                              Inkling2DeviceWorkspace& ws, bool bf16_act_rounding, hipStream_t stream,
                              ForwardLogitsMode logits_mode, const int* positions, DFlashTapBuffer capture = {},
                              crucible::FamilyAblationPass abl = {}) {
-  const auto& g = dw.geom;
   ValidateSlotBatchWeights(dw, ws);
-
   const int n = int(slots.size());
   if (n < 1 || n > kMaxSlotBatch) {
     throw std::invalid_argument("inkling2: EnqueueSlotBatch expects 1..kMaxSlotBatch slots");
   }
+  const auto g = dw.geom.WithRoute(slots.front()->route);
   if (capture.geom && (!capture.rows || capture.capacity < n || !ValidateDFlashAgainstTarget(*capture.geom, g))) {
     throw std::invalid_argument("inkling2: invalid DFlashTapBuffer for EnqueueSlotBatch");
   }
@@ -371,7 +372,7 @@ inline void EnqueueSlotBatch(const Inkling2DeviceWeights& dw, const std::vector<
     const bool k4_grouped = !crucible::NumericsExact() && grouped && exl3_wide && lw.exl3_experts &&
                             lw.exl3_moe_min_k == 4 && lw.exl3_moe_max_k == 4 &&
                             d >= 1152 && g.moe_inter >= 1152 && (d % 1152) == 0 && (g.moe_inter % 1152) == 0;
-    const int bound = grouped ? GroupExpertInputs(ws, rows, wide_groups, stream, exl3_wide) : 0;
+    const int bound = grouped ? GroupExpertInputs(ws, g, rows, wide_groups, stream, exl3_wide) : 0;
     auto project = [&](bool down) {
       const float* x = down ? (k4_grouped ? ws.expert_gu : ws.expert_act) : (grouped ? ws.expert_out : ws.mlp_in);
       float* y = down ? ws.expert_out : ws.expert_gu;
@@ -597,6 +598,7 @@ inline void ValidateVerifySlotBatch(
       throw std::invalid_argument("inkling2: duplicate verify staging in verify batch");
     }
     if (!(st->geom == g) || !(stg->geom == g)) throw std::invalid_argument("inkling2: verify slot geometry mismatch");
+    if (st->route != slots.front()->route) throw std::invalid_argument("inkling2: mixed routes in verify batch");
     if (st->pos < 0 || kv_rows > st->max_ctx - st->pos) {
       throw std::out_of_range("inkling2: verify slot batch exceeds slot max_ctx");
     }
@@ -607,6 +609,7 @@ inline void ValidateVerifySlotBatch(
       throw std::invalid_argument("inkling2: verify slot cache count mismatch");
     }
   }
+  ws.ValidateRoute(slots.front()->route, tokens.size());
   for (int tok : tokens) {
     if (tok < 0 || tok >= g.vocab) throw std::out_of_range("inkling2: verify token_id out of vocab");
   }
@@ -619,7 +622,7 @@ inline void ForwardVerifySlotBatchOnDevice(
     Inkling2DeviceWorkspace& ws, bool bf16_act_rounding, hipStream_t stream,
     DFlashTapBuffer capture = {}, crucible::FamilyAblationPass abl = {}) {
   ValidateVerifySlotBatch(dw, tokens, slots, stagings, kv_rows, ws, capture);
-  const auto& g = dw.geom;
+  const auto g = dw.geom.WithRoute(slots.front()->route);
   const int n_slots = int(slots.size());
   const int n = n_slots * kv_rows;
   const int d = g.hidden;
@@ -630,7 +633,7 @@ inline void ForwardVerifySlotBatchOnDevice(
   const bool exact = crucible::NumericsExact();
   const size_t tok_vec_bytes = CheckedMul3(size_t(n), size_t(d), sizeof(float));
   const size_t final_smem = CheckedMulBytes(size_t(d), sizeof(float));
-  const size_t gu_bytes = CheckedMul4(size_t(ws.max_tokens), size_t(g.top_k),
+  const size_t gu_bytes = CheckedMul4(size_t(ws.max_tokens), size_t(ws.geom.top_k),
                                       size_t(2 * g.moe_inter), sizeof(float));
 
   HIP_OK(hipMemcpyAsync(ws.tokens, tokens.data(), size_t(n) * sizeof(int), hipMemcpyHostToDevice, stream));
@@ -862,8 +865,8 @@ inline void ForwardVerifySlotBatchOnDevice(
                              (d % 128) == 0 && (g.moe_inter % 128) == 0;
     const bool grouped = exl3_wmma32 || (rows <= kMaxGroupedSlots && (packed_tiles || exl3_tiles));
     const bool wide_groups = !lw.exl3_experts || exl3_wide;
-    const int bound = exl3_wmma32 ? GroupExpertInputsWmma(ws, rows, 32, stream)
-                                  : (grouped ? GroupExpertInputs(ws, rows, wide_groups, stream, exl3_wide) : 0);
+    const int bound = exl3_wmma32 ? GroupExpertInputsWmma(ws, g, rows, 32, stream)
+                                  : (grouped ? GroupExpertInputs(ws, g, rows, wide_groups, stream, exl3_wide) : 0);
     auto project = [&](bool down) {
       const float* x = down ? ws.expert_act : (grouped ? ws.expert_out : ws.mlp_in);
       float* y = down ? ws.expert_out : ws.expert_gu;

@@ -445,11 +445,11 @@ inline void RunMoeStep(const Inkling2Geometry& g, const LayerWeights& lw, int sl
   StaticShortConvStep(accum.data(), lw.post_mlp_conv.data(), g.hidden, g.sconv_kernel, st.conv_mlp[size_t(slot)], out);
 }
 
-inline std::vector<float> RunLayerApplication(const Inkling2Weights& w, const AppStep& step, int pos,
+inline std::vector<float> RunLayerApplication(const Inkling2Weights& w, const Inkling2Geometry& g,
+                                              const AppStep& step, int pos,
                                               const std::vector<float>& h_in,
                                               std::vector<std::vector<float>>& blocks,
                                               const std::vector<float>* msgs, Inkling2State& st, bool bf16_act) {
-  const auto& g = w.geom;
   const auto& lw = w.layers[size_t(step.phys)];
   const int D = g.hidden;
   const std::vector<float> block_residual = h_in;
@@ -545,9 +545,9 @@ inline std::vector<float> ForwardTokens(
     const Inkling2Weights& w, const std::vector<int>& tokens, Inkling2State* state = nullptr,
     bool bf16_act_rounding = false,
     const std::function<void(int, const std::vector<float>&)>& on_app = nullptr) {
-  const auto& g = w.geom;
-  if (!g.IsValid()) throw std::invalid_argument("inkling2: invalid weights geometry");
-  if (state && !(state->geom == g)) throw std::invalid_argument("inkling2: state geometry mismatch");
+  if (!w.geom.IsValid()) throw std::invalid_argument("inkling2: invalid weights geometry");
+  if (state && !(state->geom == w.geom)) throw std::invalid_argument("inkling2: state geometry mismatch");
+  const auto g = state ? w.geom.WithRoute(state->route) : w.geom;
   const int T = int(tokens.size());
   for (int tok : tokens) {
     if (tok < 0 || tok >= g.vocab) throw std::out_of_range("inkling2: token_id out of vocab");
@@ -604,7 +604,7 @@ inline std::vector<float> ForwardTokens(
         msg_ptr = &msg_buf;
       }
 
-      h = ops::RunLayerApplication(w, step, pos, h, blocks, msg_ptr, st, bf16_act_rounding);
+      h = ops::RunLayerApplication(w, g, step, pos, h, blocks, msg_ptr, st, bf16_act_rounding);
       if (on_app) std::copy_n(h.data(), du, app_bufs[size_t(step.app)].data() + size_t(t) * du);
     }
 

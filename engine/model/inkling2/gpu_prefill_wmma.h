@@ -841,8 +841,8 @@ __global__ void __launch_bounds__(256) InklingExl3Wmma128RoutedKernel(
                       in, out, rows, int(blockIdx.x), smem);
 }
 
-inline int GroupExpertInputsWmma(Inkling2DeviceWorkspace& ws, int slots, int max_group_rows, hipStream_t stream) {
-  const auto& g = ws.geom;
+inline int GroupExpertInputsWmma(Inkling2DeviceWorkspace& ws, const Inkling2Geometry& g, int slots,
+                                 int max_group_rows, hipStream_t stream) {
   const int bound = std::min(slots, (slots + (max_group_rows - 1) * g.n_experts) / max_group_rows + 1);
   InklingMoeGroupWmmaKernel<<<1, 128, 0, stream>>>(
       ws.top_k_idx, slots, bound, max_group_rows, ws.groups, ws.sorted_slots, ws.packed_rows);

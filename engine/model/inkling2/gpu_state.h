@@ -49,6 +49,7 @@ struct DeviceConvSlot {
 
 struct Inkling2DeviceState {
   Inkling2Geometry geom;
+  Inkling2Route route;
   int max_ctx = 0;
   int pos = 0;
 
@@ -192,6 +193,7 @@ struct Inkling2DeviceWorkspace {
   Inkling2Geometry geom;
   int max_tokens = 0;
   int max_logit_rows = 0;
+  size_t expert_slots = 0;
   size_t max_vocab_pad = 0;
   size_t max_io = 0;
   int exl3_r = 0;
@@ -306,15 +308,16 @@ struct Inkling2DeviceWorkspace {
     residual = reinterpret_cast<float*>(alloc(CheckedMul3(r, d, sizeof(float))));
 
     mlp_in = reinterpret_cast<float*>(alloc(CheckedMul3(r, d, sizeof(float))));
-    top_k_idx = reinterpret_cast<int*>(alloc(CheckedMul3(r, size_t(g.top_k), sizeof(int))));
-    top_k_w = reinterpret_cast<float*>(alloc(CheckedMul3(r, size_t(g.top_k), sizeof(float))));
-    const size_t capacity = std::min(CheckedMulBytes(r, g.top_k), size_t(kMaxGroupedSlots));
-    groups = reinterpret_cast<ExpertGroup*>(alloc(ExpertPlanBytes(r, g.top_k)));
+    expert_slots = plan.expert_slots;
+    top_k_idx = reinterpret_cast<int*>(alloc(CheckedMulBytes(expert_slots, sizeof(int))));
+    top_k_w = reinterpret_cast<float*>(alloc(CheckedMulBytes(expert_slots, sizeof(float))));
+    const size_t capacity = std::min(expert_slots, size_t(kMaxGroupedSlots));
+    groups = reinterpret_cast<ExpertGroup*>(alloc(ExpertPlanBytes(expert_slots)));
     sorted_slots = reinterpret_cast<int*>(groups + capacity);
     packed_rows = sorted_slots + capacity;
-    expert_gu = reinterpret_cast<float*>(alloc(CheckedMul4(r, size_t(g.top_k), two_inter, sizeof(float))));
-    expert_act = reinterpret_cast<float*>(alloc(CheckedMul4(r, size_t(g.top_k), size_t(g.moe_inter), sizeof(float))));
-    expert_out = reinterpret_cast<float*>(alloc(CheckedMul4(r, size_t(g.top_k), d, sizeof(float))));
+    expert_gu = reinterpret_cast<float*>(alloc(CheckedMul3(expert_slots, two_inter, sizeof(float))));
+    expert_act = reinterpret_cast<float*>(alloc(CheckedMul3(expert_slots, size_t(g.moe_inter), sizeof(float))));
+    expert_out = reinterpret_cast<float*>(alloc(CheckedMul3(expert_slots, d, sizeof(float))));
     logits = reinterpret_cast<float*>(alloc(CheckedMul3(size_t(max_logit_rows), max_vocab_pad, sizeof(float))));
 
     exl3_xh = reinterpret_cast<__half*>(alloc(CheckedMul3(size_t(exl3_r), max_io, sizeof(__half))));
@@ -338,6 +341,12 @@ struct Inkling2DeviceWorkspace {
     sample_seeds = reinterpret_cast<uint64_t*>(aux_alloc(size_t(kSampleMaxRows) * sizeof(uint64_t)));
     sample_positions = reinterpret_cast<uint64_t*>(aux_alloc(size_t(kSampleMaxRows) * sizeof(uint64_t)));
     sample_temps = reinterpret_cast<float*>(aux_alloc(size_t(kSampleMaxRows) * sizeof(float)));
+  }
+
+  void ValidateRoute(Inkling2Route route, size_t tokens) const {
+    if (CheckedMulBytes(tokens, geom.WithRoute(route).top_k) > expert_slots) {
+      throw std::out_of_range("inkling2: routed batch exceeds expert workspace");
+    }
   }
 
   Inkling2DeviceWorkspace(const Inkling2DeviceWorkspace&) = delete;
