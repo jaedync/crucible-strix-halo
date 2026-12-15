@@ -516,8 +516,14 @@ inline std::vector<int> DraftCapsFor(const std::vector<bool>& speculative, const
   std::vector<size_t> order;
   for (size_t i = 0; i < speculative.size(); ++i) if (speculative[i] && want[i] > 0) order.push_back(i);
   std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) { return want[a] > want[b]; });
+  // A suffix match can fail its first MTP check. In a wide batch, protect one
+  // first draft per speculative stream before assigning extra rows to copies.
+  int reserved = speculative.size() >= kBatchedMtpDecoders
+                     ? int(std::count(speculative.begin(), speculative.end(), true)) : 0;
+  if (reserved > spare) reserved = 0;
   for (const size_t i : order) {
-    caps[i] = std::max(0, std::min({want[i], spare, kMaxRows - 1}));
+    if (reserved > 0) --reserved;
+    caps[i] = std::max(0, std::min({want[i], spare - reserved, kMaxRows - 1}));
     spare -= caps[i];
   }
   std::vector<bool> rest(speculative.size(), false);
@@ -892,7 +898,7 @@ class BatchSession {
       if (!request.images.empty()) opened.vision_slices = active_.at(id)->vision_slices;
       return {opened};
     }
-    return PrefillUntilEvent(id);
+    return PrefillToFirstEvent(id);
   }
 
   // every Frontier point as (slot, buffer index, point), the longest of each slot first. A stopping engine
@@ -1243,6 +1249,7 @@ class BatchSession {
     std::vector<BatchEvent> all_events;
     std::vector<uint64_t> batchable;
     std::vector<uint64_t> fallback;
+    constexpr size_t kShortPromptRows = 1024;
     const int prefill_budget = EngineLaunchRows(engine_);
     int total_rows = 0;
     const bool engine_can_batch = [&]() -> bool {
@@ -1281,7 +1288,7 @@ class BatchSession {
             state.options.loop_passes == 0 && state.options.ablate == 0 && state.options.addons.IsStock();
         const bool eligible = engine_can_batch && prefill_budget > 0 && stock_addons && !state.from_tail &&
             !state.options.think_moe_top_k &&
-            !state.replay && !state.core_point && !has_vision && rem > size_t(kMaxRows) && rem <= 1024 &&
+            !state.replay && !state.core_point && !has_vision && rem > size_t(kMaxRows) && rem <= kShortPromptRows &&
             (!state.spec || bool(spec_.chunk_stacks)) && total_rows + int(rem) <= prefill_budget &&
             (!cache_.capture || !cache_.next_capture || cache_.next_capture(state.options, state.cursor) >= state.options.ids.size());
         if (eligible) {
@@ -1377,7 +1384,7 @@ class BatchSession {
     }
     for (uint64_t id : fallback) {
       if (!active_.contains(id)) continue;
-      auto ev = PrefillUntilEvent(id);
+      auto ev = PrefillToFirstEvent(id);
       all_events.insert(all_events.end(), std::make_move_iterator(ev.begin()), std::make_move_iterator(ev.end()));
     }
     return all_events;
@@ -1538,14 +1545,15 @@ class BatchSession {
   }
 
  private:
-  // Both synchronous open and prefill_batch owe each request a token or a terminal event.
-  // A route boundary or the expert scratch limit can split even a short prompt.
-  std::vector<BatchEvent> PrefillUntilEvent(uint64_t id) {
+  // Synchronous open and prefill_batch require a token or a terminal event for each slot.
+  // Twin copies, replay boundaries and the 512-row expert limit can split short prompts.
+  std::vector<BatchEvent> PrefillToFirstEvent(uint64_t id) {
     for (;;) {
       auto events = Prefill(id);
       if (!events.empty()) return events;
     }
   }
+
   std::vector<bool> CheckVerify(const std::vector<uint64_t>& ids) const {
     RequireHealthy();
     if (ids.empty() || ids.size() > size_t(slots_))

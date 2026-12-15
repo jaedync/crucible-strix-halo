@@ -284,6 +284,14 @@ void TestGdnHistRingNonAliasingBound() {
   // The limit applies to each span, not the packed total or the sum of replay and forward rows.
   for (int rows = 1; rows <= kSpecSpanMax; ++rows) assert(GdnVerifySplitBoundsValid(1, rows, rows, false));
   assert(GdnVerifySplitBoundsValid(1, kSpecSpanMax, kSpecSpanMax + 8, false));
+  // Wide batches supply enough independent heads without the four-way column split.
+  for (unsigned spans = 1; spans <= kMaxStreams; ++spans) {
+    assert(PreferSplitGdnVerify(spans, 2, 3) == (spans <= 8));
+    assert(!PreferSplitGdnVerify(spans, 1, 1));
+    assert(!PreferSplitGdnVerify(spans, 2, 32));
+  }
+  assert(PreferSplitGdnVerify(1, kSpecSpanMax, 31));
+  assert(!PreferSplitGdnVerify(2, kSpecSpanMax + 1, 16));
   assert(GdnVerifySplitBoundsValid(2, 8, 16, true));
   assert(GdnVerifySplitBoundsValid(kMaxStreams, 1, 1, true));
   for (int rows = kSpecSpanMax + 1; rows <= 16; ++rows) {
