@@ -511,18 +511,21 @@ class EngramSsdTable {
       throw std::runtime_error("deepseek_v41 engram: invalid safetensors file " + path);
     }
     // Disable kernel 128 KiB readahead amplification on 264-byte random row fetches.
-    ::posix_fadvise(guard.fd, 0, 0, POSIX_FADV_RANDOM);
+    const int advice = ::posix_fadvise(guard.fd, 0, 0, POSIX_FADV_RANDOM);
+    if (advice != 0) {
+      throw std::runtime_error(std::string("deepseek_v41 engram: random access advice failed: ") + std::strerror(advice));
+    }
     const uint64_t file_size = static_cast<uint64_t>(sb.st_size);
 
     uint8_t len_buf[8];
-    PreadExact(guard.fd, len_buf, 8, 0, path);
+    PreadExact(guard.fd, len_buf, 8, 0, path.c_str());
     uint64_t hlen = 0;
     for (int i = 0; i < 8; ++i) hlen |= static_cast<uint64_t>(len_buf[i]) << (8 * i);
     if (hlen == 0 || hlen > (64u << 20) || hlen > file_size - 8) {
       throw std::runtime_error("deepseek_v41 engram: invalid header length in " + path);
     }
     std::string header(static_cast<size_t>(hlen), '\0');
-    PreadExact(guard.fd, reinterpret_cast<uint8_t*>(header.data()), static_cast<size_t>(hlen), 8, path);
+    PreadExact(guard.fd, reinterpret_cast<uint8_t*>(header.data()), static_cast<size_t>(hlen), 8, path.c_str());
     const uint64_t data0 = 8 + hlen;
     const uint64_t payload_bytes = file_size - data0;
 
@@ -686,16 +689,16 @@ class EngramSsdTable {
   }
 
  private:
-  static void PreadExact(int fd, uint8_t* dst, size_t n, uint64_t offset, const std::string& label) {
+  static void PreadExact(int fd, uint8_t* dst, size_t n, uint64_t offset, const char* label) {
     size_t done = 0;
     while (done < n) {
       const ssize_t r = ::pread(fd, dst + done, n - done, static_cast<off_t>(offset + done));
       if (r < 0) {
         if (errno == EINTR) continue;
-        throw std::runtime_error("deepseek_v41 engram pread failed on " + label + ": " + std::strerror(errno));
+        throw std::runtime_error(std::string("deepseek_v41 engram pread failed on ") + label + ": " + std::strerror(errno));
       }
       if (r == 0) {
-        throw std::runtime_error("deepseek_v41 engram unexpected EOF on " + label);
+        throw std::runtime_error(std::string("deepseek_v41 engram unexpected EOF on ") + label);
       }
       done += static_cast<size_t>(r);
     }

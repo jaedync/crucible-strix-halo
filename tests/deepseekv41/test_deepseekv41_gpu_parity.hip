@@ -76,7 +76,408 @@ static int Argmax(const float* x, size_t n) {
 
 // 1. Standalone operator parity: EXL3 K in {15, 2, 25, 3, 35, 4, 5, 6, 7, 8} GEMV + Prefill WMMA + Staggered MoE
 //    + FP8/FP4 activation quantization kernels.
+// Cross the 32-row tile boundary and the 16-bit grid limit with skewed routes.
+static void TestGroupedRoutes(hipStream_t stream) {
+  constexpr int experts = 384;
+  std::mt19937 rng(419);
+  for (int slots : {9, 31, 32, 33, 1536, 12288, 69632}) {
+    std::vector<int> ids(slots);
+    for (int i = 0; i < slots; ++i) ids[i] = (i % 3 == 0) ? 17 : static_cast<int>(rng() % experts);
+    const int height = slots >= 12288 ? 64 : 32;
+    const int capacity = Dsv41RouteTileCapacity(slots, experts, height);
+    Dsv41DeviceArena arena(4u << 20);
+    auto* in = arena.UploadVector(ids);
+    auto* order = reinterpret_cast<int*>(arena.AllocBytes(slots * sizeof(int)));
+    auto* tasks = reinterpret_cast<Dsv41MoeWmmaBucket*>(arena.AllocBytes(capacity * sizeof(Dsv41MoeWmmaBucket)));
+    HIP_OK(hipMemsetAsync(tasks, 0x55, capacity * sizeof(*tasks), stream));
+    hipLaunchKernelGGL(Dsv41GroupRoutesKernel, dim3(1), dim3(256), 0, stream,
+                       in, slots, experts, order, tasks, capacity, height);
+    std::vector<Dsv41MoeWmmaBucket> tiles(capacity);
+    std::vector<int> permutation(slots), seen(slots);
+    HIP_OK(hipMemcpyAsync(tiles.data(), tasks, capacity * sizeof(*tasks), hipMemcpyDeviceToHost, stream));
+    HIP_OK(hipMemcpyAsync(permutation.data(), order, slots * sizeof(int), hipMemcpyDeviceToHost, stream));
+    HIP_OK(hipStreamSynchronize(stream));
+    for (const auto& tile : tiles) {
+      if (tile.count == 0) continue;
+      const bool valid = tile.start >= 0 && tile.count > 0 && tile.count <= height && tile.start <= slots - tile.count;
+      CHECK(valid);
+      if (!valid) continue;
+      for (int row = tile.start; row < tile.start + tile.count; ++row) {
+        const int slot = permutation[row];
+        CHECK(slot >= 0 && slot < slots);
+        if (slot < 0 || slot >= slots) continue;
+        CHECK(ids[slot] == tile.expert_id);
+        ++seen[slot];
+      }
+    }
+    CHECK(std::all_of(seen.begin(), seen.end(), [](int x) { return x == 1; }));
+  }
+}
+
+// Compare to the original 32-row WMMA sequence, not to a looser host tolerance.
+static void TestPackedDense(hipStream_t stream) {
+  constexpr int I = 256, O = 1024, R = 131;
+  std::mt19937 rng(671);
+  std::vector<float> x(R * I), reference(R * O), actual(R * O);
+  std::vector<__half> weight(I * O), scale(O);
+  std::vector<uint32_t> trellis((I / 16) * (O / 16) * crucible::TileDwords(5));
+  std::uniform_real_distribution<float> random(-0.25f, 0.25f);
+  for (auto& v : x) v = random(rng);
+  for (auto& v : weight) v = __float2half(random(rng));
+  for (auto& v : scale) v = __float2half(random(rng));
+  for (auto& v : trellis) v = rng();
+  Dsv41DeviceArena arena(8u << 20);
+  auto* input = arena.UploadVector(x);
+  auto* scratch = reinterpret_cast<__half*>(arena.AllocBytes(R * I * sizeof(__half)));
+  auto* tmp = arena.UploadVector(reference);
+  auto* expected = arena.UploadVector(reference);
+  auto* result = arena.UploadVector(actual);
+  Dsv41DeviceLinear lin;
+  lin.in_dim = I;
+  lin.out_dim = O;
+  lin.tiles = arena.UploadVector(trellis);
+  lin.in_scale = lin.out_scale = arena.UploadVector(scale);
+  lin.weight_f16 = arena.UploadVector(weight);
+  for (int rows : {16, 63, 64, 128, R}) {
+    for (int k : {-1, 5}) {
+      lin.exl3_k = k;
+      const dim3 grid(O / 64, (rows + 31) / 32);
+      if (k == 5) {
+        hipLaunchKernelGGL(Dsv41Exl3InTransformKernel, dim3((rows * (I / 128) + 7) / 8), dim3(256), 0, stream,
+                           input, lin.in_scale, rows, I, scratch);
+        hipLaunchKernelGGL(Dsv41Exl3PrefillGemmKernel<5>, grid, dim3(128), 0, stream, lin.tiles, scratch, I, O, rows, tmp);
+        hipLaunchKernelGGL(Dsv41Exl3OutTransformKernel, dim3(rows), dim3(256), 0, stream, tmp, lin.out_scale,
+                           rows, O, 1, 0, expected);
+      } else {
+        hipLaunchKernelGGL(Dsv41DenseLinearF16WmmaKernel, grid, dim3(128), 0, stream, input, lin.weight_f16,
+                           rows, I, O, 0, expected);
+      }
+      gpu_detail::RunPackedDense(lin, nullptr, 1, input, rows, false, scratch, result, stream);
+      const size_t bytes = rows * O * sizeof(float);
+      HIP_OK(hipMemcpyAsync(reference.data(), expected, bytes, hipMemcpyDeviceToHost, stream));
+      HIP_OK(hipMemcpyAsync(actual.data(), result, bytes, hipMemcpyDeviceToHost, stream));
+      HIP_OK(hipStreamSynchronize(stream));
+      CHECK(std::memcmp(reference.data(), actual.data(), bytes) == 0);
+    }
+  }
+}
+
+// The indexer feeds a discontinuous top-k selection. A small numeric tolerance
+// can hide a changed cache selection, so compare every score bit instead.
+static void TestTiledIndexer(hipStream_t stream) {
+  constexpr int rows = 5, heads = 32, width = 128, keys = 1031;
+  std::mt19937 rng(912);
+  std::normal_distribution<float> random(0, 0.5f);
+  std::vector<float> query(rows * heads * width), weights(rows * heads), ref(rows * keys), got(rows * keys);
+  std::vector<uint16_t> cache(keys * width);
+  std::vector<uint8_t> mask(rows * keys);
+  for (auto& value : query) value = random(rng);
+  for (auto& value : weights) value = random(rng);
+  for (auto& value : cache) value = crucible::exl3_host::F32ToBf16Bits(random(rng));
+  for (auto& value : mask) value = (rng() % 4) != 0;
+  Dsv41DeviceArena arena(2u << 20);
+  auto* q = arena.UploadVector(query);
+  auto* w = arena.UploadVector(weights);
+  auto* k = arena.UploadVector(cache);
+  auto* lengths = arena.UploadVector(std::vector<int>{0, 1, 17, 1024, keys});
+  auto* candidate = arena.UploadVector(mask);
+  auto* expected = arena.UploadVector(ref);
+  auto* actual = arena.UploadVector(got);
+  for (bool masked : {false, true}) {
+    const uint8_t* m = masked ? candidate : nullptr;
+    hipLaunchKernelGGL(Dsv41IndexerScoreKernel, dim3(keys, rows), dim3(256), 0, stream, q, w, k,
+                       lengths, m, rows, keys, heads, width, 0.015625f, expected);
+    hipLaunchKernelGGL(Dsv41TiledIndexKernel, dim3((keys + 7) / 8, rows), dim3(256), 0, stream, q, w, k,
+                       lengths, m, keys, 0.015625f, actual);
+    HIP_OK(hipMemcpyAsync(ref.data(), expected, ref.size() * sizeof(float), hipMemcpyDeviceToHost, stream));
+    HIP_OK(hipMemcpyAsync(got.data(), actual, got.size() * sizeof(float), hipMemcpyDeviceToHost, stream));
+    HIP_OK(hipStreamSynchronize(stream));
+    CHECK(std::memcmp(ref.data(), got.data(), ref.size() * sizeof(float)) == 0);
+  }
+}
+
+// The byte dot product is safe only when both inputs are exact on their own
+// power-of-two grids. Include a query and a key that must use the FP32 path.
+static void TestByteIndexer(hipStream_t stream) {
+  constexpr int rows = 5, heads = 32, width = 128, keys = 1031;
+  std::mt19937 rng(488);
+  std::uniform_int_distribution<int> value(-127, 127);
+  std::vector<float> query(rows * heads * width), weights(rows * heads), ref(rows * keys), got(rows * keys);
+  std::vector<uint16_t> cache(keys * width);
+  std::vector<uint8_t> mask(rows * keys);
+  for (auto& x : query) x = std::ldexp(float(value(rng)), -6);
+  for (auto& w : weights) w = float(value(rng)) * 0.001f;
+  for (auto& x : cache) x = crucible::exl3_host::F32ToBf16Bits(float(value(rng)) * 0.03125f);
+  for (auto& bit : mask) bit = (rng() % 4) != 0;
+  query[3 * heads * width] = 0.001f;
+  cache[(keys - 1) * width] = crucible::exl3_host::F32ToBf16Bits(0x1p-24f);
+  Dsv41DeviceArena arena(2u << 20);
+  auto* q = arena.UploadVector(query);
+  auto* w = arena.UploadVector(weights);
+  auto* k = arena.UploadVector(cache);
+  auto* lengths = arena.UploadVector(std::vector<int>{0, 1, 17, 1024, keys});
+  auto* candidate = arena.UploadVector(mask);
+  auto* expected = arena.UploadVector(ref);
+  auto* actual = arena.UploadVector(got);
+  const size_t words = gpu_detail::ByteIndexFloats(rows, keys);
+  auto* scratch = reinterpret_cast<float*>(arena.AllocBytes(words * sizeof(float)));
+  const float scale = 1.0f / std::sqrt(float(width)) / std::sqrt(float(heads));
+  for (bool masked : {false, true}) {
+    const uint8_t* m = masked ? candidate : nullptr;
+    hipLaunchKernelGGL(Dsv41IndexerScoreKernel, dim3(keys, rows), dim3(256), 0, stream, q, w, k,
+                       lengths, m, rows, keys, heads, width, scale, expected);
+    gpu_detail::RunByteIndex(q, w, k, lengths, m, rows, keys, scale, scratch, actual, stream);
+    HIP_OK(hipMemcpyAsync(ref.data(), expected, ref.size() * sizeof(float), hipMemcpyDeviceToHost, stream));
+    HIP_OK(hipMemcpyAsync(got.data(), actual, got.size() * sizeof(float), hipMemcpyDeviceToHost, stream));
+    HIP_OK(hipStreamSynchronize(stream));
+    CHECK(std::memcmp(ref.data(), got.data(), ref.size() * sizeof(float)) == 0);
+  }
+}
+
+static void TestRouterPrefill(hipStream_t stream) {
+  constexpr int rows = 65, dim = 5120, experts = 384;
+  std::mt19937 rng(182);
+  std::uniform_real_distribution<float> value(-0.3f, 0.3f);
+  std::vector<float> x(rows * dim), ref(rows * experts), got(rows * experts);
+  std::vector<__half> weights(experts * dim);
+  for (auto& v : x) v = value(rng);
+  for (auto& v : weights) v = __float2half(value(rng));
+  Dsv41DeviceArena arena(8u << 20);
+  auto* src = arena.UploadVector(x);
+  auto* w = arena.UploadVector(weights);
+  auto* expected = arena.UploadVector(ref);
+  auto* actual = arena.UploadVector(got);
+  hipLaunchKernelGGL(Dsv41DenseLinearF16TiledKernel<8>, dim3(experts / 8, (rows + 7) / 8), dim3(256), 0, stream,
+                     src, w, rows, dim, experts, 0, expected);
+  gpu_detail::RunRouterPrefill(src, w, rows, dim, experts, actual, stream);
+  HIP_OK(hipMemcpyAsync(ref.data(), expected, ref.size() * sizeof(float), hipMemcpyDeviceToHost, stream));
+  HIP_OK(hipMemcpyAsync(got.data(), actual, got.size() * sizeof(float), hipMemcpyDeviceToHost, stream));
+  HIP_OK(hipStreamSynchronize(stream));
+  CHECK(std::memcmp(ref.data(), got.data(), got.size() * sizeof(float)) == 0);
+}
+
+static void TestHcPrefill(hipStream_t stream) {
+  constexpr int rows = 65, dim = 5120;
+  std::mt19937 rng(241);
+  std::uniform_real_distribution<float> dist(-0.2f, 0.2f);
+  std::vector<float> data(rows * 4 * dim), fn(24 * 4 * dim);
+  for (auto& x : data) x = dist(rng);
+  for (auto& x : fn) x = dist(rng);
+  Dsv41DeviceArena arena(12u << 20);
+  auto* src = arena.UploadVector(data);
+  auto* weights = arena.UploadVector(fn);
+  std::vector<float> ref(rows * 25), got(rows * 25);
+  auto* expected = arena.UploadVector(ref);
+  auto* actual = arena.UploadVector(got);
+  hipLaunchKernelGGL(Dsv41HcProjectDotF32Kernel, dim3(25, (rows + 3) / 4), dim3(256), 0, stream,
+                     src, weights, rows, 4, dim, 1, 1e-20f, expected, expected + rows * 24);
+  hipLaunchKernelGGL(Dsv41HcTileKernel, dim3(4, (rows + 3) / 4), dim3(256), 0, stream,
+                     src, weights, rows, dim, 1e-20f, actual, actual + rows * 24);
+  HIP_OK(hipMemcpyAsync(ref.data(), expected, ref.size() * sizeof(float), hipMemcpyDeviceToHost, stream));
+  HIP_OK(hipMemcpyAsync(got.data(), actual, got.size() * sizeof(float), hipMemcpyDeviceToHost, stream));
+  HIP_OK(hipStreamSynchronize(stream));
+  CHECK(std::memcmp(ref.data(), got.data(), got.size() * sizeof(float)) == 0);
+}
+
+static void TestSplitDecode(int k, hipStream_t stream) {
+  constexpr int slots = 6, width = 1536, cols = 256;
+  std::mt19937 rng(916);
+  Dsv41DeviceArena a(4u << 20);
+  std::vector<uint32_t> tiles(width / 16 * (cols / 16) * crucible::TileDwords(k));
+  for (auto& v : tiles) v = rng();
+  Dsv41DeviceLinear lin;
+  lin.tiles = a.UploadVector(tiles);
+  lin.in_dim = width;
+  lin.out_dim = cols;
+  lin.exl3_k = k;
+  std::vector<Dsv41DeviceExpert> indexed;
+  for (int s = 0; s < slots; ++s) {
+    for (auto& v : tiles) v = rng();
+    auto variant = lin;
+    variant.tiles = a.UploadVector(tiles);
+    indexed.push_back({lin, variant, variant});
+  }
+  auto* experts = a.UploadVector(indexed);
+  auto* ids = a.UploadVector(std::vector<int>{5, 2, 0, 1, 4, 3});
+  std::vector<uint16_t> x(slots * width);
+  auto input = [&] {
+    for (auto& v : x) v = crucible::exl3_host::F32ToHalfBits((int(rng() % 1024) - 512) / 1024.0f);
+    return reinterpret_cast<const __half*>(a.UploadVector(x));
+  };
+  const auto* xa = input();
+  const auto* xb = input();
+  auto* pa = a.UploadVector(std::vector<float>(slots * 4 * cols));
+  auto* pb = a.UploadVector(std::vector<float>(slots * 4 * cols));
+  for (bool down : {false, true}) {
+    const int splits = down ? 2 : 4;
+    const size_t bytes = slots * splits * cols * sizeof(float);
+    auto parts = [&] {
+      std::vector<float> result(slots * splits * cols * (down ? 1 : 2));
+      HIP_OK(hipMemcpyWithStream(result.data(), pa, bytes, hipMemcpyDeviceToHost, stream));
+      if (!down) HIP_OK(hipMemcpyWithStream(result.data() + result.size() / 2, pb, bytes, hipMemcpyDeviceToHost, stream));
+      HIP_OK(hipStreamSynchronize(stream));
+      return result;
+    };
+    auto run = [&]<int K>() {
+      hipLaunchKernelGGL(Dsv41MoeFastGemvR1Kernel<K>, dim3(cols / 128, (down ? 1 : 2) * splits, slots), dim3(256),
+                         0, stream, experts, ids, slots, xa, xb, width, cols, splits, down, pa, pb);
+      auto ref = parts();
+      HIP_OK(hipMemsetAsync(pa, 0xff, bytes, stream));
+      HIP_OK(hipMemsetAsync(pb, 0xff, bytes, stream));
+      // Force each block to visit several tasks, including a different split and expert.
+      hipLaunchKernelGGL((Dsv41VerifyExpertKernel<K, true>), dim3(7), dim3(256), 0, stream, experts, nullptr,
+                         nullptr, ids, slots, xa, xb, width, cols, down, pa, pb);
+      auto got = parts();
+      CHECK(std::memcmp(ref.data(), got.data(), got.size() * sizeof(float)) == 0);
+    };
+    if (k == 15) run.template operator()<15>();
+    else run.template operator()<2>();
+  }
+}
+
+static void TestVerifyExperts(const Dsv41DeviceLinear& lin, hipStream_t stream) {
+  constexpr int rows = 6, ranks = 2, slots = rows * ranks, width = 256;
+  constexpr size_t bytes = slots * width * sizeof(float);
+  Dsv41DeviceArena a(1u << 20);
+  auto* experts = a.UploadVector(std::vector<Dsv41DeviceExpert>(4, {lin, lin, lin}));
+  Dsv41DeviceWorkspace ws;
+  auto floats = [&] { return a.UploadVector(std::vector<float>(slots * width)); };
+  ws.moe_gate = floats();
+  ws.moe_up = floats();
+  ws.moe_exp_out = floats();
+  ws.moe_wmma_order = a.UploadVector(std::vector<int>(slots));
+  ws.moe_wmma_buckets = a.UploadVector(std::vector<Dsv41MoeWmmaBucket>(Dsv41BucketCapacity(slots)));
+  ws.exl3_xh_a = reinterpret_cast<__half*>(a.AllocBytes(bytes / 2));
+  ws.exl3_xh_b = reinterpret_cast<__half*>(a.AllocBytes(bytes / 2));
+  auto* parts = floats();
+  auto* gate = floats();
+  auto* act = floats();
+  auto* out = floats();
+  std::mt19937 rng(4521);
+  std::vector<float> src(rows * width), expanded(slots * width), weights(slots);
+  std::vector<float> expected(slots * width), got(slots * width);
+  std::vector<int> ids(slots);
+  for (int trial = 0; trial < 12; ++trial) {
+    for (auto& v : src) v = (int(rng() % 4096) - 2048) / 2048.0f;
+    for (int s = 0; s < slots; ++s) {
+      // Force six uses of expert zero, then change the other ranks and the missing slots.
+      ids[s] = s % 2 ? int(rng() % 4) : 0;
+      if (s % 2 && ids[s] == 0) ids[s] = -1;
+      // Direct callers can supply repeated ranks that the router normally excludes.
+      if (trial == 0) ids[s] = 0;
+      weights[s] = ids[s] < 0 ? 0.0f : (1 + rng() % 7) / 8.0f;
+      std::copy_n(src.data() + s / ranks * width, width, expanded.data() + s * width);
+    }
+    ws.moe_topk_ids = a.UploadVector(ids);
+    ws.moe_topk_w = a.UploadVector(weights);
+    auto* input = a.UploadVector(src);
+    auto* repeated = a.UploadVector(expanded);
+    HIP_OK(hipMemsetAsync(ws.moe_exp_out, 0xff, bytes, stream));
+    gpu_detail::RunVerifyMoe(lin.exl3_k, experts, slots, ranks, width, width, 2.0f, input, ws, stream);
+    gpu_detail::RunDeviceLinear(lin, repeated, slots, true, true, ws.exl3_xh_a, parts, gate, stream);
+    hipLaunchKernelGGL(Dsv41SwigluClampedKernel, dim3(1, slots), dim3(256), 0, stream, gate, gate,
+                       ws.moe_topk_w, slots, width, 2.0f, 1, act);
+    gpu_detail::RunDeviceLinear(lin, act, slots, true, true, ws.exl3_xh_a, parts, out, stream);
+    HIP_OK(hipMemcpyWithStream(expected.data(), out, bytes, hipMemcpyDeviceToHost, stream));
+    HIP_OK(hipMemcpyWithStream(got.data(), ws.moe_exp_out, bytes, hipMemcpyDeviceToHost, stream));
+    HIP_OK(hipStreamSynchronize(stream));
+    for (int s = 0; s < slots; ++s) {
+      if (ids[s] < 0) std::fill_n(expected.data() + s * width, width, 0.0f);
+    }
+    CHECK(std::memcmp(got.data(), expected.data(), bytes) == 0);
+  }
+}
+
+static void TestEngramVerify(hipStream_t stream) {
+  constexpr int rows = 6, dim = 256, hc = 4, width = 6144, cols = (hc + 1) * dim;
+  std::mt19937 rng(914);
+  std::uniform_real_distribution<float> sample(-0.25f, 0.25f);
+  std::vector<uint16_t> weights(width * cols);
+  for (auto& w : weights) w = crucible::exl3_host::F32ToHalfBits(sample(rng));
+  std::vector<float> x(rows * width), h(rows * hc * dim), q(hc * dim), k(hc * dim);
+  for (auto* v : {&x, &h, &q, &k}) for (auto& y : *v) y = sample(rng);
+  Dsv41DeviceArena a(20u << 20);
+  auto* dx = a.UploadVector(x);
+  auto* dw = reinterpret_cast<__half*>(a.UploadVector(weights));
+  auto* dh = a.UploadVector(h);
+  auto* dq = a.UploadVector(q);
+  auto* dk = a.UploadVector(k);
+  auto* mask = a.UploadVector(std::vector<uint8_t>{1, 1, 0, 1, 0, 1});
+  auto* counter = a.UploadVector(std::vector<int>{0});
+  auto* kv = a.UploadVector(std::vector<float>(rows * cols));
+  auto read = [&] {
+    std::vector<float> result(rows * cols + h.size());
+    HIP_OK(hipMemcpyWithStream(result.data(), kv, rows * cols * sizeof(float), hipMemcpyDeviceToHost, stream));
+    HIP_OK(hipMemcpyWithStream(result.data() + rows * cols, dh, h.size() * sizeof(float), hipMemcpyDeviceToHost, stream));
+    HIP_OK(hipStreamSynchronize(stream));
+    return result;
+  };
+  hipLaunchKernelGGL(Dsv41DenseLinearF16TiledKernel<6>, dim3(cols / 8), dim3(256), 0, stream, dx, dw,
+                     rows, width, cols, 1, kv);
+  hipLaunchKernelGGL(Dsv41EngramGatePackedKernel, dim3(rows * hc), dim3(256), 0, stream, dh, kv,
+                     dq, dk, mask, rows, hc, dim, 1e-6f, 1);
+  auto ref = read();
+  for (int repeat = 0; repeat < 4; ++repeat) {
+    HIP_OK(hipMemcpyWithStream(dh, h.data(), h.size() * sizeof(float), hipMemcpyHostToDevice, stream));
+    HIP_OK(hipMemsetAsync(kv, 0xff, rows * cols * sizeof(float), stream));
+    hipLaunchKernelGGL(Dsv41EngramVerifyKernel, dim3(cols / 8), dim3(256), 0, stream, dx, dw,
+                       width, hc, dim, kv, dh, dq, dk, mask, 1e-6f, counter);
+    HIP_OK(hipGetLastError());
+    auto out = read();
+    CHECK(std::memcmp(ref.data(), out.data(), ref.size() * sizeof(float)) == 0);
+  }
+}
+
+static void TestSharedX(hipStream_t stream) {
+  // Include the short double-buffered stream and a single-buffered long stream.
+  std::mt19937 rng(7103);
+  for (int k : {5, 6}) {
+    const int rows = k == 5 ? 6 : 5;
+    for (const int width : {1280, 2304}) {
+      constexpr int cols = 256;
+      Dsv41DeviceArena arena(4u << 20);
+      std::vector<uint32_t> tiles((width / 16) * (cols / 16) * crucible::TileDwords(k));
+      for (auto& t : tiles) t = rng();
+      auto* w = arena.UploadVector(tiles);
+      std::vector<uint16_t> x(rows * width);
+      for (auto& t : x) t = crucible::exl3_host::F32ToHalfBits((int(rng() % 1024) - 512) / 1024.0f);
+      auto* xh = reinterpret_cast<const __half*>(arena.UploadVector(x));
+      auto* scale = reinterpret_cast<const __half*>(arena.UploadVector(std::vector<uint16_t>(cols, 0x3400)));
+      for (int splits : {1, 2}) {
+        std::vector<float> expected(splits * rows * cols), actual(expected.size());
+        float* dst = arena.UploadVector(expected);
+        auto run = [&]<int K, bool shared, bool fused>() {
+          hipLaunchKernelGGL((Dsv41Exl3FastGemvKernel<K, 6, fused, shared>), dim3(cols / 128, splits),
+                             dim3(256), 0, stream, w, scale, xh, width, cols, rows, splits, 0, 0, dst);
+          HIP_OK(hipGetLastError());
+          auto& out = shared ? actual : expected;
+          HIP_OK(hipMemcpyWithStream(out.data(), dst, out.size() * sizeof(float), hipMemcpyDeviceToHost, stream));
+          HIP_OK(hipMemsetAsync(dst, 0xff, out.size() * sizeof(float), stream));
+        };
+        auto compare = [&]<int K, bool fused>() {
+          run.template operator()<K, false, fused>();
+          run.template operator()<K, true, fused>();
+          HIP_OK(hipStreamSynchronize(stream));
+          CHECK(std::memcmp(expected.data(), actual.data(), actual.size() * sizeof(float)) == 0);
+        };
+        if (k == 5 && splits == 1) compare.template operator()<5, true>();
+        else if (k == 5) compare.template operator()<5, false>();
+        else if (splits == 1) compare.template operator()<6, true>();
+        else compare.template operator()<6, false>();
+      }
+    }
+  }
+}
+
 static void TestOperatorKernels(hipStream_t stream) {
+  TestByteIndexer(stream);
+  TestRouterPrefill(stream);
+  TestHcPrefill(stream);
+  TestTiledIndexer(stream);
+  TestGroupedRoutes(stream);
+  TestPackedDense(stream);
+  TestEngramVerify(stream);
+  TestSharedX(stream);
   std::mt19937 rng(991177u);
   std::normal_distribution<float> norm(0.0f, 0.35f);
 
@@ -208,8 +609,74 @@ static void TestOperatorKernels(hipStream_t stream) {
     HIP_OK(hipStreamSynchronize(stream));
     CHECK(std::memcmp(got1.data(), got5_exact.data(), O * sizeof(float)) == 0);
 
+    // Each expert has the same matrix here. Sorting and scatter must preserve the
+    // original rows even with unused experts and a non-identity permutation.
+    {
+      Dsv41DeviceArena a(256u << 10);
+      auto* ex = a.UploadVector(std::vector<Dsv41DeviceExpert>(3, {lin, lin, lin}));
+      Dsv41DeviceWorkspace ws;
+      ws.moe_topk_ids = a.UploadVector(std::vector<int>{2, 0, 2, 0, 0});
+      ws.moe_topk_w = a.UploadVector(std::vector<float>{0.25f, 0.5f, 0.75f, 0.125f, 1});
+      ws.moe_wmma_order = a.UploadVector(std::vector<int>(R));
+      ws.moe_wmma_buckets = a.UploadVector(std::vector<Dsv41MoeWmmaBucket>(R));
+      ws.exl3_xh_a = d_xh;
+      ws.exl3_xh_b = reinterpret_cast<__half*>(a.AllocBytes(R * I * sizeof(__half)));
+      ws.moe_gate = a.UploadVector(std::vector<float>(R * O));
+      ws.moe_up = a.UploadVector(std::vector<float>(R * O));
+      ws.moe_exp_out = a.UploadVector(std::vector<float>(R * I));
+      gpu_detail::RunGroupedMoe(k, ex, 3, R, 1, I, O, 10.0f, d_x, ws, stream);
+      // Bypass the K4/5/6 verify GEMV for small row counts. The control is the
+      // unfused WMMA path, with the same dot-product order as grouped prefill.
+      auto reference_wmma = [&](const float* input) {
+        hipLaunchKernelGGL(Dsv41Exl3InTransformKernel, dim3(2), dim3(256), 0, stream, input, d_suh, R, I, d_xh);
+        auto project = [&]<int K>() {
+          hipLaunchKernelGGL(Dsv41Exl3PrefillGemmKernel<K>, dim3(O / 64, 1), dim3(128), 0, stream,
+                             d_tiles, d_xh, I, O, R, d_part);
+        };
+        switch (k) {
+          case 15: project.template operator()<15>(); break;
+          case 2: project.template operator()<2>(); break;
+          case 25: project.template operator()<25>(); break;
+          case 3: project.template operator()<3>(); break;
+          case 35: project.template operator()<35>(); break;
+          case 4: project.template operator()<4>(); break;
+          case 5: project.template operator()<5>(); break;
+          case 6: project.template operator()<6>(); break;
+          case 7: project.template operator()<7>(); break;
+          case 8: project.template operator()<8>(); break;
+        }
+        hipLaunchKernelGGL(Dsv41Exl3OutTransformKernel, dim3(2), dim3(256), 0, stream, d_part, d_svh,
+                           R, O, 1, 1, d_out);
+      };
+      reference_wmma(d_x);
+      auto* mid = a.UploadVector(std::vector<float>(R * O));
+      hipLaunchKernelGGL(Dsv41SwigluClampedKernel, dim3(1, R), dim3(256), 0, stream,
+                         d_out, d_out, ws.moe_topk_w, R, O, 10.0f, 1, mid);
+      reference_wmma(mid);
+      std::vector<float> grouped(R * O), separate(R * O);
+      const size_t bytes = R * O * sizeof(float);
+      HIP_OK(hipMemcpyAsync(grouped.data(), ws.moe_exp_out, bytes, hipMemcpyDeviceToHost, stream));
+      HIP_OK(hipMemcpyAsync(separate.data(), d_out, bytes, hipMemcpyDeviceToHost, stream));
+      HIP_OK(hipStreamSynchronize(stream));
+      if (std::memcmp(grouped.data(), separate.data(), bytes) != 0) {
+        std::fprintf(stderr, "FAIL grouped K=%d max_diff=%g\n", k, MaxAbsDiff(grouped.data(), separate.data(), R * O));
+        ++g_failures;
+      }
+      // The gate can return -1 for a rank without a usable expert. Skip its
+      // computation and clear its contribution even on a reused workspace.
+      ws.moe_topk_ids = a.UploadVector(std::vector<int>{-1, 0, 2, -1, 0});
+      HIP_OK(hipMemsetAsync(ws.moe_exp_out, 0x55, bytes, stream));
+      gpu_detail::RunGroupedMoe(k, ex, 3, R, 1, I, O, 10.0f, d_x, ws, stream);
+      HIP_OK(hipMemcpyAsync(grouped.data(), ws.moe_exp_out, bytes, hipMemcpyDeviceToHost, stream));
+      HIP_OK(hipStreamSynchronize(stream));
+      for (int row : {0, 3}) std::fill_n(separate.data() + row * O, O, 0.0f);
+      CHECK(std::memcmp(grouped.data(), separate.data(), bytes) == 0);
+    }
+
     // Channel-staggered K=15 and K=2 fused MoE decode GEMV vs Exact MoE GEMV!
     if (k == 15 || k == 2) {
+      TestVerifyExperts(lin, stream);
+      TestSplitDecode(k, stream);
       std::vector<Dsv41DeviceExpert> h_exp(2);
       h_exp[0].w1 = lin;
       h_exp[0].w3 = lin;
@@ -341,9 +808,9 @@ static void TestOperatorKernels(hipStream_t stream) {
       ++g_failures;
     }
 
-    // BF16 WMMA SparseAttnSplitWmmaKernel (head_dim=512, n_heads=16, split win+comp banks + -1 padding) vs scalar!
+    // BF16 WMMA SparseAttnSplitWmmaKernel (head_dim=512, n_heads=32, split win+comp banks + -1 padding) vs scalar!
     {
-      const int Wr = 2, Wh = 16, Wd = 512, Wwin = 20, Wcomp = 30, Wtk = 70;
+      const int Wr = 6, Wh = 32, Wd = 512, Wwin = 20, Wcomp = 30, Wtk = 70;
       std::vector<float> hq(Wr * Wh * Wd), hwin(Wwin * Wd), hsink(Wh);
       std::vector<uint16_t> hcomp(Wcomp * Wd);
       std::vector<int> hidx(Wr * Wtk, -1);
@@ -355,7 +822,7 @@ static void TestOperatorKernels(hipStream_t stream) {
         for (int j = 0; j < Wwin; ++j) hidx[r * Wtk + j] = (j % 5 == 0 && r == 1) ? -1 : j;
         for (int j = 0; j < Wcomp; ++j) hidx[r * Wtk + Wwin + j] = Wwin + j;
       }
-      Dsv41DeviceArena sa(8u << 20);
+      Dsv41DeviceArena sa(16u << 20);
       float* d_wq = sa.UploadVector(hq);
       float* d_wwin = sa.UploadVector(hwin);
       uint16_t* d_wcomp = sa.UploadVector(hcomp);
@@ -366,7 +833,7 @@ static void TestOperatorKernels(hipStream_t stream) {
       const float sc = 1.0f / std::sqrt(static_cast<float>(Wd));
       hipLaunchKernelGGL(Dsv41SparseAttnSplitKernel, dim3(Wr * Wh), dim3(256), 0, stream, d_wq, d_wwin, Wwin, d_wcomp,
                          d_wsink, d_widx, Wr, Wh, Wd, Wtk, sc, 1, d_wo_ref);
-      hipLaunchKernelGGL(Dsv41SparseAttnSplitWmmaKernel, dim3(Wh / 16, Wr), dim3(256), 0, stream, d_wq, d_wwin, Wwin,
+      hipLaunchKernelGGL(Dsv41SparseAttnSplitWmmaKernel<16>, dim3(Wh / 16, Wr), dim3(256), 0, stream, d_wq, d_wwin, Wwin,
                          d_wcomp, d_wsink, d_widx, Wr, Wh, Wd, Wtk, sc, 1, d_wo_wmma);
       std::vector<float> o_ref(hq.size()), o_wmma(hq.size());
       HIP_OK(hipMemcpyAsync(o_ref.data(), d_wo_ref, o_ref.size() * 4u, hipMemcpyDeviceToHost, stream));
@@ -377,16 +844,90 @@ static void TestOperatorKernels(hipStream_t stream) {
         std::fprintf(stderr, "FAIL SparseAttnSplitWmma max_diff=%g\n", d_wmma);
         ++g_failures;
       }
+      // Split along the selected keys, but keep the online BF16 rounding and
+      // accumulation order. The last tile contains only padding.
+      constexpr int bound = kDeepseekV41Flash.sliding_window + kDeepseekV41Flash.index_topk;
+      const size_t work_bytes = gpu_detail::SplitAttentionFloats(Wr, Wh, bound) * sizeof(float);
+      auto* work = reinterpret_cast<float*>(sa.AllocBytes(work_bytes));
+      gpu_detail::RunSplitAttention(d_wq, d_wwin, Wwin, d_wcomp, d_wsink, d_widx, Wr, Wh, Wtk, sc,
+                                    work, d_wo_ref, stream);
+      HIP_OK(hipMemcpyAsync(o_ref.data(), d_wo_ref, o_ref.size() * 4u, hipMemcpyDeviceToHost, stream));
+      HIP_OK(hipStreamSynchronize(stream));
+      CHECK(std::memcmp(o_ref.data(), o_wmma.data(), o_ref.size() * 4u) == 0);
+      hipLaunchKernelGGL(Dsv41SparseAttnSplitWmmaKernel<32>, dim3(Wh / 32, Wr), dim3(512), 0, stream,
+                         d_wq, d_wwin, Wwin, d_wcomp, d_wsink, d_widx, Wr, Wh, Wd, Wtk, sc, 1, d_wo_ref);
+      HIP_OK(hipMemcpyAsync(o_ref.data(), d_wo_ref, o_ref.size() * sizeof(float), hipMemcpyDeviceToHost, stream));
+      HIP_OK(hipStreamSynchronize(stream));
+      CHECK(std::memcmp(o_ref.data(), o_wmma.data(), o_ref.size() * 4u) == 0);
+
+      // The first replay may have just one live window key and no compressed bank.
+      auto* live_count = sa.UploadVector(std::vector<int>{1});
+      auto* start = sa.UploadVector(std::vector<int>(Wr * bound, 1));
+      hipLaunchKernelGGL(Dsv41SparseAttnSplitWmmaKernel<16>, dim3(Wh / 16, Wr), dim3(256), 0, stream,
+                         d_wq, d_wwin, Wwin, nullptr, d_wsink, start, Wr, Wh, Wd, 1, sc, 1, d_wo_ref);
+      gpu_detail::RunSplitAttention(d_wq, d_wwin, Wwin, nullptr, d_wsink, start, Wr, Wh, bound, sc,
+                                    work, d_wo_wmma, stream, live_count);
+      HIP_OK(hipMemcpyAsync(o_ref.data(), d_wo_ref, o_ref.size() * 4u, hipMemcpyDeviceToHost, stream));
+      HIP_OK(hipMemcpyAsync(o_wmma.data(), d_wo_wmma, o_wmma.size() * 4u, hipMemcpyDeviceToHost, stream));
+      HIP_OK(hipStreamSynchronize(stream));
+      CHECK(std::memcmp(o_ref.data(), o_wmma.data(), o_ref.size() * 4u) == 0);
+
+      // Change the actual index stride without changing the graph. Use valid
+      // keys in the unused suffix so a replay that counts padding will differ.
+      // Replay every target width against the same changing packed stride.
+      auto* split = reinterpret_cast<float*>(sa.AllocBytes(Wh * Wd * sizeof(float)));
+      std::vector<float> prefix(hq.size());
+      float* middle[4];
+      for (auto& out : middle) out = reinterpret_cast<float*>(sa.AllocBytes(hq.size() * sizeof(float)));
+      hipGraph_t graph = nullptr;
+      hipGraphExec_t exec = nullptr;
+      HIP_OK(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal));
+      gpu_detail::RunSplitAttention(d_wq, d_wwin, Wwin, d_wcomp, d_wsink, start, 1, Wh, bound, sc,
+                                    work, split, stream, live_count);
+      for (int rows = 2; rows <= 5; ++rows) {
+        hipLaunchKernelGGL(Dsv41SparseAttnSplitWmmaKernel<16>, dim3(Wh / 16, rows), dim3(256), 0, stream,
+                           d_wq, d_wwin, Wwin, d_wcomp, d_wsink, start, rows, Wh, Wd, bound, sc, 1,
+                           middle[rows - 2], live_count);
+      }
+      hipLaunchKernelGGL(Dsv41SparseAttnSplitWmmaKernel<32>, dim3(Wh / 32, Wr), dim3(512), 0, stream,
+                         d_wq, d_wwin, Wwin, d_wcomp, d_wsink, start, Wr, Wh, Wd, bound, sc, 1, d_wo_wmma, live_count);
+      HIP_OK(hipStreamEndCapture(stream, &graph));
+      HIP_OK(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+      HIP_OK(hipGraphDestroy(graph));
+      std::mt19937 replay_rng(512);
+      std::vector<int> packed(Wr * bound);
+      for (int count : {1, 31, 32, 33, Wtk, 128, bound - 1, bound, 2}) {
+        for (int& key : packed) key = static_cast<int>(replay_rng() % (Wwin + Wcomp));
+        HIP_OK(hipMemcpyWithStream(start, packed.data(), packed.size() * sizeof(int), hipMemcpyHostToDevice, stream));
+        HIP_OK(hipMemcpyWithStream(live_count, &count, sizeof(int), hipMemcpyHostToDevice, stream));
+        HIP_OK(hipGraphLaunch(exec, stream));
+        hipLaunchKernelGGL(Dsv41SparseAttnSplitWmmaKernel<16>, dim3(Wh / 16, Wr), dim3(256), 0, stream,
+                           d_wq, d_wwin, Wwin, d_wcomp, d_wsink, start, Wr, Wh, Wd, count, sc, 1, d_wo_ref);
+        const size_t bytes = o_ref.size() * sizeof(float);
+        HIP_OK(hipMemcpyWithStream(o_ref.data(), d_wo_ref, bytes, hipMemcpyDeviceToHost, stream));
+        HIP_OK(hipMemcpyWithStream(o_wmma.data(), d_wo_wmma, bytes, hipMemcpyDeviceToHost, stream));
+        for (int rows = 1; rows <= 5; ++rows) {
+          const size_t n = rows * Wh * Wd * sizeof(float);
+          const float* out = rows == 1 ? split : middle[rows - 2];
+          HIP_OK(hipMemcpyWithStream(prefix.data(), out, n, hipMemcpyDeviceToHost, stream));
+          HIP_OK(hipStreamSynchronize(stream));
+          CHECK(std::memcmp(o_ref.data(), prefix.data(), n) == 0);
+        }
+        CHECK(std::memcmp(o_ref.data(), o_wmma.data(), bytes) == 0);
+      }
+      HIP_OK(hipGraphExecDestroy(exec));
+      std::printf("  Split T1, Flash16 T2..5 and Flash32 T6: 9 live widths, bound=%d\n", bound);
     }
 
     // Zero-sync RadixTopKSelectKernel bit-exact check (with ties, -0.0f, -inf, +inf, NaN) vs CPU std::partial_sort!
     {
-      const int Nr = 2, Nn = 1100, Nk = 512;
+      const int Nr = 5, Nn = 1100, Nk = 512;
       std::vector<float> hsc(Nr * Nn);
-      std::vector<int> hclen = {1050, 900};
+      std::vector<int> hclen = {1050, 900, 0, 257, Nn};
       for (int r = 0; r < Nr; ++r) {
         for (int i = 0; i < Nn; ++i) {
           if (i >= hclen[r]) hsc[r * Nn + i] = -std::numeric_limits<float>::infinity();
+          else if (r == Nr - 1) hsc[r * Nn + i] = float(i % 3);
           else if (i % 97 == 0) hsc[r * Nn + i] = 0.0f;
           else if (i % 97 == 1) hsc[r * Nn + i] = -0.0f;
           else if (i % 131 == 0) hsc[r * Nn + i] = 1.25f;  // ties
@@ -786,6 +1327,76 @@ static void TestOperatorKernels(hipStream_t stream) {
 }
 
 // 2. Full 6-layer model parity + chunked prefill + DSpark 3-layer + zero-replay rollback vs AR.
+// Alternate parity, wrap the ring and restore different prefix lengths. A graph
+// that freezes any captured position will diverge from the eager path here.
+static void TestGraphReplay(const Dsv41DeviceWeights& w, bool exact, hipStream_t stream) {
+  using crucible::HeadScreenHint;
+  CHECK(Dsv41DraftBlocks(32, 3) == 64);
+  CHECK(Dsv41DraftBlocks(32, 4) == 0);
+  CHECK(Dsv41DraftBlocks(32, 5) == 0);
+  CHECK(Dsv41DraftBlocks(0, 3) == 0);
+  CHECK(Dsv41ScreenHint(true, 0, 0, 1, false) == HeadScreenHint::kExact);
+  CHECK(Dsv41ScreenHint(false, 0, 0, 1, false) == HeadScreenHint::kGreedy);
+  CHECK(Dsv41ScreenHint(false, 1, 20, 0.95, false) == HeadScreenHint::kTopK);
+  CHECK(Dsv41ScreenHint(false, 1, 20, 1, false) == HeadScreenHint::kExact);
+  CHECK(Dsv41ScreenHint(false, 1, 0, 0.95, false) == HeadScreenHint::kExact);
+  CHECK(Dsv41ScreenHint(false, 1, 21, 0.95, false) == HeadScreenHint::kExact);
+  CHECK(Dsv41ScreenHint(false, 1.01, 20, 0.95, false) == HeadScreenHint::kExact);
+  CHECK(Dsv41ScreenHint(false, 0, 0, 1, true) == HeadScreenHint::kExact);
+  DeepseekV41GpuModel eager(&w, 16, 256), graph(&w, 16, 256);
+  eager.SetGraphsEnabled(false);
+  graph.SetGraphsEnabled(true);
+  auto a = eager.CreateState(256, true);
+  auto b = graph.CreateState(256, true);
+  Dsv41VerifyRollback ra, rb;
+  ra.Init(w.cfg, 6);
+  rb.Init(w.cfg, 6);
+  std::mt19937 rng(314159);
+  for (int round = 0; round < 48; ++round) {
+    const int rows = round % 6 + 1;
+    const int seed = int(rng() % w.cfg.geom.vocab_size);
+    auto da = eager.ProposeDsparkBlock(seed, a, 5, 0.0f, exact, stream);
+    auto db = graph.ProposeDsparkBlock(seed, b, 5, 0.0f, exact, stream);
+    CHECK(da.draft_tokens == db.draft_tokens);
+    CHECK(da.confidences == db.confidences);
+    std::vector<int> ids(rows);
+    for (int& id : ids) id = int(rng() % w.cfg.geom.vocab_size);
+    auto la = eager.Forward(ids, a, true, exact, stream, nullptr, true, &ra);
+    auto lb = graph.Forward(ids, b, true, exact, stream, nullptr, true, &rb);
+    CHECK(la.size() == lb.size() && !la.empty());
+    CHECK(la == lb);
+    int keep = int(rng() % (rows + 1));
+    auto expected = b.engram_hash.Cache();
+    expected.resize(static_cast<size_t>(b.pos - rows + keep));
+    eager.RestoreVerifyStep(a, ra, keep, stream);
+    graph.RestoreVerifyStep(b, rb, keep, stream);
+    eager.UpdateDsparkKvFromTaps(a, keep, exact, stream);
+    graph.UpdateDsparkKvFromTaps(b, keep, exact, stream);
+    CHECK(a.pos == b.pos && a.mtp_pos == b.mtp_pos);
+    CHECK(a.engram_hash.Cache() == b.engram_hash.Cache());
+    CHECK(b.engram_hash.Cache() == expected);
+  }
+  for (int rows = 1; rows <= 6; ++rows) CHECK(graph.GraphHits(rows) > 0);
+  CHECK(graph.DraftGraphHits() > 0);
+  CHECK(eager.DraftGraphHits() == 0);
+
+  // Equal-length slots alternate the same shapes. They must not evict one
+  // another on every step, or a two-slot session will never replay.
+  auto left = graph.CreateState(256, true);
+  auto right = graph.CreateState(256, true);
+  const auto hits = graph.GraphHits(1), drafts = graph.DraftGraphHits();
+  for (int i = 0; i < 8; ++i) {
+    for (auto* state : {&left, &right}) {
+      const int seed = state == &left ? 19 : 29;
+      (void)graph.ProposeDsparkBlock(seed, *state, 3, 0.0f, exact, stream);
+      (void)graph.Forward({seed}, *state, false, exact, stream, nullptr, true);
+      graph.UpdateDsparkKvFromTaps(*state, 1, exact, stream);
+    }
+  }
+  CHECK(graph.GraphHits(1) - hits == 12);
+  CHECK(graph.DraftGraphHits() - drafts == 14);
+}
+
 static void TestFullModelParity(const fs::path& ckpt_dir, const char* label, bool exact_mode, hipStream_t stream) {
   const DeepseekV41Config cfg = LoadDeepseekV41Config(ckpt_dir.string());
   const int V = cfg.geom.vocab_size;
@@ -803,6 +1414,7 @@ static void TestFullModelParity(const fs::path& ckpt_dir, const char* label, boo
   CHECK(gpu_w.stream_stats.bytes_evicted >= gpu_w.stream_stats.bytes_read);
   CHECK(gpu_w.dspark.loaded);
   if (!cfg.engram_layer_ids.empty()) CHECK(gpu_w.engram_table.IsOpen());
+  if (std::string(label) == "exl3-k15-6L-engram-dspark") TestGraphReplay(gpu_w, exact_mode, stream);
 
   DeepseekV41GpuModel gpu_model(&gpu_w, /*max_batch_rows=*/32, /*max_seq_len=*/256, /*simulate_act_quant=*/true);
 
@@ -823,6 +1435,14 @@ static void TestFullModelParity(const fs::path& ckpt_dir, const char* label, boo
     auto s_b = gpu_model.Forward({195}, st_b, false, exact_mode, stream);
     CHECK(std::memcmp(p_a.data(), p_b.data(), p_a.size() * sizeof(float)) == 0);
     CHECK(std::memcmp(s_a.data(), s_b.data(), s_a.size() * sizeof(float)) == 0);
+    // A command without logits has no D2H copy to complete outstanding work.
+    // A different session may acquire the same workspace as soon as it yields.
+    auto yielding = gpu_model.CreateState(256, false);
+    auto no_head = gpu_model.Forward(prompt, yielding, false, exact_mode, stream, nullptr, false, nullptr, false);
+    CHECK(no_head.empty());
+    CHECK(hipStreamQuery(stream) == hipSuccess);
+    auto last = gpu_model.Forward({195}, yielding, false, exact_mode, stream);
+    CHECK(std::memcmp(s_a.data(), last.data(), s_a.size() * sizeof(float)) == 0);
   }
 
   // Tight no-act-quant check on pinned-router dense+engram proves core 6-layer GPU math (HC + Attn + Compressor +
@@ -1133,8 +1753,6 @@ static void TestMoeHighGridYBounds(hipStream_t stream) {
     HIP_OK(hipMemsetAsync(ws.moe_up, 0xFF, total_slots * kI * sizeof(float), stream));
     HIP_OK(hipMemsetAsync(ws.moe_act, 0xFF, total_slots * kI * sizeof(float), stream));
     HIP_OK(hipMemsetAsync(ws.moe_exp_out, 0xFF, total_slots * kH * sizeof(float), stream));
-    HIP_OK(hipMemsetAsync(ws.moe_wmma_xh_pack, 0xFF, total_slots * max_hi * sizeof(__half), stream));
-    HIP_OK(hipMemsetAsync(ws.moe_wmma_part_pack, 0xFF, total_slots * max_hi * sizeof(float), stream));
   };
 
   // Path A: Dense MoE (Dsv41MoeDenseLinearKernel + Dsv41SwigluClampedKernel, total_slots = 69,632 > 65,535).
@@ -1233,7 +1851,7 @@ static void TestMoeHighGridYBounds(hipStream_t stream) {
       CHECK(std::memcmp(h_bulk.data() + static_cast<size_t>(r) * kH, h_ref.data(), kH * sizeof(float)) == 0);
     }
 
-    // Path C: exact_mode = false (grouped WMMA + Dsv41GatherHalfRowsKernel + Dsv41ScatterF32RowsKernel at 69,632 slots).
+    // Path C: grouped WMMA must restore the original rank order across 69,632 slots.
     poison_moe();
     std::vector<float> h_wmma(static_cast<size_t>(kRows) * kH);
     gpu_detail::RunDeviceMoeSublayer(gate_proj, d_bias, nullptr, d_exl3, host_exl3, /*all_exl3=*/true,

@@ -207,21 +207,20 @@ int main(int argc, char** argv) {
       };
 
       bool dummy_draft = false;
-      // Chunked prefill yields cursor progress between 4-token chunks so the scheduler watchdog stays alive.
-      int ar_pf_chunks = 0;
-      int sp_pf_chunks = 0;
-      bool saw_cursor = false;
-      while (ar_toks.empty() && !ar_done && ++ar_pf_chunks < 16) {
-        auto pf_lines = send(R"({"op":"prefill","request_id":1})");
-        for (const auto& l : pf_lines) {
-          if (l.find("\"cursor\":4") != std::string::npos) saw_cursor = true;
+      // A 10-token prompt must yield twice. Both slots share the model workspace.
+      for (int expected : {4, 8, 10}) {
+        auto a = send(R"({"op":"prefill","request_id":1})");
+        auto b = send(R"({"op":"prefill","request_id":2})");
+        for (const auto* events : {&a, &b}) {
+          int cursor = 0;
+          CHECK(events->size() == (expected == 10 ? 2u : 1u));
+          CHECK(!events->empty() && ExtractIntField(events->back(), "cursor", cursor) && cursor == expected);
         }
-        parse(pf_lines, ar_toks, ar_done, dummy_draft);
+        parse(a, ar_toks, ar_done, dummy_draft);
+        parse(b, sp_toks, sp_done, sp_had_draft_stats);
+        CHECK(ar_toks.size() == (expected == 10 ? 1u : 0u) && sp_toks.size() == ar_toks.size());
+        if (expected != 10) CHECK(send(R"({"op":"ping"})").size() == 1u);
       }
-      while (sp_toks.empty() && !sp_done && ++sp_pf_chunks < 16) {
-        parse(send(R"({"op":"prefill","request_id":2})"), sp_toks, sp_done, sp_had_draft_stats);
-      }
-      CHECK(ar_pf_chunks >= 2 && sp_pf_chunks >= 2 && saw_cursor);
 
       int guard = 0;
       while (!ar_done && ++guard < 64) {

@@ -468,9 +468,16 @@ pub fn deepseekv41_live_workspace_bytes(
         t.saturating_mul(hc).saturating_mul(4),
         t.saturating_mul(hc).saturating_mul(4),
         t.saturating_mul(hc).saturating_mul(hc).saturating_mul(4),
+        // Four split projections and the inverse RMS for HC.
+        t.saturating_mul(hc).saturating_mul(hc + 2).saturating_mul(16),
+        t.saturating_mul(4),
         t.saturating_mul(h).max(m_rank).saturating_mul(4),
         t.saturating_mul(h).saturating_mul(4),
         t.saturating_mul(m_topk).saturating_mul(4),
+        // Selected keys, candidate blocks and counts survive the indexer phase.
+        t.saturating_mul(idx_topk.max(1)).saturating_mul(4),
+        t.saturating_mul(cfg.candidate_topk_blocks.max(1) as u64).saturating_mul(4),
+        t.saturating_mul(4),
         exl3_xh_a.saturating_mul(2),
         exl3_part_a.saturating_mul(4),
         t.saturating_mul(h).saturating_mul(4),
@@ -522,9 +529,8 @@ pub fn deepseekv41_live_workspace_bytes(
         moe_slots.saturating_mul(i_dim).saturating_mul(4),
         moe_slots.saturating_mul(h).saturating_mul(4),
         moe_slots.saturating_mul(4),
-        moe_slots.saturating_mul(MOE_BUCKET_BYTES),
-        moe_slots.saturating_mul(h.max(i_dim)).saturating_mul(2),
-        moe_slots.saturating_mul(h.max(i_dim)).saturating_mul(4),
+        // Dsv41BucketCapacity: each small-row descriptor occupies four WMMA descriptors.
+        moe_slots.max(4 * moe_slots.min(64)).saturating_mul(MOE_BUCKET_BYTES),
         t.saturating_mul(si).saturating_mul(4),
         t.saturating_mul(si).saturating_mul(4),
         t.saturating_mul(si).saturating_mul(4),
@@ -538,8 +544,46 @@ pub fn deepseekv41_live_workspace_bytes(
     persist.saturating_add(phase_engram.max(phase_attn).max(phase_moe))
 }
 
-/// Check whether a DeepSeek-V4.1-Flash serving layout fits within `budget_bytes`.
-/// Budgets the live BF16 compressed-KV / indexer-K slot footprint and phase-aliased GPU workspace.
+/// Device state uses FP32 windows and BF16 compressed banks. The virtual
+/// precision tiers above describe the pack, not the live GPU allocations.
+fn deepseekv41_live_slot_bytes(cfg: &super::formats::DeepseekV41Config, ctx: i64, mtp: bool) -> u64 {
+    let layers = cfg.num_hidden_layers.max(0) as u64;
+    let draft = if mtp { cfg.num_nextn_predict_layers.max(0) as u64 } else { 0 };
+    let hd = cfg.head_dim.max(0) as u64;
+    let ihd = cfg.index_head_dim.max(0) as u64;
+    let row = hd.saturating_mul(4);
+    let window = align_up_256(row.saturating_mul(cfg.sliding_window.max(0) as u64));
+    let mut total = window.saturating_mul(layers.saturating_add(draft));
+    // Dsv41VerifyRollback holds the original ring plus one write per verified row.
+    const VERIFY: u64 = 6;
+    if draft > 0 {
+        let delta = align_up_256(row.saturating_mul(VERIFY));
+        total = total.saturating_add(layers.saturating_mul(window.saturating_add(delta)));
+    }
+    for &src in &cfg.kv_source_layer_ids {
+        let ratio = cfg.compress_ratio(src).max(1);
+        let cap = (ctx / ratio).max(1) as u64;
+        for width in [hd, ihd] {
+            total = total.saturating_add(align_up_256(cap.saturating_mul(width).saturating_mul(2)));
+        }
+        if ratio > 1 {
+            let state = row.saturating_mul(ratio as u64);
+            let pair = align_up_256(state).saturating_mul(2);
+            total = total.saturating_add(pair);
+            if draft > 0 {
+                let steps = align_up_256(state.saturating_mul(VERIFY));
+                total = total.saturating_add(pair).saturating_add(steps.saturating_mul(2));
+            }
+        }
+    }
+    if !cfg.engram_layer_ids.is_empty() {
+        // The append-only i64 history can double its capacity on the last resize.
+        total = total.saturating_add((ctx as u64).saturating_mul(16));
+    }
+    total
+}
+
+/// Budget the live KV, rollback, Engram staging, head screen and phase-aliased GPU workspace.
 #[allow(clippy::too_many_arguments)]
 pub fn deepseekv41_layout_fits_uma(
     budget_bytes: u64,
@@ -567,15 +611,21 @@ pub fn deepseekv41_layout_fits_uma(
         return Err(u64::MAX);
     }
     let prefill = if max_prefill_rows > 0 { max_prefill_rows } else { full_ctx.min(256) };
-    let full_bytes = (full_streams as u64)
-        .saturating_mul(deepseekv41_stream_bytes_with_tier(cfg, full_ctx, include_mtp, DeepseekV41KvTier::Bf16));
-    let short_bytes = (short_streams as u64)
-        .saturating_mul(deepseekv41_stream_bytes_with_tier(cfg, short_ctx, include_mtp, DeepseekV41KvTier::Bf16));
+    let full_bytes = (full_streams as u64).saturating_mul(deepseekv41_live_slot_bytes(cfg, full_ctx, include_mtp));
+    let short_bytes = (short_streams as u64).saturating_mul(deepseekv41_live_slot_bytes(cfg, short_ctx, include_mtp));
     let workspace = deepseekv41_live_workspace_bytes(cfg, prefill, full_ctx);
+    // Each Engram layer has a pinned batch. Verify can exceed a small prefill setting.
+    let pins = (cfg.engram_layer_ids.len() as u64)
+        .saturating_mul(prefill.max(6) as u64)
+        .saturating_mul(3 * 8 * 256 * 4);
+    // Reserve Dsv41HeadScreen::Bytes() even if the optional screen falls back at load.
+    let screen = if (cfg.hidden_size, cfg.vocab_size) == (5120, 129_280) { 186_250_496 } else { 0 };
     let cache_bytes = (cache_mib as u64).saturating_mul(1u64 << 20);
     let need = weights_bytes
         .saturating_add(reserve_bytes)
         .saturating_add(workspace)
+        .saturating_add(screen)
+        .saturating_add(pins)
         .saturating_add(full_bytes)
         .saturating_add(short_bytes)
         .saturating_add(cache_bytes);

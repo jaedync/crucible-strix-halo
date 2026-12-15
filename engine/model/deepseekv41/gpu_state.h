@@ -7,27 +7,41 @@
 
 #include <algorithm>
 #include <atomic>
-#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <deque>
-#include <exception>
 #include <limits>
-#include <mutex>
 #include <stdexcept>
-#include <thread>
 #include <utility>
 #include <vector>
 
+#include "../../exl3/head_screen_policy.h"
 #include "../../gfx1151/common.h"
 #include "arena_plan.h"
 #include "config.h"
 #include "cpu_ref.h"
+#include "engram_prefetch.h"
 #include "engram_reader.h"
 #include "gpu_weights.h"
 
 namespace crucible::deepseekv41 {
+
+// The batch parser rejects grammar and top_logprobs before creating a slot.
+// An unrestricted distribution or a penalty can promote any token.
+constexpr HeadScreenHint Dsv41ScreenHint(bool exact, double temperature, int top_k, double top_p, bool penalties) {
+  if (exact || penalties) return HeadScreenHint::kExact;
+  if (temperature == 0) return HeadScreenHint::kGreedy;
+  // B=64 missed a token with positive probability at top_k=20, top_p=1.
+  // Keep wider distributions on the native head, even when top_k is set.
+  if (temperature <= 1.0 && top_k > 0 && top_k <= 20 && top_p > 0 && top_p <= 0.95) return HeadScreenHint::kTopK;
+  return HeadScreenHint::kExact;
+}
+
+// Markov bias can promote a masked token. Above three proposals the extra
+// verification round cost more than the shorter projection saved.
+constexpr int Dsv41DraftBlocks(int eligible_blocks, int proposals) {
+  return eligible_blocks && proposals <= 3 ? kHeadScreenTopBSampled : 0;
+}
 
 // RAII pinned host staging buffer with HIP_OK_CLEANUP teardown (falls back to pageable vector if hipHostMalloc fails).
 struct Dsv41PinnedHostBuf {
@@ -93,211 +107,16 @@ struct Dsv41PinnedHostBuf {
   }
 };
 
-// Parallel host helper pool (QD=8 NVMe pread) overlapping Engram fetches for L1 (during L0) and L14 (during L2..L13).
-class EngramPrefetchWorker {
- public:
-  static constexpr int kPoolThreads = 8;
+using EngramPrefetchWorker = EngramPrefetchPool<Dsv41PinnedHostBuf>;
 
-  EngramPrefetchWorker() = default;
-  ~EngramPrefetchWorker() { Stop(); }
-
-  EngramPrefetchWorker(const EngramPrefetchWorker&) = delete;
-  EngramPrefetchWorker& operator=(const EngramPrefetchWorker&) = delete;
-
-  void Start(const EngramSsdTable* table, int n_engram_layers, int n_hash_cols, int head_dim) {
-    Stop();
-    table_ = table;
-    n_engram_layers_ = n_engram_layers;
-    n_hash_cols_ = n_hash_cols;
-    head_dim_ = head_dim;
-    if (!table_ || !table_->IsOpen() || n_engram_layers_ <= 0 || n_hash_cols_ <= 0) return;
-
-    slots_.clear();
-    slots_.resize(static_cast<size_t>(n_engram_layers_));
-    stop_ = false;
-    gen_ = 0;
-    const int n_threads = std::min(kPoolThreads, std::max(1, n_hash_cols_));
-    idle_threads_ = 0;
-    workers_.reserve(static_cast<size_t>(n_threads));
-    try {
-      for (int w = 0; w < n_threads; ++w) {
-        {
-          std::lock_guard<std::mutex> lk(mu_);
-          ++idle_threads_;
-        }
-        workers_.emplace_back([this]() { ThreadMain(); });
-      }
-    } catch (...) {
-      Stop();
-      throw;
-    }
-  }
-
-  void Stop() noexcept {
-    {
-      std::lock_guard<std::mutex> lk(mu_);
-      stop_ = true;
-    }
-    cv_work_.notify_all();
-    cv_done_.notify_all();
-    for (auto& th : workers_) {
-      if (th.joinable()) th.join();
-    }
-    workers_.clear();
-    slots_.clear();
-    table_ = nullptr;
-  }
-
-  bool Active() const noexcept { return !workers_.empty(); }
-
-  // Enqueues all configured Engram layers for the current pass [seqlen, n_engram_layers, n_hash_cols].
-  // Must be called when no previous pass is still in flight.
-  void EnqueuePass(const std::vector<int64_t>& engram_hashes, int seqlen) {
-    if (!Active() || seqlen <= 0) return;
-    const size_t need_hashes = static_cast<size_t>(seqlen) * static_cast<size_t>(n_engram_layers_) *
-                               static_cast<size_t>(n_hash_cols_);
-    if (engram_hashes.size() < need_hashes) {
-      throw std::invalid_argument("deepseek_v41 engram prefetch: engram_hashes shorter than expected");
-    }
-    const size_t concat_dim = static_cast<size_t>(n_hash_cols_) * static_cast<size_t>(head_dim_);
-    const size_t per_layer_floats = static_cast<size_t>(seqlen) * concat_dim;
-    const int total_items = seqlen * n_hash_cols_;
-    {
-      std::unique_lock<std::mutex> lk(mu_);
-      cv_done_.wait(lk, [&]() { return stop_ || idle_threads_ == workers_.size(); });
-      if (stop_) return;
-      // Pre-resize all staging buffers before mutating readiness so an OOM cannot deadlock DrainAll().
-      for (int slot = 0; slot < n_engram_layers_; ++slot) {
-        slots_[static_cast<size_t>(slot)].buf.Resize(per_layer_floats * sizeof(float));
-      }
-      hashes_ = engram_hashes;
-      seqlen_ = seqlen;
-      for (int slot = 0; slot < n_engram_layers_; ++slot) {
-        SlotState& st = slots_[static_cast<size_t>(slot)];
-        st.ready = false;
-        st.err = nullptr;
-        st.total_items = total_items;
-        st.next_item.store(0, std::memory_order_relaxed);
-        st.remaining.store(total_items, std::memory_order_relaxed);
-      }
-      idle_threads_ = 0;
-      ++gen_;
-    }
-    cv_work_.notify_all();
-  }
-
-  // Blocks until NVMe pread for `engram_slot` finishes and returns pointer to [seqlen, n_hash_cols * head_dim] floats.
-  const float* WaitSlot(int engram_slot) {
-    std::unique_lock<std::mutex> lk(mu_);
-    if (engram_slot < 0 || static_cast<size_t>(engram_slot) >= slots_.size()) {
-      throw std::out_of_range("deepseek_v41 engram prefetch: invalid engram_slot");
-    }
-    cv_done_.wait(lk, [&]() { return slots_[static_cast<size_t>(engram_slot)].ready || stop_; });
-    SlotState& st = slots_[static_cast<size_t>(engram_slot)];
-    if (st.err) std::rethrow_exception(st.err);
-    if (!st.ready) {
-      throw std::runtime_error("deepseek_v41 engram prefetch: worker stopped before slot completed");
-    }
-    return reinterpret_cast<const float*>(st.buf.ptr);
-  }
-
-  // Drains any remaining enqueued slots (called on early exit/exception before reusing worker).
-  void DrainAll() noexcept {
-    if (!Active()) return;
-    std::unique_lock<std::mutex> lk(mu_);
-    cv_done_.wait(lk, [&]() { return stop_ || idle_threads_ == workers_.size(); });
-  }
-
- private:
-  struct SlotState {
-    bool ready = true;
-    int total_items = 0;
-    std::atomic<int> next_item{0};
-    std::atomic<int> remaining{0};
-    std::exception_ptr err;
-    Dsv41PinnedHostBuf buf;
-
-    SlotState() = default;
-    SlotState(SlotState&& o) noexcept
-        : ready(o.ready),
-          total_items(o.total_items),
-          next_item(o.next_item.load(std::memory_order_relaxed)),
-          remaining(o.remaining.load(std::memory_order_relaxed)),
-          err(std::move(o.err)),
-          buf(std::move(o.buf)) {}
-  };
-
-  void ThreadMain() {
-    const size_t concat_dim = static_cast<size_t>(n_hash_cols_) * static_cast<size_t>(head_dim_);
-    uint64_t my_gen = 0;
-    while (true) {
-      {
-        std::unique_lock<std::mutex> lk(mu_);
-        cv_work_.wait(lk, [&]() { return stop_ || gen_ != my_gen; });
-        if (stop_) return;
-        my_gen = gen_;
-      }
-
-      // Process slots in ascending order (slot 0 = L1 first, then slot 1 = L14) at QD=8 across all threads.
-      for (int slot = 0; slot < n_engram_layers_; ++slot) {
-        SlotState& st = slots_[static_cast<size_t>(slot)];
-        float* dst_base = reinterpret_cast<float*>(st.buf.ptr);
-        const int total = st.total_items;
-        while (true) {
-          const int item = st.next_item.fetch_add(1, std::memory_order_relaxed);
-          if (item >= total) break;
-          const int t = item / n_hash_cols_;
-          const int c = item - t * n_hash_cols_;
-          const size_t h_off = (static_cast<size_t>(t) * static_cast<size_t>(n_engram_layers_) +
-                                static_cast<size_t>(slot)) *
-                                   static_cast<size_t>(n_hash_cols_) +
-                               static_cast<size_t>(c);
-          float* dst = dst_base + static_cast<size_t>(t) * concat_dim + static_cast<size_t>(c) * static_cast<size_t>(head_dim_);
-          std::exception_ptr err;
-          try {
-            table_->LookupSingleRow(slot, hashes_[h_off], dst);
-          } catch (...) {
-            err = std::current_exception();
-          }
-          if (err) {
-            std::lock_guard<std::mutex> lk(mu_);
-            if (!st.err) st.err = err;
-          }
-          if (st.remaining.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-            {
-              std::lock_guard<std::mutex> lk(mu_);
-              st.ready = true;
-            }
-            cv_done_.notify_all();
-          }
-        }
-      }
-      {
-        std::lock_guard<std::mutex> lk(mu_);
-        ++idle_threads_;
-        if (idle_threads_ == workers_.size()) cv_done_.notify_all();
-      }
-    }
-  }
-
-  const EngramSsdTable* table_ = nullptr;
-  int n_engram_layers_ = 0;
-  int n_hash_cols_ = 0;
-  int head_dim_ = 0;
-  std::vector<std::thread> workers_;
-  std::mutex mu_;
-  std::condition_variable cv_work_;
-  std::condition_variable cv_done_;
-  bool stop_ = false;
-  uint64_t gen_ = 0;
-  size_t idle_threads_ = 0;
-  std::vector<int64_t> hashes_;
-  int seqlen_ = 0;
-  std::vector<SlotState> slots_;
-};
+inline uint64_t Dsv41NextAllocationId() noexcept {
+  static std::atomic<uint64_t> next{1};
+  return next.fetch_add(1, std::memory_order_relaxed);
+}
 
 // Persistent per-slot GPU KV, compressor, indexer, and optional DSpark MTP state in 1 contiguous UMA arena.
 struct Dsv41DeviceState {
+  uint64_t allocation_id = 0;
   int pos = 0;
   int mtp_pos = 0;
   int max_seq_len = 0;
@@ -374,6 +193,7 @@ struct Dsv41DeviceState {
 
   void Init(const DeepseekV41Config& cfg, int max_len, bool include_mtp, const std::vector<int>& engram_token_map = {}) {
     Release();
+    allocation_id = Dsv41NextAllocationId();
     const DeepseekV41Geometry& g = cfg.geom;
     max_seq_len = max_len;
     n_layers = g.num_hidden_layers;
@@ -451,6 +271,7 @@ struct Dsv41DeviceState {
 
 // Device rollback buffer for zero-replay lossless speculative verify (up to max_verify_steps tokens).
 struct Dsv41VerifyRollback {
+  uint64_t allocation_id = 0;
   int max_steps = 0;
   int saved_pos = 0;
   int steps = 0;
@@ -468,8 +289,7 @@ struct Dsv41VerifyRollback {
   std::vector<float*> step_comp_kv;     // [n_kv_sources][max_steps * r * HD]
   std::vector<float*> step_comp_sc;     // [n_kv_sources][max_steps * r * HD]
   std::vector<int> kv_src_ratios;
-  std::vector<int64_t> saved_engram_cache;
-  std::vector<int64_t> post_engram_cache;
+  size_t saved_engram_size = 0;
 
   Dsv41VerifyRollback() = default;
   ~Dsv41VerifyRollback() { Release(); }
@@ -487,8 +307,7 @@ struct Dsv41VerifyRollback {
     step_comp_kv.clear();
     step_comp_sc.clear();
     kv_src_ratios.clear();
-    saved_engram_cache.clear();
-    post_engram_cache.clear();
+    saved_engram_size = 0;
     max_steps = 0;
     saved_pos = 0;
     steps = 0;
@@ -497,6 +316,7 @@ struct Dsv41VerifyRollback {
 
   void Init(const DeepseekV41Config& cfg, int max_verify_steps) {
     Release();
+    allocation_id = Dsv41NextAllocationId();
     const DeepseekV41Geometry& g = cfg.geom;
     max_steps = std::max(1, max_verify_steps);
     n_layers = g.num_hidden_layers;
@@ -555,15 +375,22 @@ struct Dsv41MoeWmmaBucket {
   int count = 0;
 };
 
-// On-GPU small-row (rows <= 8) expert-deduplicated bucket descriptor (aliased into dead WMMA pack scratch).
+// The small-row path reuses the inactive WMMA descriptors.
 struct alignas(16) Dsv41MoeSmallBucket {
   int expert_id;
   int count;      // 1..8
   int slots[8];
 };
 
+// The same allocation holds prefill tasks or at most 64 deduplicated decode slots.
+inline size_t Dsv41BucketCapacity(size_t slots) {
+  static_assert(sizeof(Dsv41MoeSmallBucket) == 4 * sizeof(Dsv41MoeWmmaBucket));
+  return std::max(slots, 4 * std::min<size_t>(slots, 64));
+}
+
 // Reusable GPU forward/prefill/DSpark workspace in 1 contiguous UMA arena.
 struct Dsv41DeviceWorkspace {
+  uint64_t allocation_id = 0;
   int max_rows = 0;
   int max_seq_len = 0;
   int max_comp_len = 0;
@@ -634,8 +461,6 @@ struct Dsv41DeviceWorkspace {
   float* moe_exp_out = nullptr;  // [max_rows * max_topk, H]
   int* moe_wmma_order = nullptr;             // [max_rows * max_topk]
   Dsv41MoeWmmaBucket* moe_wmma_buckets = nullptr;  // [max_rows * max_topk]
-  __half* moe_wmma_xh_pack = nullptr;        // [max_rows * max_topk * max(H, I)]
-  float* moe_wmma_part_pack = nullptr;       // [max_rows * max_topk * max(H, I)]
   float* shared_gate = nullptr;  // [max_rows, shared_inter]
   float* shared_up = nullptr;    // [max_rows, shared_inter]
   float* shared_act = nullptr;   // [max_rows, shared_inter]
@@ -690,8 +515,6 @@ struct Dsv41DeviceWorkspace {
     moe_logits = moe_topk_w = moe_gate = moe_up = moe_act = moe_exp_out = nullptr;
     moe_topk_ids = moe_wmma_order = nullptr;
     moe_wmma_buckets = nullptr;
-    moe_wmma_xh_pack = nullptr;
-    moe_wmma_part_pack = nullptr;
     shared_gate = shared_up = shared_act = shared_out = nullptr;
     exl3_xh_a = exl3_xh_b = nullptr;
     exl3_part_a = exl3_part_b = nullptr;
@@ -822,9 +645,7 @@ struct Dsv41DeviceWorkspace {
     phase_moe += al(moe_slots * I * sizeof(float));
     phase_moe += al(moe_slots * H * sizeof(float));
     phase_moe += al(moe_slots * sizeof(int));
-    phase_moe += al(moe_slots * sizeof(Dsv41MoeWmmaBucket));
-    phase_moe += al(moe_slots * std::max(H, I) * sizeof(__half));
-    phase_moe += al(moe_slots * std::max(H, I) * sizeof(float));
+    phase_moe += al(Dsv41BucketCapacity(moe_slots) * sizeof(Dsv41MoeWmmaBucket));
     phase_moe += al(T * SI * sizeof(float));
     phase_moe += al(T * SI * sizeof(float));
     phase_moe += al(T * SI * sizeof(float));
@@ -839,6 +660,7 @@ struct Dsv41DeviceWorkspace {
   void Init(const DeepseekV41Config& cfg, int max_batch_rows, int max_ctx_len,
             size_t idx_score_budget_bytes = (size_t(32) << 20)) {
     Release();
+    allocation_id = Dsv41NextAllocationId();
     const DeepseekV41Geometry& g = cfg.geom;
     // Full DSpark verify evaluates [last_token, d0..d_{B-1}] = B + 1 rows.
     const size_t blk_min_sz = static_cast<size_t>(std::max(0, g.dspark_block_size)) + 1u;
@@ -982,9 +804,7 @@ struct Dsv41DeviceWorkspace {
       moe_act = alloc_t.template operator()<float>(moe_slots * I);
       moe_exp_out = alloc_t.template operator()<float>(moe_slots * H);
       moe_wmma_order = alloc_t.template operator()<int>(moe_slots);
-      moe_wmma_buckets = alloc_t.template operator()<Dsv41MoeWmmaBucket>(moe_slots);
-      moe_wmma_xh_pack = alloc_t.template operator()<__half>(moe_slots * std::max(H, I));
-      moe_wmma_part_pack = alloc_t.template operator()<float>(moe_slots * std::max(H, I));
+      moe_wmma_buckets = alloc_t.template operator()<Dsv41MoeWmmaBucket>(Dsv41BucketCapacity(moe_slots));
       shared_gate = alloc_t.template operator()<float>(T * SI);
       shared_up = alloc_t.template operator()<float>(T * SI);
       shared_act = alloc_t.template operator()<float>(T * SI);

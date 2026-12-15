@@ -53,7 +53,9 @@ __device__ __forceinline__ float Dsv41Bf16BitsToF32(uint16_t b) {
 }
 
 __global__ void __launch_bounds__(256)
-Dsv41F32ToBf16CopyKernel(const float* __restrict__ src, uint16_t* __restrict__ dst, size_t n) {
+Dsv41F32ToBf16CopyKernel(const float* __restrict__ src, uint16_t* __restrict__ dst, size_t n,
+                          const int* positions = nullptr, int ratio = 1, int width = 0) {
+  if (positions) dst += static_cast<size_t>(positions[0] / ratio) * width;
   const size_t stride = static_cast<size_t>(gridDim.x) * 256u;
   for (size_t i = static_cast<size_t>(blockIdx.x) * 256u + static_cast<size_t>(threadIdx.x); i < n; i += stride) {
     dst[i] = Dsv41F32ToBf16Bits(src[i]);
@@ -239,10 +241,11 @@ Dsv41DenseLinearF32TiledKernel(const float* __restrict__ x, const float* __restr
 
 // Vectorized native-F16 dense linear y = x @ W^T (0-ULP lossless on F16 weights, uint4 8-half coalesced loads,
 // row-invariant accumulation order across R_TILE=1..8 for exact AR == verify parity, SCRATCH=0).
-template <int R_TILE>
+template <int R_TILE, bool Selected = false>
 __global__ void __launch_bounds__(256)
 Dsv41DenseLinearF16TiledKernel(const float* __restrict__ x, const __half* __restrict__ w_f16, int rows, int in_dim,
-                               int out_dim, int round_bf16, float* __restrict__ out) {
+                               int out_dim, int round_bf16, float* __restrict__ out,
+                               const int* __restrict__ blocks = nullptr) {
   constexpr int kSxRows = (R_TILE > 1) ? R_TILE : 1;
   constexpr int kSxCols = (R_TILE > 1) ? 256 : 1;
   alignas(16) __shared__ float s_x[kSxRows][kSxCols];
@@ -251,7 +254,8 @@ Dsv41DenseLinearF16TiledKernel(const float* __restrict__ x, const __half* __rest
   const int wave = tid >> 5;
   const int n_waves = static_cast<int>(blockDim.x) >> 5;
   const int r0 = static_cast<int>(blockIdx.y) * R_TILE;
-  const int o = static_cast<int>(blockIdx.x) * n_waves + wave;
+  int o = static_cast<int>(blockIdx.x) * n_waves + wave;
+  if constexpr (Selected) o = blocks[o / 128] * 128 + o % 128;
   if (r0 >= rows) return;
   const bool valid_o = (o < out_dim);
   const int nt = (r0 + R_TILE <= rows) ? R_TILE : (rows - r0);
@@ -1020,10 +1024,12 @@ Dsv41CompressorPoolKernel(const float* __restrict__ kv_in, const float* __restri
 // into chronological `out_bank` before overwriting (for chunked prefill start_pos > 0, rows > 1).
 __global__ void __launch_bounds__(256)
 Dsv41WindowRingCopyKernel(const float* __restrict__ ring, int start_pos, int prev_len, int window_size, int head_dim,
-                          float* __restrict__ out_bank) {
+                          float* __restrict__ out_bank, const int* positions = nullptr) {
+  if (positions) start_pos = positions[0];
   const int i = static_cast<int>(blockIdx.x);
   if (i >= prev_len) return;
   const int prev_first = start_pos - prev_len;
+  if (prev_first + i < 0) return;  // Replays right-align short histories in a fixed window.
   const int slot = (prev_first + i) % window_size;
   const float* src = ring + static_cast<size_t>(slot) * static_cast<size_t>(head_dim);
   float* dst = out_bank + static_cast<size_t>(i) * static_cast<size_t>(head_dim);
@@ -1034,7 +1040,8 @@ Dsv41WindowRingCopyKernel(const float* __restrict__ ring, int start_pos, int pre
 // belong in the ring buffer so every ring slot is written by at most one block.
 __global__ void __launch_bounds__(256)
 Dsv41WindowRingWriteKernel(const float* __restrict__ cur_kv, int start_pos, int rows, int window_size, int head_dim,
-                           float* __restrict__ ring) {
+                           float* __restrict__ ring, const int* positions = nullptr) {
+  if (positions) start_pos = positions[0];
   const int keep = (rows < window_size) ? rows : window_size;
   const int i = static_cast<int>(blockIdx.x);
   if (i >= keep) return;
@@ -1049,7 +1056,9 @@ Dsv41WindowRingWriteKernel(const float* __restrict__ cur_kv, int start_pos, int 
 // Grid: (steps, n_layers), Block: 256.
 __global__ void __launch_bounds__(256)
 Dsv41WindowRingDeltaSaveKernel(const float* __restrict__ win_base, size_t win_layer_stride, float* __restrict__ rb_base,
-                               size_t rb_layer_stride, int start_pos, int steps, int window_size, int head_dim) {
+                               size_t rb_layer_stride, int start_pos, int steps, int window_size, int head_dim,
+                               const int* positions = nullptr) {
+  if (positions) start_pos = positions[0];
   const int t = static_cast<int>(blockIdx.x);
   const int layer = static_cast<int>(blockIdx.y);
   if (t >= steps) return;
@@ -1158,7 +1167,8 @@ __global__ void __launch_bounds__(256)
 Dsv41SparseAttnSplitKernel(const float* __restrict__ q, const float* __restrict__ win_bank, int win_bank_len,
                            const uint16_t* __restrict__ comp_bank, const float* __restrict__ attn_sink,
                            const int* __restrict__ topk_idxs, int rows, int n_heads, int head_dim, int n_topk,
-                           float scale, int round_bf16, float* __restrict__ out) {
+                           float scale, int round_bf16, float* __restrict__ out, const int* live_count = nullptr) {
+  if (live_count) n_topk = *live_count;
   const int bh = static_cast<int>(blockIdx.x);
   const int row = bh / n_heads;
   const int h = bh - row * n_heads;
@@ -1212,21 +1222,22 @@ Dsv41SparseAttnSplitKernel(const float* __restrict__ q, const float* __restrict_
   }
 }
 
-// Wave32 BF16 WMMA split-bank sparse attention with attn_sink (16 heads x Bc=32, head_dim == 512, 16x KV reuse!).
-// Q and window KV are BF16-rounded FP32; compressed KV is native BF16 (direct uint4 copy).
-// Requires head_dim == 512 and (n_heads % 16) == 0. Grid: (n_heads / 16, rows), Block: 256 (8 waves). SCRATCH=0.
-__global__ void __launch_bounds__(256)
+// For long prefill batches, two sets of eight waves share each 32-token KV tile.
+// Move Q from LDS to registers for that tile so the block stays below 64 KiB.
+template <int BH = 16>
+__global__ void __launch_bounds__(BH * 16)
 Dsv41SparseAttnSplitWmmaKernel(const float* __restrict__ q, const float* __restrict__ win_bank, int win_bank_len,
                                const uint16_t* __restrict__ comp_bank, const float* __restrict__ attn_sink,
                                const int* __restrict__ topk_idxs, int rows, int n_heads, int head_dim, int n_topk,
-                               float scale, int round_bf16, float* __restrict__ out) {
+                               float scale, int round_bf16, float* __restrict__ out, const int* live_count = nullptr) {
+  if (live_count) n_topk = *live_count;
 #if defined(__HIP_DEVICE_COMPILE__)
   using Bf16x16 = short __attribute__((ext_vector_type(16)));
   using F32x8 = float __attribute__((ext_vector_type(8)));
 
   constexpr int R = 512;
   constexpr int kStride = R + 8;  // 520: 16-byte aligned & bank-conflict-free LDS stride
-  constexpr int BH = 16;
+  static_assert(BH == 16 || BH == 32);
   constexpr int BC = 32;
   constexpr float kLog2E = 1.4426950408889634f;
 
@@ -1236,52 +1247,81 @@ Dsv41SparseAttnSplitWmmaKernel(const float* __restrict__ q, const float* __restr
 
   const int tid = static_cast<int>(threadIdx.x);
   const int lane = tid & 31;
-  const int warp = tid >> 5;
+  const int warp = (tid >> 5) & 7;
+  const int group = (tid >> 8) * 16;
   const int row0 = lane >> 4;
   const int col16 = lane & 15;
   const int* idxs = topk_idxs + static_cast<size_t>(row) * static_cast<size_t>(n_topk);
 
-  alignas(16) __shared__ uint16_t s_q[BH * kStride];   // 16.64 KiB
+  alignas(16) __shared__ uint16_t s_q[BH == 16 ? BH * kStride : 1];
   alignas(16) __shared__ uint16_t s_kv[BC * kStride];  // 33.28 KiB
-  alignas(16) __shared__ float s_S_part[4 * BH * BC];  //  8.19 KiB
-  alignas(16) __shared__ uint16_t s_P[BH * BC];        //  1.02 KiB
-  __shared__ int s_tok[BC];
-  __shared__ float s_m[BH];
+  alignas(16) __shared__ float s_S_part[4 * BH * BC];
+  alignas(16) __shared__ uint16_t s_P[BH * BC];
+  constexpr int kKeys = kDeepseekV41Flash.sliding_window + kDeepseekV41Flash.index_topk;
+  __shared__ int all_idx[BH == 32 ? kKeys : BC];
+  __shared__ int active;
   __shared__ float s_l[BH];
   __shared__ float s_alpha[BH];
 
-  // Load 16 query heads into BF16 LDS tile.
-  for (int i = tid; i < BH * (R / 4); i += 256) {
-    const int lh = i >> 7;
-    const int r = (i & 127) << 2;
-    const size_t qoff =
-        (static_cast<size_t>(row) * static_cast<size_t>(n_heads) + static_cast<size_t>(h0 + lh)) * static_cast<size_t>(R) +
-        static_cast<size_t>(r);
-    const float4 qv = *reinterpret_cast<const float4*>(q + qoff);
-    const uint32_t b01 = static_cast<uint32_t>(Dsv41F32ToBf16Bits(qv.x)) |
-                         (static_cast<uint32_t>(Dsv41F32ToBf16Bits(qv.y)) << 16);
-    const uint32_t b23 = static_cast<uint32_t>(Dsv41F32ToBf16Bits(qv.z)) |
-                         (static_cast<uint32_t>(Dsv41F32ToBf16Bits(qv.w)) << 16);
-    *reinterpret_cast<uint2*>(&s_q[lh * kStride + r]) = make_uint2(b01, b23);
+  Bf16x16 query[8];
+  if constexpr (BH == 32) {
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const int qh = row * n_heads + h0 + group + col16;
+      const float* src = q + qh * 512 + (warp >> 1) * 128 + i * 16;
+#pragma unroll
+      for (int j = 0; j < 16; ++j) query[i][j] = static_cast<short>(Dsv41F32ToBf16Bits(src[j]));
+    }
+  } else {
+    for (int i = tid; i < BH * (R / 4); i += 256) {
+      const int lh = i >> 7;
+      const int r = (i & 127) << 2;
+      const size_t qoff =
+          (static_cast<size_t>(row) * static_cast<size_t>(n_heads) + static_cast<size_t>(h0 + lh)) * static_cast<size_t>(R) +
+          static_cast<size_t>(r);
+      const float4 qv = *reinterpret_cast<const float4*>(q + qoff);
+      const uint32_t b01 = static_cast<uint32_t>(Dsv41F32ToBf16Bits(qv.x)) |
+                           (static_cast<uint32_t>(Dsv41F32ToBf16Bits(qv.y)) << 16);
+      const uint32_t b23 = static_cast<uint32_t>(Dsv41F32ToBf16Bits(qv.z)) |
+                           (static_cast<uint32_t>(Dsv41F32ToBf16Bits(qv.w)) << 16);
+      *reinterpret_cast<uint2*>(&s_q[lh * kStride + r]) = make_uint2(b01, b23);
+    }
   }
-  if (tid < BH) {
-    s_m[tid] = attn_sink[h0 + tid];
-    s_l[tid] = 1.0f;
-    s_alpha[tid] = 1.0f;
+  const int lh = tid >> 4;
+  float run_max = attn_sink[h0 + lh], denom = 1.0f;
+  if constexpr (BH == 32) {
+    // Cache the list once. Rows near the start of a prefill can have many
+    // fully masked trailing tiles. Such tiles leave the online state unchanged.
+    if (!tid) active = 0;
+    __syncthreads();
+    int end = 0;
+    for (int j = tid; j < n_topk; j += BH * 16) {
+      const int id = idxs[j];
+      all_idx[j] = id;
+      if (id >= 0) end = j + 1;
+    }
+    for (int s = 16; s; s >>= 1) end = max(end, __shfl_xor(end, s));
+    if (!lane) atomicMax(&active, end);
+    __syncthreads();
+    n_topk = active;
+  } else {
+    __syncthreads();
   }
-  __syncthreads();
-
   F32x8 acc_o[4] = {};
   const int wn = warp & 1;
   const int wk = warp >> 1;
 
   for (int s0 = 0; s0 < n_topk; s0 += BC) {
     const int nk = ((s0 + BC) <= n_topk) ? BC : (n_topk - s0);
-    if (tid < BC) s_tok[tid] = (tid < nk) ? idxs[s0 + tid] : -1;
-    __syncthreads();
-
+    const int* s_tok = all_idx;
+    if constexpr (BH == 32) {
+      s_tok += s0;
+    } else {
+      if (tid < BC) all_idx[tid] = tid < nk ? idxs[s0 + tid] : -1;
+      __syncthreads();
+    }
     // Load 32 KV vectors (8 BF16s per uint4) from split-bank (win_bank FP32 or comp_bank BF16).
-    for (int i = tid; i < BC * (R / 8); i += 256) {
+    for (int i = tid; i < BC * (R / 8); i += BH * 16) {
       const int c = i >> 6;
       const int r = (i & 63) << 3;
       uint4* dst4 = reinterpret_cast<uint4*>(&s_kv[c * kStride + r]);
@@ -1316,26 +1356,31 @@ Dsv41SparseAttnSplitWmmaKernel(const float* __restrict__ q, const float* __restr
     F32x8 s_acc = {};
     const int k_begin = wk * 128;
     const int c_off = wn * 16 + col16;
+#pragma unroll
     for (int kb = k_begin; kb < k_begin + 128; kb += 16) {
       Bf16x16 a, b;
-      uint4* ap = reinterpret_cast<uint4*>(&a);
-      uint4* bp = reinterpret_cast<uint4*>(&b);
-      const uint4* sq4 = reinterpret_cast<const uint4*>(&s_q[col16 * kStride + kb]);
-      const uint4* sk4 = reinterpret_cast<const uint4*>(&s_kv[c_off * kStride + kb]);
-      ap[0] = sq4[0];
-      ap[1] = sq4[1];
+      if constexpr (BH == 32) {
+        a = query[(kb - k_begin) >> 4];
+      } else {
+        auto* ap = reinterpret_cast<uint4*>(&a);
+        const auto* sq4 = reinterpret_cast<const uint4*>(&s_q[col16 * kStride + kb]);
+        ap[0] = sq4[0];
+        ap[1] = sq4[1];
+      }
+      auto* bp = reinterpret_cast<uint4*>(&b);
+      const auto* sk4 = reinterpret_cast<const uint4*>(&s_kv[c_off * kStride + kb]);
       bp[0] = sk4[0];
       bp[1] = sk4[1];
       s_acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, s_acc);
     }
 #pragma unroll
     for (int z = 0; z < 8; ++z) {
-      const int rr = row0 + 2 * z;
+      const int rr = group + row0 + 2 * z;
       s_S_part[(wk * BH + rr) * BC + c_off] = s_acc[z];
     }
     __syncthreads();
 
-    // 2. 256-thread parallel online softmax with exact attn_sink (masking kv_idx < 0 slots).
+    // 2. Parallel online softmax with exact attn_sink (masking kv_idx < 0 slots).
     {
       const int lh = tid >> 4;
       const int c0 = tid & 15;
@@ -1356,7 +1401,7 @@ Dsv41SparseAttnSplitWmmaKernel(const float* __restrict__ q, const float* __restr
       mx = fmaxf(mx, __shfl_xor(mx, 2, 16));
       mx = fmaxf(mx, __shfl_xor(mx, 1, 16));
 
-      const float m_prev = s_m[lh];
+      const float m_prev = run_max;
       const float m_new = fmaxf(m_prev, mx);
       const float alpha = exp2f((m_prev - m_new) * kLog2E);
       const float p0 = ok0 ? exp2f((v0 - m_new) * kLog2E) : 0.0f;
@@ -1368,11 +1413,9 @@ Dsv41SparseAttnSplitWmmaKernel(const float* __restrict__ q, const float* __restr
       ps += __shfl_xor(ps, 4, 16);
       ps += __shfl_xor(ps, 2, 16);
       ps += __shfl_xor(ps, 1, 16);
-      if (c0 == 0) {
-        s_alpha[lh] = alpha;
-        s_m[lh] = m_new;
-        s_l[lh] = fmaf(s_l[lh], alpha, ps);
-      }
+      if (c0 == 0) s_alpha[lh] = alpha;
+      run_max = m_new;
+      denom = fmaf(denom, alpha, ps);
     }
     __syncthreads();
 
@@ -1380,32 +1423,42 @@ Dsv41SparseAttnSplitWmmaKernel(const float* __restrict__ q, const float* __restr
 #pragma unroll
     for (int ni = 0; ni < 4; ++ni) {
 #pragma unroll
-      for (int z = 0; z < 8; ++z) acc_o[ni][z] *= s_alpha[row0 + 2 * z];
+      for (int z = 0; z < 8; ++z) acc_o[ni][z] *= s_alpha[group + row0 + 2 * z];
     }
     for (int kb = 0; kb < BC; kb += 16) {
       Bf16x16 a;
       uint4* ap = reinterpret_cast<uint4*>(&a);
-      const uint4* sp4 = reinterpret_cast<const uint4*>(&s_P[col16 * BC + kb]);
+      const uint4* sp4 = reinterpret_cast<const uint4*>(&s_P[(group + col16) * BC + kb]);
       ap[0] = sp4[0];
       ap[1] = sp4[1];
 #pragma unroll
-      for (int ni = 0; ni < 4; ++ni) {
-        const int col_r = (warp * 4 + ni) * 16 + col16;
-        Bf16x16 b;
+      // Transpose two adjacent V columns with a single set of dword loads.
+      for (int ni = 0; ni < 4; ni += 2) {
+        const int col_r = (warp * 4 + ni) * 16 + 2 * col16;
+        Bf16x16 b, c;
+        auto* bu = reinterpret_cast<uint32_t*>(&b);
+        auto* cu = reinterpret_cast<uint32_t*>(&c);
 #pragma unroll
-        for (int k = 0; k < 16; ++k) b[k] = static_cast<short>(s_kv[(kb + k) * kStride + col_r]);
+        for (int k = 0; k < 8; ++k) {
+          const auto* ptr = reinterpret_cast<const uint32_t*>(&s_kv[(kb + 2 * k) * kStride + col_r]);
+          const unsigned ev = ptr[0], od = ptr[kStride / 2];
+          bu[k] = __builtin_amdgcn_perm(od, ev, 0x05040100u);
+          cu[k] = __builtin_amdgcn_perm(od, ev, 0x07060302u);
+        }
         acc_o[ni] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, acc_o[ni]);
+        acc_o[ni + 1] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, c, acc_o[ni + 1]);
       }
     }
     __syncthreads();
   }
-
+  if ((tid & 15) == 0) s_l[lh] = denom;
+  __syncthreads();
 #pragma unroll
   for (int ni = 0; ni < 4; ++ni) {
-    const int col_r = (warp * 4 + ni) * 16 + col16;
+    const int col_r = (warp * 4 + (ni & ~1)) * 16 + 2 * col16 + (ni & 1);
 #pragma unroll
     for (int z = 0; z < 8; ++z) {
-      const int lh = row0 + 2 * z;
+      const int lh = group + row0 + 2 * z;
       const float inv_l = 1.0f / s_l[lh];
       const float v = acc_o[ni][z] * inv_l;
       const size_t dst =
@@ -1425,7 +1478,9 @@ Dsv41SparseAttnSplitWmmaKernel(const float* __restrict__ q, const float* __restr
 // Generates linear or divided integer index vectors directly on device (zero H2D hipMemcpyWithStream!).
 // mode 0: out[i] = base + i * step; mode 1: out[i] = (base + i + 1) / step.
 __global__ void __launch_bounds__(256)
-Dsv41SetSeqIntsKernel(int* __restrict__ out, int n, int base, int step, int mode) {
+Dsv41SetSeqIntsKernel(int* __restrict__ out, int n, int base, int step, int mode,
+                      const int* positions = nullptr) {
+  if (positions) base = mode == 0 ? (positions[0] / step) * step : positions[0];
   const int i = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
   if (i >= n) return;
   out[i] = (mode == 0) ? (base + i * step) : ((base + i + 1) / step);
@@ -1435,7 +1490,24 @@ Dsv41SetSeqIntsKernel(int* __restrict__ out, int n, int base, int step, int mode
 // win_mode: 0 = start_pos==0, 1 = decode (seqlen==1, start_pos>0), 2 = chunked prefill, 3 = non-causal [0..win_k-1].
 __global__ void __launch_bounds__(256)
 Dsv41BuildAttnIdxsKernel(const int* __restrict__ shared_topk_raw, int index_topk_stride, int rows, int start_pos,
-                         int W, int win_mode, int win_k, int win_bank_len, int comp_k, int* __restrict__ attn_idxs) {
+                         int W, int win_mode, int win_k, int win_bank_len, int comp_k, int* __restrict__ attn_idxs,
+                         const int* positions = nullptr, int ratio = 0, int* live_count = nullptr) {
+  int pad = 0;
+  if (positions) {
+    start_pos = positions[0];
+    const int end = start_pos + rows;
+    // Keep the original gather order, including the WMMA tile boundaries.
+    // Only the address of the first valid history row changes.
+    if (win_mode == 2 || win_mode == 3) pad = W - min(start_pos, W);
+    if (win_mode == 3) win_k -= pad;
+    if (win_mode == 2) win_k = min(end, W);
+    if (win_mode == 1 && start_pos == 0) {
+      win_mode = 0;
+      win_k = 1;
+    }
+    comp_k = ratio > 0 ? min(comp_k, end / ratio) : 0;
+    if (blockIdx.x == 0 && threadIdx.x == 0) *live_count = win_k + comp_k;
+  }
   const int t = static_cast<int>(blockIdx.x);
   if (t >= rows) return;
   const int n_topk_total = win_k + comp_k;
@@ -1461,7 +1533,7 @@ Dsv41BuildAttnIdxsKernel(const int* __restrict__ shared_topk_raw, int index_topk
       const int bp = base + j;
       idx = (bp <= cur_bank_pos) ? bp : -1;
     }
-    dst[j] = idx;
+    dst[j] = idx < 0 ? -1 : idx + pad;
   }
 
   if (comp_k > 0 && shared_topk_raw != nullptr) {
@@ -1592,19 +1664,14 @@ Dsv41RadixTopKSelectKernel(const float* __restrict__ scores, const int* __restri
       if ((key & mask) == pfx) atomicAdd(&s_hist[(key >> shift) & 0xFFu], 1u);
     }
     __syncthreads();
-    if (tid == 0) {
-      int rem = s_rem_k;
-      uint32_t chosen = 0u;
-      for (int bin = 255; bin >= 0; --bin) {
-        const int c = static_cast<int>(s_hist[bin]);
-        if (rem <= c) {
-          chosen = static_cast<uint32_t>(bin);
-          break;
-        }
-        rem -= c;
-      }
-      s_prefix |= (chosen << shift);
-      s_rem_k = rem;
+    // Scan the histogram in descending order. Exactly one lane owns rank rem.
+    const int rem = s_rem_k;
+    const int bin = 255 - tid, count = s_hist[bin];
+    int sum = 0;
+    const int end = Dsv41BlockPrefixSum256(count, s_warp, sum);
+    if (end - count < rem && rem <= end) {
+      s_prefix = pfx | (static_cast<unsigned>(bin) << shift);
+      s_rem_k = rem - (end - count);
     }
     __syncthreads();
   }
@@ -1616,14 +1683,18 @@ Dsv41RadixTopKSelectKernel(const float* __restrict__ scores, const int* __restri
   for (int base = 0; base < N; base += 256) {
     const int idx = base + tid;
     const uint32_t key = (idx < N) ? Dsv41FloatOrderKey(sc[idx]) : 0u;
-    const int is_gt = (idx < N && key > thresh) ? 1 : 0;
-    const int is_eq = (idx < N && key == thresh) ? 1 : 0;
-    int eq_tot = 0;
-    const int eq_inc = Dsv41BlockPrefixSum256(is_eq, s_warp, eq_tot);
-    const int take = is_gt || (is_eq && (eq_seen + eq_inc <= rem_eq));
-    const int emit = is_cand_blocks ? (take && (key > kNegInfKey)) : take;
-    int emit_tot = 0;
-    const int emit_inc = Dsv41BlockPrefixSum256(emit, s_warp, emit_tot);
+    const bool valid = idx < N && (!is_cand_blocks || key > kNegInfKey);
+    const int is_gt = valid && key > thresh;
+    const int is_eq = valid && key == thresh;
+    // At most 256 terms enter either half. One scan gives both independent
+    // prefixes, preserving ascending index order across a tie at the cutoff.
+    int both_tot = 0;
+    const int prefix = Dsv41BlockPrefixSum256(is_gt + (is_eq << 16), s_warp, both_tot);
+    const int eq_inc = prefix >> 16, eq_tot = both_tot >> 16;
+    const int left = max(0, rem_eq - eq_seen);
+    const bool emit = is_gt || (is_eq && eq_inc <= left);
+    const int emit_inc = (prefix & 65535) + min(eq_inc, left);
+    const int emit_tot = (both_tot & 65535) + min(eq_tot, left);
     if (emit) {
       if (is_cand_blocks) {
         dst[written + emit_inc - 1] = idx;
@@ -1744,16 +1815,9 @@ Dsv41EngramGateKernel(float* __restrict__ streams, const float* __restrict__ key
   }
 }
 
-// Same Engram gate directly on interleaved engram_kv[row, (hc+1), dim] (key = 0..hc-1, value = hc).
-__global__ void __launch_bounds__(256)
-Dsv41EngramGatePackedKernel(float* __restrict__ streams, const float* __restrict__ engram_kv,
-                            const float* __restrict__ q_weight, const float* __restrict__ k_weight,
-                            const uint8_t* __restrict__ token_mask, int rows, int hc, int dim, float eps,
-                            int round_bf16) {
-  const int idx = static_cast<int>(blockIdx.x);
-  const int row = idx / hc;
-  const int c = idx - row * hc;
-  if (row >= rows) return;
+__device__ __forceinline__ void Dsv41ApplyEngramGate(
+    float* streams, const float* engram_kv, const float* q_weight, const float* k_weight,
+    const uint8_t* token_mask, int row, int c, int hc, int dim, float eps, int round_bf16) {
   if (token_mask != nullptr && token_mask[row] == 0u) return;
 
   __shared__ float s_red[8];
@@ -1787,6 +1851,77 @@ Dsv41EngramGatePackedKernel(float* __restrict__ streams, const float* __restrict
     const float out_v = fmaf(gate, val_ptr[d], hc_ptr[d]);
     hc_ptr[d] = round_bf16 ? Dsv41RoundBf16(out_v) : out_v;
   }
+}
+
+__global__ void __launch_bounds__(256)
+Dsv41EngramGatePackedKernel(float* __restrict__ streams, const float* __restrict__ engram_kv,
+                            const float* __restrict__ q_weight, const float* __restrict__ k_weight,
+                            const uint8_t* __restrict__ token_mask, int rows, int hc, int dim, float eps,
+                            int round_bf16) {
+  const int idx = static_cast<int>(blockIdx.x);
+  if (idx < rows * hc) {
+    Dsv41ApplyEngramGate(streams, engram_kv, q_weight, k_weight, token_mask, idx / hc, idx % hc,
+                         hc, dim, eps, round_bf16);
+  }
+}
+
+// Six verify rows share the unpacked weights. Keep the same eight adjacent
+// products per lane as the one-row kernel, including the BF16 rounding point.
+__global__ void __launch_bounds__(256)
+Dsv41EngramVerifyKernel(const float* x, const __half* w, int in_dim, int hc, int dim, float* kv,
+                        float* streams, const float* qw, const float* kw, const uint8_t* mask,
+                        float eps, int* counter) {
+#if defined(__HIP_DEVICE_COMPILE__)
+  constexpr int rows = 6;
+  const int lane = threadIdx.x & 31;
+  const int col = blockIdx.x * 8 + threadIdx.x / 32;
+  const int cols = (hc + 1) * dim;
+  const __half* wr = w + static_cast<size_t>(col) * in_dim;
+  float acc[rows] = {};
+  for (int i = lane * 8; i < in_dim; i += 256) {
+    const uint4 raw = *reinterpret_cast<const uint4*>(wr + i);
+    const __half2* pairs = reinterpret_cast<const __half2*>(&raw);
+    const float2 w0 = __half22float2(pairs[0]);
+    const float2 w1 = __half22float2(pairs[1]);
+    const float2 w2 = __half22float2(pairs[2]);
+    const float2 w3 = __half22float2(pairs[3]);
+#pragma unroll
+    for (int r = 0; r < rows; ++r) {
+      const float* xr = x + static_cast<size_t>(r) * in_dim + i;
+      const float4 a = *reinterpret_cast<const float4*>(xr);
+      const float4 b = *reinterpret_cast<const float4*>(xr + 4);
+      float sum = acc[r];
+      sum = fmaf(a.x, w0.x, sum);
+      sum = fmaf(a.y, w0.y, sum);
+      sum = fmaf(a.z, w1.x, sum);
+      sum = fmaf(a.w, w1.y, sum);
+      sum = fmaf(b.x, w2.x, sum);
+      sum = fmaf(b.y, w2.y, sum);
+      sum = fmaf(b.z, w3.x, sum);
+      acc[r] = fmaf(b.w, w3.y, sum);
+    }
+  }
+#pragma unroll
+  for (int r = 0; r < rows; ++r) {
+    const float sum = Dsv41WaveSum(acc[r]);
+    if (!lane) kv[r * cols + col] = Dsv41RoundBf16(sum);
+  }
+  // The leader must not signal completion before all eight waves publish their columns.
+  __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
+  __syncthreads();
+  __shared__ bool last;
+  if (!threadIdx.x) {
+    const int n = __hip_atomic_fetch_add(counter, 1, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+    last = n + 1 == gridDim.x;
+  }
+  __syncthreads();
+  if (!last) return;
+  __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+  if (!threadIdx.x) *counter = 0;
+  for (int r = 0; r < rows; ++r) {
+    for (int c = 0; c < hc; ++c) Dsv41ApplyEngramGate(streams, kv, qw, kw, mask, r, c, hc, dim, eps, 1);
+  }
+#endif
 }
 
 // ---------------------------------------------------------------------------
@@ -2148,9 +2283,9 @@ Dsv41MoeExl3OutTransformKernel(const Dsv41DeviceExpert* __restrict__ experts, co
 
 // Coalesced double-buffered channel-staggered EXL3 mul1 GEMV body for K in {4, 5, 6}, R_MAX in {1, 6}.
 // Uses 2x b128 (K=4), 2x b128 + b64 (K=5), or 3x b128 (K=6) per 8-tile (128-elem) chunk into per-wave LDS
-// with zero inner block barriers, register-overlapped next-chunk prefetch, optional K-split S, and optional
+// with optional shared input rows for verify, overlapped next-chunk prefetch, optional K-split S, and optional
 // fused WHT128+svh+BF16 output (when S == 1). When stagger==0 && S==1, row-invariant 0-ULP across rows=1..6!
-template <int K, int R_MAX, bool FUSED_OUT>
+template <int K, int R_MAX, bool FUSED_OUT, bool SharedX = false>
 __device__ __forceinline__ void Dsv41Exl3FastGemvBody(const uint32_t* tiles, const __half* out_scale,
                                                       const __half* xh, int in_dim, int out_dim, int n_valid, int g,
                                                       int s, int S, int stagger, int round_bf16, int out_stride,
@@ -2185,7 +2320,11 @@ __device__ __forceinline__ void Dsv41Exl3FastGemvBody(const uint32_t* tiles, con
   using B128u4 = uint32_t __attribute__((ext_vector_type(4)));
   using B64u2 = uint32_t __attribute__((ext_vector_type(2)));
   uint32_t* wt_wave = s_wt + wave * kChunkDwords;
-  uint32_t* xs_wave = s_xs + wave * (R_MAX * kXChunkDwords);
+  static_assert(!SharedX || R_MAX == 6);
+  // Double buffering lets all eight waves share six rows with one barrier per short chunk.
+  const bool double_buffer = SharedX && n_chunks <= 12;
+  int bank = 0;
+  uint32_t* xs_wave = s_xs + (SharedX ? 0 : wave * R_MAX * kXChunkDwords);
   const uint32_t* ut = Dsv41UniformPtr(tiles);
   const auto rs = crucible::StreamRsrc(
       ut + (static_cast<size_t>(b) * static_cast<size_t>(A) + static_cast<size_t>(a0)) * static_cast<size_t>(kT),
@@ -2193,7 +2332,8 @@ __device__ __forceinline__ void Dsv41Exl3FastGemvBody(const uint32_t* tiles, con
   const uint32_t* xg = Dsv41UniformPtr(reinterpret_cast<const uint32_t*>(xh));
   const size_t x_row_u32 = static_cast<size_t>(A) * 8u;
 
-  const int off_c = stagger ? __builtin_amdgcn_readfirstlane((wave * 3 + g * 5 + s * 7) % n_chunks) : 0;
+  const int phase = (SharedX ? 0 : wave * 3) + g * 5 + s * 7;
+  const int off_c = stagger ? __builtin_amdgcn_readfirstlane(phase % n_chunks) : 0;
   auto c_at = [&](int ci) -> int {
     int v = ci + off_c;
     if (v >= n_chunks) v -= n_chunks;
@@ -2224,14 +2364,23 @@ __device__ __forceinline__ void Dsv41Exl3FastGemvBody(const uint32_t* tiles, con
     // Stage chunk cc's x into LDS BEFORE issuing load_chunk(c+1) so inner DecodeLane+Dot2 has ZERO VMEM loads
     // and never serializes next-chunk DRAM prefetch behind L1 global loads in the shared RDNA3 vmcnt FIFO!
     const size_t xbase = static_cast<size_t>(a0 + (cc << 3)) * 8u;
-#pragma unroll
-    for (int r = 0; r < R_MAX; ++r) {
-      if (R_MAX == 1 || r < n_valid) {
-        const B64u2 xv = reinterpret_cast<const B64u2*>(xg + static_cast<size_t>(r) * x_row_u32 + xbase)[lane];
-        reinterpret_cast<B64u2*>(xs_wave + r * kXChunkDwords)[lane] = xv;
+    if constexpr (SharedX) {
+      xs_wave = s_xs + bank * R_MAX * kXChunkDwords;
+      if (wave < n_valid) {
+        const auto* row = xg + static_cast<size_t>(wave) * x_row_u32 + xbase;
+        reinterpret_cast<B64u2*>(xs_wave + wave * kXChunkDwords)[lane] = reinterpret_cast<const B64u2*>(row)[lane];
       }
+      crucible::GemmGroupSync();
+    } else {
+#pragma unroll
+      for (int r = 0; r < R_MAX; ++r) {
+        if (R_MAX == 1 || r < n_valid) {
+          const B64u2 xv = reinterpret_cast<const B64u2*>(xg + static_cast<size_t>(r) * x_row_u32 + xbase)[lane];
+          reinterpret_cast<B64u2*>(xs_wave + r * kXChunkDwords)[lane] = xv;
+        }
+      }
+      crucible::GemmWaveSync();
     }
-    crucible::GemmWaveSync();
   };
 
   float acc[R_MAX][2];
@@ -2243,7 +2392,8 @@ __device__ __forceinline__ void Dsv41Exl3FastGemvBody(const uint32_t* tiles, con
     const int cc = c_at(c);
     store_chunk_and_xs(cc);
     if (c + 1 < n_chunks) load_chunk(c_at(c + 1));
-#pragma unroll
+    constexpr int kUnroll = SharedX ? 4 : 8;
+#pragma unroll kUnroll
     for (int f = 0; f < kChunk; ++f) {
       const uint32_t* tp = wt_wave + f * kT;
       const uint32_t w0 = tp[d0];
@@ -2266,7 +2416,9 @@ __device__ __forceinline__ void Dsv41Exl3FastGemvBody(const uint32_t* tiles, con
         }
       }
     }
-    crucible::GemmWaveSync();
+    if (SharedX && !double_buffer) crucible::GemmGroupSync();
+    else crucible::GemmWaveSync();
+    if (double_buffer) bank ^= 1;
   }
 
 #pragma unroll
@@ -2320,17 +2472,17 @@ __device__ __forceinline__ void Dsv41Exl3FastGemvBody(const uint32_t* tiles, con
 #endif
 }
 
-template <int K, int R_MAX, bool FUSED_OUT>
+template <int K, int R_MAX, bool FUSED_OUT, bool SharedX = false>
 __global__ void __launch_bounds__(256)
 Dsv41Exl3FastGemvKernel(const uint32_t* __restrict__ tiles, const __half* __restrict__ out_scale,
                         const __half* __restrict__ xh, int in_dim, int out_dim, int n_valid, int S, int stagger,
                         int round_bf16, float* __restrict__ out_or_part) {
   constexpr int kChunkDwords = 8 * crucible::TileDwords(K);
   alignas(16) __shared__ uint32_t s_wt[8 * kChunkDwords];
-  alignas(16) __shared__ uint32_t s_xs[8 * R_MAX * 64];
+  alignas(16) __shared__ uint32_t s_xs[(SharedX ? 2 : 8) * R_MAX * 64];
   const int g = static_cast<int>(blockIdx.x);
   const int s = FUSED_OUT ? 0 : static_cast<int>(blockIdx.y);
-  Dsv41Exl3FastGemvBody<K, R_MAX, FUSED_OUT>(tiles, out_scale, xh, in_dim, out_dim, n_valid, g, s, FUSED_OUT ? 1 : S,
+  Dsv41Exl3FastGemvBody<K, R_MAX, FUSED_OUT, SharedX>(tiles, out_scale, xh, in_dim, out_dim, n_valid, g, s, FUSED_OUT ? 1 : S,
                                              stagger, round_bf16, out_dim, 0, out_or_part, s_wt, s_xs);
 }
 
@@ -2706,7 +2858,7 @@ Dsv41MoeExactGemvKernel(const Dsv41DeviceExpert* __restrict__ experts, const int
 // Grid: 1, Block: 32.
 __global__ void __launch_bounds__(32)
 Dsv41MoeGroupSmallRowsKernel(const int* __restrict__ ids, int total_slots, Dsv41MoeSmallBucket* __restrict__ buckets,
-                             int* __restrict__ d_n_unique) {
+                             int* __restrict__ d_n_unique, int max_rows = 8) {
   if (threadIdx.x != 0) return;
   int n_unique = 0;
   for (int s = 0; s < total_slots; ++s) {
@@ -2714,7 +2866,7 @@ Dsv41MoeGroupSmallRowsKernel(const int* __restrict__ ids, int total_slots, Dsv41
     if (e < 0) continue;
     int found = -1;
     for (int b = 0; b < n_unique; ++b) {
-      if (buckets[b].expert_id == e && buckets[b].count < 8) {
+      if (buckets[b].expert_id == e && buckets[b].count < min(max_rows, 8)) {
         found = b;
         break;
       }
@@ -3057,45 +3209,233 @@ Dsv41MoeFastGemvMultiKernel(const Dsv41DeviceExpert* __restrict__ experts,
 #endif
 }
 
-// Grouped MoE EXL3 WMMA prefill GEMM over active expert buckets (K in {15, 2, 25, 3, 35, 4..8}).
-// Grid: ((out_dim + 63)/64, (max_bucket_rows + 31)/32, n_buckets), Block: 128.
-template <int K>
-__global__ void __launch_bounds__(128)
-Dsv41MoeGroupedWmmaKernel(const Dsv41DeviceExpert* __restrict__ experts,
-                          const Dsv41MoeWmmaBucket* __restrict__ buckets, int n_buckets,
-                          const __half* __restrict__ xh_packed, int in_dim, int out_dim, int mat_kind,
-                          float* __restrict__ part_packed) {
-  const int bi = static_cast<int>(blockIdx.z);
-  if (bi >= n_buckets) return;
-  const Dsv41MoeWmmaBucket bk = buckets[bi];
-  const int m0 = static_cast<int>(blockIdx.y) * 32;
-  if (bk.expert_id < 0 || bk.count <= 0 || m0 >= bk.count) return;
-  const Dsv41DeviceLinear lin = (mat_kind == 0) ? experts[bk.expert_id].w1
-                                : (mat_kind == 1) ? experts[bk.expert_id].w3
-                                                  : experts[bk.expert_id].w2;
-  if (__builtin_amdgcn_readfirstlane(lin.exl3_k) != K) return;
+// Verify reads each expert once for up to six rows, then transforms the result
+// before writing each slot. Decode uses distinct experts and the live split order.
+template <int K, bool Split>
+__global__ void __launch_bounds__(256) Dsv41VerifyExpertKernel(
+    const Dsv41DeviceExpert* experts, const Dsv41MoeSmallBucket* buckets, const int* n_unique,
+    const int* ids, int slots,
+    const __half* xh_a, const __half* xh_b, int in_dim, int out_dim, int is_down, float* out_a, float* out_b) {
+#if defined(__HIP_DEVICE_COMPILE__)
+  static_assert(K == 15 || K == 2);
+  constexpr int R_MAX = Split ? 1 : 6, kT = crucible::TileDwords(K), kChunk = 8;
+  constexpr int kChunkDw = kChunk * kT, kBytes = kChunkDw * 4;
+  static_assert(8 * kChunkDw >= R_MAX * 128);
+  using Words4 = uint32_t __attribute__((ext_vector_type(4)));
+  using Words2 = uint32_t __attribute__((ext_vector_type(2)));
+  alignas(16) __shared__ uint32_t s_wt[8 * kChunkDw];
+  alignas(16) __shared__ uint32_t s_xs[8 * R_MAX * 64];
+  const int tid = static_cast<int>(threadIdx.x);
+  const int lane = tid & 31;
+  const int wave = __builtin_amdgcn_readfirstlane(tid >> 5);
+  const int q = lane & 3;
+  const int A = __builtin_amdgcn_readfirstlane(in_dim >> 4);
+  const int splits = Split ? (is_down ? 2 : 4) : 1;
+  const int span = A / splits;
+  const int n_chunks = span >> 3;
+  if (n_chunks <= 0 || (span & 7) != 0) return;
+  const int n_groups = __builtin_amdgcn_readfirstlane(out_dim >> 7);
+  const int n_mat = is_down ? 1 : 2;
+  const int n_u = Split ? slots : __builtin_amdgcn_readfirstlane(*n_unique);
+  const int total_tasks = n_u * n_mat * n_groups;
+  if (total_tasks <= 0) return;
 
-  __shared__ uint32_t ws[crucible::kGemmWeightWords];
-  crucible::Exl3GemmJob j{};
-  j.tiles = Dsv41UniformPtr(lin.tiles);
-  j.x = xh_packed + static_cast<size_t>(bk.start) * static_cast<size_t>(in_dim);
-  j.partial = part_packed + static_cast<size_t>(bk.start) * static_cast<size_t>(out_dim);
-  j.row_ids = nullptr;
-  j.I = in_dim;
-  j.O = out_dim;
-  j.M = bk.count;
-  j.S = 1;
-  j.K = K;
-  j.Xrows = bk.count;
-  j.front_s = 0;
+  const crucible::LaneWindow<K> win(lane);
+  const int d0 = win.d0;
+  const int d1 = (win.d0 + 1) % kT;
+  uint32_t* wt_wave = s_wt + wave * kChunkDw;
+  uint32_t* xs_wave = s_xs + wave * R_MAX * 64;
+  const size_t xrow = static_cast<size_t>(A) * 8u;
 
-  crucible::Exl3GemmItem it{};
-  it.job = 0;
-  it.s = 0;
-  it.m0 = m0;
-  it.b0 = static_cast<int>(blockIdx.x) * 4;
+  for (int unit = blockIdx.x; unit < total_tasks * splits; unit += gridDim.x) {
+    const int task = unit / splits, split = unit % splits;
+    const int mat_grp = n_mat * n_groups;
+    const int u = task / mat_grp;
+    const int rem_t = task - u * mat_grp;
+    const int z = (is_down || rem_t < n_groups) ? 0 : 1;
+    const int grp = z ? (rem_t - n_groups) : rem_t;
+    const int e = __builtin_amdgcn_readfirstlane(Split ? ids[u] : buckets[u].expert_id);
+    const int cnt = Split ? 1 : __builtin_amdgcn_readfirstlane(buckets[u].count);
+    if (e < 0 || cnt <= 0) continue;
+    const Dsv41DeviceLinear lin = is_down ? experts[e].w2 : (z == 0 ? experts[e].w1 : experts[e].w3);
+    if (__builtin_amdgcn_readfirstlane(lin.exl3_k) != K) continue;
 
-  crucible::Exl3GemmBody<K, 2, true, false, 2, false, false, true, false>(j, it, ws);
+    int sl[R_MAX];
+#pragma unroll
+    for (int r = 0; r < R_MAX; ++r) {
+      if constexpr (Split) sl[r] = u;
+      else sl[r] = (r < cnt) ? __builtin_amdgcn_readfirstlane(buckets[u].slots[r]) : 0;
+    }
+    const uint32_t* xh_u32 = reinterpret_cast<const uint32_t*>(Dsv41UniformPtr((z == 0) ? xh_a : xh_b));
+    const int b = grp * 8 + wave;
+
+    const int offset = split * span;
+    const auto rs = crucible::StreamRsrc(Dsv41UniformPtr(lin.tiles) + (static_cast<size_t>(b) * A + offset) * kT,
+                                         static_cast<uint32_t>(span * kT * 4u));
+    // Preserve the live 4/2 partition and channel phase, including the split index.
+    const int phase = Split ? __builtin_amdgcn_readfirstlane(
+                                  (wave * 3 + grp * 5 + z * 7 + e * 3 + split) % n_chunks) : 0;
+    auto chunk_at = [&](int i) { return i + phase < n_chunks ? i + phase : i + phase - n_chunks; };
+
+    Words4 whole;
+    Words2 lo;
+    uint32_t hi;
+    auto load_w = [&](int chunk) {
+      const int so = chunk * kBytes;
+      if constexpr (K == 2) {
+        whole = __builtin_amdgcn_raw_buffer_load_b128(rs, lane * 16, so, 4);
+      } else {
+        lo = __builtin_amdgcn_raw_buffer_load_b64(rs, lane * 8, so, 4);
+        hi = __builtin_amdgcn_raw_buffer_load_b32(rs, 256 + lane * 4, so, 4);
+      }
+    };
+    auto store_chunk = [&](int cc) {
+      if constexpr (K == 2) {
+        reinterpret_cast<Words4*>(wt_wave)[lane] = whole;
+      } else {
+        reinterpret_cast<Words2*>(wt_wave)[lane] = lo;
+        wt_wave[64 + lane] = hi;
+      }
+      const size_t dbase = static_cast<size_t>(offset) * 8 + cc * 64 + lane * 2;
+#pragma unroll
+      for (int r = 0; r < R_MAX; ++r) {
+        if (r < cnt) {
+          reinterpret_cast<Words2*>(xs_wave + r * 64)[lane] =
+              *reinterpret_cast<const Words2*>(
+                  xh_u32 + static_cast<size_t>(sl[r]) * xrow + dbase);
+        }
+      }
+      crucible::GemmWaveSync();
+    };
+
+    float acc[R_MAX][2];
+#pragma unroll
+    for (int r = 0; r < R_MAX; ++r) {
+      acc[r][0] = 0.0f;
+      acc[r][1] = 0.0f;
+    }
+    load_w(chunk_at(0));
+    for (int c = 0; c < n_chunks; ++c) {
+      store_chunk(chunk_at(c));
+      if (c + 1 < n_chunks) load_w(chunk_at(c + 1));
+#pragma unroll 4
+      for (int f = 0; f < kChunk; ++f) {
+        const uint32_t* tp = wt_wave + f * kT;
+        __half2 P[4];
+        crucible::DecodeLane<K, crucible::kMulTrue16, crucible::kCbMul1>(tp[d0], tp[d1], 0u, win.shift, P);
+        const int xoff = f * 8 + q;
+#pragma unroll
+        for (int r = 0; r < R_MAX; ++r) {
+          if (r < cnt) {
+            const uint32_t* xr = xs_wave + r * 64 + xoff;
+            const uint32_t xa = xr[0];
+            const uint32_t xb = xr[4];
+            acc[r][0] = crucible::Dot2(P[0], *reinterpret_cast<const __half2*>(&xa), acc[r][0]);
+            acc[r][0] = crucible::Dot2(P[1], *reinterpret_cast<const __half2*>(&xb), acc[r][0]);
+            acc[r][1] = crucible::Dot2(P[2], *reinterpret_cast<const __half2*>(&xa), acc[r][1]);
+            acc[r][1] = crucible::Dot2(P[3], *reinterpret_cast<const __half2*>(&xb), acc[r][1]);
+          }
+        }
+      }
+      crucible::GemmWaveSync();
+    }
+
+#pragma unroll
+    for (int r = 0; r < R_MAX; ++r) {
+      if (r < cnt) {
+        acc[r][0] += __shfl_xor(acc[r][0], 1);
+        acc[r][0] += __shfl_xor(acc[r][0], 2);
+        acc[r][1] += __shfl_xor(acc[r][1], 1);
+        acc[r][1] += __shfl_xor(acc[r][1], 2);
+      }
+    }
+
+    if constexpr (Split) {
+      if (!q) {
+        const int col = b * 16 + (lane >> 2);
+        float* part = (z ? out_b : out_a) + (static_cast<size_t>(split) * slots + u) * out_dim;
+        part[col] = acc[0][0];
+        part[col + 8] = acc[0][1];
+      }
+    } else {
+      __syncthreads();
+      float* s_out = reinterpret_cast<float*>(s_wt);
+      if (q == 0) {
+        const int c0 = lane >> 2;
+#pragma unroll
+        for (int r = 0; r < R_MAX; ++r) {
+          if (r < cnt) {
+            s_out[r * 128 + wave * 16 + c0] = acc[r][0];
+            s_out[r * 128 + wave * 16 + c0 + 8] = acc[r][1];
+          }
+        }
+      }
+      __syncthreads();
+      const __half* svh = Dsv41UniformPtr(lin.out_scale);
+      const int c0 = grp * 128 + lane * 4;
+      __half sc[4];
+      crucible::LinScaleLane(svh, c0, sc);
+      float* out_base = (z == 0) ? out_a : out_b;
+      for (int r = wave; r < cnt; r += 8) {
+        const float* sr = s_out + r * 128 + lane * 4;
+        float vin[4] = {sr[0], sr[1], sr[2], sr[3]};
+        float vout[4];
+        crucible::LinOutLane<true>(vin, sc, vout);
+        const int slot = sl[r];
+        float* d = out_base + static_cast<size_t>(slot) * static_cast<size_t>(out_dim) + c0;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) d[i] = Dsv41RoundBf16(vout[i]);
+      }
+      __syncthreads();
+    }
+  }
+#endif
+}
+
+// Fused clamped SwiGLU (with route weight + BF16 rounding) and down-projection input transform.
+// Grid: ((total_slots * (inter_dim / 128) + 7) / 8), Block: 256. Exact parity with
+// Dsv41SwigluClampedKernel(round_bf16=1) followed by Dsv41MoeExl3InTransformKernel(is_down=1).
+__global__ void __launch_bounds__(256)
+Dsv41VerifySwiGluKernel(const Dsv41DeviceExpert* __restrict__ experts, const int* __restrict__ ids,
+                                const float* __restrict__ gate, const float* __restrict__ up,
+                                const float* __restrict__ route_w, int total_slots, int inter_dim, float limit,
+                                int round_bf16, __half* __restrict__ xh_down) {
+#if defined(__HIP_DEVICE_COMPILE__)
+  const int blk_per_row = inter_dim >> 7;
+  const size_t total_blks = static_cast<size_t>(total_slots) * static_cast<size_t>(blk_per_row);
+  const size_t w = static_cast<size_t>(blockIdx.x) * 8u + static_cast<size_t>(threadIdx.x >> 5);
+  if (w >= total_blks) return;
+  const int slot = static_cast<int>(w / static_cast<size_t>(blk_per_row));
+  const int blk = static_cast<int>(w - static_cast<size_t>(slot) * static_cast<size_t>(blk_per_row));
+  const int lane = static_cast<int>(threadIdx.x & 31);
+  const int c0 = blk * 128 + lane * 4;
+  const int e = __builtin_amdgcn_readfirstlane(ids[slot]);
+  if (e < 0) return;
+  const Dsv41DeviceLinear lin = experts[e].w2;
+  if (!lin.IsExl3()) return;
+  const size_t idx = static_cast<size_t>(slot) * static_cast<size_t>(inter_dim) + static_cast<size_t>(c0);
+  const float rw = (route_w != nullptr) ? route_w[slot] : 1.0f;
+  float s[4];
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    float gv = gate[idx + i];
+    float uv = up[idx + i];
+    if (limit > 0.0f) {
+      uv = fminf(fmaxf(uv, -limit), limit);
+      gv = fminf(gv, limit);
+    }
+    const float silu = gv / (1.0f + __expf(-gv));
+    const float v = rw * silu * uv;
+    s[i] = round_bf16 ? Dsv41RoundBf16(v) : v;
+  }
+  __half sc[4];
+  crucible::LinScaleLane(Dsv41UniformPtr(lin.in_scale), c0, sc);
+  float vout[4];
+  crucible::LinInLane<false, true>(s, sc, vout);
+  __half* dst = xh_down + static_cast<size_t>(slot) * static_cast<size_t>(inter_dim) + static_cast<size_t>(c0);
+#pragma unroll
+  for (int i = 0; i < 4; ++i) dst[i] = __float2half(vout[i] * crucible::kHadNorm);
+#endif
 }
 
 // Dense MoE expert fallback kernel (for synthetic dense checkpoints): processes all slots in 1 grid-strided launch.
@@ -3158,12 +3498,14 @@ Dsv41CaptureStreamMeanKernel(const float* __restrict__ streams, int rows, int hc
 // Adds markov bias to logits[vocab_size] and finds deterministic argmax (lowest index on exact tie).
 __global__ void __launch_bounds__(256)
 Dsv41AddBiasArgmaxKernel(float* __restrict__ logits, const float* __restrict__ bias, int vocab_size,
-                         int* __restrict__ out_tok) {
+                         int* __restrict__ out_tok, const int* __restrict__ blocks = nullptr, int n_blocks = 0) {
   __shared__ float s_val[8];
   __shared__ int s_idx[8];
   float best_v = -INFINITY;
   int best_i = vocab_size;
-  for (int v = static_cast<int>(threadIdx.x); v < vocab_size; v += 256) {
+  const int count = blocks ? n_blocks * 128 : vocab_size;
+  for (int j = static_cast<int>(threadIdx.x); j < count; j += 256) {
+    const int v = blocks ? blocks[j / 128] * 128 + j % 128 : j;
     const float val = (bias != nullptr) ? (logits[v] + bias[v]) : logits[v];
     logits[v] = val;
     if (val > best_v || (val == best_v && v < best_i)) {
@@ -3197,31 +3539,6 @@ Dsv41AddBiasArgmaxKernel(float* __restrict__ logits, const float* __restrict__ b
       }
     }
     *out_tok = (gi < vocab_size) ? gi : 0;
-  }
-}
-
-// Gather/scatter helpers for grouped WMMA MoE prefill packing and device-resident Markov lookup.
-__global__ void __launch_bounds__(256)
-Dsv41GatherHalfRowsKernel(const __half* __restrict__ src, const int* __restrict__ slot_order, int total_slots,
-                          int dim, __half* __restrict__ dst) {
-  const int d = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
-  if (d >= dim) return;
-  for (int row = static_cast<int>(blockIdx.y); row < total_slots; row += static_cast<int>(gridDim.y)) {
-    const int src_slot = slot_order[row];
-    dst[static_cast<size_t>(row) * static_cast<size_t>(dim) + d] =
-        src[static_cast<size_t>(src_slot) * static_cast<size_t>(dim) + d];
-  }
-}
-
-__global__ void __launch_bounds__(256)
-Dsv41ScatterF32RowsKernel(const float* __restrict__ src, const int* __restrict__ slot_order, int total_slots,
-                          int dim, float* __restrict__ dst) {
-  const int d = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
-  if (d >= dim) return;
-  for (int row = static_cast<int>(blockIdx.y); row < total_slots; row += static_cast<int>(gridDim.y)) {
-    const int dst_slot = slot_order[row];
-    dst[static_cast<size_t>(dst_slot) * static_cast<size_t>(dim) + d] =
-        src[static_cast<size_t>(row) * static_cast<size_t>(dim) + d];
   }
 }
 

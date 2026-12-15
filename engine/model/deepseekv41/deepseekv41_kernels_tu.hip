@@ -181,9 +181,9 @@ void DestroyDsv41GpuModelTu(DeepseekV41GpuModel* model) noexcept { delete model;
 std::vector<float> RunDsv41ForwardTu(DeepseekV41GpuModel& model, const std::vector<int>& input_ids,
                                      Dsv41DeviceState& st, bool full_logits, bool exact_mode, hipStream_t stream,
                                      const std::vector<uint8_t>* image_mask, bool capture_dspark_taps,
-                                     Dsv41VerifyRollback* rb, bool compute_logits = true) {
+                                     Dsv41VerifyRollback* rb, bool compute_logits, HeadScreenHint hint) {
   return model.Forward(input_ids, st, full_logits, exact_mode, stream, image_mask, capture_dspark_taps, rb,
-                       compute_logits);
+                       compute_logits, hint);
 }
 
 void RunDsv41RestoreVerifyStepTu(const DeepseekV41GpuModel& model, Dsv41DeviceState& st, const Dsv41VerifyRollback& rb,
@@ -197,8 +197,9 @@ void RunDsv41UpdateDsparkKvTu(DeepseekV41GpuModel& model, Dsv41DeviceState& st, 
 }
 
 DsparkProposal RunDsv41ProposeDsparkTu(DeepseekV41GpuModel& model, int seed_token, const Dsv41DeviceState& st,
-                                       int max_drafts, float conf_threshold, bool exact_mode, hipStream_t stream) {
-  return model.ProposeDsparkBlock(seed_token, st, max_drafts, conf_threshold, exact_mode, stream);
+                                       int max_drafts, float conf_threshold, bool exact_mode, hipStream_t stream,
+                                       HeadScreenHint hint) {
+  return model.ProposeDsparkBlock(seed_token, st, max_drafts, conf_threshold, exact_mode, stream, hint);
 }
 
 const void* Dsv41KernelTableAnchor() noexcept {
