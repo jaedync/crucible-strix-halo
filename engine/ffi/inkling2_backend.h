@@ -29,6 +29,7 @@
 #include "../model/inkling2/cpu_forward.h"
 #include "../model/inkling2/family.h"
 #include "../model/inkling2/geometry.h"
+#include "../model/inkling2/head_policy.h"
 #include "../model/inkling2/mtp_cpu_forward.h"
 #include "../model/inkling2/mtp_geometry.h"
 #include "../model/inkling2/mtp_pack.h"
@@ -39,6 +40,7 @@
 #include "../runtime/fatal.h"
 #include "../runtime/sampling.h"
 #include "../runtime/sampling_penalty.h"
+#include "../serve/phase_protocol.h"
 #include "backend.h"
 
 namespace crucible::ffi::inkling2 {
@@ -114,6 +116,14 @@ inline int ParseStrictIntArg(std::string_view sv, int min_v, int max_v, const ch
   return value;
 }
 
+inline crucible::inkling2::Inkling2Geometry SupportedGeometry(int hidden, int layers) {
+  for (const auto& g : {crucible::inkling2::kInkling2Mini, crucible::inkling2::kInkling2Tiny}) {
+    if (hidden == g.hidden && layers == g.layers) return g;
+  }
+  throw Failure(CRUCIBLE_E_CONFIG, "inkling2 plugin: unsupported Inkling 2 geometry (hidden=" +
+                                       std::to_string(hidden) + ", layers=" + std::to_string(layers) + ")");
+}
+
 // Reads hidden_size and num_hidden_layers from DIR/config.json (preferring text_config) and maps to the supported
 // compile-time Inkling 2 geometry (kInkling2Mini or kInkling2Tiny). Fails closed on unsupported geometries.
 inline crucible::inkling2::Inkling2Geometry ResolveInkling2Geometry(const std::string& dir) {
@@ -181,15 +191,7 @@ inline crucible::inkling2::Inkling2Geometry ResolveInkling2Geometry(const std::s
     throw Failure(CRUCIBLE_E_CONFIG, std::string("inkling2 plugin: malformed config.json: ") + e.what());
   }
 
-  crucible::inkling2::Inkling2Geometry g;
-  if (hidden == crucible::inkling2::kInkling2Mini.hidden && layers == crucible::inkling2::kInkling2Mini.layers) {
-    g = crucible::inkling2::kInkling2Mini;
-  } else if (hidden == crucible::inkling2::kInkling2Tiny.hidden && layers == crucible::inkling2::kInkling2Tiny.layers) {
-    g = crucible::inkling2::kInkling2Tiny;
-  } else {
-    throw Failure(CRUCIBLE_E_CONFIG, "inkling2 plugin: unsupported Inkling 2 geometry (hidden=" +
-                                         std::to_string(hidden) + ", layers=" + std::to_string(layers) + ")");
-  }
+  auto g = SupportedGeometry(hidden, layers);
   if (max_ctx > 0) {
     if (max_ctx > g.max_context) {
       throw Failure(CRUCIBLE_E_CONFIG, "inkling2 plugin: model_max_length exceeds geometry maximum");
@@ -222,7 +224,7 @@ inline int ResolveSlotContext(const OpenRequest& req, int session_context) {
   return req.slot_context;
 }
 
-inline void ValidateOpenRequest(const OpenRequest& req, int vocab, int slot_context) {
+inline void ValidateOpenRequest(const OpenRequest& req, int vocab, int slot_context, int max_route_k) {
   if (slot_context <= 0 || vocab <= 0) {
     throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "inkling2 session: invalid session geometry");
   }
@@ -253,6 +255,12 @@ inline void ValidateOpenRequest(const OpenRequest& req, int vocab, int slot_cont
   const crucible::sampling::Options opts = SamplingOptionsFromRequest(req);
   if (const std::string err = opts.Error(vocab); !err.empty()) {
     throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "inkling2 session: " + err);
+  }
+  if (const std::string err = req.phases.Error(vocab, max_route_k); !err.empty()) {
+    throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "inkling2 session: " + err);
+  }
+  if (req.phases.think_moe_end > int64_t(req.ids.size())) {
+    throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "inkling2 session: think_moe_end exceeds prompt length");
   }
   if (req.penalty_prompt > int64_t(req.ids.size())) {
     throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "inkling2 session: penalty_prompt exceeds prompt length");
@@ -333,14 +341,16 @@ inline crucible::inkling2::MtpPackSummary ValidateInkling2Draft(
   }
 }
 
-struct Inkling2HostRequest {
+// Both backends own the phase, history and route per slot. Only Commit advances them.
+template <class State>
+struct Inkling2Request {
   uint64_t id = 0;
   uint64_t slot_generation = 0;
   OpenRequest req;
-  crucible::sampling::Options sampling_opts;
-  crucible::sampling::PenaltyHistory penalties;
-  crucible::inkling2::Inkling2State state;
-  std::optional<crucible::inkling2::Inkling2MtpState> mtp_state;
+  sampling::Options sampling_opts;
+  sampling::Phase phase;
+  sampling::PenaltyHistory penalties;
+  State state;
   int generated = 0;
   int last_token = 0;
   bool prefilled = false;
@@ -351,14 +361,112 @@ struct Inkling2HostRequest {
   int64_t draft_accepted = 0;
   int64_t draft_steps = 0;
 
+  Inkling2Request(uint64_t req_id, uint64_t gen, OpenRequest r, const crucible::inkling2::Inkling2Geometry& g, int ctx)
+      : id(req_id), slot_generation(gen), req(std::move(r)), sampling_opts(SamplingOptionsFromRequest(req)),
+        phase(req.phases.Initial()),
+        penalties(sampling::RequestPenalties(req.ids, sampling_opts, req.phases, g.unpadded_vocab)), state(g, ctx) {
+    state.route = RouteFor(phase);
+  }
+
+  const sampling::Options& Active() const { return req.phases.Active(sampling_opts, phase); }
+
+  bool AllSamplers(const auto& eligible) const {
+    bool all = true;
+    req.phases.Reachable(sampling_opts, phase, [&](const auto& opts) { all = all && eligible(opts); });
+    return all;
+  }
+
+  auto HeadMode(int rows, bool enabled) const {
+    using Mode = crucible::inkling2::ForwardLogitsMode;
+    auto mode = Mode::kScreenGreedy;
+    const bool screen = AllSamplers([&](const sampling::Options& opts) {
+      const auto needed = crucible::inkling2::DecodeHeadMode(opts, rows, enabled);
+      if (needed == Mode::kScreenSampled) mode = needed;
+      return needed != Mode::kAllRows;
+    });
+    return screen ? mode : Mode::kAllRows;
+  }
+
+  // Only matched drafts precede a verified draw. A rejected suffix never changes the live phase.
+  auto DrawRows() const {
+    return [this, p = phase](size_t row, const float* logits, int vocab) mutable {
+      const auto& opts = req.phases.Active(sampling_opts, p);
+      const int tok = SampleInkling2Token(logits, vocab, opts, penalties, req.ids.size() + generated + row);
+      p = req.phases.Next(p, tok);
+      return tok;
+    };
+  }
+
+  // Device draws run in parallel. Predict each phase from the preceding drafts. Verification
+  // discards all rows after the first mismatch, including any padding in a multi-slot pass.
+  bool FillVerifyParams(std::span<const int> drafts, int rows, uint64_t* seeds, uint64_t* positions,
+                        float* temps) const {
+    bool sampled = false;
+    auto p = phase;
+    for (int i = 0; i < rows; ++i) {
+      const auto& opts = req.phases.Active(sampling_opts, p);
+      seeds[i] = opts.seed;
+      positions[i] = req.ids.size() + generated + i;
+      temps[i] = float(opts.temperature);
+      sampled |= temps[i] > 0;
+      if (size_t(i) < drafts.size()) p = req.phases.Next(p, drafts[size_t(i)]);
+    }
+    return sampled;
+  }
+
+  // A continuation can replay a routed prefix before the current (native) phase. The
+  // closing delimiter itself belongs to the native pass. Keep the stock grid when k is native.
+  void PrefillChunks(int max_rows, const auto& forward) {
+    const auto current = RouteFor(phase);
+    const auto thinking = RouteFor(sampling::Phase::Thinking);
+    const int split = thinking.top_k == current.top_k ? 0 : req.phases.think_moe_end;
+    const int length = int(req.ids.size());
+    for (int offset = 0; offset < length;) {
+      const bool prefix = offset < split;
+      state.route = prefix ? thinking : current;
+      const int k = state.route.top_k;
+      const int limit = k == state.geom.top_k ? max_rows
+                                               : crucible::inkling2::Inkling2MaxPrefillRowsForTopK(max_rows, k);
+      const int n = std::min(std::max(1, limit), (prefix ? split : length) - offset);
+      if (n == length) {
+        forward(req.ids, 0, true);
+      } else {
+        const auto first = req.ids.begin() + offset;
+        forward(std::vector<int>(first, first + n), offset, offset + n == length);
+      }
+      offset += n;
+    }
+    state.route = current;
+  }
+
+  bool MaySwitchRoute() const {
+    return phase == sampling::Phase::Thinking && req.phases.think_moe_top_k > 0 &&
+           state.route.top_k != state.geom.NativeTopK();
+  }
+
+  void Commit(int tok) {
+    if (penalties.Active()) penalties.Add(tok);
+    last_token = tok;
+    ++generated;
+    phase = req.phases.Next(phase, tok);
+    state.route = RouteFor(phase);
+  }
+
+ private:
+  crucible::inkling2::Inkling2Route RouteFor(sampling::Phase p) const {
+    const auto& g = state.geom;
+    const int k = req.phases.RouteK(p, g.top_k, g.NativeTopK());
+    // At native k, Eq. 4 and ordinary normalization use the same denominator.
+    return {k, k != g.NativeTopK() && req.phases.RouteAlpha(p, g.moe_alpha_norm)};
+  }
+};
+
+struct Inkling2HostRequest : Inkling2Request<crucible::inkling2::Inkling2State> {
+  std::optional<crucible::inkling2::Inkling2MtpState> mtp_state;
+
   Inkling2HostRequest(uint64_t req_id, uint64_t gen, OpenRequest r, const crucible::inkling2::Inkling2Geometry& g,
                       int ctx, const crucible::inkling2::Inkling2MtpWeights* mtp_w)
-      : id(req_id),
-        slot_generation(gen),
-        req(std::move(r)),
-        sampling_opts(SamplingOptionsFromRequest(req)),
-        penalties(crucible::sampling::RequestPenalties(req.ids, sampling_opts, g.unpadded_vocab)),
-        state(g, ctx) {
+      : Inkling2Request(req_id, gen, std::move(r), g, ctx) {
     if (mtp_w && req.spec > 0 && ctx <= mtp_w->geom.max_context) {
       mtp_state.emplace(mtp_w->geom, ctx);
     }
@@ -390,7 +498,7 @@ class Inkling2HostSession final : public SessionBackend {
       throw Failure(CRUCIBLE_E_REFUSED, "inkling2 host session: all slots are busy");
     }
     const int slot_ctx = ResolveSlotContext(request, info_.context);
-    ValidateOpenRequest(request, weights_.geom.unpadded_vocab, slot_ctx);
+    ValidateOpenRequest(request, weights_.geom.unpadded_vocab, slot_ctx, weights_.geom.MaxRouteK());
     if (requests_.contains(id)) {
       throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "inkling2 host session: duplicate request id");
     }
@@ -423,21 +531,24 @@ class Inkling2HostSession final : public SessionBackend {
     try {
       mutated = true;
       std::optional<crucible::inkling2::Inkling2TapCollector> taps;
-      std::function<void(int, const std::vector<float>&)> on_app_cb;
-      if (mtp_weights_ && r.mtp_state) {
-        taps.emplace(mtp_weights_->geom, int(r.req.ids.size()));
-        on_app_cb = [&](int app_idx, const std::vector<float>& h) {
-          taps->RecordApp(app_idx, h, 0, int(r.req.ids.size()));
-        };
-      }
-      const auto logits =
-          crucible::inkling2::ForwardTokens(weights_, r.req.ids, &r.state, /*bf16_act_rounding=*/false, on_app_cb);
+      if (mtp_weights_ && r.mtp_state) taps.emplace(mtp_weights_->geom, int(r.req.ids.size()));
+      std::vector<float> logits;
+      r.PrefillChunks(int(r.req.ids.size()), [&](const auto& slice, int offset, bool last) {
+        std::function<void(int, const std::vector<float>&)> on_app_cb;
+        if (taps) {
+          on_app_cb = [&](int app_idx, const std::vector<float>& h) {
+            taps->RecordApp(app_idx, h, offset, int(slice.size()));
+          };
+        }
+        auto rows = crucible::inkling2::ForwardTokens(weights_, slice, &r.state, false, on_app_cb);
+        if (last) logits = std::move(rows);
+      });
       if (mtp_weights_ && r.mtp_state && taps) {
         crucible::inkling2::WarmMtpContext(*mtp_weights_, taps->Data(), int(r.req.ids.size()), &(*r.mtp_state));
       }
       r.prefill_seconds = std::max(0.0, SteadyNowSeconds() - t0);
       const int vocab = weights_.geom.unpadded_vocab;
-      const float* last_row = logits.data() + (r.req.ids.size() - 1) * size_t(vocab);
+      const float* last_row = logits.data() + logits.size() - vocab;
       last_logits_->assign(last_row, last_row + vocab);
       r.prefilled = true;
       return EmitSampled(r, last_row, vocab);
@@ -520,7 +631,7 @@ class Inkling2HostSession final : public SessionBackend {
     if (!r.prefilled) {
       throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "inkling2 host session: request not prefilled");
     }
-    if (!mtp_weights_ || !r.mtp_state || r.req.spec <= 0) {
+    if (!mtp_weights_ || !r.mtp_state || r.req.spec <= 0 || r.MaySwitchRoute()) {
       return Step({id});
     }
     if (r.req.spec > crucible::inkling2::kInkling2MaxSpecDrafts) {
@@ -536,10 +647,7 @@ class Inkling2HostSession final : public SessionBackend {
     bool mutated = false;
     try {
       mutated = true;
-      const uint64_t base_pos = uint64_t(r.req.ids.size()) + uint64_t(r.generated);
-      auto draw_row = [&](size_t row, const float* row_logits, int vocab) -> int {
-        return SampleInkling2Token(row_logits, vocab, r.sampling_opts, r.penalties, base_pos + uint64_t(row));
-      };
+      auto draw_row = r.DrawRows();
       auto add_prov = [&](int tok) {
         if (r.penalties.Active()) r.penalties.Add(tok);
       };
@@ -568,9 +676,7 @@ class Inkling2HostSession final : public SessionBackend {
       Events out;
       out.reserve(res.verified_tokens.size() + (res.done ? 1 : 0));
       for (int tok : res.verified_tokens) {
-        if (r.penalties.Active()) r.penalties.Add(tok);
-        r.last_token = tok;
-        ++r.generated;
+        r.Commit(tok);
         Event tok_ev;
         tok_ev.kind = CRUCIBLE_EVENT_TOKEN;
         tok_ev.request_id = r.id;
@@ -644,10 +750,8 @@ class Inkling2HostSession final : public SessionBackend {
       return out;
     }
     const uint64_t draw_pos = uint64_t(r.req.ids.size()) + uint64_t(r.generated);
-    const int tok = SampleInkling2Token(row_logits, vocab, r.sampling_opts, r.penalties, draw_pos);
-    if (r.penalties.Active()) r.penalties.Add(tok);
-    r.last_token = tok;
-    ++r.generated;
+    const int tok = SampleInkling2Token(row_logits, vocab, r.Active(), r.penalties, draw_pos);
+    r.Commit(tok);
     const bool hit_default_eos = r.req.default_stop && tok == weights_.geom.eos;
     const bool hit_stop_id = std::find(r.req.stop_ids.begin(), r.req.stop_ids.end(), tok) != r.req.stop_ids.end();
     const bool stopped = hit_default_eos || hit_stop_id;
@@ -791,8 +895,10 @@ inline bool IsValidTenantHex64(std::string_view sv) noexcept {
   return true;
 }
 
-inline OpenRequest ParseInkling2ServeRequest(std::string_view json_obj, int vocab) {
+inline OpenRequest ParseInkling2ServeRequest(std::string_view json_obj, int vocab,
+                                             int max_route_k = crucible::inkling2::kInkling2Mini.MaxRouteK()) {
   st::Scanner s(json_obj, "inkling2-request", /*recover=*/true);
+  crucible::PhaseParser phases;
   OpenRequest req;
   req.max_tokens = 32;
   req.default_stop = true;
@@ -867,8 +973,8 @@ inline OpenRequest ParseInkling2ServeRequest(std::string_view json_obj, int voca
         throw std::runtime_error("ablate requires CRUCIBLE_ABLATE_MODE=request");
       }
       req.ablate = (v == 1);
-    } else if (key == "images" || key == "constraint" || key == "constraint_from" || key == "output_sampling" ||
-               key == "think_end_id" || key == "in_thinking" || key == "top_logprobs" ||
+    } else if (phases.Read(key, s)) {
+    } else if (key == "images" || key == "constraint" || key == "constraint_from" || key == "top_logprobs" ||
                key == "ablate_id" || key == "loop_passes" || key == "loop_id" || key == "lora_ids" ||
                key == "steer_ids") {
       s.Skip();
@@ -883,17 +989,22 @@ inline OpenRequest ParseInkling2ServeRequest(std::string_view json_obj, int voca
   if (req.max_tokens <= 0) {
     throw std::runtime_error("inkling2 serve: max_tokens must be positive");
   }
-  if (const std::string err = SamplingOptionsFromRequest(req).Error(vocab); !err.empty()) {
-    throw std::runtime_error(err);
+  const auto base = SamplingOptionsFromRequest(req);
+  if (const std::string err = base.Error(vocab); !err.empty()) throw std::runtime_error(err);
+  phases.Apply(req.phases, base, vocab, max_route_k);
+  if (req.phases.think_moe_end > int64_t(req.ids.size())) {
+    throw std::runtime_error("think_moe_end exceeds prompt length");
   }
   if (req.penalty_prompt > int64_t(req.ids.size())) {
     throw std::runtime_error("penalty_prompt must be -1 or a prompt length");
   }
   if (req.ablate) req.tenant = crucible::AblatedTenant(req.tenant);
+  req.tenant = crucible::PhaseTenant(req.tenant, req.phases);
   return req;
 }
 
-inline Inkling2ServeCommand ParseInkling2BatchCommand(std::string_view line, int vocab) {
+inline Inkling2ServeCommand ParseInkling2BatchCommand(std::string_view line, int vocab,
+                                                      int max_route_k = crucible::inkling2::kInkling2Mini.MaxRouteK()) {
   Inkling2ServeCommand cmd;
   std::set<std::string> fields;
   std::string raw_request;
@@ -943,7 +1054,7 @@ inline Inkling2ServeCommand ParseInkling2BatchCommand(std::string_view line, int
       throw std::runtime_error("open requires a positive request_id and request object");
     }
     try {
-      cmd.open_req = ParseInkling2ServeRequest(raw_request, vocab);
+      cmd.open_req = ParseInkling2ServeRequest(raw_request, vocab, max_route_k);
     } catch (const std::exception& e) {
       cmd.open_error = e.what();
     }
@@ -1101,6 +1212,7 @@ class Inkling2HostServe final : public ServeBackend {
       throw ServeEnded(f.Status(), 2, f.what());
     }
     info_ = engine_->Info();
+    max_route_k_ = SupportedGeometry(info_.hidden, info_.layers).MaxRouteK();
     if (short_streams > 0 && (short_ctx <= 0 || short_ctx >= info_.context)) {
       throw ServeEnded(CRUCIBLE_E_INVALID_ARGUMENT, 2, "inkling2 serve: --short-ctx must be below --ctx");
     }
@@ -1120,6 +1232,7 @@ class Inkling2HostServe final : public ServeBackend {
              ",\"eos\":" + std::to_string(info_.eos) + ",\"layers\":" + std::to_string(info_.layers) +
              ",\"streams\":" + std::to_string(streams_) + ",\"prefill_rows\":" + std::to_string(info_.prefill_rows) +
              ",\"slot_contexts\":" + slot_ctxs + (info_.ablate_request ? ",\"ablate_request\":1" : "") +
+             ",\"output_sampling\":1,\"tool_sampling\":1,\"think_moe_top_k_max\":" + std::to_string(max_route_k_) +
              ",\"ping\":true,\"cache_tail\":false,\"line_bytes\":" +
              std::to_string(kInkling2ServeLineBytes) + ",\"model\":{\"arch\":\"inkling2_loop\",\"vocab\":" +
              std::to_string(info_.vocab) + ",\"eos\":" + std::to_string(info_.eos) + ",\"layers\":" +
@@ -1137,7 +1250,7 @@ class Inkling2HostServe final : public ServeBackend {
       if (line.size() > size_t(kInkling2ServeLineBytes)) {
         throw std::runtime_error("request exceeds the serve JSON-line limit");
       }
-      const Inkling2ServeCommand cmd = ParseInkling2BatchCommand(line, info_.vocab);
+      const Inkling2ServeCommand cmd = ParseInkling2BatchCommand(line, info_.vocab, max_route_k_);
       op = cmd.op;
       if (op == "ping") {
         sink_(FormatBatchEndJson(op, std::nullopt, SteadyNowSeconds() - start_s));
@@ -1169,7 +1282,7 @@ class Inkling2HostServe final : public ServeBackend {
         }
         const int slot_ctx = slot_contexts_[size_t(slot_idx)];
         req.slot_context = slot_ctx;
-        ValidateOpenRequest(req, info_.vocab, slot_ctx);
+        ValidateOpenRequest(req, info_.vocab, slot_ctx, max_route_k_);
         events = session_->Open(cmd.request_id, req);
         slot_busy_[size_t(slot_idx)] = true;
         active_[cmd.request_id] = ActiveSlot{slot_idx, slot_ctx, req.ids.size()};
@@ -1261,6 +1374,7 @@ class Inkling2HostServe final : public ServeBackend {
 
   LineSink sink_;
   int streams_ = 1;
+  int max_route_k_ = 0;
   bool ended_ = false;
   EngineInfo info_;
   std::unique_ptr<EngineBackend> engine_;
