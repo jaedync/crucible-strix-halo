@@ -92,11 +92,11 @@ std::vector<float> ExactExl3Reference(const uint32_t* d_tiles, const __half* d_s
 
   const size_t lds = static_cast<size_t>(R) * static_cast<size_t>(I) * sizeof(__half);
   switch (R) {
-    case 1: LinGemvKernel<1, 6, true><<<n_blocks, 256, lds>>>(d_job, d_items, n_blocks); break;
-    case 2: LinGemvKernel<2, 6, true><<<n_blocks, 256, lds>>>(d_job, d_items, n_blocks); break;
-    case 3: LinGemvKernel<3, 6, true><<<n_blocks, 256, lds>>>(d_job, d_items, n_blocks); break;
-    case 4: LinGemvKernel<4, 6, true><<<n_blocks, 256, lds>>>(d_job, d_items, n_blocks); break;
-    case 8: LinGemvKernel<8, 6, true><<<n_blocks, 256, lds>>>(d_job, d_items, n_blocks); break;
+    case 1: LinGemvKernel<1, kMaxWideDecodeK, true><<<n_blocks, 256, lds>>>(d_job, d_items, n_blocks); break;
+    case 2: LinGemvKernel<2, kMaxWideDecodeK, true><<<n_blocks, 256, lds>>>(d_job, d_items, n_blocks); break;
+    case 3: LinGemvKernel<3, kMaxWideDecodeK, true><<<n_blocks, 256, lds>>>(d_job, d_items, n_blocks); break;
+    case 4: LinGemvKernel<4, kMaxWideDecodeK, true><<<n_blocks, 256, lds>>>(d_job, d_items, n_blocks); break;
+    case 8: LinGemvKernel<8, kMaxWideDecodeK, true><<<n_blocks, 256, lds>>>(d_job, d_items, n_blocks); break;
     default: std::abort();
   }
   LinOutKernel<<<(static_cast<int>(h_out.size()) + 7) / 8, 256>>>(d_job, d_out_items, static_cast<int>(h_out.size()));
@@ -287,7 +287,8 @@ void TestSelectRescoredAndArgmaxParity() {
   std::vector<float> h_full(static_cast<size_t>(R) * V, -1e9f);
 
   for (int r = 0; r < R; ++r) {
-    // Pick distinct non-contiguous blocks with realistic peaked logit range (background [-25, -5], 32 peaks [6, 18]).
+    // Pick distinct non-contiguous blocks with realistic peaked logit range: background [-25, -5] and
+    // 96 distinct-shard peaks in [4.7, 18.0] so k=64 with margin=4.0 stays cleanly above the noise floor.
     for (int s = 0; s < top_b; ++s) {
       const int g = (s * 29 + r * 7) % (V / 128);
       h_chosen[r * top_b + s] = g;
@@ -297,11 +298,11 @@ void TestSelectRescoredAndArgmaxParity() {
         h_full[static_cast<size_t>(r) * V + g * 128 + j] = v;
       }
     }
-    for (int p = 0; p < 32; ++p) {
+    for (int p = 0; p < 96; ++p) {
       const int s = (p * 3 + r) % top_b;
-      const int j = (p * 17 + 5) & 127;
+      const int j = (p * 7 + 5) & 127;
       const int g = h_chosen[r * top_b + s];
-      const float v = 18.0f - static_cast<float>(p) * 0.45f;
+      const float v = 18.0f - static_cast<float>(p) * 0.14f;
       h_rescored[(r * top_b + s) * 128 + j] = v;
       h_full[static_cast<size_t>(r) * V + g * 128 + j] = v;
     }
