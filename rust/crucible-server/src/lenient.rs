@@ -144,10 +144,7 @@ pub fn window_refusal(body: &Dict) -> Option<ApiError> {
         Err(e) => return Some(e),
     };
     let windowed = crate::api::PENALTY_FIELDS;
-    let out = match body.get("output_sampling") {
-        Some(Value::Dict(d)) => Some(d),
-        _ => None,
-    };
+    let phases = [controls.get("output_sampling"), controls.get("tool_sampling")];
     let non_neutral = |v: Option<&Value>, n: f64| match v {
         Some(Value::Int(i)) => *i as f64 != n,
         Some(Value::Float(x)) => *x != n,
@@ -156,7 +153,9 @@ pub fn window_refusal(body: &Dict) -> Option<ApiError> {
     };
     let active: Vec<&str> = windowed
         .iter()
-        .filter(|(f, n)| non_neutral(controls.get(*f), *n) || out.is_some_and(|d| non_neutral(d.get(*f), *n)))
+        .filter(|(f, n)| {
+            non_neutral(controls.get(*f), *n) || phases.iter().flatten().any(|phase| non_neutral(phase.get(f), *n))
+        })
         .map(|(f, _)| *f)
         .collect();
     let first = active.first()?;

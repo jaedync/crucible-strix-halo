@@ -261,6 +261,7 @@ pub fn extend(
     };
     let mut options = Dict::new();
     options.insert("log_turn".into(), Value::Bool(false));
+    service.phase_options(&job_request, &mut options);
     let job = match service.backend.submit(&ids, &job_request, &options) {
         Ok(job) => job,
         Err(fail) => {

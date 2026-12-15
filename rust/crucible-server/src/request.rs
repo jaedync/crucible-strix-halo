@@ -13,7 +13,7 @@ pub const fn default_mtp_window(qwen4: bool) -> i64 {
     if qwen4 { 0 } else { MTP_WINDOW }
 }
 
-/// Output-phase sampling options applied after the </think> token boundary (issue #17).
+/// Resolved output or tool sampling parameters, including inherited fields.
 #[derive(Clone, Debug, PartialEq)]
 pub struct OutputSampling {
     pub temperature: f64,
@@ -118,12 +118,17 @@ pub struct Request {
     pub frequency_penalty: f64,
     pub repetition_penalty: f64,
     pub penalty_prompt: Option<i64>,
-    /// frozenset of field names; not part of equality in Python.
+    /// Explicit overrides to retain if planning skips thinking. Phase fields include the object name.
     pub supplied_sampling: Vec<String>,
     /// Phase-dependent output sampling applied after </think>. None keeps single-phase behavior unchanged.
     pub output_sampling: Option<OutputSampling>,
     /// True when the client sent an explicit output_sampling dict (false when filled by a preset).
     pub supplied_output_sampling: bool,
+    pub tool_sampling: Option<OutputSampling>,
+    pub think_moe_top_k: Option<i64>,
+    pub think_moe_alpha_norm: bool,
+    /// The original prompt length on a continuation. Never scan user tokens for phase changes.
+    pub phase_prompt: Option<i64>,
     /// Continuation phase override: None = infer from first job, Some(true/false) = explicit continuation state.
     pub in_thinking: Option<bool>,
 }
@@ -178,6 +183,10 @@ impl Request {
             supplied_sampling: vec![],
             output_sampling: None,
             supplied_output_sampling: false,
+            tool_sampling: None,
+            think_moe_top_k: None,
+            think_moe_alpha_norm: false,
+            phase_prompt: None,
             in_thinking: None,
         }
     }
@@ -186,7 +195,55 @@ impl Request {
         self.kind == "chat"
     }
 
-    /// Every field as a dict with the Python names and order (the RPC form; the adapter makes a Request of it).
+    pub(crate) fn phased(&self) -> bool {
+        self.output_sampling.is_some() || self.tool_sampling.is_some() || self.think_moe_top_k.is_some()
+    }
+
+    pub(crate) fn penalized(&self) -> bool {
+        self.presence_penalty != 0.0
+            || self.frequency_penalty != 0.0
+            || self.repetition_penalty != 1.0
+            || self.output_sampling.as_ref().is_some_and(OutputSampling::penalized)
+            || self.tool_sampling.as_ref().is_some_and(OutputSampling::penalized)
+    }
+
+    pub(crate) fn base_sampling(&self) -> OutputSampling {
+        OutputSampling {
+            temperature: self.temperature,
+            top_k: self.top_k,
+            top_p: self.top_p,
+            min_p: self.min_p,
+            presence_penalty: self.presence_penalty,
+            frequency_penalty: self.frequency_penalty,
+            repetition_penalty: self.repetition_penalty,
+        }
+    }
+
+    /// The planner can replace the base defaults and remove the output preset together.
+    /// Explicit overrides must win even if their values matched the previous defaults.
+    pub(crate) fn rebase_phase_sampling(&mut self) {
+        let mut active = self.base_sampling();
+        for (prefix, phase) in
+            [("output_sampling.", &mut self.output_sampling), ("tool_sampling.", &mut self.tool_sampling)]
+        {
+            let Some(phase) = phase else { continue };
+            for key in self.supplied_sampling.iter().filter_map(|name| name.strip_prefix(prefix)) {
+                match key {
+                    "temperature" => active.temperature = phase.temperature,
+                    "top_k" => active.top_k = phase.top_k,
+                    "top_p" => active.top_p = phase.top_p,
+                    "min_p" => active.min_p = phase.min_p,
+                    "presence_penalty" => active.presence_penalty = phase.presence_penalty,
+                    "frequency_penalty" => active.frequency_penalty = phase.frequency_penalty,
+                    "repetition_penalty" => active.repetition_penalty = phase.repetition_penalty,
+                    _ => {}
+                }
+            }
+            *phase = active.clone();
+        }
+    }
+
+    /// Preserve the legacy RPC field order and omit unused phase extensions.
     pub fn to_value(&self) -> Value {
         fn opt_i(v: Option<i64>) -> Value {
             v.map(Value::Int).unwrap_or(Value::Null)
@@ -194,7 +251,7 @@ impl Request {
         fn opt_s(v: &Option<String>) -> Value {
             v.as_ref().map(|s| Value::Str(s.clone())).unwrap_or(Value::Null)
         }
-        let d: Dict = dict! {
+        let mut d: Dict = dict! {
             "kind" => &self.kind,
             "model" => &self.model,
             "max_tokens" => self.max_tokens,
@@ -243,6 +300,16 @@ impl Request {
             "supplied_output_sampling" => self.supplied_output_sampling,
             "in_thinking" => self.in_thinking.map(Value::Bool).unwrap_or(Value::Null),
         };
+        if let Some(prompt) = self.phase_prompt {
+            d.insert("phase_prompt".into(), Value::Int(prompt));
+        }
+        if let Some(tool) = &self.tool_sampling {
+            d.insert("tool_sampling".into(), tool.to_value());
+        }
+        if let Some(k) = self.think_moe_top_k {
+            d.insert("think_moe_top_k".into(), Value::Int(k));
+            d.insert("think_moe_alpha_norm".into(), Value::Bool(self.think_moe_alpha_norm));
+        }
         Value::Dict(d)
     }
 
@@ -329,13 +396,17 @@ impl Request {
                         .map(|s| s.as_str().map(str::to_string).ok_or_else(bad))
                         .collect::<Result<_, _>>()?
                 }
-                "output_sampling" => {
-                    r.output_sampling = match v {
+                "output_sampling" | "tool_sampling" => {
+                    let phase = if k == "output_sampling" { &mut r.output_sampling } else { &mut r.tool_sampling };
+                    *phase = match v {
                         Value::Null => None,
                         Value::Dict(od) => Some(OutputSampling::from_value(od)?),
                         _ => return Err(bad()),
                     }
                 }
+                "phase_prompt" => r.phase_prompt = opt_int()?,
+                "think_moe_top_k" => r.think_moe_top_k = opt_int()?,
+                "think_moe_alpha_norm" => r.think_moe_alpha_norm = boolean()?,
                 "supplied_output_sampling" => r.supplied_output_sampling = boolean()?,
                 "in_thinking" => r.in_thinking = if v.is_null() { None } else { Some(boolean()?) },
                 other => return Err(format!("Request has no field {other}")),

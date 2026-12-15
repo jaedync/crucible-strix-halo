@@ -52,6 +52,7 @@ fn text(job: &SchedJob) -> Option<Ids<'_>> {
 fn common_rows(a: &SchedJob, b: &SchedJob, limit: usize, grid: usize) -> usize {
     // Each Batch has one loaded model, numerics mode, grid and cache. Compare the per-turn state here.
     if a.spec() != b.spec()
+        || a.thinking_routes() != b.thinking_routes()
         || ["tenant", "mtp_prefix", "model", "exact"].iter().any(|key| {
             match (a.payload.fields.get(*key), b.payload.fields.get(*key)) {
                 (None, None) => false,
@@ -138,6 +139,33 @@ mod tests {
             other.insert(key.into(), value);
             assert_eq!(common_rows(&a, &SchedJob::new(other), 4, 2), 0, "{key}");
         }
+    }
+
+    #[test]
+    fn a_routing_change_separates_slot_and_shared_prefix_keys() {
+        let make = |k: i64, alpha: i64, thinking: i64| {
+            let mut fields = crate::dict! {"ids" => ints(&[1, 2, 3, 4, 5]), "max_tokens" => 1_i64};
+            if k != 0 {
+                fields.insert("think_moe_top_k".into(), Value::Int(k));
+                fields.insert("think_moe_alpha_norm".into(), Value::Int(alpha));
+                fields.insert("in_thinking".into(), Value::Int(thinking));
+            }
+            SchedJob::new(fields)
+        };
+        let producer = make(16, 1, 1);
+        for other in [make(0, 0, 0), make(8, 1, 1), make(16, 0, 1), make(16, 1, 0)] {
+            assert_eq!(common_rows(&producer, &other, 4, 2), 0);
+            assert_ne!(Batch::job_session_key(&producer), Batch::job_session_key(&other));
+        }
+        let closed = make(16, 1, 0);
+        let mut resumed = closed.payload.clone();
+        resumed.insert("think_moe_end".into(), Value::Int(2));
+        let resumed = SchedJob::new(resumed);
+        assert_eq!(common_rows(&closed, &resumed, 4, 2), 0);
+        assert_ne!(Batch::job_session_key(&closed), Batch::job_session_key(&resumed));
+        let same = make(16, 1, 1);
+        assert_eq!(common_rows(&producer, &same, 4, 2), 4);
+        assert_eq!(Batch::job_session_key(&producer), Batch::job_session_key(&same));
     }
 
     proptest! {
