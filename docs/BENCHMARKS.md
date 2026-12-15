@@ -39,7 +39,8 @@ See the [release notes](../CHANGELOG.md#v04430-2026-12-15) for continuation qual
 
 Each trial combined 158 decode tokens from two 80-token replies. The first token of each reply counts toward prefill.
 We used the Merkle tree and HIP prompts with thinking off. Sampling used temperature 1, top-p 0.95, top-k 0 and fixed seeds.
-The median paired changes ranged from −0.17% to +0.52%. All 5,760 IDs matched across builds at the same width.
+The sampled AR median was 20.845445 tok/s before display rounding. Direct rounding gives 20.85 at two decimal places and 20.8 at one.
+The median paired changes ranged from -0.17% to +0.52%. All 5,760 IDs matched across builds at the same width.
 
 ## DeepSeek-V4.1-Flash v0.44.28
 

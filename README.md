@@ -74,7 +74,7 @@ See [Benchmarks](docs/BENCHMARKS.md) for the prompts, sampling settings, power a
 
 <sub>As of v0.44.28 (Dec 15, 2026): Radeon 8060S, ROCm 10.2, performance profile.</sub>
 
-[Chart data](docs/results.json) · [DeepSeek single-stream tests](docs/BENCHMARKS.md#deepseek-v41-flash-v04428)
+[Chart data](docs/results.json) · [DeepSeek single-stream tests](docs/BENCHMARKS.md#deepseek-v41-flash-v04430)
 
 Flash-Next EXL3 packs ([`turboderp/Qwen3.8-Flash-Next-exl3`](https://huggingface.co/turboderp/Qwen3.8-Flash-Next-exl3)): `3.05bpw_h5_ng5`, `4.05bpw_h6_ng6`, `4.18bpw_h6_ng8`.
 

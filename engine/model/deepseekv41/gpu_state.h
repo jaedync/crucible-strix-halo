@@ -163,6 +163,7 @@ struct Dsv41DeviceState {
     comp_score_state.clear();
     mtp_window_kv.clear();
     pos = 0;
+    pending_decoder_begin = 0;
     mtp_pos = 0;
   }
 

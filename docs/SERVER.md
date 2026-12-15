@@ -580,6 +580,7 @@ Qwen4 MoE, Flash-Next, GLM and Inkling accept `think_moe_top_k` from 1 through t
 With `enable_thinking: true`, the requested count applies to the prompt and reasoning.
 The engine uses the native count for the reasoning close and subsequent tokens.
 With reasoning off, the engine uses the native count from the first prompt token.
+The GLM-5.3-Flash chat template opens `<think>` even with `enable_thinking: false`.
 With `think_moe_alpha_norm: true`, the router divides by the sum for the native expert count instead of the requested count.
 This option requires `think_moe_top_k`. DeepSeek-V4.1 uses six experts and returns HTTP 400 for a routing override.
 

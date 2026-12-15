@@ -28,7 +28,8 @@ The table gives median prefill rates in tok/s. We disabled profiling for the 2K 
 The faster path had zero stalls, a maximum progress gap of 2.49 s and peak prefill GTT use of 113.38 GiB.
 One-stream decode changed by less than 0.6% in each paired median. All 5,760 token IDs matched at the same draft width.
 Median greedy / sampled rates were 21.91 / 20.85 tok/s for AR.
-DSpark 3 reached 27.6 / 27.5 tok/s and DSpark 5 reached 28.5 / 26.3 tok/s.
+DSpark 3 reached 27.60 / 27.46 tok/s and DSpark 5 reached 28.54 / 26.32 tok/s.
+We rounded the sampled AR median of 20.845445 tok/s directly to 20.85 for two decimal places and 20.8 for one.
 
 On real text, the 8K and 24K prompts each had a 256-token continuation. Mean KL divergence from full prefill was 0.001878 and 0.000966, respectively.
 The top prediction matched at 255/256 and 249/256 positions. Restored prefixes reproduced all 66,191,360 cold continuation logits.
