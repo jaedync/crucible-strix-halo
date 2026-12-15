@@ -2,7 +2,7 @@
 
 Measured speed of Crucible on one AMD Strix Halo machine. This page has the data behind the tables in the
 [README](../README.md), the method of each run, the hardware limits and a dated history of the earlier tables.
-The historical tables use [results.tsv](results.tsv). The four-family v0.44.23 charts use [results.json](results.json).
+The historical tables use [results.tsv](results.tsv). The four-family v0.44.28 charts use [results.json](results.json).
 See [DeepSeek-V4.1-Flash v0.44.28](BENCHMARKS.md#deepseek-v41-flash-v04428) for the fifth model, its sampling settings and its measured context lengths.
 The comparison with other engines is in [Rivals](RIVALS.md). Quality is in [Quality](QUALITY.md).
 The ideas behind the numbers are in [How it got fast](how-it-got-fast.md).

@@ -22,12 +22,18 @@ Other kernels and ROCm versions are not tested.
 docker build -t crucible:v0.44.28 .
 ```
 
-The build needs no GPU. It clones the tag in `CRUCIBLE_VERSION`, builds the unified zero-Python Rust binary (`crucible`)
-and five per-family engine plugins for gfx1151 with CMake/Ninja (`libcrucible_flashnext.so`, the [Qwen4](QWEN4.md)
-plugin `libcrucible_qwen4.so`, the [GLM-5.3-Flash](GLM5.md) plugin `libcrucible_glm5next.so`, the Inkling 2 Mini
-plugin `libcrucible_inkling2.so`, and the [DeepSeek-V4.1-Flash](DEEPSEEK_V41_DESIGN.md) plugin `libcrucible_deepseekv41.so`),
-and installs no Python in the runtime stage. The server selects the plugin from the
-`config.json` of the mounted model.
+The Docker build uses the tag in `CRUCIBLE_VERSION`. You can build the image on a CPU.
+The runtime image contains native C++/HIP and Rust code: the `crucible` server and five gfx1151 plugins.
+CMake and Ninja build the plugins:
+
+- Flash-Next: `libcrucible_flashnext.so`
+- [Qwen4](QWEN4.md): `libcrucible_qwen4.so`
+- [GLM-5.3-Flash](GLM5.md): `libcrucible_glm5next.so`
+- Inkling-2-Mini: `libcrucible_inkling2.so`
+- [DeepSeek-V4.1-Flash](DEEPSEEK_V41_DESIGN.md): `libcrucible_deepseekv41.so`
+
+The server uses `config.json` from the mounted model to select the plugin.
+
 These build arguments change the defaults:
 
 | Argument | Default | Content |

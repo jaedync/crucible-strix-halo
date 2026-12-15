@@ -1,7 +1,10 @@
 # GLM-5.3-Flash
 
 Crucible supports `Glm5NextForConditionalGeneration` (GLM-5.3-Flash, `turboderp/GLM-5.3-Flash-exl3@sc_2.60bpw`, `101.437 GiB`) on AMD Strix Halo (`gfx1151`) through the standalone per-family plugin `libcrucible_glm5next.so`.
-Support includes 4-stream mHC, 3:1 hybrid KDA linear attention and NoPE MLA/DSA sparse attention, 288-expert top-8 MoE (including half-integer `K=2.5` and `K=3.5` EXL3 experts), 1-layer MTP speculative decoding (`spec=1..3`), concurrent batched MTP, `hipGraph` decode capture, `glm5_next_vision` multimodal image input, reasoning effort control, and `<tool_call>` XML parsing.
+The plugin supports 4-stream mHC, 3:1 hybrid KDA linear attention, NoPE MLA/DSA sparse attention and a 288-expert top-8 MoE.
+The EXL3 experts include half-integer widths (`K=2.5` and `K=3.5`).
+The single MTP layer supports speculative decoding with up to seven draft tokens (`spec=1..7`), including concurrent batches.
+The plugin also supports `hipGraph` decode capture, `glm5_next_vision` image input, reasoning effort control and `<tool_call>` XML parsing.
 
 ## Text conversation cache
 
