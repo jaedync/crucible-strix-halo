@@ -1,5 +1,6 @@
 // The dry run and the device constructors use the same aligned offsets. This file needs no HIP runtime.
 #pragma once
+#include "../../layers/moe_routing_config.h"
 #include "config.h"
 
 #include <algorithm>
@@ -73,6 +74,29 @@ struct Glm5NextMoeDedupBucket {
 inline constexpr int kGlm5NextMoeDedupMaxTokens = 16;
 inline constexpr int kGlm5NextMoeDedupMaxBuckets = 128;  // kGlm5NextMoeDedupMaxTokens * 8 experts/tok
 inline constexpr int kGlm5NextMoeChunkTokens = 4096;
+inline constexpr int kGlm5NextMoeChunkRoutes = kGlm5NextMoeChunkTokens * 8;
+
+inline int Glm5NextMaxThinkingTopK(const Glm5NextGeometry& g) {
+  if (g.first_k_dense_replace >= g.num_hidden_layers || g.n_routed_experts <= 0 ||
+      g.n_routed_experts > kMoeMaxExperts || g.n_group <= 0 || g.n_group > kMoeMaxGroups) return 0;
+  return std::min(kMaxRuntimeMoeTopK, (g.n_routed_experts / g.n_group) * g.topk_group);
+}
+
+// Preserve the original launch shape for each active k, even when the allocation can fit a wider route.
+struct Glm5NextMoeRoute {
+  int top_k = 0;
+  bool alpha_norm = false;
+  bool operator==(const Glm5NextMoeRoute&) const = default;
+
+  int ChunkTokens(int rows) const {
+    return std::min(rows, std::max(1, kGlm5NextMoeChunkRoutes / std::max(8, top_k)));
+  }
+
+  size_t Fp32PartTk(int rows) const {
+    return std::max(size_t(ChunkTokens(rows)) * top_k / 2, size_t(std::min(rows, 16)) * top_k * 2);
+  }
+};
+
 inline constexpr int kGlm5NextMlaPrefillChunk = kGlm5NextDefaultMlaPrefillChunk;  // 1024 (cuts W_uk/W_uv DRAM reads 4x!)
 inline constexpr int kGlm5NextDsaScoreBatch = 64;
 inline constexpr int kGlm5NextMaxMoeTasksPerBucket = 36864;
@@ -178,7 +202,7 @@ struct Glm5NextWorkspaceLayout {
   size_t total_bytes, max_blocks, max_io, max_non_vocab_io, M;
   size_t exl3_partial_elems, xh_packed_elems, half_copy_elems, moe_fp32_part_tk_cap;
   int exl3_r, half_desc_max_items, d_tokens_cap, d_argmax_prob_cap;
-  int moe_chunk_tokens, mla_prefill_chunk, streams_f32_rows, dsa_sel_stride;
+  int moe_top_k_cap, moe_chunk_tokens, mla_prefill_chunk, streams_f32_rows, dsa_sel_stride;
   bool streams_f32_full;
   size_t o_tok, o_argmax, o_argmax_p, o_sa, o_sb, o_hpre, o_hpost;
   size_t o_hres, o_mhc_p, o_mhc_r, o_sin, o_snorm, o_sout, o_plh;
@@ -223,11 +247,14 @@ struct Glm5NextWorkspaceLayout {
     exl3_partial_elems = std::max(
         CheckedMulBytes(static_cast<size_t>(exl3_r), max_non_vocab_io),
         CheckedMulBytes(static_cast<size_t>(max_logit_rows), static_cast<size_t>(g.vocab_size)));
-    const int moe_k = std::max(1, g.num_experts_per_tok);
-    const int moe_chunk_cap = std::max(1, (kGlm5NextMoeChunkTokens * 8) / std::max(8, moe_k));
-    moe_chunk_tokens = std::min(max_r, moe_chunk_cap);
+    // Reserve all router rows at maximum k. Smaller k can use a larger chunk, so do not round
+    // grouped storage down to a multiple of the widest k. The Rust UMA estimate uses the same cap.
+    moe_top_k_cap = std::max({1, g.num_experts_per_tok, g.NativeTopK(),
+                              std::min(g.n_routed_experts, kMaxRuntimeMoeTopK)});
+    const size_t moe_k = size_t(moe_top_k_cap);
+    moe_chunk_tokens = Glm5NextMoeRoute{g.num_experts_per_tok}.ChunkTokens(max_r);
     mla_prefill_chunk = std::min(max_r, kGlm5NextMlaPrefillChunk);
-    const size_t moe_tk = static_cast<size_t>(moe_chunk_tokens) * static_cast<size_t>(std::max(1, g.num_experts_per_tok));
+    const size_t moe_tk = std::min(R * moe_k, size_t(kGlm5NextMoeChunkRoutes));
     const size_t moe_i = static_cast<size_t>(std::max(1, g.moe_intermediate_size));
     const size_t mhc_out = 2u * M + M * M;
 
@@ -316,14 +343,14 @@ struct Glm5NextWorkspaceLayout {
     o_qpos = bump(R * static_cast<size_t>(g.index_n_heads) * sizeof(int));
 
     o_rlog = bump(R * static_cast<size_t>(std::max(1, g.n_routed_experts)) * sizeof(float));
-    o_tkid = bump(R * static_cast<size_t>(std::max(1, g.num_experts_per_tok)) * sizeof(int));
-    o_tkw = bump(R * static_cast<size_t>(std::max(1, g.num_experts_per_tok)) * sizeof(float));
+    o_tkid = bump(R * moe_k * sizeof(int));
+    o_tkw = bump(R * moe_k * sizeof(float));
     o_mg = bump(CheckedMul3(R, max_inter, sizeof(float)));
     o_mu = bump(CheckedMul3(R, max_inter, sizeof(float)));
     o_mmid = bump(CheckedMul3(R, max_inter, sizeof(float)));
     o_mxhg = bump(CheckedMul3(moe_tk, H, sizeof(uint16_t)));
     o_mxhu = bump(CheckedMul3(moe_tk, H, sizeof(uint16_t)));
-    const size_t decode_tk = static_cast<size_t>(std::min(max_r, 16)) * static_cast<size_t>(std::max(1, g.num_experts_per_tok));
+    const size_t decode_tk = size_t(std::min(max_r, 16)) * moe_k;
     moe_fp32_part_tk_cap = std::max(moe_tk / 2u, decode_tk * 2u);
     o_mpartg = bump(std::max(CheckedMul3(moe_tk, moe_i, sizeof(uint16_t)), CheckedMul3(decode_tk, moe_i, 2u * sizeof(float))));
     o_mpartu = bump(std::max(CheckedMul3(moe_tk, moe_i, sizeof(uint16_t)), CheckedMul3(decode_tk, moe_i, 2u * sizeof(float))));
@@ -333,7 +360,7 @@ struct Glm5NextWorkspaceLayout {
     o_meor = bump(moe_tk * sizeof(int));
     o_mrot = bump(moe_tk * sizeof(int));
     o_mtasks = bump(static_cast<size_t>(kGlm5NextMaxMoeTasks) * sizeof(Glm5NextMoeWmmaTask));
-    o_mtcnts = bump((static_cast<size_t>(kGlm5NextMoeTaskBuckets) + 2u * 512u) * sizeof(int));
+    o_mtcnts = bump((static_cast<size_t>(kGlm5NextMoeTaskBuckets) + 2u * kMoeMaxExperts) * sizeof(int));
     o_mdedup_b = bump(static_cast<size_t>(kGlm5NextMoeDedupMaxBuckets) * sizeof(Glm5NextMoeDedupBucket));
     o_mdedup_n = bump(sizeof(int));
     o_msh = bump(CheckedMul3(R, H, sizeof(float)));

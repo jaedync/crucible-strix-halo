@@ -577,12 +577,40 @@ int main() {
       CHECK(rb_layout.verify_mla_offset >= rb_layout.verify_kda_replay_offset);
       CHECK(rb_layout.total_bytes == 257330176u);  // The Rust fit check uses the same replay layout.
     }
+    // The router writes all rows. Grouped outputs use a bounded chunk, including non-divisors of 32768.
+    for (int rows : {16, 31, 257, 1024, 2048, 4096}) {
+      const Glm5NextWorkspaceLayout ws(cfg, rows, 262144, 128, 16, false);
+      const size_t routes = size_t(rows) * 32;
+      const size_t grouped = std::min(routes, size_t(32768));
+      CHECK(ws.o_tkw - ws.o_tkid >= routes * sizeof(int));
+      CHECK(ws.o_mg - ws.o_tkw >= routes * sizeof(float));
+      CHECK(ws.o_mxhu - ws.o_mxhg >= grouped * cfg.geom.hidden_size * sizeof(uint16_t));
+      CHECK(ws.o_meor - ws.o_mtor >= grouped * sizeof(int));
+      CHECK(ws.moe_fp32_part_tk_cap >= 2u * 16 * 32);
+      CHECK(ws.moe_chunk_tokens == rows);  // The stock k=8 prefill keeps its original grid.
+      for (int k = 1; k <= 32; ++k) {
+        const Glm5NextMoeRoute route{k, k != 8};
+        const int chunk = route.ChunkTokens(rows);
+        CHECK(chunk == std::min(rows, 32768 / std::max(8, k)));
+        CHECK(size_t(chunk * k) <= grouped);
+        CHECK(route.Fp32PartTk(rows) <= ws.moe_fp32_part_tk_cap);
+        CHECK(route.Fp32PartTk(rows) >= size_t(16 * k * 2));
+        CHECK(Glm5NextMoeTileBounds(288, chunk * k).all * 32 <= kGlm5NextMaxMoeTasksPerBucket);
+      }
+    }
+    auto grouped = cfg.geom;
+    CHECK(Glm5NextMaxThinkingTopK(grouped) == 32);
+    grouped.n_group = 16;
+    grouped.topk_group = 1;
+    CHECK(Glm5NextMaxThinkingTopK(grouped) == 18);
+    grouped.first_k_dense_replace = grouped.num_hidden_layers;
+    CHECK(Glm5NextMaxThinkingTopK(grouped) == 0);
     for (int rows : {2048, 4096}) {
       const auto plan = PlanGlm5NextMemoryBytes(cfg, weights_101_3g, reserve_10g, 4, 262144, 2048, rows);
       const size_t minimum = size_t(rows) * 1081344 + (128u << 20);
       const Glm5NextRollbackLayout rb_ref(cfg);
       CHECK(plan.workspace_bytes >= minimum);
-      CHECK(plan.workspace_bytes == (rows == 2048 ? 2580412160ull : 4920989440ull));
+      CHECK(plan.workspace_bytes == (rows == 2048 ? 3184981760ull : 4921775872ull));
       CHECK(plan.rollback_bytes == 4 * rb_ref.total_bytes);
       CHECK(plan.per_slot_bytes == 1889136640u);
       CHECK(plan.slot_breakdown.TotalBytes() == plan.per_slot_bytes);
@@ -597,7 +625,7 @@ int main() {
       const auto plain = PlanGlm5NextMemoryBytes(cfg, weights_101_3g, reserve_10g, 4, 262144, 2048, rows, no_draft);
       CHECK(!plain.head_q2_bytes && plain.total_need_bytes + ar.head_q2_bytes == ar.total_need_bytes);
       const auto exact = PlanGlm5NextMemoryBytes(cfg, 0, 0, 4, 262144, 0, rows, {}, 128, true);
-      CHECK(exact.workspace_bytes == (rows == 2048 ? 2714629888ull : 5189424896ull));
+      CHECK(exact.workspace_bytes == (rows == 2048 ? 3319199488ull : 5190211328ull));
       CHECK(plan.total_need_bytes >= plan.weights_bytes + plan.reserve_bytes + plan.slots_total_bytes +
             plan.conversation_cache_bytes + plan.vision_workspace_bytes + minimum + 4 * rb_ref.total_bytes);
       CHECK(plan.FitsBudget(plan.total_need_bytes));

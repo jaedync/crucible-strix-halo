@@ -583,7 +583,12 @@ inline bool RunMoeSublayerGpu(const Glm5NextGeometry& g, const Glm5NextDeviceMoe
   const int H = g.hidden_size;
   const int I = g.moe_intermediate_size;
   const int E = g.n_routed_experts;
-  const int K = g.num_experts_per_tok;
+  const int K = ws.moe_route.top_k;
+  const int moe_chunk_tokens = ws.moe_route.ChunkTokens(ws.max_r);
+  const size_t fp32_cap = ws.moe_route.Fp32PartTk(ws.max_r);
+  if (K < 1 || K > ws.moe_top_k_cap || T > ws.max_r || fp32_cap > ws.moe_fp32_part_tk_cap) {
+    throw std::invalid_argument("glm5_next moe: route exceeds workspace capacity");
+  }
 
   // 1. Router logits + sigmoid noaux_tc top-K selection (64x128 WMMA for T >= 32 prefill, 72-block LDS F16 for decode!).
   if (prof) prof->Start();
@@ -597,7 +602,7 @@ inline bool RunMoeSublayerGpu(const Glm5NextGeometry& g, const Glm5NextDeviceMoe
   hipLaunchKernelGGL(Glm5NextMoeRouterNoAuxTcKernel, dim3(static_cast<unsigned>(T)), dim3(256), 0, stream,
                      ws.router_logits, moe.correction_bias, T, E, K, g.n_group, g.topk_group,
                      g.norm_topk_prob ? 1 : 0, g.routed_scaling_factor, ws.topk_ids, ws.topk_weights,
-                     g.NativeTopK(), g.moe_alpha_norm ? 1 : 0);
+                     g.NativeTopK(), ws.moe_route.alpha_norm ? 1 : 0);
   if (prof) prof->Stop(prof->moe_router_ms);
 
   // 2. Ungated shared expert (fused 128-block gate+up single launch for T in {1, 2, 4} decode/verify, WMMA for prefill).
@@ -609,9 +614,7 @@ inline bool RunMoeSublayerGpu(const Glm5NextGeometry& g, const Glm5NextDeviceMoe
     const int a_blks = H / 16;
     const int split_s = (sw_groups <= 32 && (a_blks % 4) == 0 && ((a_blks / 4) % 8) == 0) ? 4 : 1;
     const size_t part_need = CheckedMulBytes(static_cast<size_t>(split_s) * static_cast<size_t>(T), static_cast<size_t>(sw));
-    const size_t part_cap = std::max(
-        (static_cast<size_t>(ws.moe_chunk_tokens) * static_cast<size_t>(std::max(1, K)) * static_cast<size_t>(I)) / 2u,
-        static_cast<size_t>(std::min(ws.max_r, 16)) * static_cast<size_t>(std::max(1, K)) * 2u * static_cast<size_t>(I));
+    const size_t part_cap = fp32_cap * size_t(I);
     const size_t lds_sh = CheckedMulBytes(static_cast<size_t>(T) * static_cast<size_t>(a_blks / split_s) * 8u, sizeof(uint32_t));
     const bool fused_sh_gu =
         ((T >= 1 && T <= 4) && moe.shared.gate.IsExl3() && moe.shared.up.IsExl3() &&
@@ -724,7 +727,7 @@ inline bool RunMoeSublayerGpu(const Glm5NextGeometry& g, const Glm5NextDeviceMoe
   //     Buckets tokens by expert ON DEVICE (ZERO D2H/H2D syncs across all 42 MoE layers!) and reads almost EVERY active
   //     expert's EXL3 matrix ONCE per chunk via RDNA3.5 Wave32 WMMA tensor cores (K=2..8, K=25, K=35)!
   if (!exact_decode && T >= 17 && all_wmma && (H % 128) == 0 && (I % 128) == 0) {
-    const int chunk_cap = std::max(1, ws.moe_chunk_tokens);
+    const int chunk_cap = moe_chunk_tokens;
       const int cap = kGlm5NextMaxMoeTasksPerBucket;
       auto launch_int_wmma = [&](uint32_t k_mask, int max_tasks, int max_lo, int max_hi,
                                  const Glm5NextMoeWmmaTask* tasks_lo, const int* cnt_lo,
@@ -884,14 +887,12 @@ inline bool RunMoeSublayerGpu(const Glm5NextGeometry& g, const Glm5NextDeviceMoe
       const size_t lds_s1_4 = CheckedMulBytes(static_cast<size_t>(4) * static_cast<size_t>(a_blks) * 8u, sizeof(uint32_t));
       // Prefer S=1 whenever 4 rows fit in 32 KiB (0 B static LDS -> 2 WGs/CU, zero partial doubling, 100% bit-exact!).
       if (lds_s1_4 <= 32768u) return 1;
-      if (ws.moe_chunk_tokens >= tc_ref * 2 && (a_blks % 2) == 0 && ((a_blks / 2) % 8) == 0) return 2;
+      if (moe_chunk_tokens >= tc_ref * 2 && (a_blks % 2) == 0 && ((a_blks / 2) % 8) == 0) return 2;
       return 1;
     };
     const int s_max = std::max(pick_moe_split(H, 1), pick_moe_split(I, 1));
-    const size_t fp32_cap = ws.moe_fp32_part_tk_cap;
-    const int fp32_max_tokens = std::max(
-        1, static_cast<int>(fp32_cap / std::max<size_t>(1u, static_cast<size_t>(K) * static_cast<size_t>(s_max))));
-    int chunk_cap = std::min(std::max(1, ws.moe_chunk_tokens), fp32_max_tokens);
+    const int fp32_max_tokens = std::max(1, static_cast<int>(fp32_cap / (size_t(K) * s_max)));
+    int chunk_cap = std::min(moe_chunk_tokens, fp32_max_tokens);
     if (exact_decode && T > kGlm5NextMoeDedupMaxTokens && kGlm5NextMoeDedupMaxTokens <= chunk_cap) {
       chunk_cap = kGlm5NextMoeDedupMaxTokens;
     }

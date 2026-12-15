@@ -3,6 +3,7 @@
 // Engineered for SCRATCH=0.
 #pragma once
 
+#include "geometry.h"
 #include "projection_policy.h"
 
 #include <hip/hip_fp16.h>
@@ -12,9 +13,6 @@
 #include <cstdint>
 
 namespace crucible::glm5next {
-
-inline constexpr int kMoeMaxExperts = 512;
-inline constexpr int kMoeMaxGroups = 32;
 
 __device__ __forceinline__ float MoeWarpReduceSumF(float v) {
   for (int offset = 16; offset > 0; offset >>= 1) {

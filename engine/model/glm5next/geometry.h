@@ -10,6 +10,10 @@
 
 namespace crucible::glm5next {
 
+// The noaux_tc router stores these tables in LDS.
+inline constexpr int kMoeMaxExperts = 512;
+inline constexpr int kMoeMaxGroups = 32;
+
 enum class LayerKind : uint8_t {
   kLinearKda = 0,
   kMlaDsa = 1,
