@@ -100,13 +100,12 @@ fn last_command(b: &Started, job: &SchedJob) -> (String, usize) {
 
 #[test]
 fn test_a_plain_step_with_a_peer() {
-    let b = dead_end_backend(2, "step", &[], |_| {});
+    let b = dead_end_backend(2, "step", &[], freeze_clock);
     b.with_state(|s| {
         s.packed_op = "step".into();
         s.pack_enter = 1; // every decoder in one step command
     });
-    let dead = b.submit_job(&[7], &req(8, 0), &none()).expect("submit");
-    let peer = b.submit_job(&[9], &req(8, 0), &none()).expect("submit");
+    let [dead, peer] = submit_pair(&b, (7, &req(8, 0)), (9, &req(8, 0)));
     check_dead(&dead, &[8, 9]);
     check_peer(&peer, &range(10, 18));
     assert_eq!(last_command(&b, &dead), ("step".into(), 2));
@@ -116,10 +115,9 @@ fn test_a_plain_step_with_a_peer() {
 #[test]
 fn test_a_verify_span_with_a_peer() {
     // A packed verify step: the dead request publishes the first token of its span (11), then the error.
-    let b = dead_end_backend(4, "verify_step", &[], |_| {});
+    let b = dead_end_backend(4, "verify_step", &[], freeze_clock);
     b.with_state(|s| s.pack_enter = 1);
-    let dead = b.submit_job(&[7], &req(8, 7), &none()).expect("submit");
-    let peer = b.submit_job(&[9], &req(8, 0), &none()).expect("submit");
+    let [dead, peer] = submit_pair(&b, (7, &req(8, 7)), (9, &req(8, 0)));
     check_dead(&dead, &[8, 9, 10, 11]);
     check_peer(&peer, &range(10, 18));
     assert_eq!(last_command(&b, &dead), ("verify_step".into(), 2));
