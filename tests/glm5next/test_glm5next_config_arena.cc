@@ -605,6 +605,20 @@ int main() {
     CHECK(Glm5NextMaxThinkingTopK(grouped) == 18);
     grouped.first_k_dense_replace = grouped.num_hidden_layers;
     CHECK(Glm5NextMaxThinkingTopK(grouped) == 0);
+    // The device router cannot populate a route if its expert or group table would overflow.
+    for (int groups : {1, 64}) {
+      auto unsupported = cfg;
+      unsupported.geom.n_routed_experts = groups == 1 ? 513 : 512;
+      unsupported.geom.n_group = groups;
+      CHECK(Glm5NextMaxThinkingTopK(unsupported.geom) == 0);
+      bool refused = false;
+      try {
+        (void)Glm5NextWorkspaceLayout(unsupported, 16, 64, 128, 16, false);
+      } catch (const std::invalid_argument&) {
+        refused = true;
+      }
+      CHECK(refused);
+    }
     for (int rows : {2048, 4096}) {
       const auto plan = PlanGlm5NextMemoryBytes(cfg, weights_101_3g, reserve_10g, 4, 262144, 2048, rows);
       const size_t minimum = size_t(rows) * 1081344 + (128u << 20);

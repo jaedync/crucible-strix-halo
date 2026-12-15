@@ -223,6 +223,9 @@ struct Glm5NextWorkspaceLayout {
         max_logit_rows > max_r) {
       throw std::invalid_argument("glm5next: invalid workspace dimensions");
     }
+    if (g.first_k_dense_replace < g.num_hidden_layers && !Glm5NextMaxThinkingTopK(g)) {
+      throw std::invalid_argument("glm5next: checkpoint exceeds the MoE router's expert or group capacity");
+    }
     const size_t R = static_cast<size_t>(max_r);
     const size_t H = static_cast<size_t>(g.hidden_size);
     M = static_cast<size_t>(g.mhc ? g.hc_mult : 1);
