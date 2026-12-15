@@ -168,12 +168,15 @@ fn test_cancelled_waiter_never_reaches_engine_and_releases_admission() {
     let cancelled = b.submit_job(&[50], &request(8), &none()).expect("submit");
     cancelled.cancel_job();
     let peer = b.submit_job(&[9], &request(8), &none()).expect("submit");
+    // The first job blocks on output. Both followers still occupy the queue until the worker drains it.
+    assert_eq!(b.shared.request_load(), (1, 2));
     first.cancel_job();
     assert_eq!(collect(&peer), range(10, 18));
     let ids: Vec<Value> = scratch.read("commands.jsonl").lines().map(v).filter_map(|r| r.get("ids").cloned()).collect();
     assert_eq!(ids.len(), 2);
     assert!(same(ids.first(), "[1]") && same(ids.get(1), "[9]"));
     assert!(cancelled.events.is_empty());
+    wait_for("idle worker", || b.shared.request_load() == (0, 0));
     assert!(b.fatal_text().is_none());
 }
 

@@ -447,24 +447,38 @@ impl<'s> Handler<'s> {
         if path != "/v1/models" {
             return Err(ApiError::status("This endpoint is not supported.", 404).into());
         }
+        self.models()
+    }
+
+    fn models(&mut self) -> Res<()> {
+        let service = self.service;
         let version = crate::version::server_version();
-        let model = |name: &str, context: Option<i64>| {
-            let mut entry = dict! {"id" => name, "object" => "model", "created" => 0i64, "owned_by" => "crucible",
-            "crucible_version" => version.as_str(), "sampling_defaults" => sampling_defaults(service)};
-            if let Some(tokens) = context {
-                entry.insert("max_model_len".into(), Value::Int(tokens));
-                entry.insert("context_length".into(), Value::Int(tokens));
-            }
-            Value::Dict(entry)
-        };
         let context = service.context().filter(|&n| n > 0);
-        let mut data = vec![model(&service.opt.model, context)];
-        if service.ablate_available() {
-            data.extend(service.ablated_names.iter().map(|name| model(name, context)));
-        }
-        if service.loop_available() {
-            let loop_context = context.map(|n| service.loop_context(n));
-            data.extend(service.looped_names.iter().map(|name| model(name, loop_context)));
+        let canon = service.canon_available();
+        let looping = service.loop_available();
+        let ablate = service.ablate_available();
+        let defaults = sampling_defaults(service);
+        let capabilities = dict! {
+            "phase_sampling" => service.backend.output_sampling_ready(),
+            "think_moe_top_k" => service.sampling_limits.think_moe_top_k_max > 0,
+            "ablate" => ablate, "loop" => looping, "canon" => canon, "vision" => service.opt.vision.is_some(),
+        };
+        let mut data = Vec::new();
+        for mode in crate::modifiers::Modifiers::advertised(canon, looping, ablate) {
+            let active = mode.names().map(Value::str).collect();
+            let mut caps = capabilities.clone();
+            caps.insert("active_modifiers".into(), Value::List(active));
+            let mut entry = dict! {
+                "id" => mode.id(&service.opt.model), "object" => "model", "created" => 0i64, "owned_by" => "crucible",
+                "crucible_version" => version.as_str(), "sampling_defaults" => defaults.clone(),
+                "capabilities" => caps,
+            };
+            if let Some(tokens) = context {
+                let limit = if mode.passes > 0 { service.loop_context(tokens) } else { tokens };
+                entry.insert("max_model_len".into(), Value::Int(limit));
+                entry.insert("context_length".into(), Value::Int(limit));
+            }
+            data.push(Value::Dict(entry));
         }
         let body = dict! {"object" => "list", "crucible_version" => version.as_str(), "data" => data};
         self.wire.send_json(200, &Value::Dict(body), &[])
@@ -560,7 +574,7 @@ impl<'s> Handler<'s> {
         let crid = self.client_request_id();
         let body = crate::lenient::request_body(self.service, body, crid.as_deref())?;
         let options = self.validate_options(format_field, render_strict)?;
-        Ok(crate::api::validate_request(&body, "chat", &options)?)
+        Ok(crate::api::validate_with_recipe(&body, "chat", &options, self.service.canon.as_ref())?.0)
     }
 
     fn validate_options(&self, format_field: Option<&str>, render_strict: bool) -> Res<crate::api::ValidateOptions> {
@@ -631,7 +645,12 @@ impl<'s> Handler<'s> {
             options.default_mtp_prefix = crate::request::MTP_WINDOW;
             options.defaults = crate::api::ServerDefaults::default();
             options.call_form = None;
-            let request = crate::api::validate_request(&Value::Dict(body), "completion", &options)?;
+            let (request, _) = crate::api::validate_with_recipe(
+                &Value::Dict(body),
+                "completion",
+                &options,
+                self.service.canon.as_ref(),
+            )?;
             ids = self.service.prompt_ids(&request)?.0;
         } else {
             return Err(ApiError::param("Send content (text or token IDs) or messages.", "content").into());
@@ -746,7 +765,15 @@ impl<'s> Handler<'s> {
             return Err(ApiError::status("This endpoint is not supported.", 404).into());
         };
         let options = self.validate_options(format_field, render_strict)?;
-        let mut request = crate::api::validate_request(&body, kind, &options)?;
+        let (mut request, rules) = crate::api::validate_with_recipe(&body, kind, &options, service.canon.as_ref())?;
+        let adapted = (!rules.is_empty()).then(|| rules.join(", "));
+        if let Some(names) = &adapted {
+            let mut record = dict! {"rules" => names};
+            if let Some(id) = self.client_request_id() {
+                record.insert("client_request_id".into(), Value::Str(id));
+            }
+            service.emit(&format!("crucible_adapted {}", crate::pyval::dumps_log(&Value::Dict(record))));
+        }
         if let Some(adapter) = self.adapter.clone() {
             request = adapter.prompt_request(request, &self.api_body)?;
         }
@@ -793,7 +820,9 @@ impl<'s> Handler<'s> {
         let job = service.backend.submit(&prompt_ids, &request, &first_options)?;
         self.wire.jobs.push(job);
         let sink = self.adapter.as_ref().map(|a| a.sink(&request, &self.api_body));
-        self.output = Some(CompletionResponse::new(service, &request, &prompt_ids, sink)?);
+        let mut output = CompletionResponse::new(service, &request, &prompt_ids, sink)?;
+        output.adapted = adapted;
+        self.output = Some(output);
         if request.constraint.is_none() {
             let mut output = self.output.take().unwrap();
             let r = output.headers(&mut self.wire);
@@ -1131,11 +1160,11 @@ fn sampling_defaults(service: &Service) -> Value {
 
 /// http.health_counts
 pub fn health_counts(service: &Service) -> Dict {
-    let Some(counts) = service.backend.session_counts() else { return Dict::new() };
-    let Value::Int(context) = service.backend.context() else { return Dict::new() };
-    let sessions = counts.as_list().and_then(|l| l.get(1)).cloned();
-    match sessions {
-        Some(Value::Int(s)) => dict! {"sessions" => s, "context" => context},
-        _ => Dict::new(),
+    let load = service.backend.health_load();
+    let mut counts = dict! {"active" => load.active, "queued" => load.queued};
+    if let (Some(sessions), Value::Int(context)) = (load.sessions, service.backend.context()) {
+        counts.insert("sessions".into(), Value::Int(sessions));
+        counts.insert("context".into(), Value::Int(context));
     }
+    counts
 }

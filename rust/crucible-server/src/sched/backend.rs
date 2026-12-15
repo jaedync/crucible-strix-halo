@@ -15,7 +15,7 @@ use crucible_chat::pyjson::{self, DumpOptions};
 use crucible_chat::{Dict, Value};
 use indexmap::IndexMap;
 use std::path::Path;
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// server/backend.py: QUEUED_SECONDS
@@ -323,6 +323,7 @@ pub struct EngineConfig {
     pub tool_sampling_ready: bool,
     pub think_moe_top_k_max: i64,
     pub model: ModelInfo,
+    pub model_reported: bool,
     pub ping_op: bool,
 }
 
@@ -352,7 +353,25 @@ impl Default for EngineConfig {
             tool_sampling_ready: false,
             think_moe_top_k_max: 0,
             model: legacy_model(),
+            model_reported: false,
             ping_op: false,
+        }
+    }
+}
+
+impl EngineConfig {
+    pub fn sampling_limits(&self) -> crate::traits::SamplingLimits {
+        crate::traits::SamplingLimits {
+            // A fallback vocabulary is not proof of a loaded family.
+            arch: self.model_reported.then(|| self.model.arch.clone()),
+            tool_sampling: self.tool_sampling_ready,
+            // A positive protocol limit alone cannot give a dense or fixed-route model an MoE override.
+            think_moe_top_k_max: match self.model.arch.as_str() {
+                "qwen4_moe" | "qwen4_exp" | "glm5_next" | "inkling2_loop" if self.model_reported => {
+                    self.think_moe_top_k_max
+                }
+                _ => 0,
+            },
         }
     }
 }
@@ -419,6 +438,7 @@ pub fn validate_ready_base(config: &mut EngineConfig, ready: &Value) -> SchedRes
         Some(Value::Int(n)) if (0..=MAX_THINK_MOE_TOP_K).contains(n) => *n,
         _ => return Err(SchedError::protocol("The engine did not return a valid think_moe_top_k_max value.")),
     };
+    config.model_reported = ready.get("model").is_some();
     if let Some(model) = ready.get("model") {
         config.model = ready_model(model, &config.stop_ids)?;
     }
@@ -548,8 +568,11 @@ pub struct Shared {
     pub work_ready: Event,
     pub trace: Trace,
     pub watch: Mutex<Watch>,
-    /// len(self.active) of the batch worker (session_counts)
+    /// The worker counts jobs that hold an engine slot, not idle slots kept for a continuation.
     pub active_count: AtomicUsize,
+    /// From enqueue to forget, including jobs in the worker's private waiting list.
+    /// Unlike owned.len(), this includes jobs that just sent a terminal event but still hold a slot.
+    outstanding: AtomicUsize,
     pub clock: Arc<dyn Clock>,
     pub sink: Arc<dyn LineSink>,
     pub pixels: Arc<dyn PixelStore>,
@@ -573,6 +596,7 @@ impl Shared {
             trace: Trace::default(),
             watch: Mutex::new(Watch { last_event_at: now, ..Watch::default() }),
             active_count: AtomicUsize::new(0),
+            outstanding: AtomicUsize::new(0),
             clock,
             sink,
             pixels: Arc::new(crate::vision::pixel_files::PixelStore::new(None, None)),
@@ -617,6 +641,13 @@ impl Shared {
         self.sink.emit(line);
     }
 
+    pub fn request_load(&self) -> (usize, usize) {
+        let active = self.active_count.load(Ordering::Relaxed);
+        let total = self.outstanding.load(Ordering::Relaxed);
+        // A slot can finish between the two reads. Never report a negative queue depth.
+        (active.min(total), total.saturating_sub(active))
+    }
+
     /// pending_tokens (under the admission lock)
     pub fn pending_tokens(&self) -> i64 {
         lock(&self.admission).pending
@@ -659,7 +690,12 @@ impl Shared {
 
     /// server/backend.py: _forget_job (base). The engine has finished with this job: its pixel files go now.
     pub fn forget_job(&self, job: &Arc<SchedJob>) {
-        lock(&self.owned).shift_remove(&job.key());
+        {
+            let mut owned = lock(&self.owned);
+            owned.shift_remove(&job.key());
+            // All writers hold the ownership lock. Shutdown can reset the count before the final forget.
+            self.outstanding.store(self.outstanding.load(Ordering::Relaxed).saturating_sub(1), Ordering::Relaxed);
+        }
         if let Some(pixels) = &job.pixels {
             pixels.remove();
         }
@@ -717,6 +753,7 @@ impl Shared {
             job.cancel_job();
         }
         owned.clear();
+        self.outstanding.store(0, Ordering::Relaxed);
         self.jobs.drain();
     }
 
@@ -1249,6 +1286,7 @@ pub(super) fn enqueue(shared: &Shared, job: &Arc<SchedJob>, reservation: Option<
             return Err(SchedError::Api(ApiError::status("The request queue is full. Try again later.", 503)));
         }
         owned.insert(job.key(), job.clone());
+        shared.outstanding.fetch_add(1, Ordering::Relaxed);
         Ok(())
     };
     let result = match reservation {
@@ -1380,6 +1418,33 @@ mod tests {
     }
 
     #[test]
+    fn discovery_uses_the_reported_family_and_route_limit() {
+        for (arch, max, supported) in [
+            ("qwen4_moe", 32, true),
+            ("qwen4_exp", 32, true),
+            ("glm5_next", 8, true),
+            ("inkling2_loop", 4, true),
+            ("deepseek_v41", 0, false),
+            ("qwen4_moe", 0, false),
+            ("qwen4_dense", 32, false),
+            ("deepseek_v41", 32, false),
+            ("unknown", 32, false),
+        ] {
+            let model = MODEL.replace("qwen4_exp", arch);
+            let mut config = EngineConfig { context: 64, ..Default::default() };
+            let event = ready(&format!(
+                r#"{{"event":"ready","context":64,"model":{model},
+                "output_sampling":1,"tool_sampling":1,"think_moe_top_k_max":{max}}}"#
+            ));
+            validate_ready_base(&mut config, &event).unwrap();
+            assert!(config.output_sampling_ready);
+            let limits = config.sampling_limits();
+            assert_eq!(limits.arch.as_deref(), Some(arch));
+            assert_eq!(limits.think_moe_top_k_max > 0, supported, "{arch}");
+        }
+    }
+
+    #[test]
     fn test_ready_event_sets_the_model() {
         let config = ready_config(Some(MODEL)).expect("ready");
         assert_eq!(
@@ -1387,6 +1452,8 @@ mod tests {
             ModelInfo { arch: "qwen4_exp".into(), vocab: 248100, eos: 248044, layers: 48, hidden: 2560 }
         );
         assert!(config.cache_tail);
+        assert_eq!(config.sampling_limits().arch.as_deref(), Some("qwen4_exp"));
+        assert!(ready_config(None).unwrap().sampling_limits().arch.is_none());
     }
 
     #[test]

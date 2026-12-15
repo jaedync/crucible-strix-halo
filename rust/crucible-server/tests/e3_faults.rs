@@ -220,6 +220,61 @@ fn start_http(backend: Arc<BatchedEngineBackend>) -> (u16, Arc<Server>, JoinHand
 }
 
 #[test]
+fn health_reads_live_load_without_a_key_or_the_worker_lock() {
+    use crucible_server::conn::Headers;
+    use crucible_server::error::ApiError;
+    use crucible_server::sched::backend::SubmitOptions;
+    use crucible_server::service::KeyGate;
+
+    struct Deny;
+    impl KeyGate for Deny {
+        fn check(&self, _: &Headers) -> Result<(), ApiError> {
+            Err(ApiError::status("Test key required.", 401))
+        }
+    }
+
+    let _lock = RELAY_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (_guard, backend) = start_relay_backend(&[]);
+    let svc = Arc::new(Service::new(
+        backend.clone(),
+        Arc::new(SimpleTokenizer),
+        ServiceOptions::default(),
+        Some(Arc::new(Deny)),
+        None,
+        Arc::new(QuietLog),
+    ));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = Server::new(svc);
+    let serving = server.clone();
+    let thread = std::thread::spawn(move || serving.serve(listener));
+    let auth = http_request(port, "GET /v1/models HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    let request = Request::new("completion", "crucible", 80, 0);
+    let submit = || backend.submit_job(&[1], &request, &SubmitOptions::new()).unwrap();
+    // Leave the token queue unread so the worker keeps this slot active.
+    let first = submit();
+    first.events.get_timeout(5.0).expect("first token");
+    let (status, raw) = backend.with_state(|_| {
+        let second = submit();
+        let response = get_health(port);
+        second.cancel_job();
+        response
+    });
+    first.cancel_job();
+    server.stop.store(true, Ordering::SeqCst);
+    let _ = TcpStream::connect(("127.0.0.1", port));
+    backend.close().unwrap();
+    thread.join().unwrap();
+    assert_eq!(auth.0, 401);
+    assert_eq!(status, 200);
+    let body = crucible_chat::pyjson::loads(raw.split_once("\r\n\r\n").unwrap().1).unwrap();
+    for (field, n) in [("active", 1), ("queued", 1), ("sessions", 2), ("context", 128)] {
+        assert!(matches!(body.get(field), Some(Value::Int(got)) if *got == n), "{body:?}");
+    }
+    assert_eq!(backend.shared.request_load(), (0, 0));
+}
+
+#[test]
 fn e3_serve_line_error_and_poison_map_to_http_errors_and_health_503() {
     let _lock = RELAY_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let pid_file = std::env::temp_dir().join(format!("e3-relay-pid-{}", std::process::id()));

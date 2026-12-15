@@ -112,6 +112,8 @@ pub struct Service {
     pub log: Arc<dyn Log>,
     pub ablated_names: Vec<String>,
     pub looped_names: Vec<String>,
+    pub(crate) sampling_limits: crate::traits::SamplingLimits,
+    pub(crate) canon: Option<crate::canon::Recipe>,
     client_requests: Mutex<HashMap<Option<String>, i64>>,
     /// Python reads service.default_thinking at each request, and a caller can set it on a running service.
     default_thinking: AtomicBool,
@@ -144,6 +146,8 @@ impl Service {
         let ablated_names = crate::ablation::ablated_names(&opt.model, &opt.model_name);
         let looped_names = crate::looped::looped_names(&opt.model, &opt.model_name);
         let default_thinking = AtomicBool::new(opt.default_thinking);
+        let sampling_limits = backend.sampling_limits();
+        let canon = crate::canon::verified(&sampling_limits, backend.as_ref(), tokenizer.as_ref());
         Service {
             backend,
             tokenizer,
@@ -153,6 +157,8 @@ impl Service {
             log,
             ablated_names,
             looped_names,
+            sampling_limits,
+            canon,
             client_requests: Mutex::new(HashMap::new()),
             default_thinking,
             tail_extensions: Arc::new(crate::tool_tail::Pending::default()),
@@ -244,6 +250,10 @@ impl Service {
 
     pub fn ablate_available(&self) -> bool {
         self.backend.ablate_request()
+    }
+
+    pub fn canon_available(&self) -> bool {
+        self.canon.is_some()
     }
 
     pub fn loop_available(&self) -> bool {

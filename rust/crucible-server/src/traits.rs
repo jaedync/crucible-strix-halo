@@ -37,6 +37,21 @@ pub trait Job: Send + Sync {
 
 pub type JobRef = Arc<dyn Job>;
 
+/// Reported by the loaded engine, independent of the public model ID.
+#[derive(Default)]
+pub struct SamplingLimits {
+    pub arch: Option<String>,
+    pub tool_sampling: bool,
+    pub think_moe_top_k_max: i64,
+}
+
+#[derive(Default)]
+pub struct Load {
+    pub active: usize,
+    pub queued: usize,
+    pub sessions: Option<i64>,
+}
+
 /// The backend (EngineBackend, BatchedEngineBackend, or a test fake).
 pub trait Backend: Send + Sync {
     /// backend.submit(ids, request, **options)
@@ -56,6 +71,20 @@ pub trait Backend: Send + Sync {
     /// getattr(backend, "session_counts", None), called when callable: its result, or None.
     fn session_counts(&self) -> Option<Value> {
         None
+    }
+    /// Legacy backends report only busy and total sessions.
+    fn health_load(&self) -> Load {
+        let counts = self.session_counts();
+        let pair = counts.as_ref().and_then(Value::as_list).unwrap_or_default();
+        let active = match pair.first() {
+            Some(Value::Int(n)) => usize::try_from(*n).unwrap_or(0),
+            _ => 0,
+        };
+        let sessions = match pair.get(1) {
+            Some(Value::Int(n)) => Some(*n),
+            _ => None,
+        };
+        Load { active, queued: 0, sessions }
     }
     /// getattr(backend, "fatal", None)
     fn fatal(&self) -> Value {
@@ -92,6 +121,9 @@ pub trait Backend: Send + Sync {
     /// getattr(backend, "output_sampling_ready", False) is True
     fn output_sampling_ready(&self) -> bool {
         false
+    }
+    fn sampling_limits(&self) -> SamplingLimits {
+        SamplingLimits::default()
     }
     /// getattr(backend, "model", LEGACY_MODEL).vocab
     fn model_vocab(&self) -> Res<i64> {

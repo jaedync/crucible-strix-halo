@@ -104,6 +104,12 @@ fn model_discovery_accepts_a_limit_query() {
     let models = j(&reply.output);
     let first = &models.get("data").unwrap().as_list().unwrap()[0];
     assert_eq!(first.get("id").and_then(Value::as_str), Some("crucible"));
+    let caps = first.get("capabilities").expect("discovery capabilities");
+    assert_py_eq(
+        caps,
+        &j(r#"{"phase_sampling":false,"think_moe_top_k":false,"ablate":false,
+        "loop":false,"canon":false,"vision":false,"active_modifiers":[]}"#),
+    );
     for key in ["created", "object", "owned_by", "crucible_version"] {
         assert!(first.get(key).is_some(), "{key}");
     }

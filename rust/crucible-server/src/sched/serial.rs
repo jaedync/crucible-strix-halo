@@ -202,12 +202,14 @@ pub fn serial_work(shared: &Shared, link: &dyn EngineLink) {
             shared.forget_job(&job);
             continue;
         }
+        shared.active_count.store(1, std::sync::atomic::Ordering::Relaxed);
         if let Err(error) = serial_run(shared, link, &job) {
             shared.emit(&lines::worker_error_line(&error));
             shared.set_fatal(SERIAL_FAILED);
             shared.deliver_waiting(&job, error_event(SERIAL_FAILED));
         }
         shared.forget_job(&job);
+        shared.active_count.store(0, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -276,6 +278,10 @@ impl Backend for EngineBackend {
         let (busy, total) = self.counts();
         Some(Value::List(vec![Value::Int(busy), Value::Int(total)]))
     }
+    fn health_load(&self) -> crate::traits::Load {
+        let (active, queued) = self.shared.request_load();
+        crate::traits::Load { active, queued, sessions: Some(1) }
+    }
     fn fatal(&self) -> Value {
         self.shared.fatal().map(Value::Str).unwrap_or(Value::Null)
     }
@@ -299,6 +305,9 @@ impl Backend for EngineBackend {
     }
     fn constraint_ready(&self) -> bool {
         self.shared.config().constraint_ready
+    }
+    fn sampling_limits(&self) -> crate::traits::SamplingLimits {
+        self.shared.config().sampling_limits()
     }
     fn output_sampling_ready(&self) -> bool {
         self.shared.config().output_sampling_ready

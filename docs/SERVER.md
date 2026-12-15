@@ -48,24 +48,63 @@ curl -sS -N http://127.0.0.1:8790/v1/chat/completions \
 ```
 
 Set `stream` to `false` for one JSON response.
-Use `GET /v1/models` to get the loaded model ID.
-Each entry reports the active context limit in tokens per slot as `max_model_len` and `context_length` when the limit is known.
-Looped models use the lower of the slot limit and the loop limit.
-By default, the served model ID is the detected model name (for example `qwen4-35b-a3b`, `qwen4-27b`,
-`qwen3.8-flash-next`, `glm-5.3-flash`, `inkling2-mini`, `deepseek-v4.1-flash`, or `hy4-flash`), or `crucible` when unknown.
-Use `--model-id NAME` to override it. When `--model-id` is omitted, requests that send `"model": "crucible"`
-continue to work for backwards compatibility.
-An engine started in request mode (`CRUCIBLE_ABLATE=<file> CRUCIBLE_ABLATE_MODE=request`) serves the stock and
-the ablated model in one process. Select the ablated mode with the model name `<served id>-abliterated` (or the
-same form of `--model-name`) or with the body field `"crucible_ablate": true`. `/v1/models` lists the ablated
-names only then. On a stock engine both forms get HTTP 400, never a stock answer.
-Use `GET /v1/crucible/version` to get the Crucible version and the git commit. `GET /v1/models` also has
-`crucible_version`.
-The unified Rust server makes no outbound update requests at start; `--no-update-check` and
-`CRUCIBLE_NO_UPDATE_CHECK=1` are accepted as compatibility no-ops. Run `./crucible update --check` to check GitHub for a newer release (see [Updates](UPDATES.md)).
-Use `GET /health` for a readiness check: it answers `{"status":"ok","sessions":N,"context":C}` with the real slot count
-and `--ctx` (HTTP 503 if the engine has stopped). The memory fit at start can make them smaller than the request
-(`--fit`).
+
+### Model discovery
+
+Use `GET /v1/models` to find the model IDs that this server accepts.
+By default, the first ID is the detected model name. If detection fails, the server uses `crucible`.
+Examples include `qwen4-35b-a3b`, `qwen4-27b`, `qwen3.8-flash-next`, `glm-5.3-flash`, `inkling2-mini`, `deepseek-v4.1-flash` and `hy4-flash`.
+Use `--model-id NAME` to set the base ID. Otherwise, the server also accepts `crucible` for compatibility.
+
+Add suffixes to the base ID in this order: `<id>[-canon][-loop][-ablit]`.
+Chat Completions, text completions, Responses and Messages use the same IDs.
+For example, a server with both adapters lists `<id>`, `<id>-ablit`, `<id>-loop` and `<id>-loop-ablit`.
+The last ID selects both adapters in one request.
+
+Each entry has a `capabilities` object. Its booleans describe the loaded engine. The list describes the selected ID.
+
+| Field | Meaning |
+| --- | --- |
+| `phase_sampling` | The engine supports separate reasoning and output settings. DeepSeek-V4.1 DSML uses multiple tokens for tool delimiters, so it cannot use `tool_sampling`. |
+| `think_moe_top_k` | The engine accepts an expert count for reasoning. Qwen4 MoE, Flash-Next, GLM-5.3 and Inkling-2 support this option. DeepSeek-V4.1 and dense models use fixed routing. |
+| `ablate` | The engine accepts ablation per request (`CRUCIBLE_ABLATE=<file> CRUCIBLE_ABLATE_MODE=request`). |
+| `loop` | The engine accepts loop passes per request (`CRUCIBLE_LOOP_ADAPTER=...,mode=request`). |
+| `canon` | The server has a verified recipe for this family and the engine supports it. The production registry starts empty. |
+| `vision` | The server loaded image support. |
+| `active_modifiers` | The ordered suffixes, for example `[]` or `["loop", "ablit"]`. |
+
+The server lists each supported combination once. It still accepts `-abliterated` and `-looped`, including the old forms of `--model-name`.
+The combined legacy suffix is `-abliterated-looped`. The default loop count is two.
+For an explicit count, use `-loop-tN` before `-ablit` or `-looped-tN` in a legacy ID. One pass disables looping but keeps other modifiers.
+The engine limits the pass count and the number of extra pass banks.
+You can also set `crucible_ablate`, `crucible_loop` or `crucible_loop_passes` in the body.
+A pass count in the body takes precedence over the ID. With only `"crucible_loop": true`, the server uses two passes, even for `-loop-t4`.
+The server returns HTTP 400 for an unavailable mode, an invalid order such as `-ablit-loop`, or a conflicting `false` switch.
+
+A canon recipe takes precedence over caller settings after API conversion.
+It can set base sampling, replace output and tool settings, and select a verified reasoning route.
+Tool overrides apply only to nonempty tool lists. The server keeps unrelated settings.
+The `X-Crucible-Adapted` response header and the `crucible_adapted` log entry identify the rules by name.
+
+Each entry reports the known context limit per slot in `max_model_len` and `context_length`.
+Looped IDs use the lower of the slot limit and the loop limit.
+The response also includes `crucible_version`. Use `GET /v1/crucible/version` for the version and the git commit.
+The Rust server accepts `--no-update-check` and `CRUCIBLE_NO_UPDATE_CHECK=1` for compatibility. It checks for updates only on request.
+Run `./crucible update --check` to check GitHub for a newer release (see [Updates](UPDATES.md)).
+
+### Readiness and load
+
+Use `GET /health` to check readiness without an API key. The Host rule still applies.
+A ready server returns HTTP 200 with `status: "ok"`, `sampling_defaults` and these counts:
+
+- `active`: requests that occupy engine slots.
+- `queued`: requests that wait in the input queue or the scheduler.
+- `sessions`: the number of slots after memory fitting.
+- `context`: the context limit per slot in tokens after memory fitting.
+
+The load counts are snapshots. They exclude HTTP connections that still send or prepare a prompt.
+If the engine stops, the server returns HTTP 503. Memory fitting (`--fit`) can reduce the requested slot count and `--ctx`.
+
 The start-time check keeps a reserve free: 9,216 MiB by default (8 GiB for the OS, 512 MiB for the engine plans and
 512 MiB for the server). `--admission-reserve-mib N` (1,024 to 1,048,576, batched server only) sets another value, and
 the engine prints it at start as `admission reserve: N MiB (...)`. A low value leaves less memory for the OS. On a

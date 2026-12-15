@@ -380,7 +380,7 @@ fn penalty(body: &Dict, field: &str, param: &str, neutral: f64) -> Result<f64, A
 }
 
 /// A missing or null field inherits the preceding phase's value.
-fn validate_phase_sampling(
+pub(crate) fn validate_phase_sampling(
     controls: &Dict,
     phase: &str,
     base: &OutputSampling,
@@ -732,6 +732,15 @@ pub(crate) fn check_client_metadata(body: &Dict) -> Result<(), ApiError> {
 
 /// validate_request
 pub fn validate_request(body: &Value, kind: &str, o: &ValidateOptions) -> Result<Request, ApiError> {
+    validate_with_recipe(body, kind, o, None).map(|(request, _)| request)
+}
+
+pub(crate) fn validate_with_recipe(
+    body: &Value,
+    kind: &str,
+    o: &ValidateOptions,
+    available: Option<&crate::canon::Recipe>,
+) -> Result<(Request, Vec<String>), ApiError> {
     let Value::Dict(body) = body else {
         return Err(ApiError::new("The request must be a JSON object."));
     };
@@ -746,47 +755,20 @@ pub fn validate_request(body: &Value, kind: &str, o: &ValidateOptions) -> Result
         ));
     }
     check_client_metadata(body)?;
-    let controls = sampling::controls(body)?;
+    let (requested_name, mode) = crate::modifiers::resolve(body, o)?;
+    let recipe = if mode.canon {
+        Some(available.ok_or_else(|| ApiError::param("This model has no verified canon recipe.", "model"))?)
+    } else {
+        None
+    };
+    let mut rules = mode.rules(body);
+    let controls = sampling::generation_controls(body, recipe, &mut rules)?;
     let mut penalties = [0.0; 3];
     for (i, (field, neutral)) in PENALTY_FIELDS.iter().enumerate() {
         penalties[i] = penalty(&controls, field, field, *neutral)?;
     }
     let stop = crate::stop::validate_stop(body.get("stop"))?;
-    let ablate_names = match &o.ablated_names {
-        Some(n) => n.clone(),
-        None => ablation::ablated_names(&o.model, ""),
-    };
-    let loop_names = match &o.looped_names {
-        Some(n) => n.clone(),
-        None => looped::looped_names(&o.model, ""),
-    };
-    let model_value = Value::Str(o.model.clone());
-    let requested = body.get("model").unwrap_or(&model_value);
-    let requested_name = requested.as_str();
-    let is_canonical = requested_name == Some(o.model.as_str());
-    let is_stock_alias =
-        !is_canonical && requested_name.is_some_and(|n| o.model_aliases.iter().any(|a| !a.is_empty() && a == n));
-    let is_model = is_canonical || is_stock_alias;
-    let is_ablated_alias = !is_model
-        && requested_name.is_some_and(|n| {
-            ablate_names.iter().any(|x| x == n)
-                || o.model_aliases
-                    .iter()
-                    .any(|a| !a.is_empty() && n.strip_suffix(ablation::ABLATED_SUFFIX) == Some(a.as_str()))
-        });
-    let is_looped_alias = !is_model
-        && !is_ablated_alias
-        && requested_name.is_some_and(|n| {
-            loop_names.iter().any(|x| x == n)
-                || o.model_aliases
-                    .iter()
-                    .any(|a| !a.is_empty() && n.strip_suffix(looped::LOOPED_SUFFIX) == Some(a.as_str()))
-        });
-    if !is_model && !is_ablated_alias && !is_looped_alias {
-        return Err(ApiError { status: 404, ..ApiError::param(format!("The loaded model is {}.", o.model), "model") });
-    }
-    let requested_name = if is_stock_alias { o.model.clone() } else { requested_name.unwrap().to_string() };
-    let mut ablate = is_ablated_alias;
+    let mut ablate = mode.ablate;
     if body.contains_key(ablation::REQUEST_FIELD) {
         let ablated = boolean(body.get(ablation::REQUEST_FIELD), ablation::REQUEST_FIELD)?;
         if ablate && !ablated {
@@ -805,6 +787,13 @@ pub fn validate_request(body: &Value, kind: &str, o: &ValidateOptions) -> Result
     } else {
         None
     };
+    let is_looped_alias = mode.passes != 0;
+    if is_looped_alias && !o.loop_available {
+        return Err(ApiError::param(looped::NO_REQUEST_MODE, "model"));
+    }
+    if is_looped_alias && o.loop_max_passes > 0 && mode.passes > o.loop_max_passes {
+        return Err(ApiError::param("The model ID exceeds the engine loop limit.", "model"));
+    }
     if is_looped_alias && loop_flag == Some(false) {
         return Err(ApiError::param(
             format!("{} false and the looped model name disagree. Use one mode.", looped::REQUEST_FIELD),
@@ -813,7 +802,9 @@ pub fn validate_request(body: &Value, kind: &str, o: &ValidateOptions) -> Result
     }
     let loop_passes = if body.contains_key(looped::PASSES_FIELD) {
         let passes = integer(body.get(looped::PASSES_FIELD), looped::PASSES_FIELD, 0, looped::MAX_LOOP_PASSES)?;
-        if (is_looped_alias || loop_flag == Some(true)) && passes < looped::DEFAULT_LOOP_PASSES {
+        // The explicit -t1 ID and a one-pass body both mean stock execution.
+        let same_single_pass = mode.passes == 1 && passes == 1 && loop_flag.is_none();
+        if (is_looped_alias || loop_flag == Some(true)) && passes < looped::DEFAULT_LOOP_PASSES && !same_single_pass {
             return Err(ApiError::param(
                 format!(
                     "{} and the looped mode disagree. Use passes >= {} or disable looping.",
@@ -835,8 +826,10 @@ pub fn validate_request(body: &Value, kind: &str, o: &ValidateOptions) -> Result
             ));
         }
         if passes >= looped::DEFAULT_LOOP_PASSES { passes } else { 0 }
-    } else if is_looped_alias || loop_flag == Some(true) {
+    } else if loop_flag == Some(true) {
         looped::DEFAULT_LOOP_PASSES
+    } else if mode.passes >= looped::DEFAULT_LOOP_PASSES {
+        mode.passes
     } else {
         0
     };
@@ -1015,7 +1008,7 @@ pub fn validate_request(body: &Value, kind: &str, o: &ValidateOptions) -> Result
     }
     if kind != "chat" {
         for name in ["output_sampling", "tool_sampling", "think_moe_top_k", "think_moe_alpha_norm"] {
-            if controls.contains_key(name) {
+            if controls.contains_key(name) && !recipe.is_some_and(|r| r.forces(name)) {
                 return Err(ApiError::param(format!("{name} is supported by chat completions only."), name));
             }
         }
@@ -1034,7 +1027,7 @@ pub fn validate_request(body: &Value, kind: &str, o: &ValidateOptions) -> Result
     if constraint.is_some() && top != 0 {
         return Err(ApiError::param("logprobs is not supported with structured output.", "logprobs"));
     }
-    let mut r = Request::new(kind, &requested_name, count, spec);
+    let mut r = Request::new(kind, requested_name, count, spec);
     r.stream = stream;
     r.include_usage = usage;
     r.enable_thinking = thinking;
@@ -1074,5 +1067,5 @@ pub fn validate_request(body: &Value, kind: &str, o: &ValidateOptions) -> Result
     r.frequency_penalty = penalties[1];
     r.repetition_penalty = penalties[2];
     resolve_phase_sampling(&mut r, &controls, o.vocab, output_preset)?;
-    Ok(r)
+    Ok((r, rules))
 }

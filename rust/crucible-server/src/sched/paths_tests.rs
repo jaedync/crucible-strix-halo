@@ -61,6 +61,7 @@ fn test_cancelled_waiter_never_reaches_engine_and_releases_admission() {
     let cancelled = b.submit_job(&[50], &request(8), &none()).expect("submit");
     cancelled.cancel_job();
     let peer = b.submit_job(&[9], &request(8), &none()).expect("submit");
+    wait_for("one request running, one waiting", || b.shared.request_load() == (1, 1));
     first.cancel_job();
     assert_eq!(collect3(&peer), range(10, 18));
     let opens: Vec<Value> = scratch

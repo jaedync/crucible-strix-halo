@@ -9,6 +9,7 @@
 pub mod ablation;
 pub mod anthropic;
 pub mod api;
+mod canon;
 pub mod cli;
 pub mod conn;
 pub mod draft_capture;
@@ -26,6 +27,7 @@ pub mod metrics_engine;
 pub mod metrics_load;
 pub mod metrics_py;
 pub mod metrics_turn;
+mod modifiers;
 pub mod pyval;
 pub mod request;
 pub mod response;

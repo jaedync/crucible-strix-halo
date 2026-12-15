@@ -635,6 +635,9 @@ impl Backend for BackendRef {
     fn session_counts(&self) -> Option<Value> {
         self.0.session_counts()
     }
+    fn health_load(&self) -> crate::traits::Load {
+        self.0.health_load()
+    }
     fn fatal(&self) -> Value {
         self.0.fatal()
     }
@@ -658,6 +661,9 @@ impl Backend for BackendRef {
     }
     fn constraint_ready(&self) -> bool {
         self.0.constraint_ready()
+    }
+    fn sampling_limits(&self) -> crate::traits::SamplingLimits {
+        self.0.sampling_limits()
     }
     fn output_sampling_ready(&self) -> bool {
         self.0.output_sampling_ready()
