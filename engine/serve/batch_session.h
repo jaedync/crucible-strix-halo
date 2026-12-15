@@ -1115,7 +1115,7 @@ class BatchSession {
     const int width = state.Route(phase).first;
     const int end = state.options.think_moe_end;
     int limit = width && width != kTopK ? kPhaseMoePrefillRows : rows;
-    if (end > int64_t(state.cursor)) limit = std::min(limit, end - int(state.cursor));
+    if (width != kTopK && end > int64_t(state.cursor)) limit = std::min(limit, end - int(state.cursor));
     if (limit < rows) {
       rows = limit;
       joined.reset();

@@ -166,6 +166,13 @@ void TestBoundedPrefill() {
   req.think_moe_top_k = 0;
   Complete(session, 3, req);
   assert(native == engine.chunks);
+  // Replaying a forced close at native width must keep the exact same launch schedule.
+  req.in_thinking = false;
+  req.think_moe_top_k = kTopK;
+  req.think_moe_end = 147;
+  engine.chunks.clear();
+  Complete(session, 4, req);
+  assert(native == engine.chunks);
 }
 
 void TestDraftBoundary() {
