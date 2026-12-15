@@ -1,6 +1,6 @@
 # DeepSeek-V4.1-Flash (`deepseek_v41`) Plugin Design and 128 GiB UMA Budget
 
-As of v0.44.27, this document specifies Crucible's fifth bundled per-family plugin, `libcrucible_deepseekv41.so`.
+Crucible v0.44.27 ships `libcrucible_deepseekv41.so` as its fifth model plugin.
 All shapes, equations, tensor inventories, and byte counts come from primary upstream sources:
 
 - `deepseek-ai/DeepSeek-V4.1-Flash-1214`: `config.json`, `inference/model.py`, `inference/engram.py`, `inference/kernel.py`, `inference/convert.py`, and `encoding/encoding.py`.
@@ -112,7 +112,10 @@ Every layer also holds a fixed `128`-token sliding-window ring buffer (`40` back
 | FP8 middle tier (FP8-KV `528 B`, FP8-Idx `132 B`, FP8-Win `528 B`, Engram hist `4 B/tok`) | 28.45 MiB (`+0.19` MTP) | 105.98 MiB (`+0.19` MTP) | 416.10 MiB (`+0.19` MTP) | 1,656.60 MiB (`+0.19` MTP) |
 | BF16 exact tier (BF16-KV `1024 B`, BF16-Idx `256 B`, BF16-Win `1024 B`, Engram hist `4 B/tok`) | 55.09 MiB (`+0.38` MTP) | 205.27 MiB (`+0.38` MTP) | 806.02 MiB (`+0.38` MTP) | 3,209.02 MiB (`+0.38` MTP) |
 
-### 2.4 Strix Halo 128 GiB UMA Operating Envelopes
+### 2.4 Reference layouts for 128 GiB of UMA
+
+The table uses the native FP4/FP8 reference tier. For serving, v0.44.27 uses the BF16 tier from section 2.3.
+With automatic fit enabled, the CLI checks that tier and the shared workspace in `deepseekv41_layout_fits_uma` before startup.
 
 Assuming `125.0 GiB` usable Linux `MemTotal` (`512 MiB` BIOS UMA carveout) and the checked workspace budget from `arena_plan.h` and `memory_fit.rs`: `459,793,408 B` (`0.428 GiB`) at `--prefill 1024` (or `165,667,840 B` / `0.154 GiB` at `--prefill 256`, which budgets FP16 attention/MoE activations plus `64 MiB` EXL3 staging; standalone FP32 scratch doubles Q/O/MoE buffers to `~0.68 GiB` at `T = 1024`):
 
@@ -145,7 +148,7 @@ All `48,120` quantized matrices in `turboderp/DeepSeek-V4.1-Flash-1017-exl3@1.68
 `K = 1.5` (`code = 15`) fits every lane's 8-state window inside `27` bits (`shift + 27 <= 59 <= 64`), so `w2` is never needed in decode GEMV.
 To keep `1.68bpw` plus future `2.25bpw` / `2.68bpw` quantizations supported without rebuilds, `deepseekv41` instantiates `K in {15, 2, 25, 3, 35, 4, 5, 6, 7, 8}` using Crucible's shared `engine/exl3/` transforms (`LinInLane`, `LinOutLane`, `LinScaleLane`) and kernel decoders (`DecodeLane`, `Exl3GemmBody`), adding zero entries to `tests/test_format_seam.py`.
 
-## 4. Plugin Architecture and Integration Plan
+## 4. Plugin architecture and integration
 
 ### 4.1 Standalone Plugin Layout
 
