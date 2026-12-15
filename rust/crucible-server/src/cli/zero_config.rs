@@ -296,14 +296,19 @@ pub fn prepare_serve_with(
         flags.has_short_ctx = flags.explicit_short_ctx.is_some();
         flags.has_short_streams = flags.explicit_short_streams.is_some();
         let dtype = parsed.str("kv_cache_dtype");
-        let (fp, storage) = uma_fit::measure_checkpoint_for_window(&ckpt, window, dtype.as_deref());
+        let moe = super::moe_fit::MoeFit::resolve(
+            parsed.int("moe_top_k"),
+            parsed.int("prefill"),
+            parsed.str("dflash").is_some(),
+        );
+        let (fp, storage, moe) = uma_fit::measure_checkpoint_for_window(&ckpt, window, dtype.as_deref(), moe);
         let run = memory_fit::GlmRun {
-            prefill: parsed.int("prefill").unwrap_or(0),
+            prefill: moe.prefill.unwrap_or(0),
             mtp: window != 0,
             vision: parsed.flag("vision"),
             ..Default::default()
         };
-        if let Some(rec) = uma_fit::recommend_with_run(host, &fp, ple_host_active, run) {
+        if let Some(rec) = uma_fit::recommend_with_run(host, &fp, ple_host_active, run, moe) {
             let inject_ctx = !flags.has_ctx && !(flags.has_short_ctx && rec.ctx < CTX_DEFAULT);
             // Check the final layout, including the smallest fallback when no candidate fits.
             if fp.is_deepseekv41 {
@@ -466,7 +471,7 @@ pub fn prepare_serve_with(
                         if let Err(need) = memory_fit::inkling2_layout_fits_uma(
                             budget,
                             fp.weights_bytes.saturating_add(dflash_bytes),
-                            reserve_bytes,
+                            reserve_bytes.saturating_add(moe.inkling_workspace(eff_streams, run.exact)),
                             cfg,
                             full_streams,
                             eff_ctx,
@@ -512,8 +517,9 @@ pub fn prepare_serve_with(
                     .saturating_add(
                         (short as u64).saturating_mul(storage.serve_slot_bytes(fp.is_qwen4, short_ctx, full_ctx)),
                     );
+                let fixed = fp.weights_bytes.saturating_add(moe.stage_bytes(fp.is_qwen4));
                 let available_for_cache_and_reserve_mib = uma_fit::effective_budget_bytes(host)
-                    .map(|budget| budget.saturating_sub(fp.weights_bytes).saturating_sub(slots_bytes) / (1u64 << 20));
+                    .map(|budget| budget.saturating_sub(fixed).saturating_sub(slots_bytes) / (1u64 << 20));
                 let margin_gib =
                     explicit_margin.unwrap_or(crate::sched::slot_lru::DEFAULT_PROMPT_CACHE_RAM_MARGIN_GIB);
                 let req_cache = flags.explicit_cache_mib.unwrap_or(rec.conversation_cache_mib);
@@ -941,6 +947,32 @@ mod tests {
         let a4: Vec<String> = ["crucible", "--version"].iter().map(|s| s.to_string()).collect();
         let (_, _, fl4) = scan_serve_argv(&a4);
         assert!(fl4.help_or_version);
+    }
+
+    #[test]
+    fn runtime_moe_fit_changes_the_qwen_stream_recommendation() {
+        let dir = std::env::temp_dir().join(format!("crucible-zc-moe-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("config.json"), r#"{"model_type":"qwen4_moe","hidden_size":2048}"#).unwrap();
+        std::fs::write(dir.join("model.safetensors.index.json"), r#"{"metadata":{"total_size":32212254720}}"#).unwrap();
+        let checkpoint = dir.to_str().unwrap();
+        let (fp, _, _) =
+            uma_fit::measure_checkpoint_for_window(&dir, 4096, None, crate::cli::moe_fit::MoeFit::default());
+        let budget = fp.weights_bytes + 12 * fp.slot_256k_bytes + ((11264 + 9700 + 4096 + 512) << 20);
+        let host = HostMemory {
+            mem_total_kb: Some(budget / 1024),
+            mem_available_kb: None,
+            kfd_gfx: vec![],
+            class: MemoryClass::Full128G,
+        };
+        for (k, streams) in [("8", "12"), ("16", "8")] {
+            let argv =
+                ["crucible", "--no-auto-mtp", "--mtp-window=4096", "--moe-top-k", k, checkpoint].map(String::from);
+            let launch =
+                prepare_serve_with(&argv, None, &host, &HfOptions::default(), &MtpFetchOptions::default()).unwrap();
+            assert!(launch.argv.windows(2).any(|p| p == ["--streams", streams]), "{:?}", launch.argv);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

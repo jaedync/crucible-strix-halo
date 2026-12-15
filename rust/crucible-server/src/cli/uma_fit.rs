@@ -6,6 +6,7 @@
 //! whenever the user did not supply those flags explicitly.
 use super::formats;
 use super::memory_fit;
+use super::moe_fit::{MoeFit, MoePack};
 use super::rocm_setup;
 use super::run::{CONVERSATION_CACHE_MIB_DEFAULT, CTX_DEFAULT, HOST_RESERVE_MIB_DEFAULT};
 use crucible_chat::pyjson;
@@ -235,14 +236,16 @@ pub fn probe_host(proc_root: &Path, sysfs_root: &Path) -> HostMemory {
 /// Compute checkpoint weight footprint and n-gram PLE table size on disk using the active `CRUCIBLE_COMPACT_STATE`
 /// and `CRUCIBLE_QSA_KV_QUANT` environment settings (`CRUCIBLE_EXACT=1` forces FP16 KV).
 pub fn measure_checkpoint(checkpoint: &Path) -> CheckpointFootprint {
-    measure_checkpoint_for_window(checkpoint, crate::request::default_mtp_window(formats::is_qwen4(checkpoint)), None).0
+    let window = crate::request::default_mtp_window(formats::is_qwen4(checkpoint));
+    measure_checkpoint_for_window(checkpoint, window, None, MoeFit::resolve(None, None, false)).0
 }
 
 pub(super) fn measure_checkpoint_for_window(
     checkpoint: &Path,
     window: i64,
     dtype: Option<&str>,
-) -> (CheckpointFootprint, SlotStorage) {
+    moe: MoeFit,
+) -> (CheckpointFootprint, SlotStorage, MoeFit) {
     let compact = std::env::var("CRUCIBLE_COMPACT_STATE").ok().as_deref() != Some("0");
     let exact = std::env::var("CRUCIBLE_EXACT").ok();
     let env_kv = std::env::var("CRUCIBLE_QSA_KV_QUANT").ok();
@@ -250,16 +253,21 @@ pub(super) fn measure_checkpoint_for_window(
     let pool = std::env::var("CRUCIBLE_QSA_POOL_BF16").unwrap_or_default();
     let span = std::env::var("CRUCIBLE_SPEC_SPAN").unwrap_or_default();
     let head_screen = std::env::var("CRUCIBLE_HEAD_SCREEN").unwrap_or_default();
-    measure_storage(
+    let (mut fp, storage, pack) = measure_storage(
         checkpoint,
         compact,
         window,
-        exact.as_deref() == Some("1"),
-        &pool,
-        &head_screen,
+        StorageModes { exact: exact.as_deref() == Some("1"), pool: &pool, head_screen: &head_screen },
         kv_layout,
         pending_rows(&span),
-    )
+    );
+    // Resolve the working geometry once, before both the recommendation and the explicit layout check.
+    if let (Some(cfg), Some(k)) = (&mut fp.glm5next_config, moe.top_k) {
+        if cfg.n_routed_experts > 0 && cfg.num_experts_per_tok > 0 {
+            cfg.num_experts_per_tok = k;
+        }
+    }
+    (fp, storage, MoeFit { pack, ..moe })
 }
 
 /// Same as [`measure_checkpoint`], with deterministic switches for host tests.
@@ -269,7 +277,8 @@ pub fn measure_checkpoint_with(checkpoint: &Path, compact: bool) -> CheckpointFo
 
 pub fn measure_checkpoint_with_kv(checkpoint: &Path, compact: bool, kv_layout: KvCacheLayout) -> CheckpointFootprint {
     let window = crate::request::default_mtp_window(formats::is_qwen4(checkpoint));
-    measure_storage(checkpoint, compact, window, false, "auto", "auto", kv_layout, 8).0
+    let modes = StorageModes { exact: false, pool: "auto", head_screen: "auto" };
+    measure_storage(checkpoint, compact, window, modes, kv_layout, 8).0
 }
 
 /// True when `name` is a single or sharded PLE n-gram sidecar (`ngram_embedding.safetensors` or
@@ -316,16 +325,20 @@ pub fn has_ple_sidecar(checkpoint: &Path) -> bool {
     ple_sidecar_bytes(checkpoint).is_some()
 }
 
+struct StorageModes<'a> {
+    exact: bool,
+    pool: &'a str,
+    head_screen: &'a str,
+}
+
 fn measure_storage(
     checkpoint: &Path,
     compact: bool,
     window: i64,
-    exact: bool,
-    pool: &str,
-    head_screen: &str,
+    StorageModes { exact, pool, head_screen }: StorageModes<'_>,
     kv_layout: KvCacheLayout,
     pending_rows: u64,
-) -> (CheckpointFootprint, SlotStorage) {
+) -> (CheckpointFootprint, SlotStorage, MoePack) {
     let is_qwen4_dense = formats::is_qwen4_dense(checkpoint);
     let is_qwen4 = is_qwen4_dense || formats::is_qwen4_moe(checkpoint);
     let is_hy4 = formats::is_hy4(checkpoint);
@@ -343,12 +356,17 @@ fn measure_storage(
     let mut counted_mtp4 = false;
     let mut has_mtp = false;
     let mut exl3 = false;
+    let mut pack = MoePack::default();
     let index_path = checkpoint.join("model.safetensors.index.json");
     if let Ok(text) = fs::read_to_string(&index_path) {
         if let Ok(doc) = pyjson::loads(&text) {
             if let Some(Value::Dict(wm)) = doc.get("weight_map") {
                 // CheckpointIsNativeFp8Bf16 uses the trunk, not the optional MTP sidecar.
                 exl3 = wm.contains_key("model.language_model.layers.0.linear_attn.in_proj_qkv.trellis");
+                pack.native_fp8 = !exl3 && wm.contains_key("model.language_model.layers.0.linear_attn.in_proj_qkv.weight");
+                pack.mtp_fp8 = !wm.contains_key("mtp.layers.0.self_attn.q_proj.trellis")
+                    && (wm.contains_key("mtp.layers.0.self_attn.q_proj.weight")
+                        || wm.contains_key("mtp.layers.0.mlp.experts.0.gate_proj.weight_scale_inv"));
                 let mut shards = BTreeSet::new();
                 let mut rank_shards = BTreeSet::new();
                 for (k, v) in wm {
@@ -482,7 +500,8 @@ fn measure_storage(
         slot_256k_bytes,
         mtp_window: window,
     };
-    (footprint, storage)
+    pack.mtp_fp8 |= counted_mtp4 || checkpoint.join("mtp4.safetensors").is_file();
+    (footprint, storage, pack)
 }
 
 /// Effective UMA budget in bytes using `MemTotal` capped by `MemAvailable + 4 GiB` when both are known.
@@ -506,6 +525,8 @@ pub fn reserve_mib_for_class(class: MemoryClass) -> i64 {
 }
 
 fn recommend_inkling2_defaults(
+    moe: MoeFit,
+    exact: bool,
     host: &HostMemory,
     ckpt: &CheckpointFootprint,
     budget_bytes: u64,
@@ -538,7 +559,7 @@ fn recommend_inkling2_defaults(
             || memory_fit::inkling2_fits_uma(
                 budget_bytes,
                 ckpt.weights_bytes,
-                reserve_bytes,
+                reserve_bytes.saturating_add(moe.inkling_workspace(streams, exact)),
                 &cfg,
                 streams,
                 ctx,
@@ -725,7 +746,8 @@ fn recommend_deepseekv41_defaults(
 /// Pick safe UMA defaults for `host` and `ckpt` (respecting `ple_host` residency).
 /// Returns `None` for Hy4 checkpoints (single-slot fixed contract).
 pub fn recommend_defaults(host: &HostMemory, ckpt: &CheckpointFootprint, ple_host: bool) -> Option<UmaDefaults> {
-    recommend_with_run(host, ckpt, ple_host, memory_fit::GlmRun::from(ckpt.mtp_window != 0))
+    let moe = MoeFit::resolve(None, None, false);
+    recommend_with_run(host, ckpt, ple_host, memory_fit::GlmRun::from(ckpt.mtp_window != 0), moe)
 }
 
 pub(super) fn recommend_with_run(
@@ -733,6 +755,7 @@ pub(super) fn recommend_with_run(
     ckpt: &CheckpointFootprint,
     ple_host: bool,
     run: memory_fit::GlmRun,
+    moe: MoeFit,
 ) -> Option<UmaDefaults> {
     if ckpt.is_hy4 {
         return None;
@@ -750,7 +773,7 @@ pub(super) fn recommend_with_run(
         return Some(recommend_glm5next_defaults(run, host, ckpt, budget, reserve_mib));
     }
     if ckpt.is_inkling2 {
-        return Some(recommend_inkling2_defaults(host, ckpt, budget_bytes, reserve_mib));
+        return Some(recommend_inkling2_defaults(moe, run.exact, host, ckpt, budget_bytes, reserve_mib));
     }
     // Under CRUCIBLE_PLE_HOST=1, ngram_embedding.safetensors is demand-paged from disk in the OS page cache
     // (reclaimable, already reflected in MemAvailable), not pinned GPU VRAM. Only charge ple_bytes when the
@@ -760,6 +783,7 @@ pub(super) fn recommend_with_run(
         .weights_bytes
         .saturating_add(ple_overhead)
         .saturating_add(ckpt.head_screen_bytes)
+        .saturating_add(if ckpt.is_qwen4_dense { 0 } else { moe.stage_bytes(ckpt.is_qwen4) })
         .saturating_add((reserve_mib as u64).saturating_mul(BYTES_PER_MIB));
     let headroom = budget_bytes.saturating_sub(fixed_bytes);
     let slot_bytes = if ckpt.slot_256k_bytes > 0 {
@@ -1054,28 +1078,33 @@ mod tests {
             r#"{"weight_map":{"model.language_model.layers.0.linear_attn.in_proj_qkv.trellis":"model-00001.safetensors"}}"#,
         )
         .unwrap();
+        let measure = |window, exact, pool, head_screen, kv| {
+            measure_storage(&dir, true, window, StorageModes { exact, pool, head_screen }, kv, 8).0
+        };
         let before = measure_checkpoint_with(&dir, true);
         assert_eq!(before.weights_bytes, 4096);
         // EXL3: ten trunk layers plus full MTP, with two bytes per pooled key element.
         let fixed = 30 * (32 * 128 * 128 + 64 + 16 * 8192 + 32 * 8 * 258) * 4 + 16 * 8192 * 4;
         assert_eq!(before.slot_256k_bytes, fixed + 11 * (262_144 * 2112 + 8192));
-        assert_eq!(measure_storage(&dir, true, 0, true, "1", "auto", KvCacheLayout::Q8, 8).0.slot_256k_bytes, 6_361_869_824);
-        assert_eq!(measure_storage(&dir, true, 0, true, "1", "auto", KvCacheLayout::Q8Q4_1, 8).0.slot_256k_bytes, 6_361_869_824);
-        assert_eq!(measure_storage(&dir, true, 4096, false, "0", "auto", KvCacheLayout::Fp16, 8).0.slot_256k_bytes, 5_872_217_600);
+        assert_eq!(measure(0, true, "1", "auto", KvCacheLayout::Q8).slot_256k_bytes, 6_361_869_824);
+        assert_eq!(measure(0, true, "1", "auto", KvCacheLayout::Q8Q4_1).slot_256k_bytes, 6_361_869_824);
+        assert_eq!(measure(4096, false, "0", "auto", KvCacheLayout::Fp16).slot_256k_bytes, 5_872_217_600);
         // Head screen UMA accounting: active on EXL3 Qwen4 unless CRUCIBLE_EXACT=1 or CRUCIBLE_HEAD_SCREEN=0.
         assert_eq!(before.head_screen_bytes, head_screen_total_bytes(2048, 248_320));
-        assert_eq!(measure_storage(&dir, true, 0, true, "auto", "1", KvCacheLayout::Fp16, 8).0.head_screen_bytes, 0);
-        assert_eq!(measure_storage(&dir, true, 0, false, "auto", "0", KvCacheLayout::Fp16, 8).0.head_screen_bytes, 0);
+        assert_eq!(measure(0, true, "auto", "1", KvCacheLayout::Fp16).head_screen_bytes, 0);
+        assert_eq!(measure(0, false, "auto", "0", KvCacheLayout::Fp16).head_screen_bytes, 0);
 
         // Dropping an unindexed 1207 mtp4.safetensors sidecar must add its bytes to weights_bytes.
         fs::write(dir.join("mtp4.safetensors"), vec![0u8; 2048]).unwrap();
         assert_eq!(measure_checkpoint_with_kv(&dir, true, KvCacheLayout::Q8).slot_256k_bytes, 3_409_079_808);
-        assert_eq!(measure_storage(&dir, true, 4096, false, "auto", "auto", KvCacheLayout::Q8, 8).0.slot_256k_bytes, 3_149_852_160);
+        assert_eq!(measure(4096, false, "auto", "auto", KvCacheLayout::Q8).slot_256k_bytes, 3_149_852_160);
         // Hybrid Q8/Q4_1 saves 224 B/pos vs Q8 across 11 layers at 256K (616 MiB/slot -> 9.625 GiB at C=16).
         assert_eq!(
             measure_checkpoint_with_kv(&dir, true, KvCacheLayout::Q8Q4_1).slot_256k_bytes,
             3_409_079_808 - 11 * 262_144 * 224
         );
+        let (_, _, moe) = measure_checkpoint_for_window(&dir, 0, None, MoeFit::resolve(Some(16), None, false));
+        assert!(moe.pack.mtp_fp8 && !moe.pack.native_fp8);
         let after = measure_checkpoint_with(&dir, true);
         assert_eq!(after.weights_bytes, 4096 + 2048);
         let _ = fs::remove_dir_all(&dir);

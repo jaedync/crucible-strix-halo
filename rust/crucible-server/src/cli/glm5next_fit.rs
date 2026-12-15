@@ -139,7 +139,9 @@ fn vision(c: &Glm5NextConfig, ctx: u128) -> (u128, u128) {
 fn moe(c: &Glm5NextConfig, rows: u128, inter: u128) -> u128 {
     let h = c.hidden_size as u128;
     let experts = c.num_experts_per_tok.max(1) as u128;
-    let tk = rows.min(4096) * experts;
+    // Glm5NextWorkspaceLayout caps the routed chunk, but keeps the index and weight arrays at full length.
+    let chunk = (4096 * 8 / experts.max(8)).max(1);
+    let tk = rows.min(chunk) * experts;
     let decode = rows.min(16) * experts;
     let i = c.moe_intermediate_size.max(1) as u128;
     let partial = (2 * tk).max(8 * decode);
