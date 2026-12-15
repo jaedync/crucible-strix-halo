@@ -160,6 +160,16 @@ struct Glm5NextGpuLogitView {
     gpu_logits = d_ptr;
     gpu_row_indices = std::move(rows);
   }
+  void CopyRows(size_t first, size_t rows, size_t vocab, float* dst) const {
+    if (!host_logits.empty()) {
+      std::copy_n(host_logits.data() + first * vocab, rows * vocab, dst);
+      return;
+    }
+    for (size_t r = 0; r < rows; ++r) {
+      const size_t row = size_t(gpu_row_indices.at(first + r));
+      HIP_OK(hipMemcpy(dst + r * vocab, gpu_logits + row * vocab, vocab * sizeof(float), hipMemcpyDeviceToHost));
+    }
+  }
   void ClearIfGpu(const float* d_ptr) noexcept {
     if (gpu_logits == d_ptr) {
       gpu_logits = nullptr;
@@ -176,7 +186,7 @@ struct Glm5NextGpuRequest {
   uint64_t id = 0;
   uint64_t slot_generation = 0;
   OpenRequest req;
-  crucible::sampling::Options sampling_opts;
+  glm5next::SamplingState sampling_opts;
   crucible::sampling::PenaltyHistory penalties;
   GlmSlots::Lease slot;
   crucible::glm5next::Glm5NextDeviceState& state;
@@ -189,6 +199,7 @@ struct Glm5NextGpuRequest {
   // and speculative steps all append through this function.
   void Record(int token) {
     last_token = token;
+    sampling_opts.Record(token);
     ++generated;
     if (history) history->Append({&token, 1});
   }
@@ -223,7 +234,7 @@ struct Glm5NextGpuRequest {
   uint64_t NextPosition() const { return uint64_t(req.ids.size()) + uint64_t(generated); }
 
   std::unique_ptr<glm5next::DraftSampler> NewSampler(int k_draft) {
-    if (sampling_opts.temperature <= 0) return nullptr;
+    if (sampling_opts.base.temperature <= 0 && !sampling_opts.phases.HasSampling()) return nullptr;
     auto sampler = std::make_unique<glm5next::DraftSampler>(sampling_opts, penalties, NextPosition(), draft_feedback,
                                                            size_t(k_draft));
     if (!sampler->Enabled()) return nullptr;
@@ -233,17 +244,8 @@ struct Glm5NextGpuRequest {
   glm5next::VerifiedDraft Verify(std::span<const int> drafts, int offset, int vocab,
                                 std::span<const int> greedy, std::span<const float> logits,
                                 sampling::CandidateRows& candidates, bool copied, auto stop) {
-    auto result = glm5next::VerifyDraft(drafts, req.max_tokens - generated, penalties, [&](size_t j) {
-      const size_t index = size_t(offset) + j;
-      // A mixed batch can supply both arrays, or only full logits if any draw needs them.
-      if (!sampling_opts.HostDraw() && !greedy.empty()) return greedy[index];
-      if (!candidates.empty()) {
-        return sampling::FromShortlist(std::move(candidates[index]), sampling_opts)
-            .KeyedSample(sampling_opts.seed, NextPosition() + j);
-      }
-      return glm5next::SampleGlm5NextToken(logits.data() + index * vocab, vocab, sampling_opts, penalties,
-                                          NextPosition() + j);
-    }, stop);
+    const glm5next::TargetRows rows{size_t(offset), vocab, greedy, logits, candidates};
+    auto result = rows.Verify(drafts, req.max_tokens - generated, penalties, sampling_opts, NextPosition(), stop);
     if (!copied) draft_feedback.Observe(drafts, result.emitted);
     return result;
   }
@@ -265,8 +267,8 @@ struct Glm5NextGpuRequest {
         id(req_id),
         slot_generation(gen),
         req(std::move(r)),
-        sampling_opts(glm5next::SamplingOptionsFromRequest(req)),
-        penalties(crucible::sampling::RequestPenalties(req.ids, sampling_opts, cfg.geom.vocab_size)),
+        sampling_opts(glm5next::SamplingOptionsFromRequest(req), req.phases),
+        penalties(crucible::sampling::RequestPenalties(req.ids, sampling_opts.base, req.phases, cfg.geom.vocab_size)),
         slot(std::move(owner)),
         state(*slot->state) {
     if (req.spec > 0 && req.lookup > 1) {
@@ -346,7 +348,7 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
       throw Failure(CRUCIBLE_E_REFUSED, "glm5next GPU session: all slots are busy");
     }
     const int slot_ctx = glm5next::ResolveSlotContext(request, info_.context);
-    glm5next::ValidateOpenRequest(request, dw_.cfg.geom.vocab_size, slot_ctx);
+    glm5next::ValidateOpenRequest(request, dw_.cfg.geom, slot_ctx);
     if (request.ablate && (!abl_ || !abl_->request_mode)) {
       throw Failure(CRUCIBLE_E_REFUSED,
                     "glm5next GPU session: ablate=1 requires CRUCIBLE_ABLATE=FILE and CRUCIBLE_ABLATE_MODE=request");
@@ -357,7 +359,8 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
     const uint64_t gen = next_generation_++;
     ConversationPolicy policy;
     policy.prefill_rows = info_.pass_rows;
-    policy.tenant = request.tenant;
+    // Reserved cuts and portable snapshots use the same route and continuation boundary.
+    policy.tenant = crucible::PhaseTenant(request.tenant, request.phases);
     const bool reuse = cache_.Budget() && request.cache_control == "auto";
     const bool needs_mtp = mtp_enabled_ && request.spec > 0;
     auto hit = reuse ? cache_.Find(request.ids, policy, 0, request.ids.size() - 1, info_.pass_rows, needs_mtp)
@@ -432,7 +435,7 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
     }
 
     const bool save_end = reserved_.ReservedBytes() && r.req.cache_control != "bypass" && r.images.empty();
-    const bool greedy = !r.sampling_opts.HostDraw() && !save_end;
+    const bool greedy = !r.sampling_opts.Active().HostDraw() && !save_end;
     const bool warm_req_mtp = (mtp_enabled_ && r.req.spec > 0);
     std::vector<float> logits;
     int greedy_tok = -1;
@@ -447,8 +450,11 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
         frontiers = BatchCacheFrontiers(r.req.ids.size(), boundary, chunk, size_t(r.req.shared_prefix_tokens));
       }
       // The state owns the committed position. cached_tokens counts only restored rows.
-      for (size_t off = size_t(r.state.pos); off < r.req.ids.size(); off += size_t(chunk)) {
-        const size_t n = std::min(size_t(chunk), r.req.ids.size() - off);
+      while (size_t(r.state.pos) < r.req.ids.size()) {
+        const size_t off = size_t(r.state.pos);
+        const auto pass = r.sampling_opts.Prefill(dw_.cfg.geom, off, r.req.ids.size(), size_t(chunk));
+        ws_.moe_route = pass.moe;
+        const size_t n = pass.rows;
         std::vector<int> slice(r.req.ids.begin() + std::ptrdiff_t(off), r.req.ids.begin() + std::ptrdiff_t(off + n));
         std::vector<int> slot_slice;
         const std::vector<int>* slot_ptr = nullptr;
@@ -515,7 +521,10 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
   Events Step(const std::vector<uint64_t>& ids) override {
     if (poisoned_) throw Failure(CRUCIBLE_E_POISONED, "glm5next GPU session: session is poisoned");
     ValidateStepIds(ids);
-    ScopedHeadScreenHint head(ws_, BatchHeadHint(ids));
+    const auto route = BatchRoute(ids);
+    if (!route) return SplitStep(ids, false);
+    ws_.moe_route = route->moe;
+    ScopedHeadScreenHint head(ws_, BatchTarget(ids).hint);
     Events out;
     const int vocab = dw_.cfg.geom.vocab_size;
     bool mutated = false;
@@ -535,7 +544,7 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
           states.push_back(&r.state);
           toks.push_back(r.last_token);
           row_ablate.push_back(r.req.ablate);
-          if (r.sampling_opts.HostDraw()) all_greedy = false;
+          if (r.sampling_opts.Active().HostDraw()) all_greedy = false;
           if (r.req.spec > 0) any_spec = true;
         }
         const crucible::FamilyAblationPass abl_pass = crucible::MakeBatchAblationPass(abl_, row_ablate);
@@ -573,7 +582,7 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
 
       if (ids.size() == 1) {
         Glm5NextGpuRequest& r = requests_.at(ids[0]);
-        if (!r.sampling_opts.HostDraw()) {
+        if (!r.sampling_opts.Active().HostDraw()) {
           const double t0 = glm5next::SteadyNowSeconds();
           mutated = true;
           const std::vector<int> am = crucible::glm5next::RunGlm5NextForwardArgmaxTu(
@@ -621,7 +630,12 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
       return (it->second.req.spec > 0) ? SpecStep(ids[0]) : Step(ids);
     }
 
-    ScopedHeadScreenHint head(ws_, BatchHeadHint(ids));
+    const auto route = BatchRoute(ids);
+    if (!route) return SplitStep(ids, true);
+    if (route->single_step) return Step(ids);
+    ws_.moe_route = route->moe;
+    const auto plan = BatchTarget(ids);
+    ScopedHeadScreenHint head(ws_, plan.hint);
     // Batched concurrent speculative verify across C = 2..8 streams in ONE shared-weight trunk pass!
     const int B = static_cast<int>(ids.size());
     const int vocab = dw_.cfg.geom.vocab_size;
@@ -631,29 +645,7 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
     // Safe per-slot fallback BEFORE any state mutation if B exceeds workspace bounds or unsupported config mode.
     if (B > ws_.max_r || B > ws_.max_logit_rows || B > crucible::glm5next::kGlm5NextDsaScoreBatch ||
         !dw_.cfg.geom.index_kpool_always_select_tail || dw_.cfg.geom.qk_rope_head_dim > 0) {
-      Events out;
-      std::vector<float> agg;
-      agg.reserve(static_cast<size_t>(B) * static_cast<size_t>(vocab));
-      for (uint64_t id : ids) {
-        auto it = requests_.find(id);
-        Events evs = (it != requests_.end() && it->second.req.spec > 0) ? SpecStep(id) : Step({id});
-        out.insert(out.end(), evs.begin(), evs.end());
-        if (logit_view_) {
-          if (!logit_view_->host_logits.empty()) {
-            agg.insert(agg.end(), logit_view_->host_logits.begin(), logit_view_->host_logits.end());
-          } else if (logit_view_->gpu_logits && !logit_view_->gpu_row_indices.empty()) {
-            const size_t prev = agg.size();
-            agg.resize(prev + logit_view_->gpu_row_indices.size() * size_t(vocab));
-            for (size_t r = 0; r < logit_view_->gpu_row_indices.size(); ++r) {
-              HIP_OK(hipMemcpy(agg.data() + prev + r * size_t(vocab),
-                               logit_view_->gpu_logits + size_t(logit_view_->gpu_row_indices[r]) * size_t(vocab),
-                               size_t(vocab) * sizeof(float), hipMemcpyDeviceToHost));
-            }
-          }
-        }
-      }
-      if (logit_view_) logit_view_->SetHost(std::move(agg));
-      return out;
+      return SplitStep(ids, true, /*single=*/true);
     }
 
     // Defensive guard: rollback buffers for all slots are pre-allocated in Glm5NextGpuSession.
@@ -686,9 +678,6 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
       std::vector<bool> copied(B, false);
       std::vector<std::vector<int>> copy_cands(static_cast<size_t>(B));
       std::vector<int> copy_keep(static_cast<size_t>(B), 0);
-      bool all_greedy = true;
-      int max_top_k = 0;
-      bool can_compact = true;
       const int ws_budget = std::min(ws_.max_r, ws_.max_logit_rows);
       const int per_slot_ws = std::max(0, (ws_budget / B) - 1);
       const int max_copy_any = std::max(0, std::min(crucible::glm5next::Glm5NextKdaRollbackBuffer::kMaxDraftTokens,
@@ -696,11 +685,6 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
       int used_draft_rows = 0;
       for (int b = 0; b < B; ++b) {
         Glm5NextGpuRequest& r = requests_.at(ids[static_cast<size_t>(b)]);
-        if (r.sampling_opts.HostDraw()) {
-          all_greedy = false;
-          can_compact &= sampling::UseShortlist(r.sampling_opts);
-          max_top_k = std::max(max_top_k, r.sampling_opts.top_k);
-        }
         states[static_cast<size_t>(b)] = &r.state;
         saved_pos[static_cast<size_t>(b)] = r.state.pos;
         const int remaining = r.req.max_tokens - r.generated;
@@ -768,13 +752,12 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
         // The selectors must leave scope before verification to undo tentative penalty counts.
         std::vector<std::unique_ptr<glm5next::DraftSampler>> samplers;
         std::vector<crucible::glm5next::DraftSelector*> selectors;
-        if (!all_greedy) {
-          for (int b : draft_slots) {
-            samplers.push_back(requests_.at(ids[size_t(b)]).NewSampler(spec_k_draft[size_t(b)]));
-            selectors.push_back(samplers.back().get());
-          }
-          if (std::none_of(selectors.begin(), selectors.end(), [](auto* s) { return s != nullptr; })) selectors.clear();
+        // A previously sampled request may now be greedy. Begin clears the preceding chain's feedback.
+        for (int b : draft_slots) {
+          samplers.push_back(requests_.at(ids[size_t(b)]).NewSampler(spec_k_draft[size_t(b)]));
+          selectors.push_back(samplers.back().get());
         }
+        if (std::none_of(selectors.begin(), selectors.end(), [](auto* s) { return s != nullptr; })) selectors.clear();
         batch_chain = crucible::glm5next::RunGlm5NextMtpDraftBatchChainProbsTu(
             dw_, draft_states, draft_anchors, max_k_batch, ws_, /*compute_probs=*/!exact_mode, nullptr, selectors);
       }
@@ -850,16 +833,16 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
       std::vector<float> vlogits;
       std::vector<int> vargmax;
       sampling::CandidateRows candidates;
-      if (can_compact) {
+      if (plan.can_compact) {
         vargmax = crucible::glm5next::RunGlm5NextBatchedVerifyArgmaxTu(dw_, states, tokens_per_slot, snaps, ws_,
                                                                        nullptr, abl_pass);
-        if (!all_greedy) candidates = ReadShortlist(total_rows, max_top_k, vlogits);
+        if (!plan.all_greedy) candidates = ReadShortlist(total_rows, plan.max_top_k, vlogits);
       } else {
         vlogits =
             crucible::glm5next::RunGlm5NextBatchedVerifyTu(dw_, states, tokens_per_slot, snaps, ws_, nullptr, abl_pass);
       }
 
-      const bool device_tail = all_greedy || !candidates.empty();
+      const bool device_tail = plan.all_greedy || !candidates.empty();
       Events out;
       std::vector<float> agg_logits;
       std::vector<int> gpu_tail_rows;
@@ -1000,9 +983,11 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
     }
     const int remaining = r.req.max_tokens - r.generated;
     const int room_ctx = r.state.max_ctx - r.state.pos;
-    if (!mtp_enabled_ || !rollback_ || r.req.spec <= 0 || remaining <= 1 || room_ctx <= 1) {
+    const auto route = r.sampling_opts.Route(dw_.cfg.geom);
+    if (!mtp_enabled_ || !rollback_ || r.req.spec <= 0 || remaining <= 1 || room_ctx <= 1 || route.single_step) {
       return Step({id});
     }
+    ws_.moe_route = route.moe;
 
     auto is_stop = [&](int tok) -> bool {
       const bool hit_eos = r.req.default_stop && glm5next::IsGlm5NextEos(dw_.cfg, tok);
@@ -1074,18 +1059,17 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
       verify_toks.push_back(r.last_token);
       verify_toks.insert(verify_toks.end(), drafts.begin(), drafts.end());
 
-      ScopedHeadScreenHint head(ws_, BatchHeadHint({&id, 1}));
-      const bool greedy = !r.sampling_opts.HostDraw();
-      const bool compact = sampling::UseShortlist(r.sampling_opts);
+      const auto plan = BatchTarget({&id, 1});
+      ScopedHeadScreenHint head(ws_, plan.hint);
       sampling::CandidateRows candidates;
       std::vector<float> vlogits;
       std::vector<int> vargmax;
       const crucible::FamilyAblationPass abl_pass = crucible::MakeSingleRowAblationPass(abl_, r.req.ablate);
-      if (greedy || compact) {
+      if (plan.can_compact) {
         vargmax = crucible::glm5next::RunGlm5NextForwardArgmaxTu(
             dw_, verify_toks, nullptr, nullptr, r.state, ws_, /*last_row_only=*/false, /*warm_mtp=*/false, nullptr,
             rollback_.get(), abl_pass);
-        if (compact) candidates = ReadShortlist(k + 1, r.sampling_opts.top_k, vlogits);
+        if (!plan.all_greedy) candidates = ReadShortlist(k + 1, plan.max_top_k, vlogits);
       } else {
         vlogits = crucible::glm5next::RunGlm5NextForwardTu(
             dw_, verify_toks, nullptr, nullptr, r.state, ws_, /*last_row_only=*/false, /*warm_mtp=*/false, nullptr,
@@ -1128,7 +1112,7 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
       r.decode_seconds += std::max(0.0, glm5next::SteadyNowSeconds() - t0);
       const size_t tail_idx = emitted.size() - 1u;
       if (logit_view_) {
-        if (greedy || !candidates.empty()) {
+        if (plan.all_greedy || !candidates.empty()) {
           logit_view_->SetGpu(ws_.logits, {static_cast<int>(tail_idx)});
         } else {
           const float* tail_row = vlogits.data() + tail_idx * static_cast<size_t>(vocab);
@@ -1198,13 +1182,43 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
     return rollback_ ? (size_t(info_.slots) - 1 - conc_rollbacks_.size()) * rollback_->total_bytes : 0;
   }
 
-  HeadScreenHint BatchHeadHint(std::span<const uint64_t> ids) const {
-    if (!dw_.FrontQ2() || abl_ || NumericsExact()) return HeadScreenHint::kExact;
-    auto hint = HeadScreenHint::kGreedy;
-    for (const auto id : ids) {
-      hint = CombineHeadScreenHint(hint, glm5next::TargetHeadHint(requests_.at(id).sampling_opts));
+  glm5next::TargetPlan BatchTarget(std::span<const uint64_t> ids) const {
+    glm5next::TargetPlan plan;
+    for (const auto id : ids) plan.Include(requests_.at(id).sampling_opts);
+    if (!dw_.FrontQ2() || abl_ || NumericsExact()) plan.hint = HeadScreenHint::kExact;
+    return plan;
+  }
+
+  std::optional<glm5next::StepRoute> BatchRoute(std::span<const uint64_t> ids) const {
+    const auto route = requests_.at(ids.front()).sampling_opts.Route(dw_.cfg.geom);
+    for (const auto id : ids.subspan(1)) {
+      if (requests_.at(id).sampling_opts.Route(dw_.cfg.geom) != route) return std::nullopt;
     }
-    return hint;
+    return route;
+  }
+
+  Events SplitStep(const std::vector<uint64_t>& ids, bool verify, bool single = false) {
+    const size_t vocab = size_t(dw_.cfg.geom.vocab_size);
+    std::vector<float> agg(logit_view_ ? ids.size() * vocab : 0);
+    auto route = [&](uint64_t id) { return requests_.at(id).sampling_opts.Route(dw_.cfg.geom); };
+    try {
+      auto out = glm5next::SplitSteps(ids, single, route, [&](const auto& group, auto index) {
+        Events events = verify ? VerifyStep(group) : Step(group);
+        // The next group can overwrite the same device workspace.
+        if (logit_view_) {
+          for (size_t i = 0; i < group.size(); ++i) {
+            logit_view_->CopyRows(i, 1, vocab, agg.data() + index(group[i]) * vocab);
+          }
+        }
+        return events;
+      });
+      if (logit_view_) logit_view_->SetHost(std::move(agg));
+      return out;
+    } catch (...) {
+      // An earlier slot may already have advanced, even if the failing call did not start its pass.
+      poisoned_ = true;
+      throw;
+    }
   }
 
   void SavePrefix(Glm5NextGpuRequest& r, const CacheFrontier& frontier) {
@@ -1318,7 +1332,7 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
   Events EmitSampled(Glm5NextGpuRequest& r, const float* row_logits, int vocab) {
     if (r.req.max_tokens <= 0) return EmitGreedyToken(r, 0);
     const uint64_t draw_pos = r.NextPosition();
-    const int tok = glm5next::SampleGlm5NextToken(row_logits, vocab, r.sampling_opts, r.penalties, draw_pos);
+    const int tok = glm5next::SampleGlm5NextToken(row_logits, vocab, r.sampling_opts.Active(), r.penalties, draw_pos);
     return EmitGreedyToken(r, tok);
   }
 
@@ -1435,16 +1449,7 @@ class Glm5NextGpuEngine final : public EngineBackend {
       throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "glm5next GPU plugin: CopyLogits row range out of bounds");
     }
     if (rows == 0) return;
-    const size_t vocab = size_t(info_.vocab);
-    if (!logit_view_.host_logits.empty()) {
-      std::copy_n(logit_view_.host_logits.data() + size_t(first_row) * vocab, size_t(rows) * vocab, dst);
-      return;
-    }
-    for (int r = 0; r < rows; ++r) {
-      const int gpu_row = logit_view_.gpu_row_indices[static_cast<size_t>(first_row + r)];
-      HIP_OK(hipMemcpy(dst + size_t(r) * vocab, logit_view_.gpu_logits + size_t(gpu_row) * vocab,
-                       vocab * sizeof(float), hipMemcpyDeviceToHost));
-    }
+    logit_view_.CopyRows(size_t(first_row), size_t(rows), size_t(info_.vocab), dst);
   }
 
   int LogitRows() const override {

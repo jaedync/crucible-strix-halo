@@ -38,6 +38,7 @@
 #include "../runtime/sampling.h"
 #include "../runtime/sampling_penalty.h"
 #include "../runtime/sha256.h"
+#include "../serve/phase_protocol.h"
 #include "backend.h"
 
 namespace crucible::ffi::glm5next {
@@ -155,7 +156,9 @@ inline int ResolveSlotContext(const OpenRequest& req, int session_context) {
   return req.slot_context;
 }
 
-inline void ValidateOpenRequest(const OpenRequest& req, int vocab, int slot_context) {
+inline void ValidateOpenRequest(const OpenRequest& req, const crucible::glm5next::Glm5NextGeometry& g,
+                                int slot_context) {
+  const int vocab = g.vocab_size;
   if (slot_context <= 0 || vocab <= 0) {
     throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "glm5next session: invalid session geometry");
   }
@@ -185,6 +188,16 @@ inline void ValidateOpenRequest(const OpenRequest& req, int vocab, int slot_cont
     if (tok < 0 || tok >= vocab) {
       throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "glm5next session: stop token id out of vocabulary range");
     }
+  }
+  const int max_route = crucible::glm5next::Glm5NextMaxThinkingTopK(g);
+  if (const auto err = req.phases.Error(vocab, max_route); !err.empty()) {
+    throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "glm5next session: " + err);
+  }
+  if (req.phases.think_moe_end > int64_t(req.ids.size())) {
+    throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "glm5next session: think_moe_end exceeds prompt length");
+  }
+  if (req.phases.think_moe_alpha_norm && !g.norm_topk_prob) {
+    throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "glm5next session: think_moe_alpha_norm requires norm_topk_prob");
   }
   const crucible::sampling::Options opts = SamplingOptionsFromRequest(req);
   if (const std::string err = opts.Error(vocab); !err.empty()) {
@@ -444,7 +457,7 @@ class Glm5NextHostSession : public Glm5NextSessionBase {
       throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "glm5next session: duplicate request id");
     }
     const int slot_ctx = ResolveSlotContext(request, info_.context);
-    ValidateOpenRequest(request, cfg_.geom.vocab_size, slot_ctx);
+    ValidateOpenRequest(request, cfg_.geom, slot_ctx);
     const uint64_t gen = ++next_gen_;
     active_[id] = ActiveSlot{gen, slot_ctx};
     Event ev;
@@ -547,6 +560,7 @@ inline OpenRequest ParseGlm5NextServeRequest(std::string_view json_obj, int voca
   out_images.clear();
   st::Scanner s(json_obj, "glm5next-request", /*recover=*/true);
   OpenRequest req;
+  crucible::PhaseParser phases;
   req.max_tokens = 32;
   req.default_stop = true;
   std::set<std::string> fields;
@@ -628,8 +642,9 @@ inline OpenRequest ParseGlm5NextServeRequest(std::string_view json_obj, int voca
         throw std::runtime_error("ablate requires CRUCIBLE_ABLATE_MODE=request");
       }
       req.ablate = (v == 1);
-    } else if (key == "constraint" || key == "constraint_from" || key == "output_sampling" || key == "think_end_id" ||
-               key == "in_thinking" || key == "top_logprobs" || key == "ablate_id" ||
+    } else if (phases.Read(key, s)) {
+      // Apply patches after all base options are known.
+    } else if (key == "constraint" || key == "constraint_from" || key == "top_logprobs" || key == "ablate_id" ||
                key == "loop_passes" || key == "loop_id" || key == "lora_ids" || key == "steer_ids") {
       s.Skip();
       throw std::runtime_error("glm5next serve: request feature \"" + key + "\" is not supported");
@@ -643,8 +658,11 @@ inline OpenRequest ParseGlm5NextServeRequest(std::string_view json_obj, int voca
   if (req.max_tokens <= 0) {
     throw std::runtime_error("glm5next serve: max_tokens must be positive");
   }
-  if (const std::string err = SamplingOptionsFromRequest(req).Error(vocab); !err.empty()) {
-    throw std::runtime_error(err);
+  const auto base = SamplingOptionsFromRequest(req);
+  if (const std::string err = base.Error(vocab); !err.empty()) throw std::runtime_error(err);
+  phases.Apply(req.phases, base, vocab, crucible::kMaxRuntimeMoeTopK);
+  if (req.phases.think_moe_end > int64_t(req.ids.size())) {
+    throw std::runtime_error("think_moe_end exceeds prompt length");
   }
   if (req.penalty_prompt > int64_t(req.ids.size())) {
     throw std::runtime_error("penalty_prompt must be -1 or a prompt length");
@@ -931,6 +949,8 @@ class Glm5NextHostServe final : public ServeBackend {
         std::to_string(streams_) + R"(,"prefill_rows":)" + std::to_string(info_.prefill_rows) +
         R"(,"slot_contexts":)" + slot_ctxs + R"(,"slot_bytes":)" + std::to_string(slot_bytes) +
         R"(,"has_vision":)" + (ready_vision ? "true" : "false") +
+        R"(,"output_sampling":1,"tool_sampling":1,"think_moe_top_k_max":)" +
+        std::to_string(crucible::glm5next::Glm5NextMaxThinkingTopK(cfg_.geom)) +
         (info_.ablate_request ? R"(,"ablate_request":1)" : "") +
         R"(,"ping":true,"cache_tail":false,"prefill_interleave":false,"line_bytes":)" + std::to_string(kGlm5NextServeLineBytes) +
         R"(,"model":{"arch":"glm5_next","vocab":)" + std::to_string(info_.vocab) + R"(,"eos":)" +
@@ -989,7 +1009,7 @@ class Glm5NextHostServe final : public ServeBackend {
         }
         const int slot_ctx = slot_contexts_[size_t(slot_idx)];
         req.slot_context = slot_ctx;
-        ValidateOpenRequest(req, info_.vocab, slot_ctx);
+        ValidateOpenRequest(req, cfg_.geom, slot_ctx);
         events = session_->Open(cmd.request_id, req);
         if (!cmd.open_images.empty()) {
           if (auto* v_sess = dynamic_cast<Glm5NextSessionBase*>(session_.get())) {
