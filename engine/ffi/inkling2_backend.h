@@ -372,7 +372,9 @@ struct Inkling2Request {
 
   bool AllSamplers(const auto& eligible) const {
     bool all = true;
-    req.phases.Reachable(sampling_opts, phase, [&](const auto& opts) { all = all && eligible(opts); });
+    // Select one arithmetic path for the whole request. The device rounds the temperature to float,
+    // so switching after the reasoning close could disagree with a window that straddles it.
+    req.phases.Reachable(sampling_opts, req.phases.Initial(), [&](const auto& opts) { all = all && eligible(opts); });
     return all;
   }
 

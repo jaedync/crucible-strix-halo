@@ -756,6 +756,29 @@ static void TestPhaseRequestPolicy() {
   CHECK(other.HeadMode(4, true) == Mode::kScreenSampled);  // The span can return to Output.
 }
 
+// A speculative window that starts in penalized reasoning must use the same
+// temperature precision as a serial draw after the close marker.
+static void TestStablePhaseSampler() {
+  using namespace crucible::ffi::inkling2;
+  constexpr int vocab = kInkling2Tiny.unpadded_vocab;
+  const auto req = ParseInkling2ServeRequest(
+      R"({"ids":[3],"in_thinking":1,"think_end_id":6,"seed":2,"presence_penalty":1,)"
+      R"("output_sampling":{"temperature":0.7,"presence_penalty":0}})", vocab);
+  Inkling2HostRequest r(1, 1, req, kInkling2Tiny, 16, nullptr);
+  const auto unpenalized = [](const auto& opt) { return !opt.Penalized(); };
+  CHECK(!r.AllSamplers(unpenalized));
+  r.Commit(7);
+  r.Commit(6);
+  CHECK(!r.AllSamplers(unpenalized));
+  std::vector<float> row(vocab, -30.f);
+  row[0] = 0;
+  row[1] = -0.356715351343155f;
+  CHECK(r.DrawRows()(0, row.data(), vocab) == 1);
+  auto rounded = r.Active();
+  rounded.temperature = float(rounded.temperature);
+  CHECK(SampleInkling2Token(row.data(), vocab, rounded, r.penalties, 3) == 0);
+}
+
 static void TestPhasedVerification() {
   using namespace crucible::ffi::inkling2;
   constexpr int vocab = kInkling2Tiny.unpadded_vocab;
@@ -801,6 +824,7 @@ int main() {
   TestRoutedContinuation();
   TestRoutedMtpBoundary();
   TestPhaseRequestPolicy();
+  TestStablePhaseSampler();
   TestPhasedVerification();
   TestJournalCannotRewindAnotherSequence();
   TestGreedyBitExactEquivalence();
