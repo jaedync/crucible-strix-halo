@@ -50,8 +50,8 @@ struct Window {
   U2 hi[kFront6Depth];
 
   __device__ __forceinline__ void Load(int step, int d, int lane) {
-    lo[d] = __builtin_amdgcn_raw_buffer_load_b128(rs, lane * 16 + step * stride, 0, 4);
-    hi[d] = __builtin_amdgcn_raw_buffer_load_b64(rs, lane * 8 + step * stride, 512, 4);
+    lo[d] = LoadB128<kCacheDlc>(rs, lane * 16 + step * stride, 0);
+    hi[d] = __builtin_amdgcn_raw_buffer_load_b64(rs, lane * 8 + step * stride, 512, kCacheDlc);
     __builtin_amdgcn_sched_barrier(0);
   }
 };
@@ -69,10 +69,7 @@ __device__ __forceinline__ void Contract(const uint32_t* tile, const uint32_t* x
 #pragma unroll
     for (int r = 0; r < R; ++r) {
       const auto* x = reinterpret_cast<const __half2*>(xs) + (r * span + step * kFrontTiles + f) * 8 + (lane & 3);
-      acc[r][0] = Dot2(p[0], x[0], acc[r][0]);
-      acc[r][0] = Dot2(p[1], x[4], acc[r][0]);
-      acc[r][1] = Dot2(p[2], x[0], acc[r][1]);
-      acc[r][1] = Dot2(p[3], x[4], acc[r][1]);
+      DualDot2(p, x[0], x[4], acc[r][0], acc[r][1]);
     }
   }
 }

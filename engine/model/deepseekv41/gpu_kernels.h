@@ -16,6 +16,7 @@
 
 #include "../../exl3/exl3.h"
 #include "../../exl3/kernels/exl3_gemm.h"
+#include "../../gfx1151/channel_stagger.h"
 #include "../../gfx1151/common.h"
 #include "gpu_state.h"
 #include "gpu_weights.h"
@@ -1151,10 +1152,7 @@ Dsv41Exl3GemvKernel(const uint32_t* __restrict__ tiles, const __half* __restrict
     const uint32_t xb = xg[a * 8 + 4 + q];
     const __half2 ha = *reinterpret_cast<const __half2*>(&xa);
     const __half2 hb = *reinterpret_cast<const __half2*>(&xb);
-    acc0 = crucible::Dot2(P[0], ha, acc0);
-    acc0 = crucible::Dot2(P[1], hb, acc0);
-    acc1 = crucible::Dot2(P[2], ha, acc1);
-    acc1 = crucible::Dot2(P[3], hb, acc1);
+    crucible::DualDot2(P, ha, hb, acc0, acc1);
   }
 
   acc0 += __shfl_xor(acc0, 1);
@@ -1250,10 +1248,7 @@ Dsv41MoeExactGemvKernel(const Dsv41DeviceExpert* __restrict__ experts, const int
       const uint32_t xb = xg[a * 8 + 4 + q];
       const __half2 ha = *reinterpret_cast<const __half2*>(&xa);
       const __half2 hb = *reinterpret_cast<const __half2*>(&xb);
-      acc0 = crucible::Dot2(P[0], ha, acc0);
-      acc0 = crucible::Dot2(P[1], hb, acc0);
-      acc1 = crucible::Dot2(P[2], ha, acc1);
-      acc1 = crucible::Dot2(P[3], hb, acc1);
+      crucible::DualDot2(P, ha, hb, acc0, acc1);
     }
     acc0 += __shfl_xor(acc0, 1);
     acc0 += __shfl_xor(acc0, 2);
@@ -1327,12 +1322,8 @@ Dsv41MoeStaggeredGemvKernel(const Dsv41DeviceExpert* __restrict__ experts, const
         Dsv41UniformPtr(lin.tiles) + static_cast<size_t>(b) * static_cast<size_t>(A) * kT,
         static_cast<uint32_t>(static_cast<size_t>(A) * kT * 4u));
 
-    const int off_c = __builtin_amdgcn_readfirstlane((wave * 3 + grp * 5 + z * 7 + e * 3) % n_chunks);
-    auto c_at = [&](int ci) -> int {
-      int v = ci + off_c;
-      if (v >= n_chunks) v -= n_chunks;
-      return v;
-    };
+    const int phase = wave * kGroupedWaveStride + GroupedChannelPhase(grp, z, e);
+    const ChannelStagger c_at{n_chunks, __builtin_amdgcn_readfirstlane(phase % n_chunks)};
 
     float a0 = 0.0f;
     float a1 = 0.0f;
@@ -1340,7 +1331,7 @@ Dsv41MoeStaggeredGemvKernel(const Dsv41DeviceExpert* __restrict__ experts, const
       const int cc = c_at(c);
       const int so = cc * kChunkBytes;
       if constexpr (K == 2) {
-        reinterpret_cast<B128u4*>(wt_wave)[lane] = __builtin_amdgcn_raw_buffer_load_b128(rs, lane * 16, so, 4);
+        reinterpret_cast<B128u4*>(wt_wave)[lane] = crucible::LoadB128<crucible::kCacheDlc>(rs, lane * 16, so);
       } else {
         // K=1.5: 96 dwords = 3 coalesced b32 loads per lane.
         wt_wave[lane] = __builtin_amdgcn_raw_buffer_load_b32(rs, lane * 4, so, 4);
@@ -1357,10 +1348,8 @@ Dsv41MoeStaggeredGemvKernel(const Dsv41DeviceExpert* __restrict__ experts, const
         const uint32_t* xr = xs_wave + f * 8;
         const uint32_t xa = xr[q];
         const uint32_t xb_v = xr[4 + q];
-        a0 = crucible::Dot2(P[0], *reinterpret_cast<const __half2*>(&xa), a0);
-        a0 = crucible::Dot2(P[1], *reinterpret_cast<const __half2*>(&xb_v), a0);
-        a1 = crucible::Dot2(P[2], *reinterpret_cast<const __half2*>(&xa), a1);
-        a1 = crucible::Dot2(P[3], *reinterpret_cast<const __half2*>(&xb_v), a1);
+        crucible::DualDot2(P, *reinterpret_cast<const __half2*>(&xa),
+                           *reinterpret_cast<const __half2*>(&xb_v), a0, a1);
       }
       crucible::GemmWaveSync();
     }

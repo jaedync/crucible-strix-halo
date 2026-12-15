@@ -4,8 +4,11 @@ Rank 0 (lowest) of the engine layers.
 
 ## Interface
 
-- Wave32 device helpers: `HIP_OK`, wave and block sums, WHT stages
-  (`common.h`).
+- Wave32 sums and HIP checks (`common.h`).
+- Wave32 Hadamard transforms (`wht128_dpp.h`). All lanes must participate.
+- Raw buffer descriptors, load hints and non-temporal pointer loads (`cache_hints.h`).
+- Two independent dot products with a fixed accumulation order (`dual_dot.h`).
+- Cyclic tile traversal (`channel_stagger.h`). The caller selects the starting offset and any wave broadcast.
 - WMMA primitives with high/low expansion (`prefill_wmma.h`).
 - Synchronization: compute-only barriers (`persistent_sync.h`) and the LDS
   stream handoff (`lds_stream_ring.h`).
@@ -20,7 +23,9 @@ Rank 0 (lowest) of the engine layers.
 - No model, format or layer knowledge. A helper that names a model size or an
   EXL3 field belongs in a higher module.
 - A helper keeps its arithmetic order. Callers depend on it for bitwise
-  output.
+  output. Keep the wave offset separate from the group phase. Use the
+  individual `Dot2` calls in GLM: grouping them changed the instruction
+  schedule with ROCm 10.2.
 - gfx1151 (gfx11) has only `s_barrier`. Split barriers are gfx12 only.
 
 ## Allowed includes

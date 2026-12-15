@@ -31,7 +31,11 @@ engine/serve/batch_serve_loop.h	engine/serve/batch_serve_loop.h	serve	The comman
 engine/bounds.h	engine/runtime/bounds.h	runtime	Request bounds checked before upload or cache write.	
 engine/cache_status.h	engine/serve/cache_status.h	serve	Cache visibility fields for the serve protocol.	
 engine/cache_storage.h	engine/layers/cache_storage.h	layers	KV and state storage addresses that ops.h reads.	Could be model/flashnext (state layout), but then ops.h -> cache_storage.h is upward.
-engine/common.h	engine/gfx1151/common.h	gfx1151	Wave32 device helpers (HIP_OK, wave sums, WHT stages).	
+engine/common.h	engine/gfx1151/common.h	gfx1151	Wave32 device helpers (HIP_OK, wave sums).	Includes the load and transform helpers.
+engine/gfx1151/cache_hints.h	engine/gfx1151/cache_hints.h	gfx1151	Raw buffer descriptors and load hints.	tests/gfx1151_primitives_test.hip.
+engine/gfx1151/channel_stagger.h	engine/gfx1151/channel_stagger.h	gfx1151	Channel offsets and cyclic tile order.	tests/channel_stagger_test.cpp.
+engine/gfx1151/dual_dot.h	engine/gfx1151/dual_dot.h	gfx1151	Ordered pairs of FP16 dot products.	tests/gfx1151_primitives_test.hip.
+engine/gfx1151/wht128_dpp.h	engine/gfx1151/wht128_dpp.h	gfx1151	Wave32 Hadamard transforms.	tests/gfx1151_primitives_test.hip.
 engine/conversation_admission.h	engine/runtime/conversation_admission.h	runtime	Chunk reuse rules for growing conversations.	
 engine/conversation_cache.h	engine/runtime/conversation_cache.h	runtime	Immutable conversation cache entries.	
 engine/conversation_resume.h	engine/runtime/conversation_resume.h	runtime	Resume metadata for a prefix.	

@@ -20,6 +20,8 @@
 
 #include <cstdint>
 
+#include "../../gfx1151/cache_hints.h"
+#include "../../gfx1151/dual_dot.h"
 #include "codebook.h"
 #include "lane_window.h"
 
@@ -132,25 +134,6 @@ __device__ __forceinline__ void DecodeLane(uint32_t w0, uint32_t w1, uint32_t w2
     P[2] = Mul1Pair(p[4], p[5]);
     P[3] = Mul1Pair(p[6], p[7]);
   }
-}
-
-__device__ __forceinline__ float Dot2(__half2 a, __half2 b, float c) {
-  typedef _Float16 h2 __attribute__((ext_vector_type(2)));
-  return __builtin_amdgcn_fdot2(*reinterpret_cast<h2*>(&a), *reinterpret_cast<h2*>(&b), c,
-                                false);
-}
-
-// gfx11 raw buffer descriptor word 3 (32-bit data, raw OOB checking).
-constexpr int kBufferWord3 = 0x31004000;
-
-// A wave's tile stream as a buffer resource: loads are
-// buffer_load_b32 v, v_lane_off, s[rsrc], s_tile_off, i.e. no per-lane address
-// math, and reads past the stream return 0 without touching memory, so the
-// prefetch ring needs no clamping.
-__device__ __forceinline__ __amdgpu_buffer_rsrc_t StreamRsrc(const uint32_t* base,
-                                                             uint32_t bytes) {
-  return __builtin_amdgcn_make_buffer_rsrc(const_cast<uint32_t*>(base), (short)0, (int)bytes,
-                                           kBufferWord3);
 }
 
 }  // namespace crucible

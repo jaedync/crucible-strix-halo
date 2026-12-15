@@ -7,6 +7,7 @@
 #include "../../exl3/kernels/exl3_gemm.h"
 #include "../../exl3/kernels/exl3_gemm_pair.h"
 #include "../../exl3/prefill_half.h"
+#include "../../gfx1151/channel_stagger.h"
 #include "../../gfx1151/common.h"
 #include "../../layers/numerics.h"
 #include "arena_plan.h"
@@ -1353,12 +1354,7 @@ __global__ void __launch_bounds__(256) Glm5NextExl3StagDecodeWmmaK6Kernel(
     const auto rs = crucible::StreamRsrc(
         ut + static_cast<size_t>(b) * static_cast<size_t>(A) * kT,
         static_cast<uint32_t>(static_cast<size_t>(A) * kT * 4u));
-    const int off_s = (wave * 5 + g * 3) % n_steps;
-    auto s_at = [&](int idx) -> int {
-      int v = idx + off_s;
-      if (v >= n_steps) v -= n_steps;
-      return v;
-    };
+    const ChannelStagger s_at{n_steps, DenseChannelOffset(n_steps, wave, g)};
 
     crucible::GemmH16 activations[kPf];
     uint32_t ring[kPf][3];
@@ -1451,9 +1447,9 @@ __global__ void __launch_bounds__(256) Glm5NextExl3CoopDecodeWmmaK6Kernel(
       B128u4 wbuf[3];
       auto load_wt = [&](int ci) {
         const int so = ci * kChunkBytes;
-        wbuf[0] = __builtin_amdgcn_raw_buffer_load_b128(rs, lane * 16, so, 4);
-        wbuf[1] = __builtin_amdgcn_raw_buffer_load_b128(rs, (32 + lane) * 16, so, 4);
-        wbuf[2] = __builtin_amdgcn_raw_buffer_load_b128(rs, (64 + lane) * 16, so, 4);
+        wbuf[0] = crucible::LoadB128<crucible::kCacheDlc>(rs, lane * 16, so);
+        wbuf[1] = crucible::LoadB128<crucible::kCacheDlc>(rs, (32 + lane) * 16, so);
+        wbuf[2] = crucible::LoadB128<crucible::kCacheDlc>(rs, (64 + lane) * 16, so);
       };
       crucible::GemmF8 acc = {};
       if (w_chunks > 0) load_wt(0);
@@ -1567,18 +1563,13 @@ __global__ void __launch_bounds__(256) Glm5NextExl3StagB128K6Kernel(
     const auto rs = crucible::StreamRsrc(
         ut + (static_cast<size_t>(b) * static_cast<size_t>(A) + static_cast<size_t>(a_start)) * kT,
         static_cast<uint32_t>(static_cast<size_t>(span) * kT * 4u));
-    const int off_c = (wave * 5 + task * 3) % n_chunks;
-    auto c_at = [&](int idx) -> int {
-      int v = idx + off_c;
-      if (v >= n_chunks) v -= n_chunks;
-      return v;
-    };
+    const ChannelStagger c_at{n_chunks, DenseChannelOffset(n_chunks, wave, task)};
     B128u4 wbuf[3];
     auto load_wt = [&](int ci) {
       const int so = c_at(ci) * kChunkBytes;
-      wbuf[0] = __builtin_amdgcn_raw_buffer_load_b128(rs, lane * 16, so, 4);
-      wbuf[1] = __builtin_amdgcn_raw_buffer_load_b128(rs, (32 + lane) * 16, so, 4);
-      wbuf[2] = __builtin_amdgcn_raw_buffer_load_b128(rs, (64 + lane) * 16, so, 4);
+      wbuf[0] = crucible::LoadB128<crucible::kCacheDlc>(rs, lane * 16, so);
+      wbuf[1] = crucible::LoadB128<crucible::kCacheDlc>(rs, (32 + lane) * 16, so);
+      wbuf[2] = crucible::LoadB128<crucible::kCacheDlc>(rs, (64 + lane) * 16, so);
     };
     float acc[R][2] = {};
     load_wt(0);
@@ -1741,18 +1732,13 @@ __global__ void __launch_bounds__(256) Glm5NextSharedGateUpStagB128K6Kernel(
     const auto rs = crucible::StreamRsrc(
         tiles + static_cast<size_t>(b) * static_cast<size_t>(A) * kT,
         static_cast<uint32_t>(static_cast<size_t>(A) * kT * 4u));
-    const int off_c = (wave * 5 + g * 3 + z * 7) % n_chunks;
-    auto c_at = [&](int idx) -> int {
-      int v = idx + off_c;
-      if (v >= n_chunks) v -= n_chunks;
-      return v;
-    };
+    const ChannelStagger c_at{n_chunks, DenseChannelOffset(n_chunks, wave, g, z)};
     B128u4 wbuf[3];
     auto load_wt = [&](int ci) {
       const int so = c_at(ci) * kChunkBytes;
-      wbuf[0] = __builtin_amdgcn_raw_buffer_load_b128(rs, lane * 16, so, 4);
-      wbuf[1] = __builtin_amdgcn_raw_buffer_load_b128(rs, (32 + lane) * 16, so, 4);
-      wbuf[2] = __builtin_amdgcn_raw_buffer_load_b128(rs, (64 + lane) * 16, so, 4);
+      wbuf[0] = crucible::LoadB128<crucible::kCacheDlc>(rs, lane * 16, so);
+      wbuf[1] = crucible::LoadB128<crucible::kCacheDlc>(rs, (32 + lane) * 16, so);
+      wbuf[2] = crucible::LoadB128<crucible::kCacheDlc>(rs, (64 + lane) * 16, so);
     };
     float acc[R][2] = {};
     load_wt(0);
@@ -2841,12 +2827,8 @@ __global__ void __launch_bounds__(256) Glm5NextMoeK25ArFastKernel(
         Glm5NextUniformPtr(lin.tiles) + static_cast<size_t>(b) * static_cast<size_t>(A) * kT,
         static_cast<uint32_t>(static_cast<size_t>(A) * kT * 4u));
     // Stagger by physical (wave, grp, z, e) so AR and dedup MTP-3 share exact FP32 accumulation order.
-    const int off_c = (!is_down) ? ((wave * 3 + grp * 5 + z * 7 + e * 3) % n_chunks) : 0;
-    auto c_at = [&](int ci) -> int {
-      int v = ci + off_c;
-      if (v >= n_chunks) v -= n_chunks;
-      return v;
-    };
+    const int phase = wave * kGroupedWaveStride + GroupedChannelPhase(grp, z, e);
+    const ChannelStagger c_at{n_chunks, is_down ? 0 : phase % n_chunks};
 
     B64u2 wbuf[5];
     uint32_t xb0, xb1, xb2, xb3;
@@ -2945,12 +2927,8 @@ __global__ void __launch_bounds__(256) Glm5NextMoeK25DedupFastKernel(
     const auto rs = crucible::StreamRsrc(
         Glm5NextUniformPtr(lin.tiles) + static_cast<size_t>(b) * static_cast<size_t>(A) * kT,
         static_cast<uint32_t>(static_cast<size_t>(A) * kT * 4u));
-    const int off_c = (!is_down) ? ((wave * 3 + grp * 5 + z * 7 + e * 3) % n_chunks) : 0;
-    auto c_at = [&](int ci) -> int {
-      int v = ci + off_c;
-      if (v >= n_chunks) v -= n_chunks;
-      return v;
-    };
+    const int phase = wave * kGroupedWaveStride + GroupedChannelPhase(grp, z, e);
+    const ChannelStagger c_at{n_chunks, is_down ? 0 : phase % n_chunks};
 
     for (int r0 = 0; r0 < cnt; r0 += 4) {
       const int rem = cnt - r0;
@@ -3139,12 +3117,8 @@ __global__ void __launch_bounds__(256) Glm5NextMoeIntArFastKernel(
         Glm5NextUniformPtr(lin.tiles) + static_cast<size_t>(b) * static_cast<size_t>(A) * kT,
         static_cast<uint32_t>(static_cast<size_t>(A) * kT * 4u));
     // Stagger by physical (wave, grp, z, e) so AR and dedup MTP-3 share exact FP32 accumulation order.
-    const int off_c = __builtin_amdgcn_readfirstlane((wave * 3 + grp * 5 + z * 7 + e * 3) % n_chunks);
-    auto c_at = [&](int ci) -> int {
-      int v = ci + off_c;
-      if (v >= n_chunks) v -= n_chunks;
-      return v;
-    };
+    const int phase = wave * kGroupedWaveStride + GroupedChannelPhase(grp, z, e);
+    const ChannelStagger c_at{n_chunks, __builtin_amdgcn_readfirstlane(phase % n_chunks)};
 
     B128u4 wbuf[kVecs];
     B128u4 xb;
@@ -3152,7 +3126,8 @@ __global__ void __launch_bounds__(256) Glm5NextMoeIntArFastKernel(
       const int cc = c_at(ci);
       const int so = cc * kChunkBytes;
 #pragma unroll
-      for (int p = 0; p < kVecs; ++p) wbuf[p] = __builtin_amdgcn_raw_buffer_load_b128(rs, (p * 32 + lane) * 16, so, 4);
+      for (int p = 0; p < kVecs; ++p)
+        wbuf[p] = crucible::LoadB128<crucible::kCacheDlc>(rs, (p * 32 + lane) * 16, so);
       xb = reinterpret_cast<const B128u4*>(xp0 + cc * kXChunkDwords)[lane];
     };
     float a0 = 0.0f, a1 = 0.0f;
@@ -3247,12 +3222,8 @@ __global__ void __launch_bounds__(256) Glm5NextMoeIntDedupFastKernel(
     const auto rs = crucible::StreamRsrc(
         Glm5NextUniformPtr(lin.tiles) + static_cast<size_t>(b) * static_cast<size_t>(A) * kT,
         static_cast<uint32_t>(static_cast<size_t>(A) * kT * 4u));
-    const int off_c = __builtin_amdgcn_readfirstlane((wave * 3 + grp * 5 + z * 7 + e * 3) % n_chunks);
-    auto c_at = [&](int ci) -> int {
-      int v = ci + off_c;
-      if (v >= n_chunks) v -= n_chunks;
-      return v;
-    };
+    const int phase = wave * kGroupedWaveStride + GroupedChannelPhase(grp, z, e);
+    const ChannelStagger c_at{n_chunks, __builtin_amdgcn_readfirstlane(phase % n_chunks)};
 
     for (int r0 = 0; r0 < cnt; r0 += 4) {
       const int rem = cnt - r0;
@@ -3275,7 +3246,8 @@ __global__ void __launch_bounds__(256) Glm5NextMoeIntDedupFastKernel(
           const int cc = c_at(ci);
           const int so = cc * kChunkBytes;
 #pragma unroll
-          for (int p = 0; p < kVecs; ++p) wbuf[p] = __builtin_amdgcn_raw_buffer_load_b128(rs, (p * 32 + lane) * 16, so, 4);
+          for (int p = 0; p < kVecs; ++p)
+            wbuf[p] = crucible::LoadB128<crucible::kCacheDlc>(rs, (p * 32 + lane) * 16, so);
           xb0 = reinterpret_cast<const B128u4*>(xp0 + cc * kXChunkDwords)[lane];
         };
         float a0 = 0.0f, a1 = 0.0f;
@@ -3315,7 +3287,8 @@ __global__ void __launch_bounds__(256) Glm5NextMoeIntDedupFastKernel(
           const int cc = c_at(ci);
           const int so = cc * kChunkBytes;
 #pragma unroll
-          for (int p = 0; p < kVecs; ++p) wbuf[p] = __builtin_amdgcn_raw_buffer_load_b128(rs, (p * 32 + lane) * 16, so, 4);
+          for (int p = 0; p < kVecs; ++p)
+            wbuf[p] = crucible::LoadB128<crucible::kCacheDlc>(rs, (p * 32 + lane) * 16, so);
           const int xo = cc * kXChunkDwords;
           xb[0] = reinterpret_cast<const B128u4*>(xp0 + xo)[lane];
           xb[1] = reinterpret_cast<const B128u4*>(xp1 + xo)[lane];
