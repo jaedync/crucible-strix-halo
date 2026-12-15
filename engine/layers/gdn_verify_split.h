@@ -1,4 +1,4 @@
-// Parallel 128-block column+key-split GDN verify kernel for Qwen4 (R = 1..16, single or packed spans).
+// Parallel 128-block column+key-split GDN verify kernel for Qwen4 (R = 1..13 per span).
 //
 // GdnVerifyKernel runs only 32 blocks (1/head) on 40 CUs with 4 state waves holding 128 VGPRs each
 // (2 waves/SIMD), reaching only ~25 GB/s on the 2.1 MB/layer BF16 state (90.6 us/layer at R=8).
@@ -6,9 +6,9 @@
 // each of the 8 waves owns 16 key rows x 32 value columns:
 //   - Only 2 coalesced 512 B raw_buffer_load_b128 state loads per thread (issued before prep).
 //   - Only 16 state VGPRs/thread (~64 VGPRs total -> 4 blocks/CU, all 128 blocks resident at once for R <= 8).
-//   - Pipelined 1-LDS-barrier-per-row recurrence over KR = replay + R rows (up to R=16, replay=15).
+//   - Pipelined 1-LDS-barrier-per-row recurrence over KR = replay + R rows (up to 31 LDS rows).
 //   - Last finishing column-block per (span, head) runs RMSNorm + Sigmoid(z) + Wht128 -> xh_out.
-//   - Bitwise row-invariant across R = 1..16 and supports CRUCIBLE_SPEC_SPAN up to 16 (B=8..16 burst).
+//   - The 16-slot qkv ring limits CRUCIBLE_SPEC_SPAN to 13 even with the 16-row specialization.
 //   - CRUCIBLE_EXACT=1 keeps GdnVerifyKernel / GdnKernel for 0-ULP reference parity.
 #pragma once
 
@@ -366,8 +366,7 @@ template <class Args>
 inline void LaunchGdnVerifySplit(const Args& a, unsigned spans, int max_span_r, int max_span_kr,
                                  int state_cache, const GdnSplitScratch& sc, hipStream_t stream = 0,
                                  bool state_bf16 = false) {
-  if (spans == 0u || spans > static_cast<unsigned>(kMaxStreams) || max_span_r < 1 || max_span_r > 16 ||
-      max_span_kr < max_span_r || max_span_kr > 31 || (spans > 1u && !sc.xh_base)) {
+  if (!GdnVerifySplitBoundsValid(spans, max_span_r, max_span_kr, sc.xh_base != nullptr)) {
     std::fprintf(stderr, "LaunchGdnVerifySplit invalid bounds: spans=%u max_r=%d max_kr=%d xh_base=%p\n",
                  spans, max_span_r, max_span_kr, static_cast<const void*>(sc.xh_base));
     std::abort();

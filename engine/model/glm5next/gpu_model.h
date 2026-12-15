@@ -1220,6 +1220,29 @@ inline SparsePrefillBuffers SparseBuffers(const Glm5NextGeometry& g, Glm5NextDev
           reinterpret_cast<uint16_t*>(ws.kda_qkv)};
 }
 
+// Project index weights, keys and compression gates. A zero width skips a dead query or a shared key/gate pair.
+inline void LaunchDsaIndexProjections(const float* x, int T, int H, const Glm5NextProjectionMatrices& b,
+                                      hipStream_t stream, bool exact_decode) {
+  const int heads = b.width[0], dim = b.width[1];
+  const bool can_fuse_keys = dim > 0 && b.width[2] == dim;
+  const bool wmma = Glm5NextIndexerWmma(T, H, exact_decode);
+  if (can_fuse_keys && T < 32) {
+    LaunchGlm5NextTripleF16Lds(heads ? b.w[0] : nullptr, b.w[1], b.w[2], x, T, H, heads, dim, dim,
+                               b.out[0], b.out[1], b.out[2], stream);
+  } else if (wmma && heads && can_fuse_keys && heads + 2 * dim <= 384) {
+    if (H == 4096 && heads == 32 && dim == 128 && Glm5NextFullProjectionRows(T)) {
+      LaunchTripleFull(x, b.w[0], b.w[1], b.w[2], T, heads, b.out[0], b.out[1], b.out[2], stream);
+    } else {
+      hipLaunchKernelGGL(Glm5NextKdaFgaBProjWmmaF16Kernel, dim3(static_cast<unsigned>((T + 31) / 32)), dim3(256), 0,
+                         stream, b.w[0], b.w[1], b.w[2], x, T, H, heads, dim, dim, b.out[0], b.out[1], b.out[2]);
+    }
+  } else {
+    for (int i = 0; i < 3; ++i) {
+      if (b.width[i]) LaunchLinearF16Fast(b.w[i], x, T, b.width[i], H, b.out[i], stream, !wmma);
+    }
+  }
+}
+
 // Runs NoPE MLA + lockstep incremental BF16 kpool=4 DSA Lightning Indexer with DEVICE-SIDE top-K selection.
 // ZERO host syncs, ZERO D2H/H2D round-trips!
 inline void RunMlaDsaSublayerGpu(const Glm5NextGeometry& g, const Glm5NextDeviceMlaWeights& mla,
@@ -1278,40 +1301,14 @@ inline void RunMlaDsaSublayerGpu(const Glm5NextGeometry& g, const Glm5NextDevice
     LaunchGlm5NextLinear(mla.idx_wq_b, ws.mla_q_lora, T, g.IndexerQWidth(), ws.dsa_q_idx, ws.exl3, stream,
                          exact_decode);
   }
-  if (!shared_idx_slot && T >= 32 && (H & 15) == 0 && (idx_h + 2 * idx_d) <= 384) {
-    if (need_idx_q && H == 4096 && idx_h == 32 && idx_d == 128 && Glm5NextFullProjectionRows(T)) {
-      LaunchTripleFull(d_in_txh, mla.idx_weights_proj_f16, mla.idx_wk_f16, mla.idx_compress_gate_f16, T, idx_h,
-                       ws.dsa_weights, ws.dsa_k_tmp, ws.dsa_gate_tmp, stream);
-    } else if (need_idx_q) {
-      hipLaunchKernelGGL(Glm5NextKdaFgaBProjWmmaF16Kernel, dim3(static_cast<unsigned>((T + 31) / 32)), dim3(256), 0,
-                         stream, mla.idx_weights_proj_f16, mla.idx_wk_f16, mla.idx_compress_gate_f16, d_in_txh, T, H,
-                         idx_h, idx_d, idx_d, ws.dsa_weights, ws.dsa_k_tmp, ws.dsa_gate_tmp);
-    } else {
-      LaunchLinearF16Fast(mla.idx_wk_f16, d_in_txh, T, idx_d, H, ws.dsa_k_tmp, stream);
-      LaunchLinearF16Fast(mla.idx_compress_gate_f16, d_in_txh, T, idx_d, H, ws.dsa_gate_tmp, stream);
-    }
+  const int key_width = shared_idx_slot ? 0 : idx_d;
+  const Glm5NextProjectionMatrices idx{{mla.idx_weights_proj_f16, mla.idx_wk_f16, mla.idx_compress_gate_f16},
+                                       {ws.dsa_weights, ws.dsa_k_tmp, ws.dsa_gate_tmp},
+                                       {need_idx_q ? idx_h : 0, key_width, key_width}};
+  LaunchDsaIndexProjections(d_in_txh, T, H, idx, stream, exact_decode);
+  if (!shared_idx_slot) {
     hipLaunchKernelGGL(Glm5NextLayerNormKernel, dim3(static_cast<unsigned>(T)), dim3(256), 0, stream,
                        ws.dsa_k_tmp, mla.idx_k_norm_w, mla.idx_k_norm_b, T, idx_d, 1e-6f, ws.dsa_k_tmp);
-  } else if (!shared_idx_slot && T < 32) {
-    // Single fused LDS launch reads d_in_txh ONCE for [weights_proj (optional), idx_wk, idx_compress_gate]!
-    LaunchGlm5NextTripleF16Lds(need_idx_q ? mla.idx_weights_proj_f16 : nullptr, mla.idx_wk_f16,
-                               mla.idx_compress_gate_f16, d_in_txh, T, H, need_idx_q ? idx_h : 0, idx_d, idx_d,
-                               ws.dsa_weights, ws.dsa_k_tmp, ws.dsa_gate_tmp, stream);
-    hipLaunchKernelGGL(Glm5NextLayerNormKernel, dim3(static_cast<unsigned>(T)), dim3(256), 0, stream,
-                       ws.dsa_k_tmp, mla.idx_k_norm_w, mla.idx_k_norm_b, T, idx_d, 1e-6f, ws.dsa_k_tmp);
-  } else {
-    if (need_idx_q) {
-      LaunchLinearF16Fast(mla.idx_weights_proj_f16, d_in_txh, T, idx_h, H, ws.dsa_weights, stream,
-                          verify_snap != nullptr || use_dev_pos);
-    }
-    if (!shared_idx_slot) {
-      LaunchLinearF16Fast(mla.idx_wk_f16, d_in_txh, T, idx_d, H, ws.dsa_k_tmp, stream,
-                          verify_snap != nullptr || use_dev_pos);
-      hipLaunchKernelGGL(Glm5NextLayerNormKernel, dim3(static_cast<unsigned>(T)), dim3(256), 0, stream,
-                         ws.dsa_k_tmp, mla.idx_k_norm_w, mla.idx_k_norm_b, T, idx_d, 1e-6f, ws.dsa_k_tmp);
-      LaunchLinearF16Fast(mla.idx_compress_gate_f16, d_in_txh, T, idx_d, H, ws.dsa_gate_tmp, stream,
-                          verify_snap != nullptr || use_dev_pos);
-    }
   }
   if (g.qk_rope_head_dim > 0 && (!shared_idx_slot || need_idx_q)) {
     const int total_q_heads = need_idx_q ? (T * idx_h) : 0;

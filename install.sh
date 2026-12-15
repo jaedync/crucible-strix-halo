@@ -1574,9 +1574,9 @@ needs_legacy_upgrade() {
   fi
   # Format-1 release records (compact or pretty-printed JSON) always bridge through the verified target tag.
   local py
-  py="$(pick_python 2>/dev/null || echo python3)"
+  py=$(pick_python)
   if [ -f build/engine/release.json ] &&
-     "$py" -I -c 'import json, sys
+     "${py:-python3}" -I -c 'import json, sys
 try:
     d = json.load(open(sys.argv[1]))
 except (OSError, ValueError):

@@ -153,6 +153,35 @@ void TestPrefillProjections(std::mt19937& rng) {
                      got.ptr, got.ptr + T * n, got.ptr + T * (n + 128), nullptr);
     CheckPrefillBits(n == 32 ? "DSA projection bits" : "KDA projection bits", ref, got);
   }
+  // Compare the indexer with individual projections across the WMMA threshold and at a full tile.
+  for (int rows : {31, 32, 33, T}) {
+    auto check_indexer = [&](int heads, int dim, const char* name) {
+      DevBuf<float> ref(rows * (heads + 2 * dim)), got(rows * (heads + 2 * dim));
+      Glm5NextProjectionMatrices b{{w.ptr, w.ptr + 32 * H, w.ptr + 160 * H},
+                                   {got.ptr, got.ptr + rows * heads, got.ptr + rows * (heads + dim)},
+                                   {heads, dim, dim}};
+      detail::LaunchDsaIndexProjections(x.ptr, rows, H, b, nullptr, /*exact_decode=*/false);
+      float* dst = ref.ptr;
+      for (int i = 0; i < 3; ++i) {
+        const int width = b.width[i];
+        if (!width) continue;
+        if (rows < 32 || crucible::NumericsExact()) {
+          hipLaunchKernelGGL(Glm5NextLinearBiasF16LdsKernel<16>, dim3(width / 4, (rows + 15) / 16), dim3(128), 0, nullptr,
+                             b.w[i], nullptr, x.ptr, rows, width, H, dst);
+        } else {
+          hipLaunchKernelGGL(Glm5NextLinearF16WmmaKernel, dim3(1, (rows + 63) / 64), dim3(256), 0, nullptr,
+                             b.w[i], x.ptr, rows, width, H, dst);
+        }
+        dst += rows * width;
+      }
+      char label[64];
+      std::snprintf(label, sizeof(label), "%s T=%d", name, rows);
+      CheckPrefillBits(label, ref, got);
+    };
+    check_indexer(32, 128, "DSA weights, key and gate bits");
+    check_indexer(0, 128, "DSA key and gate bits");
+    check_indexer(32, 0, "DSA shared key, weights bits");
+  }
 }
 
 void TestMhcParity(std::mt19937& rng) {

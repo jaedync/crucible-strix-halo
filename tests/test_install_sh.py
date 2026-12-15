@@ -1333,7 +1333,16 @@ class LegacyUpdateBridgeTest(InstallTestCase):
         return old_tag, old_commit, new_tag, new_commit
 
     def test_piped_update_bridges_pretty_printed_format1_release_json(self):
-        old_tag, old_commit, new_tag, _ = self._prepare_legacy_repo()
+        self._check_piped_format1_upgrade()
+
+    def test_piped_update_bridges_format1_with_default_python_and_current_bundle(self):
+        # With bundle.py and stage delegation present, only the format check can select the new updater.
+        cli = ROOT / "tools/crucible_cli"
+        self._check_piped_format1_upgrade(old_bundle=(cli / "bundle.py").read_text(),
+                                          old_update=(cli / "update.py").read_text())
+
+    def _check_piped_format1_upgrade(self, **legacy):
+        old_tag, old_commit, new_tag, _ = self._prepare_legacy_repo(**legacy)
         engine = self.w.dir / "build/engine/crucible"
         engine.parent.mkdir(parents=True)
         engine.write_bytes(b"legacy")

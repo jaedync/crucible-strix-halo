@@ -3,6 +3,8 @@
 // Engineered for SCRATCH=0.
 #pragma once
 
+#include "projection_policy.h"
+
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 
@@ -430,7 +432,7 @@ __global__ void __launch_bounds__(256) Glm5NextLinearF16WmmaKernel(
 inline void LaunchGlm5NextLinearF16Impl(const __half* w_f16, const float* bias_o, const float* x_txi, int T,
                                         int out_dim, int in_dim, float* out_txo, hipStream_t stream,
                                         bool exact_decode = false) {
-  if (!exact_decode && !bias_o && T >= 32 && (in_dim & 15) == 0) {
+  if (!bias_o && Glm5NextLinearF16Wmma(T, in_dim, exact_decode)) {
     const dim3 grid(static_cast<unsigned>((out_dim + 127) / 128), static_cast<unsigned>((T + 63) / 64));
     hipLaunchKernelGGL(Glm5NextLinearF16WmmaKernel, grid, dim3(256), 0, stream, w_f16, x_txi, T, out_dim, in_dim,
                        out_txo);

@@ -16,6 +16,7 @@
 #include <random>
 #include <vector>
 
+#include "../engine/layers/gdn_verify_switch.h"
 #include "../engine/runtime/draft_quant_host.h"
 #include "../engine/runtime/qwen4_dflash2_quant.h"
 #include "../engine/runtime/spec_span.h"
@@ -279,7 +280,22 @@ void TestDraftQ2TilePairBijection() {
 void TestGdnHistRingNonAliasingBound() {
   // Confirm why GdnVerifySplit caps active forwards at R <= kSpecSpanMax (13):
   // 16-slot ring buffer reads up to 3 prior slots (pos0 - 3 .. pos0 - 1).
-  static_assert(kSpecSpanMax == 13);
+  static_assert(kGdnSplitMaxRows == kSpecSpanMax && kSpecSpanMax == 13);
+  // The limit applies to each span, not the packed total or the sum of replay and forward rows.
+  for (int rows = 1; rows <= kSpecSpanMax; ++rows) assert(GdnVerifySplitBoundsValid(1, rows, rows, false));
+  assert(GdnVerifySplitBoundsValid(1, kSpecSpanMax, kSpecSpanMax + 8, false));
+  assert(GdnVerifySplitBoundsValid(2, 8, 16, true));
+  assert(GdnVerifySplitBoundsValid(kMaxStreams, 1, 1, true));
+  for (int rows = kSpecSpanMax + 1; rows <= 16; ++rows) {
+    assert(!GdnVerifySplitBoundsValid(1, rows, rows, false));
+    assert(!GdnVerifySplitBoundsValid(2, rows, rows, true));
+  }
+  assert(!GdnVerifySplitBoundsValid(1, 0, 0, false));
+  assert(!GdnVerifySplitBoundsValid(1, 8, 7, false));
+  assert(!GdnVerifySplitBoundsValid(1, 8, 32, false));
+  assert(!GdnVerifySplitBoundsValid(2, 8, 8, false));
+  assert(!GdnVerifySplitBoundsValid(0, 1, 1, true));
+  assert(!GdnVerifySplitBoundsValid(kMaxStreams + 1, 1, 1, true));
   for (int pos0 = 3; pos0 < 32; ++pos0) {
     for (int R = 1; R <= kSpecSpanMax; ++R) {
       bool read_slots[16]{};
