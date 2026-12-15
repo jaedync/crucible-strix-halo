@@ -4395,12 +4395,10 @@ class Engine {
            HasLoopLora(pass, li, LoopTarget::kShDown);
   }
 
-  static constexpr int kLoopTiledMinRows = 16;
-
   void LoopLoraAddF32(const float* x, int x_ld, float* y, int y_ld, int pass, int li, LoopTarget target, int R) {
     const LoopDevLora* lp = LoopLora(pass, li, target);
     if (!lp || R <= 0) return;
-    if (R >= kLoopTiledMinRows) {
+    if (LoopUsesTiledProjection(in_prefill_, R)) {
       LoopLoraProjAF32TiledKernel<<<dim3((unsigned)((lp->rank + 31) / 32), (unsigned)((R + 63) / 64)), 256>>>(
           x, x_ld, lp->a, loop_tmp_, R, lp->in_dim, lp->rank);
       LoopLoraProjBAddTiledKernel<<<dim3((unsigned)((lp->out_dim + 31) / 32), (unsigned)((R + 63) / 64)), 256>>>(
@@ -4416,7 +4414,7 @@ class Engine {
   void LoopLoraAddF16(const __half* x, int x_ld, float* y, int y_ld, int pass, int li, LoopTarget target, int R) {
     const LoopDevLora* lp = LoopLora(pass, li, target);
     if (!lp || R <= 0) return;
-    if (R >= kLoopTiledMinRows) {
+    if (LoopUsesTiledProjection(in_prefill_, R)) {
       LoopLoraProjAF16TiledKernel<<<dim3((unsigned)((lp->rank + 31) / 32), (unsigned)((R + 63) / 64)), 256>>>(
           x, x_ld, lp->a, loop_tmp_, R, lp->in_dim, lp->rank);
       LoopLoraProjBAddTiledKernel<<<dim3((unsigned)((lp->out_dim + 31) / 32), (unsigned)((R + 63) / 64)), 256>>>(
@@ -4433,7 +4431,7 @@ class Engine {
                               int R) {
     const LoopDevLora* lp = LoopLora(pass, li, target);
     if (!lp || R <= 0) return;
-    if (R >= kLoopTiledMinRows) {
+    if (LoopUsesTiledProjection(in_prefill_, R)) {
       LoopLoraProjAF16TiledKernel<<<dim3((unsigned)((lp->rank + 31) / 32), (unsigned)((R + 63) / 64)), 256>>>(
           x, x_ld, lp->a, loop_tmp_, R, lp->in_dim, lp->rank);
       LoopLoraProjBResidualTiledKernel<<<dim3((unsigned)((kHidden + 31) / 32), (unsigned)((R + 63) / 64)), 256>>>(
@@ -4460,7 +4458,7 @@ class Engine {
                                                                    nullptr);
     LoopGroupedRmsNormKernel<<<dim3(kStreams, (unsigned)R), 256>>>(loop_anchor_, kWide, loop_we_.norm_a_w, loop_ws_na_,
                                                                    loop_ws_rms_);
-    if (R >= kLoopTiledMinRows) {
+    if (LoopUsesTiledProjection(in_prefill_, R)) {
       LoopWorkspaceProjATiledKernel<<<dim3((unsigned)((loop_cfg_.entry_rank + 31) / 32), (unsigned)((R + 63) / 64)),
                                       256>>>(loop_ws_ns_, loop_ws_na_, loop_we_.entry_a, loop_tmp_, R,
                                              loop_cfg_.entry_rank);
@@ -4480,7 +4478,7 @@ class Engine {
     const int slot = LoopPassSlot(loop_active_passes_, pass_idx + 1);
     const auto& mx = loop_mixers_[(size_t)core_step];
     LoopGroupedRmsNormKernel<<<dim3(kStreams, (unsigned)R), 256>>>(loop_mprev_, kWide, mx.norm_w, loop_ws_ns_, nullptr);
-    if (R >= kLoopTiledMinRows) {
+    if (LoopUsesTiledProjection(in_prefill_, R)) {
       LoopLoraProjAF32TiledKernel<<<dim3((unsigned)((loop_cfg_.mixer_rank + 31) / 32), (unsigned)((R + 63) / 64)),
                                     256>>>(loop_ws_ns_, kWide, mx.mix_a, loop_tmp_, R, kWide, loop_cfg_.mixer_rank);
       LoopMixerCombineTiledKernel<<<dim3((unsigned)((kWide + 31) / 32), (unsigned)((R + 63) / 64)), 256>>>(
