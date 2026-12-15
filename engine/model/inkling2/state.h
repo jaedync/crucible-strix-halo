@@ -120,6 +120,7 @@ struct AppKvCache {
 
 struct Inkling2State {
   Inkling2Geometry geom;
+  Inkling2Route route;
   int max_ctx = 0;
   int pos = 0;
   std::vector<AppKvCache> kv;       // indexed by cache_slot 0..LogicalApps()-1

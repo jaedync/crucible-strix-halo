@@ -143,14 +143,13 @@ pub struct Incoming {
 pub fn continuation_request(request: &Request, room: i64, prompt_ids: &[i64], in_thinking: Option<bool>) -> Request {
     let mut follow = request.clone();
     follow.max_tokens = room;
-    let penalized = request.presence_penalty != 0.0
-        || request.frequency_penalty != 0.0
-        || request.repetition_penalty != 1.0
-        || request.output_sampling.as_ref().is_some_and(|o| o.penalized());
-    if penalized {
+    if request.penalized() {
         follow.penalty_prompt = Some(prompt_ids.len() as i64);
     }
-    if request.output_sampling.is_some() {
+    if request.tool_sampling.is_some() || request.think_moe_top_k.is_some() {
+        follow.phase_prompt = Some(prompt_ids.len() as i64);
+    }
+    if request.phased() {
         if let Some(thinking) = in_thinking {
             follow.in_thinking = Some(thinking);
         }
@@ -764,9 +763,7 @@ impl<'s> Handler<'s> {
         if !offsets.is_empty() {
             options.insert("image_offsets".into(), ints(&offsets));
         }
-        if request.output_sampling.is_some() && service.tokenizer.has("think_end_id") {
-            options.insert("think_end_id".into(), service.tokenizer.think_end_id());
-        }
+        service.phase_options(&request, &mut options);
         if service.tokenizer.has("cache_prefix_tokens") {
             let prefix = service.tokenizer.cache_prefix_tokens(&request, &prompt_ids)?;
             let shared = if service.tokenizer.has("shared_prefix_tokens") {

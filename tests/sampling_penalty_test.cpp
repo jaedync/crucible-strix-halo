@@ -244,7 +244,7 @@ static void PackedGreedyPenalties() {
     const int target = Draw(row, o, history, trial);
     int copies = 0;
     auto copy_row = [&](int i) { assert(i == 0); ++copies; return row; };
-    auto result = MatchAcceptPhased({}, std::span(&best, 1), o, {}, -1, false, trial, {}, vocab, copy_row, &history, true);
+    auto result = MatchAcceptPhased({}, std::span(&best, 1), o, {}, Phase::Output, trial, {}, vocab, copy_row, &history, true);
     assert(result == std::vector<int>{target});
     if (!copies) ++fast; else ++slow;
   }
@@ -258,7 +258,7 @@ static void PackedGreedyPenalties() {
     row[22] = 2.f; row[23] = 1.f;
     return row;
   };
-  const auto out = MatchAcceptPhased(drafts, greedy, common, {}, -1, false, 1, {}, vocab, copy_row, &history, true);
+  const auto out = MatchAcceptPhased(drafts, greedy, common, {}, Phase::Output, 1, {}, vocab, copy_row, &history, true);
   assert((out == std::vector<int>{22, 23}) && copies == 1 && history.Count(22) == 0);
 
   // The think-end token changes the sampling law before the next row, even with an untouched winner.
@@ -273,7 +273,7 @@ static void PackedGreedyPenalties() {
     row[23] = 4.f;
     return row;
   };
-  const auto phased = MatchAcceptPhased(drafts, phased_greedy, common, output, 22, true, 1, {}, vocab,
+  const auto phased = MatchAcceptPhased(drafts, phased_greedy, common, Phases{.output_sampling=output, .think_end_id=22}, Phase::Thinking, 1, {}, vocab,
                                          output_row, &history, true);
   assert(phased == out && copies == 1 && history.Count(22) == 0);
   assert(!PenaltiesKeepWinner(common, history, 0));

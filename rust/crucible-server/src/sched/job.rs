@@ -158,6 +158,18 @@ impl SchedJob {
         lines::int_of(self.payload.fields.get("spec")).unwrap_or(0)
     }
 
+    /// Routing affects the KV prefix. Sampling alone does not.
+    pub(super) fn thinking_routes(&self) -> Option<[i64; 5]> {
+        let field = |key: &str| lines::int_of(self.payload.fields.get(key));
+        Some([
+            field("think_moe_top_k")?,
+            field("think_moe_alpha_norm").unwrap_or(0),
+            field("in_thinking").unwrap_or(0),
+            field("think_end_id").unwrap_or(-1),
+            field("think_moe_end").unwrap_or(-1),
+        ])
+    }
+
     pub fn loop_passes(&self) -> i64 {
         lines::int_of(self.payload.fields.get(crate::looped::ENGINE_FIELD)).unwrap_or(0)
     }

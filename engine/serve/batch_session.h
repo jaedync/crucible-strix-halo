@@ -15,6 +15,7 @@
 #include "../runtime/spec_span.h"
 #include "../runtime/sampling_penalty.h"
 #include "../exl3/head_screen_policy.h"
+#include "../runtime/phase_routing.h"
 #include "../runtime/fatal.h"
 #include "../runtime/loop_pass_pool.h"
 #include <algorithm>
@@ -119,8 +120,26 @@ inline std::string BatchConstraintFields(const BatchEvent& event) {
 }
 // The ready event's field: this engine takes the constraint and constraint_from request keys.
 inline std::string BatchReadyConstraintField() { return ",\"constraint\":1"; }
-// The ready event's field: this engine takes output_sampling, think_end_id and in_thinking (issue #17).
-inline std::string BatchReadyOutputSamplingField() { return ",\"output_sampling\":1"; }
+inline std::string BatchReadyOutputSamplingField() {
+  return R"(,"output_sampling":1,"tool_sampling":1,"think_moe_top_k_max":32)";
+}
+
+inline bool PhaseAllowsDraftLead(const sampling::Options& base, const sampling::Phases& phases,
+                                 sampling::Phase verified, sampling::Phase next) {
+  // The next pass binds the native router only after the current step returns.
+  return phases.RouteK(verified, kTopK, kTopK) == phases.RouteK(next, kTopK, kTopK) &&
+         !phases.Active(base, next).HostDraw();
+}
+
+inline HeadScreenHint PhaseHeadScreenHint(const sampling::Options& base, const sampling::Phases& phases,
+                                          sampling::Phase phase) {
+  auto hint = HeadScreenHint::kGreedy;
+  phases.Reachable(base, phase, [&](const sampling::Options& o) {
+    if (o.HostDraw()) hint = CombineHeadScreenHint(hint, sampling::CanPenaltyShortlist(o)
+        ? HeadScreenHint::kTopK : HeadScreenHint::kExact);
+  });
+  return hint;
+}
 
 // The done event's draft counters (JSON members with a leading comma); empty for a request without speculation, so
 // its done line stays byte-identical.
@@ -587,15 +606,18 @@ class BatchSession {
   const BucketPlannerOptions& AddonBucketOptions() const { return addon_bucket_options_; }
   std::vector<AddonBucket> PlanStepBuckets(const std::vector<uint64_t>& ids,
                                            const BucketPlannerOptions& options) const {
-    std::vector<BatchSlotAddon> slots;
+    std::map<std::pair<int, bool>, std::vector<BatchSlotAddon>> groups;
     std::map<int, const Request*> slot_to_req;
-    slots.reserve(ids.size());
     for (uint64_t id : ids) {
       const Request& state = *active_.at(id);
-      slots.push_back({state.slot, 1, state.options.base_tenant, RequestAddons(state.options)});
+      groups[state.Route(state.phase)].push_back({state.slot, 1, state.options.base_tenant, RequestAddons(state.options)});
       slot_to_req[state.slot] = &state;
     }
-    auto buckets = PlanAddonBuckets(slots, options);
+    std::vector<AddonBucket> buckets;
+    for (const auto& [route, slots] : groups) {
+      auto group = PlanAddonBuckets(slots, options);
+      buckets.insert(buckets.end(), std::make_move_iterator(group.begin()), std::make_move_iterator(group.end()));
+    }
     for (AddonBucket& bucket : buckets) {
       for (size_t i = 0; i < bucket.slot_ids.size(); ++i) {
         const Request& state = *slot_to_req.at(bucket.slot_ids[i]);
@@ -848,7 +870,7 @@ class BatchSession {
           SaveCheckpoint(owned, CheckpointKind::Start, hit.replay, owned.tail_guarded);
       }
       // On the selected slot, before any hook can select another stream.
-      if (cache_.tail && cache_.expect && owned.options.cache_control != "bypass")
+      if (cache_.expect && CanSaveTail(owned.options))
         cache_.expect(owned.options, slot, owned.options.ids.size() +
                                            std::min(size_t(std::max(owned.options.max_tokens, 0)), kTailExpectRows));
       // Every open rebinds, so a text request never sees a previous request's images. The encoder work waits
@@ -870,10 +892,7 @@ class BatchSession {
       if (!request.images.empty()) opened.vision_slices = active_.at(id)->vision_slices;
       return {opened};
     }
-    for (;;) {
-      auto events = Prefill(id);
-      if (!events.empty()) return events;
-    }
+    return PrefillUntilEvent(id);
   }
 
   // every Frontier point as (slot, buffer index, point), the longest of each slot first. A stopping engine
@@ -955,6 +974,8 @@ class BatchSession {
       if (live.empty()) return;
       auto events = VerifyEvents(live, CheckVerify(live));
       SaveTails(&events);
+      const auto& prompt = *active_.at(id);
+      BindRoute(prompt, prompt.PromptPhase(prompt.cursor));
       part(std::move(events));
     }};
     return DeviceUpdate([&]() -> std::vector<BatchEvent> {
@@ -1093,6 +1114,18 @@ class BatchSession {
       if (pre && PreEndExact(state, step)) pre = 0;
       std::tie(rows, joined) = plan(pre);
     }
+    // A continuation can replay an earlier thinking prefix. Never join across its router boundary.
+    const auto phase = state.PromptPhase(state.cursor);
+    const int width = state.Route(phase).first;
+    const int end = state.options.think_moe_end;
+    int limit = width && width != kTopK ? kPhaseMoePrefillRows : rows;
+    if (width != kTopK && end > int64_t(state.cursor)) limit = std::min(limit, end - int(state.cursor));
+    if (limit < rows) {
+      rows = limit;
+      joined.reset();
+      pre_cut = header_cut = false;
+    }
+    BindRoute(state, phase);
     const bool final = state.cursor + rows == ids.size();
     // The images that this chunk reads get their encoder slices first, one slice per command, so peers decode
     // between them; the embeddings of images behind the cursor are freed after the chunk.
@@ -1247,6 +1280,7 @@ class BatchSession {
         const bool stock_addons =
             state.options.loop_passes == 0 && state.options.ablate == 0 && state.options.addons.IsStock();
         const bool eligible = engine_can_batch && prefill_budget > 0 && stock_addons && !state.from_tail &&
+            !state.options.think_moe_top_k &&
             !state.replay && !state.core_point && !has_vision && rem > size_t(kMaxRows) && rem <= 1024 &&
             (!state.spec || bool(spec_.chunk_stacks)) && total_rows + int(rem) <= prefill_budget &&
             (!cache_.capture || !cache_.next_capture || cache_.next_capture(state.options, state.cursor) >= state.options.ids.size());
@@ -1282,6 +1316,7 @@ class BatchSession {
             offsets.push_back(off);
             off += rows;
           }
+          BindRoute(*active_.at(batchable.front()));
           const auto greedy = eng.PrefillBatch(spans);
           if (greedy.size() != batchable.size()) throw std::runtime_error("engine returned wrong prefill_batch width");
           // Sample all spans before any MTP call can reuse logits_.
@@ -1342,7 +1377,7 @@ class BatchSession {
     }
     for (uint64_t id : fallback) {
       if (!active_.contains(id)) continue;
-      auto ev = Prefill(id);
+      auto ev = PrefillUntilEvent(id);
       all_events.insert(all_events.end(), std::make_move_iterator(ev.begin()), std::make_move_iterator(ev.end()));
     }
     return all_events;
@@ -1365,6 +1400,7 @@ class BatchSession {
       const double start = Clock();
       engine_.SelectStream(state.slot);
       if (state.spec) {
+        BindRoute(state, state.PromptPhase(end.start));
         if (end.batch_offset >= 0) spec_.chunk_stacks(end.id, end.start, end.rows, end.batch_offset, skip_batch_warm);
         else spec_.chunk(end.id, end.start, end.rows, end.bulk);
       }
@@ -1408,6 +1444,7 @@ class BatchSession {
       if (state.spec) {
         engine_.SelectStream(state.slot);
         const double start = Clock();
+        BindRoute(state);
         crucible::ScopedHeadScreenHint commit_hs(engine_, RequestHeadScreenHint(state));
         if (const auto greedy = spec_.commit(id, state.last)) {
           const int token = Sample(state, *greedy, 0);
@@ -1444,6 +1481,7 @@ class BatchSession {
       auto step_hint = crucible::HeadScreenHint::kGreedy;
       for (uint64_t bid : b_ids) step_hint = crucible::CombineHeadScreenHint(step_hint, RequestHeadScreenHint(*active_.at(bid)));
       crucible::ScopedHeadScreenHint step_hs(engine_, step_hint);
+      BindRoute(*active_.at(b_ids.front()));
       const auto greedy = engine_.ForwardBatch(b_tokens, b_slots);
       if (greedy.size() != b_ids.size()) throw std::runtime_error("engine returned the wrong batch width");
       std::vector<int> output;
@@ -1500,6 +1538,14 @@ class BatchSession {
   }
 
  private:
+  // Both synchronous open and prefill_batch owe each request a token or a terminal event.
+  // A route boundary or the expert scratch limit can split even a short prompt.
+  std::vector<BatchEvent> PrefillUntilEvent(uint64_t id) {
+    for (;;) {
+      auto events = Prefill(id);
+      if (!events.empty()) return events;
+    }
+  }
   std::vector<bool> CheckVerify(const std::vector<uint64_t>& ids) const {
     RequireHealthy();
     if (ids.empty() || ids.size() > size_t(slots_))
@@ -1547,6 +1593,7 @@ class BatchSession {
   }
   std::vector<BatchEvent> VerifyEventsBucket(const std::vector<uint64_t>& ids, const std::vector<bool>& speculative) {
     const double start = Clock();
+    BindRoute(*active_.at(ids.front()));
     const int cap_rows = PackedPassRowCap(pass_rows_, wide_from_, int(ids.size()));
     std::vector<int> want(ids.size(), 0);
     if (spec_.want && cap_rows > int(ids.size()))
@@ -1660,6 +1707,7 @@ class BatchSession {
       Request& state = *active_.at(id);
       engine_.SelectStream(state.slot);
       const double start = Clock();
+      BindRoute(state);
       const auto tokens = spec_.step(id, state.last, size_t(state.options.max_tokens) - state.count,
                                      state.options.ids.size() + state.count);
       // A solo step verifies at most kSpecSpanMax rows (CRUCIBLE_SPEC_SPAN; kMaxRows on the trunk path).
@@ -1778,23 +1826,34 @@ class BatchSession {
     int vision_slices = 0;
     // The prompt and the published tokens of a penalized request (sampling_penalty.h); inactive for neutral ones.
     sampling::PenaltyHistory penalties;
-    // Phase-dependent sampling (issue #17): starts from request.in_thinking and flips false when think_end_id is emitted.
-    bool in_thinking = false;
-    const sampling::Options& ActiveSampling() const {
-      return sampling::ActiveSampling(options.sampling, options.output_sampling, in_thinking);
+    sampling::Phase phase;
+    const sampling::Options& ActiveSampling() const { return options.Active(options.sampling, phase); }
+    // Zero selects the process settings, which may include a global expert override.
+    std::pair<int, bool> Route(sampling::Phase p) const {
+      return {options.RouteK(p, 0, kTopK), options.RouteAlpha(p, false)};
+    }
+    sampling::Phase PromptPhase(size_t at) const {
+      return options.think_moe_end > int64_t(at) ? sampling::Phase::Thinking : options.Initial();
     }
     Request(uint64_t id, int slot, uint64_t generation, const ServeRequest& options,
             std::shared_ptr<Constraint> grammar = nullptr)
         : id(id), slot(slot), generation(generation), options(WithGrammar(options, std::move(grammar))),
           spec(options.spec > 0 && options.max_tokens > 1),
-          penalties(sampling::RequestPenalties(options.ids, options.sampling, options.output_sampling, kVocab)),
-          in_thinking(options.in_thinking) {}
+          penalties(sampling::RequestPenalties(options.ids, options.sampling, options, kVocab)),
+          phase(options.Initial()) {}
     static ServeRequest WithGrammar(const ServeRequest& options, std::shared_ptr<Constraint> grammar) {
       ServeRequest copy = options;
       copy.grammar = std::move(grammar);
       return copy;
     }
   };
+  void BindRoute(const Request& state, sampling::Phase phase) {
+    if constexpr (requires { engine_.SetPhaseRouting(0, false); }) {
+      const auto [k, alpha] = state.Route(phase);
+      engine_.SetPhaseRouting(k, alpha);
+    }
+  }
+  void BindRoute(const Request& state) { BindRoute(state, state.phase); }
   // A published first token whose prompt end waits for SettlePrompt; `start`: the final chunk's first row.
   // `batch_offset` >= 0 marks a span from PrefillBatch whose trunk stacks stay in PrefillH(R) at `batch_offset`.
   struct PromptEnd { uint64_t id; size_t start; int rows; bool bulk; int token; int batch_offset = -1; };
@@ -2141,6 +2200,11 @@ class BatchSession {
     }
     return count;
   }
+  // A generated tail can cross the route boundary at a different position from a later prompt.
+  // Use the same condition for the pinned reserve, token history and final save.
+  bool CanSaveTail(const ServeRequest& request) const {
+    return cache_.tail && !request.think_moe_top_k && request.cache_control != "bypass";
+  }
   // Runs after the command's last publication and draft settle, so every stream holds its final state.
   // The command's done events then report the tail saves and the cache they leave.
   void SaveTails(std::vector<BatchEvent>* events) {
@@ -2319,10 +2383,8 @@ class BatchSession {
     if (!ValidTokenIds(request.ids, kVocab) || !ValidTokenIds(request.stop_ids, kVocab) ||
         !RequestFitsContext(request.ids.size(), request.max_tokens, engine_.Context()) ||
         !request.sampling.Error(kVocab).empty() ||
-        (request.output_sampling && !request.output_sampling->Error(kVocab).empty()) ||
-        (request.think_end_id != -1 && (request.think_end_id < 0 || request.think_end_id >= kVocab)) ||
-        (request.in_thinking && request.output_sampling && request.think_end_id < 0) ||
-        (request.output_sampling && request.top_logprobs))
+        !request.Error(kVocab, 32).empty() || request.think_moe_end > int64_t(request.ids.size()) ||
+        (request.HasSampling() && request.top_logprobs))
       throw RecoverableOpenError("invalid batch request sampling, token IDs, or context bounds");
     if (!request.images.empty()) {
       bool vision = false;
@@ -2619,14 +2681,7 @@ class BatchSession {
   }
   static crucible::HeadScreenHint RequestHeadScreenHint(const Request& s) {
     if (s.options.grammar || s.options.top_logprobs) return crucible::HeadScreenHint::kExact;
-    const auto for_opts = [](const sampling::Options& o) {
-      if (!o.HostDraw()) return crucible::HeadScreenHint::kGreedy;
-      return sampling::CanPenaltyShortlist(o) ? crucible::HeadScreenHint::kTopK : crucible::HeadScreenHint::kExact;
-    };
-    auto hint = for_opts(s.ActiveSampling());
-    if (s.in_thinking && s.options.output_sampling)
-      hint = crucible::CombineHeadScreenHint(hint, for_opts(*s.options.output_sampling));
-    return hint;
+    return PhaseHeadScreenHint(s.options.sampling, s.options, s.phase);
   }
   sampling::ShortlistPackets CollectBatchShortlistPackets(const std::vector<uint64_t>& ids) {
     if constexpr (requires { engine_.TargetShortlistPackets(int(ids.size()), 0, sampling::ShortlistRowSpecs{}); }) {
@@ -2668,8 +2723,7 @@ class BatchSession {
         sampling::FillShortlistRowSpec(specs, first, s.ActiveSampling(), std::nullopt, false);
         any |= specs.k[first] > 0;
         for (int r = 1; r < len; ++r) {
-          sampling::FillShortlistRowSpec(specs, first + r, s.ActiveSampling(), s.options.output_sampling,
-                                         s.in_thinking);
+          sampling::FillPhaseShortlist(specs, first + r, s.options.sampling, s.options, s.phase);
           any |= specs.k[first + r] > 0;
         }
       }
@@ -2758,8 +2812,7 @@ class BatchSession {
     state.last = token;
     ++state.count;
     if (state.penalties.Active()) state.penalties.Add(token);
-    if (state.in_thinking && state.options.think_end_id >= 0 && token == state.options.think_end_id)
-      state.in_thinking = false;
+    state.phase = state.options.Next(state.phase, token);
     const bool stopped = Stops(state, token);
     const BatchEvent event{id, state.generation, token, false, stopped, state.options.ids.size(), state.count,
                            state.prefill, state.decode, state.cached, cache_.bytes ? cache_.bytes() : 0,
@@ -2772,7 +2825,7 @@ class BatchSession {
     events.back().checkpoint_resume = state.from_checkpoint;
     events.back().frontier_copy = state.frontier_copy;
     events.back().end_resume = state.end_resumed;
-    if (cache_.tail) state.generated.push_back(token);
+    if (CanSaveTail(state.options)) state.generated.push_back(token);
     if (stopped || state.count >= size_t(state.options.max_tokens)) {
       BatchEvent done = events.front();
       done.token.reset();
@@ -2796,7 +2849,7 @@ class BatchSession {
       if (spec && spec_.stats) done.draft = spec_.stats(id);
       if (state.options.grammar) done.constraint = state.options.grammar->counts;
       events.push_back(done);
-      if (cache_.tail && state.options.cache_control != "bypass")
+      if (CanSaveTail(state.options))
         tails_.push_back({id, state.slot, state.options, std::move(state.generated),
                           spec && spec_.replay ? spec_.replay(id) : 0,
                           {state.from_tail && !state.from_checkpoint, state.tail_guarded, state.slot}});

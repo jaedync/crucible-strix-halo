@@ -141,7 +141,7 @@ void Engine::InitPrefill() {
   std::fprintf(stderr,"prefill numerics: %s\n",pf_split_ ? "exact split (CRUCIBLE_PF_EXACT_SPLIT)"
                : "fp16 HC dots and QSA operands, fp16 pd");
   auto& a=pf_moe_;
-  const size_t routes=(size_t)pf_room_rows_*moe_top_k_, rows=(size_t)pf_room_rows_*moe_slots_;
+  const size_t routes=(size_t)pf_room_rows_*moe_capacity_, rows=(size_t)pf_room_rows_*(moe_capacity_+1);
   a.dispatch.selected=sel_moe_;
   a.dispatch.top_k=moe_top_k_;
   a.top_k=moe_top_k_;

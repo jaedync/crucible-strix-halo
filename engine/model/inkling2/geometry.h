@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <stdexcept>
 #include <vector>
 
 namespace crucible::inkling2 {
@@ -19,6 +20,13 @@ struct AppStep {
   bool is_restart = false;
   bool has_msg = false;
   int loop_idx = -1;   // phys - loop_start when IsLoopLayer(phys), else -1
+};
+
+// Per-slot choice for the next target pass. Zero uses the loaded geometry.
+struct Inkling2Route {
+  int top_k = 0;
+  bool alpha_norm = false;
+  constexpr bool operator==(const Inkling2Route&) const = default;
 };
 
 struct Inkling2Geometry {
@@ -63,6 +71,19 @@ struct Inkling2Geometry {
   bool moe_alpha_norm = false;
 
   constexpr int NativeTopK() const noexcept { return native_top_k > 0 ? native_top_k : top_k; }
+  constexpr int MaxRouteK() const noexcept { return n_experts < 32 ? n_experts : 32; }
+
+  Inkling2Geometry WithRoute(Inkling2Route route) const {
+    if (route.top_k == 0) return *this;
+    if (route.top_k < 1 || route.top_k > MaxRouteK()) {
+      throw std::invalid_argument("inkling2: routed expert count exceeds geometry");
+    }
+    auto g = *this;
+    g.native_top_k = NativeTopK();
+    g.top_k = route.top_k;
+    g.moe_alpha_norm = route.alpha_norm;
+    return g;
+  }
 
   constexpr int LoopLen() const noexcept { return loop_end - loop_start; }
   constexpr int LogicalApps() const noexcept { return layers + (loop_passes - 1) * LoopLen(); }
@@ -138,6 +159,7 @@ struct Inkling2Geometry {
       return false;
     }
     if (n_experts <= 0 || top_k <= 0 || top_k > n_experts || moe_inter <= 0) return false;
+    if (native_top_k < 0 || native_top_k > n_experts) return false;
     // Prevent signed int32 overflow in LogicalApps() and derived layer dimensions.
     constexpr int64_t kMaxInt = std::numeric_limits<int>::max();
     const int64_t loop_len = int64_t(loop_end) - int64_t(loop_start);

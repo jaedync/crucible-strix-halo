@@ -16,6 +16,7 @@
 #include <memory>
 #include <optional>
 #include <set>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -32,6 +33,7 @@
 #include "../runtime/fatal.h"
 #include "../runtime/sampling.h"
 #include "../runtime/sampling_penalty.h"
+#include "../serve/phase_protocol.h"
 #include "backend.h"
 
 namespace crucible::ffi::deepseekv41 {
@@ -41,6 +43,8 @@ inline constexpr int kDsv41MaxPrefillRows = 4096;
 inline constexpr int kDsv41MaxHostSimLayers = 12;
 inline constexpr int kDsv41MaxHostSimHidden = 512;
 inline constexpr int kDsv41ServeLineBytes = 16 * 1024 * 1024;
+// The target and DSpark workspaces use the router widths from the checkpoint.
+inline constexpr int kDsv41MaxThinkMoeTopK = 0;
 
 // Exact mode uses ascending GEMV at prefill widths. At 24 rows/s a 2K
 // command exceeds the 50-second watchdog. Keep the advertised grid as a
@@ -118,6 +122,42 @@ inline crucible::sampling::Options SamplingOptionsFromRequest(const OpenRequest&
   return o;
 }
 
+inline sampling::Options ValidateSampling(const OpenRequest& req, int vocab) {
+  const auto base = SamplingOptionsFromRequest(req);
+  if (const auto err = base.Error(vocab); !err.empty()) {
+    throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "deepseekv41 open: " + err);
+  }
+  if (const auto err = req.phases.Error(vocab, kDsv41MaxThinkMoeTopK); !err.empty()) {
+    throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "deepseekv41 open: " + err);
+  }
+  if (req.penalty_prompt > static_cast<int64_t>(req.ids.size())) {
+    throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "deepseekv41 open: penalty_prompt exceeds prompt length");
+  }
+  return base;
+}
+
+struct Dsv41Sampler {
+  sampling::Options base;
+  sampling::Phase phase = sampling::Phase::Output;
+  sampling::PenaltyHistory history;
+
+  Dsv41Sampler() = default;
+  Dsv41Sampler(const OpenRequest& req, const sampling::Options& options, int vocab)
+      : base(options), phase(req.phases.Initial()),
+        history(sampling::RequestPenalties(req.ids, base, req.phases, vocab)) {}
+
+  int Draw(const OpenRequest& req, std::span<float> logits, uint64_t emitted) const {
+    const auto& opt = req.phases.Active(base, phase);
+    if (opt.Penalized()) history.Apply(logits, opt);
+    return sampling::FromLogits(logits, opt).KeyedSample(opt.seed, req.ids.size() + emitted);
+  }
+
+  void Commit(const sampling::Phases& phases, int token) {
+    if (history.Active()) history.Add(token);
+    phase = phases.Next(phase, token);
+  }
+};
+
 // The batch protocol needs the cursor even when the last token releases the slot.
 // Keep this detail out of the cross-family C ABI.
 class DeepseekV41Session : public SessionBackend {
@@ -128,6 +168,21 @@ class DeepseekV41Session : public SessionBackend {
   }
   virtual Events PrefillChunk(uint64_t id, size_t& cursor) = 0;
   virtual void SetEngramTokenMap(std::vector<int> token_map) = 0;
+
+ protected:
+  // Verify commits each target token through the first mismatch. Drafts and discarded rows never change the phase.
+  template <class Slot>
+  static Event CommitTarget(Slot& sl, int token) {
+    sl.last_token = token;
+    ++sl.emitted;
+    sl.sampler.Commit(sl.req.phases, token);
+    Event event;
+    event.kind = CRUCIBLE_EVENT_TOKEN;
+    event.request_id = sl.request_id;
+    event.slot_generation = sl.generation;
+    event.token = token;
+    return event;
+  }
 };
 
 class DeepseekV41HostSession final : public DeepseekV41Session {
@@ -150,7 +205,7 @@ class DeepseekV41HostSession final : public DeepseekV41Session {
     crucible::deepseekv41::DeepseekV41CpuState cpu_state;
     crucible::deepseekv41::DeepseekV41DsparkCpuState dspark_state;
     std::vector<float> pending_logits;
-    crucible::sampling::PenaltyHistory penalty;
+    Dsv41Sampler sampler;
   };
 
   DeepseekV41HostSession(const crucible::deepseekv41::DeepseekV41Config& cfg,
@@ -229,13 +284,7 @@ class DeepseekV41HostSession final : public DeepseekV41Session {
         throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "deepseekv41 open: stop_id out of vocab range");
       }
     }
-    const crucible::sampling::Options opt = SamplingOptionsFromRequest(request);
-    if (const std::string err = opt.Error(cfg_.geom.vocab_size); !err.empty()) {
-      throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "deepseekv41 open: " + err);
-    }
-    if (request.penalty_prompt > static_cast<int64_t>(request.ids.size())) {
-      throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "deepseekv41 open: penalty_prompt exceeds prompt length");
-    }
+    const auto opt = ValidateSampling(request, cfg_.geom.vocab_size);
     for (const Slot& sl : slots_) {
       if (sl.active && sl.request_id == id) {
         throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "deepseekv41 open: duplicate active request_id");
@@ -257,7 +306,7 @@ class DeepseekV41HostSession final : public DeepseekV41Session {
     if (!chosen) {
       throw Failure(CRUCIBLE_E_REFUSED, "deepseekv41 open: no free slot with sufficient capacity");
     }
-    auto pen = crucible::sampling::RequestPenalties(request.ids, opt, cfg_.geom.vocab_size);
+    Dsv41Sampler sampler(request, opt, cfg_.geom.vocab_size);
     chosen->active = true;
     chosen->request_id = id;
     chosen->generation = ++next_gen_;
@@ -274,7 +323,7 @@ class DeepseekV41HostSession final : public DeepseekV41Session {
     chosen->pending_logits.clear();
     if (model_) chosen->cpu_state.Reset();
     if (dspark_) chosen->dspark_state.Reset();
-    chosen->penalty = std::move(pen);
+    chosen->sampler = std::move(sampler);
 
     Event ev;
     ev.kind = CRUCIBLE_EVENT_OPENED;
@@ -395,7 +444,6 @@ class DeepseekV41HostSession final : public DeepseekV41Session {
         model_->Forward(verify_ids, sl.cpu_state, /*full_logits=*/true, nullptr, &taps, &trace);
 
     const int V = cfg_.geom.vocab_size;
-    const crucible::sampling::Options opt = SamplingOptionsFromRequest(sl.req);
     Events out;
     int accepted = 0;
     int keep_steps = 1;
@@ -403,19 +451,8 @@ class DeepseekV41HostSession final : public DeepseekV41Session {
     for (int i = 0; i <= k_draft; ++i) {
       std::vector<float> row_logits(all_logits.begin() + static_cast<ptrdiff_t>(i) * V,
                                     all_logits.begin() + static_cast<ptrdiff_t>(i + 1) * V);
-      if (sl.penalty.Active()) sl.penalty.Apply(row_logits, opt);
-      const uint64_t pos = static_cast<uint64_t>(sl.req.ids.size() + sl.emitted);
-      const int tok = crucible::sampling::FromLogits(row_logits, opt).KeyedSample(opt.seed, pos);
-      sl.last_token = tok;
-      ++sl.emitted;
-      if (sl.penalty.Active() && tok >= 0 && tok < V) sl.penalty.Add(tok);
-
-      Event tev;
-      tev.kind = CRUCIBLE_EVENT_TOKEN;
-      tev.request_id = sl.request_id;
-      tev.slot_generation = sl.generation;
-      tev.token = tok;
-      out.push_back(tev);
+      const int tok = sl.sampler.Draw(sl.req, row_logits, sl.emitted);
+      out.push_back(CommitTarget(sl, tok));
 
       const bool matched_draft = (i < k_draft && tok == prop.draft_tokens[static_cast<size_t>(i)]);
       if (matched_draft) ++accepted;
@@ -478,10 +515,7 @@ class DeepseekV41HostSession final : public DeepseekV41Session {
 
   int PickToken(Slot& sl) {
     if (model_ && !sl.pending_logits.empty()) {
-      const crucible::sampling::Options opt = SamplingOptionsFromRequest(sl.req);
-      if (sl.penalty.Active()) sl.penalty.Apply(sl.pending_logits, opt);
-      const uint64_t pos = static_cast<uint64_t>(sl.req.ids.size() + sl.emitted);
-      return crucible::sampling::FromLogits(sl.pending_logits, opt).KeyedSample(opt.seed, pos);
+      return sl.sampler.Draw(sl.req, sl.pending_logits, sl.emitted);
     }
     // Config-only ABI smoke mode: deterministic token in [0, vocab_size).
     const int base = sl.req.ids.empty() ? 3 : sl.req.ids.back();
@@ -498,16 +532,7 @@ class DeepseekV41HostSession final : public DeepseekV41Session {
       return out;
     }
     const int tok = PickToken(sl);
-    sl.last_token = tok;
-    ++sl.emitted;
-    if (sl.penalty.Active() && tok >= 0 && tok < cfg_.geom.vocab_size) sl.penalty.Add(tok);
-
-    Event tev;
-    tev.kind = CRUCIBLE_EVENT_TOKEN;
-    tev.request_id = sl.request_id;
-    tev.slot_generation = sl.generation;
-    tev.token = tok;
-    out.push_back(tev);
+    out.push_back(CommitTarget(sl, tok));
 
     const bool is_stop =
         (sl.req.default_stop && IsDsv41Eos(cfg_, tok)) ||
@@ -695,6 +720,7 @@ class DeepseekV41HostServe final : public ServeBackend {
          std::to_string(ei.eos) + R"(,"layers":)" + std::to_string(ei.layers) + R"(,"streams":)" +
          std::to_string(si.slots) + R"(,"prefill_rows":)" + std::to_string(ei.prefill_rows) +
          R"(,"slot_contexts":)" + slot_ctxs + R"(,"slot_bytes":)" + std::to_string(slot_bytes) +
+         R"(,"output_sampling":1,"tool_sampling":1,"think_moe_top_k_max":)" + std::to_string(kDsv41MaxThinkMoeTopK) +
          R"(,"has_vision":false,"ping":true,"engram_token_map":true,"cache_tail":false,"prefill_interleave":false,"line_bytes":)" +
          std::to_string(kDsv41ServeLineBytes) + R"(,"model":{"arch":"deepseek_v41","vocab":)" +
          std::to_string(ei.vocab) + R"(,"eos":)" + std::to_string(ei.eos) + R"(,"layers":)" +
@@ -767,6 +793,7 @@ class DeepseekV41HostServe final : public ServeBackend {
         } else if (k == "request") {
           has_open = true;
           bool explicit_default_stop = false;
+          crucible::PhaseParser phases;
           std::set<std::string> req_fields;
           s.Expect('{');
           while (!s.Peek('}')) {
@@ -827,8 +854,9 @@ class DeepseekV41HostServe final : public ServeBackend {
               (void)s.Real();
             } else if (rk == "draft_head" || rk == "rope" || rk == "tenant") {
               (void)s.Str();
-            } else if (rk == "constraint" || rk == "constraint_from" || rk == "output_sampling" ||
-                       rk == "think_end_id" || rk == "in_thinking" || rk == "top_logprobs" || rk == "images" ||
+            } else if (phases.Read(rk, s)) {
+              // Apply the overrides after reading the base sampler.
+            } else if (rk == "constraint" || rk == "constraint_from" || rk == "top_logprobs" || rk == "images" ||
                        rk == "ablate" || rk == "ablate_id" || rk == "loop_passes" || rk == "loop_id" ||
                        rk == "lora_ids" || rk == "steer_ids") {
               s.Skip();
@@ -840,6 +868,8 @@ class DeepseekV41HostServe final : public ServeBackend {
             s.Separator('}');
           }
           s.Expect('}');
+          phases.Apply(open_req.phases, SamplingOptionsFromRequest(open_req), cfg_.geom.vocab_size,
+                       kDsv41MaxThinkMoeTopK);
         } else {
           s.Skip();
         }

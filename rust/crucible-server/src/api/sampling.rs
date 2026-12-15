@@ -7,6 +7,7 @@ fn is_control(key: &str) -> bool {
     OUTPUT_SAMPLING_FIELDS.contains(&key)
         || BUDGET_FIELDS.contains(&key)
         || matches!(key, "seed" | "repeat_penalty" | "enable_thinking" | "reasoning_effort" | "chat_template_kwargs")
+        || matches!(key, "output_sampling" | "tool_sampling" | "think_moe_top_k" | "think_moe_alpha_norm")
 }
 
 pub(crate) fn adapter_field(key: &str) -> bool {

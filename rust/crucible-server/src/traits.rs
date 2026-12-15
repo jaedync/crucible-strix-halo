@@ -160,6 +160,13 @@ pub trait Tokenizer: Send + Sync {
     fn think_end_id(&self) -> Value {
         Value::Null
     }
+    /// A missing single-token delimiter is an explicit null, not an inferred ID.
+    fn tool_start_id(&self) -> Value {
+        Value::Null
+    }
+    fn tool_end_id(&self) -> Value {
+        Value::Null
+    }
     fn cache_prefix_tokens(&self, _request: &Request, _ids: &[i64]) -> Res<Value> {
         Ok(Value::Int(0))
     }

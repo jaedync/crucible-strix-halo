@@ -508,6 +508,7 @@ fn test_engine_messages_cover_the_serve_path() {
     let serve = [
         "engine/serve/serve.h",
         "engine/serve/serve_protocol.h",
+        "engine/serve/phase_protocol.h",
         "engine/serve/batched_serve.h",
         "engine/serve/batched_serve_protocol.h",
         "engine/serve/batch_session.h",

@@ -233,11 +233,10 @@ fn glm_workspace_uses_the_largest_indexed_decay_or_gate_projection() {
 
 #[test]
 fn runtime_moe_fit_matches_the_device_chunk_cap() {
-    // Glm5NextWorkspaceLayout at 4 slots, ctx=262144 and max_kda_rank=128.
-    let cfg = Glm5NextConfig::flash_53(false);
-    let native = 2_580_412_160_u64;
-    let top16 = 3_184_719_616;
-    assert_eq!(top16 - native, 604_307_456);
+    // Glm5NextWorkspaceLayout reserves up to 32 experts per row for every launch override.
+    let run = memory_fit::GlmRun::default();
+    let table = if run.exact || !run.head_screen { 0 } else { 178_421_760 };
+    let fixed = 4 * 1_889_136_640_u64 + table;
     let host = HostMemory {
         mem_total_kb: Some(125 * KIB_PER_GIB),
         mem_available_kb: None,
@@ -245,13 +244,13 @@ fn runtime_moe_fit_matches_the_device_chunk_cap() {
         class: MemoryClass::Full128G,
     };
     let dir = scratch("moe-fit");
-    for (prefill, k, workspace) in [
-        (2048, 16, top16),
-        (2048, 8, native),
-        (2048, 4, 2_278_258_432),
-        (4096, 16, 4_921_251_584),
-        (4096, 24, 4_921_218_816),
-    ] {
+    for (prefill, k) in [(2048, 16), (2048, 8), (2048, 4), (4096, 16), (4096, 24), (4096, 32)] {
+        let workspace = match (prefill, run.exact) {
+            (2048, false) => 3_184_981_760,
+            (2048, true) => 3_319_199_488,
+            (_, false) => 4_921_775_872,
+            (_, true) => 5_190_211_328,
+        };
         let argv = [
             "crucible-server",
             dir.to_str().unwrap(),
@@ -264,12 +263,8 @@ fn runtime_moe_fit_matches_the_device_chunk_cap() {
             &format!("--moe-top-k={k}"),
         ]
         .map(String::from);
-        // Cancel the K-independent allocations, including any separately budgeted head table.
-        let run = memory_fit::GlmRun { prefill, mtp: false, vision: false, ..Default::default() };
-        let base = memory_fit::glm5next_layout_fits_uma(u64::MAX, 0, 0, &cfg, 4, 262_144, 0, 0, 0, run).unwrap();
-        let native_pool = if prefill == 2048 { native } else { 4_920_989_440 };
         for excess in [0, 1] {
-            write_glm53_ckpt(&dir, (125 - 11) * GIB - base + native_pool - workspace + excess);
+            write_glm53_ckpt(&dir, (125 - 11) * GIB - fixed - workspace + excess);
             let result =
                 zero_config::prepare_serve_with(&argv, None, &host, &HfOptions::default(), &MtpFetchOptions::default());
             assert_eq!(result.is_ok(), excess == 0, "prefill={prefill}, k={k}, excess={excess}: {result:?}");
@@ -334,7 +329,8 @@ fn uma_fit_respects_the_available_budget_grid_and_mtp_mode() {
     let tighter = HostMemory { mem_available_kb: Some(122 * KIB_PER_GIB), ..host_128.clone() };
     assert_eq!(uma_fit::glm5next_budget_bytes(&tighter), Some(122 * GIB));
     let reduced = uma_fit::recommend_defaults(&tighter, &fp, false).unwrap();
-    assert_eq!((reduced.streams, reduced.ctx), (1, 524_288));
+    // With 32-route scratch the 122 GiB budget no longer fits a 524K slot plus vision.
+    assert_eq!((reduced.streams, reduced.ctx), (1, 262_144));
     assert_eq!(rec.conversation_cache_mib, 2048);
 
     // Explicit and inferred layouts must use the same grid and reserve.
@@ -363,7 +359,8 @@ fn uma_fit_respects_the_available_budget_grid_and_mtp_mode() {
     assert!(prepare(&["--streams", "2", "--ctx", "1_048_576"]).is_err());
     assert!(prepare(&["--streams=2", "--ctx=524288", "--vision"]).is_err());
     assert!(prepare(&["--streams=2", "--ctx=262144", "--vision"]).is_ok());
-    assert!(prepare(&["--streams=4", "--ctx=262144", "--prefill=2048"]).is_ok());
+    assert!(prepare(&["--streams=4", "--ctx=262144", "--prefill=2048"]).is_err());
+    assert!(prepare(&["--streams=4", "--ctx=262144", "--prefill=2048", "--host-reserve-mib=10240"]).is_ok());
     assert!(prepare(&["--streams=4", "--ctx=262144", "--prefill=2048", "--host-reserve-mib=11520"]).is_err());
     assert!(prepare(&["--streams=4", "--ctx=262144", "--prefill=2048", "--host-reserve-mib=11520", "--mtp-window=0"])
         .is_ok());

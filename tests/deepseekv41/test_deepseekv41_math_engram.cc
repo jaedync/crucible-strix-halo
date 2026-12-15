@@ -12,6 +12,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <new>
 #include <random>
 #include <string>
 #include <unistd.h>
@@ -130,18 +131,50 @@ static void CheckExl3WidthBitExact(int k, std::mt19937& rng) {
 // A pass can fail or end early. The next producer must never reuse storage
 // until all outstanding reads from that generation have finished.
 static void CheckPrefetch(const EngramSsdTable& table) {
+  constexpr int cols = 12, width = 32, fail_rows = 257;
   struct TestBuffer {
     bool pinned = false;
     std::vector<float> data;
     uint8_t* ptr = nullptr;
     void Resize(size_t bytes) {
+      if (bytes == fail_rows * cols * width * sizeof(float)) {
+        ptr = nullptr;  // The pinned buffer releases the previous allocation before it grows.
+        throw std::bad_alloc();
+      }
       data.resize(bytes / sizeof(float));
       ptr = reinterpret_cast<uint8_t*>(data.data());
     }
   };
   EngramPrefetchPool<TestBuffer> pool;
+  pool.Start(&table, 1, cols, width);
+  pool.EnqueuePass(std::vector<int64_t>(cols, 42), 1);
+  CHECK(pool.WaitSlot(0)[0] == 8.0f);
+  bool resize_failed = false, stale_slot_rejected = false;
+  try {
+    pool.EnqueuePass(std::vector<int64_t>(fail_rows * cols, 0), fail_rows);
+  } catch (const std::bad_alloc&) {
+    resize_failed = true;
+  }
+  CHECK(resize_failed);
+  try {
+    (void)pool.WaitSlot(0);
+  } catch (const std::out_of_range&) {
+    stale_slot_rejected = true;
+  }
+  CHECK(stale_slot_rejected);
+  // A new pass must succeed without a restart.
+  pool.EnqueuePass(std::vector<int64_t>(cols, 0), 1);
+  CHECK(pool.WaitSlot(0)[0] == 1.0f);
+
+  // Publish a short pass as workers return to the generation wait. A missed wake blocks the next drain.
+  for (int pass = 0; pass < 2048; ++pass) {
+    const int64_t id = (pass & 1) ? 42 : 0;
+    pool.EnqueuePass(std::vector<int64_t>(cols, id), 1);
+    pool.DrainAll();
+    CHECK(pool.WaitSlot(0)[0] == (id == 42 ? 8.0f : 1.0f));
+  }
+
   std::mt19937 rng(41787);
-  constexpr int cols = 12, width = 32;
   for (int pass = 0; pass < 256; ++pass) {
     if (pass % 31 == 0) pool.Start(&table, 1, cols, width);
     const int rows = (pass % 17 == 0) ? 256 : 1 + int(rng() % 6);

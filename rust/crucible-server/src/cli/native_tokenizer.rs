@@ -131,6 +131,7 @@ pub struct NativeTokenizer {
     deepseekv41: bool,
     stop_ids: Vec<i64>,
     think_end_id: Option<i64>,
+    tool_ids: [Option<i64>; 2],
     turn_start: &'static str,
     vision: VisionFamily,
     think_close: OnceLock<Result<Vec<i64>, String>>,
@@ -206,8 +207,10 @@ impl NativeTokenizer {
         if family == "qwen4" {
             let segment =
                 SegmentTokenizer::load(checkpoint, true).map_err(|e| Raised::native("ValueError", e.to_string()))?;
+            let tool_ids = ["<tool_call>", "</tool_call>"].map(|s| segment.control_id(s).map(i64::from));
             return Ok(NativeTokenizer {
                 kind: Kind::Qwen4 { segment: Box::new(segment), encoder: Qwen4ChatEncoder::default() },
+                tool_ids,
                 qwen4: true,
                 hy4: false,
                 glm5next: false,
@@ -233,8 +236,12 @@ impl NativeTokenizer {
                 }
             };
             let think_end_id = tokenizer.think_end_id().map(i64::from);
+            // The bare DSML token also occurs inside arguments and closing tags. It is not a delimiter.
+            use crucible_chat::deepseekv41::{CALLS_CLOSE, CALLS_OPEN};
+            let tool_ids = [CALLS_OPEN, CALLS_CLOSE].map(|s| tokenizer.control_id(s).map(i64::from));
             return Ok(NativeTokenizer {
                 kind: Kind::DeepseekV41 { tokenizer: Box::new(tokenizer) },
+                tool_ids,
                 qwen4: false,
                 hy4: false,
                 glm5next: false,
@@ -267,8 +274,18 @@ impl NativeTokenizer {
         } else {
             FLASH_STOP_IDS.to_vec()
         };
-        let think_end_tag = if hy4 { HY4_THINK_END_TAG } else { THINK_END_TAG };
+        let (think_end_tag, tool_tags) = if inkling {
+            (inkling2::END_MESSAGE, [inkling2::CONTENT_INVOKE_TOOL_JSON, inkling2::END_MESSAGE])
+        } else if hy4 {
+            (HY4_THINK_END_TAG, ["<tool_calls:opensource>", "</tool_calls:opensource>"])
+        } else {
+            (THINK_END_TAG, ["<tool_call>", "</tool_call>"])
+        };
         let think_end_id = tokenizer.token_to_id(think_end_tag).map(i64::from);
+        let tool_ids = tool_tags.map(|tag| {
+            let id = tokenizer.token_to_id(tag)?;
+            (tokenizer.encode(tag, false).ok()?.get_ids() == [id]).then_some(i64::from(id))
+        });
         let content = if content_special_tokens == "text" {
             let stop_u32: Vec<u32> = to_u32(&stop_ids);
             Some(Box::new(
@@ -318,6 +335,7 @@ impl NativeTokenizer {
             deepseekv41: false,
             stop_ids,
             think_end_id,
+            tool_ids,
             turn_start: if inkling {
                 inkling2::MESSAGE_USER
             } else if hy4 {
@@ -649,6 +667,8 @@ impl Tokenizer for NativeTokenizer {
                 | "cache_prefix_tokens"
                 | "shared_prefix_tokens"
                 | "think_end_id"
+                | "tool_start_id"
+                | "tool_end_id"
         )
     }
 
@@ -896,6 +916,14 @@ impl Tokenizer for NativeTokenizer {
 
     fn think_end_id(&self) -> Value {
         self.think_end_id.map(Value::Int).unwrap_or(Value::Null)
+    }
+
+    fn tool_start_id(&self) -> Value {
+        self.tool_ids[0].map(Value::Int).unwrap_or(Value::Null)
+    }
+
+    fn tool_end_id(&self) -> Value {
+        self.tool_ids[1].map(Value::Int).unwrap_or(Value::Null)
     }
 
     fn cache_prefix_tokens(&self, request: &Request, ids: &[i64]) -> Res<Value> {
@@ -1279,6 +1307,11 @@ mod tests {
         assert_eq!(tokenizer.turn_start, inkling2::MESSAGE_USER);
         assert_eq!(tokenizer.decode(&[200006]).unwrap(), "");
         assert!(!tokenizer.has("think_close_ids"));
+        assert_eq!(crate::sched::backend::family_markers(&dir), [200010, 200049, 200010]);
+        assert!(matches!(tokenizer.think_end_id(), Value::Int(200010)));
+        assert!(tokenizer.has("tool_start_id") && tokenizer.has("tool_end_id"));
+        assert!(matches!(tokenizer.tool_start_id(), Value::Int(200049)));
+        assert!(matches!(tokenizer.tool_end_id(), Value::Int(200010)));
         let wrong = synthetic_hf_tokenizer_json(&flash_added());
         std::fs::write(dir.join("tokenizer.json"), wrong).unwrap();
         assert!(NativeTokenizer::load(&dir, "text").is_err());
@@ -1330,6 +1363,26 @@ mod tests {
     }
 
     #[test]
+    fn glm5next_uses_only_single_token_delimiters_from_the_loaded_tokenizer() {
+        let mut added = GLM5NEXT_REQUIRED.to_vec();
+        added.extend([
+            ("<|image|>", 154_854),
+            ("</think>", 154_842),
+            ("<tool_call>", 154_843),
+            ("</tool_call>", 154_844),
+        ]);
+        let dir = make_temp_ckpt("glm-tools", r#"{"model_type":"glm5_next"}"#, &synthetic_hf_tokenizer_json(&added));
+        let tok = NativeTokenizer::load(&dir, "text").unwrap();
+        assert!(matches!(tok.tool_start_id(), Value::Int(154843)));
+        assert!(matches!(tok.tool_end_id(), Value::Int(154844)));
+        added.pop();
+        std::fs::write(dir.join("tokenizer.json"), synthetic_hf_tokenizer_json(&added)).unwrap();
+        let tok = NativeTokenizer::load(&dir, "text").unwrap();
+        assert!(tok.tool_end_id().is_null());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn glm5next_closes_in_one_token_even_for_a_short_budget() {
         let mut added = GLM5NEXT_REQUIRED.to_vec();
         added.extend([("<|image|>", 154_854), ("<think>", 154_841), ("</think>", 154_842)]);
@@ -1366,6 +1419,11 @@ mod tests {
             &synthetic_hf_tokenizer_json(&flash_added()),
         );
         let q4 = NativeTokenizer::load(&q4_dir, "text").unwrap();
+        for tok in [&q4, &flash] {
+            assert!(matches!(tok.think_end_id(), Value::Int(248069)));
+            assert!(matches!(tok.tool_start_id(), Value::Int(248058)));
+            assert!(matches!(tok.tool_end_id(), Value::Int(248059)));
+        }
         let q4_ids = q4.think_close_ids().unwrap();
         let q4_text = q4.decode(&q4_ids).unwrap();
         let _ = std::fs::remove_dir_all(&q4_dir);

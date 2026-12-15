@@ -99,10 +99,46 @@ void CheckMoe(const StageInputs& in, const MoePlan& m) {
   (void)in;
 }
 
+void CheckPhaseScratch() {
+  for (int k = 1; k <= 32; ++k) {
+    for (int rows = 1; rows <= kPackedRows; ++rows) {
+      const auto view = MoeJobWindowFor(rows, k, 32);
+      assert(view.count == MoeExpertJobs(rows, k));
+      assert(view.first + view.count == MoeExpertJobs(rows, 32));
+      for (int r = 0; r < rows; ++r)
+        assert(view.first + MoeSharedJob(rows, r, k) == MoeSharedJob(rows, r, 32));
+      assert(MoeGateUpHalves(rows, k) <= MoeDownXhOffset(32));
+      assert(MoeDownHalves(rows, k) <= MoeDownHalves(kPackedRows, 32));
+    }
+    for (const size_t room : {1, 128, 512, 4096, 16512, 19968}) {
+      StageInputs in{};
+      in.launch = room;
+      in.bulk = true;
+      in.moe_slots = k + 1;
+      in.phase_capacity = 32;
+      in.moe_all_tile = k == kTopK;
+      const auto m = PlanMoe(in);
+      CheckMoe(in, m);
+      assert(m.slots >= room * std::max(kSlots, k + 1));
+      assert(m.plain_slots >= std::min(room, size_t(512)) * 33);
+      if (k != kTopK) assert(m.plain_slots == m.slots);
+      if (room > 4096 && k == kTopK) assert(m.slots == room * kSlots);
+      // A smaller global k uses the plain kernels. Only the native route uses tiles.
+      in.moe_all_tile = true;
+      const auto tiled = PlanMoe(in);
+      const size_t native = std::min(room, kStagePlainRows) * kSlots;
+      const size_t stock = k == kTopK ? native : room * (k + 1);
+      assert(tiled.plain_slots == std::max({native, stock, std::min(room, size_t(512)) * 33}));
+      CheckMoe(in, tiled);
+    }
+  }
+}
+
 struct Pack { const char* name; std::vector<int> widths; };
 }  // namespace
 
 int main() {
+  CheckPhaseScratch();
   // The half path's decode copy: 80 MiB.
   assert(Wcopy() * 2 == (80u << 20));
   // The old plan reproduces the engine logs.

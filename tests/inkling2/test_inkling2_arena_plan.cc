@@ -188,6 +188,30 @@ static void TestRound1OverflowAndBoundsRegressions() {
   std::printf("PASS: TestRound1OverflowAndBoundsRegressions\n");
 }
 
+static void TestPhaseRouteCapacity() {
+  // The Rust fit uses the same pool sizes. Only the expert buffers grow with the routing limit.
+  assert(PlanInkling2WorkspaceBytes(kInkling2Mini, 2048, 17).pool_bytes == 1094159872);
+  assert(PlanInkling2WorkspaceBytes(kInkling2Mini, 256, 17).pool_bytes == 298910208);
+  for (const auto& g : {kInkling2Mini, kInkling2Tiny}) {
+    AssertThrows<std::invalid_argument>([&] { (void)g.WithRoute({g.MaxRouteK() + 1, true}); });
+    auto bad = g;
+    bad.native_top_k = g.n_experts + 1;
+    assert(!bad.IsValid());  // Eq. 4 cannot select more experts for the denominator than exist.
+    for (int rows : {17, 136, 256, 512, 513, 1023, 2048, 4096}) {
+      const auto plan = PlanInkling2WorkspaceBytes(g, rows, 17);
+      const auto kv = PlanInkling2StateBytes(g, 32);
+      for (int k = 1; k <= std::min(g.n_experts, 32); ++k) {
+        const auto routed = g.WithRoute({k, true});
+        assert(routed.NativeTopK() == g.top_k && routed.top_k == k && routed.moe_alpha_norm);
+        const int chunk = k == g.top_k ? rows : Inkling2MaxPrefillRowsForTopK(rows, k);
+        assert(size_t(chunk) * k <= plan.expert_slots);
+        assert(PlanInkling2WorkspaceBytes(routed, chunk, 17).pool_bytes <= plan.pool_bytes);
+        assert(PlanInkling2StateBytes(routed, 32).kv_pool_bytes == kv.kv_pool_bytes);
+      }
+    }
+  }
+}
+
 static void TestExl3ChunkRows() {
   assert(Exl3ChunkRows(2304, 8, 8) == 8);
   assert(Exl3ChunkRows(9216, 8, 8) == 2);
@@ -384,6 +408,7 @@ int main() {
   TestPrepStorage();
   TestVerifyPrefix();
   TestExl3ChunkRows();
+  TestPhaseRouteCapacity();
   TestMiniExl3Plan();
   TestTinyDensePlan();
   TestRepackExl3Tiles();

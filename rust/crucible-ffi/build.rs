@@ -35,6 +35,7 @@ fn main() {
     // The fake, Inkling 2, GLM-5.3-Flash, and DeepSeek-V4.1 host plugins include runtime/exl3/model headers.
     for dir in [
         "runtime",
+        "serve/phase_protocol.h",
         "layers",
         "exl3",
         "model/flashnext",

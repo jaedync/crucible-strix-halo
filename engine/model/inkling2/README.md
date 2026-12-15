@@ -37,10 +37,12 @@ The Mini EXL3 K6 head stores 201,088 rows. Only the first 200,058 rows represent
 The GPU builds one 2-bit table per session. It excludes padding before block selection.
 The table and workspace use 133,182,656 bytes.
 
-In numerics mode B, `HEAD_SCREEN=auto` or `1` enables screening for eligible single-stream decode and verification.
+Add the prefix `CRUCIBLE_` to the switch names below. See the [full names in the registry](../../switches.h#L54-L62).
+
+In numerics mode B, set `HEAD_SCREEN` to `auto` or `1` for eligible single-stream decode and verification.
 Greedy decoding selects 32 blocks of 128 tokens. Sampling selects 64 blocks at temperature 1, top-p 0.95, top-k 1 through 20 and min-p 0.
 The GPU computes the selected scores with the original K6 weights and the same accumulation order as the full head.
-Screening can omit a candidate. Use `HEAD_SCREEN=0` or `EXACT=1` for full projection.
+Screening can omit a candidate. For full projection, set `HEAD_SCREEN` to `0` or `EXACT` to `1`.
 
 The plugin uses full projection for penalties, other sampling settings, batched slots, prefill and dense heads.
 The draft path uses the original head. A logit copy computes the entire requested row from the saved input.

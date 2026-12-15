@@ -585,8 +585,9 @@ struct Glm5NextDeviceWorkspace {
   float* mlp_g = nullptr;             // [max_r, max_inter]
   float* mlp_u = nullptr;             // [max_r, max_inter]
   float* mlp_mid = nullptr;           // [max_r, max_inter]
-  // Grouped MoE prefill buffers (chunked to kGlm5NextMoeChunkTokens = 2048).
-  int moe_chunk_tokens = 1;
+  // Each launch uses one route. The shared weights and the slots retain the checkpoint geometry.
+  Glm5NextMoeRoute moe_route;
+  int moe_top_k_cap = 0;
   size_t moe_fp32_part_tk_cap = 0;
   __half* moe_xh_g = nullptr;         // [moe_chunk * top_k, H] direct-packed EXL3 gate input
   __half* moe_xh_u = nullptr;         // [moe_chunk * top_k, H] direct-packed EXL3 up input
@@ -619,6 +620,7 @@ struct Glm5NextDeviceWorkspace {
     int T = 0;
     bool last_row_only = false;
     hipGraphExec_t exec = nullptr;
+    Glm5NextMoeRoute route;  // Capture binds the router arguments and the launch dimensions.
   };
   static constexpr int kMaxDecodeGraphs = 16;
   DecodeGraphEntry decode_graphs[kMaxDecodeGraphs]{};
@@ -645,7 +647,7 @@ struct Glm5NextDeviceWorkspace {
     for (int i = 0; i < kMaxDecodeGraphs; ++i) {
       const auto& e = decode_graphs[i];
       if (e.exec && e.state_uid == uid && e.dw_ptr == dw_p && e.snap_ptr == snap_p && e.abl_ptr == abl_p &&
-          e.T == T && e.last_row_only == last_row_only) {
+          e.T == T && e.last_row_only == last_row_only && e.route == moe_route) {
         return e.exec;
       }
     }
@@ -657,7 +659,7 @@ struct Glm5NextDeviceWorkspace {
     const int idx = decode_graph_next;
     decode_graph_next = (decode_graph_next + 1) % kMaxDecodeGraphs;
     if (decode_graphs[idx].exec) (void)hipGraphExecDestroy(decode_graphs[idx].exec);
-    decode_graphs[idx] = DecodeGraphEntry{uid, dw_p, snap_p, abl_p, T, last_row_only, exec};
+    decode_graphs[idx] = DecodeGraphEntry{uid, dw_p, snap_p, abl_p, T, last_row_only, exec, moe_route};
   }
 
   Glm5NextDeviceWorkspace() = default;
@@ -668,7 +670,8 @@ struct Glm5NextDeviceWorkspace {
         max_logit_rows(max_logit_r > 0 ? std::min(std::max(1, max_rows), max_logit_r) : std::max(1, max_rows)) {
     const Glm5NextWorkspaceLayout layout(cfg, max_r, max_ctx, max_kda_rank, max_logit_rows, crucible::NumericsExact());
     total_bytes = layout.total_bytes;
-    moe_chunk_tokens = layout.moe_chunk_tokens;
+    moe_route = {cfg.geom.num_experts_per_tok, cfg.geom.moe_alpha_norm};
+    moe_top_k_cap = layout.moe_top_k_cap;
     mla_prefill_chunk = layout.mla_prefill_chunk;
     d_tokens_cap = layout.d_tokens_cap;
     d_argmax_prob_cap = layout.d_argmax_prob_cap;

@@ -110,6 +110,20 @@ static void WriteTinyGlm5NextConfig(const fs::path& dir) {
   })";
 }
 
+static void CheckPhaseParser() {
+  using namespace crucible::ffi::glm5next;
+  std::vector<Glm5NextImageInput> images;
+  const auto r = ParseGlm5NextServeRequest(
+      R"({"ids":[1],"tool_sampling":{"top_k":5},"output_sampling":{"top_p":0.6},)"
+      R"("temperature":0.8,"tool_start_id":6,"tool_end_id":7,"think_end_id":5,"in_thinking":1,)"
+      R"("think_moe_top_k":8,"think_moe_alpha_norm":1,"seed":44})", 64, images);
+  const auto& phases = r.phases;
+  CHECK(phases.think_moe_top_k == 8 && phases.think_moe_alpha_norm && phases.in_thinking);
+  CHECK(phases.output_sampling && phases.output_sampling->top_p == .6 && phases.output_sampling->top_k == 0);
+  CHECK(phases.tool_sampling && phases.tool_sampling->top_k == 5 && phases.tool_sampling->top_p == .6 &&
+        phases.tool_sampling->temperature == .8 && phases.tool_sampling->seed == 44);
+}
+
 // The C ABI supplies an empty vector. The serve path can also supply fixed capacities.
 static void CheckSlotContexts(const std::string& checkpoint) {
   using namespace crucible::ffi;
@@ -185,6 +199,7 @@ int main(int argc, char** argv) {
   WriteTinyGlm5NextConfig(tiny_dir);
   const std::string tiny_s = tiny_dir.string();
   CheckSlotContexts(tiny_s);
+  CheckPhaseParser();
   {
     crucible_load_cfg_t cfg{};
     cfg.struct_size = sizeof(cfg);
@@ -263,6 +278,9 @@ int main(int argc, char** argv) {
       CHECK(lines[0].find("\"model\":{\"arch\":\"glm5_next\"") != std::string::npos);
       CHECK(lines[0].find("\"slot_contexts\":[64,64]") != std::string::npos);
       CHECK(lines[0].find("\"ping\":true") != std::string::npos);
+      CHECK(lines[0].find(R"("output_sampling":1)") != std::string::npos);
+      CHECK(lines[0].find(R"("tool_sampling":1)") != std::string::npos);
+      CHECK(lines[0].find(R"("think_moe_top_k_max":8,)") != std::string::npos);
     }
 
     const std::string ping = R"({"op":"ping"})";
@@ -275,6 +293,35 @@ int main(int argc, char** argv) {
       CHECK(lines.size() == 4 && lines[2].find("\"event\":\"error\"") != std::string::npos);
       lines.resize(2);
     }
+    const std::string start = R"({"op":"open","request_id":2,"request":{"ids":[3],"in_thinking":1,"think_end_id":5,)";
+    for (const std::string field : {R"("think_moe_top_k":0)", R"("think_moe_top_k":9)", R"("think_moe_top_k":33)",
+                                    R"("output_sampling":{"temperature":-1})", R"("tool_sampling":{"top_k":5})",
+                                    R"("tool_sampling":{"top_p":2},"tool_start_id":6,"tool_end_id":7)",
+                                    R"("tool_sampling":{"top_p":1},"tool_start_id":6,"tool_end_id":64)"}) {
+      const auto invalid = start + field + "}}";
+      CHECK(p.serve_command(srv, invalid.data(), invalid.size()) == CRUCIBLE_OK);
+      CHECK(lines.size() == 4 && lines[2].find(R"("recoverable":true)") != std::string::npos);
+      lines.resize(2);
+    }
+    const std::string continuation = R"({"op":"open","request_id":3,"request":{"ids":[3,5],)"
+                                     R"("tool_sampling":{"top_k":3},"tool_start_id":6,"tool_end_id":7,)"
+                                     R"("in_tool_call":1,"think_end_id":5,"think_moe_top_k":4,"think_moe_end":)";
+    for (int end : {3, 1}) {
+      const auto cmd = continuation + std::to_string(end) + "}}";
+      CHECK(p.serve_command(srv, cmd.data(), cmd.size()) == CRUCIBLE_OK);
+      CHECK(lines.size() == 4 && lines[2].find(end == 3 ? R"("recoverable":true)" : R"("event":"opened")") !=
+                                     std::string::npos);
+      lines.resize(2);
+    }
+    const std::string close_continuation = R"({"op":"close","request_id":3})";
+    CHECK(p.serve_command(srv, close_continuation.data(), close_continuation.size()) == CRUCIBLE_OK);
+    lines.resize(2);
+    const auto phased = start + R"("tool_sampling":{"top_k":5},"output_sampling":{"top_p":0.6},)"
+                                R"("temperature":0.8,"tool_start_id":6,"tool_end_id":7,"spec":3,)"
+                                R"("think_moe_top_k":8,"think_moe_alpha_norm":1}})";
+    CHECK(p.serve_command(srv, phased.data(), phased.size()) == CRUCIBLE_OK);
+    CHECK(lines.size() == 4 && lines[2].find(R"("event":"opened")") != std::string::npos);
+    lines.resize(2);
     const std::string open_ok =
         R"({"op":"open","request_id":1,"request":{"ids":[1,2,3],"max_tokens":4,"spec":3,"lookup":7,"lookup_min":8}})";
     CHECK(p.serve_command(srv, open_ok.data(), open_ok.size()) == CRUCIBLE_OK);

@@ -308,7 +308,7 @@ REAL_LIBDIR = os.environ.get("CRUCIBLE_TEST_LIBDIR")
 @unittest.skipUnless(REAL_ENGINE and REAL_ROCM and Path(REAL_ENGINE).is_file() and READELF,
                      "set CRUCIBLE_TEST_ENGINE and CRUCIBLE_TEST_ROCM (and CRUCIBLE_TEST_LIBDIR) to check a real engine build")
 class RealEngineTest(Fixture):
-    """The soname check on a real engine build: fmt 12 must be in the list, so install.sh checks it on the target."""
+    """Distinguish the bundled SDK dependencies from the host libraries of a system ROCm build."""
 
     def test_real_engine_lists_the_libraries_that_are_not_rocm(self):
         args = ["needs", "--binary", REAL_ENGINE, "--rocm-path", REAL_ROCM, "--json"]
@@ -320,8 +320,16 @@ class RealEngineTest(Fixture):
             return
         self.assertEqual(r.returncode, 0, r.stderr)
         data = json.loads(r.stdout)
-        self.assertIn("libfmt.so.12", data["rocm_external"])  # ROCm of the build host needs it; install.sh does not require it
-        self.assertIn("libnuma.so.1", data["rocm_external"])
+        # The ROCm 10.2 wheel uses namespaced libraries instead of the host's fmt and NUMA packages.
+        if (Path(REAL_ROCM) / "lib/rocm_sysdeps/lib/librocm_sysdeps_numa.so.1").is_file():
+            pin = json.loads((ROOT / "tools/crucible_cli/runtime-pin.json").read_text())
+            bundled = {Path(m["to"]).name for m in pin["members"] if m["to"].startswith("lib/rocm_sysdeps/lib/")}
+            self.assertIn("librocm_sysdeps_numa.so.1", bundled)
+            self.assertEqual({name for name in data["rocm"] if name.startswith("librocm_sysdeps_")}, bundled)
+            self.assertEqual(data["rocm_external"], [])
+        else:
+            self.assertIn("libfmt.so.12", data["rocm_external"])
+            self.assertIn("libnuma.so.1", data["rocm_external"])
         self.assertNotIn("libfmt.so.12", data["external"])
         for rocm_lib in ("libamdhip64.so.7", "libhsa-runtime64.so.1"):
             self.assertIn(rocm_lib, data["rocm"])

@@ -473,6 +473,7 @@ impl Service {
                     }
                 }
             }
+            off.rebase_phase_sampling();
             let (off_ids, off_offsets) = self.prompt_ids(&off)?;
             let off_fitted = self.fit(&off, off_ids.len() as i64)?;
             if self.fits(&off_ids, &off_fitted) {
@@ -522,6 +523,21 @@ impl Service {
             self.opt.thinking_answer_room,
             self.opt.min_thinking_tokens,
         )
+    }
+
+    /// Use the same phase markers on initial submissions, continuations and tool-tail extensions.
+    pub(crate) fn phase_options(&self, request: &Request, options: &mut Dict) {
+        if request.phased() && self.tokenizer.has("think_end_id") {
+            options.insert("think_end_id".into(), self.tokenizer.think_end_id());
+        }
+        if request.tool_sampling.is_some() {
+            if self.tokenizer.has("tool_start_id") {
+                options.insert("tool_start_id".into(), self.tokenizer.tool_start_id());
+            }
+            if self.tokenizer.has("tool_end_id") {
+                options.insert("tool_end_id".into(), self.tokenizer.tool_end_id());
+            }
+        }
     }
 
     /// Service.think_cap: where the server closes the think block, or None.

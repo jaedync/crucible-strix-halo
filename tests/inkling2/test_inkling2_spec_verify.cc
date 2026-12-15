@@ -1,6 +1,7 @@
 // Host C++20 ASan+UBSan property & differential tests for Inkling 2 Mini DSpark MTP speculative decode,
 // exact keyed-match verify (VerifyDraftRows), exact SWA KV + 48x4 short-conv state rollback (Inkling2RollbackLog),
 // and 100% bit-exact token + state equivalence between spec=0 and spec=1..8 for greedy and seeded sampled generation.
+#include "../../engine/ffi/inkling2_backend.h"
 #include "../../engine/model/inkling2/cpu_forward.h"
 #include "../../engine/model/inkling2/geometry.h"
 #include "../../engine/model/inkling2/mtp_cpu_forward.h"
@@ -15,6 +16,7 @@
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <random>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -607,7 +609,223 @@ static void TestJournalCannotRewindAnotherSequence() {
   }
 }
 
+static void TestRoutedContinuation() {
+  using namespace crucible::ffi::inkling2;
+  constexpr int vocab = kInkling2Tiny.unpadded_vocab;
+  auto continuation = [](int boundary) {
+    return ParseInkling2ServeRequest(
+        R"({"ids":[3,7,6,4,5],"max_tokens":5,"spec":3,"stop_ids":[],"penalty_prompt":1,"seed":19,)"
+        R"("think_end_id":6,"tool_start_id":5,"tool_end_id":6,"in_tool_call":1,)"
+        R"("tool_sampling":{"temperature":1,"presence_penalty":1.75},)"
+        R"("think_moe_top_k":4,"think_moe_alpha_norm":1,"think_moe_end":)" + std::to_string(boundary) + "}",
+        vocab);
+  };
+  CHECK_THROWS(continuation(6));
+  const auto req = continuation(2);
+  CHECK(req.tenant != crucible::kLocalTenant && req.tenant != continuation(5).tenant);
+  const auto w = BuildTinyTargetWeights();
+  const auto mtp = BuildTinyMtpWeights(4);
+  auto routed = w;
+  routed.geom.native_top_k = w.geom.top_k;
+  routed.geom.top_k = 4;
+  routed.geom.moe_alpha_norm = true;
+  for (int split : {0, 2, 5}) {
+    auto r = continuation(split);
+    Inkling2State oracle(routed.geom, 32);
+    auto expected = ForwardTokens(routed, {r.ids.begin(), r.ids.begin() + split}, &oracle);
+    oracle.geom = w.geom;
+    if (split < int(r.ids.size())) expected = ForwardTokens(w, {r.ids.begin() + split, r.ids.end()}, &oracle);
+    expected.erase(expected.begin(), expected.end() - vocab);
+    crucible::sampling::Options tool;
+    tool.seed = 19;
+    tool.temperature = 1;
+    tool.presence_penalty = 1.75;
+    const crucible::sampling::PenaltyHistory pen(r.ids, 1, vocab);
+    const int token = DrawToken(expected.data(), vocab, tool, pen, r.ids.size());
+    std::vector<float> logits;
+    Inkling2HostSession session(w, 1, 32, &logits, &mtp);
+    session.Open(1, r);
+    CHECK(session.Prefill(1, {}, 0, {}).front().token == token);
+    CHECK(logits == expected);
+    session.Step({1});
+    CHECK(logits == ForwardTokens(w, {token}, &oracle));
+  }
+}
+
+static void TestRoutedMtpBoundary() {
+  using namespace crucible::ffi::inkling2;
+  const auto w = BuildTinyTargetWeights();
+  const auto mtp = BuildTinyMtpWeights(4);
+  auto routed = w;
+  routed.geom.native_top_k = w.geom.top_k;
+  routed.geom.top_k = 4;
+  routed.geom.moe_alpha_norm = true;
+  Inkling2State oracle(routed.geom, 32);
+  const std::vector<int> prompt{3, 5, 7};
+  const int vocab = w.geom.unpadded_vocab;
+  const auto prefill = ForwardTokens(routed, prompt, &oracle);
+  const int first = ArgMaxLogits(prefill.data() + prefill.size() - vocab, vocab);
+  const auto thinking = ForwardTokens(routed, {first}, &oracle);
+  auto penalized = thinking;
+  penalized[first] -= 2;
+  const int end = ArgMaxLogits(penalized.data(), vocab);
+  CHECK(first != end);
+  oracle.geom = w.geom;
+  const auto output = ForwardTokens(w, {end}, &oracle);
+  for (int max_tokens : {3, 8}) {
+    std::vector<float> logits;
+    Inkling2HostSession session(w, 1, 32, &logits, &mtp);
+    auto req = ParseInkling2ServeRequest(
+        R"({"ids":[3,5,7],"spec":3,"stop_ids":[],"in_thinking":1,"presence_penalty":2,)"
+        R"("think_moe_top_k":4,"think_moe_alpha_norm":1,"think_end_id":)" + std::to_string(end) + "}", vocab);
+    req.max_tokens = max_tokens;
+    session.Open(1, req);
+    CHECK(session.Prefill(1, {}, 0, {}).front().token == first);
+    const auto step = session.VerifyStep({1});
+    CHECK(step.size() == 1 && step.front().token == end && logits == thinking);
+    auto tail = session.VerifyStep({1});
+    if (max_tokens == 3) CHECK(logits == output);
+    for (int i = 3; i < max_tokens && tail.back().kind != CRUCIBLE_EVENT_DONE; ++i) tail = session.VerifyStep({1});
+    // A three-token run has no room to speculate after the switch. Longer runs must resume MTP.
+    CHECK(tail.back().kind == CRUCIBLE_EVENT_DONE && tail.back().has_draft == (max_tokens > 3));
+  }
+}
+
+static void TestMiniPrefillGrid() {
+  using namespace crucible::ffi::inkling2;
+  // Exercise the GPU chunk scheduler without allocating the Mini KV rings.
+  struct Slot {
+    Inkling2Geometry geom;
+    Inkling2Route route;
+    Slot(const Inkling2Geometry& g, int) : geom(g) {}
+  };
+  auto req = ParseInkling2ServeRequest(
+      R"({"ids":[3],"think_end_id":6,"think_moe_top_k":32,"think_moe_alpha_norm":true})",
+      kInkling2Mini.unpadded_vocab);
+  req.ids.resize(3000, 3);
+  req.phases.think_moe_end = 1025;
+  for (int k : {8, 32}) {
+    req.phases.think_moe_top_k = k;
+    Inkling2Request<Slot> r(1, 1, req, kInkling2Mini, 4096);
+    std::vector<int> chunks;
+    r.PrefillChunks(2048, [&](const auto& ids, int offset, bool last) {
+      CHECK(r.state.route.top_k == (offset < 1025 ? k : 8));
+      CHECK(ids.size() * r.state.route.top_k <= kMaxGroupedSlots);
+      CHECK(last == (offset + ids.size() == req.ids.size()));
+      chunks.push_back(int(ids.size()));
+    });
+    CHECK(chunks == (k == 8 ? std::vector<int>{2048, 952} : std::vector<int>{512, 512, 1, 1975}));
+    CHECK(r.state.route.top_k == 8 && !r.state.route.alpha_norm);
+  }
+}
+
+static void TestPhaseRequestPolicy() {
+  using namespace crucible::ffi::inkling2;
+  using Mode = ForwardLogitsMode;
+  const auto req = ParseInkling2ServeRequest(
+      R"({"ids":[3],"in_thinking":1,"think_end_id":6,"tool_start_id":5,"tool_end_id":6,"seed":19,)"
+      R"("think_moe_top_k":4,"think_moe_alpha_norm":1,"output_sampling":{"temperature":1,"top_p":0.95,"top_k":20},)"
+      R"("tool_sampling":{"temperature":0.6}})", kInkling2Tiny.unpadded_vocab);
+  auto global = kInkling2Tiny;
+  global.native_top_k = global.top_k;
+  global.top_k = 1;
+  global.moe_alpha_norm = true;
+  Inkling2HostRequest r(1, 1, req, global, 16, nullptr);
+  CHECK(r.MaySwitchRoute() && r.state.route.top_k == 4 && r.state.route.alpha_norm);
+  CHECK(r.HeadMode(4, true) == Mode::kAllRows);
+  const std::vector<int> drafts{5, 6, 5, 6, 5, 6};
+  uint64_t seeds[7], positions[7];
+  float temps[7];
+  CHECK(r.FillVerifyParams(drafts, 7, seeds, positions, temps));
+  CHECK(std::equal(temps, temps + 7, std::vector<float>{0, 0, 1, 0.6f, 1, 0.6f, 1}.begin()));
+  for (int i = 0; i < 7; ++i) CHECK(seeds[i] == 19 && positions[i] == uint64_t(i + 1));
+  CHECK(r.MaySwitchRoute());  // Predictions alone cannot commit a transition.
+  r.Commit(6);
+  CHECK(!r.MaySwitchRoute() && r.state.route.top_k == 2 && !r.state.route.alpha_norm);
+  auto native = req;
+  native.phases.think_moe_top_k = 2;
+  native.phases.tool_sampling->temperature = 0;
+  Inkling2HostRequest other(2, 2, native, kInkling2Tiny, 16, nullptr);
+  CHECK(!other.MaySwitchRoute());
+  Inkling2HostRequest stock(3, 3, {}, kInkling2Tiny, 16, nullptr);
+  CHECK(other.state.route == stock.state.route);  // A native k must share the stock batch and graph.
+  CHECK(other.HeadMode(4, true) == Mode::kScreenSampled);
+  CHECK(other.HeadMode(4, false) == Mode::kAllRows);
+  other.Commit(6);
+  other.Commit(5);
+  CHECK(other.HeadMode(4, true) == Mode::kScreenSampled);  // The span can return to Output.
+}
+
+// A speculative window that starts in penalized reasoning must use the same
+// temperature precision as a serial draw after the close marker.
+static void TestStablePhaseSampler() {
+  using namespace crucible::ffi::inkling2;
+  constexpr int vocab = kInkling2Tiny.unpadded_vocab;
+  const auto req = ParseInkling2ServeRequest(
+      R"({"ids":[3],"in_thinking":1,"think_end_id":6,"seed":2,"presence_penalty":1,)"
+      R"("output_sampling":{"temperature":0.7,"presence_penalty":0}})", vocab);
+  Inkling2HostRequest r(1, 1, req, kInkling2Tiny, 16, nullptr);
+  const auto unpenalized = [](const auto& opt) { return !opt.Penalized(); };
+  CHECK(!r.AllSamplers(unpenalized));
+  r.Commit(7);
+  r.Commit(6);
+  CHECK(!r.AllSamplers(unpenalized));
+  std::vector<float> row(vocab, -30.f);
+  row[0] = 0;
+  row[1] = -0.356715351343155f;
+  CHECK(r.DrawRows()(0, row.data(), vocab) == 1);
+  auto rounded = r.Active();
+  rounded.temperature = float(rounded.temperature);
+  CHECK(SampleInkling2Token(row.data(), vocab, rounded, r.penalties, 3) == 0);
+}
+
+static void TestPhasedVerification() {
+  using namespace crucible::ffi::inkling2;
+  constexpr int vocab = kInkling2Tiny.unpadded_vocab;
+  // As on Mini, the thinking and tool phases share an end marker. Ignore the first tool marker.
+  const auto req = ParseInkling2ServeRequest(
+      R"({"ids":[3],"in_thinking":1,"think_end_id":6,"tool_start_id":5,"tool_end_id":6,)"
+      R"("output_sampling":{"presence_penalty":-1},"tool_sampling":{"presence_penalty":0,"frequency_penalty":1}})",
+      vocab);
+  const std::vector<int> expected{5, 6, 5, 6, 5, 6, 7};
+  std::vector<float> logits(expected.size() * vocab, -10.0f);
+  for (size_t i = 0; i < expected.size(); ++i) {
+    float* row = logits.data() + i * vocab;
+    row[expected[i]] = 0;
+    // Only output rewards the repeated 5. Only tool prefers the less frequent 6 to 5.
+    if (i == 2 || i == 4) row[9] = 0.5f;
+    if (i == 3 || i == 5) row[5] = 0.5f;
+  }
+  std::mt19937 rng(123);
+  for (int trial = 0; trial < 128; ++trial) {
+    Inkling2HostRequest r(1, 1, req, kInkling2Tiny, 16, nullptr);
+    size_t offset = 0;
+    while (offset < expected.size()) {
+      std::vector<int> drafts(expected.begin() + offset, expected.end() - 1);
+      const size_t matches = trial == 0 ? drafts.size() : rng() % (drafts.size() + 1);
+      if (matches < drafts.size()) drafts[matches] = 9;
+      const int prior_count = r.penalties.Count(5);
+      const auto prior_phase = r.phase;
+      const auto result = VerifyDraftRows(
+          drafts, logits.data() + offset * vocab, vocab, int(expected.size() - offset), r.DrawRows(),
+          [&](int t) { r.penalties.Add(t); }, [&](int t) { r.penalties.Remove(t); }, [](int) { return false; });
+      CHECK(r.phase == prior_phase && r.penalties.Count(5) == prior_count);
+      CHECK(result.accepted_drafts == int(matches));
+      CHECK(std::equal(result.verified_tokens.begin(), result.verified_tokens.end(), expected.begin() + offset));
+      for (int token : result.verified_tokens) r.Commit(token);
+      offset += result.verified_tokens.size();
+    }
+    CHECK(r.penalties.Count(5) == 3 && r.penalties.Count(6) == 3);
+  }
+}
+
 int main() {
+  TestMiniPrefillGrid();
+  TestRoutedContinuation();
+  TestRoutedMtpBoundary();
+  TestPhaseRequestPolicy();
+  TestStablePhaseSampler();
+  TestPhasedVerification();
   TestJournalCannotRewindAnotherSequence();
   TestGreedyBitExactEquivalence();
   TestSampledBitExactEquivalencePropertySweep();

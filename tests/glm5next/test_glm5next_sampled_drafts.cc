@@ -386,7 +386,228 @@ static void ScreenPolicy() {
   }
 }
 
+static sampling::Phases Phases(unsigned seed) {
+  sampling::Phases phases;
+  phases.in_thinking = true;
+  phases.think_end_id = 3;
+  phases.tool_start_id = 1;
+  phases.tool_end_id = 2;
+  phases.output_sampling = sampling::Options{.temperature = 1, .top_k = 2, .top_p = .95, .seed = seed};
+  phases.tool_sampling = sampling::Options{.temperature = .6, .top_k = 3, .top_p = .9, .seed = seed};
+  return phases;
+}
+
+static void PhasePolicies() {
+  using enum sampling::Phase;
+  using enum crucible::HeadScreenHint;
+  auto phases = Phases(7);
+  auto g = crucible::glm5next::kGlm5NextFlash;
+  const auto plan = [](const glm::SamplingState& sampler) {
+    glm::TargetPlan result;
+    result.Include(sampler);
+    return result;
+  };
+  for (int k = 0; k <= 32; ++k) for (bool alpha : {false, true}) {
+    phases.think_moe_top_k = k;
+    phases.think_moe_alpha_norm = k && alpha;
+    glm::SamplingState sampler({}, phases);
+    auto route = sampler.Route(g);
+    assert(route.moe.top_k == (k ? k : 8));
+    assert(route.moe.alpha_norm == (k && k != 8 && alpha));
+    assert(route.single_step == (k && k != 8));
+    assert(plan(sampler).hint == kTopK && plan(sampler).max_top_k == 3 && plan(sampler).can_compact);
+    sampler.Record(1);  // A tool marker in thinking is text.
+    assert(sampler.phase == Thinking && sampler.Route(g) == route);
+    sampler.Record(3);
+    for (int call = 0; call < 2; ++call) {
+      assert(sampler.phase == Output && sampler.Active().top_k == 2);
+      assert(sampler.Route(g).moe.top_k == 8 && !sampler.Route(g).moe.alpha_norm && !sampler.Route(g).single_step);
+      sampler.Record(1);
+      assert(sampler.phase == ToolCall && sampler.Active().top_k == 3 && sampler.Route(g).moe.top_k == 8);
+      sampler.Record(2);
+    }
+    assert(sampler.phase == Output);
+  }
+  g.native_num_experts_per_tok = 8;
+  g.num_experts_per_tok = 16;
+  g.moe_alpha_norm = true;
+  const glm::SamplingState stock({}, {});
+  assert(stock.Route(g).moe.top_k == 16 && stock.Route(g).moe.alpha_norm && !stock.Route(g).single_step);
+  assert(plan(stock).all_greedy && plan(stock).hint == kGreedy);
+  phases.tool_sampling->presence_penalty = .5;
+  glm::SamplingState sampler({}, phases);
+  assert(plan(sampler).hint == kExact && !plan(sampler).can_compact);
+  sampler.Record(3);
+  assert(sampler.Route(g).moe.top_k == 8 && !sampler.Route(g).moe.alpha_norm);
+  // Once thinking ends, its unrestricted distribution no longer prevents a compact verify pass.
+  glm::SamplingState exact({.temperature = 1}, Phases(14));
+  assert(plan(exact).hint == kExact);
+  exact.Record(3);
+  assert(plan(exact).hint == kTopK && plan(exact).can_compact);
+}
+
+static void MixedRoutes() {
+  const auto& g = crucible::glm5next::kGlm5NextFlash;
+  const std::vector<uint64_t> ids{6, 1, 3, 5, 2, 4};
+  const auto route = [&](uint64_t id) {
+    auto phases = Phases(unsigned(id));
+    phases.think_moe_top_k = id == 6 ? 8 : 12;
+    phases.think_moe_alpha_norm = id % 2;
+    glm::SamplingState state({}, phases);
+    if (id == 5) state.Record(3);  // Already back at native k.
+    return state.Route(g);
+  };
+  for (bool single : {false, true}) {
+    std::vector<std::vector<uint64_t>> launches;
+    std::vector<uint64_t> rows(ids.size());
+    auto events = glm::SplitSteps(ids, single, route, [&](const auto& group, auto index) {
+      launches.push_back(group);
+      crucible::ffi::Events result;
+      for (auto id : group) {
+        assert(route(id) == route(group.front()));
+        rows.at(index(id)) = id;
+        for (int token : {3, 1}) {
+          auto& event = result.emplace_back();
+          event.request_id = id;
+          event.token = token;
+        }
+      }
+      return result;
+    });
+    if (single) assert(launches.size() == ids.size());
+    else assert((launches == std::vector<std::vector<uint64_t>>{{6, 5}, {1, 3}, {2, 4}}));
+    assert(rows == ids && events.size() == 2 * ids.size());
+    for (size_t i = 0; i < ids.size(); ++i) {
+      assert(events[2 * i].request_id == ids[i] && events[2 * i].token == 3);
+      assert(events[2 * i + 1].request_id == ids[i] && events[2 * i + 1].token == 1);
+    }
+  }
+}
+
+static void ContinuationRoutes() {
+  const auto& g = crucible::glm5next::kGlm5NextFlash;
+  auto phases = Phases(11);
+  phases.in_thinking = false;
+  phases.in_tool_call = true;
+  phases.think_moe_alpha_norm = true;
+  constexpr size_t length = 37;
+  for (int end = 0; end <= int(length); ++end) for (int k : {1, 8, 13, 32}) {
+    phases.think_moe_top_k = k;
+    phases.think_moe_end = end;
+    glm::SamplingState sampler({}, phases);
+    assert(sampler.phase == sampling::Phase::ToolCall && sampler.Active().top_k == 3);
+    for (size_t chunk : {1, 8, 16, 64}) {
+      for (size_t off = 0; off < length;) {
+        const auto pass = sampler.Prefill(g, off, length, chunk);
+        assert(pass.rows > 0 && pass.rows <= chunk && off + pass.rows <= length);
+        for (size_t row = off; row < off + pass.rows; ++row) {
+          assert(pass.moe.top_k == (row < size_t(end) ? k : 8));
+          assert(pass.moe.alpha_norm == (row < size_t(end) && k != 8));
+        }
+        off += pass.rows;
+        assert(off == length || off % chunk == 0 || (k != 8 && off == size_t(end)));
+      }
+    }
+    assert(sampler.Route(g).moe.top_k == 8 && !sampler.Route(g).single_step);
+    sampler.Record(2);
+    assert(sampler.phase == sampling::Phase::Output);
+  }
+}
+
+static void ProvisionalPhases() {
+  auto phases = Phases(15);
+  phases.tool_sampling->temperature = 0;
+  glm::SamplingState target({}, phases);
+  sampling::PenaltyHistory history({}, 0, 4);
+  glm::DraftFeedback feedback;
+  {
+    glm::DraftSampler draft(target, history, position, feedback);
+    assert(draft.Enabled());
+    int j = 0;
+    for (int token : {1, 3, 1, 2, 1, 2, 0}) {
+      assert(draft.NeedsLogits(j, .4f) == (j == 2 || j == 4 || j == 6));
+      assert(draft.Select(j++, token, {}) == token);
+    }
+    assert(history.Count(1) == 3);
+  }
+  for (int t = 0; t < 4; ++t) assert(history.Count(t) == 0);
+  assert(target.phase == sampling::Phase::Thinking);
+
+  // Proposals in the last sampled chain must not affect pruning after a switch to greedy output.
+  phases.output_sampling->temperature = 0;
+  glm::SamplingState greedy({.temperature = 1}, phases);
+  greedy.Record(3);
+  feedback.keyed_argmax.fill(1);
+  glm::DraftSampler disabled(greedy, history, position, feedback);
+  assert(!disabled.Enabled());
+  for (auto key : feedback.keyed_argmax) assert(key == -1);
+}
+
+// Compare the packed target row selector with an independent serial state machine. Make the
+// rejected suffix contain different phase markers. Neither the phase nor the counts may leak.
+static void PhaseSerialParity() {
+  using enum sampling::Phase;
+  constexpr size_t offset = 2, depth = 7, trials = 4096;
+  std::minstd_rand rng(483);
+  const Tokens prompt{1, 0, 0};
+  unsigned repeated_calls = 0, rejected = 0;
+  for (unsigned seed = 0; seed < trials; ++seed) {
+    auto phases = Phases(seed);
+    const sampling::Options base{.seed = seed};
+    if (seed % 2) phases.tool_sampling->frequency_penalty = .65;
+    glm::SamplingState target(base, phases);
+    glm::TargetPlan plan;
+    plan.Include(target);
+    assert(!plan.all_greedy && plan.can_compact == !(seed % 2));
+    const bool compact = plan.can_compact && seed % 7;  // Include a failed shortlist readback.
+    auto history = sampling::RequestPenalties(prompt, base, phases, 4);
+    auto reference = history;
+    std::vector<float> logits(compact ? 0 : offset * 4);
+    Tokens greedy(plan.can_compact ? offset : 0), serial;
+    sampling::CandidateRows candidates(compact ? offset : 0);
+    std::vector<sampling::Phase> expected_phase;
+    auto phase = Thinking;
+    unsigned starts = 0;
+    for (size_t j = 0; j <= depth; ++j) {
+      Row row = Scores(int(rng() % 4), int(j));
+      if (seed % 5 == 0) row[std::array{1, 3, 1, 2, 1, 2, 0, 1}[j]] = 50;
+      const auto& active = phase == Thinking ? base : phase == Output ? *phases.output_sampling : *phases.tool_sampling;
+      const int token = sampling::Draw(row, active, reference, position + j);
+      serial.push_back(token);
+      if (reference.Active()) reference.Add(token);
+      if (phase == Thinking && token == 3) phase = Output;
+      else if (phase == Output && token == 1) { phase = ToolCall; ++starts; }
+      else if (phase == ToolCall && token == 2) phase = Output;
+      expected_phase.push_back(phase);
+      if (plan.can_compact) greedy.push_back(int(std::max_element(row.begin(), row.end()) - row.begin()));
+      if (compact) candidates.push_back(sampling::TopCandidates(row, {}, plan.max_top_k));
+      else logits.insert(logits.end(), row.begin(), row.end());
+    }
+    const size_t accept = seed % 5 == 0 ? depth : rng() % (depth + 1);
+    Tokens drafts(serial.begin(), serial.begin() + depth);
+    for (size_t j = accept; j < depth; ++j) drafts[j] = (serial[j] + 1) % 4;
+    const glm::TargetRows rows{offset, 4, greedy, logits, candidates};
+    const auto got = rows.Verify(drafts, 16, history, target, position, [](int) { return false; });
+    assert(size_t(got.accepted) == accept && !got.done && !got.stopped);
+    assert(got.emitted == Tokens(serial.begin(), serial.begin() + accept + 1));
+    assert(target.phase == Thinking);
+    for (int token : got.emitted) target.Record(token);
+    assert(target.phase == expected_phase[accept]);
+    if (history.Active()) for (int t = 0; t < 4; ++t)
+      assert(history.Count(t) == std::count(got.emitted.begin(), got.emitted.end(), t));
+    repeated_calls += starts >= 2 && accept == depth;
+    rejected += accept != depth;
+  }
+  assert(repeated_calls && rejected);
+  std::printf("phased trials=%zu repeated_calls=%u rejects=%u mismatches=0\n", trials, repeated_calls, rejected);
+}
+
 int main() {
+  PhasePolicies();
+  MixedRoutes();
+  ContinuationRoutes();
+  ProvisionalPhases();
+  PhaseSerialParity();
   ScreenPolicy();
   ProbeRecovery(2);
   ProbeRecovery(1);

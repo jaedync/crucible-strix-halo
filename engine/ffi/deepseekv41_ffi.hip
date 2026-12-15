@@ -98,7 +98,7 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
     crucible::deepseekv41::Dsv41DeviceState dev_state;
     crucible::deepseekv41::Dsv41VerifyRollback rollback;
     std::vector<float> pending_logits;
-    crucible::sampling::PenaltyHistory penalty;
+    Dsv41Sampler sampler;
   };
 
   DeepseekV41GpuSession(const crucible::deepseekv41::DeepseekV41Config& cfg,
@@ -189,13 +189,7 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
         throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "deepseekv41 open: stop_id out of vocab range");
       }
     }
-    const crucible::sampling::Options opt = SamplingOptionsFromRequest(request);
-    if (const std::string err = opt.Error(cfg_.geom.vocab_size); !err.empty()) {
-      throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "deepseekv41 open: " + err);
-    }
-    if (request.penalty_prompt > static_cast<int64_t>(request.ids.size())) {
-      throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "deepseekv41 open: penalty_prompt exceeds prompt length");
-    }
+    const auto opt = ValidateSampling(request, cfg_.geom.vocab_size);
     for (const Slot& sl : slots_) {
       if (sl.active && sl.request_id == id) {
         throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "deepseekv41 open: duplicate active request_id");
@@ -217,7 +211,7 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
     if (!chosen) {
       throw Failure(CRUCIBLE_E_REFUSED, "deepseekv41 open: no free slot with sufficient capacity");
     }
-    auto pen = crucible::sampling::RequestPenalties(request.ids, opt, cfg_.geom.vocab_size);
+    Dsv41Sampler sampler(request, opt, cfg_.geom.vocab_size);
     try {
       std::lock_guard<std::mutex> model_lk(*model_mu_);
       chosen->dev_state.Reset(stream_->handle);
@@ -239,7 +233,7 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
     chosen->draft_accepted = 0;
     chosen->draft_steps = 0;
     chosen->pending_logits.clear();
-    chosen->penalty = std::move(pen);
+    chosen->sampler = std::move(sampler);
 
     Event ev;
     ev.kind = CRUCIBLE_EVENT_OPENED;
@@ -251,8 +245,13 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
   }
 
   static crucible::HeadScreenHint ScreenHint(const Slot& sl, bool exact) {
-    const auto opt = SamplingOptionsFromRequest(sl.req);
-    return crucible::deepseekv41::Dsv41ScreenHint(exact, opt.temperature, opt.top_k, opt.top_p, opt.Penalized());
+    auto hint = HeadScreenHint::kGreedy;
+    sl.req.phases.Reachable(sl.sampler.base, sl.sampler.phase, [&](const sampling::Options& opt) {
+      const auto next =
+          crucible::deepseekv41::Dsv41ScreenHint(exact, opt.temperature, opt.top_k, opt.top_p, opt.Penalized());
+      hint = CombineHeadScreenHint(hint, next);
+    });
+    return hint;
   }
 
   Events PrefillChunk(uint64_t id, size_t& cursor) override {
@@ -422,7 +421,6 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
           /*capture_dspark_taps=*/true, &sl.rollback, true, ScreenHint(sl, exact_mode));
 
       const int V = cfg_.geom.vocab_size;
-      const crucible::sampling::Options opt = SamplingOptionsFromRequest(sl.req);
       Events out;
       int accepted = 0;
       int keep_steps = 1;
@@ -430,19 +428,8 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
       for (int i = 0; i <= k_draft; ++i) {
         std::vector<float> row_logits(all_logits.begin() + static_cast<ptrdiff_t>(i) * V,
                                       all_logits.begin() + static_cast<ptrdiff_t>(i + 1) * V);
-        if (sl.penalty.Active()) sl.penalty.Apply(row_logits, opt);
-        const uint64_t pos = static_cast<uint64_t>(sl.req.ids.size() + sl.emitted);
-        const int tok = crucible::sampling::FromLogits(row_logits, opt).KeyedSample(opt.seed, pos);
-        sl.last_token = tok;
-        ++sl.emitted;
-        if (sl.penalty.Active() && tok >= 0 && tok < V) sl.penalty.Add(tok);
-
-        Event tev;
-        tev.kind = CRUCIBLE_EVENT_TOKEN;
-        tev.request_id = sl.request_id;
-        tev.slot_generation = sl.generation;
-        tev.token = tok;
-        out.push_back(tev);
+        const int tok = sl.sampler.Draw(sl.req, row_logits, sl.emitted);
+        out.push_back(CommitTarget(sl, tok));
 
         const bool matched_draft = (i < k_draft && tok == prop.draft_tokens[static_cast<size_t>(i)]);
         if (matched_draft) ++accepted;
@@ -534,20 +521,8 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
       sl.active = false;
       return out;
     }
-    const crucible::sampling::Options opt = SamplingOptionsFromRequest(sl.req);
-    if (sl.penalty.Active()) sl.penalty.Apply(sl.pending_logits, opt);
-    const uint64_t pos = static_cast<uint64_t>(sl.req.ids.size() + sl.emitted);
-    const int tok = crucible::sampling::FromLogits(sl.pending_logits, opt).KeyedSample(opt.seed, pos);
-    sl.last_token = tok;
-    ++sl.emitted;
-    if (sl.penalty.Active() && tok >= 0 && tok < cfg_.geom.vocab_size) sl.penalty.Add(tok);
-
-    Event tev;
-    tev.kind = CRUCIBLE_EVENT_TOKEN;
-    tev.request_id = sl.request_id;
-    tev.slot_generation = sl.generation;
-    tev.token = tok;
-    out.push_back(tev);
+    const int tok = sl.sampler.Draw(sl.req, sl.pending_logits, sl.emitted);
+    out.push_back(CommitTarget(sl, tok));
 
     const bool is_stop =
         (sl.req.default_stop && IsDsv41Eos(cfg_, tok)) ||

@@ -106,6 +106,26 @@ void CheckPrefillBits(const char* name, const DevBuf<T>& ref, const DevBuf<T>& g
   CheckParity(name, (a.size() != b.size() || std::memcmp(a.data(), b.data(), a.size() * sizeof(T))) ? 1.f : 0.f, 0.f);
 }
 
+void TestHeadScreenNonfiniteBlocks() {
+  constexpr int n = 65, keep = kGlm5DraftQ2TopBlocks;
+  std::vector<float> maxima(2 * n, -INFINITY);
+  // Lane 0 sees a NaN before two tied maxima. Nonfinite values sort last by block ID.
+  maxima[0] = NAN;
+  maxima[1] = INFINITY;
+  maxima[32] = maxima[64] = -1.f;
+  maxima[7] = -2.f;
+  // An all-nonfinite row must still select distinct blocks in ID order.
+  maxima[n + 2] = NAN;
+  maxima[n + 12] = INFINITY;
+  DevBuf<float> peaks(maxima);
+  DevBuf<int> chosen(2 * keep);
+  hipLaunchKernelGGL(Glm5NextDraftQ2TopKBlocksKernel, dim3(2), dim3(32), 0, nullptr,
+                     peaks.ptr, n, chosen.ptr, keep);
+  HIP_CHECK(hipGetLastError());
+  const std::vector<int> expected{32, 64, 7, 0, 1, 2, 3, 4, 0, 1, 2, 3, 4, 5, 6, 7};
+  CheckParity("Q2 nonfinite block order", chosen.ToHost() == expected ? 0.f : 1.f, 0.f);
+}
+
 // A different group and token in every row detects shifts between WMMA fragments and group pairs.
 void TestHeadScreenRows() {
   constexpr int rows = 16, vocab = 128 * rows, h = 4096;
@@ -3491,6 +3511,7 @@ int main() {
   TestDedupK25(rng);
   TestGroupedMoePipeline(rng);
   TestPrefillProjections(rng);
+  TestHeadScreenNonfiniteBlocks();
   TestHeadScreenRows();
   TestTargetHead();
 

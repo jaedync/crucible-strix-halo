@@ -1,4 +1,5 @@
 // Exercise the production region walker, leases and admission with CPU memory transfers.
+#include "../../engine/ffi/glm5next_backend.h"
 #include "../../engine/serve/glm5next_reserved_frontiers.h"
 #include "../../engine/runtime/sampling_penalty.h"
 
@@ -211,6 +212,34 @@ void Branches() {
   assert(four.Run(a, true) == 0);
 }
 
+void RouteIsolation() {
+  Replay r(1);
+  ffi::OpenRequest req;
+  req.ids.assign(19, 1);
+  req.phases.in_thinking = true;
+  req.phases.think_end_id = 3;
+  auto run = [&] {
+    r.policy.tenant = PhaseTenant(req.tenant, req.phases);
+    return r.Run(req.ids, true);
+  };
+  assert(run() == 0 && run() == 19);
+  req.phases.output_sampling = sampling::Options{.temperature = .3};
+  assert(run() == 19);  // New draws may reuse the same raw logits.
+  req.phases.think_moe_top_k = 4;
+  assert(run() == 0 && run() == 19);
+  req.phases.think_moe_alpha_norm = true;
+  assert(run() == 0 && run() == 19);
+  req.phases.think_moe_top_k = 5;
+  assert(run() == 0 && run() == 19);
+  req.tenant[0] = 1;
+  assert(run() == 0 && run() == 19);
+  req.phases.in_thinking = false;
+  req.phases.think_moe_end = 9;
+  assert(run() == 0 && run() == 19);
+  req.phases.think_moe_end = 10;
+  assert(run() == 0 && run() == 19);
+}
+
 void Exhaustive() {
   for (bool shared : {true, false}) for (int grid : {4, 7, 8}) for (bool mtp : {false, true}) {
     Replay r(1, shared, grid);
@@ -338,6 +367,7 @@ int main() {
   Budget();
   Transitions();
   Branches();
+  RouteIsolation();
   Exhaustive();
   assert(State::live == 0);
   std::puts("GLM slot checkpoints: PASS");

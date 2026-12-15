@@ -345,7 +345,7 @@ impl Batch {
     }
 
     pub fn job_session_key(job: &SchedJob) -> u64 {
-        // FNV-1a 64-bit hash over tenant, ablate mode, and initial prompt prefix (up to 64 tokens).
+        // FNV-1a over tenant, model overrides and the first 64 tokens. Keep the stock hash unchanged.
         let mut h: u64 = 0xcbf29ce484222325;
         let mix = |h: &mut u64, bytes: &[u8]| {
             for &b in bytes {
@@ -360,6 +360,12 @@ impl Batch {
         if let Some(ablate) = job.payload.fields.get("ablate").and_then(|v| int_of(Some(v))) {
             mix(&mut h, b"A:");
             mix(&mut h, &ablate.to_le_bytes());
+        }
+        if let Some(route) = job.thinking_routes() {
+            mix(&mut h, b"R:");
+            for value in route {
+                mix(&mut h, &value.to_le_bytes());
+            }
         }
         let mut hashed_tokens = 0usize;
         if let Some(prompt) = &job.payload.prompt {

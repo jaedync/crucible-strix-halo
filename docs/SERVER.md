@@ -550,6 +550,42 @@ server runs matched 32 of 32 requests at 1, 4, and 8 sessions (`--spec 0` and de
 for the `CRUCIBLE_SPEC_SPAN=13` EXL3 known limit and full details, see
 [docs/QWEN4.md](QWEN4.md#batch-exactness).
 
+### Sampling and expert counts by phase
+
+A Chat Completions request can change sampling after reasoning and inside tool calls. For example, these fields select four experts during reasoning:
+
+```json
+{
+  "enable_thinking": true,
+  "temperature": 1.0,
+  "top_k": 20,
+  "output_sampling": {"temperature": 0.7},
+  "tool_sampling": {"temperature": 0},
+  "think_moe_top_k": 4,
+  "think_moe_alpha_norm": true
+}
+```
+
+The initial sampler applies during reasoning. The next token after the reasoning close uses `output_sampling`.
+With reasoning off, output sampling starts at the first token.
+A tool start in output selects `tool_sampling` for the next token. Each tool end restores output sampling.
+Tool markers inside reasoning leave the phase unchanged.
+
+Both objects accept `temperature`, `top_k`, `top_p`, `min_p`, `presence_penalty`, `frequency_penalty` and `repetition_penalty`.
+Output inherits omitted fields from the request. Tool calls inherit them from output. All phases use the same seed and penalty history.
+The server returns HTTP 400 for `tool_sampling` if either tool delimiter requires multiple tokens.
+This applies to the DeepSeek V4.1 DSML template.
+
+Qwen4 MoE, Flash-Next, GLM and Inkling accept `think_moe_top_k` from 1 through the model limit, at most 32.
+The thinking count applies to the prompt and reasoning. The engine uses the native count when it processes the reasoning close and subsequent tokens.
+With `think_moe_alpha_norm: true`, the router divides by the sum for the native expert count instead of the requested count.
+This option requires `think_moe_top_k`. DeepSeek V4.1 uses six experts and returns HTTP 400 for a routing override.
+
+The batch-v1 ready event reports `output_sampling`, `tool_sampling` and `think_moe_top_k_max`.
+The server resolves delimiter IDs from the tokenizer. The worker accepts `think_end_id`, `tool_start_id` and `tool_end_id`.
+Continuation jobs can start inside a tool call with `in_tool_call: 1`.
+The `think_moe_end` prefix length excludes the closing token. The worker uses this boundary to replay a routed prompt.
+
 ## Image input
 
 Start the server with `--vision` to load the vision tower (about 0.3 GB).
