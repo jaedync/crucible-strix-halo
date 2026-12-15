@@ -2,8 +2,8 @@
 // Covers: Embed+HC expand, Dense linear, RMSNorm, shifted 4-stream Hyper-Connections (Sinkhorn + pre/post),
 // adjacent-pair RoPE (fwd/inv), FP8/FP4 activation quantization, sliding-window KV ring + split-bank sparse attention
 // with attn_sink, ratio-r Compressor pooling, two-level sparse Indexer, Engram gated injection,
-// sqrtsoftplus + noaux_tc MoE gate, asymmetric clamped SwiGLU, EXL3 mul1 K in {15, 2, 25, 3, 35, 4..8} GEMV/WMMA,
-// channel-staggered K=1.5/K=2.0 MoE decode GEMV + grouped WMMA prefill, and DSpark MTP kernels.
+// sqrtsoftplus + noaux_tc MoE gate, asymmetric clamped SwiGLU, EXL3 mul1 K in {1, 15, 2, 25, 3, 35, 4..8} GEMV/WMMA,
+// channel-staggered K=1..3 MoE decode GEMV + grouped WMMA prefill, and DSpark MTP kernels.
 // Compiled with SCRATCH=0, VSPILL=0, SSPILL=0 on ROCm 10.2 gfx1151.
 #pragma once
 
@@ -2191,8 +2191,8 @@ Dsv41MoeReduceAddKernel(const float* __restrict__ exp_out, const float* __restri
 }
 
 // ---------------------------------------------------------------------------
-// 9. EXL3 mul1 Input/Output Transforms, Decode GEMV (K=1.5..8), Prefill WMMA,
-//    Channel-Staggered Fused K=1.5/K=2.0 MoE GEMV, and Grouped MoE WMMA
+// 9. EXL3 mul1 Input/Output Transforms, Decode GEMV (K=1..8), Prefill WMMA,
+//    Channel-Staggered Fused K=1..3 MoE GEMV, and Grouped MoE WMMA
 //    (reuses engine/exl3/ with ZERO format-seam violations!)
 // ---------------------------------------------------------------------------
 
@@ -2799,7 +2799,7 @@ Dsv41Exl3PairOutTransformKernel(const float* __restrict__ part_a, const __half* 
   }
 }
 
-// Multi-row exact EXL3 mul1 GEMV supporting K=15 (1.5 bpw), 2, 25, 3, 35, 4, 5, 6, 7, 8.
+// Multi-row exact EXL3 mul1 GEMV supporting K=1, 15 (1.5 bpw), 2, 25, 3, 35, 4, 5, 6, 7, 8.
 // Processes a = 0..A-1 in strict ascending order for 0-ULP parity across rows == 1 and verify batches (exact mode).
 // Grid: (out_dim / 128, rows), Block: 256 (8 waves, 16 output cols per wave).
 template <int K>
@@ -2853,7 +2853,7 @@ Dsv41Exl3GemvKernel(const uint32_t* __restrict__ tiles, const __half* __restrict
   }
 }
 
-// Multi-row EXL3 mul1 WMMA prefill GEMM (RM=2, 32 rows x 64 cols per block, K=15, 2, 25, 3, 35, 4..8).
+// Multi-row EXL3 mul1 WMMA prefill GEMM (RM=2, 32 rows x 64 cols per block, K=1, 15, 2, 25, 3, 35, 4..8).
 template <int K>
 __global__ void __launch_bounds__(128)
 Dsv41Exl3PrefillGemmKernel(const uint32_t* __restrict__ tiles, const __half* __restrict__ xh, int in_dim, int out_dim,
@@ -2881,7 +2881,7 @@ Dsv41Exl3PrefillGemmKernel(const uint32_t* __restrict__ tiles, const __half* __r
   crucible::Exl3GemmBody<K, 2, true, false, 2, false, false, true, false>(j, it, ws);
 }
 
-// Exact MoE EXL3 GEMV over device-resident experts[ids[slot]] for K in {15, 2, 25, 3, 35, 4..8}.
+// Exact MoE EXL3 GEMV over device-resident experts[ids[slot]] for K in {1, 15, 2, 25, 3, 35, 4..8}.
 // Strict ascending a = 0..A-1 accumulation order: 0-ULP contract under exact mode!
 // Grid: (out_dim / 128, min(total_slots * (is_down ? 1 : 2), 65535)), Block: 256 (grid-strided over y).
 template <int K>
@@ -2981,7 +2981,36 @@ Dsv41MoeGroupSmallRowsKernel(const int* __restrict__ ids, int total_slots, Dsv41
   *d_n_unique = n_unique;
 }
 
-// Low-VGPR high-occupancy K-split coalesced MoE GEMV for decode (rows == 1, K in {15, 2}).
+#if defined(__HIP_DEVICE_COMPILE__)
+// Eight consecutive tiles span 2..6 cache lines. Load whole lines without
+// crossing the end of a split, including the odd line of a half-bit width.
+template <int K>
+struct Dsv41MoeChunk {
+  static_assert(Dsv41MoeWidths::FastWidth(K));
+  static constexpr int lines = 8 * crucible::TileDwords(K) / 32;
+  using Pair = uint32_t __attribute__((ext_vector_type(2)));
+  using Quad = uint32_t __attribute__((ext_vector_type(4)));
+  Quad first;
+  Pair pair;
+  uint32_t tail;
+
+  __device__ __forceinline__ void Load(__amdgpu_buffer_rsrc_t rs, int lane, int chunk) {
+    const int offset = chunk * lines * 128;
+    if constexpr (lines >= 4) first = __builtin_amdgcn_raw_buffer_load_b128(rs, lane * 16, offset, 4);
+    if constexpr (lines < 4 || lines == 6)
+      pair = __builtin_amdgcn_raw_buffer_load_b64(rs, (lines == 6 ? 512 : 0) + lane * 8, offset, 4);
+    if constexpr (lines % 2) tail = __builtin_amdgcn_raw_buffer_load_b32(rs, (lines - 1) * 128 + lane * 4, offset, 4);
+  }
+
+  __device__ __forceinline__ void Store(uint32_t* dst, int lane) const {
+    if constexpr (lines >= 4) reinterpret_cast<Quad*>(dst)[lane] = first;
+    if constexpr (lines < 4 || lines == 6) reinterpret_cast<Pair*>(dst)[(lines == 6 ? 64 : 0) + lane] = pair;
+    if constexpr (lines % 2) dst[(lines - 1) * 32 + lane] = tail;
+  }
+};
+#endif
+
+// Low-VGPR high-occupancy K-split coalesced MoE GEMV for decode (rows == 1, K=1..3).
 // Direct 3D grid (out_dim/128, n_mat * S, total_slots), Block: 256, ~30 VGPRs -> 4 WGs/CU = 32 waves/CU, SCRATCH=0!
 template <int K>
 __global__ void __launch_bounds__(256)
@@ -2989,11 +3018,9 @@ Dsv41MoeFastGemvR1Kernel(const Dsv41DeviceExpert* __restrict__ experts, const in
                          const __half* __restrict__ xh_a, const __half* __restrict__ xh_b, int in_dim, int out_dim,
                          int S, int is_down, float* __restrict__ part_a, float* __restrict__ part_b) {
 #if defined(__HIP_DEVICE_COMPILE__)
-  static_assert(K == 15 || K == 2);
   constexpr int kT = crucible::TileDwords(K);  // 12 for K=1.5, 16 for K=2.0
   constexpr int kChunk = 8;
   constexpr int kChunkDwords = kChunk * kT;    // 96 (K=1.5) or 128 (K=2.0)
-  constexpr int kChunkBytes = kChunkDwords * 4;
   constexpr int kXChunkDwords = kChunk * 8;    // 64 dwords = 32 * uint2
   alignas(16) __shared__ uint32_t s_wt[8 * kChunkDwords];
   alignas(16) __shared__ uint32_t s_xs[8 * kXChunkDwords];
@@ -3025,7 +3052,6 @@ Dsv41MoeFastGemvR1Kernel(const Dsv41DeviceExpert* __restrict__ experts, const in
   const int d0 = win.d0;
   const int d1 = (win.d0 + 1) % kT;
 
-  using B128u4 = uint32_t __attribute__((ext_vector_type(4)));
   using B64u2 = uint32_t __attribute__((ext_vector_type(2)));
   uint32_t* wt_wave = s_wt + wave * kChunkDwords;
   uint32_t* xs_wave = s_xs + wave * kXChunkDwords;
@@ -3043,27 +3069,10 @@ Dsv41MoeFastGemvR1Kernel(const Dsv41DeviceExpert* __restrict__ experts, const in
     return v;
   };
 
-  B128u4 pf_k2;
-  uint32_t pf_k15_0, pf_k15_1, pf_k15_2;
-  auto load_chunk = [&](int cc) {
-    const int so = cc * kChunkBytes;
-    if constexpr (K == 2) {
-      pf_k2 = __builtin_amdgcn_raw_buffer_load_b128(rs, lane * 16, so, 4);
-    } else {
-      // 3 exact 128-byte coalesced cache lines for K=1.5 (384 bytes/chunk).
-      pf_k15_0 = __builtin_amdgcn_raw_buffer_load_b32(rs, lane * 4, so, 4);
-      pf_k15_1 = __builtin_amdgcn_raw_buffer_load_b32(rs, (32 + lane) * 4, so, 4);
-      pf_k15_2 = __builtin_amdgcn_raw_buffer_load_b32(rs, (64 + lane) * 4, so, 4);
-    }
-  };
+  Dsv41MoeChunk<K> chunk;
+  auto load_chunk = [&](int cc) { chunk.Load(rs, lane, cc); };
   auto store_chunk_and_xs = [&](int cc) {
-    if constexpr (K == 2) {
-      reinterpret_cast<B128u4*>(wt_wave)[lane] = pf_k2;
-    } else {
-      wt_wave[lane] = pf_k15_0;
-      wt_wave[32 + lane] = pf_k15_1;
-      wt_wave[64 + lane] = pf_k15_2;
-    }
+    chunk.Store(wt_wave, lane);
     const size_t xbase = static_cast<size_t>(a0 + (cc << 3)) * 8u;
     reinterpret_cast<B64u2*>(xs_wave)[lane] = reinterpret_cast<const B64u2*>(xg + xbase)[lane];
     crucible::GemmWaveSync();
@@ -3107,7 +3116,7 @@ Dsv41MoeFastGemvR1Kernel(const Dsv41DeviceExpert* __restrict__ experts, const in
 #endif
 }
 
-// On-GPU expert-deduplicated multi-row (rows = 2..8) K-split coalesced MoE GEMV (K in {15, 2}, ZERO host sync!).
+// On-GPU expert-deduplicated multi-row (rows = 2..8) K-split coalesced MoE GEMV (K=1..3, ZERO host sync!).
 // Loads each unique active expert's weight tiles ONCE from DRAM and reuses decoded P[0..3] across all 1..8 slots in bucket.
 // Grid: (out_dim/128, n_mat * S, max_buckets), Block: 256. SCRATCH=0.
 template <int K>
@@ -3118,7 +3127,6 @@ Dsv41MoeFastGemvMultiKernel(const Dsv41DeviceExpert* __restrict__ experts,
                             int in_dim, int out_dim, int S, int is_down, float* __restrict__ part_a,
                             float* __restrict__ part_b) {
 #if defined(__HIP_DEVICE_COMPILE__)
-  static_assert(K == 15 || K == 2);
   const int bi = static_cast<int>(blockIdx.z);
   const int n_unique = __builtin_amdgcn_readfirstlane(*d_n_unique);
   if (bi >= n_unique) return;
@@ -3139,7 +3147,6 @@ Dsv41MoeFastGemvMultiKernel(const Dsv41DeviceExpert* __restrict__ experts,
   constexpr int kT = crucible::TileDwords(K);
   constexpr int kChunk = 8;
   constexpr int kChunkDwords = kChunk * kT;
-  constexpr int kChunkBytes = kChunkDwords * 4;
   constexpr int kXChunkDwords = kChunk * 8;
   alignas(16) __shared__ uint32_t s_wt[8 * kChunkDwords];
   alignas(16) __shared__ uint32_t s_xs[8 * 8 * kXChunkDwords];  // 16 KiB (8 waves x up to 8 slots)
@@ -3159,7 +3166,6 @@ Dsv41MoeFastGemvMultiKernel(const Dsv41DeviceExpert* __restrict__ experts,
   const int d0 = win.d0;
   const int d1 = (win.d0 + 1) % kT;
 
-  using B128u4 = uint32_t __attribute__((ext_vector_type(4)));
   using B64u2 = uint32_t __attribute__((ext_vector_type(2)));
   uint32_t* wt_wave = s_wt + wave * kChunkDwords;
   uint32_t* xs_wave = s_xs + wave * (8 * kXChunkDwords);
@@ -3177,26 +3183,10 @@ Dsv41MoeFastGemvMultiKernel(const Dsv41DeviceExpert* __restrict__ experts,
     return v;
   };
 
-  B128u4 pf_k2;
-  uint32_t pf_k15_0, pf_k15_1, pf_k15_2;
-  auto load_chunk = [&](int cc) {
-    const int so = cc * kChunkBytes;
-    if constexpr (K == 2) {
-      pf_k2 = __builtin_amdgcn_raw_buffer_load_b128(rs, lane * 16, so, 4);
-    } else {
-      pf_k15_0 = __builtin_amdgcn_raw_buffer_load_b32(rs, lane * 4, so, 4);
-      pf_k15_1 = __builtin_amdgcn_raw_buffer_load_b32(rs, (32 + lane) * 4, so, 4);
-      pf_k15_2 = __builtin_amdgcn_raw_buffer_load_b32(rs, (64 + lane) * 4, so, 4);
-    }
-  };
+  Dsv41MoeChunk<K> chunk;
+  auto load_chunk = [&](int cc) { chunk.Load(rs, lane, cc); };
   auto store_wt = [&]() {
-    if constexpr (K == 2) {
-      reinterpret_cast<B128u4*>(wt_wave)[lane] = pf_k2;
-    } else {
-      wt_wave[lane] = pf_k15_0;
-      wt_wave[32 + lane] = pf_k15_1;
-      wt_wave[64 + lane] = pf_k15_2;
-    }
+    chunk.Store(wt_wave, lane);
   };
 
   float* part_s = ((z == 0) ? part_a : part_b) +
@@ -3313,13 +3303,12 @@ __global__ void __launch_bounds__(256) Dsv41VerifyExpertKernel(
     const int* ids, int slots,
     const __half* xh_a, const __half* xh_b, int in_dim, int out_dim, int is_down, float* out_a, float* out_b) {
 #if defined(__HIP_DEVICE_COMPILE__)
-  static_assert(K == 15 || K == 2);
   constexpr int R_MAX = Split ? 1 : 6, kT = crucible::TileDwords(K), kChunk = 8;
-  constexpr int kChunkDw = kChunk * kT, kBytes = kChunkDw * 4;
-  static_assert(8 * kChunkDw >= R_MAX * 128);
-  using Words4 = uint32_t __attribute__((ext_vector_type(4)));
+  constexpr int kChunkDw = kChunk * kT;
+  // Reuse the weight buffer for the output WHT. K=1 needs more space for six rows than for eight waves of weights.
+  constexpr int lds_words = 8 * kChunkDw > R_MAX * 128 ? 8 * kChunkDw : R_MAX * 128;
   using Words2 = uint32_t __attribute__((ext_vector_type(2)));
-  alignas(16) __shared__ uint32_t s_wt[8 * kChunkDw];
+  alignas(16) __shared__ uint32_t s_wt[lds_words];
   alignas(16) __shared__ uint32_t s_xs[8 * R_MAX * 64];
   const int tid = static_cast<int>(threadIdx.x);
   const int lane = tid & 31;
@@ -3373,25 +3362,10 @@ __global__ void __launch_bounds__(256) Dsv41VerifyExpertKernel(
                                   (wave * 3 + grp * 5 + z * 7 + e * 3 + split) % n_chunks) : 0;
     auto chunk_at = [&](int i) { return i + phase < n_chunks ? i + phase : i + phase - n_chunks; };
 
-    Words4 whole;
-    Words2 lo;
-    uint32_t hi;
-    auto load_w = [&](int chunk) {
-      const int so = chunk * kBytes;
-      if constexpr (K == 2) {
-        whole = __builtin_amdgcn_raw_buffer_load_b128(rs, lane * 16, so, 4);
-      } else {
-        lo = __builtin_amdgcn_raw_buffer_load_b64(rs, lane * 8, so, 4);
-        hi = __builtin_amdgcn_raw_buffer_load_b32(rs, 256 + lane * 4, so, 4);
-      }
-    };
+    Dsv41MoeChunk<K> weights;
+    auto load_w = [&](int chunk) { weights.Load(rs, lane, chunk); };
     auto store_chunk = [&](int cc) {
-      if constexpr (K == 2) {
-        reinterpret_cast<Words4*>(wt_wave)[lane] = whole;
-      } else {
-        reinterpret_cast<Words2*>(wt_wave)[lane] = lo;
-        wt_wave[64 + lane] = hi;
-      }
+      weights.Store(wt_wave, lane);
       const size_t dbase = static_cast<size_t>(offset) * 8 + cc * 64 + lane * 2;
 #pragma unroll
       for (int r = 0; r < R_MAX; ++r) {

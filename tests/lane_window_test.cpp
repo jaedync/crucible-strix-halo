@@ -1,9 +1,9 @@
 // LaneWindow and LaneStates (the state extraction of DecodeLane) against a bit-by-bit reference of
-// the EXL3 tile codec (ref/exl3_ref.py decode_tile_symbols): K2..K8, random tiles, every lane.
+// the EXL3 tile codec (ref/exl3_ref.py decode_tile_symbols): K1..K8, random tiles, every lane.
 // K7 and K8 (the h6_ng8 packs) need a third aligned word; the K2..K6 path must not change.
 // Half-integer widths (exllamav3 1.6, codes 15, 25, 35 = K1.5, 2.5, 3.5) against a port of exllamav3's
 // frac.cu (frac_s, frac_window, pack_trellis_frac with MASK 0xAAAA), which this test checks first.
-#include "../engine/exl3/kernels/lane_window.h"
+#include "../engine/exl3/host_exl3.h"
 #include <cassert>
 #include <cstdio>
 #include <random>
@@ -28,6 +28,7 @@ static long CheckWidth(std::mt19937& rng, int tiles) {
     std::vector<uint32_t> words(T);
     for (uint32_t& w : words) w = rng();
     if (tile == 0) for (uint32_t& w : words) w = 0xffffffffu;  // every bit set: no lost high bits
+    std::vector<uint32_t> encoded(T);
     for (int t = 0; t < 32; ++t) {
       const crucible::LaneWindow<K> win(t);
       assert(win.d0 >= 0 && win.d0 < T && win.shift >= 1 && win.shift <= 32);
@@ -36,7 +37,9 @@ static long CheckWidth(std::mt19937& rng, int tiles) {
       uint32_t st[8];
       crucible::LaneStates<K>(words[win.d0], words[(win.d0 + 1) % T], words[(win.d0 + 2) % T], win.shift, st);
       for (int j = 0; j < 8; ++j) {
-        const uint32_t want = RefState(words, K, 8 * t + j);
+        const int i = 8 * t + j;
+        const uint32_t want = RefState(words, K, i);
+        if constexpr (K == 1) encoded[i / 32] |= (st[j] & 1u) << (31 - i % 32);
         if ((st[j] & 0xffffu) != want) {
           std::fprintf(stderr, "K%d tile %d lane %d state %d: got %04x want %04x\n", K, tile, t, j,
                        st[j] & 0xffffu, want);
@@ -44,6 +47,9 @@ static long CheckWidth(std::mt19937& rng, int tiles) {
         }
         ++checked;
       }
+    }
+    if constexpr (K == 1) {
+      if (encoded != words) return -1;
     }
   }
   return checked;
@@ -139,13 +145,17 @@ static_assert([] {
 }());
 
 int main() {
-  if (!(ThirdWordGuardHolds<2>() && ThirdWordGuardHolds<3>() && ThirdWordGuardHolds<4>() && ThirdWordGuardHolds<5>() &&
+  if (crucible::exl3_host::WidthCodeFromTrellisWords(16) != 1 || !crucible::exl3_host::IsSupportedHostExl3K(1)) {
+    std::fprintf(stderr, "K1 trellis width rejected\n");
+    return 1;
+  }
+  if (!(ThirdWordGuardHolds<1>() && ThirdWordGuardHolds<2>() && ThirdWordGuardHolds<3>() && ThirdWordGuardHolds<4>() && ThirdWordGuardHolds<5>() &&
         ThirdWordGuardHolds<6>() && ThirdWordGuardHolds<7>() && ThirdWordGuardHolds<8>() && ThirdWordGuardHolds<15>() &&
         ThirdWordGuardHolds<25>() && ThirdWordGuardHolds<35>()))
     return 1;
   std::mt19937 rng(461);
   long total = 0;
-  for (const long n : {CheckWidth<2>(rng, 64), CheckWidth<3>(rng, 64), CheckWidth<4>(rng, 64),
+  for (const long n : {CheckWidth<1>(rng, 64), CheckWidth<2>(rng, 64), CheckWidth<3>(rng, 64), CheckWidth<4>(rng, 64),
                        CheckWidth<5>(rng, 64), CheckWidth<6>(rng, 64), CheckWidth<7>(rng, 64),
                        CheckWidth<8>(rng, 64)}) {
     if (n < 0) return 1;
@@ -156,6 +166,6 @@ int main() {
     if (n < 0) return 1;
     half += n;
   }
-  std::printf("lane_window_test: %ld states of K2..K8 and %ld of K1.5, K2.5, K3.5 match the reference\n", total,
+  std::printf("lane_window_test: %ld states of K1..K8 and %ld of K1.5, K2.5, K3.5 match the reference\n", total,
               half);
 }

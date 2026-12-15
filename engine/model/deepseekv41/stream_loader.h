@@ -1,6 +1,6 @@
 // Bounded-staging, single-shard-at-a-time streaming checkpoint validator and uploader for deepseek_v41.
 // Pure host C++20 with zero HIP dependency so CPU unit tests verify exact byte parity, shard/offset ordering,
-// open-fd cap (<= 1), POSIX_FADV_DONTNEED eviction, wo_a.slice.{0..7}, EXL3 K=1.5..8, and fail-closed I/O.
+// open-fd cap (<= 1), POSIX_FADV_DONTNEED eviction, wo_a.slice.{0..7}, EXL3 K=1..8, and fail-closed I/O.
 #pragma once
 
 #include <fcntl.h>
@@ -24,6 +24,7 @@
 #include "../../exl3/host_exl3.h"
 #include "../../exl3/safetensors.h"
 #include "config.h"
+#include "engram_reader.h"
 
 namespace crucible::deepseekv41 {
 
@@ -246,7 +247,7 @@ inline Dsv41UploadOp MakeDsv41ToBf16Op(st::Checkpoint& ck, const std::string& na
 struct Dsv41ValidatedLinear {
   int in_dim = 0;
   int out_dim = 0;
-  int exl3_k = 0;  // 0 => dense; >0 => EXL3 mul1 K in {15, 2, 25, 3, 35, 4..8}
+  int exl3_k = 0;  // 0 => dense; >0 => EXL3 mul1 K in {1, 15, 2, 25, 3, 35, 4..8}
   std::string prefix;
 };
 
@@ -382,17 +383,34 @@ struct Dsv41PackValidationSummary {
   size_t exl3_matrices = 0;
   size_t dense_matrices = 0;
   bool has_dspark = false;
+  EngramSsdTable engram_table;
 };
 
-// Fail-closed validation of all backbone (and optional DSpark MTP) tensors under st::NoMappedReads.
-// Strictly never maps or validates ngram_embedding.safetensors into GPU weights.
+// Reuse one upload stage after the normal model stream releases its raw buffers.
+// Only the dequantized wkv projection and the two norms go to the device.
+template <class DeviceSink>
+inline void UploadDsv41EngramProjection(const EngramSsdTable& table, int slot, uint8_t* wkv, uint8_t* q, uint8_t* k,
+                                        uint8_t* stage, size_t stage_bytes, DeviceSink& sink) {
+  table.StreamProjection(
+      slot, stage, stage_bytes,
+      [&](size_t pos, const uint16_t* data, size_t n) {
+        sink.Copy1D(wkv + pos * 2, reinterpret_cast<const uint8_t*>(data), n * 2, 0);
+      },
+      [&](bool query, size_t pos, const float* data, size_t n) {
+        sink.Copy1D((query ? q : k) + pos * 4, reinterpret_cast<const uint8_t*>(data), n * 4, 0);
+      });
+}
+
+// Validate Engram headers via pread before any model shard can be mapped.
+// Validate all backbone (and optional DSpark MTP) tensors under st::NoMappedReads.
 inline Dsv41PackValidationSummary ValidateDeepseekV41Pack(st::Checkpoint& ck, const DeepseekV41Config& cfg,
                                                           bool include_mtp) {
   const DeepseekV41Geometry& g = cfg.geom;
   st::NoMappedReads no_map(ck);
+  Dsv41PackValidationSummary sum;
+  sum.engram_table.Open(ck, cfg);
   (void)ck.Prefetch(ck.NamesEndingWith(".mul1"), /*threads=*/16, /*max_bytes=*/sizeof(uint32_t));
 
-  Dsv41PackValidationSummary sum;
   auto count_lin = [&](const Dsv41ValidatedLinear& vl) {
     if (vl.exl3_k > 0) ++sum.exl3_matrices;
     else ++sum.dense_matrices;
@@ -456,11 +474,15 @@ inline Dsv41PackValidationSummary ValidateDeepseekV41Pack(st::Checkpoint& ck, co
         stream_detail::ValidateDenseShape(ck, ap + ".indexer.k_norm.weight", {g.index_head_dim});
       }
     }
-    if (cfg.EngramSlotIndex(layer_idx) >= 0) {
-      count_lin(stream_detail::ValidateLinearMeta(ck, lp + ".engram.wkv", g.EngramConcatDim(),
-                                                  g.hidden_size * (g.hc_mult + 1)));
-      stream_detail::ValidateDenseShape(ck, lp + ".engram.q_weight", {g.hc_mult, g.hidden_size});
-      stream_detail::ValidateDenseShape(ck, lp + ".engram.k_weight", {g.hc_mult, g.hidden_size});
+    if (const int slot = cfg.EngramSlotIndex(layer_idx); slot >= 0) {
+      if (sum.engram_table.Layers()[slot].fp8) {
+        ++sum.dense_matrices;  // The table reader already validated the projection and both norms.
+      } else {
+        count_lin(stream_detail::ValidateLinearMeta(ck, lp + ".engram.wkv", g.EngramConcatDim(),
+                                                    g.hidden_size * (g.hc_mult + 1)));
+        stream_detail::ValidateDenseShape(ck, lp + ".engram.q_weight", {g.hc_mult, g.hidden_size});
+        stream_detail::ValidateDenseShape(ck, lp + ".engram.k_weight", {g.hc_mult, g.hidden_size});
+      }
     }
 
     count_lin(stream_detail::ValidateLinearMeta(ck, fp + ".gate", g.hidden_size, g.n_routed_experts));

@@ -79,7 +79,7 @@ static int Argmax(const float* x, size_t n) {
   return best;
 }
 
-// 1. Standalone operator parity: EXL3 K in {15, 2, 25, 3, 35, 4, 5, 6, 7, 8} GEMV + Prefill WMMA + Staggered MoE
+// 1. Standalone operator parity: EXL3 K in {1, 15, 2, 25, 3, 35, 4, 5, 6, 7, 8} GEMV + Prefill WMMA + Staggered MoE
 //    + FP8/FP4 activation quantization kernels.
 // Cross the 32-row tile boundary and the 16-bit grid limit with skewed routes.
 static void TestPackedSum(hipStream_t stream) {
@@ -118,6 +118,7 @@ static void TestGroupedRoutes(hipStream_t stream) {
   CHECK(Dsv41RouteHeight(2, 12288, experts) == 128);
   CHECK(Dsv41RouteHeight(15, 12288, experts) == 128);
   CHECK(Dsv41RouteHeight(2, 24576, experts) == 128);
+  for (int k : {1, 25, 3}) CHECK(Dsv41RouteHeight(k, 12288, experts) == 128);
   CHECK(Dsv41RouteHeight(5, 24576, experts) == 32);
   for (int slots : {9, 31, 32, 33, 1536, 12288, 24576, 69632}) {
     std::vector<int> ids(slots);
@@ -476,8 +477,7 @@ static void TestSplitDecode(int k, hipStream_t stream) {
       auto got = parts();
       CHECK(std::memcmp(ref.data(), got.data(), got.size() * sizeof(float)) == 0);
     };
-    if (k == 15) run.template operator()<15>();
-    else run.template operator()<2>();
+    gpu_detail::DispatchFastMoe(k, run);
   }
 }
 
@@ -508,7 +508,7 @@ static void TestHotExpert(const Dsv41DeviceLinear& lin, hipStream_t stream) {
     ws.moe_exp_out = reinterpret_cast<float*>(arena.AllocBytes(n * 4));
     auto run = [&](int count) {
       HIP_OK(hipMemsetAsync(ws.moe_exp_out, 0xff, n * 4, stream));
-      gpu_detail::RunGroupedMoe(lin.exl3_k, experts, count, rows, 1, dim, dim, 10.0f, input, ws, stream);
+      gpu_detail::RunGroupedMoe({lin.exl3_k, lin.exl3_k}, experts, count, rows, 1, dim, dim, 10.0f, input, ws, stream);
       std::vector<uint16_t> result(n);
       HIP_OK(hipMemcpyWithStream(result.data(), ws.moe_exp_out, n * 2, hipMemcpyDeviceToHost, stream));
       return result;
@@ -557,7 +557,7 @@ static void TestVerifyExperts(const Dsv41DeviceLinear& lin, hipStream_t stream) 
     auto* input = a.UploadVector(src);
     auto* repeated = a.UploadVector(expanded);
     HIP_OK(hipMemsetAsync(ws.moe_exp_out, 0xff, bytes, stream));
-    gpu_detail::RunVerifyMoe(lin.exl3_k, experts, slots, ranks, width, width, 2.0f, input, ws, stream);
+    gpu_detail::RunVerifyMoe({lin.exl3_k, lin.exl3_k}, experts, slots, ranks, width, width, 2.0f, input, ws, stream);
     gpu_detail::RunDeviceLinear(lin, repeated, slots, true, true, ws.exl3_xh_a, parts, gate, stream);
     hipLaunchKernelGGL(Dsv41SwigluClampedKernel, dim3(1, slots), dim3(256), 0, stream, gate, gate,
                        ws.moe_topk_w, slots, width, 2.0f, 1, act);
@@ -653,6 +653,34 @@ static void TestSharedX(hipStream_t stream) {
   }
 }
 
+// One signed Walsh basis row selects each transformed input in turn. That
+// covers every random codeword without a dot-product reduction ambiguity.
+static void CheckBasis(const Dsv41DeviceLinear& lin, const std::vector<uint32_t>& tiles,
+                       const std::vector<uint16_t>& in, const std::vector<uint16_t>& out, hipStream_t stream) {
+  const int n = lin.in_dim;
+  const size_t count = static_cast<size_t>(n) * lin.out_dim;
+  std::vector<float> x(static_cast<size_t>(n) * n), ref(count), result(count);
+  for (int r = 0; r < n; ++r) {
+    auto* row = x.data() + r * n;
+    for (int j = r & ~127; j < (r & ~127) + 128; ++j) {
+      const int sign = __builtin_parity(r & j & 127) ^ (in[j] >> 15);
+      row[j] = sign ? -1.0f : 1.0f;
+    }
+    crucible::exl3_host::HostMul1MatVec(tiles.data(), in.data(), out.data(), nullptr, row, n,
+                                        lin.out_dim, lin.exl3_k, ref.data() + r * lin.out_dim);
+  }
+  Dsv41DeviceArena arena(2u << 20);
+  auto* input = arena.UploadVector(x);
+  auto* scratch = reinterpret_cast<__half*>(arena.AllocBytes(x.size() * sizeof(__half)));
+  auto* partial = arena.UploadVector(result);
+  auto* dst = arena.UploadVector(result);
+  for (bool exact : {false, true}) {
+    gpu_detail::RunDeviceLinear(lin, input, n, false, exact, scratch, partial, dst, stream);
+    HIP_OK(hipMemcpyWithStream(result.data(), dst, count * sizeof(float), hipMemcpyDeviceToHost, stream));
+    CHECK(ref == result);
+  }
+}
+
 static void TestOperatorKernels(hipStream_t stream) {
   TestByteIndexer(stream);
   TestRouterPrefill(stream);
@@ -714,8 +742,8 @@ static void TestOperatorKernels(hipStream_t stream) {
     }
   }
 
-  // 1b. EXL3 mul1 ALL K widths {15, 2, 25, 3, 35, 4, 5, 6, 7, 8} GEMV (rows=1) and Prefill WMMA (rows=5) vs host_exl3.
-  const int ks[] = {15, 2, 25, 3, 35, 4, 5, 6, 7, 8};
+  // 1b. EXL3 mul1 ALL K widths {1, 15, 2, 25, 3, 35, 4, 5, 6, 7, 8} GEMV (rows=1) and Prefill WMMA (rows=5) vs host_exl3.
+  const int ks[] = {1, 15, 2, 25, 3, 35, 4, 5, 6, 7, 8};
   constexpr int I = 256;
   constexpr int O = 256;
   constexpr int R = 5;
@@ -811,7 +839,7 @@ static void TestOperatorKernels(hipStream_t stream) {
       ws.moe_gate = a.UploadVector(std::vector<float>(R * O));
       ws.moe_up = a.UploadVector(std::vector<float>(R * O));
       ws.moe_exp_out = a.UploadVector(std::vector<float>(R * I));
-      gpu_detail::RunGroupedMoe(k, ex, 3, R, 1, I, O, 10.0f, d_x, ws, stream);
+      gpu_detail::RunGroupedMoe({k, k}, ex, 3, R, 1, I, O, 10.0f, d_x, ws, stream);
       // Bypass the K4/5/6 verify GEMV for small row counts. The control is the
       // unfused WMMA path, with the same dot-product order as grouped prefill.
       auto reference_wmma = [&](const float* input) {
@@ -821,6 +849,7 @@ static void TestOperatorKernels(hipStream_t stream) {
                              d_tiles, d_xh, I, O, R, d_part);
         };
         switch (k) {
+          case 1: project.template operator()<1>(); break;
           case 15: project.template operator()<15>(); break;
           case 2: project.template operator()<2>(); break;
           case 25: project.template operator()<25>(); break;
@@ -863,17 +892,20 @@ static void TestOperatorKernels(hipStream_t stream) {
       // computation and clear its contribution even on a reused workspace.
       ws.moe_topk_ids = a.UploadVector(std::vector<int>{-1, 0, 2, -1, 0});
       HIP_OK(hipMemsetAsync(ws.moe_exp_out, 0x55, bytes, stream));
-      gpu_detail::RunGroupedMoe(k, ex, 3, R, 1, I, O, 10.0f, d_x, ws, stream);
+      gpu_detail::RunGroupedMoe({k, k}, ex, 3, R, 1, I, O, 10.0f, d_x, ws, stream);
       read_result();
       for (int row : {0, 3}) std::fill_n(separate.data() + row * O, O, 0.0f);
       CHECK(std::memcmp(grouped.data(), separate.data(), bytes) == 0);
     }
 
     // Channel-staggered K=15 and K=2 fused MoE decode GEMV vs Exact MoE GEMV!
-    if (k == 15 || k == 2) {
+    if (Dsv41MoeWidths::FastWidth(k)) {
+      CheckBasis(lin, tiles, suh, svh, stream);
       TestHotExpert(lin, stream);
       TestVerifyExperts(lin, stream);
       TestSplitDecode(k, stream);
+    }
+    if (k == 15 || k == 2) {
       std::vector<Dsv41DeviceExpert> h_exp(2);
       h_exp[0].w1 = lin;
       h_exp[0].w3 = lin;
@@ -1702,6 +1734,133 @@ static void TestDecoderReplay(const fs::path& dir, hipStream_t stream) {
   CHECK(model.Forward({11, 7}, state, true, false, stream) == next);
 }
 
+// A zero sigmoid logit and a scale of two isolate one expert from router rounding.
+static std::vector<float> RoutedOutput(const Dsv41DeviceExpert* device, const std::vector<Dsv41DeviceExpert>& experts,
+                                       DeepseekV41Config cfg, const std::vector<float>& input, bool exact,
+                                       bool check_unfused, hipStream_t stream) {
+  constexpr int dim = 128;
+  const int n = static_cast<int>(input.size()) / dim;
+  auto& g = cfg.geom;
+  g.routed_scaling_factor = 2;
+  g.swiglu_limit = 0;
+  Dsv41DeviceWorkspace ws;
+  ws.Init(cfg, n, 128);
+  Dsv41DeviceArena arena(1u << 20);
+  Dsv41DeviceLinear gate;
+  gate.in_dim = dim;
+  gate.out_dim = 1;
+  gate.weight_f32 = arena.UploadVector(std::vector<float>(dim));
+  auto* bias = arena.UploadVector(std::vector<float>(1));
+  auto* x = arena.UploadVector(input);
+  auto buffer = [&] { return arena.UploadVector(std::vector<float>(input.size())); };
+  auto* a = buffer();
+  auto* b = buffer();
+  auto* act = buffer();
+  const auto widths = Dsv41MoeWidths::Detect(experts);
+  std::vector<float> results, ref(input.size());
+  for (int rows : {1, 2, 3, 4, 5, 6, 9, n}) {
+    gpu_detail::RunDeviceMoeSublayer(gate, bias, nullptr, device, experts, true, false, widths,
+                                     {}, 1, 1, false, g, 1, x, nullptr, rows, exact, ws, ws.sub_out, stream);
+    const size_t bytes = rows * dim * sizeof(float);
+    const size_t offset = results.size();
+    results.resize(offset + rows * dim);
+    HIP_OK(hipMemcpyWithStream(results.data() + offset, ws.sub_out, bytes, hipMemcpyDeviceToHost, stream));
+    if (!check_unfused) continue;
+    // Use a separate projection at each stage, with the same dot instruction and reduction order.
+    const auto& ex = experts.front();
+    auto apply = [&](const Dsv41DeviceLinear& lin, const float* src, float* dst) {
+      gpu_detail::RunDeviceLinear(lin, src, rows, true, exact || rows <= 8, ws.exl3_xh_a, ws.exl3_part_a, dst, stream);
+    };
+    apply(ex.w1, x, a);
+    apply(ex.w3, x, b);
+    hipLaunchKernelGGL(Dsv41SwigluClampedKernel, dim3(1, rows), dim3(256), 0, stream, a, b, nullptr, rows, dim, 0, 1, act);
+    apply(ex.w2, act, a);
+    HIP_OK(hipMemcpyWithStream(ref.data(), a, bytes, hipMemcpyDeviceToHost, stream));
+    CHECK(std::memcmp(ref.data(), results.data() + offset, bytes) == 0);
+  }
+  return results;
+}
+
+// GEMV and WMMA add products in different orders. To test the complete routed
+// layer against the host without a tolerance, use two opposite Walsh coefficients.
+// Matching tiles cancel except for one changed code. The output Walsh pattern
+// selects one column of the random down projection after the nonlinear step.
+static Dsv41DeviceExpert WalshExpert(HostExpert& h, Dsv41DeviceArena& arena) {
+  auto prepare = [&](HostLinear& m, bool down) {
+    using crucible::exl3_host::F32ToHalfBits;
+    std::fill(m.in_scale_f16.begin(), m.in_scale_f16.end(), F32ToHalfBits(1));
+    std::fill(m.out_scale_f16.begin(), m.out_scale_f16.end(), F32ToHalfBits(0.25f));
+    if (!down) {
+      const int words = crucible::TileDwords(m.exl3_k);
+      for (int b = 0; b < 8; ++b) {
+        auto* tile = m.exl3_tiles.data() + b * 8 * words;
+        std::copy_n(tile, words, tile + words);
+      }
+      // The first symbol wraps around the start of the bit ring. Its most
+      // significant bit does not change the next active symbol (position 4).
+      const int ka = crucible::IsHalfK(m.exl3_k) ? m.exl3_k / 10 : m.exl3_k;
+      m.exl3_tiles[words - 1] ^= 1u << (15 - ka);
+    }
+    if (&m == &h.w3) {
+      for (int i = 0; i < 128; ++i) if (__builtin_parity(i & 87)) m.out_scale_f16[i] ^= 0x8000;
+    }
+    Dsv41DeviceLinear d;
+    d.in_dim = d.out_dim = 128;
+    d.exl3_k = m.exl3_k;
+    d.tiles = arena.UploadVector(m.exl3_tiles);
+    d.in_scale = reinterpret_cast<const __half*>(arena.UploadVector(m.in_scale_f16));
+    d.out_scale = reinterpret_cast<const __half*>(arena.UploadVector(m.out_scale_f16));
+    return d;
+  };
+  return {prepare(h.w1, false), prepare(h.w2, true), prepare(h.w3, false)};
+}
+
+static std::vector<float> HostRoutes(const HostExpert& h, const std::vector<float>& input) {
+  std::vector<float> ref(input.size());
+  for (size_t i = 0; i < input.size(); i += 128) {
+    float a[128], b[128];
+    h.w1.ApplyRow(input.data() + i, a, true);
+    h.w3.ApplyRow(input.data() + i, b, true);
+    for (int j = 0; j < 128; ++j) a[j] = RoundBf16((a[j] / (1 + std::exp(-a[j]))) * b[j]);
+    h.w2.ApplyRow(a, ref.data() + i, true);
+  }
+  std::vector<float> out;
+  for (int rows : {1, 2, 3, 4, 5, 6, 9, 65}) out.insert(out.end(), ref.begin(), ref.begin() + rows * 128);
+  return out;
+}
+
+template <typename Layer>
+static void TestRoutedWidths(HostExpert h, const Layer& layer, const DeepseekV41Config& cfg,
+                             bool exact, hipStream_t stream) {
+  const auto widths = layer.moe_widths;
+  CHECK(widths.gate_up == h.w1.exl3_k && widths.down == h.w2.exl3_k && widths.Fast());
+  auto mixed = layer.experts;
+  mixed.back().w3.exl3_k = 4;
+  CHECK(!Dsv41MoeWidths::Detect(mixed).Grouped());
+  mixed = layer.experts;
+  mixed.back().w2.exl3_k = 6;
+  CHECK(!Dsv41MoeWidths::Detect(mixed).Grouped());
+
+  std::vector<float> input(128 * 65);
+  std::mt19937 rng(1214);
+  for (auto& v : input) v = (int(rng() % 17) - 8) / 8.0f;
+  const auto random = RoutedOutput(layer.d_experts, layer.experts, cfg, input, exact, true, stream);
+  const auto serial = HostRoutes(h, input);
+  const float delta = MaxAbsDiff(random.data(), serial.data(), random.size());
+  CHECK(std::all_of(random.begin(), random.end(), [](float v) { return std::isfinite(v); }));
+  CHECK(delta < 0.001f);
+
+  Dsv41DeviceArena arena(1u << 20);
+  const std::vector<Dsv41DeviceExpert> controlled{WalshExpert(h, arena)};
+  for (size_t i = 0; i < input.size(); ++i) input[i] = (i & 16) ? (1 + i / 128) / 128.0f : 0;
+  const auto host = HostRoutes(h, input);
+  const auto gpu = RoutedOutput(arena.UploadVector(controlled), controlled, cfg, input, exact, false, stream);
+  CHECK(std::any_of(host.begin(), host.end(), [](float v) { return std::fabs(v) > 0; }));
+  CHECK(host == gpu);
+  std::printf("  K=%d/%d exact=%d host Walsh=%zu/%zu random GPU=%zu serial max_abs=%g\n", widths.gate_up,
+              widths.down, exact, host == gpu ? host.size() : 0, host.size(), random.size(), delta);
+}
+
 static void TestFullModelParity(const fs::path& ckpt_dir, const char* label, bool exact_mode, hipStream_t stream) {
   const DeepseekV41Config cfg = LoadDeepseekV41Config(ckpt_dir.string());
   const int V = cfg.geom.vocab_size;
@@ -1709,11 +1868,16 @@ static void TestFullModelParity(const fs::path& ckpt_dir, const char* label, boo
   // Host references.
   DeepseekV41HostWeights hw = LoadDeepseekV41HostCheckpoint(ckpt_dir.string());
   HostDsparkWeights dw = LoadHostDsparkWeightsFromDir(ckpt_dir.string(), cfg);
-  DeepseekV41CpuModel cpu_model(std::move(hw), 256);
-  DeepseekV41DsparkCpuModel cpu_dspark(cpu_model, std::move(dw));
 
   // GPU streaming weight load + GPU orchestrator.
   Dsv41DeviceWeights gpu_w = LoadDeepseekV41GpuWeights(ckpt_dir.string(), /*load_dspark=*/true);
+  if (std::string(label) == "flash-1214") {
+    for (size_t i = 0; i < hw.layers.size(); ++i)
+      TestRoutedWidths(hw.layers[i].experts.front(), gpu_w.layers[i], cfg, exact_mode, stream);
+    TestRoutedWidths(dw.layers.front().experts.front(), gpu_w.dspark.layers.front(), cfg, exact_mode, stream);
+  }
+  DeepseekV41CpuModel cpu_model(std::move(hw), 256);
+  DeepseekV41DsparkCpuModel cpu_dspark(cpu_model, std::move(dw));
   CHECK(gpu_w.stream_stats.max_open_shard_fds == 1u);
   CHECK(gpu_w.stream_stats.fadvise_dontneed_calls >= gpu_w.stream_stats.shards_loaded);
   CHECK(gpu_w.stream_stats.bytes_evicted >= gpu_w.stream_stats.bytes_read);
@@ -1736,7 +1900,7 @@ static void TestFullModelParity(const fs::path& ckpt_dir, const char* label, boo
     for (int rows : {2, 3, 4, 5, 6, 7, 8, 9, 32}) {
       auto run = [&](int skip) {
         gpu_detail::RunDeviceMoeSublayer(dl.gate_proj, dl.gate_bias, dl.gate_bias_vl, dl.d_experts, dl.experts,
-            dl.all_experts_exl3, dl.all_experts_dense, dl.all_experts_k15, dl.all_experts_k2, dl.shared_expert,
+            dl.all_experts_exl3, dl.all_experts_dense, dl.moe_widths, dl.shared_expert,
             g.n_routed_experts, g.num_experts_per_tok, g.n_shared_experts > 0, g, 0, ws.sub_in, nullptr, rows,
             false, ws, ws.sub_out, stream, nullptr, skip);
         std::vector<float> result(g.hidden_size);
@@ -2151,14 +2315,14 @@ static void TestMoeHighGridYBounds(hipStream_t stream) {
 
     poison_moe();
     gpu_detail::RunDeviceMoeSublayer(gate_proj, d_bias, nullptr, d_dense, host_dense, /*all_exl3=*/false,
-                                     /*all_dense=*/true, /*all_k15=*/false, /*all_k2=*/false, no_shared, kExperts,
+                                     /*all_dense=*/true, {}, no_shared, kExperts,
                                      kTopk, /*has_shared=*/false, cfg.geom, /*scoring_mode=*/0, d_in, nullptr, kRows,
                                      /*exact_mode=*/true, ws, d_out_bulk, stream);
     HIP_OK(hipMemcpyWithStream(h_bulk.data(), d_out_bulk, h_bulk.size() * sizeof(float), hipMemcpyDeviceToHost, stream));
     for (float v : h_bulk) CHECK(std::isfinite(v));
     for (int r : sample_rows) {
       gpu_detail::RunDeviceMoeSublayer(gate_proj, d_bias, nullptr, d_dense, host_dense, /*all_exl3=*/false,
-                                       /*all_dense=*/true, /*all_k15=*/false, /*all_k2=*/false, no_shared, kExperts,
+                                       /*all_dense=*/true, {}, no_shared, kExperts,
                                        kTopk, /*has_shared=*/false, cfg.geom, /*scoring_mode=*/0,
                                        d_in + static_cast<size_t>(r) * kH, nullptr, 1, /*exact_mode=*/true, ws,
                                        d_out_ref, stream);
@@ -2207,14 +2371,14 @@ static void TestMoeHighGridYBounds(hipStream_t stream) {
     // Path B: exact_mode = true (Dsv41MoeExactGemvKernel<2>, gridDim.y clamped from 139,264 and 69,632 to 65,535).
     poison_moe();
     gpu_detail::RunDeviceMoeSublayer(gate_proj, d_bias, nullptr, d_exl3, host_exl3, /*all_exl3=*/true,
-                                     /*all_dense=*/false, /*all_k15=*/false, /*all_k2=*/true, no_shared, kExperts,
+                                     /*all_dense=*/false, {2, 2}, no_shared, kExperts,
                                      kTopk, /*has_shared=*/false, cfg.geom, /*scoring_mode=*/0, d_in, nullptr, kRows,
                                      /*exact_mode=*/true, ws, d_out_bulk, stream);
     HIP_OK(hipMemcpyWithStream(h_bulk.data(), d_out_bulk, h_bulk.size() * sizeof(float), hipMemcpyDeviceToHost, stream));
     for (float v : h_bulk) CHECK(std::isfinite(v));
     for (int r : sample_rows) {
       gpu_detail::RunDeviceMoeSublayer(gate_proj, d_bias, nullptr, d_exl3, host_exl3, /*all_exl3=*/true,
-                                       /*all_dense=*/false, /*all_k15=*/false, /*all_k2=*/true, no_shared, kExperts,
+                                       /*all_dense=*/false, {2, 2}, no_shared, kExperts,
                                        kTopk, /*has_shared=*/false, cfg.geom, /*scoring_mode=*/0,
                                        d_in + static_cast<size_t>(r) * kH, nullptr, 1, /*exact_mode=*/true, ws,
                                        d_out_ref, stream);
@@ -2226,7 +2390,7 @@ static void TestMoeHighGridYBounds(hipStream_t stream) {
     poison_moe();
     std::vector<float> h_wmma(static_cast<size_t>(kRows) * kH);
     gpu_detail::RunDeviceMoeSublayer(gate_proj, d_bias, nullptr, d_exl3, host_exl3, /*all_exl3=*/true,
-                                     /*all_dense=*/false, /*all_k15=*/false, /*all_k2=*/true, no_shared, kExperts,
+                                     /*all_dense=*/false, {2, 2}, no_shared, kExperts,
                                      kTopk, /*has_shared=*/false, cfg.geom, /*scoring_mode=*/0, d_in, nullptr, kRows,
                                      /*exact_mode=*/false, ws, d_out_bulk, stream);
     HIP_OK(hipMemcpyWithStream(h_wmma.data(), d_out_bulk, h_wmma.size() * sizeof(float), hipMemcpyDeviceToHost, stream));
@@ -2315,6 +2479,16 @@ int main() {
     opt.seed = 20261215u;
     test_util::BuildSyntheticCheckpoint(base / "exl3_k2", opt);
     TestFullModelParity(base / "exl3_k2", "exl3-k2-6L-engram-dspark", exact_mode, stream);
+  }
+
+  {
+    test_util::SyntheticCkptOptions opt;
+    opt.use_exl3 = opt.include_dspark = opt.include_engram = opt.flash_1214 = true;
+    opt.split_engram = true;
+    opt.attn_k = opt.wo_slice_k = opt.shared_k = 6;
+    opt.pin_router_bias = true;
+    test_util::BuildSyntheticCheckpoint(base / "flash_1214", opt);
+    TestFullModelParity(base / "flash_1214", "flash-1214", exact_mode, stream);
   }
 
   // Case 4 (Regression H2): Mixed dense + EXL3 MoE experts (expert 0 dense, rest EXL3) must match CPU without silent skip.

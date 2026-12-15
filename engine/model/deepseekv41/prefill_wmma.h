@@ -12,7 +12,7 @@ constexpr int kDsv41RouteExperts = 512;  // Dsv41MoeGateKernel's score array
 // Each extra 16 rows reuses the decoded fragment, but consumes eight more
 // accumulators per column tile. Use the largest tile only for a busy grid.
 inline int Dsv41RouteHeight(int k, int slots, int experts) {
-  if (k != 15 && k != 2) return kDsv41RouteRows;
+  if (!Dsv41MoeWidths::FastWidth(k)) return kDsv41RouteRows;
   return slots >= kDsv41RouteRows * experts ? 128 : kDsv41RouteRows;
 }
 

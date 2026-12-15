@@ -305,8 +305,30 @@ fn align_up_256(n: u64) -> u64 {
     n.saturating_add(255) & !255u64
 }
 
+/// Engram files can exceed the usual Hub file size limit. Only the embedding rows stay on disk.
+pub(super) fn is_engram_sidecar(name: &str) -> bool {
+    let Some(stem) = name.strip_suffix(".safetensors") else { return false };
+    stem == "ngram_embedding"
+        || ["ngram_embedding-", "engram-"]
+            .iter()
+            .any(|prefix| stem.strip_prefix(prefix).is_some_and(|suffix| !suffix.is_empty() && !suffix.contains('/')))
+}
+
+/// The 1214 shards also contain the projections. Charge their expanded device types, not the FP8 file sizes.
+pub(super) fn engram_projection_bytes(key: &str, cfg: &super::formats::DeepseekV41Config) -> u64 {
+    let h = cfg.hidden_size.max(0) as u64;
+    let hc = cfg.hc_mult.max(1) as u64;
+    if key.ends_with(".engram.wkv.weight") {
+        h.saturating_mul(hc + 1).saturating_mul(3 * 8 * 256 * 2)
+    } else if key.ends_with(".engram.q_weight") || key.ends_with(".engram.k_weight") {
+        h.saturating_mul(hc).saturating_mul(4)
+    } else {
+        0
+    }
+}
+
 /// Exact per-slot byte footprint for DeepSeek-V4.1-Flash, mirroring `engine/model/deepseekv41/arena_plan.h::PlanDeepseekV41SlotBytes`
-/// byte-for-byte. Note that `ngram_embedding.safetensors` (`188.833 GiB`) is NVMe-streamed via `pread` and is NOT included here.
+/// byte-for-byte. Both Engram layouts share one host row cache across all slots.
 pub fn deepseekv41_stream_bytes_with_tier(
     cfg: &super::formats::DeepseekV41Config,
     ctx: i64,

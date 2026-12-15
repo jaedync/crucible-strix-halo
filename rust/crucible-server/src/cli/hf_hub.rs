@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 pub const DEFAULT_HF_ENDPOINT: &str = "https://huggingface.co";
 const MAX_API_BYTES: u64 = 16 << 20;
 const MAX_SINGLE_FILE_BYTES: u64 = 64u64 << 30;
+const MAX_ENGRAM_FILE_BYTES: u64 = 256u64 << 30;
 const HASH_CHUNK_BYTES: usize = 1 << 20;
 
 /// Parsed Hugging Face model repository specification (`<org>/<repo>[@<rev>]`).
@@ -159,8 +160,8 @@ fn check_weights(dir: &Path) -> Result<(), String> {
         let path = entry.map_err(|_| "cannot read the weight inventory")?.path();
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
         let Some(stem) = name.strip_suffix(".safetensors") else { continue };
-        if matches!(stem, "ngram_embedding" | "vision_k6" | "mtp" | "mtp4" | "mtp_fc_hidden_bf16" | "adapter_model")
-            || stem.starts_with("ngram_embedding-")
+        if matches!(stem, "vision_k6" | "mtp" | "mtp4" | "mtp_fc_hidden_bf16" | "adapter_model")
+            || super::memory_fit::is_engram_sidecar(name)
         {
             continue;
         }
@@ -306,8 +307,9 @@ fn parse_tree(bytes: &[u8]) -> Result<Vec<RemoteFile>, String> {
                 _ => None,
             })
             .ok_or_else(|| format!("HF tree item {path} missing valid size"))?;
-        if size > MAX_SINGLE_FILE_BYTES {
-            return Err(format!("HF tree item {path} size {size} exceeds limit {MAX_SINGLE_FILE_BYTES}"));
+        let limit = if super::memory_fit::is_engram_sidecar(&path) { MAX_ENGRAM_FILE_BYTES } else { MAX_SINGLE_FILE_BYTES };
+        if size > limit {
+            return Err(format!("HF tree item {path} size {size} exceeds limit {limit}"));
         }
         let lfs_sha256 = item
             .get("lfs")
@@ -596,6 +598,27 @@ mod tests {
         assert_eq!(parse_repo_spec("a/b/c"), None);
     }
 
+    #[test]
+    fn engram_pull_accepts_published_sizes_only_for_sidecars() {
+        let tree = |name: &str, size: u64| {
+            parse_tree(format!(r#"[{{"type":"file","path":"{name}","size":{size}}}]"#).as_bytes())
+        };
+        for (name, size) in [
+            ("ngram_embedding.safetensors", 202_758_032_904),
+            ("engram-00001-of-00002.safetensors", 101_535_150_936),
+            ("engram-00002-of-00002.safetensors", 101_537_926_640),
+            ("ngram_embedding-00002-of-00002.safetensors", 101_537_926_640),
+        ] {
+            let files = tree(name, size).unwrap();
+            assert_eq!(files[0].path, name);
+            assert_eq!(files[0].size, size);
+            assert!(tree(name, 257 << 30).is_err());
+        }
+        for name in ["model.safetensors", "engram-.safetensors", "engram-1.json"] {
+            assert!(tree(name, (64 << 30) + 1).is_err());
+        }
+    }
+
     fn spawn_mock_hf(
         routes: HashMap<String, Vec<u8>>,
         max_reqs: usize,
@@ -670,6 +693,8 @@ mod tests {
         fs::write(snap.join("ngram_embedding.safetensors"), b"sidecar").unwrap();
         fs::write(snap.join("ngram_embedding-00001-of-00002.safetensors"), b"sidecar1").unwrap();
         fs::write(snap.join("ngram_embedding-00002-of-00002.safetensors"), b"sidecar2").unwrap();
+        fs::write(snap.join("engram-00001-of-00002.safetensors"), b"part1").unwrap();
+        fs::write(snap.join("engram-00002-of-00002.safetensors"), b"part2").unwrap();
         fs::write(snap.join("vision_k6.safetensors"), b"tower").unwrap();
         fs::write(snap.join("pack.safetensors"), b"").unwrap();
         assert!(offline().is_err());
@@ -704,12 +729,14 @@ mod tests {
         let cfg = br#"{"model_type":"qwen4_moe","hidden_size":2048}"#.to_vec();
         let weight = b"FAKE_SAFETENSORS_BYTES_RESUMED_END".to_vec();
         let weight_sha = hex_digest(&Sha256::digest(&weight));
-        let index = br#"{"weight_map":{"w":"model.safetensors"}}"#.to_vec();
+        let index = br#"{"weight_map":{"w":"model.safetensors","layers.1.engram.embed.weight":"engram-1-of-2.safetensors","layers.14.engram.embed.weight":"engram-2-of-2.safetensors"}}"#.to_vec();
 
         let tree_json = format!(
             r#"[
               {{"type":"file","path":"config.json","size":{},"oid":"cfgblob"}},
               {{"type":"file","path":".gitkeep","size":0,"oid":"emptyblob"}},
+              {{"type":"file","path":"engram-1-of-2.safetensors","size":1,"oid":"part1"}},
+              {{"type":"file","path":"engram-2-of-2.safetensors","size":1,"oid":"part2"}},
               {{"type":"file","path":"tokenizer.json","size":2,"oid":"tokblob"}},
               {{"type":"file","path":"model.safetensors.index.json","size":{},"oid":"idxblob"}},
               {{"type":"file","path":"model.safetensors","size":{},"oid":"gitoid","lfs":{{"oid":"{weight_sha}","size":{}}}}}
@@ -724,6 +751,9 @@ mod tests {
         routes.insert("/api/models/org/demo/revision/refs%2Fpr%2F1".into(), format!(r#"{{"sha":"{commit}"}}"#).into_bytes());
         routes.insert(format!("/api/models/org/demo/tree/{commit}?recursive=1"), tree_json.into_bytes());
         routes.insert(format!("/org/demo/resolve/{commit}/config.json"), cfg.clone());
+        for i in 1..=2 {
+            routes.insert(format!("/org/demo/resolve/{commit}/engram-{i}-of-2.safetensors"), vec![i]);
+        }
         routes.insert(format!("/org/demo/resolve/{commit}/tokenizer.json"), b"{}".to_vec());
         routes.insert(format!("/org/demo/resolve/{commit}/model.safetensors.index.json"), index.clone());
         routes.insert(format!("/org/demo/resolve/{commit}/model.safetensors"), weight.clone());
@@ -747,7 +777,7 @@ mod tests {
         assert!(err.contains("--offline"), "err={err}");
 
         // Online pull resumes the weight blob via HTTP 206, populates snapshots/<commit>/, and writes refs/refs/pr/1.
-        let (endpoint, handle) = spawn_mock_hf(routes.clone(), 6, true);
+        let (endpoint, handle) = spawn_mock_hf(routes.clone(), 8, true);
         let opts = HfOptions {
             endpoint,
             cache_dir: dir.clone(),
@@ -759,6 +789,9 @@ mod tests {
         let _ = handle.join();
         assert!(snap.ends_with(format!("snapshots/{commit}")));
         assert_eq!(fs::read(snap.join("config.json")).unwrap(), cfg);
+        for i in 1..=2 {
+            assert_eq!(fs::read(snap.join(format!("engram-{i}-of-2.safetensors"))).unwrap(), [i]);
+        }
         assert_eq!(fs::read(snap.join(".gitkeep")).unwrap(), b"");
         assert_eq!(fs::read(snap.join("model.safetensors")).unwrap(), weight);
 

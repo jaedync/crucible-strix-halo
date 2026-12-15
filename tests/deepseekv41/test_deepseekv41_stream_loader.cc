@@ -6,6 +6,7 @@
 #include "../../engine/model/deepseekv41/pack_reader.h"
 #include "../../engine/model/deepseekv41/stream_loader.h"
 #include "../../engine/runtime/fatal.h"
+#include "synthetic_ckpt.h"
 
 #include <algorithm>
 #include <cmath>
@@ -111,10 +112,145 @@ static std::vector<uint8_t> MakeF32Bytes(std::mt19937& rng, size_t n) {
   return out;
 }
 
+// A scale file need not share a descriptor with the weight it scales.
+static void CheckProjectionBounds(const fs::path& dir) {
+  fs::create_directories(dir);
+  DeepseekV41Config cfg;
+  cfg.geom = kDeepseekV41Tiny;
+  cfg.geom.hidden_size = 32;
+  cfg.geom.hc_mult = 1;
+  cfg.geom.engram_n_heads = 1;
+  cfg.engram_layer_ids = {1};
+  cfg.engram_num_embeddings = {2};
+  const std::string ep = "layers.1.engram.";
+  const std::string a = "engram-00001-of-00002.safetensors", b = "engram-00002-of-00002.safetensors";
+  const RawTensorSpec emb{ep + "embed.weight", "F8_E4M3", {2, 32}, std::vector<uint8_t>(64)};
+  const RawTensorSpec esc{ep + "embed.scale", "F8_E8M0", {2, 1}, {127, 127}};
+  RawTensorSpec w{ep + "wkv.weight", "F8_E4M3", {64, 96}, std::vector<uint8_t>(64 * 96, 0x38)};
+  RawTensorSpec s{ep + "wkv.scale", "F8_E8M0", {2, 3}, {127, 126, 128, 103, 102, 101}};
+  const RawTensorSpec q{ep + "q_weight", "BF16", {1, 32}, test_util::PackBf16(std::vector<float>(32, 1.0f))};
+  const RawTensorSpec k{ep + "k_weight", "BF16", {1, 32}, test_util::PackBf16(std::vector<float>(32, -1.0f))};
+  WriteShard(dir / a, {emb, q, w});
+  WriteShard(dir / b, {esc, k, s});
+  {
+    std::ofstream out(dir / "model.safetensors.index.json");
+    out << "{\"weight_map\":{\"" << emb.name << "\":\"" << a << "\",\"" << esc.name << "\":\"" << b
+        << "\",\"" << q.name << "\":\"" << a << "\",\"" << k.name << "\":\"" << b << "\",\"" << w.name
+        << "\":\"" << a << "\",\"" << s.name << "\":\"" << b << "\"}}";
+  }
+  st::Checkpoint ck(dir.string());
+  EngramSsdTable table;
+  std::vector<uint8_t> stage(6144);
+  std::vector<uint16_t> weights(64 * 96);
+  std::vector<float> qf(32), kf(32);
+  HostDeviceSink sink;
+  const auto upload = [&] {
+    UploadDsv41EngramProjection(table, 0, reinterpret_cast<uint8_t*>(weights.data()),
+                                reinterpret_cast<uint8_t*>(qf.data()), reinterpret_cast<uint8_t*>(kf.data()),
+                                stage.data(), stage.size(), sink);
+  };
+  table.Open(ck, cfg);
+  upload();
+  CHECK(qf.back() == 1.0f && kf.back() == -1.0f);
+  CHECK(weights[0] == 0x3c00 && weights[32] == 0x3800 && weights[64] == 0x4000);
+  // Round 2^-24 to the least F16 subnormal and the 2^-25 tie to even zero.
+  CHECK(weights[32 * 96] == 1 && weights[32 * 96 + 32] == 0 && weights.back() == 0);
+  auto rejects = [&](bool reopen) {
+    bool failed = false;
+    try {
+      if (reopen) table.Open(ck, cfg);
+      upload();
+    } catch (const std::runtime_error&) {
+      failed = true;
+    }
+    CHECK(failed && ck.MappedShardCount() == 0);
+  };
+  fs::resize_file(dir / b, fs::file_size(dir / b) - 1);
+  rejects(false);  // Scale EOF after successful validation.
+  rejects(true);   // Scale extends beyond EOF at open.
+  auto bad = s;
+  bad.shape = {3, 2};
+  WriteShard(dir / b, {esc, k, bad});
+  rejects(true);
+  bad = s;
+  bad.dtype = "F8_E4M3";
+  WriteShard(dir / b, {esc, k, bad});
+  rejects(true);
+  WriteShard(dir / b, {esc, s});  // Missing k_weight.
+  rejects(true);
+  bad = s;
+  bad.bytes[2] = 255;  // E8M0 NaN.
+  WriteShard(dir / b, {esc, k, bad});
+  rejects(true);
+  WriteShard(dir / b, {esc, k, s});
+  w.bytes[0] = 0x7f;  // E4M3 NaN.
+  WriteShard(dir / a, {emb, q, w});
+  rejects(true);
+}
+
+static void CheckSplitProjection(const fs::path& dir) {
+  test_util::SyntheticCkptOptions opt;
+  opt.use_exl3 = true;
+  opt.split_engram = true;
+  test_util::BuildSyntheticCheckpoint(dir, opt);
+  const auto cfg = LoadDeepseekV41Config(dir.string());
+  crucible::FatalScope scope(crucible::FatalMode::kThrow);
+  try {
+    st::Checkpoint ck(dir.string());
+    const auto validated = ValidateDeepseekV41Pack(ck, cfg, true);
+    CHECK(validated.has_dspark);
+    CHECK(ck.MappedShardCount() == 5);  // Only model shards. The two Engram shards must not be mapped.
+    const auto host = LoadDeepseekV41HostCheckpoint(dir.string());
+    CHECK(host.engram_table.Stats().pread_calls == 0);
+    for (int lid : cfg.engram_layer_ids) {
+      const auto& e = host.layers[lid].engram;
+      CHECK(e.wkv.IsValid() && e.wkv.exl3_k == 0 && e.wkv.in_dim == 128 && e.wkv.out_dim == 640);
+      CHECK(e.q_weight == std::vector<float>(512, 0.125f));
+      CHECK(e.k_weight == std::vector<float>(512, -0.25f));
+      size_t diffs = 0;
+      for (size_t i = 0; i < e.wkv.weight_f32.size(); ++i) {
+        const int block = int(i / 128 / 32) * 4 + int(i % 128 / 32);
+        const float ref = std::ldexp(i % 3 ? -0.5f : 1.0f, (block + lid) % 5 - 9);
+        if (e.wkv.weight_f32[i] != ref) ++diffs;
+      }
+      CHECK(diffs == 0);
+      // Test a partial row, a partial 32-row strip and several full strips, including a short tail.
+      for (size_t cap : {96u, 4096u, 24576u}) {
+        struct BoundedSink : HostDeviceSink {
+          size_t limit = 0, written = 0;
+          void Copy1D(uint8_t* dst, const uint8_t* src, size_t bytes, int worker) {
+            CHECK(bytes <= limit && worker == 0);
+            written += bytes;
+            HostDeviceSink::Copy1D(dst, src, bytes, worker);
+          }
+        } sink;
+        sink.limit = cap;
+        std::vector<uint8_t> stage(cap);
+        std::vector<uint16_t> w(e.wkv.weight_f32.size());
+        std::vector<float> q(e.q_weight.size()), k(e.k_weight.size());
+        UploadDsv41EngramProjection(validated.engram_table, e.slot_idx, reinterpret_cast<uint8_t*>(w.data()),
+                                    reinterpret_cast<uint8_t*>(q.data()), reinterpret_cast<uint8_t*>(k.data()),
+                                    stage.data(), cap, sink);
+        CHECK(q == e.q_weight && k == e.k_weight);
+        CHECK(sink.written == w.size() * 2 + (q.size() + k.size()) * 4);
+        CHECK(validated.engram_table.Stats().pread_calls == 0);
+        CHECK(std::equal(w.begin(), w.end(), e.wkv.weight_f32.begin(), [](uint16_t bits, float value) {
+          return crucible::exl3_host::HalfBitsToF32(bits) == value;
+        }));
+      }
+    }
+  } catch (const std::exception& ex) {
+    std::fprintf(stderr, "1214 split Engram load failed: %s\n", ex.what());
+    ++g_failures;
+  }
+}
+
 int main() {
   const fs::path base = fs::temp_directory_path() / ("crucible_dsv41_stream_" + std::to_string(::getpid()));
   fs::remove_all(base);
   fs::create_directories(base);
+  CheckSplitProjection(base / "split");
+  CheckProjectionBounds(base / "projection");
 
   std::mt19937 rng(20261214u);
 

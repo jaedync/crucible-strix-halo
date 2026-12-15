@@ -1,4 +1,4 @@
-// Fail-closed safetensors index/shard loader for deepseek_v41 (dense BF16/F16/F32 and EXL3 mul1 K=1.5..8).
+// Fail-closed safetensors index/shard loader for deepseek_v41 (dense BF16/F16/F32 and EXL3 mul1 K=1..8).
 // Pure host C++20 with zero HIP dependency. Uses engine/exl3/host_exl3.h for all EXL3 transforms.
 #pragma once
 
@@ -22,7 +22,7 @@ namespace crucible::deepseekv41 {
 struct HostLinear {
   int in_dim = 0;
   int out_dim = 0;
-  int exl3_k = 0;  // 0 => dense weight_f32 [out_dim, in_dim]; >0 => EXL3 mul1 (15, 2, 25, 3, 35, 4..8)
+  int exl3_k = 0;  // 0 => dense weight_f32 [out_dim, in_dim]; >0 => EXL3 mul1 (1, 15, 2, 25, 3, 35, 4..8)
   std::vector<float> weight_f32;
   std::vector<uint32_t> exl3_tiles;
   std::vector<uint16_t> in_scale_f16;
@@ -248,8 +248,8 @@ inline HostExpert LoadExpert(st::Checkpoint& ck, const std::string& prefix, int 
 
 }  // namespace pack_detail
 
-// Loads a complete synthetic or small DeepSeek-V4.1 checkpoint (dense and/or EXL3 mul1 K=1.5..8) plus optional SSD
-// ngram_embedding.safetensors into host memory for CPU parity and host plugin serving.
+// Loads a complete synthetic or small DeepSeek-V4.1 checkpoint (dense and/or EXL3 mul1 K=1..8) plus optional SSD
+// Engram projections into host memory. Keep the embedding rows on SSD.
 inline DeepseekV41HostWeights LoadDeepseekV41HostCheckpoint(const std::string& dir) {
   DeepseekV41HostWeights out;
   out.cfg = LoadDeepseekV41Config(dir);
@@ -260,6 +260,7 @@ inline DeepseekV41HostWeights LoadDeepseekV41HostCheckpoint(const std::string& d
     throw std::runtime_error("deepseek_v41 pack: model.safetensors.index.json not found in " + dir);
   }
   st::Checkpoint ck(dir);
+  out.engram_table.Open(ck, out.cfg);
 
   out.embed_f32 = pack_detail::LoadTensorF32(
       ck, pack_detail::PickName(ck, "embed.weight", "model.embed_tokens.weight"), {g.vocab_size, g.hidden_size});
@@ -344,10 +345,29 @@ inline DeepseekV41HostWeights LoadDeepseekV41HostCheckpoint(const std::string& d
     if (hl.has_engram) {
       hl.engram.layer_id = l;
       hl.engram.slot_idx = engram_slot;
-      hl.engram.wkv = pack_detail::LoadLinear(ck, lp + ".engram.wkv", g.EngramConcatDim(),
-                                              g.hidden_size * (g.hc_mult + 1));
-      hl.engram.q_weight = pack_detail::LoadTensorF32(ck, lp + ".engram.q_weight", {g.hc_mult, g.hidden_size});
-      hl.engram.k_weight = pack_detail::LoadTensorF32(ck, lp + ".engram.k_weight", {g.hc_mult, g.hidden_size});
+      const auto& p = out.engram_table.Layers()[engram_slot].fp8;
+      if (p) {
+        auto& lin = hl.engram.wkv;
+        lin.in_dim = static_cast<int>(p.cols);
+        lin.out_dim = static_cast<int>(p.rows);
+        lin.weight_f32.resize(p.rows * p.cols);
+        hl.engram.q_weight.resize(p.norm_elems);
+        hl.engram.k_weight.resize(p.norm_elems);
+        std::vector<uint8_t> stage(1u << 20);
+        out.engram_table.StreamProjection(
+            engram_slot, stage.data(), stage.size(),
+            [&](size_t pos, const uint16_t* half, size_t n) {
+              for (size_t i = 0; i < n; ++i) lin.weight_f32[pos + i] = crucible::exl3_host::HalfBitsToF32(half[i]);
+            },
+            [&](bool query, size_t pos, const float* data, size_t n) {
+              std::memcpy((query ? hl.engram.q_weight : hl.engram.k_weight).data() + pos, data, n * sizeof(float));
+            });
+      } else {
+        hl.engram.wkv = pack_detail::LoadLinear(ck, lp + ".engram.wkv", g.EngramConcatDim(),
+                                                g.hidden_size * (g.hc_mult + 1));
+        hl.engram.q_weight = pack_detail::LoadTensorF32(ck, lp + ".engram.q_weight", {g.hc_mult, g.hidden_size});
+        hl.engram.k_weight = pack_detail::LoadTensorF32(ck, lp + ".engram.k_weight", {g.hc_mult, g.hidden_size});
+      }
     }
 
     hl.gate_proj = pack_detail::LoadLinear(ck, fp + ".gate", g.hidden_size, g.n_routed_experts);
@@ -367,10 +387,6 @@ inline DeepseekV41HostWeights LoadDeepseekV41HostCheckpoint(const std::string& d
     }
   }
 
-  if (!out.cfg.engram_layer_ids.empty()) {
-    const std::string engram_path = dir + "/ngram_embedding.safetensors";
-    out.engram_table.Open(engram_path, out.cfg);
-  }
   return out;
 }
 

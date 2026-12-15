@@ -1,4 +1,4 @@
-// Streaming NVMe SSD reader for DeepSeek-V4.1 Engram n-gram tables (ngram_embedding.safetensors),
+// Streaming NVMe SSD reader for DeepSeek-V4.1 Engram n-gram tables and indexed FP8 projections,
 // exact NumPy PCG64 hash multiplier generator, prime bucket layout, NgramHashState, and FP8/FP4 helpers.
 // Pure host C++20 with zero HIP dependency.
 #pragma once
@@ -19,6 +19,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -516,9 +517,20 @@ class RawRowCache {
 }  // namespace engram_detail
 
 // One owner opens, moves or closes the table only when all readers have stopped.
-// Concurrent readers share one descriptor and one cache across all model slots.
+// All slots share one descriptor per shard and one raw row cache.
 class EngramSsdTable {
  public:
+  struct Range {
+    int fd = -1;
+    uint64_t offset = 0;
+  };
+
+  struct Projection {
+    Range weight, scale, q, k;
+    size_t rows = 0, cols = 0, norm_elems = 0;
+    explicit operator bool() const noexcept { return weight.fd >= 0; }
+  };
+
   struct LayerSlice {
     int layer_id = -1;
     int64_t rows = 0;
@@ -526,6 +538,8 @@ class EngramSsdTable {
     int scale_cols = 0;
     uint64_t weight_file_offset = 0;
     uint64_t scale_file_offset = 0;
+    int weight_fd = -1, scale_fd = -1;
+    Projection fp8;
   };
 
   struct RowStats {
@@ -534,38 +548,18 @@ class EngramSsdTable {
   };
 
   EngramSsdTable() = default;
-  ~EngramSsdTable() { Close(); }
   EngramSsdTable(const EngramSsdTable&) = delete;
   EngramSsdTable& operator=(const EngramSsdTable&) = delete;
-  EngramSsdTable(EngramSsdTable&& other) noexcept
-      : fd_(other.fd_), file_size_(other.file_size_), layers_(std::move(other.layers_)), io_(std::move(other.io_)) {
-    other.fd_ = -1;
-    other.file_size_ = 0;
-  }
-  EngramSsdTable& operator=(EngramSsdTable&& other) noexcept {
-    if (this != &other) {
-      Close();
-      fd_ = other.fd_;
-      file_size_ = other.file_size_;
-      layers_ = std::move(other.layers_);
-      io_ = std::move(other.io_);
-      other.fd_ = -1;
-      other.file_size_ = 0;
-    }
-    return *this;
-  }
+  EngramSsdTable(EngramSsdTable&&) noexcept = default;
+  EngramSsdTable& operator=(EngramSsdTable&&) noexcept = default;
 
   void Close() noexcept {
-    if (fd_ >= 0) {
-      ::close(fd_);
-      fd_ = -1;
-    }
-    file_size_ = 0;
+    shards_.clear();
     layers_.clear();
     io_.reset();
   }
 
-  bool IsOpen() const noexcept { return fd_ >= 0; }
+  bool IsOpen() const noexcept { return io_ != nullptr; }
   const std::vector<LayerSlice>& Layers() const noexcept { return layers_; }
 
   // Exclude the header. Count pread attempts and bytes returned, not physical
@@ -577,20 +571,26 @@ class EngramSsdTable {
             io_->cache ? sizeof(*io_->cache) + sizeof(*io_) + sizeof(io_) : 0};
   }
 
-  void Open(const std::string& path, const DeepseekV41Config& cfg) {
-    Close();
-    struct ScopedFd {
-      int fd = -1;
-      ~ScopedFd() {
-        if (fd >= 0) ::close(fd);
-      }
-      int Release() noexcept {
-        const int out = fd;
-        fd = -1;
-        return out;
-      }
-    };
-    ScopedFd guard;
+  void Open(const std::string& path, const DeepseekV41Config& cfg) { OpenImpl(path, nullptr, cfg); }
+
+  // Info() maps an entire shard. Use only the checked index filenames here.
+  void Open(const st::Checkpoint& ck, const DeepseekV41Config& cfg) {
+    OpenImpl(ck.PathOf("ngram_embedding.safetensors"), &ck, cfg);
+  }
+
+ private:
+  struct Shard {
+    int fd = -1;
+    std::unordered_map<std::string, st::TensorInfo> tensors;
+    Shard() = default;
+    Shard(const Shard&) = delete;
+    Shard& operator=(const Shard&) = delete;
+    ~Shard() {
+      if (fd >= 0) ::close(fd);
+    }
+  };
+
+  static void ReadHeader(const std::string& path, Shard& guard) {
     guard.fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
     if (guard.fd < 0) {
       throw std::runtime_error("deepseek_v41 engram: cannot open " + path + ": " + std::strerror(errno));
@@ -618,13 +618,7 @@ class EngramSsdTable {
     const uint64_t data0 = 8 + hlen;
     const uint64_t payload_bytes = file_size - data0;
 
-    struct ParsedMeta {
-      std::string dtype;
-      std::vector<int64_t> shape;
-      uint64_t begin = 0;
-      uint64_t end = 0;
-    };
-    std::unordered_map<std::string, ParsedMeta> metas;
+    std::vector<std::pair<uint64_t, uint64_t>> spans;
     st::Scanner sc(header, path, /*recover=*/true);
     sc.Expect('{');
     while (!sc.Peek('}')) {
@@ -633,12 +627,16 @@ class EngramSsdTable {
       if (name == "__metadata__") {
         sc.Skip();
       } else {
-        ParsedMeta pm;
+        st::TensorInfo pm;
         std::vector<int64_t> offsets;
+        unsigned fields = 0;
         sc.Expect('{');
         while (!sc.Peek('}')) {
           const std::string key = sc.Str();
           sc.Expect(':');
+          const unsigned bit = key == "dtype" ? 1 : key == "shape" ? 2 : key == "data_offsets" ? 4 : 0;
+          if (fields & bit) throw std::runtime_error("deepseek_v41 engram: duplicate field on " + name);
+          fields |= bit;
           if (key == "dtype") pm.dtype = sc.Str();
           else if (key == "shape") pm.shape = sc.IntArray();
           else if (key == "data_offsets") offsets = sc.IntArray();
@@ -646,18 +644,65 @@ class EngramSsdTable {
           sc.Separator('}');
         }
         sc.Expect('}');
-        if (offsets.size() != 2 || offsets[0] < 0 || offsets[1] < offsets[0] ||
+        if (fields != 7 || offsets.size() != 2 || offsets[0] < 0 || offsets[1] < offsets[0] ||
             static_cast<uint64_t>(offsets[1]) > payload_bytes) {
           throw std::runtime_error("deepseek_v41 engram: invalid data_offsets for " + name);
         }
         pm.begin = data0 + static_cast<uint64_t>(offsets[0]);
         pm.end = data0 + static_cast<uint64_t>(offsets[1]);
-        metas.emplace(name, std::move(pm));
+        uint64_t size = pm.dtype == "F8_E8M0" ? 1 : st::DtypeBytes(pm.dtype);
+        if (!size) throw std::runtime_error("deepseek_v41 engram: unsupported dtype on " + name);
+        for (const int64_t dim : pm.shape) {
+          if (dim <= 0 || size > payload_bytes / static_cast<uint64_t>(dim)) {
+            throw std::runtime_error("deepseek_v41 engram: invalid shape or size on " + name);
+          }
+          size *= static_cast<uint64_t>(dim);
+        }
+        if (size != pm.end - pm.begin) throw std::runtime_error("deepseek_v41 engram: byte size mismatch on " + name);
+        spans.emplace_back(pm.begin, pm.end);
+        if (!guard.tensors.emplace(name, std::move(pm)).second) {
+          throw std::runtime_error("deepseek_v41 engram: duplicate tensor " + name);
+        }
       }
       sc.Separator('}');
     }
     sc.Expect('}');
     sc.Finish();
+
+    std::sort(spans.begin(), spans.end());
+    for (size_t i = 1; i < spans.size(); ++i) {
+      if (spans[i].first < spans[i - 1].second) throw std::runtime_error("deepseek_v41 engram: overlapping ranges");
+    }
+  }
+
+  void OpenImpl(const std::string& legacy, const st::Checkpoint* ck, const DeepseekV41Config& cfg) {
+    Close();
+    if (cfg.engram_layer_ids.size() != cfg.engram_num_embeddings.size()) {
+      throw std::runtime_error("deepseek_v41 engram: invalid layer count");
+    }
+    const bool indexed = ck && std::any_of(ck->IndexMap().begin(), ck->IndexMap().end(), [](const auto& entry) {
+      return entry.first.ends_with(".engram.embed.weight") || entry.first.ends_with(".engram.embed.scale") ||
+             entry.first.ends_with(".engram.wkv.scale");
+    });
+    if (cfg.engram_layer_ids.empty() && !indexed) return;
+
+    // Bind a tensor to the exact shard in the index. A partial split must not
+    // pick up any missing rows or scales from a stale 1017 file.
+    std::unordered_map<std::string, Shard> shards;
+    std::unordered_set<std::string> bound;
+    auto resolve = [&](const std::string& name, const char* dtype, int64_t rows, int cols, bool use_index) -> Range {
+      if (use_index && !ck->Has(name)) throw std::runtime_error("deepseek_v41 engram: missing index entry " + name);
+      const auto& file = use_index ? ck->IndexMap().at(name) : legacy;
+      auto [it, inserted] = shards.try_emplace(file);
+      Shard& shard = it->second;
+      if (inserted) ReadHeader(use_index ? ck->PathOf(file) : legacy, shard);
+      auto t = shard.tensors.find(name);
+      if (t == shard.tensors.end() || t->second.dtype != dtype || t->second.shape != std::vector<int64_t>{rows, cols}) {
+        throw std::runtime_error("deepseek_v41 engram: missing or invalid tensor " + name);
+      }
+      bound.insert(name);
+      return {shard.fd, t->second.begin};
+    };
 
     std::vector<LayerSlice> slices;
     slices.reserve(cfg.engram_layer_ids.size());
@@ -670,33 +715,35 @@ class EngramSsdTable {
         throw std::runtime_error("deepseek_v41 engram: invalid configured table dimensions for layer " +
                                  std::to_string(lid));
       }
-      const std::string base = "layers." + std::to_string(lid) + ".engram.embed.";
-      const auto wit = metas.find(base + "weight");
-      const auto sit = metas.find(base + "scale");
-      if (wit == metas.end() || sit == metas.end()) {
-        throw std::runtime_error("deepseek_v41 engram: missing weight/scale tensors for layer " + std::to_string(lid));
+      const std::string base = "layers." + std::to_string(lid) + ".engram.";
+      const auto w = resolve(base + "embed.weight", "F8_E4M3", want_rows, want_dim, indexed);
+      const auto s = resolve(base + "embed.scale", "F8_E8M0", want_rows, want_scols, indexed);
+      LayerSlice layer{lid, want_rows, want_dim, want_scols, w.offset, s.offset, w.fd, s.fd, {}};
+      if (ck && ck->Has(base + "wkv.scale")) {
+        const auto& g = cfg.geom;
+        const int rows = g.hidden_size * (g.hc_mult + 1), cols = g.EngramConcatDim();
+        if (rows <= 0 || cols <= 0 || rows % 32 || cols % 32 || ck->Has(base + "wkv.trellis") ||
+            ck->Has(base + "wkv.mcg") || ck->Has(base + "wkv.out_scales")) {
+          throw std::runtime_error("deepseek_v41 engram: invalid FP8 projection " + base);
+        }
+        layer.fp8 = {resolve(base + "wkv.weight", "F8_E4M3", rows, cols, true),
+                     resolve(base + "wkv.scale", "F8_E8M0", rows / 32, cols / 32, true),
+                     resolve(base + "q_weight", "BF16", g.hc_mult, g.hidden_size, true),
+                     resolve(base + "k_weight", "BF16", g.hc_mult, g.hidden_size, true),
+                     static_cast<size_t>(rows), static_cast<size_t>(cols), static_cast<size_t>(g.HcFlatDim())};
       }
-      const ParsedMeta& wm = wit->second;
-      const ParsedMeta& sm = sit->second;
-      if (wm.dtype != "F8_E4M3" || sm.dtype != "F8_E8M0") {
-        throw std::runtime_error("deepseek_v41 engram: expected F8_E4M3/F8_E8M0 for layer " + std::to_string(lid));
+      slices.push_back(layer);
+    }
+    // Do not let a mixed or incomplete index send any Engram shard down the
+    // normal ck.Info()/Prefetch() path (which would mmap its entire payload).
+    if (ck) {
+      for (const auto& [name, file] : ck->IndexMap()) {
+        if (!bound.contains(name) && (file.starts_with("engram-") || file.starts_with("ngram_embedding") ||
+                                      shards.contains(file) || name.find(".engram.embed.") != std::string::npos ||
+                                      name.ends_with(".engram.wkv.scale"))) {
+          throw std::runtime_error("deepseek_v41 engram: unexpected index entry " + name);
+        }
       }
-      if (wm.shape.size() != 2 || wm.shape[0] != want_rows || wm.shape[1] != want_dim ||
-          sm.shape.size() != 2 || sm.shape[0] != want_rows || sm.shape[1] != want_scols) {
-        throw std::runtime_error("deepseek_v41 engram: shape mismatch for layer " + std::to_string(lid));
-      }
-      // Check against payload_bytes before multiplying to prevent uint64_t wraparound.
-      if (static_cast<uint64_t>(want_rows) > payload_bytes / static_cast<uint64_t>(want_dim) ||
-          static_cast<uint64_t>(want_rows) > payload_bytes / static_cast<uint64_t>(want_scols)) {
-        throw std::runtime_error("deepseek_v41 engram: table size exceeds file payload for layer " +
-                                 std::to_string(lid));
-      }
-      const uint64_t want_wbytes = static_cast<uint64_t>(want_rows) * static_cast<uint64_t>(want_dim);
-      const uint64_t want_sbytes = static_cast<uint64_t>(want_rows) * static_cast<uint64_t>(want_scols);
-      if ((wm.end - wm.begin) != want_wbytes || (sm.end - sm.begin) != want_sbytes) {
-        throw std::runtime_error("deepseek_v41 engram: byte size mismatch for layer " + std::to_string(lid));
-      }
-      slices.push_back({lid, want_rows, want_dim, want_scols, wm.begin, sm.begin});
     }
 
     auto io = std::make_unique<RowIo>();
@@ -704,11 +751,11 @@ class EngramSsdTable {
       io->cache = std::make_unique_for_overwrite<engram_detail::RawRowCache>();
     }
     io_ = std::move(io);
-    fd_ = guard.Release();
-    file_size_ = file_size;
+    shards_ = std::move(shards);
     layers_ = std::move(slices);
   }
 
+ public:
   // Lookup tables (thread-safe C++20 static init, 0-ULP identical to F8E8M0ToF32 / F8E4M3FnToF32).
   static const float* F8E8M0Table() noexcept {
     static const struct Table {
@@ -730,25 +777,80 @@ class EngramSsdTable {
     return tbl.v;
   }
 
+  // The small projections share the table files in 1214. Read only their ranges,
+  // with one raw buffer and the caller's output stage. Keep row counters separate.
+  template <class WeightSink, class NormSink>
+  void StreamProjection(int slot, uint8_t* stage, size_t bytes, WeightSink weights, NormSink norms) const {
+    const auto& p = layers_.at(static_cast<size_t>(slot)).fp8;
+    if (!IsOpen() || !p || !stage || bytes < 64 || reinterpret_cast<uintptr_t>(stage) % alignof(float)) {
+      throw std::invalid_argument("deepseek_v41 engram: missing projection or invalid staging buffer");
+    }
+    std::vector<uint8_t> raw(bytes);
+    const auto* w_lut = F8E4M3FnTable();
+    const auto* s_lut = F8E8M0Table();
+    auto* half = reinterpret_cast<uint16_t*>(stage);
+    const size_t strip = p.cols * 32;
+    const size_t capacity = bytes / sizeof(uint16_t) / 32 * 32;
+    // Full 32-row strips share one scale row each. If a strip cannot fit,
+    // split at row boundaries so its scale range stays contiguous and small.
+    for (size_t pos = 0; pos < p.rows * p.cols;) {
+      const size_t n = capacity >= strip ? std::min(capacity / strip * strip, p.rows * p.cols - pos)
+                                         : std::min(capacity, p.cols - pos % p.cols);
+      const size_t scale_pos = pos / strip * (p.cols / 32) + pos % p.cols / 32;
+      const size_t scale_count = capacity >= strip ? n / (32 * 32) : n / 32;
+      PreadExact(p.weight.fd, raw.data(), n, p.weight.offset + pos, "wkv.weight");
+      PreadExact(p.scale.fd, raw.data() + n, scale_count, p.scale.offset + scale_pos, "wkv.scale");
+      for (size_t i = 0; i < n; i += 32) {
+        const float scale = s_lut[raw[n + i / strip * (p.cols / 32) + i % p.cols / 32]];
+        for (size_t j = i; j < i + 32; ++j) {
+          // E4M3 * power of two is exact in BF16 across the F16 range.
+          half[j] = crucible::exl3_host::F32ToHalfBits(w_lut[raw[j]] * scale);
+          if ((half[j] & 0x7c00u) == 0x7c00u) throw std::runtime_error("deepseek_v41 engram: nonfinite wkv");
+        }
+      }
+      weights(pos, half, n);
+      (void)::posix_fadvise(p.weight.fd, static_cast<off_t>(p.weight.offset + pos), static_cast<off_t>(n),
+                            POSIX_FADV_DONTNEED);
+      pos += n;
+    }
+    auto* out = reinterpret_cast<float*>(stage);
+    for (bool query : {true, false}) {
+      const auto& src = query ? p.q : p.k;
+      for (size_t pos = 0; pos < p.norm_elems;) {
+        const size_t n = std::min(bytes / sizeof(float), p.norm_elems - pos);
+        PreadExact(src.fd, raw.data(), n * 2, src.offset + pos * 2, query ? "q_weight" : "k_weight");
+        for (size_t i = 0; i < n; ++i) {
+          uint16_t b;
+          std::memcpy(&b, raw.data() + i * 2, 2);
+          if ((b & 0x7f80u) == 0x7f80u) throw std::runtime_error("deepseek_v41 engram: nonfinite q/k norm");
+          out[i] = crucible::exl3_host::Bf16BitsToF32(b);
+        }
+        norms(query, pos, out, n);
+        pos += n;
+      }
+    }
+  }
+
   // Hint only the pages for one hash. Sequential read-ahead would fetch
   // unrelated rows from the large, sparsely accessed Engram table.
   bool AdviseRow(int layer_slot, int64_t row) const noexcept {
-    if (fd_ < 0 || layer_slot < 0 || static_cast<size_t>(layer_slot) >= layers_.size()) return false;
+    if (!IsOpen() || layer_slot < 0 || static_cast<size_t>(layer_slot) >= layers_.size()) return false;
     const auto& ls = layers_[static_cast<size_t>(layer_slot)];
     if (row < 0 || row >= ls.rows) return false;
     if (io_->cache && io_->cache->Find(layer_slot, row, nullptr)) return true;
-    const auto advise = [&](uint64_t base, int width) {
+    const auto advise = [&](int fd, uint64_t base, int width) {
       const auto offset = static_cast<off_t>(base + static_cast<uint64_t>(row) * width);
       io_->advice_calls.fetch_add(1, std::memory_order_relaxed);
-      return ::posix_fadvise(fd_, offset, width, POSIX_FADV_WILLNEED) == 0;
+      return ::posix_fadvise(fd, offset, width, POSIX_FADV_WILLNEED) == 0;
     };
-    return advise(ls.weight_file_offset, ls.head_dim) && advise(ls.scale_file_offset, ls.scale_cols);
+    return advise(ls.weight_fd, ls.weight_file_offset, ls.head_dim) &&
+           advise(ls.scale_fd, ls.scale_file_offset, ls.scale_cols);
   }
 
   // Fetches and dequantizes a single row from `layer_slot` into `dst_f32[head_dim]` via stack-buffered pread.
-  // Thread-safe for concurrent callers sharing this read-only EngramSsdTable fd (NVMe QD>1).
+  // Thread-safe for concurrent callers sharing the read-only shard descriptors (NVMe QD>1).
   void LookupSingleRow(int layer_slot, int64_t row, float* dst_f32) const {
-    if (fd_ < 0 || layer_slot < 0 || static_cast<size_t>(layer_slot) >= layers_.size()) {
+    if (!IsOpen() || layer_slot < 0 || static_cast<size_t>(layer_slot) >= layers_.size()) {
       throw std::invalid_argument("deepseek_v41 engram: invalid table state or layer_slot");
     }
     const LayerSlice& ls = layers_[static_cast<size_t>(layer_slot)];
@@ -770,8 +872,8 @@ class EngramSsdTable {
       }
       const uint64_t w_off = ls.weight_file_offset + static_cast<uint64_t>(row) * ls.head_dim;
       const uint64_t s_off = ls.scale_file_offset + static_cast<uint64_t>(row) * ls.scale_cols;
-      PreadExact(fd_, wptr, ls.head_dim, w_off, "ngram_embedding.safetensors", io_.get());
-      PreadExact(fd_, sptr, ls.scale_cols, s_off, "ngram_embedding.safetensors", io_.get());
+      PreadExact(ls.weight_fd, wptr, ls.head_dim, w_off, "embed.weight", io_.get());
+      PreadExact(ls.scale_fd, sptr, ls.scale_cols, s_off, "embed.scale", io_.get());
       if (io_->cache) io_->cache->Insert(layer_slot, row, raw);
     }
     const float* e8_lut = F8E8M0Table();
@@ -789,7 +891,7 @@ class EngramSsdTable {
   // Fetches `n_cols` rows via pread for one token at `layer_slot`, dequantizes F8_E4M3 * F8_E8M0 into BF16-rounded
   // float32 output of length `n_cols * head_dim` (matching ParallelEngramEmbedding.forward).
   void LookupTokenRows(int layer_slot, const int64_t* hash_ids, int n_cols, float* out_f32) const {
-    if (fd_ < 0 || layer_slot < 0 || static_cast<size_t>(layer_slot) >= layers_.size()) {
+    if (!IsOpen() || layer_slot < 0 || static_cast<size_t>(layer_slot) >= layers_.size()) {
       throw std::invalid_argument("deepseek_v41 engram: invalid table state or layer_slot");
     }
     const int hd = layers_[static_cast<size_t>(layer_slot)].head_dim;
@@ -824,8 +926,7 @@ class EngramSsdTable {
     }
   }
 
-  int fd_ = -1;
-  uint64_t file_size_ = 0;
+  std::unordered_map<std::string, Shard> shards_;
   std::vector<LayerSlice> layers_;
   std::unique_ptr<RowIo> io_;
 };
