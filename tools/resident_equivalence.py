@@ -73,7 +73,7 @@ def snapshot(plan):
 def imports():
     return sorted({str(Path(path).resolve()) for module in tuple(sys.modules.values())
                    for path in (getattr(module, '__file__', None), getattr(module, '__cached__', None))
-                   if path and Path(path).is_file()})
+                   if isinstance(path, (str, os.PathLike)) and Path(path).is_file()})
 
 
 def prepare(args, root):
