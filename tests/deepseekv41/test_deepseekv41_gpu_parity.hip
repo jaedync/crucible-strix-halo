@@ -225,8 +225,6 @@ static void TestOperatorKernels(hipStream_t stream) {
       __half* d_m_xh_b = reinterpret_cast<__half*>(ma.AllocBytes(2u * I * 2u));
       float* d_pa_ex = reinterpret_cast<float*>(ma.AllocBytes(2u * O * 4u));
       float* d_pb_ex = reinterpret_cast<float*>(ma.AllocBytes(2u * O * 4u));
-      float* d_pa_st = reinterpret_cast<float*>(ma.AllocBytes(2u * O * 4u));
-      float* d_pb_st = reinterpret_cast<float*>(ma.AllocBytes(2u * O * 4u));
       hipLaunchKernelGGL(Dsv41MoeExl3InTransformKernel, dim3(1), dim3(256), 0, stream, d_exp, d_ids, d_x, 2, 2, I, 0,
                          d_m_xh_a, d_m_xh_b);
       gpu_detail::LaunchMoeExactForK(k, d_exp, d_ids, 2, d_m_xh_a, d_m_xh_b, I, O, 0, d_pa_ex, d_pb_ex, stream);
@@ -234,14 +232,7 @@ static void TestOperatorKernels(hipStream_t stream) {
       float* d_ob_ex = reinterpret_cast<float*>(ma.AllocBytes(2u * O * 4u));
       hipLaunchKernelGGL(Dsv41MoeExl3OutTransformKernel, dim3(1), dim3(256), 0, stream, d_exp, d_ids, d_pa_ex, d_pb_ex,
                          2, O, 1, 0, /*round_bf16=*/0, d_oa_ex, d_ob_ex);
-      if (k == 15) {
-        hipLaunchKernelGGL(Dsv41MoeStaggeredGemvKernel<15>, dim3(8), dim3(256), 0, stream, d_exp, d_ids, 2, d_m_xh_a,
-                           d_m_xh_b, I, O, 0, /*round_bf16=*/0, d_pa_st, d_pb_st);
-      } else {
-        hipLaunchKernelGGL(Dsv41MoeStaggeredGemvKernel<2>, dim3(8), dim3(256), 0, stream, d_exp, d_ids, 2, d_m_xh_a,
-                           d_m_xh_b, I, O, 0, /*round_bf16=*/0, d_pa_st, d_pb_st);
-      }
-      // Also test Wave 3 K-split R1 + on-GPU deduplicated Multi MoE kernels (S=2, duplicate experts [0, 0]).
+      // Test Wave 3/3.5 K-split R1 + on-GPU deduplicated Multi MoE kernels (S=2, duplicate experts [0, 0]).
       const int S_test = 2;
       float* d_pa_r1 = reinterpret_cast<float*>(ma.AllocBytes(static_cast<size_t>(S_test) * 2u * O * 4u));
       float* d_pb_r1 = reinterpret_cast<float*>(ma.AllocBytes(static_cast<size_t>(S_test) * 2u * O * 4u));
@@ -273,26 +264,21 @@ static void TestOperatorKernels(hipStream_t stream) {
       hipLaunchKernelGGL(Dsv41MoeExl3OutTransformKernel, dim3(1), dim3(256), 0, stream, d_exp, d_ids_dup, d_pa_r1,
                          d_pb_r1, 2, O, S_test, 0, /*round_bf16=*/0, d_oa_ml, d_ob_ml);
 
-      std::vector<float> pa_ex(2u * O), pb_ex(2u * O), pa_st(2u * O), pb_st(2u * O);
+      std::vector<float> pa_ex(2u * O), pb_ex(2u * O);
       std::vector<float> oa_r1(2u * O), ob_r1(2u * O), oa_ml(2u * O), ob_ml(2u * O);
       HIP_OK(hipMemcpyAsync(pa_ex.data(), d_oa_ex, pa_ex.size() * 4u, hipMemcpyDeviceToHost, stream));
       HIP_OK(hipMemcpyAsync(pb_ex.data(), d_ob_ex, pb_ex.size() * 4u, hipMemcpyDeviceToHost, stream));
-      HIP_OK(hipMemcpyAsync(pa_st.data(), d_pa_st, pa_st.size() * 4u, hipMemcpyDeviceToHost, stream));
-      HIP_OK(hipMemcpyAsync(pb_st.data(), d_pb_st, pb_st.size() * 4u, hipMemcpyDeviceToHost, stream));
       HIP_OK(hipMemcpyAsync(oa_r1.data(), d_oa_r1, oa_r1.size() * 4u, hipMemcpyDeviceToHost, stream));
       HIP_OK(hipMemcpyAsync(ob_r1.data(), d_ob_r1, ob_r1.size() * 4u, hipMemcpyDeviceToHost, stream));
       HIP_OK(hipMemcpyAsync(oa_ml.data(), d_oa_ml, oa_ml.size() * 4u, hipMemcpyDeviceToHost, stream));
       HIP_OK(hipMemcpyAsync(ob_ml.data(), d_ob_ml, ob_ml.size() * 4u, hipMemcpyDeviceToHost, stream));
       HIP_OK(hipStreamSynchronize(stream));
-      const float md_a = MaxAbsDiff(pa_ex.data(), pa_st.data(), pa_ex.size());
-      const float md_b = MaxAbsDiff(pb_ex.data(), pb_st.data(), pb_ex.size());
       const float md_r1a = MaxAbsDiff(pa_ex.data(), oa_r1.data(), pa_ex.size());
       const float md_r1b = MaxAbsDiff(pb_ex.data(), ob_r1.data(), pb_ex.size());
       const float md_mla = MaxAbsDiff(pa_ex.data(), oa_ml.data(), pa_ex.size());
       const float md_mlb = MaxAbsDiff(pb_ex.data(), ob_ml.data(), pb_ex.size());
-      if (!(md_a < 1e-4f && md_b < 1e-4f && md_r1a < 1e-4f && md_r1b < 1e-4f && md_mla < 1e-4f && md_mlb < 1e-4f)) {
-        std::fprintf(stderr, "FAIL MoeFast K=%d vs Exact: st=%g/%g r1=%g/%g ml=%g/%g\n", k, md_a, md_b, md_r1a, md_r1b,
-                     md_mla, md_mlb);
+      if (!(md_r1a < 1e-4f && md_r1b < 1e-4f && md_mla < 1e-4f && md_mlb < 1e-4f)) {
+        std::fprintf(stderr, "FAIL MoeFast K=%d vs Exact: r1=%g/%g ml=%g/%g\n", k, md_r1a, md_r1b, md_mla, md_mlb);
         ++g_failures;
       }
     }
@@ -1325,7 +1311,7 @@ int main() {
     TestFullModelParity(base / "exl3_k15", "exl3-k15-6L-engram-dspark", exact_mode, stream);
   }
 
-  // Case 3: Full 6-layer EXL3 mul1 K=2.0 routed experts (exercises Dsv41MoeStaggeredGemvKernel<2> & WMMA<2>).
+  // Case 3: Full 6-layer EXL3 mul1 K=2.0 routed experts (exercises Dsv41MoeFastGemvR1/Multi<2> & WMMA<2>).
   {
     test_util::SyntheticCkptOptions opt;
     opt.use_exl3 = true;
