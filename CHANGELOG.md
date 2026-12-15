@@ -3,6 +3,31 @@
 Releases are numbered `v0.<train>.<fix>`. This file lists the newest release first.
 The same text is in the notes of each release on GitHub.
 
+## v0.44.28 (2026-12-14)
+
+### DeepSeek-V4.1-Flash
+
+- On the 1017 EXL3 1.68 bpw checkpoint, cold prefill reached 475.2 tok/s at 16K and 450.6 tok/s at 64K.
+- One stream decoded at 21.9 / 20.8 tok/s with autoregressive (AR) decoding and 28.5 / 26.4 with DSpark 5 (greedy / sampled). See [measurements and rounding](docs/BENCHMARKS.md#deepseek-v41-flash-v04428).
+- The signed-byte WMMA indexer preserved the logits bit for bit. It reduced index time per 256 rows from 254.07 to 14.30 ms at 16K (17.77x). The attention core took 2.04 ms at 16K and 2.05 ms at 64K per decode step.
+- Prefill returns control after each chunk. HIP graphs cover one to six rows and use the live key count on replay.
+- The plugin fuses six Engram rows and uses a phase-matched 4/2 MoE split. It restores Engram history on rollback.
+- The server builds `engram_token_map` from the tokenizer for DSML tool calls.
+
+### Output projection and shared GPU code
+
+- All five plugins support `CRUCIBLE_HEAD_SCREEN`. A 2-bit projection selects blocks. The plugin scores those blocks again with the original EXL3 weights. Exact mode (`CRUCIBLE_EXACT=1`) and unsupported sampling settings use the full head. Set `CRUCIBLE_HEAD_SCREEN=0` to disable screening.
+- In paired runs, Qwen4 gained 12.5% with sampled AR and 15.5% with 16 greedy MTP-7 streams. Flash-Next gained 5.5% with greedy AR. Single-stream AR gained about 4.5% on Inkling-2-Mini Sage and 2.0% on GLM-5.3-Flash. DeepSeek screens eligible K=6 heads for greedy and bounded top-k requests.
+- The plugins share load, dot product, channel stagger and wave transform code in `engine/gfx1151/`. In isolation, the refactor preserved `.text` and `.rodata` byte for byte in all 81 GPU images.
+
+### Corrections
+
+- Flash-Next now uses the decode reduction order for exact loop verification at `T=2` with 16 or more packed rows.
+- The Rust memory planner includes runtime `--moe-top-k` overrides in the UMA budget.
+- The installer uses the default `python3` for updates when it meets the Python 3.12 minimum.
+- GLM-5.3 checks `NumericsExact()` before it uses WMMA for dense index projections.
+- `GdnVerifySplit` enforces `kSpecSpanMax` for each span independently of the replay row count.
+
 ## v0.44.27 (2026-12-14)
 
 Release v0.44.27 adds `DeepSeek-V4.1-Flash` (`libcrucible_deepseekv41.so`) as the fifth bundled Crucible model plugin. The release updates the installer, updater, and bundle verification bridge for five-plugin upgrades and rollbacks. The core engine (`engine/engine.hip`) and the four existing model plugins (`qwen4`, `flashnext`, `glm5next`, `inkling2`) stay unchanged from v0.44.26.
