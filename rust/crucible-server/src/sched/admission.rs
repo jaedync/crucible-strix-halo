@@ -103,6 +103,23 @@ mod tests {
     }
 
     #[test]
+    fn one_full_context_fits_the_pending_token_budget() {
+        use crate::sched::backend::EngineConfig;
+        let s = scripted();
+        for (context, limit) in [(262_144, 1_000_000), (1_048_576, 1_048_576)] {
+            let cfg = EngineConfig { context, ..Default::default() };
+            let shared = Shared::new(cfg, s.clock.clone(), s.sink.clone());
+            // A 48-token reply uses 47 slots after the prompt.
+            let turn = Reservation::new(&shared, context - 47).unwrap();
+            let tail = Reservation::new(&shared, limit - context + 47).unwrap();
+            assert!(Reservation::new(&shared, 1).is_err());
+            drop((turn, tail));
+            assert!(Reservation::new(&shared, limit).is_ok());
+            assert!(Reservation::new(&shared, limit + 1).is_err());
+        }
+    }
+
+    #[test]
     fn in_flight_slots_are_bounded_and_shutdown_rejects_late_publish() {
         let mut s = scripted();
         let shared = s.batch.shared.clone();

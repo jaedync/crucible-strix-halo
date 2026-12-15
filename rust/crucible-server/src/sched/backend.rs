@@ -585,13 +585,16 @@ pub struct Shared {
 impl Shared {
     pub fn new(config: EngineConfig, clock: Arc<dyn Clock>, sink: Arc<dyn LineSink>) -> Shared {
         let now = clock.monotonic();
+        // A single 1 Mi-token prompt must fit even when the queue is empty.
+        // Keep the decimal-million budget for smaller contexts.
+        let pending_limit = config.context.clamp(1_000_000, 1_048_576);
         Shared {
             config: std::sync::RwLock::new(config),
             closed: Event::new(),
             fatal: Mutex::new(None),
             jobs: BoundedQueue::new(64),
             owned: Mutex::new(IndexMap::new()),
-            admission: Mutex::new(Admission::new(1_000_000)),
+            admission: Mutex::new(Admission::new(pending_limit)),
             work_ready: Event::new(),
             trace: Trace::default(),
             watch: Mutex::new(Watch { last_event_at: now, ..Watch::default() }),
