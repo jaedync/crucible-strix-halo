@@ -50,8 +50,7 @@ class EngramPrefetchPool {
   void Stop() noexcept {
     if (Active()) {
       DrainAll();
-      generation_.store(kStop, std::memory_order_release);
-      generation_.notify_all();
+      Publish(kStop);
       for (auto& worker : workers_) worker.join();
       workers_.clear();
     }
@@ -86,8 +85,7 @@ class EngramPrefetchPool {
     count_ = count;
     pending_.store(static_cast<int>(workers_.size()), std::memory_order_relaxed);
     const auto last = generation_.load(std::memory_order_relaxed);
-    generation_.store(last == kStop - 1 ? 1 : last + 1, std::memory_order_release);
-    generation_.notify_all();
+    Publish(last == kStop - 1 ? 1 : last + 1);
   }
 
   const float* WaitSlot(int i) const {
@@ -112,6 +110,13 @@ class EngramPrefetchPool {
     std::atomic_flag failed{};
     std::exception_ptr error;
   };
+
+  void Publish(uint32_t generation) noexcept {
+    // libstdc++ 16 checks the waiter count before it wakes workers. Order that load after the store.
+    // With only release ordering, a worker can sleep on the old generation after this check.
+    generation_.store(generation, std::memory_order_seq_cst);
+    generation_.notify_all();
+  }
 
   static void WaitZero(const std::atomic<int>& counter) noexcept {
     int left = counter.load(std::memory_order_acquire);

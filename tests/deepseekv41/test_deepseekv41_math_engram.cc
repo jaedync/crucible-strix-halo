@@ -166,6 +166,14 @@ static void CheckPrefetch(const EngramSsdTable& table) {
   pool.EnqueuePass(std::vector<int64_t>(cols, 0), 1);
   CHECK(pool.WaitSlot(0)[0] == 1.0f);
 
+  // Publish a short pass as workers return to the generation wait. A missed wake blocks the next drain.
+  for (int pass = 0; pass < 2048; ++pass) {
+    const int64_t id = (pass & 1) ? 42 : 0;
+    pool.EnqueuePass(std::vector<int64_t>(cols, id), 1);
+    pool.DrainAll();
+    CHECK(pool.WaitSlot(0)[0] == (id == 42 ? 8.0f : 1.0f));
+  }
+
   std::mt19937 rng(41787);
   for (int pass = 0; pass < 256; ++pass) {
     if (pass % 31 == 0) pool.Start(&table, 1, cols, width);
