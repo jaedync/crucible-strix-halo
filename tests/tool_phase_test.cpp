@@ -233,6 +233,16 @@ void TestDraftBoundary() {
   Phases p;
   p.think_moe_top_k = 3;
   p.think_end_id = 9;
+  const Options greedy{.temperature = 0};
+  const auto close = p.Next(Phase::Thinking, p.think_end_id);
+  assert(PhaseAllowsDraftLead(greedy, p, Phase::Thinking, Phase::Thinking));
+  assert(!PhaseAllowsDraftLead(greedy, p, Phase::Thinking, close));
+  assert(PhaseAllowsDraftLead(greedy, p, close, close));
+  auto native = p;
+  native.think_moe_top_k = kTopK;
+  assert(PhaseAllowsDraftLead(greedy, native, Phase::Thinking, close));
+  native.output_sampling = Options{.temperature = 0.5};
+  assert(!PhaseAllowsDraftLead(greedy, native, Phase::Thinking, close));
   std::vector<int> draft{7,8,9,10};
   p.LimitDrafts(draft, Phase::Output, kTopK);
   assert(draft.size() == 4);

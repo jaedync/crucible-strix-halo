@@ -1661,6 +1661,7 @@ class BatchSpecDecoder : public BatchMtpSlots {
 #endif
     crucible::ScopedHeadScreenHint hs_scope(engine_, StateHeadScreenHint(s));
     const auto greedy = engine_.Forward(input.data(), int(input.size()), s.replay, 1, "", overlap ? s.mpos : -1);
+    const auto verified_phase = s.phase;
     auto output = Accept(s, 0, greedy, overlap);
     if (s.resumed && s.proposal.consumed) {
       ++s.resumed_steps;
@@ -1669,7 +1670,7 @@ class BatchSpecDecoder : public BatchMtpSlots {
       if (s.resumed_steps % 8 == 0) s.resumed = false;
     }
     s.lead = 0;
-    if (engine_.DraftLead()) Lead(s);
+    if (engine_.DraftLead() && crucible::PhaseAllowsDraftLead(s.sampling, s.phases, verified_phase, s.phase)) Lead(s);
     return output;
   }
   // CRUCIBLE_DRAFT_CHAIN lead: launches the first MTP pass of the next greedy Propose now (the step's tokens go to
@@ -1677,7 +1678,7 @@ class BatchSpecDecoder : public BatchMtpSlots {
   // the depth bound. The pass writes the MTP cache rows of the pending pairs, as the next Propose would; its choice
   // and its last stack (stk row kMaxRows) wait for GreedyDrafts. A step that never comes leaves only those rows.
   void Lead(State& s) {
-    if (s.mtp_off || s.mtp_needs_reset || s.spec <= 0 || s.ActiveSampling().HostDraw() || !s.proposal.consumed ||
+    if (s.mtp_off || s.mtp_needs_reset || s.spec <= 0 || !s.proposal.consumed ||
         s.ctoks.empty() || s.ctoks.size() > size_t(kMaxRows))
       return;
     const int rc = int(s.ctoks.size());

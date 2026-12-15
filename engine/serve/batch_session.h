@@ -124,6 +124,13 @@ inline std::string BatchReadyOutputSamplingField() {
   return R"(,"output_sampling":1,"tool_sampling":1,"think_moe_top_k_max":32)";
 }
 
+inline bool PhaseAllowsDraftLead(const sampling::Options& base, const sampling::Phases& phases,
+                                 sampling::Phase verified, sampling::Phase next) {
+  // The next pass binds the native router only after the current step returns.
+  return phases.RouteK(verified, kTopK, kTopK) == phases.RouteK(next, kTopK, kTopK) &&
+         !phases.Active(base, next).HostDraw();
+}
+
 inline HeadScreenHint PhaseHeadScreenHint(const sampling::Options& base, const sampling::Phases& phases,
                                           sampling::Phase phase) {
   auto hint = HeadScreenHint::kGreedy;
