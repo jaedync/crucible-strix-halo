@@ -208,6 +208,37 @@ fn deepseekv41_config_validation_and_family_discovery() {
 }
 
 #[test]
+fn deepseekv41_full_shard_admission_uses_available_memory() {
+    // The 18 Flash 1017 files include vision tensors and headers, even for a text request.
+    let dir = scratch("full-shards");
+    write_flash_ckpt(&dir, 123_739_918_197);
+    let fp = uma_fit::measure_checkpoint(&dir);
+    assert_eq!(fp.weights_bytes, 123_739_918_197);
+    let cfg = fp.deepseekv41_config.as_ref().unwrap();
+    let host = HostMemory {
+        mem_total_kb: Some(131_156_768),
+        mem_available_kb: Some(128_480_636),
+        kfd_gfx: vec!["gfx1151".into()],
+        class: MemoryClass::Full128G,
+    };
+    let budget = uma_fit::glm5next_budget_bytes(&host).unwrap();
+    let reserve = uma_fit::DEEPSEEKV41_RESERVE_MIB_128G as u64 * MIB;
+    for (slots, ctx, need) in [(4, 262_144, 131_875_720_821), (1, 1_048_576, 131_866_013_301)] {
+        let fit = |bytes| memory_fit::deepseekv41_fits_uma(bytes, fp.weights_bytes, reserve, cfg, slots, ctx, 0, true);
+        assert_eq!(fit(budget), Err(need));
+        assert_eq!(fit(125 * 1024 * MIB), Ok(need));
+    }
+    let fit = |rows| {
+        memory_fit::deepseekv41_layout_fits_uma(
+            budget, fp.weights_bytes, 4096 * MIB, cfg, 1, 1_048_576, 0, 0, 1, rows, true,
+        )
+    };
+    assert_eq!(fit(2048), Err(131_566_179_445));
+    assert!(fit(1920).is_ok());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn deepseekv41_128g_uma_fit_and_engram_ssd_exclusion() {
     let cfg = DeepseekV41Config::flash_41(false);
 

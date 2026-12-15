@@ -129,12 +129,17 @@ These totals include 122,782,549,664 bytes of text and DSpark weights and a 6 Gi
 | Prefill rows | Workspace (bytes) | 4 x 262,144 (bytes) | 1 x 1,048,576 (bytes) |
 |---:|---:|---:|---:|
 | 256 | 275,712,512 | 130,918,352,288 | 130,908,644,768 |
-| 1,024 | 1,021,577,216 | 131,701,965,728 | 131,692,257,184 |
+| 1,024 | 1,021,577,216 | 131,701,965,728 | 131,692,258,208 |
 | 2,048 | 2,034,233,344 | 132,764,953,504 | 132,755,245,984 |
 | 4,096 | 4,059,545,600 | 134,890,929,056 | 134,881,221,536 |
 
 At 125 GiB of usable RAM, both layouts fit with 2,048 prefill rows. Both exceed that budget at 4,096 rows.
 These are estimates for admission, not measured peaks.
+
+The CLI uses the smaller of total and available memory. It counts whole shard files when they are present.
+For the 1017 pack, the 18 files total 123,739,918,197 bytes, including vision tensors and headers.
+With those files, 256 prefill rows and a 6 GiB reserve, four 256K slots need 131,875,720,821 bytes.
+One 1M slot needs 131,866,013,301 bytes. Both fit at 125 GiB available. Both exceed a 122.5 GiB budget.
 
 The loader streams one shard at a time with at most 64 MiB of host staging.
 It uses `POSIX_FADV_DONTNEED` after upload. The 188.833 GiB Engram file stays on disk.
