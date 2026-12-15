@@ -728,7 +728,7 @@ mod tests {
     fn glm_fit_counts_shared_scratch_and_four_rollback_buffers() {
         let cfg = crate::cli::formats::Glm5NextConfig::flash_53(false);
         let slots = 4 * glm5next_stream_bytes(&cfg, 262_144, true);
-        let rollback = 4 * (81_330_176 + 11 * (4096 + 512)) + 4096 * 4;
+        let rollback = 2 * 81_330_176 + 14 * 34 * (6 * 8192 * 4 + 256) + 16 * 11 * (4096 + 1280) + 4096 * 4;
         let minimum = slots + (2240 << 20) + 4 * rollback;
         let fit = |budget| glm5next_fits_uma(budget, 0, 0, &cfg, 4, 262_144, 0, true);
         let need = fit(u64::MAX).unwrap();

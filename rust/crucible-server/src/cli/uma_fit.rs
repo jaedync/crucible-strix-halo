@@ -574,6 +574,17 @@ pub fn glm5next_budget_bytes(host: &HostMemory) -> Option<u64> {
     [host.mem_total_kb, host.mem_available_kb].into_iter().flatten().min().map(|kb| kb.saturating_mul(1024))
 }
 
+// Match Glm5NextHeadQ2Bytes: one uint4 and one FP16 scale per 64 values, shared by all slots and MTP.
+pub(super) fn glm5next_head_bytes(cfg: &formats::Glm5NextConfig, run: memory_fit::GlmRun) -> u128 {
+    if run.exact || !(run.mtp || run.head_screen) {
+        return 0;
+    }
+    if cfg.hidden_size != 4096 || !(1..=262_144).contains(&cfg.vocab_size) || cfg.vocab_size % 128 != 0 {
+        return 0;
+    }
+    cfg.vocab_size as u128 * (cfg.hidden_size as u128 / 64) * (16 + 2)
+}
+
 fn recommend_glm5next_defaults(
     run: memory_fit::GlmRun,
     host: &HostMemory,

@@ -354,8 +354,8 @@ void RunGlm5NextRestoreVerifyStepTu(const Glm5NextKdaRollbackBuffer& rb, int ste
   Glm5NextRestoreVerifyStepGpu(rb, step_idx, st, trunk_h_at_step, stream);
 }
 
-void RunGlm5NextInitDraftHeadQ2Tu(Glm5NextDeviceWeights& dw, hipStream_t stream) {
-  InitGlm5NextDraftHeadQ2Gpu(dw, stream);
+void RunGlm5NextInitDraftHeadQ2Tu(Glm5NextDeviceWeights& dw, size_t host_free, hipStream_t stream) {
+  InitGlm5NextDraftHeadQ2Gpu(dw, host_free, stream);
 }
 
 // Kernel-table anchor referenced by glm5next_ffi.hip so the linker retains every glm5next gfx1151 kernel

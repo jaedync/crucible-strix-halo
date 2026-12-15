@@ -7,6 +7,7 @@
 #pragma once
 
 #include "../../exl3/decode_support.h"
+#include "../../exl3/head_screen_policy.h"
 #include "config.h"
 #include "geometry.h"
 #include "scratch_plan.h"
@@ -91,6 +92,7 @@ struct Glm5NextSlotStorageOptions {
   size_t mla_kv_elem_bytes = kDefaultMlaKvElemBytes;        // 1 (FP8 E4M3FN + FP32 scale) or 2 (BF16)
   size_t indexer_elem_bytes = kDefaultIndexerKeyElemBytes;  // 1 (FP8) or 2 (BF16) or 4 (FP32)
   bool include_mtp = true;
+  bool head_screen = true;
 };
 
 struct Glm5NextSlotMemoryBreakdown {
@@ -214,7 +216,29 @@ inline size_t ComputeGlm5NextDeviceStateAllocBytes(const Glm5NextConfig& cfg, in
 
 inline constexpr size_t kGlm5NextMaxImagePixels = 4194304;
 
+enum class Glm5NextHeadMode { kOff, kAuto, kOn };
+
+inline constexpr bool UseGlm5NextTargetHead(Glm5NextHeadMode mode, HeadScreenHint hint, int rows) {
+  if (mode == Glm5NextHeadMode::kOff || hint == HeadScreenHint::kExact || rows < 1 || rows > kHeadScreenMaxRows) {
+    return false;
+  }
+  // With a shared full projection, sparse K6 reads cost more at wide batches. The crossover depends on B.
+  constexpr int greedy_limit = 10, sampled_limit = 4;
+  return mode == Glm5NextHeadMode::kOn || rows <= (hint == HeadScreenHint::kGreedy ? greedy_limit : sampled_limit);
+}
+
+// The draft and target share one read-only table. Both reuse dead EXL3 workspace for block selection.
+inline constexpr size_t Glm5NextHeadQ2Bytes(int hidden, int vocab, bool exact) {
+  if (exact || hidden != 4096 || vocab <= 0 || vocab % 128 || vocab / 128 > kHeadScreenMaxBlocks) return 0;
+  return HeadScreenWeightBytes(hidden, vocab);
+}
+
+inline constexpr bool Glm5NextHeadFits(size_t device_free, size_t host_free, size_t bytes) {
+  return bytes && HeadScreenFitsMemory(device_free, host_free, bytes);
+}
+
 struct Glm5NextMemoryPlan {
+  size_t head_q2_bytes = 0;
   size_t weights_bytes = 0;
   size_t workspace_bytes = 0;
   size_t rollback_bytes = 0;
@@ -242,6 +266,9 @@ inline Glm5NextMemoryPlan PlanGlm5NextMemoryBytes(const Glm5NextConfig& cfg, siz
   const auto& g = cfg.geom;
   Glm5NextMemoryPlan plan;
   plan.weights_bytes = weights_bytes;
+  if (opts.include_mtp || opts.head_screen) {
+    plan.head_q2_bytes = Glm5NextHeadQ2Bytes(g.hidden_size, g.vocab_size, exact);
+  }
   plan.reserve_bytes = reserve_bytes;
   // DeviceState always allocates the configured draft KV, even when --no-mtp disables proposals.
   auto storage = opts;
@@ -282,6 +309,7 @@ inline Glm5NextMemoryPlan PlanGlm5NextMemoryBytes(const Glm5NextConfig& cfg, siz
   }
 
   size_t total = CheckedAddBytes(plan.weights_bytes, plan.workspace_bytes);
+  total = CheckedAddBytes(total, plan.head_q2_bytes);
   total = CheckedAddBytes(total, plan.rollback_bytes);
   total = CheckedAddBytes(total, plan.vision_workspace_bytes);
   total = CheckedAddBytes(total, plan.slots_total_bytes);

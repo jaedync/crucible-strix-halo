@@ -122,9 +122,10 @@ inline int QsaKvLayoutFromEnv() {
 }
 // Runtime CRUCIBLE_HEAD_SCREEN resolution: auto/unset/1 enables 2-bit EXL3 lm_head screening in numerics B,
 // 0 disables, and CRUCIBLE_EXACT=1 forces disabled unconditionally while still validating invalid values.
-inline bool HeadScreenFromEnv() {
+inline bool HeadScreenFromEnv(bool* forced = nullptr) {
   ValidateNumericsSwitches();
   const char* raw = NumericsEnv("CRUCIBLE_HEAD_SCREEN");
+  if (forced) *forced = raw && std::string_view(raw) == "1";
   return ResolveHeadScreenMode(raw, NumericsExact());
 }
 }  // namespace crucible

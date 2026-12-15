@@ -15,7 +15,20 @@ template<class F> void Reject(F run) {
   assert(rejected);
 }
 int main() {
+  for (const char* mode : {"0", "1", "auto"}) {
+    setenv("CRUCIBLE_HEAD_SCREEN", mode, 1);
+    unsetenv("CRUCIBLE_EXACT");
+    bool forced = false;
+    assert(HeadScreenFromEnv(&forced) == (std::strcmp(mode, "0") != 0));
+    assert(forced == (std::strcmp(mode, "1") == 0));
+    setenv("CRUCIBLE_EXACT", "1", 1);
+    assert(!HeadScreenFromEnv(&forced) && !forced);
+  }
+  setenv("CRUCIBLE_HEAD_SCREEN", "invalid", 1);
+  Reject([] { (void)HeadScreenFromEnv(); });
+  unsetenv("CRUCIBLE_HEAD_SCREEN");
   unsetenv("CRUCIBLE_EXACT");
+  assert(HeadScreenFromEnv());
   setenv("CRUCIBLE_TEST_SWITCH","1",1);
   setenv("CRUCIBLE_TEST_INT","0",1);
   setenv("CRUCIBLE_TEST_LANDED","0",1);

@@ -1811,14 +1811,13 @@ __global__ void __launch_bounds__(256) Glm5NextSharedGateUpStagB128K6Kernel(
 }
 
 // ---------------------------------------------------------------------------
-// GPU-quantized 2-bit coarse MTP draft head + exact K=6 top-8 block rescore!
-// Drafts only (off under CRUCIBLE_EXACT=1): cuts 476 MB lm_head draft sweep 2.8x while target verify stays exact K=6.
+// Shared Hadamard-domain Q2 table. The draft and the target rescore different numbers of K6 blocks.
 // ---------------------------------------------------------------------------
 inline constexpr int kGlm5DraftQ2TopBlocks = 8;
 
 __global__ void __launch_bounds__(256) Glm5NextBuildDraftHeadQ2Kernel(
     const uint32_t* __restrict__ tiles, const __half* __restrict__ svh,
-    int vocab_size, uint4* __restrict__ out_words, __half* __restrict__ out_scales) {
+    int vocab_size, uint4* __restrict__ out_words, __half* __restrict__ out_scales, bool front = false) {
   constexpr int kH = 4096;
   constexpr int kA = kH / 16;   // 256
   constexpr int kT = 48;        // K=6 dwords/tile
@@ -1913,7 +1912,11 @@ __global__ void __launch_bounds__(256) Glm5NextBuildDraftHeadQ2Kernel(
         const int sh = (c & 1) * 16 + jj * 2;
         w4[wi] |= qv << sh;
       }
-      const size_t row_idx = static_cast<size_t>(g * 128 + tid) * kGroups + static_cast<size_t>(grp);
+      // The target reads two groups for each 16-token tile in one wave. Preserve the draft-only layout on rollback.
+      const int row = g * 128 + tid;
+      const size_t row_idx = front ? (size_t(grp >> 1) * (vocab_size >> 4) + (row >> 4)) * 32u +
+                                         (grp & 1) * 16 + (row & 15)
+                                   : size_t(row) * kGroups + grp;
       out_words[row_idx] = make_uint4(w4[0], w4[1], w4[2], w4[3]);
       out_scales[row_idx] = __float2half(best_s);
     }
@@ -2101,7 +2104,7 @@ __global__ void __launch_bounds__(256) Glm5NextDraftQ2ArgmaxKernel(
 }
 
 __global__ void __launch_bounds__(32) Glm5NextDraftQ2TopKBlocksKernel(
-    const float* __restrict__ maxima, int n_blocks, int* __restrict__ chosen) {
+    const float* __restrict__ maxima, int n_blocks, int* __restrict__ chosen, int blocks = kGlm5DraftQ2TopBlocks) {
   __shared__ float s_m[2048];
   __shared__ uint8_t s_used[2048];
   const int r = static_cast<int>(blockIdx.x);
@@ -2112,7 +2115,7 @@ __global__ void __launch_bounds__(32) Glm5NextDraftQ2TopKBlocksKernel(
     s_used[j] = 0u;
   }
   __syncthreads();
-  for (int slot = 0; slot < kGlm5DraftQ2TopBlocks; ++slot) {
+  for (int slot = 0; slot < blocks; ++slot) {
     float bv = -INFINITY;
     int bi = -1;
     for (int j = lane; j < nb; j += 32) {
@@ -2134,7 +2137,7 @@ __global__ void __launch_bounds__(32) Glm5NextDraftQ2TopKBlocksKernel(
       }
     }
     if (lane == 0) {
-      chosen[r * kGlm5DraftQ2TopBlocks + slot] = bi;
+      chosen[r * blocks + slot] = bi;
       if (bi >= 0) s_used[bi] = 1u;
     }
     __syncthreads();
@@ -2149,11 +2152,12 @@ __global__ void __launch_bounds__(256) Glm5NextDraftQ2RescoreK6Kernel(
   const int slot = static_cast<int>(blockIdx.x);
   const int s = static_cast<int>(blockIdx.y);
   const int r = static_cast<int>(blockIdx.z);
-  const int g = chosen[r * kGlm5DraftQ2TopBlocks + slot];
+  const int blocks = static_cast<int>(gridDim.x);
+  const int g = chosen[r * blocks + slot];
   if (g < 0 || g * 128 >= vocab_size) return;
 
   constexpr int kS = 4;
-  const int done_idx = r * kGlm5DraftQ2TopBlocks + slot;
+  const int done_idx = r * blocks + slot;
   float* part_slot = partial + static_cast<size_t>(done_idx) * static_cast<size_t>(kS) * 128u;
 
   const int tid = static_cast<int>(threadIdx.x);

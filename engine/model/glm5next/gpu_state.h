@@ -510,6 +510,13 @@ struct Glm5NextKdaRollbackBuffer : Glm5NextRollbackLayout {
 // Shared activation + EXL3 workspace for Glm5NextGpuModel prefill/decode/MTP passes.
 struct Glm5NextDeviceWorkspace {
   Glm5NextConfig cfg;
+  // Only the batch-v1 step scope can opt in. Prefill, prefix snapshots and direct logits use the full head.
+  HeadScreenHint head_screen_hint = HeadScreenHint::kExact;
+  HeadScreenHint SetHeadScreenHint(HeadScreenHint hint) noexcept {
+    const auto previous = head_screen_hint;
+    head_screen_hint = hint;
+    return previous;
+  }
   int max_r = 0;
   int max_logit_rows = 0;
   uint8_t* base = nullptr;

@@ -13,6 +13,7 @@
 #include "cpu_ref.h"
 #include "draft_chain.h"
 #include "gpu_exl3_kernels.h"
+#include "gpu_head_screen.h"
 #include "gpu_kda_kernels.h"
 #include "gpu_kda_wy.h"
 #include "gpu_mhc_kernels.h"
@@ -1999,44 +2000,9 @@ inline void RunMtpWarmBatchGpu(const Glm5NextDeviceWeights& dw, Glm5NextDeviceSt
   }
 }
 
-inline bool LaunchGlm5NextDraftHeadQ2(const Glm5NextDeviceWeights& dw, const float* d_in_txh, int B, int vocab_size,
-                                      float* d_logits_txv, Glm5NextExl3Scratch& sc, hipStream_t stream) {
-  if (crucible::NumericsExact() || dw.draft_head_q2_vocab != vocab_size || !dw.draft_head_q2_words ||
-      B < 1 || B > 4 || !sc.xh || !sc.partial || !sc.done) {
-    return false;
-  }
-  const auto& lm = dw.lm_head;
-  const int n_blocks = vocab_size / 128;
-  if (static_cast<size_t>(B * kGlm5DraftQ2TopBlocks * 4) * 128u > sc.partial_elems) return false;
-  const int in_waves = B * (lm.in_dim / 128);
-  hipLaunchKernelGGL(Glm5NextExl3InDirectKernel, dim3(static_cast<unsigned>((in_waves + 7) / 8)), dim3(256), 0, stream,
-                     d_in_txh, lm.suh, sc.xh, B, lm.in_dim);
-  const size_t lds_q2 = static_cast<size_t>(B) * 8192u;
-  if (B == 1) {
-    hipLaunchKernelGGL(Glm5NextDraftQ2GemvKernel<1>, dim3(static_cast<unsigned>(n_blocks)), dim3(256), lds_q2, stream,
-                       dw.draft_head_q2_words, dw.draft_head_q2_scales, sc.xh, vocab_size, d_logits_txv,
-                       dw.draft_head_q2_maxima);
-  } else if (B == 2) {
-    hipLaunchKernelGGL(Glm5NextDraftQ2GemvKernel<2>, dim3(static_cast<unsigned>(n_blocks)), dim3(256), lds_q2, stream,
-                       dw.draft_head_q2_words, dw.draft_head_q2_scales, sc.xh, vocab_size, d_logits_txv,
-                       dw.draft_head_q2_maxima);
-  } else if (B == 3) {
-    hipLaunchKernelGGL(Glm5NextDraftQ2GemvKernel<3>, dim3(static_cast<unsigned>(n_blocks)), dim3(256), lds_q2, stream,
-                       dw.draft_head_q2_words, dw.draft_head_q2_scales, sc.xh, vocab_size, d_logits_txv,
-                       dw.draft_head_q2_maxima);
-  } else {
-    hipLaunchKernelGGL(Glm5NextDraftQ2GemvKernel<4>, dim3(static_cast<unsigned>(n_blocks)), dim3(256), lds_q2, stream,
-                       dw.draft_head_q2_words, dw.draft_head_q2_scales, sc.xh, vocab_size, d_logits_txv,
-                       dw.draft_head_q2_maxima);
-  }
-  hipLaunchKernelGGL(Glm5NextDraftQ2TopKBlocksKernel, dim3(static_cast<unsigned>(B)), dim3(32), 0, stream,
-                     dw.draft_head_q2_maxima, n_blocks, dw.draft_head_q2_chosen);
-  hipLaunchKernelGGL(Glm5NextDraftQ2RescoreK6Kernel,
-                     dim3(static_cast<unsigned>(kGlm5DraftQ2TopBlocks), 4u, static_cast<unsigned>(B)), dim3(256), 2048u,
-                     stream, lm.tiles, lm.svh, sc.xh, dw.draft_head_q2_chosen, sc.partial, sc.done, d_logits_txv,
-                     lm.in_dim, vocab_size);
-  HIP_OK(hipGetLastError());
-  return true;
+inline bool LaunchGlm5NextDraftHeadQ2(const Glm5NextDeviceWeights& dw, const float* input, int rows, int vocab,
+                                      float* logits, Glm5NextExl3Scratch& sc, hipStream_t stream) {
+  return LaunchGlm5NextHeadQ2(dw, input, rows, vocab, logits, sc, stream, kGlm5DraftQ2TopBlocks);
 }
 
 inline bool RunMtpStepCoreGpu(const Glm5NextDeviceWeights& dw, Glm5NextDeviceState& st, const float* d_h_prev,
@@ -2696,14 +2662,14 @@ inline void Glm5NextForwardTokensCoreGpu(const Glm5NextDeviceWeights& dw, const 
       const int logit_rows = last_row_only ? 1 : T;
       const float* lm_src =
           last_row_only ? (ws.mtp_trunk_h + static_cast<size_t>(T - 1) * static_cast<size_t>(H)) : ws.mtp_trunk_h;
-      LaunchGlm5NextLinear(dw.lm_head, lm_src, logit_rows, g.vocab_size, ws.logits, ws.exl3, s, exact_decode_pass);
+      detail::LaunchTargetHead(dw, lm_src, logit_rows, ws, s, exact_decode_pass);
     } else {
       hipLaunchKernelGGL(Glm5NextRmsNormKernel, dim3(1), dim3(256), 0, s,
                          ws.mtp_trunk_h + static_cast<size_t>(T - 1) * static_cast<size_t>(H), dw.final_norm, 1, H,
                          g.rms_norm_eps, ws.sub_norm);
       HIP_OK(hipMemcpyAsync(st.last_hidden, ws.sub_norm, static_cast<size_t>(H) * sizeof(float),
                             hipMemcpyDeviceToDevice, s));
-      LaunchGlm5NextLinear(dw.lm_head, ws.sub_norm, 1, g.vocab_size, ws.logits, ws.exl3, s, exact_decode_pass);
+      detail::LaunchTargetHead(dw, ws.sub_norm, 1, ws, s, exact_decode_pass);
     }
     prof.Stop(prof.head_ms);
   };
@@ -2711,7 +2677,7 @@ inline void Glm5NextForwardTokensCoreGpu(const Glm5NextDeviceWeights& dw, const 
   if (can_use_graph) {
     const bool use_splitk_graph = (!crucible::NumericsExact() && (dev_pos_sparse || (pos0 + T >= 512)));
     const int gkey_t = T | (need_all_norm ? 0x100 : 0) | (dev_pos_sparse ? 0x200 : 0) |
-                       (use_splitk_graph ? 0x400 : 0);
+                       (use_splitk_graph ? 0x400 : 0) | (static_cast<int>(ws.head_screen_hint) << 11);
     const void* abl_key = abl.Active() ? static_cast<const void*>(abl.abl) : nullptr;
     hipGraphExec_t exec = ws.FindDecodeGraph(st.state_uid, &dw, verify_snap, gkey_t, last_row_only, abl_key);
     if (!exec) {
@@ -3116,7 +3082,7 @@ inline void Glm5NextForwardBatchedDecodeCoreGpu(const Glm5NextDeviceWeights& dw,
                           ws.mtp_trunk_h + static_cast<size_t>(b) * static_cast<size_t>(H),
                           static_cast<size_t>(H) * sizeof(float), hipMemcpyDeviceToDevice, stream));
   }
-  LaunchGlm5NextLinear(dw.lm_head, ws.mtp_trunk_h, B, g.vocab_size, ws.logits, ws.exl3, stream, exact_decode);
+  detail::LaunchTargetHead(dw, ws.mtp_trunk_h, B, ws, stream, exact_decode);
 
   if (out_argmax) {
     out_argmax->resize(static_cast<size_t>(B));
@@ -3729,7 +3695,7 @@ inline void Glm5NextForwardBatchedVerifyCoreGpu(
                           ws.mtp_trunk_h + static_cast<size_t>(tail_row) * static_cast<size_t>(H),
                           static_cast<size_t>(H) * sizeof(float), hipMemcpyDeviceToDevice, stream));
   }
-  LaunchGlm5NextLinear(dw.lm_head, ws.mtp_trunk_h, T_tot, g.vocab_size, ws.logits, ws.exl3, stream, exact_decode);
+  detail::LaunchTargetHead(dw, ws.mtp_trunk_h, T_tot, ws, stream, exact_decode);
   prof.Stop(prof.head_ms);
 
   if (out_argmax) {
@@ -3906,7 +3872,7 @@ inline Glm5NextMtpDraftChainResult Glm5NextProposeMtpDraftChainWithProbsGpu(
     }
     if (used_q2) {
       hipLaunchKernelGGL(Glm5NextDraftQ2ArgmaxKernel, dim3(1), dim3(256), 0, stream, ws.logits,
-                         dw.draft_head_q2_chosen, 1, g.vocab_size, ws.d_tokens + (j + 1),
+                         detail::HeadQ2Chosen(ws.exl3, 1), 1, g.vocab_size, ws.d_tokens + (j + 1),
                          compute_probs ? (ws.d_argmax_prob + j) : nullptr);
     } else {
       hipLaunchKernelGGL(Glm5NextArgmaxRowsKernel, dim3(1), dim3(256), 0, stream, ws.logits, 1, g.vocab_size,
@@ -4175,7 +4141,7 @@ inline Glm5NextMtpDraftBatchChainResult Glm5NextProposeMtpDraftBatchChainWithPro
                          g.vocab_size, d_nxt_tok, d_nxt_prob);
     } else {
       hipLaunchKernelGGL(Glm5NextDraftQ2ArgmaxKernel, dim3(static_cast<unsigned>(B)), dim3(256), 0, stream, ws.logits,
-                         dw.draft_head_q2_chosen, B, g.vocab_size, d_nxt_tok, d_nxt_prob);
+                         detail::HeadQ2Chosen(ws.exl3, B), B, g.vocab_size, d_nxt_tok, d_nxt_prob);
     }
     detail::ApplyDraftSelectors(selectors, size_t(j), g.vocab_size, ws.logits, d_nxt_tok, d_nxt_prob,
                                 draft_logits, stream);
@@ -4207,44 +4173,37 @@ inline Glm5NextMtpDraftBatchChainResult Glm5NextProposeMtpDraftBatchChainWithPro
   return res;
 }
 
-inline void InitGlm5NextDraftHeadQ2Gpu(Glm5NextDeviceWeights& dw, hipStream_t stream = nullptr) {
-  if (crucible::NumericsExact() || dw.draft_head_q2_vocab > 0) return;
+inline void InitGlm5NextDraftHeadQ2Gpu(Glm5NextDeviceWeights& dw, size_t host_free, hipStream_t stream) {
   const auto& lm = dw.lm_head;
-  if (!lm.IsExl3() || lm.k != 6 || lm.in_dim != 4096 || (lm.out_dim % 128) != 0 || lm.bias != nullptr) return;
-  const int V = lm.out_dim;
-  const int n_blocks = V / 128;
-  if (n_blocks <= 0 || n_blocks > 2048) return;
-  const size_t words_bytes = CheckedMulBytes(static_cast<size_t>(V) * 64u, sizeof(uint4));
-  const size_t scales_bytes = CheckedMulBytes(static_cast<size_t>(V) * 64u, sizeof(__half));
-  const size_t max_bytes = CheckedMulBytes(16u * static_cast<size_t>(n_blocks), sizeof(float));
-  const size_t chosen_bytes = CheckedMulBytes(16u * static_cast<size_t>(kGlm5DraftQ2TopBlocks), sizeof(int));
-  const size_t total = Align256(words_bytes) + Align256(scales_bytes) + Align256(max_bytes) + Align256(chosen_bytes);
-  size_t free_b = 0, tot_b = 0;
-  if (hipMemGetInfo(&free_b, &tot_b) != hipSuccess || free_b < total + (512ull << 20)) return;
-  try {
-    dw.arena_draft_q2 = Glm5NextDeviceArena(total);
-    uint8_t* p = dw.arena_draft_q2.base;
-    dw.draft_head_q2_words = reinterpret_cast<uint4*>(p);
-    p += Align256(words_bytes);
-    dw.draft_head_q2_scales = reinterpret_cast<__half*>(p);
-    p += Align256(scales_bytes);
-    dw.draft_head_q2_maxima = reinterpret_cast<float*>(p);
-    p += Align256(max_bytes);
-    dw.draft_head_q2_chosen = reinterpret_cast<int*>(p);
-    hipLaunchKernelGGL(Glm5NextBuildDraftHeadQ2Kernel, dim3(static_cast<unsigned>(n_blocks)), dim3(256), 0, stream,
-                       lm.tiles, lm.svh, V, dw.draft_head_q2_words, dw.draft_head_q2_scales);
-    HIP_OK(hipStreamSynchronize(stream));
-    dw.draft_head_q2_vocab = V;
-    std::fprintf(stderr, "glm5next draft head q2: %d tokens, %.2f MB coarse copy, %d blocks rescored\n",
-                 V, static_cast<double>(words_bytes + scales_bytes) / 1e6, kGlm5DraftQ2TopBlocks);
-  } catch (...) {
-    dw.arena_draft_q2.Release();
-    dw.draft_head_q2_words = nullptr;
-    dw.draft_head_q2_scales = nullptr;
-    dw.draft_head_q2_maxima = nullptr;
-    dw.draft_head_q2_chosen = nullptr;
-    dw.draft_head_q2_vocab = 0;
+  if (dw.draft_head_q2_vocab || !lm.IsExl3() || lm.k != 6 || lm.bias || !lm.suh || !lm.svh) return;
+  const size_t bytes = Glm5NextHeadQ2Bytes(lm.in_dim, lm.out_dim, NumericsExact());
+  if (!bytes) return;
+  size_t free_b = 0, total = 0;
+  HIP_OK(hipMemGetInfo(&free_b, &total));
+  if (!Glm5NextHeadFits(free_b, host_free, bytes)) return;
+  // UMA availability can change between the check and the allocation. Only OOM is a safe fallback.
+  Glm5NextDeviceArena table;
+  const auto status = hipMalloc(&table.base, bytes);
+  if (status == hipErrorOutOfMemory) {
+    const auto pending = hipGetLastError();
+    if (pending != hipErrorOutOfMemory) HIP_OK(pending);
+    return;
   }
+  HIP_OK(status);
+  table.capacity = bytes;
+  const size_t groups = static_cast<size_t>(lm.out_dim) * (lm.in_dim / kHeadScreenGroupSize);
+  auto* words = reinterpret_cast<uint4*>(table.AllocBytes(groups * sizeof(uint4)));
+  auto* scales = reinterpret_cast<__half*>(table.AllocBytes(groups * sizeof(__half)));
+  hipLaunchKernelGGL(Glm5NextBuildDraftHeadQ2Kernel, dim3(lm.out_dim / 128), dim3(256), 0, stream,
+                     lm.tiles, lm.svh, lm.out_dim, words, scales, dw.FrontQ2());
+  HIP_OK(hipGetLastError());
+  HIP_OK(hipStreamSynchronize(stream));
+  dw.arena_draft_q2 = std::move(table);
+  dw.draft_head_q2_words = words;
+  dw.draft_head_q2_scales = scales;
+  dw.draft_head_q2_vocab = lm.out_dim;
+  std::fprintf(stderr, "glm5next Q2 head: %d tokens, %.2f MB, target screen %s\n", lm.out_dim,
+               static_cast<double>(bytes) / 1e6, dw.FrontQ2() ? "on" : "off");
 }
 
 // Zero-trunk-replay RestoreVerifyStep for k in 1..15 (0-ULP bit-exact!):
