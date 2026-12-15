@@ -337,10 +337,7 @@ inline int GroupedWidth(const std::vector<Dsv41DeviceExpert>& experts, bool all_
 
 inline void RunGroupedMoe(int k, const Dsv41DeviceExpert* experts, int n_experts, int slots, int topk,
                           int H, int I, float limit, const float* src, Dsv41DeviceWorkspace& ws, hipStream_t stream) {
-  // At 2K rows on Flash each expert gets 32 slots on average. A 64-row tile
-  // avoids a second weight read for the experts just above that average.
-  const bool wide = (k == 15 || k == 2) && slots >= kDsv41RouteRows * n_experts;
-  const int height = wide ? 2 * kDsv41RouteRows : kDsv41RouteRows;
+  const int height = Dsv41RouteHeight(k, slots, n_experts);
   const int capacity = Dsv41RouteTileCapacity(slots, n_experts, height);
   hipLaunchKernelGGL(Dsv41GroupRoutesKernel, dim3(1), dim3(256), 0, stream, ws.moe_topk_ids, slots, n_experts,
                      ws.moe_wmma_order, ws.moe_wmma_buckets, capacity, height);
@@ -349,11 +346,15 @@ inline void RunGroupedMoe(int k, const Dsv41DeviceExpert* experts, int n_experts
     const dim3 grid(cols / 128, capacity);
     auto launch = [&]<int K>() {
       if constexpr (K == 15 || K == 2) {
-        if (wide) {
-          hipLaunchKernelGGL((Dsv41RouteProjectKernel<K, 64>), grid, dim3(128), 0, stream, experts,
+        auto project_tile = [&]<int Height>() {
+          hipLaunchKernelGGL((Dsv41RouteProjectKernel<K, Height>), grid, dim3(128), 0, stream, experts,
                              ws.moe_wmma_buckets, ws.moe_wmma_order, x, slots, kind, dst);
-          return;
+        };
+        if (height == 128) return project_tile.template operator()<128>();
+        if constexpr (K == 15) {
+          if (height == 96) return project_tile.template operator()<96>();
         }
+        if (height == 64) return project_tile.template operator()<64>();
       }
       hipLaunchKernelGGL(Dsv41RouteProjectKernel<K>, grid, dim3(128), 0, stream, experts, ws.moe_wmma_buckets,
                          ws.moe_wmma_order, x, slots, kind, dst);
@@ -1840,31 +1841,44 @@ class DeepseekV41GpuModel {
           float* sc_st = st.comp_score_state[static_cast<size_t>(shared_kv_src_slot)];
           const size_t row_b = static_cast<size_t>(HD) * sizeof(float);
           const size_t st_b = static_cast<size_t>(ratio) * static_cast<size_t>(HD) * sizeof(float);
-          for (int t = 0; t < seqlen; ++t) {
-            const int pos = start_pos + t;
-            const int slot = pos % ratio;
-            HIP_OK(hipMemcpyAsync(kv_st + static_cast<size_t>(slot) * static_cast<size_t>(HD),
-                                  ws_.comp_kv_tmp + static_cast<size_t>(t) * static_cast<size_t>(HD), row_b,
-                                  hipMemcpyDeviceToDevice, stream));
-            HIP_OK(hipMemcpyAsync(sc_st + static_cast<size_t>(slot) * static_cast<size_t>(HD),
-                                  ws_.comp_sc_tmp + static_cast<size_t>(t) * static_cast<size_t>(HD), row_b,
-                                  hipMemcpyDeviceToDevice, stream));
-            if (rb != nullptr) {
-              HIP_OK(hipMemcpyAsync(
-                  rb->step_comp_kv[static_cast<size_t>(shared_kv_src_slot)] +
-                      static_cast<size_t>(t) * static_cast<size_t>(ratio) * static_cast<size_t>(HD),
-                  kv_st, st_b, hipMemcpyDeviceToDevice, stream));
-              HIP_OK(hipMemcpyAsync(
-                  rb->step_comp_sc[static_cast<size_t>(shared_kv_src_slot)] +
-                      static_cast<size_t>(t) * static_cast<size_t>(ratio) * static_cast<size_t>(HD),
-                  sc_st, st_b, hipMemcpyDeviceToDevice, stream));
-            }
-            if (((pos + 1) % ratio) == 0) {
-              if (n_new_groups == 0) first_new_group = pos / ratio;
-              hipLaunchKernelGGL(Dsv41CompressorPoolKernel, dim3(1), dim3(256), 0, stream, kv_st, sc_st,
-                                 dl.compressor.norm_weight, 1, ratio, HD, g.rms_norm_eps, 1,
-                                 ws_.comp_latents + static_cast<size_t>(n_new_groups) * static_cast<size_t>(HD));
-              ++n_new_groups;
+          // Complete groups are independent. Only a partial group or rollback
+          // needs the intermediate state after each token.
+          if (!rb && !limit && !exact_mode && seqlen > 8 && start_pos % ratio == 0 && seqlen % ratio == 0) {
+            n_new_groups = seqlen / ratio;
+            const size_t last = static_cast<size_t>(seqlen - ratio) * HD;
+            HIP_OK(hipMemcpyAsync(kv_st, ws_.comp_kv_tmp + last, st_b, hipMemcpyDeviceToDevice, stream));
+            HIP_OK(hipMemcpyAsync(sc_st, ws_.comp_sc_tmp + last, st_b, hipMemcpyDeviceToDevice, stream));
+            hipLaunchKernelGGL(Dsv41CompressorPoolKernel, dim3(n_new_groups), dim3(256), 0, stream,
+                               ws_.comp_kv_tmp, ws_.comp_sc_tmp, dl.compressor.norm_weight, n_new_groups, ratio,
+                               HD, g.rms_norm_eps, 1, ws_.comp_latents);
+            gpu_detail::CheckLaunch("CompressorPool");
+          } else {
+            for (int t = 0; t < seqlen; ++t) {
+              const int pos = start_pos + t;
+              const int slot = pos % ratio;
+              HIP_OK(hipMemcpyAsync(kv_st + static_cast<size_t>(slot) * static_cast<size_t>(HD),
+                                    ws_.comp_kv_tmp + static_cast<size_t>(t) * static_cast<size_t>(HD), row_b,
+                                    hipMemcpyDeviceToDevice, stream));
+              HIP_OK(hipMemcpyAsync(sc_st + static_cast<size_t>(slot) * static_cast<size_t>(HD),
+                                    ws_.comp_sc_tmp + static_cast<size_t>(t) * static_cast<size_t>(HD), row_b,
+                                    hipMemcpyDeviceToDevice, stream));
+              if (rb != nullptr) {
+                HIP_OK(hipMemcpyAsync(
+                    rb->step_comp_kv[static_cast<size_t>(shared_kv_src_slot)] +
+                        static_cast<size_t>(t) * static_cast<size_t>(ratio) * static_cast<size_t>(HD),
+                    kv_st, st_b, hipMemcpyDeviceToDevice, stream));
+                HIP_OK(hipMemcpyAsync(
+                    rb->step_comp_sc[static_cast<size_t>(shared_kv_src_slot)] +
+                        static_cast<size_t>(t) * static_cast<size_t>(ratio) * static_cast<size_t>(HD),
+                    sc_st, st_b, hipMemcpyDeviceToDevice, stream));
+              }
+              if (((pos + 1) % ratio) == 0) {
+                if (n_new_groups == 0) first_new_group = pos / ratio;
+                hipLaunchKernelGGL(Dsv41CompressorPoolKernel, dim3(1), dim3(256), 0, stream, kv_st, sc_st,
+                                   dl.compressor.norm_weight, 1, ratio, HD, g.rms_norm_eps, 1,
+                                   ws_.comp_latents + static_cast<size_t>(n_new_groups) * static_cast<size_t>(HD));
+                ++n_new_groups;
+              }
             }
           }
         }
@@ -2017,9 +2031,13 @@ class DeepseekV41GpuModel {
       gpu_detail::RunSplitAttention(ws_.q, win_bank_ptr, win_bank_len, comp_bank, dl.attn_sink, ws_.attn_idxs,
                                     seqlen, NH, n_topk_total, attn_scale, ws_.exl3_part_a, ws_.attn_o, stream, live_count);
     } else if (flash && NH % 32 == 0 && seqlen >= 6 && n_topk_total >= 256 && n_topk_total <= max_split_keys) {
-      hipLaunchKernelGGL(Dsv41SparseAttnSplitWmmaKernel<32>, dim3(NH / 32, seqlen), dim3(512), 0, stream,
-                         ws_.q, win_bank_ptr, win_bank_len, comp_bank, dl.attn_sink, ws_.attn_idxs, seqlen, NH, HD,
-                         n_topk_total, attn_scale, 1, ws_.attn_o, live_count);
+      auto launch = [&]<bool Prefill>() {
+        hipLaunchKernelGGL((Dsv41SparseAttnSplitWmmaKernel<32, Prefill>), dim3(NH / 32, seqlen), dim3(512), 0, stream,
+                           ws_.q, win_bank_ptr, win_bank_len, comp_bank, dl.attn_sink, ws_.attn_idxs, seqlen, NH, HD,
+                           n_topk_total, attn_scale, 1, ws_.attn_o, live_count);
+      };
+      if (seqlen > 8) launch.template operator()<true>();
+      else launch.template operator()<false>();
       gpu_detail::CheckLaunch("Flash32");
     } else if (flash) {
       hipLaunchKernelGGL(Dsv41SparseAttnSplitWmmaKernel<16>,

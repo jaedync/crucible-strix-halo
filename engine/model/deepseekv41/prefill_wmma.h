@@ -9,6 +9,15 @@ namespace crucible::deepseekv41 {
 constexpr int kDsv41RouteRows = 32;
 constexpr int kDsv41RouteExperts = 512;  // Dsv41MoeGateKernel's score array
 
+// Each extra 16 rows reuses the decoded fragment, but consumes eight more
+// accumulators per column tile. Use the largest tile only for a busy grid.
+inline int Dsv41RouteHeight(int k, int slots, int experts) {
+  if (k != 15 && k != 2) return kDsv41RouteRows;
+  if (slots >= 64 * experts) return 128;
+  if (slots >= 32 * experts) return k == 15 ? 96 : 64;
+  return kDsv41RouteRows;
+}
+
 // The first tile for each active expert needs one row. Additional tiles need a full tile of rows.
 inline int Dsv41RouteTileCapacity(int slots, int experts, int height = kDsv41RouteRows) {
   const int active = std::min(slots, experts);
@@ -120,7 +129,7 @@ __device__ __forceinline__ void Dsv41PackedProject(const Dsv41DeviceLinear& lin,
   const Exl3GemmJob job{Dsv41UniformPtr(lin.tiles), x, nullptr, nullptr, lin.in_dim, lin.out_dim, end, 1, K, rows, 0};
   const Exl3GemmItem item{0, 0, first, b0};
   GemmF8 accum[2 * RM];
-  PrefillWideBody<K, RM, 2, true, Routed, Routed>(job, item, reinterpret_cast<uint32_t*>(stage), accum);
+  PrefillWideBody<K, RM, 2, true, Routed, true>(job, item, reinterpret_cast<uint32_t*>(stage), accum);
   const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
   const int col = b0 * 16 + lane * 4;
   __half sc[4];
@@ -129,14 +138,14 @@ __device__ __forceinline__ void Dsv41PackedProject(const Dsv41DeviceLinear& lin,
   for (int r = 0; r < RM; ++r) {
     const int r0 = first + r * 16;
     if (r0 >= end) break;
-    __syncthreads();
+    GemmGroupSync();
 #pragma unroll
     for (int n = 0; n < 2; ++n) {
 #pragma unroll
       for (int z = 0; z < 8; ++z)
         stage[(2 * z + (lane >> 4)) * kFusedPad + (wave * 2 + n) * 16 + (lane & 15)] = accum[n * RM + r][z];
     }
-    __syncthreads();
+    GemmGroupSync();
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
       const int lr = wave * 4 + j;

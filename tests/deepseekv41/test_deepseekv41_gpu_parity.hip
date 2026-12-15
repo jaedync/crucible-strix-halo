@@ -85,10 +85,14 @@ static int Argmax(const float* x, size_t n) {
 static void TestGroupedRoutes(hipStream_t stream) {
   constexpr int experts = 384;
   std::mt19937 rng(419);
-  for (int slots : {9, 31, 32, 33, 1536, 12288, 69632}) {
+  CHECK(Dsv41RouteHeight(2, 12288, experts) == 64);
+  CHECK(Dsv41RouteHeight(15, 12288, experts) == 96);
+  CHECK(Dsv41RouteHeight(2, 24576, experts) == 128);
+  CHECK(Dsv41RouteHeight(5, 24576, experts) == 32);
+  for (int slots : {9, 31, 32, 33, 1536, 12288, 24576, 69632}) {
     std::vector<int> ids(slots);
     for (int i = 0; i < slots; ++i) ids[i] = (i % 3 == 0) ? 17 : static_cast<int>(rng() % experts);
-    const int height = slots >= 12288 ? 64 : 32;
+    const int height = Dsv41RouteHeight(15, slots, experts);
     const int capacity = Dsv41RouteTileCapacity(slots, experts, height);
     Dsv41DeviceArena arena(4u << 20);
     auto* in = arena.UploadVector(ids);
@@ -918,6 +922,10 @@ static void TestOperatorKernels(hipStream_t stream) {
           HIP_OK(hipStreamSynchronize(stream));
           CHECK(std::memcmp(o_ref.data(), prefix.data(), n) == 0);
         }
+        CHECK(std::memcmp(o_ref.data(), o_wmma.data(), bytes) == 0);
+        hipLaunchKernelGGL((Dsv41SparseAttnSplitWmmaKernel<32, true>), dim3(Wh / 32, Wr), dim3(512), 0, stream,
+                           d_wq, d_wwin, Wwin, d_wcomp, d_wsink, start, Wr, Wh, Wd, count, sc, 1, d_wo_wmma);
+        HIP_OK(hipMemcpyWithStream(o_wmma.data(), d_wo_wmma, bytes, hipMemcpyDeviceToHost, stream));
         CHECK(std::memcmp(o_ref.data(), o_wmma.data(), bytes) == 0);
       }
       HIP_OK(hipGraphExecDestroy(exec));

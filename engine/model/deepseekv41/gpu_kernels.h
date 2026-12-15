@@ -1229,7 +1229,7 @@ __host__ __device__ constexpr size_t Dsv41SparseHeadOffset(int row, int n_heads,
 
 // For long prefill batches, two sets of eight waves share each 32-token KV tile.
 // Move Q from LDS to registers for that tile so the block stays below 64 KiB.
-template <int BH = 16>
+template <int BH = 16, bool Prefill = false>
 __global__ void __launch_bounds__(BH * 16)
 Dsv41SparseAttnSplitWmmaKernel(const float* __restrict__ q, const float* __restrict__ win_bank, int win_bank_len,
                                const uint16_t* __restrict__ comp_bank, const float* __restrict__ attn_sink,
@@ -1243,6 +1243,7 @@ Dsv41SparseAttnSplitWmmaKernel(const float* __restrict__ q, const float* __restr
   constexpr int R = 512;
   constexpr int kStride = R + 8;  // 520: 16-byte aligned & bank-conflict-free LDS stride
   static_assert(BH == 16 || BH == 32);
+  static_assert(!Prefill || BH == 32);
   constexpr int BC = 32;
   constexpr float kLog2E = 1.4426950408889634f;
 
@@ -1268,8 +1269,30 @@ Dsv41SparseAttnSplitWmmaKernel(const float* __restrict__ q, const float* __restr
   __shared__ float s_l[BH];
   __shared__ float s_alpha[BH];
 
+  auto sync = [] {
+    if constexpr (Prefill) GemmGroupSync();
+    else __syncthreads();
+  };
   Bf16x16 query[8];
-  if constexpr (BH == 32) {
+  if constexpr (Prefill) {
+    // Stage the query before the first KV tile. Each wave reads consecutive columns.
+    for (int i = tid; i < BH * (R / 4); i += BH * 16) {
+      const int h = i >> 7, d = (i & 127) * 4;
+      const auto* src = q + Dsv41SparseHeadOffset(row, n_heads, h0 + h, R) + d;
+      const float4 v = *reinterpret_cast<const float4*>(src);
+      const unsigned x = Dsv41F32ToBf16Bits(v.x) | (unsigned(Dsv41F32ToBf16Bits(v.y)) << 16);
+      const unsigned y = Dsv41F32ToBf16Bits(v.z) | (unsigned(Dsv41F32ToBf16Bits(v.w)) << 16);
+      *reinterpret_cast<uint2*>(s_kv + h * kStride + d) = make_uint2(x, y);
+    }
+    sync();
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      auto* p = reinterpret_cast<uint4*>(&query[i]);
+      auto* src = reinterpret_cast<const uint4*>(s_kv + (group + col16) * kStride + (warp >> 1) * 128 + i * 16);
+      p[0] = src[0];
+      p[1] = src[1];
+    }
+  } else if constexpr (BH == 32) {
     const size_t qoff = Dsv41SparseHeadOffset(row, n_heads, h0 + group + col16, R);
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
@@ -1296,7 +1319,7 @@ Dsv41SparseAttnSplitWmmaKernel(const float* __restrict__ q, const float* __restr
     // Cache the list once. Rows near the start of a prefill can have many
     // fully masked trailing tiles. Such tiles leave the online state unchanged.
     if (!tid) active = 0;
-    __syncthreads();
+    sync();
     int end = 0;
     for (int j = tid; j < n_topk; j += BH * 16) {
       const int id = idxs[j];
@@ -1305,10 +1328,10 @@ Dsv41SparseAttnSplitWmmaKernel(const float* __restrict__ q, const float* __restr
     }
     for (int s = 16; s; s >>= 1) end = max(end, __shfl_xor(end, s));
     if (!lane) atomicMax(&active, end);
-    __syncthreads();
+    sync();
     n_topk = active;
   } else {
-    __syncthreads();
+    sync();
   }
   F32x8 acc_o[4] = {};
   const int wn = warp & 1;
@@ -1321,9 +1344,10 @@ Dsv41SparseAttnSplitWmmaKernel(const float* __restrict__ q, const float* __restr
       s_tok += s0;
     } else {
       if (tid < BC) all_idx[tid] = tid < nk ? idxs[s0 + tid] : -1;
-      __syncthreads();
+      sync();
     }
     // Load 32 KV vectors (8 BF16s per uint4) from split-bank (win_bank FP32 or comp_bank BF16).
+#pragma clang loop unroll_count(Prefill ? 4 : 1)
     for (int i = tid; i < BC * (R / 8); i += BH * 16) {
       const int c = i >> 6;
       const int r = (i & 63) << 3;
@@ -1353,7 +1377,7 @@ Dsv41SparseAttnSplitWmmaKernel(const float* __restrict__ q, const float* __restr
         *dst4 = make_uint4(0u, 0u, 0u, 0u);
       }
     }
-    __syncthreads();
+    sync();
 
     // 1. S[16, 32] = Q[16, 512] @ K[32, 512]^T via BF16 WMMA.
     F32x8 s_acc = {};
@@ -1381,7 +1405,7 @@ Dsv41SparseAttnSplitWmmaKernel(const float* __restrict__ q, const float* __restr
       const int rr = group + row0 + 2 * z;
       s_S_part[(wk * BH + rr) * BC + c_off] = s_acc[z];
     }
-    __syncthreads();
+    sync();
 
     // 2. Parallel online softmax with exact attn_sink (masking kv_idx < 0 slots).
     {
@@ -1420,7 +1444,7 @@ Dsv41SparseAttnSplitWmmaKernel(const float* __restrict__ q, const float* __restr
       run_max = m_new;
       denom = fmaf(denom, alpha, ps);
     }
-    __syncthreads();
+    sync();
 
     // 3. Rescale O by alpha and accumulate O[16, 512] += P[16, 32] @ V[32, 512].
 #pragma unroll
@@ -1434,31 +1458,50 @@ Dsv41SparseAttnSplitWmmaKernel(const float* __restrict__ q, const float* __restr
       const uint4* sp4 = reinterpret_cast<const uint4*>(&s_P[(group + col16) * BC + kb]);
       ap[0] = sp4[0];
       ap[1] = sp4[1];
-#pragma unroll
-      // Transpose two adjacent V columns with a single set of dword loads.
-      for (int ni = 0; ni < 4; ni += 2) {
-        const int col_r = (warp * 4 + ni) * 16 + 2 * col16;
-        Bf16x16 b, c;
-        auto* bu = reinterpret_cast<uint32_t*>(&b);
-        auto* cu = reinterpret_cast<uint32_t*>(&c);
+      if constexpr (Prefill) {
+        // Four adjacent value columns share a pair of 64-bit reads per key pair.
+        const int col_r = warp * 64 + 4 * col16;
+        Bf16x16 b[4];
 #pragma unroll
         for (int k = 0; k < 8; ++k) {
-          const auto* ptr = reinterpret_cast<const uint32_t*>(&s_kv[(kb + 2 * k) * kStride + col_r]);
-          const unsigned ev = ptr[0], od = ptr[kStride / 2];
-          bu[k] = __builtin_amdgcn_perm(od, ev, 0x05040100u);
-          cu[k] = __builtin_amdgcn_perm(od, ev, 0x07060302u);
+          const auto* ptr = reinterpret_cast<const uint2*>(&s_kv[(kb + 2 * k) * kStride + col_r]);
+          const uint2 ev = ptr[0], od = ptr[kStride / 4];
+          reinterpret_cast<unsigned*>(&b[0])[k] = __builtin_amdgcn_perm(od.x, ev.x, 0x05040100u);
+          reinterpret_cast<unsigned*>(&b[1])[k] = __builtin_amdgcn_perm(od.x, ev.x, 0x07060302u);
+          reinterpret_cast<unsigned*>(&b[2])[k] = __builtin_amdgcn_perm(od.y, ev.y, 0x05040100u);
+          reinterpret_cast<unsigned*>(&b[3])[k] = __builtin_amdgcn_perm(od.y, ev.y, 0x07060302u);
         }
-        acc_o[ni] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, acc_o[ni]);
-        acc_o[ni + 1] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, c, acc_o[ni + 1]);
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+          acc_o[i] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b[i], acc_o[i]);
+      } else {
+#pragma unroll
+        // Transpose two adjacent V columns with a single set of dword loads.
+        for (int ni = 0; ni < 4; ni += 2) {
+          const int col_r = (warp * 4 + ni) * 16 + 2 * col16;
+          Bf16x16 b, c;
+          auto* bu = reinterpret_cast<uint32_t*>(&b);
+          auto* cu = reinterpret_cast<uint32_t*>(&c);
+#pragma unroll
+          for (int k = 0; k < 8; ++k) {
+            const auto* ptr = reinterpret_cast<const uint32_t*>(&s_kv[(kb + 2 * k) * kStride + col_r]);
+            const unsigned ev = ptr[0], od = ptr[kStride / 2];
+            bu[k] = __builtin_amdgcn_perm(od, ev, 0x05040100u);
+            cu[k] = __builtin_amdgcn_perm(od, ev, 0x07060302u);
+          }
+          acc_o[ni] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, acc_o[ni]);
+          acc_o[ni + 1] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, c, acc_o[ni + 1]);
+        }
       }
     }
-    __syncthreads();
+    sync();
   }
   if ((tid & 15) == 0) s_l[lh] = denom;
-  __syncthreads();
+  sync();
 #pragma unroll
   for (int ni = 0; ni < 4; ++ni) {
-    const int col_r = (warp * 4 + (ni & ~1)) * 16 + 2 * col16 + (ni & 1);
+    const int col_r = Prefill ? warp * 64 + 4 * col16 + ni
+                              : (warp * 4 + (ni & ~1)) * 16 + 2 * col16 + (ni & 1);
 #pragma unroll
     for (int z = 0; z < 8; ++z) {
       const int lh = group + row0 + 2 * z;
