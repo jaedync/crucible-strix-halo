@@ -135,13 +135,20 @@ class EngramPrefetchPool {
   void ReadLayer(int layer) noexcept {
     Slot& slot = slots_[layer];
     auto* out = reinterpret_cast<float*>(slot.buf.ptr);
+    // Keep a bounded queue of random reads ahead of the synchronous preads.
+    // An unsupported hint only disables read-ahead. Lookup still checks every row.
+    constexpr int kAhead = 32 * kWorkers;
+    bool ahead = count_ / cols_ >= 128;
+    auto hash = [&](int item) {
+      const size_t row = item / cols_;
+      return hashes_[(row * layers_ + layer) * cols_ + item % cols_];
+    };
     for (;;) {
       const int item = slot.next.fetch_add(1, std::memory_order_relaxed);
       if (item >= count_) break;
-      const size_t row = item / cols_;
-      const size_t offset = (row * layers_ + layer) * cols_ + item % cols_;
+      if (ahead && item < count_ - kAhead) ahead = table_->AdviseRow(layer, hash(item + kAhead));
       try {
-        table_->LookupSingleRow(layer, hashes_[offset], out + static_cast<size_t>(item) * width_);
+        table_->LookupSingleRow(layer, hash(item), out + static_cast<size_t>(item) * width_);
       } catch (...) {
         if (!slot.failed.test_and_set(std::memory_order_relaxed)) slot.error = std::current_exception();
       }

@@ -147,6 +147,18 @@ static void CheckPrefetch(const EngramSsdTable& table) {
   };
   EngramPrefetchPool<TestBuffer> pool;
   pool.Start(&table, 1, cols, width);
+  // The hint must not turn an out-of-range row into an unchecked file offset.
+  CHECK(!table.AdviseRow(0, -1));
+  CHECK(!table.AdviseRow(0, 1024));
+  CHECK(!table.AdviseRow(1, 0));
+  CHECK(!table.AdviseRow(-1, 0));
+  for (int rows : {127, 128, 129, 2048, 4096}) {
+    std::vector<int64_t> ids(rows * cols, 42);
+    for (size_t i = 0; i < ids.size(); i += 5) ids[i] = 0;
+    pool.EnqueuePass(ids, rows);
+    const float* dst = pool.WaitSlot(0);
+    for (size_t i = 0; i < ids.size(); ++i) CHECK(dst[i * width] == (ids[i] ? 8.0f : 1.0f));
+  }
   pool.EnqueuePass(std::vector<int64_t>(cols, 42), 1);
   CHECK(pool.WaitSlot(0)[0] == 8.0f);
   bool resize_failed = false, stale_slot_rejected = false;

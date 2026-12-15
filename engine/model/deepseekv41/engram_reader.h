@@ -636,6 +636,19 @@ class EngramSsdTable {
     return tbl.v;
   }
 
+  // Hint only the pages for one hash. Sequential read-ahead would fetch
+  // unrelated rows from the large, sparsely accessed Engram table.
+  bool AdviseRow(int layer_slot, int64_t row) const noexcept {
+    if (fd_ < 0 || layer_slot < 0 || static_cast<size_t>(layer_slot) >= layers_.size()) return false;
+    const auto& ls = layers_[static_cast<size_t>(layer_slot)];
+    if (row < 0 || row >= ls.rows) return false;
+    const auto advise = [&](uint64_t base, int width) {
+      const auto offset = static_cast<off_t>(base + static_cast<uint64_t>(row) * width);
+      return ::posix_fadvise(fd_, offset, width, POSIX_FADV_WILLNEED) == 0;
+    };
+    return advise(ls.weight_file_offset, ls.head_dim) && advise(ls.scale_file_offset, ls.scale_cols);
+  }
+
   // Fetches and dequantizes a single row from `layer_slot` into `dst_f32[head_dim]` via stack-buffered pread.
   // Thread-safe for concurrent callers sharing this read-only EngramSsdTable fd (NVMe QD>1).
   void LookupSingleRow(int layer_slot, int64_t row, float* dst_f32) const {
