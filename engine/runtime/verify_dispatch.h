@@ -90,10 +90,11 @@ constexpr bool DenseUsesBulkPrefill(bool in_prefill, int R) {
 }
 
 // Tiled projections accumulate in K order instead of the decode kernels' block reduction.
-// A packed verify pass can reach 16 rows even when each request contributes only two.
-constexpr bool LoopUsesTiledProjection(bool in_prefill, int R) {
+// Exact verification must keep that reduction even when two rows per request fill a tile.
+// Preserve the existing prefill and default-mode paths.
+constexpr bool LoopUsesTiledProjection(bool in_prefill, int R, bool exact) {
   constexpr int kLoopTiledMinRows = 16;
-  return in_prefill && R >= kLoopTiledMinRows;
+  return R >= kLoopTiledMinRows && (in_prefill || !exact);
 }
 
 constexpr bool PleUsesBulkPrefill(bool in_prefill, int R, int prefill_rows) {

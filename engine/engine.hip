@@ -4170,6 +4170,7 @@ class Engine {
   };
   bool loop_loaded_ = false;
   bool loop_request_ = false;
+  bool loop_exact_ = false;
   LoopAdapterConfig loop_cfg_{};
   std::vector<std::pair<int, bool>> loop_extra_layers_;
   int loop_extra_gdn_ = 0;
@@ -4263,6 +4264,7 @@ class Engine {
     }
     if (!sw.enabled) return;
     loop_request_ = sw.request_mode;
+    loop_exact_ = NumericsExact();
     loop_pool_banks_ = sw.pool_banks;
     loop_ctx_ = sw.loop_ctx;
     if (loop_ctx_ > ctx_) {
@@ -4398,7 +4400,7 @@ class Engine {
   void LoopLoraAddF32(const float* x, int x_ld, float* y, int y_ld, int pass, int li, LoopTarget target, int R) {
     const LoopDevLora* lp = LoopLora(pass, li, target);
     if (!lp || R <= 0) return;
-    if (LoopUsesTiledProjection(in_prefill_, R)) {
+    if (LoopUsesTiledProjection(in_prefill_, R, loop_exact_)) {
       LoopLoraProjAF32TiledKernel<<<dim3((unsigned)((lp->rank + 31) / 32), (unsigned)((R + 63) / 64)), 256>>>(
           x, x_ld, lp->a, loop_tmp_, R, lp->in_dim, lp->rank);
       LoopLoraProjBAddTiledKernel<<<dim3((unsigned)((lp->out_dim + 31) / 32), (unsigned)((R + 63) / 64)), 256>>>(
@@ -4414,7 +4416,7 @@ class Engine {
   void LoopLoraAddF16(const __half* x, int x_ld, float* y, int y_ld, int pass, int li, LoopTarget target, int R) {
     const LoopDevLora* lp = LoopLora(pass, li, target);
     if (!lp || R <= 0) return;
-    if (LoopUsesTiledProjection(in_prefill_, R)) {
+    if (LoopUsesTiledProjection(in_prefill_, R, loop_exact_)) {
       LoopLoraProjAF16TiledKernel<<<dim3((unsigned)((lp->rank + 31) / 32), (unsigned)((R + 63) / 64)), 256>>>(
           x, x_ld, lp->a, loop_tmp_, R, lp->in_dim, lp->rank);
       LoopLoraProjBAddTiledKernel<<<dim3((unsigned)((lp->out_dim + 31) / 32), (unsigned)((R + 63) / 64)), 256>>>(
@@ -4431,7 +4433,7 @@ class Engine {
                               int R) {
     const LoopDevLora* lp = LoopLora(pass, li, target);
     if (!lp || R <= 0) return;
-    if (LoopUsesTiledProjection(in_prefill_, R)) {
+    if (LoopUsesTiledProjection(in_prefill_, R, loop_exact_)) {
       LoopLoraProjAF16TiledKernel<<<dim3((unsigned)((lp->rank + 31) / 32), (unsigned)((R + 63) / 64)), 256>>>(
           x, x_ld, lp->a, loop_tmp_, R, lp->in_dim, lp->rank);
       LoopLoraProjBResidualTiledKernel<<<dim3((unsigned)((kHidden + 31) / 32), (unsigned)((R + 63) / 64)), 256>>>(
@@ -4458,7 +4460,7 @@ class Engine {
                                                                    nullptr);
     LoopGroupedRmsNormKernel<<<dim3(kStreams, (unsigned)R), 256>>>(loop_anchor_, kWide, loop_we_.norm_a_w, loop_ws_na_,
                                                                    loop_ws_rms_);
-    if (LoopUsesTiledProjection(in_prefill_, R)) {
+    if (LoopUsesTiledProjection(in_prefill_, R, loop_exact_)) {
       LoopWorkspaceProjATiledKernel<<<dim3((unsigned)((loop_cfg_.entry_rank + 31) / 32), (unsigned)((R + 63) / 64)),
                                       256>>>(loop_ws_ns_, loop_ws_na_, loop_we_.entry_a, loop_tmp_, R,
                                              loop_cfg_.entry_rank);
@@ -4478,7 +4480,7 @@ class Engine {
     const int slot = LoopPassSlot(loop_active_passes_, pass_idx + 1);
     const auto& mx = loop_mixers_[(size_t)core_step];
     LoopGroupedRmsNormKernel<<<dim3(kStreams, (unsigned)R), 256>>>(loop_mprev_, kWide, mx.norm_w, loop_ws_ns_, nullptr);
-    if (LoopUsesTiledProjection(in_prefill_, R)) {
+    if (LoopUsesTiledProjection(in_prefill_, R, loop_exact_)) {
       LoopLoraProjAF32TiledKernel<<<dim3((unsigned)((loop_cfg_.mixer_rank + 31) / 32), (unsigned)((R + 63) / 64)),
                                     256>>>(loop_ws_ns_, kWide, mx.mix_a, loop_tmp_, R, kWide, loop_cfg_.mixer_rank);
       LoopMixerCombineTiledKernel<<<dim3((unsigned)((kWide + 31) / 32), (unsigned)((R + 63) / 64)), 256>>>(
