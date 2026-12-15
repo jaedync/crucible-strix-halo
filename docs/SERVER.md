@@ -574,12 +574,14 @@ Tool markers inside reasoning leave the phase unchanged.
 Both objects accept `temperature`, `top_k`, `top_p`, `min_p`, `presence_penalty`, `frequency_penalty` and `repetition_penalty`.
 Output inherits omitted fields from the request. Tool calls inherit them from output. All phases use the same seed and penalty history.
 The server returns HTTP 400 for `tool_sampling` if either tool delimiter requires multiple tokens.
-This applies to the DeepSeek V4.1 DSML template.
+This applies to the DeepSeek-V4.1 DSML template.
 
 Qwen4 MoE, Flash-Next, GLM and Inkling accept `think_moe_top_k` from 1 through the model limit, at most 32.
-The thinking count applies to the prompt and reasoning. The engine uses the native count when it processes the reasoning close and subsequent tokens.
+With `enable_thinking: true`, the requested count applies to the prompt and reasoning.
+The engine uses the native count for the reasoning close and subsequent tokens.
+With reasoning off, the engine uses the native count from the first prompt token.
 With `think_moe_alpha_norm: true`, the router divides by the sum for the native expert count instead of the requested count.
-This option requires `think_moe_top_k`. DeepSeek V4.1 uses six experts and returns HTTP 400 for a routing override.
+This option requires `think_moe_top_k`. DeepSeek-V4.1 uses six experts and returns HTTP 400 for a routing override.
 
 The batch-v1 ready event reports `output_sampling`, `tool_sampling` and `think_moe_top_k_max`.
 The server resolves delimiter IDs from the tokenizer. The worker accepts `think_end_id`, `tool_start_id` and `tool_end_id`.
