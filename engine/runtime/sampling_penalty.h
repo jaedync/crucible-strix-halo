@@ -106,11 +106,10 @@ inline PenaltyHistory RequestPenalties(std::span<const int> ids, const Options& 
   return PenaltyHistory(ids, prompt, vocabulary);
 }
 
-// Phase-dependent overload: active from token 0 whenever either the thinking or output phase applies a penalty,
-// so output-phase penalties see exact output counts across the </think> boundary without re-scanning history.
+// A penalty in any later phase also counts tokens emitted before the switch.
 inline PenaltyHistory RequestPenalties(std::span<const int> ids, const Options& base,
-                                       const std::optional<Options>& output, int vocabulary) {
-  if (!base.Penalized() && !(output && output->Penalized())) return {};
+                                       const Phases& phases, int vocabulary) {
+  if (!phases.Penalized(base)) return {};
   const size_t prompt = base.penalty_prompt < 0 ? ids.size() : size_t(base.penalty_prompt);
   return PenaltyHistory(ids, prompt, vocabulary);
 }
@@ -376,6 +375,18 @@ inline void FillShortlistRowSpec(ShortlistRowSpecs& specs, int row, const Option
   specs.margin[row] = margin;
 }
 
+inline void FillPhaseShortlist(ShortlistRowSpecs& specs, int row, const Options& base,
+                              const Phases& phases, Phase phase) {
+  if (row < 0 || row >= kShortlistMaxRows) return;
+  specs.k[row] = 0;
+  specs.margin[row] = 0;
+  phases.Reachable(base, phase, [&](const Options& o) {
+    if (!CanPenaltyShortlist(o)) return;
+    specs.k[row] = std::max(specs.k[row], uint8_t(o.top_k));
+    specs.margin[row] = std::max(specs.margin[row], PenaltyShortlistMargin(o));
+  });
+}
+
 // Certify and build the exact filtered distribution from one GPU shortlist packet.
 // Returns std::nullopt when invalid, overflowed, ineligible, or uncertified (caller falls back to 1-row copy).
 inline std::optional<Distribution> VerifyShortlistPacket(const ShortlistPacket& p, const Options& o,
@@ -420,22 +431,17 @@ inline float ShortlistRawMargin(const ShortlistPacket& p) {
   return best - second;
 }
 
-// Phase-aware match acceptance for unconstrained speculative verification. Draws row r with ActiveSampling and
-// flips `thinking` to false immediately after accepting `think_end_id`, so row r + 1 in the same span draws with
-// `*output`. Lazily calls `copy_row(row)` only when a span enters a HostDraw() phase without pre-copied `logits`
-// or when a compact shortlist packet does not certify row r.
+// Use a provisional cursor and history. Copy a row only when a new phase needs logits or the packet fails.
 template <class CopyRow>
 std::vector<int> MatchAcceptPhased(std::span<const int> drafts, std::span<const int> greedy,
-                                   const Options& base, const std::optional<Options>& output,
-                                   int think_end_id, bool in_thinking, uint64_t next,
+                                   const Options& base, const Phases& phases, Phase phase, uint64_t next,
                                    std::span<const float> logits, size_t vocab,
                                    CopyRow&& copy_row, PenaltyHistory* history, bool checked_argmax = false,
                                    ShortlistPackets packets = {}) {
   static const PenaltyHistory kInactive;
   const PenaltyHistory& hist = history ? *history : kInactive;
-  bool thinking = in_thinking;
   return MatchAccept(drafts, history, [&](size_t row) {
-    const Options& active = ActiveSampling(base, output, thinking);
+    const Options& active = phases.Active(base, phase);
     int token;
     if (!active.HostDraw() || (checked_argmax && PenaltiesKeepWinner(active, hist, greedy[row]))) {
       token = greedy[row];
@@ -450,7 +456,7 @@ std::vector<int> MatchAcceptPhased(std::span<const int> drafts, std::span<const 
       const auto row_logits = copy_row(int(row));
       token = Draw(row_logits, active, hist, next + uint64_t(row));
     }
-    if (thinking && think_end_id >= 0 && token == think_end_id) thinking = false;
+    phase = phases.Next(phase, token);
     return token;
   });
 }

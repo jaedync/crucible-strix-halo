@@ -45,11 +45,76 @@ struct Options {
   }
 };
 
-// Returns the active sampling options for the current phase: thinking (`base`) while `in_thinking` is true
-// or when no `output` options are configured, and `*output` once the think-end token has been emitted.
-inline const Options& ActiveSampling(const Options& base, const std::optional<Options>& output, bool in_thinking) {
-  return (in_thinking || !output) ? base : *output;
-}
+enum class Phase { Thinking, Output, ToolCall };
+
+// Requests share immutable settings. A speculative pass copies only the phase, never the committed cursor.
+struct Phases {
+  std::optional<Options> output_sampling, tool_sampling;
+  int think_end_id = -1, tool_start_id = -1, tool_end_id = -1;
+  bool in_thinking = false, in_tool_call = false;
+  int think_moe_top_k = 0, think_moe_end = -1;
+  bool think_moe_alpha_norm = false;
+
+  Phase Initial() const {
+    return in_thinking ? Phase::Thinking : in_tool_call ? Phase::ToolCall : Phase::Output;
+  }
+  Phase Next(Phase p, int token) const {
+    if (token < 0) return p;
+    if (p == Phase::Thinking) return token == think_end_id ? Phase::Output : p;
+    if (p == Phase::ToolCall) return token == tool_end_id ? Phase::Output : p;
+    return tool_sampling && token == tool_start_id ? Phase::ToolCall : p;
+  }
+  const Options& Active(const Options& base, Phase p) const {
+    if (p == Phase::ToolCall && tool_sampling) return *tool_sampling;
+    return p != Phase::Thinking && output_sampling ? *output_sampling : base;
+  }
+  bool HasSampling() const { return output_sampling || tool_sampling; }
+  bool Penalized(const Options& base) const {
+    return base.Penalized() || (output_sampling && output_sampling->Penalized()) ||
+           (tool_sampling && tool_sampling->Penalized());
+  }
+  template<class F> void Reachable(const Options& base, Phase p, F visit) const {
+    if (p == Phase::Thinking) visit(base);
+    if (output_sampling) visit(*output_sampling);
+    else if (p != Phase::Thinking) visit(base);
+    if (tool_sampling) visit(*tool_sampling);
+  }
+  int RouteK(Phase p, int stock, int native) const {
+    if (!think_moe_top_k) return stock;
+    return p == Phase::Thinking ? think_moe_top_k : native;
+  }
+  bool RouteAlpha(Phase p, bool stock) const {
+    return think_moe_top_k ? p == Phase::Thinking && think_moe_alpha_norm : stock;
+  }
+  // A forward pass has one router. The row that predicts the close token still uses the thinking router;
+  // the next pass consumes that token under native routing. A rejected close does not change the cursor.
+  void LimitDrafts(std::vector<int>& drafts, Phase phase, int native) const {
+    if (phase == Phase::Thinking && think_moe_top_k && think_moe_top_k != native)
+      drafts.erase(std::find(drafts.begin(), drafts.end(), think_end_id), drafts.end());
+  }
+  std::string Error(int vocab, int max_route_k) const {
+    for (const auto* opts : {&output_sampling, &tool_sampling}) {
+      if (*opts) {
+        auto err = (*opts)->Error(vocab);
+        if (!err.empty()) return err;
+      }
+    }
+    if (think_end_id < -1 || think_end_id >= vocab) return "think_end_id must be in [0, vocabulary)";
+    if (in_thinking && think_end_id < 0 && (HasSampling() || think_moe_top_k))
+      return "in_thinking with a phase override requires think_end_id";
+    if (tool_start_id < -1 || tool_start_id >= vocab || tool_end_id < -1 || tool_end_id >= vocab)
+      return "tool token IDs must be in [0, vocabulary)";
+    if (tool_sampling && (tool_start_id < 0 || tool_end_id < 0 || tool_start_id == tool_end_id))
+      return "tool_sampling requires distinct tool_start_id and tool_end_id";
+    if (in_tool_call && (!tool_sampling || in_thinking)) return "invalid in_tool_call phase";
+    if (think_moe_top_k < 0 || think_moe_top_k > std::min(32, max_route_k))
+      return "think_moe_top_k exceeds the model routing limit";
+    if (!think_moe_top_k && think_moe_alpha_norm) return "think_moe_alpha_norm requires think_moe_top_k";
+    if (think_moe_end < -1 || (think_moe_end >= 0 && (!think_moe_top_k || in_thinking)))
+      return "think_moe_end requires a routed continuation";
+    return {};
+  }
+};
 
 class Rng {
  public:

@@ -1,0 +1,175 @@
+#include "batch_mock_engine.h"
+#include <cassert>
+#include <random>
+
+using namespace crucible;
+using namespace crucible::sampling;
+
+namespace {
+void Reject(const std::string& fields) {
+  try {
+    ParseServeRequest(R"({"ids":[1],)" + fields + "}", 64);
+    assert(false);
+  } catch (const std::runtime_error&) {}
+}
+
+void TestProtocol() {
+  const auto r = ParseServeRequest(R"({"ids":[1],"tool_sampling":{"top_k":2,"frequency_penalty":0.5},
+    "output_sampling":{"temperature":0.7,"top_p":0.8},"temperature":1,"seed":34,"min_p":0.05,
+    "in_thinking":1,"think_end_id":3,"tool_start_id":2,"tool_end_id":3,
+    "think_moe_top_k":32,"think_moe_alpha_norm":true})", 64);
+  const auto& tool = *r.tool_sampling;
+  assert(tool.temperature == 0.7 && tool.top_p == 0.8 && tool.min_p == 0.05 && tool.seed == 34);
+  assert(tool.frequency_penalty == 0.5 && tool.top_k == 2 && !r.output_sampling->Penalized());
+  assert(r.RouteK(r.Initial(), 10, 8) == 32 && r.RouteAlpha(r.Initial(), false));
+  assert(r.RouteK(Phase::Output, 10, 8) == 8 && !r.RouteAlpha(Phase::ToolCall, true));
+  const auto resumed = ParseServeRequest(R"({"ids":[1,2],"tool_start_id":2,"tool_end_id":3,
+      "in_tool_call":1,"tool_sampling":{},"top_k":4,"think_moe_top_k":1,"think_moe_end":1})", 64);
+  assert(resumed.Initial() == Phase::ToolCall && resumed.tool_sampling->top_k == 4);
+  for (auto field : {R"("tool_sampling":{})", R"("think_moe_top_k":0)", R"("think_moe_top_k":33)",
+                     R"("think_moe_alpha_norm":1)", R"("think_moe_top_k":2,"think_moe_alpha_norm":2)",
+                     R"("think_moe_top_k":4,"in_thinking":1)", R"("think_moe_top_k":2,"think_moe_end":2)",
+                     R"("tool_sampling":{},"tool_start_id":2,"tool_end_id":2)", R"("in_tool_call":1)",
+                     R"("tool_sampling":{},"tool_start_id":2,"tool_end_id":-1)",
+                     R"("tool_start_id":1,"tool_end_id":2,"tool_sampling":{"seed":3})",
+                     R"("tool_start_id":1,"tool_end_id":2,"tool_sampling":{"min_p":-0.1})",
+                     R"("tool_start_id":1,"tool_end_id":2,"tool_sampling":{"top_p":1,"top_p":1})"}) Reject(field);
+  auto p = static_cast<Phases>(r);
+  assert(!p.Error(16, 31).empty());
+  assert(PhaseTenant(kLocalTenant, {}) == kLocalTenant);
+  auto key = PhaseTenant(kLocalTenant, p);
+  assert(key != kLocalTenant);
+  p.think_moe_alpha_norm = false;
+  assert(key != PhaseTenant(kLocalTenant, p));
+  p.think_moe_alpha_norm = true;
+  --p.think_moe_top_k;
+  assert(key != PhaseTenant(kLocalTenant, p));
+}
+
+// A scalar oracle commits exactly the accepted prefix. Every rejected suffix must leave phase and counts unchanged.
+void TestRollback() {
+  const auto r = ParseServeRequest(R"({"ids":[0],"in_thinking":1,"think_end_id":1,"tool_start_id":2,
+      "tool_end_id":3,"think_moe_top_k":4,"think_moe_alpha_norm":1,"output_sampling":{"temperature":1,"top_k":1},
+      "tool_sampling":{"presence_penalty":1}})", 64);
+  std::mt19937 gen(913);
+  constexpr int vocab = 8;
+  for (int trial = 0; trial < 500; ++trial) {
+    std::vector<int> tokens{2,3,1,2,4,3,2,4,3};
+    for (int i = 0; i < 32; ++i) tokens.push_back(gen() % vocab);
+    auto hist = RequestPenalties(r.ids, r.sampling, r, vocab);
+    Phase phase = r.Initial();
+    int state = 0, counts[vocab]{};
+    for (size_t pos = 0; pos < tokens.size();) {
+      const size_t n = std::min<size_t>(tokens.size() - pos, trial ? 1 + gen() % 16 : 16);
+      std::vector<int> drafts(tokens.begin() + pos, tokens.begin() + pos + n - 1);
+      const size_t accept = trial ? gen() % n : n - 1;
+      if (accept < drafts.size()) drafts[accept] ^= 1;
+      std::vector<float> scores(n * vocab);
+      std::vector<int> greedy(n);
+      int projected = state;
+      for (size_t i = 0; i < n; ++i) {
+        const int t = tokens[pos + i];
+        greedy[i] = projected == 0 ? t : (t ^ 1);
+        scores[i * vocab + t] = 10;
+        if (projected == 0 && t == 1) projected = 1;
+        else if (projected == 1 && t == 2) projected = 2;
+        else if (projected == 2 && t == 3) projected = 1;
+      }
+      const auto result = MatchAcceptPhased(drafts, greedy, r.sampling, r, phase, pos, scores, vocab,
+          [](int) -> std::vector<float> { throw std::logic_error("unexpected fallback"); }, &hist);
+      assert(result.size() == accept + 1);
+      for (int i = 0; i < vocab; ++i) assert(hist.Count(i) == counts[i]);
+      for (int token : result) {
+        assert(token == tokens[pos++]);
+        const auto& expected = state == 0 ? r.sampling : state == 1 ? *r.output_sampling : *r.tool_sampling;
+        assert(&r.Active(r.sampling, phase) == &expected);
+        assert(r.RouteK(phase, 10, 8) == (state ? 8 : 4));
+        assert(r.RouteAlpha(phase, false) == (state == 0));
+        if (state == 0 && token == 1) state = 1;
+        else if (state == 1 && token == 2) state = 2;
+        else if (state == 2 && token == 3) state = 1;
+        phase = r.Next(phase, token);
+        hist.Add(token);
+        ++counts[token];
+      }
+    }
+  }
+}
+struct RoutedEngine : MockEngine {
+  std::vector<std::pair<int, bool>> routes;
+  std::vector<HeadScreenHint> hints;
+  std::pair<int, bool> route{};
+  HeadScreenHint hint = HeadScreenHint::kGreedy;
+  HeadScreenHint SetHeadScreenHint(HeadScreenHint h) { return std::exchange(hint, h); }
+  void SetPhaseRouting(int k, bool alpha) { route = {k, alpha}; }
+  void Record() { routes.push_back(route); hints.push_back(hint); }
+  std::vector<int> Forward(const int* ids, int n, int replay, int keep) {
+    Record();
+    return MockEngine::Forward(ids, n, replay, keep);
+  }
+  std::vector<int> ForwardBatch(const std::vector<int>& ids, const std::vector<int>& slots) {
+    Record();
+    return MockEngine::ForwardBatch(ids, slots);
+  }
+  std::vector<int> ForwardVerifySpans(const std::vector<VerifySpan>& spans) {
+    Record();
+    return MockEngine::ForwardVerifySpans(spans);
+  }
+};
+
+void TestBatch() {
+  RoutedEngine engine;
+  BatchSession<RoutedEngine> session(engine, 2);
+  auto req = ParseServeRequest(R"({"ids":[0],"spec":0,"max_tokens":6,"in_thinking":1,"think_end_id":2,
+      "tool_start_id":3,"tool_end_id":5,"tool_sampling":{"temperature":1,"top_k":1},
+      "think_moe_top_k":4,"think_moe_alpha_norm":1})", 64);
+  const auto other = Request(6, 3);
+  session.Open(1, req);
+  session.Open(2, other);
+  assert(session.PlanStepBuckets({1, 2}).size() == 2);
+  assert(engine.hints.front() == HeadScreenHint::kTopK);
+  assert(engine.routes.front() == std::make_pair(4, true));
+  assert(engine.routes.back() == std::make_pair(0, false));
+  auto results = session.VerifyStep({1, 2});
+  assert(results.at(0).token == 2 && results.at(1).token == 8);
+  assert(engine.routes.size() == 4);
+  assert(engine.routes[2] != engine.routes[3]);
+  session.Close(2);
+  for (int token : {3, 4, 5, 6}) {
+    assert(session.Step({1}).front().token == token);
+    assert(engine.routes.back() == std::make_pair(kTopK, false));
+  }
+  assert(engine.copied_logits == 2);
+  const auto resume = ParseServeRequest(R"({"ids":[0,1,2,3],"spec":0,"max_tokens":1,
+      "think_moe_top_k":4,"think_moe_end":2})", 64);
+  Complete(session, 3, resume);
+  assert(engine.routes[engine.routes.size() - 2] == std::make_pair(4, false));
+  assert(engine.routes.back() == std::make_pair(kTopK, false));
+  assert(engine.chunks[engine.chunks.size() - 2] == 2 && engine.chunks.back() == 2);
+}
+
+void TestDraftBoundary() {
+  Phases p;
+  p.think_moe_top_k = 3;
+  p.think_end_id = 9;
+  std::vector<int> draft{7,8,9,10};
+  p.LimitDrafts(draft, Phase::Output, kTopK);
+  assert(draft.size() == 4);
+  p.LimitDrafts(draft, Phase::Thinking, kTopK);
+  assert((draft == std::vector<int>{7,8}));
+  p.tool_sampling = Options{.temperature = 1, .top_k = 20};
+  ShortlistRowSpecs specs{};
+  FillPhaseShortlist(specs, 0, {}, p, Phase::Thinking);
+  assert(specs.k[0] == 20);
+  p.output_sampling = Options{.temperature = 1, .top_k = 24};
+  FillPhaseShortlist(specs, 1, {}, p, Phase::ToolCall);
+  assert(specs.k[1] == 24);
+}
+}  // namespace
+
+int main() {
+  TestProtocol();
+  TestRollback();
+  TestBatch();
+  TestDraftBoundary();
+}

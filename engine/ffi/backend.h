@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "../runtime/tenant.h"
+#include "../runtime/sampling.h"
 #include "crucible_c_api.h"
 
 namespace crucible::ffi {
@@ -75,6 +76,7 @@ struct OpenRequest {
   int slot_context = 0;  // 0 => session default info_.context; >0 => explicit per-slot KV capacity
   int lookup = 0, lookup_min = 8;  // Optional batch-v1 prompt lookup.
   bool ablate = false;
+  sampling::Phases phases;
 };
 
 struct Event {
