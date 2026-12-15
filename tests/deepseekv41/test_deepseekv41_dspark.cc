@@ -7,11 +7,13 @@
 #include "../../engine/model/deepseekv41/stream_loader.h"
 #include "synthetic_ckpt.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <memory>
 #include <string>
 #include <unistd.h>
 #include <vector>
@@ -182,6 +184,92 @@ static void RunRollbackCase(const std::string& ckpt_dir, const char* label) {
   CHECK(spec_out == ar_out);
 }
 
+// Use tied target logits and a known Markov draft. A failed proposal must not move the phase or penalty counts.
+static void RunPhaseCase(const std::string& ckpt_dir) {
+  auto hw = LoadDeepseekV41HostCheckpoint(ckpt_dir);
+  const auto cfg = hw.cfg;
+  auto dw = LoadHostDsparkWeightsFromDir(ckpt_dir, cfg);
+  std::fill(hw.head.weight_f32.begin(), hw.head.weight_f32.end(), 0.0f);
+  std::fill(dw.markov_w1.begin(), dw.markov_w1.end(), 0.0f);
+  std::fill(dw.markov_w2.weight_f32.begin(), dw.markov_w2.weight_f32.end(), 0.0f);
+  // The target rejects the early think end (4 -> 2) and tool end (1 -> 0).
+  // After 3, the draft matches 2 -> 1 -> 0 -> 1 -> 0.
+  const int next[] = {1, 0, 1, 2, 2};
+  const int rank = cfg.geom.dspark_markov_rank;
+  for (int i = 0; i < 5; ++i) {
+    dw.markov_w1[i * rank + i] = 1.0f;
+    dw.markov_w2.weight_f32[next[i] * rank + i] = 1.0f;
+  }
+  auto model = std::make_shared<DeepseekV41CpuModel>(std::move(hw), 64);
+  auto dspark = std::make_shared<DeepseekV41DsparkCpuModel>(*model, std::move(dw));
+  crucible::ffi::deepseekv41::DeepseekV41HostSession session(cfg, model, dspark, 64, {}, 8);
+  crucible::ffi::OpenRequest req;
+  req.ids = {5, 6, 7, 8};
+  req.max_tokens = 11;
+  req.default_stop = false;
+  req.temperature = 1;
+  req.top_k = 5;
+  req.spec = 5;
+  auto run = [&](bool verify) {
+    session.Open(1, req);
+    std::vector<int> tokens;
+    std::vector<int> widths;
+    for (int step = 0; step < req.max_tokens; ++step) {
+      crucible::ffi::Events events;
+      if (step == 0) events = session.Prefill(1, {}, 0, {});
+      else if (!verify) events = session.Step({1});
+      else if (step == 1) events = session.SpecStep(1);
+      else events = session.VerifyStep({1});
+      widths.push_back(0);
+      for (const auto& e : events) {
+        if (e.kind == CRUCIBLE_EVENT_TOKEN) {
+          ++widths.back();
+          tokens.push_back(e.token);
+        } else if (e.kind == CRUCIBLE_EVENT_DONE) {
+          if (verify) {
+            CHECK(widths == std::vector<int>({1, 1, 1, 6, 2}));
+            CHECK(e.has_draft && e.draft_proposed == 16 && e.draft_accepted == 6);
+          }
+          return tokens;
+        }
+      }
+    }
+    CHECK(false);
+    return tokens;
+  };
+  CHECK(run(false) == std::vector<int>({4, 1, 3, 2, 0, 1, 1, 0, 3, 1, 3}));
+  auto& p = req.phases;
+  p.in_thinking = true;
+  p.think_end_id = 2;
+  p.tool_start_id = 1;
+  p.tool_end_id = 0;
+  p.output_sampling.emplace().frequency_penalty = -1;
+  p.tool_sampling.emplace();
+  // The first 1 stays in Thinking. After 2, Output rewards the most common token. Tool uses greedy ties.
+  const std::vector<int> expected = {4, 1, 3, 2, 1, 0, 1, 0, 1, 0, 1};
+  CHECK(run(false) == expected);
+  CHECK(run(true) == expected);
+
+  // Resume inside a tool call. Only the tool phase has a penalty. It sees the prior output, not just new tokens.
+  p.in_thinking = false;
+  p.in_tool_call = true;
+  p.output_sampling.reset();
+  p.tool_sampling->frequency_penalty = -1;
+  p.tool_end_id = 3;
+  req.ids = {9, 3, 3, 3};
+  req.penalty_prompt = 1;
+  req.max_tokens = 3;
+  CHECK(run(false) == std::vector<int>({3, 1, 3}));
+
+  p.think_moe_top_k = cfg.geom.num_experts_per_tok;
+  try {
+    session.Open(1, req);
+    CHECK(false);
+  } catch (const crucible::ffi::Failure& failure) {
+    CHECK(failure.Status() == CRUCIBLE_E_INVALID_ARGUMENT);
+  }
+}
+
 int main() {
   const fs::path base = fs::temp_directory_path() / ("crucible_dsv41_dspark_" + std::to_string(::getpid()));
   fs::remove_all(base);
@@ -194,6 +282,7 @@ int main() {
     opt.include_engram = true;
     test_util::BuildSyntheticCheckpoint(base / "dense", opt);
     RunRollbackCase((base / "dense").string(), "dense");
+    RunPhaseCase((base / "dense").string());
   }
 
   // Test 2: EXL3 mul1 checkpoint (K=1.5/2/4/5/6 + wo_a.slice.{0,1}) with DSpark + Engram.
