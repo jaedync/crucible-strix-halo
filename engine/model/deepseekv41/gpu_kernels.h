@@ -1222,6 +1222,11 @@ Dsv41SparseAttnSplitKernel(const float* __restrict__ q, const float* __restrict_
   }
 }
 
+__host__ __device__ constexpr size_t Dsv41SparseHeadOffset(int row, int n_heads, int head, int head_dim) {
+  return (static_cast<size_t>(row) * static_cast<size_t>(n_heads) + static_cast<size_t>(head)) *
+         static_cast<size_t>(head_dim);
+}
+
 // For long prefill batches, two sets of eight waves share each 32-token KV tile.
 // Move Q from LDS to registers for that tile so the block stays below 64 KiB.
 template <int BH = 16>
@@ -1265,10 +1270,10 @@ Dsv41SparseAttnSplitWmmaKernel(const float* __restrict__ q, const float* __restr
 
   Bf16x16 query[8];
   if constexpr (BH == 32) {
+    const size_t qoff = Dsv41SparseHeadOffset(row, n_heads, h0 + group + col16, R);
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
-      const int qh = row * n_heads + h0 + group + col16;
-      const float* src = q + qh * 512 + (warp >> 1) * 128 + i * 16;
+      const float* src = q + qoff + (warp >> 1) * 128 + i * 16;
 #pragma unroll
       for (int j = 0; j < 16; ++j) query[i][j] = static_cast<short>(Dsv41F32ToBf16Bits(src[j]));
     }
@@ -1276,9 +1281,7 @@ Dsv41SparseAttnSplitWmmaKernel(const float* __restrict__ q, const float* __restr
     for (int i = tid; i < BH * (R / 4); i += 256) {
       const int lh = i >> 7;
       const int r = (i & 127) << 2;
-      const size_t qoff =
-          (static_cast<size_t>(row) * static_cast<size_t>(n_heads) + static_cast<size_t>(h0 + lh)) * static_cast<size_t>(R) +
-          static_cast<size_t>(r);
+      const size_t qoff = Dsv41SparseHeadOffset(row, n_heads, h0 + lh, R) + static_cast<size_t>(r);
       const float4 qv = *reinterpret_cast<const float4*>(q + qoff);
       const uint32_t b01 = static_cast<uint32_t>(Dsv41F32ToBf16Bits(qv.x)) |
                            (static_cast<uint32_t>(Dsv41F32ToBf16Bits(qv.y)) << 16);
@@ -1461,10 +1464,7 @@ Dsv41SparseAttnSplitWmmaKernel(const float* __restrict__ q, const float* __restr
       const int lh = group + row0 + 2 * z;
       const float inv_l = 1.0f / s_l[lh];
       const float v = acc_o[ni][z] * inv_l;
-      const size_t dst =
-          (static_cast<size_t>(row) * static_cast<size_t>(n_heads) + static_cast<size_t>(h0 + lh)) *
-              static_cast<size_t>(R) +
-          static_cast<size_t>(col_r);
+      const size_t dst = Dsv41SparseHeadOffset(row, n_heads, h0 + lh, R) + static_cast<size_t>(col_r);
       out[dst] = round_bf16 ? Dsv41RoundBf16(v) : v;
     }
   }
