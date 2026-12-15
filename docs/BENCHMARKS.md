@@ -6,13 +6,16 @@ These results come from one test machine, a Framework Desktop with a Ryzen AI Ma
 The GPU is a Radeon 8060S, gfx1151, with 40 compute units.
 [Calibration](CALIBRATION.md) records the measured limits and host setup.
 
-Results from different branches do not describe one released binary.
-The tables identify each source commit of the private development history. Those commits are not in this repository. A new suite corpus must not be compared directly with an older prompt set.
+As of v0.44.28, the [README](../README.md) gives rates for five model families.
+The [four-family sweep](#unified-v04428-sweep) includes concurrent requests. DeepSeek uses one stream and longer inputs.
+Compare rates only for the same prompts, pack, settings and stream count. Some earlier tables cite commits from private development branches.
 
 ## DeepSeek-V4.1-Flash v0.44.28
 
 One ROCm 10.2 plugin ran the 1017 EXL3 1.68 bpw checkpoint on the Radeon 8060S.
-The 304.15 GiB checkpoint includes the 188.83 GiB NVMe Engram table.
+The checkpoint uses 304.15 GiB on disk, including the 188.83 GiB NVMe Engram table.
+Peak sampled GTT usage was 115.19 GiB.
+The GPU code (`.text`) in the release plugin has the same SHA-256 hash as the code in these tests.
 The performance profile used 120 W sustained and 140 W boost. Power samples include boost.
 
 | One stream | Greedy (tok/s) | Sampled (tok/s) | Power (W), greedy / sampled | Clock (MHz), greedy / sampled |
@@ -23,7 +26,7 @@ The performance profile used 120 W sustained and 140 W boost. Power samples incl
 
 Each rate is the median of three trials. Each trial combined the Merkle tree and HIP prompts, with 80 output tokens per prompt.
 The first token counts toward prefill. Thinking was off. Greedy used temperature 0. Sampling used temperature 1, top-p 0.95 and top-k 0.
-The README rounds these two-decimal rates to tenths. For sampled DSpark 5, the median was 26.34897 tok/s, shown here as 26.35 and in the README as 26.4.
+The sampled DSpark 5 median was 26.34897 tok/s. It rounds directly to 26.35 here and 26.3 in the README and changelog.
 
 | Cold input | Prefill (tok/s) | First token (s) | Attention core (ms/step) | Power (W) | Clock (MHz) |
 |---|---:|---:|---:|---:|---:|
@@ -48,21 +51,164 @@ The [memory estimates](DEEPSEEK_V41_DESIGN.md) cover 262,144 and 1,048,576 token
 GB uses decimal bytes. TFLOPS uses decimal floating-point operations per second.
 These are measured chip limits, not the theoretical rates on a product page.
 
+## Unified v0.44.28 sweep
+
+On Dec 15, 2026, we tested the [v0.44.28 release archive](https://github.com/jaedync/crucible-strix-halo/releases/tag/v0.44.28) (commit `fe67437`).
+We verified the SHA-256 hashes of the archive, the server and all five plugins.
+Each server used ROCm 10.2 on Linux `7.2.11-arch1-1` with the performance profile (120 W sustained, 140 W boost).
+We used the v0.44.23 prompts and settings for all four chart families. See [results.json](results.json) for the rates and binary hashes.
+The [DeepSeek tests](#deepseek-v41-flash-v04428) use a separate single-stream workload.
+
+<p>
+<picture><source media="(prefers-color-scheme: dark)" srcset="img/sweep-decode-c1-dark.svg"><img src="img/sweep-decode-c1-light.svg" width="412" alt="Grouped bar chart: Single-stream decode throughput (greedy vs vendor-sampled), in tokens per second: Qwen4 4.08 (C=1) 128.0 greedy / 119.5 sampled; Flash-Next 4.05 (C=1) 76.6 greedy / 74.4 sampled; Inkling-2 4.09 (B=1) 92.1 greedy / 87.6 sampled; GLM-5.3 2.60 (C=1) 27.1 greedy / 24.5 sampled. v0.44.28, Dec 15, 2026."></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset="img/sweep-decode-batch-dark.svg"><img src="img/sweep-decode-batch-light.svg" width="412" alt="Grouped bar chart: Multi-stream decode throughput (greedy vs vendor-sampled), in tokens per second: Qwen4 4.08 (C=16) 412.5 greedy / 403.6 sampled; Flash-Next 4.05 (C=8) 169.9 greedy / 169.9 sampled; Inkling-2 4.09 (B=8) 190.7 greedy / 156.4 sampled; GLM-5.3 2.60 (C=4) 43.0 greedy / 41.6 sampled. v0.44.28, Dec 15, 2026."></picture>
+</p>
+
+<p>
+<picture><source media="(prefers-color-scheme: dark)" srcset="img/sweep-prefill-16k-dark.svg"><img src="img/sweep-prefill-16k-light.svg" width="412" alt="Bar chart: Cold 16K prefill throughput across four model families, in tokens per second: Qwen4-35B 4.08 HQ 4,518; Flash-Next 4.05bpw 2,394; Inkling-2 SAGE 4.09 1,025; GLM-5.3 sc_2.60bpw 686. v0.44.28, Dec 15, 2026."></picture>
+</p>
+
+### Decode settings
+
+The decode charts use MTP-7 for both Qwen models, DFlash2 for Inkling and MTP-3 for GLM.
+The table also shows GLM with MTP-7 on the same prompts. The number after MTP sets the draft limit.
+Greedy decoding uses temperature 0. These are the sampling settings:
+
+- Qwen4 (4.08 bpw HQ) and Flash-Next (`4.05bpw_h6_ng6`): temperature 0.7, top-p 0.8, top-k 20, presence penalty 1.5, thinking off.
+- Inkling-2-Mini (Sage 4.09 bpw): temperature 1, default thinking setting. The server used `--dflash`. The AR requests used `spec=0`.
+- GLM-5.3-Flash (`sc_2.60bpw`): temperature 1, top-p 0.95, top-k 0, presence penalty 0, thinking off.
+
+For Qwen4, we also tested the ProCreations 4.5 bpw pack with the same settings. Only rows marked **Qwen4 4.5** use this pack.
+Both Qwen4 packs used the RadixArk DFlash2 draft model with `spec=7` for the DFlash2 rows.
+
+### Decode rates
+
+Each pair lists greedy first and sampled second. Pass times exclude stalls.
+In the JSON data, `accept` is the mean number of output tokens per pass, including the first token and any forced tokens.
+The benchmark client sampled power (`power1_average`), GPU clock (`pp_dpm_sclk`) and GTT usage every 100 ms. Power samples include boost.
+
+| Model | Streams | Mode | Greedy (tok/s) | Sampled (tok/s) | ms/pass | Mean power (W) | Median clock (MHz) |
+|---|---:|---|---:|---:|---:|---:|---:|
+| Qwen4 | 1 | AR | 80.73 | 79.81 | 12.39 / 12.53 | 106.5 / 99.2 | 2,895 / 2,900 |
+| Qwen4 | 1 | MTP-7 | 128.04 | 119.52 | 17.76 / 17.49 | 109.3 / 112.8 | 2,899 / 2,899 |
+| Qwen4 | 12 | MTP-7 | 403.09 | 358.01 | 52.26 / 54.11 | 107.9 / 119.1 | 2,823 / 2,899 |
+| Qwen4 | 16 | MTP-7 | 412.48 | 403.56 | 56.24 / 58.52 | 108.1 / 118.3 | 2,865 / 2,899 |
+| Qwen4 | 1 | DFlash2 | 137.39 | 124.59 | 19.89 / 19.87 | 102.8 / 116.5 | 2,662 / 2,895 |
+| Flash-Next | 1 | AR | 42.64 | 42.34 | 23.45 / 23.62 | 113.5 / 109.7 | 2,898 / 2,900 |
+| Flash-Next | 1 | MTP-7 | 76.61 | 74.38 | 36.18 / 35.93 | 120.7 / 119.7 | 2,899 / 2,899 |
+| Flash-Next | 4 | MTP-7 | 127.96 | 129.44 | 67.19 / 68.05 | 115.0 / 126.4 | 2,831 / 2,897 |
+| Flash-Next | 8 | MTP-7 | 169.86 | 169.93 | 94.87 / 99.34 | 117.7 / 125.1 | 2,888 / 2,900 |
+| Inkling-2 | 1 | AR | 52.07 | 49.35 | 19.36 / 20.43 | 87.9 / 84.9 | 2,892 / 2,892 |
+| Inkling-2 | 1 | DFlash2 | 92.09 | 87.64 | 47.97 / 49.85 | 109.9 / 116.2 | 2,864 / 2,864 |
+| Inkling-2 | 8 | DFlash2 | 190.69 | 156.42 | 144.14 / 143.95 | 142.0 / 140.4 | 2,749 / 2,874 |
+| GLM-5.3 | 1 | AR | 19.21 | 19.73 | 52.47 / 51.12 | 105.6 / 95.6 | 2,896 / 2,899 |
+| GLM-5.3 | 1 | MTP-3 | 27.11 | 24.48 | 71.83 / 76.77 | 109.8 / 110.3 | 2,896 / 2,884 |
+| GLM-5.3 | 1 | MTP-7 | 27.74 | 24.94 | 75.83 / 80.52 | 112.0 / 111.5 | 2,897 / 2,880 |
+| GLM-5.3 | 4 | MTP-3 | 43.02 | 41.62 | 142.10 / 152.49 | 126.4 / 128.9 | 2,897 / 2,854 |
+| GLM-5.3 | 4 | MTP-7 | 43.05 | 41.42 | 139.17 / 150.20 | 130.2 / 130.6 | 2,897 / 2,860 |
+| Qwen4 4.5 | 1 | MTP-7 | 147.53 | 129.76 | 23.35 / 22.95 | 97.1 / 110.8 | 2,609 / 2,892 |
+| Qwen4 4.5 | 1 | DFlash2 | 142.79 | 129.84 | 22.90 / 22.57 | 102.0 / 110.8 | 2,637 / 2,894 |
+
+All 4,864 output tokens in the Inkling decode tests were reasoning tokens.
+At eight streams, the Inkling rates including prefill were 167.42 / 140.53 tok/s.
+Qwen4 at 16 streams measured 412.48 / 403.56 tok/s, compared with 470.16 / 462.11 tok/s in v0.44.23.
+The charts use one burst per batch size and sampling mode, as in v0.44.23.
+We repeated the 16-stream Qwen4 test five more times per setting, alternating which setting ran first.
+The greedy median was 414.72 tok/s (411.03 to 416.95). The sampled median was 411.18 tok/s (403.19 to 442.25).
+These runs measure variation within v0.44.28. They do not isolate the effect of a single change.
+
+The client counts the first token as part of prefill.
+For one stream, it divides the remaining tokens by the sum of the decode times.
+For concurrent requests, it divides the remaining tokens across all streams by the interval from the first output to the last.
+
+- The single-stream Qwen tests used a ring buffer and a Merkle tree, with 256 output tokens each.
+- Inkling used a derivative and a ring buffer, with 256 tokens each for AR and 192 each for DFlash2.
+- GLM used the Merkle tree for AR (128 tokens). MTP used the Merkle tree and a HIP kernel (192 tokens each).
+  Some GLM responses contain a token that closes the thinking section. The counts include that token.
+- Each concurrent stream produced 192 tokens. The prompts covered code and systems design. Inkling used eight math and code prompts.
+
+### Cold prefill
+
+The server used `--conversation-cache-mib 0`. Each request had zero cached tokens.
+For each input size, the table shows the median of two rates. Each rate is the input token count divided by time to first token.
+
+| Model | Tier | Input tokens | Prefill (tok/s) | First token (s) | Mean power (W) | Median clock (MHz) |
+|---|---|---:|---:|---:|---:|---:|
+| Qwen4 | 4K | 4,402 | 4,385.30 | 1.004 | 107.8 | 2,168 |
+| Qwen4 | 16K | 17,954 | 4,517.81 | 3.974 | 147.4 | 2,796 |
+| Qwen4 | 32K | 35,874 | 4,439.22 | 8.081 | 141.7 | 2,750 |
+| Flash-Next | 16K | 17,943 | 2,393.84 | 7.496 | 142.8 | 2,689 |
+| Flash-Next | 32K | 35,863 | 2,326.44 | 15.415 | 139.9 | 2,645 |
+| Inkling-2 | 4K | 4,283 | 1,109.12 | 3.862 | 117.6 | 2,769 |
+| Inkling-2 | 16K | 17,051 | 1,024.58 | 16.642 | 129.0 | 2,894 |
+| Inkling-2 | 32K | 34,075 | 900.30 | 37.848 | 128.3 | 2,894 |
+| GLM-5.3 | 16K | 16,997 | 686.09 | 24.774 | 140.7 | 2,738 |
+
+Peak sampled GTT usage was 26.94 GiB for Qwen4 HQ and 109.78 GiB for Flash-Next.
+It was 21.77 GiB for Inkling-2 and 105.56 GiB for GLM-5.3. The ProCreations pack used up to 28.07 GiB.
+
+<details>
+<summary>Reproduce the prompts, seeds and request order</summary>
+
+Use `crucible serve` from the release archive. Set `--conversation-cache-mib 0`. Set `--streams` to the stream count.
+For one stream, set `--ctx 40960` for Qwen and Inkling. Use `--ctx 20480` for GLM.
+For multiple streams, use `--ctx 4096`. Start a separate server for each stream count and draft model.
+Use the default kernel settings. Send one user message per request to `/v1/chat/completions`.
+Include `"stream": true` and `"stream_options": {"include_usage": true}` to receive the token counts.
+Set `enable_thinking=false` for Qwen and GLM. Omit this field for Inkling.
+
+**Warm-up.** Before each test series, send one greedy request with seed 1 and a limit of 16 output tokens.
+Use `Hello.` for all single-stream tests and both Inkling tests.
+For concurrent Qwen and GLM tests, use the first prompt from their list below.
+Use `spec=7` for Qwen and `spec=3` for GLM. Omit `spec` for Inkling.
+Run the cold prefill tests before decode on the four single-stream servers for the chart packs.
+For Qwen4 DFlash2 and both ProCreations tests, start decode immediately after warm-up.
+For each decode mode, run greedy before sampled.
+
+**Cold input.** Use the following Python code for each prompt. Set `tier` to `"4K"`, `"16K"` or `"32K"` and `run` to 1 or 2.
+Use `spec=0`, temperature 0, `max_tokens=8` and seeds 500 and 501.
+
+```python
+n = {"4K": 112, "16K": 448, "32K": 896}[tier]
+line = ("Architecture review note on distributed consensus, cache coherency, lock-free queues, "
+        "memory ordering, and kernel scheduling in modern heterogeneous compute nodes. ")
+prompt = "\n".join(f"[{tier}R{run}:{i:04d}] {line}" for i in range(n))
+prompt += "\nSummarize the key themes in three concise bullets."
+```
+
+**Qwen and GLM prompts:**
+
+1. You are a systems performance engineer. Write a complete, self-contained C++20 lock-free SPSC ring buffer with cache-line padding, acquire-release memory ordering, and batch push/pop.
+2. Write a detailed technical design and Python implementation of an incremental Merkle tree and content-addressed chunk store for a distributed build cache.
+3. Explain how AMD RDNA3 wave32 execution, scalar vs vector registers, LDS bank conflicts, and memory coalescing interact in a tiled GEMV kernel, and write a clean HIP kernel example.
+4. Write a complete Rust implementation of an adaptive token-bucket rate limiter with per-key sharding, monotonic clock handling, burst smoothing, and unit tests.
+
+**Inkling prompts:**
+
+1. Compute the first and second derivatives of f(x) = x^4 * exp(-2x) step by step and find all critical points.
+2. Write a concise C++20 lock-free ring buffer with atomic head and tail indices and batch push/pop.
+3. Explain the mathematical derivation of the Kalman filter predict and update equations, including the optimal Kalman gain, step by step.
+4. Write a Python implementation of Dijkstra's shortest path algorithm using heapq with path reconstruction and complexity analysis.
+5. Derive the closed-form solution for the recurrence a_n = 3 a_{n-1} - 2 a_{n-2} with a_0 = 1, a_1 = 4, and verify for n = 0..6.
+6. Explain how RDNA3 wave32 execution, LDS bank conflicts, and non-temporal buffer loads work in AMD GPUs.
+7. Write a clean Rust implementation of an LRU cache with O(1) get and put operations and brief unit tests.
+8. Prove that the sum of the first n odd positive integers equals n^2 by mathematical induction and give a geometric interpretation.
+
+For one stream, use prompts 1 and 2. For GLM, use prompt 2 for AR and prompts 2 and 3 for MTP.
+Start the AR seeds at 100 for greedy and 110 for sampled decoding. Start the speculative seeds at 120 and 130, respectively.
+Increase the seed by one per prompt. For Inkling DFlash2, omit `spec` on the request.
+
+For concurrent requests, number the streams from zero. Repeat the prompt list in order. Prefix each message with `[S0]`, `[S1]` and so on, followed by one space.
+For Qwen and GLM with `C` streams, start the greedy seeds at `200 + 10*C` and the sampled seeds at `400 + 10*C`.
+For Inkling, start at 400 and 500. Increase the seed by one per stream.
+
+</details>
+
 ## Crucible v0.44.23: Unified Greedy vs Vendor-Sampled Sweep (All 4 Families, ROCm 10.2)
 
 As of `v0.44.23` (Dec 14, 2026, commit `e26bc8e`), all four shipped model families ran in one unified greedy and vendor-sampled sweep on one AMD Ryzen AI Max+ 395 system (Radeon 8060S `gfx1151`, 128 GB LPDDR5X unified memory, ROCm 10.2 runtime, Linux `7.2.11-arch1-1`, `platform_profile=performance`, isolated single-process runs).
 Every run used the SHA-256-verified `v0.44.23` release binary and plugins with `--conversation-cache-mib 0` (`cached_tokens=0` on every prefill).
 Power and GPU clock telemetry sampled `power1_average` and `pp_dpm_sclk` at 100 ms intervals during every arm.
-The structured dataset lives in [results.json](results.json).
-
-<p>
-<picture><source media="(prefers-color-scheme: dark)" srcset="img/sweep-decode-c1-dark.svg"><img src="img/sweep-decode-c1-light.svg" width="412" alt="Grouped bar chart: Single-stream decode throughput (greedy vs vendor-sampled), in tokens per second: Qwen4 4.08 (C=1) 113.6 greedy / 107.9 sampled; Flash-Next 4.05 (C=1) 74.9 greedy / 72.5 sampled; Inkling-2 4.09 (B=1) 91.1 greedy / 87.9 sampled; GLM-5.3 2.60 (C=1) 27.0 greedy / 24.2 sampled. v0.44.23, Dec 14, 2026."></picture>
-<picture><source media="(prefers-color-scheme: dark)" srcset="img/sweep-decode-batch-dark.svg"><img src="img/sweep-decode-batch-light.svg" width="412" alt="Grouped bar chart: Multi-stream decode throughput (greedy vs vendor-sampled), in tokens per second: Qwen4 4.08 (C=16) 470.2 greedy / 462.1 sampled; Flash-Next 4.05 (C=8) 169.2 greedy / 169.6 sampled; Inkling-2 4.09 (B=8) 192.4 greedy / 156.6 sampled; GLM-5.3 2.60 (C=4) 42.8 greedy / 40.5 sampled. v0.44.23, Dec 14, 2026."></picture>
-</p>
-
-<p>
-<picture><source media="(prefers-color-scheme: dark)" srcset="img/sweep-prefill-16k-dark.svg"><img src="img/sweep-prefill-16k-light.svg" width="412" alt="Bar chart: Cold 16K prefill throughput across four model families, in tokens per second: Qwen4-35B 4.08 HQ 4,513; Flash-Next 4.05bpw 2,372; Inkling-2 SAGE 4.09 1,026; GLM-5.3 sc_2.60bpw 683. v0.44.23, Dec 14, 2026."></picture>
-</p>
 
 ### Decode: greedy vs vendor-sampled (`v0.44.23`)
 
