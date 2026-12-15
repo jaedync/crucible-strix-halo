@@ -19,10 +19,15 @@ impl MoeFit {
         Self { top_k: routing_k(cli, env.as_deref()), prefill, dflash, ..Self::default() }
     }
 
+    /// Batch serve can receive a wider route than the launch default. The native reserve covers stock K.
     pub fn stage_bytes(self, qwen4: bool) -> u64 {
-        self.top_k.map_or(0, |k| {
-            super::stage_fit::extra_bytes(qwen4, self.prefill, k, self.pack.native_fp8, self.pack.mtp_fp8)
-        })
+        super::stage_fit::extra_bytes(
+            qwen4,
+            self.prefill,
+            crate::request::MAX_THINK_MOE_TOP_K,
+            self.pack.native_fp8,
+            self.pack.mtp_fp8,
+        )
     }
 
     // Inkling2GpuSession reserves one shared target pool. DFlash can verify eight slots in one pass.
@@ -85,6 +90,15 @@ mod tests {
         let dflash = MoeFit { dflash: true, ..run };
         assert_eq!(dflash.inkling_workspace(8, true), 298_910_208 + 119 * 201_088 * 4);
         assert_eq!(dflash.inkling_workspace(9, true), dflash.inkling_workspace(8, true));
+    }
+
+    #[test]
+    fn batch_stage_reserves_the_largest_request_even_without_a_launch_override() {
+        for top_k in [None, Some(1), Some(8), Some(16), Some(32)] {
+            let moe = MoeFit { top_k, prefill: Some(0), ..MoeFit::default() };
+            assert_eq!(moe.stage_bytes(true), 90_635_264);
+            assert_eq!(moe.stage_bytes(false), 124_151_552);
+        }
     }
 
     #[test]

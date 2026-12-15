@@ -952,7 +952,7 @@ mod tests {
     }
 
     #[test]
-    fn runtime_moe_fit_changes_the_qwen_stream_recommendation() {
+    fn batch_moe_fit_reserves_phase_scratch_at_every_launch_width() {
         let dir = std::env::temp_dir().join(format!("crucible-zc-moe-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("config.json"), r#"{"model_type":"qwen4_moe","hidden_size":2048}"#).unwrap();
@@ -967,14 +967,20 @@ mod tests {
             kfd_gfx: vec![],
             class: MemoryClass::Full128G,
         };
-        for (k, streams) in [("8", "12"), ("16", "8")] {
+        for k in ["8", "16", "32"] {
             let argv =
                 ["crucible", "--no-auto-mtp", "--mtp-window=4096", "--moe-top-k", k, checkpoint].map(String::from);
             let launch =
                 prepare_serve_with(&argv, None, &host, &HfOptions::default(), &MtpFetchOptions::default()).unwrap();
-            assert!(launch.argv.windows(2).any(|p| p == ["--streams", streams]), "{:?}", launch.argv);
+            assert!(launch.argv.windows(2).any(|p| p == ["--streams", "8"]), "{:?}", launch.argv);
         }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    // Keep the original slot and cache boundaries. Weights plus Qwen4 phase scratch cost the stated GiB.
+    fn weights_with_phase_scratch(gib: u64) -> String {
+        let weights = (gib << 30) - 5_472_677_120;
+        format!(r#"{{"metadata":{{"total_size":{weights}}}}}"#)
     }
 
     #[test]
@@ -982,9 +988,9 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("crucible-zc-window-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("config.json"), r#"{"model_type":"qwen4_moe","hidden_size":2048}"#).unwrap();
-        // 122 GiB minus 11 GiB reserve, 9700 MiB cache, 4 GiB scratch and 30 GiB weights:
+        // 122 GiB minus 11 GiB reserve, 9700 MiB cache, 4 GiB cushion and 30 GiB for weights and phase scratch:
         // 12 bounded slots fit, but 12 full slots do not (both BF16 and FP32 pools).
-        std::fs::write(dir.join("model.safetensors.index.json"), r#"{"metadata":{"total_size":32212254720}}"#).unwrap();
+        std::fs::write(dir.join("model.safetensors.index.json"), weights_with_phase_scratch(30)).unwrap();
         let host = HostMemory {
             mem_total_kb: Some(122 * 1024 * 1024),
             mem_available_kb: None,
@@ -1091,7 +1097,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("config.json"), r#"{"model_type":"qwen4_moe","hidden_size":2048}"#).unwrap();
         std::fs::write(dir.join("ngram_embedding.safetensors"), [0u8; 64]).unwrap();
-        std::fs::write(dir.join("model.safetensors.index.json"), r#"{"metadata":{"total_size":64424509440}}"#).unwrap();
+        std::fs::write(dir.join("model.safetensors.index.json"), weights_with_phase_scratch(60)).unwrap();
         let host = HostMemory {
             mem_total_kb: Some(94 * 1024 * 1024),
             mem_available_kb: None,
@@ -1099,7 +1105,7 @@ mod tests {
             class: MemoryClass::Mid96G,
         };
         // The recommendation includes a short slot, but --streams alone starts four full slots.
-        // After 60 GiB of weights and a 14 GiB reserve, 20 GiB remain for state and cache.
+        // After 60 GiB of weights and phase scratch, a 14 GiB reserve leaves 20 GiB for state and cache.
         let cache = |short: bool, window: &str| {
             let mut args = vec!["crucible", "--no-auto-mtp", dir.to_str().unwrap()];
             args.extend(["--streams", "4", "--mtp-window", window]);
