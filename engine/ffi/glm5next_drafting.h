@@ -11,6 +11,17 @@
 namespace crucible::ffi::glm5next {
 using AdaptiveDraft = crucible::glm5next::Glm5NextAdaptiveDraftState;
 
+// A top-p draw uses the full normalizer before truncation. Reducing an unrestricted row changes its support.
+inline HeadScreenHint TargetHeadHint(const sampling::Options& options) {
+  if (!options.HostDraw()) return HeadScreenHint::kGreedy;
+  // The first 20 tokens fit within 43 blocks on the calibration rows. Top-32 needed up to 71.
+  constexpr int kMaxTestedTopK = 20;
+  if (!sampling::UseShortlist(options) || options.top_k > kMaxTestedTopK || options.top_p > 0.99) {
+    return HeadScreenHint::kExact;
+  }
+  return HeadScreenHint::kTopK;
+}
+
 struct DraftFeedback {
   static constexpr int kLossLimit = 2, kGreedyChains = 8;
   std::array<int, AdaptiveDraft::kMaxDepth> keyed_argmax;

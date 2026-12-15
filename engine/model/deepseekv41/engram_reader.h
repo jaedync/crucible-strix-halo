@@ -511,18 +511,21 @@ class EngramSsdTable {
       throw std::runtime_error("deepseek_v41 engram: invalid safetensors file " + path);
     }
     // Disable kernel 128 KiB readahead amplification on 264-byte random row fetches.
-    ::posix_fadvise(guard.fd, 0, 0, POSIX_FADV_RANDOM);
+    const int advice = ::posix_fadvise(guard.fd, 0, 0, POSIX_FADV_RANDOM);
+    if (advice != 0) {
+      throw std::runtime_error(std::string("deepseek_v41 engram: random access advice failed: ") + std::strerror(advice));
+    }
     const uint64_t file_size = static_cast<uint64_t>(sb.st_size);
 
     uint8_t len_buf[8];
-    PreadExact(guard.fd, len_buf, 8, 0, path);
+    PreadExact(guard.fd, len_buf, 8, 0, path.c_str());
     uint64_t hlen = 0;
     for (int i = 0; i < 8; ++i) hlen |= static_cast<uint64_t>(len_buf[i]) << (8 * i);
     if (hlen == 0 || hlen > (64u << 20) || hlen > file_size - 8) {
       throw std::runtime_error("deepseek_v41 engram: invalid header length in " + path);
     }
     std::string header(static_cast<size_t>(hlen), '\0');
-    PreadExact(guard.fd, reinterpret_cast<uint8_t*>(header.data()), static_cast<size_t>(hlen), 8, path);
+    PreadExact(guard.fd, reinterpret_cast<uint8_t*>(header.data()), static_cast<size_t>(hlen), 8, path.c_str());
     const uint64_t data0 = 8 + hlen;
     const uint64_t payload_bytes = file_size - data0;
 
@@ -612,46 +615,90 @@ class EngramSsdTable {
     layers_ = std::move(slices);
   }
 
+  // Lookup tables (thread-safe C++20 static init, 0-ULP identical to F8E8M0ToF32 / F8E4M3FnToF32).
+  static const float* F8E8M0Table() noexcept {
+    static const struct Table {
+      float v[256];
+      Table() noexcept {
+        for (int i = 0; i < 256; ++i) v[i] = F8E8M0ToF32(static_cast<uint8_t>(i));
+      }
+    } tbl;
+    return tbl.v;
+  }
+
+  static const float* F8E4M3FnTable() noexcept {
+    static const struct Table {
+      float v[256];
+      Table() noexcept {
+        for (int i = 0; i < 256; ++i) v[i] = F8E4M3FnToF32(static_cast<uint8_t>(i));
+      }
+    } tbl;
+    return tbl.v;
+  }
+
+  // Fetches and dequantizes a single row from `layer_slot` into `dst_f32[head_dim]` via stack-buffered pread.
+  // Thread-safe for concurrent callers sharing this read-only EngramSsdTable fd (NVMe QD>1).
+  void LookupSingleRow(int layer_slot, int64_t row, float* dst_f32) const {
+    if (fd_ < 0 || layer_slot < 0 || static_cast<size_t>(layer_slot) >= layers_.size()) {
+      throw std::invalid_argument("deepseek_v41 engram: invalid table state or layer_slot");
+    }
+    const LayerSlice& ls = layers_[static_cast<size_t>(layer_slot)];
+    if (row < 0 || row >= ls.rows) {
+      throw std::out_of_range("deepseek_v41 engram: hash row out of range");
+    }
+    uint8_t wstack[256];
+    uint8_t sstack[16];
+    std::vector<uint8_t> wheap;
+    std::vector<uint8_t> sheap;
+    uint8_t* wptr = wstack;
+    uint8_t* sptr = sstack;
+    if (ls.head_dim > 256) {
+      wheap.resize(static_cast<size_t>(ls.head_dim));
+      wptr = wheap.data();
+    }
+    if (ls.scale_cols > 16) {
+      sheap.resize(static_cast<size_t>(ls.scale_cols));
+      sptr = sheap.data();
+    }
+    const uint64_t w_off = ls.weight_file_offset + static_cast<uint64_t>(row) * static_cast<uint64_t>(ls.head_dim);
+    const uint64_t s_off = ls.scale_file_offset + static_cast<uint64_t>(row) * static_cast<uint64_t>(ls.scale_cols);
+    PreadExact(fd_, wptr, static_cast<size_t>(ls.head_dim), w_off, "ngram_embedding.safetensors");
+    PreadExact(fd_, sptr, static_cast<size_t>(ls.scale_cols), s_off, "ngram_embedding.safetensors");
+    const float* e8_lut = F8E8M0Table();
+    const float* e4_lut = F8E4M3FnTable();
+    for (int blk = 0; blk < ls.scale_cols; ++blk) {
+      const float sc = e8_lut[sptr[blk]];
+      const int base = blk * 32;
+      for (int j = 0; j < 32; ++j) {
+        const float v = e4_lut[wptr[base + j]] * sc;
+        dst_f32[base + j] = crucible::exl3_host::Bf16BitsToF32(crucible::exl3_host::F32ToBf16Bits(v));
+      }
+    }
+  }
+
   // Fetches `n_cols` rows via pread for one token at `layer_slot`, dequantizes F8_E4M3 * F8_E8M0 into BF16-rounded
   // float32 output of length `n_cols * head_dim` (matching ParallelEngramEmbedding.forward).
   void LookupTokenRows(int layer_slot, const int64_t* hash_ids, int n_cols, float* out_f32) const {
     if (fd_ < 0 || layer_slot < 0 || static_cast<size_t>(layer_slot) >= layers_.size()) {
       throw std::invalid_argument("deepseek_v41 engram: invalid table state or layer_slot");
     }
-    const LayerSlice& ls = layers_[static_cast<size_t>(layer_slot)];
-    std::vector<uint8_t> wbuf(static_cast<size_t>(ls.head_dim));
-    std::vector<uint8_t> sbuf(static_cast<size_t>(ls.scale_cols));
+    const int hd = layers_[static_cast<size_t>(layer_slot)].head_dim;
     for (int c = 0; c < n_cols; ++c) {
-      const int64_t row = hash_ids[c];
-      if (row < 0 || row >= ls.rows) {
-        throw std::out_of_range("deepseek_v41 engram: hash row out of range");
-      }
-      const uint64_t w_off = ls.weight_file_offset + static_cast<uint64_t>(row) * static_cast<uint64_t>(ls.head_dim);
-      const uint64_t s_off = ls.scale_file_offset + static_cast<uint64_t>(row) * static_cast<uint64_t>(ls.scale_cols);
-      PreadExact(fd_, wbuf.data(), wbuf.size(), w_off, "ngram_embedding.safetensors");
-      PreadExact(fd_, sbuf.data(), sbuf.size(), s_off, "ngram_embedding.safetensors");
-      float* dst = out_f32 + static_cast<size_t>(c) * static_cast<size_t>(ls.head_dim);
-      for (int blk = 0; blk < ls.scale_cols; ++blk) {
-        const float sc = F8E8M0ToF32(sbuf[static_cast<size_t>(blk)]);
-        for (int j = 0; j < 32; ++j) {
-          const float v = F8E4M3FnToF32(wbuf[static_cast<size_t>(blk * 32 + j)]) * sc;
-          dst[blk * 32 + j] = crucible::exl3_host::Bf16BitsToF32(crucible::exl3_host::F32ToBf16Bits(v));
-        }
-      }
+      LookupSingleRow(layer_slot, hash_ids[c], out_f32 + static_cast<size_t>(c) * static_cast<size_t>(hd));
     }
   }
 
  private:
-  static void PreadExact(int fd, uint8_t* dst, size_t n, uint64_t offset, const std::string& label) {
+  static void PreadExact(int fd, uint8_t* dst, size_t n, uint64_t offset, const char* label) {
     size_t done = 0;
     while (done < n) {
       const ssize_t r = ::pread(fd, dst + done, n - done, static_cast<off_t>(offset + done));
       if (r < 0) {
         if (errno == EINTR) continue;
-        throw std::runtime_error("deepseek_v41 engram pread failed on " + label + ": " + std::strerror(errno));
+        throw std::runtime_error(std::string("deepseek_v41 engram pread failed on ") + label + ": " + std::strerror(errno));
       }
       if (r == 0) {
-        throw std::runtime_error("deepseek_v41 engram unexpected EOF on " + label);
+        throw std::runtime_error(std::string("deepseek_v41 engram unexpected EOF on ") + label);
       }
       done += static_cast<size_t>(r);
     }

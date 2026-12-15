@@ -109,6 +109,8 @@ template <class E> GenResult RunDebugSchedule(E& eng, const GenOptions& o) {
   std::vector<int> last;
   int row = 0;
   size_t i = 0;
+  crucible::ScopedHeadScreenHint debug_hs(
+      eng, !o.step_logits.empty() ? crucible::HeadScreenHint::kExact : crucible::HeadScreenHint::kGreedy);
   for (const auto& c : chunks) {
     if (o.debug_restore_at && i == o.debug_restore_at) DebugRestore(eng, o, i);
     else if (o.debug_state_at && i == o.debug_state_at) DebugDumpState(eng, o, "at");

@@ -17,6 +17,13 @@
 
 namespace crucible::inkling2 {
 
+// CopyLogits exposes the entire target row even after a sparse draw. Reuse the normalized input saved by Score.
+void RestoreInkling2LogitsTu(const Inkling2DeviceWeights& dw, Inkling2DeviceWorkspace& ws, int row, hipStream_t stream) {
+  const float* input = ws.screen->scratch.x_saved + size_t(row) * dw.geom.hidden;
+  ProjectInkling2Head(dw, input, 1, ws.logits + size_t(row) * dw.unembed.out_dim, ws, stream);
+  HIP_OK(hipStreamSynchronize(stream));
+}
+
 // Explicit host entry points so the linker keeps every inkling2_loop and DSpark MTP kernel in the code object.
 std::vector<float> RunInkling2ForwardTu(
     const Inkling2DeviceWeights& dw, const std::vector<int>& tokens,

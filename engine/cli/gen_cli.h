@@ -13,6 +13,7 @@
 #include "../runtime/draft_value.h"
 #include "../runtime/dflash_lookup_greedy.h"
 #include "../exl3/safetensors.h"
+#include "../exl3/head_screen_policy.h"
 #include "../layers/moe_routing_config.h"
 #include "../runtime/gen_options.h"
 #include "version.h"
@@ -389,17 +390,21 @@ GenResult RunGen(Engine& eng, const GenOptions& o, const std::vector<int>& block
   const auto copy = [](float* dst, const float* src, size_t count) {
     HIP_OK(hipMemcpyAsync(dst, src, count * sizeof(float), hipMemcpyDeviceToDevice, 0));
   };
-  const std::vector<int> last = RunPrompt(eng, std::span<const int>(ids), chunk,
+  const std::vector<int> last = [&] {
+    crucible::ScopedHeadScreenHint prompt_hs(
+        eng, next_logits ? crucible::HeadScreenHint::kExact : crucible::HeadScreenHint::kGreedy);
+    return RunPrompt(eng, std::span<const int>(ids), chunk,
 #if defined(__HIPCC__) && defined(QWEN4_MODEL_TARGET)
-      spec > 0 && !eng.HasDFlash2(),
+        spec > 0 && !eng.HasDFlash2(),
 #else
-      spec > 0,
+        spec > 0,
 #endif
-      o.dump,
-      stk, carry, mpos, copy,
-      [&](float* s, const int* tokens, int count, int pos) { eng.Mtp(s, tokens, count, pos, o.last_head == 0); },
-      [&](int row) { if (next_logits) copy(next_logits, eng.logits() + size_t(row) * kVocab, kVocab); },
-      o.mtp_prefix, resume, o.conversation);
+        o.dump,
+        stk, carry, mpos, copy,
+        [&](float* s, const int* tokens, int count, int pos) { eng.Mtp(s, tokens, count, pos, o.last_head == 0); },
+        [&](int row) { if (next_logits) copy(next_logits, eng.logits() + size_t(row) * kVocab, kVocab); },
+        o.mtp_prefix, resume, o.conversation);
+  }();
   const bool have_carry = spec && (resume.length < ids.size() || resume.have_carry);
   HIP_OK(hipStreamSynchronize(0));
   res.prefill_s = Now() - t0;
@@ -437,6 +442,8 @@ GenResult RunGen(Engine& eng, const GenOptions& o, const std::vector<int>& block
   bool save_tail = o.conversation && o.conversation->save && o.conversation->save_generated_tail &&
                    !(o.overlap && o.overlap_set);
   const bool overlap_enabled = o.overlap != 0 && !save_tail;
+  crucible::ScopedHeadScreenHint gen_hs_scope(
+      eng, save_tail ? crucible::HeadScreenHint::kExact : crucible::HeadScreenHint::kGreedy);
   if (spec == 0) {
     for (int i = 1; i < n && !res.stopped; ++i) {
       st.Begin();

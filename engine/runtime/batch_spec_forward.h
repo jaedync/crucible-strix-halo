@@ -35,6 +35,7 @@
             sub.reserve(idxs.size());
             for (size_t idx : idxs) sub.push_back(spans[idx]);
             const auto sub_out = ForwardVerifySpans(sub, dump);
+            EnsureFullTargetLogits();
             size_t pos = 0;
             for (size_t idx : idxs) {
               const size_t n = spans[idx].tokens.size();
@@ -223,6 +224,8 @@
       }
     }
     Mark("hc_mix");
+    head_screen_ws_.active = false;
+    head_screen_plan_ = nullptr;
     // DraftQGemvKernel<2|4, 1|2|4|8> has 0 spills under ROCm 10.2 on both Qwen4 and Flash-Next.
     if (draft_q_ && n <= kMaxStreams) {
       const Group& head=DraftGroup(n);

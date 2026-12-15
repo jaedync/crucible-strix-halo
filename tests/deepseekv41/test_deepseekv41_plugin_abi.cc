@@ -3,6 +3,7 @@
 #include "../../engine/ffi/deepseekv41_backend.h"
 #include "../../engine/model/deepseekv41/geometry.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <dlfcn.h>
@@ -54,7 +55,7 @@ static void WriteTinyDeepseekV41Config(const fs::path& dir) {
       "o_groups": 2,
       "swiglu_limit": 10.0,
       "rms_norm_eps": 1e-20,
-      "max_position_embeddings": 256,
+      "max_position_embeddings": 1024,
       "rope_theta": 10000,
       "rope_scaling": {
         "rope_type": "yarn",
@@ -95,6 +96,39 @@ static void WriteTinyDeepseekV41Config(const fs::path& dir) {
       "num_nextn_predict_layers": 0
     }
   })";
+}
+
+// An exact GEMV pass over a wide prefill grid can outlast the server watchdog.
+// The reported grid stays fixed. The cursor gives the actual work per call.
+static void CheckWideGrid(const crucible_plugin_v1_t& vt, const std::string& checkpoint) {
+  const char* args[] = {"--ctx", "1024", "--streams", "1", "--prefill", "1024"};
+  crucible_serve_cfg_t cfg{};
+  cfg.struct_size = sizeof(cfg);
+  cfg.checkpoint = checkpoint.c_str();
+  cfg.args = args;
+  cfg.n_args = 6;
+  std::vector<std::string> events;
+  int32_t status = -1;
+  crucible_serve_t* server = nullptr;
+  CHECK(vt.serve_start(&cfg, &CollectLine, &events, &server, &status) == CRUCIBLE_OK);
+  if (!server) return;
+  CHECK(!events.empty() && events.front().find(R"("prefill_rows":1024)") != std::string::npos);
+  auto send = [&](const std::string& cmd) {
+    events.clear();
+    CHECK(vt.serve_command(server, cmd.c_str(), cmd.size()) == CRUCIBLE_OK);
+  };
+  std::string ids = "3";
+  for (int i = 1; i < 513; ++i) ids += ",3";
+  send(R"({"op":"open","request_id":1,"request":{"ids":[)" + ids + R"(],"max_tokens":1}})");
+  const int limit = crucible::NumericsExact() ? 256 : 1024;
+  for (int offset = 0; offset < 513; offset += limit) {
+    send(R"({"op":"prefill","request_id":1})");
+    const int end = std::min(offset + limit, 513);
+    CHECK(events.size() == (end < 513 ? 1u : 3u));
+    CHECK(!events.empty() && events.back().find("\"cursor\":" + std::to_string(end) + ",") != std::string::npos);
+  }
+  send(R"({"op":"shutdown"})");
+  CHECK(vt.serve_stop(server, &status) == CRUCIBLE_OK && status == 0);
 }
 
 int main(int argc, char** argv) {
@@ -184,14 +218,16 @@ int main(int argc, char** argv) {
     CHECK(vt.engine_free(eng) == CRUCIBLE_OK);
   }
 
+  CheckWideGrid(vt, valid_str);
+
   // Batch-v1 serve protocol smoke.
   std::vector<std::string> lines;
-  const char* argv_serve[] = {"--ctx", "128", "--streams", "2"};
+  const char* argv_serve[] = {"--ctx", "128", "--streams", "2", "--prefill", "16"};
   crucible_serve_cfg_t srv_cfg{};
   srv_cfg.struct_size = sizeof(srv_cfg);
   srv_cfg.checkpoint = valid_str.c_str();
   srv_cfg.args = argv_serve;
-  srv_cfg.n_args = 4;
+  srv_cfg.n_args = 6;
   crucible_serve_t* srv = nullptr;
   int32_t exit_status = -1;
   CHECK(vt.serve_start(&srv_cfg, &CollectLine, &lines, &srv, &exit_status) == CRUCIBLE_OK);
@@ -200,6 +236,7 @@ int main(int argc, char** argv) {
   CHECK(lines[0].find("\"family\":\"deepseekv41\"") != std::string::npos);
   CHECK(lines[0].find("\"arch\":\"deepseek_v41\"") != std::string::npos);
   CHECK(lines[0].find("\"slot_contexts\":[128,128]") != std::string::npos);
+  CHECK(lines[0].find(R"("prefill_rows":16,)") != std::string::npos);
   CHECK(lines[0].find("\"ping\":true") != std::string::npos);
 
   auto send_cmd = [&](const std::string& cmd) {
@@ -253,6 +290,7 @@ int main(int argc, char** argv) {
   CHECK(stray_toks == 0);
   // Unsupported open field, max_tokens=0, spec=17, empty step/verify_step, and "request" before "op" order.
   const size_t before_unsup = lines.size();
+  send_cmd(R"({"op":"open","request_id":7,"request":{"ids":[3,4],"max_tokens":1,"top_logprobs":2}})");
   send_cmd(R"({"op":"open","request_id":7,"request":{"ids":[3,4],"max_tokens":1,"constraint":{}}})");
   send_cmd(R"({"op":"open","request_id":7,"request":{"ids":[3,4],"max_tokens":0}})");
   send_cmd(R"({"op":"open","request_id":7,"request":{"ids":[3,4],"max_tokens":1,"spec":17}})");
@@ -269,7 +307,7 @@ int main(int argc, char** argv) {
       saw_req_before_op_open = true;
     }
   }
-  CHECK(open_rec_errs == 4);
+  CHECK(open_rec_errs == 5);
   CHECK(saw_req_before_op_open);
   // Regression M-R2-2 & L-R3-1: empty request_ids and non-open ops carrying stray "request" must emit recoverable=false.
   const size_t before_empty = lines.size();
@@ -302,7 +340,13 @@ int main(int argc, char** argv) {
       }
     }
     CHECK(opened_exact);
-    send_cmd(R"({"op":"prefill","request_id":8})");
+    for (int cursor = 16; cursor <= 128; cursor += 16) {
+      const size_t before = lines.size();
+      send_cmd(R"({"op":"prefill","request_id":8})");
+      CHECK(lines.size() == before + (cursor < 128 ? 1 : 3));
+      CHECK(lines.back().find(R"("event":"batch_end")") != std::string::npos);
+      CHECK(lines.back().find("\"cursor\":" + std::to_string(cursor)) != std::string::npos);
+    }
     // Regression H4: stop_ids:[] clears default_stop so EOS token (1) does NOT trigger finish_reason="stop".
     // With base=255: emitted=0 -> (255+0+1)%256=0; emitted=1 -> (255+1+1)%256=1 (EOS!); emitted=2 -> 2 (length!).
     const size_t b_eos = lines.size();
@@ -327,6 +371,28 @@ int main(int argc, char** argv) {
     CHECK(saw_len_done);
   }
   send_cmd(R"({"op":"step","request_ids":[1]})");
+  int completed_tails = 0;
+  // Vary the tail and cancellation point, then reopen the same slot and request id.
+  for (int len = 1; len <= 128; ++len) {
+    std::string ids = "3";
+    for (int i = 1; i < len; ++i) ids += ",3";
+    send_cmd(R"({"op":"open","request_id":10,"request":{"ids":[)" + ids + R"(],"max_tokens":1}})");
+    const int cancel_after = 16 * ((len * 13) % 9);
+    if (cancel_after >= len) ++completed_tails;
+    for (int offset = 0; offset < len; offset += 16) {
+      if (offset == cancel_after) {
+        send_cmd(R"({"op":"close","request_id":10})");
+        break;
+      }
+      const size_t before = lines.size();
+      send_cmd(R"({"op":"prefill","request_id":10})");
+      const int end = std::min(offset + 16, len);
+      CHECK(lines.size() == before + (end < len ? 1 : 3));
+      CHECK(lines.back().find("\"cursor\":" + std::to_string(end)) != std::string::npos);
+      send_cmd(R"({"op":"ping"})");
+      CHECK(lines.back().find("\"cursor\"") == std::string::npos);
+    }
+  }
   send_cmd(R"({"op":"shutdown"})");
   CHECK(vt.serve_stop(srv, &exit_status) == CRUCIBLE_OK);
   CHECK(exit_status == 0);
@@ -368,6 +434,56 @@ int main(int argc, char** argv) {
     }
   }
 
+  // Regression: set_engram_token_map installs valid compressed vocab map and fails closed on invalid maps.
+  {
+    std::vector<std::string> elines;
+    const char* e_argv[] = {"--ctx", "128", "--streams", "1"};
+    crucible_serve_cfg_t ec{};
+    ec.struct_size = sizeof(ec);
+    ec.checkpoint = valid_str.c_str();
+    ec.args = e_argv;
+    ec.n_args = 4;
+    crucible_serve_t* es = nullptr;
+    int32_t eexit = -1;
+    CHECK(vt.serve_start(&ec, &CollectLine, &elines, &es, &eexit) == CRUCIBLE_OK);
+    if (es) {
+      CHECK(!elines.empty() && elines[0].find("\"engram_token_map\":true") != std::string::npos);
+      CHECK(!elines.empty() && elines[0].find(R"("prefill_rows":128,)") != std::string::npos);
+      std::string good_ids = "[";
+      for (int k = 0; k < 256; ++k) {
+        if (k > 0) good_ids += ',';
+        good_ids += std::to_string((k * 7) % 64);
+      }
+      good_ids += "]";
+      const std::string good_cmd = R"({"op":"set_engram_token_map","ids":)" + good_ids + "}";
+      const size_t before_good = elines.size();
+      CHECK(vt.serve_command(es, good_cmd.c_str(), good_cmd.size()) == CRUCIBLE_OK);
+      bool good_ok = false;
+      for (size_t i = before_good; i < elines.size(); ++i) {
+        CHECK(elines[i].find("\"event\":\"error\"") == std::string::npos);
+        if (elines[i].find("\"event\":\"batch_end\"") != std::string::npos &&
+            elines[i].find("\"op\":\"set_engram_token_map\"") != std::string::npos) {
+          good_ok = true;
+        }
+      }
+      CHECK(good_ok);
+
+      const std::string bad_len = R"({"op":"set_engram_token_map","ids":[0,1,2]})";
+      const size_t before_bad = elines.size();
+      CHECK(vt.serve_command(es, bad_len.c_str(), bad_len.size()) == CRUCIBLE_OK);
+      bool saw_bad_err = false;
+      for (size_t i = before_bad; i < elines.size(); ++i) {
+        if (elines[i].find("\"event\":\"error\"") != std::string::npos) saw_bad_err = true;
+      }
+      CHECK(saw_bad_err);
+
+      const std::string sd = R"({"op":"shutdown"})";
+      CHECK(vt.serve_command(es, sd.c_str(), sd.size()) == CRUCIBLE_OK);
+      CHECK(vt.serve_stop(es, &eexit) == CRUCIBLE_OK);
+      CHECK(eexit == 0);
+    }
+  }
+
   // Unknown serve flag must fail closed.
   {
     const char* bad_argv[] = {"--ctx", "128", "--streams", "1", "--unknown-flag", "1"};
@@ -389,8 +505,8 @@ int main(int argc, char** argv) {
     if (l.find("\"event\":\"token\"") != std::string::npos) ++token_events;
     if (l.find("\"event\":\"done\"") != std::string::npos) ++done_events;
   }
-  CHECK(token_events == 6);  // req 1 (2) + req 8 (1) + req 9 (3)
-  CHECK(done_events == 3);   // req 1 + req 8 + req 9
+  CHECK(token_events == 6 + completed_tails);  // req 1 (2) + req 8 (1) + req 9 (3) + completed tails
+  CHECK(done_events == 3 + completed_tails);
 
   fs::remove_all(base);
   dlclose(handle);

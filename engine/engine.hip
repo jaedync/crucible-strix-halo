@@ -61,6 +61,7 @@
 #include "exl3/exl3_ring.h"
 #include "exl3/ring_rows.h"
 #include "exl3/front6.h"
+#include "exl3/head_screen.h"
 #include "runtime/pass_rows.h"
 #include "runtime/verify_dispatch.h"
 
@@ -287,6 +288,7 @@ class Engine {
 #endif
     LoadAblation(capacity);
     if (prefill_rows_) InitPrefill();
+    InitHeadScreen();
     std::fprintf(stderr, "weights %.2f GB, context %d, prefill rows %d\n", m_.bytes / 1e9, ctx_, prefill_rows_);
     std::fprintf(stderr, "prefill: %s\n", prefill_path_.c_str());
     if (compact_state_)
@@ -472,6 +474,8 @@ class Engine {
   void Reset() {
     sequence_->Reset();
     overlap_logits_.Clear();
+    head_screen_ws_.active = false;
+    head_screen_plan_ = nullptr;
 #ifdef QWEN4_MODEL_TARGET
     if (dflash2_) dflash2_->Reset(ActiveStream());
 #endif
@@ -533,6 +537,7 @@ class Engine {
                                  : std::clamp(block_size, qwen4::kDFlashBlock, qwen4::kDFlashMaxBlock);
     const int proposals = B - 1;
     const auto step = dflash2_->Step(slot, cur_pos, anchor_tok);
+    head_screen_ws_.active = false;
     if (peer.slot < 0 && !prof_ && !full_head && draft_blocks_ && draft_q_ && !m_.head.IsBf16())
       return ReplayDFlash(slot, step, B);
     profile_scope_ = "dflash2:";
@@ -598,6 +603,9 @@ class Engine {
     draft_margin_ = INFINITY;
     overlap_.reset();
     overlap_logits_.Clear();
+    head_screen_ws_.active = false;
+    head_screen_plan_ = nullptr;
+    head_screen_hint_ = crucible::HeadScreenHint::kTopK;
     for (auto& mark : marks_) HIP_OK(hipEventDestroy(mark.first));
     marks_.clear();
     prof_ = false;
@@ -786,7 +794,7 @@ class Engine {
         if (m_.head.IsBf16()) overlap_->BeginBf16(m_.head.bf16, x_, H_, R, lora_dev);
         else
 #endif
-        overlap_->Begin(P.head, x_, H_, R, lora_dev);
+        overlap_->Begin(P.head, x_, H_, R, lora_dev, head_screen_.get(), head_screen_hint_);
         // Pair each known next token with its exact trunk stack. On rejection,
         // later calls overwrite the unused suffix of the MTP cache.
         Mtp(overlap_->Stacks(), tokens + 1, R - 1, mtp_pos, false);
@@ -849,6 +857,7 @@ class Engine {
       return {};
     }
     if (!draft_last_only_) return Head(m_.mtp.mixer, P, R, true);
+    head_screen_ws_.active = false;
     const float* last = H_ + (size_t)(R - 1) * kWide;
     DraftChoice* const out_choice = lead_keep ? choice_lead_ : (sync_choice ? choice_ : nullptr);
     MtpScoreLastRow(last, full_head, out_choice);
@@ -1073,7 +1082,16 @@ class Engine {
   size_t Length() const { return sequence_->hist.size(); }
   int Context() const { return ctx_; }
 
-  const float* logits() const { return logits_; }
+  const float* logits() const {
+    EnsureFullTargetLogits(false);
+    return logits_;
+  }
+  crucible::HeadScreenHint SetHeadScreenHint(crucible::HeadScreenHint hint) {
+    const auto prev = head_screen_hint_;
+    head_screen_hint_ = hint;
+    return prev;
+  }
+  bool HasHeadScreen() const { return head_screen_ != nullptr; }
   SequenceState& ActiveSequence() { return *sequence_; }
 
   // ---- image input (serve --vision 1) ----
@@ -1222,15 +1240,54 @@ class Engine {
     }, [] { std::this_thread::sleep_for(std::chrono::microseconds(100)); });
   }
 
+  void EnsureFullTargetLogits(bool from_overlap = false) const {
+    if (from_overlap) {
+      if (overlap_ && overlap_->IsScreened()) {
+        const crucible::LmHeadLoraDev* const lora_dev = lm_head_lora_.dev.Valid() ? &lm_head_lora_.dev : nullptr;
+        overlap_->EnsureFullLogits(lora_dev);
+      }
+      return;
+    }
+    if (head_screen_ws_.active) const_cast<Engine*>(this)->MaterializeFullTargetLogits();
+  }
   const float* TargetLogits(int rows, int first) const {
     if (rows < 1 || first < 0 || rows > kPackedRows - first)
       throw std::runtime_error("invalid sampling logit rows");
     const bool from_overlap =
         overlap_ && overlap_logits_.Matches(sequence_, sequence_->hist.size(), rows, first, kMaxRows);
+    EnsureFullTargetLogits(from_overlap);
     const float* base = from_overlap ? overlap_->Logits() : logits_;
     return base + size_t(first) * kVocab;
   }
   sampling::ShortlistPackets TargetShortlistPackets(int rows, int first, const sampling::ShortlistRowSpecs& specs) {
+    if (rows < 1 || first < 0 || rows > kPackedRows - first)
+      throw std::runtime_error("invalid sampling logit rows");
+    const bool from_overlap =
+        overlap_ && overlap_logits_.Matches(sequence_, sequence_->hist.size(), rows, first, kMaxRows);
+    const crucible::HeadScreenWorkspace* sws = nullptr;
+    if (from_overlap) {
+      if (overlap_->IsScreened()) sws = &overlap_->ScreenWs();
+    } else if (head_screen_ws_.active) {
+      sws = &head_screen_ws_;
+    }
+    if (sws && first + rows <= sws->active_rows) {
+      bool eligible = true;
+      for (int r = 0; r < rows; ++r) {
+        if (specs.k[r] > crucible::kHeadScreenMaxShortlistK ||
+            specs.margin[r] > crucible::kHeadScreenMaxShortlistMargin) {
+          eligible = false;
+          break;
+        }
+      }
+      if (eligible) {
+        auto packets = shortlist_.SelectRescoredPackets(
+            sws->rescored + static_cast<size_t>(first) * static_cast<size_t>(sws->active_top_b) * 128u,
+            sws->chosen + static_cast<size_t>(first) * static_cast<size_t>(sws->active_top_b),
+            sws->active_top_b, rows, kVocab, specs);
+        CheckLogitRead();
+        return packets;
+      }
+    }
     auto packets = shortlist_.SelectPackets(TargetLogits(rows, first), rows, kVocab, kVocab, specs);
     CheckLogitRead();
     return packets;
@@ -2105,6 +2162,8 @@ class Engine {
 
   // Scores the last row stack at `last` through the MTP mixer and active draft head, writing `out_choice`.
   void MtpScoreLastRow(const float* last, bool full_head, DraftChoice* out_choice) {
+    head_screen_ws_.active = false;
+    head_screen_plan_ = nullptr;
     const Hc& hc = m_.mtp.mixer;
     if (hc_wmma_) {
 #ifdef QWEN4_MODEL_TARGET
@@ -2728,25 +2787,81 @@ class Engine {
     }
   }
 
+  void InitHeadScreen() {
+    if (!crucible::HeadScreenFromEnv()) return;
+    if (m_.head.IsBf16() || !m_.head.tiles || !m_.head.suh || !m_.head.svh) return;
+    if (!crucible::HeadScreenSupportsLinear(m_.head.I, m_.head.O, m_.head.K, m_.head.front_s)) return;
+    const size_t need = crucible::HeadScreenTotalBytes(m_.head.I, m_.head.O);
+    size_t dev_free = 0, dev_total = 0;
+    HIP_OK(hipMemGetInfo(&dev_free, &dev_total));
+    const auto host_avail = crucible::AvailableHostMemory();
+    const size_t host_free = host_avail.value_or(dev_free);
+    if (!crucible::HeadScreenFitsMemory(dev_free, host_free, need)) {
+      std::fprintf(stderr, "head screen: auto-disabled (need %.1f MB + headroom, avail %.1f MB)\n",
+                   need / 1e6, std::min(dev_free, host_free) / 1e6);
+      return;
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    try {
+      head_screen_ = std::make_unique<crucible::HeadScreenWeights>(
+          m_.head.tiles, m_.head.suh, m_.head.svh, m_.head.I, m_.head.O, m_.head.K, m_.head.front_s);
+      head_screen_ws_.Init(m_.head.I, m_.head.O);
+    } catch (const std::exception& e) {
+      head_screen_.reset();
+      head_screen_ws_.Release();
+      std::fprintf(stderr, "head screen: auto-disabled (%s)\n", e.what());
+      return;
+    }
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    std::fprintf(stderr, "head screen: 2-bit front-ordered Q2 g64 enabled (K=%d, %.2f MB, build %.1f ms)\n",
+                 m_.head.K, head_screen_->WeightBytes() / 1e6, ms);
+  }
+
+  void MaterializeFullTargetLogits() {
+    if (!head_screen_ws_.active) return;
+    const int R = head_screen_ws_.active_rows;
+    const Plans& P = head_screen_plan_ ? *head_screen_plan_ : PlansFor(R);
+    HIP_OK(hipMemcpyAsync(x_, head_screen_ws_.x_saved, sizeof(float) * size_t(R) * kHidden,
+                          hipMemcpyDeviceToDevice, 0));
+    if (P.head_wmma.fused) P.head_wmma.Run(true, true);
+    else RunGroup(P.head, true, true);
+    if (lm_head_lora_.dev.Valid())
+      crucible::LaunchLmHeadLoraAdd(lm_head_lora_.dev, x_, kHidden, logits_, kVocab, lm_head_lora_.mid, R, 0);
+    head_screen_ws_.active = false;
+  }
+
   // draft: the MTP head, whose rows only propose (sampling::ReplaceNonfiniteDraftIds); else a target head.
   std::vector<int> Head(const Hc& mixer, const Plans& P, int R, bool draft = false) {
     overlap_logits_.Clear();
+    head_screen_ws_.active = false;
+    head_screen_plan_ = nullptr;
     HcRead(mixer, R, false);
     Mark("hc_mix");
+    const bool use_screen = !draft && head_screen_ != nullptr && !m_.head.IsBf16() &&
+                            !lm_head_lora_.dev.Valid() && R >= 1 && R <= crucible::kHeadScreenMaxRows &&
+                            head_screen_hint_ != crucible::HeadScreenHint::kExact;
+    if (use_screen) {
+      // Stop the static-weight lookahead before streaming the 2-bit screen table so it does not prefetch full lm_head.
+      lookahead_.Stop();
+      const int top_b = crucible::HeadScreenTopBForHint(head_screen_hint_);
+      head_screen_->Score(x_, xh_, R, top_b, ids_, head_screen_ws_, nullptr);
+      head_screen_plan_ = &P;
+    } else {
 #ifdef QWEN4_MODEL_TARGET
-    if (m_.head.IsBf16())
-      qwen4::LaunchBf16Linear(m_.head.bf16, kVocab, kHidden, x_, kHidden, logits_, kVocab, nullptr, R, false, false);
-    else
+      if (m_.head.IsBf16())
+        qwen4::LaunchBf16Linear(m_.head.bf16, kVocab, kHidden, x_, kHidden, logits_, kVocab, nullptr, R, false, false);
+      else
 #endif
-    if (P.head_wmma.fused)
-      P.head_wmma.Run(true, true);
-    else
-    RunGroup(P.head, true, true);
-    if (lm_head_lora_.dev.Valid())
-      crucible::LaunchLmHeadLoraAdd(lm_head_lora_.dev, x_, kHidden, logits_, kVocab, lm_head_lora_.mid, R, 0);
-    ArgmaxKernel<<<R, 1024>>>(logits_, kVocab, ids_);
+      if (P.head_wmma.fused)
+        P.head_wmma.Run(true, true);
+      else
+      RunGroup(P.head, true, true);
+      if (lm_head_lora_.dev.Valid())
+        crucible::LaunchLmHeadLoraAdd(lm_head_lora_.dev, x_, kHidden, logits_, kVocab, lm_head_lora_.mid, R, 0);
+      ArgmaxKernel<<<R, 1024>>>(logits_, kVocab, ids_);
+    }
     Mark("head");
-    lookahead_.Stop();
+    if (!use_screen) lookahead_.Stop();
     Collect();
     HIP_OK(hipMemcpyAsync(host_ids_.data(), ids_, sizeof(int) * R, hipMemcpyDeviceToHost, 0));
     // This also completes input transfers before the next Forward or Mtp reuse.
@@ -3240,7 +3355,10 @@ class Engine {
   void HcReadR(const Hc& hc, bool inject, int offset = 0, float* rows = nullptr) {
     // Clearing on final_hc invalidates overlap_logits_ for Prefill() and PrefillBatch() head paths too;
     // overlapped Forward() sets overlap_logits_ only after overlap_->Finish().
-    if (&hc == &m_.final_hc) overlap_logits_.Clear();
+    if (&hc == &m_.final_hc) {
+      overlap_logits_.Clear();
+      head_screen_ws_.active = false;
+    }
     // offset selects one row block of a prefill chunk (the final HC); rows, when set, holds that block's stacks
     // (a bulk chunk's rows stay in pf_H_).
     float* h = rows ? rows : H_ + (size_t)offset * kWide;
@@ -3268,6 +3386,11 @@ class Engine {
               const float* H = nullptr, int ldh = kWide, int shape_rows = 0, bool h_fp16 = false,
               bool is_hcm = false) {
     (void)is_hcm;
+    if (&hc == &m_.final_hc) {
+      overlap_logits_.Clear();
+      head_screen_ws_.active = false;
+      head_screen_plan_ = nullptr;
+    }
     H = H ? H : H_;
     if (half_only && !xh) std::abort();
     const int S = shape_rows ? shape_rows : R;
@@ -3934,6 +4057,10 @@ class Engine {
   uint32_t pdecode_gen_ = 0;
   bool overlap_active_ = false;
   crucible::OverlapLogitsState overlap_logits_;
+  std::unique_ptr<crucible::HeadScreenWeights> head_screen_;
+  mutable crucible::HeadScreenWorkspace head_screen_ws_;
+  mutable const Plans* head_screen_plan_ = nullptr;
+  crucible::HeadScreenHint head_screen_hint_ = crucible::HeadScreenHint::kTopK;
   // The persistent R=1 path has the VALU HC arithmetic, so it is a numerics switch.
   bool use_pgdn_ = NumericsOn("CRUCIBLE_PERSISTENT_GDN");
   // Opt-in persistent 32-WG Qwen4 R=1 int8 HC fusion (CRUCIBLE_PERSISTENT_DECODE=1, bitwise equal).
@@ -4043,6 +4170,7 @@ class Engine {
   };
   bool loop_loaded_ = false;
   bool loop_request_ = false;
+  bool loop_exact_ = false;
   LoopAdapterConfig loop_cfg_{};
   std::vector<std::pair<int, bool>> loop_extra_layers_;
   int loop_extra_gdn_ = 0;
@@ -4136,6 +4264,7 @@ class Engine {
     }
     if (!sw.enabled) return;
     loop_request_ = sw.request_mode;
+    loop_exact_ = NumericsExact();
     loop_pool_banks_ = sw.pool_banks;
     loop_ctx_ = sw.loop_ctx;
     if (loop_ctx_ > ctx_) {
@@ -4268,12 +4397,10 @@ class Engine {
            HasLoopLora(pass, li, LoopTarget::kShDown);
   }
 
-  static constexpr int kLoopTiledMinRows = 16;
-
   void LoopLoraAddF32(const float* x, int x_ld, float* y, int y_ld, int pass, int li, LoopTarget target, int R) {
     const LoopDevLora* lp = LoopLora(pass, li, target);
     if (!lp || R <= 0) return;
-    if (R >= kLoopTiledMinRows) {
+    if (LoopUsesTiledProjection(in_prefill_, R, loop_exact_)) {
       LoopLoraProjAF32TiledKernel<<<dim3((unsigned)((lp->rank + 31) / 32), (unsigned)((R + 63) / 64)), 256>>>(
           x, x_ld, lp->a, loop_tmp_, R, lp->in_dim, lp->rank);
       LoopLoraProjBAddTiledKernel<<<dim3((unsigned)((lp->out_dim + 31) / 32), (unsigned)((R + 63) / 64)), 256>>>(
@@ -4289,7 +4416,7 @@ class Engine {
   void LoopLoraAddF16(const __half* x, int x_ld, float* y, int y_ld, int pass, int li, LoopTarget target, int R) {
     const LoopDevLora* lp = LoopLora(pass, li, target);
     if (!lp || R <= 0) return;
-    if (R >= kLoopTiledMinRows) {
+    if (LoopUsesTiledProjection(in_prefill_, R, loop_exact_)) {
       LoopLoraProjAF16TiledKernel<<<dim3((unsigned)((lp->rank + 31) / 32), (unsigned)((R + 63) / 64)), 256>>>(
           x, x_ld, lp->a, loop_tmp_, R, lp->in_dim, lp->rank);
       LoopLoraProjBAddTiledKernel<<<dim3((unsigned)((lp->out_dim + 31) / 32), (unsigned)((R + 63) / 64)), 256>>>(
@@ -4306,7 +4433,7 @@ class Engine {
                               int R) {
     const LoopDevLora* lp = LoopLora(pass, li, target);
     if (!lp || R <= 0) return;
-    if (R >= kLoopTiledMinRows) {
+    if (LoopUsesTiledProjection(in_prefill_, R, loop_exact_)) {
       LoopLoraProjAF16TiledKernel<<<dim3((unsigned)((lp->rank + 31) / 32), (unsigned)((R + 63) / 64)), 256>>>(
           x, x_ld, lp->a, loop_tmp_, R, lp->in_dim, lp->rank);
       LoopLoraProjBResidualTiledKernel<<<dim3((unsigned)((kHidden + 31) / 32), (unsigned)((R + 63) / 64)), 256>>>(
@@ -4333,7 +4460,7 @@ class Engine {
                                                                    nullptr);
     LoopGroupedRmsNormKernel<<<dim3(kStreams, (unsigned)R), 256>>>(loop_anchor_, kWide, loop_we_.norm_a_w, loop_ws_na_,
                                                                    loop_ws_rms_);
-    if (R >= kLoopTiledMinRows) {
+    if (LoopUsesTiledProjection(in_prefill_, R, loop_exact_)) {
       LoopWorkspaceProjATiledKernel<<<dim3((unsigned)((loop_cfg_.entry_rank + 31) / 32), (unsigned)((R + 63) / 64)),
                                       256>>>(loop_ws_ns_, loop_ws_na_, loop_we_.entry_a, loop_tmp_, R,
                                              loop_cfg_.entry_rank);
@@ -4353,7 +4480,7 @@ class Engine {
     const int slot = LoopPassSlot(loop_active_passes_, pass_idx + 1);
     const auto& mx = loop_mixers_[(size_t)core_step];
     LoopGroupedRmsNormKernel<<<dim3(kStreams, (unsigned)R), 256>>>(loop_mprev_, kWide, mx.norm_w, loop_ws_ns_, nullptr);
-    if (R >= kLoopTiledMinRows) {
+    if (LoopUsesTiledProjection(in_prefill_, R, loop_exact_)) {
       LoopLoraProjAF32TiledKernel<<<dim3((unsigned)((loop_cfg_.mixer_rank + 31) / 32), (unsigned)((R + 63) / 64)),
                                     256>>>(loop_ws_ns_, kWide, mx.mix_a, loop_tmp_, R, kWide, loop_cfg_.mixer_rank);
       LoopMixerCombineTiledKernel<<<dim3((unsigned)((kWide + 31) / 32), (unsigned)((R + 63) / 64)), 256>>>(

@@ -243,14 +243,31 @@ fn deepseekv41_128g_uma_fit_and_engram_ssd_exclusion() {
     let ws_256 = memory_fit::deepseekv41_live_workspace_bytes(&cfg, 256, 1_048_576);
     let ws_2048 = memory_fit::deepseekv41_live_workspace_bytes(&cfg, 2048, 1_048_576);
     let ws_4096 = memory_fit::deepseekv41_live_workspace_bytes(&cfg, 4096, 1_048_576);
-    assert!(ws_256 > 200 * MIB && ws_256 < 400 * MIB, "ws_256={ws_256}");
-    assert!(ws_2048 > 2000 * MIB && ws_2048 < 2600 * MIB, "ws_2048={ws_2048}");
-    assert!(ws_4096 > 4200 * MIB && ws_4096 < 4800 * MIB, "ws_4096={ws_4096}");
+    // Dsv41DeviceWorkspace::DeviceBytes, Flash geometry. Check both sides of the
+    // attention/MoE workspace crossover, including the 32 MiB score cap.
+    assert_eq!(ws_256, 275_712_512);
+    assert_eq!(ws_2048, 2_034_233_344);
+    assert_eq!(ws_4096, 4_059_545_600);
+    assert_eq!(memory_fit::deepseekv41_live_workspace_bytes(&cfg, 256, 16_896), 262_085_120);
 
-    // Both 4 x 256K and 1 x 1M fit cleanly inside 128 GiB UMA at prefill=256 (~123.8 GiB <= 125.0 GiB)!
+    // From Dsv41DeviceState::DeviceBytes and Dsv41VerifyRollback::Init for Flash.
+    let state = 3_366_739_968;
+    let rollback = 11_149_312;
+    let history = 2 * 1_048_576 * 8;
+    let pins = 2 * 256 * 6144 * 4;
+    let screen = 186_250_496;
+    let need = weights_text_dspark + reserve_6g + ws_256 + state + rollback + history + pins + screen;
+    assert_eq!(memory_fit::deepseekv41_layout_fits_uma(
+        need, weights_text_dspark, reserve_6g, &cfg, 1, 1_048_576, 0, 0, 0, 256, true
+    ), Ok(need));
+    assert_eq!(memory_fit::deepseekv41_layout_fits_uma(
+        need - 1, weights_text_dspark, reserve_6g, &cfg, 1, 1_048_576, 0, 0, 0, 256, true
+    ), Err(need));
+
+    // Both 4 x 256K and 1 x 1M fit inside the budget at prefill=256.
     assert!(memory_fit::deepseekv41_fits_uma(budget_128, weights_text_dspark, reserve_6g, &cfg, 4, 262_144, 0, true).is_ok());
     assert!(memory_fit::deepseekv41_fits_uma(budget_128, weights_text_dspark, reserve_6g, &cfg, 1, 1_048_576, 0, true).is_ok());
-    // At 1 x 1M, prefill=2048 (~125.7 GiB) and prefill=4096 (~127.9 GiB) exceed 128 GiB UMA and MUST be refused!
+    // Larger chunks exceed the budget for one 1M slot with DSpark and a 6 GiB reserve.
     assert!(memory_fit::deepseekv41_layout_fits_uma(
         budget_128, weights_text_dspark, reserve_6g, &cfg, 1, 1_048_576, 0, 0, 0, 256, true
     )
@@ -270,6 +287,7 @@ fn deepseekv41_128g_uma_fit_and_engram_ssd_exclusion() {
     let fp = CheckpointFootprint {
         weights_bytes: weights_text_dspark,
         ple_bytes: engram_ssd_bytes,
+        head_screen_bytes: 0,
         is_qwen4: false,
         is_qwen4_dense: false,
         is_hy4: false,

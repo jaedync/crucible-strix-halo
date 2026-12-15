@@ -124,6 +124,8 @@ void TestPrefillVsDecodeKernelSelection() {
   for (int R = 1; R <= kPackedRows; ++R) {
     assert(!HcReadUsesBulkPrefill(/*in_prefill=*/false, R, /*prefill_rows=*/4096));
     assert(!DenseUsesBulkPrefill(/*in_prefill=*/false, R));
+    assert(!LoopUsesTiledProjection(/*in_prefill=*/false, R, /*exact=*/true));
+    assert(LoopUsesTiledProjection(false, R, /*exact=*/false) == (R >= 16));
     assert(PleUsesSpanSide(/*in_prefill=*/false, /*batch_streams=*/0, R) == (R > kMaxRows));
     assert(!PleUsesBulkPrefill(/*in_prefill=*/false, R, /*prefill_rows=*/4096));
   }
@@ -135,6 +137,11 @@ void TestPrefillVsDecodeKernelSelection() {
   assert(!DenseUsesBulkPrefill(true, 8));
   assert(DenseUsesBulkPrefill(true, 9));
   assert(DenseUsesBulkPrefill(true, 16));
+  for (bool exact : {false, true}) {
+    assert(!LoopUsesTiledProjection(true, 15, exact));
+    assert(LoopUsesTiledProjection(true, 16, exact));
+    assert(LoopUsesTiledProjection(true, 64, exact));
+  }
   assert(PleUsesBulkPrefill(true, 9, 4096));
   assert(!PleUsesSpanSide(true, 0, 13));
   assert(!PleUsesSpanSide(false, 4, 4));

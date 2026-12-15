@@ -16,13 +16,14 @@ git archive c2ff412e engine | tar -x -C "$OUT/base"
 cc="$ROCM_PATH/bin/hipcc"
 flags=(-O3 -std=c++20 --offload-arch=gfx1151 --rocm-path="$ROCM_PATH"
        -DMODULAR_BUILD=1 -DMODULAR_SKIP_SHARED_GLOBALS=1)
+"$cc" "${flags[@]}" -I. -c engine/exl3/head_screen_tu.hip -o "$OUT/head.o"
 for name in gpu_parity mtp_gpu exl3_gpu dflash_gpu; do
-  "$cc" "${flags[@]}" -I. "tests/inkling2/test_inkling2_$name.hip" -o "$OUT/$name"
+  "$cc" "${flags[@]}" -I. "tests/inkling2/test_inkling2_$name.hip" -x none "$OUT/head.o" -o "$OUT/$name"
 done
 src=tests/inkling2/bench_inkling2.hip
 "$cc" "${flags[@]}" -I"$OUT/base" -Dinkling2=inkling2_before -DINKLING_BASELINE -c "$src" -o "$OUT/base.o"
 "$cc" "${flags[@]}" -I. -c "$src" -o "$OUT/new.o"
-"$cc" --offload-arch=gfx1151 --rocm-path="$ROCM_PATH" "$OUT/new.o" "$OUT/base.o" -o "$OUT/bench"
+"$cc" --offload-arch=gfx1151 --rocm-path="$ROCM_PATH" "$OUT/new.o" "$OUT/base.o" "$OUT/head.o" -o "$OUT/bench"
 cmake -S . -B "$OUT/plugin" -G Ninja -DROCM_PATH="$ROCM_PATH" -DHIPCC="$cc"
 cmake --build "$OUT/plugin" --target crucible_plugin_inkling2 inkling2_plugin_abi_test
 python3 tools/kernel_regs.py show "$OUT/plugin/lib/libcrucible_inkling2.so"

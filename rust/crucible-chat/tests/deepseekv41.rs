@@ -1818,3 +1818,124 @@ fn regression_r3_h1_schema_types_dag_linear_deep_ref_and_properties_infer() {
     assert_eq!(deep_parsed.calls.len(), 1);
     assert_eq!(deep_parsed.calls[0].arguments, r#"{"n":7,"obj":{"a":1}}"#);
 }
+
+#[test]
+fn v41_engram_compressed_token_map_matches_upstream_rules() {
+    // Build a compact dense ByteLevel tokenizer covering ASCII case/space/accent merges,
+    // single-space sentinel preservation, multi-whitespace collapse, and invalid UTF-8 byte fallback.
+    let byte_chars = gpt2_byte_to_char();
+    let b_enc = |s: &str| -> String { s.as_bytes().iter().map(|&b| byte_chars[b as usize]).collect() };
+
+    let mut vocab = Dict::new();
+    let entries: Vec<String> = vec![
+        BOS.into(),             // 0
+        EOS.into(),             // 1
+        PAD.into(),             // 2
+        THINK_OPEN.into(),      // 3
+        THINK_END.into(),       // 4
+        SYSTEM.into(),          // 5
+        USER.into(),            // 6
+        ASSISTANT.into(),       // 7
+        DSML.into(),            // 8
+        REMINDER.into(),        // 9
+        b_enc(" the"),          // 10 -> "the"
+        b_enc("The"),           // 11 -> "the"
+        b_enc("THE"),           // 12 -> "the"
+        b_enc("caf\u{00e9}"),   // 13 -> "cafe" (NFD + StripAccents)
+        b_enc("CAFE"),          // 14 -> "cafe"
+        b_enc(" "),             // 15 -> " " (preserved via sentinel \u{e000})
+        b_enc("   \t\n"),       // 16 -> " " (collapsed whitespace)
+        b_enc(""),              // 17 -> "" (must NOT collide with single space!)
+        byte_chars[0xFF].to_string(), // 18 -> invalid UTF-8 -> U+FFFD -> keyed by id_to_token
+        byte_chars[0xFE].to_string(), // 19 -> distinct invalid UTF-8 byte
+    ];
+    for (i, tok) in entries.iter().enumerate() {
+        vocab.insert(tok.clone(), Value::Int(i as i64));
+    }
+    let added_defs: [(&str, i64, bool, bool); 10] = [
+        (BOS, 0, false, true),
+        (EOS, 1, false, true),
+        (PAD, 2, false, true),
+        (THINK_OPEN, 3, true, false),
+        (THINK_END, 4, true, false),
+        (SYSTEM, 5, true, false),
+        (USER, 6, true, false),
+        (ASSISTANT, 7, true, false),
+        (DSML, 8, true, false),
+        (REMINDER, 9, true, false),
+    ];
+    let mut added_list = Vec::new();
+    for (content, id, normalized, special) in added_defs {
+        let mut entry = Dict::new();
+        entry.insert("id".into(), Value::Int(id));
+        entry.insert("content".into(), Value::str(content));
+        entry.insert("single_word".into(), Value::Bool(false));
+        entry.insert("lstrip".into(), Value::Bool(false));
+        entry.insert("rstrip".into(), Value::Bool(false));
+        entry.insert("normalized".into(), Value::Bool(normalized));
+        entry.insert("special".into(), Value::Bool(special));
+        added_list.push(Value::Dict(entry));
+    }
+    let mut bl = Dict::new();
+    bl.insert("type".into(), Value::str("ByteLevel"));
+    bl.insert("add_prefix_space".into(), Value::Bool(false));
+    bl.insert("trim_offsets".into(), Value::Bool(true));
+    bl.insert("use_regex".into(), Value::Bool(false));
+    let mut model = Dict::new();
+    model.insert("type".into(), Value::str("BPE"));
+    model.insert("dropout".into(), Value::Null);
+    model.insert("unk_token".into(), Value::Null);
+    model.insert("continuing_subword_prefix".into(), Value::Null);
+    model.insert("end_of_word_suffix".into(), Value::Null);
+    model.insert("fuse_unk".into(), Value::Bool(false));
+    model.insert("byte_fallback".into(), Value::Bool(false));
+    model.insert("vocab".into(), Value::Dict(vocab));
+    model.insert("merges".into(), Value::List(vec![]));
+    let mut doc = Dict::new();
+    doc.insert("version".into(), Value::str("1.0"));
+    doc.insert("truncation".into(), Value::Null);
+    doc.insert("padding".into(), Value::Null);
+    doc.insert("added_tokens".into(), Value::List(added_list));
+    doc.insert("normalizer".into(), Value::Null);
+    doc.insert("pre_tokenizer".into(), Value::Dict(bl.clone()));
+    doc.insert("post_processor".into(), Value::Null);
+    doc.insert("decoder".into(), Value::Dict(bl));
+    doc.insert("model".into(), Value::Dict(model));
+
+    let tok = DeepseekV41Tokenizer::from_json(&pyjson::dumps(&Value::Dict(doc))).unwrap();
+    let (map, compressed_vocab) = tok.build_engram_token_map().expect("build engram token map");
+    assert_eq!(map.len(), entries.len());
+    assert_eq!(map[10], map[11], "' the' and 'The' must collapse");
+    assert_eq!(map[10], map[12], "' the' and 'THE' must collapse");
+    assert_eq!(map[13], map[14], "'café' and 'CAFE' must collapse");
+    assert_eq!(map[15], map[16], "' ' and '   \\t\\n' must collapse to single space");
+    assert_ne!(map[15], map[17], "single space must survive Strip via sentinel and not collide with empty");
+    assert_ne!(map[18], map[19], "distinct invalid UTF-8 byte tokens must keep distinct raw keys");
+    assert_eq!(compressed_vocab, 16, "20 tokens minus 4 collapsed duplicates = 16 unique keys");
+    assert!(map.iter().all(|&v| v >= 0 && (v as usize) < compressed_vocab));
+
+    // Optional live verification against a real DeepSeek-V4.1 tokenizer.json when supplied via env var.
+    if let Ok(path) = std::env::var("CRUCIBLE_TEST_V41_TOKENIZER") {
+        use sha2::{Digest, Sha256};
+        let real_tok = DeepseekV41Tokenizer::from_hf(std::path::Path::new(&path)).expect("load real V4.1 tokenizer");
+        let (real_map, real_cv) = real_tok.build_engram_token_map().expect("build real V4.1 engram map");
+        assert_eq!(real_map.len(), 129_280);
+        assert_eq!(real_cv, 99_092);
+        let mut repr = String::with_capacity(real_map.len() * 7 + 2);
+        repr.push('[');
+        for (i, v) in real_map.iter().enumerate() {
+            if i > 0 {
+                repr.push_str(", ");
+            }
+            use std::fmt::Write as _;
+            let _ = write!(&mut repr, "{v}");
+        }
+        repr.push(']');
+        let digest = format!("{:x}", Sha256::digest(repr.as_bytes()));
+        assert_eq!(
+            digest,
+            "de40bcdd71f24430ba82752ef385093be962adbf845a1c97db39161597d5dc28",
+            "Rust Engram map must match upstream Python engram.py bit-for-bit across all 129,280 tokens"
+        );
+    }
+}

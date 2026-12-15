@@ -232,6 +232,53 @@ fn glm_workspace_uses_the_largest_indexed_decay_or_gate_projection() {
 }
 
 #[test]
+fn runtime_moe_fit_matches_the_device_chunk_cap() {
+    // Glm5NextWorkspaceLayout at 4 slots, ctx=262144 and max_kda_rank=128.
+    let cfg = Glm5NextConfig::flash_53(false);
+    let native = 2_580_412_160_u64;
+    let top16 = 3_184_719_616;
+    assert_eq!(top16 - native, 604_307_456);
+    let host = HostMemory {
+        mem_total_kb: Some(125 * KIB_PER_GIB),
+        mem_available_kb: None,
+        kfd_gfx: vec![],
+        class: MemoryClass::Full128G,
+    };
+    let dir = scratch("moe-fit");
+    for (prefill, k, workspace) in [
+        (2048, 16, top16),
+        (2048, 8, native),
+        (2048, 4, 2_278_258_432),
+        (4096, 16, 4_921_251_584),
+        (4096, 24, 4_921_218_816),
+    ] {
+        let argv = [
+            "crucible-server",
+            dir.to_str().unwrap(),
+            "--streams=4",
+            "--ctx=262144",
+            "--mtp-window=0",
+            "--host-reserve-mib=11264",
+            "--conversation-cache-mib=0",
+            &format!("--prefill={prefill}"),
+            &format!("--moe-top-k={k}"),
+        ]
+        .map(String::from);
+        // Cancel the K-independent allocations, including any separately budgeted head table.
+        let run = memory_fit::GlmRun { prefill, mtp: false, vision: false, ..Default::default() };
+        let base = memory_fit::glm5next_layout_fits_uma(u64::MAX, 0, 0, &cfg, 4, 262_144, 0, 0, 0, run).unwrap();
+        let native_pool = if prefill == 2048 { native } else { 4_920_989_440 };
+        for excess in [0, 1] {
+            write_glm53_ckpt(&dir, (125 - 11) * GIB - base + native_pool - workspace + excess);
+            let result =
+                zero_config::prepare_serve_with(&argv, None, &host, &HfOptions::default(), &MtpFetchOptions::default());
+            assert_eq!(result.is_ok(), excess == 0, "prefill={prefill}, k={k}, excess={excess}: {result:?}");
+        }
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn uma_fit_respects_the_available_budget_grid_and_mtp_mode() {
     let cfg = Glm5NextConfig::flash_53(true);
     let weights_101_3g = (101.3 * (GIB as f64)) as u64;
@@ -269,6 +316,7 @@ fn uma_fit_respects_the_available_budget_grid_and_mtp_mode() {
         mtp_window: 4096,
         weights_bytes: weights_101_3g,
         ple_bytes: 0,
+        head_screen_bytes: 0,
         is_qwen4: false,
         is_qwen4_dense: false,
         is_hy4: false,

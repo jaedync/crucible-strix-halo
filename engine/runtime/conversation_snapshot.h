@@ -406,6 +406,9 @@ struct ConversationStateIO {
     }(state);
     state.hist = snapshot.hist;
     state.retained = snapshot.retained;
+    e.overlap_logits_.Clear();
+    e.head_screen_ws_.active = false;
+    e.head_screen_plan_ = nullptr;
     if (!snapshot.resume.logits.empty()) {
       const PinnedVector<float> logits(snapshot.resume.logits.begin(), snapshot.resume.logits.end());
       HIP_OK(hipMemcpy(e.logits_, logits.data(), sizeof(float) * kVocab, hipMemcpyHostToDevice));

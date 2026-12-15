@@ -106,6 +106,109 @@ void CheckPrefillBits(const char* name, const DevBuf<T>& ref, const DevBuf<T>& g
   CheckParity(name, (a.size() != b.size() || std::memcmp(a.data(), b.data(), a.size() * sizeof(T))) ? 1.f : 0.f, 0.f);
 }
 
+// A different group and token in every row detects shifts between WMMA fragments and group pairs.
+void TestHeadScreenRows() {
+  constexpr int rows = 16, vocab = 128 * rows, h = 4096;
+  std::vector<__half> x(rows * h, __float2half(0.f)), scales(vocab * 64, __float2half(0.f));
+  std::vector<uint4> codes(vocab * 64, make_uint4(~0u, ~0u, ~0u, ~0u));
+  for (int r = 0; r < rows; ++r) {
+    const int group = (r * 17 + 63) % 64;
+    x[r * h + group * 64 + (r * 11) % 64] = __float2half(1.f);
+    scales[crucible::HeadScreenFrontIndex(r * 128 + r * 7, group, vocab)] = __float2half(1.f);
+  }
+  DevBuf<__half> dx(x), ds(scales);
+  DevBuf<uint4> dw(codes);
+  DevBuf<float> maxima(rows * rows), draft(rows * vocab);
+  for (int n = 1; n <= rows; ++n) {
+    HIP_CHECK(hipMemset(maxima.ptr, 0xff, maxima.count * sizeof(float)));
+    HIP_CHECK(hipMemset(draft.ptr, 0xff, draft.count * sizeof(float)));
+    detail::LaunchFrontHeadQ2(dw.ptr, ds.ptr, dx.ptr, n, vocab, maxima.ptr, draft.ptr, nullptr);
+    const auto scores = draft.ToHost();
+    const auto peaks = maxima.ToHost();
+    for (int r = 0; r < n; ++r) {
+      for (int i = 0; i < vocab; ++i) {
+        const float expected = i == r * 128 + r * 7 ? 1.5f : 0.f;
+        if (scores[r * vocab + i] != expected) {
+          std::fprintf(stderr, "Q2 rows=%d row=%d token=%d: expected %g, got %.9g\n", n, r, i, expected,
+                       scores[r * vocab + i]);
+          std::exit(1);
+        }
+      }
+      for (int g = 0; g < rows; ++g) {
+        if (peaks[r * rows + g] != (r == g ? 1.5f : 0.f)) throw std::runtime_error("wrong Q2 block");
+      }
+    }
+  }
+}
+
+// Reuse the same workspace across widths so stale scores or unreleased split counters change the next answer.
+void TestTargetHead() {
+  constexpr int h = 4096, vocab = 16384, rows = 16;
+  std::mt19937 rng(583);
+  std::vector<uint32_t> tiles(size_t(vocab) * h / 256 * 48);
+  for (auto& word : tiles) word = rng();
+  DevBuf<uint32_t> w(tiles);
+  DevBuf<__half> su(std::vector<__half>(h, __float2half(.10f)));
+  // Each fourth block has a positive maximum. The rest tie at zero and must sort by block ID.
+  std::vector<__half> svh(vocab, __float2half(0.f));
+  for (int j = 0; j < vocab; ++j) if ((j / 128) % 4 == 3) svh[j] = __float2half(.10f);
+  DevBuf<__half> sv(svh);
+  Glm5NextDeviceWeights dw;
+  dw.lm_head = {h, vocab, 6, w.ptr, su.ptr, sv.ptr};
+  DevBuf<uint4> q2(size_t(vocab) * 64);
+  DevBuf<__half> scales(size_t(vocab) * 64);
+  dw.draft_head_q2_words = q2.ptr;
+  dw.draft_head_q2_scales = scales.ptr;
+  dw.draft_head_q2_vocab = vocab;
+  dw.head_mode = Glm5NextHeadMode::kOn;
+  hipLaunchKernelGGL(Glm5NextBuildDraftHeadQ2Kernel, dim3(vocab / 128), dim3(256), 0, nullptr,
+                     w.ptr, sv.ptr, vocab, q2.ptr, scales.ptr, true);
+  DevBuf<float> x(RandVec(rng, rows * h)), ref(rows * vocab), got(rows * vocab), partial(1 << 20);
+  DevBuf<__half> xh(rows * h);
+  DevBuf<unsigned> done(1024);
+  HIP_CHECK(hipMemset(done.ptr, 0, done.count * sizeof(unsigned)));
+  Glm5NextExl3Scratch sc;
+  sc.max_in_io = h;
+  sc.max_io = 128 * done.count;
+  sc.exl3_r = rows;
+  sc.xh = xh.ptr;
+  sc.partial_elems = partial.count;
+  sc.partial = partial.ptr;
+  sc.done = done.ptr;
+  for (int r = 0; r < rows; ++r) {
+    LaunchGlm5NextLinear(dw.lm_head, x.ptr + h * r, 1, vocab, ref.ptr + vocab * r, sc, nullptr, true);
+  }
+  const auto expected = ref.ToHost();
+  float max_error = 0;
+  for (int n = 1; n <= rows; ++n) {
+    for (int blocks : {32, 64}) {
+      HIP_CHECK(hipMemset(got.ptr, 0x7f, got.count * sizeof(float)));
+      const bool used = detail::LaunchGlm5NextHeadQ2(dw, x.ptr, n, vocab, got.ptr, sc, nullptr, blocks);
+      if (used == crucible::NumericsExact()) throw std::runtime_error("wrong target head mode");
+      if (!used) continue;
+      const auto result = got.ToHost();
+      for (int r = 0; r < n; ++r) {
+        int count = 0;
+        for (int j = 0; j < vocab; ++j) {
+          const int i = r * vocab + j;
+          const int block = j / 128;
+          const bool expected_block = block % 4 == 3 || (blocks == 64 && block - block / 4 < 32);
+          if (!expected_block && result[i] == -INFINITY) continue;
+          if (!expected_block) throw std::runtime_error("wrong target block");
+          if (!std::isfinite(result[i]) || !std::isfinite(expected[i])) throw std::runtime_error("nonfinite score");
+          max_error = std::max(max_error, std::fabs(result[i] - expected[i]));
+          ++count;
+        }
+        if (count != blocks * 128) throw std::runtime_error("wrong rescore count");
+      }
+    }
+  }
+  if (detail::LaunchGlm5NextHeadQ2(dw, x.ptr, rows + 1, vocab, got.ptr, sc, nullptr, 32))
+    throw std::runtime_error("oversized screen");
+  for (unsigned counter : done.ToHost()) if (counter) throw std::runtime_error("stale rescore counter");
+  CheckParity("target K6 rescore, R=1..16", max_error, 5.0e-5f);
+}
+
 void TestPrefillProjections(std::mt19937& rng) {
   for (int rows = 1; rows <= 4224; ++rows) {
     const bool full = rows >= 256 && rows <= 4096 && rows % 128 == 0;
@@ -152,6 +255,35 @@ void TestPrefillProjections(std::mt19937& rng) {
     LaunchTripleFull(x.ptr, w.ptr, w.ptr + n * H, w.ptr + (n + 128) * H, T, n,
                      got.ptr, got.ptr + T * n, got.ptr + T * (n + 128), nullptr);
     CheckPrefillBits(n == 32 ? "DSA projection bits" : "KDA projection bits", ref, got);
+  }
+  // Compare the indexer with individual projections across the WMMA threshold and at a full tile.
+  for (int rows : {31, 32, 33, T}) {
+    auto check_indexer = [&](int heads, int dim, const char* name) {
+      DevBuf<float> ref(rows * (heads + 2 * dim)), got(rows * (heads + 2 * dim));
+      Glm5NextProjectionMatrices b{{w.ptr, w.ptr + 32 * H, w.ptr + 160 * H},
+                                   {got.ptr, got.ptr + rows * heads, got.ptr + rows * (heads + dim)},
+                                   {heads, dim, dim}};
+      detail::LaunchDsaIndexProjections(x.ptr, rows, H, b, nullptr, /*exact_decode=*/false);
+      float* dst = ref.ptr;
+      for (int i = 0; i < 3; ++i) {
+        const int width = b.width[i];
+        if (!width) continue;
+        if (rows < 32 || crucible::NumericsExact()) {
+          hipLaunchKernelGGL(Glm5NextLinearBiasF16LdsKernel<16>, dim3(width / 4, (rows + 15) / 16), dim3(128), 0, nullptr,
+                             b.w[i], nullptr, x.ptr, rows, width, H, dst);
+        } else {
+          hipLaunchKernelGGL(Glm5NextLinearF16WmmaKernel, dim3(1, (rows + 63) / 64), dim3(256), 0, nullptr,
+                             b.w[i], x.ptr, rows, width, H, dst);
+        }
+        dst += rows * width;
+      }
+      char label[64];
+      std::snprintf(label, sizeof(label), "%s T=%d", name, rows);
+      CheckPrefillBits(label, ref, got);
+    };
+    check_indexer(32, 128, "DSA weights, key and gate bits");
+    check_indexer(0, 128, "DSA key and gate bits");
+    check_indexer(32, 0, "DSA shared key, weights bits");
   }
 }
 
@@ -3359,6 +3491,8 @@ int main() {
   TestDedupK25(rng);
   TestGroupedMoePipeline(rng);
   TestPrefillProjections(rng);
+  TestHeadScreenRows();
+  TestTargetHead();
 
   // Mission 5: 8-wave PF=4 WMMA DecodeK6, DraftHeadQ2 build/GEMV/rescore/argmax, batched DSA compress+snap, RestoreVerifyKernel.
   {

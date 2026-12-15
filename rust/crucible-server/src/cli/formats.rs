@@ -127,6 +127,7 @@ pub struct DeepseekV41Config {
     pub compress_ratios: Vec<i64>,
     pub kv_source_layer_ids: Vec<i64>,
     pub engram_layer_ids: Vec<i64>,
+    pub engram_compressed_vocab_size: i64,
     pub eos_token_ids: Vec<i64>,
     pub has_vision: bool,
 }
@@ -168,6 +169,7 @@ impl DeepseekV41Config {
             compress_ratios,
             kv_source_layer_ids: vec![2, 8, 14, 20],
             engram_layer_ids: vec![1, 14],
+            engram_compressed_vocab_size: 99_092,
             eos_token_ids: vec![1],
             has_vision: with_vision,
         }
@@ -1572,6 +1574,10 @@ pub fn deepseekv41_config(checkpoint: &Path) -> Result<DeepseekV41Config, String
             return Err(format!("deepseek_v41 engram_layer_id out of range: {lid}"));
         }
     }
+    let engram_compressed_vocab_size = require_dsv41_int(text_cfg, "engram_compressed_vocab_size", 99_092)?;
+    if engram_compressed_vocab_size <= 0 {
+        return Err(format!("deepseek_v41 engram_compressed_vocab_size out of range: {engram_compressed_vocab_size}"));
+    }
 
     let eos_val = text_cfg.get("eos_token_id").or_else(|| config.get("eos_token_id"));
     let eos_token_ids = match eos_val {
@@ -1656,6 +1662,7 @@ pub fn deepseekv41_config(checkpoint: &Path) -> Result<DeepseekV41Config, String
         compress_ratios,
         kv_source_layer_ids,
         engram_layer_ids,
+        engram_compressed_vocab_size,
         eos_token_ids,
         has_vision,
     })

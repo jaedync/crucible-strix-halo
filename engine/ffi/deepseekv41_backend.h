@@ -42,6 +42,14 @@ inline constexpr int kDsv41MaxHostSimLayers = 12;
 inline constexpr int kDsv41MaxHostSimHidden = 512;
 inline constexpr int kDsv41ServeLineBytes = 16 * 1024 * 1024;
 
+// Exact mode uses ascending GEMV at prefill widths. At 24 rows/s a 2K
+// command exceeds the 50-second watchdog. Keep the advertised grid as a
+// maximum and report the actual progress through the cursor.
+inline size_t Dsv41ChunkLimit(size_t grid, bool exact_mode) {
+  constexpr size_t exact_limit = 256;
+  return exact_mode ? std::min(grid, exact_limit) : grid;
+}
+
 inline double SteadyNowSeconds() noexcept {
   using Clock = std::chrono::steady_clock;
   return std::chrono::duration<double>(Clock::now().time_since_epoch()).count();
@@ -110,7 +118,19 @@ inline crucible::sampling::Options SamplingOptionsFromRequest(const OpenRequest&
   return o;
 }
 
-class DeepseekV41HostSession final : public SessionBackend {
+// The batch protocol needs the cursor even when the last token releases the slot.
+// Keep this detail out of the cross-family C ABI.
+class DeepseekV41Session : public SessionBackend {
+ public:
+  Events Prefill(uint64_t id, const std::vector<uint64_t>&, int, const PartCallback&) final {
+    size_t cursor = 0;
+    return PrefillChunk(id, cursor);
+  }
+  virtual Events PrefillChunk(uint64_t id, size_t& cursor) = 0;
+  virtual void SetEngramTokenMap(std::vector<int> token_map) = 0;
+};
+
+class DeepseekV41HostSession final : public DeepseekV41Session {
  public:
   struct Slot {
     bool active = false;
@@ -118,7 +138,7 @@ class DeepseekV41HostSession final : public SessionBackend {
     uint64_t generation = 0;
     int capacity = 0;
     OpenRequest req;
-    bool prefilled = false;
+    size_t prefill_cursor = 0;
     int last_token = -1;
     uint64_t emitted = 0;
     double prefill_s = 0.0;
@@ -136,8 +156,8 @@ class DeepseekV41HostSession final : public SessionBackend {
   DeepseekV41HostSession(const crucible::deepseekv41::DeepseekV41Config& cfg,
                          std::shared_ptr<const crucible::deepseekv41::DeepseekV41CpuModel> model,
                          std::shared_ptr<const crucible::deepseekv41::DeepseekV41DsparkCpuModel> dspark, int default_ctx,
-                         const SessionConfig& sc)
-      : cfg_(cfg), model_(std::move(model)), dspark_(std::move(dspark)) {
+                         const SessionConfig& sc, int prefill_rows)
+      : cfg_(cfg), model_(std::move(model)), dspark_(std::move(dspark)), prefill_rows_(std::max(1, prefill_rows)) {
     if (sc.slots <= 0 || sc.slots > kDsv41MaxServeStreams) {
       throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "deepseekv41 session: invalid slot count");
     }
@@ -161,6 +181,30 @@ class DeepseekV41HostSession final : public SessionBackend {
 
   SessionInfo Info() const override { return info_; }
   bool Poisoned() const override { return false; }
+
+  void SetEngramTokenMap(std::vector<int> token_map) override {
+    if (token_map.size() != static_cast<size_t>(cfg_.geom.vocab_size)) {
+      throw Failure(CRUCIBLE_E_INVALID_ARGUMENT,
+                    "deepseekv41 set_engram_token_map: map length must equal vocab_size");
+    }
+    const int cvocab = cfg_.geom.engram_compressed_vocab_size;
+    for (int cid : token_map) {
+      if (cid < 0 || cid >= cvocab) {
+        throw Failure(CRUCIBLE_E_INVALID_ARGUMENT,
+                      "deepseekv41 set_engram_token_map: compressed token id out of range");
+      }
+    }
+    for (const Slot& sl : slots_) {
+      if (sl.active) {
+        throw Failure(CRUCIBLE_E_INVALID_ARGUMENT,
+                      "deepseekv41 set_engram_token_map: cannot update while requests are active");
+      }
+    }
+    engram_token_map_ = std::move(token_map);
+    for (Slot& sl : slots_) {
+      if (model_) sl.cpu_state.engram_hash.Init(cfg_, engram_token_map_);
+    }
+  }
 
   Events Open(uint64_t id, const OpenRequest& request) override {
     if (request.ids.empty()) {
@@ -218,7 +262,7 @@ class DeepseekV41HostSession final : public SessionBackend {
     chosen->request_id = id;
     chosen->generation = ++next_gen_;
     chosen->req = request;
-    chosen->prefilled = false;
+    chosen->prefill_cursor = 0;
     chosen->last_token = -1;
     chosen->emitted = 0;
     chosen->prefill_s = 0.0;
@@ -241,20 +285,26 @@ class DeepseekV41HostSession final : public SessionBackend {
     return {ev};
   }
 
-  Events Prefill(uint64_t id, const std::vector<uint64_t>&, int, const PartCallback&) override {
+  Events PrefillChunk(uint64_t id, size_t& cursor) override {
     Slot& sl = FindSlot(id);
-    if (sl.prefilled) {
+    if (sl.prefill_cursor == sl.req.ids.size()) {
       throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "deepseekv41 prefill: request already prefilled");
     }
     const double t0 = SteadyNowSeconds();
+    const size_t limit = Dsv41ChunkLimit(prefill_rows_, crucible::NumericsExact());
+    const size_t n = std::min(limit, sl.req.ids.size() - sl.prefill_cursor);
     if (model_) {
+      const auto first = sl.req.ids.begin() + static_cast<ptrdiff_t>(sl.prefill_cursor);
+      std::vector<int> slice(first, first + static_cast<ptrdiff_t>(n));
       std::vector<float> taps;
-      sl.pending_logits = model_->Forward(sl.req.ids, sl.cpu_state, /*full_logits=*/false, nullptr,
+      sl.pending_logits = model_->Forward(slice, sl.cpu_state, /*full_logits=*/false, nullptr,
                                           dspark_ ? &taps : nullptr, nullptr);
-      if (dspark_ && !taps.empty()) dspark_->UpdateKvFromTarget(taps, static_cast<int>(sl.req.ids.size()), sl.dspark_state);
+      if (dspark_ && !taps.empty()) dspark_->UpdateKvFromTarget(taps, static_cast<int>(n), sl.dspark_state);
     }
-    sl.prefill_s = SteadyNowSeconds() - t0;
-    sl.prefilled = true;
+    sl.prefill_s += SteadyNowSeconds() - t0;
+    sl.prefill_cursor += n;
+    cursor = sl.prefill_cursor;
+    if (cursor < sl.req.ids.size()) return {};
     return EmitNextToken(sl, /*is_first=*/true);
   }
 
@@ -268,7 +318,7 @@ class DeepseekV41HostSession final : public SessionBackend {
         throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "deepseekv41 step: duplicate request_id in batch");
       }
       const Slot& sl = FindSlot(id);
-      if (!sl.prefilled) {
+      if (sl.prefill_cursor != sl.req.ids.size()) {
         throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "deepseekv41 step: request not prefilled");
       }
     }
@@ -299,7 +349,7 @@ class DeepseekV41HostSession final : public SessionBackend {
         throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "deepseekv41 verify_step: duplicate request_id in batch");
       }
       const Slot& sl = FindSlot(id);
-      if (!sl.prefilled) {
+      if (sl.prefill_cursor != sl.req.ids.size()) {
         throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "deepseekv41 verify_step: request not prefilled");
       }
     }
@@ -313,7 +363,7 @@ class DeepseekV41HostSession final : public SessionBackend {
 
   Events SpecStep(uint64_t id) override {
     Slot& sl = FindSlot(id);
-    if (!sl.prefilled) {
+    if (sl.prefill_cursor != sl.req.ids.size()) {
       throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "deepseekv41 spec_step: request not prefilled");
     }
     const int rem_tok = sl.req.max_tokens - static_cast<int>(sl.emitted);
@@ -493,8 +543,10 @@ class DeepseekV41HostSession final : public SessionBackend {
   crucible::deepseekv41::DeepseekV41Config cfg_;
   std::shared_ptr<const crucible::deepseekv41::DeepseekV41CpuModel> model_;
   std::shared_ptr<const crucible::deepseekv41::DeepseekV41DsparkCpuModel> dspark_;
+  size_t prefill_rows_;
   SessionInfo info_;
   std::vector<Slot> slots_;
+  std::vector<int> engram_token_map_;
   uint64_t next_gen_ = 0;
 };
 
@@ -541,7 +593,7 @@ class DeepseekV41HostEngine final : public EngineBackend {
   int LogitRows() const override { return 0; }
 
   std::unique_ptr<SessionBackend> CreateSession(const SessionConfig& config) override {
-    return std::make_unique<DeepseekV41HostSession>(cfg_, model_, dspark_, info_.context, config);
+    return std::make_unique<DeepseekV41HostSession>(cfg_, model_, dspark_, info_.context, config, info_.prefill_rows);
   }
 
  private:
@@ -568,7 +620,7 @@ class DeepseekV41HostServe final : public ServeBackend {
     }
     int ctx = std::min(262144, cfg_.geom.max_position_embeddings);
     int streams = 1;
-    int prefill_rows = 256;
+    int prefill_rows = 0;  // Resolve the omitted value after --ctx, as in UMA admission.
     int short_streams = 0;
     int short_ctx = 0;
     int mtp_window = -1;
@@ -643,7 +695,7 @@ class DeepseekV41HostServe final : public ServeBackend {
          std::to_string(ei.eos) + R"(,"layers":)" + std::to_string(ei.layers) + R"(,"streams":)" +
          std::to_string(si.slots) + R"(,"prefill_rows":)" + std::to_string(ei.prefill_rows) +
          R"(,"slot_contexts":)" + slot_ctxs + R"(,"slot_bytes":)" + std::to_string(slot_bytes) +
-         R"(,"has_vision":false,"ping":true,"cache_tail":false,"prefill_interleave":false,"line_bytes":)" +
+         R"(,"has_vision":false,"ping":true,"engram_token_map":true,"cache_tail":false,"prefill_interleave":false,"line_bytes":)" +
          std::to_string(kDsv41ServeLineBytes) + R"(,"model":{"arch":"deepseek_v41","vocab":)" +
          std::to_string(ei.vocab) + R"(,"eos":)" + std::to_string(ei.eos) + R"(,"layers":)" +
          std::to_string(ei.layers) + R"(,"hidden":)" + std::to_string(ei.hidden) + "}}");
@@ -655,6 +707,8 @@ class DeepseekV41HostServe final : public ServeBackend {
     std::string op;
     uint64_t req_id = 0;
     std::vector<uint64_t> req_ids;
+    std::vector<int> token_map_ids;
+    bool has_token_map_ids = false;
     OpenRequest open_req;
     open_req.max_tokens = 32;
     bool has_open = false;
@@ -677,11 +731,12 @@ class DeepseekV41HostServe final : public ServeBackend {
       }
       throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, std::string("deepseekv41 serve: ") + what + " must be a boolean");
     };
+    std::optional<size_t> cursor;
     auto emit_end = [&](const std::string& end_op) {
       char sec[64];
       std::snprintf(sec, sizeof(sec), "%.6f", std::max(0.0, SteadyNowSeconds() - t0));
       Emit("{\"event\":\"batch_end\",\"op\":" + JsonQuote(end_op.empty() ? std::string("invalid") : end_op) +
-           ",\"engine_s\":" + sec + "}");
+           (cursor ? ",\"cursor\":" + std::to_string(*cursor) : "") + ",\"engine_s\":" + sec + "}");
     };
 
     bool open_recoverable = false;
@@ -703,6 +758,12 @@ class DeepseekV41HostServe final : public ServeBackend {
             s.Separator(']');
           }
           s.Expect(']');
+        } else if (k == "ids") {
+          has_token_map_ids = true;
+          const auto arr = s.IntArray();
+          token_map_ids.clear();
+          token_map_ids.reserve(arr.size());
+          for (int64_t v : arr) token_map_ids.push_back(read_i32(v, "ids"));
         } else if (k == "request") {
           has_open = true;
           bool explicit_default_stop = false;
@@ -791,17 +852,28 @@ class DeepseekV41HostServe final : public ServeBackend {
         emit_end(op);
         return std::nullopt;
       }
-      if (op == "shutdown") {
+      if (op == "set_engram_token_map") {
+        if (!has_token_map_ids) {
+          throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "deepseekv41 serve: set_engram_token_map requires ids");
+        }
+        auto* target = dynamic_cast<DeepseekV41Session*>(session_.get());
+        if (!target) {
+          throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "deepseekv41 serve: session does not support set_engram_token_map");
+        }
+        target->SetEngramTokenMap(std::move(token_map_ids));
+      } else if (op == "shutdown") {
         stopped_ = true;
         emit_end(op);
         return std::nullopt;
-      }
-      if (op == "open") {
+      } else if (op == "open") {
         open_recoverable = true;
         if (!has_open || req_id == 0) throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "deepseekv41 serve: invalid open");
         EmitEvents(session_->Open(req_id, open_req));
       } else if (op == "prefill") {
-        EmitEvents(session_->Prefill(req_id, {}, 0, {}));
+        size_t position = 0;
+        auto events = dynamic_cast<DeepseekV41Session&>(*session_).PrefillChunk(req_id, position);
+        EmitEvents(events);
+        cursor = position;
       } else if (op == "step") {
         EmitEvents(session_->Step(req_ids));
       } else if (op == "verify_step") {

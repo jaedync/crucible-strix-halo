@@ -3,6 +3,7 @@
 #include "../../engine/exl3/host_exl3.h"
 #include "../../engine/model/deepseekv41/cpu_ref.h"
 #include "../../engine/model/deepseekv41/engram_reader.h"
+#include "../../engine/model/deepseekv41/engram_prefetch.h"
 #include "../../engine/model/deepseekv41/pack_reader.h"
 
 #include <cmath>
@@ -124,6 +125,46 @@ static void CheckExl3WidthBitExact(int k, std::mt19937& rng) {
     if (b_got != b_want) ++bit_diffs;
   }
   CHECK(bit_diffs == 0);
+}
+
+// A pass can fail or end early. The next producer must never reuse storage
+// until all outstanding reads from that generation have finished.
+static void CheckPrefetch(const EngramSsdTable& table) {
+  struct TestBuffer {
+    bool pinned = false;
+    std::vector<float> data;
+    uint8_t* ptr = nullptr;
+    void Resize(size_t bytes) {
+      data.resize(bytes / sizeof(float));
+      ptr = reinterpret_cast<uint8_t*>(data.data());
+    }
+  };
+  EngramPrefetchPool<TestBuffer> pool;
+  std::mt19937 rng(41787);
+  constexpr int cols = 12, width = 32;
+  for (int pass = 0; pass < 256; ++pass) {
+    if (pass % 31 == 0) pool.Start(&table, 1, cols, width);
+    const int rows = (pass % 17 == 0) ? 256 : 1 + int(rng() % 6);
+    std::vector<int64_t> hashes(rows * cols);
+    for (auto& id : hashes) id = rng() % 3 ? 42 : 0;
+    const bool bad = pass % 13 == 1;
+    if (bad) hashes[rng() % hashes.size()] = 1024;
+    pool.EnqueuePass(hashes, rows);
+    if (pass % 7 == 2) continue;
+    bool failed = false;
+    try {
+      const float* result = pool.WaitSlot(0);
+      for (size_t i = 0; i < hashes.size(); ++i) {
+        CHECK(result[i * width] == (hashes[i] == 42 ? 8.0f : 1.0f));
+      }
+    } catch (const std::out_of_range&) {
+      failed = true;
+    }
+    CHECK(failed == bad);
+  }
+  pool.DrainAll();
+  pool.Stop();
+  CHECK(!pool.Active());
 }
 
 static void WriteSyntheticEngramFile(const fs::path& path, int64_t rows, int dim, const std::vector<uint8_t>& wbytes,
@@ -264,6 +305,7 @@ int main() {
     EngramSsdTable tbl;
     tbl.Open(tmp.string(), tiny);
     CHECK(tbl.IsOpen());
+    CheckPrefetch(tbl);
     const int64_t qrows[2] = {0, 42};
     std::vector<float> fetched(2 * dim, 0.0f);
     tbl.LookupTokenRows(0, qrows, 2, fetched.data());

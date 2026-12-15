@@ -477,7 +477,9 @@ impl BatchedEngineBackend {
             requested_state_dir: options.state_dir.clone(),
             ..ReadyCheck::default()
         };
+        let mut dsv41_wants_engram_map = false;
         let ready = shared.next_event(link.as_ref()).and_then(|ready| {
+            dsv41_wants_engram_map = matches!(ready.get("engram_token_map"), Some(Value::Bool(true)));
             let mut config = shared.config_mut();
             check.validate(&mut config, &ready)
         });
@@ -485,6 +487,12 @@ impl BatchedEngineBackend {
             // A failed start stops the engine without masking the original startup/admission error.
             let _ = closer.close();
             return Err(error);
+        }
+        if dsv41_wants_engram_map && shared.config().model.arch == "deepseek_v41" {
+            if let Err(error) = Self::install_dsv41_engram_token_map(checkpoint, link.as_ref(), &shared) {
+                let _ = closer.close();
+                return Err(error);
+            }
         }
         lock(&shared.watch).measure_gaps = true;
         let mut batch = Batch::new(shared.clone(), link.clone());
@@ -533,6 +541,52 @@ impl BatchedEngineBackend {
         })?;
         *lock(&backend.closer.worker) = Some(handle);
         Ok(backend)
+    }
+
+    /// Compute and install the tokenizer-derived compressed Engram token map for DeepSeek-V4.1 checkpoints
+    /// before the first request runs so n-gram hashes match upstream `inference/engram.py`.
+    fn install_dsv41_engram_token_map(checkpoint: &Path, link: &dyn EngineLink, shared: &Shared) -> SchedResult<()> {
+        let Ok(cfg) = crate::cli::formats::deepseekv41_config(checkpoint) else {
+            return Ok(());
+        };
+        if cfg.engram_layer_ids.is_empty() || crucible_chat::tokenizer::find_tokenizer_json(checkpoint).is_none() {
+            return Ok(());
+        }
+        let tok = crucible_chat::deepseekv41::DeepseekV41Tokenizer::load(checkpoint)
+            .map_err(|e| SchedError::protocol(&format!("DeepSeek-V4.1 tokenizer load failed for Engram map: {e}")))?;
+        let (lookup, compressed_vocab) = tok
+            .build_engram_token_map()
+            .map_err(|e| SchedError::protocol(&format!("DeepSeek-V4.1 Engram token map build failed: {e}")))?;
+        if lookup.len() as i64 != cfg.vocab_size || compressed_vocab as i64 != cfg.engram_compressed_vocab_size {
+            return Err(SchedError::protocol(&format!(
+                "DeepSeek-V4.1 Engram compressed vocab mismatch: tokenizer produced {compressed_vocab} (len {}), config expects {} (vocab {})",
+                lookup.len(),
+                cfg.engram_compressed_vocab_size,
+                cfg.vocab_size
+            )));
+        }
+        let mut line = String::with_capacity(lookup.len() * 6 + 48);
+        line.push_str(r#"{"op":"set_engram_token_map","ids":["#);
+        for (i, cid) in lookup.iter().enumerate() {
+            if i > 0 {
+                line.push(',');
+            }
+            use std::fmt::Write as _;
+            let _ = write!(&mut line, "{cid}");
+        }
+        line.push_str("]}");
+        link.send_owned(line)?;
+        let ev = shared.next_event(link)?;
+        match ev.get("event").and_then(Value::as_str) {
+            Some("batch_end") if ev.get("op").and_then(Value::as_str) == Some("set_engram_token_map") => Ok(()),
+            Some("error") => {
+                let msg = ev.get("error").and_then(Value::as_str).unwrap_or("set_engram_token_map failed");
+                Err(SchedError::protocol(&format!("DeepSeek-V4.1 Engram map rejected: {msg}")))
+            }
+            other => Err(SchedError::protocol(&format!(
+                "Unexpected event {other:?} while installing DeepSeek-V4.1 Engram token map."
+            ))),
+        }
     }
 
     /// server/batch_backend.py: BatchedEngineBackend.submit. Speculation checks, then the token admission of the

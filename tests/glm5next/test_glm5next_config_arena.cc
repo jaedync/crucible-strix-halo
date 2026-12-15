@@ -353,6 +353,31 @@ int main() {
   auto text_cfg = cfg;
   text_cfg.has_vision = false;
   const auto plan_4x256k = PlanGlm5NextMemoryBytes(cfg, weights_101_3g, reserve_10g, /*streams=*/4, 262144, /*cache_mib=*/2048);
+  CHECK(plan_4x256k.head_q2_bytes == 178421760u);
+  using Mode = Glm5NextHeadMode;
+  using Hint = crucible::HeadScreenHint;
+  for (int r = 0; r <= 17; ++r) {
+    CHECK(!UseGlm5NextTargetHead(Mode::kOff, Hint::kGreedy, r));
+    CHECK(!UseGlm5NextTargetHead(Mode::kOn, Hint::kExact, r));
+    CHECK(UseGlm5NextTargetHead(Mode::kAuto, Hint::kGreedy, r) == (r > 0 && r <= 10));
+    CHECK(UseGlm5NextTargetHead(Mode::kAuto, Hint::kTopK, r) == (r > 0 && r <= 4));
+    CHECK(UseGlm5NextTargetHead(Mode::kOn, Hint::kGreedy, r) == (r > 0 && r <= 16));
+    CHECK(UseGlm5NextTargetHead(Mode::kOn, Hint::kTopK, r) == (r > 0 && r <= 16));
+  }
+  for (int slots = 1; slots <= 4; ++slots) {
+    CHECK(Glm5NextLogitRows(slots) == 16);
+    const auto small = PlanGlm5NextMemoryBytes(cfg, 0, 0, slots, 262144, 0);
+    CHECK(small.workspace_bytes == plan_4x256k.workspace_bytes);
+    CHECK(small.head_q2_bytes == plan_4x256k.head_q2_bytes);
+  }
+  CHECK(Glm5NextHeadQ2Bytes(4096, 154880, true) == 0);
+  CHECK(Glm5NextHeadQ2Bytes(4096, 154881, false) == 0);
+  CHECK(Glm5NextHeadQ2Bytes(2048, 154880, false) == 0);
+  constexpr size_t available = (size_t(1) << 30) + 178421760u;
+  CHECK(Glm5NextHeadFits(available, available, plan_4x256k.head_q2_bytes));
+  CHECK(!Glm5NextHeadFits(available - 1, available, plan_4x256k.head_q2_bytes));
+  CHECK(!Glm5NextHeadFits(available, available - 1, plan_4x256k.head_q2_bytes));
+  CHECK(!Glm5NextHeadFits(available, available, 0));
   CHECK(!plan_4x256k.FitsBudget(uma_128g_usable));
   CHECK(plan_4x256k.total_need_bytes - plan_4x256k.vision_workspace_bytes <= uma_128g_usable);
 
@@ -550,7 +575,7 @@ int main() {
       CHECK(rb_layout.n_saved_blocks == 5);
       CHECK(rb_layout.verify_kda_replay_offset >= rb_layout.verify_snap_offset);
       CHECK(rb_layout.verify_mla_offset >= rb_layout.verify_kda_replay_offset);
-      CHECK(rb_layout.total_bytes < 270u * 1024u * 1024u);  // Smaller than old 310.5 MiB k=3 layout while supporting k=15!
+      CHECK(rb_layout.total_bytes == 257330176u);  // The Rust fit check uses the same replay layout.
     }
     for (int rows : {2048, 4096}) {
       const auto plan = PlanGlm5NextMemoryBytes(cfg, weights_101_3g, reserve_10g, 4, 262144, 2048, rows);
@@ -568,6 +593,9 @@ int main() {
       no_draft.include_mtp = false;
       const auto ar = PlanGlm5NextMemoryBytes(cfg, weights_101_3g, reserve_10g, 4, 262144, 2048, rows, no_draft);
       CHECK(ar.rollback_bytes == 0 && ar.total_need_bytes + plan.rollback_bytes == plan.total_need_bytes);
+      no_draft.head_screen = false;
+      const auto plain = PlanGlm5NextMemoryBytes(cfg, weights_101_3g, reserve_10g, 4, 262144, 2048, rows, no_draft);
+      CHECK(!plain.head_q2_bytes && plain.total_need_bytes + ar.head_q2_bytes == ar.total_need_bytes);
       const auto exact = PlanGlm5NextMemoryBytes(cfg, 0, 0, 4, 262144, 0, rows, {}, 128, true);
       CHECK(exact.workspace_bytes == (rows == 2048 ? 2714629888ull : 5189424896ull));
       CHECK(plan.total_need_bytes >= plan.weights_bytes + plan.reserve_bytes + plan.slots_total_bytes +

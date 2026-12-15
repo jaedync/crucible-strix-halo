@@ -207,8 +207,20 @@ int main(int argc, char** argv) {
       };
 
       bool dummy_draft = false;
-      parse(send(R"({"op":"prefill","request_id":1})"), ar_toks, ar_done, dummy_draft);
-      parse(send(R"({"op":"prefill","request_id":2})"), sp_toks, sp_done, sp_had_draft_stats);
+      // A 10-token prompt must yield twice. Both slots share the model workspace.
+      for (int expected : {4, 8, 10}) {
+        auto a = send(R"({"op":"prefill","request_id":1})");
+        auto b = send(R"({"op":"prefill","request_id":2})");
+        for (const auto* events : {&a, &b}) {
+          int cursor = 0;
+          CHECK(events->size() == (expected == 10 ? 2u : 1u));
+          CHECK(!events->empty() && ExtractIntField(events->back(), "cursor", cursor) && cursor == expected);
+        }
+        parse(a, ar_toks, ar_done, dummy_draft);
+        parse(b, sp_toks, sp_done, sp_had_draft_stats);
+        CHECK(ar_toks.size() == (expected == 10 ? 1u : 0u) && sp_toks.size() == ar_toks.size());
+        if (expected != 10) CHECK(send(R"({"op":"ping"})").size() == 1u);
+      }
 
       int guard = 0;
       while (!ar_done && ++guard < 64) {

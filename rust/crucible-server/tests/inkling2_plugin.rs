@@ -178,6 +178,47 @@ fn memory_fit_exact_inkling2_1m_kv_and_conv_math() {
 }
 
 #[test]
+fn runtime_moe_fit_matches_inkling_workspace_and_grouped_slot_limit() {
+    let dir = scratch("moe-fit");
+    write_mini_ckpt(&dir, 1);
+    let cfg = formats::inkling2_config(&dir).unwrap();
+    let slot = memory_fit::inkling2_stream_bytes(&cfg, 262_144, cfg.has_mtp);
+    let host = HostMemory {
+        mem_total_kb: Some(125 * KIB_PER_GIB),
+        mem_available_kb: None,
+        kfd_gfx: vec![],
+        class: MemoryClass::Full128G,
+    };
+    // PlanInkling2WorkspaceBytes with 17 logit rows. At k=16, the plugin caps 2048 rows at 1024.
+    for (prefill, k, workspace) in [
+        (256, 8, 157_180_416_u64),
+        (256, 16, 204_423_680),
+        (2048, 16, 747_716_096),
+        (2048, 24, 631_640_576),
+        (0, 16, 35_353_344),
+    ] {
+        let argv = [
+            "crucible-server",
+            dir.to_str().unwrap(),
+            "--streams=1",
+            "--ctx=262144",
+            "--host-reserve-mib=11264",
+            "--conversation-cache-mib=0",
+            &format!("--prefill={prefill}"),
+            &format!("--moe-top-k={k}"),
+        ]
+        .map(String::from);
+        for excess in [0, 1] {
+            write_mini_ckpt(&dir, (125 - 11) * GIB - slot - workspace + excess);
+            let result =
+                zero_config::prepare_serve_with(&argv, None, &host, &HfOptions::default(), &MtpFetchOptions::default());
+            assert_eq!(result.is_ok(), excess == 0, "prefill={prefill}, k={k}, excess={excess}: {result:?}");
+        }
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn uma_fit_and_zero_config_enforce_96g_and_128g_inkling2_budgets() {
     let host_128 = HostMemory {
         mem_total_kb: Some(125 * KIB_PER_GIB),
@@ -195,6 +236,7 @@ fn uma_fit_and_zero_config_enforce_96g_and_128g_inkling2_budgets() {
         mtp_window: 4096,
         weights_bytes: 14 * GIB, // turboderp sc_4.10bpw (~13.3 GiB) + mtp
         ple_bytes: 0,
+        head_screen_bytes: 0,
         is_qwen4: false,
         is_qwen4_dense: false,
         is_hy4: false,
@@ -311,7 +353,9 @@ fn uma_fit_and_zero_config_enforce_96g_and_128g_inkling2_budgets() {
     .iter()
     .map(|s| s.to_string())
     .collect();
-    let r2m1_fit = zero_config::prepare_serve_with(&argv_r2m1_fits, None, &host_96_busy, &hf, &mtp);
+    // The default Mini target workspace adds 1.02 GiB. Keep the split-context check on the same boundary.
+    let with_workspace = HostMemory { mem_available_kb: Some(51 * KIB_PER_GIB), ..host_96_busy.clone() };
+    let r2m1_fit = zero_config::prepare_serve_with(&argv_r2m1_fits, None, &with_workspace, &hf, &mtp);
     assert!(
         r2m1_fit.is_ok(),
         "expected --short-ctx 163840 (> rec.ctx=131072) without --ctx to fit at CTX_DEFAULT=262144, got: {r2m1_fit:?}"
@@ -329,7 +373,7 @@ fn uma_fit_and_zero_config_enforce_96g_and_128g_inkling2_budgets() {
     .iter()
     .map(|s| s.to_string())
     .collect();
-    let r2m1_196k_err = zero_config::prepare_serve_with(&argv_r2m1_196k, None, &host_96_busy, &hf, &mtp).unwrap_err();
+    let r2m1_196k_err = zero_config::prepare_serve_with(&argv_r2m1_196k, None, &with_workspace, &hf, &mtp).unwrap_err();
     assert!(
         r2m1_196k_err.contains("1 full x 262144 ctx + 1 short x 196608 ctx"),
         "expected --short-ctx 196608 priced against 262144 (not falsely rejected against 131072), got: {r2m1_196k_err}"

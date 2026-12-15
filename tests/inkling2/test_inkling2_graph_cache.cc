@@ -1,6 +1,8 @@
 // CPU test for the bounded forward graph cache (key match, LRU order,
 // eviction, single destroy of each handle, duplicate rejection).
 #include "../../engine/model/inkling2/forward_graph_cache.h"
+#include "../../engine/model/inkling2/head_policy.h"
+#include "../../engine/runtime/sampling.h"
 
 #include <cassert>
 #include <cstdio>
@@ -25,7 +27,43 @@ static ForwardGraphKey Key(int n, uintptr_t h_cur = 0x1000) {
   return k;
 }
 
+static void TestScreenModes() {
+  using M = ForwardLogitsMode;
+  crucible::sampling::Options opts;
+  assert(DecodeHeadMode(opts, 1, true) == M::kScreenGreedy);
+  assert(DecodeHeadMode(opts, 1, false) == M::kAllRows);
+  assert(DecodeHeadMode(opts, 17, true) == M::kAllRows);
+  opts.presence_penalty = 1;
+  assert(DecodeHeadMode(opts, 1, true) == M::kAllRows);
+  opts.presence_penalty = 0;
+  opts.temperature = 1;
+  assert(DecodeHeadMode(opts, 1, true) == M::kAllRows);
+  opts.top_p = 0.95;
+  assert(DecodeHeadMode(opts, 1, true) == M::kAllRows);
+  for (int k = 1; k <= 20; ++k) {
+    opts.top_k = k;
+    assert(DecodeHeadMode(opts, 1, true) == M::kScreenSampled);
+    assert(DecodeHeadMode(opts, 1, false) == M::kAllRows);
+  }
+  assert(ScreenBlocks(DecodeHeadMode(opts, 1, true)) == 64);
+  auto full = [&](auto field, auto value) {
+    auto other = opts;
+    other.*field = value;
+    assert(DecodeHeadMode(other, 1, true) == M::kAllRows);
+  };
+  using Options = crucible::sampling::Options;
+  full(&Options::top_p, 1.0);
+  full(&Options::top_p, 0.96);
+  full(&Options::top_k, 21);
+  full(&Options::top_k, 64);
+  full(&Options::min_p, 0.1);
+  full(&Options::repetition_penalty, 1.1);
+  full(&Options::frequency_penalty, 0.1);
+  full(&Options::temperature, 1.1);
+}
+
 int main() {
+  TestScreenModes();
   std::map<int, int> destroyed;
   {
     BoundedGraphCache<int, int> cache(3, [&](int h) { ++destroyed[h]; });
@@ -38,7 +76,10 @@ int main() {
       return cache.Find(k) == nullptr;
     };
     assert(changed([](ForwardGraphKey& k) { k.kv_base += 4; }));
+    assert(changed([](ForwardGraphKey& k) { k.logits_mode = int(ForwardLogitsMode::kScreenGreedy); }));
+    assert(changed([](ForwardGraphKey& k) { k.logits_mode = int(ForwardLogitsMode::kScreenSampled); }));
     assert(changed([](ForwardGraphKey& k) { k.kv_splits = 64; }));
+    assert(changed([](ForwardGraphKey& k) { k.screen = 0x3200; }));
     for (size_t i = 0; i < kMaxGraphForwardTokens; ++i) {
       assert(changed([i](ForwardGraphKey& k) { k.slot_ctx[i] = 128; }));
       assert(changed([i](ForwardGraphKey& k) { k.slot_splits[i] = 2; }));

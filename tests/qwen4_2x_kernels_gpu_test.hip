@@ -1,6 +1,6 @@
 // Standalone GPU parity, row-invariance, and latency benchmark for Qwen4 v0.44.26 breakthroughs:
 //   1. HcQ8WmmaHiLoLaunch (fused 2-launch hi+lo FP16 WMMA INT8 HC, R = 1..16) vs LaunchHcQ8Rows
-//   2. LaunchGdnVerifySplit (128-block column+key-split GDN verify, R = 1..16) vs GdnKernel / GdnVerifyKernel
+//   2. LaunchGdnVerifySplit (R = 1..13, plus the raw kernel at R = 16) vs GdnKernel / GdnVerifyKernel
 // Build:
 //   hipcc -DQWEN4_MODEL_TARGET=1 --offload-arch=gfx1151 -O3 -std=c++20 -I. \
 //         tests/qwen4_2x_kernels_gpu_test.hip -o build/qwen4_2x_kernels_gpu_test
@@ -239,8 +239,8 @@ void TestGdnVerifySplit() {
     for (int R : {1, 2, 4, 8, 12, 13, 16}) {
       for (int replay : {0, 2, 7, 8}) {
         if (R < 8 && replay > 7) continue;
-        // a.hist is a 16-slot ring reading 3 prior slots, so R > kSpecSpanMax (13) is only non-aliasing at pos0 = 0.
-        const int pos0 = (R > 13) ? 0 : 11;
+        // Only the raw kernel test can use all 16 slots. At pos0=0 it reads no prior history.
+        const int pos0 = (R > kGdnSplitMaxRows) ? 0 : 11;
         const int commit = (replay > 0 || R <= 2) ? 1 : (R - 1);
         const bool use_span = (R > 8 || replay >= 8);
         const int pend_rows = use_span ? 2 * kMaxRows : kMaxRows;
@@ -297,7 +297,13 @@ void TestGdnVerifySplit() {
         if (use_span) {
           if (bf16) GdnKernel<4, false, GdnSpanArgs, uint16_t><<<kGdnHeads, 256>>>(GdnSpanArgs{a0});
           else GdnKernel<4, false, GdnSpanArgs, float><<<kGdnHeads, 256>>>(GdnSpanArgs{a0});
-          LaunchGdnVerifySplit(GdnSpanArgs{a1}, 1, R, replay + R, 4, sc, 0, bf16);
+          if (R > kGdnSplitMaxRows) {
+            const dim3 grid(kGdnHeads, 4, 1);
+            if (bf16) GdnVerifySplitKernel<16, 4, false, GdnSpanArgs, uint16_t><<<grid, 256>>>(GdnSpanArgs{a1}, sc);
+            else GdnVerifySplitKernel<16, 4, false, GdnSpanArgs, float><<<grid, 256>>>(GdnSpanArgs{a1}, sc);
+          } else {
+            LaunchGdnVerifySplit(GdnSpanArgs{a1}, 1, R, replay + R, 4, sc, 0, bf16);
+          }
         } else {
           if (bf16) GdnKernel<4, false, GdnArgs, uint16_t><<<kGdnHeads, 256>>>(a0);
           else GdnKernel<4, false, GdnArgs, float><<<kGdnHeads, 256>>>(a0);

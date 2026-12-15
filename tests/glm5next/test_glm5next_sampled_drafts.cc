@@ -359,7 +359,35 @@ static void TruncatedBatchDraftObserve() {
   assert(st.ChooseDraftDepth(7, 2) >= 0 && st.ChooseDraftDepth(7, 2) <= 7);
 }
 
+static void ScreenPolicy() {
+  using enum crucible::HeadScreenHint;
+  sampling::Options o;
+  assert(glm::TargetHeadHint(o) == kGreedy);
+  o.temperature = 1;
+  o.top_p = 0.95;
+  assert(glm::TargetHeadHint(o) == kExact);  // Unbounded nucleus needs the entire normalization sum.
+  for (int k = 1; k <= 64; ++k) {
+    o.top_k = k;
+    assert(glm::TargetHeadHint(o) == (k <= 20 ? kTopK : kExact));
+  }
+  o.top_k = 20;
+  o.top_p = 1;
+  assert(glm::TargetHeadHint(o) == kExact);
+  o.top_p = 0.95;
+  o.presence_penalty = 0.5;
+  assert(glm::TargetHeadHint(o) == kExact);
+  o.temperature = 0;
+  assert(glm::TargetHeadHint(o) == kExact);
+  for (auto a : {kGreedy, kTopK, kExact}) {
+    for (auto b : {kGreedy, kTopK, kExact}) {
+      const auto expected = a == kExact || b == kExact ? kExact : a == kTopK || b == kTopK ? kTopK : kGreedy;
+      assert(CombineHeadScreenHint(a, b) == expected);
+    }
+  }
+}
+
 int main() {
+  ScreenPolicy();
   ProbeRecovery(2);
   ProbeRecovery(1);
   ProbeGuardrails();

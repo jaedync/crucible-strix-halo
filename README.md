@@ -3,12 +3,13 @@
 A native C++/HIP and Rust EXL3 inference engine for AMD Strix Halo (`gfx1151`).
 It serves OpenAI and Anthropic APIs with exact speculative decoding and a tiered memory/SSD KV cache.
 
-| Model | Pack & Memory | `v0.44.23` Speed (greedy / sampled, tok/s) |
+| Model | Pack & Memory | Speed (greedy / sampled, tok/s) |
 |---|---|---|
-| **[Qwen4-35B-A3B](docs/QWEN4.md)** | EXL3 **`4.08`**, `5.05 bpw`<br>96 to 128 GB · 1M ctx | 16K prefill: **4,513**<br>1-stream: **113.6 / 107.9**<br>16-stream: **470.2 / 462.1** |
-| **[Qwen3.8-Flash-Next](docs/QUICKSTART.md)** | EXL3 `3.05`, **`4.05`**, `4.18 bpw`<br>96 to 128 GB · 524K ctx | 16K prefill: **2,372**<br>1-stream: **74.9 / 72.5**<br>8-stream: **169.2 / 169.6** |
-| **[Inkling-2-Mini](docs/BENCHMARKS.md)** | EXL3 **`4.09`**, `5.10 bpw`<br>96 GB · 128K ctx | 16K prefill: **1,026**<br>1-stream (`--dflash`): **91.1 / 87.9**<br>8-stream (`--dflash`): **192.4 / 156.6** |
-| **[GLM-5.3-Flash](docs/GLM5.md)** | EXL3 **`2.60 bpw`** (vision)<br>128 GB · 1M ctx | 16K prefill: **683**<br>1-stream (MTP-3): **27.0 / 24.2**<br>4-stream (MTP-3): **42.8 / 40.5** |
+| **[Qwen4-35B-A3B](docs/QWEN4.md)** | EXL3 **`4.08`**, `5.05 bpw`<br>96 to 128 GB · 1M ctx | `v0.44.23`<br>16K prefill: **4,513**<br>1-stream: **113.6 / 107.9**<br>16-stream: **470.2 / 462.1** |
+| **[Qwen3.8-Flash-Next](docs/QUICKSTART.md)** | EXL3 `3.05`, **`4.05`**, `4.18 bpw`<br>96 to 128 GB · 524K ctx | `v0.44.23`<br>16K prefill: **2,372**<br>1-stream: **74.9 / 72.5**<br>8-stream: **169.2 / 169.6** |
+| **[Inkling-2-Mini](docs/BENCHMARKS.md)** | EXL3 **`4.09`**, `5.10 bpw`<br>96 GB · 128K ctx | `v0.44.23`<br>16K prefill: **1,026**<br>1-stream (`--dflash`): **91.1 / 87.9**<br>8-stream (`--dflash`): **192.4 / 156.6** |
+| **[GLM-5.3-Flash](docs/GLM5.md)** | EXL3 **`2.60 bpw`** (vision)<br>128 GB · 1M ctx | `v0.44.23`<br>16K prefill: **683**<br>1-stream (MTP-3): **27.0 / 24.2**<br>4-stream (MTP-3): **42.8 / 40.5** |
+| **[DeepSeek-V4.1-Flash](docs/DEEPSEEK_V41_DESIGN.md)**<br>1017 | EXL3 **`1.68 bpw`**<br>128 GB UMA + 189 GiB NVMe Engram<br>262K / 1M ctx (design) | **`v0.44.28`**<br>16K prefill: **475** (64K: **451**)<br>1-stream AR: **21.9 / 20.8**<br>1-stream DSpark 5: **28.5 / 26.4** |
 
 ## Install and serve
 
@@ -28,7 +29,7 @@ build/crucible serve <checkpoint-or-hf-repo> --port 8790
 
 <!-- results:start clone -->
 ```sh
-git clone --branch v0.44.27 https://github.com/jaedync/crucible-strix-halo.git
+git clone --branch v0.44.28 https://github.com/jaedync/crucible-strix-halo.git
 cd crucible-strix-halo
 ./crucible setup
 ```
@@ -45,11 +46,11 @@ curl -sS http://127.0.0.1:8790/v1/chat/completions -H 'Content-Type: application
 
 ## What you need
 
-- **Hardware:** AMD Ryzen AI Max+ 395 (Radeon 8060S, `gfx1151`), 96 GB memory (Qwen4-35B-A3B, Inkling-2-Mini, Flash-Next `3.05`) or 128 GB (GLM-5.3-Flash, Flash-Next `4.05`/`4.18`).
+- **Hardware:** AMD Ryzen AI Max+ 395 (Radeon 8060S, `gfx1151`). Use 96 or 128 GB as shown above.
 - **OS:** Linux x86_64 (`GLIBC >= 2.36`).
 - **ROCm:** Built with ROCm 10.2. `./crucible setup` installs the private ROCm 10.2 runtime.
 - **GPU memory:** Two kernel parameters expose unified memory to the GPU ([setup steps](docs/QUICKSTART.md#step-2-let-the-gpu-use-the-memory)).
-- **Disk:** SSD with 31 to 125 GB per model and up to 200 GiB for the KV cache.
+- **Disk:** 31 to 125 GB per model or 305 GiB for DeepSeek on NVMe. Reserve up to 200 GiB for KV cache.
 
 ## Greedy vs sampled
 
@@ -60,7 +61,7 @@ See every arm, power draw, and clock in [Benchmarks](docs/BENCHMARKS.md).
 
 ## Benchmarks
 
-### Unified v0.44.23 sweep (all four families)
+### Unified v0.44.23 sweep (four families)
 
 <p>
 <picture><source media="(prefers-color-scheme: dark)" srcset="docs/img/sweep-decode-c1-dark.svg"><img src="docs/img/sweep-decode-c1-light.svg" width="412" alt="Grouped bar chart: Single-stream decode throughput (greedy vs vendor-sampled), in tokens per second: Qwen4 4.08 (C=1) 113.6 greedy / 107.9 sampled; Flash-Next 4.05 (C=1) 74.9 greedy / 72.5 sampled; Inkling-2 4.09 (B=1) 91.1 greedy / 87.9 sampled; GLM-5.3 2.60 (C=1) 27.0 greedy / 24.2 sampled. v0.44.23, Dec 14, 2026."></picture>
@@ -112,7 +113,7 @@ Flash-Next EXL3 packs ([`turboderp/Qwen3.8-Flash-Next-exl3`](https://huggingface
 
 ## Features
 
-- Per-family C++20 ROCm/HIP EXL3 plugins (`libcrucible_*.so`), loaded in-process by the Rust `crucible` binary (experimental `Qwen4-27B` and `HY4-Flash` code lives in source).
+- The Rust `crucible` binary loads C++20 ROCm/HIP EXL3 plugins (`libcrucible_*.so`) in-process. The source includes experimental `Qwen4-27B` code.
 - Exact speculative decoding (MTP and DFlash2): the target model verifies every draft token ([Qwen4 limits](docs/QWEN4.md#batch-exactness)).
 - Tiered memory and SSD KV cache for fast multi-turn conversation resume across restarts.
 - OpenAI Chat, OpenAI Responses, and Anthropic Messages APIs with streaming, tools, reasoning effort, `--vision`, `--lora`, and up to 16 sessions.
@@ -130,6 +131,6 @@ This is research software for one GPU architecture.
 ## Licenses
 
 The engine uses Apache-2.0 ([LICENSE](LICENSE), [NOTICE](NOTICE)).
-**Model weights carry each upstream family's license** (Apache-2.0 for Qwen4 and Inkling-2-Mini, MIT for GLM-5.3-Flash, Qwen Community License 1.0 for Qwen3.8-Flash-Next).
+**Model licenses:** Apache-2.0 for Qwen4 and Inkling-2-Mini, MIT for GLM-5.3-Flash and DeepSeek-V4.1-Flash, Qwen Community License 1.0 for Qwen3.8-Flash-Next.
 Read [model weight licenses](docs/THIRD_PARTY.md#model-weights) before downloading weights.
 This repository does not include weights.

@@ -26,8 +26,8 @@
 #   it makes a replaced release file visible as a commit on main (who replaces SHA256SUMS must change this line too);
 #   it does not protect against a person who can push to main.
 # An empty pin gives a WARN line; a pin that is present and does not match stops the install (exit 4).
-PIN_TAG="v0.44.27"
-PIN_SUMS_SHA256="5a2b4d4a81ab500189933221fc0b53a38bf9a29d916e57806b15bf1960d390ea"
+PIN_TAG="v0.44.28"
+PIN_SUMS_SHA256=""
 REPO_URL_DEFAULT="https://github.com/jaedync/crucible-strix-halo.git"
 RELEASE_BASE_DEFAULT="https://github.com/jaedync/crucible-strix-halo/releases/download"
 GPU_ARCH_NAME="gfx1151"
@@ -1574,9 +1574,9 @@ needs_legacy_upgrade() {
   fi
   # Format-1 release records (compact or pretty-printed JSON) always bridge through the verified target tag.
   local py
-  py="$(pick_python 2>/dev/null || echo python3)"
+  py=$(pick_python)
   if [ -f build/engine/release.json ] &&
-     "$py" -I -c 'import json, sys
+     "${py:-python3}" -I -c 'import json, sys
 try:
     d = json.load(open(sys.argv[1]))
 except (OSError, ValueError):

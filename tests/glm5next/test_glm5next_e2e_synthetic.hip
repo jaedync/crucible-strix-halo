@@ -33,6 +33,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -1635,6 +1636,19 @@ int main(int argc, char** argv) {
       std::vector<std::string> lines;
       crucible_serve_t* srv = nullptr;
       int32_t exit_code = -1;
+      // Validate switches before weight upload, even when exact mode disables the optimization.
+      const char* raw = std::getenv("CRUCIBLE_HEAD_SCREEN");
+      const bool had_screen = raw != nullptr;
+      const std::string prior = raw ? raw : "";
+      CHECK(setenv("CRUCIBLE_HEAD_SCREEN", "invalid", 1) == 0);
+      crucible_engine_t* invalid = nullptr;
+      const crucible_load_cfg_t bad{sizeof(bad), scfg.checkpoint, 64, 16, -1, 0};
+      CHECK(p.engine_load(&bad, &invalid) == CRUCIBLE_E_CONFIG);
+      CHECK(invalid == nullptr);
+      CHECK(p.serve_start(&scfg, &CollectLine, &lines, &srv, &exit_code) == CRUCIBLE_E_CONFIG);
+      CHECK(srv == nullptr && exit_code == 2);
+      CHECK((had_screen ? setenv("CRUCIBLE_HEAD_SCREEN", prior.c_str(), 1) : unsetenv("CRUCIBLE_HEAD_SCREEN")) == 0);
+      lines.clear();
       CHECK(p.serve_start(&scfg, &CollectLine, &lines, &srv, &exit_code) == CRUCIBLE_OK);
       CHECK(srv != nullptr && !lines.empty() && lines[0].find("\"event\":\"ready\"") != std::string::npos);
 

@@ -59,6 +59,10 @@ add_executable(batch_session_test tests/batch_session_test.cpp)
 target_link_libraries(batch_session_test PRIVATE crucible_host Threads::Threads)
 target_compile_options(batch_session_test PRIVATE -O2 -UNDEBUG)
 
+add_executable(channel_stagger_test tests/channel_stagger_test.cpp)
+target_compile_options(channel_stagger_test PRIVATE -O2 -UNDEBUG)
+add_test(NAME channel_stagger_test COMMAND channel_stagger_test)
+
 add_executable(uma_ring_test tests/uma_ring_test.cpp)
 target_link_libraries(uma_ring_test PRIVATE crucible_host Threads::Threads)
 target_compile_options(uma_ring_test PRIVATE -O2 -UNDEBUG)
@@ -112,6 +116,11 @@ target_link_libraries(moe_alpha_norm_test PRIVATE crucible_host Threads::Threads
 target_compile_definitions(moe_alpha_norm_test PRIVATE QWEN4_MODEL_TARGET=1)
 target_compile_options(moe_alpha_norm_test PRIVATE -O2 -UNDEBUG)
 add_test(NAME moe_alpha_norm_test COMMAND moe_alpha_norm_test)
+
+add_executable(head_screen_test tests/head_screen_test.cpp)
+target_link_libraries(head_screen_test PRIVATE crucible_host Threads::Threads)
+target_compile_options(head_screen_test PRIVATE -O2 -UNDEBUG)
+add_test(NAME head_screen_test COMMAND head_screen_test)
 
 # Inkling 2 Mini pure-host C++20 unit tests (pack reader, 3-arena planner, DSpark MTP oracle, plugin ABI).
 add_executable(inkling2_pack_reader_test tests/inkling2/test_inkling2_pack_reader.cc)
@@ -372,6 +381,7 @@ add_hip_tu(crucible_hc_kernels            engine/layers/hc_kernels_tu.hip       
 add_hip_tu(crucible_qsa_kernels           engine/layers/qsa_kernels_tu.hip           QSA_TU_OBJ)
 add_hip_tu(crucible_gdn_kernels           engine/layers/gdn_kernels_tu.hip           GDN_TU_OBJ)
 add_hip_tu(crucible_exl3_kernels          engine/exl3/exl3_kernels_tu.hip            EXL3_TU_OBJ)
+add_hip_tu(crucible_head_screen           engine/exl3/head_screen_tu.hip             HEAD_SCREEN_TU_OBJ)
 add_hip_tu(crucible_layers_kernels        engine/layers/layers_kernels_tu.hip        LAYERS_TU_OBJ)
 # The engine core: engine/engine.hip with the C ABI backend (Pillar 2), the CLI entry renamed to CrucibleCliMain.
 add_hip_tu(crucible_engine_ffi            engine/ffi/engine_ffi.hip                  ENGINE_CORE_OBJ)
@@ -413,6 +423,7 @@ set(CRUCIBLE_KERNEL_TU_OBJS
   "${QSA_TU_OBJ}"
   "${GDN_TU_OBJ}"
   "${EXL3_TU_OBJ}"
+  "${HEAD_SCREEN_TU_OBJ}"
   "${LAYERS_TU_OBJ}"
 )
 # The extended ablation kernels (Qwen4 Heretic sidecars, format crucible.ablate.2): Qwen4 only.
@@ -584,6 +595,7 @@ add_custom_command(
           $<TARGET_OBJECTS:crucible_c_api>
           "${INKLING2_FFI_OBJ}"
           "${INKLING2_KERNELS_OBJ}"
+          "${HEAD_SCREEN_TU_OBJ}"
           -Wl,--start-group
           "$<TARGET_FILE:crucible_host>"
           -Wl,--end-group
@@ -591,7 +603,7 @@ add_custom_command(
           ${CRUCIBLE_LINK_RPATH} -pthread
           -o "${CRUCIBLE_PLUGIN_INKLING2_SO}"
   DEPENDS crucible_plugin_v1_inkling2_obj crucible_c_api crucible_inkling2_ffi crucible_inkling2_kernels crucible_host
-          "${INKLING2_FFI_OBJ}" "${INKLING2_KERNELS_OBJ}"
+          "${INKLING2_FFI_OBJ}" "${INKLING2_KERNELS_OBJ}" crucible_head_screen "${HEAD_SCREEN_TU_OBJ}"
           "${CMAKE_SOURCE_DIR}/engine/ffi/plugin_v1.map"
           $<TARGET_OBJECTS:crucible_plugin_v1_inkling2_obj> $<TARGET_OBJECTS:crucible_c_api>
   COMMENT "LINK ${CRUCIBLE_PLUGIN_INKLING2_SO} (crucible_plugin_v1 family=inkling2)"

@@ -30,6 +30,7 @@ struct ForwardGraphKey {
   uintptr_t conv_base = 0;    // Inkling2DeviceState::conv_arena.base
   int max_ctx = 0;            // Fixes the slot offsets inside both state arenas.
   uintptr_t ws_base = 0;      // Inkling2DeviceWorkspace::pool_arena.base
+  uintptr_t screen = 0;       // The table and scratch allocations stay fixed for this screen.
   int ws_max_tokens = 0;      // Fixes the buffer offsets inside the workspace pool.
   int ws_max_logit_rows = 0;
   uintptr_t h_cur = 0;        // Start parity of the h_cur/h_next ping-pong.

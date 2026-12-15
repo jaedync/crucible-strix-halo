@@ -10,6 +10,7 @@ pub struct GlmRun {
     pub mtp: bool,
     pub exact: bool,
     pub vision: bool,
+    pub head_screen: bool,
 }
 
 impl From<bool> for GlmRun {
@@ -20,7 +21,13 @@ impl From<bool> for GlmRun {
 
 impl Default for GlmRun {
     fn default() -> Self {
-        Self { prefill: 0, mtp: true, vision: true, exact: std::env::var("CRUCIBLE_EXACT").as_deref() == Ok("1") }
+        Self {
+            prefill: 0,
+            mtp: true,
+            vision: true,
+            exact: std::env::var("CRUCIBLE_EXACT").as_deref() == Ok("1"),
+            head_screen: std::env::var("CRUCIBLE_HEAD_SCREEN").as_deref() != Ok("0"),
+        }
     }
 }
 
@@ -97,13 +104,18 @@ pub fn slot(c: &Glm5NextConfig, ctx: i64) -> u64 {
 }
 
 fn rollback(c: &Glm5NextConfig) -> u128 {
-    const DRAFTS: u128 = 3;
+    const DRAFTS: u128 = 15;
     let pool = c.index_kpool as u128;
     let d = c.index_head_dim as u128;
     let index = 2 * align(pool * d * 4) + (2 + DRAFTS / pool) * align(d * 2);
-    let trunk = kda(c, 2) + c.num_mla_layers as u128 * index;
+    let mla = c.num_mla_layers as u128 * index;
     let extra = if c.index_share_for_mtp_iteration && c.num_mla_layers > 0 { 0 } else { index };
-    (DRAFTS + 1) * trunk + extra + align(c.hidden_size as u128 * 4)
+    // Glm5NextRollbackLayout saves two KDA snapshots and replays the remaining steps from QKV, vectors and beta.
+    let heads = c.kda_num_heads as u128;
+    let width = heads * c.kda_head_dim as u128;
+    let step = align(3 * width * 4) + 3 * align(width * 4) + align(heads * 4);
+    let replay = (DRAFTS - 1) * c.num_kda_layers as u128 * step;
+    2 * kda(c, 2) + replay + (DRAFTS + 1) * mla + extra + align(c.hidden_size as u128 * 4)
 }
 
 fn vision(c: &Glm5NextConfig, ctx: u128) -> (u128, u128) {
@@ -127,7 +139,9 @@ fn vision(c: &Glm5NextConfig, ctx: u128) -> (u128, u128) {
 fn moe(c: &Glm5NextConfig, rows: u128, inter: u128) -> u128 {
     let h = c.hidden_size as u128;
     let experts = c.num_experts_per_tok.max(1) as u128;
-    let tk = rows.min(4096) * experts;
+    // Glm5NextWorkspaceLayout caps the routed chunk, but keeps the index and weight arrays at full length.
+    let chunk = (4096 * 8 / experts.max(8)).max(1);
+    let tk = rows.min(chunk) * experts;
     let decode = rows.min(16) * experts;
     let i = c.moe_intermediate_size.max(1) as u128;
     let partial = (2 * tk).max(8 * decode);
@@ -186,9 +200,9 @@ fn workspace(c: &Glm5NextConfig, ctx: u128, r: u128, logits: u128, exact: bool, 
     let rank = c.max_kda_rank as u128;
     let streams = if exact || m != 4 || !h.is_multiple_of(4) { r * 4 } else { (r * 2).max(logits.max(16) * 4) };
     let hidden = spans(&[
-        r.max(32) * 4,
-        logits.max(32) * 4,
-        logits.max(32) * 4,
+        r.max(128) * 4,
+        logits.max(128) * 4,
+        logits.max(128) * 4,
         r * m * m * 4,
         2 * r * (2 * m + m * m) * 4,
         r * 4,
@@ -222,12 +236,14 @@ fn workspace(c: &Glm5NextConfig, ctx: u128, r: u128, logits: u128, exact: bool, 
 }
 
 pub fn scratch(c: &Glm5NextConfig, ctx: i64, slots: i64, run: GlmRun) -> u64 {
-    let logits = 4 * slots.clamp(1, 8) as u128;
+    // Match Glm5NextLogitRows for solo verify and short prefill as well as packed slots.
+    let logits = (4 * slots.clamp(1, 8) as u128).max(16);
     let grid = if run.prefill > 0 { run.prefill } else { 2048.min(ctx) };
     let rows = (grid.max(16) as u128).max(logits);
     let (io, vision) = vision(c, if run.vision { ctx as u128 } else { 0 });
     let undo = if run.mtp && c.num_nextn_predict_layers > 0 { rollback(c) * slots as u128 } else { 0 };
-    let total = workspace(c, ctx as u128, rows, logits, run.exact, io) + undo + vision;
+    let table = super::uma_fit::glm5next_head_bytes(c, run);
+    let total = workspace(c, ctx as u128, rows, logits, run.exact, io) + undo + vision + table;
     u64::try_from(total).unwrap_or(u64::MAX)
 }
 
@@ -245,17 +261,27 @@ mod tests {
             let breakdown = crate::cli::memory_fit::glm5next_stream_bytes_with_widths(&cfg, ctx, true, 2, 1, 2);
             assert_eq!(slot(&cfg, ctx), breakdown);
         }
-        assert_eq!(rollback(&cfg), 325_539_840);
+        assert_eq!(rollback(&cfg), 257_330_176);
+        // The plugin allocates at least 16 logit rows, even for one slot and a short prefill.
+        for prefill in [16, 128, 2048] {
+            let run = GlmRun { prefill, exact: false, mtp: false, vision: false, head_screen: true };
+            for slots in 1..4 {
+                assert_eq!(scratch(&cfg, 262_144, slots, run), scratch(&cfg, 262_144, 4, run));
+            }
+        }
         for (prefill, exact, workspace) in [
-            (2048, false, 2_580_411_648_u64),
-            (4096, false, 4_920_988_928),
-            (2048, true, 2_714_629_376),
-            (4096, true, 5_189_424_384),
+            (2048, false, 2_580_412_160_u64),
+            (4096, false, 4_920_989_440),
+            (2048, true, 2_714_629_888),
+            (4096, true, 5_189_424_896),
         ] {
             for mtp in [false, true] {
-                let run = GlmRun { prefill, exact, mtp, vision: false };
-                let overhead = workspace + if mtp { 4 * 325_539_840 } else { 0 };
+                let run = GlmRun { prefill, exact, mtp, vision: false, head_screen: true };
+                let shared_q2 = if exact { 0 } else { 178_421_760 };
+                let overhead = workspace + shared_q2 + if mtp { 4 * 257_330_176 } else { 0 };
                 assert_eq!(scratch(&cfg, 262_144, 4, run), overhead);
+                let rollback_only = GlmRun { head_screen: false, ..run };
+                assert_eq!(scratch(&cfg, 262_144, 4, rollback_only), overhead - if mtp { 0 } else { shared_q2 });
                 for short in [0, 2] {
                     let fit = |budget| {
                         glm5next_layout_fits_uma(budget, 141, 37, &cfg, 4 - short, 262_144, short, 65_537, 1, run)
@@ -275,7 +301,7 @@ mod tests {
     #[test]
     fn different_rank_and_vision_cost_use_the_selected_grid() {
         let mut cfg = Glm5NextConfig::flash_53(false);
-        let run = GlmRun { prefill: 0, mtp: false, exact: false, vision: true };
+        let run = GlmRun { prefill: 0, mtp: false, exact: false, vision: true, head_screen: true };
         let base = scratch(&cfg, 262_144, 4, run);
         cfg.max_kda_rank = 256;
         assert_eq!(scratch(&cfg, 262_144, 4, run) - base, 2 * 2048 * 128 * 4);

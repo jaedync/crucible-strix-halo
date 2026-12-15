@@ -1305,9 +1305,11 @@ static void TestSlotBatchDecodeParity() {
   unchanged();
   AssertThrows<std::out_of_range>([&] { (void)ForwardSlotBatchGpu(dw, {1, 2}, {&a, &full}, ws); });
   unchanged();
-  AssertThrows<std::invalid_argument>([&] {
-    (void)ForwardSlotBatchGpu(dw, {1, 2}, {&a, &b}, ws, false, nullptr, ForwardLogitsMode::kLastRowOnly);
-  });
+  Inkling2DeviceWorkspace one_logit(g, 2, 1);
+  for (const auto mode : {ForwardLogitsMode::kLastRowOnly, ForwardLogitsMode::kScreenGreedy,
+                          ForwardLogitsMode::kScreenSampled}) {
+    AssertThrows<std::invalid_argument>([&] { (void)ValidateSlotBatch(dw, {1, 2}, {&a, &b}, one_logit, mode); });
+  }
   unchanged();
   {
     std::vector<std::unique_ptr<Inkling2DeviceState>> many;

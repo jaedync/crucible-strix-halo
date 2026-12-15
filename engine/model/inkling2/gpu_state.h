@@ -3,6 +3,8 @@
 #pragma once
 
 #include "../../exl3/exl3.h"
+#include "../../exl3/head_screen.h"
+#include "head_policy.h"
 #include "../../gfx1151/common.h"
 #include "arena_plan.h"
 #include "geometry.h"
@@ -11,15 +13,23 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <stdexcept>
 #include <vector>
 
 namespace crucible::inkling2 {
 
-enum class ForwardLogitsMode {
-  kAllRows,      // Compute and copy [tokens.size(), unpadded_vocab] logits.
-  kLastRowOnly,  // Compute and copy only the final token row [1, unpadded_vocab].
-  kSkipLogits,   // Skip final head, unembed, softcap, and D2H logits transfer (return empty).
+static_assert(kInkling2Mini.unpadded_vocab == kHeadScreenInkling2Tokens);
+static_assert(kInkling2Mini.hidden == kHeadScreenDimInkling2);
+
+struct Inkling2HeadScreen {
+  HeadScreenWeights weights;
+  HeadScreenWorkspace scratch;
+
+  explicit Inkling2HeadScreen(const Inkling2LinearRef& head)
+      : weights(head.tiles, head.suh, head.svh, head.in_dim, head.out_dim, head.k, 0) {
+    scratch.Init(head.in_dim, head.out_dim);
+  }
 };
 
 struct DeviceKvSlot {
@@ -225,6 +235,9 @@ struct Inkling2DeviceWorkspace {
   float* expert_act = nullptr;  // [R, top_k, moe_inter]
   float* expert_out = nullptr;  // [R, top_k, D]
   float* logits = nullptr;      // [max_logit_rows, max_vocab_pad]
+
+  // One table per session, shared by its request graphs. Only target projections use it.
+  std::unique_ptr<Inkling2HeadScreen> screen;
 
   // EXL3 mul1 scratch buffers for reusing engine/exl3/exl3.h directly.
   __half* exl3_xh = nullptr;

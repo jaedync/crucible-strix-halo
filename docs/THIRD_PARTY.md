@@ -81,6 +81,7 @@ Do not redistribute checkpoint shards under the engine's license.
 | Qwen4-35B-A3B | `Qwen/Qwen4-35B-A3B-FP8`, `ProCreations/Qwen4-35B-A3B-EXL3-5.05bpw`, `heni86/Qwen4-35B-A3B-exl3-4.0bpw-hq`, `turboderp/Qwen4-35B-A3B-exl3` | **Apache-2.0** |
 | GLM-5.3-Flash | `turboderp/GLM-5.3-Flash-exl3` (`sc_2.60bpw`, upstream `zai-org/GLM-5.3-Flash`) | **MIT License** |
 | Qwen3.8-Flash-Next | `turboderp/Qwen3.8-Flash-Next-exl3` (`3.05bpw_h5_ng5`, `4.05bpw_h6_ng6`, `4.18bpw_h6_ng8`) | **Qwen Community License 1.0** |
+| DeepSeek-V4.1-Flash | `turboderp/DeepSeek-V4.1-Flash-1017-exl3` (`1.68bpw`) | **MIT License** |
 | Inkling 2 Mini | `thinkingmachines/Inkling-2-Mini` | **Apache-2.0** |
 
 ### Qwen4-35B-A3B
@@ -136,6 +137,11 @@ Large commercial products have model-name display requirements at the stated use
 Commercial Model-as-a-Service or AI Work Assistant businesses need a separate Qwen license, subject to the stated internal-use exception.
 Read the full license for definitions, thresholds, exceptions, and applicable conditions.
 Do not infer commercial permission from this short summary.
+
+### DeepSeek-V4.1-Flash
+
+The 1017 checkpoint and its weights use the [MIT License](https://huggingface.co/turboderp/DeepSeek-V4.1-Flash-1017-exl3/blob/4a72d55980fd56672eec4f9aabdff239fc961a29/LICENSE) (`Copyright (c) 2023 DeepSeek`).
+The `LICENSE` file for the `1.68bpw` revision has SHA-256 `f2c6c602815669d292889e5be8c802f2ed950653b77999b1584e8e6aed25d040`.
 
 ### Inkling 2 Mini
 

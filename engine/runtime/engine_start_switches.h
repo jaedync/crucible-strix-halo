@@ -53,6 +53,7 @@ inline EngineStartSwitches ReadEngineStartSwitches(bool hc_wmma, int context) {
   try {
     (void)QsaPoolBf16FromEnv(false);
     s.qsa_kv_layout = QsaKvLayoutFromEnv();
+    (void)HeadScreenFromEnv();
   } catch (const std::invalid_argument& error) {
     SwitchFatal(error.what());
   }

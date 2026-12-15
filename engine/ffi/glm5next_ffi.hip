@@ -130,7 +130,7 @@ void RunGlm5NextWarmMtpFromLastHiddenTu(const Glm5NextDeviceWeights& dw, Glm5Nex
 void RunGlm5NextRestoreVerifyStepTu(const Glm5NextKdaRollbackBuffer& rb, int step_idx, Glm5NextDeviceState& st,
                                    const float* trunk_h_at_step, hipStream_t stream);
 
-void RunGlm5NextInitDraftHeadQ2Tu(Glm5NextDeviceWeights& dw, hipStream_t stream);
+void RunGlm5NextInitDraftHeadQ2Tu(Glm5NextDeviceWeights& dw, size_t host_free, hipStream_t stream);
 
 const void* Glm5NextKernelTableAnchor() noexcept;
 
@@ -515,6 +515,7 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
   Events Step(const std::vector<uint64_t>& ids) override {
     if (poisoned_) throw Failure(CRUCIBLE_E_POISONED, "glm5next GPU session: session is poisoned");
     ValidateStepIds(ids);
+    ScopedHeadScreenHint head(ws_, BatchHeadHint(ids));
     Events out;
     const int vocab = dw_.cfg.geom.vocab_size;
     bool mutated = false;
@@ -620,6 +621,7 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
       return (it->second.req.spec > 0) ? SpecStep(ids[0]) : Step(ids);
     }
 
+    ScopedHeadScreenHint head(ws_, BatchHeadHint(ids));
     // Batched concurrent speculative verify across C = 2..8 streams in ONE shared-weight trunk pass!
     const int B = static_cast<int>(ids.size());
     const int vocab = dw_.cfg.geom.vocab_size;
@@ -1072,6 +1074,7 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
       verify_toks.push_back(r.last_token);
       verify_toks.insert(verify_toks.end(), drafts.begin(), drafts.end());
 
+      ScopedHeadScreenHint head(ws_, BatchHeadHint({&id, 1}));
       const bool greedy = !r.sampling_opts.HostDraw();
       const bool compact = sampling::UseShortlist(r.sampling_opts);
       sampling::CandidateRows candidates;
@@ -1193,6 +1196,15 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
 
   size_t PendingRollbackBytes() const {
     return rollback_ ? (size_t(info_.slots) - 1 - conc_rollbacks_.size()) * rollback_->total_bytes : 0;
+  }
+
+  HeadScreenHint BatchHeadHint(std::span<const uint64_t> ids) const {
+    if (!dw_.FrontQ2() || abl_ || NumericsExact()) return HeadScreenHint::kExact;
+    auto hint = HeadScreenHint::kGreedy;
+    for (const auto id : ids) {
+      hint = CombineHeadScreenHint(hint, glm5next::TargetHeadHint(requests_.at(id).sampling_opts));
+    }
+    return hint;
   }
 
   void SavePrefix(Glm5NextGpuRequest& r, const CacheFrontier& frontier) {
@@ -1328,7 +1340,7 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
 
 class Glm5NextGpuEngine final : public EngineBackend {
  public:
-  explicit Glm5NextGpuEngine(const LoadConfig& config)
+  explicit Glm5NextGpuEngine(const LoadConfig& config, bool batch_serve = false)
       : cfg_(glm5next::LoadValidatedConfig(config.checkpoint)), mtp_enabled_(config.mtp_window != 0) {
     if (cfg_.geom.n_routed_experts > 0 && cfg_.geom.num_experts_per_tok > 0) {
       const int group_cap = (cfg_.geom.n_group > 0)
@@ -1358,13 +1370,23 @@ class Glm5NextGpuEngine final : public EngineBackend {
 
     namespace fs = std::filesystem;
     const fs::path dir(config.checkpoint);
+    // Only batch-v1 consumes token IDs exclusively. The raw engine API can call CopyLogits after any step.
+    bool screen, forced = false;
+    try {
+      screen = HeadScreenFromEnv(&forced) && batch_serve;
+    } catch (const std::invalid_argument& e) {
+      throw Failure(CRUCIBLE_E_CONFIG, e.what());
+    }
     const bool has_weights = fs::exists(dir / "model.safetensors.index.json");
     if (has_weights) {
       try {
         device_weights_ = std::make_unique<crucible::glm5next::Glm5NextDeviceWeights>(
             crucible::glm5next::LoadGlm5NextGpuWeightsFromCheckpoint(config.checkpoint, cfg_));
-        if (mtp_enabled_ && !crucible::NumericsExact()) {
-          crucible::glm5next::RunGlm5NextInitDraftHeadQ2Tu(*device_weights_, nullptr);
+        if ((mtp_enabled_ || screen) && !NumericsExact()) {
+          using Mode = crucible::glm5next::Glm5NextHeadMode;
+          if (screen) device_weights_->head_mode = forced ? Mode::kOn : Mode::kAuto;
+          crucible::glm5next::RunGlm5NextInitDraftHeadQ2Tu(*device_weights_, AvailableHostMemory().value_or(0), nullptr);
+          if (!device_weights_->draft_head_q2_vocab) device_weights_->head_mode = Mode::kOff;
         }
       } catch (const Failure&) {
         throw;
@@ -1457,7 +1479,9 @@ std::unique_ptr<ServeBackend> StartServeBackend(const ServeConfig& config, LineS
   }
   (void)crucible::glm5next::Glm5NextKernelTableAnchor();
   return std::make_unique<glm5next::Glm5NextHostServe>(
-      config, std::move(sink), [](const LoadConfig& lc) { return LoadEngineBackend(lc); });
+      config, std::move(sink), [](const LoadConfig& lc) {
+        return std::make_unique<Glm5NextGpuEngine>(lc, /*batch_serve=*/true);
+      });
 }
 
 }  // namespace crucible::ffi

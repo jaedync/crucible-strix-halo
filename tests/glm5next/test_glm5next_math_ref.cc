@@ -8,12 +8,14 @@
 #include "../../engine/exl3/kernels/lane_window.h"
 #include "../../engine/model/glm5next/cpu_ref.h"
 #include "../../engine/model/glm5next/geometry.h"
+#include "../../engine/model/glm5next/projection_policy.h"
 #include "dsa_oracle.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <numeric>
 #include <random>
 #include <vector>
@@ -533,6 +535,20 @@ static void TestFastExl3LaneStatesBitExact() {
   }
 }
 
+static void TestIndexerF16Dispatch() {
+  unsetenv("CRUCIBLE_EXACT");
+  CHECK(Glm5NextIndexerWmma(32, 4096, false));
+  for (const char* mode : {"0", "1"}) {
+    CHECK(setenv("CRUCIBLE_EXACT", mode, 1) == 0);
+    for (int rows : {31, 32, 33, 256}) {
+      CHECK(Glm5NextIndexerWmma(rows, 4096, false) == (rows >= 32 && *mode == '0'));
+      CHECK(!Glm5NextIndexerWmma(rows, 4096, true));
+      CHECK(!Glm5NextIndexerWmma(rows, 4095, false));
+    }
+  }
+  unsetenv("CRUCIBLE_EXACT");
+}
+
 int main() {
   TestMhcSinkhornAndMixing();
   TestKdaStepEqualsChunkwise();
@@ -541,6 +557,7 @@ int main() {
   TestMlaAbsorbedEqualsDecompressedAndDsaIndexer();
   TestMoeRoutingClampedSwiGluSharedAndMtp();
   TestFastExl3LaneStatesBitExact();
+  TestIndexerF16Dispatch();
   if (g_failures != 0) {
     std::fprintf(stderr, "glm5next_math_ref_test: %d failures\n", g_failures);
     return 1;

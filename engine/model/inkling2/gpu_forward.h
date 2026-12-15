@@ -36,6 +36,35 @@ inline void RunInkling2Linear(
   LaunchInklingDense(lin, d_src, n_tokens, out_stride, d_dst, stream);
 }
 
+// Unselected tokens must have zero sampling mass. Softcapping a masked logit would turn it into -30.
+__global__ void __launch_bounds__(128) ScatterScreenLogits(
+    const float* rescored, const int* chosen, int vocab, int stride, float cap, float* logits) {
+  const int slot = blockIdx.y * gridDim.x + blockIdx.x;
+  const int token = chosen[slot] * 128 + int(threadIdx.x);
+  if (token >= 0 && token < vocab) {
+    logits[blockIdx.y * stride + token] = DevSoftcap(rescored[slot * 128 + threadIdx.x], cap);
+  }
+}
+
+inline void ProjectInkling2Head(const Inkling2DeviceWeights& dw, const float* input, int rows, float* output,
+                                Inkling2DeviceWorkspace& ws, hipStream_t stream, int blocks = 0) {
+  const auto& g = dw.geom;
+  const int stride = dw.unembed.IsExl3() ? dw.unembed.out_dim : g.unpadded_vocab;
+  if (blocks) {
+    auto& screen = *ws.screen;
+    auto& scratch = screen.scratch;
+    screen.weights.Score(input, ws.exl3_xh, rows, blocks, nullptr, scratch, stream);
+    HIP_OK(hipMemsetD32Async(reinterpret_cast<hipDeviceptr_t>(output), 0xff800000u, size_t(rows) * stride, stream));
+    ScatterScreenLogits<<<dim3(blocks, rows), 128, 0, stream>>>(
+        scratch.rescored, scratch.chosen, g.unpadded_vocab, stride, g.final_logit_softcap, output);
+  } else {
+    RunInkling2Linear(dw.unembed, input, rows, stride, output, ws, stream);
+    InklingLogitSoftcapKernel<<<dim3((g.unpadded_vocab + 255) / 256, rows), 256, 0, stream>>>(
+        output, rows, g.unpadded_vocab, stride, g.final_logit_softcap);
+  }
+  HIP_OK(hipGetLastError());
+}
+
 // Match the physical order of Inkling2DeviceState: K, V, attention and
 // MLP histories per visit, then a separate pool with the sliding K/V pairs.
 __global__ void InklingCommitVerifyKernel(float* conv, const float* next_conv, float* swa, const float* next_swa,
@@ -121,8 +150,12 @@ inline void ValidateForwardTokensGpu(
   }
 
   const int n_tokens = int(tokens.size());
-  if (verify && (verify->geom != g || n_tokens < 2 || n_tokens > verify->max_rows ||
-                 logits_mode != ForwardLogitsMode::kAllRows || verify->source)) {
+  const bool screen = ScreenBlocks(logits_mode) != 0;
+  if (screen && (!ws.screen || n_tokens > kHeadScreenMaxRows || NumericsExact())) {
+    throw std::invalid_argument("inkling2: invalid head screening mode");
+  }
+  const bool all_rows = screen || logits_mode == ForwardLogitsMode::kAllRows;
+  if (verify && (verify->geom != g || n_tokens < 2 || n_tokens > verify->max_rows || !all_rows || verify->source)) {
     throw std::invalid_argument("inkling2: invalid verification batch or pending prefix");
   }
   if (n_tokens == 0) return;
@@ -134,7 +167,7 @@ inline void ValidateForwardTokensGpu(
     throw std::invalid_argument("inkling2: incompatible MTP tap workspace");
   }
   if (n_tokens > ws.max_tokens) throw std::out_of_range("inkling2: token batch exceeds workspace max_tokens");
-  if (logits_mode == ForwardLogitsMode::kAllRows && n_tokens > ws.max_logit_rows) {
+  if (all_rows && n_tokens > ws.max_logit_rows) {
     throw std::out_of_range("inkling2: kAllRows token batch exceeds workspace max_logit_rows");
   }
   if (logits_mode == ForwardLogitsMode::kLastRowOnly && ws.max_logit_rows < 1) {
@@ -571,12 +604,8 @@ inline void EnqueueForwardBody(
   }
   if (logits_mode == ForwardLogitsMode::kSkipLogits) return;
 
-  const int unembed_stride = dw.unembed.IsExl3() ? dw.unembed.out_dim : g.unpadded_vocab;
   const float* head_input = ws.h_next + (capture.geom ? size_t(row_offset) * d : 0);
-  RunInkling2Linear(dw.unembed, head_input, logit_rows, unembed_stride, ws.logits, ws, stream);
-  InklingLogitSoftcapKernel<<<dim3((g.unpadded_vocab + 255) / 256, logit_rows), 256, 0, stream>>>(
-      ws.logits, logit_rows, g.unpadded_vocab, unembed_stride, g.final_logit_softcap);
-  HIP_OK(hipGetLastError());
+  ProjectInkling2Head(dw, head_input, logit_rows, ws.logits, ws, stream, ScreenBlocks(logits_mode));
 }
 
 // Copies the logits to the host, waits for the stream and advances the

@@ -107,6 +107,13 @@ class EquivalenceTest(unittest.TestCase):
         manifest.write_text('substituted after launch')
         with self.assertRaises(ValueError): eq.unchanged_launch(plan)
 
+    def test_imports_ignore_non_path_metadata(self):
+        # Lazy module namespaces such as torch.ops synthesize a module for __cached__.
+        source = self.root/'lazy.py'; source.write_text('value = 1')
+        module = SimpleNamespace(__file__=source, __cached__=SimpleNamespace())
+        with patch.dict(sys.modules, {'eq_lazy_import': module}):
+            self.assertIn(str(source), eq.imports())
+
     def test_empty_import_is_hashed_sized_and_rechecked(self):
         import hashlib
         empty = self.root/'__init__.py'; empty.write_bytes(b'')

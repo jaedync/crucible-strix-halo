@@ -9,6 +9,33 @@ The GPU is a Radeon 8060S, gfx1151, with 40 compute units.
 Results from different branches do not describe one released binary.
 The tables identify each source commit of the private development history. Those commits are not in this repository. A new suite corpus must not be compared directly with an older prompt set.
 
+## DeepSeek-V4.1-Flash v0.44.28
+
+One ROCm 10.2 plugin ran the 1017 EXL3 1.68 bpw checkpoint on the Radeon 8060S.
+The 304.15 GiB checkpoint includes the 188.83 GiB NVMe Engram table.
+The performance profile used 120 W sustained and 140 W boost. Power samples include boost.
+
+| One stream | Greedy (tok/s) | Sampled (tok/s) | Power (W), greedy / sampled | Clock (MHz), greedy / sampled |
+|---|---:|---:|---:|---:|
+| AR | 21.90 | 20.81 | 110.2 / 109.1 | 2,878 / 2,889 |
+| DSpark 3 | 27.68 | 27.47 | 124.1 / 127.6 | 2,887 / 2,860 |
+| DSpark 5 | 28.47 | 26.35 | 134.9 / 133.2 | 2,875 / 2,854 |
+
+Each rate is the median of three trials. Each trial combined the Merkle tree and HIP prompts, with 80 output tokens per prompt.
+The first token counts toward prefill. Thinking was off. Greedy used temperature 0. Sampling used temperature 1, top-p 0.95 and top-k 0.
+The README rounds these two-decimal rates to tenths. For sampled DSpark 5, the median was 26.34897 tok/s, shown here as 26.35 and in the README as 26.4.
+
+| Cold input | Prefill (tok/s) | First token (s) | Attention core (ms/step) | Power (W) | Clock (MHz) |
+|---|---:|---:|---:|---:|---:|
+| 2K | 434.95 | 4.709 | 2.04 | 100.3 | 2,199 |
+| 8K | 462.70 | 17.705 | 2.05 | 129.5 | 2,681 |
+| 16K | 475.22 | 34.476 | 2.04 | 135.0 | 2,764 |
+| 64K | 450.57 | 145.451 | 2.05 | 138.1 | 2,811 |
+
+The prefill profile used one cold request per length, 2,048 rows per chunk and four output tokens with MTP off.
+The core time is the median of three decode steps. It excludes the indexer.
+The [memory estimates](DEEPSEEK_V41_DESIGN.md) cover 262,144 and 1,048,576 tokens. The longest measured prompt was 65,536 tokens.
+
 ## Measured hardware ceilings
 
 | Resource | Measured ceiling | Evidence |
