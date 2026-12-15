@@ -148,6 +148,26 @@ void TestBatch() {
   assert(engine.chunks[engine.chunks.size() - 2] == 2 && engine.chunks.back() == 2);
 }
 
+void TestBoundedPrefill() {
+  RoutedEngine engine;
+  engine.context = 2048;
+  engine.prefill_rows = 1024;
+  engine.launch_rows = 2048;
+  BatchSession<RoutedEngine> session(engine, 1);
+  auto req = ParseServeRequest(R"({"ids":[1],"spec":0,"max_tokens":1,"in_thinking":1,"think_end_id":2,
+      "think_moe_top_k":32})", 2048);
+  req.ids.resize(1152, 1);
+  Complete(session, 1, req);
+  assert((engine.chunks == std::vector<int>{-512, -512, -128}));
+  engine.chunks.clear();
+  req.think_moe_top_k = kTopK;
+  Complete(session, 2, req);
+  const auto native = std::exchange(engine.chunks, {});
+  req.think_moe_top_k = 0;
+  Complete(session, 3, req);
+  assert(native == engine.chunks);
+}
+
 void TestDraftBoundary() {
   Phases p;
   p.think_moe_top_k = 3;
@@ -172,4 +192,5 @@ int main() {
   TestRollback();
   TestBatch();
   TestDraftBoundary();
+  TestBoundedPrefill();
 }

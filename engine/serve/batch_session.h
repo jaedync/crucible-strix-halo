@@ -15,6 +15,7 @@
 #include "../runtime/spec_span.h"
 #include "../runtime/sampling_penalty.h"
 #include "../exl3/head_screen_policy.h"
+#include "../runtime/phase_routing.h"
 #include "../runtime/fatal.h"
 #include "../runtime/loop_pass_pool.h"
 #include <algorithm>
@@ -1110,13 +1111,17 @@ class BatchSession {
       std::tie(rows, joined) = plan(pre);
     }
     // A continuation can replay an earlier thinking prefix. Never join across its router boundary.
+    const auto phase = state.PromptPhase(state.cursor);
+    const int width = state.Route(phase).first;
     const int end = state.options.think_moe_end;
-    if (end > int64_t(state.cursor) && end < int64_t(state.cursor + rows)) {
-      rows = end - int(state.cursor);
+    int limit = width && width != kTopK ? kPhaseMoePrefillRows : rows;
+    if (end > int64_t(state.cursor)) limit = std::min(limit, end - int(state.cursor));
+    if (limit < rows) {
+      rows = limit;
       joined.reset();
       pre_cut = header_cut = false;
     }
-    BindRoute(state, state.PromptPhase(state.cursor));
+    BindRoute(state, phase);
     const bool final = state.cursor + rows == ids.size();
     // The images that this chunk reads get their encoder slices first, one slice per command, so peers decode
     // between them; the embeddings of images behind the cursor are freed after the chunk.

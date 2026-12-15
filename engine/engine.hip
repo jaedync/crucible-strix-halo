@@ -133,7 +133,7 @@ class Engine {
   friend struct ::ConversationStateIO;
  public:
   // mtp_rows: positions of each slot's MTP cache (batch serve MtpSlotRows); 0 keeps the context.
-  Engine(const std::string& dir, int max_ctx, int prefill_rows = 0, int mtp_rows = 0)
+  Engine(const std::string& dir, int max_ctx, int prefill_rows = 0, int mtp_rows = 0, bool phase_routing = false)
       : ctx_(max_ctx), mtp_rows_(mtp_rows) {
     // The start switch checks (runtime/engine_start_switches.h, shared with the C ABI's CPU fake): a bad value is
     // fatal (exit 2 in the CLI, CRUCIBLE_E_CONFIG in a C ABI load).
@@ -144,6 +144,8 @@ class Engine {
     qsa_kv_layout_ = start.qsa_kv_layout;
     rope_ = start.rope;
     moe_routing_ = start.moe_routing;
+    phase_routing_ = phase_routing;
+    moe_capacity_ = phase_routing ? std::min(kExperts, kMaxRuntimeMoeTopK) : moe_routing_.top_k;
     moe_top_k_ = moe_routing_.top_k;
     moe_slots_ = moe_top_k_ + 1;
     moe_alpha_norm_ = moe_routing_.alpha_norm;
@@ -211,7 +213,7 @@ class Engine {
     post_ = Scratch<float>(capacity * kStreams);
     AllocateStageArena(capacity);
     rlog_ = Scratch<float>(capacity * (kExperts + 1));
-    wts_ = Scratch<float>((size_t)capacity * moe_slots_);
+    wts_ = Scratch<float>((size_t)capacity * (moe_capacity_ + 1));
 
     logits_ = Scratch<float>((size_t)kPackedRows * kVocab);
     tok_ = Zeros<int>(capacity);
@@ -238,7 +240,7 @@ class Engine {
     }
     mtp_stacks_ = Scratch<float>((size_t)kPackedRows * kWide);
     xh_capacity_ = std::max({kXh, (size_t)capacity * (size_t)std::max(kWide, kGdnQkvWidth),
-                             MoeDownXhOffset(moe_top_k_) + MoeDownHalves(kPackedRows, moe_top_k_)});
+                             MoeDownXhOffset(moe_capacity_) + MoeDownHalves(kPackedRows, moe_capacity_)});
     xh_ = Scratch<__half>(xh_capacity_);
     mE_ = Scratch<float>((size_t)kPackedRows * kHidden);
     mN_ = Scratch<float>((size_t)kPackedRows * kWide);
@@ -254,26 +256,26 @@ class Engine {
     qsa_scratch_ = Scratch<float>(QsaScratchFloats(kPackedRows));
     sel_ = Zeros<int>(capacity * kSelBlocks);
     nsel_ = Zeros<int>(capacity);
-    sel_moe_ = Zeros<int>((size_t)capacity * moe_top_k_);
-    map_ = Zeros<int>((size_t)kPackedRows * moe_top_k_);
-    mapj_ = Zeros<int>((size_t)kPackedRows * moe_top_k_);
-    rowl_ = Zeros<int>((size_t)MoeExpertJobs(kPackedRows, moe_top_k_) * kMaxRows);
-    moe_done_ = Zeros<unsigned>(MoeExpertJobs(kPackedRows, moe_top_k_));
+    sel_moe_ = Zeros<int>((size_t)capacity * moe_capacity_);
+    map_ = Zeros<int>((size_t)kPackedRows * moe_capacity_);
+    mapj_ = Zeros<int>((size_t)kPackedRows * moe_capacity_);
+    rowl_ = Zeros<int>((size_t)MoeExpertJobs(kPackedRows, moe_capacity_) * kMaxRows);
+    moe_done_ = Zeros<unsigned>(MoeExpertJobs(kPackedRows, moe_capacity_));
     if (!m_.native_fp8_bf16 && MoeSgCtlNeeded(moe_b128_)) {
-      moe_sg_ctl_ = Zeros<unsigned>(MoeSgCtlWords(moe_top_k_));
+      moe_sg_ctl_ = Zeros<unsigned>(MoeSgCtlWords(moe_capacity_));
       MoeSgCheckGrids(moe_b128_);  // every instance of the active mode now: a device with no room for the kernel stops at start-up, not at a first verify
-      if (moe_b128_ == kMoeB128Stage && !MoeOverrideActive()) MoeSgStageCheckGrids();
+      if (moe_b128_ == kMoeB128Stage && (phase_routing_ || !MoeOverrideActive())) MoeSgStageCheckGrids();
     }
 #ifdef QWEN4_MODEL_TARGET
     if (m_.native_fp8_bf16 || m_.mtp.L.moe.is_fp8) {
       const int fp8_rows = m_.native_fp8_bf16 ? kPackedRows : kMaxRows;
       fp8_u_exp_ = Zeros<int>(kExperts);
       fp8_u_off_ = Zeros<int>(kExperts + 1);
-      fp8_u_rows_ = Zeros<int>((size_t)fp8_rows * moe_top_k_);
-      fp8_slot_map_ = Zeros<int>((size_t)fp8_rows * moe_top_k_);
+      fp8_u_rows_ = Zeros<int>((size_t)fp8_rows * moe_capacity_);
+      fp8_slot_map_ = Zeros<int>((size_t)fp8_rows * moe_capacity_);
       fp8_num_unique_ = Zeros<int>(1);
-      fp8_moe_mid_ = Scratch<float>((size_t)fp8_rows * moe_top_k_ * kMoeInter);
-      fp8_moe_dn_ = Scratch<float>((size_t)fp8_rows * moe_top_k_ * kHidden);
+      fp8_moe_mid_ = Scratch<float>((size_t)fp8_rows * moe_capacity_ * kMoeInter);
+      fp8_moe_dn_ = Scratch<float>((size_t)fp8_rows * moe_capacity_ * kHidden);
       fp8_sh_g_ = Scratch<float>((size_t)fp8_rows * kMoeInter);
       fp8_sh_u_ = Scratch<float>((size_t)fp8_rows * kMoeInter);
       fp8_sh_dn_ = Scratch<float>((size_t)fp8_rows * kHidden);
@@ -1016,6 +1018,15 @@ class Engine {
     return mtp_max_rows_;
   }
 
+  void SetPhaseRouting(int top_k, bool alpha_norm) {
+    const int width = top_k ? top_k : moe_routing_.top_k;
+    if (width < 1 || width > moe_capacity_ || width > kExperts)
+      throw std::invalid_argument("think_moe_top_k exceeds the scratch plan");
+    moe_top_k_ = width;
+    moe_slots_ = width + 1;
+    moe_alpha_norm_ = top_k ? alpha_norm && width != kTopK : moe_routing_.alpha_norm;
+  }
+
   static void ReportMemory(const char* phase) {
     size_t free, total;
     HIP_OK(hipMemGetInfo(&free, &total));
@@ -1528,11 +1539,12 @@ class Engine {
       in.wcopy_halves = pf_wcopy_cap_;
     }
     const size_t moe_decode_partial =
-        (size_t)MoeExpertJobs(kPackedRows, moe_top_k_) * kMaxRows * (2 * kMoeInter + kHidden);
+        (size_t)MoeExpertJobs(kPackedRows, moe_capacity_) * kMaxRows * (2 * kMoeInter + kHidden);
     in.decode_partial = std::max(kPartial, moe_decode_partial);
     in.unfused = crucible::SwitchText("CRUCIBLE_PF_TILES") != nullptr;
     in.moe_all_tile = !MoeOverrideActive() && MoeAllTile();
     in.moe_slots = (size_t)moe_slots_;
+    in.phase_capacity = phase_routing_ ? moe_capacity_ : 0;
     partial_capacity_ = crucible::StagePartialFloats(in);
     partial_plan_floats_ = crucible::StagePlanFloats(in);
     const crucible::AttentionPlan ap = crucible::PlanAttention(in);
@@ -1581,8 +1593,24 @@ class Engine {
   static constexpr size_t kPartial = size_t(16) << 20;  // floats
   static constexpr size_t kXh = size_t(4) << 20;        // halves
 
+  // For each row count there is one full set of job descriptors. Only the routed prefix moves.
+  // Job indices in the item arrays are relative to the selected view. The native array retains
+  // the shared-first scheduling order. Other widths take a prefix of the job-ordered array.
+  struct ExpertTable {
+    LinJob* jobs = nullptr;
+    GemvItem* ordered = nullptr;
+    GemvItem* native = nullptr;
+    int per_job = 0;
+    void Bind(Group& group, MoeJobWindow window, int stride, bool stock) const {
+      if (!jobs) return;
+      group.d_jobs = jobs + window.first * stride;
+      group.d_items = stock ? native : ordered;
+      group.nitems = window.count * stride * per_job;
+    }
+  };
   struct LayerGroups {
     Group a_in, a_out, gu, dn;
+    ExpertTable gu_table, dn_table;
     // MTP layer (li == kLayers, R <= kMaxRows): KV+indexer-only input projection for catch-up rows, and R=1 q_proj.
     Group a_in_kv, a_in_q;
     // Spill-free fused WMMA plan for wide-verify dense attention input projections.
@@ -1622,6 +1650,7 @@ class Engine {
     }
   };
   struct Plans {
+    int moe_width = 0;
     LayerGroups L[kLayers + 1];  // index kLayers: the MTP block
     Group head, mtp_in;
     // Spill-free fused WMMA plan for wide-verify LM head projections.
@@ -1664,9 +1693,30 @@ class Engine {
   // tile order; entries > 0 mean the loader already stored that order.
   // item_blocks: column blocks per item (MoeFusedKernel<..., C> needs 8 * C).
   // poff0, xoff0: the group's first partial float and first xh half.
+  // The item schedule depends on geometry only. All layers can share it, including the MTP layer.
+  GemvItem* ExpertItems(const std::vector<GemvItem>& items, int width, int blocks, int first_shared) {
+    auto& table = expert_items_[{items.size(), width, blocks, first_shared}];
+    if (!table) table = first_shared < 0 ? Upload(items) : Upload(MoeSharedFirstItems(items, first_shared));
+    return table;
+  }
+  void BuildExpertTable(ExpertTable& table, Group& group, const std::vector<GemvItem>& items, int blocks,
+                        int rows, int stride) {
+    const int width = group.jobs.front().O;
+    table.jobs = group.d_jobs;
+    table.per_job = int(items.size() / group.jobs.size());
+    table.ordered = ExpertItems(items, width, blocks, -1);
+    table.native = table.ordered;
+    if (rows > 1) {
+      const size_t n = size_t(MoeExpertJobs(rows)) * stride * table.per_job;
+      const std::vector<GemvItem> native(items.begin(), items.begin() + n);
+      table.native = ExpertItems(native, width, blocks, rows * kTopK * stride);
+    }
+    table.Bind(group, MoeJobWindowFor(rows, moe_top_k_, moe_capacity_), stride, !MoeOverrideActive());
+  }
+
   void Build(Group& g, std::vector<LinJob> jobs, int R, bool fixedS, size_t poff0 = 0,
              const std::vector<int>& front_s = {}, int item_blocks = 8, int shared_job = -1, size_t xoff0 = 0,
-             bool use_front_splits = false) {
+             bool use_front_splits = false, ExpertTable* experts = nullptr, int pass_rows = 0, int stride = 0) {
     std::vector<std::pair<int, int>> io;
     for (const LinJob& j : jobs) io.push_back({j.I, j.O});
     const bool pin_front = use_front_splits && !fixedS && !front_s.empty() && front_s[0] > 0;
@@ -1722,10 +1772,11 @@ class Engine {
         std::exit(1);
       }
     if (loaded_front) g.d_front = g.d_jobs;
-    g.d_items = shared_job<0?Upload(items):Upload(MoeSharedFirstItems(items,shared_job));
+    if (experts && phase_routing_) BuildExpertTable(*experts, g, items, item_blocks, pass_rows, stride);
+    else g.d_items = shared_job<0?Upload(items):Upload(MoeSharedFirstItems(items,shared_job));
     g.d_in = need_xf ? Upload(in) : nullptr;
     g.d_out = need_xf ? Upload(out) : nullptr;
-    g.nitems = (int)items.size();
+    if (!experts || !phase_routing_) g.nitems = (int)items.size();
     g.nin = (int)in.size();
     g.nout = (int)out.size();
     g.R = R;
@@ -2983,8 +3034,8 @@ class Engine {
     Lin ru{kHidden, kMoeInter, e0.K[1], (uint32_t*)e0.tiles[1], (__half*)e0.suh[1], (__half*)e0.svh[1]};
     Lin rd{kMoeInter, kHidden, e0.K[2], (uint32_t*)e0.tiles[2], (__half*)e0.suh[2], (__half*)e0.svh[2]};
     std::vector<LinJob> gu, dn;
-    const int U = R * moe_top_k_, expert_rows = std::min(R, kMaxRows);
-    for (int u = 0; u < MoeExpertJobs(R, moe_top_k_); ++u) {
+    const int U = R * moe_capacity_, expert_rows = std::min(R, kMaxRows);
+    for (int u = 0; u < MoeExpertJobs(R, moe_capacity_); ++u) {
       const bool sh = u >= U;
       // Every job slot plans expert_rows rows. The last shared chunk of a
       // packed pass computes scratch rows past R (each row is independent),
@@ -3011,8 +3062,9 @@ class Engine {
     G.moe_ib = ib;
     const int gu_items = q4 ? 2 * ((kMoeInter / 16 + 19) / 20) : kMoeGuItems<kMoeCols>;
     const bool shared_first=R>1;
-    Build(G.gu, gu, expert_rows, true, 0, {}, ib, shared_first?2*R*moe_top_k_:-1);
-    if (G.gu.nitems != (int)gu.size() / 2 * gu_items) {
+    Build(G.gu, gu, expert_rows, true, 0, {}, ib, shared_first ? 2 * R * moe_top_k_ : -1, 0, false,
+          &G.gu_table, R, 2);
+    if (G.gu.nitems != MoeExpertJobs(R, moe_top_k_) * gu_items) {
       std::fprintf(stderr, "MoE gate/up items do not match the down-item wait count\n");
       std::exit(1);
     }
@@ -3026,7 +3078,7 @@ class Engine {
         std::exit(1);
       }
       G.d_gu8 = Upload(items);
-      G.n_gu8 = (int)items.size();
+      G.n_gu8 = phase_routing_ ? MoeExpertJobs(1) * kMoeGuItems<1> : int(items.size());
     }
     // MoeFusedKernel reads gate/up partials while down items already write
     // theirs, so the two groups need disjoint partial scratch.
@@ -3034,7 +3086,8 @@ class Engine {
     for (const LinJob& j : G.gu.jobs) gu_partial += (size_t)j.S * j.R * j.O;
     // The stream-grid kernel (CRUCIBLE_MOE_B128=3 and 12) writes the mid to the down jobs' xh while gate/up jobs still
     // read theirs, so the down group's xh starts after the gate/up inputs of the largest pass.
-    Build(G.dn, dn, expert_rows, true, gu_partial, {}, ib, shared_first?R*moe_top_k_:-1, MoeDownXhOffset(moe_top_k_));
+    Build(G.dn, dn, expert_rows, true, gu_partial, {}, ib, shared_first ? R * moe_top_k_ : -1,
+          MoeDownXhOffset(moe_capacity_), false, &G.dn_table, R, 1);
     // The chunked bodies (MoeGemvCoreChunked; the bench MoeGemvChunked in
     // bench/kernels/moe_rows.h) stage whole kMoeChunk-tile chunks; another span runs
     // the full-span stage (bitwise equal).
@@ -3045,8 +3098,20 @@ class Engine {
 
   const Plans& PlansFor(int R) {
     auto it = plans_.find(R);
-    if (it != plans_.end()) return *it->second;
+    if (it != plans_.end()) {
+      auto& plan = *it->second;
+      if (plan.moe_width != moe_top_k_) {
+        const auto window = MoeJobWindowFor(R, moe_top_k_, moe_capacity_);
+        for (auto& layer : plan.L) {
+          layer.gu_table.Bind(layer.gu, window, 2, !MoeOverrideActive());
+          layer.dn_table.Bind(layer.dn, window, 1, !MoeOverrideActive());
+        }
+        plan.moe_width = moe_top_k_;
+      }
+      return plan;
+    }
     auto P = std::make_unique<Plans>();
+    P->moe_width = moe_top_k_;
     if (R < 1 || R > kPackedRows) {
       std::fprintf(stderr, "invalid forward row count %d\n", R);
       std::exit(2);
@@ -3838,6 +3903,9 @@ class Engine {
   }
   bool MoeOverrideActive() const { return moe_top_k_ != kTopK; }
   MoeRoutingConfig moe_routing_{kTopK, kTopK, false};
+  bool phase_routing_ = false;
+  int moe_capacity_ = kTopK;
+  std::map<std::tuple<size_t, int, int, int>, GemvItem*> expert_items_;
   int moe_top_k_ = kTopK;
   int moe_slots_ = kSlots;
   bool moe_alpha_norm_ = false;

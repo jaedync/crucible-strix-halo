@@ -33,6 +33,7 @@
 #include "stage_arena.h"
 #include "../model/flashnext/geometry.h"
 #include "../layers/prefill_moe_kset.h"
+#include "phase_routing.h"
 
 namespace crucible {
 // Widths of every prefill linear group output (columns). PrefillLinear::Build fuses a packed group when each
@@ -62,6 +63,7 @@ struct StageInputs {
   size_t decode_partial = 0;   // the floor of the split-K workspace (decode plans)
   bool unfused = false;        // an unfused prefill group is possible (CRUCIBLE_PF_TILES): keep the full workspace
   bool moe_all_tile = false;   // every layer takes the MoE tile path on launches of kPrefillMoeTileRows rows or more
+  size_t phase_capacity = 0;  // batch-v1: alternate routes use short, unmerged launches
   size_t moe_slots = kSlots;   // routed top_k + shared expert (overrideable by CRUCIBLE_MOE_TOP_K)
 };
 // The floats of the split-K workspace: the old size was c * 16384; the fused prefill groups need none, the vision
@@ -114,15 +116,17 @@ inline AttentionPlan PlanAttention(const StageInputs& in) {
 inline MoePlan PlanMoe(const StageInputs& in) {
   MoePlan p;
   if (!in.bulk) return p;
-  const size_t slots_per_row = in.moe_slots ? in.moe_slots : size_t(kSlots);
-  const size_t s = in.launch * slots_per_row;
+  const size_t stock = in.moe_slots ? in.moe_slots : size_t(kSlots);
+  const size_t slots_per_row = in.phase_capacity ? std::max(stock, size_t(kSlots)) : stock;
+  const size_t phase = in.phase_capacity ? std::min(in.launch, size_t(kPhaseMoePrefillRows)) * (in.phase_capacity + 1) : 0;
+  const size_t s = std::max(phase, in.launch * slots_per_row);
   p.slots = s;
   p.xd = 0;
   p.xg = StageAlignUp(s * kMoeInter * kStageHalfBytes);
   p.xu = p.xg + StageAlignUp(s * kHidden * kStageHalfBytes);
   p.pd = p.xg;  // s * kHidden floats = the bytes of xg and xu together
   const size_t end = p.xu + StageAlignUp(s * kHidden * kStageHalfBytes);
-  p.plain_slots = in.moe_all_tile ? std::min(s, kStagePlainRows * slots_per_row) : s;
+  p.plain_slots = in.moe_all_tile ? std::max(phase, std::min(s, kStagePlainRows * slots_per_row)) : s;
   p.pg = p.xu + StageAlignUp(p.plain_slots * kHidden * kStageHalfBytes);
   p.pu = p.pg + StageAlignUp(p.plain_slots * kMoeInter * sizeof(float));
   p.bytes = std::max(end, p.pu + StageAlignUp(p.plain_slots * kMoeInter * sizeof(float)));

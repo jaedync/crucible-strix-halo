@@ -2482,7 +2482,7 @@ class BatchedServeLoop {
       std::fprintf(stderr, "serve error: --vision: %s\n", fault.c_str());
       return 2;
     }
-  engine_ = std::make_unique<Engine>(checkpoint, context, prefill_rows, mtp_rows);
+  engine_ = std::make_unique<Engine>(checkpoint, context, prefill_rows, mtp_rows, /*phase_routing=*/true);
   Engine& engine = *engine_;
   if (lora_host) engine.LoadLmHeadLora(*lora_host);
   if (vision) engine.EnableVision(checkpoint);
