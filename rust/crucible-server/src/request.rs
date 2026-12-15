@@ -5,6 +5,9 @@ use crucible_chat::{Dict, Value};
 /// Flash-Next and the family-neutral API use a bounded window. GLM treats zero as MTP off.
 pub const MTP_WINDOW: i64 = 4096;
 
+/// The protocol limit for per-request thinking routes. Each engine can advertise a smaller limit.
+pub const MAX_THINK_MOE_TOP_K: i64 = 32;
+
 /// Qwen4 needs full history for its default continuation policy (engine/runtime/decode_policy.h).
 pub const fn default_mtp_window(qwen4: bool) -> i64 {
     if qwen4 { 0 } else { MTP_WINDOW }

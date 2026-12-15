@@ -189,13 +189,15 @@ fn runtime_moe_fit_matches_inkling_workspace_and_grouped_slot_limit() {
         kfd_gfx: vec![],
         class: MemoryClass::Full128G,
     };
-    // PlanInkling2WorkspaceBytes with 17 logit rows. At k=16, the plugin caps 2048 rows at 1024.
+    // PlanInkling2WorkspaceBytes reserves 17 logit rows and up to 16384 phase routes.
+    // The launch override still limits the prefill grid: 1024 rows at k=16 and 682 at k=24.
     for (prefill, k, workspace) in [
-        (256, 8, 157_180_416_u64),
-        (256, 16, 204_423_680),
+        (256, 8, 298_910_208_u64),
+        (256, 16, 298_910_208),
+        (256, 32, 298_910_208),
         (2048, 16, 747_716_096),
-        (2048, 24, 631_640_576),
-        (0, 16, 35_353_344),
+        (2048, 24, 632_009_472),
+        (0, 16, 41_627_648),
     ] {
         let argv = [
             "crucible-server",

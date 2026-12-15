@@ -59,17 +59,15 @@ fn inkling_pool(r: u64, logits: u64, k: u64) -> u64 {
     const GATE_STRIDE: u64 = (D + 64 + 2).next_multiple_of(4);
     let span = |bytes: u64| bytes.next_multiple_of(256);
     let floats = |width: u64| span(r * width * 4);
-    let routes = r * k;
+    // The grouped path splits phase requests at 16384 routes. Preserve any larger native grid.
+    let routes = (r * k).max((r * crate::request::MAX_THINK_MOE_TOP_K as u64).min(16_384));
+    let routed = |width: u64| span(routes * width * 4);
     // Four hidden rows, four blocks, one pre-loop block, one previous block and the message MLP.
     let hidden = 7 * floats(D) + floats(4 * D) + floats(3 * GATE_STRIDE);
     let attention = 5 * floats(D) + 3 * floats(Q) + 4 * floats(KV) + floats(24 * 16) + floats(24 * 1024) + floats(24);
     // One three-int ExpertGroup and two int indices per grouped route.
-    let experts = floats(D)
-        + 2 * floats(k)
-        + span(routes.min(16_384) * 20)
-        + floats(k * 2 * INTER)
-        + floats(k * INTER)
-        + floats(k * D);
+    let experts =
+        floats(D) + 2 * routed(1) + span(routes.min(16_384) * 20) + routed(2 * INTER) + routed(INTER) + routed(D);
     let head = span(logits * VOCAB * 4) + span(r.min(8) * VOCAB * 2) + span(r.min(8) * VOCAB * 4);
     span(r * 4) + hidden + attention + experts + head
 }
@@ -82,9 +80,10 @@ mod tests {
     fn mini_workspace_uses_the_effective_prefill_and_verify_rows() {
         let run = MoeFit::default();
         assert_eq!(run.inkling_workspace(4, false), 1_094_159_872);
-        assert_eq!(run.inkling_workspace(4, true), 157_180_416);
+        // A short exact prefill fits all 32 routes per token. The 2048-row grid hits the grouped limit.
+        assert_eq!(run.inkling_workspace(4, true), 298_910_208);
         let dflash = MoeFit { dflash: true, ..run };
-        assert_eq!(dflash.inkling_workspace(8, true), 157_180_416 + 119 * 201_088 * 4);
+        assert_eq!(dflash.inkling_workspace(8, true), 298_910_208 + 119 * 201_088 * 4);
         assert_eq!(dflash.inkling_workspace(9, true), dflash.inkling_workspace(8, true));
     }
 
