@@ -103,7 +103,8 @@ inline void RunSplitAttention(const float* q, const float* win, int win_len, con
 }
 
 inline void RunPackedDense(const Dsv41DeviceLinear& lin, const Dsv41DeviceLinear* groups, int count,
-                           const float* src, int rows, bool round, __half* x, float* dst, hipStream_t stream) {
+                           const float* src, int rows, bool round, __half* x, float* dst, hipStream_t stream,
+                           bool quantize = false) {
   const dim3 pack((rows * (lin.in_dim / 128) + 7) / 8, count);
   const unsigned tile_rows = (rows + kDsv41DenseRows - 1) / kDsv41DenseRows;
   const unsigned tile_cols = lin.out_dim / 128;
@@ -114,7 +115,11 @@ inline void RunPackedDense(const Dsv41DeviceLinear& lin, const Dsv41DeviceLinear
                        x, lin.weight_f16, rows, lin.in_dim, lin.out_dim, round, dst);
     CheckLaunch("DenseF16Project");
   } else {
-    hipLaunchKernelGGL(Dsv41PackDenseKernel<true>, pack, dim3(256), 0, stream, lin, groups, count, src, rows, x);
+    if (quantize) {
+      hipLaunchKernelGGL((Dsv41PackDenseKernel<true, true>), pack, dim3(256), 0, stream, lin, groups, count, src, rows, x);
+    } else {
+      hipLaunchKernelGGL(Dsv41PackDenseKernel<true>, pack, dim3(256), 0, stream, lin, groups, count, src, rows, x);
+    }
     CheckLaunch("PackDenseK5");
     hipLaunchKernelGGL(Dsv41K5ProjectKernel, dim3(tile_cols, tile_rows, count), dim3(128), 0, stream,
                        lin, groups, count, x, rows, round, dst);
@@ -346,15 +351,13 @@ inline void RunGroupedMoe(int k, const Dsv41DeviceExpert* experts, int n_experts
     const dim3 grid(cols / 128, capacity);
     auto launch = [&]<int K>() {
       if constexpr (K == 15 || K == 2) {
-        auto project_tile = [&]<int Height>() {
-          hipLaunchKernelGGL((Dsv41RouteProjectKernel<K, Height>), grid, dim3(128), 0, stream, experts,
+        // Most experts have short lists even at 2K. Keep those waves on the
+        // low-register kernel and reuse weights across 128 rows for busy lists.
+        if (height == 128) {
+          hipLaunchKernelGGL((Dsv41RouteProjectKernel<K, 128>), grid, dim3(128), 0, stream, experts,
                              ws.moe_wmma_buckets, ws.moe_wmma_order, x, slots, kind, dst);
-        };
-        if (height == 128) return project_tile.template operator()<128>();
-        if constexpr (K == 15) {
-          if (height == 96) return project_tile.template operator()<96>();
+          CheckLaunch("RouteProjectWide");
         }
-        if (height == 64) return project_tile.template operator()<64>();
       }
       hipLaunchKernelGGL(Dsv41RouteProjectKernel<K>, grid, dim3(128), 0, stream, experts, ws.moe_wmma_buckets,
                          ws.moe_wmma_order, x, slots, kind, dst);
@@ -416,19 +419,25 @@ inline void RunHcMixesAndPreNormGpu(const float* streams, const float* hc_fn, co
 
 inline void RunWoAGroupsGpu(const std::vector<Dsv41DeviceLinear>& wo_a_groups, const Dsv41DeviceLinear* d_wo_a_groups,
                             int wo_a_exl3_k, const DeepseekV41Geometry& g, int rows, bool exact_mode,
-                            const float* attn_o, float* dead_q_alias, float* part_scratch, size_t part_cap,
-                            float* o_mid, hipStream_t stream) {
+                            float* attn_o, float* dead_q_alias, float* part_scratch, size_t part_cap,
+                            float* o_mid, hipStream_t stream, bool quantize = false) {
   const int grp_in = g.OGroupInDim();
   const int o_groups = g.o_groups;
   const int o_rank = g.o_lora_rank;
-  if (wo_a_exl3_k > 0 && d_wo_a_groups != nullptr && (grp_in & 127) == 0 && (o_rank & 127) == 0) {
-    // ws_.q is dead after SparseAttnSplit and holds [rows, o_groups * grp_in] floats (>= 2x halves needed).
-    __half* xh_packed = reinterpret_cast<__half*>(dead_q_alias);
-    if (!exact_mode && rows >= 64 && wo_a_exl3_k == 5 &&
-        static_cast<size_t>(rows) * grp_in * sizeof(__half) <= (1ull << 31)) {
-      RunPackedDense(wo_a_groups.front(), d_wo_a_groups, o_groups, attn_o, rows, true, xh_packed, o_mid, stream);
-      return;
-    }
+  const bool grouped = wo_a_exl3_k > 0 && d_wo_a_groups && (grp_in & 127) == 0 && (o_rank & 127) == 0;
+  // The query buffer is dead after attention. It holds twice the packed input size.
+  __half* xh_packed = reinterpret_cast<__half*>(dead_q_alias);
+  if (grouped && !exact_mode && rows >= 64 && wo_a_exl3_k == 5 &&
+      static_cast<size_t>(rows) * grp_in * sizeof(__half) <= (1ull << 31)) {
+    RunPackedDense(wo_a_groups.front(), d_wo_a_groups, o_groups, attn_o, rows, true, xh_packed, o_mid, stream, quantize);
+    return;
+  }
+  if (quantize) {
+    const int blocks = rows * (g.num_attention_heads * g.head_dim / 32);
+    hipLaunchKernelGGL(Dsv41ActQuantFp8Ue8m0Kernel, dim3((blocks + 7) / 8), dim3(256), 0, stream, attn_o, blocks);
+    CheckLaunch("AttnOutFp8");
+  }
+  if (grouped) {
     const int total_in_blks = o_groups * rows * (grp_in >> 7);
     if ((wo_a_exl3_k == 5 || wo_a_exl3_k == 6) && rows <= 6) {
       hipLaunchKernelGGL(Dsv41WoABatchedInTransformKernel, dim3(static_cast<unsigned>((total_in_blks + 7) / 8)),
@@ -1009,9 +1018,15 @@ inline void RunDeviceMoeSublayer(const Dsv41DeviceLinear& gate_proj, const float
     RunDeviceLinear(shared_expert.w2, ws.shared_act, rows, true, exact_mode, ws.exl3_xh_a, ws.exl3_part_a,
                     ws.shared_out, stream, ws.exl3_part_a_cap);
   }
-  hipLaunchKernelGGL(Dsv41MoeReduceAddKernel,
-                     dim3(static_cast<unsigned>((H + 255) / 256), row_grid_y), dim3(256), 0, stream,
-                     ws.moe_exp_out, has_shared ? ws.shared_out : nullptr, rows, topk, H, 1, sub_out);
+  if (grouped_k) {
+    hipLaunchKernelGGL(Dsv41PackedReduceKernel, dim3((H + 1023) / 1024, row_grid_y), dim3(256), 0, stream,
+                       reinterpret_cast<const uint16_t*>(ws.moe_exp_out), has_shared ? ws.shared_out : nullptr,
+                       rows, topk, H, sub_out);
+  } else {
+    hipLaunchKernelGGL(Dsv41MoeReduceAddKernel,
+                       dim3(static_cast<unsigned>((H + 255) / 256), row_grid_y), dim3(256), 0, stream,
+                       ws.moe_exp_out, has_shared ? ws.shared_out : nullptr, rows, topk, H, 1, sub_out);
+  }
   CheckLaunch("MoeReduceAdd");
   if (prof) prof->StopGpu(stream, prof->moe_shared_ms);
 }
@@ -1071,7 +1086,8 @@ class DeepseekV41GpuModel {
   // Returns host FP32 logits: [vocab_size] if !full_logits, else [seqlen * vocab_size].
   // If `rb != nullptr`, snapshots pre-verify sliding-window and compressor states and records per-step writes
   // so `RestoreVerifyStep(st, *rb, keep_steps, stream)` restores exact state with 0-ULP parity and zero replay!
-  // If `capture_dspark_taps == true` and DSpark weights are loaded, keeps [seqlen, n_taps * H] in ws_.dspark_taps.
+  // Bounded prefill packs only the decoder rows into tap storage, starting at zero.
+  // Advance mtp_pos by plan.Skip(start_pos, seqlen) before consuming these rows.
   std::vector<float> Forward(const std::vector<int>& input_ids, Dsv41DeviceState& st, bool full_logits, bool exact_mode,
                              hipStream_t stream, const std::vector<uint8_t>* image_mask = nullptr,
                              bool capture_dspark_taps = false, Dsv41VerifyRollback* rb = nullptr,
@@ -2055,17 +2071,11 @@ class DeepseekV41GpuModel {
     hipLaunchKernelGGL(Dsv41RopeAdjacentKernel, dim3(static_cast<unsigned>(seqlen * NH)), dim3(128), 0, stream,
                        ws_.attn_o, rope_freqs, ws_.d_positions, seqlen, NH, HD, RD, 1, 1);
     gpu_detail::CheckLaunch("AttnInvRope");
-    if (simulate_act_quant_) {
-      const int n_blks = seqlen * (NH * HD / 32);
-      hipLaunchKernelGGL(Dsv41ActQuantFp8Ue8m0Kernel, dim3(static_cast<unsigned>((n_blks + 7) / 8)), dim3(256), 0,
-                         stream, ws_.attn_o, n_blks);
-      gpu_detail::CheckLaunch("AttnOutFp8");
-    }
 
     if (prof_.enabled) prof_.StopGpu(stream, prof_.attn_core_ms);
     if (prof_.enabled) prof_.StartGpu(stream);
     gpu_detail::RunWoAGroupsGpu(dl.wo_a_groups, dl.d_wo_a_groups, dl.wo_a_exl3_k, g, seqlen, exact_mode, ws_.attn_o,
-                                ws_.q, ws_.exl3_part_a, ws_.exl3_part_a_cap, ws_.o_mid, stream);
+                                ws_.q, ws_.exl3_part_a, ws_.exl3_part_a_cap, ws_.o_mid, stream, simulate_act_quant_);
     gpu_detail::RunDeviceLinear(dl.wo_b, ws_.o_mid, seqlen, true, exact_mode, ws_.exl3_xh_a, ws_.exl3_part_a,
                                 ws_.sub_out, stream, ws_.exl3_part_a_cap);
     if (prof_.enabled) prof_.StopGpu(stream, prof_.attn_out_ms);

@@ -13,9 +13,7 @@ constexpr int kDsv41RouteExperts = 512;  // Dsv41MoeGateKernel's score array
 // accumulators per column tile. Use the largest tile only for a busy grid.
 inline int Dsv41RouteHeight(int k, int slots, int experts) {
   if (k != 15 && k != 2) return kDsv41RouteRows;
-  if (slots >= 64 * experts) return 128;
-  if (slots >= 32 * experts) return k == 15 ? 96 : 64;
-  return kDsv41RouteRows;
+  return slots >= kDsv41RouteRows * experts ? 128 : kDsv41RouteRows;
 }
 
 // The first tile for each active expert needs one row. Additional tiles need a full tile of rows.
@@ -94,8 +92,8 @@ __global__ void __launch_bounds__(256) Dsv41PackRoutesKernel(
   const int col = (w % blocks) * 128 + (threadIdx.x & 31) * 4;
   if (slot < 0) {
     if constexpr (!Down) {
-      float* dst = exp_out + static_cast<size_t>(~slot) * dim + col;
-      for (int i = 0; i < 4; ++i) dst[i] = 0.0f;
+      auto* dst = reinterpret_cast<uint16_t*>(exp_out) + static_cast<size_t>(~slot) * dim + col;
+      for (int i = 0; i < 4; ++i) dst[i] = 0;
     }
     return;
   }
@@ -104,15 +102,17 @@ __global__ void __launch_bounds__(256) Dsv41PackRoutesKernel(
   float x[4];
 #pragma unroll
   for (int i = 0; i < 4; ++i) {
-    x[i] = src[base + i];
     if constexpr (Down) {
-      float u = up[base + i];
+      x[i] = Dsv41Bf16BitsToF32(reinterpret_cast<const uint16_t*>(src)[base + i]);
+      float u = Dsv41Bf16BitsToF32(reinterpret_cast<const uint16_t*>(up)[base + i]);
       if (limit > 0) {
         u = fminf(fmaxf(u, -limit), limit);
         x[i] = fminf(x[i], limit);
       }
       const float silu = x[i] / (1.0f + __expf(-x[i]));
       x[i] = Dsv41RoundBf16(weights[slot] * silu * u);
+    } else {
+      x[i] = src[base + i];
     }
   }
   const auto& ex = experts[e];
@@ -153,9 +153,15 @@ __device__ __forceinline__ void Dsv41PackedProject(const Dsv41DeviceLinear& lin,
       const int row = Routed ? order[r0 + lr] : r0 + lr;
       float v[4];
       LinOutLane<true>(stage + lr * kFusedPad + lane * 4, sc, v);
-      float* dst = out + static_cast<size_t>(row) * stride + col;
+      const size_t base = static_cast<size_t>(row) * stride + col;
+      if constexpr (Routed) {
+        auto* dst = reinterpret_cast<uint16_t*>(out) + base;
 #pragma unroll
-      for (int i = 0; i < 4; ++i) dst[i] = round ? Dsv41RoundBf16(v[i]) : v[i];
+        for (int i = 0; i < 4; ++i) dst[i] = Dsv41F32ToBf16Bits(v[i]);
+      } else {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) out[base + i] = round ? Dsv41RoundBf16(v[i]) : v[i];
+      }
     }
   }
 }
@@ -165,7 +171,8 @@ __global__ void __launch_bounds__(128) Dsv41RouteProjectKernel(
     const Dsv41DeviceExpert* __restrict__ experts, const Dsv41MoeWmmaBucket* __restrict__ tasks,
     const int* __restrict__ order, const __half* __restrict__ x, int slots, int kind, float* __restrict__ out) {
   const auto tile = tasks[blockIdx.y];
-  if (tile.count == 0) return;
+  constexpr int min_rows = Height == kDsv41RouteRows ? 0 : kDsv41RouteRows;
+  if (tile.count <= min_rows || tile.count > Height) return;
   const auto& ex = experts[tile.expert_id];
   const auto& lin = kind == 0 ? ex.w1 : (kind == 1 ? ex.w3 : ex.w2);
   alignas(16) __shared__ float stage[16 * kFusedPad];
@@ -173,9 +180,50 @@ __global__ void __launch_bounds__(128) Dsv41RouteProjectKernel(
                                                    order, lin.out_dim, true, out, stage);
 }
 
+// All routed projections round to BF16 before the next operator. Preserve
+// the original FP32 rank order on expansion, including missing ranks.
+__global__ void __launch_bounds__(256) Dsv41PackedReduceKernel(
+    const uint16_t* __restrict__ values, const float* __restrict__ shared, int rows, int topk, int dim,
+    float* __restrict__ out) {
+  const int col = 4 * (blockIdx.x * 256 + threadIdx.x);
+  if (col >= dim) return;
+  for (int row = blockIdx.y; row < rows; row += gridDim.y) {
+    float v[4] = {};
+    for (int k = 0; k < topk; ++k) {
+      const auto* src = values + (static_cast<size_t>(row) * topk + k) * dim + col;
+#pragma unroll
+      for (int i = 0; i < 4; ++i) v[i] += Dsv41Bf16BitsToF32(src[i]);
+    }
+    const size_t base = static_cast<size_t>(row) * dim + col;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      if (shared) v[i] += shared[base + i];
+      out[base + i] = Dsv41RoundBf16(v[i]);
+    }
+  }
+}
+
+// The output projection consumes groups of four scalars per lane. Eight
+// neighboring lanes share one FP8 scale. Keep the same E4M3 ties and clamps.
+__device__ __forceinline__ void Dsv41QuantPackGroup(float (&x)[4]) {
+  float peak = fmaxf(fmaxf(fabsf(x[0]), fabsf(x[1])), fmaxf(fabsf(x[2]), fabsf(x[3])));
+#pragma unroll
+  for (int step = 4; step; step >>= 1) peak = fmaxf(peak, __shfl_xor(peak, step, 8));
+  const float scale = Dsv41FastRoundPow2Scale(fmaxf(1e-4f, peak) * (1.0f / 448.0f));
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const float value = fminf(fmaxf(x[i] / scale, -448.0f), 448.0f);
+    // Round the magnitude to three fraction bits. A carry also rounds the exponent.
+    const unsigned bits = __float_as_uint(fabsf(value));
+    const float normal = __uint_as_float((bits + 0x7ffffu + ((bits >> 20) & 1u)) & 0xfff00000u);
+    const float sub = rintf(fabsf(value) * 512.0f) * (1.0f / 512.0f);
+    x[i] = Dsv41RoundBf16(copysignf(fabsf(value) < 0.015625f ? sub : normal, value) * scale);
+  }
+}
+
 // The FP16 Engram projection and EXL3 projections use the same packed A layout.
 // Grouped wo_a reads interleaved heads and writes interleaved ranks directly.
-template <bool Exl3>
+template <bool Exl3, bool Quantize = false>
 __global__ void __launch_bounds__(256) Dsv41PackDenseKernel(
     Dsv41DeviceLinear lin, const Dsv41DeviceLinear* groups, int count, const float* src, int rows, __half* dst) {
   const int group = blockIdx.y;
@@ -188,6 +236,7 @@ __global__ void __launch_bounds__(256) Dsv41PackDenseKernel(
   dst += static_cast<size_t>(group) * rows * width;
   if constexpr (Exl3) {
     float x[4] = {data[0], data[1], data[2], data[3]};
+    if constexpr (Quantize) Dsv41QuantPackGroup(x);
     Dsv41PackLane(x, groups ? groups[group].in_scale : lin.in_scale, col, row, rows, dst);
   } else {
     dst += PackedIndex(row, col, rows);
