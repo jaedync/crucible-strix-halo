@@ -1857,6 +1857,8 @@ impl Batch {
             || entry.restored
             || entry.vision_slices != 0
             || entry.job.after.is_some()
+            || entry.job.loop_passes() != 0
+            || entry.job.payload.fields.get(crate::ablation::ENGINE_FIELD).is_some_and(Value::truthy)
             || entry.job.payload.fields.get("images").is_some_and(Value::truthy)
         {
             return None;
@@ -1865,17 +1867,21 @@ impl Batch {
         (rem > SMALL_ROW_CHUNK && rem <= BURST_SHORT_ROWS).then_some(rem)
     }
 
+    fn prefill_batch_budget(&self) -> Option<i64> {
+        if !self.prefill_batch_op {
+            return None;
+        }
+        let grid = self.prefill_rows.filter(|g| *g >= 64)?;
+        Some(self.prefill_batch_rows.filter(|r| *r >= grid).unwrap_or_else(|| grid.min(4096)))
+    }
+
     /// Packs short cold pending prefills starting with `target` into one engine prefill_batch command when at least
     /// two fit inside the engine's prefill launch row budget and no decode interleave is due.
     pub fn prefill_batch_candidates(&mut self, target: u64, pending: &[PendingPrefill]) -> SchedResult<Vec<u64>> {
-        if !self.prefill_batch_op {
-            return Ok(vec![]);
-        }
-        let Some(grid) = self.prefill_rows.filter(|g| *g >= 64) else { return Ok(vec![]) };
+        let Some(mut row_budget) = self.prefill_batch_budget() else { return Ok(vec![]) };
         let Some(target_rows) = self.active.get(&target).and_then(|e| self.prefill_batch_eligible(e)) else {
             return Ok(vec![]);
         };
-        let mut row_budget = self.prefill_batch_rows.filter(|r| *r >= grid).unwrap_or_else(|| grid.min(4096));
         // A multi-slot prefill cannot run decode passes. Bound the whole command, even when a peer
         // has room for one step but not for all the passes of an interleaved chunk.
         if self.prefill_interleave != 0 && !self.ready()?.is_empty() {
@@ -2024,6 +2030,33 @@ impl Batch {
         entry.capped_at.is_some_and(|c| self.mono() - c < CAP_HOLD_SECONDS) && entry.job.think_cap_value().is_some()
     }
 
+    // Starting one cold prefill just before its peers arrive makes the rest wait
+    // for that command. Once a decoder is ready, the interleave budget also limits
+    // each subsequent batch. Bound the entire gather from the first admission.
+    pub(super) fn cold_burst_wait(&self) -> Option<f64> {
+        const PROBE_SECONDS: f64 = 0.001;
+        const BURST_SECONDS: f64 = 0.008;
+        if self.streams <= AR_DECODERS
+            || self.free_contexts.is_empty()
+            || !self.waiting.is_empty()
+            || !self.kept.is_empty()
+            || self.shared.closed.is_set()
+        {
+            return None;
+        }
+        let first = self.active.first()?.1.admitted_at;
+        let mut room = self.prefill_batch_budget()?;
+        for entry in self.active.values() {
+            room -= self.prefill_batch_eligible(entry)?;
+        }
+        if room <= SMALL_ROW_CHUNK {
+            return None;
+        }
+        let limit = if self.active.len() == 1 { PROBE_SECONDS } else { BURST_SECONDS };
+        let left = limit - (self.mono() - first);
+        (left > 0.0).then_some(left)
+    }
+
     /// One pass of the _work loop: cancellations, admissions, one scheduled command. True when it made progress.
     pub fn work_once(&mut self) -> SchedResult<bool> {
         self.apply_pending_slot_outcomes();
@@ -2034,6 +2067,11 @@ impl Batch {
                 break;
             }
             progress = true;
+            if let Some(wait) = self.cold_burst_wait() {
+                if let Some(job) = self.shared.jobs.get_timeout(wait) {
+                    self.waiting.push_back(job);
+                }
+            }
         }
         self.sync_count();
         progress = self.schedule()? || progress;

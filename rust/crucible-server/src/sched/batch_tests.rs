@@ -1233,6 +1233,77 @@ fn test_batch_engine_sizes_its_slot_mtp_caches_by_the_window() {
 }
 
 #[test]
+fn cold_burst_wait_uses_one_deadline_and_never_delays_decode() {
+    let mut s = backend_with(&[(1, 64, 100)]);
+    s.batch.prefill_batch_op = true;
+    s.batch.free_contexts = vec![4096; 15];
+    s.batch.streams = 16;
+    s.clock.set(0.0);
+    let first = s.batch.cold_burst_wait().expect("short idle probe");
+    assert!(first > 0.0 && first <= 0.001);
+    s.clock.advance(0.002);
+    assert_eq!(s.batch.cold_burst_wait(), None);
+    let mut peer = live(job(&format!(r#"{{"ids": {}, "max_tokens": 100}}"#, range_ids(64))));
+    peer.admitted_at = 0.002;
+    s.batch.active.insert(2, peer);
+    let left = s.batch.cold_burst_wait().expect("burst in progress");
+    assert!(left > 0.0 && left <= 0.006);
+    s.clock.advance(left);
+    assert_eq!(s.batch.cold_burst_wait(), None);
+    s.clock.set(0.003);
+    s.batch.active[&1].ready = true;
+    assert_eq!(s.batch.cold_burst_wait(), None);
+    s.batch.active[&1].ready = false;
+    s.batch.active[&1].restored = true;
+    assert_eq!(s.batch.cold_burst_wait(), None);
+    s.batch.active[&1].restored = false;
+    s.batch.streams = 8;
+    assert_eq!(s.batch.cold_burst_wait(), None);
+    s.batch.streams = 16;
+    s.batch.prefill_batch_op = false;
+    assert_eq!(s.batch.cold_burst_wait(), None);
+    s.batch.prefill_batch_op = true;
+    s.batch.free_contexts.clear();
+    assert_eq!(s.batch.cold_burst_wait(), None);
+}
+
+#[test]
+fn cold_burst_wait_excludes_native_single_prefill_fallbacks() {
+    // Exact resume can cut a 65-row fallback at 56, before its first token.
+    // The prefill_batch protocol requires a token for every selected slot.
+    for (field, value) in [(crate::looped::ENGINE_FIELD, 2), (crate::ablation::ENGINE_FIELD, 1)] {
+        let mut s = backend_with(&[(1, 65, 100)]);
+        s.batch.prefill_batch_op = true;
+        s.batch.free_contexts = vec![4096; 14];
+        s.batch.streams = 16;
+        s.clock.set(0.0);
+        let mut payload = d(&format!(r#"{{"ids": {}, "max_tokens": 100}}"#, range_ids(65)));
+        payload.insert(field.into(), Value::Int(value));
+        s.batch.active.insert(2, live(job_with(payload, 77)));
+        let pending = s.batch.pending_prefills();
+        for target in [1, 2] {
+            assert!(s.batch.prefill_batch_candidates(target, &pending).unwrap().is_empty(), "{field}");
+        }
+        assert_eq!(s.batch.cold_burst_wait(), None);
+    }
+}
+
+#[test]
+fn cold_burst_wait_needs_room_for_another_short_prompt() {
+    let mut s = backend_with(&[(1, 64, 100)]);
+    s.batch.prefill_batch_op = true;
+    s.batch.free_contexts = vec![4096; 15];
+    s.batch.streams = 16;
+    s.clock.set(0.0);
+    for grid in [None, Some(32), Some(64), Some(72)] {
+        s.batch.prefill_rows = grid;
+        assert_eq!(s.batch.cold_burst_wait(), None);
+    }
+    s.batch.prefill_batch_rows = Some(4096);
+    assert!(s.batch.cold_burst_wait().is_some());
+}
+
+#[test]
 fn test_prefill_batch_packs_short_cold_prompts_up_to_launch_rows() {
     let items: Vec<(u64, i64, i64)> = (1..=12).map(|i| (i, 384, 100)).collect();
     let mut s = backend_with(&items);
@@ -1349,6 +1420,33 @@ fn prefill_burst_limits_the_sum_not_the_first_prompt() {
 
 proptest::proptest! {
     #![proptest_config(proptest::test_runner::Config { failure_persistence: None, ..Default::default() })]
+
+    #[test]
+    fn cold_burst_wait_does_not_restart_on_later_arrivals(
+        intervals in proptest::collection::vec(0u32..1500, 1..15), stop in 0usize..15,
+    ) {
+        let mut s = backend_with(&[(1, 64, 100)]);
+        s.batch.streams = 16;
+        s.batch.free_contexts = vec![4096; 15];
+        s.batch.prefill_batch_op = true;
+        s.clock.set(0.0);
+        for (i, us) in intervals.into_iter().enumerate() {
+            s.clock.advance(f64::from(us) / 1e6);
+            let now = s.clock.monotonic_now();
+            let mut peer = live(job(&format!(r#"{{"ids": {}, "max_tokens": 100}}"#, range_ids(64))));
+            peer.admitted_at = now;
+            s.batch.free_contexts.pop();
+            s.batch.active.insert(i as u64 + 2, peer);
+            if i == stop {
+                s.batch.active[&1].job.cancel_job();
+            }
+            let left = s.batch.cold_burst_wait();
+            proptest::prop_assert_eq!(left.is_some(), i < stop && now < 0.008);
+            if let Some(wait) = left {
+                proptest::prop_assert!((now + wait - 0.008).abs() < 1e-12);
+            }
+        }
+    }
 
     #[test]
     fn prefill_burst_stays_below_the_pass_threshold(

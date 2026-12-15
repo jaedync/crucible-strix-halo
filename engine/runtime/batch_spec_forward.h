@@ -310,7 +310,7 @@
           max_r = std::max(max_r, span.rows);
           max_kr = std::max(max_kr, span.replay + span.rows);
         }
-        if (max_r >= 2 && max_r <= kSpecSpanMax && max_kr <= 31) {
+        if (PreferSplitGdnVerify(grid.y, max_r, max_kr)) {
           GdnSplitScratch sc = gdn_split_;
           sc.xh_base = G.a_out.jobs[0].xh;
           if (pend_rows_ != kMaxRows)
