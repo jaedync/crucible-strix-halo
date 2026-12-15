@@ -72,10 +72,10 @@ class EngramPrefetchPool {
       throw std::invalid_argument("deepseek_v41: invalid Engram hash batch");
     }
     DrainAll();
+    count_ = 0;  // Resize can release the old buffer before it throws. Invalidate all slots first.
     const int count = rows * cols_;
     for (int i = 0; i < layers_; ++i) slots_[i].buf.Resize(static_cast<size_t>(count) * width_ * sizeof(float));
     hashes_ = std::move(hashes);
-    count_ = count;
     for (int i = 0; i < layers_; ++i) {
       Slot& slot = slots_[i];
       slot.error = nullptr;
@@ -83,6 +83,7 @@ class EngramPrefetchPool {
       slot.next.store(0, std::memory_order_relaxed);
       slot.remaining.store(count, std::memory_order_relaxed);
     }
+    count_ = count;
     pending_.store(static_cast<int>(workers_.size()), std::memory_order_relaxed);
     const auto last = generation_.load(std::memory_order_relaxed);
     generation_.store(last == kStop - 1 ? 1 : last + 1, std::memory_order_release);
