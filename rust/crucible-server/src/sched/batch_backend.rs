@@ -576,22 +576,16 @@ impl BatchedEngineBackend {
         }
         line.push_str("]}");
         link.send_owned(line)?;
-        loop {
-            let ev = shared.next_event(link)?;
-            match ev.get("event").and_then(Value::as_str) {
-                Some("batch_end") if ev.get("op").and_then(Value::as_str) == Some("set_engram_token_map") => {
-                    return Ok(());
-                }
-                Some("error") => {
-                    let msg = ev.get("error").and_then(Value::as_str).unwrap_or("set_engram_token_map failed");
-                    return Err(SchedError::protocol(&format!("DeepSeek-V4.1 Engram map rejected: {msg}")));
-                }
-                other => {
-                    return Err(SchedError::protocol(&format!(
-                        "Unexpected event {other:?} while installing DeepSeek-V4.1 Engram token map."
-                    )));
-                }
+        let ev = shared.next_event(link)?;
+        match ev.get("event").and_then(Value::as_str) {
+            Some("batch_end") if ev.get("op").and_then(Value::as_str) == Some("set_engram_token_map") => Ok(()),
+            Some("error") => {
+                let msg = ev.get("error").and_then(Value::as_str).unwrap_or("set_engram_token_map failed");
+                Err(SchedError::protocol(&format!("DeepSeek-V4.1 Engram map rejected: {msg}")))
             }
+            other => Err(SchedError::protocol(&format!(
+                "Unexpected event {other:?} while installing DeepSeek-V4.1 Engram token map."
+            ))),
         }
     }
 
