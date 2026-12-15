@@ -82,13 +82,47 @@ static int Argmax(const float* x, size_t n) {
 // 1. Standalone operator parity: EXL3 K in {15, 2, 25, 3, 35, 4, 5, 6, 7, 8} GEMV + Prefill WMMA + Staggered MoE
 //    + FP8/FP4 activation quantization kernels.
 // Cross the 32-row tile boundary and the 16-bit grid limit with skewed routes.
+static void TestPackedSum(hipStream_t stream) {
+  constexpr int rows = 129, dim = 128, topk = 6;
+  std::mt19937 rng(197);
+  std::uniform_real_distribution<float> random(-0.5f, 0.5f);
+  std::vector<float> gate(rows * dim * topk), shared(rows * dim);
+  std::vector<uint16_t> packed(gate.size());
+  for (auto& x : shared) x = random(rng);
+  for (size_t i = 0; i < packed.size(); ++i) {
+    packed[i] = crucible::exl3_host::F32ToBf16Bits(random(rng));
+    gate[i] = crucible::exl3_host::Bf16BitsToF32(packed[i]);
+  }
+  Dsv41DeviceArena arena(2u << 20);
+  auto* orig = arena.UploadVector(gate);
+  auto* bits = arena.UploadVector(packed);
+  auto* residual = arena.UploadVector(shared);
+  auto* dst = arena.UploadVector(shared);
+  std::vector<float> reference(rows * dim), result(rows * dim);
+  for (bool add : {false, true}) {
+    auto* extra = add ? residual : nullptr;
+    hipLaunchKernelGGL(Dsv41MoeReduceAddKernel, dim3(1, 11), dim3(256), 0, stream,
+                       orig, extra, rows, topk, dim, 1, dst);
+    HIP_OK(hipMemcpyWithStream(reference.data(), dst, result.size() * 4, hipMemcpyDeviceToHost, stream));
+    hipLaunchKernelGGL(Dsv41PackedReduceKernel, dim3(1, 11), dim3(256), 0, stream,
+                       bits, extra, rows, topk, dim, dst);
+    HIP_OK(hipMemcpyWithStream(result.data(), dst, result.size() * 4, hipMemcpyDeviceToHost, stream));
+    CHECK(result == reference);
+  }
+}
+
 static void TestGroupedRoutes(hipStream_t stream) {
   constexpr int experts = 384;
   std::mt19937 rng(419);
-  for (int slots : {9, 31, 32, 33, 1536, 12288, 69632}) {
+  CHECK(Dsv41RouteHeight(2, 12287, experts) == 32);
+  CHECK(Dsv41RouteHeight(2, 12288, experts) == 128);
+  CHECK(Dsv41RouteHeight(15, 12288, experts) == 128);
+  CHECK(Dsv41RouteHeight(2, 24576, experts) == 128);
+  CHECK(Dsv41RouteHeight(5, 24576, experts) == 32);
+  for (int slots : {9, 31, 32, 33, 1536, 12288, 24576, 69632}) {
     std::vector<int> ids(slots);
     for (int i = 0; i < slots; ++i) ids[i] = (i % 3 == 0) ? 17 : static_cast<int>(rng() % experts);
-    const int height = slots >= 12288 ? 64 : 32;
+    const int height = Dsv41RouteHeight(15, slots, experts);
     const int capacity = Dsv41RouteTileCapacity(slots, experts, height);
     Dsv41DeviceArena arena(4u << 20);
     auto* in = arena.UploadVector(ids);
@@ -120,6 +154,50 @@ static void TestGroupedRoutes(hipStream_t stream) {
 }
 
 // Compare to the original 32-row WMMA sequence, not to a looser host tolerance.
+// Quantization belongs before the Hadamard transform, independently per 32 scalars.
+static void TestAttentionPack(hipStream_t stream) {
+  constexpr int rows = 67, groups = 3, width = 512, n = rows * groups * width;
+  std::mt19937 rng(421);
+  std::uniform_real_distribution<float> uniform(-1.0f, 1.0f);
+  std::vector<float> x(n);
+  for (int i = 0; i < n; ++i) x[i] = std::ldexp(uniform(rng), (i / 32) % 18 - 12);
+  for (int i = 0; i < 32; ++i) x[i] = 0.0f;
+  // Pin the scale to one. Cover all finite E4M3 midpoints and both neighbors.
+  for (int code = 0; code < 126; ++code) {
+    const auto value = [](int b) {
+      return std::ldexp(float((b >> 3) ? (8 + (b & 7)) : b), std::max(1, b >> 3) - 10);
+    };
+    const float tie = 0.5f * (value(code) + value(code + 1));
+    float* group = x.data() + (code + 1) * 32;
+    std::fill_n(group, 32, 448.0f);
+    group[0] = tie;
+    group[1] = std::nextafter(tie, 0.0f);
+    group[2] = std::nextafter(tie, 448.0f);
+    for (int i = 0; i < 3; ++i) group[i + 3] = -group[i];
+  }
+  Dsv41DeviceArena arena(4u << 20);
+  auto* data = arena.UploadVector(x);
+  std::vector<Dsv41DeviceLinear> projections(groups);
+  for (auto& lin : projections) {
+    std::vector<__half> scale(width);
+    for (auto& v : scale) v = __float2half(uniform(rng));
+    lin.in_scale = arena.UploadVector(scale);
+    lin.in_dim = width;
+  }
+  auto* device = arena.UploadVector(projections);
+  auto* out = reinterpret_cast<__half*>(arena.AllocBytes(n * 2));
+  std::vector<uint16_t> fused(n), ref(n);
+  const dim3 grid((rows * width / 128 + 7) / 8, groups);
+  hipLaunchKernelGGL((Dsv41PackDenseKernel<true, true>), grid, dim3(256), 0, stream,
+                     projections.front(), device, groups, data, rows, out);
+  HIP_OK(hipMemcpyWithStream(fused.data(), out, n * 2, hipMemcpyDeviceToHost, stream));
+  hipLaunchKernelGGL(Dsv41ActQuantFp8Ue8m0Kernel, dim3(n / 256), dim3(256), 0, stream, data, n / 32);
+  hipLaunchKernelGGL(Dsv41PackDenseKernel<true>, grid, dim3(256), 0, stream,
+                     projections.front(), device, groups, data, rows, out);
+  HIP_OK(hipMemcpyWithStream(ref.data(), out, n * 2, hipMemcpyDeviceToHost, stream));
+  CHECK(fused == ref);
+}
+
 static void TestPackedDense(hipStream_t stream) {
   constexpr int I = 256, O = 1024, R = 131;
   std::mt19937 rng(671);
@@ -340,6 +418,44 @@ static void TestSplitDecode(int k, hipStream_t stream) {
   }
 }
 
+// Keep the routes fixed. Six extra unused experts force the 32-row dispatch
+// on the same data. Include the split at 32 and remainders after 128.
+static void TestHotExpert(const Dsv41DeviceLinear& lin, hipStream_t stream) {
+  const int dim = lin.in_dim;
+  CHECK(dim == lin.out_dim);
+  std::mt19937 rng(418);
+  for (int rows : {65, 98, 129, 130, 161, 162}) {
+    Dsv41DeviceArena arena(4u << 20);
+    const size_t n = static_cast<size_t>(rows) * dim;
+    auto* experts = arena.UploadVector(std::vector<Dsv41DeviceExpert>(8, {lin, lin, lin}));
+    std::vector<int> ids(rows, 1);
+    ids[rows / 2] = -1;
+    std::vector<float> data(n);
+    for (auto& x : data) x = std::uniform_real_distribution<float>(-0.1f, 0.1f)(rng);
+    auto* input = arena.UploadVector(data);
+    Dsv41DeviceWorkspace ws;
+    ws.moe_topk_ids = arena.UploadVector(ids);
+    ws.moe_topk_w = arena.UploadVector(std::vector<float>(rows, 0.5f));
+    ws.moe_wmma_order = arena.UploadVector(std::vector<int>(rows));
+    ws.moe_wmma_buckets = arena.UploadVector(std::vector<Dsv41MoeWmmaBucket>(rows));
+    ws.exl3_xh_a = reinterpret_cast<__half*>(arena.AllocBytes(n * 2));
+    ws.exl3_xh_b = reinterpret_cast<__half*>(arena.AllocBytes(n * 2));
+    ws.moe_gate = reinterpret_cast<float*>(arena.AllocBytes(n * 4));
+    ws.moe_up = reinterpret_cast<float*>(arena.AllocBytes(n * 4));
+    ws.moe_exp_out = reinterpret_cast<float*>(arena.AllocBytes(n * 4));
+    auto run = [&](int count) {
+      HIP_OK(hipMemsetAsync(ws.moe_exp_out, 0xff, n * 4, stream));
+      gpu_detail::RunGroupedMoe(lin.exl3_k, experts, count, rows, 1, dim, dim, 10.0f, input, ws, stream);
+      std::vector<uint16_t> result(n);
+      HIP_OK(hipMemcpyWithStream(result.data(), ws.moe_exp_out, n * 2, hipMemcpyDeviceToHost, stream));
+      return result;
+    };
+    const auto ref = run(8);
+    CHECK(run(2) == ref);
+    for (int i = 0; i < dim; ++i) CHECK(ref[(rows / 2) * dim + i] == 0);
+  }
+}
+
 static void TestVerifyExperts(const Dsv41DeviceLinear& lin, hipStream_t stream) {
   constexpr int rows = 6, ranks = 2, slots = rows * ranks, width = 256;
   constexpr size_t bytes = slots * width * sizeof(float);
@@ -480,7 +596,9 @@ static void TestOperatorKernels(hipStream_t stream) {
   TestHcPrefill(stream);
   TestTiledIndexer(stream);
   TestGroupedRoutes(stream);
+  TestPackedSum(stream);
   TestPackedDense(stream);
+  TestAttentionPack(stream);
   TestEngramVerify(stream);
   TestSharedX(stream);
   std::mt19937 rng(991177u);
@@ -654,13 +772,23 @@ static void TestOperatorKernels(hipStream_t stream) {
                            R, O, 1, 1, d_out);
       };
       reference_wmma(d_x);
+      std::vector<float> gate(R * O);
+      std::vector<uint16_t> packed_gate(R * O);
+      HIP_OK(hipMemcpyWithStream(gate.data(), d_out, gate.size() * 4, hipMemcpyDeviceToHost, stream));
+      HIP_OK(hipMemcpyWithStream(packed_gate.data(), ws.moe_gate, packed_gate.size() * 2, hipMemcpyDeviceToHost, stream));
+      for (size_t i = 0; i < gate.size(); ++i) CHECK(crucible::exl3_host::Bf16BitsToF32(packed_gate[i]) == gate[i]);
       auto* mid = a.UploadVector(std::vector<float>(R * O));
       hipLaunchKernelGGL(Dsv41SwigluClampedKernel, dim3(1, R), dim3(256), 0, stream,
                          d_out, d_out, ws.moe_topk_w, R, O, 10.0f, 1, mid);
       reference_wmma(mid);
+      std::vector<uint16_t> packed(R * O);
       std::vector<float> grouped(R * O), separate(R * O);
+      auto read_result = [&] {
+        HIP_OK(hipMemcpyWithStream(packed.data(), ws.moe_exp_out, packed.size() * 2, hipMemcpyDeviceToHost, stream));
+        for (size_t i = 0; i < packed.size(); ++i) grouped[i] = crucible::exl3_host::Bf16BitsToF32(packed[i]);
+      };
       const size_t bytes = R * O * sizeof(float);
-      HIP_OK(hipMemcpyAsync(grouped.data(), ws.moe_exp_out, bytes, hipMemcpyDeviceToHost, stream));
+      read_result();
       HIP_OK(hipMemcpyAsync(separate.data(), d_out, bytes, hipMemcpyDeviceToHost, stream));
       HIP_OK(hipStreamSynchronize(stream));
       if (std::memcmp(grouped.data(), separate.data(), bytes) != 0) {
@@ -672,14 +800,14 @@ static void TestOperatorKernels(hipStream_t stream) {
       ws.moe_topk_ids = a.UploadVector(std::vector<int>{-1, 0, 2, -1, 0});
       HIP_OK(hipMemsetAsync(ws.moe_exp_out, 0x55, bytes, stream));
       gpu_detail::RunGroupedMoe(k, ex, 3, R, 1, I, O, 10.0f, d_x, ws, stream);
-      HIP_OK(hipMemcpyAsync(grouped.data(), ws.moe_exp_out, bytes, hipMemcpyDeviceToHost, stream));
-      HIP_OK(hipStreamSynchronize(stream));
+      read_result();
       for (int row : {0, 3}) std::fill_n(separate.data() + row * O, O, 0.0f);
       CHECK(std::memcmp(grouped.data(), separate.data(), bytes) == 0);
     }
 
     // Channel-staggered K=15 and K=2 fused MoE decode GEMV vs Exact MoE GEMV!
     if (k == 15 || k == 2) {
+      TestHotExpert(lin, stream);
       TestVerifyExperts(lin, stream);
       TestSplitDecode(k, stream);
       std::vector<Dsv41DeviceExpert> h_exp(2);
@@ -918,6 +1046,10 @@ static void TestOperatorKernels(hipStream_t stream) {
           HIP_OK(hipStreamSynchronize(stream));
           CHECK(std::memcmp(o_ref.data(), prefix.data(), n) == 0);
         }
+        CHECK(std::memcmp(o_ref.data(), o_wmma.data(), bytes) == 0);
+        hipLaunchKernelGGL((Dsv41SparseAttnSplitWmmaKernel<32, true>), dim3(Wh / 32, Wr), dim3(512), 0, stream,
+                           d_wq, d_wwin, Wwin, d_wcomp, d_wsink, start, Wr, Wh, Wd, count, sc, 1, d_wo_wmma);
+        HIP_OK(hipMemcpyWithStream(o_wmma.data(), d_wo_wmma, bytes, hipMemcpyDeviceToHost, stream));
         CHECK(std::memcmp(o_ref.data(), o_wmma.data(), bytes) == 0);
       }
       HIP_OK(hipGraphExecDestroy(exec));
@@ -1400,6 +1532,79 @@ static void TestGraphReplay(const Dsv41DeviceWeights& w, bool exact, hipStream_t
   }
   CHECK(graph.GraphHits(1) - hits == 12);
   CHECK(graph.DraftGraphHits() - drafts == 14);
+}
+
+// Reuse the small weight matrices but keep the real source layers, ring length
+// and DSpark taps. A completed prefix has a different tail from its extension.
+static void TestDecoderReplay(const fs::path& dir, hipStream_t stream) {
+  auto weights = LoadDeepseekV41GpuWeights(dir.string(), true);
+  auto& cfg = weights.cfg;
+  cfg.geom.num_hidden_layers = 40;
+  cfg.geom.sliding_window = 128;
+  cfg.geom.max_position_embeddings = 1024;
+  cfg.geom.candidate_source_layer_id = 20;
+  cfg.compress_ratios.assign(kDeepseekV41FlashCompressRatios.begin(), kDeepseekV41FlashCompressRatios.end());
+  cfg.kv_source_layer_ids = {2, 8, 14, 20};
+  cfg.index_source_layer_ids = {2, 8, 14, 20, 24, 28, 32, 36};
+  cfg.dspark_target_layer_ids = {37, 38, 39};
+  const auto tiny = weights.layers;
+  weights.layers.resize(40);
+  for (int i = 2; i < 40; ++i) {
+    auto& dl = weights.layers[i];
+    dl = tiny[i < 20 ? (cfg.IsKvSource(i) ? 2 : 3) : (i == 20 ? 4 : 5)];
+    dl.layer_id = i;
+    dl.is_index_source = cfg.IsIndexSource(i);
+  }
+  DeepseekV41GpuModel model(&weights, 256, 1024);
+  auto state = model.CreateState(1024, true);
+  std::vector<int> ids(513);
+  for (int i = 0; i < 513; ++i) ids[i] = (i * 19 + 8) % 251;
+  auto prefill = [&](int total, int stop) {
+    std::vector<float> result;
+    const auto plan = PlanDsv41Prefill(cfg, total, false, false);
+    while (state.pos < stop) {
+      const int end = std::min(stop, state.pos + 256);
+      const int rows = end - state.pos, skip = plan.Skip(state.pos, rows);
+      const std::vector<int> chunk(ids.begin() + state.pos, ids.begin() + end);
+      result = model.Forward(chunk, state, false, false, stream, nullptr, end + 128 > total,
+                             nullptr, end == total, crucible::HeadScreenHint::kExact, total);
+      if (end + 128 > total) {
+        state.mtp_pos += skip;
+        model.UpdateDsparkKvFromTaps(state, rows - skip, false, stream);
+      } else state.mtp_pos += rows;
+      CHECK(state.mtp_pos == end);
+      CHECK(state.pending_decoder_begin == (end == total ? 0 : total - 140));
+    }
+    return result;
+  };
+  auto snapshot = [&] {
+    std::vector<uint8_t> bytes(state.arena.capacity);
+    HIP_OK(hipMemcpyWithStream(bytes.data(), state.arena.base, bytes.size(), hipMemcpyDeviceToHost, stream));
+    return bytes;
+  };
+  CHECK(prefill(513, 256).empty());
+  bool rejected = false;
+  try {
+    model.Forward({1}, state, true, true, stream);
+  } catch (const std::invalid_argument&) {
+    rejected = true;
+  }
+  CHECK(rejected && state.pos == 256);
+  state.Reset(stream);
+  const auto cold = prefill(513, 513);
+  const auto complete = snapshot();
+  const auto next = model.Forward({11, 7}, state, true, false, stream);
+  state.Reset(stream);
+  prefill(256, 256);
+  auto saved = snapshot();
+  const auto hashes = state.engram_hash.Cache();
+  state.Reset(stream);
+  HIP_OK(hipMemcpyWithStream(state.arena.base, saved.data(), saved.size(), hipMemcpyHostToDevice, stream));
+  state.engram_hash.RestoreCache(hashes);
+  state.pos = state.mtp_pos = 256;
+  CHECK(prefill(513, 513) == cold);
+  CHECK(snapshot() == complete);
+  CHECK(model.Forward({11, 7}, state, true, false, stream) == next);
 }
 
 static void TestFullModelParity(const fs::path& ckpt_dir, const char* label, bool exact_mode, hipStream_t stream) {
@@ -1895,6 +2100,7 @@ int main() {
     opt.include_dspark = true;
     opt.include_engram = false;
     test_util::BuildSyntheticCheckpoint(base / "dense_no_engram", opt);
+    if (!exact_mode) TestDecoderReplay(base / "dense_no_engram", stream);
     TestFullModelParity(base / "dense_no_engram", "dense-6L-no-engram-dspark", exact_mode, stream);
   }
 

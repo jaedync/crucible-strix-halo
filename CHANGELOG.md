@@ -3,12 +3,50 @@
 Releases are numbered `v0.<train>.<fix>`. This file lists the newest release first.
 The same text is in the notes of each release on GitHub.
 
+## v0.44.30 (2026-12-15)
+
+### DeepSeek-V4.1-Flash prefill
+
+The 1017 EXL3 checkpoint (1.68 bpw) processed prompts more than 2.2 times as fast at 8K, 16K and 64K.
+With `CRUCIBLE_EXACT=0` (default), layers 0 through 19 process every row. Layer 20 writes global KV and index keys for every row.
+Layers 20 through 39 compute decoder outputs for the last 140 rows of long prompts. **This approximation can change generated tokens.**
+Set `CRUCIBLE_EXACT=1` to run all 40 layers on every row.
+
+The Flash32 kernel processes 64 attention heads in tiles of 32. Prefill packs intermediate values and splits large expert groups.
+All 171 DeepSeek kernels compiled with ROCm 10.2 had zero spills.
+
+[Six paired trials](docs/BENCHMARKS.md#deepseek-v41-flash-v04430) compared the v0.44.29 and v0.44.30 code in ABBA order on a Radeon 8060S.
+The table gives median prefill rates in tok/s. We disabled profiling for the 2K row. Five of six requests exceeded 1,000 tok/s there.
+
+| Prompt | v0.44.29 | v0.44.30 |
+|---|---:|---:|
+| 2K | 506.2 | 1,003.0 |
+| 8K | 490.3 | 1,097.5 |
+| 16K | 481.4 | 1,108.2 |
+| 64K | 452.6 | 1,057.8 |
+
+The faster path had zero stalls, a maximum progress gap of 2.49 s and peak prefill GTT use of 113.38 GiB.
+One-stream decode changed by less than 0.6% in each paired median. All 5,760 token IDs matched at the same draft width.
+Median greedy / sampled rates were 21.91 / 20.85 tok/s for AR.
+DSpark 3 reached 27.6 / 27.5 tok/s and DSpark 5 reached 28.5 / 26.3 tok/s.
+
+On real text, the 8K and 24K prompts each had a 256-token continuation. Mean KL divergence from full prefill was 0.001878 and 0.000966, respectively.
+The top prediction matched at 255/256 and 249/256 positions. Restored prefixes reproduced all 66,191,360 cold continuation logits.
+In a separate exact-mode comparison, all 8,273,920 logits matched the control at 0 ULP.
+
+### Serving
+
+- The scheduler excludes routed prompts and non-stock addons from cold prefill batches. This avoids a wait of up to 8 ms and preserves decode interleaving.
+- The server skips background tool-tail extensions for requests with `think_moe_top_k`. The engine cannot save those tails.
+- When a phase boundary cuts a draft chain, the decoder also removes the unused margin buckets.
+- The [server guide](docs/SERVER.md) explains which expert count applies to prompts with reasoning on or off.
+
 ## v0.44.29 (2026-12-15)
 
 ### Sampling and expert routing
 
 - All five plugins support three phases: Thinking, Output and ToolCall. Use `output_sampling` after thinking ends and `tool_sampling` inside a tool call. Only committed tokens change the phase.
-- On Qwen4, Flash-Next, GLM-5.3 and Inkling-2, set `think_moe_top_k` from 1 to 32 to change the expert count during thinking. Set `think_moe_alpha_norm=true` to keep the native denominator in Eq. 4. Output and tool calls use the native expert count.
+- On Qwen4, Flash-Next, GLM-5.3 and Inkling-2, set `think_moe_top_k` from 1 to 32 to change the expert count during thinking. Set `think_moe_alpha_norm=true` to keep the native denominator in Eq. 4 of arXiv:2612.13386. Output and tool calls use the native expert count.
 - DeepSeek-V4.1 uses six experts. The server returns HTTP 400 for a routing override or for tool sampling with multi-token DSML delimiters.
 
 ### Qwen4 MTP-7 throughput

@@ -6,9 +6,40 @@ These results come from one test machine, a Framework Desktop with a Ryzen AI Ma
 The GPU is a Radeon 8060S, gfx1151, with 40 compute units.
 [Calibration](CALIBRATION.md) records the measured limits and host setup.
 
-As of v0.44.28, the [README](../README.md) gives rates for five model families.
+The [README](../README.md) shows the v0.44.28 four-family sweep and the v0.44.30 DeepSeek measurements.
 The [four-family sweep](#unified-v04428-sweep) includes concurrent requests. DeepSeek uses one stream and longer inputs.
 Compare rates only for the same prompts, pack, settings and stream count. Some earlier tables cite commits from private development branches.
+
+## DeepSeek-V4.1-Flash v0.44.30
+
+We compared the v0.44.29 control with the v0.44.30 prefill changes on the 1017 EXL3 1.68 bpw checkpoint.
+Both production plugins used the same CLI, ROCm 10.2 and one stream. The performance profile permits 120 W sustained and 140 W boost.
+Power samples include boost. We sampled power, clock and GTT every 100 ms.
+
+Each row shows medians for six pairs in ABBA order. We divided the prompt length by server time to first token.
+We used 66,048 context tokens, `--prefill 2048`, a 4 GiB host reserve and a 1 MiB cache.
+Each request bypassed prompt reuse and generated four greedy tokens with MTP off. We excluded one warm-up per load.
+
+| Input | Profiling | Prefill (tok/s), before / after | First token (s), after | Power (W), before / after | Clock (MHz), before / after |
+|---|---|---:|---:|---:|---:|
+| 2K | Off | 506.21 / 1,003.04 | 2.04 | 135.9 / 140.2 | 2,812 / 2,815 |
+| 2K | On | 505.36 / 999.46 | 2.05 | 134.6 / 136.3 | 2,807 / 2,788 |
+| 8K | On | 490.26 / 1,097.47 | 7.46 | 131.2 / 140.2 | 2,736 / 2,812 |
+| 16K | On | 481.41 / 1,108.19 | 14.78 | 135.6 / 140.4 | 2,762 / 2,815 |
+| 64K | On | 452.57 / 1,057.82 | 61.95 | 132.1 / 139.9 | 2,783 / 2,821 |
+
+The default path limits decoder work to 140 rows. It can change the output. For full prefill, set `CRUCIBLE_EXACT=1`.
+See the [release notes](../CHANGELOG.md#v04430-2026-12-15) for continuation quality and exact-mode checks.
+
+| Decode | Greedy (tok/s), before / after | Sampled (tok/s), before / after | Power (W), greedy / sampled after |
+|---|---:|---:|---:|
+| AR | 21.90 / 21.91 | 20.88 / 20.85 | 107.8 / 106.0 |
+| DSpark 3 | 27.53 / 27.60 | 27.42 / 27.46 | 118.9 / 120.5 |
+| DSpark 5 | 28.54 / 28.54 | 26.15 / 26.32 | 132.1 / 129.9 |
+
+Each trial combined 158 decode tokens from two 80-token replies. The first token of each reply counts toward prefill.
+We used the Merkle tree and HIP prompts with thinking off. Sampling used temperature 1, top-p 0.95, top-k 0 and fixed seeds.
+The median paired changes ranged from −0.17% to +0.52%. All 5,760 IDs matched across builds at the same width.
 
 ## DeepSeek-V4.1-Flash v0.44.28
 
@@ -26,7 +57,7 @@ The performance profile used 120 W sustained and 140 W boost. Power samples incl
 
 Each rate is the median of three trials. Each trial combined the Merkle tree and HIP prompts, with 80 output tokens per prompt.
 The first token counts toward prefill. Thinking was off. Greedy used temperature 0. Sampling used temperature 1, top-p 0.95 and top-k 0.
-The sampled DSpark 5 median was 26.34897 tok/s. It rounds directly to 26.35 here and 26.3 in the README and changelog.
+The sampled DSpark 5 median was 26.34897 tok/s. It rounds directly to 26.35 here and 26.3 in the v0.44.28 changelog.
 
 | Cold input | Prefill (tok/s) | First token (s) | Attention core (ms/step) | Power (W) | Clock (MHz) |
 |---|---:|---:|---:|---:|---:|

@@ -202,6 +202,8 @@ fn extension(
         || !calls
         || !request.images.is_empty()
         || request.constraint.is_some()
+        // BatchSession cannot save a tail with per-request expert routing.
+        || request.think_moe_top_k.is_some()
         || request.cache_control != "auto"
         || !service.tokenizer.has("render_prompt")
     {

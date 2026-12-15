@@ -18,6 +18,26 @@ Geometry, configuration parser, 128 GiB UMA memory planner, NVMe Engram n-gram r
 - `gpu_model.h`: full 40-layer GPU forward, chunked prefill, overlapped NVMe Engram prefetch, DSpark proposal, and zero-replay rollback orchestrator.
 - `deepseekv41_kernels_tu.hip`: standalone `gfx1151` translation unit compiling all `deepseek_v41` kernels and GPU model entry points for `libcrucible_deepseekv41.so`.
 
+## Prefill for Flash
+
+For a prompt longer than 140 tokens, the default GPU session runs layers 0 through 19 on every row.
+Layer 20 also writes compressed KV and index keys for every row.
+The decoder computes attention and expert outputs only for the final 140 rows.
+Those rows still use the full compressed history.
+The local decoder window starts empty and has 128 entries after the first 128 rows.
+DSpark uses the same absolute positions for its last 128 entries.
+
+This approximation can change logits and generated tokens.
+Use exact mode to run all 40 layers on every token.
+Full-sequence scoring, verification and short prompts also use all layers.
+The chunk size controls progress updates, not the start of the decoder window.
+
+Keep an unfinished prefill with its request.
+A saved prefix for an extended prompt must end before or at the start of the new decoder tail.
+Restore the encoder state and replay the entire new tail, including its first 12 rows.
+If the prefix overlaps the new tail, start from an earlier checkpoint or run a cold prefill.
+The GPU session resets each slot when a request opens.
+
 ## Invariants
 
 - Pure-host headers (`geometry.h`, `config.h`, `arena_plan.h`, `engram_reader.h`, `pack_reader.h`, `cpu_ref.h`, `dspark.h`, `stream_loader.h`) carry zero HIP dependency and compile on CPU-only hosts under ASan and UBSan.

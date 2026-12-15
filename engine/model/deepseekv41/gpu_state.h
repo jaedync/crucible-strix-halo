@@ -118,6 +118,7 @@ inline uint64_t Dsv41NextAllocationId() noexcept {
 struct Dsv41DeviceState {
   uint64_t allocation_id = 0;
   int pos = 0;
+  int pending_decoder_begin = 0;
   int mtp_pos = 0;
   int max_seq_len = 0;
   int n_layers = 0;
@@ -251,6 +252,7 @@ struct Dsv41DeviceState {
 
   void Reset(hipStream_t stream) {
     pos = 0;
+    pending_decoder_begin = 0;
     mtp_pos = 0;
     if (arena.base && arena.capacity > 0) {
       HIP_OK(hipMemsetAsync(arena.base, 0, arena.capacity, stream));

@@ -117,6 +117,19 @@ fn tool_replay_the_extension_skips_requests_that_it_cannot_help() {
     assert!(!tool_tail::running(s.tail_extensions.as_ref(), &[1, 2, 3, 4, 9, 10]).unwrap());
 }
 
+#[test]
+fn routed_tool_tail_skips_background_extension() {
+    let (s, lines) = service(
+        FakeBackend::new(Value::Null).with_submit(Submit::Job(QueueJob::new(vec![]))),
+        tokenizer(Ok(vec![1, 2, 3, 4, 9, 10])),
+        ServiceOptions::default(),
+    );
+    let mut routed = request();
+    routed.think_moe_top_k = Some(6);
+    assert!(extend(&s, &routed, &PROMPT, &OUTPUT, &j(MESSAGE)).is_none());
+    assert!(lines.emitted().is_empty());
+}
+
 /// The next request's render (tool_tail.next_prompt_ids): the request's messages, then the reply as normalize_message
 /// gives it. The Python test reaches it through the real tokenizer; here the fake tokenizer records it.
 #[test]

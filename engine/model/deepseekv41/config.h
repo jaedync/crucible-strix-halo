@@ -101,6 +101,43 @@ struct DeepseekV41Config {
   }
 };
 
+// A prompt boundary, not a chunk boundary, determines which local KV rows exist.
+// Absolute positions still address the encoder, compressed keys and ring writes.
+struct Dsv41PrefillPlan {
+  static constexpr int kDecoder = 20;
+  static constexpr int kWindow = kDeepseekV41Flash.sliding_window;
+  static constexpr int kTail = kWindow + 12;
+  int begin = 0;
+
+  int Skip(int pos, int rows) const noexcept { return std::clamp(begin - pos, 0, rows); }
+  int History(int pos) const noexcept { return std::max(0, pos - begin); }
+  bool HasWindow(int pos) const noexcept { return History(pos) >= std::min(pos, kWindow); }
+
+  // A single-row gather addresses the ring directly, not a chronological copy.
+  int WindowPosition(int pos, int rows) const noexcept {
+    return rows == 1 && History(pos) >= kWindow ? pos : History(pos);
+  }
+
+  // A completed prefix can seed a different prompt only before the new tail.
+  // A partial tail is private to the current prompt, even at a chunk boundary.
+  bool CanAppend(int pos, int pending_begin) const noexcept {
+    if (pending_begin) return begin == pending_begin;
+    return !begin || pos <= begin;
+  }
+};
+
+inline Dsv41PrefillPlan PlanDsv41Prefill(const DeepseekV41Config& cfg, int total, bool exact, bool full_logits) {
+  using Plan = Dsv41PrefillPlan;
+  if (exact || full_logits || total <= Plan::kTail || cfg.geom.num_hidden_layers != 40 ||
+      cfg.geom.sliding_window != Plan::kWindow || cfg.geom.candidate_source_layer_id != Plan::kDecoder ||
+      cfg.kv_source_layer_ids.empty() || cfg.kv_source_layer_ids.back() != Plan::kDecoder ||
+      !cfg.IsIndexSource(Plan::kDecoder) || cfg.CompressRatio(Plan::kDecoder) != 1) return {};
+  // An injection or a tap outside the supported split needs the full stack.
+  for (int layer : cfg.engram_layer_ids) if (layer >= Plan::kDecoder) return {};
+  for (int layer : cfg.dspark_target_layer_ids) if (layer <= Plan::kDecoder) return {};
+  return {total - Plan::kTail};
+}
+
 namespace detail {
 
 inline int ReadInt32(st::Scanner& s, const char* field) {

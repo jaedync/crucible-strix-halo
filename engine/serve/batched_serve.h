@@ -1771,7 +1771,7 @@ class BatchSpecDecoder : public BatchMtpSlots {
       drafts.assign(block.tokens.begin(), block.tokens.begin() + std::min({n, s.spec, room}));
     }
     crucible::TrimDrafts(drafts, s.stops, room);
-    s.phases.LimitDrafts(drafts, s.phase, kTopK);
+    s.phases.LimitDrafts(drafts, s.phase, kTopK, s.buckets);
     if (s.grammar) CutConstrained(s, drafts);
     p.input.insert(p.input.end(), drafts.begin(), drafts.end());
   }
@@ -1820,7 +1820,7 @@ class BatchSpecDecoder : public BatchMtpSlots {
           drafts = sampled ? SampledDrafts(s, depth, copy_depth, next, p.lookup)
                            : GreedyDrafts(s, depth, copy_depth, p.lookup);
         }
-        s.phases.LimitDrafts(drafts, s.phase, kTopK);
+        s.phases.LimitDrafts(drafts, s.phase, kTopK, s.buckets);
         if (s.grammar) CutConstrained(s, drafts);
         p.input.insert(p.input.end(), drafts.begin(), drafts.end());
         p.consumed = true;
@@ -2073,7 +2073,7 @@ class BatchSpecDecoder : public BatchMtpSlots {
     for (Chain& c : chains) {
       State& s = *c.s;
       Proposal& p = s.proposal;
-      s.phases.LimitDrafts(c.drafts, s.phase, kTopK);
+      s.phases.LimitDrafts(c.drafts, s.phase, kTopK, s.buckets);
       if (s.grammar) CutConstrained(s, c.drafts);
       p.input.insert(p.input.end(), c.drafts.begin(), c.drafts.end());
       p.consumed = true;

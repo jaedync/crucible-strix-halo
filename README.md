@@ -9,7 +9,7 @@ It serves OpenAI and Anthropic APIs with exact speculative decoding and a tiered
 | **[Qwen3.8-Flash-Next](docs/QUICKSTART.md)**<br>MTP-7 | EXL3 `3.05`, **`4.05`**, `4.18 bpw`<br>96 to 128 GB · 524K ctx | `v0.44.28`<br>16K prefill: **2,394**<br>1 stream: **76.6 / 74.4**<br>8 streams: **169.9 / 169.9** |
 | **[Inkling-2-Mini](docs/BENCHMARKS.md)**<br>DFlash2 | EXL3 **`4.09`**, `5.10 bpw`<br>96 GB · 128K ctx | `v0.44.28`<br>16K prefill: **1,025**<br>1 stream: **92.1 / 87.6**<br>8 streams: **190.7 / 156.4** |
 | **[GLM-5.3-Flash](docs/GLM5.md)**<br>MTP-3 | EXL3 **`2.60 bpw`** (vision)<br>128 GB · 1M ctx | `v0.44.28`<br>16K prefill: **686**<br>1 stream: **27.1 / 24.5**<br>4 streams: **43.0 / 41.6** |
-| **[DeepSeek-V4.1-Flash](docs/DEEPSEEK_V41_DESIGN.md)**<br>1017 | EXL3 **`1.68 bpw`**<br>128 GB UMA + 189 GiB NVMe Engram<br>262K / 1M ctx (design) | `v0.44.28`<br>16K prefill: **475** (64K: **451**)<br>1 stream AR: **21.9 / 20.8**<br>1 stream DSpark 5: **28.5 / 26.3** |
+| **[DeepSeek-V4.1-Flash](docs/DEEPSEEK_V41_DESIGN.md)**<br>1017 | EXL3 **`1.68 bpw`**<br>128 GB UMA + 189 GiB NVMe Engram<br>262K / 1M ctx (design) | `v0.44.30`<br>16K prefill: **1,108** (64K: **1,058**)<br>[Approximate above 140 tokens](docs/BENCHMARKS.md#deepseek-v41-flash-v04430)<br>1 stream AR: **21.9 / 20.8**<br>1 stream DSpark 5: **28.5 / 26.3** |
 
 ## Install and serve
 
@@ -29,7 +29,7 @@ build/crucible serve <checkpoint-or-hf-repo> --port 8790
 
 <!-- results:start clone -->
 ```sh
-git clone --branch v0.44.29 https://github.com/jaedync/crucible-strix-halo.git
+git clone --branch v0.44.30 https://github.com/jaedync/crucible-strix-halo.git
 cd crucible-strix-halo
 ./crucible setup
 ```

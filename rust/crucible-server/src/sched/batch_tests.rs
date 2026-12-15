@@ -1271,21 +1271,40 @@ fn cold_burst_wait_uses_one_deadline_and_never_delays_decode() {
 fn cold_burst_wait_excludes_native_single_prefill_fallbacks() {
     // Exact resume can cut a 65-row fallback at 56, before its first token.
     // The prefill_batch protocol requires a token for every selected slot.
-    for (field, value) in [(crate::looped::ENGINE_FIELD, 2), (crate::ablation::ENGINE_FIELD, 1)] {
+    for (field, value) in [
+        (crate::looped::ENGINE_FIELD, Value::Int(2)),
+        (crate::ablation::ENGINE_FIELD, Value::Int(1)),
+        ("think_moe_top_k", Value::Int(6)),
+        ("lora_ids", Value::List(vec![Value::str("math")])),
+        ("steer_ids", Value::List(vec![Value::str("concise")])),
+    ] {
         let mut s = backend_with(&[(1, 65, 100)]);
         s.batch.prefill_batch_op = true;
         s.batch.free_contexts = vec![4096; 14];
         s.batch.streams = 16;
         s.clock.set(0.0);
         let mut payload = d(&format!(r#"{{"ids": {}, "max_tokens": 100}}"#, range_ids(65)));
-        payload.insert(field.into(), Value::Int(value));
+        payload.insert(field.into(), value);
         s.batch.active.insert(2, live(job_with(payload, 77)));
+        assert_eq!(s.batch.cold_burst_wait(), None, "{field}");
         let pending = s.batch.pending_prefills();
         for target in [1, 2] {
             assert!(s.batch.prefill_batch_candidates(target, &pending).unwrap().is_empty(), "{field}");
         }
-        assert_eq!(s.batch.cold_burst_wait(), None);
     }
+}
+
+#[test]
+fn stock_addons_and_sampling_only_keep_cold_prefill_batching() {
+    let mut s = backend_with(&[(1, 65, 100)]);
+    s.batch.prefill_batch_op = true;
+    let payload = d(&format!(
+        r#"{{"ids": {}, "max_tokens": 100, "lora_ids": [], "steer_ids": [], "output_sampling": {{"top_k": 4}}}}"#,
+        range_ids(65)
+    ));
+    s.batch.active.insert(2, live(job_with(payload, 77)));
+    let pending = s.batch.pending_prefills();
+    assert_eq!(s.batch.prefill_batch_candidates(1, &pending).unwrap(), vec![1, 2]);
 }
 
 #[test]

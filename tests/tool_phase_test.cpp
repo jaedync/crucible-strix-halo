@@ -244,10 +244,22 @@ void TestDraftBoundary() {
   native.output_sampling = Options{.temperature = 0.5};
   assert(!PhaseAllowsDraftLead(greedy, native, Phase::Thinking, close));
   std::vector<int> draft{7,8,9,10};
-  p.LimitDrafts(draft, Phase::Output, kTopK);
-  assert(draft.size() == 4);
-  p.LimitDrafts(draft, Phase::Thinking, kTopK);
+  std::vector<int> buckets{1,2,3,4};
+  p.LimitDrafts(draft, Phase::Output, kTopK, buckets);
+  assert(draft.size() == 4 && buckets.size() == draft.size());
+  p.LimitDrafts(draft, Phase::Thinking, kTopK, buckets);
   assert((draft == std::vector<int>{7,8}));
+  assert((buckets == std::vector<int>{1,2}));
+  for (int close_at = 0; close_at <= 8; ++close_at) {
+    for (bool value_chain : {false, true}) {
+      draft.assign(8, 7);
+      if (close_at < 8) draft[close_at] = p.think_end_id;
+      buckets.assign(value_chain ? 8 : 0, 1);
+      p.LimitDrafts(draft, Phase::Thinking, kTopK, buckets);
+      assert(draft.size() == size_t(close_at));
+      assert(buckets.size() == (value_chain ? draft.size() : 0));
+    }
+  }
   p.tool_sampling = Options{.temperature = 1, .top_k = 20};
   ShortlistRowSpecs specs{};
   FillPhaseShortlist(specs, 0, {}, p, Phase::Thinking);
