@@ -863,7 +863,7 @@ class BatchSession {
           SaveCheckpoint(owned, CheckpointKind::Start, hit.replay, owned.tail_guarded);
       }
       // On the selected slot, before any hook can select another stream.
-      if (cache_.tail && cache_.expect && owned.options.cache_control != "bypass")
+      if (cache_.expect && CanSaveTail(owned.options))
         cache_.expect(owned.options, slot, owned.options.ids.size() +
                                            std::min(size_t(std::max(owned.options.max_tokens, 0)), kTailExpectRows));
       // Every open rebinds, so a text request never sees a previous request's images. The encoder work waits
@@ -2193,6 +2193,11 @@ class BatchSession {
     }
     return count;
   }
+  // A generated tail can cross the route boundary at a different position from a later prompt.
+  // Use the same condition for the pinned reserve, token history and final save.
+  bool CanSaveTail(const ServeRequest& request) const {
+    return cache_.tail && !request.think_moe_top_k && request.cache_control != "bypass";
+  }
   // Runs after the command's last publication and draft settle, so every stream holds its final state.
   // The command's done events then report the tail saves and the cache they leave.
   void SaveTails(std::vector<BatchEvent>* events) {
@@ -2813,7 +2818,7 @@ class BatchSession {
     events.back().checkpoint_resume = state.from_checkpoint;
     events.back().frontier_copy = state.frontier_copy;
     events.back().end_resume = state.end_resumed;
-    if (cache_.tail) state.generated.push_back(token);
+    if (CanSaveTail(state.options)) state.generated.push_back(token);
     if (stopped || state.count >= size_t(state.options.max_tokens)) {
       BatchEvent done = events.front();
       done.token.reset();
@@ -2837,8 +2842,7 @@ class BatchSession {
       if (spec && spec_.stats) done.draft = spec_.stats(id);
       if (state.options.grammar) done.constraint = state.options.grammar->counts;
       events.push_back(done);
-      // A generated tail can cross the route boundary at a different position from a later prompt.
-      if (cache_.tail && !state.options.think_moe_top_k && state.options.cache_control != "bypass")
+      if (CanSaveTail(state.options))
         tails_.push_back({id, state.slot, state.options, std::move(state.generated),
                           spec && spec_.replay ? spec_.replay(id) : 0,
                           {state.from_tail && !state.from_checkpoint, state.tail_guarded, state.slot}});

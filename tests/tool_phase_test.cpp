@@ -207,6 +207,28 @@ void TestRoutedPrefillBatch() {
   assert(session.Step({1, 2, 3, 4}).size() == 4);
 }
 
+void TestRoutedTailReserve() {
+  RoutedEngine engine;
+  BatchSession<RoutedEngine> session(engine, 1);
+  BatchCacheHooks cache;
+  std::vector<size_t> expected;
+  int saved = 0;
+  cache.expect = [&](const ServeRequest&, int, size_t rows) { expected.push_back(rows); };
+  cache.tail = [&](const ServeRequest&, std::span<const int>, int, BatchTailSource) -> std::optional<BatchResident> {
+    ++saved;
+    return std::nullopt;
+  };
+  session.SetCacheHooks(cache);
+  auto routed = Request(1, 3);
+  routed.in_thinking = true;
+  routed.think_end_id = 2;
+  routed.think_moe_top_k = 4;
+  Complete(session, 1, routed);
+  assert(expected.empty() && saved == 0);
+  Complete(session, 2, Request(1, 3));
+  assert((expected == std::vector<size_t>{4, 0}) && saved == 1);
+}
+
 void TestDraftBoundary() {
   Phases p;
   p.think_moe_top_k = 3;
@@ -233,4 +255,5 @@ int main() {
   TestDraftBoundary();
   TestBoundedPrefill();
   TestRoutedPrefillBatch();
+  TestRoutedTailReserve();
 }
