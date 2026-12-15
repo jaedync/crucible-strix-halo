@@ -30,8 +30,7 @@ impl OutputSampling {
         self.presence_penalty != 0.0 || self.frequency_penalty != 0.0 || self.repetition_penalty != 1.0
     }
 
-    /// Always include all three penalty keys so explicit neutral output penalties override non-neutral
-    /// thinking-phase penalties in OutputSamplingPatch::Apply. Single-phase requests never emit output_sampling.
+    /// Keep neutral overrides explicit. Otherwise the engine inherits penalties from the preceding phase.
     pub fn engine_dict(&self) -> Dict {
         dict! {
             "temperature" => self.temperature,
