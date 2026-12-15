@@ -28,13 +28,14 @@ struct SamplingPatch {
     return out;
   }
 };
-inline SamplingPatch ParseSamplingPatch(st::Scanner& scanner, const std::string& field) {
+inline SamplingPatch ParseSamplingPatch(st::Scanner& scanner, bool tool) {
   SamplingPatch patch;
   std::set<std::string> fields;
   scanner.Expect('{');
   while (!scanner.Peek('}')) {
     const std::string key = scanner.Str();
-    if (!fields.insert(key).second) throw std::runtime_error("duplicate " + field + " field");
+    if (!fields.insert(key).second)
+      throw std::runtime_error(tool ? "duplicate tool_sampling field" : "duplicate output_sampling field");
     scanner.Expect(':');
     if (key == "temperature") patch.temperature = scanner.Real();
     else if (key == "top_k") patch.top_k = RequestInt(scanner);
@@ -43,7 +44,9 @@ inline SamplingPatch ParseSamplingPatch(st::Scanner& scanner, const std::string&
     else if (key == "presence_penalty") patch.presence_penalty = scanner.Real();
     else if (key == "frequency_penalty") patch.frequency_penalty = scanner.Real();
     else if (key == "repetition_penalty") patch.repetition_penalty = scanner.Real();
-    else throw std::runtime_error("unknown " + field + " field; check the serve protocol documentation");
+    else throw std::runtime_error(tool
+        ? "unknown tool_sampling field; check the serve protocol documentation"
+        : "unknown output_sampling field; check the serve protocol documentation");
     scanner.Separator('}');
   }
   scanner.Expect('}');
@@ -53,8 +56,8 @@ inline SamplingPatch ParseSamplingPatch(st::Scanner& scanner, const std::string&
 class PhaseParser {
  public:
   bool Read(const std::string& key, st::Scanner& s) {
-    if (key == "output_sampling") output_ = ParseSamplingPatch(s, key);
-    else if (key == "tool_sampling") tool_ = ParseSamplingPatch(s, key);
+    if (key == "output_sampling") output_ = ParseSamplingPatch(s, false);
+    else if (key == "tool_sampling") tool_ = ParseSamplingPatch(s, true);
     else if (key == "think_end_id") options_.think_end_id = Nonnegative(key, s);
     else if (key == "tool_start_id") options_.tool_start_id = Nonnegative(key, s);
     else if (key == "tool_end_id") options_.tool_end_id = Nonnegative(key, s);
@@ -83,12 +86,20 @@ class PhaseParser {
  private:
   static int Nonnegative(const std::string& key, st::Scanner& s) {
     int value = RequestInt(s);
-    if (value < 0) throw std::runtime_error(key + " must be nonnegative");
+    if (value < 0) {
+      if (key == "think_moe_end") throw std::runtime_error("think_moe_end must be nonnegative");
+      if (key == "think_end_id") throw std::runtime_error("think_end_id must be in [0, vocabulary)");
+      throw std::runtime_error("tool token IDs must be in [0, vocabulary)");
+    }
     return value;
   }
   static bool Flag(const std::string& key, st::Scanner& s) {
     int value = RequestInt(s);
-    if (value != 0 && value != 1) throw std::runtime_error(key + " must be 0 or 1");
+    if (value != 0 && value != 1) {
+      if (key == "think_moe_alpha_norm") throw std::runtime_error("think_moe_alpha_norm must be 0 or 1");
+      if (key == "in_thinking") throw std::runtime_error("in_thinking must be 0 or 1");
+      throw std::runtime_error("in_tool_call must be 0 or 1");
+    }
     return value == 1;
   }
   sampling::Phases options_;
