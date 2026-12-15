@@ -1863,8 +1863,12 @@ impl Batch {
             || entry.restored
             || entry.vision_slices != 0
             || entry.job.after.is_some()
+            // BatchSession runs routed prompts and non-stock addons in individual passes.
+            || entry.job.thinking_routes().is_some()
             || entry.job.loop_passes() != 0
             || entry.job.payload.fields.get(crate::ablation::ENGINE_FIELD).is_some_and(Value::truthy)
+            || entry.job.payload.fields.get("lora_ids").is_some_and(Value::truthy)
+            || entry.job.payload.fields.get("steer_ids").is_some_and(Value::truthy)
             || entry.job.payload.fields.get("images").is_some_and(Value::truthy)
         {
             return None;

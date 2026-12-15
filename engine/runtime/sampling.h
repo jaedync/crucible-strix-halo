@@ -88,9 +88,11 @@ struct Phases {
   }
   // A forward pass has one router. The row that predicts the close token still uses the thinking router;
   // the next pass consumes that token under native routing. A rejected close does not change the cursor.
-  void LimitDrafts(std::vector<int>& drafts, Phase phase, int native) const {
+  void LimitDrafts(std::vector<int>& drafts, Phase phase, int native, std::vector<int>& buckets) const {
     if (phase == Phase::Thinking && think_moe_top_k && think_moe_top_k != native)
       drafts.erase(std::find(drafts.begin(), drafts.end(), think_end_id), drafts.end());
+    // Only value chains have a margin bucket for each retained draft.
+    if (buckets.size() > drafts.size()) buckets.resize(drafts.size());
   }
   std::string Error(int vocab, int max_route_k) const {
     for (const auto* opts : {&output_sampling, &tool_sampling}) {
