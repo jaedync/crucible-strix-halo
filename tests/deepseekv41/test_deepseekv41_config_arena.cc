@@ -136,7 +136,82 @@ static bool ParseThrows(const std::string& json) {
   }
 }
 
+static void CheckDecoderPrefill() {
+  DeepseekV41Config cfg;
+  for (int total : {1, 127, 128, 139, 140, 141, 256, 513, 2047, 2048, 2049, 2187, 2188, 8192, 65536}) {
+    for (bool exact : {false, true}) {
+      for (bool all : {false, true}) {
+        const auto plan = PlanDsv41Prefill(cfg, total, exact, all);
+        const int begin = (exact || all) ? 0 : std::max(0, total - 140);
+        CHECK(plan.begin == begin);
+        for (int grid : {1, 6, 127, 128, 140, 256, 2048, 4096}) {
+          int decoded = 0;
+          for (int pos = 0; pos < total; pos += grid) {
+            const int n = std::min(total - pos, grid);
+            const int skip = plan.Skip(pos, n);
+            CHECK(skip >= 0 && skip <= n);
+            CHECK(plan.History(pos) == decoded);
+            decoded += n - skip;
+            CHECK(plan.HasWindow(pos + n) == (decoded >= std::min(128, pos + n)));
+          }
+          CHECK(decoded == total - begin);
+          CHECK(plan.HasWindow(total));
+        }
+      }
+    }
+  }
+  // At grid 256 the last decoder query reads a complete ring, starting at
+  // absolute slot 1. The relative start (slot 12) changes the WMMA reduction.
+  const auto one = PlanDsv41Prefill(cfg, 257, false, false);
+  CHECK(one.History(256) == 139);
+  CHECK(one.WindowPosition(256, 1) == 256);
+  CHECK(one.WindowPosition(255, 2) == 138);
+  CHECK(one.WindowPosition(118, 1) == 1);
+  CHECK(!PlanDsv41Prefill(cfg, 257, true, false).CanAppend(256, one.begin));
+  CHECK(!PlanDsv41Prefill(cfg, 258, false, false).CanAppend(256, one.begin));
+  CHECK(one.CanAppend(256, one.begin));
+
+  // A restored prefix can contain an older decoder window. Replay the new tail
+  // from a checkpoint at or before its start. Never expose a cancelled partial tail.
+  uint32_t seed = 1017;
+  auto draw = [&] { seed = 1664525u * seed + 1013904223u; return seed; };
+  for (int i = 0; i < 4096; ++i) {
+    const int total = 141 + static_cast<int>(draw() % 65536);
+    const auto plan = PlanDsv41Prefill(cfg, total, false, false);
+    const int prefix = 1 + static_cast<int>(draw() % (total - 1));
+    const auto saved = PlanDsv41Prefill(cfg, prefix, false, false);
+    CHECK(saved.HasWindow(prefix));
+    CHECK(plan.CanAppend(prefix, 0) == (prefix <= plan.begin));
+    const int restore = plan.CanAppend(prefix, 0) ? prefix : 0;
+    int ring[128];
+    std::fill_n(ring, 128, -1);
+    for (int pos = restore; pos < total;) {
+      const int n = std::min(total - pos, 1 + static_cast<int>(draw() % 301));
+      const auto resumed = PlanDsv41Prefill(cfg, total, false, false);
+      const int start = pos + resumed.Skip(pos, n);
+      for (int t = start; t < pos + n; ++t) {
+        const int prev = std::min(resumed.History(t), 127);
+        CHECK(t - prev >= total - 140);
+        if (prev) CHECK(ring[(t - prev) % 128] == t - prev);
+        ring[t % 128] = t;
+      }
+      pos += n;
+      if (pos < total - 12) CHECK(!resumed.HasWindow(pos));
+    }
+    for (int t = total - 128; t < total; ++t) CHECK(ring[t % 128] == t);
+  }
+  cfg.geom = kDeepseekV41Tiny;
+  CHECK(PlanDsv41Prefill(cfg, 2048, false, false).begin == 0);
+  cfg.geom = kDeepseekV41Flash;
+  cfg.kv_source_layer_ids.push_back(24);
+  CHECK(PlanDsv41Prefill(cfg, 2048, false, false).begin == 0);
+  cfg.kv_source_layer_ids.pop_back();
+  cfg.engram_layer_ids.push_back(21);
+  CHECK(PlanDsv41Prefill(cfg, 2048, false, false).begin == 0);
+}
+
 int main() {
+  CheckDecoderPrefill();
   // 1. Official 1.68bpw config parse matches kDeepseekV41Flash exactly.
   const DeepseekV41Config cfg = ParseDeepseekV41ConfigJson(MakeOfficialDeepseekV41Exl3ConfigJson());
   CHECK(cfg.geom == kDeepseekV41Flash);

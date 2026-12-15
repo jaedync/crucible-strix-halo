@@ -43,7 +43,7 @@ void DestroyDsv41GpuModelTu(DeepseekV41GpuModel* model) noexcept;
 std::vector<float> RunDsv41ForwardTu(DeepseekV41GpuModel& model, const std::vector<int>& input_ids,
                                      Dsv41DeviceState& st, bool full_logits, bool exact_mode, hipStream_t stream,
                                      const std::vector<uint8_t>* image_mask, bool capture_dspark_taps,
-                                     Dsv41VerifyRollback* rb, bool compute_logits, HeadScreenHint hint);
+                                     Dsv41VerifyRollback* rb, bool compute_logits, HeadScreenHint hint, int prompt_tokens = 0);
 void RunDsv41RestoreVerifyStepTu(const DeepseekV41GpuModel& model, Dsv41DeviceState& st, const Dsv41VerifyRollback& rb,
                                  int keep_steps, hipStream_t stream);
 void RunDsv41UpdateDsparkKvTu(DeepseekV41GpuModel& model, Dsv41DeviceState& st, int n_rows, bool exact_mode,
@@ -271,16 +271,20 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
       const size_t dspark_win = static_cast<size_t>(std::max(1, cfg_.geom.sliding_window));
       const size_t n = std::min(chunk, total - off);
       const bool is_last_chunk = (off + n >= total);
-      // DSpark MTP only retains the trailing sliding_window (128) tokens; earlier chunks just advance mtp_pos.
+      const auto plan = crucible::deepseekv41::PlanDsv41Prefill(cfg_, static_cast<int>(total), exact_mode, false);
+      const int skip = plan.Skip(static_cast<int>(off), static_cast<int>(n));
+      // Only the decoder suffix produced taps, starting at tap row zero.
       const bool need_dspark_kv = use_dspark && (off + n + dspark_win > total);
       std::vector<int> slice(sl.req.ids.begin() + static_cast<ptrdiff_t>(off),
                              sl.req.ids.begin() + static_cast<ptrdiff_t>(off + n));
       std::vector<float> chunk_logits = crucible::deepseekv41::RunDsv41ForwardTu(
           *model_, slice, sl.dev_state, /*full_logits=*/false, exact_mode, stream_->handle, nullptr,
-          /*capture_dspark_taps=*/need_dspark_kv, nullptr, /*compute_logits=*/is_last_chunk, ScreenHint(sl, exact_mode));
+          /*capture_dspark_taps=*/need_dspark_kv, nullptr, /*compute_logits=*/is_last_chunk, ScreenHint(sl, exact_mode),
+          static_cast<int>(total));
       if (is_last_chunk) sl.pending_logits = std::move(chunk_logits);
       if (need_dspark_kv) {
-        crucible::deepseekv41::RunDsv41UpdateDsparkKvTu(*model_, sl.dev_state, static_cast<int>(n), exact_mode,
+        sl.dev_state.mtp_pos += skip;
+        crucible::deepseekv41::RunDsv41UpdateDsparkKvTu(*model_, sl.dev_state, static_cast<int>(n) - skip, exact_mode,
                                                         stream_->handle);
         // Ring writes follow the forward pass. Include them in the completed chunk.
         HIP_OK(hipStreamSynchronize(stream_->handle));

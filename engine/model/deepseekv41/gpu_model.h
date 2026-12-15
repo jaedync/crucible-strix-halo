@@ -1074,7 +1074,8 @@ class DeepseekV41GpuModel {
   std::vector<float> Forward(const std::vector<int>& input_ids, Dsv41DeviceState& st, bool full_logits, bool exact_mode,
                              hipStream_t stream, const std::vector<uint8_t>* image_mask = nullptr,
                              bool capture_dspark_taps = false, Dsv41VerifyRollback* rb = nullptr,
-                             bool compute_logits = true, HeadScreenHint hint = HeadScreenHint::kExact) {
+                             bool compute_logits = true, HeadScreenHint hint = HeadScreenHint::kExact,
+                             int prompt_tokens = 0) {
     const DeepseekV41Config& cfg = w_->cfg;
     const DeepseekV41Geometry& g = cfg.geom;
     const int seqlen = static_cast<int>(input_ids.size());
@@ -1085,6 +1086,11 @@ class DeepseekV41GpuModel {
     }
     const int start_pos = st.pos;
     const int end_pos = start_pos + seqlen;
+    const auto plan = PlanDsv41Prefill(cfg, prompt_tokens, exact_mode, full_logits || rb || image_mask);
+    if (!plan.CanAppend(start_pos, st.pending_decoder_begin) ||
+        (plan.begin && (end_pos > prompt_tokens || (compute_logits && end_pos != prompt_tokens)))) {
+      throw std::invalid_argument("deepseek_v41 gpu_model: inconsistent prefill boundary");
+    }
     if (end_pos > st.max_seq_len || end_pos > ws_.max_seq_len) {
       throw std::out_of_range("deepseek_v41 gpu_model: sequence exceeds max_seq_len");
     }
@@ -1155,7 +1161,7 @@ class DeepseekV41GpuModel {
     const int out_rows = full_logits ? seqlen : 1;
     const int screen_blocks = ScreenBlocks(hint, exact_mode || image_mask, out_rows);
     const bool capture = graphs_.enabled && graphs_.target_safe && stream && !prof_ptr && !image_mask &&
-                         compute_logits && seqlen <= gpu_detail::Dsv41GraphCache::kRows;
+                         compute_logits && !plan.begin && seqlen <= gpu_detail::Dsv41GraphCache::kRows;
     const int bucket = gpu_detail::Dsv41GraphCache::kIndexBucket;
     const int limit = capture ? std::min(ws_.max_seq_len, ((end_pos + bucket - 1) / bucket) * bucket) : 0;
     const gpu_detail::Dsv41GraphKey key{st.allocation_id, ws_.allocation_id, rb ? rb->allocation_id : 0,
@@ -1180,7 +1186,7 @@ class DeepseekV41GpuModel {
     auto run = [&] {
       if (rb) SaveVerify(st, rb, seqlen, capture, stream);
       RunTargetLayers(st, rb, seqlen, exact_mode, capture_dspark_taps, d_img_ptr, d_eng_ptr,
-                      has_engram_tbl, graph, limit, upload, stream);
+                      has_engram_tbl, graph, limit, upload, stream, plan);
       if (!compute_logits) return;
       CollapseHead(seqlen, out_rows, stream);
       if (capture) ProjectHead(0, out_rows, exact_mode, stream, screen_blocks);
@@ -1192,6 +1198,7 @@ class DeepseekV41GpuModel {
     }
 
     st.pos = end_pos;
+    st.pending_decoder_begin = end_pos == prompt_tokens ? 0 : plan.begin;
 
     if (!compute_logits) {
       // Without a logits copy, the last layer can still use the shared workspace
@@ -1486,10 +1493,11 @@ class DeepseekV41GpuModel {
   void RunTargetLayers(Dsv41DeviceState& st, Dsv41VerifyRollback* rb, int seqlen, bool exact_mode,
                        bool capture_dspark_taps, const uint8_t* d_img_ptr, const uint8_t* d_eng_ptr,
                        bool has_engram_tbl, gpu_detail::Dsv41Graph* graph, int limit, Upload upload,
-                       hipStream_t stream) {
+                       hipStream_t stream, Dsv41PrefillPlan plan) {
     const auto& cfg = w_->cfg;
     const auto& g = cfg.geom;
-    const int H = g.hidden_size, HC = g.hc_mult, start_pos = st.pos;
+    const int H = g.hidden_size, HC = g.hc_mult;
+    int start_pos = st.pos;
     auto* prof_ptr = prof_.enabled ? &prof_ : nullptr;
     float* h_cur = ws_.h_a;
     float* h_nxt = ws_.h_b;
@@ -1504,7 +1512,7 @@ class DeepseekV41GpuModel {
     int shared_comp_k = 0;
     const int n_dspark_taps = static_cast<int>(cfg.dspark_target_layer_ids.size());
 
-    // 3. Execute all num_hidden_layers (40 on V4.1-Flash, 6 on Tiny).
+    // Keep the original row offsets for the residuals and the final head.
     for (int layer_idx = 0; layer_idx < g.num_hidden_layers; ++layer_idx) {
       const Dsv41DeviceLayerWeights& dl = w_->layers[static_cast<size_t>(layer_idx)];
 
@@ -1543,15 +1551,36 @@ class DeepseekV41GpuModel {
         }
       }
 
-      // 3b. Attention sub-block: multi-CU HC mixes/Sinkhorn -> fused HC pre+RMSNorm -> Shared-KV Attention -> HC post.
-      if (prof_ptr) prof_ptr->StartGpu(stream);
-      gpu_detail::RunHcMixesAndPreNormGpu(h_cur, dl.hc_attn_fn, dl.hc_attn_scale, dl.hc_attn_base, pm_cur, dl.attn_norm,
-                                          seqlen, HC, H, g.hc_sinkhorn_iters, g.hc_eps, g.rms_norm_eps, exact_mode,
-                                          ws_.hc_part, ws_.hc_inv_rms, ws_.attn_pre, ws_.attn_post, ws_.attn_comb,
-                                          ws_.sub_in, stream);
-      if (prof_ptr) prof_ptr->StopGpu(stream, prof_.hc_ms);
-
-      RunAttentionLayerGpu(dl, start_pos, seqlen, exact_mode, st, shared_kv_src_slot, shared_comp_k, rb, stream, limit);
+      auto prepare = [&](int rows) {
+        if (prof_ptr) prof_ptr->StartGpu(stream);
+        gpu_detail::RunHcMixesAndPreNormGpu(h_cur, dl.hc_attn_fn, dl.hc_attn_scale, dl.hc_attn_base, pm_cur, dl.attn_norm,
+                                            rows, HC, H, g.hc_sinkhorn_iters, g.hc_eps, g.rms_norm_eps, exact_mode,
+                                            ws_.hc_part, ws_.hc_inv_rms, ws_.attn_pre, ws_.attn_post, ws_.attn_comb,
+                                            ws_.sub_in, stream);
+        if (prof_ptr) prof_ptr->StopGpu(stream, prof_.hc_ms);
+      };
+      if (layer_idx == Dsv41PrefillPlan::kDecoder) {
+        const int skip = plan.Skip(start_pos, seqlen);
+        if (skip) {
+          prepare(skip);
+          RunCompressedGpu(dl, start_pos, skip, exact_mode, st, shared_kv_src_slot, shared_comp_k,
+                           nullptr, stream, 0, /*keys_only=*/true);
+          if (skip == seqlen) return;
+          start_pos += skip;
+          seqlen -= skip;
+          h_cur += static_cast<size_t>(skip) * HC * H;
+          h_nxt += static_cast<size_t>(skip) * HC * H;
+          pm_cur += skip * HC;
+          pm_nxt += skip * HC;
+          hipLaunchKernelGGL(Dsv41SetSeqIntsKernel, dim3((seqlen + 255) / 256), dim3(256), 0, stream,
+                             ws_.d_positions, seqlen, start_pos, 1, 0);
+          gpu_detail::CheckLaunch("DecoderPositions");
+        }
+      }
+      prepare(seqlen);
+      const int history = layer_idx < Dsv41PrefillPlan::kDecoder ? start_pos : plan.WindowPosition(start_pos, seqlen);
+      RunAttentionLayerGpu(dl, start_pos, seqlen, exact_mode, st, shared_kv_src_slot, shared_comp_k, rb, stream,
+                           limit, history);
 
       if (prof_ptr) prof_ptr->StartGpu(stream);
       hipLaunchKernelGGL(Dsv41HcPostResKernel, dim3(static_cast<unsigned>(seqlen * HC)), dim3(256), 0, stream,
@@ -1775,94 +1804,15 @@ class DeepseekV41GpuModel {
     }
   }
 
-  void RunAttentionLayerGpu(const Dsv41DeviceLayerWeights& dl, int start_pos, int seqlen, bool exact_mode,
-                            Dsv41DeviceState& st, int& shared_kv_src_slot, int& shared_comp_k,
-                            Dsv41VerifyRollback* rb, hipStream_t stream, int limit) {
+  // Layer 20 also produces global keys for the rows that have no decoder queries.
+  int RunCompressedGpu(const Dsv41DeviceLayerWeights& dl, int start_pos, int seqlen, bool exact_mode,
+                       Dsv41DeviceState& st, int& shared_kv_src_slot, int& shared_comp_k,
+                       Dsv41VerifyRollback* rb, hipStream_t stream, int limit, bool keys_only) {
+    const auto& cfg = w_->cfg;
+    const auto& g = cfg.geom;
+    const int HD = g.head_dim, RD = g.qk_rope_head_dim;
+    const int ratio = dl.compress_ratio, end_pos = start_pos + seqlen;
     const int* positions = limit ? ws_.d_positions : nullptr;
-    int* live_count = limit ? ws_.d_comp_positions : nullptr;
-    const DeepseekV41Config& cfg = w_->cfg;
-    const DeepseekV41Geometry& g = cfg.geom;
-    const int H = g.hidden_size;
-    const int NH = g.num_attention_heads;
-    const int HD = g.head_dim;
-    const int RD = g.qk_rope_head_dim;
-    const int QL = g.q_lora_rank;
-    const int W = g.sliding_window;
-    const int ratio = dl.compress_ratio;
-    const int end_pos = start_pos + seqlen;
-    const double* rope_freqs = (ratio > 0) ? ws_.rope_comp_freqs : ws_.rope_slide_freqs;
-    const float attn_scale = 1.0f / std::sqrt(static_cast<float>(HD));
-
-    // 1. Q projection + RoPE and window KV projection + RoPE + FP8 act quant.
-    if (prof_.enabled) prof_.StartGpu(stream);
-    gpu_detail::RunDeviceLinear(dl.wq_a, ws_.sub_in, seqlen, true, exact_mode, ws_.exl3_xh_a, ws_.exl3_part_a, ws_.qr,
-                                stream, ws_.exl3_part_a_cap);
-    hipLaunchKernelGGL(Dsv41RmsNormKernel, dim3(static_cast<unsigned>(seqlen)), dim3(256), 0, stream, ws_.qr,
-                       dl.q_norm, seqlen, QL, g.rms_norm_eps, 1, ws_.qr);
-    gpu_detail::RunDeviceLinear(dl.wq_b, ws_.qr, seqlen, true, exact_mode, ws_.exl3_xh_a, ws_.exl3_part_a, ws_.q,
-                                stream, ws_.exl3_part_a_cap);
-    hipLaunchKernelGGL(Dsv41RopeAdjacentKernel, dim3(static_cast<unsigned>(seqlen * NH)), dim3(128), 0, stream, ws_.q,
-                       rope_freqs, ws_.d_positions, seqlen, NH, HD, RD, 0, 1);
-
-    gpu_detail::RunDeviceLinear(dl.wkv, ws_.sub_in, seqlen, true, exact_mode, ws_.exl3_xh_a, ws_.exl3_part_a,
-                                ws_.cur_win_kv, stream, ws_.exl3_part_a_cap);
-    hipLaunchKernelGGL(Dsv41RmsNormKernel, dim3(static_cast<unsigned>(seqlen)), dim3(256), 0, stream, ws_.cur_win_kv,
-                       dl.kv_norm, seqlen, HD, g.rms_norm_eps, 1, ws_.cur_win_kv);
-    hipLaunchKernelGGL(Dsv41RopeAdjacentKernel, dim3(static_cast<unsigned>(seqlen)), dim3(128), 0, stream,
-                       ws_.cur_win_kv, rope_freqs, ws_.d_positions, seqlen, 1, HD, RD, 0, 1);
-    if (simulate_act_quant_) {
-      const int n_blks = seqlen * (HD / 32);
-      hipLaunchKernelGGL(Dsv41ActQuantFp8Ue8m0Kernel, dim3(static_cast<unsigned>((n_blks + 7) / 8)), dim3(256), 0,
-                         stream, ws_.cur_win_kv, n_blks);
-    }
-    if (rb != nullptr && seqlen > W) {
-      HIP_OK(hipMemcpyAsync(rb->step_win_write[static_cast<size_t>(dl.layer_id)], ws_.cur_win_kv,
-                            static_cast<size_t>(seqlen) * static_cast<size_t>(HD) * sizeof(float),
-                            hipMemcpyDeviceToDevice, stream));
-    }
-
-    // Build causal window bank pointer & update ring buffer (preserving prefix slots on chunked prefill).
-    const float* win_bank_ptr = nullptr;
-    int win_bank_len = 0;
-    int win_mode = 0;
-    int win_k = 0;
-    float* ring = st.window_kv[static_cast<size_t>(dl.layer_id)];
-
-    if (!limit && start_pos == 0) {
-      const unsigned n_wr = static_cast<unsigned>(std::min(seqlen, W));
-      hipLaunchKernelGGL(Dsv41WindowRingWriteKernel, dim3(n_wr), dim3(256), 0, stream,
-                         ws_.cur_win_kv, 0, seqlen, W, HD, ring);
-      win_bank_ptr = ws_.cur_win_kv;
-      win_bank_len = seqlen;
-      win_mode = 0;
-      win_k = std::min(seqlen, W);
-    } else if (seqlen == 1) {
-      hipLaunchKernelGGL(Dsv41WindowRingWriteKernel, dim3(1), dim3(256), 0, stream, ws_.cur_win_kv, start_pos, 1, W, HD,
-                         ring, positions);
-      win_bank_ptr = ring;
-      win_bank_len = W;
-      win_mode = 1;
-      win_k = W;
-    } else {
-      const int prev_len = limit ? W : std::min(start_pos, W);
-      win_bank_len = prev_len + seqlen;
-      if (prev_len > 0) {
-        hipLaunchKernelGGL(Dsv41WindowRingCopyKernel, dim3(static_cast<unsigned>(prev_len)), dim3(256), 0, stream, ring,
-                           start_pos, prev_len, W, HD, ws_.kv_bank, positions);
-      }
-      HIP_OK(hipMemcpyAsync(ws_.kv_bank + static_cast<size_t>(prev_len) * static_cast<size_t>(HD), ws_.cur_win_kv,
-                            static_cast<size_t>(seqlen) * static_cast<size_t>(HD) * sizeof(float),
-                            hipMemcpyDeviceToDevice, stream));
-      const unsigned n_wr = static_cast<unsigned>(std::min(seqlen, W));
-      hipLaunchKernelGGL(Dsv41WindowRingWriteKernel, dim3(n_wr), dim3(256), 0, stream,
-                         ws_.cur_win_kv, start_pos, seqlen, W, HD, ring, positions);
-      win_bank_ptr = ws_.kv_bank;
-      win_mode = 2;
-      win_k = limit ? W : std::min(end_pos, W);
-    }
-
-    // 2. Compressed KV + Two-Level Sparse Indexer (when ratio > 0).
-    if (prof_.enabled) prof_.StopGpu(stream, prof_.attn_qkv_ms);
     int compress_len = 0;
     if (ratio > 0) {
       if (prof_.enabled) prof_.StartGpu(stream);
@@ -1927,7 +1877,7 @@ class DeepseekV41GpuModel {
           shared_comp_k = 0;
         } else {
           shared_comp_k = RunIndexerGpu(dl, first_new_group, n_new_groups, start_pos, seqlen, shared_kv_src_slot,
-                                        exact_mode, st, stream, limit);
+                                        exact_mode, st, stream, limit, keys_only);
         }
       }
 
@@ -1955,13 +1905,105 @@ class DeepseekV41GpuModel {
         if (prof_.enabled) prof_.StopGpu(stream, prof_.comp_ms);
       }
     }
+    return compress_len;
+  }
+
+  void RunAttentionLayerGpu(const Dsv41DeviceLayerWeights& dl, int start_pos, int seqlen, bool exact_mode,
+                            Dsv41DeviceState& st, int& shared_kv_src_slot, int& shared_comp_k,
+                            Dsv41VerifyRollback* rb, hipStream_t stream, int limit, int history) {
+    const int* positions = limit ? ws_.d_positions : nullptr;
+    int* live_count = limit ? ws_.d_comp_positions : nullptr;
+    const DeepseekV41Config& cfg = w_->cfg;
+    const DeepseekV41Geometry& g = cfg.geom;
+    const int H = g.hidden_size;
+    const int NH = g.num_attention_heads;
+    const int HD = g.head_dim;
+    const int RD = g.qk_rope_head_dim;
+    const int QL = g.q_lora_rank;
+    const int W = g.sliding_window;
+    const int ratio = dl.compress_ratio;
+    const double* rope_freqs = (ratio > 0) ? ws_.rope_comp_freqs : ws_.rope_slide_freqs;
+    const float attn_scale = 1.0f / std::sqrt(static_cast<float>(HD));
+
+    // 1. Q projection + RoPE and window KV projection + RoPE + FP8 act quant.
+    if (prof_.enabled) prof_.StartGpu(stream);
+    gpu_detail::RunDeviceLinear(dl.wq_a, ws_.sub_in, seqlen, true, exact_mode, ws_.exl3_xh_a, ws_.exl3_part_a, ws_.qr,
+                                stream, ws_.exl3_part_a_cap);
+    hipLaunchKernelGGL(Dsv41RmsNormKernel, dim3(static_cast<unsigned>(seqlen)), dim3(256), 0, stream, ws_.qr,
+                       dl.q_norm, seqlen, QL, g.rms_norm_eps, 1, ws_.qr);
+    gpu_detail::RunDeviceLinear(dl.wq_b, ws_.qr, seqlen, true, exact_mode, ws_.exl3_xh_a, ws_.exl3_part_a, ws_.q,
+                                stream, ws_.exl3_part_a_cap);
+    hipLaunchKernelGGL(Dsv41RopeAdjacentKernel, dim3(static_cast<unsigned>(seqlen * NH)), dim3(128), 0, stream, ws_.q,
+                       rope_freqs, ws_.d_positions, seqlen, NH, HD, RD, 0, 1);
+
+    gpu_detail::RunDeviceLinear(dl.wkv, ws_.sub_in, seqlen, true, exact_mode, ws_.exl3_xh_a, ws_.exl3_part_a,
+                                ws_.cur_win_kv, stream, ws_.exl3_part_a_cap);
+    hipLaunchKernelGGL(Dsv41RmsNormKernel, dim3(static_cast<unsigned>(seqlen)), dim3(256), 0, stream, ws_.cur_win_kv,
+                       dl.kv_norm, seqlen, HD, g.rms_norm_eps, 1, ws_.cur_win_kv);
+    hipLaunchKernelGGL(Dsv41RopeAdjacentKernel, dim3(static_cast<unsigned>(seqlen)), dim3(128), 0, stream,
+                       ws_.cur_win_kv, rope_freqs, ws_.d_positions, seqlen, 1, HD, RD, 0, 1);
+    if (simulate_act_quant_) {
+      const int n_blks = seqlen * (HD / 32);
+      hipLaunchKernelGGL(Dsv41ActQuantFp8Ue8m0Kernel, dim3(static_cast<unsigned>((n_blks + 7) / 8)), dim3(256), 0,
+                         stream, ws_.cur_win_kv, n_blks);
+    }
+    if (rb != nullptr && seqlen > W) {
+      HIP_OK(hipMemcpyAsync(rb->step_win_write[static_cast<size_t>(dl.layer_id)], ws_.cur_win_kv,
+                            static_cast<size_t>(seqlen) * static_cast<size_t>(HD) * sizeof(float),
+                            hipMemcpyDeviceToDevice, stream));
+    }
+
+    // Build causal window bank pointer & update ring buffer (preserving prefix slots on chunked prefill).
+    const float* win_bank_ptr = nullptr;
+    int win_bank_len = 0;
+    int win_mode = 0;
+    int win_k = 0;
+    float* ring = st.window_kv[static_cast<size_t>(dl.layer_id)];
+
+    if (!limit && history == 0) {
+      const unsigned n_wr = static_cast<unsigned>(std::min(seqlen, W));
+      hipLaunchKernelGGL(Dsv41WindowRingWriteKernel, dim3(n_wr), dim3(256), 0, stream,
+                         ws_.cur_win_kv, start_pos, seqlen, W, HD, ring);
+      win_bank_ptr = ws_.cur_win_kv;
+      win_bank_len = seqlen;
+      win_mode = 0;
+      win_k = std::min(seqlen, W);
+    } else if (seqlen == 1 && history == start_pos) {
+      hipLaunchKernelGGL(Dsv41WindowRingWriteKernel, dim3(1), dim3(256), 0, stream, ws_.cur_win_kv, start_pos, 1, W, HD,
+                         ring, positions);
+      win_bank_ptr = ring;
+      win_bank_len = W;
+      win_mode = 1;
+      win_k = W;
+    } else {
+      const int prev_len = limit ? W : std::min(history, W);
+      win_bank_len = prev_len + seqlen;
+      if (prev_len > 0) {
+        hipLaunchKernelGGL(Dsv41WindowRingCopyKernel, dim3(static_cast<unsigned>(prev_len)), dim3(256), 0, stream, ring,
+                           start_pos, prev_len, W, HD, ws_.kv_bank, positions);
+      }
+      HIP_OK(hipMemcpyAsync(ws_.kv_bank + static_cast<size_t>(prev_len) * static_cast<size_t>(HD), ws_.cur_win_kv,
+                            static_cast<size_t>(seqlen) * static_cast<size_t>(HD) * sizeof(float),
+                            hipMemcpyDeviceToDevice, stream));
+      const unsigned n_wr = static_cast<unsigned>(std::min(seqlen, W));
+      hipLaunchKernelGGL(Dsv41WindowRingWriteKernel, dim3(n_wr), dim3(256), 0, stream,
+                         ws_.cur_win_kv, start_pos, seqlen, W, HD, ring, positions);
+      win_bank_ptr = ws_.kv_bank;
+      win_mode = 2;
+      win_k = limit ? W : std::min(history + seqlen, W);
+    }
+
+    // 2. Compressed KV + Two-Level Sparse Indexer (when ratio > 0).
+    if (prof_.enabled) prof_.StopGpu(stream, prof_.attn_qkv_ms);
+    const int compress_len = RunCompressedGpu(dl, start_pos, seqlen, exact_mode, st, shared_kv_src_slot,
+                                              shared_comp_k, rb, stream, limit, /*keys_only=*/false);
 
     // 3. Zero-sync on-device attn_idxs build + Split-bank sparse attention (BF16 WMMA or exact) + inv RoPE + wo_a + wo_b.
     if (prof_.enabled) prof_.StartGpu(stream);
     const int comp_k = (ratio > 0 && compress_len > 0) ? shared_comp_k : 0;
     const int n_topk_total = win_k + comp_k;
     hipLaunchKernelGGL(Dsv41BuildAttnIdxsKernel, dim3(static_cast<unsigned>(seqlen)), dim3(256), 0, stream,
-                       (comp_k > 0) ? ws_.shared_topk_raw : nullptr, std::max(1, g.index_topk), seqlen, start_pos, W,
+                       (comp_k > 0) ? ws_.shared_topk_raw : nullptr, std::max(1, g.index_topk), seqlen, history, W,
                        win_mode, win_k, win_bank_len, comp_k, ws_.attn_idxs, positions, ratio, live_count);
     gpu_detail::CheckLaunch("BuildAttnIdxs");
 
@@ -2012,7 +2054,8 @@ class DeepseekV41GpuModel {
   }
 
   int RunIndexerGpu(const Dsv41DeviceLayerWeights& dl, int first_new_group, int n_new_groups, int start_pos,
-                    int seqlen, int kv_src_slot, bool exact_mode, Dsv41DeviceState& st, hipStream_t stream, int limit) {
+                    int seqlen, int kv_src_slot, bool exact_mode, Dsv41DeviceState& st, hipStream_t stream, int limit,
+                    bool keys_only) {
     const int* positions = limit ? ws_.d_positions : nullptr;
     const DeepseekV41Geometry& g = w_->cfg.geom;
     const int ratio = dl.compress_ratio;
@@ -2048,6 +2091,11 @@ class DeepseekV41GpuModel {
           st.index_k[static_cast<size_t>(kv_src_slot)] + static_cast<size_t>(limit ? 0 : first_new_group) * static_cast<size_t>(IHD),
           ik_elems, positions, ratio, IHD);
       gpu_detail::CheckLaunch("StoreIndexKBf16");
+    }
+
+    if (keys_only) {
+      if (prof_.enabled) prof_.StopGpu(stream, prof_.idx_gpu_ms);
+      return 0;
     }
 
     // 2. Project indexer queries & head weights, apply RoPE + FP4 g32 UE8M0 quant.

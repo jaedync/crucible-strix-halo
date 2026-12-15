@@ -1402,6 +1402,79 @@ static void TestGraphReplay(const Dsv41DeviceWeights& w, bool exact, hipStream_t
   CHECK(graph.DraftGraphHits() - drafts == 14);
 }
 
+// Reuse the small weight matrices but keep the real source layers, ring length
+// and DSpark taps. A completed prefix has a different tail from its extension.
+static void TestDecoderReplay(const fs::path& dir, hipStream_t stream) {
+  auto weights = LoadDeepseekV41GpuWeights(dir.string(), true);
+  auto& cfg = weights.cfg;
+  cfg.geom.num_hidden_layers = 40;
+  cfg.geom.sliding_window = 128;
+  cfg.geom.max_position_embeddings = 1024;
+  cfg.geom.candidate_source_layer_id = 20;
+  cfg.compress_ratios.assign(kDeepseekV41FlashCompressRatios.begin(), kDeepseekV41FlashCompressRatios.end());
+  cfg.kv_source_layer_ids = {2, 8, 14, 20};
+  cfg.index_source_layer_ids = {2, 8, 14, 20, 24, 28, 32, 36};
+  cfg.dspark_target_layer_ids = {37, 38, 39};
+  const auto tiny = weights.layers;
+  weights.layers.resize(40);
+  for (int i = 2; i < 40; ++i) {
+    auto& dl = weights.layers[i];
+    dl = tiny[i < 20 ? (cfg.IsKvSource(i) ? 2 : 3) : (i == 20 ? 4 : 5)];
+    dl.layer_id = i;
+    dl.is_index_source = cfg.IsIndexSource(i);
+  }
+  DeepseekV41GpuModel model(&weights, 256, 1024);
+  auto state = model.CreateState(1024, true);
+  std::vector<int> ids(513);
+  for (int i = 0; i < 513; ++i) ids[i] = (i * 19 + 8) % 251;
+  auto prefill = [&](int total, int stop) {
+    std::vector<float> result;
+    const auto plan = PlanDsv41Prefill(cfg, total, false, false);
+    while (state.pos < stop) {
+      const int end = std::min(stop, state.pos + 256);
+      const int rows = end - state.pos, skip = plan.Skip(state.pos, rows);
+      const std::vector<int> chunk(ids.begin() + state.pos, ids.begin() + end);
+      result = model.Forward(chunk, state, false, false, stream, nullptr, end + 128 > total,
+                             nullptr, end == total, crucible::HeadScreenHint::kExact, total);
+      if (end + 128 > total) {
+        state.mtp_pos += skip;
+        model.UpdateDsparkKvFromTaps(state, rows - skip, false, stream);
+      } else state.mtp_pos += rows;
+      CHECK(state.mtp_pos == end);
+      CHECK(state.pending_decoder_begin == (end == total ? 0 : total - 140));
+    }
+    return result;
+  };
+  auto snapshot = [&] {
+    std::vector<uint8_t> bytes(state.arena.capacity);
+    HIP_OK(hipMemcpyWithStream(bytes.data(), state.arena.base, bytes.size(), hipMemcpyDeviceToHost, stream));
+    return bytes;
+  };
+  CHECK(prefill(513, 256).empty());
+  bool rejected = false;
+  try {
+    model.Forward({1}, state, true, true, stream);
+  } catch (const std::invalid_argument&) {
+    rejected = true;
+  }
+  CHECK(rejected && state.pos == 256);
+  state.Reset(stream);
+  const auto cold = prefill(513, 513);
+  const auto complete = snapshot();
+  const auto next = model.Forward({11, 7}, state, true, false, stream);
+  state.Reset(stream);
+  prefill(256, 256);
+  auto saved = snapshot();
+  const auto hashes = state.engram_hash.Cache();
+  state.Reset(stream);
+  HIP_OK(hipMemcpyWithStream(state.arena.base, saved.data(), saved.size(), hipMemcpyHostToDevice, stream));
+  state.engram_hash.RestoreCache(hashes);
+  state.pos = state.mtp_pos = 256;
+  CHECK(prefill(513, 513) == cold);
+  CHECK(snapshot() == complete);
+  CHECK(model.Forward({11, 7}, state, true, false, stream) == next);
+}
+
 static void TestFullModelParity(const fs::path& ckpt_dir, const char* label, bool exact_mode, hipStream_t stream) {
   const DeepseekV41Config cfg = LoadDeepseekV41Config(ckpt_dir.string());
   const int V = cfg.geom.vocab_size;
@@ -1895,6 +1968,7 @@ int main() {
     opt.include_dspark = true;
     opt.include_engram = false;
     test_util::BuildSyntheticCheckpoint(base / "dense_no_engram", opt);
+    if (!exact_mode) TestDecoderReplay(base / "dense_no_engram", stream);
     TestFullModelParity(base / "dense_no_engram", "dense-6L-no-engram-dspark", exact_mode, stream);
   }
 
