@@ -588,7 +588,8 @@ impl CompletionResponse {
         if let Some(session_key) = wire.jobs.last().and_then(|j| j.session_key()) {
             service.backend.record_finish_outcome(session_key, &reason);
         }
-        let timing = crate::timings::timings(&wire.jobs, self.prompt_count, n, cached.as_ref(), None);
+        let draft = crate::timings::draft_counters(&wire.jobs, event, n);
+        let timing = crate::timings::timings(&wire.jobs, self.prompt_count, n, cached.as_ref(), None, draft.as_ref());
         let timing = timing.map(|t| dict! {"timings" => Value::Dict(t)});
         if self.request.stream {
             self.reasoning(wire, &reasoning_tail, None)?;
