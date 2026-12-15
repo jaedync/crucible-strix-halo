@@ -5,6 +5,7 @@
 #include "../../engine/model/deepseekv41/engram_reader.h"
 #include "../../engine/model/deepseekv41/engram_prefetch.h"
 #include "../../engine/model/deepseekv41/pack_reader.h"
+#include "gfx11_dot_reference.h"
 #include "synthetic_ckpt.h"
 
 #include <array>
@@ -457,6 +458,20 @@ static void CheckCacheConflicts() {
 }
 
 int main() {
+  // Values from the routed projections where a second rounding changes the result.
+  CHECK(test_util::Gfx11NormToHalf(0x1.1b48ep-5f) == 0x1.90cp-9f);
+  CHECK(test_util::Gfx11NormToHalf(-0x1.1fe18p-6f) == -0x1.974p-10f);
+  CHECK(test_util::Gfx11NormToHalf(0x1.9b5cp-7f) == 0x1.22cp-10f);
+  // The first two examples use the same real operands, but only the second
+  // has a product whose sign opposes the accumulator. See ROCm/rocm-systems#12056.
+  using test_util::Gfx11Dot2;
+  CHECK(Gfx11Dot2(0, 1, 0, 1, 1) == 1);
+  CHECK(Gfx11Dot2(0, -1, 0, 1, 1) == 0x1.fffffep-1f);
+  CHECK(Gfx11Dot2(-0.f, 1, 0, 1, 1) == 0x1.000002p0f);
+  CHECK(Gfx11Dot2(-2, 1, 1, 1, 1) == 0x1p-23f);
+  CHECK(Gfx11Dot2(1, -8, 8, 8, 8) == 0x1.ffff8p-1f);
+  CHECK(Gfx11Dot2(0, -0x1.384p-4f, 0x1.6ap+1f, -1, 0) == -0x1.b98a82p-3f);
+
   CheckCachedRowBinding();
   CheckCachedPasses();
   CheckSplitRows();

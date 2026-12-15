@@ -9,6 +9,7 @@
 #include "synthetic_ckpt.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -424,10 +425,15 @@ int main() {
         std::atomic<int> worker_hits{0};
         void Copy1D(uint8_t*, const uint8_t*, size_t, int worker) {
           crucible::FatalScope s(mode);
-          if (worker > 0) {
-            worker_hits.fetch_add(1, std::memory_order_relaxed);
-            crucible::Fatal(crucible::FatalKind::kDevice, 1, "simulated worker device fault");
+          // The caller can otherwise consume all eight operations before a
+          // background worker starts. This test requires a fault off-thread.
+          if (worker == 0) {
+            worker_hits.wait(0);
+            return;
           }
+          worker_hits.fetch_add(1);
+          worker_hits.notify_one();
+          crucible::Fatal(crucible::FatalKind::kDevice, 1, "simulated worker device fault");
         }
         void Copy2D(uint8_t*, size_t, const uint8_t*, size_t, size_t, size_t, int worker) {
           Copy1D(nullptr, nullptr, 0, worker);

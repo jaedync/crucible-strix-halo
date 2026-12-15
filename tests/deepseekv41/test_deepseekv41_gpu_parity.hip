@@ -1,5 +1,5 @@
 // Live gfx1151 GPU parity test for DeepSeek-V4.1-Flash (deepseek_v41).
-// Runs in both default mode (channel-staggered K=1.5/2.0 MoE decode + grouped WMMA prefill) and
+// Runs in both default mode (channel-staggered K=1..3 MoE decode + grouped WMMA prefill) and
 // CRUCIBLE_EXACT=1 (exact ascending GEMV, proving 0-ULP bit-exact verify & rollback parity vs AR).
 #ifndef MODULAR_BUILD
 #define MODULAR_BUILD 1
@@ -14,6 +14,7 @@
 #include "../../engine/model/deepseekv41/dspark.h"
 #include "../../engine/model/deepseekv41/gpu_model.h"
 #include "../../engine/model/deepseekv41/gpu_weights.h"
+#include "gfx11_dot_reference.h"
 #include "synthetic_ckpt.h"
 
 #include <hip/hip_runtime.h>
@@ -654,7 +655,7 @@ static void TestSharedX(hipStream_t stream) {
 }
 
 // One signed Walsh basis row selects each transformed input in turn. That
-// covers every random codeword without a dot-product reduction ambiguity.
+// covers every random codeword, including the signed zeros in paired products.
 static void CheckBasis(const Dsv41DeviceLinear& lin, const std::vector<uint32_t>& tiles,
                        const std::vector<uint16_t>& in, const std::vector<uint16_t>& out, hipStream_t stream) {
   const int n = lin.in_dim;
@@ -666,18 +667,21 @@ static void CheckBasis(const Dsv41DeviceLinear& lin, const std::vector<uint32_t>
       const int sign = __builtin_parity(r & j & 127) ^ (in[j] >> 15);
       row[j] = sign ? -1.0f : 1.0f;
     }
-    crucible::exl3_host::HostMul1MatVec(tiles.data(), in.data(), out.data(), nullptr, row, n,
-                                        lin.out_dim, lin.exl3_k, ref.data() + r * lin.out_dim);
   }
   Dsv41DeviceArena arena(2u << 20);
   auto* input = arena.UploadVector(x);
   auto* scratch = reinterpret_cast<__half*>(arena.AllocBytes(x.size() * sizeof(__half)));
   auto* partial = arena.UploadVector(result);
   auto* dst = arena.UploadVector(result);
+  const auto w = test_util::DecodeColumns(tiles.data(), n, lin.exl3_k);
   for (bool exact : {false, true}) {
+    for (int r = 0; r < n; ++r) {
+      test_util::Gfx11Projection(w, in.data(), out.data(), x.data() + r * n, ref.data() + r * n, n, !exact);
+    }
     gpu_detail::RunDeviceLinear(lin, input, n, false, exact, scratch, partial, dst, stream);
     HIP_OK(hipMemcpyWithStream(result.data(), dst, count * sizeof(float), hipMemcpyDeviceToHost, stream));
     CHECK(ref == result);
+    std::printf("  Basis K=%d exact=%d host matches=%zu/%zu\n", lin.exl3_k, exact, ref == result ? count : 0, count);
   }
 }
 
@@ -1815,17 +1819,28 @@ static Dsv41DeviceExpert WalshExpert(HostExpert& h, Dsv41DeviceArena& arena) {
   return {prepare(h.w1, false), prepare(h.w2, true), prepare(h.w3, false)};
 }
 
-static std::vector<float> HostRoutes(const HostExpert& h, const std::vector<float>& input) {
-  std::vector<float> ref(input.size());
-  for (size_t i = 0; i < input.size(); i += 128) {
-    float a[128], b[128];
-    h.w1.ApplyRow(input.data() + i, a, true);
-    h.w3.ApplyRow(input.data() + i, b, true);
-    for (int j = 0; j < 128; ++j) a[j] = RoundBf16((a[j] / (1 + std::exp(-a[j]))) * b[j]);
-    h.w2.ApplyRow(a, ref.data() + i, true);
-  }
+static std::vector<float> HostRoutes(const HostExpert& h, const std::vector<float>& input, bool exact,
+                                     bool serial = false) {
+  auto decode = [](const HostLinear& m) { return test_util::DecodeColumns(m.exl3_tiles.data(), 128, m.exl3_k); };
+  const auto w1 = decode(h.w1), w3 = decode(h.w3), w2 = decode(h.w2);
   std::vector<float> out;
-  for (int rows : {1, 2, 3, 4, 5, 6, 9, 65}) out.insert(out.end(), ref.begin(), ref.begin() + rows * 128);
+  for (int rows : {1, 2, 3, 4, 5, 6, 9, 65}) {
+    const bool wmma = !exact && rows > 8;
+    auto apply = [&](const HostLinear& m, const std::vector<float>& weights, const float* src, float* dst) {
+      if (serial) return m.ApplyRow(src, dst, true);
+      test_util::Gfx11Projection(weights, m.in_scale_f16.data(), m.out_scale_f16.data(), src, dst, 128, wmma);
+      for (int i = 0; i < 128; ++i) dst[i] = RoundBf16(dst[i]);
+    };
+    const size_t offset = out.size();
+    out.resize(offset + rows * 128);
+    for (int r = 0; r < rows; ++r) {
+      float a[128], b[128];
+      apply(h.w1, w1, input.data() + r * 128, a);
+      apply(h.w3, w3, input.data() + r * 128, b);
+      for (int j = 0; j < 128; ++j) a[j] = RoundBf16((a[j] / (1 + std::exp(-a[j]))) * b[j]);
+      apply(h.w2, w2, a, out.data() + offset + r * 128);
+    }
+  }
   return out;
 }
 
@@ -1845,7 +1860,9 @@ static void TestRoutedWidths(HostExpert h, const Layer& layer, const DeepseekV41
   std::mt19937 rng(1214);
   for (auto& v : input) v = (int(rng() % 17) - 8) / 8.0f;
   const auto random = RoutedOutput(layer.d_experts, layer.experts, cfg, input, exact, true, stream);
-  const auto serial = HostRoutes(h, input);
+  const auto host_random = HostRoutes(h, input, exact);
+  CHECK(host_random == random);
+  const auto serial = HostRoutes(h, input, exact, true);
   const float delta = MaxAbsDiff(random.data(), serial.data(), random.size());
   CHECK(std::all_of(random.begin(), random.end(), [](float v) { return std::isfinite(v); }));
   CHECK(delta < 0.001f);
@@ -1853,12 +1870,13 @@ static void TestRoutedWidths(HostExpert h, const Layer& layer, const DeepseekV41
   Dsv41DeviceArena arena(1u << 20);
   const std::vector<Dsv41DeviceExpert> controlled{WalshExpert(h, arena)};
   for (size_t i = 0; i < input.size(); ++i) input[i] = (i & 16) ? (1 + i / 128) / 128.0f : 0;
-  const auto host = HostRoutes(h, input);
+  const auto host = HostRoutes(h, input, exact);
   const auto gpu = RoutedOutput(arena.UploadVector(controlled), controlled, cfg, input, exact, false, stream);
   CHECK(std::any_of(host.begin(), host.end(), [](float v) { return std::fabs(v) > 0; }));
   CHECK(host == gpu);
-  std::printf("  K=%d/%d exact=%d host Walsh=%zu/%zu random GPU=%zu serial max_abs=%g\n", widths.gate_up,
-              widths.down, exact, host == gpu ? host.size() : 0, host.size(), random.size(), delta);
+  std::printf("  K=%d/%d exact=%d host Walsh=%zu/%zu host random=%zu/%zu serial max_abs=%g\n",
+              widths.gate_up, widths.down, exact, host == gpu ? host.size() : 0, host.size(),
+              host_random == random ? random.size() : 0, random.size(), delta);
 }
 
 static void TestFullModelParity(const fs::path& ckpt_dir, const char* label, bool exact_mode, hipStream_t stream) {
