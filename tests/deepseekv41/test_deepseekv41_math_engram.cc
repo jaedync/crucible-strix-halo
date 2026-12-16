@@ -457,6 +457,48 @@ static void CheckCacheConflicts() {
   CHECK(!mixed.load());
 }
 
+// Non-Flash wide geometries (> 256 cols) must bypass the fixed-width row cache even when a cache is active.
+static void CheckWideGeometryBypassCache() {
+  constexpr int width = 512, scale_cols = width / 32, rows = 3;
+  const fs::path path = fs::temp_directory_path() / ("crucible_eng_wide_" + std::to_string(::getpid()));
+  DeepseekV41Config cfg;
+  cfg.geom.engram_head_dim = width;
+  cfg.engram_layer_ids = {1};
+  cfg.engram_num_embeddings = {rows};
+
+  // Fill every element of row 1 with distinct verifiable values across both halves [0..255] and [256..511].
+  std::vector<uint8_t> weights(rows * width, 0x38u);  // 1.0 in E4M3FN
+  std::vector<uint8_t> scales(rows * scale_cols, 127u);  // 2^0 = 1.0 in UE8M0
+  for (int j = 0; j < width; ++j) {
+    weights[width + j] = (j < 256) ? 0x38u : 0x40u;  // 1.0 in first half, 2.0 in second half
+  }
+  for (int b = 0; b < scale_cols; ++b) {
+    scales[scale_cols + b] = static_cast<uint8_t>(b < 8 ? 128u : 129u);  // 2.0 in first half, 4.0 in second half
+  }
+  WriteSyntheticEngramFile(path, rows, width, weights, scales);
+
+  EngramSsdTable table;
+  table.Open(path.string(), cfg);
+  CHECK(table.IsOpen() && table.Stats().cache_bytes == 0);
+  table.EnableRowCacheForTesting();
+  CHECK(table.Stats().cache_bytes > 0);
+  CHECK(table.AdviseRow(0, 1) && table.Stats().advice_calls == 2);
+
+  std::array<float, width> first{}, second{};
+  table.LookupSingleRow(0, 1, first.data());
+  table.LookupSingleRow(0, 1, second.data());
+  for (int j = 0; j < width; ++j) {
+    const float want = (j < 256) ? 2.0f : 8.0f;
+    CHECK(first[static_cast<size_t>(j)] == want);
+    CHECK(second[static_cast<size_t>(j)] == want);
+  }
+  CHECK(table.Stats().hits == 0);
+  CHECK(table.Stats().pread_calls == 4);
+  CHECK(table.Stats().pread_bytes == 2u * static_cast<uint64_t>(width + scale_cols));
+  table.Close();
+  fs::remove(path);
+}
+
 int main() {
   // Values from the routed projections where a second rounding changes the result.
   CHECK(test_util::Gfx11NormToHalf(0x1.1b48ep-5f) == 0x1.90cp-9f);
@@ -476,6 +518,7 @@ int main() {
   CheckCachedPasses();
   CheckSplitRows();
   CheckCacheConflicts();
+  CheckWideGeometryBypassCache();
 
   // 1. Sinkhorn doubly-stochastic check + HcPost transpose contraction check.
   {

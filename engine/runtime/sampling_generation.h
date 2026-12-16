@@ -60,6 +60,17 @@ std::pair<int, float> SampledDraftPick(Engine& eng, int rows, const sampling::Op
         if (auto dist = sampling::VerifyShortlistPacket(*pkt, options, history))
           return {dist->KeyedSample(options.seed, position), sampling::ShortlistRawMargin(*pkt)};
       }
+    } else if (options.temperature > 0 && options.top_k == 0) {
+      // Proposer-only fast path for unrestricted sampling (top_k == 0): draw the draft from the top-64 exact
+      // rescored tokens instead of copying 65K logits to the host. Target verification always runs exact full-vocab.
+      sampling::Options draft_opts = options;
+      draft_opts.top_k = sampling::kShortlistMaxK;
+      if (sampling::CanPenaltyShortlist(draft_opts)) {
+        if (const sampling::ShortlistPacket* pkt = eng.DraftShortlistPacket(rows, draft_opts)) {
+          if (auto dist = sampling::VerifyShortlistPacket(*pkt, draft_opts, history))
+            return {dist->KeyedSample(options.seed, position), sampling::ShortlistRawMargin(*pkt)};
+        }
+      }
     }
   } else if constexpr (requires { eng.DraftShortlist(rows, options.top_k); }) {
     if (sampling::UseShortlist(options)) {
@@ -88,7 +99,13 @@ class SampledGeneration {
       : eng_(engine), ids_(ids), o_(options), stk_(stacks), carry_(carry), copy_(copy),
         emit_(emit), metrics_(metrics), history_(std::max(1, options.lookup_min)) {
     // Validate() checks lookup_min later; the index is fed only when lookup is on.
-    if (options.lookup > 0) history_.Append(ids);
+    if (options.lookup > 0) {
+      if constexpr (requires { eng_.TokenClasses(); }) {
+        history_.AppendPrompt(ids, &eng_.TokenClasses());
+      } else {
+        history_.Append(ids);
+      }
+    }
   }
 
   SampledGenerationResult Run() {

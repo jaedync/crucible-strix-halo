@@ -79,9 +79,9 @@ Do not redistribute checkpoint shards under the engine's license.
 | Model family | Upstream / EXL3 checkpoints | License |
 |---|---|---|
 | Qwen4-35B-A3B | `Qwen/Qwen4-35B-A3B-FP8`, `ProCreations/Qwen4-35B-A3B-EXL3-5.05bpw`, `heni86/Qwen4-35B-A3B-exl3-4.0bpw-hq`, `turboderp/Qwen4-35B-A3B-exl3` | **Apache-2.0** |
-| GLM-5.3-Flash | `turboderp/GLM-5.3-Flash-exl3` (`sc_2.60bpw`, upstream `zai-org/GLM-5.3-Flash`) | **MIT License** |
+| GLM-5.3-Flash | `turboderp/GLM-5.3-Flash-exl3` (`sc_2.60bpw`), `tekosML/GLM-5.3-Flash-EXL3-91GB` (upstream `zai-org/GLM-5.3-Flash`) | **MIT License** |
 | Qwen3.8-Flash-Next | `turboderp/Qwen3.8-Flash-Next-exl3` (`3.05bpw_h5_ng5`, `4.05bpw_h6_ng6`, `4.18bpw_h6_ng8`) | **Qwen Community License 1.0** |
-| DeepSeek-V4.1-Flash | `turboderp/DeepSeek-V4.1-Flash-1017-exl3` (`1.68bpw`) | **MIT License** |
+| DeepSeek-V4.1-Flash | `turboderp/DeepSeek-V4.1-Flash-1017-exl3` (`1.68bpw`), `tekosML/DeepSeek-V4.1-Flash-1214-EXL3-1.60bpw` | **MIT License** |
 | Inkling 2 Mini | `thinkingmachines/Inkling-2-Mini` | **Apache-2.0** |
 
 ### Qwen4-35B-A3B
@@ -105,13 +105,17 @@ The optional DFlash2 drafter repository (`RadixArk/Qwen4-35B-A3B-Dflash2`) does 
 
 ### GLM-5.3-Flash
 
-`turboderp/GLM-5.3-Flash-exl3` (revision `sc_2.60bpw`, checked immutable revision `24781209f2862a939cc21e01d256c943bd1a58a3`, upstream `zai-org/GLM-5.3-Flash`) is released under the **MIT License** (`Copyright (c) 2026 Z.AI Co., Ltd`).
+Verified GLM-5.3-Flash EXL3 packs carry the **MIT License** (`Copyright (c) 2026 Z.AI Co., Ltd`, inherited from upstream `zai-org/GLM-5.3-Flash`).
 
-Source checked on 2026-12-10:
+| Checkpoint | Checked immutable revision |
+|---|---|
+| `turboderp/GLM-5.3-Flash-exl3` (`sc_2.60bpw`) | `24781209f2862a939cc21e01d256c943bd1a58a3` |
+| `tekosML/GLM-5.3-Flash-EXL3-91GB` | `fccd22498300804272b6eb7df8e3d4b0b4d4ee67` (`fccd22498300`) |
 
-- [GLM-5.3-Flash `sc_2.60bpw` license](https://huggingface.co/turboderp/GLM-5.3-Flash-exl3/blob/24781209f2862a939cc21e01d256c943bd1a58a3/LICENSE).
+Sources checked on 2026-12-10 and 2026-12-14:
 
-The `LICENSE` file has SHA-256 `30b85b6b9659f2e78aa259f8faf5d920a68dee7c9ced3fa6dba1f19f2bc4fca1`.
+- [GLM-5.3-Flash `sc_2.60bpw` license](https://huggingface.co/turboderp/GLM-5.3-Flash-exl3/blob/24781209f2862a939cc21e01d256c943bd1a58a3/LICENSE) (SHA-256 `30b85b6b9659f2e78aa259f8faf5d920a68dee7c9ced3fa6dba1f19f2bc4fca1`).
+- [GLM-5.3-Flash-EXL3-91GB repository](https://huggingface.co/tekosML/GLM-5.3-Flash-EXL3-91GB/tree/fccd22498300804272b6eb7df8e3d4b0b4d4ee67) (MIT License, pinned commit `fccd22498300`).
 
 ### Qwen3.8-Flash-Next
 
@@ -140,8 +144,17 @@ Do not infer commercial permission from this short summary.
 
 ### DeepSeek-V4.1-Flash
 
-The 1017 checkpoint and its weights use the [MIT License](https://huggingface.co/turboderp/DeepSeek-V4.1-Flash-1017-exl3/blob/4a72d55980fd56672eec4f9aabdff239fc961a29/LICENSE) (`Copyright (c) 2023 DeepSeek`).
-The `LICENSE` file for the `1.68bpw` revision has SHA-256 `f2c6c602815669d292889e5be8c802f2ed950653b77999b1584e8e6aed25d040`.
+Verified DeepSeek-V4.1-Flash EXL3 packs carry the **MIT License** (`Copyright (c) 2023 DeepSeek`, inherited from upstream DeepSeek-V4.1-Flash).
+
+| Checkpoint | Checked immutable revision |
+|---|---|
+| `turboderp/DeepSeek-V4.1-Flash-1017-exl3` (`1.68bpw`) | `4a72d55980fd56672eec4f9aabdff239fc961a29` |
+| `tekosML/DeepSeek-V4.1-Flash-1214-EXL3-1.60bpw` | `4c50e518102133f3b071141087be2ba2f303ed09` (`4c50e518`) |
+
+Sources checked on 2026-12-14 and 2026-12-15:
+
+- [DeepSeek-V4.1-Flash 1017 `1.68bpw` license](https://huggingface.co/turboderp/DeepSeek-V4.1-Flash-1017-exl3/blob/4a72d55980fd56672eec4f9aabdff239fc961a29/LICENSE) (SHA-256 `f2c6c602815669d292889e5be8c802f2ed950653b77999b1584e8e6aed25d040`).
+- [DeepSeek-V4.1-Flash-1214-EXL3-1.60bpw repository](https://huggingface.co/tekosML/DeepSeek-V4.1-Flash-1214-EXL3-1.60bpw/tree/4c50e518102133f3b071141087be2ba2f303ed09) (MIT License, pinned commit `4c50e518`).
 
 ### Inkling 2 Mini
 

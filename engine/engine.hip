@@ -158,6 +158,7 @@ class Engine {
                                  "hc mix: fp16 high half of t only (CRUCIBLE_HC_MIX_HI default on, every HC read; =0 turns it off)");
     const bool streaming = explicit_policy.blocks != 0 || RowPolicyInt("CRUCIBLE_TUNE_ROWS", 1, 0, 1) != 0;
     Loader(dir).Load(m_, streaming);
+    token_classes_ = crucible::LoadLookupTokenClasses(dir, kVocab);
     try {
       qsa_pool_bf16_ = QsaPoolBf16FromEnv(m_.native_fp8_bf16);
     } catch (const std::invalid_argument& e) {
@@ -1238,6 +1239,7 @@ class Engine {
                   qsa_pool_bf16_, qsa_kv_layout_);
   }
   int Vocabulary() const { return kVocab; }
+  const crucible::LookupTokenClasses& TokenClasses() const { return token_classes_; }
   void Synchronize() const { HIP_OK(hipStreamSynchronize(0)); }
   // The host sleeps (100 us steps) until the work queued so far on stream 0 is done (sleep_wait.h, host lever H1);
   // a sync call after it returns at once, so the calling thread does not spin for a whole prefill launch.
@@ -2462,6 +2464,10 @@ class Engine {
 #ifdef QWEN4_MODEL_TARGET
     if (R <= kPackedRows)
       qwen4::LaunchF16RouterSplit4(L.moe.router, kExperts + 1, x_, kHidden, rlog_, kExperts + 1, R);
+    else
+#else
+    if (!NumericsExact() && R <= kPackedRows)
+      LaunchF16RouterSplit5(L.moe.router, kExperts + 1, x_, kHidden, rlog_, kExperts + 1, R);
     else
 #endif
     LaunchDense(L.moe.router, kExperts + 1, kHidden, x_, kHidden, rlog_, kExperts + 1, R);
@@ -4129,6 +4135,7 @@ class Engine {
   mutable crucible::HeadScreenWorkspace head_screen_ws_;
   mutable const Plans* head_screen_plan_ = nullptr;
   crucible::HeadScreenHint head_screen_hint_ = crucible::HeadScreenHint::kTopK;
+  crucible::LookupTokenClasses token_classes_;
   // The persistent R=1 path has the VALU HC arithmetic, so it is a numerics switch.
   bool use_pgdn_ = NumericsOn("CRUCIBLE_PERSISTENT_GDN");
   // Opt-in persistent 32-WG Qwen4 R=1 int8 HC fusion (CRUCIBLE_PERSISTENT_DECODE=1, bitwise equal).

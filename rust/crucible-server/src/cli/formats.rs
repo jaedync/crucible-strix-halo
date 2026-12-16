@@ -97,6 +97,9 @@ pub const DEEPSEEKV41_HEAD_DIM: i64 = 512;
 pub const DEEPSEEKV41_INDEX_HEAD_DIM: i64 = 128;
 pub const DEEPSEEKV41_SLIDING_WINDOW: i64 = 128;
 pub const DEEPSEEKV41_MAX_POSITION_EMBEDDINGS: i64 = 1_048_576;
+pub const DEEPSEEKV41_ENGRAM_MAX_NGRAM_SIZE: i64 = 4;
+pub const DEEPSEEKV41_ENGRAM_N_HEADS: i64 = 8;
+pub const DEEPSEEKV41_ENGRAM_HEAD_DIM: i64 = 256;
 
 /// Validated DeepSeek-V4.1-Flash (`deepseek_v41`) config.json fields used by CLI discovery and 128 GiB UMA memory fit.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -127,6 +130,9 @@ pub struct DeepseekV41Config {
     pub compress_ratios: Vec<i64>,
     pub kv_source_layer_ids: Vec<i64>,
     pub engram_layer_ids: Vec<i64>,
+    pub engram_max_ngram_size: i64,
+    pub engram_n_heads: i64,
+    pub engram_head_dim: i64,
     pub engram_compressed_vocab_size: i64,
     pub eos_token_ids: Vec<i64>,
     pub has_vision: bool,
@@ -169,6 +175,9 @@ impl DeepseekV41Config {
             compress_ratios,
             kv_source_layer_ids: vec![2, 8, 14, 20],
             engram_layer_ids: vec![1, 14],
+            engram_max_ngram_size: DEEPSEEKV41_ENGRAM_MAX_NGRAM_SIZE,
+            engram_n_heads: DEEPSEEKV41_ENGRAM_N_HEADS,
+            engram_head_dim: DEEPSEEKV41_ENGRAM_HEAD_DIM,
             engram_compressed_vocab_size: 99_092,
             eos_token_ids: vec![1],
             has_vision: with_vision,
@@ -180,6 +189,17 @@ impl DeepseekV41Config {
             return 0;
         }
         self.compress_ratios[layer_id as usize]
+    }
+
+    /// Concatenated Engram embedding width per token matching `DeepseekV41Geometry::EngramConcatDim`.
+    pub fn engram_concat_dim(&self) -> u64 {
+        if self.engram_max_ngram_size > 1 && self.engram_n_heads > 0 && self.engram_head_dim > 0 {
+            ((self.engram_max_ngram_size - 1) as u64)
+                .saturating_mul(self.engram_n_heads as u64)
+                .saturating_mul(self.engram_head_dim as u64)
+        } else {
+            0
+        }
     }
 }
 
@@ -1574,6 +1594,24 @@ pub fn deepseekv41_config(checkpoint: &Path) -> Result<DeepseekV41Config, String
             return Err(format!("deepseek_v41 engram_layer_id out of range: {lid}"));
         }
     }
+    let engram_max_ngram_size =
+        require_dsv41_int(text_cfg, "engram_max_ngram_size", DEEPSEEKV41_ENGRAM_MAX_NGRAM_SIZE)?;
+    let engram_n_heads = require_dsv41_int(text_cfg, "engram_n_heads", DEEPSEEKV41_ENGRAM_N_HEADS)?;
+    let engram_head_dim = require_dsv41_int(text_cfg, "engram_head_dim", DEEPSEEKV41_ENGRAM_HEAD_DIM)?;
+    if !(1..=8).contains(&engram_max_ngram_size)
+        || !(0..=128).contains(&engram_n_heads)
+        || !(0..=4096).contains(&engram_head_dim)
+    {
+        return Err("deepseek_v41 invalid engram geometry".into());
+    }
+    if !engram_layer_ids.is_empty() && (engram_max_ngram_size <= 1 || engram_n_heads <= 0) {
+        return Err(
+            "deepseek_v41 engram_layer_ids requires engram_max_ngram_size > 1 and engram_n_heads > 0".into(),
+        );
+    }
+    if engram_max_ngram_size > 1 && engram_n_heads > 0 && (engram_head_dim <= 0 || engram_head_dim % 32 != 0) {
+        return Err(format!("deepseek_v41 invalid engram_head_dim: {engram_head_dim}"));
+    }
     let engram_compressed_vocab_size = require_dsv41_int(text_cfg, "engram_compressed_vocab_size", 99_092)?;
     if engram_compressed_vocab_size <= 0 {
         return Err(format!("deepseek_v41 engram_compressed_vocab_size out of range: {engram_compressed_vocab_size}"));
@@ -1662,6 +1700,9 @@ pub fn deepseekv41_config(checkpoint: &Path) -> Result<DeepseekV41Config, String
         compress_ratios,
         kv_source_layer_ids,
         engram_layer_ids,
+        engram_max_ngram_size,
+        engram_n_heads,
+        engram_head_dim,
         engram_compressed_vocab_size,
         eos_token_ids,
         has_vision,

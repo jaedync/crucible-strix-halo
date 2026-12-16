@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc ad6c0e5116b1c78197e6067d145ea93c003d79824113baa52213afe64b030cea # shrinks to n_slots = 2, ops = [CodingTurn { session_idx: 1, tokens_k: 214, outcome: 0 }, CodingTurn { session_idx: 0, tokens_k: 200, outcome: 0 }, HelperBurst { count: 1, tokens: 1000 }, Tick(1), CodingTurn { session_idx: 0, tokens_k: 200, outcome: 0 }, HelperBurst { count: 1, tokens: 1000 }, CodingTurn { session_idx: 0, tokens_k: 200, outcome: 0 }, Tick(1), Tick(1), Tick(1)]

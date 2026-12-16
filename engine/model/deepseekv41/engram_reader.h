@@ -578,6 +578,12 @@ class EngramSsdTable {
     OpenImpl(ck.PathOf("ngram_embedding.safetensors"), &ck, cfg);
   }
 
+  void EnableRowCacheForTesting() {
+    if (io_ && !io_->cache) {
+      io_->cache = std::make_unique_for_overwrite<engram_detail::RawRowCache>();
+    }
+  }
+
  private:
   struct Shard {
     int fd = -1;
@@ -803,7 +809,7 @@ class EngramSsdTable {
       for (size_t i = 0; i < n; i += 32) {
         const float scale = s_lut[raw[n + i / strip * (p.cols / 32) + i % p.cols / 32]];
         for (size_t j = i; j < i + 32; ++j) {
-          // E4M3 * power of two is exact in BF16 across the F16 range.
+          // E4M3 * power of two is exact in IEEE FP16 across the F16 range.
           half[j] = crucible::exl3_host::F32ToHalfBits(w_lut[raw[j]] * scale);
           if ((half[j] & 0x7c00u) == 0x7c00u) throw std::runtime_error("deepseek_v41 engram: nonfinite wkv");
         }
@@ -831,13 +837,18 @@ class EngramSsdTable {
     }
   }
 
+  static bool CacheableRow(const LayerSlice& ls) noexcept {
+    return static_cast<size_t>(ls.head_dim) <= sizeof(engram_detail::RawRowCache::Row::weight) &&
+           static_cast<size_t>(ls.scale_cols) <= sizeof(engram_detail::RawRowCache::Row::scale);
+  }
+
   // Hint only the pages for one hash. Sequential read-ahead would fetch
   // unrelated rows from the large, sparsely accessed Engram table.
   bool AdviseRow(int layer_slot, int64_t row) const noexcept {
     if (!IsOpen() || layer_slot < 0 || static_cast<size_t>(layer_slot) >= layers_.size()) return false;
     const auto& ls = layers_[static_cast<size_t>(layer_slot)];
     if (row < 0 || row >= ls.rows) return false;
-    if (io_->cache && io_->cache->Find(layer_slot, row, nullptr)) return true;
+    if (io_->cache && CacheableRow(ls) && io_->cache->Find(layer_slot, row, nullptr)) return true;
     const auto advise = [&](int fd, uint64_t base, int width) {
       const auto offset = static_cast<off_t>(base + static_cast<uint64_t>(row) * width);
       io_->advice_calls.fetch_add(1, std::memory_order_relaxed);
@@ -857,14 +868,15 @@ class EngramSsdTable {
     if (row < 0 || row >= ls.rows) {
       throw std::out_of_range("deepseek_v41 engram: hash row out of range");
     }
-    engram_detail::RawRowCache::Row raw;
+    engram_detail::RawRowCache::Row raw{};
     uint8_t* wptr = raw.weight;
     uint8_t* sptr = raw.scale;
     std::vector<uint8_t> wide;
-    if (io_->cache && io_->cache->Find(layer_slot, row, &raw)) {
+    const bool cacheable = io_->cache && CacheableRow(ls);
+    if (cacheable && io_->cache->Find(layer_slot, row, &raw)) {
       io_->hits.fetch_add(1, std::memory_order_relaxed);
     } else {
-      if (static_cast<size_t>(ls.head_dim) > sizeof(raw.weight)) {
+      if (!CacheableRow(ls)) {
         // Wider, non-Flash geometries bypass the fixed-width cache.
         wide.resize(static_cast<size_t>(ls.head_dim) + ls.scale_cols);
         wptr = wide.data();
@@ -874,7 +886,7 @@ class EngramSsdTable {
       const uint64_t s_off = ls.scale_file_offset + static_cast<uint64_t>(row) * ls.scale_cols;
       PreadExact(ls.weight_fd, wptr, ls.head_dim, w_off, "embed.weight", io_.get());
       PreadExact(ls.scale_fd, sptr, ls.scale_cols, s_off, "embed.scale", io_.get());
-      if (io_->cache) io_->cache->Insert(layer_slot, row, raw);
+      if (io_->cache && wide.empty()) io_->cache->Insert(layer_slot, row, raw);
     }
     const float* e8_lut = F8E8M0Table();
     const float* e4_lut = F8E4M3FnTable();

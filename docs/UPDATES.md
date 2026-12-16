@@ -5,6 +5,13 @@ Releases page of this repository on GitHub. The file `VERSION` has the number of
 checkout. The server shows it at start, in `GET /v1/crucible/version`, and in `GET /v1/models`
 (`crucible_version`). `build/crucible --version` shows the server version.
 
+## Release numbering
+
+Crucible releases use `v0.<train>.<fix>`.
+
+- `<train>` increments (`v0.(N+1).0`) for a new model family or bundled plugin, a new public API capability, or a platform or ROCm floor change.
+- `<fix>` increments (`v0.N.(M+1)`) for bug fixes, hardening, single-family kernel speedups, small additive API fields, and documentation refreshes.
+
 ## Upgrade to the release bundle
 
 Each bundle release has two files:

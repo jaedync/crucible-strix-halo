@@ -805,8 +805,8 @@ __global__ void __launch_bounds__(256) HcQ8Wmma32MixKernel(
 #if !defined(QWEN4_MODEL_TARGET) && (!defined(MODULAR_BUILD) || defined(MODULAR_HC_TU))
 // Non-Qwen4 (Flash-Next) single-pass INT8 WMMA HC decode fast path (R = 1..32):
 // Replaces HcW2Kernel's 48-on-40 straggler spin-wait wave and cached weight loads with
-// coalesced LoadNT Dots -> Mid -> Mix kernels (42..62 VGPRs, 0 spills, 100% batch-invariant
-// WMMA arithmetic across all R = 1..32).
+// coalesced LoadNT Dots (skipping padded rows m >= M) -> Mid -> Mix kernels:
+// 0 spills and 0-ULP batch-invariant WMMA arithmetic across all R = 1..32.
 template <int ROW_TILES>
 __global__ void __launch_bounds__(128) HcQ8WmmaDotsKernel(
     const uint8_t* __restrict__ fnq, const uint8_t* __restrict__ upq, int M, const float* __restrict__ H, int R,
@@ -870,9 +870,15 @@ __global__ void __launch_bounds__(128) HcQ8WmmaDotsKernel(
   typedef unsigned U4 __attribute__((ext_vector_type(4)));
 
   auto load_grp = [&](int grp, uint4& q01, uint4& q23, _Float16& sc) {
-    q01 = LoadNT(qp_base + (grp * 4 + 0) * 16 + lane);
-    q23 = LoadNT(qp_base + (grp * 4 + 2) * 16 + lane);
-    sc = active ? sp[grp] : (_Float16)0;
+    if (active) {
+      q01 = LoadNT(qp_base + (grp * 4 + 0) * 16 + lane);
+      q23 = LoadNT(qp_base + (grp * 4 + 2) * 16 + lane);
+      sc = sp[grp];
+    } else {
+      q01 = {};
+      q23 = {};
+      sc = (_Float16)0;
+    }
   };
   auto split_pair = [&](uint4 qpair, uint4& qa, uint4& qb) {
     const uint32_t p0 = __shfl_xor(qpair.x, 16);

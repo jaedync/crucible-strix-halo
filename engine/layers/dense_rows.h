@@ -133,5 +133,126 @@ inline void LaunchDenseRowsDyn32(const __half* W, int O, const float* x, int ldx
                                  hipStream_t stream = 0) {
   DenseRowsDyn32Kernel<<<(O + 7) / 8, 256, 0, stream>>>(W, O, x, ldx, y, ldy, R);
 }
+#else
+// Flash-Next split-5 FP16 router GEMV (kHidden = 2560 = 5 * 512):
+// 2 output rows per block x 5 K-waves (320 threads -> 257 blocks = 6.4 WGs/CU on 40 CUs vs 65 blocks
+// for DenseRowsKernel), stages all 2560 RoundH-valued floats as 320 uint4 halves in LDS (5 KB/row),
+// issues 2 coalesced 512 B LoadNT(uint4)s per wave, and runs 0 inner loop barriers.
+__device__ __forceinline__ uint4 RouterFloat8ToHalfU4(const float* __restrict__ p) {
+  const float4 a = *reinterpret_cast<const float4*>(p);
+  const float4 b = *reinterpret_cast<const float4*>(p + 4);
+  return make_uint4(__builtin_bit_cast(uint32_t, __floats2half2_rn(a.x, a.y)),
+                    __builtin_bit_cast(uint32_t, __floats2half2_rn(a.z, a.w)),
+                    __builtin_bit_cast(uint32_t, __floats2half2_rn(b.x, b.y)),
+                    __builtin_bit_cast(uint32_t, __floats2half2_rn(b.z, b.w)));
+}
+
+template <int R_MAX>
+__global__ void __launch_bounds__(320) F16RouterSplit5Kernel(const __half* __restrict__ W, int O,
+                                                             const float* __restrict__ x, int ldx,
+                                                             float* __restrict__ y, int ldy, int R) {
+  constexpr int kRouterU4 = kHidden / 8;
+  static_assert(kHidden == 5 * 512 && kRouterU4 == 320 &&
+                (R_MAX == 1 || R_MAX == 2 || R_MAX == 3 || R_MAX == 4 || R_MAX == 8));
+  constexpr bool kExact = (R_MAX <= 4);
+  PublishWeights(W);
+  if constexpr (!kExact) {
+    const int first = int(blockIdx.x) * R_MAX;
+    x += size_t(first) * ldx;
+    y += size_t(first) * ldy;
+    R = min(R_MAX, R - first);
+  }
+  __shared__ union {
+    uint4 xs[R_MAX][320];
+    float partial[2][5][R_MAX];
+  } smem;
+
+  if constexpr (kExact) {
+#pragma unroll
+    for (int r = 0; r < R_MAX; ++r)
+      smem.xs[r][threadIdx.x] = RouterFloat8ToHalfU4(x + (size_t)r * ldx + threadIdx.x * 8);
+  } else {
+    for (int r = 0; r < R; ++r)
+      smem.xs[r][threadIdx.x] = RouterFloat8ToHalfU4(x + (size_t)r * ldx + threadIdx.x * 8);
+  }
+  __syncthreads();
+
+  const int wave = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int row_in_blk = wave >= 5 ? 1 : 0;
+  const int q_id = wave - row_in_blk * 5;
+  const int o = (kExact ? int(blockIdx.x) : int(blockIdx.y)) * 2 + row_in_blk;
+  const bool active = (o < O);
+
+  float acc[R_MAX];
+#pragma unroll
+  for (int r = 0; r < R_MAX; ++r) acc[r] = 0.f;
+
+  if (active) {
+    const int k_base = q_id * 512;
+    const __half* w_row = W + (size_t)o * kHidden + k_base + lane * 8;
+    const uint4 w0 = LoadNT(reinterpret_cast<const uint4*>(w_row));
+    const uint4 w1 = LoadNT(reinterpret_cast<const uint4*>(w_row + 256));
+    auto accum_f16 = [&](const uint4 w4, int local_k) {
+      const __half2* wh = reinterpret_cast<const __half2*>(&w4);
+#pragma unroll
+      for (int r = 0; r < R_MAX; ++r) {
+        if constexpr (!kExact) {
+          if (r >= R) break;
+        }
+        asm volatile("" ::: "memory");
+        const uint4 x4 = smem.xs[r][(local_k >> 3) + lane];
+        const __half2* xh = reinterpret_cast<const __half2*>(&x4);
+        float a = acc[r];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) a = Dot2(wh[i], xh[i], a);
+        acc[r] = a;
+      }
+    };
+    accum_f16(w0, k_base);
+    accum_f16(w1, k_base + 256);
+#pragma unroll
+    for (int r = 0; r < R_MAX; ++r) {
+      if constexpr (!kExact) {
+        if (r >= R) break;
+      }
+      acc[r] = WaveSum(acc[r]);
+    }
+  }
+  __syncthreads();
+  if (active && lane == 0) {
+#pragma unroll
+    for (int r = 0; r < R_MAX; ++r) {
+      if constexpr (!kExact) {
+        if (r >= R) break;
+      }
+      smem.partial[row_in_blk][q_id][r] = acc[r];
+    }
+  }
+  __syncthreads();
+  if (active && q_id == 0 && lane == 0) {
+#pragma unroll
+    for (int r = 0; r < R_MAX; ++r) {
+      if constexpr (!kExact) {
+        if (r >= R) break;
+      }
+      const float v = ((smem.partial[row_in_blk][0][r] + smem.partial[row_in_blk][1][r]) +
+                       (smem.partial[row_in_blk][2][r] + smem.partial[row_in_blk][3][r])) +
+                      smem.partial[row_in_blk][4][r];
+      y[(size_t)r * ldy + o] = v;
+    }
+  }
+}
+
+inline void LaunchF16RouterSplit5(const __half* W, int O, const float* x, int ldx, float* y, int ldy, int R,
+                                  hipStream_t stream = nullptr) {
+  const int blocks = (O + 1) / 2;
+  if (R <= 0) return;
+  if (R == 1) F16RouterSplit5Kernel<1><<<blocks, 320, 0, stream>>>(W, O, x, ldx, y, ldy, R);
+  else if (R == 2) F16RouterSplit5Kernel<2><<<blocks, 320, 0, stream>>>(W, O, x, ldx, y, ldy, R);
+  else if (R == 3) F16RouterSplit5Kernel<3><<<blocks, 320, 0, stream>>>(W, O, x, ldx, y, ldy, R);
+  else if (R == 4) F16RouterSplit5Kernel<4><<<blocks, 320, 0, stream>>>(W, O, x, ldx, y, ldy, R);
+  else F16RouterSplit5Kernel<8><<<dim3((R + 7) / 8, blocks), 320, 0, stream>>>(W, O, x, ldx, y, ldy, R);
+}
 #endif
 }  // namespace crucible

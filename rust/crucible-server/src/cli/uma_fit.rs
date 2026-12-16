@@ -1196,6 +1196,14 @@ mod tests {
         let fp = measure_checkpoint_with(&dir, true);
         assert_eq!(fp.weights_bytes, 4096 + 25600 * 6144 * 2 + 2 * 4 * 5120 * 4);
         assert_eq!(fp.ple_bytes, 0);
+        // Custom Engram geometry scales split projection bytes instead of using Flash defaults.
+        fs::write(
+            dir.join("config.json"),
+            r#"{"model_type":"deepseek_v41","text_config":{"engram_max_ngram_size":3,"engram_n_heads":4,"engram_head_dim":64}}"#,
+        )
+        .unwrap();
+        let fp_custom = measure_checkpoint_with(&dir, true);
+        assert_eq!(fp_custom.weights_bytes, 4096 + 25600 * (2 * 4 * 64) * 2 + 2 * 4 * 5120 * 4);
         fs::remove_dir_all(dir).unwrap();
     }
 
