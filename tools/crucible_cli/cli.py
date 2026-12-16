@@ -11,6 +11,7 @@ from .settings import UNSET
 DESCRIPTION = """Run Crucible on a Strix Halo machine.
 
   ./crucible setup    check the machine, download the pack, build, start the server, test it
+  ./crucible models   list supported models, disk sizes and RAM fit for this machine
   ./crucible doctor   check the machine and print the fix for each problem
   ./crucible start    start the server again after a stop or a restart
   ./crucible stop     stop the server that this tool started
@@ -150,6 +151,8 @@ def parser(repo=None):
     sa.add_argument("--start-timeout", type=int, default=3600)
     sub.add_parser("stop", help="stop the server")
     sub.add_parser("status", help="the server, the state folder and its writes today against the daily limit")
+    mo = sub.add_parser("models", help="list supported models and RAM fit")
+    mo.add_argument("--json", action="store_true", help="print the result as JSON")
     sv = sub.add_parser("service", help="the systemd user service")
     ssub = sv.add_subparsers(dest="service_cmd", required=True)
     si = ssub.add_parser("install", help="write the unit, enable it, start it")
@@ -376,6 +379,46 @@ def runtime_answer(args, host, s, repo):
     return "yes"
 
 
+def models_cmd(host, as_json=False):
+    """./crucible models [--json]: list curated multi-family checkpoints and host RAM fit."""
+    import json as _json
+    mem_kb = machine.memtotal_kb(host)
+    fit = machine.fit(mem_kb)
+    rows = []
+    for m in packs.CATALOG:
+        if mem_kb is None:
+            fits = "unknown"
+        elif fit is machine.FULL:
+            fits = "yes"
+        elif fit.supported:
+            fits = "yes" if m.min_ram_gb <= 96 else "no"
+        else:
+            fits = "no"
+        rows.append({
+            "alias": m.alias,
+            "family": m.family,
+            "display_name": m.display_name,
+            "repo": m.repo,
+            "revision": m.revision,
+            "bpw": m.bpw,
+            "min_ram_gb": m.min_ram_gb,
+            "ram_tier": m.ram_tier,
+            "fits": fits,
+            "disk_gb": m.disk_gb,
+            "license": m.license,
+            "modifiers": list(m.modifiers),
+        })
+    if as_json:
+        host.out(_json.dumps({"host_class": fit.name, "models": rows}, indent=2))
+        return 0
+    host.out(f"Host memory class: {fit.name}")
+    host.out(f"{'ALIAS':<16} {'FAMILY':<12} {'RAM':<22} {'FITS':<8} {'DISK':<8} REPO")
+    for r in rows:
+        repo_disp = r["repo"] if r["revision"] == "main" else f"{r['repo']}@{r['revision']}"
+        host.out(f"{r['alias']:<16} {r['family']:<12} {r['ram_tier']:<22} {r['fits']:<8} ~{r['disk_gb']:<4} GB {repo_disp}")
+    return 0
+
+
 def status(host, repo):
     """./crucible status: one line each for the server, the state folder and the SSD writes of today (the ledger)."""
     if not (Path(repo) / ".crucible/config.json").exists():
@@ -409,11 +452,13 @@ def main(argv=None, host=None, repo=None):
     from dataclasses import replace
     emit = host.out
     host = replace(host, out=lambda text: emit(output_text(repo, text)))
-    read_only = args.cmd == "doctor" or (args.cmd == "service" and args.service_cmd in ("status", "logs")) or (
+    read_only = args.cmd in ("doctor", "models") or (args.cmd == "service" and args.service_cmd in ("status", "logs")) or (
         args.cmd == "update" and args.check)
     if host.uid == 0 and not read_only:
         host.out("Run ./crucible without sudo. The server runs as your user.")
         return 2
+    if args.cmd == "models":
+        return models_cmd(host, as_json=args.json)
     if args.cmd == "doctor":
         if args.for_ == "start":
             return doctor.for_start(host, _settings(args, host, repo), quiet=args.quiet, as_json=args.json,

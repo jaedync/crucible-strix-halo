@@ -1,0 +1,102 @@
+"""Tests for the synced multi-family model catalog and `./crucible models` CLI."""
+import json
+import re
+import sys
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tools"))
+
+from dataclasses import replace
+
+from crucible_cli import cli, packs  # noqa: E402
+from crucible_cli.host import Host  # noqa: E402
+
+
+def _parse_rust_catalog():
+    src = (ROOT / "rust/crucible-server/src/cli/catalog.rs").read_text(encoding="utf-8")
+    _, body = src.split("pub const CATALOG:", 1)
+    body = body.split("];", 1)[0]
+    blocks = re.findall(r"CatalogEntry\s*\{(.*?)\n\s*\}", body, re.S)
+    entries = []
+    for block in blocks:
+        def str_field(name):
+            m = re.search(rf'\b{name}:\s*"([^"]*)"', block)
+            assert m, f"missing {name} in {block}"
+            return m.group(1)
+
+        def int_field(name):
+            m = re.search(rf'\b{name}:\s*(\d+)', block)
+            assert m, f"missing {name} in {block}"
+            return int(m.group(1))
+
+        def bool_field(name):
+            m = re.search(rf'\b{name}:\s*(true|false)', block)
+            assert m, f"missing {name} in {block}"
+            return m.group(1) == "true"
+
+        entries.append((
+            str_field("alias"),
+            str_field("family"),
+            str_field("display_name"),
+            str_field("repo"),
+            str_field("revision"),
+            str_field("bpw"),
+            int_field("min_ram_gb"),
+            str_field("ram_tier"),
+            int_field("disk_gb"),
+            str_field("license"),
+            bool_field("default_pick"),
+        ))
+    return entries
+
+
+class OnboardingCatalogTest(unittest.TestCase):
+    def test_python_and_rust_catalogs_are_in_sync(self):
+        rust_entries = _parse_rust_catalog()
+        py_entries = [
+            (
+                m.alias,
+                m.family,
+                m.display_name,
+                m.repo,
+                m.revision,
+                m.bpw,
+                m.min_ram_gb,
+                m.ram_tier,
+                m.disk_gb,
+                m.license,
+                m.default_pick,
+            )
+            for m in packs.CATALOG
+        ]
+        self.assertGreaterEqual(len(py_entries), 12)
+        self.assertEqual(py_entries, rust_entries)
+        self.assertEqual(set(packs.PACKS.keys()), {"4.05", "3.05", "4.18"})
+        self.assertEqual(packs.resolve_catalog("QWEN4").alias, "qwen4")
+        self.assertIsNone(packs.resolve_catalog("nonexistent-model"))
+
+    def test_cli_models_text_and_json_output(self):
+        lines = []
+        host = replace(Host.real(), out=lines.append)
+        code = cli.main(["models"], host=host)
+        self.assertEqual(code, 0)
+        text = "\n".join(lines)
+        self.assertNotIn("\u2014", text)
+        self.assertNotIn("\u2013", text)
+        for alias in ("qwen4", "flash-next", "inkling2", "glm5", "deepseek"):
+            self.assertIn(alias, text)
+
+        json_lines = []
+        host_json = replace(Host.real(), out=json_lines.append)
+        code = cli.main(["models", "--json"], host=host_json)
+        self.assertEqual(code, 0)
+        data = json.loads("\n".join(json_lines))
+        self.assertEqual(len(data["models"]), len(packs.CATALOG))
+        aliases = [m["alias"] for m in data["models"]]
+        self.assertEqual(aliases, [m.alias for m in packs.CATALOG])
+
+
+if __name__ == "__main__":
+    unittest.main()

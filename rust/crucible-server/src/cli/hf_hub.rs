@@ -2,21 +2,28 @@
 //! reusing the standard `~/.cache/huggingface/hub` layout (`models--<org>--<repo>/blobs/` + `snapshots/<commit>/` +
 //! `refs/<rev>`) without Python `huggingface_hub`.
 use super::http_fetch::{
-    self, build_agent, build_metadata_agent, get_bytes, hex_digest, percent_encode_segment, stream_resumable,
-    url_matches_hf_host, ResumeStatus,
+    self, build_agent, build_metadata_agent, get_bytes, hex_digest, percent_encode_segment, stream_resumable_with,
+    url_matches_hf_host, ResumeStatus, TransferHooks,
 };
 use crucible_chat::pyjson;
 use crucible_chat::Value;
 use sha2::{Digest, Sha256};
+use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
-use std::io::Read;
+use std::io::{Read, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 pub const DEFAULT_HF_ENDPOINT: &str = "https://huggingface.co";
+/// Safety headroom kept free on the target filesystem before starting a download (16 GiB).
+pub const DEFAULT_PULL_SPACE_RESERVE_BYTES: u64 = 16u64 << 30;
 const MAX_API_BYTES: u64 = 16 << 20;
 const MAX_SINGLE_FILE_BYTES: u64 = 64u64 << 30;
 const MAX_ENGRAM_FILE_BYTES: u64 = 256u64 << 30;
 const HASH_CHUNK_BYTES: usize = 1 << 20;
+const TTY_REFRESH_INTERVAL: Duration = Duration::from_millis(250);
+const LOG_REFRESH_INTERVAL: Duration = Duration::from_secs(15);
 
 /// Parsed Hugging Face model repository specification (`<org>/<repo>[@<rev>]`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -43,6 +50,11 @@ pub struct HfOptions {
     pub offline: bool,
     pub allow_insecure_local: bool,
     pub token: Option<String>,
+    pub limit_rate_bps: Option<u64>,
+    pub force_space: bool,
+    pub space_reserve_bytes: u64,
+    pub free_space_override: Option<u64>,
+    pub progress_tty_override: Option<bool>,
 }
 
 impl Default for HfOptions {
@@ -56,6 +68,284 @@ impl Default for HfOptions {
             offline: false,
             allow_insecure_local: false,
             token: std::env::var("HF_TOKEN").ok().filter(|s| !s.is_empty()),
+            limit_rate_bps: None,
+            force_space: false,
+            space_reserve_bytes: DEFAULT_PULL_SPACE_RESERVE_BYTES,
+            free_space_override: None,
+            progress_tty_override: None,
+        }
+    }
+}
+
+/// Query available non-root disk bytes on `path` (walking up to the nearest existing ancestor) via `statvfs`.
+pub fn available_disk_bytes(path: &Path) -> Result<u64, String> {
+    let mut probe = path;
+    while !probe.exists() {
+        let Some(parent) = probe.parent() else {
+            break;
+        };
+        if parent == probe {
+            break;
+        }
+        probe = parent;
+    }
+    let cpath = CString::new(probe.as_os_str().as_bytes())
+        .map_err(|_| format!("invalid path for statvfs: {}", probe.display()))?;
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: cpath is a valid NUL-terminated path and `st` is valid writable storage.
+    let rc = unsafe { libc::statvfs(cpath.as_ptr(), &mut st) };
+    if rc != 0 {
+        return Err(format!("statvfs {} failed: {}", probe.display(), std::io::Error::last_os_error()));
+    }
+    Ok((st.f_bavail as u64).saturating_mul(st.f_frsize as u64))
+}
+
+/// Verify that the filesystem holding `target_dir` has at least `remaining_bytes + reserve_bytes` free.
+pub fn check_download_space(
+    target_dir: &Path,
+    remaining_bytes: u64,
+    reserve_bytes: u64,
+    avail_override: Option<u64>,
+) -> Result<u64, String> {
+    let avail = match avail_override {
+        Some(v) => v,
+        None => available_disk_bytes(target_dir)?,
+    };
+    let needed = remaining_bytes.saturating_add(reserve_bytes);
+    if avail < needed {
+        let gib = (1u64 << 30) as f64;
+        return Err(format!(
+            "insufficient free disk space in {}: need {:.2} GiB ({:.2} GiB remaining download + {:.1} GiB safety reserve), only {:.2} GiB available. Free space, set HF_HUB_CACHE to another drive, or pass --force-space.",
+            target_dir.display(),
+            needed as f64 / gib,
+            remaining_bytes as f64 / gib,
+            reserve_bytes as f64 / gib,
+            avail as f64 / gib,
+        ));
+    }
+    Ok(avail)
+}
+
+/// Format an ETA from remaining bytes and average bytes per second.
+pub fn format_eta(remaining_bytes: u64, bytes_per_sec: f64) -> String {
+    if remaining_bytes == 0 {
+        return "0s".into();
+    }
+    if !bytes_per_sec.is_finite() || bytes_per_sec <= 1.0 {
+        return "--".into();
+    }
+    let secs = (remaining_bytes as f64 / bytes_per_sec).ceil() as u64;
+    if secs >= 3600 {
+        format!("{}h{:02}m", secs / 3600, (secs % 3600) / 60)
+    } else if secs >= 60 {
+        format!("{}m{:02}s", secs / 60, secs % 60)
+    } else {
+        format!("{secs}s")
+    }
+}
+
+/// Format a single clean download progress line (shared by TTY and non-TTY output).
+#[allow(clippy::too_many_arguments)]
+pub fn format_progress_line(
+    file_idx: usize,
+    total_files: usize,
+    file_name: &str,
+    file_done: u64,
+    file_total: u64,
+    overall_done: u64,
+    overall_total: u64,
+    speed_bps: f64,
+) -> String {
+    let file_pct = if file_total == 0 {
+        100.0
+    } else {
+        ((file_done.min(file_total) as f64) * 100.0 / (file_total as f64)).min(100.0)
+    };
+    let rem_overall = overall_total.saturating_sub(overall_done);
+    let eta = format_eta(rem_overall, speed_bps);
+    let speed_mbs = if speed_bps.is_finite() && speed_bps > 0.0 { speed_bps / 1e6 } else { 0.0 };
+    let base = format!(
+        "[{file_idx}/{total_files}] {file_name} | {:.2} / {:.2} GB ({file_pct:.1}%) | {speed_mbs:.1} MB/s | ETA {eta}",
+        file_done as f64 / 1e9,
+        file_total as f64 / 1e9,
+    );
+    if total_files > 1 && overall_total > 0 {
+        let ov_pct = ((overall_done.min(overall_total) as f64) * 100.0 / (overall_total as f64)).min(100.0);
+        format!("{base} | total {ov_pct:.1}%")
+    } else {
+        base
+    }
+}
+
+/// Live streaming download progress reporter (TTY single-line 4 Hz update vs clean non-TTY newline summaries).
+pub struct DownloadProgress {
+    is_tty: bool,
+    total_files: usize,
+    overall_total: u64,
+    overall_done: u64,
+    session_bytes: u64,
+    started: Instant,
+    last_tty_emit: Instant,
+    last_log_emit: Instant,
+    last_log_bucket: u8,
+    tty_active: bool,
+}
+
+impl DownloadProgress {
+    pub fn new(total_files: usize, overall_total: u64, already_done: u64, tty_override: Option<bool>) -> Self {
+        let is_tty = tty_override.unwrap_or_else(|| {
+            // SAFETY: querying isatty on stderr fd 2 has no preconditions.
+            unsafe { libc::isatty(libc::STDERR_FILENO) == 1 }
+        });
+        let now = Instant::now();
+        let start_pct = if overall_total == 0 {
+            100u8
+        } else {
+            ((already_done.min(overall_total) as f64 * 100.0) / overall_total as f64) as u8
+        };
+        Self {
+            is_tty,
+            total_files,
+            overall_total,
+            overall_done: already_done.min(overall_total),
+            session_bytes: 0,
+            started: now,
+            last_tty_emit: now.checked_sub(TTY_REFRESH_INTERVAL).unwrap_or(now),
+            last_log_emit: now,
+            last_log_bucket: start_pct / 10,
+            tty_active: false,
+        }
+    }
+
+    pub fn is_tty(&self) -> bool {
+        self.is_tty
+    }
+
+    pub fn speed_bps(&self) -> f64 {
+        let secs = self.started.elapsed().as_secs_f64();
+        if secs <= 1e-6 {
+            0.0
+        } else {
+            self.session_bytes as f64 / secs
+        }
+    }
+
+    /// Rewind accounted progress when a resumed download receives HTTP 200 and restarts from byte 0.
+    pub fn rewind(&mut self, bytes: u64) {
+        self.overall_done = self.overall_done.saturating_sub(bytes);
+    }
+
+    /// Record `delta` newly downloaded bytes and emit a progress update if the throttle allows.
+    pub fn on_chunk(
+        &mut self,
+        file_idx: usize,
+        file_name: &str,
+        file_done: u64,
+        file_total: u64,
+        delta: u64,
+        log: &mut dyn FnMut(&str),
+    ) {
+        self.overall_done = self.overall_done.saturating_add(delta).min(self.overall_total);
+        self.session_bytes = self.session_bytes.saturating_add(delta);
+        let now = Instant::now();
+        if self.is_tty {
+            if now.duration_since(self.last_tty_emit) >= TTY_REFRESH_INTERVAL {
+                self.last_tty_emit = now;
+                let line = format_progress_line(
+                    file_idx,
+                    self.total_files,
+                    file_name,
+                    file_done,
+                    file_total,
+                    self.overall_done,
+                    self.overall_total,
+                    self.speed_bps(),
+                );
+                let mut err = std::io::stderr().lock();
+                let _ = write!(err, "\r\x1b[2K{line}");
+                let _ = err.flush();
+                self.tty_active = true;
+            }
+        } else {
+            let pct = if self.overall_total == 0 {
+                100u8
+            } else {
+                ((self.overall_done as f64 * 100.0) / self.overall_total as f64) as u8
+            };
+            let bucket = pct / 10;
+            if bucket > self.last_log_bucket || now.duration_since(self.last_log_emit) >= LOG_REFRESH_INTERVAL {
+                self.last_log_bucket = bucket;
+                self.last_log_emit = now;
+                let line = format_progress_line(
+                    file_idx,
+                    self.total_files,
+                    file_name,
+                    file_done,
+                    file_total,
+                    self.overall_done,
+                    self.overall_total,
+                    self.speed_bps(),
+                );
+                log(&format!("  {line}"));
+            }
+        }
+    }
+
+    /// Mark a file complete (clears the in-place TTY line or logs completion in non-TTY mode).
+    pub fn finish_file(
+        &mut self,
+        file_idx: usize,
+        file_name: &str,
+        file_total: u64,
+        skipped: bool,
+        log: &mut dyn FnMut(&str),
+    ) {
+        if self.is_tty {
+            let line = format_progress_line(
+                file_idx,
+                self.total_files,
+                file_name,
+                file_total,
+                file_total,
+                self.overall_done,
+                self.overall_total,
+                self.speed_bps(),
+            );
+            let mut err = std::io::stderr().lock();
+            if skipped {
+                if self.tty_active {
+                    let _ = write!(err, "\r\x1b[2K");
+                }
+                let _ = writeln!(err, "  [{file_idx}/{}] {file_name} (cached)", self.total_files);
+            } else {
+                let _ = writeln!(err, "\r\x1b[2K{line}");
+            }
+            let _ = err.flush();
+            self.tty_active = false;
+        } else if skipped {
+            log(&format!("  [{file_idx}/{}] {file_name} ({file_total} bytes, cached)", self.total_files));
+        } else {
+            let line = format_progress_line(
+                file_idx,
+                self.total_files,
+                file_name,
+                file_total,
+                file_total,
+                self.overall_done,
+                self.overall_total,
+                self.speed_bps(),
+            );
+            log(&format!("  {line}"));
+        }
+    }
+
+    /// Flush a trailing newline if an error occurs while a TTY progress line is active.
+    pub fn abort_line(&mut self) {
+        if self.is_tty && self.tty_active {
+            let mut err = std::io::stderr().lock();
+            let _ = writeln!(err);
+            let _ = err.flush();
+            self.tty_active = false;
         }
     }
 }
@@ -215,7 +505,7 @@ fn numbered_shard(stem: &str) -> Option<(&str, usize, usize)> {
     Some((prefix, number.parse().ok()?, total.parse().ok()?))
 }
 
-fn check_snapshot(dir: &Path) -> Result<(), String> {
+pub fn check_snapshot(dir: &Path) -> Result<(), String> {
     let mut problems = Vec::new();
     if !nonempty(&dir.join("config.json")) && !nonempty(&dir.join("config.k8.json")) {
         problems.push("missing model config".into());
@@ -382,17 +672,55 @@ struct PullCtx<'a> {
     blobs_dir: &'a Path,
     token: Option<&'a str>,
     allow_insecure_local: bool,
+    limit_rate_bps: Option<u64>,
 }
 
-fn download_blob(ctx: &PullCtx<'_>, file: &RemoteFile, snapshot: &Path) -> Result<(), String> {
+/// Compute `(already_on_disk_bytes, remaining_download_bytes)` before downloading any file.
+fn estimate_remaining_bytes(files: &[RemoteFile], blobs_dir: &Path, snap_dir: &Path) -> (u64, u64) {
+    let mut have = 0u64;
+    let mut remaining = 0u64;
+    for file in files {
+        let blob_path = blobs_dir.join(&file.oid);
+        if blob_path.is_file() && fs::metadata(&blob_path).is_ok_and(|m| m.len() == file.size) {
+            have = have.saturating_add(file.size);
+            continue;
+        }
+        if file.lfs_sha256.is_some() {
+            let local = snap_dir.join(&file.path);
+            if local.symlink_metadata().is_ok_and(|m| m.is_file() && m.len() == file.size) {
+                have = have.saturating_add(file.size);
+                continue;
+            }
+        }
+        let tmp = blobs_dir.join(format!("{}.incomplete", file.oid));
+        let partial = fs::metadata(&tmp)
+            .ok()
+            .filter(|m| m.is_file() && m.len() <= file.size)
+            .map(|m| m.len())
+            .unwrap_or(0);
+        have = have.saturating_add(partial);
+        remaining = remaining.saturating_add(file.size.saturating_sub(partial));
+    }
+    (have, remaining)
+}
+
+/// Download or reuse one blob. Returns `Ok(true)` if reused from cache, `Ok(false)` if downloaded.
+fn download_blob(
+    ctx: &PullCtx<'_>,
+    file: &RemoteFile,
+    snapshot: &Path,
+    file_idx: usize,
+    progress: &mut DownloadProgress,
+    log: &mut dyn FnMut(&str),
+) -> Result<bool, String> {
     let blob_path = ctx.blobs_dir.join(&file.oid);
     if blob_path.is_file() && fs::metadata(&blob_path).is_ok_and(|m| m.len() == file.size) {
         if let Some(want) = &file.lfs_sha256 {
             if sha256_file(&blob_path)? == *want {
-                return Ok(());
+                return Ok(true);
             }
         } else {
-            return Ok(());
+            return Ok(true);
         }
     }
     // Standard caches use blob links. A copied snapshot can instead contain a regular file.
@@ -404,7 +732,7 @@ fn download_blob(ctx: &PullCtx<'_>, file: &RemoteFile, snapshot: &Path) -> Resul
             && sha256_file(&local)? == *want
         {
             fs::hard_link(&local, &blob_path).map_err(|e| format!("reuse {} failed: {e}", local.display()))?;
-            return Ok(());
+            return Ok(true);
         }
     }
     let url = format!("{}/{}/resolve/{}/{}", ctx.endpoint, ctx.spec.repo_id(), ctx.commit, encode_rel_path(&file.path));
@@ -419,23 +747,46 @@ fn download_blob(ctx: &PullCtx<'_>, file: &RemoteFile, snapshot: &Path) -> Resul
     if file.size == 0 {
         File::create(&tmp).map_err(|e| format!("create {} failed: {e}", tmp.display()))?;
     } else if existing_len < file.size {
-        stream_resumable(
-            ctx.agent,
-            &url,
-            file.size,
-            existing_len,
-            ctx.token,
-            ctx.allow_insecure_local,
-            |status| match status {
-                ResumeStatus::Partial206 => OpenOptions::new()
-                    .append(true)
-                    .open(&tmp)
-                    .map_err(|e| format!("open {} for resume failed: {e}", tmp.display())),
-                ResumeStatus::Full200 => {
-                    File::create(&tmp).map_err(|e| format!("create {} failed: {e}", tmp.display()))
+        let mut file_done = existing_len;
+        let rewound = std::cell::Cell::new(false);
+        let res = {
+            let mut on_bytes = |delta: u64| {
+                if rewound.replace(false) {
+                    file_done = 0;
+                    progress.rewind(existing_len);
                 }
-            },
-        )?;
+                file_done = file_done.saturating_add(delta);
+                progress.on_chunk(file_idx, &file.path, file_done, file.size, delta, log);
+            };
+            stream_resumable_with(
+                ctx.agent,
+                &url,
+                file.size,
+                existing_len,
+                ctx.token,
+                ctx.allow_insecure_local,
+                TransferHooks {
+                    limit_rate_bps: ctx.limit_rate_bps,
+                    on_bytes: Some(&mut on_bytes),
+                },
+                |status| match status {
+                    ResumeStatus::Partial206 => OpenOptions::new()
+                        .append(true)
+                        .open(&tmp)
+                        .map_err(|e| format!("open {} for resume failed: {e}", tmp.display())),
+                    ResumeStatus::Full200 => {
+                        if existing_len > 0 {
+                            rewound.set(true);
+                        }
+                        File::create(&tmp).map_err(|e| format!("create {} failed: {e}", tmp.display()))
+                    }
+                },
+            )
+        };
+        if let Err(err) = res {
+            progress.abort_line();
+            return Err(err);
+        }
     }
 
     let got_size = fs::metadata(&tmp).map_err(|e| format!("stat {} failed: {e}", tmp.display()))?.len();
@@ -455,7 +806,7 @@ fn download_blob(ctx: &PullCtx<'_>, file: &RemoteFile, snapshot: &Path) -> Resul
         }
     }
     fs::rename(&tmp, &blob_path).map_err(|e| format!("rename {} failed: {e}", blob_path.display()))?;
-    Ok(())
+    Ok(false)
 }
 
 fn link_snapshot_file(blob_path: &Path, snap_file: &Path, rel_path: &str) -> Result<(), String> {
@@ -516,20 +867,33 @@ pub fn resolve_or_pull(spec: &RepoSpec, opts: &HfOptions, log: &mut dyn FnMut(&s
         return Err(format!("HF repository {}@{} has no downloadable files", spec.repo_id(), spec.revision));
     }
     let total_bytes: u64 = files.iter().fold(0u64, |acc, f| acc.saturating_add(f.size));
-    log(&format!(
-        "crucible: pulling {}@{} ({} files, {:.2} GB) -> {}",
-        spec.repo_id(),
-        &commit[..12],
-        files.len(),
-        total_bytes as f64 / 1e9,
-        opts.cache_dir.display()
-    ));
-
     let model_dir = opts.cache_dir.join(spec.cache_folder_name());
     let blobs_dir = model_dir.join("blobs");
     let snaps_dir = model_dir.join("snapshots");
     let snap_dir = snaps_dir.join(&commit);
     let refs_dir = model_dir.join("refs");
+
+    // Pre-download statvfs free-space guard (fail closed before writing to disk).
+    let (already_have, remaining_bytes) = estimate_remaining_bytes(&files, &blobs_dir, &snap_dir);
+    if !opts.force_space && remaining_bytes > 0 {
+        check_download_space(
+            &opts.cache_dir,
+            remaining_bytes,
+            opts.space_reserve_bytes,
+            opts.free_space_override,
+        )?;
+    }
+
+    log(&format!(
+        "crucible: pulling {}@{} ({} files, {:.2} GB total, {:.2} GB remaining) -> {}",
+        spec.repo_id(),
+        &commit[..12],
+        files.len(),
+        total_bytes as f64 / 1e9,
+        remaining_bytes as f64 / 1e9,
+        opts.cache_dir.display()
+    ));
+
     fs::create_dir_all(&blobs_dir).map_err(|e| format!("mkdir {} failed: {e}", blobs_dir.display()))?;
     fs::create_dir_all(&snaps_dir).map_err(|e| format!("mkdir {} failed: {e}", snaps_dir.display()))?;
     fs::create_dir_all(&refs_dir).map_err(|e| format!("mkdir {} failed: {e}", refs_dir.display()))?;
@@ -543,10 +907,12 @@ pub fn resolve_or_pull(spec: &RepoSpec, opts: &HfOptions, log: &mut dyn FnMut(&s
         blobs_dir: &blobs_dir,
         token,
         allow_insecure_local: opts.allow_insecure_local,
+        limit_rate_bps: opts.limit_rate_bps,
     };
+    let mut progress = DownloadProgress::new(files.len(), total_bytes, already_have, opts.progress_tty_override);
     for (idx, file) in files.iter().enumerate() {
-        download_blob(&ctx, file, &snap_dir)?;
-        log(&format!("  [{}/{}] {} ({} bytes)", idx + 1, files.len(), file.path, file.size));
+        let skipped = download_blob(&ctx, file, &snap_dir, idx + 1, &mut progress, log)?;
+        progress.finish_file(idx + 1, &file.path, file.size, skipped, log);
     }
 
     let snap_stage = snaps_dir.join(format!(".{commit}.tmp.{}", std::process::id()));
@@ -795,6 +1161,9 @@ mod tests {
             offline: true,
             allow_insecure_local: false,
             token: None,
+            free_space_override: Some(100u64 << 30),
+            progress_tty_override: Some(false),
+            ..HfOptions::default()
         };
         let err = resolve_or_pull(&spec, &offline_opts, &mut |s| logs.push(s.to_string())).unwrap_err();
         assert!(err.contains("--offline"), "err={err}");
@@ -807,6 +1176,9 @@ mod tests {
             offline: false,
             allow_insecure_local: true,
             token: None,
+            free_space_override: Some(100u64 << 30),
+            progress_tty_override: Some(false),
+            ..HfOptions::default()
         };
         let snap = resolve_or_pull(&spec, &opts, &mut |s| logs.push(s.to_string())).unwrap();
         let _ = handle.join();
@@ -992,5 +1364,121 @@ mod tests {
         assert_eq!(resolve_or_pull(&spec, &offline_opts, &mut |_| {}).unwrap(), cached);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn space_guard_refuses_when_below_remaining_plus_16_gib_and_accounts_for_partial_blobs() {
+        let dir = std::env::temp_dir().join(format!("crucible-hf-space-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let commit = "d".repeat(40);
+        let cfg = br#"{"model_type":"qwen4_moe","hidden_size":2048}"#;
+        let payload = vec![0x55u8; 4096];
+        let payload_sha = hex_digest(&Sha256::digest(&payload));
+        let tree_json = format!(
+            r#"[
+              {{"type":"file","path":"config.json","size":{},"oid":"cfg"}},
+              {{"type":"file","path":"tokenizer.json","size":2,"oid":"tok"}},
+              {{"type":"file","path":"model.safetensors","size":{},"oid":"wt","lfs":{{"oid":"{payload_sha}","size":{}}}}}
+            ]"#,
+            cfg.len(),
+            payload.len(),
+            payload.len()
+        );
+        let mut routes = HashMap::new();
+        routes.insert(format!("/api/models/org/space/tree/{commit}?recursive=1"), tree_json.into_bytes());
+        routes.insert(format!("/org/space/resolve/{commit}/config.json"), cfg.to_vec());
+        routes.insert(format!("/org/space/resolve/{commit}/tokenizer.json"), b"{}".to_vec());
+        routes.insert(format!("/org/space/resolve/{commit}/model.safetensors"), payload.clone());
+
+        let spec = parse_repo_spec(&format!("org/space@{commit}")).unwrap();
+
+        // Fail closed when free space is below remaining + 16 GiB reserve (never fetches any blob).
+        let total_needed = cfg.len() as u64 + 2 + payload.len() as u64;
+        let (endpoint, handle) = spawn_mock_hf(routes.clone(), 1, true);
+        let low_opts = HfOptions {
+            endpoint,
+            cache_dir: dir.clone(),
+            offline: false,
+            allow_insecure_local: true,
+            free_space_override: Some(DEFAULT_PULL_SPACE_RESERVE_BYTES + total_needed - 1024),
+            progress_tty_override: Some(false),
+            ..HfOptions::default()
+        };
+        let err = resolve_or_pull(&spec, &low_opts, &mut |_| {}).unwrap_err();
+        let _ = handle.join();
+        assert!(err.contains("insufficient free disk space") && err.contains("16.0 GiB"), "err={err}");
+        assert!(!dir.join(spec.cache_folder_name()).exists());
+
+        // Pre-seed a partial .incomplete blob of 2048 bytes: remaining bytes drop by 2048,
+        // so the exact same available disk budget now passes the space guard and finishes cleanly.
+        let blobs_dir = dir.join(spec.cache_folder_name()).join("blobs");
+        fs::create_dir_all(&blobs_dir).unwrap();
+        fs::write(blobs_dir.join(format!("{payload_sha}.incomplete")), &payload[..2048]).unwrap();
+        let (endpoint, handle) = spawn_mock_hf(routes.clone(), 4, true);
+        let resumed_opts = HfOptions {
+            endpoint,
+            cache_dir: dir.clone(),
+            offline: false,
+            allow_insecure_local: true,
+            free_space_override: Some(DEFAULT_PULL_SPACE_RESERVE_BYTES + total_needed - 1024),
+            progress_tty_override: Some(false),
+            limit_rate_bps: Some(512 * 1024),
+            ..HfOptions::default()
+        };
+        let mut logs = Vec::new();
+        let snap = resolve_or_pull(&spec, &resumed_opts, &mut |s| logs.push(s.to_string())).unwrap();
+        let _ = handle.join();
+        assert!(snapshot_complete(&snap));
+        assert!(logs.iter().all(|l| !l.contains('\r') && !l.contains('\x1b')), "non-TTY logs had control chars: {logs:?}");
+        assert!(logs.iter().any(|l| l.contains("MB/s") && l.contains("ETA")), "missing progress summary: {logs:?}");
+
+        // --force-space also bypasses the guard cleanly on a fresh cache.
+        let dir2 = std::env::temp_dir().join(format!("crucible-hf-space-force-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir2);
+        fs::create_dir_all(&dir2).unwrap();
+        let (endpoint, handle) = spawn_mock_hf(routes, 4, true);
+        let force_opts = HfOptions {
+            endpoint,
+            cache_dir: dir2.clone(),
+            offline: false,
+            allow_insecure_local: true,
+            force_space: true,
+            free_space_override: Some(1024),
+            progress_tty_override: Some(false),
+            ..HfOptions::default()
+        };
+        let snap2 = resolve_or_pull(&spec, &force_opts, &mut |_| {}).unwrap();
+        let _ = handle.join();
+        assert!(snapshot_complete(&snap2));
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn progress_formatting_reports_gb_percent_speed_eta_and_total() {
+        assert_eq!(format_eta(0, 1e6), "0s");
+        assert_eq!(format_eta(1000, 0.0), "--");
+        assert_eq!(format_eta(45_000_000, 1_000_000.0), "45s");
+        assert_eq!(format_eta(125_000_000, 1_000_000.0), "2m05s");
+        assert_eq!(format_eta(3_660_000_000, 1_000_000.0), "1h01m");
+
+        let line = format_progress_line(
+            2,
+            5,
+            "model-00002-of-00005.safetensors",
+            2_500_000_000,
+            5_000_000_000,
+            7_500_000_000,
+            25_000_000_000,
+            50_000_000.0,
+        );
+        assert!(line.contains("[2/5] model-00002-of-00005.safetensors"), "{line}");
+        assert!(line.contains("2.50 / 5.00 GB (50.0%)"), "{line}");
+        assert!(line.contains("50.0 MB/s"), "{line}");
+        assert!(line.contains("ETA 5m50s"), "{line}");
+        assert!(line.contains("total 30.0%"), "{line}");
     }
 }

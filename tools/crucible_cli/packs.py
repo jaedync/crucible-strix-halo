@@ -30,6 +30,64 @@ PACKS = {
 }
 
 
+@dataclass(frozen=True)
+class CatalogModel:
+    """One verified checkpoint in the multi-family catalog (synced with rust/crucible-server/src/cli/catalog.rs)."""
+    alias: str
+    family: str
+    display_name: str
+    repo: str
+    revision: str
+    bpw: str
+    min_ram_gb: int
+    ram_tier: str
+    disk_gb: int
+    license: str
+    modifiers: tuple = ()
+    default_pick: bool = False
+
+    @property
+    def repo_display(self):
+        return self.repo if self.revision == "main" else f"{self.repo}@{self.revision}"
+
+
+CATALOG = (
+    CatalogModel("qwen4", "qwen4", "Qwen4-35B-A3B", "ProCreations/Qwen4-35B-A3B-EXL3-4.5bpw", "main",
+                 "4.5", 96, "96 to 128 GB", 39, "Apache-2.0", ("-canon", "MTP-7", "vision"), True),
+    CatalogModel("qwen4-hq", "qwen4", "Qwen4-35B-A3B", "heni86/Qwen4-35B-A3B-exl3-4.0bpw-hq", "main",
+                 "4.08 HQ", 96, "96 to 128 GB", 31, "Apache-2.0", ("-canon", "MTP-7", "vision"), False),
+    CatalogModel("qwen4-5.05", "qwen4", "Qwen4-35B-A3B", "ProCreations/Qwen4-35B-A3B-EXL3-5.05bpw", "main",
+                 "5.05", 96, "96 to 128 GB", 46, "Apache-2.0", ("-canon", "MTP-7", "vision"), False),
+    CatalogModel("flash-next", "flashnext", "Qwen3.8-Flash-Next", "turboderp/Qwen3.8-Flash-Next-exl3", "4.05bpw_h6_ng6",
+                 "4.05", 128, "128 GB", 110, "Qwen Community License 1.0", ("MTP-7", "vision"), True),
+    CatalogModel("flash-next-96g", "flashnext", "Qwen3.8-Flash-Next", "turboderp/Qwen3.8-Flash-Next-exl3", "3.05bpw_h5_ng5",
+                 "3.05", 96, "96 to 128 GB", 90, "Qwen Community License 1.0", ("MTP-7", "vision"), False),
+    CatalogModel("flash-next-4.18", "flashnext", "Qwen3.8-Flash-Next", "turboderp/Qwen3.8-Flash-Next-exl3", "4.18bpw_h6_ng8",
+                 "4.18", 128, "128 GB", 125, "Qwen Community License 1.0", ("MTP-7", "vision"), False),
+    CatalogModel("inkling2", "inkling2", "Inkling-2-Mini", "r0b0tlab/Inkling-2-Mini-EXL3-4.09bpw-SAGE-REXL3", "main",
+                 "4.09 SAGE", 96, "96 to 128 GB", 16, "Apache-2.0", ("DFlash2",), True),
+    CatalogModel("inkling2-5.10", "inkling2", "Inkling-2-Mini", "turboderp/Inkling-2-Mini-exl3", "sc_5.10bpw",
+                 "5.10", 96, "96 to 128 GB", 20, "Apache-2.0", ("DFlash2",), False),
+    CatalogModel("glm5", "glm5next", "GLM-5.3-Flash", "tekosML/GLM-5.3-Flash-EXL3-91GB", "main",
+                 "91 GB", 128, "128 GB", 98, "MIT", ("MTP-3", "vision"), True),
+    CatalogModel("glm5-2.60", "glm5next", "GLM-5.3-Flash", "turboderp/GLM-5.3-Flash-exl3", "sc_2.60bpw",
+                 "2.60", 128, "128 GB", 109, "MIT", ("MTP-3", "vision"), False),
+    CatalogModel("deepseek", "deepseekv41", "DeepSeek-V4.1-Flash", "tekosML/DeepSeek-V4.1-Flash-1214-EXL3-1.60bpw", "main",
+                 "1.60", 128, "128 GB + 189 GiB NVMe", 328, "MIT", ("NVMe Engram",), True),
+    CatalogModel("deepseek-1017", "deepseekv41", "DeepSeek-V4.1-Flash", "turboderp/DeepSeek-V4.1-Flash-1017-exl3", "1.68bpw",
+                 "1.68", 128, "128 GB + 189 GiB NVMe", 333, "MIT", ("NVMe Engram",), False),
+)
+
+CATALOG_BY_ALIAS = {m.alias: m for m in CATALOG}
+
+
+def resolve_catalog(alias):
+    """Look up a curated catalog entry by short alias (case-insensitive)."""
+    if not isinstance(alias, str):
+        return None
+    return CATALOG_BY_ALIAS.get(alias.strip().lower())
+
+
 def verify(ckpt):
     """Return (state, detail). state is missing, incomplete or ok."""
     ckpt = Path(ckpt)
