@@ -3,6 +3,35 @@
 Releases are numbered `v0.<train>.<fix>`. This file lists the newest release first.
 The same text is in the notes of each release on GitHub.
 
+## v0.44.32 (2026-12-16)
+
+### Draft timing counters
+
+- Exposed `draft_n`, `draft_n_accepted`, and `draft_rounds` in the response `timings` object across streaming and non-streaming completions (PR `#98`).
+- Emits these counters only when at least one speculative verification round runs (`draft_rounds > 0`).
+
+### Flash-Next solo decode kernel and draft-path optimizations
+
+- Added `F16RouterSplit5Kernel<1,2,3,4,8>` for Flash-Next routing (`1.18x` to `1.60x` faster router GEMV on `gfx1151`, `dy=0.000001`, `inv=0`).
+- Added a dead-row skip in `HcQ8WmmaDotsKernel` that preserves 0-ULP batch invariance across `R=1..32`.
+- Added VALU-halved `DraftQ2TileVecKernel`, single-workgroup `DraftQSelectTopBKernel` and `SelectRescoredPackets`, and a top-64 proposer fast path for `top_k == 0`.
+- Enabled front-order `mtp.fe` and `mtp.fh` (`176/176` dense matrices) and aligned Hadamard block fusion (`allow_fuse_in`).
+- Added list-spliced prompt lookup with `ByteLevel` vocabulary classification and calibrated `DraftCosts::Default()` for the `4.05 bpw` checkpoint.
+- Added regression tests for fence-glued `<tool_call>` tags across whole and streamed parsers.
+
+### Operational hardening and diagnostics
+
+- Fixed protected hot-large eviction order in `slot_lru` so active hot-large slots evict by oldest activity (`PROPTEST_CASES=10000`).
+- Required `model.safetensors.index.json` for numbered shards and required complete DeepSeek Engram tables during Hugging Face snapshot validation.
+- Added read-only NVMe SMART health checks (`nvme-health`) and optional `--nvme-read-check` sequential throughput checks to `crucible doctor`.
+- Guarded `engram_reader.h` wide-row cache indexing (verified under ASan and UBSan).
+- Added typed `SuffixError` handling in `modifiers.rs` and made DeepSeek Engram projection sizing config-driven.
+- Refreshed `docs/DEEPSEEK_V41_DESIGN.md`, `docs/THIRD_PARTY.md`, and the `docs/LONG_CONTEXT.md` anchor.
+
+### Release numbering policy
+
+- Documented the `v0.<train>.<fix>` semantic numbering policy in [Updates](docs/UPDATES.md#release-numbering).
+
 ## v0.44.31 (2026-12-15)
 
 ### Native DeepSeek-V4.1-Flash-1214 support
