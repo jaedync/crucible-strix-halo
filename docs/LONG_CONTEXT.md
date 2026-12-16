@@ -65,3 +65,36 @@ What the long configurations cost:
 
 More limits of this first version are in the [Changelog](../CHANGELOG.md) (v0.37.0, "Long context").
 The setup steps are in the [setup guide](QUICKSTART.md#option-a-long-context-yarn).
+
+## QSA KV cache quantization (`--kv-cache-dtype`)
+
+On Qwen4 MoE and Flash-Next checkpoints, `--kv-cache-dtype` (mapped to `CRUCIBLE_QSA_KV_QUANT`) sets the QSA K/V cache format:
+
+| Dtype | K / V format | Bytes per position | QSA KV RAM vs `fp16` | Recommended role |
+|---|---|---:|---:|---|
+| `fp16` (default) | FP16 K / FP16 V | `2,048` | baseline | Highest precision when memory allows |
+| `q8` | `Q8_0-g32` K / `Q8_0-g32` V | `1,088` | `-46.9%` | Recommended compressed floor for coding and tool use |
+| `q8-q4_1` | `Q8_0-g32` K / affine `Q4_1-g32` V | `864` | `-57.8%` (`-20.6%` vs `q8`) | Maximum concurrency and context capacity |
+
+`CRUCIBLE_EXACT=1` forces `fp16`.
+
+As of v0.44.32 (Dec 16, 2026, Radeon 8060S `gfx1151`, ROCm 10.2), an audit checked all `q8-q4_1` kernels and measured live `Qwen4-35B-A3B-EXL3-5.05bpw`:
+
+- Standalone GPU verification: `tests/qwen4/qsa_kv_quant_test.hip` passed on Qwen4 with `0` bit diffs across all `Q8-Q4_1` kernels (`Flash`, `UnionFlash`, `UnionStage4`, `UnionStage8`, decode, and fused tail).
+- Adversarial GPU oracle: negative-only V groups, `+350/-280` outliers, `pos0` up to `8,200`, and 3-slot and 4-slot `PackedQsaArgs` passed decode checks (`max_rel <= 6.99e-5` on Qwen4, `<= 6.91e-5` on Flash-Next).
+- Live `Qwen4-35B-A3B-EXL3-5.05bpw` teacher-forced top-20 KL versus `fp16`:
+
+| Prompt regime | Metric vs `fp16` | `q8` | `q8-q4_1` |
+|---|---|---:|---:|
+| Dense (`<= 2,048` tokens, 24 coding positions) | Top-1 agreement | `24/24` (`100.0%`) | `24/24` (`100.0%`) |
+| Dense (`<= 2,048` tokens, 24 coding positions) | Mean / median top-20 KL | `0.00523` / `0.000055` | `0.00599` / `0.000108` |
+| Sparse (`3,631` tokens, 12 coding positions) | Top-1 agreement | `12/12` (`100.0%`) | `12/12` (`100.0%`) |
+| Sparse (`3,631` tokens, 12 coding positions) | Mean / median top-20 KL | `0.00335` / `0.000398` | `0.00480` / `0.000806` |
+
+- Live `Qwen4-35B-A3B-EXL3-5.05bpw` 51-case Python expression-parser test (`T=0`, `max_tokens=4096`, non-thinking):
+  - `fp16`: `51/51` with default speculation and `51/51` with `spec=0`.
+  - `q8-q4_1`: `49/51` with default speculation (identical output MD5 across `--streams 3` and `--streams 4`) and `45/51` with `spec=0`.
+  - `q8`: `2/51` on this single greedy path due to one generated attribute-name typo (`_eval__BinOp`).
+  - Sparse `3,631`-token 64-token greedy completion: `fp16`, `q8`, and `q8-q4_1` produced the exact same output (`md5 b065e00d1af1`).
+
+All `q8-q4_1` kernels match the `Q4_1-g32` format to specification. The 4-bit V cache has about `2x` the median KL of `q8`. On long greedy (`T=0`) code generation, small KV quantization noise can flip an early token and select a different implementation. Use `fp16` or `q8` as the precision floor for coding workloads. Select `q8-q4_1` when session count or context length is the priority.
