@@ -113,9 +113,10 @@ void RunCase(const std::string& tag, bool use_exl3_vision, bool emit_dup, bool m
   test_util::BuildSyntheticCheckpoint(dir, opt);
 
   // 1. Load pure-host reference and GPU weights + vision weights + vision workspace.
+  // Copy cfg and vg by value because host_w is moved into DeepseekV41CpuModel below.
   DeepseekV41HostWeights host_w = LoadDeepseekV41HostCheckpoint(dir.string(), /*include_vision=*/true);
-  const DeepseekV41Config& cfg = host_w.cfg;
-  const DeepseekV41VisionGeometry& vg = cfg.vision;
+  const DeepseekV41Config cfg = host_w.cfg;
+  const DeepseekV41VisionGeometry vg = cfg.vision;
   const int H = cfg.geom.hidden_size;
 
   Dsv41DeviceWeights gpu_w = LoadDeepseekV41GpuWeights(dir.string(), /*include_dspark=*/true);
