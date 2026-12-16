@@ -245,8 +245,7 @@ class DoctorNvmeTest(unittest.TestCase):
         )
         self._add_sysfs_nvme(host, "nvme0", temps=(("Composite", 42000),))
         self._add_sysfs_nvme(host, "nvme1", temps=(("Composite", 78000),))
-        s = settings_mod.resolve(self.repo, host, ["--state-dir", str(state_dir)])
-        res = {r.id: r for r in doctor.run_checks(host, s, measure=False)}["nvme-health"]
+        res = self._run(host, state_dir=state_dir)["nvme-health"]
         self.assertEqual(res.status, "warn")
         self.assertIn("nvme1", res.detail)
         self.assertIn("/dev/nvme1", res.fix)
