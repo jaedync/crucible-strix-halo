@@ -2095,6 +2095,7 @@ mod tests {
         let open_parent = probe_tmp.join("open");
         std::fs::create_dir_all(&open_parent).unwrap();
         use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&probe_tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
         std::fs::set_permissions(&open_parent, std::fs::Permissions::from_mode(0o777)).unwrap();
         assert!(probe_live_state_dir(&open_parent.join("states")).is_err());
         let sym_parent = probe_tmp.join("sym-parent");
