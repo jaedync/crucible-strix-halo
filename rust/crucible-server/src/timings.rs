@@ -69,7 +69,8 @@ pub const DRAFT_TIMING_KEYS: [&str; 3] = ["draft_n", "draft_n_accepted", "draft_
 /// None when the engine did not report them (drafting off, no drafter, or a counter no backend can name). The
 /// gateway's `crucible_turn` line reports the same figures through draft_fields: each job of the turn keeps its
 /// step counters in draft_live (note_token), and the request's last job carries the engine's done event, so the
-/// counts of every job of the request add up once. A malformed draft_live omits them like metrics.py omits a
+/// counts of every job of the request add up once. A turn that ran no verification round (draft_n or draft_rounds
+/// zero) reports no keys, as final_decode_line does. A malformed draft_live omits them like metrics.py omits a
 /// malformed counter: a counter must never fail a request. draft_n_accepted is clamped to draft_n and to the
 /// tokens the client sees (docs invariant draft_n_accepted <= predicted_n).
 pub fn draft_counters(jobs: &[JobRef], event: &Dict, completion_count: i64) -> Option<Dict> {
@@ -104,6 +105,12 @@ pub fn draft_counters(jobs: &[JobRef], event: &Dict, completion_count: i64) -> O
     let draft_n = count("draft_proposed")?; // the engine's proposed count: absent on a turn that never drafted
     let mut draft_accepted = count("draft_accepted")?.min(draft_n);
     let draft_rounds = count("spec_rounds")?;
+    if draft_n == 0 || draft_rounds == 0 {
+        // Speculation enabled can end without a verification round (max_tokens 1, an immediate EOS, a lookup-only
+        // turn): the engine names zeros for it (engine/serve/batch_session.h). Omit the keys as final_decode_line
+        // (metrics_draft.rs) does, so llama-swap stores -1 rather than a 0.0% acceptance rate.
+        return None;
+    }
     if draft_accepted > completion_count {
         draft_accepted = completion_count.max(0);
     }

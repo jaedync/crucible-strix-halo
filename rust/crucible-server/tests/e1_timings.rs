@@ -266,3 +266,12 @@ fn draft_counters_omit_when_a_decoded_job_reported_nothing() {
     let cont = turn_with(&[("speculative", Value::Bool(true)), ("spec_rounds", Value::Int(2))]);
     assert!(draft_counters(&[first, cont], &done_event(Some((6, 4, 2))), 10).is_none());
 }
+
+/// Speculation enabled without a verification round (max_tokens 1, an immediate EOS, a lookup-only turn) gets no
+/// keys: the engine's zero counters must not become a 0.0% acceptance rate in the client.
+#[test]
+fn draft_counters_omit_a_turn_without_a_round() {
+    let jobs = [turn_with(&[("speculative", Value::Bool(true))])];
+    assert!(draft_counters(&jobs, &done_event(Some((0, 0, 0))), 1).is_none());
+    assert!(draft_counters(&jobs, &done_event(Some((3, 0, 0))), 5).is_none());
+}

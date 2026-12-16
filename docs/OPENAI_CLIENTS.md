@@ -95,10 +95,11 @@ Benchmark tools read the prompt and decode speeds from it.
 - `predicted_ms`: the time from the first generated token to the end of the reply.
 - `prompt_per_token_ms`, `prompt_per_second`, `predicted_per_token_ms`, `predicted_per_second`: the rates of
   these counts and times. A rate is `0` when its count or its time is `0`.
-- While speculative drafting works on the request, the object also has `draft_n` (the draft tokens it proposed),
-  `draft_n_accepted` (the tokens verification accepted) and `draft_rounds` (the verification rounds it ran).
-  `draft_n_accepted` never exceeds `draft_n` or `predicted_n`. A request that never drafted has none of these
-  three keys: `llama-swap` then stores `-1` and shows `-` instead of a 0.0% acceptance rate.
+- When the request ran at least one speculative verification round, the object also has `draft_n` (the draft tokens
+  it proposed), `draft_n_accepted` (the tokens verification accepted) and `draft_rounds` (the verification rounds it
+  ran). `draft_n_accepted` never exceeds `draft_n` or `predicted_n`. A request that never ran a verification round
+  has none of these three keys, even with drafting enabled: `llama-swap` then stores `-1` and shows `-` instead of
+  a 0.0% acceptance rate.
 
 The field is always on. A client that does not know it ignores it.
 

@@ -527,3 +527,125 @@ fn qwen4_response_wiring_selects_qwen4_tool_output() {
         assert_eq!(resp.flavor, flavor);
     }
 }
+
+// The draft counters on the wire (draft_n, draft_n_accepted, draft_rounds): native tests, the Python original has
+// none. They ride the finish() reply: the body's timings object, or the last SSE chunk of a stream.
+
+/// The job whose turn() is the scheduler's turn record of the request's wire.
+struct TurnJob(Value);
+
+impl crucible_server::traits::Job for TurnJob {
+    fn next_event(&self, _timeout: f64) -> crucible_server::error::Res<Option<Value>> {
+        Ok(None)
+    }
+    fn cancel(&self) {}
+    fn turn(&self) -> Value {
+        self.0.clone()
+    }
+}
+
+/// turn(submit 100.0, first 100.5, done 102.5): the clock timings() reads, with no draft counters on the turn.
+fn clock_job() -> crucible_server::traits::JobRef {
+    let mut t = Dict::new();
+    for (name, v) in [("t_submit", 100.0), ("t_first_token", 100.5), ("t_done", 102.5)] {
+        t.insert(name.into(), Value::Float(v));
+    }
+    let job: crucible_server::traits::JobRef = Arc::new(TurnJob(Value::Dict(t)));
+    job
+}
+
+/// The done event of a speculative request whose counters the engine reported (three tokens, two rounds).
+const SPEC_DONE: &str =
+    r#"{"event": "done", "finish_reason": "length", "cached_tokens": 0, "draft_proposed": 4, "draft_accepted": 3, "spec_steps": 2}"#;
+
+/// The SSE chunks the response wrote (skipping the status line, headers and [DONE]).
+fn sse_chunks(out: &Arc<Mutex<Vec<u8>>>) -> Vec<Dict> {
+    let text = String::from_utf8(out.lock().unwrap().clone()).unwrap();
+    text.lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .filter(|body| *body != "[DONE]")
+        .map(d)
+        .collect()
+}
+
+/// The three draft counters of a timings object (ints, never floats).
+fn draft_of(timings: &Dict) -> (i64, i64, i64) {
+    let n = |key: &str| match timings.get(key) {
+        Some(Value::Int(v)) => *v,
+        other => panic!("{key}: {other:?}"),
+    };
+    (n("draft_n"), n("draft_n_accepted"), n("draft_rounds"))
+}
+
+/// A speculative reply of three tokens: the finish event's counters, invariants held (accepted 3 <= predicted 3).
+fn spec_tokens(w: &mut Wire, s: &crucible_server::service::Service, resp: &mut CompletionResponse) {
+    for id in [4, 5, 6] {
+        resp.token(w, s, id, Value::Null).unwrap();
+    }
+}
+
+/// A non-streaming reply carries the three draft fields inside its timings object (llama-swap's contract).
+#[test]
+fn draft_counters_ride_a_non_streaming_reply() {
+    let (s, _) = service(FakeBackend::new(Value::Null), FakeTokenizer::new(vec![]), named("crucible"));
+    let r = validate(r#"{"prompt": [1, 2, 3], "max_tokens": 3}"#, "completion", &opts("crucible")).unwrap();
+    let (mut w, out) = wire();
+    w.jobs.push(clock_job());
+    let mut resp = CompletionResponse::new(&s, &r, &[1, 2, 3], None).unwrap();
+    spec_tokens(&mut w, &s, &mut resp);
+    resp.finish(&mut w, &s, &d(SPEC_DONE)).unwrap();
+    let body = sent_body(&out);
+    let Some(Value::Dict(timings)) = body.get("timings") else { panic!("no timings dict: {body:?}") };
+    assert_eq!(draft_of(timings), (4, 3, 2));
+    assert!(matches!(timings.get("predicted_n"), Some(Value::Int(3))));
+}
+
+/// A stream with stream_options.include_usage carries them in the timings of the usage chunk.
+#[test]
+fn draft_counters_ride_the_usage_chunk() {
+    let (s, _) = service(FakeBackend::new(Value::Null), FakeTokenizer::new(vec![]), named("crucible"));
+    let mut r = validate(r#"{"prompt": [1, 2, 3], "max_tokens": 3, "stream": true}"#, "completion", &opts("crucible")).unwrap();
+    r.include_usage = true;
+    let (mut w, out) = wire();
+    w.jobs.push(clock_job());
+    let mut resp = CompletionResponse::new(&s, &r, &[1, 2, 3], None).unwrap();
+    spec_tokens(&mut w, &s, &mut resp);
+    resp.finish(&mut w, &s, &d(SPEC_DONE)).unwrap();
+    let usage = sse_chunks(&out).into_iter().rev().find(|c| c.contains_key("usage")).expect("the usage chunk");
+    let Some(Value::Dict(timings)) = usage.get("timings") else { panic!("no timings on the usage chunk: {usage:?}") };
+    assert_eq!(draft_of(timings), (4, 3, 2));
+}
+
+/// A stream without include_usage carries them in the timings of the finish-reason chunk.
+#[test]
+fn draft_counters_ride_the_finish_chunk() {
+    let (s, _) = service(FakeBackend::new(Value::Null), FakeTokenizer::new(vec![]), named("crucible"));
+    let r = validate(r#"{"prompt": [1, 2, 3], "max_tokens": 3, "stream": true}"#, "completion", &opts("crucible")).unwrap();
+    let (mut w, out) = wire();
+    w.jobs.push(clock_job());
+    let mut resp = CompletionResponse::new(&s, &r, &[1, 2, 3], None).unwrap();
+    spec_tokens(&mut w, &s, &mut resp);
+    resp.finish(&mut w, &s, &d(SPEC_DONE)).unwrap();
+    let last = sse_chunks(&out).into_iter().rev().find(|c| c.contains_key("timings")).expect("the timings chunk");
+    let Some(Value::Dict(timings)) = last.get("timings") else { panic!("no timings dict") };
+    assert_eq!(draft_of(timings), (4, 3, 2));
+    assert!(last.contains_key("choices"));
+}
+
+/// A reply whose request ran without drafting keeps the nine llama.cpp fields and names none of the draft keys.
+#[test]
+fn a_plain_reply_keeps_the_nine_fields() {
+    let (s, _) = service(FakeBackend::new(Value::Null), FakeTokenizer::new(vec![]), named("crucible"));
+    let r = validate(r#"{"prompt": [1, 2, 3], "max_tokens": 3}"#, "completion", &opts("crucible")).unwrap();
+    let (mut w, out) = wire();
+    w.jobs.push(clock_job());
+    let mut resp = CompletionResponse::new(&s, &r, &[1, 2, 3], None).unwrap();
+    spec_tokens(&mut w, &s, &mut resp);
+    let plain = d(r#"{"event": "done", "finish_reason": "length", "cached_tokens": 0}"#);
+    resp.finish(&mut w, &s, &plain).unwrap();
+    let body = sent_body(&out);
+    let Some(Value::Dict(timings)) = body.get("timings") else { panic!("no timings dict: {body:?}") };
+    assert!(timings.get("draft_n").is_none());
+    assert!(timings.get("draft_n_accepted").is_none());
+    assert!(timings.get("draft_rounds").is_none());
+}
