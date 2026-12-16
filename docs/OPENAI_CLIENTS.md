@@ -95,7 +95,7 @@ Benchmark tools read the prompt and decode speeds from it.
 - `predicted_ms`: the time from the first generated token to the end of the reply.
 - `prompt_per_token_ms`, `prompt_per_second`, `predicted_per_token_ms`, `predicted_per_second`: the rates of
   these counts and times. A rate is `0` when its count or its time is `0`.
-- When the request ran at least one speculative verification round, the object includes `draft_n`, `draft_n_accepted`, and `draft_rounds`.
+- When a request runs at least one speculative verification round, the object includes `draft_n`, `draft_n_accepted`, and `draft_rounds`.
   `draft_n` counts proposed draft tokens, `draft_n_accepted` counts accepted tokens, and `draft_rounds` counts verification rounds.
   `draft_n_accepted` never exceeds `draft_n` or `predicted_n`.
   If a request runs zero verification rounds, the object omits all three keys even when drafting is enabled.

@@ -746,7 +746,7 @@ def _kelvin_or_celsius(val):
         return None
     try:
         num = float(val)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     if not math.isfinite(num) or num <= 0:
         return None

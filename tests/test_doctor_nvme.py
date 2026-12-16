@@ -230,6 +230,7 @@ class DoctorNvmeTest(unittest.TestCase):
         self.assertIsNone(doctor._kelvin_or_celsius(True))
         self.assertIsNone(doctor._kelvin_or_celsius(float("nan")))
         self.assertIsNone(doctor._kelvin_or_celsius(float("inf")))
+        self.assertIsNone(doctor._kelvin_or_celsius(10**400))
         self.assertIsNone(doctor._safe_nonneg_int(float("inf")))
         self.assertIsNone(doctor._safe_nonneg_int(float("-inf")))
         self.assertIsNone(doctor._safe_nonneg_int(float("nan")))
