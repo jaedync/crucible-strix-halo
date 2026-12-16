@@ -14,8 +14,7 @@ The same text is in the notes of each release on GitHub.
 
 - Added `F16RouterSplit5Kernel<1,2,3,4,8>` for Flash-Next routing (`1.18x` to `1.60x` faster router GEMV on `gfx1151`, `dy=0.000001`, `inv=0`).
 - Added a dead-row skip in `HcQ8WmmaDotsKernel` that preserves 0-ULP batch invariance across `R=1..32`.
-- Added VALU-halved `DraftQ2TileVecKernel`, single-workgroup `DraftQSelectTopBKernel` and `SelectRescoredPackets`, and a top-64 proposer fast path for `top_k == 0`.
-- Enabled front-order `mtp.fe` and `mtp.fh` (`176/176` dense matrices) and aligned Hadamard block fusion (`allow_fuse_in`).
+- Added a top-64 proposer fast path for unrestricted sampling (`top_k == 0`) while keeping exact full-vocabulary target verification.
 - Added list-spliced prompt lookup with `ByteLevel` vocabulary classification and calibrated `DraftCosts::Default()` for the `4.05 bpw` checkpoint.
 - Added regression tests for fence-glued `<tool_call>` tags across whole and streamed parsers.
 
