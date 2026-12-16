@@ -226,13 +226,13 @@ add_test(NAME deepseekv41_stream_loader_test COMMAND deepseekv41_stream_loader_t
 
 add_executable(deepseekv41_dspark_test tests/deepseekv41/test_deepseekv41_dspark.cc)
 target_include_directories(deepseekv41_dspark_test PRIVATE "${CMAKE_SOURCE_DIR}")
-target_link_libraries(deepseekv41_dspark_test PRIVATE crucible_host Threads::Threads)
+target_link_libraries(deepseekv41_dspark_test PRIVATE crucible_host crucible_constraint Threads::Threads)
 target_compile_options(deepseekv41_dspark_test PRIVATE -O2 -UNDEBUG)
 add_test(NAME deepseekv41_dspark_test COMMAND deepseekv41_dspark_test)
 
 add_executable(deepseekv41_prefix_cache_test tests/deepseekv41/test_deepseekv41_prefix_cache.cc)
 target_include_directories(deepseekv41_prefix_cache_test PRIVATE "${CMAKE_SOURCE_DIR}")
-target_link_libraries(deepseekv41_prefix_cache_test PRIVATE crucible_host Threads::Threads)
+target_link_libraries(deepseekv41_prefix_cache_test PRIVATE crucible_host crucible_constraint Threads::Threads)
 target_compile_options(deepseekv41_prefix_cache_test PRIVATE -O2 -UNDEBUG)
 add_test(NAME deepseekv41_prefix_cache_test COMMAND deepseekv41_prefix_cache_test)
 
@@ -702,7 +702,7 @@ add_library(crucible_plugin_deepseekv41_host SHARED
   engine/ffi/deepseekv41_backend.cc
 )
 target_compile_options(crucible_plugin_deepseekv41_host PRIVATE -O2 -g -fPIC -fvisibility=hidden)
-target_link_libraries(crucible_plugin_deepseekv41_host PRIVATE crucible_host Threads::Threads)
+target_link_libraries(crucible_plugin_deepseekv41_host PRIVATE crucible_host crucible_constraint Threads::Threads)
 target_link_options(crucible_plugin_deepseekv41_host PRIVATE
   "-Wl,--version-script=${CMAKE_SOURCE_DIR}/engine/ffi/plugin_v1.map"
 )
@@ -732,11 +732,13 @@ add_custom_command(
           "${DEEPSEEKV41_KERNELS_OBJ}"
           -Wl,--start-group
           "$<TARGET_FILE:crucible_host>"
+          "$<TARGET_FILE:crucible_constraint>"
+          "$<TARGET_FILE:crucible_xgr_core>"
           -Wl,--end-group
           "-Wl,--version-script=${CMAKE_SOURCE_DIR}/engine/ffi/plugin_v1.map"
           ${CRUCIBLE_LINK_RPATH} -pthread
           -o "${CRUCIBLE_PLUGIN_DEEPSEEKV41_SO}"
-  DEPENDS crucible_plugin_v1_deepseekv41_obj crucible_c_api crucible_deepseekv41_ffi crucible_deepseekv41_kernels crucible_host
+  DEPENDS crucible_plugin_v1_deepseekv41_obj crucible_c_api crucible_deepseekv41_ffi crucible_deepseekv41_kernels crucible_host crucible_constraint crucible_xgr_core
           "${DEEPSEEKV41_FFI_OBJ}" "${DEEPSEEKV41_KERNELS_OBJ}"
           "${CMAKE_SOURCE_DIR}/engine/ffi/plugin_v1.map"
           $<TARGET_OBJECTS:crucible_plugin_v1_deepseekv41_obj> $<TARGET_OBJECTS:crucible_c_api>

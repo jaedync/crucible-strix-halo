@@ -8,13 +8,17 @@
 #include "synthetic_ckpt.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
+#include <map>
 #include <memory>
 #include <string>
+#include <thread>
 #include <unistd.h>
 #include <vector>
 
@@ -492,6 +496,242 @@ static void RunMultiTokenToolCase(const std::string& ckpt_dir) {
   }
 }
 
+// Writes a valid 256-token ByteLevel tokenizer.json for synthetic DeepSeek-V4.1 checkpoints.
+// Token layout: 0=BOS, 1=EOS (stop), 2=PAD, 3=</think>, 4=｜DSML｜, 5..98=printable ASCII 0x21..0x7e,
+// 99=space (Ġ), 100=newline (Ċ), 101..255=2-char ASCII pairs.
+static std::map<char, int> WriteSyntheticDsv41Tokenizer(const fs::path& ckpt_dir, std::vector<std::string>& id_to_text) {
+  std::map<char, int> ascii_id;
+  id_to_text.assign(256, "");
+  auto esc = [](const std::string& s) {
+    std::string out = "\"";
+    for (unsigned char c : s) {
+      if (c == '"' || c == '\\') { out += '\\'; out += static_cast<char>(c); }
+      else out += static_cast<char>(c);
+    }
+    out += '"';
+    return out;
+  };
+  const std::vector<std::pair<int, std::string>> added = {
+      {0, "<\xef\xbd\x9c" "begin\xe2\x96\x81of\xe2\x96\x81sentence\xef\xbd\x9c>"},
+      {1, "<\xef\xbd\x9c" "end\xe2\x96\x81of\xe2\x96\x81sentence\xef\xbd\x9c>"},
+      {2, "<\xef\xbd\x9c\xe2\x96\x81pad\xe2\x96\x81\xef\xbd\x9c>"},
+      {3, "</think>"},
+      {4, "\xef\xbd\x9c" "DSML\xef\xbd\x9c"},
+  };
+  std::string vocab_json = "{";
+  bool first = true;
+  auto add_tok = [&](int id, const std::string& tok, const std::string& decoded) {
+    if (!first) vocab_json += ",";
+    first = false;
+    vocab_json += esc(tok) + ":" + std::to_string(id);
+    id_to_text[static_cast<size_t>(id)] = decoded;
+  };
+  for (const auto& [id, tok] : added) add_tok(id, tok, tok);
+  int next_id = 5;
+  for (int ch = 0x21; ch <= 0x7e; ++ch) {
+    std::string s(1, static_cast<char>(ch));
+    ascii_id[static_cast<char>(ch)] = next_id;
+    add_tok(next_id++, s, s);
+  }
+  ascii_id[' '] = next_id;
+  add_tok(next_id++, "\xc4\xa0", " ");
+  ascii_id['\n'] = next_id;
+  add_tok(next_id++, "\xc4\x8a", "\n");
+  for (int a = 0; next_id < 256; ++a) {
+    std::string s;
+    s += static_cast<char>('a' + (a / 26));
+    s += static_cast<char>('a' + (a % 26));
+    add_tok(next_id++, s, s);
+  }
+  vocab_json += "}";
+
+  std::string added_json = "[";
+  for (size_t i = 0; i < added.size(); ++i) {
+    if (i > 0) added_json += ",";
+    added_json += "{\"id\":" + std::to_string(added[i].first) + ",\"content\":" + esc(added[i].second) +
+                  ",\"single_word\":false,\"lstrip\":false,\"rstrip\":false,\"normalized\":false,\"special\":true}";
+  }
+  added_json += "]";
+
+  std::ofstream out(ckpt_dir / "tokenizer.json");
+  out << "{\"version\":\"1.0\",\"added_tokens\":" << added_json
+      << ",\"model\":{\"type\":\"BPE\",\"vocab\":" << vocab_json << ",\"merges\":[]}}";
+  return ascii_id;
+}
+
+static void RunLogprobsAndConstraintCase(const std::string& ckpt_dir) {
+  std::vector<std::string> id_to_text;
+  const auto ascii = WriteSyntheticDsv41Tokenizer(ckpt_dir, id_to_text);
+  auto encode_ascii = [&](const std::string& s) {
+    std::vector<int> ids;
+    for (char c : s) ids.push_back(ascii.at(c));
+    return ids;
+  };
+
+  crucible::ffi::LoadConfig lc;
+  lc.checkpoint = ckpt_dir;
+  lc.context = 128;
+  lc.prefill_rows = 16;
+  lc.mtp_window = 128;
+  auto eng = std::make_unique<crucible::ffi::deepseekv41::DeepseekV41HostEngine>(lc);
+  crucible::ffi::SessionConfig sc;
+  sc.slots = 1;
+  sc.cache_mib = 0;
+
+  // 1. Exact top_logprobs (FP64 log_softmax parity + pre-penalty invariance).
+  {
+    auto hw = LoadDeepseekV41HostCheckpoint(ckpt_dir);
+    DeepseekV41CpuModel ref_model(std::move(hw), 128);
+    DeepseekV41CpuState ref_st = ref_model.CreateState();
+    const std::vector<int> prompt{11, 23, 37, 53};
+    const std::vector<float> raw_logits = ref_model.Forward(prompt, ref_st, false);
+    const auto expected_lp = crucible::TopLogprobs(raw_logits, 10);
+
+    auto sess = eng->CreateSession(sc);
+    crucible::ffi::OpenRequest req;
+    req.ids = prompt;
+    req.max_tokens = 1;
+    req.temperature = 0.0;
+    req.presence_penalty = 1.5;  // Must NOT alter reported top_logprobs!
+    req.top_logprobs = 10;
+    CHECK(sess->Open(1, req).size() == 1u);
+    auto evs = sess->Prefill(1, {}, 0, {});
+    bool saw_tok = false;
+    for (const auto& ev : evs) {
+      if (ev.kind == CRUCIBLE_EVENT_TOKEN) {
+        saw_tok = true;
+        CHECK(ev.logprobs.size() == 10u);
+        for (size_t i = 0; i < 10; ++i) {
+          CHECK(ev.logprobs[i].id == expected_lp[i].id);
+          CHECK(std::fabs(ev.logprobs[i].logprob - expected_lp[i].logprob) <= 1e-6f);
+        }
+      }
+    }
+    CHECK(saw_tok);
+  }
+
+  // Helper to open a constrained request while polling past constraint_pending (as Rust batch scheduler does).
+  auto open_wait = [](crucible::ffi::SessionBackend& sess, uint64_t rid, const crucible::ffi::OpenRequest& req) {
+    for (int attempt = 0; attempt < 250; ++attempt) {
+      try {
+        return sess.Open(rid, req);
+      } catch (const crucible::ffi::Failure& f) {
+        if (std::string(f.what()).rfind("constraint_pending", 0) == 0) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(20));
+          continue;
+        }
+        throw;
+      }
+    }
+    throw std::runtime_error("timed out waiting for constraint compilation");
+  };
+
+  auto run_constrained = [&](const crucible::ffi::OpenRequest& req, bool use_spec,
+                             std::optional<crucible::ConstraintCounts>& out_counts) {
+    auto sess = eng->CreateSession(sc);
+    CHECK(open_wait(*sess, 1, req).size() == 1u);
+    std::vector<int> toks;
+    bool done = false;
+    auto ingest = [&](const crucible::ffi::Events& evs) {
+      for (const auto& ev : evs) {
+        if (ev.kind == CRUCIBLE_EVENT_TOKEN) toks.push_back(ev.token);
+        if (ev.kind == CRUCIBLE_EVENT_DONE) {
+          done = true;
+          out_counts = ev.constraint_counts;
+        }
+      }
+    };
+    ingest(sess->Prefill(1, {}, 0, {}));
+    while (!done) ingest(use_spec ? sess->SpecStep(1) : sess->Step({1}));
+    return toks;
+  };
+
+  // 2. xgrammar json_schema + DSpark spec=0 vs spec=5 bit-exact parity (greedy AND sampled with penalties).
+  const std::string schema =
+      R"({"type":"object","properties":{"ok":{"type":"boolean"},"n":{"type":"integer"}},"required":["ok","n"],"additionalProperties":false})";
+  for (bool sampled : {false, true}) {
+    crucible::ffi::OpenRequest req;
+    req.ids = {11, 23, 37, 53};
+    req.max_tokens = 32;
+    req.spec = 5;
+    req.default_stop = true;
+    req.temperature = sampled ? 0.8 : 0.0;
+    req.top_k = sampled ? 32 : 0;
+    req.presence_penalty = sampled ? 0.5 : 0.0;
+    req.seed = 20261216ULL;
+    req.constraint = crucible::ConstraintSpec{"json_schema", schema, false};
+
+    std::optional<crucible::ConstraintCounts> ar_cnt, sp_cnt;
+    const auto ar = run_constrained(req, false, ar_cnt);
+    const auto sp = run_constrained(req, true, sp_cnt);
+    CHECK(!ar.empty());
+    CHECK(sp == ar);
+    CHECK(ar_cnt.has_value() && ar_cnt->tokens == static_cast<long>(ar.size()));
+    CHECK(sp_cnt.has_value() && sp_cnt->tokens == static_cast<long>(sp.size()));
+    std::string text;
+    for (int t : ar) {
+      if (t != 1) text += id_to_text[static_cast<size_t>(t)];
+    }
+    CHECK(!text.empty() && text.front() == '{');
+    if (ar.back() == 1) CHECK(text.back() == '}');
+  }
+
+  // 3. reasoning=true arms grammar after </think> (token 3) and constrains post-think output.
+  {
+    crucible::ffi::OpenRequest req;
+    req.ids = {11, 23, 37, 3};  // ends right on </think>; replay with constraint_from = 3 arms immediately!
+    req.max_tokens = 24;
+    req.spec = 5;
+    req.default_stop = true;
+    req.constraint = crucible::ConstraintSpec{"json_object", "", true};
+    req.constraint_from = 3;
+    std::optional<crucible::ConstraintCounts> ar_cnt, sp_cnt;
+    const auto ar = run_constrained(req, false, ar_cnt);
+    const auto sp = run_constrained(req, true, sp_cnt);
+    CHECK(!ar.empty() && sp == ar);
+    std::string post_think;
+    for (int t : ar) {
+      if (t != 1) post_think += id_to_text[static_cast<size_t>(t)];
+    }
+    const size_t first_non_ws = post_think.find_first_not_of(" \n\r\t");
+    CHECK(first_non_ws != std::string::npos && post_think[first_non_ws] == '{');
+  }
+
+  // 4. constraint_from valid continuation vs invalid replay refusal.
+  {
+    const auto partial = encode_ascii(R"({"ok":)");
+    crucible::ffi::OpenRequest req;
+    req.ids = {11, 23};
+    req.constraint_from = static_cast<int>(req.ids.size());
+    req.ids.insert(req.ids.end(), partial.begin(), partial.end());
+    req.max_tokens = 16;
+    req.spec = 0;
+    req.default_stop = true;
+    req.constraint = crucible::ConstraintSpec{"json_schema", schema, false};
+    std::optional<crucible::ConstraintCounts> cnt;
+    const auto out = run_constrained(req, false, cnt);
+    CHECK(!out.empty());
+    // Next token after `{"ok":` must start a boolean (`t` or `f`) or whitespace.
+    const std::string first_s = id_to_text[static_cast<size_t>(out.front())];
+    CHECK(first_s == "t" || first_s == "f" || first_s == " " || first_s == "\n");
+
+    // Broken JSON prefix must be refused with constraint_replay.
+    auto bad_sess = eng->CreateSession(sc);
+    crucible::ffi::OpenRequest bad = req;
+    bad.ids = {11, 23};
+    bad.constraint_from = 2;
+    const auto broken = encode_ascii("{{{");
+    bad.ids.insert(bad.ids.end(), broken.begin(), broken.end());
+    bool got_replay_err = false;
+    try {
+      (void)open_wait(*bad_sess, 2, bad);
+    } catch (const crucible::ffi::Failure& f) {
+      got_replay_err = std::string(f.what()).rfind("constraint_replay", 0) == 0;
+    }
+    CHECK(got_replay_err);
+  }
+}
+
 int main() {
   const fs::path base = fs::temp_directory_path() / ("crucible_dsv41_dspark_" + std::to_string(::getpid()));
   fs::remove_all(base);
@@ -507,6 +747,7 @@ int main() {
     RunPhaseCase((base / "dense").string());
     RunThinkMoeRouteCase((base / "dense").string());
     RunMultiTokenToolCase((base / "dense").string());
+    RunLogprobsAndConstraintCase((base / "dense").string());
   }
 
   // Test 2: EXL3 mul1 checkpoint (K=1.5/2/4/5/6 + wo_a.slice.{0,1}) with DSpark + Engram.

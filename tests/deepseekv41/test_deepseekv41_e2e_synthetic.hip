@@ -23,10 +23,13 @@
 #include <dlfcn.h>
 #include <hip/hip_runtime.h>
 
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <string>
+#include <thread>
 #include <unistd.h>
 #include <vector>
 
@@ -82,6 +85,54 @@ int main(int argc, char** argv) {
   opt.include_dspark = true;
   opt.include_engram = true;
   test_util::BuildSyntheticCheckpoint(base, opt);
+  // Write a matching 256-token ByteLevel tokenizer.json so live GPU xgrammar constraint E2E runs cleanly.
+  {
+    std::string vocab = "{";
+    auto esc = [](const std::string& s) {
+      std::string out = "\"";
+      for (unsigned char c : s) {
+        if (c == '"' || c == '\\') { out += '\\'; out += static_cast<char>(c); }
+        else out += static_cast<char>(c);
+      }
+      out += '"';
+      return out;
+    };
+    const std::vector<std::pair<int, std::string>> added = {
+        {0, "<\xef\xbd\x9c" "begin\xe2\x96\x81of\xe2\x96\x81sentence\xef\xbd\x9c>"},
+        {1, "<\xef\xbd\x9c" "end\xe2\x96\x81of\xe2\x96\x81sentence\xef\xbd\x9c>"},
+        {2, "<\xef\xbd\x9c\xe2\x96\x81pad\xe2\x96\x81\xef\xbd\x9c>"},
+        {3, "</think>"},
+        {4, "\xef\xbd\x9c" "DSML\xef\xbd\x9c"},
+    };
+    bool first = true;
+    auto add_v = [&](int id, const std::string& tok) {
+      if (!first) vocab += ",";
+      first = false;
+      vocab += esc(tok) + ":" + std::to_string(id);
+    };
+    for (const auto& [id, tok] : added) add_v(id, tok);
+    int nid = 5;
+    for (int ch = 0x21; ch <= 0x7e; ++ch) add_v(nid++, std::string(1, static_cast<char>(ch)));
+    add_v(nid++, "\xc4\xa0");
+    add_v(nid++, "\xc4\x8a");
+    for (int a = 0; nid < 256; ++a) {
+      std::string s;
+      s += static_cast<char>('a' + (a / 26));
+      s += static_cast<char>('a' + (a % 26));
+      add_v(nid++, s);
+    }
+    vocab += "}";
+    std::string added_json = "[";
+    for (size_t i = 0; i < added.size(); ++i) {
+      if (i > 0) added_json += ",";
+      added_json += "{\"id\":" + std::to_string(added[i].first) + ",\"content\":" + esc(added[i].second) +
+                    ",\"single_word\":false,\"lstrip\":false,\"rstrip\":false,\"normalized\":false,\"special\":true}";
+    }
+    added_json += "]";
+    std::ofstream tf(base / "tokenizer.json");
+    tf << "{\"version\":\"1.0\",\"added_tokens\":" << added_json
+       << ",\"model\":{\"type\":\"BPE\",\"vocab\":" << vocab << ",\"merges\":[]}}";
+  }
 
   // 1. Direct GPU streaming weight load + CPU reference parity check.
   {
@@ -187,6 +238,11 @@ int main(int argc, char** argv) {
     } else {
       CHECK(!cap.lines.empty() && cap.lines[0].find("\"event\":\"ready\"") != std::string::npos);
       CHECK(cap.lines[0].find("\"family\":\"deepseekv41\"") != std::string::npos);
+      CHECK(cap.lines[0].find("\"output_sampling\":1") != std::string::npos);
+      CHECK(cap.lines[0].find("\"tool_sampling\":1") != std::string::npos);
+      CHECK(cap.lines[0].find("\"tool_sampling_multi\":1") != std::string::npos);
+      CHECK(cap.lines[0].find("\"constraint\":1") != std::string::npos);
+      CHECK(cap.lines[0].find("\"think_moe_top_k_max\":8") != std::string::npos);
       // Regression H6: ready.slot_bytes must report actual Dsv41DeviceState::DeviceBytes.
       {
         const DeepseekV41Config e2e_cfg = LoadDeepseekV41Config(base.string());
@@ -474,6 +530,79 @@ int main(int argc, char** argv) {
           CHECK(t5.opened_cached == 27 && t5.cache_hit && t5.done_cached == 27 && t5.done_cache_bytes > 0);
           auto t5_cold = run_gpu_turn(109, p5, 4, 0, R"(,"cache_control":"bypass")");
           if (exact_mode) CHECK(t5.toks == t5_cold.toks);
+
+          // Turn 6: GPU thinking-only dynamic MoE routing (think_moe_top_k=4, alpha_norm=true) + multi-token DSML
+          // tool_sampling (AR spec=0 vs DSpark spec=5 parity in exact mode).
+          {
+            const std::string canon_extra =
+                R"(,"cache_control":"bypass","in_thinking":1,"think_end_id":3,"think_moe_top_k":4,)"
+                R"("think_moe_alpha_norm":true,"output_sampling":{"temperature":0.0},)"
+                R"("tool_sampling":{"temperature":0.0},"tool_start_ids":[4,10,11],"tool_end_ids":[4,12,11])";
+            auto m_ar = run_gpu_turn(110, p1, 6, 0, canon_extra);
+            auto m_sp = run_gpu_turn(111, p1, 6, 5, canon_extra);
+            CHECK(m_ar.toks.size() == 6u && m_sp.toks.size() == 6u);
+            if (exact_mode) CHECK(m_ar.toks == m_sp.toks);
+          }
+
+          // Turn 7: GPU top_logprobs=5 (max_tokens=1, temperature=0.0) emits logprobs array.
+          {
+            auto o = csend(R"({"op":"open","request_id":112,"request":{"ids":[7,13,19,29],"max_tokens":1,"temperature":0.0,"top_logprobs":5,"cache_control":"bypass"}})");
+            CHECK(!o.empty() && o[0].find("\"event\":\"opened\"") != std::string::npos);
+            auto evs = csend(R"({"op":"prefill","request_id":112})");
+            bool saw_lp = false;
+            for (const auto& l : evs) {
+              if (l.find("\"event\":\"token\"") != std::string::npos && l.find("\"logprobs\":[[") != std::string::npos) {
+                saw_lp = true;
+              }
+            }
+            CHECK(saw_lp);
+          }
+
+          // Turn 8: GPU xgrammar json_object constraint (polling past constraint_pending, spec=0 vs spec=5).
+          {
+            auto run_gpu_xgr = [&](int rid, int spec) -> std::vector<int> {
+              const std::string open_cmd =
+                  "{\"op\":\"open\",\"request_id\":" + std::to_string(rid) +
+                  ",\"request\":{\"ids\":[7,13,19,29],\"max_tokens\":16,\"spec\":" + std::to_string(spec) +
+                  ",\"temperature\":0.0,\"cache_control\":\"bypass\",\"constraint\":{\"kind\":\"json_object\"}}}";
+              bool opened = false;
+              for (int tries = 0; tries < 250 && !opened; ++tries) {
+                auto evs = csend(open_cmd);
+                if (!evs.empty() && evs[0].find("\"event\":\"opened\"") != std::string::npos) {
+                  opened = true;
+                } else if (!evs.empty() && evs[0].find("constraint_pending") != std::string::npos) {
+                  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                } else {
+                  break;
+                }
+              }
+              CHECK(opened);
+              std::vector<int> toks;
+              bool done = false;
+              bool saw_c_counts = false;
+              auto ingest = [&](const std::vector<std::string>& evs) {
+                for (const auto& l : evs) {
+                  if (l.find("\"event\":\"token\"") != std::string::npos) {
+                    int tid = -1;
+                    if (ExtractIntField(l, "id", tid)) toks.push_back(tid);
+                  } else if (l.find("\"event\":\"done\"") != std::string::npos) {
+                    done = true;
+                    if (l.find("\"constraint\":{") != std::string::npos) saw_c_counts = true;
+                  }
+                }
+              };
+              ingest(csend("{\"op\":\"prefill\",\"request_id\":" + std::to_string(rid) + "}"));
+              const std::string op = (spec > 0) ? "verify_step" : "step";
+              for (int guard = 0; guard < 32 && !done; ++guard) {
+                ingest(csend("{\"op\":\"" + op + "\",\"request_ids\":[" + std::to_string(rid) + "]}"));
+              }
+              CHECK(done && saw_c_counts && !toks.empty());
+              return toks;
+            };
+            const auto x_ar = run_gpu_xgr(113, 0);
+            const auto x_sp = run_gpu_xgr(114, 5);
+            if (exact_mode) CHECK(x_ar == x_sp);
+          }
 
           (void)csend(R"({"op":"shutdown"})");
           int32_t cfin = -1;

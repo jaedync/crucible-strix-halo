@@ -491,6 +491,11 @@ fn deepseekv41_live_dlopen_plugin_serve_line_link() {
     check.validate(&mut ecfg, &ready).expect("ReadyCheck::validate must accept live deepseekv41 ready event");
     assert_eq!(check.prefill_rows, Some(64));
     assert!(ecfg.ping_op);
+    assert!(ecfg.constraint_ready);
+    assert!(ecfg.output_sampling_ready);
+    assert!(ecfg.tool_sampling_ready);
+    assert!(ecfg.tool_sampling_multi_ready);
+    assert_eq!(ecfg.think_moe_top_k_max, 4);
     assert_eq!(int_of(ready.get("layers")), Some(6));
 
     // Ping -> batch_end(ping)
@@ -522,6 +527,156 @@ fn deepseekv41_live_dlopen_plugin_serve_line_link() {
     assert_eq!(shut.get("event").and_then(Value::as_str), Some("batch_end"));
     assert_eq!(shut.get("op").and_then(Value::as_str), Some("shutdown"));
 
+    let sink = CaptureSink::default();
+    link.shutdown(5.0, &sink).unwrap();
+    assert_eq!(link.wait(5.0), Some(0));
+    let _ = fs::remove_dir_all(&ckpt);
+}
+
+#[test]
+fn deepseekv41_live_dlopen_logprobs_xgrammar_and_multitoken_tool_sampling() {
+    let so = find_deepseekv41_host_so();
+    let ckpt = scratch("live-canon-full");
+    fs::write(ckpt.join("config.json"), tiny_deepseek_v41_config_json()).unwrap();
+    // Write a 256-token ByteLevel tokenizer matching tiny_deepseek_v41_config_json (vocab_size=256, eos=1).
+    let mut vocab = Dict::new();
+    let mut id_to_text = vec![String::new(); 256];
+    let added = [
+        (0i64, BOS),
+        (1, EOS),
+        (2, PAD),
+        (3, THINK_END),
+        (4, DSML),
+    ];
+    let mut added_list = Vec::new();
+    for (id, tok) in added {
+        vocab.insert(tok.to_string(), Value::Int(id));
+        id_to_text[id as usize] = tok.to_string();
+        added_list.push(Value::Dict(crucible_server::dict! {
+            "id" => id, "content" => tok, "single_word" => false,
+            "lstrip" => false, "rstrip" => false, "normalized" => false, "special" => true
+        }));
+    }
+    let mut next_id = 5i64;
+    for ch in 0x21u8..=0x7eu8 {
+        let s = (ch as char).to_string();
+        vocab.insert(s.clone(), Value::Int(next_id));
+        id_to_text[next_id as usize] = s;
+        next_id += 1;
+    }
+    vocab.insert("\u{0120}".into(), Value::Int(next_id));
+    id_to_text[next_id as usize] = " ".into();
+    next_id += 1;
+    vocab.insert("\u{010a}".into(), Value::Int(next_id));
+    id_to_text[next_id as usize] = "\n".into();
+    next_id += 1;
+    let mut a = 0usize;
+    while next_id < 256 {
+        let s = format!("{}{}", (b'a' + (a / 26) as u8) as char, (b'a' + (a % 26) as u8) as char);
+        vocab.insert(s.clone(), Value::Int(next_id));
+        id_to_text[next_id as usize] = s;
+        next_id += 1;
+        a += 1;
+    }
+    let tok_root = Value::Dict(crucible_server::dict! {
+        "version" => "1.0",
+        "added_tokens" => Value::List(added_list),
+        "model" => Value::Dict(crucible_server::dict! {
+            "type" => "BPE", "vocab" => Value::Dict(vocab), "merges" => Value::List(vec![])
+        })
+    });
+    fs::write(ckpt.join("tokenizer.json"), pyjson::dumps(&tok_root)).unwrap();
+
+    let shared = Arc::new(Shared::new(
+        EngineConfig::default(),
+        Arc::new(SystemClock),
+        Arc::new(CaptureSink::default()),
+    ));
+    let argv: Vec<String> = vec![
+        "crucible-deepseekv41".into(),
+        "serve".into(),
+        ckpt.to_string_lossy().into_owned(),
+        "--ctx".into(),
+        "128".into(),
+        "--streams".into(),
+        "2".into(),
+        "--prefill".into(),
+        "64".into(),
+    ];
+    let link = PluginServeLineLink::start(&so, Some("deepseekv41"), &argv, shared).unwrap();
+    let ready = link.recv(5.0).expect("ready");
+    assert_eq!(int_of(ready.get("constraint")), Some(1));
+    assert_eq!(int_of(ready.get("tool_sampling_multi")), Some(1));
+
+    // 1. top_logprobs=5 returns 5 descending [id, logprob] pairs.
+    link.send(r#"{"op":"open","request_id":10,"request":{"ids":[5,6,7],"max_tokens":1,"temperature":0.0,"top_logprobs":5}}"#)
+        .unwrap();
+    assert_eq!(link.recv(5.0).unwrap().get("event").and_then(Value::as_str), Some("opened"));
+    let _ = link.recv(5.0).unwrap();
+    link.send(r#"{"op":"prefill","request_id":10}"#).unwrap();
+    let tok = link.recv(5.0).unwrap();
+    assert_eq!(tok.get("event").and_then(Value::as_str), Some("token"));
+    let lps = tok.get("logprobs").and_then(Value::as_list).expect("logprobs list");
+    assert_eq!(lps.len(), 5);
+    let _done = link.recv(5.0).unwrap();
+    let _end = link.recv(5.0).unwrap();
+
+    // 2. xgrammar json_schema constraint (with real constraint_pending poll).
+    let open_xgr = r#"{"op":"open","request_id":11,"request":{"ids":[5,6,7],"max_tokens":16,"temperature":0.0,"constraint":{"kind":"json_schema","spec":"{\"type\":\"object\",\"properties\":{\"ok\":{\"type\":\"boolean\"}},\"required\":[\"ok\"],\"additionalProperties\":false}"}}}"#;
+    let mut opened = false;
+    for _ in 0..250 {
+        link.send(open_xgr).unwrap();
+        let ev = link.recv(5.0).unwrap();
+        let _end = link.recv(5.0).unwrap();
+        if ev.get("event").and_then(Value::as_str) == Some("opened") {
+            opened = true;
+            break;
+        }
+        let msg = ev.get("error").and_then(Value::as_str).unwrap_or("");
+        assert!(msg.starts_with("constraint_pending"), "unexpected constraint open error: {msg}");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(opened, "timed out compiling xgrammar constraint");
+    let mut out_text = String::new();
+    let mut done_constraint = None;
+    link.send(r#"{"op":"prefill","request_id":11}"#).unwrap();
+    let mut done = false;
+    loop {
+        let ev = link.recv(5.0).unwrap();
+        match ev.get("event").and_then(Value::as_str) {
+            Some("token") => {
+                let id = int_of(ev.get("id")).unwrap() as usize;
+                if id != 1 {
+                    out_text.push_str(&id_to_text[id]);
+                }
+            }
+            Some("done") => {
+                done = true;
+                done_constraint = ev.get("constraint").cloned();
+            }
+            Some("batch_end") => {
+                if done {
+                    break;
+                }
+                link.send(r#"{"op":"step","request_ids":[11]}"#).unwrap();
+            }
+            other => panic!("unexpected event during constrained decode: {other:?} {ev:?}"),
+        }
+    }
+    assert!(out_text.trim_start().starts_with('{'), "expected JSON output, got {out_text:?}");
+    let counts = done_constraint.expect("done event must carry constraint counters");
+    assert!(int_of(counts.get("tokens")).unwrap_or(0) > 0);
+
+    // 3. Multi-token DSML tool_sampling + think_moe_top_k + think_moe_alpha_norm.
+    link.send(r#"{"op":"open","request_id":12,"request":{"ids":[5,6,7],"max_tokens":2,"temperature":0.6,"in_thinking":1,"think_end_id":3,"think_moe_top_k":4,"think_moe_alpha_norm":1,"output_sampling":{"temperature":0.5},"tool_sampling":{"temperature":0.15},"tool_start_ids":[4,10,11],"tool_end_ids":[4,12,11]}}"#)
+        .unwrap();
+    assert_eq!(link.recv(5.0).unwrap().get("event").and_then(Value::as_str), Some("opened"));
+    let _ = link.recv(5.0).unwrap();
+    link.send(r#"{"op":"close","request_id":12}"#).unwrap();
+    let _ = link.recv(5.0).unwrap();
+
+    link.send(r#"{"op":"shutdown"}"#).unwrap();
+    let _ = link.recv(5.0).unwrap();
     let sink = CaptureSink::default();
     link.shutdown(5.0, &sink).unwrap();
     assert_eq!(link.wait(5.0), Some(0));

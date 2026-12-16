@@ -241,6 +241,7 @@ int main(int argc, char** argv) {
   CHECK(lines[0].find(R"("output_sampling":1,)") != std::string::npos);
   CHECK(lines[0].find(R"("tool_sampling":1,)") != std::string::npos);
   CHECK(lines[0].find(R"("tool_sampling_multi":1,)") != std::string::npos);
+  CHECK(lines[0].find(R"("constraint":1,)") != std::string::npos);
   CHECK(lines[0].find(R"("think_moe_top_k_max":8,)") != std::string::npos);
 
   auto send_cmd = [&](const std::string& cmd) {
@@ -324,10 +325,15 @@ int main(int argc, char** argv) {
   }
   CHECK(nonrec_step_errs == 2);
   CHECK(stray_toks == 0);
-  // Unsupported open field, max_tokens=0, spec=17, empty step/verify_step, and "request" before "op" order.
+  // Invalid top_logprobs/constraint options, max_tokens=0, spec=17, and "request" before "op" order must fail closed.
   const size_t before_unsup = lines.size();
-  send_cmd(R"({"op":"open","request_id":7,"request":{"ids":[3,4],"max_tokens":1,"top_logprobs":2}})");
+  send_cmd(R"({"op":"open","request_id":7,"request":{"ids":[3,4],"max_tokens":2,"top_logprobs":2}})");
+  send_cmd(R"({"op":"open","request_id":7,"request":{"ids":[3,4],"max_tokens":1,"temperature":0.5,"top_logprobs":2}})");
+  send_cmd(R"({"op":"open","request_id":7,"request":{"ids":[3,4],"max_tokens":1,"top_logprobs":21}})");
+  send_cmd(R"({"op":"open","request_id":7,"request":{"ids":[3,4],"max_tokens":1,"output_sampling":{},"top_logprobs":2}})");
   send_cmd(R"({"op":"open","request_id":7,"request":{"ids":[3,4],"max_tokens":1,"constraint":{}}})");
+  send_cmd(R"({"op":"open","request_id":7,"request":{"ids":[3,4],"max_tokens":1,"constraint":{"kind":"json_object"},"top_logprobs":2}})");
+  send_cmd(R"({"op":"open","request_id":7,"request":{"ids":[3,4],"max_tokens":1,"constraint_from":0}})");
   send_cmd(R"({"op":"open","request_id":7,"request":{"ids":[3,4],"max_tokens":0}})");
   send_cmd(R"({"op":"open","request_id":7,"request":{"ids":[3,4],"max_tokens":1,"spec":17}})");
   send_cmd(R"({"request":{"ids":[3,4],"max_tokens":1,"constraint":{}},"op":"open","request_id":7})");
@@ -343,8 +349,22 @@ int main(int argc, char** argv) {
       saw_req_before_op_open = true;
     }
   }
-  CHECK(open_rec_errs == 5);
+  CHECK(open_rec_errs == 10);
   CHECK(saw_req_before_op_open);
+  // Valid top_logprobs=4 (max_tokens=1, temperature=0) must emit a token event with "logprobs":[[...]].
+  {
+    const size_t b_lp = lines.size();
+    send_cmd(R"({"op":"open","request_id":7,"request":{"ids":[3,4],"max_tokens":1,"temperature":0.0,"top_logprobs":4}})");
+    send_cmd(R"({"op":"prefill","request_id":7})");
+    bool saw_lp = false;
+    for (size_t i = b_lp; i < lines.size(); ++i) {
+      if (lines[i].find("\"event\":\"token\"") != std::string::npos &&
+          lines[i].find("\"logprobs\":[[") != std::string::npos) {
+        saw_lp = true;
+      }
+    }
+    CHECK(saw_lp);
+  }
   // Regression M-R2-2 & L-R3-1: empty request_ids and non-open ops carrying stray "request" must emit recoverable=false.
   const size_t before_empty = lines.size();
   send_cmd(R"({"op":"step","request_ids":[]})");
@@ -541,8 +561,8 @@ int main(int argc, char** argv) {
     if (l.find("\"event\":\"token\"") != std::string::npos) ++token_events;
     if (l.find("\"event\":\"done\"") != std::string::npos) ++done_events;
   }
-  CHECK(token_events == 6 + completed_tails);  // req 1 (2) + req 8 (1) + req 9 (3) + completed tails
-  CHECK(done_events == 3 + completed_tails);
+  CHECK(token_events == 7 + completed_tails);  // req 1 (2) + req 7 logprobs (1) + req 8 (1) + req 9 (3) + completed tails
+  CHECK(done_events == 4 + completed_tails);
 
   fs::remove_all(base);
   dlclose(handle);

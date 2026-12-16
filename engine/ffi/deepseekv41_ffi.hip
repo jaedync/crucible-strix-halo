@@ -115,18 +115,21 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
     crucible::deepseekv41::Dsv41VerifyRollback rollback;
     std::vector<float> pending_logits;
     Dsv41Sampler sampler;
+    std::shared_ptr<crucible::Constraint> grammar;
   };
 
   DeepseekV41GpuSession(const crucible::deepseekv41::DeepseekV41Config& cfg,
                         std::shared_ptr<const crucible::deepseekv41::Dsv41DeviceWeights> weights,
                         std::shared_ptr<crucible::deepseekv41::DeepseekV41GpuModel> model,
                         std::shared_ptr<std::mutex> model_mu, std::shared_ptr<Dsv41HipStream> stream, int default_ctx,
-                        int prefill_rows, bool enable_dspark, const SessionConfig& sc)
+                        int prefill_rows, bool enable_dspark, const SessionConfig& sc,
+                        std::shared_ptr<Dsv41ConstraintBundle> constraints = nullptr)
       : cfg_(cfg),
         weights_(std::move(weights)),
         model_(std::move(model)),
         model_mu_(std::move(model_mu)),
         stream_(std::move(stream)),
+        constraints_(std::move(constraints)),
         session_cfg_(sc),
         prefill_rows_(std::max(1, prefill_rows)),
         dspark_enabled_(enable_dspark && weights_ && weights_->dspark.loaded),
@@ -214,6 +217,7 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
       }
     }
     const auto opt = ValidateSampling(request, cfg_.geom.vocab_size, cfg_.geom.MaxRouteK());
+    auto grammar = OpenDsv41Constraint(request, cfg_, constraints_);
     for (const Slot& sl : slots_) {
       if (sl.active && sl.request_id == id) {
         throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "deepseekv41 open: duplicate active request_id");
@@ -329,6 +333,7 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
     chosen->history = std::move(restored_hist);
     chosen->pending_logits.clear();
     chosen->sampler = std::move(sampler);
+    chosen->grammar = std::move(grammar);
 
     Event ev;
     ev.kind = CRUCIBLE_EVENT_OPENED;
@@ -340,6 +345,7 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
   }
 
   static crucible::HeadScreenHint ScreenHint(const Slot& sl, bool exact) {
+    if (sl.req.top_logprobs > 0 || sl.grammar != nullptr) return HeadScreenHint::kExact;
     auto hint = HeadScreenHint::kGreedy;
     sl.req.phases.Reachable(sl.sampler.base, sl.sampler.Phase(), [&](const sampling::Options& opt) {
       const auto next =
@@ -554,6 +560,7 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
     std::vector<int> drafts(prop.draft_tokens.begin(), prop.draft_tokens.begin() + k_draft);
     std::vector<int> no_buckets;
     sl.req.phases.LimitDrafts(drafts, sl.sampler.Phase(), cfg_.geom.num_experts_per_tok, no_buckets);
+    if (sl.grammar) crucible::CutDrafts(*sl.grammar, drafts);
     k_draft = static_cast<int>(drafts.size());
     if (k_draft <= 0) {
       return StepLocked({id});
@@ -579,17 +586,30 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
       int keep_steps = 1;
       bool finished = false;
       bool finished_stop = false;
+      bool dead_end = false;
       for (int i = 0; i <= k_draft; ++i) {
         std::vector<float> row_logits(all_logits.begin() + static_cast<ptrdiff_t>(i) * V,
                                       all_logits.begin() + static_cast<ptrdiff_t>(i + 1) * V);
-        const int tok = sl.sampler.Draw(sl.req, row_logits, sl.emitted);
+        const int tok = sl.sampler.Draw(sl.req, row_logits, sl.emitted, sl.grammar.get(), nullptr);
+        if (sl.grammar && sl.grammar->DeadEnd()) {
+          dead_end = true;
+          keep_steps = std::max(1, i);
+          Event err;
+          err.kind = CRUCIBLE_EVENT_ERROR;
+          err.request_id = sl.request_id;
+          err.slot_generation = sl.generation;
+          err.message = crucible::kConstraintDeadEndMessage;
+          out.push_back(std::move(err));
+          break;
+        }
         out.push_back(CommitTarget(sl, tok));
 
         const bool matched_draft = (i < k_draft && tok == drafts[static_cast<size_t>(i)]);
         if (matched_draft) ++accepted;
         const bool is_stop =
             (sl.req.default_stop && IsDsv41Eos(cfg_, tok)) ||
-            (std::find(sl.req.stop_ids.begin(), sl.req.stop_ids.end(), tok) != sl.req.stop_ids.end());
+            (std::find(sl.req.stop_ids.begin(), sl.req.stop_ids.end(), tok) != sl.req.stop_ids.end()) ||
+            (sl.grammar && sl.grammar->Terminated());
         const bool hit_limit = (static_cast<int>(sl.emitted) >= sl.req.max_tokens) ||
                                (static_cast<int>(sl.req.ids.size() + sl.emitted) - 1 >= sl.capacity);
         if (is_stop || hit_limit) {
@@ -608,6 +628,15 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
 
       crucible::deepseekv41::RunDsv41RestoreVerifyStepTu(*model_, sl.dev_state, sl.rollback, keep_steps,
                                                          stream_->handle);
+      if (dead_end) {
+        sl.resident_valid = false;
+        sl.resident_history.clear();
+        sl.active = false;
+        sl.request_id = 0;
+        sl.pending_logits.clear();
+        sl.grammar.reset();
+        return out;
+      }
       // Always update DSpark KV for kept rows, including on the final turn, so end-of-turn snapshots stay coherent.
       crucible::deepseekv41::RunDsv41UpdateDsparkKvTu(*model_, sl.dev_state, keep_steps, exact_mode, stream_->handle);
       sl.history.insert(sl.history.end(), verify_ids.begin(), verify_ids.begin() + keep_steps);
@@ -622,6 +651,7 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
         FinalizeCompletedSlot(sl);
         out.push_back(MakeDoneEvent(sl, finished_stop));
         sl.active = false;
+        sl.grammar.reset();
       }
       return out;
     } catch (...) {
@@ -664,6 +694,7 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
         sl.active = false;
         sl.request_id = 0;
         sl.pending_logits.clear();
+        sl.grammar.reset();
         return;
       }
     }
@@ -719,20 +750,41 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
       FinalizeCompletedSlot(sl);
       out.push_back(MakeDoneEvent(sl, /*stopped=*/false));
       sl.active = false;
+      sl.grammar.reset();
       return out;
     }
-    const int tok = sl.sampler.Draw(sl.req, sl.pending_logits, sl.emitted);
-    out.push_back(CommitTarget(sl, tok));
+    std::vector<crucible::TokenLogprob> logprobs;
+    const int tok = sl.sampler.Draw(sl.req, sl.pending_logits, sl.emitted, sl.grammar.get(), &logprobs);
+    if (sl.grammar && sl.grammar->DeadEnd()) {
+      sl.resident_valid = false;
+      sl.resident_history.clear();
+      Event err;
+      err.kind = CRUCIBLE_EVENT_ERROR;
+      err.request_id = sl.request_id;
+      err.slot_generation = sl.generation;
+      err.message = crucible::kConstraintDeadEndMessage;
+      out.push_back(std::move(err));
+      sl.active = false;
+      sl.request_id = 0;
+      sl.pending_logits.clear();
+      sl.grammar.reset();
+      return out;
+    }
+    Event tok_ev = CommitTarget(sl, tok);
+    tok_ev.logprobs = std::move(logprobs);
+    out.push_back(std::move(tok_ev));
 
     const bool is_stop =
         (sl.req.default_stop && IsDsv41Eos(cfg_, tok)) ||
-        (std::find(sl.req.stop_ids.begin(), sl.req.stop_ids.end(), tok) != sl.req.stop_ids.end());
+        (std::find(sl.req.stop_ids.begin(), sl.req.stop_ids.end(), tok) != sl.req.stop_ids.end()) ||
+        (sl.grammar && sl.grammar->Terminated());
     const bool hit_limit = (static_cast<int>(sl.emitted) >= sl.req.max_tokens) ||
                            (static_cast<int>(sl.req.ids.size() + sl.emitted) - 1 >= sl.capacity);
     if (is_stop || hit_limit) {
       FinalizeCompletedSlot(sl);
       out.push_back(MakeDoneEvent(sl, is_stop));
       sl.active = false;
+      sl.grammar.reset();
     }
     return out;
   }
@@ -756,6 +808,7 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
     ev.draft_proposed = sl.draft_proposed;
     ev.draft_accepted = sl.draft_accepted;
     ev.draft_steps = sl.draft_steps;
+    if (sl.grammar) ev.constraint_counts = sl.grammar->counts;
     return ev;
   }
 
@@ -765,6 +818,7 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
   std::shared_ptr<std::mutex> model_mu_;
   // Shared engine-wide HIP stream serialized by model_mu_ so sibling sessions never race on model_->ws_.
   std::shared_ptr<Dsv41HipStream> stream_;
+  std::shared_ptr<Dsv41ConstraintBundle> constraints_;
   SessionConfig session_cfg_;
   int prefill_rows_ = 256;
   bool dspark_enabled_ = false;
@@ -808,6 +862,7 @@ class DeepseekV41GpuEngine final : public EngineBackend {
       gpu_weights_ = std::move(loaded);
       shared_stream_ = std::make_shared<Dsv41HipStream>();
     }
+    constraints_ = MakeDsv41ConstraintBundle(config.checkpoint, cfg_);
   }
 
   EngineInfo Info() const override { return info_; }
@@ -823,9 +878,11 @@ class DeepseekV41GpuEngine final : public EngineBackend {
   std::unique_ptr<SessionBackend> CreateSession(const SessionConfig& config) override {
     if (gpu_weights_ && gpu_model_ && shared_stream_) {
       return std::make_unique<DeepseekV41GpuSession>(cfg_, gpu_weights_, gpu_model_, model_mu_, shared_stream_,
-                                                     info_.context, info_.prefill_rows, enable_dspark_, config);
+                                                     info_.context, info_.prefill_rows, enable_dspark_, config,
+                                                     constraints_);
     }
-    return std::make_unique<DeepseekV41HostSession>(cfg_, nullptr, nullptr, info_.context, config, info_.prefill_rows);
+    return std::make_unique<DeepseekV41HostSession>(cfg_, nullptr, nullptr, info_.context, config, info_.prefill_rows,
+                                                    constraints_);
   }
 
  private:
@@ -834,6 +891,7 @@ class DeepseekV41GpuEngine final : public EngineBackend {
   std::shared_ptr<crucible::deepseekv41::DeepseekV41GpuModel> gpu_model_;
   std::shared_ptr<std::mutex> model_mu_ = std::make_shared<std::mutex>();
   std::shared_ptr<Dsv41HipStream> shared_stream_;
+  std::shared_ptr<Dsv41ConstraintBundle> constraints_;
   bool enable_dspark_ = false;
   EngineInfo info_;
 };
