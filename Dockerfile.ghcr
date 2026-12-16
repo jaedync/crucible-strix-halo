@@ -18,11 +18,11 @@ RUN set -eu \
  && rm -rf /var/lib/apt/lists/*
 WORKDIR /tmp/release
 COPY SHA256SUMS crucible-${CRUCIBLE_VERSION}-linux-x86_64-gfx1151.tar.gz /tmp/release/
-# Verify SHA256SUMS, flat USTAR archive structure, manifest.json (schema v2, dirty=0, commit), and member hashes.
+# Verify SHA256SUMS, flat USTAR archive structure, manifest.json (schema v2, dirty=0, commit, binary_sha256), and member hashes.
 RUN printf '%s\n' \
   'import gzip, hashlib, json, os, pathlib, re, tarfile' \
   'ver = os.environ["CRUCIBLE_VERSION"]' \
-  'commit = os.environ.get("CRUCIBLE_COMMIT", "").strip()' \
+  'commit = os.environ.get("CRUCIBLE_COMMIT", "")' \
   'if not re.fullmatch(r"v0\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)", ver):' \
   '    raise SystemExit(f"invalid CRUCIBLE_VERSION: {ver!r}")' \
   'if commit and not re.fullmatch(r"[0-9a-f]{40}", commit):' \
@@ -30,13 +30,16 @@ RUN printf '%s\n' \
   'asset = f"crucible-{ver}-linux-x86_64-gfx1151.tar.gz"' \
   'rel = pathlib.Path(os.environ.get("RELEASE_DIR", "/tmp/release"))' \
   'out_root = pathlib.Path(os.environ.get("OUT_DIR", "/out"))' \
-  'sums = (rel / "SHA256SUMS").read_bytes()' \
-  'if len(sums) > 1024:' \
-  '    raise SystemExit("SHA256SUMS is too large")' \
+  'sums_path = rel / "SHA256SUMS"' \
+  'if sums_path.is_symlink() or not sums_path.is_file() or sums_path.stat().st_size > 1024:' \
+  '    raise SystemExit("SHA256SUMS is missing, linked, or too large")' \
+  'sums = sums_path.read_bytes()' \
   'm = re.fullmatch(rb"([0-9a-f]{64}) [ *]" + re.escape(asset.encode()) + rb"\n?", sums)' \
   'if not m:' \
   '    raise SystemExit(f"SHA256SUMS must list only {asset}")' \
   'arc = rel / asset' \
+  'if arc.is_symlink() or not arc.is_file():' \
+  '    raise SystemExit(f"release archive is missing or linked: {asset}")' \
   'with arc.open("rb") as f:' \
   '    if hashlib.file_digest(f, "sha256").hexdigest() != m[1].decode():' \
   '        raise SystemExit(f"SHA256SUMS mismatch for {asset}")' \
@@ -95,14 +98,17 @@ RUN printf '%s\n' \
   'for k, want in (("tag", ver), ("arch", "gfx1151"), ("rocm_series", "10.2")):' \
   '    if manifest.get(k) != want:' \
   '        raise SystemExit(f"manifest {k} mismatch: {manifest.get(k)!r} != {want!r}")' \
+  'for k in ("glibc_floor", "glibcxx_floor"):' \
+  '    if not isinstance(manifest.get(k), str) or not re.fullmatch(r"(?:[0-9]{1,6}(?:\.[0-9]{1,6}){0,3})?", manifest[k]):' \
+  '        raise SystemExit(f"invalid {k} in manifest.json")' \
+  'for k in ("needs_extra", "rocm_needs"):' \
+  '    if not isinstance(manifest.get(k), list) or not all(isinstance(n, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+-]*", n) for n in manifest[k]):' \
+  '        raise SystemExit(f"invalid library list: {k}")' \
   'mc = manifest.get("commit")' \
   'if not isinstance(mc, str) or not re.fullmatch(r"[0-9a-f]{40}", mc):' \
   '    raise SystemExit("invalid manifest commit")' \
   'if commit and mc != commit:' \
   '    raise SystemExit(f"manifest commit {mc} != {commit}")' \
-  'bi = manifest.get("build_info")' \
-  'if not isinstance(bi, dict) or bi.get("dirty") != "0" or bi.get("commit") != mc:' \
-  '    raise SystemExit("manifest build_info must prove clean commit (dirty=0)")' \
   'members = manifest.get("members")' \
   'if not isinstance(members, dict) or set(members) != set(files):' \
   '    raise SystemExit("manifest member set mismatch")' \
@@ -111,10 +117,14 @@ RUN printf '%s\n' \
   '    if (not isinstance(entry, dict) or type(entry.get("size")) is not int' \
   '            or not isinstance(entry.get("sha256"), str) or actual[name] != entry):' \
   '        raise SystemExit(f"member hash/size mismatch for {name}")' \
+  'bi = manifest.get("build_info")' \
+  'if (not isinstance(bi, dict) or bi.get("dirty") != "0" or bi.get("commit") != mc' \
+  '        or bi.get("binary_sha256") != members["libcrucible_flashnext.so"]["sha256"]):' \
+  '    raise SystemExit("manifest build_info must prove clean commit (dirty=0) and matching FlashNext binary_sha256")' \
   'ver_file = out_root / "VERSION"' \
   'ver_file.write_text(ver[1:] + "\n", encoding="utf-8")' \
   'ver_file.chmod(0o644)' \
-  | CRUCIBLE_VERSION="${CRUCIBLE_VERSION}" CRUCIBLE_COMMIT="${CRUCIBLE_COMMIT}" python3 -
+  | CRUCIBLE_VERSION="${CRUCIBLE_VERSION}" CRUCIBLE_COMMIT="${CRUCIBLE_COMMIT}" python3 -I -
 
 # The runtime stage installs only the ROCm 10.2 HIP runtime from AMD's official HTTPS APT repository.
 # ROCm 10.x installs to /opt/rocm/core-<x.y> without a loader entry, and the plugins carry no RPATH,
@@ -130,7 +140,7 @@ RUN set -eu \
  && apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates curl \
  && install -d -m 0755 /etc/apt/keyrings \
- && curl -fsSL "${AMD_ROCM_GPG_URL}" -o /etc/apt/keyrings/amdrocm.asc \
+ && curl --proto '=https' --tlsv1.2 -fsSL "${AMD_ROCM_GPG_URL}" -o /etc/apt/keyrings/amdrocm.asc \
  && printf '%s  /etc/apt/keyrings/amdrocm.asc\n' "${AMD_ROCM_GPG_SHA256}" | sha256sum -c - \
  && chmod 0644 /etc/apt/keyrings/amdrocm.asc \
  && apt-get purge -y --auto-remove curl \

@@ -14,8 +14,8 @@ podman pull ghcr.io/jaedync/crucible-strix-halo:v0.44.32
 [Dockerfile.ghcr](../Dockerfile.ghcr) packages the verified release archive (`crucible` and all five gfx1151 plugins) on `ubuntu:24.04` with `amdrocm-runtime10.2` (ROCm 10.2).
 The image holds no model weights.
 Mount a local model folder at `/models` as read-only (`:ro`).
-Each published release tag pushes `ghcr.io/jaedync/crucible-strix-halo:<tag>`.
-Non-prerelease releases also update `ghcr.io/jaedync/crucible-strix-halo:latest`.
+The GitHub Actions workflow publishes `ghcr.io/jaedync/crucible-strix-halo:<tag>` for each release tag.
+It also updates `ghcr.io/jaedync/crucible-strix-halo:latest` for the newest non-prerelease release.
 
 ### Rootless Podman
 
@@ -53,8 +53,8 @@ docker run --rm --name crucible \
 - Omit `--user` with rootless Podman so mounted model folders and `--api-key-file` keep your host user ownership.
 - With Docker, pass numeric `--group-add` IDs for the host `video` and `render` groups.
 - Add `--user "$(id -u):$(id -g)"` with Docker to run as your non-root host user.
-- All files under `/opt/crucible` are world-readable and world-executable, so non-root runs require no write access to `/opt/crucible`.
-- For the measured Flash-Next speed-table flags and environment variables, see [Run](#run) and replace `crucible:v0.44.32` with `ghcr.io/jaedync/crucible-strix-halo:v0.44.32`.
+- All files under `/opt/crucible` are world-readable, and the binary and plugins are world-executable. Non-root runs need no write access to `/opt/crucible`.
+- For the Flash-Next speed-table options, see [Run](#run). Replace `crucible:v0.44.32` with `ghcr.io/jaedync/crucible-strix-halo:v0.44.32`.
 
 ## Tested setup
 
