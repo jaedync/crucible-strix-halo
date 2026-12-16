@@ -8,8 +8,11 @@
 //! eff_idle = idle - bonus_scale * (size_bonus + heat_bonus)
 //! ```
 //!
-//! The victim with the highest `eff_idle` is evicted first. Heat accumulates across `tool_calls`
-//! turns, stays intact on `length` continuations, and resets to zero on `stop` or `cancelled`.
+//! Unprotected slots (cold, small, or expired bonus) evict first by highest `eff_idle`. Protected
+//! hot-large slots (`eff_idle < 0` with both size and heat protection active) evict last by LRU
+//! (`last_active_at`), so two active coding sessions do not thrash on a small slot pool. Heat
+//! accumulates across `tool_calls` turns, stays intact on `length` continuations, and resets to
+//! zero on `stop` or `cancelled`.
 //!
 //! The PLE margin guard reserves a configurable RAM margin (`prompt_cache_ram_margin_gib`,
 //! default 14 GiB) when SSD-streamed PLE tables (`CRUCIBLE_PLE_HOST=1`) are active so RAM prompt
@@ -224,7 +227,8 @@ impl SlotEvictionTracker {
     ///
     /// 1. Reuses an idle slot that already holds `session_key` and fits `needed_tokens`.
     /// 2. Otherwise uses any empty (cold) idle slot with the smallest fitting `slot_context`.
-    /// 3. Otherwise evicts the idle fitting slot with the highest `eff_idle = idle - bonus_scale * (size_bonus + heat_bonus)`.
+    /// 3. Otherwise evicts unprotected idle slots first by highest `eff_idle`, and protected
+    ///    hot-large slots last by LRU (`last_active_at`).
     pub fn select_slot(&self, needed_tokens: i64, session_key: Option<u64>, now: f64) -> Option<usize> {
         self.select_slot_with_prefix(needed_tokens, needed_tokens.max(0) as u64, session_key, &[], now)
     }

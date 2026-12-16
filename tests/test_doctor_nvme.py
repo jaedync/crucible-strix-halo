@@ -223,6 +223,35 @@ class DoctorNvmeTest(unittest.TestCase):
         self.assertEqual(sample.stat().st_mtime_ns, before_stat.st_mtime_ns)
         self.assertEqual(sample.read_bytes(), payload)
 
+    def test_nvme_health_empty_smart_json_skips_and_bad_temps_ignored(self):
+        self.assertIsNone(doctor._kelvin_or_celsius(True))
+        self.assertIsNone(doctor._kelvin_or_celsius(float("nan")))
+        self.assertIsNone(doctor._kelvin_or_celsius(float("inf")))
+
+        runner = NvmeSmartRunner(nvme_out="{}", nvme_rc=0)
+        host = wire(self.t, runner=runner, tools=("make", "g++", "git", "nvme"))
+        (host.proc / "mounts").write_text("/dev/nvme0n1p2 / ext4 rw 0 0\n")
+        (host.dev / "nvme0").write_text("")
+        res = self._run(host)["nvme-health"]
+        self.assertEqual(res.status, "skip")
+
+    def test_nvme_health_fix_names_the_warned_controller_on_multi_nvme(self):
+        host = wire(self.t)
+        state_dir = self.t / "state_nvme1"
+        state_dir.mkdir()
+        (host.proc / "mounts").write_text(
+            f"/dev/nvme0n1p2 / ext4 rw 0 0\n"
+            f"/dev/nvme1n1p1 {state_dir} ext4 rw 0 0\n"
+        )
+        self._add_sysfs_nvme(host, "nvme0", temps=(("Composite", 42000),))
+        self._add_sysfs_nvme(host, "nvme1", temps=(("Composite", 78000),))
+        s = settings_mod.resolve(self.repo, host, ["--state-dir", str(state_dir)])
+        res = {r.id: r for r in doctor.run_checks(host, s, measure=False)}["nvme-health"]
+        self.assertEqual(res.status, "warn")
+        self.assertIn("nvme1", res.detail)
+        self.assertIn("/dev/nvme1", res.fix)
+        self.assertNotIn("/dev/nvme0", res.fix)
+
 
 if __name__ == "__main__":
     unittest.main()

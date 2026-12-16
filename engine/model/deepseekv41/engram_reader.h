@@ -868,7 +868,7 @@ class EngramSsdTable {
     if (row < 0 || row >= ls.rows) {
       throw std::out_of_range("deepseek_v41 engram: hash row out of range");
     }
-    engram_detail::RawRowCache::Row raw;
+    engram_detail::RawRowCache::Row raw{};
     uint8_t* wptr = raw.weight;
     uint8_t* sptr = raw.scale;
     std::vector<uint8_t> wide;

@@ -3,6 +3,7 @@
 The doctor only reads. It never changes the machine. A fix is a text for the user to apply.
 """
 import json
+import math
 import mmap
 import os
 import re
@@ -678,8 +679,21 @@ def _nvme_controllers_for_paths(host, mounts, paths):
                     blk_candidates.append(dm_dir.name)
         elif "/" not in tail and (block_root / tail).exists():
             blk_candidates.append(tail)
-        elif sysfs == Path("/sys"):
-            # On the real host, resolve symlinks such as /dev/disk/by-uuid/... or /dev/mapper/... via st_dev.
+        if not blk_candidates and sysfs == Path("/sys"):
+            # On the real host, resolve /dev/ symlinks (e.g. /dev/disk/by-uuid/... on Btrfs) before st_dev fallback.
+            try:
+                real_src = os.path.realpath(src)
+                if real_src.startswith("/dev/"):
+                    real_tail = real_src[len("/dev/"):]
+                    direct_real = _NVME_DEV_RE.match(real_tail)
+                    if direct_real:
+                        add_ctrl(direct_real.group(1))
+                        continue
+                    if "/" not in real_tail and (block_root / real_tail).exists():
+                        blk_candidates.append(real_tail)
+            except OSError:
+                pass
+        if not blk_candidates and sysfs == Path("/sys"):
             probe = Path(raw_path)
             while not probe.exists() and probe != probe.parent:
                 probe = probe.parent
@@ -721,11 +735,13 @@ def _nvme_sysfs_temps(host, ctrl):
 
 def _kelvin_or_celsius(val):
     """Convert NVMe temperature value to Celsius (nvme-cli JSON uses Kelvin; smartctl JSON uses Celsius)."""
+    if isinstance(val, bool):
+        return None
     try:
         num = float(val)
     except (TypeError, ValueError):
         return None
-    if num <= 0:
+    if not math.isfinite(num) or num <= 0:
         return None
     return num - 273.15 if num > 200.0 else num
 
@@ -829,7 +845,7 @@ def _nvme_health_check(host, s, add, mounts):
     if mounts is None:
         add("nvme-health", title, "skip", "/proc/mounts is not available on this host")
         return
-    paths = [s.models_dir]
+    paths = [s.ckpt, s.models_dir]
     if s.state_dir is not None:
         paths.append(s.state_dir)
     controllers = _nvme_controllers_for_paths(host, mounts, paths)
@@ -839,6 +855,7 @@ def _nvme_health_check(host, s, add, mounts):
 
     summaries = []
     warnings = []
+    warned_ctrls = []
     for ctrl in controllers:
         model, sysfs_temps = _nvme_sysfs_temps(host, ctrl)
         smart = _nvme_smart_tool(host, ctrl)
@@ -853,10 +870,12 @@ def _nvme_health_check(host, s, add, mounts):
             continue
 
         parts = []
+        ctrl_warned = False
         if temps:
             hottest_label, hottest_c = max(temps, key=lambda item: item[1])
             parts.append(f"{hottest_c:.1f} C ({hottest_label})")
             if hottest_c >= NVME_TEMP_WARN_C:
+                ctrl_warned = True
                 warnings.append(
                     f"{ctrl} temperature {hottest_c:.1f} C ({hottest_label}) reaches {NVME_TEMP_WARN_C:.0f} C warning threshold"
                 )
@@ -869,28 +888,38 @@ def _nvme_health_check(host, s, add, mounts):
             if pct is not None:
                 parts.append(f"{pct}% used")
                 if pct >= NVME_PERCENT_USED_WARN:
+                    ctrl_warned = True
                     warnings.append(f"{ctrl} endurance {pct}% used (warning at {NVME_PERCENT_USED_WARN}%)")
             if media is not None:
                 parts.append(f"media errors {media}")
                 if media > 0:
+                    ctrl_warned = True
                     warnings.append(f"{ctrl} reports media errors {media}")
             if warn_m is not None or crit_m is not None:
                 wm = warn_m or 0
                 cm = crit_m or 0
                 parts.append(f"warning/critical temp time {wm}/{cm} min")
                 if wm > 0:
+                    ctrl_warned = True
                     warnings.append(f"{ctrl} recorded {wm} min at warning temp")
                 if cm > 0:
+                    ctrl_warned = True
                     warnings.append(f"{ctrl} recorded {cm} min at critical temp")
             if crit_w is not None and crit_w > 0:
                 parts.append(f"critical warning 0x{crit_w:x}")
+                ctrl_warned = True
                 warnings.append(f"{ctrl} critical warning bitmask 0x{crit_w:x}")
             if smart.get("smart_passed") is False:
                 parts.append("SMART status failed")
+                ctrl_warned = True
                 warnings.append(f"{ctrl} SMART health status failed")
             source_tag = smart["source"]
         else:
             source_tag = "sysfs hwmon"
+        if not parts:
+            continue
+        if ctrl_warned:
+            warned_ctrls.append(ctrl)
         label = f"{ctrl} ({model})" if model else ctrl
         summaries.append(f"{label}: {', '.join(parts)} ({source_tag})")
 
@@ -899,7 +928,7 @@ def _nvme_health_check(host, s, add, mounts):
             f"no readable sysfs hwmon or SMART log for {', '.join(controllers)}")
         return
     if warnings:
-        first_ctrl = controllers[0]
+        first_ctrl = warned_ctrls[0] if warned_ctrls else controllers[0]
         add("nvme-health", title, "warn", "; ".join(warnings) + " [" + "; ".join(summaries) + "]",
             f"Improve M.2 cooling or inspect SMART counters with: sudo nvme smart-log /dev/{first_ctrl}. "
             "If media errors or drive wear are high, move models and states to a healthy NVMe drive "
@@ -966,7 +995,7 @@ def measure_nvme_read_rate(search_dirs, *, sample_bytes=NVME_READ_SAMPLE_BYTES,
 
     direct = False
     fd = -1
-    base_flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
+    base_flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NONBLOCK", 0)
     direct_flag = getattr(os, "O_DIRECT", 0)
     if direct_flag:
         try:
@@ -1011,8 +1040,12 @@ def measure_nvme_read_rate(search_dirs, *, sample_bytes=NVME_READ_SAMPLE_BYTES,
             "direct": cur_direct,
         }
 
-    buf = mmap.mmap(-1, chunk)
+    buf = None
     try:
+        try:
+            buf = mmap.mmap(-1, chunk)
+        except OSError:
+            return None
         try:
             return _read_fd(fd, direct)
         except OSError:
@@ -1037,7 +1070,8 @@ def measure_nvme_read_rate(search_dirs, *, sample_bytes=NVME_READ_SAMPLE_BYTES,
                 except OSError:
                     pass
             os.close(fd)
-        buf.close()
+        if buf is not None:
+            buf.close()
 
 
 def _nvme_read_rate_check(host, s, add, measure, nvme_read_check):
