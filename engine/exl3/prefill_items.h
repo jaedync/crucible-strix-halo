@@ -7,6 +7,7 @@
 #define PREFILL_ITEMS_HD
 #endif
 #include <algorithm>
+#include <cassert>
 #include <vector>
 
 namespace crucible {
@@ -30,6 +31,45 @@ PREFILL_ITEMS_HD inline PrefillFusedClasses PrefillFusedClassesOf(const int* K, 
   for (int i = 0; i < n; ++i) six += K[i] == 6;
   if (!fusable) return {false, false, false};
   return {true, six == n, six > 0 && six < n};
+}
+
+// Class of a width for the wide-mixed item runs below: K6 first, then the
+// K3..5 run (the non-k6 fused kernel takes per-item widths), then K7, then K8.
+PREFILL_ITEMS_HD inline int PrefillClassRank(int K) {
+  assert(K >= 3 && K <= 8);
+  return K == 6 ? 0 : (K >= 7 ? K - 5 : 1);
+}
+
+// One fused launch's item range of a wide-mixed fused group: k is 6, 0 for
+// the K3..5 run, 7 or 8.
+struct PrefillClassRun { int k, off, count; };
+
+// Item indices of count items with widths item_k, bucketed by PrefillClassRank
+// (runs in rank order, item order inside a run). runs[0..3] gets the four
+// ranges (an empty one has count 0); the caller launches the non-empty ones.
+// The bucket order does not change any output: items are disjoint tiles.
+inline std::vector<int> PrefillClassRuns(const int* item_k, int count, PrefillClassRun runs[4]) {
+  int cnt[4] = {0, 0, 0, 0};
+  for (int i = 0; i < count; ++i) ++cnt[PrefillClassRank(item_k[i])];
+  int off[4];
+  off[0] = 0;
+  for (int r = 1; r < 4; ++r) off[r] = off[r - 1] + cnt[r - 1];
+  const int k_of[4] = {6, 0, 7, 8};
+  for (int r = 0; r < 4; ++r) runs[r] = {k_of[r], off[r], cnt[r]};
+  std::vector<int> perm(count), pos(off, off + 4);
+  for (int i = 0; i < count; ++i) perm[pos[PrefillClassRank(item_k[i])]++] = i;
+  return perm;
+}
+
+// A fused packed GEMM group needs packed activations and every output width
+// a multiple of 16 * kFusedWaves (kPrefillFusedOutAlign keeps the constant
+// here in sync with prefill_linear.h). A group that cannot fuse cannot carry
+// the wide K7 and K8 classes: only the fused kernel implements them.
+constexpr int kPrefillFusedOutAlign = 128;
+inline bool PrefillGroupFusable(bool packed, const int* outs, int n) {
+  if (!packed) return false;
+  for (int i = 0; i < n; ++i) if (outs[i] % kPrefillFusedOutAlign != 0) return false;
+  return true;
 }
 
 // The width of a fused group with K7 or K8 jobs (the h6_ng8 packs). Those groups run

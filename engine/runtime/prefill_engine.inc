@@ -35,6 +35,53 @@ std::vector<int> Engine::MoeLayerWidths(const Layer& L) {
   return widths;
 }
 
+// The wide K7 and K8 classes run only inside the fused packed GEMM. A group
+// that cannot fuse (unpacked activations, or an output width that is not a
+// multiple of 16 * kFusedWaves) would fail in PrefillLinear::Build on the
+// first request; PrefillWideKOf and PrefillGroupFusable are the build-side
+// pair of this startup scan, so ChoosePrefillRows can pick the small-row
+// path at startup instead. Groups mirror PrefillPlansFor; PrefillTilesFromEnv
+// is idempotent and this runs before InitPrefill stores it.
+std::string Engine::PrefillWideGroupIssue() const {
+  const PrefillTiles tiles=PrefillTilesFromEnv(pf_tiles_);
+  const bool in_packed=tiles.In(kPrefillDefaultRows).packed, out_packed=tiles.Out(kPrefillDefaultRows).packed;
+  std::string bad;
+  auto group=[&](const std::string& name,const int* ks,const int* outs,int n,bool packed){
+    if (bad.size()>=200) return;
+    bool wide=false;
+    for (int i=0;i<n;++i) if (ks[i]>=7) wide=true;
+    if (!wide || PrefillGroupFusable(packed,outs,n)) return;
+    bad+=" "+name;
+  };
+  for (int l=0;l<kLayers && bad.size()<200;++l) {
+    const auto& L=m_.L[l]; const std::string p="L"+std::to_string(l)+".";
+    if (L.attn) {
+      const int ks[4]={L.qsa.q.K,L.qsa.k.K,L.qsa.v.K,L.qsa.idx.K};
+      const int outs[4]={L.qsa.q.O,L.qsa.k.O,L.qsa.v.O,L.qsa.idx.O};
+      group(p+"qsa-input",ks,outs,4,in_packed);
+    } else {
+      const int ks[2]={L.gdn.qkv.K,L.gdn.z.K};
+      const int outs[2]={L.gdn.qkv.O,L.gdn.z.O};
+      group(p+"gdn-input",ks,outs,2,in_packed);
+    }
+    const Lin& o=L.attn ? L.qsa.o : L.gdn.out;
+    const int ok[1]={o.K}, oo[1]={o.O};
+    group(p+"output",ok,oo,1,out_packed);
+    if (loop_loaded_) {  // PrefillPlansFor builds the shared groups only inside the loop window
+      const int gk[2]={L.moe.sg.K,L.moe.su.K}, go[2]={L.moe.sg.O,L.moe.su.O};
+      group(p+"shared-gate-up",gk,go,2,in_packed);
+      const int dk[1]={L.moe.sd.K}, dofs[1]={L.moe.sd.O};
+      group(p+"shared-down",dk,dofs,1,out_packed);
+    }
+  }
+  // MtpPrefillPlanFor: fe and fh fuse into one packed group (O = kHidden each).
+  const int mk[2]={m_.mtp.fe.K,m_.mtp.fh.K}, mo[2]={m_.mtp.fe.O,m_.mtp.fh.O};
+  group("mtp-fc",mk,mo,2,in_packed);
+  // Its {qsa.k, qsa.v, qsa.idx} group has the qsa-input group's shape and a
+  // subset of its outputs, so the rows above already cover it.
+  return bad;
+}
+
 // kPrefillAuto picks the GEMM path when the weights allow it and falls back
 // to the small-row path otherwise; an explicit row count must be supported.
 int Engine::ChoosePrefillRows(int requested) {
@@ -59,12 +106,14 @@ int Engine::ChoosePrefillRows(int requested) {
     std::exit(2);
   }
   const std::string bad=PrefillWidthIssue();
-  if (bad.empty()) {
+  const std::string wide=bad.empty() ? PrefillWideGroupIssue() : std::string();
+  if (bad.empty() && wide.empty()) {
     const int rows=requested==kPrefillAuto ? kPrefillDefaultRows : requested;
     prefill_path_="GEMM path, "+std::to_string(rows)+"-row chunks";
     return rows;
   }
-  const std::string why="prefill GEMMs need EXL3 K3..8 weights; this checkpoint has"+bad;
+  const std::string why=bad.empty() ? "fused prefill GEMMs cannot carry these wide K7/K8 groups:"+wide
+                                    : "prefill GEMMs need EXL3 K3..8 weights; this checkpoint has"+bad;
   if (requested!=kPrefillAuto) {
     std::fprintf(stderr,"%s; run with --prefill 0\n",why.c_str());
     std::exit(2);

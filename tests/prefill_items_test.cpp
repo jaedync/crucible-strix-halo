@@ -46,6 +46,59 @@ int main() {
   // A wide group is one fused class: no K6 launch and no split.
   assert(is(PrefillFusedClassesOf(k7, 4, true), true, false, false));
   std::printf("wide classes ok\n");
+  // Wide-mixed item runs (Vemloir Flash-Next: QSA q K6, k, v, indexer K8):
+  // bucketed by class, item order inside a run, runs in rank order.
+  {
+    const auto check = [&](const std::vector<int>& w, const std::vector<PrefillClassRun>& want) {
+      PrefillClassRun runs[4];
+      const std::vector<int> perm = PrefillClassRuns(w.data(), (int)w.size(), runs);
+      assert((int)perm.size() == (int)w.size());
+      std::vector<int> seen(w.size(), 0);
+      int rank = -1;
+      for (size_t i = 0; i < perm.size(); ++i) {
+        assert(perm[i] >= 0 && perm[i] < (int)w.size() && !seen[perm[i]]++);
+        const int r = PrefillClassRank(w[perm[i]]);
+        assert(r >= rank);  // rank order
+        rank = r;
+      }
+      for (int s : seen) assert(s == 1);
+      // stability: inside a class the item order is the input order
+      for (size_t i = 1; i < perm.size(); ++i)
+        if (PrefillClassRank(w[perm[i - 1]]) == PrefillClassRank(w[perm[i]])) assert(perm[i - 1] < perm[i]);
+      int nr = 0;
+      for (int r = 0; r < 4; ++r) if (runs[r].count > 0) ++nr;
+      assert(nr == (int)want.size());
+      int off = 0, j = 0;
+      for (int r = 0; r < 4; ++r) {
+        if (!runs[r].count) continue;
+        assert(runs[r].k == want[j].k && runs[r].off == want[j].off && runs[r].count == want[j].count);
+        assert(runs[r].off == off);
+        off += runs[r].count;
+        ++j;
+      }
+      assert(off == (int)w.size());
+    };
+    check({6, 8, 8, 8}, {{6, 0, 1}, {8, 1, 3}});            // q K6 first, the K8 trio after it
+    check({8, 6, 8, 4, 8}, {{6, 0, 1}, {0, 1, 1}, {8, 2, 3}});  // K3..5 run between the classes
+    check({7, 8, 8, 7, 6}, {{6, 0, 1}, {7, 1, 2}, {8, 3, 2}});  // K7 before K8
+    check({6, 7, 8}, {{6, 0, 1}, {7, 1, 1}, {8, 2, 1}});  // three wide classes at once
+    check({3, 6, 8}, {{6, 0, 1}, {0, 1, 1}, {8, 2, 1}});  // K3 rides the low run after K6
+    check({8, 8}, {{8, 0, 2}});
+    check({5, 3, 4}, {{0, 0, 3}});
+  }
+  std::printf("wide-mixed runs ok\n");
+  // A fused packed group needs packed activations and 128-aligned outputs;
+  // a wide K7/K8 group that cannot fuse must fall back (issue #102).
+  {
+    const int qsa[4] = {2048, 512, 512, 640};   // a QSA input group's output widths
+    const int out[1] = {4096};
+    const int odd[2] = {2048, 64};
+    assert(PrefillGroupFusable(true, qsa, 4));
+    assert(PrefillGroupFusable(true, out, 1));
+    assert(!PrefillGroupFusable(false, qsa, 4));  // unpacked: no fused group
+    assert(!PrefillGroupFusable(true, odd, 2));   // 64 % 128 != 0
+  }
+  std::printf("group fusable ok\n");
   // Half path items: every 128 x 128 block of every job exactly once, group by group.
   long half_items = 0;
   for (int G : {1, 3, 16})
