@@ -131,6 +131,8 @@ def parser(repo=None):
     dr.add_argument("--quiet", action="store_true", help="with --for start: print one line for each failure and nothing else")
     dr.add_argument("--check-file", type=Path, default=None,
                     help="with --for start: where to write the result (default .crucible/last-start-check.json)")
+    dr.add_argument("--nvme-read-check", action="store_true",
+                    help="run a bounded read-only sequential read speed check on an existing model or state file (zero disk writes)")
     up = sub.add_parser("update", help="move to the newest release")
     up.add_argument("--yes", "-y", action="store_true", help="no question (for scripts and agents)")
     up.add_argument("--check", action="store_true", help="only say whether a newer release exists; change nothing")
@@ -416,7 +418,8 @@ def main(argv=None, host=None, repo=None):
         if args.for_ == "start":
             return doctor.for_start(host, _settings(args, host, repo), quiet=args.quiet, as_json=args.json,
                                     check_file=args.check_file)
-        return doctor.main(host, _settings(args, host, repo), as_json=args.json, measure=not args.no_disk_check)
+        return doctor.main(host, _settings(args, host, repo), as_json=args.json, measure=not args.no_disk_check,
+                           nvme_read_check=args.nvme_read_check)
     if args.cmd == "service":
         return _service(args, host, repo)
     if args.cmd in ("update", "uninstall"):

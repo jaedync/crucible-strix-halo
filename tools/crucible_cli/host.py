@@ -139,6 +139,7 @@ class Host:
     fs_usage: Callable[[Path], Any] = None  # _fs_usage (set in real()); fake hosts keep None unless provided
     port_free: Callable[[str, int], bool] = _port_free
     disk_measure: Callable[[Path, int], Any] = None  # diskmeasure.measure (set in real()); tests give a fake
+    nvme_read_measure: Callable[[Any], Any] = None  # doctor.measure_nvme_read_rate (set in real()); fake hosts keep None
     port_in_use: Callable[[str, int], bool] = _port_in_use
     groups: Callable[[], list] = _groups
     can_access: Callable[[Path, int], bool] = os.access
@@ -157,5 +158,6 @@ class Host:
         from .runner import Runner
         is_tty = sys.stdin.isatty() and sys.stdout.isatty()
         from .diskmeasure import measure
+        from .doctor import measure_nvme_read_rate
         return cls(runner=Runner(), http=Http(), is_tty=is_tty, tty_prompt=None if is_tty else _tty_prompt(),
-                   disk_measure=measure, fs_usage=_fs_usage)
+                   disk_measure=measure, nvme_read_measure=measure_nvme_read_rate, fs_usage=_fs_usage)
