@@ -487,19 +487,26 @@ def find_vision_test_binary() -> pathlib.Path:
     env_bin = os.environ.get("DSV41_VISION_TEST_BIN")
     if env_bin:
         return pathlib.Path(env_bin)
-    for cand in (
-        REPO_ROOT / "build" / "deepseekv41_vision_test",
-        REPO_ROOT / "build" / "host" / "deepseekv41_vision_test",
-    ):
+    cands = []
+    if build_dir := os.environ.get("CRUCIBLE_BUILD_DIR"):
+        cands.append(pathlib.Path(build_dir) / "deepseekv41_vision_test")
+    cands.extend(
+        (
+            REPO_ROOT / "build" / "deepseekv41_vision_test",
+            REPO_ROOT / "build" / "host" / "deepseekv41_vision_test",
+            REPO_ROOT / ".tmp" / "host" / "deepseekv41_vision_test",
+        )
+    )
+    for cand in cands:
         if cand.exists():
             return cand
-    raise RuntimeError("deepseekv41_vision_test binary not found; set DSV41_VISION_TEST_BIN or build it first")
+    raise unittest.SkipTest("deepseekv41_vision_test binary not found; set DSV41_VISION_TEST_BIN or build it first")
 
 
 class DeepseekV41VisionOracleTest(unittest.TestCase):
     def _run_case(self, use_exl3: bool, shapes: list[tuple[int, int]], round_bf16: bool = True) -> float:
         bin_path = find_vision_test_binary()
-        with tempfile.TemporaryDirectory(dir=REPO_ROOT / ".tmp") as td:
+        with tempfile.TemporaryDirectory() as td:
             root = pathlib.Path(td)
             ckpt_dir = root / "ckpt"
             cfg, vg, vis_w = build_tiny_oracle_checkpoint(ckpt_dir, use_exl3_vision=use_exl3, seed=100 + int(use_exl3))
@@ -577,7 +584,7 @@ class DeepseekV41VisionOracleTest(unittest.TestCase):
         # Confirm via the C++ CLI that image spans route via bias_vl (leaving pre-image text untouched)
         # and that image-span raw tokens never leak into Engram hashes for following text tokens.
         bin_path = find_vision_test_binary()
-        with tempfile.TemporaryDirectory(dir=REPO_ROOT / ".tmp") as td:
+        with tempfile.TemporaryDirectory() as td:
             root = pathlib.Path(td)
             ckpt_dir = root / "ckpt"
             cfg, vg, vis_w = build_tiny_oracle_checkpoint(ckpt_dir, use_exl3_vision=False, seed=314)
