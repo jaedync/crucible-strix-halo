@@ -1,4 +1,4 @@
-// Unified fused-stage stream-grid decode MoE kernel (CRUCIBLE_MOE_B128=13, R = 1..4).
+// Unified fused-stage stream-grid decode MoE kernel (CRUCIBLE_MOE_B128=13, R = 1..8).
 //
 // Fuses the full five-kernel decode MoE stage into one persistent b128 stream-grid launch:
 //   1. Prologue (cooperative block, once per persistent workgroup):
@@ -36,7 +36,7 @@ struct MoeSgStageArgs {
 };
 
 // Persistent per-block routing state (survives the prologue for all claimed units and combines).
-// Temporary arrays (sel, map, mapj, rows) live in MoeSgRouteScratch so persistent LDS stays <= 1.5 KB at R = 4.
+// Temporary arrays (sel, map, mapj, rows) live in MoeSgRouteScratch so persistent LDS stays compact (<= 1.8 KB at R = 5).
 template <int R>
 struct MoeSgRouteState {
   static_assert(R >= 1 && R <= kMoeSgStageMaxR && kMoeSgStageMaxR <= kMaxRows);
@@ -49,21 +49,23 @@ struct MoeSgRouteState {
   const __half* csvh[R * kSlots];
 };
 
-// Route up to 4 rows concurrently (R <= kMoeSgStageMaxR = 4) with bounded candidate-buffer LDS.
-constexpr int kSgRouteWaves = kExperts <= 256 ? 8 : 4;
+// Route up to 8 rows concurrently (all 8 waves of the block) with compact uint16_t ci and uint8_t rows
+// so total LDS stays <= 32 KiB (2 blocks/CU) at R = 8 on both Qwen4 (256 experts) and Flash-Next (512 experts).
+constexpr int kSgRouteWaves = 8;
 
 // Temporary routing scratch used only during the prologue; aliased with per-wave x/weight LDS (`smem.run`).
 template <int R>
 struct MoeSgRouteScratch {
+  static_assert(kExperts <= 65535 && kMoeSgStageMaxR <= 8);
   static constexpr int kBufRows = R < kSgRouteWaves ? R : kSgRouteWaves;
   float cv[kBufRows * kExperts];
-  int ci[kBufRows * kExperts];
+  uint16_t ci[kBufRows * kExperts];
   int sel[R * kTopK];
   float top[R * kTopK];
   int occ[R * kTopK];
   int map[R * kTopK];
   int mapj[R * kTopK];
-  int rows[R * kTopK * R];
+  uint8_t rows[R * kTopK * R];
 };
 
 // Bit-exact top-K + softmax for row `r` (one wave using candidate buffer `slot_r`), matching MoeRouteKernel.
@@ -92,7 +94,7 @@ __device__ __forceinline__ void MoeSgStageRouteRow(const float* __restrict__ lg,
   const unsigned at = (unsigned)__ballot(rk == kTopK - 1);
   const float T = at ? __int_as_float(__builtin_amdgcn_readlane(__float_as_int(mx), __builtin_ctz(at))) : -INFINITY;
   float* cv = rt.cv + slot_r * kExperts;
-  int* ci = rt.ci + slot_r * kExperts;
+  uint16_t* ci = rt.ci + slot_r * kExperts;
   const unsigned lower = (1u << lane) - 1;
   int n = 0;
 #pragma unroll
@@ -102,18 +104,18 @@ __device__ __forceinline__ void MoeSgStageRouteRow(const float* __restrict__ lg,
     if (c) {
       const int q = n + __popc(m & lower);
       cv[q] = v[j];
-      ci[q] = lane + 32 * j;
+      ci[q] = (uint16_t)(lane + 32 * j);
     }
     n += __popc(m);
   }
   MoeWaveSync();
   for (int i = lane; i < n; i += 32) {
     const float x = cv[i];
-    const int e = ci[i];
+    const int e = (int)ci[i];
     int rank = 0;
     for (int q = 0; q < n; ++q) {
       const float o = cv[q];
-      rank += (o > x) || (o == x && ci[q] < e);
+      rank += (o > x) || (o == x && (int)ci[q] < e);
     }
     if (rank < kTopK) {
       rt.sel[r * kTopK + rank] = e;
@@ -149,7 +151,7 @@ __device__ __forceinline__ void MoeSgStagePrologue(const MoeSgStageArgs& a, MoeS
     const int u = MoeSlotJob(rt.sel, rt.occ, t), j = rt.occ[t] % kMaxRows;
     rt.map[t] = u;
     rt.mapj[t] = j;
-    rt.rows[u * R + j] = t / kTopK;
+    rt.rows[u * R + j] = (uint8_t)(t / kTopK);
     if (j == 0) {
       st.list[u] = rt.sel[t];
       st.count[u] = MoeSlotCount(rt.sel, rt.occ, R, t);
@@ -279,6 +281,8 @@ MoeSgStageKernel(MoeSgStageArgs a) {
     } run;
     MoeSgRouteScratch<R> rt;
   } smem;
+  static_assert(sizeof(st) + sizeof(smem) <= 32768,
+                "MoeSgStageKernel LDS must stay <= 32 KiB for >= 2 blocks/CU occupancy");
 
   if constexpr (kHold && !kHoldMid) {
     if (blockIdx.x == 0 && threadIdx.x == 0) LookaheadHold(kHoldBlocks);

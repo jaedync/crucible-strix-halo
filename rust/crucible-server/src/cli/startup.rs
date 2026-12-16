@@ -143,6 +143,10 @@ pub trait Startup {
     fn root(&self) -> PathBuf;
     /// os.environ.get(name)
     fn env(&self, name: &str) -> Option<String>;
+    /// Raw OS value of an environment variable (preserves non-UTF-8 bytes for path checks).
+    fn env_os(&self, name: &str) -> Option<std::ffi::OsString> {
+        self.env(name).map(std::ffi::OsString::from)
+    }
     /// os.environ.pop(name, None)
     fn env_pop(&mut self, name: &str) -> Option<String>;
     /// os.environ[name] = value

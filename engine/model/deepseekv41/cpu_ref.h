@@ -265,6 +265,7 @@ inline void SparseAttnToken(const float* q, const float* kv_bank, const float* a
 struct DeepseekV41CpuState {
   int pos = 0;
   int max_seq_len = 0;
+  bool decoder_window_valid = true;
   // Per-layer sliding window ring buffer: [n_layers][window_size * head_dim]
   std::vector<std::vector<float>> window_kv_cache;
   // Per kv_source compressed KV cache: [n_kv_sources][(max_seq_len / ratio) * head_dim]
@@ -279,6 +280,7 @@ struct DeepseekV41CpuState {
   void Init(const DeepseekV41Config& cfg, int max_len, const std::vector<int>& engram_token_map = {}) {
     pos = 0;
     max_seq_len = max_len;
+    decoder_window_valid = true;
     const DeepseekV41Geometry& g = cfg.geom;
     window_kv_cache.assign(static_cast<size_t>(g.num_hidden_layers),
                            std::vector<float>(static_cast<size_t>(g.sliding_window) * static_cast<size_t>(g.head_dim), 0.0f));
@@ -306,6 +308,7 @@ struct DeepseekV41CpuState {
 
   void Reset() {
     pos = 0;
+    decoder_window_valid = true;
     for (auto& v : window_kv_cache) std::fill(v.begin(), v.end(), 0.0f);
     for (auto& v : compress_kv_cache) std::fill(v.begin(), v.end(), 0.0f);
     for (auto& v : index_k_cache) std::fill(v.begin(), v.end(), 0.0f);

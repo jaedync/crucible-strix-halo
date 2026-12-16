@@ -210,7 +210,7 @@ fn actions() -> Vec<Action> {
             default: Arg::None,
             default_is_str: false,
             metavar: None,
-            help: Some("QSA K/V cache storage dtype (maps to CRUCIBLE_QSA_KV_QUANT): fp16 (default, 2048 B/pos), q8 (inline Q8_0-g32, 1088 B/pos), or q8-q4_1 (hybrid Q8_0-g32 K + affine Q4_1-g32 V, 864 B/pos, -58% QSA KV RAM). CRUCIBLE_EXACT=1 forces fp16.".into()),
+            help: Some("QSA K/V cache storage dtype (maps to CRUCIBLE_QSA_KV_QUANT): fp16 (default, 2048 B/pos), q8 (inline Q8_0-g32, 1088 B/pos; recommended compressed floor for coding), or q8-q4_1 (hybrid Q8_0-g32 K + affine Q4_1-g32 V, 864 B/pos, -58% QSA KV RAM; trades V precision for maximum concurrency and context; see docs/LONG_CONTEXT.md). CRUCIBLE_EXACT=1 forces fp16.".into()),
             required: false,
         },
         Action {

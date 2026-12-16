@@ -352,9 +352,9 @@ fn deepseekv41_128g_uma_fit_and_engram_ssd_exclusion() {
         mtp_window: 0,
     };
     let rec = uma_fit::recommend_defaults(&host_128, &fp, false).unwrap();
-    assert_eq!((rec.streams, rec.ctx, rec.conversation_cache_mib), (4, 262_144, 0));
+    assert_eq!((rec.streams, rec.ctx, rec.conversation_cache_mib), (4, 262_144, 2048));
 
-    // Zero-config pre-flight injects 4 x 256K and accepts explicit 1 x 1M at default/256 prefill;
+    // Zero-config pre-flight injects 4 x 256K with 2048 MiB conversation cache, accepts explicit 1 x 1M at default/256 prefill;
     // accepts 2048 prefill rows and refuses 4096 rows and 8 x 1M.
     let ckpt = scratch("zcfg");
     write_flash_ckpt(&ckpt, weights_text_dspark);
@@ -367,10 +367,8 @@ fn deepseekv41_128g_uma_fit_and_engram_ssd_exclusion() {
     assert!(!prep.set_ple_host);
     assert!(prep.argv.windows(2).any(|p| p == ["--streams", "4"]));
     assert!(prep.argv.windows(2).any(|p| p == ["--ctx", "262144"]));
-    // A fresh GPU slot resets its prefix. Enabling replay would enqueue a
-    // second, useless full prefill after each tool call.
-    assert!(prep.argv.windows(2).any(|p| p == ["--conversation-cache-mib", "0"]));
-    assert!(!prep.argv.windows(2).any(|p| p == ["--session-replay", "1"] || p == ["--extend-tool-tails", "1"]));
+    assert!(prep.argv.windows(2).any(|p| p == ["--conversation-cache-mib", "2048"]));
+    assert!(prep.argv.windows(2).any(|p| p == ["--host-reserve-mib", "6144"]));
 
     let argv_1m: Vec<String> =
         ["crucible-server", &ckpt_s, "--streams", "1", "--ctx", "1048576"].iter().map(|s| s.to_string()).collect();
@@ -524,6 +522,363 @@ fn deepseekv41_live_dlopen_plugin_serve_line_link() {
     assert_eq!(shut.get("event").and_then(Value::as_str), Some("batch_end"));
     assert_eq!(shut.get("op").and_then(Value::as_str), Some("shutdown"));
 
+    let sink = CaptureSink::default();
+    link.shutdown(5.0, &sink).unwrap();
+    assert_eq!(link.wait(5.0), Some(0));
+    let _ = fs::remove_dir_all(&ckpt);
+}
+
+fn write_tiny_weighted_deepseekv41_ckpt(dir: &Path) {
+    const LAYERS: usize = 4;
+    const VOCAB: usize = 64;
+    const HIDDEN: usize = 32;
+    const HC: usize = 2;
+    const HEADS: usize = 2;
+    const HEAD_DIM: usize = 32;
+    const ROPE_DIM: usize = 16;
+    const Q_LORA: usize = 16;
+    const O_GROUPS: usize = 2;
+    const O_LORA: usize = 16;
+    const WINDOW: usize = 4;
+    const IDX_HEADS: usize = 2;
+    const IDX_HEAD_DIM: usize = 32;
+    const ROUTED: usize = 2;
+    const MOE_INTER: usize = 32;
+
+    let cfg = format!(
+        r#"{{
+      "architectures": ["DeepseekV41ForCausalLM"],
+      "model_type": "deepseek_v41",
+      "text_config": {{
+        "model_type": "deepseek_v41_text",
+        "vocab_size": {VOCAB},
+        "hidden_size": {HIDDEN},
+        "num_hidden_layers": {LAYERS},
+        "num_attention_heads": {HEADS},
+        "head_dim": {HEAD_DIM},
+        "qk_rope_head_dim": {ROPE_DIM},
+        "q_lora_rank": {Q_LORA},
+        "o_groups": {O_GROUPS},
+        "o_lora_rank": {O_LORA},
+        "sliding_window": {WINDOW},
+        "hc_mult": {HC},
+        "hc_sinkhorn_iters": 4,
+        "hc_eps": 1e-20,
+        "rms_norm_eps": 1e-20,
+        "max_position_embeddings": 1024,
+        "original_max_position_embeddings": 128,
+        "rope_theta": 10000.0,
+        "compress_rope_theta": 100000.0,
+        "rope_scaling": {{"type": "yarn", "factor": 2.0, "beta_fast": 32.0, "beta_slow": 1.0}},
+        "kv_source_layer_ids": [1, 2],
+        "index_source_layer_ids": [1, 2, 3],
+        "candidate_source_layer_id": 2,
+        "candidate_block_size": 2,
+        "candidate_topk_blocks": 2,
+        "compress_ratios": [0, 2, 1, 1],
+        "index_n_heads": {IDX_HEADS},
+        "index_head_dim": {IDX_HEAD_DIM},
+        "index_topk": 3,
+        "moe_intermediate_size": {MOE_INTER},
+        "n_routed_experts": {ROUTED},
+        "num_experts_per_tok": 1,
+        "n_shared_experts": 1,
+        "scoring_func": "sqrtsoftplus",
+        "topk_method": "noaux_tc",
+        "norm_topk_prob": true,
+        "gate_temp": 0.5,
+        "routed_scaling_factor": 1.5,
+        "swiglu_limit": 7.0,
+        "engram_layer_ids": [],
+        "engram_num_embeddings": [],
+        "num_nextn_predict_layers": 0,
+        "bos_token_id": 0,
+        "eos_token_id": [1],
+        "pad_token_id": 2
+      }}
+    }}"#
+    );
+    fs::write(dir.join("config.json"), cfg).unwrap();
+
+    struct Builder {
+        rng: u64,
+        tensors: Vec<(String, &'static str, Vec<usize>, Vec<u8>)>,
+    }
+    impl Builder {
+        fn next_f32(&mut self, scale: f32) -> f32 {
+            self.rng = self.rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let u = ((self.rng >> 40) as f32) / ((1u32 << 24) as f32);
+            (u * 2.0 - 1.0) * scale
+        }
+        fn bf16(&mut self, name: String, shape: Vec<usize>, scale: f32) {
+            let n: usize = shape.iter().product();
+            let mut bytes = Vec::with_capacity(n * 2);
+            for _ in 0..n {
+                let bits = self.next_f32(scale).to_bits();
+                bytes.extend_from_slice(&((bits >> 16) as u16).to_le_bytes());
+            }
+            self.tensors.push((name, "BF16", shape, bytes));
+        }
+        fn f32(&mut self, name: String, shape: Vec<usize>, vals: Vec<f32>) {
+            let mut bytes = Vec::with_capacity(vals.len() * 4);
+            for v in vals {
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            self.tensors.push((name, "F32", shape, bytes));
+        }
+    }
+    let mut b = Builder { rng: 0x51a7_d541_9e37_79b9, tensors: Vec::new() };
+
+    b.bf16("embed.weight".into(), vec![VOCAB, HIDDEN], 0.15);
+    b.f32("norm.weight".into(), vec![HIDDEN], vec![1.0; HIDDEN]);
+    b.bf16("head.weight".into(), vec![VOCAB, HIDDEN], 0.15);
+
+    for l in 0..LAYERS {
+        let lp = format!("layers.{l}");
+        b.f32(format!("{lp}.attn_norm.weight"), vec![HIDDEN], vec![1.0; HIDDEN]);
+        b.f32(format!("{lp}.ffn_norm.weight"), vec![HIDDEN], vec![1.0; HIDDEN]);
+        let mix_hc = (2 + HC) * HC;
+        for kind in ["hc_attn", "hc_ffn"] {
+            let mut fn_v = Vec::with_capacity(mix_hc * HC * HIDDEN);
+            for _ in 0..(mix_hc * HC * HIDDEN) {
+                fn_v.push(b.next_f32(0.04));
+            }
+            b.f32(format!("{lp}.{kind}_fn"), vec![mix_hc, HC * HIDDEN], fn_v);
+            b.f32(format!("{lp}.{kind}_scale"), vec![3], vec![0.05, 0.05, 0.05]);
+            let mut base = vec![0.0f32; mix_hc];
+            for j in 0..HC {
+                base[j] = -0.2;
+                for k in 0..HC {
+                    base[2 * HC + j * HC + k] = if j == k { 2.0 } else { -1.0 };
+                }
+            }
+            b.f32(format!("{lp}.{kind}_base"), vec![mix_hc], base);
+        }
+        let ap = format!("{lp}.attn");
+        b.bf16(format!("{ap}.wq_a.weight"), vec![Q_LORA, HIDDEN], 0.06);
+        b.f32(format!("{ap}.q_norm.weight"), vec![Q_LORA], vec![1.0; Q_LORA]);
+        b.bf16(format!("{ap}.wq_b.weight"), vec![HEADS * HEAD_DIM, Q_LORA], 0.06);
+        b.bf16(format!("{ap}.wkv.weight"), vec![HEAD_DIM, HIDDEN], 0.06);
+        b.f32(format!("{ap}.kv_norm.weight"), vec![HEAD_DIM], vec![1.0; HEAD_DIM]);
+        b.f32(format!("{ap}.attn_sink"), vec![HEADS], vec![0.1, -0.1]);
+        b.bf16(format!("{ap}.wo_a.weight"), vec![O_GROUPS * O_LORA, (HEADS / O_GROUPS) * HEAD_DIM], 0.06);
+        b.bf16(format!("{ap}.wo_b.weight"), vec![HIDDEN, O_GROUPS * O_LORA], 0.06);
+        if l == 1 || l == 2 {
+            b.bf16(format!("{ap}.compressor.wkv.weight"), vec![HEAD_DIM, HIDDEN], 0.06);
+            if l == 1 {
+                b.bf16(format!("{ap}.compressor.wgate.weight"), vec![HEAD_DIM, HIDDEN], 0.06);
+            }
+            b.f32(format!("{ap}.compressor.norm.weight"), vec![HEAD_DIM], vec![1.0; HEAD_DIM]);
+            b.f32(format!("{ap}.compressor.ape"), vec![2, HEAD_DIM], vec![0.01; 2 * HEAD_DIM]);
+        }
+        if l >= 1 {
+            b.bf16(format!("{ap}.indexer.wq_b.weight"), vec![IDX_HEADS * IDX_HEAD_DIM, Q_LORA], 0.06);
+            b.bf16(format!("{ap}.indexer.weights_proj.weight"), vec![IDX_HEADS, HIDDEN], 0.06);
+            if l == 1 || l == 2 {
+                b.bf16(format!("{ap}.indexer.wk.weight"), vec![IDX_HEAD_DIM, HEAD_DIM], 0.06);
+                b.f32(format!("{ap}.indexer.k_norm.weight"), vec![IDX_HEAD_DIM], vec![1.0; IDX_HEAD_DIM]);
+            }
+        }
+        let fp = format!("{lp}.ffn");
+        b.bf16(format!("{fp}.gate.weight"), vec![ROUTED, HIDDEN], 0.06);
+        b.f32(format!("{fp}.gate.bias"), vec![ROUTED], vec![0.05, -0.05]);
+        b.f32(format!("{fp}.gate.bias_vl"), vec![ROUTED], vec![0.0; ROUTED]);
+        for e in 0..ROUTED {
+            b.bf16(format!("{fp}.experts.{e}.w1.weight"), vec![MOE_INTER, HIDDEN], 0.06);
+            b.bf16(format!("{fp}.experts.{e}.w3.weight"), vec![MOE_INTER, HIDDEN], 0.06);
+            b.bf16(format!("{fp}.experts.{e}.w2.weight"), vec![HIDDEN, MOE_INTER], 0.06);
+        }
+        b.bf16(format!("{fp}.shared_experts.w1.weight"), vec![MOE_INTER, HIDDEN], 0.06);
+        b.bf16(format!("{fp}.shared_experts.w3.weight"), vec![MOE_INTER, HIDDEN], 0.06);
+        b.bf16(format!("{fp}.shared_experts.w2.weight"), vec![HIDDEN, MOE_INTER], 0.06);
+    }
+    let tensors = b.tensors;
+
+    let shard = "model-00001-of-00001.safetensors";
+    let mut hdr = String::from("{");
+    let mut wm = String::from(r#"{"metadata":{"total_size":1024},"weight_map":{"#);
+    let mut off = 0usize;
+    for (idx, (name, dtype, shape, bytes)) in tensors.iter().enumerate() {
+        if idx > 0 {
+            hdr.push(',');
+            wm.push(',');
+        }
+        let shape_s: Vec<String> = shape.iter().map(|d| d.to_string()).collect();
+        let end = off + bytes.len();
+        hdr.push_str(&format!(
+            r#""{name}":{{"dtype":"{dtype}","shape":[{}],"data_offsets":[{off},{end}]}}"#,
+            shape_s.join(",")
+        ));
+        wm.push_str(&format!(r#""{name}":"{shard}""#));
+        off = end;
+    }
+    hdr.push('}');
+    wm.push_str("}}");
+    let mut buf = Vec::with_capacity(8 + hdr.len() + off);
+    buf.extend_from_slice(&(hdr.len() as u64).to_le_bytes());
+    buf.extend_from_slice(hdr.as_bytes());
+    for (_, _, _, bytes) in &tensors {
+        buf.extend_from_slice(bytes);
+    }
+    fs::write(dir.join(shard), buf).unwrap();
+    fs::write(dir.join("model.safetensors.index.json"), wm).unwrap();
+}
+
+#[test]
+fn deepseekv41_live_dlopen_prefix_cache_reuse_and_telemetry() {
+    let so = find_deepseekv41_host_so();
+    let ckpt = scratch("live-cache");
+    write_tiny_weighted_deepseekv41_ckpt(&ckpt);
+    let ckpt_s = ckpt.to_string_lossy().into_owned();
+
+    let shared = Arc::new(Shared::new(
+        EngineConfig::default(),
+        Arc::new(SystemClock),
+        Arc::new(CaptureSink::default()),
+    ));
+    let argv: Vec<String> = vec![
+        "crucible-deepseekv41".into(),
+        "serve".into(),
+        ckpt_s,
+        "--ctx".into(),
+        "128".into(),
+        "--streams".into(),
+        "1".into(),
+        "--prefill".into(),
+        "8".into(),
+        "--conversation-cache-mib".into(),
+        "64".into(),
+        "--host-reserve-mib".into(),
+        "1024".into(),
+        "--session-replay".into(),
+        "1".into(),
+    ];
+    let link = PluginServeLineLink::start(&so, Some("deepseekv41"), &argv, shared).unwrap();
+    let ready = link.recv(5.0).expect("ready event");
+    assert_eq!(ready.get("event").and_then(Value::as_str), Some("ready"));
+
+    let run_turn = |req_id: i64, req_json: &str| -> (i64, Vec<i64>, Value) {
+        link.send(&format!(r#"{{"op":"open","request_id":{req_id},"request":{req_json}}}"#)).unwrap();
+        let opened = link.recv(5.0).expect("opened");
+        assert_eq!(opened.get("event").and_then(Value::as_str), Some("opened"));
+        let opened_cached = int_of(opened.get("cached_tokens")).unwrap_or(-1);
+        let open_end = link.recv(5.0).expect("open batch_end");
+        assert_eq!(open_end.get("event").and_then(Value::as_str), Some("batch_end"));
+
+        let mut toks = Vec::new();
+        let mut done: Option<Value> = None;
+        // Prefill chunks until token arrives or done.
+        for _ in 0..32 {
+            link.send(&format!(r#"{{"op":"prefill","request_id":{req_id}}}"#)).unwrap();
+            let mut got_token = false;
+            loop {
+                let ev = link.recv(5.0).expect("prefill event");
+                match ev.get("event").and_then(Value::as_str) {
+                    Some("token") => {
+                        toks.push(int_of(ev.get("id")).unwrap());
+                        got_token = true;
+                    }
+                    Some("done") => {
+                        done = Some(ev);
+                    }
+                    Some("batch_end") => break,
+                    other => panic!("unexpected prefill event: {other:?} {ev:?}"),
+                }
+            }
+            if got_token || done.is_some() {
+                break;
+            }
+        }
+        for _ in 0..32 {
+            if done.is_some() {
+                break;
+            }
+            link.send(&format!(r#"{{"op":"step","request_ids":[{req_id}]}}"#)).unwrap();
+            loop {
+                let ev = link.recv(5.0).expect("step event");
+                match ev.get("event").and_then(Value::as_str) {
+                    Some("token") => toks.push(int_of(ev.get("id")).unwrap()),
+                    Some("done") => done = Some(ev),
+                    Some("batch_end") => break,
+                    other => panic!("unexpected step event: {other:?} {ev:?}"),
+                }
+            }
+        }
+        (opened_cached, toks, done.expect("done event"))
+    };
+
+    // Turn 1: cold 12-token prompt with interior shared_prefix_tokens=6 and cache_prefix_tokens=10.
+    let p1 = "[3,4,5,6,7,8,9,10,11,12,13,14]";
+    let (oc1, t1, d1) = run_turn(
+        1,
+        &format!(r#"{{"ids":{p1},"max_tokens":3,"temperature":0.0,"shared_prefix_tokens":6,"cache_prefix_tokens":10}}"#),
+    );
+    assert_eq!(oc1, 0);
+    assert_eq!(t1.len(), 3);
+    assert!(matches!(d1.get("cache_hit"), Some(Value::Bool(false))));
+    assert_eq!(int_of(d1.get("cached_tokens")), Some(0));
+    assert_eq!(int_of(d1.get("prefill_tokens")), Some(12));
+
+    // Turn 2: multi-turn continuation (Turn 1 prompt + generated tokens + 2 new user tokens) -> in-slot hit!
+    // Turn 1's last emitted token (t1[2]) was sampled from logits at pos=14 and not yet forwarded, so KV has 14 tokens.
+    let p2_ids = format!("[3,4,5,6,7,8,9,10,11,12,13,14,{},{},{},15,16]", t1[0], t1[1], t1[2]);
+    let (oc2, t2, d2) = run_turn(2, &format!(r#"{{"ids":{p2_ids},"max_tokens":3,"temperature":0.0}}"#));
+    assert_eq!(oc2, 14);
+    assert!(matches!(d2.get("cache_hit"), Some(Value::Bool(true))));
+    assert_eq!(int_of(d2.get("cached_tokens")), Some(14));
+    assert_eq!(int_of(d2.get("prefill_tokens")), Some(3));
+
+    // Turn 2b: cold bypass produces bit-exact tokens for Turn 2 and evicts slot state.
+    let (oc2b, t2b, d2b) = run_turn(
+        3,
+        &format!(r#"{{"ids":{p2_ids},"max_tokens":3,"temperature":0.0,"cache_control":"bypass"}}"#),
+    );
+    assert_eq!(oc2b, 0);
+    assert!(matches!(d2b.get("cache_hit"), Some(Value::Bool(false))));
+    assert_eq!(t2, t2b);
+
+    // Turn 3: thinking-strip divergence at cache_prefix_tokens=10 hits host-RAM snapshot!
+    let p3_ids = "[3,4,5,6,7,8,9,10,11,12,20,21]";
+    let (oc3, t3, d3) = run_turn(4, &format!(r#"{{"ids":{p3_ids},"max_tokens":3,"temperature":0.0}}"#));
+    assert_eq!(oc3, 10);
+    assert!(matches!(d3.get("cache_hit"), Some(Value::Bool(true))));
+    assert_eq!(int_of(d3.get("cached_tokens")), Some(10));
+    assert_eq!(int_of(d3.get("prefill_tokens")), Some(2));
+    assert!(int_of(d3.get("cache_bytes")).unwrap_or(0) > 0);
+
+    // Turn 3b: cold bypass matches Turn 3 exactly.
+    let (_oc3b, t3b, _d3b) = run_turn(
+        5,
+        &format!(r#"{{"ids":{p3_ids},"max_tokens":3,"temperature":0.0,"cache_control":"bypass"}}"#),
+    );
+    assert_eq!(t3, t3b);
+
+    // Turn 4: branch from shared_prefix_tokens=6 hits host-RAM snapshot!
+    let p4_ids = "[3,4,5,6,7,8,25,26]";
+    let (oc4, _t4, d4) = run_turn(6, &format!(r#"{{"ids":{p4_ids},"max_tokens":2,"temperature":0.0}}"#));
+    assert_eq!(oc4, 6);
+    assert!(matches!(d4.get("cache_hit"), Some(Value::Bool(true))));
+
+    // Turn 5: return to Turn 2 conversation restores from host RAM after slot was overwritten!
+    // Turn 2 had 17 prompt tokens + 2 forwarded generated tokens = 19 cached tokens.
+    let p5_ids = format!(
+        "[3,4,5,6,7,8,9,10,11,12,13,14,{},{},{},15,16,{},{},{},30,31]",
+        t1[0], t1[1], t1[2], t2[0], t2[1], t2[2]
+    );
+    let (oc5, t5, d5) = run_turn(7, &format!(r#"{{"ids":{p5_ids},"max_tokens":2,"temperature":0.0}}"#));
+    assert_eq!(oc5, 19);
+    assert!(matches!(d5.get("cache_hit"), Some(Value::Bool(true))));
+    assert_eq!(int_of(d5.get("prefill_tokens")), Some(3));
+    assert!(int_of(d5.get("cache_bytes")).unwrap_or(0) > 0);
+    let (_oc5b, t5b, _d5b) = run_turn(
+        8,
+        &format!(r#"{{"ids":{p5_ids},"max_tokens":2,"temperature":0.0,"cache_control":"bypass"}}"#),
+    );
+    assert_eq!(t5, t5b);
+
+    link.send(r#"{"op":"shutdown"}"#).unwrap();
+    let shut = link.recv(5.0).expect("shutdown end");
+    assert_eq!(shut.get("event").and_then(Value::as_str), Some("batch_end"));
     let sink = CaptureSink::default();
     link.shutdown(5.0, &sink).unwrap();
     assert_eq!(link.wait(5.0), Some(0));

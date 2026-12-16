@@ -150,6 +150,15 @@ int main() {
     const auto parsed_tok = crucible::BuildLookupTokenClassesFromVocabJson(sample_tok, 300);
     assert(parsed_tok.IsLineBreak(198) && parsed_tok.IsBlank(198));
     assert(!parsed_tok.IsLineBreak(220) && parsed_tok.IsBlank(220));
+    // 7. MemoryBytes() accounts for prompt list-splice buffers (prompt_tokens_, prompt_lines_, line_end_*).
+    {
+      LookupIndex plain(4);
+      plain.Append(prompt);
+      LookupIndex spliced(4);
+      spliced.AppendPrompt(prompt, &cls);
+      const size_t min_splice_bytes = prompt.size() * sizeof(int) + 4096u * sizeof(int32_t);
+      assert(spliced.MemoryBytes() >= plain.MemoryBytes() + min_splice_bytes);
+    }
   }
 
   std::puts("PASS: LookupIndex proposes the LookupDraft and list-spliced drafts");

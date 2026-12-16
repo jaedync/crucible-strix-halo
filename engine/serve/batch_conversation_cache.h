@@ -201,6 +201,13 @@ class BatchConversationCache {
     return Confirm(cache_.FindEntry(ids, policy, ids.size() - 1,
                                     [](const Entry& entry) { return !entry.snapshot->resume.prompt_only; }));
   }
+  // Longest entry (prompt frontier or generated tail) accepted by `accept`, updating LRU and probation marks.
+  template<class Accept>
+  std::shared_ptr<const Entry> FindMatching(std::span<const int> ids, const ConversationPolicy& policy,
+                                            size_t max_length, Accept accept) {
+    if (ids.empty() || max_length == 0) return {};
+    return Confirm(cache_.FindEntry(ids, policy, std::min(ids.size(), max_length), accept));
+  }
   // What Find and FindTail would restore, without a change to the cache (in-slot checkpoints compare against it).
   size_t PeekFind(std::span<const int> ids, const ConversationPolicy& policy, size_t boundary, size_t warmup_start,
                   int rows) const {

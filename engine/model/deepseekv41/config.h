@@ -148,6 +148,18 @@ inline Dsv41PrefillPlan PlanDsv41Prefill(const DeepseekV41Config& cfg, int total
   return plan;
 }
 
+// Continues from an already-complete decoder sliding window when the new suffix is shorter than kTail.
+// Keeps last_route_limit for layer 39 so non-logit rows skip routed MoE without dropping the local window.
+inline Dsv41PrefillPlan ResolveDsv41PrefillPlan(const DeepseekV41Config& cfg, int total, bool exact, bool full_logits,
+                                                bool compute_logits, int start_pos, int pending_decoder_begin,
+                                                bool decoder_window_valid) {
+  Dsv41PrefillPlan plan = PlanDsv41Prefill(cfg, total, exact, full_logits, compute_logits);
+  if (plan.begin > 0 && pending_decoder_begin == 0 && start_pos > plan.begin && decoder_window_valid) {
+    plan.begin = 0;
+  }
+  return plan;
+}
+
 namespace detail {
 
 inline int ReadInt32(st::Scanner& s, const char* field) {

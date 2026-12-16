@@ -2621,7 +2621,7 @@ class Engine {
 #endif
   }
 
-  // Unified fused-stage stream-grid MoE for R = 1..4 (CRUCIBLE_MOE_B128=13, supported (kr, ks) pairs, cache 4).
+  // Unified fused-stage stream-grid MoE for R = 1..kMoeSgStageMaxR (1..5 Flash-Next, 1..4 Qwen4; CRUCIBLE_MOE_B128=13).
   bool MoeSgStageOn(int li, int R, const LayerGroups& G) const {
     if (MoeOverrideActive()) return false;
 #if CRUCIBLE_DEBUG_NONFINITE & 1
@@ -2654,7 +2654,16 @@ class Engine {
       case 1: MoeSgStageDispatchWidths<1>(moe_b128_, G.kr, G.ks, a); break;
       case 2: MoeSgStageDispatchWidths<2>(moe_b128_, G.kr, G.ks, a); break;
       case 3: MoeSgStageDispatchWidths<3>(moe_b128_, G.kr, G.ks, a); break;
-      default: MoeSgStageDispatchWidths<4>(moe_b128_, G.kr, G.ks, a); break;
+      case 4: MoeSgStageDispatchWidths<4>(moe_b128_, G.kr, G.ks, a); break;
+#ifdef QWEN4_MODEL_TARGET
+      static_assert(kMoeSgStageMaxR == 4);
+#else
+      static_assert(kMoeSgStageMaxR == 5);
+      case 5: MoeSgStageDispatchWidths<5>(moe_b128_, G.kr, G.ks, a); break;
+#endif
+      default:
+        std::fprintf(stderr, "internal error: MoeSgStage invalid R=%d (max %d)\n", R, kMoeSgStageMaxR);
+        std::abort();
     }
 #endif
   }

@@ -1,5 +1,5 @@
 // Standalone stream-grid decode MoE kernel translation unit for modular CMake + Ninja builds (zero -fgpu-rdc).
-// Owns (4, 6) MoeSgKernel (R=2..8, modes 3, 12 and 13) and MoeSgStageKernel (R=1..4, mode 13), top-level
+// Owns (4, 6) MoeSgKernel (R=2..8, modes 3, 12 and 13) and MoeSgStageKernel (R=1..kMoeSgStageMaxR, mode 13), top-level
 // dispatch to K8/K7 stream-grid TUs, MoeSgCheckGrids, MoeSgStageCheckGrids, and DecodeMoeSgLookaheadInit.
 #define MODULAR_BUILD 1
 #define MODULAR_DECODE_MOE_SG_TU 1
@@ -92,7 +92,16 @@ void LaunchMoeSgStageModeModular(int R, int mode, int kr, int ks, const MoeSgSta
     case 1: MoeSgStageModeLaunch<1, 0, 4, 6>(mode, a); break;
     case 2: MoeSgStageModeLaunch<2, 0, 4, 6>(mode, a); break;
     case 3: MoeSgStageModeLaunch<3, 0, 4, 6>(mode, a); break;
-    default: MoeSgStageModeLaunch<4, 0, 4, 6>(mode, a); break;
+    case 4: MoeSgStageModeLaunch<4, 0, 4, 6>(mode, a); break;
+#ifdef QWEN4_MODEL_TARGET
+    static_assert(kMoeSgStageMaxR == 4);
+#else
+    static_assert(kMoeSgStageMaxR == 5);
+    case 5: MoeSgStageModeLaunch<5, 0, 4, 6>(mode, a); break;
+#endif
+    default:
+      std::fprintf(stderr, "internal error: MoeSgStage invalid R=%d (max %d)\n", R, kMoeSgStageMaxR);
+      std::abort();
   }
 }
 }  // namespace crucible

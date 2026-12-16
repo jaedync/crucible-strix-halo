@@ -251,3 +251,84 @@ fn unified_crucible_binary_reports_version_and_help() {
     assert!(ferr.contains("--offline"), "stderr={ferr}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn serve_fails_fast_on_invalid_temp_env_and_setup_warns() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let bin = env!("CARGO_BIN_EXE_crucible");
+    let srv_bin = env!("CARGO_BIN_EXE_crucible-server");
+
+    let bad_serve = Command::new(bin)
+        .args(["serve", "/nonexistent-ckpt"])
+        .env("TEMP", "1.0")
+        .env_remove("TMP")
+        .env_remove("TMPDIR")
+        .output()
+        .expect("run crucible serve with TEMP=1.0");
+    assert_eq!(bad_serve.status.code(), Some(2));
+    let serr = String::from_utf8_lossy(&bad_serve.stderr);
+    assert!(serr.contains("TEMP=\"1.0\""), "stderr={serr}");
+    assert!(serr.contains("hipStreamCreateWithFlags"), "stderr={serr}");
+    assert!(serr.contains("unset TEMP"), "stderr={serr}");
+
+    // Direct crucible-server must also exit 2 (not panic with 101) on non-UTF-8 TEMP bytes (H2 regression).
+    let non_utf8_srv = Command::new(srv_bin)
+        .args(["serve", "/nonexistent-ckpt"])
+        .env("TEMP", OsStr::from_bytes(b"\xff"))
+        .env_remove("TMP")
+        .env_remove("TMPDIR")
+        .output()
+        .expect("run crucible-server with non-UTF-8 TEMP");
+    assert_eq!(non_utf8_srv.status.code(), Some(2), "stderr={}", String::from_utf8_lossy(&non_utf8_srv.stderr));
+    let nerr = String::from_utf8_lossy(&non_utf8_srv.stderr);
+    assert!(nerr.contains("TEMP=") && nerr.contains("unset TEMP"), "stderr={nerr}");
+
+    // Full and abbreviated --help / --version flags still succeed with invalid TEMP (M1 regression).
+    for flag in ["--help", "--hel", "--version", "--ver"] {
+        let out = Command::new(bin)
+            .args(["serve", flag])
+            .env("TEMP", "1.0")
+            .env_remove("TMP")
+            .env_remove("TMPDIR")
+            .output()
+            .expect("run crucible serve help/version with TEMP=1.0");
+        assert!(out.status.success(), "flag={flag} stderr={}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    let setup_warn = Command::new(bin)
+        .args(["setup", "--check"])
+        .env("TEMP", "1.0")
+        .env_remove("TMP")
+        .env_remove("TMPDIR")
+        .output()
+        .expect("run crucible setup --check with TEMP=1.0");
+    assert!(setup_warn.status.success());
+    let werr = String::from_utf8_lossy(&setup_warn.stderr);
+    assert!(werr.contains("warning:") && werr.contains("TEMP=\"1.0\""), "stderr={werr}");
+
+    let dir = std::env::temp_dir().join(format!("crucible-temp-env-e2e-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let _guard = Cleanup(dir.clone());
+    let file = dir.join("plain_file");
+    std::fs::write(&file, b"x").unwrap();
+    let file_serve = Command::new(bin)
+        .args(["serve", "/nonexistent-ckpt"])
+        .env_remove("TEMP")
+        .env_remove("TMPDIR")
+        .env("TMP", &file)
+        .output()
+        .expect("run crucible serve with file TMP");
+    assert_eq!(file_serve.status.code(), Some(2));
+    let ferr = String::from_utf8_lossy(&file_serve.stderr);
+    assert!(ferr.contains("TMP=") && ferr.contains("not a directory") && ferr.contains("unset TMP"), "stderr={ferr}");
+}

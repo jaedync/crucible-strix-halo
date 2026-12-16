@@ -1,8 +1,9 @@
 // Resolution of CRUCIBLE_MOE_B128, the decode expert body: 0 the v0 MoeFusedKernel (rollback), 1 the B64 body,
 // 2 the Q4 body (moe_b128.h), 3 the stream-grid kernel (moe_sg.h; the default of t28), 12 the grid-capped
 // stream-grid kernel that holds the lookahead helper between its ramp and its tail (moe-r35b), 13 the unified
-// fused-stage stream-grid kernel MoeSgStageKernel<1..4> for R = 1..4 (moe_sg_stage.h) with mode 12 for R >= 5.
-// Unset means 13. A pure function so a CPU test can check it (tests/moe_b128_switch_test.cpp).
+// fused-stage stream-grid kernel MoeSgStageKernel<1..kMoeSgStageMaxR> (moe_sg_stage.h; R = 1..5 on Flash-Next,
+// R = 1..4 on Qwen4) with mode 12 for larger passes. Unset means 13. A pure function so a CPU test can check it
+// (tests/moe_b128_switch_test.cpp).
 #pragma once
 #include <algorithm>
 #include <cstdint>
@@ -21,7 +22,15 @@ inline constexpr int kMoeB128Stream = 3;
 inline constexpr int kMoeB128Hold = 12;
 inline constexpr int kMoeB128Stage = 13;
 inline constexpr int kMoeB128Default = kMoeB128Stage;
+// Target-specific single-launch crossover measured on gfx1151:
+//   - Qwen4 (E=256, kHidden=2048): kMoeSgStageMaxR = 4 (unfused MoeSgKernel D=2 beats stage by 0.40..1.11 ms at R=5..8).
+//   - Flash-Next (E=512, kHidden=2560): kMoeSgStageMaxR = 5 (stage D=2 beats v0.44.32 by 0.18..1.11 ms at R=1..5;
+//     at R=6..8, 22..29.5 KiB LDS and per-unit StageX WHT cost more than unfused MoeSgKernel D=2).
+#ifdef QWEN4_MODEL_TARGET
 inline constexpr int kMoeSgStageMaxR = 4;
+#else
+inline constexpr int kMoeSgStageMaxR = 5;
+#endif
 
 // Width pairs (routed kr, shared ks) served by persistent stream-grid MoeSgKernel and MoeSgStageKernel:
 //   - (4, 6): Qwen4 4.08bpw-hq, Flash-Next 4.05bpw
@@ -51,29 +60,22 @@ inline constexpr bool MoeSgModeSupportsWidths(int mode, int kr, int kr_dn, int k
 }
 
 // Steps in flight for routed width `kr` in unfused MoeSgKernel (must divide both kHidden/64 and kMoeInter/64).
-// On Qwen4, D = 2 beats D = 4 across R = 1..16 (fits 32 KB WGP I-cache and keeps 4..6 blocks/WGP with 0 spills).
+// D = 2 beats deeper rings across R = 1..16 on both Qwen4 (steps=32/8) and Flash-Next (steps=40/10): halves
+// WGP I-cache footprint and keeps 0 spills across all 7 EXL3 width pairs.
 inline constexpr int MoeSgRoutedDepth(int kr, int default_depth) {
-#ifdef QWEN4_MODEL_TARGET
   (void)kr;
   (void)default_depth;
   return 2;
-#else
-  return kr == 4 ? default_depth : 2;
-#endif
 }
 
-// Steps in flight for routed width `kr` in fused MoeSgStageKernel<R> (R = 1..4).
-// On Qwen4, D = 2 wins across R = 1..4 and all K widths with <= 168 VGPRs and 0 spills.
-// On Flash-Next, K4 keeps D = 5 unchanged and non-K4 widths use D = 2 for 0 spills at 2 blocks/CU.
+// Steps in flight for routed width `kr` in fused MoeSgStageKernel<R>.
+// D = 2 wins across R = 1..kMoeSgStageMaxR on both Qwen4 and Flash-Next (avoids stalling deeper weight rings
+// behind StageBlock's LDS sync and fits WGP I-cache with <= 168 VGPRs and 0 spills).
 inline constexpr int MoeSgStageRoutedDepth(int r, int kr, int default_depth) {
   (void)r;
-#ifdef QWEN4_MODEL_TARGET
   (void)kr;
   (void)default_depth;
   return 2;
-#else
-  return kr == 4 ? default_depth : 2;
-#endif
 }
 
 // Coalesced per-wave LDS K6 shared expert (DS = 2) wins at R = 1..2 on Qwen4 where shared weights are
@@ -88,7 +90,7 @@ inline constexpr bool MoeSgStageUseStagedK6(int r, int ks) {
 #endif
 }
 
-// Minimum waves per EU for MoeSgStageKernel<R> (R = 1..4): WPE = 8 (<= 192 VGPRs -> 2 blocks/CU = 80 blocks).
+// Minimum waves per EU for MoeSgStageKernel<R> (R = 1..8): WPE = 8 (<= 192 VGPRs -> 2 blocks/CU = 80 blocks).
 inline constexpr int MoeSgStageWaves(int r, int kr, int default_waves) {
   (void)r;
   (void)kr;
@@ -140,8 +142,8 @@ inline constexpr bool MoeSgCtlNeeded(int mode) {
 
 // MoeSgKernel shape of a stream-grid mode: K4 steps in flight (depth), the K4 body set (MoeSgKernel's NP), waves per
 // SIMD (0 = the default VGPR cap kSgWaves), MoeSgKernel's OPT and the grid cap (0 = all resident blocks).
-// 3: D2, bodies for 1, 2, 4 and R rows at two call sites. 12 and 13 (moe-r35b / MoeSgStage): D2 (Qwen4) or D5
-// (Flash-Next), 6 waves per SIMD, OPT with shared down units last, mid loads first, LookaheadHold between ramp and
+// 3: D2, bodies for 1, 2, 4 and R rows at two call sites. 12 and 13 (moe-r35b / MoeSgStage): D2 on both Qwen4
+// and Flash-Next, 6 waves per SIMD, OPT with shared down units last, mid loads first, LookaheadHold between ramp and
 // tail, late claim lead 16 (Qwen4) or 20 (Flash-Next), and a grid cap of 50 blocks for passes of 2..8 rows
 // (40 blocks at R = 1 on Qwen4, 60 blocks for packed passes of 9..32 rows).
 struct MoeSgShape {
@@ -155,10 +157,10 @@ inline constexpr MoeSgShape MoeSgModeShape(int mode) {
   // NP=2 keeps compact 1/2/4/R bodies; cbd=2 merges 2 down column blocks; packed_grid=60 saturates R=24..32.
   return hold ? MoeSgShape{2, 2, 6, 16 << 8 | 27, 50, 2, 60} : MoeSgShape{2, 1};
 #else
-  // Flash-Next has kHidden=2560 (steps=40, kSgDnUnits=40) and kMoeInter=640 (steps=10): D=5 divides both 40 and 10,
-  // NP=2 (compact 1/2/4/R K4 bodies) + cbd=2 (8 KB down units) + packed_grid=60 won -1.41 ms/pass at C=1 MTP-7 and
-  // -3.34 ms/pass at C=8 R=32 over NP=3/cbd=1/packed_grid=0 on gfx1151.
-  return hold ? MoeSgShape{5, 2, 6, 20 << 8 | 27, 50, 2, 60} : MoeSgShape{2, 1};
+  // Flash-Next has kHidden=2560 (steps=40, kSgDnUnits=40) and kMoeInter=640 (steps=10): D=2 divides both 40 and 10,
+  // fits WGP I-cache (cutting cold-MALL 48-layer latency by 0.38..1.49 ms across R=1..8 vs D=5), and pairs with
+  // NP=2 (compact 1/2/4/R K4 bodies), cbd=2 (8 KB down units), and packed_grid=60.
+  return hold ? MoeSgShape{2, 2, 6, 20 << 8 | 27, 50, 2, 60} : MoeSgShape{2, 1};
 #endif
 }
 
@@ -206,9 +208,10 @@ MOE_SG_SWITCH_HD inline constexpr MoeSgStageLdsMap MoeSgStageLaneLds(int lane) {
 
 // Packs up to 8 activation row indices (0..7) into one wave-uniform 32-bit word (4 bits per compact row).
 inline constexpr uint32_t kMoeSgStageSharedRowPack = 0x76543210u;
-MOE_SG_SWITCH_HD inline constexpr uint32_t MoeSgStagePackRows(const int* rows, int count) {
+template <typename T>
+MOE_SG_SWITCH_HD inline constexpr uint32_t MoeSgStagePackRows(const T* rows, int count) {
   uint32_t packed = 0u;
-  for (int i = 0; i < count && i < kMoeSgStageMaxR; ++i) packed |= (uint32_t(rows[i] & 0xf) << (4 * i));
+  for (int i = 0; i < count && i < 8; ++i) packed |= (uint32_t(int(rows[i]) & 0xf) << (4 * i));
   return packed;
 }
 MOE_SG_SWITCH_HD inline constexpr int MoeSgStageUnpackRow(uint32_t packed, int r) {

@@ -17,6 +17,7 @@
 #include "../../engine/model/deepseekv41/cpu_ref.h"
 #include "../../engine/model/deepseekv41/gpu_model.h"
 #include "../../engine/model/deepseekv41/gpu_weights.h"
+#include "../../engine/model/deepseekv41/prefix_snapshot.h"
 #include "synthetic_ckpt.h"
 
 #include <dlfcn.h>
@@ -103,7 +104,6 @@ int main(int argc, char** argv) {
     DeepseekV41GpuModel gpu_m(&gpu_w, 16, 128, true);
     Dsv41DeviceState gpu_st = gpu_m.CreateState(128, true);
     const std::vector<float> gpu_lg = gpu_m.Forward(prompt, gpu_st, false, exact_mode, stream);
-    HIP_OK(hipStreamDestroy(stream));
 
     float max_diff = 0.0f;
     for (size_t i = 0; i < cpu_lg.size(); ++i) {
@@ -115,6 +115,42 @@ int main(int argc, char** argv) {
     }
     CHECK(max_diff < (exact_mode ? 4e-2f : 8e-2f));
     std::printf("  [OK] Direct streaming load + GPU vs CPU prefill max_diff=%.3e\n", max_diff);
+
+    // 1b. Direct GPU Dsv41PrefixSnapshot capture/restore parity (pos=7 < W=8 and pos=10 > W=8 ring wrap).
+    const std::vector<int> long_prompt = {7, 13, 19, 29, 37, 41, 43, 53, 61, 67, 71, 73, 79, 83};
+    Dsv41DeviceState cold_st = gpu_m.CreateState(128, true);
+    const std::vector<float> cold_long = gpu_m.Forward(long_prompt, cold_st, false, exact_mode, stream);
+    for (int split : {7, 10}) {
+      Dsv41DeviceState cap_st = gpu_m.CreateState(128, true);
+      std::vector<int> prefix(long_prompt.begin(), long_prompt.begin() + split);
+      std::vector<int> suffix(long_prompt.begin() + split, long_prompt.end());
+      (void)gpu_m.Forward(prefix, cap_st, false, exact_mode, stream);
+      Dsv41GpuStateView cap_view(cap_st, stream);
+      Dsv41PrefixSnapshot snap = Dsv41PrefixSnapshot::Capture(cap_view, true, false, exact_mode);
+      CHECK(snap.Bytes() > 0u);
+
+      // Restore into a dirty state and verify continuation matches cold GPU prefill bit-for-bit in exact mode.
+      Dsv41DeviceState dirty_st = gpu_m.CreateState(128, true);
+      (void)gpu_m.Forward({97, 101, 103, 107, 109, 113, 127, 131, 137}, dirty_st, false, exact_mode, stream);
+      Dsv41GpuStateView dirty_view(dirty_st, stream);
+      snap.Restore(dirty_view);
+      const std::vector<float> resumed_lg = gpu_m.Forward(suffix, dirty_st, false, exact_mode, stream);
+      CHECK(resumed_lg.size() == cold_long.size());
+      float snap_diff = 0.0f;
+      int bit_mismatches = 0;
+      for (size_t i = 0; i < cold_long.size(); ++i) {
+        snap_diff = std::max(snap_diff, std::fabs(cold_long[i] - resumed_lg[i]));
+        if (std::memcmp(&cold_long[i], &resumed_lg[i], sizeof(float)) != 0) ++bit_mismatches;
+      }
+      if (exact_mode) {
+        CHECK(bit_mismatches == 0);
+      } else {
+        CHECK(snap_diff < 5e-2f);
+      }
+      std::printf("  [OK] Direct GPU Dsv41PrefixSnapshot split=%d bytes=%zu max_diff=%.3e bit_mismatches=%d\n", split,
+                  snap.Bytes(), snap_diff, bit_mismatches);
+    }
+    HIP_OK(hipStreamDestroy(stream));
   }
 
   // 2. Live dlopen of libcrucible_deepseekv41.so and full batch-v1 server session (AR step vs DSpark verify_step).
@@ -301,6 +337,151 @@ int main(int argc, char** argv) {
       }
       std::printf("  [OK] Live dlopen batch-v1 E2E (14 tokens, AR vs DSpark verify_step exact_match=%d)\n",
                   ar_toks == sp_toks ? 1 : 0);
+
+      // 3. Live GPU prefix-cache E2E: in-slot reuse, host-RAM restore, thinking-strip cache_prefix_tokens,
+      //    shared_prefix_tokens branching, DSpark verify_step, and exact parity against cold bypass.
+      {
+        LineCapture ccap;
+        const char* cargs[] = {"--streams", "1", "--ctx", "128", "--prefill", "8",
+                               "--conversation-cache-mib", "64", "--host-reserve-mib", "1024",
+                               "--session-replay", "1"};
+        crucible_serve_cfg_t ccfg{};
+        ccfg.struct_size = sizeof(ccfg);
+        ccfg.checkpoint = base.c_str();
+        ccfg.args = cargs;
+        ccfg.n_args = 12;
+        crucible_serve_t* csrv = nullptr;
+        int32_t cexit = -1;
+        CHECK(vt.serve_start(&ccfg, &CaptureLine, &ccap, &csrv, &cexit) == CRUCIBLE_OK && csrv != nullptr);
+        if (csrv) {
+          auto csend = [&](const std::string& cmd) -> std::vector<std::string> {
+            const size_t before = ccap.lines.size();
+            CHECK(vt.serve_command(csrv, cmd.data(), cmd.size()) == CRUCIBLE_OK);
+            return std::vector<std::string>(ccap.lines.begin() + static_cast<ptrdiff_t>(before), ccap.lines.end());
+          };
+          auto join_ids = [](const std::vector<int>& v) {
+            std::string s = "[";
+            for (size_t i = 0; i < v.size(); ++i) {
+              if (i) s += ",";
+              s += std::to_string(v[i]);
+            }
+            s += "]";
+            return s;
+          };
+          struct TurnRes {
+            int opened_cached = -1;
+            int done_cached = -1;
+            int done_prefill = -1;
+            int done_cache_bytes = -1;
+            bool cache_hit = false;
+            std::vector<int> toks;
+          };
+          auto run_gpu_turn = [&](int rid, const std::vector<int>& ids, int max_toks, int spec,
+                                  const std::string& extra_fields) -> TurnRes {
+            TurnRes r;
+            std::string req = "{\"ids\":" + join_ids(ids) + ",\"max_tokens\":" + std::to_string(max_toks) +
+                              ",\"spec\":" + std::to_string(spec) + ",\"default_stop\":false,\"temperature\":0.0" +
+                              extra_fields + "}";
+            auto o = csend("{\"op\":\"open\",\"request_id\":" + std::to_string(rid) + ",\"request\":" + req + "}");
+            CHECK(!o.empty() && o[0].find("\"event\":\"opened\"") != std::string::npos);
+            if (!o.empty()) ExtractIntField(o[0], "cached_tokens", r.opened_cached);
+            bool done = false;
+            bool prefill_done = false;
+            for (int guard = 0; guard < 32 && !prefill_done && !done; ++guard) {
+              auto evs = csend("{\"op\":\"prefill\",\"request_id\":" + std::to_string(rid) + "}");
+              for (const auto& l : evs) {
+                if (l.find("\"event\":\"token\"") != std::string::npos) {
+                  int tid = -1;
+                  if (ExtractIntField(l, "id", tid)) r.toks.push_back(tid);
+                  prefill_done = true;
+                } else if (l.find("\"event\":\"done\"") != std::string::npos) {
+                  done = true;
+                  ExtractIntField(l, "cached_tokens", r.done_cached);
+                  ExtractIntField(l, "prefill_tokens", r.done_prefill);
+                  ExtractIntField(l, "cache_bytes", r.done_cache_bytes);
+                  r.cache_hit = (l.find("\"cache_hit\":true") != std::string::npos);
+                } else if (l.find("\"event\":\"error\"") != std::string::npos) {
+                  std::fprintf(stderr, "FAIL gpu prefix cache error: %s\n", l.c_str());
+                  ++g_failures;
+                  done = true;
+                }
+              }
+            }
+            const std::string step_op = (spec > 0) ? "verify_step" : "step";
+            for (int guard = 0; guard < 32 && !done; ++guard) {
+              auto evs = csend("{\"op\":\"" + step_op + "\",\"request_ids\":[" + std::to_string(rid) + "]}");
+              for (const auto& l : evs) {
+                if (l.find("\"event\":\"token\"") != std::string::npos) {
+                  int tid = -1;
+                  if (ExtractIntField(l, "id", tid)) r.toks.push_back(tid);
+                } else if (l.find("\"event\":\"done\"") != std::string::npos) {
+                  done = true;
+                  ExtractIntField(l, "cached_tokens", r.done_cached);
+                  ExtractIntField(l, "prefill_tokens", r.done_prefill);
+                  ExtractIntField(l, "cache_bytes", r.done_cache_bytes);
+                  r.cache_hit = (l.find("\"cache_hit\":true") != std::string::npos);
+                } else if (l.find("\"event\":\"error\"") != std::string::npos) {
+                  std::fprintf(stderr, "FAIL gpu prefix cache step error: %s\n", l.c_str());
+                  ++g_failures;
+                  done = true;
+                }
+              }
+            }
+            CHECK(done);
+            return r;
+          };
+
+          // Turn 1: cold 18-token prompt (> W=8) with shared_prefix_tokens=10 and cache_prefix_tokens=16.
+          const std::vector<int> p1 = {7, 13, 19, 29, 37, 41, 43, 53, 61, 67, 71, 73, 79, 83, 89, 97, 101, 103};
+          auto t1 = run_gpu_turn(101, p1, 4, 0, R"(,"shared_prefix_tokens":10,"cache_prefix_tokens":16)");
+          CHECK(t1.opened_cached == 0 && !t1.cache_hit && t1.done_prefill == 18 && t1.toks.size() == 4u);
+
+          // Turn 2: continuation hits in-slot state at 21 tokens (18 prompt + 3 forwarded decode tokens).
+          std::vector<int> p2 = p1;
+          p2.insert(p2.end(), t1.toks.begin(), t1.toks.end());
+          p2.push_back(31);
+          p2.push_back(37);
+          auto t2 = run_gpu_turn(102, p2, 4, 0, "");
+          CHECK(t2.opened_cached == 21 && t2.cache_hit && t2.done_cached == 21 && t2.done_prefill == 3);
+          auto t2_cold = run_gpu_turn(103, p2, 4, 0, R"(,"cache_control":"bypass")");
+          CHECK(t2_cold.opened_cached == 0 && !t2_cold.cache_hit);
+          if (exact_mode) CHECK(t2.toks == t2_cold.toks);
+
+          // Turn 3: thinking-strip divergence hits host-RAM cache_prefix_tokens=16 snapshot.
+          std::vector<int> p3(p1.begin(), p1.begin() + 16);
+          p3.push_back(41);
+          p3.push_back(43);
+          auto t3 = run_gpu_turn(104, p3, 4, 0, "");
+          CHECK(t3.opened_cached == 16 && t3.cache_hit && t3.done_cached == 16 && t3.done_cache_bytes > 0);
+          auto t3_cold = run_gpu_turn(105, p3, 4, 0, R"(,"cache_control":"bypass")");
+          if (exact_mode) CHECK(t3.toks == t3_cold.toks);
+
+          // Turn 4: branch from shared_prefix_tokens=10 (captured with spec=0) into DSpark verify_step (spec=5).
+          // Append 8 new tokens (>= W=8) so DSpark's sliding window refills cleanly across the spec=0 -> spec=5 switch.
+          std::vector<int> p4(p1.begin(), p1.begin() + 10);
+          for (int tok : {47, 53, 59, 61, 67, 71, 73, 79}) p4.push_back(tok);
+          auto t4 = run_gpu_turn(106, p4, 6, 5, "");
+          CHECK(t4.opened_cached == 10 && t4.cache_hit && t4.done_cached == 10 && t4.toks.size() == 6u);
+          auto t4_cold = run_gpu_turn(107, p4, 6, 5, R"(,"cache_control":"bypass")");
+          if (exact_mode) CHECK(t4.toks == t4_cold.toks);
+
+          // Turn 5: return to Turn 2 conversation after slot evictions -> host-RAM restore at 27 tokens (24 prompt + 3 decode)!
+          std::vector<int> p5 = p2;
+          p5.insert(p5.end(), t2.toks.begin(), t2.toks.end());
+          p5.push_back(61);
+          p5.push_back(67);
+          auto t5 = run_gpu_turn(108, p5, 4, 0, "");
+          CHECK(t5.opened_cached == 27 && t5.cache_hit && t5.done_cached == 27 && t5.done_cache_bytes > 0);
+          auto t5_cold = run_gpu_turn(109, p5, 4, 0, R"(,"cache_control":"bypass")");
+          if (exact_mode) CHECK(t5.toks == t5_cold.toks);
+
+          (void)csend(R"({"op":"shutdown"})");
+          int32_t cfin = -1;
+          CHECK(vt.serve_stop(csrv, &cfin) == CRUCIBLE_OK && cfin == 0);
+          std::printf("  [OK] Live GPU prefix-cache E2E (in-slot=%d, strip=%d, branch+DSpark=%d, host-restore=%d, exact=%d)\n",
+                      t2.done_cached, t3.done_cached, t4.done_cached, t5.done_cached, exact_mode ? 1 : 0);
+        }
+      }
     }
   } else {
     ++g_failures;

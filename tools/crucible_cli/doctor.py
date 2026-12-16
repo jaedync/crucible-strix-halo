@@ -710,12 +710,19 @@ def _nvme_controllers_for_paths(host, mounts, paths):
     return sorted(controllers)
 
 
+def _clean_sysfs_text(text):
+    """Strip non-printable control characters from sysfs strings before terminal output."""
+    if not text:
+        return ""
+    return "".join(ch for ch in text if ch.isprintable()).strip()
+
+
 def _nvme_sysfs_temps(host, ctrl):
     """Read (model, [(label, temp_c), ...]) from non-privileged sysfs hwmon files for CTRL."""
     nvme_dir = Path(host.sysfs) / "class/nvme" / ctrl
     if not nvme_dir.is_dir():
         return None, []
-    model = (_read(nvme_dir / "model") or "").strip() or None
+    model = _clean_sysfs_text(_read(nvme_dir / "model")) or None
     hwmon_dirs = []
     for pattern in ("hwmon/hwmon*", "hwmon*"):
         for cand in sorted(nvme_dir.glob(pattern)):
@@ -728,7 +735,7 @@ def _nvme_sysfs_temps(host, ctrl):
             if raw is None or raw <= 0:
                 continue
             stem = inp.name[:-len("_input")]
-            label = _read(hdir / f"{stem}_label") or ("Composite" if stem == "temp1" else stem)
+            label = _clean_sysfs_text(_read(hdir / f"{stem}_label")) or ("Composite" if stem == "temp1" else stem)
             temps.append((label, raw / 1000.0))
     return model, temps
 
@@ -739,7 +746,7 @@ def _kelvin_or_celsius(val):
         return None
     try:
         num = float(val)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     if not math.isfinite(num) or num <= 0:
         return None
@@ -751,7 +758,7 @@ def _safe_nonneg_int(val):
         return None
     try:
         iv = int(val)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     return iv if iv >= 0 else None
 
@@ -1108,6 +1115,74 @@ def _nvme_read_rate_check(host, s, add, measure, nvme_read_check):
         add("nvme-read-rate", title, "pass", detail)
 
 
+TEMP_ENV_VARS = ("TMPDIR", "TEMP", "TMP")
+
+
+def _safe_temp_value(val):
+    """Return val directly when printable UTF-8, else an ASCII JSON string (guards surrogates and ANSI escapes)."""
+    if any(0xD800 <= ord(ch) <= 0xDFFF or not ch.isprintable() for ch in val):
+        return json.dumps(val, ensure_ascii=True)
+    return val
+
+
+def _temp_env_check(host, add):
+    """Verify TMPDIR, TEMP, and TMP point to existing readable/writable directories when set."""
+    title = "Temp directory environment (TMPDIR/TEMP/TMP)"
+    problems = []
+    bad_vars = []
+    valid = []
+    rwx = os.R_OK | os.W_OK | os.X_OK
+    for var in TEMP_ENV_VARS:
+        val = host.env.get(var)
+        if not val:
+            continue
+        qval = json.dumps(val, ensure_ascii=True)
+        path = Path(val)
+        try:
+            st = os.stat(path)
+        except FileNotFoundError:
+            problems.append(f"{var}={qval} does not exist")
+            bad_vars.append(var)
+            continue
+        except NotADirectoryError:
+            problems.append(f"{var}={qval} is not a directory")
+            bad_vars.append(var)
+            continue
+        except PermissionError:
+            problems.append(f"{var}={qval} is not readable and writable")
+            bad_vars.append(var)
+            continue
+        except (OSError, ValueError):
+            problems.append(f"{var}={qval} is not an existing directory")
+            bad_vars.append(var)
+            continue
+        if not stat.S_ISDIR(st.st_mode):
+            problems.append(f"{var}={qval} is not a directory")
+            bad_vars.append(var)
+            continue
+        if not host.can_access(path, rwx):
+            problems.append(f"{var}={qval} is not readable and writable")
+            bad_vars.append(var)
+            continue
+        valid.append(f"{var}={_safe_temp_value(val)}")
+    if problems:
+        unset_cmd = "unset " + " ".join(bad_vars)
+        target = "it" if len(bad_vars) == 1 else "each variable"
+        add(
+            "temp-env",
+            title,
+            "fail",
+            "; ".join(problems),
+            f"ROCm/HIP fails with a misleading out-of-memory error at hipStreamCreateWithFlags when TEMP, TMP, "
+            f"or TMPDIR is invalid (for example TEMP=1.0). Run '{unset_cmd}' or set {target} to an existing writable directory.",
+            ("start",),
+        )
+    elif valid:
+        add("temp-env", title, "pass", ", ".join(valid))
+    else:
+        add("temp-env", title, "pass", "not set (uses system /tmp)")
+
+
 def run_checks(host, s, measure=False, offer_private_runtime=True, nvme_read_check=False):
     out = []
     rel = release_engine(s.repo)  # a verified release engine needs no compiler and no make
@@ -1131,6 +1206,7 @@ def run_checks(host, s, measure=False, offer_private_runtime=True, nvme_read_che
         add("python", "Python 3.12 or newer", "pass", ver)
     else:
         add("python", "Python 3.12 or newer", "fail", f"this Python is {ver}", python_fix(distro), STEPS_ALL)
+    _temp_env_check(host, add)
 
     # HIP runtime (ROCm 10.2+ passes)
     hipcc = Path(host.rocm) / "bin/hipcc"

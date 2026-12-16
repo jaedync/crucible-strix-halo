@@ -73,6 +73,12 @@ fn flag_inline_val(arg: &str) -> Option<&str> {
     arg.split_once('=').map(|(_, v)| v)
 }
 
+fn is_help_or_version_flag(name: &str) -> bool {
+    name == "-h"
+        || (name.len() >= 4 && "--help".starts_with(name))
+        || (name.len() >= 4 && "--version".starts_with(name))
+}
+
 /// Strip `crucible`-only zero-config flags (`--offline`, `--no-auto-fit`, `--no-auto-mtp`) from `serve` argv (where
 /// `argv[0]` is program name and `argv[1..]` are `serve` args), returning `(filtered_argv, checkpoint_index, flags)`.
 pub fn scan_serve_argv(argv: &[String]) -> (Vec<String>, Option<usize>, PreFlightFlags) {
@@ -112,7 +118,7 @@ pub fn scan_serve_argv(argv: &[String]) -> (Vec<String>, Option<usize>, PreFligh
                     i += 1;
                     continue;
                 }
-                "-h" | "--help" | "--version" => flags.help_or_version = true,
+                n if is_help_or_version_flag(n) => flags.help_or_version = true,
                 "--serial" => flags.serial = true,
                 "--streams" => {
                     flags.has_streams = true;
@@ -624,6 +630,13 @@ pub fn prepare_serve_with(
 
 /// Entrypoint for `crucible serve`: runs zero-config pre-flight and enters `cli::native::serve`.
 pub fn run_serve(argv: Vec<String>) -> i32 {
+    let (_, _, flags) = scan_serve_argv(&argv);
+    if !flags.help_or_version {
+        if let Err(err) = super::temp_env::check_process_temp_env() {
+            eprintln!("crucible: error: {err}");
+            return 2;
+        }
+    }
     let existing_ple = std::env::var("CRUCIBLE_PLE_HOST").ok();
     let host = uma_fit::probe_host(Path::new("/proc"), Path::new("/sys"));
     let hf_opts = HfOptions::default();
@@ -746,6 +759,9 @@ pub fn run_setup(args: &[String]) -> i32 {
         if let Some(p) = plugin_link::find_plugin(fam, plugin_env.as_deref(), exe_path.as_deref()) {
             println!("Plugin {fam}: {}", p.display());
         }
+    }
+    if let Err(err) = super::temp_env::check_process_temp_env() {
+        eprintln!("crucible setup: warning: {err}");
     }
 
     if check_only {

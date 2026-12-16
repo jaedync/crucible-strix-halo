@@ -3,6 +3,7 @@
 No GPU, no sudo, no disk writes outside TemporaryDirectory, and no real /proc, /sys, or /dev reads.
 """
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -39,6 +40,7 @@ class DoctorNvmeTest(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
         self.t = Path(self._tmp.name)
+        os.chmod(self.t, 0o700)
         self.repo = make_repo(self.t)
 
     def tearDown(self):
@@ -194,6 +196,7 @@ class DoctorNvmeTest(unittest.TestCase):
 
     def test_cli_nvme_read_check_flag_runs_without_disk_write_benchmark(self):
         host = wire(self.t)
+        os.chmod(host.home, 0o700)
         host.nvme_read_measure = lambda dirs: {"read_mbps": 320, "bytes": 128 * 1024 * 1024, "path": "shard.safetensors", "direct": True}
         code = cli.main(["doctor", "--json", "--no-disk-check", "--nvme-read-check"], host=host, repo=self.repo)
         self.assertEqual(code, 0)
@@ -227,6 +230,14 @@ class DoctorNvmeTest(unittest.TestCase):
         self.assertIsNone(doctor._kelvin_or_celsius(True))
         self.assertIsNone(doctor._kelvin_or_celsius(float("nan")))
         self.assertIsNone(doctor._kelvin_or_celsius(float("inf")))
+        self.assertIsNone(doctor._kelvin_or_celsius(10**400))
+        self.assertIsNone(doctor._safe_nonneg_int(float("inf")))
+        self.assertIsNone(doctor._safe_nonneg_int(float("-inf")))
+        self.assertIsNone(doctor._safe_nonneg_int(float("nan")))
+        self.assertIsNone(doctor._safe_nonneg_int(-1))
+        self.assertIsNone(doctor._safe_nonneg_int(True))
+        self.assertEqual(doctor._safe_nonneg_int(0), 0)
+        self.assertEqual(doctor._safe_nonneg_int("7"), 7)
 
         runner = NvmeSmartRunner(nvme_out="{}", nvme_rc=0)
         host = wire(self.t, runner=runner, tools=("make", "g++", "git", "nvme"))
@@ -234,6 +245,24 @@ class DoctorNvmeTest(unittest.TestCase):
         (host.dev / "nvme0").write_text("")
         res = self._run(host)["nvme-health"]
         self.assertEqual(res.status, "skip")
+
+    def test_nvme_health_strips_control_chars_from_sysfs_model_and_labels(self):
+        host = wire(self.t)
+        (host.proc / "mounts").write_text("/dev/nvme0n1p2 / ext4 rw 0 0\n")
+        self._add_sysfs_nvme(
+            host,
+            "nvme0",
+            temps=(("Comp\x1b\x00osite\x07", 49000), ("\x1b\x07\x00", 51000)),
+            model="Evil\x1b\x07\x00NVMe\rModel",
+        )
+        model, temps = doctor._nvme_sysfs_temps(host, "nvme0")
+        self.assertEqual(model, "EvilNVMeModel")
+        self.assertEqual(temps, [("Composite", 49.0), ("temp2", 51.0)])
+        res = self._run(host)["nvme-health"]
+        self.assertEqual(res.status, "pass")
+        self.assertTrue(all(ch.isprintable() for ch in res.detail), repr(res.detail))
+        self.assertIn("EvilNVMeModel", res.detail)
+        self.assertIn("temp2", res.detail)
 
     def test_nvme_health_fix_names_the_warned_controller_on_multi_nvme(self):
         host = wire(self.t)
