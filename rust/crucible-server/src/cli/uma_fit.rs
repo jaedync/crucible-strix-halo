@@ -362,7 +362,7 @@ fn measure_storage(
     let is_deepseekv41 = formats::is_deepseekv41(checkpoint);
     let deepseekv41_config = if is_deepseekv41 { formats::deepseekv41_config(checkpoint).ok() } else { None };
     // Qwen4-27B dense has no PLE table (has_ple=false); never charge stray files as PLE overhead.
-    let ple_bytes = if !is_qwen4_dense { ple_sidecar_bytes(checkpoint).unwrap_or(0) } else { 0 };
+    let ple_bytes = if is_qwen4_dense || is_deepseekv41 { 0 } else { ple_sidecar_bytes(checkpoint).unwrap_or(0) };
 
     let mut weights_bytes: u64 = 0;
     let mut counted_mtp = false;
@@ -385,12 +385,19 @@ fn measure_storage(
                         || wm.contains_key("mtp.layers.0.mlp.experts.0.gate_proj.weight_scale_inv"));
                 let mut shards = BTreeSet::new();
                 let mut rank_shards = BTreeSet::new();
+                let mut projections = 0u64;
                 for (k, v) in wm {
                     if k.starts_with("mtp.") {
                         has_mtp = true;
                     }
                     if let Some(name) = v.as_str() {
                         if !name.contains("..") && !name.contains('/') {
+                            if is_deepseekv41 && memory_fit::is_engram_sidecar(name) {
+                                if let Some(cfg) = &deepseekv41_config {
+                                    projections = projections.saturating_add(memory_fit::engram_projection_bytes(k, cfg));
+                                }
+                                continue;
+                            }
                             if name == "mtp.safetensors" {
                                 counted_mtp = true;
                             } else if name == "mtp4.safetensors" {
@@ -419,6 +426,9 @@ fn measure_storage(
                         weights_bytes = weights_bytes.saturating_add(meta.len());
                     }
                 }
+                if weights_bytes != 0 {
+                    weights_bytes = weights_bytes.saturating_add(projections);
+                }
             }
             if weights_bytes == 0 {
                 if let Some(Value::Int(total)) = doc.get("metadata").and_then(|m| m.get("total_size")) {
@@ -436,17 +446,10 @@ fn measure_storage(
     let slot_256k_bytes = if is_deepseekv41 {
         deepseekv41_config
             .as_ref()
-            .map(|cfg| {
-                memory_fit::deepseekv41_stream_bytes_with_tier(
-                    cfg,
-                    CTX_DEFAULT,
-                    cfg.num_nextn_predict_layers > 0,
-                    memory_fit::DeepseekV41KvTier::Bf16,
-                )
-            })
+            .map(|cfg| memory_fit::deepseekv41_stream_bytes(cfg, CTX_DEFAULT, cfg.num_nextn_predict_layers > 0))
             .unwrap_or_else(|| {
                 let d = formats::DeepseekV41Config::flash_41(false);
-                memory_fit::deepseekv41_stream_bytes_with_tier(&d, CTX_DEFAULT, true, memory_fit::DeepseekV41KvTier::Bf16)
+                memory_fit::deepseekv41_stream_bytes(&d, CTX_DEFAULT, true)
             })
     } else if is_glm5next {
         glm5next_config
@@ -469,7 +472,7 @@ fn measure_storage(
             for entry in entries.flatten() {
                 let name = entry.file_name();
                 let s = name.to_string_lossy();
-                if s.ends_with(".safetensors") && !is_ple_sidecar_name(&s) {
+                if s.ends_with(".safetensors") && !is_ple_sidecar_name(&s) && !(is_deepseekv41 && memory_fit::is_engram_sidecar(&s)) {
                     if check_inkling_head && !inkling_exl3_head {
                         inkling_exl3_head = inkling_screen_shape(&entry.path()).unwrap_or(false);
                     }
@@ -713,26 +716,28 @@ fn recommend_deepseekv41_defaults(
     let reserve_bytes = (reserve_mib as u64).saturating_mul(BYTES_PER_MIB);
     let cap = |c: i64| c.min(cfg.max_position_embeddings);
     let include_mtp = cfg.num_nextn_predict_layers > 0;
-    let candidates: &[(i64, i64, i64)] = match host.class {
+    // The GPU session resets each slot. Automatic conversation caching
+    // would schedule a second full prefill for tool turns without reusing it.
+    let cache_mib = 0;
+    let candidates: &[(i64, i64)] = match host.class {
         MemoryClass::Full128G | MemoryClass::Unknown => &[
-            (4, cap(CTX_DEFAULT), CACHE_TIGHT_MIB),
-            (4, cap(CTX_DEFAULT), 0),
-            (2, cap(524_288), 0),
-            (1, cap(1_048_576), 0),
-            (2, cap(CTX_DEFAULT), 0),
-            (1, cap(CTX_DEFAULT), 0),
-            (1, cap(65_536), 0),
-            (1, cap(16_384), 0),
+            (4, cap(CTX_DEFAULT)),
+            (2, cap(524_288)),
+            (1, cap(1_048_576)),
+            (2, cap(CTX_DEFAULT)),
+            (1, cap(CTX_DEFAULT)),
+            (1, cap(65_536)),
+            (1, cap(16_384)),
         ],
         MemoryClass::Mid96G => &[
-            (2, cap(CTX_DEFAULT), 0),
-            (1, cap(CTX_DEFAULT), 0),
-            (1, cap(65_536), 0),
-            (1, cap(16_384), 0),
+            (2, cap(CTX_DEFAULT)),
+            (1, cap(CTX_DEFAULT)),
+            (1, cap(65_536)),
+            (1, cap(16_384)),
         ],
-        MemoryClass::Small => &[(1, cap(65_536), 0), (1, cap(16_384), 0)],
+        MemoryClass::Small => &[(1, cap(65_536)), (1, cap(16_384))],
     };
-    for &(streams, ctx, cache_mib) in candidates {
+    for &(streams, ctx) in candidates {
         if ckpt.weights_bytes == 0
             || memory_fit::deepseekv41_layout_fits_uma(
                 budget_bytes,
@@ -1163,6 +1168,35 @@ mod tests {
         let after = measure_checkpoint_with(&dir, true);
         assert_eq!(after.weights_bytes, 4096 + 2048);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn engram_tables_stay_on_disk_but_split_projections_count_once() {
+        let dir = std::env::temp_dir().join(format!("crucible-uma-engram-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("config.json"), r#"{"model_type":"deepseek_v41"}"#).unwrap();
+        fs::write(dir.join("model.safetensors"), [0; 4096]).unwrap();
+        let index = dir.join("model.safetensors.index.json");
+        for name in ["ngram_embedding", "engram-00001-of-00002", "ngram_embedding-00002-of-00002"] {
+            fs::write(dir.join(format!("{name}.safetensors")), [0; 512]).unwrap();
+            assert_eq!(measure_checkpoint_with(&dir, true).weights_bytes, 4096);
+        }
+        fs::write(&index, r#"{"weight_map":{"head":"model.safetensors","layers.1.engram.embed.weight":"ngram_embedding.safetensors"}}"#).unwrap();
+        assert_eq!(measure_checkpoint_with(&dir, true).weights_bytes, 4096);
+        fs::write(&index, r#"{"weight_map":{
+            "head":"model.safetensors",
+            "layers.1.engram.embed.weight":"engram-00001-of-00002.safetensors",
+            "layers.1.engram.embed.scale":"engram-00001-of-00002.safetensors",
+            "layers.1.engram.wkv.weight":"engram-00001-of-00002.safetensors",
+            "layers.1.engram.wkv.scale":"engram-00001-of-00002.safetensors",
+            "layers.1.engram.q_weight":"engram-00001-of-00002.safetensors",
+            "layers.1.engram.k_weight":"engram-00001-of-00002.safetensors",
+            "layers.14.engram.embed.weight":"ngram_embedding-00002-of-00002.safetensors"
+        }}"#).unwrap();
+        let fp = measure_checkpoint_with(&dir, true);
+        assert_eq!(fp.weights_bytes, 4096 + 25600 * 6144 * 2 + 2 * 4 * 5120 * 4);
+        assert_eq!(fp.ple_bytes, 0);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

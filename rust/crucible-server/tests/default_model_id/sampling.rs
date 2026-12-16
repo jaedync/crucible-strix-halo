@@ -70,6 +70,9 @@ fn startup_and_discovery_show_the_active_profile() {
     let _ = TcpStream::connect(("127.0.0.1", port));
     thread.join().unwrap();
     assert_eq!((health_status, models_status), (200, 200));
+    for key in ["active", "queued"] {
+        assert!(matches!(health.get(key), Some(Value::Int(0))), "{key}: {health:?}");
+    }
     for api in [&health, &models.get("data").unwrap().as_list().unwrap()[0]] {
         let profile = api.get("sampling_defaults").unwrap();
         assert!(matches!(profile.get("temperature"), Some(Value::Float(0.7))));

@@ -129,19 +129,19 @@ struct Dsv41DeviceState {
   int index_head_dim = 0;
 
   Dsv41DeviceArena arena;
-  // [n_layers][sliding_window * head_dim] FP32
-  std::vector<float*> window_kv;
-  // [n_kv_sources][(max_seq_len / ratio) * head_dim] BF16 (compact 2B storage, 0-ULP identical to BF16-rounded values)
-  std::vector<uint16_t*> compress_kv;
-  // [n_kv_sources][(max_seq_len / ratio) * index_head_dim] BF16
-  std::vector<uint16_t*> index_k;
+  // One row holds packed values followed by its scale bytes. The unquantized
+  // reference test uses BF16, including the already BF16-rounded window.
+  bool native = true;
+  KvTierBytes row_bytes;
+  std::vector<uint8_t*> window_kv;
+  std::vector<uint8_t*> compress_kv;
+  std::vector<uint8_t*> index_k;
   std::vector<int> kv_src_ratios;
   std::vector<int> kv_src_caps;
   // [n_kv_sources][ratio * head_dim] FP32 (nullptr when ratio <= 1)
   std::vector<float*> comp_kv_state;
   std::vector<float*> comp_score_state;
-  // Optional DSpark MTP sliding-window rings: [n_mtp_layers][sliding_window * head_dim] FP32
-  std::vector<float*> mtp_window_kv;
+  std::vector<uint8_t*> mtp_window_kv;
   // Host Engram n-gram rolling token cache (0 VRAM).
   EngramHashState engram_hash;
 
@@ -163,36 +163,18 @@ struct Dsv41DeviceState {
     comp_score_state.clear();
     mtp_window_kv.clear();
     pos = 0;
+    pending_decoder_begin = 0;
     mtp_pos = 0;
   }
 
-  static uint64_t DeviceBytes(const DeepseekV41Config& cfg, int max_len, bool include_mtp) {
-    const DeepseekV41Geometry& g = cfg.geom;
-    const int n_mtp = (include_mtp && g.num_nextn_predict_layers > 0) ? g.num_nextn_predict_layers : 0;
-    const uint64_t win_layer_bytes =
-        CheckedMul(CheckedMul(static_cast<uint64_t>(g.sliding_window), static_cast<uint64_t>(g.head_dim), "win_hd"),
-                   sizeof(float), "win_f32");
-    uint64_t total = CheckedMul(static_cast<uint64_t>(g.num_hidden_layers + n_mtp), AlignUp256(win_layer_bytes),
-                                "win_total");
-    for (int src : cfg.kv_source_layer_ids) {
-      const int r = std::max(1, cfg.CompressRatio(src));
-      const uint64_t cap = static_cast<uint64_t>(std::max(1, max_len / r));
-      const uint64_t ckv_b = CheckedMul(CheckedMul(cap, static_cast<uint64_t>(g.head_dim), "ckv_hd"),
-                                        sizeof(uint16_t), "ckv_bf16");
-      const uint64_t ik_b = CheckedMul(CheckedMul(cap, static_cast<uint64_t>(g.index_head_dim), "ik_hd"),
-                                       sizeof(uint16_t), "ik_bf16");
-      total = CheckedAdd(total, AlignUp256(ckv_b), "ckv_total");
-      total = CheckedAdd(total, AlignUp256(ik_b), "ik_total");
-      if (r > 1) {
-        const uint64_t st_b = CheckedMul(CheckedMul(static_cast<uint64_t>(r), static_cast<uint64_t>(g.head_dim), "st_hd"),
-                                         sizeof(float), "st_f32");
-        total = CheckedAdd(total, CheckedMul(2u, AlignUp256(st_b), "st_pair"), "st_total");
-      }
-    }
-    return total;
+  static uint64_t DeviceBytes(const DeepseekV41Config& cfg, int max_len, bool include_mtp, bool packed = true) {
+    const auto plan = PlanDeepseekV41SlotBytes(cfg, max_len, include_mtp,
+        packed ? KvPrecisionTier::kNativeFp4Fp8 : KvPrecisionTier::kBf16);
+    return plan.total_bytes - plan.engram_history_bytes;
   }
 
-  void Init(const DeepseekV41Config& cfg, int max_len, bool include_mtp, const std::vector<int>& engram_token_map = {}) {
+  void Init(const DeepseekV41Config& cfg, int max_len, bool include_mtp,
+            const std::vector<int>& engram_token_map = {}, bool packed = true) {
     Release();
     allocation_id = Dsv41NextAllocationId();
     const DeepseekV41Geometry& g = cfg.geom;
@@ -204,7 +186,9 @@ struct Dsv41DeviceState {
     head_dim = g.head_dim;
     index_head_dim = g.index_head_dim;
 
-    const size_t win_layer_bytes = static_cast<size_t>(sliding_window) * static_cast<size_t>(head_dim) * sizeof(float);
+    native = packed;
+    row_bytes = BytesForKvTier(native ? KvPrecisionTier::kNativeFp4Fp8 : KvPrecisionTier::kBf16, head_dim, index_head_dim);
+    const size_t win_layer_bytes = sliding_window * row_bytes.window_pos_bytes;
     kv_src_ratios.resize(static_cast<size_t>(n_kv_sources), 1);
     kv_src_caps.resize(static_cast<size_t>(n_kv_sources), 0);
     for (int s = 0; s < n_kv_sources; ++s) {
@@ -213,17 +197,17 @@ struct Dsv41DeviceState {
       kv_src_ratios[static_cast<size_t>(s)] = r;
       kv_src_caps[static_cast<size_t>(s)] = cap;
     }
-    const size_t total_bytes = static_cast<size_t>(DeviceBytes(cfg, max_len, include_mtp));
+    const size_t total_bytes = static_cast<size_t>(DeviceBytes(cfg, max_len, include_mtp, native));
 
     try {
       arena = Dsv41DeviceArena(total_bytes);
       window_kv.resize(static_cast<size_t>(n_layers), nullptr);
       for (int layer_idx = 0; layer_idx < n_layers; ++layer_idx) {
-        window_kv[static_cast<size_t>(layer_idx)] = reinterpret_cast<float*>(arena.AllocBytes(win_layer_bytes));
+        window_kv[static_cast<size_t>(layer_idx)] = arena.AllocBytes(win_layer_bytes);
       }
       mtp_window_kv.resize(static_cast<size_t>(n_mtp_layers), nullptr);
       for (int m = 0; m < n_mtp_layers; ++m) {
-        mtp_window_kv[static_cast<size_t>(m)] = reinterpret_cast<float*>(arena.AllocBytes(win_layer_bytes));
+        mtp_window_kv[static_cast<size_t>(m)] = arena.AllocBytes(win_layer_bytes);
       }
       compress_kv.resize(static_cast<size_t>(n_kv_sources), nullptr);
       index_k.resize(static_cast<size_t>(n_kv_sources), nullptr);
@@ -232,10 +216,8 @@ struct Dsv41DeviceState {
       for (int s = 0; s < n_kv_sources; ++s) {
         const int r = kv_src_ratios[static_cast<size_t>(s)];
         const int cap = kv_src_caps[static_cast<size_t>(s)];
-        compress_kv[static_cast<size_t>(s)] = reinterpret_cast<uint16_t*>(
-            arena.AllocBytes(static_cast<size_t>(cap) * static_cast<size_t>(head_dim) * sizeof(uint16_t)));
-        index_k[static_cast<size_t>(s)] = reinterpret_cast<uint16_t*>(
-            arena.AllocBytes(static_cast<size_t>(cap) * static_cast<size_t>(index_head_dim) * sizeof(uint16_t)));
+        compress_kv[static_cast<size_t>(s)] = arena.AllocBytes(cap * row_bytes.compress_pos_bytes);
+        index_k[static_cast<size_t>(s)] = arena.AllocBytes(cap * row_bytes.indexer_pos_bytes);
         if (r > 1) {
           const size_t st_b = static_cast<size_t>(r) * static_cast<size_t>(head_dim) * sizeof(float);
           comp_kv_state[static_cast<size_t>(s)] = reinterpret_cast<float*>(arena.AllocBytes(st_b));
@@ -243,6 +225,7 @@ struct Dsv41DeviceState {
         }
       }
       engram_hash.Init(cfg, engram_token_map);
+      if (!cfg.engram_layer_ids.empty()) engram_hash.ReserveHistory(static_cast<size_t>(max_len));
       Reset(nullptr);
     } catch (...) {
       Release();
@@ -284,8 +267,9 @@ struct Dsv41VerifyRollback {
   int head_dim = 0;
 
   Dsv41DeviceArena arena;
-  std::vector<float*> init_window_kv;   // [n_layers][W * HD]
-  std::vector<float*> step_win_write;   // [n_layers][max_steps * HD]
+  size_t window_row_bytes = 0;
+  std::vector<uint8_t*> init_window_kv;
+  std::vector<uint8_t*> step_win_write;
   std::vector<float*> init_comp_kv;     // [n_kv_sources][r * HD]
   std::vector<float*> init_comp_sc;     // [n_kv_sources][r * HD]
   std::vector<float*> step_comp_kv;     // [n_kv_sources][max_steps * r * HD]
@@ -316,7 +300,7 @@ struct Dsv41VerifyRollback {
     max_restorable_steps = 0;
   }
 
-  void Init(const DeepseekV41Config& cfg, int max_verify_steps) {
+  void Init(const DeepseekV41Config& cfg, int max_verify_steps, bool packed = true) {
     Release();
     allocation_id = Dsv41NextAllocationId();
     const DeepseekV41Geometry& g = cfg.geom;
@@ -326,28 +310,22 @@ struct Dsv41VerifyRollback {
     sliding_window = g.sliding_window;
     head_dim = g.head_dim;
 
-    auto al = [](size_t n) { return static_cast<size_t>(AlignUp256(n)); };
-    const size_t win_b = static_cast<size_t>(sliding_window) * static_cast<size_t>(head_dim) * sizeof(float);
-    const size_t step_win_b = static_cast<size_t>(max_steps) * static_cast<size_t>(head_dim) * sizeof(float);
-    size_t total = static_cast<size_t>(n_layers) * (al(win_b) + al(step_win_b));
-
-    kv_src_ratios.resize(static_cast<size_t>(n_kv_sources), 1);
-    for (int s = 0; s < n_kv_sources; ++s) {
-      const int r = std::max(1, cfg.CompressRatio(cfg.kv_source_layer_ids[static_cast<size_t>(s)]));
-      kv_src_ratios[static_cast<size_t>(s)] = r;
-      if (r > 1) {
-        const size_t st_b = static_cast<size_t>(r) * static_cast<size_t>(head_dim) * sizeof(float);
-        total += 2u * al(st_b) + 2u * al(static_cast<size_t>(max_steps) * st_b);
-      }
-    }
+    const auto tier = packed ? KvPrecisionTier::kNativeFp4Fp8 : KvPrecisionTier::kBf16;
+    window_row_bytes = BytesForKvTier(tier, head_dim, g.index_head_dim).window_pos_bytes;
+    const size_t win_b = std::min(max_steps, sliding_window) * window_row_bytes;
+    const size_t step_win_b = max_steps > sliding_window ? max_steps * window_row_bytes : 0;
+    kv_src_ratios.reserve(n_kv_sources);
+    for (int src : cfg.kv_source_layer_ids) kv_src_ratios.push_back(cfg.CompressRatio(src));
 
     try {
-      arena = Dsv41DeviceArena(total);
+      arena = Dsv41DeviceArena(PlanDeepseekV41RollbackBytes(cfg, max_steps, tier));
       init_window_kv.resize(static_cast<size_t>(n_layers), nullptr);
       step_win_write.resize(static_cast<size_t>(n_layers), nullptr);
-      for (int layer_idx = 0; layer_idx < n_layers; ++layer_idx) {
-        init_window_kv[static_cast<size_t>(layer_idx)] = reinterpret_cast<float*>(arena.AllocBytes(win_b));
-        step_win_write[static_cast<size_t>(layer_idx)] = reinterpret_cast<float*>(arena.AllocBytes(step_win_b));
+      // Keep the saved rows contiguous even when a short delta uses a
+      // rollback allocation large enough for a multi-wrap pass.
+      for (auto& ptr : init_window_kv) ptr = arena.AllocBytes(win_b);
+      if (step_win_b) {
+        for (auto& ptr : step_win_write) ptr = arena.AllocBytes(step_win_b);
       }
       init_comp_kv.resize(static_cast<size_t>(n_kv_sources), nullptr);
       init_comp_sc.resize(static_cast<size_t>(n_kv_sources), nullptr);
@@ -369,26 +347,6 @@ struct Dsv41VerifyRollback {
     }
   }
 };
-
-// Grouped MoE WMMA bucket descriptor shared by workspace, kernels, and orchestrator.
-struct Dsv41MoeWmmaBucket {
-  int expert_id = -1;
-  int start = 0;
-  int count = 0;
-};
-
-// The small-row path reuses the inactive WMMA descriptors.
-struct alignas(16) Dsv41MoeSmallBucket {
-  int expert_id;
-  int count;      // 1..8
-  int slots[8];
-};
-
-// The same allocation holds prefill tasks or at most 64 deduplicated decode slots.
-inline size_t Dsv41BucketCapacity(size_t slots) {
-  static_assert(sizeof(Dsv41MoeSmallBucket) == 4 * sizeof(Dsv41MoeWmmaBucket));
-  return std::max(slots, 4 * std::min<size_t>(slots, 64));
-}
 
 // Reusable GPU forward/prefill/DSpark workspace in 1 contiguous UMA arena.
 struct Dsv41DeviceWorkspace {
@@ -529,134 +487,8 @@ struct Dsv41DeviceWorkspace {
 
   static uint64_t DeviceBytes(const DeepseekV41Config& cfg, int max_batch_rows, int max_ctx_len,
                               size_t idx_score_budget_bytes = (size_t(32) << 20)) {
-    const DeepseekV41Geometry& g = cfg.geom;
-    const size_t blk_min_sz = static_cast<size_t>(std::max(0, g.dspark_block_size)) + 1u;
-    const int blk_min = static_cast<int>(blk_min_sz);
-    const int m_rows = std::max(max_batch_rows, blk_min);
-    const int m_seq = std::max(max_ctx_len, m_rows + 1);
-    const int m_comp = std::max(1, m_seq);
-    const size_t idx_topk = static_cast<size_t>(std::max(0, g.index_topk));
-    const size_t m_topk = static_cast<size_t>(g.sliding_window) + std::max(idx_topk, blk_min_sz);
-    const size_t max_score_rows =
-        std::max<size_t>(1u, idx_score_budget_bytes / (static_cast<size_t>(m_comp) * sizeof(float)));
-    const int score_rows = static_cast<int>(std::min<size_t>(static_cast<size_t>(m_rows), max_score_rows));
-    const int lm_rows = std::min(m_rows, std::max(blk_min, 16));
-
-    const size_t T = static_cast<size_t>(m_rows);
-    const size_t T_lm = static_cast<size_t>(lm_rows);
-    const size_t T_idx = static_cast<size_t>(score_rows);
-    const size_t H = static_cast<size_t>(g.hidden_size);
-    const size_t HC = static_cast<size_t>(g.hc_mult);
-    const size_t NH = static_cast<size_t>(g.num_attention_heads);
-    const size_t HD = static_cast<size_t>(g.head_dim);
-    const size_t RD_half = static_cast<size_t>(g.qk_rope_head_dim / 2);
-    const size_t QL = static_cast<size_t>(g.q_lora_rank);
-    const size_t OT = static_cast<size_t>(g.OTotalRank());
-    const size_t IHD = static_cast<size_t>(std::max(1, g.index_head_dim));
-    const size_t INH = static_cast<size_t>(std::max(1, g.index_n_heads));
-    const size_t E_max = static_cast<size_t>(std::max(g.n_routed_experts, g.dspark_n_routed_experts));
-    const size_t K_max = static_cast<size_t>(std::max(g.num_experts_per_tok, g.dspark_num_experts_per_tok));
-    const size_t I = static_cast<size_t>(g.moe_intermediate_size);
-    const size_t SI = I * static_cast<size_t>(std::max(1, g.n_shared_experts));
-    const size_t V = static_cast<size_t>(g.vocab_size);
-    const size_t n_taps = static_cast<size_t>(std::max<size_t>(1u, cfg.dspark_target_layer_ids.size()));
-    const size_t eng_cat = static_cast<size_t>(std::max(1, g.EngramConcatDim()));
-    const size_t blk_sz = blk_min_sz;
-    const size_t m_rank = static_cast<size_t>(std::max(0, g.dspark_markov_rank));
-    const size_t cbs = static_cast<size_t>(std::max(1, g.candidate_block_size));
-    const size_t max_cblocks = (static_cast<size_t>(m_comp) + cbs - 1u) / cbs;
-    const size_t sub_in_elems = std::max(T * H, m_rank);
-    const size_t max_exl3_in =
-        std::max({H, QL, OT, I, SI, eng_cat, n_taps * H, m_rank, static_cast<size_t>(g.OGroupInDim())});
-    const size_t non_vocab_out = std::max({H, QL, NH * HD, OT, I, SI, (HC + 1u) * H, INH * IHD, E_max});
-    const size_t moe_slots = T * K_max;
-    const size_t exl3_xh_a_elems = std::max(T * max_exl3_in, moe_slots * std::max(H, I));
-    const size_t exl3_xh_b_elems = moe_slots * H;
-    const size_t exl3_part_a_elems = std::max({T * non_vocab_out, moe_slots * std::max(H, I), T_lm * V});
-    const size_t exl3_part_b_elems = moe_slots * I;
-    const size_t kv_bank_rows = static_cast<size_t>(g.sliding_window) + T;
-
-    auto al = [](size_t n) -> uint64_t { return AlignUp256(n); };
-    uint64_t persist = 0;
-    auto add_p = [&](size_t bytes) { persist = CheckedAdd(persist, al(bytes), "ws_persist"); };
-    add_p(RD_half * sizeof(double));
-    add_p(RD_half * sizeof(double));
-    add_p(T * sizeof(int));
-    add_p(T * sizeof(int));
-    add_p(T * sizeof(int));
-    add_p(T * sizeof(int));
-    add_p(T * sizeof(uint8_t));
-    add_p(T * sizeof(uint8_t));
-    add_p(T * HC * H * sizeof(float));
-    add_p(T * HC * H * sizeof(float));
-    add_p(T * HC * sizeof(float));
-    add_p(T * HC * sizeof(float));
-    add_p(T * HC * sizeof(float));
-    add_p(T * HC * HC * sizeof(float));
-    add_p(T * HC * sizeof(float));
-    add_p(T * HC * sizeof(float));
-    add_p(T * HC * HC * sizeof(float));
-    add_p(4u * T * static_cast<size_t>(g.MixHcDim()) * sizeof(float));
-    add_p(T * sizeof(float));
-    add_p(sub_in_elems * sizeof(float));
-    add_p(T * H * sizeof(float));
-    add_p(T * m_topk * sizeof(int));  // attn_idxs (persists across DSpark layers)
-    add_p(T * std::max<size_t>(1u, idx_topk) * sizeof(int));
-    add_p(T * static_cast<size_t>(std::max(1, g.candidate_topk_blocks)) * sizeof(int));
-    add_p(T * sizeof(int));
-    add_p(exl3_xh_a_elems * sizeof(__half));
-    add_p(exl3_part_a_elems * sizeof(float));
-    add_p(T * H * sizeof(float));
-    add_p(T * H * sizeof(float));
-    add_p(T_lm * V * sizeof(float));
-    add_p(T * n_taps * H * sizeof(float));
-    add_p(T * H * sizeof(float));
-    add_p(V * sizeof(float));
-    add_p(blk_sz * (H + m_rank) * sizeof(float));
-    add_p(blk_sz * sizeof(float));
-    add_p((blk_sz + 1u) * sizeof(int));
-
-    // Disjoint sublayer phases aliased into one shared region (Engram vs Attention/Indexer vs MoE).
-    uint64_t phase_engram = 0;
-    phase_engram += al(T * eng_cat * sizeof(float));
-    phase_engram += al(T * (HC + 1u) * H * sizeof(float));
-
-    uint64_t phase_attn = 0;
-    phase_attn += al(T * QL * sizeof(float));
-    phase_attn += al(T * NH * HD * sizeof(float));
-    phase_attn += al(T * HD * sizeof(float));
-    phase_attn += al(kv_bank_rows * HD * sizeof(float));
-    phase_attn += al(T * NH * HD * sizeof(float));
-    phase_attn += al(T * OT * sizeof(float));
-    phase_attn += al(T * HD * sizeof(float));
-    phase_attn += al(T * HD * sizeof(float));
-    phase_attn += al(T * HD * sizeof(float));
-    phase_attn += al(T * IHD * sizeof(float));
-    phase_attn += al(T * INH * IHD * sizeof(float));
-    phase_attn += al(T * INH * sizeof(float));
-    phase_attn += al(T_idx * static_cast<size_t>(m_comp) * sizeof(float));
-    phase_attn += al(T_idx * max_cblocks * sizeof(float));
-    phase_attn += al(T_idx * static_cast<size_t>(m_comp) * sizeof(uint8_t));
-
-    uint64_t phase_moe = 0;
-    phase_moe += al(T * E_max * sizeof(float));
-    phase_moe += al(moe_slots * sizeof(int));
-    phase_moe += al(moe_slots * sizeof(float));
-    phase_moe += al(moe_slots * I * sizeof(float));
-    phase_moe += al(moe_slots * I * sizeof(float));
-    phase_moe += al(moe_slots * I * sizeof(float));
-    phase_moe += al(moe_slots * H * sizeof(float));
-    phase_moe += al(moe_slots * sizeof(int));
-    phase_moe += al(Dsv41BucketCapacity(moe_slots) * sizeof(Dsv41MoeWmmaBucket));
-    phase_moe += al(T * SI * sizeof(float));
-    phase_moe += al(T * SI * sizeof(float));
-    phase_moe += al(T * SI * sizeof(float));
-    phase_moe += al(T * H * sizeof(float));
-    phase_moe += al(exl3_xh_b_elems * sizeof(__half));
-    phase_moe += al(exl3_part_b_elems * sizeof(float));
-
-    const uint64_t phase_union = std::max({phase_engram, phase_attn, phase_moe});
-    return CheckedAdd(persist, phase_union, "ws_total");
+    static_assert(sizeof(__half) == sizeof(uint16_t));
+    return PlanDeepseekV41WorkspaceBytes(cfg, max_batch_rows, max_ctx_len, idx_score_budget_bytes);
   }
 
   void Init(const DeepseekV41Config& cfg, int max_batch_rows, int max_ctx_len,

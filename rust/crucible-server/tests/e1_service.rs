@@ -3062,7 +3062,7 @@ fn ready_model_token_events_use_the_engine_vocabulary() {
     );
 }
 
-/// server/http.py health_counts (GET /health), the Python outputs of these backends
+/// The existing session/context pair remains conditional. Load comes from the backend even without a context.
 #[test]
 fn health_counts_python_values() {
     {
@@ -3071,38 +3071,38 @@ fn health_counts_python_values() {
         let (s, _) = service(b, FakeTokenizer::new(vec![]), ServiceOptions::default());
         assert_eq!(
             dumps(&Value::Dict(crucible_server::handler::health_counts(&s))),
-            "{\"sessions\": 3, \"context\": 100}"
+            "{\"active\": 2, \"queued\": 0, \"sessions\": 3, \"context\": 100}"
         );
     }
     {
         let mut b = FakeBackend::new(j(r#"100"#));
         b.session_counts = None;
         let (s, _) = service(b, FakeTokenizer::new(vec![]), ServiceOptions::default());
-        assert_eq!(dumps(&Value::Dict(crucible_server::handler::health_counts(&s))), "{}");
+        assert_eq!(dumps(&Value::Dict(crucible_server::handler::health_counts(&s))), r#"{"active": 0, "queued": 0}"#);
     }
     {
         let mut b = FakeBackend::new(Value::Null);
         b.session_counts = Some(j(r#"[2, 3]"#));
         let (s, _) = service(b, FakeTokenizer::new(vec![]), ServiceOptions::default());
-        assert_eq!(dumps(&Value::Dict(crucible_server::handler::health_counts(&s))), "{}");
+        assert_eq!(dumps(&Value::Dict(crucible_server::handler::health_counts(&s))), r#"{"active": 2, "queued": 0}"#);
     }
     {
         let mut b = FakeBackend::new(j(r#"100.0"#));
         b.session_counts = Some(j(r#"[2, 3]"#));
         let (s, _) = service(b, FakeTokenizer::new(vec![]), ServiceOptions::default());
-        assert_eq!(dumps(&Value::Dict(crucible_server::handler::health_counts(&s))), "{}");
+        assert_eq!(dumps(&Value::Dict(crucible_server::handler::health_counts(&s))), r#"{"active": 2, "queued": 0}"#);
     }
     {
         let mut b = FakeBackend::new(j(r#"100"#));
         b.session_counts = Some(j(r#"[2, true]"#));
         let (s, _) = service(b, FakeTokenizer::new(vec![]), ServiceOptions::default());
-        assert_eq!(dumps(&Value::Dict(crucible_server::handler::health_counts(&s))), "{}");
+        assert_eq!(dumps(&Value::Dict(crucible_server::handler::health_counts(&s))), r#"{"active": 2, "queued": 0}"#);
     }
     {
         let mut b = FakeBackend::new(j(r#"true"#));
         b.session_counts = Some(j(r#"[2, 3]"#));
         let (s, _) = service(b, FakeTokenizer::new(vec![]), ServiceOptions::default());
-        assert_eq!(dumps(&Value::Dict(crucible_server::handler::health_counts(&s))), "{}");
+        assert_eq!(dumps(&Value::Dict(crucible_server::handler::health_counts(&s))), r#"{"active": 2, "queued": 0}"#);
     }
     {
         let mut b = FakeBackend::new(j(r#"7"#));
@@ -3110,7 +3110,7 @@ fn health_counts_python_values() {
         let (s, _) = service(b, FakeTokenizer::new(vec![]), ServiceOptions::default());
         assert_eq!(
             dumps(&Value::Dict(crucible_server::handler::health_counts(&s))),
-            "{\"sessions\": 3, \"context\": 7}"
+            "{\"active\": 2, \"queued\": 0, \"sessions\": 3, \"context\": 7}"
         );
     }
 }

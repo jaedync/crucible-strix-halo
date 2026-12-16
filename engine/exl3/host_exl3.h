@@ -1,5 +1,5 @@
 // Pure-host EXL3 mul1 trellis repack, exact codebook decode, 128-point Hadamard transform, and matvec
-// supporting integer K=2..8 and half-integer K=1.5 (15), K=2.5 (25), K=3.5 (35).
+// supporting integer K=1..8 and half-integer K=1.5 (15), K=2.5 (25), K=3.5 (35).
 // Lives in engine/exl3/ (format owner) with zero HIP dependency.
 #pragma once
 
@@ -23,14 +23,14 @@
 namespace crucible::exl3_host {
 
 inline bool IsSupportedHostExl3K(int k) noexcept {
-  return (k >= 2 && k <= 8) || k == 15 || k == 25 || k == 35;
+  return (k >= 1 && k <= 8) || k == 15 || k == 25 || k == 35;
 }
 
 inline int WidthCodeFromTrellisWords(int64_t words_u16) noexcept {
   if (words_u16 == 24) return 15;
   if (words_u16 == 40) return 25;
   if (words_u16 == 56) return 35;
-  if (words_u16 >= 32 && words_u16 <= 128 && (words_u16 % 16) == 0) {
+  if (words_u16 >= 16 && words_u16 <= 128 && (words_u16 % 16) == 0) {
     return static_cast<int>(words_u16 / 16);
   }
   return 0;
@@ -125,7 +125,8 @@ inline float DecodeMul1State(uint32_t state16) noexcept {
   const float base = HalfBitsToF32(static_cast<uint16_t>(0x6400u + bsum));
   const float inv = HalfBitsToF32(0x1EEEu);
   const float bias = HalfBitsToF32(0xC931u);
-  return std::fma(base, inv, bias);
+  // Mul1Pair stores the fused result in a half2 before the FP32 dot product.
+  return RoundF32ToHalf(std::fma(base, inv, bias));
 }
 
 // Orthonormal 128-point Walsh-Hadamard transform (matching Wht128 * kHadNorm).
@@ -167,7 +168,7 @@ inline void RepackTrellisToCrucible(const uint8_t* src_bytes, int in_dim, int ou
 }
 
 // Exact host EXL3 mul1 linear forward y[O] = (H_O(W_hat^T H_I(round_h(round_h(x) * suh)))) * svh + bias
-// matching engine/exl3/exl3.h for K in {15, 2, 25, 3, 35, 4, 5, 6, 7, 8}.
+// matching engine/exl3/exl3.h for K in {1, 15, 2, 25, 3, 35, 4, 5, 6, 7, 8}.
 inline void HostMul1MatVec(const uint32_t* crucible_tiles, const uint16_t* suh_f16, const uint16_t* svh_f16,
                            const float* bias, const float* x_in, int in_dim, int out_dim, int k, float* y_out,
                            bool match_device_f16_rounding = true) {
@@ -222,6 +223,7 @@ inline void HostMul1MatVec(const uint32_t* crucible_tiles, const uint16_t* suh_f
   };
 
   switch (k) {
+    case 1: run_k.template operator()<1>(); break;
     case 15: run_k.template operator()<15>(); break;
     case 2: run_k.template operator()<2>(); break;
     case 25: run_k.template operator()<25>(); break;

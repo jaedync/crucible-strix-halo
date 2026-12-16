@@ -6,7 +6,7 @@
 namespace crucible::deepseekv41 {
 
 __global__ void __launch_bounds__(256) Dsv41TiledIndexKernel(
-    const float* __restrict__ q, const float* __restrict__ weights, const uint16_t* __restrict__ keys,
+    const float* __restrict__ q, const float* __restrict__ weights, Dsv41KvBank keys,
     const int* __restrict__ lengths, const uint8_t* __restrict__ mask, int cols, float scale,
     float* __restrict__ scores, const int* fallback = nullptr) {
   if (fallback && !fallback[blockIdx.x] && !fallback[(cols + 7) / 8 + blockIdx.y]) return;
@@ -26,7 +26,7 @@ __global__ void __launch_bounds__(256) Dsv41TiledIndexKernel(
   for (int i = 0; i < keys_per_tile; ++i) {
 #pragma unroll
     for (int d = 0; d < 4; ++d) {
-      kv[i][d] = i < rem ? Dsv41Bf16BitsToF32(keys[(first + i) * 128 + d * 32 + lane]) : 0.0f;
+      kv[i][d] = i < rem ? keys.Load<true>(first + i, 128, d * 32 + lane) : 0.0f;
     }
   }
 #pragma unroll
@@ -58,7 +58,7 @@ __global__ void __launch_bounds__(256) Dsv41TiledIndexKernel(
 // Fit each 128-value vector to an exact signed-byte lattice. Unrepresentable
 // rows and key tiles use the tiled FP32 dot product instead of rounding.
 __global__ void __launch_bounds__(256) Dsv41PackIndexKernel(
-    const float* q, const uint16_t* k, int cols, signed char* bytes, float* scales, int* bad) {
+    const float* q, Dsv41KvBank k, int cols, signed char* bytes, float* scales, int* bad) {
   const int tile = blockIdx.x, key_blocks = (cols + 7) / 8;
   const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
   __shared__ int invalid[8];
@@ -73,7 +73,7 @@ __global__ void __launch_bounds__(256) Dsv41PackIndexKernel(
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
       const int j = row * 128 + i * 32 + lane;
-      value[i] = query ? q[j] : Dsv41Bf16BitsToF32(k[j]);
+      value[i] = query ? q[j] : k.Load<true>(row, 128, i * 32 + lane);
       amax = fmaxf(amax, fabsf(value[i]));
     }
     amax = Dsv41WaveMax(amax);

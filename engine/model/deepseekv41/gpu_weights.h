@@ -1,6 +1,6 @@
 // 3-arena HIP device weight allocator and bounded-staging streaming checkpoint uploader for deepseek_v41.
-// Streams validated safetensors (dense BF16/F16/F32 and EXL3 mul1 K=1.5..8 + wo_a.slice.{0..7} + optional DSpark
-// mtp.0..2) into 256B-aligned UMA arenas while keeping ngram_embedding.safetensors strictly on host NVMe.
+// Streams validated safetensors (dense BF16/F16/F32 and EXL3 mul1 K=1..8 + wo_a.slice.{0..7} + optional DSpark
+// mtp.0..2) into 256B-aligned UMA arenas while keeping Engram embedding rows strictly on host NVMe.
 #pragma once
 
 #include <hip/hip_fp16.h>
@@ -87,7 +87,7 @@ struct Dsv41DeviceArena {
   }
 };
 
-// Device-copyable linear weight descriptor supporting EXL3 mul1 (K=15, 2, 25, 3, 35, 4..8),
+// Device-copyable linear weight descriptor supporting EXL3 mul1 (K=1, 15, 2, 25, 3, 35, 4..8),
 // native dense F16 (exl3_k == -1), and dense FP32 (exl3_k == 0).
 struct Dsv41DeviceLinear {
   int in_dim = 0;
@@ -107,6 +107,25 @@ struct Dsv41DeviceExpert {
   Dsv41DeviceLinear w1;
   Dsv41DeviceLinear w2;
   Dsv41DeviceLinear w3;
+};
+
+// One launch covers every routed expert, but the two projections need not share a width.
+struct Dsv41MoeWidths {
+  int gate_up = 0;
+  int down = 0;
+
+  static constexpr bool FastWidth(int k) { return k == 1 || k == 15 || k == 2 || k == 25 || k == 3; }
+  bool Fast() const { return FastWidth(gate_up) && FastWidth(down); }
+  bool Grouped() const { return gate_up > 0 && down > 0; }
+
+  static Dsv41MoeWidths Detect(const std::vector<Dsv41DeviceExpert>& experts) {
+    if (experts.empty()) return {};
+    const Dsv41MoeWidths k{experts.front().w1.exl3_k, experts.front().w2.exl3_k};
+    for (const auto& ex : experts) {
+      if (ex.w1.exl3_k != k.gate_up || ex.w3.exl3_k != k.gate_up || ex.w2.exl3_k != k.down) return {};
+    }
+    return k;
+  }
 };
 
 struct Dsv41DeviceCompressor {
@@ -138,8 +157,7 @@ struct Dsv41DeviceLayerWeights {
   bool is_kv_source = false;
   bool is_index_source = false;
   bool has_engram = false;
-  bool all_experts_k15 = false;
-  bool all_experts_k2 = false;
+  Dsv41MoeWidths moe_widths;
   bool all_experts_exl3 = false;
   bool all_experts_dense = false;
 
@@ -177,8 +195,7 @@ struct Dsv41DeviceLayerWeights {
 
 struct Dsv41DeviceDsparkLayer {
   int mtp_idx = 0;
-  bool all_experts_k15 = false;
-  bool all_experts_k2 = false;
+  Dsv41MoeWidths moe_widths;
   bool all_experts_exl3 = false;
   bool all_experts_dense = false;
   const float* attn_norm = nullptr;
@@ -447,9 +464,9 @@ struct HipDeviceStreamSink {
 
 }  // namespace gpu_weights_detail
 
-// Loads a DeepSeek-V4.1 checkpoint (dense and/or EXL3 mul1 K=1.5..8 + wo_a.slice.{0..7} + optional DSpark mtp.0..2)
+// Loads a DeepSeek-V4.1 checkpoint (dense and/or EXL3 mul1 K=1..8 + wo_a.slice.{0..7} + optional DSpark mtp.0..2)
 // into 3 UMA GPU arenas with <= 64 MiB host staging and POSIX_FADV_DONTNEED eviction.
-// Keeps ngram_embedding.safetensors strictly on NVMe via EngramSsdTable (zero VRAM!).
+// Only Engram projections use VRAM. The table stays on NVMe.
 inline Dsv41DeviceWeights LoadDeepseekV41GpuWeights(const std::string& dir, bool include_mtp = true,
                                                     const Dsv41StreamConfig& stream_cfg = {}) {
   Dsv41DeviceWeights out;
@@ -461,7 +478,8 @@ inline Dsv41DeviceWeights LoadDeepseekV41GpuWeights(const std::string& dir, bool
     throw std::runtime_error("deepseek_v41 gpu_weights: model.safetensors.index.json not found in " + dir);
   }
   st::Checkpoint ck(dir);
-  const Dsv41PackValidationSummary valid = ValidateDeepseekV41Pack(ck, out.cfg, include_mtp);
+  Dsv41PackValidationSummary valid = ValidateDeepseekV41Pack(ck, out.cfg, include_mtp);
+  out.engram_table = std::move(valid.engram_table);
 
   using gpu_weights_detail::AlignSz;
   using gpu_weights_detail::LinearAltArenaBytes;
@@ -529,8 +547,10 @@ inline Dsv41DeviceWeights LoadDeepseekV41GpuWeights(const std::string& dir, bool
         arena2_bytes += AlignSz(static_cast<size_t>(g.index_head_dim) * sizeof(float));
       }
     }
-    if (out.cfg.EngramSlotIndex(layer_idx) >= 0) {
-      arena1_bytes += LinearArenaBytes(ck, lp + ".engram.wkv", g.EngramConcatDim(), g.hidden_size * (g.hc_mult + 1));
+    if (const int slot = out.cfg.EngramSlotIndex(layer_idx); slot >= 0) {
+      const auto& p = out.engram_table.Layers()[slot].fp8;
+      arena1_bytes += p ? AlignSz(p.rows * p.cols * sizeof(uint16_t))
+                        : LinearArenaBytes(ck, lp + ".engram.wkv", g.EngramConcatDim(), g.hidden_size * (g.hc_mult + 1));
       arena2_bytes += AlignSz(static_cast<size_t>(g.hc_mult) * static_cast<size_t>(g.hidden_size) * sizeof(float)) * 2u;
     }
 
@@ -752,13 +772,15 @@ inline Dsv41DeviceWeights LoadDeepseekV41GpuWeights(const std::string& dir, bool
     if (dl.has_engram) {
       dl.engram.layer_id = layer_idx;
       dl.engram.slot_idx = eslot;
-      dl.engram.wkv = gpu_weights_detail::PlanLinearUpload(ck, lp + ".engram.wkv", g.EngramConcatDim(),
-                                                           g.hidden_size * (g.hc_mult + 1), out.arena1_attn_head, ops);
-      const size_t qk_elems = static_cast<size_t>(g.hc_mult) * static_cast<size_t>(g.hidden_size);
-      dl.engram.q_weight =
-          gpu_weights_detail::PlanF32Upload(ck, lp + ".engram.q_weight", qk_elems, out.arena2_small_embed, ops);
-      dl.engram.k_weight =
-          gpu_weights_detail::PlanF32Upload(ck, lp + ".engram.k_weight", qk_elems, out.arena2_small_embed, ops);
+      if (!out.engram_table.Layers()[eslot].fp8) {
+        dl.engram.wkv = gpu_weights_detail::PlanLinearUpload(ck, lp + ".engram.wkv", g.EngramConcatDim(),
+                                                             g.hidden_size * (g.hc_mult + 1), out.arena1_attn_head, ops);
+        const size_t qk_elems = static_cast<size_t>(g.hc_mult) * static_cast<size_t>(g.hidden_size);
+        dl.engram.q_weight =
+            gpu_weights_detail::PlanF32Upload(ck, lp + ".engram.q_weight", qk_elems, out.arena2_small_embed, ops);
+        dl.engram.k_weight =
+            gpu_weights_detail::PlanF32Upload(ck, lp + ".engram.k_weight", qk_elems, out.arena2_small_embed, ops);
+      }
     }
 
     dl.gate_proj = gpu_weights_detail::PlanLinearUpload(ck, fp + ".gate", g.hidden_size, g.n_routed_experts,
@@ -774,8 +796,6 @@ inline Dsv41DeviceWeights LoadDeepseekV41GpuWeights(const std::string& dir, bool
     dl.experts.resize(static_cast<size_t>(g.n_routed_experts));
     bool all_exl3 = true;
     bool all_dense = true;
-    bool all_k15 = true;
-    bool all_k2 = true;
     Dsv41DeviceArena& moe_arena = out.arena0_moe_layers[static_cast<size_t>(layer_idx)];
     for (int e = 0; e < g.n_routed_experts; ++e) {
       const std::string ep = fp + ".experts." + std::to_string(e);
@@ -785,13 +805,10 @@ inline Dsv41DeviceWeights LoadDeepseekV41GpuWeights(const std::string& dir, bool
       ex.w3 = gpu_weights_detail::PlanLinearUpload(ck, ep + ".w3", g.hidden_size, g.moe_intermediate_size, moe_arena, ops);
       all_exl3 = all_exl3 && ex.w1.IsExl3() && ex.w2.IsExl3() && ex.w3.IsExl3();
       all_dense = all_dense && !ex.w1.IsExl3() && !ex.w2.IsExl3() && !ex.w3.IsExl3();
-      all_k15 = all_k15 && (ex.w1.exl3_k == 15 && ex.w2.exl3_k == 15 && ex.w3.exl3_k == 15);
-      all_k2 = all_k2 && (ex.w1.exl3_k == 2 && ex.w2.exl3_k == 2 && ex.w3.exl3_k == 2);
     }
     dl.all_experts_exl3 = all_exl3;
     dl.all_experts_dense = all_dense;
-    dl.all_experts_k15 = all_k15;
-    dl.all_experts_k2 = all_k2;
+    dl.moe_widths = Dsv41MoeWidths::Detect(dl.experts);
     dl.d_experts = out.arena2_small_embed.UploadVector(dl.experts);
 
     if (g.n_shared_experts > 0) {
@@ -893,7 +910,7 @@ inline Dsv41DeviceWeights LoadDeepseekV41GpuWeights(const std::string& dir, bool
           static_cast<size_t>(dspark_e), out.arena2_small_embed, ops);
 
       ml.experts.resize(static_cast<size_t>(dspark_e));
-      bool all_exl3 = true, all_dense = true, all_k15 = true, all_k2 = true;
+      bool all_exl3 = true, all_dense = true;
       Dsv41DeviceArena& moe_arena = out.arena0_moe_layers[static_cast<size_t>(g.num_hidden_layers + m)];
       for (int e = 0; e < dspark_e; ++e) {
         const std::string ep = fp + ".experts." + std::to_string(e);
@@ -903,13 +920,10 @@ inline Dsv41DeviceWeights LoadDeepseekV41GpuWeights(const std::string& dir, bool
         ex.w3 = gpu_weights_detail::PlanLinearUpload(ck, ep + ".w3", g.hidden_size, g.moe_intermediate_size, moe_arena, ops);
         all_exl3 = all_exl3 && ex.w1.IsExl3() && ex.w2.IsExl3() && ex.w3.IsExl3();
         all_dense = all_dense && !ex.w1.IsExl3() && !ex.w2.IsExl3() && !ex.w3.IsExl3();
-        all_k15 = all_k15 && (ex.w1.exl3_k == 15 && ex.w2.exl3_k == 15 && ex.w3.exl3_k == 15);
-        all_k2 = all_k2 && (ex.w1.exl3_k == 2 && ex.w2.exl3_k == 2 && ex.w3.exl3_k == 2);
       }
       ml.all_experts_exl3 = all_exl3;
       ml.all_experts_dense = all_dense;
-      ml.all_experts_k15 = all_k15;
-      ml.all_experts_k2 = all_k2;
+      ml.moe_widths = Dsv41MoeWidths::Detect(ml.experts);
       ml.d_experts = out.arena2_small_embed.UploadVector(ml.experts);
 
       if (g.n_shared_experts > 0) {
@@ -956,9 +970,22 @@ inline Dsv41DeviceWeights LoadDeepseekV41GpuWeights(const std::string& dir, bool
   gpu_weights_detail::HipDeviceStreamSink sink(eff_workers);
   out.stream_stats = ExecuteDsv41StreamPlan(dir, ops, stream_cfg, sink, &pinned);
 
-  // Open NVMe Engram table strictly on host (never mapped to GPU VRAM!).
-  if (!out.cfg.engram_layer_ids.empty()) {
-    out.engram_table.Open(dir + "/ngram_embedding.safetensors", out.cfg);
+  // The 1214 shards mix SSD tables with projections. Reuse their pread descriptors
+  // and the first upload stage, without mapping or uploading the embedding payload.
+  for (const auto& layer : out.engram_table.Layers()) {
+    const auto& p = layer.fp8;
+    if (!p) continue;
+    auto& eng = out.layers[layer.layer_id].engram;
+    auto* wkv = out.arena1_attn_head.AllocBytes(p.rows * p.cols * sizeof(uint16_t));
+    auto* q = out.arena2_small_embed.AllocBytes(p.norm_elems * sizeof(float));
+    auto* k = out.arena2_small_embed.AllocBytes(p.norm_elems * sizeof(float));
+    UploadDsv41EngramProjection(out.engram_table, eng.slot_idx, wkv, q, k, pinned.StageFor(0, eff_stage), eff_stage, sink);
+    eng.wkv.in_dim = static_cast<int>(p.cols);
+    eng.wkv.out_dim = static_cast<int>(p.rows);
+    eng.wkv.exl3_k = -1;
+    eng.wkv.weight_f16 = reinterpret_cast<const __half*>(wkv);
+    eng.q_weight = reinterpret_cast<const float*>(q);
+    eng.k_weight = reinterpret_cast<const float*>(k);
   }
   return out;
 }

@@ -74,6 +74,7 @@ pub struct CompletionResponse {
     pub stop_filter: StopSequences,
     pub tools: Option<ToolOutput>,
     pub think: ThinkSplitter,
+    deepseek_dsml_id: Option<u32>,
     inkling: Option<Box<crucible_chat::inkling2::Inkling2StreamParser>>,
     pub reasoning_tokens: i64,
     pub closed: Option<ThinkCap>,
@@ -82,12 +83,15 @@ pub struct CompletionResponse {
     pub reasoning_calls: Option<String>,
     pub token_time: Value,
     pub headers_sent: bool,
+    pub(crate) adapted: Option<String>,
     pub message: Option<Value>,
     pub sink: Option<Box<dyn Sink>>,
     pub flavor: Flavor,
     pub stream_tool_calls: bool,
     pub whole: bool,
 }
+
+const ADAPTED_HEADER: &str = "X-Crucible-Adapted";
 
 pub const KEPT_REASONING: usize = 0;
 pub const KEPT_TOOL_CALL: usize = 1;
@@ -164,6 +168,8 @@ impl CompletionResponse {
         } else {
             None
         };
+        let deepseek_dsml_id =
+            if flavor == Flavor::DeepseekV41 && tools.is_some() { service.tokenizer.deepseek_dsml_id() } else { None };
         let end_id = match service.tokenizer.think_end_id() {
             Value::Int(i) if i >= 0 => Some(i as u32),
             _ => None,
@@ -188,6 +194,7 @@ impl CompletionResponse {
             stop_filter: StopSequences::new(&stop),
             tools,
             think,
+            deepseek_dsml_id,
             inkling,
             reasoning_tokens: 0,
             closed: None,
@@ -196,6 +203,7 @@ impl CompletionResponse {
             reasoning_calls: None,
             token_time: Value::Null,
             headers_sent: false,
+            adapted: None,
             message: None,
             sink,
             flavor,
@@ -227,15 +235,17 @@ impl CompletionResponse {
     }
 
     fn send_json(&mut self, wire: &mut Wire, body: Value) -> Res<()> {
-        if let Some(sink) = self.sink.as_mut() {
+        let reply = if let Some(sink) = self.sink.as_mut() {
             let view = OutView {
                 prompt_count: self.prompt_count,
                 matched: if self.stop_filter.stopped { self.stop_filter.matched.clone() } else { None },
             };
-            let reply = sink.reply(&body, &view);
-            return wire.send_json(200, &reply, &[]);
-        }
-        wire.send_json(200, &body, &[])
+            sink.reply(&body, &view)
+        } else {
+            body
+        };
+        let header = self.adapted.take().map(|value| (ADAPTED_HEADER.into(), value));
+        wire.send_json(200, &reply, header.as_slice())
     }
 
     /// Send the stream's HTTP 200 headers (at admission).
@@ -245,6 +255,9 @@ impl CompletionResponse {
         }
         wire.send_response(200);
         wire.send_header("Content-Type", "text/event-stream");
+        if let Some(names) = &self.adapted {
+            wire.send_header(ADAPTED_HEADER, names);
+        }
         wire.send_header("Cache-Control", "no-cache");
         wire.send_header("Connection", "close");
         wire.end_headers()?;
@@ -375,12 +388,20 @@ impl CompletionResponse {
             return self.inkling_token(wire, token, &raw_delta);
         }
         let thinking = self.think.thinking;
-        let (reasoning, answer) = self.think.feed(&raw_delta, u32::try_from(token).ok());
+        let id = u32::try_from(token).ok();
+        let (reasoning, answer) = match (self.deepseek_dsml_id, self.tools.as_mut()) {
+            (Some(dsml), Some(tools)) => tools.deepseek_token(&mut self.think, &raw_delta, id, dsml, false),
+            _ => self.think.feed(&raw_delta, id),
+        };
         let mut token = Some(token);
         if thinking {
             self.reasoning_tokens += 1;
             self.reasoning(wire, &reasoning, token)?;
             token = None;
+        }
+        if self.deepseek_dsml_id.is_some() && self.think.thinking {
+            // The DSML parser still holds a possible boundary in the reasoning stream.
+            return Ok(());
         }
         let delta = self.stop_filter.feed_owned(answer);
         self.text.push_str(&delta);
@@ -409,7 +430,8 @@ impl CompletionResponse {
 
     /// CompletionResponse.calls_from_reasoning
     pub fn calls_from_reasoning(&mut self) -> Res<bool> {
-        if self.inkling.is_some() || self.tools.is_none() {
+        // Re-reading decoded text would promote ordinary token spellings to real DSML controls.
+        if self.inkling.is_some() || self.deepseek_dsml_id.is_some() || self.tools.is_none() {
             return Ok(false);
         }
         let text = if self.think.thinking {
@@ -446,6 +468,9 @@ impl CompletionResponse {
         let upstream = event.get("finish_reason").and_then(Value::as_str).unwrap_or("");
         let (reasoning_tail, answer, native) = if let Some(parser) = &mut self.inkling {
             inkling::finish(parser, &rest, upstream)
+        } else if let (Some(dsml), Some(tools)) = (self.deepseek_dsml_id, self.tools.as_mut()) {
+            let (reasoning, answer) = tools.deepseek_token(&mut self.think, &rest, None, dsml, true);
+            (reasoning, answer, None)
         } else {
             let (reasoning, answer) = self.think.feed(&rest, None);
             let (held, _) = self.think.flush();
@@ -479,10 +504,12 @@ impl CompletionResponse {
         }
         if self.think.enabled {
             if let Value::Dict(d) = &mut message {
-                d.insert(
-                    "reasoning_content".into(),
-                    Value::Str(crucible_chat::pystr::strip(&self.think.reasoning).to_string()),
-                );
+                let reasoning = if self.deepseek_dsml_id.is_some() {
+                    self.think.reasoning.as_str()
+                } else {
+                    crucible_chat::pystr::strip(&self.think.reasoning)
+                };
+                d.insert("reasoning_content".into(), Value::str(reasoning));
             }
         }
         self.message = Some(message.clone());

@@ -7,22 +7,51 @@ Geometry, configuration parser, 128 GiB UMA memory planner, NVMe Engram n-gram r
 - `geometry.h` (leaf; standard library only): compile-time `kDeepseekV41Flash`, `kDeepseekV41Vision`, and `kDeepseekV41Tiny` descriptors, layer schedule helpers, and fail-closed geometry checks.
 - `config.h`: pre-HIP family detector (`IsDeepseekV41Checkpoint`) and fail-closed `config.json` parser (`ParseDeepseekV41ConfigJson`, `LoadDeepseekV41Config`) for `text_config`, `vision_config`, and `quantization_config`.
 - `arena_plan.h`: checked byte planner (`PlanDeepseekV41SlotBytes`, `PlanDeepseekV41WorkspaceBytes`, `PlanDeepseekV41MemoryBytes`) for 128 GiB UMA sizing across native FP4/FP8, FP8, and BF16 KV storage tiers.
-- `engram_reader.h`: streaming `pread` + `POSIX_FADV_RANDOM` reader for `ngram_embedding.safetensors` (`F8_E4M3` weights and `F8_E8M0` block-32 scales), exact NumPy-compatible `PCG64` hash multipliers, prime bucket layout, and `NgramHashState`.
-- `pack_reader.h`: safetensors index and shard loader supporting dense (`BF16`/`F16`/`F32`) and EXL3 `mul1` (`K=1.5, 2, 2.5, 3, 3.5, 4, 5, 6, 7, 8`, including `wo_a.slice.{0..7}`).
+- `engram_reader.h`: SSD row reads with `pread` and `POSIX_FADV_RANDOM`, NumPy-compatible `PCG64` hash multipliers, and prime buckets.
+- `pack_reader.h`: safetensors index and shard loader supporting dense (`BF16`/`F16`/`F32`) and EXL3 `mul1` (`K=1, 1.5, 2, 2.5, 3, 3.5, 4, 5, 6, 7, 8`, including `wo_a.slice.{0..7}`).
 - `cpu_ref.h`: pure-host reference forward engine covering shifted 4-stream Hyper-Connections, Engram gating, shared-KV sliding-window and 4-source compressed attention, two-level sparse indexer, `o_groups` output projection, `sqrtsoftplus` + `noaux_tc` MoE with asymmetric SwiGLU clamping, DSpark stream-mean tap capture, and zero-replay verify rollback.
 - `dspark.h`: pure-host DSpark 3-layer speculative drafter (`mtp.0..2`, non-causal block-parallel attention, sequential `markov_head`, `confidence_head`) and checkpoint loader.
 - `stream_loader.h`: bounded-staging (`<= 64 MiB`) single-shard streaming loader with `POSIX_FADV_DONTNEED` eviction and fail-closed validator (`ValidateDeepseekV41Pack`).
-- `gpu_weights.h`: 3-arena UMA device weight allocator (`HIP_OK_CLEANUP` RAII) and streaming GPU loader for dense, EXL3 `mul1` (`K=1.5..8`), `wo_a.slice.{0..7}`, and optional DSpark weights.
+- `gpu_weights.h`: 3-arena UMA device weight allocator (`HIP_OK_CLEANUP` RAII) and streaming GPU loader for dense, EXL3 `mul1` (`K=1..8`), `wo_a.slice.{0..7}`, and optional DSpark weights.
 - `gpu_state.h`: persistent per-slot GPU KV/compressor/indexer/DSpark state, zero-replay rollback buffers, reusable workspace, and overlapped NVMe Engram `pread` prefetch worker thread.
-- `gpu_kernels.h`: Wave32 `gfx1151` HIP kernels for all DeepSeek-V4.1 operators, EXL3 `mul1` (`K=1.5..8`), channel-staggered `K=1.5`/`K=2.0` MoE decode GEMV, grouped WMMA prefill, and DSpark drafter stages.
+- `gpu_kernels.h`: Wave32 `gfx1151` HIP kernels for all DeepSeek-V4.1 operators, EXL3 `mul1` (`K=1..8`), channel-staggered `K=1..3` MoE decode GEMV, grouped WMMA prefill, and DSpark drafter stages.
 - `gpu_model.h`: full 40-layer GPU forward, chunked prefill, overlapped NVMe Engram prefetch, DSpark proposal, and zero-replay rollback orchestrator.
 - `deepseekv41_kernels_tu.hip`: standalone `gfx1151` translation unit compiling all `deepseek_v41` kernels and GPU model entry points for `libcrucible_deepseekv41.so`.
+
+## Flash checkpoints
+
+Use `crucible serve <checkpoint>` with the checkpoint directory or the Hub repository and revision.
+Keep the complete index and all shards together.
+
+- Flash 1017 uses `ngram_embedding.safetensors` outside the weight index.
+- Flash 1214 lists two `engram-*.safetensors` files in the index. The reader also accepts indexed `ngram_embedding-*.safetensors` files.
+  It reads the F8_E4M3 rows and F8_E8M0 scales from the files that the index specifies.
+  Only the projections and normalization weights go to the GPU. The loader expands the FP8 projection in bounded chunks.
+
+The gate and up projections share one width. The down projection can use a different width.
+The fused decode and grouped prefill kernels use the width of each projection.
+For mixed widths across experts in one layer, the GPU uses the exact per-width path.
+
+## KV storage for Flash
+
+The GPU stores one 288-byte row per compressed latent and one 68-byte row per index key.
+Both formats store two E2M1 values per byte, with the even dimension in the low nibble.
+The scales follow the values. Latents use E4M3 per 16 dimensions. Keys use UE8M0 per 32 dimensions.
+Each window row holds 512 E4M3 values and 16 UE8M0 scales.
+The target and DSpark use the same window format, including in exact mode.
+Each partial compressor group keeps its FP32 values and scores.
+
+The Engram reader shares one four-way cache across slots for the life of the open table.
+It stores raw 256-byte rows and eight scale bytes per row.
+The cache, tags, locks and counters use less than 256 MiB in total.
 
 ## Prefill for Flash
 
 For a prompt longer than 140 tokens, the default GPU session runs layers 0 through 19 on every row.
 Layer 20 also writes compressed KV and index keys for every row.
-The decoder computes attention and expert outputs only for the final 140 rows.
+The decoder computes attention for the final 140 rows.
+Layer 39 runs routed experts only for rows that produce logits.
+The layer keeps the original batch size for the router and shared projections to preserve the arithmetic.
 Those rows still use the full compressed history.
 The local decoder window starts empty and has 128 entries after the first 128 rows.
 DSpark uses the same absolute positions for its last 128 entries.
@@ -40,7 +69,7 @@ The GPU session resets each slot when a request opens.
 
 ## Invariants
 
-- Pure-host headers (`geometry.h`, `config.h`, `arena_plan.h`, `engram_reader.h`, `pack_reader.h`, `cpu_ref.h`, `dspark.h`, `stream_loader.h`) carry zero HIP dependency and compile on CPU-only hosts under ASan and UBSan.
+- Pure-host headers (`native_kv.h`, `geometry.h`, `config.h`, `arena_plan.h`, `engram_reader.h`, `pack_reader.h`, `cpu_ref.h`, `dspark.h`, `stream_loader.h`) carry zero HIP dependency and compile on CPU-only hosts under ASan and UBSan.
 - `geometry.h` is a leaf and includes only C++ standard library headers.
 - Includes stay within `model/deepseekv41/` and lower ranks (`gfx1151/`, `exl3/`, `layers/`).
 - No cross-family includes into `model/flashnext/`, `model/inkling2/`, or `model/glm5next/`, and zero edits to `engine/engine.hip`.

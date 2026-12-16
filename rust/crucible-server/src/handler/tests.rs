@@ -8,6 +8,8 @@ use crucible_chat::{pyjson, qwen4};
 use std::collections::VecDeque;
 use std::sync::Mutex;
 
+mod models;
+
 const CHAT: &str = "/v1/chat/completions";
 const CHAT_BODY: &str = r#"{"messages":[{"role":"user","content":"Show a small example."}],"seed":3}"#;
 const HINT: &str = r#"{"x-codex-installation-id":"hint-value","session_id":"hint-value",
@@ -20,6 +22,7 @@ fn json(s: &str) -> Value {
 #[derive(Default)]
 struct Trace {
     status: Vec<u16>,
+    adapted: Vec<String>,
     writes: Vec<String>,
     times: Vec<f64>,
     logs: Vec<String>,
@@ -59,7 +62,11 @@ impl Conn for MemoryConn {
     fn send_response(&mut self, code: u16) {
         self.record.0.lock().unwrap().status.push(code);
     }
-    fn send_header(&mut self, _: &str, _: &str) {}
+    fn send_header(&mut self, name: &str, value: &str) {
+        if name == "X-Crucible-Adapted" {
+            self.record.0.lock().unwrap().adapted.push(value.to_string());
+        }
+    }
     fn end_headers(&mut self) -> Res<()> {
         Ok(())
     }
@@ -95,6 +102,7 @@ struct Script {
     pieces: Vec<String>,
     family: &'static str,
     empty_polls: usize,
+    mask: u8,
 }
 
 impl Tokenizer for Script {
@@ -122,6 +130,9 @@ impl Tokenizer for Script {
         name == self.family
     }
     fn encode(&self, req: &Request) -> Res<Vec<i64>> {
+        if !req.is_chat() {
+            return Ok(vec![1]);
+        }
         // A reversible ID per prompt byte makes a change in the rendered prompt observable.
         Ok(self.render_chat(req)?.bytes().map(i64::from).collect())
     }
@@ -161,6 +172,25 @@ impl Job for Events {
 }
 
 impl Backend for Script {
+    fn ablate_request(&self) -> bool {
+        self.mask & 1 != 0
+    }
+    fn loop_request(&self) -> bool {
+        self.mask & 2 != 0
+    }
+    fn loop_max_passes(&self) -> i64 {
+        4
+    }
+    fn sampling_limits(&self) -> crate::traits::SamplingLimits {
+        crate::traits::SamplingLimits {
+            arch: (self.mask & 4 != 0).then(|| "synthetic_matrix".into()),
+            tool_sampling: true,
+            think_moe_top_k_max: 16,
+        }
+    }
+    fn output_sampling_ready(&self) -> bool {
+        self.family.starts_with("phase_")
+    }
     fn submit(&self, ids: &[i64], request: &Request, options: &Dict) -> Res<JobRef> {
         if self.family.starts_with("phase_") {
             use crate::sched::backend::{build_job, validate_ready_base, EngineConfig, Shared, SubmitOptions};
@@ -173,6 +203,9 @@ impl Backend for Script {
                 )
             };
             validate_ready_base(&mut config, &ready)?;
+            config.ablate_request = self.ablate_request();
+            config.loop_request = self.loop_request();
+            config.loop_max_passes = self.loop_max_passes();
             let shared = Shared::new(
                 config,
                 Arc::new(crate::sched::clock::SystemClock),
@@ -195,6 +228,18 @@ fn post(path: &str, body: &Value, lenient: bool, pieces: &[&str]) -> Trace {
 }
 
 fn run(path: &str, body: &Value, lenient: bool, pieces: &[&str], family: &'static str, empty_polls: usize) -> Trace {
+    exchange(path, body, lenient, pieces, family, empty_polls, 0)
+}
+
+fn exchange(
+    path: &str,
+    body: &Value,
+    lenient: bool,
+    pieces: &[&str],
+    family: &'static str,
+    empty_polls: usize,
+    mask: u8,
+) -> Trace {
     let record = Arc::new(Recorder::default());
     {
         let engine = Arc::new(Script {
@@ -202,12 +247,13 @@ fn run(path: &str, body: &Value, lenient: bool, pieces: &[&str], family: &'stati
             pieces: pieces.iter().map(|s| s.to_string()).collect(),
             family,
             empty_polls,
+            mask,
         });
         let opt = ServiceOptions { lenient_fields: lenient, ..Default::default() };
         let service = Service::new(engine.clone(), engine, opt, None, None, record.clone());
         let raw = pyjson::dumps(body).into_bytes();
         let incoming = Incoming {
-            command: "POST".into(),
+            command: if body.is_null() { "GET" } else { "POST" }.into(),
             path: path.into(),
             headers: Some(Headers::new(vec![
                 ("Content-Type".into(), "application/json".into()),

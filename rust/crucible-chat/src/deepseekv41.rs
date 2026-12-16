@@ -24,6 +24,7 @@ use regex::Regex;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 use tokenizers::normalizers::replace::ReplacePattern;
 use tokenizers::normalizers::{Lowercase, NormalizerWrapper, Replace, Sequence, Strip, StripAccents, NFD, NFKC};
 use tokenizers::{NormalizedString, Normalizer, Tokenizer};
@@ -203,8 +204,8 @@ pub struct PromptOptions {
     pub image_placeholder: Option<String>,
     /// Escape literal `<｜deepseek_image｜>` in untrusted text with zero-width space (default `true`).
     pub escape_image_tokens: bool,
-    /// Treat empty `reasoning_content: ""` as absent so no empty `<think></think>` block is emitted
-    /// (default `true`, matching OpenAI / server message normalization).
+    /// Omit an empty reasoning block on ordinary replies (default `true`). With tools, Recipe 0.2
+    /// keeps `<think></think>` on a historical call even when the reasoning is absent.
     pub omit_empty_reasoning: bool,
 }
 
@@ -268,7 +269,8 @@ struct Content {
 struct UserBlock {
     tool: bool,
     content: Content,
-    rank: usize,
+    /// Only results with a call ID can exchange positions.
+    rank: Option<usize>,
 }
 
 #[derive(Clone, Debug)]
@@ -277,9 +279,8 @@ struct NormalizedMsg {
     content: Content,
     reasoning: Option<String>,
     calls: Vec<Value>,
-    tool_id: String,
+    tool_id: Option<String>,
     blocks: Vec<UserBlock>,
-    order_set: bool,
     /// True when this user turn contains at least one genuine `role == "user"` message (not only tool results).
     has_real_user: bool,
     tools: bool,
@@ -488,9 +489,8 @@ fn normalize_messages(messages: &[Value], options: &PromptOptions) -> Result<Vec
             content: Content::default(),
             reasoning: None,
             calls: Vec::new(),
-            tool_id: String::new(),
+            tool_id: None,
             blocks: Vec::new(),
-            order_set: false,
             has_real_user: false,
             tools: false,
             response_format: None,
@@ -515,9 +515,9 @@ fn normalize_messages(messages: &[Value], options: &PromptOptions) -> Result<Vec
             Role::Tool => {
                 msg.content = extract_content(d.get("content"), "content", i, img)?;
                 msg.tool_id = match d.get("tool_call_id") {
-                    Some(Value::Str(s)) => s.clone(),
-                    Some(v) if v.truthy() => pyjson::dumps(v),
-                    _ => String::new(),
+                    Some(Value::Str(s)) => Some(s.clone()),
+                    Some(v) if v.truthy() => Some(pyjson::dumps(v)),
+                    _ => None,
                 };
             }
             _ => {
@@ -537,9 +537,8 @@ fn normalize_messages(messages: &[Value], options: &PromptOptions) -> Result<Vec
                     content: Content::default(),
                     reasoning: None,
                     calls: Vec::new(),
-                    tool_id: String::new(),
+                    tool_id: None,
                     blocks: Vec::new(),
-                    order_set: false,
                     has_real_user: false,
                     tools: false,
                     response_format: None,
@@ -552,7 +551,6 @@ fn normalize_messages(messages: &[Value], options: &PromptOptions) -> Result<Vec
 
     let mut merged: Vec<NormalizedMsg> = Vec::with_capacity(list.len());
     let mut order: HashMap<String, usize> = HashMap::new();
-    let mut order_known = false;
     for m in list {
         if m.role == Role::Assistant && !m.calls.is_empty() {
             order.clear();
@@ -562,14 +560,13 @@ fn normalize_messages(messages: &[Value], options: &PromptOptions) -> Result<Vec
                 }
                 let id = call_id(c);
                 if !id.is_empty() {
-                    order.insert(id.to_string(), k);
+                    order.entry(id.to_string()).or_insert(k);
                 }
             }
-            order_known = !order.is_empty();
         }
         if matches!(m.role, Role::Tool | Role::User) {
             let is_tool = m.role == Role::Tool;
-            let rank = if is_tool { order.get(&m.tool_id).copied().unwrap_or(0) } else { 0 };
+            let rank = m.tool_id.as_ref().filter(|_| !order.is_empty()).map(|id| order.get(id).copied().unwrap_or(0));
             let block = UserBlock { tool: is_tool, content: m.content, rank };
             if let Some(last) = merged.last_mut().filter(|prev| prev.role == Role::User) {
                 last.blocks.push(block);
@@ -582,9 +579,8 @@ fn normalize_messages(messages: &[Value], options: &PromptOptions) -> Result<Vec
                     content: Content::default(),
                     reasoning: None,
                     calls: Vec::new(),
-                    tool_id: String::new(),
+                    tool_id: None,
                     blocks: vec![block],
-                    order_set: order_known,
                     has_real_user: !is_tool,
                     tools: false,
                     response_format: None,
@@ -596,17 +592,14 @@ fn normalize_messages(messages: &[Value], options: &PromptOptions) -> Result<Vec
     }
 
     for m in &mut merged {
-        if m.role != Role::User || !m.order_set {
-            continue;
-        }
-        let mut tool_blocks: Vec<UserBlock> = m.blocks.iter().filter(|b| b.tool).cloned().collect();
+        let mut tool_blocks: Vec<UserBlock> = m.blocks.iter().filter(|b| b.rank.is_some()).cloned().collect();
         if tool_blocks.len() < 2 {
             continue;
         }
         tool_blocks.sort_by_key(|b| b.rank);
         let mut it = tool_blocks.into_iter();
         for b in &mut m.blocks {
-            if b.tool {
+            if b.rank.is_some() {
                 *b = it.next().expect("same tool block count");
             }
         }
@@ -615,28 +608,37 @@ fn normalize_messages(messages: &[Value], options: &PromptOptions) -> Result<Vec
     Ok(merged)
 }
 
-fn push_sp(segs: &mut Vec<Segment>, text: impl Into<String>) {
-    let text = text.into();
+fn push_segment(segs: &mut Vec<Segment>, text: &str, allow_special: bool) {
     if text.is_empty() {
         return;
     }
-    if let Some(last) = segs.last_mut().filter(|s| s.allow_special) {
-        last.text.push_str(&text);
+    if let Some(last) = segs.last_mut().filter(|s| s.allow_special == allow_special) {
+        last.text.push_str(text);
     } else {
-        segs.push(Segment { text, allow_special: true });
+        segs.push(Segment { text: text.to_owned(), allow_special });
     }
 }
 
+// Recipe 0.2 encodes each plain region between control tokens as one BPE input.
+// Scan only template text. Data can join the surrounding punctuation but cannot add controls.
+fn push_sp(segs: &mut Vec<Segment>, text: impl AsRef<str>) {
+    static CONTROLS: LazyLock<Regex> = LazyLock::new(|| {
+        let names = REQUIRED_CONTROL_TOKENS.into_iter().chain([REMINDER, IMAGE]);
+        Regex::new(&names.map(regex::escape).collect::<Vec<_>>().join("|")).expect("escaped control tokens")
+    });
+    let text = text.as_ref();
+    let mut at = 0;
+    for token in CONTROLS.find_iter(text) {
+        push_segment(segs, &text[at..token.start()], false);
+        push_segment(segs, token.as_str(), true);
+        at = token.end();
+    }
+    push_segment(segs, &text[at..], false);
+}
+
 fn push_dt(segs: &mut Vec<Segment>, text: &str, escape_images: bool) {
-    if text.is_empty() {
-        return;
-    }
     let text = if escape_images { escape_image(text) } else { Cow::Borrowed(text) };
-    if let Some(last) = segs.last_mut().filter(|s| !s.allow_special) {
-        last.text.push_str(&text);
-    } else {
-        segs.push(Segment { text: text.into_owned(), allow_special: false });
-    }
+    push_segment(segs, &text, false);
 }
 
 fn push_content(segs: &mut Vec<Segment>, content: &Content, escape_images: bool) {
@@ -787,11 +789,12 @@ pub fn encode_segments(messages: &[Value], options: &PromptOptions) -> Result<Ve
                     None => options.drop_thinking && !has_tools,
                 };
                 if thinking && !drop_this {
-                    if let Some(reasoning) = &m.reasoning {
-                        if !options.omit_empty_reasoning || !reasoning.is_empty() {
-                            push_sp(&mut segs, THINK_OPEN);
-                            push_dt(&mut segs, reasoning, esc);
-                        }
+                    let keep_empty = has_tools && !m.calls.is_empty();
+                    if keep_empty
+                        || m.reasoning.as_ref().is_some_and(|s| !options.omit_empty_reasoning || !s.is_empty())
+                    {
+                        push_sp(&mut segs, THINK_OPEN);
+                        push_dt(&mut segs, m.reasoning.as_deref().unwrap_or_default(), esc);
                     }
                 }
                 push_sp(&mut segs, THINK_END);

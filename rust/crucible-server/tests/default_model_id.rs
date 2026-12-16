@@ -515,8 +515,8 @@ fn http_v1_models_and_crucible_backwards_compat_across_all_endpoints() {
     assert_eq!(st, 200);
     let entries = models.get("data").and_then(Value::as_list).unwrap();
     let ids: Vec<_> = entries.iter().map(|e| e.get("id").and_then(Value::as_str).unwrap()).collect();
-    assert_eq!(ids, vec!["qwen4-35b-a3b", "qwen4-35b-a3b-abliterated", "qwen4-35b-a3b-looped"]);
-    for (entry, expected) in entries.iter().zip([4096, 4096, 1024]) {
+    assert_eq!(ids, vec!["qwen4-35b-a3b", "qwen4-35b-a3b-ablit", "qwen4-35b-a3b-loop", "qwen4-35b-a3b-loop-ablit"]);
+    for (entry, expected) in entries.iter().zip([4096, 4096, 1024, 1024]) {
         for key in ["max_model_len", "context_length"] {
             assert!(matches!(entry.get(key), Some(Value::Int(n)) if *n == expected), "{entry:?}");
         }
@@ -582,6 +582,16 @@ fn http_v1_models_and_crucible_backwards_compat_across_all_endpoints() {
     );
     assert_eq!(st, 200, "cnt={cnt:?}");
 
+    let combined = "qwen4-35b-a3b-loop-ablit";
+    let (st, reply) = http_json(
+        port,
+        "POST",
+        "/v1/completions",
+        Some(r#"{"model":"qwen4-35b-a3b-loop-ablit","prompt":"hi","max_tokens":4}"#),
+    );
+    assert_eq!(st, 200, "{reply:?}");
+    assert!(backend.last_models.lock().unwrap().iter().any(|(name, a, n)| name == combined && *a && *n == 2));
+
     // Legacy "crucible-abliterated" and "crucible-looped" aliases still activate ablated/looped modes.
     let (st, _) = http_json(
         port,
@@ -614,6 +624,7 @@ fn explicit_model_id_rejects_unaliased_crucible_with_404() {
     let opt = ServiceOptions {
         model: "my-custom-id".into(),
         model_name: "qwen4-35b-a3b".into(),
+        vision: Some(Value::Dict(Dict::new())),
         ..ServiceOptions::default()
     };
     let svc = Arc::new(Service::new(backend, Arc::new(StubTokenizer), opt, None, None, Arc::new(NullLog)));
@@ -633,6 +644,10 @@ fn explicit_model_id_rejects_unaliased_crucible_with_404() {
         .filter_map(|e| e.get("id").and_then(Value::as_str).map(str::to_string))
         .collect();
     assert_eq!(ids, vec!["my-custom-id"]);
+    let caps = models.get("data").unwrap().as_list().unwrap()[0].get("capabilities").unwrap();
+    assert!(matches!(caps.get("vision"), Some(Value::Bool(true))));
+    assert!(matches!(caps.get("canon"), Some(Value::Bool(false))));
+    assert!(matches!(caps.get("think_moe_top_k"), Some(Value::Bool(false))));
 
     let (st, _) = http_json(
         port,

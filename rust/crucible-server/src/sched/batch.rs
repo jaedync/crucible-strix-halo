@@ -988,6 +988,7 @@ impl Batch {
             if op == "open" && constraint::pending(error) {
                 let entry = self.active.shift_remove(&id).ok_or_else(|| key_error("batch_backend.py: active.pop"))?;
                 self.compile_pending(entry)?;
+                self.sync_count();
                 return Ok((start, end));
             }
             let refused = if op == "open" { constraint::engine_refusal(error) } else { None };
@@ -1249,6 +1250,7 @@ impl Batch {
             self.queued_polls.remove(&job.key());
         }
         self.shared.forget_job(job);
+        self.sync_count();
     }
 
     // ---- the disk tier

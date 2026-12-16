@@ -512,6 +512,8 @@ impl Harness {
         let queued: i64 = b.waiting.iter().map(|j| j.ids_len()).sum::<i64>()
             + self.shared.jobs.with_items(|q| q.iter().map(|j| j.ids_len()).sum::<i64>());
         assert_eq!(self.shared.pending_tokens(), queued, "pending tokens");
+        let load = self.shared.request_load();
+        assert_eq!(load, (b.active.len(), b.waiting.len() + self.shared.jobs.qsize()), "HTTP load");
         assert!(self.shared.pending_tokens() <= self.limit);
         assert!(b.active.len() <= self.contexts.len());
     }

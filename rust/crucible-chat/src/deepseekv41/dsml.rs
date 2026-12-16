@@ -1,7 +1,7 @@
 //! Spaced DSML markup scanner, JSON-schema typed parameter coercion, whole-reply parser,
 //! incremental chunk-split-invariant streaming extractor, and `ToolOutput`/`ToolCallStream`
 //! (`Flavor::DeepseekV41`) integration.
-use crate::deepseekv41::{EOS, THINK_END};
+use crate::deepseekv41::{DSML, EOS, THINK_END};
 use crate::pyjson::{self, DumpOptions, Duplicates, LoadOptions};
 use crate::pystr;
 use crate::tools::frame::Definitions;
@@ -300,8 +300,30 @@ pub(crate) fn param_head_at(t: &str, p: usize) -> Probe<ParamHead> {
     Probe::Ok(ParamHead { start: p, end: gt.at, name: name.to_string(), is_string: yes.got == Got::Ok })
 }
 
+/// A token stream gives the absolute byte offsets of the DSML and thinking-end controls.
+/// Text-only input has no offsets and matches tags by spelling, as in Recipe 0.2.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Markers<'a> {
+    controls: Option<&'a [usize]>,
+    base: usize,
+}
+
+impl Markers<'_> {
+    fn at(self, index: usize) -> bool {
+        self.controls.is_none_or(|controls| controls.binary_search(&(self.base + index)).is_ok())
+    }
+
+    fn after(self, count: usize) -> Self {
+        Self { base: self.base + count, ..self }
+    }
+}
+
 /// Find the first `</｜DSML｜\s?parameter>` in `t[from..]`.
 pub fn param_close(t: &str, from: usize) -> Option<Span> {
+    marked_param_close(t, from, Markers::default())
+}
+
+fn marked_param_close(t: &str, from: usize, markers: Markers<'_>) -> Option<Span> {
     if from > t.len() || !t.is_char_boundary(from) {
         return None;
     }
@@ -309,8 +331,10 @@ pub fn param_close(t: &str, from: usize) -> Option<Span> {
     while let Some(rel) = t[i..].find(MARK_CLOSE) {
         let p = i + rel;
         let after_mark = mark_at(t, p, true)?;
-        if let Some(end) = spaced_word(t, after_mark, &["parameter>"]) {
-            return Some(Span { start: p, end });
+        if markers.at(p + 2) {
+            if let Some(end) = spaced_word(t, after_mark, &["parameter>"]) {
+                return Some(Span { start: p, end });
+            }
         }
         i = p + MARK_CLOSE.len();
     }
@@ -329,60 +353,12 @@ pub fn partial_suffix(text: &str, tag: &str) -> usize {
     0
 }
 
-fn is_partial_block_open(suffix: &str, single_nl: bool) -> bool {
-    if suffix.is_empty() {
-        return false;
-    }
-    // Optional leading "\n\n" separator before "<｜DSML｜..." (or single "\n" while thinking).
-    if suffix == "\n" || suffix == "\n\n" {
-        return true;
-    }
-    let body = if let Some(rest) = suffix.strip_prefix("\n\n") {
-        rest
-    } else if single_nl {
-        suffix.strip_prefix('\n').unwrap_or(suffix)
-    } else {
-        suffix
-    };
-    if body.is_empty() {
-        return true;
-    }
-    if MARK.starts_with(body) {
-        return true;
-    }
-    let Some(after) = body.strip_prefix(MARK) else {
-        return false;
-    };
-    if after.is_empty() {
-        return true;
-    }
-    let sp = first_space_len(after, 0);
-    let tail = &after[sp..];
-    if tail.is_empty() {
-        return true;
-    }
-    BLOCK_OPEN_TAILS.iter().any(|w| tail.len() < w.len() && w.starts_with(tail))
-}
-
-fn hold_block_open_mode(text: &str, single_nl: bool) -> usize {
-    // Max proper prefix: "\n\n" (2) + "<｜DSML｜" (11) + 3-byte Unicode space + "function_calls" (14) = 30 bytes.
-    const MAX_HOLD: usize = 32;
-    let cap = MAX_HOLD.min(text.len());
-    for len in (1..=cap).rev() {
-        let start = text.len() - len;
-        if !text.is_char_boundary(start) {
-            continue;
-        }
-        if is_partial_block_open(&text[start..], single_nl) {
-            return len;
-        }
-    }
-    0
-}
-
-/// Byte length of trailing `text` that can still grow into `(?:\n\n)?<｜DSML｜\s?(?:calls|tool_calls|function_calls)>`.
+/// Byte length of the partial opening tag and any newlines that can precede it.
 pub fn hold_block_open(text: &str) -> usize {
-    hold_block_open_mode(text, false)
+    let marker = text
+        .rfind('<')
+        .filter(|&at| MARK.starts_with(&text[at..]) || matches!(block_tag_at(text, at, false), Probe::More));
+    text.len() - text[..marker.unwrap_or(text.len())].trim_end_matches('\n').len()
 }
 
 // ---- JSON-schema typed parameter coercion (matches tool_types.zig) ----
@@ -897,8 +873,11 @@ enum BlockEvent {
 }
 
 /// Probe a structural DSML tag starting at exact byte offset `p` (where `text[p..]` begins with `<`).
-fn probe_structural_at(text: &str, p: usize) -> Probe<BlockEvent> {
+fn probe_structural_at(text: &str, p: usize, markers: Markers<'_>) -> Probe<BlockEvent> {
     let rest = &text[p..];
+    if (rest.starts_with(MARK) && !markers.at(p + 1)) || (rest.starts_with(MARK_CLOSE) && !markers.at(p + 2)) {
+        return Probe::No;
+    }
     if rest.starts_with(MARK_CLOSE) {
         match invoke_end_at(text, p) {
             Probe::Ok(span) => return Probe::Ok(BlockEvent::InvokeClose(span)),
@@ -933,14 +912,14 @@ fn probe_structural_at(text: &str, p: usize) -> Probe<BlockEvent> {
 /// Scan `text[from..]` for the next structural tag outside a parameter value.
 /// Returns `(Some((event, pos)), pos)` on a complete tag, or `(None, resume_at)` when waiting on a
 /// partial tag at `resume_at` or at `text.len()` on EOF (preventing O(N^2) rescans).
-fn next_structural_event_resume(text: &str, from: usize) -> (Option<(BlockEvent, usize)>, usize) {
+fn next_structural_event_resume(text: &str, from: usize, markers: Markers<'_>) -> (Option<(BlockEvent, usize)>, usize) {
     let mut i = from;
     while i < text.len() {
         let Some(rel) = text[i..].find('<') else {
             return (None, text.len());
         };
         let p = i + rel;
-        match probe_structural_at(text, p) {
+        match probe_structural_at(text, p, markers) {
             Probe::Ok(ev) => return (Some((ev, p)), p),
             Probe::More => return (None, p),
             Probe::No => {
@@ -959,8 +938,8 @@ fn next_structural_event_resume(text: &str, from: usize) -> (Option<(BlockEvent,
 }
 
 /// Scan `text[from..]` for the next structural tag outside a parameter value.
-fn next_structural_event(text: &str, from: usize) -> Option<(BlockEvent, usize)> {
-    next_structural_event_resume(text, from).0
+fn next_structural_event(text: &str, from: usize, markers: Markers<'_>) -> Option<(BlockEvent, usize)> {
+    next_structural_event_resume(text, from, markers).0
 }
 
 // ---- Whole-reply parser & standalone incremental streaming extractor ----
@@ -980,51 +959,195 @@ pub struct DsmlReply {
     pub calls: Vec<DsmlCall>,
 }
 
-fn split_thinking(text: &str, thinking: bool, offered: bool) -> (&str, usize, bool) {
-    if !thinking {
-        return ("", 0, false);
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProseMode {
+    Thinking,
+    Content,
+    // The server has already removed EOS and separated the reasoning.
+    AnswerOnly,
+}
+
+enum Boundary {
+    Text,
+    ThinkEnd(usize),
+    Calls(usize),
+    Eos,
+}
+
+struct ProsePiece {
+    ready: String,
+    // Keep the raw separator for fallback until the parser finds a usable invoke.
+    cut: usize,
+    boundary: Boundary,
+}
+
+/// Recipe 0.2 discards leading newlines and all newlines before a structural marker.
+/// A failed marker match must release the newlines, even if the next chunk splits the tag.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct DsmlProse {
+    started: bool,
+    // The buffer starts with this many newlines. Skip them on the next scan to keep it linear.
+    held_newlines: usize,
+    // The stop filter can hold arbitrary prefixes. Record offsets before it buffers a token.
+    controls: Option<Vec<usize>>,
+    received: usize,
+    consumed: usize,
+}
+
+impl DsmlProse {
+    pub(crate) fn markers(&self) -> Markers<'_> {
+        Markers { controls: self.controls.as_deref(), base: self.consumed }
     }
-    let end = text.find(THINK_END);
-    let blk = if offered { block_tag(text, 0, text.len(), false) } else { None };
-    if let Some(e) = end {
-        if blk.is_none_or(|b| e < b.start) {
-            return (&text[..e], e + THINK_END.len(), false);
+
+    pub(crate) fn record(&mut self, text: &str, token: Option<u32>, dsml_id: u32, end_id: Option<u32>) {
+        let controls = self.controls.get_or_insert_default();
+        // A decoder may release earlier, incomplete UTF-8 together with the control.
+        let marker = if token == Some(dsml_id) {
+            Some(DSML)
+        } else if token.is_some() && token == end_id {
+            Some(THINK_END)
+        } else {
+            None
+        };
+        if let Some(prefix) = marker.and_then(|m| text.strip_suffix(m)) {
+            controls.push(self.received + prefix.len());
         }
+        self.received += text.len();
     }
-    if let Some(b) = blk {
-        let head = &text[..b.start];
-        let r = head.strip_suffix("\n\n").unwrap_or_else(|| head.trim_end_matches('\n'));
-        return (r, r.len(), true);
+
+    fn append(&mut self, out: &mut String, piece: &str) {
+        let piece = if self.started { piece } else { piece.trim_start_matches('\n') };
+        out.push_str(piece);
+        self.started |= !piece.is_empty();
     }
-    (text, text.len(), false)
+
+    fn split(&mut self, text: &str, mode: ProseMode, offered: bool, finished: bool) -> ProsePiece {
+        let check_eos = mode != ProseMode::AnswerOnly && self.controls.is_none();
+        let mut ready = String::new();
+        let mut begin = 0;
+        let mut end = text.len();
+        let mut boundary = Boundary::Text;
+        let scan = self.held_newlines;
+        for (offset, _) in text[scan..].match_indices('<') {
+            let at = scan + offset;
+            let rest = &text[at..];
+            if check_eos && rest.starts_with(EOS) {
+                end = at;
+                boundary = Boundary::Eos;
+                break;
+            }
+            if rest.starts_with(THINK_END) && self.markers().at(at) {
+                if mode == ProseMode::Thinking {
+                    end = at;
+                    boundary = Boundary::ThinkEnd(at + THINK_END.len());
+                    break;
+                }
+                // An extra thinking end token in answer text is not content.
+                self.append(&mut ready, &text[begin..at]);
+                self.started = true;
+                begin = at + THINK_END.len();
+                continue;
+            }
+            let block = if offered { block_tag_at(text, at, false) } else { Probe::No };
+            if let Probe::Ok(span) = block {
+                if self.markers().at(at + 1) {
+                    end = at;
+                    boundary = Boundary::Calls(span.end);
+                    break;
+                }
+            }
+            if !finished
+                && (THINK_END.starts_with(rest)
+                    || (check_eos && EOS.starts_with(rest))
+                    || (offered && (MARK.starts_with(rest) || matches!(block, Probe::More))))
+            {
+                end = at;
+                break;
+            }
+        }
+        let hold = match boundary {
+            Boundary::Eos => false,
+            Boundary::Text => !finished && (offered || mode == ProseMode::Thinking),
+            Boundary::Calls(_) | Boundary::ThinkEnd(_) => true,
+        };
+        let cut = if hold {
+            let from = begin.max(scan);
+            let body = text[from..end].trim_end_matches('\n');
+            if body.is_empty() {
+                begin
+            } else {
+                from + body.len()
+            }
+        } else {
+            end
+        };
+        self.append(&mut ready, &text[begin..cut]);
+        self.held_newlines = if matches!(boundary, Boundary::Text) { end - cut } else { 0 };
+        if matches!(boundary, Boundary::ThinkEnd(_)) {
+            self.started = false;
+        }
+        ProsePiece { ready, cut, boundary }
+    }
+
+    /// Return the answer only when a real thinking end or calls opener ends reasoning.
+    pub(crate) fn reasoning(
+        &mut self,
+        pending: &mut String,
+        offered: bool,
+        finished: bool,
+    ) -> (String, Option<String>) {
+        let piece = self.split(pending, ProseMode::Thinking, offered, finished);
+        let cut = match piece.boundary {
+            Boundary::ThinkEnd(after) => after,
+            _ => piece.cut,
+        };
+        pending.drain(..cut);
+        self.consumed += cut;
+        let answer = if matches!(piece.boundary, Boundary::ThinkEnd(_) | Boundary::Calls(_)) {
+            self.started = false;
+            Some(std::mem::take(pending))
+        } else {
+            None
+        };
+        (piece.ready, answer)
+    }
+
+    pub(crate) fn answer(&mut self, pending: &mut String, finished: bool) -> (String, bool) {
+        let piece = self.split(pending, ProseMode::AnswerOnly, true, finished);
+        pending.drain(..piece.cut);
+        self.consumed += piece.cut;
+        (piece.ready, matches!(piece.boundary, Boundary::Calls(_)))
+    }
 }
 
 /// Parse a complete DeepSeek-V4.1 assistant reply into reasoning, content, and typed DSML tool calls.
 pub fn parse_dsml_reply(text: &str, thinking: bool, tools: &DsmlTools) -> DsmlReply {
-    let text = text.split(EOS).next().unwrap_or(text);
-    let offered = tools.offered();
-    let (reasoning, rest_at, closed_by_block) = split_thinking(text, thinking, offered);
-    let rest = &text[rest_at..];
-    let Some(blk) = (if offered { block_tag(rest, 0, rest.len(), false) } else { None }) else {
-        return DsmlReply { reasoning: reasoning.to_string(), content: rest.to_string(), calls: Vec::new() };
-    };
-    let content = if closed_by_block {
-        ""
-    } else {
-        rest[..blk.start].strip_suffix("\n\n").unwrap_or(&rest[..blk.start])
-    };
-    let raw_calls = parse_invokes_lenient(rest, blk.end, tools);
-    let mut usable = Vec::new();
-    for mut c in raw_calls {
-        if let Some(resolved) = tools.resolve(&c.name) {
-            c.name = resolved.to_string();
-            usable.push(c);
+    let mut rest = text.split(EOS).next().unwrap_or(text);
+    let mode = if thinking { ProseMode::Thinking } else { ProseMode::Content };
+    let mut prose = DsmlProse::default();
+    let mut piece = prose.split(rest, mode, tools.offered(), true);
+    let mut reasoning = String::new();
+    if thinking {
+        reasoning = std::mem::take(&mut piece.ready);
+        if let Boundary::ThinkEnd(after) = piece.boundary {
+            rest = &rest[after..];
+            piece = prose.split(rest, ProseMode::Content, tools.offered(), true);
         }
     }
-    if usable.is_empty() {
-        return DsmlReply { reasoning: reasoning.to_string(), content: rest.to_string(), calls: Vec::new() };
+    let mut content = piece.ready;
+    let mut calls = Vec::new();
+    if let Boundary::Calls(after) = piece.boundary {
+        for mut call in parse_invokes_lenient(rest, after, tools) {
+            if let Some(resolved) = tools.resolve(&call.name) {
+                call.name = resolved.to_string();
+                calls.push(call);
+            }
+        }
+        if calls.is_empty() {
+            content.push_str(&rest[piece.cut..]);
+        }
     }
-    DsmlReply { reasoning: reasoning.to_string(), content: content.to_string(), calls: usable }
+    DsmlReply { reasoning, content, calls }
 }
 
 struct PendingInvoke {
@@ -1056,7 +1179,7 @@ fn parse_invokes_lenient(text: &str, start: usize, tools: &DsmlTools) -> Vec<Dsm
         }
     };
 
-    while let Some((event, _)) = next_structural_event(text, pos) {
+    while let Some((event, _)) = next_structural_event(text, pos, Markers::default()) {
         match event {
             BlockEvent::BlockClose(_) => {
                 flush_current(&mut calls, current.take());
@@ -1161,6 +1284,7 @@ pub struct DeepseekV41StreamParser {
     finish_reason: Option<String>,
     utf8_buf: Vec<u8>,
     buf: String,
+    prose: DsmlProse,
     /// Opening separator + `<｜DSML｜ calls>` tag kept until at least one usable call is emitted,
     /// enabling lossless content fallback if the block yields zero usable calls.
     block_prefix: String,
@@ -1184,6 +1308,7 @@ impl DeepseekV41StreamParser {
             finish_reason: None,
             utf8_buf: Vec::new(),
             buf: String::new(),
+            prose: DsmlProse::default(),
             block_prefix: String::new(),
             scan_pos: 0,
             eos_scan_from: 0,
@@ -1291,119 +1416,38 @@ impl DeepseekV41StreamParser {
         loop {
             match self.phase {
                 StreamPhase::Done => return,
-                StreamPhase::Thinking => {
-                    let eos_pos = self.buf.find(EOS);
-                    let end_pos = self.buf.find(THINK_END);
-                    let blk = if offered { block_tag(&self.buf, 0, self.buf.len(), false) } else { None };
-                    // EOS inside thinking ends generation immediately.
-                    if let Some(ep) = eos_pos {
-                        let before_end = end_pos.is_none_or(|e| ep < e);
-                        let before_blk = blk.is_none_or(|b| ep < b.start);
-                        if before_end && before_blk {
-                            let piece = self.buf[..ep].to_string();
-                            self.reasoning_content.push_str(&piece);
-                            delta.reasoning_content.push_str(&piece);
+                StreamPhase::Thinking | StreamPhase::Content => {
+                    let thinking = self.phase == StreamPhase::Thinking;
+                    let mode = if thinking { ProseMode::Thinking } else { ProseMode::Content };
+                    let piece = self.prose.split(&self.buf, mode, offered, finished);
+                    if thinking {
+                        self.reasoning_content.push_str(&piece.ready);
+                        delta.reasoning_content.push_str(&piece.ready);
+                    } else {
+                        self.content.push_str(&piece.ready);
+                        delta.content.push_str(&piece.ready);
+                    }
+                    match piece.boundary {
+                        Boundary::Text => {
+                            self.buf.drain(..piece.cut);
+                            return;
+                        }
+                        Boundary::Eos => {
                             self.buf.clear();
                             self.eos_seen = true;
                             self.phase = StreamPhase::Done;
                             return;
                         }
-                    }
-                    if let Some(e) = end_pos {
-                        if blk.is_none_or(|b| e < b.start) {
-                            let piece = self.buf[..e].to_string();
-                            self.reasoning_content.push_str(&piece);
-                            delta.reasoning_content.push_str(&piece);
-                            self.buf.drain(..e + THINK_END.len());
+                        Boundary::ThinkEnd(after) => {
+                            self.buf.drain(..after);
                             self.phase = StreamPhase::Content;
-                            continue;
+                        }
+                        Boundary::Calls(after) => {
+                            self.block_prefix = self.buf[piece.cut..after].to_string();
+                            self.buf.drain(..after);
+                            self.phase = StreamPhase::InCalls;
                         }
                     }
-                    if let Some(b) = blk {
-                        let head = &self.buf[..b.start];
-                        let cut = head
-                            .strip_suffix("\n\n")
-                            .map(|h| h.len())
-                            .unwrap_or_else(|| head.trim_end_matches('\n').len());
-                        if cut > 0 {
-                            let piece = self.buf[..cut].to_string();
-                            self.reasoning_content.push_str(&piece);
-                            delta.reasoning_content.push_str(&piece);
-                        }
-                        // Keep the separator + opening block tag in `block_prefix` so valid calls emit
-                        // empty content (no leaked "\n"), while zero-call blocks still fall back losslessly.
-                        self.block_prefix = self.buf[cut..b.end].to_string();
-                        self.buf.drain(..b.end);
-                        self.scan_pos = 0;
-                        self.eos_scan_from = 0;
-                        self.param_close_scan = 0;
-                        self.phase = StreamPhase::InCalls;
-                        continue;
-                    }
-                    let hold = if finished {
-                        0
-                    } else {
-                        let mut h = partial_suffix(&self.buf, THINK_END).max(partial_suffix(&self.buf, EOS));
-                        if offered {
-                            h = h.max(hold_block_open_mode(&self.buf, true));
-                        }
-                        h
-                    };
-                    let emit = self.buf.len() - hold;
-                    if emit > 0 {
-                        let piece = self.buf[..emit].to_string();
-                        self.reasoning_content.push_str(&piece);
-                        delta.reasoning_content.push_str(&piece);
-                        self.buf.drain(..emit);
-                    }
-                    return;
-                }
-                StreamPhase::Content => {
-                    let eos_pos = self.buf.find(EOS);
-                    let blk = if offered { block_tag(&self.buf, 0, self.buf.len(), false) } else { None };
-                    if let Some(ep) = eos_pos {
-                        if blk.is_none_or(|b| ep < b.start) {
-                            let piece = self.buf[..ep].to_string();
-                            self.content.push_str(&piece);
-                            delta.content.push_str(&piece);
-                            self.buf.clear();
-                            self.eos_seen = true;
-                            self.phase = StreamPhase::Done;
-                            return;
-                        }
-                    }
-                    if let Some(b) = blk {
-                        let cut = if self.buf[..b.start].ends_with("\n\n") { b.start - 2 } else { b.start };
-                        if cut > 0 {
-                            let piece = self.buf[..cut].to_string();
-                            self.content.push_str(&piece);
-                            delta.content.push_str(&piece);
-                        }
-                        self.block_prefix = self.buf[cut..b.end].to_string();
-                        self.buf.drain(..b.end);
-                        self.scan_pos = 0;
-                        self.eos_scan_from = 0;
-                        self.param_close_scan = 0;
-                        self.phase = StreamPhase::InCalls;
-                        continue;
-                    }
-                    let hold = if finished {
-                        0
-                    } else {
-                        let mut h = partial_suffix(&self.buf, EOS);
-                        if offered {
-                            h = h.max(hold_block_open(&self.buf));
-                        }
-                        h
-                    };
-                    let emit = self.buf.len() - hold;
-                    if emit > 0 {
-                        let piece = self.buf[..emit].to_string();
-                        self.content.push_str(&piece);
-                        delta.content.push_str(&piece);
-                        self.buf.drain(..emit);
-                    }
-                    return;
                 }
                 StreamPhase::InCalls => {
                     if !self.eos_seen {
@@ -1542,7 +1586,7 @@ impl DeepseekV41StreamParser {
                 }
             }
 
-            let (ev, resume_at) = next_structural_event_resume(&self.buf, self.scan_pos);
+            let (ev, resume_at) = next_structural_event_resume(&self.buf, self.scan_pos, Markers::default());
             let Some((event, _)) = ev else {
                 self.scan_pos = resume_at;
                 return false;
@@ -1689,11 +1733,14 @@ fn push_args_delta(out: &mut Vec<Value>, index: usize, piece: &str) {
 /// True if `raw` contains a DSML block close (`</｜DSML｜ calls>`) immediately followed
 /// (allowing only optional whitespace) by a new block open (`<｜DSML｜ calls>`),
 /// indicating a cut parameter whose closing tag is missing.
-fn param_crosses_block_boundary(raw: &str) -> bool {
+fn param_crosses_block_boundary(raw: &str, markers: Markers<'_>) -> bool {
     let mut pos = 0;
     while let Some(close) = block_tag(raw, pos, raw.len(), true) {
         let rest = pystr::lstrip(&raw[close.end..]);
-        if mark_at(rest, 0, false).and_then(|n| spaced_word(rest, n, &BLOCK_OPEN_TAILS)).is_some() {
+        if markers.at(close.start + 2)
+            && markers.at(raw.len() - rest.len() + 1)
+            && mark_at(rest, 0, false).and_then(|n| spaced_word(rest, n, &BLOCK_OPEN_TAILS)).is_some()
+        {
             return true;
         }
         pos = close.end;
@@ -1703,24 +1750,24 @@ fn param_crosses_block_boundary(raw: &str) -> bool {
 
 /// Check whether `calls_text` (starting at optional `\n\n` + `<｜DSML｜ calls>`) is still inside
 /// an unclosed DSML calls block.
-pub(crate) fn block_is_open(calls_text: &str) -> bool {
+pub(crate) fn block_is_open(calls_text: &str, markers: Markers<'_>) -> bool {
     let Some(open) = block_tag(calls_text, 0, calls_text.len(), false) else {
         return true;
     };
     let mut pos = open.end;
-    while let Some((event, _)) = next_structural_event(calls_text, pos) {
+    while let Some((event, _)) = next_structural_event(calls_text, pos, markers) {
         match event {
             BlockEvent::BlockClose(_) => return false,
             BlockEvent::InvokeOpen(h) => pos = h.span.end,
             BlockEvent::InvokeClose(s) => pos = s.end,
-            BlockEvent::ParamOpen(h) => match param_close(calls_text, h.end) {
+            BlockEvent::ParamOpen(h) => match marked_param_close(calls_text, h.end, markers) {
                 Some(c) => {
-                    if param_crosses_block_boundary(&calls_text[h.end..c.start]) {
+                    if param_crosses_block_boundary(&calls_text[h.end..c.start], markers.after(h.end)) {
                         return false;
                     }
                     pos = c.end;
                 }
-                None => return !param_crosses_block_boundary(&calls_text[h.end..]),
+                None => return !param_crosses_block_boundary(&calls_text[h.end..], markers.after(h.end)),
             },
         }
     }
@@ -1782,18 +1829,29 @@ pub(crate) fn coerce_and_validate_param(
 
 /// Strict schema-aware parser for `ToolOutput(Flavor::DeepseekV41)`.
 ///
-/// `text` starts at the optional `"\n\n"` separator followed by `<｜DSML｜ calls>` (or `tool_calls` / `function_calls`).
+/// `text` starts with optional newlines followed by `<｜DSML｜ calls>` (or `tool_calls` / `function_calls`).
 pub fn parse_dsml_block(
     text: &str,
     definitions: &Definitions,
     b: &mut WorkBudget,
-    mut soft: Soft<'_>,
+    soft: Soft<'_>,
 ) -> ToolResult<Vec<Value>> {
-    let start_slice = text.strip_prefix("\n\n").unwrap_or(text);
+    parse_marked_block(text, definitions, b, soft, Markers::default())
+}
+
+pub(crate) fn parse_marked_block(
+    text: &str,
+    definitions: &Definitions,
+    b: &mut WorkBudget,
+    mut soft: Soft<'_>,
+    markers: Markers<'_>,
+) -> ToolResult<Vec<Value>> {
+    let start_slice = text.trim_start_matches('\n');
+    let markers = markers.after(text.len() - start_slice.len());
     let Some(open) = block_tag(start_slice, 0, start_slice.len(), false) else {
         return Err(malformed("expected a DSML calls opening tag.", "function_tag"));
     };
-    if open.start != 0 {
+    if open.start != 0 || !markers.at(1) {
         return Err(malformed("expected a DSML calls opening tag.", "function_tag"));
     }
 
@@ -1824,7 +1882,7 @@ pub fn parse_dsml_block(
         call_value(new_call_id(), &name, &args)
     };
 
-    while let Some((event, event_pos)) = next_structural_event(start_slice, pos) {
+    while let Some((event, event_pos)) = next_structural_event(start_slice, pos, markers) {
         if current_name.is_none() && !pystr::strip(&start_slice[pos..event_pos]).is_empty() {
             return Err(malformed("unexpected text inside DSML calls block.", "function_tag"));
         }
@@ -1833,7 +1891,8 @@ pub fn parse_dsml_block(
                 if current_name.is_some() {
                     return Err(malformed("an invoke end tag is missing.", "incomplete_call"));
                 }
-                if !pystr::strip(&start_slice[span.end..]).is_empty() {
+                // Accept one closing Markdown fence, but not prose or a second envelope.
+                if !matches!(pystr::strip(&start_slice[span.end..]), "" | "```") {
                     return Err(malformed("unexpected text after the DSML calls block.", "unexpected_text"));
                 }
                 closed_block = true;
@@ -1905,7 +1964,7 @@ pub fn parse_dsml_block(
                 if !pystr::strip(&start_slice[pos..event_pos]).is_empty() {
                     return Err(malformed("unexpected text between DSML parameters.", "parameter_tag"));
                 }
-                let Some(close) = param_close(start_slice, head.end) else {
+                let Some(close) = marked_param_close(start_slice, head.end, markers) else {
                     return Err(malformed("a parameter end tag is missing.", "incomplete_call"));
                 };
                 if current_args.contains_key(&head.name) {
@@ -1913,7 +1972,7 @@ pub fn parse_dsml_block(
                 }
                 let prop = dict_get(current_props, &head.name, &EMPTY_DICT)?;
                 let raw = &start_slice[head.end..close.start];
-                if param_crosses_block_boundary(raw) {
+                if param_crosses_block_boundary(raw, markers.after(head.end)) {
                     return Err(malformed("a parameter end tag is missing.", "incomplete_call"));
                 }
                 let invoke_soft = if current_strict { None } else { soft.as_deref_mut() };
@@ -1939,6 +1998,7 @@ pub fn parse_dsml_block(
 pub(crate) struct DsmlStreamState {
     pub(crate) block_opened: bool,
     pub(crate) block_closed: bool,
+    closing_fence: bool,
     pub(crate) pos: usize,
     pub(crate) param_scan_from: usize,
     pub(crate) in_invoke: bool,
@@ -1950,7 +2010,8 @@ impl DsmlStreamState {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn step(
         &mut self,
-        text: &str,
+        body: &str,
+        markers: Markers<'_>,
         request: &crate::tools::output::ToolRequest,
         definitions: &Definitions,
         calls: &mut Vec<crate::tools::output::SentCall>,
@@ -1960,14 +2021,11 @@ impl DsmlStreamState {
         budget: &mut WorkBudget,
         deltas: &mut Vec<Value>,
     ) -> ToolResult<bool> {
-        let start_offset = if text.starts_with("\n\n") { 2 } else { 0 };
-        let body = &text[start_offset..];
-
         if !self.block_opened {
             let Some(open) = block_tag(body, 0, body.len(), false) else {
                 return Err(ToolError::Stopped);
             };
-            if open.start != 0 {
+            if !markers.at(open.start + 1) || !body[..open.start].bytes().all(|b| b == b'\n') {
                 return Err(ToolError::Stopped);
             }
             self.block_opened = true;
@@ -1975,23 +2033,31 @@ impl DsmlStreamState {
             return Ok(true);
         }
         if self.block_closed {
-            let stripped = pystr::lstrip(&body[self.pos..]);
-            if !stripped.is_empty() {
+            let rest = pystr::lstrip(&body[self.pos..]);
+            self.pos = body.len() - rest.len();
+            if rest.is_empty() {
+                return Ok(false);
+            }
+            if self.closing_fence {
                 return Err(ToolError::Stopped);
             }
-            self.pos = body.len();
-            return Ok(false);
+            if rest.starts_with("```") {
+                self.closing_fence = true;
+                self.pos += 3;
+                return Ok(true);
+            }
+            return if "```".starts_with(rest) { Ok(false) } else { Err(ToolError::Stopped) };
         }
 
         if let Some(param) = self.pending_param.clone() {
             let search_from = self.param_scan_from.max(param.end);
-            let Some(close) = param_close(body, search_from) else {
+            let Some(close) = marked_param_close(body, search_from, markers) else {
                 self.param_scan_from =
                     floor_char_boundary(body, body.len().saturating_sub(PARAM_CLOSE_LOOKBACK)).max(param.end);
                 return Ok(false);
             };
             let raw = &body[param.end..close.start];
-            if param_crosses_block_boundary(raw) {
+            if param_crosses_block_boundary(raw, markers.after(param.end)) {
                 return Err(ToolError::Stopped);
             }
             let schema = dict_get(&definitions[name_buf.as_str()], "parameters", &EMPTY_DICT)?;
@@ -2026,7 +2092,7 @@ impl DsmlStreamState {
         if !body[self.pos..].starts_with('<') {
             return Err(ToolError::Stopped);
         }
-        let event = match probe_structural_at(body, self.pos) {
+        let event = match probe_structural_at(body, self.pos, markers) {
             Probe::Ok(ev) => ev,
             Probe::More => return Ok(false),
             Probe::No => return Err(ToolError::Stopped),

@@ -99,39 +99,51 @@ Every byte below is verified directly from the safetensors headers of `model-000
 | `layers.14.engram.embed.scale` | `F8_E8M0` | `[384016682, 8]` | 3,072,133,456 | 2.861 |
 | **Total Engram payload (+ 504 B header)** | | | **202,758,032,904** | **188.833** |
 
-Engram rows are never loaded into GPU memory. Each token reads `24` weight rows (`256 B` each) and `24` scale rows (`8 B` each) per Engram layer (`12,672 B` total per token across both layers) via `pread` on a descriptor configured with `POSIX_FADV_RANDOM`. Disabling kernel readahead prevents 128 KiB read amplification from thrashing the remaining OS page cache.
+Each token needs 24 rows from each of two Engram layers. The host cache stores raw weights and scales.
+A miss uses one 256-byte weight read and one 8-byte scale read. A token with 48 misses needs 12,672 bytes.
+The reader sets `POSIX_FADV_RANDOM` to disable automatic readahead. It issues hints for known hashes in batches of 128 or more tokens.
 
 ### 2.3 Per-Slot KV Cache and Indexer State Budget
 
-Because only 4 layers own compressed KV caches (`L2`, `L8`, `L14` at `ratio = 2`; `L20` at `ratio = 1`), total compressed slots per context length `C` equal `3 * floor(C / 2) + C = 2.5 * C`.
+Layers 2, 8 and 14 each store one compressed row per two tokens. Layer 20 stores one per token.
+For a context of `C` tokens, these layers store `3 * floor(C / 2) + C` complete rows.
+The allocator reserves at least one row per source and aligns each bank separately.
 Every layer also holds a fixed `128`-token sliding-window ring buffer (`40` backbone layers, plus `3` optional MTP layers). The `3` `ratio = 2` compressors hold `24 KiB` of partial-group FP32 state, and each slot holds `4 B/tok` of compressed-token Engram history (`engram_history_bytes`) for snapshot and resume. All sub-buffers align up to `256` bytes, matching `arena_plan.h` and `memory_fit.rs` byte-for-byte.
 
 | Storage Tier | 16K (`16,384`) | 64K (`65,536`) | 256K (`262,144`) | 1M (`1,048,576`) |
 |---|---:|---:|---:|---:|
-| **Native reference (FP4-KV g16 E4M3 `288 B`, FP4-Idx g32 E8M0 `68 B`, FP8-Win `528 B`, Engram hist `4 B/tok`)** | **16.57 MiB** (`+0.19` MTP) | **58.48 MiB** (`+0.19` MTP) | **226.10 MiB** (`+0.19` MTP) | **896.60 MiB** (`+0.19` MTP) |
+| **Native storage (FP4-KV g16 E4M3 `288 B`, FP4-Idx g32 E8M0 `68 B`, FP8-Win `528 B`, Engram hist `4 B/tok`)** | **16.57 MiB** (`+0.19` MTP) | **58.48 MiB** (`+0.19` MTP) | **226.10 MiB** (`+0.19` MTP) | **896.60 MiB** (`+0.19` MTP) |
 | FP8 middle tier (FP8-KV `528 B`, FP8-Idx `132 B`, FP8-Win `528 B`, Engram hist `4 B/tok`) | 28.45 MiB (`+0.19` MTP) | 105.98 MiB (`+0.19` MTP) | 416.10 MiB (`+0.19` MTP) | 1,656.60 MiB (`+0.19` MTP) |
-| BF16 exact tier (BF16-KV `1024 B`, BF16-Idx `256 B`, BF16-Win `1024 B`, Engram hist `4 B/tok`) | 55.09 MiB (`+0.38` MTP) | 205.27 MiB (`+0.38` MTP) | 806.02 MiB (`+0.38` MTP) | 3,209.02 MiB (`+0.38` MTP) |
+| BF16 reference (BF16-KV `1024 B`, BF16-Idx `256 B`, BF16-Win `1024 B`, Engram hist `4 B/tok`) | 55.09 MiB (`+0.38` MTP) | 205.27 MiB (`+0.38` MTP) | 806.02 MiB (`+0.38` MTP) | 3,209.02 MiB (`+0.38` MTP) |
 
 ### 2.4 Reference layouts for 128 GiB of UMA
 
-The table uses the native FP4/FP8 reference tier. For serving, v0.44.27 uses the BF16 tier from section 2.3.
-With automatic fit enabled, the CLI checks that tier and the shared workspace in `deepseekv41_layout_fits_uma` before startup.
+The GPU stores the native FP4 and FP8 rows in both default and exact mode.
+At 1M with DSpark, the GPU arena uses 936,163,328 bytes. The host history adds 4,194,304 bytes.
+The six-step rollback buffer adds 305,152 bytes. These allocations total 897.09 MiB per slot.
 
-Assuming `125.0 GiB` usable Linux `MemTotal` (`512 MiB` BIOS UMA carveout) and the checked workspace budget from `arena_plan.h` and `memory_fit.rs`: `459,793,408 B` (`0.428 GiB`) at `--prefill 1024` (or `165,667,840 B` / `0.154 GiB` at `--prefill 256`, which budgets FP16 attention/MoE activations plus `64 MiB` EXL3 staging; standalone FP32 scratch doubles Q/O/MoE buffers to `~0.68 GiB` at `T = 1024`):
+The Rust and C++ planners count one shared workspace, the head screen, pinned batches and a 256 MiB Engram cache.
+During prefill, attention can expand packed rows in unused projection space. This does not change the slot size.
+These totals include 122,782,549,664 bytes of text and DSpark weights and a 6 GiB host reserve.
 
-| Profile | Weights | KV Slots (Native FP4/FP8) | Working Scratch (`T=1024`) | Remaining OS + Engram Page Cache | Fits 128 GiB UMA |
-|---|---:|---:|---:|---:|---|
-| Text only + `4 x 256K` | 110.655 GiB | 0.883 GiB | 0.428 GiB | **13.034 GiB** | Yes (wide headroom) |
-| Text only + `1 x 1M` | 110.655 GiB | 0.876 GiB | 0.428 GiB | **13.041 GiB** | Yes (wide headroom) |
-| Text + DSpark + `4 x 256K` | 114.350 GiB | 0.884 GiB | 0.428 GiB | **9.338 GiB** | Yes (recommended) |
-| Text + DSpark + `1 x 1M` | 114.350 GiB | 0.876 GiB | 0.428 GiB | **9.346 GiB** | Yes |
-| Text + DSpark + Vision + `2 x 256K` | 115.223 GiB | 0.442 GiB | 0.428 GiB | **8.907 GiB** | Yes |
-| Text + DSpark + Vision + `1 x 1M` | 115.223 GiB | 0.876 GiB | 0.428 GiB | **8.473 GiB** | Yes (tight; `--prefill 512`) |
+| Prefill rows | Workspace (bytes) | 4 x 262,144 (bytes) | 1 x 1,048,576 (bytes) |
+|---:|---:|---:|---:|
+| 256 | 275,712,512 | 130,918,352,288 | 130,908,644,768 |
+| 1,024 | 1,021,577,216 | 131,701,965,728 | 131,692,258,208 |
+| 2,048 | 2,034,233,344 | 132,764,953,504 | 132,755,245,984 |
+| 4,096 | 4,059,545,600 | 134,890,929,056 | 134,881,221,536 |
 
-Two operational requirements follow directly from this table:
+At 125 GiB of usable RAM, both layouts fit with 2,048 prefill rows. Both exceed that budget at 4,096 rows.
+These are estimates for admission, not measured peaks.
 
-1. **Streaming cold load:** Like `glm5next`'s `stream_loader.h`, load one shard at a time with bounded host staging (`<= 64 MiB`) and call `posix_fadvise(..., POSIX_FADV_DONTNEED)` after upload so host RSS never spikes into swap during startup.
-2. **Engram page-cache discipline:** Do not charge `ngram_embedding.safetensors` (`188.833 GiB`) against GPU VRAM in `uma_fit.rs`. Reserve `6 GiB` to `8 GiB` of host/page-cache headroom (with `POSIX_FADV_RANDOM` on the Engram fd) so hot n-gram pages remain cached without triggering OOM or swap.
+The CLI uses the smaller of total and available memory. It counts whole shard files when they are present.
+For the 1017 pack, the 18 files total 123,739,918,197 bytes, including vision tensors and headers.
+With those files, 256 prefill rows and a 6 GiB reserve, four 256K slots need 131,875,720,821 bytes.
+One 1M slot needs 131,866,013,301 bytes. Both fit at 125 GiB available. Both exceed a 122.5 GiB budget.
+
+The loader streams one shard at a time with at most 64 MiB of host staging.
+It uses `POSIX_FADV_DONTNEED` after upload. The 188.833 GiB Engram file stays on disk.
+The host reserve includes space for the operating system and its page cache.
 
 ## 3. EXL3 K-Bit Coverage Audit (`mul1` Codebook)
 

@@ -1,11 +1,15 @@
 // Pure-host C++20 unit tests for DeepSeek-V4.1 math operators (Sinkhorn HC, adjacent RoPE, candidate blocks),
-// Engram PCG64 multipliers / prime bucket layout / SSD pread table, and EXL3 mul1 K=1.5..8 bit-exact decoding.
+// Engram PCG64 multipliers / prime bucket layout / SSD pread table, and EXL3 mul1 K=1..8 bit-exact decoding.
 #include "../../engine/exl3/host_exl3.h"
 #include "../../engine/model/deepseekv41/cpu_ref.h"
 #include "../../engine/model/deepseekv41/engram_reader.h"
 #include "../../engine/model/deepseekv41/engram_prefetch.h"
 #include "../../engine/model/deepseekv41/pack_reader.h"
+#include "gfx11_dot_reference.h"
+#include "synthetic_ckpt.h"
 
+#include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -15,6 +19,7 @@
 #include <new>
 #include <random>
 #include <string>
+#include <thread>
 #include <unistd.h>
 #include <vector>
 
@@ -128,21 +133,27 @@ static void CheckExl3WidthBitExact(int k, std::mt19937& rng) {
   CHECK(bit_diffs == 0);
 }
 
+struct HostBuffer {
+  bool pinned = false;
+  std::vector<float> data;
+  uint8_t* ptr = nullptr;
+  void Resize(size_t bytes) {
+    data.resize(bytes / sizeof(float));
+    ptr = reinterpret_cast<uint8_t*>(data.data());
+  }
+};
+
 // A pass can fail or end early. The next producer must never reuse storage
 // until all outstanding reads from that generation have finished.
 static void CheckPrefetch(const EngramSsdTable& table) {
   constexpr int cols = 12, width = 32, fail_rows = 257;
-  struct TestBuffer {
-    bool pinned = false;
-    std::vector<float> data;
-    uint8_t* ptr = nullptr;
+  struct TestBuffer : HostBuffer {
     void Resize(size_t bytes) {
       if (bytes == fail_rows * cols * width * sizeof(float)) {
         ptr = nullptr;  // The pinned buffer releases the previous allocation before it grows.
         throw std::bad_alloc();
       }
-      data.resize(bytes / sizeof(float));
-      ptr = reinterpret_cast<uint8_t*>(data.data());
+      HostBuffer::Resize(bytes);
     }
   };
   EngramPrefetchPool<TestBuffer> pool;
@@ -230,7 +241,242 @@ static void WriteSyntheticEngramFile(const fs::path& path, int64_t rows, int dim
   out.write(reinterpret_cast<const char*>(sbytes.data()), static_cast<std::streamsize>(sbytes.size()));
 }
 
+// Fault injection: a hit must not read either tensor. A short scale read must
+// not publish the weights. Each successful Open binds a new, immutable table.
+static void CheckCachedRowBinding() {
+  constexpr int width = 256, rows = 2;
+  const fs::path path = fs::temp_directory_path() / ("crucible_eng_bind_" + std::to_string(::getpid()));
+  DeepseekV41Config cfg;
+  cfg.engram_layer_ids = {1};
+  cfg.engram_num_embeddings = {rows};
+  std::vector<uint8_t> weights(rows * width), scales(rows * 8);
+  for (size_t i = 0; i < weights.size(); ++i) weights[i] = static_cast<uint8_t>(i);
+  for (size_t i = 0; i < scales.size(); ++i) scales[i] = static_cast<uint8_t>(120 + i);
+  WriteSyntheticEngramFile(path, rows, width, weights, scales);
+  EngramSsdTable original;
+  original.Open(path.string(), cfg);
+  std::array<float, width> cold{}, warm{};
+  original.LookupSingleRow(0, 1, cold.data());
+  EngramSsdTable moved(std::move(original));
+  CHECK(!original.IsOpen());
+  fs::resize_file(path, moved.Layers()[0].scale_file_offset + 4);
+  bool served = true;
+  try {
+    moved.LookupSingleRow(0, 1, warm.data());
+  } catch (const std::runtime_error&) {
+    served = false;
+  }
+  CHECK(served && std::memcmp(cold.data(), warm.data(), sizeof(cold)) == 0);
+  CHECK(moved.Stats().hits == 1 && moved.Stats().pread_calls == 2 && moved.Stats().pread_bytes == 264);
+  for (int retry = 0; retry < 2; ++retry) {
+    bool failed = false;
+    try {
+      moved.LookupSingleRow(0, 0, warm.data());
+    } catch (const std::runtime_error&) {
+      failed = true;
+    }
+    CHECK(failed);
+  }
+
+  CHECK(moved.Stats().hits == 1 && moved.Stats().pread_calls == 8 && moved.Stats().pread_bytes == 264 + 2 * 260);
+  fs::remove(path);
+  std::fill(weights.begin(), weights.end(), 0x38u);
+  WriteSyntheticEngramFile(path, rows, width, weights, scales);
+  original.Open(path.string(), cfg);
+  original.LookupSingleRow(0, 1, warm.data());
+  CHECK(warm[0] == 2.0f);
+  original = std::move(moved);
+  CHECK(!moved.IsOpen() && original.Stats().hits == 1);
+  original.Open(path.string(), cfg);
+  original.LookupSingleRow(0, 1, warm.data());
+  CHECK(warm[0] == 2.0f && original.Stats().hits == 0 && original.Stats().pread_bytes == 264);
+  original.Close();
+  CHECK(original.Stats().cache_bytes == 0);
+  fs::remove(path);
+}
+
+static void CheckCachedPasses() {
+  constexpr int layers = 2, width = 256, cols = 24, rows = 128, count = rows * cols;
+  const fs::path path = fs::temp_directory_path() / ("crucible_eng_pass_" + std::to_string(::getpid()));
+  DeepseekV41Config cfg;
+  cfg.engram_layer_ids = {1, 14};
+  cfg.engram_num_embeddings = {count, count};
+  std::vector<test_util::RawTensor> tensors;
+  for (int layer : cfg.engram_layer_ids) {
+    const auto base = "layers." + std::to_string(layer) + ".engram.embed.";
+    std::vector<uint8_t> weights(count * width), scales(count * 8);
+    for (size_t i = 0; i < weights.size(); ++i) weights[i] = static_cast<uint8_t>(i + i / width + layer);
+    for (size_t i = 0; i < scales.size(); ++i) scales[i] = static_cast<uint8_t>(120 + (i + layer) % 16);
+    tensors.push_back({base + "weight", "F8_E4M3", {count, width}, std::move(weights)});
+    tensors.push_back({base + "scale", "F8_E8M0", {count, 8}, std::move(scales)});
+  }
+  test_util::WriteSafetensorsFile(path, tensors);
+  EngramSsdTable table;
+  table.Open(path.string(), cfg);
+  CHECK(table.Stats().cache_bytes > 0 && table.Stats().cache_bytes <= (256u << 20));
+  CHECK(table.Stats().pread_calls == 0 && table.Stats().pread_bytes == 0);
+  EngramPrefetchPool<HostBuffer> pool;
+  pool.Start(&table, layers, cols, width);
+  auto pass = [&](int n) {
+    std::vector<int64_t> ids(n * cols * layers);
+    for (size_t i = 0; i < ids.size(); ++i) ids[i] = i / (cols * layers) * cols + i % cols;
+    pool.EnqueuePass(std::move(ids), n);
+    pool.DrainAll();
+  };
+  pass(6);  // DSpark verify. No hints, even on a cold miss.
+  CHECK(table.Stats().advice_calls == 0 && table.Stats().hits == 0);
+  CHECK(table.Stats().pread_calls == 6 * cols * layers * 2);
+  pass(rows);
+  const auto cold = table.Stats();
+  CHECK(cold.hits == 6 * cols * layers && cold.advice_calls > 0);
+  CHECK(cold.pread_calls == count * layers * 2 && cold.pread_bytes == count * layers * 264);
+  std::array<std::vector<float>, layers> reference;
+  for (int l = 0; l < layers; ++l) {
+    const float* src = pool.WaitSlot(l);
+    reference[l].assign(src, src + count * width);
+  }
+  CHECK(reference[0][0] != reference[1][0]);
+  pass(rows);
+  const auto warm = table.Stats();
+  CHECK(warm.hits - cold.hits == count * layers);
+  CHECK(warm.pread_calls == cold.pread_calls && warm.pread_bytes == cold.pread_bytes);
+  CHECK(warm.advice_calls == cold.advice_calls);
+  for (int l = 0; l < layers; ++l) {
+    CHECK(std::memcmp(reference[l].data(), pool.WaitSlot(l), count * width * sizeof(float)) == 0);
+  }
+  pool.Stop();
+  fs::remove(path);
+}
+
+static int CountOpenFds() {
+  return static_cast<int>(std::distance(fs::directory_iterator("/proc/self/fd"), fs::directory_iterator{}));
+}
+
+static void CheckSplitRows() {
+  using test_util::RawTensor;
+  using test_util::WriteSafetensorsFile;
+  const auto dir = fs::temp_directory_path() / ("crucible_eng_split_" + std::to_string(::getpid()));
+  fs::create_directories(dir);
+  const std::string a = "engram-00001-of-00002.safetensors", b = "ngram_embedding-00002-of-00002.safetensors";
+  const RawTensor w1{"layers.1.engram.embed.weight", "F8_E4M3", {2, 256}, std::vector<uint8_t>(512, 0x38)};
+  const RawTensor w14{"layers.14.engram.embed.weight", "F8_E4M3", {2, 256}, std::vector<uint8_t>(512, 0xc0)};
+  const RawTensor s1{"layers.1.engram.embed.scale", "F8_E8M0", {2, 8}, std::vector<uint8_t>(16, 128)};
+  const RawTensor s14{"layers.14.engram.embed.scale", "F8_E8M0", {2, 8}, std::vector<uint8_t>(16, 125)};
+  WriteSafetensorsFile(dir / a, {w1, s14});
+  WriteSafetensorsFile(dir / b, {s1, w14});
+  const auto index = [&](bool complete) {
+    std::ofstream out(dir / "model.safetensors.index.json");
+    out << "{\"weight_map\":{\"" << w1.name << "\":\"" << a << "\",\"" << w14.name << "\":\"" << b
+        << "\",\"" << s1.name << "\":\"" << b << "\"";
+    if (complete) out << ",\"" << s14.name << "\":\"" << a << "\"";
+    out << "}}";
+  };
+  index(true);
+  DeepseekV41Config cfg;
+  cfg.engram_num_embeddings = {2, 2};
+  const int before = CountOpenFds();
+  st::Checkpoint ck(dir.string());
+  EngramSsdTable table;
+  table.Open(ck, cfg);
+  CHECK(ck.MappedShardCount() == 0 && CountOpenFds() == before + 2);
+  CHECK(table.Stats().cache_bytes > 0 && table.Stats().cache_bytes <= (256u << 20));
+  CHECK(table.AdviseRow(0, 1) && table.AdviseRow(1, 1) && table.Stats().advice_calls == 4);
+  std::array<float, 256> row{};
+  for (int pass = 0; pass < 2; ++pass) {
+    table.LookupSingleRow(0, 1, row.data());
+    CHECK(row.front() == 2.0f && row.back() == 2.0f);
+    table.LookupSingleRow(1, 1, row.data());
+    CHECK(row.front() == -0.5f && row.back() == -0.5f);
+  }
+  CHECK(table.Stats().hits == 2 && table.Stats().pread_calls == 4 && table.Stats().pread_bytes == 528);
+  EngramSsdTable moved(std::move(table));
+  CHECK(!table.IsOpen() && moved.IsOpen());
+  fs::resize_file(dir / b, moved.Layers()[0].scale_file_offset + 4);
+  bool short_scale = false;
+  try {
+    moved.LookupSingleRow(0, 0, row.data());
+  } catch (const std::runtime_error&) {
+    short_scale = true;
+  }
+  CHECK(short_scale);
+  moved.Close();
+  CHECK(CountOpenFds() == before);
+  const auto rejects = [&] {
+    st::Checkpoint bad(dir.string());
+    bool failed = false;
+    try {
+      table.Open(bad, cfg);
+    } catch (const std::runtime_error&) {
+      failed = true;
+    }
+    CHECK(failed && !table.IsOpen() && CountOpenFds() == before && bad.MappedShardCount() == 0);
+  };
+  rejects();  // Truncated second shard.
+  WriteSafetensorsFile(dir / b, {s1, w14, s1});
+  rejects();  // Duplicate tensor.
+  WriteSafetensorsFile(dir / b, {s14, w14});
+  rejects();  // Wrong shard for s1.
+  WriteSafetensorsFile(dir / b, {s1, w14});
+  WriteSafetensorsFile(dir / "ngram_embedding.safetensors", {w1, s1, w14, s14});
+  index(false);
+  rejects();  // A partial index must not fall back to a stale 1017 file.
+  std::ofstream(dir / "model.safetensors.index.json") << R"({"weight_map":{}})";
+  st::Checkpoint legacy(dir.string());
+  table.Open(legacy, cfg);
+  CHECK(CountOpenFds() == before + 1 && legacy.MappedShardCount() == 0);
+  table.LookupSingleRow(1, 0, row.data());
+  CHECK(row.front() == -0.5f);
+  table.Close();
+  fs::remove_all(dir);
+}
+
+// Force eight writers into one set. A hit must never mix old and new bytes.
+static void CheckCacheConflicts() {
+  using Cache = engram_detail::RawRowCache;
+  auto cache = std::make_unique_for_overwrite<Cache>();
+  Cache::Row raw{};
+  constexpr int64_t stride = Cache::kSets;
+  for (int i = 0; i < 5; ++i) cache->Insert(0, i * stride, raw);
+  CHECK(!cache->Find(0, 0, &raw));
+  for (int i = 1; i < 5; ++i) CHECK(cache->Find(0, i * stride, &raw));
+  CHECK(!cache->Find(0, (1LL << 32) * stride + stride, &raw));
+  std::atomic<bool> mixed{false};
+  std::vector<std::jthread> threads;
+  for (int i = 0; i < 8; ++i) {
+    threads.emplace_back([&, i] {
+      Cache::Row payload, result;
+      std::memset(&payload, i + 1, sizeof(payload));
+      const int64_t key = (i + 8) * stride;
+      for (int n = 0; n < 4096; ++n) {
+        cache->Insert(0, key, payload);
+        if (cache->Find(0, key, &result) && std::memcmp(&payload, &result, sizeof(result)) != 0) mixed = true;
+      }
+    });
+  }
+  threads.clear();
+  CHECK(!mixed.load());
+}
+
 int main() {
+  // Values from the routed projections where a second rounding changes the result.
+  CHECK(test_util::Gfx11NormToHalf(0x1.1b48ep-5f) == 0x1.90cp-9f);
+  CHECK(test_util::Gfx11NormToHalf(-0x1.1fe18p-6f) == -0x1.974p-10f);
+  CHECK(test_util::Gfx11NormToHalf(0x1.9b5cp-7f) == 0x1.22cp-10f);
+  // The first two examples use the same real operands, but only the second
+  // has a product whose sign opposes the accumulator. See ROCm/rocm-systems#12056.
+  using test_util::Gfx11Dot2;
+  CHECK(Gfx11Dot2(0, 1, 0, 1, 1) == 1);
+  CHECK(Gfx11Dot2(0, -1, 0, 1, 1) == 0x1.fffffep-1f);
+  CHECK(Gfx11Dot2(-0.f, 1, 0, 1, 1) == 0x1.000002p0f);
+  CHECK(Gfx11Dot2(-2, 1, 1, 1, 1) == 0x1p-23f);
+  CHECK(Gfx11Dot2(1, -8, 8, 8, 8) == 0x1.ffff8p-1f);
+  CHECK(Gfx11Dot2(0, -0x1.384p-4f, 0x1.6ap+1f, -1, 0) == -0x1.b98a82p-3f);
+
+  CheckCachedRowBinding();
+  CheckCachedPasses();
+  CheckSplitRows();
+  CheckCacheConflicts();
+
   // 1. Sinkhorn doubly-stochastic check + HcPost transpose contraction check.
   {
     float mixes[24];
@@ -360,24 +606,26 @@ int main() {
     fs::remove(tmp);
   }
 
-  // 6. Bit-exact 0-ULP EXL3 mul1 host decode across K=1.5 (15), 2, 2.5, 3, 3.5, 4, 5, 6, 7, 8!
+  // 6. Bit-exact 0-ULP EXL3 mul1 host decode across K=1, 1.5 (15), 2, 2.5, 3, 3.5, 4, 5, 6, 7, 8!
   {
+    // Mul1Pair uses a half-precision fused multiply-add, not a float output.
+    for (uint32_t state = 0; state < 65536; ++state) {
+      const uint32_t p = state * 0x83dcd12du;
+      const int sum = (p & 255) + ((p >> 8) & 255) + ((p >> 16) & 255) + (p >> 24);
+      const float want = crucible::exl3_host::RoundF32ToHalf((1024 + sum) * 0x1.bb8p-8f - 0x1.4c4p+3f);
+      if (crucible::exl3_host::DecodeMul1State(state) != want) {
+        CHECK(false);
+        break;
+      }
+    }
     std::mt19937 rng(20261214u);
-    for (int k : {15, 2, 25, 3, 35, 4, 5, 6, 7, 8}) {
+    for (int k : {1, 15, 2, 25, 3, 35, 4, 5, 6, 7, 8}) {
       CheckExl3WidthBitExact(k, rng);
     }
   }
 
   // 7. Regression tests for EngramSsdTable FD leak on bad JSON and uint64 overflow bypass (High #2).
   {
-    auto count_open_fds = []() -> int {
-      int n = 0;
-      for (const auto& _ : fs::directory_iterator("/proc/self/fd")) {
-        (void)_;
-        ++n;
-      }
-      return n;
-    };
     DeepseekV41Config tiny;
     tiny.geom = kDeepseekV41Tiny;
     tiny.compress_ratios = {0, 0, 2, 2, 1, 1};
@@ -394,7 +642,7 @@ int main() {
       out.write(reinterpret_cast<const char*>(&hlen), 8);
       out.write("{bad!", 5);
     }
-    const int fds_before = count_open_fds();
+    const int fds_before = CountOpenFds();
     for (int i = 0; i < 8; ++i) {
       EngramSsdTable tbl;
       bool threw = false;
@@ -405,7 +653,7 @@ int main() {
       }
       CHECK(threw && !tbl.IsOpen());
     }
-    const int fds_after = count_open_fds();
+    const int fds_after = CountOpenFds();
     CHECK(fds_after == fds_before);
     fs::remove(bad_json);
 
@@ -472,6 +720,6 @@ int main() {
     std::fprintf(stderr, "deepseekv41_math_engram_test: %d failure(s)\n", g_failures);
     return 1;
   }
-  std::printf("deepseekv41_math_engram_test: ALL PASS (including K=1.5..8 0-ULP + official Engram PCG64)\n");
+  std::printf("deepseekv41_math_engram_test: ALL PASS (including K=1..8 0-ULP + official Engram PCG64)\n");
   return 0;
 }

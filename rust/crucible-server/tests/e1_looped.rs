@@ -55,6 +55,42 @@ fn looped_helpers_match_contract() {
 }
 
 #[test]
+fn exact_legacy_name_wins_over_combined_suffixes() {
+    // The detected name can end in a modifier even when --model-id is shorter.
+    let mut o = loop_opts(4, 4);
+    o.looped_names = Some(looped_names(SERVED, "crucible-abliterated"));
+    let body = r#"{"model":"crucible-abliterated-looped","prompt":"hi"}"#;
+    for available in [true, false] {
+        o.ablate_available = available;
+        let req = validate(body, "completion", &o).unwrap();
+        assert_eq!((req.ablate, req.loop_passes), (false, 2));
+    }
+}
+
+#[test]
+fn explicit_one_pass_agrees_with_the_one_pass_alias() {
+    let o = loop_opts(4, 4);
+    for id in ["crucible-loop-t1", "crucible-looped-t1", "crucible-loop-t1-ablit"] {
+        let body = format!(r#"{{"model":"{id}","prompt":"hi","crucible_loop_passes":1}}"#);
+        let req = validate(&body, "completion", &o).unwrap();
+        assert_eq!(req.loop_passes, 0);
+        assert_eq!(req.ablate, id.ends_with("-ablit"));
+    }
+}
+
+#[test]
+fn suffixes_apply_after_the_complete_served_id() {
+    let mut o = loop_opts(4, 4);
+    o.model = "family-canon-loop-ablit".into();
+    let base = validate(r#"{"model":"family-canon-loop-ablit","prompt":"hi"}"#, "completion", &o).unwrap();
+    assert_eq!((base.ablate, base.loop_passes), (false, 0));
+    let both = validate(r#"{"model":"family-canon-loop-ablit-loop-ablit","prompt":"hi"}"#, "completion", &o).unwrap();
+    assert_eq!((both.ablate, both.loop_passes), (true, 2));
+    let unavailable = validate(r#"{"model":"family-canon-loop-ablit-canon","prompt":"hi"}"#, "completion", &o);
+    assert_eq!(api_err(unavailable).status, 400);
+}
+
+#[test]
 fn validate_request_accepts_looped_modes_and_orthogonality() {
     let o = loop_opts(4, 3);
 

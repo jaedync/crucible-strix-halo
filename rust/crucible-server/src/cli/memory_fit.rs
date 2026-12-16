@@ -305,8 +305,30 @@ fn align_up_256(n: u64) -> u64 {
     n.saturating_add(255) & !255u64
 }
 
+/// Engram files can exceed the usual Hub file size limit. Only the embedding rows stay on disk.
+pub(super) fn is_engram_sidecar(name: &str) -> bool {
+    let Some(stem) = name.strip_suffix(".safetensors") else { return false };
+    stem == "ngram_embedding"
+        || ["ngram_embedding-", "engram-"]
+            .iter()
+            .any(|prefix| stem.strip_prefix(prefix).is_some_and(|suffix| !suffix.is_empty() && !suffix.contains('/')))
+}
+
+/// The 1214 shards also contain the projections. Charge their expanded device types, not the FP8 file sizes.
+pub(super) fn engram_projection_bytes(key: &str, cfg: &super::formats::DeepseekV41Config) -> u64 {
+    let h = cfg.hidden_size.max(0) as u64;
+    let hc = cfg.hc_mult.max(1) as u64;
+    if key.ends_with(".engram.wkv.weight") {
+        h.saturating_mul(hc + 1).saturating_mul(3 * 8 * 256 * 2)
+    } else if key.ends_with(".engram.q_weight") || key.ends_with(".engram.k_weight") {
+        h.saturating_mul(hc).saturating_mul(4)
+    } else {
+        0
+    }
+}
+
 /// Exact per-slot byte footprint for DeepSeek-V4.1-Flash, mirroring `engine/model/deepseekv41/arena_plan.h::PlanDeepseekV41SlotBytes`
-/// byte-for-byte. Note that `ngram_embedding.safetensors` (`188.833 GiB`) is NVMe-streamed via `pread` and is NOT included here.
+/// byte-for-byte. Both Engram layouts share one host row cache across all slots.
 pub fn deepseekv41_stream_bytes_with_tier(
     cfg: &super::formats::DeepseekV41Config,
     ctx: i64,
@@ -324,35 +346,36 @@ pub fn deepseekv41_stream_bytes_with_tier(
         DeepseekV41KvTier::Bf16 => (hd * 2, hd * 2, ihd * 2),
     };
     let win_cap = cfg.sliding_window.max(0) as u64;
-    let per_layer_win = win_cap.saturating_mul(win_pos);
+    let per_layer_win = align_up_256(win_cap.saturating_mul(win_pos));
     let window_kv_bytes = align_up_256((cfg.num_hidden_layers.max(0) as u64).saturating_mul(per_layer_win));
     let mtp_window_kv_bytes = if include_mtp && cfg.num_nextn_predict_layers > 0 {
         align_up_256((cfg.num_nextn_predict_layers as u64).saturating_mul(per_layer_win))
     } else {
         0
     };
-    let mut total_comp_slots: u64 = 0;
+    let mut compress_kv_bytes: u64 = 0;
+    let mut indexer_k_bytes: u64 = 0;
     let mut pooled_state_bytes: u64 = 0;
     for &src in &cfg.kv_source_layer_ids {
         let r = cfg.compress_ratio(src);
         if r <= 0 {
             continue;
         }
-        total_comp_slots = total_comp_slots.saturating_add((ctx / r).max(1) as u64);
+        let slots = (ctx / r).max(1) as u64;
+        compress_kv_bytes = compress_kv_bytes.saturating_add(align_up_256(slots.saturating_mul(comp_pos)));
+        indexer_k_bytes = indexer_k_bytes.saturating_add(align_up_256(slots.saturating_mul(idx_pos)));
         if r > 1 {
-            pooled_state_bytes = pooled_state_bytes.saturating_add((2 * r as u64).saturating_mul(hd).saturating_mul(4));
+            let state = align_up_256((r as u64).saturating_mul(hd).saturating_mul(4));
+            pooled_state_bytes = pooled_state_bytes.saturating_add(state.saturating_mul(2));
         }
     }
-    let compress_kv_bytes = align_up_256(total_comp_slots.saturating_mul(comp_pos));
-    let indexer_k_bytes = align_up_256(total_comp_slots.saturating_mul(idx_pos));
-    let compressor_state_bytes = align_up_256(pooled_state_bytes);
     let engram_history_bytes =
         if !cfg.engram_layer_ids.is_empty() { align_up_256((ctx as u64).saturating_mul(4)) } else { 0 };
     window_kv_bytes
         .saturating_add(mtp_window_kv_bytes)
         .saturating_add(compress_kv_bytes)
         .saturating_add(indexer_k_bytes)
-        .saturating_add(compressor_state_bytes)
+        .saturating_add(pooled_state_bytes)
         .saturating_add(engram_history_bytes)
 }
 
@@ -363,23 +386,7 @@ pub fn deepseekv41_stream_bytes(cfg: &super::formats::DeepseekV41Config, ctx: i6
 
 /// Shared execution workspace bytes matching `engine/model/deepseekv41/arena_plan.h::PlanDeepseekV41WorkspaceBytes`.
 pub fn deepseekv41_workspace_bytes(cfg: &super::formats::DeepseekV41Config, max_prefill_rows: i64) -> u64 {
-    let t = max_prefill_rows.max(1) as u64;
-    let hc_flat = (cfg.hc_mult.max(1) as u64).saturating_mul(cfg.hidden_size.max(0) as u64);
-    let hc_bytes = align_up_256(t.saturating_mul(hc_flat).saturating_mul(8));
-    let qo_dim = (cfg.num_attention_heads.max(0) as u64).saturating_mul(cfg.head_dim.max(0) as u64);
-    let q_o_bytes = align_up_256(t.saturating_mul(qo_dim).saturating_mul(4));
-    let o_total = (cfg.o_groups.max(0) as u64).saturating_mul(cfg.o_lora_rank.max(0) as u64);
-    let olora_bytes = align_up_256(t.saturating_mul(o_total).saturating_mul(4));
-    let moe_rows = t.saturating_mul(cfg.num_experts_per_tok.max(0) as u64);
-    let moe_bytes = align_up_256(moe_rows.saturating_mul(cfg.moe_intermediate_size.max(0) as u64).saturating_mul(4));
-    let logits_bytes = align_up_256((cfg.vocab_size.max(0) as u64).saturating_mul(4));
-    let exl3_staging: u64 = 64u64 << 20;
-    hc_bytes
-        .saturating_add(q_o_bytes)
-        .saturating_add(olora_bytes)
-        .saturating_add(moe_bytes)
-        .saturating_add(logits_bytes)
-        .saturating_add(exl3_staging)
+    deepseekv41_live_workspace_bytes(cfg, max_prefill_rows, cfg.max_position_embeddings)
 }
 
 /// Live phase-aliased GPU execution workspace bytes mirroring `Dsv41DeviceWorkspace::DeviceBytes`
@@ -544,43 +551,30 @@ pub fn deepseekv41_live_workspace_bytes(
     persist.saturating_add(phase_engram.max(phase_attn).max(phase_moe))
 }
 
-/// Device state uses FP32 windows and BF16 compressed banks. The virtual
-/// precision tiers above describe the pack, not the live GPU allocations.
+/// The native slot includes the packed banks and the reserved int32 token history.
 fn deepseekv41_live_slot_bytes(cfg: &super::formats::DeepseekV41Config, ctx: i64, mtp: bool) -> u64 {
-    let layers = cfg.num_hidden_layers.max(0) as u64;
-    let draft = if mtp { cfg.num_nextn_predict_layers.max(0) as u64 } else { 0 };
-    let hd = cfg.head_dim.max(0) as u64;
-    let ihd = cfg.index_head_dim.max(0) as u64;
-    let row = hd.saturating_mul(4);
-    let window = align_up_256(row.saturating_mul(cfg.sliding_window.max(0) as u64));
-    let mut total = window.saturating_mul(layers.saturating_add(draft));
-    // Dsv41VerifyRollback holds the original ring plus one write per verified row.
+    let total = deepseekv41_stream_bytes(cfg, ctx, mtp);
+    if !mtp || cfg.num_nextn_predict_layers <= 0 {
+        return total;
+    }
+    // Dsv41VerifyRollback saves just the overwritten rows unless a pass
+    // can wrap past the window. FP32 compressor state remains unquantized.
     const VERIFY: u64 = 6;
-    if draft > 0 {
-        let delta = align_up_256(row.saturating_mul(VERIFY));
-        total = total.saturating_add(layers.saturating_mul(window.saturating_add(delta)));
-    }
+    let hd = cfg.head_dim.max(0) as u64;
+    let window = cfg.sliding_window.max(0) as u64;
+    let stride = hd.saturating_add(hd / 32);
+    let delta = align_up_256(stride.saturating_mul(window.min(VERIFY)));
+    let steps = if VERIFY > window { align_up_256(stride.saturating_mul(VERIFY)) } else { 0 };
+    let mut rollback = delta.saturating_add(steps).saturating_mul(cfg.num_hidden_layers.max(0) as u64);
     for &src in &cfg.kv_source_layer_ids {
-        let ratio = cfg.compress_ratio(src).max(1);
-        let cap = (ctx / ratio).max(1) as u64;
-        for width in [hd, ihd] {
-            total = total.saturating_add(align_up_256(cap.saturating_mul(width).saturating_mul(2)));
-        }
+        let ratio = cfg.compress_ratio(src);
         if ratio > 1 {
-            let state = row.saturating_mul(ratio as u64);
-            let pair = align_up_256(state).saturating_mul(2);
-            total = total.saturating_add(pair);
-            if draft > 0 {
-                let steps = align_up_256(state.saturating_mul(VERIFY));
-                total = total.saturating_add(pair).saturating_add(steps.saturating_mul(2));
-            }
+            let state = hd.saturating_mul(4).saturating_mul(ratio as u64);
+            let saved = align_up_256(state).saturating_add(align_up_256(state.saturating_mul(VERIFY)));
+            rollback = rollback.saturating_add(saved.saturating_mul(2));
         }
     }
-    if !cfg.engram_layer_ids.is_empty() {
-        // The append-only i64 history can double its capacity on the last resize.
-        total = total.saturating_add((ctx as u64).saturating_mul(16));
-    }
-    total
+    total.saturating_add(rollback)
 }
 
 /// Budget the live KV, rollback, Engram staging, head screen and phase-aliased GPU workspace.
@@ -614,6 +608,8 @@ pub fn deepseekv41_layout_fits_uma(
     let full_bytes = (full_streams as u64).saturating_mul(deepseekv41_live_slot_bytes(cfg, full_ctx, include_mtp));
     let short_bytes = (short_streams as u64).saturating_mul(deepseekv41_live_slot_bytes(cfg, short_ctx, include_mtp));
     let workspace = deepseekv41_live_workspace_bytes(cfg, prefill, full_ctx);
+    // One raw Engram row cache belongs to the open table, not to each stream.
+    let row_cache = if cfg.engram_layer_ids.is_empty() { 0 } else { 256 << 20 };
     // Each Engram layer has a pinned batch. Verify can exceed a small prefill setting.
     let pins = (cfg.engram_layer_ids.len() as u64)
         .saturating_mul(prefill.max(6) as u64)
@@ -625,6 +621,7 @@ pub fn deepseekv41_layout_fits_uma(
         .saturating_add(reserve_bytes)
         .saturating_add(workspace)
         .saturating_add(screen)
+        .saturating_add(row_cache)
         .saturating_add(pins)
         .saturating_add(full_bytes)
         .saturating_add(short_bytes)

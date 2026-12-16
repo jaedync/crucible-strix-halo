@@ -30,11 +30,13 @@ struct SyntheticCkptOptions {
   bool use_exl3 = false;
   bool include_dspark = true;
   bool include_engram = true;
+  bool split_engram = false;  // 1214: indexed per-layer tables, BF16 q/k and block-scaled FP8 wkv.
   bool include_ape = true;
   bool pin_router_bias = false;
   bool mix_dense_exl3_experts = false;  // when true & use_exl3: expert 0 dense, rest EXL3
   int n_shared_experts = 1;
   int expert_k = 15;   // 15 (1.5 bpw) or 2 (2.0 bpw) for routed experts
+  bool flash_1214 = false;
   int shared_k = 2;    // 2 (2.0 bpw) for shared experts
   int attn_k = 4;      // 4 for attention projections
   int wo_slice_k = 5;  // 5 for wo_a.slice.{0,1}
@@ -258,7 +260,13 @@ inline void BuildSyntheticCheckpoint(const std::filesystem::path& dir, const Syn
         << "}\n";
   }
 
-  // 2. Write optional NVMe Engram table (strictly separate from model.safetensors.index.json).
+  std::map<std::string, std::string> weight_map;
+  auto emit_shard = [&](const std::string& shard_name, const std::vector<RawTensor>& tensors) {
+    WriteSafetensorsFile(dir / shard_name, tensors);
+    for (const auto& t : tensors) weight_map[t.name] = shard_name;
+  };
+
+  // 2. Write either the unindexed 1017 table or the indexed 1214 shards.
   if (opt.include_engram) {
     std::vector<RawTensor> eng_tensors;
     const int scale_cols = kEngramHeadDim / 32;
@@ -270,16 +278,24 @@ inline void BuildSyntheticCheckpoint(const std::filesystem::path& dir, const Syn
       const std::string base = "layers." + std::to_string(lid) + ".engram.embed.";
       eng_tensors.push_back({base + "weight", "F8_E4M3", {kEngramRows, kEngramHeadDim}, std::move(w_fp8)});
       eng_tensors.push_back({base + "scale", "F8_E8M0", {kEngramRows, scale_cols}, std::move(sc_e8m0)});
+      if (opt.split_engram) {
+        const std::string ep = "layers." + std::to_string(lid) + ".engram.";
+        constexpr int rows = (kHc + 1) * kHidden, cols = (kEngramMaxN - 1) * kEngramHeads * kEngramHeadDim;
+        std::vector<uint8_t> w(rows * cols), scales((rows / 32) * (cols / 32));
+        for (size_t i = 0; i < w.size(); ++i) w[i] = i % 3 ? 0xb0 : 0x38;  // -0.5 or 1
+        for (size_t i = 0; i < scales.size(); ++i) scales[i] = 118 + (i + lid) % 5;
+        eng_tensors.push_back({ep + "q_weight", "BF16", {kHc, kHidden}, PackBf16(std::vector<float>(kHc * kHidden, 0.125f))});
+        eng_tensors.push_back({ep + "k_weight", "BF16", {kHc, kHidden}, PackBf16(std::vector<float>(kHc * kHidden, -0.25f))});
+        eng_tensors.push_back({ep + "wkv.weight", "F8_E4M3", {rows, cols}, std::move(w)});
+        eng_tensors.push_back({ep + "wkv.scale", "F8_E8M0", {rows / 32, cols / 32}, std::move(scales)});
+        emit_shard(lid == 1 ? "engram-00001-of-00002.safetensors" : "engram-00002-of-00002.safetensors", eng_tensors);
+        eng_tensors.clear();
+      }
     }
-    WriteSafetensorsFile(dir / "ngram_embedding.safetensors", eng_tensors);
+    if (!opt.split_engram) WriteSafetensorsFile(dir / "ngram_embedding.safetensors", eng_tensors);
   }
 
   // 3. Build multi-shard model tensors (canonical names: embed, norm, head, layers.{l}.*, mtp.{m}.*).
-  std::map<std::string, std::string> weight_map;
-  auto emit_shard = [&](const std::string& shard_name, const std::vector<RawTensor>& tensors) {
-    WriteSafetensorsFile(dir / shard_name, tensors);
-    for (const auto& t : tensors) weight_map[t.name] = shard_name;
-  };
 
   // Shard 1: embed, norm, head
   {
@@ -345,7 +361,7 @@ inline void BuildSyntheticCheckpoint(const std::filesystem::path& dir, const Syn
       }
 
       // Engram (L1, L4)
-      if (opt.include_engram && (layer_idx == 1 || layer_idx == 4)) {
+      if (opt.include_engram && !opt.split_engram && (layer_idx == 1 || layer_idx == 4)) {
         const std::string ep = lp + ".engram";
         const int eng_cat = (kEngramMaxN - 1) * kEngramHeads * kEngramHeadDim;
         AppendLinear(sl, rng, ep + ".wkv", (kHc + 1) * kHidden, eng_cat, opt.use_exl3, opt.attn_k);
@@ -364,12 +380,16 @@ inline void BuildSyntheticCheckpoint(const std::filesystem::path& dir, const Syn
       }
       sl.push_back({fp + ".gate.bias", "F32", {kRouted}, PackF32(gbias)});
       sl.push_back({fp + ".gate.bias_vl", "F32", {kRouted}, PackF32(RandNormal(rng, kRouted, 0.05f))});
+      constexpr int gate_up[] = {2, 15, 15, 1, 15, 1};
+      constexpr int down[] = {2, 25, 2, 2, 25, 2};
+      const int gu = opt.flash_1214 ? gate_up[layer_idx] : opt.expert_k;
+      const int dn = opt.flash_1214 ? down[layer_idx] : opt.expert_k;
       for (int e = 0; e < kRouted; ++e) {
         const std::string ex = fp + ".experts." + std::to_string(e);
         const bool ex_exl3 = opt.use_exl3 && !(opt.mix_dense_exl3_experts && e == 0);
-        AppendLinear(sl, rng, ex + ".w1", kMoeInter, kHidden, ex_exl3, opt.expert_k);
-        AppendLinear(sl, rng, ex + ".w3", kMoeInter, kHidden, ex_exl3, opt.expert_k);
-        AppendLinear(sl, rng, ex + ".w2", kHidden, kMoeInter, ex_exl3, opt.expert_k);
+        AppendLinear(sl, rng, ex + ".w1", kMoeInter, kHidden, ex_exl3, gu);
+        AppendLinear(sl, rng, ex + ".w3", kMoeInter, kHidden, ex_exl3, gu);
+        AppendLinear(sl, rng, ex + ".w2", kHidden, kMoeInter, ex_exl3, dn);
       }
       if (kShared > 0) {
         AppendLinear(sl, rng, fp + ".shared_experts.w1", kShared * kMoeInter, kHidden, opt.use_exl3, opt.shared_k);
@@ -415,11 +435,12 @@ inline void BuildSyntheticCheckpoint(const std::filesystem::path& dir, const Syn
       const std::string fp = mp + ".ffn";
       AppendLinear(s5, rng, fp + ".gate", kDsparkRouted, kHidden, false, 0, 0.05f);
       s5.push_back({fp + ".gate.bias", "F32", {kDsparkRouted}, PackF32(RandNormal(rng, kDsparkRouted, 0.05f))});
+      const int draft_k = opt.flash_1214 ? 3 : opt.expert_k;
       for (int e = 0; e < kDsparkRouted; ++e) {
         const std::string ex = fp + ".experts." + std::to_string(e);
-        AppendLinear(s5, rng, ex + ".w1", kMoeInter, kHidden, opt.use_exl3, opt.expert_k);
-        AppendLinear(s5, rng, ex + ".w3", kMoeInter, kHidden, opt.use_exl3, opt.expert_k);
-        AppendLinear(s5, rng, ex + ".w2", kHidden, kMoeInter, opt.use_exl3, opt.expert_k);
+        AppendLinear(s5, rng, ex + ".w1", kMoeInter, kHidden, opt.use_exl3, draft_k);
+        AppendLinear(s5, rng, ex + ".w3", kMoeInter, kHidden, opt.use_exl3, draft_k);
+        AppendLinear(s5, rng, ex + ".w2", kHidden, kMoeInter, opt.use_exl3, draft_k);
       }
       if (kShared > 0) {
         AppendLinear(s5, rng, fp + ".shared_experts.w1", kShared * kMoeInter, kHidden, opt.use_exl3, opt.shared_k);

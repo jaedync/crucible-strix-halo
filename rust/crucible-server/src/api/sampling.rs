@@ -48,7 +48,12 @@ pub(crate) fn copy_controls(body: &Dict, out: &mut Dict) -> Result<(), ApiError>
 }
 
 /// OpenAI Python flattens extra_body. Some proxies forward the wrapper instead.
-fn expanded(body: &Dict, include_top_objects: bool) -> Result<Dict, ApiError> {
+fn expanded(
+    body: &Dict,
+    include_top_objects: bool,
+    recipe: Option<&crate::canon::Recipe>,
+    rules: &mut Vec<String>,
+) -> Result<Dict, ApiError> {
     let mut out = Dict::new();
     copy_controls(body, &mut out)?;
     // The adapters translate their own object schemas, including Responses reasoning.summary.
@@ -59,6 +64,10 @@ fn expanded(body: &Dict, include_top_objects: bool) -> Result<Dict, ApiError> {
                 insert(&mut out, key, value)?;
             }
         }
+    }
+    if let Some(recipe) = recipe {
+        let has_tools = body.get("tools").and_then(Value::as_list).is_some_and(|t| !t.is_empty());
+        recipe.apply(&mut out, has_tools, rules)?;
     }
     if let Some(extra) = out.shift_remove("extra_body") {
         let Value::Dict(fields) = extra else {
@@ -77,7 +86,7 @@ fn expanded(body: &Dict, include_top_objects: bool) -> Result<Dict, ApiError> {
 
 /// Token counts depend on template switches, but never on sampling or token limits.
 pub(crate) fn copy_prompt_controls(body: &Dict, out: &mut Dict) -> Result<(), ApiError> {
-    let controls = expanded(body, false)?;
+    let controls = expanded(body, false, None, &mut Vec::new())?;
     for key in ["enable_thinking", "reasoning_effort", "chat_template_kwargs"] {
         if let Some(value) = controls.get(key) {
             insert(out, key, value)?;
@@ -87,7 +96,15 @@ pub(crate) fn copy_prompt_controls(body: &Dict, out: &mut Dict) -> Result<(), Ap
 }
 
 pub(crate) fn controls(body: &Dict) -> Result<Dict, ApiError> {
-    let mut out = expanded(body, true)?;
+    generation_controls(body, None, &mut Vec::new())
+}
+
+pub(super) fn generation_controls(
+    body: &Dict,
+    recipe: Option<&crate::canon::Recipe>,
+    rules: &mut Vec<String>,
+) -> Result<Dict, ApiError> {
+    let mut out = expanded(body, true, recipe, rules)?;
     if let Some(alias) = out.shift_remove("repeat_penalty") {
         insert(&mut out, "repetition_penalty", &alias)?;
     }

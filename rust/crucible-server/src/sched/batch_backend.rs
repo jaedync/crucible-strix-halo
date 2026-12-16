@@ -733,6 +733,10 @@ impl Backend for BatchedEngineBackend {
         let (busy, total) = self.counts();
         Some(Value::List(vec![Value::Int(busy), Value::Int(total)]))
     }
+    fn health_load(&self) -> crate::traits::Load {
+        let (active, queued) = self.shared.request_load();
+        crate::traits::Load { active, queued, sessions: Some(self.streams) }
+    }
     fn fatal(&self) -> Value {
         self.shared.fatal().map(Value::Str).unwrap_or(Value::Null)
     }
@@ -756,6 +760,9 @@ impl Backend for BatchedEngineBackend {
     }
     fn constraint_ready(&self) -> bool {
         self.shared.config().constraint_ready
+    }
+    fn sampling_limits(&self) -> crate::traits::SamplingLimits {
+        self.shared.config().sampling_limits()
     }
     fn output_sampling_ready(&self) -> bool {
         self.shared.config().output_sampling_ready

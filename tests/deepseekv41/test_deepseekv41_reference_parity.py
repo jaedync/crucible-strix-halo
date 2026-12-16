@@ -129,6 +129,13 @@ def ref_fp4_act_quant_inplace(x: torch.Tensor, block_size: int, scale_e4m3: bool
     return x
 
 
+def ref_hc_mixes(flat: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
+    # The host accumulates both reductions in double, then evaluates the scale in float.
+    x = flat.double()
+    inv_rms = 1.0 / torch.sqrt(x.square().mean(-1, keepdim=True).float() + eps)
+    return F.linear(x, weight.double()).float() * inv_rms
+
+
 def ref_hc_split_sinkhorn(
     mixes: torch.Tensor,
     hc_scale: torch.Tensor,
@@ -140,7 +147,9 @@ def ref_hc_split_sinkhorn(
     pre = torch.sigmoid(mixes[..., :hc_mult] * hc_scale[0] + hc_base[:hc_mult]) + eps
     post = 2.0 * torch.sigmoid(mixes[..., hc_mult : 2 * hc_mult] * hc_scale[1] + hc_base[hc_mult : 2 * hc_mult])
     comb = (mixes[..., 2 * hc_mult :] * hc_scale[2] + hc_base[2 * hc_mult :]).unflatten(-1, (hc_mult, hc_mult))
-    comb = comb.softmax(dim=-1) + eps
+    # Match the division in HcSplitSinkhorn. A fused reciprocal can cross a BF16 midpoint.
+    ex = (comb - comb.amax(dim=-1, keepdim=True)).exp()
+    comb = ex / ex.sum(dim=-1, keepdim=True) + eps
     comb = comb / (comb.sum(dim=-2, keepdim=True) + eps)
     for _ in range(sinkhorn_iters - 1):
         comb = comb / (comb.sum(dim=-1, keepdim=True) + eps)
@@ -179,8 +188,8 @@ def ref_apply_rotary_emb(x: torch.Tensor, freqs_cis: torch.Tensor, inverse: bool
 
 def ref_rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
     xf = x.float()
-    var = xf.square().mean(-1, keepdim=True)
-    return (xf * torch.rsqrt(var + eps) * weight.float()).to(x.dtype)
+    var = xf.double().square().mean(-1, keepdim=True).float()
+    return (xf * (1.0 / torch.sqrt(var + eps)) * weight.float()).to(x.dtype)
 
 
 def ref_sparse_attn(
@@ -339,7 +348,8 @@ def _decode_mul1_state(state16: int) -> float:
     return math.fma(base, inv, bias) if hasattr(math, "fma") else (base * inv + bias)
 
 
-_MUL1_LUT = np.array([_decode_mul1_state(s) for s in range(65536)], dtype=np.float32)
+# Mul1Pair returns a pair of half values. The two half inputs and bias are exact in float64.
+_MUL1_LUT = np.array([_decode_mul1_state(s) for s in range(65536)], dtype=np.float16)
 
 
 def _tile_dwords(k: int) -> int:
@@ -529,7 +539,7 @@ class RefDeepseekV41Model:
 
     def _lin(self, x: torch.Tensor, name: str, out_bf16: bool = True) -> torch.Tensor:
         w = self.w[name]
-        y = w.apply(x) if isinstance(w, Exl3RefLinear) else F.linear(x.float(), w.float())
+        y = w.apply(x) if isinstance(w, Exl3RefLinear) else F.linear(x.double(), w.double()).float()
         return y.to(torch.bfloat16) if out_bf16 else y
 
     def forward(self, token_ids: list[int], start_pos: int) -> torch.Tensor:
@@ -570,16 +580,17 @@ class RefDeepseekV41Model:
                 qw = self.w[f"{lp}.engram.q_weight"].float()
                 kw = self.w[f"{lp}.engram.k_weight"].float()
                 hf = h.float()
-                rstd = torch.rsqrt(hf.square().mean(-1) + eps) * torch.rsqrt(key_e.square().mean(-1) + eps)
-                dot = (hf * (qw * kw) * key_e).sum(-1) * rstd * (t["hidden_size"] ** -0.5)
+                # The host rounds the norm and dot reductions to FP32 only after the last dimension.
+                rstd_h = 1.0 / torch.sqrt(hf.double().square().mean(-1).float() + eps)
+                rstd_k = 1.0 / torch.sqrt(key_e.double().square().mean(-1).float() + eps)
+                dot = (hf.double() * (qw * kw) * key_e).sum(-1).float() * (rstd_h * rstd_k) * (t["hidden_size"] ** -0.5)
                 gate = torch.sigmoid(torch.copysign(dot.abs().clamp_min(1e-6).sqrt(), dot))
                 h = (hf + gate.unsqueeze(-1) * val_e.float().unsqueeze(-2)).to(torch.bfloat16)
 
             # 2. Shifted HC Attention sub-block
             residual = h
             flat = h.flatten(2).float()
-            rsqrt_hc = torch.rsqrt(flat.square().mean(-1, keepdim=True) + eps)
-            mixes_a = F.linear(flat, self.w[f"{lp}.hc_attn_fn"].float()) * rsqrt_hc
+            mixes_a = ref_hc_mixes(flat, self.w[f"{lp}.hc_attn_fn"], eps)
             attn_pre, attn_post, attn_comb = ref_hc_split_sinkhorn(
                 mixes_a,
                 self.w[f"{lp}.hc_attn_scale"].float(),
@@ -745,8 +756,7 @@ class RefDeepseekV41Model:
             # 3. Shifted HC MoE FFN sub-block
             residual = h
             flat = h.flatten(2).float()
-            rsqrt_hc = torch.rsqrt(flat.square().mean(-1, keepdim=True) + eps)
-            mixes_f = F.linear(flat, self.w[f"{lp}.hc_ffn_fn"].float()) * rsqrt_hc
+            mixes_f = ref_hc_mixes(flat, self.w[f"{lp}.hc_ffn_fn"], eps)
             ffn_pre, ffn_post, ffn_comb = ref_hc_split_sinkhorn(
                 mixes_f,
                 self.w[f"{lp}.hc_ffn_scale"].float(),
@@ -759,7 +769,7 @@ class RefDeepseekV41Model:
             x = ref_rms_norm(x, self.w[f"{lp}.ffn_norm.weight"], eps)
 
             x2 = x.view(-1, t["hidden_size"])
-            scores = F.linear(x2.float(), self.w[f"{lp}.ffn.gate.weight"].float()) / float(t["gate_temp"])
+            scores = F.linear(x2.double(), self.w[f"{lp}.ffn.gate.weight"].double()).float() / float(t["gate_temp"])
             scores = F.softplus(scores).sqrt()
             bias = self.w[f"{lp}.ffn.gate.bias"].float()
             topk_idx = (scores + bias).topk(t["num_experts_per_tok"], dim=-1).indices
@@ -809,7 +819,7 @@ class RefDeepseekV41Model:
 
 
 def _build_synthetic_checkpoint(
-    out_dir: Path, seed: int, use_exl3: bool
+    out_dir: Path, seed: int, use_exl3: bool, flash_1214: bool = False
 ) -> tuple[dict, dict[str, torch.Tensor], dict[int, torch.Tensor]]:
     rng = np.random.default_rng(seed)
     torch.manual_seed(seed)
@@ -1009,11 +1019,14 @@ def _build_synthetic_checkpoint(
 
         add_dense(sh, f"{lp}.ffn.gate.weight", rand_f32((4, dim), std=0.08))
         add_dense(sh, f"{lp}.ffn.gate.bias", rand_f32((4,), std=0.1))
-        # Exercise BOTH K=1.5 (15) on L0..L2 and K=2.0 on L3..L5, matching turboderp/1.68bpw!
-        k_exp = 15 if l < 3 else 2
+        # Each pair uses the trellis width codes for gate/up and down, respectively.
+        if flash_1214:
+            k_exp, k_down = [(2, 2), (15, 25), (15, 2), (1, 2), (1, 2), (15, 2)][l]
+        else:
+            k_exp = k_down = 15 if l < 3 else 2
         for e in range(4):
             add_linear(sh, f"{lp}.ffn.experts.{e}.w1", dim, moe_inter, k_exl3=k_exp, std=0.04)
-            add_linear(sh, f"{lp}.ffn.experts.{e}.w2", moe_inter, dim, k_exl3=k_exp, std=0.04)
+            add_linear(sh, f"{lp}.ffn.experts.{e}.w2", moe_inter, dim, k_exl3=k_down, std=0.04)
             add_linear(sh, f"{lp}.ffn.experts.{e}.w3", dim, moe_inter, k_exl3=k_exp, std=0.04)
         k_sh = 4 if l < 3 else 5
         add_linear(sh, f"{lp}.ffn.shared_experts.w1", dim, moe_inter, k_exl3=k_sh, std=0.04)
@@ -1114,10 +1127,11 @@ def test_dense_prefill_and_decode_parity_against_official_reference(tmp_path: Pa
     assert plugin_tokens == ref_tokens, f"dlopen plugin tokens {plugin_tokens} != Python ref {ref_tokens}"
 
 
-def test_exl3_mul1_all_k_and_wo_a_slices_parity(tmp_path: Path):
+@pytest.mark.parametrize("flash_1214", [False, True], ids=["1017", "1214"])
+def test_exl3_mul1_all_k_and_wo_a_slices_parity(tmp_path: Path, flash_1214: bool):
     driver, plugin = _find_build_artifacts()
     ckpt_dir = tmp_path / "dsv41_exl3_tiny"
-    cfg, ref_w, engram_tbls = _build_synthetic_checkpoint(ckpt_dir, seed=168, use_exl3=True)
+    cfg, ref_w, engram_tbls = _build_synthetic_checkpoint(ckpt_dir, seed=168, use_exl3=True, flash_1214=flash_1214)
 
     # 9-token prompt crosses sliding_window=6, compress_ratio=2 remainder (9%2=1), candidate_block_size=4.
     prompt = [10, 20, 30, 40, 50, 60, 70, 80, 90]
@@ -1145,7 +1159,7 @@ def test_exl3_mul1_all_k_and_wo_a_slices_parity(tmp_path: Path):
 
     assert cpp_logits.shape == ref_logits.shape
     max_abs = float(np.max(np.abs(cpp_logits - ref_logits)))
-    assert max_abs <= 1e-3, f"EXL3 mul1 (K=1.5/2/4/5/6 + wo_a slices) max_abs_diff={max_abs:.6e} exceeds 1e-3"
+    assert max_abs <= 1e-3, f"EXL3 mul1 (routed experts + wo_a slices) max_abs_diff={max_abs:.6e} exceeds 1e-3"
     assert cpp_tokens == ref_tokens, f"EXL3 C++ tokens {cpp_tokens} != Python ref {ref_tokens}"
     assert plugin_tokens == ref_tokens, f"EXL3 dlopen plugin tokens {plugin_tokens} != Python ref {ref_tokens}"
 

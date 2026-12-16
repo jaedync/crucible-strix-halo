@@ -918,6 +918,13 @@ impl Tokenizer for NativeTokenizer {
         self.think_end_id.map(Value::Int).unwrap_or(Value::Null)
     }
 
+    fn deepseek_dsml_id(&self) -> Option<u32> {
+        match &self.kind {
+            Kind::DeepseekV41 { tokenizer } => tokenizer.dsml_id(),
+            _ => None,
+        }
+    }
+
     fn tool_start_id(&self) -> Value {
         self.tool_ids[0].map(Value::Int).unwrap_or(Value::Null)
     }

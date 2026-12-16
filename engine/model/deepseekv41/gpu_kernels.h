@@ -2,8 +2,8 @@
 // Covers: Embed+HC expand, Dense linear, RMSNorm, shifted 4-stream Hyper-Connections (Sinkhorn + pre/post),
 // adjacent-pair RoPE (fwd/inv), FP8/FP4 activation quantization, sliding-window KV ring + split-bank sparse attention
 // with attn_sink, ratio-r Compressor pooling, two-level sparse Indexer, Engram gated injection,
-// sqrtsoftplus + noaux_tc MoE gate, asymmetric clamped SwiGLU, EXL3 mul1 K in {15, 2, 25, 3, 35, 4..8} GEMV/WMMA,
-// channel-staggered K=1.5/K=2.0 MoE decode GEMV + grouped WMMA prefill, and DSpark MTP kernels.
+// sqrtsoftplus + noaux_tc MoE gate, asymmetric clamped SwiGLU, EXL3 mul1 K in {1, 15, 2, 25, 3, 35, 4..8} GEMV/WMMA,
+// channel-staggered K=1..3 MoE decode GEMV + grouped WMMA prefill, and DSpark MTP kernels.
 // Compiled with SCRATCH=0, VSPILL=0, SSPILL=0 on ROCm 10.2 gfx1151.
 #pragma once
 
@@ -18,6 +18,7 @@
 #include "../../exl3/kernels/exl3_gemm.h"
 #include "../../gfx1151/common.h"
 #include "gpu_state.h"
+#include "native_kv.h"
 #include "gpu_weights.h"
 
 namespace crucible::deepseekv41 {
@@ -1020,87 +1021,139 @@ Dsv41CompressorPoolKernel(const float* __restrict__ kv_in, const float* __restri
   }
 }
 
-// Writes `rows` window KV entries into ring buffer at `(start_pos + t) % W`, optionally snapping prior rows
-// into chronological `out_bank` before overwriting (for chunked prefill start_pos > 0, rows > 1).
+// A packed row holds the nibbles in dimension order, then the scales. The
+// unquantized CPU parity test supplies a BF16 bank instead of packed data.
+struct Dsv41KvBank {
+  const uint8_t* data;
+  bool native;
+
+  Dsv41KvBank(const uint8_t* p, bool packed) : data(p), native(packed) {}
+  Dsv41KvBank(const uint16_t* p) : data(reinterpret_cast<const uint8_t*>(p)), native(false) {}
+
+  template <bool Index>
+  __device__ __forceinline__ float Load(int row, int width, int d) const {
+    if (!native) return Dsv41Bf16BitsToF32(reinterpret_cast<const uint16_t*>(data)[size_t(row) * width + d]);
+    constexpr int group = Index ? 32 : 16;
+    const auto* p = data + size_t(row) * (width / 2 + width / group);
+    const uint8_t s = p[width / 2 + d / group];
+    const float scale = Index ? __uint_as_float(unsigned(s) << 23) : Dsv41F8E4M3FnToF32(s);
+    return Dsv41Fp4Value(p[d / 2] >> ((d & 1) * 4)) * scale;
+  }
+
+  // The WMMA kernels read aligned octets. A 32-bit load covers eight
+  // nibbles and never straddles a group boundary.
+  __device__ __forceinline__ uint4 Load8(int row, int d) const {
+    if (!native) return *reinterpret_cast<const uint4*>(data + size_t(row) * 1024 + 2 * d);
+    const auto* p = data + size_t(row) * 288;
+    const uint32_t word = *reinterpret_cast<const uint32_t*>(p + d / 2);
+    const float scale = Dsv41F8E4M3FnToF32(p[256 + d / 16]);
+    unsigned out[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const float a = Dsv41Fp4Value(word >> (8 * i)) * scale;
+      const float b = Dsv41Fp4Value(word >> (8 * i + 4)) * scale;
+      out[i] = (__float_as_uint(a) >> 16) | (__float_as_uint(b) & 0xffff0000u);
+    }
+    return make_uint4(out[0], out[1], out[2], out[3]);
+  }
+};
+
+// Each 512-wide key has 64 aligned octets. Expand once when the prefill
+// reuses the same key across many queries and head blocks.
 __global__ void __launch_bounds__(256)
-Dsv41WindowRingCopyKernel(const float* __restrict__ ring, int start_pos, int prev_len, int window_size, int head_dim,
-                          float* __restrict__ out_bank, const int* positions = nullptr) {
-  if (positions) start_pos = positions[0];
-  const int i = static_cast<int>(blockIdx.x);
-  if (i >= prev_len) return;
-  const int prev_first = start_pos - prev_len;
-  if (prev_first + i < 0) return;  // Replays right-align short histories in a fixed window.
-  const int slot = (prev_first + i) % window_size;
-  const float* src = ring + static_cast<size_t>(slot) * static_cast<size_t>(head_dim);
-  float* dst = out_bank + static_cast<size_t>(i) * static_cast<size_t>(head_dim);
-  for (int d = static_cast<int>(threadIdx.x); d < head_dim; d += 256) dst[d] = src[d];
+Dsv41ExpandPrefillKeysKernel(Dsv41KvBank bank, int rows, uint4* __restrict__ out) {
+  const size_t i = size_t(blockIdx.x) * 256 + threadIdx.x;
+  const int key = int(i / 64);
+  if (key < rows) out[i] = bank.Load8(key, (i % 64) * 8);
 }
 
-// Race-free ring write: when rows > window_size, only the trailing `keep = min(rows, window_size)` rows
-// belong in the ring buffer so every ring slot is written by at most one block.
 __global__ void __launch_bounds__(256)
-Dsv41WindowRingWriteKernel(const float* __restrict__ cur_kv, int start_pos, int rows, int window_size, int head_dim,
-                           float* __restrict__ ring, const int* positions = nullptr) {
-  if (positions) start_pos = positions[0];
-  const int keep = (rows < window_size) ? rows : window_size;
-  const int i = static_cast<int>(blockIdx.x);
-  if (i >= keep) return;
-  const int t = (rows - keep) + i;
-  const int slot = (start_pos + t) % window_size;
-  const float* src = cur_kv + static_cast<size_t>(t) * static_cast<size_t>(head_dim);
-  float* dst = ring + static_cast<size_t>(slot) * static_cast<size_t>(head_dim);
-  for (int d = static_cast<int>(threadIdx.x); d < head_dim; d += 256) dst[d] = src[d];
-}
-
-// Single-launch delta rollback save across all layers: saves ONLY the `steps` overwritten ring slots (~490 KB vs 26 MB).
-// Grid: (steps, n_layers), Block: 256.
-__global__ void __launch_bounds__(256)
-Dsv41WindowRingDeltaSaveKernel(const float* __restrict__ win_base, size_t win_layer_stride, float* __restrict__ rb_base,
-                               size_t rb_layer_stride, int start_pos, int steps, int window_size, int head_dim,
-                               const int* positions = nullptr) {
-  if (positions) start_pos = positions[0];
-  const int t = static_cast<int>(blockIdx.x);
-  const int layer = static_cast<int>(blockIdx.y);
-  if (t >= steps) return;
-  const int slot = (start_pos + t) % window_size;
-  const float* src =
-      win_base + static_cast<size_t>(layer) * win_layer_stride + static_cast<size_t>(slot) * static_cast<size_t>(head_dim);
-  float* dst =
-      rb_base + static_cast<size_t>(layer) * rb_layer_stride + static_cast<size_t>(t) * static_cast<size_t>(head_dim);
-  const int tid = static_cast<int>(threadIdx.x);
-  if ((head_dim & 3) == 0) {
-    const int n4 = head_dim >> 2;
-    const float4* s4 = reinterpret_cast<const float4*>(src);
-    float4* d4 = reinterpret_cast<float4*>(dst);
-    for (int i = tid; i < n4; i += 256) d4[i] = s4[i];
-  } else {
-    for (int d = tid; d < head_dim; d += 256) dst[d] = src[d];
+Dsv41StoreFp4Kernel(const float* __restrict__ src, uint8_t* __restrict__ dst, int rows, int width, bool index,
+                    int first, const int* positions, int ratio) {
+  const int row = blockIdx.x;
+  if (row >= rows) return;
+  if (positions) first = positions[0] / ratio;
+  const int group = index ? 32 : 16;
+  auto* out = dst + size_t(first + row) * (width / 2 + width / group);
+  for (int d = threadIdx.x; d < width; d += 256) {
+    const float v = src[size_t(row) * width + d];
+    float peak = fabsf(v);
+#pragma unroll
+    for (int step = 8; step; step >>= 1) peak = fmaxf(peak, __shfl_xor(peak, step));
+    if (index) peak = fmaxf(peak, __shfl_xor(peak, 16));
+    const uint8_t code = index ? static_cast<uint8_t>(__float_as_uint(Dsv41FastRoundPow2Scale(
+        fmaxf(peak, 6.0f * 0x1p-126f) * (1.0f / 6.0f))) >> 23) : Dsv41KvScaleCode(peak);
+    const float scale = index ? __uint_as_float(unsigned(code) << 23) : Dsv41F8E4M3FnToF32(code);
+    const unsigned x = Dsv41Fp4Code(v / scale);
+    const unsigned other = __shfl_xor(x, 1);
+    if (!(d & 1)) out[d / 2] = static_cast<uint8_t>(x | (other << 4));
+    if (!(d % group)) out[width / 2 + d / group] = code;
   }
 }
 
-// Single-launch delta rollback restore across all layers: restores ONLY rejected slots [keep_steps..steps-1].
-// Grid: (steps - keep_steps, n_layers), Block: 256.
 __global__ void __launch_bounds__(256)
-Dsv41WindowRingDeltaRestoreKernel(float* __restrict__ win_base, size_t win_layer_stride,
-                                  const float* __restrict__ rb_base, size_t rb_layer_stride, int saved_pos,
-                                  int keep_steps, int steps, int window_size, int head_dim) {
-  const int j = static_cast<int>(blockIdx.x);
-  const int layer = static_cast<int>(blockIdx.y);
-  const int t = keep_steps + j;
-  if (t >= steps) return;
-  const int slot = (saved_pos + t) % window_size;
-  const float* src =
-      rb_base + static_cast<size_t>(layer) * rb_layer_stride + static_cast<size_t>(t) * static_cast<size_t>(head_dim);
-  float* dst =
-      win_base + static_cast<size_t>(layer) * win_layer_stride + static_cast<size_t>(slot) * static_cast<size_t>(head_dim);
-  const int tid = static_cast<int>(threadIdx.x);
-  if ((head_dim & 3) == 0) {
-    const int n4 = head_dim >> 2;
-    const float4* s4 = reinterpret_cast<const float4*>(src);
-    float4* d4 = reinterpret_cast<float4*>(dst);
-    for (int i = tid; i < n4; i += 256) d4[i] = s4[i];
-  } else {
-    for (int d = tid; d < head_dim; d += 256) dst[d] = src[d];
+Dsv41WindowRingCopyKernel(const uint8_t* __restrict__ ring, int start_pos, int prev_len, int window_size,
+                          int width, float* __restrict__ bank, bool native, const int* positions) {
+  if (positions) start_pos = positions[0];
+  const int i = blockIdx.x;
+  const int pos = start_pos - prev_len + i;
+  if (pos < 0) return;  // Replays right-align short histories in a fixed window.
+  const int stride = native ? width + width / 32 : 2 * width;
+  const auto* p = ring + size_t(pos % window_size) * stride;
+  for (int d = threadIdx.x; d < width; d += 256) {
+    bank[size_t(i) * width + d] = native
+        ? Dsv41F8E4M3FnToF32(p[d]) * __uint_as_float(unsigned(p[width + d / 32]) << 23)
+        : Dsv41Bf16BitsToF32(reinterpret_cast<const uint16_t*>(p)[d]);
+  }
+}
+
+// Quantize each row once. Even rows too old for the ring contribute to
+// attention in this chunk. Only the final W blocks may write a ring slot.
+__global__ void __launch_bounds__(256)
+Dsv41WindowRingWriteKernel(float* __restrict__ cur, int start_pos, int rows, int window_size, int width,
+                           uint8_t* __restrict__ ring, bool native, const int* positions,
+                           uint8_t* __restrict__ steps) {
+  if (positions) start_pos = positions[0];
+  const int t = blockIdx.x;
+  const int stride = native ? width + width / 32 : 2 * width;
+  auto* out = ring + size_t((start_pos + t) % window_size) * stride;
+  float* x = cur + size_t(t) * width;
+  const bool keep = t >= rows - window_size;
+  if (steps) steps += size_t(t) * stride;
+  for (int d = threadIdx.x; d < width; d += 256) {
+    if (!native) {
+      const uint16_t bits = Dsv41F32ToBf16Bits(x[d]);
+      if (keep) reinterpret_cast<uint16_t*>(out)[d] = bits;
+      if (steps) reinterpret_cast<uint16_t*>(steps)[d] = bits;
+      continue;
+    }
+    const float amax = fmaxf(1e-4f, Dsv41WaveMax(fabsf(x[d])));
+    const float scale = Dsv41FastRoundPow2Scale(amax * (1.0f / 448.0f));
+    const uint8_t v = Dsv41F32ToF8E4M3Fn(fminf(fmaxf(x[d] / scale, -448.f), 448.f));
+    x[d] = Dsv41F8E4M3FnToF32(v) * scale;
+    if (keep) out[d] = v;
+    if (steps) steps[d] = v;
+    if (!(d & 31)) {
+      const uint8_t e = static_cast<uint8_t>(__float_as_uint(scale) >> 23);
+      if (keep) out[width + d / 32] = e;
+      if (steps) steps[width + d / 32] = e;
+    }
+  }
+}
+
+// Save and restore bytes, not decoded floats. For a multi-wrap replay the
+// caller selects the final W accepted rows of the saved step log.
+template <bool Save>
+__global__ void __launch_bounds__(256)
+Dsv41RingDeltaKernel(uint8_t* win, size_t win_stride, uint8_t* backup, size_t backup_stride, int start,
+                     int first, int window, int row_bytes, const int* positions = nullptr) {
+  if (positions) start = positions[0];
+  const int t = first + blockIdx.x;
+  win += blockIdx.y * win_stride + size_t((start + t) % window) * row_bytes;
+  backup += blockIdx.y * backup_stride + size_t(t) * row_bytes;
+  for (int i = threadIdx.x; i < row_bytes; i += 256) {
+    if constexpr (Save) backup[i] = win[i];
+    else win[i] = backup[i];
   }
 }
 
@@ -1162,10 +1215,10 @@ Dsv41SparseAttnKernel(const float* __restrict__ q, const float* __restrict__ kv_
 }
 
 // Zero-copy split-bank sparse attention: kv_idx < win_bank_len reads FP32 win_bank,
-// else reads compact BF16 comp_bank[kv_idx - win_bank_len].
+// else reads packed FP4 comp_bank[kv_idx - win_bank_len].
 __global__ void __launch_bounds__(256)
 Dsv41SparseAttnSplitKernel(const float* __restrict__ q, const float* __restrict__ win_bank, int win_bank_len,
-                           const uint16_t* __restrict__ comp_bank, const float* __restrict__ attn_sink,
+                           Dsv41KvBank comp_bank, const float* __restrict__ attn_sink,
                            const int* __restrict__ topk_idxs, int rows, int n_heads, int head_dim, int n_topk,
                            float scale, int round_bf16, float* __restrict__ out, const int* live_count = nullptr) {
   if (live_count) n_topk = *live_count;
@@ -1194,11 +1247,9 @@ Dsv41SparseAttnSplitKernel(const float* __restrict__ q, const float* __restrict_
     if (kv_idx < 0) continue;
     const bool from_win = (kv_idx < win_bank_len);
     const float* kv_f32 = from_win ? (win_bank + static_cast<size_t>(kv_idx) * static_cast<size_t>(head_dim)) : nullptr;
-    const uint16_t* kv_bf =
-        from_win ? nullptr : (comp_bank + static_cast<size_t>(kv_idx - win_bank_len) * static_cast<size_t>(head_dim));
     float part = 0.0f;
     for (int d = static_cast<int>(threadIdx.x); d < head_dim; d += 256) {
-      const float kv_val = from_win ? kv_f32[d] : Dsv41Bf16BitsToF32(kv_bf[d]);
+      const float kv_val = from_win ? kv_f32[d] : comp_bank.Load<false>(kv_idx - win_bank_len, head_dim, d);
       part = fmaf(s_q[d], kv_val, part);
     }
     const float score = Dsv41BlockSum256(part, s_red) * scale;
@@ -1208,7 +1259,7 @@ Dsv41SparseAttnSplitKernel(const float* __restrict__ q, const float* __restrict_
     sum_exp = sum_exp * corr + w;
     max_s = new_max;
     for (int d = static_cast<int>(threadIdx.x); d < head_dim; d += 256) {
-      const float kv_val = from_win ? kv_f32[d] : Dsv41Bf16BitsToF32(kv_bf[d]);
+      const float kv_val = from_win ? kv_f32[d] : comp_bank.Load<false>(kv_idx - win_bank_len, head_dim, d);
       s_acc[d] = fmaf(w, kv_val, s_acc[d] * corr);
     }
     __syncthreads();
@@ -1229,10 +1280,10 @@ __host__ __device__ constexpr size_t Dsv41SparseHeadOffset(int row, int n_heads,
 
 // For long prefill batches, two sets of eight waves share each 32-token KV tile.
 // Move Q from LDS to registers for that tile so the block stays below 64 KiB.
-template <int BH = 16, bool Prefill = false>
+template <int BH = 16, bool Prefill = false, bool Expanded = false>
 __global__ void __launch_bounds__(BH * 16)
 Dsv41SparseAttnSplitWmmaKernel(const float* __restrict__ q, const float* __restrict__ win_bank, int win_bank_len,
-                               const uint16_t* __restrict__ comp_bank, const float* __restrict__ attn_sink,
+                               Dsv41KvBank comp_bank, const float* __restrict__ attn_sink,
                                const int* __restrict__ topk_idxs, int rows, int n_heads, int head_dim, int n_topk,
                                float scale, int round_bf16, float* __restrict__ out, const int* live_count = nullptr) {
   if (live_count) n_topk = *live_count;
@@ -1346,7 +1397,7 @@ Dsv41SparseAttnSplitWmmaKernel(const float* __restrict__ q, const float* __restr
       if (tid < BC) all_idx[tid] = tid < nk ? idxs[s0 + tid] : -1;
       sync();
     }
-    // Load 32 KV vectors (8 BF16s per uint4) from split-bank (win_bank FP32 or comp_bank BF16).
+    // Load 32 KV vectors (8 BF16s per uint4) from split-bank (win_bank FP32 or comp_bank FP4).
 #pragma clang loop unroll_count(Prefill ? 4 : 1)
     for (int i = tid; i < BC * (R / 8); i += BH * 16) {
       const int c = i >> 6;
@@ -1369,9 +1420,12 @@ Dsv41SparseAttnSplitWmmaKernel(const float* __restrict__ q, const float* __restr
                               (static_cast<uint32_t>(Dsv41F32ToBf16Bits(v1.w)) << 16);
           *dst4 = make_uint4(p0, p1, p2, p3);
         } else {
-          const uint4* cp = reinterpret_cast<const uint4*>(
-              comp_bank + static_cast<size_t>(kv_idx - win_bank_len) * static_cast<size_t>(R) + static_cast<size_t>(r));
-          *dst4 = *cp;
+          if constexpr (Expanded) {
+            const size_t offset = size_t(kv_idx - win_bank_len) * (R / 8) + r / 8;
+            *dst4 = reinterpret_cast<const uint4*>(comp_bank.data)[offset];
+          } else {
+            *dst4 = comp_bank.Load8(kv_idx - win_bank_len, r);
+          }
         }
       } else {
         *dst4 = make_uint4(0u, 0u, 0u, 0u);
@@ -1755,7 +1809,7 @@ Dsv41RadixTopKSelectKernel(const float* __restrict__ scores, const int* __restri
 
 __global__ void __launch_bounds__(256)
 Dsv41IndexerScoreKernel(const float* __restrict__ q_idx, const float* __restrict__ head_w,
-                        const uint16_t* __restrict__ k_cache, const int* __restrict__ comp_lens,
+                        Dsv41KvBank k_cache, const int* __restrict__ comp_lens,
                         const uint8_t* __restrict__ cand_mask, int rows, int end_comp, int n_heads, int head_dim,
                         float w_scale, float* __restrict__ out_scores) {
   const int row = static_cast<int>(blockIdx.y);
@@ -1771,7 +1825,6 @@ Dsv41IndexerScoreKernel(const float* __restrict__ q_idx, const float* __restrict
   __shared__ float s_red[8];
   const float* qr = q_idx + static_cast<size_t>(row) * static_cast<size_t>(n_heads * head_dim);
   const float* wr = head_w + static_cast<size_t>(row) * static_cast<size_t>(n_heads);
-  const uint16_t* kc = k_cache + static_cast<size_t>(c) * static_cast<size_t>(head_dim);
 
   float acc = 0.0f;
   const int lane = threadIdx.x & 31;
@@ -1779,7 +1832,7 @@ Dsv41IndexerScoreKernel(const float* __restrict__ q_idx, const float* __restrict
   for (int h = wave; h < n_heads; h += 8) {
     const float* qh = qr + static_cast<size_t>(h) * static_cast<size_t>(head_dim);
     float dot = 0.0f;
-    for (int d = lane; d < head_dim; d += 32) dot = fmaf(qh[d], Dsv41Bf16BitsToF32(kc[d]), dot);
+    for (int d = lane; d < head_dim; d += 32) dot = fmaf(qh[d], k_cache.Load<true>(c, head_dim, d), dot);
     dot = Dsv41WaveSum(dot);
     if (lane == 0 && dot > 0.0f) acc = fmaf(dot, wr[h] * w_scale, acc);
   }
@@ -2138,8 +2191,8 @@ Dsv41MoeReduceAddKernel(const float* __restrict__ exp_out, const float* __restri
 }
 
 // ---------------------------------------------------------------------------
-// 9. EXL3 mul1 Input/Output Transforms, Decode GEMV (K=1.5..8), Prefill WMMA,
-//    Channel-Staggered Fused K=1.5/K=2.0 MoE GEMV, and Grouped MoE WMMA
+// 9. EXL3 mul1 Input/Output Transforms, Decode GEMV (K=1..8), Prefill WMMA,
+//    Channel-Staggered Fused K=1..3 MoE GEMV, and Grouped MoE WMMA
 //    (reuses engine/exl3/ with ZERO format-seam violations!)
 // ---------------------------------------------------------------------------
 
@@ -2746,7 +2799,7 @@ Dsv41Exl3PairOutTransformKernel(const float* __restrict__ part_a, const __half* 
   }
 }
 
-// Multi-row exact EXL3 mul1 GEMV supporting K=15 (1.5 bpw), 2, 25, 3, 35, 4, 5, 6, 7, 8.
+// Multi-row exact EXL3 mul1 GEMV supporting K=1, 15 (1.5 bpw), 2, 25, 3, 35, 4, 5, 6, 7, 8.
 // Processes a = 0..A-1 in strict ascending order for 0-ULP parity across rows == 1 and verify batches (exact mode).
 // Grid: (out_dim / 128, rows), Block: 256 (8 waves, 16 output cols per wave).
 template <int K>
@@ -2800,7 +2853,7 @@ Dsv41Exl3GemvKernel(const uint32_t* __restrict__ tiles, const __half* __restrict
   }
 }
 
-// Multi-row EXL3 mul1 WMMA prefill GEMM (RM=2, 32 rows x 64 cols per block, K=15, 2, 25, 3, 35, 4..8).
+// Multi-row EXL3 mul1 WMMA prefill GEMM (RM=2, 32 rows x 64 cols per block, K=1, 15, 2, 25, 3, 35, 4..8).
 template <int K>
 __global__ void __launch_bounds__(128)
 Dsv41Exl3PrefillGemmKernel(const uint32_t* __restrict__ tiles, const __half* __restrict__ xh, int in_dim, int out_dim,
@@ -2828,7 +2881,7 @@ Dsv41Exl3PrefillGemmKernel(const uint32_t* __restrict__ tiles, const __half* __r
   crucible::Exl3GemmBody<K, 2, true, false, 2, false, false, true, false>(j, it, ws);
 }
 
-// Exact MoE EXL3 GEMV over device-resident experts[ids[slot]] for K in {15, 2, 25, 3, 35, 4..8}.
+// Exact MoE EXL3 GEMV over device-resident experts[ids[slot]] for K in {1, 15, 2, 25, 3, 35, 4..8}.
 // Strict ascending a = 0..A-1 accumulation order: 0-ULP contract under exact mode!
 // Grid: (out_dim / 128, min(total_slots * (is_down ? 1 : 2), 65535)), Block: 256 (grid-strided over y).
 template <int K>
@@ -2928,7 +2981,36 @@ Dsv41MoeGroupSmallRowsKernel(const int* __restrict__ ids, int total_slots, Dsv41
   *d_n_unique = n_unique;
 }
 
-// Low-VGPR high-occupancy K-split coalesced MoE GEMV for decode (rows == 1, K in {15, 2}).
+#if defined(__HIP_DEVICE_COMPILE__)
+// Eight consecutive tiles span 2..6 cache lines. Load whole lines without
+// crossing the end of a split, including the odd line of a half-bit width.
+template <int K>
+struct Dsv41MoeChunk {
+  static_assert(Dsv41MoeWidths::FastWidth(K));
+  static constexpr int lines = 8 * crucible::TileDwords(K) / 32;
+  using Pair = uint32_t __attribute__((ext_vector_type(2)));
+  using Quad = uint32_t __attribute__((ext_vector_type(4)));
+  Quad first;
+  Pair pair;
+  uint32_t tail;
+
+  __device__ __forceinline__ void Load(__amdgpu_buffer_rsrc_t rs, int lane, int chunk) {
+    const int offset = chunk * lines * 128;
+    if constexpr (lines >= 4) first = __builtin_amdgcn_raw_buffer_load_b128(rs, lane * 16, offset, 4);
+    if constexpr (lines < 4 || lines == 6)
+      pair = __builtin_amdgcn_raw_buffer_load_b64(rs, (lines == 6 ? 512 : 0) + lane * 8, offset, 4);
+    if constexpr (lines % 2) tail = __builtin_amdgcn_raw_buffer_load_b32(rs, (lines - 1) * 128 + lane * 4, offset, 4);
+  }
+
+  __device__ __forceinline__ void Store(uint32_t* dst, int lane) const {
+    if constexpr (lines >= 4) reinterpret_cast<Quad*>(dst)[lane] = first;
+    if constexpr (lines < 4 || lines == 6) reinterpret_cast<Pair*>(dst)[(lines == 6 ? 64 : 0) + lane] = pair;
+    if constexpr (lines % 2) dst[(lines - 1) * 32 + lane] = tail;
+  }
+};
+#endif
+
+// Low-VGPR high-occupancy K-split coalesced MoE GEMV for decode (rows == 1, K=1..3).
 // Direct 3D grid (out_dim/128, n_mat * S, total_slots), Block: 256, ~30 VGPRs -> 4 WGs/CU = 32 waves/CU, SCRATCH=0!
 template <int K>
 __global__ void __launch_bounds__(256)
@@ -2936,11 +3018,9 @@ Dsv41MoeFastGemvR1Kernel(const Dsv41DeviceExpert* __restrict__ experts, const in
                          const __half* __restrict__ xh_a, const __half* __restrict__ xh_b, int in_dim, int out_dim,
                          int S, int is_down, float* __restrict__ part_a, float* __restrict__ part_b) {
 #if defined(__HIP_DEVICE_COMPILE__)
-  static_assert(K == 15 || K == 2);
   constexpr int kT = crucible::TileDwords(K);  // 12 for K=1.5, 16 for K=2.0
   constexpr int kChunk = 8;
   constexpr int kChunkDwords = kChunk * kT;    // 96 (K=1.5) or 128 (K=2.0)
-  constexpr int kChunkBytes = kChunkDwords * 4;
   constexpr int kXChunkDwords = kChunk * 8;    // 64 dwords = 32 * uint2
   alignas(16) __shared__ uint32_t s_wt[8 * kChunkDwords];
   alignas(16) __shared__ uint32_t s_xs[8 * kXChunkDwords];
@@ -2972,7 +3052,6 @@ Dsv41MoeFastGemvR1Kernel(const Dsv41DeviceExpert* __restrict__ experts, const in
   const int d0 = win.d0;
   const int d1 = (win.d0 + 1) % kT;
 
-  using B128u4 = uint32_t __attribute__((ext_vector_type(4)));
   using B64u2 = uint32_t __attribute__((ext_vector_type(2)));
   uint32_t* wt_wave = s_wt + wave * kChunkDwords;
   uint32_t* xs_wave = s_xs + wave * kXChunkDwords;
@@ -2990,27 +3069,10 @@ Dsv41MoeFastGemvR1Kernel(const Dsv41DeviceExpert* __restrict__ experts, const in
     return v;
   };
 
-  B128u4 pf_k2;
-  uint32_t pf_k15_0, pf_k15_1, pf_k15_2;
-  auto load_chunk = [&](int cc) {
-    const int so = cc * kChunkBytes;
-    if constexpr (K == 2) {
-      pf_k2 = __builtin_amdgcn_raw_buffer_load_b128(rs, lane * 16, so, 4);
-    } else {
-      // 3 exact 128-byte coalesced cache lines for K=1.5 (384 bytes/chunk).
-      pf_k15_0 = __builtin_amdgcn_raw_buffer_load_b32(rs, lane * 4, so, 4);
-      pf_k15_1 = __builtin_amdgcn_raw_buffer_load_b32(rs, (32 + lane) * 4, so, 4);
-      pf_k15_2 = __builtin_amdgcn_raw_buffer_load_b32(rs, (64 + lane) * 4, so, 4);
-    }
-  };
+  Dsv41MoeChunk<K> chunk;
+  auto load_chunk = [&](int cc) { chunk.Load(rs, lane, cc); };
   auto store_chunk_and_xs = [&](int cc) {
-    if constexpr (K == 2) {
-      reinterpret_cast<B128u4*>(wt_wave)[lane] = pf_k2;
-    } else {
-      wt_wave[lane] = pf_k15_0;
-      wt_wave[32 + lane] = pf_k15_1;
-      wt_wave[64 + lane] = pf_k15_2;
-    }
+    chunk.Store(wt_wave, lane);
     const size_t xbase = static_cast<size_t>(a0 + (cc << 3)) * 8u;
     reinterpret_cast<B64u2*>(xs_wave)[lane] = reinterpret_cast<const B64u2*>(xg + xbase)[lane];
     crucible::GemmWaveSync();
@@ -3054,7 +3116,7 @@ Dsv41MoeFastGemvR1Kernel(const Dsv41DeviceExpert* __restrict__ experts, const in
 #endif
 }
 
-// On-GPU expert-deduplicated multi-row (rows = 2..8) K-split coalesced MoE GEMV (K in {15, 2}, ZERO host sync!).
+// On-GPU expert-deduplicated multi-row (rows = 2..8) K-split coalesced MoE GEMV (K=1..3, ZERO host sync!).
 // Loads each unique active expert's weight tiles ONCE from DRAM and reuses decoded P[0..3] across all 1..8 slots in bucket.
 // Grid: (out_dim/128, n_mat * S, max_buckets), Block: 256. SCRATCH=0.
 template <int K>
@@ -3065,7 +3127,6 @@ Dsv41MoeFastGemvMultiKernel(const Dsv41DeviceExpert* __restrict__ experts,
                             int in_dim, int out_dim, int S, int is_down, float* __restrict__ part_a,
                             float* __restrict__ part_b) {
 #if defined(__HIP_DEVICE_COMPILE__)
-  static_assert(K == 15 || K == 2);
   const int bi = static_cast<int>(blockIdx.z);
   const int n_unique = __builtin_amdgcn_readfirstlane(*d_n_unique);
   if (bi >= n_unique) return;
@@ -3086,7 +3147,6 @@ Dsv41MoeFastGemvMultiKernel(const Dsv41DeviceExpert* __restrict__ experts,
   constexpr int kT = crucible::TileDwords(K);
   constexpr int kChunk = 8;
   constexpr int kChunkDwords = kChunk * kT;
-  constexpr int kChunkBytes = kChunkDwords * 4;
   constexpr int kXChunkDwords = kChunk * 8;
   alignas(16) __shared__ uint32_t s_wt[8 * kChunkDwords];
   alignas(16) __shared__ uint32_t s_xs[8 * 8 * kXChunkDwords];  // 16 KiB (8 waves x up to 8 slots)
@@ -3106,7 +3166,6 @@ Dsv41MoeFastGemvMultiKernel(const Dsv41DeviceExpert* __restrict__ experts,
   const int d0 = win.d0;
   const int d1 = (win.d0 + 1) % kT;
 
-  using B128u4 = uint32_t __attribute__((ext_vector_type(4)));
   using B64u2 = uint32_t __attribute__((ext_vector_type(2)));
   uint32_t* wt_wave = s_wt + wave * kChunkDwords;
   uint32_t* xs_wave = s_xs + wave * (8 * kXChunkDwords);
@@ -3124,26 +3183,10 @@ Dsv41MoeFastGemvMultiKernel(const Dsv41DeviceExpert* __restrict__ experts,
     return v;
   };
 
-  B128u4 pf_k2;
-  uint32_t pf_k15_0, pf_k15_1, pf_k15_2;
-  auto load_chunk = [&](int cc) {
-    const int so = cc * kChunkBytes;
-    if constexpr (K == 2) {
-      pf_k2 = __builtin_amdgcn_raw_buffer_load_b128(rs, lane * 16, so, 4);
-    } else {
-      pf_k15_0 = __builtin_amdgcn_raw_buffer_load_b32(rs, lane * 4, so, 4);
-      pf_k15_1 = __builtin_amdgcn_raw_buffer_load_b32(rs, (32 + lane) * 4, so, 4);
-      pf_k15_2 = __builtin_amdgcn_raw_buffer_load_b32(rs, (64 + lane) * 4, so, 4);
-    }
-  };
+  Dsv41MoeChunk<K> chunk;
+  auto load_chunk = [&](int cc) { chunk.Load(rs, lane, cc); };
   auto store_wt = [&]() {
-    if constexpr (K == 2) {
-      reinterpret_cast<B128u4*>(wt_wave)[lane] = pf_k2;
-    } else {
-      wt_wave[lane] = pf_k15_0;
-      wt_wave[32 + lane] = pf_k15_1;
-      wt_wave[64 + lane] = pf_k15_2;
-    }
+    chunk.Store(wt_wave, lane);
   };
 
   float* part_s = ((z == 0) ? part_a : part_b) +
@@ -3260,13 +3303,12 @@ __global__ void __launch_bounds__(256) Dsv41VerifyExpertKernel(
     const int* ids, int slots,
     const __half* xh_a, const __half* xh_b, int in_dim, int out_dim, int is_down, float* out_a, float* out_b) {
 #if defined(__HIP_DEVICE_COMPILE__)
-  static_assert(K == 15 || K == 2);
   constexpr int R_MAX = Split ? 1 : 6, kT = crucible::TileDwords(K), kChunk = 8;
-  constexpr int kChunkDw = kChunk * kT, kBytes = kChunkDw * 4;
-  static_assert(8 * kChunkDw >= R_MAX * 128);
-  using Words4 = uint32_t __attribute__((ext_vector_type(4)));
+  constexpr int kChunkDw = kChunk * kT;
+  // Reuse the weight buffer for the output WHT. K=1 needs more space for six rows than for eight waves of weights.
+  constexpr int lds_words = 8 * kChunkDw > R_MAX * 128 ? 8 * kChunkDw : R_MAX * 128;
   using Words2 = uint32_t __attribute__((ext_vector_type(2)));
-  alignas(16) __shared__ uint32_t s_wt[8 * kChunkDw];
+  alignas(16) __shared__ uint32_t s_wt[lds_words];
   alignas(16) __shared__ uint32_t s_xs[8 * R_MAX * 64];
   const int tid = static_cast<int>(threadIdx.x);
   const int lane = tid & 31;
@@ -3320,25 +3362,10 @@ __global__ void __launch_bounds__(256) Dsv41VerifyExpertKernel(
                                   (wave * 3 + grp * 5 + z * 7 + e * 3 + split) % n_chunks) : 0;
     auto chunk_at = [&](int i) { return i + phase < n_chunks ? i + phase : i + phase - n_chunks; };
 
-    Words4 whole;
-    Words2 lo;
-    uint32_t hi;
-    auto load_w = [&](int chunk) {
-      const int so = chunk * kBytes;
-      if constexpr (K == 2) {
-        whole = __builtin_amdgcn_raw_buffer_load_b128(rs, lane * 16, so, 4);
-      } else {
-        lo = __builtin_amdgcn_raw_buffer_load_b64(rs, lane * 8, so, 4);
-        hi = __builtin_amdgcn_raw_buffer_load_b32(rs, 256 + lane * 4, so, 4);
-      }
-    };
+    Dsv41MoeChunk<K> weights;
+    auto load_w = [&](int chunk) { weights.Load(rs, lane, chunk); };
     auto store_chunk = [&](int cc) {
-      if constexpr (K == 2) {
-        reinterpret_cast<Words4*>(wt_wave)[lane] = whole;
-      } else {
-        reinterpret_cast<Words2*>(wt_wave)[lane] = lo;
-        wt_wave[64 + lane] = hi;
-      }
+      weights.Store(wt_wave, lane);
       const size_t dbase = static_cast<size_t>(offset) * 8 + cc * 64 + lane * 2;
 #pragma unroll
       for (int r = 0; r < R_MAX; ++r) {
