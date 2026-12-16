@@ -6,9 +6,41 @@ These results come from one test machine, a Framework Desktop with a Ryzen AI Ma
 The GPU is a Radeon 8060S, gfx1151, with 40 compute units.
 [Calibration](CALIBRATION.md) records the measured limits and host setup.
 
-The [README](../README.md) shows the v0.44.28 four-family sweep and the v0.44.30 DeepSeek measurements.
+The [README](../README.md) shows the v0.44.28 four-family sweep and the v0.44.30 DeepSeek 1017 measurements.
+The v0.44.31 DeepSeek 1214 results are in the section below.
 The [four-family sweep](#unified-v04428-sweep) includes concurrent requests. DeepSeek uses one stream and longer inputs.
 Compare rates only for the same prompts, pack, settings and stream count. Some earlier tables cite commits from private development branches.
+
+## DeepSeek-V4.1-Flash v0.44.31
+
+We measured the MIT `tekosML/DeepSeek-V4.1-Flash-1214-EXL3-1.60bpw` checkpoint (commit `4c50e518`) on the 128 GB Radeon 8060S with ROCm 10.2.
+Each table gives medians across five paired trials in alternating order with one stream and 2,048 prefill rows.
+The performance profile used 120 W sustained and 140 W boost limits.
+
+| Decode | Tokens/s | Passes/s | Tokens/pass | Clock (MHz) | Power (W) |
+|---|---:|---:|---:|---:|---:|
+| Greedy AR | 20.68 | 20.68 | 1.00 | 2,862 | 119.2 |
+| Greedy DSpark 5 | 31.42 | 10.54 | 2.98 | 2,876 | 130.5 |
+| Sampled AR | 19.47 | 19.47 | 1.00 | 2,861 | 120.0 |
+| Sampled DSpark 5 | 25.71 | 9.96 | 2.77 | 2,802 | 131.1 |
+
+Each decode trial combined two 80-token replies and excluded the first token.
+Sampling used temperature 1.0 and top-p 1.0.
+Median paired changes for DSpark 5 against AR were +51.63% greedy (39.92% draft acceptance) and +32.09% sampled (33.40% acceptance).
+In default fast-math mode, greedy AR and DSpark 5 diverged on all 10 paired 80-token replies (matching at 420 of 800 positions).
+In exact mode (`CRUCIBLE_EXACT=1`), AR and DSpark 5 matched 4,136,960 logits at 0 ULP and all 14 rollback lengths.
+
+| Cold input | AR prefill (tok/s) | DSpark 5 prefill (tok/s) | Paired change | Clock (MHz), AR / DSpark 5 | Power (W), AR / DSpark 5 |
+|---:|---:|---:|---:|---:|---:|
+| 2,048 | 849.47 | 850.97 | +0.75% | 2,707 / 2,735 | 133.9 / 133.1 |
+| 8,192 | 923.27 | 921.39 | -0.11% | 2,731 / 2,734 | 131.9 / 131.5 |
+| 16,384 | 930.30 | 929.36 | -0.06% | 2,727 / 2,728 | 131.5 / 131.5 |
+| 65,536 | 894.31 | 899.94 | +0.06% | 2,717 / 2,733 | 130.0 / 131.8 |
+
+On 1214, live 262,144-token passkey retrieval returned `61546638` from offset 65,536 and reached 262,191 KV positions (711.95 tok/s prefill, 14.23 tok/s decode).
+A 1,048,576-token slot allocated 897.09 MiB (including rollback and host history) and left 8.88 GiB of free HIP memory.
+In a four-turn Engram cache test on 1214, the 254 MiB host row cache reached an 81.37% hit rate.
+On 1017, the native FP4/FP8 KV tier matched BF16 KV with 0.0 mean and max KL across 512 continuation rows at 8K and 24K.
 
 ## DeepSeek-V4.1-Flash v0.44.30
 
