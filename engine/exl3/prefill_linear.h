@@ -7,6 +7,7 @@
 #include "kernels/exl3_gemm.h"
 #include "../switches.h"
 #include <algorithm>
+#include <atomic>
 #include <type_traits>
 #include <vector>
 
@@ -336,6 +337,7 @@ template<int K,int RM,int NB,bool EARLY_A=true,bool SKIP=true,bool ORDER=SKIP,bo
 // fp32 partial never goes to memory. Results are bitwise equal to the GEMM
 // plus LinOutKernel. Needs O % 128 == 0 (PrefillLinear::Build checks it).
 constexpr int kFusedWaves = 8, kFusedPad = 16 * kFusedWaves + 4;
+static_assert(16 * kFusedWaves == kPrefillFusedOutAlign, "fusable output alignment (prefill_items.h)");
 // NB column tiles per wave (PrefillWideBody), 8 / NB waves per block.
 // K6 instantiations take only K6 jobs: a K6 branch next to K3..5 makes the
 // K3..5 code spill (544 B scratch at RM8 NB2).
@@ -936,6 +938,12 @@ struct PrefillLinear {
   bool k6 = false;           // every job has K6 (fused output kernels take one width class)
   bool split = false;        // K6 and K3..5 jobs: one fused launch per width class
   int wide = 0;              // 7 or 8: every job has that width (PrefillGemmOutWideKernel)
+  // Wide-mixed fused group (Vemloir Flash-Next: QSA q K6, k, v, indexer K8):
+  // items are bucketed by PrefillClassRuns and Run issues one fused launch
+  // per non-empty class run. 0 outside that case; the half path stays off
+  // there (its gate rejects a wide-mixed group).
+  int nruns = 0;
+  PrefillClassRun runs[4];
   // Half path (prefill_half.h): each Run decodes the group's tiles once into `wcopy`, then one
   // fp16 GEMM launch covers every job. Same bytes as the fused EXL3 kernels.
   bool half = false;
@@ -969,18 +977,19 @@ struct PrefillLinear {
              __half* wcopy_dst = nullptr, size_t wcopy_cap = 0) {
     size_t po = 0, xo = 0;
     nin = 0;
+    nruns = 0;
     shape = g; repack = g.packed ? repack_dst : nullptr; front = false;
-    bool fusable = g.packed;
-    for (const LinJob& job : source) fusable = fusable && job.O % (16 * kFusedWaves) == 0;
-    std::vector<int> widths;
-    for (const LinJob& job : source) widths.push_back(job.K);
+    std::vector<int> widths, outs;
+    for (const LinJob& job : source) { widths.push_back(job.K); outs.push_back(job.O); }
+    const bool fusable = PrefillGroupFusable(g.packed, outs.data(), (int)outs.size());
     const PrefillFusedClasses classes = PrefillFusedClassesOf(widths.data(), (int)widths.size(), fusable);
     fused = classes.fused; k6 = classes.k6; split = classes.split;
     wide = PrefillWideKOf(widths.data(), (int)widths.size());
-    if (wide < 0 || (wide > 0 && !fused)) {
-      std::fprintf(stderr,"prefill GEMM: K7 and K8 need groups of one width with the fused packed GEMM\n");
+    if (wide != 0 && !fused) {
+      std::fprintf(stderr,"prefill GEMM: K7 and K8 need the fused packed GEMM\n");
       std::exit(2);
     }
+    if (wide < 0) split = false;  // the class runs cover the split role
     const int step = fused ? kFusedWaves : 4;
     // Packed input transforms derive their items (PrefillInItem) when every
     // job has the same R and I; LinInKernel and mixed groups read a list.
@@ -1024,6 +1033,23 @@ struct PrefillLinear {
     count6 = split ? (int)(std::stable_partition(gi.begin(), gi.end(), [&](const Exl3GemmItem& it) {
       return source[it.job].K == 6;
     }) - gi.begin()) : 0;
+    // A wide-mixed fused group runs one fused launch per width class. Items
+    // are disjoint tiles, so the bucket order changes no output.
+    if (wide < 0) {
+      std::vector<int> item_k(gi.size());
+      for (size_t i = 0; i < gi.size(); ++i) item_k[i] = source[gi[i].job].K;
+      const std::vector<int> perm = PrefillClassRuns(item_k.data(), (int)gi.size(), runs);
+      std::vector<Exl3GemmItem> bucketed(gi.size());
+      for (size_t i = 0; i < perm.size(); ++i) bucketed[i] = gi[perm[i]];
+      gi.swap(bucketed);
+      nruns = 0;
+      for (int r = 0; r < 4; ++r)
+        if (runs[r].count > 0) runs[nruns++] = runs[r];
+      static std::atomic<bool> mixed_logged{false};
+      if (!mixed_logged.exchange(true)) {
+        std::fprintf(stderr, "prefill GEMM: wide-mixed group, %d fused launches per run\n", nruns);
+      }
+    }
     if (po > partial_cap || xo > xh_cap || (repack && (source.size() != 1 || source[0].I % 128))) {
       std::fprintf(stderr,"prefill linear workspace is too small\n"); std::exit(1);
     }
@@ -1109,6 +1135,32 @@ struct PrefillLinear {
     }
     mark("lin_in");
     if (fused && transform_output) {
+      if (nruns) {
+        for (int i = 0; i < nruns; ++i) {
+          const PrefillClassRun& rn = runs[i];
+          if (rn.k >= 7) {
+#ifdef MODULAR_BUILD
+            if constexpr (sizeof...(EPI) == 0)
+              LaunchPrefillGemmOutWideModular(rn.k, shape.rm, front, linear, gemm, items + rn.off, rn.count);
+            else
+              LaunchPrefillGemmOutWideWithEpi(rn.k, shape.rm, front, linear, gemm, items + rn.off, rn.count, epi...);
+#else
+            LaunchPrefillGemmOutWide(rn.k, shape.rm, front, linear, gemm, items + rn.off, rn.count, epi...);
+#endif
+          } else {
+#ifdef MODULAR_BUILD
+            if constexpr (sizeof...(EPI) == 0)
+              LaunchPrefillGemmOutModular(shape.rm, linear, gemm, items + rn.off, rn.count, rn.k == 6, front);
+            else
+              LaunchPrefillGemmOutWithEpi(shape.rm, linear, gemm, items + rn.off, rn.count, rn.k == 6, front, epi...);
+#else
+            LaunchPrefillGemmOut(shape.rm, linear, gemm, items + rn.off, rn.count, rn.k == 6, front, epi...);
+#endif
+          }
+        }
+        mark("lin_gemm");
+        return;
+      }
       // A split group (4.05 QSA input) ran unfused with LinOutKernel before
       // same values, 27 ms more per 4,096 rows.
       if (half) {

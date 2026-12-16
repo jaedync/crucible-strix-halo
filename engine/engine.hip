@@ -15,6 +15,7 @@
 #include <sstream>
 
 #include "model/flashnext/model.h"
+#include "model/flashnext/prefill_wide.h"
 #include "switches.h"
 #include "runtime/bounds.h"
 #include "runtime/sampling.h"
@@ -3966,6 +3967,7 @@ class Engine {
   float draft_margin_ = INFINITY;
   std::string profile_scope_;
   std::string PrefillWidthIssue() const;
+  std::string PrefillWideGroupIssue() const;
   static std::vector<int> MoeLayerWidths(const Layer& L);
   int ChoosePrefillRows(int requested);
   void InitPrefill();

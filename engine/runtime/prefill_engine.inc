@@ -35,6 +35,18 @@ std::vector<int> Engine::MoeLayerWidths(const Layer& L) {
   return widths;
 }
 
+// The wide K7 and K8 classes run only inside the fused packed GEMM. A group
+// that cannot fuse (unpacked activations, or an output width that is not a
+// multiple of 16 * kFusedWaves) would fail in PrefillLinear::Build on the
+// first request; PrefillWideKOf and PrefillGroupFusable are the build-side
+// pair of this startup scan, so ChoosePrefillRows can pick the small-row
+// path at startup instead. The walk itself lives with the model
+// (engine/model/flashnext/prefill_wide.h, ratchet R1). PrefillTilesFromEnv
+// is idempotent and this runs before InitPrefill stores it.
+std::string Engine::PrefillWideGroupIssue() const {
+  const PrefillTiles tiles=PrefillTilesFromEnv(pf_tiles_);
+  return ModelPrefillWideIssue(m_,tiles.In(kPrefillDefaultRows).packed,tiles.Out(kPrefillDefaultRows).packed,loop_loaded_);
+}
 // kPrefillAuto picks the GEMM path when the weights allow it and falls back
 // to the small-row path otherwise; an explicit row count must be supported.
 int Engine::ChoosePrefillRows(int requested) {
@@ -59,12 +71,14 @@ int Engine::ChoosePrefillRows(int requested) {
     std::exit(2);
   }
   const std::string bad=PrefillWidthIssue();
-  if (bad.empty()) {
+  const std::string wide=bad.empty() ? PrefillWideGroupIssue() : std::string();
+  if (bad.empty() && wide.empty()) {
     const int rows=requested==kPrefillAuto ? kPrefillDefaultRows : requested;
     prefill_path_="GEMM path, "+std::to_string(rows)+"-row chunks";
     return rows;
   }
-  const std::string why="prefill GEMMs need EXL3 K3..8 weights; this checkpoint has"+bad;
+  const std::string why=bad.empty() ? "fused prefill GEMMs cannot carry these wide K7/K8 groups:"+wide
+                                    : "prefill GEMMs need EXL3 K3..8 weights; this checkpoint has"+bad;
   if (requested!=kPrefillAuto) {
     std::fprintf(stderr,"%s; run with --prefill 0\n",why.c_str());
     std::exit(2);
