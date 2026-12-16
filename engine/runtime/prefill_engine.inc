@@ -74,11 +74,17 @@ std::string Engine::PrefillWideGroupIssue() const {
       group(p+"shared-down",dk,dofs,1,out_packed);
     }
   }
-  // MtpPrefillPlanFor: fe and fh fuse into one packed group (O = kHidden each).
-  const int mk[2]={m_.mtp.fe.K,m_.mtp.fh.K}, mo[2]={m_.mtp.fe.O,m_.mtp.fh.O};
-  group("mtp-fc",mk,mo,2,in_packed);
-  // Its {qsa.k, qsa.v, qsa.idx} group has the qsa-input group's shape and a
-  // subset of its outputs, so the rows above already cover it.
+  // MtpPrefillPlanFor: fe and fh (each O wide in its own Lin) fuse when the
+  // pack shapes allow, bf16 tensors build no jobs. MTP QSA carries its own
+  // widths, independent of the trunk's L.qsa.
+  const Lin* fc[2]={&m_.mtp.fe,&m_.mtp.fh};
+  int ks[2]={0,0}, os[2]={0,0}, n=0;
+  for (const Lin* l : fc) if (!l->IsBf16()) { ks[n]=l->K; os[n]=l->O; ++n; }
+  if (n) group("mtp-fc",ks,os,n,in_packed);
+  if (const auto& q=m_.mtp.L.qsa; !q.k.IsBf16()) {
+    const int qk[3]={q.k.K,q.v.K,q.idx.K}, qo[3]={q.k.O,q.v.O,q.idx.O};
+    group("mtp-qsa-input",qk,qo,3,in_packed);
+  }
   return bad;
 }
 

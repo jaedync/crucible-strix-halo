@@ -7,6 +7,7 @@
 #include "kernels/exl3_gemm.h"
 #include "../switches.h"
 #include <algorithm>
+#include <atomic>
 #include <type_traits>
 #include <vector>
 
@@ -985,7 +986,7 @@ struct PrefillLinear {
     fused = classes.fused; k6 = classes.k6; split = classes.split;
     wide = PrefillWideKOf(widths.data(), (int)widths.size());
     if (wide != 0 && !fused) {
-      std::fprintf(stderr,"prefill GEMM: K7 and K8 need groups of one width with the fused packed GEMM\n");
+      std::fprintf(stderr,"prefill GEMM: K7 and K8 need the fused packed GEMM\n");
       std::exit(2);
     }
     if (wide < 0) split = false;  // the class runs cover the split role
@@ -1044,9 +1045,8 @@ struct PrefillLinear {
       nruns = 0;
       for (int r = 0; r < 4; ++r)
         if (runs[r].count > 0) runs[nruns++] = runs[r];
-      static bool mixed_logged = false;
-      if (!mixed_logged) {
-        mixed_logged = true;
+      static std::atomic<bool> mixed_logged{false};
+      if (!mixed_logged.exchange(true)) {
         std::fprintf(stderr, "prefill GEMM: wide-mixed group, %d fused launches per run\n", nruns);
       }
     }

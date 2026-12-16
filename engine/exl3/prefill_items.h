@@ -8,6 +8,7 @@
 #endif
 #include <algorithm>
 #include <cassert>
+#include <cstdlib>
 #include <vector>
 
 namespace crucible {
@@ -37,6 +38,7 @@ PREFILL_ITEMS_HD inline PrefillFusedClasses PrefillFusedClassesOf(const int* K, 
 // K3..5 run (the non-k6 fused kernel takes per-item widths), then K7, then K8.
 PREFILL_ITEMS_HD inline int PrefillClassRank(int K) {
   assert(K >= 3 && K <= 8);
+  if (K < 3 || K > 8) std::abort();  // NDEBUG builds must not index past cnt[4]/pos[4]
   return K == 6 ? 0 : (K >= 7 ? K - 5 : 1);
 }
 
