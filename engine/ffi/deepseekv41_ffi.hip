@@ -716,10 +716,18 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
       if (dead_end) {
         sl.resident_valid = false;
         sl.resident_history.clear();
+        sl.resident_cache_key.clear();
+        sl.resident_images.clear();
         sl.active = false;
         sl.request_id = 0;
         sl.pending_logits.clear();
         sl.grammar.reset();
+        sl.images.clear();
+        sl.staged_images.clear();
+        sl.encoded_spans.clear();
+        sl.encoded_image_flags.clear();
+        sl.full_cache_key.clear();
+        sl.cache_key.clear();
         return out;
       }
       // Always update DSpark KV for kept rows, including on the final turn, so end-of-turn snapshots stay coherent.
@@ -906,6 +914,8 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
     if (sl.grammar && sl.grammar->DeadEnd()) {
       sl.resident_valid = false;
       sl.resident_history.clear();
+      sl.resident_cache_key.clear();
+      sl.resident_images.clear();
       Event err;
       err.kind = CRUCIBLE_EVENT_ERROR;
       err.request_id = sl.request_id;
@@ -916,6 +926,12 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
       sl.request_id = 0;
       sl.pending_logits.clear();
       sl.grammar.reset();
+      sl.images.clear();
+      sl.staged_images.clear();
+      sl.encoded_spans.clear();
+      sl.encoded_image_flags.clear();
+      sl.full_cache_key.clear();
+      sl.cache_key.clear();
       return out;
     }
     Event tok_ev = CommitTarget(sl, tok);

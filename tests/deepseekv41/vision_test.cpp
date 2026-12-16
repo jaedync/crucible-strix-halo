@@ -631,6 +631,9 @@ void TestServeVisionProtocol() {
                                    "--conversation-cache-mib", "16", "--host-reserve-mib", "1024"}};
     crucible::ffi::deepseekv41::DeepseekV41HostServe srv(sc, [&](std::string_view l) { lines.emplace_back(l); });
     assert(!lines.empty() && lines[0].find(R"("has_vision":true)") != std::string::npos);
+    assert(lines[0].find(R"("tool_sampling_multi":1)") != std::string::npos);
+    assert(lines[0].find(R"("constraint":1)") != std::string::npos);
+    assert(lines[0].find(R"("think_moe_top_k_max":8)") != std::string::npos);
 
     // Symlink image path must fail closed at open (O_NOFOLLOW).
     const auto sym_path = tmp.path / "sym_img.rgb";
@@ -703,6 +706,35 @@ void TestServeVisionProtocol() {
     }
     assert(t2_hit);
     srv.Command(R"({"op":"prefill","request_id":2})");
+
+    // Combined v0.45.0 canon + vision check: images + think_moe_top_k + think_moe_alpha_norm + top_logprobs.
+    const size_t b_t3 = lines.size();
+    srv.Command(R"({"op":"open","request_id":3,"request":{"ids":[5,6,250,250,250,250,250,250,250,250,7,8],"max_tokens":1,"temperature":0.0,"default_stop":false,"think_end_id":3,"think_moe_top_k":4,"think_moe_alpha_norm":true,"top_logprobs":3,"images":)" +
+                img_json + "}}");
+    srv.Command(R"({"op":"prefill","request_id":3})");
+    srv.Command(R"({"op":"prefill","request_id":3})");
+    bool saw_t3_logprobs = false;
+    bool saw_t3_done = false;
+    for (size_t i = b_t3; i < lines.size(); ++i) {
+      if (lines[i].find(R"("logprobs":[[)") != std::string::npos) saw_t3_logprobs = true;
+      if (lines[i].find(R"("event":"done")") != std::string::npos) saw_t3_done = true;
+    }
+    assert(saw_t3_logprobs);
+    assert(saw_t3_done);
+
+    // Multi-step routed thinking turn with image (must complete cleanly without poisoning next turn).
+    const size_t b_t4 = lines.size();
+    srv.Command(R"({"op":"open","request_id":4,"request":{"ids":[5,6,250,250,250,250,250,250,250,250,7,8],"max_tokens":2,"default_stop":false,"think_end_id":3,"think_moe_top_k":4,"think_moe_alpha_norm":true,"images":)" +
+                img_json + "}}");
+    srv.Command(R"({"op":"prefill","request_id":4})");
+    srv.Command(R"({"op":"prefill","request_id":4})");
+    srv.Command(R"({"op":"step","request_ids":[4]})");
+    bool saw_t4_done = false;
+    for (size_t i = b_t4; i < lines.size(); ++i) {
+      if (lines[i].find(R"("event":"done")") != std::string::npos) saw_t4_done = true;
+    }
+    assert(saw_t4_done);
+
     srv.Command(R"({"op":"shutdown"})");
     assert(srv.Finish() == 0);
   }

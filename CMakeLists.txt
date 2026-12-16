@@ -238,7 +238,7 @@ add_test(NAME deepseekv41_prefix_cache_test COMMAND deepseekv41_prefix_cache_tes
 
 add_executable(deepseekv41_vision_test tests/deepseekv41/vision_test.cpp)
 target_include_directories(deepseekv41_vision_test PRIVATE "${CMAKE_SOURCE_DIR}")
-target_link_libraries(deepseekv41_vision_test PRIVATE crucible_host Threads::Threads)
+target_link_libraries(deepseekv41_vision_test PRIVATE crucible_host crucible_constraint Threads::Threads)
 target_compile_options(deepseekv41_vision_test PRIVATE -O2 -UNDEBUG)
 add_test(NAME deepseekv41_vision_test COMMAND deepseekv41_vision_test)
 
