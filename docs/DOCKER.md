@@ -3,6 +3,59 @@
 The [Dockerfile](../Dockerfile) builds the engine for gfx1151 from a pinned release tag and installs the HTTP server.
 The image holds no model. Mount an EXL3 pack as a volume.
 
+## Prebuilt image from GHCR
+
+Pull a prebuilt runtime image for gfx1151 from GitHub Container Registry instead of building from source:
+
+```sh
+podman pull ghcr.io/jaedync/crucible-strix-halo:v0.44.32
+```
+
+[Dockerfile.ghcr](../Dockerfile.ghcr) packages the verified release archive (`crucible` and all five gfx1151 plugins) on `ubuntu:24.04` with `amdrocm-runtime10.2` (ROCm 10.2).
+The image holds no model weights.
+Mount a local model folder at `/models` as read-only (`:ro`).
+The GitHub Actions workflow publishes `ghcr.io/jaedync/crucible-strix-halo:<tag>` for each release tag.
+It also updates `ghcr.io/jaedync/crucible-strix-halo:latest` for the newest non-prerelease release.
+
+### Rootless Podman
+
+```sh
+podman run --rm --name crucible \
+  --device /dev/kfd --device /dev/dri \
+  --group-add keep-groups \
+  --ipc=host --ulimit memlock=-1:-1 \
+  --security-opt seccomp=unconfined \
+  -v "$CKPT":/models:ro \
+  -p 127.0.0.1:8790:8790 \
+  ghcr.io/jaedync/crucible-strix-halo:v0.44.32 \
+  /models --host 0.0.0.0 --port 8790 --ctx 262144
+```
+
+### Docker
+
+```sh
+docker run --rm --name crucible \
+  --device /dev/kfd --device /dev/dri \
+  --group-add "$(getent group video | cut -d: -f3)" \
+  --group-add "$(getent group render | cut -d: -f3)" \
+  --ipc=host --ulimit memlock=-1:-1 \
+  --security-opt seccomp=unconfined \
+  -v "$CKPT":/models:ro \
+  -p 127.0.0.1:8790:8790 \
+  ghcr.io/jaedync/crucible-strix-halo:v0.44.32 \
+  /models --host 0.0.0.0 --port 8790 --ctx 262144
+```
+
+### User, group, and GPU device permissions
+
+- The image sets no `USER` instruction, matching [Dockerfile](../Dockerfile).
+- With rootless Podman, container UID 0 maps to your host user. Pass `--group-add keep-groups` to carry your host `video` and `render` groups to `/dev/kfd` and `/dev/dri`.
+- Omit `--user` with rootless Podman so mounted model folders and `--api-key-file` keep your host user ownership.
+- With Docker, pass numeric `--group-add` IDs for the host `video` and `render` groups.
+- Add `--user "$(id -u):$(id -g)"` with Docker to run as your non-root host user.
+- All files under `/opt/crucible` are world-readable, and the binary and plugins are world-executable. Non-root runs need no write access to `/opt/crucible`.
+- For the Flash-Next speed-table options, see [Run](#run). Replace `crucible:v0.44.32` with `ghcr.io/jaedync/crucible-strix-halo:v0.44.32`.
+
 ## Tested setup
 
 | Item | Version |
@@ -193,4 +246,4 @@ docker run --rm --name crucible \
 ## Updates
 
 The unified Rust server makes no outbound update requests at start, and the image sets `CRUCIBLE_NO_UPDATE_CHECK=1` for compatibility.
-For a new release, build the image again with a new `CRUCIBLE_VERSION`. Host `./crucible update` does not apply inside a container image.
+For a new release, pull the new GHCR tag or build the image again with a new `CRUCIBLE_VERSION`. Host `./crucible update` does not apply inside a container image.

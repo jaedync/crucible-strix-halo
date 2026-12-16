@@ -1,0 +1,369 @@
+name: Publish GHCR runtime image
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to package (for example, v0.44.33)
+        required: true
+        type: string
+      update_latest:
+        description: Also update the latest tag (only for the newest non-prerelease release)
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ghcr-publish
+  cancel-in-progress: false
+
+jobs:
+  publish-ghcr:
+    name: Build and publish GHCR runtime image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.12'
+
+      - name: Resolve release tag, commit, and latest policy
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_UPDATE_LATEST: ${{ inputs.update_latest }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 -I - <<'PY'
+          import datetime
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+          import time
+
+          TAG_RE = re.compile(r"v0\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)")
+          SHA40_RE = re.compile(r"[0-9a-f]{40}")
+
+
+          def sanitize(text: str) -> str:
+              return text.replace("\r", " ").replace("\n", " ")
+
+
+          def fail(msg: str) -> None:
+              print(f"::error::{sanitize(msg)}")
+              raise SystemExit(1)
+
+
+          def validate_tag(tag: str) -> str:
+              if not isinstance(tag, str) or not TAG_RE.fullmatch(tag):
+                  raise ValueError(f"Invalid release tag: {tag!r}")
+              return tag
+
+
+          def parse_ver(tag: str) -> tuple[int, int, int]:
+              validate_tag(tag)
+              parts = tag[1:].split(".")
+              return (int(parts[0]), int(parts[1]), int(parts[2]))
+
+
+          def decide_push_latest(
+              event_name: str,
+              tag: str,
+              is_prerelease: bool,
+              latest_tag: str | None,
+              highest_stable_tag: str | None,
+              update_latest: bool,
+          ) -> bool:
+              validate_tag(tag)
+              if is_prerelease:
+                  if event_name == "workflow_dispatch" and update_latest:
+                      raise ValueError(f"Refusing to update latest for prerelease {tag}")
+                  return False
+              if not latest_tag or not highest_stable_tag:
+                  raise ValueError("Missing latest or highest stable release tag")
+              is_newest = (tag == latest_tag) and (parse_ver(tag) >= parse_ver(highest_stable_tag))
+              if event_name == "release":
+                  return is_newest
+              if event_name == "workflow_dispatch":
+                  if not update_latest:
+                      return False
+                  if not is_newest:
+                      raise ValueError(
+                          f"Refusing to update latest to {tag}: latest release is {latest_tag}, "
+                          f"highest stable release is {highest_stable_tag}"
+                      )
+                  return True
+              raise ValueError(f"Unsupported event_name: {event_name!r}")
+
+
+          def run_cmd(argv: list[str], *, retries: int = 1) -> str:
+              last_err = ""
+              for attempt in range(1, retries + 1):
+                  proc = subprocess.run(argv, capture_output=True, text=True, check=False)
+                  if proc.returncode == 0:
+                      return proc.stdout
+                  last_err = proc.stderr.strip() or f"exit {proc.returncode}"
+                  if attempt < retries:
+                      time.sleep(2 * attempt)
+              fail(f"Command {' '.join(argv[:3])} failed: {last_err}")
+              raise AssertionError("unreachable")
+
+
+          def main() -> None:
+              event_name = os.environ["EVENT_NAME"]
+              repo = os.environ["GITHUB_REPOSITORY"]
+              raw_tag = os.environ["RELEASE_TAG"] if event_name == "release" else os.environ["INPUT_TAG"]
+              try:
+                  tag = validate_tag(raw_tag)
+              except ValueError as exc:
+                  fail(str(exc))
+
+              release = json.loads(
+                  run_cmd(
+                      ["gh", "release", "view", "--repo", repo, "--json", "tagName,isDraft,isPrerelease", "--", tag],
+                      retries=3,
+                  )
+              )
+              if release.get("isDraft"):
+                  fail(f"Refusing to publish a draft release: {tag}")
+              is_prerelease = bool(release.get("isPrerelease"))
+
+              commit = run_cmd(["git", "rev-parse", "--verify", f"refs/tags/{tag}^{{commit}}"]).strip()
+              if not SHA40_RE.fullmatch(commit):
+                  fail(f"Tag {tag} does not resolve to a valid commit SHA")
+
+              tree_ver = run_cmd(["git", "show", f"{commit}:VERSION"]).strip()
+              if tree_ver != tag[1:]:
+                  fail(f"VERSION at {tag} ({tree_ver}) does not match tag ({tag[1:]})")
+
+              update_latest = os.environ.get("INPUT_UPDATE_LATEST", "false").lower() == "true"
+              latest_tag: str | None = None
+              highest_stable_tag: str | None = None
+              if not is_prerelease:
+                  latest_tag = run_cmd(
+                      ["gh", "api", f"repos/{repo}/releases/latest", "--jq", ".tag_name"],
+                      retries=3,
+                  ).strip()
+                  validate_tag(latest_tag)
+                  releases_raw = run_cmd(
+                      ["gh", "api", "--paginate", "--slurp", f"repos/{repo}/releases?per_page=100"],
+                      retries=3,
+                  )
+                  pages = json.loads(releases_raw)
+                  stable_tags = [
+                      item["tag_name"]
+                      for page in pages
+                      for item in page
+                      if not item.get("draft")
+                      and not item.get("prerelease")
+                      and isinstance(item.get("tag_name"), str)
+                      and TAG_RE.fullmatch(item["tag_name"])
+                  ]
+                  if tag not in stable_tags:
+                      stable_tags.append(tag)
+                  highest_stable_tag = max(stable_tags, key=parse_ver)
+
+              try:
+                  push_latest = decide_push_latest(
+                      event_name,
+                      tag,
+                      is_prerelease,
+                      latest_tag,
+                      highest_stable_tag,
+                      update_latest,
+                  )
+              except ValueError as exc:
+                  fail(str(exc))
+
+              image = f"ghcr.io/{repo.lower()}"
+              asset = f"crucible-{tag}-linux-x86_64-gfx1151.tar.gz"
+              created = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+                  out.write(f"tag={tag}\n")
+                  out.write(f"version={tag[1:]}\n")
+                  out.write(f"commit={commit}\n")
+                  out.write(f"asset={asset}\n")
+                  out.write(f"image={image}\n")
+                  out.write(f"created={created}\n")
+                  out.write(f"is_prerelease={'true' if is_prerelease else 'false'}\n")
+                  out.write(f"push_latest={'true' if push_latest else 'false'}\n")
+
+
+          if __name__ == "__main__":
+              main()
+          PY
+
+      - name: Download and verify release assets
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          COMMIT: ${{ steps.meta.outputs.commit }}
+          ASSET: ${{ steps.meta.outputs.asset }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          ctx="${RUNNER_TEMP}/ghcr-ctx"
+          rm -rf "$ctx"
+          mkdir -p "$ctx"
+
+          gh release download "$TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --pattern "$ASSET" \
+            --pattern "SHA256SUMS" \
+            --dir "$ctx"
+
+          python3 -I - "$ctx" "$TAG" "$COMMIT" "$ASSET" <<'PY'
+          import hashlib
+          import pathlib
+          import sys
+
+          sys.path.insert(0, str(pathlib.Path("tools").resolve()))
+          from crucible_cli import bundle
+
+          ctx = pathlib.Path(sys.argv[1])
+          tag = sys.argv[2]
+          commit = sys.argv[3]
+          asset = sys.argv[4]
+
+          archive = ctx / asset
+          sums = ctx / "SHA256SUMS"
+          if set(ctx.iterdir()) != {archive, sums}:
+              raise SystemExit(f"Expected only {asset} and SHA256SUMS in {ctx}")
+          for path in (archive, sums):
+              if path.is_symlink() or not path.is_file():
+                  raise SystemExit(f"Expected regular file: {path}")
+          if sums.stat().st_size > 1024:
+              raise SystemExit("SHA256SUMS is too large")
+          digest = bundle.sums_hash(sums.read_bytes(), asset)
+          with archive.open("rb") as src:
+              if hashlib.file_digest(src, "sha256").hexdigest() != digest:
+                  raise SystemExit(f"SHA256SUMS mismatch for {asset}")
+          manifest = bundle.verify(archive, tag, commit)
+          build_info = manifest.get("build_info", {})
+          flashnext_sha = manifest["members"]["libcrucible_flashnext.so"]["sha256"]
+          if (
+              build_info.get("dirty") != "0"
+              or build_info.get("commit") != commit
+              or build_info.get("binary_sha256") != flashnext_sha
+          ):
+              raise SystemExit(f"Release build_info is not a clean build of {commit}: {build_info!r}")
+          print(f"Verified {asset} for {tag} ({commit[:12]}, dirty=0)")
+          PY
+
+          (
+            cd "$ctx"
+            sha256sum -c SHA256SUMS
+          )
+
+      - name: Build lightweight runtime image
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          COMMIT: ${{ steps.meta.outputs.commit }}
+          IMAGE: ${{ steps.meta.outputs.image }}
+          CREATED: ${{ steps.meta.outputs.created }}
+        run: |
+          set -euo pipefail
+          docker build \
+            --file Dockerfile.ghcr \
+            --platform linux/amd64 \
+            --pull \
+            --build-arg "CRUCIBLE_VERSION=${TAG}" \
+            --build-arg "CRUCIBLE_COMMIT=${COMMIT}" \
+            --label "org.opencontainers.image.created=${CREATED}" \
+            --tag "${IMAGE}:${TAG}" \
+            "${RUNNER_TEMP}/ghcr-ctx"
+
+      - name: Smoke test built runtime image
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          COMMIT: ${{ steps.meta.outputs.commit }}
+          IMAGE: ${{ steps.meta.outputs.image }}
+        run: |
+          set -euo pipefail
+          ref="${IMAGE}:${TAG}"
+
+          got_version=$(docker run --rm "$ref" --version)
+          test "$got_version" = "crucible ${VERSION}"
+
+          nonroot_version=$(docker run --rm --user 65534:65534 "$ref" --version)
+          test "$nonroot_version" = "crucible ${VERSION}"
+
+          setup_help=$(docker run --rm --entrypoint /opt/crucible/bin/crucible "$ref" setup --help)
+          printf '%s\n' "$setup_help" | grep -q 'usage: crucible setup'
+
+          setup_check=$(docker run --rm --user 65534:65534 --entrypoint /opt/crucible/bin/crucible "$ref" setup --check)
+          printf '%s\n' "$setup_check" | grep -q 'ROCm runtime: system (state=current, version=10\.2\.'
+          for family in deepseekv41 flashnext glm5next inkling2 qwen4; do
+            printf '%s\n' "$setup_check" | grep -q "Plugin ${family}: /opt/crucible/lib/crucible/libcrucible_${family}\.so"
+          done
+
+          docker run --rm --entrypoint /bin/sh "$ref" -c '
+            set -eu
+            want_ver="$1"
+            ls -la /opt/crucible/bin /opt/crucible/lib/crucible
+            test "$(cat /opt/crucible/VERSION)" = "$want_ver"
+            ldd_out="$(ldd /opt/crucible/bin/crucible /opt/crucible/lib/crucible/*.so)"
+            printf "%s\n" "$ldd_out" | grep -q "libamdhip64\.so\.7 => /opt/rocm"
+            ! printf "%s\n" "$ldd_out" | grep "not found"
+            test ! -e /opt/crucible/.git
+            test -z "$(find /opt/crucible -name "*.safetensors" -o -name "*.gguf")"
+          ' _ "$VERSION"
+
+          inspect_json=$(docker image inspect "$ref")
+          INSPECT_JSON="$inspect_json" python3 -I - "$TAG" "$COMMIT" <<'PY'
+          import json
+          import os
+          import sys
+
+          tag, commit = sys.argv[1], sys.argv[2]
+          labels = json.loads(os.environ["INSPECT_JSON"])[0]["Config"]["Labels"] or {}
+          want = {
+              "org.opencontainers.image.title": "crucible",
+              "org.opencontainers.image.version": tag,
+              "org.opencontainers.image.source": "https://github.com/jaedync/crucible-strix-halo",
+              "org.opencontainers.image.licenses": "Apache-2.0",
+              "org.opencontainers.image.revision": commit,
+          }
+          for key, expected in want.items():
+              if labels.get(key) != expected:
+                  raise SystemExit(f"Label {key} is {labels.get(key)!r}, expected {expected!r}")
+          if not labels.get("org.opencontainers.image.description"):
+              raise SystemExit("Missing org.opencontainers.image.description label")
+          PY
+
+      - name: Log in to GHCR and push image
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          IMAGE: ${{ steps.meta.outputs.image }}
+          PUSH_LATEST: ${{ steps.meta.outputs.push_latest }}
+          GHCR_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push "${IMAGE}:${TAG}"
+          if [ "$PUSH_LATEST" = "true" ]; then
+            docker tag "${IMAGE}:${TAG}" "${IMAGE}:latest"
+            docker push "${IMAGE}:latest"
+          fi
+
+      - name: Log out of GHCR
+        if: always()
+        run: docker logout ghcr.io || true
