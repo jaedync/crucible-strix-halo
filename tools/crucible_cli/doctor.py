@@ -710,12 +710,19 @@ def _nvme_controllers_for_paths(host, mounts, paths):
     return sorted(controllers)
 
 
+def _clean_sysfs_text(text):
+    """Strip non-printable control characters from sysfs strings before terminal output."""
+    if not text:
+        return ""
+    return "".join(ch for ch in text if ch.isprintable()).strip()
+
+
 def _nvme_sysfs_temps(host, ctrl):
     """Read (model, [(label, temp_c), ...]) from non-privileged sysfs hwmon files for CTRL."""
     nvme_dir = Path(host.sysfs) / "class/nvme" / ctrl
     if not nvme_dir.is_dir():
         return None, []
-    model = (_read(nvme_dir / "model") or "").strip() or None
+    model = _clean_sysfs_text(_read(nvme_dir / "model")) or None
     hwmon_dirs = []
     for pattern in ("hwmon/hwmon*", "hwmon*"):
         for cand in sorted(nvme_dir.glob(pattern)):
@@ -728,7 +735,7 @@ def _nvme_sysfs_temps(host, ctrl):
             if raw is None or raw <= 0:
                 continue
             stem = inp.name[:-len("_input")]
-            label = _read(hdir / f"{stem}_label") or ("Composite" if stem == "temp1" else stem)
+            label = _clean_sysfs_text(_read(hdir / f"{stem}_label")) or ("Composite" if stem == "temp1" else stem)
             temps.append((label, raw / 1000.0))
     return model, temps
 
@@ -751,7 +758,7 @@ def _safe_nonneg_int(val):
         return None
     try:
         iv = int(val)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     return iv if iv >= 0 else None
 

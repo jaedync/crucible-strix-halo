@@ -246,8 +246,8 @@ __global__ void __launch_bounds__(320) F16RouterSplit5Kernel(const __half* __res
 
 inline void LaunchF16RouterSplit5(const __half* W, int O, const float* x, int ldx, float* y, int ldy, int R,
                                   hipStream_t stream = nullptr) {
+  if (R <= 0 || O <= 0) return;
   const int blocks = (O + 1) / 2;
-  if (R <= 0) return;
   if (R == 1) F16RouterSplit5Kernel<1><<<blocks, 320, 0, stream>>>(W, O, x, ldx, y, ldy, R);
   else if (R == 2) F16RouterSplit5Kernel<2><<<blocks, 320, 0, stream>>>(W, O, x, ldx, y, ldy, R);
   else if (R == 3) F16RouterSplit5Kernel<3><<<blocks, 320, 0, stream>>>(W, O, x, ldx, y, ldy, R);

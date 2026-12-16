@@ -530,7 +530,9 @@ class LookupIndex {
            tag_.capacity() * sizeof(uint32_t) + bidx_.capacity() * sizeof(uint16_t) +
            buckets_.capacity() * sizeof(int64_t) + prev4_.capacity() * sizeof(int64_t) +
            tag4_.capacity() * sizeof(uint32_t) + bidx4_.capacity() * sizeof(uint16_t) +
-           buckets4_.capacity() * sizeof(int64_t);
+           buckets4_.capacity() * sizeof(int64_t) + prompt_tokens_.capacity() * sizeof(int) +
+           prompt_lines_.capacity() * sizeof(PromptLine) + line_end_prev_.capacity() * sizeof(int32_t) +
+           line_end_buckets_.capacity() * sizeof(int32_t) + line_end_tag_.capacity() * sizeof(uint32_t);
   }
 
  private:
