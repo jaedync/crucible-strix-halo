@@ -22,6 +22,29 @@ pub(crate) struct Recipe {
 // Each production entry requires a verified per-family result.
 type FamilyRecipe = (&'static str, fn() -> Recipe);
 const VERIFIED: &[FamilyRecipe] = &[
+    // Verified on Qwen4-35B-A3B (N=400 2x2 factorial, 1,600 scored receipts):
+    // S1R1 vs S0R0 gave +19.9% solves/Mtok (+79.3 [+29.2, +136.8]), -14.3% generated tokens,
+    // -15.4% thinking tokens, 65.75% vs 64.00% pass rate (Suite A +3.50 pp), and 0.00% tool fallback.
+    ("qwen4_moe", || Recipe {
+        base: crate::dict! {
+            "temperature" => 0.6,
+            "top_p" => 0.95,
+            "top_k" => 20,
+            "min_p" => 0.0,
+            "presence_penalty" => 0.0,
+            "frequency_penalty" => 0.0,
+            "repetition_penalty" => 1.0,
+        },
+        output: Some(crate::dict! {"temperature" => 0.5, "top_p" => 0.85, "top_k" => 20}),
+        tool: Some(crate::dict! {
+            "temperature" => 0.15,
+            "top_p" => 0.9,
+            "top_k" => 20,
+            "presence_penalty" => 0.0,
+        }),
+        tools_overrides: Dict::new(),
+        routing: Some((12, true)),
+    }),
     #[cfg(test)]
     ("synthetic_matrix", || Recipe {
         base: crate::dict! {"temperature" => 0.4, "repetition_penalty" => 1.0},

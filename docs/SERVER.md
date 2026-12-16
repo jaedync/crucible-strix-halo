@@ -69,7 +69,7 @@ Each entry has a `capabilities` object. Its booleans describe the loaded engine.
 | `think_moe_top_k` | The engine accepts an expert count for reasoning. Qwen4 MoE, Flash-Next, GLM-5.3 and Inkling-2 support this option. DeepSeek-V4.1 and dense models use fixed routing. |
 | `ablate` | The engine accepts ablation per request (`CRUCIBLE_ABLATE=<file> CRUCIBLE_ABLATE_MODE=request`). |
 | `loop` | The engine accepts loop passes per request (`CRUCIBLE_LOOP_ADAPTER=...,mode=request`). |
-| `canon` | The server has a verified recipe for this family and the engine supports it. The production registry starts empty. |
+| `canon` | The server has a verified recipe for this family and the engine supports it. Qwen4-35B-A3B (`qwen4_moe`) carries its verified phase-sampling and thinking-route (`k=12`, `alpha_norm`) recipe; other families stay unset until evaluated. |
 | `vision` | The server loaded image support. |
 | `active_modifiers` | The ordered suffixes, for example `[]` or `["loop", "ablit"]`. |
 

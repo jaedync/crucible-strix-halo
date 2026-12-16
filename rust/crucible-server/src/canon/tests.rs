@@ -50,3 +50,46 @@ fn partial_recipe_blocks_phase_and_wrapper_bypasses_and_preserves_unrelated_cont
         ]
     );
 }
+
+#[test]
+fn qwen4_moe_verified_recipe_matches_s1r1_and_unproven_families_stay_unset() {
+    let qwen4_limits = SamplingLimits { arch: Some("qwen4_moe".into()), tool_sampling: true, think_moe_top_k_max: 32 };
+    let (_, make) = VERIFIED.iter().find(|(name, _)| *name == "qwen4_moe").expect("qwen4_moe recipe");
+    let recipe = make();
+    assert!(recipe.valid(248_320, &qwen4_limits));
+    assert!(!recipe.valid(248_320, &SamplingLimits { tool_sampling: false, arch: None, ..qwen4_limits }));
+    assert!(!recipe.valid(248_320, &SamplingLimits { think_moe_top_k_max: 11, ..qwen4_limits }));
+
+    let mut controls = dict! {
+        "temperature" => 1.0,
+        "top_p" => 0.9,
+        "think_moe_top_k" => 8,
+        "think_moe_alpha_norm" => false,
+        "extra_body" => dict! {"think_moe_top_k" => 16, "think_moe_alpha_norm" => false, "seed" => 7},
+    };
+    let mut changes = vec![];
+    recipe.apply(&mut controls, true, &mut changes).unwrap();
+    let expected = dict! {
+        "temperature" => 0.6,
+        "top_p" => 0.95,
+        "top_k" => 20,
+        "min_p" => 0.0,
+        "presence_penalty" => 0.0,
+        "frequency_penalty" => 0.0,
+        "repetition_penalty" => 1.0,
+        "output_sampling" => dict! {"temperature" => 0.5, "top_p" => 0.85, "top_k" => 20},
+        "tool_sampling" => dict! {"temperature" => 0.15, "top_p" => 0.9, "top_k" => 20, "presence_penalty" => 0.0},
+        "think_moe_top_k" => 12,
+        "think_moe_alpha_norm" => true,
+        "extra_body" => dict! {"seed" => 7},
+    };
+    assert!(crucible_chat::value::py_eq(&Value::Dict(controls), &Value::Dict(expected)));
+    assert!(changes.contains(&"canon:think_moe_top_k".to_string()));
+    assert!(changes.contains(&"canon:think_moe_alpha_norm".to_string()));
+    assert!(changes.contains(&"canon:output_sampling".to_string()));
+    assert!(changes.contains(&"canon:tool_sampling".to_string()));
+
+    for unproven in ["qwen4_exp", "glm5_next", "deepseek_v41", "inkling2_loop"] {
+        assert!(VERIFIED.iter().all(|(name, _)| *name != unproven), "unproven family {unproven} should stay unset");
+    }
+}
