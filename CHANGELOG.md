@@ -3,6 +3,42 @@
 Releases are numbered `v0.<train>.<fix>`. This file lists the newest release first.
 The same text is in the notes of each release on GitHub.
 
+## v0.44.33 (2026-12-16)
+
+### Flash-Next MoE stream-grid decode speedup
+
+- Extended single-launch `MoeSgStageKernel` to `R = 5` on `Qwen3.8-Flash-Next` while `Qwen4-35B-A3B` keeps `R = 4`.
+- Switched Flash-Next stream-grid MoE (`MoeSgStageKernel` and unfused `MoeSgKernel`) from `D = 5` to `D = 2`.
+- Added 1-pass `F16RouterSplit5Kernel<5>` and `F16RouterSplit5Kernel<6>`, and calibrated `DraftCosts::Default()`.
+- Applied all seven `v0.44.32` review follow-ups (`LookupIndex::MemoryBytes()`, defensive `LaunchF16RouterSplit5` guards, sysfs string sanitization, `doctor` NVMe `OverflowError` handling, and doc updates).
+- Measured paired four-prompt ABBA throughput on `Qwen3.8-Flash-Next` (`4.05 bpw`) against `v0.44.32` on Radeon 8060S (`gfx1151`, ROCm 10.2):
+  - `ar_greedy`: `+1.01%` (`43.23` to `43.66 tok/s`).
+  - `mtp7_greedy`: `+2.57%` (`82.93` to `85.06 tok/s`).
+  - `mtp7_vendor`: `+2.29%` (`82.39` to `84.28 tok/s`).
+  - `mtp7_t10_k20`: `+2.01%` (`80.25` to `81.87 tok/s`).
+  - `mtp7_t10_k0`: `+2.18%` (`77.94` to `79.63 tok/s`).
+  - `tool_list`: `+1.86%` (`80.67` to `82.17 tok/s`).
+  - `C=8 mtp7_vendor`: `+1.31%` (`158.83` to `160.91 tok/s`).
+
+### DeepSeek-V4.1 prefix and conversation caching
+
+- Implemented `Dsv41PrefixSnapshot`, `ResolveDsv41PrefillPlan`, and `BatchConversationCache` integration for `DeepSeek-V4.1-Flash` (GitHub Issue `#89`).
+- Added in-slot prefix reuse, end-of-turn DSpark KV synchronization, strict 64-hex `tenant` parsing, and cache telemetry on `opened` and `done` events.
+- Enabled automatic default conversation cache fitting on 96 GB and 128 GB hosts (`2048` to `1024` to `0 MiB`).
+- Measured live `DeepSeek-V4.1-Flash-1214` (`1.60 bpw`, `1M` context, `8,752` prompt tokens) against `9.796 s` cold TTFT:
+  - In-slot continuation: `0.332 s` (`29.5x` faster).
+  - Shared-prefix branch from host RAM: `0.688 s` (`14.2x` faster).
+  - Full host-RAM restore: `0.311 s` (`31.5x` faster, `1.7 ms` restore).
+  - Thinking-stripped follow-up via `cache_prefix_tokens`: `0.241 s` (`41.1x` faster).
+  - Autoregressive continuation from a DSpark snapshot: `0.258 s` (`37.9x` faster).
+- Verified 100% identical outputs under `CRUCIBLE_EXACT=1` across all six cold, in-slot, and host-RAM modes for AR and DSpark.
+
+### Temp-env startup guard and `q8-q4_1` KV precision guidance
+
+- Added fail-fast validation for `TMPDIR`, `TEMP`, and `TMP` in `crucible serve` and `crucible-server serve` (GitHub Issue `#17`). Invalid non-directory paths exit with code `2`, preserving non-UTF-8 values through `vars_os()`.
+- Added stderr warnings in `crucible setup` and a `temp-env` check in `./crucible doctor` that blocks `start` (`EX_CONFIG`).
+- Documented the verified `Qwen4-35B-A3B` `q8-q4_1` KV precision audit and CLI guidance in `docs/LONG_CONTEXT.md` and `--kv-cache-dtype` help text.
+
 ## v0.44.32 (2026-12-16)
 
 ### Draft timing counters
