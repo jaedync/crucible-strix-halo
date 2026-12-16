@@ -14,7 +14,8 @@ Compare rates only for the same prompts, pack, settings and stream count. Some e
 ## DeepSeek-V4.1-Flash v0.44.31
 
 We measured the MIT `tekosML/DeepSeek-V4.1-Flash-1214-EXL3-1.60bpw` checkpoint (commit `4c50e518`) on the 128 GB Radeon 8060S with ROCm 10.2.
-Each table gives medians across five paired trials in alternating order with one stream and 2,048 prefill rows.
+Rate columns give medians across five paired trials in alternating order with one stream and 2,048 prefill rows.
+`Paired change` is the median of the five paired percentage changes, and `Clock (MHz)` and `Power (W)` are sample means.
 The performance profile used 120 W sustained and 140 W boost limits.
 
 | Decode | Tokens/s | Passes/s | Tokens/pass | Clock (MHz) | Power (W) |
@@ -28,7 +29,7 @@ Each decode trial combined two 80-token replies and excluded the first token.
 Sampling used temperature 1.0 and top-p 1.0.
 Median paired changes for DSpark 5 against AR were +51.63% greedy (39.92% draft acceptance) and +32.09% sampled (33.40% acceptance).
 In default fast-math mode, greedy AR and DSpark 5 diverged on all 10 paired 80-token replies (matching at 420 of 800 positions).
-In exact mode (`CRUCIBLE_EXACT=1`), AR and DSpark 5 matched 4,136,960 logits at 0 ULP and all 14 rollback lengths.
+In exact mode (`CRUCIBLE_EXACT=1`), AR and DSpark 5 matched 4,136,960 logits at 0 ULP and all 7 rollback lengths across two prompts (14 comparisons).
 
 | Cold input | AR prefill (tok/s) | DSpark 5 prefill (tok/s) | Paired change | Clock (MHz), AR / DSpark 5 | Power (W), AR / DSpark 5 |
 |---:|---:|---:|---:|---:|---:|
@@ -38,7 +39,7 @@ In exact mode (`CRUCIBLE_EXACT=1`), AR and DSpark 5 matched 4,136,960 logits at 
 | 65,536 | 894.31 | 899.94 | +0.06% | 2,717 / 2,733 | 130.0 / 131.8 |
 
 On 1214, live 262,144-token passkey retrieval returned `61546638` from offset 65,536 and reached 262,191 KV positions (711.95 tok/s prefill, 14.23 tok/s decode).
-A 1,048,576-token slot allocated 897.09 MiB (including rollback and host history) and left 8.88 GiB of free HIP memory.
+A 1,048,576-token slot allocated 897.09 MiB (including rollback and host history) and left 8.88 GiB of free HIP memory at 1,920 prefill rows.
 In a four-turn Engram cache test on 1214, the 254 MiB host row cache reached an 81.37% hit rate.
 On 1017, the native FP4/FP8 KV tier matched BF16 KV with 0.0 mean and max KL across 512 continuation rows at 8K and 24K.
 

@@ -10,21 +10,21 @@ The same text is in the notes of each release on GitHub.
 Crucible now serves the MIT `tekosML/DeepSeek-V4.1-Flash-1214-EXL3-1.60bpw` checkpoint (`4c50e518`) natively on `gfx1151`.
 
 - Added `K=1` (`1.0 bpw`) EXL3 kernels and asymmetric `(K_gu, K_dn)` MoE support (`(1, 2)`, `(1.5, 2)`, `(1.5, 2.5)`).
-- Added streaming for split `engram-00001/00002.safetensors` shards and on-load FP8 `32x32` `wkv` expansion. Hub downloads now allow Engram shards up to 256 GiB.
+- Added streaming for split `engram-00001-of-00002.safetensors` and `engram-00002-of-00002.safetensors` shards and on-load FP8 `32x32` `wkv` expansion. Hub downloads now allow Engram shards up to 256 GiB.
 - Compiled all 194 `libcrucible_deepseekv41.so` kernels with ROCm 10.2 and zero register spills.
 - Measured five-pair medians on a 128 GB Radeon 8060S (`gfx1151`, see [Benchmarks](docs/BENCHMARKS.md#deepseek-v41-flash-v04431)):
   - Greedy decode: 20.68 tok/s AR and 31.42 tok/s DSpark 5 (+51.63% median paired change).
   - Sampled decode: 19.47 tok/s AR and 25.71 tok/s DSpark 5 (+32.09% median paired change).
   - Cold AR prefill: 849, 923, 930 and 894 tok/s at 2K, 8K, 16K and 64K.
 - Verified live 262,144-token passkey retrieval (`61546638` across 262,191 KV positions) and live 1,048,576-token (`1M`) slot allocation (897.09 MiB, 8.88 GiB free HIP memory).
-- Verified 4,096-token coding and parallel DSML HTTP requests with zero parser errors.
-- In exact mode (`CRUCIBLE_EXACT=1`), AR and DSpark 5 matched all 4,136,960 logits at 0 ULP and all 14 rollback lengths. In default fast-math mode, greedy AR and DSpark 5 can diverge on long sequences (all 10 greedy 80-token pairs diverged). Set `CRUCIBLE_EXACT=1` when greedy tokens must match across speculation widths.
+- Verified coding and parallel DSML HTTP requests with a 4,096-token output limit and zero parser errors.
+- In exact mode (`CRUCIBLE_EXACT=1`), AR and DSpark 5 matched all 4,136,960 logits at 0 ULP and all 7 rollback lengths across two prompts (14 comparisons). In default fast-math mode, greedy AR and DSpark 5 can diverge on long sequences (all 10 greedy 80-token pairs diverged). Set `CRUCIBLE_EXACT=1` when greedy tokens must match across speculation widths.
 
 ### DeepSeek-V4.1 native FP4/FP8 KV cache, host Engram cache and parallel DSML
 
-- Replaced BF16 KV storage with native `FP4-KV g16 E4M3`, `FP4-Idx g32 UE8M0` and `FP8-Win` rows. One `1M` slot uses 897.09 MiB instead of 3.21 GiB.
+- Replaced BF16 KV storage with native `FP4-KV g16 E4M3`, `FP4-Idx g32 UE8M0` and `FP8-Win` rows. One `1M` slot uses 897.09 MiB instead of 3.13 GiB (3,209.80 MiB).
 - On 1017 at 8K and 24K, the packed cache achieved 0.0 mean and max KL with 512/512 byte-identical continuation rows against BF16 KV.
-- Added a bounded 254 MiB four-way host Engram row cache. It cut SSD `pread` calls and bytes by 67.60% on 1017 and reached an 81.37% hit rate on 1214.
+- Added a bounded 254 MiB four-way host Engram row cache. It cut Engram file `pread` syscalls and bytes by 67.60% on 1017 and reached an 81.37% hit rate on 1214.
 - Skipped non-logit routed rows in layer 39 during default prefill (0 ULP across 8,273,920 logits against full routing).
 - Expanded batch queue admission from 1,000,000 to 1,048,576 tokens when configured context exceeds one decimal million.
 - Aligned parallel DSML parsing with `deepseek-recipe 0.2.0` (`75` complete cases and `38,050` byte-split streams matched).
@@ -34,7 +34,7 @@ Crucible now serves the MIT `tekosML/DeepSeek-V4.1-Flash-1214-EXL3-1.60bpw` chec
 - `crucible serve` now advertises `<id>[-canon][-loop][-ablit]` and keeps `-abliterated` and `-looped` as input aliases.
 - `/v1/models` reports per-model `capabilities` (`phase_sampling`, `think_moe_top_k`, `ablate`, `loop`, `canon`, `vision` and `active_modifiers`).
 - `/health` reports live `active` and `queued` request counts without blocking on the worker lock.
-- Added the first verified `-canon` recipe for `Qwen4-35B-A3B` (`qwen4_moe`) from the `N = 400` (`1,600` scored receipts) 2x2 factorial evaluation. Against stock `S0R0`, `S1R1` increased solves per million generated tokens by 19.9% (+79.3, 95% CI `[+29.2, +136.8]`). Total generated tokens fell 14.3%, thinking tokens fell 15.4%, pass rate rose from 64.00% to 65.75% and tool fallback stayed 0.00%. Unproven model families remain unset.
+- Added the first verified `-canon` recipe for `Qwen4-35B-A3B` (`qwen4_moe`) from the `N = 400` (`1,600` scored receipts) 2x2 factorial evaluation. Against stock `S0R0`, `S1R1` increased solves per million generated tokens by 19.9% (+79.3, 95% CI `[+29.2, +136.8]`), cut mean generated tokens by 14.3% (-229.6, 95% CI `[-376.8, -89.3]`), and cut mean thinking tokens by 15.4% (-218.4, 95% CI `[-365.3, -79.5]`). The +1.75 pp pass-rate lift (64.00% to 65.75%, 95% CI `[-1.75 pp, +5.25 pp]`, McNemar `p = 0.39`, Holm `p = 1`) is directional. Tool fallback fell from 0.50% to 0.00% (combined malformed or fallback stayed 6.50%). In v0.44.31, only `qwen4_moe` carries a verified canon recipe.
 
 ### Review corrections from v0.44.30
 
