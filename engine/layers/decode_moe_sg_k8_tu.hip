@@ -71,7 +71,16 @@ void LaunchMoeSgStageModeK8Modular(int R, int mode, int kr, const MoeSgStageArgs
     case 1: LaunchK8Stage<1>(mode, kr, a); break;
     case 2: LaunchK8Stage<2>(mode, kr, a); break;
     case 3: LaunchK8Stage<3>(mode, kr, a); break;
-    default: LaunchK8Stage<4>(mode, kr, a); break;
+    case 4: LaunchK8Stage<4>(mode, kr, a); break;
+#ifdef QWEN4_MODEL_TARGET
+    static_assert(kMoeSgStageMaxR == 4);
+#else
+    static_assert(kMoeSgStageMaxR == 5);
+    case 5: LaunchK8Stage<5>(mode, kr, a); break;
+#endif
+    default:
+      std::fprintf(stderr, "internal error: MoeSgStage K8 invalid R=%d (max %d)\n", R, kMoeSgStageMaxR);
+      std::abort();
   }
 }
 }  // namespace crucible

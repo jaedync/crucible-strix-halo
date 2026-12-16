@@ -199,7 +199,7 @@ int TestF16RouterSplit5() {
     std::copy(y1.begin(), y1.end(), r1_y.begin() + (size_t)r * kO);
   }
 
-  for (int R : {1, 2, 3, 4, 5, 8, 16}) {
+  for (int R : {1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 16}) {
     LaunchF16RouterSplit5(d_W, kO, d_x, kHidden, d_y_s5, kO, R);
     switch (R) {
       case 1: LaunchDenseRows<1, 1>(d_W, kO, d_x, kHidden, d_y_ref, kO); break;
@@ -207,7 +207,11 @@ int TestF16RouterSplit5() {
       case 3: LaunchDenseRows<3, 1>(d_W, kO, d_x, kHidden, d_y_ref, kO); break;
       case 4: LaunchDenseRows<4, 1>(d_W, kO, d_x, kHidden, d_y_ref, kO); break;
       case 5: LaunchDenseRows<5, 1>(d_W, kO, d_x, kHidden, d_y_ref, kO); break;
+      case 6: LaunchDenseRows<6, 1>(d_W, kO, d_x, kHidden, d_y_ref, kO); break;
+      case 7: LaunchDenseRows<7, 1>(d_W, kO, d_x, kHidden, d_y_ref, kO); break;
       case 8: LaunchDenseRows<8, 1>(d_W, kO, d_x, kHidden, d_y_ref, kO); break;
+      case 9: LaunchDenseRows<9, 1>(d_W, kO, d_x, kHidden, d_y_ref, kO); break;
+      case 12: LaunchDenseRows<12, 1>(d_W, kO, d_x, kHidden, d_y_ref, kO); break;
       default: LaunchDenseRows<16, 1>(d_W, kO, d_x, kHidden, d_y_ref, kO); break;
     }
     HIP_OK(hipDeviceSynchronize());

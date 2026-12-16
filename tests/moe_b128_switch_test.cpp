@@ -1,5 +1,5 @@
 // CPU checks of the CRUCIBLE_MOE_B128 switch resolution (moe_b128_switch.h): 13 (the unified fused-stage
-// stream-grid kernel MoeSgStageKernel<1..4> for R = 1..4 + mode 12 for R >= 5) is the default, 12 is the
+// stream-grid kernel MoeSgStageKernel<1..kMoeSgStageMaxR> + mode 12 for larger passes) is the default, 12 is the
 // grid-capped unfused stream-grid kernel (moe-r35b), 3 is the stream-grid shape of t28, 0 is the rollback to
 // the v0 MoeFusedKernel path, 1 and 2 stay explicit A/B values.
 #include "../engine/layers/moe_b128_switch.h"
@@ -21,7 +21,7 @@ int main() {
   assert(ResolveMoeB128("2") == 2);
   assert(ResolveMoeB128("3") == 3);       // the old default (t28) stays reachable
   assert(ResolveMoeB128("12") == 12);     // unfused hold-mode baseline for ABBA comparison
-  assert(ResolveMoeB128("13") == 13);     // explicit default (unified MoeSgStageKernel<1..4>)
+  assert(ResolveMoeB128("13") == 13);     // explicit default (unified MoeSgStageKernel<1..kMoeSgStageMaxR>)
   for (const char* bad : {"", "4", "5", "6", "7", "8", "9", "10", "11", "14", "20", "24", "25", "-1", "01", "012",
                           "013", "on", "off", "3 ", " 3", "12 ", "13 ", "30", "120", "130"})
     assert(ResolveMoeB128(bad) == -1);
@@ -31,14 +31,18 @@ int main() {
            MoeB128UsesStreamGrid(m, 24) && MoeB128UsesStreamGrid(m, 32) &&
            !MoeB128UsesStreamGrid(m, 1) && !MoeB128UsesStreamGrid(m, 33) && MoeSgCtlNeeded(m));
   }
-  // Unified fused-stage stream-grid kernel serves R = 1..4 in mode 13 only (R = 5..32 use unfused MoeSgKernel).
+  // Unified fused-stage stream-grid kernel serves R = 1..5 on Flash-Next and R = 1..4 on Qwen4 in mode 13 only.
+#ifdef QWEN4_MODEL_TARGET
   static_assert(kMoeSgStageMaxR == 4);
+#else
+  static_assert(kMoeSgStageMaxR == 5);
+#endif
   for (int r = 1; r <= kMoeSgStageMaxR; ++r) {
     assert(MoeB128UsesSgStage(13, r));
     assert(!MoeB128UsesSgStage(12, r) && !MoeB128UsesSgStage(3, r) && !MoeB128UsesSgStage(0, r));
   }
-  assert(!MoeB128UsesSgStage(13, 0) && !MoeB128UsesSgStage(13, 5) && !MoeB128UsesSgStage(13, 8) &&
-         !MoeB128UsesSgStage(13, 16));
+  assert(!MoeB128UsesSgStage(13, 0) && !MoeB128UsesSgStage(13, kMoeSgStageMaxR + 1) &&
+         !MoeB128UsesSgStage(13, 12) && !MoeB128UsesSgStage(13, 16) && !MoeB128UsesSgStage(13, 32));
   // Multi-K stream-grid width support: K4+K6, K4/K5/K6+K8, and K3/K3.5/K4+K7.
   for (auto [kr, ks] : std::initializer_list<std::pair<int, int>>{
            {4, 6}, {4, 8}, {5, 8}, {6, 8}, {3, 7}, {35, 7}, {4, 7}}) {
@@ -81,8 +85,8 @@ int main() {
   static_assert(MoeSgModeShape(3).depth == 2 && MoeSgModeShape(3).np == 1 && MoeSgModeShape(3).waves == 0);
   static_assert(MoeSgModeShape(3).opt == 0 && MoeSgModeShape(3).grid == 0 && MoeSgModeShape(3).cbd == 1 &&
                 MoeSgModeShape(3).packed_grid == 0 && !MoeSgHoldsLookahead(3));
-  // 12 and 13 share the hold-mode shape: Flash-Next keeps D5, NP=2, CBD=2, packed_grid=60;
-  // Qwen4 uses D2, NP=2 (compact 1/2/4/R bodies), CBD=2 (8 KB down units), grid=40 at R=1, 50 at R=2..8, packed_grid=60 at R=9..32.
+  // 12 and 13 share the hold-mode shape: D2, NP=2 (compact 1/2/4/R bodies), CBD=2 (8 KB down units),
+  // grid=50 at R=2..8 (40 at R=1 on Qwen4), packed_grid=60 at R=9..32 on both Qwen4 and Flash-Next.
 #ifdef QWEN4_MODEL_TARGET
   for (int m : {12, 13}) {
     assert(MoeSgModeShape(m).depth == 2 && MoeSgModeShape(m).np == 2 && MoeSgModeShape(m).waves == 6);
@@ -99,7 +103,7 @@ int main() {
   static_assert(MoeSgGridCap(3, 4) == 0 && MoeSgGridCap(3, 12) == 0);
 #else
   for (int m : {12, 13}) {
-    assert(MoeSgModeShape(m).depth == 5 && MoeSgModeShape(m).np == 2 && MoeSgModeShape(m).waves == 6);
+    assert(MoeSgModeShape(m).depth == 2 && MoeSgModeShape(m).np == 2 && MoeSgModeShape(m).waves == 6);
     assert(MoeSgModeShape(m).opt == (20 << 8 | 27) && MoeSgModeShape(m).grid == 50);
     assert(MoeSgModeShape(m).cbd == 2 && MoeSgModeShape(m).packed_grid == 60);
     assert(MoeSgGridCap(m, 1) == 50 && MoeSgGridCap(m, 2) == 50 && MoeSgGridCap(m, 8) == 50);
@@ -107,6 +111,7 @@ int main() {
   }
   static_assert(MoeSgGridCap(3, 4) == 0);
 #endif
+  static_assert(MoeSgRoutedDepth(4, 2) == 2 && MoeSgStageRoutedDepth(8, 4, 2) == 2);
   // Modes 12 and 13 start the helper's hold kernel (LookaheadHoldKernel).
   static_assert(MoeSgHoldsLookahead(12) && MoeSgHoldsLookahead(13) && !MoeSgHoldsLookahead(0) &&
                 !MoeSgHoldsLookahead(2) && !MoeSgHoldsLookahead(3));

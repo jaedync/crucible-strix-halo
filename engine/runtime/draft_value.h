@@ -34,11 +34,12 @@ inline constexpr std::array<float, kDraftBuckets> kQwen4ChainBucketPrior{0.34f, 
 struct DraftCosts {
   std::array<float, kDraftValueRows + 1> verify_ms{};  // [R], R = 1..8
   float mtp_ms = 1.0f;
-  // Short-context single-stream defaults (Flash-Next 4.05 bpw, Strix Halo gfx1151, modeling the R=4->5 MoeSgStage cliff).
+  // Short-context single-stream defaults (Flash-Next 4.05 bpw, Strix Halo gfx1151, R=1..8 verify sweep with
+  // D=2 MoeSgStageKernel<1..5>, D=2 MoeSgKernel<6..8>, and F16RouterSplit5Kernel<1..6,8>).
   static DraftCosts Default() {
     DraftCosts c;
-    c.verify_ms = {0.f, 23.6f, 26.8f, 30.0f, 33.1f, 38.9f, 41.2f, 43.3f, 45.2f};
-    c.mtp_ms = 0.90f;
+    c.verify_ms = {0.f, 23.1f, 26.8f, 30.4f, 33.7f, 37.6f, 40.0f, 42.7f, 44.4f};
+    c.mtp_ms = 0.88f;
     return c;
   }
   // Single-stream Qwen4-35B-A3B defaults (4.08bpw-hq, Strix Halo gfx1151, R=1..8 verify sweep).

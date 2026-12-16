@@ -1,4 +1,4 @@
-// Standalone GPU bitwise parity test for Unified MoeSgStageKernel<1..4> (CRUCIBLE_MOE_B128=13)
+// Standalone GPU bitwise parity test for Unified MoeSgStageKernel<1..8> (CRUCIBLE_MOE_B128=13)
 // and unfused MoeSgKernel<2..8> across all supported (KR, KS) width pairs:
 //   (4, 6), (4, 8), (5, 8), (6, 8), (3, 7), (35, 7), (4, 7)
 // Compares both MoeSgStageKernel and MoeSgKernel directly against independent ground-truth
@@ -351,7 +351,7 @@ int RunWidthPair(uint32_t seed) {
     fail += RunParityCase<2, KR, KS>(h_experts, sh, c, seed + 200u + c);
     if constexpr (AllR) fail += RunParityCase<3, KR, KS>(h_experts, sh, c, seed + 300u + c);
     fail += RunParityCase<4, KR, KS>(h_experts, sh, c, seed + 400u + c);
-    if constexpr (AllR) fail += RunParityCase<5, KR, KS>(h_experts, sh, c, seed + 500u + c);
+    if constexpr (AllR || kMoeSgStageMaxR >= 5) fail += RunParityCase<5, KR, KS>(h_experts, sh, c, seed + 500u + c);
     fail += RunParityCase<6, KR, KS>(h_experts, sh, c, seed + 600u + c);
     if constexpr (AllR) fail += RunParityCase<7, KR, KS>(h_experts, sh, c, seed + 700u + c);
     fail += RunParityCase<8, KR, KS>(h_experts, sh, c, seed + 800u + c);

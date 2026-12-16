@@ -41,7 +41,7 @@
 namespace crucible {
 
 // Control words: [0] claim counter, [1] exit counter, then 8 per job: [0..4] gate/up units done per 128-column
-// block, [5] mid blocks done. MoeSgStageKernel (moe_sg_stage.h, R <= 4) places kSgCombBlocks combine-arrival
+// block, [5] mid blocks done. MoeSgStageKernel (moe_sg_stage.h, R <= kMoeSgStageMaxR) places kSgCombBlocks combine-arrival
 // counters immediately after its J job entries; static_assert checks they fit inside kSgCtlWords.
 constexpr int kSgJobWords = 8;
 constexpr int kSgCombBlocks = kHidden / 128;
@@ -154,29 +154,36 @@ struct SgXStage {
     off0 = m.off0;
     off1 = m.off1;
   }
+  __device__ __forceinline__ void ZeroUnused(uint32_t* xw) const {
+    if constexpr (N > 1) {
+      if (rows < N) {
+        uint32_t* dst = xw + sp_off;
+#pragma unroll 1
+        for (int r = rows; r < N; ++r) {
+          dst[r * 32 + off0] = 0u;
+          dst[r * 32 + off1] = 0u;
+        }
+      }
+    }
+  }
   __device__ __forceinline__ void StageBlock(int blk, uint32_t* xw) const {
     const int c0 = blk * 128 + lane * 4;
     const uint2 hs = *reinterpret_cast<const uint2*>(suh + c0);
     const __half* sh = reinterpret_cast<const __half*>(&hs);
     uint32_t* dst = xw + sp_off;
     // Keep one row's transform live at a time so the scheduler never hoists N rows of sx + Wht128Dpp
-    // across the K4 weight ring (keeps MoeSgStageKernel<1..4> spill-free on both Qwen4 and Flash-Next).
+    // across the K4 weight ring (keeps MoeSgStageKernel<1..8> spill-free on both Qwen4 and Flash-Next).
 #pragma unroll 1
-    for (int r = 0; r < N; ++r) {
-      if (r < rows) {
-        const int src_row = MoeSgStageUnpackRow(row_pack, r);
-        const float4 sx = *reinterpret_cast<const float4*>(src + (size_t)src_row * lds + c0);
-        const float s[4] = {sx.x, sx.y, sx.z, sx.w};
-        float v[4];
-        LinInLane<false, true>(s, sh, v);  // RoundH(RoundH(s) * suh), Wht128Dpp
-        const __half2 h01 = __halves2half2(__float2half(v[0] * kHadNorm), __float2half(v[1] * kHadNorm));
-        const __half2 h23 = __halves2half2(__float2half(v[2] * kHadNorm), __float2half(v[3] * kHadNorm));
-        dst[r * 32 + off0] = *reinterpret_cast<const uint32_t*>(&h01);
-        dst[r * 32 + off1] = *reinterpret_cast<const uint32_t*>(&h23);
-      } else {
-        dst[r * 32 + off0] = 0u;
-        dst[r * 32 + off1] = 0u;
-      }
+    for (int r = 0; r < rows; ++r) {
+      const int src_row = MoeSgStageUnpackRow(row_pack, r);
+      const float4 sx = *reinterpret_cast<const float4*>(src + (size_t)src_row * lds + c0);
+      const float s[4] = {sx.x, sx.y, sx.z, sx.w};
+      float v[4];
+      LinInLane<false, true>(s, sh, v);  // RoundH(RoundH(s) * suh), Wht128Dpp
+      const __half2 h01 = __halves2half2(__float2half(v[0] * kHadNorm), __float2half(v[1] * kHadNorm));
+      const __half2 h23 = __halves2half2(__float2half(v[2] * kHadNorm), __float2half(v[3] * kHadNorm));
+      dst[r * 32 + off0] = *reinterpret_cast<const uint32_t*>(&h01);
+      dst[r * 32 + off1] = *reinterpret_cast<const uint32_t*>(&h23);
       __builtin_amdgcn_sched_barrier(0);
     }
   }
@@ -274,6 +281,7 @@ __device__ __forceinline__ void MoeSgUnitK4(const LinJob& j, int cb, uint32_t* x
     static_assert(CB == 1, "StageX supports single column block per gate/up unit");
     if (steps & 1) __builtin_trap();
     const SgXStage<N> xst(j, lane, rows, row_pack);
+    xst.ZeroUnused(xw);
     B128u4 wr[D];
 #pragma unroll
     for (int f = 0; f < D; ++f) {
@@ -328,7 +336,10 @@ __device__ __forceinline__ void MoeSgUnitK4(const LinJob& j, int cb, uint32_t* x
             if (!(MUT == 2 && gi == 3 && s == steps - 1)) acc[r][1] = Dot2(P[pg][3], hb, acc[r][1]);
           }
         }
-        // Keep each 2-tile P[2][4] live range strictly disjoint to cut peak VGPRs below the 192-VGPR occupancy cliff.
+        // Keep each 2-tile P[2][4] and x4 live range strictly inside `half` so LLVM never sinks acc[r][1]
+        // past the next StageBlock (eliminates +16 VGPR/row blowup at GuD=4, R=5..8; 0 instructions emitted).
+#pragma unroll
+        for (int r = 0; r < N; ++r) asm volatile("" : "+v"(acc[r][0]), "+v"(acc[r][1]));
         __builtin_amdgcn_sched_barrier(0);
       }
     };
@@ -695,6 +706,7 @@ __device__ __forceinline__ void MoeSgUnitK8(const LinJob& j, int cb, uint32_t* x
   if constexpr (StageX) {
     static_assert(CB == 1 && (DS & 1) == 0, "StageX K8 requires CB == 1 and even DS");
     const SgXStage<N> xst(j, lane, rows, row_pack);
+    xst.ZeroUnused(xw);
 #pragma unroll
     for (int f = 0; f < DS; ++f) {
       load_step(f, wr[f]);
@@ -836,6 +848,7 @@ __device__ __forceinline__ void MoeSgUnitStaged(const LinJob& j, int cb, uint32_
   if constexpr (StageX) {
     static_assert(CB == 1 && (D & 1) == 0, "StageX staged unit requires CB == 1 and even D");
     const SgXStage<N> xst(j, lane, rows, row_pack);
+    xst.ZeroUnused(xw);
 #pragma unroll
     for (int f = 0; f < D; ++f) {
       wc.template Load<CACHE>(f, wr[f]);
@@ -869,6 +882,11 @@ __device__ __forceinline__ void MoeSgUnitStaged(const LinJob& j, int cb, uint32_
           acc[r][0] = Dot2(P[1], hb, acc[r][0]);
           acc[r][1] = Dot2(P[2], ha, acc[r][1]);
           acc[r][1] = Dot2(P[3], hb, acc[r][1]);
+        }
+        if constexpr (K == 35 && N >= 5) {
+#pragma unroll
+          for (int r = 0; r < N; ++r) asm volatile("" : "+v"(acc[r][0]), "+v"(acc[r][1]));
+          __builtin_amdgcn_sched_barrier(0);
         }
       }
       SgLdsOrder();
@@ -925,6 +943,11 @@ __device__ __forceinline__ void MoeSgUnitStaged(const LinJob& j, int cb, uint32_
           acc[r][0] = Dot2(P[1], hb, acc[r][0]);
           acc[r][1] = Dot2(P[2], ha, acc[r][1]);
           acc[r][1] = Dot2(P[3], hb, acc[r][1]);
+        }
+        if constexpr (K == 35 && N >= 5) {
+#pragma unroll
+          for (int r = 0; r < N; ++r) asm volatile("" : "+v"(acc[r][0]), "+v"(acc[r][1]));
+          __builtin_amdgcn_sched_barrier(0);
         }
       }
       SgLdsOrder();
@@ -1073,8 +1096,8 @@ constexpr int kSgTrWave = kSgTrUnit + 6 * kSgTrMaxUnits, kSgTrWords = kSgTrWave 
 // is LinOutBlock's (0 + the S partials in order, Wht128, times kHadNorm times svh) and MoeSgMid's (Silu(g) u,
 // LinScaleLane, LinInLane, times kHadNorm, to half). Rows past `rows` load row rows - 1 and are not stored.
 template <int N>
-__device__ __forceinline__ void MoeSgMidRowsJobs(const LinJob& jg, const LinJob& ju, const LinJob& d, int blk,
-                                                 int rows) {
+__device__ __forceinline__ void MoeSgMidRowsJobsRange(const LinJob& jg, const LinJob& ju, const LinJob& d, int blk,
+                                                      int r_base, int n_rows) {
   const int lane = threadIdx.x & 31;
   const int c0 = blk * 128 + lane * 4;
   float gv[N][4], uv[N][4];
@@ -1085,7 +1108,8 @@ __device__ __forceinline__ void MoeSgMidRowsJobs(const LinJob& jg, const LinJob&
   for (int s = 0; s < jg.S; ++s) {
 #pragma unroll
     for (int r = 0; r < N; ++r) {
-      const float* p = jg.partial + ((size_t)s * jg.R + (r < rows ? r : rows - 1)) * jg.O + c0;
+      const int rr = r_base + (r < n_rows ? r : n_rows - 1);
+      const float* p = jg.partial + ((size_t)s * jg.R + rr) * jg.O + c0;
 #pragma unroll
       for (int i = 0; i < 4; ++i) gv[r][i] += p[i];
     }
@@ -1093,7 +1117,8 @@ __device__ __forceinline__ void MoeSgMidRowsJobs(const LinJob& jg, const LinJob&
   for (int s = 0; s < ju.S; ++s) {
 #pragma unroll
     for (int r = 0; r < N; ++r) {
-      const float* p = ju.partial + ((size_t)s * ju.R + (r < rows ? r : rows - 1)) * ju.O + c0;
+      const int rr = r_base + (r < n_rows ? r : n_rows - 1);
+      const float* p = ju.partial + ((size_t)s * ju.R + rr) * ju.O + c0;
 #pragma unroll
       for (int i = 0; i < 4; ++i) uv[r][i] += p[i];
     }
@@ -1109,7 +1134,7 @@ __device__ __forceinline__ void MoeSgMidRowsJobs(const LinJob& jg, const LinJob&
   __half* xh = UniformPtr(d.xh);
 #pragma unroll
   for (int r = 0; r < N; ++r) {
-    if (r >= rows) break;
+    if (r >= n_rows) break;
     Wht128(gv[r]);
     Wht128(uv[r]);
     float sv[4], v[4];
@@ -1121,8 +1146,14 @@ __device__ __forceinline__ void MoeSgMidRowsJobs(const LinJob& jg, const LinJob&
     }
     LinInLane(sv, sh, v);
 #pragma unroll
-    for (int i = 0; i < 4; ++i) xh[r * kMoeInter + c0 + i] = __float2half(v[i] * kHadNorm);
+    for (int i = 0; i < 4; ++i) xh[(r_base + r) * kMoeInter + c0 + i] = __float2half(v[i] * kHadNorm);
   }
+}
+
+template <int N>
+__device__ __forceinline__ void MoeSgMidRowsJobs(const LinJob& jg, const LinJob& ju, const LinJob& d, int blk,
+                                                 int rows) {
+  MoeSgMidRowsJobsRange<N>(jg, ju, d, blk, 0, rows);
 }
 
 template <int N>
@@ -1130,24 +1161,32 @@ __device__ __forceinline__ void MoeSgMidRows(const LinJob* gu, const LinJob& d, 
   MoeSgMidRowsJobs<N>(gu[u * 2], gu[u * 2 + 1], d, blk, rows);
 }
 
-// Compact mid row dispatch so 1..4-row routed experts avoid loading 8 rows of partials.
-// Bitwise identical to MoeSgMidRows<R> for all r < rows.
+// Compact mid row dispatch so 1..4-row routed experts avoid loading extra rows of partials,
+// and 5..8-row jobs process in two <= 4-row batches to cap peak mid VGPRs at 32 (0-ULP identical).
 template <int R>
 __device__ __forceinline__ void MoeSgMidRowsDispatchJobs(const LinJob& jg, const LinJob& ju, const LinJob& d, int blk,
                                                          int rows) {
   if (rows <= 1) {
-    MoeSgMidRowsJobs<1>(jg, ju, d, blk, rows);
+    MoeSgMidRowsJobsRange<1>(jg, ju, d, blk, 0, rows);
   } else if constexpr (R > 2) {
     if (rows <= 2) {
-      MoeSgMidRowsJobs<2>(jg, ju, d, blk, rows);
+      MoeSgMidRowsJobsRange<2>(jg, ju, d, blk, 0, rows);
     } else if constexpr (R > 4) {
-      if (rows <= 4) MoeSgMidRowsJobs<4>(jg, ju, d, blk, rows);
-      else MoeSgMidRowsJobs<R>(jg, ju, d, blk, rows);
+      if (rows <= 4) {
+        MoeSgMidRowsJobsRange<4>(jg, ju, d, blk, 0, rows);
+      } else {
+#pragma unroll 1
+        for (int r0 = 0; r0 < rows; r0 += 4) {
+          const int nr = rows - r0 < 4 ? rows - r0 : 4;
+          MoeSgMidRowsJobsRange<4>(jg, ju, d, blk, r0, nr);
+          __builtin_amdgcn_sched_barrier(0);
+        }
+      }
     } else {
-      MoeSgMidRowsJobs<R>(jg, ju, d, blk, rows);
+      MoeSgMidRowsJobsRange<R>(jg, ju, d, blk, 0, rows);
     }
   } else {
-    MoeSgMidRowsJobs<R>(jg, ju, d, blk, rows);
+    MoeSgMidRowsJobsRange<R>(jg, ju, d, blk, 0, rows);
   }
 }
 template <int R>

@@ -1,4 +1,4 @@
-// Host C++20 ASan+UBSan unit & property tests for MoeSgStageKernel<1..4> (moe_sg_stage.h, moe_b128_switch.h,
+// Host C++20 ASan+UBSan unit & property tests for MoeSgStageKernel<1..8> (moe_sg_stage.h, moe_b128_switch.h,
 // moe_chunk_map.h): routing dedup, row packing, SgXStage vs SgX LDS layout bit-exactness, wave-claimed work-item
 // scheduling, deterministic combine-block arrival counters, LookaheadHold bounds, and K-pair / runtime fallbacks.
 // Compiles under both -DQWEN4_MODEL_TARGET=1 and Flash-Next (-UQWEN4_MODEL_TARGET).
@@ -184,9 +184,21 @@ void CheckRouteDedupAndPack(int R, const std::vector<int>& sel) {
   }
 }
 
+void TestPackRowsUint8AllNibbles() {
+  const uint8_t seq[8] = {0, 1, 2, 3, 4, 5, 6, 7};
+  const uint8_t rev[8] = {7, 6, 5, 4, 3, 2, 1, 0};
+  assert(MoeSgStagePackRows(seq, 8) == kMoeSgStageSharedRowPack);
+  const uint32_t packed_rev = MoeSgStagePackRows(rev, 8);
+  for (int i = 0; i < 8; ++i) assert(MoeSgStageUnpackRow(packed_rev, i) == 7 - i);
+  // Extra elements past 8 are ignored without shift overflow.
+  const uint8_t over[10] = {1, 3, 5, 7, 2, 4, 6, 0, 9, 9};
+  const uint32_t packed_over = MoeSgStagePackRows(over, 10);
+  for (int i = 0; i < 8; ++i) assert(MoeSgStageUnpackRow(packed_over, i) == int(over[i]));
+}
+
 void TestRoutingDedupAndPacking() {
   std::mt19937 rng(0x44700002u);
-  // Deterministic edge cases for R = 1..4: all identical across rows, all disjoint across rows, partial overlap.
+  // Deterministic edge cases for R = 1..8: all identical across rows, all disjoint across rows, partial overlap.
   for (int R = 1; R <= kMoeSgStageMaxR; ++R) {
     // Case 1: identical experts across all rows -> maximum dedup (n = kTopK, count[u] = R).
     std::vector<int> same(R * kTopK);
@@ -322,8 +334,12 @@ void TestWorkItemScheduleAndCombineCounters() {
 }
 
 void TestEligibilityAndFallbacks() {
+#ifdef QWEN4_MODEL_TARGET
   static_assert(kMoeSgStageMaxR == 4);
-  // Clean stock EXL3 supported (kr, ks) pairs at R = 1..4 with mode 13 are eligible (including under CRUCIBLE_EXACT=1).
+#else
+  static_assert(kMoeSgStageMaxR == 5);
+#endif
+  // Clean stock EXL3 supported (kr, ks) pairs at R = 1..kMoeSgStageMaxR with mode 13 are eligible.
   const std::pair<int, int> supported_k[] = {{4, 6}, {4, 8}, {5, 8}, {6, 8}, {3, 7}, {35, 7}, {4, 7}};
   for (auto [kr, ks] : supported_k) {
     for (int r = 1; r <= kMoeSgStageMaxR; ++r) {
@@ -339,8 +355,8 @@ void TestEligibilityAndFallbacks() {
     assert(!MoeSgStageEligible(kMoeB128Stage, r, 3, 8, 4, false, false, false, false, false, false, false, 5));
     assert(!MoeSgStageEligible(kMoeB128Stage, r, 35, 8, 4, false, false, false, false, false, false, false, 5));
   }
-  // R outside 1..4 falls back (R = 5..32 use unfused MoeSgKernel).
-  for (int r : {0, 5, 6, 8, 12, 16, 32}) {
+  // R outside 1..kMoeSgStageMaxR falls back to unfused MoeSgKernel.
+  for (int r : {0, kMoeSgStageMaxR + 1, 9, 10, 12, 16, 32}) {
     for (auto [kr, ks] : supported_k) {
       assert(!MoeSgStageEligible(kMoeB128Stage, r, kr, ks, 4, false, false, false, false, false, false, false));
     }
@@ -372,6 +388,7 @@ void TestEligibilityAndFallbacks() {
 
 int main() {
   TestSgXStageLdsExactParity();
+  TestPackRowsUint8AllNibbles();
   TestRoutingDedupAndPacking();
   TestWorkItemScheduleAndCombineCounters();
   TestEligibilityAndFallbacks();

@@ -153,8 +153,8 @@ __global__ void __launch_bounds__(320) F16RouterSplit5Kernel(const __half* __res
                                                              float* __restrict__ y, int ldy, int R) {
   constexpr int kRouterU4 = kHidden / 8;
   static_assert(kHidden == 5 * 512 && kRouterU4 == 320 &&
-                (R_MAX == 1 || R_MAX == 2 || R_MAX == 3 || R_MAX == 4 || R_MAX == 8));
-  constexpr bool kExact = (R_MAX <= 4);
+                (R_MAX == 1 || R_MAX == 2 || R_MAX == 3 || R_MAX == 4 || R_MAX == 5 || R_MAX == 6 || R_MAX == 8));
+  constexpr bool kExact = (R_MAX <= 6);
   PublishWeights(W);
   if constexpr (!kExact) {
     const int first = int(blockIdx.x) * R_MAX;
@@ -162,10 +162,27 @@ __global__ void __launch_bounds__(320) F16RouterSplit5Kernel(const __half* __res
     y += size_t(first) * ldy;
     R = min(R_MAX, R - first);
   }
+  // R = 1..6 use exact 1-pass LDS <= 30,720 B (<= 32 KiB -> 2+ blocks/CU, 0.696/0.702 ms at R=5/6);
+  // R >= 7 use 1-pass R_MAX=8 (40,960 B, 0.979/1.064 ms at R=7/8, beating 2-pass 20 KiB by 0.11 ms).
   __shared__ union {
     uint4 xs[R_MAX][320];
     float partial[2][5][R_MAX];
   } smem;
+
+  const int wave = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int row_in_blk = wave >= 5 ? 1 : 0;
+  const int q_id = wave - row_in_blk * 5;
+  const int o = (kExact ? int(blockIdx.x) : int(blockIdx.y)) * 2 + row_in_blk;
+  const bool active = (o < O);
+  const int k_base = q_id * 512;
+
+  uint4 w0{}, w1{};
+  if (active) {
+    const __half* w_row = W + (size_t)o * kHidden + k_base + lane * 8;
+    w0 = LoadNT(reinterpret_cast<const uint4*>(w_row));
+    w1 = LoadNT(reinterpret_cast<const uint4*>(w_row + 256));
+  }
 
   if constexpr (kExact) {
 #pragma unroll
@@ -177,40 +194,30 @@ __global__ void __launch_bounds__(320) F16RouterSplit5Kernel(const __half* __res
   }
   __syncthreads();
 
-  const int wave = threadIdx.x >> 5;
-  const int lane = threadIdx.x & 31;
-  const int row_in_blk = wave >= 5 ? 1 : 0;
-  const int q_id = wave - row_in_blk * 5;
-  const int o = (kExact ? int(blockIdx.x) : int(blockIdx.y)) * 2 + row_in_blk;
-  const bool active = (o < O);
-
   float acc[R_MAX];
 #pragma unroll
   for (int r = 0; r < R_MAX; ++r) acc[r] = 0.f;
 
-  if (active) {
-    const int k_base = q_id * 512;
-    const __half* w_row = W + (size_t)o * kHidden + k_base + lane * 8;
-    const uint4 w0 = LoadNT(reinterpret_cast<const uint4*>(w_row));
-    const uint4 w1 = LoadNT(reinterpret_cast<const uint4*>(w_row + 256));
-    auto accum_f16 = [&](const uint4 w4, int local_k) {
-      const __half2* wh = reinterpret_cast<const __half2*>(&w4);
+  auto accum = [&](const uint4 w4, int local_k) {
+    const __half2* wh = reinterpret_cast<const __half2*>(&w4);
 #pragma unroll
-      for (int r = 0; r < R_MAX; ++r) {
-        if constexpr (!kExact) {
-          if (r >= R) break;
-        }
-        asm volatile("" ::: "memory");
-        const uint4 x4 = smem.xs[r][(local_k >> 3) + lane];
-        const __half2* xh = reinterpret_cast<const __half2*>(&x4);
-        float a = acc[r];
-#pragma unroll
-        for (int i = 0; i < 4; ++i) a = Dot2(wh[i], xh[i], a);
-        acc[r] = a;
+    for (int r = 0; r < R_MAX; ++r) {
+      if constexpr (!kExact) {
+        if (r >= R) break;
       }
-    };
-    accum_f16(w0, k_base);
-    accum_f16(w1, k_base + 256);
+      asm volatile("" ::: "memory");
+      const uint4 x4 = smem.xs[r][(local_k >> 3) + lane];
+      const __half2* xh = reinterpret_cast<const __half2*>(&x4);
+      float a = acc[r];
+#pragma unroll
+      for (int i = 0; i < 4; ++i) a = Dot2(wh[i], xh[i], a);
+      acc[r] = a;
+    }
+  };
+
+  if (active) {
+    accum(w0, k_base);
+    accum(w1, k_base + 256);
 #pragma unroll
     for (int r = 0; r < R_MAX; ++r) {
       if constexpr (!kExact) {
@@ -252,6 +259,8 @@ inline void LaunchF16RouterSplit5(const __half* W, int O, const float* x, int ld
   else if (R == 2) F16RouterSplit5Kernel<2><<<blocks, 320, 0, stream>>>(W, O, x, ldx, y, ldy, R);
   else if (R == 3) F16RouterSplit5Kernel<3><<<blocks, 320, 0, stream>>>(W, O, x, ldx, y, ldy, R);
   else if (R == 4) F16RouterSplit5Kernel<4><<<blocks, 320, 0, stream>>>(W, O, x, ldx, y, ldy, R);
+  else if (R == 5) F16RouterSplit5Kernel<5><<<blocks, 320, 0, stream>>>(W, O, x, ldx, y, ldy, R);
+  else if (R == 6) F16RouterSplit5Kernel<6><<<blocks, 320, 0, stream>>>(W, O, x, ldx, y, ldy, R);
   else F16RouterSplit5Kernel<8><<<dim3((R + 7) / 8, blocks), 320, 0, stream>>>(W, O, x, ldx, y, ldy, R);
 }
 #endif
