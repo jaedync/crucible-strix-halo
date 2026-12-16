@@ -187,3 +187,95 @@ fn lone_surrogate_keys_repeat_only_as_in_python() {
         assert_eq!(error.is_too_deep(), python_accepts, "{text} inside 1000 arrays");
     }
 }
+
+// Regression test (gufo#1687): a model can close a Markdown code fence and immediately open <tool_call>
+// on the same line (with or without horizontal whitespace). Both Flash-Next (Checkpoint) and Qwen4 must
+// preserve the fenced code block in `content`, emit finish_reason="tool_calls", and stream identical deltas.
+#[test]
+fn fence_glued_tool_call_parses_whole_and_streamed() {
+    let tools = pyjson::loads(
+        r#"[{"type":"function","function":{"name":"read_file","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}}]"#,
+    )
+    .unwrap();
+    let req = ToolRequest {
+        tools: tools.as_list().unwrap().to_vec(),
+        tool_choice: Value::str("auto"),
+        parallel_tool_calls: true,
+        constraint: false,
+    };
+    let call = "<tool_call>\n<function=read_file>\n<parameter=path>src/main.rs</parameter>\n</function>\n</tool_call>";
+    let cases = [
+        ("Here is the code:\n```rust\nfn f() {}\n```", ""),
+        ("Here is the code:\n```rust\nfn f() {}\n```", " "),
+        ("Here is the code:\n```rust\nfn f() {}\n```", "\t"),
+        ("Here is the code:\n~~~python\nprint(1)\n~~~", ""),
+        ("Here is the code:\n~~~python\nprint(1)\n~~~", "  "),
+        ("Example:\n```\n<tool_call> literal prose example\n```", ""),
+    ];
+    for flavor in [Flavor::Checkpoint, Flavor::Qwen4] {
+        for (prefix, sep) in cases {
+            let full = format!("{prefix}{sep}{call}");
+            let want_content = format!("{prefix}{sep}");
+            for stream in [false, true] {
+                let mut out = ToolOutput::new(flavor, req.clone(), stream, false).unwrap();
+                let mut streamed_content = String::new();
+                let mut streamed_args = String::new();
+                let mut streamed_name = String::new();
+                if stream {
+                    for ch in full.chars() {
+                        let piece = ch.to_string();
+                        streamed_content.push_str(&out.feed(&piece).unwrap());
+                        for delta in out.take_deltas() {
+                            if let Some(calls) = delta.get("tool_calls").and_then(Value::as_list) {
+                                for item in calls {
+                                    if let Some(f) = item.get("function") {
+                                        if let Some(n) = f.get("name").and_then(Value::as_str) {
+                                            streamed_name.push_str(n);
+                                        }
+                                        if let Some(a) = f.get("arguments").and_then(Value::as_str) {
+                                            streamed_args.push_str(a);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    streamed_content.push_str(&out.feed(&full).unwrap());
+                }
+                let (message, final_deltas, reason) = out.finish("stop").unwrap();
+                for delta in final_deltas {
+                    if let Some(calls) = delta.get("tool_calls").and_then(Value::as_list) {
+                        for item in calls {
+                            if let Some(f) = item.get("function") {
+                                if let Some(n) = f.get("name").and_then(Value::as_str) {
+                                    streamed_name.push_str(n);
+                                }
+                                if let Some(a) = f.get("arguments").and_then(Value::as_str) {
+                                    streamed_args.push_str(a);
+                                }
+                            }
+                        }
+                    }
+                }
+                assert_eq!(reason, "tool_calls", "{flavor:?} stream={stream} prefix={prefix:?}");
+                assert!(!out.fallback, "{flavor:?} stream={stream} fell back: {:?}", out.invalid);
+                assert_eq!(
+                    message.get("content").and_then(Value::as_str),
+                    Some(want_content.as_str()),
+                    "{flavor:?} stream={stream}"
+                );
+                assert_eq!(streamed_content, want_content, "{flavor:?} stream={stream}");
+                let calls = message.get("tool_calls").and_then(Value::as_list).expect("tool_calls list");
+                assert_eq!(calls.len(), 1, "{flavor:?} stream={stream}");
+                let func = calls[0].get("function").unwrap();
+                assert_eq!(func.get("name").and_then(Value::as_str), Some("read_file"));
+                assert_eq!(func.get("arguments").and_then(Value::as_str), Some(r#"{"path":"src/main.rs"}"#));
+                if stream {
+                    assert_eq!(streamed_name, "read_file", "{flavor:?}");
+                    assert_eq!(streamed_args, r#"{"path":"src/main.rs"}"#, "{flavor:?}");
+                }
+            }
+        }
+    }
+}
