@@ -1,0 +1,253 @@
+name: Publish GHCR runtime image
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to package (for example, v0.44.33)
+        required: true
+        type: string
+      update_latest:
+        description: Also update the latest tag (only for non-prerelease releases)
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ghcr-${{ github.event.release.tag_name || inputs.tag || github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  publish-ghcr:
+    name: Build and publish GHCR runtime image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.12'
+
+      - name: Resolve release tag, commit, and latest policy
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_UPDATE_LATEST: ${{ inputs.update_latest }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "release" ]; then
+            tag="$RELEASE_TAG"
+          else
+            tag="$INPUT_TAG"
+          fi
+          if ! printf '%s' "$tag" | grep -Eq '^v0\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'; then
+            echo "::error::Invalid release tag: $tag"
+            exit 1
+          fi
+
+          release_json=$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json tagName,isDraft,isPrerelease)
+          is_draft=$(printf '%s' "$release_json" | python3 -I -c 'import json,sys; print("true" if json.load(sys.stdin)["isDraft"] else "false")')
+          is_prerelease=$(printf '%s' "$release_json" | python3 -I -c 'import json,sys; print("true" if json.load(sys.stdin)["isPrerelease"] else "false")')
+          if [ "$is_draft" = "true" ]; then
+            echo "::error::Refusing to publish a draft release: $tag"
+            exit 1
+          fi
+
+          commit=$(git rev-parse --verify "refs/tags/${tag}^{commit}")
+          if ! printf '%s' "$commit" | grep -Eq '^[0-9a-f]{40}$'; then
+            echo "::error::Tag $tag does not resolve to a valid commit SHA"
+            exit 1
+          fi
+
+          tree_ver=$(git show "${commit}:VERSION" | tr -d '[:space:]')
+          if [ "$tree_ver" != "${tag#v}" ]; then
+            echo "::error::VERSION at $tag ($tree_ver) does not match tag (${tag#v})"
+            exit 1
+          fi
+
+          push_latest="false"
+          if [ "$is_prerelease" = "true" ]; then
+            if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$INPUT_UPDATE_LATEST" = "true" ]; then
+              echo "::error::Refusing to update latest for prerelease $tag"
+              exit 1
+            fi
+          elif [ "$EVENT_NAME" = "release" ]; then
+            latest_tag=$(gh api "repos/${GITHUB_REPOSITORY}/releases/latest" --jq '.tag_name' 2>/dev/null || true)
+            if [ "$latest_tag" = "$tag" ]; then
+              push_latest="true"
+            fi
+          elif [ "$INPUT_UPDATE_LATEST" = "true" ]; then
+            push_latest="true"
+          fi
+
+          image="ghcr.io/$(printf '%s' "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')"
+          asset="crucible-${tag}-linux-x86_64-gfx1151.tar.gz"
+          created=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+
+          {
+            echo "tag=${tag}"
+            echo "version=${tag#v}"
+            echo "commit=${commit}"
+            echo "asset=${asset}"
+            echo "image=${image}"
+            echo "created=${created}"
+            echo "is_prerelease=${is_prerelease}"
+            echo "push_latest=${push_latest}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Download and verify release assets
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          COMMIT: ${{ steps.meta.outputs.commit }}
+          ASSET: ${{ steps.meta.outputs.asset }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          ctx="${RUNNER_TEMP}/ghcr-ctx"
+          rm -rf "$ctx"
+          mkdir -p "$ctx"
+
+          gh release download "$TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --pattern "$ASSET" \
+            --pattern "SHA256SUMS" \
+            --dir "$ctx"
+
+          (
+            cd "$ctx"
+            sha256sum -c SHA256SUMS
+          )
+
+          python3 -I - "$ctx" "$TAG" "$COMMIT" "$ASSET" <<'PY'
+          import hashlib
+          import pathlib
+          import sys
+
+          sys.path.insert(0, str(pathlib.Path("tools").resolve()))
+          from crucible_cli import bundle
+
+          ctx = pathlib.Path(sys.argv[1])
+          tag = sys.argv[2]
+          commit = sys.argv[3]
+          asset = sys.argv[4]
+
+          archive = ctx / asset
+          sums = ctx / "SHA256SUMS"
+          if set(ctx.iterdir()) != {archive, sums}:
+              raise SystemExit(f"Expected only {asset} and SHA256SUMS in {ctx}")
+          for path in (archive, sums):
+              if path.is_symlink() or not path.is_file():
+                  raise SystemExit(f"Expected regular file: {path}")
+          if sums.stat().st_size > 1024:
+              raise SystemExit("SHA256SUMS is too large")
+          digest = bundle.sums_hash(sums.read_bytes(), asset)
+          with archive.open("rb") as src:
+              if hashlib.file_digest(src, "sha256").hexdigest() != digest:
+                  raise SystemExit(f"SHA256SUMS mismatch for {asset}")
+          manifest = bundle.verify(archive, tag, commit)
+          build_info = manifest.get("build_info", {})
+          if build_info.get("dirty") != "0" or build_info.get("commit") != commit:
+              raise SystemExit(f"Release build_info is not a clean build of {commit}: {build_info!r}")
+          print(f"Verified {asset} for {tag} ({commit[:12]}, dirty=0)")
+          PY
+
+      - name: Build lightweight runtime image
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          COMMIT: ${{ steps.meta.outputs.commit }}
+          IMAGE: ${{ steps.meta.outputs.image }}
+          CREATED: ${{ steps.meta.outputs.created }}
+        run: |
+          set -euo pipefail
+          docker build \
+            --file Dockerfile.ghcr \
+            --platform linux/amd64 \
+            --pull \
+            --build-arg "CRUCIBLE_VERSION=${TAG}" \
+            --build-arg "CRUCIBLE_COMMIT=${COMMIT}" \
+            --label "org.opencontainers.image.created=${CREATED}" \
+            --tag "${IMAGE}:${TAG}" \
+            "${RUNNER_TEMP}/ghcr-ctx"
+
+      - name: Smoke test built runtime image
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          COMMIT: ${{ steps.meta.outputs.commit }}
+          IMAGE: ${{ steps.meta.outputs.image }}
+        run: |
+          set -euo pipefail
+          ref="${IMAGE}:${TAG}"
+
+          got_version=$(docker run --rm "$ref" --version)
+          test "$got_version" = "crucible ${VERSION}"
+
+          setup_help=$(docker run --rm --entrypoint /opt/crucible/bin/crucible "$ref" setup --help)
+          printf '%s\n' "$setup_help" | grep -q 'usage: crucible setup'
+
+          docker run --rm --entrypoint /bin/sh "$ref" -c '
+            set -eu
+            want_ver="$1"
+            ls -la /opt/crucible/bin /opt/crucible/lib/crucible
+            test "$(cat /opt/crucible/VERSION)" = "$want_ver"
+            ldd_out="$(ldd /opt/crucible/bin/crucible /opt/crucible/lib/crucible/*.so)"
+            printf "%s\n" "$ldd_out" | grep -q "libamdhip64\.so\.7 => /opt/rocm"
+            ! printf "%s\n" "$ldd_out" | grep "not found"
+            test ! -e /opt/crucible/.git
+            test -z "$(find /opt/crucible -name "*.safetensors" -o -name "*.gguf")"
+          ' _ "$VERSION"
+
+          inspect_json=$(docker image inspect "$ref")
+          INSPECT_JSON="$inspect_json" python3 -I - "$TAG" "$COMMIT" <<'PY'
+          import json
+          import os
+          import sys
+
+          tag, commit = sys.argv[1], sys.argv[2]
+          labels = json.loads(os.environ["INSPECT_JSON"])[0]["Config"]["Labels"] or {}
+          want = {
+              "org.opencontainers.image.title": "crucible",
+              "org.opencontainers.image.version": tag,
+              "org.opencontainers.image.source": "https://github.com/jaedync/crucible-strix-halo",
+              "org.opencontainers.image.licenses": "Apache-2.0",
+              "org.opencontainers.image.revision": commit,
+          }
+          for key, expected in want.items():
+              if labels.get(key) != expected:
+                  raise SystemExit(f"Label {key} is {labels.get(key)!r}, expected {expected!r}")
+          if not labels.get("org.opencontainers.image.description"):
+              raise SystemExit("Missing org.opencontainers.image.description label")
+          PY
+
+      - name: Log in to GHCR and push image
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          IMAGE: ${{ steps.meta.outputs.image }}
+          PUSH_LATEST: ${{ steps.meta.outputs.push_latest }}
+          GHCR_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push "${IMAGE}:${TAG}"
+          if [ "$PUSH_LATEST" = "true" ]; then
+            docker tag "${IMAGE}:${TAG}" "${IMAGE}:latest"
+            docker push "${IMAGE}:latest"
+          fi
+
+      - name: Log out of GHCR
+        if: always()
+        run: docker logout ghcr.io || true
