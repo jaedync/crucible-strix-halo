@@ -23,12 +23,13 @@ fn tag(begin: &str, content: Value, end: &str) -> Value {
     Value::Dict(dict! {"type" => "tag", "begin" => begin, "content" => content, "end" => end})
 }
 
-fn any_text(exclude: &str) -> Value {
-    Value::Dict(dict! {"type" => "any_text", "excludes" => vec![Value::str(exclude)]})
+fn any_text_many(excludes: &[&str]) -> Value {
+    let list: Vec<Value> = excludes.iter().map(|s| Value::str(*s)).collect();
+    Value::Dict(dict! {"type" => "any_text", "excludes" => list})
 }
 
-fn param_end() -> String {
-    format!("</{DSML} parameter>")
+fn mark_close() -> String {
+    format!("</{DSML}")
 }
 
 fn param_end_nl() -> String {
@@ -39,6 +40,10 @@ fn invoke_end() -> String {
     format!("</{DSML} invoke>")
 }
 
+fn invoke_end_compact() -> String {
+    format!("</{DSML}invoke>")
+}
+
 fn calls_open_nl() -> String {
     format!("{CALLS_OPEN}\n")
 }
@@ -47,11 +52,13 @@ fn calls_close_nl() -> String {
     format!("\n{CALLS_CLOSE}")
 }
 
-fn argument_tag(key: &str, is_string: bool, value: Option<Value>, end_exclude: &str, end_nl: &str) -> Value {
+fn argument_tag(key: &str, is_string: bool, value: Option<Value>, close_prefix: &str, end_nl: &str) -> Value {
     let flag = if is_string { "true" } else { "false" };
     let begin = format!("<{DSML} parameter name=\"{key}\" string=\"{flag}\">");
     match value {
-        None => tag(&begin, any_text(end_exclude), end_nl),
+        // Exclude `</｜DSML｜` (covers spaced `</｜DSML｜ parameter>`, compact `</｜DSML｜parameter>`, and any other
+        // DSML closing tag that dsml::marked_param_close could match early).
+        None => tag(&begin, any_text_many(&[close_prefix]), end_nl),
         Some(value) => Value::Dict(dict! {
             "type" => "sequence", "elements" => vec![const_string(&begin), value, const_string(end_nl)],
         }),
@@ -70,11 +77,12 @@ pub fn call_format(tool: &Value, strict: bool) -> Result<Value, ApiError> {
     let begin = format!("<{DSML} invoke name=\"{name}\">\n");
     let end = invoke_end();
     if !strict {
-        return Ok(tag(&begin, any_text(&end), &end));
+        let compact = invoke_end_compact();
+        return Ok(tag(&begin, any_text_many(&[&end, &compact]), &end));
     }
     let default = Value::Dict(dict! {"type" => "object", "properties" => Dict::new()});
     let root = tool.get("function").and_then(|f| f.get("parameters")).unwrap_or(&default);
-    let p_end = param_end();
+    let close_prefix = mark_close();
     let p_end_nl = param_end_nl();
     let mut budget = super::grammar_work_budget();
     let elements = strict_arguments(root, &mut budget, |key, schema, budget| {
@@ -86,8 +94,8 @@ pub fn call_format(tool: &Value, strict: bool) -> Result<Value, ApiError> {
             .with_code("constraint_keyword"));
         }
         let is_str = raw_string(schema, root, budget).map_err(limit_only("tools"))?;
-        let val = parameter_value(schema, root, "tools", budget, &p_end)?;
-        Ok(argument_tag(key, is_str, val, &p_end, &p_end_nl))
+        let val = parameter_value(schema, root, "tools", budget, &close_prefix)?;
+        Ok(argument_tag(key, is_str, val, &close_prefix, &p_end_nl))
     })?;
     let content = if elements.is_empty() {
         const_string("")
@@ -162,7 +170,7 @@ mod tests {
             at(path, &["begin"]).as_str(),
             Some(format!("<{DSML} parameter name=\"path\" string=\"true\">").as_str())
         );
-        assert_eq!(dumps(at(path, &["content"])), dumps(&any_text(&param_end())));
+        assert_eq!(dumps(at(path, &["content"])), dumps(&any_text_many(&[&mark_close()])));
         assert_eq!(at(path, &["end"]).as_str(), Some(param_end_nl().as_str()));
         let limit = at(&tag, &["content", "elements", "1"]);
         assert_eq!(at(limit, &["type"]).as_str(), Some("optional"));
@@ -199,11 +207,20 @@ mod tests {
     }
 
     #[test]
-    fn unsafe_dsml_attr_parameter_name_is_refused() {
+    fn unsafe_dsml_attr_parameter_name_and_compact_close_enum_are_refused() {
         let bad = v(r#"{"type": "function", "function": {"name": "f", "strict": true, "parameters": {
             "type": "object", "properties": {"a\"b": {"type": "string"}}, "required": ["a\"b"]}}}"#);
         let err = call_format(&bad, true).unwrap_err();
         assert_eq!(err.code.as_deref(), Some("constraint_keyword"));
+        // Regression R2-M1: both spaced `</｜DSML｜ parameter>` and compact `</｜DSML｜parameter>` must be refused.
+        for bad_val in [format!("a</{DSML} parameter>b"), format!("a</{DSML}parameter>b")] {
+            let enum_tool = v(&format!(
+                r#"{{"type": "function", "function": {{"name": "f", "strict": true, "parameters": {{
+                    "type": "object", "properties": {{"x": {{"type": "string", "enum": ["ok", "{bad_val}"]}}}}}}}}}}"#
+            ));
+            let e = call_format(&enum_tool, true).unwrap_err();
+            assert_eq!(e.code.as_deref(), Some("constraint_keyword"));
+        }
     }
 
     #[test]
