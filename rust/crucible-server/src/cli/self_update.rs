@@ -440,14 +440,30 @@ impl UpdateConfig {
     }
 }
 
+fn run_command_retry_etxtbsy(cmd: &mut Command) -> std::io::Result<std::process::Output> {
+    // On Linux, executing a freshly written binary can transiently return ETXTBSY if a sibling thread
+    // forked while the writable descriptor was open. Retry briefly only on ETXTBSY.
+    for attempt in 0..6 {
+        match cmd.output() {
+            Ok(out) => return Ok(out),
+            Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) && attempt < 5 => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    cmd.output()
+}
+
 fn run_binary_self_test(bin_path: &Path, plugin_dir: &Path, expected_tag: &str) -> Result<(), String> {
     let want_ver = expected_tag.strip_prefix('v').unwrap_or(expected_tag);
     // Isolate from any ambient CRUCIBLE_ROOT/VERSION so --version tests the staged binary's own embedded version.
-    let ver_out = Command::new(bin_path)
+    let mut ver_cmd = Command::new(bin_path);
+    ver_cmd
         .arg("--version")
         .env("CRUCIBLE_ROOT", "/nonexistent-crucible-root")
-        .env("CRUCIBLE_NO_UPDATE_CHECK", "1")
-        .output()
+        .env("CRUCIBLE_NO_UPDATE_CHECK", "1");
+    let ver_out = run_command_retry_etxtbsy(&mut ver_cmd)
         .map_err(|e| format!("self-test '{} --version' failed to run: {e}", bin_path.display()))?;
     if !ver_out.status.success() {
         return Err(format!("self-test '{} --version' exited {}", bin_path.display(), ver_out.status));
@@ -458,12 +474,13 @@ fn run_binary_self_test(bin_path: &Path, plugin_dir: &Path, expected_tag: &str) 
     if trimmed != expected_line && trimmed != want_ver {
         return Err(format!("self-test version mismatch: expected {expected_line:?}, got {trimmed:?}"));
     }
-    let chk_out = Command::new(bin_path)
+    let mut chk_cmd = Command::new(bin_path);
+    chk_cmd
         .args(["setup", "--check"])
         .env("CRUCIBLE_ROOT", "/nonexistent-crucible-root")
         .env("CRUCIBLE_PLUGIN_DIR", plugin_dir)
-        .env("CRUCIBLE_NO_UPDATE_CHECK", "1")
-        .output()
+        .env("CRUCIBLE_NO_UPDATE_CHECK", "1");
+    let chk_out = run_command_retry_etxtbsy(&mut chk_cmd)
         .map_err(|e| format!("self-test '{} setup --check' failed to run: {e}", bin_path.display()))?;
     if !chk_out.status.success() {
         return Err(format!(
@@ -1216,7 +1233,12 @@ mod tests {
             post_swap_hook: Some(Box::new(|_, _| Err("simulated post-swap failure".into()))),
         };
         let mut out = Vec::new();
-        assert_eq!(execute_update(&cfg_rb, false, &mut Cursor::new(b"".as_slice()), &mut out), EXIT_ROLLED_BACK);
+        assert_eq!(
+            execute_update(&cfg_rb, false, &mut Cursor::new(b"".as_slice()), &mut out),
+            EXIT_ROLLED_BACK,
+            "out={}",
+            String::from_utf8_lossy(&out)
+        );
         let _ = h.join();
         assert_eq!(fs::read_to_string(&bin).unwrap(), old_script);
         assert_eq!(fs::read_to_string(lib.join("libcrucible_qwen4.so")).unwrap(), "old-qwen4\n");
@@ -1237,7 +1259,12 @@ mod tests {
             post_swap_hook: None,
         };
         let mut out = Vec::new();
-        assert_eq!(execute_update(&cfg_ok, false, &mut Cursor::new(b"".as_slice()), &mut out), EXIT_OK);
+        assert_eq!(
+            execute_update(&cfg_ok, false, &mut Cursor::new(b"".as_slice()), &mut out),
+            EXIT_OK,
+            "out={}",
+            String::from_utf8_lossy(&out)
+        );
         let _ = h.join();
         assert_eq!(fs::read_to_string(&bin).unwrap(), new_script);
         assert_eq!(fs::read_to_string(prev_path(&bin)).unwrap(), old_script);

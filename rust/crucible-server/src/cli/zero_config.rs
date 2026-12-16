@@ -2111,6 +2111,19 @@ mod tests {
         std::fs::set_permissions(&bad_ident_leaf, std::fs::Permissions::from_mode(0o700)).unwrap();
         std::fs::write(bad_ident_leaf.join("0123456789abcdef-0123456789abcdef-0123456789abcdef"), b"not-a-dir").unwrap();
         assert!(probe_live_state_dir(&bad_ident_leaf).is_err());
+        // Directory named `write-ledger` (must be regular file) is rejected.
+        let bad_ledger_leaf = probe_tmp.join("bad-ledger-leaf");
+        std::fs::create_dir_all(bad_ledger_leaf.join("write-ledger")).unwrap();
+        std::fs::set_permissions(&bad_ledger_leaf, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(probe_live_state_dir(&bad_ledger_leaf).is_err());
+        // M-R2-1: 0o775 parent owned by current user's primary group passes parent permission check
+        // (fails only if /tmp is tmpfs, never with "writable by other users").
+        let upg_parent = probe_tmp.join("upg-parent");
+        std::fs::create_dir_all(&upg_parent).unwrap();
+        std::fs::set_permissions(&upg_parent, std::fs::Permissions::from_mode(0o775)).unwrap();
+        if let Err(err) = probe_live_state_dir(&upg_parent.join("states")) {
+            assert!(!err.contains("writable by other users"), "UPG 0775 parent wrongly rejected: {err}");
+        }
         let _ = std::fs::remove_dir_all(&probe_tmp);
 
         let _ = std::fs::remove_dir_all(&dir);
