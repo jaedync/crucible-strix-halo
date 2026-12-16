@@ -39,6 +39,11 @@ The same text is in the notes of each release on GitHub.
 - Added stderr warnings in `crucible setup` and a `temp-env` check in `./crucible doctor` that blocks `start` (`EX_CONFIG`).
 - Documented the verified `Qwen4-35B-A3B` `q8-q4_1` KV precision audit and CLI guidance in `docs/LONG_CONTEXT.md` and `--kv-cache-dtype` help text.
 
+### Prebuilt GHCR runtime container
+
+- Added lightweight runtime-only `Dockerfile.ghcr` (`ubuntu:24.04` with `amdrocm-runtime10.2`, `482.2 MiB` compressed / `1.55 GiB` uncompressed) and `.github/workflows/ghcr.yml` publishing `ghcr.io/jaedync/crucible-strix-halo:<tag>` and `:latest` on release (GitHub Issue `#100`, PR `#104`).
+- Documented rootless Podman and Docker examples with GPU device group guidance in `docs/DOCKER.md`.
+
 ## v0.44.32 (2026-12-16)
 
 ### Draft timing counters

@@ -8,7 +8,7 @@ The image holds no model. Mount an EXL3 pack as a volume.
 Pull a prebuilt runtime image for gfx1151 from GitHub Container Registry instead of building from source:
 
 ```sh
-podman pull ghcr.io/jaedync/crucible-strix-halo:v0.44.32
+podman pull ghcr.io/jaedync/crucible-strix-halo:v0.44.33
 ```
 
 [Dockerfile.ghcr](../Dockerfile.ghcr) packages the verified release archive (`crucible` and all five gfx1151 plugins) on `ubuntu:24.04` with `amdrocm-runtime10.2` (ROCm 10.2).
@@ -27,7 +27,7 @@ podman run --rm --name crucible \
   --security-opt seccomp=unconfined \
   -v "$CKPT":/models:ro \
   -p 127.0.0.1:8790:8790 \
-  ghcr.io/jaedync/crucible-strix-halo:v0.44.32 \
+  ghcr.io/jaedync/crucible-strix-halo:v0.44.33 \
   /models --host 0.0.0.0 --port 8790 --ctx 262144
 ```
 
@@ -42,7 +42,7 @@ docker run --rm --name crucible \
   --security-opt seccomp=unconfined \
   -v "$CKPT":/models:ro \
   -p 127.0.0.1:8790:8790 \
-  ghcr.io/jaedync/crucible-strix-halo:v0.44.32 \
+  ghcr.io/jaedync/crucible-strix-halo:v0.44.33 \
   /models --host 0.0.0.0 --port 8790 --ctx 262144
 ```
 
@@ -54,7 +54,7 @@ docker run --rm --name crucible \
 - With Docker, pass numeric `--group-add` IDs for the host `video` and `render` groups.
 - Add `--user "$(id -u):$(id -g)"` with Docker to run as your non-root host user.
 - All files under `/opt/crucible` are world-readable, and the binary and plugins are world-executable. Non-root runs need no write access to `/opt/crucible`.
-- For the Flash-Next speed-table options, see [Run](#run). Replace `crucible:v0.44.32` with `ghcr.io/jaedync/crucible-strix-halo:v0.44.32`.
+- For the Flash-Next speed-table options, see [Run](#run). Replace `crucible:v0.44.33` with `ghcr.io/jaedync/crucible-strix-halo:v0.44.33`.
 
 ## Tested setup
 
