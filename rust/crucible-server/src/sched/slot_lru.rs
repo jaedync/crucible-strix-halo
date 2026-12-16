@@ -339,14 +339,32 @@ impl SlotEvictionTracker {
         })
     }
 
+    fn is_protected_hot_large(&self, entry: &SlotLruEntry, eff_idle: f64) -> bool {
+        self.config.bonus_scale_s > 0.0 && Self::is_hot_large_entry(entry) && eff_idle < 0.0
+    }
+
     fn compare_eviction_priority(&self, a: &SlotLruEntry, b: &SlotLruEntry, now: f64) -> Ordering {
         let ea = self.config.effective_idle_seconds(a, now);
         let eb = self.config.effective_idle_seconds(b, now);
-        ea.total_cmp(&eb)
-            // Tie-break: prefer evicting smaller context class first, then older timestamp, then lower slot_id.
-            .then_with(|| b.slot_context.cmp(&a.slot_context))
-            .then_with(|| b.last_active_at.total_cmp(&a.last_active_at))
-            .then_with(|| b.slot_id.cmp(&a.slot_id))
+        let pa = self.is_protected_hot_large(a, ea);
+        let pb = self.is_protected_hot_large(b, eb);
+        // Protect active hot large slots ahead of cold, small, or expired slots.
+        // When all candidates are protected hot large slots, evict by LRU so a slightly larger
+        // or previously hotter idle session does not repeatedly thrash the most recently active one.
+        pb.cmp(&pa).then_with(|| {
+            if pa {
+                b.last_active_at
+                    .total_cmp(&a.last_active_at)
+                    .then_with(|| ea.total_cmp(&eb))
+                    .then_with(|| b.slot_context.cmp(&a.slot_context))
+                    .then_with(|| b.slot_id.cmp(&a.slot_id))
+            } else {
+                ea.total_cmp(&eb)
+                    .then_with(|| b.slot_context.cmp(&a.slot_context))
+                    .then_with(|| b.last_active_at.total_cmp(&a.last_active_at))
+                    .then_with(|| b.slot_id.cmp(&a.slot_id))
+            }
+        })
     }
 
     /// Acquires `slot_id` for `request_id`. Returns `true` if a different session was evicted.
@@ -818,6 +836,123 @@ mod tests {
         assert_eq!(disabled.effective_cache_mib, 9700);
         assert_eq!(disabled.effective_host_reserve_mib, 11264);
         assert!(!disabled.clamped_cache);
+    }
+
+    #[test]
+    fn two_slot_hot_coding_lru_prevents_repeated_thrashing_regression() {
+        // Exact saved proptest counterexample (seed ad6c0e51...): 2 slots with an older 214K hot
+        // coding session and a more recent 200K hot coding session interleaved with 1K helpers.
+        let ops = [
+            ReplayOp::CodingTurn { session_idx: 1, tokens_k: 214, outcome: 0 },
+            ReplayOp::CodingTurn { session_idx: 0, tokens_k: 200, outcome: 0 },
+            ReplayOp::HelperBurst { count: 1, tokens: 1000 },
+            ReplayOp::Tick(1),
+            ReplayOp::CodingTurn { session_idx: 0, tokens_k: 200, outcome: 0 },
+            ReplayOp::HelperBurst { count: 1, tokens: 1000 },
+            ReplayOp::CodingTurn { session_idx: 0, tokens_k: 200, outcome: 0 },
+            ReplayOp::Tick(1),
+            ReplayOp::Tick(1),
+            ReplayOp::Tick(1),
+        ];
+        let mut smart = SlotEvictionTracker::new(SlotEvictionConfig::default());
+        let mut plain = SlotEvictionTracker::new(SlotEvictionConfig::plain_lru());
+        smart.configure_slots(&[262_144, 262_144], 0.0);
+        plain.configure_slots(&[262_144, 262_144], 0.0);
+
+        let mut now = 0.0f64;
+        let mut next_req = 1u64;
+        let mut next_helper = 10_000u64;
+        for op in ops {
+            match op {
+                ReplayOp::Tick(units) => now += (units as f64) * 0.05,
+                ReplayOp::CodingTurn { session_idx, tokens_k, outcome } => {
+                    let key = 1 + session_idx as u64;
+                    let tokens = (tokens_k as u64) * 1000;
+                    let reason = outcome_from_u8(outcome);
+                    let req = next_req;
+                    next_req += 1;
+                    let s_slot = smart.select_slot(tokens as i64, Some(key), now).unwrap();
+                    smart.acquire_slot(s_slot, req, key, tokens, now).unwrap();
+                    now += 0.1;
+                    smart.finish_request(req, reason, Some(tokens + 128), now);
+                    let p_slot = plain.select_slot(tokens as i64, Some(key), now).unwrap();
+                    plain.acquire_slot(p_slot, req, key, tokens, now).unwrap();
+                    plain.finish_request(req, reason, Some(tokens + 128), now);
+                }
+                ReplayOp::HelperBurst { count, tokens } => {
+                    for _ in 0..count {
+                        now += 0.05;
+                        let key = next_helper;
+                        next_helper += 1;
+                        let req = next_req;
+                        next_req += 1;
+                        let s_slot = smart.select_slot(tokens as i64, Some(key), now).unwrap();
+                        smart.acquire_slot(s_slot, req, key, tokens as u64, now).unwrap();
+                        smart.finish_request(req, SlotFinishReason::Stop, Some(tokens as u64 + 64), now);
+                        let p_slot = plain.select_slot(tokens as i64, Some(key), now).unwrap();
+                        plain.acquire_slot(p_slot, req, key, tokens as u64, now).unwrap();
+                        plain.finish_request(req, SlotFinishReason::Stop, Some(tokens as u64 + 64), now);
+                    }
+                }
+            }
+        }
+        assert_eq!(smart.stats().hot_large_evictions, 1);
+        assert_eq!(plain.stats().hot_large_evictions, 1);
+        // Active session 0 (key=1) stays resident on slot 1 instead of being re-evicted.
+        assert_eq!(smart.slots()[1].session_key, Some(1));
+        assert_eq!(smart.slots()[1].heat, 3);
+    }
+
+    #[test]
+    fn eviction_priority_protects_hot_over_cold_large_and_is_transitive() {
+        let tracker = SlotEvictionTracker::default();
+        let now = 1000.0;
+        let entry = |slot_id, cached_tokens, heat, last_active_at| SlotLruEntry {
+            slot_id,
+            slot_context: 262_144,
+            busy: false,
+            active_request_id: None,
+            last_request_id: None,
+            session_key: Some(slot_id as u64 + 1),
+            prefix_tokens: vec![],
+            cached_tokens,
+            heat,
+            prev_heat: heat,
+            last_active_at,
+            last_outcome: Some(if heat > 0 { SlotFinishReason::ToolCalls } else { SlotFinishReason::Stop }),
+        };
+        let samples = [
+            entry(0, 214_000, 2, 980.0), // protected hot, older
+            entry(1, 200_000, 1, 995.0), // protected hot, newer
+            entry(2, 260_000, 0, 999.0), // cold large (Stop)
+            entry(3, 2_000, 0, 999.5),   // fresh small helper
+            entry(4, 200_000, 1, 400.0), // expired hot large (idle 600s > bonus 456s)
+        ];
+        // Cold large (260K, Stop) is evicted before protected hot large (200K, ToolCalls).
+        assert_eq!(tracker.compare_eviction_priority(&samples[2], &samples[1], now), Ordering::Greater);
+        // Among protected hot slots, older (slot 0) is evicted before newer (slot 1).
+        assert_eq!(tracker.compare_eviction_priority(&samples[0], &samples[1], now), Ordering::Greater);
+        // Expired hot large (slot 4, eff_idle=+143.8s) is evicted before fresh helper (slot 3, eff_idle=-3.2s).
+        assert_eq!(tracker.compare_eviction_priority(&samples[4], &samples[3], now), Ordering::Greater);
+        // Verify strict total order (antisymmetry + transitivity) across all triples.
+        for a in &samples {
+            assert_eq!(tracker.compare_eviction_priority(a, a, now), Ordering::Equal);
+            for b in &samples {
+                let ab = tracker.compare_eviction_priority(a, b, now);
+                let ba = tracker.compare_eviction_priority(b, a, now);
+                assert_eq!(ab, ba.reverse());
+                for c in &samples {
+                    let bc = tracker.compare_eviction_priority(b, c, now);
+                    let ac = tracker.compare_eviction_priority(a, c, now);
+                    if ab == Ordering::Less && bc == Ordering::Less {
+                        assert_eq!(ac, Ordering::Less);
+                    }
+                    if ab == Ordering::Greater && bc == Ordering::Greater {
+                        assert_eq!(ac, Ordering::Greater);
+                    }
+                }
+            }
+        }
     }
 
     #[derive(Clone, Debug)]
