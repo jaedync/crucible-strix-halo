@@ -93,6 +93,18 @@ pub fn available_disk_bytes(path: &Path) -> Result<u64, String> {
             .map(|cwd| cwd.join(path))
             .unwrap_or_else(|_| PathBuf::from(".").join(path))
     };
+    // Strip trailing slashes so Linux lstat inspects a trailing-slash dangling symlink instead of returning ENOENT.
+    let raw_bytes = abs.as_os_str().as_bytes();
+    let trimmed_bytes = if raw_bytes.len() > 1 {
+        let mut end = raw_bytes.len();
+        while end > 1 && raw_bytes[end - 1] == b'/' {
+            end -= 1;
+        }
+        &raw_bytes[..end]
+    } else {
+        raw_bytes
+    };
+    let abs = PathBuf::from(std::ffi::OsStr::from_bytes(trimmed_bytes));
     // Reject dangling symlinks rather than silently probing the parent filesystem.
     for anc in abs.ancestors() {
         if let Ok(meta) = fs::symlink_metadata(anc) {
@@ -435,15 +447,13 @@ fn is_commit_sha(s: &str) -> bool {
     s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// Parse `<org>/<repo>` or `<org>/<repo>@<rev>` when `raw` is not an existing local path and not explicitly path-like
-/// (`/`, `./`, `../`, `~`).
-pub fn parse_repo_spec(raw: &str) -> Option<RepoSpec> {
+/// Parse `<org>/<repo>` or `<org>/<repo>@<rev>` regardless of local working directory entries (used by `crucible pull`).
+pub fn parse_repo_spec_unconditional(raw: &str) -> Option<RepoSpec> {
     if raw.is_empty()
         || raw.starts_with('/')
         || raw.starts_with("./")
         || raw.starts_with("../")
         || raw.starts_with('~')
-        || Path::new(raw).exists()
     {
         return None;
     }
@@ -461,6 +471,15 @@ pub fn parse_repo_spec(raw: &str) -> Option<RepoSpec> {
         return None;
     }
     Some(RepoSpec { org: org.to_string(), repo: repo.to_string(), revision: rev.to_string() })
+}
+
+/// Parse `<org>/<repo>` or `<org>/<repo>@<rev>` when `raw` is not an existing local path and not explicitly path-like
+/// (`/`, `./`, `../`, `~`).
+pub fn parse_repo_spec(raw: &str) -> Option<RepoSpec> {
+    if Path::new(raw).exists() {
+        return None;
+    }
+    parse_repo_spec_unconditional(raw)
 }
 
 fn nonempty(path: &Path) -> bool {
@@ -1568,6 +1587,10 @@ mod tests {
         std::os::unix::fs::symlink(tmp.join("does-not-exist"), &bad_link).unwrap();
         let err = available_disk_bytes(&bad_link.join("hub")).unwrap_err();
         assert!(err.contains("broken symlink"), "err={err}");
+        // L-R2-2: trailing slash on a dangling symlink also returns broken-symlink error.
+        let slash_link = PathBuf::from(format!("{}/", bad_link.display()));
+        let err_slash = available_disk_bytes(&slash_link).unwrap_err();
+        assert!(err_slash.contains("broken symlink"), "err_slash={err_slash}");
         let _ = fs::remove_dir_all(&tmp);
     }
 }

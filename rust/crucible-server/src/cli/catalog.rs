@@ -286,7 +286,7 @@ pub fn resolve_pull_spec(raw: &str) -> Option<(RepoSpec, Option<&'static Catalog
     if let Some(entry) = find_alias(raw) {
         return Some((entry.repo_spec(), Some(entry)));
     }
-    hf_hub::parse_repo_spec(raw).map(|spec| {
+    hf_hub::parse_repo_spec_unconditional(raw).map(|spec| {
         let matched =
             CATALOG.iter().find(|e| e.repo.eq_ignore_ascii_case(&spec.repo_id()) && e.revision == spec.revision);
         (spec, matched)

@@ -281,7 +281,10 @@ fn state_dir_has_no_foreign_files(path: &Path, my_uid: u32) -> Result<(), String
         let Some(s) = name.to_str() else {
             return Err("existing state folder contains non-UTF-8 entries".into());
         };
-        if s == "write-ledger" || is_state_identity_dir_name(s) {
+        if s == "write-ledger" && meta.file_type().is_file() {
+            continue;
+        }
+        if is_state_identity_dir_name(s) && meta.file_type().is_dir() {
             continue;
         }
         return Err(format!("existing folder {} contains unrelated entry {s:?}", path.display()));
@@ -299,11 +302,15 @@ pub fn probe_live_state_dir(path: &Path) -> Result<StateDirProbe, String> {
     if !path.is_absolute() {
         return Err("state directory path is not absolute".into());
     }
+    if path.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+        return Err(format!("state directory path {} contains '..' components", path.display()));
+    }
     if is_system_state_path(path) {
         return Err(format!("{} is a system or home directory", path.display()));
     }
-    // SAFETY: geteuid has no preconditions.
+    // SAFETY: geteuid and getegid have no preconditions.
     let my_uid = unsafe { libc::geteuid() };
+    let my_gid = unsafe { libc::getegid() };
 
     // Walk every existing ancestor from leaf up to `/` so StateDisk::PrepareRoot will never reject it.
     let mut nearest_existing: Option<&Path> = None;
@@ -317,20 +324,29 @@ pub fn probe_live_state_dir(path: &Path) -> Result<StateDirProbe, String> {
                     return Err(format!("{} is not a directory", anc.display()));
                 }
                 let uid = meta.uid();
+                let gid = meta.gid();
                 let mode = meta.mode();
                 if anc == path {
                     if uid != my_uid {
                         return Err(format!("{} is owned by another user", anc.display()));
                     }
-                    if (mode & 0o022) != 0 {
-                        return Err(format!("{} is writable by other users (mode {:04o})", anc.display(), mode & 0o7777));
+                    // Match state_root.h:229: leaf cannot be sticky or group/world writable.
+                    if (mode & 0o1022) != 0 {
+                        return Err(format!(
+                            "{} has unsafe mode {:04o} (must not be sticky or writable by other users)",
+                            anc.display(),
+                            mode & 0o7777
+                        ));
                     }
                     state_dir_has_no_foreign_files(path, my_uid)?;
                 } else {
                     if uid != my_uid && uid != 0 {
                         return Err(format!("parent {} is owned by another user", anc.display()));
                     }
-                    if (mode & 0o022) != 0 && (mode & 0o1000) == 0 {
+                    // Match state_root.h:138: permit S_IWGRP for User Private Groups (gid == my_gid),
+                    // while rejecting world-writable or foreign-group-writable non-sticky parents.
+                    let open_to_others = (mode & 0o002) != 0 || ((mode & 0o020) != 0 && gid != my_gid);
+                    if open_to_others && (mode & 0o1000) == 0 {
                         return Err(format!(
                             "parent {} is writable by other users without sticky bit (mode {:04o})",
                             anc.display(),
@@ -1464,7 +1480,7 @@ pub fn run_setup(args: &[String]) -> i32 {
                 pin.download_bytes as f64 / (1u64 << 20) as f64,
                 dest_base.display()
             );
-            return 0;
+            false
         } else if offline {
             eprintln!(
                 "crucible setup: no supported ROCm runtime is installed and --offline is set (target {}).",
@@ -1551,17 +1567,23 @@ pub fn run_setup(args: &[String]) -> i32 {
             if nread > 0 && matches!(ans.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
                 drop(reader);
                 drop(writer);
-                // Re-exec `crucible serve <snapshot_path>` so bin/crucible.rs runs private ROCm re-exec
-                // and server allocator setup, and avoids colliding with any local dir named like the alias.
+                // Re-exec `crucible serve --no-update-check <snapshot_path>` so bin/crucible.rs runs private ROCm
+                // re-exec and server allocator setup, skips duplicate update prompts, and avoids alias collisions.
                 if let Ok(exe) = std::env::current_exe() {
                     let err = std::process::Command::new(&exe)
                         .arg("serve")
+                        .arg("--no-update-check")
                         .arg(&snap_path)
+                        .env("CRUCIBLE_NO_UPDATE_CHECK", "1")
                         .exec();
                     eprintln!("crucible setup: failed to exec {} serve: {err}", exe.display());
                     return 1;
                 }
-                return run_serve(vec!["crucible".into(), snap_path.to_string_lossy().into_owned()]);
+                return run_serve(vec![
+                    "crucible".into(),
+                    "--no-update-check".into(),
+                    snap_path.to_string_lossy().into_owned(),
+                ]);
             }
         }
     }
@@ -2078,6 +2100,17 @@ mod tests {
         let sym_parent = probe_tmp.join("sym-parent");
         std::os::unix::fs::symlink(probe_tmp.join("missing-target"), &sym_parent).unwrap();
         assert!(probe_live_state_dir(&sym_parent.join("states")).is_err());
+        // M-R2-2: reject '..' components, sticky leaf dir, and a regular file pretending to be an identity dir.
+        assert!(probe_live_state_dir(&probe_tmp.join("x/../states")).is_err());
+        let sticky_leaf = probe_tmp.join("sticky-leaf");
+        std::fs::create_dir_all(&sticky_leaf).unwrap();
+        std::fs::set_permissions(&sticky_leaf, std::fs::Permissions::from_mode(0o1700)).unwrap();
+        assert!(probe_live_state_dir(&sticky_leaf).is_err());
+        let bad_ident_leaf = probe_tmp.join("bad-ident-leaf");
+        std::fs::create_dir_all(&bad_ident_leaf).unwrap();
+        std::fs::set_permissions(&bad_ident_leaf, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(bad_ident_leaf.join("0123456789abcdef-0123456789abcdef-0123456789abcdef"), b"not-a-dir").unwrap();
+        assert!(probe_live_state_dir(&bad_ident_leaf).is_err());
         let _ = std::fs::remove_dir_all(&probe_tmp);
 
         let _ = std::fs::remove_dir_all(&dir);

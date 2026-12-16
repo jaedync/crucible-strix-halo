@@ -250,6 +250,30 @@ fn unified_crucible_binary_reports_version_and_help() {
     assert!(!pull.status.success());
     assert!(String::from_utf8_lossy(&pull.stderr).contains("--offline"));
 
+    // H7-R2: `crucible pull` resolves both short alias and `<org>/<repo>` even when matching folders exist in cwd.
+    let cwd_trap = dir.join("cwd-trap");
+    std::fs::create_dir_all(cwd_trap.join("qwen4")).unwrap();
+    std::fs::create_dir_all(cwd_trap.join("ProCreations/Qwen4-35B-A3B-EXL3-4.5bpw")).unwrap();
+    for spec in ["qwen4", "ProCreations/Qwen4-35B-A3B-EXL3-4.5bpw"] {
+        let out = Command::new(bin)
+            .args(["pull", "--offline", spec])
+            .current_dir(&cwd_trap)
+            .env("HF_HUB_CACHE", &dir)
+            .output()
+            .expect("run crucible pull in cwd with matching dir");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "expected offline cache miss (exit 1), got exit {:?}, stderr={stderr}", out.status.code());
+        assert!(stderr.contains("--offline") && !stderr.contains("invalid model alias"), "stderr={stderr}");
+    }
+
+    // L-R2-1: `crucible setup --dry-run --model bad-alias` validates the alias even when no ROCm is installed.
+    let bad_setup = Command::new(bin)
+        .args(["setup", "--dry-run", "--model", "nonexistent-alias-xyz"])
+        .env("HOME", &dir)
+        .output()
+        .expect("run crucible setup --dry-run --model");
+    assert_eq!(bad_setup.status.code(), Some(2), "stderr={}", String::from_utf8_lossy(&bad_setup.stderr));
+
     let q4 = dir.join("q4-exl3");
     std::fs::create_dir_all(&q4).unwrap();
     std::fs::write(q4.join("config.json"), r#"{"model_type":"qwen4_moe","hidden_size":2048}"#).unwrap();
