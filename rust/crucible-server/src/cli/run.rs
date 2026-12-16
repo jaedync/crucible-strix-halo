@@ -468,6 +468,10 @@ pub fn main<S: Startup>(s: &mut S) -> Flow {
 }
 
 fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
+    let cwd = m.s.cwd();
+    if let Err(msg) = super::temp_env::check_temp_env_os_in_with(&cwd, |name| m.s.env_os(name)) {
+        return Err(m.error(&msg));
+    }
     let family = hy4_start(m, args)?;
     let hy4 = family.model == ModelFamily::Hy4;
     let default_thinking = args.str("default_thinking").map_or_else(|| family.model.thinking(), |s| s == "on");

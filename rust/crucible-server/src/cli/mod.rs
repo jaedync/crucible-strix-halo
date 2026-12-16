@@ -25,5 +25,6 @@ pub mod run;
 pub mod sd_notify;
 mod stage_fit;
 pub mod startup;
+pub mod temp_env;
 pub mod uma_fit;
 pub mod zero_config;

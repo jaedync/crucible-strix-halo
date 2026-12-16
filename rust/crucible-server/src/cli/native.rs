@@ -179,6 +179,7 @@ fn os_raised(e: &std::io::Error) -> Raised {
 pub struct NativeStartup {
     argv: Vec<String>,
     env: HashMap<String, String>,
+    env_os: HashMap<String, std::ffi::OsString>,
     pub tokenizer_factory: TokenizerFactory,
     pub backend_factory: Option<BackendFactory>,
     engine_explicit: bool,
@@ -188,9 +189,20 @@ pub struct NativeStartup {
 impl NativeStartup {
     /// The process: argv (argv[0] is the program), the environment of this process.
     pub fn new(argv: Vec<String>) -> NativeStartup {
+        let mut env = HashMap::new();
+        let mut env_os = HashMap::new();
+        for (k, v) in std::env::vars_os() {
+            if let Ok(ks) = k.into_string() {
+                if let Ok(vs) = v.clone().into_string() {
+                    env.insert(ks.clone(), vs);
+                }
+                env_os.insert(ks, v);
+            }
+        }
         NativeStartup {
             argv,
-            env: std::env::vars().collect(),
+            env,
+            env_os,
             tokenizer_factory: super::native_tokenizer::build_native_tokenizer,
             backend_factory: None,
             engine_explicit: false,
@@ -201,6 +213,12 @@ impl NativeStartup {
     /// metrics.LOG_ENGINE_TEXT of this start (the native backend reads it).
     pub fn log_engine_text(&self) -> bool {
         self.log_engine_text
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_env_for_test(&mut self, name: &str, value: &str) {
+        self.env.insert(name.into(), value.into());
+        self.env_os.insert(name.into(), value.into());
     }
 }
 
@@ -292,13 +310,18 @@ impl Startup for NativeStartup {
     fn env(&self, name: &str) -> Option<String> {
         self.env.get(name).cloned()
     }
+    fn env_os(&self, name: &str) -> Option<std::ffi::OsString> {
+        self.env_os.get(name).cloned()
+    }
     fn env_pop(&mut self, name: &str) -> Option<String> {
         // The engine is a child of this process: the name must leave the real environment too.
         std::env::remove_var(name);
+        self.env_os.remove(name);
         self.env.remove(name)
     }
     fn env_set(&mut self, name: &str, value: &str) {
         std::env::set_var(name, value);
+        self.env_os.insert(name.into(), value.into());
         self.env.insert(name.into(), value.into());
     }
     fn write(&mut self, stream: Stream, text: &str) {
