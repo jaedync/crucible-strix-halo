@@ -124,6 +124,37 @@ fn nonempty(path: &Path) -> bool {
     fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() > 0)
 }
 
+fn check_deepseek_engram(dir: &Path, weight_map: Option<&crucible_chat::Dict>) -> Result<(), String> {
+    if !super::formats::is_deepseekv41(dir) {
+        return Ok(());
+    }
+    let cfg = super::formats::deepseekv41_config(dir)?;
+    if cfg.engram_layer_ids.is_empty() {
+        return Ok(());
+    }
+    if let Some(map) = weight_map.filter(|m| {
+        m.keys().any(|k| {
+            k.ends_with(".engram.embed.weight")
+                || k.ends_with(".engram.embed.scale")
+                || k.ends_with(".engram.wkv.scale")
+        })
+    }) {
+        for &lid in &cfg.engram_layer_ids {
+            for suffix in ["embed.weight", "embed.scale"] {
+                let key = format!("layers.{lid}.engram.{suffix}");
+                if !map.contains_key(&key) {
+                    return Err(format!("missing indexed Engram tensor {key:?} in model.safetensors.index.json"));
+                }
+            }
+        }
+        return Ok(());
+    }
+    if !nonempty(&dir.join("ngram_embedding.safetensors")) {
+        return Err("missing or empty ngram_embedding.safetensors for deepseek_v41 Engram layers".into());
+    }
+    Ok(())
+}
+
 fn check_weights(dir: &Path) -> Result<(), String> {
     let index = dir.join("model.safetensors.index.json");
     // A dangling index link is an incomplete indexed snapshot, not an unindexed pack.
@@ -148,13 +179,12 @@ fn check_weights(dir: &Path) -> Result<(), String> {
                 return Err(format!("missing or empty weight shard {name:?}"));
             }
         }
-        return Ok(());
+        return check_deepseek_engram(dir, Some(map));
     }
 
-    // A sidecar can arrive before the model or survive an interrupted pull. For a numbered
-    // set, count distinct ordinals rather than probing an untrusted number of paths.
+    // A sidecar can arrive before the model or survive an interrupted pull. Numbered model
+    // shards require model.safetensors.index.json so the native loader can map every tensor.
     let entries = fs::read_dir(dir).map_err(|_| "cannot read the weight directory")?;
-    let mut sets = std::collections::HashMap::new();
     let mut standalone = false;
     for entry in entries {
         let path = entry.map_err(|_| "cannot read the weight inventory")?.path();
@@ -165,22 +195,15 @@ fn check_weights(dir: &Path) -> Result<(), String> {
         {
             continue;
         }
-        if let Some((prefix, number, total)) = numbered_shard(stem) {
-            let seen = sets.entry((prefix.to_owned(), total)).or_insert_with(std::collections::HashSet::new);
-            if number > 0 && number <= total && nonempty(&path) {
-                seen.insert(number);
-            }
-        } else if nonempty(&path) {
+        if numbered_shard(stem).is_some() {
+            return Err("missing model.safetensors.index.json for sharded weights".into());
+        }
+        if nonempty(&path) {
             standalone = true;
         }
     }
-    for ((_, total), seen) in &sets {
-        if *total == 0 || seen.len() != *total {
-            return Err(format!("incomplete weights: {} of {total} shards", seen.len()));
-        }
-    }
-    if standalone || !sets.is_empty() {
-        Ok(())
+    if standalone {
+        check_deepseek_engram(dir, None)
     } else {
         Err("missing .safetensors weights".into())
     }
@@ -825,6 +848,148 @@ mod tests {
         fs::write(bad.join("config.json"), b"{}").unwrap();
         fs::write(bad.join("model.safetensors.index.json"), r#"{"weight_map":{"w":"/etc/passwd"}}"#).unwrap();
         assert!(!snapshot_complete(&bad));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn numbered_shards_require_weight_index_and_complete_indexed_shards() {
+        let dir = std::env::temp_dir().join(format!("crucible-hf-sharded-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("config.json"), r#"{"model_type":"glm5_next"}"#).unwrap();
+        fs::write(dir.join("tokenizer.json"), b"{}").unwrap();
+
+        // Numbered shards without model.safetensors.index.json must fail even when all ordinals exist.
+        fs::write(dir.join("model-00001-of-00002.safetensors"), b"s1").unwrap();
+        fs::write(dir.join("model-00002-of-00002.safetensors"), b"s2").unwrap();
+        let err = check_snapshot(&dir).unwrap_err();
+        assert!(err.contains("model.safetensors.index.json"), "unexpected err={err}");
+        assert!(!snapshot_complete(&dir));
+
+        // Even with a standalone file present, stray numbered shards without an index fail closed.
+        fs::write(dir.join("model.safetensors"), b"solo").unwrap();
+        assert!(!snapshot_complete(&dir));
+        fs::remove_file(dir.join("model.safetensors")).unwrap();
+
+        // Adding a complete index makes the sharded snapshot valid.
+        let idx = r#"{"weight_map":{"a":"model-00001-of-00002.safetensors","b":"model-00002-of-00002.safetensors"}}"#;
+        fs::write(dir.join("model.safetensors.index.json"), idx).unwrap();
+        assert!(snapshot_complete(&dir));
+
+        // Removing one indexed shard must mark the snapshot incomplete.
+        fs::remove_file(dir.join("model-00002-of-00002.safetensors")).unwrap();
+        let err = check_snapshot(&dir).unwrap_err();
+        assert!(err.contains("model-00002-of-00002.safetensors"), "unexpected err={err}");
+        assert!(!snapshot_complete(&dir));
+
+        // Single-shard numbered pack (00001-of-00001) without an index also fails closed.
+        let solo = dir.join("solo-numbered");
+        fs::create_dir_all(&solo).unwrap();
+        fs::write(solo.join("config.json"), r#"{"model_type":"glm5_next"}"#).unwrap();
+        fs::write(solo.join("tokenizer.json"), b"{}").unwrap();
+        fs::write(solo.join("model-00001-of-00001.safetensors"), b"only").unwrap();
+        assert!(!snapshot_complete(&solo));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deepseek_v41_snapshot_requires_1017_sidecar_or_1214_split_engram_shards() {
+        let dir = std::env::temp_dir().join(format!("crucible-hf-dsv41-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+
+        // 1. 1017 unindexed sidecar layout: index maps model weights only, Engram lives in ngram_embedding.safetensors.
+        let snap_1017 = dir.join("1017");
+        fs::create_dir_all(&snap_1017).unwrap();
+        fs::write(snap_1017.join("config.json"), r#"{"model_type":"deepseek_v41"}"#).unwrap();
+        fs::write(snap_1017.join("tokenizer.json"), b"{}").unwrap();
+        fs::write(snap_1017.join("model-00001-of-00001.safetensors"), b"weights").unwrap();
+        fs::write(
+            snap_1017.join("model.safetensors.index.json"),
+            r#"{"weight_map":{"embed.weight":"model-00001-of-00001.safetensors"}}"#,
+        )
+        .unwrap();
+        let err = check_snapshot(&snap_1017).unwrap_err();
+        assert!(err.contains("ngram_embedding.safetensors"), "unexpected err={err}");
+        assert!(!snapshot_complete(&snap_1017));
+
+        // Empty sidecar still fails.
+        fs::write(snap_1017.join("ngram_embedding.safetensors"), b"").unwrap();
+        assert!(!snapshot_complete(&snap_1017));
+
+        // Non-empty sidecar completes the 1017 snapshot.
+        fs::write(snap_1017.join("ngram_embedding.safetensors"), b"engram-table").unwrap();
+        assert!(snapshot_complete(&snap_1017));
+
+        // 2. 1214 split layout: index maps layers.{1,14}.engram.embed.{weight,scale} to engram-0000{1,2}-of-00002.safetensors.
+        let snap_1214 = dir.join("1214");
+        fs::create_dir_all(&snap_1214).unwrap();
+        fs::write(snap_1214.join("config.json"), r#"{"model_type":"deepseek_v41"}"#).unwrap();
+        fs::write(snap_1214.join("tokenizer.json"), b"{}").unwrap();
+        fs::write(snap_1214.join("model-00001-of-00001.safetensors"), b"weights").unwrap();
+        fs::write(snap_1214.join("engram-00001-of-00002.safetensors"), b"eng1").unwrap();
+        let full_1214_index = r#"{"weight_map":{
+            "embed.weight":"model-00001-of-00001.safetensors",
+            "layers.1.engram.embed.weight":"engram-00001-of-00002.safetensors",
+            "layers.1.engram.embed.scale":"engram-00001-of-00002.safetensors",
+            "layers.14.engram.embed.weight":"engram-00002-of-00002.safetensors",
+            "layers.14.engram.embed.scale":"engram-00002-of-00002.safetensors"
+        }}"#;
+        fs::write(snap_1214.join("model.safetensors.index.json"), full_1214_index).unwrap();
+        // Missing engram-00002-of-00002.safetensors must fail.
+        let err = check_snapshot(&snap_1214).unwrap_err();
+        assert!(err.contains("engram-00002-of-00002.safetensors"), "unexpected err={err}");
+        assert!(!snapshot_complete(&snap_1214));
+
+        // Adding engram-00002 completes 1214 without needing ngram_embedding.safetensors.
+        fs::write(snap_1214.join("engram-00002-of-00002.safetensors"), b"eng2").unwrap();
+        assert!(snapshot_complete(&snap_1214));
+
+        // Partial indexed split (layer 14 missing from weight_map) must fail even if stale 1017 sidecar exists.
+        fs::write(snap_1214.join("ngram_embedding.safetensors"), b"stale").unwrap();
+        fs::write(
+            snap_1214.join("model.safetensors.index.json"),
+            r#"{"weight_map":{
+                "embed.weight":"model-00001-of-00001.safetensors",
+                "layers.1.engram.embed.weight":"engram-00001-of-00002.safetensors",
+                "layers.1.engram.embed.scale":"engram-00001-of-00002.safetensors"
+            }}"#,
+        )
+        .unwrap();
+        let err = check_snapshot(&snap_1214).unwrap_err();
+        assert!(err.contains("layers.14.engram.embed"), "unexpected err={err}");
+        assert!(!snapshot_complete(&snap_1214));
+
+        // 3. DeepSeek-V4.1 checkpoint with explicit empty engram_layer_ids does not require Engram files.
+        let snap_no_engram = dir.join("no-engram");
+        fs::create_dir_all(&snap_no_engram).unwrap();
+        fs::write(snap_no_engram.join("config.json"), r#"{"model_type":"deepseek_v41","engram_layer_ids":[]}"#).unwrap();
+        fs::write(snap_no_engram.join("tokenizer.json"), b"{}").unwrap();
+        fs::write(snap_no_engram.join("model.safetensors"), b"weights").unwrap();
+        assert!(snapshot_complete(&snap_no_engram));
+
+        // 4. Offline resolve_or_pull rejects an incomplete cached 1017 snapshot and advises re-running pull.
+        let commit = "c".repeat(40);
+        let spec = parse_repo_spec(&format!("org/dsv41@{commit}")).unwrap();
+        let hub_root = dir.join("hub");
+        let cached = hub_root.join(spec.cache_folder_name()).join("snapshots").join(&commit);
+        fs::create_dir_all(&cached).unwrap();
+        fs::write(cached.join("config.json"), r#"{"model_type":"deepseek_v41"}"#).unwrap();
+        fs::write(cached.join("tokenizer.json"), b"{}").unwrap();
+        fs::write(cached.join("model-00001-of-00001.safetensors"), b"weights").unwrap();
+        fs::write(
+            cached.join("model.safetensors.index.json"),
+            r#"{"weight_map":{"embed.weight":"model-00001-of-00001.safetensors"}}"#,
+        )
+        .unwrap();
+        assert!(cached_snapshot(&spec, &hub_root).is_none());
+        let offline_opts = HfOptions { offline: true, cache_dir: hub_root.clone(), ..Default::default() };
+        let err = resolve_or_pull(&spec, &offline_opts, &mut |_| {}).unwrap_err();
+        assert!(err.contains("ngram_embedding.safetensors") && err.contains("--offline"), "unexpected err={err}");
+        fs::write(cached.join("ngram_embedding.safetensors"), b"engram").unwrap();
+        assert_eq!(cached_snapshot(&spec, &hub_root), Some(cached.clone()));
+        assert_eq!(resolve_or_pull(&spec, &offline_opts, &mut |_| {}).unwrap(), cached);
 
         let _ = fs::remove_dir_all(&dir);
     }
