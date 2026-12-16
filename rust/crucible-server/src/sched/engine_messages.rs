@@ -8,7 +8,7 @@ pub const PREFIXES: [&str; 3] =
     ["duplicate request field: ", "MTP cache allocation failed: ", "MTP cache initialization failed: "];
 
 /// server/engine_messages.py: KNOWN
-pub const KNOWN: [&str; 335] = [
+pub const KNOWN: [&str; 336] = [
     "--dflash is only supported on Qwen4 GPU builds",
     "BindSlotLoopBanks: bank ID out of range",
     "BindSlotLoopBanks: no such stream",
@@ -112,6 +112,7 @@ pub const KNOWN: [&str; 335] = [
     "constraint_vocab: an added token ID is out of range",
     "constraint_vocab: bad vocabulary size or stop token",
     "constraint_vocab: no model vocabulary",
+    "constraint_vocab: reasoning requires </think> token",
     "constraint_vocab: the library refused the vocabulary",
     "constraint_vocab: the tokenizer file does not open",
     "constraint_vocab: the tokenizer file is not JSON",
@@ -399,7 +400,7 @@ mod tests {
 
     #[test]
     fn test_known_messages_are_sorted() {
-        assert_eq!(KNOWN.len(), 331);
+        assert_eq!(KNOWN.len(), 336);
         assert!(KNOWN.windows(2).all(|w| w[0] < w[1]), "sorted for the binary search");
     }
 

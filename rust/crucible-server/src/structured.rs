@@ -4,6 +4,7 @@
 //! The tool-call grammar is written here: its bytes must equal what tool_output parses (`<tool_call>\n<function=NAME>\n`,
 //! then `<parameter=KEY>\nVALUE\n</parameter>\n` for each argument in schema order, then `</function>\n</tool_call>`).
 //! A string parameter is raw text; every other type is JSON.
+pub mod deepseekv41;
 pub mod format_grammar;
 pub mod grammar_limits;
 pub mod hy4;
@@ -64,7 +65,7 @@ fn error_text(error: &ToolError) -> String {
 
 /// \`except SchemaLimitError as exc: raise ApiError(str(exc), field, code="constraint_limit")\`; any other exception of
 /// the schema code goes on to the handler (a crash).
-fn limit_only(field: &str) -> impl Fn(ToolError) -> ApiError + '_ {
+pub(crate) fn limit_only(field: &str) -> impl Fn(ToolError) -> ApiError + '_ {
     move |error| {
         if is_schema_limit(&error) {
             ApiError::param(error_text(&error), field).with_code("constraint_limit")
@@ -166,7 +167,7 @@ pub fn answer_schema(spec: &Dict, field: &str) -> Result<Value, ApiError> {
 }
 
 /// structured.raw_string: true when the parser keeps this parameter as raw text.
-fn raw_string(schema: &Value, root: &Value, budget: &mut WorkBudget) -> Result<bool, ToolError> {
+pub(crate) fn raw_string(schema: &Value, root: &Value, budget: &mut WorkBudget) -> Result<bool, ToolError> {
     Ok(types(schema, root, 0, budget)? == TypeSet::STRING)
 }
 
@@ -455,7 +456,8 @@ fn answer_format(answer: &Answer) -> Value {
 }
 
 /// structured.constraint: the engine constraint of a request: None, or dict(kind=..., spec=JSON text). field: the
-/// place that an error of body's response_format names. form "hy4": the Hy4-flash call tags; None: the Qwen form.
+/// place that an error of body's response_format names. form "hy4": Hy4-flash call tags; "deepseekv41": spaced DSML
+/// call tags; None: the Qwen form.
 pub fn constraint(
     body: &Dict,
     kind: &str,
@@ -491,12 +493,14 @@ pub fn constraint(
     }
     enum Built {
         Qwen(Calls),
-        Hy4(Value),
+        Block(Value),
     }
     let calls = if !need_calls {
         None
     } else if form == Some("hy4") {
-        hy4::tool_format(tools, choice, parallel)?.map(Built::Hy4)
+        hy4::tool_format(tools, choice, parallel)?.map(Built::Block)
+    } else if form == Some("deepseekv41") {
+        deepseekv41::tool_format(tools, choice, parallel)?.map(Built::Block)
     } else {
         tool_format(tools, choice, parallel)?.map(Built::Qwen)
     };
@@ -519,7 +523,7 @@ pub fn constraint(
             let spec = compact(&format_grammar::response_grammar_schema(schema))?;
             return Ok(Some(Value::Dict(dict! {"kind" => "json_schema", "spec" => spec})));
         }
-        (Some(Built::Hy4(mut format)), answer) => {
+        (Some(Built::Block(mut format)), answer) => {
             if let Some(answer) =
                 answer.as_ref().filter(|_| format.get("type").and_then(Value::as_str) == Some("triggered_tags"))
             {

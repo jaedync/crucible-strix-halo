@@ -293,8 +293,18 @@ impl Service {
         self.backend.constraint_ready()
     }
 
+    pub fn call_form(&self) -> Option<&'static str> {
+        if self.tokenizer.flag("hy4") {
+            Some("hy4")
+        } else if self.tokenizer.flag("deepseekv41") {
+            Some("deepseekv41")
+        } else {
+            None
+        }
+    }
+
     pub fn call_form_hy4(&self) -> bool {
-        self.tokenizer.flag("hy4")
+        self.call_form() == Some("hy4")
     }
 
     /// Service.vocab: getattr(backend, "model", LEGACY_MODEL).vocab

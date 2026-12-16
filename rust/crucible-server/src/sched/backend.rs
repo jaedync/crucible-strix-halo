@@ -1003,6 +1003,8 @@ fn resume_phases(
     Ok(())
 }
 
+type PhaseDelimiters = ([i64; 3], Option<(Vec<i64>, Vec<i64>)>);
+
 /// Resolve phase markers once for both the engine and the token counters. The tokenizer takes precedence.
 fn phase_fields(
     config: &EngineConfig,
@@ -1011,7 +1013,7 @@ fn phase_fields(
     ids: &[i64],
     thinking: bool,
     policy: &mut Dict,
-) -> Result<([i64; 3], Option<(Vec<i64>, Vec<i64>)>), ApiError> {
+) -> Result<PhaseDelimiters, ApiError> {
     if request.think_moe_alpha_norm && request.think_moe_top_k.is_none() {
         return Err(ApiError::param("think_moe_alpha_norm requires think_moe_top_k.", "think_moe_alpha_norm"));
     }

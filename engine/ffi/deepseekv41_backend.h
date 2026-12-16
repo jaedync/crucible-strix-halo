@@ -179,17 +179,25 @@ inline std::string Dsv41FindTokenizerJson(const std::string& checkpoint) {
   return {};
 }
 
-// Extracts </think> and ｜DSML｜ token IDs from tokenizer.json without hardcoding checkpoint IDs.
+// Extracts </think> and ｜DSML｜ token IDs from tokenizer.json (added_tokens, with model.vocab fallback).
 inline void Dsv41FindSpecialTokenIds(const std::string& tok_path, int vocab, int& think_end_out, int& dsml_out) {
   think_end_out = -1;
   dsml_out = -1;
   if (tok_path.empty()) return;
+  static constexpr uint64_t kMaxTokenizerBytes = uint64_t{64} << 20;
+  std::error_code ec;
+  const uint64_t fsize = std::filesystem::file_size(tok_path, ec);
+  if (ec || fsize == 0 || fsize > kMaxTokenizerBytes) return;
   std::ifstream in(tok_path, std::ios::binary);
   if (!in) return;
-  std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  std::string text(static_cast<size_t>(fsize), '\0');
+  in.read(text.data(), static_cast<std::streamsize>(text.size()));
+  text.resize(static_cast<size_t>(in.gcount()));
   if (text.empty()) return;
   static constexpr std::string_view kThinkEnd = "</think>";
   static constexpr std::string_view kDsml = "\xef\xbd\x9c" "DSML" "\xef\xbd\x9c";
+  int vocab_think_end = -1;
+  int vocab_dsml = -1;
   try {
     st::Scanner s(text, "tokenizer.json", /*recover=*/true);
     s.Expect('{');
@@ -218,6 +226,30 @@ inline void Dsv41FindSpecialTokenIds(const std::string& tok_path, int vocab, int
           s.Separator(']');
         }
         s.Expect(']');
+      } else if (key == "model" && s.Peek('{')) {
+        s.Expect('{');
+        while (!s.Peek('}')) {
+          const std::string mk = s.Str();
+          s.Expect(':');
+          if (mk == "vocab" && s.Peek('{')) {
+            s.Expect('{');
+            while (!s.Peek('}')) {
+              const std::string tok = s.Str();
+              s.Expect(':');
+              const int64_t id = s.Int();
+              if (id >= 0 && id < vocab) {
+                if (tok == kThinkEnd) vocab_think_end = static_cast<int>(id);
+                else if (tok == kDsml) vocab_dsml = static_cast<int>(id);
+              }
+              s.Separator('}');
+            }
+            s.Expect('}');
+          } else {
+            s.Skip();
+          }
+          s.Separator('}');
+        }
+        s.Expect('}');
       } else {
         s.Skip();
       }
@@ -226,6 +258,8 @@ inline void Dsv41FindSpecialTokenIds(const std::string& tok_path, int vocab, int
   } catch (const std::exception&) {
     // Let xgrammar report any malformed tokenizer JSON cleanly on load.
   }
+  if (think_end_out < 0) think_end_out = vocab_think_end;
+  if (dsml_out < 0) dsml_out = vocab_dsml;
 }
 
 struct Dsv41ConstraintBundle {
@@ -254,7 +288,7 @@ inline std::shared_ptr<Dsv41ConstraintBundle> MakeDsv41ConstraintBundle(
   bundle->service = crucible::StartConstraintService([checkpoint, cfg, think_end_cell]() {
     const std::string tok_path = Dsv41FindTokenizerJson(checkpoint);
     if (tok_path.empty()) {
-      throw crucible::ConstraintError("constraint_vocab: the tokenizer file could not be read");
+      throw crucible::ConstraintError("constraint_vocab: the tokenizer file does not open");
     }
     int think_end = -1;
     int dsml = -1;
@@ -310,6 +344,9 @@ inline std::shared_ptr<crucible::Constraint> OpenDsv41Constraint(
   const int eff_think_end = (req.phases.think_end_id >= 0) ? req.phases.think_end_id : bundle->ResolveThinkEnd();
   std::shared_ptr<crucible::Constraint> grammar;
   try {
+    if (req.constraint->reasoning && (eff_think_end < 0 || eff_think_end >= cfg.geom.vocab_size)) {
+      throw crucible::ConstraintError("constraint_vocab: reasoning requires </think> token");
+    }
     auto factory = crucible::ServeConstraintFactory(bundle->service, eff_think_end);
     grammar = factory(*req.constraint);
   } catch (const crucible::ConstraintError& e) {
@@ -1473,9 +1510,13 @@ class DeepseekV41HostServe final : public ServeBackend {
         throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "deepseekv41 serve: request exceeds serve JSON-line limit");
       }
       st::Scanner s(line, "batch-v1", /*recover=*/true);
+      std::set<std::string> cmd_fields;
       s.Expect('{');
       while (!s.Peek('}')) {
         const std::string k = s.Str();
+        if (!cmd_fields.insert(k).second) {
+          throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "duplicate batch command field");
+        }
         s.Expect(':');
         if (k == "op") op = s.Str();
         else if (k == "request_id") req_id = s.Uint();

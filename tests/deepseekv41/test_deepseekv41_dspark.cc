@@ -730,6 +730,68 @@ static void RunLogprobsAndConstraintCase(const std::string& ckpt_dir) {
     }
     CHECK(got_replay_err);
   }
+
+  // 5. Regression M2 + L1: model.vocab fallback for </think>/｜DSML｜, reasoning fail-closed without </think>,
+  //    and duplicate top-level batch command field rejection.
+  {
+    const fs::path vocab_only = fs::path(ckpt_dir) / "vocab_only_tokenizer.json";
+    {
+      std::ofstream out(vocab_only);
+      out << R"({"version":"1.0","added_tokens":[],"model":{"type":"BPE","vocab":{"</think>":3,"\uFF5CDSML\uFF5C":4},"merges":[]}})";
+    }
+    int te = -1;
+    int ds = -1;
+    crucible::ffi::deepseekv41::Dsv41FindSpecialTokenIds(vocab_only.string(), 256, te, ds);
+    CHECK(te == 3 && ds == 4);
+    fs::remove(vocab_only);
+
+    // Reasoning constraint must fail closed when neither think_end_id nor tokenizer.json supplies </think>.
+    const fs::path no_think_dir = fs::path(ckpt_dir).parent_path() / "dense_no_think";
+    fs::remove_all(no_think_dir);
+    fs::create_directories(no_think_dir);
+    for (const auto& entry : fs::directory_iterator(ckpt_dir)) {
+      if (entry.path().filename() != "tokenizer.json") {
+        fs::copy(entry.path(), no_think_dir / entry.path().filename(), fs::copy_options::recursive);
+      }
+    }
+    {
+      std::ofstream out(no_think_dir / "tokenizer.json");
+      out << R"({"version":"1.0","added_tokens":[],"model":{"type":"BPE","vocab":{"<bos>":0,"<eos>":1,"a":2},"merges":[]}})";
+    }
+    crucible::ffi::LoadConfig nlc = lc;
+    nlc.checkpoint = no_think_dir.string();
+    auto no_think_eng = std::make_unique<crucible::ffi::deepseekv41::DeepseekV41HostEngine>(nlc);
+    auto no_think_sess = no_think_eng->CreateSession(sc);
+    crucible::ffi::OpenRequest rreq;
+    rreq.ids = {11, 23};
+    rreq.max_tokens = 8;
+    rreq.default_stop = true;
+    rreq.constraint = crucible::ConstraintSpec{"json_object", "", true};
+    bool got_missing_think = false;
+    try {
+      (void)open_wait(*no_think_sess, 9, rreq);
+    } catch (const crucible::ffi::Failure& f) {
+      got_missing_think = std::string(f.what()) == "constraint_vocab: reasoning requires </think> token";
+    }
+    CHECK(got_missing_think);
+    fs::remove_all(no_think_dir);
+
+    // Duplicate top-level batch command field must fail with "duplicate batch command field".
+    crucible::ffi::ServeConfig sv;
+    sv.checkpoint = ckpt_dir;
+    sv.args = {"--ctx", "64", "--streams", "1", "--prefill", "32"};
+    std::vector<std::string> serve_lines;
+    crucible::ffi::deepseekv41::DeepseekV41HostServe serve(
+        sv, [&](std::string_view line) { serve_lines.emplace_back(line); });
+    (void)serve.Command(R"({"op":"ping","op":"ping"})");
+    bool saw_dup_err = false;
+    for (const auto& l : serve_lines) {
+      if (l.find("duplicate batch command field") != std::string::npos) saw_dup_err = true;
+    }
+    CHECK(saw_dup_err);
+    (void)serve.Command(R"({"op":"shutdown"})");
+    CHECK(serve.Finish() == 0);
+  }
 }
 
 int main() {

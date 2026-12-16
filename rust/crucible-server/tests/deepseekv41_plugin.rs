@@ -597,7 +597,7 @@ fn deepseekv41_live_dlopen_logprobs_xgrammar_and_multitoken_tool_sampling() {
         "serve".into(),
         ckpt.to_string_lossy().into_owned(),
         "--ctx".into(),
-        "128".into(),
+        "256".into(),
         "--streams".into(),
         "2".into(),
         "--prefill".into(),
@@ -666,6 +666,86 @@ fn deepseekv41_live_dlopen_logprobs_xgrammar_and_multitoken_tool_sampling() {
     assert!(out_text.trim_start().starts_with('{'), "expected JSON output, got {out_text:?}");
     let counts = done_constraint.expect("done event must carry constraint counters");
     assert!(int_of(counts.get("tokens")).unwrap_or(0) > 0);
+
+    // 2b. Regression C1: DeepSeek-V4.1 DSML structural_tag built by server structured::constraint compiles and decodes
+    //     valid DSML tool calls (never Qwen <tool_call>) live through libcrucible_deepseekv41_host.so!
+    let dsml_body = pyjson::loads(
+        r#"{"tools":[{"type":"function","function":{"name":"read","strict":true,"parameters":{"type":"object","properties":{"path":{"type":"string"},"limit":{"type":"integer"}},"required":["path","limit"]}}}],"tool_choice":"required"}"#,
+    )
+    .unwrap();
+    let dsml_tools = dsml_body.get("tools").unwrap().as_list().unwrap();
+    let dsml_choice = dsml_body.get("tool_choice").unwrap();
+    let dsml_constraint = crucible_server::structured::constraint(
+        dsml_body.as_dict().unwrap(),
+        "chat",
+        dsml_tools,
+        dsml_choice,
+        false,
+        "response_format",
+        Some("deepseekv41"),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(dsml_constraint.get("kind").and_then(Value::as_str), Some("structural_tag"));
+    let dsml_spec_str = dsml_constraint.get("spec").and_then(Value::as_str).unwrap();
+    assert!(!dsml_spec_str.contains("<tool_call>"), "DSML constraint leaked Qwen tags: {dsml_spec_str}");
+    let open_dsml = pyjson::dumps(&Value::Dict(crucible_server::dict! {
+        "op" => "open",
+        "request_id" => 13,
+        "request" => Value::Dict(crucible_server::dict! {
+            "ids" => vec![Value::Int(5), Value::Int(6), Value::Int(7)],
+            "max_tokens" => 120,
+            "temperature" => 0.0,
+            "constraint" => Value::Dict(crucible_server::dict! {
+                "kind" => "structural_tag",
+                "spec" => dsml_spec_str,
+            }),
+        }),
+    }));
+    let mut dsml_opened = false;
+    for _ in 0..250 {
+        link.send(&open_dsml).unwrap();
+        let ev = link.recv(5.0).unwrap();
+        let _end = link.recv(5.0).unwrap();
+        if ev.get("event").and_then(Value::as_str) == Some("opened") {
+            dsml_opened = true;
+            break;
+        }
+        let msg = ev.get("error").and_then(Value::as_str).unwrap_or("");
+        assert!(msg.starts_with("constraint_pending"), "unexpected DSML constraint error: {msg}");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(dsml_opened, "timed out compiling DeepSeek-V4.1 DSML structural_tag");
+    let mut dsml_out = String::new();
+    link.send(r#"{"op":"prefill","request_id":13}"#).unwrap();
+    let mut dsml_done = false;
+    loop {
+        let ev = link.recv(5.0).unwrap();
+        match ev.get("event").and_then(Value::as_str) {
+            Some("token") => {
+                let id = int_of(ev.get("id")).unwrap() as usize;
+                if id != 1 {
+                    dsml_out.push_str(&id_to_text[id]);
+                }
+            }
+            Some("done") => dsml_done = true,
+            Some("batch_end") => {
+                if dsml_done {
+                    break;
+                }
+                link.send(r#"{"op":"step","request_ids":[13]}"#).unwrap();
+            }
+            other => panic!("unexpected event during DSML constrained decode: {other:?} {ev:?}"),
+        }
+    }
+    let expected_prefix = format!(
+        "<{DSML} calls>\n<{DSML} invoke name=\"read\">\n<{DSML} parameter name=\"path\" string=\"true\">"
+    );
+    assert!(
+        dsml_out.starts_with(&expected_prefix),
+        "expected DSML structural_tag prefix {expected_prefix:?}, got {dsml_out:?}"
+    );
+    assert!(!dsml_out.contains("<tool_call>"), "DSML decode must not emit Qwen tags: {dsml_out:?}");
 
     // 3. Multi-token DSML tool_sampling + think_moe_top_k + think_moe_alpha_norm.
     link.send(r#"{"op":"open","request_id":12,"request":{"ids":[5,6,7],"max_tokens":2,"temperature":0.6,"in_thinking":1,"think_end_id":3,"think_moe_top_k":4,"think_moe_alpha_norm":1,"output_sampling":{"temperature":0.5},"tool_sampling":{"temperature":0.15},"tool_start_ids":[4,10,11],"tool_end_ids":[4,12,11]}}"#)

@@ -76,7 +76,9 @@ void CapHelperArenas() {
 // ---- The binary form of a compiled grammar ----
 constexpr uint32_t kGrammarMagic = 0x31475843;  // "CXG1"
 
-void Put(std::string& out, const void* data, size_t bytes) { out.append(static_cast<const char*>(data), bytes); }
+void Put(std::string& out, const void* data, size_t bytes) {
+  if (bytes > 0) out.append(static_cast<const char*>(data), bytes);
+}
 template <class T> void PutValue(std::string& out, T value) { Put(out, &value, sizeof(value)); }
 void PutInts(std::string& out, const std::vector<int32_t>& values) {
   PutValue<uint64_t>(out, values.size());
@@ -88,7 +90,7 @@ class Reader {
   explicit Reader(std::string_view data) : data_(data) {}
   void Bytes(void* out, size_t bytes) {
     if (bytes > data_.size() - at_) throw std::runtime_error("short grammar");
-    std::memcpy(out, data_.data() + at_, bytes);
+    if (bytes > 0) std::memcpy(out, data_.data() + at_, bytes);
     at_ += bytes;
   }
   template <class T> T Value() {
