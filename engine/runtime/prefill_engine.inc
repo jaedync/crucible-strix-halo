@@ -40,54 +40,13 @@ std::vector<int> Engine::MoeLayerWidths(const Layer& L) {
 // multiple of 16 * kFusedWaves) would fail in PrefillLinear::Build on the
 // first request; PrefillWideKOf and PrefillGroupFusable are the build-side
 // pair of this startup scan, so ChoosePrefillRows can pick the small-row
-// path at startup instead. Groups mirror PrefillPlansFor; PrefillTilesFromEnv
+// path at startup instead. The walk itself lives with the model
+// (engine/model/flashnext/prefill_wide.h, ratchet R1). PrefillTilesFromEnv
 // is idempotent and this runs before InitPrefill stores it.
 std::string Engine::PrefillWideGroupIssue() const {
   const PrefillTiles tiles=PrefillTilesFromEnv(pf_tiles_);
-  const bool in_packed=tiles.In(kPrefillDefaultRows).packed, out_packed=tiles.Out(kPrefillDefaultRows).packed;
-  std::string bad;
-  auto group=[&](const std::string& name,const int* ks,const int* outs,int n,bool packed){
-    if (bad.size()>=200) return;
-    bool wide=false;
-    for (int i=0;i<n;++i) if (ks[i]>=7) wide=true;
-    if (!wide || PrefillGroupFusable(packed,outs,n)) return;
-    bad+=" "+name;
-  };
-  for (int l=0;l<kLayers && bad.size()<200;++l) {
-    const auto& L=m_.L[l]; const std::string p="L"+std::to_string(l)+".";
-    if (L.attn) {
-      const int ks[4]={L.qsa.q.K,L.qsa.k.K,L.qsa.v.K,L.qsa.idx.K};
-      const int outs[4]={L.qsa.q.O,L.qsa.k.O,L.qsa.v.O,L.qsa.idx.O};
-      group(p+"qsa-input",ks,outs,4,in_packed);
-    } else {
-      const int ks[2]={L.gdn.qkv.K,L.gdn.z.K};
-      const int outs[2]={L.gdn.qkv.O,L.gdn.z.O};
-      group(p+"gdn-input",ks,outs,2,in_packed);
-    }
-    const Lin& o=L.attn ? L.qsa.o : L.gdn.out;
-    const int ok[1]={o.K}, oo[1]={o.O};
-    group(p+"output",ok,oo,1,out_packed);
-    if (loop_loaded_) {  // PrefillPlansFor builds the shared groups only inside the loop window
-      const int gk[2]={L.moe.sg.K,L.moe.su.K}, go[2]={L.moe.sg.O,L.moe.su.O};
-      group(p+"shared-gate-up",gk,go,2,in_packed);
-      const int dk[1]={L.moe.sd.K}, dofs[1]={L.moe.sd.O};
-      group(p+"shared-down",dk,dofs,1,out_packed);
-    }
-  }
-  // MtpPrefillPlanFor: fe and fh (each O wide in its own Lin) fuse when the
-  // pack shapes allow, bf16 tensors build no jobs. MTP QSA carries its own
-  // widths, independent of the trunk's L.qsa.
-  const Lin* fc[2]={&m_.mtp.fe,&m_.mtp.fh};
-  int ks[2]={0,0}, os[2]={0,0}, n=0;
-  for (const Lin* l : fc) if (!l->IsBf16()) { ks[n]=l->K; os[n]=l->O; ++n; }
-  if (n) group("mtp-fc",ks,os,n,in_packed);
-  if (const auto& q=m_.mtp.L.qsa; !q.k.IsBf16()) {
-    const int qk[3]={q.k.K,q.v.K,q.idx.K}, qo[3]={q.k.O,q.v.O,q.idx.O};
-    group("mtp-qsa-input",qk,qo,3,in_packed);
-  }
-  return bad;
+  return ModelPrefillWideIssue(m_,tiles.In(kPrefillDefaultRows).packed,tiles.Out(kPrefillDefaultRows).packed,loop_loaded_);
 }
-
 // kPrefillAuto picks the GEMM path when the weights allow it and falls back
 // to the small-row path otherwise; an explicit row count must be supported.
 int Engine::ChoosePrefillRows(int requested) {

@@ -15,6 +15,7 @@
 #include <sstream>
 
 #include "model/flashnext/model.h"
+#include "model/flashnext/prefill_wide.h"
 #include "switches.h"
 #include "runtime/bounds.h"
 #include "runtime/sampling.h"
