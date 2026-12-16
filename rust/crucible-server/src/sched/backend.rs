@@ -1719,6 +1719,7 @@ mod tests {
             digest: "abc".into(),
             unit: crate::vision::UNIT,
             row_end: false,
+            downsample_ratio: 0,
         }];
         let opts = SubmitOptions::default(); // image_offsets is empty (len 0 != 1)
         let err =

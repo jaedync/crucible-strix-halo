@@ -27,15 +27,19 @@ use crucible_server::handler::{Handler, Incoming};
 use crucible_server::request::Request;
 use crucible_server::response::family_parsers_for;
 use crucible_server::sched::backend::{family_markers, family_stop_ids, EngineConfig, Shared};
-use crucible_server::sched::batch_backend::ReadyCheck;
+use crucible_server::sched::batch_backend::{BatchOptions, BatchedEngineBackend, ReadyCheck};
 use crucible_server::sched::clock::SystemClock;
 use crucible_server::sched::lines::{int_of, CaptureSink};
 use crucible_server::sched::link::EngineLink;
 use crucible_server::service::{Log, Service, ServiceOptions};
 use crucible_server::traits::{Backend, Job, JobRef, Tokenizer};
+use crucible_server::vision::VisionSettings;
 use crucible_server::wire::Wire;
+use base64::Engine as _;
+use flate2::{write::ZlibEncoder, Compression, Crc};
 use std::collections::VecDeque;
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -2182,4 +2186,700 @@ fn regression_r2_http_numeric_effort_messages_and_responses_endpoints() {
         let decoded = ds_tok.decode(ids).unwrap();
         assert!(decoded.contains("Reasoning Effort: 42 (range 1-100, the higher the value, the more thorough the reasoning)"));
     }
+}
+
+struct LiveBackendArc(Arc<BatchedEngineBackend>);
+impl Backend for LiveBackendArc {
+    fn submit(&self, ids: &[i64], request: &Request, options: &Dict) -> Res<JobRef> {
+        self.0.submit(ids, request, options)
+    }
+    fn has_continue_job(&self) -> bool {
+        self.0.has_continue_job()
+    }
+    fn continue_job(&self, first: &JobRef, ids: &[i64], request: &Request, options: &Dict) -> Res<JobRef> {
+        self.0.continue_job(first, ids, request, options)
+    }
+    fn context(&self) -> Value {
+        self.0.context()
+    }
+    fn session_counts(&self) -> Option<Value> {
+        self.0.session_counts()
+    }
+    fn fatal(&self) -> Value {
+        self.0.fatal()
+    }
+    fn model_vocab(&self) -> Res<i64> {
+        self.0.model_vocab()
+    }
+    fn model_info_vocab(&self) -> i64 {
+        self.0.model_info_vocab()
+    }
+}
+
+fn make_solid_png_base64(height: u32, width: u32, color: [u8; 3]) -> String {
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut chunk = |kind: &[u8; 4], data: &[u8]| {
+        let mut crc = Crc::new();
+        crc.update(kind);
+        crc.update(data);
+        png.extend((data.len() as u32).to_be_bytes());
+        png.extend(kind);
+        png.extend(data);
+        png.extend(crc.sum().to_be_bytes());
+    };
+    let mut header = width.to_be_bytes().to_vec();
+    header.extend(height.to_be_bytes());
+    header.extend([8, 2, 0, 0, 0]);
+    chunk(b"IHDR", &header);
+    let mut row = vec![0u8];
+    row.extend(color.repeat(width as usize));
+    let mut compressed = ZlibEncoder::new(Vec::new(), Compression::fast());
+    for _ in 0..height {
+        compressed.write_all(&row).unwrap();
+    }
+    chunk(b"IDAT", &compressed.finish().unwrap());
+    chunk(b"IEND", &[]);
+    base64::engine::general_purpose::STANDARD.encode(png)
+}
+
+fn synthetic_tiny_vision_tokenizer_json(image_id: i64) -> String {
+    let mut vocab = Dict::new();
+    for (b, ch) in gpt2_byte_to_char().iter().enumerate() {
+        vocab.insert(ch.to_string(), Value::Int(10 + b as i64));
+    }
+    let added: [(&str, i64, bool, bool); 11] = [
+        (BOS, 0, false, true),
+        (EOS, 1, false, true),
+        (PAD, 2, false, true),
+        (THINK_OPEN, 270, true, false),
+        (THINK_END, 271, true, false),
+        (SYSTEM, 272, true, false),
+        (USER, 273, true, false),
+        (ASSISTANT, 274, true, false),
+        (DSML, 275, true, false),
+        (REMINDER, 276, true, false),
+        (IMAGE, image_id, false, true),
+    ];
+    let mut added_list = Vec::new();
+    for (content, id, normalized, special) in added {
+        vocab.insert(content.to_string(), Value::Int(id));
+        let mut entry = Dict::new();
+        entry.insert("id".into(), Value::Int(id));
+        entry.insert("content".into(), Value::str(content));
+        entry.insert("single_word".into(), Value::Bool(false));
+        entry.insert("lstrip".into(), Value::Bool(false));
+        entry.insert("rstrip".into(), Value::Bool(false));
+        entry.insert("normalized".into(), Value::Bool(normalized));
+        entry.insert("special".into(), Value::Bool(special));
+        added_list.push(Value::Dict(entry));
+    }
+    let bl = Value::Dict(crucible_server::dict! {
+        "type" => "ByteLevel",
+        "add_prefix_space" => false,
+        "trim_offsets" => true,
+        "use_regex" => false
+    });
+    let root = Value::Dict(crucible_server::dict! {
+        "version" => "1.0",
+        "truncation" => Value::Null,
+        "padding" => Value::Null,
+        "added_tokens" => Value::List(added_list),
+        "normalizer" => Value::Null,
+        "pre_tokenizer" => bl.clone(),
+        "post_processor" => Value::Null,
+        "decoder" => bl,
+        "model" => Value::Dict(crucible_server::dict! {
+            "type" => "BPE",
+            "dropout" => Value::Null,
+            "unk_token" => Value::Null,
+            "continuing_subword_prefix" => Value::Null,
+            "end_of_word_suffix" => Value::Null,
+            "fuse_unk" => false,
+            "byte_fallback" => false,
+            "vocab" => Value::Dict(vocab),
+            "merges" => Value::List(vec![])
+        })
+    });
+    pyjson::dumps(&root)
+}
+
+fn write_tiny_weighted_deepseekv41_vision_ckpt(dir: &Path) {
+    const LAYERS: usize = 4;
+    const VOCAB: usize = 300;
+    const HIDDEN: usize = 32;
+    const HC: usize = 2;
+    const HEADS: usize = 2;
+    const HEAD_DIM: usize = 32;
+    const ROPE_DIM: usize = 16;
+    const Q_LORA: usize = 16;
+    const O_GROUPS: usize = 2;
+    const O_LORA: usize = 16;
+    const WINDOW: usize = 4;
+    const IDX_HEADS: usize = 2;
+    const IDX_HEAD_DIM: usize = 32;
+    const ROUTED: usize = 2;
+    const MOE_INTER: usize = 32;
+    const IMAGE_ID: i64 = 280;
+    const V_LAYERS: usize = 2;
+    const V_HIDDEN: usize = 16;
+    const V_HEADS: usize = 2;
+    const V_INTER: usize = 32;
+    const V_PATCH: usize = 4;
+    const V_DOWNSAMPLE: usize = 3;
+    const V_PATCH_DIM: usize = 3 * V_PATCH * V_PATCH;
+    const V_ALIGNER_IN: usize = V_HIDDEN * V_DOWNSAMPLE * V_DOWNSAMPLE;
+
+    let cfg = format!(
+        r#"{{
+      "architectures": ["DeepseekV41ForCausalLM"],
+      "model_type": "deepseek_v41",
+      "text_config": {{
+        "model_type": "deepseek_v41_text",
+        "vocab_size": {VOCAB},
+        "hidden_size": {HIDDEN},
+        "num_hidden_layers": {LAYERS},
+        "num_attention_heads": {HEADS},
+        "head_dim": {HEAD_DIM},
+        "qk_rope_head_dim": {ROPE_DIM},
+        "q_lora_rank": {Q_LORA},
+        "o_groups": {O_GROUPS},
+        "o_lora_rank": {O_LORA},
+        "sliding_window": {WINDOW},
+        "hc_mult": {HC},
+        "hc_sinkhorn_iters": 4,
+        "hc_eps": 1e-20,
+        "rms_norm_eps": 1e-20,
+        "max_position_embeddings": 1024,
+        "original_max_position_embeddings": 128,
+        "rope_theta": 10000.0,
+        "compress_rope_theta": 100000.0,
+        "rope_scaling": {{"type": "yarn", "factor": 2.0, "beta_fast": 32.0, "beta_slow": 1.0}},
+        "kv_source_layer_ids": [1, 2],
+        "index_source_layer_ids": [1, 2, 3],
+        "candidate_source_layer_id": 2,
+        "candidate_block_size": 2,
+        "candidate_topk_blocks": 2,
+        "compress_ratios": [0, 2, 1, 1],
+        "index_n_heads": {IDX_HEADS},
+        "index_head_dim": {IDX_HEAD_DIM},
+        "index_topk": 3,
+        "moe_intermediate_size": {MOE_INTER},
+        "n_routed_experts": {ROUTED},
+        "num_experts_per_tok": 1,
+        "n_shared_experts": 1,
+        "scoring_func": "sqrtsoftplus",
+        "topk_method": "noaux_tc",
+        "norm_topk_prob": true,
+        "gate_temp": 0.5,
+        "routed_scaling_factor": 1.5,
+        "swiglu_limit": 7.0,
+        "engram_layer_ids": [],
+        "engram_num_embeddings": [],
+        "num_nextn_predict_layers": 0,
+        "bos_token_id": 0,
+        "eos_token_id": [1],
+        "pad_token_id": 2,
+        "image_token_id": {IMAGE_ID}
+      }},
+      "vision_config": {{
+        "model_type": "deepseek_v41_vision",
+        "num_hidden_layers": {V_LAYERS},
+        "hidden_size": {V_HIDDEN},
+        "num_attention_heads": {V_HEADS},
+        "intermediate_size": {V_INTER},
+        "patch_size": {V_PATCH},
+        "rope_theta": 10000.0,
+        "downsample_ratio": {V_DOWNSAMPLE},
+        "max_image_tokens": 128,
+        "min_pixels": 16,
+        "max_wh_ratio": null,
+        "rms_norm_eps": 1e-6
+      }}
+    }}"#
+    );
+    fs::write(dir.join("config.json"), cfg).unwrap();
+    fs::write(dir.join("tokenizer.json"), synthetic_tiny_vision_tokenizer_json(IMAGE_ID)).unwrap();
+
+    struct Builder {
+        rng: u64,
+        tensors: Vec<(String, &'static str, Vec<usize>, Vec<u8>)>,
+    }
+    impl Builder {
+        fn next_f32(&mut self, scale: f32) -> f32 {
+            self.rng = self.rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let u = ((self.rng >> 40) as f32) / ((1u32 << 24) as f32);
+            (u * 2.0 - 1.0) * scale
+        }
+        fn bf16(&mut self, name: String, shape: Vec<usize>, scale: f32) {
+            let n: usize = shape.iter().product();
+            let mut bytes = Vec::with_capacity(n * 2);
+            for _ in 0..n {
+                let bits = self.next_f32(scale).to_bits();
+                bytes.extend_from_slice(&((bits >> 16) as u16).to_le_bytes());
+            }
+            self.tensors.push((name, "BF16", shape, bytes));
+        }
+        fn bf16_vals(&mut self, name: String, shape: Vec<usize>, vals: Vec<f32>) {
+            let mut bytes = Vec::with_capacity(vals.len() * 2);
+            for v in vals {
+                bytes.extend_from_slice(&((v.to_bits() >> 16) as u16).to_le_bytes());
+            }
+            self.tensors.push((name, "BF16", shape, bytes));
+        }
+        fn f32(&mut self, name: String, shape: Vec<usize>, vals: Vec<f32>) {
+            let mut bytes = Vec::with_capacity(vals.len() * 4);
+            for v in vals {
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            self.tensors.push((name, "F32", shape, bytes));
+        }
+    }
+    let mut b = Builder { rng: 0x51a7_d541_9e37_79b9, tensors: Vec::new() };
+
+    b.bf16("embed.weight".into(), vec![VOCAB, HIDDEN], 0.15);
+    b.f32("norm.weight".into(), vec![HIDDEN], vec![1.0; HIDDEN]);
+    // Avoid emitting EOS (1) or control tokens on random tiny weights by making printable ASCII tokens dominant.
+    let mut head_vals = Vec::with_capacity(VOCAB * HIDDEN);
+    for row in 0..VOCAB {
+        let is_ascii = (10 + b'A' as usize..=10 + b'z' as usize).contains(&row);
+        for _ in 0..HIDDEN {
+            head_vals.push(b.next_f32(if is_ascii { 0.35 } else { 0.02 }));
+        }
+    }
+    b.bf16_vals("head.weight".into(), vec![VOCAB, HIDDEN], head_vals);
+
+    for l in 0..LAYERS {
+        let lp = format!("layers.{l}");
+        b.f32(format!("{lp}.attn_norm.weight"), vec![HIDDEN], vec![1.0; HIDDEN]);
+        b.f32(format!("{lp}.ffn_norm.weight"), vec![HIDDEN], vec![1.0; HIDDEN]);
+        let mix_hc = (2 + HC) * HC;
+        for kind in ["hc_attn", "hc_ffn"] {
+            let mut fn_v = Vec::with_capacity(mix_hc * HC * HIDDEN);
+            for _ in 0..(mix_hc * HC * HIDDEN) {
+                fn_v.push(b.next_f32(0.04));
+            }
+            b.f32(format!("{lp}.{kind}_fn"), vec![mix_hc, HC * HIDDEN], fn_v);
+            b.f32(format!("{lp}.{kind}_scale"), vec![3], vec![0.05, 0.05, 0.05]);
+            let mut base = vec![0.0f32; mix_hc];
+            for j in 0..HC {
+                base[j] = -0.2;
+                for k in 0..HC {
+                    base[2 * HC + j * HC + k] = if j == k { 2.0 } else { -1.0 };
+                }
+            }
+            b.f32(format!("{lp}.{kind}_base"), vec![mix_hc], base);
+        }
+        let ap = format!("{lp}.attn");
+        b.bf16(format!("{ap}.wq_a.weight"), vec![Q_LORA, HIDDEN], 0.06);
+        b.f32(format!("{ap}.q_norm.weight"), vec![Q_LORA], vec![1.0; Q_LORA]);
+        b.bf16(format!("{ap}.wq_b.weight"), vec![HEADS * HEAD_DIM, Q_LORA], 0.06);
+        b.bf16(format!("{ap}.wkv.weight"), vec![HEAD_DIM, HIDDEN], 0.06);
+        b.f32(format!("{ap}.kv_norm.weight"), vec![HEAD_DIM], vec![1.0; HEAD_DIM]);
+        b.f32(format!("{ap}.attn_sink"), vec![HEADS], vec![0.1, -0.1]);
+        b.bf16(format!("{ap}.wo_a.weight"), vec![O_GROUPS * O_LORA, (HEADS / O_GROUPS) * HEAD_DIM], 0.06);
+        b.bf16(format!("{ap}.wo_b.weight"), vec![HIDDEN, O_GROUPS * O_LORA], 0.06);
+        if l == 1 || l == 2 {
+            b.bf16(format!("{ap}.compressor.wkv.weight"), vec![HEAD_DIM, HIDDEN], 0.06);
+            if l == 1 {
+                b.bf16(format!("{ap}.compressor.wgate.weight"), vec![HEAD_DIM, HIDDEN], 0.06);
+            }
+            b.f32(format!("{ap}.compressor.norm.weight"), vec![HEAD_DIM], vec![1.0; HEAD_DIM]);
+            b.f32(format!("{ap}.compressor.ape"), vec![2, HEAD_DIM], vec![0.01; 2 * HEAD_DIM]);
+        }
+        if l >= 1 {
+            b.bf16(format!("{ap}.indexer.wq_b.weight"), vec![IDX_HEADS * IDX_HEAD_DIM, Q_LORA], 0.06);
+            b.bf16(format!("{ap}.indexer.weights_proj.weight"), vec![IDX_HEADS, HIDDEN], 0.06);
+            if l == 1 || l == 2 {
+                b.bf16(format!("{ap}.indexer.wk.weight"), vec![IDX_HEAD_DIM, HEAD_DIM], 0.06);
+                b.f32(format!("{ap}.indexer.k_norm.weight"), vec![IDX_HEAD_DIM], vec![1.0; IDX_HEAD_DIM]);
+            }
+        }
+        let fp = format!("{lp}.ffn");
+        b.bf16(format!("{fp}.gate.weight"), vec![ROUTED, HIDDEN], 0.06);
+        b.f32(format!("{fp}.gate.bias"), vec![ROUTED], vec![0.05, -0.05]);
+        b.f32(format!("{fp}.gate.bias_vl"), vec![ROUTED], vec![0.12, -0.12]);
+        for e in 0..ROUTED {
+            b.bf16(format!("{fp}.experts.{e}.w1.weight"), vec![MOE_INTER, HIDDEN], 0.06);
+            b.bf16(format!("{fp}.experts.{e}.w3.weight"), vec![MOE_INTER, HIDDEN], 0.06);
+            b.bf16(format!("{fp}.experts.{e}.w2.weight"), vec![HIDDEN, MOE_INTER], 0.06);
+        }
+        b.bf16(format!("{fp}.shared_experts.w1.weight"), vec![MOE_INTER, HIDDEN], 0.06);
+        b.bf16(format!("{fp}.shared_experts.w3.weight"), vec![MOE_INTER, HIDDEN], 0.06);
+        b.bf16(format!("{fp}.shared_experts.w2.weight"), vec![HIDDEN, MOE_INTER], 0.06);
+    }
+
+    // Vision tower + 3x3 aligner + learned delimiters (strong signal so color changes alter logits).
+    b.bf16("vision.patch_embed.proj.weight".into(), vec![V_HIDDEN, V_PATCH_DIM], 0.25);
+    b.bf16("vision.patch_embed.proj.bias".into(), vec![V_HIDDEN], 0.05);
+    for l in 0..V_LAYERS {
+        let bp = format!("vision.blocks.{l}");
+        b.bf16_vals(format!("{bp}.norm1.weight"), vec![V_HIDDEN], vec![1.0; V_HIDDEN]);
+        b.bf16_vals(format!("{bp}.norm2.weight"), vec![V_HIDDEN], vec![1.0; V_HIDDEN]);
+        b.bf16(format!("{bp}.attn.wqkv.weight"), vec![3 * V_HIDDEN, V_HIDDEN], 0.12);
+        b.bf16(format!("{bp}.attn.wqkv.bias"), vec![3 * V_HIDDEN], 0.04);
+        b.bf16(format!("{bp}.attn.wo.weight"), vec![V_HIDDEN, V_HIDDEN], 0.12);
+        b.bf16(format!("{bp}.attn.wo.bias"), vec![V_HIDDEN], 0.04);
+        b.bf16(format!("{bp}.mlp.w1.weight"), vec![2 * V_INTER, V_HIDDEN], 0.12);
+        b.bf16(format!("{bp}.mlp.w2.weight"), vec![V_HIDDEN, V_INTER], 0.12);
+    }
+    b.bf16_vals("vision.norm.weight".into(), vec![V_HIDDEN], vec![1.0; V_HIDDEN]);
+    b.bf16("aligner.w1.weight".into(), vec![HIDDEN, V_ALIGNER_IN], 0.15);
+    b.bf16("aligner.w1.bias".into(), vec![HIDDEN], 0.04);
+    b.bf16("aligner.w2.weight".into(), vec![HIDDEN, HIDDEN], 0.15);
+    b.bf16("aligner.w2.bias".into(), vec![HIDDEN], 0.04);
+    b.bf16("image_start".into(), vec![HIDDEN], 0.2);
+    b.bf16("image_newline".into(), vec![HIDDEN], 0.2);
+    b.bf16("image_end".into(), vec![HIDDEN], 0.2);
+
+    let tensors = b.tensors;
+    let shard = "model-00001-of-00001.safetensors";
+    let mut hdr = String::from("{");
+    let mut wm = String::from(r#"{"metadata":{"total_size":1024},"weight_map":{"#);
+    let mut off = 0usize;
+    for (idx, (name, dtype, shape, bytes)) in tensors.iter().enumerate() {
+        if idx > 0 {
+            hdr.push(',');
+            wm.push(',');
+        }
+        let shape_s: Vec<String> = shape.iter().map(|d| d.to_string()).collect();
+        let end = off + bytes.len();
+        hdr.push_str(&format!(
+            r#""{name}":{{"dtype":"{dtype}","shape":[{}],"data_offsets":[{off},{end}]}}"#,
+            shape_s.join(",")
+        ));
+        wm.push_str(&format!(r#""{name}":"{shard}""#));
+        off = end;
+    }
+    hdr.push('}');
+    wm.push_str("}}");
+    let mut buf = Vec::with_capacity(8 + hdr.len() + off);
+    buf.extend_from_slice(&(hdr.len() as u64).to_le_bytes());
+    buf.extend_from_slice(hdr.as_bytes());
+    for (_, _, _, bytes) in &tensors {
+        buf.extend_from_slice(bytes);
+    }
+    fs::write(dir.join(shard), buf).unwrap();
+    fs::write(dir.join("model.safetensors.index.json"), wm).unwrap();
+}
+
+#[test]
+fn deepseekv41_vision_config_and_uma_fit() {
+    let cfg_vis = DeepseekV41Config::flash_41(true);
+    let cfg_txt = DeepseekV41Config::flash_41(false);
+    // Exact byte parity with C++ engine/model/deepseekv41/arena_plan.h::PlanDeepseekV41VisionWorkspaceBytes & WeightBytes.
+    assert_eq!(memory_fit::deepseekv41_vision_workspace_bytes(&cfg_vis), 222_797_824);
+    assert_eq!(memory_fit::deepseekv41_vision_workspace_bytes(&cfg_txt), 0);
+    assert_eq!(memory_fit::deepseekv41_vision_weight_bytes(&cfg_vis, false), 972_189_696);
+    assert_eq!(memory_fit::deepseekv41_vision_weight_bytes(&cfg_vis, true), 367_947_776);
+
+    let budget = 128u64 << 30;
+    let weights = 109u64 << 30;
+    let reserve = 6u64 << 30;
+    let need_off = memory_fit::deepseekv41_layout_fits_uma(budget, weights, reserve, &cfg_vis, 2, 262_144, 0, 0, 2048, 256, true)
+        .expect("vision off fits");
+    let need_on = memory_fit::deepseekv41_layout_fits_uma_with_vision(
+        budget, weights, reserve, &cfg_vis, 2, 262_144, 0, 0, 2048, 256, true, true,
+    )
+    .expect("vision on fits");
+    assert_eq!(need_on - need_off, 222_797_824, "--vision 1 must add exact aliased vision workspace");
+
+    // Default recommend_defaults leaves vision OFF so existing 128 GiB UMA admission is 100% unchanged.
+    let dir = scratch("vis-uma");
+    write_flash_ckpt(&dir, 108u64 << 30);
+    let host = HostMemory {
+        mem_total_kb: Some(128 * KIB_PER_GIB),
+        mem_available_kb: Some(124 * KIB_PER_GIB),
+        class: MemoryClass::Full128G,
+        kfd_gfx: vec![],
+    };
+    let fp = CheckpointFootprint {
+        weights_bytes: 108u64 << 30,
+        ple_bytes: 0,
+        head_screen_bytes: 0,
+        is_qwen4: false,
+        is_qwen4_dense: false,
+        is_hy4: false,
+        is_inkling2: false,
+        inkling2_config: None,
+        is_glm5next: false,
+        glm5next_config: None,
+        is_deepseekv41: true,
+        deepseekv41_config: Some(cfg_vis.clone()),
+        slot_256k_bytes: 0,
+        mtp_window: 0,
+    };
+    let rec_vis_cfg = uma_fit::recommend_defaults(&host, &fp, false).unwrap();
+    let fp_txt = CheckpointFootprint { deepseekv41_config: Some(cfg_txt), ..fp };
+    let rec_txt_cfg = uma_fit::recommend_defaults(&host, &fp_txt, false).unwrap();
+    assert_eq!(rec_vis_cfg, rec_txt_cfg, "vision=false default UMA layout must be unchanged");
+
+    // zero_config refuses --vision on a DeepSeek-V4.1 checkpoint without vision_config.
+    let hf = HfOptions { offline: true, ..HfOptions::default() };
+    let mtp = MtpFetchOptions { offline: true, ..MtpFetchOptions::default() };
+    let argv = vec!["crucible-server".into(), dir.to_string_lossy().into_owned(), "--vision".into()];
+    let err = zero_config::prepare_serve_with(&argv, None, &host, &hf, &mtp)
+        .expect_err("text-only deepseek_v41 must refuse --vision");
+    assert!(err.contains("vision_config"), "err={err}");
+
+    // Bad vision_config fails closed in deepseekv41_config.
+    let bad = scratch("vis-bad");
+    fs::write(
+        bad.join("config.json"),
+        r#"{"model_type":"deepseek_v41","text_config":{"model_type":"deepseek_v41_text"},"vision_config":{"model_type":"deepseek_v41_vision","patch_size":0}}"#,
+    )
+    .unwrap();
+    assert!(formats::deepseekv41_config(&bad).is_err());
+
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&bad);
+}
+
+#[test]
+fn deepseekv41_live_multimodal_openai_anthropic_and_prefix_cache() {
+    let so = find_deepseekv41_host_so();
+    let ckpt = scratch("live-vision");
+    write_tiny_weighted_deepseekv41_vision_ckpt(&ckpt);
+    let cfg = formats::deepseekv41_config(&ckpt).expect("parse synthetic vision config");
+    assert!(cfg.has_vision);
+    let tok = Arc::new(NativeTokenizer::load(&ckpt, "text").expect("load synthetic vision tokenizer"));
+    assert!(tok.flag("deepseekv41"));
+
+    let ckpt_s = ckpt.to_string_lossy().into_owned();
+    let vis_settings = VisionSettings {
+        max_pixels: 4096,
+        max_images: 8,
+        max_image_bytes: 1 << 20,
+        max_image_tokens: 128,
+        reorder_tool_results: true,
+        family: cfg.vision_family(),
+    };
+
+    // 1. Verify --vision 0 advertises has_vision:false and refuses raw open with images using the canonical message.
+    {
+        let shared = Arc::new(Shared::new(
+            EngineConfig::default(),
+            Arc::new(SystemClock),
+            Arc::new(CaptureSink::default()),
+        ));
+        let argv = vec![
+            "crucible-deepseekv41".into(),
+            "serve".into(),
+            ckpt_s.clone(),
+            "--ctx".into(),
+            "128".into(),
+            "--streams".into(),
+            "1".into(),
+            "--prefill".into(),
+            "16".into(),
+            "--vision".into(),
+            "0".into(),
+        ];
+        let link = PluginServeLineLink::start(&so, Some("deepseekv41"), &argv, shared).unwrap();
+        let ready = link.recv(5.0).expect("ready");
+        assert!(matches!(ready.get("has_vision"), Some(Value::Bool(false))));
+        link.send(r#"{"op":"open","request_id":1,"request":{"ids":[0,280,280,280,280,10],"max_tokens":1,"temperature":0.0,"images":[{"offset":1,"height":12,"width":12,"digest":"0000000000000000000000000000000000000000000000000000000000000000","path":"/nonexistent"}]}}"#)
+            .unwrap();
+        let err_ev = link.recv(5.0).expect("error event");
+        assert_eq!(err_ev.get("event").and_then(Value::as_str), Some("error"));
+        assert_eq!(
+            err_ev.get("error").and_then(Value::as_str),
+            Some("this engine runs without the vision tower; start serve with --vision 1")
+        );
+        let _end = link.recv(5.0).expect("batch_end");
+        link.send(r#"{"op":"shutdown"}"#).unwrap();
+        let _ = link.recv(5.0);
+        let sink = CaptureSink::default();
+        link.shutdown(5.0, &sink).unwrap();
+        assert_eq!(link.wait(5.0), Some(0));
+    }
+
+    // 2. Start live BatchedEngineBackend over PluginServeLineLink with --vision 1 + conversation cache.
+    let backend_sink = Arc::new(CaptureSink::default());
+    let mut bopts = BatchOptions {
+        executable: so.to_string_lossy().into_owned(),
+        checkpoint: ckpt_s.clone(),
+        context: 128,
+        streams: 1,
+        prefill: Some(16),
+        conversation_cache_mib: 64,
+        engine_options: vec!["--vision".into(), "1".into(), "--host-reserve-mib".into(), "1024".into()],
+        sink: Some(backend_sink.clone()),
+        ..BatchOptions::default()
+    };
+    bopts.lookup = 0;
+    let so_start = so.clone();
+    let backend = BatchedEngineBackend::start_with_link(bopts, move |argv, _env, shared: Arc<Shared>| {
+        Ok(PluginServeLineLink::start(&so_start, Some("deepseekv41"), argv, shared)?)
+    })
+    .expect("start BatchedEngineBackend with --vision 1");
+
+    let svc = Service::new(
+        Arc::new(LiveBackendArc(backend.clone())),
+        tok.clone(),
+        ServiceOptions {
+            model: "deepseek-v4.1-flash".into(),
+            default_thinking: false,
+            vision: Some(vis_settings.to_value()),
+            ..ServiceOptions::default()
+        },
+        None,
+        None,
+        Arc::new(StubLog),
+    );
+    // Also a vision-disabled Service to verify HTTP 400 rejection on both OpenAI and Anthropic routes.
+    let svc_novis = Service::new(
+        Arc::new(LiveBackendArc(backend.clone())),
+        tok.clone(),
+        ServiceOptions {
+            model: "deepseek-v4.1-flash".into(),
+            default_thinking: false,
+            vision: None,
+            ..ServiceOptions::default()
+        },
+        None,
+        None,
+        Arc::new(StubLog),
+    );
+
+    let send_post = |service: &Service, path: &str, body_str: &str| -> (u16, Value) {
+        let body = body_str.as_bytes().to_vec();
+        let req = Incoming {
+            command: "POST".into(),
+            path: path.into(),
+            headers: Some(Headers::new(vec![
+                ("Content-Type".into(), "application/json".into()),
+                ("Content-Length".into(), body.len().to_string()),
+                ("anthropic-version".into(), "2023-06-01".into()),
+            ])),
+        };
+        let status = Arc::new(Mutex::new(0u16));
+        let reply = Arc::new(Mutex::new(Vec::new()));
+        let wire = Wire {
+            conn: Box::new(BufConn { body, status: status.clone(), reply: reply.clone() }),
+            response_started: false,
+            close_connection: false,
+            last_write: 0.0,
+            jobs: vec![],
+            client_request_id: None,
+            log: Arc::new(StubLog),
+            canary: false,
+        };
+        Handler::new(service, wire, req).dispatch_raising().unwrap();
+        let code = *status.lock().unwrap();
+        let text = String::from_utf8(reply.lock().unwrap().clone()).unwrap();
+        let json = pyjson::loads(&text).unwrap_or_else(|e| panic!("invalid JSON ({code}): {e}: {text}"));
+        (code, json)
+    };
+
+    let red_b64 = make_solid_png_base64(12, 12, [240, 20, 20]);
+    let blue_b64 = make_solid_png_base64(12, 12, [20, 20, 240]);
+
+    // 3. Vision-disabled Service returns HTTP 400 on OpenAI & Anthropic image requests.
+    let oa_t1 = format!(
+        r#"{{"model":"deepseek-v4.1-flash","temperature":0,"max_tokens":3,"messages":[{{"role":"user","content":[{{"type":"text","text":"See:"}},{{"type":"image_url","image_url":{{"url":"data:image/png;base64,{red_b64}"}}}}]}}]}}"#
+    );
+    let (code_nv_oa, _) = send_post(&svc_novis, "/v1/chat/completions", &oa_t1);
+    assert_eq!(code_nv_oa, 400);
+    let anth_body = format!(
+        r#"{{"model":"deepseek-v4.1-flash","temperature":0,"max_tokens":3,"messages":[{{"role":"user","content":[{{"type":"image","source":{{"type":"base64","media_type":"image/png","data":"{red_b64}"}}}},{{"type":"text","text":"What?"}}]}}]}}"#
+    );
+    let (code_nv_an, _) = send_post(&svc_novis, "/v1/messages", &anth_body);
+    assert_eq!(code_nv_an, 400);
+
+    // 4. OpenAI /v1/chat/completions Turn 1 (cold) with red 12x12 image -> HTTP 200, cached_tokens == 0.
+    let (code1, resp1) = send_post(&svc, "/v1/chat/completions", &oa_t1);
+    assert_eq!(code1, 200, "OpenAI Turn 1 failed: {resp1:?}, sink={:?}", backend_sink.lines());
+    let reply1 = resp1
+        .get("choices")
+        .and_then(Value::as_list)
+        .and_then(|c| c.first())
+        .and_then(|c| c.get("message"))
+        .and_then(|m| m.get("content"))
+        .and_then(Value::as_str)
+        .expect("assistant content")
+        .to_string();
+    let prompt_toks1 = int_of(resp1.get("usage").and_then(|u| u.get("prompt_tokens"))).unwrap();
+    let cached1 = int_of(
+        resp1
+            .get("usage")
+            .and_then(|u| u.get("prompt_tokens_details"))
+            .and_then(|d| d.get("cached_tokens")),
+    )
+    .unwrap_or(0);
+    assert_eq!(cached1, 0);
+    assert!(prompt_toks1 >= 10, "prompt must contain expanded image tokens: {prompt_toks1}");
+
+    // 5. OpenAI /v1/chat/completions Turn 2 (same red image + assistant reply + follow-up) -> cache HIT past image!
+    let reply1_json = pyjson::dumps(&Value::str(reply1.clone()));
+    let oa_t2 = format!(
+        r#"{{"model":"deepseek-v4.1-flash","temperature":0,"max_tokens":3,"messages":[{{"role":"user","content":[{{"type":"text","text":"See:"}},{{"type":"image_url","image_url":{{"url":"data:image/png;base64,{red_b64}"}}}}]}},{{"role":"assistant","content":{reply1_json}}},{{"role":"user","content":"More?"}}]}}"#
+    );
+    let (code2, resp2) = send_post(&svc, "/v1/chat/completions", &oa_t2);
+    assert_eq!(code2, 200, "OpenAI Turn 2 failed: {resp2:?}");
+    let reply2 = resp2
+        .get("choices")
+        .and_then(Value::as_list)
+        .and_then(|c| c.first())
+        .and_then(|c| c.get("message"))
+        .and_then(|m| m.get("content"))
+        .and_then(Value::as_str)
+        .expect("Turn 2 content")
+        .to_string();
+    let cached2 = int_of(
+        resp2
+            .get("usage")
+            .and_then(|u| u.get("prompt_tokens_details"))
+            .and_then(|d| d.get("cached_tokens")),
+    )
+    .unwrap_or(0);
+    assert!(
+        cached2 >= prompt_toks1 - 2,
+        "Turn 2 must hit image-aware prefix cache past Turn 1 image: cached2={cached2}, prompt_toks1={prompt_toks1}"
+    );
+
+    // Verify cold bypass for Turn 2 gives exact same reply!
+    let oa_t2_bypass = format!(
+        r#"{{"model":"deepseek-v4.1-flash","temperature":0,"max_tokens":3,"cache_control":"bypass","messages":[{{"role":"user","content":[{{"type":"text","text":"See:"}},{{"type":"image_url","image_url":{{"url":"data:image/png;base64,{red_b64}"}}}}]}},{{"role":"assistant","content":{reply1_json}}},{{"role":"user","content":"More?"}}]}}"#
+    );
+    let (code2b, resp2b) = send_post(&svc, "/v1/chat/completions", &oa_t2_bypass);
+    assert_eq!(code2b, 200);
+    let reply2b = resp2b
+        .get("choices")
+        .and_then(Value::as_list)
+        .and_then(|c| c.first())
+        .and_then(|c| c.get("message"))
+        .and_then(|m| m.get("content"))
+        .and_then(Value::as_str)
+        .unwrap();
+    assert_eq!(reply2, reply2b, "cached Turn 2 reply must match cold bypass");
+
+    // 6. Swapped same-size blue 12x12 image (identical token IDs, different digest) -> MUST NOT false-hit past image!
+    let oa_t3_blue = format!(
+        r#"{{"model":"deepseek-v4.1-flash","temperature":0,"max_tokens":3,"messages":[{{"role":"user","content":[{{"type":"text","text":"See:"}},{{"type":"image_url","image_url":{{"url":"data:image/png;base64,{blue_b64}"}}}}]}},{{"role":"assistant","content":{reply1_json}}},{{"role":"user","content":"More?"}}]}}"#
+    );
+    let (code3, resp3) = send_post(&svc, "/v1/chat/completions", &oa_t3_blue);
+    assert_eq!(code3, 200, "OpenAI swapped-image Turn 3 failed: {resp3:?}");
+    let cached3 = int_of(
+        resp3
+            .get("usage")
+            .and_then(|u| u.get("prompt_tokens_details"))
+            .and_then(|d| d.get("cached_tokens")),
+    )
+    .unwrap_or(0);
+    assert!(
+        cached3 < prompt_toks1 - 4,
+        "swapped same-size image must NOT hit past the image span: cached3={cached3}, prompt_toks1={prompt_toks1}"
+    );
+
+    // 7. Anthropic /v1/messages with base64 image -> HTTP 200!
+    let (code_an, resp_an) = send_post(&svc, "/v1/messages", &anth_body);
+    assert_eq!(code_an, 200, "Anthropic /v1/messages image failed: {resp_an:?}");
+    assert_eq!(resp_an.get("type").and_then(Value::as_str), Some("message"));
+    assert!(
+        int_of(resp_an.get("usage").and_then(|u| u.get("input_tokens"))).unwrap_or(0) >= 10,
+        "Anthropic usage must count expanded image tokens: {resp_an:?}"
+    );
+
+    backend.close().expect("close live vision backend");
+    let _ = fs::remove_dir_all(&ckpt);
 }

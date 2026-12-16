@@ -377,12 +377,47 @@ inline Dsv41ValidatedLinear ValidateLinearAlt(st::Checkpoint& ck, const std::str
   return ValidateLinearMeta(ck, p2, in_dim, out_dim);
 }
 
+struct Dsv41VisionPrefixes {
+  std::string vision;   // "vision" or "model.vision"
+  std::string aligner;  // "aligner" or "model.aligner"
+  std::string delim;    // "" or "model."
+};
+
+inline Dsv41VisionPrefixes ResolveDsv41VisionPrefixes(const st::Checkpoint& ck) {
+  Dsv41VisionPrefixes p;
+  if (ck.Has("vision.patch_embed.proj.weight")) p.vision = "vision";
+  else if (ck.Has("model.vision.patch_embed.proj.weight")) p.vision = "model.vision";
+  else {
+    throw std::runtime_error(
+        "deepseek_v41 validate: --vision 1 requested, but checkpoint is missing vision.patch_embed.proj.weight");
+  }
+  p.aligner = (ck.Has("aligner.w1.trellis") || ck.Has("aligner.w1.weight")) ? "aligner" : "model.aligner";
+  p.delim = ck.Has("image_start") ? "" : "model.";
+  return p;
+}
+
+inline void ValidatePatchEmbedShape(st::Checkpoint& ck, const std::string& name, int hidden, int patch_size) {
+  const st::TensorInfo& ti = ck.Info(name);
+  if (ti.dtype != "F32" && ti.dtype != "BF16" && ti.dtype != "F16") {
+    throw std::runtime_error("deepseek_v41 validate: expected F32/BF16/F16 on " + name + ", got " + ti.dtype);
+  }
+  const int pdim = 3 * patch_size * patch_size;
+  const bool ok2 = (ti.shape.size() == 2 && ti.shape[0] == hidden && ti.shape[1] == pdim);
+  const bool ok4 = (ti.shape.size() == 4 && ti.shape[0] == hidden && ti.shape[1] == 3 &&
+                    ti.shape[2] == patch_size && ti.shape[3] == patch_size);
+  if (!ok2 && !ok4) {
+    throw std::runtime_error("deepseek_v41 validate: invalid patch embed shape on " + name);
+  }
+}
+
 }  // namespace stream_detail
 
 struct Dsv41PackValidationSummary {
   size_t exl3_matrices = 0;
   size_t dense_matrices = 0;
   bool has_dspark = false;
+  bool has_vision = false;
+  bool vision_is_exl3 = false;
   EngramSsdTable engram_table;
 };
 
@@ -404,7 +439,7 @@ inline void UploadDsv41EngramProjection(const EngramSsdTable& table, int slot, u
 // Validate Engram headers via pread before any model shard can be mapped.
 // Validate all backbone (and optional DSpark MTP) tensors under st::NoMappedReads.
 inline Dsv41PackValidationSummary ValidateDeepseekV41Pack(st::Checkpoint& ck, const DeepseekV41Config& cfg,
-                                                          bool include_mtp) {
+                                                          bool include_mtp, bool include_vision = false) {
   const DeepseekV41Geometry& g = cfg.geom;
   st::NoMappedReads no_map(ck);
   Dsv41PackValidationSummary sum;
@@ -572,6 +607,86 @@ inline Dsv41PackValidationSummary ValidateDeepseekV41Pack(st::Checkpoint& ck, co
                                                   g.hidden_size + g.dspark_markov_rank, 1));
     }
     sum.has_dspark = true;
+  }
+
+  if (include_vision) {
+    if (!cfg.has_vision || !cfg.vision.IsValid()) {
+      throw std::runtime_error("deepseek_v41 validate: --vision 1 requested, but config.json has no valid vision_config");
+    }
+    const DeepseekV41VisionGeometry& vg = cfg.vision;
+    const int VH = vg.hidden_size;
+    const int VI = vg.intermediate_size;
+    const int D = g.hidden_size;
+    const auto vp = stream_detail::ResolveDsv41VisionPrefixes(ck);
+
+    stream_detail::ValidatePatchEmbedShape(ck, vp.vision + ".patch_embed.proj.weight", VH, vg.patch_size);
+    stream_detail::ValidateDenseShape(ck, vp.vision + ".patch_embed.proj.bias", {VH});
+    stream_detail::ValidateDenseShape(ck, vp.vision + ".norm.weight", {VH});
+
+    auto count_vis_lin = [&](const Dsv41ValidatedLinear& vl) {
+      count_lin(vl);
+      if (vl.exl3_k > 0) sum.vision_is_exl3 = true;
+    };
+
+    for (int l = 0; l < vg.num_hidden_layers; ++l) {
+      const std::string bp = vp.vision + ".blocks." + std::to_string(l);
+      stream_detail::ValidateDenseShape(ck, bp + ".norm1.weight", {VH});
+      stream_detail::ValidateDenseShape(ck, bp + ".norm2.weight", {VH});
+
+      const std::string qkv_p = bp + ".attn.wqkv";
+      const std::string qp = bp + ".attn.q_proj";
+      const std::string kp = bp + ".attn.k_proj";
+      const std::string vp_p = bp + ".attn.v_proj";
+      if (ck.Has(qkv_p + ".trellis")) {
+        count_vis_lin(stream_detail::ValidateLinearMeta(ck, qkv_p, VH, 3 * VH));
+        stream_detail::ValidateDenseShape(ck, qkv_p + ".bias", {3 * VH});
+      } else if (ck.Has(qp + ".trellis")) {
+        count_vis_lin(stream_detail::ValidateLinearMeta(ck, qp, VH, VH));
+        count_vis_lin(stream_detail::ValidateLinearMeta(ck, kp, VH, VH));
+        count_vis_lin(stream_detail::ValidateLinearMeta(ck, vp_p, VH, VH));
+        stream_detail::ValidateDenseShape(ck, qp + ".bias", {VH});
+        stream_detail::ValidateDenseShape(ck, kp + ".bias", {VH});
+        stream_detail::ValidateDenseShape(ck, vp_p + ".bias", {VH});
+      } else if (ck.Has(qkv_p + ".weight")) {
+        count_vis_lin(stream_detail::ValidateLinearMeta(ck, qkv_p, VH, 3 * VH));
+        stream_detail::ValidateDenseShape(ck, qkv_p + ".bias", {3 * VH});
+      } else {
+        count_vis_lin(stream_detail::ValidateLinearMeta(ck, qp, VH, VH));
+        count_vis_lin(stream_detail::ValidateLinearMeta(ck, kp, VH, VH));
+        count_vis_lin(stream_detail::ValidateLinearMeta(ck, vp_p, VH, VH));
+        stream_detail::ValidateDenseShape(ck, qp + ".bias", {VH});
+        stream_detail::ValidateDenseShape(ck, kp + ".bias", {VH});
+        stream_detail::ValidateDenseShape(ck, vp_p + ".bias", {VH});
+      }
+
+      count_vis_lin(stream_detail::ValidateLinearMeta(ck, bp + ".attn.wo", VH, VH));
+      stream_detail::ValidateDenseShape(ck, bp + ".attn.wo.bias", {VH});
+
+      const std::string w1_p = bp + ".mlp.w1";
+      const std::string gp = bp + ".mlp.gate_proj";
+      const std::string up = bp + ".mlp.up_proj";
+      if (ck.Has(w1_p + ".trellis")) {
+        count_vis_lin(stream_detail::ValidateLinearMeta(ck, w1_p, VH, 2 * VI));
+      } else if (ck.Has(gp + ".trellis")) {
+        count_vis_lin(stream_detail::ValidateLinearMeta(ck, gp, VH, VI));
+        count_vis_lin(stream_detail::ValidateLinearMeta(ck, up, VH, VI));
+      } else if (ck.Has(w1_p + ".weight")) {
+        count_vis_lin(stream_detail::ValidateLinearMeta(ck, w1_p, VH, 2 * VI));
+      } else {
+        count_vis_lin(stream_detail::ValidateLinearMeta(ck, gp, VH, VI));
+        count_vis_lin(stream_detail::ValidateLinearMeta(ck, up, VH, VI));
+      }
+      count_vis_lin(stream_detail::ValidateLinearMeta(ck, bp + ".mlp.w2", VI, VH));
+    }
+
+    count_vis_lin(stream_detail::ValidateLinearMeta(ck, vp.aligner + ".w1", vg.AlignerInDim(), D));
+    stream_detail::ValidateDenseShape(ck, vp.aligner + ".w1.bias", {D});
+    count_vis_lin(stream_detail::ValidateLinearMeta(ck, vp.aligner + ".w2", D, D));
+    stream_detail::ValidateDenseShape(ck, vp.aligner + ".w2.bias", {D});
+    stream_detail::ValidateDenseShape(ck, vp.delim + "image_start", {D});
+    stream_detail::ValidateDenseShape(ck, vp.delim + "image_newline", {D});
+    stream_detail::ValidateDenseShape(ck, vp.delim + "image_end", {D});
+    sum.has_vision = true;
   }
 
   return sum;

@@ -790,7 +790,9 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
             Err(raised) => return Err(Flow::Raise(raised)),
         }
         let is_hy4 = formats::is_hy4(&m.fs(&checkpoint));
-        let (template, family_pixels) = if family.model == ModelFamily::Glm {
+        let (template, family_pixels) = if family.model == ModelFamily::DeepseekV41 {
+            ("deepseekv41", crate::vision::DEEPSEEKV41_VISION.max_pixels)
+        } else if family.model == ModelFamily::Glm {
             ("glm5next", crate::vision::GLM5NEXT_VISION.max_pixels)
         } else if is_hy4 {
             ("hy4", formats::HY4_MAX_PIXELS)

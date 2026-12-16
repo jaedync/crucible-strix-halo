@@ -22,10 +22,19 @@ pub const VISION_END: i64 = 248054;
 pub const UNIT: i64 = 32;
 /// GLM-5.3-Flash: patch 14 x spatial merge 2.
 pub const GLM_UNIT: i64 = 28;
+/// DeepSeek-V4.1-Flash (`deepseek_v41_vision`): patch 14, 3x3 aligner downsample, centered gray (127, 127, 127)
+/// padding, `<｜deepseek_image｜>` (129264) single-delimiter placeholder, up to 1024 tokens per image.
+pub const DEEPSEEKV41_PATCH: i64 = 14;
+pub const DEEPSEEKV41_DOWNSAMPLE: i64 = 3;
+pub const DEEPSEEKV41_MIN_PIXELS: i64 = 295_936;
+pub const DEEPSEEKV41_MAX_PIXELS: i64 = 2048 * 2048;
+pub const DEEPSEEKV41_MAX_IMAGE_TOKENS: i64 = 1024;
+pub const DEEPSEEKV41_TOWER_MISSING: &str = "this DeepSeek-V4.1 checkpoint has no vision_config";
 pub const MIN_PIXELS: i64 = 256 * 256;
 pub const MAX_PIXELS: i64 = 2560 * 1440;
 
 /// The image placeholder of a model family. row_end: each merged row has one more pad.
+/// downsample_ratio > 0 selects the DeepSeek-V4.1 patch + aligner grid formula (`ceil((h/u)/r) * (ceil((w/u)/r) + 1) + 2`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VisionFamily {
     pub start: i64,
@@ -35,6 +44,8 @@ pub struct VisionFamily {
     pub min_pixels: i64,
     pub max_pixels: i64,
     pub row_end: bool,
+    pub downsample_ratio: i64,
+    pub per_image_max_tokens: i64,
 }
 
 pub const QWEN_VISION: VisionFamily = VisionFamily {
@@ -45,6 +56,8 @@ pub const QWEN_VISION: VisionFamily = VisionFamily {
     min_pixels: MIN_PIXELS,
     max_pixels: MAX_PIXELS,
     row_end: false,
+    downsample_ratio: 0,
+    per_image_max_tokens: 0,
 };
 /// Hy4-flash: patch 16, merge 2, 512 x 512 to 2048 x 2048 pixels, one more pad per merged row.
 pub const HY4_VISION: VisionFamily = VisionFamily {
@@ -55,6 +68,8 @@ pub const HY4_VISION: VisionFamily = VisionFamily {
     min_pixels: 512 * 512,
     max_pixels: 2048 * 2048,
     row_end: true,
+    downsample_ratio: 0,
+    per_image_max_tokens: 0,
 };
 /// GLM-5.3-Flash (`glm5_next_vision`): patch 14, merge 2, 448 x 448 native grid, `<|begin_of_image|>` (154830),
 /// image pad (154854), `<|end_of_image|>` (154831).
@@ -66,6 +81,20 @@ pub const GLM5NEXT_VISION: VisionFamily = VisionFamily {
     min_pixels: 16 * GLM_UNIT * GLM_UNIT,
     max_pixels: 1792 * 1792,
     row_end: false,
+    downsample_ratio: 0,
+    per_image_max_tokens: 0,
+};
+/// DeepSeek-V4.1-Flash (`deepseek_v41_vision`): patch 14, 3x3 aligner downsample, `<｜deepseek_image｜>` (129264).
+pub const DEEPSEEKV41_VISION: VisionFamily = VisionFamily {
+    start: crucible_chat::deepseekv41::IMAGE_TOKEN_ID as i64,
+    pad: crucible_chat::deepseekv41::IMAGE_TOKEN_ID as i64,
+    end: crucible_chat::deepseekv41::IMAGE_TOKEN_ID as i64,
+    unit: DEEPSEEKV41_PATCH,
+    min_pixels: DEEPSEEKV41_MIN_PIXELS,
+    max_pixels: DEEPSEEKV41_MAX_PIXELS,
+    row_end: true,
+    downsample_ratio: DEEPSEEKV41_DOWNSAMPLE,
+    per_image_max_tokens: DEEPSEEKV41_MAX_IMAGE_TOKENS,
 };
 pub const HY4_TOWER_MISSING: &str = "the engine does not run the Hy4-flash vision tower yet";
 pub const MAX_ASPECT: i64 = 200;
@@ -104,6 +133,12 @@ pub fn tower_fault(checkpoint: &Path) -> Option<&'static str> {
     if is_hy4(checkpoint) {
         return Some(HY4_TOWER_MISSING);
     }
+    if crate::cli::formats::is_deepseekv41(checkpoint) {
+        return match crate::cli::formats::deepseekv41_config(checkpoint) {
+            Ok(cfg) if cfg.has_vision => None,
+            _ => Some(DEEPSEEKV41_TOWER_MISSING),
+        };
+    }
     if checkpoint.join("vision_k6.safetensors").exists() {
         return None;
     }
@@ -126,15 +161,21 @@ pub struct VisionImage {
     pub digest: String,
     pub unit: i64,
     pub row_end: bool,
+    pub downsample_ratio: i64,
 }
 
-fn image_tokens(height: i64, width: i64, unit: i64, row_end: bool) -> i64 {
+fn image_tokens(height: i64, width: i64, unit: i64, row_end: bool, downsample_ratio: i64) -> i64 {
+    if downsample_ratio > 0 {
+        let nh = ((height / unit) + downsample_ratio - 1) / downsample_ratio;
+        let nw = ((width / unit) + downsample_ratio - 1) / downsample_ratio;
+        return nh * (nw + 1) + 2;
+    }
     (height / unit) * (width / unit + i64::from(row_end))
 }
 
 impl VisionImage {
     pub fn tokens(&self) -> i64 {
-        image_tokens(self.height, self.width, self.unit, self.row_end)
+        image_tokens(self.height, self.width, self.unit, self.row_end, self.downsample_ratio)
     }
 }
 
@@ -147,6 +188,7 @@ impl fmt::Debug for VisionImage {
             .field("digest", &self.digest)
             .field("unit", &self.unit)
             .field("row_end", &self.row_end)
+            .field("downsample_ratio", &self.downsample_ratio)
             .finish()
     }
 }
@@ -205,14 +247,31 @@ impl VisionSettings {
         }
         if let Some(family) = d.get("family") {
             let f = family.as_dict().ok_or("vision: family must be a dict")?;
-            let base = if int(f, "pad", IMAGE_PAD)? == GLM5NEXT_VISION.pad { GLM5NEXT_VISION } else { QWEN_VISION };
+            let pad = int(f, "pad", IMAGE_PAD)?;
+            let has_ds = f.get("downsample_ratio").is_some();
+            let base = if has_ds || pad == DEEPSEEKV41_VISION.pad {
+                DEEPSEEKV41_VISION
+            } else if pad == GLM5NEXT_VISION.pad {
+                GLM5NEXT_VISION
+            } else {
+                QWEN_VISION
+            };
+            let downsample_ratio = int(f, "downsample_ratio", base.downsample_ratio)?;
+            let per_image_max_tokens = int(f, "per_image_max_tokens", base.per_image_max_tokens)?;
             let unit = int(f, "unit", base.unit)?;
-            if unit != base.unit {
-                return Err("vision: family.unit does not match the image token".into());
+            if downsample_ratio < 0 || per_image_max_tokens < 0 {
+                return Err("vision: family downsample_ratio and per_image_max_tokens must be nonnegative".into());
+            }
+            if downsample_ratio == 0 {
+                if unit != base.unit {
+                    return Err("vision: family.unit does not match the image token".into());
+                }
+            } else if unit <= 0 || per_image_max_tokens < 4 {
+                return Err("vision: deepseekv41 family requires positive unit and per_image_max_tokens >= 4".into());
             }
             settings.family = VisionFamily {
                 start: int(f, "start", base.start)?,
-                pad: int(f, "pad", base.pad)?,
+                pad,
                 end: int(f, "end", base.end)?,
                 unit,
                 min_pixels: int(f, "min_pixels", base.min_pixels)?,
@@ -222,6 +281,8 @@ impl VisionSettings {
                     Some(Value::Bool(b)) => *b,
                     Some(_) => return Err("vision: family.row_end must be a bool".into()),
                 },
+                downsample_ratio,
+                per_image_max_tokens,
             };
         }
         Ok(settings)
@@ -240,6 +301,12 @@ impl VisionSettings {
         family.insert("min_pixels".into(), Value::Int(f.min_pixels));
         family.insert("max_pixels".into(), Value::Int(f.max_pixels));
         family.insert("row_end".into(), Value::Bool(f.row_end));
+        if f.downsample_ratio > 0 {
+            family.insert("downsample_ratio".into(), Value::Int(f.downsample_ratio));
+        }
+        if f.per_image_max_tokens > 0 {
+            family.insert("per_image_max_tokens".into(), Value::Int(f.per_image_max_tokens));
+        }
         let mut d = Dict::new();
         d.insert("max_pixels".into(), Value::Int(self.max_pixels));
         d.insert("max_images".into(), Value::Int(self.max_images));
@@ -301,6 +368,9 @@ struct ResizedCanvas {
     width: i64,
     content_h: i64,
     content_w: i64,
+    pad_color: [u8; 3],
+    offset_x: usize,
+    offset_y: usize,
 }
 
 /// Transformers Glm5NextImageProcessor: align the canvas upward, fit the content without stretching,
@@ -341,6 +411,109 @@ fn glm_resize(h: i64, w: i64, min: i64, max: i64) -> Result<ResizedCanvas, ApiEr
         width: canvas.1,
         content_h: content(h, canvas.0),
         content_w: content(w, canvas.1),
+        pad_color: [0, 0, 0],
+        offset_x: 0,
+        offset_y: 0,
+    })
+}
+
+/// DeepSeek-V4.1-Flash (`inference/image_processor.py`): align to `patch_size`, shrink via `solve_resize_ratio`
+/// when LLM tokens exceed `max_n_token`, and match Pillow `ImageOps.pad(..., color=(127, 127, 127))`.
+fn solve_dsv41_resize_ratio(height: i64, width: i64, patch_size: i64, downsample_ratio: i64, max_n_token: i64) -> (i64, i64) {
+    let aspect = height as f64 / width as f64;
+    let max_w_float = ((max_n_token - 2) as f64 / aspect + 0.25).sqrt() - 0.5;
+    let max_h_float = max_w_float * aspect;
+    let cell = patch_size * downsample_ratio;
+    if max_w_float < 1.0 {
+        return (((max_n_token - 2) / 2).max(1) * cell, cell);
+    }
+    if max_h_float < 1.0 {
+        return (cell, (max_n_token - 3).max(1) * cell);
+    }
+    let beta = (max_w_float.floor() * cell as f64 / width as f64).min(max_h_float.floor() * cell as f64 / height as f64);
+    let best_h = patch_size.max((height as f64 * beta / patch_size as f64).floor() as i64 * patch_size);
+    let best_w = patch_size.max((width as f64 * beta / patch_size as f64).floor() as i64 * patch_size);
+    (best_h, best_w)
+}
+
+fn deepseekv41_resize(
+    h0: i64,
+    w0: i64,
+    min_pixels: i64,
+    max_pixels: i64,
+    patch_size: i64,
+    downsample_ratio: i64,
+    max_n_token: i64,
+) -> Result<ResizedCanvas, ApiError> {
+    check_dimensions(h0, w0)?;
+    if patch_size <= 0 || downsample_ratio <= 0 || max_n_token < 4 || max_pixels < patch_size * patch_size {
+        return Err(error("The image pixel limit must fit one vision patch."));
+    }
+    let mut w = w0;
+    let mut h = h0;
+    if w * h > 0 && w * h < min_pixels {
+        let ratio = (min_pixels as f64 / (w * h) as f64).sqrt();
+        w = ((w as f64 * ratio) as i64).max(1);
+        h = ((h as f64 * ratio) as i64).max(1);
+    }
+    let align = |n: i64| ((n + patch_size - 1) / patch_size) * patch_size;
+    let mut best_w = align(w);
+    let mut best_h = align(h);
+    if image_tokens(best_h, best_w, patch_size, true, downsample_ratio) > max_n_token {
+        let (sh, sw) = solve_dsv41_resize_ratio(h, w, patch_size, downsample_ratio, max_n_token);
+        best_h = sh;
+        best_w = sw;
+    }
+    if best_h * best_w > max_pixels {
+        let beta = (max_pixels as f64 / (best_h as f64 * best_w as f64)).sqrt();
+        best_h = patch_size.max((best_h as f64 * beta / patch_size as f64).floor() as i64 * patch_size);
+        best_w = patch_size.max((best_w as f64 * beta / patch_size as f64).floor() as i64 * patch_size);
+        while best_h * best_w > max_pixels && (best_h > patch_size || best_w > patch_size) {
+            if best_h >= best_w && best_h > patch_size {
+                best_h -= patch_size;
+            } else if best_w > patch_size {
+                best_w -= patch_size;
+            } else {
+                break;
+            }
+        }
+    }
+    // Mirror Pillow ImageOps.contain + ImageOps.pad(..., color=(127, 127, 127), centering=(0.5, 0.5)).
+    let im_ratio = w0 as f64 / h0 as f64;
+    let dest_ratio = best_w as f64 / best_h as f64;
+    let mut content_w = best_w;
+    let mut content_h = best_h;
+    if im_ratio != dest_ratio {
+        if im_ratio > dest_ratio {
+            let new_h = ((h0 as f64 / w0 as f64 * best_w as f64).round_ties_even() as i64).clamp(1, best_h);
+            if new_h != best_h {
+                content_h = new_h;
+            }
+        } else {
+            let new_w = ((w0 as f64 / h0 as f64 * best_h as f64).round_ties_even() as i64).clamp(1, best_w);
+            if new_w != best_w {
+                content_w = new_w;
+            }
+        }
+    }
+    let offset_x = if content_w != best_w {
+        ((best_w - content_w) as f64 * 0.5).round_ties_even() as usize
+    } else {
+        0
+    };
+    let offset_y = if content_w == best_w && content_h != best_h {
+        ((best_h - content_h) as f64 * 0.5).round_ties_even() as usize
+    } else {
+        0
+    };
+    Ok(ResizedCanvas {
+        height: best_h,
+        width: best_w,
+        content_h,
+        content_w,
+        pad_color: [127, 127, 127],
+        offset_x,
+        offset_y,
     })
 }
 
@@ -470,13 +643,29 @@ pub fn decode_bytes(raw: &[u8], settings: &VisionSettings, used_tokens: i64) -> 
         return Err(error(format!("The image is {width0}x{height0}. The limit before resizing is {limit} pixels.")));
     }
     let family = settings.family;
-    let ResizedCanvas { height, width, content_h, content_w } = if family.unit == GLM_UNIT {
-        glm_resize(height0, width0, family.min_pixels, settings.max_pixels)?
-    } else {
-        let (height, width) = smart_resize(height0, width0, family.min_pixels, settings.max_pixels)?;
-        ResizedCanvas { height, width, content_h: height, content_w: width }
-    };
-    let tokens = used_tokens + image_tokens(height, width, family.unit, family.row_end);
+    let ResizedCanvas { height, width, content_h, content_w, pad_color, offset_x, offset_y } =
+        if family.downsample_ratio > 0 {
+            let per_image_cap = if family.per_image_max_tokens > 0 {
+                family.per_image_max_tokens
+            } else {
+                DEEPSEEKV41_MAX_IMAGE_TOKENS
+            };
+            deepseekv41_resize(
+                height0,
+                width0,
+                family.min_pixels,
+                settings.max_pixels,
+                family.unit,
+                family.downsample_ratio,
+                per_image_cap,
+            )?
+        } else if family.unit == GLM_UNIT {
+            glm_resize(height0, width0, family.min_pixels, settings.max_pixels)?
+        } else {
+            let (height, width) = smart_resize(height0, width0, family.min_pixels, settings.max_pixels)?;
+            ResizedCanvas { height, width, content_h: height, content_w: width, pad_color: [0, 0, 0], offset_x: 0, offset_y: 0 }
+        };
+    let tokens = used_tokens + image_tokens(height, width, family.unit, family.row_end, family.downsample_ratio);
     if tokens > settings.max_image_tokens {
         return Err(error(format!(
             "The images of this request need at least {tokens} tokens, which exceeds the context window of {} tokens. Send fewer or smaller images.",
@@ -490,8 +679,16 @@ pub fn decode_bytes(raw: &[u8], settings: &VisionSettings, used_tokens: i64) -> 
     }
     if (content_h, content_w) != (height, width) {
         let mut canvas = pil::Im::new(pil::Mode::Rgb, width as usize, height as usize).map_err(failed)?;
+        if pad_color != [0, 0, 0] {
+            let fill = [pad_color[0], pad_color[1], pad_color[2], 255];
+            for px in canvas.data.as_chunks_mut::<4>().0.iter_mut() {
+                *px = fill;
+            }
+        }
+        let x_off = offset_x * pil::Mode::Rgb.pixelsize();
+        let copy_len = image.linesize();
         for y in 0..image.ysize {
-            canvas.row_mut(y)[..image.linesize()].copy_from_slice(image.row(y));
+            canvas.row_mut(offset_y + y)[x_off..x_off + copy_len].copy_from_slice(image.row(y));
         }
         image = canvas;
     }
@@ -500,7 +697,15 @@ pub fn decode_bytes(raw: &[u8], settings: &VisionSettings, used_tokens: i64) -> 
         return Err(error("The decoded image is not 3-channel RGB."));
     }
     let digest = image_digest(height, width, &rgb);
-    Ok(VisionImage { height, width, rgb: rgb.into(), digest, unit: family.unit, row_end: family.row_end })
+    Ok(VisionImage {
+        height,
+        width,
+        rgb: rgb.into(),
+        digest,
+        unit: family.unit,
+        row_end: family.row_end,
+        downsample_ratio: family.downsample_ratio,
+    })
 }
 
 /// image_url_of(item): the URL of one image content part, Some("") for a part whose URL is not a string, or None
@@ -540,9 +745,14 @@ pub fn expand_pads_tokens(
     if tokens.is_empty() {
         return Ok((ids.to_vec(), vec![]));
     }
-    let pads: Vec<usize> = (1..ids.len().saturating_sub(1))
-        .filter(|&i| ids[i] == family.pad && ids[i - 1] == family.start && ids[i + 1] == family.end)
-        .collect();
+    let single_delimiter = family.start == family.pad && family.end == family.pad;
+    let pads: Vec<usize> = if single_delimiter {
+        ids.iter().enumerate().filter_map(|(i, &id)| (id == family.pad).then_some(i)).collect()
+    } else {
+        (1..ids.len().saturating_sub(1))
+            .filter(|&i| ids[i] == family.pad && ids[i - 1] == family.start && ids[i + 1] == family.end)
+            .collect()
+    };
     if pads.len() != tokens.len() {
         return Err(error(format!(
             "The chat template wrote {} image placeholders for {} images. Do not type <|vision_start|><|image_pad|><|vision_end|> in a message with images.",

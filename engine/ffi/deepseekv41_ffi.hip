@@ -28,6 +28,7 @@
 #include "../model/deepseekv41/dspark.h"
 #include "../model/deepseekv41/gpu_state.h"
 #include "../model/deepseekv41/gpu_weights.h"
+#include "../model/deepseekv41/vision_gpu.h"
 #include "deepseekv41_backend.h"
 
 namespace crucible::deepseekv41 {
@@ -44,7 +45,10 @@ std::vector<float> RunDsv41ForwardTu(DeepseekV41GpuModel& model, const std::vect
                                      Dsv41DeviceState& st, bool full_logits, bool exact_mode, hipStream_t stream,
                                      const std::vector<uint8_t>* image_mask, bool capture_dspark_taps,
                                      Dsv41VerifyRollback* rb, bool compute_logits, HeadScreenHint hint,
-                                     int prompt_tokens = 0, Dsv41MoeRoute moe_route = {});
+                                     int prompt_tokens = 0, Dsv41MoeRoute moe_route = {},
+                                     Dsv41VisionGpuWorkspace* vision_ws = nullptr,
+                                     const std::vector<int>* override_rows = nullptr,
+                                     const std::vector<float>* override_embeds = nullptr);
 void RunDsv41RestoreVerifyStepTu(const DeepseekV41GpuModel& model, Dsv41DeviceState& st, const Dsv41VerifyRollback& rb,
                                  int keep_steps, hipStream_t stream);
 void RunDsv41UpdateDsparkKvTu(DeepseekV41GpuModel& model, Dsv41DeviceState& st, int n_rows, bool exact_mode,
@@ -105,8 +109,15 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
     int64_t draft_accepted = 0;
     int64_t draft_steps = 0;
     std::vector<int> history;
+    std::vector<int> cache_key;
+    std::vector<int> full_cache_key;
+    std::vector<crucible::deepseekv41::Dsv41ImageInput> images;
+    std::vector<crucible::deepseekv41::Dsv41EncodedImageSpan> encoded_spans;
+    std::vector<uint8_t> encoded_image_flags;
     bool resident_valid = false;
     std::vector<int> resident_history;
+    std::vector<int> resident_cache_key;
+    std::vector<crucible::deepseekv41::Dsv41CachedImageMeta> resident_images;
     crucible::ConversationPolicy resident_policy;
     bool resident_exact = false;
     bool resident_decoder_valid = false;
@@ -121,12 +132,16 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
   DeepseekV41GpuSession(const crucible::deepseekv41::DeepseekV41Config& cfg,
                         std::shared_ptr<const crucible::deepseekv41::Dsv41DeviceWeights> weights,
                         std::shared_ptr<crucible::deepseekv41::DeepseekV41GpuModel> model,
+                        std::shared_ptr<const crucible::deepseekv41::Dsv41DeviceVisionWeights> vision_weights,
+                        std::shared_ptr<crucible::deepseekv41::Dsv41VisionGpuWorkspace> vision_ws,
                         std::shared_ptr<std::mutex> model_mu, std::shared_ptr<Dsv41HipStream> stream, int default_ctx,
                         int prefill_rows, bool enable_dspark, const SessionConfig& sc,
                         std::shared_ptr<Dsv41ConstraintBundle> constraints = nullptr)
       : cfg_(cfg),
         weights_(std::move(weights)),
         model_(std::move(model)),
+        vision_weights_(std::move(vision_weights)),
+        vision_ws_(std::move(vision_ws)),
         model_mu_(std::move(model_mu)),
         stream_(std::move(stream)),
         constraints_(std::move(constraints)),
@@ -166,6 +181,10 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
 
   SessionInfo Info() const override { return info_; }
   bool Poisoned() const override { return poisoned_; }
+  bool HasVisionLoaded() const noexcept override {
+    return vision_weights_ != nullptr && vision_weights_->loaded && vision_ws_ != nullptr;
+  }
+  uint64_t VisionImagesEncoded() const noexcept override { return vision_images_encoded_; }
 
   void SetEngramTokenMap(std::vector<int> token_map) override {
     std::lock_guard<std::mutex> model_lk(*model_mu_);
@@ -193,11 +212,16 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
     for (Slot& sl : slots_) {
       sl.resident_valid = false;
       sl.resident_history.clear();
+      sl.resident_cache_key.clear();
+      sl.resident_images.clear();
       sl.dev_state.engram_hash.Init(cfg_, engram_token_map_);
     }
   }
 
-  Events Open(uint64_t id, const OpenRequest& request) override {
+  Events Open(uint64_t id, const OpenRequest& request) override { return OpenWithImages(id, request, {}); }
+
+  Events OpenWithImages(uint64_t id, const OpenRequest& request,
+                        std::vector<crucible::deepseekv41::Dsv41ImageInput> images) override {
     std::lock_guard<std::mutex> model_lk(*model_mu_);
     CheckNotPoisoned();
     if (request.ids.empty()) throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "deepseekv41 open: empty prompt ids");
@@ -218,6 +242,17 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
     }
     const auto opt = ValidateSampling(request, cfg_.geom.vocab_size, cfg_.geom.MaxRouteK());
     auto grammar = OpenDsv41Constraint(request, cfg_, constraints_);
+    if (!images.empty()) {
+      if (!HasVisionLoaded()) {
+        throw Failure(CRUCIBLE_E_INVALID_ARGUMENT,
+                      "this engine runs without the vision tower; start serve with --vision 1");
+      }
+      try {
+        crucible::deepseekv41::CheckDsv41Images(images, request.ids, cfg_);
+      } catch (const std::exception& e) {
+        throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, e.what());
+      }
+    }
     for (const Slot& sl : slots_) {
       if (sl.active && sl.request_id == id) {
         throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "deepseekv41 open: duplicate active request_id");
@@ -234,6 +269,7 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
     const bool needs_mtp = (dspark_enabled_ && request.spec > 0);
     const auto policy = Dsv41ConversationPolicy(request, exact_mode, engram_map_gen_);
     const bool reuse = (cache_ && cache_->Budget() > 0 && request.cache_control == "auto" && request.ids.size() > 1);
+    std::vector<int> req_cache_key = crucible::deepseekv41::BuildDsv41CacheKey(request.ids, images, cfg_.vision);
 
     Slot* in_slot_hit = nullptr;
     size_t in_slot_len = 0;
@@ -242,11 +278,13 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
       const uint64_t cap = static_cast<uint64_t>(sl.capacity);
       if (sl.active || (request.slot_context != 0 && sl.capacity != request.slot_context) || cap < need_ctx) continue;
       if (reuse && slot_resume_ && sl.resident_valid && sl.resident_policy == policy &&
-          sl.resident_exact == exact_mode && sl.resident_history.size() < request.ids.size() &&
-          sl.resident_history.size() > in_slot_len &&
+          sl.resident_exact == exact_mode && sl.resident_cache_key.size() == sl.resident_history.size() &&
+          sl.resident_cache_key.size() < req_cache_key.size() && sl.resident_cache_key.size() > in_slot_len &&
           Dsv41SnapshotEligible(cfg_, sl.resident_history.size(), sl.resident_exact, sl.resident_decoder_valid,
                                 sl.resident_mtp_valid, request.ids.size(), exact_mode, needs_mtp) &&
-          std::equal(sl.resident_history.begin(), sl.resident_history.end(), request.ids.begin())) {
+          std::equal(sl.resident_cache_key.begin(), sl.resident_cache_key.end(), req_cache_key.begin()) &&
+          crucible::deepseekv41::Dsv41ImagesPrefixMatch(sl.resident_images, images, cfg_.vision,
+                                                        sl.resident_history.size())) {
         in_slot_hit = &sl;
         in_slot_len = sl.resident_history.size();
       }
@@ -265,14 +303,25 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
     // strictly beat any in-slot resident hit.
     std::shared_ptr<const Dsv41ConversationCache::Entry> host_hit;
     if (reuse) {
-      host_hit = cache_->FindMatching(request.ids, policy, request.ids.size() - 1, [&](const auto& entry) {
+      host_hit = cache_->FindMatching(req_cache_key, policy, req_cache_key.size() - 1, [&](const auto& entry) {
         const auto& snap = entry.snapshot->snap;
         return entry.snapshot->hist.size() > in_slot_len &&
                Dsv41SnapshotEligible(cfg_, entry.snapshot->hist.size(), snap.exact_mode, snap.decoder_window_valid,
-                                     snap.mtp_window_valid, request.ids.size(), exact_mode, needs_mtp);
+                                     snap.mtp_window_valid, request.ids.size(), exact_mode, needs_mtp) &&
+               crucible::deepseekv41::Dsv41ImagesPrefixMatch(entry.snapshot->images, images, cfg_.vision,
+                                                             entry.snapshot->hist.size());
       });
     }
     const bool use_host_hit = (host_hit != nullptr);
+    const size_t planned_restored = use_host_hit ? host_hit->snapshot->hist.size() : (in_slot_hit ? in_slot_len : 0u);
+    if (!images.empty()) {
+      const auto need_encode = crucible::deepseekv41::Dsv41ImagesToEncode(images, cfg_.vision, planned_restored);
+      try {
+        for (size_t idx : need_encode) crucible::deepseekv41::CheckDsv41ImageFile(images[idx]);
+      } catch (const std::exception& e) {
+        throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, e.what());
+      }
+    }
     Slot* chosen = use_host_hit ? (fallback ? fallback : in_slot_hit) : (in_slot_hit ? in_slot_hit : fallback);
 
     Dsv41Sampler sampler(request, opt, cfg_.geom.vocab_size);
@@ -282,13 +331,15 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
     int dec_rows = 0;
     int mtp_rows = 0;
     std::vector<int> restored_hist;
+    std::vector<int> restored_cache_key;
     try {
       if (!use_host_hit && in_slot_hit) {
         restored_tokens = in_slot_len;
         restored_hist = chosen->resident_history;
+        restored_cache_key = chosen->resident_cache_key;
         dec_rows = chosen->resident_decoder_valid ? std::min<int>(static_cast<int>(restored_tokens), W) : 0;
         mtp_rows = chosen->resident_mtp_valid ? std::min<int>(static_cast<int>(restored_tokens), W) : 0;
-        if (cache_) cache_->Touch(restored_hist, policy);
+        if (cache_) cache_->Touch(restored_cache_key, policy);
       } else if (use_host_hit) {
         const double t0 = SteadyNowSeconds();
         crucible::deepseekv41::Dsv41GpuStateView view(chosen->dev_state, stream_->handle);
@@ -296,6 +347,7 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
         restore_s = std::max(0.0, SteadyNowSeconds() - t0);
         restored_tokens = host_hit->snapshot->hist.size();
         restored_hist = host_hit->snapshot->hist;
+        restored_cache_key = host_hit->snapshot->cache_key;
         dec_rows =
             host_hit->snapshot->snap.decoder_window_valid ? std::min<int>(static_cast<int>(restored_tokens), W) : 0;
         mtp_rows = host_hit->snapshot->snap.mtp_window_valid ? std::min<int>(static_cast<int>(restored_tokens), W) : 0;
@@ -309,6 +361,8 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
 
     chosen->resident_valid = false;
     chosen->resident_history.clear();
+    chosen->resident_cache_key.clear();
+    chosen->resident_images.clear();
     chosen->active = true;
     chosen->request_id = id;
     chosen->generation = ++next_gen_;
@@ -331,6 +385,11 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
     chosen->draft_accepted = 0;
     chosen->draft_steps = 0;
     chosen->history = std::move(restored_hist);
+    chosen->cache_key = std::move(restored_cache_key);
+    chosen->full_cache_key = std::move(req_cache_key);
+    chosen->images = std::move(images);
+    chosen->encoded_spans.assign(chosen->images.size(), crucible::deepseekv41::Dsv41EncodedImageSpan{});
+    chosen->encoded_image_flags.assign(chosen->images.size(), 0u);
     chosen->pending_logits.clear();
     chosen->sampler = std::move(sampler);
     chosen->grammar = std::move(grammar);
@@ -399,6 +458,15 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
         const sampling::Phase p_phase =
             (moe_end_i64 > static_cast<int64_t>(sub_off)) ? sampling::Phase::Thinking : sl.req.phases.Initial();
         const auto route = Dsv41RouteForPhase(cfg_, sl.req.phases, p_phase);
+        std::vector<uint8_t> chunk_img_mask;
+        std::vector<int> override_rows;
+        std::vector<float> override_embeds;
+        if (!sl.images.empty()) {
+          EnsureChunkImagesEncoded(sl, sub_off, sub_end, exact_mode);
+          chunk_img_mask = crucible::deepseekv41::BuildDsv41ChunkImageMask(sl.images, cfg_.vision, sub_off, sub_n);
+          crucible::deepseekv41::CollectDsv41ChunkOverrides(sl.encoded_spans, sub_off, sub_n, cfg_.geom.hidden_size,
+                                                            override_rows, override_embeds);
+        }
         const auto plan = crucible::deepseekv41::ResolveDsv41PrefillPlan(
             cfg_, static_cast<int>(total), exact_mode, /*full_logits=*/false, /*compute_logits=*/is_last_sub,
             sl.dev_state.pos, sl.dev_state.pending_decoder_begin, sl.dev_state.decoder_window_valid);
@@ -409,9 +477,11 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
         std::vector<int> slice(sl.req.ids.begin() + static_cast<ptrdiff_t>(sub_off),
                                sl.req.ids.begin() + static_cast<ptrdiff_t>(sub_end));
         std::vector<float> chunk_logits = crucible::deepseekv41::RunDsv41ForwardTu(
-            *model_, slice, sl.dev_state, /*full_logits=*/false, exact_mode, stream_->handle, nullptr,
-            /*capture_dspark_taps=*/need_dspark_kv, nullptr, /*compute_logits=*/is_last_sub, ScreenHint(sl, exact_mode),
-            static_cast<int>(total), route);
+            *model_, slice, sl.dev_state, /*full_logits=*/false, exact_mode, stream_->handle,
+            chunk_img_mask.empty() ? nullptr : &chunk_img_mask, /*capture_dspark_taps=*/need_dspark_kv, nullptr,
+            /*compute_logits=*/is_last_sub, ScreenHint(sl, exact_mode), static_cast<int>(total), route,
+            vision_ws_.get(), override_rows.empty() ? nullptr : &override_rows,
+            override_embeds.empty() ? nullptr : &override_embeds);
         if (is_last_sub) sl.pending_logits = std::move(chunk_logits);
         if (need_dspark_kv && dec_n > 0) {
           sl.dev_state.mtp_pos = static_cast<int>(sub_off) + skip;
@@ -426,12 +496,15 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
         sl.decoder_contiguous_rows = cont.decoder_rows;
         sl.mtp_contiguous_rows = cont.mtp_rows;
         sl.history.insert(sl.history.end(), slice.begin(), slice.end());
+        sl.cache_key.insert(sl.cache_key.end(), sl.full_cache_key.begin() + static_cast<ptrdiff_t>(sub_off),
+                            sl.full_cache_key.begin() + static_cast<ptrdiff_t>(sub_end));
+        ReleaseConsumedImageSpans(sl, sub_end);
         sub_off = sub_end;
         sl.prefill_cursor = sub_end;
         if (has_capture && can_cache) {
           crucible::deepseekv41::Dsv41GpuStateView view(sl.dev_state, stream_->handle);
           Dsv41CaptureFrontier(*cache_, view, sl.req.ids, sl.policy, cap_pt, cont.dec_valid, cont.mtp_valid, exact_mode,
-                               sl.capture_s);
+                               sl.capture_s, sl.full_cache_key, sl.images, cfg_.has_vision ? &cfg_.vision : nullptr);
         }
       }
       sl.prefill_s += SteadyNowSeconds() - t0;
@@ -510,6 +583,7 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
             *model_, {sl.last_token}, sl.dev_state, /*full_logits=*/false, exact_mode, stream_->handle, nullptr,
             /*capture_dspark_taps=*/use_dspark, nullptr, /*compute_logits=*/true, ScreenHint(sl, exact_mode), 0, route);
         sl.history.push_back(sl.last_token);
+        sl.cache_key.push_back(sl.last_token);
         sl.decoder_contiguous_rows = std::min(W, sl.decoder_contiguous_rows + 1);
         if (use_dspark) {
           crucible::deepseekv41::RunDsv41UpdateDsparkKvTu(*model_, sl.dev_state, 1, exact_mode, stream_->handle);
@@ -640,6 +714,7 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
       // Always update DSpark KV for kept rows, including on the final turn, so end-of-turn snapshots stay coherent.
       crucible::deepseekv41::RunDsv41UpdateDsparkKvTu(*model_, sl.dev_state, keep_steps, exact_mode, stream_->handle);
       sl.history.insert(sl.history.end(), verify_ids.begin(), verify_ids.begin() + keep_steps);
+      sl.cache_key.insert(sl.cache_key.end(), verify_ids.begin(), verify_ids.begin() + keep_steps);
       sl.decoder_contiguous_rows = std::min(W, sl.decoder_contiguous_rows + keep_steps);
       sl.mtp_contiguous_rows = std::min(W, sl.mtp_contiguous_rows + keep_steps);
       sl.has_draft = true;
@@ -686,33 +761,83 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
             poisoned_ = true;
             sl.resident_valid = false;
             sl.resident_history.clear();
+            sl.resident_cache_key.clear();
+            sl.resident_images.clear();
           }
         } else {
           sl.resident_valid = false;
           sl.resident_history.clear();
+          sl.resident_cache_key.clear();
+          sl.resident_images.clear();
         }
         sl.active = false;
         sl.request_id = 0;
         sl.pending_logits.clear();
         sl.grammar.reset();
+        sl.images.clear();
+        sl.encoded_spans.clear();
+        sl.encoded_image_flags.clear();
+        sl.full_cache_key.clear();
+        sl.cache_key.clear();
         return;
       }
     }
   }
 
  private:
+  void EnsureChunkImagesEncoded(Slot& sl, size_t sub_off, size_t sub_end, bool exact_mode) {
+    for (size_t i = 0; i < sl.images.size(); ++i) {
+      const auto& img = sl.images[i];
+      const size_t img_s = static_cast<size_t>(img.offset);
+      const size_t img_e = static_cast<size_t>(img.End(cfg_.vision));
+      if (img_s < sub_end && img_e > sub_off && sl.encoded_image_flags[i] == 0u) {
+        const std::vector<uint8_t> rgb = crucible::deepseekv41::ReadDsv41ImagePixels(img);
+        crucible::deepseekv41::Dsv41EncodedImageSpan span;
+        span.offset = img.offset;
+        span.end = img.End(cfg_.vision);
+        const int n_tok = img.Tokens(cfg_.vision);
+        span.embeds.resize(static_cast<size_t>(n_tok) * static_cast<size_t>(cfg_.geom.hidden_size));
+        crucible::deepseekv41::RunDsv41VisionEncodeSpanTu(*vision_weights_, *vision_ws_, rgb.data(), img.height,
+                                                          img.width, /*round_bf16=*/true, exact_mode,
+                                                          span.embeds.data(), stream_->handle);
+        sl.encoded_spans[i] = std::move(span);
+        sl.encoded_image_flags[i] = 1u;
+        ++vision_images_encoded_;
+      }
+    }
+  }
+
+  void ReleaseConsumedImageSpans(Slot& sl, size_t cursor_end) noexcept {
+    for (size_t i = 0; i < sl.encoded_spans.size(); ++i) {
+      if (sl.encoded_image_flags[i] == 1u && static_cast<size_t>(sl.encoded_spans[i].end) <= cursor_end) {
+        sl.encoded_spans[i].embeds.clear();
+        sl.encoded_spans[i].embeds.shrink_to_fit();
+        sl.encoded_image_flags[i] = 2u;
+      }
+    }
+  }
+
   void FinalizeCompletedSlot(Slot& sl) {
+    sl.encoded_spans.clear();
+    sl.encoded_image_flags.clear();
     // Routed thinking turns may cross </think> and switch expert widths mid-generation, so never save generated tails.
     if (!cache_ || cache_->Budget() == 0 || sl.req.cache_control == "bypass" ||
         sl.req.phases.think_moe_top_k > 0) {
       sl.resident_valid = false;
       sl.resident_history.clear();
+      sl.resident_cache_key.clear();
+      sl.resident_images.clear();
+      sl.images.clear();
       return;
     }
     const int pos = sl.dev_state.pos;
-    if (pos <= 0 || sl.dev_state.pending_decoder_begin != 0 || sl.history.size() != static_cast<size_t>(pos)) {
+    if (pos <= 0 || sl.dev_state.pending_decoder_begin != 0 || sl.history.size() != static_cast<size_t>(pos) ||
+        sl.cache_key.size() != static_cast<size_t>(pos)) {
       sl.resident_valid = false;
       sl.resident_history.clear();
+      sl.resident_cache_key.clear();
+      sl.resident_images.clear();
+      sl.images.clear();
       return;
     }
     const int W = std::max(1, cfg_.geom.sliding_window);
@@ -721,6 +846,10 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
                         (sl.mtp_contiguous_rows >= std::min(pos, W)) && (sl.dev_state.mtp_pos == pos);
     sl.resident_valid = true;
     sl.resident_history = sl.history;
+    sl.resident_cache_key = sl.cache_key;
+    sl.resident_images =
+        cfg_.has_vision ? crucible::deepseekv41::ExtractDsv41CachedImageMeta(sl.images, cfg_.vision, sl.history.size())
+                        : std::vector<crucible::deepseekv41::Dsv41CachedImageMeta>{};
     sl.resident_policy = sl.policy;
     sl.resident_exact = sl.exact_mode;
     sl.resident_decoder_valid = dec_ok;
@@ -728,8 +857,10 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
     if (sl.history.size() > sl.req.ids.size()) {
       crucible::deepseekv41::Dsv41GpuStateView view(sl.dev_state, stream_->handle);
       Dsv41CaptureTail(*cache_, view, sl.history, sl.policy, dec_ok, mtp_ok, sl.exact_mode,
-                       /*trusted=*/sl.cached_tokens > 0, sl.req.ids.size(), sl.capture_s);
+                       /*trusted=*/sl.cached_tokens > 0, sl.req.ids.size(), sl.capture_s, sl.cache_key, sl.images,
+                       cfg_.has_vision ? &cfg_.vision : nullptr);
     }
+    sl.images.clear();
   }
   void CheckNotPoisoned() const {
     if (poisoned_) {
@@ -815,6 +946,8 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
   crucible::deepseekv41::DeepseekV41Config cfg_;
   std::shared_ptr<const crucible::deepseekv41::Dsv41DeviceWeights> weights_;
   std::shared_ptr<crucible::deepseekv41::DeepseekV41GpuModel> model_;
+  std::shared_ptr<const crucible::deepseekv41::Dsv41DeviceVisionWeights> vision_weights_;
+  std::shared_ptr<crucible::deepseekv41::Dsv41VisionGpuWorkspace> vision_ws_;
   std::shared_ptr<std::mutex> model_mu_;
   // Shared engine-wide HIP stream serialized by model_mu_ so sibling sessions never race on model_->ws_.
   std::shared_ptr<Dsv41HipStream> stream_;
@@ -831,15 +964,21 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
   uint64_t engram_map_gen_ = 0;
   uint64_t next_gen_ = 0;
   uint64_t slot_tick_ = 0;
+  uint64_t vision_images_encoded_ = 0;
 };
 
 class DeepseekV41GpuEngine final : public EngineBackend {
  public:
-  explicit DeepseekV41GpuEngine(const LoadConfig& config) : cfg_(LoadValidatedConfig(config.checkpoint)) {
+  explicit DeepseekV41GpuEngine(const LoadConfig& config, bool enable_vision = false)
+      : cfg_(LoadValidatedConfig(config.checkpoint)) {
     (void)crucible::deepseekv41::Dsv41KernelTableAnchor();
+    (void)crucible::deepseekv41::Dsv41VisionKernelTableAnchor();
     const int req_ctx = config.context > 0 ? config.context : std::min(262144, cfg_.geom.max_position_embeddings);
     if (req_ctx <= 0 || req_ctx > cfg_.geom.max_position_embeddings) {
       throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "deepseekv41 gpu engine: context exceeds max_position_embeddings");
+    }
+    if (enable_vision && (!cfg_.has_vision || !cfg_.vision.IsValid())) {
+      throw Failure(CRUCIBLE_E_CONFIG, "deepseekv41 gpu engine: --vision 1 requested but checkpoint has no vision_config");
     }
     const int prefill_rows = config.prefill_rows > 0 ? config.prefill_rows : 256;
     info_.vocab = cfg_.geom.vocab_size;
@@ -853,14 +992,26 @@ class DeepseekV41GpuEngine final : public EngineBackend {
 
     const std::filesystem::path root(config.checkpoint);
     if (std::filesystem::exists(root / "model.safetensors.index.json")) {
-      auto loaded = std::make_shared<crucible::deepseekv41::Dsv41DeviceWeights>(
-          crucible::deepseekv41::LoadDeepseekV41GpuWeights(config.checkpoint, enable_dspark_));
-      crucible::deepseekv41::Dsv41GpuModelPtr raw(crucible::deepseekv41::CreateDsv41GpuModelTu(
-          loaded.get(), prefill_rows, req_ctx, /*simulate_act_quant=*/true));
-      gpu_model_ = std::shared_ptr<crucible::deepseekv41::DeepseekV41GpuModel>(
-          raw.release(), crucible::deepseekv41::Dsv41GpuModelDeleter{});
-      gpu_weights_ = std::move(loaded);
-      shared_stream_ = std::make_shared<Dsv41HipStream>();
+      try {
+        auto loaded = std::make_shared<crucible::deepseekv41::Dsv41DeviceWeights>(
+            crucible::deepseekv41::LoadDeepseekV41GpuWeights(config.checkpoint, enable_dspark_));
+        crucible::deepseekv41::Dsv41GpuModelPtr raw(crucible::deepseekv41::CreateDsv41GpuModelTu(
+            loaded.get(), prefill_rows, req_ctx, /*simulate_act_quant=*/true));
+        gpu_model_ = std::shared_ptr<crucible::deepseekv41::DeepseekV41GpuModel>(
+            raw.release(), crucible::deepseekv41::Dsv41GpuModelDeleter{});
+        gpu_weights_ = std::move(loaded);
+        if (enable_vision) {
+          vision_weights_ = std::make_shared<crucible::deepseekv41::Dsv41DeviceVisionWeights>(
+              crucible::deepseekv41::LoadDeepseekV41GpuVisionWeights(config.checkpoint, cfg_));
+          vision_ws_ = std::make_shared<crucible::deepseekv41::Dsv41VisionGpuWorkspace>();
+          vision_ws_->Init(cfg_);
+        }
+        shared_stream_ = std::make_shared<Dsv41HipStream>();
+      } catch (const Failure&) {
+        throw;
+      } catch (const std::exception& e) {
+        throw Failure(CRUCIBLE_E_CONFIG, e.what());
+      }
     }
     constraints_ = MakeDsv41ConstraintBundle(config.checkpoint, cfg_);
   }
@@ -877,9 +1028,9 @@ class DeepseekV41GpuEngine final : public EngineBackend {
 
   std::unique_ptr<SessionBackend> CreateSession(const SessionConfig& config) override {
     if (gpu_weights_ && gpu_model_ && shared_stream_) {
-      return std::make_unique<DeepseekV41GpuSession>(cfg_, gpu_weights_, gpu_model_, model_mu_, shared_stream_,
-                                                     info_.context, info_.prefill_rows, enable_dspark_, config,
-                                                     constraints_);
+      return std::make_unique<DeepseekV41GpuSession>(cfg_, gpu_weights_, gpu_model_, vision_weights_, vision_ws_,
+                                                     model_mu_, shared_stream_, info_.context, info_.prefill_rows,
+                                                     enable_dspark_, config, constraints_);
     }
     return std::make_unique<DeepseekV41HostSession>(cfg_, nullptr, nullptr, info_.context, config, info_.prefill_rows,
                                                     constraints_);
@@ -889,6 +1040,8 @@ class DeepseekV41GpuEngine final : public EngineBackend {
   crucible::deepseekv41::DeepseekV41Config cfg_;
   std::shared_ptr<const crucible::deepseekv41::Dsv41DeviceWeights> gpu_weights_;
   std::shared_ptr<crucible::deepseekv41::DeepseekV41GpuModel> gpu_model_;
+  std::shared_ptr<const crucible::deepseekv41::Dsv41DeviceVisionWeights> vision_weights_;
+  std::shared_ptr<crucible::deepseekv41::Dsv41VisionGpuWorkspace> vision_ws_;
   std::shared_ptr<std::mutex> model_mu_ = std::make_shared<std::mutex>();
   std::shared_ptr<Dsv41HipStream> shared_stream_;
   std::shared_ptr<Dsv41ConstraintBundle> constraints_;
@@ -905,14 +1058,16 @@ namespace crucible::ffi {
 std::unique_ptr<EngineBackend> LoadEngineBackend(const LoadConfig& config) {
   crucible::SetRuntimeMemoryDefaults();
   (void)crucible::deepseekv41::Dsv41KernelTableAnchor();
+  (void)crucible::deepseekv41::Dsv41VisionKernelTableAnchor();
   return std::make_unique<deepseekv41::DeepseekV41GpuEngine>(config);
 }
 
 std::unique_ptr<ServeBackend> StartServeBackend(const ServeConfig& config, LineSink sink) {
   crucible::SetRuntimeMemoryDefaults();
   (void)crucible::deepseekv41::Dsv41KernelTableAnchor();
-  auto gpu_factory = [](const LoadConfig& lc) -> std::unique_ptr<EngineBackend> {
-    return std::make_unique<deepseekv41::DeepseekV41GpuEngine>(lc);
+  (void)crucible::deepseekv41::Dsv41VisionKernelTableAnchor();
+  auto gpu_factory = [](const LoadConfig& lc, bool enable_vision) -> std::unique_ptr<EngineBackend> {
+    return std::make_unique<deepseekv41::DeepseekV41GpuEngine>(lc, enable_vision);
   };
   auto gpu_slot_bytes = [](const crucible::deepseekv41::DeepseekV41Config& cfg, int ctx, bool include_mtp) -> uint64_t {
     return crucible::deepseekv41::Dsv41DeviceState::DeviceBytes(cfg, ctx, include_mtp);

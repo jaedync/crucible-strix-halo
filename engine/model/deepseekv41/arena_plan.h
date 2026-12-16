@@ -318,6 +318,100 @@ inline uint64_t PlanDeepseekV41WorkspaceBytes(const DeepseekV41Config& cfg, int 
   return PlanDeepseekV41WorkspaceBytes(cfg, max_batch_rows, cfg.geom.max_position_embeddings);
 }
 
+// Vision encoder scratch workspace allocated only when --vision 1 is active.
+// Holds one image up to vg.MaxVitPatches() patches through ViT layers (256-row chunked linear/MLP) and 3x3 aligner,
+// aliasing disjoint phases (patch upload, attention, MLP, aligner) identically to Dsv41VisionGpuWorkspace.
+inline uint64_t PlanDeepseekV41VisionWorkspaceBytes(const DeepseekV41Config& cfg) {
+  if (!cfg.has_vision || !cfg.vision.IsValid()) return 0;
+  const DeepseekV41VisionGeometry& vg = cfg.vision;
+  const uint64_t N = static_cast<uint64_t>(vg.MaxVitPatches());
+  const uint64_t H = static_cast<uint64_t>(vg.hidden_size);
+  const uint64_t I = static_cast<uint64_t>(vg.intermediate_size);
+  const uint64_t P = static_cast<uint64_t>(vg.PatchDim());
+  const uint64_t A_in = static_cast<uint64_t>(vg.AlignerInDim());
+  const uint64_t D_txt = static_cast<uint64_t>(cfg.geom.hidden_size);
+  const uint64_t max_tok = static_cast<uint64_t>(vg.max_image_tokens);
+  const uint64_t max_llm = static_cast<uint64_t>(std::max(1, vg.max_image_tokens - 2));
+  const uint64_t tile_rows = std::min<uint64_t>(N, 256u);
+  const uint64_t max_in = std::max({H, I, A_in, D_txt});
+  const uint64_t max_out = std::max({3u * H, 2u * I, D_txt});
+
+  auto al = [](uint64_t elems, uint64_t elem_bytes, const char* what) -> uint64_t {
+    return AlignUp256(CheckedMul(elems, elem_bytes, what));
+  };
+  uint64_t persist = 0;
+  auto add_p = [&](uint64_t b) { persist = CheckedAdd(persist, b, "vis_ws_persist"); };
+  add_p(al(CheckedMul(N, H, "vis_x"), sizeof(float), "vis_x_b"));                        // ViT hidden x [N, H]
+  add_p(al(CheckedMul(N, H, "vis_buf_h"), sizeof(float), "vis_buf_h_b"));                // norm / attn_o / wo_out [N, H]
+  add_p(al(CheckedMul(max_tok, D_txt, "vis_span"), sizeof(float), "vis_span_b"));        // span / override embeds [M_tok, D_txt]
+  add_p(al(max_tok, sizeof(int), "vis_ov_rows_b"));                                      // override row indices [M_tok]
+  add_p(al(CheckedMul(tile_rows, max_in, "vis_exl3_xh"), sizeof(uint16_t), "vis_xh_b")); // EXL3/F16 packed input staging
+  add_p(al(CheckedMul(tile_rows, max_out, "vis_exl3_part"), sizeof(float), "vis_pt_b")); // EXL3 GEMV/GEMM partial staging
+
+  const uint64_t phase_patch = al(CheckedMul(N, P, "vis_rgb_u8"), sizeof(uint8_t), "vis_rgb_b");
+  const uint64_t phase_attn = CheckedAdd(
+      CheckedMul(3u, al(CheckedMul(N, H, "vis_qkv_sep"), sizeof(float), "vis_qkv_sep_b"), "vis_qkv3_b"),
+      al(CheckedMul(tile_rows, 3u * H, "vis_qkv_chunk"), sizeof(float), "vis_qkv_chunk_b"), "vis_phase_attn");
+  const uint64_t phase_mlp = CheckedAdd(
+      al(CheckedMul(tile_rows, 2u * I, "vis_mlp_gu"), sizeof(float), "vis_mlp_gu_b"),
+      al(CheckedMul(tile_rows, I, "vis_mlp_mid"), sizeof(float), "vis_mlp_mid_b"), "vis_phase_mlp");
+  const uint64_t phase_aligner = CheckedAdd(
+      al(CheckedMul(max_llm, A_in, "vis_unfold"), sizeof(float), "vis_unfold_b"),
+      al(CheckedMul(max_llm, D_txt, "vis_al_mid"), sizeof(float), "vis_al_mid_b"), "vis_phase_aligner");
+
+  return CheckedAdd(persist, std::max({phase_patch, phase_attn, phase_mlp, phase_aligner}), "vis_ws_total");
+}
+
+// Expected GPU weight bytes for the DeepSeek-V4.1 vision tower + aligner + delimiters (FP32 norms/biases/patch + 256 B align).
+// Dense F16 (`1214` / `tekosML 1.60bpw`): 972,189,696 B (~927.15 MiB; raw BF16 safetensors payload is 970,536,960 B).
+// Split EXL3 K=6 (`turboderp 1.68bpw`): 367,947,776 B (~350.90 MiB in arena_vision).
+inline uint64_t PlanDeepseekV41VisionWeightBytes(const DeepseekV41Config& cfg, bool exl3_k6 = false) {
+  if (!cfg.has_vision || !cfg.vision.IsValid()) return 0;
+  const DeepseekV41VisionGeometry& vg = cfg.vision;
+  const uint64_t L = static_cast<uint64_t>(vg.num_hidden_layers);
+  const uint64_t H = static_cast<uint64_t>(vg.hidden_size);
+  const uint64_t I = static_cast<uint64_t>(vg.intermediate_size);
+  const uint64_t P = static_cast<uint64_t>(vg.PatchDim());
+  const uint64_t A_in = static_cast<uint64_t>(vg.AlignerInDim());
+  const uint64_t D_txt = static_cast<uint64_t>(cfg.geom.hidden_size);
+
+  auto dense_f16 = [&](uint64_t r, uint64_t c) { return AlignUp256(CheckedMul(CheckedMul(r, c, "vw_d"), 2u, "vw_db")); };
+  auto vec_f32 = [&](uint64_t n) { return AlignUp256(CheckedMul(n, 4u, "vw_f32")); };
+  auto exl3_b = [&](uint64_t r, uint64_t c) {
+    // K=6: 48 dwords (192 B) per 16x16 tile + F16 suh/svh scales.
+    const uint64_t tiles = CheckedMul(r / 16u, c / 16u, "vw_tiles");
+    return CheckedAdd(AlignUp256(CheckedMul(tiles, 192u, "vw_trel")),
+                      CheckedAdd(AlignUp256(c * 2u), AlignUp256(r * 2u), "vw_sc"), "vw_exl3");
+  };
+  auto mat = [&](uint64_t r, uint64_t c) { return exl3_k6 ? exl3_b(r, c) : dense_f16(r, c); };
+
+  uint64_t total = 0;
+  auto add = [&](uint64_t b) { total = CheckedAdd(total, b, "vw_tot"); };
+  // Patch embed (always dense FP32/F16) + final norm + 3 delimiter vectors.
+  add(AlignUp256(CheckedMul(CheckedMul(H, P, "vw_pe"), 4u, "vw_pe4")));
+  add(vec_f32(H));
+  add(vec_f32(H));
+  add(CheckedMul(3u, vec_f32(D_txt), "vw_delim"));
+
+  // Per ViT block: norm1, norm2, QKV (+bias), wo (+bias), mlp_in, mlp_w2.
+  uint64_t blk = 0;
+  blk = CheckedAdd(blk, CheckedMul(2u, vec_f32(H), "vw_bn"), "vw_blk");
+  blk = CheckedAdd(blk, exl3_k6 ? CheckedMul(3u, mat(H, H), "vw_qkv3") : mat(3u * H, H), "vw_blk");
+  blk = CheckedAdd(blk, vec_f32(3u * H), "vw_blk");
+  blk = CheckedAdd(blk, mat(H, H), "vw_blk");
+  blk = CheckedAdd(blk, vec_f32(H), "vw_blk");
+  blk = CheckedAdd(blk, exl3_k6 ? CheckedMul(2u, mat(I, H), "vw_mlp2") : mat(2u * I, H), "vw_blk");
+  blk = CheckedAdd(blk, mat(H, I), "vw_blk");
+  add(CheckedMul(L, blk, "vw_blocks"));
+
+  // Aligner: w1 [D_txt, A_in] + b1, w2 [D_txt, D_txt] + b2.
+  add(mat(D_txt, A_in));
+  add(vec_f32(D_txt));
+  add(mat(D_txt, D_txt));
+  add(vec_f32(D_txt));
+  return total;
+}
+
 struct DeepseekV41MemoryPlan {
   uint64_t weights_bytes = 0;
   uint64_t slots_bytes = 0;
@@ -326,6 +420,7 @@ struct DeepseekV41MemoryPlan {
   uint64_t pinned_bytes = 0;
   uint64_t head_screen_bytes = 0;
   uint64_t workspace_bytes = 0;
+  uint64_t vision_workspace_bytes = 0;
   uint64_t host_reserve_bytes = 0;
   uint64_t total_bytes = 0;
   bool fits = false;
@@ -334,7 +429,8 @@ struct DeepseekV41MemoryPlan {
 inline DeepseekV41MemoryPlan PlanDeepseekV41MemoryBytes(const DeepseekV41Config& cfg, uint64_t weights_bytes,
                                                         int streams, int ctx, int max_prefill_rows, bool include_mtp,
                                                         uint64_t host_reserve_bytes, uint64_t budget_bytes,
-                                                        KvPrecisionTier tier = KvPrecisionTier::kNativeFp4Fp8) {
+                                                        KvPrecisionTier tier = KvPrecisionTier::kNativeFp4Fp8,
+                                                        bool include_vision = false) {
   if (streams <= 0) throw std::invalid_argument("deepseek_v41 arena_plan: streams must be positive");
   const DeepseekV41SlotPlan slot = PlanDeepseekV41SlotBytes(cfg, ctx, include_mtp, tier);
   DeepseekV41MemoryPlan out;
@@ -348,6 +444,9 @@ inline DeepseekV41MemoryPlan PlanDeepseekV41MemoryBytes(const DeepseekV41Config&
   const auto& g = cfg.geom;
   const int rows = max_prefill_rows == 0 ? std::min(ctx, 256) : max_prefill_rows;
   out.workspace_bytes = PlanDeepseekV41WorkspaceBytes(cfg, rows, ctx);
+  if (include_vision && cfg.has_vision) {
+    out.vision_workspace_bytes = PlanDeepseekV41VisionWorkspaceBytes(cfg);
+  }
   const int pin_rows = std::max(rows, g.dspark_block_size + 1);
   out.pinned_bytes = CheckedMul(cfg.engram_layer_ids.size(),
       CheckedMul(pin_rows, uint64_t(g.EngramConcatDim()) * sizeof(float), "pin_rows"), "pins");
@@ -358,6 +457,7 @@ inline DeepseekV41MemoryPlan PlanDeepseekV41MemoryBytes(const DeepseekV41Config&
   total = CheckedAdd(total, out.rollback_bytes, "mem_total");
   total = CheckedAdd(total, out.engram_cache_bytes, "mem_total");
   total = CheckedAdd(total, out.workspace_bytes, "mem_total");
+  total = CheckedAdd(total, out.vision_workspace_bytes, "mem_total");
   total = CheckedAdd(total, out.pinned_bytes, "mem_total");
   total = CheckedAdd(total, out.head_screen_bytes, "mem_total");
   total = CheckedAdd(total, out.host_reserve_bytes, "mem_total");

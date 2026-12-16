@@ -578,9 +578,88 @@ fn deepseekv41_live_slot_bytes(cfg: &super::formats::DeepseekV41Config, ctx: i64
     total.saturating_add(rollback)
 }
 
-/// Budget the live KV, rollback, Engram staging, head screen and phase-aliased GPU workspace.
+/// Phase-aliased DeepSeek-V4.1 GPU vision workspace bytes, mirroring
+/// `engine/model/deepseekv41/arena_plan.h::PlanDeepseekV41VisionWorkspaceBytes` byte-for-byte.
+pub fn deepseekv41_vision_workspace_bytes(cfg: &super::formats::DeepseekV41Config) -> u64 {
+    let Some(vg) = cfg.vision.as_ref().filter(|_| cfg.has_vision) else {
+        return 0;
+    };
+    let n = vg.max_vit_patches();
+    let h = vg.hidden_size.max(0) as u64;
+    let i_dim = vg.intermediate_size.max(0) as u64;
+    let p = vg.patch_dim();
+    let a_in = vg.aligner_in_dim();
+    let d_txt = cfg.hidden_size.max(0) as u64;
+    let max_tok = vg.max_image_tokens.max(0) as u64;
+    let max_llm = (vg.max_image_tokens - 2).max(1) as u64;
+    if n == 0 || h == 0 || i_dim == 0 || p == 0 || a_in == 0 || d_txt == 0 || max_tok < 4 {
+        return 0;
+    }
+    let tile_rows = n.min(256);
+    let max_in = h.max(i_dim).max(a_in).max(d_txt);
+    let max_out = (3u64.saturating_mul(h)).max(2u64.saturating_mul(i_dim)).max(d_txt);
+    let al = |elems: u64, elem_bytes: u64| align_up_256(elems.saturating_mul(elem_bytes));
+    let persist = al(n.saturating_mul(h), 4)
+        .saturating_add(al(n.saturating_mul(h), 4))
+        .saturating_add(al(max_tok.saturating_mul(d_txt), 4))
+        .saturating_add(al(max_tok, 4))
+        .saturating_add(al(tile_rows.saturating_mul(max_in), 2))
+        .saturating_add(al(tile_rows.saturating_mul(max_out), 4));
+    let phase_patch = al(n.saturating_mul(p), 1);
+    let phase_attn = 3u64
+        .saturating_mul(al(n.saturating_mul(h), 4))
+        .saturating_add(al(tile_rows.saturating_mul(3u64.saturating_mul(h)), 4));
+    let phase_mlp = al(tile_rows.saturating_mul(2u64.saturating_mul(i_dim)), 4)
+        .saturating_add(al(tile_rows.saturating_mul(i_dim), 4));
+    let phase_aligner = al(max_llm.saturating_mul(a_in), 4).saturating_add(al(max_llm.saturating_mul(d_txt), 4));
+    persist.saturating_add(phase_patch.max(phase_attn).max(phase_mlp).max(phase_aligner))
+}
+
+/// Expected GPU weight bytes for the DeepSeek-V4.1 vision tower + aligner + delimiters, mirroring
+/// `engine/model/deepseekv41/arena_plan.h::PlanDeepseekV41VisionWeightBytes` byte-for-byte.
+pub fn deepseekv41_vision_weight_bytes(cfg: &super::formats::DeepseekV41Config, exl3_k6: bool) -> u64 {
+    let Some(vg) = cfg.vision.as_ref().filter(|_| cfg.has_vision) else {
+        return 0;
+    };
+    let l = vg.num_hidden_layers.max(0) as u64;
+    let h = vg.hidden_size.max(0) as u64;
+    let i_dim = vg.intermediate_size.max(0) as u64;
+    let p = vg.patch_dim();
+    let a_in = vg.aligner_in_dim();
+    let d_txt = cfg.hidden_size.max(0) as u64;
+    let dense_f16 = |r: u64, c: u64| align_up_256(r.saturating_mul(c).saturating_mul(2));
+    let vec_f32 = |n: u64| align_up_256(n.saturating_mul(4));
+    let exl3_b = |r: u64, c: u64| {
+        let tiles = (r / 16).saturating_mul(c / 16);
+        align_up_256(tiles.saturating_mul(192))
+            .saturating_add(align_up_256(c.saturating_mul(2)))
+            .saturating_add(align_up_256(r.saturating_mul(2)))
+    };
+    let mat = |r: u64, c: u64| if exl3_k6 { exl3_b(r, c) } else { dense_f16(r, c) };
+
+    let mut total = align_up_256(h.saturating_mul(p).saturating_mul(4))
+        .saturating_add(vec_f32(h))
+        .saturating_add(vec_f32(h))
+        .saturating_add(3u64.saturating_mul(vec_f32(d_txt)));
+    let blk = 2u64
+        .saturating_mul(vec_f32(h))
+        .saturating_add(if exl3_k6 { 3u64.saturating_mul(mat(h, h)) } else { mat(3u64.saturating_mul(h), h) })
+        .saturating_add(vec_f32(3u64.saturating_mul(h)))
+        .saturating_add(mat(h, h))
+        .saturating_add(vec_f32(h))
+        .saturating_add(if exl3_k6 { 2u64.saturating_mul(mat(i_dim, h)) } else { mat(2u64.saturating_mul(i_dim), h) })
+        .saturating_add(mat(h, i_dim));
+    total = total.saturating_add(l.saturating_mul(blk));
+    total
+        .saturating_add(mat(d_txt, a_in))
+        .saturating_add(vec_f32(d_txt))
+        .saturating_add(mat(d_txt, d_txt))
+        .saturating_add(vec_f32(d_txt))
+}
+
+/// Budget the live KV, rollback, Engram staging, head screen, phase-aliased GPU workspace, and optional vision workspace.
 #[allow(clippy::too_many_arguments)]
-pub fn deepseekv41_layout_fits_uma(
+pub fn deepseekv41_layout_fits_uma_with_vision(
     budget_bytes: u64,
     weights_bytes: u64,
     reserve_bytes: u64,
@@ -592,6 +671,7 @@ pub fn deepseekv41_layout_fits_uma(
     cache_mib: i64,
     max_prefill_rows: i64,
     include_mtp: bool,
+    include_vision: bool,
 ) -> Result<u64, u64> {
     let streams = full_streams.saturating_add(short_streams);
     if !(1..=8).contains(&streams)
@@ -609,6 +689,9 @@ pub fn deepseekv41_layout_fits_uma(
     let full_bytes = (full_streams as u64).saturating_mul(deepseekv41_live_slot_bytes(cfg, full_ctx, include_mtp));
     let short_bytes = (short_streams as u64).saturating_mul(deepseekv41_live_slot_bytes(cfg, short_ctx, include_mtp));
     let workspace = deepseekv41_live_workspace_bytes(cfg, prefill, full_ctx);
+    // When --vision 1 is active, reserve the phase-aliased GPU vision scratch workspace (212.5 MiB on Flash 4.1).
+    // Vision weights sit in shared shards already counted by weights_bytes.
+    let vision_ws = if include_vision && cfg.has_vision { deepseekv41_vision_workspace_bytes(cfg) } else { 0 };
     // One raw Engram row cache belongs to the open table, not to each stream.
     let row_cache = if cfg.engram_layer_ids.is_empty() { 0 } else { 256 << 20 };
     // Each Engram layer has a pinned batch. Verify can exceed a small prefill setting.
@@ -621,6 +704,7 @@ pub fn deepseekv41_layout_fits_uma(
     let need = weights_bytes
         .saturating_add(reserve_bytes)
         .saturating_add(workspace)
+        .saturating_add(vision_ws)
         .saturating_add(screen)
         .saturating_add(row_cache)
         .saturating_add(pins)
@@ -632,6 +716,37 @@ pub fn deepseekv41_layout_fits_uma(
     } else {
         Err(need)
     }
+}
+
+/// Budget the live KV, rollback, Engram staging, head screen and phase-aliased GPU workspace (vision off).
+#[allow(clippy::too_many_arguments)]
+pub fn deepseekv41_layout_fits_uma(
+    budget_bytes: u64,
+    weights_bytes: u64,
+    reserve_bytes: u64,
+    cfg: &super::formats::DeepseekV41Config,
+    full_streams: i64,
+    full_ctx: i64,
+    short_streams: i64,
+    short_ctx: i64,
+    cache_mib: i64,
+    max_prefill_rows: i64,
+    include_mtp: bool,
+) -> Result<u64, u64> {
+    deepseekv41_layout_fits_uma_with_vision(
+        budget_bytes,
+        weights_bytes,
+        reserve_bytes,
+        cfg,
+        full_streams,
+        full_ctx,
+        short_streams,
+        short_ctx,
+        cache_mib,
+        max_prefill_rows,
+        include_mtp,
+        false,
+    )
 }
 
 /// Check whether a uniform DeepSeek-V4.1-Flash serving layout fits within `budget_bytes`.

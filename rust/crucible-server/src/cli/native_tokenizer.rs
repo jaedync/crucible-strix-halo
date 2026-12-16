@@ -8,7 +8,7 @@ use crate::error::{ApiError, Fail, Res};
 use crate::request::Request;
 use crate::sched::prefix_marks::{HeadTokenizer, PrefixMarks};
 use crate::traits::{RenderedPrompt, StreamState, Tokenizer};
-use crate::vision::{expand_pads, VisionFamily, GLM5NEXT_VISION, HY4_VISION, QWEN_VISION};
+use crate::vision::{expand_pads, VisionFamily, DEEPSEEKV41_VISION, GLM5NEXT_VISION, HY4_VISION, QWEN_VISION};
 use crucible_chat::content::{ContentEncoder, Restore};
 use crucible_chat::inkling2;
 use crucible_chat::qwen4::{prepare_chat_inputs, template_effort, EncodeOptions, Qwen4ChatEncoder, Segment};
@@ -230,13 +230,21 @@ impl NativeTokenizer {
         if family == "deepseekv41" {
             let tokenizer = crucible_chat::deepseekv41::DeepseekV41Tokenizer::load(checkpoint)
                 .map_err(|e| Raised::native("ValueError", e.to_string()))?;
-            let stop_ids = match crate::cli::formats::deepseekv41_config(checkpoint) {
-                Ok(cfg) if !cfg.eos_token_ids.is_empty() => cfg.eos_token_ids,
+            let dsv_cfg = crate::cli::formats::deepseekv41_config(checkpoint).ok();
+            let stop_ids = match &dsv_cfg {
+                Some(cfg) if !cfg.eos_token_ids.is_empty() => cfg.eos_token_ids.clone(),
                 _ => {
                     let ids = to_i64(tokenizer.stop_ids());
                     if ids.is_empty() { vec![1] } else { ids }
                 }
             };
+            let mut vision = dsv_cfg.as_ref().map(|c| c.vision_family()).unwrap_or(DEEPSEEKV41_VISION);
+            if let Some(tok_img_id) = tokenizer.image_token_id() {
+                let id = i64::from(tok_img_id);
+                vision.start = id;
+                vision.pad = id;
+                vision.end = id;
+            }
             let think_end_id = tokenizer.think_end_id().map(i64::from);
             // The bare DSML token also occurs inside arguments and closing tags. It is not a delimiter.
             use crucible_chat::deepseekv41::{CALLS_CLOSE, CALLS_OPEN};
@@ -270,7 +278,7 @@ impl NativeTokenizer {
                 stop_ids,
                 think_end_id,
                 turn_start: crucible_chat::deepseekv41::USER,
-                vision: QWEN_VISION,
+                vision,
                 think_close: OnceLock::new(),
                 end_of_turn_cache: Mutex::new(HashMap::new()),
                 prefix_marks_state: PrefixMarks::new(),
@@ -477,7 +485,7 @@ impl NativeTokenizer {
             preserve_thinking: request.preserve_thinking,
             escape_image_tokens: true,
             omit_empty_reasoning: true,
-            image_placeholder: None,
+            image_placeholder: (!request.images.is_empty()).then(|| crucible_chat::deepseekv41::IMAGE.to_string()),
         };
         let mut segs = crucible_chat::deepseekv41::encode_segments(&prepared, &opts)
             .map_err(|e| map_chat_err(e, request))?;

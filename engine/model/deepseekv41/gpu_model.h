@@ -31,6 +31,7 @@
 #include "split_attention.h"
 #include "tiled_index.h"
 #include "head_screen.h"
+#include "vision_gpu.h"
 #include "../../layers/numerics.h"
 
 namespace crucible::deepseekv41 {
@@ -1142,7 +1143,10 @@ class DeepseekV41GpuModel {
                              hipStream_t stream, const std::vector<uint8_t>* image_mask = nullptr,
                              bool capture_dspark_taps = false, Dsv41VerifyRollback* rb = nullptr,
                              bool compute_logits = true, HeadScreenHint hint = HeadScreenHint::kExact,
-                             int prompt_tokens = 0, Dsv41MoeRoute moe_route = {}) {
+                             int prompt_tokens = 0, Dsv41MoeRoute moe_route = {},
+                             Dsv41VisionGpuWorkspace* vision_ws = nullptr,
+                             const std::vector<int>* override_rows = nullptr,
+                             const std::vector<float>* override_embeds = nullptr) {
     const DeepseekV41Config& cfg = w_->cfg;
     const DeepseekV41Geometry& g = cfg.geom;
     const int seqlen = static_cast<int>(input_ids.size());
@@ -1155,11 +1159,27 @@ class DeepseekV41GpuModel {
     if (image_mask != nullptr && image_mask->size() < input_ids.size()) {
       throw std::invalid_argument("deepseek_v41 gpu_model: image_mask shorter than input_ids");
     }
+    if ((override_rows == nullptr) != (override_embeds == nullptr)) {
+      throw std::invalid_argument("deepseek_v41 gpu_model: override_rows and override_embeds must both be set or null");
+    }
+    const bool has_overrides = (override_rows != nullptr && !override_rows->empty());
+    if (has_overrides) {
+      if (vision_ws == nullptr || vision_ws->max_tokens <= 0) {
+        throw std::invalid_argument("deepseek_v41 gpu_model: override_rows requires an initialized vision workspace");
+      }
+      if (override_embeds->size() != override_rows->size() * static_cast<size_t>(g.hidden_size)) {
+        throw std::invalid_argument("deepseek_v41 gpu_model: override_embeds size mismatch");
+      }
+      for (int r : *override_rows) {
+        if (r < 0 || r >= seqlen) {
+          throw std::out_of_range("deepseek_v41 gpu_model: override row index out of sequence range");
+        }
+      }
+    }
     const int start_pos = st.pos;
     const int end_pos = start_pos + seqlen;
-    const auto plan = ResolveDsv41PrefillPlan(cfg, prompt_tokens, exact_mode, full_logits || rb || image_mask,
-                                              compute_logits, start_pos, st.pending_decoder_begin,
-                                              st.decoder_window_valid);
+    const auto plan = ResolveDsv41PrefillPlan(cfg, prompt_tokens, exact_mode, full_logits || rb, compute_logits,
+                                              start_pos, st.pending_decoder_begin, st.decoder_window_valid);
     if (!plan.CanAppend(start_pos, st.pending_decoder_begin) ||
         (!st.decoder_window_valid && start_pos > 0 && plan.begin == 0) ||
         (plan.begin && (end_pos > prompt_tokens || (compute_logits && end_pos != prompt_tokens)))) {
@@ -1236,9 +1256,9 @@ class DeepseekV41GpuModel {
     gpu_detail::CheckLaunch("SetPositions");
 
     const int out_rows = full_logits ? seqlen : 1;
-    const int screen_blocks = ScreenBlocks(hint, exact_mode || image_mask, out_rows);
+    const int screen_blocks = ScreenBlocks(hint, exact_mode || image_mask || has_overrides, out_rows);
     const bool capture = graphs_.enabled && graphs_.target_safe && stream && !prof_ptr && !image_mask &&
-                         compute_logits && !plan.begin && seqlen <= gpu_detail::Dsv41GraphCache::kRows;
+                         !has_overrides && compute_logits && !plan.begin && seqlen <= gpu_detail::Dsv41GraphCache::kRows;
     const int bucket = gpu_detail::Dsv41GraphCache::kIndexBucket;
     const int limit = capture ? std::min(ws_.max_seq_len, ((end_pos + bucket - 1) / bucket) * bucket) : 0;
     const gpu_detail::Dsv41GraphKey key{st.allocation_id, ws_.allocation_id, rb ? rb->allocation_id : 0,
@@ -1263,7 +1283,8 @@ class DeepseekV41GpuModel {
     auto run = [&] {
       if (rb) SaveVerify(st, rb, seqlen, capture, stream);
       RunTargetLayers(st, rb, seqlen, exact_mode, capture_dspark_taps, d_img_ptr, d_eng_ptr,
-                      has_engram_tbl, graph, limit, upload, stream, plan, eff_route);
+                      has_engram_tbl, graph, limit, upload, stream, plan, eff_route, vision_ws, override_rows,
+                      override_embeds);
       if (!compute_logits) return;
       CollapseHead(seqlen, out_rows, stream);
       if (capture) ProjectHead(0, out_rows, exact_mode, stream, screen_blocks);
@@ -1550,7 +1571,10 @@ class DeepseekV41GpuModel {
   void RunTargetLayers(Dsv41DeviceState& st, Dsv41VerifyRollback* rb, int seqlen, bool exact_mode,
                        bool capture_dspark_taps, const uint8_t* d_img_ptr, const uint8_t* d_eng_ptr,
                        bool has_engram_tbl, gpu_detail::Dsv41Graph* graph, int limit, Upload upload,
-                       hipStream_t stream, Dsv41PrefillPlan plan, Dsv41MoeRoute eff_route) {
+                       hipStream_t stream, Dsv41PrefillPlan plan, Dsv41MoeRoute eff_route,
+                       Dsv41VisionGpuWorkspace* vision_ws = nullptr,
+                       const std::vector<int>* override_rows = nullptr,
+                       const std::vector<float>* override_embeds = nullptr) {
     const auto& cfg = w_->cfg;
     const auto& g = cfg.geom;
     const int H = g.hidden_size, HC = g.hc_mult;
@@ -1563,6 +1587,21 @@ class DeepseekV41GpuModel {
     hipLaunchKernelGGL(Dsv41EmbedExpandKernel, dim3(static_cast<unsigned>(seqlen)), dim3(256), 0, stream,
                        w_->embed_bf16, ws_.d_token_ids, seqlen, HC, H, h_cur, pm_cur);
     gpu_detail::CheckLaunch("EmbedExpand");
+    if (override_rows != nullptr && !override_rows->empty()) {
+      const int n_ov = static_cast<int>(override_rows->size());
+      const int chunk_cap = std::max(1, vision_ws->max_tokens);
+      for (int off = 0; off < n_ov; off += chunk_cap) {
+        const int cnt = std::min(chunk_cap, n_ov - off);
+        HIP_OK(hipMemcpyWithStream(vision_ws->d_override_rows, override_rows->data() + off,
+                                   static_cast<size_t>(cnt) * sizeof(int), hipMemcpyHostToDevice, stream));
+        HIP_OK(hipMemcpyWithStream(vision_ws->span,
+                                   override_embeds->data() + static_cast<size_t>(off) * static_cast<size_t>(H),
+                                   static_cast<size_t>(cnt) * static_cast<size_t>(H) * sizeof(float),
+                                   hipMemcpyHostToDevice, stream));
+        LaunchDsv41ScatterImageEmbedsTu(vision_ws->d_override_rows, vision_ws->span, cnt, HC, H, /*round_bf16=*/true,
+                                        h_cur, stream);
+      }
+    }
 
     // Shared cross-layer attention/indexer state (strictly device-resident in ws_.shared_topk_raw & ws_.shared_cand_blocks!).
     int shared_kv_src_slot = -1;
@@ -1629,6 +1668,8 @@ class DeepseekV41GpuModel {
           h_nxt += static_cast<size_t>(skip) * HC * H;
           pm_cur += skip * HC;
           pm_nxt += skip * HC;
+          if (d_img_ptr) d_img_ptr += skip;
+          if (d_eng_ptr) d_eng_ptr += skip;
           hipLaunchKernelGGL(Dsv41SetSeqIntsKernel, dim3((seqlen + 255) / 256), dim3(256), 0, stream,
                              ws_.d_positions, seqlen, start_pos, 1, 0);
           gpu_detail::CheckLaunch("DecoderPositions");

@@ -178,13 +178,21 @@ DeepseekV41GpuModel* CreateDsv41GpuModelTu(const Dsv41DeviceWeights* weights, in
 
 void DestroyDsv41GpuModelTu(DeepseekV41GpuModel* model) noexcept { delete model; }
 
+void RunDsv41DeviceLinearTu(const Dsv41DeviceLinear& lin, const float* src, int rows, bool round_bf16, bool exact_mode,
+                            __half* xh_scratch, float* part_scratch, float* dst, hipStream_t stream, size_t part_cap) {
+  gpu_detail::RunDeviceLinear(lin, src, rows, round_bf16, exact_mode, xh_scratch, part_scratch, dst, stream, part_cap);
+}
+
 std::vector<float> RunDsv41ForwardTu(DeepseekV41GpuModel& model, const std::vector<int>& input_ids,
                                      Dsv41DeviceState& st, bool full_logits, bool exact_mode, hipStream_t stream,
                                      const std::vector<uint8_t>* image_mask, bool capture_dspark_taps,
                                      Dsv41VerifyRollback* rb, bool compute_logits, HeadScreenHint hint,
-                                     int prompt_tokens, Dsv41MoeRoute moe_route) {
+                                     int prompt_tokens, Dsv41MoeRoute moe_route,
+                                     Dsv41VisionGpuWorkspace* vision_ws,
+                                     const std::vector<int>* override_rows,
+                                     const std::vector<float>* override_embeds) {
   return model.Forward(input_ids, st, full_logits, exact_mode, stream, image_mask, capture_dspark_taps, rb,
-                       compute_logits, hint, prompt_tokens, moe_route);
+                       compute_logits, hint, prompt_tokens, moe_route, vision_ws, override_rows, override_embeds);
 }
 
 void RunDsv41RestoreVerifyStepTu(const DeepseekV41GpuModel& model, Dsv41DeviceState& st, const Dsv41VerifyRollback& rb,
@@ -220,6 +228,7 @@ const void* Dsv41KernelTableAnchor() noexcept {
       reinterpret_cast<const void*>(&LaunchDsv41Exl3Linear),
       reinterpret_cast<const void*>(&CreateDsv41GpuModelTu),
       reinterpret_cast<const void*>(&DestroyDsv41GpuModelTu),
+      reinterpret_cast<const void*>(&RunDsv41DeviceLinearTu),
       reinterpret_cast<const void*>(&RunDsv41ForwardTu),
       reinterpret_cast<const void*>(&RunDsv41RestoreVerifyStepTu),
       reinterpret_cast<const void*>(&RunDsv41UpdateDsparkKvTu),

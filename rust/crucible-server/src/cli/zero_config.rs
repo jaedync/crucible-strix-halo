@@ -342,9 +342,12 @@ pub fn prepare_serve_with(
                             "DeepSeek-V4.1 --short-ctx {eff_short_ctx} must be in 1..{eff_ctx} when --short-streams > 0"
                         ));
                     }
+                    if run.vision && !cfg.has_vision {
+                        return Err(format!("DeepSeek-V4.1 --vision: {}", crate::vision::DEEPSEEKV41_TOWER_MISSING));
+                    }
                     if fp.weights_bytes > 0 {
                         let full_streams = eff_streams - eff_short_streams;
-                        if let Err(need) = memory_fit::deepseekv41_layout_fits_uma(
+                        if let Err(need) = memory_fit::deepseekv41_layout_fits_uma_with_vision(
                             budget,
                             fp.weights_bytes,
                             reserve_bytes,
@@ -356,6 +359,7 @@ pub fn prepare_serve_with(
                             eff_cache,
                             run.prefill,
                             cfg.num_nextn_predict_layers > 0,
+                            run.vision,
                         ) {
                             if need == u64::MAX {
                                 return Err(format!(

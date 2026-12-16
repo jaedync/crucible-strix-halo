@@ -40,6 +40,9 @@ pub fn image_value(image: &VisionImage) -> Value {
     if image.unit != vision::UNIT {
         fields.insert("unit".into(), Value::Int(image.unit));
     }
+    if image.downsample_ratio > 0 {
+        fields.insert("downsample_ratio".into(), Value::Int(image.downsample_ratio));
+    }
     fields.insert("rgb".into(), Value::Str(base64::engine::general_purpose::STANDARD.encode(&image.rgb)));
     let mut outer = crucible_chat::Dict::new();
     outer.insert(IMAGE_KEY.into(), Value::Dict(fields));
@@ -52,16 +55,23 @@ pub fn image_of_value(value: &Value) -> Option<VisionImage> {
     let fields = value.get(IMAGE_KEY)?;
     let int = |key: &str| crate::pyval::as_int(fields.get(key));
     let rgb = base64::engine::general_purpose::STANDARD.decode(fields.get("rgb")?.as_str()?).ok()?;
+    let downsample_ratio = match fields.get("downsample_ratio") {
+        None => 0,
+        Some(v) => crate::pyval::as_int(Some(v)).filter(|&r| r >= 0)?,
+    };
+    let unit = match fields.get("unit") {
+        None | Some(Value::Int(vision::UNIT)) => vision::UNIT,
+        Some(Value::Int(vision::GLM_UNIT)) => vision::GLM_UNIT,
+        Some(Value::Int(u)) if downsample_ratio > 0 && *u > 0 => *u,
+        _ => return None,
+    };
     Some(VisionImage {
         height: int("height")?,
         width: int("width")?,
         rgb: rgb.into(),
         digest: fields.get("digest")?.as_str()?.to_string(),
-        unit: match fields.get("unit") {
-            None | Some(Value::Int(vision::UNIT)) => vision::UNIT,
-            Some(Value::Int(vision::GLM_UNIT)) => vision::GLM_UNIT,
-            _ => return None,
-        },
+        unit,
         row_end: matches!(fields.get("row_end"), Some(Value::Bool(true))),
+        downsample_ratio,
     })
 }

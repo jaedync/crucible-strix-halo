@@ -436,9 +436,10 @@ impl Startup for NativeStartup {
             family: match family {
                 "hy4" => crate::vision::HY4_VISION,
                 "glm5next" => crate::vision::GLM5NEXT_VISION,
+                "deepseekv41" => crate::vision::DEEPSEEKV41_VISION,
                 _ => crate::vision::QWEN_VISION,
             },
-            reorder_tool_results: matches!(family, "qwen" | "glm5next"),
+            reorder_tool_results: matches!(family, "qwen" | "glm5next" | "deepseekv41"),
             ..crate::vision::VisionSettings::default()
         };
         if let Some(v) = kw_int(&call, "max_pixels") {
@@ -1021,7 +1022,7 @@ mod tests {
     #[test]
     fn vision_settings_round_trips_through_vision_module() {
         let mut s = NativeStartup::new(vec!["crucible-server".into()]);
-        for family in ["qwen", "hy4", "glm5next", "flashnext"] {
+        for family in ["qwen", "hy4", "glm5next", "deepseekv41", "flashnext"] {
             let mut call = Call::new(vec![]);
             call.kwargs.push(("max_pixels".into(), A::V(Value::Int(1_000_000))));
             call.kwargs.push(("max_images".into(), A::V(Value::Int(4))));
@@ -1037,10 +1038,11 @@ mod tests {
             let want = match family {
                 "hy4" => crate::vision::HY4_VISION,
                 "glm5next" => crate::vision::GLM5NEXT_VISION,
+                "deepseekv41" => crate::vision::DEEPSEEKV41_VISION,
                 _ => crate::vision::QWEN_VISION,
             };
             assert_eq!(parsed.family, want);
-            assert_eq!(parsed.reorder_tool_results, matches!(family, "qwen" | "glm5next"));
+            assert_eq!(parsed.reorder_tool_results, matches!(family, "qwen" | "glm5next" | "deepseekv41"));
         }
     }
 

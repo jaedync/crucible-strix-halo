@@ -122,6 +122,44 @@ struct HostLayer {
   HostExpert shared_expert;
 };
 
+struct HostVisionBlock {
+  std::vector<float> norm1;
+  std::vector<float> norm2;
+  bool split_qkv = false;
+  HostLinear wqkv;
+  std::vector<float> wqkv_bias;
+  HostLinear q_proj;
+  HostLinear k_proj;
+  HostLinear v_proj;
+  std::vector<float> q_bias;
+  std::vector<float> k_bias;
+  std::vector<float> v_bias;
+  HostLinear wo;
+  std::vector<float> wo_bias;
+  bool split_mlp = false;
+  HostLinear mlp_w1;
+  HostLinear gate_proj;
+  HostLinear up_proj;
+  HostLinear mlp_w2;
+};
+
+struct DeepseekV41HostVisionWeights {
+  bool loaded = false;
+  DeepseekV41VisionGeometry vg;
+  int text_hidden_size = 0;
+  std::vector<float> patch_embed_w;  // [vg.hidden_size, 3 * P * P]
+  std::vector<float> patch_embed_b;  // [vg.hidden_size]
+  std::vector<HostVisionBlock> blocks;
+  std::vector<float> final_norm;     // [vg.hidden_size]
+  HostLinear aligner_w1;             // [text_hidden, vg.hidden_size * r * r]
+  std::vector<float> aligner_b1;     // [text_hidden]
+  HostLinear aligner_w2;             // [text_hidden, text_hidden]
+  std::vector<float> aligner_b2;     // [text_hidden]
+  std::vector<float> image_start;    // [text_hidden]
+  std::vector<float> image_newline;  // [text_hidden]
+  std::vector<float> image_end;      // [text_hidden]
+};
+
 struct DeepseekV41HostWeights {
   DeepseekV41Config cfg;
   std::vector<float> embed_f32;  // [vocab_size, hidden_size]
@@ -130,6 +168,7 @@ struct DeepseekV41HostWeights {
   std::vector<HostLayer> layers;
   EngramSsdTable engram_table;
   std::vector<int> engram_token_map;  // optional compressed token map loaded from checkpoint if present
+  DeepseekV41HostVisionWeights vision;
 };
 
 namespace pack_detail {
@@ -246,11 +285,130 @@ inline HostExpert LoadExpert(st::Checkpoint& ck, const std::string& prefix, int 
   return ex;
 }
 
+inline std::vector<float> LoadPatchEmbedWeightF32(st::Checkpoint& ck, const std::string& name, int hidden,
+                                                  int patch_size) {
+  if (!ck.Has(name)) {
+    throw std::runtime_error("deepseek_v41 pack: missing vision patch embed tensor " + name);
+  }
+  const st::TensorInfo& ti = ck.Info(name);
+  const int patch_dim = 3 * patch_size * patch_size;
+  const bool shape_2d = (ti.shape.size() == 2 && ti.shape[0] == hidden && ti.shape[1] == patch_dim);
+  const bool shape_4d = (ti.shape.size() == 4 && ti.shape[0] == hidden && ti.shape[1] == 3 &&
+                         ti.shape[2] == patch_size && ti.shape[3] == patch_size);
+  if (!shape_2d && !shape_4d) {
+    throw std::runtime_error("deepseek_v41 pack: invalid patch embed shape on " + name);
+  }
+  return LoadTensorF32(ck, name, {});
+}
+
+// Loads DeepSeek-V4.1 vision tower + aligner + delimiter tensors into host memory (dense or EXL3 mul1).
+// Supports both unprefixed (1017 / 1214) and model.-prefixed names, and both fused and split QKV/MLP layouts.
+inline DeepseekV41HostVisionWeights LoadHostVisionWeights(st::Checkpoint& ck, const DeepseekV41Config& cfg) {
+  if (!cfg.has_vision || !cfg.vision.IsValid()) {
+    throw std::runtime_error("deepseek_v41 pack: --vision 1 requested, but config.json has no valid vision_config");
+  }
+  const DeepseekV41VisionGeometry& vg = cfg.vision;
+  const int H = vg.hidden_size;
+  const int I = vg.intermediate_size;
+  const int D = cfg.geom.hidden_size;
+
+  const std::string vp = ck.Has("vision.patch_embed.proj.weight")
+                             ? "vision"
+                             : (ck.Has("model.vision.patch_embed.proj.weight") ? "model.vision" : "");
+  if (vp.empty()) {
+    throw std::runtime_error(
+        "deepseek_v41 pack: --vision 1 requested, but checkpoint is missing vision.patch_embed.proj.weight");
+  }
+  const std::string ap = (ck.Has("aligner.w1.trellis") || ck.Has("aligner.w1.weight")) ? "aligner" : "model.aligner";
+  const std::string dp = ck.Has("image_start") ? "" : "model.";
+
+  DeepseekV41HostVisionWeights out;
+  out.vg = vg;
+  out.text_hidden_size = D;
+  out.patch_embed_w = LoadPatchEmbedWeightF32(ck, vp + ".patch_embed.proj.weight", H, vg.patch_size);
+  out.patch_embed_b = LoadTensorF32(ck, vp + ".patch_embed.proj.bias", {H});
+  out.final_norm = LoadTensorF32(ck, vp + ".norm.weight", {H});
+
+  out.blocks.resize(static_cast<size_t>(vg.num_hidden_layers));
+  for (int l = 0; l < vg.num_hidden_layers; ++l) {
+    HostVisionBlock& blk = out.blocks[static_cast<size_t>(l)];
+    const std::string bp = vp + ".blocks." + std::to_string(l);
+    blk.norm1 = LoadTensorF32(ck, bp + ".norm1.weight", {H});
+    blk.norm2 = LoadTensorF32(ck, bp + ".norm2.weight", {H});
+
+    // QKV priority: fused EXL3 > split EXL3 > fused dense > split dense.
+    const std::string qkv_p = bp + ".attn.wqkv";
+    const std::string qp = bp + ".attn.q_proj";
+    const std::string kp = bp + ".attn.k_proj";
+    const std::string vp_p = bp + ".attn.v_proj";
+    if (ck.Has(qkv_p + ".trellis")) {
+      blk.split_qkv = false;
+      blk.wqkv = LoadLinear(ck, qkv_p, H, 3 * H);
+      blk.wqkv_bias = LoadTensorF32(ck, qkv_p + ".bias", {3 * H});
+    } else if (ck.Has(qp + ".trellis")) {
+      blk.split_qkv = true;
+      blk.q_proj = LoadLinear(ck, qp, H, H);
+      blk.k_proj = LoadLinear(ck, kp, H, H);
+      blk.v_proj = LoadLinear(ck, vp_p, H, H);
+      blk.q_bias = LoadTensorF32(ck, qp + ".bias", {H});
+      blk.k_bias = LoadTensorF32(ck, kp + ".bias", {H});
+      blk.v_bias = LoadTensorF32(ck, vp_p + ".bias", {H});
+    } else if (ck.Has(qkv_p + ".weight")) {
+      blk.split_qkv = false;
+      blk.wqkv = LoadLinear(ck, qkv_p, H, 3 * H);
+      blk.wqkv_bias = LoadTensorF32(ck, qkv_p + ".bias", {3 * H});
+    } else {
+      blk.split_qkv = true;
+      blk.q_proj = LoadLinear(ck, qp, H, H);
+      blk.k_proj = LoadLinear(ck, kp, H, H);
+      blk.v_proj = LoadLinear(ck, vp_p, H, H);
+      blk.q_bias = LoadTensorF32(ck, qp + ".bias", {H});
+      blk.k_bias = LoadTensorF32(ck, kp + ".bias", {H});
+      blk.v_bias = LoadTensorF32(ck, vp_p + ".bias", {H});
+    }
+
+    blk.wo = LoadLinear(ck, bp + ".attn.wo", H, H);
+    blk.wo_bias = LoadTensorF32(ck, bp + ".attn.wo.bias", {H});
+
+    // MLP in-projection priority: fused EXL3 > split EXL3 > fused dense > split dense.
+    const std::string w1_p = bp + ".mlp.w1";
+    const std::string gp = bp + ".mlp.gate_proj";
+    const std::string up = bp + ".mlp.up_proj";
+    if (ck.Has(w1_p + ".trellis")) {
+      blk.split_mlp = false;
+      blk.mlp_w1 = LoadLinear(ck, w1_p, H, 2 * I);
+    } else if (ck.Has(gp + ".trellis")) {
+      blk.split_mlp = true;
+      blk.gate_proj = LoadLinear(ck, gp, H, I);
+      blk.up_proj = LoadLinear(ck, up, H, I);
+    } else if (ck.Has(w1_p + ".weight")) {
+      blk.split_mlp = false;
+      blk.mlp_w1 = LoadLinear(ck, w1_p, H, 2 * I);
+    } else {
+      blk.split_mlp = true;
+      blk.gate_proj = LoadLinear(ck, gp, H, I);
+      blk.up_proj = LoadLinear(ck, up, H, I);
+    }
+    blk.mlp_w2 = LoadLinear(ck, bp + ".mlp.w2", I, H);
+  }
+
+  out.aligner_w1 = LoadLinear(ck, ap + ".w1", vg.AlignerInDim(), D);
+  out.aligner_b1 = LoadTensorF32(ck, ap + ".w1.bias", {D});
+  out.aligner_w2 = LoadLinear(ck, ap + ".w2", D, D);
+  out.aligner_b2 = LoadTensorF32(ck, ap + ".w2.bias", {D});
+  out.image_start = LoadTensorF32(ck, dp + "image_start", {D});
+  out.image_newline = LoadTensorF32(ck, dp + "image_newline", {D});
+  out.image_end = LoadTensorF32(ck, dp + "image_end", {D});
+  out.loaded = true;
+  return out;
+}
+
 }  // namespace pack_detail
 
 // Loads a complete synthetic or small DeepSeek-V4.1 checkpoint (dense and/or EXL3 mul1 K=1..8) plus optional SSD
 // Engram projections into host memory. Keep the embedding rows on SSD.
-inline DeepseekV41HostWeights LoadDeepseekV41HostCheckpoint(const std::string& dir) {
+// When include_vision is false, loads zero vision tensors (0-ULP invariant vs text-only mode).
+inline DeepseekV41HostWeights LoadDeepseekV41HostCheckpoint(const std::string& dir, bool include_vision = false) {
   DeepseekV41HostWeights out;
   out.cfg = LoadDeepseekV41Config(dir);
   const DeepseekV41Geometry& g = out.cfg.geom;
@@ -385,6 +543,10 @@ inline DeepseekV41HostWeights LoadDeepseekV41HostCheckpoint(const std::string& d
       hl.shared_expert =
           pack_detail::LoadExpert(ck, fp + ".shared_experts", g.hidden_size, g.moe_intermediate_size * g.n_shared_experts);
     }
+  }
+
+  if (include_vision) {
+    out.vision = pack_detail::LoadHostVisionWeights(ck, out.cfg);
   }
 
   return out;
