@@ -120,6 +120,7 @@ struct Dsv41DeviceState {
   int pos = 0;
   int pending_decoder_begin = 0;
   int mtp_pos = 0;
+  bool decoder_window_valid = true;
   int max_seq_len = 0;
   int n_layers = 0;
   int n_kv_sources = 0;
@@ -165,6 +166,7 @@ struct Dsv41DeviceState {
     pos = 0;
     pending_decoder_begin = 0;
     mtp_pos = 0;
+    decoder_window_valid = true;
   }
 
   static uint64_t DeviceBytes(const DeepseekV41Config& cfg, int max_len, bool include_mtp, bool packed = true) {
@@ -237,6 +239,7 @@ struct Dsv41DeviceState {
     pos = 0;
     pending_decoder_begin = 0;
     mtp_pos = 0;
+    decoder_window_valid = true;
     if (arena.base && arena.capacity > 0) {
       HIP_OK(hipMemsetAsync(arena.base, 0, arena.capacity, stream));
     }
@@ -251,6 +254,57 @@ struct Dsv41DeviceState {
     }
     engram_hash.Reset();
     HIP_OK(hipStreamSynchronize(stream));
+  }
+};
+
+// GPU StateView adapter for Dsv41PrefixSnapshot (D2H/H2D via hipMemcpyWithStream + explicit stream sync).
+struct Dsv41GpuStateView {
+  Dsv41DeviceState& st;
+  hipStream_t stream = nullptr;
+
+  Dsv41GpuStateView(Dsv41DeviceState& s, hipStream_t str) noexcept : st(s), stream(str) {}
+
+  int Pos() const noexcept { return st.pos; }
+  int MtpPos() const noexcept { return st.mtp_pos; }
+  int MaxSeqLen() const noexcept { return st.max_seq_len; }
+  int NumLayers() const noexcept { return st.n_layers; }
+  int NumKvSources() const noexcept { return st.n_kv_sources; }
+  int NumMtpLayers() const noexcept { return st.n_mtp_layers; }
+  int SlidingWindow() const noexcept { return st.sliding_window; }
+  int HeadDim() const noexcept { return st.head_dim; }
+  int KvSrcRatio(int s) const noexcept { return st.kv_src_ratios[static_cast<size_t>(s)]; }
+  bool Native() const noexcept { return st.native; }
+
+  size_t WindowRowBytes() const noexcept { return static_cast<size_t>(st.row_bytes.window_pos_bytes); }
+  size_t CompressRowBytes() const noexcept { return static_cast<size_t>(st.row_bytes.compress_pos_bytes); }
+  size_t IndexerRowBytes() const noexcept { return static_cast<size_t>(st.row_bytes.indexer_pos_bytes); }
+
+  void* WindowKvPtr(int l) const noexcept { return st.window_kv[static_cast<size_t>(l)]; }
+  void* MtpWindowKvPtr(int m) const noexcept { return st.mtp_window_kv[static_cast<size_t>(m)]; }
+  void* CompressKvPtr(int s) const noexcept { return st.compress_kv[static_cast<size_t>(s)]; }
+  void* IndexKPtr(int s) const noexcept { return st.index_k[static_cast<size_t>(s)]; }
+  void* CompKvStatePtr(int s) const noexcept { return st.comp_kv_state[static_cast<size_t>(s)]; }
+  void* CompScoreStatePtr(int s) const noexcept { return st.comp_score_state[static_cast<size_t>(s)]; }
+
+  const EngramHashState::History& EngramCache() const noexcept { return st.engram_hash.Cache(); }
+  void RestoreEngramCache(const EngramHashState::History& h) const { st.engram_hash.RestoreCache(h); }
+
+  void CopyToHost(void* dst, const void* src, size_t n) const {
+    if (n > 0) HIP_OK(hipMemcpyWithStream(dst, src, n, hipMemcpyDeviceToHost, stream));
+  }
+  void CopyFromHost(void* dst, const void* src, size_t n) const {
+    if (n > 0) HIP_OK(hipMemcpyWithStream(dst, src, n, hipMemcpyHostToDevice, stream));
+  }
+  void ZeroState(void* dst, size_t n) const {
+    if (n > 0) HIP_OK(hipMemsetAsync(dst, 0, n, stream));
+  }
+  void Sync() const { HIP_OK(hipStreamSynchronize(stream)); }
+
+  void SetRestoredMeta(int new_pos, int new_mtp_pos, bool dec_valid) const noexcept {
+    st.pos = new_pos;
+    st.pending_decoder_begin = 0;
+    st.mtp_pos = new_mtp_pos;
+    st.decoder_window_valid = dec_valid;
   }
 };
 

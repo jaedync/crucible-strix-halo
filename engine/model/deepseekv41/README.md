@@ -11,6 +11,7 @@ Geometry, configuration parser, 128 GiB UMA memory planner, NVMe Engram n-gram r
 - `pack_reader.h`: safetensors index and shard loader supporting dense (`BF16`/`F16`/`F32`) and EXL3 `mul1` (`K=1, 1.5, 2, 2.5, 3, 3.5, 4, 5, 6, 7, 8`, including `wo_a.slice.{0..7}`).
 - `cpu_ref.h`: pure-host reference forward engine covering shifted 4-stream Hyper-Connections, Engram gating, shared-KV sliding-window and 4-source compressed attention, two-level sparse indexer, `o_groups` output projection, `sqrtsoftplus` + `noaux_tc` MoE with asymmetric SwiGLU clamping, DSpark stream-mean tap capture, and zero-replay verify rollback.
 - `dspark.h`: pure-host DSpark 3-layer speculative drafter (`mtp.0..2`, non-causal block-parallel attention, sequential `markov_head`, `confidence_head`) and checkpoint loader.
+- `prefix_snapshot.h`: pure-host compact portable prefix snapshot (`Dsv41PrefixSnapshot`) serializing occupied KV, indexer, compressor state, optional DSpark window, and Engram hash history for both host and device states.
 - `stream_loader.h`: bounded-staging (`<= 64 MiB`) single-shard streaming loader with `POSIX_FADV_DONTNEED` eviction and fail-closed validator (`ValidateDeepseekV41Pack`).
 - `gpu_weights.h`: 3-arena UMA device weight allocator (`HIP_OK_CLEANUP` RAII) and streaming GPU loader for dense, EXL3 `mul1` (`K=1..8`), `wo_a.slice.{0..7}`, and optional DSpark weights.
 - `gpu_state.h`: persistent per-slot GPU KV/compressor/indexer/DSpark state, zero-replay rollback buffers, reusable workspace, and overlapped NVMe Engram `pread` prefetch worker thread.
@@ -62,14 +63,15 @@ Full-sequence scoring, verification and short prompts also use all layers.
 The chunk size controls progress updates, not the start of the decoder window.
 
 Keep an unfinished prefill with its request.
-A saved prefix for an extended prompt must end before or at the start of the new decoder tail.
-Restore the encoder state and replay the entire new tail, including its first 12 rows.
-If the prefix overlaps the new tail, start from an earlier checkpoint or run a cold prefill.
-The GPU session resets each slot when a request opens.
+A completed prompt or completed turn holds a full 128-token local decoder window (`decoder_window_valid`).
+When a follow-up appends fewer than 140 tokens to a complete decoder window, all 40 layers continue directly from that window.
+When a follow-up appends 140 or more tokens, fast prefill skips decoder layers until the new 140-token tail.
+An encoder-only prefix snapshot (`decoder_window_valid == false`) is eligible only in fast mode when the new suffix is at least 140 tokens.
+In exact mode, every snapshot holds full-stack state and restores with zero ULP difference against cold execution.
 
 ## Invariants
 
-- Pure-host headers (`native_kv.h`, `geometry.h`, `config.h`, `arena_plan.h`, `engram_reader.h`, `pack_reader.h`, `cpu_ref.h`, `dspark.h`, `stream_loader.h`) carry zero HIP dependency and compile on CPU-only hosts under ASan and UBSan.
+- Pure-host headers (`native_kv.h`, `geometry.h`, `config.h`, `arena_plan.h`, `engram_reader.h`, `pack_reader.h`, `cpu_ref.h`, `dspark.h`, `prefix_snapshot.h`, `stream_loader.h`) carry zero HIP dependency and compile on CPU-only hosts under ASan and UBSan.
 - `geometry.h` is a leaf and includes only C++ standard library headers.
 - Includes stay within `model/deepseekv41/` and lower ranks (`gfx1151/`, `exl3/`, `layers/`).
 - No cross-family includes into `model/flashnext/`, `model/inkling2/`, or `model/glm5next/`, and zero edits to `engine/engine.hip`.

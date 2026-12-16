@@ -230,6 +230,12 @@ target_link_libraries(deepseekv41_dspark_test PRIVATE crucible_host Threads::Thr
 target_compile_options(deepseekv41_dspark_test PRIVATE -O2 -UNDEBUG)
 add_test(NAME deepseekv41_dspark_test COMMAND deepseekv41_dspark_test)
 
+add_executable(deepseekv41_prefix_cache_test tests/deepseekv41/test_deepseekv41_prefix_cache.cc)
+target_include_directories(deepseekv41_prefix_cache_test PRIVATE "${CMAKE_SOURCE_DIR}")
+target_link_libraries(deepseekv41_prefix_cache_test PRIVATE crucible_host Threads::Threads)
+target_compile_options(deepseekv41_prefix_cache_test PRIVATE -O2 -UNDEBUG)
+add_test(NAME deepseekv41_prefix_cache_test COMMAND deepseekv41_prefix_cache_test)
+
 add_executable(deepseekv41_parity_driver tests/deepseekv41/deepseekv41_parity_driver.cc)
 target_include_directories(deepseekv41_parity_driver PRIVATE "${CMAKE_SOURCE_DIR}")
 target_link_libraries(deepseekv41_parity_driver PRIVATE crucible_host Threads::Threads)

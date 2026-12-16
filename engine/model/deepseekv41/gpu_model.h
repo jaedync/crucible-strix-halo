@@ -1114,8 +1114,11 @@ class DeepseekV41GpuModel {
     }
     const int start_pos = st.pos;
     const int end_pos = start_pos + seqlen;
-    const auto plan = PlanDsv41Prefill(cfg, prompt_tokens, exact_mode, full_logits || rb || image_mask, compute_logits);
+    const auto plan = ResolveDsv41PrefillPlan(cfg, prompt_tokens, exact_mode, full_logits || rb || image_mask,
+                                              compute_logits, start_pos, st.pending_decoder_begin,
+                                              st.decoder_window_valid);
     if (!plan.CanAppend(start_pos, st.pending_decoder_begin) ||
+        (!st.decoder_window_valid && start_pos > 0 && plan.begin == 0) ||
         (plan.begin && (end_pos > prompt_tokens || (compute_logits && end_pos != prompt_tokens)))) {
       throw std::invalid_argument("deepseek_v41 gpu_model: inconsistent prefill boundary");
     }
@@ -1230,6 +1233,7 @@ class DeepseekV41GpuModel {
 
     st.pos = end_pos;
     st.pending_decoder_begin = end_pos == prompt_tokens ? 0 : plan.begin;
+    st.decoder_window_valid = (plan.begin == 0) ? true : plan.HasWindow(end_pos);
 
     if (!compute_logits) {
       // Without a logits copy, the last layer can still use the shared workspace

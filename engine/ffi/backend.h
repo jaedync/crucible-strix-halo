@@ -50,6 +50,7 @@ struct SessionConfig {
   int host_reserve_mib = 8192;
   bool cache_probation = true;
   int cache_idle_minutes = 30;
+  bool slot_resume = true;
   bool slot_checkpoints = false;
   std::vector<int> slot_contexts;  // Empty for sessions with caller-selected per-request capacities.
 };
