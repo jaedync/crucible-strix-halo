@@ -21,6 +21,7 @@ use std::collections::HashSet;
 use std::ffi::CString;
 use std::io::{BufRead, Read, Write};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -246,10 +247,36 @@ fn is_state_identity_dir_name(name: &str) -> bool {
             .all(|p| p.len() == 16 && p.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
 }
 
-/// Check that an existing `path` holds only Crucible state-tier files (or is empty), avoiding foreign-file refusals.
-fn state_dir_has_no_foreign_files(path: &Path) -> Result<(), String> {
-    let Ok(entries) = std::fs::read_dir(path) else { return Ok(()) };
-    for entry in entries.flatten() {
+fn is_system_state_path(path: &Path) -> bool {
+    const SYSTEM_ROOTS: &[&str] = &[
+        "/etc", "/usr", "/bin", "/sbin", "/lib", "/lib64", "/boot", "/dev", "/proc", "/sys", "/run", "/var/run",
+        "/root", "/var/lib", "/opt",
+    ];
+    if path == Path::new("/") {
+        return true;
+    }
+    if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
+        if path == Path::new(&home) {
+            return true;
+        }
+    }
+    SYSTEM_ROOTS.iter().any(|root| path == Path::new(root) || path.starts_with(root))
+}
+
+/// Check that an existing `path` holds only Crucible state-tier files owned by `my_uid` (no symlinks or foreign entries).
+fn state_dir_has_no_foreign_files(path: &Path, my_uid: u32) -> Result<(), String> {
+    let entries = std::fs::read_dir(path)
+        .map_err(|e| format!("cannot read state folder {}: {e}", path.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("cannot inspect entry in {}: {e}", path.display()))?;
+        let meta = std::fs::symlink_metadata(entry.path())
+            .map_err(|e| format!("cannot stat entry in {}: {e}", path.display()))?;
+        if meta.file_type().is_symlink() {
+            return Err(format!("existing folder {} contains symlink {:?}", path.display(), entry.file_name()));
+        }
+        if meta.uid() != my_uid {
+            return Err(format!("existing folder {} contains foreign-owned entry {:?}", path.display(), entry.file_name()));
+        }
         let name = entry.file_name();
         let Some(s) = name.to_str() else {
             return Err("existing state folder contains non-UTF-8 entries".into());
@@ -262,26 +289,64 @@ fn state_dir_has_no_foreign_files(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Inspect `path` via `statfs` + `statvfs` + write access + foreign-file checks for safe automatic SSD KV spillover.
+fn is_rope_non_plain(rope_env: Option<&str>) -> bool {
+    rope_env.map(str::trim).is_some_and(|v| !v.is_empty() && !v.eq_ignore_ascii_case("plain"))
+}
+
+/// Inspect `path` against `engine/runtime/state_root.h` rules (ownership, permissions, no symlink ancestors,
+/// non-system path, `statfs` local FS, `statvfs` free space) for safe automatic SSD KV spillover.
 pub fn probe_live_state_dir(path: &Path) -> Result<StateDirProbe, String> {
     if !path.is_absolute() {
         return Err("state directory path is not absolute".into());
     }
-    if let Ok(meta) = std::fs::symlink_metadata(path) {
-        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-            return Err(format!("{} is not a regular directory", path.display()));
-        }
-        state_dir_has_no_foreign_files(path)?;
+    if is_system_state_path(path) {
+        return Err(format!("{} is a system or home directory", path.display()));
     }
-    // Walk up to nearest existing ancestor and verify no symlinked parent or non-writable mount.
-    let mut probe = path;
-    while !probe.exists() {
-        let Some(parent) = probe.parent() else { break };
-        if parent == probe {
-            break;
+    // SAFETY: geteuid has no preconditions.
+    let my_uid = unsafe { libc::geteuid() };
+
+    // Walk every existing ancestor from leaf up to `/` so StateDisk::PrepareRoot will never reject it.
+    let mut nearest_existing: Option<&Path> = None;
+    for anc in path.ancestors() {
+        match std::fs::symlink_metadata(anc) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(format!("{} is a symlink", anc.display()));
+                }
+                if !meta.file_type().is_dir() {
+                    return Err(format!("{} is not a directory", anc.display()));
+                }
+                let uid = meta.uid();
+                let mode = meta.mode();
+                if anc == path {
+                    if uid != my_uid {
+                        return Err(format!("{} is owned by another user", anc.display()));
+                    }
+                    if (mode & 0o022) != 0 {
+                        return Err(format!("{} is writable by other users (mode {:04o})", anc.display(), mode & 0o7777));
+                    }
+                    state_dir_has_no_foreign_files(path, my_uid)?;
+                } else {
+                    if uid != my_uid && uid != 0 {
+                        return Err(format!("parent {} is owned by another user", anc.display()));
+                    }
+                    if (mode & 0o022) != 0 && (mode & 0o1000) == 0 {
+                        return Err(format!(
+                            "parent {} is writable by other users without sticky bit (mode {:04o})",
+                            anc.display(),
+                            mode & 0o7777
+                        ));
+                    }
+                }
+                if nearest_existing.is_none() {
+                    nearest_existing = Some(anc);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(format!("cannot inspect {}: {e}", anc.display())),
         }
-        probe = parent;
     }
+    let probe = nearest_existing.ok_or_else(|| format!("no existing ancestor for {}", path.display()))?;
     let cpath = CString::new(probe.as_os_str().as_bytes())
         .map_err(|_| format!("invalid path {}", probe.display()))?;
     // SAFETY: cpath is a valid NUL-terminated path.
@@ -342,6 +407,7 @@ pub fn prepare_serve_full(
     if flags.help_or_version {
         return Ok(PreparedServe { argv: out, set_ple_host: false, notes: vec![] });
     }
+    let offline_needs_no_update_check = flags.offline && !flags.no_update_check;
     let Some(idx) = ckpt_idx else {
         return Ok(PreparedServe { argv: out, set_ple_host: false, notes: vec![] });
     };
@@ -793,7 +859,8 @@ pub fn prepare_serve_full(
                     crate::rope::ROPE_NATIVE_POSITIONS
                 };
                 let rope_env = std::env::var("CRUCIBLE_ROPE_MODE").ok();
-                let yarn_blocked = crate::rope::state_dir_error(rope_env.as_deref(), eff_ctx, native_ctx).is_some();
+                let yarn_blocked = is_rope_non_plain(rope_env.as_deref())
+                    || crate::rope::state_dir_error(rope_env.as_deref(), eff_ctx, native_ctx).is_some();
                 if supports_disk_tier
                     && !flags.no_state_dir
                     && !flags.has_dflash
@@ -808,7 +875,11 @@ pub fn prepare_serve_full(
                                 "--state-dir".to_string(),
                                 state_path.to_string_lossy().into_owned(),
                             ];
-                            let mut eff_cap = parsed.int("state_disk_gib").map(|v| v as u64).unwrap_or(cap_gib);
+                            let mut eff_cap = parsed
+                                .int("state_disk_gib")
+                                .filter(|&v| v > 0)
+                                .map(|v| v as u64)
+                                .unwrap_or(cap_gib);
                             if parsed.int("state_disk_gib").is_none() {
                                 state_args.push("--state-disk-gib".into());
                                 state_args.push(cap_gib.to_string());
@@ -839,15 +910,25 @@ pub fn prepare_serve_full(
         }
     }
 
+    if offline_needs_no_update_check {
+        let insert_pos = usize::from(!out.is_empty());
+        out.insert(insert_pos, "--no-update-check".into());
+    }
     Ok(PreparedServe { argv: out, set_ple_host, notes })
 }
 
-fn reexec_after_update(exe_path: Option<&Path>, full_args: &[String]) {
-    let Some(exe) = exe_path else { return };
+fn reexec_after_update(exe_path: Option<&Path>, full_args: &[String]) -> i32 {
+    let Some(exe) = exe_path else {
+        eprintln!("crucible: updated successfully; re-exec skipped (binary path unavailable). Run the command again.");
+        return 1;
+    };
     if !exe.is_file() {
-        return;
+        eprintln!("crucible: updated successfully; re-exec skipped ({} missing). Run the command again.", exe.display());
+        return 1;
     }
     let mut cmd = std::process::Command::new(exe);
+    // One-shot guard prevents an update re-exec loop if version metadata lags.
+    cmd.env("CRUCIBLE_NO_UPDATE_CHECK", "1");
     if let Some(a0) = full_args.first() {
         cmd.arg0(a0);
     }
@@ -856,6 +937,7 @@ fn reexec_after_update(exe_path: Option<&Path>, full_args: &[String]) {
     }
     let err = cmd.exec();
     eprintln!("crucible: updated successfully; re-exec failed ({err}), run the command again.");
+    1
 }
 
 /// Entrypoint for `crucible serve`: runs zero-config pre-flight and enters `cli::native::serve`.
@@ -876,8 +958,7 @@ pub fn run_serve(argv: Vec<String>) -> i32 {
         );
         if matches!(outcome, PromptOutcome::Updated { .. }) {
             let full_args: Vec<String> = std::env::args().collect();
-            reexec_after_update(exe_before.as_deref(), &full_args);
-            return 0;
+            return reexec_after_update(exe_before.as_deref(), &full_args);
         }
     }
     let existing_ple = std::env::var("CRUCIBLE_PLE_HOST").ok();
@@ -945,8 +1026,7 @@ pub fn run_models(args: &[String]) -> i32 {
         );
         if matches!(outcome, PromptOutcome::Updated { .. }) {
             let full_args: Vec<String> = std::env::args().collect();
-            reexec_after_update(exe_before.as_deref(), &full_args);
-            return 0;
+            return reexec_after_update(exe_before.as_deref(), &full_args);
         }
     }
     let host = uma_fit::probe_host(Path::new("/proc"), Path::new("/sys"));
@@ -999,8 +1079,7 @@ pub fn run_list(args: &[String]) -> i32 {
         );
         if matches!(outcome, PromptOutcome::Updated { .. }) {
             let full_args: Vec<String> = std::env::args().collect();
-            reexec_after_update(exe_before.as_deref(), &full_args);
-            return 0;
+            return reexec_after_update(exe_before.as_deref(), &full_args);
         }
     }
     let cache_dir = hf_hub::default_hub_cache();
@@ -1122,13 +1201,13 @@ pub struct GuidedModelOpts<'a> {
 }
 
 /// Interactive or `--model`-driven Step 2 & Step 3 of `crucible setup`: select a fitting model and summarize safe defaults.
-/// Returns `Ok(Some(alias))` if a model was selected (and downloaded/verified), `Ok(None)` if skipped.
+/// Returns `Ok(Some((alias, snapshot_path)))` if a model was selected (and downloaded/verified), `Ok(None)` if skipped.
 pub fn run_guided_model_step<R: BufRead, W: Write>(
     opts: &GuidedModelOpts<'_>,
     reader: &mut R,
     writer: &mut W,
     mut pull_fn: impl FnMut(&hf_hub::RepoSpec) -> Result<PathBuf, String>,
-) -> Result<Option<String>, String> {
+) -> Result<Option<(String, PathBuf)>, String> {
     let picks = catalog::setup_picks(opts.host);
     let selected: Option<&'static catalog::CatalogEntry> = if let Some(raw) = opts.explicit_model {
         let Some(entry) = catalog::find_alias(raw) else {
@@ -1139,6 +1218,12 @@ pub fn run_guided_model_step<R: BufRead, W: Write>(
         Some(entry)
     } else if opts.is_tty {
         let _ = writeln!(writer, "\nStep 2: Choose a starter model for this {} machine:", opts.host.class.label());
+        if opts.host.class == MemoryClass::Small {
+            let _ = writeln!(
+                writer,
+                "Warning: this host has less than 88 GiB RAM; catalog models require 96 to 128 GB Strix Halo memory."
+            );
+        }
         for (idx, entry) in picks.iter().enumerate() {
             let cached = if catalog::entry_cached(entry, opts.cache_dir) { " [cached]" } else { "" };
             let _ = writeln!(
@@ -1154,22 +1239,27 @@ pub fn run_guided_model_step<R: BufRead, W: Write>(
         let _ = write!(writer, "Select [1-{}] or 's' to skip (default 1): ", picks.len());
         let _ = writer.flush();
         let mut line = String::new();
-        let _ = reader.by_ref().take(64).read_line(&mut line);
-        let ans = line.trim().to_ascii_lowercase();
-        if ans == "s" || ans == "skip" {
+        let nread = reader.by_ref().take(64).read_line(&mut line).unwrap_or(0);
+        if nread == 0 {
+            // EOF (Ctrl-D / closed stdin) skips safely instead of starting a large download.
             None
-        } else if ans.is_empty() {
-            picks.first().copied()
-        } else if let Ok(n) = ans.parse::<usize>() {
-            if n >= 1 && n <= picks.len() {
-                Some(picks[n - 1])
-            } else {
-                return Err(format!("selection {n} out of range (1..={})", picks.len()));
-            }
-        } else if let Some(entry) = catalog::find_alias(&ans) {
-            Some(entry)
         } else {
-            return Err(format!("unrecognized selection {ans:?}"));
+            let ans = line.trim().to_ascii_lowercase();
+            if ans == "s" || ans == "skip" {
+                None
+            } else if ans.is_empty() {
+                picks.first().copied()
+            } else if let Ok(n) = ans.parse::<usize>() {
+                if n >= 1 && n <= picks.len() {
+                    Some(picks[n - 1])
+                } else {
+                    return Err(format!("selection {n} out of range (1..={})", picks.len()));
+                }
+            } else if let Some(entry) = catalog::find_alias(&ans) {
+                Some(entry)
+            } else {
+                return Err(format!("unrecognized selection {ans:?}"));
+            }
         }
     } else {
         None
@@ -1180,8 +1270,9 @@ pub fn run_guided_model_step<R: BufRead, W: Write>(
         return Ok(None);
     };
 
-    if catalog::entry_cached(entry, opts.cache_dir) {
+    let snap_path = if let Some(cached_path) = hf_hub::cached_snapshot(&entry.repo_spec(), opts.cache_dir) {
         let _ = writeln!(writer, "Model '{}' ({}) is already cached.", entry.alias, entry.repo_display());
+        cached_path
     } else if opts.offline {
         return Err(format!(
             "model '{}' ({}) is not cached locally and --offline is set.",
@@ -1196,8 +1287,8 @@ pub fn run_guided_model_step<R: BufRead, W: Write>(
             entry.repo_display(),
             entry.disk_gb
         );
-        pull_fn(&entry.repo_spec())?;
-    }
+        pull_fn(&entry.repo_spec())?
+    };
 
     let _ = writeln!(writer, "\nStep 3: Safe host defaults summary:");
     let _ = writeln!(writer, "  - UMA auto-fit: sizes sessions and context for {} memory", opts.host.class.label());
@@ -1207,7 +1298,7 @@ pub fn run_guided_model_step<R: BufRead, W: Write>(
         "  - SSD KV cache: auto-enabled when >= 48 GiB free (cap <= 64 GiB, 16 GiB free floor, 300 GiB/day wear guard, 73 C NVMe thermal pause)"
     );
     let _ = writeln!(writer, "\nReady to serve:\n  crucible serve {}", entry.alias);
-    Ok(Some(entry.alias.to_string()))
+    Ok(Some((entry.alias.to_string(), snap_path)))
 }
 
 /// Entrypoint for `crucible setup [--check] [--dry-run] [--offline] [--model ALIAS] [--yes] [--dest DIR] [--pin-file PATH]`.
@@ -1281,8 +1372,7 @@ pub fn run_setup(args: &[String]) -> i32 {
         );
         if matches!(outcome, PromptOutcome::Updated { .. }) {
             let full_args: Vec<String> = std::env::args().collect();
-            reexec_after_update(exe_before.as_deref(), &full_args);
-            return 0;
+            return reexec_after_update(exe_before.as_deref(), &full_args);
         }
     }
 
@@ -1401,11 +1491,30 @@ pub fn run_setup(args: &[String]) -> i32 {
             }
         }
     };
+    if let Some(ref raw_model) = model_alias {
+        let Some(entry) = catalog::find_alias(raw_model) else {
+            eprintln!("crucible setup: unknown model alias {raw_model:?}. Run 'crucible models' to list supported aliases.");
+            return 2;
+        };
+        if dry_run {
+            let cached = catalog::entry_cached(entry, &hf_hub::default_hub_cache());
+            if cached {
+                println!("Dry run: model '{}' ({}) is already cached.", entry.alias, entry.repo_display());
+            } else {
+                println!(
+                    "Dry run: would download model '{}' ({}, ~{} GB).",
+                    entry.alias,
+                    entry.repo_display(),
+                    entry.disk_gb
+                );
+            }
+        }
+    }
     if dry_run || !rocm_ready {
         return 0;
     }
 
-    let is_tty = !yes && update_check::stdin_stderr_are_tty();
+    let is_tty = !yes && update_check::stdin_stdout_are_tty();
     if model_alias.is_none() && !is_tty {
         return 0;
     }
@@ -1433,16 +1542,26 @@ pub fn run_setup(args: &[String]) -> i32 {
             return 1;
         }
     };
-    if let Some(alias) = chosen {
+    if let Some((_alias, snap_path)) = chosen {
         if is_tty && !offline {
             let _ = write!(writer, "Start server now? [y/N] ");
             let _ = writer.flush();
             let mut ans = String::new();
-            let _ = reader.by_ref().take(64).read_line(&mut ans);
-            if matches!(ans.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+            let nread = reader.by_ref().take(64).read_line(&mut ans).unwrap_or(0);
+            if nread > 0 && matches!(ans.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
                 drop(reader);
                 drop(writer);
-                return run_serve(vec!["crucible".into(), alias]);
+                // Re-exec `crucible serve <snapshot_path>` so bin/crucible.rs runs private ROCm re-exec
+                // and server allocator setup, and avoids colliding with any local dir named like the alias.
+                if let Ok(exe) = std::env::current_exe() {
+                    let err = std::process::Command::new(&exe)
+                        .arg("serve")
+                        .arg(&snap_path)
+                        .exec();
+                    eprintln!("crucible setup: failed to exec {} serve: {err}", exe.display());
+                    return 1;
+                }
+                return run_serve(vec!["crucible".into(), snap_path.to_string_lossy().into_owned()]);
             }
         }
     }
@@ -1510,7 +1629,7 @@ pub fn run_pull(args: &[String]) -> i32 {
         eprintln!("usage: crucible pull <alias | org/repo[@rev]> [--offline] [--limit-rate RATE] [--force-space]");
         return 2;
     };
-    let Some((spec, catalog_entry)) = catalog::resolve_model_spec(&raw) else {
+    let Some((spec, catalog_entry)) = catalog::resolve_pull_spec(&raw) else {
         eprintln!(
             "crucible pull: invalid model alias or repo spec {raw:?} (run 'crucible models' or pass <org>/<repo>[@<rev>])"
         );
@@ -1937,6 +2056,30 @@ mod tests {
         let prep_exp = prepare_serve_full(&argv_exp, None, &host_128, &HfOptions::default(), &MtpFetchOptions::default(), Some(&p_500)).unwrap();
         assert_eq!(prep_exp.argv.iter().filter(|a| a.as_str() == "--state-dir").count(), 1);
 
+        // 7. H2: --offline appends --no-update-check so NativeStartup never contacts GitHub.
+        let argv_off = ["crucible", "--no-auto-mtp", "--offline", dir.to_str().unwrap()].map(String::from);
+        let prep_off = prepare_serve_full(&argv_off, None, &host_128, &HfOptions::default(), &MtpFetchOptions::default(), Some(&p_500)).unwrap();
+        assert!(prep_off.argv.iter().any(|a| a == "--no-update-check"), "{:?}", prep_off.argv);
+
+        // 8. H4: probe_live_state_dir rejects system dirs, symlink ancestors, and world-writable non-sticky parents;
+        // non-plain CRUCIBLE_ROPE_MODE (e.g. auto:2 on Qwen4) blocks auto state-dir.
+        assert!(is_rope_non_plain(Some("auto:2")));
+        assert!(is_rope_non_plain(Some("yarn:4")));
+        assert!(!is_rope_non_plain(Some("plain")));
+        assert!(!is_rope_non_plain(None));
+        assert!(probe_live_state_dir(Path::new("/var/lib/crucible/states")).is_err());
+        let probe_tmp = std::env::temp_dir().join(format!("crucible-zc-probe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&probe_tmp);
+        let open_parent = probe_tmp.join("open");
+        std::fs::create_dir_all(&open_parent).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&open_parent, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(probe_live_state_dir(&open_parent.join("states")).is_err());
+        let sym_parent = probe_tmp.join("sym-parent");
+        std::os::unix::fs::symlink(probe_tmp.join("missing-target"), &sym_parent).unwrap();
+        assert!(probe_live_state_dir(&sym_parent.join("states")).is_err());
+        let _ = std::fs::remove_dir_all(&probe_tmp);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1984,10 +2127,32 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(chosen.as_deref(), Some("qwen4"));
+        assert_eq!(chosen.as_ref().map(|(a, _)| a.as_str()), Some("qwen4"));
+        assert_eq!(chosen.as_ref().map(|(_, p)| p.as_path()), Some(cache_dir.join("fake-snap").as_path()));
         assert_eq!(pulled.as_deref(), Some("ProCreations/Qwen4-35B-A3B-EXL3-4.5bpw"));
         let txt = String::from_utf8(out).unwrap();
         assert!(txt.contains("crucible serve qwen4") && txt.contains("73 C NVMe thermal pause"), "{txt}");
+
+        // EOF on stdin (Ctrl-D) skips cleanly without downloading pick #1 (M4 regression).
+        let mut out_eof = Vec::new();
+        let mut pulled_eof = false;
+        let chosen_eof = run_guided_model_step(
+            &GuidedModelOpts {
+                host: &host_128,
+                cache_dir: &cache_dir,
+                explicit_model: None,
+                is_tty: true,
+                offline: false,
+            },
+            &mut std::io::Cursor::new(b"".as_slice()),
+            &mut out_eof,
+            |_| {
+                pulled_eof = true;
+                Ok(cache_dir.join("never"))
+            },
+        )
+        .unwrap();
+        assert!(chosen_eof.is_none() && !pulled_eof);
 
         let _ = std::fs::remove_dir_all(&root);
     }

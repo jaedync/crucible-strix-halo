@@ -263,6 +263,7 @@ pub fn find_alias(raw: &str) -> Option<&'static CatalogEntry> {
 }
 
 /// Resolve either a short catalog alias or `<org>/<repo>[@<rev>]` when `raw` does not refer to an existing local path.
+/// Used by `crucible serve` so local directories take precedence over catalog aliases.
 pub fn resolve_model_spec(raw: &str) -> Option<(RepoSpec, Option<&'static CatalogEntry>)> {
     if raw.is_empty()
         || raw.starts_with('/')
@@ -273,11 +274,21 @@ pub fn resolve_model_spec(raw: &str) -> Option<(RepoSpec, Option<&'static Catalo
     {
         return None;
     }
+    resolve_pull_spec(raw)
+}
+
+/// Resolve a short catalog alias or `<org>/<repo>[@<rev>]` for `crucible pull` regardless of local working directory names.
+pub fn resolve_pull_spec(raw: &str) -> Option<(RepoSpec, Option<&'static CatalogEntry>)> {
+    if raw.is_empty() || raw.starts_with('/') || raw.starts_with("./") || raw.starts_with("../") || raw.starts_with('~')
+    {
+        return None;
+    }
     if let Some(entry) = find_alias(raw) {
         return Some((entry.repo_spec(), Some(entry)));
     }
     hf_hub::parse_repo_spec(raw).map(|spec| {
-        let matched = CATALOG.iter().find(|e| e.repo.eq_ignore_ascii_case(&spec.repo_id()) && e.revision == spec.revision);
+        let matched =
+            CATALOG.iter().find(|e| e.repo.eq_ignore_ascii_case(&spec.repo_id()) && e.revision == spec.revision);
         (spec, matched)
     })
 }
@@ -287,7 +298,7 @@ pub fn setup_picks(host: &HostMemory) -> Vec<&'static CatalogEntry> {
     let mut picks = Vec::new();
     for entry in CATALOG {
         let is_pick = match host.class {
-            MemoryClass::Mid96G => {
+            MemoryClass::Mid96G | MemoryClass::Small => {
                 (entry.default_pick && entry.min_ram_gb <= 96) || entry.alias == "flash-next-96g"
             }
             _ => entry.default_pick,
@@ -528,7 +539,7 @@ fn collect_refs(refs_root: &Path) -> BTreeMap<String, Vec<String>> {
 fn parse_hf_model_dir_name(name: &str) -> Option<String> {
     let rest = name.strip_prefix("models--")?;
     let (org, repo) = rest.split_once("--")?;
-    if org.is_empty() || repo.is_empty() || repo.contains("--") {
+    if org.is_empty() || repo.is_empty() {
         return None;
     }
     Some(format!("{org}/{repo}"))
@@ -700,19 +711,19 @@ pub fn render_list(checkpoints: &[LocalCheckpoint], cache_dir: &Path, as_json: b
     if checkpoints.is_empty() {
         return format!(
             "No cached Crucible checkpoints in {}.\nRun 'crucible models' to view supported models, or 'crucible pull qwen4' to download one.",
-            cache_dir.display()
+            hf_hub::sanitize_terminal_str(&cache_dir.to_string_lossy())
         );
     }
     let headers = ["MODEL", "FAMILY", "SIZE", "STATUS", "MODIFIERS"];
     let mut rows: Vec<[String; 5]> = Vec::with_capacity(checkpoints.len());
     for c in checkpoints {
         let status = match &c.detail {
-            Some(d) => format!("{} ({d})", c.status),
+            Some(d) => format!("{} ({})", c.status, hf_hub::sanitize_terminal_str(d)),
             None => c.status.to_string(),
         };
         let mods = if c.modifiers.is_empty() { "-".into() } else { c.modifiers.join(", ") };
         rows.push([
-            c.source.clone(),
+            hf_hub::sanitize_terminal_str(&c.source),
             c.family.clone(),
             format_bytes_gb(c.size_bytes),
             status,
@@ -943,6 +954,19 @@ mod tests {
         let json_s = render_list(&items, &cache, true);
         let doc = pyjson::loads(&json_s).unwrap();
         assert_eq!(doc.get("checkpoints").and_then(Value::as_list).unwrap().len(), 3);
+
+        // H7: resolve_pull_spec resolves alias even when a local directory matches the alias name.
+        assert_eq!(resolve_pull_spec("qwen4").unwrap().0.repo_id(), "ProCreations/Qwen4-35B-A3B-EXL3-4.5bpw");
+        // L4: Hugging Face repos containing `--` in repo name are preserved.
+        assert_eq!(parse_hf_model_dir_name("models--org--foo--bar").as_deref(), Some("org/foo--bar"));
+        // M10: MemoryClass::Small excludes 128 GB and 328 GB models from starter picks.
+        let small = HostMemory {
+            mem_total_kb: Some(40 * 1024 * 1024),
+            mem_available_kb: Some(20 * 1024 * 1024),
+            kfd_gfx: vec![],
+            class: MemoryClass::Small,
+        };
+        assert!(setup_picks(&small).iter().all(|e| e.min_ram_gb <= 96));
 
         let _ = fs::remove_dir_all(&root);
     }

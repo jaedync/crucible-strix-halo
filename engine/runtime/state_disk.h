@@ -199,94 +199,117 @@ struct StateDiskStats {
   uint64_t blocks_written = 0, blocks_shared = 0, pruned = 0;
   uint64_t branch_checks = 0;  // branch (prefix) checks under the lock: the eviction work that tests count
 };
-// Parse an NVMe controller name ("nvme0") from a block device name ("nvme0n1p2" -> "nvme0").
+// Parse an NVMe controller name ("nvme0") from a block device name ("nvme0n1p2" or multipath "nvme0c0n1" -> "nvme0").
 inline std::string NvmeControllerName(std::string_view dev) {
   if (dev.size() < 5 || !dev.starts_with("nvme")) return {};
   size_t i = 4;
   while (i < dev.size() && dev[i] >= '0' && dev[i] <= '9') ++i;
   if (i == 4) return {};
-  if (i < dev.size() && dev[i] != 'n') return {};
+  if (i < dev.size() && dev[i] != 'n' && dev[i] != 'c') return {};
   return std::string(dev.substr(0, i));
 }
 // Read the highest valid NVMe hwmon temperature (Celsius) under sysfs_root/class/nvme for `controllers` (or all nvme*
 // controllers when `controllers` is empty). Strictly read-only, non-privileged, never throws.
 inline std::optional<int> ReadNvmeTempFromSysfs(const std::filesystem::path& sysfs_root,
-                                                const std::vector<std::string>& controllers = {}) {
-  std::error_code ec;
-  const auto nvme_root = sysfs_root / "class/nvme";
-  if (!std::filesystem::is_directory(nvme_root, ec)) return std::nullopt;
-  std::vector<std::filesystem::path> dirs;
-  if (!controllers.empty()) {
-    for (const auto& ctrl : controllers) {
-      const auto p = nvme_root / ctrl;
-      if (std::filesystem::is_directory(p, ec)) dirs.push_back(p);
-    }
-  } else {
-    for (const auto& item : std::filesystem::directory_iterator(nvme_root, ec)) {
-      const std::string name = item.path().filename().string();
-      if (name.starts_with("nvme") && item.is_directory(ec)) dirs.push_back(item.path());
-    }
-  }
-  std::optional<int> max_c;
-  const auto scan_hwmon = [&](const std::filesystem::path& hdir) {
-    std::error_code hec;
-    for (const auto& entry : std::filesystem::directory_iterator(hdir, hec)) {
-      const std::string name = entry.path().filename().string();
-      if (!name.starts_with("temp") || !name.ends_with("_input")) continue;
-      std::ifstream in(entry.path());
-      long long millic = 0;
-      if (!(in >> millic) || millic <= 0 || millic >= 200000) continue;
-      const int c = int(millic / 1000);
-      if (!max_c || c > *max_c) max_c = c;
-    }
-  };
-  for (const auto& cdir : dirs) {
-    std::error_code cec;
-    for (const auto& item : std::filesystem::directory_iterator(cdir, cec)) {
-      const std::string name = item.path().filename().string();
-      if (name == "hwmon" && item.is_directory(cec)) {
-        std::error_code sec;
-        for (const auto& sub : std::filesystem::directory_iterator(item.path(), sec))
-          if (sub.path().filename().string().starts_with("hwmon") && sub.is_directory(sec)) scan_hwmon(sub.path());
-      } else if (name.starts_with("hwmon") && item.is_directory(cec)) {
-        scan_hwmon(item.path());
+                                                const std::vector<std::string>& controllers = {}) noexcept {
+  try {
+    std::error_code ec;
+    const auto nvme_root = sysfs_root / "class/nvme";
+    if (!std::filesystem::is_directory(nvme_root, ec)) return std::nullopt;
+    std::vector<std::filesystem::path> dirs;
+    if (!controllers.empty()) {
+      for (const auto& ctrl : controllers) {
+        const auto p = nvme_root / ctrl;
+        if (std::filesystem::is_directory(p, ec)) dirs.push_back(p);
+      }
+    } else {
+      for (auto it = std::filesystem::directory_iterator(nvme_root, ec);
+           !ec && it != std::filesystem::directory_iterator(); it.increment(ec)) {
+        const std::string name = it->path().filename().string();
+        if (name.starts_with("nvme") && it->is_directory(ec)) dirs.push_back(it->path());
       }
     }
+    std::optional<int> max_c;
+    const auto scan_hwmon = [&](const std::filesystem::path& hdir) {
+      std::error_code hec;
+      for (auto it = std::filesystem::directory_iterator(hdir, hec);
+           !hec && it != std::filesystem::directory_iterator(); it.increment(hec)) {
+        const std::string name = it->path().filename().string();
+        if (!name.starts_with("temp") || !name.ends_with("_input")) continue;
+        std::ifstream in(it->path());
+        long long millic = 0;
+        if (!(in >> millic) || millic <= 0 || millic >= 200000) continue;
+        const int c = int(millic / 1000);
+        if (!max_c || c > *max_c) max_c = c;
+      }
+    };
+    for (const auto& cdir : dirs) {
+      std::error_code cec;
+      for (auto it = std::filesystem::directory_iterator(cdir, cec);
+           !cec && it != std::filesystem::directory_iterator(); it.increment(cec)) {
+        const std::string name = it->path().filename().string();
+        if (name == "hwmon" && it->is_directory(cec)) {
+          std::error_code sec;
+          for (auto sit = std::filesystem::directory_iterator(it->path(), sec);
+               !sec && sit != std::filesystem::directory_iterator(); sit.increment(sec))
+            if (sit->path().filename().string().starts_with("hwmon") && sit->is_directory(sec)) scan_hwmon(sit->path());
+        } else if (name.starts_with("hwmon") && it->is_directory(cec)) {
+          scan_hwmon(it->path());
+        }
+      }
+    }
+    return max_c;
+  } catch (...) {
+    return std::nullopt;
   }
-  return max_c;
 }
 // Resolve backing NVMe controller(s) for `dir` via /sys/dev/block/<maj>:<min> and read max hwmon temperature.
+// When the backing block device resolves cleanly and has no NVMe controller (e.g. SATA/USB), returns nullopt
+// rather than false-positiving on an unrelated hot NVMe drive.
 inline std::optional<int> ReadNvmeTempCelsius(const std::filesystem::path& dir,
-                                              const std::filesystem::path& sysfs_root = "/sys") {
-  std::vector<std::string> controllers;
-  struct stat info{};
-  if (::stat(dir.c_str(), &info) == 0 && major(info.st_dev) != 0) {
-    std::error_code ec;
-    const auto link = sysfs_root / "dev/block" /
-                      (std::to_string(major(info.st_dev)) + ":" + std::to_string(minor(info.st_dev)));
-    const auto real = std::filesystem::canonical(link, ec);
-    if (!ec) {
-      std::set<std::string> seen;
-      std::deque<std::pair<std::string, int>> queue;
-      queue.emplace_back(real.filename().string(), 0);
-      while (!queue.empty()) {
-        auto [blk, depth] = std::move(queue.front());
-        queue.pop_front();
-        if (blk.empty() || depth > 8 || !seen.insert(blk).second) continue;
-        if (const std::string ctrl = NvmeControllerName(blk); !ctrl.empty()) {
-          if (std::find(controllers.begin(), controllers.end(), ctrl) == controllers.end()) controllers.push_back(ctrl);
-          continue;
-        }
-        const auto slaves = sysfs_root / "class/block" / blk / "slaves";
-        std::error_code sec;
-        if (std::filesystem::is_directory(slaves, sec)) {
-          for (const auto& s : std::filesystem::directory_iterator(slaves, sec))
-            queue.emplace_back(s.path().filename().string(), depth + 1);
+                                              const std::filesystem::path& sysfs_root = "/sys") noexcept {
+  try {
+    std::vector<std::string> controllers;
+    bool resolved_block_dev = false;
+    struct stat info{};
+    if (::stat(dir.c_str(), &info) == 0 && major(info.st_dev) != 0) {
+      std::error_code ec;
+      const auto link = sysfs_root / "dev/block" /
+                        (std::to_string(major(info.st_dev)) + ":" + std::to_string(minor(info.st_dev)));
+      const auto real = std::filesystem::canonical(link, ec);
+      if (!ec) {
+        resolved_block_dev = true;
+        std::set<std::string> seen;
+        std::deque<std::pair<std::string, int>> queue;
+        const auto enqueue_slaves = [&](const std::filesystem::path& slaves_dir, int next_depth) {
+          std::error_code sec;
+          if (!std::filesystem::is_directory(slaves_dir, sec)) return;
+          for (auto it = std::filesystem::directory_iterator(slaves_dir, sec);
+               !sec && it != std::filesystem::directory_iterator(); it.increment(sec))
+            queue.emplace_back(it->path().filename().string(), next_depth);
+        };
+        queue.emplace_back(real.filename().string(), 0);
+        // For partitions on MD/DM (e.g. md0p1, dm-0p1), slaves live under the parent whole-disk sysfs node.
+        const auto parent_name = real.parent_path().filename().string();
+        if (!parent_name.empty() && parent_name != "block") queue.emplace_back(parent_name, 0);
+        while (!queue.empty()) {
+          auto [blk, depth] = std::move(queue.front());
+          queue.pop_front();
+          if (blk.empty() || depth > 8 || !seen.insert(blk).second) continue;
+          if (const std::string ctrl = NvmeControllerName(blk); !ctrl.empty()) {
+            if (std::find(controllers.begin(), controllers.end(), ctrl) == controllers.end())
+              controllers.push_back(ctrl);
+            continue;
+          }
+          enqueue_slaves(sysfs_root / "class/block" / blk / "slaves", depth + 1);
         }
       }
     }
+    if (resolved_block_dev && controllers.empty()) return std::nullopt;
+    return ReadNvmeTempFromSysfs(sysfs_root, controllers);
+  } catch (...) {
+    return std::nullopt;
   }
-  return ReadNvmeTempFromSysfs(sysfs_root, controllers);
 }
 // The local calendar day, as YYYY-MM-DD.
 inline std::string StateToday() {

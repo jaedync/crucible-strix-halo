@@ -2099,8 +2099,22 @@ void ThermalGuard() {
   assert(ReadNvmeTempFromSysfs(fake_sysfs, {"nvme0"}) == std::optional<int>{74});
   assert(!ReadNvmeTempFromSysfs(fake_sysfs, {"nvme9"}).has_value());
   assert(NvmeControllerName("nvme0n1p2") == "nvme0");
+  assert(NvmeControllerName("nvme0c0n1") == "nvme0");
   assert(NvmeControllerName("nvme12n1") == "nvme12");
   assert(NvmeControllerName("sda1").empty());
+  // Non-NVMe backing block device must not false-positive on an unrelated hot NVMe controller (M9 regression).
+  {
+    struct stat st{};
+    if (::stat(fake_sysfs.c_str(), &st) == 0 && major(st.st_dev) != 0) {
+      const std::string dev_key = std::to_string(major(st.st_dev)) + ":" + std::to_string(minor(st.st_dev));
+      const fs::path sata_node = fake_sysfs / "devices/pci0/ata1/block/sda/sda1";
+      fs::create_directories(sata_node);
+      fs::create_directories(fake_sysfs / "dev/block");
+      fs::create_symlink(sata_node, fake_sysfs / "dev/block" / dev_key);
+      // nvme0 is 74 C above, but fake_sysfs resolves to SATA sda1 -> must return nullopt.
+      assert(!ReadNvmeTempCelsius(fake_sysfs, fake_sysfs).has_value());
+    }
+  }
   fs::remove_all(fake_sysfs);
 
   // Runtime guard: >= 73 C skips background spills, keeps reads working, caches polls, resumes < 73 C.

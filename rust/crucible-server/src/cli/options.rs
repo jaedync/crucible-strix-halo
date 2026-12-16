@@ -150,7 +150,7 @@ fn actions() -> Vec<Action> {
             default: Arg::Bool(false),
             default_is_str: false,
             metavar: None,
-            help: Some("Do not ask GitHub for a newer release at start. CRUCIBLE_NO_UPDATE_CHECK=1 does the same. The check is a notice only: it never updates anything.".into()),
+            help: Some("Do not ask GitHub for a newer release at start. CRUCIBLE_NO_UPDATE_CHECK=1 does the same.".into()),
             required: false,
         },
         Action {

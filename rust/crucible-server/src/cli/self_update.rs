@@ -3,14 +3,14 @@
 use super::hf_hub::{self, DownloadProgress};
 use super::http_fetch::{build_agent, build_metadata_agent, get_bytes, hex_digest, stream_to_writer_with, TransferHooks};
 use super::update_check::{self, is_valid_release_tag, SemVer, DEFAULT_RELEASES_API_URL};
-use crucible_chat::pyjson;
+use crucible_chat::pyjson::{self, Duplicates, LoadOptions};
 use crucible_chat::{Dict, Value};
-use flate2::read::GzDecoder;
+use flate2::bufread::GzDecoder;
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, Read, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::collections::{BTreeMap, HashMap};
+use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -32,6 +32,7 @@ pub const EXIT_OK: i32 = 0;
 pub const EXIT_FAILED: i32 = 1;
 pub const EXIT_USAGE: i32 = 2;
 pub const EXIT_ROLLED_BACK: i32 = 4;
+pub const EXIT_ROLLBACK_FAILED: i32 = 5;
 
 /// Expected release archive filename for `tag`.
 pub fn asset_name(tag: &str) -> String {
@@ -73,116 +74,6 @@ pub fn is_valid_member_name(name: &str) -> bool {
     !fam.is_empty() && fam.len() <= 32 && fam.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
 }
 
-/// Reject duplicate object keys anywhere in a JSON document (mirrors Python `object_pairs_hook=_unique`).
-fn reject_duplicate_json_keys(text: &str) -> Result<(), String> {
-    #[derive(Clone, Copy)]
-    enum Container {
-        Object { expect_key: bool },
-        Array,
-    }
-    let bytes = text.as_bytes();
-    let mut i = 0usize;
-    let mut stack: Vec<(Container, HashSet<String>)> = Vec::new();
-
-    let parse_str = |bytes: &[u8], start: usize| -> Result<(String, usize), String> {
-        let mut j = start + 1;
-        let mut out = String::new();
-        while j < bytes.len() {
-            match bytes[j] {
-                b'"' => return Ok((out, j + 1)),
-                b'\\' => {
-                    j += 1;
-                    if j >= bytes.len() {
-                        return Err("unterminated JSON string escape".into());
-                    }
-                    match bytes[j] {
-                        b'"' => out.push('"'),
-                        b'\\' => out.push('\\'),
-                        b'/' => out.push('/'),
-                        b'b' => out.push('\x08'),
-                        b'f' => out.push('\x0c'),
-                        b'n' => out.push('\n'),
-                        b'r' => out.push('\r'),
-                        b't' => out.push('\t'),
-                        b'u' => {
-                            if j + 4 >= bytes.len() {
-                                return Err("truncated unicode escape in JSON".into());
-                            }
-                            let hex = std::str::from_utf8(&bytes[j + 1..j + 5])
-                                .map_err(|_| "invalid unicode escape in JSON".to_string())?;
-                            let code = u32::from_str_radix(hex, 16)
-                                .map_err(|_| "invalid hex in JSON unicode escape".to_string())?;
-                            out.push(char::from_u32(code).unwrap_or('\u{FFFD}'));
-                            j += 4;
-                        }
-                        _ => return Err("unsupported JSON escape".into()),
-                    }
-                    j += 1;
-                }
-                b => {
-                    out.push(b as char);
-                    j += 1;
-                }
-            }
-        }
-        Err("unterminated JSON string".into())
-    };
-
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b.is_ascii_whitespace() {
-            i += 1;
-            continue;
-        }
-        match b {
-            b'{' => {
-                stack.push((Container::Object { expect_key: true }, HashSet::new()));
-                i += 1;
-            }
-            b'}' => {
-                stack.pop();
-                i += 1;
-            }
-            b'[' => {
-                stack.push((Container::Array, HashSet::new()));
-                i += 1;
-            }
-            b']' => {
-                stack.pop();
-                i += 1;
-            }
-            b',' => {
-                if let Some((Container::Object { expect_key }, _)) = stack.last_mut() {
-                    *expect_key = true;
-                }
-                i += 1;
-            }
-            b':' => {
-                if let Some((Container::Object { expect_key }, _)) = stack.last_mut() {
-                    *expect_key = false;
-                }
-                i += 1;
-            }
-            b'"' => {
-                let (s, next_i) = parse_str(bytes, i)?;
-                if let Some((Container::Object { expect_key }, seen)) = stack.last_mut() {
-                    if *expect_key {
-                        if !seen.insert(s) {
-                            return Err("duplicate key in release manifest".into());
-                        }
-                        *expect_key = false;
-                    }
-                }
-                i = next_i;
-            }
-            _ => {
-                i += 1;
-            }
-        }
-    }
-    Ok(())
-}
-
 /// Validated `manifest.json` from a schema-2 release bundle.
 #[derive(Clone, Debug)]
 pub struct VerifiedManifest {
@@ -192,11 +83,13 @@ pub struct VerifiedManifest {
     pub members: BTreeMap<String, (u64, String)>,
 }
 
-/// Strictly validate `manifest.json` against schema v2 rules (`tag`, `arch`, `rocm_series`, `dirty=0`, member hashes).
+/// Strictly validate `manifest.json` against schema v2 rules (`tag`, `arch`, `rocm_series`, `dirty=0`, member hashes,
+/// and no duplicate JSON object keys via `pyjson::loads_with(..., Duplicates::Refuse)`).
 pub fn parse_and_validate_manifest(bytes: &[u8], expected_tag: &str) -> Result<VerifiedManifest, String> {
     let text = std::str::from_utf8(bytes).map_err(|_| "manifest.json is not valid UTF-8".to_string())?;
-    reject_duplicate_json_keys(text)?;
-    let Value::Dict(doc) = pyjson::loads(text).map_err(|e| format!("invalid manifest.json: {e}"))? else {
+    let load_opts = LoadOptions { duplicates: Duplicates::Refuse, finite_only: true, replace_surrogates: false };
+    let Value::Dict(doc) = pyjson::loads_with(text, load_opts).map_err(|e| format!("invalid manifest.json: {e}"))?
+    else {
         return Err("manifest.json must be a JSON object".into());
     };
     if !matches!(doc.get("schema_version"), Some(Value::Int(2))) {
@@ -312,7 +205,7 @@ pub fn verify_and_extract_bundle(
     stage_dir: &Path,
 ) -> Result<VerifiedManifest, String> {
     let file = File::open(archive_path).map_err(|e| format!("open {} failed: {e}", archive_path.display()))?;
-    let mut gz = GzDecoder::new(file);
+    let mut gz = GzDecoder::new(BufReader::new(file));
     let mut actual: HashMap<String, (u64, String)> = HashMap::new();
     let mut manifest: Option<VerifiedManifest> = None;
     let mut total_unpacked: u64 = 0;
@@ -386,7 +279,7 @@ pub fn verify_and_extract_bundle(
                 out.write_all(&buf[..got]).map_err(|e| format!("write staged {name} failed: {e}"))?;
                 rem -= got as u64;
             }
-            out.flush().map_err(|e| format!("flush staged {name} failed: {e}"))?;
+            out.sync_all().map_err(|e| format!("sync staged {name} failed: {e}"))?;
             let _ = fs::set_permissions(&dest, fs::Permissions::from_mode(0o755));
             actual.insert(name.to_string(), (size, hex_digest(&hasher.finalize())));
         }
@@ -416,6 +309,12 @@ pub fn verify_and_extract_bundle(
         || tail.iter().any(|&b| b != 0)
     {
         return Err("unexpected trailing data or invalid end of release archive".into());
+    }
+    // Reject trailing bytes or a concatenated second gzip stream after the single release gzip member.
+    let mut inner = gz.into_inner();
+    let mut extra = [0u8; 1];
+    if inner.read(&mut extra).map_err(|e| format!("read archive EOF failed: {e}"))? != 0 {
+        return Err("unexpected trailing bytes after gzip stream in release archive".into());
     }
 
     let manifest = manifest.ok_or_else(|| "release archive missing manifest.json".to_string())?;
@@ -473,13 +372,12 @@ pub fn detect_install_layout(exe_path: &Path) -> Result<InstallLayout, String> {
 
     let sibling_lib = exe_dir.join("lib");
     let release_json = exe_dir.join("engine/release.json");
-    let has_bundle_plugins = CORE_FAMILIES.iter().any(|f| sibling_lib.join(format!("libcrucible_{f}.so")).is_file());
     let has_flat_plugins = CORE_FAMILIES.iter().any(|f| exe_dir.join(format!("libcrucible_{f}.so")).is_file());
 
-    // Source checkout `<repo>/build/crucible` without a bundle record or bundled plugins.
+    // Source checkout `<repo>/build/crucible` without a release bundle record (even if plugins were built from source).
     if exe_dir.file_name().and_then(|n| n.to_str()) == Some("build") {
         if let Some(repo) = exe_dir.parent() {
-            if repo.join(".git").exists() && !release_json.is_file() && !has_bundle_plugins {
+            if repo.join(".git").exists() && !release_json.is_file() {
                 return Ok(InstallLayout::SourceCheckout { exe_path: exe_path.to_path_buf() });
             }
         }
@@ -544,8 +442,10 @@ impl UpdateConfig {
 
 fn run_binary_self_test(bin_path: &Path, plugin_dir: &Path, expected_tag: &str) -> Result<(), String> {
     let want_ver = expected_tag.strip_prefix('v').unwrap_or(expected_tag);
+    // Isolate from any ambient CRUCIBLE_ROOT/VERSION so --version tests the staged binary's own embedded version.
     let ver_out = Command::new(bin_path)
         .arg("--version")
+        .env("CRUCIBLE_ROOT", "/nonexistent-crucible-root")
         .env("CRUCIBLE_NO_UPDATE_CHECK", "1")
         .output()
         .map_err(|e| format!("self-test '{} --version' failed to run: {e}", bin_path.display()))?;
@@ -553,14 +453,14 @@ fn run_binary_self_test(bin_path: &Path, plugin_dir: &Path, expected_tag: &str) 
         return Err(format!("self-test '{} --version' exited {}", bin_path.display(), ver_out.status));
     }
     let ver_stdout = String::from_utf8_lossy(&ver_out.stdout);
-    if !ver_stdout.contains(want_ver) {
-        return Err(format!(
-            "self-test version mismatch: expected {want_ver:?}, got {:?}",
-            ver_stdout.trim()
-        ));
+    let trimmed = ver_stdout.trim();
+    let expected_line = format!("crucible {want_ver}");
+    if trimmed != expected_line && trimmed != want_ver {
+        return Err(format!("self-test version mismatch: expected {expected_line:?}, got {trimmed:?}"));
     }
     let chk_out = Command::new(bin_path)
         .args(["setup", "--check"])
+        .env("CRUCIBLE_ROOT", "/nonexistent-crucible-root")
         .env("CRUCIBLE_PLUGIN_DIR", plugin_dir)
         .env("CRUCIBLE_NO_UPDATE_CHECK", "1")
         .output()
@@ -582,39 +482,78 @@ fn prev_path(path: &Path) -> PathBuf {
     path.with_file_name(name)
 }
 
-fn replace_file_atomic(src: &Path, dst: &Path) -> Result<(), String> {
-    if fs::rename(src, dst).is_ok() {
-        return Ok(());
+fn sync_parent_dir(path: &Path) {
+    if let Some(parent) = path.parent() {
+        if let Ok(dir) = File::open(parent) {
+            let _ = dir.sync_all();
+        }
     }
-    // Cross-device fallback (e.g. plugin_dir on a separate mount): copy to sibling temp in dst's dir, then rename.
+}
+
+fn copy_file_atomic(src: &Path, dst: &Path, mode: u32) -> Result<(), String> {
     let parent = dst.parent().ok_or_else(|| format!("destination {} has no parent", dst.display()))?;
     let tmp = parent.join(format!(
-        ".{}.new.{}",
+        ".{}.tmp.{}",
         dst.file_name().and_then(|s| s.to_str()).unwrap_or("crucible"),
         std::process::id()
     ));
     let _ = fs::remove_file(&tmp);
-    fs::copy(src, &tmp).map_err(|e| format!("copy {} -> {} failed: {e}", src.display(), tmp.display()))?;
-    let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755));
+    let mut reader = File::open(src).map_err(|e| format!("open {} failed: {e}", src.display()))?;
+    let mut writer = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .mode(mode)
+        .open(&tmp)
+        .map_err(|e| format!("create {} failed: {e}", tmp.display()))?;
+    if let Err(e) = std::io::copy(&mut reader, &mut writer) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("copy {} -> {} failed: {e}", src.display(), tmp.display()));
+    }
+    if let Err(e) = writer.sync_all() {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("sync {} failed: {e}", tmp.display()));
+    }
+    drop(writer);
+    let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(mode));
     fs::rename(&tmp, dst).map_err(|e| {
         let _ = fs::remove_file(&tmp);
         format!("rename {} -> {} failed: {e}", tmp.display(), dst.display())
     })?;
+    sync_parent_dir(dst);
+    Ok(())
+}
+
+fn replace_file_atomic(src: &Path, dst: &Path, mode: u32) -> Result<(), String> {
+    if fs::rename(src, dst).is_ok() {
+        sync_parent_dir(dst);
+        return Ok(());
+    }
+    // Cross-device fallback (e.g. plugin_dir on a separate mount): copy to sibling temp with O_NOFOLLOW, sync, rename.
+    copy_file_atomic(src, dst, mode)?;
     let _ = fs::remove_file(src);
     Ok(())
 }
 
-fn rollback_files(backups: &[(PathBuf, PathBuf)], created: &[PathBuf], log: &mut dyn FnMut(&str)) {
+fn rollback_files(backups: &[(PathBuf, PathBuf, u32)], created: &[PathBuf], log: &mut dyn FnMut(&str)) -> bool {
+    let mut all_ok = true;
     for path in created {
-        let _ = fs::remove_file(path);
-    }
-    for (live, bak) in backups.iter().rev() {
-        if bak.exists() {
-            if let Err(e) = replace_file_atomic(bak, live) {
-                log(&format!("crucible update: rollback error restoring {}: {e}", live.display()));
+        if path.exists() {
+            if let Err(e) = fs::remove_file(path) {
+                log(&format!("crucible update: rollback error removing {}: {e}", path.display()));
+                all_ok = false;
             }
         }
     }
+    for (live, bak, mode) in backups.iter().rev() {
+        if bak.exists() {
+            if let Err(e) = replace_file_atomic(bak, live, *mode) {
+                log(&format!("crucible update: rollback error restoring {}: {e}", live.display()));
+                all_ok = false;
+            }
+        }
+    }
+    all_ok
 }
 
 fn say_line<W: Write>(writer: &mut W, line: &str) {
@@ -676,7 +615,7 @@ pub fn execute_update<R: BufRead, W: Write>(
             say_line(
                 writer,
                 &format!(
-                    "This binary is a source-tree build ({}). Run 'git pull && make update' to update a source checkout.",
+                    "This binary is a source-tree build ({}). Run './crucible update' or 'make update' to update a source checkout.",
                     exe_path.display()
                 ),
             );
@@ -727,9 +666,17 @@ pub fn execute_update<R: BufRead, W: Write>(
         return EXIT_FAILED;
     }
 
-    // Acquire non-blocking lock in bin_dir so concurrent updates cannot collide.
+    // Acquire non-blocking lock on a persistent file (never unlinked while locked, avoids flock unlink races).
     let lock_path = bin_dir.join(".crucible-update.lock");
-    let lock_file = match OpenOptions::new().read(true).write(true).create(true).truncate(false).mode(0o600).open(&lock_path) {
+    let lock_file = match OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .custom_flags(libc::O_NOFOLLOW)
+        .mode(0o600)
+        .open(&lock_path)
+    {
         Ok(f) => f,
         Err(e) => {
             say_line(writer, &format!("crucible update: cannot open lock file in {}: {e}", bin_dir.display()));
@@ -750,11 +697,10 @@ pub fn execute_update<R: BufRead, W: Write>(
 
     let stage_dir = bin_dir.join(format!(".crucible-update-{}.tmp", std::process::id()));
     let _ = fs::remove_dir_all(&stage_dir);
-    if let Err(e) = fs::create_dir(&stage_dir) {
+    if let Err(e) = DirBuilder::new().mode(0o700).create(&stage_dir) {
         say_line(writer, &format!("crucible update: cannot create staging directory {}: {e}", stage_dir.display()));
         return EXIT_FAILED;
     }
-    let _ = fs::set_permissions(&stage_dir, fs::Permissions::from_mode(0o700));
 
     let mut say = |line: &str| say_line(writer, line);
     let res = stage_and_swap(
@@ -767,7 +713,6 @@ pub fn execute_update<R: BufRead, W: Write>(
         &mut say,
     );
     let _ = fs::remove_dir_all(&stage_dir);
-    let _ = fs::remove_file(&lock_path);
     drop(lock_file);
     res
 }
@@ -827,10 +772,16 @@ fn stage_and_swap(
     };
     let mut progress = DownloadProgress::new(1, 0, 0, cfg.progress_tty_override);
     let mut dl_bytes = 0u64;
+    let total_expected = std::cell::Cell::new(0u64);
     let dl_res = {
+        let progress_cell = std::cell::RefCell::new(&mut progress);
+        let mut on_len = |len: u64| {
+            total_expected.set(len);
+            progress_cell.borrow_mut().set_overall_total(len);
+        };
         let mut on_bytes = |delta: u64| {
             dl_bytes = dl_bytes.saturating_add(delta);
-            progress.on_chunk(1, &archive_name, dl_bytes, dl_bytes, delta, say);
+            progress_cell.borrow_mut().on_chunk(1, &archive_name, dl_bytes, total_expected.get(), delta, say);
         };
         stream_to_writer_with(
             &dl_agent,
@@ -840,7 +791,11 @@ fn stage_and_swap(
             None,
             cfg.allow_insecure_local,
             &mut archive_file,
-            TransferHooks { limit_rate_bps: None, on_bytes: Some(&mut on_bytes) },
+            TransferHooks {
+                limit_rate_bps: None,
+                on_content_length: Some(&mut on_len),
+                on_bytes: Some(&mut on_bytes),
+            },
         )
     };
     if let Err(e) = dl_res {
@@ -848,8 +803,8 @@ fn stage_and_swap(
         say(&format!("crucible update: {e}"));
         return EXIT_FAILED;
     }
-    if let Err(e) = archive_file.flush() {
-        say(&format!("crucible update: flush failed: {e}"));
+    if let Err(e) = archive_file.sync_all() {
+        say(&format!("crucible update: sync failed: {e}"));
         return EXIT_FAILED;
     }
     drop(archive_file);
@@ -870,11 +825,10 @@ fn stage_and_swap(
 
     // Verify flat USTAR archive, manifest.json, and all member sizes & SHA-256 hashes.
     let extract_dir = stage_dir.join("files");
-    if let Err(e) = fs::create_dir(&extract_dir) {
+    if let Err(e) = DirBuilder::new().mode(0o700).create(&extract_dir) {
         say(&format!("crucible update: mkdir failed: {e}"));
         return EXIT_FAILED;
     }
-    let _ = fs::set_permissions(&extract_dir, fs::Permissions::from_mode(0o700));
     let manifest = match verify_and_extract_bundle(&archive_path, target_tag, &extract_dir) {
         Ok(m) => m,
         Err(e) => {
@@ -896,52 +850,61 @@ fn stage_and_swap(
         return EXIT_FAILED;
     }
 
-    // Atomic backup (.prev) and swap of binary + all plugins (+ optional release.json).
-    let mut backups: Vec<(PathBuf, PathBuf)> = Vec::new();
+    // Atomic backup (.prev created while live file stays in place) then atomic rename(src, dst).
+    let mut backups: Vec<(PathBuf, PathBuf, u32)> = Vec::new();
     let mut created: Vec<PathBuf> = Vec::new();
 
-    let mut swap_one = |src: &Path, dst: &Path| -> Result<(), String> {
+    let mut swap_one = |src: &Path, dst: &Path, mode: u32| -> Result<(), String> {
         if dst.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()) {
             return Err(format!("refusing to replace symlink {}", dst.display()));
         }
         if dst.exists() {
             let bak = prev_path(dst);
-            if bak.symlink_metadata().is_ok() {
-                let _ = fs::remove_file(&bak);
+            if bak.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()) {
+                return Err(format!("refusing to overwrite symlinked backup {}", bak.display()));
             }
-            fs::rename(dst, &bak).map_err(|e| format!("backup {} -> {} failed: {e}", dst.display(), bak.display()))?;
-            backups.push((dst.to_path_buf(), bak));
+            // Write `.prev` atomically while `dst` remains live on disk so a crash leaves zero gap.
+            copy_file_atomic(dst, &bak, mode)?;
+            backups.push((dst.to_path_buf(), bak, mode));
         } else {
             created.push(dst.to_path_buf());
         }
-        replace_file_atomic(src, dst)
+        replace_file_atomic(src, dst, mode)
     };
 
     let swap_res: Result<(), String> = (|| {
-        swap_one(&staged_bin, bin_path)?;
+        swap_one(&staged_bin, bin_path, 0o755)?;
         for name in manifest.members.keys() {
             if name == "crucible" {
                 continue;
             }
-            swap_one(&extract_dir.join(name), &plugin_dir.join(name))?;
+            swap_one(&extract_dir.join(name), &plugin_dir.join(name), 0o755)?;
         }
         if let Some(rec_path) = release_record {
             let mut rec = manifest.raw_doc.clone();
             rec.insert("format".into(), Value::Int(2));
             rec.insert("asset".into(), Value::str(&archive_name));
             let rec_stage = stage_dir.join("release.json");
-            fs::write(&rec_stage, format!("{}\n", pyjson::dumps(&Value::Dict(rec))))
+            let mut rf = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .mode(0o644)
+                .open(&rec_stage)
+                .map_err(|e| format!("create staged release.json failed: {e}"))?;
+            rf.write_all(format!("{}\n", pyjson::dumps(&Value::Dict(rec))).as_bytes())
                 .map_err(|e| format!("write staged release.json failed: {e}"))?;
+            rf.sync_all().map_err(|e| format!("sync staged release.json failed: {e}"))?;
+            drop(rf);
             let _ = fs::set_permissions(&rec_stage, fs::Permissions::from_mode(0o644));
-            swap_one(&rec_stage, rec_path)?;
+            swap_one(&rec_stage, rec_path, 0o644)?;
         }
         Ok(())
     })();
 
     if let Err(e) = swap_res {
         say(&format!("crucible update: swap failed ({e}); rolling back..."));
-        rollback_files(&backups, &created, say);
-        return EXIT_ROLLED_BACK;
+        return if rollback_files(&backups, &created, say) { EXIT_ROLLED_BACK } else { EXIT_ROLLBACK_FAILED };
     }
 
     // Post-swap verification; roll back automatically from .prev on failure.
@@ -951,8 +914,7 @@ fn stage_and_swap(
     };
     if let Err(e) = verify_res {
         say(&format!("crucible update: post-swap verification failed ({e}); rolling back to previous version..."));
-        rollback_files(&backups, &created, say);
-        return EXIT_ROLLED_BACK;
+        return if rollback_files(&backups, &created, say) { EXIT_ROLLED_BACK } else { EXIT_ROLLBACK_FAILED };
     }
 
     say(&format!("Updated Crucible to {target_tag}. Previous binaries saved with .prev suffix."));
@@ -1164,8 +1126,9 @@ mod tests {
         assert!(verify_and_extract_bundle(&bad_dirty, "v0.45.0", &s3).unwrap_err().contains("dirty"));
 
         // Duplicate JSON keys in manifest
-        assert!(reject_duplicate_json_keys(r#"{"a":1,"a":2}"#).is_err());
-        assert!(reject_duplicate_json_keys(r#"{"a":1,"b":{"a":2}}"#).is_ok());
+        let strict_json = LoadOptions { duplicates: Duplicates::Refuse, finite_only: true, replace_surrogates: false };
+        assert!(pyjson::loads_with(r#"{"a":1,"a":2}"#, strict_json).is_err());
+        assert!(pyjson::loads_with(r#"{"a":1,"b":{"a":2}}"#, strict_json).is_ok());
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1280,11 +1243,45 @@ mod tests {
         assert_eq!(fs::read_to_string(prev_path(&bin)).unwrap(), old_script);
         assert_eq!(fs::read_to_string(lib.join("libcrucible_qwen4.so")).unwrap(), "plugin-qwen4-v0.45.0\n");
 
-        // 5. Source-tree dev build refuses in-place overwrite with clear hint.
+        // 5. Source-tree dev build refuses in-place overwrite with clear hint (also when build/lib plugins exist, H5).
         let dev_bin = dir.join("rust/target/release/crucible");
         fs::create_dir_all(dev_bin.parent().unwrap()).unwrap();
         write_exec(&dev_bin, old_script);
         assert!(matches!(detect_install_layout(&dev_bin).unwrap(), InstallLayout::SourceCheckout { .. }));
+
+        let src_repo = dir.join("src-repo");
+        fs::create_dir_all(src_repo.join(".git")).unwrap();
+        fs::create_dir_all(src_repo.join("build/lib")).unwrap();
+        let src_bin = src_repo.join("build/crucible");
+        write_exec(&src_bin, old_script);
+        fs::write(src_repo.join("build/lib/libcrucible_qwen4.so"), b"src-plugin").unwrap();
+        assert!(matches!(detect_install_layout(&src_bin).unwrap(), InstallLayout::SourceCheckout { .. }));
+
+        // H5: exact version matching rejects prefix/substring match like "crucible 0.45.01" when expecting v0.45.0.
+        let bad_ver_bin = dir.join("bad-ver-bin");
+        write_exec(&bad_ver_bin, "#!/bin/sh\necho 'crucible 0.45.01'\n");
+        assert!(run_binary_self_test(&bad_ver_bin, &lib, "v0.45.0").is_err());
+
+        // H6: trailing bytes or concatenated second gzip stream after a valid archive must be rejected.
+        let mut with_garbage = gz.clone();
+        with_garbage.extend_from_slice(b"TRAILING_GARBAGE");
+        let bad_arc = dir.join("trailing.tar.gz");
+        fs::write(&bad_arc, &with_garbage).unwrap();
+        let ext = dir.join("ext-trailing");
+        fs::create_dir_all(&ext).unwrap();
+        assert!(verify_and_extract_bundle(&bad_arc, "v0.45.0", &ext).is_err());
+
+        let mut with_second_gz = gz.clone();
+        with_second_gz.extend_from_slice(&gz);
+        let bad_arc2 = dir.join("concat.tar.gz");
+        fs::write(&bad_arc2, &with_second_gz).unwrap();
+        let ext2 = dir.join("ext-concat");
+        fs::create_dir_all(&ext2).unwrap();
+        assert!(verify_and_extract_bundle(&bad_arc2, "v0.45.0", &ext2).is_err());
+
+        // M8: Unicode-escaped duplicate keys in manifest.json are rejected by pyjson Duplicates::Refuse.
+        let dup_unicode = br#"{"schema_version":2,"tag":"v0.45.0","\u0074ag":"v0.45.0"}"#;
+        assert!(parse_and_validate_manifest(dup_unicode, "v0.45.0").is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }

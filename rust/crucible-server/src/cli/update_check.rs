@@ -163,11 +163,16 @@ fn sanitize_release_url(raw: Option<&str>, tag: &str) -> String {
 }
 
 fn read_cache(path: &Path, now_secs: u64, ttl_secs: u64) -> Option<ReleaseInfo> {
-    let meta = fs::symlink_metadata(path).ok()?;
+    let f = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(path).ok()?;
+    let meta = f.metadata().ok()?;
     if !meta.file_type().is_file() || meta.len() > 16 * 1024 {
         return None;
     }
-    let text = fs::read_to_string(path).ok()?;
+    let mut text = String::new();
+    f.take(16 * 1024 + 1).read_to_string(&mut text).ok()?;
+    if text.len() > 16 * 1024 {
+        return None;
+    }
     let doc = pyjson::loads(&text).ok()?;
     let checked_at = match doc.get("checked_at") {
         Some(Value::Int(i)) if *i >= 0 => *i as u64,
@@ -191,7 +196,17 @@ fn write_cache(path: &Path, info: &ReleaseInfo, now_secs: u64) {
     if fs::create_dir_all(parent).is_err() {
         return;
     }
-    let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+    // Never chmod through a symlink, and only tighten mode on the private crucible leaf folder.
+    if let Ok(pmeta) = fs::symlink_metadata(parent) {
+        if !pmeta.file_type().is_dir() {
+            return;
+        }
+        if parent.file_name().and_then(|n| n.to_str()) == Some("crucible") {
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        }
+    } else {
+        return;
+    }
     let mut doc = Dict::new();
     doc.insert("checked_at".into(), Value::Int(now_secs.min(i64::MAX as u64) as i64));
     doc.insert("latest_tag".into(), Value::str(&info.tag));
@@ -200,7 +215,13 @@ fn write_cache(path: &Path, info: &ReleaseInfo, now_secs: u64) {
 
     let tmp = parent.join(format!(".update-check.{}.tmp", std::process::id()));
     let _ = fs::remove_file(&tmp);
-    let Ok(mut f) = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp) else {
+    let Ok(mut f) = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .mode(0o600)
+        .open(&tmp)
+    else {
         return;
     };
     if f.write_all(body.as_bytes()).is_ok() && f.write_all(b"\n").is_ok() && f.flush().is_ok() {
@@ -343,7 +364,11 @@ pub fn notify_or_prompt_with<R: BufRead, W: Write, F: FnOnce(&str) -> i32>(
         let _ = writer.flush();
         return PromptOutcome::NotifiedNonInteractive { latest_tag: info.tag };
     }
-    let _ = writeln!(writer, "Update available: Crucible {} (installed: {installed_tag})", info.tag);
+    let _ = writeln!(
+        writer,
+        "Update available: Crucible {} (installed: {installed_tag})\nRelease notes: {}",
+        info.tag, info.html_url
+    );
     let _ = write!(writer, "Update now? [y/N] ");
     let _ = writer.flush();
 
@@ -369,6 +394,12 @@ pub fn stdin_stderr_are_tty() -> bool {
     unsafe { libc::isatty(libc::STDIN_FILENO) == 1 && libc::isatty(libc::STDERR_FILENO) == 1 }
 }
 
+/// True when both stdin (fd 0) and stdout (fd 1) are attached to a terminal.
+pub fn stdin_stdout_are_tty() -> bool {
+    // SAFETY: isatty on standard file descriptors 0 and 1 has no preconditions.
+    unsafe { libc::isatty(libc::STDIN_FILENO) == 1 && libc::isatty(libc::STDOUT_FILENO) == 1 }
+}
+
 /// Run the live non-blocking or interactive startup update check once per process.
 pub fn maybe_prompt_on_cli(
     installed_version: &str,
@@ -377,7 +408,12 @@ pub fn maybe_prompt_on_cli(
     is_systemd: bool,
     allow_prompt: bool,
 ) -> PromptOutcome {
-    if disabled || offline || is_env_disabled() || process_already_checked() {
+    if disabled || offline || is_env_disabled() {
+        // Record suppression so a downstream NativeStartup::update_check call never hits the network.
+        mark_process_checked();
+        return PromptOutcome::NoneAvailable;
+    }
+    if process_already_checked() {
         return PromptOutcome::NoneAvailable;
     }
     mark_process_checked();
@@ -604,6 +640,16 @@ mod tests {
             |_| panic!("updater must not run in systemd mode"),
         );
         assert_eq!(res, PromptOutcome::NotifiedNonInteractive { latest_tag: "v0.45.2".into() });
+
+        // M1: read_cache rejects a symlinked cache file via O_NOFOLLOW.
+        let sym = cache.parent().unwrap().join("symlink-cache.json");
+        let _ = fs::remove_file(&sym);
+        std::os::unix::fs::symlink(&cache, &sym).unwrap();
+        assert!(read_cache(&sym, t0 + 10, CACHE_TTL_SECS).is_none());
+
+        // H2: maybe_prompt_on_cli marks process checked even when offline=true so NativeStartup never hits network.
+        assert_eq!(maybe_prompt_on_cli("0.44.33", false, true, false, true), PromptOutcome::NoneAvailable);
+        assert!(process_already_checked());
 
         let _ = fs::remove_dir_all(cache.parent().unwrap());
     }

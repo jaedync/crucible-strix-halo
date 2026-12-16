@@ -25,6 +25,7 @@ pub enum ResumeStatus {
 #[derive(Default)]
 pub struct TransferHooks<'a> {
     pub limit_rate_bps: Option<u64>,
+    pub on_content_length: Option<&'a mut dyn FnMut(u64)>,
     pub on_bytes: Option<&'a mut dyn FnMut(u64)>,
 }
 
@@ -58,7 +59,7 @@ pub fn parse_rate_limit(raw: &str) -> Result<u64, String> {
         _ => return Err(format!("unsupported rate limit unit in {raw:?} (use K, M, G, or bare MB/s)")),
     };
     let bps = value * mult;
-    if !bps.is_finite() || bps < 1024.0 || bps > (u64::MAX / 2) as f64 {
+    if !bps.is_finite() || bps < 1000.0 || bps > (u64::MAX / 2) as f64 {
         return Err(format!("rate limit {raw:?} is out of range (minimum 1 KB/s)"));
     }
     Ok(bps.round() as u64)
@@ -248,6 +249,17 @@ pub fn stream_to_writer_with<W: Write>(
     } else if status != 200 {
         return Err(format!("download failed for {url}: HTTP {status}"));
     }
+    let mut hooks = hooks;
+    if let Some(cb) = hooks.on_content_length.as_deref_mut() {
+        if let Some(len) = resp
+            .headers()
+            .get("content-length")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<u64>().ok())
+        {
+            cb(len);
+        }
+    }
     let total = copy_bounded_with(resp.body_mut().as_reader(), max_bytes, url, writer, hooks)?;
     Ok((status, total))
 }
@@ -329,7 +341,8 @@ fn copy_bounded_with<R: Read, W: Write>(
     };
     let mut buf = vec![0u8; chunk_size];
     let mut total: u64 = 0;
-    let started = Instant::now();
+    let mut window_start = Instant::now();
+    let mut window_bytes: u64 = 0;
     loop {
         let n = reader.read(&mut buf).map_err(|e| format!("read failed for {url}: {e}"))?;
         if n == 0 {
@@ -344,10 +357,18 @@ fn copy_bounded_with<R: Read, W: Write>(
             cb(n as u64);
         }
         if let Some(bps) = hooks.limit_rate_bps.filter(|&b| b > 0) {
-            let target = Duration::from_secs_f64(total as f64 / bps as f64);
-            let elapsed = started.elapsed();
-            if target > elapsed {
-                std::thread::sleep(target - elapsed);
+            // Bounded 1-second pacing window prevents unbounded post-stall bursts.
+            let elapsed = window_start.elapsed();
+            if elapsed >= Duration::from_secs(1) {
+                window_start = Instant::now();
+                window_bytes = n as u64;
+            } else {
+                window_bytes = window_bytes.saturating_add(n as u64);
+            }
+            let target = Duration::from_secs_f64(window_bytes as f64 / bps as f64);
+            let now_elapsed = window_start.elapsed();
+            if target > now_elapsed {
+                std::thread::sleep(target - now_elapsed);
             }
         }
     }
@@ -396,6 +417,9 @@ mod tests {
         assert_eq!(parse_rate_limit("60M").unwrap(), 60_000_000);
         assert_eq!(parse_rate_limit("60MB/s").unwrap(), 60_000_000);
         assert_eq!(parse_rate_limit("500K").unwrap(), 500_000);
+        assert_eq!(parse_rate_limit("1K").unwrap(), 1_000);
+        assert_eq!(parse_rate_limit("1KB").unwrap(), 1_000);
+        assert_eq!(parse_rate_limit("1KiB").unwrap(), 1_024);
         assert_eq!(parse_rate_limit("1.5G").unwrap(), 1_500_000_000);
         assert_eq!(parse_rate_limit("10MiB").unwrap(), 10 * 1_048_576);
         for bad in ["", "0", "-10M", "abc", "50X", "100B", "NaN"] {
@@ -415,7 +439,7 @@ mod tests {
             payload.len() as u64,
             "https://example.invalid/blob",
             &mut out,
-            TransferHooks { limit_rate_bps: Some(256 * 1024), on_bytes: Some(&mut cb) },
+            TransferHooks { limit_rate_bps: Some(256 * 1024), on_content_length: None, on_bytes: Some(&mut cb) },
         )
         .unwrap();
         let elapsed = t0.elapsed();

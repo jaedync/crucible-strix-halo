@@ -36,6 +36,11 @@ def _parse_rust_catalog():
             assert m, f"missing {name} in {block}"
             return m.group(1) == "true"
 
+        def mods_field():
+            m = re.search(r'\bmodifiers:\s*&\[([^\]]*)\]', block)
+            assert m, f"missing modifiers in {block}"
+            return tuple(re.findall(r'"([^"]*)"', m.group(1)))
+
         entries.append((
             str_field("alias"),
             str_field("family"),
@@ -47,6 +52,7 @@ def _parse_rust_catalog():
             str_field("ram_tier"),
             int_field("disk_gb"),
             str_field("license"),
+            mods_field(),
             bool_field("default_pick"),
         ))
     return entries
@@ -67,6 +73,7 @@ class OnboardingCatalogTest(unittest.TestCase):
                 m.ram_tier,
                 m.disk_gb,
                 m.license,
+                m.modifiers,
                 m.default_pick,
             )
             for m in packs.CATALOG

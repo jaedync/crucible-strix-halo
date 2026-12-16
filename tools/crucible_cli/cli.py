@@ -407,9 +407,15 @@ def models_cmd(host, as_json=False):
             "disk_gb": m.disk_gb,
             "license": m.license,
             "modifiers": list(m.modifiers),
+            "default_pick": m.default_pick,
         })
     if as_json:
-        host.out(_json.dumps({"host_class": fit.name, "models": rows}, indent=2))
+        mem_gib = round(mem_kb / (1024 * 1024), 1) if mem_kb is not None else None
+        host.out(_json.dumps({
+            "host_class": fit.name,
+            "host": {"class": fit.name, "mem_total_gib": mem_gib},
+            "models": rows,
+        }, indent=2))
         return 0
     host.out(f"Host memory class: {fit.name}")
     host.out(f"{'ALIAS':<16} {'FAMILY':<12} {'RAM':<22} {'FITS':<8} {'DISK':<8} REPO")

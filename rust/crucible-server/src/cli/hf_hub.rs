@@ -8,6 +8,7 @@ use super::http_fetch::{
 use crucible_chat::pyjson;
 use crucible_chat::Value;
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
@@ -77,17 +78,43 @@ impl Default for HfOptions {
     }
 }
 
+/// Strip C0/C1/DEL control characters (including ANSI ESC, CR, LF) before printing untrusted names to a terminal.
+pub fn sanitize_terminal_str(s: &str) -> String {
+    s.chars().map(|c| if c.is_control() { ' ' } else { c }).collect()
+}
+
 /// Query available non-root disk bytes on `path` (walking up to the nearest existing ancestor) via `statvfs`.
+/// Rejects broken symlinks along `path` and handles relative nonexistent paths cleanly.
 pub fn available_disk_bytes(path: &Path) -> Result<u64, String> {
-    let mut probe = path;
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| PathBuf::from(".").join(path))
+    };
+    // Reject dangling symlinks rather than silently probing the parent filesystem.
+    for anc in abs.ancestors() {
+        if let Ok(meta) = fs::symlink_metadata(anc) {
+            if meta.file_type().is_symlink() && fs::metadata(anc).is_err() {
+                return Err(format!("broken symlink along target path: {}", anc.display()));
+            }
+            break;
+        }
+    }
+    let mut probe: &Path = &abs;
     while !probe.exists() {
         let Some(parent) = probe.parent() else {
             break;
         };
-        if parent == probe {
+        if parent == probe || parent.as_os_str().is_empty() {
+            probe = Path::new(".");
             break;
         }
         probe = parent;
+    }
+    if probe.as_os_str().is_empty() {
+        probe = Path::new(".");
     }
     let cpath = CString::new(probe.as_os_str().as_bytes())
         .map_err(|_| format!("invalid path for statvfs: {}", probe.display()))?;
@@ -156,16 +183,19 @@ pub fn format_progress_line(
     overall_total: u64,
     speed_bps: f64,
 ) -> String {
-    let file_pct = if file_total == 0 {
-        100.0
-    } else {
-        ((file_done.min(file_total) as f64) * 100.0 / (file_total as f64)).min(100.0)
-    };
+    let safe_name = sanitize_terminal_str(file_name);
+    let speed_mbs = if speed_bps.is_finite() && speed_bps > 0.0 { speed_bps / 1e6 } else { 0.0 };
+    if file_total == 0 {
+        return format!(
+            "[{file_idx}/{total_files}] {safe_name} | {:.2} MB | {speed_mbs:.1} MB/s",
+            file_done as f64 / 1e6
+        );
+    }
+    let file_pct = ((file_done.min(file_total) as f64) * 100.0 / (file_total as f64)).min(100.0);
     let rem_overall = overall_total.saturating_sub(overall_done);
     let eta = format_eta(rem_overall, speed_bps);
-    let speed_mbs = if speed_bps.is_finite() && speed_bps > 0.0 { speed_bps / 1e6 } else { 0.0 };
     let base = format!(
-        "[{file_idx}/{total_files}] {file_name} | {:.2} / {:.2} GB ({file_pct:.1}%) | {speed_mbs:.1} MB/s | ETA {eta}",
+        "[{file_idx}/{total_files}] {safe_name} | {:.2} / {:.2} GB ({file_pct:.1}%) | {speed_mbs:.1} MB/s | ETA {eta}",
         file_done as f64 / 1e9,
         file_total as f64 / 1e9,
     );
@@ -230,9 +260,22 @@ impl DownloadProgress {
         }
     }
 
-    /// Rewind accounted progress when a resumed download receives HTTP 200 and restarts from byte 0.
+    /// Update total expected bytes once HTTP `Content-Length` is known (e.g., release archive downloads).
+    pub fn set_overall_total(&mut self, total: u64) {
+        self.overall_total = total;
+        if total > 0 {
+            let pct = ((self.overall_done.min(total) as f64 * 100.0) / total as f64) as u8;
+            self.last_log_bucket = pct / 10;
+        }
+    }
+
+    /// Rewind accounted progress when a resumed download receives HTTP 200 or re-downloads a corrupt cached blob.
     pub fn rewind(&mut self, bytes: u64) {
         self.overall_done = self.overall_done.saturating_sub(bytes);
+        if self.overall_total > 0 {
+            let pct = ((self.overall_done as f64 * 100.0) / self.overall_total as f64) as u8;
+            self.last_log_bucket = pct / 10;
+        }
     }
 
     /// Record `delta` newly downloaded bytes and emit a progress update if the throttle allows.
@@ -245,7 +288,11 @@ impl DownloadProgress {
         delta: u64,
         log: &mut dyn FnMut(&str),
     ) {
-        self.overall_done = self.overall_done.saturating_add(delta).min(self.overall_total);
+        self.overall_done = if self.overall_total > 0 {
+            self.overall_done.saturating_add(delta).min(self.overall_total)
+        } else {
+            self.overall_done.saturating_add(delta)
+        };
         self.session_bytes = self.session_bytes.saturating_add(delta);
         let now = Instant::now();
         if self.is_tty {
@@ -267,14 +314,19 @@ impl DownloadProgress {
                 self.tty_active = true;
             }
         } else {
-            let pct = if self.overall_total == 0 {
-                100u8
+            let bucket_advanced = if self.overall_total > 0 {
+                let pct = ((self.overall_done as f64 * 100.0) / self.overall_total as f64) as u8;
+                let bucket = pct / 10;
+                if bucket > self.last_log_bucket {
+                    self.last_log_bucket = bucket;
+                    true
+                } else {
+                    false
+                }
             } else {
-                ((self.overall_done as f64 * 100.0) / self.overall_total as f64) as u8
+                false
             };
-            let bucket = pct / 10;
-            if bucket > self.last_log_bucket || now.duration_since(self.last_log_emit) >= LOG_REFRESH_INTERVAL {
-                self.last_log_bucket = bucket;
+            if bucket_advanced || now.duration_since(self.last_log_emit) >= LOG_REFRESH_INTERVAL {
                 self.last_log_emit = now;
                 let line = format_progress_line(
                     file_idx,
@@ -300,11 +352,12 @@ impl DownloadProgress {
         skipped: bool,
         log: &mut dyn FnMut(&str),
     ) {
+        let safe_name = sanitize_terminal_str(file_name);
         if self.is_tty {
             let line = format_progress_line(
                 file_idx,
                 self.total_files,
-                file_name,
+                &safe_name,
                 file_total,
                 file_total,
                 self.overall_done,
@@ -316,19 +369,19 @@ impl DownloadProgress {
                 if self.tty_active {
                     let _ = write!(err, "\r\x1b[2K");
                 }
-                let _ = writeln!(err, "  [{file_idx}/{}] {file_name} (cached)", self.total_files);
+                let _ = writeln!(err, "  [{file_idx}/{}] {safe_name} (cached)", self.total_files);
             } else {
                 let _ = writeln!(err, "\r\x1b[2K{line}");
             }
             let _ = err.flush();
             self.tty_active = false;
         } else if skipped {
-            log(&format!("  [{file_idx}/{}] {file_name} ({file_total} bytes, cached)", self.total_files));
+            log(&format!("  [{file_idx}/{}] {safe_name} ({file_total} bytes, cached)", self.total_files));
         } else {
             let line = format_progress_line(
                 file_idx,
                 self.total_files,
-                file_name,
+                &safe_name,
                 file_total,
                 file_total,
                 self.overall_done,
@@ -573,7 +626,7 @@ struct RemoteFile {
 }
 
 fn safe_rel_path(p: &str) -> Result<(), String> {
-    if p.is_empty() || p.starts_with('/') || p.contains('\\') || p.contains('\0') {
+    if p.is_empty() || p.starts_with('/') || p.contains('\\') || p.chars().any(char::is_control) {
         return Err(format!("unsafe file path: {p:?}"));
     }
     for comp in p.split('/') {
@@ -675,11 +728,16 @@ struct PullCtx<'a> {
     limit_rate_bps: Option<u64>,
 }
 
-/// Compute `(already_on_disk_bytes, remaining_download_bytes)` before downloading any file.
+/// Compute `(already_on_disk_bytes, remaining_download_bytes)` before downloading any file,
+/// deduplicating shared blob OIDs so repeated references do not double-count required space.
 fn estimate_remaining_bytes(files: &[RemoteFile], blobs_dir: &Path, snap_dir: &Path) -> (u64, u64) {
     let mut have = 0u64;
     let mut remaining = 0u64;
+    let mut seen_oids: HashSet<&str> = HashSet::new();
     for file in files {
+        if !seen_oids.insert(file.oid.as_str()) {
+            continue;
+        }
         let blob_path = blobs_dir.join(&file.oid);
         if blob_path.is_file() && fs::metadata(&blob_path).is_ok_and(|m| m.len() == file.size) {
             have = have.saturating_add(file.size);
@@ -719,6 +777,8 @@ fn download_blob(
             if sha256_file(&blob_path)? == *want {
                 return Ok(true);
             }
+            // Corrupt cached blob counted as already present by estimate_remaining_bytes; rewind before re-fetching.
+            progress.rewind(file.size);
         } else {
             return Ok(true);
         }
@@ -767,6 +827,7 @@ fn download_blob(
                 ctx.allow_insecure_local,
                 TransferHooks {
                     limit_rate_bps: ctx.limit_rate_bps,
+                    on_content_length: None,
                     on_bytes: Some(&mut on_bytes),
                 },
                 |status| match status {
@@ -1480,5 +1541,33 @@ mod tests {
         assert!(line.contains("50.0 MB/s"), "{line}");
         assert!(line.contains("ETA 5m50s"), "{line}");
         assert!(line.contains("total 30.0%"), "{line}");
+
+        // Unknown file total (0) does not print fake 100.0% / ETA 0s (M3 regression).
+        let unk = format_progress_line(1, 1, "bundle.tar.gz", 5_000_000, 0, 5_000_000, 0, 10_000_000.0);
+        assert!(unk.contains("5.00 MB") && !unk.contains("100.0%") && !unk.contains("ETA 0s"), "{unk}");
+    }
+
+    #[test]
+    fn regression_h1_h8_control_char_paths_and_relative_or_dangling_statvfs() {
+        // H1: control characters (ANSI ESC, BEL, CR, LF, C1 CSI) in HF tree filenames are rejected.
+        let evil_tree = br#"[{"type":"file","path":"evil\u001b[31m\r\nb.bin","size":4,"oid":"deadbeef"}]"#;
+        assert!(parse_tree(evil_tree).is_err());
+        let cleaned = sanitize_terminal_str("a\x1b]52;c;X\x07\r\nb\u{009b}c");
+        assert!(!cleaned.chars().any(char::is_control), "cleaned={cleaned:?}");
+
+        // H8: nonexistent relative cache path resolves cleanly via current_dir() instead of ENOENT.
+        let rel = Path::new("nonexistent-crucible-rel-cache-dir-99999/hub");
+        assert!(!rel.exists());
+        assert!(available_disk_bytes(rel).unwrap() > 0);
+
+        // H8: dangling symlink along target path fails closed instead of probing parent FS.
+        let tmp = std::env::temp_dir().join(format!("crucible-hf-dangling-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let bad_link = tmp.join("broken");
+        std::os::unix::fs::symlink(tmp.join("does-not-exist"), &bad_link).unwrap();
+        let err = available_disk_bytes(&bad_link.join("hub")).unwrap_err();
+        assert!(err.contains("broken symlink"), "err={err}");
+        let _ = fs::remove_dir_all(&tmp);
     }
 }
