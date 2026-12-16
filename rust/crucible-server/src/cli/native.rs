@@ -432,13 +432,32 @@ impl Startup for NativeStartup {
     }
     fn vision_settings(&mut self, call: Call<NativeObj>, family: &str) -> R<NativeObj> {
         // dataclasses.asdict(VisionSettings(...)): the value that ServiceOptions.vision holds.
+        let vision_family = match family {
+            "hy4" => crate::vision::HY4_VISION,
+            "glm5next" => crate::vision::GLM5NEXT_VISION,
+            "deepseekv41" => {
+                let ckpt = kw_str(&call, "checkpoint");
+                let mut vf = ckpt
+                    .as_deref()
+                    .and_then(|p| super::formats::deepseekv41_config(std::path::Path::new(p)).ok())
+                    .map(|c| c.vision_family())
+                    .unwrap_or(crate::vision::DEEPSEEKV41_VISION);
+                if let Some(id) = ckpt
+                    .as_deref()
+                    .and_then(|p| crucible_chat::deepseekv41::DeepseekV41Tokenizer::load(std::path::Path::new(p)).ok())
+                    .and_then(|t| t.image_token_id())
+                {
+                    let tok_id = i64::from(id);
+                    vf.start = tok_id;
+                    vf.pad = tok_id;
+                    vf.end = tok_id;
+                }
+                vf
+            }
+            _ => crate::vision::QWEN_VISION,
+        };
         let mut settings = crate::vision::VisionSettings {
-            family: match family {
-                "hy4" => crate::vision::HY4_VISION,
-                "glm5next" => crate::vision::GLM5NEXT_VISION,
-                "deepseekv41" => crate::vision::DEEPSEEKV41_VISION,
-                _ => crate::vision::QWEN_VISION,
-            },
+            family: vision_family,
             reorder_tool_results: matches!(family, "qwen" | "glm5next" | "deepseekv41"),
             ..crate::vision::VisionSettings::default()
         };

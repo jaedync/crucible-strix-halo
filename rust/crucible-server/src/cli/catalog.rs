@@ -200,7 +200,7 @@ pub const CATALOG: &[CatalogEntry] = &[
         ram_tier: "128 GB + 189 GiB NVMe",
         disk_gb: 328,
         license: "MIT",
-        modifiers: &["NVMe Engram"],
+        modifiers: &["DSpark", "vision", "NVMe Engram"],
         default_pick: true,
     },
     CatalogEntry {
@@ -214,7 +214,7 @@ pub const CATALOG: &[CatalogEntry] = &[
         ram_tier: "128 GB + 189 GiB NVMe",
         disk_gb: 333,
         license: "MIT",
-        modifiers: &["NVMe Engram"],
+        modifiers: &["DSpark", "vision", "NVMe Engram"],
         default_pick: false,
     },
 ];
@@ -449,6 +449,40 @@ fn has_mtp_assets(dir: &Path, family: &str) -> bool {
     false
 }
 
+/// Positively verify that a local checkpoint has runnable vision assets for its family.
+fn has_vision_assets(dir: &Path, family: &str) -> bool {
+    match family {
+        "inkling2" | "hy4" => false,
+        "deepseekv41" => formats::deepseekv41_config(dir).is_ok_and(|c| c.has_vision),
+        "qwen4" | "flashnext" | "glm5next" => {
+            if formats::tower_fault(dir).is_some() {
+                return false;
+            }
+            if dir.join("vision_k6.safetensors").is_file() {
+                return true;
+            }
+            if let Ok(raw) = fs::read_to_string(dir.join("config.json")) {
+                if let Ok(Value::Dict(cfg)) = pyjson::loads(&raw) {
+                    if matches!(cfg.get("vision_config"), Some(Value::Dict(_))) {
+                        return true;
+                    }
+                }
+            }
+            if let Ok(raw) = fs::read_to_string(dir.join("model.safetensors.index.json")) {
+                if let Ok(Value::Dict(index)) = pyjson::loads(&raw) {
+                    if let Some(Value::Dict(wm)) = index.get("weight_map") {
+                        if wm.keys().any(|k| k.starts_with("model.visual.") || k.starts_with("visual.")) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
 /// Inspect built-in and sidecar modifiers available for a local checkpoint.
 pub fn detect_modifiers(dir: &Path, family: &str) -> Vec<String> {
     let mut mods = Vec::new();
@@ -458,7 +492,7 @@ pub fn detect_modifiers(dir: &Path, family: &str) -> Vec<String> {
     if has_mtp_assets(dir, family) {
         mods.push("MTP".into());
     }
-    if formats::tower_fault(dir).is_none() {
+    if has_vision_assets(dir, family) {
         mods.push("--vision".into());
     }
     if dir.join("ngram_embedding.safetensors").is_file()
@@ -470,7 +504,7 @@ pub fn detect_modifiers(dir: &Path, family: &str) -> Vec<String> {
             })
         })
     {
-        mods.push("PLE-host".into());
+        mods.push(if family == "deepseekv41" { "NVMe Engram" } else { "PLE-host" }.into());
     }
     if dir.join("adapter_model.safetensors").is_file() {
         mods.push("--lora".into());
@@ -947,6 +981,27 @@ mod tests {
         let i = items.iter().find(|c| c.family == "inkling2").unwrap();
         assert_eq!(i.status, "ok");
         assert_eq!(i.path, ink_dir);
+        assert!(!i.modifiers.contains(&"--vision".to_string()), "text-only inkling2 must not report --vision: {:?}", i.modifiers);
+
+        // Regression M1/M2: DeepSeek-V4.1 reports NVMe Engram (not PLE-host) and --vision only with vision_config.
+        let ds_text = local.join("ds-text");
+        fs::create_dir_all(&ds_text).unwrap();
+        fs::write(ds_text.join("config.json"), r#"{"model_type":"deepseek_v41"}"#).unwrap();
+        fs::write(ds_text.join("ngram_embedding.safetensors"), b"x").unwrap();
+        let ds_text_mods = detect_modifiers(&ds_text, "deepseekv41");
+        assert!(ds_text_mods.contains(&"NVMe Engram".to_string()), "{ds_text_mods:?}");
+        assert!(!ds_text_mods.contains(&"PLE-host".to_string()), "{ds_text_mods:?}");
+        assert!(!ds_text_mods.contains(&"--vision".to_string()), "{ds_text_mods:?}");
+
+        let ds_vis = local.join("ds-vis");
+        fs::create_dir_all(&ds_vis).unwrap();
+        fs::write(
+            ds_vis.join("config.json"),
+            r#"{"model_type":"deepseek_v41","vision_config":{"hidden_size":1152,"num_hidden_layers":32,"num_attention_heads":16,"intermediate_size":4304,"patch_size":14,"downsample_ratio":3,"max_image_tokens":1024}}"#,
+        )
+        .unwrap();
+        let ds_vis_mods = detect_modifiers(&ds_vis, "deepseekv41");
+        assert!(ds_vis_mods.contains(&"--vision".to_string()), "{ds_vis_mods:?}");
 
         let text = render_list(&items, &cache, false);
         assert!(text.contains("qwen4") && text.contains("incomplete") && text.contains("inkling2"), "{text}");

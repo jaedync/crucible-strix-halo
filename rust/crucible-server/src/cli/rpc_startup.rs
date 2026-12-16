@@ -240,6 +240,9 @@ impl Startup for RpcStartup<'_> {
         let reference = vision_family_ref(family);
         let mut kwargs = vec![];
         for (k, v) in call.kwargs {
+            if k == "checkpoint" {
+                continue;
+            }
             let after = k == "max_pixels";
             kwargs.push((k, v));
             if after {

@@ -9,13 +9,13 @@ The same text is in the notes of each release on GitHub.
 
 - Added the 32-layer vision tower and 3x3 spatial aligner for `DeepSeek-V4.1-Flash` (`--vision 1`, `has_vision: true`, zero memory overhead when `--vision 0` is active).
 - Supported both dense BF16 vision weights (`tekosML/DeepSeek-V4.1-Flash-1214-EXL3-1.60bpw`) and split EXL3 `K=6` vision weights (`turboderp` `1.68 bpw`).
-- Applied per-token `bias_vl` attention gating and Engram `DEAD = -1` masking across image spans, including chunks that cross image boundaries.
+- Applied per-token MoE router `bias_vl` selection and Engram `DEAD = -1` masking across image spans, including chunks that cross image boundaries.
 - Added image-aware content-digest prefix and conversation caching so follow-up turns resume past earlier images without re-encoding them.
 - Enabled full OpenAI Chat, OpenAI Responses, and Anthropic Messages multimodal inputs plus unified memory accounting for the DeepSeek vision tower (`docs/DEEPSEEK_V41_VISION.md`).
 
 ### DeepSeek-V4.1 dynamic thinking MoE routing, DSML phase sampling, logprobs, and structured output
 
-- Added thinking-only dynamic MoE routing (`think_moe_top_k` from `1` to `32`) and Equation 4 `think_moe_alpha_norm` scaling on `sqrtsoftplus` and `noaux_tc` routers, with lossless DSpark rollback and `PhaseTenant` cache isolation.
+- Added thinking-only dynamic MoE routing (`think_moe_top_k` `1..=32`) and Equation 4 `think_moe_alpha_norm` on `sqrtsoftplus` and `noaux_tc` routers. This includes lossless DSpark rollback and `PhaseTenant` cache isolation.
 - Added allocation-free multi-token KMP DSML phase boundary matching for `tool_sampling` (`tool_sampling_multi: 1`).
 - Added `top_logprobs` (up to `20` entries at `max_tokens: 1, temperature: 0`) and `xgrammar` structured output (`json_object`, `json_schema`, and DSML structural tags) on `libcrucible_deepseekv41.so`.
 - Fixed a zero-length `memcpy` UBSan issue in `engine/runtime/constraint_xgr.cc` and cleared vision slot buffers on constraint dead-end exits.

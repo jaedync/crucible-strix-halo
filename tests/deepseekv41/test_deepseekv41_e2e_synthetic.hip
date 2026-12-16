@@ -15,9 +15,10 @@
 #include "../../engine/ffi/crucible_plugin_v1.h"
 #include "../../engine/layers/numerics.h"
 #include "../../engine/model/deepseekv41/cpu_ref.h"
-#include "../../engine/model/deepseekv41/gpu_model.h"
+#include "../../engine/model/deepseekv41/gpu_state.h"
 #include "../../engine/model/deepseekv41/gpu_weights.h"
 #include "../../engine/model/deepseekv41/prefix_snapshot.h"
+#include "../../engine/model/deepseekv41/vision_gpu.h"
 #include "synthetic_ckpt.h"
 
 #include <dlfcn.h>
@@ -32,6 +33,24 @@
 #include <thread>
 #include <unistd.h>
 #include <vector>
+
+namespace crucible::deepseekv41 {
+class DeepseekV41GpuModel;
+DeepseekV41GpuModel* CreateDsv41GpuModelTu(const Dsv41DeviceWeights* weights, int max_batch_rows, int max_seq_len,
+                                           bool simulate_act_quant);
+void DestroyDsv41GpuModelTu(DeepseekV41GpuModel* model) noexcept;
+std::vector<float> RunDsv41ForwardTu(DeepseekV41GpuModel& model, const std::vector<int>& input_ids,
+                                     Dsv41DeviceState& st, bool full_logits, bool exact_mode, hipStream_t stream,
+                                     const std::vector<uint8_t>* image_mask = nullptr,
+                                     bool capture_dspark_taps = false, Dsv41VerifyRollback* rb = nullptr,
+                                     bool compute_logits = true,
+                                     crucible::HeadScreenHint hint = crucible::HeadScreenHint::kExact,
+                                     int prompt_tokens = 0, Dsv41MoeRoute moe_route = {},
+                                     Dsv41VisionGpuWorkspace* vision_ws = nullptr,
+                                     const std::vector<int>* override_rows = nullptr,
+                                     const std::vector<float>* override_embeds = nullptr);
+const void* Dsv41KernelTableAnchor() noexcept;
+}  // namespace crucible::deepseekv41
 
 namespace fs = std::filesystem;
 using namespace crucible::deepseekv41;
@@ -152,9 +171,15 @@ int main(int argc, char** argv) {
 
     hipStream_t stream = nullptr;
     HIP_OK(hipStreamCreate(&stream));
-    DeepseekV41GpuModel gpu_m(&gpu_w, 16, 128, true);
-    Dsv41DeviceState gpu_st = gpu_m.CreateState(128, true);
-    const std::vector<float> gpu_lg = gpu_m.Forward(prompt, gpu_st, false, exact_mode, stream);
+    (void)Dsv41KernelTableAnchor();
+    (void)Dsv41VisionKernelTableAnchor();
+    struct GpuModelGuard {
+      DeepseekV41GpuModel* p = nullptr;
+      ~GpuModelGuard() { DestroyDsv41GpuModelTu(p); }
+    } gpu_m{CreateDsv41GpuModelTu(&gpu_w, 16, 128, true)};
+    Dsv41DeviceState gpu_st;
+    gpu_st.Init(cfg, 128, true, gpu_w.engram_token_map, true);
+    const std::vector<float> gpu_lg = RunDsv41ForwardTu(*gpu_m.p, prompt, gpu_st, false, exact_mode, stream);
 
     float max_diff = 0.0f;
     for (size_t i = 0; i < cpu_lg.size(); ++i) {
@@ -169,23 +194,27 @@ int main(int argc, char** argv) {
 
     // 1b. Direct GPU Dsv41PrefixSnapshot capture/restore parity (pos=7 < W=8 and pos=10 > W=8 ring wrap).
     const std::vector<int> long_prompt = {7, 13, 19, 29, 37, 41, 43, 53, 61, 67, 71, 73, 79, 83};
-    Dsv41DeviceState cold_st = gpu_m.CreateState(128, true);
-    const std::vector<float> cold_long = gpu_m.Forward(long_prompt, cold_st, false, exact_mode, stream);
+    Dsv41DeviceState cold_st;
+    cold_st.Init(cfg, 128, true, gpu_w.engram_token_map, true);
+    const std::vector<float> cold_long = RunDsv41ForwardTu(*gpu_m.p, long_prompt, cold_st, false, exact_mode, stream);
     for (int split : {7, 10}) {
-      Dsv41DeviceState cap_st = gpu_m.CreateState(128, true);
+      Dsv41DeviceState cap_st;
+      cap_st.Init(cfg, 128, true, gpu_w.engram_token_map, true);
       std::vector<int> prefix(long_prompt.begin(), long_prompt.begin() + split);
       std::vector<int> suffix(long_prompt.begin() + split, long_prompt.end());
-      (void)gpu_m.Forward(prefix, cap_st, false, exact_mode, stream);
+      (void)RunDsv41ForwardTu(*gpu_m.p, prefix, cap_st, false, exact_mode, stream);
       Dsv41GpuStateView cap_view(cap_st, stream);
       Dsv41PrefixSnapshot snap = Dsv41PrefixSnapshot::Capture(cap_view, true, false, exact_mode);
       CHECK(snap.Bytes() > 0u);
 
       // Restore into a dirty state and verify continuation matches cold GPU prefill bit-for-bit in exact mode.
-      Dsv41DeviceState dirty_st = gpu_m.CreateState(128, true);
-      (void)gpu_m.Forward({97, 101, 103, 107, 109, 113, 127, 131, 137}, dirty_st, false, exact_mode, stream);
+      Dsv41DeviceState dirty_st;
+      dirty_st.Init(cfg, 128, true, gpu_w.engram_token_map, true);
+      (void)RunDsv41ForwardTu(*gpu_m.p, {97, 101, 103, 107, 109, 113, 127, 131, 137}, dirty_st, false, exact_mode,
+                              stream);
       Dsv41GpuStateView dirty_view(dirty_st, stream);
       snap.Restore(dirty_view);
-      const std::vector<float> resumed_lg = gpu_m.Forward(suffix, dirty_st, false, exact_mode, stream);
+      const std::vector<float> resumed_lg = RunDsv41ForwardTu(*gpu_m.p, suffix, dirty_st, false, exact_mode, stream);
       CHECK(resumed_lg.size() == cold_long.size());
       float snap_diff = 0.0f;
       int bit_mismatches = 0;

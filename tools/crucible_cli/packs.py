@@ -73,9 +73,9 @@ CATALOG = (
     CatalogModel("glm5-2.60", "glm5next", "GLM-5.3-Flash", "turboderp/GLM-5.3-Flash-exl3", "sc_2.60bpw",
                  "2.60", 128, "128 GB", 109, "MIT", ("MTP-3", "vision"), False),
     CatalogModel("deepseek", "deepseekv41", "DeepSeek-V4.1-Flash", "tekosML/DeepSeek-V4.1-Flash-1214-EXL3-1.60bpw", "main",
-                 "1.60", 128, "128 GB + 189 GiB NVMe", 328, "MIT", ("NVMe Engram",), True),
+                 "1.60", 128, "128 GB + 189 GiB NVMe", 328, "MIT", ("DSpark", "vision", "NVMe Engram"), True),
     CatalogModel("deepseek-1017", "deepseekv41", "DeepSeek-V4.1-Flash", "turboderp/DeepSeek-V4.1-Flash-1017-exl3", "1.68bpw",
-                 "1.68", 128, "128 GB + 189 GiB NVMe", 333, "MIT", ("NVMe Engram",), False),
+                 "1.68", 128, "128 GB + 189 GiB NVMe", 333, "MIT", ("DSpark", "vision", "NVMe Engram"), False),
 )
 
 CATALOG_BY_ALIAS = {m.alias: m for m in CATALOG}

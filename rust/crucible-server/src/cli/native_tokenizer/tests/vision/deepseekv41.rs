@@ -184,3 +184,39 @@ fn deepseekv41_tower_fault_accepts_bf16_vision_and_rejects_text_only() {
     assert_eq!(formats::tower_fault(&text_only), Some(DEEPSEEKV41_TOWER_MISSING));
     std::fs::remove_dir_all(&text_only).unwrap();
 }
+
+#[test]
+fn deepseekv41_vision_settings_reads_checkpoint_vision_config() {
+    let added = [(BOS, 0), (EOS, 1), (PAD, 2), (IMAGE, 250)];
+    let cfg = r#"{
+        "model_type": "deepseek_v41",
+        "image_token_id": 250,
+        "text_config": {"model_type": "deepseek_v41_text", "vocab_size": 256, "eos_token_id": 1},
+        "vision_config": {
+            "model_type": "deepseek_v41_vision",
+            "hidden_size": 1536,
+            "num_attention_heads": 16,
+            "patch_size": 4,
+            "downsample_ratio": 2,
+            "max_image_tokens": 64,
+            "min_pixels": 256
+        }
+    }"#;
+    let dir = make_temp_ckpt("dsv41-custom-vis", cfg, &synthetic_hf_tokenizer_json(&added));
+    assert!(formats::deepseekv41_config(&dir).is_ok());
+    let mut startup = crate::cli::native::NativeStartup::new(vec![]);
+    let call = crate::cli::startup::Call::new(vec![])
+        .kw("checkpoint", crate::cli::startup::A::str(dir.to_str().unwrap()));
+    let crate::cli::native::NativeObj::Vision(v) =
+        crate::cli::startup::Startup::vision_settings(&mut startup, call, "deepseekv41").unwrap()
+    else {
+        panic!("expected Vision");
+    };
+    let got = VisionSettings::from_value(&v).unwrap();
+    assert_eq!(got.family.unit, 4);
+    assert_eq!(got.family.downsample_ratio, 2);
+    assert_eq!(got.family.per_image_max_tokens, 64);
+    assert_eq!(got.family.min_pixels, 256);
+    assert_eq!((got.family.start, got.family.pad, got.family.end), (250, 250, 250));
+    std::fs::remove_dir_all(&dir).unwrap();
+}

@@ -790,8 +790,16 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
             Err(raised) => return Err(Flow::Raise(raised)),
         }
         let is_hy4 = formats::is_hy4(&m.fs(&checkpoint));
+        let dsv_vision_pixels = if family.model == ModelFamily::DeepseekV41 {
+            formats::deepseekv41_config(&m.fs(&checkpoint))
+                .ok()
+                .map(|c| c.vision_family().max_pixels)
+                .unwrap_or(crate::vision::DEEPSEEKV41_VISION.max_pixels)
+        } else {
+            0
+        };
         let (template, family_pixels) = if family.model == ModelFamily::DeepseekV41 {
-            ("deepseekv41", crate::vision::DEEPSEEKV41_VISION.max_pixels)
+            ("deepseekv41", dsv_vision_pixels)
         } else if family.model == ModelFamily::Glm {
             ("glm5next", crate::vision::GLM5NEXT_VISION.max_pixels)
         } else if is_hy4 {
@@ -802,7 +810,7 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
             ("flashnext", formats::QWEN_MAX_PIXELS)
         };
         // The image tokens of one request must fit the context (review F2: no aggregate pixel cap otherwise).
-        let call = Call::new(vec![])
+        let mut call = Call::new(vec![])
             .kw("max_image_tokens", A::int(ctx))
             .kw("max_pixels", A::int(max_pixels.filter(|p| *p != 0).unwrap_or(family_pixels)))
             .kw(
@@ -816,6 +824,9 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
                     None => formats::VISION_MAX_IMAGE_BYTES,
                 }),
             );
+        if family.model == ModelFamily::DeepseekV41 {
+            call = call.kw("checkpoint", A::str(&checkpoint));
+        }
         vision = Some(m.s.vision_settings(call, template).map_err(Flow::Raise)?);
     }
     let body_high = if vision_on { formats::VISION_BODY_MIB_MAX } else { 64 };

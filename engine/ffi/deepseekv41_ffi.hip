@@ -242,7 +242,6 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
       }
     }
     const auto opt = ValidateSampling(request, cfg_.geom.vocab_size, cfg_.geom.MaxRouteK());
-    auto grammar = OpenDsv41Constraint(request, cfg_, constraints_);
     if (!images.empty()) {
       if (!HasVisionLoaded()) {
         throw Failure(CRUCIBLE_E_INVALID_ARGUMENT,
@@ -254,6 +253,7 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
         throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, e.what());
       }
     }
+    auto grammar = OpenDsv41Constraint(request, cfg_, constraints_);
     for (const Slot& sl : slots_) {
       if (sl.active && sl.request_id == id) {
         throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "deepseekv41 open: duplicate active request_id");
