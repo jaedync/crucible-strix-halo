@@ -34,12 +34,11 @@ inline constexpr std::array<float, kDraftBuckets> kQwen4ChainBucketPrior{0.34f, 
 struct DraftCosts {
   std::array<float, kDraftValueRows + 1> verify_ms{};  // [R], R = 1..8
   float mtp_ms = 1.0f;
-  // Short-context single-stream defaults (Flash-Next 3.05, Strix Halo test host); serve may replace them.
+  // Short-context single-stream defaults (Flash-Next 4.05 bpw, Strix Halo gfx1151, modeling the R=4->5 MoeSgStage cliff).
   static DraftCosts Default() {
     DraftCosts c;
-    // forward_rows medians, Oct 6. R=7 runs an untuned row policy today.
-    c.verify_ms = {0.f, 25.9f, 31.3f, 32.8f, 36.8f, 39.1f, 43.1f, 51.7f, 49.7f};
-    c.mtp_ms = 1.3f;
+    c.verify_ms = {0.f, 23.6f, 26.8f, 30.0f, 33.1f, 38.9f, 41.2f, 43.3f, 45.2f};
+    c.mtp_ms = 0.90f;
     return c;
   }
   // Single-stream Qwen4-35B-A3B defaults (4.08bpw-hq, Strix Halo gfx1151, R=1..8 verify sweep).
@@ -76,7 +75,7 @@ class DraftCalibration {
 #ifdef QWEN4_MODEL_TARGET
     return DraftCalibration(kQwen4DraftBucketPrior, 4.f, 0.98f, true, kQwen4ChainBucketPrior);
 #else
-    return DraftCalibration();
+    return DraftCalibration(kDraftBucketPrior, 4.f, 0.98f, true, kDraftBucketPrior);
 #endif
   }
   float P(int bucket, int step = 0) const {

@@ -45,6 +45,8 @@ void LaunchHeadScreenSparseRescore(int K, int I, const uint32_t* tiles, const __
                                    float* partial, unsigned* done, float* rescored, hipStream_t stream = nullptr);
 void LaunchHeadScreenArgmax(const float* rescored, const int* chosen, int top_b, int R, int O, int* out_ids,
                             hipStream_t stream = nullptr);
+void LaunchHeadScreenDraftChoice(const float* rescored, const int* chosen, int top_b, int O,
+                                 int* out_token, float* out_margin, hipStream_t stream = nullptr);
 void LaunchHeadScreenLinIn(const float* src, const __half* suh, __half* xh, int I, int R,
                            hipStream_t stream = nullptr);
 #else
@@ -350,6 +352,11 @@ __global__ void __launch_bounds__(256) HeadScreenQ2WmmaKernel(
     sb = half ? s : peer;
   };
 
+  const uint16_t* sc16 = reinterpret_cast<const uint16_t*>(scales_t);
+  auto load_scale_h = [&](size_t idx) -> _Float16 {
+    return __builtin_bit_cast(_Float16, __builtin_nontemporal_load(sc16 + idx));
+  };
+
   prefill::F8 acc = {};
 #pragma unroll 1
   for (int ch = 0; ch < kChunks; ++ch) {
@@ -357,7 +364,7 @@ __global__ void __launch_bounds__(256) HeadScreenQ2WmmaKernel(
     const int pairs = L / 2 - gp0 < 4 ? L / 2 - gp0 : 4;
     const size_t idx0 = (static_cast<size_t>(gp0) * n_tiles + static_cast<size_t>(tile)) * 32u + lane;
     uint4 q_cur = LoadNT(words_t + idx0);
-    _Float16 s_cur = static_cast<_Float16>(scales_t[idx0]);
+    _Float16 s_cur = load_scale_h(idx0);
 
     if (ch > 0) __syncthreads();
     const int c8 = t >> 2;
@@ -377,7 +384,7 @@ __global__ void __launch_bounds__(256) HeadScreenQ2WmmaKernel(
       if (p + 1 < pairs) {
         const size_t inxt = (static_cast<size_t>(gp0 + p + 1) * n_tiles + static_cast<size_t>(tile)) * 32u + lane;
         q_nxt = LoadNT(words_t + inxt);
-        s_nxt = static_cast<_Float16>(scales_t[inxt]);
+        s_nxt = load_scale_h(inxt);
       }
       uint4 wa, wb;
       _Float16 sa, sb;
@@ -662,6 +669,75 @@ __global__ void __launch_bounds__(256) HeadScreenArgmaxKernel(
   }
 }
 
+// Single-row exact top-2 draft choice (token, best - second) over rescored [top_b * 128] tokens.
+__global__ void __launch_bounds__(256) HeadScreenDraftChoiceKernel(
+    const float* __restrict__ rescored, const int* __restrict__ chosen, int top_b, int O,
+    int* __restrict__ out_token, float* __restrict__ out_margin) {
+  __shared__ float s_b[8], s_s[8];
+  __shared__ int s_i[8], s_bad[8];
+  const int tid = static_cast<int>(threadIdx.x);
+  const int lane = tid & 31, wave = tid >> 5;
+  float b = -INFINITY, s = -INFINITY;
+  int id = -1;
+  int bad = 0;
+  const int total = top_b * 128;
+  for (int i = tid; i < total; i += 256) {
+    const int g = chosen[i >> 7];
+    if (g < 0) continue;
+    const int tok = g * 128 + (i & 127);
+    if (tok < O) {
+      const float v = rescored[i];
+      if (isnan(v) || v == INFINITY) {
+        bad = 1;
+      } else if (isfinite(v)) {
+        if (id < 0 || v > b || (v == b && tok < id)) {
+          s = b;
+          b = v;
+          id = tok;
+        } else {
+          s = fmaxf(s, v);
+        }
+      }
+    }
+  }
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) {
+    const float ob = __shfl_xor(b, o), os = __shfl_xor(s, o);
+    const int oi = __shfl_xor(id, o);
+    bad |= __shfl_xor(bad, o);
+    if (oi >= 0 && (id < 0 || ob > b || (ob == b && oi < id))) {
+      s = fmaxf(b, os);
+      b = ob;
+      id = oi;
+    } else if (oi >= 0) {
+      s = fmaxf(s, ob);
+    }
+  }
+  if (lane == 0) {
+    s_b[wave] = b;
+    s_s[wave] = s;
+    s_i[wave] = id;
+    s_bad[wave] = bad;
+  }
+  __syncthreads();
+  if (tid == 0) {
+    float fb = -INFINITY, fs = -INFINITY;
+    int fi = -1, any_bad = 0;
+    for (int w = 0; w < 8; ++w) {
+      any_bad |= s_bad[w];
+      if (s_i[w] >= 0 && (fi < 0 || s_b[w] > fb || (s_b[w] == fb && s_i[w] < fi))) {
+        fs = fmaxf(fb, s_s[w]);
+        fb = s_b[w];
+        fi = s_i[w];
+      } else if (s_i[w] >= 0) {
+        fs = fmaxf(fs, s_b[w]);
+      }
+    }
+    *out_token = any_bad ? -1 : fi;
+    *out_margin = (any_bad || fi < 0) ? 0.0f : (fb - fs);
+  }
+}
+
 #ifndef MODULAR_BUILD
 inline
 #endif
@@ -745,6 +821,14 @@ inline
 void LaunchHeadScreenArgmax(const float* rescored, const int* chosen, int top_b, int R, int O, int* out_ids,
                             hipStream_t stream) {
   HeadScreenArgmaxKernel<<<R, 256, 0, stream>>>(rescored, chosen, top_b, O, out_ids);
+}
+
+#ifndef MODULAR_BUILD
+inline
+#endif
+void LaunchHeadScreenDraftChoice(const float* rescored, const int* chosen, int top_b, int O,
+                                 int* out_token, float* out_margin, hipStream_t stream) {
+  HeadScreenDraftChoiceKernel<<<1, 256, 0, stream>>>(rescored, chosen, top_b, O, out_token, out_margin);
 }
 #endif
 
@@ -855,6 +939,24 @@ class HeadScreenWeights {
     if (out_ids) LaunchHeadScreenArgmax(ws.rescored, ws.chosen, top_b, R, vocab, out_ids, stream);
     ws.active = true;
     ws.active_rows = R;
+    ws.active_top_b = top_b;
+  }
+
+  void ScoreDraft(const float* x, __half* xh, int top_b, int* out_token, float* out_margin,
+                  HeadScreenWorkspace& ws, hipStream_t stream = nullptr) const {
+    if (top_b < 1 || top_b > kHeadScreenMaxTopB)
+      throw std::invalid_argument("invalid head screen draft top_b");
+    HIP_OK(hipMemcpyAsync(ws.x_saved, x, static_cast<size_t>(I_) * sizeof(float), hipMemcpyDeviceToDevice, stream));
+    LaunchHeadScreenLinIn(x, suh_, xh, I_, 1, stream);
+    LaunchHeadScreenQ2Coarse(I_, words_t_, scales_t_, xh, 1, O_, ws.maxima, stream);
+    LaunchHeadScreenSelectTopB(ws.maxima, O_ >> 7, top_b, 1, ws.chosen, stream);
+    LaunchHeadScreenSparseRescore(K_, I_, tiles_, svh_, xh, ws.chosen, top_b, 1, O_,
+                                  ws.partial, ws.done, ws.rescored, stream);
+    const int vocab = I_ == kHeadScreenDimInkling2 ? kHeadScreenInkling2Tokens : O_;
+    if (out_token && out_margin)
+      LaunchHeadScreenDraftChoice(ws.rescored, ws.chosen, top_b, vocab, out_token, out_margin, stream);
+    ws.active = true;
+    ws.active_rows = 1;
     ws.active_top_b = top_b;
   }
 

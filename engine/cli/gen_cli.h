@@ -434,7 +434,16 @@ GenResult RunGen(Engine& eng, const GenOptions& o, const std::vector<int>& block
   long& accepted = res.accepted;
   // Prompt lookup's history (fed only when lookup is on).
   LookupIndex history(o.lookup_min);
-  if (lookup) { history.Append(ids); history.Append(std::span<const int>(&gen.back(), 1)); }
+  if (lookup) {
+    [&](auto& e) {
+      if constexpr (requires { e.TokenClasses(); }) {
+        history.AppendPrompt(ids, &e.TokenClasses());
+      } else {
+        history.Append(ids);
+      }
+    }(eng);
+    history.Append(std::span<const int>(&gen.back(), 1));
+  }
   ConversationResume tail = resume;
   tail.length = eng.Length(); tail.mpos = mpos; tail.replay = 0;
   tail.next_id = gen.back(); tail.have_carry = have_carry; tail.pending_tokens.clear();

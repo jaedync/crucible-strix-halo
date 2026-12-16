@@ -116,7 +116,7 @@ __global__ void __launch_bounds__(256) DraftQGemvKernel(const uint4* __restrict_
 #pragma unroll
       for (int q = 0; q < P; ++q) {
         const float v = WaveSum(acc[r][q]);
-        if (lane == 0) logits[(size_t)r * V + row0 + q] = v;
+        if (logits && lane == 0) logits[(size_t)r * V + row0 + q] = v;
         best[r] = fmaxf(best[r], v);
       }
     }
@@ -159,8 +159,8 @@ __device__ __forceinline__ prefill::H16 DraftQ2Unpack16(uint32_t w, _Float16 sc)
 }
 
 // Fast coalesced vector-dot 2-bit coarse draft head for n = 1..2 (MTP-7 single-row drafting).
-// Reads the exact same 512 B tile-paired layout as DraftQ2WmmaKernel with 4..8 KiB LDS, zero
-// shuffles inside the K loop, and full memory bandwidth (~220 GB/s), avoiding WMMA 16-row waste.
+// Reads the exact same 512 B tile-paired layout as DraftQ2WmmaKernel with 5..11 KiB LDS,
+// 1025.5*sum_x VALU-halved unpack, non-temporal scale loads, and optional coarse logits store.
 template <int NR>
 __global__ void __launch_bounds__(256) DraftQ2TileVecKernel(
     const uint4* __restrict__ words_t, const __half* __restrict__ scales_t,
@@ -171,6 +171,7 @@ __global__ void __launch_bounds__(256) DraftQ2TileVecKernel(
   constexpr int kLPairs = L / 2;
   constexpr int H = kHidden / 2;
   __shared__ uint32_t xs_raw[NR * H];
+  __shared__ float s_xsum[NR][L];
   __shared__ float wave_max[8][NR];
   const __half2* xs = reinterpret_cast<const __half2*>(xs_raw);
 
@@ -182,17 +183,34 @@ __global__ void __launch_bounds__(256) DraftQ2TileVecKernel(
   }
   __syncthreads();
 
-  const __half2 bias = __float2half2_rn(1024.f), center = __float2half2_rn(1.5f);
+  if (t < NR * L) {
+    const int r = t / L;
+    const int g = t - r * L;
+    float s = 0.f;
+    for (int p = 0; p < 32; ++p) {
+      const float2 f = __half22float2(xs[r * H + p * L + g]);
+      s += f.x + f.y;
+    }
+    s_xsum[r][g] = 1025.5f * s;
+  }
+  __syncthreads();
+
   const size_t tile_base = (size_t)tile * kLPairs;
   static_assert((kLPairs & 1) == 0);
   float acc[NR];
 #pragma unroll
   for (int r = 0; r < NR; ++r) acc[r] = 0.f;
 
+  const uint16_t* sc16 = reinterpret_cast<const uint16_t*>(scales_t);
+  auto load_scale = [&](size_t idx) -> float {
+    const uint16_t raw = __builtin_nontemporal_load(sc16 + idx);
+    return __half2float(__builtin_bit_cast(__half, raw));
+  };
+
   uint4 q0 = LoadNT(words_t + (tile_base + 0) * 32 + lane);
   uint4 q1 = LoadNT(words_t + (tile_base + 1) * 32 + lane);
-  float s0 = __half2float(scales_t[(tile_base + 0) * 32 + lane]);
-  float s1 = __half2float(scales_t[(tile_base + 1) * 32 + lane]);
+  float s0 = load_scale((tile_base + 0) * 32 + lane);
+  float s1 = load_scale((tile_base + 1) * 32 + lane);
 #pragma unroll 1
   for (int gp = 0; gp < kLPairs; gp += 2) {
     uint4 n0 = make_uint4(0u, 0u, 0u, 0u), n1 = make_uint4(0u, 0u, 0u, 0u);
@@ -200,8 +218,8 @@ __global__ void __launch_bounds__(256) DraftQ2TileVecKernel(
     if (gp + 2 < kLPairs) {
       n0 = LoadNT(words_t + (tile_base + gp + 2) * 32 + lane);
       n1 = LoadNT(words_t + (tile_base + gp + 3) * 32 + lane);
-      ns0 = __half2float(scales_t[(tile_base + gp + 2) * 32 + lane]);
-      ns1 = __half2float(scales_t[(tile_base + gp + 3) * 32 + lane]);
+      ns0 = load_scale((tile_base + gp + 2) * 32 + lane);
+      ns1 = load_scale((tile_base + gp + 3) * 32 + lane);
     }
     const uint4 qs[2] = {q0, q1};
     const float ss[2] = {s0, s1};
@@ -211,19 +229,21 @@ __global__ void __launch_bounds__(256) DraftQ2TileVecKernel(
       const uint32_t w4[4] = {qs[u].x, qs[u].y, qs[u].z, qs[u].w};
       float part[NR];
 #pragma unroll
-      for (int r = 0; r < NR; ++r) part[r] = 0.f;
+      for (int r = 0; r < NR; ++r) part[r] = -s_xsum[r][g];
 #pragma unroll
       for (int wi = 0; wi < 4; ++wi) {
+        uint32_t ww = w4[wi];
 #pragma unroll
         for (int jj = 0; jj < 8; ++jj) {
-          const uint32_t raw = ((w4[wi] >> (jj * 2)) & 0x00030003u) | 0x64006400u;
-          const __half2 v = __hsub2(__hsub2(*reinterpret_cast<const __half2*>(&raw), bias), center);
+          const uint32_t raw = (ww & 0x00030003u) | 0x64006400u;
+          ww >>= 2;
+          const __half2 v = *reinterpret_cast<const __half2*>(&raw);
 #pragma unroll
           for (int r = 0; r < NR; ++r) part[r] = Dot2(v, xs[r * H + (wi * 8 + jj) * L + g], part[r]);
         }
       }
 #pragma unroll
-      for (int r = 0; r < NR; ++r) acc[r] += part[r] * ss[u];
+      for (int r = 0; r < NR; ++r) acc[r] = fmaf(part[r], ss[u], acc[r]);
     }
     q0 = n0; q1 = n1;
     s0 = ns0; s1 = ns1;
@@ -234,7 +254,7 @@ __global__ void __launch_bounds__(256) DraftQ2TileVecKernel(
   for (int r = 0; r < NR; ++r) {
     if (r < n) {
       const float val = acc[r] + __shfl_xor(acc[r], 16);
-      if (half == 0) logits[(size_t)r * V + tok] = val;
+      if (logits && half == 0) logits[(size_t)r * V + tok] = val;
       float mx = val;
 #pragma unroll
       for (int o = 1; o < 16; o <<= 1) mx = fmaxf(mx, __shfl_xor(mx, o));
@@ -352,7 +372,7 @@ __global__ void __launch_bounds__(256) DraftQ2WmmaKernel(
     const int r = prefill::FragmentRow(z);
     if (r < n) {
       const float val = acc[z];
-      logits[(size_t)r * V + tok] = val;
+      if (logits) logits[(size_t)r * V + tok] = val;
       float mx = val;
 #pragma unroll
       for (int o = 1; o < 16; o <<= 1) mx = fmaxf(mx, __shfl_xor(mx, o));
@@ -368,25 +388,20 @@ __global__ void __launch_bounds__(256) DraftQ2WmmaKernel(
   }
 }
 
-// Grid (kDraftQSplits, kDraftQBlocks, n): split s of the slot-th best block of row r, from the engine-order block
-// head (`base`: tiles, I, K; xh = row 0). Writes partial[((r * kDraftQBlocks + slot) * kDraftQSplits + s) * 128 + c]
-// and chosen[r * kDraftQBlocks + slot] (the head block index, -1 when the head has fewer blocks).
-template <int K>
-__global__ void __launch_bounds__(256) DraftQRescoreKernel(LinJob base, const float* __restrict__ maxima, int blocks,
-                                                           int* __restrict__ chosen, float* __restrict__ partial) {
+// Grid (n): selects the kDraftQBlocks best head blocks per row once (exact DraftQBefore order).
+__global__ void __launch_bounds__(256) DraftQSelectTopBKernel(const float* __restrict__ maxima, int blocks,
+                                                              int* __restrict__ chosen) {
   __shared__ float m[kDraftQMaxBlocks];
   __shared__ unsigned char taken[kDraftQMaxBlocks];
-  __shared__ int pick;
-  __shared__ uint32_t xs[(kHidden / 16 / kDraftQSplits) * 8];
-  const int s = blockIdx.x, slot = blockIdx.y, r = blockIdx.z;
-  for (int i = threadIdx.x; i < blocks; i += blockDim.x) m[i] = maxima[(size_t)r * blocks + i], taken[i] = 0;
+  const int r = blockIdx.x;
+  for (int i = threadIdx.x; i < blocks; i += blockDim.x) {
+    m[i] = maxima[(size_t)r * blocks + i];
+    taken[i] = 0;
+  }
   __syncthreads();
-  // Wave 0 takes the best remaining block slot + 1 times (DraftQBefore order, so the pick has DraftQRank == slot):
-  // per round a strided scan per lane and a wave reduction; far cheaper than a rank count per block.
   if (threadIdx.x < 32) {
     const int lane = threadIdx.x;
-    int found = -1;
-    for (int round = 0; round <= slot; ++round) {
+    for (int slot = 0; slot < kDraftQBlocks; ++slot) {
       float bv = -INFINITY;
       int bi = -1;
       for (int j = lane; j < blocks; j += 32)
@@ -397,17 +412,24 @@ __global__ void __launch_bounds__(256) DraftQRescoreKernel(LinJob base, const fl
         const int oi = __shfl_xor(bi, k);
         if (oi >= 0 && (bi < 0 || DraftQBefore(ov, oi, bv, bi))) bv = ov, bi = oi;
       }
-      found = bi;
-      if (bi < 0) break;
-      if (lane == 0) taken[bi] = 1;
+      if (lane == 0) {
+        chosen[r * kDraftQBlocks + slot] = bi;
+        if (bi >= 0) taken[bi] = 1;
+      }
       __builtin_amdgcn_wave_barrier();
       __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup");
     }
-    if (lane == 0) pick = found;
   }
-  __syncthreads();
-  const int block = pick;
-  if (s == 0 && threadIdx.x == 0) chosen[r * kDraftQBlocks + slot] = block;
+}
+
+// Grid (kDraftQSplits, kDraftQBlocks, n): split s of the slot-th best block of row r, from the engine-order block
+// head (`base`: tiles, I, K; xh = row 0). Reads preselected chosen[r * kDraftQBlocks + slot].
+template <int K>
+__global__ void __launch_bounds__(256) DraftQRescoreKernel(LinJob base, const int* __restrict__ chosen,
+                                                           float* __restrict__ partial) {
+  __shared__ uint32_t xs[(kHidden / 16 / kDraftQSplits) * 8];
+  const int s = blockIdx.x, slot = blockIdx.y, r = blockIdx.z;
+  const int block = chosen[r * kDraftQBlocks + slot];
   if (block < 0) return;
   LinJob job = base;
   job.tiles = base.tiles + (size_t)block * 128 * base.I * K / 32;
@@ -421,18 +443,20 @@ __global__ void __launch_bounds__(256) DraftQRescoreKernel(LinJob base, const fl
 }
 
 // One workgroup per row r, one wave per rescored block: LinOutBlock's arithmetic (fixed split order, Wht128,
-// kHadNorm * svh), the logits into logits[r * V + block * 128 + c], and DraftChoiceKernel's top-2 rule over the
-// recomputed logits. svh: the block head's (head block order); ids: vocabulary block ID of each head block.
-// When kNeedChoice=false (DFlash2), writes rescored logits and exits before the unused top-2 reduction.
+// kHadNorm * svh), optional scatter into logits[r * V + block * 128 + c], compact rescored[(r * kDraftQBlocks + wave) * 128],
+// vocab block mapping into chosen_vocab, and DraftChoiceKernel's top-2 rule over the recomputed logits.
 template <bool kNeedChoice = true>
 __global__ void __launch_bounds__(256) DraftQChoiceKernel(const float* __restrict__ partial, const int* __restrict__ chosen,
                                                           const __half* __restrict__ svh, const int* __restrict__ ids,
-                                                          int V, float* __restrict__ logits, DraftChoice* out) {
+                                                          int V, float* __restrict__ logits,
+                                                          float* __restrict__ rescored, int* __restrict__ chosen_vocab,
+                                                          DraftChoice* out) {
   static_assert(kDraftQBlocks == 8);
   __shared__ float best[8], second[8];
   __shared__ int tokens[8];
   const int r = blockIdx.x, lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
   const int block = chosen[r * kDraftQBlocks + wave];
+  if (lane == 0 && chosen_vocab) chosen_vocab[r * kDraftQBlocks + wave] = (block >= 0) ? ids[block] : -1;
   float b = -INFINITY, s = -INFINITY;
   int id = 0;
   if (block >= 0) {
@@ -446,10 +470,12 @@ __global__ void __launch_bounds__(256) DraftQChoiceKernel(const float* __restric
     __half scale[4];
     LinScaleLane(svh, block * 128 + lane * 4, scale);
     LinOutLane(sum, scale, v);  // LinOutBlock's split sum, Wht128 and kHadNorm * svh (0 + sum adds nothing)
+    float* res_dst = rescored ? (rescored + (size_t)(r * kDraftQBlocks + wave) * 128 + lane * 4) : nullptr;
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
       const int c = block * 128 + lane * 4 + i;
-      logits[(size_t)r * V + c] = v[i];
+      if (logits) logits[(size_t)r * V + c] = v[i];
+      if (res_dst) res_dst[i] = v[i];
       if constexpr (kNeedChoice) {
         const int token = ids[block] * 128 + lane * 4 + i;
         if (v[i] > b || (v[i] == b && token < id)) {
@@ -532,11 +558,14 @@ class DraftQuantHead {
     HIP_OK(hipMalloc(&scales_, (size_t)cap_blocks_ * 128 * ng * sizeof(__half)));
     HIP_OK(hipMalloc(&maxima_, (size_t)kDraftQMaxRows * cap_blocks_ * sizeof(float)));
     HIP_OK(hipMalloc(&chosen_, (size_t)kDraftQMaxRows * kDraftQBlocks * sizeof(int)));
+    HIP_OK(hipMalloc(&chosen_vocab_, (size_t)kDraftQMaxRows * kDraftQBlocks * sizeof(int)));
+    HIP_OK(hipMalloc(&rescored_, (size_t)kDraftQMaxRows * kDraftQBlocks * 128 * sizeof(float)));
     HIP_OK(hipMalloc(&partial_, (size_t)kDraftQMaxRows * kDraftQBlocks * kDraftQSplits * 128 * sizeof(float)));
     QuantizeAndUpload(head, blocks.data(), blocks_, 0);
   }
   ~DraftQuantHead() {
-    for (void* p : {(void*)words_, (void*)scales_, (void*)maxima_, (void*)chosen_, (void*)partial_})
+    for (void* p : {(void*)words_, (void*)scales_, (void*)maxima_, (void*)chosen_,
+                    (void*)chosen_vocab_, (void*)rescored_, (void*)partial_})
       if (p) HIP_OK_CLEANUP(hipFree(p));
   }
   DraftQuantHead(const DraftQuantHead&) = delete;
@@ -560,7 +589,7 @@ class DraftQuantHead {
     for (int r0 = 0; r0 < n; r0 += kDraftQMaxRows) {
       const int chunk = std::min(kDraftQMaxRows, n - r0);
       const __half* xh_c = xh + (size_t)r0 * kHidden;
-      float* log_c = logits + (size_t)r0 * V_;
+      float* log_c = logits ? (logits + (size_t)r0 * V_) : nullptr;
       DraftChoice* ch_c = choice ? choice + r0 : nullptr;
       Coarse(xh_c, chunk, log_c, stream);
       Rescore(xh_c, chunk, stream);
@@ -569,25 +598,30 @@ class DraftQuantHead {
   }
   // The three passes of Score, public for the stage times of tests/draft_quant_test.hip.
   void Rescore(const __half* xh, int n, hipStream_t stream = nullptr) const {
+    DraftQSelectTopBKernel<<<n, 256, 0, stream>>>(maxima_, blocks_, chosen_);
     LinJob base{};
     base.tiles = tiles_;
     base.xh = const_cast<__half*>(xh);
     base.I = kHidden;
     base.K = K_;
     const dim3 grid(kDraftQSplits, kDraftQBlocks, n);
-    if (K_ == 8) DraftQRescoreKernel<8><<<grid, 256, 0, stream>>>(base, maxima_, blocks_, chosen_, partial_);
+    if (K_ == 8) DraftQRescoreKernel<8><<<grid, 256, 0, stream>>>(base, chosen_, partial_);
 #ifdef QWEN4_MODEL_TARGET
-    else if (K_ == 7) DraftQRescoreKernel<7><<<grid, 256, 0, stream>>>(base, maxima_, blocks_, chosen_, partial_);
-    else if (K_ == 4) DraftQRescoreKernel<4><<<grid, 256, 0, stream>>>(base, maxima_, blocks_, chosen_, partial_);
-    else if (K_ == 3) DraftQRescoreKernel<3><<<grid, 256, 0, stream>>>(base, maxima_, blocks_, chosen_, partial_);
+    else if (K_ == 7) DraftQRescoreKernel<7><<<grid, 256, 0, stream>>>(base, chosen_, partial_);
+    else if (K_ == 4) DraftQRescoreKernel<4><<<grid, 256, 0, stream>>>(base, chosen_, partial_);
+    else if (K_ == 3) DraftQRescoreKernel<3><<<grid, 256, 0, stream>>>(base, chosen_, partial_);
 #endif
-    else if (K_ == 6) DraftQRescoreKernel<6><<<grid, 256, 0, stream>>>(base, maxima_, blocks_, chosen_, partial_);
-    else if (K_ == 5) DraftQRescoreKernel<5><<<grid, 256, 0, stream>>>(base, maxima_, blocks_, chosen_, partial_);
+    else if (K_ == 6) DraftQRescoreKernel<6><<<grid, 256, 0, stream>>>(base, chosen_, partial_);
+    else if (K_ == 5) DraftQRescoreKernel<5><<<grid, 256, 0, stream>>>(base, chosen_, partial_);
     else std::abort();
   }
   void Choose(int n, float* logits, const int* ids, DraftChoice* choice, hipStream_t stream = nullptr) const {
-    if (choice) DraftQChoiceKernel<true><<<n, 256, 0, stream>>>(partial_, chosen_, svh_, ids, V_, logits, choice);
-    else DraftQChoiceKernel<false><<<n, 256, 0, stream>>>(partial_, chosen_, svh_, ids, V_, logits, nullptr);
+    if (choice)
+      DraftQChoiceKernel<true><<<n, 256, 0, stream>>>(partial_, chosen_, svh_, ids, V_, logits, rescored_, chosen_vocab_,
+                                                      choice);
+    else
+      DraftQChoiceKernel<false><<<n, 256, 0, stream>>>(partial_, chosen_, svh_, ids, V_, logits, rescored_,
+                                                       chosen_vocab_, nullptr);
   }
   // The coarse pass alone (DraftQGemvKernel): logits and block maxima of n rows.
   void Coarse(const __half* xh, int n, float* logits, hipStream_t stream = nullptr) const {
@@ -596,8 +630,10 @@ class DraftQuantHead {
   }
   int Vocabulary() const { return V_; }
   int Bits() const { return bits_; }
-  // The last Score's rescored head blocks [n][kDraftQBlocks] and coarse block maxima [n][blocks] (tests).
+  // The last Score's rescored head blocks [n][kDraftQBlocks], vocab block IDs, compact rescored logits, and maxima.
   const int* Chosen() const { return chosen_; }
+  const int* ChosenVocab() const { return chosen_vocab_; }
+  const float* Rescored() const { return rescored_; }
   const float* Maxima() const { return maxima_; }
   // Device bytes of the low-bit copy (words and scales), as the load line prints them.
   size_t Bytes() const {
@@ -679,7 +715,7 @@ class DraftQuantHead {
         for (int r0 = 0; r0 < n; r0 += kDraftQMaxRows) {
           const int cn = std::min(kDraftQMaxRows, n - r0);
           const __half* xh_c = xh + (size_t)r0 * kHidden;
-          float* log_c = logits + (size_t)r0 * V_;
+          float* log_c = logits ? (logits + (size_t)r0 * V_) : nullptr;
           float* max_c = maxima_ + (size_t)r0 * blocks_;
           if (cn == 1) {
             DraftQ2TileVecKernel<1><<<blocks_, 256, 0, stream>>>(w, scales_, xh_c, cn, V_, log_c, max_c);
@@ -695,7 +731,7 @@ class DraftQuantHead {
     for (int r0 = 0; r0 < n; r0 += 8) {
       const int cn = std::min(8, n - r0);
       const __half* xh_c = xh + (size_t)r0 * kHidden;
-      float* log_c = logits + (size_t)r0 * V_;
+      float* log_c = logits ? (logits + (size_t)r0 * V_) : nullptr;
       float* max_c = maxima_ + (size_t)r0 * blocks_;
       const int rows = cn <= 1 ? 1 : cn <= 2 ? 2 : cn <= 4 ? 4 : 8;
       const size_t lds = (size_t)rows * kHidden * sizeof(__half);
@@ -714,6 +750,8 @@ class DraftQuantHead {
   __half* scales_ = nullptr;
   float* maxima_ = nullptr;
   int* chosen_ = nullptr;
+  int* chosen_vocab_ = nullptr;
+  float* rescored_ = nullptr;
   float* partial_ = nullptr;
 };
 

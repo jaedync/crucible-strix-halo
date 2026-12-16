@@ -156,13 +156,16 @@
 #ifdef QWEN4_MODEL_TARGET
     if (m_.mtp.fe.IsBf16())
       qwen4::LaunchBf16Linear(m_.mtp.fe.bf16,kHidden,kHidden,mE_,kHidden,mep_,kHidden,nullptr,rows,false,false);
+    else
+      RunGroup(P.mtp_fe,true,true);
     if (m_.mtp.fh.IsBf16())
       // mN_ and mhp_ store [rows][kStreams][kHidden] contiguously -> read m_.mtp.fh.bf16 once for all streams.
       qwen4::LaunchBf16Linear(m_.mtp.fh.bf16,kHidden,kHidden,mN_,kHidden,mhp_,kHidden,nullptr,kStreams*rows,false,false);
-    if (!m_.mtp.fe.IsBf16() || !m_.mtp.fh.IsBf16())
-      RunGroup(P.mtp_in,true,true);
+    else
+      RunGroup(P.mtp_fh,true,true);
 #else
-    RunGroup(P.mtp_in,true,true);
+    if (!m_.mtp.fe.IsBf16()) RunGroup(P.mtp_fe,true,true);
+    if (!m_.mtp.fh.IsBf16()) RunGroup(P.mtp_fh,true,true);
 #endif
     MtpFuseKernel<<<dim3(kWide/256,rows),256>>>(mhp_,mep_,H_);
     Mark("mtp_in");
@@ -226,11 +229,15 @@
     Mark("hc_mix");
     head_screen_ws_.active = false;
     head_screen_plan_ = nullptr;
-    // DraftQGemvKernel<2|4, 1|2|4|8> has 0 spills under ROCm 10.2 on both Qwen4 and Flash-Next.
+    draft_q_rescored_only_ = false;
+    draft_screen_active_ = false;
+    mtp_spans_q_rescored_ = 0;
+    // Tile-paired DraftQ2TileVecKernel (n=1..2) / DraftQ2WmmaKernel (n=3..16) with 1-WG SelectRescoredPackets.
     if (draft_q_ && n <= kMaxStreams) {
-      const Group& head=DraftGroup(n);
-      LinInKernel<<<(head.nin+7)/8,256>>>(head.d_jobs,head.d_in,head.nin);
-      draft_q_->Score(head.jobs[0].xh,n,logits_,draft_blocks_,choice_);
+      crucible::LaunchHeadScreenLinIn(x_, m_.head.suh, xh_, kHidden, n, nullptr);
+      const bool rescored_only = (n <= kDraftQMaxRows);
+      draft_q_->Score(xh_, n, rescored_only ? nullptr : logits_, draft_blocks_, choice_);
+      if (rescored_only) mtp_spans_q_rescored_ = n;
 #ifdef QWEN4_MODEL_TARGET
     } else if (m_.head.IsBf16() && bf16_draft_q_ && n <= kMaxStreams) {
       bf16_draft_q_->Score(x_,xh_,n,logits_,draft_blocks_,choice_);

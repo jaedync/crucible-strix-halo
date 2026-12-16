@@ -1197,7 +1197,7 @@ class BatchSpecDecoder : public BatchMtpSlots {
         engine_.DraftHead({kDFlashDraftBlocks98k.begin(), kDFlashDraftBlocks98k.end()}, true, false, false);
       } else
 #endif
-      engine_.DraftHead({kDefaultDraftBlocks.begin(), kDefaultDraftBlocks.end()}, true, false, false);
+      engine_.DraftHead({kServeDraftBlocks.begin(), kServeDraftBlocks.end()}, true, false, false);
     } else {
       engine_.DraftHead(blocks, true, false, false);
       std::fprintf(stderr, "%s\n", ServeDraftHeadLine((int)blocks.size(), (int)kDefaultDraftBlocks.size(),
@@ -1394,7 +1394,14 @@ class BatchSpecDecoder : public BatchMtpSlots {
     state.value = r.draft_value != 0;
     state.tally.detail = r.draft_detail != 0;
     state.grammar = r.grammar;
-    if (r.lookup) { state.history = crucible::LookupIndex(r.lookup_min); state.history.Append(r.ids); }
+    if (r.lookup) {
+      state.history = crucible::LookupIndex(r.lookup_min);
+      if constexpr (requires { engine_.TokenClasses(); }) {
+        state.history.AppendPrompt(r.ids, &engine_.TokenClasses());
+      } else {
+        state.history.Append(r.ids);
+      }
+    }
 #ifdef QWEN4_MODEL_TARGET
     if (engine_.HasDFlash2()) {
       // Checkpoints contain only the verified target. A fresh draft suffix cannot read a prior tenant's KV.

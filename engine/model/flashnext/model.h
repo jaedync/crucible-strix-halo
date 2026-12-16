@@ -380,8 +380,14 @@ class Loader {
       m.final_hc = HcW(P + "hyper_connection_mixer.", false);
       m.head = LinW("lm_head", FrontSplits({"lm_head"})[0]);
     }
-    m.mtp.fe = LinW("mtp.fc_embedding", 0, mtp_native_fp8_bf16_);
-    m.mtp.fh = LinW("mtp.fc_hidden", 0, mtp_native_fp8_bf16_);
+    const int fe_front = (!native_fp8_bf16_ && !mtp_native_fp8_bf16_ && ck_.Has("mtp.fc_embedding.trellis"))
+                             ? FrontSplits({"mtp.fc_embedding"})[0]
+                             : 0;
+    const int fh_front = (!native_fp8_bf16_ && !mtp_native_fp8_bf16_ && ck_.Has("mtp.fc_hidden.trellis"))
+                             ? FrontSplits({"mtp.fc_hidden"})[0]
+                             : 0;
+    m.mtp.fe = LinW("mtp.fc_embedding", fe_front, mtp_native_fp8_bf16_);
+    m.mtp.fh = LinW("mtp.fc_hidden", fh_front, mtp_native_fp8_bf16_);
     m.mtp.ne1 = F32("mtp.pre_fc_norm_embedding.weight", 1.f);
     m.mtp.nh1 = F32("mtp.pre_fc_norm_hidden.weight", 1.f);
     // CRUCIBLE_DRAFT_CHAIN hc8: int8 HC for the MTP layer and its mixer only (drafts only; the trunk keeps fp16).
