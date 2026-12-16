@@ -240,15 +240,19 @@ int main(int argc, char** argv) {
   CHECK(lines[0].find("\"ping\":true") != std::string::npos);
   CHECK(lines[0].find(R"("output_sampling":1,)") != std::string::npos);
   CHECK(lines[0].find(R"("tool_sampling":1,)") != std::string::npos);
-  CHECK(lines[0].find(R"("think_moe_top_k_max":0,)") != std::string::npos);
+  CHECK(lines[0].find(R"("think_moe_top_k_max":8,)") != std::string::npos);
 
   auto send_cmd = [&](const std::string& cmd) {
     CHECK(vt.serve_command(srv, cmd.c_str(), cmd.size()) == CRUCIBLE_OK);
   };
   send_cmd(R"({"op":"ping"})");
-  // The checkpoint fixes the router width. Reject even its native k and keep the session usable.
-  for (const std::string fields : {R"("think_moe_top_k":2)", R"("think_moe_top_k":6,"think_moe_alpha_norm":true)",
+  // Out-of-range router width, orphan alpha_norm, orphan/oversized think_moe_end, and bad phase options must fail
+  // closed while keeping the session usable.
+  for (const std::string fields : {R"("think_moe_top_k":9,"in_thinking":1,"think_end_id":5)",
+                                   R"("think_moe_top_k":0,"in_thinking":1,"think_end_id":5)",
                                    R"("think_moe_alpha_norm":false)", R"("think_moe_end":1)",
+                                   R"("think_moe_top_k":4,"think_moe_end":2)",
+                                   R"("think_moe_top_k":4,"in_thinking":1)",
                                    R"("output_sampling":{"top_k":257})", R"("in_thinking":1,"output_sampling":{})",
                                    R"("tool_sampling":{},"tool_start_id":1,"tool_end_id":1)",
                                    R"("tool_sampling":{"min_p":2},"tool_start_id":1,"tool_end_id":2)"}) {
@@ -258,6 +262,9 @@ int main(int argc, char** argv) {
           lines[before].find(R"("recoverable":true)") != std::string::npos);
   }
   for (const std::string fields : {R"("output_sampling":{"temperature":0},"think_end_id":5,"in_thinking":1)",
+                                   R"("think_moe_top_k":4,"think_moe_alpha_norm":true,"think_end_id":5,"in_thinking":1)",
+                                   R"("think_moe_top_k":4,"think_moe_alpha_norm":false,"think_moe_end":1)",
+                                   R"("think_moe_top_k":8,"think_end_id":5,"in_thinking":1)",
                                    R"("tool_sampling":{},"tool_start_id":6,"tool_end_id":7,"in_tool_call":1)",
                                    R"("tool_sampling":{"top_p":0.5},"tool_start_id":6,"tool_end_id":7,)"
                                    R"("output_sampling":{"top_k":2},"temperature":0.8,"think_end_id":5,"in_thinking":1)"}) {

@@ -43,7 +43,8 @@ void DestroyDsv41GpuModelTu(DeepseekV41GpuModel* model) noexcept;
 std::vector<float> RunDsv41ForwardTu(DeepseekV41GpuModel& model, const std::vector<int>& input_ids,
                                      Dsv41DeviceState& st, bool full_logits, bool exact_mode, hipStream_t stream,
                                      const std::vector<uint8_t>* image_mask, bool capture_dspark_taps,
-                                     Dsv41VerifyRollback* rb, bool compute_logits, HeadScreenHint hint, int prompt_tokens = 0);
+                                     Dsv41VerifyRollback* rb, bool compute_logits, HeadScreenHint hint,
+                                     int prompt_tokens = 0, Dsv41MoeRoute moe_route = {});
 void RunDsv41RestoreVerifyStepTu(const DeepseekV41GpuModel& model, Dsv41DeviceState& st, const Dsv41VerifyRollback& rb,
                                  int keep_steps, hipStream_t stream);
 void RunDsv41UpdateDsparkKvTu(DeepseekV41GpuModel& model, Dsv41DeviceState& st, int n_rows, bool exact_mode,
@@ -212,7 +213,7 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
         throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "deepseekv41 open: stop_id out of vocab range");
       }
     }
-    const auto opt = ValidateSampling(request, cfg_.geom.vocab_size);
+    const auto opt = ValidateSampling(request, cfg_.geom.vocab_size, cfg_.geom.MaxRouteK());
     for (const Slot& sl : slots_) {
       if (sl.active && sl.request_id == id) {
         throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "deepseekv41 open: duplicate active request_id");
@@ -371,17 +372,27 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
     try {
       size_t sub_off = sl.prefill_cursor;
       size_t pt_idx = 0;
+      const int64_t moe_end_i64 = sl.req.phases.think_moe_end;
+      const size_t moe_split =
+          (sl.req.phases.think_moe_top_k > 0 && moe_end_i64 > 0) ? static_cast<size_t>(moe_end_i64) : 0u;
       while (sub_off < chunk_end) {
         size_t sub_end = chunk_end;
         bool has_capture = false;
         Dsv41CapturePoint cap_pt;
         if (pt_idx < points.size() && points[pt_idx].pos <= chunk_end) {
           sub_end = points[pt_idx].pos;
-          cap_pt = points[pt_idx++];
           has_capture = true;
         }
+        if (moe_split > sub_off && moe_split < sub_end) {
+          sub_end = moe_split;
+          has_capture = false;
+        }
+        if (has_capture) cap_pt = points[pt_idx++];
         const size_t sub_n = sub_end - sub_off;
         const bool is_last_sub = (sub_end >= total);
+        const sampling::Phase p_phase =
+            (moe_end_i64 > static_cast<int64_t>(sub_off)) ? sampling::Phase::Thinking : sl.req.phases.Initial();
+        const auto route = Dsv41RouteForPhase(cfg_, sl.req.phases, p_phase);
         const auto plan = crucible::deepseekv41::ResolveDsv41PrefillPlan(
             cfg_, static_cast<int>(total), exact_mode, /*full_logits=*/false, /*compute_logits=*/is_last_sub,
             sl.dev_state.pos, sl.dev_state.pending_decoder_begin, sl.dev_state.decoder_window_valid);
@@ -394,7 +405,7 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
         std::vector<float> chunk_logits = crucible::deepseekv41::RunDsv41ForwardTu(
             *model_, slice, sl.dev_state, /*full_logits=*/false, exact_mode, stream_->handle, nullptr,
             /*capture_dspark_taps=*/need_dspark_kv, nullptr, /*compute_logits=*/is_last_sub, ScreenHint(sl, exact_mode),
-            static_cast<int>(total));
+            static_cast<int>(total), route);
         if (is_last_sub) sl.pending_logits = std::move(chunk_logits);
         if (need_dspark_kv && dec_n > 0) {
           sl.dev_state.mtp_pos = static_cast<int>(sub_off) + skip;
@@ -488,9 +499,10 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
         const double t0 = SteadyNowSeconds();
         mutated = true;
         const bool use_dspark = dspark_enabled_ && sl.req.spec > 0;
+        const auto route = Dsv41RouteForPhase(cfg_, sl.req.phases, sl.sampler.phase);
         sl.pending_logits = crucible::deepseekv41::RunDsv41ForwardTu(
             *model_, {sl.last_token}, sl.dev_state, /*full_logits=*/false, exact_mode, stream_->handle, nullptr,
-            /*capture_dspark_taps=*/use_dspark, nullptr, /*compute_logits=*/true, ScreenHint(sl, exact_mode));
+            /*capture_dspark_taps=*/use_dspark, nullptr, /*compute_logits=*/true, ScreenHint(sl, exact_mode), 0, route);
         sl.history.push_back(sl.last_token);
         sl.decoder_contiguous_rows = std::min(W, sl.decoder_contiguous_rows + 1);
         if (use_dspark) {
@@ -538,7 +550,11 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
       poisoned_ = true;
       throw;
     }
-    const int k_draft = std::min(k_max, prop.confidence_keep_len);
+    int k_draft = std::min(k_max, prop.confidence_keep_len);
+    std::vector<int> drafts(prop.draft_tokens.begin(), prop.draft_tokens.begin() + k_draft);
+    std::vector<int> no_buckets;
+    sl.req.phases.LimitDrafts(drafts, sl.sampler.phase, cfg_.geom.num_experts_per_tok, no_buckets);
+    k_draft = static_cast<int>(drafts.size());
     if (k_draft <= 0) {
       return StepLocked({id});
     }
@@ -546,14 +562,15 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
     std::vector<int> verify_ids;
     verify_ids.reserve(static_cast<size_t>(k_draft + 1));
     verify_ids.push_back(sl.last_token);
-    for (int i = 0; i < k_draft; ++i) verify_ids.push_back(prop.draft_tokens[static_cast<size_t>(i)]);
+    for (int i = 0; i < k_draft; ++i) verify_ids.push_back(drafts[static_cast<size_t>(i)]);
 
     bool mutated = false;
     try {
       mutated = true;
+      const auto route = Dsv41RouteForPhase(cfg_, sl.req.phases, sl.sampler.phase);
       const std::vector<float> all_logits = crucible::deepseekv41::RunDsv41ForwardTu(
           *model_, verify_ids, sl.dev_state, /*full_logits=*/true, exact_mode, stream_->handle, nullptr,
-          /*capture_dspark_taps=*/true, &sl.rollback, true, ScreenHint(sl, exact_mode));
+          /*capture_dspark_taps=*/true, &sl.rollback, true, ScreenHint(sl, exact_mode), 0, route);
 
       const int V = cfg_.geom.vocab_size;
       const int W = std::max(1, cfg_.geom.sliding_window);
@@ -568,7 +585,7 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
         const int tok = sl.sampler.Draw(sl.req, row_logits, sl.emitted);
         out.push_back(CommitTarget(sl, tok));
 
-        const bool matched_draft = (i < k_draft && tok == prop.draft_tokens[static_cast<size_t>(i)]);
+        const bool matched_draft = (i < k_draft && tok == drafts[static_cast<size_t>(i)]);
         if (matched_draft) ++accepted;
         const bool is_stop =
             (sl.req.default_stop && IsDsv41Eos(cfg_, tok)) ||
@@ -654,7 +671,9 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
 
  private:
   void FinalizeCompletedSlot(Slot& sl) {
-    if (!cache_ || cache_->Budget() == 0 || sl.req.cache_control == "bypass") {
+    // Routed thinking turns may cross </think> and switch expert widths mid-generation, so never save generated tails.
+    if (!cache_ || cache_->Budget() == 0 || sl.req.cache_control == "bypass" ||
+        sl.req.phases.think_moe_top_k > 0) {
       sl.resident_valid = false;
       sl.resident_history.clear();
       return;

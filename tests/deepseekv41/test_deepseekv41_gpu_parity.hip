@@ -1500,7 +1500,7 @@ static void TestOperatorKernels(hipStream_t stream) {
     int* d_mids = reinterpret_cast<int*>(op_a.AllocBytes(c_mids.size() * 4u));
     float* d_mw = reinterpret_cast<float*>(op_a.AllocBytes(c_mw.size() * 4u));
     hipLaunchKernelGGL(Dsv41MoeGateKernel, dim3(R_op), dim3(256), 0, stream, d_mlog, d_mb, nullptr, nullptr, R_op, E_op,
-                       K_op, 0.5f, 1.8f, 1, /*scoring_mode=*/0, d_mids, d_mw);
+                       K_op, K_op, 0.5f, 1.8f, 1, /*scoring_mode=*/0, d_mids, d_mw);
     std::vector<int> g_mids(c_mids.size());
     std::vector<float> g_mw(c_mw.size());
     HIP_OK(hipMemcpyAsync(g_mids.data(), d_mids, g_mids.size() * 4u, hipMemcpyDeviceToHost, stream));
@@ -1523,7 +1523,7 @@ static void TestOperatorKernels(hipStream_t stream) {
       int* d_bi = reinterpret_cast<int*>(op_a.AllocBytes(K_op * 4u));
       float* d_bw = reinterpret_cast<float*>(op_a.AllocBytes(K_op * 4u));
       hipLaunchKernelGGL(Dsv41MoeGateKernel, dim3(1), dim3(256), 0, stream, d_blog, d_zb, nullptr, nullptr, 1, E_op,
-                         K_op, 1.0f, 1.0f, 1, /*scoring_mode=*/0, d_bi, d_bw);
+                         K_op, K_op, 1.0f, 1.0f, 1, /*scoring_mode=*/0, d_bi, d_bw);
       std::vector<int> h_bi(K_op, -99);
       HIP_OK(hipMemcpyWithStream(h_bi.data(), d_bi, K_op * 4u, hipMemcpyDeviceToHost, stream));
       CHECK(h_bi[0] == 3);

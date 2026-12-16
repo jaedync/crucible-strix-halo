@@ -261,13 +261,137 @@ static void RunPhaseCase(const std::string& ckpt_dir) {
   req.max_tokens = 3;
   CHECK(run(false) == std::vector<int>({3, 1, 3}));
 
-  p.think_moe_top_k = cfg.geom.num_experts_per_tok;
+  // Out-of-range think_moe_top_k (> n_routed_experts) must fail closed.
+  p.think_moe_top_k = cfg.geom.n_routed_experts + 1;
   try {
     session.Open(1, req);
     CHECK(false);
   } catch (const crucible::ffi::Failure& failure) {
     CHECK(failure.Status() == CRUCIBLE_E_INVALID_ARGUMENT);
   }
+}
+
+// Verify dynamic thinking-only MoE routing (think_moe_top_k + Eq. 4 alpha_norm):
+// 1. Stock k == native_k (both alpha_norm=false and true) is 0-ULP bit-identical to default route.
+// 2. Varying k in {1, 2, 4, 8} with alpha_norm=false vs true changes hidden states cleanly and matches CPU ref.
+// 3. Thinking-only routing switches cleanly back to native_k at </think>, with spec=0 == spec=5 bit-exact!
+// 4. Continuation replay with think_moe_end splits prefill at </think> and matches unbroken generation bit-for-bit!
+static void RunThinkMoeRouteCase(const std::string& ckpt_dir) {
+  auto hw = LoadDeepseekV41HostCheckpoint(ckpt_dir);
+  const auto cfg = hw.cfg;
+  auto dw = LoadHostDsparkWeightsFromDir(ckpt_dir, cfg);
+  auto model = std::make_shared<DeepseekV41CpuModel>(std::move(hw), 128);
+  auto dspark = std::make_shared<DeepseekV41DsparkCpuModel>(*model, std::move(dw));
+
+  const std::vector<int> prompt = {5, 11, 19, 23, 29, 31, 37, 41};
+  const int native_k = cfg.geom.num_experts_per_tok;  // 2
+  const int n_routed = cfg.geom.n_routed_experts;     // 8
+
+  auto eval_route = [&](Dsv41MoeRoute route) {
+    DeepseekV41CpuState st = model->CreateState();
+    return model->Forward(prompt, st, /*full_logits=*/false, nullptr, nullptr, nullptr, route);
+  };
+  const std::vector<float> base_logits = eval_route({});
+  const std::vector<float> nat_false = eval_route({native_k, false});
+  const std::vector<float> nat_true = eval_route({native_k, true});
+  CHECK(std::memcmp(base_logits.data(), nat_false.data(), base_logits.size() * sizeof(float)) == 0);
+  CHECK(std::memcmp(base_logits.data(), nat_true.data(), base_logits.size() * sizeof(float)) == 0);
+
+  // Non-native k (1, 4, 8) and alpha_norm=false vs alpha_norm=true must produce finite, distinct logits.
+  const std::vector<float> k1_renorm = eval_route({1, false});
+  const std::vector<float> k1_alpha = eval_route({1, true});
+  const std::vector<float> k4_renorm = eval_route({4, false});
+  const std::vector<float> k4_alpha = eval_route({4, true});
+  const std::vector<float> k8_alpha = eval_route({n_routed, true});
+  for (const auto& v : {k1_renorm, k1_alpha, k4_renorm, k4_alpha, k8_alpha}) {
+    CHECK(v.size() == base_logits.size());
+    for (float x : v) CHECK(std::isfinite(x));
+  }
+  CHECK(std::memcmp(k1_renorm.data(), k1_alpha.data(), base_logits.size() * sizeof(float)) != 0);
+  CHECK(std::memcmp(k4_renorm.data(), k4_alpha.data(), base_logits.size() * sizeof(float)) != 0);
+  CHECK(std::memcmp(k4_alpha.data(), base_logits.data(), base_logits.size() * sizeof(float)) != 0);
+  CHECK(std::memcmp(k8_alpha.data(), k4_alpha.data(), base_logits.size() * sizeof(float)) != 0);
+
+  // Pick a think_end_id that actually appears in an unbroken greedy run with think_moe_top_k=4, alpha_norm=true,
+  // then assert: (a) spec=0 and spec=5 match bit-for-bit across </think>; (b) Output phase tokens after </think>
+  // switch back to native k=2; (c) continuation replay with think_moe_end matches unbroken run bit-for-bit!
+  crucible::ffi::deepseekv41::DeepseekV41HostSession session(cfg, model, dspark, 128, {}, 4);
+  auto run_sess = [&](const crucible::ffi::OpenRequest& req, bool verify) {
+    session.Open(1, req);
+    std::vector<int> toks;
+    bool done = false;
+    auto ingest = [&](const crucible::ffi::Events& evs) {
+      for (const auto& e : evs) {
+        if (e.kind == CRUCIBLE_EVENT_TOKEN) toks.push_back(e.token);
+        if (e.kind == CRUCIBLE_EVENT_DONE) done = true;
+      }
+    };
+    size_t cur = 0;
+    while (cur < req.ids.size()) ingest(session.PrefillChunk(1, cur));
+    while (!done) ingest(verify ? session.VerifyStep({1}) : session.Step({1}));
+    return toks;
+  };
+
+  // Probe a routed Thinking run (sampled so tokens are distinct) and pick the first unique token at index >= 1
+  // as think_end_id so we test Thinking -> </think> -> Output routing transition across DSpark and continuation replay!
+  crucible::ffi::OpenRequest probe;
+  probe.ids = prompt;
+  probe.max_tokens = 10;
+  probe.default_stop = false;
+  probe.temperature = 0.8;
+  probe.top_k = 16;
+  probe.seed = 424242u;
+  probe.spec = 5;
+  probe.phases.in_thinking = true;
+  probe.phases.think_end_id = cfg.geom.vocab_size - 1;  // unlikely to hit during probe
+  probe.phases.think_moe_top_k = 4;
+  probe.phases.think_moe_alpha_norm = true;
+  const std::vector<int> all_think = run_sess(probe, false);
+  CHECK(all_think.size() == 10u);
+  int close_idx = 0;
+  for (int i = 1; i < 6; ++i) {
+    if (std::find(all_think.begin(), all_think.begin() + i, all_think[static_cast<size_t>(i)]) ==
+        all_think.begin() + i) {
+      close_idx = i;
+      break;
+    }
+  }
+  const int close_tok = all_think[static_cast<size_t>(close_idx)];
+  CHECK(close_idx >= 1);
+
+  // Now run with think_end_id = close_tok: steps 0..close_idx run under k=4+alpha_norm, later steps switch to native k=2!
+  crucible::ffi::OpenRequest routed = probe;
+  routed.phases.think_end_id = close_tok;
+  const std::vector<int> ar_routed = run_sess(routed, false);
+  const std::vector<int> sp_routed = run_sess(routed, true);
+  CHECK(ar_routed.size() == 10u);
+  for (int i = 0; i <= close_idx; ++i) {
+    CHECK(ar_routed[static_cast<size_t>(i)] == all_think[static_cast<size_t>(i)]);
+  }
+  CHECK(sp_routed == ar_routed);
+
+  // Continuation replay: prompt + first (close_idx + 2) emitted tokens (close_tok is at index prompt.size() + close_idx).
+  // Rows [0, prompt.size() + close_idx) ran under k=4+alpha_norm; close_tok and later rows ran under native k=2!
+  const int prefix_gen = close_idx + 2;
+  crucible::ffi::OpenRequest cont;
+  cont.ids = prompt;
+  cont.ids.insert(cont.ids.end(), ar_routed.begin(), ar_routed.begin() + prefix_gen);
+  cont.max_tokens = 10 - prefix_gen;
+  cont.default_stop = false;
+  cont.temperature = probe.temperature;
+  cont.top_k = probe.top_k;
+  cont.seed = probe.seed;
+  cont.spec = 5;
+  cont.phases.in_thinking = false;
+  cont.phases.think_end_id = close_tok;
+  cont.phases.think_moe_top_k = 4;
+  cont.phases.think_moe_alpha_norm = true;
+  cont.phases.think_moe_end = static_cast<int>(prompt.size() + static_cast<size_t>(close_idx));
+  const std::vector<int> cont_ar = run_sess(cont, false);
+  const std::vector<int> cont_sp = run_sess(cont, true);
+  const std::vector<int> expected_tail(ar_routed.begin() + prefix_gen, ar_routed.end());
+  CHECK(cont_ar == expected_tail);
+  CHECK(cont_sp == expected_tail);
 }
 
 int main() {
@@ -283,6 +407,7 @@ int main() {
     test_util::BuildSyntheticCheckpoint(base / "dense", opt);
     RunRollbackCase((base / "dense").string(), "dense");
     RunPhaseCase((base / "dense").string());
+    RunThinkMoeRouteCase((base / "dense").string());
   }
 
   // Test 2: EXL3 mul1 checkpoint (K=1.5/2/4/5/6 + wo_a.slice.{0,1}) with DSpark + Engram.

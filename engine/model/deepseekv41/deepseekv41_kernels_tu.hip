@@ -133,8 +133,8 @@ void LaunchDsv41MoeGate(const float* logits, const float* bias, const float* bia
     throw std::invalid_argument("deepseek_v41 gpu: invalid MoeGate parameters");
   }
   hipLaunchKernelGGL(Dsv41MoeGateKernel, dim3(static_cast<unsigned>(rows)), dim3(256), 0, stream,
-                     logits, bias, bias_vl, image_mask, rows, n_experts, topk, gate_temp, route_scale,
-                     norm_topk_prob ? 1 : 0, /*scoring_mode=*/0, out_indices, out_weights);
+                     logits, bias, bias_vl, image_mask, rows, n_experts, topk, topk, gate_temp, route_scale,
+                     (norm_topk_prob && topk > 1) ? 1 : 0, /*scoring_mode=*/0, out_indices, out_weights);
   CheckHipLaunch("MoeGate");
 }
 
@@ -181,9 +181,10 @@ void DestroyDsv41GpuModelTu(DeepseekV41GpuModel* model) noexcept { delete model;
 std::vector<float> RunDsv41ForwardTu(DeepseekV41GpuModel& model, const std::vector<int>& input_ids,
                                      Dsv41DeviceState& st, bool full_logits, bool exact_mode, hipStream_t stream,
                                      const std::vector<uint8_t>* image_mask, bool capture_dspark_taps,
-                                     Dsv41VerifyRollback* rb, bool compute_logits, HeadScreenHint hint, int prompt_tokens) {
+                                     Dsv41VerifyRollback* rb, bool compute_logits, HeadScreenHint hint,
+                                     int prompt_tokens, Dsv41MoeRoute moe_route) {
   return model.Forward(input_ids, st, full_logits, exact_mode, stream, image_mask, capture_dspark_taps, rb,
-                       compute_logits, hint, prompt_tokens);
+                       compute_logits, hint, prompt_tokens, moe_route);
 }
 
 void RunDsv41RestoreVerifyStepTu(const DeepseekV41GpuModel& model, Dsv41DeviceState& st, const Dsv41VerifyRollback& rb,

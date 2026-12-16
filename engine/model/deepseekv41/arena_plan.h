@@ -208,6 +208,7 @@ inline uint64_t PlanDeepseekV41WorkspaceBytes(const DeepseekV41Config& cfg, int 
   const size_t INH = static_cast<size_t>(std::max(1, g.index_n_heads));
   const size_t E_max = static_cast<size_t>(std::max(g.n_routed_experts, g.dspark_n_routed_experts));
   const size_t K_max = static_cast<size_t>(std::max(g.num_experts_per_tok, g.dspark_num_experts_per_tok));
+  const size_t K_route_max = static_cast<size_t>(std::max(1, g.MaxRouteK()));
   const size_t I = static_cast<size_t>(g.moe_intermediate_size);
   const size_t SI = I * static_cast<size_t>(std::max(1, g.n_shared_experts));
   const size_t V = static_cast<size_t>(g.vocab_size);
@@ -221,7 +222,9 @@ inline uint64_t PlanDeepseekV41WorkspaceBytes(const DeepseekV41Config& cfg, int 
   const size_t max_exl3_in =
       std::max({H, QL, OT, I, SI, eng_cat, n_taps * H, m_rank, static_cast<size_t>(g.OGroupInDim())});
   const size_t non_vocab_out = std::max({H, QL, NH * HD, OT, I, SI, (HC + 1u) * H, INH * IHD, E_max});
-  const size_t moe_slots = T * K_max;
+  // Size MoE scratch for both native prefill (T * K_max) and full verify width at MaxRouteK() (blk_min * K_route_max).
+  // At Flash prefill widths (>= 32 rows), T * 6 >= 6 * 32 = 192 adds 0 extra bytes; wider prefill chunks routed rows.
+  const size_t moe_slots = std::max(T * K_max, blk_min_sz * K_route_max);
   const size_t exl3_xh_a_elems = std::max(T * max_exl3_in, moe_slots * std::max(H, I));
   const size_t exl3_xh_b_elems = moe_slots * H;
   const size_t exl3_part_a_elems = std::max({T * non_vocab_out, moe_slots * std::max(H, I), T_lm * V});

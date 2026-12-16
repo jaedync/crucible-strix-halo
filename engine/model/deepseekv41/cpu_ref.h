@@ -406,10 +406,15 @@ class DeepseekV41CpuModel {
   std::vector<float> Forward(const std::vector<int>& input_ids, DeepseekV41CpuState& st, bool full_logits = false,
                              const std::vector<uint8_t>* image_mask = nullptr,
                              std::vector<float>* out_dspark_taps = nullptr,
-                             DeepseekV41CpuState::VerifyStepTrace* out_trace = nullptr) const {
+                             DeepseekV41CpuState::VerifyStepTrace* out_trace = nullptr,
+                             Dsv41MoeRoute moe_route = {}) const {
     const DeepseekV41Geometry& g = w_.cfg.geom;
     const int seqlen = static_cast<int>(input_ids.size());
     if (seqlen <= 0) throw std::invalid_argument("deepseek_v41 cpu_ref: empty input_ids");
+    if (moe_route.top_k < 0 || moe_route.top_k > g.MaxRouteK()) {
+      throw std::invalid_argument("deepseek_v41 cpu_ref: moe_route top_k out of range");
+    }
+    const Dsv41MoeRoute eff_route = g.ResolveMoeRoute(moe_route);
     if (image_mask != nullptr && image_mask->size() < input_ids.size()) {
       throw std::invalid_argument("deepseek_v41 cpu_ref: image_mask shorter than input_ids");
     }
@@ -551,7 +556,7 @@ class DeepseekV41CpuModel {
         HcPre(ht, attn_pre.data() + static_cast<size_t>(t) * static_cast<size_t>(HC), HC, H, x_t);
         RmsNormBf16(x_t, layer.ffn_norm.data(), H, g.rms_norm_eps, x_t);
       }
-      RunMoeLayer(layer, sub_in, seqlen, image_mask, sub_out);
+      RunMoeLayer(layer, sub_in, seqlen, image_mask, eff_route, sub_out);
       for (int t = 0; t < seqlen; ++t) {
         HcPost(sub_out.data() + static_cast<size_t>(t) * static_cast<size_t>(H),
                h.data() + static_cast<size_t>(t) * static_cast<size_t>(HC * H),
@@ -980,12 +985,16 @@ class DeepseekV41CpuModel {
   }
 
   void RunMoeLayer(const HostLayer& layer, const std::vector<float>& x, int seqlen,
-                   const std::vector<uint8_t>* image_mask, std::vector<float>& out) const {
+                   const std::vector<uint8_t>* image_mask, Dsv41MoeRoute route, std::vector<float>& out) const {
     const DeepseekV41Geometry& g = w_.cfg.geom;
     const int H = g.hidden_size;
     const int I = g.moe_intermediate_size;
     const int E = g.n_routed_experts;
-    const int K = g.num_experts_per_tok;
+    const int native_k = g.num_experts_per_tok;
+    const int K = route.top_k > 0 ? route.top_k : native_k;
+    const int denom_k = route.alpha_norm ? native_k : K;
+    const int select_k = std::max(K, denom_k);
+    const bool do_norm = g.norm_topk_prob && (native_k > 1 || denom_k > 1);
 
     const int buf_I = std::max(I, I * std::max(1, g.n_shared_experts));
     std::vector<float> logits(static_cast<size_t>(E));
@@ -1054,7 +1063,7 @@ class DeepseekV41CpuModel {
 
       std::vector<int> order(static_cast<size_t>(E));
       std::iota(order.begin(), order.end(), 0);
-      std::partial_sort(order.begin(), order.begin() + K, order.end(), [&](int a, int b) {
+      std::partial_sort(order.begin(), order.begin() + select_k, order.end(), [&](int a, int b) {
         const float sa = scores[static_cast<size_t>(a)] + bias[a];
         const float sb = scores[static_cast<size_t>(b)] + bias[b];
         const bool na = std::isnan(sa);
@@ -1066,12 +1075,14 @@ class DeepseekV41CpuModel {
       });
 
       std::vector<float> weights(static_cast<size_t>(K));
-      float wsum = 0.0f;
       for (int k = 0; k < K; ++k) {
         weights[static_cast<size_t>(k)] = scores[static_cast<size_t>(order[static_cast<size_t>(k)])];
-        wsum += weights[static_cast<size_t>(k)];
       }
-      if (g.norm_topk_prob && K > 1) {
+      float wsum = 0.0f;
+      for (int k = 0; k < denom_k; ++k) {
+        wsum += scores[static_cast<size_t>(order[static_cast<size_t>(k)])];
+      }
+      if (do_norm) {
         for (int k = 0; k < K; ++k) weights[static_cast<size_t>(k)] /= (wsum + 1e-20f);
       }
       for (int k = 0; k < K; ++k) weights[static_cast<size_t>(k)] *= g.routed_scaling_factor;

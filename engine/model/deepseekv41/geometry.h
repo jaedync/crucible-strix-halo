@@ -15,7 +15,16 @@ inline constexpr int kMaxDeepseekV41KvSources = 16;
 inline constexpr int kMaxDeepseekV41IndexSources = 32;
 inline constexpr int kMaxDeepseekV41EngramLayers = 8;
 inline constexpr int kMaxDeepseekV41DsparkTargets = 8;
+inline constexpr int kDeepseekV41MaxThinkMoeTopK = 32;
 inline constexpr uint32_t kDsv41MaxGridDimY = 65535u;
+
+// Dynamic thinking-only MoE router override (top_k = 0 selects checkpoint native num_experts_per_tok).
+struct Dsv41MoeRoute {
+  int top_k = 0;
+  bool alpha_norm = false;
+
+  constexpr bool operator==(const Dsv41MoeRoute&) const = default;
+};
 
 // Clamps a 2D kernel launch gridDim.y count to HIP's 16-bit hardware limit (65535) for grid-strided kernels.
 constexpr uint32_t ClampGridDimY(size_t count, uint32_t max_grid_y = kDsv41MaxGridDimY) noexcept {
@@ -142,6 +151,14 @@ struct DeepseekV41Geometry {
     return (engram_max_ngram_size > 1 && engram_n_heads > 0) ? ((engram_max_ngram_size - 1) * engram_n_heads) : 0;
   }
   constexpr int EngramConcatDim() const noexcept { return EngramHashCols() * engram_head_dim; }
+  constexpr int MaxRouteK() const noexcept {
+    if (n_routed_experts <= 0) return 0;
+    return n_routed_experts < kDeepseekV41MaxThinkMoeTopK ? n_routed_experts : kDeepseekV41MaxThinkMoeTopK;
+  }
+  constexpr Dsv41MoeRoute ResolveMoeRoute(Dsv41MoeRoute route) const noexcept {
+    const int k = route.top_k > 0 ? route.top_k : num_experts_per_tok;
+    return {k, route.alpha_norm && k != num_experts_per_tok};
+  }
 
   constexpr bool IsValid() const noexcept {
     if (vocab_size <= 0 || vocab_size > 2000000) return false;

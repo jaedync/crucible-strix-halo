@@ -47,8 +47,16 @@ inline constexpr int kDsv41MaxPrefillRows = 4096;
 inline constexpr int kDsv41MaxHostSimLayers = 12;
 inline constexpr int kDsv41MaxHostSimHidden = 512;
 inline constexpr int kDsv41ServeLineBytes = 16 * 1024 * 1024;
-// The target and DSpark workspaces use the router widths from the checkpoint.
-inline constexpr int kDsv41MaxThinkMoeTopK = 0;
+inline constexpr int kDsv41MaxThinkMoeTopK = crucible::deepseekv41::kDeepseekV41MaxThinkMoeTopK;
+
+inline crucible::deepseekv41::Dsv41MoeRoute Dsv41RouteForPhase(
+    const crucible::deepseekv41::DeepseekV41Config& cfg, const sampling::Phases& phases,
+    sampling::Phase phase) noexcept {
+  const int native = cfg.geom.num_experts_per_tok;
+  const int k = phases.RouteK(phase, native, native);
+  const bool alpha = phases.RouteAlpha(phase, false);
+  return cfg.geom.ResolveMoeRoute({k, alpha});
+}
 
 // Exact mode uses ascending GEMV at prefill widths. At 24 rows/s a 2K
 // command exceeds the 50-second watchdog. Keep the advertised grid as a
@@ -126,13 +134,16 @@ inline crucible::sampling::Options SamplingOptionsFromRequest(const OpenRequest&
   return o;
 }
 
-inline sampling::Options ValidateSampling(const OpenRequest& req, int vocab) {
+inline sampling::Options ValidateSampling(const OpenRequest& req, int vocab, int max_route_k) {
   const auto base = SamplingOptionsFromRequest(req);
   if (const auto err = base.Error(vocab); !err.empty()) {
     throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "deepseekv41 open: " + err);
   }
-  if (const auto err = req.phases.Error(vocab, kDsv41MaxThinkMoeTopK); !err.empty()) {
+  if (const auto err = req.phases.Error(vocab, max_route_k); !err.empty()) {
     throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "deepseekv41 open: " + err);
+  }
+  if (req.phases.think_moe_end > static_cast<int64_t>(req.ids.size())) {
+    throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "deepseekv41 open: think_moe_end exceeds prompt length");
   }
   if (req.penalty_prompt > static_cast<int64_t>(req.ids.size())) {
     throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "deepseekv41 open: penalty_prompt exceeds prompt length");
@@ -498,7 +509,7 @@ class DeepseekV41HostSession final : public DeepseekV41Session {
         throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "deepseekv41 open: stop_id out of vocab range");
       }
     }
-    const auto opt = ValidateSampling(request, cfg_.geom.vocab_size);
+    const auto opt = ValidateSampling(request, cfg_.geom.vocab_size, cfg_.geom.MaxRouteK());
     for (const Slot& sl : slots_) {
       if (sl.active && sl.request_id == id) {
         throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "deepseekv41 open: duplicate active request_id");
@@ -641,22 +652,32 @@ class DeepseekV41HostSession final : public DeepseekV41Session {
 
     size_t sub_off = sl.prefill_cursor;
     size_t pt_idx = 0;
+    const int64_t moe_end_i64 = sl.req.phases.think_moe_end;
+    const size_t moe_split =
+        (sl.req.phases.think_moe_top_k > 0 && moe_end_i64 > 0) ? static_cast<size_t>(moe_end_i64) : 0u;
     while (sub_off < chunk_end) {
       size_t sub_end = chunk_end;
       bool has_capture = false;
       Dsv41CapturePoint cap_pt;
       if (pt_idx < points.size() && points[pt_idx].pos <= chunk_end) {
         sub_end = points[pt_idx].pos;
-        cap_pt = points[pt_idx++];
         has_capture = true;
       }
+      if (moe_split > sub_off && moe_split < sub_end) {
+        sub_end = moe_split;
+        has_capture = false;
+      }
+      if (has_capture) cap_pt = points[pt_idx++];
       const size_t sub_n = sub_end - sub_off;
+      const sampling::Phase p_phase =
+          (moe_end_i64 > static_cast<int64_t>(sub_off)) ? sampling::Phase::Thinking : sl.req.phases.Initial();
+      const auto route = Dsv41RouteForPhase(cfg_, sl.req.phases, p_phase);
       if (model_) {
         const auto first = sl.req.ids.begin() + static_cast<ptrdiff_t>(sub_off);
         std::vector<int> slice(first, first + static_cast<ptrdiff_t>(sub_n));
         std::vector<float> taps;
         sl.pending_logits = model_->Forward(slice, sl.cpu_state, /*full_logits=*/false, nullptr,
-                                            use_dspark ? &taps : nullptr, nullptr);
+                                            use_dspark ? &taps : nullptr, nullptr, route);
         if (use_dspark && !taps.empty()) {
           sl.dspark_state.pos = static_cast<int>(sub_off);
           dspark_->UpdateKvFromTarget(taps, static_cast<int>(sub_n), sl.dspark_state);
@@ -706,8 +727,9 @@ class DeepseekV41HostSession final : public DeepseekV41Session {
       if (model_) {
         const bool use_dspark = (dspark_ != nullptr && sl.req.spec > 0);
         std::vector<float> taps;
+        const auto route = Dsv41RouteForPhase(cfg_, sl.req.phases, sl.sampler.phase);
         sl.pending_logits = model_->Forward({sl.last_token}, sl.cpu_state, /*full_logits=*/false, nullptr,
-                                            use_dspark ? &taps : nullptr, nullptr);
+                                            use_dspark ? &taps : nullptr, nullptr, route);
         sl.history.push_back(sl.last_token);
         sl.decoder_contiguous_rows = std::min(W, sl.decoder_contiguous_rows + 1);
         if (use_dspark && !taps.empty()) {
@@ -765,19 +787,24 @@ class DeepseekV41HostSession final : public DeepseekV41Session {
     const int k_max = std::min(req_cap, rem - 1);
     const auto prop =
         dspark_->ProposeBlock(sl.last_token, sl.dspark_state, k_max, /*conf_threshold=*/0.0f, exact_mode);
-    const int k_draft = std::min(k_max, prop.confidence_keep_len);
+    int k_draft = std::min(k_max, prop.confidence_keep_len);
+    std::vector<int> drafts(prop.draft_tokens.begin(), prop.draft_tokens.begin() + k_draft);
+    std::vector<int> no_buckets;
+    sl.req.phases.LimitDrafts(drafts, sl.sampler.phase, cfg_.geom.num_experts_per_tok, no_buckets);
+    k_draft = static_cast<int>(drafts.size());
     if (k_draft <= 0) {
       return Step({id});
     }
     std::vector<int> verify_ids;
     verify_ids.reserve(static_cast<size_t>(k_draft + 1));
     verify_ids.push_back(sl.last_token);
-    for (int i = 0; i < k_draft; ++i) verify_ids.push_back(prop.draft_tokens[static_cast<size_t>(i)]);
+    for (int i = 0; i < k_draft; ++i) verify_ids.push_back(drafts[static_cast<size_t>(i)]);
 
     std::vector<float> taps;
     crucible::deepseekv41::DeepseekV41CpuState::VerifyStepTrace trace;
+    const auto route = Dsv41RouteForPhase(cfg_, sl.req.phases, sl.sampler.phase);
     const std::vector<float> all_logits =
-        model_->Forward(verify_ids, sl.cpu_state, /*full_logits=*/true, nullptr, &taps, &trace);
+        model_->Forward(verify_ids, sl.cpu_state, /*full_logits=*/true, nullptr, &taps, &trace, route);
 
     const int V = cfg_.geom.vocab_size;
     const int W = std::max(1, cfg_.geom.sliding_window);
@@ -792,7 +819,7 @@ class DeepseekV41HostSession final : public DeepseekV41Session {
       const int tok = sl.sampler.Draw(sl.req, row_logits, sl.emitted);
       out.push_back(CommitTarget(sl, tok));
 
-      const bool matched_draft = (i < k_draft && tok == prop.draft_tokens[static_cast<size_t>(i)]);
+      const bool matched_draft = (i < k_draft && tok == drafts[static_cast<size_t>(i)]);
       if (matched_draft) ++accepted;
       const bool is_stop =
           (sl.req.default_stop && IsDsv41Eos(cfg_, tok)) ||
@@ -851,7 +878,9 @@ class DeepseekV41HostSession final : public DeepseekV41Session {
 
  private:
   void FinalizeCompletedSlot(Slot& sl) {
-    if (!model_ || !cache_ || cache_->Budget() == 0 || sl.req.cache_control == "bypass") {
+    // Routed thinking turns may cross </think> and switch expert widths mid-generation, so never save generated tails.
+    if (!model_ || !cache_ || cache_->Budget() == 0 || sl.req.cache_control == "bypass" ||
+        sl.req.phases.think_moe_top_k > 0) {
       sl.resident_valid = false;
       sl.resident_history.clear();
       return;
@@ -1103,7 +1132,7 @@ class DeepseekV41HostServe final : public ServeBackend {
          std::to_string(ei.eos) + R"(,"layers":)" + std::to_string(ei.layers) + R"(,"streams":)" +
          std::to_string(si.slots) + R"(,"prefill_rows":)" + std::to_string(ei.prefill_rows) +
          R"(,"slot_contexts":)" + slot_ctxs + R"(,"slot_bytes":)" + std::to_string(slot_bytes) +
-         R"(,"output_sampling":1,"tool_sampling":1,"think_moe_top_k_max":)" + std::to_string(kDsv41MaxThinkMoeTopK) +
+         R"(,"output_sampling":1,"tool_sampling":1,"think_moe_top_k_max":)" + std::to_string(cfg_.geom.MaxRouteK()) +
          R"(,"has_vision":false,"ping":true,"engram_token_map":true,"cache_tail":false,"prefill_interleave":false,"line_bytes":)" +
          std::to_string(kDsv41ServeLineBytes) + R"(,"model":{"arch":"deepseek_v41","vocab":)" +
          std::to_string(ei.vocab) + R"(,"eos":)" + std::to_string(ei.eos) + R"(,"layers":)" +
@@ -1264,7 +1293,7 @@ class DeepseekV41HostServe final : public ServeBackend {
           }
           s.Expect('}');
           phases.Apply(open_req.phases, SamplingOptionsFromRequest(open_req), cfg_.geom.vocab_size,
-                       kDsv41MaxThinkMoeTopK);
+                       cfg_.geom.MaxRouteK());
         } else {
           s.Skip();
         }

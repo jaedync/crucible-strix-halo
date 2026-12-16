@@ -33,6 +33,17 @@ The gate and up projections share one width. The down projection can use a diffe
 The fused decode and grouped prefill kernels use the width of each projection.
 For mixed widths across experts in one layer, the GPU uses the exact per-width path.
 
+## Thinking-only dynamic MoE routing
+
+DeepSeek-V4.1 supports per-request `think_moe_top_k` (`1..=min(32, n_routed_experts)`) and `think_moe_alpha_norm` during the `Thinking` phase.
+On Flash (`n_routed_experts = 384`, native `k = 6`), the router computes `s_e = sqrt(softplus(z_e))` (`scoring_func = "sqrtsoftplus"`), ranks experts by `s_e + bias_e` (`noaux_tc`), selects the top `r = think_moe_top_k` experts, and computes Eq. 4 normalized weights:
+
+- When `think_moe_alpha_norm = true`, the denominator sums the top `k` (native `num_experts_per_tok`) unbiased scores `Z_k = sum_{j < k} s_{e_j}`, so `w_i = routed_scaling_factor * s_{e_i} / (Z_k + 1e-20)` for `i < r`.
+- When `think_moe_alpha_norm = false`, the denominator sums the top `r` unbiased scores `Z_r = sum_{j < r} s_{e_j}`.
+- When `r == k`, both paths collapse to stock `k = 6` routing with zero ULP difference and zero extra kernel launches.
+- After `</think>`, generation returns to native `k = 6` routing. DSpark verification trims drafts at `</think>` when `r != k` so speculative and non-speculative decoding match bit-for-bit.
+- Workspace sizing reserves `max(T * K_max, blk_min * min(32, n_routed_experts))` routed slots, adding zero bytes at production Flash prefill widths (`T >= 32`) while chunking wider thinking prefills inside the allocated workspace.
+
 ## KV storage for Flash
 
 The GPU stores one 288-byte row per compressed latent and one 68-byte row per index key.

@@ -16,8 +16,8 @@ namespace crucible::deepseekv41::gpu_detail {
 
 struct Dsv41GraphKey {
   uint64_t state, workspace, rollback;
-  int index_limit, screen_blocks, rows, parity;
-  bool exact, full_logits, taps;
+  int index_limit, screen_blocks, rows, parity, moe_top_k;
+  bool exact, full_logits, taps, moe_alpha_norm;
   bool operator==(const Dsv41GraphKey&) const = default;
 };
 

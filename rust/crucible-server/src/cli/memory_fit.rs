@@ -429,6 +429,7 @@ pub fn deepseekv41_live_workspace_bytes(
     let dspark_k = if has_mtp { 3u64 } else { 0 };
     let e_max = (cfg.n_routed_experts.max(0) as u64).max(dspark_e);
     let k_max = (cfg.num_experts_per_tok.max(0) as u64).max(dspark_k);
+    let k_route_max = (cfg.n_routed_experts.max(0) as u64).min(32).max(1);
     let i_dim = cfg.moe_intermediate_size.max(0) as u64;
     let si = i_dim.saturating_mul(cfg.n_shared_experts.max(1) as u64);
     let v = cfg.vocab_size.max(0) as u64;
@@ -448,7 +449,7 @@ pub fn deepseekv41_live_workspace_bytes(
             .into_iter()
             .max()
             .unwrap_or(0);
-    let moe_slots = t.saturating_mul(k_max);
+    let moe_slots = t.saturating_mul(k_max).max(blk_min.saturating_mul(k_route_max));
     let exl3_xh_a = t.saturating_mul(max_exl3_in).max(moe_slots.saturating_mul(h.max(i_dim)));
     let exl3_xh_b = moe_slots.saturating_mul(h);
     let exl3_part_a =

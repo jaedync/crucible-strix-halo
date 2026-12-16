@@ -542,7 +542,13 @@ class RefDeepseekV41Model:
         y = w.apply(x) if isinstance(w, Exl3RefLinear) else F.linear(x.double(), w.double()).float()
         return y.to(torch.bfloat16) if out_bf16 else y
 
-    def forward(self, token_ids: list[int], start_pos: int) -> torch.Tensor:
+    def forward(
+        self,
+        token_ids: list[int],
+        start_pos: int,
+        moe_top_k: int = 0,
+        moe_alpha_norm: bool = False,
+    ) -> torch.Tensor:
         t = self.t
         seqlen = len(token_ids)
         end_pos = start_pos + seqlen
@@ -772,10 +778,16 @@ class RefDeepseekV41Model:
             scores = F.linear(x2.double(), self.w[f"{lp}.ffn.gate.weight"].double()).float() / float(t["gate_temp"])
             scores = F.softplus(scores).sqrt()
             bias = self.w[f"{lp}.ffn.gate.bias"].float()
-            topk_idx = (scores + bias).topk(t["num_experts_per_tok"], dim=-1).indices
+            native_k = int(t["num_experts_per_tok"])
+            active_k = moe_top_k if moe_top_k > 0 else native_k
+            denom_k = native_k if (moe_alpha_norm and active_k != native_k) else active_k
+            select_k = max(active_k, denom_k)
+            sel_idx = (scores + bias).topk(select_k, dim=-1).indices
+            topk_idx = sel_idx[:, :active_k]
             topk_w = scores.gather(1, topk_idx)
-            if t["norm_topk_prob"] and t["num_experts_per_tok"] > 1:
-                topk_w = topk_w / (topk_w.sum(dim=-1, keepdim=True) + 1e-20)
+            denom_w = scores.gather(1, sel_idx[:, :denom_k])
+            if t["norm_topk_prob"] and (native_k > 1 or denom_k > 1):
+                topk_w = topk_w / (denom_w.sum(dim=-1, keepdim=True) + 1e-20)
             topk_w = topk_w * float(t["routed_scaling_factor"])
 
             y_moe = torch.zeros_like(x2, dtype=torch.float32)
@@ -819,7 +831,7 @@ class RefDeepseekV41Model:
 
 
 def _build_synthetic_checkpoint(
-    out_dir: Path, seed: int, use_exl3: bool, flash_1214: bool = False
+    out_dir: Path, seed: int, use_exl3: bool, flash_1214: bool = False, n_routed_experts: int = 4
 ) -> tuple[dict, dict[str, torch.Tensor], dict[int, torch.Tensor]]:
     rng = np.random.default_rng(seed)
     torch.manual_seed(seed)
@@ -887,7 +899,7 @@ def _build_synthetic_checkpoint(
                 "beta_fast": 32,
                 "beta_slow": 1,
             },
-            "n_routed_experts": 4,
+            "n_routed_experts": n_routed_experts,
             "num_experts_per_tok": 2,
             "n_shared_experts": 1,
             "moe_intermediate_size": moe_inter,
@@ -1017,14 +1029,14 @@ def _build_synthetic_checkpoint(
             add_dense(sh, f"{lp}.engram.q_weight", (torch.ones(hc, dim) + torch.randn(hc, dim) * 0.05).to(torch.bfloat16))
             add_dense(sh, f"{lp}.engram.k_weight", (torch.ones(hc, dim) + torch.randn(hc, dim) * 0.05).to(torch.bfloat16))
 
-        add_dense(sh, f"{lp}.ffn.gate.weight", rand_f32((4, dim), std=0.08))
-        add_dense(sh, f"{lp}.ffn.gate.bias", rand_f32((4,), std=0.1))
+        add_dense(sh, f"{lp}.ffn.gate.weight", rand_f32((n_routed_experts, dim), std=0.08))
+        add_dense(sh, f"{lp}.ffn.gate.bias", rand_f32((n_routed_experts,), std=0.1))
         # Each pair uses the trellis width codes for gate/up and down, respectively.
         if flash_1214:
             k_exp, k_down = [(2, 2), (15, 25), (15, 2), (1, 2), (1, 2), (15, 2)][l]
         else:
             k_exp = k_down = 15 if l < 3 else 2
-        for e in range(4):
+        for e in range(n_routed_experts):
             add_linear(sh, f"{lp}.ffn.experts.{e}.w1", dim, moe_inter, k_exl3=k_exp, std=0.04)
             add_linear(sh, f"{lp}.ffn.experts.{e}.w2", moe_inter, dim, k_exl3=k_down, std=0.04)
             add_linear(sh, f"{lp}.ffn.experts.{e}.w3", dim, moe_inter, k_exl3=k_exp, std=0.04)
@@ -1055,6 +1067,8 @@ def _run_driver(
     decode_ids: list[int],
     out_bin: Path,
     prefill_chunks: list[int] | None = None,
+    moe_top_k: int = 0,
+    moe_alpha_norm: bool = False,
 ) -> tuple[np.ndarray, list[int], list[int] | None]:
     cmd = [
         str(driver),
@@ -1071,6 +1085,10 @@ def _run_driver(
         cmd.extend(["--decode", ",".join(str(x) for x in decode_ids)])
     if plugin is not None:
         cmd.extend(["--plugin", str(plugin)])
+    if moe_top_k > 0:
+        cmd.extend(["--moe-top-k", str(moe_top_k)])
+    if moe_alpha_norm:
+        cmd.append("--moe-alpha-norm")
     env = os.environ.copy()
     env["CRUCIBLE_EXACT"] = "1"
     proc = subprocess.run(cmd, check=True, capture_output=True, text=True, env=env)
@@ -1212,3 +1230,67 @@ def test_chunked_prefill_sliding_window_causality_equivalence(tmp_path: Path):
     max_abs = float(np.max(np.abs(logits_single - logits_chunked)))
     assert max_abs <= 1e-5, f"chunked prefill vs single-pass max_abs_diff={max_abs:.6e} exceeds 1e-5"
     assert toks_single == toks_chunked, f"chunked tokens {toks_chunked} != single-pass {toks_single}"
+
+
+@pytest.mark.parametrize(
+    ("moe_top_k", "moe_alpha_norm"),
+    [(1, False), (1, True), (2, False), (2, True), (4, False), (4, True), (8, False), (8, True)],
+)
+def test_think_moe_top_k_and_alpha_norm_parity(tmp_path: Path, moe_top_k: int, moe_alpha_norm: bool):
+    """Exact Eq. 4 alpha_norm and dynamic top-k parity against the PyTorch reference."""
+    driver, _plugin = _find_build_artifacts()
+    ckpt_dir = tmp_path / f"dsv41_route_k{moe_top_k}_a{int(moe_alpha_norm)}"
+    cfg, ref_w, engram_tbls = _build_synthetic_checkpoint(
+        ckpt_dir, seed=2042, use_exl3=False, n_routed_experts=8
+    )
+
+    prompt = [7, 13, 29, 41, 53, 67, 79, 89]
+    n_decode = 3
+    ref_model = RefDeepseekV41Model(cfg, ref_w, engram_tbls)
+    ref_logits_list = []
+    ref_tokens = []
+    lg = ref_model.forward(prompt, start_pos=0, moe_top_k=moe_top_k, moe_alpha_norm=moe_alpha_norm)
+    ref_logits_list.append(lg.numpy())
+    nxt = int(lg.argmax().item())
+    ref_tokens.append(nxt)
+    pos = len(prompt)
+    for _ in range(n_decode):
+        lg = ref_model.forward([nxt], start_pos=pos, moe_top_k=moe_top_k, moe_alpha_norm=moe_alpha_norm)
+        ref_logits_list.append(lg.numpy())
+        nxt = int(lg.argmax().item())
+        ref_tokens.append(nxt)
+        pos += 1
+    ref_logits = np.stack(ref_logits_list, axis=0)
+
+    cpp_logits, cpp_tokens, _ = _run_driver(
+        driver,
+        None,
+        ckpt_dir,
+        prompt,
+        [-1] * n_decode,
+        tmp_path / f"route_k{moe_top_k}_a{int(moe_alpha_norm)}.bin",
+        moe_top_k=moe_top_k,
+        moe_alpha_norm=moe_alpha_norm,
+    )
+
+    max_abs = float(np.max(np.abs(cpp_logits - ref_logits)))
+    assert max_abs <= 1e-4, (
+        f"route k={moe_top_k} alpha={moe_alpha_norm} max_abs_diff={max_abs:.6e} exceeds 1e-4"
+    )
+    assert cpp_tokens == ref_tokens, f"C++ tokens {cpp_tokens} != PyTorch ref {ref_tokens}"
+    if moe_alpha_norm:
+        cpp_no_alpha, _, _ = _run_driver(
+            driver,
+            None,
+            ckpt_dir,
+            prompt,
+            [-1] * n_decode,
+            tmp_path / f"route_k{moe_top_k}_a0_cmp.bin",
+            moe_top_k=moe_top_k,
+            moe_alpha_norm=False,
+        )
+        alpha_delta = float(np.max(np.abs(cpp_logits - cpp_no_alpha)))
+        if moe_top_k == int(cfg["text_config"]["num_experts_per_tok"]):
+            assert alpha_delta == 0.0, f"alpha_norm must be 0-ULP no-op at native k={moe_top_k}, got {alpha_delta}"
+        else:
+            assert alpha_delta > 1e-3, f"alpha_norm had no effect at k={moe_top_k} (delta={alpha_delta})"

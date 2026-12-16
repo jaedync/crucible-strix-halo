@@ -479,6 +479,7 @@ struct Dsv41DeviceWorkspace {
   float* shared_up = nullptr;    // [max_rows, shared_inter]
   float* shared_act = nullptr;   // [max_rows, shared_inter]
   float* shared_out = nullptr;   // [max_rows, H]
+  size_t moe_slot_cap = 0;       // allocated routed MoE slot capacity (>= max(T * K_max, blk_min * K_route_max))
 
   // EXL3 shared transform/partial scratch.
   __half* exl3_xh_a = nullptr;   // [max_exl3_rows * max_exl3_in]
@@ -530,6 +531,7 @@ struct Dsv41DeviceWorkspace {
     moe_topk_ids = moe_wmma_order = nullptr;
     moe_wmma_buckets = nullptr;
     shared_gate = shared_up = shared_act = shared_out = nullptr;
+    moe_slot_cap = 0;
     exl3_xh_a = exl3_xh_b = nullptr;
     exl3_part_a = exl3_part_b = nullptr;
     exl3_part_a_cap = 0;
@@ -580,6 +582,7 @@ struct Dsv41DeviceWorkspace {
     const size_t INH = static_cast<size_t>(std::max(1, g.index_n_heads));
     const size_t E_max = static_cast<size_t>(std::max(g.n_routed_experts, g.dspark_n_routed_experts));
     const size_t K_max = static_cast<size_t>(std::max(g.num_experts_per_tok, g.dspark_num_experts_per_tok));
+    const size_t K_route_max = static_cast<size_t>(std::max(1, g.MaxRouteK()));
     const size_t I = static_cast<size_t>(g.moe_intermediate_size);
     const size_t SI = I * static_cast<size_t>(std::max(1, g.n_shared_experts));
     const size_t V = static_cast<size_t>(g.vocab_size);
@@ -594,7 +597,8 @@ struct Dsv41DeviceWorkspace {
     const size_t max_exl3_in =
         std::max({H, QL, OT, I, SI, eng_cat, n_taps * H, m_rank, static_cast<size_t>(g.OGroupInDim())});
     const size_t non_vocab_out = std::max({H, QL, NH * HD, OT, I, SI, (HC + 1u) * H, INH * IHD, E_max});
-    const size_t moe_slots = T * K_max;
+    const size_t moe_slots = std::max(T * K_max, blk_min_sz * K_route_max);
+    moe_slot_cap = moe_slots;
     const size_t exl3_xh_a_elems = std::max(T * max_exl3_in, moe_slots * std::max(H, I));
     const size_t exl3_xh_b_elems = moe_slots * H;
     const size_t exl3_part_a_elems = std::max({T * non_vocab_out, moe_slots * std::max(H, I), T_lm * V});
