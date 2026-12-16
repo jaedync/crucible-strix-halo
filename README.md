@@ -13,16 +13,23 @@ It serves OpenAI and Anthropic APIs with exact speculative decoding and a tiered
 
 ## Install and serve
 
-**One archive.** Install the server and all five model plugins (SHA-256 verified):
+**Install** the release binary and all five model plugins (SHA-256 verified):
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/jaedync/crucible-strix-halo/main/install.sh | bash
 ```
 
-**Serve a model.** It detects the family, sets its model ID, and fits UMA slots (`--vision`, `--lora`):
+**Pick and serve** a model by short alias, checkpoint path, or Hugging Face repo:
 
 ```sh
-build/crucible serve <checkpoint-or-hf-repo> --port 8790
+build/crucible models
+build/crucible serve qwen4
+```
+
+**Stay current.** Interactive runs check GitHub for releases and offer a verified update:
+
+```sh
+build/crucible update
 ```
 
 **Build from source** with ROCm 10.2:
@@ -35,14 +42,14 @@ cd crucible-strix-halo
 ```
 <!-- results:end clone -->
 
-Send a test request:
+Test the server:
 
 ```sh
 curl -sS http://127.0.0.1:8790/v1/chat/completions -H 'Content-Type: application/json' \
   -d '{"model":"crucible","messages":[{"role":"user","content":"Say hello."}]}'
 ```
 
-[Setup guide](docs/QUICKSTART.md) · [Service](docs/QUICKSTART.md#run-as-a-service) · [Docker](docs/DOCKER.md) · [Clients](docs/OPENAI_CLIENTS.md) · [Upgrades](docs/UPDATES.md#upgrade-to-the-release-bundle)
+[Setup](docs/QUICKSTART.md) · [Service](docs/QUICKSTART.md#run-as-a-service) · [Docker](docs/DOCKER.md) · [Clients](docs/OPENAI_CLIENTS.md) · [Updates](docs/UPDATES.md)
 
 ## What you need
 
@@ -125,7 +132,7 @@ Flash-Next EXL3 packs ([`turboderp/Qwen3.8-Flash-Next-exl3`](https://huggingface
 - [Qwen4-35B-A3B](docs/QWEN4.md), [GLM-5.3-Flash](docs/GLM5.md), [Why Crucible](docs/WHY_CRUCIBLE.md), [Architecture](docs/ARCHITECTURE.md), [Server](docs/SERVER.md), and [all documents](docs/README.md).
 - [Changelog](CHANGELOG.md): changes and known limits for each release.
 - [Security](SECURITY.md) and [remote access](docs/REMOTE_ACCESS.md). The server listens on `127.0.0.1` without TLS or a key; public binds require a key.
-- [Updates](docs/UPDATES.md): update with `./crucible update` (`./crucible update --check` checks GitHub without changing files; automatic rollback on failure).
+- [Updates](docs/UPDATES.md): update with `build/crucible update` or `./crucible update` (`--check` reads GitHub only; automatic rollback on failure).
 
 This is research software for one GPU architecture.
 

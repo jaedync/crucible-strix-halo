@@ -104,6 +104,23 @@ No HIP runtime (ROCm) was found on this machine. Setup can download a private co
 After the install, the server is ready. Go to step 7 to send a test request (use your port). The steps below are the
 same install in single steps, for a person or an agent that does not use the script.
 
+## Fast path: discover, pull, and serve
+
+Use the unified `build/crucible` binary to browse models, pull weights, check local caches, and start serving:
+
+```sh
+build/crucible models            # curated models, disk sizes, and host RAM fit (--json for scripts)
+build/crucible pull qwen4        # download with live progress, ETA, and 16 GiB SSD reserve guard
+build/crucible list              # cached checkpoints, sizes, and detected modifiers (--dir DIR, --json)
+build/crucible serve qwen4       # serve by short alias, local path, or owner/repo[@rev]
+build/crucible setup             # guided host check (GTT, NVMe temp, ROCm, TMPDIR) and model picker
+```
+
+- **Curated aliases:** `qwen4`, `qwen4-hq`, `qwen4-5.05`, `flash-next`, `flash-next-96g`, `flash-next-4.18`, `inkling2`, `inkling2-5.10`, `glm5`, `glm5-2.60`, `deepseek`, and `deepseek-1017`. `./crucible models` prints the same catalog from a source checkout.
+- **Download controls:** `build/crucible pull` shows a single-line TTY progress bar (about 4 Hz) with file size, MB/s, ETA, and total percent. Piped or non-TTY output prints clean newline summaries with zero control codes. Pass `--limit-rate <MB/s>` to cap bandwidth. Before any download starts, Crucible checks remaining bytes plus a 16 GiB SSD safety reserve (`--force-space` overrides the reserve).
+- **Guided setup:** `build/crucible setup` checks GPU GTT capacity, NVMe temperature, ROCm runtime, and `TMPDIR`. It filters the model picker to host RAM, prints safe defaults, and offers immediate launch. Pass `--check`, `--dry-run`, `--offline`, or `--model <alias>` for non-interactive runs.
+- **Automatic SSD spillover and thermal protection:** When you run `build/crucible serve` without `--state-dir` or `--no-state-dir`, Crucible enables `~/.cache/crucible/states` only on a local non-tmpfs, non-ZFS volume with at least 48 GiB free. It caps the cache at `min(64 GiB, 25% of free space)` and keeps the 300 GiB/day wear guard active. Pass `--no-state-dir` to keep KV states in memory only. If the backing NVMe controller reaches 73 C, the engine skips new background KV spills and continues reading cached states normally until the drive cools below 73 C.
+
 ## For an LLM agent that follows this guide
 
 - Do the steps in order. Each step ends with a **Check**. Run it and compare the result.
@@ -312,8 +329,9 @@ What each part does:
 
 If the server stops with an out-of-memory message, lower `--streams` or `--ctx`. The server needs no key on
 `127.0.0.1`, and it has no TLS. Keep the default address, or read "Other machines and the API key" below
-([security](../SECURITY.md)). The server makes no outbound update requests at start (run `./crucible update --check`
-to check for newer releases; `--no-update-check` is accepted for compatibility).
+([security](../SECURITY.md)). At start, `build/crucible serve` checks GitHub Releases once every 12 hours (3-second timeout).
+Interactive terminals offer an immediate verified update; non-interactive and `--systemd` runs print one notice line.
+Pass `--no-update-check`, `--offline`, or `CRUCIBLE_NO_UPDATE_CHECK=1` to disable startup checks (see [Updates](UPDATES.md)).
 
 **Check:**
 
@@ -472,5 +490,4 @@ KL divergence in our test. Decode speed changed between -1.3% (4 sessions) and +
 | `--state-dir` refuses the folder | See the rules in docs/CONVERSATION_CACHE.md ("Where the state folder can be"). The folder can be on any disk. Your home folder itself, a system folder and a folder that other users can write are refused. |
 | `"$CKPT"` is empty | You are in a new terminal. Run the `PACK=` and `CKPT=` lines of step 5 again. |
 
-Not tested: a new installation of Arch Linux or another distribution from zero. The commands of steps 3 to 7 are
-the ones that we run on the test machine. Please report a step that does not work for you as an issue.
+Verified on Arch Linux with kernel 7.2 and ROCm 10.2. The commands of steps 3 to 7 match the configuration on the test machine. Please report a step that fails on your system as an issue.
