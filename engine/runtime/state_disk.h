@@ -39,6 +39,7 @@
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
+#include <sys/sysmacros.h>
 #include <unistd.h>
 
 namespace crucible {
@@ -180,6 +181,12 @@ struct StateDiskOptions {
   std::function<void()> after_blocks;  // tests: runs on the writer thread after the new blocks, before the state file
   std::function<void()> after_ledger;  // tests: runs on an I/O thread after a file's ledger line, before the day count
   std::function<void()> after_root_check;  // tests: runs at start after the first root check, before the folders are made
+  // NVMe thermal guard: skip background disk spills when the NVMe max sensor reaches thermal_pause_celsius.
+  // Reads stay active so serving never stalls; <= 0 disables the guard.
+  int thermal_pause_celsius = 73;
+  double thermal_poll_seconds = 5.0;
+  double thermal_log_seconds = 60.0;
+  std::function<std::optional<int>()> nvme_temp_celsius;  // tests; default read-only sysfs hwmon probe
 };
 enum class StageState { None, Reading, Ready, Failed };
 struct StageStatus { StageState state = StageState::None; size_t tokens = 0; std::string reason; };
@@ -187,11 +194,100 @@ struct StageStatus { StageState state = StageState::None; size_t tokens = 0; std
 // present: spills of a state whose file is on disk already, so nothing was written).
 struct StateDiskStats {
   uint64_t written = 0, refused = 0, reads = 0, failed = 0, evicted = 0;
-  uint64_t written_bytes = 0, read_bytes = 0, present = 0, refused_daily = 0;
+  uint64_t written_bytes = 0, read_bytes = 0, present = 0, refused_daily = 0, refused_thermal = 0;
   uint64_t lazy_written = 0, lazy_read = 0;  // files written from device rows, and reads of such files
   uint64_t blocks_written = 0, blocks_shared = 0, pruned = 0;
   uint64_t branch_checks = 0;  // branch (prefix) checks under the lock: the eviction work that tests count
 };
+// Parse an NVMe controller name ("nvme0") from a block device name ("nvme0n1p2" -> "nvme0").
+inline std::string NvmeControllerName(std::string_view dev) {
+  if (dev.size() < 5 || !dev.starts_with("nvme")) return {};
+  size_t i = 4;
+  while (i < dev.size() && dev[i] >= '0' && dev[i] <= '9') ++i;
+  if (i == 4) return {};
+  if (i < dev.size() && dev[i] != 'n') return {};
+  return std::string(dev.substr(0, i));
+}
+// Read the highest valid NVMe hwmon temperature (Celsius) under sysfs_root/class/nvme for `controllers` (or all nvme*
+// controllers when `controllers` is empty). Strictly read-only, non-privileged, never throws.
+inline std::optional<int> ReadNvmeTempFromSysfs(const std::filesystem::path& sysfs_root,
+                                                const std::vector<std::string>& controllers = {}) {
+  std::error_code ec;
+  const auto nvme_root = sysfs_root / "class/nvme";
+  if (!std::filesystem::is_directory(nvme_root, ec)) return std::nullopt;
+  std::vector<std::filesystem::path> dirs;
+  if (!controllers.empty()) {
+    for (const auto& ctrl : controllers) {
+      const auto p = nvme_root / ctrl;
+      if (std::filesystem::is_directory(p, ec)) dirs.push_back(p);
+    }
+  } else {
+    for (const auto& item : std::filesystem::directory_iterator(nvme_root, ec)) {
+      const std::string name = item.path().filename().string();
+      if (name.starts_with("nvme") && item.is_directory(ec)) dirs.push_back(item.path());
+    }
+  }
+  std::optional<int> max_c;
+  const auto scan_hwmon = [&](const std::filesystem::path& hdir) {
+    std::error_code hec;
+    for (const auto& entry : std::filesystem::directory_iterator(hdir, hec)) {
+      const std::string name = entry.path().filename().string();
+      if (!name.starts_with("temp") || !name.ends_with("_input")) continue;
+      std::ifstream in(entry.path());
+      long long millic = 0;
+      if (!(in >> millic) || millic <= 0 || millic >= 200000) continue;
+      const int c = int(millic / 1000);
+      if (!max_c || c > *max_c) max_c = c;
+    }
+  };
+  for (const auto& cdir : dirs) {
+    std::error_code cec;
+    for (const auto& item : std::filesystem::directory_iterator(cdir, cec)) {
+      const std::string name = item.path().filename().string();
+      if (name == "hwmon" && item.is_directory(cec)) {
+        std::error_code sec;
+        for (const auto& sub : std::filesystem::directory_iterator(item.path(), sec))
+          if (sub.path().filename().string().starts_with("hwmon") && sub.is_directory(sec)) scan_hwmon(sub.path());
+      } else if (name.starts_with("hwmon") && item.is_directory(cec)) {
+        scan_hwmon(item.path());
+      }
+    }
+  }
+  return max_c;
+}
+// Resolve backing NVMe controller(s) for `dir` via /sys/dev/block/<maj>:<min> and read max hwmon temperature.
+inline std::optional<int> ReadNvmeTempCelsius(const std::filesystem::path& dir,
+                                              const std::filesystem::path& sysfs_root = "/sys") {
+  std::vector<std::string> controllers;
+  struct stat info{};
+  if (::stat(dir.c_str(), &info) == 0 && major(info.st_dev) != 0) {
+    std::error_code ec;
+    const auto link = sysfs_root / "dev/block" /
+                      (std::to_string(major(info.st_dev)) + ":" + std::to_string(minor(info.st_dev)));
+    const auto real = std::filesystem::canonical(link, ec);
+    if (!ec) {
+      std::set<std::string> seen;
+      std::deque<std::pair<std::string, int>> queue;
+      queue.emplace_back(real.filename().string(), 0);
+      while (!queue.empty()) {
+        auto [blk, depth] = std::move(queue.front());
+        queue.pop_front();
+        if (blk.empty() || depth > 8 || !seen.insert(blk).second) continue;
+        if (const std::string ctrl = NvmeControllerName(blk); !ctrl.empty()) {
+          if (std::find(controllers.begin(), controllers.end(), ctrl) == controllers.end()) controllers.push_back(ctrl);
+          continue;
+        }
+        const auto slaves = sysfs_root / "class/block" / blk / "slaves";
+        std::error_code sec;
+        if (std::filesystem::is_directory(slaves, sec)) {
+          for (const auto& s : std::filesystem::directory_iterator(slaves, sec))
+            queue.emplace_back(s.path().filename().string(), depth + 1);
+        }
+      }
+    }
+  }
+  return ReadNvmeTempFromSysfs(sysfs_root, controllers);
+}
 // The local calendar day, as YYYY-MM-DD.
 inline std::string StateToday() {
   const std::time_t now = std::time(nullptr);
@@ -306,6 +402,7 @@ class StateDisk {
     if (!options_.log) options_.log = [](const std::string& line) { std::fprintf(stderr, "%s\n", line.c_str()); };
     if (!options_.free_space) options_.free_space = [this] { return FreeSpace(); };
     if (!options_.today) options_.today = StateToday;
+    if (!options_.nvme_temp_celsius) options_.nvme_temp_celsius = [this] { return ReadNvmeTempCelsius(dir_); };
     options_.io_threads = std::clamp(options_.io_threads, 1, 16);
     options_.max_states = std::max<size_t>(options_.max_states, 1);
     if (!IdentityDirectory(options_.directory) || options_.identity.empty())
@@ -1592,8 +1689,35 @@ class StateDisk {
     }
     return std::count(derived.begin(), derived.end(), true) == std::ptrdiff_t(job.derive.blocks);
   }
+  // Writer thread only: cached read-only NVMe temperature check before starting a spill.
+  bool ThermalPaused(int& hot_temp_c) {
+    if (options_.thermal_pause_celsius <= 0 || !options_.nvme_temp_celsius) return false;
+    const double now = Now();
+    if (now - thermal_checked_at_ >= options_.thermal_poll_seconds) {
+      thermal_cached_c_ = options_.nvme_temp_celsius();
+      thermal_checked_at_ = now;
+    }
+    if (thermal_cached_c_ && *thermal_cached_c_ >= options_.thermal_pause_celsius) {
+      hot_temp_c = *thermal_cached_c_;
+      if (now - thermal_logged_at_ >= options_.thermal_log_seconds) {
+        thermal_logged_at_ = now;
+        Log("state_disk thermal_pause temp_c=" + std::to_string(hot_temp_c) +
+            " threshold_c=" + std::to_string(options_.thermal_pause_celsius) + " action=skip_spill");
+      }
+      return true;
+    }
+    return false;
+  }
   // Returns "ms=<T> result=written ..." or "result=refused reason=<why>".
   std::string Write(const Job& job) {
+    int hot_temp_c = 0;
+    if (ThermalPaused(hot_temp_c)) {
+      {
+        std::lock_guard lock(mutex_);
+        ++stats_.refused_thermal;
+      }
+      return "result=refused reason=thermal temp_c=" + std::to_string(hot_temp_c);
+    }
     const double start = Now();
     const Snapshot& snapshot = *job.snapshot;
     const BlockPlan& plan = job.plan;
@@ -1961,6 +2085,9 @@ class StateDisk {
   std::deque<std::string> reads_;
   uint64_t staged_bytes_ = 0;
   StateDiskStats stats_;
+  double thermal_checked_at_ = -1e9;
+  std::optional<int> thermal_cached_c_;
+  double thermal_logged_at_ = -1e9;
   mutable uint64_t branch_checks_ = 0;  // Extends calls (const readers make them too); guarded by mutex_
   std::thread writer_, reader_;
 };
