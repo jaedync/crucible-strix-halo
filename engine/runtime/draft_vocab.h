@@ -27,18 +27,6 @@ inline constexpr auto kDefaultDraftBlocks = [] {
 }();
 static_assert(kDefaultDraftBlocks.back() == 1761);
 
-// Serve default shortlist (514 blocks = 65,792 tokens): kDefaultDraftBlocks plus control blocks 1937..1938
-// (<|endoftext|>, <|im_start|>, <|im_end|>, <think>, </think>, <tool_call>, </tool_call>).
-// Target verification always runs over the full 248,320 vocabulary (100% lossless).
-inline constexpr auto kServeDraftBlocks = [] {
-  std::array<int, kDefaultDraftBlocks.size() + 2> blocks{};
-  for (std::size_t i = 0; i < kDefaultDraftBlocks.size(); ++i) blocks[i] = kDefaultDraftBlocks[i];
-  blocks[kDefaultDraftBlocks.size()] = 1937;
-  blocks[kDefaultDraftBlocks.size() + 1] = 1938;
-  return blocks;
-}();
-static_assert(kServeDraftBlocks.size() == 514 && kServeDraftBlocks.back() == 1938);
-
 // 98K+control shortlist draft LM-head for Qwen4 DFlash2 (768 blocks = 98,304 tokens):
 // blocks 0..765 cover tokens 0..98,047 (ASCII, code, math, English, punctuation, byte fallback)
 // and blocks 1937..1938 cover Qwen4 control tokens 247,936..248,191 (<|endoftext|>, <|im_start|>,

@@ -1197,7 +1197,7 @@ class BatchSpecDecoder : public BatchMtpSlots {
         engine_.DraftHead({kDFlashDraftBlocks98k.begin(), kDFlashDraftBlocks98k.end()}, true, false, false);
       } else
 #endif
-      engine_.DraftHead({kServeDraftBlocks.begin(), kServeDraftBlocks.end()}, true, false, false);
+      engine_.DraftHead({kDefaultDraftBlocks.begin(), kDefaultDraftBlocks.end()}, true, false, false);
     } else {
       engine_.DraftHead(blocks, true, false, false);
       std::fprintf(stderr, "%s\n", ServeDraftHeadLine((int)blocks.size(), (int)kDefaultDraftBlocks.size(),

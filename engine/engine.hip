@@ -338,9 +338,6 @@ class Engine {
     bf16_draft_seen_.clear();
 #endif
     draft_q_.reset();  // it reads the block head's tiles
-    draft_q_rescored_only_ = false;
-    draft_screen_active_ = false;
-    mtp_spans_q_rescored_ = 0;
     block_head_.reset();
     draft_blocks_ = nullptr;
     draft_dense_ = nullptr;
@@ -403,28 +400,27 @@ class Engine {
                    draft_size_, (double)draft_size_ * kHidden * sizeof(__half) / 1e6);
       return;
     }
+#ifdef QWEN4_MODEL_TARGET
+    const bool build_front = !dflash2_;
+#else
+    constexpr bool build_front = true;
+#endif
+    block_head_ = std::make_unique<BlockDraftHead>(m_.head, blocks, adapt, build_front);
+    RebuildDraftHead();
+    std::fprintf(stderr, "draft head %d tokens, %.2f MB, original EXL3 blocks\n",
+                 draft_head_.O, (double)draft_head_.O * (m_.head.I * m_.head.K / 8 + 2) / 1e6);
     // CRUCIBLE_DRAFT_HEAD=q4|q2 (draft_quant.h): defaults to q2 and supports adaptive block append.
     const int exl3_q_bits = [] {
       const char* raw = crucible::SwitchText("CRUCIBLE_DRAFT_HEAD");
       if (!raw || !*raw) return 2;
       return ResolveDraftHeadBits(raw);
     }();
-    // Skip unused front-order EXL3 copy when the 2/4-bit draft head is active and non-adaptive (saves ~126 MB).
-#ifdef QWEN4_MODEL_TARGET
-    const bool build_front = !dflash2_ && (exl3_q_bits == 0 || adapt);
-#else
-    const bool build_front = (exl3_q_bits == 0 || adapt);
-#endif
-    block_head_ = std::make_unique<BlockDraftHead>(m_.head, blocks, adapt, build_front);
-    RebuildDraftHead();
-    std::fprintf(stderr, "draft head %d tokens, %.2f MB, original EXL3 blocks\n",
-                 draft_head_.O, (double)draft_head_.O * (m_.head.I * m_.head.K / 8 + 2) / 1e6);
     if (exl3_q_bits > 0) {
       const int cap_blocks = adapt ? std::min(kDraftQMaxBlocks, std::max((int)blocks.size() + 256, 768))
                                    : (int)blocks.size();
-      // Tile-paired 2-bit layout uses VALU-halved DraftQ2TileVecKernel (n=1..2) and DraftQ2WmmaKernel (n=3..16).
+      // Use WMMA tile-pair layout for DFlash2 multi-row drafting (n=3..16); keep DraftQGemv for MTP (n=1).
       draft_q_ = std::make_unique<DraftQuantHead>(m_.head, block_head_->Weights(), blocks, exl3_q_bits, cap_blocks,
-                                                  exl3_q_bits == 2);
+                                                  !build_front);
       HIP_OK(hipDeviceSynchronize());
       std::fprintf(stderr, "draft head q%d (CRUCIBLE_DRAFT_HEAD): %d tokens, %.2f MB coarse copy, %d blocks rescored\n",
                    exl3_q_bits, draft_q_->Vocabulary(), draft_q_->Bytes() / 1e6, kDraftQBlocks);
@@ -483,9 +479,6 @@ class Engine {
     overlap_logits_.Clear();
     head_screen_ws_.active = false;
     head_screen_plan_ = nullptr;
-    draft_q_rescored_only_ = false;
-    draft_screen_active_ = false;
-    mtp_spans_q_rescored_ = 0;
 #ifdef QWEN4_MODEL_TARGET
     if (dflash2_) dflash2_->Reset(ActiveStream());
 #endif
@@ -1021,8 +1014,7 @@ class Engine {
     }
     const Plans& P = MtpPlansFor(cap);
     bool fit = PackedFits(P.L[kLayers].a_in) && PackedFits(P.L[kLayers].a_out);
-    if (!P.mtp_fe.jobs.empty()) fit = fit && PackedFits(P.mtp_fe);
-    if (!P.mtp_fh.jobs.empty()) fit = fit && PackedFits(P.mtp_fh);
+    if (!P.mtp_in.jobs.empty()) fit = fit && PackedFits(P.mtp_in);
     mtp_max_rows_ = fit ? cap : kMaxRows;
     return mtp_max_rows_;
   }
@@ -1327,25 +1319,13 @@ class Engine {
   const sampling::ShortlistPacket* DraftShortlistPacket(int rows, const sampling::Options& o) {
     if (!sampling::CanPenaltyShortlist(o)) return nullptr;
     const bool individual = IndividualDraft();
-    const int vocab = draft_screen_active_ ? kVocab : (individual ? draft_size_ : draft_blocks_ ? draft_head_.O : kVocab);
+    const int vocab = individual ? draft_size_ : draft_blocks_ ? draft_head_.O : kVocab;
     if (rows < 1 || rows > kMaxRows || vocab < 1) throw std::runtime_error("invalid sampled draft head");
     if (vocab <= o.top_k) return nullptr;
+    const int first = draft_last_only_ ? 0 : rows - 1;
     sampling::ShortlistRowSpecs specs{};
     specs.k[0] = uint8_t(o.top_k);
     specs.margin[0] = sampling::PenaltyShortlistMargin(o);
-    if (draft_q_rescored_only_ && draft_q_) {
-      const auto packets = shortlist_.SelectRescoredPackets(draft_q_->Rescored(), draft_q_->ChosenVocab(),
-                                                            kDraftQBlocks, 1, kVocab, specs);
-      CheckLogitRead();
-      return packets.empty() ? nullptr : &packets[0];
-    }
-    if (draft_screen_active_ && head_screen_ws_.active) {
-      const auto packets = shortlist_.SelectRescoredPackets(head_screen_ws_.rescored, head_screen_ws_.chosen,
-                                                            head_screen_ws_.active_top_b, 1, kVocab, specs);
-      CheckLogitRead();
-      return packets.empty() ? nullptr : &packets[0];
-    }
-    const int first = draft_last_only_ ? 0 : rows - 1;
     const auto packets = shortlist_.SelectPackets(logits_ + size_t(first) * kVocab, 1, kVocab, vocab, specs,
                                                   draft_blocks_, individual);
     CheckLogitRead();
@@ -1358,32 +1338,14 @@ class Engine {
     int max_k = 0;
     for (int r = 0; r < n; ++r) max_k = std::max(max_k, int(specs.k[r]));
     if (max_k == 0 || vocab <= max_k) return {};
-    if (mtp_spans_q_rescored_ == n && draft_q_ && n <= kDraftQMaxRows) {
-      auto packets = shortlist_.SelectRescoredPackets(draft_q_->Rescored(), draft_q_->ChosenVocab(),
-                                                      kDraftQBlocks, n, kVocab, specs);
-      CheckLogitRead();
-      return packets;
-    }
     auto packets = shortlist_.SelectPackets(logits_, n, vocab, vocab, specs, draft_blocks_, false);
     CheckLogitRead();
     return packets;
   }
   sampling::CandidateRows DraftShortlist(int rows, int k) {
-    if (rows < 1 || rows > kMaxRows) throw std::runtime_error("invalid sampled draft head");
-    if (draft_screen_active_ && head_screen_ws_.active) {
-      MaterializeFullTargetLogits();
-      draft_screen_active_ = false;
-      auto result = shortlist_.Select(logits_, 1, kVocab, kVocab, k, nullptr, false);
-      CheckLogitRead();
-      return result;
-    }
-    if (draft_q_rescored_only_ && draft_q_) {
-      draft_q_->Score(xh_, 1, logits_, draft_blocks_, nullptr);
-      draft_q_rescored_only_ = false;
-    }
     const bool individual = IndividualDraft();
     const int vocab = individual ? draft_size_ : draft_blocks_ ? draft_head_.O : kVocab;
-    if (vocab < 1) throw std::runtime_error("invalid sampled draft head");
+    if (rows < 1 || rows > kMaxRows || vocab < 1) throw std::runtime_error("invalid sampled draft head");
     const int first = draft_last_only_ ? 0 : rows - 1;
     auto result = shortlist_.Select(logits_ + size_t(first) * kVocab, 1, kVocab, vocab, k, draft_blocks_, individual);
     CheckLogitRead();
@@ -1415,16 +1377,6 @@ class Engine {
   // Selected draft columns can change after ObserveDraft(). Snapshot the actual
   // mapping with the logits, not the original selection or the next selection.
   std::pair<std::vector<float>, std::vector<int>> DraftLogits(int rows) const {
-    if (draft_screen_active_ && head_screen_ws_.active) {
-      const_cast<Engine*>(this)->MaterializeFullTargetLogits();
-      draft_screen_active_ = false;
-      const float* host = HostLogits(logits_, size_t(kVocab));
-      return {{host, host + kVocab}, {}};
-    }
-    if (draft_q_rescored_only_ && draft_q_) {
-      draft_q_->Score(xh_, 1, logits_, draft_blocks_, nullptr);
-      draft_q_rescored_only_ = false;
-    }
     const bool individual = IndividualDraft();
     const int vocabulary = individual ? draft_size_ : draft_blocks_ ? draft_head_.O : kVocab;
     const int first = draft_last_only_ ? 0 : rows - 1;
@@ -1702,7 +1654,7 @@ class Engine {
   struct Plans {
     int moe_width = 0;
     LayerGroups L[kLayers + 1];  // index kLayers: the MTP block
-    Group head, mtp_fe, mtp_fh;
+    Group head, mtp_in;
     // Spill-free fused WMMA plan for wide-verify LM head projections.
     PrefillLinear head_wmma;
     ~Plans() {
@@ -1716,11 +1668,14 @@ class Engine {
 #include "runtime/batch_spec_forward.h"
 
   void RebuildDraftHead() {
-    if (!block_head_->Front().tiles) {
+#ifdef QWEN4_MODEL_TARGET
+    if (dflash2_) {
+      // The quantized head uses the target group's input transform, even on a full-head fallback.
       draft_head_ = block_head_->Weights();
       draft_blocks_ = block_head_->Mapping();
       return;
     }
+#endif
     for (void* p : {(void*)draft_group_.d_jobs, (void*)draft_group_.d_items,
                     (void*)draft_group_.d_in, (void*)draft_group_.d_out})
       if (p) HIP_OK(hipFree(p));
@@ -1763,8 +1718,7 @@ class Engine {
 
   void Build(Group& g, std::vector<LinJob> jobs, int R, bool fixedS, size_t poff0 = 0,
              const std::vector<int>& front_s = {}, int item_blocks = 8, int shared_job = -1, size_t xoff0 = 0,
-             bool use_front_splits = false, ExpertTable* experts = nullptr, int pass_rows = 0, int stride = 0,
-             bool allow_fuse_in = true) {
+             bool use_front_splits = false, ExpertTable* experts = nullptr, int pass_rows = 0, int stride = 0) {
     std::vector<std::pair<int, int>> io;
     for (const LinJob& j : jobs) io.push_back({j.I, j.O});
     const bool pin_front = use_front_splits && !fixedS && !front_s.empty() && front_s[0] > 0;
@@ -1772,7 +1726,7 @@ class Engine {
                                            : (pin_front ? front_s : DecodeSplits(io));
     for (size_t ji = 0; ji < jobs.size(); ++ji) jobs[ji].S = splits[ji];
     const RowPolicy policy = ResolveRowPolicy(R, m_.head.K, m_.L[0].moe.experts[0].K[0]);
-    g.fuse = fixedS ? 0 : (allow_fuse_in ? policy.fuse : (policy.fuse & ~1));
+    g.fuse = fixedS ? 0 : policy.fuse;
     g.cache = policy.cache;
     size_t poff = poff0, xoff = xoff0;
     int maxspan = 0;
@@ -2263,9 +2217,6 @@ class Engine {
   void MtpScoreLastRow(const float* last, bool full_head, DraftChoice* out_choice) {
     head_screen_ws_.active = false;
     head_screen_plan_ = nullptr;
-    draft_q_rescored_only_ = false;
-    draft_screen_active_ = false;
-    mtp_spans_q_rescored_ = 0;
     const Hc& hc = m_.mtp.mixer;
     if (hc_wmma_) {
 #ifdef QWEN4_MODEL_TARGET
@@ -2291,15 +2242,13 @@ class Engine {
 #endif
     const bool dense_head = (draft_dense_ != nullptr || bf16_dense) && !full_head;
     const bool block_head = draft_blocks_ && !dense_head && !full_head;
-    const Group& head = (block_head && draft_group_.d_in) ? draft_group_ : PlansFor(1).head;
+    const Group& head = block_head ? draft_group_ : PlansFor(1).head;
 #ifdef QWEN4_MODEL_TARGET
     const bool bf16_q_head = m_.head.IsBf16() && block_head && bf16_draft_q_;
 #else
     const bool bf16_q_head = false;
 #endif
     const bool q_head = (block_head && draft_q_) || bf16_q_head;
-    const bool screen_full = !dense_head && !block_head && !q_head && head_screen_ != nullptr &&
-                             !m_.head.IsBf16() && !lm_head_lora_.dev.Valid();
 #ifdef QWEN4_MODEL_TARGET
     if (m_.head.IsBf16()) {
       if (bf16_q_head)
@@ -2317,19 +2266,12 @@ class Engine {
       LinInKernel<<<(head.nin + 7) / 8, 256>>>(head.d_jobs, head.d_in, head.nin);
       DraftDenseGemvKernel<<<(draft_size_ + 7) / 8, 256>>>(draft_dense_, head.jobs[0].xh, logits_, draft_size_);
     } else if (q_head) {
-      crucible::LaunchHeadScreenLinIn(x_, m_.head.suh, xh_, kHidden, 1, nullptr);
-      draft_q_->Score(xh_, 1, nullptr, draft_blocks_, out_choice);
-      draft_q_rescored_only_ = true;
-    } else if (screen_full) {
-      lookahead_.Stop();
-      head_screen_->ScoreDraft(x_, xh_, 16, out_choice ? &out_choice->token : nullptr,
-                               out_choice ? &out_choice->margin : nullptr, head_screen_ws_, nullptr);
-      head_screen_plan_ = &PlansFor(1);
-      draft_screen_active_ = true;
+      LinInKernel<<<(head.nin + 7) / 8, 256>>>(head.d_jobs, head.d_in, head.nin);
+      draft_q_->Score(head.jobs[0].xh, 1, logits_, draft_blocks_, out_choice);
     } else RunGroup(head, true, true);
-    if (!dense_head && !block_head && !q_head && !screen_full && lm_head_lora_.dev.Valid())
+    if (!dense_head && !block_head && !q_head && lm_head_lora_.dev.Valid())
       crucible::LaunchLmHeadLoraAdd(lm_head_lora_.dev, x_, kHidden, logits_, kVocab, lm_head_lora_.mid, 1, 0);
-    if (!q_head && !screen_full && out_choice)
+    if (!q_head && out_choice)
       DraftChoiceKernel<<<1, 1024>>>(logits_, dense_head ? draft_size_ : block_head ? draft_head_.O : kVocab,
                                     full_head ? nullptr : draft_blocks_, out_choice, dense_head);
   }
@@ -2340,17 +2282,14 @@ class Engine {
 #ifdef QWEN4_MODEL_TARGET
     if (m_.mtp.fe.IsBf16())
       qwen4::LaunchBf16Linear(m_.mtp.fe.bf16, kHidden, kHidden, mE_, kHidden, mep_, kHidden, nullptr, R, false, false);
-    else
-      RunGroup(P.mtp_fe, true, true);
     if (m_.mtp.fh.IsBf16())
       // mN_ and mhp_ store [R][kStreams][kHidden] contiguously -> read m_.mtp.fh.bf16 ONCE for all streams!
       qwen4::LaunchBf16Linear(m_.mtp.fh.bf16, kHidden, kHidden, mN_, kHidden, mhp_, kHidden, nullptr, kStreams * R,
                               false, false);
-    else
-      RunGroup(P.mtp_fh, true, true);
+    if (!m_.mtp.fe.IsBf16() || !m_.mtp.fh.IsBf16())
+      RunGroup(P.mtp_in, true, true);
 #else
-    if (!m_.mtp.fe.IsBf16()) RunGroup(P.mtp_fe, true, true);
-    if (!m_.mtp.fh.IsBf16()) RunGroup(P.mtp_fh, true, true);
+    RunGroup(P.mtp_in, true, true);
 #endif
     MtpFuseKernel<<<dim3(kWide / 256, R), 256>>>(mhp_, mep_, H_);
     Mark("mtp_in");
@@ -2953,9 +2892,6 @@ class Engine {
     overlap_logits_.Clear();
     head_screen_ws_.active = false;
     head_screen_plan_ = nullptr;
-    draft_q_rescored_only_ = false;
-    draft_screen_active_ = false;
-    mtp_spans_q_rescored_ = 0;
     HcRead(mixer, R, false);
     Mark("hc_mix");
     const bool use_screen = !draft && head_screen_ != nullptr && !m_.head.IsBf16() &&
@@ -3166,40 +3102,6 @@ class Engine {
                        std::all_of(G.dn.jobs.begin(), G.dn.jobs.end(), whole);
   }
 
-  void BuildMtpInput(Plans& P, int R) {
-    if (!m_.mtp.fe.IsBf16() && P.mtp_fe.jobs.empty()) {
-      const bool fe_fuse_in = m_.mtp.fe.front_s <= 0 || ((kHidden / 16 / m_.mtp.fe.front_s) % 8 == 0);
-      Build(P.mtp_fe, {Job(m_.mtp.fe, mE_, kHidden, mep_, kHidden, kEpiStore, nullptr, R)}, R, false, 0,
-            {m_.mtp.fe.front_s}, 8, -1, 0, true, nullptr, 0, 0, fe_fuse_in);
-    }
-    if (!m_.mtp.fh.IsBf16() && P.mtp_fh.jobs.empty()) {
-      const int fh_rows = kStreams * R;
-      const bool fh_packed_ok =
-          fh_rows <= kMaxRows ||
-          (fh_rows <= kPackedRows &&
-#ifdef QWEN4_MODEL_TARGET
-           true
-#else
-           !WideDecodeK(m_.mtp.fh.K)
-#endif
-          );
-      const bool fh_fuse_in = m_.mtp.fh.front_s <= 0 || ((kHidden / 16 / m_.mtp.fh.front_s) % 8 == 0);
-      if (fh_packed_ok) {
-        // mN_ and mhp_ store [R][kStreams][kHidden] contiguously: read m_.mtp.fh once instead of 4x (0-ULP exact).
-        Build(P.mtp_fh, {Job(m_.mtp.fh, mN_, kHidden, mhp_, kHidden, kEpiStore, nullptr, fh_rows)}, fh_rows, false, 0,
-              {m_.mtp.fh.front_s}, 8, -1, 0, true, nullptr, 0, 0, fh_fuse_in);
-      } else {
-        std::vector<LinJob> fh_jobs;
-        std::vector<int> fh_front;
-        for (int st = 0; st < kStreams; ++st) {
-          fh_jobs.push_back(Job(m_.mtp.fh, mN_ + st * kHidden, kWide, mhp_ + st * kHidden, kWide, kEpiStore, nullptr, R));
-          fh_front.push_back(m_.mtp.fh.front_s);
-        }
-        Build(P.mtp_fh, fh_jobs, R, false, 0, fh_front, 8, -1, 0, true, nullptr, 0, 0, fh_fuse_in);
-      }
-    }
-  }
-
   const Plans& PlansFor(int R) {
     auto it = plans_.find(R);
     if (it != plans_.end()) {
@@ -3255,12 +3157,19 @@ class Engine {
       plans_[R] = std::move(P);
       return *plans_[R];
     }
-    BuildMtpInput(*P, R);
+    std::vector<LinJob> mi;
+    if (!m_.mtp.fe.IsBf16()) mi.push_back(Job(m_.mtp.fe, mE_, kHidden, mep_, kHidden, kEpiStore, nullptr, R));
+    if (!m_.mtp.fh.IsBf16()) {
+      for (int st = 0; st < kStreams; ++st)
+        mi.push_back(Job(m_.mtp.fh, mN_ + st * kHidden, kWide, mhp_ + st * kHidden, kWide, kEpiStore,
+                         nullptr, R));
+    }
+    if (!mi.empty()) Build(P->mtp_in, mi, R, false);
     plans_[R] = std::move(P);
     return *plans_[R];
   }
 
-  // Ensures the MTP layer (L[kLayers]) and projection (mtp_fe/mtp_fh) plans exist for R (1..kPackedRows).
+  // Ensures the MTP layer (L[kLayers]) and projection (mtp_in) plans exist for R (1..kPackedRows).
   // R <= kMaxRows is already populated by PlansFor(R); R > kMaxRows builds lazily on first grouped MtpSpans call.
   const Plans& MtpPlansFor(int R) {
     PlansFor(R);
@@ -3274,7 +3183,15 @@ class Engine {
         BuildLayer(P.L[kLayers], m_.mtp.L, R, kLayers);
       }
     }
-    BuildMtpInput(P, R);
+    if (P.mtp_in.jobs.empty() && (!m_.mtp.fe.IsBf16() || !m_.mtp.fh.IsBf16())) {
+      std::vector<LinJob> mi;
+      if (!m_.mtp.fe.IsBf16()) mi.push_back(Job(m_.mtp.fe, mE_, kHidden, mep_, kHidden, kEpiStore, nullptr, R));
+      if (!m_.mtp.fh.IsBf16()) {
+        for (int st = 0; st < kStreams; ++st)
+          mi.push_back(Job(m_.mtp.fh, mN_ + st * kHidden, kWide, mhp_ + st * kHidden, kWide, kEpiStore, nullptr, R));
+      }
+      if (!mi.empty()) Build(P.mtp_in, mi, R, false);
+    }
     return P;
   }
 
@@ -4218,9 +4135,6 @@ class Engine {
   mutable crucible::HeadScreenWorkspace head_screen_ws_;
   mutable const Plans* head_screen_plan_ = nullptr;
   crucible::HeadScreenHint head_screen_hint_ = crucible::HeadScreenHint::kTopK;
-  mutable bool draft_q_rescored_only_ = false;
-  mutable bool draft_screen_active_ = false;
-  int mtp_spans_q_rescored_ = 0;
   crucible::LookupTokenClasses token_classes_;
   // The persistent R=1 path has the VALU HC arithmetic, so it is a numerics switch.
   bool use_pgdn_ = NumericsOn("CRUCIBLE_PERSISTENT_GDN");
