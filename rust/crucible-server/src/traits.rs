@@ -38,10 +38,11 @@ pub trait Job: Send + Sync {
 pub type JobRef = Arc<dyn Job>;
 
 /// Reported by the loaded engine, independent of the public model ID.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct SamplingLimits {
     pub arch: Option<String>,
     pub tool_sampling: bool,
+    pub tool_sampling_multi: bool,
     pub think_moe_top_k_max: i64,
 }
 
@@ -201,6 +202,13 @@ pub trait Tokenizer: Send + Sync {
         Value::Null
     }
     fn tool_end_id(&self) -> Value {
+        Value::Null
+    }
+    /// Multi-token tool delimiter sequences (e.g. DeepSeek-V4.1 DSML `<｜DSML｜ calls>` / `</｜DSML｜ calls>`).
+    fn tool_start_ids(&self) -> Value {
+        Value::Null
+    }
+    fn tool_end_ids(&self) -> Value {
         Value::Null
     }
     fn cache_prefix_tokens(&self, _request: &Request, _ids: &[i64]) -> Res<Value> {

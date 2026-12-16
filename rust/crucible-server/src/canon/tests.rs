@@ -3,7 +3,12 @@ use crate::dict;
 
 #[test]
 fn only_nonempty_compatible_recipes_can_enable_canon() {
-    let limits = SamplingLimits { arch: Some("synthetic_matrix".into()), tool_sampling: true, think_moe_top_k_max: 8 };
+    let limits = SamplingLimits {
+        arch: Some("synthetic_matrix".into()),
+        tool_sampling: true,
+        tool_sampling_multi: false,
+        think_moe_top_k_max: 8,
+    };
     for invalid in [
         Recipe::default(),
         Recipe { output: Some(Dict::new()), ..Default::default() },
@@ -53,7 +58,12 @@ fn partial_recipe_blocks_phase_and_wrapper_bypasses_and_preserves_unrelated_cont
 
 #[test]
 fn qwen4_moe_verified_recipe_matches_s1r1_and_unproven_families_stay_unset() {
-    let qwen4_limits = SamplingLimits { arch: Some("qwen4_moe".into()), tool_sampling: true, think_moe_top_k_max: 32 };
+    let qwen4_limits = SamplingLimits {
+        arch: Some("qwen4_moe".into()),
+        tool_sampling: true,
+        tool_sampling_multi: false,
+        think_moe_top_k_max: 32,
+    };
     let (_, make) = VERIFIED.iter().find(|(name, _)| *name == "qwen4_moe").expect("qwen4_moe recipe");
     let recipe = make();
     assert!(recipe.valid(248_320, &qwen4_limits));
@@ -92,4 +102,66 @@ fn qwen4_moe_verified_recipe_matches_s1r1_and_unproven_families_stay_unset() {
     for unproven in ["qwen4_exp", "glm5_next", "deepseek_v41", "inkling2_loop"] {
         assert!(VERIFIED.iter().all(|(name, _)| *name != unproven), "unproven family {unproven} should stay unset");
     }
+}
+
+#[test]
+fn verified_accepts_multi_token_tool_delimiters_only_when_engine_supports_multi() {
+    use crate::traits::{Backend, JobRef, Tokenizer};
+    struct FakeMultiBackend;
+    impl Backend for FakeMultiBackend {
+        fn submit(&self, _ids: &[i64], _req: &Request, _opts: &Dict) -> crate::error::Res<JobRef> {
+            unreachable!()
+        }
+        fn output_sampling_ready(&self) -> bool {
+            true
+        }
+        fn model_info_vocab(&self) -> i64 {
+            500
+        }
+    }
+    struct FakeMultiTok;
+    impl Tokenizer for FakeMultiTok {
+        fn has(&self, name: &str) -> bool {
+            matches!(name, "think_end_id" | "tool_start_id" | "tool_end_id" | "tool_start_ids" | "tool_end_ids")
+        }
+        fn flag(&self, _name: &str) -> bool {
+            false
+        }
+        fn encode(&self, _r: &Request) -> crate::error::Res<Vec<i64>> {
+            unreachable!()
+        }
+        fn encode_images(&self, _r: &Request) -> crate::error::Res<(Vec<i64>, Vec<i64>)> {
+            unreachable!()
+        }
+        fn render_chat(&self, _r: &Request) -> crate::error::Res<String> {
+            unreachable!()
+        }
+        fn stream(&self) -> crate::error::Res<crate::traits::StreamState> {
+            unreachable!()
+        }
+        fn step(&self, _s: &crate::traits::StreamState, _t: i64) -> crate::error::Res<String> {
+            unreachable!()
+        }
+        fn decode(&self, _ids: &[i64]) -> crate::error::Res<String> {
+            unreachable!()
+        }
+        fn think_end_id(&self) -> Value {
+            Value::Int(10)
+        }
+        fn tool_start_ids(&self) -> Value {
+            Value::List(vec![Value::Int(20), Value::Int(21)])
+        }
+        fn tool_end_ids(&self) -> Value {
+            Value::List(vec![Value::Int(20), Value::Int(22)])
+        }
+    }
+    let no_multi = SamplingLimits {
+        arch: Some("synthetic_matrix".into()),
+        tool_sampling: true,
+        tool_sampling_multi: false,
+        think_moe_top_k_max: 8,
+    };
+    let with_multi = SamplingLimits { tool_sampling_multi: true, ..no_multi.clone() };
+    assert!(verified(&no_multi, &FakeMultiBackend, &FakeMultiTok).is_none());
+    assert!(verified(&with_multi, &FakeMultiBackend, &FakeMultiTok).is_some());
 }

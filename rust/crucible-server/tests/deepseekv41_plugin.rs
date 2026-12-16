@@ -992,6 +992,27 @@ fn deepseekv41_native_tokenizer_loads_without_jinja_and_blocks_control_injection
     // The bare DSML token is not a single-token opening or closing tag.
     assert!(tok.has("tool_start_id") && tok.has("tool_end_id"));
     assert!(tok.tool_start_id().is_null() && tok.tool_end_id().is_null());
+    // Multi-token DSML delimiters (<｜DSML｜ calls> / </｜DSML｜ calls>) are exported via tool_start_ids/tool_end_ids.
+    assert!(tok.has("tool_start_ids") && tok.has("tool_end_ids"));
+    let start_ids = tok.tool_start_ids();
+    let end_ids = tok.tool_end_ids();
+    let ints = |v: &Value| -> Vec<i64> {
+        v.as_list()
+            .expect("multi-token DSML list")
+            .iter()
+            .map(|x| match x {
+                Value::Int(i) => *i,
+                other => panic!("expected int token id, got {other:?}"),
+            })
+            .collect()
+    };
+    let start_list = ints(&start_ids);
+    let end_list = ints(&end_ids);
+    assert!(start_list.len() >= 2 && start_list.len() <= 16);
+    assert!(end_list.len() >= 2 && end_list.len() <= 16);
+    assert!(start_list.contains(&128_806));
+    assert!(end_list.contains(&128_806));
+    assert_ne!(start_list, end_list);
     assert_eq!(family_parsers_for(false, false, false, true), (Flavor::DeepseekV41, THINK_END));
 
     // think_close_ids & closed_think_ids & end_of_turn_text_ids

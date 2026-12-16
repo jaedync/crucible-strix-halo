@@ -61,6 +61,8 @@ class PhaseParser {
     else if (key == "think_end_id") options_.think_end_id = Nonnegative(key, s);
     else if (key == "tool_start_id") options_.tool_start_id = Nonnegative(key, s);
     else if (key == "tool_end_id") options_.tool_end_id = Nonnegative(key, s);
+    else if (key == "tool_start_ids") options_.tool_start_ids = ToolSeq(s);
+    else if (key == "tool_end_ids") options_.tool_end_ids = ToolSeq(s);
     else if (key == "in_thinking") options_.in_thinking = Flag(key, s);
     else if (key == "in_tool_call") options_.in_tool_call = Flag(key, s);
     else if (key == "think_moe_top_k") {
@@ -76,14 +78,28 @@ class PhaseParser {
     } else return false;
     return true;
   }
-  void Apply(sampling::Phases& p, const sampling::Options& base, int vocab, int max_route_k) const {
+  void Apply(sampling::Phases& p, const sampling::Options& base, int vocab, int max_route_k,
+             bool allow_multi_tool = false) const {
     p = options_;
     if (output_) p.output_sampling = output_->Apply(base);
     if (tool_) p.tool_sampling = tool_->Apply(p.output_sampling ? *p.output_sampling : base);
     if (has_alpha_ && !p.think_moe_top_k) throw std::runtime_error("think_moe_alpha_norm requires think_moe_top_k");
-    if (auto error = p.Error(vocab, max_route_k); !error.empty()) throw std::runtime_error(error);
+    if (auto error = p.Error(vocab, max_route_k, allow_multi_tool); !error.empty()) throw std::runtime_error(error);
   }
  private:
+  static std::vector<int> ToolSeq(st::Scanner& s) {
+    const auto arr = s.IntArray();
+    if (arr.empty() || arr.size() > sampling::kMaxToolDelimiterTokens)
+      throw std::runtime_error("tool token delimiter sequences must have 1 to 16 token IDs");
+    std::vector<int> out;
+    out.reserve(arr.size());
+    for (int64_t value : arr) {
+      if (value < 0 || value > std::numeric_limits<int>::max())
+        throw std::runtime_error("tool token IDs must be in [0, vocabulary)");
+      out.push_back(static_cast<int>(value));
+    }
+    return out;
+  }
   static int Nonnegative(const std::string& key, st::Scanner& s) {
     int value = RequestInt(s);
     if (value < 0) {

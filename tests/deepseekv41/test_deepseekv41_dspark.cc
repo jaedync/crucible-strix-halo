@@ -394,6 +394,104 @@ static void RunThinkMoeRouteCase(const std::string& ckpt_dir) {
   CHECK(cont_sp == expected_tail);
 }
 
+// Multi-token DSML tool_sampling boundaries: switches sampler only after the full opening token sequence commits,
+// leaves partial/false prefixes in Output, exits ToolCall after the full closing token sequence commits, and stays
+// bit-identical across speculative DSpark rollbacks (spec=0 vs spec=5).
+static void RunMultiTokenToolCase(const std::string& ckpt_dir) {
+  auto hw = LoadDeepseekV41HostCheckpoint(ckpt_dir);
+  const auto cfg = hw.cfg;
+  auto dw = LoadHostDsparkWeightsFromDir(ckpt_dir, cfg);
+  auto model = std::make_shared<DeepseekV41CpuModel>(std::move(hw), 128);
+  auto dspark = std::make_shared<DeepseekV41DsparkCpuModel>(*model, std::move(dw));
+  crucible::ffi::SessionConfig sc;
+  sc.slots = 1;
+  sc.cache_mib = 0;
+
+  auto run_sess = [&](const crucible::ffi::OpenRequest& req, bool use_spec) -> std::vector<int> {
+    crucible::ffi::deepseekv41::DeepseekV41HostSession sess(cfg, model, dspark, 64, sc, 16);
+    CHECK(sess.Open(1, req).size() == 1u);
+    std::vector<int> tokens;
+    auto push = [&](const crucible::ffi::Events& evs) {
+      for (const auto& ev : evs) {
+        if (ev.kind == CRUCIBLE_EVENT_TOKEN) tokens.push_back(ev.token);
+      }
+    };
+    size_t cursor = 0;
+    while (cursor < req.ids.size()) push(sess.PrefillChunk(1, cursor));
+    while (static_cast<int>(tokens.size()) < req.max_tokens) {
+      push(use_spec ? sess.SpecStep(1) : sess.Step({1}));
+    }
+    return tokens;
+  };
+
+  const std::vector<int> prompt{11, 23, 37, 53};
+  // Probe a deterministic sampled stream so tokens are distinct, then pick a unique 2-token opening sequence.
+  crucible::ffi::OpenRequest base;
+  base.ids = prompt;
+  base.max_tokens = 14;
+  base.default_stop = false;
+  base.spec = 5;
+  base.temperature = 0.85;
+  base.top_k = 16;
+  base.seed = 424242u;
+  const std::vector<int> base_stream = run_sess(base, false);
+  CHECK(base_stream.size() == 14u);
+  int start_pos = -1;
+  for (int i = 1; i + 1 < 8; ++i) {
+    bool seen_before = false;
+    for (int j = 0; j < i; ++j) {
+      if (base_stream[static_cast<size_t>(j)] == base_stream[static_cast<size_t>(i)] &&
+          base_stream[static_cast<size_t>(j + 1)] == base_stream[static_cast<size_t>(i + 1)]) {
+        seen_before = true;
+      }
+    }
+    if (!seen_before && base_stream[static_cast<size_t>(i)] != base_stream[static_cast<size_t>(i + 1)]) {
+      start_pos = i;
+      break;
+    }
+  }
+  CHECK(start_pos >= 1);
+  const std::vector<int> start_seq{base_stream[static_cast<size_t>(start_pos)],
+                                   base_stream[static_cast<size_t>(start_pos + 1)]};
+  std::vector<int> end_seq{base_stream[static_cast<size_t>(start_pos + 3)],
+                           base_stream[static_cast<size_t>(start_pos + 4)]};
+  if (end_seq == start_seq) end_seq[1] = (end_seq[1] + 1) % cfg.geom.vocab_size;
+
+  // In Output: base sampled stream. Once start_seq commits at start_pos + 1, later steps switch to greedy tool_sampling.
+  crucible::ffi::OpenRequest req = base;
+  req.phases.tool_start_ids = start_seq;
+  req.phases.tool_end_ids = end_seq;
+  req.phases.tool_sampling = crucible::sampling::Options{.temperature = 0.0, .seed = 777};
+  const std::vector<int> ar = run_sess(req, false);
+  const std::vector<int> sp = run_sess(req, true);
+  CHECK(ar.size() == 14u);
+  for (int i = 0; i <= start_pos + 1; ++i) {
+    CHECK(ar[static_cast<size_t>(i)] == base_stream[static_cast<size_t>(i)]);
+  }
+  CHECK(sp == ar);
+
+  // Also test Thinking -> Output -> ToolCall -> Output with DSpark rollback across multiple seeds.
+  crucible::ffi::OpenRequest full = base;
+  full.temperature = 0.7;
+  full.top_k = 12;
+  full.seed = 9001;
+  full.phases.in_thinking = true;
+  full.phases.think_end_id = base_stream[0];
+  full.phases.output_sampling = crucible::sampling::Options{.temperature = 0.4, .top_k = 8, .seed = 9001};
+  full.phases.tool_start_ids = start_seq;
+  full.phases.tool_end_ids = end_seq;
+  full.phases.tool_sampling = crucible::sampling::Options{.temperature = 0.1, .top_k = 4, .seed = 9001};
+  for (uint64_t seed : {11ULL, 29ULL, 71ULL, 137ULL}) {
+    full.seed = seed;
+    full.phases.output_sampling->seed = seed;
+    full.phases.tool_sampling->seed = seed;
+    const auto ar_full = run_sess(full, false);
+    const auto sp_full = run_sess(full, true);
+    CHECK(ar_full.size() == 14u);
+    CHECK(sp_full == ar_full);
+  }
+}
+
 int main() {
   const fs::path base = fs::temp_directory_path() / ("crucible_dsv41_dspark_" + std::to_string(::getpid()));
   fs::remove_all(base);
@@ -408,6 +506,7 @@ int main() {
     RunRollbackCase((base / "dense").string(), "dense");
     RunPhaseCase((base / "dense").string());
     RunThinkMoeRouteCase((base / "dense").string());
+    RunMultiTokenToolCase((base / "dense").string());
   }
 
   // Test 2: EXL3 mul1 checkpoint (K=1.5/2/4/5/6 + wo_a.slice.{0,1}) with DSpark + Engram.

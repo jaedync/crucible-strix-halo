@@ -321,6 +321,7 @@ pub struct EngineConfig {
     pub constraint_ready: bool,
     pub output_sampling_ready: bool,
     pub tool_sampling_ready: bool,
+    pub tool_sampling_multi_ready: bool,
     pub think_moe_top_k_max: i64,
     pub model: ModelInfo,
     pub model_reported: bool,
@@ -351,6 +352,7 @@ impl Default for EngineConfig {
             constraint_ready: false,
             output_sampling_ready: false,
             tool_sampling_ready: false,
+            tool_sampling_multi_ready: false,
             think_moe_top_k_max: 0,
             model: legacy_model(),
             model_reported: false,
@@ -365,6 +367,7 @@ impl EngineConfig {
             // A fallback vocabulary is not proof of a loaded family.
             arch: self.model_reported.then(|| self.model.arch.clone()),
             tool_sampling: self.tool_sampling_ready,
+            tool_sampling_multi: self.tool_sampling_ready && self.tool_sampling_multi_ready,
             // A positive protocol limit alone cannot give a dense or fixed-route model an MoE override.
             think_moe_top_k_max: match self.model.arch.as_str() {
                 "qwen4_moe" | "qwen4_exp" | "glm5_next" | "inkling2_loop" | "deepseek_v41" if self.model_reported => {
@@ -433,6 +436,7 @@ pub fn validate_ready_base(config: &mut EngineConfig, ready: &Value) -> SchedRes
     config.output_sampling_ready =
         ready.get("output_sampling").is_some_and(|v| crucible_chat::value::py_eq(v, &Value::Int(1)));
     config.tool_sampling_ready = int_of(ready.get("tool_sampling")) == Some(1);
+    config.tool_sampling_multi_ready = int_of(ready.get("tool_sampling_multi")) == Some(1);
     config.think_moe_top_k_max = match ready.get("think_moe_top_k_max") {
         None => 0,
         Some(Value::Int(n)) if (0..=MAX_THINK_MOE_TOP_K).contains(n) => *n,
@@ -798,7 +802,12 @@ impl Shared {
                     turn.insert("t_first_token".into(), Value::Float(t));
                 }
                 if let Some(id) = int_of(event.get("id")) {
-                    lines::count_token(&mut turn, id, job.markers);
+                    if let Some((ref start_seq, ref end_seq)) = job.tool_seqs {
+                        let mut matched = lock(&job.tool_match);
+                        lines::count_token_seqs(&mut turn, id, job.markers[0], start_seq, end_seq, &mut matched);
+                    } else {
+                        lines::count_token(&mut turn, id, job.markers);
+                    }
                 }
                 lines::note_token(&mut turn, &event);
                 if enabled {
@@ -874,6 +883,8 @@ pub struct SubmitOptions {
     pub think_end_id: Option<Option<i64>>,
     pub tool_start_id: Option<Option<i64>>,
     pub tool_end_id: Option<Option<i64>>,
+    pub tool_start_ids: Option<Option<Vec<i64>>>,
+    pub tool_end_ids: Option<Option<Vec<i64>>>,
 }
 
 impl SubmitOptions {
@@ -884,6 +895,10 @@ impl SubmitOptions {
     /// The options dict of crate::traits::Backend::submit.
     pub fn from_dict(options: &Dict) -> SubmitOptions {
         let some = |k: &str| options.get(k).filter(|v| !v.is_null()).cloned();
+        let seq_of = |v: &Value| -> Option<Vec<i64>> {
+            let list = v.as_list()?;
+            list.iter().map(|item| int_of(Some(item))).collect()
+        };
         SubmitOptions {
             cache_prefix_tokens: some("cache_prefix_tokens"),
             shared_prefix_tokens: some("shared_prefix_tokens"),
@@ -901,6 +916,8 @@ impl SubmitOptions {
             think_end_id: options.get("think_end_id").map(|v| int_of(Some(v))),
             tool_start_id: options.get("tool_start_id").map(|v| int_of(Some(v))),
             tool_end_id: options.get("tool_end_id").map(|v| int_of(Some(v))),
+            tool_start_ids: options.get("tool_start_ids").map(seq_of),
+            tool_end_ids: options.get("tool_end_ids").map(seq_of),
         }
     }
 }
@@ -931,12 +948,15 @@ pub fn dumps_line(value: &Value, allow_nan: bool) -> Option<String> {
     pyjson::dumps_with(value, &options).ok()
 }
 
+const MAX_TOOL_DELIMITER_TOKENS: usize = 16;
+
 /// Replay only committed output in the actual continuation prompt, after any canonicalization.
 /// The close token itself is the first row with native routing. Ignore tool tags before that token.
 fn resume_phases(
     request: &Request,
     ids: &[i64],
     [end, start, stop]: [i64; 3],
+    tool_seqs: Option<&(Vec<i64>, Vec<i64>)>,
     glm: bool,
     policy: &mut Dict,
 ) -> Result<(), ApiError> {
@@ -953,8 +973,32 @@ fn resume_phases(
             output = &generated[index + 1..];
         }
     }
-    if request.tool_sampling.is_some() && output.iter().rev().find(|&&id| id == start || id == stop) == Some(&start) {
-        policy.insert("in_tool_call".into(), Value::Int(1));
+    if request.tool_sampling.is_some() {
+        let in_tool = if let Some((start_seq, end_seq)) = tool_seqs {
+            let mut active = false;
+            let mut matched = 0usize;
+            for &tok in output {
+                if active {
+                    matched = lines::advance_seq_match(end_seq, matched, tok);
+                    if matched == end_seq.len() {
+                        active = false;
+                        matched = 0;
+                    }
+                } else {
+                    matched = lines::advance_seq_match(start_seq, matched, tok);
+                    if matched == start_seq.len() {
+                        active = true;
+                        matched = 0;
+                    }
+                }
+            }
+            active
+        } else {
+            output.iter().rev().find(|&&id| id == start || id == stop) == Some(&start)
+        };
+        if in_tool {
+            policy.insert("in_tool_call".into(), Value::Int(1));
+        }
     }
     Ok(())
 }
@@ -967,18 +1011,19 @@ fn phase_fields(
     ids: &[i64],
     thinking: bool,
     policy: &mut Dict,
-) -> Result<[i64; 3], ApiError> {
+) -> Result<([i64; 3], Option<(Vec<i64>, Vec<i64>)>), ApiError> {
     if request.think_moe_alpha_norm && request.think_moe_top_k.is_none() {
         return Err(ApiError::param("think_moe_alpha_norm requires think_moe_top_k.", "think_moe_alpha_norm"));
     }
     if !request.phased() {
-        return Ok(config.markers);
+        return Ok((config.markers, None));
     }
     let marker = |explicit: Option<Option<i64>>, index: usize| {
         explicit.unwrap_or(Some(config.markers[index])).filter(|id| (0..config.model.vocab).contains(id))
     };
     let end = marker(options.think_end_id, 0);
     let mut markers = config.markers;
+    let mut tool_seqs: Option<(Vec<i64>, Vec<i64>)> = None;
     markers[0] = end.unwrap_or(-1);
     if let Some(output) = &request.output_sampling {
         if !config.output_sampling_ready {
@@ -992,20 +1037,64 @@ fn phase_fields(
             return Err(ApiError::param("This engine does not support tool_sampling.", "tool_sampling")
                 .with_code("tool_sampling_unsupported"));
         }
-        let ids = marker(options.tool_start_id, 1).zip(marker(options.tool_end_id, 2));
-        // Inkling ends both reasoning and a tool message with the same token.
-        let Some((start, stop)) = ids.filter(|(a, b)| a != b && Some(*a) != end) else {
+        let valid_seq = |seq: &Option<Option<Vec<i64>>>| -> Option<Vec<i64>> {
+            let v = seq.as_ref()?.as_ref()?;
+            if (1..=MAX_TOOL_DELIMITER_TOKENS).contains(&v.len())
+                && v.iter().all(|id| (0..config.model.vocab).contains(id))
+            {
+                Some(v.clone())
+            } else {
+                None
+            }
+        };
+        let multi_requested = options.tool_start_ids.is_some() || options.tool_end_ids.is_some();
+        let single_explicit =
+            options.tool_start_id.flatten().is_some() || options.tool_end_id.flatten().is_some();
+        if single_explicit && multi_requested {
+            return Err(ApiError::param(
+                "Specify either single-token or multi-token tool delimiters, not both.",
+                "tool_sampling",
+            )
+            .with_code("tool_sampling_unsupported"));
+        }
+        let single_ids = marker(options.tool_start_id, 1).zip(marker(options.tool_end_id, 2));
+        if let Some((start, stop)) = single_ids.filter(|(a, b)| !multi_requested && a != b && Some(*a) != end) {
+            markers[1] = start;
+            markers[2] = stop;
+            policy.insert("tool_sampling".into(), tool.to_value());
+            policy.insert("tool_start_id".into(), Value::Int(start));
+            policy.insert("tool_end_id".into(), Value::Int(stop));
+        } else if multi_requested {
+            if !config.tool_sampling_multi_ready {
+                return Err(ApiError::param(
+                    "This engine does not support multi-token tool_sampling delimiters.",
+                    "tool_sampling",
+                )
+                .with_code("tool_sampling_unsupported"));
+            }
+            let seqs = valid_seq(&options.tool_start_ids).zip(valid_seq(&options.tool_end_ids));
+            let Some((start_seq, end_seq)) =
+                seqs.filter(|(a, b)| a != b && end.is_none_or(|e| a.as_slice() != [e]))
+            else {
+                return Err(ApiError::param(
+                    "tool_sampling requires distinct multi-token tool delimiters in the model vocabulary.",
+                    "tool_sampling",
+                )
+                .with_code("tool_sampling_unsupported"));
+            };
+            markers[1] = -1;
+            markers[2] = -1;
+            policy.insert("tool_sampling".into(), tool.to_value());
+            policy.insert("tool_start_ids".into(), crate::pyval::ints(&start_seq));
+            policy.insert("tool_end_ids".into(), crate::pyval::ints(&end_seq));
+            tool_seqs = Some((start_seq, end_seq));
+        } else {
             return Err(ApiError::param(
                 "tool_sampling requires distinct single-token tool delimiters in the model vocabulary.",
                 "tool_sampling",
             )
             .with_code("tool_sampling_unsupported"));
-        };
-        markers[1] = start;
-        markers[2] = stop;
-        policy.insert("tool_sampling".into(), tool.to_value());
-        policy.insert("tool_start_id".into(), Value::Int(start));
-        policy.insert("tool_end_id".into(), Value::Int(stop));
+        }
     }
     if let Some(k) = request.think_moe_top_k {
         let cap = config.think_moe_top_k_max;
@@ -1036,9 +1125,9 @@ fn phase_fields(
         return Err(ApiError::param(format!("This model has no think-end token for {field}."), field));
     }
     if !thinking {
-        resume_phases(request, ids, markers, config.markers == GLM5NEXT_MARKER_IDS, policy)?;
+        resume_phases(request, ids, markers, tool_seqs.as_ref(), config.markers == GLM5NEXT_MARKER_IDS, policy)?;
     }
-    Ok(markers)
+    Ok((markers, tool_seqs))
 }
 
 /// server/backend.py: EngineBackend.submit up to the queue: the checks, the engine payload and the job.
@@ -1133,7 +1222,7 @@ pub fn build_job(
     let think_open = request.in_thinking.unwrap_or_else(|| {
         options.after.is_none() && crate::response::opens_thinking(request, config.markers == GLM5NEXT_MARKER_IDS)
     });
-    let markers = phase_fields(&config, request, options, ids, think_open, &mut policy)?;
+    let (markers, tool_seqs) = phase_fields(&config, request, options, ids, think_open, &mut policy)?;
     let mut pixels = None;
     if !request.images.is_empty() {
         let files = shared.pixels.write(&request.images)?;
@@ -1272,6 +1361,7 @@ pub fn build_job(
             think_cap: options.think_cap,
             bounded_at: if bounded { options.think_cap } else { None },
             markers,
+            tool_seqs,
         },
         payload.prompt,
     );

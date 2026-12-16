@@ -47,22 +47,80 @@ struct Options {
 
 enum class Phase { Thinking, Output, ToolCall };
 
+inline constexpr size_t kMaxToolDelimiterTokens = 16;
+
+// Phase cursor for multi-token tool delimiter matching. Single-token phases keep match_len == 0.
+struct PhaseState {
+  Phase phase = Phase::Output;
+  uint8_t match_len = 0;
+  constexpr bool operator==(const PhaseState&) const = default;
+};
+
 // Requests share immutable settings. A speculative pass copies only the phase, never the committed cursor.
 struct Phases {
   std::optional<Options> output_sampling, tool_sampling;
   int think_end_id = -1, tool_start_id = -1, tool_end_id = -1;
+  std::vector<int> tool_start_ids, tool_end_ids;
   bool in_thinking = false, in_tool_call = false;
   int think_moe_top_k = 0, think_moe_end = -1;
   bool think_moe_alpha_norm = false;
 
+  std::span<const int> ToolStartSeq() const {
+    if (!tool_start_ids.empty()) return tool_start_ids;
+    if (tool_start_id >= 0) return {&tool_start_id, 1};
+    return {};
+  }
+  std::span<const int> ToolEndSeq() const {
+    if (!tool_end_ids.empty()) return tool_end_ids;
+    if (tool_end_id >= 0) return {&tool_end_id, 1};
+    return {};
+  }
+  bool HasMultiTokenToolDelimiters() const { return !tool_start_ids.empty() || !tool_end_ids.empty(); }
+
   Phase Initial() const {
     return in_thinking ? Phase::Thinking : in_tool_call ? Phase::ToolCall : Phase::Output;
   }
+  PhaseState InitialState() const { return {Initial(), 0}; }
   Phase Next(Phase p, int token) const {
     if (token < 0) return p;
     if (p == Phase::Thinking) return token == think_end_id ? Phase::Output : p;
     if (p == Phase::ToolCall) return token == tool_end_id ? Phase::Output : p;
     return tool_sampling && token == tool_start_id ? Phase::ToolCall : p;
+  }
+  // Allocation-free KMP advance over a short delimiter sequence (<= kMaxToolDelimiterTokens).
+  static uint8_t AdvanceMatch(std::span<const int> pat, uint8_t matched, int token) {
+    if (pat.empty()) return 0;
+    if (matched == 0) return token == pat[0] ? 1 : 0;
+    while (matched > 0 && (matched >= pat.size() || pat[matched] != token)) {
+      uint8_t next = 0;
+      for (uint8_t cand = static_cast<uint8_t>(matched - 1); cand > 0; --cand) {
+        bool ok = true;
+        for (uint8_t i = 0; i < cand; ++i) {
+          if (pat[i] != pat[matched - cand + i]) { ok = false; break; }
+        }
+        if (ok) { next = cand; break; }
+      }
+      matched = next;
+    }
+    if (matched < pat.size() && pat[matched] == token) ++matched;
+    return matched;
+  }
+  PhaseState Step(PhaseState s, int token) const {
+    if (token < 0) return s;
+    if (s.phase == Phase::Thinking) {
+      return token == think_end_id ? PhaseState{Phase::Output, 0} : PhaseState{Phase::Thinking, 0};
+    }
+    if (s.phase == Phase::ToolCall) {
+      const auto pat = ToolEndSeq();
+      if (pat.empty()) return {Phase::ToolCall, 0};
+      const uint8_t m = AdvanceMatch(pat, s.match_len, token);
+      return m == pat.size() ? PhaseState{Phase::Output, 0} : PhaseState{Phase::ToolCall, m};
+    }
+    if (!tool_sampling) return {Phase::Output, 0};
+    const auto pat = ToolStartSeq();
+    if (pat.empty()) return {Phase::Output, 0};
+    const uint8_t m = AdvanceMatch(pat, s.match_len, token);
+    return m == pat.size() ? PhaseState{Phase::ToolCall, 0} : PhaseState{Phase::Output, m};
   }
   const Options& Active(const Options& base, Phase p) const {
     if (p == Phase::ToolCall && tool_sampling) return *tool_sampling;
@@ -94,7 +152,7 @@ struct Phases {
     // Only value chains have a margin bucket for each retained draft.
     if (buckets.size() > drafts.size()) buckets.resize(drafts.size());
   }
-  std::string Error(int vocab, int max_route_k) const {
+  std::string Error(int vocab, int max_route_k, bool allow_multi_tool = false) const {
     for (const auto* opts : {&output_sampling, &tool_sampling}) {
       if (*opts) {
         auto err = (*opts)->Error(vocab);
@@ -104,10 +162,29 @@ struct Phases {
     if (think_end_id < -1 || think_end_id >= vocab) return "think_end_id must be in [0, vocabulary)";
     if (in_thinking && think_end_id < 0 && (HasSampling() || think_moe_top_k))
       return "in_thinking with a phase override requires think_end_id";
+    if (!allow_multi_tool && HasMultiTokenToolDelimiters())
+      return "multi-token tool delimiters are not supported by this engine";
+    if ((tool_start_id >= 0 && !tool_start_ids.empty()) || (tool_end_id >= 0 && !tool_end_ids.empty()))
+      return "specify either tool_start_id/tool_end_id or tool_start_ids/tool_end_ids, not both";
     if (tool_start_id < -1 || tool_start_id >= vocab || tool_end_id < -1 || tool_end_id >= vocab)
       return "tool token IDs must be in [0, vocabulary)";
-    if (tool_sampling && (tool_start_id < 0 || tool_end_id < 0 || tool_start_id == tool_end_id))
-      return "tool_sampling requires distinct tool_start_id and tool_end_id";
+    if (tool_start_ids.size() > kMaxToolDelimiterTokens || tool_end_ids.size() > kMaxToolDelimiterTokens)
+      return "tool token delimiter sequences must have 1 to 16 token IDs";
+    for (int id : tool_start_ids) {
+      if (id < 0 || id >= vocab) return "tool token IDs must be in [0, vocabulary)";
+    }
+    for (int id : tool_end_ids) {
+      if (id < 0 || id >= vocab) return "tool token IDs must be in [0, vocabulary)";
+    }
+    if (tool_sampling) {
+      const auto start = ToolStartSeq();
+      const auto end = ToolEndSeq();
+      const bool same = start.size() == end.size() && std::equal(start.begin(), start.end(), end.begin());
+      if (start.empty() || end.empty() || same) {
+        if (HasMultiTokenToolDelimiters()) return "tool_sampling requires distinct tool delimiter sequences";
+        return "tool_sampling requires distinct tool_start_id and tool_end_id";
+      }
+    }
     if (in_tool_call && (!tool_sampling || in_thinking)) return "invalid in_tool_call phase";
     if (think_moe_top_k < 0 || think_moe_top_k > std::min(32, max_route_k))
       return "think_moe_top_k exceeds the model routing limit";

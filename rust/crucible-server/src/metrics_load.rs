@@ -47,6 +47,68 @@ pub fn file_id(path: &Path) -> Option<String> {
     Some(hex[..ENGINE_ID_DIGITS].to_string())
 }
 
+/// KMP prefix-match step for a short multi-token delimiter sequence (`len <= 16`).
+pub fn advance_seq_match(pat: &[i64], mut matched: usize, token: i64) -> usize {
+    if pat.is_empty() {
+        return 0;
+    }
+    if matched == 0 {
+        return usize::from(token == pat[0]);
+    }
+    while matched > 0 && (matched >= pat.len() || pat[matched] != token) {
+        let mut next = 0usize;
+        for cand in (1..matched).rev() {
+            if pat[..cand] == pat[matched - cand..matched] {
+                next = cand;
+                break;
+            }
+        }
+        matched = next;
+    }
+    if matched < pat.len() && pat[matched] == token {
+        matched += 1;
+    }
+    matched
+}
+
+/// Multi-token counterpart of `count_token` for families with multi-token DSML tool delimiters.
+pub fn count_token_seqs(
+    turn: &mut Dict,
+    token_id: i64,
+    think_end: i64,
+    start_seq: &[i64],
+    end_seq: &[i64],
+    match_len: &mut usize,
+) {
+    let key = if turn.get("think_open").is_some_and(Value::truthy) {
+        if token_id == think_end {
+            turn.insert("think_open".into(), Value::Bool(false));
+        }
+        *match_len = 0;
+        "think_tokens"
+    } else if turn.get("in_tool").is_some_and(Value::truthy) {
+        let next = advance_seq_match(end_seq, *match_len, token_id);
+        if !end_seq.is_empty() && next == end_seq.len() {
+            turn.insert("in_tool".into(), Value::Bool(false));
+            *match_len = 0;
+        } else {
+            *match_len = next;
+        }
+        "tool_tokens"
+    } else {
+        let next = advance_seq_match(start_seq, *match_len, token_id);
+        if !start_seq.is_empty() && next == start_seq.len() {
+            turn.insert("in_tool".into(), Value::Bool(true));
+            *match_len = 0;
+            "tool_tokens"
+        } else {
+            *match_len = next;
+            "answer_tokens"
+        }
+    };
+    let _ = increment(turn, key);
+}
+
 /// count_token(turn, token_id, markers): count one generated token as thinking, tool call or answer. Counters only.
 ///
 /// turn["think_open"] is True from the start of a job whose output begins inside a think block. The token that holds

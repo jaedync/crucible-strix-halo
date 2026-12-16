@@ -8,7 +8,7 @@ pub const PREFIXES: [&str; 3] =
     ["duplicate request field: ", "MTP cache allocation failed: ", "MTP cache initialization failed: "];
 
 /// server/engine_messages.py: KNOWN
-pub const KNOWN: [&str; 331] = [
+pub const KNOWN: [&str; 335] = [
     "--dflash is only supported on Qwen4 GPU builds",
     "BindSlotLoopBanks: bank ID out of range",
     "BindSlotLoopBanks: no such stream",
@@ -192,6 +192,7 @@ pub const KNOWN: [&str; 331] = [
     "model logits have no finite value",
     "mtp-window must be in [0,262144]",
     "mtp_prefix must be in [0,262144]",
+    "multi-token tool delimiters are not supported by this engine",
     "negative token mapping",
     "nested verification pass",
     "no encoder work is pending",
@@ -259,6 +260,7 @@ pub const KNOWN: [&str; 331] = [
     "spec must be in [0,8)",
     "spec step returned no tokens",
     "spec_step needs an active speculative request after prefill",
+    "specify either tool_start_id/tool_end_id or tool_start_ids/tool_end_ids, not both",
     "speculative acceptance returned no tokens",
     "speculative draft state does not match the emitted tokens",
     "speculative proposal does not fit its row cap",
@@ -310,6 +312,8 @@ pub const KNOWN: [&str; 331] = [
     "this worker has no packed verification",
     "token integer exceeds the supported range",
     "tool token IDs must be in [0, vocabulary)",
+    "tool token delimiter sequences must have 1 to 16 token IDs",
+    "tool_sampling requires distinct tool delimiter sequences",
     "tool_sampling requires distinct tool_start_id and tool_end_id",
     "top_k must be in [0, vocabulary]",
     "top_logprobs is not supported with phase sampling",

@@ -13,8 +13,8 @@ pub use crate::metrics_draft::{
     decode_line, draft_fields, draft_position_fields, emit_turn, note_token, DECODE_LINE_SECONDS,
 };
 pub use crate::metrics_load::{
-    count_pass, count_token, file_id, load_fields, MARKERS, STAGE_STATES, STAGE_WAIT_CAUSES, THINK_END_ID, TOOL_END_ID,
-    TOOL_START_ID,
+    advance_seq_match, count_pass, count_token, count_token_seqs, file_id, load_fields, MARKERS, STAGE_STATES,
+    STAGE_WAIT_CAUSES, THINK_END_ID, TOOL_END_ID, TOOL_START_ID,
 };
 pub use crate::metrics_turn::{cache_fields, finalize, struct_fields, turn_line};
 use crate::pyval::{dumps_log, monotonic};

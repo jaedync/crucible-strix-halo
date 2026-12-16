@@ -268,6 +268,95 @@ void TestDraftBoundary() {
   FillPhaseShortlist(specs, 1, {}, p, Phase::ToolCall);
   assert(specs.k[1] == 24);
 }
+
+void TestMultiTokenToolPhases() {
+  // Default single-token engine parser (allow_multi_tool = false) must fail closed on tool_start_ids/tool_end_ids.
+  Reject(R"("tool_sampling":{},"tool_start_ids":[10,11],"tool_end_ids":[12,13])");
+  Reject(R"("tool_start_ids":[10,11])");
+
+  auto parse_multi = [](const std::string& json) {
+    PhaseParser parser;
+    st::Scanner s(json, "multi-test", /*recover=*/true);
+    s.Expect('{');
+    while (!s.Peek('}')) {
+      const std::string k = s.Str();
+      s.Expect(':');
+      assert(parser.Read(k, s));
+      s.Separator('}');
+    }
+    s.Expect('}');
+    Phases p;
+    parser.Apply(p, Options{}, 64, 32, /*allow_multi_tool=*/true);
+    return p;
+  };
+
+  // Valid multi-token sequences (overlapping prefix [10,11,10,12] and close [10,13,11]).
+  const auto mp = parse_multi(
+      R"({"in_thinking":1,"think_end_id":5,"tool_sampling":{"temperature":0.15},
+          "tool_start_ids":[10,11,10,12],"tool_end_ids":[10,13,11]})");
+  assert(mp.HasMultiTokenToolDelimiters());
+  PhaseState st = mp.InitialState();
+  assert(st.phase == Phase::Thinking && st.match_len == 0);
+  // Tool start sequence during Thinking must be ignored completely.
+  for (int t : {10, 11, 10, 12, 10, 11}) {
+    st = mp.Step(st, t);
+    assert(st.phase == Phase::Thinking && st.match_len == 0);
+  }
+  // </think> closes Thinking -> Output with match_len=0.
+  st = mp.Step(st, 5);
+  assert(st.phase == Phase::Output && st.match_len == 0);
+  // Overlapping prefix [10, 11, 10, 11, 10, 12] must fall back via KMP and match on 12!
+  st = mp.Step(st, 10); assert(st.phase == Phase::Output && st.match_len == 1);
+  st = mp.Step(st, 11); assert(st.phase == Phase::Output && st.match_len == 2);
+  st = mp.Step(st, 10); assert(st.phase == Phase::Output && st.match_len == 3);
+  st = mp.Step(st, 11); assert(st.phase == Phase::Output && st.match_len == 2);
+  st = mp.Step(st, 10); assert(st.phase == Phase::Output && st.match_len == 3);
+  st = mp.Step(st, 9);  assert(st.phase == Phase::Output && st.match_len == 0);  // false prefix resets
+  st = mp.Step(st, 10); assert(st.phase == Phase::Output && st.match_len == 1);
+  st = mp.Step(st, 11); assert(st.phase == Phase::Output && st.match_len == 2);
+  st = mp.Step(st, 10); assert(st.phase == Phase::Output && st.match_len == 3);
+  st = mp.Step(st, 12); assert(st.phase == Phase::ToolCall && st.match_len == 0);
+  // Inside ToolCall: false close [10, 10, 13, 9] stays in ToolCall; repeated [10, 10, 13, 11] closes!
+  st = mp.Step(st, 10); assert(st.phase == Phase::ToolCall && st.match_len == 1);
+  st = mp.Step(st, 10); assert(st.phase == Phase::ToolCall && st.match_len == 1);
+  st = mp.Step(st, 13); assert(st.phase == Phase::ToolCall && st.match_len == 2);
+  st = mp.Step(st, 9);  assert(st.phase == Phase::ToolCall && st.match_len == 0);
+  st = mp.Step(st, 10); assert(st.phase == Phase::ToolCall && st.match_len == 1);
+  st = mp.Step(st, 10); assert(st.phase == Phase::ToolCall && st.match_len == 1);
+  st = mp.Step(st, 13); assert(st.phase == Phase::ToolCall && st.match_len == 2);
+  st = mp.Step(st, 11); assert(st.phase == Phase::Output && st.match_len == 0);
+
+  // Single-token compatibility: Step({p, 0}, tok) matches Next(p, tok) identically.
+  const auto sp = parse_multi(
+      R"({"in_thinking":1,"think_end_id":5,"tool_sampling":{"temperature":0.15},"tool_start_id":7,"tool_end_id":8})");
+  assert(!sp.HasMultiTokenToolDelimiters());
+  Phase p_old = sp.Initial();
+  PhaseState s_new = sp.InitialState();
+  for (int t : {7, 8, 5, 7, 9, 8, 7, 8}) {
+    p_old = sp.Next(p_old, t);
+    s_new = sp.Step(s_new, t);
+    assert(s_new.phase == p_old && s_new.match_len == 0);
+  }
+
+  // Invalid multi-token inputs must be rejected even when allow_multi_tool = true.
+  for (const std::string bad : {
+           R"({"tool_sampling":{},"tool_start_ids":[],"tool_end_ids":[1,2]})",
+           R"({"tool_sampling":{},"tool_start_ids":[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17],"tool_end_ids":[1,2]})",
+           R"({"tool_sampling":{},"tool_start_ids":[1,2],"tool_end_ids":[1,2]})",
+           R"({"tool_sampling":{},"tool_start_ids":[1,64],"tool_end_ids":[2,3]})",
+           R"({"tool_sampling":{},"tool_start_ids":[-1,2],"tool_end_ids":[2,3]})",
+           R"({"tool_sampling":{},"tool_start_id":1,"tool_start_ids":[1,2],"tool_end_ids":[3,4]})",
+           R"({"tool_sampling":{},"tool_start_ids":[1,2],"tool_end_id":3,"tool_end_ids":[3,4]})",
+       }) {
+    bool threw = false;
+    try {
+      (void)parse_multi(bad);
+    } catch (const std::runtime_error&) {
+      threw = true;
+    }
+    assert(threw);
+  }
+}
 }  // namespace
 
 int main() {
@@ -278,4 +367,5 @@ int main() {
   TestBoundedPrefill();
   TestRoutedPrefillBatch();
   TestRoutedTailReserve();
+  TestMultiTokenToolPhases();
 }

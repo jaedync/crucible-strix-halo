@@ -29,6 +29,8 @@ pub struct SchedJob {
     think_cap: Mutex<Option<i64>>,
     pub bounded_at: Option<i64>,
     pub markers: [i64; 3],
+    pub tool_seqs: Option<(Vec<i64>, Vec<i64>)>,
+    pub tool_match: Mutex<usize>,
     session_key: AtomicU64,
 }
 
@@ -42,6 +44,7 @@ pub struct JobParts {
     pub think_cap: Option<i64>,
     pub bounded_at: Option<i64>,
     pub markers: [i64; 3],
+    pub tool_seqs: Option<(Vec<i64>, Vec<i64>)>,
 }
 
 impl JobParts {
@@ -55,6 +58,7 @@ impl JobParts {
             think_cap: None,
             bounded_at: None,
             markers: lines::MARKERS,
+            tool_seqs: None,
         }
     }
 }
@@ -76,6 +80,8 @@ impl SchedJob {
             think_cap: Mutex::new(parts.think_cap),
             bounded_at: parts.bounded_at,
             markers: parts.markers,
+            tool_seqs: parts.tool_seqs,
+            tool_match: Mutex::new(0),
             session_key: AtomicU64::new(0),
         });
         if let Some(first) = &job.after {

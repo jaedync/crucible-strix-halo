@@ -547,6 +547,18 @@ impl Service {
             if self.tokenizer.has("tool_end_id") {
                 options.insert("tool_end_id".into(), self.tokenizer.tool_end_id());
             }
+            if self.tokenizer.has("tool_start_ids") {
+                let ids = self.tokenizer.tool_start_ids();
+                if !ids.is_null() {
+                    options.insert("tool_start_ids".into(), ids);
+                }
+            }
+            if self.tokenizer.has("tool_end_ids") {
+                let ids = self.tokenizer.tool_end_ids();
+                if !ids.is_null() {
+                    options.insert("tool_end_ids".into(), ids);
+                }
+            }
         }
     }
 

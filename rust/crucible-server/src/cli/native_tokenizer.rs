@@ -132,6 +132,7 @@ pub struct NativeTokenizer {
     stop_ids: Vec<i64>,
     think_end_id: Option<i64>,
     tool_ids: [Option<i64>; 2],
+    tool_seqs: [Option<Vec<i64>>; 2],
     turn_start: &'static str,
     vision: VisionFamily,
     think_close: OnceLock<Result<Vec<i64>, String>>,
@@ -211,6 +212,7 @@ impl NativeTokenizer {
             return Ok(NativeTokenizer {
                 kind: Kind::Qwen4 { segment: Box::new(segment), encoder: Qwen4ChatEncoder::default() },
                 tool_ids,
+                tool_seqs: [None, None],
                 qwen4: true,
                 hy4: false,
                 glm5next: false,
@@ -239,9 +241,28 @@ impl NativeTokenizer {
             // The bare DSML token also occurs inside arguments and closing tags. It is not a delimiter.
             use crucible_chat::deepseekv41::{CALLS_CLOSE, CALLS_OPEN};
             let tool_ids = [CALLS_OPEN, CALLS_CLOSE].map(|s| tokenizer.control_id(s).map(i64::from));
+            let tool_seqs = if tool_ids[0].is_none() && tool_ids[1].is_none() {
+                let open = tokenizer
+                    .tokenize_segment(CALLS_OPEN, true)
+                    .ok()
+                    .filter(|ids| (2..=16).contains(&ids.len()))
+                    .map(to_i64);
+                let close = tokenizer
+                    .tokenize_segment(CALLS_CLOSE, true)
+                    .ok()
+                    .filter(|ids| (2..=16).contains(&ids.len()))
+                    .map(to_i64);
+                match (open, close) {
+                    (Some(a), Some(b)) if a != b => [Some(a), Some(b)],
+                    _ => [None, None],
+                }
+            } else {
+                [None, None]
+            };
             return Ok(NativeTokenizer {
                 kind: Kind::DeepseekV41 { tokenizer: Box::new(tokenizer) },
                 tool_ids,
+                tool_seqs,
                 qwen4: false,
                 hy4: false,
                 glm5next: false,
@@ -336,6 +357,7 @@ impl NativeTokenizer {
             stop_ids,
             think_end_id,
             tool_ids,
+            tool_seqs: [None, None],
             turn_start: if inkling {
                 inkling2::MESSAGE_USER
             } else if hy4 {
@@ -669,6 +691,8 @@ impl Tokenizer for NativeTokenizer {
                 | "think_end_id"
                 | "tool_start_id"
                 | "tool_end_id"
+                | "tool_start_ids"
+                | "tool_end_ids"
         )
     }
 
@@ -931,6 +955,20 @@ impl Tokenizer for NativeTokenizer {
 
     fn tool_end_id(&self) -> Value {
         self.tool_ids[1].map(Value::Int).unwrap_or(Value::Null)
+    }
+
+    fn tool_start_ids(&self) -> Value {
+        self.tool_seqs[0]
+            .as_ref()
+            .map(|ids| Value::List(ids.iter().copied().map(Value::Int).collect()))
+            .unwrap_or(Value::Null)
+    }
+
+    fn tool_end_ids(&self) -> Value {
+        self.tool_seqs[1]
+            .as_ref()
+            .map(|ids| Value::List(ids.iter().copied().map(Value::Int).collect()))
+            .unwrap_or(Value::Null)
     }
 
     fn cache_prefix_tokens(&self, request: &Request, ids: &[i64]) -> Res<Value> {

@@ -342,6 +342,12 @@ impl Tokenizer for RpcTokenizer {
     fn tool_end_id(&self) -> Value {
         helper("getattr_none", self.0, vec![Value::str("tool_end_id")]).unwrap_or(Value::Null)
     }
+    fn tool_start_ids(&self) -> Value {
+        helper("getattr_none", self.0, vec![Value::str("tool_start_ids")]).unwrap_or(Value::Null)
+    }
+    fn tool_end_ids(&self) -> Value {
+        helper("getattr_none", self.0, vec![Value::str("tool_end_ids")]).unwrap_or(Value::Null)
+    }
     fn cache_prefix_tokens(&self, request: &Request, ids: &[i64]) -> Res<Value> {
         helper("cache_prefix_tokens", self.0, vec![request_arg(request), ints(ids)])
     }

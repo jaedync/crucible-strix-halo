@@ -341,7 +341,7 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
 
   static crucible::HeadScreenHint ScreenHint(const Slot& sl, bool exact) {
     auto hint = HeadScreenHint::kGreedy;
-    sl.req.phases.Reachable(sl.sampler.base, sl.sampler.phase, [&](const sampling::Options& opt) {
+    sl.req.phases.Reachable(sl.sampler.base, sl.sampler.Phase(), [&](const sampling::Options& opt) {
       const auto next =
           crucible::deepseekv41::Dsv41ScreenHint(exact, opt.temperature, opt.top_k, opt.top_p, opt.Penalized());
       hint = CombineHeadScreenHint(hint, next);
@@ -499,7 +499,7 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
         const double t0 = SteadyNowSeconds();
         mutated = true;
         const bool use_dspark = dspark_enabled_ && sl.req.spec > 0;
-        const auto route = Dsv41RouteForPhase(cfg_, sl.req.phases, sl.sampler.phase);
+        const auto route = Dsv41RouteForPhase(cfg_, sl.req.phases, sl.sampler.Phase());
         sl.pending_logits = crucible::deepseekv41::RunDsv41ForwardTu(
             *model_, {sl.last_token}, sl.dev_state, /*full_logits=*/false, exact_mode, stream_->handle, nullptr,
             /*capture_dspark_taps=*/use_dspark, nullptr, /*compute_logits=*/true, ScreenHint(sl, exact_mode), 0, route);
@@ -553,7 +553,7 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
     int k_draft = std::min(k_max, prop.confidence_keep_len);
     std::vector<int> drafts(prop.draft_tokens.begin(), prop.draft_tokens.begin() + k_draft);
     std::vector<int> no_buckets;
-    sl.req.phases.LimitDrafts(drafts, sl.sampler.phase, cfg_.geom.num_experts_per_tok, no_buckets);
+    sl.req.phases.LimitDrafts(drafts, sl.sampler.Phase(), cfg_.geom.num_experts_per_tok, no_buckets);
     k_draft = static_cast<int>(drafts.size());
     if (k_draft <= 0) {
       return StepLocked({id});
@@ -567,7 +567,7 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
     bool mutated = false;
     try {
       mutated = true;
-      const auto route = Dsv41RouteForPhase(cfg_, sl.req.phases, sl.sampler.phase);
+      const auto route = Dsv41RouteForPhase(cfg_, sl.req.phases, sl.sampler.Phase());
       const std::vector<float> all_logits = crucible::deepseekv41::RunDsv41ForwardTu(
           *model_, verify_ids, sl.dev_state, /*full_logits=*/true, exact_mode, stream_->handle, nullptr,
           /*capture_dspark_taps=*/true, &sl.rollback, true, ScreenHint(sl, exact_mode), 0, route);
