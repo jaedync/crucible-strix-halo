@@ -55,44 +55,45 @@ __device__ __forceinline__ double Dsv41VisWarpReduceSumD(double v) {
 }
 
 // RGB uint8 [H_px, W_px, 3] -> normalized channel-major patches -> linear [H, 3*P*P] + bias -> [N, H].
-// Grid: (ceil(H / 8), N_patches), Block: 256 threads (8 waves, 1 wave per output channel). SCRATCH=0.
+// Grid: (ceil(H / 8), ClampGridDimY(N_patches)), Block: 256 threads (8 waves, 1 wave per output channel). SCRATCH=0.
 __global__ void __launch_bounds__(256) Dsv41VisionPatchEmbedKernel(
     const uint8_t* __restrict__ rgb_hwc, const float* __restrict__ weight_hxp, const float* __restrict__ bias_h,
     int n_vit_h, int n_vit_w, int patch_size, int hidden, int round_bf16, float* __restrict__ out_nxh) {
-  const int tok = static_cast<int>(blockIdx.y);
   const int n_patches = n_vit_h * n_vit_w;
   const int warp = static_cast<int>(threadIdx.x) >> 5;
   const int lane = static_cast<int>(threadIdx.x) & 31;
   const int o = static_cast<int>(blockIdx.x) * 8 + warp;
-  if (tok >= n_patches || o >= hidden) return;
+  if (o >= hidden) return;
 
-  const int gh = tok / n_vit_w;
-  const int gw = tok % n_vit_w;
   const int w_px = n_vit_w * patch_size;
   const int p2 = patch_size * patch_size;
   const int patch_dim = 3 * p2;
   const float* wrow = weight_hxp + static_cast<size_t>(o) * static_cast<size_t>(patch_dim);
 
-  double acc = 0.0;
-  for (int k = lane; k < patch_dim; k += 32) {
-    const int c = k / p2;
-    const int rem = k - c * p2;
-    const int ph = rem / patch_size;
-    const int pw = rem - ph * patch_size;
-    const int y = gh * patch_size + ph;
-    const int x = gw * patch_size + pw;
-    const uint8_t u = rgb_hwc[(static_cast<size_t>(y) * static_cast<size_t>(w_px) + static_cast<size_t>(x)) * 3u +
-                              static_cast<size_t>(c)];
-    float norm = (static_cast<float>(u) / 255.0f - 0.5f) / 0.5f;
-    if (round_bf16) norm = Dsv41VisRoundBf16(norm);
-    acc += static_cast<double>(wrow[k]) * static_cast<double>(norm);
-  }
-  acc = Dsv41VisWarpReduceSumD(acc);
-  if (lane == 0) {
-    if (bias_h != nullptr) acc += static_cast<double>(bias_h[o]);
-    float v = static_cast<float>(acc);
-    if (round_bf16) v = Dsv41VisRoundBf16(v);
-    out_nxh[static_cast<size_t>(tok) * static_cast<size_t>(hidden) + static_cast<size_t>(o)] = v;
+  for (int tok = static_cast<int>(blockIdx.y); tok < n_patches; tok += static_cast<int>(gridDim.y)) {
+    const int gh = tok / n_vit_w;
+    const int gw = tok - gh * n_vit_w;
+    double acc = 0.0;
+    for (int k = lane; k < patch_dim; k += 32) {
+      const int c = k / p2;
+      const int rem = k - c * p2;
+      const int ph = rem / patch_size;
+      const int pw = rem - ph * patch_size;
+      const int y = gh * patch_size + ph;
+      const int x = gw * patch_size + pw;
+      const uint8_t u = rgb_hwc[(static_cast<size_t>(y) * static_cast<size_t>(w_px) + static_cast<size_t>(x)) * 3u +
+                                static_cast<size_t>(c)];
+      float norm = (static_cast<float>(u) / 255.0f - 0.5f) / 0.5f;
+      if (round_bf16) norm = Dsv41VisRoundBf16(norm);
+      acc += static_cast<double>(wrow[k]) * static_cast<double>(norm);
+    }
+    acc = Dsv41VisWarpReduceSumD(acc);
+    if (lane == 0) {
+      if (bias_h != nullptr) acc += static_cast<double>(bias_h[o]);
+      float v = static_cast<float>(acc);
+      if (round_bf16) v = Dsv41VisRoundBf16(v);
+      out_nxh[static_cast<size_t>(tok) * static_cast<size_t>(hidden) + static_cast<size_t>(o)] = v;
+    }
   }
 }
 
@@ -224,80 +225,87 @@ __global__ void __launch_bounds__(64) Dsv41VisionQkv2DRopeKernel(
 }
 
 // Full bidirectional multi-head self-attention for vision patches [N, num_heads, head_dim].
-// Online FP64 softmax in LDS (head_dim <= 128). Grid: (N * num_heads), Block: 128 threads (4 waves). SCRATCH=0.
-__global__ void __launch_bounds__(128) Dsv41VisionBidirectionalAttnKernel(
+// LDS-tiled Wave32 online FP64 softmax (8 queries/block x 16 K/V rows in 16 KiB LDS; head_dim <= 128).
+// Grid: (ceil(N / 8), num_heads), Block: 256 threads (8 waves, 1 wave per query token). SCRATCH=0.
+__global__ void __launch_bounds__(256) Dsv41VisionBidirectionalAttnKernel(
     const float* __restrict__ q_nxhxd, const float* __restrict__ k_nxhxd, const float* __restrict__ v_nxhxd,
     int N, int num_heads, int head_dim, int round_bf16, float* __restrict__ out_nxhxd) {
-  const int blk = static_cast<int>(blockIdx.x);
-  const int t = blk / num_heads;
-  const int h = blk - t * num_heads;
-  if (t >= N || head_dim <= 0 || head_dim > kDsv41VisionMaxHeadDim) return;
-
+  constexpr int kQTile = 8;
+  constexpr int kKvTile = 16;
   const int tid = static_cast<int>(threadIdx.x);
-  const int lane = tid & 31;
   const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int h = static_cast<int>(blockIdx.y);
+  const int t = static_cast<int>(blockIdx.x) * kQTile + warp;
+  if (h >= num_heads || head_dim <= 0 || head_dim > kDsv41VisionMaxHeadDim) return;
+
   const double scale = 1.0 / sqrt(static_cast<double>(head_dim));
+  const int n_chunks = (head_dim + 31) >> 5;  // <= 4 for head_dim <= 128
   const size_t q_off =
       (static_cast<size_t>(t) * static_cast<size_t>(num_heads) + static_cast<size_t>(h)) *
       static_cast<size_t>(head_dim);
 
-  __shared__ float s_q[kDsv41VisionMaxHeadDim];
-  __shared__ float s_acc[kDsv41VisionMaxHeadDim];
-  __shared__ double s_red[4];
-  __shared__ double s_m_prev;
-  __shared__ double s_l_prev;
-  __shared__ double s_alpha;
-  __shared__ double s_prob;
+  __shared__ float s_k[kKvTile][kDsv41VisionMaxHeadDim];
+  __shared__ float s_v[kKvTile][kDsv41VisionMaxHeadDim];
 
-  for (int d = tid; d < head_dim; d += 128) {
-    s_q[d] = q_nxhxd[q_off + static_cast<size_t>(d)];
-    s_acc[d] = 0.0f;
-  }
-  if (tid == 0) {
-    s_m_prev = -1e300;
-    s_l_prev = 0.0;
-  }
-  __syncthreads();
-
-  for (int s = 0; s < N; ++s) {
-    const size_t kv_off =
-        (static_cast<size_t>(s) * static_cast<size_t>(num_heads) + static_cast<size_t>(h)) *
-        static_cast<size_t>(head_dim);
-    double dot = 0.0;
-    for (int d = tid; d < head_dim; d += 128) {
-      dot += static_cast<double>(s_q[d]) * static_cast<double>(k_nxhxd[kv_off + static_cast<size_t>(d)]);
+  float q_reg[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  double acc_reg[4] = {0.0, 0.0, 0.0, 0.0};
+  if (t < N) {
+    for (int c = 0; c < n_chunks; ++c) {
+      const int d = (c << 5) + lane;
+      if (d < head_dim) q_reg[c] = q_nxhxd[q_off + static_cast<size_t>(d)];
     }
-    dot = Dsv41VisWarpReduceSumD(dot);
-    if (lane == 0) s_red[warp] = dot;
-    __syncthreads();
+  }
+  double m_prev = -1e300;
+  double l_prev = 0.0;
 
-    if (tid == 0) {
-      const double sum = s_red[0] + s_red[1] + s_red[2] + s_red[3];
-      const double score = sum * scale;
-      const double m_new = (score > s_m_prev) ? score : s_m_prev;
-      const double alpha = (s_l_prev > 0.0) ? exp(s_m_prev - m_new) : 0.0;
-      const double p = exp(score - m_new);
-      s_alpha = alpha;
-      s_prob = p;
-      s_m_prev = m_new;
-      s_l_prev = s_l_prev * alpha + p;
+  for (int s0 = 0; s0 < N; s0 += kKvTile) {
+    const int s_count = (s0 + kKvTile <= N) ? kKvTile : (N - s0);
+    const int total_elems = s_count * head_dim;
+    for (int idx = tid; idx < total_elems; idx += 256) {
+      const int ks = idx / head_dim;
+      const int d = idx - ks * head_dim;
+      const size_t kv_off =
+          (static_cast<size_t>(s0 + ks) * static_cast<size_t>(num_heads) + static_cast<size_t>(h)) *
+          static_cast<size_t>(head_dim) + static_cast<size_t>(d);
+      s_k[ks][d] = k_nxhxd[kv_off];
+      s_v[ks][d] = v_nxhxd[kv_off];
     }
     __syncthreads();
 
-    const double alpha = s_alpha;
-    const double p = s_prob;
-    for (int d = tid; d < head_dim; d += 128) {
-      s_acc[d] = static_cast<float>(static_cast<double>(s_acc[d]) * alpha +
-                                    p * static_cast<double>(v_nxhxd[kv_off + static_cast<size_t>(d)]));
+    if (t < N) {
+      for (int ks = 0; ks < s_count; ++ks) {
+        double dot = 0.0;
+        for (int c = 0; c < n_chunks; ++c) {
+          const int d = (c << 5) + lane;
+          if (d < head_dim) dot += static_cast<double>(q_reg[c]) * static_cast<double>(s_k[ks][d]);
+        }
+        dot = Dsv41VisWarpReduceSumD(dot);
+        const double score = dot * scale;
+        const double m_new = (score > m_prev) ? score : m_prev;
+        const double alpha = (l_prev > 0.0) ? exp(m_prev - m_new) : 0.0;
+        const double p = exp(score - m_new);
+        m_prev = m_new;
+        l_prev = l_prev * alpha + p;
+        for (int c = 0; c < n_chunks; ++c) {
+          const int d = (c << 5) + lane;
+          if (d < head_dim) acc_reg[c] = acc_reg[c] * alpha + p * static_cast<double>(s_v[ks][d]);
+        }
+      }
     }
     __syncthreads();
   }
 
-  const double inv_l = 1.0 / s_l_prev;
-  for (int d = tid; d < head_dim; d += 128) {
-    float v = static_cast<float>(static_cast<double>(s_acc[d]) * inv_l);
-    if (round_bf16) v = Dsv41VisRoundBf16(v);
-    out_nxhxd[q_off + static_cast<size_t>(d)] = v;
+  if (t < N) {
+    const double inv_l = 1.0 / l_prev;
+    for (int c = 0; c < n_chunks; ++c) {
+      const int d = (c << 5) + lane;
+      if (d < head_dim) {
+        float v = static_cast<float>(acc_reg[c] * inv_l);
+        if (round_bf16) v = Dsv41VisRoundBf16(v);
+        out_nxhxd[q_off + static_cast<size_t>(d)] = v;
+      }
+    }
   }
 }
 
@@ -490,8 +498,8 @@ void RunDsv41VisionEncodeSpanTu(const Dsv41DeviceVisionWeights& w, Dsv41VisionGp
   const size_t rgb_bytes = static_cast<size_t>(height) * static_cast<size_t>(width) * 3u;
   HIP_OK(hipMemcpyWithStream(ws.rgb_u8, rgb_hwc, rgb_bytes, hipMemcpyHostToDevice, stream));
   hipLaunchKernelGGL(Dsv41VisionPatchEmbedKernel,
-                     dim3(static_cast<unsigned>((H + 7) / 8), static_cast<unsigned>(N)), dim3(256), 0, stream,
-                     ws.rgb_u8, w.patch_embed_w, w.patch_embed_b, n_vit_h, n_vit_w, p, H, r_bf16, ws.x);
+                     dim3(static_cast<unsigned>((H + 7) / 8), ClampGridDimY(static_cast<size_t>(N))), dim3(256), 0,
+                     stream, ws.rgb_u8, w.patch_embed_w, w.patch_embed_b, n_vit_h, n_vit_w, p, H, r_bf16, ws.x);
   CheckVisionLaunch("PatchEmbed");
 
   // 32 ViT blocks (or vg.num_hidden_layers).
@@ -533,7 +541,8 @@ void RunDsv41VisionEncodeSpanTu(const Dsv41DeviceVisionWeights& w, Dsv41VisionGp
     }
 
     // Full bidirectional MHA across all N patches -> writes into ws.buf_h [N, H].
-    hipLaunchKernelGGL(Dsv41VisionBidirectionalAttnKernel, dim3(static_cast<unsigned>(N * NH)), dim3(128), 0, stream,
+    hipLaunchKernelGGL(Dsv41VisionBidirectionalAttnKernel,
+                       dim3(static_cast<unsigned>((N + 7) / 8), static_cast<unsigned>(NH)), dim3(256), 0, stream,
                        ws.q, ws.k, ws.v, N, NH, HD, r_bf16, ws.buf_h);
     CheckVisionLaunch("BidirectionalAttn");
 

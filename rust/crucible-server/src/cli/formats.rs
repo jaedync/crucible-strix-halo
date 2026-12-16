@@ -1755,15 +1755,17 @@ pub fn deepseekv41_config(checkpoint: &Path) -> Result<DeepseekV41Config, String
             let v_max_tok = require_dsv41_int(vc, "max_image_tokens", defaults.max_image_tokens)?;
             let v_min_px = require_dsv41_int(vc, "min_pixels", defaults.min_pixels)?;
             if !(1..=256).contains(&v_layers)
-                || v_hidden <= 0
-                || v_heads <= 0
+                || !(1..=16384).contains(&v_hidden)
+                || !(1..=256).contains(&v_heads)
                 || v_hidden % v_heads != 0
+                || (v_hidden / v_heads) > 128
                 || (v_hidden / v_heads) % 4 != 0
-                || v_inter <= 0
-                || v_patch <= 0
-                || v_downsample <= 0
-                || v_max_tok < 4
-                || v_min_px <= 0
+                || !(1..=65536).contains(&v_inter)
+                || !(1..=128).contains(&v_patch)
+                || !(1..=16).contains(&v_downsample)
+                || !(4..=4096).contains(&v_max_tok)
+                || !(1..=16_777_216).contains(&v_min_px)
+                || v_hidden.saturating_mul(v_downsample).saturating_mul(v_downsample) < hidden_size
             {
                 return Err("deepseek_v41 invalid vision_config geometry".into());
             }

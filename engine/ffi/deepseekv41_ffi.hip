@@ -112,6 +112,7 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
     std::vector<int> cache_key;
     std::vector<int> full_cache_key;
     std::vector<crucible::deepseekv41::Dsv41ImageInput> images;
+    std::vector<crucible::deepseekv41::Dsv41StagedImage> staged_images;
     std::vector<crucible::deepseekv41::Dsv41EncodedImageSpan> encoded_spans;
     std::vector<uint8_t> encoded_image_flags;
     bool resident_valid = false;
@@ -314,10 +315,17 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
     }
     const bool use_host_hit = (host_hit != nullptr);
     const size_t planned_restored = use_host_hit ? host_hit->snapshot->hist.size() : (in_slot_hit ? in_slot_len : 0u);
+    std::vector<crucible::deepseekv41::Dsv41StagedImage> staged_images(images.size());
     if (!images.empty()) {
       const auto need_encode = crucible::deepseekv41::Dsv41ImagesToEncode(images, cfg_.vision, planned_restored);
       try {
-        for (size_t idx : need_encode) crucible::deepseekv41::CheckDsv41ImageFile(images[idx]);
+        size_t staged_bytes = 0;
+        for (size_t idx : need_encode) {
+          const size_t nbytes = images[idx].Bytes();
+          const bool keep_rgb = (staged_bytes + nbytes <= crucible::deepseekv41::kDsv41StagedRgbBudgetBytes);
+          staged_images[idx] = crucible::deepseekv41::VerifyAndStageDsv41Image(images[idx], keep_rgb);
+          if (keep_rgb) staged_bytes += nbytes;
+        }
       } catch (const std::exception& e) {
         throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, e.what());
       }
@@ -388,6 +396,7 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
     chosen->cache_key = std::move(restored_cache_key);
     chosen->full_cache_key = std::move(req_cache_key);
     chosen->images = std::move(images);
+    chosen->staged_images = std::move(staged_images);
     chosen->encoded_spans.assign(chosen->images.size(), crucible::deepseekv41::Dsv41EncodedImageSpan{});
     chosen->encoded_image_flags.assign(chosen->images.size(), 0u);
     chosen->pending_logits.clear();
@@ -434,6 +443,7 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
       points = Dsv41ChunkCapturePoints(sl.prefill_cursor, chunk_end, total, sl.req.shared_prefix_tokens,
                                        sl.req.cache_prefix_tokens);
     }
+    bool device_mutated = false;
     try {
       size_t sub_off = sl.prefill_cursor;
       size_t pt_idx = 0;
@@ -462,7 +472,7 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
         std::vector<int> override_rows;
         std::vector<float> override_embeds;
         if (!sl.images.empty()) {
-          EnsureChunkImagesEncoded(sl, sub_off, sub_end, exact_mode);
+          EnsureChunkImagesEncoded(sl, sub_off, sub_end, exact_mode, device_mutated);
           chunk_img_mask = crucible::deepseekv41::BuildDsv41ChunkImageMask(sl.images, cfg_.vision, sub_off, sub_n);
           crucible::deepseekv41::CollectDsv41ChunkOverrides(sl.encoded_spans, sub_off, sub_n, cfg_.geom.hidden_size,
                                                             override_rows, override_embeds);
@@ -476,6 +486,7 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
         const bool need_dspark_kv = use_dspark && (plan.begin > 0 ? (dec_n > 0) : true);
         std::vector<int> slice(sl.req.ids.begin() + static_cast<ptrdiff_t>(sub_off),
                                sl.req.ids.begin() + static_cast<ptrdiff_t>(sub_end));
+        device_mutated = true;
         std::vector<float> chunk_logits = crucible::deepseekv41::RunDsv41ForwardTu(
             *model_, slice, sl.dev_state, /*full_logits=*/false, exact_mode, stream_->handle,
             chunk_img_mask.empty() ? nullptr : &chunk_img_mask, /*capture_dspark_taps=*/need_dspark_kv, nullptr,
@@ -512,7 +523,7 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
       if (cursor < total) return {};
       return EmitNextToken(sl);
     } catch (...) {
-      poisoned_ = true;
+      if (device_mutated) poisoned_ = true;
       throw;
     }
   }
@@ -775,6 +786,7 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
         sl.pending_logits.clear();
         sl.grammar.reset();
         sl.images.clear();
+        sl.staged_images.clear();
         sl.encoded_spans.clear();
         sl.encoded_image_flags.clear();
         sl.full_cache_key.clear();
@@ -785,18 +797,22 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
   }
 
  private:
-  void EnsureChunkImagesEncoded(Slot& sl, size_t sub_off, size_t sub_end, bool exact_mode) {
+  void EnsureChunkImagesEncoded(Slot& sl, size_t sub_off, size_t sub_end, bool exact_mode, bool& device_mutated) {
     for (size_t i = 0; i < sl.images.size(); ++i) {
       const auto& img = sl.images[i];
       const size_t img_s = static_cast<size_t>(img.offset);
       const size_t img_e = static_cast<size_t>(img.End(cfg_.vision));
       if (img_s < sub_end && img_e > sub_off && sl.encoded_image_flags[i] == 0u) {
-        const std::vector<uint8_t> rgb = crucible::deepseekv41::ReadDsv41ImagePixels(img);
+        const std::vector<uint8_t> rgb =
+            (i < sl.staged_images.size())
+                ? crucible::deepseekv41::ConsumeDsv41StagedImage(sl.staged_images[i], img)
+                : crucible::deepseekv41::ReadDsv41ImagePixels(img);
         crucible::deepseekv41::Dsv41EncodedImageSpan span;
         span.offset = img.offset;
         span.end = img.End(cfg_.vision);
         const int n_tok = img.Tokens(cfg_.vision);
         span.embeds.resize(static_cast<size_t>(n_tok) * static_cast<size_t>(cfg_.geom.hidden_size));
+        device_mutated = true;
         crucible::deepseekv41::RunDsv41VisionEncodeSpanTu(*vision_weights_, *vision_ws_, rgb.data(), img.height,
                                                           img.width, /*round_bf16=*/true, exact_mode,
                                                           span.embeds.data(), stream_->handle);
@@ -818,6 +834,7 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
   }
 
   void FinalizeCompletedSlot(Slot& sl) {
+    sl.staged_images.clear();
     sl.encoded_spans.clear();
     sl.encoded_image_flags.clear();
     // Routed thinking turns may cross </think> and switch expert widths mid-generation, so never save generated tails.

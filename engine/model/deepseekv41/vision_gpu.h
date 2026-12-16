@@ -251,22 +251,15 @@ inline Dsv41DeviceVisionWeights LoadDeepseekV41GpuVisionWeights(const std::strin
 
   auto pick_qkv_fused = [&](const std::string& attn) -> bool {
     const std::string f = attn + ".wqkv";
-    const bool has_split_exl3 = vision_gpu_detail::HasExl3(ck, attn + ".q_proj") &&
-                                vision_gpu_detail::HasExl3(ck, attn + ".k_proj") &&
-                                vision_gpu_detail::HasExl3(ck, attn + ".v_proj");
     if (vision_gpu_detail::HasExl3(ck, f)) return true;
-    if (has_split_exl3) return false;
-    if (vision_gpu_detail::HasDense(ck, f)) return true;
-    return false;
+    if (vision_gpu_detail::HasExl3(ck, attn + ".q_proj")) return false;
+    return vision_gpu_detail::HasDense(ck, f);
   };
   auto pick_mlp_fused = [&](const std::string& mlp) -> bool {
     const std::string f = mlp + ".w1";
-    const bool has_split_exl3 = vision_gpu_detail::HasExl3(ck, mlp + ".gate_proj") &&
-                                vision_gpu_detail::HasExl3(ck, mlp + ".up_proj");
     if (vision_gpu_detail::HasExl3(ck, f)) return true;
-    if (has_split_exl3) return false;
-    if (vision_gpu_detail::HasDense(ck, f)) return true;
-    return false;
+    if (vision_gpu_detail::HasExl3(ck, mlp + ".gate_proj")) return false;
+    return vision_gpu_detail::HasDense(ck, f);
   };
 
   // Pass 1: exact single-arena byte budget.
@@ -319,9 +312,9 @@ inline Dsv41DeviceVisionWeights LoadDeepseekV41GpuVisionWeights(const std::strin
   std::vector<Dsv41UploadOp> ops;
 
   out.patch_embed_w = gpu_weights_detail::PlanF32Upload(
-      ck, vp + ".patch_embed.weight", static_cast<size_t>(H) * static_cast<size_t>(P), out.arena_vision, ops);
-  out.patch_embed_b =
-      gpu_weights_detail::PlanF32Upload(ck, vp + ".patch_embed.bias", static_cast<size_t>(H), out.arena_vision, ops);
+      ck, vp + ".patch_embed.proj.weight", static_cast<size_t>(H) * static_cast<size_t>(P), out.arena_vision, ops);
+  out.patch_embed_b = gpu_weights_detail::PlanF32Upload(ck, vp + ".patch_embed.proj.bias", static_cast<size_t>(H),
+                                                        out.arena_vision, ops);
   out.final_norm =
       gpu_weights_detail::PlanF32Upload(ck, vp + ".norm.weight", static_cast<size_t>(H), out.arena_vision, ops);
   out.image_start =

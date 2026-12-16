@@ -87,10 +87,16 @@ struct DeepseekV41VisionGeometry {
 
   constexpr bool IsValid() const noexcept {
     if (num_hidden_layers <= 0 || num_hidden_layers > 256) return false;
-    if (hidden_size <= 0 || intermediate_size <= 0 || num_attention_heads <= 0) return false;
+    if (hidden_size <= 0 || hidden_size > 16384 || intermediate_size <= 0 || intermediate_size > 65536 ||
+        num_attention_heads <= 0 || num_attention_heads > 256) {
+      return false;
+    }
     if ((hidden_size % num_attention_heads) != 0) return false;
-    if (HeadDim() <= 0 || (HeadDim() % 4) != 0) return false;
-    if (patch_size <= 0 || downsample_ratio <= 0 || max_image_tokens < 4 || min_pixels <= 0) return false;
+    if (HeadDim() <= 0 || HeadDim() > 128 || (HeadDim() % 4) != 0) return false;
+    if (patch_size <= 0 || patch_size > 128 || downsample_ratio <= 0 || downsample_ratio > 16 ||
+        max_image_tokens < 4 || max_image_tokens > 4096 || min_pixels <= 0 || min_pixels > 16777216) {
+      return false;
+    }
     if (max_wh_ratio < 0) return false;
     if (!IsFinite(rope_theta) || !(rope_theta > 0.0f)) return false;
     if (!IsFinite(rms_norm_eps) || !(rms_norm_eps >= 0.0f)) return false;

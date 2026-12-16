@@ -358,7 +358,7 @@ pub fn prepare_serve_with(
                             eff_short_ctx,
                             eff_cache,
                             run.prefill,
-                            cfg.num_nextn_predict_layers > 0,
+                            run.mtp && cfg.num_nextn_predict_layers > 0,
                             run.vision,
                         ) {
                             if need == u64::MAX {

@@ -97,8 +97,9 @@ inline std::string ComputeDsv41ImageDigest(int height, int width, const uint8_t*
 }
 
 // Error messages omit filesystem paths so internal paths never leak to clients or logs.
+// O_NONBLOCK prevents a FIFO (named pipe) from blocking the serve loop before S_ISREG rejects it.
 inline int OpenDsv41ImageFile(const Dsv41ImageInput& image) {
-  const int fd = ::open(image.path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+  const int fd = ::open(image.path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
   if (fd < 0) throw std::runtime_error("deepseekv41 vision: an image file could not be opened");
   struct stat info {};
   if (::fstat(fd, &info) != 0 || !S_ISREG(info.st_mode) || static_cast<size_t>(info.st_size) != image.Bytes()) {
@@ -110,24 +111,14 @@ inline int OpenDsv41ImageFile(const Dsv41ImageInput& image) {
 
 inline void CheckDsv41ImageFile(const Dsv41ImageInput& image) { ::close(OpenDsv41ImageFile(image)); }
 
-inline std::vector<uint8_t> ReadDsv41ImagePixels(const Dsv41ImageInput& image) {
-  struct FdGuard {
-    int fd = -1;
-    ~FdGuard() {
-      if (fd >= 0) ::close(fd);
-    }
-  };
-  std::vector<uint8_t> rgb;
+inline std::vector<uint8_t> ReadDsv41ImageFdAndVerify(int fd, const Dsv41ImageInput& image) {
+  std::vector<uint8_t> rgb(image.Bytes());
   size_t at = 0;
-  {
-    const FdGuard guard{OpenDsv41ImageFile(image)};
-    rgb.resize(image.Bytes());
-    while (at < rgb.size()) {
-      const ssize_t got = ::read(guard.fd, rgb.data() + at, rgb.size() - at);
-      if (got < 0 && errno == EINTR) continue;
-      if (got <= 0) break;
-      at += static_cast<size_t>(got);
-    }
+  while (at < rgb.size()) {
+    const ssize_t got = ::pread(fd, rgb.data() + at, rgb.size() - at, static_cast<off_t>(at));
+    if (got < 0 && errno == EINTR) continue;
+    if (got <= 0) break;
+    at += static_cast<size_t>(got);
   }
   if (at != rgb.size()) {
     throw std::runtime_error("deepseekv41 vision: an image file is shorter than height * width * 3 bytes");
@@ -136,6 +127,83 @@ inline std::vector<uint8_t> ReadDsv41ImagePixels(const Dsv41ImageInput& image) {
     throw std::runtime_error("deepseekv41 vision: an image file does not match its digest");
   }
   return rgb;
+}
+
+inline std::vector<uint8_t> ReadDsv41ImagePixels(const Dsv41ImageInput& image) {
+  struct FdGuard {
+    int fd = -1;
+    ~FdGuard() {
+      if (fd >= 0) ::close(fd);
+    }
+  };
+  const FdGuard guard{OpenDsv41ImageFile(image)};
+  return ReadDsv41ImageFdAndVerify(guard.fd, image);
+}
+
+// Verified pixel buffer or pinned file descriptor staged during recoverable open() so bad digests,
+// FIFOs, or unlink races never fail mid-prefill or poison the GPU session.
+struct Dsv41StagedImage {
+  std::vector<uint8_t> rgb;
+  int fd = -1;
+  bool verified = false;
+
+  Dsv41StagedImage() = default;
+  ~Dsv41StagedImage() { Reset(); }
+  Dsv41StagedImage(const Dsv41StagedImage&) = delete;
+  Dsv41StagedImage& operator=(const Dsv41StagedImage&) = delete;
+  Dsv41StagedImage(Dsv41StagedImage&& o) noexcept : rgb(std::move(o.rgb)), fd(o.fd), verified(o.verified) {
+    o.fd = -1;
+    o.verified = false;
+  }
+  Dsv41StagedImage& operator=(Dsv41StagedImage&& o) noexcept {
+    if (this != &o) {
+      Reset();
+      rgb = std::move(o.rgb);
+      fd = o.fd;
+      verified = o.verified;
+      o.fd = -1;
+      o.verified = false;
+    }
+    return *this;
+  }
+  void Reset() noexcept {
+    if (fd >= 0) {
+      ::close(fd);
+      fd = -1;
+    }
+    rgb.clear();
+    rgb.shrink_to_fit();
+    verified = false;
+  }
+};
+
+inline constexpr size_t kDsv41StagedRgbBudgetBytes = size_t(64) << 20;
+
+inline Dsv41StagedImage VerifyAndStageDsv41Image(const Dsv41ImageInput& image, bool keep_rgb) {
+  Dsv41StagedImage out;
+  out.fd = OpenDsv41ImageFile(image);
+  std::vector<uint8_t> pixels = ReadDsv41ImageFdAndVerify(out.fd, image);
+  out.verified = true;
+  if (keep_rgb) {
+    ::close(out.fd);
+    out.fd = -1;
+    out.rgb = std::move(pixels);
+  }
+  return out;
+}
+
+inline std::vector<uint8_t> ConsumeDsv41StagedImage(Dsv41StagedImage& staged, const Dsv41ImageInput& image) {
+  if (!staged.rgb.empty()) {
+    std::vector<uint8_t> pixels = std::move(staged.rgb);
+    staged.Reset();
+    return pixels;
+  }
+  if (staged.fd >= 0) {
+    std::vector<uint8_t> pixels = ReadDsv41ImageFdAndVerify(staged.fd, image);
+    staged.Reset();
+    return pixels;
+  }
+  return ReadDsv41ImagePixels(image);
 }
 
 inline Dsv41ImageInput ParseDsv41Image(st::Scanner& scanner) {
@@ -267,6 +335,19 @@ inline std::vector<Dsv41CachedImageMeta> ExtractDsv41CachedImageMeta(std::span<c
   return out;
 }
 
+// Allocation-free case-insensitive ASCII digest match so Dsv41ImagesPrefixMatch is strictly noexcept.
+inline bool AsciiEqualIgnoreCase(const std::string& a, const std::string& b) noexcept {
+  if (a.size() != b.size()) return false;
+  for (size_t i = 0; i < a.size(); ++i) {
+    unsigned char ca = static_cast<unsigned char>(a[i]);
+    unsigned char cb = static_cast<unsigned char>(b[i]);
+    if (ca >= 'A' && ca <= 'Z') ca = static_cast<unsigned char>(ca + ('a' - 'A'));
+    if (cb >= 'A' && cb <= 'Z') cb = static_cast<unsigned char>(cb + ('a' - 'A'));
+    if (ca != cb) return false;
+  }
+  return true;
+}
+
 // Full 256-bit digest + geometry verification for every image overlapping [0, prefix_len).
 // Prevents any 30-bit hash collision from producing a false prefix cache hit.
 inline bool Dsv41ImagesPrefixMatch(std::span<const Dsv41CachedImageMeta> saved,
@@ -278,7 +359,7 @@ inline bool Dsv41ImagesPrefixMatch(std::span<const Dsv41CachedImageMeta> saved,
     if (ri >= req_images.size()) return false;
     const auto& r = req_images[ri++];
     if (r.offset != s.offset || r.height != s.height || r.width != s.width || r.End(vg) != s.end ||
-        LowercaseHex(r.digest) != s.digest) {
+        !AsciiEqualIgnoreCase(r.digest, s.digest)) {
       return false;
     }
   }

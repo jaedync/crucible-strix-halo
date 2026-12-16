@@ -484,6 +484,9 @@ inline void ValidateDeepseekV41Config(const DeepseekV41Config& cfg) {
   if (cfg.has_vision && !cfg.vision.IsValid()) {
     throw std::runtime_error("deepseek_v41 config: invalid vision geometry");
   }
+  if (cfg.has_vision && cfg.vision.AlignerInDim() < cfg.geom.hidden_size) {
+    throw std::runtime_error("deepseek_v41 config: vision aligner input width is smaller than text hidden_size");
+  }
   if (cfg.scoring_func != "sqrtsoftplus" && cfg.scoring_func != "sigmoid" && cfg.scoring_func != "softmax") {
     throw std::runtime_error("deepseek_v41 config: unsupported scoring_func \"" + cfg.scoring_func + "\"");
   }

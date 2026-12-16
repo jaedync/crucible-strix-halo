@@ -239,6 +239,13 @@ impl VisionSettings {
         settings.max_images = int(d, "max_images", settings.max_images)?;
         settings.max_image_bytes = int(d, "max_image_bytes", settings.max_image_bytes)?;
         settings.max_image_tokens = int(d, "max_image_tokens", settings.max_image_tokens)?;
+        if settings.max_pixels < 0
+            || settings.max_images < 0
+            || settings.max_image_bytes < 0
+            || settings.max_image_tokens < 0
+        {
+            return Err("vision: limits must be nonnegative".into());
+        }
         if let Some(reorder) = d.get("reorder_tool_results") {
             let Value::Bool(reorder) = reorder else {
                 return Err("vision: reorder_tool_results must be a bool".into());
@@ -247,16 +254,36 @@ impl VisionSettings {
         }
         if let Some(family) = d.get("family") {
             let f = family.as_dict().ok_or("vision: family must be a dict")?;
+            let known_family = [
+                "start",
+                "pad",
+                "end",
+                "unit",
+                "min_pixels",
+                "max_pixels",
+                "row_end",
+                "downsample_ratio",
+                "per_image_max_tokens",
+            ];
+            if let Some(key) = f.keys().find(|k| !known_family.contains(&k.as_str())) {
+                return Err(format!("vision: unknown family field {key}"));
+            }
             let pad = int(f, "pad", IMAGE_PAD)?;
-            let has_ds = f.get("downsample_ratio").is_some();
-            let base = if has_ds || pad == DEEPSEEKV41_VISION.pad {
+            let explicit_ds = match f.get("downsample_ratio") {
+                None => None,
+                Some(v) => Some(crate::pyval::as_int(Some(v)).ok_or("vision: family.downsample_ratio must be an int")?),
+            };
+            if explicit_ds.is_some_and(|ds| ds < 0) {
+                return Err("vision: family downsample_ratio and per_image_max_tokens must be nonnegative".into());
+            }
+            let base = if explicit_ds.is_some_and(|ds| ds > 0) || pad == DEEPSEEKV41_VISION.pad {
                 DEEPSEEKV41_VISION
             } else if pad == GLM5NEXT_VISION.pad {
                 GLM5NEXT_VISION
             } else {
                 QWEN_VISION
             };
-            let downsample_ratio = int(f, "downsample_ratio", base.downsample_ratio)?;
+            let downsample_ratio = explicit_ds.unwrap_or(base.downsample_ratio);
             let per_image_max_tokens = int(f, "per_image_max_tokens", base.per_image_max_tokens)?;
             let unit = int(f, "unit", base.unit)?;
             if downsample_ratio < 0 || per_image_max_tokens < 0 {
@@ -631,7 +658,7 @@ pub fn flatten_rgb(loaded: &pil::Loaded) -> pil::Res<pil::Im> {
 
 /// decode_bytes: the decode, the size and token checks, flatten_rgb, the resize and the digest.
 pub fn decode_bytes(raw: &[u8], settings: &VisionSettings, used_tokens: i64) -> Result<VisionImage, ApiError> {
-    let limit = settings.max_pixels * DECODE_FACTOR;
+    let limit = settings.max_pixels.max(0).saturating_mul(DECODE_FACTOR);
     let too_large = || error(format!("The image is too large. The limit before resizing is {limit} pixels."));
     let failed = |e: pil::PilError| match e {
         pil::PilError::Bomb => too_large(),

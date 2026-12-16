@@ -18,6 +18,8 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <vector>
 
 using namespace crucible::deepseekv41;
@@ -32,7 +34,8 @@ std::vector<uint8_t> MakeDeterministicRgb(int height, int width, uint32_t seed) 
 }
 
 std::filesystem::path MakeTempDir(const std::string& tag) {
-  const std::filesystem::path p = std::filesystem::current_path() / ".tmp" / ("dsv41_vis_test_" + tag);
+  const std::filesystem::path p =
+      std::filesystem::current_path() / ".tmp" / ("dsv41_vis_test_" + tag + "_" + std::to_string(::getpid()));
   std::filesystem::remove_all(p);
   std::filesystem::create_directories(p);
   return p;
@@ -91,6 +94,25 @@ void TestVisionGeometryAndArenaPlan() {
   const uint64_t exl3_wb = PlanDeepseekV41VisionWeightBytes(cfg, /*exl3_k6=*/true);
   assert(dense_wb > 950000000ULL && dense_wb < 1050000000ULL);
   assert(exl3_wb > 340000000ULL && exl3_wb < 420000000ULL);
+  // Regression H3: reject vision head_dim > 128 and aligner_in_dim < text hidden_size fail-closed.
+  {
+    DeepseekV41VisionGeometry bad_hd = kDeepseekV41Vision;
+    bad_hd.hidden_size = 2048;
+    bad_hd.num_attention_heads = 8;  // head_dim = 256 > kDsv41VisionMaxHeadDim (128)
+    assert(!bad_hd.IsValid());
+
+    DeepseekV41Config bad_align = cfg;
+    bad_align.has_vision = true;
+    bad_align.vision = kDeepseekV41TinyVision;  // AlignerInDim = 16*3*3 = 144 < Flash hidden_size 5120
+    bool threw_align = false;
+    try {
+      detail::ValidateDeepseekV41Config(bad_align);
+    } catch (const std::exception&) {
+      threw_align = true;
+    }
+    assert(threw_align);
+  }
+
   std::printf("[PASS] TestVisionGeometryAndArenaPlan (vis_ws=%llu B, dense_w=%llu B, exl3_w=%llu B)\n",
               static_cast<unsigned long long>(mem_vis.vision_workspace_bytes),
               static_cast<unsigned long long>(dense_wb), static_cast<unsigned long long>(exl3_wb));
@@ -627,6 +649,40 @@ void TestServeVisionProtocol() {
       }
     }
     assert(saw_sym_err);
+
+    // Regression H1: FIFO (named pipe) must fail immediately with O_NONBLOCK and never hang open().
+    const auto fifo_path = tmp.path / "img_pipe.fifo";
+    assert(::mkfifo(fifo_path.c_str(), 0600) == 0);
+    const std::string fifo_json = R"([{"offset":2,"height":16,"width":16,"digest":")" + img.digest + R"(","path":")" +
+                                  fifo_path.string() + R"("}])";
+    const size_t b_fifo = lines.size();
+    srv.Command(R"({"op":"open","request_id":10,"request":{"ids":[5,6,250,250,250,250,250,250,250,250,7],"max_tokens":1,"images":)" +
+                fifo_json + "}}");
+    bool saw_fifo_err = false;
+    for (size_t i = b_fifo; i < lines.size(); ++i) {
+      if (lines[i].find(R"("event":"error")") != std::string::npos &&
+          lines[i].find(R"("recoverable":true)") != std::string::npos) {
+        saw_fifo_err = true;
+      }
+    }
+    assert(saw_fifo_err);
+
+    // Regression H2: wrong SHA-256 digest must fail during recoverable open() and leave the serve loop healthy.
+    const std::string bad_digest(64, 'a');
+    const std::string bad_dig_json = R"([{"offset":2,"height":16,"width":16,"digest":")" + bad_digest + R"(","path":")" +
+                                     img.path + R"("}])";
+    const size_t b_dig = lines.size();
+    srv.Command(R"({"op":"open","request_id":11,"request":{"ids":[5,6,250,250,250,250,250,250,250,250,7],"max_tokens":1,"images":)" +
+                bad_dig_json + "}}");
+    bool saw_dig_err = false;
+    for (size_t i = b_dig; i < lines.size(); ++i) {
+      if (lines[i].find(R"("event":"error")") != std::string::npos &&
+          lines[i].find(R"("recoverable":true)") != std::string::npos &&
+          lines[i].find("digest") != std::string::npos) {
+        saw_dig_err = true;
+      }
+    }
+    assert(saw_dig_err);
 
     // Valid Turn 1 + Turn 2 reusing cached image prefix!
     srv.Command(R"({"op":"open","request_id":1,"request":{"ids":[5,6,250,250,250,250,250,250,250,250,7,8],"max_tokens":2,"default_stop":false,"images":)" +
