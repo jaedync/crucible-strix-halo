@@ -8,13 +8,13 @@ The same text is in the notes of each release on GitHub.
 ### Draft timing counters
 
 - Exposed `draft_n`, `draft_n_accepted`, and `draft_rounds` in the response `timings` object across streaming and non-streaming completions (PR `#98`).
-- Emits these counters only when at least one speculative verification round runs (`draft_rounds > 0`).
+- Emits these counters only when speculative verification runs (`draft_n > 0` and `draft_rounds > 0`).
 
 ### Flash-Next solo decode kernel and draft-path optimizations
 
-- Added `F16RouterSplit5Kernel<1,2,3,4,8>` for Flash-Next routing (`1.18x` to `1.60x` faster router GEMV on `gfx1151`, `dy=0.000001`, `inv=0`).
+- Added `F16RouterSplit5Kernel<1,2,3,4,8>` for Flash-Next routing (`1.18x` to `1.60x` faster router GEMV on `gfx1151`, max abs diff `1e-6`, `0-ULP` batch invariance).
 - Added a dead-row skip in `HcQ8WmmaDotsKernel` that preserves 0-ULP batch invariance across `R=1..32`.
-- Added a top-64 proposer fast path for unrestricted sampling (`top_k == 0`) while keeping exact full-vocabulary target verification.
+- Added a top-64 proposer fast path for unrestricted sampling (`top_k == 0`) while keeping exact full-vocabulary target verification. Across a four-prompt `Qwen3.8-Flash-Next` (`4.05 bpw`) ABBA check against `v0.44.31`, `mtp7_t10_k0` rose `+4.90%` in default mode (`69.03` to `72.41 tok/s`) and `+3.71%` in `CRUCIBLE_EXACT=1` mode (`63.11` to `65.45 tok/s`, `16/16` bit-identical digests across all four presets), while `mtp7_greedy`, `mtp7_vendor`, and `mtp7_t10_k20` stayed within `-0.20%` to `+0.66%`.
 - Added list-spliced prompt lookup with `ByteLevel` vocabulary classification and calibrated `DraftCosts::Default()` for the `4.05 bpw` checkpoint.
 - Added regression tests for fence-glued `<tool_call>` tags across whole and streamed parsers.
 
@@ -22,7 +22,7 @@ The same text is in the notes of each release on GitHub.
 
 - Fixed protected hot-large eviction order in `slot_lru` so active hot-large slots evict by oldest activity (`PROPTEST_CASES=10000`).
 - Required `model.safetensors.index.json` for numbered shards and required complete DeepSeek Engram tables during Hugging Face snapshot validation.
-- Added read-only NVMe SMART health checks (`nvme-health`) and optional `--nvme-read-check` sequential throughput checks to `crucible doctor`.
+- Added read-only NVMe SMART health checks (`nvme-health`) and optional `--nvme-read-check` sequential throughput checks (`nvme-read-rate`) to `./crucible doctor`.
 - Guarded `engram_reader.h` wide-row cache indexing (verified under ASan and UBSan).
 - Added typed `SuffixError` handling in `modifiers.rs` and made DeepSeek Engram projection sizing config-driven.
 - Refreshed `docs/DEEPSEEK_V41_DESIGN.md`, `docs/THIRD_PARTY.md`, and the `docs/LONG_CONTEXT.md` anchor.
