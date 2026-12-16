@@ -5,7 +5,7 @@ use crate::looped::{DEFAULT_LOOP_PASSES, MAX_LOOP_PASSES};
 use crate::{ablation, looped};
 use crucible_chat::{Dict, Value};
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, Debug)]
 pub(crate) struct Modifiers {
     pub canon: bool,
     pub passes: i64,
@@ -62,21 +62,58 @@ fn passes(s: &str) -> Option<i64> {
     digits.parse().ok().filter(|n| (1..=MAX_LOOP_PASSES).contains(n))
 }
 
-fn suffix(s: &str) -> Option<Modifiers> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SuffixError {
+    NotModifier,
+    BadPasses,
+    BadOrder,
+}
+
+fn starts_with_modifier(s: &str) -> bool {
+    ["-canon", "-loop", "-ablit"].iter().any(|k| s.starts_with(k))
+}
+
+fn is_modifier_token(token: &str) -> bool {
+    matches!(token, "canon" | "loop" | "ablit" | "looped" | "abliterated")
+}
+
+fn classify_loop_tail(tail: &str) -> Result<i64, SuffixError> {
+    if let Some(n) = passes(tail) {
+        return Ok(n);
+    }
+    if let Some(after_t) = tail.strip_prefix("-t") {
+        // Distinguish "-loop-t2-canon" (bad suffix order) from "-loop-t5" or "-loop-t-1" (bad pass count).
+        if after_t.split('-').skip(1).any(is_modifier_token) {
+            return Err(SuffixError::BadOrder);
+        }
+        return Err(SuffixError::BadPasses);
+    }
+    Err(SuffixError::BadOrder)
+}
+
+fn parse_suffix(s: &str) -> Result<Modifiers, SuffixError> {
     // Long IDs predate canon. Their combined form puts ablation first.
     let legacy = s.strip_prefix(ablation::ABLATED_SUFFIX);
     if let Some(count) = legacy.unwrap_or(s).strip_prefix(looped::LOOPED_SUFFIX) {
-        return Some(Modifiers { canon: false, passes: passes(count)?, ablate: legacy.is_some() });
+        return Ok(Modifiers { canon: false, passes: classify_loop_tail(count)?, ablate: legacy.is_some() });
     }
     if legacy == Some("") {
-        return Some(Modifiers { ablate: true, ..Modifiers::default() });
+        return Ok(Modifiers { ablate: true, ..Modifiers::default() });
     }
     let canon = s.strip_prefix("-canon");
     let rest = canon.unwrap_or(s);
     let ablate = rest.strip_suffix("-ablit");
     let middle = ablate.unwrap_or(rest);
-    let passes = if middle.is_empty() { 0 } else { passes(middle.strip_prefix("-loop")?)? };
-    Some(Modifiers { canon: canon.is_some(), passes, ablate: ablate.is_some() })
+    if middle.is_empty() {
+        return Ok(Modifiers { canon: canon.is_some(), passes: 0, ablate: ablate.is_some() });
+    }
+    if let Some(count) = middle.strip_prefix("-loop") {
+        return Ok(Modifiers { canon: canon.is_some(), passes: classify_loop_tail(count)?, ablate: ablate.is_some() });
+    }
+    if starts_with_modifier(s) {
+        return Err(SuffixError::BadOrder);
+    }
+    Err(SuffixError::NotModifier)
 }
 
 pub(crate) fn resolve<'a>(body: &'a Dict, o: &'a ValidateOptions) -> Result<(&'a str, Modifiers), ApiError> {
@@ -99,13 +136,106 @@ pub(crate) fn resolve<'a>(body: &'a Dict, o: &'a ValidateOptions) -> Result<(&'a
         return Ok((name, Modifiers { passes: DEFAULT_LOOP_PASSES, ..Modifiers::default() }));
     }
     let roots = std::iter::once(&o.model).chain(aliases());
+    let mut best_err: Option<(usize, SuffixError)> = None;
     for base in roots {
-        if let Some(mode) = name.strip_prefix(base).and_then(suffix) {
-            return Ok((name, mode));
+        let Some(tail) = name.strip_prefix(base.as_str()) else { continue };
+        match parse_suffix(tail) {
+            Ok(mode) => return Ok((name, mode)),
+            Err(SuffixError::NotModifier) => {}
+            Err(err) => {
+                // Keep the error from the longest matching base when aliases share a prefix.
+                if best_err.is_none_or(|(len, _)| base.len() > len) {
+                    best_err = Some((base.len(), err));
+                }
+            }
         }
     }
-    if name.strip_prefix(&o.model).is_some_and(|s| ["-canon", "-loop", "-ablit"].iter().any(|k| s.starts_with(k))) {
-        return Err(ApiError::param("Use model suffixes in this order: -canon, -loop, -ablit.", "model"));
+    match best_err.map(|(_, err)| err) {
+        Some(SuffixError::BadPasses) => Err(ApiError::param(
+            format!("Loop pass count must be an integer from 1 to {MAX_LOOP_PASSES} (for example -loop-t2)."),
+            "model",
+        )),
+        Some(SuffixError::BadOrder) => {
+            Err(ApiError::param("Use model suffixes in this order: -canon, -loop, -ablit.", "model"))
+        }
+        None | Some(SuffixError::NotModifier) => Err(unknown()),
     }
-    Err(unknown())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn opts_with_aliases(model: &str, aliases: &[&str]) -> ValidateOptions {
+        let mut o = ValidateOptions::new(model);
+        o.model_aliases = aliases.iter().map(|s| (*s).into()).collect();
+        o
+    }
+
+    fn req(model: &str) -> Dict {
+        let mut d = Dict::new();
+        d.insert("model".into(), Value::str(model));
+        d
+    }
+
+    #[test]
+    fn bad_loop_pass_counts_report_pass_range_error_not_suffix_order() {
+        let o = opts_with_aliases("crucible", &["my-alias"]);
+        for bad in [
+            "crucible-loop-t0",
+            "crucible-loop-t9",
+            "crucible-loop-t01",
+            "crucible-loop-t",
+            "crucible-loop-tabc",
+            "crucible-loop-t-1",
+            "crucible-canon-loop-t9-ablit",
+            "crucible-looped-t0",
+            "crucible-looped-t9",
+            "crucible-abliterated-looped-t9",
+            "my-alias-loop-t9",
+            "my-alias-loop-t0",
+        ] {
+            let err = resolve(&req(bad), &o).unwrap_err();
+            assert_eq!(err.status, 400, "{bad}: {err:?}");
+            assert!(
+                err.message.contains(&format!("1 to {MAX_LOOP_PASSES}")) && !err.message.contains("in this order"),
+                "{bad}: got {:?}",
+                err.message
+            );
+        }
+    }
+
+    #[test]
+    fn bad_suffix_order_on_primary_and_alias_returns_400_order_error() {
+        let o = opts_with_aliases("crucible", &["my-alias"]);
+        for bad in [
+            "crucible-ablit-loop",
+            "crucible-loop-ablit-t2",
+            "crucible-loop-t2-canon",
+            "crucible-canon-looped",
+            "my-alias-ablit-loop",
+            "my-alias-canon-ablit-loop",
+            "my-alias-loop-canon",
+        ] {
+            let err = resolve(&req(bad), &o).unwrap_err();
+            assert_eq!(err.status, 400, "{bad}: {err:?}");
+            assert!(err.message.contains("in this order"), "{bad}: got {:?}", err.message);
+        }
+        // Unrelated unknown model names still return HTTP 404.
+        for unknown in ["other-model", "crucible-v2", "my-alias-v2"] {
+            let err = resolve(&req(unknown), &o).unwrap_err();
+            assert_eq!(err.status, 404, "{unknown}: {err:?}");
+        }
+        // Prefix-overlapping alias keeps valid resolution and specific pass-count errors ahead of earlier bases.
+        let overlap = opts_with_aliases("crucible", &["crucible-ablit"]);
+        let overlap_body = req("crucible-ablit-loop");
+        let (name, mode) = resolve(&overlap_body, &overlap).unwrap();
+        assert_eq!(name, "crucible-ablit-loop");
+        assert_eq!(mode.passes, DEFAULT_LOOP_PASSES);
+        assert!(!mode.ablate);
+        let overlap_bad_passes = req("crucible-ablit-loop-t9");
+        let err = resolve(&overlap_bad_passes, &overlap).unwrap_err();
+        assert_eq!(err.status, 400);
+        assert!(err.message.contains(&format!("1 to {MAX_LOOP_PASSES}")), "got {:?}", err.message);
+    }
 }

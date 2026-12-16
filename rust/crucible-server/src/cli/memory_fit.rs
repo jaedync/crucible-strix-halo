@@ -319,7 +319,7 @@ pub(super) fn engram_projection_bytes(key: &str, cfg: &super::formats::DeepseekV
     let h = cfg.hidden_size.max(0) as u64;
     let hc = cfg.hc_mult.max(1) as u64;
     if key.ends_with(".engram.wkv.weight") {
-        h.saturating_mul(hc + 1).saturating_mul(3 * 8 * 256 * 2)
+        h.saturating_mul(hc + 1).saturating_mul(cfg.engram_concat_dim()).saturating_mul(2)
     } else if key.ends_with(".engram.q_weight") || key.ends_with(".engram.k_weight") {
         h.saturating_mul(hc).saturating_mul(4)
     } else {
@@ -433,7 +433,7 @@ pub fn deepseekv41_live_workspace_bytes(
     let si = i_dim.saturating_mul(cfg.n_shared_experts.max(1) as u64);
     let v = cfg.vocab_size.max(0) as u64;
     let n_taps = cfg.num_nextn_predict_layers.max(1) as u64;
-    let eng_cat: u64 = if !cfg.engram_layer_ids.is_empty() { 3 * 8 * 256 } else { 1 };
+    let eng_cat: u64 = if !cfg.engram_layer_ids.is_empty() { cfg.engram_concat_dim().max(1) } else { 1 };
     let blk_sz = blk_min;
     let m_rank: u64 = if has_mtp { 256 } else { 0 };
     let cbs = cfg.candidate_block_size.max(1) as u64;
@@ -613,7 +613,7 @@ pub fn deepseekv41_layout_fits_uma(
     // Each Engram layer has a pinned batch. Verify can exceed a small prefill setting.
     let pins = (cfg.engram_layer_ids.len() as u64)
         .saturating_mul(prefill.max(6) as u64)
-        .saturating_mul(3 * 8 * 256 * 4);
+        .saturating_mul(cfg.engram_concat_dim().saturating_mul(4));
     // Reserve Dsv41HeadScreen::Bytes() even if the optional screen falls back at load.
     let screen = if (cfg.hidden_size, cfg.vocab_size) == (5120, 129_280) { 186_250_496 } else { 0 };
     let cache_bytes = (cache_mib as u64).saturating_mul(1u64 << 20);
@@ -842,5 +842,63 @@ mod tests {
             "Sessions: 3 of 262,144 tokens (memory fit; 4 requested)."
         );
         assert_eq!(sessions_line(Some(3), None, None), None);
+    }
+
+    #[test]
+    fn engram_projection_bytes_uses_configured_engram_geometry() {
+        let flash = crate::cli::formats::DeepseekV41Config::flash_41(false);
+        // Flash defaults: hidden=5120, hc=4, max_ngram=4 (3 ngrams), n_heads=8, head_dim=256 => 6144 cols.
+        assert_eq!(
+            engram_projection_bytes("layers.1.engram.wkv.weight", &flash),
+            5120 * 5 * (3 * 8 * 256) * 2
+        );
+        assert_eq!(engram_projection_bytes("layers.1.engram.q_weight", &flash), 5120 * 4 * 4);
+        assert_eq!(engram_projection_bytes("layers.1.engram.k_weight", &flash), 5120 * 4 * 4);
+        assert_eq!(engram_projection_bytes("layers.1.engram.embed.weight", &flash), 0);
+
+        // Custom Engram geometry parsed from config.json (max_ngram=3 => 2 ngrams, n_heads=4, head_dim=64 => 512 cols).
+        let dir = std::env::temp_dir().join(format!("crs-dsv41-enggeom-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("config.json"),
+            r#"{
+                "model_type": "deepseek_v41",
+                "text_config": {
+                    "hidden_size": 2560,
+                    "hc_mult": 2,
+                    "engram_max_ngram_size": 3,
+                    "engram_n_heads": 4,
+                    "engram_head_dim": 64
+                }
+            }"#,
+        )
+        .unwrap();
+        let custom = crate::cli::formats::deepseekv41_config(&dir).unwrap();
+        assert_eq!(
+            engram_projection_bytes("layers.1.engram.wkv.weight", &custom),
+            2560 * 3 * (2 * 4 * 64) * 2
+        );
+        assert_eq!(engram_projection_bytes("layers.1.engram.q_weight", &custom), 2560 * 2 * 4);
+        assert_eq!(custom.engram_concat_dim(), 512);
+        // Pinned staging in UMA layout also scales with configured Engram concat width.
+        let wide_fit = deepseekv41_layout_fits_uma(u64::MAX, 0, 0, &flash, 1, 1024, 0, 0, 0, 256, false).unwrap();
+        let mut narrow_flash = flash.clone();
+        narrow_flash.engram_head_dim = 64; // concat_dim drops from 6144 to 1536 (1/4)
+        let narrow_fit =
+            deepseekv41_layout_fits_uma(u64::MAX, 0, 0, &narrow_flash, 1, 1024, 0, 0, 0, 256, false).unwrap();
+        let expected_pin_delta = 2u64 * 256 * (6144 - 1536) * 4;
+        assert!(wide_fit - narrow_fit >= expected_pin_delta);
+
+        // Invalid Engram geometry (head_dim not divisible by 32, or active layers with max_ngram=1) fails closed.
+        for bad in [
+            r#"{"model_type": "deepseek_v41", "text_config": {"engram_head_dim": 30}}"#,
+            r#"{"model_type": "deepseek_v41", "text_config": {"engram_max_ngram_size": 1}}"#,
+            r#"{"model_type": "deepseek_v41", "text_config": {"engram_n_heads": 0}}"#,
+        ] {
+            std::fs::write(dir.join("config.json"), bad).unwrap();
+            assert!(crate::cli::formats::deepseekv41_config(&dir).is_err(), "{bad}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
