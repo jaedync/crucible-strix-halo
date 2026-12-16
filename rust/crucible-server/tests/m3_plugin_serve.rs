@@ -213,7 +213,23 @@ fn unified_crucible_binary_reports_version_and_help() {
     let help = Command::new(bin).arg("--help").output().expect("run crucible --help");
     assert!(help.status.success());
     let htxt = String::from_utf8_lossy(&help.stdout);
-    assert!(htxt.contains("serve CHECKPOINT") && htxt.contains("setup") && htxt.contains("pull"));
+    assert!(
+        htxt.contains("serve CHECKPOINT")
+            && htxt.contains("models")
+            && htxt.contains("list")
+            && htxt.contains("setup")
+            && htxt.contains("pull")
+            && htxt.contains("update")
+    );
+
+    let models_json = Command::new(bin).args(["models", "--json"]).output().expect("run crucible models --json");
+    assert!(models_json.status.success(), "stderr={}", String::from_utf8_lossy(&models_json.stderr));
+    let mtxt = String::from_utf8_lossy(&models_json.stdout);
+    assert!(mtxt.contains("\"alias\": \"qwen4\"") && mtxt.contains("\"alias\": \"deepseek\""), "out={mtxt}");
+
+    let upd_help = Command::new(bin).args(["update", "--help"]).output().expect("run crucible update --help");
+    assert!(upd_help.status.success());
+    assert!(String::from_utf8_lossy(&upd_help.stdout).contains("--check"));
 
     let check = Command::new(bin).args(["setup", "--check"]).output().expect("run crucible setup --check");
     assert!(check.status.success(), "stderr={}", String::from_utf8_lossy(&check.stderr));

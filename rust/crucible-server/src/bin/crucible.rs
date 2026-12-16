@@ -5,9 +5,12 @@ fn usage_text(prog: &str) -> String {
         "usage: {prog} <command> [options]\n\
          \n\
          commands:\n\
-           serve CHECKPOINT [options]   start the OpenAI/Anthropic/Responses HTTP server\n\
-           setup [options]              check host/GPU/plugins and install pinned ROCm runtime\n\
-           pull ORG/REPO[@REV]          download a Hugging Face model into the local cache\n\
+           serve CHECKPOINT [options]   start the OpenAI/Anthropic/Responses server (alias, HF repo, or path)\n\
+           models [--json]              list supported models, RAM fit, disk sizes, and cache status\n\
+           list [--json] [--dir DIR]    list cached and local Crucible checkpoints\n\
+           pull MODEL [options]         download a model by alias or ORG/REPO[@REV] into the local cache\n\
+           setup [options]              check host/GPU/plugins, install ROCm runtime, and pick a model\n\
+           update [options]             check GitHub for updates or update this bundle installation\n\
            fetch-mtp TARGET_DIR         fetch or extract Qwen4 mtp_fc_hidden_bf16.safetensors\n\
            version                      print the Crucible version\n\
            help                         show this help text"
@@ -29,11 +32,20 @@ fn main() {
             argv.extend(args[2..].iter().cloned());
             std::process::exit(crucible_server::cli::zero_config::run_serve(argv));
         }
+        Some("models") => {
+            std::process::exit(crucible_server::cli::zero_config::run_models(&args[2..]));
+        }
+        Some("list") => {
+            std::process::exit(crucible_server::cli::zero_config::run_list(&args[2..]));
+        }
         Some("setup") => {
             std::process::exit(crucible_server::cli::zero_config::run_setup(&args[2..]));
         }
         Some("pull") => {
             std::process::exit(crucible_server::cli::zero_config::run_pull(&args[2..]));
+        }
+        Some("update") => {
+            std::process::exit(crucible_server::cli::self_update::run_update(&args[2..]));
         }
         Some("fetch-mtp") => {
             std::process::exit(crucible_server::cli::zero_config::run_fetch_mtp(&args[2..]));

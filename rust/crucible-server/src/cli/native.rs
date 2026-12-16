@@ -572,9 +572,31 @@ impl Startup for NativeStartup {
         let b = backend_of(backend)?;
         Ok((b.session_pair().map(|p| p.1), crate::pyval::as_int(Some(&b.context()))))
     }
-    fn update_check(&mut self, _version: &str, _label: &str, _disabled: bool) -> R<()> {
-        // server/update_check.py asks GitHub over HTTPS; this crate has no TLS client. The check is a notice only, so
-        // the native start skips it (open item of the report).
+    fn update_check(&mut self, version: &str, _label: &str, disabled: bool) -> R<()> {
+        if disabled
+            || super::update_check::is_env_disabled_with(|k| self.env.get(k).cloned())
+            || super::update_check::process_already_checked()
+        {
+            return Ok(());
+        }
+        super::update_check::mark_process_checked();
+        let opts = super::update_check::UpdateCheckOptions { disabled, ..Default::default() };
+        if let Some(info) = super::update_check::check_for_update_with_now(
+            version,
+            &opts,
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0),
+        ) {
+            let installed_tag = super::update_check::SemVer::parse(version)
+                .map(super::update_check::SemVer::tag_string)
+                .unwrap_or_else(|| version.to_string());
+            crate::conn::stderr_write(&format!(
+                "crucible: update available {} (installed {installed_tag}); run 'crucible update'\n",
+                info.tag
+            ));
+        }
         Ok(())
     }
     fn watch_target(&mut self, backend: &NativeObj, server: &NativeObj) -> Arc<dyn WatchTarget> {
