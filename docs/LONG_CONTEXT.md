@@ -78,10 +78,10 @@ On Qwen4 MoE and Flash-Next checkpoints, `--kv-cache-dtype` (mapped to `CRUCIBLE
 
 `CRUCIBLE_EXACT=1` forces `fp16`.
 
-As of v0.44.32 (Dec 16, 2026, Radeon 8060S `gfx1151`, ROCm 10.2), an audit checked all `q8-q4_1` kernels and measured live `Qwen4-35B-A3B-EXL3-5.05bpw`:
+As of Dec 16, 2026 (Radeon 8060S `gfx1151`, ROCm 10.2), an audit checked all `q8-q4_1` kernels on `v0.44.32` (`9dfc8dc`). Live `Qwen4-35B-A3B-EXL3-5.05bpw` HTTP checks ran on the `v0.44.31` release binary (identical QSA KV kernels):
 
-- Standalone GPU verification: `tests/qwen4/qsa_kv_quant_test.hip` passed on Qwen4 with `0` bit diffs across all `Q8-Q4_1` kernels (`Flash`, `UnionFlash`, `UnionStage4`, `UnionStage8`, decode, and fused tail).
-- Adversarial GPU oracle: negative-only V groups, `+350/-280` outliers, `pos0` up to `8,200`, and 3-slot and 4-slot `PackedQsaArgs` passed decode checks (`max_rel <= 6.99e-5` on Qwen4, `<= 6.91e-5` on Flash-Next).
+- Standalone GPU verification: `tests/qwen4/qsa_kv_quant_test.hip` passed on Qwen4 with `0` bit diffs against FP16 kernels on dequantized K/V (`Flash`, `UnionFlash`, `UnionStage4`, `UnionStage8`, decode, and fused tail).
+- Adversarial GPU oracle: negative-only V groups, `+350/-280` outliers, `pos0` up to `8,200`, and 3-slot and 4-slot `PackedQsaArgs` passed decode checks. Measured `max_rel <= 6.99e-5` on Qwen4 and `<= 6.91e-5` on Flash-Next.
 - Live `Qwen4-35B-A3B-EXL3-5.05bpw` teacher-forced top-20 KL versus `fp16`:
 
 | Prompt regime | Metric vs `fp16` | `q8` | `q8-q4_1` |
@@ -95,6 +95,6 @@ As of v0.44.32 (Dec 16, 2026, Radeon 8060S `gfx1151`, ROCm 10.2), an audit check
   - `fp16`: `51/51` with default speculation and `51/51` with `spec=0`.
   - `q8-q4_1`: `49/51` with default speculation (identical output MD5 across `--streams 3` and `--streams 4`) and `45/51` with `spec=0`.
   - `q8`: `2/51` on this single greedy path due to one generated attribute-name typo (`_eval__BinOp`).
-  - Sparse `3,631`-token 64-token greedy completion: `fp16`, `q8`, and `q8-q4_1` produced the exact same output (`md5 b065e00d1af1`).
+- Sparse `3,631`-token 64-token greedy completion: `fp16`, `q8`, and `q8-q4_1` produced the exact same output (`md5 b065e00d1af1`).
 
 All `q8-q4_1` kernels match the `Q4_1-g32` format to specification. The 4-bit V cache has about `2x` the median KL of `q8`. On long greedy (`T=0`) code generation, small KV quantization noise can flip an early token and select a different implementation. Use `fp16` or `q8` as the precision floor for coding workloads. Select `q8-q4_1` when session count or context length is the priority.

@@ -25,17 +25,17 @@ The same text is in the notes of each release on GitHub.
 - Implemented `Dsv41PrefixSnapshot`, `ResolveDsv41PrefillPlan`, and `BatchConversationCache` integration for `DeepSeek-V4.1-Flash` (GitHub Issue `#89`).
 - Added in-slot prefix reuse, end-of-turn DSpark KV synchronization, strict 64-hex `tenant` parsing, and cache telemetry on `opened` and `done` events.
 - Enabled automatic default conversation cache fitting on 96 GB and 128 GB hosts (`2048` to `1024` to `0 MiB`).
-- Measured live `DeepSeek-V4.1-Flash-1214` (`1.60 bpw`, `1M` context, `8,752` prompt tokens) against `9.796 s` cold TTFT:
+- Measured live `DeepSeek-V4.1-Flash-1214` (`1.60 bpw`, `1M` context, `~8.8K`-token prompts) against `9.796 s` cold TTFT (`8,752` prompt tokens):
   - In-slot continuation: `0.332 s` (`29.5x` faster).
   - Shared-prefix branch from host RAM: `0.688 s` (`14.2x` faster).
   - Full host-RAM restore: `0.311 s` (`31.5x` faster, `1.7 ms` restore).
-  - Thinking-stripped follow-up via `cache_prefix_tokens`: `0.241 s` (`41.1x` faster).
+  - Thinking-stripped follow-up via `cache_prefix_tokens`: `0.241 s` (`41.1x` faster than `9.899 s` cold thinking-on TTFT; `40.6x` faster than `9.796 s`).
   - Autoregressive continuation from a DSpark snapshot: `0.258 s` (`37.9x` faster).
 - Verified 100% identical outputs under `CRUCIBLE_EXACT=1` across all six cold, in-slot, and host-RAM modes for AR and DSpark.
 
 ### Temp-env startup guard and `q8-q4_1` KV precision guidance
 
-- Added fail-fast validation for `TMPDIR`, `TEMP`, and `TMP` in `crucible serve` and `crucible-server serve` (GitHub Issue `#17`). Invalid non-directory paths exit with code `2`, preserving non-UTF-8 values through `vars_os()`.
+- Added fail-fast validation for `TMPDIR`, `TEMP`, and `TMP` in `crucible serve` and `crucible-server serve` (GitHub Issue `#17`). Missing, non-directory, or inaccessible paths exit with code `2`, preserving non-UTF-8 values through `vars_os()`.
 - Added stderr warnings in `crucible setup` and a `temp-env` check in `./crucible doctor` that blocks `start` (`EX_CONFIG`).
 - Documented the verified `Qwen4-35B-A3B` `q8-q4_1` KV precision audit and CLI guidance in `docs/LONG_CONTEXT.md` and `--kv-cache-dtype` help text.
 
