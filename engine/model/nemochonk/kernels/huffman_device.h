@@ -2,6 +2,7 @@
 #pragma once
 #include "decode.h"
 #include "huffman_wave.h"
+#include <type_traits>
 
 namespace crucible::nemochonk::kernels::huffman {
 using crucible::LoadB128;
@@ -90,11 +91,13 @@ __device__ __forceinline__ void ShortRows(__amdgpu_buffer_rsrc_t data, U32x4 sta
   }
 }
 
-template<unsigned K=kCols,unsigned Batch=1>
+template<unsigned K=kCols,unsigned Batch=1,class Output=float>
 __global__ __launch_bounds__(kThreads) void HuffmanGemv(const uint32_t* words, unsigned word_bytes,
                                                          const Row* index, const U32x4* table,
                                                          unsigned escape_bits, const float* x,
-                                                         float* out, unsigned rows) {
+                                                         Output* out, unsigned rows) {
+  constexpr bool expand=std::is_same_v<Output,uint16_t>;
+  static_assert(!expand || (K==kCols && Batch==1));
   __shared__ uint32_t lut[kTableSize];
   static_assert(kTableSize == kThreads * 4);
   const auto entry = table[threadIdx.x];
@@ -115,7 +118,12 @@ __global__ __launch_bounds__(kThreads) void HuffmanGemv(const uint32_t* words, u
   if (row >= rows) return;
   static_assert(K==kCols || ((K==4 || K==768 || K==1536) && Batch==1));
   if (start[0] == start[1]) {
-    if constexpr (K==kCols) {
+    if constexpr (expand) {
+      for (unsigned col=lane*8;col<kCols;col+=kLanes*8) {
+        const auto raw=LoadB128<kCold>(data,start[0]*4+col*2,0);
+        __builtin_memcpy(out+row*kCols+col,&raw,sizeof(raw));
+      }
+    } else if constexpr (K==kCols) {
 #pragma unroll 1
       for (unsigned r=0;r<Batch;++r) {
         const float sum=NativeRow(data,start[0]*4,x+r*K,lane);
@@ -160,15 +168,21 @@ __global__ __launch_bounds__(kThreads) void HuffmanGemv(const uint32_t* words, u
         const unsigned col = ((g * kSlices + t) * kLanes + lane) * 8 + i * 2;
         const uint32_t bytes = low[g / 2][(g % 2) * 2 + i / 2];
         const auto pair = streams[g].Next(lut, escape_bits, bytes, i % 2);
+        if constexpr (expand) {
+          __builtin_memcpy(out+row*kCols+col,&pair,sizeof(pair));
+        } else {
 #pragma unroll
-        for (unsigned r=0;r<Batch;++r) a[r][g]=Dot2(a[r][g],pair,x+r*K+col);
+          for (unsigned r=0;r<Batch;++r) a[r][g]=Dot2(a[r][g],pair,x+r*K+col);
+        }
       }
     }
   }
+  if constexpr (!expand) {
 #pragma unroll
-  for (unsigned r=0;r<Batch;++r) {
-    const float sum=Reduce(a[r]);
-    if (!lane) out[r*rows+row]=sum;
+    for (unsigned r=0;r<Batch;++r) {
+      const float sum=Reduce(a[r]);
+      if (!lane) out[r*rows+row]=sum;
+    }
   }
 }
 
@@ -182,6 +196,16 @@ struct View {
   unsigned rows;
   unsigned escape_bits;
 };
+
+// Expand only the output rows needed by the next WMMA launch. Row
+// offsets are absolute, so the word payload stays at its original base.
+inline hipError_t ExpandRows(View view,unsigned first,unsigned count,uint16_t* dst,hipStream_t stream) {
+  if (!count || first>=view.rows || count>view.rows-first) return hipErrorInvalidValue;
+  const unsigned blocks=(count+kWaves-1)/kWaves;
+  HuffmanGemv<kCols,1,uint16_t><<<blocks,kThreads,0,stream>>>(view.words,view.word_count*4,view.index+first,
+      reinterpret_cast<const U32x4*>(view.table),view.escape_bits,nullptr,dst,count);
+  return hipGetLastError();
+}
 
 template<unsigned R>
 inline void Launch(View view,const float* x,float* y,hipStream_t stream) {

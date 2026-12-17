@@ -2,9 +2,11 @@
 // Measure every unscaled main-model matrix separately. K=4 is a four-tap
 // control, not an estimate of the complete fused recurrent kernel.
 #include "engine/model/nemochonk/kernels/huffman_device.h"
+#include "engine/model/nemochonk/kernels/panel.h"
 #include "measure.h"
 #include "trunk_data.h"
 #include <bit>
+#include <cstring>
 #include <random>
 #include <stdexcept>
 
@@ -31,8 +33,8 @@ struct Probe {
   int rows, k, blocks;
   unsigned escape;
 
-  static std::vector<float> Input(int k) {
-    std::vector<float> v(4*k);
+  static std::vector<float> Input(int k,int tokens=4) {
+    std::vector<float> v(tokens*k);
     std::mt19937 rng(0x1151);
     for (auto& z:v) z=(int(rng()>>8)-0x800000)*0x1p-23f;
     return v;
@@ -42,6 +44,10 @@ struct Probe {
     native(m.data),words(p.words),lut(std::vector<uint32_t>(p.table.begin(),p.table.end())),
     index(p.rows),input(Input(m.k)),plain(m.n*4+32),packed(m.n*4+32),rows(m.n),k(m.k),
     blocks((p.rows.size()+h::kWaves-1)/h::kWaves),escape(p.escape_bits) {}
+
+  h::View View() const {
+    return {words.ptr,index.ptr,lut.ptr,unsigned(words.n),unsigned(index.n),escape};
+  }
 
   template<unsigned K,unsigned Batch>
   hipError_t Huff() {
@@ -64,8 +70,7 @@ struct Probe {
       if (k==1536) return Huff<1536,1>();
     }
     if (k!=3072) return hipErrorInvalidValue;
-    h::View view{words.ptr,index.ptr,lut.ptr,unsigned(words.n),unsigned(rows),escape};
-    return h::Project(view,input.ptr,packed.ptr,Batch,nullptr);
+    return h::Project(View(),input.ptr,packed.ptr,Batch,nullptr);
   }
 
   void Reset() {
@@ -126,6 +131,27 @@ void Test(measure::Timer& timer,const trunk::Matrix& m,bool all_widths=false) {
   }
 }
 
+// Include the cost of reconstructing a temporary BF16 matrix. Only one
+// workspace is live at a time, even when every layer uses compression.
+void Prefill(measure::Timer& timer,const trunk::Matrix& m) {
+  namespace k=crucible::nemochonk::kernels;
+  Probe p(m,h::Pack(m.data));
+  constexpr int tokens=256;
+  Buffer<uint16_t> scratch(m.data.size());
+  Buffer<float> x(Probe::Input(m.k,tokens)),a(tokens*m.n),b(a.n);
+  NK_CHECK(k::PrepareInput(x.ptr,x.ptr,x.n,false,nullptr));
+  auto launch=[&](int decode) {
+    if (decode) NK_CHECK(h::ExpandRows(p.View(),0,m.n,scratch.ptr,nullptr));
+    return k::DensePanel(decode ? scratch.ptr : p.native.ptr,x.ptr,decode ? b.ptr : a.ptr,
+                         tokens,m.n,m.k,m.n,nullptr);
+  };
+  NK_CHECK(launch(0));
+  NK_CHECK(launch(1));
+  if (scratch.Get()!=m.data || std::memcmp(a.Get().data(),b.Get().data(),a.n*sizeof(float)))
+    throw std::runtime_error("BF16 prefill round trip failed");
+  timer.Compare("unpack_"+std::to_string(m.n),0,2.*tokens*m.k*m.n,launch);
+}
+
 void Synthetic(measure::Timer& timer) {
   std::mt19937 rng(0xbaf);
   for (int width:{4,768,1536,3072}) {
@@ -137,6 +163,10 @@ void Synthetic(measure::Timer& timer) {
     Test(timer,m);
     if (width==3072) {
       Probe p(m,pack);
+      Buffer<uint16_t> restored(m.data.size());
+      NK_CHECK(h::ExpandRows(p.View(),0,3,restored.ptr,nullptr));
+      NK_CHECK(h::ExpandRows(p.View(),3,6,restored.ptr+3*m.k,nullptr));
+      if (restored.Get()!=m.data) throw std::runtime_error("partial expansion mismatch");
       p.Compare<2>(timer,m.name);
       p.Compare<3>(timer,m.name);
       p.Compare<4>(timer,m.name);
@@ -148,13 +178,17 @@ void Synthetic(measure::Timer& timer) {
 int main(int argc,char** argv) try {
   measure::Timer timer;
   if (argc==2 && std::string(argv[1])=="--self-test") Synthetic(timer);
-  else if (argc==3 || (argc==4 && std::string_view(argv[3])=="--all-widths")) {
+  else if (argc==3 && std::string_view(argv[2])=="--prefill") {
+    trunk::Each(argv[1],1,[&](const auto& m) {
+      if (m.name=="layers.0.attention.wk.weight" || m.name=="layers.0.attention.wv.weight") Prefill(timer,m);
+    });
+  } else if (argc==3 || (argc==4 && std::string_view(argv[3])=="--all-widths")) {
     std::string_view id=argv[2];
     if (id.size()!=1 || id[0]<'1' || id[0]>'3') throw std::invalid_argument("shard must be 1, 2 or 3");
     int shard=id[0]-'0';
     auto count=trunk::Each(argv[1],shard,[&](const auto& m){Test(timer,m,argc==4);});
     std::printf("complete shard=%d matrices=%d\n",shard,count);
-  } else throw std::runtime_error("usage: trunk_bench --self-test | CHECKPOINT SHARD_NUMBER [--all-widths]");
+  } else throw std::runtime_error("usage: trunk_bench --self-test | CHECKPOINT --prefill | CHECKPOINT SHARD_NUMBER [--all-widths]");
   return 0;
 } catch (const std::exception& ex) {
   std::fprintf(stderr,"trunk: %s\n",ex.what());
