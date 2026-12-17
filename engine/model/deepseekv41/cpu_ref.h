@@ -377,6 +377,14 @@ struct DeepseekV41CpuState {
   }
 };
 
+struct Dsv41HostBatchSlot {
+  DeepseekV41CpuState* state = nullptr;
+  std::vector<int> input_ids;
+  Dsv41MoeRoute moe_route{};
+  std::vector<float>* out_dspark_taps = nullptr;
+  DeepseekV41CpuState::VerifyStepTrace* out_trace = nullptr;
+};
+
 class DeepseekV41CpuModel {
  public:
   explicit DeepseekV41CpuModel(DeepseekV41HostWeights weights, int max_seq_len = 0, bool simulate_act_quant = true)
@@ -610,6 +618,240 @@ class DeepseekV41CpuModel {
                        /*round_out_bf16=*/false);
     }
     return logits;
+  }
+
+  // Layer-by-layer cross-slot batched forward across C >= 1 independent slots.
+  // Returns [C] host logit vectors ([rows_b * vocab_size] if full_logits, else [vocab_size] per slot).
+  std::vector<std::vector<float>> BatchedForward(const std::vector<Dsv41HostBatchSlot>& slots,
+                                                 bool full_logits = true) const {
+    const DeepseekV41Geometry& g = w_.cfg.geom;
+    if (slots.empty()) throw std::invalid_argument("deepseek_v41 cpu_ref: empty batch slots");
+    const size_t C = slots.size();
+    if (C == 1u) {
+      const auto& s = slots[0];
+      if (!s.state) throw std::invalid_argument("deepseek_v41 cpu_ref: null slot state");
+      return {Forward(s.input_ids, *s.state, full_logits, nullptr, s.out_dspark_taps, s.out_trace, s.moe_route)};
+    }
+
+    // Validate all slots and reject duplicate state pointers before mutating any state.
+    std::vector<int> row_off(C, 0);
+    std::vector<int> row_cnt(C, 0);
+    std::vector<int> start_pos(C, 0);
+    std::vector<Dsv41MoeRoute> eff_routes(C);
+    int total_rows = 0;
+    for (size_t b = 0; b < C; ++b) {
+      const auto& s = slots[b];
+      if (!s.state) throw std::invalid_argument("deepseek_v41 cpu_ref: null slot state");
+      for (size_t prev = 0; prev < b; ++prev) {
+        if (slots[prev].state == s.state) {
+          throw std::invalid_argument("deepseek_v41 cpu_ref: duplicate state pointer in batch");
+        }
+      }
+      if (s.input_ids.empty()) throw std::invalid_argument("deepseek_v41 cpu_ref: empty slot input_ids");
+      if (s.moe_route.top_k < 0 || s.moe_route.top_k > g.MaxRouteK()) {
+        throw std::invalid_argument("deepseek_v41 cpu_ref: moe_route top_k out of range");
+      }
+      const int sp = s.state->pos;
+      if (sp < 0 || sp > s.state->max_seq_len || sp > max_seq_len_ ||
+          s.input_ids.size() > static_cast<size_t>(s.state->max_seq_len - sp) ||
+          s.input_ids.size() > static_cast<size_t>(max_seq_len_ - sp)) {
+        throw std::out_of_range("deepseek_v41 cpu_ref: slot sequence exceeds max_seq_len");
+      }
+      const int n = static_cast<int>(s.input_ids.size());
+      if (n > std::numeric_limits<int>::max() - total_rows) {
+        throw std::overflow_error("deepseek_v41 cpu_ref: batch total_rows overflow");
+      }
+      for (int tok : s.input_ids) {
+        if (tok < 0 || tok >= g.vocab_size) throw std::out_of_range("deepseek_v41 cpu_ref: token id out of vocab range");
+      }
+      row_off[b] = total_rows;
+      row_cnt[b] = n;
+      start_pos[b] = sp;
+      eff_routes[b] = g.ResolveMoeRoute(s.moe_route);
+      total_rows += n;
+    }
+
+    // 0. Capture rollback traces and compute per-slot Engram hashes into one packed table.
+    const int n_eng_layers = static_cast<int>(w_.cfg.engram_layer_ids.size());
+    const int n_eng_cols = g.EngramHashCols();
+    std::vector<int64_t> all_engram_hashes;
+    if (n_eng_layers > 0) {
+      all_engram_hashes.reserve(static_cast<size_t>(total_rows) * static_cast<size_t>(n_eng_layers * n_eng_cols));
+    }
+    const int n_dspark_taps = static_cast<int>(w_.cfg.dspark_target_layer_ids.size());
+    const size_t n_src = w_.cfg.kv_source_layer_ids.size();
+
+    for (size_t b = 0; b < C; ++b) {
+      const auto& s = slots[b];
+      const int n = row_cnt[b];
+      if (s.out_trace != nullptr) {
+        s.out_trace->saved_pos = start_pos[b];
+        s.out_trace->steps = n;
+        s.out_trace->init_window_kv = s.state->window_kv_cache;
+        s.out_trace->init_comp_kv = s.state->comp_kv_state;
+        s.out_trace->init_comp_sc = s.state->comp_score_state;
+        s.out_trace->step_win_write.assign(static_cast<size_t>(g.num_hidden_layers),
+                                           std::vector<std::vector<float>>(static_cast<size_t>(n)));
+        s.out_trace->step_comp_kv.assign(n_src, std::vector<std::vector<float>>(static_cast<size_t>(n)));
+        s.out_trace->step_comp_sc.assign(n_src, std::vector<std::vector<float>>(static_cast<size_t>(n)));
+        s.out_trace->saved_engram_cache = s.state->engram_hash.Cache();
+      }
+      if (n_eng_layers > 0) {
+        const auto h_b = s.state->engram_hash.ComputeHashes(s.input_ids, start_pos[b], nullptr);
+        all_engram_hashes.insert(all_engram_hashes.end(), h_b.begin(), h_b.end());
+      }
+      if (s.out_trace != nullptr) {
+        s.out_trace->post_engram_cache = s.state->engram_hash.Cache();
+      }
+      if (s.out_dspark_taps != nullptr) {
+        s.out_dspark_taps->assign(
+            static_cast<size_t>(n) * static_cast<size_t>(std::max(1, n_dspark_taps) * g.hidden_size), 0.0f);
+      }
+    }
+
+    // 1. Pack token embeddings + expand to 4 HC streams [total_rows, HC, H].
+    const int H = g.hidden_size;
+    const int HC = g.hc_mult;
+    std::vector<float> h(static_cast<size_t>(total_rows) * static_cast<size_t>(HC * H), 0.0f);
+    std::vector<Dsv41MoeRoute> row_routes(static_cast<size_t>(total_rows));
+    for (size_t b = 0; b < C; ++b) {
+      for (int t = 0; t < row_cnt[b]; ++t) {
+        const int r = row_off[b] + t;
+        row_routes[static_cast<size_t>(r)] = eff_routes[b];
+        const int tok = slots[b].input_ids[static_cast<size_t>(t)];
+        const float* emb = w_.embed_f32.data() + static_cast<size_t>(tok) * static_cast<size_t>(H);
+        for (int c = 0; c < HC; ++c) {
+          float* dst = h.data() + (static_cast<size_t>(r) * static_cast<size_t>(HC) + static_cast<size_t>(c)) *
+                                      static_cast<size_t>(H);
+          for (int d = 0; d < H; ++d) dst[d] = RoundBf16(emb[d]);
+        }
+      }
+    }
+
+    std::vector<float> pre_mix(static_cast<size_t>(total_rows) * static_cast<size_t>(HC), 0.0f);
+    for (int r = 0; r < total_rows; ++r) pre_mix[static_cast<size_t>(r) * static_cast<size_t>(HC)] = 1.0f;
+
+    std::vector<int> shared_kv_src_slot(C, -1);
+    std::vector<std::vector<std::vector<int>>> shared_topk_idxs(C);
+    std::vector<std::vector<std::vector<uint8_t>>> shared_candidates(C);
+    for (size_t b = 0; b < C; ++b) {
+      shared_topk_idxs[b].resize(static_cast<size_t>(row_cnt[b]));
+      shared_candidates[b].resize(static_cast<size_t>(row_cnt[b]));
+    }
+
+    std::vector<float> attn_pre(static_cast<size_t>(total_rows) * static_cast<size_t>(HC));
+    std::vector<float> attn_post(static_cast<size_t>(total_rows) * static_cast<size_t>(HC));
+    std::vector<float> attn_comb(static_cast<size_t>(total_rows) * static_cast<size_t>(HC * HC));
+    std::vector<float> ffn_pre(static_cast<size_t>(total_rows) * static_cast<size_t>(HC));
+    std::vector<float> ffn_post(static_cast<size_t>(total_rows) * static_cast<size_t>(HC));
+    std::vector<float> ffn_comb(static_cast<size_t>(total_rows) * static_cast<size_t>(HC * HC));
+    std::vector<float> sub_in(static_cast<size_t>(total_rows) * static_cast<size_t>(H));
+    std::vector<float> sub_out(static_cast<size_t>(total_rows) * static_cast<size_t>(H));
+    std::vector<float> next_h(h.size());
+
+    // 2. Run all backbone layers across the packed cross-slot batch.
+    for (int l = 0; l < g.num_hidden_layers; ++l) {
+      const HostLayer& layer = w_.layers[static_cast<size_t>(l)];
+
+      if (layer.has_engram) {
+        RunEngramLayer(layer, all_engram_hashes, total_rows, nullptr, h);
+      }
+
+      if (n_dspark_taps > 0) {
+        for (int ti = 0; ti < n_dspark_taps; ++ti) {
+          if (w_.cfg.dspark_target_layer_ids[static_cast<size_t>(ti)] == l) {
+            const float inv_hc = 1.0f / static_cast<float>(HC);
+            for (size_t b = 0; b < C; ++b) {
+              if (slots[b].out_dspark_taps == nullptr) continue;
+              for (int t = 0; t < row_cnt[b]; ++t) {
+                const int r = row_off[b] + t;
+                const float* hr = h.data() + static_cast<size_t>(r) * static_cast<size_t>(HC * H);
+                float* dst_tap = slots[b].out_dspark_taps->data() +
+                                 (static_cast<size_t>(t) * static_cast<size_t>(n_dspark_taps) +
+                                  static_cast<size_t>(ti)) *
+                                     static_cast<size_t>(H);
+                for (int d = 0; d < H; ++d) {
+                  float acc = 0.0f;
+                  for (int c = 0; c < HC; ++c) acc += hr[static_cast<size_t>(c * H + d)];
+                  dst_tap[d] = RoundBf16(acc * inv_hc);
+                }
+              }
+            }
+          }
+        }
+      }
+
+      // Attention sub-block: packed HC mixes + pre-norm, per-slot KV/indexer/attention, packed HC post.
+      for (int r = 0; r < total_rows; ++r) {
+        const float* hr = h.data() + static_cast<size_t>(r) * static_cast<size_t>(HC * H);
+        HcMixes(hr, layer.hc_attn_fn.data(), layer.hc_attn_scale.data(), layer.hc_attn_base.data(), HC, H,
+                g.hc_sinkhorn_iters, g.hc_eps, g.rms_norm_eps,
+                attn_pre.data() + static_cast<size_t>(r * HC), attn_post.data() + static_cast<size_t>(r * HC),
+                attn_comb.data() + static_cast<size_t>(r * HC * HC));
+        float* x_r = sub_in.data() + static_cast<size_t>(r * H);
+        HcPre(hr, pre_mix.data() + static_cast<size_t>(r * HC), HC, H, x_r);
+        RmsNormBf16(x_r, layer.attn_norm.data(), H, g.rms_norm_eps, x_r);
+      }
+      for (size_t b = 0; b < C; ++b) {
+        const size_t off_el = static_cast<size_t>(row_off[b]) * static_cast<size_t>(H);
+        const size_t cnt_el = static_cast<size_t>(row_cnt[b]) * static_cast<size_t>(H);
+        std::vector<float> slot_in(sub_in.begin() + static_cast<ptrdiff_t>(off_el),
+                                   sub_in.begin() + static_cast<ptrdiff_t>(off_el + cnt_el));
+        std::vector<float> slot_out(cnt_el, 0.0f);
+        RunAttentionLayer(layer, slot_in, start_pos[b], row_cnt[b], *slots[b].state, shared_kv_src_slot[b],
+                          shared_topk_idxs[b], shared_candidates[b], slot_out, slots[b].out_trace);
+        std::copy(slot_out.begin(), slot_out.end(), sub_out.begin() + static_cast<ptrdiff_t>(off_el));
+      }
+      for (int r = 0; r < total_rows; ++r) {
+        HcPost(sub_out.data() + static_cast<size_t>(r * H), h.data() + static_cast<size_t>(r * HC * H),
+               attn_post.data() + static_cast<size_t>(r * HC), attn_comb.data() + static_cast<size_t>(r * HC * HC), HC,
+               H, next_h.data() + static_cast<size_t>(r * HC * H));
+      }
+      h.swap(next_h);
+
+      // MoE FFN sub-block: packed HC mixes + pre-norm, per-row routed MoE (supports heterogeneous routes!), packed HC post.
+      for (int r = 0; r < total_rows; ++r) {
+        const float* hr = h.data() + static_cast<size_t>(r * HC * H);
+        HcMixes(hr, layer.hc_ffn_fn.data(), layer.hc_ffn_scale.data(), layer.hc_ffn_base.data(), HC, H,
+                g.hc_sinkhorn_iters, g.hc_eps, g.rms_norm_eps,
+                ffn_pre.data() + static_cast<size_t>(r * HC), ffn_post.data() + static_cast<size_t>(r * HC),
+                ffn_comb.data() + static_cast<size_t>(r * HC * HC));
+        float* x_r = sub_in.data() + static_cast<size_t>(r * H);
+        HcPre(hr, attn_pre.data() + static_cast<size_t>(r * HC), HC, H, x_r);
+        RmsNormBf16(x_r, layer.ffn_norm.data(), H, g.rms_norm_eps, x_r);
+      }
+      RunMoeLayerPerRow(layer, sub_in, total_rows, nullptr, row_routes.data(), sub_out);
+      for (int r = 0; r < total_rows; ++r) {
+        HcPost(sub_out.data() + static_cast<size_t>(r * H), h.data() + static_cast<size_t>(r * HC * H),
+               ffn_post.data() + static_cast<size_t>(r * HC), ffn_comb.data() + static_cast<size_t>(r * HC * HC), HC, H,
+               next_h.data() + static_cast<size_t>(r * HC * H));
+      }
+      h.swap(next_h);
+      pre_mix.swap(ffn_pre);
+    }
+
+    for (size_t b = 0; b < C; ++b) slots[b].state->pos = start_pos[b] + row_cnt[b];
+
+    // 3. Final collapse -> norm -> head per slot.
+    std::vector<std::vector<float>> out_logits(C);
+    std::vector<float> collapsed(static_cast<size_t>(H));
+    std::vector<float> normed(static_cast<size_t>(H));
+    for (size_t b = 0; b < C; ++b) {
+      const int n = row_cnt[b];
+      const int out_rows = full_logits ? n : 1;
+      const int t0 = full_logits ? 0 : (n - 1);
+      out_logits[b].assign(static_cast<size_t>(out_rows) * static_cast<size_t>(g.vocab_size), 0.0f);
+      for (int i = 0; i < out_rows; ++i) {
+        const int r = row_off[b] + t0 + i;
+        HcPre(h.data() + static_cast<size_t>(r * HC * H), pre_mix.data() + static_cast<size_t>(r * HC), HC, H,
+              collapsed.data());
+        RmsNormBf16(collapsed.data(), w_.norm_weight.data(), H, g.rms_norm_eps, normed.data());
+        w_.head.ApplyRow(normed.data(),
+                         out_logits[b].data() + static_cast<size_t>(i) * static_cast<size_t>(g.vocab_size),
+                         /*round_out_bf16=*/false);
+      }
+    }
+    return out_logits;
   }
 
  private:
@@ -1011,15 +1253,18 @@ class DeepseekV41CpuModel {
 
   void RunMoeLayer(const HostLayer& layer, const std::vector<float>& x, int seqlen,
                    const std::vector<uint8_t>* image_mask, Dsv41MoeRoute route, std::vector<float>& out) const {
+    std::vector<Dsv41MoeRoute> routes(static_cast<size_t>(seqlen), route);
+    RunMoeLayerPerRow(layer, x, seqlen, image_mask, routes.data(), out);
+  }
+
+  void RunMoeLayerPerRow(const HostLayer& layer, const std::vector<float>& x, int seqlen,
+                         const std::vector<uint8_t>* image_mask, const Dsv41MoeRoute* row_routes,
+                         std::vector<float>& out) const {
     const DeepseekV41Geometry& g = w_.cfg.geom;
     const int H = g.hidden_size;
     const int I = g.moe_intermediate_size;
     const int E = g.n_routed_experts;
     const int native_k = g.num_experts_per_tok;
-    const int K = route.top_k > 0 ? route.top_k : native_k;
-    const int denom_k = route.alpha_norm ? native_k : K;
-    const int select_k = std::max(K, denom_k);
-    const bool do_norm = g.norm_topk_prob && (native_k > 1 || denom_k > 1);
 
     const int buf_I = std::max(I, I * std::max(1, g.n_shared_experts));
     std::vector<float> logits(static_cast<size_t>(E));
@@ -1053,6 +1298,12 @@ class DeepseekV41CpuModel {
     };
 
     for (int t = 0; t < seqlen; ++t) {
+      const Dsv41MoeRoute route = row_routes[t];
+      const int K = route.top_k > 0 ? route.top_k : native_k;
+      const int denom_k = route.alpha_norm ? native_k : K;
+      const int select_k = std::max(K, denom_k);
+      const bool do_norm = g.norm_topk_prob && (native_k > 1 || denom_k > 1);
+
       const float* xt = x.data() + static_cast<size_t>(t) * static_cast<size_t>(H);
       layer.gate_proj.ApplyRow(xt, logits.data(), /*round_out_bf16=*/false);
       if (g.gate_temp != 1.0f) {
@@ -1133,5 +1384,28 @@ class DeepseekV41CpuModel {
   RopeTable rope_sliding_;
   RopeTable rope_compress_;
 };
+
+// Convenience reference helpers for cross-slot batched AR decode and batched speculative verify.
+inline std::vector<std::vector<float>> RunDsv41BatchedDecodeRef(
+    const DeepseekV41CpuModel& model, const std::vector<DeepseekV41CpuState*>& states, const std::vector<int>& tokens,
+    const std::vector<Dsv41MoeRoute>& routes = {}, std::vector<std::vector<float>>* out_taps = nullptr) {
+  if (states.size() != tokens.size() || (!routes.empty() && routes.size() != states.size())) {
+    throw std::invalid_argument("deepseek_v41 cpu_ref: RunDsv41BatchedDecodeRef size mismatch");
+  }
+  if (out_taps != nullptr) out_taps->assign(states.size(), {});
+  std::vector<Dsv41HostBatchSlot> slots(states.size());
+  for (size_t b = 0; b < states.size(); ++b) {
+    slots[b].state = states[b];
+    slots[b].input_ids = {tokens[b]};
+    slots[b].moe_route = routes.empty() ? Dsv41MoeRoute{} : routes[b];
+    slots[b].out_dspark_taps = out_taps ? &(*out_taps)[b] : nullptr;
+  }
+  return model.BatchedForward(slots, /*full_logits=*/false);
+}
+
+inline std::vector<std::vector<float>> RunDsv41BatchedVerifyRef(const DeepseekV41CpuModel& model,
+                                                                const std::vector<Dsv41HostBatchSlot>& slots) {
+  return model.BatchedForward(slots, /*full_logits=*/true);
+}
 
 }  // namespace crucible::deepseekv41

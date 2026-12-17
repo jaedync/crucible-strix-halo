@@ -178,6 +178,12 @@ struct DsparkProposal {
   int confidence_keep_len = 0;      // longest prefix >= threshold
 };
 
+struct Dsv41HostDsparkUpdateSlot {
+  DeepseekV41DsparkCpuState* state = nullptr;
+  const std::vector<float>* target_taps = nullptr;
+  int n_rows = 0;
+};
+
 // Pure-host DSpark 3-layer speculative drafter matching DeepSeek-V4.1-Flash reference (DSparkAttention +
 // DSparkInputLayer + markov_head + confidence_head).
 class DeepseekV41DsparkCpuModel {
@@ -444,6 +450,51 @@ class DeepseekV41DsparkCpuModel {
       prop.confidences.resize(static_cast<size_t>(k_cap));
     }
     return prop;
+  }
+
+  void UpdateKvFromTargetBatched(const std::vector<Dsv41HostDsparkUpdateSlot>& slots) const {
+    if (!d_.loaded || slots.empty()) return;
+    const DeepseekV41Config& cfg = trunk_.Config();
+    const DeepseekV41Geometry& g = cfg.geom;
+    const int n_taps = std::max<int>(1, static_cast<int>(cfg.dspark_target_layer_ids.size()));
+    for (size_t b = 0; b < slots.size(); ++b) {
+      const auto& s = slots[b];
+      if (!s.state) throw std::invalid_argument("deepseek_v41 dspark: null state in batched KV update");
+      for (size_t prev = 0; prev < b; ++prev) {
+        if (slots[prev].state == s.state) {
+          throw std::invalid_argument("deepseek_v41 dspark: duplicate state pointer in batched KV update");
+        }
+      }
+      if (s.n_rows < 0) throw std::invalid_argument("deepseek_v41 dspark: negative n_rows in batched KV update");
+      if (s.n_rows == 0) continue;
+      if (!s.target_taps ||
+          s.target_taps->size() < static_cast<size_t>(s.n_rows) * static_cast<size_t>(n_taps * g.hidden_size)) {
+        throw std::invalid_argument("deepseek_v41 dspark: target_taps buffer too small");
+      }
+      if (s.state->pos < 0 || s.state->pos > trunk_.MaxSeqLen() || s.n_rows > trunk_.MaxSeqLen() - s.state->pos) {
+        throw std::out_of_range("deepseek_v41 dspark: UpdateKvFromTargetBatched exceeds max_seq_len");
+      }
+    }
+    for (const auto& s : slots) {
+      if (s.n_rows > 0) UpdateKvFromTarget(*s.target_taps, s.n_rows, *s.state);
+    }
+  }
+
+  std::vector<DsparkProposal> ProposeBlockBatch(const std::vector<int>& seed_tokens,
+                                                const std::vector<const DeepseekV41DsparkCpuState*>& states,
+                                                const std::vector<int>& max_drafts, float conf_threshold = 0.5f,
+                                                bool exact_mode = false) const {
+    if (seed_tokens.size() != states.size() || seed_tokens.size() != max_drafts.size()) {
+      throw std::invalid_argument("deepseek_v41 dspark: ProposeBlockBatch argument size mismatch");
+    }
+    const size_t C = seed_tokens.size();
+    std::vector<DsparkProposal> out(C);
+    if (!d_.loaded || C == 0u) return out;
+    for (size_t b = 0; b < C; ++b) {
+      if (!states[b]) throw std::invalid_argument("deepseek_v41 dspark: null state in ProposeBlockBatch");
+      out[b] = ProposeBlock(seed_tokens[b], *states[b], max_drafts[b], conf_threshold, exact_mode);
+    }
+    return out;
   }
 
  private:

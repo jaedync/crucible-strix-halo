@@ -64,6 +64,55 @@ __global__ void __launch_bounds__(256) Dsv41SplitScoreKernel(
   }
 }
 
+// Multi-slot batched split-score kernel feeding unchanged Dsv41SplitSoftmaxKernel and Dsv41SplitValueKernel.
+__global__ void __launch_bounds__(256) Dsv41BatchedSplitScoreKernel(
+    const float* __restrict__ q, const float* __restrict__ win_base, Dsv41BatchedAttnArgs args, bool native,
+    const int* __restrict__ indices, int heads, int idx_stride, float scale, float* __restrict__ scores,
+    uint16_t* __restrict__ values) {
+  const int row = blockIdx.z, group = blockIdx.y, tile = blockIdx.x;
+  const int b = static_cast<int>(args.row_slot[row]);
+  const float* win = win_base + static_cast<size_t>(args.win_bank_off[b]) * 512u;
+  const int win_len = args.win_bank_len[b];
+  const Dsv41KvBank comp(args.comp_data[b], native);
+  const int row_count = args.win_k[b] + args.comp_k[b];
+  const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+  const int part = warp >> 1, col = (warp & 1) * 16 + (lane & 15);
+  const int j = tile * 32 + col;
+  const int key = j < row_count ? indices[row * idx_stride + j] : -1;
+  const int qt = (row * heads + group * 16 + (lane & 15)) * 512 + part * 128;
+  Dsv41Acc8 acc = {};
+  __shared__ float partial[4][16][32];
+#pragma unroll
+  for (int k = 0; k < 128; k += 16) {
+    const auto a = Dsv41ReadBf16(q + qt + k);
+    const int d = part * 128 + k;
+    Dsv41B16 bv = {};
+    if (key >= 0 && key < win_len) bv = Dsv41ReadBf16(win + key * 512 + d);
+    if (key >= win_len) {
+      const uint4 lo = comp.Load8(key - win_len, d);
+      const uint4 hi = comp.Load8(key - win_len, d + 8);
+      __builtin_memcpy(&bv, &lo, sizeof(lo));
+      __builtin_memcpy(reinterpret_cast<char*>(&bv) + sizeof(lo), &hi, sizeof(hi));
+    }
+    acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, bv, acc);
+    const int v = ((row * gridDim.x + tile) * 2 + (warp & 1)) * 512 + d;
+    if (lane < 16) {
+      for (int i = group; i < 16; i += gridDim.y) values[(v + i) * 16 + lane] = bv[i];
+    }
+  }
+#pragma unroll
+  for (int i = 0; i < 8; ++i) partial[part][2 * i + (lane >> 4)][col] = acc[i];
+  __syncthreads();
+  const int h = tid >> 5;
+  const int pos = tile * 32 + lane;
+  const bool valid = pos < row_count && indices[row * idx_stride + pos] >= 0;
+#pragma unroll
+  for (int i = h; i < 16; i += 8) {
+    const float s = partial[0][i][lane] + partial[1][i][lane] + partial[2][i][lane] + partial[3][i][lane];
+    scores[((row * heads + group * 16 + i) * gridDim.x + tile) * 32 + lane] = valid ? s * scale : -INFINITY;
+  }
+}
+
 // Per-head state stays in registers. The sink contributes once, before the first tile.
 __global__ void __launch_bounds__(128) Dsv41SplitSoftmaxKernel(
     const float* __restrict__ scores, const float* __restrict__ sink, int heads, int tiles,

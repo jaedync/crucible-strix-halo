@@ -1027,8 +1027,8 @@ struct Dsv41KvBank {
   const uint8_t* data;
   bool native;
 
-  Dsv41KvBank(const uint8_t* p, bool packed) : data(p), native(packed) {}
-  Dsv41KvBank(const uint16_t* p) : data(reinterpret_cast<const uint8_t*>(p)), native(false) {}
+  __host__ __device__ Dsv41KvBank(const uint8_t* p, bool packed) : data(p), native(packed) {}
+  __host__ __device__ Dsv41KvBank(const uint16_t* p) : data(reinterpret_cast<const uint8_t*>(p)), native(false) {}
 
   template <bool Index>
   __device__ __forceinline__ float Load(int row, int width, int d) const {
@@ -3655,6 +3655,882 @@ __global__ void __launch_bounds__(64)
 Dsv41SigmoidInplaceKernel(float* __restrict__ x, int n) {
   const int i = static_cast<int>(blockIdx.x) * 64 + static_cast<int>(threadIdx.x);
   if (i < n) x[i] = 1.0f / (1.0f + __expf(-x[i]));
+}
+
+// ---------------------------------------------------------------------------
+// 11. Cross-Slot Batched Decode & Batched DSpark Kernels (C = 1..8, 0 Extra GPU Bytes)
+// ---------------------------------------------------------------------------
+
+inline constexpr int kDsv41MaxBatchSlots = 8;
+inline constexpr int kDsv41MaxBatchRows = 64;
+
+struct Dsv41RowMoeRouteArgs {
+  uint8_t topk[kDsv41MaxBatchRows];
+  uint8_t denom_k[kDsv41MaxBatchRows];
+  uint8_t do_norm[kDsv41MaxBatchRows];
+};
+
+struct Dsv41BatchedWindowArgs {
+  uint8_t* ring[kDsv41MaxBatchSlots];
+  uint8_t* steps[kDsv41MaxBatchSlots];
+  int start_pos[kDsv41MaxBatchSlots];
+  int row_off[kDsv41MaxBatchSlots];
+  int row_cnt[kDsv41MaxBatchSlots];
+  int prev_len[kDsv41MaxBatchSlots];
+  int win_bank_off[kDsv41MaxBatchSlots];
+  uint8_t win_mode[kDsv41MaxBatchSlots];
+  uint8_t row_slot[kDsv41MaxBatchRows];
+};
+
+struct Dsv41BatchedCompStepArgs {
+  float* kv_st[kDsv41MaxBatchSlots];
+  float* sc_st[kDsv41MaxBatchSlots];
+  float* step_kv[kDsv41MaxBatchSlots];
+  float* step_sc[kDsv41MaxBatchSlots];
+  int start_pos[kDsv41MaxBatchSlots];
+  int row_off[kDsv41MaxBatchSlots];
+  int row_cnt[kDsv41MaxBatchSlots];
+  int grp_off[kDsv41MaxBatchSlots];
+};
+
+struct Dsv41BatchedStoreKeyArgs {
+  uint8_t* dst_base[kDsv41MaxBatchSlots];
+  int grp_idx[kDsv41MaxBatchRows];
+  uint8_t grp_slot[kDsv41MaxBatchRows];
+};
+
+struct Dsv41BatchedAttnArgs {
+  const uint8_t* comp_data[kDsv41MaxBatchSlots];
+  int win_bank_off[kDsv41MaxBatchSlots];
+  int win_bank_len[kDsv41MaxBatchSlots];
+  int win_k[kDsv41MaxBatchSlots];
+  int comp_k[kDsv41MaxBatchSlots];
+  int start_pos[kDsv41MaxBatchSlots];
+  int row_off[kDsv41MaxBatchSlots];
+  uint8_t win_mode[kDsv41MaxBatchSlots];
+  uint8_t row_slot[kDsv41MaxBatchRows];
+};
+
+struct Dsv41GatherRowsArgs {
+  uint8_t src_row[kDsv41MaxBatchRows];
+};
+
+// Per-row heterogeneous MoE gate supporting mixed (think_moe_top_k, alpha_norm) across slots in one batch.
+// Writes -1 / 0.0f into unused trailing ranks [row_topk .. batch_topk-1] so downstream MoE kernels skip them.
+__global__ void __launch_bounds__(256)
+Dsv41MoeGateMixedKernel(const float* __restrict__ logits, const float* __restrict__ bias,
+                        const float* __restrict__ bias_vl, const uint8_t* __restrict__ image_mask, int rows,
+                        int n_experts, int batch_topk, Dsv41RowMoeRouteArgs routes, int row_offset, float gate_temp,
+                        float route_scale, int scoring_mode, int* __restrict__ out_indices,
+                        float* __restrict__ out_weights) {
+  const int row = static_cast<int>(blockIdx.x);
+  if (row >= rows || row_offset + row >= kDsv41MaxBatchRows || n_experts <= 0 || n_experts > 512 || batch_topk <= 0 ||
+      batch_topk > n_experts || !(gate_temp > 0.0f)) {
+    return;
+  }
+  const int row_topk = static_cast<int>(routes.topk[row_offset + row]);
+  const int eff_denom = static_cast<int>(routes.denom_k[row_offset + row]);
+  const int norm_topk_prob = static_cast<int>(routes.do_norm[row_offset + row]);
+  if (row_topk <= 0 || row_topk > batch_topk || eff_denom <= 0 || eff_denom > n_experts) return;
+
+  __shared__ float s_scores[512];
+  __shared__ float s_sel[512];
+  __shared__ uint8_t s_used[512];
+  __shared__ int s_best_idx[8];
+  __shared__ float s_best_val[8];
+
+  const float* lr = logits + static_cast<size_t>(row) * static_cast<size_t>(n_experts);
+  const bool use_vl = (image_mask != nullptr && image_mask[row] != 0u && bias_vl != nullptr);
+  const float* br = use_vl ? bias_vl : bias;
+  const float inv_temp = 1.0f / gate_temp;
+
+  if (scoring_mode == 2) {
+    float lmax = -INFINITY;
+    for (int e = static_cast<int>(threadIdx.x); e < n_experts; e += 256) {
+      const float z = lr[e] * inv_temp;
+      if (!isnan(z)) lmax = fmaxf(lmax, z);
+    }
+    const int lane0 = threadIdx.x & 31;
+    const int wave0 = threadIdx.x >> 5;
+    lmax = Dsv41WaveMax(lmax);
+    if (lane0 == 0) s_best_val[wave0] = lmax;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+      float gm = -INFINITY;
+      for (int w = 0; w < 8; ++w) gm = fmaxf(gm, s_best_val[w]);
+      s_best_val[0] = gm;
+    }
+    __syncthreads();
+    const float gmax = s_best_val[0];
+    float lsum = 0.0f;
+    for (int e = static_cast<int>(threadIdx.x); e < n_experts; e += 256) {
+      const float z = lr[e] * inv_temp;
+      const float ex = isnan(z) ? 0.0f : __expf(z - gmax);
+      s_scores[e] = ex;
+      lsum += ex;
+    }
+    const float inv_s = 1.0f / (Dsv41BlockSum256(lsum, s_best_val) + 1e-20f);
+    for (int e = static_cast<int>(threadIdx.x); e < n_experts; e += 256) {
+      const float sc = s_scores[e] * inv_s;
+      s_scores[e] = sc;
+      s_sel[e] = sc + br[e];
+      s_used[e] = 0u;
+    }
+  } else {
+    for (int e = static_cast<int>(threadIdx.x); e < n_experts; e += 256) {
+      const float z = lr[e] * inv_temp;
+      float sc = 0.0f;
+      if (scoring_mode == 1) {
+        sc = 1.0f / (1.0f + __expf(-z));
+      } else {
+        const float sp = (z > 20.0f) ? z : log1pf(__expf(z));
+        sc = sqrtf(fmaxf(sp, 0.0f));
+      }
+      s_scores[e] = sc;
+      s_sel[e] = sc + br[e];
+      s_used[e] = 0u;
+    }
+  }
+  __syncthreads();
+
+  const int lane = threadIdx.x & 31;
+  const int wave = threadIdx.x >> 5;
+  int* dst_idx = out_indices + static_cast<size_t>(row) * static_cast<size_t>(batch_topk);
+  float* dst_w = out_weights + static_cast<size_t>(row) * static_cast<size_t>(batch_topk);
+
+  const int select_k = (row_topk > eff_denom) ? row_topk : eff_denom;
+  float wsum = 0.0f;
+  for (int k = 0; k < select_k; ++k) {
+    float best_v = -INFINITY;
+    int best_e = n_experts;
+    for (int e = static_cast<int>(threadIdx.x); e < n_experts; e += 256) {
+      if (s_used[e] != 0u) continue;
+      const float v = s_sel[e];
+      if (isnan(v)) continue;
+      if (best_e >= n_experts || v > best_v || (v == best_v && e < best_e)) {
+        best_v = v;
+        best_e = e;
+      }
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+      const float ov = __shfl_xor(best_v, off);
+      const int oe = __shfl_xor(best_e, off);
+      if (oe < n_experts && (best_e >= n_experts || ov > best_v || (ov == best_v && oe < best_e))) {
+        best_v = ov;
+        best_e = oe;
+      }
+    }
+    if (lane == 0) {
+      s_best_val[wave] = best_v;
+      s_best_idx[wave] = best_e;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+      float gv = -INFINITY;
+      int ge = n_experts;
+      for (int w = 0; w < 8; ++w) {
+        if (s_best_idx[w] < n_experts &&
+            (ge >= n_experts || s_best_val[w] > gv || (s_best_val[w] == gv && s_best_idx[w] < ge))) {
+          gv = s_best_val[w];
+          ge = s_best_idx[w];
+        }
+      }
+      if (ge < n_experts) {
+        const float raw_w = s_scores[ge];
+        if (k < row_topk) {
+          dst_idx[k] = ge;
+          dst_w[k] = raw_w;
+        }
+        if (k < eff_denom) wsum += raw_w;
+        s_used[ge] = 1u;
+      } else if (k < row_topk) {
+        dst_idx[k] = -1;
+        dst_w[k] = 0.0f;
+      }
+    }
+    __syncthreads();
+  }
+  if (threadIdx.x == 0) {
+    const float inv = norm_topk_prob ? (route_scale / (wsum + 1e-20f)) : route_scale;
+    for (int k = 0; k < row_topk; ++k) dst_w[k] *= inv;
+    for (int k = row_topk; k < batch_topk; ++k) {
+      dst_idx[k] = -1;
+      dst_w[k] = 0.0f;
+    }
+  }
+}
+
+__global__ void __launch_bounds__(256)
+Dsv41MoeReduceAddMixedKernel(const float* __restrict__ exp_out, const float* __restrict__ shared_out, int rows,
+                             int batch_topk, Dsv41RowMoeRouteArgs routes, int row_offset, int dim, int round_bf16,
+                             float* __restrict__ out) {
+  const int d = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+  if (d >= dim) return;
+  for (int row = static_cast<int>(blockIdx.y); row < rows; row += static_cast<int>(gridDim.y)) {
+    if (row_offset + row >= kDsv41MaxBatchRows) continue;
+    const int rk = static_cast<int>(routes.topk[row_offset + row]);
+    float acc = 0.0f;
+    for (int k = 0; k < rk; ++k) {
+      acc += exp_out[(static_cast<size_t>(row) * static_cast<size_t>(batch_topk) + k) * static_cast<size_t>(dim) + d];
+    }
+    if (shared_out != nullptr) acc += shared_out[static_cast<size_t>(row) * static_cast<size_t>(dim) + d];
+    out[static_cast<size_t>(row) * static_cast<size_t>(dim) + d] = round_bf16 ? Dsv41RoundBf16(acc) : acc;
+  }
+}
+
+// Coalesced multi-slot sliding-window ring unpack (phase 0: win_mode 2/3 before write; phase 1: win_mode 1 after write).
+__global__ void __launch_bounds__(256)
+Dsv41BatchedWindowRingCopyKernel(Dsv41BatchedWindowArgs args, int n_slots, int window_size, int width,
+                                 float* __restrict__ bank, bool native, int phase) {
+  const int b = static_cast<int>(blockIdx.y);
+  if (b >= n_slots) return;
+  const uint8_t wm = args.win_mode[b];
+  int copy_len = 0;
+  int sp = 0;
+  if (phase == 0) {
+    if (wm != 2u && wm != 3u) return;
+    copy_len = args.prev_len[b];
+    sp = args.start_pos[b];
+  } else {
+    if (wm != 1u) return;
+    copy_len = window_size;
+    sp = window_size;
+  }
+  const int i = static_cast<int>(blockIdx.x);
+  if (i >= copy_len) return;
+  const int pos = sp - copy_len + i;
+  if (pos < 0) return;
+  const int stride = native ? width + width / 32 : 2 * width;
+  const uint8_t* p = args.ring[b] + static_cast<size_t>(pos % window_size) * static_cast<size_t>(stride);
+  float* dst = bank + static_cast<size_t>(args.win_bank_off[b] + i) * static_cast<size_t>(width);
+  for (int d = static_cast<int>(threadIdx.x); d < width; d += 256) {
+    dst[d] = native ? Dsv41F8E4M3FnToF32(p[d]) * __uint_as_float(unsigned(p[width + d / 32]) << 23)
+                    : Dsv41Bf16BitsToF32(reinterpret_cast<const uint16_t*>(p)[d]);
+  }
+}
+
+// Coalesced multi-slot sliding-window ring write + optional in-place bank copy for win_mode 0 and 2.
+__global__ void __launch_bounds__(256)
+Dsv41BatchedWindowRingWriteKernel(float* __restrict__ cur, Dsv41BatchedWindowArgs args, int total_rows,
+                                  int window_size, int width, bool native, float* __restrict__ bank) {
+  const int r = static_cast<int>(blockIdx.x);
+  if (r >= total_rows) return;
+  const int b = static_cast<int>(args.row_slot[r]);
+  const int t = r - args.row_off[b];
+  const int sp = args.start_pos[b];
+  const int rows = args.row_cnt[b];
+  const int stride = native ? width + width / 32 : 2 * width;
+  uint8_t* out = args.ring[b] + static_cast<size_t>((sp + t) % window_size) * static_cast<size_t>(stride);
+  uint8_t* steps = args.steps[b] ? (args.steps[b] + static_cast<size_t>(t) * static_cast<size_t>(stride)) : nullptr;
+  float* x = cur + static_cast<size_t>(r) * static_cast<size_t>(width);
+  const bool keep = t >= rows - window_size;
+  float* bank_dst = nullptr;
+  if (bank != nullptr) {
+    if (args.win_mode[b] == 0u) {
+      bank_dst = bank + static_cast<size_t>(args.win_bank_off[b] + t) * static_cast<size_t>(width);
+    } else if (args.win_mode[b] == 2u) {
+      bank_dst = bank + static_cast<size_t>(args.win_bank_off[b] + args.prev_len[b] + t) * static_cast<size_t>(width);
+    }
+  }
+  for (int d = static_cast<int>(threadIdx.x); d < width; d += 256) {
+    if (!native) {
+      const float xv = x[d];
+      const uint16_t bits = Dsv41F32ToBf16Bits(xv);
+      if (keep) reinterpret_cast<uint16_t*>(out)[d] = bits;
+      if (steps) reinterpret_cast<uint16_t*>(steps)[d] = bits;
+      if (bank_dst) bank_dst[d] = xv;
+      continue;
+    }
+    const float amax = fmaxf(1e-4f, Dsv41WaveMax(fabsf(x[d])));
+    const float scale = Dsv41FastRoundPow2Scale(amax * (1.0f / 448.0f));
+    const uint8_t v = Dsv41F32ToF8E4M3Fn(fminf(fmaxf(x[d] / scale, -448.f), 448.f));
+    const float qv = Dsv41F8E4M3FnToF32(v) * scale;
+    x[d] = qv;
+    if (bank_dst) bank_dst[d] = qv;
+    if (keep) out[d] = v;
+    if (steps) steps[d] = v;
+    if (!(d & 31)) {
+      const uint8_t e = static_cast<uint8_t>(__float_as_uint(scale) >> 23);
+      if (keep) out[width + d / 32] = e;
+      if (steps) steps[width + d / 32] = e;
+    }
+  }
+}
+
+// Copies packed MTP draft KV rows into each slot's window bank suffix [win_bank_off[b] + prev_len[b] + t].
+__global__ void __launch_bounds__(256)
+Dsv41BatchedCopyRowsToBankKernel(const float* __restrict__ src, Dsv41BatchedWindowArgs args, int total_rows, int width,
+                                 float* __restrict__ bank) {
+  const int r = static_cast<int>(blockIdx.x);
+  if (r >= total_rows) return;
+  const int b = static_cast<int>(args.row_slot[r]);
+  const int t = r - args.row_off[b];
+  const float* sr = src + static_cast<size_t>(r) * static_cast<size_t>(width);
+  float* dst = bank + static_cast<size_t>(args.win_bank_off[b] + args.prev_len[b] + t) * static_cast<size_t>(width);
+  for (int d = static_cast<int>(threadIdx.x); d < width; d += 256) dst[d] = sr[d];
+}
+
+// Coalesced ratio > 1 compressor state update + rollback trace recording + softmax pooling + RMSNorm across C slots.
+__global__ void __launch_bounds__(256)
+Dsv41BatchedCompressorStepKernel(const float* __restrict__ comp_kv_tmp, const float* __restrict__ comp_sc_tmp,
+                                 const float* __restrict__ norm_w, Dsv41BatchedCompStepArgs args, int n_slots,
+                                 int ratio, int head_dim, float eps, int round_bf16, float* __restrict__ out_latents) {
+  const int b = static_cast<int>(blockIdx.x);
+  if (b >= n_slots || ratio <= 1 || head_dim <= 0) return;
+  __shared__ float s_red[8];
+  float* kv_st = args.kv_st[b];
+  float* sc_st = args.sc_st[b];
+  float* step_kv = args.step_kv[b];
+  float* step_sc = args.step_sc[b];
+  const int sp = args.start_pos[b];
+  const int r0 = args.row_off[b];
+  const int cnt = args.row_cnt[b];
+  int out_g = args.grp_off[b];
+  const int st_elems = ratio * head_dim;
+
+  for (int t = 0; t < cnt; ++t) {
+    const int pos = sp + t;
+    const int slot = pos % ratio;
+    const float* kv_in = comp_kv_tmp + static_cast<size_t>(r0 + t) * static_cast<size_t>(head_dim);
+    const float* sc_in = comp_sc_tmp + static_cast<size_t>(r0 + t) * static_cast<size_t>(head_dim);
+    for (int d = static_cast<int>(threadIdx.x); d < head_dim; d += 256) {
+      kv_st[static_cast<size_t>(slot) * static_cast<size_t>(head_dim) + d] = kv_in[d];
+      sc_st[static_cast<size_t>(slot) * static_cast<size_t>(head_dim) + d] = sc_in[d];
+    }
+    __syncthreads();
+    if (step_kv != nullptr && step_sc != nullptr) {
+      float* sk = step_kv + static_cast<size_t>(t) * static_cast<size_t>(st_elems);
+      float* ss = step_sc + static_cast<size_t>(t) * static_cast<size_t>(st_elems);
+      for (int i = static_cast<int>(threadIdx.x); i < st_elems; i += 256) {
+        sk[i] = kv_st[i];
+        ss[i] = sc_st[i];
+      }
+      __syncthreads();
+    }
+    if (((pos + 1) % ratio) == 0) {
+      float* dst = out_latents + static_cast<size_t>(out_g) * static_cast<size_t>(head_dim);
+      float sq = 0.0f;
+      for (int d = static_cast<int>(threadIdx.x); d < head_dim; d += 256) {
+        float smax = sc_st[d];
+        for (int r = 1; r < ratio; ++r) smax = fmaxf(smax, sc_st[r * head_dim + d]);
+        float ssum = 0.0f;
+        float pooled = 0.0f;
+        for (int r = 0; r < ratio; ++r) {
+          const float ew = __expf(sc_st[r * head_dim + d] - smax);
+          ssum += ew;
+          pooled = fmaf(ew, kv_st[r * head_dim + d], pooled);
+        }
+        const float v = round_bf16 ? Dsv41RoundBf16(pooled / ssum) : (pooled / ssum);
+        dst[d] = v;
+        sq = fmaf(v, v, sq);
+      }
+      const float rstd = rsqrtf(Dsv41BlockSum256(sq, s_red) / static_cast<float>(head_dim) + eps);
+      for (int d = static_cast<int>(threadIdx.x); d < head_dim; d += 256) {
+        const float v = dst[d] * rstd * norm_w[d];
+        dst[d] = round_bf16 ? Dsv41RoundBf16(v) : v;
+      }
+      ++out_g;
+      __syncthreads();
+    }
+  }
+}
+
+// Coalesced per-slot key store (native FP4 or BF16) across all newly completed groups in a cross-slot batch.
+__global__ void __launch_bounds__(256)
+Dsv41BatchedStoreKeysKernel(const float* __restrict__ src, Dsv41BatchedStoreKeyArgs args, int n_groups, int width,
+                            bool index, bool native) {
+  const int g = static_cast<int>(blockIdx.x);
+  if (g >= n_groups) return;
+  const int b = static_cast<int>(args.grp_slot[g]);
+  const int dst_row = args.grp_idx[g];
+  if (!native) {
+    auto* out = reinterpret_cast<uint16_t*>(args.dst_base[b]) + static_cast<size_t>(dst_row) * static_cast<size_t>(width);
+    const float* sr = src + static_cast<size_t>(g) * static_cast<size_t>(width);
+    for (int d = static_cast<int>(threadIdx.x); d < width; d += 256) out[d] = Dsv41F32ToBf16Bits(sr[d]);
+    return;
+  }
+  const int group = index ? 32 : 16;
+  auto* out = args.dst_base[b] + static_cast<size_t>(dst_row) * static_cast<size_t>(width / 2 + width / group);
+  const float* sr = src + static_cast<size_t>(g) * static_cast<size_t>(width);
+  for (int d = static_cast<int>(threadIdx.x); d < width; d += 256) {
+    const float v = sr[d];
+    float peak = fabsf(v);
+#pragma unroll
+    for (int step = 8; step; step >>= 1) peak = fmaxf(peak, __shfl_xor(peak, step));
+    if (index) peak = fmaxf(peak, __shfl_xor(peak, 16));
+    const uint8_t code = index ? static_cast<uint8_t>(__float_as_uint(Dsv41FastRoundPow2Scale(
+        fmaxf(peak, 6.0f * 0x1p-126f) * (1.0f / 6.0f))) >> 23) : Dsv41KvScaleCode(peak);
+    const float scale = index ? __uint_as_float(unsigned(code) << 23) : Dsv41F8E4M3FnToF32(code);
+    const unsigned x = Dsv41Fp4Code(v / scale);
+    const unsigned other = __shfl_xor(x, 1);
+    if (!(d & 1)) out[d / 2] = static_cast<uint8_t>(x | (other << 4));
+    if (!(d % group)) out[width / 2 + d / group] = code;
+  }
+}
+
+// Coalesced per-row attention index builder across C slots (handles win_mode 0, 1, 2, 3 in one launch).
+__global__ void __launch_bounds__(256)
+Dsv41BatchedBuildAttnIdxsKernel(const int* __restrict__ shared_topk_raw, int index_topk_stride,
+                                Dsv41BatchedAttnArgs args, int total_rows, int W, int idx_stride,
+                                int* __restrict__ attn_idxs) {
+  const int r = static_cast<int>(blockIdx.x);
+  if (r >= total_rows) return;
+  const int b = static_cast<int>(args.row_slot[r]);
+  const int t = r - args.row_off[b];
+  const int start_pos = args.start_pos[b];
+  const uint8_t win_mode = args.win_mode[b];
+  const int win_k = args.win_k[b];
+  const int comp_k = args.comp_k[b];
+  const int win_bank_len = args.win_bank_len[b];
+  int* dst = attn_idxs + static_cast<size_t>(r) * static_cast<size_t>(idx_stride);
+
+  for (int j = static_cast<int>(threadIdx.x); j < win_k; j += 256) {
+    int idx = -1;
+    if (win_mode == 3u) {
+      idx = j;
+    } else if (win_mode == 0u) {
+      const int base = (t - W + 1 > 0) ? (t - W + 1) : 0;
+      const int p = base + j;
+      idx = (p <= t) ? p : -1;
+    } else if (win_mode == 1u) {
+      const int oldest = (start_pos % W) + 1;
+      const int tail_len = W - oldest;
+      const int p = (j < tail_len) ? (oldest + j) : (j - tail_len);
+      idx = (p <= start_pos) ? p : -1;
+    } else {
+      const int prev_len = (start_pos < W) ? start_pos : W;
+      const int cur_bank_pos = prev_len + t;
+      const int base = (cur_bank_pos - W + 1 > 0) ? (cur_bank_pos - W + 1) : 0;
+      const int bp = base + j;
+      idx = (bp <= cur_bank_pos) ? bp : -1;
+    }
+    dst[j] = idx;
+  }
+
+  if (comp_k > 0 && shared_topk_raw != nullptr) {
+    const int* src = shared_topk_raw + static_cast<size_t>(r) * static_cast<size_t>(index_topk_stride);
+    for (int j = static_cast<int>(threadIdx.x); j < comp_k; j += 256) {
+      const int raw = src[j];
+      dst[win_k + j] = (raw >= 0) ? (raw + win_bank_len) : -1;
+    }
+  }
+  const int total_b = win_k + comp_k;
+  for (int j = total_b + static_cast<int>(threadIdx.x); j < idx_stride; j += 256) {
+    dst[j] = -1;
+  }
+}
+
+// Coalesced multi-slot exact split-bank sparse attention (0-ULP bit-exact to Dsv41SparseAttnSplitKernel).
+__global__ void __launch_bounds__(256)
+Dsv41BatchedSparseAttnSplitKernel(const float* __restrict__ q, const float* __restrict__ win_bank_base,
+                                  Dsv41BatchedAttnArgs args, bool native, const float* __restrict__ attn_sink,
+                                  const int* __restrict__ topk_idxs, int idx_stride, int rows, int n_heads,
+                                  int head_dim, float scale, int round_bf16, float* __restrict__ out) {
+  const int bh = static_cast<int>(blockIdx.x);
+  const int row = bh / n_heads;
+  const int h = bh - row * n_heads;
+  if (row >= rows || head_dim <= 0 || head_dim > 512) return;
+
+  const int b = static_cast<int>(args.row_slot[row]);
+  const float* win_bank = win_bank_base + static_cast<size_t>(args.win_bank_off[b]) * static_cast<size_t>(head_dim);
+  const int win_bank_len = args.win_bank_len[b];
+  const Dsv41KvBank comp_bank(args.comp_data[b], native);
+  const int n_topk = args.win_k[b] + args.comp_k[b];
+
+  __shared__ float s_red[8];
+  __shared__ float s_q[512];
+  __shared__ float s_acc[512];
+
+  const float* qh = q + (static_cast<size_t>(row) * static_cast<size_t>(n_heads) + h) * static_cast<size_t>(head_dim);
+  const int* idxs = topk_idxs + static_cast<size_t>(row) * static_cast<size_t>(idx_stride);
+
+  for (int d = static_cast<int>(threadIdx.x); d < head_dim; d += 256) {
+    s_q[d] = qh[d];
+    s_acc[d] = 0.0f;
+  }
+  __syncthreads();
+
+  float max_s = attn_sink[h];
+  float sum_exp = 1.0f;
+  for (int t = 0; t < n_topk; ++t) {
+    const int kv_idx = idxs[t];
+    if (kv_idx < 0) continue;
+    const bool from_win = (kv_idx < win_bank_len);
+    const float* kv_f32 = from_win ? (win_bank + static_cast<size_t>(kv_idx) * static_cast<size_t>(head_dim)) : nullptr;
+    float part = 0.0f;
+    for (int d = static_cast<int>(threadIdx.x); d < head_dim; d += 256) {
+      const float kv_val = from_win ? kv_f32[d] : comp_bank.Load<false>(kv_idx - win_bank_len, head_dim, d);
+      part = fmaf(s_q[d], kv_val, part);
+    }
+    const float score = Dsv41BlockSum256(part, s_red) * scale;
+    const float new_max = fmaxf(max_s, score);
+    const float corr = __expf(max_s - new_max);
+    const float w = __expf(score - new_max);
+    sum_exp = sum_exp * corr + w;
+    max_s = new_max;
+    for (int d = static_cast<int>(threadIdx.x); d < head_dim; d += 256) {
+      const float kv_val = from_win ? kv_f32[d] : comp_bank.Load<false>(kv_idx - win_bank_len, head_dim, d);
+      s_acc[d] = fmaf(w, kv_val, s_acc[d] * corr);
+    }
+    __syncthreads();
+  }
+
+  const float inv_sum = 1.0f / sum_exp;
+  float* oh = out + (static_cast<size_t>(row) * static_cast<size_t>(n_heads) + h) * static_cast<size_t>(head_dim);
+  for (int d = static_cast<int>(threadIdx.x); d < head_dim; d += 256) {
+    const float v = s_acc[d] * inv_sum;
+    oh[d] = round_bf16 ? Dsv41RoundBf16(v) : v;
+  }
+}
+
+// Coalesced multi-slot BF16 WMMA FlashAttention (HD = 512, BH = 16 or 32) across C slots in one launch.
+template <int BH = 16>
+__global__ void __launch_bounds__(BH * 16)
+Dsv41BatchedSparseAttnSplitWmmaKernel(const float* __restrict__ q, const float* __restrict__ win_bank_base,
+                                      Dsv41BatchedAttnArgs args, bool native, const float* __restrict__ attn_sink,
+                                      const int* __restrict__ topk_idxs, int idx_stride, int rows, int n_heads,
+                                      int head_dim, float scale, int round_bf16, float* __restrict__ out) {
+#if defined(__HIP_DEVICE_COMPILE__)
+  using Bf16x16 = short __attribute__((ext_vector_type(16)));
+  using F32x8 = float __attribute__((ext_vector_type(8)));
+
+  constexpr int R = 512;
+  constexpr int kStride = R + 8;
+  static_assert(BH == 16 || BH == 32);
+  constexpr int BC = 32;
+  constexpr float kLog2E = 1.4426950408889634f;
+
+  const int h0 = static_cast<int>(blockIdx.x) * BH;
+  const int row = static_cast<int>(blockIdx.y);
+  if (h0 >= n_heads || row >= rows || head_dim != R) return;
+
+  const int b = static_cast<int>(args.row_slot[row]);
+  const float* win_bank = win_bank_base + static_cast<size_t>(args.win_bank_off[b]) * static_cast<size_t>(R);
+  const int win_bank_len = args.win_bank_len[b];
+  const Dsv41KvBank comp_bank(args.comp_data[b], native);
+  int n_topk = args.win_k[b] + args.comp_k[b];
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int lane = tid & 31;
+  const int warp = (tid >> 5) & 7;
+  const int group = (tid >> 8) * 16;
+  const int row0 = lane >> 4;
+  const int col16 = lane & 15;
+  const int* idxs = topk_idxs + static_cast<size_t>(row) * static_cast<size_t>(idx_stride);
+
+  alignas(16) __shared__ uint16_t s_q[BH == 16 ? BH * kStride : 1];
+  alignas(16) __shared__ uint16_t s_kv[BC * kStride];
+  alignas(16) __shared__ float s_S_part[4 * BH * BC];
+  alignas(16) __shared__ uint16_t s_P[BH * BC];
+  constexpr int kKeys = kDeepseekV41Flash.sliding_window + kDeepseekV41Flash.index_topk;
+  __shared__ int all_idx[BH == 32 ? kKeys : BC];
+  __shared__ int active;
+  __shared__ float s_l[BH];
+  __shared__ float s_alpha[BH];
+
+  Bf16x16 query[8];
+  if constexpr (BH == 32) {
+    const size_t qoff = Dsv41SparseHeadOffset(row, n_heads, h0 + group + col16, R);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const float* src = q + qoff + (warp >> 1) * 128 + i * 16;
+#pragma unroll
+      for (int j = 0; j < 16; ++j) query[i][j] = static_cast<short>(Dsv41F32ToBf16Bits(src[j]));
+    }
+  } else {
+    for (int i = tid; i < BH * (R / 4); i += 256) {
+      const int lh = i >> 7;
+      const int r = (i & 127) << 2;
+      const size_t qoff = Dsv41SparseHeadOffset(row, n_heads, h0 + lh, R) + static_cast<size_t>(r);
+      const float4 qv = *reinterpret_cast<const float4*>(q + qoff);
+      const uint32_t b01 = static_cast<uint32_t>(Dsv41F32ToBf16Bits(qv.x)) |
+                           (static_cast<uint32_t>(Dsv41F32ToBf16Bits(qv.y)) << 16);
+      const uint32_t b23 = static_cast<uint32_t>(Dsv41F32ToBf16Bits(qv.z)) |
+                           (static_cast<uint32_t>(Dsv41F32ToBf16Bits(qv.w)) << 16);
+      *reinterpret_cast<uint2*>(&s_q[lh * kStride + r]) = make_uint2(b01, b23);
+    }
+  }
+  const int lh = tid >> 4;
+  float run_max = attn_sink[h0 + lh], denom = 1.0f;
+  if constexpr (BH == 32) {
+    if (!tid) active = 0;
+    __syncthreads();
+    int end = 0;
+    for (int j = tid; j < n_topk; j += BH * 16) {
+      const int id = idxs[j];
+      all_idx[j] = id;
+      if (id >= 0) end = j + 1;
+    }
+    for (int s = 16; s; s >>= 1) end = max(end, __shfl_xor(end, s));
+    if (!lane) atomicMax(&active, end);
+    __syncthreads();
+    n_topk = active;
+  } else {
+    __syncthreads();
+  }
+  F32x8 acc_o[4] = {};
+  const int wn = warp & 1;
+  const int wk = warp >> 1;
+
+  for (int s0 = 0; s0 < n_topk; s0 += BC) {
+    const int nk = ((s0 + BC) <= n_topk) ? BC : (n_topk - s0);
+    const int* s_tok = all_idx;
+    if constexpr (BH == 32) {
+      s_tok += s0;
+    } else {
+      if (tid < BC) all_idx[tid] = tid < nk ? idxs[s0 + tid] : -1;
+      __syncthreads();
+    }
+    for (int i = tid; i < BC * (R / 8); i += BH * 16) {
+      const int c = i >> 6;
+      const int r = (i & 63) << 3;
+      uint4* dst4 = reinterpret_cast<uint4*>(&s_kv[c * kStride + r]);
+      const int kv_idx = (c < nk) ? s_tok[c] : -1;
+      if (kv_idx >= 0) {
+        if (kv_idx < win_bank_len) {
+          const float4* wp = reinterpret_cast<const float4*>(
+              win_bank + static_cast<size_t>(kv_idx) * static_cast<size_t>(R) + static_cast<size_t>(r));
+          const float4 v0 = wp[0];
+          const float4 v1 = wp[1];
+          const uint32_t p0 = static_cast<uint32_t>(Dsv41F32ToBf16Bits(v0.x)) |
+                              (static_cast<uint32_t>(Dsv41F32ToBf16Bits(v0.y)) << 16);
+          const uint32_t p1 = static_cast<uint32_t>(Dsv41F32ToBf16Bits(v0.z)) |
+                              (static_cast<uint32_t>(Dsv41F32ToBf16Bits(v0.w)) << 16);
+          const uint32_t p2 = static_cast<uint32_t>(Dsv41F32ToBf16Bits(v1.x)) |
+                              (static_cast<uint32_t>(Dsv41F32ToBf16Bits(v1.y)) << 16);
+          const uint32_t p3 = static_cast<uint32_t>(Dsv41F32ToBf16Bits(v1.z)) |
+                              (static_cast<uint32_t>(Dsv41F32ToBf16Bits(v1.w)) << 16);
+          *dst4 = make_uint4(p0, p1, p2, p3);
+        } else {
+          *dst4 = comp_bank.Load8(kv_idx - win_bank_len, r);
+        }
+      } else {
+        *dst4 = make_uint4(0u, 0u, 0u, 0u);
+      }
+    }
+    __syncthreads();
+
+    F32x8 s_acc = {};
+    const int k_begin = wk * 128;
+    const int c_off = wn * 16 + col16;
+#pragma unroll
+    for (int kb = k_begin; kb < k_begin + 128; kb += 16) {
+      Bf16x16 a, b_frag;
+      if constexpr (BH == 32) {
+        a = query[(kb - k_begin) >> 4];
+      } else {
+        auto* ap = reinterpret_cast<uint4*>(&a);
+        const auto* sq4 = reinterpret_cast<const uint4*>(&s_q[col16 * kStride + kb]);
+        ap[0] = sq4[0];
+        ap[1] = sq4[1];
+      }
+      auto* bp = reinterpret_cast<uint4*>(&b_frag);
+      const auto* sk4 = reinterpret_cast<const uint4*>(&s_kv[c_off * kStride + kb]);
+      bp[0] = sk4[0];
+      bp[1] = sk4[1];
+      s_acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b_frag, s_acc);
+    }
+#pragma unroll
+    for (int z = 0; z < 8; ++z) {
+      const int rr = group + row0 + 2 * z;
+      s_S_part[(wk * BH + rr) * BC + c_off] = s_acc[z];
+    }
+    __syncthreads();
+
+    {
+      const int lh2 = tid >> 4;
+      const int c0 = tid & 15;
+      const int c1 = c0 + 16;
+      const bool ok0 = (c0 < nk && s_tok[c0] >= 0);
+      const bool ok1 = (c1 < nk && s_tok[c1] >= 0);
+      const float v0 = ok0 ? ((s_S_part[(0 * BH + lh2) * BC + c0] + s_S_part[(1 * BH + lh2) * BC + c0] +
+                               s_S_part[(2 * BH + lh2) * BC + c0] + s_S_part[(3 * BH + lh2) * BC + c0]) *
+                              scale)
+                           : -INFINITY;
+      const float v1 = ok1 ? ((s_S_part[(0 * BH + lh2) * BC + c1] + s_S_part[(1 * BH + lh2) * BC + c1] +
+                               s_S_part[(2 * BH + lh2) * BC + c1] + s_S_part[(3 * BH + lh2) * BC + c1]) *
+                              scale)
+                           : -INFINITY;
+      float mx = fmaxf(v0, v1);
+      mx = fmaxf(mx, __shfl_xor(mx, 8, 16));
+      mx = fmaxf(mx, __shfl_xor(mx, 4, 16));
+      mx = fmaxf(mx, __shfl_xor(mx, 2, 16));
+      mx = fmaxf(mx, __shfl_xor(mx, 1, 16));
+
+      const float m_prev = run_max;
+      const float m_new = fmaxf(m_prev, mx);
+      const float alpha = exp2f((m_prev - m_new) * kLog2E);
+      const float p0 = ok0 ? exp2f((v0 - m_new) * kLog2E) : 0.0f;
+      const float p1 = ok1 ? exp2f((v1 - m_new) * kLog2E) : 0.0f;
+      s_P[lh2 * BC + c0] = Dsv41F32ToBf16Bits(p0);
+      s_P[lh2 * BC + c1] = Dsv41F32ToBf16Bits(p1);
+      float ps = p0 + p1;
+      ps += __shfl_xor(ps, 8, 16);
+      ps += __shfl_xor(ps, 4, 16);
+      ps += __shfl_xor(ps, 2, 16);
+      ps += __shfl_xor(ps, 1, 16);
+      if (c0 == 0) s_alpha[lh2] = alpha;
+      run_max = m_new;
+      denom = fmaf(denom, alpha, ps);
+    }
+    __syncthreads();
+
+#pragma unroll
+    for (int ni = 0; ni < 4; ++ni) {
+#pragma unroll
+      for (int z = 0; z < 8; ++z) acc_o[ni][z] *= s_alpha[group + row0 + 2 * z];
+    }
+    for (int kb = 0; kb < BC; kb += 16) {
+      Bf16x16 a;
+      uint4* ap = reinterpret_cast<uint4*>(&a);
+      const uint4* sp4 = reinterpret_cast<const uint4*>(&s_P[(group + col16) * BC + kb]);
+      ap[0] = sp4[0];
+      ap[1] = sp4[1];
+#pragma unroll
+      for (int ni = 0; ni < 4; ni += 2) {
+        const int col_r = (warp * 4 + ni) * 16 + 2 * col16;
+        Bf16x16 b_v, c_v;
+        auto* bu = reinterpret_cast<uint32_t*>(&b_v);
+        auto* cu = reinterpret_cast<uint32_t*>(&c_v);
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+          const auto* ptr = reinterpret_cast<const uint32_t*>(&s_kv[(kb + 2 * k) * kStride + col_r]);
+          const unsigned ev = ptr[0], od = ptr[kStride / 2];
+          bu[k] = __builtin_amdgcn_perm(od, ev, 0x05040100u);
+          cu[k] = __builtin_amdgcn_perm(od, ev, 0x07060302u);
+        }
+        acc_o[ni] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b_v, acc_o[ni]);
+        acc_o[ni + 1] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, c_v, acc_o[ni + 1]);
+      }
+    }
+    __syncthreads();
+  }
+  if ((tid & 15) == 0) s_l[lh] = denom;
+  __syncthreads();
+#pragma unroll
+  for (int ni = 0; ni < 4; ++ni) {
+    const int col_r = (warp * 4 + (ni & ~1)) * 16 + 2 * col16 + (ni & 1);
+#pragma unroll
+    for (int z = 0; z < 8; ++z) {
+      const int lh2 = group + row0 + 2 * z;
+      const float inv_l = 1.0f / s_l[lh2];
+      const float v = acc_o[ni][z] * inv_l;
+      const size_t dst = Dsv41SparseHeadOffset(row, n_heads, h0 + lh2, R) + static_cast<size_t>(col_r);
+      out[dst] = round_bf16 ? Dsv41RoundBf16(v) : v;
+    }
+  }
+#endif
+}
+
+// Compacts kept rows from src[src_row[i], width] into dst[i, width] (used by UpdateDsparkKvBatched & CollapseHead).
+__global__ void __launch_bounds__(256)
+Dsv41GatherRowsF32Kernel(const float* __restrict__ src, Dsv41GatherRowsArgs args, int n_rows, int width,
+                         float* __restrict__ dst) {
+  const int r = static_cast<int>(blockIdx.x);
+  if (r >= n_rows) return;
+  const int sr_idx = static_cast<int>(args.src_row[r]);
+  const float* sr = src + static_cast<size_t>(sr_idx) * static_cast<size_t>(width);
+  float* dr = dst + static_cast<size_t>(r) * static_cast<size_t>(width);
+  for (int d = static_cast<int>(threadIdx.x); d < width; d += 256) dr[d] = sr[d];
+}
+
+// Batched Markov w1 row gather across C_d drafting slots at step t.
+__global__ void __launch_bounds__(256)
+Dsv41BatchedGatherRowsF32Kernel(const float* __restrict__ table_f32, const uint16_t* __restrict__ table_bf16,
+                                const int* __restrict__ draft_ids, int n_slots, int id_stride, int step_t,
+                                int vocab_size, int dim, float* __restrict__ out) {
+  const int b = static_cast<int>(blockIdx.x);
+  if (b >= n_slots) return;
+  const int tok = draft_ids[b * id_stride + step_t];
+  float* dst = out + static_cast<size_t>(b) * static_cast<size_t>(dim);
+  if (tok < 0 || tok >= vocab_size) {
+    for (int i = static_cast<int>(threadIdx.x); i < dim; i += 256) dst[i] = 0.0f;
+    return;
+  }
+  if (table_bf16 != nullptr) {
+    const uint16_t* row = table_bf16 + static_cast<size_t>(tok) * static_cast<size_t>(dim);
+    for (int i = static_cast<int>(threadIdx.x); i < dim; i += 256) dst[i] = Dsv41Bf16BitsToF32(row[i]);
+  } else if (table_f32 != nullptr) {
+    const float* row = table_f32 + static_cast<size_t>(tok) * static_cast<size_t>(dim);
+    for (int i = static_cast<int>(threadIdx.x); i < dim; i += 256) dst[i] = row[i];
+  }
+}
+
+// Batched Markov bias add + deterministic argmax (lowest index on tie) across C_d drafting slots at step t.
+__global__ void __launch_bounds__(256)
+Dsv41BatchedAddBiasArgmaxKernel(float* __restrict__ logits, const float* __restrict__ bias, int n_slots,
+                                int block_size, int step_t, int vocab_size, int id_stride, int* __restrict__ draft_ids) {
+  const int b = static_cast<int>(blockIdx.x);
+  if (b >= n_slots) return;
+  float* row_logits = logits + static_cast<size_t>(b * block_size + step_t) * static_cast<size_t>(vocab_size);
+  const float* row_bias = (bias != nullptr) ? (bias + static_cast<size_t>(b) * static_cast<size_t>(vocab_size)) : nullptr;
+
+  __shared__ float s_val[8];
+  __shared__ int s_idx[8];
+  float best_v = -INFINITY;
+  int best_i = vocab_size;
+  for (int v = static_cast<int>(threadIdx.x); v < vocab_size; v += 256) {
+    const float val = (row_bias != nullptr) ? (row_logits[v] + row_bias[v]) : row_logits[v];
+    row_logits[v] = val;
+    if (val > best_v || (val == best_v && v < best_i)) {
+      best_v = val;
+      best_i = v;
+    }
+  }
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    const float ov = __shfl_xor(best_v, off);
+    const int oi = __shfl_xor(best_i, off);
+    if (ov > best_v || (ov == best_v && oi < best_i)) {
+      best_v = ov;
+      best_i = oi;
+    }
+  }
+  const int lane = threadIdx.x & 31;
+  const int wave = threadIdx.x >> 5;
+  if (lane == 0) {
+    s_val[wave] = best_v;
+    s_idx[wave] = best_i;
+  }
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    float gv = -INFINITY;
+    int gi = vocab_size;
+    for (int w = 0; w < 8; ++w) {
+      if (s_idx[w] < vocab_size && (gi >= vocab_size || s_val[w] > gv || (s_val[w] == gv && s_idx[w] < gi))) {
+        gv = s_val[w];
+        gi = s_idx[w];
+      }
+    }
+    draft_ids[b * id_stride + step_t + 1] = (gi < vocab_size) ? gi : 0;
+  }
+}
+
+// Batched confidence input concat: pre_norm[b * block_size + t] ++ markov_w1[draft_ids[b * id_stride + t]].
+__global__ void __launch_bounds__(256)
+Dsv41BatchedConcatMarkovConfKernel(const float* __restrict__ collapsed, const float* __restrict__ markov_w1_f32,
+                                   const uint16_t* __restrict__ markov_w1_bf16, const int* __restrict__ draft_ids,
+                                   int n_slots, int block_size, int max_k_cap, int step_t, int id_stride,
+                                   int vocab_size, int dim, int rank, float* __restrict__ out_conf_in) {
+  const int b = static_cast<int>(blockIdx.x);
+  if (b >= n_slots) return;
+  const int total = dim + rank;
+  const int tok = draft_ids[b * id_stride + step_t];
+  const bool valid_tok = (tok >= 0 && tok < vocab_size);
+  const float* pre_norm = collapsed + static_cast<size_t>(b * block_size + step_t) * static_cast<size_t>(dim);
+  const float* mrow_f32 = (valid_tok && markov_w1_f32 != nullptr && rank > 0)
+                              ? (markov_w1_f32 + static_cast<size_t>(tok) * static_cast<size_t>(rank))
+                              : nullptr;
+  const uint16_t* mrow_bf16 = (valid_tok && markov_w1_bf16 != nullptr && rank > 0)
+                                  ? (markov_w1_bf16 + static_cast<size_t>(tok) * static_cast<size_t>(rank))
+                                  : nullptr;
+  float* dst = out_conf_in + static_cast<size_t>(b * max_k_cap + step_t) * static_cast<size_t>(total);
+  for (int i = static_cast<int>(threadIdx.x); i < total; i += 256) {
+    if (i < dim) dst[i] = pre_norm[i];
+    else if (mrow_bf16 != nullptr) dst[i] = Dsv41Bf16BitsToF32(mrow_bf16[i - dim]);
+    else dst[i] = (mrow_f32 != nullptr) ? mrow_f32[i - dim] : 0.0f;
+  }
 }
 
 }  // namespace crucible::deepseekv41

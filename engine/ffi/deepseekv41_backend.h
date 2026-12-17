@@ -1100,26 +1100,74 @@ class DeepseekV41HostSession final : public DeepseekV41Session {
     }
     const int W = std::max(1, cfg_.geom.sliding_window);
     Events out;
-    for (uint64_t id : ids) {
-      Slot& sl = FindSlot(id);
-      const double t0 = SteadyNowSeconds();
-      if (model_) {
-        const bool use_dspark = (dspark_ != nullptr && sl.req.spec > 0);
-        std::vector<float> taps;
-        const auto route = Dsv41RouteForPhase(cfg_, sl.req.phases, sl.sampler.Phase());
-        sl.pending_logits = model_->Forward({sl.last_token}, sl.cpu_state, /*full_logits=*/false, nullptr,
-                                            use_dspark ? &taps : nullptr, nullptr, route);
-        sl.history.push_back(sl.last_token);
-        sl.cache_key.push_back(sl.last_token);
-        sl.decoder_contiguous_rows = std::min(W, sl.decoder_contiguous_rows + 1);
-        if (use_dspark && !taps.empty()) {
-          dspark_->UpdateKvFromTarget(taps, 1, sl.dspark_state);
-          sl.mtp_contiguous_rows = std::min(W, sl.mtp_contiguous_rows + 1);
-        } else {
-          sl.mtp_contiguous_rows = 0;
+    if (ids.size() == 1 || !model_) {
+      for (uint64_t id : ids) {
+        Slot& sl = FindSlot(id);
+        const double t0 = SteadyNowSeconds();
+        if (model_) {
+          const bool use_dspark = (dspark_ != nullptr && sl.req.spec > 0);
+          std::vector<float> taps;
+          const auto route = Dsv41RouteForPhase(cfg_, sl.req.phases, sl.sampler.Phase());
+          sl.pending_logits = model_->Forward({sl.last_token}, sl.cpu_state, /*full_logits=*/false, nullptr,
+                                              use_dspark ? &taps : nullptr, nullptr, route);
+          sl.history.push_back(sl.last_token);
+          sl.cache_key.push_back(sl.last_token);
+          sl.decoder_contiguous_rows = std::min(W, sl.decoder_contiguous_rows + 1);
+          if (use_dspark && !taps.empty()) {
+            dspark_->UpdateKvFromTarget(taps, 1, sl.dspark_state);
+            sl.mtp_contiguous_rows = std::min(W, sl.mtp_contiguous_rows + 1);
+          } else {
+            sl.mtp_contiguous_rows = 0;
+          }
         }
+        sl.decode_s += (SteadyNowSeconds() - t0);
+        Events evs = EmitNextToken(sl, /*is_first=*/false);
+        out.insert(out.end(), std::make_move_iterator(evs.begin()), std::make_move_iterator(evs.end()));
       }
-      sl.decode_s += (SteadyNowSeconds() - t0);
+      return out;
+    }
+
+    const size_t B = ids.size();
+    std::vector<Slot*> slot_ptrs(B, nullptr);
+    std::vector<bool> use_dspark_flags(B, false);
+    std::vector<std::vector<float>> taps_per_slot(B);
+    std::vector<crucible::deepseekv41::Dsv41HostBatchSlot> bslots(B);
+    for (size_t b = 0; b < B; ++b) {
+      Slot& sl = FindSlot(ids[b]);
+      slot_ptrs[b] = &sl;
+      use_dspark_flags[b] = (dspark_ != nullptr && sl.req.spec > 0);
+      bslots[b].state = &sl.cpu_state;
+      bslots[b].input_ids = {sl.last_token};
+      bslots[b].out_dspark_taps = use_dspark_flags[b] ? &taps_per_slot[b] : nullptr;
+      bslots[b].moe_route = Dsv41RouteForPhase(cfg_, sl.req.phases, sl.sampler.Phase());
+    }
+
+    const double t0 = SteadyNowSeconds();
+    std::vector<std::vector<float>> all_logits = model_->BatchedForward(bslots, /*full_logits=*/false);
+    std::vector<crucible::deepseekv41::Dsv41HostDsparkUpdateSlot> upd_slots;
+    upd_slots.reserve(B);
+    for (size_t b = 0; b < B; ++b) {
+      if (use_dspark_flags[b] && !taps_per_slot[b].empty()) {
+        upd_slots.push_back({&slot_ptrs[b]->dspark_state, &taps_per_slot[b], 1});
+      }
+    }
+    if (!upd_slots.empty()) {
+      dspark_->UpdateKvFromTargetBatched(upd_slots);
+    }
+    const double step_dt = SteadyNowSeconds() - t0;
+
+    for (size_t b = 0; b < B; ++b) {
+      Slot& sl = *slot_ptrs[b];
+      sl.pending_logits = std::move(all_logits[b]);
+      sl.history.push_back(sl.last_token);
+      sl.cache_key.push_back(sl.last_token);
+      sl.decoder_contiguous_rows = std::min(W, sl.decoder_contiguous_rows + 1);
+      if (use_dspark_flags[b] && !taps_per_slot[b].empty()) {
+        sl.mtp_contiguous_rows = std::min(W, sl.mtp_contiguous_rows + 1);
+      } else {
+        sl.mtp_contiguous_rows = 0;
+      }
+      sl.decode_s += step_dt;
       Events evs = EmitNextToken(sl, /*is_first=*/false);
       out.insert(out.end(), std::make_move_iterator(evs.begin()), std::make_move_iterator(evs.end()));
     }
@@ -1140,10 +1188,222 @@ class DeepseekV41HostSession final : public DeepseekV41Session {
         throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "deepseekv41 verify_step: request not prefilled");
       }
     }
+    if (ids.size() == 1 || !model_) {
+      Events out;
+      for (uint64_t id : ids) {
+        Events evs = SpecStep(id);
+        out.insert(out.end(), std::make_move_iterator(evs.begin()), std::make_move_iterator(evs.end()));
+      }
+      return out;
+    }
+
+    const size_t B = ids.size();
+    const int V = cfg_.geom.vocab_size;
+    const int W = std::max(1, cfg_.geom.sliding_window);
+    const int blk_cap = std::max(1, cfg_.geom.dspark_block_size);
+    const double t0 = SteadyNowSeconds();
+
+    std::vector<Slot*> slot_ptrs(B, nullptr);
+    std::vector<int> k_max_per_slot(B, 0);
+    std::vector<size_t> draft_indices_fast;
+    std::vector<size_t> draft_indices_exact;
+    for (size_t b = 0; b < B; ++b) {
+      Slot& sl = FindSlot(ids[b]);
+      slot_ptrs[b] = &sl;
+      const int rem_tok = sl.req.max_tokens - static_cast<int>(sl.emitted);
+      const int kv_used = static_cast<int>(sl.req.ids.size() + sl.emitted) - 1;
+      const int rem_ctx = sl.capacity - kv_used;
+      const int rem = std::min(rem_tok, rem_ctx);
+      if (dspark_ != nullptr && sl.req.spec > 0 && rem > 1) {
+        const int req_cap = std::min(sl.req.spec, blk_cap);
+        k_max_per_slot[b] = std::min(req_cap, rem - 1);
+        if (k_max_per_slot[b] > 0) {
+          if (sl.exact_mode) draft_indices_exact.push_back(b);
+          else draft_indices_fast.push_back(b);
+        }
+      }
+    }
+
+    std::vector<std::vector<int>> drafts_per_slot(B);
+    auto run_propose_group = [&](const std::vector<size_t>& group, bool exact_mode) {
+      if (group.empty()) return;
+      std::vector<int> seeds(group.size());
+      std::vector<const crucible::deepseekv41::DeepseekV41DsparkCpuState*> states(group.size());
+      std::vector<int> max_drafts(group.size());
+      for (size_t i = 0; i < group.size(); ++i) {
+        const size_t b = group[i];
+        seeds[i] = slot_ptrs[b]->last_token;
+        states[i] = &slot_ptrs[b]->dspark_state;
+        max_drafts[i] = k_max_per_slot[b];
+      }
+      const auto props = dspark_->ProposeBlockBatch(seeds, states, max_drafts, /*conf_threshold=*/0.0f, exact_mode);
+      std::vector<int> no_buckets;
+      for (size_t i = 0; i < group.size(); ++i) {
+        const size_t b = group[i];
+        Slot& sl = *slot_ptrs[b];
+        const int keep_d = std::min(k_max_per_slot[b], props[i].confidence_keep_len);
+        std::vector<int> drafts(props[i].draft_tokens.begin(), props[i].draft_tokens.begin() + keep_d);
+        sl.req.phases.LimitDrafts(drafts, sl.sampler.Phase(), cfg_.geom.num_experts_per_tok, no_buckets);
+        if (sl.grammar) crucible::CutDrafts(*sl.grammar, drafts);
+        drafts_per_slot[b] = std::move(drafts);
+      }
+    };
+    run_propose_group(draft_indices_fast, false);
+    run_propose_group(draft_indices_exact, true);
+
+    std::vector<bool> is_spec(B, false);
+    std::vector<bool> need_taps(B, false);
+    std::vector<std::vector<float>> taps_per_slot(B);
+    std::vector<crucible::deepseekv41::DeepseekV41CpuState::VerifyStepTrace> traces(B);
+    std::vector<crucible::deepseekv41::Dsv41HostBatchSlot> bslots(B);
+    for (size_t b = 0; b < B; ++b) {
+      Slot& sl = *slot_ptrs[b];
+      const int k_draft = static_cast<int>(drafts_per_slot[b].size());
+      is_spec[b] = (k_draft > 0);
+      need_taps[b] = (dspark_ != nullptr && sl.req.spec > 0);
+      bslots[b].state = &sl.cpu_state;
+      bslots[b].input_ids.reserve(static_cast<size_t>(k_draft + 1));
+      bslots[b].input_ids.push_back(sl.last_token);
+      for (int i = 0; i < k_draft; ++i) bslots[b].input_ids.push_back(drafts_per_slot[b][static_cast<size_t>(i)]);
+      bslots[b].out_dspark_taps = need_taps[b] ? &taps_per_slot[b] : nullptr;
+      bslots[b].out_trace = is_spec[b] ? &traces[b] : nullptr;
+      bslots[b].moe_route = Dsv41RouteForPhase(cfg_, sl.req.phases, sl.sampler.Phase());
+    }
+
+    std::vector<std::vector<float>> all_logits = model_->BatchedForward(bslots, /*full_logits=*/true);
+
+    std::vector<Events> slot_events(B);
+    std::vector<int> slot_accepted(B, 0);
+    std::vector<int> slot_keep(B, 1);
+    std::vector<bool> slot_finished(B, false);
+    std::vector<bool> slot_finished_stop(B, false);
+    std::vector<bool> slot_dead_end(B, false);
+    std::vector<crucible::deepseekv41::Dsv41HostDsparkUpdateSlot> upd_slots;
+    upd_slots.reserve(B);
+
+    for (size_t b = 0; b < B; ++b) {
+      Slot& sl = *slot_ptrs[b];
+      if (!is_spec[b]) {
+        if (need_taps[b] && !taps_per_slot[b].empty()) {
+          upd_slots.push_back({&sl.dspark_state, &taps_per_slot[b], 1});
+        }
+        continue;
+      }
+      const int k_draft = static_cast<int>(drafts_per_slot[b].size());
+      int accepted = 0;
+      int keep_steps = 1;
+      bool finished = false;
+      bool finished_stop = false;
+      bool dead_end = false;
+      for (int i = 0; i <= k_draft; ++i) {
+        std::vector<float> row_logits(all_logits[b].begin() + static_cast<ptrdiff_t>(i) * V,
+                                      all_logits[b].begin() + static_cast<ptrdiff_t>(i + 1) * V);
+        const int tok = sl.sampler.Draw(sl.req, row_logits, sl.emitted, sl.grammar.get(), nullptr);
+        if (sl.grammar && sl.grammar->DeadEnd()) {
+          dead_end = true;
+          keep_steps = std::max(1, i);
+          Event err;
+          err.kind = CRUCIBLE_EVENT_ERROR;
+          err.request_id = sl.request_id;
+          err.slot_generation = sl.generation;
+          err.message = crucible::kConstraintDeadEndMessage;
+          slot_events[b].push_back(std::move(err));
+          break;
+        }
+        slot_events[b].push_back(CommitTarget(sl, tok));
+
+        const bool matched_draft = (i < k_draft && tok == drafts_per_slot[b][static_cast<size_t>(i)]);
+        if (matched_draft) ++accepted;
+        const bool is_stop =
+            (sl.req.default_stop && IsDsv41Eos(cfg_, tok)) ||
+            (std::find(sl.req.stop_ids.begin(), sl.req.stop_ids.end(), tok) != sl.req.stop_ids.end()) ||
+            (sl.grammar && sl.grammar->Terminated());
+        const bool hit_limit = (static_cast<int>(sl.emitted) >= sl.req.max_tokens) ||
+                               (static_cast<int>(sl.req.ids.size() + sl.emitted) - 1 >= sl.capacity);
+        if (is_stop || hit_limit) {
+          finished = true;
+          finished_stop = is_stop;
+          keep_steps = i + 1;
+          break;
+        }
+        if (matched_draft) {
+          keep_steps = accepted + 1;
+        } else {
+          keep_steps = accepted + 1;
+          break;
+        }
+      }
+      sl.cpu_state.RestoreVerifyStep(traces[b], keep_steps, cfg_);
+      slot_accepted[b] = accepted;
+      slot_keep[b] = keep_steps;
+      slot_finished[b] = finished;
+      slot_finished_stop[b] = finished_stop;
+      slot_dead_end[b] = dead_end;
+      if (!dead_end && !taps_per_slot[b].empty()) {
+        upd_slots.push_back({&sl.dspark_state, &taps_per_slot[b], keep_steps});
+      }
+    }
+
+    if (!upd_slots.empty()) {
+      dspark_->UpdateKvFromTargetBatched(upd_slots);
+    }
+    const double step_dt = SteadyNowSeconds() - t0;
+
     Events out;
-    for (uint64_t id : ids) {
-      Events evs = SpecStep(id);
-      out.insert(out.end(), std::make_move_iterator(evs.begin()), std::make_move_iterator(evs.end()));
+    for (size_t b = 0; b < B; ++b) {
+      Slot& sl = *slot_ptrs[b];
+      if (!is_spec[b]) {
+        sl.pending_logits = std::move(all_logits[b]);
+        sl.history.push_back(sl.last_token);
+        sl.cache_key.push_back(sl.last_token);
+        sl.decoder_contiguous_rows = std::min(W, sl.decoder_contiguous_rows + 1);
+        if (need_taps[b] && !taps_per_slot[b].empty()) {
+          sl.mtp_contiguous_rows = std::min(W, sl.mtp_contiguous_rows + 1);
+        } else {
+          sl.mtp_contiguous_rows = 0;
+        }
+        sl.decode_s += step_dt;
+        Events evs = EmitNextToken(sl, /*is_first=*/false);
+        out.insert(out.end(), std::make_move_iterator(evs.begin()), std::make_move_iterator(evs.end()));
+        continue;
+      }
+      if (slot_dead_end[b]) {
+        sl.resident_valid = false;
+        sl.resident_history.clear();
+        sl.resident_cache_key.clear();
+        sl.resident_images.clear();
+        sl.active = false;
+        sl.request_id = 0;
+        sl.pending_logits.clear();
+        sl.grammar.reset();
+        sl.images.clear();
+        sl.staged_images.clear();
+        sl.encoded_spans.clear();
+        sl.encoded_image_flags.clear();
+        sl.full_cache_key.clear();
+        sl.cache_key.clear();
+        out.insert(out.end(), std::make_move_iterator(slot_events[b].begin()),
+                   std::make_move_iterator(slot_events[b].end()));
+        continue;
+      }
+      const int keep_steps = slot_keep[b];
+      sl.history.insert(sl.history.end(), bslots[b].input_ids.begin(), bslots[b].input_ids.begin() + keep_steps);
+      sl.cache_key.insert(sl.cache_key.end(), bslots[b].input_ids.begin(), bslots[b].input_ids.begin() + keep_steps);
+      sl.decoder_contiguous_rows = std::min(W, sl.decoder_contiguous_rows + keep_steps);
+      sl.mtp_contiguous_rows = std::min(W, sl.mtp_contiguous_rows + keep_steps);
+      sl.has_draft = true;
+      sl.draft_proposed += static_cast<int64_t>(drafts_per_slot[b].size());
+      sl.draft_accepted += slot_accepted[b];
+      ++sl.draft_steps;
+      sl.decode_s += step_dt;
+      out.insert(out.end(), std::make_move_iterator(slot_events[b].begin()),
+                 std::make_move_iterator(slot_events[b].end()));
+      if (slot_finished[b]) {
+        FinalizeCompletedSlot(sl);
+        out.push_back(MakeDoneEvent(sl, slot_finished_stop[b]));
+        sl.active = false;
+        sl.grammar.reset();
+      }
     }
     return out;
   }

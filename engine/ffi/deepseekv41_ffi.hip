@@ -56,6 +56,16 @@ void RunDsv41UpdateDsparkKvTu(DeepseekV41GpuModel& model, Dsv41DeviceState& st, 
 DsparkProposal RunDsv41ProposeDsparkTu(DeepseekV41GpuModel& model, int seed_token, const Dsv41DeviceState& st,
                                        int max_drafts, float conf_threshold, bool exact_mode, hipStream_t stream,
                                        HeadScreenHint hint);
+std::vector<std::vector<float>> RunDsv41BatchedForwardTu(DeepseekV41GpuModel& model,
+                                                         const std::vector<Dsv41GpuBatchSlot>& slots, bool full_logits,
+                                                         bool exact_mode, hipStream_t stream, HeadScreenHint hint);
+void RunDsv41UpdateDsparkKvBatchedTu(DeepseekV41GpuModel& model, const std::vector<Dsv41GpuDsparkUpdateSlot>& slots,
+                                     bool exact_mode, hipStream_t stream);
+std::vector<DsparkProposal> RunDsv41ProposeDsparkBatchTu(DeepseekV41GpuModel& model,
+                                                         const std::vector<int>& seed_tokens,
+                                                         const std::vector<const Dsv41DeviceState*>& states,
+                                                         const std::vector<int>& max_drafts, float conf_threshold,
+                                                         bool exact_mode, hipStream_t stream, HeadScreenHint hint);
 const void* Dsv41KernelTableAnchor() noexcept;
 
 struct Dsv41GpuModelDeleter {
@@ -550,12 +560,279 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
         throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "deepseekv41 verify_step: request not prefilled");
       }
     }
-    Events out;
-    for (uint64_t id : ids) {
-      Events evs = SpecStepLocked(id);
-      out.insert(out.end(), std::make_move_iterator(evs.begin()), std::make_move_iterator(evs.end()));
+    if (ids.size() == 1u) {
+      return SpecStepLocked(ids[0]);
     }
-    return out;
+
+    const size_t B = ids.size();
+    const int V = cfg_.geom.vocab_size;
+    const int W = std::max(1, cfg_.geom.sliding_window);
+    const int blk_cap = std::max(1, cfg_.geom.dspark_block_size);
+    const int ws_row_cap = std::min(std::max(prefill_rows_, std::max(0, cfg_.geom.dspark_block_size) + 1), 64);
+    const double t0 = SteadyNowSeconds();
+
+    std::vector<Slot*> slot_ptrs(B, nullptr);
+    std::vector<int> k_max_per_slot(B, 0);
+    std::vector<size_t> draft_fast;
+    std::vector<size_t> draft_exact;
+    for (size_t b = 0; b < B; ++b) {
+      Slot& sl = FindSlot(ids[b]);
+      slot_ptrs[b] = &sl;
+      const int rem_tok = sl.req.max_tokens - static_cast<int>(sl.emitted);
+      const int kv_used = static_cast<int>(sl.req.ids.size() + sl.emitted) - 1;
+      const int rem_ctx = sl.capacity - kv_used;
+      const int rem = std::min(rem_tok, rem_ctx);
+      if (dspark_enabled_ && sl.req.spec > 0 && rem > 1) {
+        const int req_cap = std::min(sl.req.spec, blk_cap);
+        k_max_per_slot[b] = std::min(req_cap, rem - 1);
+        if (k_max_per_slot[b] > 0) {
+          if (sl.exact_mode) draft_exact.push_back(b);
+          else draft_fast.push_back(b);
+        }
+      }
+    }
+
+    bool mutated = false;
+    try {
+      // Phase 1: Batched DSpark block proposal across all drafting slots (partitioned by exact_mode).
+      std::vector<std::vector<int>> drafts_per_slot(B);
+      auto run_propose_group = [&](const std::vector<size_t>& group, bool exact_mode) {
+        if (group.empty()) return;
+        mutated = true;
+        std::vector<crucible::deepseekv41::DsparkProposal> props;
+        if (group.size() == 1u) {
+          const size_t b = group[0];
+          Slot& sl = *slot_ptrs[b];
+          props.push_back(crucible::deepseekv41::RunDsv41ProposeDsparkTu(*model_, sl.last_token, sl.dev_state,
+                                                                         k_max_per_slot[b], /*conf_threshold=*/0.0f,
+                                                                         exact_mode, stream_->handle,
+                                                                         ScreenHint(sl, exact_mode)));
+        } else {
+          std::vector<int> seeds(group.size());
+          std::vector<const crucible::deepseekv41::Dsv41DeviceState*> states(group.size());
+          std::vector<int> max_drafts(group.size());
+          HeadScreenHint batch_hint = HeadScreenHint::kGreedy;
+          for (size_t i = 0; i < group.size(); ++i) {
+            const size_t b = group[i];
+            seeds[i] = slot_ptrs[b]->last_token;
+            states[i] = &slot_ptrs[b]->dev_state;
+            max_drafts[i] = k_max_per_slot[b];
+            batch_hint = CombineHeadScreenHint(batch_hint, ScreenHint(*slot_ptrs[b], exact_mode));
+          }
+          props = crucible::deepseekv41::RunDsv41ProposeDsparkBatchTu(
+              *model_, seeds, states, max_drafts, /*conf_threshold=*/0.0f, exact_mode, stream_->handle, batch_hint);
+        }
+        std::vector<int> no_buckets;
+        for (size_t i = 0; i < group.size(); ++i) {
+          const size_t b = group[i];
+          Slot& sl = *slot_ptrs[b];
+          const int keep_d = std::min(k_max_per_slot[b], props[i].confidence_keep_len);
+          std::vector<int> drafts(props[i].draft_tokens.begin(), props[i].draft_tokens.begin() + keep_d);
+          sl.req.phases.LimitDrafts(drafts, sl.sampler.Phase(), cfg_.geom.num_experts_per_tok, no_buckets);
+          if (sl.grammar) crucible::CutDrafts(*sl.grammar, drafts);
+          drafts_per_slot[b] = std::move(drafts);
+        }
+      };
+      run_propose_group(draft_fast, false);
+      run_propose_group(draft_exact, true);
+
+      // Phase 2: Unified cross-slot batched forward + per-sub-batch verify/rollback/DSpark KV update.
+      std::vector<bool> is_spec(B, false);
+      std::vector<bool> need_taps(B, false);
+      std::vector<std::vector<int>> verify_ids(B);
+      std::vector<Events> slot_events(B);
+      std::vector<int> slot_accepted(B, 0);
+      std::vector<int> slot_keep(B, 1);
+      std::vector<bool> slot_finished(B, false);
+      std::vector<bool> slot_finished_stop(B, false);
+      std::vector<bool> slot_dead_end(B, false);
+      std::vector<size_t> fwd_fast;
+      std::vector<size_t> fwd_exact;
+      for (size_t b = 0; b < B; ++b) {
+        Slot& sl = *slot_ptrs[b];
+        const int k_draft = static_cast<int>(drafts_per_slot[b].size());
+        is_spec[b] = (k_draft > 0);
+        need_taps[b] = (dspark_enabled_ && sl.req.spec > 0);
+        verify_ids[b].reserve(static_cast<size_t>(k_draft + 1));
+        verify_ids[b].push_back(sl.last_token);
+        for (int i = 0; i < k_draft; ++i) verify_ids[b].push_back(drafts_per_slot[b][static_cast<size_t>(i)]);
+        if (sl.exact_mode) fwd_exact.push_back(b);
+        else fwd_fast.push_back(b);
+      }
+
+      auto run_verify_group = [&](const std::vector<size_t>& group, bool exact_mode) {
+        size_t pos = 0;
+        while (pos < group.size()) {
+          std::vector<size_t> sub;
+          int sub_rows = 0;
+          while (pos < group.size() && static_cast<int>(sub.size()) < kDsv41MaxServeStreams) {
+            const int r_b = static_cast<int>(verify_ids[group[pos]].size());
+            if (!sub.empty() && sub_rows + r_b > ws_row_cap) break;
+            sub.push_back(group[pos++]);
+            sub_rows += r_b;
+          }
+          mutated = true;
+          const size_t S = sub.size();
+          std::vector<int> sub_row_off(S, 0);
+          std::vector<std::vector<float>> sub_logits;
+          if (S == 1u) {
+            const size_t b = sub[0];
+            Slot& sl = *slot_ptrs[b];
+            const auto route = Dsv41RouteForPhase(cfg_, sl.req.phases, sl.sampler.Phase());
+            sub_logits.push_back(crucible::deepseekv41::RunDsv41ForwardTu(
+                *model_, verify_ids[b], sl.dev_state, /*full_logits=*/is_spec[b], exact_mode, stream_->handle, nullptr,
+                /*capture_dspark_taps=*/need_taps[b], is_spec[b] ? &sl.rollback : nullptr, /*compute_logits=*/true,
+                ScreenHint(sl, exact_mode), 0, route));
+          } else {
+            std::vector<crucible::deepseekv41::Dsv41GpuBatchSlot> bslots(S);
+            HeadScreenHint batch_hint = HeadScreenHint::kGreedy;
+            int off = 0;
+            for (size_t i = 0; i < S; ++i) {
+              const size_t b = sub[i];
+              Slot& sl = *slot_ptrs[b];
+              sub_row_off[i] = off;
+              off += static_cast<int>(verify_ids[b].size());
+              bslots[i].state = &sl.dev_state;
+              bslots[i].input_ids = verify_ids[b];
+              bslots[i].capture_dspark_taps = need_taps[b];
+              bslots[i].rb = is_spec[b] ? &sl.rollback : nullptr;
+              bslots[i].moe_route = Dsv41RouteForPhase(cfg_, sl.req.phases, sl.sampler.Phase());
+              batch_hint = CombineHeadScreenHint(batch_hint, ScreenHint(sl, exact_mode));
+            }
+            sub_logits = crucible::deepseekv41::RunDsv41BatchedForwardTu(*model_, bslots, /*full_logits=*/true,
+                                                                         exact_mode, stream_->handle, batch_hint);
+          }
+
+          std::vector<crucible::deepseekv41::Dsv41GpuDsparkUpdateSlot> upd_slots;
+          upd_slots.reserve(S);
+          for (size_t i = 0; i < S; ++i) {
+            const size_t b = sub[i];
+            Slot& sl = *slot_ptrs[b];
+            if (!is_spec[b]) {
+              sl.pending_logits = std::move(sub_logits[i]);
+              if (need_taps[b]) upd_slots.push_back({&sl.dev_state, sub_row_off[i], 1});
+              continue;
+            }
+            const int k_draft = static_cast<int>(drafts_per_slot[b].size());
+            int accepted = 0;
+            int keep_steps = 1;
+            bool finished = false;
+            bool finished_stop = false;
+            bool dead_end = false;
+            for (int r = 0; r <= k_draft; ++r) {
+              std::vector<float> row_logits(sub_logits[i].begin() + static_cast<ptrdiff_t>(r) * V,
+                                            sub_logits[i].begin() + static_cast<ptrdiff_t>(r + 1) * V);
+              const int tok = sl.sampler.Draw(sl.req, row_logits, sl.emitted, sl.grammar.get(), nullptr);
+              if (sl.grammar && sl.grammar->DeadEnd()) {
+                dead_end = true;
+                keep_steps = std::max(1, r);
+                Event err;
+                err.kind = CRUCIBLE_EVENT_ERROR;
+                err.request_id = sl.request_id;
+                err.slot_generation = sl.generation;
+                err.message = crucible::kConstraintDeadEndMessage;
+                slot_events[b].push_back(std::move(err));
+                break;
+              }
+              slot_events[b].push_back(CommitTarget(sl, tok));
+
+              const bool matched_draft = (r < k_draft && tok == drafts_per_slot[b][static_cast<size_t>(r)]);
+              if (matched_draft) ++accepted;
+              const bool is_stop =
+                  (sl.req.default_stop && IsDsv41Eos(cfg_, tok)) ||
+                  (std::find(sl.req.stop_ids.begin(), sl.req.stop_ids.end(), tok) != sl.req.stop_ids.end()) ||
+                  (sl.grammar && sl.grammar->Terminated());
+              const bool hit_limit = (static_cast<int>(sl.emitted) >= sl.req.max_tokens) ||
+                                     (static_cast<int>(sl.req.ids.size() + sl.emitted) - 1 >= sl.capacity);
+              if (is_stop || hit_limit) {
+                finished = true;
+                finished_stop = is_stop;
+                keep_steps = r + 1;
+                break;
+              }
+              if (matched_draft) {
+                keep_steps = accepted + 1;
+              } else {
+                keep_steps = accepted + 1;
+                break;
+              }
+            }
+            crucible::deepseekv41::RunDsv41RestoreVerifyStepTu(*model_, sl.dev_state, sl.rollback, keep_steps,
+                                                               stream_->handle);
+            slot_accepted[b] = accepted;
+            slot_keep[b] = keep_steps;
+            slot_finished[b] = finished;
+            slot_finished_stop[b] = finished_stop;
+            slot_dead_end[b] = dead_end;
+            if (!dead_end) upd_slots.push_back({&sl.dev_state, sub_row_off[i], keep_steps});
+          }
+          if (!upd_slots.empty()) {
+            crucible::deepseekv41::RunDsv41UpdateDsparkKvBatchedTu(*model_, upd_slots, exact_mode, stream_->handle);
+          }
+        }
+      };
+      run_verify_group(fwd_fast, false);
+      run_verify_group(fwd_exact, true);
+
+      // Phase 3: Update host slot state, finalize completed slots, and emit events in exact `ids` order.
+      const double step_dt = SteadyNowSeconds() - t0;
+      Events out;
+      for (size_t b = 0; b < B; ++b) {
+        Slot& sl = *slot_ptrs[b];
+        if (!is_spec[b]) {
+          sl.history.push_back(sl.last_token);
+          sl.cache_key.push_back(sl.last_token);
+          sl.decoder_contiguous_rows = std::min(W, sl.decoder_contiguous_rows + 1);
+          if (need_taps[b]) sl.mtp_contiguous_rows = std::min(W, sl.mtp_contiguous_rows + 1);
+          else sl.mtp_contiguous_rows = 0;
+          sl.decode_s += step_dt;
+          Events evs = EmitNextToken(sl);
+          out.insert(out.end(), std::make_move_iterator(evs.begin()), std::make_move_iterator(evs.end()));
+          continue;
+        }
+        if (slot_dead_end[b]) {
+          sl.resident_valid = false;
+          sl.resident_history.clear();
+          sl.resident_cache_key.clear();
+          sl.resident_images.clear();
+          sl.active = false;
+          sl.request_id = 0;
+          sl.pending_logits.clear();
+          sl.grammar.reset();
+          sl.images.clear();
+          sl.staged_images.clear();
+          sl.encoded_spans.clear();
+          sl.encoded_image_flags.clear();
+          sl.full_cache_key.clear();
+          sl.cache_key.clear();
+          out.insert(out.end(), std::make_move_iterator(slot_events[b].begin()),
+                     std::make_move_iterator(slot_events[b].end()));
+          continue;
+        }
+        const int keep_steps = slot_keep[b];
+        sl.history.insert(sl.history.end(), verify_ids[b].begin(), verify_ids[b].begin() + keep_steps);
+        sl.cache_key.insert(sl.cache_key.end(), verify_ids[b].begin(), verify_ids[b].begin() + keep_steps);
+        sl.decoder_contiguous_rows = std::min(W, sl.decoder_contiguous_rows + keep_steps);
+        sl.mtp_contiguous_rows = std::min(W, sl.mtp_contiguous_rows + keep_steps);
+        sl.has_draft = true;
+        sl.draft_proposed += static_cast<int64_t>(drafts_per_slot[b].size());
+        sl.draft_accepted += slot_accepted[b];
+        ++sl.draft_steps;
+        sl.decode_s += step_dt;
+        out.insert(out.end(), std::make_move_iterator(slot_events[b].begin()),
+                   std::make_move_iterator(slot_events[b].end()));
+        if (slot_finished[b]) {
+          FinalizeCompletedSlot(sl);
+          out.push_back(MakeDoneEvent(sl, slot_finished_stop[b]));
+          sl.active = false;
+          sl.grammar.reset();
+        }
+      }
+      return out;
+    } catch (...) {
+      if (mutated) poisoned_ = true;
+      throw;
+    }
   }
 
   Events SpecStep(uint64_t id) override {
@@ -583,8 +860,8 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
     const int W = std::max(1, cfg_.geom.sliding_window);
     bool mutated = false;
     try {
-      for (uint64_t id : ids) {
-        Slot& sl = FindSlot(id);
+      if (ids.size() == 1u) {
+        Slot& sl = FindSlot(ids[0]);
         const bool exact_mode = sl.exact_mode;
         const double t0 = SteadyNowSeconds();
         mutated = true;
@@ -603,6 +880,80 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
           sl.mtp_contiguous_rows = 0;
         }
         sl.decode_s += (SteadyNowSeconds() - t0);
+        return EmitNextToken(sl);
+      }
+
+      const size_t B = ids.size();
+      const int max_sub = std::min(kDsv41MaxServeStreams, std::max(prefill_rows_, 1));
+      const double t0 = SteadyNowSeconds();
+      std::vector<Slot*> slot_ptrs(B, nullptr);
+      std::vector<bool> use_dspark(B, false);
+      std::vector<size_t> fast_idx;
+      std::vector<size_t> exact_idx;
+      for (size_t b = 0; b < B; ++b) {
+        Slot& sl = FindSlot(ids[b]);
+        slot_ptrs[b] = &sl;
+        use_dspark[b] = (dspark_enabled_ && sl.req.spec > 0);
+        if (sl.exact_mode) exact_idx.push_back(b);
+        else fast_idx.push_back(b);
+      }
+
+      auto run_step_group = [&](const std::vector<size_t>& group, bool exact_mode) {
+        for (size_t pos = 0; pos < group.size(); pos += static_cast<size_t>(max_sub)) {
+          const size_t S = std::min<size_t>(static_cast<size_t>(max_sub), group.size() - pos);
+          mutated = true;
+          if (S == 1u) {
+            const size_t b = group[pos];
+            Slot& sl = *slot_ptrs[b];
+            const auto route = Dsv41RouteForPhase(cfg_, sl.req.phases, sl.sampler.Phase());
+            sl.pending_logits = crucible::deepseekv41::RunDsv41ForwardTu(
+                *model_, {sl.last_token}, sl.dev_state, /*full_logits=*/false, exact_mode, stream_->handle, nullptr,
+                /*capture_dspark_taps=*/use_dspark[b], nullptr, /*compute_logits=*/true, ScreenHint(sl, exact_mode), 0,
+                route);
+            if (use_dspark[b]) {
+              crucible::deepseekv41::RunDsv41UpdateDsparkKvTu(*model_, sl.dev_state, 1, exact_mode, stream_->handle);
+            }
+            continue;
+          }
+          std::vector<crucible::deepseekv41::Dsv41GpuBatchSlot> bslots(S);
+          HeadScreenHint batch_hint = HeadScreenHint::kGreedy;
+          for (size_t i = 0; i < S; ++i) {
+            const size_t b = group[pos + i];
+            Slot& sl = *slot_ptrs[b];
+            bslots[i].state = &sl.dev_state;
+            bslots[i].input_ids = {sl.last_token};
+            bslots[i].capture_dspark_taps = use_dspark[b];
+            bslots[i].moe_route = Dsv41RouteForPhase(cfg_, sl.req.phases, sl.sampler.Phase());
+            batch_hint = CombineHeadScreenHint(batch_hint, ScreenHint(sl, exact_mode));
+          }
+          std::vector<std::vector<float>> sub_logits = crucible::deepseekv41::RunDsv41BatchedForwardTu(
+              *model_, bslots, /*full_logits=*/false, exact_mode, stream_->handle, batch_hint);
+          std::vector<crucible::deepseekv41::Dsv41GpuDsparkUpdateSlot> upd_slots;
+          upd_slots.reserve(S);
+          for (size_t i = 0; i < S; ++i) {
+            const size_t b = group[pos + i];
+            slot_ptrs[b]->pending_logits = std::move(sub_logits[i]);
+            if (use_dspark[b]) {
+              upd_slots.push_back({&slot_ptrs[b]->dev_state, static_cast<int>(i), 1});
+            }
+          }
+          if (!upd_slots.empty()) {
+            crucible::deepseekv41::RunDsv41UpdateDsparkKvBatchedTu(*model_, upd_slots, exact_mode, stream_->handle);
+          }
+        }
+      };
+      run_step_group(fast_idx, false);
+      run_step_group(exact_idx, true);
+
+      const double step_dt = SteadyNowSeconds() - t0;
+      for (size_t b = 0; b < B; ++b) {
+        Slot& sl = *slot_ptrs[b];
+        sl.history.push_back(sl.last_token);
+        sl.cache_key.push_back(sl.last_token);
+        sl.decoder_contiguous_rows = std::min(W, sl.decoder_contiguous_rows + 1);
+        if (use_dspark[b]) sl.mtp_contiguous_rows = std::min(W, sl.mtp_contiguous_rows + 1);
+        else sl.mtp_contiguous_rows = 0;
+        sl.decode_s += step_dt;
         Events evs = EmitNextToken(sl);
         out.insert(out.end(), std::make_move_iterator(evs.begin()), std::make_move_iterator(evs.end()));
       }
