@@ -247,16 +247,20 @@ impl NativeTokenizer {
             }
             let think_end_id = tokenizer.think_end_id().map(i64::from);
             // The bare DSML token also occurs inside arguments and closing tags. It is not a delimiter.
+            // Strip the trailing `>` for multi-token BPE boundaries so both `>` and BPE-merged `>\n` (`>Ċ`)
+            // trigger Phase::ToolCall entry and exit without colliding with `<｜DSML｜ invoke>` or `parameter>`.
             use crucible_chat::deepseekv41::{CALLS_CLOSE, CALLS_OPEN};
             let tool_ids = [CALLS_OPEN, CALLS_CLOSE].map(|s| tokenizer.control_id(s).map(i64::from));
             let tool_seqs = if tool_ids[0].is_none() && tool_ids[1].is_none() {
+                let open_prefix = CALLS_OPEN.strip_suffix('>').unwrap_or(CALLS_OPEN);
+                let close_prefix = CALLS_CLOSE.strip_suffix('>').unwrap_or(CALLS_CLOSE);
                 let open = tokenizer
-                    .tokenize_segment(CALLS_OPEN, true)
+                    .tokenize_segment(open_prefix, true)
                     .ok()
                     .filter(|ids| (2..=16).contains(&ids.len()))
                     .map(to_i64);
                 let close = tokenizer
-                    .tokenize_segment(CALLS_CLOSE, true)
+                    .tokenize_segment(close_prefix, true)
                     .ok()
                     .filter(|ids| (2..=16).contains(&ids.len()))
                     .map(to_i64);

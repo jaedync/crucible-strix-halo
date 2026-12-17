@@ -338,6 +338,64 @@ void TestMultiTokenToolPhases() {
     assert(s_new.phase == p_old && s_new.match_len == 0);
   }
 
+  // DeepSeek-V4.1 BPE `">\n"` regression: `<｜DSML｜ calls` ([30, 128825, 10699]) and
+  // `</｜DSML｜ calls` ([1718, 128825, 10699]) match both bare `>` (32) and merged `>\n` (1018)
+  // without colliding with `<｜DSML｜ invoke>` ([30, 128825, 10700, ...]).
+  {
+    PhaseParser parser;
+    const std::string json =
+        R"({"in_thinking":1,"think_end_id":128799,"output_sampling":{"temperature":0.5},
+            "tool_sampling":{"temperature":0.15},
+            "tool_start_ids":[30,128825,10699],"tool_end_ids":[1718,128825,10699]})";
+    st::Scanner s(json, "dsv41-bpe-test", /*recover=*/true);
+    s.Expect('{');
+    while (!s.Peek('}')) {
+      const std::string k = s.Str();
+      s.Expect(':');
+      assert(parser.Read(k, s));
+      s.Separator('}');
+    }
+    s.Expect('}');
+    Phases dsv;
+    parser.Apply(dsv, Options{.temperature = 0.6}, 129280, 32, /*allow_multi_tool=*/true);
+    PhaseState dst = dsv.InitialState();
+    assert(dst.phase == Phase::Thinking);
+    dst = dsv.Step(dst, 128799);
+    assert(dst.phase == Phase::Output && dst.match_len == 0);
+    // `<｜DSML｜ invoke>\n` must NOT enter ToolCall.
+    for (int t : {30, 128825, 10700, 1018}) {
+      dst = dsv.Step(dst, t);
+      assert(dst.phase == Phase::Output);
+    }
+    assert(dst.match_len == 0);
+    // Both `>` (32) and BPE-merged `>\n` (1018) enter and exit ToolCall cleanly.
+    for (int tail : {1018, 32}) {
+      for (int t : {30, 128825}) {
+        dst = dsv.Step(dst, t);
+        assert(dst.phase == Phase::Output);
+      }
+      dst = dsv.Step(dst, 10699);
+      assert(dst.phase == Phase::ToolCall && dst.match_len == 0);
+      assert(dsv.Active(Options{.temperature = 0.6}, dst.phase).temperature == 0.15);
+      dst = dsv.Step(dst, tail);
+      assert(dst.phase == Phase::ToolCall && dst.match_len == 0);
+      // `</｜DSML｜ invoke>\n` inside ToolCall must NOT exit ToolCall.
+      for (int t : {1718, 128825, 10700, tail}) {
+        dst = dsv.Step(dst, t);
+        assert(dst.phase == Phase::ToolCall);
+      }
+      for (int t : {1718, 128825}) {
+        dst = dsv.Step(dst, t);
+        assert(dst.phase == Phase::ToolCall);
+      }
+      dst = dsv.Step(dst, 10699);
+      assert(dst.phase == Phase::Output && dst.match_len == 0);
+      assert(dsv.Active(Options{.temperature = 0.6}, dst.phase).temperature == 0.5);
+      dst = dsv.Step(dst, tail);
+      assert(dst.phase == Phase::Output && dst.match_len == 0);
+    }
+  }
+
   // Invalid multi-token inputs must be rejected even when allow_multi_tool = true.
   for (const std::string bad : {
            R"({"tool_sampling":{},"tool_start_ids":[],"tool_end_ids":[1,2]})",
