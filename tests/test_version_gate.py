@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from bundle_fakes import write_bundle
+from bundle_fakes import FIVE_PLUGINS, write_bundle
 import http.server
 import json
 import os
@@ -117,6 +117,18 @@ def test_manifest_commit_matching_public_tag_passes(tmp_path):
     assert version_gate.check_manifest("v0.34.0", repo, assets) == []
     done = cli("v0.34.0", "--tree", str(repo), "--assets", str(assets))
     assert done.returncode == 0 and "VERSION GATE PASS v0.34.0" in done.stdout
+
+
+@pytest.mark.parametrize("tag,accepted", [
+    ("v0.44.27", True), ("v0.44.34", False), ("v0.45.1", True), ("v0.45.2", False),
+])
+def test_five_plugins_only_match_their_published_tags(tmp_path, tag, accepted):
+    repo, commit = make_tagged_repo(tmp_path / "pub", tag)
+    assets = tmp_path / "dist"
+    assets.mkdir()
+    write_bundle(assets, tag, commit, plugins=FIVE_PLUGINS)
+    problems = version_gate.check_manifest(tag, repo, assets)
+    assert (not problems) == accepted, problems
 
 
 def test_manifest_commit_differing_from_public_tag_fails(tmp_path):

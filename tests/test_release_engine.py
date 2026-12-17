@@ -14,6 +14,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from bundle_fakes import FAMILIES
+
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 
@@ -26,7 +28,6 @@ READELF = shutil.which("readelf")
 TAG = "v9.9.9"
 COMMIT = "a" * 40
 ASSET = f"crucible-{TAG}-linux-x86_64-gfx1151.tar.gz"
-FAMILIES = ("deepseekv41", "flashnext", "glm5next", "inkling2", "qwen4")
 
 
 def sha256_file(p):
@@ -197,6 +198,9 @@ class LibraryListTest(Fixture):
         dsv41_plugin = self.t / "deepseekv41.so"
         self.cc(dsv41_plugin, "int dsv41(void){return 41;}", "-shared", "-fPIC")
         args[args.index("--deepseekv41-plugin") + 1] = str(dsv41_plugin)
+        nemo_plugin = self.t / "nemochonk.so"
+        self.cc(nemo_plugin, "int nemo(void){return 5;}", "-shared", "-fPIC")
+        args[args.index("--nemochonk-plugin") + 1] = str(nemo_plugin)
         r = self.tool(*args)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual({p.name for p in out.iterdir()}, {"SHA256SUMS", ASSET})
@@ -211,10 +215,10 @@ class LibraryListTest(Fixture):
                 self.assertEqual((item.uid, item.gid, item.mtime, item.uname, item.gname), (0, 0, 0, "", ""))
             manifest = json.load(tar.extractfile("manifest.json"))
             self.assertEqual(set(manifest["members"]), names)
+            distinct = {"libcrucible_qwen4.so": plugin, "libcrucible_deepseekv41.so": dsv41_plugin,
+                        "libcrucible_nemochonk.so": nemo_plugin}
             for name in names:
-                expected = plugin if name == "libcrucible_qwen4.so" else (
-                    dsv41_plugin if name == "libcrucible_deepseekv41.so" else binary
-                )
+                expected = distinct.get(name, binary)
                 self.assertEqual(tar.extractfile(name).read(), expected.read_bytes())
                 self.assertEqual(manifest["members"][name], {"sha256": sha256_file(expected), "size": expected.stat().st_size})
         self.assertEqual((manifest["tag"], manifest["commit"], manifest["schema_version"]), (TAG, COMMIT, 2))
@@ -225,14 +229,18 @@ class LibraryListTest(Fixture):
         self.assertEqual(manifest["needs_extra"], ["libz.so.1"])
         self.assertEqual(manifest["rocm_needs"], ["libzstd.so.1"])
 
-    def test_release_requires_deepseekv41_plugin_argument(self):
+    def test_release_requires_every_plugin_argument(self):
         binary, rocm = self.world()
-        args = self.release_args(binary, self.t / "dist", "--rocm-path", str(rocm))
-        idx = args.index("--deepseekv41-plugin")
-        del args[idx:idx + 2]
-        r = self.tool(*args)
-        self.assertEqual(r.returncode, 2)
-        self.assertIn("--deepseekv41-plugin", r.stderr)
+        for family in FAMILIES:
+            with self.subTest(family=family):
+                args = self.release_args(binary, self.t / "dist", "--rocm-path", str(rocm))
+                flag = f"--{family}-plugin"
+                idx = args.index(flag)
+                del args[idx:idx + 2]
+                r = self.tool(*args)
+                self.assertEqual(r.returncode, 2)
+                self.assertIn(flag, r.stderr)
+                self.assertFalse((self.t / "dist").exists())
 
     def test_release_is_reproducible(self):
         binary, rocm = self.world()

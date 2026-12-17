@@ -16,6 +16,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from bundle_fakes import FAMILIES, FIVE_FAMILIES, FOUR_FAMILIES, PLUGINS, bundle_source
 from crucible_cli_fakes import TIMER_CGROUP  # noqa: E402
 from crucible_update_fakes import CANARY, EMAIL, GIT, GIT_ENV, NEW, OLD, STEM, World, git, sha256_bytes, sha256_file, snapshot  # noqa: E402
 
@@ -1366,18 +1367,13 @@ class UninstallTest(Base):
 
 
 class CrossVersionBundleTest(Base):
-    """A 4-plugin (v0.44.26) or 5-plugin updater delegates staging to the verified target tag's bundle.py,
-    refuses unsafe stage modules, keeps serve.sh aligned across format transitions, and prompts cleanly on /dev/tty."""
+    """An older updater delegates staging to the verified target tag's bundle.py."""
 
-    FOUR_FAMILIES = 'FAMILIES = ("flashnext", "glm5next", "inkling2", "qwen4")'
-    FIVE_FAMILIES = 'FAMILIES = ("deepseekv41", "flashnext", "glm5next", "inkling2", "qwen4")'
     FUTURE_FAMILY = "nextgen"
     FUTURE_PLUGIN = f"libcrucible_{FUTURE_FAMILY}.so"
 
-    def _four_plugin_bundle_source(self):
-        src = Path(bundle.__file__).read_text()
-        self.assertIn(self.FIVE_FAMILIES, src)
-        return src.replace(self.FIVE_FAMILIES, self.FOUR_FAMILIES, 1)
+    def _future_bundle_source(self):
+        return bundle_source((*FAMILIES, self.FUTURE_FAMILY))
 
     def _load_bundle_module(self, name, src, tmp_dir):
         import importlib.util
@@ -1388,12 +1384,6 @@ class CrossVersionBundleTest(Base):
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
         return mod
-
-    def _six_plugin_bundle_source(self):
-        src = Path(bundle.__file__).read_text()
-        new = f'FAMILIES = ("deepseekv41", "flashnext", "glm5next", "inkling2", "{self.FUTURE_FAMILY}", "qwen4")'
-        self.assertIn(self.FIVE_FAMILIES, src)
-        return src.replace(self.FIVE_FAMILIES, new, 1)
 
     def _write_plugin_release(self, w, plugins, tag=NEW, commit=None, server=b"#!/bin/sh\necho server-rel\n"):
         from bundle_fakes import write_bundle
@@ -1428,25 +1418,36 @@ class CrossVersionBundleTest(Base):
         if symlink_target is not None:
             dest.symlink_to(symlink_target)
         else:
-            dest.write_text(bundle_text if bundle_text is not None else self._six_plugin_bundle_source())
+            dest.write_text(bundle_text if bundle_text is not None else self._future_bundle_source())
         git(w.src, "add", "-A")
         git(w.src, "commit", "-q", "-m", "stage bundle")
         git(w.src, "tag", "-f", NEW)
         w.new_commit = git(w.src, "rev-parse", "HEAD")
 
-    def test_four_plugin_v04426_upgrades_to_five_plugin_deepseekv41_release(self):
-        from bundle_fakes import FOUR_PLUGINS, PLUGINS
-
-        w = self.world()
-        four_mod = self._load_bundle_module("bundle_v04426_four", self._four_plugin_bundle_source(), w.t)
-        self._make_format2_install(w, FOUR_PLUGINS, four_mod)
-        self._commit_stage_bundle(w, bundle_text=Path(bundle.__file__).read_text())
-        payload = self._write_plugin_release(w, PLUGINS, server=b"#!/bin/sh\necho server5\n")
+    def _check_transition(self, old_families, new_families, *, bad_health=False):
+        w = self.world(bad_health=bad_health)
+        old = self._load_bundle_module("old_bundle", bundle_source(old_families), w.t)
+        target = bundle if new_families == FAMILIES else self._load_bundle_module(
+            "target_bundle", bundle_source(new_families), w.t)
+        self.assertEqual(target.FAMILIES, new_families)
+        self._make_format2_install(w, old.FILES[1:], old)
+        self._commit_stage_bundle(w, bundle_text=Path(target.__file__).read_text())
+        payload = self._write_plugin_release(w, [f"libcrucible_{family}.so" for family in new_families])
         self.before = snapshot(w.dir)
 
-        with mock.patch.object(update, "bundle", four_mod), mock.patch.object(release, "bundle", four_mod):
+        with mock.patch.object(update, "bundle", old), mock.patch.object(release, "bundle", old):
             self.assertEqual(release.engine_release(w.dir)["tag"], OLD)
-            self.assertEqual(self.update("--yes"), 0, self.out)
+            self.assertEqual(self.update("--yes"), 4 if bad_health else 0, self.out)
+            self.assertIn(f"{len(new_families)} plugins", self.out)
+            if bad_health:
+                self.assertEqual(release.engine_release(w.dir)["tag"], OLD)
+                snap = snapshot(w.dir)
+                snap.pop(".crucible/update-hold")
+                self.assertEqual(snap, self.before)
+                self.assertEqual((w.dir / ".crucible/update-hold").read_text().strip(), NEW)
+                self.assertTrue(w.machine.active)
+                self.assertEqual(w.leftovers(), [])
+                return
 
         self.assertEqual((w.dir / "VERSION").read_text(), "0.2.0\n")
         self.assertEqual(git(w.dir, "rev-parse", "HEAD"), w.new_commit)
@@ -1455,44 +1456,44 @@ class CrossVersionBundleTest(Base):
             self.assertTrue(dst.is_file(), f"missing {dst}")
             self.assertTrue(os.access(dst, os.X_OK), f"not executable: {dst}")
             self.assertEqual(dst.read_bytes(), data)
-        self.assertTrue((w.dir / "build/lib/libcrucible_deepseekv41.so").is_file())
         record = json.loads((w.dir / "build/engine/release.json").read_text())
         self.assertEqual(set(record["members"]), set(payload))
-        self.assertIn("5 plugins", self.out)
-        bundle.check_install(w.dir / "build", record, NEW)
-        self.assertEqual(release.engine_release(w.dir)["tag"], NEW)
+        target.check_install(w.dir / "build", record, NEW)
+        with mock.patch.object(release, "bundle", target):
+            self.assertEqual(release.engine_release(w.dir)["tag"], NEW)
+
+    def test_four_plugin_v04426_upgrades_to_five_plugin_deepseekv41_release(self):
+        self._check_transition(FOUR_FAMILIES, FIVE_FAMILIES)
 
     def test_four_plugin_v04426_to_five_plugin_rolls_back_cleanly_on_health_failure(self):
-        from bundle_fakes import FOUR_PLUGINS, PLUGINS
+        self._check_transition(FOUR_FAMILIES, FIVE_FAMILIES, bad_health=True)
 
-        w = self.world(bad_health=True)
-        four_mod = self._load_bundle_module("bundle_v04426_four_rb", self._four_plugin_bundle_source(), w.t)
-        self._make_format2_install(w, FOUR_PLUGINS, four_mod)
+    def test_five_plugin_v0451_upgrades_to_six_plugin_nemochonk_release(self):
+        self._check_transition(FIVE_FAMILIES, FAMILIES)
+
+    def test_five_plugin_v0451_to_six_plugin_rolls_back_cleanly_on_health_failure(self):
+        self._check_transition(FIVE_FAMILIES, FAMILIES, bad_health=True)
+
+    def test_five_plugin_updater_rejects_an_old_member_set_for_the_new_tag(self):
+        w = self.world()
+        old = self._load_bundle_module("old_bundle", bundle_source(FIVE_FAMILIES), w.t)
+        self._make_format2_install(w, old.FILES[1:], old)
         self._commit_stage_bundle(w, bundle_text=Path(bundle.__file__).read_text())
-        self._write_plugin_release(w, PLUGINS, server=b"#!/bin/sh\necho server5\n")
+        self._write_plugin_release(w, old.FILES[1:])
         self.before = snapshot(w.dir)
+        with mock.patch.object(update, "bundle", old), mock.patch.object(release, "bundle", old):
+            self.assertEqual(self.update("--yes"), 1, self.out)
+            self.assertIn("all 6 plugins", self.out)
+            self.assertUntouched()
 
-        with mock.patch.object(update, "bundle", four_mod), mock.patch.object(release, "bundle", four_mod):
-            self.assertEqual(self.update("--yes"), 4, self.out)
-            self.assertEqual(release.engine_release(w.dir)["tag"], OLD)
-
-        self.assertFalse((w.dir / "build/lib/libcrucible_deepseekv41.so").exists())
-        snap = snapshot(w.dir)
-        snap.pop(".crucible/update-hold")
-        self.assertEqual(snap, self.before)
-        self.assertEqual((w.dir / ".crucible/update-hold").read_text().strip(), NEW)
-        self.assertTrue(w.machine.active)
-        self.assertEqual(w.leftovers(), [])
-
-    def test_five_plugin_updater_upgrades_to_future_six_plugin_release(self):
+    def test_current_updater_upgrades_to_future_plugin_release(self):
         import importlib.util
-        from bundle_fakes import PLUGINS
 
         w = self.world()
         self._make_format2_install(w, PLUGINS, bundle)
         self.assertEqual(release.engine_release(w.dir)["tag"], OLD)
         self._commit_stage_bundle(w)
-        payload = self._write_plugin_release(w, (*PLUGINS, self.FUTURE_PLUGIN), server=b"#!/bin/sh\necho server6\n")
+        payload = self._write_plugin_release(w, (*PLUGINS, self.FUTURE_PLUGIN))
         self.before = snapshot(w.dir)
 
         self.assertEqual(self.update("--yes"), 0, self.out)
@@ -1505,20 +1506,18 @@ class CrossVersionBundleTest(Base):
             self.assertEqual(dst.read_bytes(), data)
         record = json.loads((w.dir / "build/engine/release.json").read_text())
         self.assertEqual(set(record["members"]), set(payload))
-        self.assertIn("6 plugins", self.out)
+        self.assertIn(f"{len(PLUGINS) + 1} plugins", self.out)
         spec = importlib.util.spec_from_file_location("installed_future_bundle", w.dir / "tools/crucible_cli/bundle.py")
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
         mod.check_install(w.dir / "build", record, NEW)
 
-    def test_six_plugin_upgrade_rolls_back_cleanly_on_health_failure(self):
-        from bundle_fakes import PLUGINS
-
+    def test_future_plugin_upgrade_rolls_back_cleanly_on_health_failure(self):
         w = self.world(bad_health=True)
         self._make_format2_install(w, PLUGINS, bundle)
         self.assertEqual(release.engine_release(w.dir)["tag"], OLD)
         self._commit_stage_bundle(w)
-        self._write_plugin_release(w, (*PLUGINS, self.FUTURE_PLUGIN), server=b"#!/bin/sh\necho server6\n")
+        self._write_plugin_release(w, (*PLUGINS, self.FUTURE_PLUGIN))
         self.before = snapshot(w.dir)
 
         self.assertEqual(self.update("--yes"), 4, self.out)
@@ -1532,11 +1531,9 @@ class CrossVersionBundleTest(Base):
         self.assertEqual(w.leftovers(), [])
 
     def test_stage_bundle_symlink_is_refused(self):
-        from bundle_fakes import PLUGINS
-
         w = self.world()
         outside = w.t / "outside_bundle.py"
-        outside.write_text(self._six_plugin_bundle_source())
+        outside.write_text(self._future_bundle_source())
         self._commit_stage_bundle(w, symlink_target=str(outside))
         self._write_plugin_release(w, (*PLUGINS, self.FUTURE_PLUGIN))
         self.before = snapshot(w.dir)
@@ -1546,9 +1543,7 @@ class CrossVersionBundleTest(Base):
         self.assertUntouched()
 
     def test_stage_bundle_path_traversal_is_refused(self):
-        from bundle_fakes import PLUGINS
-
-        base_src = self._six_plugin_bundle_source()
+        base_src = self._future_bundle_source()
         cases = (
             ("installed_path_escape", base_src.replace(
                 'return build / name if name == "crucible" else build / "lib" / name',

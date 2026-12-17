@@ -17,6 +17,8 @@ import types
 import unittest
 from pathlib import Path
 
+from bundle_fakes import FAMILIES, FIVE_FAMILIES, FIVE_PLUGINS, PLUGINS
+
 ROOT = Path(__file__).resolve().parents[1]
 DOCKERFILE_GHCR = ROOT / "Dockerfile.ghcr"
 WORKFLOW_GHCR = ROOT / ".github/workflows/ghcr.yml"
@@ -65,6 +67,7 @@ def _make_release_bundle(
     dest: Path,
     *,
     tag: str = "v0.44.32",
+    plugins: tuple[str, ...] = FIVE_PLUGINS,
     commit: str = "a" * 40,
     dirty: str = "0",
     build_info_commit: str | None = None,
@@ -87,7 +90,7 @@ def _make_release_bundle(
     """Create a synthetic release archive and SHA256SUMS matching tools/release_engine.py."""
     asset = bundle.asset_name(tag)
     archive = dest / asset
-    payloads = {name: f"synthetic-{name}-{tag}\n".encode() for name in bundle.FILES}
+    payloads = {name: f"synthetic-{name}-{tag}\n".encode() for name in ("crucible", *plugins)}
     members = {
         name: {"size": len(data), "sha256": hashlib.sha256(data).hexdigest()}
         for name, data in payloads.items()
@@ -249,21 +252,35 @@ class DockerfileGhcrVerifierTests(unittest.TestCase):
         )
 
     def test_valid_release_archive_verifies_with_commit_and_empty_commit(self):
-        for commit_arg in ("a" * 40, ""):
-            with self.subTest(commit_arg=commit_arg), tempfile.TemporaryDirectory() as tmp:
+        cases = (("v0.44.32", FIVE_PLUGINS, ""), ("v0.45.1", FIVE_PLUGINS, "a" * 40),
+                 ("v0.46.0", PLUGINS, ""), ("v0.46.0", PLUGINS, "a" * 40))
+        for tag, plugins, commit in cases:
+            with self.subTest(tag=tag, commit=commit), tempfile.TemporaryDirectory() as tmp:
                 rel = Path(tmp) / "rel"
                 out = Path(tmp) / "out"
                 rel.mkdir()
-                _make_release_bundle(rel, tag="v0.44.32", commit="a" * 40)
-                proc = self._run_verifier(rel, out, version="v0.44.32", commit=commit_arg)
+                _make_release_bundle(rel, tag=tag, plugins=plugins)
+                proc = self._run_verifier(rel, out, version=tag, commit=commit)
                 self.assertEqual(proc.returncode, 0, proc.stderr)
-                self.assertEqual((out / "VERSION").read_text(encoding="utf-8"), "0.44.32\n")
+                self.assertEqual((out / "VERSION").read_text(encoding="utf-8"), tag[1:] + "\n")
                 self.assertEqual((out / "VERSION").stat().st_mode & 0o777, 0o644)
                 self.assertEqual((out / "bin/crucible").stat().st_mode & 0o777, 0o755)
-                for family in bundle.FAMILIES:
-                    plugin = out / "lib/crucible" / f"libcrucible_{family}.so"
-                    self.assertTrue(plugin.is_file(), f"missing {plugin}")
-                    self.assertEqual(plugin.stat().st_mode & 0o777, 0o755)
+                lib = out / "lib/crucible"
+                self.assertEqual({p.name for p in lib.iterdir()}, set(plugins))
+                for name in plugins:
+                    self.assertEqual((lib / name).stat().st_mode & 0o777, 0o755)
+
+    def test_new_release_requires_an_intact_nemochonk_plugin(self):
+        tag = "v0.46.0"
+        for plugins, tamper in ((FIVE_PLUGINS, None), (PLUGINS, "libcrucible_nemochonk.so")):
+            with self.subTest(tamper=tamper), tempfile.TemporaryDirectory() as tmp:
+                rel = Path(tmp) / "rel"
+                rel.mkdir()
+                _make_release_bundle(rel, tag=tag, plugins=plugins, tamper_member=tamper)
+                proc = self._run_verifier(rel, Path(tmp) / "out", version=tag)
+                self.assertNotEqual(proc.returncode, 0)
+                if tamper:
+                    self.assertIn("member hash/size mismatch for libcrucible_nemochonk.so", proc.stderr)
 
     def test_rejects_invalid_and_tampered_inputs_with_specific_errors(self):
         dup_manifest = b'{"schema_version": 2, "schema_version": 2}'
@@ -360,11 +377,35 @@ class GhcrWorkflowTests(unittest.TestCase):
             i += 1
         self.assertGreaterEqual(run_blocks, 5)
 
+    def test_workflow_checks_the_plugins_for_the_requested_tag(self):
+        wf = WORKFLOW_GHCR.read_text(encoding="utf-8")
+        block = re.search(r'python3 -I - "\$ctx" .*?<<\'PY\'\n(.*?)\n\s+PY\n', wf, re.S)
+        self.assertIsNotNone(block)
+        script = textwrap.dedent(block.group(1))
+        cases = (("v0.45.1", FIVE_PLUGINS, FIVE_FAMILIES), ("v0.46.0", PLUGINS, FAMILIES),
+                 ("v0.46.0", FIVE_PLUGINS, None))
+        for tag, plugins, families in cases:
+            with self.subTest(tag=tag, plugins=plugins), tempfile.TemporaryDirectory() as tmp:
+                rel = Path(tmp) / "rel"
+                rel.mkdir()
+                archive, _ = _make_release_bundle(rel, tag=tag, plugins=plugins)
+                output = Path(tmp) / "output"
+                result = subprocess.run([sys.executable, "-I", "-", str(rel), tag, "a" * 40, archive.name],
+                                        input=script, cwd=ROOT, env={**os.environ, "GITHUB_OUTPUT": str(output)},
+                                        text=True, capture_output=True)
+                if families is None:
+                    self.assertNotEqual(result.returncode, 0)
+                else:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertIn("families=" + " ".join(families), output.read_text().splitlines())
+
     def test_verifies_bundle_before_sha256sum_smokes_nonroot_before_push(self):
         wf = WORKFLOW_GHCR.read_text(encoding="utf-8")
         for token in (
             "bundle.sums_hash(sums.read_bytes(), asset)",
-            "bundle.verify(archive, tag, commit)",
+            "bundle.verify(archive, tag, commit, published=True)",
+            "FAMILIES: ${{ steps.assets.outputs.families }}",
+            'for family in "${families[@]}"; do',
             'build_info.get("dirty") != "0"',
             'build_info.get("binary_sha256") != flashnext_sha',
             "sha256sum -c SHA256SUMS",
