@@ -327,6 +327,65 @@ pub(super) fn engram_projection_bytes(key: &str, cfg: &super::formats::DeepseekV
     }
 }
 
+/// Match the aligned uploads in `gpu_weights.h` and `vision_gpu.h`. Shard names do not identify
+/// SSD tables or the optional tower. Use the indexed tensor name and its own shape, including mixed-K tiles.
+pub(super) fn deepseekv41_tensor_bytes(
+    cfg: &super::formats::DeepseekV41Config,
+    key: &str,
+    tensor: &crucible_chat::Value,
+    include_mtp: bool,
+    include_vision: bool,
+) -> Option<u64> {
+    use crucible_chat::Value;
+    let key = key.strip_prefix("model.").unwrap_or(key);
+    let vision = key.starts_with("vision.")
+        || key.starts_with("aligner.")
+        || matches!(key, "image_start" | "image_newline" | "image_end");
+    if (vision && !include_vision)
+        || (key.starts_with("mtp.") && (!include_mtp || key.ends_with(".gate.bias_vl")))
+        || key.ends_with(".mul1")
+        || key.ends_with(".engram.embed.weight")
+        || key.ends_with(".engram.embed.scale")
+        || key.ends_with(".engram.wkv.scale")
+    {
+        return Some(0);
+    }
+    let dtype = tensor.get("dtype")?.as_str()?;
+    let shape = tensor.get("shape")?.as_list()?;
+    let elements = shape.iter().try_fold(1u64, |n, dim| match dim {
+        Value::Int(d) if *d > 0 => Some(n.saturating_mul(*d as u64)),
+        _ => None,
+    })?;
+    let groups = cfg.o_groups.max(1) as u64;
+    let markov_embed = key.ends_with(".markov_head.embed.weight") || key.ends_with(".markov_head.markov_w1.weight");
+    let linear = shape.len() == 2 && key.ends_with(".weight") && !key.ends_with(".patch_embed.proj.weight");
+    let width = match dtype {
+        // Engram expands once. Other FP8 matrices and their 32x32 scale grids stay in separate byte arrays.
+        "F8_E4M3" if key.ends_with(".engram.wkv.weight") => 2,
+        "F8_E4M3" | "F8_E8M0" => 1,
+        "I16" => 2, // EXL3 trellis
+        "F16" if key.ends_with(".suh") || key.ends_with(".svh") => 2,
+        _ if matches!(key, "embed.weight" | "embed_tokens.weight") => 2,
+        "BF16" if markov_embed || (vision && linear) => 2,
+        // PlanWoA uses SliceToF32 for each group of a non-FP8 unsplit matrix.
+        "F32" | "BF16" | "F16" if key.ends_with(".wo_a.weight") => {
+            return Some(align_up_256(elements.div_ceil(groups).saturating_mul(4)).saturating_mul(groups));
+        }
+        "F16" if linear && !markov_embed => 2,
+        "F32" | "BF16" | "F16" => 4,
+        _ => return None,
+    };
+    let mut bytes = align_up_256(elements.saturating_mul(width));
+    if key.ends_with(".gate.bias") || key.ends_with(".gate.e_score_correction_bias") {
+        // One router per layer. Its length gives the actual expert count, also for the smaller DSpark layers.
+        const LINEAR: u64 = 56; // sizeof(Dsv41DeviceLinear), three per Dsv41DeviceExpert
+        bytes = bytes
+            .saturating_add(align_up_256(elements.saturating_mul(3 * LINEAR)))
+            .saturating_add(align_up_256(groups.saturating_mul(LINEAR)));
+    }
+    Some(bytes)
+}
+
 /// Exact per-slot byte footprint for DeepSeek-V4.1-Flash, mirroring `engine/model/deepseekv41/arena_plan.h::PlanDeepseekV41SlotBytes`
 /// byte-for-byte. Both Engram layouts share one host row cache across all slots.
 pub fn deepseekv41_stream_bytes_with_tier(
@@ -739,7 +798,7 @@ pub fn deepseekv41_layout_fits_uma_with_vision(
     let short_bytes = (short_streams as u64).saturating_mul(deepseekv41_live_slot_bytes(cfg, short_ctx, include_mtp));
     let workspace = deepseekv41_live_workspace_bytes(cfg, prefill, full_ctx);
     // When --vision 1 is active, reserve the phase-aliased GPU vision scratch workspace (212.5 MiB on Flash 4.1).
-    // Vision weights sit in shared shards already counted by weights_bytes.
+    // The checkpoint measurement includes the tower weights only when vision is on.
     let vision_ws = if include_vision && cfg.has_vision { deepseekv41_vision_workspace_bytes(cfg) } else { 0 };
     // One raw Engram row cache belongs to the open table, not to each stream.
     let row_cache = if cfg.engram_layer_ids.is_empty() { 0 } else { 256 << 20 };
@@ -1007,6 +1066,53 @@ mod tests {
             "Sessions: 3 of 262,144 tokens (memory fit; 4 requested)."
         );
         assert_eq!(sessions_line(Some(3), None, None), None);
+    }
+
+    #[test]
+    fn deepseekv41_dense_uploads_keep_their_loader_width_and_alignment() {
+        let cfg = crate::cli::formats::DeepseekV41Config::flash_41(true);
+        let bytes = |key: &str, dtype, shape| {
+            let header = crucible_chat::pyjson::loads(&format!(r#"{{"dtype":"{dtype}","shape":[{shape}]}}"#)).unwrap();
+            deepseekv41_tensor_bytes(&cfg, key, &header, true, true).unwrap()
+        };
+        assert_eq!(bytes("layers.0.attn.wkv.weight", "F16", "512,5120"), 512 * 5120 * 2);
+        assert_eq!(bytes("layers.0.attn.wkv.weight", "BF16", "512,5120"), 512 * 5120 * 4);
+        assert_eq!(bytes("model.embed_tokens.weight", "BF16", "129280,5120"), 129280 * 5120 * 2);
+        assert_eq!(bytes("mtp.2.markov_head.markov_w1.weight", "F16", "129280,256"), 129280 * 256 * 4);
+        assert_eq!(bytes("layers.0.attn.wo_a.slice.0.weight", "F16", "1024,4096"), 1024 * 4096 * 2);
+        // PlanWoA expands a non-FP8 unsplit matrix into separately aligned F32 slices.
+        assert_eq!(bytes("layers.0.attn.wo_a.weight", "F16", "8,32"), 8 * 256);
+        assert_eq!(bytes("layers.0.attn.wo_a.slice.0.scale", "F8_E8M0", "1,4"), 256);
+    }
+
+    #[test]
+    fn rexl3_1m_prefill_with_dspark_keeps_six_gib_for_the_host() {
+        let cfg = crate::cli::formats::DeepseekV41Config::flash_41(true);
+        // 943a30c66b39: 153 FP8 code/scale pairs. The two Engram projections use F16 instead.
+        let native = 2_315_780_096 + 2_261_504;
+        let exl3 = 111_335_587_840 + 707_140_096; // trellises + F16 input and output scales
+        let embeddings = 1_390_018_560; // BF16 token and Markov embeddings
+        let expanded = 629_145_600 + 537_001_984; // Engram wkv in F16 and BF16 tensors promoted to F32
+        let text = native + exl3 + embeddings + expanded + 169_262_336 + 2_667_008; // F32 + descriptor tables
+        assert_eq!(text, 117_088_865_024);
+        for (vision, expected) in [(false, 127_293_808_640), (true, 128_488_796_160)] {
+            let weights = text + if vision { deepseekv41_vision_weight_bytes(&cfg, false) } else { 0 };
+            let fit = |budget| {
+                deepseekv41_layout_fits_uma_with_vision(
+                    budget, weights, 6 << 30, &cfg, 1, 1_048_576, 0, 0, 0, 4096, true, vision,
+                )
+            };
+            assert_eq!(fit(128 << 30), Ok(expected));
+            // Even with the 2 GiB auto-fit cache and the 6 GiB reserve, at least 6 GiB remains.
+            assert_eq!(
+                deepseekv41_layout_fits_uma_with_vision(
+                    122 << 30, weights, 6 << 30, &cfg, 1, 1_048_576, 0, 0, 2048, 4096, true, vision,
+                ),
+                Ok(expected + (2 << 30)),
+            );
+            assert_eq!(fit(expected), Ok(expected));
+            assert_eq!(fit(expected - 1), Err(expected));
+        }
     }
 
     #[test]

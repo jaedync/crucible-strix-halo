@@ -11,7 +11,7 @@ use super::rocm_setup;
 use super::run::{CONVERSATION_CACHE_MIB_DEFAULT, CTX_DEFAULT, HOST_RESERVE_MIB_DEFAULT};
 use crucible_chat::pyjson;
 use crucible_chat::Value;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 
@@ -246,6 +246,16 @@ pub(super) fn measure_checkpoint_for_window(
     dtype: Option<&str>,
     moe: MoeFit,
 ) -> (CheckpointFootprint, SlotStorage, MoeFit) {
+    measure_checkpoint_for_run(checkpoint, window, dtype, moe, false)
+}
+
+pub(super) fn measure_checkpoint_for_run(
+    checkpoint: &Path,
+    window: i64,
+    dtype: Option<&str>,
+    moe: MoeFit,
+    vision: bool,
+) -> (CheckpointFootprint, SlotStorage, MoeFit) {
     let compact = std::env::var("CRUCIBLE_COMPACT_STATE").ok().as_deref() != Some("0");
     let exact = std::env::var("CRUCIBLE_EXACT").ok();
     let env_kv = std::env::var("CRUCIBLE_QSA_KV_QUANT").ok();
@@ -257,7 +267,7 @@ pub(super) fn measure_checkpoint_for_window(
         checkpoint,
         compact,
         window,
-        StorageModes { exact: exact.as_deref() == Some("1"), pool: &pool, head_screen: &head_screen },
+        StorageModes { exact: exact.as_deref() == Some("1"), pool: &pool, head_screen: &head_screen, vision },
         kv_layout,
         pending_rows(&span),
     );
@@ -277,7 +287,7 @@ pub fn measure_checkpoint_with(checkpoint: &Path, compact: bool) -> CheckpointFo
 
 pub fn measure_checkpoint_with_kv(checkpoint: &Path, compact: bool, kv_layout: KvCacheLayout) -> CheckpointFootprint {
     let window = crate::request::default_mtp_window(formats::is_qwen4(checkpoint));
-    let modes = StorageModes { exact: false, pool: "auto", head_screen: "auto" };
+    let modes = StorageModes { exact: false, pool: "auto", head_screen: "auto", vision: false };
     measure_storage(checkpoint, compact, window, modes, kv_layout, 8).0
 }
 
@@ -338,17 +348,33 @@ fn inkling_screen_shape(path: &Path) -> Option<bool> {
     )
 }
 
+/// Read one header at a time. No tensor data, including Engram embedding rows, enters host RAM here.
+fn deepseekv41_shard_bytes(
+    path: &Path,
+    keys: &[&str],
+    cfg: &formats::DeepseekV41Config,
+    mtp: bool,
+    vision: bool,
+) -> Option<u64> {
+    let (_, header) = super::mtp_fetch::read_safetensors_header(path)?;
+    keys.iter().try_fold(0u64, |sum, &key| {
+        let bytes = memory_fit::deepseekv41_tensor_bytes(cfg, key, header.get(key)?, mtp, vision)?;
+        Some(sum.saturating_add(bytes))
+    })
+}
+
 struct StorageModes<'a> {
     exact: bool,
     pool: &'a str,
     head_screen: &'a str,
+    vision: bool,
 }
 
 fn measure_storage(
     checkpoint: &Path,
     compact: bool,
     window: i64,
-    StorageModes { exact, pool, head_screen }: StorageModes<'_>,
+    StorageModes { exact, pool, head_screen, vision }: StorageModes<'_>,
     kv_layout: KvCacheLayout,
     pending_rows: u64,
 ) -> (CheckpointFootprint, SlotStorage, MoePack) {
@@ -383,7 +409,7 @@ fn measure_storage(
                 pack.mtp_fp8 = !wm.contains_key("mtp.layers.0.self_attn.q_proj.trellis")
                     && (wm.contains_key("mtp.layers.0.self_attn.q_proj.weight")
                         || wm.contains_key("mtp.layers.0.mlp.experts.0.gate_proj.weight_scale_inv"));
-                let mut shards = BTreeSet::new();
+                let mut shards = BTreeMap::<&str, Vec<&str>>::new();
                 let mut rank_shards = BTreeSet::new();
                 let mut projections = 0u64;
                 for (k, v) in wm {
@@ -410,7 +436,10 @@ fn measure_storage(
                             if is_glm5next && super::glm5next_fit::is_kda_projection(k) {
                                 rank_shards.insert(name);
                             }
-                            shards.insert(name.to_string());
+                            let keys = shards.entry(name).or_default();
+                            if is_deepseekv41 {
+                                keys.push(k);
+                            }
                         }
                     }
                 }
@@ -421,9 +450,15 @@ fn measure_storage(
                         }
                     }
                 }
-                for shard in shards {
-                    if let Ok(meta) = fs::metadata(checkpoint.join(shard)) {
-                        weights_bytes = weights_bytes.saturating_add(meta.len());
+                for (shard, keys) in shards {
+                    let path = checkpoint.join(shard);
+                    let device_bytes = deepseekv41_config.as_ref().and_then(|cfg| {
+                        let mtp = window != 0 && cfg.num_nextn_predict_layers > 0;
+                        deepseekv41_shard_bytes(&path, &keys, cfg, mtp, vision && cfg.has_vision)
+                    });
+                    // Keep the file-size fallback for other families and incomplete or unreadable headers.
+                    if let Some(bytes) = device_bytes.or_else(|| fs::metadata(path).ok().map(|m| m.len())) {
+                        weights_bytes = weights_bytes.saturating_add(bytes);
                     }
                 }
                 if weights_bytes != 0 {
@@ -446,7 +481,7 @@ fn measure_storage(
     let slot_256k_bytes = if is_deepseekv41 {
         deepseekv41_config
             .as_ref()
-            .map(|cfg| memory_fit::deepseekv41_stream_bytes(cfg, CTX_DEFAULT, cfg.num_nextn_predict_layers > 0))
+            .map(|cfg| memory_fit::deepseekv41_stream_bytes(cfg, CTX_DEFAULT, window != 0 && cfg.num_nextn_predict_layers > 0))
             .unwrap_or_else(|| {
                 let d = formats::DeepseekV41Config::flash_41(false);
                 memory_fit::deepseekv41_stream_bytes(&d, CTX_DEFAULT, true)
@@ -716,7 +751,7 @@ fn recommend_deepseekv41_defaults(
     };
     let reserve_bytes = (reserve_mib as u64).saturating_mul(BYTES_PER_MIB);
     let cap = |c: i64| c.min(cfg.max_position_embeddings);
-    let include_mtp = cfg.num_nextn_predict_layers > 0;
+    let include_mtp = ckpt.mtp_window != 0 && cfg.num_nextn_predict_layers > 0;
     let candidates: &[(i64, i64, i64)] = match host.class {
         MemoryClass::Full128G | MemoryClass::Unknown => &[
             (4, cap(CTX_DEFAULT), CACHE_TIGHT_MIB),
@@ -1121,7 +1156,7 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("config.json"), r#"{"model_type":"inkling2_loop"}"#).unwrap();
         let measure = |exact, head_screen| {
-            let modes = StorageModes { exact, pool: "auto", head_screen };
+            let modes = StorageModes { exact, pool: "auto", head_screen, vision: false };
             measure_storage(&dir, true, 0, modes, KvCacheLayout::Fp16, 8).0.head_screen_bytes
         };
         let index = dir.join("model.safetensors.index.json");
@@ -1155,7 +1190,7 @@ mod tests {
         )
         .unwrap();
         let measure = |window, exact, pool, head_screen, kv| {
-            measure_storage(&dir, true, window, StorageModes { exact, pool, head_screen }, kv, 8).0
+            measure_storage(&dir, true, window, StorageModes { exact, pool, head_screen, vision: false }, kv, 8).0
         };
         let before = measure_checkpoint_with(&dir, true);
         assert_eq!(before.weights_bytes, 4096);
@@ -1184,6 +1219,91 @@ mod tests {
         let after = measure_checkpoint_with(&dir, true);
         assert_eq!(after.weights_bytes, 4096 + 2048);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rexl3_measures_device_allocations_in_numbered_shards() {
+        let dir = std::env::temp_dir().join(format!("crucible-uma-rexl3-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("config.json"), r#"{"model_type":"deepseek_v41","vision_config":{}}"#).unwrap();
+        // Header-only fixtures. The last numbered model shard holds SSD rows and GPU projections together.
+        let mut index = Vec::new();
+        for (shard, header) in [
+            ("model-00001-of-00002.safetensors", r#"{
+                "layers.0.attn.wo_a.weight":{"dtype":"F8_E4M3","shape":[8192,4096]},
+                "layers.0.attn.wo_a.scale":{"dtype":"F8_E8M0","shape":[256,128]},
+                "layers.0.ffn.experts.0.w1.trellis":{"dtype":"I16","shape":[320,144,24]},
+                "layers.0.ffn.experts.1.w1.trellis":{"dtype":"I16","shape":[320,144,56]},
+                "layers.0.ffn.experts.1.w1.suh":{"dtype":"F16","shape":[5120]},
+                "layers.0.ffn.experts.1.w1.mul1":{"dtype":"I32","shape":[]},
+                "layers.0.ffn.gate.weight":{"dtype":"BF16","shape":[384,5120]},
+                "layers.0.ffn.gate.bias":{"dtype":"F32","shape":[384]},
+                "layers.0.hc_attn_base":{"dtype":"F32","shape":[24]},
+                "mtp.0.main_proj.weight":{"dtype":"F8_E4M3","shape":[5120,15360]},
+                "mtp.0.main_proj.scale":{"dtype":"F8_E8M0","shape":[160,480]},
+                "mtp.0.ffn.gate.bias_vl":{"dtype":"F32","shape":[128]},
+                "mtp.2.markov_head.embed.weight":{"dtype":"BF16","shape":[129280,256]},
+                "mtp.2.markov_head.head.weight":{"dtype":"BF16","shape":[129280,256]},
+                "vision.patch_embed.proj.weight":{"dtype":"BF16","shape":[1024,588]},
+                "aligner.w2.weight":{"dtype":"BF16","shape":[5120,5120]},
+                "image_start":{"dtype":"BF16","shape":[5120]}
+            }"#),
+            ("model-00002-of-00002.safetensors", r#"{
+                "layers.1.engram.embed.weight":{"dtype":"F8_E4M3","shape":[384006168,256]},
+                "layers.1.engram.embed.scale":{"dtype":"F8_E8M0","shape":[384006168,8]},
+                "layers.1.engram.wkv.weight":{"dtype":"F8_E4M3","shape":[25600,6144]},
+                "layers.1.engram.wkv.scale":{"dtype":"F8_E8M0","shape":[800,192]},
+                "layers.1.engram.q_weight":{"dtype":"BF16","shape":[4,5120]},
+                "layers.1.engram.k_weight":{"dtype":"BF16","shape":[4,5120]}
+            }"#),
+        ] {
+            for name in pyjson::loads(header).unwrap().as_dict().unwrap().keys() {
+                index.push(format!(r#""{name}":"{shard}""#));
+            }
+            let mut data = (header.len() as u64).to_le_bytes().to_vec();
+            data.extend_from_slice(header.as_bytes());
+            fs::write(dir.join(shard), data).unwrap();
+        }
+        let index = format!(r#"{{"weight_map":{{{}}}}}"#, index.join(","));
+        fs::write(dir.join("model.safetensors.index.json"), index).unwrap();
+        let fp8 = 8192 * 4096 + 256 * 128;
+        let mixed = 320 * 144 * (24 + 56) * 2 + 5120 * 2;
+        let router = 384 * 5120 * 4 + 384 * 4;
+        let descriptors = 384 * 3 * 56 + 512; // eight 56-byte wo_a descriptors, aligned to 256 bytes
+        let engram = 25600 * 6144 * 2 + 2 * 4 * 5120 * 4;
+        let base = fp8 + mixed + router + descriptors + 256 + engram;
+        let mtp = 5120 * 15360 + 160 * 480 + 129280 * 256 * (2 + 4);
+        let tower = 1024 * 588 * 4 + 5120 * 5120 * 2 + 5120 * 4;
+        let measure = |window, vision| measure_checkpoint_for_run(&dir, window, None, MoeFit::default(), vision).0;
+        let default = measure_checkpoint_with(&dir, true);
+        let text = measure(4096, false);
+        let vision = measure(4096, true);
+        let no_mtp = measure(0, false);
+        // Leave space for the vision workspace but not the tower. The CLI must pass --vision to measurement.
+        let host = HostMemory {
+            mem_total_kb: Some(128 * KIB_PER_GIB),
+            mem_available_kb: Some((base + mtp + (6 << 30) + 3_762_492_672 + 222_797_824) / 1024),
+            kfd_gfx: vec![],
+            class: MemoryClass::Full128G,
+        };
+        let hf = crate::cli::hf_hub::HfOptions { offline: true, ..Default::default() };
+        let fetch = crate::cli::mtp_fetch::MtpFetchOptions { offline: true, ..Default::default() };
+        let mut argv = [
+            "crucible-server", dir.to_str().unwrap(), "--streams", "1", "--ctx", "1048576",
+            "--prefill", "4096", "--conversation-cache-mib", "0",
+        ]
+        .map(String::from)
+        .to_vec();
+        let text_fit = crate::cli::zero_config::prepare_serve_with(&argv, None, &host, &hf, &fetch);
+        argv.push("--vision".into());
+        let vision_fit = crate::cli::zero_config::prepare_serve_with(&argv, None, &host, &hf, &fetch);
+        fs::remove_dir_all(dir).unwrap();
+        text_fit.unwrap();
+        assert!(vision_fit.unwrap_err().contains("UMA memory fit refused"));
+        assert_eq!(default.weights_bytes, base + mtp);
+        assert_eq!(text.weights_bytes, default.weights_bytes);
+        assert_eq!(vision.weights_bytes, base + mtp + tower);
+        assert_eq!(no_mtp.weights_bytes, base);
     }
 
     #[test]

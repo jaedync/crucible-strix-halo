@@ -540,7 +540,8 @@ pub fn prepare_serve_full(
             parsed.int("prefill"),
             parsed.str("dflash").is_some(),
         );
-        let (fp, storage, moe) = uma_fit::measure_checkpoint_for_window(&ckpt, window, dtype.as_deref(), moe);
+        let (fp, storage, moe) =
+            uma_fit::measure_checkpoint_for_run(&ckpt, window, dtype.as_deref(), moe, parsed.flag("vision"));
         let run = memory_fit::GlmRun {
             prefill: moe.prefill.unwrap_or(0),
             mtp: window != 0,
