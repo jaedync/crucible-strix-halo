@@ -54,6 +54,20 @@ int main() {
   CpuOps::Add(out,pair,delta,1,false);
   CpuOps::Write(prior,out,logit,logit,1,1);
   assert(prior[0] == .053955078125f);
+  // The second row has a different winner and reads only its own ten outputs.
+  std::array<float,2*kExperts> batch{};
+  bias.fill(0);
+  batch[511] = 1;
+  batch[kExperts+42] = 2;
+  int routes[2*kTop];
+  float factors[2*kTop];
+  CpuOps::Route(routes,factors,batch.data(),bias.data(),2);
+  assert(routes[0] == 511 && routes[kTop] == 42 && routes[kTop+1] == 0);
+  float values[2*kTop*2] = {1,2};
+  values[(kTop+1)*2] = 7;
+  CpuOps::Mix(out,values,factors,2,2);
+  assert(out[0] == RoundBf(factors[0]) && out[1] == RoundBf(2*factors[0]));
+  assert(out[2] == RoundBf(7*factors[kTop+1]) && out[3] == 0);
   float experts[20] = {2,4};
   CpuOps::Mix(out, experts, weights, 2);
   assert(out[0] == RoundBf(2*weights[0]) && out[1] == RoundBf(4*weights[0]));

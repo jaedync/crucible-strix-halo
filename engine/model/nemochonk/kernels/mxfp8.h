@@ -13,7 +13,7 @@ struct Mx8Matrix {
 
 namespace mx8 {
 inline bool Shape(int n,int k) {
-  return n>=1 && n<=12288 && (k==3072 || k==4096 || k==12288);
+  return n>=1 && n<=kDenseWidth && (k==kWidth || k==kInner || k==2*kWidth || k==kDenseWidth);
 }
 
 static __global__ void Pack(const uint16_t* src, const float* qscale, uint8_t* values,
@@ -156,7 +156,8 @@ inline hipError_t Mx8Project(Mx8Matrix matrix, const float* x, float* y, int row
         mx8::Fragments{matrix},x,y,rows,n,k,stride);
   } else if (k==3072) mx8::Launch<3072>(matrix,x,y,rows,stride,stream);
   else if (k==4096) mx8::Launch<4096>(matrix,x,y,rows,stride,stream);
-  else mx8::Launch<12288>(matrix,x,y,rows,stride,stream);
+  else if (k==2*kWidth) mx8::Launch<2*kWidth>(matrix,x,y,rows,stride,stream);
+  else mx8::Launch<kDenseWidth>(matrix,x,y,rows,stride,stream);
   return hipGetLastError();
 }
 }  // namespace crucible::nemochonk::kernels

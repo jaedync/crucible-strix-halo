@@ -4,11 +4,12 @@
 #include "formats.h"
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 #if defined(__HIPCC__) || defined(__HIP__)
 #include <hip/hip_runtime.h>
-#define CRUCIBLE_DSA_HD __host__ __device__
+#define NEMO_DSA_HD __host__ __device__
 #else
-#define CRUCIBLE_DSA_HD
+#define NEMO_DSA_HD
 #endif
 
 namespace crucible::nemochonk::kernels {
@@ -23,6 +24,9 @@ struct alignas(16) DsaKvRow {
   uint8_t v[256];
   float scale[4];  // K[0:128], K[128:256], V[0:128], V[128:256]
 };
+
+// The draft keeps its keys and values in BF16. Only the index shares the target format.
+struct alignas(16) DsaDraftRow { uint16_t kv[2][256]; };
 
 // Contiguous 64-token pages, unshuffled. Do not interleave a scale after each key.
 struct alignas(16) DsaIndexPage {
@@ -42,7 +46,7 @@ struct DsaBatch {
   int context;  // 0..kDsaContext
   int first;    // First query position. Use -1 for an empty first prefix.
 
-  CRUCIBLE_DSA_HD constexpr int visible(int r) const {
+  NEMO_DSA_HD constexpr int visible(int r) const {
     const int n = first + r + 1;
     return n < context ? n : context;
   }
@@ -55,26 +59,26 @@ struct DsaBatch {
 namespace dsa_detail {
 
 // The checkpoint has no amax floor. Round amax/448 up to a power of two.
-CRUCIBLE_DSA_HD constexpr float scale(float amax) {
+NEMO_DSA_HD constexpr float scale(float amax) {
   const uint32_t bits = __builtin_bit_cast(uint32_t, amax / 448.0f);
   return __builtin_bit_cast(float, (bits + 0x7fffffu) & 0x7f800000u);
 }
 
-CRUCIBLE_DSA_HD constexpr uint8_t encode(float x) { return format::EncodeE4(x); }
-CRUCIBLE_DSA_HD constexpr uint32_t half_pair(uint32_t x) { return format::HalfPair(x); }
+NEMO_DSA_HD constexpr uint8_t encode(float x) { return format::EncodeE4(x); }
+NEMO_DSA_HD constexpr uint32_t half_pair(uint32_t x) { return format::HalfPair(x); }
 
 // HalfPair stores x * 2^-8. Convert to units of the smallest E4M3FN step, 2^-9.
-CRUCIBLE_DSA_HD constexpr int index_units(_Float16 half) { return int(float(half) * 0x1p17f); }
+NEMO_DSA_HD constexpr int index_units(_Float16 half) { return int(float(half) * 0x1p17f); }
 
 // The full dot in these units is at most 128 * (448 * 512)^2 < 2^43 in magnitude.
 // Both pieces fit FP32 exactly. Scale by 2^-18 and round once, without an i64 cast to FP32.
-CRUCIBLE_DSA_HD constexpr float index_dot(int64_t sum) {
+NEMO_DSA_HD constexpr float index_dot(int64_t sum) {
   const int high = int(sum >> 20), low = int(sum & 0xfffff);
   return float(high) * 4.0f + float(low) * 0x1p-18f;
 }
 
 // Ascending unsigned order for finite floats. Reserve 0 for excluded positions.
-CRUCIBLE_DSA_HD constexpr uint32_t score_key(float score) {
+NEMO_DSA_HD constexpr uint32_t score_key(float score) {
   const unsigned bits = __builtin_bit_cast(uint32_t, score);
   const unsigned mag = bits & 0x7fffffffu;
   if (mag >= 0x7f800000u) return 0;
@@ -88,7 +92,7 @@ struct alignas(16) Partial {
 };
 
 }  // namespace dsa_detail
-#undef CRUCIBLE_DSA_HD
+#undef NEMO_DSA_HD
 
 // The unsplit path needs no workspace. Otherwise provide 16-byte aligned device storage.
 inline constexpr size_t dsa_workspace_bytes(int queries, int splits) {
@@ -163,6 +167,7 @@ __global__ void __launch_bounds__(160) pack_index(const float* __restrict__ q, c
                                                   DsaIndexPage* __restrict__ cache, int first) {
   const int t = blockIdx.x, h = threadIdx.x >> 5;
   if (h < 4) {
+    if (!q) return;  // Teacher forcing only refreshes the keys.
     const float s = pack_group(q + (t * 4 + h) * 128, dst[t].q[h]);
     if (!(threadIdx.x & 31)) dst[t].weight[h] = (w[t * 4 + h] * s) * 0.04419417382415922f;
   } else {
@@ -346,8 +351,8 @@ __device__ __forceinline__ void rescale_sum(float scale, float& sum, float& resi
 
 // Each block covers all 16 heads. Eight waves load K, and eight load V. Each
 // wave then owns one query head. Each lane owns four columns in each 128-group.
-template <class = void>
-__global__ void __launch_bounds__(512) mqa(const float* __restrict__ query, const DsaKvRow* __restrict__ cache,
+template <class Row>
+__global__ void __launch_bounds__(512) mqa(const float* __restrict__ query, const Row* __restrict__ cache,
                                           const int* __restrict__ ids, float* __restrict__ out,
                                           float* __restrict__ lse, DsaBatch batch, int k, int splits,
                                           Partial* __restrict__ partials) {
@@ -357,8 +362,9 @@ __global__ void __launch_bounds__(512) mqa(const float* __restrict__ query, cons
   const int slot = head & 7, part = head >> 3;
   const int split = blockIdx.x, r = blockIdx.y, h = r * 16 + head;
   const int visible = batch.visible(r);
+  static_assert(std::is_same_v<Row,DsaKvRow> || std::is_same_v<Row,DsaDraftRow>);
   const auto resource = __builtin_amdgcn_make_buffer_rsrc(
-      const_cast<DsaKvRow*>(cache), short(0), unsigned(batch.context * sizeof(DsaKvRow)), 0x31004000);
+      const_cast<Row*>(cache), short(0), unsigned(batch.context * sizeof(Row)), 0x31004000);
   F32x4 q[2], acc[2] = {}, error[2] = {};
 #pragma unroll
   for (int g = 0; g < 2; ++g) {
@@ -374,12 +380,19 @@ __global__ void __launch_bounds__(512) mqa(const float* __restrict__ query, cons
     for (int g = 0; g < 2; ++g) {
       F32x4 x = {};
       if (valid) {
-        const unsigned offset = unsigned(id) * sizeof(DsaKvRow);
-        const unsigned raw = __builtin_amdgcn_raw_buffer_load_b32(
-            resource, offset + part * 256 + g * 128 + lane * 4, 0, 6);
-        const unsigned bits = __builtin_amdgcn_raw_buffer_load_b32(
-            resource, offset + 512 + (part * 2 + g) * 4, 0, 6);
-        x = unpack4(raw, __builtin_bit_cast(float, bits));
+        const unsigned offset = unsigned(id) * sizeof(Row);
+        if constexpr (std::is_same_v<Row,DsaDraftRow>) {
+          const auto raw = __builtin_amdgcn_raw_buffer_load_b64(
+              resource, offset + part * 512 + g * 256 + lane * 8, 0, 6);
+          x = {format::Expand(raw[0]),format::Expand(raw[0]>>16),
+               format::Expand(raw[1]),format::Expand(raw[1]>>16)};
+        } else {
+          const unsigned raw = __builtin_amdgcn_raw_buffer_load_b32(
+              resource, offset + part * 256 + g * 128 + lane * 4, 0, 6);
+          const unsigned bits = __builtin_amdgcn_raw_buffer_load_b32(
+              resource, offset + 512 + (part * 2 + g) * 4, 0, 6);
+          x = unpack4(raw, __builtin_bit_cast(float, bits));
+        }
       }
       tile[part][slot][g][lane] = x;
     }
@@ -552,7 +565,8 @@ inline hipError_t launch_dsa_select(const float* scores, int* ids, DsaBatch batc
 // ids[queries][k] may contain holes. Ignore negative, future and out-of-cache IDs.
 // Optional lse[queries][16] uses natural logs. Empty rows return zero and LSE +inf.
 // Supply dsa_workspace_bytes(queries, splits) bytes. Use splits=1 to avoid the merge.
-inline hipError_t launch_dsa_mqa(const float* query, const DsaKvRow* cache, const int* ids,
+template <class Row>
+inline hipError_t launch_dsa_mqa(const float* query, const Row* cache, const int* ids,
                                  float* out, float* lse, DsaBatch batch, int k, int splits,
                                  void* workspace, size_t bytes, hipStream_t stream) {
   if (!batch.valid() || k < 0 || k > kDsaTopK || splits < 1 || splits > 128) return hipErrorInvalidValue;
@@ -562,7 +576,7 @@ inline hipError_t launch_dsa_mqa(const float* query, const DsaKvRow* cache, cons
                      bytes < dsa_workspace_bytes(batch.queries, splits))) return hipErrorInvalidValue;
   auto* partials = static_cast<dsa_detail::Partial*>(workspace);
   const dim3 grid(splits, batch.queries);
-  dsa_detail::mqa<><<<grid, 512, 0, stream>>>(query, cache, ids, out, lse, batch, k, splits, partials);
+  dsa_detail::mqa<Row><<<grid, 512, 0, stream>>>(query, cache, ids, out, lse, batch, k, splits, partials);
   const hipError_t status = hipGetLastError();
   if (status != hipSuccess || splits == 1) return status;
   dsa_detail::merge<><<<batch.queries * 16, 256, 0, stream>>>(partials, out, lse, splits);

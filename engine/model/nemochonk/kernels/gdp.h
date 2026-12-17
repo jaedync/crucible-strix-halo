@@ -35,6 +35,7 @@ struct GdpRows {
   int qkv_stride = kGdpInput;
   int logit_stride = kGdpLogits;
   int output_stride = kGdpOutput;
+  bool native = false;  // Nano rounds the recurrent readout before the SiLU gate.
 };
 
 struct GdpState {
@@ -242,7 +243,7 @@ __global__ void __launch_bounds__(Threads) scan(int rows, GdpWeights weights, Gd
 #pragma unroll
     for (int v = 0; v < values; ++v) {
       float y = dot(state[v], query);
-      if (lane == 0) head.readout[v0 + v] = y;
+      if (lane == 0) head.readout[v0 + v] = io.native ? format::Expand(format::Bfloat(y)) : y;
     }
     if (Snapshots || t + 1 == rows) {
       float* dst = dest.matrix + (Snapshots ? t * kGdpMatrix : 0) + base;

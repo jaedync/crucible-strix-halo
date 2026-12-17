@@ -1,7 +1,7 @@
 // clang++ -std=c++20 -O2 -I. tests/nemochonk/kernel_huffman_test.cc -o test-huffman
 // Optional: test-huffman PATH OFFSET_BYTES ROWS
-#include "bench/nemochonk_kernels/huffman_input.h"
-#include "engine/model/nemochonk/kernels/huffman_wave.h"
+#include "../../bench/nemochonk_kernels/huffman_input.h"
+#include "../../engine/model/nemochonk/kernels/huffman_wave.h"
 
 #include <algorithm>
 #include <cstdio>

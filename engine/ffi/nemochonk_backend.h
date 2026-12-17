@@ -161,9 +161,7 @@ class NemoSession final : public ffi::SessionBackend {
       }
       input.resize(out.size());
       if (int(input.size()) <= depth) {
-        // Never invert a delta update. Restore the unmodified bits, then replay just committed inputs.
-        model_.Restore(int(input.size()));
-        model_.Target(input,cursor_,0);
+        model_.Rollback(input,cursor_);
       }
       Commit(input);
       progress_.decode_seconds += Seconds(start);
@@ -203,7 +201,7 @@ template<class Network> class NemoEngine final : public ffi::EngineBackend {
  public:
   explicit NemoEngine(const ffi::LoadConfig& cfg)
       : context_(AdmitContext(cfg.context,cfg.host_reserve_mib)), draft_(cfg.mtp_window != 0), network_(cfg.checkpoint,context_) {}
-  ffi::EngineInfo Info() const override { return {kVocab,context_,kChunk,2,72,kWidth}; }
+  ffi::EngineInfo Info() const override { return {kVocab,context_,kPrefillGrid,2,72,kWidth}; }
   std::unique_ptr<ffi::SessionBackend> CreateSession(const ffi::SessionConfig& cfg) override {
     if (created_) throw ffi::Failure(CRUCIBLE_E_BUSY,"reload the engine before creating another session");
     if (cfg.slots != 1 || cfg.slot_contexts.size() > 1)

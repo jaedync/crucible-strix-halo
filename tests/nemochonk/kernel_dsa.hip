@@ -1,7 +1,7 @@
 // hipcc -std=c++20 -O3 --offload-arch=gfx1151 -I. tests/nemochonk/kernel_dsa.hip -o kernel_dsa
-#include "engine/model/nemochonk/kernels/dsa.h"
+#include "../../engine/model/nemochonk/kernels/dsa.h"
 #include "kernel_dsa_ref.h"
-#include "bench/nemochonk_kernels/dsa.h"
+#include "../../bench/nemochonk_kernels/dsa.h"
 
 #include <bit>
 #include <numeric>

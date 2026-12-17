@@ -2,6 +2,7 @@
 #pragma once
 
 #include "formats.h"
+#include "../schema.h"
 #include "../../../gfx1151/cache_hints.h"
 #include "../../../gfx1151/channel_stagger.h"
 
@@ -213,7 +214,7 @@ __global__ void __launch_bounds__(kThreads) DenseKernel(
 }
 
 inline bool DenseShape(int rows, int n, int k, int stride) {
-  return rows>0 && rows<=4096 && n>0 && n<=262144 && k>0 && k<=12288 && !(k%256) && stride>=n;
+  return rows>0 && rows<=4096 && n>0 && n<=262144 && k>0 && k<=kDenseWidth && !(k%256) && stride>=n;
 }
 }  // namespace linear
 
