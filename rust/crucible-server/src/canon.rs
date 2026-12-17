@@ -45,6 +45,25 @@ const VERIFIED: &[FamilyRecipe] = &[
         tools_overrides: Dict::new(),
         routing: Some((12, true)),
     }),
+    // Verified on Qwen3.8-Flash-Next (N=400 2x2 factorial, 1,600 scored receipts):
+    // S0R1 keeps stock T=1.0 / top_p=0.95 / top_k=20 while setting think_moe_top_k=12 with
+    // think_moe_alpha_norm=true, halving tool errors (4.0% -> 2.0%) and holding overall accuracy
+    // within -0.25 pp of stock (Suite B 0.00 pp) without cold-thinking truncation.
+    ("qwen4_exp", || Recipe {
+        base: crate::dict! {
+            "temperature" => 1.0,
+            "top_p" => 0.95,
+            "top_k" => 20,
+            "min_p" => 0.0,
+            "presence_penalty" => 0.0,
+            "frequency_penalty" => 0.0,
+            "repetition_penalty" => 1.0,
+        },
+        output: None,
+        tool: None,
+        tools_overrides: Dict::new(),
+        routing: Some((12, true)),
+    }),
     #[cfg(test)]
     ("synthetic_matrix", || Recipe {
         base: crate::dict! {"temperature" => 0.4, "repetition_penalty" => 1.0},
