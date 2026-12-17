@@ -139,6 +139,38 @@ It also requires at least 128 MiB or a width above 2048 divisible by 2048 and at
 None of these trunk shapes meets that rule. For a separate candidate test, measure the 3072-wide projections of at least 24 MiB at R=1 through 4.
 Require a smaller payload and at least seven wins per eight pairs at every R. This test does not change the engine policy.
 
+## Panel measurements on gfx1151
+
+The device runs used code at `0d39612`, ROCm 10.2 and the performance profile. The linear test used `CRUCIBLE_EXACT=0` dispatch.
+Both `ExpertPanel` and `DensePanel` matched their LDS controls bit for bit on native and synthetic inputs.
+The expert checks included graph replay, padding and the combined 80-route tile.
+The table gives median TFLOPS for eight cold pairs. The expert timings exclude route grouping. Both arms used the same plan.
+
+| Tokens | W1 packed | W1 panel | W2 packed | W2 panel |
+| ---: | ---: | ---: | ---: | ---: |
+| 128 | 1.435 | 1.642 | 0.580 | 0.482 |
+| 512 | 5.308 | 5.752 | 2.091 | 1.807 |
+| 4096 | 11.566 | 14.050 | 7.891 | 9.002 |
+
+W1 won all eight pairs at each size. W2 won all eight at 4096 and lost all eight at 128 and 512.
+Use `ExpertPrefillPacked` for W2 at the two smaller sizes. At 4096, the balanced plan assigns 80 routes per expert.
+The combined tile reads the weights once for all 80 routes. Both projections remain below the 35 TFLOPS target.
+
+The lossless test checked partial ranges, a native fallback row and both layer-0 GDP matrices.
+`huffman::ExpandRows` restored every BF16 bit. The projections also matched the native outputs bit for bit.
+These rates count projection operations only. The second arm includes the time to restore the weights.
+
+| Shape, 256 tokens | DensePanel | ExpandRows + DensePanel | Faster pairs with expansion |
+| --- | ---: | ---: | ---: |
+| 9216 × 3072 | 5.824 TFLOPS | 5.636 TFLOPS | 3/8 |
+| 4608 × 3072 | 5.881 TFLOPS | 8.439 TFLOPS | 8/8 |
+
+The two shapes gave different results. The expansion writes a fresh matrix immediately before the projection reads it.
+The GPU clock rose from 1067 to 1219 MHz across these pairs. The results apply to this sequence, not to expansion alone.
+
+The `Mx8Panel` device leases expired before execution. Its compiler check showed zero scratch and zero spills.
+Use the verified `Mx8Project` LDS path for packed MXFP8 prefill. Keep exact projections on GEMV.
+
 ## Cold traffic bounds
 
 For one main-model token, count all two-dimensional trunk tensors that end in `.weight`, except the routed experts.
