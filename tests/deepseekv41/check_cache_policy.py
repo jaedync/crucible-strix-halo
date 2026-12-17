@@ -20,7 +20,7 @@ import tempfile
 NO_SLC = re.compile(
     r"Dsv41DenseProjectKernel|Dsv41RouteProjectKernel|Dsv41Exl3PrefillGemmKernel|Dsv41WoABatchedPrefillGemmKernel|"
     r"Dsv41F16ProjectKernel|Dsv41DenseLinearF16WmmaKernel|Dsv41RouterTileKernel|Dsv41RouterWmmaKernel|"
-    r"Dsv41Exl3GemvKernel|Dsv41MoeExactGemvKernel|Dsv41ByteIndexKernel")
+    r"Dsv41HcPostResMixTileKernel|Dsv41Exl3GemvKernel|Dsv41MoeExactGemvKernel|Dsv41ByteIndexKernel")
 # One-pass decode GEMV kernels: every buffer load in them streams weights or one activation row.
 STREAM_ONCE = re.compile(
     r"Dsv41Exl3FastGemvKernel|Dsv41WoABatchedFastGemvKernel|Dsv41Exl3PairFastGemvKernel|"

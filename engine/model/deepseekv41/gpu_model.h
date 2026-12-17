@@ -27,7 +27,9 @@
 #include "gpu_kernels.h"
 #include "gpu_state.h"
 #include "gpu_weights.h"
+#include "hc_fused.h"
 #include "prefill_wmma.h"
+#include "router_wmma.h"
 #include "split_attention.h"
 #include "tiled_index.h"
 #include "head_screen.h"
@@ -733,7 +735,12 @@ inline void RunDeviceMoeSublayer(const Dsv41DeviceLinear& gate_proj, const float
 
   // 1. Router gate projection across all rows.
   if (prof) prof->StartGpu(stream);
-  if (!exact_mode && rows >= 64 && gate_proj.IsDenseF16() && H % 256 == 0 && n_experts % 16 == 0) {
+  const bool router_aligned =
+      ((reinterpret_cast<uintptr_t>(sub_in) | reinterpret_cast<uintptr_t>(gate_proj.weight_f16)) & 15u) == 0;
+  if (!exact_mode && rows >= 64 && gate_proj.IsDenseF16() && router_aligned &&
+      RouterWmmaShapeError(rows, H, n_experts) == nullptr) {
+    RunRouterPrefillWmma(sub_in, gate_proj.weight_f16, rows, H, n_experts, ws.moe_logits, stream);
+  } else if (!exact_mode && rows >= 64 && gate_proj.IsDenseF16() && H % 256 == 0 && n_experts % 16 == 0) {
     RunRouterPrefill(sub_in, gate_proj.weight_f16, rows, H, n_experts, ws.moe_logits, stream);
   } else {
     RunDeviceLinear(gate_proj, sub_in, rows, /*round_bf16=*/false, exact_mode, ws.exl3_xh_a, ws.exl3_part_a,
@@ -1782,16 +1789,24 @@ class DeepseekV41GpuModel {
       RunBatchedAttentionLayerGpu(dl, slots, C, row_off, row_cnt, start_pos, total_rows, exact_mode, h_nxt,
                                   shared_kv_src_slot, shared_comp_k, stream);
 
-      hipLaunchKernelGGL(Dsv41HcPostResKernel, dim3(static_cast<unsigned>(total_rows * HC)), dim3(256), 0, stream,
-                         ws_.sub_out, h_cur, ws_.attn_post, ws_.attn_comb, total_rows, HC, H, 1, h_nxt);
-      gpu_detail::CheckLaunch("BatchedHcPostAttn");
-      std::swap(h_cur, h_nxt);
+      if (Dsv41HcFusedEligible(exact_mode, total_rows, HC, H)) {
+        RunHcPostResMixPreNormFused(ws_.sub_out, h_cur, ws_.attn_post, ws_.attn_comb, dl.hc_ffn_fn, dl.hc_ffn_scale,
+                                    dl.hc_ffn_base, ws_.attn_pre, dl.ffn_norm, total_rows, HC, H, g.hc_sinkhorn_iters,
+                                    g.hc_eps, g.rms_norm_eps, exact_mode, h_nxt, ws_.hc_part, ws_.hc_inv_rms, pm_nxt,
+                                    ws_.ffn_post, ws_.ffn_comb, ws_.sub_in, stream);
+        std::swap(h_cur, h_nxt);
+      } else {
+        hipLaunchKernelGGL(Dsv41HcPostResKernel, dim3(static_cast<unsigned>(total_rows * HC)), dim3(256), 0, stream,
+                           ws_.sub_out, h_cur, ws_.attn_post, ws_.attn_comb, total_rows, HC, H, 1, h_nxt);
+        gpu_detail::CheckLaunch("BatchedHcPostAttn");
+        std::swap(h_cur, h_nxt);
 
-      // MoE FFN sub-block: packed HC -> uniform or mixed-route MoE -> packed HC post.
-      gpu_detail::RunHcMixesAndPreNormGpu(h_cur, dl.hc_ffn_fn, dl.hc_ffn_scale, dl.hc_ffn_base, ws_.attn_pre,
-                                          dl.ffn_norm, total_rows, HC, H, g.hc_sinkhorn_iters, g.hc_eps, g.rms_norm_eps,
-                                          exact_mode, ws_.hc_part, ws_.hc_inv_rms, pm_nxt, ws_.ffn_post, ws_.ffn_comb,
-                                          ws_.sub_in, stream);
+        // MoE FFN sub-block: packed HC -> uniform or mixed-route MoE -> packed HC post.
+        gpu_detail::RunHcMixesAndPreNormGpu(h_cur, dl.hc_ffn_fn, dl.hc_ffn_scale, dl.hc_ffn_base, ws_.attn_pre,
+                                            dl.ffn_norm, total_rows, HC, H, g.hc_sinkhorn_iters, g.hc_eps,
+                                            g.rms_norm_eps, exact_mode, ws_.hc_part, ws_.hc_inv_rms, pm_nxt,
+                                            ws_.ffn_post, ws_.ffn_comb, ws_.sub_in, stream);
+      }
 
       const int moe_denom_k = eff_routes[0].alpha_norm ? g.num_experts_per_tok : eff_routes[0].top_k;
       gpu_detail::RunDeviceMoeSublayer(dl.gate_proj, dl.gate_bias, dl.gate_bias_vl, dl.d_experts, dl.experts,
@@ -2497,6 +2512,15 @@ class DeepseekV41GpuModel {
     int shared_comp_k = 0;
     const int n_dspark_taps = static_cast<int>(cfg.dspark_target_layer_ids.size());
 
+    auto is_dspark_tap_layer = [&](int layer) {
+      if (!capture_dspark_taps || n_dspark_taps <= 0) return false;
+      for (int ti = 0; ti < n_dspark_taps; ++ti) {
+        if (cfg.dspark_target_layer_ids[static_cast<size_t>(ti)] == layer) return true;
+      }
+      return false;
+    };
+    bool attn_prepared = false;
+
     // Keep the original row offsets for the residuals and the final head.
     for (int layer_idx = 0; layer_idx < g.num_hidden_layers; ++layer_idx) {
       const Dsv41DeviceLayerWeights& dl = w_->layers[static_cast<size_t>(layer_idx)];
@@ -2564,7 +2588,8 @@ class DeepseekV41GpuModel {
           gpu_detail::CheckLaunch("DecoderPositions");
         }
       }
-      prepare(seqlen);
+      if (!attn_prepared) prepare(seqlen);
+      attn_prepared = false;
       const int history = layer_idx < Dsv41PrefillPlan::kDecoder ? start_pos : plan.WindowPosition(start_pos, seqlen);
       RunAttentionLayerGpu(dl, start_pos, seqlen, exact_mode, st, shared_kv_src_slot, shared_comp_k, rb, stream,
                            limit, history);
@@ -2574,16 +2599,24 @@ class DeepseekV41GpuModel {
       if (!routed_rows) return;
       const int route_skip = seqlen - routed_rows;
       if (prof_ptr) prof_ptr->StartGpu(stream);
-      hipLaunchKernelGGL(Dsv41HcPostResKernel, dim3(static_cast<unsigned>(seqlen * HC)), dim3(256), 0, stream,
-                         ws_.sub_out, h_cur, ws_.attn_post, ws_.attn_comb, seqlen, HC, H, 1, h_nxt);
-      gpu_detail::CheckLaunch("HcPostAttn");
-      std::swap(h_cur, h_nxt);
+      if (Dsv41HcFusedEligible(exact_mode, seqlen, HC, H)) {
+        RunHcPostResMixPreNormFused(ws_.sub_out, h_cur, ws_.attn_post, ws_.attn_comb, dl.hc_ffn_fn, dl.hc_ffn_scale,
+                                    dl.hc_ffn_base, ws_.attn_pre, dl.ffn_norm, seqlen, HC, H, g.hc_sinkhorn_iters,
+                                    g.hc_eps, g.rms_norm_eps, exact_mode, h_nxt, ws_.hc_part, ws_.hc_inv_rms, pm_nxt,
+                                    ws_.ffn_post, ws_.ffn_comb, ws_.sub_in, stream);
+        std::swap(h_cur, h_nxt);
+      } else {
+        hipLaunchKernelGGL(Dsv41HcPostResKernel, dim3(static_cast<unsigned>(seqlen * HC)), dim3(256), 0, stream,
+                           ws_.sub_out, h_cur, ws_.attn_post, ws_.attn_comb, seqlen, HC, H, 1, h_nxt);
+        gpu_detail::CheckLaunch("HcPostAttn");
+        std::swap(h_cur, h_nxt);
 
-      // 3c. MoE FFN sub-block: multi-CU HC mixes/Sinkhorn -> fused HC pre+RMSNorm -> MoE -> HC post.
-      gpu_detail::RunHcMixesAndPreNormGpu(h_cur, dl.hc_ffn_fn, dl.hc_ffn_scale, dl.hc_ffn_base, ws_.attn_pre,
-                                          dl.ffn_norm, seqlen, HC, H, g.hc_sinkhorn_iters, g.hc_eps, g.rms_norm_eps,
-                                          exact_mode, ws_.hc_part, ws_.hc_inv_rms, pm_nxt, ws_.ffn_post, ws_.ffn_comb,
-                                          ws_.sub_in, stream);
+        // 3c. MoE FFN sub-block: multi-CU HC mixes/Sinkhorn -> fused HC pre+RMSNorm -> MoE -> HC post.
+        gpu_detail::RunHcMixesAndPreNormGpu(h_cur, dl.hc_ffn_fn, dl.hc_ffn_scale, dl.hc_ffn_base, ws_.attn_pre,
+                                            dl.ffn_norm, seqlen, HC, H, g.hc_sinkhorn_iters, g.hc_eps, g.rms_norm_eps,
+                                            exact_mode, ws_.hc_part, ws_.hc_inv_rms, pm_nxt, ws_.ffn_post, ws_.ffn_comb,
+                                            ws_.sub_in, stream);
+      }
       if (prof_ptr) prof_ptr->StopGpu(stream, prof_.hc_ms);
 
       const int moe_denom_k = eff_route.alpha_norm ? g.num_experts_per_tok : eff_route.top_k;
@@ -2595,11 +2628,27 @@ class DeepseekV41GpuModel {
                                        route_skip, moe_denom_k, g.num_experts_per_tok);
 
       if (prof_ptr) prof_ptr->StartGpu(stream);
-      const size_t first = static_cast<size_t>(route_skip) * HC;
-      hipLaunchKernelGGL(Dsv41HcPostResKernel, dim3(static_cast<unsigned>(routed_rows * HC)), dim3(256), 0, stream,
-                         ws_.sub_out, h_cur + first * H, ws_.ffn_post + first, ws_.ffn_comb + first * HC,
-                         routed_rows, HC, H, 1, h_nxt + first * H);
-      gpu_detail::CheckLaunch("HcPostFfn");
+      const int next_layer = layer_idx + 1;
+      const bool can_fuse_next =
+          route_skip == 0 && next_layer < g.num_hidden_layers && Dsv41HcFusedEligible(exact_mode, seqlen, HC, H) &&
+          !(w_->layers[static_cast<size_t>(next_layer)].has_engram && has_engram_tbl) &&
+          !is_dspark_tap_layer(next_layer) &&
+          !(next_layer == Dsv41PrefillPlan::kDecoder && plan.Skip(start_pos, seqlen) != 0);
+      if (can_fuse_next) {
+        const Dsv41DeviceLayerWeights& dl_next = w_->layers[static_cast<size_t>(next_layer)];
+        RunHcPostResMixPreNormFused(ws_.sub_out, h_cur, ws_.ffn_post, ws_.ffn_comb, dl_next.hc_attn_fn,
+                                    dl_next.hc_attn_scale, dl_next.hc_attn_base, pm_nxt, dl_next.attn_norm, seqlen,
+                                    HC, H, g.hc_sinkhorn_iters, g.hc_eps, g.rms_norm_eps, exact_mode, h_nxt,
+                                    ws_.hc_part, ws_.hc_inv_rms, ws_.attn_pre, ws_.attn_post, ws_.attn_comb,
+                                    ws_.sub_in, stream);
+        attn_prepared = true;
+      } else {
+        const size_t first = static_cast<size_t>(route_skip) * HC;
+        hipLaunchKernelGGL(Dsv41HcPostResKernel, dim3(static_cast<unsigned>(routed_rows * HC)), dim3(256), 0, stream,
+                           ws_.sub_out, h_cur + first * H, ws_.ffn_post + first, ws_.ffn_comb + first * HC,
+                           routed_rows, HC, H, 1, h_nxt + first * H);
+        gpu_detail::CheckLaunch("HcPostFfn");
+      }
       if (prof_ptr) prof_ptr->StopGpu(stream, prof_.hc_ms);
       std::swap(h_cur, h_nxt);
       std::swap(pm_cur, pm_nxt);

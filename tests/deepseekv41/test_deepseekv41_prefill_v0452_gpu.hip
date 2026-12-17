@@ -10,18 +10,34 @@
 #endif
 
 #include "../../engine/layers/numerics.h"
+#include "../../engine/model/deepseekv41/cpu_ref.h"
 #include "../../engine/model/deepseekv41/gpu_model.h"
 #include "../../engine/model/deepseekv41/gpu_weights.h"
+#include "synthetic_ckpt.h"
+#include "v0452_hc_fused_cases.h"
 
 #include <hip/hip_runtime.h>
+#include <unistd.h>
 
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <random>
+#include <string>
 #include <vector>
 
+namespace fs = std::filesystem;
 using namespace crucible::deepseekv41;
+
+namespace crucible::deepseekv41 {
+// Forward vision TU linear calls to this standalone test's gpu_model.h dispatch without linking deepseekv41_kernels_tu.
+void RunDsv41DeviceLinearTu(const Dsv41DeviceLinear& lin, const float* src, int rows, bool round_bf16, bool exact_mode,
+                            __half* xh_scratch, float* part_scratch, float* dst, hipStream_t stream, size_t part_cap) {
+  gpu_detail::RunDeviceLinear(lin, src, rows, round_bf16, exact_mode, xh_scratch, part_scratch, dst, stream, part_cap);
+}
+}  // namespace crucible::deepseekv41
 
 static int g_failures = 0;
 
@@ -208,6 +224,117 @@ void TestExactModeKeepsGemv(hipStream_t stream) {
   CHECK(SameBits(expected, actual, static_cast<size_t>(rows) * out_dim, stream));
 }
 
+int ArgmaxOf(const std::vector<float>& x) {
+  int best = 0;
+  for (int i = 1; i < static_cast<int>(x.size()); ++i) best = x[i] > x[best] ? i : best;
+  return best;
+}
+
+double Cosine(const std::vector<float>& a, const std::vector<float>& b) {
+  double dot = 0, na = 0, nb = 0;
+  for (size_t i = 0; i < a.size(); ++i) {
+    if (!std::isfinite(a[i]) || !std::isfinite(b[i])) return -2.0;
+    dot += double(a[i]) * b[i];
+    na += double(a[i]) * a[i];
+    nb += double(b[i]) * b[i];
+  }
+  return na > 0 && nb > 0 ? dot / std::sqrt(na * nb) : -2.0;
+}
+
+// P0 integration: a 1214-style synthetic checkpoint (K=6 attention, wo_a slices and shared expert) prefilled in
+// one 96-row chunk sends every K=6 dense projection through the packed kernel and its scratch aliases (the
+// dead query buffer holds the packed wo_a input). GPU logits must track the host reference as the 13-token
+// cases of test_deepseekv41_gpu_parity do, and two fresh states must agree bit for bit.
+void TestLongPrefill1214(bool exact_mode, hipStream_t stream) {
+  const fs::path dir = fs::temp_directory_path() / ("crucible_dsv41_v0452_" + std::to_string(::getpid()));
+  fs::remove_all(dir);
+  test_util::SyntheticCkptOptions opt;
+  opt.use_exl3 = opt.include_dspark = opt.include_engram = opt.flash_1214 = true;
+  opt.split_engram = true;
+  opt.attn_k = opt.wo_slice_k = opt.shared_k = 6;
+  opt.pin_router_bias = true;
+  test_util::BuildSyntheticCheckpoint(dir, opt);
+  {
+    const DeepseekV41Config cfg = LoadDeepseekV41Config(dir.string());
+    DeepseekV41HostWeights hw = LoadDeepseekV41HostCheckpoint(dir.string());
+    Dsv41DeviceWeights gpu_w = LoadDeepseekV41GpuWeights(dir.string(), /*load_dspark=*/false);
+    DeepseekV41CpuModel cpu(std::move(hw), 256);
+    DeepseekV41GpuModel gpu(&gpu_w, /*max_batch_rows=*/128, /*max_seq_len=*/256, /*simulate_act_quant=*/true);
+    std::vector<int> prompt(96);
+    for (size_t i = 0; i < prompt.size(); ++i) prompt[i] = 5 + static_cast<int>((i * 37) % 240);
+    DeepseekV41CpuState cs = cpu.CreateState();
+    Dsv41DeviceState gs = gpu.CreateState(256, false);
+    Dsv41DeviceState gs2 = gpu.CreateState(256, false);
+    const auto cl = cpu.Forward(prompt, cs, false);
+    const auto gl = gpu.Forward(prompt, gs, false, exact_mode, stream);
+    const auto gl2 = gpu.Forward(prompt, gs2, false, exact_mode, stream);
+    CHECK(static_cast<int>(gl.size()) == cfg.geom.vocab_size);
+    CHECK(gl.size() == gl2.size() && std::memcmp(gl.data(), gl2.data(), gl.size() * sizeof(float)) == 0);
+    const double cos = Cosine(cl, gl);
+    std::printf("  1214 96-row prefill: cos=%.6f cpu_tok=%d gpu_tok=%d\n", cos, ArgmaxOf(cl), ArgmaxOf(gl));
+    CHECK(cos > 0.94);
+    CHECK(ArgmaxOf(cl) == ArgmaxOf(gl));
+  }
+  fs::remove_all(dir);
+}
+
+// P2a: WMMA prefill router logits match Dsv41RouterTileKernel within < 1e-5 relative error (10x tighter than 1e-4)
+// across typical RMS-normalized rows, outliers, overflow/tiny rescale tiles, and non-multiple-of-32 row tails.
+void TestRouterWmma(hipStream_t stream) {
+  constexpr int H = 5120, E = 384;
+  std::mt19937 rng(45202u);
+  std::normal_distribution<float> wn(0.0f, 0.03f);
+  std::normal_distribution<float> xn(0.0f, 1.0f);
+  std::vector<__half> h_w(static_cast<size_t>(E) * H);
+  for (auto& v : h_w) v = __float2half(wn(rng));
+  Dsv41DeviceArena arena(192u << 20);
+  auto* d_w = arena.UploadVector(h_w);
+  for (int rows : {64, 67, 129, 300, 4096}) {
+    std::vector<float> h_x(static_cast<size_t>(rows) * H);
+    for (int r = 0; r < rows; ++r) {
+      float* row = h_x.data() + static_cast<size_t>(r) * H;
+      if (r == 1) {
+        // Trigger high-magnitude rescale pass (> 1023.5).
+        for (int k = 0; k < H; ++k) row[k] = xn(rng) * 3000.0f;
+      } else if (r == 2) {
+        // Trigger low-magnitude rescale pass (< 0.0625).
+        for (int k = 0; k < H; ++k) row[k] = xn(rng) * 1e-5f;
+      } else if (r == 3) {
+        std::fill(row, row + H, 0.0f);
+      } else {
+        for (int k = 0; k < H; ++k) row[k] = xn(rng);
+      }
+    }
+    Dsv41DeviceArena case_arena(static_cast<size_t>(rows) * (H * 4u + E * 8u) + (4u << 20));
+    auto* d_x = case_arena.UploadVector(h_x);
+    auto* d_ref = reinterpret_cast<float*>(case_arena.AllocBytes(static_cast<size_t>(rows) * E * sizeof(float)));
+    auto* d_wmma = reinterpret_cast<float*>(case_arena.AllocBytes(static_cast<size_t>(rows) * E * sizeof(float)));
+    HIP_OK(hipMemsetAsync(d_wmma, 0xFF, static_cast<size_t>(rows) * E * sizeof(float), stream));
+    gpu_detail::RunRouterPrefill(d_x, d_w, rows, H, E, d_ref, stream);
+    RunRouterPrefillWmma(d_x, d_w, rows, H, E, d_wmma, stream);
+    std::vector<float> h_ref(static_cast<size_t>(rows) * E), h_wmma(static_cast<size_t>(rows) * E);
+    HIP_OK(hipMemcpyAsync(h_ref.data(), d_ref, h_ref.size() * sizeof(float), hipMemcpyDeviceToHost, stream));
+    HIP_OK(hipMemcpyAsync(h_wmma.data(), d_wmma, h_wmma.size() * sizeof(float), hipMemcpyDeviceToHost, stream));
+    HIP_OK(hipStreamSynchronize(stream));
+    double max_rel = 0.0;
+    bool zero_ok = true;
+    for (int r = 0; r < rows; ++r) {
+      double rmax = 0.0, rerr = 0.0;
+      for (int c = 0; c < E; ++c) {
+        const size_t idx = static_cast<size_t>(r) * E + c;
+        CHECK(std::isfinite(h_wmma[idx]));
+        if (r == 3 && h_wmma[idx] != 0.0f) zero_ok = false;
+        rmax = std::max(rmax, std::fabs(static_cast<double>(h_ref[idx])));
+        rerr = std::max(rerr, std::fabs(static_cast<double>(h_wmma[idx]) - static_cast<double>(h_ref[idx])));
+      }
+      if (rmax > 0.0) max_rel = std::max(max_rel, rerr / rmax);
+    }
+    std::printf("  router_wmma rows=%d: max_rel=%.3e zero_ok=%d\n", rows, max_rel, zero_ok ? 1 : 0);
+    CHECK(zero_ok);
+    CHECK(max_rel < 1e-5);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -218,6 +345,9 @@ int main() {
   TestExactModeKeepsGemv(stream);
   TestPackedDenseWidths(stream);
   TestPackedWoAK6(stream);
+  TestRouterWmma(stream);
+  RunV0452HcFusedCases(stream, g_failures);
+  TestLongPrefill1214(exact_mode, stream);
   HIP_OK(hipStreamSynchronize(stream));
   HIP_OK(hipStreamDestroy(stream));
   if (g_failures != 0) {
