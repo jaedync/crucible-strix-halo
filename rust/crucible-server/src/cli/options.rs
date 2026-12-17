@@ -655,8 +655,8 @@ fn actions() -> Vec<Action> {
             choices: None,
             default: Arg::None,
             default_is_str: false,
-            metavar: Some("0..248320".into()),
-            help: Some("Override the model top_k. Use 0 to disable the filter.".into()),
+            metavar: Some("N".into()),
+            help: Some("Override the model top_k up to its vocabulary size. Use 0 to disable the filter.".into()),
             required: false,
         },
         Action {

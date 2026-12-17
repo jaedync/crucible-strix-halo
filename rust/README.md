@@ -20,6 +20,7 @@ This check does not verify the weight payloads.
 - Use one batch slot, text input and up to 1,048,576 positions. The plugin uses 16 prefill rows.
 - Keep the conversation cache, disk state and prompt lookup off. The server uses those defaults.
 - Set `reasoning_effort` to `low`, `high` (default), or `max`. The plugin does not support separate reasoning token limits.
+- If you omit the effort, `enable_thinking: false` selects `low`. This does not prevent the model from reasoning.
 - Set `spec` to 0 (default) through 3. With `--mtp-window 0`, only `spec: 0` is available.
 - The server subtracts `CmaFree` from `MemAvailable`. The plugin checks the same reserve before allocation.
 - Put ordinary text in messages. Only the template inserts control IDs. The server checks all calls before it sends any tool delta.

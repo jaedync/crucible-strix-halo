@@ -117,8 +117,10 @@ impl ModelFamily {
     pub(super) fn defaults(self, checkpoint: &Path, args: &Args, count: Field) -> Result<PyDefaults, String> {
         let file =
             formats::generation_defaults(checkpoint).map_err(|e| format!("generation_config.json: {}", e.text))?;
-        let mut settings = PyDefaults::checked(file.into_iter().map(|(k, v)| (k, Field::Num(v))).collect())
-            .map_err(|e| format!("generation_config.json: {e}"))?;
+        let vocab = if self == Self::NemoChonk { i64::from(crucible_chat::nemochonk::VOCAB) } else { VOCAB };
+        let fields = file.into_iter().map(|(k, v)| (k, Field::Num(v))).collect();
+        let mut settings =
+            PyDefaults::checked_for_vocab(fields, vocab).map_err(|e| format!("generation_config.json: {e}"))?;
         // A greedy file (including do_sample: false) has no sampling profile to inherit.
         if settings.fields.iter().any(|(k, v)| k == "temperature" && equal(v, &built_in(k))) {
             settings.fields.clear();
@@ -148,12 +150,12 @@ impl ModelFamily {
                     off.set(key, Field::Num(value));
                 }
             }
-            settings.set("non_thinking", Field::NonThinking(Box::new(off.with_flags(args)?)));
+            settings.set("non_thinking", Field::NonThinking(Box::new(off.with_flags(args, vocab)?)));
         }
         if let Some(preset) = args.str("output_sampling_preset").filter(|value| value != "none") {
             settings.set("output_sampling_preset", Field::Str(preset));
         }
-        settings.with_flags(args)
+        settings.with_flags(args, vocab)
     }
 }
 
@@ -166,7 +168,7 @@ impl PyDefaults {
         }
     }
 
-    fn with_flags(mut self, args: &Args) -> Result<Self, String> {
+    fn with_flags(mut self, args: &Args, vocab: i64) -> Result<Self, String> {
         for key in OUTPUT_SAMPLING_FIELDS {
             let value = match args.get(key) {
                 Arg::Float(f) => Num::Float(*f),
@@ -175,7 +177,7 @@ impl PyDefaults {
             };
             self.set(key, Field::Num(value));
         }
-        let mut checked = Self::checked(self.fields)?;
+        let mut checked = Self::checked_for_vocab(self.fields, vocab)?;
         // Model penalties alter argmax. Only explicit penalties apply to greedy benchmarks.
         checked.greedy_penalties =
             Some(PENALTY_FIELDS.map(|(name, neutral)| args.get(name).float().unwrap_or(neutral)));
@@ -188,6 +190,10 @@ impl PyDefaults {
 
     /// ServerDefaults.checked(**fields): the ApiError text for a bad value.
     pub fn checked(fields: Vec<(String, Field)>) -> Result<PyDefaults, String> {
+        Self::checked_for_vocab(fields, VOCAB)
+    }
+
+    fn checked_for_vocab(fields: Vec<(String, Field)>, vocab: i64) -> Result<PyDefaults, String> {
         let mut values = fields;
         for (name, value) in values.iter_mut() {
             *value = match name.as_str() {
@@ -202,7 +208,7 @@ impl PyDefaults {
                     Field::Num(n) if (0.01..=2.0).contains(&n.f64()) => Field::Num(Num::Float(n.f64())),
                     _ => return Err("repetition_penalty must be a finite number in [0.01,2].".into()),
                 },
-                "top_k" => integer(value, name, 0, VOCAB)?,
+                "top_k" => integer(value, name, 0, vocab)?,
                 "max_tokens" if *value != Field::Max => integer(value, name, 1, MAX_COUNT)?,
                 "output_sampling_preset" => match value {
                     Field::Str(s) if OUTPUT_SAMPLING_PRESETS.contains(&s.as_str()) => value.clone(),
@@ -375,6 +381,18 @@ mod tests {
             d.describe(),
             "top_k 20; non-thinking: temperature 0.7, top_k 0, top_p 1, min_p 0, presence_penalty 1.5"
         );
+    }
+
+    #[test]
+    fn nemo_cli_top_k_uses_the_tekken_vocabulary_only_for_nano() {
+        let checkpoint = std::env::temp_dir().join("unused-nano-top-k");
+        let mut args = Args(Default::default());
+        args.set("top_k", Arg::Int(262_144));
+        let settings = ModelFamily::NemoChonk.defaults(&checkpoint, &args, Field::Max).unwrap();
+        assert_eq!(settings.native().top_k, 262_144);
+        assert!(ModelFamily::Qwen4Moe.defaults(&checkpoint, &args, Field::Max).is_err());
+        args.set("top_k", Arg::Int(262_145));
+        assert!(ModelFamily::NemoChonk.defaults(&checkpoint, &args, Field::Max).is_err());
     }
 
     #[test]
