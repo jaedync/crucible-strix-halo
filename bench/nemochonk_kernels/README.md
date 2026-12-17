@@ -35,8 +35,14 @@ This preserves the single-row arithmetic order. WMMA can differ from a serial FP
 In the other mode, `ExpertProject` uses decode through 16 tokens, then coalesced LDS tiles. The dense switch is at nine tokens.
 For grouped prefill, allocate `TileBound(slots)` descriptors and two separate integer arrays of length `slots`.
 Use `slots = 10 * rows` with at most 4096 rows. The grouping step requires no host synchronization.
-Reuse the plan from `GroupRoutes` with `ExpertPrefill` or `ExpertPrefillLds` while the routes stay the same.
+Reuse the plan from `GroupRoutes` for W1 and W2 while the routes stay the same.
+The register, LDS, packed and panel kernels all accept this plan.
 A replay must run grouping again if the IDs change. IDs outside 0 through 511 produce zero outputs.
+
+For two to four rows, call `ExpertDecode` once for the entire window. Do not loop over tokens.
+W1 reads [R,768] and writes [R,10,4096]. W2 reads [R,10,4096] and writes [R,10,768].
+Each expert that occurs twice or more shares its weight loads, even if its rank changes.
+Forty distinct IDs in four rows still require forty matrices.
 
 ### Packed MXFP8 weights
 
@@ -49,6 +55,25 @@ Include `engine/model/nemochonk/kernels/mxfp8.h`. Use this option instead of `Pr
 
 Only 104 of the 524 non-routed trunk matrices have scales. These 104 matrices all reside in shard 1.
 The packed path preserves the projected arithmetic of the MXFP8 control. MXFP8 rounding can change the original BF16 weights.
+
+### Lossless BF16 and WMMA
+
+Include `engine/model/nemochonk/kernels/huffman_device.h` for the 3072-column head and unscaled BF16 matrices.
+Use `huffman::Pack` once on the row-major host data. Upload the words, row descriptors and table into separate device allocations.
+Construct `huffman::View{words, index, table, word_count, n, escape_bits}` from those addresses and the host metadata.
+Use `huffman::Project(view, x, y, R, stream)` with R from 1 to 4. The contiguous output has shape [R,n].
+Keep the four-chain order in `DenseDecode` as the control. Native fallback rows preserve the same order.
+
+For prefill, `huffman::ExpandRows(view, first, count, scratch, stream)` writes `count*3072` BF16 values, starting at scratch[0].
+Use the same stream for the next dense projection. Set the output address to `y+first` and the stride to n.
+Reuse the workspace for the next matrix or range. The largest GDP projection needs 54 MiB to restore all rows at once.
+Use `DenseDecode` for exact arithmetic. A short output window can also use `huffman::Project` directly.
+
+Include `engine/model/nemochonk/kernels/panel.h` for the 128-column WMMA variants.
+Call `PrepareInput` first. Each FP32 input must already hold a BF16 value.
+The panel kernels read the high half of each input. They use two LDS stages and retain ascending K order.
+`DensePanel` takes the arguments of `DensePrefill`. `ExpertPanel` takes the arguments of `ExpertPrefill`.
+`Mx8Panel` takes the arguments of `Mx8Project` except the exact flag. Use these variants only for WMMA.
 
 ### Recurrence and sparse attention
 
@@ -83,6 +108,8 @@ done
 ./gdp1 --bench
 ./dsa1 --bench
 ./linear_bench "$MODEL" decode
+./linear_bench "$MODEL" verify
+./linear_bench "$MODEL" panel
 ./linear_bench "$MODEL" prefill
 ./linear_bench "$MODEL" paired
 ./linear_bench "$MODEL" dense
@@ -91,6 +118,7 @@ done
 ./huffman_bench "$MODEL/consolidated-00004-of-00004.safetensors" 12849768 262144
 ./huffman_bench "$MODEL/consolidated-00001-of-00004.safetensors" 288793874 12288
 ./trunk_bench --self-test
+./trunk_bench "$MODEL" --prefill
 for shard in 1 2 3; do
   ./trunk_bench "$MODEL" "$shard" > "trunk-$shard.log"
 done
@@ -102,6 +130,8 @@ Only use the benchmark offsets with the pinned checkpoint. The Huffman probe com
 
 Run `python3 bench/nemochonk_kernels/trunk_stats.py "$OUT"/trunk-*.log` from the repository root.
 The summary requires all 420 unscaled BF16 matrices and zero-ULP output checks. It rejects incomplete ABBA data.
+For the expanded test, add `--all-widths` to each shard command and to the summary command.
+This measures all 264 matrices with 3072 columns at R=1 through 4. Each other shape uses R=1.
 The four-tap probe measures the filter dot only. It does not time the fused GDP update.
 
 The earlier BF16 rule accepts whole rows of at least 2048 columns, aligned to 256, except multiples of 4096.
@@ -121,6 +151,8 @@ The total is 9,320,595,456 bytes. At 245.5 GB/s, this gives a ceiling of 26.34 t
 Packing only the official MXFP8 pairs reduces 2,466,250,752 bytes to 1,271,660,544 bytes.
 The remaining 420 matrices still need 4,307,877,888 BF16 bytes. With a 1,120,305,012-byte compressed head, the total becomes 7,635,697,524 bytes.
 The cold ceiling then rises to 32.15 tokens/s.
+Lossless coding of all 64 large GDP matrices saves another 818,555,904 bytes, including the cost of their tables.
+The corresponding read limit is 36.01 tokens/s at 6,817,141,620 bytes per token.
 
 This calculation assumes one DRAM read per active weight. It excludes KV, state and activation traffic.
 It also excludes staging, routing and compute time. It does not apply to speculative throughput or a different weight representation.
@@ -140,10 +172,12 @@ The linear, GDP and DSA probes alternate AB and BA for eight adjacent pairs. The
   The benchmark uses one matrix of each of the six shapes. It compares the prepared BF16 equivalent with on-chip expansion.
   GEMV bandwidth uses BF16-equivalent bytes. Multiply the packed rate by 33/64 for the physical weight bytes per second.
 - Expert decode: ascending versus channel-staggered reads. Both arms use `slc dlc`. W1 uses ascending reads. W2 uses staggered reads.
-- Dense decode: one row per wave versus four independent chains. The second path reuses weights for four verify rows.
+- Verify: compare separate route loads with shared reads. The bandwidth counts each distinct matrix once.
+- Dense decode: one row per wave versus four independent chains. The second path reuses weights for two to four verify rows.
 - Expert prefill: decode versus LDS at 9 and 16 rows. The LDS timing includes grouping. Larger batches compare the two tiles with a precomputed plan.
 - Paired prefill: the LDS control expands E2M1 through FP32. The second path constructs the two BF16 bytes directly.
   Both paths keep the same WMMA order. The second path also maps a half wave to 64 adjacent inputs.
+- Panel prefill: compare 64-column tiles with 128-column tiles. A final group of at most 16 routes can share the previous 64-row tile.
 - Dense prefill: register versus LDS tiles. GDP: 256 versus 512 threads. DSA: the label gives the cache hints or split counts.
 - Bandwidth counts useful weight or KV bytes. The head comparison counts native bytes for effective bandwidth and packed bytes for storage bandwidth.
   The prefill rate counts two operations per active weight per route. These are kernel measurements, not model token rates.
