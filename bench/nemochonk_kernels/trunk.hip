@@ -56,12 +56,13 @@ struct Probe {
     return Huff<3072,Batch>();
   }
 
-  template<unsigned Batch> void Check(const std::string& name) {
+  void Reset() {
     // Poison each batch separately so an earlier width cannot hide a missing store.
     NK_CHECK(hipMemset(plain.ptr,0xff,plain.n*sizeof(float)));
     NK_CHECK(hipMemset(packed.ptr,0x7f,packed.n*sizeof(float)));
-    NK_CHECK(Run<Batch>(false));
-    NK_CHECK(Run<Batch>(true));
+  }
+
+  template<unsigned Batch> void Check(const std::string& name) {
     auto a=plain.Get(),b=packed.Get();
     for (size_t i=0;i<Batch*rows;++i)
       if (!std::isfinite(a[i]) || std::bit_cast<uint32_t>(a[i])!=std::bit_cast<uint32_t>(b[i]))
@@ -73,10 +74,23 @@ struct Probe {
 
   template<unsigned Batch> void Compare(measure::Timer& timer,const std::string& name) {
     auto launch=[&](bool b){return Run<Batch>(b);};
+    Reset();
+    NK_CHECK(launch(false));
+    NK_CHECK(launch(true));
     Check<Batch>(name);
     const std::string label=name+"/"+std::to_string(Batch);
     std::printf("parity %s rows=%u ulp=0\n",label.c_str(),rows*Batch);
-    timer.Compare(label,native.n*2,2.*native.n*Batch,launch);
+    // Warmups and measured iterations both consist of AB or BA pairs.
+    // Compare the actual timed outputs before poisoning the next pair.
+    int side=0;
+    auto before=[&] {
+      if (side%2==0) {
+        if (side) Check<Batch>(name);
+        Reset();
+      }
+      ++side;
+    };
+    timer.Compare(label,native.n*2,2.*native.n*Batch,before,launch);
     Check<Batch>(name);
   }
 };

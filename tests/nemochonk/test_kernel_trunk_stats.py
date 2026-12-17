@@ -39,6 +39,14 @@ class ColdTiming(unittest.TestCase):
         self.assertFalse(stats.original_gate(3072,1536))
         self.assertTrue(stats.original_gate(262144,3072))
 
+    def test_reject_malformed_payload(self):
+        with self.assertRaises(ValueError):
+            stats.fields(['ulp=1','ulp=0'])
+        for packed, raw_rows in [(1,0), (10404,-1), (10404,2), (10402,1)]:
+            with self.assertRaises(ValueError):
+                stats.Matrix('x',1,3072,6144,packed,raw_rows).validate()
+        stats.Matrix('x',1,3072,6144,10404,1).validate()
+
     def test_require_all_widths(self):
         record = stats.Matrix('x',9216,3072,56623104,39281782,0)
         win = stats.pairs(self.samples())['layers.1.w.weight/1']

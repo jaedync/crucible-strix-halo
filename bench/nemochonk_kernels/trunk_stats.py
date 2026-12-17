@@ -35,6 +35,17 @@ class Matrix:
     packed: int
     fallback: int
 
+    def validate(self):
+        groups, tail = divmod(self.raw,6144)
+        if self.raw != self.n*self.k*2 or tail or not 0 <= self.fallback <= groups:
+            raise ValueError(f'bad dimensions or fallback count: {self.name}')
+        # The table, escape length, final vector pad and group offsets are
+        # not payload bytes. Even a one-bit code costs 192 B per group.
+        payload = self.packed - (4096+4+16+144*groups)
+        minimum = self.fallback*6144 + (groups-self.fallback)*3264
+        if payload%16 or not minimum <= payload <= self.raw:
+            raise ValueError(f'invalid packed size: {self.name}')
+
     def large(self):
         return self.k == 3072 and self.raw >= 24 << 20
 
@@ -45,7 +56,10 @@ class Matrix:
 
 
 def fields(words):
-    return dict(word.split('=', 1) for word in words)
+    result = dict(word.split('=', 1) for word in words)
+    if len(result) != len(words):
+        raise ValueError('duplicate fields')
+    return result
 
 
 def pairs(lines):
@@ -105,7 +119,8 @@ def summarize(lines):
             continue
         _, name, *args = line.split()
         m = Matrix(name, **{k:int(v) for k,v in fields(args).items()})
-        if name in matrices or m.raw != m.n*m.k*2 or m.packed <= 0:
+        m.validate()
+        if name in matrices:
             raise ValueError(f'bad matrix: {name}')
         matrices[name] = m
     inventory(matrices.values(), shards)
