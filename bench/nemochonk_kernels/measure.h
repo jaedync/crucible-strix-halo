@@ -30,7 +30,8 @@ struct Timer {
   fixture::Buffer<uint4> data{kWords};
   hipEvent_t start, end;
   fs::path gpu;
-  Timer() {
+  hipStream_t stream;
+  explicit Timer(hipStream_t s=nullptr) : stream(s) {
     for (auto& hw : fs::directory_iterator("/sys/class/hwmon")) {
       std::string name;
       if (std::ifstream(hw.path()/"name") >> name && name=="amdgpu") gpu=hw.path();
@@ -43,24 +44,31 @@ struct Timer {
   ~Timer() { NK_CHECK(hipEventDestroy(end)); NK_CHECK(hipEventDestroy(start)); }
 
   template<class Launch> float Time(Launch launch) {
-    Flush<<<kWords/256,256>>>(data.ptr);
+    Flush<<<kWords/256,256,0,stream>>>(data.ptr);
     NK_CHECK(hipGetLastError());
-    NK_CHECK(hipEventRecord(start));
+    NK_CHECK(hipEventRecord(start,stream));
     NK_CHECK(launch());
-    NK_CHECK(hipEventRecord(end));
+    NK_CHECK(hipEventRecord(end,stream));
     NK_CHECK(hipEventSynchronize(end));
     float ms;
     NK_CHECK(hipEventElapsedTime(&ms,start,end));
+    if (!(ms>0)) { std::fprintf(stderr,"Invalid event interval\n"); std::exit(1); }
     return ms;
   }
 
   // Four ABBA blocks give eight adjacent pairs, four in each order.
   template<class Launch> void Compare(std::string name, double bytes, double flops, Launch launch) {
-    for (int i=0;i<4;++i) NK_CHECK(launch(i%2));
-    NK_CHECK(hipDeviceSynchronize());
+    Compare(name,bytes,flops,[]{},launch);
+  }
+
+  template<class Reset, class Launch>
+  void Compare(std::string name, double bytes, double flops, Reset reset, Launch launch) {
+    for (int i=0;i<4;++i) { reset(); NK_CHECK(launch(i%2)); }
+    NK_CHECK(hipStreamSynchronize(stream));
     std::array<float,8> times[2];
     for (int pair=0;pair<8;++pair) for (int side=0;side<2;++side) {
       const int arm = (pair&1)^side;
+      reset();
       const float ms = Time([&]{return launch(arm);});
       times[arm][pair] = ms;
       std::printf("sample %s %d %c ms=%.6f MHz=%.0f W=%.2f\n",name.c_str(),pair,'A'+arm,ms,
