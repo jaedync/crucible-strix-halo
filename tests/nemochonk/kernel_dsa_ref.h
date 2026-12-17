@@ -51,9 +51,10 @@ inline uint8_t encode(float value) {
 }
 
 inline float scale(float maximum) {
-  if (maximum == 0) return 0;
+  const float quotient = maximum / 448.0f;
+  if (quotient == 0) return 0;
   int e = 0;
-  const float m = std::frexp(maximum / 448.0f, &e);
+  const float m = std::frexp(quotient, &e);
   return std::ldexp(1.0f, std::max(-126, e - int(m == 0.5f)));
 }
 

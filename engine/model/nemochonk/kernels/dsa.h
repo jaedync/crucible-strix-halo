@@ -118,10 +118,23 @@ __device__ __forceinline__ float wave_max(float x) {
   return x;
 }
 
-__device__ __forceinline__ float wave_sum(float x) {
+// TwoSum recovers the low bits of a + b even if the larger operand comes last.
+__device__ __forceinline__ float add_error(float a, float b, float sum) {
+  const float v = sum - a;
+  return (a - (sum - v)) + (b - v);
+}
+
+// Keep both residuals at each level. A later cancellation can expose either one.
+template <int Width>
+__device__ __forceinline__ float wave_sum(float sum, float residual = 0) {
 #pragma unroll
-  for (int d = 16; d; d >>= 1) x += __shfl_xor(x, d, 32);
-  return x;
+  for (int d = Width / 2; d; d >>= 1) {
+    const float other = __shfl_xor(sum, d, Width);
+    const float next = sum + other;
+    residual = (residual + __shfl_xor(residual, d, Width)) + add_error(sum, other, next);
+    sum = next;
+  }
+  return sum + residual;
 }
 
 // One Wave32 quantizes one contiguous group. The zero block has no scale floor.
@@ -209,10 +222,8 @@ __global__ void __launch_bounds__(128) index_scores(const DsaIndexQuery* __restr
       score = 0;
 #pragma unroll
       for (int h = 0; h < 4; ++h) {
-#pragma unroll
-        for (int d = 4; d; d >>= 1) dot[h] += __shfl_xor(dot[h], d, 8);
         // Restore both binary16 bias shifts. ReLU precedes the signed gate.
-        score += fmaxf(0.0f, dot[h] * 65536.0f) * q.weight[h];
+        score += fmaxf(0.0f, wave_sum<8>(dot[h]) * 65536.0f) * q.weight[h];
       }
       score *= __builtin_bit_cast(float, bits);
     }
@@ -300,21 +311,23 @@ __global__ void __launch_bounds__(256) select_ids(const float* __restrict__ scor
 __device__ __forceinline__ F32x4 unpack4(unsigned bytes, float scale) {
   const Half2 even = __builtin_bit_cast(Half2, half_pair(bytes));
   const Half2 odd = __builtin_bit_cast(Half2, half_pair(bytes >> 8));
-  return F32x4{float(even[0]), float(odd[0]), float(even[1]), float(odd[1])} * (scale * 256.0f);
+  // Undo the binary16 bias first. A finite cache scale can be as large as 2^120.
+  return F32x4{float(even[0]), float(odd[0]), float(even[1]), float(odd[1])} * 256.0f * scale;
 }
 
-// A large first V can hide later contributions. Carry the FP32 rounding error
-// across both weighted additions and changes to the running softmax maximum.
-__device__ __forceinline__ void add_product(float x, float y, float& sum, float& error) {
-  const float term = fmaf(x, y, -error);
+// Preserve the multiplication and addition residuals separately from the next
+// term. Adding them into a large opposite-signed term can discard them again.
+__device__ __forceinline__ void add_product(float x, float y, float& sum, float& residual) {
+  const float term = x * y;
   const float next = sum + term;
-  error = (next - sum) - term;
+  residual += add_error(sum, term, next);
+  residual += fmaf(x, y, -term);
   sum = next;
 }
 
-__device__ __forceinline__ void rescale_sum(float scale, float& sum, float& error) {
+__device__ __forceinline__ void rescale_sum(float scale, float& sum, float& residual) {
   const float next = sum * scale;
-  error = fmaf(error, scale, -fmaf(sum, scale, -next));
+  residual = fmaf(residual, scale, fmaf(sum, scale, -next));
   sum = next;
 }
 
@@ -369,7 +382,7 @@ __global__ void __launch_bounds__(512) mqa(const float* __restrict__ query, cons
 #pragma unroll
         for (int d = 0; d < 4; ++d) dot = fmaf(q[g][d], key[d], dot);
       }
-      dot = wave_sum(dot);
+      dot = wave_sum<32>(dot);
       logit[i] = live[i] ? dot * 0.0625f : -inf;  // 1/sqrt(256)
       next = fmaxf(next, logit[i]);
     }
@@ -406,6 +419,9 @@ __global__ void __launch_bounds__(512) mqa(const float* __restrict__ query, cons
     }
     __syncthreads();
   }
+  denominator += denom_error;
+#pragma unroll
+  for (int g = 0; g < 2; ++g) acc[g] += error[g];
   if (splits == 1) {
     const float divisor = denominator ? denominator : 1.0f;
 #pragma unroll
@@ -446,16 +462,7 @@ __global__ void __launch_bounds__(256) merge(const Partial* __restrict__ partial
       weights[s] = w;
       add_product(src[s].denominator, w, sum, error);
     }
-    // TwoSum keeps the low bits when the split weights differ by many orders.
-    float residual = -error;
-#pragma unroll
-    for (int step = 16; step; step >>= 1) {
-      const float other = __shfl_xor(sum, step, 32);
-      const float t = sum + other, b = t - sum;
-      residual = (residual + __shfl_xor(residual, step, 32)) + ((sum - (t - b)) + (other - b));
-      sum = t;
-    }
-    sum += residual;
+    sum = wave_sum<32>(sum, error);
     if (!d) {
       divisor = sum ? sum : 1.0f;
       if (lse) lse[h] = sum ? maximum + logf(sum) : inf;
@@ -465,7 +472,7 @@ __global__ void __launch_bounds__(256) merge(const Partial* __restrict__ partial
   float numerator = 0, error = 0;
 #pragma unroll 4
   for (int s = 0; s < splits; ++s) add_product(weights[s], src[s].numerator[d], numerator, error);
-  out[h * 256 + d] = numerator / divisor;
+  out[h * 256 + d] = (numerator + error) / divisor;
 }
 
 }  // namespace dsa_detail

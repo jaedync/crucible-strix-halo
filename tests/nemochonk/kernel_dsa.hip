@@ -173,6 +173,54 @@ void index_test(hipStream_t stream) {
   compare("index cache hint", scores.read(stream), result, 0);
 }
 
+// A lost positive residual changes the last selected ID, not just the score error.
+void index_cutoff_test(hipStream_t stream) {
+  constexpr int k = nk::kDsaTopK, n = k + 1;
+  constexpr nk::DsaBatch batch{1, n, k};
+  std::vector<nk::DsaIndexQuery> query(1);
+  std::vector<nk::DsaIndexPage> pages((n + 63) / 64);
+  auto* q_bytes = reinterpret_cast<uint8_t*>(query.data());
+  auto* page_bytes = reinterpret_cast<uint8_t*>(pages.data());
+  std::array<float, 512> q{};
+  std::array<float, 128> key{};
+  const float gates[4] = {1};
+  q[0] = q[16] = key[0] = 1;
+  q[32] = 0x1p-13f;
+  dsa_ref::pack_index_q(q.data(), gates, q_bytes);
+  for (int p = 0; p < k - 1; ++p) dsa_ref::pack_index_k(key.data(), page_bytes, p);
+  // Position k-1 is zero. At k, the first two lanes cancel exactly.
+  key[16] = -1;
+  key[32] = 0x1p-13f;
+  dsa_ref::pack_index_k(key.data(), page_bytes, k);
+  const float expected = dsa_ref::score(q_bytes, page_bytes, k);
+  Buffer<nk::DsaIndexQuery> dq(query);
+  Buffer<nk::DsaIndexPage> dp(pages);
+  Buffer<float> scores(n);
+  Buffer<int> ids(k);
+  HIP_DSA(nk::launch_dsa_index_scores(dq.data, dp.data, scores.data, batch, stream));
+  HIP_DSA(nk::launch_dsa_select(scores.data, ids.data, batch, k, stream));
+  const auto result = scores.read(stream);
+  check(expected > 0 && result[k - 1] == 0 && result[k] == expected, "index cutoff residual");
+  const auto selected = ids.read(stream);
+  for (int i = 0; i < k; ++i) check(selected[i] == (i == k - 1 ? k : i), "index cutoff membership");
+
+  // Only the last row contributes to the uniform softmax.
+  std::vector<nk::DsaKvRow> cache(n);
+  cache[k].v[0] = dsa_ref::encode(1);
+  cache[k].scale[2] = 1;
+  Buffer<nk::DsaKvRow> kv(cache);
+  Buffer<float> zeros(std::vector<float>(4096)), out(4096);
+  Buffer<uint8_t> workspace(nk::dsa_workspace_bytes(1, 8));
+  HIP_DSA(nk::launch_dsa_mqa(zeros.data, kv.data, ids.data, out.data, nullptr, batch, k, 8,
+                             workspace.data, workspace.bytes(), stream));
+  const auto y = out.read(stream);
+  for (int h = 0; h < 16; ++h) check(y[h * 256] == 1.0f / k, "index cutoff attention");
+}
+
+void check_attention(nk::DsaBatch batch, int k, std::initializer_list<int> splits, hipStream_t stream,
+                     const std::vector<float>& query, const std::vector<float>& key,
+                     const std::vector<float>& value, const std::vector<int>& ids);
+
 void attention_test(nk::DsaBatch batch, int k, std::initializer_list<int> splits,
                     hipStream_t stream, float probe_scale = 1, bool extreme = false) {
   const int n = batch.context, count = batch.queries;
@@ -205,6 +253,13 @@ void attention_test(nk::DsaBatch batch, int k, std::initializer_list<int> splits
       if (r == 1 && k > 16) std::fill_n(ids.begin() + r * k + 8, 8, -1);
     }
   }
+  check_attention(batch, k, splits, stream, query, key, value, ids);
+}
+
+void check_attention(nk::DsaBatch batch, int k, std::initializer_list<int> splits, hipStream_t stream,
+                     const std::vector<float>& query, const std::vector<float>& key,
+                     const std::vector<float>& value, const std::vector<int>& ids) {
+  const int n = batch.context, count = batch.queries;
   Buffer<float> dk(key), dv(value), dq(query), out(count * 4096), lse(count * 16);
   Buffer<int> di(ids);
   Buffer<nk::DsaKvRow> kv(n);
@@ -245,6 +300,40 @@ void attention_test(nk::DsaBatch batch, int k, std::initializer_list<int> splits
     compare("MQA vs FP64", result, fp64);
     compare("MQA vs compensated FP32", result, expected, n <= 1 ? 0.0f : 1e-5f);
     compare("LSE vs compensated FP32", logs, expected_lse);
+  }
+}
+
+void attention_precision_test(hipStream_t stream) {
+  {
+    std::vector<float> q(4096), key(512), value(512);
+    for (int h = 0; h < 16; ++h) {
+      q[h * 256] = q[h * 256 + 4] = 8;
+      q[h * 256 + 8] = 0x1p-9f;
+    }
+    key[256] = 8;
+    key[256 + 4] = -8;
+    key[256 + 8] = 0x1p-9f;
+    value[256] = 448;
+    check_attention({1, 2, 1}, 2, {1, 2}, stream, q, key, value, {0, 1});
+  }
+  {
+    std::vector<float> q(4096), key(768), value(768);
+    value[0] = 1536;
+    value[256] = 0x1p-14f;
+    value[512] = -1536;
+    check_attention({1, 3, 2}, 3, {1, 2}, stream, q, key, value, {0, 1, 2});
+    // Repeat across tile boundaries and across the final merge.
+    std::vector<int> ids(17, -1);
+    ids[0] = 0;
+    ids[8] = 1;
+    ids[16] = 2;
+    check_attention({1, 3, 2}, 17, {1, 3}, stream, q, key, value, ids);
+  }
+  {
+    std::vector<float> q(4096), key(256), value(256);
+    value[0] = 0x1.ep127f;  // 240 * 2^120; 256 * 2^120 would overflow.
+    value[128] = 0x1p-149f;
+    check_attention({1, 1, 0}, 1, {1, 2}, stream, q, key, value, {0});
   }
 }
 
@@ -331,6 +420,8 @@ int main(int argc, char** argv) {
   for (int n : {0, 1, 2048, 2057, 65541}) select_test(n, 2048, stream);
   select_test(479, 1, stream);
   index_test(stream);
+  index_cutoff_test(stream);
+  attention_precision_test(stream);
   attention_test({1, 0, -1}, 0, {1, 4}, stream);
   attention_test({3, 1, -1}, 1, {1, 4}, stream);
   attention_test({4, 72, 64}, 69, {1, 3, 13}, stream);

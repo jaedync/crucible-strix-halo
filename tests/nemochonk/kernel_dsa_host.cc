@@ -34,6 +34,14 @@ int main() {
     }
   }
   check(dd::scale(0) == 0, "zero scale");
+  // The FP32 division rounds to zero through the halfway point at 224 * 2^-149.
+  for (int n : {1, 224, 225}) {
+    const float x = n * 0x1p-149f;
+    const float expected = n <= 224 ? 0.0f : 0x1p-126f;
+    check(dd::scale(x) == expected && dsa_ref::scale(x) == expected, "scale quotient underflow");
+  }
+  check(dd::scale(0x1.ep127f) == 0x1p120f && dsa_ref::scale(0x1.ep127f) == 0x1p120f,
+        "largest FP8 block scale");
   for (int e = -126; e <= 119; ++e) {
     const float edge = std::ldexp(448.0f, e);
     for (float x : {std::nextafter(edge, 0.0f), edge, std::nextafter(edge, dsa_ref::inf)}) {
