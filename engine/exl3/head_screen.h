@@ -551,9 +551,9 @@ __global__ void __launch_bounds__(256) HeadScreenSparseRescoreKernel(
   float acc0 = 0.0f, acc1 = 0.0f;
   for (int a = 0; a < span; ++a) {
     const int so = static_cast<int>(static_cast<size_t>(a >> 2) * chunk_stride_bytes + static_cast<size_t>(a & 3) * T * 4u);
-    const uint32_t w0 = __builtin_amdgcn_raw_buffer_load_b32(rs, o0, so, 4);
-    const uint32_t w1 = __builtin_amdgcn_raw_buffer_load_b32(rs, o1, so, 4);
-    const uint32_t w2 = __builtin_amdgcn_raw_buffer_load_b32(rs, o2, so, 4);
+    const uint32_t w0 = __builtin_amdgcn_raw_buffer_load_b32(rs, o0, so, kCacheSlcDlc);
+    const uint32_t w1 = __builtin_amdgcn_raw_buffer_load_b32(rs, o1, so, kCacheSlcDlc);
+    const uint32_t w2 = __builtin_amdgcn_raw_buffer_load_b32(rs, o2, so, kCacheSlcDlc);
     __half2 P[4];
     DecodeLane<K, kMulTrue16>(w0, w1, w2, win.shift, P);
     const uint32_t xa = xs[a * 8 + q];

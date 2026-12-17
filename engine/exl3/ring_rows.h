@@ -60,13 +60,13 @@ __device__ __forceinline__ void Load(const LinJob& job, const GemvItem& item, ui
       vo = col < item.nb ? ((item.b0 + col) * A + a0) * T * 4 + off * 16 : (int)bytes;
       so = seq * kChunk * T * 4;
     }
-    const auto raw = __builtin_amdgcn_raw_buffer_load_b128(rs, vo, so, 0);
+    const auto raw = __builtin_amdgcn_raw_buffer_load_b128(rs, vo, so, kCacheSlcDlc);
     return *reinterpret_cast<const uint4*>(&raw);
   };
   auto ldx = [&](int seq, int k) -> uint4 {
     const int lr = (xv + 64 * k) >> 3;
     const int vo = lr < actual_R ? ((row_off + lr) * A * 8 + (a0 + seq * kChunk) * 8 + xo) * 4 : (int)xbytes;
-    const auto raw = __builtin_amdgcn_raw_buffer_load_b128(xrs, vo, 0, 0);
+    const auto raw = __builtin_amdgcn_raw_buffer_load_b128(xrs, vo, 0, kCacheDefault);
     return *reinterpret_cast<const uint4*>(&raw);
   };
 #define RR_LD(R_, S) \
@@ -226,13 +226,13 @@ __device__ __forceinline__ void LoadWide(const LinJob& job, const GemvItem& item
       vo = col < item.nb ? ((item.b0 + col) * A + a0) * T * 4 + off * 16 : (int)bytes;
       so = seq * kChunk * T * 4;
     }
-    const auto raw = __builtin_amdgcn_raw_buffer_load_b128(rs, vo, so, 0);
+    const auto raw = __builtin_amdgcn_raw_buffer_load_b128(rs, vo, so, kCacheSlcDlc);
     return *reinterpret_cast<const uint4*>(&raw);
   };
   auto ldx = [&](int seq, int k) -> uint4 {
     const int lr = (xv + 64 * k) >> 3;
     const int vo = lr < R ? ((row_off + lr) * A * 8 + (a0 + seq * kChunk) * 8 + xo) * 4 : (int)xbytes;
-    const auto raw = __builtin_amdgcn_raw_buffer_load_b128(xrs, vo, 0, 0);
+    const auto raw = __builtin_amdgcn_raw_buffer_load_b128(xrs, vo, 0, kCacheDefault);
     return *reinterpret_cast<const uint4*>(&raw);
   };
 #define RRW_LD(R_, S) \

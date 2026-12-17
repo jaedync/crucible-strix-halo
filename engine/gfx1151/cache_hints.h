@@ -23,6 +23,13 @@ __device__ __forceinline__ __amdgpu_buffer_rsrc_t StreamRsrc(const uint32_t* bas
 
 constexpr int kCacheDefault = 0;
 constexpr int kCacheDlc = 4;
+constexpr int kCacheSlcDlc = 6;  // slc | dlc on gfx1151: bypass L1 + L2/MALL for 1-pass streaming decode weights
+
+// Maps logical non-temporal decode policy (kCacheDlc = 4) to hardware slc+dlc (kCacheSlcDlc = 6)
+// while preserving kCacheDefault (0) for CRUCIBLE_STATIC_CACHE=0 rollback and multi-WG prefill GEMMs.
+constexpr int DecodeStreamCacheHint(int cache) noexcept {
+  return (cache == kCacheDlc) ? kCacheSlcDlc : cache;
+}
 
 template <int Hint>
 __device__ __forceinline__ U32x4 LoadB128(__amdgpu_buffer_rsrc_t resource, uint32_t lane_bytes,

@@ -59,7 +59,8 @@ class AsyncHead {
   }
 
 #ifdef QWEN4_MODEL_TARGET
-  void BeginBf16(const uint16_t* head_bf16, const float* x, const float* stacks, int R,
+  void BeginBf16(const uint16_t* head_bf16, const crucible::huff_bf16::Bf16HuffmanDeviceView& head_huff,
+                 const float* x, const float* stacks, int R,
                  const crucible::LmHeadLoraDev* lora = nullptr) {
     screen_ws_.active = false;
     last_R_ = R;
@@ -67,8 +68,8 @@ class AsyncHead {
     HIP_OK(hipMemcpyAsync(stacks_, stacks, sizeof(float) * R * kWide, hipMemcpyDeviceToDevice, 0));
     HIP_OK(hipEventRecord(ready_, 0));
     HIP_OK(hipStreamWaitEvent(stream_, ready_, 0));
-    qwen4::LaunchBf16Linear(head_bf16, kVocab, kHidden, x_, kHidden, logits_, kVocab, nullptr, R, false, false,
-                            stream_);
+    qwen4::LaunchBf16LinearView(head_bf16, head_huff, kVocab, kHidden, x_, kHidden, logits_, kVocab, nullptr, R,
+                                false, false, stream_);
     if (lora && lora->Valid()) {
       EnsureLoraMid(lora->rank);
       crucible::LaunchLmHeadLoraAdd(*lora, x_, kHidden, logits_, kVocab, lora_mid_, R, stream_);

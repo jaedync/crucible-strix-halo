@@ -159,10 +159,10 @@
     MtpPrepKernel<<<rows,1024>>>(m_.embed,tok_,mtp_stacks_,m_.mtp.ne1,m_.mtp.nh1,mE_,mN_);
 #ifdef QWEN4_MODEL_TARGET
     if (m_.mtp.fe.IsBf16())
-      qwen4::LaunchBf16Linear(m_.mtp.fe.bf16,kHidden,kHidden,mE_,kHidden,mep_,kHidden,nullptr,rows,false,false);
+      qwen4::LaunchBf16LinearView(m_.mtp.fe.bf16,m_.mtp.fe.huff,kHidden,kHidden,mE_,kHidden,mep_,kHidden,nullptr,rows,false,false);
     if (m_.mtp.fh.IsBf16())
-      // mN_ and mhp_ store [rows][kStreams][kHidden] contiguously -> read m_.mtp.fh.bf16 once for all streams.
-      qwen4::LaunchBf16Linear(m_.mtp.fh.bf16,kHidden,kHidden,mN_,kHidden,mhp_,kHidden,nullptr,kStreams*rows,false,false);
+      // mN_ and mhp_ store [rows][kStreams][kHidden] contiguously -> read m_.mtp.fh once for all streams.
+      qwen4::LaunchBf16LinearView(m_.mtp.fh.bf16,m_.mtp.fh.huff,kHidden,kHidden,mN_,kHidden,mhp_,kHidden,nullptr,kStreams*rows,false,false);
     if (!m_.mtp.fe.IsBf16() || !m_.mtp.fh.IsBf16())
       RunGroup(P.mtp_in,true,true);
 #else
@@ -242,8 +242,8 @@
     } else {
 #ifdef QWEN4_MODEL_TARGET
       if (m_.head.IsBf16())
-        qwen4::LaunchBf16DraftLinear(m_.head.bf16,draft_blocks_,draft_head_.O,x_,kHidden,logits_,draft_head_.O,n,
-                                     false);
+        qwen4::LaunchBf16DraftLinearView(m_.head.bf16,m_.head.huff,draft_blocks_,draft_head_.O,x_,kHidden,logits_,
+                                         draft_head_.O,n,false);
       else
 #endif
       RunGroup(DraftGroup(n),true,true);

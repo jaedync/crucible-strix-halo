@@ -44,10 +44,11 @@ __device__ __forceinline__ void MoeQ4Cols(const LinJob& job, int s, int b, int n
   const uint32_t bytes = (uint32_t)(((nc - 1) * A + span) * T * 4);
   const auto rs = StreamRsrc(tiles + ((size_t)b * A + a0) * T, bytes);
   const int vo = g < nc ? (g * A * T + 4 * m) * 4 : (int)bytes;
+  constexpr int kEffCache = DecodeStreamCacheHint(CACHE);
   B128u4 ring[D];
 #pragma unroll
   for (int f = 0; f < D; ++f) {
-    ring[f] = __builtin_amdgcn_raw_buffer_load_b128(rs, vo, f * T * 4, CACHE);
+    ring[f] = __builtin_amdgcn_raw_buffer_load_b128(rs, vo, f * T * 4, kEffCache);
     __builtin_amdgcn_sched_barrier(0);
   }
   float acc[4][R][2];
@@ -76,7 +77,7 @@ __device__ __forceinline__ void MoeQ4Cols(const LinJob& job, int s, int b, int n
       DecodeLane<4, kMulMode>(w[1], w[2], 0u, 20, P[2]);
       DecodeLane<4, kMulMode>(w[2], w[3], 0u, 20, P[3]);
     }
-    ring[f] = __builtin_amdgcn_raw_buffer_load_b128(rs, vo, (a + f + D) * T * 4, CACHE);
+    ring[f] = __builtin_amdgcn_raw_buffer_load_b128(rs, vo, (a + f + D) * T * 4, kEffCache);
     __builtin_amdgcn_sched_barrier(0);
     if constexpr (MODE == 3) {
 #pragma unroll
@@ -138,10 +139,11 @@ __device__ __forceinline__ void MoeB64Cols(const LinJob& job, int s, int b, bool
   const bool live = g == 0 || c2;
   const int vo = live ? (g * 8 * A * T + 2 * m) * 4 : (int)bytes;
   const int q0 = 2 * (m & 1);
+  constexpr int kEffCache = DecodeStreamCacheHint(CACHE);
   B128u2 ring[D];
 #pragma unroll
   for (int f = 0; f < D; ++f) {
-    ring[f] = __builtin_amdgcn_raw_buffer_load_b64(rs, vo, f * T * 4, CACHE);
+    ring[f] = __builtin_amdgcn_raw_buffer_load_b64(rs, vo, f * T * 4, kEffCache);
     __builtin_amdgcn_sched_barrier(0);
   }
   float acc[2][R][2];
@@ -155,7 +157,7 @@ __device__ __forceinline__ void MoeB64Cols(const LinJob& job, int s, int b, bool
     __half2 P[2][4];
     DecodeLane<4, kMulMode>(prev, w[0], 0u, 20, P[0]);
     DecodeLane<4, kMulMode>(w[0], w[1], 0u, 20, P[1]);
-    ring[f] = __builtin_amdgcn_raw_buffer_load_b64(rs, vo, (a + f + D) * T * 4, CACHE);
+    ring[f] = __builtin_amdgcn_raw_buffer_load_b64(rs, vo, (a + f + D) * T * 4, kEffCache);
     __builtin_amdgcn_sched_barrier(0);
 #pragma unroll
     for (int r = 0; r < R; ++r) {

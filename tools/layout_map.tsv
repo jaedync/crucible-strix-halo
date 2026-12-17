@@ -35,6 +35,10 @@ engine/common.h	engine/gfx1151/common.h	gfx1151	Wave32 device helpers (HIP_OK, w
 engine/gfx1151/cache_hints.h	engine/gfx1151/cache_hints.h	gfx1151	Raw buffer descriptors and load hints.	tests/gfx1151_primitives_test.hip.
 engine/gfx1151/channel_stagger.h	engine/gfx1151/channel_stagger.h	gfx1151	Channel offsets and cyclic tile order.	tests/channel_stagger_test.cpp.
 engine/gfx1151/dual_dot.h	engine/gfx1151/dual_dot.h	gfx1151	Ordered pairs of FP16 dot products.	tests/gfx1151_primitives_test.hip.
+engine/gfx1151/exl3_k4_ring_gemm.cuh	engine/gfx1151/exl3_k4_ring_gemm.cuh	gfx1151	Wave-specialized 1:7 LdsStreamRing EXL3 K=4 prefill GEMM kernel (zero spills, 4 KiB LDS).	New file (v0.45.2); tests/test_huffman_silicon_v0452_gpu.hip.
+engine/gfx1151/huffman_bf16_codec.h	engine/gfx1151/huffman_bf16_codec.h	gfx1151	Shared 0-ULP Wave32 BF16 exponent-Huffman codec, F16 exactness gate, and single-blob packer.	New file (v0.45.2); tests/huffman_bf16_codec_test.cpp.
+engine/gfx1151/huffman_bf16_gemv.cuh	engine/gfx1151/huffman_bf16_gemv.cuh	gfx1151	Zero-spill Wave32 gfx1151 BF16 Huffman-in-LDS GEMV, superblock, unpack, and draft kernels.	New file (v0.45.2); tests/test_huffman_silicon_v0452_gpu.hip.
+engine/gfx1151/stride_pad.h	engine/gfx1151/stride_pad.h	gfx1151	LPDDR5X bank-camping stride padding and MALL-resident MoE expert-band planner helpers.	New file (v0.45.2); tests/stride_mall_v0452_test.cpp.
 engine/gfx1151/wht128_dpp.h	engine/gfx1151/wht128_dpp.h	gfx1151	Wave32 Hadamard transforms.	tests/gfx1151_primitives_test.hip.
 engine/conversation_admission.h	engine/runtime/conversation_admission.h	runtime	Chunk reuse rules for growing conversations.	
 engine/conversation_cache.h	engine/runtime/conversation_cache.h	runtime	Immutable conversation cache entries.	

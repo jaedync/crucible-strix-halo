@@ -725,6 +725,161 @@ __device__ __forceinline__ void TileBodyPipe(const Exl3GemmJob& j, int m0, int b
 __device__ __forceinline__ int TileLive(int L, int g) { return L > g ? min(kTileSlots, (L - g + 3) / 4) : 0; }
 
 // ---- down projection (fp16 pd, the RM6 HALF kernels' store) ----
+//
+// Cleaned 20,736 B LDS zero-spill down body (MUT == 0):
+//   - Conflict-free 128-word XOR-swizzled B tiles: 8 * 128 = 1,024 words/buf (saves 33% vs kGemmBStride=12)
+//   - Conflict-free 16-word-skewed A planes: 2 * (192 * 4 + 16) = 1,568 words/buf
+//   - Total LDS: 2 * (1,024 + 1,568) * 4 = 20,736 B (down from 25,088 B, guaranteeing 3+ WGs/SIMD)
+//   - Unified single body eliminates 4-way NLive code duplication and outer v_mov bloat; aux=0 weights preserved.
+constexpr int kTileCleanBWords = 8 * 128;              // 1,024 words = 4,096 B
+constexpr int kTileCleanAPlane = 16 * kTileRm * 4 + 16;  // 784 words (16-word bank-free skew)
+constexpr int kTileCleanAWords = 2 * kTileCleanAPlane;   // 1,568 words = 6,272 B
+constexpr int kTileCleanTotalWords = 2 * (kTileCleanBWords + kTileCleanAWords);  // 5,184 words = 20,736 B
+
+__device__ __forceinline__ void TileStoreBSwizzled(const __half2 p[4], uint32_t* w, int lane) {
+  const int q = lane & 3;
+  const int c = lane >> 2;
+  const int sw0 = ((c >> 2) & 1) << 2;
+  const int sw1 = (((c + 8) >> 2) & 1) << 2;
+  w[c * 8 + (q ^ sw0)] = *reinterpret_cast<const uint32_t*>(&p[0]);
+  w[c * 8 + ((q + 4) ^ sw0)] = *reinterpret_cast<const uint32_t*>(&p[1]);
+  w[(c + 8) * 8 + (q ^ sw1)] = *reinterpret_cast<const uint32_t*>(&p[2]);
+  w[(c + 8) * 8 + ((q + 4) ^ sw1)] = *reinterpret_cast<const uint32_t*>(&p[3]);
+}
+
+__device__ __forceinline__ GemmH16 TileLoadBSwizzled(const uint32_t* w, int lane) {
+  using U4 = uint32_t __attribute__((ext_vector_type(4)));
+  GemmH16 bf;
+  auto* bp = reinterpret_cast<U4*>(&bf);
+  const int c = lane & 15;
+  const int sw = (c >> 2) & 1;
+  const auto* sp = reinterpret_cast<const U4*>(w + c * 8);
+  bp[0] = sp[sw];
+  bp[1] = sp[1 ^ sw];
+  return bf;
+}
+
+template <int K>
+__device__ __forceinline__ void TileDownCleanItem(const Exl3GemmJob& j, const Exl3GemmItem& it, int live,
+                                                  uint32_t* lds) {
+  constexpr int T = TileDwords(K);
+  using U2 = uint32_t __attribute__((ext_vector_type(2)));
+  using U4 = uint32_t __attribute__((ext_vector_type(4)));
+  const int lane = threadIdx.x & 31, w = __builtin_amdgcn_readfirstlane(threadIdx.x >> 5);
+  const int cg = (w >> 2) & 1, g = TileGroup(w), A = j.I / 16;
+
+  // Keep LaneWindow<K> inside the active K branch to avoid hoisting all K offsets across the outer loop.
+  int win_lane = lane;
+  asm volatile("" : "+v"(win_lane));
+  const LaneWindow<K> win(win_lane);
+  const auto rs = StreamRsrc(j.tiles + static_cast<size_t>(it.b0 + w) * A * T, static_cast<uint32_t>(A * T * 4));
+  const uint32_t o0 = static_cast<uint32_t>(win.d0 * 4);
+  const uint32_t o1 = static_cast<uint32_t>(((win.d0 + 1) % T) * 4);
+  const uint32_t o2 = static_cast<uint32_t>(((win.d0 + 2) % T) * 4);
+  const uint32_t xbytes = static_cast<uint32_t>(j.Xrows) * static_cast<uint32_t>(j.I) * 2u;
+  const auto xrs = StreamRsrc(reinterpret_cast<const uint32_t*>(j.x), xbytes);
+  const uint32_t astep = static_cast<uint32_t>(j.Xrows) * 32u;
+
+  constexpr int kChunks = 3;
+  uint32_t xo[kChunks], so[kChunks];
+#pragma unroll
+  for (int q = 0; q < kChunks; ++q) {
+    const int c = threadIdx.x + 256 * q, row = it.m0 + (c >> 2);
+    xo[q] = (row < j.M ? static_cast<uint32_t>(row) * 32u : xbytes) + static_cast<uint32_t>((c & 3) * 8);
+    so[q] = static_cast<uint32_t>(((c & 3) >> 1) * kTileCleanAPlane + (c >> 2) * 4 + (c & 1) * 2);
+  }
+
+  uint32_t* mine = lds + w * 128;
+  const uint32_t* bsrc = lds + (cg * kTileCols) * 128;
+  uint32_t* abase = lds + 2 * kTileCleanBWords;
+  const uint32_t* aread = abase + (g * 16 + (lane & 15)) * 4;
+
+  GemmF8 acc[kTileSlots][kTileCols] = {};
+  U2 st[kChunks];
+  uint32_t raw[3];
+
+  auto aload = [&](int a) {
+    const uint32_t at = static_cast<uint32_t>(a) * astep;
+#pragma unroll
+    for (int q = 0; q < kChunks; ++q) st[q] = __builtin_amdgcn_raw_buffer_load_b64(xrs, xo[q], at, kCacheDefault);
+  };
+  auto astore = [&](int P) {
+    uint32_t* d = abase + P * kTileCleanAWords;
+#pragma unroll
+    for (int q = 0; q < kChunks; ++q) *reinterpret_cast<U2*>(d + so[q]) = st[q];
+  };
+  auto wload = [&](int a) {
+    const uint32_t at = static_cast<uint32_t>(a * T * 4);
+    raw[0] = __builtin_amdgcn_raw_buffer_load_b32(rs, o0, at, kCacheDefault);
+    raw[1] = __builtin_amdgcn_raw_buffer_load_b32(rs, o1, at, kCacheDefault);
+    raw[2] = K >= 5 ? __builtin_amdgcn_raw_buffer_load_b32(rs, o2, at, kCacheDefault) : 0u;
+  };
+
+  wload(0);
+  aload(0);
+  {
+    __half2 p[4];
+    TileDecodeBody<K, 0>(raw[0], raw[1], raw[2], win.shift, p);
+    TileStoreBSwizzled(p, mine, lane);
+  }
+  wload(1);
+  astore(0);
+  aload(1);
+  GemmGroupSync();
+
+  for (int a = 0; a < A; ++a) {
+    const int P = a & 1;
+    const int NP = P ^ 1;
+    astore(NP);
+    __builtin_amdgcn_sched_barrier(0);
+    aload(a + 2);
+    __builtin_amdgcn_sched_barrier(0);
+    {
+      __half2 p[4];
+      TileDecodeBody<K, 0>(raw[0], raw[1], raw[2], win.shift, p);
+      TileStoreBSwizzled(p, mine + NP * kTileCleanBWords, lane);
+    }
+    __builtin_amdgcn_sched_barrier(0);
+    wload(a + 2);
+    __builtin_amdgcn_sched_barrier(0);
+
+    GemmH16 afr[kTileSlots];
+#pragma unroll
+    for (int i = 0; i < kTileSlots; ++i) {
+      auto* ap = reinterpret_cast<U4*>(&afr[i]);
+      const uint32_t* sp = aread + P * kTileCleanAWords + i * 64 * 4;
+      ap[0] = *reinterpret_cast<const U4*>(sp);
+      ap[1] = *reinterpret_cast<const U4*>(sp + kTileCleanAPlane);
+    }
+    const uint32_t* bp = bsrc + P * kTileCleanBWords;
+#pragma unroll
+    for (int c = 0; c < kTileCols; ++c) {
+      const GemmH16 bf = TileLoadBSwizzled(bp + c * 128, lane);
+#pragma unroll
+      for (int i = 0; i < kTileSlots; ++i) {
+        acc[i][c] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(afr[i], bf, acc[i][c]);
+      }
+    }
+    GemmGroupSync();
+  }
+
+  const auto ps = StreamRsrc(reinterpret_cast<const uint32_t*>(j.partial), static_cast<uint32_t>(j.M) * j.O * 2u);
+#pragma unroll
+  for (int i = 0; i < kTileSlots; ++i) {
+    if (i >= live) break;
+#pragma unroll
+    for (int c = 0; c < kTileCols; ++c) {
+      const uint32_t po = ((uint32_t)(it.m0 + (g + 4 * i) * 16 + lane / 16) * j.O + (it.b0 + cg * kTileCols + c) * 16 +
+                           (lane & 15)) * 2;
+#pragma unroll
+      for (int z = 0; z < 8; ++z) {
+        const float v = acc[i][c][z];
+        const __half h = __float2half(fabsf(v) > 65504.f ? copysignf(65504.f, v) : v);
+        __builtin_amdgcn_raw_buffer_store_b16(__half_as_ushort(h), ps, po + (uint32_t)(2 * z) * j.O * 2, 0, 0);
+      }
+    }
+  }
+}
 
 template <int K, int N, int MUT>
 __device__ __forceinline__ void TileDownItem(const Exl3GemmJob& j, const Exl3GemmItem& it, uint32_t* lds) {
@@ -762,7 +917,8 @@ __device__ __forceinline__ void TileDownItem(const Exl3GemmJob& j, const Exl3Gem
 template <int KMAX, int MUT = 0>
 __global__ void __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(8)))
 PrefillMoeTileDownKernel(const Exl3GemmJob* jobs, const Exl3GemmItem* items, const int* count) {
-  __shared__ __attribute__((aligned(16))) uint32_t lds[TileLoopWords(1)];
+  constexpr int kDownLdsWords = (MUT == 0) ? kTileCleanTotalWords : TileLoopWords(1);
+  __shared__ __attribute__((aligned(16))) uint32_t lds[kDownLdsWords];
   const int n = PrefillUniform(*count);
   const int g = TileGroup(__builtin_amdgcn_readfirstlane(threadIdx.x >> 5));
   for (int i = blockIdx.x; i < n; i += gridDim.x) {
@@ -771,11 +927,15 @@ PrefillMoeTileDownKernel(const Exl3GemmJob* jobs, const Exl3GemmItem* items, con
     const int live = TileLive((min(16 * kTileRm, j.M - it.m0) + 15) / 16, g);
     TileDispatchK<KMAX>(j.K, [&](auto kc) {
       constexpr int K = decltype(kc)::value;
-      switch (live) {
-        case 0: TileDownItem<K, 0, MUT>(j, it, lds); break;
-        case 1: TileDownItem<K, 1, MUT>(j, it, lds); break;
-        case 2: TileDownItem<K, 2, MUT>(j, it, lds); break;
-        default: TileDownItem<K, 3, MUT>(j, it, lds); break;
+      if constexpr (MUT == 0) {
+        TileDownCleanItem<K>(j, it, live, lds);
+      } else {
+        switch (live) {
+          case 0: TileDownItem<K, 0, MUT>(j, it, lds); break;
+          case 1: TileDownItem<K, 1, MUT>(j, it, lds); break;
+          case 2: TileDownItem<K, 2, MUT>(j, it, lds); break;
+          default: TileDownItem<K, 3, MUT>(j, it, lds); break;
+        }
       }
     });
   }

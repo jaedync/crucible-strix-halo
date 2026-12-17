@@ -540,7 +540,7 @@ __device__ __forceinline__ void VerifyWmmaK6FrontBody(const Exl3GemmJob& j, cons
   constexpr int K = 6;
   constexpr int T = TileDwords(K);  // 48
   constexpr int kTileBytes = T * 4;
-  constexpr int kCacheNT = 4;
+  constexpr int kCacheNT = kCacheSlcDlc;
   const int lane = threadIdx.x & 31, wave = __builtin_amdgcn_readfirstlane(threadIdx.x >> 5);
   const int b = it.b0 + wave;
   if (b * 16 >= j.O) return;
@@ -677,7 +677,7 @@ __global__ void __launch_bounds__(256) VerifyWmmaOutSplitK6Kernel(const LinJob* 
   constexpr int K = 6;
   constexpr int T = TileDwords(K);  // 48
   constexpr int kTileBytes = T * 4;
-  constexpr int kCacheNT = 4;
+  constexpr int kCacheNT = kCacheSlcDlc;
   constexpr int RM = 2;
   __shared__ uint32_t ws[kFusedWaves * kGemmWaveWords];
   __shared__ int last;

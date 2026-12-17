@@ -310,10 +310,11 @@ __device__ __forceinline__ void MoeGemvCols(const LinJob& job, int s, const int 
     rs[c] = StreamRsrc(tiles + ((size_t)b[c] * A + a0) * T, (uint32_t)span * T * 4);
   const int o0 = 4 * win.d0, o1 = 4 * ((win.d0 + 1) % T), o2 = 4 * ((win.d0 + 2) % T);
   auto load_tile = [&](int c, int tile, uint32_t* dst) {
+    constexpr int kEffCache = DecodeStreamCacheHint(CACHE);
     const int so = tile * T * 4;
-    dst[0] = __builtin_amdgcn_raw_buffer_load_b32(rs[c], o0, so, CACHE);
-    dst[1] = __builtin_amdgcn_raw_buffer_load_b32(rs[c], o1, so, CACHE);
-    dst[2] = __builtin_amdgcn_raw_buffer_load_b32(rs[c], o2, so, CACHE);
+    dst[0] = __builtin_amdgcn_raw_buffer_load_b32(rs[c], o0, so, kEffCache);
+    dst[1] = __builtin_amdgcn_raw_buffer_load_b32(rs[c], o1, so, kEffCache);
+    dst[2] = __builtin_amdgcn_raw_buffer_load_b32(rs[c], o2, so, kEffCache);
   };
   uint32_t ring[PF][CC][3];
   // Issue order must match the refill order in the loop (slot by slot) so
@@ -469,10 +470,11 @@ __device__ __forceinline__ void MoeGemvColsChunked(const LinJob& job, int s, con
     rs[c] = StreamRsrc(tiles + ((size_t)b[c] * A + a0) * T, (uint32_t)span * T * 4);
   const int o0 = 4 * win.d0, o1 = 4 * ((win.d0 + 1) % T), o2 = 4 * ((win.d0 + 2) % T);
   auto load_tile = [&](int c, int tile, uint32_t* dst) {
+    constexpr int kEffCache = DecodeStreamCacheHint(CACHE);
     const int so = tile * T * 4;
-    dst[0] = __builtin_amdgcn_raw_buffer_load_b32(rs[c], o0, so, CACHE);
-    dst[1] = __builtin_amdgcn_raw_buffer_load_b32(rs[c], o1, so, CACHE);
-    dst[2] = __builtin_amdgcn_raw_buffer_load_b32(rs[c], o2, so, CACHE);
+    dst[0] = __builtin_amdgcn_raw_buffer_load_b32(rs[c], o0, so, kEffCache);
+    dst[1] = __builtin_amdgcn_raw_buffer_load_b32(rs[c], o1, so, kEffCache);
+    dst[2] = __builtin_amdgcn_raw_buffer_load_b32(rs[c], o2, so, kEffCache);
   };
   uint32_t ring[PF][CC][3];
   if (active) {
