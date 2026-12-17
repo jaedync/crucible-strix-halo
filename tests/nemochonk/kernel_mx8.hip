@@ -75,7 +75,38 @@ static void Project(int n, int k) {
   std::printf("PASS MXFP8 n=%d k=%d packing, scale checks, GEMV and WMMA bitwise parity\n",n,k);
 }
 
+static void ReplayTiny() {
+  constexpr int k=4096;
+  std::vector<uint16_t> w(k);
+  w[0]=1;  // The least positive BF16 subnormal is 2^-133.
+  Buffer<uint16_t> dw(w);
+  Buffer<float> scale(std::vector<float>(k/32,0x1p-126f));
+  Buffer<uint8_t> bytes(k), powers(k/32);
+  Buffer<float> x{std::vector<float>(k)}, y(1);
+  Buffer<int> bad(std::vector<int>{0});
+  NK_CHECK(PackMx8(dw.ptr,scale.ptr,bytes.ptr,powers.ptr,1,k,bad.ptr,nullptr));
+  assert(!bad.Get()[0]);
+  hipStream_t stream;
+  hipGraph_t graph;
+  hipGraphExec_t exec;
+  NK_CHECK(hipStreamCreate(&stream));
+  NK_CHECK(hipStreamBeginCapture(stream,hipStreamCaptureModeThreadLocal));
+  NK_CHECK(Mx8Project({bytes.ptr,powers.ptr,1,k},x.ptr,y.ptr,1,1,true,stream));
+  NK_CHECK(hipStreamEndCapture(stream,&graph));
+  NK_CHECK(hipGraphInstantiate(&exec,graph,nullptr,nullptr,0));
+  for (float input : {0x1p64f,-0x1p64f,0.f}) {
+    NK_CHECK(hipMemcpy(x.ptr,&input,sizeof(float),hipMemcpyHostToDevice));
+    NK_CHECK(hipGraphLaunch(exec,stream));
+    NK_CHECK(hipStreamSynchronize(stream));
+    assert(y.Get()[0]==std::ldexp(input,-133));
+  }
+  NK_CHECK(hipGraphExecDestroy(exec));
+  NK_CHECK(hipGraphDestroy(graph));
+  NK_CHECK(hipStreamDestroy(stream));
+}
+
 int main() {
+  ReplayTiny();
   for (int k:{3072,4096,12288}) Project(79,k);
   NK_CHECK(hipDeviceSynchronize());
 }
