@@ -112,14 +112,14 @@ fn admission_excludes_cma_pages_and_fails_closed_on_bad_meminfo() {
     assert!(host_from_meminfo("MemAvailable: -1 kB").is_err());
 }
 
-fn chat(extra: &str) -> Result<crucible_server::request::Request, crucible_server::error::ApiError> {
+fn chat(extra: &str) -> Result<crucible_server::request::Request, String> {
     use crucible_server::api::{validate_request, ValidateOptions};
     let mut options = ValidateOptions::new("nano");
     options.default_thinking = true;
     options.vocab = 262144;
     options.call_form = Some("nemochonk".into());
     let body = format!(r#"{{"messages":[{{"role":"user","content":"Hello"}}]{extra}}}"#);
-    validate_request(&pyjson::loads(&body).unwrap(), "chat", &options)
+    validate_request(&pyjson::loads(&body).unwrap(), "chat", &options).map_err(|e| e.message)
 }
 
 #[test]
@@ -206,6 +206,7 @@ fn batch_v1_serves_real_chat_ids_through_the_cpu_bridge() {
         environ: Some(os_environ()),
         ..BatchOptions::default()
     };
+    #[expect(clippy::result_large_err, reason = "start_with_link requires the unboxed scheduler error type")]
     let backend = BatchedEngineBackend::start_with_link(opts, move |argv, _, shared: Arc<Shared>| {
         Ok(PluginServeLineLink::start(&plugin, Some("nemochonk"), argv, shared)?)
     })
