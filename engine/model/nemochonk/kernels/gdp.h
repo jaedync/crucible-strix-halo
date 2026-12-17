@@ -339,19 +339,22 @@ __global__ void __launch_bounds__(Threads) residual(float* streams, WideRead a, 
   }
 }
 
-inline bool valid(GdpWeights w, GdpRows io, GdpState s) {
-  return w.conv && w.o_norm && w.a_log && w.dt_bias && io.qkv_gate && io.decay_beta && io.output &&
-         io.qkv_stride >= kGdpInput && io.logit_stride >= kGdpLogits && io.output_stride >= kGdpOutput &&
-         s.matrix && s.history;
-}
-
 inline bool overlaps(float* a, size_t na, float* b, size_t nb) {
   uintptr_t x = reinterpret_cast<uintptr_t>(a), y = reinterpret_cast<uintptr_t>(b);
   return x <= y ? y - x < na * sizeof(float) : x - y < nb * sizeof(float);
 }
 
+inline bool valid(GdpState s) {
+  return s.matrix && s.history && !overlaps(s.matrix, kGdpMatrix, s.history, 3 * kGdpChannels);
+}
+
+inline bool valid(GdpWeights w, GdpRows io, GdpState s) {
+  return w.conv && w.o_norm && w.a_log && w.dt_bias && io.qkv_gate && io.decay_beta && io.output &&
+         io.qkv_stride >= kGdpInput && io.logit_stride >= kGdpLogits && io.output_stride >= kGdpOutput && valid(s);
+}
+
 inline bool separate(int rows, GdpState s, GdpState snapshots) {
-  if (!s.matrix || !s.history || !snapshots.matrix || !snapshots.history) return false;
+  if (!valid(s) || !snapshots.matrix || !snapshots.history) return false;
   const int m = rows * kGdpMatrix, c = (rows + 2) * kGdpChannels;
   return !overlaps(s.matrix, kGdpMatrix, snapshots.matrix, m) &&
          !overlaps(s.matrix, kGdpMatrix, snapshots.history, c) &&

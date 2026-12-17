@@ -6,6 +6,7 @@
 #include <bit>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <random>
 #include <vector>
 
@@ -77,7 +78,7 @@ inline void step(const Weights& w, const Inputs& in, int row, State& s, float* o
     }
     filtered[i] = x * sigmoid(x);
   }
-  std::copy_n(s.history.begin() + Channels, 2 * Channels, s.history.begin());
+  std::memmove(s.history.data(), s.history.data() + Channels, 2 * Channels * sizeof(float));
   std::copy_n(raw, Channels, s.history.begin() + 2 * Channels);
   for (int h = 0; h < Heads; ++h) {
     float* matrix = s.matrix.data() + h * V * K;

@@ -108,6 +108,7 @@ void prefill(hipStream_t stream) {
   auto bad = f.rows();
   bad.qkv_stride = 18431;
   invalid(k::LaunchGdpPrefill(stream, count, weights, bad, live));
+  invalid(k::LaunchGdpPrefill(stream, count, weights, f.rows(), {live.matrix, live.matrix + 64}));
   invalid(k::LaunchGdpPrefill(stream, -1, weights, f.rows(), live));
   invalid(k::LaunchGdpDecode(stream, 0, weights, f.rows(), live));
   invalid(k::LaunchGdpDecode(stream, 5, weights, f.rows(), live));
@@ -370,7 +371,7 @@ int main(int argc, char** argv) {
     exact_update(stream);
     rollback(stream);
     wide(stream);
-    std::printf("PASS GDP R=1..4, 32 windows, T=137 splits, wide reads: max_abs=%.9g exact_values=%zu\n",
+    std::printf("PASS GDP R=1..4, 32 windows, T=137 splits, wide reads: max_abs=%.9g bitwise_checks=%zu\n",
                 maximum, exact_values);
     if (bench) benchmark(stream);
     check(hipStreamDestroy(stream));
