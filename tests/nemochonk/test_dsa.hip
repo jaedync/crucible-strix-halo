@@ -61,7 +61,8 @@ void randomize(Inputs& x, std::mt19937& rng) {
 template <bool Mtp>
 void run() {
   using Row = dsa_detail::Row<Mtp>;
-  constexpr int capacity = 98309;  // 97 tiles, including a partial wave and a 17-bit position.
+  constexpr int capacity = dsa_detail::max_context;
+  constexpr int partial = 98309;  // 97 tiles, including a partial wave and a 17-bit position.
   constexpr size_t scratch_bytes = dsa_scratch_bytes(capacity);
   std::mt19937 rng(9281);
   std::array<Row, 71> table;
@@ -111,7 +112,7 @@ void run() {
     }
   };
 
-  for (int pos : {0, 1, 31, 255, 2047, 2048, 4096, capacity - 1}) {
+  for (int pos : {0, 1, 31, 255, 2047, 2048, 4096, partial - 1, capacity - 1}) {
     randomize(x, rng);
     if (pos == 0) {
       std::fill_n(x.k, 256, 0);
@@ -156,6 +157,16 @@ void run() {
   step(2048);
   if (actual[0] != 0) throw std::runtime_error("DSA opposite heads did not cancel");
 
+  // The last row has the only positive index score. At full capacity its
+  // value must contribute 2048 / 2048 even though the other rows all tie.
+  x = {};
+  std::fill(rows.begin(), rows.end(), Row{});
+  cache.upload(rows.data(), capacity);
+  x.iq[0] = x.ik[0] = x.iw[0] = 1;
+  x.v[0] = 2048;
+  step(capacity - 1);
+  if (actual[0] != 1) throw std::runtime_error("DSA dropped the final position");
+
   std::array<uint8_t, 64> guard;
   scratch.read(guard.data(), guard.size(), scratch_bytes);
   for (auto b : guard) if (b != 0xa5) throw std::runtime_error("DSA scratch overrun");
@@ -163,7 +174,7 @@ void run() {
   cache.read(gpu_rows.data(), capacity);
   if (std::memcmp(rows.data(), gpu_rows.data(), capacity * sizeof(Row)))
     throw std::runtime_error("DSA changed unrelated cache rows");
-  std::printf("NemoChonk DSA %s: PASS max_abs_error=%.9g\n", Mtp ? "BF16" : "FP8", worst);
+  std::printf("NemoChonk DSA %s: PASS capacity=%d max_abs_error=%.9g\n", Mtp ? "BF16" : "FP8", capacity, worst);
 }
 
 }  // namespace
