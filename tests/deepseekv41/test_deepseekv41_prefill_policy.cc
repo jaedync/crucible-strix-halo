@@ -119,6 +119,15 @@ static void TestRouteHeight() {
 }
 
 static void TestMixedWidths() {
+  // A short prompt and its suffix must keep FP32 expert reductions until a mixed tile fits.
+  const Dsv41MoeWidths mixed{1, 2, (1ull << 1) | (1ull << 15), (1ull << 2) | (1ull << 25)};
+  const Dsv41MoeWidths uniform_k{1, 2};
+  for (int rows : {1, 7, 8, 9, 10, 14, 31, 32, 63, 64, 96, 4096}) {
+    CHECK(mixed.UseGrouped(rows) == (rows >= 32));
+    CHECK(uniform_k.UseGrouped(rows) == (rows > 8));
+    CHECK(!Dsv41MoeWidths{}.UseGrouped(rows));
+  }
+
   struct Mat { int exl3_k; };
   struct Expert { Mat w1, w2, w3; };
   constexpr int codes[] = {1, 15, 2, 25, 3, 35, 4};

@@ -3,6 +3,8 @@
 #include <bit>
 #include <cstdint>
 
+#include "prefill_policy.h"
+
 namespace crucible::deepseekv41 {
 
 // A homogeneous layer keeps its original single-width dispatch. A mixed layer
@@ -18,6 +20,11 @@ struct Dsv41MoeWidths {
   }
   bool Mixed() const { return (up_mask | down_mask) != 0; }
   bool Grouped() const { return gate_up > 0 && down > 0; }
+  bool UseGrouped(int rows) const {
+    // A short mixed prefix can cross the eight-row decode boundary when split. Keep
+    // FP32 reductions until a full small WMMA tile is possible. Uniform packs keep their cutoff.
+    return Grouped() && (Mixed() ? rows >= kDsv41RouteRowsSmall : rows > 8);
+  }
   bool Fast() const {
     // Preserve the original reduction and tile height of every uniform layer.
     return Mixed() || (FastWidth(gate_up) && FastWidth(down) && gate_up != 35 && down != 35 &&

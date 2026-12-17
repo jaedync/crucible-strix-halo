@@ -803,7 +803,7 @@ inline void RunDeviceMoeSublayer(const Dsv41DeviceLinear& gate_proj, const float
   // Grouped BF16 prefill uses up to ws.moe_slot_cap and never touches moe_act or exl3_part_a/b.
   // Non-grouped paths (exact_mode, dense, mixed, or non-grouped EXL3) write FP32 and cap at ws.moe_exact_slot_cap.
   const bool can_group_all =
-      all_exl3 && !exact_mode && rows > 8 && n_experts <= kDsv41RouteExperts && widths.Grouped() &&
+      all_exl3 && !exact_mode && widths.UseGrouped(rows) && n_experts <= kDsv41RouteExperts &&
       (H % 128 == 0) && (I % 128 == 0) &&
       Dsv41RouteTileCapacity(static_cast<int>(std::min<size_t>(total_slots_sz, static_cast<size_t>(INT_MAX))),
                              n_experts) <= 65535 &&
@@ -857,11 +857,11 @@ inline void RunDeviceMoeSublayer(const Dsv41DeviceLinear& gate_proj, const float
     // Use zero-sync channel-staggered fused GEMV for decode AND speculative verify/draft (rows <= 8);
     // A packed tile uses one 32-bit raw buffer descriptor for all transformed input rows.
     const bool use_staggered = all_exl3 && (!exact_mode) && (pass_batch_rows <= 8) && widths.Fast();
-    const bool packable = all_exl3 && !exact_mode && pass_batch_rows > 8 && n_experts <= kDsv41RouteExperts &&
+    const bool packable = all_exl3 && !exact_mode && n_experts <= kDsv41RouteExperts &&
                           Dsv41RouteTileCapacity(batch_slots, n_experts) <= 65535 &&
                           (H % 128 == 0) && (I % 128 == 0) &&
                           static_cast<size_t>(batch_slots) * std::max(H, I) * sizeof(__half) <= (1ull << 31);
-    const bool grouped = packable && widths.Grouped();
+    const bool grouped = packable && widths.UseGrouped(pass_batch_rows);
     const bool is_mixed = !all_exl3 && !all_dense;
     std::vector<int> h_mixed_ids;
     if (is_mixed) {
