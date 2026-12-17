@@ -24,6 +24,7 @@
 #include "config.h"
 #include "engram_reader.h"
 #include "stream_loader.h"
+#include "moe_widths.h"
 
 namespace crucible::deepseekv41 {
 
@@ -93,13 +94,15 @@ struct Dsv41DeviceLinear {
   int striped = 0;  // Four 32-bit fields fit before the first pointer.
   int in_dim = 0;
   int out_dim = 0;
-  int exl3_k = 0;  // 0 => weight_f32; -1 => native weight_f16; >0 => EXL3 mul1 tiles + in_scale/out_scale
-  const uint32_t* tiles = nullptr;
-  const __half* in_scale = nullptr;
+  int exl3_k = 0;  // 0: F32, -1: F16, -2: block FP8, positive: EXL3
+  // FP8 and EXL3 are mutually exclusive. Keep the descriptor and expert tables the same size.
+  union { const uint32_t* tiles = nullptr; const uint8_t* weight_fp8; };
+  union { const __half* in_scale = nullptr; const uint8_t* block_scale; };
   const __half* out_scale = nullptr;
   const float* weight_f32 = nullptr;
   const __half* weight_f16 = nullptr;
 
+  __host__ __device__ bool IsBlockFp8() const noexcept { return exl3_k == -2; }
   __host__ __device__ bool IsExl3() const noexcept { return exl3_k > 0; }
   __host__ __device__ bool IsDenseF16() const noexcept { return exl3_k == -1 && weight_f16 != nullptr; }
 };
@@ -110,25 +113,6 @@ struct Dsv41DeviceExpert {
   Dsv41DeviceLinear w1;
   Dsv41DeviceLinear w2;
   Dsv41DeviceLinear w3;
-};
-
-// One launch covers every routed expert, but the two projections need not share a width.
-struct Dsv41MoeWidths {
-  int gate_up = 0;
-  int down = 0;
-
-  static constexpr bool FastWidth(int k) { return k == 1 || k == 15 || k == 2 || k == 25 || k == 3; }
-  bool Fast() const { return FastWidth(gate_up) && FastWidth(down); }
-  bool Grouped() const { return gate_up > 0 && down > 0; }
-
-  static Dsv41MoeWidths Detect(const std::vector<Dsv41DeviceExpert>& experts) {
-    if (experts.empty()) return {};
-    const Dsv41MoeWidths k{experts.front().w1.exl3_k, experts.front().w2.exl3_k};
-    for (const auto& ex : experts) {
-      if (ex.w1.exl3_k != k.gate_up || ex.w3.exl3_k != k.gate_up || ex.w2.exl3_k != k.down) return {};
-    }
-    return k;
-  }
 };
 
 struct Dsv41DeviceCompressor {
@@ -274,7 +258,7 @@ namespace gpu_weights_detail {
 
 inline size_t AlignSz(size_t n) { return static_cast<size_t>(AlignUp256(n)); }
 
-inline size_t LinearArenaBytes(st::Checkpoint& ck, const std::string& prefix, int in_dim, int out_dim) {
+inline size_t LinearArenaBytes(Dsv41TensorReader& ck, const std::string& prefix, int in_dim, int out_dim) {
   const std::string trellis_name = prefix + ".trellis";
   if (ck.Has(trellis_name)) {
     const st::TensorInfo& ti = ck.Info(trellis_name);
@@ -286,19 +270,20 @@ inline size_t LinearArenaBytes(st::Checkpoint& ck, const std::string& prefix, in
   }
   const size_t elems = static_cast<size_t>(out_dim) * static_cast<size_t>(in_dim);
   const std::string wname = prefix + ".weight";
-  if (ck.Has(wname) && ck.Info(wname).dtype == "F16") {
+  if (ck.Info(wname).dtype == "F8_E4M3") return PlanDsv41Fp8Bytes(in_dim, out_dim);
+  if (ck.Info(wname).dtype == "F16") {
     return AlignSz(elems * sizeof(uint16_t));
   }
   return AlignSz(elems * sizeof(float));
 }
 
-inline size_t LinearAltArenaBytes(st::Checkpoint& ck, const std::string& p1, const std::string& p2, int in_dim,
+inline size_t LinearAltArenaBytes(Dsv41TensorReader& ck, const std::string& p1, const std::string& p2, int in_dim,
                                   int out_dim) {
   if (ck.Has(p1 + ".trellis") || ck.Has(p1 + ".weight")) return LinearArenaBytes(ck, p1, in_dim, out_dim);
   return LinearArenaBytes(ck, p2, in_dim, out_dim);
 }
 
-inline Dsv41DeviceLinear PlanLinearUpload(st::Checkpoint& ck, const std::string& prefix, int in_dim, int out_dim,
+inline Dsv41DeviceLinear PlanLinearUpload(Dsv41TensorReader& ck, const std::string& prefix, int in_dim, int out_dim,
                                           Dsv41DeviceArena& arena, std::vector<Dsv41UploadOp>& ops) {
   Dsv41DeviceLinear lin;
   lin.in_dim = in_dim;
@@ -323,6 +308,16 @@ inline Dsv41DeviceLinear PlanLinearUpload(st::Checkpoint& ck, const std::string&
   }
   const size_t elems = static_cast<size_t>(out_dim) * static_cast<size_t>(in_dim);
   const std::string wname = prefix + ".weight";
+  if (ck.Info(wname).dtype == "F8_E4M3") {
+    auto* weights = arena.AllocBytes(elems);
+    auto* scales = arena.AllocBytes(elems / 1024);
+    ops.push_back(MakeDsv41RawDirectOp(ck, wname, weights, elems));
+    ops.push_back(MakeDsv41RawDirectOp(ck, prefix + ".scale", scales, elems / 1024));
+    lin.exl3_k = -2;
+    lin.weight_fp8 = weights;
+    lin.block_scale = scales;
+    return lin;
+  }
   if (ck.Info(wname).dtype == "F16") {
     uint8_t* dst_w = arena.AllocBytes(elems * sizeof(uint16_t));
     ops.push_back(MakeDsv41ToF16Op(ck, wname, dst_w, elems));
@@ -337,7 +332,37 @@ inline Dsv41DeviceLinear PlanLinearUpload(st::Checkpoint& ck, const std::string&
   return lin;
 }
 
-inline Dsv41DeviceLinear PlanLinearAltUpload(st::Checkpoint& ck, const std::string& p1, const std::string& p2,
+inline std::vector<Dsv41DeviceLinear> PlanWoA(Dsv41TensorReader& ck, const std::string& prefix,
+                                               const DeepseekV41Geometry& g, Dsv41DeviceArena& arena,
+                                               std::vector<Dsv41UploadOp>& ops) {
+  const int in = g.OGroupInDim();
+  const size_t slice = static_cast<size_t>(g.o_lora_rank) * in;
+  std::vector<Dsv41DeviceLinear> groups(g.o_groups);
+  if (ck.Has(prefix + ".slice.0.trellis") || ck.Has(prefix + ".slice.0.weight")) {
+    for (int j = 0; j < g.o_groups; ++j)
+      groups[j] = PlanLinearUpload(ck, prefix + ".slice." + std::to_string(j), in, g.o_lora_rank, arena, ops);
+  } else if (ck.Info(prefix + ".weight").dtype == "F8_E4M3") {
+    // One pair of contiguous uploads. Each group starts on a scale-row boundary.
+    const auto full = PlanLinearUpload(ck, prefix, in, g.OTotalRank(), arena, ops);
+    for (int j = 0; j < g.o_groups; ++j) {
+      groups[j] = full;
+      groups[j].out_dim = g.o_lora_rank;
+      groups[j].weight_fp8 += j * slice;
+      groups[j].block_scale += j * (slice / 1024);
+    }
+  } else {
+    for (int j = 0; j < g.o_groups; ++j) {
+      auto* dst = arena.AllocBytes(slice * sizeof(float));
+      ops.push_back(MakeDsv41SliceToF32Op(ck, prefix + ".weight", dst, slice, j * slice));
+      groups[j].in_dim = in;
+      groups[j].out_dim = g.o_lora_rank;
+      groups[j].weight_f32 = reinterpret_cast<const float*>(dst);
+    }
+  }
+  return groups;
+}
+
+inline Dsv41DeviceLinear PlanLinearAltUpload(Dsv41TensorReader& ck, const std::string& p1, const std::string& p2,
                                              int in_dim, int out_dim, Dsv41DeviceArena& arena,
                                              std::vector<Dsv41UploadOp>& ops) {
   if (ck.Has(p1 + ".trellis") || ck.Has(p1 + ".weight")) {
@@ -346,7 +371,7 @@ inline Dsv41DeviceLinear PlanLinearAltUpload(st::Checkpoint& ck, const std::stri
   return PlanLinearUpload(ck, p2, in_dim, out_dim, arena, ops);
 }
 
-inline const float* PlanF32Upload(st::Checkpoint& ck, const std::string& name, size_t elems, Dsv41DeviceArena& arena,
+inline const float* PlanF32Upload(Dsv41TensorReader& ck, const std::string& name, size_t elems, Dsv41DeviceArena& arena,
                                   std::vector<Dsv41UploadOp>& ops) {
   uint8_t* dst = arena.AllocBytes(elems * sizeof(float));
   ops.push_back(MakeDsv41ToF32Op(ck, name, dst, elems));
@@ -496,7 +521,8 @@ inline Dsv41DeviceWeights LoadDeepseekV41GpuWeights(const std::string& dir, bool
   if (!std::filesystem::exists(root / "model.safetensors.index.json")) {
     throw std::runtime_error("deepseek_v41 gpu_weights: model.safetensors.index.json not found in " + dir);
   }
-  st::Checkpoint ck(dir);
+  st::Checkpoint index(dir);
+  Dsv41TensorReader ck(index);
   Dsv41PackValidationSummary valid = ValidateDeepseekV41Pack(ck, out.cfg, include_mtp);
   out.engram_table = std::move(valid.engram_table);
 
@@ -545,6 +571,8 @@ inline Dsv41DeviceWeights LoadDeepseekV41GpuWeights(const std::string& dir, bool
       for (int grp = 0; grp < g.o_groups; ++grp) {
         arena1_bytes += LinearArenaBytes(ck, ap + ".wo_a.slice." + std::to_string(grp), grp_in, g.o_lora_rank);
       }
+    } else if (ck.Info(ap + ".wo_a.weight").dtype == "F8_E4M3") {
+      arena1_bytes += PlanDsv41Fp8Bytes(grp_in, g.OTotalRank());
     } else {
       arena1_bytes += static_cast<size_t>(g.o_groups) *
                       AlignSz(static_cast<size_t>(g.o_lora_rank) * static_cast<size_t>(grp_in) * sizeof(float));
@@ -622,6 +650,8 @@ inline Dsv41DeviceWeights LoadDeepseekV41GpuWeights(const std::string& dir, bool
         for (int grp = 0; grp < g.o_groups; ++grp) {
           arena1_bytes += LinearArenaBytes(ck, ap + ".wo_a.slice." + std::to_string(grp), grp_in, g.o_lora_rank);
         }
+      } else if (ck.Info(ap + ".wo_a.weight").dtype == "F8_E4M3") {
+        arena1_bytes += PlanDsv41Fp8Bytes(grp_in, g.OTotalRank());
       } else {
         arena1_bytes += static_cast<size_t>(g.o_groups) *
                         AlignSz(static_cast<size_t>(g.o_lora_rank) * static_cast<size_t>(grp_in) * sizeof(float));
@@ -660,7 +690,7 @@ inline Dsv41DeviceWeights LoadDeepseekV41GpuWeights(const std::string& dir, bool
   }
 
   // Release all mmap/read_fds before allocating UMA GPU arenas so host RSS never spikes.
-  ck.EvictAndReleaseAll();
+  index.EvictAndReleaseAll();
 
   // Pass 2: allocate arenas and build deterministic upload ops (zero disk I/O).
   out.arena0_moe_layers.reserve(arena0_bytes.size());
@@ -730,25 +760,7 @@ inline Dsv41DeviceWeights LoadDeepseekV41GpuWeights(const std::string& dir, bool
     dl.kv_norm = gpu_weights_detail::PlanF32Upload(ck, ap + ".kv_norm.weight", static_cast<size_t>(g.head_dim),
                                                    out.arena2_small_embed, ops);
 
-    dl.wo_a_groups.resize(static_cast<size_t>(g.o_groups));
-    if (ck.Has(ap + ".wo_a.slice.0.trellis") || ck.Has(ap + ".wo_a.slice.0.weight")) {
-      for (int grp = 0; grp < g.o_groups; ++grp) {
-        dl.wo_a_groups[static_cast<size_t>(grp)] = gpu_weights_detail::PlanLinearUpload(
-            ck, ap + ".wo_a.slice." + std::to_string(grp), grp_in, g.o_lora_rank, out.arena1_attn_head, ops);
-      }
-    } else {
-      const size_t slice_elems = static_cast<size_t>(g.o_lora_rank) * static_cast<size_t>(grp_in);
-      for (int grp = 0; grp < g.o_groups; ++grp) {
-        uint8_t* dst_w = out.arena1_attn_head.AllocBytes(slice_elems * sizeof(float));
-        ops.push_back(MakeDsv41SliceToF32Op(ck, ap + ".wo_a.weight", dst_w, slice_elems,
-                                            static_cast<size_t>(grp) * slice_elems));
-        Dsv41DeviceLinear& sl = dl.wo_a_groups[static_cast<size_t>(grp)];
-        sl.in_dim = grp_in;
-        sl.out_dim = g.o_lora_rank;
-        sl.exl3_k = 0;
-        sl.weight_f32 = reinterpret_cast<const float*>(dst_w);
-      }
-    }
+    dl.wo_a_groups = gpu_weights_detail::PlanWoA(ck, ap + ".wo_a", g, out.arena1_attn_head, ops);
     dl.d_wo_a_groups = out.arena2_small_embed.UploadVector(dl.wo_a_groups);
     if (!dl.wo_a_groups.empty() && dl.wo_a_groups[0].IsExl3()) {
       int common_k = dl.wo_a_groups[0].exl3_k;
@@ -892,25 +904,7 @@ inline Dsv41DeviceWeights LoadDeepseekV41GpuWeights(const std::string& dir, bool
       ml.wkv = gpu_weights_detail::PlanLinearUpload(ck, ap + ".wkv", g.hidden_size, g.head_dim, out.arena1_attn_head, ops);
       ml.kv_norm = gpu_weights_detail::PlanF32Upload(ck, ap + ".kv_norm.weight", static_cast<size_t>(g.head_dim),
                                                      out.arena2_small_embed, ops);
-      ml.wo_a_groups.resize(static_cast<size_t>(g.o_groups));
-      if (ck.Has(ap + ".wo_a.slice.0.trellis") || ck.Has(ap + ".wo_a.slice.0.weight")) {
-        for (int grp = 0; grp < g.o_groups; ++grp) {
-          ml.wo_a_groups[static_cast<size_t>(grp)] = gpu_weights_detail::PlanLinearUpload(
-              ck, ap + ".wo_a.slice." + std::to_string(grp), grp_in, g.o_lora_rank, out.arena1_attn_head, ops);
-        }
-      } else {
-        const size_t slice_elems = static_cast<size_t>(g.o_lora_rank) * static_cast<size_t>(grp_in);
-        for (int grp = 0; grp < g.o_groups; ++grp) {
-          uint8_t* dst_w = out.arena1_attn_head.AllocBytes(slice_elems * sizeof(float));
-          ops.push_back(MakeDsv41SliceToF32Op(ck, ap + ".wo_a.weight", dst_w, slice_elems,
-                                              static_cast<size_t>(grp) * slice_elems));
-          Dsv41DeviceLinear& sl = ml.wo_a_groups[static_cast<size_t>(grp)];
-          sl.in_dim = grp_in;
-          sl.out_dim = g.o_lora_rank;
-          sl.exl3_k = 0;
-          sl.weight_f32 = reinterpret_cast<const float*>(dst_w);
-        }
-      }
+      ml.wo_a_groups = gpu_weights_detail::PlanWoA(ck, ap + ".wo_a", g, out.arena1_attn_head, ops);
       ml.d_wo_a_groups = out.arena2_small_embed.UploadVector(ml.wo_a_groups);
       if (!ml.wo_a_groups.empty() && ml.wo_a_groups[0].IsExl3()) {
         int common_k = ml.wo_a_groups[0].exl3_k;

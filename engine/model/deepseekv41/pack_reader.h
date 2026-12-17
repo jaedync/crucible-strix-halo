@@ -15,7 +15,7 @@
 #include "../../exl3/host_exl3.h"
 #include "../../exl3/safetensors.h"
 #include "config.h"
-#include "engram_reader.h"
+#include "fp8_checkpoint.h"
 
 namespace crucible::deepseekv41 {
 
@@ -173,9 +173,9 @@ struct DeepseekV41HostWeights {
 
 namespace pack_detail {
 
-inline bool HasTensor(const st::Checkpoint& ck, const std::string& name) { return ck.Has(name); }
+inline bool HasTensor(const Dsv41TensorReader& ck, const std::string& name) { return ck.Has(name); }
 
-inline std::vector<float> LoadTensorF32(st::Checkpoint& ck, const std::string& name,
+inline std::vector<float> LoadTensorF32(Dsv41TensorReader& ck, const std::string& name,
                                         const std::vector<int64_t>& expected_shape) {
   if (!ck.Has(name)) {
     throw std::runtime_error("deepseek_v41 pack: missing tensor " + name);
@@ -211,7 +211,29 @@ inline std::vector<float> LoadTensorF32(st::Checkpoint& ck, const std::string& n
   return out;
 }
 
-inline std::vector<uint16_t> LoadScaleF16(st::Checkpoint& ck, const std::string& name, int expected_len) {
+inline std::vector<float> LoadDenseLinear(Dsv41TensorReader& ck, const std::string& prefix, int in_dim, int out_dim) {
+  if (!Dsv41BlockFp8(ck, prefix, in_dim, out_dim))
+    return LoadTensorF32(ck, prefix + ".weight", {out_dim, in_dim});
+  const size_t elems = static_cast<size_t>(in_dim) * out_dim;
+  std::vector<uint8_t> scales(elems / 1024);
+  ck.ReadBytes(prefix + ".scale", scales.data(), scales.size());
+  const auto* weights = ck.Data(prefix + ".weight");
+  std::vector<float> dense(elems);
+  for (int o = 0; o < out_dim; ++o) {
+    for (int i = 0; i < in_dim; i += 32) {
+      const float s = F8E8M0ToF32(scales[static_cast<size_t>(o / 32) * (in_dim / 32) + i / 32]);
+      const size_t start = static_cast<size_t>(o) * in_dim + i;
+      for (int j = 0; j < 32; ++j) {
+        const float w = F8E4M3FnToF32(weights[start + j]) * s;
+        if (!std::isfinite(w)) throw std::runtime_error("deepseek_v41: non-finite FP8 weight on " + prefix);
+        dense[start + j] = w;
+      }
+    }
+  }
+  return dense;
+}
+
+inline std::vector<uint16_t> LoadScaleF16(Dsv41TensorReader& ck, const std::string& name, int expected_len) {
   if (!ck.Has(name)) {
     throw std::runtime_error("deepseek_v41 pack: missing EXL3 scale tensor " + name);
   }
@@ -224,13 +246,13 @@ inline std::vector<uint16_t> LoadScaleF16(st::Checkpoint& ck, const std::string&
   return out;
 }
 
-inline std::string PickName(const st::Checkpoint& ck, const std::string& a, const std::string& b) {
+inline std::string PickName(const Dsv41TensorReader& ck, const std::string& a, const std::string& b) {
   if (ck.Has(a)) return a;
   if (ck.Has(b)) return b;
   return a;
 }
 
-inline HostLinear LoadLinear(st::Checkpoint& ck, const std::string& prefix, int in_dim, int out_dim) {
+inline HostLinear LoadLinear(Dsv41TensorReader& ck, const std::string& prefix, int in_dim, int out_dim) {
   HostLinear lin;
   lin.in_dim = in_dim;
   lin.out_dim = out_dim;
@@ -266,18 +288,22 @@ inline HostLinear LoadLinear(st::Checkpoint& ck, const std::string& prefix, int 
     crucible::exl3_host::RepackTrellisToCrucible(ck.Data(trellis_name), in_dim, out_dim, k, lin.exl3_tiles.data());
     return lin;
   }
-  const std::string wname = prefix + ".weight";
-  lin.weight_f32 = LoadTensorF32(ck, wname, {out_dim, in_dim});
+  lin.weight_f32 = LoadDenseLinear(ck, prefix, in_dim, out_dim);
   return lin;
 }
 
-inline HostLinear LoadLinearAlt(st::Checkpoint& ck, const std::string& p1, const std::string& p2, int in_dim,
+inline HostLinear LoadLinear(st::Checkpoint& index, const std::string& prefix, int in_dim, int out_dim) {
+  Dsv41TensorReader ck(index);
+  return LoadLinear(ck, prefix, in_dim, out_dim);
+}
+
+inline HostLinear LoadLinearAlt(Dsv41TensorReader& ck, const std::string& p1, const std::string& p2, int in_dim,
                                 int out_dim) {
   if (ck.Has(p1 + ".trellis") || ck.Has(p1 + ".weight")) return LoadLinear(ck, p1, in_dim, out_dim);
   return LoadLinear(ck, p2, in_dim, out_dim);
 }
 
-inline HostExpert LoadExpert(st::Checkpoint& ck, const std::string& prefix, int dim, int inter_dim) {
+inline HostExpert LoadExpert(Dsv41TensorReader& ck, const std::string& prefix, int dim, int inter_dim) {
   HostExpert ex;
   ex.w1 = LoadLinear(ck, prefix + ".w1", dim, inter_dim);
   ex.w2 = LoadLinear(ck, prefix + ".w2", inter_dim, dim);
@@ -285,7 +311,7 @@ inline HostExpert LoadExpert(st::Checkpoint& ck, const std::string& prefix, int 
   return ex;
 }
 
-inline std::vector<float> LoadPatchEmbedWeightF32(st::Checkpoint& ck, const std::string& name, int hidden,
+inline std::vector<float> LoadPatchEmbedWeightF32(Dsv41TensorReader& ck, const std::string& name, int hidden,
                                                   int patch_size) {
   if (!ck.Has(name)) {
     throw std::runtime_error("deepseek_v41 pack: missing vision patch embed tensor " + name);
@@ -303,7 +329,7 @@ inline std::vector<float> LoadPatchEmbedWeightF32(st::Checkpoint& ck, const std:
 
 // Loads DeepSeek-V4.1 vision tower + aligner + delimiter tensors into host memory (dense or EXL3 mul1).
 // Supports both unprefixed (1017 / 1214) and model.-prefixed names, and both fused and split QKV/MLP layouts.
-inline DeepseekV41HostVisionWeights LoadHostVisionWeights(st::Checkpoint& ck, const DeepseekV41Config& cfg) {
+inline DeepseekV41HostVisionWeights LoadHostVisionWeights(Dsv41TensorReader& ck, const DeepseekV41Config& cfg) {
   if (!cfg.has_vision || !cfg.vision.IsValid()) {
     throw std::runtime_error("deepseek_v41 pack: --vision 1 requested, but config.json has no valid vision_config");
   }
@@ -417,8 +443,9 @@ inline DeepseekV41HostWeights LoadDeepseekV41HostCheckpoint(const std::string& d
   if (!std::filesystem::exists(root / "model.safetensors.index.json")) {
     throw std::runtime_error("deepseek_v41 pack: model.safetensors.index.json not found in " + dir);
   }
-  st::Checkpoint ck(dir);
-  out.engram_table.Open(ck, out.cfg);
+  st::Checkpoint index(dir);
+  Dsv41TensorReader ck(index);
+  out.engram_table.Open(index, out.cfg);
 
   out.embed_f32 = pack_detail::LoadTensorF32(
       ck, pack_detail::PickName(ck, "embed.weight", "model.embed_tokens.weight"), {g.vocab_size, g.hidden_size});
@@ -467,7 +494,7 @@ inline DeepseekV41HostWeights LoadDeepseekV41HostCheckpoint(const std::string& d
             pack_detail::LoadLinear(ck, ap + ".wo_a.slice." + std::to_string(grp), grp_in, g.o_lora_rank);
       }
     } else {
-      const std::vector<float> full = pack_detail::LoadTensorF32(ck, ap + ".wo_a.weight", {g.OTotalRank(), grp_in});
+      const std::vector<float> full = pack_detail::LoadDenseLinear(ck, ap + ".wo_a", grp_in, g.OTotalRank());
       const size_t slice_elems = static_cast<size_t>(g.o_lora_rank) * static_cast<size_t>(grp_in);
       for (int grp = 0; grp < g.o_groups; ++grp) {
         HostLinear& sl = hl.wo_a_groups[static_cast<size_t>(grp)];

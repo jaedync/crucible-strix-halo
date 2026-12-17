@@ -93,6 +93,14 @@ inline uint64_t AlignUp256(uint64_t n) {
   return CheckedAdd(n, kAlign - 1, "align256") & ~(kAlign - 1);
 }
 
+// Weight codes and block scales are separate allocations, each with its own alignment.
+inline uint64_t PlanDsv41Fp8Bytes(int in, int out) {
+  if (in <= 0 || out <= 0 || in % 32 || out % 32)
+    throw std::invalid_argument("deepseek_v41: FP8 dimensions must be positive multiples of 32");
+  const uint64_t elements = CheckedMul(in, out, "fp8_elements");
+  return CheckedAdd(AlignUp256(elements), AlignUp256(elements / 1024), "fp8_bytes");
+}
+
 struct DeepseekV41SlotPlan {
   uint64_t window_kv_bytes = 0;
   uint64_t mtp_window_kv_bytes = 0;

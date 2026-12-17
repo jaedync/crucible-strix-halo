@@ -183,8 +183,25 @@ __global__ void __launch_bounds__(128) Dsv41RouteProjectKernel(
   const auto& ex = experts[tile.expert_id];
   const auto& lin = kind == 0 ? ex.w1 : (kind == 1 ? ex.w3 : ex.w2);
   alignas(16) __shared__ float stage[16 * kFusedPad];
-  Dsv41PackedProject<K, Height / 16, true>(lin, x, slots, tile.start, tile.start + tile.count,
-                                                   order, lin.out_dim, true, out, stage);
+  auto project = [&]<int Width>() {
+    Dsv41PackedProject<Width, Height / 16, true>(lin, x, slots, tile.start, tile.start + tile.count,
+                                                order, lin.out_dim, true, out, stage);
+  };
+  if constexpr (K != 0) {
+    project.template operator()<K>();
+  } else {
+    // Each grouped tile contains one expert. Dispatch once per workgroup rather
+    // than launching a full grid of mostly empty tasks for every possible K.
+    switch (__builtin_amdgcn_readfirstlane(lin.exl3_k)) {
+      case 1: project.template operator()<1>(); break;
+      case 15: project.template operator()<15>(); break;
+      case 2: project.template operator()<2>(); break;
+      case 25: project.template operator()<25>(); break;
+      case 3: project.template operator()<3>(); break;
+      case 35: project.template operator()<35>(); break;
+      case 4: project.template operator()<4>(); break;
+    }
+  }
 }
 
 // All routed projections round to BF16 before the next operator. Preserve
