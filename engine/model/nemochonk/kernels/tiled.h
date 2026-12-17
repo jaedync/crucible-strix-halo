@@ -22,7 +22,7 @@ __device__ __forceinline__ void ExpandBlock(short* dst, const uint8_t* src, unsi
   __builtin_memcpy(&packed,src,sizeof(packed));
 #pragma unroll
   for (int j=0;j<4;++j) {
-    Half8 v = Unpack(packed[j]);
+    NemoHalf8 v = Unpack(packed[j]);
 #pragma unroll
     for (int i=0;i<8;++i) {
       // E2M1 times an exact power of two fits BF16 with no rounding,
@@ -49,7 +49,7 @@ __device__ __forceinline__ void TiledBody(ExpertTable table, const Tile tile, co
                                           const float* x, float* y, bool activate,
                                           Strip* lhs, Strip* rhs) {
   constexpr int N = K==768 ? 4096 : 768;
-  constexpr int aLoad = M*kStrip/kThreads;
+  constexpr int aLoad = M*kStrip/kNemoThreads;
   const int t=threadIdx.x, lane=t&31, first=blockIdx.x*64;
   const int row=t*aLoad/kStrip, kx=t*aLoad%kStrip, kw=(t&1)*32;
   const int index=(K==768 ? 0 : 2*kExperts) + tile.expert;
@@ -106,13 +106,13 @@ __device__ __forceinline__ void TiledBody(ExpertTable table, const Tile tile, co
 }
 
 template<int K,bool Paired=false>
-__global__ void __launch_bounds__(kThreads) TiledKernel(
+__global__ void __launch_bounds__(kNemoThreads) TiledKernel(
     ExpertTable table, const Tile* tasks, const int* perm, const float* x, float* y, bool activate) {
   const Tile tile = tasks[blockIdx.y];
   if (!tile.span) return;
   if (tile.expert==kExperts) {
     constexpr int n=K==768 ? 4096 : 768;
-    for (int i=threadIdx.x;i<tile.span*64;i+=kThreads)
+    for (int i=threadIdx.x;i<tile.span*64;i+=kNemoThreads)
       y[size_t(perm[tile.first+i/64])*n+blockIdx.x*64+i%64]=0;
     return;
   }
@@ -132,7 +132,7 @@ struct DenseBf {
 // A 2x2 wave grid shares the input rows and dense weights. Both operands
 // use the same padded stride. Bounds checks affect only the fringe tiles.
 template<class Weight>
-__global__ void __launch_bounds__(kThreads) DenseLdsKernel(
+__global__ void __launch_bounds__(kNemoThreads) DenseLdsKernel(
     Weight weight, const float* x, float* y, int rows, int n, int k, int stride) {
   __shared__ Strip lhs[64],rhs[64];
   const int t=threadIdx.x, lane=t&31;
@@ -178,7 +178,7 @@ __global__ void __launch_bounds__(kThreads) DenseLdsKernel(
 inline hipError_t DensePrefillLds(const uint16_t* w, const float* x, float* y, int rows,
                                  int n, int k, int stride, hipStream_t stream) {
   if (!w || !x || !y || !linear::DenseShape(rows,n,k,stride)) return hipErrorInvalidValue;
-  linear::DenseLdsKernel<<<dim3((n+63)/64,(rows+63)/64),linear::kThreads,0,stream>>>(linear::DenseBf{w},x,y,rows,n,k,stride);
+  linear::DenseLdsKernel<<<dim3((n+63)/64,(rows+63)/64),linear::kNemoThreads,0,stream>>>(linear::DenseBf{w},x,y,rows,n,k,stride);
   return hipGetLastError();
 }
 
@@ -189,8 +189,8 @@ inline hipError_t LaunchTiles(ExpertTable table, const Tile* tiles, const int* p
   if (!table || !tiles || !perm || !bound || slots%linear::kTop || !x || !y || (down && activate))
     return hipErrorInvalidValue;
   const dim3 grid((down ? 768 : 4096)/64,bound);
-  if (down) linear::TiledKernel<4096,Paired><<<grid,linear::kThreads,0,stream>>>(table,tiles,perm,x,y,false);
-  else linear::TiledKernel<768,Paired><<<grid,linear::kThreads,0,stream>>>(table,tiles,perm,x,y,activate);
+  if (down) linear::TiledKernel<4096,Paired><<<grid,linear::kNemoThreads,0,stream>>>(table,tiles,perm,x,y,false);
+  else linear::TiledKernel<768,Paired><<<grid,linear::kNemoThreads,0,stream>>>(table,tiles,perm,x,y,activate);
   return hipGetLastError();
 }
 inline hipError_t ExpertPrefillLds(ExpertTable table, const Tile* tiles, const int* perm, int slots,

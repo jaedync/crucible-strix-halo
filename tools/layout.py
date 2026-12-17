@@ -29,7 +29,7 @@ RANKS = {
     'model/inkling2': 3,
     'model/glm5next': 3,
     'model/deepseekv41': 3,
-    'model/nemochonk': 3,
+    'model/nemochonk': 3, 'model/nemochonk/kernels': 3,
     'runtime': 4,
     'serve': 5,
     'cli': 6,

@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Measure every unscaled main-model matrix separately. K=4 is a four-tap
 // control, not an estimate of the complete fused recurrent kernel.
-#include "engine/model/nemochonk/kernels/huffman_device.h"
-#include "engine/model/nemochonk/kernels/panel.h"
+#include "../../engine/model/nemochonk/kernels/huffman_device.h"
+#include "../../engine/model/nemochonk/kernels/panel.h"
 #include "measure.h"
 #include "trunk_data.h"
 #include <bit>
@@ -51,7 +51,7 @@ struct Probe {
 
   template<unsigned K,unsigned Batch>
   hipError_t Huff() {
-    h::HuffmanGemv<K,Batch><<<blocks,h::kThreads>>>(words.ptr,words.n*4,index.ptr,
+    h::HuffmanGemv<K,Batch><<<blocks,h::kNemoThreads>>>(words.ptr,words.n*4,index.ptr,
         reinterpret_cast<const crucible::U32x4*>(lut.ptr),escape,input.ptr,packed.ptr,index.n);
     return hipGetLastError();
   }

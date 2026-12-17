@@ -13,7 +13,8 @@ struct Mx8Matrix {
 
 namespace mx8 {
 inline bool Shape(int n,int k) {
-  return n>=1 && n<=12288 && (k==3072 || k==4096 || k==12288);
+  constexpr int kMaxDense = 4 * 3072;
+  return n>=1 && n<=kMaxDense && (k==3072 || k==4096 || k==kMaxDense);
 }
 
 static __global__ void Pack(const uint16_t* src, const float* qscale, uint8_t* values,
@@ -69,7 +70,7 @@ struct Fragments {
 // Keep the reduction identical to DenseDecode. K=3072 uses four chains.
 // Sharing one eight-value load across all verify rows avoids rereading W.
 template<int K,int Rows>
-__global__ void __launch_bounds__(linear::kThreads) Gemv(Mx8Matrix matrix, const float* x,
+__global__ void __launch_bounds__(linear::kNemoThreads) Gemv(Mx8Matrix matrix, const float* x,
                                                        float* y, int stride) {
   constexpr int chains=K==3072 ? 4 : 1;
   const int row=blockIdx.x*linear::kWaves+(threadIdx.x>>5), lane=threadIdx.x&31;
@@ -113,10 +114,10 @@ __global__ void __launch_bounds__(linear::kThreads) Gemv(Mx8Matrix matrix, const
 template<int K>
 inline void Launch(Mx8Matrix matrix, const float* x, float* y, int rows, int stride, hipStream_t stream) {
   const int blocks=(matrix.n+linear::kWaves-1)/linear::kWaves;
-  if (rows%4==0) Gemv<K,4><<<dim3(blocks,rows/4),linear::kThreads,0,stream>>>(matrix,x,y,stride);
-  else if (rows==3) Gemv<K,3><<<blocks,linear::kThreads,0,stream>>>(matrix,x,y,stride);
-  else if (rows==2) Gemv<K,2><<<blocks,linear::kThreads,0,stream>>>(matrix,x,y,stride);
-  else Gemv<K,1><<<dim3(blocks,rows),linear::kThreads,0,stream>>>(matrix,x,y,stride);
+  if (rows%4==0) Gemv<K,4><<<dim3(blocks,rows/4),linear::kNemoThreads,0,stream>>>(matrix,x,y,stride);
+  else if (rows==3) Gemv<K,3><<<blocks,linear::kNemoThreads,0,stream>>>(matrix,x,y,stride);
+  else if (rows==2) Gemv<K,2><<<blocks,linear::kNemoThreads,0,stream>>>(matrix,x,y,stride);
+  else Gemv<K,1><<<dim3(blocks,rows),linear::kNemoThreads,0,stream>>>(matrix,x,y,stride);
 }
 }  // namespace mx8
 
@@ -152,11 +153,11 @@ inline hipError_t Mx8Project(Mx8Matrix matrix, const float* x, float* y, int row
   if (linear::Overlap(x,size_t(rows)*k,y,output) || linear::Overlap(matrix.values,count,y,output) ||
       linear::Overlap(matrix.scales,count/32,y,output)) return hipErrorInvalidValue;
   if (rows>8 && !exact) {
-    linear::DenseLdsKernel<<<dim3((n+63)/64,(rows+63)/64),linear::kThreads,0,stream>>>(
+    linear::DenseLdsKernel<<<dim3((n+63)/64,(rows+63)/64),linear::kNemoThreads,0,stream>>>(
         mx8::Fragments{matrix},x,y,rows,n,k,stride);
   } else if (k==3072) mx8::Launch<3072>(matrix,x,y,rows,stride,stream);
   else if (k==4096) mx8::Launch<4096>(matrix,x,y,rows,stride,stream);
-  else mx8::Launch<12288>(matrix,x,y,rows,stride,stream);
+  else mx8::Launch<4 * 3072>(matrix,x,y,rows,stride,stream);
   return hipGetLastError();
 }
 }  // namespace crucible::nemochonk::kernels

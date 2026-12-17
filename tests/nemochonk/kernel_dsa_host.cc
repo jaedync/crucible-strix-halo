@@ -1,6 +1,6 @@
 // CPU-only checks for the format, geometry, reference equations and selector order.
 #include "kernel_dsa_ref.h"
-#include "engine/model/nemochonk/kernels/dsa.h"
+#include "../../engine/model/nemochonk/kernels/dsa.h"
 
 #include <bit>
 

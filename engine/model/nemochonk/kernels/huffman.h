@@ -98,11 +98,11 @@ inline std::vector<unsigned> CodeLengths(const std::vector<uint32_t>& counts,
   return uses;
 }
 
-inline unsigned Pair(const uint16_t* w) { return (w[0] >> 8) | (w[1] & 0xff00u); }
+inline unsigned HuffPair(const uint16_t* w) { return (w[0] >> 8) | (w[1] & 0xff00u); }
 
 inline std::vector<Code> Train(std::span<const uint16_t> input, Packed& out) {
   std::vector<uint32_t> counts(kEscape + 1);
-  for (size_t j = 0; j < input.size(); j += 2) ++counts[Pair(&input[j])];
+  for (size_t j = 0; j < input.size(); j += 2) ++counts[HuffPair(&input[j])];
   std::vector<unsigned> symbols;
   for (unsigned s = 0; s < kEscape; ++s) {
     if (counts[s]) symbols.push_back(s);
@@ -169,7 +169,7 @@ inline bool EncodeRow(const uint16_t* input, const std::vector<Code>& codes, uin
         for (unsigned j = 0; j < 8; j += 2) {
           bytes[j] = static_cast<uint8_t>(w[j]);
           bytes[j + 1] = static_cast<uint8_t>(w[j + 1]);
-          const Code code = codes[Pair(w + j)];
+          const Code code = codes[HuffPair(w + j)];
           group[t * 4 + j / 2] = code;
           length += code.length;
         }

@@ -34,7 +34,7 @@ template<class F> int Each(const std::filesystem::path& directory, int shard, F 
   for (const auto& [key,t]:index) {
     if (!key.starts_with("layers.") || !key.ends_with(".weight") || t.shape.size()!=2 ||
         key.find(".experts.")!=std::string::npos || index.contains(key.substr(0,key.size()-6)+"qscale_weight")) continue;
-    if (t.dtype!="BF16" || t.shape[0]>12288 || t.shape[1]>3072) throw std::runtime_error("unexpected BF16 matrix");
+    if (t.dtype!="BF16" || t.shape[0]>(4 * 3072) || t.shape[1]>3072) throw std::runtime_error("unexpected BF16 matrix");
     Matrix m{key,int(t.shape[0]),int(t.shape[1]),{}};
     m.data.resize(size_t(m.n)*m.k);
     if (!in.seekg(length+8+t.begin).read(reinterpret_cast<char*>(m.data.data()),m.data.size()*2))

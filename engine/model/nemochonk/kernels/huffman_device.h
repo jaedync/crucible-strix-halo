@@ -7,9 +7,8 @@
 namespace crucible::nemochonk::kernels::huffman {
 using crucible::LoadB128;
 using crucible::StreamRsrc;
-using crucible::U32x4;
-constexpr unsigned kThreads = 256;
-constexpr unsigned kWaves = kThreads / kLanes;
+constexpr unsigned kNemoThreads = 256;
+constexpr unsigned kWaves = kNemoThreads / kLanes;
 constexpr int kCold = 6;  // slc dlc for weight and row reads, not for the reused x and table.
 
 __device__ __forceinline__ float Dot2(float acc, uint32_t pair, const float* x) {
@@ -59,7 +58,7 @@ __device__ __forceinline__ uint32_t Exclusive(uint32_t lengths, unsigned lane) {
 // Use the original dense lane order for K=768 and K=1536. Each stream
 // encodes 768 consecutive elements. K=4 is a separate four-tap control.
 template<unsigned K>
-__device__ __forceinline__ void ShortRows(__amdgpu_buffer_rsrc_t data, U32x4 start,
+__device__ __forceinline__ void ShortRows(__amdgpu_buffer_rsrc_t data, crucible::U32x4 start,
     const uint32_t* lut, unsigned escape_bits, Window (&streams)[4],
     const float* x, float* out, unsigned lane) {
   const bool raw=start[0]==start[1];
@@ -69,7 +68,7 @@ __device__ __forceinline__ void ShortRows(__amdgpu_buffer_rsrc_t data, U32x4 sta
 #pragma unroll
     for (unsigned t=0;t<3;++t) {
       const unsigned col=((g*3+t)*32+lane)*8;
-      U32x4 v;
+      crucible::U32x4 v;
       if (raw) v=LoadB128<kCold>(data,start[0]*4+col*2,0);
       else v=LoadB128<kCold>(data,start[0]*4-kCols+((2*t+g/2)*32+lane)*16,0);
 #pragma unroll
@@ -92,14 +91,14 @@ __device__ __forceinline__ void ShortRows(__amdgpu_buffer_rsrc_t data, U32x4 sta
 }
 
 template<unsigned K=kCols,unsigned Batch=1,class Output=float>
-__global__ __launch_bounds__(kThreads) void HuffmanGemv(const uint32_t* words, unsigned word_bytes,
-                                                         const Row* index, const U32x4* table,
+__global__ __launch_bounds__(kNemoThreads) void HuffmanGemv(const uint32_t* words, unsigned word_bytes,
+                                                         const Row* index, const crucible::U32x4* table,
                                                          unsigned escape_bits, const float* x,
                                                          Output* out, unsigned rows) {
   constexpr bool expand=std::is_same_v<Output,uint16_t>;
   static_assert(!expand || (K==kCols && Batch==1));
   __shared__ uint32_t lut[kTableSize];
-  static_assert(kTableSize == kThreads * 4);
+  static_assert(kTableSize == kNemoThreads * 4);
   const auto entry = table[threadIdx.x];
   const unsigned row = blockIdx.x * kWaves + threadIdx.x / kLanes;
   const unsigned lane = threadIdx.x % kLanes;
@@ -156,7 +155,7 @@ __global__ __launch_bounds__(kThreads) void HuffmanGemv(const uint32_t* words, u
   constexpr int unroll = Batch==1 ? 3 : 1;
 #pragma clang loop unroll_count(unroll)
   for (unsigned t = 0; t < kSlices; ++t) {
-    U32x4 low[2];
+    crucible::U32x4 low[2];
 #pragma unroll
     for (unsigned j = 0; j < 2; ++j) {
       low[j] = LoadB128<kCold>(data, low_base + ((2 * t + j) * kLanes + lane) * 16, 0);
@@ -202,16 +201,16 @@ struct View {
 inline hipError_t ExpandRows(View view,unsigned first,unsigned count,uint16_t* dst,hipStream_t stream) {
   if (!count || first>=view.rows || count>view.rows-first) return hipErrorInvalidValue;
   const unsigned blocks=(count+kWaves-1)/kWaves;
-  HuffmanGemv<kCols,1,uint16_t><<<blocks,kThreads,0,stream>>>(view.words,view.word_count*4,view.index+first,
-      reinterpret_cast<const U32x4*>(view.table),view.escape_bits,nullptr,dst,count);
+  HuffmanGemv<kCols,1,uint16_t><<<blocks,kNemoThreads,0,stream>>>(view.words,view.word_count*4,view.index+first,
+      reinterpret_cast<const crucible::U32x4*>(view.table),view.escape_bits,nullptr,dst,count);
   return hipGetLastError();
 }
 
 template<unsigned R>
 inline void Launch(View view,const float* x,float* y,hipStream_t stream) {
   const unsigned blocks=(view.rows+kWaves-1)/kWaves;
-  HuffmanGemv<kCols,R><<<blocks,kThreads,0,stream>>>(view.words,view.word_count*4,view.index,
-      reinterpret_cast<const U32x4*>(view.table),view.escape_bits,x,y,view.rows);
+  HuffmanGemv<kCols,R><<<blocks,kNemoThreads,0,stream>>>(view.words,view.word_count*4,view.index,
+      reinterpret_cast<const crucible::U32x4*>(view.table),view.escape_bits,x,y,view.rows);
 }
 
 // FP32 x[R,3072] and y[R,view.rows]. Every decoded pair feeds all R vectors.

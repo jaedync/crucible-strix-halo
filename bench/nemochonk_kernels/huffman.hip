@@ -1,8 +1,8 @@
 // hipcc -std=c++20 -O3 -I. --offload-arch=gfx1151 bench/nemochonk_kernels/huffman.hip -o huffman
 // huffman PATH OFFSET_BYTES [ROWS]     (little-endian BF16, row-major, 3072 columns)
-#include "bench/common.h"
-#include "bench/moe_pair_stats.h"
-#include "engine/model/nemochonk/kernels/huffman_device.h"
+#include "../common.h"
+#include "../moe_pair_stats.h"
+#include "../../engine/model/nemochonk/kernels/huffman_device.h"
 #include "huffman_input.h"
 
 #include <cmath>
@@ -113,7 +113,7 @@ void Benchmark(const std::vector<uint16_t>& w, const Packed& packed, unsigned ba
     crucible_bench::PairSample p{};
     for (unsigned arm = 0; arm < 4; ++arm) {
       const bool compressed = arm == 1 || arm == 2;
-      Flush<<<kFlushBytes / sizeof(uint4) / kThreads, kThreads>>>(eviction.ptr);
+      Flush<<<kFlushBytes / sizeof(uint4) / kNemoThreads, kNemoThreads>>>(eviction.ptr);
       HIP_CHECK(hipGetLastError());
       // Telemetry may include the end of the flush. The event interval cannot.
       sampler.Start();

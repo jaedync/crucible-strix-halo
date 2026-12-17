@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
-#include "engine/model/nemochonk/kernels/huffman.h"
+#include "../../engine/model/nemochonk/kernels/huffman.h"
 #include <charconv>
 #include <fstream>
 

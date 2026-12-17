@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Run with no arguments, with the dense and scales samples, or with shard 1.
-#include "bench/nemochonk_kernels/mx8_data.h"
+#include "../../bench/nemochonk_kernels/mx8_data.h"
 
 #include <array>
 #include <bit>

@@ -101,7 +101,7 @@ inline constexpr size_t dsa_workspace_bytes(int queries, int splits) {
 namespace dsa_detail {
 
 using Half2 = _Float16 __attribute__((ext_vector_type(2)));
-using U32x4 = unsigned __attribute__((ext_vector_type(4)));
+using DsaU32x4 = unsigned __attribute__((ext_vector_type(4)));
 using I32x4 = int __attribute__((ext_vector_type(4)));
 using F32x4 = float __attribute__((ext_vector_type(4)));
 inline constexpr float inf = __builtin_inff();
@@ -203,7 +203,7 @@ __global__ void __launch_bounds__(128) index_scores(const DsaIndexQuery* __restr
   I32x4 qh[4][4];
 #pragma unroll
   for (int h = 0; h < 4; ++h) {
-    U32x4 raw;
+    DsaU32x4 raw;
     __builtin_memcpy(&raw, q.q[h] + lane * 16, 16);
 #pragma unroll
     for (int i = 0; i < 4; ++i) qh[h][i] = index_group(raw[i]);
@@ -213,7 +213,7 @@ __global__ void __launch_bounds__(128) index_scores(const DsaIndexQuery* __restr
     const int slot = step + (threadIdx.x >> 3), p = blockIdx.x * 64 + slot;
     float score = -inf;
     if (p < visible) {
-      const U32x4 raw = __builtin_amdgcn_raw_buffer_load_b128(resource, slot * 128 + lane * 16, 0, CacheHint);
+      const DsaU32x4 raw = __builtin_amdgcn_raw_buffer_load_b128(resource, slot * 128 + lane * 16, 0, CacheHint);
       const unsigned bits = __builtin_amdgcn_raw_buffer_load_b32(resource, 8192 + slot * 4, 0, CacheHint);
       // Keep even the smallest product through cancellation in a lane or across lanes.
       int64_t dot[4] = {};

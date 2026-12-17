@@ -11,26 +11,26 @@ namespace crucible::nemochonk::kernels {
 using ExpertTable = const uint8_t* const*;
 
 namespace linear {
-constexpr int kThreads = 128;
-constexpr int kWaves = kThreads / 32;
+constexpr int kNemoThreads = 128;
+constexpr int kWaves = kNemoThreads / 32;
 constexpr int kTop = 10;
 constexpr int kExperts = 512;
 constexpr int kCold = 6;
-using Half8 = _Float16 __attribute__((ext_vector_type(8)));
+using NemoHalf8 = _Float16 __attribute__((ext_vector_type(8)));
 using Half16 = _Float16 __attribute__((ext_vector_type(16)));
 using Float8 = float __attribute__((ext_vector_type(8)));
 using Short16 = short __attribute__((ext_vector_type(16)));
 
 // E2M1 uses only the upper byte of a half. Two register permutations
 // select eight magnitudes, then four more interleave signs and zero bytes.
-__device__ __forceinline__ Half8 Unpack(unsigned p) {
+__device__ __forceinline__ NemoHalf8 Unpack(unsigned p) {
   unsigned lo = __builtin_amdgcn_perm(0x46444240u, 0x3e3c3800u, p & 0x07070707u);
   unsigned hi = __builtin_amdgcn_perm(0x46444240u, 0x3e3c3800u, (p >> 4) & 0x07070707u);
   lo |= (p << 4) & 0x80808080u;
   hi |= p & 0x80808080u;
   const U32x4 v{__builtin_amdgcn_perm(hi,lo,0x040c000cu), __builtin_amdgcn_perm(hi,lo,0x050c010cu),
                 __builtin_amdgcn_perm(hi,lo,0x060c020cu), __builtin_amdgcn_perm(hi,lo,0x070c030cu)};
-  return __builtin_bit_cast(Half8,v);
+  return __builtin_bit_cast(NemoHalf8,v);
 }
 
 __device__ __forceinline__ float Sum(float v) {
@@ -93,7 +93,7 @@ __device__ __forceinline__ void ExpertRows(
     const unsigned p = __builtin_amdgcn_raw_buffer_load_b32(wr,row*(K/2)+lane*4+j/2,0,Cache);
     const unsigned s = __shfl(exps,j/128+(lane>>4),32);
     const float scale = format::Scale(s >> ((lane & 12)*2));
-    const Half8 a = Unpack(p);
+    const NemoHalf8 a = Unpack(p);
 #pragma unroll
     for (int r=0;r<Count;++r) {
       float part=0;
@@ -113,7 +113,7 @@ __device__ __forceinline__ void ExpertRows(
 // A wave ballot covers slots 0..31 and a second one covers slots 32..39.
 // Use route IDs, not the top-k rank: ranks can change between draft rows.
 template<int Cache, int K, int N, bool Stagger=true, bool Merge=false>
-__global__ void __launch_bounds__(kThreads) ExpertKernel(
+__global__ void __launch_bounds__(kNemoThreads) ExpertKernel(
     ExpertTable table, const int* ids, const float* x, float* y, bool activate) {
   const int slot=blockIdx.y, lane=threadIdx.x&31;
   const int id=ids[slot];
@@ -149,7 +149,7 @@ __global__ void __launch_bounds__(kThreads) ExpertKernel(
 // Match the four streams of the lossless head decoder, including the
 // ascending lane tree. R=4 shares each weight load across the verify rows.
 template<int Rows>
-__global__ void __launch_bounds__(kThreads) HeadKernel(
+__global__ void __launch_bounds__(kNemoThreads) HeadKernel(
     const uint16_t* w, const float* x, float* y, int n, int stride) {
   const int row=blockIdx.x*kWaves+(threadIdx.x>>5), lane=threadIdx.x&31;
   if (row>=n) return;
@@ -184,7 +184,7 @@ __global__ void __launch_bounds__(kThreads) HeadKernel(
 }
 
 template<int Cache,int Rows=1>
-__global__ void __launch_bounds__(kThreads) DenseKernel(
+__global__ void __launch_bounds__(kNemoThreads) DenseKernel(
     const uint16_t* w, const float* x, float* y, int n, int k, int stride) {
   const int row = blockIdx.x*kWaves + (threadIdx.x>>5), lane = threadIdx.x & 31;
   if (row >= n) return;
@@ -213,7 +213,8 @@ __global__ void __launch_bounds__(kThreads) DenseKernel(
 }
 
 inline bool DenseShape(int rows, int n, int k, int stride) {
-  return rows>0 && rows<=4096 && n>0 && n<=262144 && k>0 && k<=12288 && !(k%256) && stride>=n;
+  constexpr int kMaxDenseK = 4 * 3072;
+  return rows>0 && rows<=4096 && n>0 && n<=262144 && k>0 && k<=kMaxDenseK && !(k%256) && stride>=n;
 }
 }  // namespace linear
 
@@ -240,20 +241,20 @@ inline hipError_t DenseDecode(const uint16_t* w, const float* x, float* y, int r
   if (!w || !x || !y || !linear::DenseShape(rows,n,k,stride)) return hipErrorInvalidValue;
   const int blocks=(n+linear::kWaves-1)/linear::kWaves;
   if (k==3072 && rows%4==0)
-    linear::HeadKernel<4><<<dim3(blocks,rows/4),linear::kThreads,0,stream>>>(w,x,y,n,stride);
+    linear::HeadKernel<4><<<dim3(blocks,rows/4),linear::kNemoThreads,0,stream>>>(w,x,y,n,stride);
   else if (k==3072 && rows==3)
-    linear::HeadKernel<3><<<blocks,linear::kThreads,0,stream>>>(w,x,y,n,stride);
+    linear::HeadKernel<3><<<blocks,linear::kNemoThreads,0,stream>>>(w,x,y,n,stride);
   else if (k==3072 && rows==2)
-    linear::HeadKernel<2><<<blocks,linear::kThreads,0,stream>>>(w,x,y,n,stride);
+    linear::HeadKernel<2><<<blocks,linear::kNemoThreads,0,stream>>>(w,x,y,n,stride);
   else if (k==3072)
-    linear::HeadKernel<1><<<dim3(blocks,rows),linear::kThreads,0,stream>>>(w,x,y,n,stride);
+    linear::HeadKernel<1><<<dim3(blocks,rows),linear::kNemoThreads,0,stream>>>(w,x,y,n,stride);
   else if (rows%4==0)
-    linear::DenseKernel<linear::kCold,4><<<dim3(blocks,rows/4),linear::kThreads,0,stream>>>(w,x,y,n,k,stride);
+    linear::DenseKernel<linear::kCold,4><<<dim3(blocks,rows/4),linear::kNemoThreads,0,stream>>>(w,x,y,n,k,stride);
   else if (rows==3)
-    linear::DenseKernel<linear::kCold,3><<<blocks,linear::kThreads,0,stream>>>(w,x,y,n,k,stride);
+    linear::DenseKernel<linear::kCold,3><<<blocks,linear::kNemoThreads,0,stream>>>(w,x,y,n,k,stride);
   else if (rows==2)
-    linear::DenseKernel<linear::kCold,2><<<blocks,linear::kThreads,0,stream>>>(w,x,y,n,k,stride);
-  else linear::DenseKernel<linear::kCold><<<dim3(blocks,rows),linear::kThreads,0,stream>>>(w,x,y,n,k,stride);
+    linear::DenseKernel<linear::kCold,2><<<blocks,linear::kNemoThreads,0,stream>>>(w,x,y,n,k,stride);
+  else linear::DenseKernel<linear::kCold><<<dim3(blocks,rows),linear::kNemoThreads,0,stream>>>(w,x,y,n,k,stride);
   return hipGetLastError();
 }
 
@@ -266,10 +267,10 @@ inline hipError_t ExpertDecode(ExpertTable table, const int* ids, int rows, cons
   const dim3 grid((down ? 768 : 4096)/kWaves,rows*linear::kTop);
   // Only the 2048-byte W2 rows benefit from channel rotation.
   if (rows>=2 && rows<=4) {
-    if (down) ExpertKernel<kCold,4096,768,true,true><<<grid,kThreads,0,stream>>>(table,ids,x,y,false);
-    else ExpertKernel<kCold,768,4096,false,true><<<grid,kThreads,0,stream>>>(table,ids,x,y,activate);
-  } else if (down) ExpertKernel<kCold,4096,768><<<grid,kThreads,0,stream>>>(table,ids,x,y,false);
-  else ExpertKernel<kCold,768,4096,false><<<grid,kThreads,0,stream>>>(table,ids,x,y,activate);
+    if (down) ExpertKernel<kCold,4096,768,true,true><<<grid,kNemoThreads,0,stream>>>(table,ids,x,y,false);
+    else ExpertKernel<kCold,768,4096,false,true><<<grid,kNemoThreads,0,stream>>>(table,ids,x,y,activate);
+  } else if (down) ExpertKernel<kCold,4096,768><<<grid,kNemoThreads,0,stream>>>(table,ids,x,y,false);
+  else ExpertKernel<kCold,768,4096,false><<<grid,kNemoThreads,0,stream>>>(table,ids,x,y,activate);
   return hipGetLastError();
 }
 }  // namespace crucible::nemochonk::kernels

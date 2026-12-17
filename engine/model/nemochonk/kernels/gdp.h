@@ -72,8 +72,8 @@ __device__ __forceinline__ float scalar(const float* p, int count, int index) {
   return __uint_as_float(__builtin_amdgcn_raw_buffer_load_b32(buffer(p, count * 4), index * 4, 0, 6));
 }
 
-__device__ __forceinline__ float lo(uint32_t pair) { return __uint_as_float(pair << 16); }
-__device__ __forceinline__ float hi(uint32_t pair) { return __uint_as_float(pair & 0xffff0000u); }
+__device__ __forceinline__ float gdp_lo(uint32_t pair) { return __uint_as_float(pair << 16); }
+__device__ __forceinline__ float gdp_hi(uint32_t pair) { return __uint_as_float(pair & 0xffff0000u); }
 
 __device__ __forceinline__ uint32_t norm_pair(const uint16_t* p, int count, int i) {
   return __builtin_amdgcn_raw_buffer_load_b32(buffer(p, count * 2), i * 2, 0, 6);
@@ -99,7 +99,7 @@ __device__ __forceinline__ float wave_sum(float x) {
 }
 
 // Each lane owns four entries of a 128-wide row, at offsets lane + 32*i.
-__device__ __forceinline__ float dot(const float* x, const float* y) {
+__device__ __forceinline__ float gdp_dot(const float* x, const float* y) {
   float sum = 0;
 #pragma unroll
   for (int i = 0; i < 4; ++i) sum = fmaf(x[i], y[i], sum);
@@ -119,10 +119,10 @@ struct Filter {
     latest = history[2 * kGdpChannels + c];
   }
   __device__ __forceinline__ float next(float raw) {
-    float x = oldest * lo(w01);
-    x = fmaf(middle, hi(w01), x);
-    x = fmaf(latest, lo(w23), x);
-    x = fmaf(raw, hi(w23), x);
+    float x = oldest * gdp_lo(w01);
+    x = fmaf(middle, gdp_hi(w01), x);
+    x = fmaf(latest, gdp_lo(w23), x);
+    x = fmaf(raw, gdp_hi(w23), x);
     oldest = middle;
     middle = latest;
     latest = raw;
@@ -208,7 +208,7 @@ __global__ void __launch_bounds__(Threads) scan(int rows, GdpWeights weights, Gd
         }
       }
       if (wave < 4) {
-        float inv = 1.f / sqrtf(dot(a, a) + 1e-6f);
+        float inv = 1.f / sqrtf(gdp_dot(a, a) + 1e-6f);
         if (wave == 0) inv *= 0.08838834764831844f;  // query scale 1/sqrt(128)
 #pragma unroll
         for (int i = 0; i < 4; ++i) head.qk[wave][lane + i * 32] = a[i] * inv;
@@ -231,7 +231,7 @@ __global__ void __launch_bounds__(Threads) scan(int rows, GdpWeights weights, Gd
       for (int i = 0; i < 4; ++i) key[i] = head.qk[j + 1][lane + i * 32];
 #pragma unroll
       for (int v = 0; v < values; ++v) {
-        float delta = (head.v[j * kValue + v0 + v] - dot(state[v], key)) * head.beta[j];
+        float delta = (head.v[j * kValue + v0 + v] - gdp_dot(state[v], key)) * head.beta[j];
 #pragma unroll
         for (int i = 0; i < 4; ++i) state[v][i] = fmaf(delta, key[i], state[v][i]);
       }
@@ -241,7 +241,7 @@ __global__ void __launch_bounds__(Threads) scan(int rows, GdpWeights weights, Gd
     for (int i = 0; i < 4; ++i) query[i] = head.qk[0][lane + i * 32];
 #pragma unroll
     for (int v = 0; v < values; ++v) {
-      float y = dot(state[v], query);
+      float y = gdp_dot(state[v], query);
       if (lane == 0) head.readout[v0 + v] = y;
     }
     if (Snapshots || t + 1 == rows) {
@@ -258,8 +258,8 @@ __global__ void __launch_bounds__(Threads) scan(int rows, GdpWeights weights, Gd
       float y1 = head.readout[lane * 2 + 1] * gate1;
       float inv = 1.f / sqrtf(wave_sum(y0 * y0 + y1 * y1) / kValue + kEps);
       float* y = io.output + size_t(t) * io.output_stride + pair;
-      y[0] = y0 * inv * lo(norm);
-      y[1] = y1 * inv * hi(norm);
+      y[0] = y0 * inv * gdp_lo(norm);
+      y[1] = y1 * inv * gdp_hi(norm);
     }
   }
   if constexpr (!Snapshots) {
@@ -338,12 +338,12 @@ __global__ void __launch_bounds__(Threads) residual(float* streams, WideRead a, 
   for (int i = 0; i < pairs; ++i) {
     int col = (tid + i * Threads) * 2;
     uint32_t wa = norm_pair(a.norm, kWideWidth, col);
-    a.output[row + col] = stream_value<Native>(first[2 * i] * ra * lo(wa));
-    a.output[row + col + 1] = stream_value<Native>(first[2 * i + 1] * ra * hi(wa));
+    a.output[row + col] = stream_value<Native>(first[2 * i] * ra * gdp_lo(wa));
+    a.output[row + col + 1] = stream_value<Native>(first[2 * i + 1] * ra * gdp_hi(wa));
     if (two) {
       uint32_t wb = norm_pair(b.norm, kWideWidth, col);
-      b.output[row + col] = stream_value<Native>(second[2 * i] * rb * lo(wb));
-      b.output[row + col + 1] = stream_value<Native>(second[2 * i + 1] * rb * hi(wb));
+      b.output[row + col] = stream_value<Native>(second[2 * i] * rb * gdp_lo(wb));
+      b.output[row + col + 1] = stream_value<Native>(second[2 * i + 1] * rb * gdp_hi(wb));
     }
   }
 }

@@ -54,7 +54,7 @@ __device__ __forceinline__ Short16 ReadBf(const float* x) {
 __device__ __forceinline__ Half16 Unpack16(const uint8_t* p) {
   unsigned pair[2];
   __builtin_memcpy(pair,p,8);
-  Half8 a = Unpack(pair[0]), b = Unpack(pair[1]);
+  NemoHalf8 a = Unpack(pair[0]), b = Unpack(pair[1]);
   return __builtin_shufflevector(a,b,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15);
 }
 
@@ -83,12 +83,12 @@ __device__ __forceinline__ Float8 ExpertMma(Short16 a, Half16 unpacked, unsigned
 // Each wave owns a 16 x 32 tile. The two half waves need replicated input
 // fragments. Fragment row 2*i+half differs from the row used to load A.
 template<int K,int N>
-__global__ void __launch_bounds__(kThreads) ExpertTiles(
+__global__ void __launch_bounds__(kNemoThreads) ExpertTiles(
     ExpertTable table, const Tile* tasks, const int* perm, const float* x, float* y, bool activate) {
   const Tile tile = tasks[blockIdx.y];
   if (!tile.count) return;
   if (tile.expert==kExperts) {
-    for (int i=threadIdx.x;i<tile.count*128;i+=kThreads)
+    for (int i=threadIdx.x;i<tile.count*128;i+=kNemoThreads)
       y[size_t(perm[tile.first+i/128])*N+blockIdx.x*128+i%128]=0;
     return;
   }
@@ -123,7 +123,7 @@ __global__ void __launch_bounds__(kThreads) ExpertTiles(
   }
 }
 
-static __global__ void __launch_bounds__(kThreads) DenseTiles(
+static __global__ void __launch_bounds__(kNemoThreads) DenseTiles(
     const uint16_t* w, const float* x, float* y, int rows, int n, int k, int stride) {
   const int lane = threadIdx.x & 31, r = lane & 15;
   const int row = blockIdx.y*16, col = (blockIdx.x*kWaves + (threadIdx.x>>5))*32 + r;
@@ -179,8 +179,8 @@ inline hipError_t ExpertPrefill(ExpertTable table, const Tile* tiles, const int*
   if (!table || !tiles || !perm || !TileBound(slots) || slots%linear::kTop || !x || !y || (down && activate))
     return hipErrorInvalidValue;
   const dim3 grid((down ? 768 : 4096)/(32*kWaves),TileBound(slots));
-  if (down) ExpertTiles<4096,768><<<grid,kThreads,0,stream>>>(table,tiles,perm,x,y,false);
-  else ExpertTiles<768,4096><<<grid,kThreads,0,stream>>>(table,tiles,perm,x,y,activate);
+  if (down) ExpertTiles<4096,768><<<grid,kNemoThreads,0,stream>>>(table,tiles,perm,x,y,false);
+  else ExpertTiles<768,4096><<<grid,kNemoThreads,0,stream>>>(table,tiles,perm,x,y,activate);
   return hipGetLastError();
 }
 
@@ -188,7 +188,7 @@ inline hipError_t DensePrefill(const uint16_t* w, const float* x, float* y, int 
                                int n, int k, int stride, hipStream_t stream) {
   using namespace linear;
   if (!w || !x || !y || !DenseShape(rows,n,k,stride)) return hipErrorInvalidValue;
-  DenseTiles<<<dim3((n+127)/128,(rows+15)/16),kThreads,0,stream>>>(w,x,y,rows,n,k,stride);
+  DenseTiles<<<dim3((n+127)/128,(rows+15)/16),kNemoThreads,0,stream>>>(w,x,y,rows,n,k,stride);
   return hipGetLastError();
 }
 struct RouteScratch {

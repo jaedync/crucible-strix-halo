@@ -2,7 +2,7 @@
 // Host oracle for the native MXFP8 weight pairs. Do not use the device codec here.
 #pragma once
 
-#include "engine/exl3/safetensors.h"
+#include "../../engine/exl3/safetensors.h"
 
 #include <algorithm>
 #include <array>
@@ -168,7 +168,7 @@ inline std::vector<Pair> Pairs(std::string_view header, uint64_t payload) {
     if (it == tensors.end()) throw std::runtime_error("missing MXFP8 weight");
     const auto& w = it->second;
     if (w.dtype != "BF16" || scale.dtype != "F32" || w.shape.size() != 2 || scale.shape.size() != 2 ||
-        w.shape[0] > 12288 || w.shape[1] > 12288 || w.shape[1] % 32 ||
+        w.shape[0] > (4 * 3072) || w.shape[1] > (4 * 3072) || w.shape[1] % 32 ||
         scale.shape[0] != w.shape[0] || scale.shape[1] != w.shape[1] / 32)
       throw std::runtime_error("invalid MXFP8 weight and scale pair");
     pairs.push_back({key, int(w.shape[0]), int(w.shape[1]), w.begin, scale.begin});

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "measure.h"
 #include "mx8_data.h"
-#include "engine/model/nemochonk/kernels/mxfp8.h"
+#include "../../engine/model/nemochonk/kernels/mxfp8.h"
 
 #include <bit>
 #include <cstring>

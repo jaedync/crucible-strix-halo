@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "measure.h"
-#include "engine/model/nemochonk/kernels/panel.h"
+#include "../../engine/model/nemochonk/kernels/panel.h"
 #include <cstring>
 #include <random>
 
@@ -40,7 +40,7 @@ static void SetInput(float* x, size_t n) {
 }
 
 static void Dense(measure::Timer& timer, const fs::path& root, bool head) {
-  const int k = 3072, n = head ? 262144 : 12288;
+  const int k = 3072, n = head ? 262144 : (4 * 3072);
   const size_t bytes = size_t(n)*k*2;
   Buffer<uint16_t> w(size_t(n)*k);
   const std::string file = head ? "consolidated-00004-of-00004.safetensors" : "consolidated-00001-of-00004.safetensors";
@@ -58,7 +58,7 @@ static void Dense(measure::Timer& timer, const fs::path& root, bool head) {
   for (int rows:{1,4}) {
     timer.Compare(std::string(head ? "head_" : "dense_")+to_string(rows),bytes,2.*k*n*rows,[&](int b) {
       if (b) return DenseDecode(w.ptr,x.ptr,y.ptr,rows,n,k,n,nullptr);
-      linear::DenseKernel<linear::kCold><<<dim3(n/4,rows),linear::kThreads>>>(w.ptr,x.ptr,y.ptr,n,k,n);
+      linear::DenseKernel<linear::kCold><<<dim3(n/4,rows),linear::kNemoThreads>>>(w.ptr,x.ptr,y.ptr,n,k,n);
       return hipGetLastError();
     });
   }

@@ -1,8 +1,8 @@
 // hipcc -std=c++20 -O3 --offload-arch=gfx1151 -I. tests/nemochonk/kernel_gdp.hip -o kernel_gdp
 // ./kernel_gdp [--bench]
 #include "kernel_gdp_ref.h"
-#include "engine/model/nemochonk/kernels/gdp.h"
-#include "bench/nemochonk_kernels/gdp.h"
+#include "../../engine/model/nemochonk/kernels/gdp.h"
+#include "../../bench/nemochonk_kernels/gdp.h"
 
 #include <cstdio>
 #include <cstring>

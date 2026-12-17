@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "kernel_fixture.h"
-#include "engine/model/nemochonk/kernels/panel.h"
+#include "../../engine/model/nemochonk/kernels/panel.h"
 #include <algorithm>
 #include <bit>
 #include <cassert>
