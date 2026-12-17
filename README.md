@@ -13,26 +13,27 @@ It serves OpenAI and Anthropic APIs with exact speculative decoding and a tiered
 
 ## Install and serve
 
-**Install** the release binary and all five model plugins (SHA-256 verified):
+**Install** into `~/crucible` (Flash-Next on `:8790`, SHA-256 verified):
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/jaedync/crucible-strix-halo/main/install.sh | bash
 ```
 
-**Pick and serve** a model by short alias, checkpoint path, or Hugging Face repo:
+**Switch models** (stop `:8790` first; `pull`, `list`, and `setup` also work):
 
 ```sh
+cd ~/crucible
 build/crucible models
 build/crucible serve qwen4
 ```
 
-**Stay current.** Interactive runs check GitHub for releases and offer a verified update:
+**Stay current.** Interactive runs check GitHub releases:
 
 ```sh
 build/crucible update
 ```
 
-**Build from source** with ROCm 10.2:
+**Build from source** (needs system ROCm 10.2):
 
 <!-- results:start clone -->
 ```sh
@@ -55,7 +56,7 @@ curl -sS http://127.0.0.1:8790/v1/chat/completions -H 'Content-Type: application
 
 - **Hardware:** AMD Ryzen AI Max+ 395 (Radeon 8060S, `gfx1151`). Use 96 or 128 GB as shown above.
 - **OS:** Linux x86_64 (`GLIBC >= 2.36`).
-- **ROCm:** Built with ROCm 10.2. `./crucible setup` installs the private ROCm 10.2 runtime.
+- **ROCm:** Release uses private ROCm 10.2 (`./crucible setup`); source needs system ROCm 10.2.
 - **GPU memory:** Two kernel parameters expose unified memory to the GPU ([setup steps](docs/QUICKSTART.md#step-2-let-the-gpu-use-the-memory)).
 - **Disk:** 31 to 125 GB per model or 305 GiB for DeepSeek on NVMe. Reserve up to 200 GiB for KV cache.
 

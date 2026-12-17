@@ -67,7 +67,7 @@ In non-interactive terminals, `--systemd`, or background runs, Crucible prints o
 
 Disable startup checks with any of these settings:
 
-- `--no-update-check` or `--offline`
+- `--no-update-check` (all subcommands) or `--offline` (`serve`, `setup`, and `pull`)
 - `CRUCIBLE_NO_UPDATE_CHECK=1`
 - `CI=1` (or `CI=true`; `CI=0` or `CI=false` keeps checks active)
 - `CRUCIBLE_CONTAINER_OPEN_BIND=1`

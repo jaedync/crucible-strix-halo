@@ -1,6 +1,6 @@
 # DeepSeek-V4.1-Flash (`deepseek_v41`) Plugin Design and 128 GiB UMA Budget
 
-Crucible v0.44.27 ships `libcrucible_deepseekv41.so` as its fifth model plugin.
+Crucible v0.44.27 ships `libcrucible_deepseekv41.so` as its fifth model plugin (see [DEEPSEEK_V41_VISION.md](DEEPSEEK_V41_VISION.md) for v0.45.0 vision and image-aware prefix caching).
 All shapes, equations, tensor inventories, and byte counts come from primary upstream sources:
 
 - `deepseek-ai/DeepSeek-V4.1-Flash-1214`: `config.json`, `inference/model.py`, `inference/engram.py`, `inference/kernel.py`, `inference/convert.py`, and `encoding/encoding.py`.

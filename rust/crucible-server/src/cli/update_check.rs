@@ -345,8 +345,8 @@ pub fn notify_or_prompt_with<R: BufRead, W: Write, F: FnOnce(&str) -> i32>(
     now_secs: u64,
     is_tty: bool,
     is_systemd: bool,
-    reader: &mut R,
-    writer: &mut W,
+    mut reader: R,
+    mut writer: W,
     on_update: F,
 ) -> PromptOutcome {
     let Some(info) = check_for_update_with_now(installed_version, opts, now_secs) else {
@@ -373,8 +373,14 @@ pub fn notify_or_prompt_with<R: BufRead, W: Write, F: FnOnce(&str) -> i32>(
     let _ = writer.flush();
 
     let mut line = String::new();
-    let mut limited = reader.take(64);
-    let read_ok = limited.read_line(&mut line).is_ok();
+    let read_ok = {
+        let mut limited = reader.by_ref().take(64);
+        limited.read_line(&mut line).is_ok()
+    };
+    // Drop reader and writer before invoking `on_update` so `StdinLock` / `StderrLock`
+    // are released before `self_update::run_update` acquires stdin/stderr on the same thread.
+    drop(reader);
+    drop(writer);
     let answer = if read_ok { line.trim().to_ascii_lowercase() } else { String::new() };
     if matches!(answer.as_str(), "y" | "yes") {
         let code = on_update(&info.tag);
@@ -420,17 +426,15 @@ pub fn maybe_prompt_on_cli(
     let opts = UpdateCheckOptions { disabled, offline, ..UpdateCheckOptions::default() };
     let is_tty = allow_prompt && !is_systemd && stdin_stderr_are_tty();
     let stdin = std::io::stdin();
-    let mut reader = stdin.lock();
     let stderr = std::io::stderr();
-    let mut writer = stderr.lock();
     notify_or_prompt_with(
         installed_version,
         &opts,
         now_unix_secs(),
         is_tty,
         is_systemd,
-        &mut reader,
-        &mut writer,
+        stdin.lock(),
+        stderr.lock(),
         |tag| super::self_update::run_update(&["--yes".into(), "--tag".into(), tag.to_string()]),
     )
 }
@@ -651,6 +655,76 @@ mod tests {
         assert_eq!(maybe_prompt_on_cli("0.44.33", false, true, false, true), PromptOutcome::NoneAvailable);
         assert!(process_already_checked());
 
+        let _ = fs::remove_dir_all(cache.parent().unwrap());
+    }
+
+    #[test]
+    fn notify_or_prompt_releases_reader_and_writer_locks_before_on_update() {
+        use std::io::{self, Read};
+        use std::sync::{Mutex, MutexGuard};
+
+        struct LockedReader<'a>(MutexGuard<'a, Cursor<Vec<u8>>>);
+        impl Read for LockedReader<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.0.read(buf)
+            }
+        }
+        impl BufRead for LockedReader<'_> {
+            fn fill_buf(&mut self) -> io::Result<&[u8]> {
+                self.0.fill_buf()
+            }
+            fn consume(&mut self, amt: usize) {
+                self.0.consume(amt);
+            }
+        }
+        struct LockedWriter<'a>(MutexGuard<'a, Vec<u8>>);
+        impl Write for LockedWriter<'_> {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.0.write(buf)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                self.0.flush()
+            }
+        }
+
+        let cache = temp_cache("lock-drop");
+        let t0 = 1_800_000_000u64;
+        write_cache(
+            &cache,
+            &ReleaseInfo {
+                tag: "v0.45.2".into(),
+                version: SemVer::parse("0.45.2").unwrap(),
+                html_url: "https://github.com/jaedync/crucible-strix-halo/releases/tag/v0.45.2".into(),
+                from_cache: false,
+            },
+            t0,
+        );
+        let opts = UpdateCheckOptions {
+            cache_path: Some(cache.clone()),
+            allow_insecure_local: true,
+            ..UpdateCheckOptions::default()
+        };
+        let in_mu = Mutex::new(Cursor::new(b"y\n".to_vec()));
+        let out_mu = Mutex::new(Vec::<u8>::new());
+        let mut reacquired = false;
+        let res = notify_or_prompt_with(
+            "0.45.0",
+            &opts,
+            t0 + 10,
+            true,
+            false,
+            LockedReader(in_mu.lock().unwrap()),
+            LockedWriter(out_mu.lock().unwrap()),
+            |tag| {
+                assert_eq!(tag, "v0.45.2");
+                assert!(in_mu.try_lock().is_ok(), "stdin lock must be released before on_update");
+                assert!(out_mu.try_lock().is_ok(), "stderr lock must be released before on_update");
+                reacquired = true;
+                0
+            },
+        );
+        assert!(reacquired);
+        assert_eq!(res, PromptOutcome::Updated { latest_tag: "v0.45.2".into() });
         let _ = fs::remove_dir_all(cache.parent().unwrap());
     }
 }

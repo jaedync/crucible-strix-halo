@@ -598,6 +598,10 @@ pub fn execute_update<R: BufRead, W: Write>(
     }
 
     if cfg.check_only {
+        if cfg.target_tag.is_some() {
+            say_line(writer, "crucible update: --tag cannot be combined with --check");
+            return EXIT_USAGE;
+        }
         let latest = match update_check::fetch_latest_release(
             &cfg.api_url,
             Duration::from_secs(10),

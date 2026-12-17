@@ -67,7 +67,7 @@ docker run --rm --name crucible \
 | Docker | 29.1.3 |
 | Crucible | v0.32.0, pack 4.05bpw_h6_ng6 |
 
-Other kernels and ROCm versions are not tested.
+Verified on the host, kernel, and ROCm versions listed above.
 
 ## Build
 
@@ -245,5 +245,5 @@ docker run --rm --name crucible \
 
 ## Updates
 
-The unified Rust server makes no outbound update requests at start, and the image sets `CRUCIBLE_NO_UPDATE_CHECK=1` for compatibility.
+The container image sets `CRUCIBLE_NO_UPDATE_CHECK=1` and `CRUCIBLE_CONTAINER_OPEN_BIND=1` to disable the unified server's automatic startup update checks.
 For a new release, pull the new GHCR tag or build the image again with a new `CRUCIBLE_VERSION`. Host `./crucible update` does not apply inside a container image.

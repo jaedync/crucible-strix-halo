@@ -7,7 +7,7 @@ The same text is in the notes of each release on GitHub.
 
 ### DeepSeek-V4.1-Flash multimodal vision and image-aware caching
 
-- Added the 32-layer vision tower and 3x3 spatial aligner for `DeepSeek-V4.1-Flash` (`--vision 1`, `has_vision: true`, zero memory overhead when `--vision 0` is active).
+- Added the 32-layer vision tower and 3x3 spatial aligner for `DeepSeek-V4.1-Flash` (`crucible serve --vision`, internal plugin `--vision 1`, `has_vision: true`, zero memory overhead when vision is off).
 - Supported both dense BF16 vision weights (`tekosML/DeepSeek-V4.1-Flash-1214-EXL3-1.60bpw`) and split EXL3 `K=6` vision weights (`turboderp` `1.68 bpw`).
 - Applied per-token MoE router `bias_vl` selection and Engram `DEAD = -1` masking across image spans, including chunks that cross image boundaries.
 - Added image-aware content-digest prefix and conversation caching so follow-up turns resume past earlier images without re-encoding them.

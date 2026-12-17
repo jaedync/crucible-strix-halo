@@ -52,6 +52,9 @@ pub fn advance_seq_match(pat: &[i64], mut matched: usize, token: i64) -> usize {
     if pat.is_empty() {
         return 0;
     }
+    if matched > pat.len() {
+        matched = pat.len();
+    }
     if matched == 0 {
         return usize::from(token == pat[0]);
     }

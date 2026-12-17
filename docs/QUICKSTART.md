@@ -106,7 +106,7 @@ same install in single steps, for a person or an agent that does not use the scr
 
 ## Fast path: discover, pull, and serve
 
-Use the unified `build/crucible` binary to browse models, pull weights, check local caches, and start serving:
+Use the unified `build/crucible` binary from `~/crucible` (or your source checkout) to browse models, pull weights, check local caches, and start serving. If `install.sh` started a Flash-Next server on port `8790`, stop it or pass `--port` before serving another model:
 
 ```sh
 build/crucible models            # curated models, disk sizes, and host RAM fit (--json for scripts)
@@ -193,7 +193,7 @@ amdgpu.gttsize=126976 ttm.pages_limit=32505856
 ```
 
 The test machine also has `amd_iommu=off`, and the GPU memory (UMA frame buffer) in the firmware setup is set to
-512 MB. We did not test without them.
+512 MB. All reference runs used those two settings.
 
 Add the two parameters to the kernel command line. Keep every parameter that is already there (see `cat /proc/cmdline`),
 and do not add a parameter twice. Where the line is depends on how your system starts:
@@ -261,7 +261,7 @@ Fallback: if `make` stops with `argument facts drift` (another ROCm build), run 
 **Check:**
 
 ```sh
-test -x build/engine/crucible && build/crucible --version   # expect: crucible 0.44.23 or newer
+test -x build/engine/crucible && build/crucible --version   # expect: crucible 0.45.0 or newer
 ```
 
 ## Step 5: download the 4.05 pack
