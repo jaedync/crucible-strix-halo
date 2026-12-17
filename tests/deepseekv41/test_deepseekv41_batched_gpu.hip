@@ -117,11 +117,12 @@ static int ArgmaxRow(const float* p, int n) {
 }
 
 static void CheckLogitsParity(const std::vector<float>& got, const std::vector<float>& ref, bool exact_mode,
-                              const char* tag) {
+                              const char* tag, bool native_fp4 = false) {
   CHECK(got.size() == ref.size());
   if (got.size() != ref.size()) return;
   float max_diff = 0.0f;
   int bit_mismatches = 0;
+  double dot = 0.0, n1 = 0.0, n2 = 0.0;
   for (size_t i = 0; i < got.size(); ++i) {
     if (!std::isfinite(got[i]) || !std::isfinite(ref[i])) {
       std::fprintf(stderr, "FAIL %s: nonfinite logit at idx=%zu\n", tag, i);
@@ -130,15 +131,26 @@ static void CheckLogitsParity(const std::vector<float>& got, const std::vector<f
     }
     max_diff = std::max(max_diff, std::fabs(got[i] - ref[i]));
     if (std::memcmp(&got[i], &ref[i], sizeof(float)) != 0) ++bit_mismatches;
+    dot += static_cast<double>(got[i]) * static_cast<double>(ref[i]);
+    n1 += static_cast<double>(got[i]) * static_cast<double>(got[i]);
+    n2 += static_cast<double>(ref[i]) * static_cast<double>(ref[i]);
   }
+  const double cos_sim = (n1 > 0.0 && n2 > 0.0) ? (dot / std::sqrt(n1 * n2)) : 1.0;
   if (exact_mode) {
     if (bit_mismatches != 0) {
-      std::fprintf(stderr, "FAIL %s (exact): bit_mismatches=%d max_diff=%.3e\n", tag, bit_mismatches, max_diff);
+      std::fprintf(stderr, "FAIL %s (exact): bit_mismatches=%d max_diff=%.3e cos=%.7f\n", tag, bit_mismatches, max_diff,
+                   cos_sim);
+      ++g_failures;
+    }
+  } else if (native_fp4) {
+    // Fast-math GEMM vs solo GEMV 1-ULP differences before FP4 act/KV quant can flip E2M1 quantization buckets.
+    if (max_diff > 3.5e-1f || cos_sim < 0.99) {
+      std::fprintf(stderr, "FAIL %s (fast native): max_diff=%.3e cos=%.7f\n", tag, max_diff, cos_sim);
       ++g_failures;
     }
   } else {
-    if (max_diff > 2e-2f) {
-      std::fprintf(stderr, "FAIL %s (fast): max_diff=%.3e > 2e-2\n", tag, max_diff);
+    if (max_diff > 2e-2f || cos_sim < 0.9995) {
+      std::fprintf(stderr, "FAIL %s (fast): max_diff=%.3e cos=%.7f\n", tag, max_diff, cos_sim);
       ++g_failures;
     }
   }
@@ -171,7 +183,7 @@ static void TestGpuArDecodeParity(DeepseekV41GpuModel& model, const Dsv41DeviceW
                                           mask_ptr, false, nullptr, true);
       const auto b_lg = RunDsv41ForwardTu(model, prompt, bat_st[static_cast<size_t>(b)], false, exact_mode, stream,
                                           mask_ptr, false, nullptr, true);
-      CheckLogitsParity(b_lg, r_lg, exact_mode, "ar_prefill");
+      CheckLogitsParity(b_lg, r_lg, exact_mode, "ar_prefill", native);
       cur_tok[static_cast<size_t>(b)] = ArgmaxRow(r_lg.data(), V);
     }
 
@@ -186,7 +198,7 @@ static void TestGpuArDecodeParity(DeepseekV41GpuModel& model, const Dsv41DeviceW
       for (int b = 0; b < C; ++b) {
         const auto ref_out = RunDsv41ForwardTu(model, {cur_tok[static_cast<size_t>(b)]}, ref_st[static_cast<size_t>(b)],
                                                false, exact_mode, stream);
-        CheckLogitsParity(bat_out[static_cast<size_t>(b)], ref_out, exact_mode, label);
+        CheckLogitsParity(bat_out[static_cast<size_t>(b)], ref_out, exact_mode, label, native);
         CHECK(bat_st[static_cast<size_t>(b)].pos == ref_st[static_cast<size_t>(b)].pos);
         cur_tok[static_cast<size_t>(b)] = ArgmaxRow(ref_out.data(), V);
       }
@@ -224,7 +236,7 @@ static void TestGpuDsparkVerifyRollbackParity(DeepseekV41GpuModel& model, const 
       const auto b_lg =
           RunDsv41ForwardTu(model, prompt, bat_st[static_cast<size_t>(b)], false, exact_mode, stream, nullptr, true);
       RunDsv41UpdateDsparkKvTu(model, bat_st[static_cast<size_t>(b)], prompt_lens[b], exact_mode, stream);
-      CheckLogitsParity(b_lg, r_lg, exact_mode, "dspark_prefill");
+      CheckLogitsParity(b_lg, r_lg, exact_mode, "dspark_prefill", native);
 
       // Generate ground-truth solo AR sequence on a separate copy state.
       Dsv41DeviceState oracle;
@@ -297,7 +309,8 @@ static void TestGpuDsparkVerifyRollbackParity(DeepseekV41GpuModel& model, const 
       for (int i = 0; i < keep; ++i) {
         std::vector<float> got(vlogits[static_cast<size_t>(b)].begin() + static_cast<ptrdiff_t>(i * V),
                                vlogits[static_cast<size_t>(b)].begin() + static_cast<ptrdiff_t>((i + 1) * V));
-        CheckLogitsParity(got, ar_logits[static_cast<size_t>(b)][static_cast<size_t>(i)], exact_mode, "verify_row");
+        CheckLogitsParity(got, ar_logits[static_cast<size_t>(b)][static_cast<size_t>(i)], exact_mode, "verify_row",
+                          native);
       }
       RunDsv41RestoreVerifyStepTu(model, bat_st[static_cast<size_t>(b)], rbs[static_cast<size_t>(b)], keep, stream);
       CHECK(bat_st[static_cast<size_t>(b)].pos == prompt_lens[b] + keep);
@@ -340,7 +353,7 @@ static void TestGpuDsparkVerifyRollbackParity(DeepseekV41GpuModel& model, const 
       for (int b = 0; b < C; ++b) {
         const size_t idx = static_cast<size_t>(keep_steps[static_cast<size_t>(b)] + step);
         CheckLogitsParity(lg_b[static_cast<size_t>(b)], ar_logits[static_cast<size_t>(b)][idx], exact_mode,
-                          "post_rollback_ar");
+                          "post_rollback_ar", native);
       }
     }
   }
@@ -377,7 +390,7 @@ static void TestGpuMixedRouteAndLengthParity(DeepseekV41GpuModel& model, const D
     const auto ref_out = RunDsv41ForwardTu(model, slots[static_cast<size_t>(b)].input_ids, ref_st[static_cast<size_t>(b)],
                                            /*full_logits=*/true, exact_mode, stream, nullptr, false, nullptr, true,
                                            crucible::HeadScreenHint::kExact, 0, routes[b]);
-    CheckLogitsParity(bat_out[static_cast<size_t>(b)], ref_out, exact_mode, label);
+    CheckLogitsParity(bat_out[static_cast<size_t>(b)], ref_out, exact_mode, label, native);
   }
   std::printf("  [OK] %s GPU mixed-route + mixed AR/DSpark batch parity (exact=%d)\n", label, exact_mode ? 1 : 0);
 }
@@ -417,7 +430,7 @@ static void TestPluginServeMixedC4(const std::string& so_path, const fs::path& c
   const std::string reqs[4] = {
       R"({"ids":[7,13,19,29,37,41,43],"max_tokens":10,"spec":0,"default_stop":false,"temperature":0.0})",
       R"({"ids":[11,17,23,31,47,53,59,61,67,71],"max_tokens":12,"spec":5,"default_stop":false,"temperature":0.7,"top_k":16,"top_p":0.9,"seed":777})",
-      R"({"ids":[5,9,15,21,27,33,39,45,51,57,63,69,75],"max_tokens":12,"spec":4,"default_stop":false,"temperature":0.0,"think_start":1,"think_end_id":3,"think_moe_top_k":6,"think_moe_alpha_norm":1})",
+      R"({"ids":[5,9,15,21,27,33,39,45,51,57,63,69,75],"max_tokens":12,"spec":4,"default_stop":false,"temperature":0.0,"in_thinking":1,"think_end_id":3,"think_moe_top_k":6,"think_moe_alpha_norm":1})",
       R"({"ids":[6,12,18,24,30,36,42,48,54,60,66,72,78,84,90,96],"max_tokens":10,"spec":3,"default_stop":false,"temperature":0.6,"top_k":20,"repetition_penalty":1.1,"seed":999})",
   };
 
@@ -445,7 +458,8 @@ static void TestPluginServeMixedC4(const std::string& so_path, const fs::path& c
     if (!batched) {
       for (int b = 0; b < 4; ++b) {
         const std::string rid = std::to_string(b + 1);
-        (void)send(R"({"op":"open","request_id":)" + rid + R"(,"request":)" + reqs[b] + "}");
+        const auto open_lines = send(R"({"op":"open","request_id":)" + rid + R"(,"request":)" + reqs[b] + "}");
+        CHECK(!open_lines.empty() && open_lines.front().find("\"event\":\"opened\"") != std::string::npos);
         bool done = false;
         auto eat = [&](const std::vector<std::string>& lines) {
           for (const auto& l : lines) {
@@ -481,7 +495,8 @@ static void TestPluginServeMixedC4(const std::string& so_path, const fs::path& c
       };
       for (int b = 0; b < 4; ++b) {
         const std::string rid = std::to_string(b + 1);
-        (void)send(R"({"op":"open","request_id":)" + rid + R"(,"request":)" + reqs[b] + "}");
+        const auto open_lines = send(R"({"op":"open","request_id":)" + rid + R"(,"request":)" + reqs[b] + "}");
+        CHECK(!open_lines.empty() && open_lines.front().find("\"event\":\"opened\"") != std::string::npos);
         eat(send(R"({"op":"prefill","request_id":)" + rid + "}"));
       }
       int guard = 0;
