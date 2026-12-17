@@ -290,10 +290,10 @@ fn hy4_start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Family, Ear
             args.set("model_name", Arg::Str("nemochonk-nano-95b-a7b-preview".into()));
         }
         args.set("ctx", Arg::Int(ctx));
-        args.set("conversation_cache_mib", Arg::Int(0));
+        if args.int("conversation_cache_mib").is_none() {
+            args.set("conversation_cache_mib", Arg::Int(super::nemochonk::DEFAULT_CACHE_MIB));
+        }
         args.set("prefill", Arg::Int(super::nemochonk::PREFILL));
-        // Explicit zero is equivalent to omission. Generic slot controls otherwise require replay.
-        args.set("slot_resume", Arg::None);
         args.set("slot_checkpoints", Arg::None);
         family.native_positions = super::nemochonk::MAX_CONTEXT;
         family.model = ModelFamily::NemoChonk;

@@ -200,7 +200,7 @@ pub fn plan(o: &BatchOptions) -> SchedResult<Plan> {
         add(&["--session-replay", "1"]);
     }
     if let Some(v) = o.slot_resume {
-        if !binary(Some(v)) || !o.session_replay {
+        if !binary(Some(v)) || (!o.session_replay && !crate::cli::nemochonk::is_nano(Path::new(&o.checkpoint))) {
             return bad("Slot resume is 0 or 1 and needs session replay.");
         }
         add(&["--slot-resume", &v.to_string()]);

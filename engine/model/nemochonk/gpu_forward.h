@@ -1,8 +1,10 @@
 #pragma once
+#include "model.h"
 #include "weights.h"
 #include "ops.h"
 #include "kernels/dsa.h"
 #include "../../layers/numerics.h"
+#include "../../layers/keyed_noise.h"
 
 namespace crucible::nemochonk::gpu {
 namespace k = kernels;
@@ -31,6 +33,7 @@ struct Scratch {
     AttentionScratch attention;
     float expert_out[kChunk*kTop*kLatent];
     float draft_logits[kVocab];
+    Packet packets[kMaxVerify];
   };
   int perm[kTop*kChunk], ordinal[kTop*kChunk];
   k::Tile tiles[kTop*kChunk];  // At most one descriptor per route.
@@ -41,8 +44,9 @@ struct Scratch {
 
 // The same tree selects a block winner and the final token. Ties use the
 // first vocabulary position, independent of the order of blocks and waves.
-template<bool Final,bool Target=false>
-__global__ void Argmax(const float* scores, const int* ids, float* maxima, int* winners) {
+template<bool Final,bool Target=false,bool Sample=false>
+__global__ void Argmax(const float* scores, const int* ids, float* maxima, int* winners,
+                       Race race={}, int position=0) {
   __shared__ float values[8];
   __shared__ int indices[8];
   int t = threadIdx.x;
@@ -54,6 +58,12 @@ __global__ void Argmax(const float* scores, const int* ids, float* maxima, int* 
     int id = Final ? ids[base+i] : i;
     float value = scores[i];
     if constexpr (Target) value=isnan(value) ? INFINITY : value;
+    if constexpr (Sample) {
+      const double delta = double(value)-scores[*ids];
+      if (delta<race.margin) continue;
+      const double u = sampling::KeyedUniform(race.seed,position,id);
+      value = float(delta/race.temperature-log(-log(u)));
+    }
     if (value>best || (value==best && id<index)) { best=value; index=id; }
   }
   for (int round=0;round<2;++round) {
@@ -77,15 +87,38 @@ __global__ void Argmax(const float* scores, const int* ids, float* maxima, int* 
   }
 }
 
-inline void Select(Scratch* a, const float* logits, int* token) {
+inline void Select(Scratch* a, const float* logits, int* token, Race race={}, int position=0) {
   Argmax<false><<<kCandidates,256>>>(logits,nullptr,a->maxima,a->winners);
   Argmax<true><<<1,256>>>(a->maxima,a->winners,nullptr,token);
+  if (race.temperature>0) {
+    Argmax<false,false,true><<<kCandidates,256>>>(logits,token,a->maxima,a->winners,race,position);
+    Argmax<true><<<1,256>>>(a->maxima,a->winners,nullptr,token);
+  }
 }
 
-inline void SelectTarget(Scratch* a, const float* logits, int rows, int* ids) {
+// A packet includes all ties at the conservative threshold. Overflow,
+// nonfinite peaks and empty packets fall back to the full target row.
+__global__ void Gather(const float* logits, const int* winners, Packet* packets, double margin) {
+  const int row = blockIdx.y;
+  const int winner = winners[row];
+  if (winner<0) return;
+  logits += row*kVocab;
+  const double peak = logits[winner];
+  for (int i=blockIdx.x*256+threadIdx.x;i<kVocab;i+=gridDim.x*256) {
+    if (double(logits[i])-peak<margin) continue;
+    int slot = atomicAdd(&packets[row].count,1);
+    if (slot<Packet::capacity) packets[row].items[slot]={i,logits[i]};
+  }
+}
+
+inline void SelectTarget(Scratch* a, const float* logits, int rows, int* ids, Packet* packets=nullptr, Race race={}) {
   Argmax<false,true><<<dim3(kCandidates,rows),256>>>(logits,nullptr,a->maxima,a->winners);
   Argmax<true,true><<<dim3(1,rows),256>>>(a->maxima,a->winners,nullptr,a->target);
-  Buffer::Fetch(ids,a->target,rows*sizeof(int));
+  if (race.temperature>0) {
+    HIP_OK(hipMemsetAsync(a->packets,0,rows*sizeof(Packet),0));
+    Gather<<<dim3(kCandidates,rows),256>>>(logits,a->target,a->packets,race.margin);
+    Buffer::Fetch(packets,a->packets,rows*sizeof(Packet));
+  } else Buffer::Fetch(ids,a->target,rows*sizeof(int));
 }
 
 inline int Winner(Scratch* a, const float* logits) {
@@ -130,9 +163,9 @@ inline k::GdpState State(uint8_t* base, int layer, bool snapshot) {
 }
 
 inline void Experts(Scratch* a, k::ExpertTable table, const int* ids, float* down, float* mid,
-                    float* out, int m, bool exact) {
+                    float* out, int m, bool exact, bool prefill) {
   const int slots = m*kTop;
-  const bool grouped = m>kMaxVerify && !exact;
+  const bool grouped = (prefill || m>kMaxVerify) && !exact;
   HIP_OK(k::PrepareInput(down,down,m*kLatent,true,nullptr));
   if (grouped) {
     HIP_OK(k::GroupRoutes(ids,slots,a->tiles,a->perm,a->ordinal,nullptr));
@@ -186,13 +219,23 @@ class Cache {
     rows_.Allocate(size_t(capacity)*(draft ? sizeof(k::DsaDraftRow) : sizeof(k::DsaKvRow)));
     index_.Allocate(((capacity+63)/64)*sizeof(k::DsaIndexPage));
   }
+  template<class Copy> void Transfer(size_t n, bool draft, Copy copy) {
+    copy(rows_.Data(),n*(draft ? sizeof(k::DsaDraftRow) : sizeof(k::DsaKvRow)));
+    if (n/64) copy(index_.Data(),n/64*sizeof(k::DsaIndexPage));
+    if (n%64) {
+      // The scales follow all 64 keys. Omit unused slots from other requests.
+      auto& tail = Pages()[n/64];
+      copy(tail.k,n%64*sizeof(tail.k[0]));
+      copy(tail.scale,n%64*sizeof(float));
+    }
+  }
   void StoreDraft(const float* key, const float* value, const float* ik, int pos, int m) {
     PackDraft<<<m,256>>>(key,value,Draft()+pos);
     k::dsa_detail::pack_index<><<<m,160>>>(nullptr,ik,nullptr,nullptr,Pages(),pos);
   }
   void Attend(AttentionScratch* a, const float* q, const float* key, const float* value,
               const float* iq, const float* ik, const float* iw, float* out,
-              int pos, int m, bool draft, bool exact) {
+              int pos, int m, bool draft, bool exact, bool prefill=false) {
     if (draft) PackDraft<<<m,256>>>(key,value,Draft()+pos);
     else HIP_OK(k::launch_dsa_pack_kv(key,value,Target()+pos,m,nullptr));
     const int context = pos+m, count = std::min(context,k::kDsaTopK);
@@ -200,7 +243,8 @@ class Cache {
     else HIP_OK(k::launch_dsa_pack_index(iq,ik,iw,a->queries,Pages(),m,pos,nullptr));
     // Keep the reduction identical across verify widths. Limit temporary
     // scores at 1M to eight queries, independent of the prefill chunk size.
-    const int splits = exact || m<=kMaxVerify ? AttentionScratch::kSplits : 2;
+    const bool panel = !exact && (prefill || m>kMaxVerify);
+    const int splits = panel ? 2 : AttentionScratch::kSplits;
     const int limit = std::min(AttentionScratch::kScoreCount/context,8*AttentionScratch::kSplits/splits);
     for (int r=0;r<m;r+=limit) {
       k::DsaBatch batch{std::min(limit,m-r),context,pos+r};
@@ -215,7 +259,7 @@ class Cache {
                                          a->partials,sizeof(a->partials),nullptr));
       };
       if (draft) attend(Draft());
-      else if (exact || m<=kMaxVerify) attend(Target());
+      else if (!panel) attend(Target());
       else attend.template operator()<true>(Target());
     }
   }

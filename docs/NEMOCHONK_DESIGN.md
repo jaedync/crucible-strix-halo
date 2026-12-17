@@ -108,7 +108,28 @@ The three draft steps reuse `mtp_layers.0.` with a single residual stream. The e
 Project `[RMS_e(embedding[t+1]), RMS_h(hidden[t])]` in that order. Use the final normalized target hidden state for the first step.
 Add sparse attention on the normalized input. Add the shortcut MoE and shared FFN. Apply `mtp_norm` before feedback and logits.
 Use BF16 for draft KV and FP8 for its index. Commit only tokens from the target distribution.
-On rejection, restore the saved GDP bytes and replay the accepted input prefix. Reset cache visibility by position, not by inverse arithmetic.
+On rejection, the GPU commits the GDP snapshot at the last accepted input. The CPU restores its saved GDP bytes and replays those inputs.
+The committed length limits KV visibility.
+
+The server uses MTP-3 by default. Use `--mtp-window 0` at startup or send `"spec": 0` in a request to disable it.
+For the vendor sampler, the target and draft use the same random key for each seed, absolute position and token ID.
+The target selects the largest `p_i / (-log U_i)` after filtering. Independent exponential clocks with rates `p_i` give each ID probability `p_i`.
+The verifier emits that draw even on a mismatch. The draft changes only the number of rows that the verifier can commit.
+
+## Prefix reuse
+
+The server reserves 2,048 MiB for host snapshots by default. Set `--conversation-cache-mib 0` to disable them.
+With replay enabled, the slot also keeps its committed prefix. Set `--slot-resume 0` to use only host snapshots.
+Each lookup checks the tenant and every prefix ID. A bypass skips reads and writes. A refresh skips reads.
+
+The host stores the prefix before the first user instruction and the full prompt. The slot also retains committed output IDs.
+The last emitted ID still needs a forward pass. A complete prompt hit needs only the output head.
+Each host snapshot contains the GDP bank, the final hidden row, target KV, draft KV, index keys and token IDs.
+The draft has one fewer row than the target because each row uses the next input.
+
+The default GPU path uses different reductions for prompt and decode rows. It saves the prompt bank in unused decode workspace.
+At completion it recomputes only the committed output rows with prompt reductions. Exact mode reuses the decode state directly.
+Run `bin/nemochonk_cache_gpu CHECKPOINT` in each mode to compare all logits with cold requests.
 
 ## Tekken and chat
 

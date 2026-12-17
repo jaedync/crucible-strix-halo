@@ -36,7 +36,7 @@ Settings ParseArgs(const ServeConfig& config) {
   load.context = kContextLimit;
   load.prefill_rows = kGrid;
   session.fit = true;
-  session.slot_resume = false;
+  bool replay = false;
   std::set<std::string_view> seen;
   for (size_t i = 0; i < config.args.size(); ++i) {
     const auto& flag = config.args[i];
@@ -61,9 +61,17 @@ Settings ParseArgs(const ServeConfig& config) {
     } else if (flag == "--host-reserve-mib") {
       session.host_reserve_mib = ServeNumber<int>(value);
       CheckHostReserve(session.host_reserve_mib);
+    } else if (flag == "--conversation-cache-mib") {
+      session.cache_mib = ServeNumber<int>(value);
+      if (session.cache_mib < 0 || session.cache_mib > kServeMaxCacheMib)
+        throw std::runtime_error("--conversation-cache-mib must be in [0,131072]");
+    } else if (flag == "--slot-resume" || flag == "--session-replay") {
+      const int on = ServeNumber<int>(value);
+      if (on != 0 && on != 1) throw std::runtime_error(flag + " must be 0 or 1");
+      if (flag == "--slot-resume") session.slot_resume = on;
+      else replay = on;
     } else if (flag == "--vision" || flag == "--short-streams" || flag == "--short-ctx" ||
-               flag == "--conversation-cache-mib" || flag == "--session-replay" || flag == "--slot-checkpoints" ||
-               flag == "--slot-resume") {
+               flag == "--slot-checkpoints") {
       if (ServeNumber<int>(value) != 0) throw std::runtime_error("NemoChonk supports only " + flag + " 0");
     } else {
       throw std::runtime_error("unsupported serve flag: " + flag);
@@ -71,7 +79,9 @@ Settings ParseArgs(const ServeConfig& config) {
   }
   if (!seen.contains("--streams")) throw std::runtime_error("batch-v1 requires --streams 1");
   if (seen.contains("--no-mtp")) load.mtp_window = 0;
-  load.host_reserve_mib = session.host_reserve_mib;
+  if (replay && !session.cache_mib) throw std::runtime_error("session replay needs --conversation-cache-mib");
+  if (!seen.contains("--slot-resume")) session.slot_resume = replay;
+  load.host_reserve_mib = session.host_reserve_mib + session.cache_mib;
   session.slot_contexts = {load.context};
   return settings;
 }

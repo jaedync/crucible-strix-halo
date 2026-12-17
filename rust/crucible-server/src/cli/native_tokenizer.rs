@@ -726,8 +726,11 @@ impl HeadTokenizer for NativeTokenizer {
 impl Tokenizer for NativeTokenizer {
     fn has(&self, name: &str) -> bool {
         if self.flag("nemochonk") {
-            // v15 generates its own channel markers. This single-slot plugin has no replay cache.
-            return matches!(name, "render_prompt" | "think_end_id" | "tool_start_id" | "tool_end_id");
+            // v15 generates its own channel markers.
+            return matches!(
+                name,
+                "render_prompt" | "cache_prefix_tokens" | "think_end_id" | "tool_start_id" | "tool_end_id"
+            );
         }
         // Inkling uses separate messages for reasoning and text. Injecting a Qwen
         // </think> continuation would put an ordinary string into its generation.
@@ -1044,6 +1047,10 @@ impl Tokenizer for NativeTokenizer {
     fn cache_prefix_tokens(&self, request: &Request, ids: &[i64]) -> Res<Value> {
         if request.kind != "chat" {
             return Ok(Value::Int(0));
+        }
+        if self.flag("nemochonk") {
+            // The first [INST] follows the system, tools and model settings. Text IDs start at 1000.
+            return Ok(Value::Int(ids.iter().position(|&id| id == 3).unwrap_or(0) as i64));
         }
         let mut prefix = self.encode_chat_ids(request, false, None)?;
         if !request.images.is_empty() {

@@ -131,9 +131,8 @@ impl ModelFamily {
             }
         }
         if self == Self::NemoChonk {
-            // Native MTP-3 is opt-in per request.
-            settings.set("spec", Field::Num(Num::Int(0)));
             let max_spec = if args.int("mtp_window") == Some(0) { 0 } else { 3 };
+            settings.set("spec", Field::Num(Num::Int(max_spec)));
             settings.set("max_spec", Field::Num(Num::Int(max_spec)));
         }
         if self == Self::Hy4 {
@@ -403,7 +402,7 @@ mod tests {
             args.set("mtp_window", Arg::Int(window));
             let d = ModelFamily::NemoChonk.defaults(&checkpoint, &args, Field::Max).unwrap().native();
             assert_eq!((d.temperature, d.top_p, d.min_p), (1.0, 1.0, 0.005));
-            assert_eq!((d.spec, d.max_spec), (0, max_spec));
+            assert_eq!((d.spec, d.max_spec), (max_spec, max_spec));
         }
     }
 

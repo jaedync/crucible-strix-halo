@@ -469,6 +469,7 @@ engine/model/nemochonk/gdp.hip	engine/model/nemochonk/gdp.hip	model/nemochonk	GD
 engine/model/nemochonk/dsa.h	engine/model/nemochonk/dsa.h	model/nemochonk	Sparse MQA reference and cache layout.	Tests: tests/nemochonk/.
 engine/model/nemochonk/dsa.hip	engine/model/nemochonk/dsa.hip	model/nemochonk	FP8 index and sparse MQA kernels.	Tests: tests/nemochonk/.
 engine/ffi/nemochonk_backend.h	engine/ffi/nemochonk_backend.h	ffi	Sampling, verification and session lifecycle.	Tests: tests/nemochonk/.
+engine/ffi/nemochonk_cache.h	engine/ffi/nemochonk_cache.h	ffi	Tenant-scoped live slot and host snapshots.	Tests: tests/nemochonk/.
 engine/ffi/nemochonk_backend.cc	engine/ffi/nemochonk_backend.cc	ffi	Model loader and engine binding.	Tests: tests/nemochonk/.
 engine/ffi/nemochonk_serve.cc	engine/ffi/nemochonk_serve.cc	ffi	Single-stream batch-v1 protocol.	Tests: tests/nemochonk/.
 engine/model/nemochonk/kernels/README.md	engine/model/nemochonk/kernels/README.md	model/nemochonk/kernels	Module charter for NemoChonk Wave32 HIP kernels.	

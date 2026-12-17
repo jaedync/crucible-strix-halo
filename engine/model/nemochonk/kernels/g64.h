@@ -153,7 +153,7 @@ inline hipError_t Draft(Matrix a,const float* x,float* y) {
 }
 
 template<bool Round>
-inline hipError_t Project(Matrix a,const float* x,float* y,int rows) {
+inline hipError_t Project(Matrix a,const float* x,float* y,int rows,bool prefill=false) {
   constexpr int threads=linear::kNemoThreads;
   const unsigned blocks=(a.n+linear::kWaves-1)/linear::kWaves;
   auto launch=[&]<int R>() {
@@ -161,7 +161,7 @@ inline hipError_t Project(Matrix a,const float* x,float* y,int rows) {
     else if (a.k==4096) Q8G64Decode<R,Round,4096><<<blocks,threads>>>(a,x,y);
     else Q8G64Decode<R,Round,0><<<blocks,threads>>>(a,x,y);
   };
-  switch (rows) {
+  switch (prefill ? 0 : rows) {
     case 1: launch.template operator()<1>(); break;
     case 2: launch.template operator()<2>(); break;
     case 3: launch.template operator()<3>(); break;

@@ -1,8 +1,9 @@
 #pragma once
-#include "backend.h"
+#include "nemochonk_cache.h"
 #include "../model/nemochonk/model.h"
 #include "../model/nemochonk/schema.h"
 #include "../runtime/sampling_penalty.h"
+#include "../serve/serve_settings.h"
 #include "../gfx1151/runtime_memory_policy.h"
 #ifdef __HIPCC__
 #include "../runtime/batch_admission.h"
@@ -23,7 +24,8 @@ class NemoSession final : public ffi::SessionBackend {
   using Events = ffi::Events;
   using Event = ffi::Event;
  public:
-  NemoSession(Model& model, int capacity, bool draft) : model_(model), capacity_(capacity), draft_(draft) {}
+  NemoSession(Model& model, int capacity, bool draft, int cache_mib=0, bool resume=false)
+      : model_(model), cache_(model,cache_mib,resume,draft), capacity_(capacity), draft_(draft) {}
   ffi::SessionInfo Info() const override { return {1,capacity_,model_.PassRows()}; }
   bool Poisoned() const override { return poisoned_; }
   void Settle() override {
@@ -31,8 +33,7 @@ class NemoSession final : public ffi::SessionBackend {
   }
   void Close(uint64_t id) override {
     Check(id_ == id && id, "unknown request");
-    Settle();
-    id_ = 0;
+    Guard([&] { Release(); return Events{}; });
   }
   Events Open(uint64_t id, const ffi::OpenRequest& r) override {
     CheckHealthy();
@@ -44,6 +45,8 @@ class NemoSession final : public ffi::SessionBackend {
     Check(std::all_of(r.ids.begin(), r.ids.end(), Valid) &&
           std::all_of(r.stop_ids.begin(), r.stop_ids.end(), Valid), "invalid token ID");
     Check(r.spec >= 0 && r.spec <= 3 && (!r.spec || draft_), "MTP depth must be enabled and at most three");
+    Check(r.cache_control=="auto" || r.cache_control=="refresh" || r.cache_control=="bypass", "invalid cache policy");
+    Check(r.cache_prefix_tokens >= 0 && size_t(r.cache_prefix_tokens) <= r.ids.size(), "invalid cache prefix");
     Check(!r.ablate && !r.constraint && !r.lookup && !r.phases.think_moe_top_k,
           "unsupported request option");
     Check(r.top_logprobs >= 0 && r.top_logprobs <= kMaxTopLogprobs, "invalid logprob count");
@@ -63,9 +66,22 @@ class NemoSession final : public ffi::SessionBackend {
     progress_.slot_generation = ++generation_;
     progress_.request_id = id;
     progress_.kind = CRUCIBLE_EVENT_OPENED;
-    id_ = id;
-    cursor_ = 0;
-    return {progress_};
+    return Guard([&]() -> Events {
+      auto start = Clock::now();
+      // The compact path needs one unpenalized min-p filter for every row.
+      // Other policies keep the full target sampler, including phase changes.
+      Race race{};
+      if (o.temperature>0 && o.top_k==0 && o.top_p==1 && o.min_p>0 && !o.Penalized() && !r.phases.HasSampling()) {
+        // Round outward. The host repeats the exact min-p comparison.
+        race = {o.temperature,o.temperature*(std::log(o.min_p)-1e-6),o.seed};
+      }
+      model_.SetRace(race);
+      cursor_ = cache_.Open(r);
+      progress_.cached_tokens = cursor_;
+      if (cursor_) progress_.restore_seconds = Seconds(start);
+      id_ = id;
+      return {progress_};
+    });
   }
   Events PrefillBatch(const std::vector<uint64_t>& ids) override {
     // Validate the entire batch before changing state or producing a completion.
@@ -79,11 +95,14 @@ class NemoSession final : public ffi::SessionBackend {
       auto start = Clock::now();
       if (!cursor_) model_.Reset();
       auto prompt = std::span<const int>(request_.ids);
-      int n = std::min(model_.PassRows(), int(prompt.size()) - cursor_);
-      auto chunk = prompt.subspan(cursor_,n);
-      bool final = cursor_ + n == int(prompt.size());
-      model_.Target(chunk,cursor_, final && request_.max_tokens ? 1 : 0);
-      Commit(chunk);
+      // A cache boundary can fall inside a native pass. Keep the externally
+      // reported cursor unchanged by finishing both pieces in this call.
+      const int end = std::min(cursor_ + model_.PassRows(),int(prompt.size()));
+      const bool final = end == int(prompt.size());
+      const int prefix = request_.cache_prefix_tokens;
+      if (cache_.Host() && cursor_ < prefix && prefix < end) PrefillTo(prompt,prefix,false);
+      PrefillTo(prompt,end,final);
+      if (final && cache_.Live() && request_.max_tokens>1) model_.SavePrompt();
       Events out;
       if (final && request_.max_tokens) Emit(out,0);
       progress_.prefill_seconds += Seconds(start);
@@ -110,9 +129,38 @@ class NemoSession final : public ffi::SessionBackend {
     CheckHealthy();
     try { return run(); } catch (...) { poisoned_ = true; throw; }
   }
-  void Commit(std::span<const int> ids) {
-    model_.Commit(ids,cursor_,request_.spec > 0);
-    cursor_ += int(ids.size());
+  void PrefillTo(std::span<const int> prompt, int end, bool final) {
+    if (cursor_ < end) {
+      auto chunk = prompt.subspan(cursor_,end-cursor_);
+      // A later request can enable MTP on a prefix produced with spec=0.
+      model_.Prefill(chunk,cursor_,final && request_.max_tokens ? 1 : 0,
+                     draft_ && (request_.spec || cache_.Host() || cache_.Live()));
+      cache_.Append(chunk);
+      cursor_ = end;
+    } else if (request_.max_tokens) model_.Readout();
+    if (cache_.Host() && (final || end==request_.cache_prefix_tokens)) {
+      auto start = Clock::now();
+      cache_.Capture(prompt.first(end),request_.cache_control=="refresh");
+      progress_.capture_seconds += Seconds(start);
+    }
+  }
+  void Release() {
+    const auto start = Clock::now();
+    cache_.Finish(request_.ids.size());
+    model_.Synchronize();
+    if (cache_.Live() && size_t(cursor_)>request_.ids.size()) progress_.capture_seconds += Seconds(start);
+    id_ = 0;
+  }
+  int Draw(int row, const sampling::Options& active) {
+    const auto position = request_.ids.size()+progress_.completion_tokens;
+    const Packet* p = model_.Candidates(row);
+    if (p && p->count>0 && p->count<=Packet::capacity) {
+      std::vector<sampling::Candidate> candidates;
+      candidates.reserve(p->count);
+      for (int i=0;i<p->count;++i) candidates.push_back({p->items[i].id,p->items[i].value});
+      return sampling::FromCandidates(std::move(candidates),active).KeyedSample(active.seed,position);
+    }
+    return sampling::Draw(model_.Logits(row),active,history_,position);
   }
   void Emit(Events& out, int row) {
     const auto& active = request_.phases.Active(options_,phase_.phase);
@@ -122,7 +170,7 @@ class NemoSession final : public ffi::SessionBackend {
       sampling::RequireFiniteHeadIds(greedy.subspan(row,1));
       last_ = greedy[row];
     } else {
-      last_ = sampling::Draw(model_.Logits(row),active,history_,request_.ids.size()+progress_.completion_tokens);
+      last_ = Draw(row,active);
     }
     if (history_.Active()) history_.Add(last_);
     phase_ = request_.phases.Step(phase_,last_);
@@ -138,11 +186,10 @@ class NemoSession final : public ffi::SessionBackend {
   }
   void Finish(Events& out) {
     if (!progress_.stopped && progress_.completion_tokens < uint64_t(request_.max_tokens)) return;
-    // An MTP cache write can still be in flight after the final target logit download.
-    model_.Synchronize();
+    Release();
+    progress_.cache_bytes = cache_.Bytes();
     progress_.kind = CRUCIBLE_EVENT_DONE;
     out.push_back(progress_);
-    id_ = 0;
   }
   Events Decode(const std::vector<uint64_t>& ids, int depth) {
     Check(id_ && ids.size() == 1 && ids[0] == id_ && progress_.completion_tokens, "invalid decode");
@@ -169,13 +216,16 @@ class NemoSession final : public ffi::SessionBackend {
       if (int(input.size()) <= depth) {
         model_.Rollback(input,cursor_);
       }
-      Commit(input);
+      model_.Commit(input,cursor_,draft_ && (request_.spec || cache_.Live()));
+      cache_.Append(input);
+      cursor_ += int(input.size());
       progress_.decode_seconds += Seconds(start);
       Finish(out);
       return out;
     });
   }
   Model& model_;
+  PrefixCache cache_;
   int capacity_, cursor_ = 0, last_ = 0;
   bool draft_, poisoned_ = false;
   uint64_t id_ = 0, generation_ = 0;
@@ -210,11 +260,13 @@ template<class Network> class NemoEngine final : public ffi::EngineBackend {
   ffi::EngineInfo Info() const override { return {kVocab,context_,kPrefillGrid,2,72,kWidth}; }
   std::unique_ptr<ffi::SessionBackend> CreateSession(const ffi::SessionConfig& cfg) override {
     if (created_) throw ffi::Failure(CRUCIBLE_E_BUSY,"reload the engine before creating another session");
+    if (cfg.cache_mib < 0 || cfg.cache_mib > kServeMaxCacheMib)
+      throw ffi::Failure(CRUCIBLE_E_REFUSED,"invalid conversation cache budget");
     if (cfg.slots != 1 || cfg.slot_contexts.size() > 1)
       throw ffi::Failure(CRUCIBLE_E_REFUSED,"NemoChonk supports one stream");
     const int cap = cfg.slot_contexts.empty() ? context_ : cfg.slot_contexts[0];
     if (cap < 1 || cap > context_) throw ffi::Failure(CRUCIBLE_E_REFUSED,"invalid session capacity");
-    auto session = std::make_unique<NemoSession>(network_,cap,draft_);
+    auto session = std::make_unique<NemoSession>(network_,cap,draft_,cfg.cache_mib,cfg.slot_resume);
     created_ = true;
     return session;
   }
