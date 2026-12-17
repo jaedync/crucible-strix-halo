@@ -852,3 +852,30 @@ add_custom_command(
   COMMAND_EXPAND_LISTS
 )
 add_custom_target(test_deepseekv41_batched_gpu DEPENDS "${TEST_DEEPSEEKV41_BATCHED_GPU_BIN}")
+
+# ---------------------------------------------------------------------------
+# 9. Crucible v0.45.2 Wave32 BF16 Huffman-in-LDS & gfx1151 Silicon Suite
+# ---------------------------------------------------------------------------
+add_executable(huffman_bf16_codec_test tests/huffman_bf16_codec_test.cpp)
+target_include_directories(huffman_bf16_codec_test PRIVATE "${CMAKE_SOURCE_DIR}")
+target_link_libraries(huffman_bf16_codec_test PRIVATE Threads::Threads)
+add_test(NAME huffman_bf16_codec_test COMMAND huffman_bf16_codec_test)
+
+add_executable(stride_mall_v0452_test tests/stride_mall_v0452_test.cpp)
+target_include_directories(stride_mall_v0452_test PRIVATE "${CMAKE_SOURCE_DIR}")
+add_test(NAME stride_mall_v0452_test COMMAND stride_mall_v0452_test)
+
+add_hip_tu(test_huffman_silicon_v0452_gpu_obj tests/test_huffman_silicon_v0452_gpu.hip TEST_HUFFMAN_SILICON_V0452_OBJ)
+set(TEST_HUFFMAN_SILICON_V0452_BIN "${CMAKE_BINARY_DIR}/bin/test_huffman_silicon_v0452_gpu")
+add_custom_command(
+  OUTPUT "${TEST_HUFFMAN_SILICON_V0452_BIN}"
+  COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/bin"
+  COMMAND "${HIPCC}" --offload-arch=${GPU_ARCH} --rocm-path=${ROCM_PATH}
+          "${TEST_HUFFMAN_SILICON_V0452_OBJ}"
+          ${CRUCIBLE_LINK_RPATH} -pthread
+          -o "${TEST_HUFFMAN_SILICON_V0452_BIN}"
+  DEPENDS test_huffman_silicon_v0452_gpu_obj "${TEST_HUFFMAN_SILICON_V0452_OBJ}"
+  COMMENT "LINK ${TEST_HUFFMAN_SILICON_V0452_BIN}"
+  COMMAND_EXPAND_LISTS
+)
+add_custom_target(test_huffman_silicon_v0452_gpu DEPENDS "${TEST_HUFFMAN_SILICON_V0452_BIN}")

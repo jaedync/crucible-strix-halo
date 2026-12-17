@@ -39,6 +39,7 @@
 #include "gfx1151/uma_ring.h"
 #include "gfx1151/sleep_wait.h"
 #include "gfx1151/pinned_allocator.h"
+#include "gfx1151/stride_pad.h"
 #include "layers/qsa_long.h"
 #include "layers/qsa_capture.h"
 #include "layers/kernels/hc_multirow.h"
@@ -251,8 +252,9 @@ class Engine {
     LoadLoopAdapter(capacity);
     AddSequence();
     sequence_ = sequences_[0].get();
-    // QSA runs at most kPrefillCoreRows rows per call.
-    scores_ = Scratch<float>((size_t)std::min(capacity, kPrefillCoreRows) * (ctx_ / 4));
+    // QSA runs at most kPrefillCoreRows rows per call; pad pow2 >= 4 KiB row strides off the LPDDR5X bank cliff.
+    scores_stride_ = crucible::PadLpddr5xFloatStride(ctx_ / 4);
+    scores_ = Scratch<float>((size_t)std::min(capacity, kPrefillCoreRows) * scores_stride_);
     // A packed pass of up to kPackedRows rows indexes split partials by its
     // row in the pass (12.7 MB at 32 splits).
     qsa_scratch_ = Scratch<float>(QsaScratchFloats(kPackedRows));
@@ -282,6 +284,9 @@ class Engine {
       fp8_sh_u_ = Scratch<float>((size_t)fp8_rows * kMoeInter);
       fp8_sh_dn_ = Scratch<float>((size_t)fp8_rows * kHidden);
     }
+    if (prefill_rows_ > 16 &&
+        (m_.native_fp8_bf16 || m_.mtp_native_fp8_bf16 || m_.mtp.L.moe.is_fp8 || m_.mtp.fe.IsBf16() || m_.mtp.fh.IsBf16()))
+      pf_moe_bf16_scratch_ = Scratch<uint16_t>(static_cast<size_t>(kHidden) * kHidden);
 #endif
     moe_sync_ = Zeros<unsigned>(kMoeStageWords);
     qsa_sync_ = Zeros<unsigned>(4);
@@ -383,8 +388,8 @@ class Engine {
       if (!dense && bf16_q_bits > 0) {
         const int cap_blocks = adapt ? std::min(kDraftQMaxBlocks, std::max((int)blocks.size() + 256, 768))
                                      : (int)blocks.size();
-        bf16_draft_q_ = std::make_unique<qwen4::Bf16DraftQuantHead>(m_.head.bf16, bf16_draft_blocks_dev_,
-                                                                    (int)blocks.size(), cap_blocks, bf16_q_bits);
+        bf16_draft_q_ = std::make_unique<qwen4::Bf16DraftQuantHead>(
+            m_.head.bf16, bf16_draft_blocks_dev_, (int)blocks.size(), cap_blocks, bf16_q_bits, m_.head.huff);
         HIP_OK(hipDeviceSynchronize());
         std::fprintf(stderr, "draft head q%d (BF16 GPU-quantized): %d tokens, %.2f MB coarse copy, %d blocks rescored\n",
                      bf16_q_bits, bf16_draft_q_->Vocabulary(), bf16_draft_q_->Bytes() / 1e6, kDraftQBlocks);
@@ -560,8 +565,8 @@ class Engine {
         V = draft_head_.O;
         b_ids = draft_blocks_;
       } else {
-        qwen4::LaunchBf16Linear(m_.head.bf16, kVocab, kHidden, x_, kHidden, logits_, kVocab, nullptr,
-                                proposals, false, false);
+        qwen4::LaunchBf16LinearView(m_.head.bf16, m_.head.huff, kVocab, kHidden, x_, kHidden, logits_, kVocab, nullptr,
+                                    proposals, false, false);
         if (lm_head_lora_.dev.Valid())
           crucible::LaunchLmHeadLoraAdd(lm_head_lora_.dev, x_, kHidden, logits_, kVocab, lm_head_lora_.mid,
                                         proposals, 0);
@@ -795,7 +800,7 @@ class Engine {
         OverlapScope overlap_guard(overlap_active_);
         const crucible::LmHeadLoraDev* const lora_dev = lm_head_lora_.dev.Valid() ? &lm_head_lora_.dev : nullptr;
 #ifdef QWEN4_MODEL_TARGET
-        if (m_.head.IsBf16()) overlap_->BeginBf16(m_.head.bf16, x_, H_, R, lora_dev);
+        if (m_.head.IsBf16()) overlap_->BeginBf16(m_.head.bf16, m_.head.huff, x_, H_, R, lora_dev);
         else
 #endif
         overlap_->Begin(P.head, x_, H_, R, lora_dev, head_screen_.get(), head_screen_hint_);
@@ -1534,8 +1539,8 @@ class Engine {
     in.capacity = (size_t)capacity;
     in.launch = (size_t)pf_room_rows_;
     in.bulk = prefill_rows_ > 0;
-    // The half path's decode copy (prefill_half.h): the largest dense group, GDN in, 80 MiB.
-    if (prefill_rows_ >= kHalfMinRows) {
+    // The half path's decode copy (prefill_half.h) and native BF16 Huffman unpack scratch: largest dense group (~80 MiB).
+    if (prefill_rows_ >= kHalfMinRows || ((m_.native_fp8_bf16 || m_.mtp_native_fp8_bf16) && prefill_rows_ > 16)) {
       pf_wcopy_cap_ = std::max({(size_t)kHidden * (kGdnQkvWidth + kGdnValueWidth),
                                 (size_t)kHidden * (kQsaQWidth + 2 * kQsaKvWidth + kQsaIdxWidth),
                                 (size_t)kMixerOutWidth * kHidden, (size_t)kQsaOutWidth * kHidden});
@@ -2255,12 +2260,14 @@ class Engine {
       if (bf16_q_head)
         bf16_draft_q_->Score(x_, xh_, 1, logits_, draft_blocks_, out_choice);
       else if (dense_head)
-        qwen4::LaunchBf16DraftLinear(m_.head.bf16, draft_blocks_, draft_size_, x_, kHidden, logits_, kVocab, 1, true);
+        qwen4::LaunchBf16DraftLinearView(m_.head.bf16, m_.head.huff, draft_blocks_, draft_size_, x_, kHidden, logits_,
+                                         kVocab, 1, true);
       else if (block_head)
-        qwen4::LaunchBf16DraftLinear(m_.head.bf16, draft_blocks_, draft_head_.O, x_, kHidden, logits_, kVocab, 1,
-                                     false);
+        qwen4::LaunchBf16DraftLinearView(m_.head.bf16, m_.head.huff, draft_blocks_, draft_head_.O, x_, kHidden, logits_,
+                                         kVocab, 1, false);
       else
-        qwen4::LaunchBf16Linear(m_.head.bf16, kVocab, kHidden, x_, kHidden, logits_, kVocab, nullptr, 1, false, false);
+        qwen4::LaunchBf16LinearView(m_.head.bf16, m_.head.huff, kVocab, kHidden, x_, kHidden, logits_, kVocab, nullptr,
+                                    1, false, false);
     } else
 #endif
     if (dense_head) {
@@ -2282,11 +2289,12 @@ class Engine {
     MtpPrepKernel<<<R, 1024>>>(m_.embed, d_tok, stacks, m_.mtp.ne1, m_.mtp.nh1, mE_, mN_);
 #ifdef QWEN4_MODEL_TARGET
     if (m_.mtp.fe.IsBf16())
-      qwen4::LaunchBf16Linear(m_.mtp.fe.bf16, kHidden, kHidden, mE_, kHidden, mep_, kHidden, nullptr, R, false, false);
+      qwen4::LaunchBf16LinearView(m_.mtp.fe.bf16, m_.mtp.fe.huff, kHidden, kHidden, mE_, kHidden, mep_, kHidden,
+                                  nullptr, R, false, false);
     if (m_.mtp.fh.IsBf16())
-      // mN_ and mhp_ store [R][kStreams][kHidden] contiguously -> read m_.mtp.fh.bf16 ONCE for all streams!
-      qwen4::LaunchBf16Linear(m_.mtp.fh.bf16, kHidden, kHidden, mN_, kHidden, mhp_, kHidden, nullptr, kStreams * R,
-                              false, false);
+      // mN_ and mhp_ store [R][kStreams][kHidden] contiguously -> read m_.mtp.fh ONCE for all streams!
+      qwen4::LaunchBf16LinearView(m_.mtp.fh.bf16, m_.mtp.fh.huff, kHidden, kHidden, mN_, kHidden, mhp_, kHidden,
+                                  nullptr, kStreams * R, false, false);
     if (!m_.mtp.fe.IsBf16() || !m_.mtp.fh.IsBf16())
       RunGroup(P.mtp_in, true, true);
 #else
@@ -2302,9 +2310,16 @@ class Engine {
     Mark("hc_mix");
 #ifdef QWEN4_MODEL_TARGET
     if (L.qsa.k.IsBf16()) {
-      qwen4::LaunchBf16FusedProj2(L.qsa.k.bf16, kQsaKvWidth, k_, L.qsa.v.bf16, kQsaKvWidth, v_, x_, kHidden, R);
-      qwen4::LaunchBf16Linear(L.qsa.idx.bf16, kQsaIdxWidth, kHidden, x_, kHidden, idx_, kQsaIdxWidth, nullptr, R,
-                              false, false);
+      if (L.qsa.k.huff.Valid() || L.qsa.v.huff.Valid()) {
+        qwen4::LaunchBf16LinearView(L.qsa.k.bf16, L.qsa.k.huff, kQsaKvWidth, kHidden, x_, kHidden, k_, kQsaKvWidth,
+                                    nullptr, R, false, false);
+        qwen4::LaunchBf16LinearView(L.qsa.v.bf16, L.qsa.v.huff, kQsaKvWidth, kHidden, x_, kHidden, v_, kQsaKvWidth,
+                                    nullptr, R, false, false);
+      } else {
+        qwen4::LaunchBf16FusedProj2(L.qsa.k.bf16, kQsaKvWidth, k_, L.qsa.v.bf16, kQsaKvWidth, v_, x_, kHidden, R);
+      }
+      qwen4::LaunchBf16LinearView(L.qsa.idx.bf16, L.qsa.idx.huff, kQsaIdxWidth, kHidden, x_, kHidden, idx_,
+                                  kQsaIdxWidth, nullptr, R, false, false);
     } else
 #endif
     RunGroup(G.a_in_kv, true, true);
@@ -2322,9 +2337,16 @@ class Engine {
 #ifdef QWEN4_MODEL_TARGET
     const bool bf16_attn = L.qsa.q.IsBf16();
     if (bf16_attn) {
-      qwen4::LaunchBf16FusedProj2(L.qsa.k.bf16, kQsaKvWidth, k_, L.qsa.v.bf16, kQsaKvWidth, v_, x_, kHidden, R);
-      qwen4::LaunchBf16Linear(L.qsa.idx.bf16, kQsaIdxWidth, kHidden, x_, kHidden, idx_, kQsaIdxWidth, nullptr, R,
-                              false, false);
+      if (L.qsa.k.huff.Valid() || L.qsa.v.huff.Valid()) {
+        qwen4::LaunchBf16LinearView(L.qsa.k.bf16, L.qsa.k.huff, kQsaKvWidth, kHidden, x_, kHidden, k_, kQsaKvWidth,
+                                    nullptr, R, false, false);
+        qwen4::LaunchBf16LinearView(L.qsa.v.bf16, L.qsa.v.huff, kQsaKvWidth, kHidden, x_, kHidden, v_, kQsaKvWidth,
+                                    nullptr, R, false, false);
+      } else {
+        qwen4::LaunchBf16FusedProj2(L.qsa.k.bf16, kQsaKvWidth, k_, L.qsa.v.bf16, kQsaKvWidth, v_, x_, kHidden, R);
+      }
+      qwen4::LaunchBf16LinearView(L.qsa.idx.bf16, L.qsa.idx.huff, kQsaIdxWidth, kHidden, x_, kHidden, idx_,
+                                  kQsaIdxWidth, nullptr, R, false, false);
     } else
 #endif
     RunGroup(G.a_in_kv, true, true);
@@ -2334,7 +2356,8 @@ class Engine {
     HIP_OK(hipMemcpyAsync(H_, H_ + (size_t)(R - 1) * kWide, sizeof(float) * kWide, hipMemcpyDeviceToDevice, 0));
 #ifdef QWEN4_MODEL_TARGET
     if (bf16_attn)
-      qwen4::LaunchBf16Linear(L.qsa.q.bf16, kQsaQWidth, kHidden, x_, kHidden, q_, kQsaQWidth, nullptr, 1, false, false);
+      qwen4::LaunchBf16LinearView(L.qsa.q.bf16, L.qsa.q.huff, kQsaQWidth, kHidden, x_, kHidden, q_, kQsaQWidth,
+                                  nullptr, 1, false, false);
     else
 #endif
     RunGroup(G1.a_in_q, true, true);
@@ -2349,8 +2372,8 @@ class Engine {
     Mark("qsa_core");
 #ifdef QWEN4_MODEL_TARGET
     if (bf16_attn)
-      qwen4::LaunchBf16Linear(L.qsa.o.bf16, kHidden, L.qsa.o.I, G1.a_out.jobs[0].xh, L.qsa.o.I, H_, kWide, post_, 1,
-                              true, true);
+      qwen4::LaunchBf16LinearView(L.qsa.o.bf16, L.qsa.o.huff, kHidden, L.qsa.o.I, G1.a_out.jobs[0].xh, L.qsa.o.I, H_,
+                                  kWide, post_, 1, true, true);
     else
 #endif
     RunGroup(G1.a_out, false, true);
@@ -2375,11 +2398,29 @@ class Engine {
     const bool bf16_attn = L.attn ? L.qsa.q.IsBf16() : L.gdn.qkv.IsBf16();
     if (bf16_attn) {
       if (L.attn) {
-        qwen4::LaunchBf16FusedProj4(L.qsa.q.bf16, kQsaQWidth, q_, L.qsa.k.bf16, kQsaKvWidth, k_, L.qsa.v.bf16,
-                                    kQsaKvWidth, v_, L.qsa.idx.bf16, kQsaIdxWidth, idx_, x_, kHidden, R);
+        if (L.qsa.q.huff.Valid() || L.qsa.k.huff.Valid() || L.qsa.v.huff.Valid() || L.qsa.idx.huff.Valid()) {
+          qwen4::LaunchBf16LinearView(L.qsa.q.bf16, L.qsa.q.huff, kQsaQWidth, kHidden, x_, kHidden, q_, kQsaQWidth,
+                                      nullptr, R, false, false);
+          qwen4::LaunchBf16LinearView(L.qsa.k.bf16, L.qsa.k.huff, kQsaKvWidth, kHidden, x_, kHidden, k_, kQsaKvWidth,
+                                      nullptr, R, false, false);
+          qwen4::LaunchBf16LinearView(L.qsa.v.bf16, L.qsa.v.huff, kQsaKvWidth, kHidden, x_, kHidden, v_, kQsaKvWidth,
+                                      nullptr, R, false, false);
+          qwen4::LaunchBf16LinearView(L.qsa.idx.bf16, L.qsa.idx.huff, kQsaIdxWidth, kHidden, x_, kHidden, idx_,
+                                      kQsaIdxWidth, nullptr, R, false, false);
+        } else {
+          qwen4::LaunchBf16FusedProj4(L.qsa.q.bf16, kQsaQWidth, q_, L.qsa.k.bf16, kQsaKvWidth, k_, L.qsa.v.bf16,
+                                      kQsaKvWidth, v_, L.qsa.idx.bf16, kQsaIdxWidth, idx_, x_, kHidden, R);
+        }
       } else {
-        qwen4::LaunchBf16FusedProj2(L.gdn.qkv.bf16, kGdnQkvWidth, qkv_, L.gdn.z.bf16, kGdnValueWidth, z_, x_, kHidden,
-                                    R);
+        if (L.gdn.qkv.huff.Valid() || L.gdn.z.huff.Valid()) {
+          qwen4::LaunchBf16LinearView(L.gdn.qkv.bf16, L.gdn.qkv.huff, kGdnQkvWidth, kHidden, x_, kHidden, qkv_,
+                                      kGdnQkvWidth, nullptr, R, false, false);
+          qwen4::LaunchBf16LinearView(L.gdn.z.bf16, L.gdn.z.huff, kGdnValueWidth, kHidden, x_, kHidden, z_,
+                                      kGdnValueWidth, nullptr, R, false, false);
+        } else {
+          qwen4::LaunchBf16FusedProj2(L.gdn.qkv.bf16, kGdnQkvWidth, qkv_, L.gdn.z.bf16, kGdnValueWidth, z_, x_,
+                                      kHidden, R);
+        }
       }
     } else
 #endif
@@ -2418,11 +2459,11 @@ class Engine {
     if (bf16_attn) {
       const Lin& olin = L.attn ? L.qsa.o : L.gdn.out;
       if (abl_attn)
-        qwen4::LaunchBf16Linear(olin.bf16, kHidden, olin.I, G.a_out.jobs[0].xh, olin.I, abl_y_, kHidden, nullptr, R,
-                                true, false);
+        qwen4::LaunchBf16LinearView(olin.bf16, olin.huff, kHidden, olin.I, G.a_out.jobs[0].xh, olin.I, abl_y_, kHidden,
+                                    nullptr, R, true, false);
       else
-        qwen4::LaunchBf16Linear(olin.bf16, kHidden, olin.I, G.a_out.jobs[0].xh, olin.I, H_, kWide, post_, R, true,
-                                true);
+        qwen4::LaunchBf16LinearView(olin.bf16, olin.huff, kHidden, olin.I, G.a_out.jobs[0].xh, olin.I, H_, kWide,
+                                    post_, R, true, true);
     } else
 #endif
 #ifdef QWEN4_MODEL_TARGET
@@ -2462,6 +2503,10 @@ class Engine {
     const bool sg_stage = MoeSgStageOn(li, R, G);
     const bool stage = !sg_stage && MoeStageOn(li, R) && G.gu.cache == 4 &&
                        NarrowMoeWidths(MoeWidths::Split(G.kr, G.kr_dn, G.ks));
+    if (!NumericsExact() && L.moe.router_huff.Valid() && R <= kPackedRows) {
+      crucible::huff_bf16::LaunchBf16HuffmanGemv(L.moe.router_huff, x_, kHidden, rlog_, kExperts + 1, nullptr, R,
+                                                 false, false, kExperts + 1, kStreams, R > 4);
+    } else
 #ifdef QWEN4_MODEL_TARGET
     if (R <= kPackedRows)
       qwen4::LaunchF16RouterSplit4(L.moe.router, kExperts + 1, x_, kHidden, rlog_, kExperts + 1, R);
@@ -2524,7 +2569,14 @@ class Engine {
                                 fp8_moe_mid_, fp8_moe_dn_, max_u, R);
       if (R > kMaxRows || MoeOverrideActive()) {
         // Packed verify (R = 9..16) or runtime top_k override: shared sg+su+sd then combine.
-        if (R > kMaxRows) {
+        if (L.moe.sg.huff.Valid() || L.moe.su.huff.Valid()) {
+          qwen4::LaunchBf16LinearView(L.moe.sg.bf16, L.moe.sg.huff, kMoeInter, kHidden, x_, kHidden, fp8_sh_g_,
+                                      kMoeInter, nullptr, R, false, false);
+          qwen4::LaunchBf16LinearView(L.moe.su.bf16, L.moe.su.huff, kMoeInter, kHidden, x_, kHidden, fp8_sh_u_,
+                                      kMoeInter, nullptr, R, false, false);
+          qwen4::SwigluKernel<<<((size_t)R * kMoeInter + 255) / 256, 256>>>(fp8_sh_g_, fp8_sh_u_, fp8_sh_g_,
+                                                                            (size_t)R * kMoeInter);
+        } else if (R > kMaxRows) {
           qwen4::LaunchBf16FusedProj2Split4(L.moe.sg.bf16, kMoeInter, fp8_sh_g_, L.moe.su.bf16, kMoeInter, fp8_sh_u_,
                                             x_, kHidden, R);
           qwen4::SwigluKernel<<<((size_t)R * kMoeInter + 255) / 256, 256>>>(fp8_sh_g_, fp8_sh_u_, fp8_sh_g_,
@@ -2532,8 +2584,8 @@ class Engine {
         } else {
           qwen4::LaunchBf16GateUpSwiglu(L.moe.sg.bf16, L.moe.su.bf16, kMoeInter, x_, kHidden, fp8_sh_g_, kMoeInter, R);
         }
-        qwen4::LaunchBf16Linear(L.moe.sd.bf16, kHidden, kMoeInter, fp8_sh_g_, kMoeInter, fp8_sh_dn_, kHidden, nullptr,
-                                R, false, false);
+        qwen4::LaunchBf16LinearView(L.moe.sd.bf16, L.moe.sd.huff, kHidden, kMoeInter, fp8_sh_g_, kMoeInter, fp8_sh_dn_,
+                                    kHidden, nullptr, R, false, false);
         Mark("moe_gateup");
         if (const float* ab = AblMlp(li)) {
           if (!MoeOverrideActive())
@@ -2554,15 +2606,25 @@ class Engine {
         Mark("moe_combine");
         return;
       }
-      qwen4::LaunchBf16GateUpSwiglu(L.moe.sg.bf16, L.moe.su.bf16, kMoeInter, x_, kHidden, fp8_sh_g_, kMoeInter, R);
+      if (L.moe.sg.huff.Valid() || L.moe.su.huff.Valid()) {
+        qwen4::LaunchBf16LinearView(L.moe.sg.bf16, L.moe.sg.huff, kMoeInter, kHidden, x_, kHidden, fp8_sh_g_, kMoeInter,
+                                    nullptr, R, false, false);
+        qwen4::LaunchBf16LinearView(L.moe.su.bf16, L.moe.su.huff, kMoeInter, kHidden, x_, kHidden, fp8_sh_u_, kMoeInter,
+                                    nullptr, R, false, false);
+        qwen4::SwigluKernel<<<((size_t)R * kMoeInter + 255) / 256, 256>>>(fp8_sh_g_, fp8_sh_u_, fp8_sh_g_,
+                                                                          (size_t)R * kMoeInter);
+      } else {
+        qwen4::LaunchBf16GateUpSwiglu(L.moe.sg.bf16, L.moe.su.bf16, kMoeInter, x_, kHidden, fp8_sh_g_, kMoeInter, R);
+      }
       Mark("moe_gateup");
       if (const float* ab = AblMlp(li)) {
-        qwen4::LaunchFp8MoeSharedDownCombine(L.moe.sd.bf16, fp8_sh_g_, fp8_moe_dn_, fp8_slot_map_, wts_, nullptr,
-                                             abl_y_, kHidden, R, true, AblMoeExt(li) ? abl_ys_ : nullptr);
+        qwen4::LaunchFp8MoeSharedDownCombineView(L.moe.sd.bf16, L.moe.sd.huff, fp8_sh_g_, fp8_moe_dn_, fp8_slot_map_,
+                                                 wts_, nullptr, abl_y_, kHidden, R, true,
+                                                 AblMoeExt(li) ? abl_ys_ : nullptr);
         AblateWriteMoe(li, ab, abl_ys_, kHidden, H_, kWide, R);
       } else {
-        qwen4::LaunchFp8MoeSharedDownCombine(L.moe.sd.bf16, fp8_sh_g_, fp8_moe_dn_, fp8_slot_map_, wts_, post_, H_,
-                                             kWide, R, false);
+        qwen4::LaunchFp8MoeSharedDownCombineView(L.moe.sd.bf16, L.moe.sd.huff, fp8_sh_g_, fp8_moe_dn_, fp8_slot_map_,
+                                                 wts_, post_, H_, kWide, R, false);
       }
       Mark("moe_combine");
       return;
@@ -2916,7 +2978,8 @@ class Engine {
     } else {
 #ifdef QWEN4_MODEL_TARGET
       if (m_.head.IsBf16())
-        qwen4::LaunchBf16Linear(m_.head.bf16, kVocab, kHidden, x_, kHidden, logits_, kVocab, nullptr, R, false, false);
+        qwen4::LaunchBf16LinearView(m_.head.bf16, m_.head.huff, kVocab, kHidden, x_, kHidden, logits_, kVocab, nullptr,
+                                    R, false, false);
       else
 #endif
       if (P.head_wmma.fused)
@@ -3487,6 +3550,20 @@ class Engine {
       return;
     }
     if (h_fp16 || H != H_ || ldh != kWide) std::abort();
+    // Non-INT8 exact-F16 HC sites where fn and up passed 0-ULP F16->BF16 Huffman admission (non-exact mode only so
+    // CRUCIBLE_EXACT=1 keeps Option A HcW2Launch reduction trees bit-exact).
+    if (!NumericsExact() && !hc.q8.fn && !half_only && hc.fn_huff.Valid() && hc.up_huff.Valid() && R <= kPackedRows) {
+      if (!hc_huff_inv_) {
+        hc_huff_inv_ = Scratch<float>(static_cast<size_t>(kPackedRows) * kStreams);
+        hc_huff_t_ = Scratch<float>(static_cast<size_t>(kPackedRows) * kRank);
+        hc_huff_g_ = Scratch<float>(static_cast<size_t>(kPackedRows) * kWide);
+      }
+      LaunchHcHuffmanDots(hc.fn_huff, hc.M, H_, dots_, ss_, R);
+      Mark("hc_dots");
+      LaunchHcHuffmanMix(hc.up_huff, hc.w1, dots_, hc.M, ss_, H_, R, x_, inject ? post_ : nullptr, hc_huff_inv_,
+                         hc_huff_t_, hc_huff_g_);
+      return;
+    }
     if (hc_wmma_) {
 #ifdef QWEN4_MODEL_TARGET
       // R <= 16 decode/verify passes keep LaunchHcQ8Rows (exact R = 1 VALU arithmetic, 100% bit-exact for C1..C8).
@@ -3802,7 +3879,7 @@ class Engine {
     a.ik_norm1 = w.ik_norm1;
     a.c = c;
     a.scores = scores_;
-    a.sstride = ctx_ / 4;
+    a.sstride = scores_stride_;
     a.sel = sel_;
     a.nsel = nsel_;
     a.suh_o = w.o.suh;
@@ -4656,6 +4733,7 @@ class Engine {
     loop_pass_ = 0;
   }
   float *eple_, *kv_, *logits_, *partial_, *scores_, *qsa_scratch_;
+  int scores_stride_ = 0;
   sampling::GpuShortlist shortlist_;
   mutable PinnedVector<float> logit_host_;
   __half* xh_;
@@ -4682,6 +4760,7 @@ class Engine {
   int *fp8_num_unique_ = nullptr, *fp8_pf_counts_ = nullptr;
   float *fp8_moe_mid_ = nullptr, *fp8_moe_dn_ = nullptr;
   float *fp8_sh_g_ = nullptr, *fp8_sh_u_ = nullptr, *fp8_sh_dn_ = nullptr;
+  uint16_t* pf_moe_bf16_scratch_ = nullptr;
   qwen4::Fp8PrefillTile *fp8_pf_gu_tiles_ = nullptr, *fp8_pf_dn_tiles_ = nullptr;
   bool bf16_draft_active_ = false, bf16_draft_dense_ = false, bf16_draft_adaptive_ = false;
   std::vector<int> bf16_draft_blocks_host_;
@@ -4692,6 +4771,9 @@ class Engine {
   qwen4::DFlashGraphRuntime draft_graph_;
   int prefill_draft_skip_ = 0;
 #endif
+  float* hc_huff_inv_ = nullptr;
+  float* hc_huff_t_ = nullptr;
+  float* hc_huff_g_ = nullptr;
   std::vector<int64_t> ple_host_rows_;
   // Destroyed before the rows and the stages: a forward that threw between
   // PleRowsUploaded and Ple() leaves a gather that still writes there.

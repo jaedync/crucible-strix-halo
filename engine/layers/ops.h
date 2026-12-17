@@ -12,6 +12,7 @@
 #include "ple_args.h"
 #include "rope_tables.h"
 #ifndef MODULAR_SKIP_SHARED_GLOBALS
+#include "../gfx1151/huffman_bf16_gemv.cuh"
 #include "ple_row_codec.h"
 #endif
 
@@ -291,6 +292,165 @@ __global__ void __launch_bounds__(256) HcMixKernel(const __half* __restrict__ up
       if (lane == 0) mixed[(size_t)r * kHidden + d] = RoundH(v / kStreams);
     }
   }
+}
+
+// 0-ULP Wave32 BF16 Huffman-in-LDS HC read (non-INT8 exact-F16 sites where fn and up pass 0-ULP F16->BF16).
+// fn_huff stores [M * kStreams, kHidden] row-major (row = m * kStreams + s); trailing kStreams waves compute ss.
+template <int R_MAX>
+__global__ void __launch_bounds__(128) HcHuffmanDotsKernel(huff_bf16::Bf16HuffmanDeviceView fn_huff, int M,
+                                                           const float* __restrict__ H, float* __restrict__ dots,
+                                                           float* __restrict__ ss, int R) {
+  constexpr bool kExact = (R_MAX <= 4);
+  __shared__ uint32_t lds_lut[huff_bf16::kBf16LutEntries];
+  for (int i = threadIdx.x; i < huff_bf16::kBf16LutEntries; i += blockDim.x) lds_lut[i] = fn_huff.lut_u32[i];
+  __syncthreads();
+
+  const int lane = threadIdx.x & 31;
+  const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x >> 5);
+  const int row = blockIdx.x * 4 + wave;
+  const int total_fn = M * kStreams;
+  if (row >= total_fn + kStreams) return;
+
+  if (row >= total_fn) {
+    const int s = row - total_fn;
+    for (int r = 0; r < R; ++r) {
+      float sq = 0.f;
+      const float* hr = H + static_cast<size_t>(r) * kWide + static_cast<size_t>(s) * kHidden;
+      for (int c = lane * 4; c < kHidden; c += 128) {
+        const float4 v = *reinterpret_cast<const float4*>(hr + c);
+        sq = fmaf(v.x, v.x, sq);
+        sq = fmaf(v.y, v.y, sq);
+        sq = fmaf(v.z, v.z, sq);
+        sq = fmaf(v.w, v.w, sq);
+      }
+      sq = WaveSum(sq);
+      if (lane == 0) ss[r * kStreams + s] = sq;
+    }
+    return;
+  }
+
+  const int m = row / kStreams;
+  const int s = row % kStreams;
+  const int n_chunks = kHidden >> 8;
+  const uint32_t* sm_row = fn_huff.sm_u32x2 + static_cast<size_t>(row) * static_cast<size_t>(n_chunks) * 64;
+  const uint32_t w0 = __builtin_amdgcn_readfirstlane(fn_huff.sb_word_off[row]);
+
+  huff_bf16::WaveBitReader br;
+  br.Init(fn_huff.huff_words, fn_huff.huff_total_bytes, w0, lane);
+
+  float acc[R_MAX];
+#pragma unroll
+  for (int r = 0; r < R_MAX; ++r) acc[r] = 0.f;
+
+  const float* H_s = H + static_cast<size_t>(s) * kHidden;
+  for (int g = 0; g < n_chunks; ++g) {
+    const huff_bf16::U32x2 sm2 = huff_bf16::LoadSmU32x2NT(sm_row + (static_cast<size_t>(g) * 32 + lane) * 2);
+    const int k_base = g * huff_bf16::kBf16ChunkWeights + lane * 8;
+    br.Refill();
+    {
+      const float w0v = huff_bf16::ReconstructBf16F32<0x00000404u>(sm2.x, br.NextEntryS1(lds_lut));
+      const float w1v = huff_bf16::ReconstructBf16F32<0x01010404u>(sm2.x, br.NextEntryS1(lds_lut));
+      huff_bf16::AccumPair<R_MAX, false, kExact>(w0v, w1v, H_s, kWide, k_base + 0, R, acc);
+    }
+    br.Refill();
+    {
+      const float w2v = huff_bf16::ReconstructBf16F32<0x02020404u>(sm2.x, br.NextEntryS1(lds_lut));
+      const float w3v = huff_bf16::ReconstructBf16F32<0x03030404u>(sm2.x, br.NextEntryS1(lds_lut));
+      huff_bf16::AccumPair<R_MAX, false, kExact>(w2v, w3v, H_s, kWide, k_base + 2, R, acc);
+    }
+    br.Refill();
+    {
+      const float w4v = huff_bf16::ReconstructBf16F32<0x00000404u>(sm2.y, br.NextEntryS1(lds_lut));
+      const float w5v = huff_bf16::ReconstructBf16F32<0x01010404u>(sm2.y, br.NextEntryS1(lds_lut));
+      huff_bf16::AccumPair<R_MAX, false, kExact>(w4v, w5v, H_s, kWide, k_base + 4, R, acc);
+    }
+    br.Refill();
+    {
+      const float w6v = huff_bf16::ReconstructBf16F32<0x02020404u>(sm2.y, br.NextEntryS1(lds_lut));
+      const float w7v = huff_bf16::ReconstructBf16F32<0x03030404u>(sm2.y, br.NextEntryS1(lds_lut));
+      huff_bf16::AccumPair<R_MAX, false, kExact>(w6v, w7v, H_s, kWide, k_base + 6, R, acc);
+    }
+  }
+
+  for (int r = 0; r < R_MAX; ++r) {
+    if constexpr (!kExact) {
+      if (r >= R) break;
+    }
+    const float v = WaveSum(acc[r]);
+    if (lane == 0) dots[(static_cast<size_t>(r) * M + m) * kStreams + s] = v;
+  }
+}
+
+__global__ void __launch_bounds__(256) HcHuffmanPrepMixKernel(const float* __restrict__ dots, int M,
+                                                              const float* __restrict__ ss, int R,
+                                                              float* __restrict__ inv_out, float* __restrict__ t_out,
+                                                              float* __restrict__ post) {
+  const int r = blockIdx.x;
+  if (r >= R) return;
+  __shared__ float inv_s[kStreams];
+  if (threadIdx.x < kStreams) {
+    const float iv = rsqrtf(ss[r * kStreams + threadIdx.x] / kHidden + kEps);
+    inv_s[threadIdx.x] = iv;
+    inv_out[r * kStreams + threadIdx.x] = iv;
+  }
+  __syncthreads();
+  for (int m = threadIdx.x; m < kRank; m += blockDim.x) {
+    const float* dm = dots + (static_cast<size_t>(r) * M + m) * kStreams;
+    float a = 0.f;
+#pragma unroll
+    for (int s = 0; s < kStreams; ++s) a += inv_s[s] * dm[s];
+    t_out[static_cast<size_t>(r) * kRank + m] = Silu(a / kStreams);
+  }
+  if (post != nullptr && threadIdx.x < kStreams) {
+    const float* dm = dots + (static_cast<size_t>(r) * M + kRank + threadIdx.x) * kStreams;
+    float a = 0.f;
+#pragma unroll
+    for (int s = 0; s < kStreams; ++s) a += inv_s[s] * dm[s];
+    post[r * kStreams + threadIdx.x] = 2.f * Sigmoid(a / kStreams);
+  }
+}
+
+__global__ void __launch_bounds__(256) HcHuffmanFinishMixKernel(const float* __restrict__ g_buf,
+                                                                const float* __restrict__ inv_in,
+                                                                const float* __restrict__ w1,
+                                                                const float* __restrict__ H, int R,
+                                                                float* __restrict__ mixed) {
+  const int d = blockIdx.x * 256 + threadIdx.x;
+  const int r = blockIdx.y;
+  if (d >= kHidden || r >= R) return;
+  float sum = 0.f;
+#pragma unroll
+  for (int s = 0; s < kStreams; ++s) {
+    const size_t idx = static_cast<size_t>(r) * kWide + static_cast<size_t>(s) * kHidden + d;
+    sum += Sigmoid(g_buf[idx]) * H[idx] * inv_in[r * kStreams + s] * w1[s * kHidden + d];
+  }
+  mixed[static_cast<size_t>(r) * kHidden + d] = RoundH(sum / kStreams);
+}
+
+inline void LaunchHcHuffmanDots(const huff_bf16::Bf16HuffmanDeviceView& fn_huff, int M, const float* H,
+                                float* dots, float* ss, int R, hipStream_t stream = nullptr) {
+  const int blocks = ((M + 1) * kStreams + 3) / 4;
+  for (int r0 = 0; r0 < R; r0 += 16) {
+    const int n = (R - r0 < 16) ? (R - r0) : 16;
+    const float* hc = H + static_cast<size_t>(r0) * kWide;
+    float* dc = dots + static_cast<size_t>(r0) * M * kStreams;
+    float* sc = ss + static_cast<size_t>(r0) * kStreams;
+    if (n == 1) HcHuffmanDotsKernel<1><<<blocks, 128, 0, stream>>>(fn_huff, M, hc, dc, sc, n);
+    else if (n == 2) HcHuffmanDotsKernel<2><<<blocks, 128, 0, stream>>>(fn_huff, M, hc, dc, sc, n);
+    else if (n == 3) HcHuffmanDotsKernel<3><<<blocks, 128, 0, stream>>>(fn_huff, M, hc, dc, sc, n);
+    else if (n == 4) HcHuffmanDotsKernel<4><<<blocks, 128, 0, stream>>>(fn_huff, M, hc, dc, sc, n);
+    else if (n <= 8) HcHuffmanDotsKernel<8><<<blocks, 128, 0, stream>>>(fn_huff, M, hc, dc, sc, n);
+    else HcHuffmanDotsKernel<16><<<blocks, 128, 0, stream>>>(fn_huff, M, hc, dc, sc, n);
+  }
+}
+
+inline void LaunchHcHuffmanMix(const huff_bf16::Bf16HuffmanDeviceView& up_huff, const float* w1, const float* dots,
+                               int M, const float* ss, const float* H, int R, float* mixed, float* post,
+                               float* inv_buf, float* t_buf, float* g_buf, hipStream_t stream = nullptr) {
+  HcHuffmanPrepMixKernel<<<R, 256, 0, stream>>>(dots, M, ss, R, inv_buf, t_buf, post);
+  huff_bf16::LaunchBf16HuffmanGemv(up_huff, t_buf, kRank, g_buf, kWide, nullptr, R, false, false, kWide, kStreams,
+                                   R > 4, stream);
+  HcHuffmanFinishMixKernel<<<dim3((kHidden + 255) / 256, R), 256, 0, stream>>>(g_buf, inv_buf, w1, H, R, mixed);
 }
 
 #endif  // MODULAR_SKIP_SHARED_GLOBALS

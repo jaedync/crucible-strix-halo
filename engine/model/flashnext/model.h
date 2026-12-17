@@ -19,6 +19,7 @@
 
 #include "../../exl3/safetensors.h"
 #include "../../gfx1151/common.h"
+#include "../../gfx1151/huffman_bf16_codec.h"
 #include "../../exl3/load_tasks.h"
 #include "../../exl3/decode_split.h"
 #include "../../exl3/front_order.h"
@@ -46,8 +47,9 @@ struct Lin {
   __half* suh = nullptr;
   __half* svh = nullptr;
   int front_s = 0;  // > 0: tiles in front order (front_order.h) for this decode split
-  uint16_t* bf16 = nullptr;  // non-null: native BF16 [O][I] row-major weight (no Hadamard/EXL3)
-  bool IsBf16() const { return bf16 != nullptr; }
+  uint16_t* bf16 = nullptr;  // non-null: raw BF16 [O][I] row-major weight (no Hadamard/EXL3)
+  huff_bf16::Bf16HuffmanDeviceView huff;  // valid: 0-ULP Wave32 BF16 Huffman-in-LDS weight
+  bool IsBf16() const { return bf16 != nullptr || huff.Valid(); }
 };
 
 struct Hc {
@@ -60,6 +62,9 @@ struct Hc {
   __half* upf = nullptr;
   // CRUCIBLE_HC_WMMA=2: int8 fn and up for the WMMA decode read; fn and up then hold W' (hc_int8.h).
   HcW8 q8;
+  // 0-ULP exact Wave32 BF16 Huffman-in-LDS copies for non-INT8 (CRUCIBLE_EXACT=1 / FP16) HC sites.
+  huff_bf16::Bf16HuffmanDeviceView fn_huff;  // [M * kStreams, kHidden]
+  huff_bf16::Bf16HuffmanDeviceView up_huff;  // [kWide, kRank] (superblocked)
 };
 
 struct Gdn {
@@ -75,6 +80,7 @@ struct Qsa {
 
 struct Moe {
   __half* router = nullptr;  // [kExperts+1][kHidden], row kExperts = shared expert gate
+  huff_bf16::Bf16HuffmanDeviceView router_huff;  // 0-ULP Wave32 BF16 Huffman-in-LDS router (if exact & smaller)
   Lin sg, su, sd;
   std::vector<ExpertPtrs> experts;  // host copy (EXL3)
   ExpertPtrs* d_experts = nullptr;
@@ -256,43 +262,44 @@ class Loader {
 
   void LayerW(const std::string& L, Layer& y, bool attn, bool native_fp8 = false) {
     const bool use_fp8_bf16 = native_fp8_bf16_ || native_fp8;
-    y.hca = HcW(L + "attn_hyper_connection.", true);
-    if (!streaming_) y.hcm = HcW(L + "mlp_hyper_connection.", true);
+    LoadHc(L + "attn_hyper_connection.", true, y.hca);
+    if (!streaming_) LoadHc(L + "mlp_hyper_connection.", true, y.hcm);
     y.attn = attn;
     if (y.attn) {
       const std::string A = L + "self_attn.";
       const auto in = FrontSplits({A + "q_proj", A + "k_proj", A + "v_proj", A + "indexer.index_qk_proj"}, use_fp8_bf16);
       const int os = FrontSplits({A + "o_proj"}, use_fp8_bf16)[0];
-      y.qsa.q = LinW(A + "q_proj", in[0], use_fp8_bf16);
-      y.qsa.k = LinW(A + "k_proj", in[1], use_fp8_bf16);
-      y.qsa.v = LinW(A + "v_proj", in[2], use_fp8_bf16);
-      y.qsa.idx = LinW(A + "indexer.index_qk_proj", in[3], use_fp8_bf16);
-      if (!streaming_) y.qsa.o = LinW(A + "o_proj", os, use_fp8_bf16);
+      LoadLin(A + "q_proj", y.qsa.q, in[0], use_fp8_bf16);
+      LoadLin(A + "k_proj", y.qsa.k, in[1], use_fp8_bf16);
+      LoadLin(A + "v_proj", y.qsa.v, in[2], use_fp8_bf16);
+      LoadLin(A + "indexer.index_qk_proj", y.qsa.idx, in[3], use_fp8_bf16);
+      if (!streaming_) LoadLin(A + "o_proj", y.qsa.o, os, use_fp8_bf16);
       y.qsa.q_norm1 = F32(A + "q_norm.weight", 1.f);
       y.qsa.k_norm1 = F32(A + "k_norm.weight", 1.f);
       y.qsa.iq_norm1 = F32(A + "indexer.q_layernorm.weight", 1.f);
       y.qsa.ik_norm1 = F32(A + "indexer.k_layernorm.weight", 1.f);
-      if (streaming_) y.qsa.o = LinW(A + "o_proj", os, use_fp8_bf16);
+      if (streaming_) LoadLin(A + "o_proj", y.qsa.o, os, use_fp8_bf16);
     } else {
       const std::string G = L + "linear_attn.";
       const auto in = FrontSplits({G + "in_proj_qkv", G + "in_proj_z"}, use_fp8_bf16);
       const int os = FrontSplits({G + "out_proj"}, use_fp8_bf16)[0];
-      y.gdn.qkv = LinW(G + "in_proj_qkv", in[0], use_fp8_bf16);
-      y.gdn.z = LinW(G + "in_proj_z", in[1], use_fp8_bf16);
-      if (!streaming_) y.gdn.out = LinW(G + "out_proj", os, use_fp8_bf16);
+      LoadLin(G + "in_proj_qkv", y.gdn.qkv, in[0], use_fp8_bf16);
+      LoadLin(G + "in_proj_z", y.gdn.z, in[1], use_fp8_bf16);
+      if (!streaming_) LoadLin(G + "out_proj", y.gdn.out, os, use_fp8_bf16);
       y.gdn.ab = Concat16({G + "in_proj_a.weight", G + "in_proj_b.weight"});
       y.gdn.conv = F32(G + "conv1d.weight", 0.f);
       y.gdn.A_log = F32(G + "A_log", 0.f);
       y.gdn.dt_bias = F32(G + "dt_bias", 0.f);
       y.gdn.gamma = F32(G + "norm.weight", 0.f);
-      if (streaming_) y.gdn.out = LinW(G + "out_proj", os, use_fp8_bf16);
+      if (streaming_) LoadLin(G + "out_proj", y.gdn.out, os, use_fp8_bf16);
     }
-    if (streaming_) y.hcm = HcW(L + "mlp_hyper_connection.", true);
+    if (streaming_) LoadHc(L + "mlp_hyper_connection.", true, y.hcm);
     const std::string M = L + "mlp.";
     y.moe.router = Concat16({M + "gate.weight", M + "shared_expert_gate.weight"});
-    y.moe.sg = LinW(M + "shared_expert.gate_proj", 0, use_fp8_bf16);
-    y.moe.su = LinW(M + "shared_expert.up_proj", 0, use_fp8_bf16);
-    y.moe.sd = LinW(M + "shared_expert.down_proj", 0, use_fp8_bf16);
+    QueueRouterHuff(M + "gate.weight", M + "shared_expert_gate.weight", &y.moe.router_huff);
+    LoadLin(M + "shared_expert.gate_proj", y.moe.sg, 0, use_fp8_bf16);
+    LoadLin(M + "shared_expert.up_proj", y.moe.su, 0, use_fp8_bf16);
+    LoadLin(M + "shared_expert.down_proj", y.moe.sd, 0, use_fp8_bf16);
     if (use_fp8_bf16) {
       y.moe.is_fp8 = true;
       y.moe.fp8_experts.resize(kExperts);
@@ -377,21 +384,21 @@ class Loader {
       LayerW(P + "layers." + std::to_string(l) + ".", m.L[l], IsQsa(l));
     }
     if (streaming) {
-      m.final_hc = HcW(P + "hyper_connection_mixer.", false);
-      m.head = LinW("lm_head", FrontSplits({"lm_head"})[0]);
+      LoadHc(P + "hyper_connection_mixer.", false, m.final_hc);
+      LoadLin("lm_head", m.head, FrontSplits({"lm_head"})[0]);
     }
-    m.mtp.fe = LinW("mtp.fc_embedding", 0, mtp_native_fp8_bf16_);
-    m.mtp.fh = LinW("mtp.fc_hidden", 0, mtp_native_fp8_bf16_);
+    LoadLin("mtp.fc_embedding", m.mtp.fe, 0, mtp_native_fp8_bf16_);
+    LoadLin("mtp.fc_hidden", m.mtp.fh, 0, mtp_native_fp8_bf16_);
     m.mtp.ne1 = F32("mtp.pre_fc_norm_embedding.weight", 1.f);
     m.mtp.nh1 = F32("mtp.pre_fc_norm_hidden.weight", 1.f);
     // CRUCIBLE_DRAFT_CHAIN hc8: int8 HC for the MTP layer and its mixer only (drafts only; the trunk keeps fp16).
     hc8_site_ = hc8_ || mtp_hc8_;
     LayerW("mtp.layers.0.", m.mtp.L, IsQsa(kMtpLayer), mtp_native_fp8_bf16_);
-    m.mtp.mixer = HcW("mtp.hyper_connection_mixer.", false);
+    LoadHc("mtp.hyper_connection_mixer.", false, m.mtp.mixer, false);
     hc8_site_ = hc8_;
     if (!streaming) {
-      m.final_hc = HcW(P + "hyper_connection_mixer.", false);
-      m.head = LinW("lm_head", FrontSplits({"lm_head"})[0]);
+      LoadHc(P + "hyper_connection_mixer.", false, m.final_hc);
+      LoadLin("lm_head", m.head, FrontSplits({"lm_head"})[0]);
       PleW(P + kPleTensor, m.ple);
     }
     if (static_arena.total() != planned) Die("static weight layout does not match its planned size");
@@ -399,6 +406,7 @@ class Loader {
     m.static_bytes = static_arena.total();
     active_ = &arena_;
     Run();
+    RunHuffJobs();
     for (int l = 0; l < kLayers; ++l) Upload(m.L[l].moe);
     Upload(m.mtp.L.moe);
     m.bytes = arena_.total() + static_arena.total();
@@ -426,6 +434,13 @@ class Loader {
     else if (mtp_hc8_)
       std::fprintf(stderr, "draft chain: MTP HC int8 (CRUCIBLE_DRAFT_CHAIN hc8): %d sites, fn group %d, up group %d\n",
                    hc8_sites_, kHc8FnGroup, kHc8UpGroup);
+    if (huff_count_.load() > 0) {
+      const size_t raw_b = huff_raw_bytes_.load();
+      const size_t comp_b = huff_comp_bytes_.load();
+      const double bpw = raw_b > 0 ? (static_cast<double>(comp_b) * 16.0 / static_cast<double>(raw_b)) : 0.0;
+      std::fprintf(stderr, "BF16 Huffman-in-LDS: %zu tensors (%.2f GB -> %.2f GB, %.2f b/w, 0-ULP verified)\n",
+                   huff_count_.load(), raw_b / 1e9, comp_b / 1e9, bpw);
+    }
     PrintWidths(m);
   }
 
@@ -672,11 +687,56 @@ class Loader {
                       }});
   }
 
-  Lin LinW(const std::string& p, int front_s = 0, bool force_bf16 = false) {
-    Lin L;
+  void LoadLin(const std::string& p, Lin& L, int front_s = 0, bool force_bf16 = false) {
+    L = Lin{};
     const bool bf16_mtp_fc = (p == "mtp.fc_hidden" || p == "mtp.fc_embedding") &&
                              ck_.Has(p + ".weight") && ck_.Info(p + ".weight").dtype == "BF16";
     if (native_fp8_bf16_ || force_bf16 || bf16_mtp_fc) {
+      const std::string wn = p + ".weight";
+      const auto& ti = Info(wn);
+      if (ti.dtype != "BF16" || ti.shape.size() != 2) ck_.Error(wn, "expected 2D BF16 weight");
+      L.O = int(ti.shape[0]);
+      L.I = int(ti.shape[1]);
+      size_t wb = 0;
+      const uint8_t* wsrc = Src(wn, &wb);
+      if (streaming_) {
+        // Streaming EXL3 checkpoints include BF16 mtp.fc_* in ExpectedStaticBytes: preserve exact static_arena size
+        // and queue an optional Huffman copy in arena_.
+        L.bf16 = reinterpret_cast<uint16_t*>(Raw(wn));
+        if (L.I >= 256 && (L.I % 64) == 0) {
+          HuffJob job{};
+          job.src_a = wsrc;
+          job.bytes_a = wb;
+          job.M = L.O;
+          job.K = L.I;
+          job.fallback_to_raw_bf16 = false;
+          job.target_lin = &L;
+          job.target_view = &L.huff;
+          huff_jobs_.push_back(std::move(job));
+        }
+        return;
+      }
+      if (L.I >= 256 && (L.I % 64) == 0) {
+        HuffJob job{};
+        job.src_a = wsrc;
+        job.bytes_a = wb;
+        job.M = L.O;
+        job.K = L.I;
+        job.fallback_to_raw_bf16 = true;
+        job.target_lin = &L;
+        job.target_view = &L.huff;
+        huff_jobs_.push_back(std::move(job));
+        return;
+      }
+      L.bf16 = reinterpret_cast<uint16_t*>(Raw(wn));
+      return;
+    }
+    LinGroup({p}, {&L}, front_s);
+  }
+
+  Lin LinW(const std::string& p, int front_s = 0, bool force_bf16 = false) {
+    Lin L;
+    if (native_fp8_bf16_ || force_bf16) {
       const std::string wn = p + ".weight";
       const auto& ti = Info(wn);
       if (ti.dtype != "BF16" || ti.shape.size() != 2) ck_.Error(wn, "expected 2D BF16 weight");
@@ -687,6 +747,89 @@ class Loader {
     }
     LinGroup({p}, {&L}, front_s);
     return L;
+  }
+
+  void QueueRouterHuff(const std::string& gate_name, const std::string& sh_name,
+                       huff_bf16::Bf16HuffmanDeviceView* dst_view) {
+    if (kHidden < 256 || (kHidden % 64) != 0) return;
+    size_t ba = 0, bb = 0;
+    const uint8_t* sa = Src(gate_name, &ba);
+    const uint8_t* sb = Src(sh_name, &bb);
+    const std::string& da = Info(gate_name).dtype;
+    const std::string& db = Info(sh_name).dtype;
+    if ((da != "F16" && da != "BF16") || (db != "F16" && db != "BF16")) return;
+    if (ba + bb != static_cast<size_t>(kExperts + 1) * kHidden * 2) return;
+    const bool a_bf16 = (da == "BF16");
+    const bool b_bf16 = (db == "BF16");
+    // Build the exact same F16 words as Concat16 (Bf16ToHalf for BF16 parts, raw F16 copy for F16 parts)
+    // before applying the strict 0-ULP F16->BF16->F16 gate so R <= 32 (router_huff) and R > 32 (L.moe.router)
+    // always multiply by bit-identical weights.
+    HuffJob job{};
+    job.M = kExperts + 1;
+    job.K = kHidden;
+    job.fallback_to_raw_bf16 = false;
+    job.target_view = dst_view;
+    job.custom_f16_builder = [sa, sb, ba, bb, a_bf16, b_bf16](std::vector<uint16_t>& out_f16) {
+      const size_t na = ba / 2;
+      const size_t nb = bb / 2;
+      out_f16.resize(na + nb);
+      auto fill_part = [](const uint8_t* src, size_t cnt, bool is_bf16, uint16_t* dst) {
+        if (!is_bf16) {
+          std::memcpy(dst, src, cnt * 2);
+          return;
+        }
+        for (size_t i = 0; i < cnt; ++i) {
+          uint16_t h = 0;
+          bool exact = false;
+          if (!Bf16ToHalf(Read16(src, i), &h, &exact)) h = 0x7E00u;  // NaN forces 0-ULP rejection
+          dst[i] = h;
+        }
+      };
+      fill_part(sa, na, a_bf16, out_f16.data());
+      fill_part(sb, nb, b_bf16, out_f16.data() + na);
+    };
+    huff_jobs_.push_back(std::move(job));
+  }
+
+  void LoadHc(const std::string& p, bool inject, Hc& out, bool allow_huff = true) {
+    out = HcW(p, inject);
+    if (hc8_site_ || !allow_huff) return;
+    // Non-INT8 HC sites (CRUCIBLE_EXACT=1 / FP16): paired strict 0-ULP Wave32 BF16 Huffman admission.
+    // Engine::HcRead requires BOTH fn_huff and up_huff, so we evaluate fn FIRST and allocate zero GPU VRAM
+    // unless both fn and F16-rounded up pass 100% 0-ULP F16->BF16->F16 exactness and comp_bytes < raw_bytes.
+    if (kHidden < 256 || (kHidden % 64) != 0 || kRank < 256 || (kRank % 64) != 0) return;
+    const std::string un = p + "input_mix_weight_up.weight";
+    size_t ub = 0;
+    const uint8_t* usrc = Src(un, &ub);
+    const std::string& udtype = Info(un).dtype;
+    if ((udtype != "F16" && udtype != "BF16") || ub != static_cast<size_t>(kWide) * kRank * 2) return;
+
+    const int M = out.M;
+    const bool ubf = (udtype == "BF16");
+    auto fn_build = HcFn(p, inject);
+    HuffJob pjob{};
+    pjob.is_hc_pair = true;
+    pjob.M = M * kStreams;
+    pjob.K = kHidden;
+    pjob.target_view = &out.fn_huff;
+    pjob.custom_f16_builder = [M, fn_build](std::vector<uint16_t>& out_f16) {
+      out_f16.resize(static_cast<size_t>(M) * kWide);
+      fn_build(reinterpret_cast<uint8_t*>(out_f16.data()));
+    };
+    pjob.pair_M = kWide;
+    pjob.pair_K = kRank;
+    pjob.pair_target_view = &out.up_huff;
+    pjob.pair_f16_builder = [usrc, ub, ubf](std::vector<uint16_t>& out_f16) {
+      const size_t n = static_cast<size_t>(kWide) * kRank;
+      out_f16.resize(n);
+      if (ubf) {
+        _Float16* dst = reinterpret_cast<_Float16*>(out_f16.data());
+        for (size_t i = 0; i < n; ++i) dst[i] = (_Float16)ToF(Read16(usrc, i), true);
+      } else {
+        std::memcpy(out_f16.data(), usrc, ub);
+      }
+    };
+    huff_jobs_.push_back(std::move(pjob));
   }
 
   void Fp8ExpertW(const std::string& p, qwen4::Fp8ExpertPtrs& e) {
@@ -1131,6 +1274,200 @@ class Loader {
     tasks_.clear();
   }
 
+  void RunHuffJobs() {
+    if (huff_jobs_.empty()) return;
+    // LPT order: start largest matrices (e.g. lm_head) first across the 12-worker pool, with deterministic tie-break.
+    for (size_t idx = 0; idx < huff_jobs_.size(); ++idx) huff_jobs_[idx].order = idx;
+    std::sort(huff_jobs_.begin(), huff_jobs_.end(), [](const HuffJob& a, const HuffJob& b) {
+      const size_t sa = static_cast<size_t>(a.M) * static_cast<size_t>(a.K);
+      const size_t sb = static_cast<size_t>(b.M) * static_cast<size_t>(b.K);
+      return (sa != sb) ? (sa > sb) : (a.order < b.order);
+    });
+
+    constexpr int kWorkers = 12;
+    constexpr size_t kStage = size_t(64) << 20;
+    const int n_workers = std::min<int>(kWorkers, static_cast<int>(huff_jobs_.size()));
+    std::atomic<size_t> next{0};
+    std::mutex arena_mu;
+
+    auto upload_chunked = [&](uint8_t* dev_dst, const uint8_t* host_src, size_t bytes, uint8_t* stage,
+                              hipStream_t st) {
+      for (size_t o = 0; o < bytes; o += kStage) {
+        const size_t n = std::min(kStage, bytes - o);
+        std::memcpy(stage, host_src + o, n);
+        HIP_OK(hipMemcpyAsync(dev_dst + o, stage, n, hipMemcpyHostToDevice, st));
+        HIP_OK(hipStreamSynchronize(st));
+      }
+    };
+
+    auto publish_encoded = [&](huff_bf16::EncodedBf16Matrix& enc, huff_bf16::Bf16HuffmanDeviceView* dst_view,
+                               uint8_t* stage, hipStream_t st) {
+      uint8_t* dev = nullptr;
+      {
+        const std::lock_guard<std::mutex> lk(arena_mu);
+        dev = arena_.Alloc(enc.comp_bytes);
+      }
+      std::vector<uint8_t> host_blob(enc.comp_bytes);
+      const huff_bf16::Bf16HuffmanDeviceView view = huff_bf16::PackDeviceBlob(enc, host_blob.data(), dev);
+      enc = huff_bf16::EncodedBf16Matrix{};
+      upload_chunked(dev, host_blob.data(), host_blob.size(), stage, st);
+      if (dst_view) *dst_view = view;
+      huff_count_.fetch_add(1);
+      huff_raw_bytes_.fetch_add(view.raw_bytes);
+      huff_comp_bytes_.fetch_add(view.comp_bytes);
+    };
+
+    auto work = [&]() {
+      struct WorkerResources {
+        Loader* self = nullptr;
+        uint8_t* stage = nullptr;
+        hipStream_t st = nullptr;
+        ~WorkerResources() {
+          if (st) (void)hipStreamDestroy(st);
+          if (stage) {
+            (void)hipHostFree(stage);
+            self->stage_live_.fetch_sub(kStage);
+          }
+        }
+      } res{this, nullptr, nullptr};
+      HIP_OK(hipHostMalloc(&res.stage, kStage));
+      StageAdded(kStage);
+      HIP_OK(hipStreamCreateWithFlags(&res.st, hipStreamNonBlocking));
+
+      for (size_t i; (i = next++) < huff_jobs_.size();) {
+        const HuffJob& job = huff_jobs_[i];
+        if (job.is_hc_pair) {
+          // Evaluate fn FIRST; allocate zero GPU VRAM unless both fn and up pass 0-ULP admission.
+          std::vector<uint16_t> fn_f16, fn_bf16;
+          job.custom_f16_builder(fn_f16);
+          huff_bf16::EncodedBf16Matrix fn_enc;
+          if (huff_bf16::ConvertF16ExactToBf16(fn_f16.data(), fn_f16.size(), fn_bf16)) {
+            fn_f16.clear();
+            fn_f16.shrink_to_fit();
+            if (huff_bf16::TryEncodeBf16Matrix(fn_bf16.data(), job.M, job.K, fn_enc, 1, true)) {
+              fn_bf16.clear();
+              fn_bf16.shrink_to_fit();
+              std::vector<uint16_t> up_f16, up_bf16;
+              job.pair_f16_builder(up_f16);
+              huff_bf16::EncodedBf16Matrix up_enc;
+              if (huff_bf16::ConvertF16ExactToBf16(up_f16.data(), up_f16.size(), up_bf16)) {
+                up_f16.clear();
+                up_f16.shrink_to_fit();
+                if (huff_bf16::TryEncodeBf16Matrix(up_bf16.data(), job.pair_M, job.pair_K, up_enc, 1, true)) {
+                  up_bf16.clear();
+                  up_bf16.shrink_to_fit();
+                  publish_encoded(fn_enc, job.target_view, res.stage, res.st);
+                  publish_encoded(up_enc, job.pair_target_view, res.stage, res.st);
+                }
+              }
+            }
+          }
+          ++ndone_;
+          continue;
+        }
+
+        const size_t elems = static_cast<size_t>(job.M) * static_cast<size_t>(job.K);
+        std::vector<uint16_t> bf16_buf;
+        bool exact_ok = true;
+
+        if (job.custom_f16_builder) {
+          std::vector<uint16_t> f16_tmp;
+          job.custom_f16_builder(f16_tmp);
+          exact_ok = huff_bf16::ConvertF16ExactToBf16(f16_tmp.data(), f16_tmp.size(), bf16_buf);
+        } else {
+          bf16_buf.resize(elems);
+          auto load_part = [&](const uint8_t* src, size_t bytes, bool is_f16, size_t dst_off) -> bool {
+            const size_t cnt = bytes / 2;
+            if (!is_f16) {
+              std::memcpy(bf16_buf.data() + dst_off, src, bytes);
+              return true;
+            }
+            for (size_t k = 0; k < cnt; ++k) {
+              uint16_t h = 0;
+              std::memcpy(&h, src + k * 2, sizeof(h));
+              uint16_t bf = 0;
+              if (!huff_bf16::F16RoundTripsExactThroughBf16(h, bf)) return false;
+              bf16_buf[dst_off + k] = bf;
+            }
+            return true;
+          };
+          exact_ok = load_part(job.src_a, job.bytes_a, job.is_f16_a, 0);
+          if (exact_ok && job.src_b && job.bytes_b > 0) {
+            exact_ok = load_part(job.src_b, job.bytes_b, job.is_f16_b, job.bytes_a / 2);
+          }
+        }
+
+        huff_bf16::EncodedBf16Matrix enc;
+        const bool encoded = exact_ok && huff_bf16::TryEncodeBf16Matrix(bf16_buf.data(), job.M, job.K, enc, 1, true);
+        if (encoded) {
+          bf16_buf.clear();
+          bf16_buf.shrink_to_fit();
+          publish_encoded(enc, job.target_view, res.stage, res.st);
+        } else if (job.fallback_to_raw_bf16 && job.target_lin) {
+          const size_t raw_bytes = elems * sizeof(uint16_t);
+          uint8_t* dev = nullptr;
+          {
+            const std::lock_guard<std::mutex> lk(arena_mu);
+            dev = arena_.Alloc(raw_bytes);
+          }
+          upload_chunked(dev, reinterpret_cast<const uint8_t*>(bf16_buf.data()), raw_bytes, res.stage, res.st);
+          job.target_lin->bf16 = reinterpret_cast<uint16_t*>(dev);
+        }
+        ++ndone_;
+      }
+    };
+
+    const crucible::FatalMode mode = crucible::CurrentFatalMode();
+    std::exception_ptr failure;
+    std::mutex failure_mutex;
+    auto guarded = [&]() {
+      if (mode == crucible::FatalMode::kExit) return work();
+      const crucible::FatalScope scope(mode);
+      try {
+        work();
+      } catch (...) {
+        next = huff_jobs_.size();
+        const std::lock_guard<std::mutex> lock(failure_mutex);
+        if (!failure) failure = std::current_exception();
+      }
+    };
+    std::vector<std::thread> ts;
+    ts.reserve(static_cast<size_t>(n_workers));
+    struct JoinGuard {
+      std::vector<std::thread>& threads;
+      ~JoinGuard() {
+        for (auto& th : threads) {
+          if (th.joinable()) th.join();
+        }
+      }
+    } join_guard{ts};
+    for (int i = 0; i < n_workers; ++i) ts.emplace_back(guarded);
+    for (auto& t : ts) t.join();
+    if (failure) std::rethrow_exception(failure);
+    huff_jobs_.clear();
+  }
+
+  struct HuffJob {
+    size_t order = 0;
+    const uint8_t* src_a = nullptr;
+    const uint8_t* src_b = nullptr;
+    size_t bytes_a = 0;
+    size_t bytes_b = 0;
+    bool is_f16_a = false;
+    bool is_f16_b = false;
+    int M = 0;
+    int K = 0;
+    bool fallback_to_raw_bf16 = false;
+    bool is_hc_pair = false;
+    int pair_M = 0;
+    int pair_K = 0;
+    Lin* target_lin = nullptr;
+    huff_bf16::Bf16HuffmanDeviceView* target_view = nullptr;
+    huff_bf16::Bf16HuffmanDeviceView* pair_target_view = nullptr;
+    std::function<void(std::vector<uint16_t>&)> custom_f16_builder;
+    std::function<void(std::vector<uint16_t>&)> pair_f16_builder;
+  };
+
   void StageAdded(size_t n) {
     const size_t live = stage_live_.fetch_add(n) + n;
     size_t peak = stage_peak_.load();
@@ -1151,7 +1488,9 @@ class Loader {
   bool hc8_site_ = hc8_;
   int hc8_sites_ = 0;
   std::vector<Task> tasks_;
+  std::vector<HuffJob> huff_jobs_;
   std::atomic<size_t> ndone_{0};
+  std::atomic<size_t> huff_count_{0}, huff_raw_bytes_{0}, huff_comp_bytes_{0};
 };
 
 }  // namespace crucible
