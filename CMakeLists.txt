@@ -254,6 +254,12 @@ target_link_libraries(deepseekv41_vision_test PRIVATE crucible_host crucible_con
 target_compile_options(deepseekv41_vision_test PRIVATE -O2 -UNDEBUG)
 add_test(NAME deepseekv41_vision_test COMMAND deepseekv41_vision_test)
 
+# v0.45.2 prefill dispatch rules (prefill_policy.h).
+add_executable(deepseekv41_prefill_policy_test tests/deepseekv41/test_deepseekv41_prefill_policy.cc)
+target_include_directories(deepseekv41_prefill_policy_test PRIVATE "${CMAKE_SOURCE_DIR}")
+target_compile_options(deepseekv41_prefill_policy_test PRIVATE -O2 -UNDEBUG)
+add_test(NAME deepseekv41_prefill_policy_test COMMAND deepseekv41_prefill_policy_test)
+
 add_executable(deepseekv41_parity_driver tests/deepseekv41/deepseekv41_parity_driver.cc)
 target_include_directories(deepseekv41_parity_driver PRIVATE "${CMAKE_SOURCE_DIR}")
 target_link_libraries(deepseekv41_parity_driver PRIVATE crucible_host Threads::Threads)
@@ -852,3 +858,22 @@ add_custom_command(
   COMMAND_EXPAND_LISTS
 )
 add_custom_target(test_deepseekv41_batched_gpu DEPENDS "${TEST_DEEPSEEKV41_BATCHED_GPU_BIN}")
+
+# v0.45.2 prefill sprint GPU parity binary (built offline, run on the GPU host in default and CRUCIBLE_EXACT=1).
+add_hip_tu(test_deepseekv41_prefill_v0452_gpu_obj tests/deepseekv41/test_deepseekv41_prefill_v0452_gpu.hip TEST_DSV41_PREFILL_V0452_GPU_OBJ)
+set(TEST_DEEPSEEKV41_PREFILL_V0452_GPU_BIN "${CMAKE_BINARY_DIR}/bin/test_deepseekv41_prefill_v0452_gpu")
+add_custom_command(
+  OUTPUT "${TEST_DEEPSEEKV41_PREFILL_V0452_GPU_BIN}"
+  COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/bin"
+  COMMAND "${HIPCC}" --offload-arch=${GPU_ARCH} --rocm-path=${ROCM_PATH}
+          "${TEST_DSV41_PREFILL_V0452_GPU_OBJ}"
+          -Wl,--start-group
+          "$<TARGET_FILE:crucible_host>"
+          -Wl,--end-group
+          ${CRUCIBLE_LINK_RPATH} -ldl -pthread
+          -o "${TEST_DEEPSEEKV41_PREFILL_V0452_GPU_BIN}"
+  DEPENDS test_deepseekv41_prefill_v0452_gpu_obj crucible_host "${TEST_DSV41_PREFILL_V0452_GPU_OBJ}"
+  COMMENT "LINK ${TEST_DEEPSEEKV41_PREFILL_V0452_GPU_BIN}"
+  COMMAND_EXPAND_LISTS
+)
+add_custom_target(test_deepseekv41_prefill_v0452_gpu DEPENDS "${TEST_DEEPSEEKV41_PREFILL_V0452_GPU_BIN}")

@@ -156,10 +156,19 @@ inline void RunPackedDense(const Dsv41DeviceLinear& lin, const Dsv41DeviceLinear
     } else {
       hipLaunchKernelGGL(Dsv41PackDenseKernel<true>, pack, dim3(256), 0, stream, lin, groups, count, src, rows, x);
     }
-    CheckLaunch("PackDenseK5");
-    hipLaunchKernelGGL(Dsv41K5ProjectKernel, dim3(tile_cols, tile_rows, count), dim3(128), 0, stream,
-                       lin, groups, count, x, rows, round, dst);
-    CheckLaunch("DenseK5Project");
+    CheckLaunch("PackDenseExl3");
+    // Dsv41UsePackedDense and Dsv41UsePackedWoA admit only K=5 and K=6 here.
+    const dim3 grid(tile_cols, tile_rows, count);
+    if (lin.exl3_k == 6) {
+      hipLaunchKernelGGL(Dsv41DenseProjectKernel<6>, grid, dim3(128), 0, stream, lin, groups, count, x, rows, round,
+                         dst);
+    } else if (lin.exl3_k == 5) {
+      hipLaunchKernelGGL(Dsv41DenseProjectKernel<5>, grid, dim3(128), 0, stream, lin, groups, count, x, rows, round,
+                         dst);
+    } else {
+      throw std::invalid_argument("deepseek_v41 gpu: packed dense prefill needs EXL3 K=5 or K=6");
+    }
+    CheckLaunch("DenseExl3Project");
   }
 }
 
@@ -172,9 +181,8 @@ inline void RunDeviceLinear(const Dsv41DeviceLinear& lin, const float* src, int 
   if (rows <= 0) return;
   const bool packed_f16 = lin.IsDenseF16() && lin.out_dim >= 1024 &&
                           static_cast<size_t>(lin.out_dim) * lin.in_dim * sizeof(__half) <= (1ull << 31);
-  if (!exact_mode && rows >= 64 && xh_scratch && (lin.exl3_k == 5 || packed_f16) &&
-      (lin.in_dim % 128 == 0) && (lin.out_dim % 128 == 0) &&
-      static_cast<size_t>(rows) * lin.in_dim * sizeof(__half) <= (1ull << 31)) {
+  if (Dsv41UsePackedDense(exact_mode, rows, xh_scratch != nullptr, lin.IsExl3() ? lin.exl3_k : -1, packed_f16,
+                          lin.in_dim, lin.out_dim)) {
     RunPackedDense(lin, nullptr, 1, src, rows, round_bf16, xh_scratch, dst, stream);
     return;
   }
@@ -467,8 +475,7 @@ inline void RunWoAGroupsGpu(const std::vector<Dsv41DeviceLinear>& wo_a_groups, c
   const bool grouped = wo_a_exl3_k > 0 && d_wo_a_groups && (grp_in & 127) == 0 && (o_rank & 127) == 0;
   // The query buffer is dead after attention. It holds twice the packed input size.
   __half* xh_packed = reinterpret_cast<__half*>(dead_q_alias);
-  if (grouped && !exact_mode && rows >= 64 && wo_a_exl3_k == 5 &&
-      static_cast<size_t>(rows) * grp_in * sizeof(__half) <= (1ull << 31)) {
+  if (Dsv41UsePackedWoA(exact_mode, grouped, rows, wo_a_exl3_k, grp_in)) {
     RunPackedDense(wo_a_groups.front(), d_wo_a_groups, o_groups, attn_o, rows, true, xh_packed, o_mid, stream, quantize);
     return;
   }

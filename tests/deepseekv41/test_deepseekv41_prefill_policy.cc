@@ -1,0 +1,112 @@
+// Host tests for the DeepSeek-V4.1 prefill dispatch rules (prefill_policy.h): the packed 128-row projection must
+// cover every K=5 and K=6 dense projection of the 1214 pack, and CRUCIBLE_EXACT=1 must keep the GEMV order.
+#include "../../engine/model/deepseekv41/geometry.h"
+#include "../../engine/model/deepseekv41/prefill_policy.h"
+
+#include <cstdint>
+#include <cstdio>
+#include <random>
+
+using namespace crucible::deepseekv41;
+
+static int g_failures = 0;
+
+#define CHECK(cond)                                                        \
+  do {                                                                     \
+    if (!(cond)) {                                                         \
+      std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+      ++g_failures;                                                        \
+    }                                                                      \
+  } while (0)
+
+struct Projection {
+  const char* name;
+  int in_dim;
+  int out_dim;
+};
+
+static void TestPackedWidths() {
+  CHECK(Dsv41PackedDenseWidth(5));
+  CHECK(Dsv41PackedDenseWidth(6));
+  for (int k : {-1, 0, 1, 15, 2, 25, 3, 35, 4, 7, 8}) CHECK(!Dsv41PackedDenseWidth(k));
+}
+
+// The ten K=6 dense projection types of the 1214 pack and the K=5 query up projection.
+static void TestFlashProjections() {
+  constexpr auto g = kDeepseekV41Flash;
+  const Projection projections[] = {
+      {"wq_a", g.hidden_size, g.q_lora_rank},
+      {"wq_b", g.q_lora_rank, g.num_attention_heads * g.head_dim},
+      {"wkv", g.hidden_size, g.head_dim},
+      {"wo_b", g.OTotalRank(), g.hidden_size},
+      {"shared.w1", g.hidden_size, g.moe_intermediate_size * g.n_shared_experts},
+      {"shared.w3", g.hidden_size, g.moe_intermediate_size * g.n_shared_experts},
+      {"shared.w2", g.moe_intermediate_size * g.n_shared_experts, g.hidden_size},
+      {"compressor.wkv", g.hidden_size, 2 * g.head_dim},
+      {"compressor.wgate", g.hidden_size, 2 * g.head_dim},
+      {"indexer.wq_b", g.q_lora_rank, g.index_n_heads * g.index_head_dim},
+  };
+  for (const auto& p : projections) {
+    for (int k : {5, 6}) {
+      for (int rows : {64, 1920, 2048, 4096}) {
+        const bool packed = Dsv41UsePackedDense(false, rows, true, k, false, p.in_dim, p.out_dim);
+        if (!packed) std::fprintf(stderr, "  %s K=%d rows=%d not packed\n", p.name, k, rows);
+        CHECK(packed);
+        CHECK(!Dsv41UsePackedDense(true, rows, true, k, false, p.in_dim, p.out_dim));
+      }
+      CHECK(!Dsv41UsePackedDense(false, 63, true, k, false, p.in_dim, p.out_dim));
+      CHECK(!Dsv41UsePackedDense(false, 4096, false, k, false, p.in_dim, p.out_dim));
+    }
+  }
+  for (int rows : {64, 2048, 4096}) {
+    CHECK(Dsv41UsePackedWoA(false, true, rows, 6, g.OGroupInDim()));
+    CHECK(Dsv41UsePackedWoA(false, true, rows, 5, g.OGroupInDim()));
+    CHECK(!Dsv41UsePackedWoA(true, true, rows, 6, g.OGroupInDim()));
+    CHECK(!Dsv41UsePackedWoA(false, false, rows, 6, g.OGroupInDim()));
+    CHECK(!Dsv41UsePackedWoA(false, true, rows, 4, g.OGroupInDim()));
+  }
+  CHECK(!Dsv41UsePackedWoA(false, true, 63, 6, g.OGroupInDim()));
+}
+
+static void TestShapeLimits() {
+  CHECK(!Dsv41UsePackedDense(false, 128, true, 6, false, 5120 + 64, 1024));
+  CHECK(!Dsv41UsePackedDense(false, 128, true, 6, false, 5120, 1024 + 64));
+  // 2^31 bytes of FP16 activations is the largest packed buffer the 32-bit offsets reach.
+  CHECK(Dsv41PackedBytesFit(4096, 1 << 18));
+  CHECK(!Dsv41PackedBytesFit(4096, (1 << 18) + 128));
+  CHECK(!Dsv41PackedBytesFit(0, 128));
+  CHECK(!Dsv41PackedBytesFit(128, 0));
+  // F16 dense weights take the packed path independent of the EXL3 width.
+  CHECK(Dsv41UsePackedDense(false, 64, true, -1, true, 1024, 1024));
+}
+
+// Fixed-seed property check against the rule written out once more, over random shapes and widths.
+static void TestPolicyProperty() {
+  std::mt19937 rng(20261217);
+  const int widths[] = {-1, 1, 15, 2, 25, 3, 35, 4, 5, 6, 7, 8};
+  for (int i = 0; i < 20000; ++i) {
+    const bool exact = rng() % 4 == 0;
+    const bool scratch = rng() % 8 != 0;
+    const bool f16 = rng() % 6 == 0;
+    const int k = widths[rng() % 12];
+    const int rows = static_cast<int>(rng() % 5000);
+    const int in_dim = 64 * static_cast<int>(1 + rng() % 160);
+    const int out_dim = 64 * static_cast<int>(1 + rng() % 160);
+    const bool expect = !exact && rows >= 64 && scratch && (k == 5 || k == 6 || f16) && in_dim % 128 == 0 &&
+                        out_dim % 128 == 0 && uint64_t(rows) * uint64_t(in_dim) * 2u <= (uint64_t{1} << 31);
+    CHECK(Dsv41UsePackedDense(exact, rows, scratch, k, f16, in_dim, out_dim) == expect);
+  }
+}
+
+int main() {
+  TestPackedWidths();
+  TestFlashProjections();
+  TestShapeLimits();
+  TestPolicyProperty();
+  if (g_failures != 0) {
+    std::fprintf(stderr, "deepseekv41_prefill_policy_test: %d failure(s)\n", g_failures);
+    return 1;
+  }
+  std::printf("deepseekv41_prefill_policy_test: PASS\n");
+  return 0;
+}

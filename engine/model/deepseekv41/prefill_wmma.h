@@ -3,6 +3,7 @@
 
 #include "../../exl3/prefill_linear.h"
 #include "gpu_kernels.h"
+#include "prefill_policy.h"
 
 namespace crucible::deepseekv41 {
 
@@ -271,14 +272,19 @@ __global__ void __launch_bounds__(256) Dsv41PackDenseKernel(
 
 constexpr int kDsv41DenseRows = 128;
 
-__global__ void __launch_bounds__(128) Dsv41K5ProjectKernel(
+// One instantiation per EXL3 width: a K=6 branch inside the K=5 body would raise its register count and
+// spill (exl3/prefill_linear.h notes 544 B scratch for a mixed K3..6 body). Weight loads keep aux=0 because
+// all 128-row tiles of a column block reuse the same weight tiles through L2 and MALL.
+template <int K>
+__global__ void __launch_bounds__(128) Dsv41DenseProjectKernel(
     Dsv41DeviceLinear lin, const Dsv41DeviceLinear* groups, int count, const __half* x, int rows,
     bool round, float* out) {
+  static_assert(Dsv41PackedDenseWidth(K), "packed dense prefill supports EXL3 K=5 and K=6");
   const int group = blockIdx.z;
   if (groups) lin = groups[group];
   const int first = blockIdx.y * kDsv41DenseRows;
   alignas(16) __shared__ float stage[16 * kFusedPad];
-  Dsv41PackedProject<5, kDsv41DenseRows / 16, false>(lin, x + static_cast<size_t>(group) * rows * lin.in_dim,
+  Dsv41PackedProject<K, kDsv41DenseRows / 16, false>(lin, x + static_cast<size_t>(group) * rows * lin.in_dim,
       rows, first, rows, nullptr, count * lin.out_dim, round, out + group * lin.out_dim, stage);
 }
 
