@@ -198,7 +198,7 @@ class NemoClaim {
 template<class Network> class NemoEngine final : public ffi::EngineBackend {
  public:
   explicit NemoEngine(const ffi::LoadConfig& cfg)
-      : context_(AdmitContext(cfg.context)), draft_(cfg.mtp_window != 0), network_(cfg.checkpoint,context_) {}
+      : context_(AdmitContext(cfg.context,cfg.host_reserve_mib)), draft_(cfg.mtp_window != 0), network_(cfg.checkpoint,context_) {}
   ffi::EngineInfo Info() const override { return {kVocab,context_,kChunk,2,72,kWidth}; }
   std::unique_ptr<ffi::SessionBackend> CreateSession(const ffi::SessionConfig& cfg) override {
     if (created_) throw ffi::Failure(CRUCIBLE_E_BUSY,"reload the engine before creating another session");
@@ -218,10 +218,10 @@ template<class Network> class NemoEngine final : public ffi::EngineBackend {
     }
   }
  private:
-  static int AdmitContext(int context) {
+  static int AdmitContext(int context, [[maybe_unused]] int reserve_mib) {
 #ifdef __HIPCC__
     // Check the process claim first. A duplicate load must report BUSY even if memory is low.
-    if (!FitsNano(Reservation(context),AvailableHostMemory().value_or(0),8192))
+    if (!FitsNano(Reservation(context),AvailableHostMemory().value_or(0),reserve_mib))
       throw ffi::Failure(CRUCIBLE_E_REFUSED,"NemoChonk needs more free host memory for this context");
 #endif
     return context;

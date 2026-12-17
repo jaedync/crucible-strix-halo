@@ -217,6 +217,7 @@ void Startup() {
   CHECK(mock.load.checkpoint == "model" && mock.load.context == 65536 && mock.load.prefill_rows == 16);
   CHECK(mock.load.mtp_window == 4096 && mock.config.slots == 1 && mock.config.slot_contexts == std::vector<int>{65536});
   CHECK(mock.config.cache_mib == 0 && !mock.config.fit && mock.config.host_reserve_mib == 11264);
+  CHECK(mock.load.host_reserve_mib == 11264);
   t.Send(R"({"op":"ping"})", "ping");
   CHECK(t.lines.size() == 1);
   t.Send(R"({"op":"shutdown"})", "shutdown");

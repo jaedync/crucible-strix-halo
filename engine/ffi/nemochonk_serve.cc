@@ -70,6 +70,7 @@ Settings ParseArgs(const ServeConfig& config) {
   }
   if (!seen.contains("--streams")) throw std::runtime_error("batch-v1 requires --streams 1");
   if (seen.contains("--no-mtp")) load.mtp_window = 0;
+  load.host_reserve_mib = session.host_reserve_mib;
   session.slot_contexts = {load.context};
   return settings;
 }
