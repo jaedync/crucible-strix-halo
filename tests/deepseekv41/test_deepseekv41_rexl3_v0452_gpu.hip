@@ -43,6 +43,52 @@ void Compare(const std::vector<float>& got, const std::vector<float>& ref, bool 
   Require(exact ? mismatches == 0 : max_error < 1e-4f, tag);
 }
 
+void ExtremeBlocks() {
+  constexpr int rows = 17, out = 32;
+  auto check = [&](const std::vector<float>& input, const std::vector<uint8_t>& weights,
+                   uint8_t scale, float expected) {
+    const int in = static_cast<int>(input.size());
+    std::vector<float> x(rows * in), ref(rows * out);
+    std::vector<uint8_t> w(in * out);
+    std::copy(weights.begin(), weights.end(), w.begin());
+    for (int r = 0; r < rows; ++r) {
+      std::copy(input.begin(), input.end(), x.begin() + r * in);
+      ref[r * out] = expected;
+    }
+    Dsv41DeviceArena arena(1u << 20);
+    Dsv41DeviceLinear lin;
+    lin.in_dim = in;
+    lin.out_dim = out;
+    lin.exl3_k = -2;
+    lin.weight_fp8 = arena.UploadVector(w);
+    lin.block_scale = arena.UploadVector(std::vector<uint8_t>(in / 32, scale));
+    const auto* data = arena.UploadVector(x);
+    auto* result = arena.UploadVector(ref);
+    for (bool exact : {true, false}) {
+      HIP_OK(hipMemset(result, 0xff, ref.size() * sizeof(float)));
+      gpu_detail::RunDeviceLinear(lin, data, rows, false, exact, nullptr, nullptr, result, nullptr);
+      Compare(Read(result, ref.size()), ref, true, exact ? "FP8 extreme exact" : "FP8 extreme prefill");
+    }
+  };
+  std::vector<float> x(32);
+  std::vector<uint8_t> w(32);
+  x[0] = 1.f;
+  x[1] = 0x1p-120f;
+  w[1] = 0x38;
+  check(x, w, 247, 1.f);
+  x[0] = 0x1p120f;
+  x[1] = 0.f;
+  w[0] = 0x7e;
+  w[1] = 0;
+  check(x, w, 0, 3.5f);
+  w.assign(5120, 0x7e);
+  for (float tiny : {0x1p-31f, 0x1.8p-30f}) {
+    x.assign(5120, tiny);
+    for (int i = 0; i < 5120; i += 32) { x[i] = 1.f; w[i] = 0; }
+    check(x, w, 127, 160 * 31 * 448 * tiny);
+  }
+}
+
 void Dense(int rows, int in, int out, bool exact) {
   std::mt19937 rng(89 + in);
   std::vector<uint8_t> w(in * out), scales(w.size() / 1024);
@@ -279,7 +325,7 @@ int main() {
     std::printf("REXL3 exact_mode=%d\n", exact);
     for (int rows : {1, 4, 6, 8, 64, 97, 4096}) Dense(rows, 160, 96, exact);
     Dense(96, 5120, 1280, exact);
-
+    ExtremeBlocks();
     if (!exact) SplitDecode();
     Checkpoint(false, exact);
     Checkpoint(true, exact);
