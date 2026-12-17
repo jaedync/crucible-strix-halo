@@ -139,7 +139,7 @@ inline hipError_t PrepareDense(uint16_t* w, const float* scales, size_t count, i
 // x[rows,k] and y[rows,stride] use FP32. The head has n=262144, k=3072.
 inline hipError_t DenseDecode(const uint16_t* w, const float* x, float* y, int rows,
                               int n, int k, int stride, hipStream_t stream) {
-  if (!w || !x || !y || !linear::DenseShape(rows,n,k,stride) || rows>8) return hipErrorInvalidValue;
+  if (!w || !x || !y || !linear::DenseShape(rows,n,k,stride)) return hipErrorInvalidValue;
   linear::DenseKernel<linear::kCold><<<dim3((n+3)/4,rows),linear::kThreads,0,stream>>>(w,x,y,n,k,stride);
   return hipGetLastError();
 }
@@ -149,7 +149,7 @@ inline hipError_t DenseDecode(const uint16_t* w, const float* x, float* y, int r
 inline hipError_t ExpertDecode(ExpertTable table, const int* ids, int rows, const float* x,
                                float* y, bool down, bool activate, hipStream_t stream) {
   using namespace linear;
-  if (!table || !ids || !x || !y || rows<1 || rows>8 || (down && activate)) return hipErrorInvalidValue;
+  if (!table || !ids || !x || !y || rows<1 || rows>4096 || (down && activate)) return hipErrorInvalidValue;
   const dim3 grid((down ? 768 : 4096)/kWaves,rows*linear::kTop);
   if (down) ExpertKernel<kCold,4096,768><<<grid,kThreads,0,stream>>>(table,ids,x,y,false);
   else ExpertKernel<kCold,768,4096><<<grid,kThreads,0,stream>>>(table,ids,x,y,activate);

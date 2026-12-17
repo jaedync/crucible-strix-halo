@@ -168,4 +168,28 @@ inline hipError_t DensePrefill(const uint16_t* w, const float* x, float* y, int 
   DenseTiles<<<dim3((n+127)/128,(rows+15)/16),kThreads,0,stream>>>(w,x,y,rows,n,k,stride);
   return hipGetLastError();
 }
+struct RouteScratch {
+  Tile* tiles;
+  int* perm;
+  int* ordinal;
+};
+
+// Pass the engine's exact flag. WMMA and the wave tree have different
+// accumulation orders. Even a one-bit discrepancy can cross a routing tie.
+inline hipError_t DenseProject(const uint16_t* w, const float* x, float* y, int rows,
+                               int n, int k, int stride, bool exact, hipStream_t stream) {
+  if (exact || rows<=8) return DenseDecode(w,x,y,rows,n,k,stride,stream);
+  return DensePrefill(w,x,y,rows,n,k,stride,stream);
+}
+
+inline hipError_t ExpertProject(ExpertTable table, const int* ids, int rows, const float* x,
+                                float* y, bool down, bool activate, bool exact,
+                                RouteScratch scratch, hipStream_t stream) {
+  if (exact || rows<=8) return ExpertDecode(table,ids,rows,x,y,down,activate,stream);
+  if (rows>4096 || !x || !y || !table || (down && activate)) return hipErrorInvalidValue;
+  const int slots = rows*linear::kTop;
+  hipError_t err = GroupRoutes(ids,slots,scratch.tiles,scratch.perm,scratch.ordinal,stream);
+  if (err!=hipSuccess) return err;
+  return ExpertPrefill(table,scratch.tiles,scratch.perm,slots,x,y,down,activate,stream);
+}
 }  // namespace crucible::nemochonk::kernels

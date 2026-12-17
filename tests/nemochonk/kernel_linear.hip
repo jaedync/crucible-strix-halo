@@ -5,6 +5,7 @@
 #include <bit>
 #include <cassert>
 #include <cmath>
+#include <cstring>
 #include <fstream>
 #include <random>
 #include <string>
@@ -139,6 +140,42 @@ static void Dense(int k, int n, int rows, bool real) {
   error.Report(rows<=8 ? "BF16 GEMV" : "BF16 WMMA",k,rows,(real || rows>8) ? 1e-5f : 0.f);
 }
 
+// Equal inputs can differ after a WMMA contraction and a lane reduction.
+// Use a cancellation at K=128 followed by small positive terms. The
+// subsequent nonlinearity makes the rounding point observable at W2.
+static void ExactOrder() {
+  constexpr int rows=17, k=768, n=4096;
+  std::vector<uint8_t> w(n*k/2), scales(n*k/32,127);
+  std::vector<uint16_t> bf(32*k);
+  for (auto [i,e] : {std::pair{0,-5},{32,-31},{128,-5},{256,-10},{320,-15},{512,-18}}) {
+    w[i/2] = i==128 ? 10 : 2;
+    scales[i/32] = 127+e;
+    bf[i] = format::Bfloat(std::ldexp(i==128 ? -1.f : 1.f,e));
+  }
+  Buffer<uint8_t> dw(w), ds(scales);
+  Buffer<uint16_t> db(bf);
+  std::vector<const uint8_t*> table(4*512);
+  table[0]=dw.ptr;
+  table[512]=ds.ptr;
+  Buffer<const uint8_t*> dt(table);
+  Buffer<float> x(std::vector<float>(rows*k,1.f)), batch(rows*10*n), one(10*n);
+  Buffer<int> ids(std::vector<int>(rows*10,0));
+  for (bool fuse : {false,true}) {
+    NK_CHECK(ExpertDecode(dt.ptr,ids.ptr,1,x.ptr,one.ptr,false,fuse,nullptr));
+    NK_CHECK(ExpertProject(dt.ptr,ids.ptr,rows,x.ptr,batch.ptr,false,fuse,true,{},nullptr));
+    auto expected=one.Get(), all=batch.Get();
+    assert(expected[0]>0);
+    for (int i=0;i<rows;++i)
+      assert(std::memcmp(expected.data(),all.data()+i*10*n,10*n*sizeof(float))==0);
+  }
+  NK_CHECK(DenseDecode(db.ptr,x.ptr,one.ptr,1,32,k,32,nullptr));
+  NK_CHECK(DenseProject(db.ptr,x.ptr,batch.ptr,rows,32,k,32,true,nullptr));
+  auto expected=one.Get(), all=batch.Get();
+  assert(expected[0]>0);
+  for (int i=0;i<rows;++i) assert(std::memcmp(expected.data(),all.data()+i*32,32*sizeof(float))==0);
+  puts("Exact mode: cancellation, fused W1 and dense batch match single-row decode bitwise");
+}
+
 static void GroupTest() {
   assert(!TileBound(-1) && !TileBound(40961));
   for (int slots : {1,15,16,17,511,512,513,1280,40959,40960}) {
@@ -208,6 +245,7 @@ static void PrepareTest() {
 
 int main(int argc, char** argv) {
   bool real = argc==2 && std::string(argv[1])=="--native";
+  ExactOrder();
   ActivationTest();
   GroupTest();
   PrepareTest();
