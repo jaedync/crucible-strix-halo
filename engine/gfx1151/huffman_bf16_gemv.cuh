@@ -11,6 +11,9 @@
 //   - Bitwise row-invariant across R = 1..16 (same chunk order and WaveSum reduction for every row).
 #pragma once
 
+#include <cstdio>
+#include <cstdlib>
+
 #include "common.h"
 #include "huffman_bf16_codec.h"
 
@@ -38,6 +41,18 @@ __device__ __forceinline__ uint16_t ReconstructBf16U16(uint32_t sm_word, uint32_
 
 __device__ __forceinline__ U32x2 LoadSmU32x2NT(const uint32_t* p) {
   return __builtin_nontemporal_load(reinterpret_cast<const U32x2*>(p));
+}
+
+template <bool HALF_X>
+__device__ __forceinline__ float4 LoadXQuad(const void* x_ptr, size_t base_elem) {
+  if constexpr (HALF_X) {
+    const uint2 h4 = *reinterpret_cast<const uint2*>(static_cast<const __half*>(x_ptr) + base_elem);
+    const float2 p0 = __half22float2(*reinterpret_cast<const __half2*>(&h4.x));
+    const float2 p1 = __half22float2(*reinterpret_cast<const __half2*>(&h4.y));
+    return make_float4(p0.x, p0.y, p1.x, p1.y);
+  } else {
+    return *reinterpret_cast<const float4*>(static_cast<const float*>(x_ptr) + base_elem);
+  }
 }
 
 template <bool HALF_X>
@@ -227,6 +242,54 @@ __global__ void __launch_bounds__(128) Bf16HuffmanGemvS1Kernel(Bf16HuffmanDevice
       br.Refill();
       acc[0] = fmaf(ReconstructBf16F32<0x02020404u>(sm2.y, br.NextEntryS1(lds_lut)), x1.z, acc[0]);
       acc[0] = fmaf(ReconstructBf16F32<0x03030404u>(sm2.y, br.NextEntryS1(lds_lut)), x1.w, acc[0]);
+    } else if constexpr (R_MAX <= 4) {
+      // Vectorized 4-wide x prefetch hoisted outside br.Refill() halves global loads and preserves
+      // 2-deep bitstream prefetch overlap for R = 2, 3, 4 (<= 62 VGPRs, 0 spills on gfx1151).
+      float4 xa[R_MAX];
+#pragma unroll
+      for (int r = 0; r < R_MAX; ++r) xa[r] = LoadXQuad<HALF_X>(x_ptr, static_cast<size_t>(r) * ldx + k_base);
+      br.Refill();
+      {
+        const float w0v = ReconstructBf16F32<0x00000404u>(sm2.x, br.NextEntryS1(lds_lut));
+        const float w1v = ReconstructBf16F32<0x01010404u>(sm2.x, br.NextEntryS1(lds_lut));
+#pragma unroll
+        for (int r = 0; r < R_MAX; ++r) {
+          acc[r] = fmaf(w0v, xa[r].x, acc[r]);
+          acc[r] = fmaf(w1v, xa[r].y, acc[r]);
+        }
+      }
+      br.Refill();
+      {
+        const float w2v = ReconstructBf16F32<0x02020404u>(sm2.x, br.NextEntryS1(lds_lut));
+        const float w3v = ReconstructBf16F32<0x03030404u>(sm2.x, br.NextEntryS1(lds_lut));
+#pragma unroll
+        for (int r = 0; r < R_MAX; ++r) {
+          acc[r] = fmaf(w2v, xa[r].z, acc[r]);
+          acc[r] = fmaf(w3v, xa[r].w, acc[r]);
+        }
+      }
+#pragma unroll
+      for (int r = 0; r < R_MAX; ++r) xa[r] = LoadXQuad<HALF_X>(x_ptr, static_cast<size_t>(r) * ldx + k_base + 4);
+      br.Refill();
+      {
+        const float w4v = ReconstructBf16F32<0x00000404u>(sm2.y, br.NextEntryS1(lds_lut));
+        const float w5v = ReconstructBf16F32<0x01010404u>(sm2.y, br.NextEntryS1(lds_lut));
+#pragma unroll
+        for (int r = 0; r < R_MAX; ++r) {
+          acc[r] = fmaf(w4v, xa[r].x, acc[r]);
+          acc[r] = fmaf(w5v, xa[r].y, acc[r]);
+        }
+      }
+      br.Refill();
+      {
+        const float w6v = ReconstructBf16F32<0x02020404u>(sm2.y, br.NextEntryS1(lds_lut));
+        const float w7v = ReconstructBf16F32<0x03030404u>(sm2.y, br.NextEntryS1(lds_lut));
+#pragma unroll
+        for (int r = 0; r < R_MAX; ++r) {
+          acc[r] = fmaf(w6v, xa[r].z, acc[r]);
+          acc[r] = fmaf(w7v, xa[r].w, acc[r]);
+        }
+      }
     } else {
       br.Refill();
       {
@@ -319,6 +382,52 @@ __global__ void __launch_bounds__(128) Bf16HuffmanGemvS2Kernel(Bf16HuffmanDevice
       br.Refill();
       acc[0] = fmaf(ReconstructBf16F32<0x02020404u>(sm2.y, br.NextEntryS2(lds_s1, lds_s2)), x1.z, acc[0]);
       acc[0] = fmaf(ReconstructBf16F32<0x03030404u>(sm2.y, br.NextEntryS2(lds_s1, lds_s2)), x1.w, acc[0]);
+    } else if constexpr (R_MAX <= 4) {
+      float4 xa[R_MAX];
+#pragma unroll
+      for (int r = 0; r < R_MAX; ++r) xa[r] = LoadXQuad<HALF_X>(x_ptr, static_cast<size_t>(r) * ldx + k_base);
+      br.Refill();
+      {
+        const float w0v = ReconstructBf16F32<0x00000404u>(sm2.x, br.NextEntryS2(lds_s1, lds_s2));
+        const float w1v = ReconstructBf16F32<0x01010404u>(sm2.x, br.NextEntryS2(lds_s1, lds_s2));
+#pragma unroll
+        for (int r = 0; r < R_MAX; ++r) {
+          acc[r] = fmaf(w0v, xa[r].x, acc[r]);
+          acc[r] = fmaf(w1v, xa[r].y, acc[r]);
+        }
+      }
+      br.Refill();
+      {
+        const float w2v = ReconstructBf16F32<0x02020404u>(sm2.x, br.NextEntryS2(lds_s1, lds_s2));
+        const float w3v = ReconstructBf16F32<0x03030404u>(sm2.x, br.NextEntryS2(lds_s1, lds_s2));
+#pragma unroll
+        for (int r = 0; r < R_MAX; ++r) {
+          acc[r] = fmaf(w2v, xa[r].z, acc[r]);
+          acc[r] = fmaf(w3v, xa[r].w, acc[r]);
+        }
+      }
+#pragma unroll
+      for (int r = 0; r < R_MAX; ++r) xa[r] = LoadXQuad<HALF_X>(x_ptr, static_cast<size_t>(r) * ldx + k_base + 4);
+      br.Refill();
+      {
+        const float w4v = ReconstructBf16F32<0x00000404u>(sm2.y, br.NextEntryS2(lds_s1, lds_s2));
+        const float w5v = ReconstructBf16F32<0x01010404u>(sm2.y, br.NextEntryS2(lds_s1, lds_s2));
+#pragma unroll
+        for (int r = 0; r < R_MAX; ++r) {
+          acc[r] = fmaf(w4v, xa[r].x, acc[r]);
+          acc[r] = fmaf(w5v, xa[r].y, acc[r]);
+        }
+      }
+      br.Refill();
+      {
+        const float w6v = ReconstructBf16F32<0x02020404u>(sm2.y, br.NextEntryS2(lds_s1, lds_s2));
+        const float w7v = ReconstructBf16F32<0x03030404u>(sm2.y, br.NextEntryS2(lds_s1, lds_s2));
+#pragma unroll
+        for (int r = 0; r < R_MAX; ++r) {
+          acc[r] = fmaf(w6v, xa[r].z, acc[r]);
+          acc[r] = fmaf(w7v, xa[r].w, acc[r]);
+        }
+      }
     } else {
       br.Refill();
       {
@@ -733,6 +842,12 @@ inline void LaunchBf16HuffmanGemv(const Bf16HuffmanDeviceView& view, const void*
                                   int num_streams = 4, bool use_s2 = false, hipStream_t stream = nullptr) {
   if (R <= 0) return;
   if (out_hidden == 0) out_hidden = view.M;
+  if (residual && !IsValidBf16ResidualLayout(view.M, out_hidden, num_streams, ldy, post != nullptr)) {
+    std::fprintf(stderr,
+                 "FATAL LaunchBf16HuffmanGemv invalid residual layout: M=%d out_hidden=%d num_streams=%d ldy=%d post=%d\n",
+                 view.M, out_hidden, num_streams, ldy, post != nullptr ? 1 : 0);
+    std::abort();
+  }
   if (half_x) {
     if (residual) LaunchBf16HuffmanGemvImpl<true, true>(view, x_ptr, ldx, y, ldy, post, R, out_hidden, num_streams, use_s2, stream);
     else LaunchBf16HuffmanGemvImpl<true, false>(view, x_ptr, ldx, y, ldy, post, R, out_hidden, num_streams, use_s2, stream);

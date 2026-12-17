@@ -2401,10 +2401,14 @@ class Engine {
         if (L.qsa.q.huff.Valid() || L.qsa.k.huff.Valid() || L.qsa.v.huff.Valid() || L.qsa.idx.huff.Valid()) {
           qwen4::LaunchBf16LinearView(L.qsa.q.bf16, L.qsa.q.huff, kQsaQWidth, kHidden, x_, kHidden, q_, kQsaQWidth,
                                       nullptr, R, false, false);
-          qwen4::LaunchBf16LinearView(L.qsa.k.bf16, L.qsa.k.huff, kQsaKvWidth, kHidden, x_, kHidden, k_, kQsaKvWidth,
-                                      nullptr, R, false, false);
-          qwen4::LaunchBf16LinearView(L.qsa.v.bf16, L.qsa.v.huff, kQsaKvWidth, kHidden, x_, kHidden, v_, kQsaKvWidth,
-                                      nullptr, R, false, false);
+          if (!L.qsa.k.huff.Valid() && !L.qsa.v.huff.Valid()) {
+            qwen4::LaunchBf16FusedProj2(L.qsa.k.bf16, kQsaKvWidth, k_, L.qsa.v.bf16, kQsaKvWidth, v_, x_, kHidden, R);
+          } else {
+            qwen4::LaunchBf16LinearView(L.qsa.k.bf16, L.qsa.k.huff, kQsaKvWidth, kHidden, x_, kHidden, k_, kQsaKvWidth,
+                                        nullptr, R, false, false);
+            qwen4::LaunchBf16LinearView(L.qsa.v.bf16, L.qsa.v.huff, kQsaKvWidth, kHidden, x_, kHidden, v_, kQsaKvWidth,
+                                        nullptr, R, false, false);
+          }
           qwen4::LaunchBf16LinearView(L.qsa.idx.bf16, L.qsa.idx.huff, kQsaIdxWidth, kHidden, x_, kHidden, idx_,
                                       kQsaIdxWidth, nullptr, R, false, false);
         } else {

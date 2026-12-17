@@ -2420,36 +2420,6 @@ __global__ void __launch_bounds__(256) Fp8MoePrefillPlanBandsKernel(const int* _
   dn_band_off[num_bands] = nd;
 }
 
-// Plans 64-row x 64-col tiles for both GateUp (N=kMoeInter) and Down (N=kHidden) -> 4x FP8 weight reuse vs 16-row.
-// Emits tiles with N-block outer, M-chunk inner so adjacent workgroups reuse the same expert weights in L2 cache.
-__global__ void __launch_bounds__(256) Fp8MoePrefillPlanKernel(const int* __restrict__ offsets,
-                                                               Fp8PrefillTile* __restrict__ gu_tiles,
-                                                               Fp8PrefillTile* __restrict__ dn_tiles,
-                                                               int* __restrict__ counts) {
-  if (threadIdx.x != 0) return;
-  int ng = 0, nd = 0;
-  constexpr int kGuCols = (kMoeInter + 63) / 64;
-  constexpr int kDnCols = (kHidden + 63) / 64;
-  for (int e = 0; e < kExperts; ++e) {
-    const int s0 = offsets[e], s1 = offsets[e + 1];
-    if (s0 >= s1) continue;
-    for (int nb = 0; nb < kGuCols; ++nb) {
-      for (int s = s0; s < s1; s += 64) {
-        const int c = (s1 - s < 64) ? (s1 - s) : 64;
-        gu_tiles[ng++] = {e, s, c, nb * 64};
-      }
-    }
-    for (int nb = 0; nb < kDnCols; ++nb) {
-      for (int s = s0; s < s1; s += 64) {
-        const int c = (s1 - s < 64) ? (s1 - s) : 64;
-        dn_tiles[nd++] = {e, s, c, nb * 64};
-      }
-    }
-  }
-  counts[0] = ng;
-  counts[1] = nd;
-}
-
 // Branchless bit-exact E4M3FN byte -> BF16 (matches F32ToBits(E4m3FnFiniteToF32(c)) >> 16 for all 256 codes).
 __device__ __forceinline__ uint16_t E4m3FnFiniteToBf16(uint8_t c) {
   const uint32_t s = uint32_t(c & 0x80u) << 8;

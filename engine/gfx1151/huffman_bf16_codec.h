@@ -70,6 +70,15 @@ inline constexpr size_t AlignBlob(size_t n) noexcept {
   return (n + kBlobAlign - 1) & ~(kBlobAlign - 1);
 }
 
+// Residual broadcast writes y[r * ldy + s * out_hidden + row] += post[r * num_streams + s] * v
+// for row in [0, M) and s in [0, num_streams). Disjoint in-bounds writes require out_hidden >= M
+// and ldy >= num_streams * out_hidden with a non-null post pointer.
+inline constexpr bool IsValidBf16ResidualLayout(int M, int out_hidden, int num_streams, int ldy,
+                                                bool has_post) noexcept {
+  if (M <= 0 || out_hidden < M || num_streams <= 0 || !has_post) return false;
+  return static_cast<int64_t>(ldy) >= static_cast<int64_t>(num_streams) * static_cast<int64_t>(out_hidden);
+}
+
 inline constexpr int ChooseBf16SuperblockRows(int K) noexcept {
   if (K >= 2048) return 1;
   if (K <= 0) return 1;
@@ -77,6 +86,26 @@ inline constexpr int ChooseBf16SuperblockRows(int K) noexcept {
   int r = 1;
   while (r < need && r < 16) r <<= 1;
   return r;
+}
+
+// Live-silicon (gfx1151) admission policy for production Wave32 BF16 Huffman-in-LDS.
+// Gates compression strictly to whole-row shapes measured faster than production raw BF16 kernels
+// (Bf16HeadGemvKernel, Bf16FusedProj2/4, Bf16OprojSplit4, Bf16SquareSplit4) across R = 1..4:
+//   - Rejects multi-row superblocks (K < 2048: 0.41x-0.48x vs prod raw).
+//   - Rejects 4 KiB-multiple sm_u32x2 row strides (K % 4096 == 0, e.g. gdn.out/qsa.o K=4096: 0.59x prod).
+//   - Rejects small/MALL-resident matrices (< 128 MiB at K=2048) that lose to Bf16HeadGemv/FusedProj
+//     (gdn_z 0.76x-0.86x, gdn_qkv/qsa_q 0.92x-0.96x at R=2..4 + unfused launch overhead).
+//   - Admits large cold-DRAM head/vocab matrices (>= 128 MiB, > 4x the 32 MiB MALL; never fused;
+//     measured 1.04x-1.05x faster than Bf16HeadGemvKernel across R = 1..4, saving ~300 MB on 248K vocab).
+//   - Admits wide odd-multiple-of-2048 unfused matrices (K > 2048, K % 2048 == 0, >= 24 MiB, e.g.
+//     K=6144 gdn.out measured 1.23x prod / 1.31x ref).
+inline constexpr bool ShouldCompressBf16Matrix(int M, int K) noexcept {
+  if (M <= 0 || K < 2048 || (K % 256) != 0) return false;
+  if ((K % 4096) == 0) return false;
+  const uint64_t raw_bytes = static_cast<uint64_t>(M) * static_cast<uint64_t>(K) * 2ULL;
+  if (raw_bytes >= (128ULL << 20)) return true;
+  if (K > 2048 && (K % 2048) == 0 && raw_bytes >= (24ULL << 20)) return true;
+  return false;
 }
 
 inline float BitsToF32Host(uint32_t u) noexcept {

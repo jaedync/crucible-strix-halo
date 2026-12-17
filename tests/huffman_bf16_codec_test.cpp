@@ -1,6 +1,6 @@
 // Host unit + property/fuzz tests for shared 0-ULP Wave32 BF16 Huffman-in-LDS codec
 // (engine/gfx1151/huffman_bf16_codec.h). Compiles with GCC/Clang + ASan/UBSan/LSan.
-#include "engine/gfx1151/huffman_bf16_codec.h"
+#include "../engine/gfx1151/huffman_bf16_codec.h"
 
 #include <cmath>
 #include <cstdint>
@@ -499,6 +499,72 @@ void TestParallelEncoderDeterminism() {
          "K=320 parallel deterministic");
 }
 
+void TestResidualLayoutValidator() {
+  // Regression for Suite 1b live-silicon failure (Found-by: test):
+  // M=4096 with out_hidden=1024, num_streams=4, ldy=4096 caused wave-to-wave data race and OOB writes
+  // because row in [0..M) indexes s*out_hidden + row, requiring out_hidden >= M and ldy >= num_streams * out_hidden.
+  EXPECT(!IsValidBf16ResidualLayout(4096, 1024, 4, 4096, true),
+         "overlapping residual layout (out_hidden < M) must be rejected");
+  EXPECT(!IsValidBf16ResidualLayout(4096, 4096, 4, 4096, true),
+         "undersized ldy (< num_streams * out_hidden) must be rejected");
+  EXPECT(!IsValidBf16ResidualLayout(2048, 2048, 4, 8192, false),
+         "null post pointer must be rejected for residual layout");
+  EXPECT(!IsValidBf16ResidualLayout(2048, 2048, 0, 8192, true),
+         "zero num_streams must be rejected for residual layout");
+  EXPECT(!IsValidBf16ResidualLayout(0, 2048, 4, 8192, true),
+         "zero M must be rejected for residual layout");
+  EXPECT(IsValidBf16ResidualLayout(2048, 2048, 4, 8192, true),
+         "Qwen4 production H_ residual layout (M=2048, out_hidden=2048, 4 streams, ldy=8192) is valid");
+  EXPECT(IsValidBf16ResidualLayout(2048, 2048, 4, 8256, true),
+         "Qwen4 padded PrefillHStride residual layout (ldy=8192+64) is valid");
+  EXPECT(IsValidBf16ResidualLayout(2560, 2560, 4, 10240, true),
+         "Flash-Next production H_ residual layout (M=2560, out_hidden=2560, 4 streams, ldy=10240) is valid");
+  EXPECT(IsValidBf16ResidualLayout(4096, 4096, 4, 16384, true),
+         "Suite 1b fixed residual layout (M=4096, out_hidden=4096, 4 streams, ldy=16384) is valid");
+}
+
+void TestLiveSiliconShapeGate() {
+  // Reject all multi-row superblocked shapes (K < 2048: live gfx1151 0.41x-0.48x vs prod raw).
+  EXPECT(!ShouldCompressBf16Matrix(2048, 512), "qwen4_moe_sd_sb8 (0.48x prod) must be skipped");
+  EXPECT(!ShouldCompressBf16Matrix(8192, 256), "qwen4_hc_up_sb16 (0.42x prod) must be skipped");
+  EXPECT(!ShouldCompressBf16Matrix(10240, 320), "flashnext_hc_up_k320_sb16 (0.44x prod) must be skipped");
+  EXPECT(!ShouldCompressBf16Matrix(4096, 1024), "K=1024 superblock must be skipped");
+
+  // Reject small-M and Split-4-dominated shapes (live gfx1151 0.58x-0.88x vs prod raw).
+  EXPECT(!ShouldCompressBf16Matrix(257, 2048), "qwen4_router (0.59x prod) must be skipped");
+  EXPECT(!ShouldCompressBf16Matrix(513, 2560), "flashnext_router (0.82x prod) must be skipped");
+  EXPECT(!ShouldCompressBf16Matrix(512, 2048), "qwen4_moe_sg / qsa_kv (0.72x prod) must be skipped");
+  EXPECT(!ShouldCompressBf16Matrix(640, 2048), "qwen4_qsa_idx (0.69x prod) must be skipped");
+  EXPECT(!ShouldCompressBf16Matrix(1040, 2048), "qwen4_hc_fn (0.88x prod) must be skipped");
+  EXPECT(!ShouldCompressBf16Matrix(1296, 2560), "flashnext_hc_fn (0.78x prod) must be skipped");
+  EXPECT(!ShouldCompressBf16Matrix(2048, 2048), "qwen4_mtp_fc Split-4 (0.58x prod) must be skipped");
+
+  // Reject K multiple of 4096 where sm_u32x2 stride hits the 4 KiB LPDDR5X bank cliff (0.59x prod, 0.88x ref).
+  EXPECT(!ShouldCompressBf16Matrix(2048, 4096), "qwen4_gdn_out / qsa_o (0.59x prod) must be skipped");
+  EXPECT(!ShouldCompressBf16Matrix(8192, 4096), "K=4096 sm 4 KiB bank-cliff stride must be skipped");
+  EXPECT(!ShouldCompressBf16Matrix(4096, 8192), "K=8192 sm 8 KiB bank-cliff stride must be skipped");
+
+  // Reject off-cliff medium matrices that regressed on live gfx1151 (0.93x-0.96x prod).
+  EXPECT(!ShouldCompressBf16Matrix(6144, 2560), "flashnext_gdn_z (0.93x prod) must be skipped");
+  EXPECT(!ShouldCompressBf16Matrix(10240, 2560), "flashnext_gdn_qkv (0.96x prod) must be skipped");
+
+  // Reject MALL-resident K=2048 attention projections that lose to Bf16FusedProj2/4 on live gfx1151
+  // (gdn_z: 0.76x-0.86x vs ProdRawHead; gdn_qkv/qsa_q: 0.92x-0.96x at R=2..4 + breaks fusion).
+  EXPECT(!ShouldCompressBf16Matrix(4096, 2048), "qwen4_gdn_z (0.76x-0.86x prod, breaks FusedProj2) must be skipped");
+  EXPECT(!ShouldCompressBf16Matrix(8192, 2048), "qwen4_gdn_qkv / qsa_q (0.92x-0.96x at R=2..4, breaks fusion) must be skipped");
+
+  // Reject malformed or non-multiple-of-256 dimensions.
+  EXPECT(!ShouldCompressBf16Matrix(0, 2048), "M=0 must be skipped");
+  EXPECT(!ShouldCompressBf16Matrix(8192, 2112), "K not multiple of 256 must be skipped");
+
+  // Admit shapes proven faster than real production kernels across R = 1..4 on live gfx1151 silicon.
+  EXPECT(ShouldCompressBf16Matrix(32768, 2048), "qwen4_head_slice (128 MiB, 1.11x prod) admitted");
+  EXPECT(ShouldCompressBf16Matrix(248320, 2048), "qwen4_lm_head (970 MiB, 1.04x-1.05x vs Bf16HeadGemv R=1..4) admitted");
+  EXPECT(ShouldCompressBf16Matrix(2560, 6144), "flashnext_gdn_out (30 MiB, 1.23x prod, 1.31x ref) admitted");
+  EXPECT(ShouldCompressBf16Matrix(129280, 5120), "large cold-DRAM head [129280,5120] (1.28x, 311 GB/s) admitted");
+  EXPECT(ShouldCompressBf16Matrix(248320, 2560), "flashnext_lm_head [248320,2560] admitted");
+}
+
 }  // namespace
 
 int main() {
@@ -507,6 +573,8 @@ int main() {
   TestEncodeDecodeShapesAndAdmission();
   TestRandomizedPropertyFuzz();
   TestParallelEncoderDeterminism();
+  TestResidualLayoutValidator();
+  TestLiveSiliconShapeGate();
   if (g_failures == 0) {
     std::printf("huffman_bf16_codec_test: ALL PASS\n");
     return 0;

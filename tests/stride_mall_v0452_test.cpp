@@ -1,9 +1,9 @@
 // Host unit tests for v0.45.2 LPDDR5X stride padding, MALL MoE band planner, BF16 dispatch,
 // PrefillMoeHalf router input selection, EXL3 K=4 4-window alignbit extraction, and BF16->F16 router exactness.
-#include "engine/gfx1151/huffman_bf16_codec.h"
-#include "engine/gfx1151/stride_pad.h"
-#include "engine/layers/bf16_dispatch.h"
-#include "engine/model/flashnext/bf16_half.h"
+#include "../engine/gfx1151/huffman_bf16_codec.h"
+#include "../engine/gfx1151/stride_pad.h"
+#include "../engine/layers/bf16_dispatch.h"
+#include "../engine/model/flashnext/bf16_half.h"
 
 #include <cstdint>
 #include <cstdio>

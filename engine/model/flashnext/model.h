@@ -701,9 +701,9 @@ class Loader {
       const uint8_t* wsrc = Src(wn, &wb);
       if (streaming_) {
         // Streaming EXL3 checkpoints include BF16 mtp.fc_* in ExpectedStaticBytes: preserve exact static_arena size
-        // and queue an optional Huffman copy in arena_.
+        // and queue an optional Huffman copy in arena_ only for live-silicon winning shapes.
         L.bf16 = reinterpret_cast<uint16_t*>(Raw(wn));
-        if (L.I >= 256 && (L.I % 64) == 0) {
+        if (huff_bf16::ShouldCompressBf16Matrix(L.O, L.I)) {
           HuffJob job{};
           job.src_a = wsrc;
           job.bytes_a = wb;
@@ -716,7 +716,7 @@ class Loader {
         }
         return;
       }
-      if (L.I >= 256 && (L.I % 64) == 0) {
+      if (huff_bf16::ShouldCompressBf16Matrix(L.O, L.I)) {
         HuffJob job{};
         job.src_a = wsrc;
         job.bytes_a = wb;
@@ -751,7 +751,7 @@ class Loader {
 
   void QueueRouterHuff(const std::string& gate_name, const std::string& sh_name,
                        huff_bf16::Bf16HuffmanDeviceView* dst_view) {
-    if (kHidden < 256 || (kHidden % 64) != 0) return;
+    if (!huff_bf16::ShouldCompressBf16Matrix(kExperts + 1, kHidden)) return;
     size_t ba = 0, bb = 0;
     const uint8_t* sa = Src(gate_name, &ba);
     const uint8_t* sb = Src(sh_name, &bb);
@@ -797,7 +797,9 @@ class Loader {
     // Non-INT8 HC sites (CRUCIBLE_EXACT=1 / FP16): paired strict 0-ULP Wave32 BF16 Huffman admission.
     // Engine::HcRead requires BOTH fn_huff and up_huff, so we evaluate fn FIRST and allocate zero GPU VRAM
     // unless both fn and F16-rounded up pass 100% 0-ULP F16->BF16->F16 exactness and comp_bytes < raw_bytes.
-    if (kHidden < 256 || (kHidden % 64) != 0 || kRank < 256 || (kRank % 64) != 0) return;
+    if (!huff_bf16::ShouldCompressBf16Matrix(out.M * kStreams, kHidden) ||
+        !huff_bf16::ShouldCompressBf16Matrix(kWide, kRank))
+      return;
     const std::string un = p + "input_mix_weight_up.weight";
     size_t ub = 0;
     const uint8_t* usrc = Src(un, &ub);

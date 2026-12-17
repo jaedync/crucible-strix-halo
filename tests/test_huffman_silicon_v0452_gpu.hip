@@ -23,6 +23,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <dirent.h>
 #include <vector>
 
 #include "../engine/gfx1151/cache_hints.h"
@@ -60,6 +61,58 @@ float RandGaussian(uint64_t& rng) noexcept {
   double u2 = (SplitMix64(rng) >> 11) * (1.0 / 9007199254740992.0);
   if (u1 < 1e-12) u1 = 1e-12;
   return static_cast<float>(std::sqrt(-2.0 * std::log(u1)) * std::cos(6.283185307179586 * u2));
+}
+
+// Best-effort read of live GPU SCLK (MHz) and PPT (W) from Linux drm/hwmon sysfs.
+void ReadGpuTelemetry(double& sclk_mhz, double& ppt_w) {
+  sclk_mhz = 0.0;
+  ppt_w = 0.0;
+  DIR* drm = opendir("/sys/class/drm");
+  if (!drm) return;
+  while (struct dirent* de = readdir(drm)) {
+    if (std::strncmp(de->d_name, "card", 4) != 0 || std::strchr(de->d_name, '-') != nullptr) continue;
+    char dpm_path[256];
+    std::snprintf(dpm_path, sizeof(dpm_path), "/sys/class/drm/%s/device/pp_dpm_sclk", de->d_name);
+    if (FILE* f = std::fopen(dpm_path, "r")) {
+      char line[128];
+      while (std::fgets(line, sizeof(line), f)) {
+        if (std::strchr(line, '*')) {
+          int idx = 0;
+          double mhz = 0.0;
+          if (std::sscanf(line, "%d: %lfMhz", &idx, &mhz) == 2 || std::sscanf(line, "%d: %lfMHz", &idx, &mhz) == 2) {
+            sclk_mhz = mhz;
+          }
+        }
+      }
+      std::fclose(f);
+    }
+    char hw_dir[256];
+    std::snprintf(hw_dir, sizeof(hw_dir), "/sys/class/drm/%s/device/hwmon", de->d_name);
+    if (DIR* hwd = opendir(hw_dir)) {
+      while (struct dirent* he = readdir(hwd)) {
+        if (std::strncmp(he->d_name, "hwmon", 5) != 0) continue;
+        char ppath[320];
+        std::snprintf(ppath, sizeof(ppath), "%s/%s/power1_average", hw_dir, he->d_name);
+        if (FILE* pf = std::fopen(ppath, "r")) {
+          long long uw = 0;
+          if (std::fscanf(pf, "%lld", &uw) == 1 && uw > 0) ppt_w = static_cast<double>(uw) * 1e-6;
+          std::fclose(pf);
+        }
+        if (sclk_mhz <= 0.0) {
+          char fpath[320];
+          std::snprintf(fpath, sizeof(fpath), "%s/%s/freq1_input", hw_dir, he->d_name);
+          if (FILE* ff = std::fopen(fpath, "r")) {
+            long long hz = 0;
+            if (std::fscanf(ff, "%lld", &hz) == 1 && hz > 0) sclk_mhz = static_cast<double>(hz) * 1e-6;
+            std::fclose(ff);
+          }
+        }
+      }
+      closedir(hwd);
+    }
+    if (sclk_mhz > 0.0 || ppt_w > 0.0) break;
+  }
+  closedir(drm);
 }
 
 // 128 MiB MALL flush kernel (4x 32 MiB Strix Halo MALL).
@@ -121,6 +174,115 @@ __global__ void __launch_bounds__(128) Bf16RefGemvKernel(const uint16_t* __restr
         y[static_cast<size_t>(r) * ldy + row] = v;
       }
     }
+  }
+}
+
+// Production-grade raw BF16 GEMV baseline (matches Bf16GemvKernel: 8 waves/WG, 4-deep LoadNT prefetch, LDS x staging)
+// so Suite 1 speedups compare Huffman against the real production raw kernel rather than a 1-load reference loop.
+__global__ void __launch_bounds__(256) Bf16ProdGemvR1Kernel(const uint16_t* __restrict__ W, int O, int I,
+                                                            const float* __restrict__ x_ptr, float* __restrict__ y) {
+  constexpr int kChunk = 2048;  // 8 KiB LDS
+  __shared__ uint4 xs[512];
+  const int wave = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int o = blockIdx.x * 8 + wave;
+  const bool active = (o < O);
+  const uint16_t* w_row = active ? (W + static_cast<size_t>(o) * I + lane * 8) : nullptr;
+  float acc = 0.0f;
+
+  auto accum = [&](const uint4 w4, int local_k) {
+    const uint32_t wu[4] = {w4.x, w4.y, w4.z, w4.w};
+    const int idx4 = (local_k >> 2) + lane * 2;
+    const float4 xa = *reinterpret_cast<const float4*>(&xs[idx4]);
+    const float4 xb = *reinterpret_cast<const float4*>(&xs[idx4 + 1]);
+    acc = fmaf(__uint_as_float((wu[0] & 0xFFFFu) << 16), xa.x, acc);
+    acc = fmaf(__uint_as_float(wu[0] & 0xFFFF0000u), xa.y, acc);
+    acc = fmaf(__uint_as_float((wu[1] & 0xFFFFu) << 16), xa.z, acc);
+    acc = fmaf(__uint_as_float(wu[1] & 0xFFFF0000u), xa.w, acc);
+    acc = fmaf(__uint_as_float((wu[2] & 0xFFFFu) << 16), xb.x, acc);
+    acc = fmaf(__uint_as_float(wu[2] & 0xFFFF0000u), xb.y, acc);
+    acc = fmaf(__uint_as_float((wu[3] & 0xFFFFu) << 16), xb.z, acc);
+    acc = fmaf(__uint_as_float(wu[3] & 0xFFFF0000u), xb.w, acc);
+  };
+
+  for (int k0 = 0; k0 < I; k0 += kChunk) {
+    const int tile_len = (I - k0 < kChunk) ? (I - k0) : kChunk;
+    const int vecs = tile_len >> 2;
+    const uint4* src = reinterpret_cast<const uint4*>(x_ptr + k0);
+    for (int i = threadIdx.x; i < vecs; i += 256) xs[i] = src[i];
+    __syncthreads();
+    if (active) {
+      const int steps = tile_len >> 8;
+      if ((steps & 3) == 0 && steps >= 4) {
+        uint4 r0 = LoadNT(reinterpret_cast<const uint4*>(w_row + k0));
+        uint4 r1 = LoadNT(reinterpret_cast<const uint4*>(w_row + k0 + 256));
+        uint4 r2 = LoadNT(reinterpret_cast<const uint4*>(w_row + k0 + 512));
+        uint4 r3 = LoadNT(reinterpret_cast<const uint4*>(w_row + k0 + 768));
+        for (int s = 0; s < steps - 4; s += 4) {
+          const int bk = s * 256;
+          const uint4 c0 = r0; r0 = LoadNT(reinterpret_cast<const uint4*>(w_row + k0 + bk + 1024)); accum(c0, bk);
+          const uint4 c1 = r1; r1 = LoadNT(reinterpret_cast<const uint4*>(w_row + k0 + bk + 1280)); accum(c1, bk + 256);
+          const uint4 c2 = r2; r2 = LoadNT(reinterpret_cast<const uint4*>(w_row + k0 + bk + 1536)); accum(c2, bk + 512);
+          const uint4 c3 = r3; r3 = LoadNT(reinterpret_cast<const uint4*>(w_row + k0 + bk + 1792)); accum(c3, bk + 768);
+        }
+        const int tk = (steps - 4) * 256;
+        accum(r0, tk); accum(r1, tk + 256); accum(r2, tk + 512); accum(r3, tk + 768);
+      } else {
+        for (int s = 0; s < steps; ++s) accum(LoadNT(reinterpret_cast<const uint4*>(w_row + k0 + s * 256)), s * 256);
+      }
+      const int rem = tile_len & 255;
+      if (rem > 0) {
+        const int tail_pl = rem >> 5;
+        const int k_tail = k0 + (steps << 8) + lane * tail_pl;
+        const float* x_lds = reinterpret_cast<const float*>(xs) + (steps << 8) + lane * tail_pl;
+        const uint16_t* wt = W + static_cast<size_t>(o) * I + k_tail;
+        for (int p = 0; p < tail_pl; ++p) acc = fmaf(__uint_as_float(static_cast<uint32_t>(wt[p]) << 16), x_lds[p], acc);
+      }
+    }
+    if (k0 + kChunk < I) __syncthreads();
+  }
+  if (!active) return;
+  const float v = WaveSum(acc);
+  if (lane == 0) y[o] = v;
+}
+
+// Production Split-4 raw BF16 GEMV baseline for small-M shapes (matches Bf16OprojSplit4/Bf16SquareSplit4/F16RouterSplit4:
+// 4 waves/row, 2 rows/block, upfront LoadNT prefetch, LDS partial reduction).
+__global__ void __launch_bounds__(256) Bf16ProdSplit4R1Kernel(const uint16_t* __restrict__ W, int O, int I,
+                                                              const float* __restrict__ x_ptr, float* __restrict__ y) {
+  __shared__ float partial[2][4];
+  const int wave = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int row_in_blk = wave >> 2;
+  const int q_id = wave & 3;
+  const int o = blockIdx.x * 2 + row_in_blk;
+  const bool active = (o < O);
+  const int q_len = I >> 2;
+  const int q_steps = q_len >> 8;
+  float acc = 0.0f;
+  if (active) {
+    const int k_base = q_id * q_len;
+    const uint16_t* w_row = W + static_cast<size_t>(o) * I + k_base + lane * 8;
+    for (int s = 0; s < q_steps; ++s) {
+      const uint4 w4 = LoadNT(reinterpret_cast<const uint4*>(w_row + s * 256));
+      const uint32_t wu[4] = {w4.x, w4.y, w4.z, w4.w};
+      const float4* xv = reinterpret_cast<const float4*>(x_ptr + k_base + s * 256 + lane * 8);
+      const float4 xa = xv[0], xb = xv[1];
+      acc = fmaf(__uint_as_float((wu[0] & 0xFFFFu) << 16), xa.x, acc);
+      acc = fmaf(__uint_as_float(wu[0] & 0xFFFF0000u), xa.y, acc);
+      acc = fmaf(__uint_as_float((wu[1] & 0xFFFFu) << 16), xa.z, acc);
+      acc = fmaf(__uint_as_float(wu[1] & 0xFFFF0000u), xa.w, acc);
+      acc = fmaf(__uint_as_float((wu[2] & 0xFFFFu) << 16), xb.x, acc);
+      acc = fmaf(__uint_as_float(wu[2] & 0xFFFF0000u), xb.y, acc);
+      acc = fmaf(__uint_as_float((wu[3] & 0xFFFFu) << 16), xb.z, acc);
+      acc = fmaf(__uint_as_float(wu[3] & 0xFFFF0000u), xb.w, acc);
+    }
+    acc = WaveSum(acc);
+    if (lane == 0) partial[row_in_blk][q_id] = acc;
+  }
+  __syncthreads();
+  if (active && q_id == 0 && lane == 0) {
+    y[o] = (partial[row_in_blk][0] + partial[row_in_blk][1]) + (partial[row_in_blk][2] + partial[row_in_blk][3]);
   }
 }
 
@@ -199,10 +361,18 @@ int RunDryRun() {
                 s.M, s.K, enc.rows_per_sb, enc.bits_per_weight,
                 100.0 * static_cast<double>(enc.comp_bytes) / static_cast<double>(enc.raw_bytes));
   }
-  // Verify stride padding + MALL band planner + cache hint mapping on host.
+  // Verify stride padding + MALL band planner + cache hint mapping + live-silicon Huffman shape gate on host.
   if (PadLpddr5xFloatStride(8192) != 8256 || PadLpddr5xFloatStride(2560) != 2560 ||
       DecodeStreamCacheHint(kCacheDlc) != kCacheSlcDlc || DecodeStreamCacheHint(kCacheDefault) != kCacheDefault ||
-      ChooseFp8MoeMallBands(65536, 256) != 16 || ChooseFp8MoeMallBands(2048, 256) != 1) {
+      ChooseFp8MoeMallBands(65536, 256) != 16 || ChooseFp8MoeMallBands(2048, 256) != 1 ||
+      IsValidBf16ResidualLayout(4096, 1024, 4, 4096, true) || !IsValidBf16ResidualLayout(2048, 2048, 4, 8192, true) ||
+      ShouldCompressBf16Matrix(2048, 512) || ShouldCompressBf16Matrix(8192, 256) ||
+      ShouldCompressBf16Matrix(10240, 320) || ShouldCompressBf16Matrix(2048, 4096) ||
+      ShouldCompressBf16Matrix(257, 2048) || ShouldCompressBf16Matrix(513, 2560) ||
+      ShouldCompressBf16Matrix(2048, 2048) || ShouldCompressBf16Matrix(10240, 2560) ||
+      ShouldCompressBf16Matrix(4096, 2048) || ShouldCompressBf16Matrix(8192, 2048) ||
+      !ShouldCompressBf16Matrix(32768, 2048) || !ShouldCompressBf16Matrix(248320, 2048) ||
+      !ShouldCompressBf16Matrix(2560, 6144)) {
     std::fprintf(stderr, "FAIL dry-run host invariants\n");
     return 1;
   }
@@ -242,23 +412,43 @@ int RunGpuVerifyAndBench(bool run_bench) {
     int M;
     int K;
     bool bench;
+    bool prod_split4;
   };
   const HuffCase cases[] = {
-      {"qwen4_router", 257, 2048, false},
-      {"flashnext_router", 513, 2560, false},
-      {"qwen4_moe_sd_sb8", 2048, 512, true},
-      {"qwen4_hc_up_sb16", 8192, 256, true},
-      {"flashnext_hc_up_k320_sb16", 10240, 320, true},
-      {"qwen4_gdn_qkv", 8192, 2048, true},
-      {"qwen4_gdn_out", 2048, 4096, true},
-      {"qwen4_head_slice", 32768, 2048, true},
+      {"qwen4_router", 257, 2048, true, true},
+      {"flashnext_router", 513, 2560, true, false},
+      {"qwen4_moe_sg", 512, 2048, true, true},
+      {"qwen4_qsa_idx", 640, 2048, true, true},
+      {"qwen4_hc_fn", 1040, 2048, true, false},
+      {"flashnext_hc_fn", 1296, 2560, true, false},
+      {"qwen4_mtp_fc", 2048, 2048, true, true},
+      {"qwen4_moe_sd_sb8", 2048, 512, true, false},
+      {"qwen4_hc_up_sb16", 8192, 256, true, false},
+      {"flashnext_hc_up_k320_sb16", 10240, 320, true, false},
+      {"qwen4_gdn_out", 2048, 4096, true, true},
+      {"qwen4_gdn_z", 4096, 2048, true, false},
+      {"qwen4_gdn_qkv", 8192, 2048, true, false},
+      {"qwen4_head_slice", 32768, 2048, true, false},
+      {"qwen4_lm_head_half", 124160, 2048, true, false},
+      {"flashnext_gdn_out", 2560, 6144, true, false},
+      {"flashnext_gdn_z", 6144, 2560, true, false},
+      {"flashnext_gdn_qkv", 10240, 2560, true, false},
   };
+
+  if (run_bench) {
+    // Ramp GPU DPM clocks out of 600 MHz idle before cold-DRAM timing so ratios reflect sustained decode clocks.
+    for (int w = 0; w < 24; ++w) flush_mall(static_cast<uint32_t>(w + 900));
+    GPU_CHECK(hipDeviceSynchronize());
+    double sclk = 0.0, ppt = 0.0;
+    ReadGpuTelemetry(sclk, ppt);
+    std::printf("  Warmup telemetry: sclk=%.0f MHz, PPT=%.1f W\n", sclk, ppt);
+  }
 
   for (const auto& tc : cases) {
     std::vector<uint16_t> h_w(static_cast<size_t>(tc.M) * tc.K);
     for (size_t i = 0; i < h_w.size(); ++i) h_w[i] = F32ToBf16RneHost(RandGaussian(rng) * 0.035f);
     EncodedBf16Matrix enc;
-    if (!TryEncodeBf16Matrix(h_w.data(), tc.M, tc.K, enc, 4, true)) {
+    if (!TryEncodeBf16Matrix(h_w.data(), tc.M, tc.K, enc, 8, true)) {
       std::fprintf(stderr, "FAIL encode %s\n", tc.name);
       return 1;
     }
@@ -324,8 +514,10 @@ int RunGpuVerifyAndBench(bool run_bench) {
     }
 
     if (run_bench && tc.bench) {
-      constexpr int kIters = 10;
-      float raw_ms = 0.0f, s1_ms = 0.0f, s2_ms = 0.0f;
+      const int kIters = (enc.raw_bytes >= (size_t(256) << 20)) ? 6 : 10;
+      float raw_ms = 0.0f, prod_ms = 0.0f, s1_ms = 0.0f, s2_ms = 0.0f;
+      // Keep GPU clock sustained across iterations.
+      double sclk = 0.0, ppt = 0.0;
       for (int it = 0; it < kIters; ++it) {
         flush_mall(static_cast<uint32_t>(it + 1));
         GPU_CHECK(hipEventRecord(ev0));
@@ -336,6 +528,18 @@ int RunGpuVerifyAndBench(bool run_bench) {
         float ms = 0.0f;
         GPU_CHECK(hipEventElapsedTime(&ms, ev0, ev1));
         raw_ms += ms;
+
+        flush_mall(static_cast<uint32_t>(it + 51));
+        GPU_CHECK(hipEventRecord(ev0));
+        if (tc.prod_split4 && (tc.K % 1024) == 0) {
+          Bf16ProdSplit4R1Kernel<<<(tc.M + 1) / 2, 256>>>(d_w_raw, tc.M, tc.K, d_x, d_y_ref);
+        } else {
+          Bf16ProdGemvR1Kernel<<<(tc.M + 7) / 8, 256>>>(d_w_raw, tc.M, tc.K, d_x, d_y_ref);
+        }
+        GPU_CHECK(hipEventRecord(ev1));
+        GPU_CHECK(hipEventSynchronize(ev1));
+        GPU_CHECK(hipEventElapsedTime(&ms, ev0, ev1));
+        prod_ms += ms;
 
         flush_mall(static_cast<uint32_t>(it + 101));
         GPU_CHECK(hipEventRecord(ev0));
@@ -353,15 +557,19 @@ int RunGpuVerifyAndBench(bool run_bench) {
         GPU_CHECK(hipEventElapsedTime(&ms, ev0, ev1));
         s2_ms += ms;
       }
+      ReadGpuTelemetry(sclk, ppt);
       raw_ms /= kIters;
+      prod_ms /= kIters;
       s1_ms /= kIters;
       s2_ms /= kIters;
-      const double raw_gbs = (static_cast<double>(enc.raw_bytes) / 1e9) / (raw_ms / 1e3);
+      const double prod_gbs = (static_cast<double>(enc.raw_bytes) / 1e9) / (prod_ms / 1e3);
       const double s1_eff_gbs = (static_cast<double>(enc.raw_bytes) / 1e9) / (s1_ms / 1e3);
       const double s2_eff_gbs = (static_cast<double>(enc.raw_bytes) / 1e9) / (s2_ms / 1e3);
-      std::printf("  %-26s rps=%2d %.2f b/w | raw=%.3fms (%.1f GB/s) | S1=%.3fms (%.1f GB/s, %.2fx) | S2=%.3fms (%.1f GB/s, %.2fx) | 0-ULP PASS\n",
-                  tc.name, enc.rows_per_sb, enc.bits_per_weight, raw_ms, raw_gbs,
-                  s1_ms, s1_eff_gbs, raw_ms / s1_ms, s2_ms, s2_eff_gbs, raw_ms / s2_ms);
+      const char* gate = ShouldCompressBf16Matrix(tc.M, tc.K) ? "ADMIT" : "SKIP ";
+      std::printf(
+          "  %-26s [%s] rps=%2d %.2f b/w | ref=%.3fms prod=%.3fms (%.1f GB/s) | S1=%.3fms (%.1f GB/s, %.2fx ref, %.2fx prod) | S2=%.3fms (%.1f GB/s, %.2fx prod) [%.0fMHz %.0fW] | 0-ULP PASS\n",
+          tc.name, gate, enc.rows_per_sb, enc.bits_per_weight, raw_ms, prod_ms, prod_gbs, s1_ms, s1_eff_gbs,
+          raw_ms / s1_ms, prod_ms / s1_ms, s2_ms, s2_eff_gbs, prod_ms / s2_ms, sclk, ppt);
     } else {
       std::printf("  %-26s rps=%2d %.2f b/w | R=1,4,8,16 S1+S2+Unpack 0-ULP PASS\n",
                   tc.name, enc.rows_per_sb, enc.bits_per_weight);
@@ -423,30 +631,68 @@ int RunGpuVerifyAndBench(bool run_bench) {
     GPU_CHECK(hipMemcpy(d_post, h_post.data(), h_post.size() * sizeof(float), hipMemcpyHostToDevice));
 
     std::vector<float> y_ref(h_y_init.size()), y_huff(h_y_init.size());
-    // 1) HALF_X = true parity (R = 1, 4, 16)
-    for (int R : {1, 4, 16}) {
+    // 1) HALF_X = true parity (R = 1, 2, 3, 4, 16; S1 + S2)
+    for (int R : {1, 2, 3, 4, 16}) {
       Bf16RefGemvKernel<true, false><<<(M + 3) / 4, 128>>>(d_w_raw, M, K, d_xh, K, d_y_ref, M, nullptr, R, M, 4);
-      LaunchBf16HuffmanGemv(view, d_xh, K, d_y_huff, M, nullptr, R, true, false, M, 4, R > 4);
       GPU_CHECK(hipMemcpy(y_ref.data(), d_y_ref, static_cast<size_t>(R) * M * 4, hipMemcpyDeviceToHost));
-      GPU_CHECK(hipMemcpy(y_huff.data(), d_y_huff, static_cast<size_t>(R) * M * 4, hipMemcpyDeviceToHost));
-      if (std::memcmp(y_ref.data(), y_huff.data(), static_cast<size_t>(R) * M * 4) != 0) {
-        std::fprintf(stderr, "FAIL Suite 1b HALF_X=true 0-ULP mismatch at R=%d\n", R);
-        return 1;
+      for (bool use_s2 : {false, true}) {
+        LaunchBf16HuffmanGemv(view, d_xh, K, d_y_huff, M, nullptr, R, true, false, M, 4, use_s2);
+        GPU_CHECK(hipMemcpy(y_huff.data(), d_y_huff, static_cast<size_t>(R) * M * 4, hipMemcpyDeviceToHost));
+        if (std::memcmp(y_ref.data(), y_huff.data(), static_cast<size_t>(R) * M * 4) != 0) {
+          std::fprintf(stderr, "FAIL Suite 1b HALF_X=true 0-ULP mismatch at R=%d S%d\n", R, use_s2 ? 2 : 1);
+          return 1;
+        }
       }
     }
-    // 2) RESIDUAL = true parity (out_hidden = 1024, num_streams = 4 -> M = 4096)
-    for (int R : {1, 4, 16}) {
-      const size_t bytes = static_cast<size_t>(R) * M * sizeof(float);
-      GPU_CHECK(hipMemcpy(d_y_ref, h_y_init.data(), bytes, hipMemcpyHostToDevice));
-      GPU_CHECK(hipMemcpy(d_y_huff, h_y_init.data(), bytes, hipMemcpyHostToDevice));
-      Bf16RefGemvKernel<false, true><<<(M + 3) / 4, 128>>>(d_w_raw, M, K, d_x, K, d_y_ref, M, d_post, R, 1024, 4);
-      LaunchBf16HuffmanGemv(view, d_x, K, d_y_huff, M, d_post, R, false, true, 1024, 4, R > 4);
-      GPU_CHECK(hipMemcpy(y_ref.data(), d_y_ref, bytes, hipMemcpyDeviceToHost));
-      GPU_CHECK(hipMemcpy(y_huff.data(), d_y_huff, bytes, hipMemcpyDeviceToHost));
-      if (std::memcmp(y_ref.data(), y_huff.data(), bytes) != 0) {
-        std::fprintf(stderr, "FAIL Suite 1b RESIDUAL=true 0-ULP mismatch at R=%d\n", R);
+    // 2) RESIDUAL = true parity: out_hidden = M (each wave row in [0, M) writes 4 disjoint streams at s*out_hidden+row).
+    // Test BOTH exact ldy = 4*M and padded ldy = 4*M + 64 (PrefillHStride layout) across R = 1, 4, 16 and S1 + S2.
+    {
+      if (IsValidBf16ResidualLayout(M, 1024, 4, M, true)) {
+        std::fprintf(stderr, "FAIL Suite 1b residual validator accepted overlapping layout\n");
         return 1;
       }
+      constexpr int kResStreams = 4;
+      constexpr int kPadFloats = 64;
+      constexpr int kMaxResLdy = kResStreams * M + kPadFloats;
+      std::vector<float> h_res_init(static_cast<size_t>(kMaxR) * kMaxResLdy);
+      for (size_t i = 0; i < h_res_init.size(); ++i) h_res_init[i] = RandGaussian(rng) * 0.25f;
+      float* d_res_ref = nullptr;
+      float* d_res_huff = nullptr;
+      GPU_CHECK(hipMalloc(&d_res_ref, h_res_init.size() * sizeof(float)));
+      GPU_CHECK(hipMalloc(&d_res_huff, h_res_init.size() * sizeof(float)));
+      std::vector<float> res_ref(h_res_init.size()), res_huff(h_res_init.size());
+
+      for (int ldy_res : {kResStreams * M, kResStreams * M + kPadFloats}) {
+        for (int R : {1, 2, 3, 4, 16}) {
+          const size_t bytes = static_cast<size_t>(R) * ldy_res * sizeof(float);
+          for (bool use_s2 : {false, true}) {
+            GPU_CHECK(hipMemcpy(d_res_ref, h_res_init.data(), bytes, hipMemcpyHostToDevice));
+            GPU_CHECK(hipMemcpy(d_res_huff, h_res_init.data(), bytes, hipMemcpyHostToDevice));
+            Bf16RefGemvKernel<false, true><<<(M + 3) / 4, 128>>>(
+                d_w_raw, M, K, d_x, K, d_res_ref, ldy_res, d_post, R, M, kResStreams);
+            LaunchBf16HuffmanGemv(view, d_x, K, d_res_huff, ldy_res, d_post, R, false, true, M, kResStreams, use_s2);
+            GPU_CHECK(hipMemcpy(res_ref.data(), d_res_ref, bytes, hipMemcpyDeviceToHost));
+            GPU_CHECK(hipMemcpy(res_huff.data(), d_res_huff, bytes, hipMemcpyDeviceToHost));
+            if (std::memcmp(res_ref.data(), res_huff.data(), bytes) != 0) {
+              std::fprintf(stderr, "FAIL Suite 1b RESIDUAL=true 0-ULP mismatch at R=%d ldy=%d S%d\n", R, ldy_res,
+                           use_s2 ? 2 : 1);
+              return 1;
+            }
+            if (ldy_res > kResStreams * M) {
+              for (int r = 0; r < R; ++r) {
+                const size_t pad_off = static_cast<size_t>(r) * ldy_res + static_cast<size_t>(kResStreams) * M;
+                if (std::memcmp(res_huff.data() + pad_off, h_res_init.data() + pad_off,
+                                static_cast<size_t>(kPadFloats) * sizeof(float)) != 0) {
+                  std::fprintf(stderr, "FAIL Suite 1b RESIDUAL=true corrupted pad guard at R=%d r=%d\n", R, r);
+                  return 1;
+                }
+              }
+            }
+          }
+        }
+      }
+      GPU_CHECK(hipFree(d_res_huff));
+      GPU_CHECK(hipFree(d_res_ref));
     }
     // 3) DraftLinear (individual=false block IDs AND individual=true dense tokens >= 1940) + UnpackBlocks + Rescore
     Bf16RefGemvKernel<false, false><<<(M + 3) / 4, 128>>>(d_w_raw, M, K, d_x, K, d_y_ref, M, nullptr, 2, M, 4);
