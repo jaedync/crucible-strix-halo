@@ -89,6 +89,71 @@ void Swa(std::mt19937& rng) {
   Same(a, b, 2 * window * width, "SWA ring commit");
 }
 
+void Decode(std::mt19937& rng) {
+  constexpr int width = 2304, experts = 128;
+  DeviceArena arena(4 << 20);
+  auto* x = arena.UploadVector(Samples(width, rng));
+  std::vector<uint16_t> weights(width * experts);
+  for (auto& v : weights) v = crucible::EmbedF32ToBf16Rne(float(int(rng() % 65) - 32) / 512);
+  auto* w = arena.UploadVector(weights);
+  auto* ref = arena.UploadVector(std::vector<float>(experts));
+  auto* got = arena.UploadVector(std::vector<float>(experts));
+  ink::InklingRouterScoresFastBf16Kernel<1, false><<<experts, 128>>>(x, w, 1, width, experts, ref);
+  ink::InklingRouterScoresFastBf16Kernel<1, true><<<experts, 128>>>(x, w, 1, width, experts, got);
+  Same(ref, got, experts, "Inkling router");
+
+  constexpr int in = 1024, out = 512;
+  std::vector<uint32_t> tiles(in * out * 6 / 32);
+  for (auto& t : tiles) t = rng();
+  auto* wt = arena.UploadVector(tiles);
+  auto* scale = arena.UploadVector(std::vector<__half>(in, __float2half(0.0625f)));
+  auto* xh = arena.UploadVector(std::vector<__half>(in));
+  glm::Glm5NextExl3InDirectKernel<<<1, 256>>>(x, scale, xh, 1, in);
+  auto* a = arena.UploadVector(std::vector<float>(out));
+  auto* b = arena.UploadVector(std::vector<float>(out));
+  glm::Glm5NextExl3StagB128K6Kernel<1, false><<<out / 128, 256, in * 2>>>(wt, scale, nullptr, xh, nullptr,
+      nullptr, a, in, out, out, 1);
+  glm::Glm5NextExl3StagB128K6Kernel<1, true><<<out / 128, 256, in * 2>>>(wt, scale, nullptr, xh, nullptr,
+      nullptr, b, in, out, out, 1);
+  Same(a, b, out, "GLM K6 decode");
+}
+
+void MoeDown(int rows, std::mt19937& rng) {
+  constexpr int in = 1152, out = 128;
+  DeviceArena arena(8 << 20);
+  auto* x = arena.UploadVector(Samples(rows * in, rng));
+  std::vector<uint32_t> tiles(in * out * 4 / 32);
+  for (auto& t : tiles) t = rng();
+  auto* wt = arena.UploadVector(tiles);
+  auto* s = arena.UploadVector(std::vector<__half>(in, __float2half(0.25f)));
+  auto* xh = arena.UploadVector(std::vector<__half>(rows * in));
+  ink::DeviceExl3Expert e{};
+  e.down = {in, out, 4, wt, s, s};
+  auto* expert = arena.UploadVector(std::vector{e});
+  auto* tasks = arena.UploadVector(std::vector{ink::ExpertGroup{0, 0, rows}});
+  auto* a = arena.UploadVector(std::vector<float>(rows * out));
+  auto* b = arena.UploadVector(std::vector<float>(rows * out));
+  ink::LaunchExl3Wmma32Routed(expert, x, a, rows, in, out, true, tasks, 1, nullptr);
+  ink::LaunchExl3Wmma128Routed(expert, x, b, xh, rows, in, out, true, tasks, 1, nullptr);
+  Same(a, b, rows * out, "Inkling routed down");
+
+  glm::Glm5NextDeviceExpert ge{};
+  ge.down = {in, out, 4, wt, s, s};
+  auto* g = arena.UploadVector(std::vector{ge});
+  auto* task = arena.UploadVector(std::vector{glm::Glm5NextMoeWmmaTask{0, 0, rows, 0, 0}});
+  auto* count = arena.UploadVector(std::vector<int>{1});
+  auto* y = arena.UploadVector(std::vector<__half>(rows * out));
+  glm::Glm5NextExl3InPackedKernel<<<(rows * (in / 128) + 7) / 8, 256>>>(x, s, xh, rows, in);
+  glm::Glm5NextMoeGroupedWmmaInt4W64Kernel<4><<<1, 128>>>(g, task, count, xh, y, in, out, 2);
+  const auto ref = Read(a, rows * out);
+  const auto got = Read(y, rows * out);
+  for (size_t j = 0; j < got.size(); ++j) {
+    const __half rounded = __float2half(ref[j]);
+    Require(std::memcmp(&rounded, &got[j], sizeof(rounded)) == 0, "GLM routed down");
+  }
+  std::printf("GLM routed down: %zu values match at FP16\n", got.size());
+}
+
 void Scores(std::mt19937& rng) {
   constexpr int rows = 11, cols = 1024, pitch = glm::DsaScorePitch(cols), pos = cols * 4 - rows;
   DeviceArena arena(2 << 20);
@@ -128,6 +193,8 @@ int main() try {
   std::mt19937 rng(452);
   Swa(rng);
   Scores(rng);
+  Decode(rng);
+  for (int rows : {1, 15, 16, 17, 31, 32}) MoeDown(rows, rng);
   HIP_OK(hipDeviceSynchronize());
   return 0;
 } catch (const std::exception& e) {

@@ -1007,7 +1007,7 @@ inline bool RunMoeSublayerGpu(const Glm5NextGeometry& g, const Glm5NextDeviceMoe
             const unsigned ar_g = static_cast<unsigned>(std::min(80, tk * 2 * (I / 128)));
             hipLaunchKernelGGL(Glm5NextMoeK25ArFastKernel, dim3(ar_g), dim3(256), 0, stream,
                                moe.d_experts, ids_c, tk, ws.moe_xh_g, ws.moe_xh_u,
-                               ws.moe_part_g, ws.moe_part_u, H, I, 0);
+                               ws.moe_part_g, ws.moe_part_u, H, I, 0, T == 1);
           } else {
             hipLaunchKernelGGL(Glm5NextMoeExl3HalfGemvKernel, gu_grid, dim3(256), lds_h, stream, moe.d_experts,
                                ids_c, ws.moe_xh_g, ws.moe_xh_u, ws.moe_part_g, ws.moe_part_u, H, I, 0, s_gu);
@@ -1019,17 +1019,17 @@ inline bool RunMoeSublayerGpu(const Glm5NextGeometry& g, const Glm5NextDeviceMoe
             if (int_mask_gu & (1u << 2)) {
               hipLaunchKernelGGL(Glm5NextMoeIntArFastKernel<2>, dim3(ar_g), dim3(256), 0, stream,
                                  moe.d_experts, ids_c, tk, ws.moe_xh_g, ws.moe_xh_u,
-                                 ws.moe_part_g, ws.moe_part_u, H, I, 0);
+                                 ws.moe_part_g, ws.moe_part_u, H, I, 0, T == 1);
             }
             if (int_mask_gu & (1u << 3)) {
               hipLaunchKernelGGL(Glm5NextMoeIntArFastKernel<3>, dim3(ar_g), dim3(256), 0, stream,
                                  moe.d_experts, ids_c, tk, ws.moe_xh_g, ws.moe_xh_u,
-                                 ws.moe_part_g, ws.moe_part_u, H, I, 0);
+                                 ws.moe_part_g, ws.moe_part_u, H, I, 0, T == 1);
             }
             if (int_mask_gu & (1u << 4)) {
               hipLaunchKernelGGL(Glm5NextMoeIntArFastKernel<4>, dim3(ar_g), dim3(256), 0, stream,
                                  moe.d_experts, ids_c, tk, ws.moe_xh_g, ws.moe_xh_u,
-                                 ws.moe_part_g, ws.moe_part_u, H, I, 0);
+                                 ws.moe_part_g, ws.moe_part_u, H, I, 0, T == 1);
             }
             if ((int_mask_gu & kSlowIntMask) != 0u) {
               hipLaunchKernelGGL(Glm5NextMoeExl3IntGemvKernel, gu_grid, dim3(256), lds_h, stream, moe.d_experts, ids_c,
@@ -1112,7 +1112,7 @@ inline bool RunMoeSublayerGpu(const Glm5NextGeometry& g, const Glm5NextDeviceMoe
             const unsigned ar_d = static_cast<unsigned>(std::min(40, tk * (H / 128)));
             hipLaunchKernelGGL(Glm5NextMoeK25ArFastKernel, dim3(ar_d), dim3(256), 0, stream,
                                moe.d_experts, ids_c, tk, ws.moe_xh_d, ws.moe_xh_d,
-                               ws.moe_part_d, ws.moe_part_d, I, H, 1);
+                               ws.moe_part_d, ws.moe_part_d, I, H, 1, T == 1);
           } else {
             hipLaunchKernelGGL(Glm5NextMoeExl3HalfGemvKernel, dn_grid, dim3(256), lds_i, stream, moe.d_experts,
                                ids_c, ws.moe_xh_d, ws.moe_xh_d, ws.moe_part_d, ws.moe_part_d, I, H, 1, s_dn);
@@ -1124,17 +1124,17 @@ inline bool RunMoeSublayerGpu(const Glm5NextGeometry& g, const Glm5NextDeviceMoe
             if (int_mask_d & (1u << 2)) {
               hipLaunchKernelGGL(Glm5NextMoeIntArFastKernel<2>, dim3(ar_d), dim3(256), 0, stream,
                                  moe.d_experts, ids_c, tk, ws.moe_xh_d, ws.moe_xh_d,
-                                 ws.moe_part_d, ws.moe_part_d, I, H, 1);
+                                 ws.moe_part_d, ws.moe_part_d, I, H, 1, T == 1);
             }
             if (int_mask_d & (1u << 3)) {
               hipLaunchKernelGGL(Glm5NextMoeIntArFastKernel<3>, dim3(ar_d), dim3(256), 0, stream,
                                  moe.d_experts, ids_c, tk, ws.moe_xh_d, ws.moe_xh_d,
-                                 ws.moe_part_d, ws.moe_part_d, I, H, 1);
+                                 ws.moe_part_d, ws.moe_part_d, I, H, 1, T == 1);
             }
             if (int_mask_d & (1u << 4)) {
               hipLaunchKernelGGL(Glm5NextMoeIntArFastKernel<4>, dim3(ar_d), dim3(256), 0, stream,
                                  moe.d_experts, ids_c, tk, ws.moe_xh_d, ws.moe_xh_d,
-                                 ws.moe_part_d, ws.moe_part_d, I, H, 1);
+                                 ws.moe_part_d, ws.moe_part_d, I, H, 1, T == 1);
             }
             if ((int_mask_d & kSlowIntMask) != 0u) {
               hipLaunchKernelGGL(Glm5NextMoeExl3IntGemvKernel, dn_grid, dim3(256), lds_i, stream, moe.d_experts, ids_c,

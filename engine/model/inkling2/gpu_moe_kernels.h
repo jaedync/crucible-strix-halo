@@ -239,7 +239,7 @@ __global__ void __launch_bounds__(128) InklingRouterScoresFastBf16Kernel(
   float acc[Rows] = {};
   const int n4 = d >> 2;
   for (int i = tid; i < n4; i += 128) {
-    constexpr int kCache = NT ? 4 : 0;
+    constexpr int kCache = NT ? 6 : 0;
     const U32x2 rw = __builtin_amdgcn_raw_buffer_load_b64(w_rsrc, uint32_t(i) * 8u, 0, kCache);
     const uint2 w2 = make_uint2(rw[0], rw[1]);
     const float w0 = UnpackBf16Half(w2.x, 0), w1 = UnpackBf16Half(w2.x, 1);
@@ -663,15 +663,12 @@ __global__ void __launch_bounds__(256) InklingExl3InKernel(crucible::LinJob j) {
   for (int i = 0; i < 4; ++i) d[i] = __float2half(v[i] * crucible::kHadNorm);
 }
 
-template <int R>
+template <int R, bool Stream = false>
 __global__ void __launch_bounds__(256) InklingExl3GemvKernel(crucible::LinJob job) {
   extern __shared__ uint32_t xs[];
   const int blk = blockIdx.x;
   const crucible::GemvItem item{0, 0, blk * 8, 8};
-  // Non-temporal streaming weight loads (cache_policy = 4) are bitwise identical to 0.
-  job.cache_policy = 4;
-  constexpr int kMaxK = (R > 4) ? kExl3Row8MaxK : crucible::kMaxWideDecodeK;
-  crucible::DispatchLinGemv<R, 0, kMaxK, false, true>(job.K, job, item, xs);
+  RoutedDot<R, Stream>(job.K, job, item, xs, false);
   __syncthreads();
   const int wave = threadIdx.x >> 5;
   if (wave < R) crucible::LinWriteBlock(job, wave, blk);
@@ -748,6 +745,8 @@ inline void LaunchInkling2Exl3Linear(
       InklingExl3GemvKernel<4><<<n_out_groups, 256, lds_bytes, stream>>>(job);
     } else if (chunk == 2) {
       InklingExl3GemvKernel<2><<<n_out_groups, 256, lds_bytes, stream>>>(job);
+    } else if (n_tokens == 1) {
+      InklingExl3GemvKernel<1, true><<<n_out_groups, 256, lds_bytes, stream>>>(job);
     } else {
       InklingExl3GemvKernel<1><<<n_out_groups, 256, lds_bytes, stream>>>(job);
     }
