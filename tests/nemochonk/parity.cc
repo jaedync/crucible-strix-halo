@@ -49,20 +49,20 @@ void Projections() {
   Experts(y,x.p,table,table+1,reinterpret_cast<int*>(ids.Data()),3,32,768,false);
   Compare("MXFP4",y,96);
 }
-void Recurrent() {
-  Input<float> raw(2*16896);
+void Recurrent(int steps) {
+  Input<float> raw(steps*16896);
   Input<uint16_t> taps(4*16896);
-  Input<float> gate(2*1536), decay(2*24), beta(2*72);
+  Input<float> gate(steps*1536), decay(steps*24), beta(steps*72);
   Input<uint16_t> log(24), bias(24), gain(1536);
-  Buffer out(2*1536*sizeof(float)), state(gdp_state_bytes());
+  Buffer out(steps*1536*sizeof(float)), state(gdp_state_bytes());
   state.Zero(gdp_state_bytes());
   auto* y = reinterpret_cast<float*>(out.Data());
-  for (int i = 0; i < 2; ++i) {
+  for (int i = 0; i < steps; ++i) {
     const auto* x = raw.p+i*16896;
     Gdp(y+i*1536,x,x+3072,x+12288,gate.p+i*1536,decay.p+i*24,beta.p+i*72,
         taps.p,taps.p+4*3072,taps.p+4*12288,log.p,bias.p,gain.p,state.Data(),nullptr);
   }
-  Compare("GDP output",y,2*1536);
+  Compare("GDP output",y,steps*1536);
   Compare("GDP state",reinterpret_cast<float*>(state.Data()),24*64*128);
 }
 void Attention() {
@@ -82,8 +82,9 @@ void Attention() {
 int main() {
   try {
     Projections();
-    Recurrent();
+    Recurrent(2);
     Attention();
+    for (int seed=0;seed<5;++seed) Recurrent(20);
     if (std::fgetc(stdin) != EOF || std::ferror(stdin)) throw std::runtime_error("bad fixture size");
   } catch (const std::exception& error) {
     std::fprintf(stderr,"%s\n",error.what());

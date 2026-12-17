@@ -21,8 +21,10 @@ except ModuleNotFoundError as exc:
     raise unittest.SkipTest("The Nano parity driver needs PyTorch") from exc
 
 if __package__:
+    from . import gdp_wave
     from . import nemochonk_oracle as ref
 else:
+    import gdp_wave
     import nemochonk_oracle as ref
 
 
@@ -69,6 +71,10 @@ def fixture():
         return raw.view(torch.float8_e4m3fn).float() * scales.repeat_interleave(128, -1)
 
     put(q, k, v, iq, ik, iw, ref.sparse_mqa(q, fp8(k), fp8(v), indices), ref.sparse_mqa(q, k, v, indices))
+    # A general torch.sum and a wave32 tree can straddle a BF16 midpoint. Keep the
+    # direct equation above and also check long sequences with specified rounding.
+    for seed in range(5):
+        put(*gdp_wave.sequence(seed, 20))
     return out.getvalue()
 
 

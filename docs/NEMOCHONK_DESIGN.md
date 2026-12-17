@@ -21,6 +21,7 @@ The index maps 60,861 names to four files. The following lengths exclude the eig
 
 The complete name and shape specification is executable: [schema.h](../engine/model/nemochonk/schema.h).
 The loader checks each name, type, dimension and byte interval. The index cannot select other filenames.
+The server and direct plugin both require the pinned `params.json` bytes. Changing the MTP norm strategy changes inference without changing any tensor shape.
 Each data block starts at byte `8 + header_length`. The transfer buffer holds at most 64 MiB.
 The loader opens one shard at a time. It checks the vision tensors and skips their payloads.
 A future image encoder can supply projected input vectors before the three embedding copies. The plugin ABI stays at v1.
@@ -157,3 +158,9 @@ done
 
 The comparison limit is 1e-5 absolute. Compare GPU single-row and batched projections bit for bit.
 Check replay against an unchanged copy of the recurrent state. The operator fixtures do not require a checkpoint.
+
+The fixture includes two GDP checks. The first compares two steps against the tensor equations.
+The second uses five sequences of 20 steps with the wave32 reduction order in `gdp_wave.py`.
+Each lane accumulates four products. Reduce 32 lane totals by halving the distance from 16 to 1.
+The second reference rounds after each fused update. A different FP32 reduction can cross a BF16 midpoint before gating.
+Thus the 1e-5 check applies to the specified operations and fixtures, not to every PyTorch backend.
