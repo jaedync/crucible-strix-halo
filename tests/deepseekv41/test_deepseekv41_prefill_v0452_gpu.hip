@@ -536,36 +536,128 @@ void TestIndexerIu4(hipStream_t stream) {
     CHECK(rec2048 >= 0.970);
     CHECK(mass2048 >= 0.999);
 
-    // Part 3 (P3b): +256 B LPDDR5X stride staggering on cols=4096 (16 KiB exact pow2) must produce 0-ULP
-    // identical scores and radix top-K indices vs unpadded stride, without touching padding canaries.
+    // Part 3 (P3b): +256 B LPDDR5X stride staggering on cols=4096 (16 KiB FP32 / 4 KiB uint8 exact pow2) and
+    // num_blocks=1024 (4 KiB FP32 exact pow2 via block_size=4) must produce 0-ULP identical scores, candidate block
+    // maxima, expanded masks, and radix top-K indices vs unpadded strides, without touching padding canaries.
     const int s_pad = Dsv41PadRowStrideElems(cols, sizeof(float));
+    const int m_pad = Dsv41PadRowStrideElems(cols, sizeof(uint8_t));
+    constexpr int kTestBlockSize = 4;
+    constexpr int kNumBlocks = cols / kTestBlockSize;  // 1024 blocks -> 4 KiB exact pow2 cliff
+    constexpr int kCandTopB = 64;
+    const int b_pad = Dsv41PadRowStrideElems(kNumBlocks, sizeof(float));
     CHECK(s_pad == cols + 64);
-    Dsv41DeviceArena pad_arena(4u << 20);
+    CHECK(m_pad == cols + 256);
+    CHECK(b_pad == kNumBlocks + 64);
+
+    Dsv41DeviceArena pad_arena(8u << 20);
     auto* d_got_pad = reinterpret_cast<float*>(pad_arena.AllocBytes(static_cast<size_t>(rows) * s_pad * sizeof(float)));
+    auto* d_bscore_unpad =
+        reinterpret_cast<float*>(pad_arena.AllocBytes(static_cast<size_t>(rows) * kNumBlocks * sizeof(float)));
+    auto* d_bscore_pad =
+        reinterpret_cast<float*>(pad_arena.AllocBytes(static_cast<size_t>(rows) * b_pad * sizeof(float)));
+    auto* d_cblk_unpad =
+        reinterpret_cast<int*>(pad_arena.AllocBytes(static_cast<size_t>(rows) * kCandTopB * sizeof(int)));
+    auto* d_cblk_pad =
+        reinterpret_cast<int*>(pad_arena.AllocBytes(static_cast<size_t>(rows) * kCandTopB * sizeof(int)));
+    auto* d_ccnt_unpad = reinterpret_cast<int*>(pad_arena.AllocBytes(static_cast<size_t>(rows) * sizeof(int)));
+    auto* d_ccnt_pad = reinterpret_cast<int*>(pad_arena.AllocBytes(static_cast<size_t>(rows) * sizeof(int)));
+    auto* d_mask_unpad =
+        reinterpret_cast<uint8_t*>(pad_arena.AllocBytes(static_cast<size_t>(rows) * cols * sizeof(uint8_t)));
+    auto* d_mask_pad =
+        reinterpret_cast<uint8_t*>(pad_arena.AllocBytes(static_cast<size_t>(rows) * m_pad * sizeof(uint8_t)));
+    auto* d_got_masked_unpad =
+        reinterpret_cast<float*>(pad_arena.AllocBytes(static_cast<size_t>(rows) * cols * sizeof(float)));
+    auto* d_got_masked_pad =
+        reinterpret_cast<float*>(pad_arena.AllocBytes(static_cast<size_t>(rows) * s_pad * sizeof(float)));
     auto* d_topk_unpad = reinterpret_cast<int*>(pad_arena.AllocBytes(static_cast<size_t>(rows) * 2048u * sizeof(int)));
     auto* d_topk_pad = reinterpret_cast<int*>(pad_arena.AllocBytes(static_cast<size_t>(rows) * 2048u * sizeof(int)));
-    std::vector<float> h_canary_init(static_cast<size_t>(rows) * s_pad, 12345.0f);
-    HIP_OK(hipMemcpyAsync(d_got_pad, h_canary_init.data(), h_canary_init.size() * sizeof(float),
+
+    std::vector<float> h_sc_canary(static_cast<size_t>(rows) * s_pad, 12345.0f);
+    std::vector<float> h_bs_canary(static_cast<size_t>(rows) * b_pad, 23456.0f);
+    std::vector<uint8_t> h_mk_canary(static_cast<size_t>(rows) * m_pad, 0xA5u);
+    HIP_OK(hipMemcpyAsync(d_got_pad, h_sc_canary.data(), h_sc_canary.size() * sizeof(float), hipMemcpyHostToDevice,
+                          stream));
+    HIP_OK(hipMemcpyAsync(d_got_masked_pad, h_sc_canary.data(), h_sc_canary.size() * sizeof(float),
                           hipMemcpyHostToDevice, stream));
+    HIP_OK(hipMemcpyAsync(d_bscore_pad, h_bs_canary.data(), h_bs_canary.size() * sizeof(float), hipMemcpyHostToDevice,
+                          stream));
+    HIP_OK(hipMemcpyAsync(d_mask_pad, h_mk_canary.data(), h_mk_canary.size() * sizeof(uint8_t), hipMemcpyHostToDevice,
+                          stream));
+
+    // Unmasked padded score + CandidateBlockMax + RadixTopK(is_cand_blocks=1) + ExpandCandMask + masked RunIu4Index.
     RunIu4Index(d_q, d_w, bank, d_lens, nullptr, rows, cols, w_scale, d_scratch, d_got_pad, stream, s_pad, 0);
-    hipLaunchKernelGGL(Dsv41RadixTopKSelectKernel, dim3(static_cast<unsigned>(rows)), dim3(256), 0, stream, d_got,
-                       d_lens, 0, rows, cols, 2048, 2048, 0, d_topk_unpad, nullptr, cols);
-    hipLaunchKernelGGL(Dsv41RadixTopKSelectKernel, dim3(static_cast<unsigned>(rows)), dim3(256), 0, stream, d_got_pad,
-                       d_lens, 0, rows, cols, 2048, 2048, 0, d_topk_pad, nullptr, s_pad);
-    std::vector<float> h_got_pad(static_cast<size_t>(rows) * s_pad);
-    std::vector<int> h_tu(static_cast<size_t>(rows) * 2048u), h_tp(static_cast<size_t>(rows) * 2048u);
+    const unsigned b_gx = static_cast<unsigned>((kNumBlocks + 255) / 256);
+    hipLaunchKernelGGL(Dsv41CandidateBlockMaxKernel, dim3(b_gx, static_cast<unsigned>(rows)), dim3(256), 0, stream,
+                       d_got, d_lens, rows, cols, kTestBlockSize, d_bscore_unpad, cols, kNumBlocks);
+    hipLaunchKernelGGL(Dsv41CandidateBlockMaxKernel, dim3(b_gx, static_cast<unsigned>(rows)), dim3(256), 0, stream,
+                       d_got_pad, d_lens, rows, cols, kTestBlockSize, d_bscore_pad, s_pad, b_pad);
+    hipLaunchKernelGGL(Dsv41RadixTopKSelectKernel, dim3(static_cast<unsigned>(rows)), dim3(256), 0, stream,
+                       d_bscore_unpad, nullptr, 0, rows, kNumBlocks, kCandTopB, kCandTopB, 1, d_cblk_unpad,
+                       d_ccnt_unpad, kNumBlocks);
+    hipLaunchKernelGGL(Dsv41RadixTopKSelectKernel, dim3(static_cast<unsigned>(rows)), dim3(256), 0, stream,
+                       d_bscore_pad, nullptr, 0, rows, kNumBlocks, kCandTopB, kCandTopB, 1, d_cblk_pad, d_ccnt_pad,
+                       b_pad);
+    hipLaunchKernelGGL(Dsv41ExpandCandMaskKernel, dim3(static_cast<unsigned>(rows)), dim3(256), 0, stream, d_cblk_unpad,
+                       d_ccnt_unpad, kCandTopB, 0, rows, cols, kTestBlockSize, d_mask_unpad, cols);
+    hipLaunchKernelGGL(Dsv41ExpandCandMaskKernel, dim3(static_cast<unsigned>(rows)), dim3(256), 0, stream, d_cblk_pad,
+                       d_ccnt_pad, kCandTopB, 0, rows, cols, kTestBlockSize, d_mask_pad, m_pad);
+    RunIu4Index(d_q, d_w, bank, d_lens, d_mask_unpad, rows, cols, w_scale, d_scratch, d_got_masked_unpad, stream, cols,
+                cols);
+    RunIu4Index(d_q, d_w, bank, d_lens, d_mask_pad, rows, cols, w_scale, d_scratch, d_got_masked_pad, stream, s_pad,
+                m_pad);
+    hipLaunchKernelGGL(Dsv41RadixTopKSelectKernel, dim3(static_cast<unsigned>(rows)), dim3(256), 0, stream,
+                       d_got_masked_unpad, d_lens, 0, rows, cols, 2048, 2048, 0, d_topk_unpad, nullptr, cols);
+    hipLaunchKernelGGL(Dsv41RadixTopKSelectKernel, dim3(static_cast<unsigned>(rows)), dim3(256), 0, stream,
+                       d_got_masked_pad, d_lens, 0, rows, cols, 2048, 2048, 0, d_topk_pad, nullptr, s_pad);
+
+    std::vector<float> h_got_pad(static_cast<size_t>(rows) * s_pad),
+        h_got_mu(static_cast<size_t>(rows) * cols), h_got_mp(static_cast<size_t>(rows) * s_pad),
+        h_bs_u(static_cast<size_t>(rows) * kNumBlocks), h_bs_p(static_cast<size_t>(rows) * b_pad);
+    std::vector<uint8_t> h_mk_u(static_cast<size_t>(rows) * cols), h_mk_p(static_cast<size_t>(rows) * m_pad);
+    std::vector<int> h_cu(static_cast<size_t>(rows) * kCandTopB), h_cp(static_cast<size_t>(rows) * kCandTopB),
+        h_ccu(rows), h_ccp(rows), h_tu(static_cast<size_t>(rows) * 2048u), h_tp(static_cast<size_t>(rows) * 2048u);
     HIP_OK(hipMemcpyAsync(h_got_pad.data(), d_got_pad, h_got_pad.size() * sizeof(float), hipMemcpyDeviceToHost, stream));
+    HIP_OK(hipMemcpyAsync(h_got_mu.data(), d_got_masked_unpad, h_got_mu.size() * sizeof(float), hipMemcpyDeviceToHost,
+                          stream));
+    HIP_OK(hipMemcpyAsync(h_got_mp.data(), d_got_masked_pad, h_got_mp.size() * sizeof(float), hipMemcpyDeviceToHost,
+                          stream));
+    HIP_OK(hipMemcpyAsync(h_bs_u.data(), d_bscore_unpad, h_bs_u.size() * sizeof(float), hipMemcpyDeviceToHost, stream));
+    HIP_OK(hipMemcpyAsync(h_bs_p.data(), d_bscore_pad, h_bs_p.size() * sizeof(float), hipMemcpyDeviceToHost, stream));
+    HIP_OK(hipMemcpyAsync(h_mk_u.data(), d_mask_unpad, h_mk_u.size() * sizeof(uint8_t), hipMemcpyDeviceToHost, stream));
+    HIP_OK(hipMemcpyAsync(h_mk_p.data(), d_mask_pad, h_mk_p.size() * sizeof(uint8_t), hipMemcpyDeviceToHost, stream));
+    HIP_OK(hipMemcpyAsync(h_cu.data(), d_cblk_unpad, h_cu.size() * sizeof(int), hipMemcpyDeviceToHost, stream));
+    HIP_OK(hipMemcpyAsync(h_cp.data(), d_cblk_pad, h_cp.size() * sizeof(int), hipMemcpyDeviceToHost, stream));
+    HIP_OK(hipMemcpyAsync(h_ccu.data(), d_ccnt_unpad, h_ccu.size() * sizeof(int), hipMemcpyDeviceToHost, stream));
+    HIP_OK(hipMemcpyAsync(h_ccp.data(), d_ccnt_pad, h_ccp.size() * sizeof(int), hipMemcpyDeviceToHost, stream));
     HIP_OK(hipMemcpyAsync(h_tu.data(), d_topk_unpad, h_tu.size() * sizeof(int), hipMemcpyDeviceToHost, stream));
     HIP_OK(hipMemcpyAsync(h_tp.data(), d_topk_pad, h_tp.size() * sizeof(int), hipMemcpyDeviceToHost, stream));
     HIP_OK(hipStreamSynchronize(stream));
+
     for (int r = 0; r < rows; ++r) {
       CHECK(std::memcmp(h_got.data() + static_cast<size_t>(r) * cols,
                         h_got_pad.data() + static_cast<size_t>(r) * s_pad,
                         static_cast<size_t>(cols) * sizeof(float)) == 0);
-      for (int p = cols; p < s_pad; ++p) CHECK(h_got_pad[static_cast<size_t>(r) * s_pad + p] == 12345.0f);
+      CHECK(std::memcmp(h_got_mu.data() + static_cast<size_t>(r) * cols,
+                        h_got_mp.data() + static_cast<size_t>(r) * s_pad,
+                        static_cast<size_t>(cols) * sizeof(float)) == 0);
+      CHECK(std::memcmp(h_bs_u.data() + static_cast<size_t>(r) * kNumBlocks,
+                        h_bs_p.data() + static_cast<size_t>(r) * b_pad,
+                        static_cast<size_t>(kNumBlocks) * sizeof(float)) == 0);
+      CHECK(std::memcmp(h_mk_u.data() + static_cast<size_t>(r) * cols,
+                        h_mk_p.data() + static_cast<size_t>(r) * m_pad,
+                        static_cast<size_t>(cols) * sizeof(uint8_t)) == 0);
+      for (int p = cols; p < s_pad; ++p) {
+        CHECK(h_got_pad[static_cast<size_t>(r) * s_pad + p] == 12345.0f);
+        CHECK(h_got_mp[static_cast<size_t>(r) * s_pad + p] == 12345.0f);
+      }
+      for (int p = kNumBlocks; p < b_pad; ++p) CHECK(h_bs_p[static_cast<size_t>(r) * b_pad + p] == 23456.0f);
+      for (int p = cols; p < m_pad; ++p) CHECK(h_mk_p[static_cast<size_t>(r) * m_pad + p] == 0xA5u);
     }
+    CHECK(std::memcmp(h_ccu.data(), h_ccp.data(), h_ccu.size() * sizeof(int)) == 0);
+    CHECK(std::memcmp(h_cu.data(), h_cp.data(), h_cu.size() * sizeof(int)) == 0);
     CHECK(std::memcmp(h_tu.data(), h_tp.data(), h_tu.size() * sizeof(int)) == 0);
-    std::printf("  indexer_iu4 +256B LPDDR5X stride stagger (cols=%d -> stride=%d): 0-ULP + canary PASS\n", cols, s_pad);
+    std::printf("  indexer_iu4 +256B LPDDR5X stride stagger (s=%d m=%d b=%d, masked+cand): 0-ULP + canary PASS\n",
+                s_pad, m_pad, b_pad);
   }
 }
 

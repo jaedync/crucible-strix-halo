@@ -25,7 +25,7 @@ NO_SLC = re.compile(
 # One-pass decode GEMV kernels: every buffer load in them streams weights or one activation row.
 STREAM_ONCE = re.compile(
     r"Dsv41Exl3FastGemvKernel|Dsv41WoABatchedFastGemvKernel|Dsv41Exl3PairFastGemvKernel|"
-    r"Dsv41MoeFastGemvR1Kernel|Dsv41MoeFastGemvMultiKernel")
+    r"Dsv41MoeFastGemvR1Kernel|Dsv41MoeFastGemvMultiKernel|Dsv41VerifyExpertKernel")
 LOAD = re.compile(r"^\s*[0-9a-f]*:?\s*(?:[0-9a-f]{8}\s+)*(buffer_load_\w+|global_load_\w+)\b(.*)$")
 SYMBOL = re.compile(r"^[0-9a-f]+ <(.+)>:$")
 

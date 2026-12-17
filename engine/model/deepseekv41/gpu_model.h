@@ -1284,7 +1284,7 @@ class DeepseekV41GpuModel {
     if (capture_dspark_taps && !cfg.dspark_target_layer_ids.empty()) {
       bool has_encoder_tap = false;
       for (int tl : cfg.dspark_target_layer_ids) {
-        if (tl < Dsv41PrefillPlan::kDecoder) has_encoder_tap = true;
+        if (tl <= Dsv41PrefillPlan::kDecoder) has_encoder_tap = true;
       }
       const int live_tap_rows =
           (has_encoder_tap || plan.begin == 0) ? seqlen : (seqlen - plan.Skip(start_pos, seqlen));
@@ -3188,6 +3188,36 @@ class DeepseekV41GpuModel {
     if (prof_.enabled) prof_.StopGpu(stream, prof_.attn_out_ms);
   }
 
+  struct IdxChunkPlan {
+    int chunk_rows = 1;
+    int score_stride = 0;
+    int mask_stride = 0;
+    int bscore_stride = 0;
+  };
+
+  IdxChunkPlan PlanIndexerStrides(int ec, int nb, bool cand_src, bool use_c, int block_size) const {
+    const size_t idx_rows = static_cast<size_t>(std::max(1, ws_.idx_score_rows));
+    const size_t scores_cap = idx_rows * static_cast<size_t>(std::max(1, ws_.max_comp_len));
+    const size_t cbs = static_cast<size_t>(std::max(1, block_size));
+    const size_t max_cblocks = (static_cast<size_t>(std::max(1, ws_.max_comp_len)) + cbs - 1u) / cbs;
+    const size_t bscores_cap = idx_rows * max_cblocks;
+    // Preserve chunk_rows >= min(idx_score_rows, 8) so UseIu4Index stays active at 1M context.
+    const size_t min_rc = std::min<size_t>(idx_rows, 8u);
+
+    int s_st = Dsv41PadRowStrideElems(ec, sizeof(float));
+    if (s_st <= 0 || scores_cap / static_cast<size_t>(s_st) < min_rc) s_st = ec;
+    int m_st = use_c ? Dsv41PadRowStrideElems(ec, sizeof(uint8_t)) : ec;
+    if (m_st <= 0 || scores_cap / static_cast<size_t>(m_st) < min_rc) m_st = ec;
+    int b_st = cand_src ? Dsv41PadRowStrideElems(nb, sizeof(float)) : nb;
+    if (cand_src && (b_st <= 0 || bscores_cap / static_cast<size_t>(b_st) < min_rc)) b_st = nb;
+
+    size_t chunk = idx_rows;
+    if (s_st > 0) chunk = std::min<size_t>(chunk, scores_cap / static_cast<size_t>(s_st));
+    if (use_c && m_st > 0) chunk = std::min<size_t>(chunk, scores_cap / static_cast<size_t>(m_st));
+    if (cand_src && b_st > 0) chunk = std::min<size_t>(chunk, bscores_cap / static_cast<size_t>(b_st));
+    return {static_cast<int>(std::max<size_t>(1u, chunk)), s_st, m_st, b_st};
+  }
+
   int RunIndexerGpu(const Dsv41DeviceLayerWeights& dl, int first_new_group, int n_new_groups, int start_pos,
                     int seqlen, int kv_src_slot, bool exact_mode, Dsv41DeviceState& st, hipStream_t stream, int limit,
                     bool keys_only) {
@@ -3251,34 +3281,7 @@ class DeepseekV41GpuModel {
                                : 0;
     const int kb = is_cand_src ? std::min(g.candidate_topk_blocks, num_blocks) : 0;
 
-    struct IdxChunkPlan {
-      int chunk_rows = 1;
-      int score_stride = 0;
-      int mask_stride = 0;
-      int bscore_stride = 0;
-    };
-    auto plan_idx_strides = [&](int ec, int nb, bool cand_src, bool use_c) -> IdxChunkPlan {
-      const size_t scores_cap = static_cast<size_t>(ws_.idx_score_rows) * static_cast<size_t>(ws_.max_comp_len);
-      const size_t cbs = static_cast<size_t>(std::max(1, g.candidate_block_size));
-      const size_t max_cblocks = (static_cast<size_t>(ws_.max_comp_len) + cbs - 1u) / cbs;
-      const size_t bscores_cap = static_cast<size_t>(ws_.idx_score_rows) * max_cblocks;
-      // Preserve chunk_rows >= min(idx_score_rows, 8) so UseIu4Index stays active at 1M context.
-      const size_t min_rc = static_cast<size_t>(std::max(1, std::min(ws_.idx_score_rows, 8)));
-
-      int s_st = Dsv41PadRowStrideElems(ec, sizeof(float));
-      if (s_st <= 0 || scores_cap / static_cast<size_t>(s_st) < min_rc) s_st = ec;
-      int m_st = use_c ? Dsv41PadRowStrideElems(ec, sizeof(uint8_t)) : ec;
-      if (m_st <= 0 || scores_cap / static_cast<size_t>(m_st) < min_rc) m_st = ec;
-      int b_st = cand_src ? Dsv41PadRowStrideElems(nb, sizeof(float)) : nb;
-      if (cand_src && (b_st <= 0 || bscores_cap / static_cast<size_t>(b_st) < min_rc)) b_st = nb;
-
-      int chunk = ws_.idx_score_rows;
-      if (s_st > 0) chunk = std::min(chunk, static_cast<int>(scores_cap / static_cast<size_t>(s_st)));
-      if (use_c && m_st > 0) chunk = std::min(chunk, static_cast<int>(scores_cap / static_cast<size_t>(m_st)));
-      if (cand_src && b_st > 0) chunk = std::min(chunk, static_cast<int>(bscores_cap / static_cast<size_t>(b_st)));
-      return {std::max(1, chunk), s_st, m_st, b_st};
-    };
-    const IdxChunkPlan idx_plan = plan_idx_strides(end_comp, num_blocks, is_cand_src, uses_cand);
+    const IdxChunkPlan idx_plan = PlanIndexerStrides(end_comp, num_blocks, is_cand_src, uses_cand, g.candidate_block_size);
 
     // Zero-sync on-GPU scoring + radix top-K + candidate block expansion across bounded, bank-staggered score chunks!
     for (int r0 = 0; r0 < seqlen; r0 += idx_plan.chunk_rows) {
@@ -3504,26 +3507,11 @@ class DeepseekV41GpuModel {
       const Dsv41KvBank keys(slots[static_cast<size_t>(b)].state->index_k[static_cast<size_t>(kv_src_slot)],
                              simulate_act_quant_);
 
-      const size_t scores_cap = static_cast<size_t>(ws_.idx_score_rows) * static_cast<size_t>(ws_.max_comp_len);
-      const size_t cbs = static_cast<size_t>(std::max(1, g.candidate_block_size));
-      const size_t max_cblocks = (static_cast<size_t>(ws_.max_comp_len) + cbs - 1u) / cbs;
-      const size_t bscores_cap = static_cast<size_t>(ws_.idx_score_rows) * max_cblocks;
-      const size_t min_rc = static_cast<size_t>(std::max(1, std::min(ws_.idx_score_rows, 8)));
-      int s_st = Dsv41PadRowStrideElems(end_comp, sizeof(float));
-      if (s_st <= 0 || scores_cap / static_cast<size_t>(s_st) < min_rc) s_st = end_comp;
-      int m_st = uses_cand ? Dsv41PadRowStrideElems(end_comp, sizeof(uint8_t)) : end_comp;
-      if (m_st <= 0 || scores_cap / static_cast<size_t>(m_st) < min_rc) m_st = end_comp;
-      int b_st = is_cand_src ? Dsv41PadRowStrideElems(num_blocks, sizeof(float)) : num_blocks;
-      if (is_cand_src && (b_st <= 0 || bscores_cap / static_cast<size_t>(b_st) < min_rc)) b_st = num_blocks;
-      int chunk_rows = ws_.idx_score_rows;
-      if (s_st > 0) chunk_rows = std::min(chunk_rows, static_cast<int>(scores_cap / static_cast<size_t>(s_st)));
-      if (uses_cand && m_st > 0) {
-        chunk_rows = std::min(chunk_rows, static_cast<int>(scores_cap / static_cast<size_t>(m_st)));
-      }
-      if (is_cand_src && b_st > 0) {
-        chunk_rows = std::min(chunk_rows, static_cast<int>(bscores_cap / static_cast<size_t>(b_st)));
-      }
-      chunk_rows = std::max(1, chunk_rows);
+      const IdxChunkPlan bplan = PlanIndexerStrides(end_comp, num_blocks, is_cand_src, uses_cand, g.candidate_block_size);
+      const int chunk_rows = bplan.chunk_rows;
+      const int s_st = bplan.score_stride;
+      const int m_st = bplan.mask_stride;
+      const int b_st = bplan.bscore_stride;
 
       for (int r_loc = 0; r_loc < row_cnt[b]; r_loc += chunk_rows) {
         const int r0 = row_off[b] + r_loc;

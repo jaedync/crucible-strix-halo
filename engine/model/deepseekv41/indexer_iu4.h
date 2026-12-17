@@ -113,8 +113,12 @@ __global__ void __launch_bounds__(256) Dsv41PackIu4IndexKernel(
     }
 
     int lane_fail = 0;
+    int any_nonzero = 0;
 #pragma unroll
-    for (int i = 0; i < 4; ++i) lane_fail |= !isfinite(val[i]);
+    for (int i = 0; i < 4; ++i) {
+      lane_fail |= !isfinite(val[i]);
+      any_nonzero |= (val[i] != 0.0f);
+    }
 
     float rot[4];
     crucible::LinOutLane<true>(val, ones, rot);
@@ -127,7 +131,8 @@ __global__ void __launch_bounds__(256) Dsv41PackIu4IndexKernel(
     }
     amax = Dsv41WaveMax(amax);
 
-    const int row_fail = __any(lane_fail) || Iu4AmaxNeedsFallback(amax);
+    const int subnormal_flush = (__any(any_nonzero) && amax == 0.0f) ? 1 : 0;
+    const int row_fail = __any(lane_fail) || subnormal_flush || Iu4AmaxNeedsFallback(amax);
     fail |= row_fail;
 
     const float scale = (row_fail || amax == 0.0f) ? 0.0f : (amax * (1.0f / kIu4QMax));

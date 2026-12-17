@@ -143,9 +143,11 @@ PackedHostIndex HostPackIu4(const std::vector<float>& q, const std::vector<float
   auto pack_vec = [&](const float* src, size_t dst, int tile_idx) {
     float buf[128];
     bool bad = false;
+    bool any_nonzero = false;
     for (int i = 0; i < 128; ++i) {
       buf[i] = src[i];
       if (!std::isfinite(buf[i])) bad = true;
+      if (buf[i] != 0.0f) any_nonzero = true;
     }
     if (rotate_wht) HostWht128Orthonormal(buf);
     float amax = 0.0f;
@@ -153,7 +155,7 @@ PackedHostIndex HostPackIu4(const std::vector<float>& q, const std::vector<float
       if (!std::isfinite(buf[i])) bad = true;
       amax = std::fmax(amax, std::fabs(buf[i]));
     }
-    if (bad || dsv::Iu4AmaxNeedsFallback(amax)) {
+    if (bad || (any_nonzero && amax == 0.0f) || dsv::Iu4AmaxNeedsFallback(amax)) {
       out.fallback[static_cast<size_t>(tile_idx)] = 1;
       out.scales[dst] = 0.0f;
       return;
@@ -393,10 +395,12 @@ void TestCausalMaskAndFallback() {
   for (float& x : k) x = nd(rng);
   for (uint8_t& m : mask) m = static_cast<uint8_t>((rng() % 3) != 0);
 
-  // Inject extreme and non-finite tiles to exercise exact fallback isolation.
+  // Inject extreme, subnormal-flush, and non-finite tiles to exercise exact fallback isolation.
   k[static_cast<size_t>(19) * 128u + 7u] = 1e20f;                              // key block 2
   k[static_cast<size_t>(260) * 128u + 3u] = std::numeric_limits<float>::quiet_NaN();  // key block 32
   for (int d = 0; d < 128; ++d) k[static_cast<size_t>(100) * 128u + d] = 1e-20f;      // key block 12 (tiny)
+  for (int d = 0; d < 128; ++d) k[static_cast<size_t>(140) * 128u + d] = 0.0f;
+  k[static_cast<size_t>(140) * 128u + 0u] = 7.0e-45f;                                 // key block 17 (subnormal flush)
   q[(static_cast<size_t>(5) * 32u + 11u) * 128u + 4u] = std::numeric_limits<float>::infinity();  // query row 5
 
   const std::vector<int> lengths = {0, 1, 17, 255, 256, 257, cols, cols};
@@ -406,6 +410,7 @@ void TestCausalMaskAndFallback() {
 
   Check(packed.fallback[2] == 1, "huge key block sets fallback");
   Check(packed.fallback[12] == 1, "tiny key block sets fallback");
+  Check(packed.fallback[17] == 1, "subnormal-flush key block sets fallback");
   Check(packed.fallback[32] == 1, "NaN key block sets fallback");
   Check(packed.fallback[0] == 0 && packed.fallback[1] == 0, "clean key blocks keep fallback=0");
   Check(packed.fallback[static_cast<size_t>(key_blocks + 5)] == 1, "Inf query row sets fallback");
