@@ -10,7 +10,7 @@ It serves OpenAI and Anthropic APIs with exact speculative decoding and a tiered
 | **[Inkling-2-Mini](docs/BENCHMARKS.md)**<br>DFlash2 | EXL3 **`4.09`**, `5.10 bpw`<br>96 GB · 128K ctx | `v0.44.28`<br>16K prefill: **1,025**<br>1 stream: **92.1 / 87.6**<br>8 streams: **190.7 / 156.4** |
 | **[GLM-5.3-Flash](docs/GLM5.md)**<br>MTP-3 | EXL3 **`2.60 bpw`** (vision)<br>128 GB · 1M ctx | `v0.44.28`<br>16K prefill: **686**<br>1 stream: **27.1 / 24.5**<br>4 streams: **43.0 / 41.6** |
 | **[DeepSeek-V4.1-Flash](docs/DEEPSEEK_V41_DESIGN.md)**<br>1017, 1214 | EXL3 **`1.68`**, `1.60`, `1.55 bpw` (vision)<br>128 GB UMA + 189 GiB NVMe Engram<br>1M native · 262K live verified | `v0.44.30` (1017)<br>16K prefill: **1,108** (64K: **1,058**)<br>[Approximate above 140 tokens](docs/BENCHMARKS.md#deepseek-v41-flash-v04430)<br>1 stream AR: **21.9 / 20.8**<br>1 stream DSpark 5: **28.5 / 26.3** |
-| **[NemoChonk-Nano-95B-A7B](docs/NEMOCHONK_DESIGN.md)**<br>MTP-3 | Native **`MXFP4`** experts + load-time `Q8_G64` trunk (`59.9 GiB`)<br>96 to 128 GB · 1M ctx | `v0.46.0` (`Q8_G64`, greedy)<br>2K / 16K prefill: **1,213 / 1,097**<br>1 stream AR: **34.3**<br>1 stream MTP-3: **49.9** |
+| **[NemoChonk-Nano-95B-A7B](docs/NEMOCHONK_DESIGN.md)**<br>MTP-3 | Native **`MXFP4`** experts + load-time `Q8_G64` trunk (`59.9 GiB`)<br>96 to 128 GB · 1M ctx | `v0.46.0` (`Q8_G64`, greedy)<br>2K / 16K prefill: **1,213 / 1,097**<br>1 stream AR: **34.3** prose / **34.4** math<br>1 stream MTP-3: **49.9** prose / **50.0** math |
 
 ## Install and serve
 
@@ -123,7 +123,7 @@ Flash-Next EXL3 packs ([`turboderp/Qwen3.8-Flash-Next-exl3`](https://huggingface
 
 ## Features
 
-- The Rust `crucible` binary loads C++20 ROCm/HIP EXL3 plugins (`libcrucible_*.so`) in-process. The source includes experimental `Qwen4-27B` code.
+- The Rust `crucible` binary loads C++20 ROCm/HIP EXL3 and native MXFP4/Q8_G64 plugins (`libcrucible_*.so`) in-process. The source includes experimental `Qwen4-27B` code.
 - Exact speculative decoding (MTP and DFlash2): the target model verifies every draft token ([Qwen4 limits](docs/QWEN4.md#batch-exactness)).
 - Tiered memory and SSD KV cache for fast multi-turn conversation resume across restarts.
 - OpenAI Chat, OpenAI Responses, and Anthropic Messages APIs with streaming, tools, reasoning effort, `--vision`, `--lora`, and up to 16 sessions.
@@ -141,6 +141,6 @@ This is research software for one GPU architecture.
 ## Licenses
 
 The engine uses Apache-2.0 ([LICENSE](LICENSE), [NOTICE](NOTICE)).
-**Model licenses:** Apache-2.0 for Qwen4 and Inkling-2-Mini, MIT for GLM-5.3-Flash and DeepSeek-V4.1-Flash, Qwen Community License 1.0 for Qwen3.8-Flash-Next.
+**Model licenses:** Apache-2.0 for Qwen4 and Inkling-2-Mini, MIT for GLM-5.3-Flash and DeepSeek-V4.1-Flash, Qwen Community License 1.0 for Qwen3.8-Flash-Next, and Mistral 5 Ecosystem Open-Weight License for NemoChonk-Nano-95B-A7B-Preview.
 Read [model weight licenses](docs/THIRD_PARTY.md#model-weights) before downloading weights.
 This repository does not include weights.

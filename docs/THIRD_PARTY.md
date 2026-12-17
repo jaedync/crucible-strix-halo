@@ -83,6 +83,7 @@ Do not redistribute checkpoint shards under the engine's license.
 | Qwen3.8-Flash-Next | `turboderp/Qwen3.8-Flash-Next-exl3` (`3.05bpw_h5_ng5`, `4.05bpw_h6_ng6`, `4.18bpw_h6_ng8`) | **Qwen Community License 1.0** |
 | DeepSeek-V4.1-Flash | `turboderp/DeepSeek-V4.1-Flash-1017-exl3` (`1.68bpw`), `tekosML/DeepSeek-V4.1-Flash-1214-EXL3-1.60bpw` | **MIT License** |
 | Inkling 2 Mini | `thinkingmachines/Inkling-2-Mini` | **Apache-2.0** |
+| NemoChonk-Nano-95B-A7B-Preview | `mistralai/NemoChonk-Nano-95B-A7B-Preview` | **Mistral 5 Ecosystem Open-Weight License** |
 
 ### Qwen4-35B-A3B
 
@@ -162,3 +163,8 @@ Inkling 2 Mini (`thinkingmachines/Inkling-2-Mini`, revision `fcd43a4241eb71e9f56
 Thinking Machines Lab, Inc.) is released under **Apache-2.0**. The chat template test fixture at
 [inkling2_chat_template.jinja](../rust/crucible-chat/tests/fixtures/inkling2_chat_template.jinja) is copied from
 that upstream revision for parity testing.
+
+### NemoChonk-Nano-95B-A7B-Preview
+
+NemoChonk-Nano-95B-A7B-Preview (`mistralai/NemoChonk-Nano-95B-A7B-Preview`, checked revision `9cd610c3f4de49ebdaed5ca745acee74757713d6` on 2026-12-17) is released under the **Mistral 5 Ecosystem Open-Weight License**.
+Download the upstream repository and read its `LICENSE` terms before commercial use or redistribution.

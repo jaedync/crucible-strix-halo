@@ -1,7 +1,7 @@
 # NemoChonk Nano: text inference contract
 
 The target is [NemoChonk-Nano-95B-A7B-Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/tree/9cd610c3f4de49ebdaed5ca745acee74757713d6).
-This document specifies the checkpoint and the reference operations. It does not certify a device build.
+This document specifies the checkpoint and the reference operations. In `v0.46.0`, the default `gfx1151` GPU path packs trunk linears as `Q8_G64` at load time, uses a `Q4_G64` draft head for `Propose` only (verified against full `Q8_G64`), and keeps routed experts in native `MXFP4`; `CRUCIBLE_EXACT=1` keeps the original `MXFP8` and BF16 projections.
 
 Sources: [Mistral's inference code](https://github.com/mistral/Mistral5-NemoChonk-Preview/tree/16916ca8d880553d3fa46e40715654c1b6d2f2c3/vllm/models/mistral/mistral_large5/nvidia),
 its `common/layer_pattern.py` and `transformers_utils/configs/mistral.py`, and

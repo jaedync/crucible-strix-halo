@@ -9,11 +9,11 @@ The same text is in the notes of each release on GitHub.
 
 - Added full native Strix Halo (`gfx1151`, ROCm `10.2`) text and `MTP-3` speculative inference support for `mistralai/NemoChonk-Nano-95B-A7B-Preview` (`95B` total / `6.7B` active, `1,048,576` context, Tekken v15 `262,144` vocab, `32` 3-Householder GDP mixers, `8` FP8 Lightning-indexed sparse MQA layers, `28` `512`-expert `top-10` `MXFP4` MoE layers, and `3`-depth `MTP` head) in `engine/model/nemochonk/`, `engine/ffi/nemochonk_*`, `rust/crucible-chat/src/nemochonk.rs`, and `rust/crucible-server/src/cli/nemochonk.rs` (`docs/NEMOCHONK_DESIGN.md`).
 - Added clean-room load-time `Q8_G64` symmetric per-`64` `int8` packing with `BF16` scales (`engine/model/nemochonk/kernels/g64.h`) for trunk linear layers and `output.weight` in default mode (`CRUCIBLE_EXACT=0`), keeping all `93B` routed experts in native lossless `MXFP4`, fusing `[wq; wk; wv; wo_gate]` (`18,432 x 3072`) per GDP layer, adding a `Q4_G64` draft head for `Propose` only (verified against full `Q8_G64` `output.weight`), and widening native GPU prefill with `ExpertPanel` and `DensePanel`.
-- Preserved Mistral's official `MXFP8` (`104` scaled trunk layers) + `0-ULP` Wave32 BF16 Huffman-in-LDS (`lm_head` and `64` GDP `wk`/`wv`) exact reference path under `CRUCIBLE_EXACT=1`.
-- Measured live on Radeon 8060S (`gfx1151`, ROCm `10.2`, `1,048,576` context, `59.87 GiB` peak RAM, `115` kernels with `0` scratch and `0` spills, `61.85 C` peak NVMe):
+- Preserved Mistral's official `MXFP8` (`104` scaled trunk layers) + `0-ULP` Wave32 BF16 Huffman-in-LDS (`lm_head` and `128` GDP projections: `wq`, `wk`, `wv`, `wo_gate`) exact reference path under `CRUCIBLE_EXACT=1`.
+- Measured live on Radeon 8060S (`gfx1151`, ROCm `10.2`, `1,048,576` context, `59.87 GiB` peak RAM, `115` kernels with `0` scratch and `0` spills, `61.85 C` peak NVMe during benchmark and `62.85 C` across final checks):
   - Default `Q8_G64` medians (`n=4` decode, `n=3` prefill): Math AR **`34.37 tok/s`**, Math `MTP-3` **`49.97 tok/s`** (`46.6%` accepted), Prose/code AR **`34.32 tok/s`**, Prose/code `MTP-3` **`49.89 tok/s`** (`47.1%` accepted), `2K` prefill **`1,212.6 tok/s`**, `16K` prefill **`1,096.7 tok/s`**.
   - Live KL divergence across `162` rows (`262,144` logits/row) vs `CRUCIBLE_EXACT=1`: **`0.00575` nats** (`154/162` = `95.1%` Top-1).
-  - Exact lossless `CRUCIBLE_EXACT=1` medians (`n=3`): AR **`25.95` / `25.99 tok/s`**, `MTP-3` **`29.13` / `31.28 tok/s`**.
+  - Exact lossless `CRUCIBLE_EXACT=1` medians (`n=3`, measured on the `78`-kernel lossless build): AR **`25.95` / `25.99 tok/s`**, `MTP-3` **`29.13` / `31.28 tok/s`**.
 
 ### Qwen3.8-Flash-Next verified `-canon` recipe (`S0R1`)
 
@@ -22,13 +22,13 @@ The same text is in the notes of each release on GitHub.
 ### DeepSeek-V4.1-Flash mixed-`K` FP8, `SAGE-REXL3` / `external_engram.json`, sub-2-bpw EXL3 decode, and prefill speedups
 
 - Added `F8_E4M3` + `32x32 F8_E8M0` dense projection loading, per-expert mixed-`K` EXL3 support, and `external_engram.json` sidecar support (`feat/dsv41-rexl3-mixedk-fp8`), unlocking `vcruz305/DSV4.1-Flash-1214-SAGE-REXL3-1.55bpw` and `Mia-AiLab/DeepSeek-V4.1-Flash-1214-One-DGX-Spark` checkpoints.
-- Rewrote sub-2-bpw EXL3 Wave32 decode kernels (`engine/exl3/kernels/sub2_mul1.h` and `engine/model/deepseekv41/expert_stripe.h`) below `4.4` VALU/wt across `K = 1.0`, `1.5`, and `2.0`, lifting cold ABBA kernel bandwidth by `+89.1%`, `+63.4%`, and `+52.2%` to **`179.19` / `211.38` / `228.82 GB/s`** (`93.2%` of DRAM peak at `K = 2.0`), with `227/227` zero-spill plugin kernels.
+- Rewrote sub-2-bpw EXL3 Wave32 decode kernels (`engine/exl3/kernels/sub2_mul1.h` and `engine/model/deepseekv41/expert_stripe.h`, `4.26` VALU/wt at `K = 1.0` and `2.0`), measuring staged cold ABBA kernel medians (run 1 / run 2) of **`173.54 / 172.41`**, **`213.20 / 208.46`**, and **`220.61 / 216.97 GB/s`** across `K = 1.0`, `1.5`, and `2.0` (`89.9%` of DRAM peak at `K = 2.0`), with `243/243` zero-spill kernels in the merged `libcrucible_deepseekv41.so` plugin.
 - Added DeepSeek-V4.1 prefill kernel and stride-planner optimizations (`perf/dsv41-prefill-v0452`) with `iu4` subnormal fallback hardening.
 
 ### Qwen4 / Flash-Next Wave32 BF16 Huffman-in-LDS and GLM-5.3 / Inkling 2 `gfx1151` silicon optimizations
 
-- Added `0-ULP` Wave32 BF16 Huffman-in-LDS compression and vectorized `R = 2..4` GEMV (`engine/gfx1151/huffman_bf16_codec.h`, `engine/gfx1151/huffman_bf16_gemv.cuh`, gated to live `gfx1151` winners): `1.17x` to `1.18x` (`248.0 GB/s`) on Qwen4 `lm_head`, `1.26x` on Flash-Next `gdn_out`, and `304.7 MB` RAM saved on `Qwen4-FP8` at `0-ULP` parity.
-- Applied `gfx1151` stride and kernel optimizations across `GLM-5.3-Flash` and `Inkling-2-Mini` (`perf/glm5-inkling2-silicon-v0452`, `694` zero-spill kernels, pitched KV write guards).
+- Added `0-ULP` Wave32 BF16 Huffman-in-LDS compression and vectorized `R = 2..4` GEMV (`engine/gfx1151/huffman_bf16_codec.h`, `engine/gfx1151/huffman_bf16_gemv.cuh`, gated to live `gfx1151` winners): `1.17x` to `1.18x` (`248.0 GB/s`) vs generic GEMV (`1.04x` to `1.05x` vs `Bf16HeadGemvKernel` across `R = 1..4`) on Qwen4 `lm_head`, `1.26x` on Flash-Next `gdn_out`, and `304.7 MB` RAM saved on `Qwen4-FP8` at `0-ULP` parity.
+- Applied `gfx1151` stride and kernel optimizations across `GLM-5.3-Flash` and `Inkling-2-Mini` (`perf/glm5-inkling2-silicon-v0452`, `439` zero-spill plugin kernels across `259` GLM and `180` Inkling kernels, pitched KV write guards).
 
 ## v0.45.1 (2026-12-17)
 

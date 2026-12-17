@@ -11,7 +11,7 @@ Pull a prebuilt runtime image for gfx1151 from GitHub Container Registry instead
 podman pull ghcr.io/jaedync/crucible-strix-halo:v0.46.0
 ```
 
-[Dockerfile.ghcr](../Dockerfile.ghcr) packages the verified release archive (`crucible` and all five gfx1151 plugins) on `ubuntu:24.04` with `amdrocm-runtime10.2` (ROCm 10.2).
+[Dockerfile.ghcr](../Dockerfile.ghcr) packages the verified release archive (`crucible` and all six gfx1151 plugins) on `ubuntu:24.04` with `amdrocm-runtime10.2` (ROCm 10.2).
 The image holds no model weights.
 Mount a local model folder at `/models` as read-only (`:ro`).
 The GitHub Actions workflow publishes `ghcr.io/jaedync/crucible-strix-halo:<tag>` for each release tag.
@@ -76,7 +76,7 @@ docker build -t crucible:v0.46.0 .
 ```
 
 The Docker build uses the tag in `CRUCIBLE_VERSION`. You can build the image on a CPU.
-The runtime image contains native C++/HIP and Rust code: the `crucible` server and five gfx1151 plugins.
+The runtime image contains native C++/HIP and Rust code: the `crucible` server and six gfx1151 plugins.
 CMake and Ninja build the plugins:
 
 - Flash-Next: `libcrucible_flashnext.so`
@@ -84,6 +84,7 @@ CMake and Ninja build the plugins:
 - [GLM-5.3-Flash](GLM5.md): `libcrucible_glm5next.so`
 - Inkling-2-Mini: `libcrucible_inkling2.so`
 - [DeepSeek-V4.1-Flash](DEEPSEEK_V41_DESIGN.md): `libcrucible_deepseekv41.so`
+- [NemoChonk-Nano-95B-A7B](NEMOCHONK_DESIGN.md): `libcrucible_nemochonk.so`
 
 The server uses `config.json` from the mounted model to select the plugin.
 
