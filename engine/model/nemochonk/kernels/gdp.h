@@ -1,0 +1,418 @@
+#pragma once
+
+#include <hip/hip_runtime.h>
+
+#include <cstddef>
+#include <cstdint>
+
+namespace crucible::nemochonk::kernels {
+
+// NemoChonk Nano. One sequence per call. All strides count FP32 elements.
+// Use native BF16 bits for the filters and norm weights. Expand the small
+// scalar parameter vectors to FP32 once at load time. Activations stay FP32.
+inline constexpr int kGdpHeads = 24;
+inline constexpr int kGdpChannels = 16896;
+inline constexpr int kGdpOutput = 1536;
+inline constexpr int kGdpInput = kGdpChannels + kGdpOutput;
+inline constexpr int kGdpLogits = 96;
+inline constexpr int kGdpMatrix = kGdpHeads * 64 * 128;
+inline constexpr int kWideWidth = 3072;
+
+struct GdpWeights {
+  const uint16_t* conv;    // [16896,4], stacked Q, K, V filters, oldest tap first
+  const uint16_t* o_norm;  // [24,64]
+  const float* a_log;      // [24]
+  const float* dt_bias;    // [24]
+};
+
+struct GdpRows {
+  // Each projected row concatenates Q[24,128], K[24,3,128], V[24,3,64]
+  // and gate[24,64]. The gate does not pass through the convolution.
+  const float* qkv_gate;
+  const float* decay_beta;  // [T,96]: decay[24], then beta[24,3], both raw logits
+  float* output;            // [T,24,64] after the gated RMSNorm, before wo
+  int qkv_stride = kGdpInput;
+  int logit_stride = kGdpLogits;
+  int output_stride = kGdpOutput;
+};
+
+struct GdpState {
+  float* matrix;   // [24,64,128], value-major. Zero both buffers for a fresh sequence.
+  float* history;  // [3,16896], raw QKV from the oldest to the latest token
+};
+
+struct WideRead {
+  const float* logits;   // [3]
+  const uint16_t* norm;  // [3072], BF16 bits
+  float* output;         // [T,3072]
+};
+
+struct WideWrite {
+  const float* update;     // [T,3072]
+  const float* extra;      // optional second [T,3072] update, added before writing
+  const float* logits;     // [3]
+  const float* retention;  // [3], raw retention logits
+};
+
+namespace gdp_detail {
+
+constexpr int kKey = 128, kValue = 64, kSteps = 3;
+constexpr int kQ = kGdpHeads * kKey, kQK = (1 + kSteps) * kQ;
+constexpr float kEps = 1e-5f;
+static_assert(kQK + kSteps * kGdpOutput == kGdpChannels);
+
+// gfx1151: stream cold filter and norm reads with slc dlc (aux=6). Keep the
+// mutable state on the regular cache path. No weight expansion in global memory.
+__device__ __forceinline__ auto buffer(const void* p, unsigned bytes) {
+  return __builtin_amdgcn_make_buffer_rsrc(const_cast<void*>(p), short(0), bytes, 0x31004000);
+}
+
+__device__ __forceinline__ float scalar(const float* p, int count, int index) {
+  return __uint_as_float(__builtin_amdgcn_raw_buffer_load_b32(buffer(p, count * 4), index * 4, 0, 6));
+}
+
+__device__ __forceinline__ float lo(uint32_t pair) { return __uint_as_float(pair << 16); }
+__device__ __forceinline__ float hi(uint32_t pair) { return __uint_as_float(pair & 0xffff0000u); }
+
+__device__ __forceinline__ uint32_t norm_pair(const uint16_t* p, int count, int i) {
+  return __builtin_amdgcn_raw_buffer_load_b32(buffer(p, count * 2), i * 2, 0, 6);
+}
+
+__device__ __forceinline__ float sigmoid(float x) { return 1.f / (1.f + expf(-x)); }
+__device__ __forceinline__ float silu(float x) { return x * sigmoid(x); }
+
+// A fixed XOR tree for a full wave32. Use DPP inside each 16-lane row and
+// exchange rows once. This leaves the LDS path free for the shared vectors.
+template <int Mask>
+__device__ __forceinline__ float row_peer(float x) {
+  return __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x), 0x160 | Mask, 15, 15, true));
+}
+
+__device__ __forceinline__ float wave_sum(float x) {
+  x += row_peer<1>(x);
+  x += row_peer<2>(x);
+  x += row_peer<4>(x);
+  x += row_peer<8>(x);
+  int bits = __float_as_int(x);
+  return x + __int_as_float(__builtin_amdgcn_permlanex16(bits, bits, 0x76543210u, 0xfedcba98u, false, false));
+}
+
+// Each lane owns four entries of a 128-wide row, at offsets lane + 32*i.
+__device__ __forceinline__ float dot(const float* x, const float* y) {
+  float sum = 0;
+#pragma unroll
+  for (int i = 0; i < 4; ++i) sum = fmaf(x[i], y[i], sum);
+  return wave_sum(sum);
+}
+
+struct Filter {
+  float oldest, middle, latest;
+  uint32_t w01, w23;
+
+  __device__ __forceinline__ void load(GdpWeights w, const float* history, int c) {
+    auto weights = __builtin_amdgcn_raw_buffer_load_b64(buffer(w.conv, kGdpChannels * 8), c * 8, 0, 6);
+    w01 = weights[0];
+    w23 = weights[1];
+    oldest = history[c];
+    middle = history[kGdpChannels + c];
+    latest = history[2 * kGdpChannels + c];
+  }
+  __device__ __forceinline__ float next(float raw) {
+    float x = oldest * lo(w01);
+    x = fmaf(middle, hi(w01), x);
+    x = fmaf(latest, lo(w23), x);
+    x = fmaf(raw, hi(w23), x);
+    oldest = middle;
+    middle = latest;
+    latest = raw;
+    return silu(x);
+  }
+  __device__ __forceinline__ void save(float* history, int c) const {
+    history[c] = oldest;
+    history[kGdpChannels + c] = middle;
+    history[2 * kGdpChannels + c] = latest;
+  }
+};
+
+struct Head {
+  float qk[1 + kSteps][kKey];
+  float v[kSteps * kValue];
+  float beta[kSteps], alpha;
+  float readout[kValue];
+};
+
+// A block owns the entire head for a chunk. The matrix stays in VGPRs.
+// Four waves prepare Q and K. The next 48 lanes prepare V. Wave 6 gates
+// and normalizes the result. Wave 7 prepares the scalar recurrence factors.
+// All waves participate in every update and readout.
+template <int Threads, bool Snapshots>
+__global__ void __launch_bounds__(Threads) scan(int rows, GdpWeights weights, GdpRows io,
+                                                GdpState initial, GdpState dest) {
+  static_assert(Threads == 256 || Threads == 512);
+  constexpr int values = kValue / (Threads / 32);
+  __shared__ Head head;
+  const int h = blockIdx.x, tid = threadIdx.x, wave = tid / 32, lane = tid % 32;
+  const int v0 = wave * values;
+  const int base = (h * kValue + v0) * kKey + lane;
+  float state[values][4];
+#pragma unroll
+  for (int v = 0; v < values; ++v)
+#pragma unroll
+    for (int i = 0; i < 4; ++i) state[v][i] = initial.matrix[base + v * kKey + i * 32];
+
+  // The head owns 704 channels. Each of the first 176 threads filters four.
+  const int first = wave == 0 ? h * kKey + lane
+                    : wave < 4 ? kQ + (h * kSteps + wave - 1) * kKey + lane
+                               : kQK + h * kSteps * kValue + tid - 128;
+  const int stride = wave < 4 ? 32 : 48;
+  Filter filters[4];
+  if (tid < 176) {
+#pragma unroll
+    for (int i = 0; i < 4; ++i) filters[i].load(weights, initial.history, first + i * stride);
+  }
+  const int pair = h * kValue + lane * 2;
+  uint32_t norm = 0;
+  if (wave == 6) norm = norm_pair(weights.o_norm, kGdpOutput, pair);
+  float rate = 0, bias = 0;
+  if (tid == 224) {
+    rate = -expf(scalar(weights.a_log, kGdpHeads, h));
+    bias = scalar(weights.dt_bias, kGdpHeads, h);
+  }
+
+  for (int t = 0; t < rows; ++t) {
+    const float* x = io.qkv_gate + size_t(t) * io.qkv_stride;
+    const float* logits = io.decay_beta + size_t(t) * io.logit_stride;
+    if (tid == 224) {
+      float a = logits[h] + bias;
+      float dt = a > 20.f ? a : log1pf(expf(a));
+      head.alpha = expf(rate * dt);
+    }
+    if (tid >= 225 && tid < 228)
+      head.beta[tid - 225] = sigmoid(logits[kGdpHeads + h * kSteps + tid - 225]);
+    float gate0 = 0, gate1 = 0;
+    if (wave == 6) {
+      gate0 = silu(x[kGdpChannels + pair]);
+      gate1 = silu(x[kGdpChannels + pair + 1]);
+    }
+    if (tid < 176) {
+      float a[4];
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const int c = first + i * stride;
+        a[i] = filters[i].next(x[c]);
+        if constexpr (Snapshots) {
+          // The last two inputs overlap between consecutive history windows.
+          if (t == 0) filters[i].save(dest.history, c);
+          else dest.history[(t + 2) * kGdpChannels + c] = filters[i].latest;
+        }
+      }
+      if (wave < 4) {
+        float inv = 1.f / sqrtf(dot(a, a) + 1e-6f);
+        if (wave == 0) inv *= 0.08838834764831844f;  // query scale 1/sqrt(128)
+#pragma unroll
+        for (int i = 0; i < 4; ++i) head.qk[wave][lane + i * 32] = a[i] * inv;
+      } else {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) head.v[tid - 128 + i * 48] = a[i];
+      }
+    }
+    __syncthreads();
+
+    // GDP applies decay once, then three ordered rank-one corrections.
+#pragma unroll
+    for (int v = 0; v < values; ++v)
+#pragma unroll
+      for (int i = 0; i < 4; ++i) state[v][i] *= head.alpha;
+#pragma unroll
+    for (int j = 0; j < kSteps; ++j) {
+      float key[4];
+#pragma unroll
+      for (int i = 0; i < 4; ++i) key[i] = head.qk[j + 1][lane + i * 32];
+#pragma unroll
+      for (int v = 0; v < values; ++v) {
+        float delta = (head.v[j * kValue + v0 + v] - dot(state[v], key)) * head.beta[j];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) state[v][i] = fmaf(delta, key[i], state[v][i]);
+      }
+    }
+    float query[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) query[i] = head.qk[0][lane + i * 32];
+#pragma unroll
+    for (int v = 0; v < values; ++v) {
+      float y = dot(state[v], query);
+      if (lane == 0) head.readout[v0 + v] = y;
+    }
+    if (Snapshots || t + 1 == rows) {
+      float* dst = dest.matrix + (Snapshots ? t * kGdpMatrix : 0) + base;
+#pragma unroll
+      for (int v = 0; v < values; ++v)
+#pragma unroll
+        for (int i = 0; i < 4; ++i) dst[v * kKey + i * 32] = state[v][i];
+    }
+    __syncthreads();
+    // The first barrier of the next token protects readout until wave 6 finishes.
+    if (wave == 6) {
+      float y0 = head.readout[lane * 2] * gate0;
+      float y1 = head.readout[lane * 2 + 1] * gate1;
+      float inv = 1.f / sqrtf(wave_sum(y0 * y0 + y1 * y1) / kValue + kEps);
+      float* y = io.output + size_t(t) * io.output_stride + pair;
+      y[0] = y0 * inv * lo(norm);
+      y[1] = y1 * inv * hi(norm);
+    }
+  }
+  if constexpr (!Snapshots) {
+    if (tid < 176) {
+#pragma unroll
+      for (int i = 0; i < 4; ++i) filters[i].save(dest.history, first + i * stride);
+    }
+  }
+}
+
+// Each thread handles adjacent pairs for coalesced BF16 norm reads. A write
+// updates all streams before either read. Each read uses its own RMS divisor.
+template <int Threads>
+__global__ void __launch_bounds__(Threads) residual(float* streams, WideRead a, WideRead b, WideWrite w) {
+  constexpr int pairs = kWideWidth / (2 * Threads), waves = Threads / 32;
+  static_assert(kWideWidth % (2 * Threads) == 0);
+  const int tid = threadIdx.x, lane = tid % 32, wave = tid / 32;
+  const size_t row = size_t(blockIdx.x) * kWideWidth;
+  const bool writing = w.update != nullptr, two = b.output != nullptr;
+  __shared__ float coefficients[4][3], partial[2][waves];
+  if (tid < 3) {
+    coefficients[0][tid] = sigmoid(scalar(a.logits, 3, tid));
+    if (two) coefficients[1][tid] = sigmoid(scalar(b.logits, 3, tid));
+    if (writing) {
+      coefficients[2][tid] = 2.f * sigmoid(scalar(w.logits, 3, tid));
+      coefficients[3][tid] = fmaf(-0.1f, sigmoid(-scalar(w.retention, 3, tid)), 1.f);
+    }
+  }
+  __syncthreads();
+  float first[pairs * 2], second[pairs * 2];
+  float sa = 0, sb = 0;
+#pragma unroll
+  for (int i = 0; i < pairs * 2; ++i) {
+    int col = (tid + i / 2 * Threads) * 2 + i % 2;
+    float update = 0;
+    if (writing) {
+      update = w.update[row + col];
+      if (w.extra) update += w.extra[row + col];
+    }
+    float u = 0, v = 0;
+#pragma unroll
+    for (int s = 0; s < 3; ++s) {
+      float* stream = streams + row * 3 + s * kWideWidth + col;
+      float x = *stream;
+      if (writing) {
+        x = fmaf(update, coefficients[2][s], x * coefficients[3][s]);
+        *stream = x;
+      }
+      u = fmaf(x, coefficients[0][s], u);
+      if (two) v = fmaf(x, coefficients[1][s], v);
+    }
+    first[i] = u;
+    second[i] = v;
+    sa = fmaf(u, u, sa);
+    if (two) sb = fmaf(v, v, sb);
+  }
+  sa = wave_sum(sa);
+  if (two) sb = wave_sum(sb);
+  if (lane == 0) {
+    partial[0][wave] = sa;
+    if (two) partial[1][wave] = sb;
+  }
+  __syncthreads();
+  float ra = 1.f / sqrtf(wave_sum(lane < waves ? partial[0][lane] : 0.f) / kWideWidth + kEps);
+  float rb = 0;
+  if (two) rb = 1.f / sqrtf(wave_sum(lane < waves ? partial[1][lane] : 0.f) / kWideWidth + kEps);
+#pragma unroll
+  for (int i = 0; i < pairs; ++i) {
+    int col = (tid + i * Threads) * 2;
+    uint32_t wa = norm_pair(a.norm, kWideWidth, col);
+    a.output[row + col] = first[2 * i] * ra * lo(wa);
+    a.output[row + col + 1] = first[2 * i + 1] * ra * hi(wa);
+    if (two) {
+      uint32_t wb = norm_pair(b.norm, kWideWidth, col);
+      b.output[row + col] = second[2 * i] * rb * lo(wb);
+      b.output[row + col + 1] = second[2 * i + 1] * rb * hi(wb);
+    }
+  }
+}
+
+inline bool valid(GdpWeights w, GdpRows io, GdpState s) {
+  return w.conv && w.o_norm && w.a_log && w.dt_bias && io.qkv_gate && io.decay_beta && io.output &&
+         io.qkv_stride >= kGdpInput && io.logit_stride >= kGdpLogits && io.output_stride >= kGdpOutput &&
+         s.matrix && s.history;
+}
+
+inline bool overlaps(float* a, size_t na, float* b, size_t nb) {
+  uintptr_t x = reinterpret_cast<uintptr_t>(a), y = reinterpret_cast<uintptr_t>(b);
+  return x <= y ? y - x < na * sizeof(float) : x - y < nb * sizeof(float);
+}
+
+inline bool separate(int rows, GdpState s, GdpState snapshots) {
+  if (!s.matrix || !s.history || !snapshots.matrix || !snapshots.history) return false;
+  const int m = rows * kGdpMatrix, c = (rows + 2) * kGdpChannels;
+  return !overlaps(s.matrix, kGdpMatrix, snapshots.matrix, m) &&
+         !overlaps(s.matrix, kGdpMatrix, snapshots.history, c) &&
+         !overlaps(s.history, 3 * kGdpChannels, snapshots.matrix, m) &&
+         !overlaps(s.history, 3 * kGdpChannels, snapshots.history, c) &&
+         !overlaps(snapshots.matrix, m, snapshots.history, c);
+}
+
+}  // namespace gdp_detail
+
+// Use one disjoint allocation per buffer. Launches do not synchronize the stream.
+// For AR, omit snapshots and pass rows=1. For verification, pass 1..4 rows and
+// disjoint snapshots: matrix[rows,24,64,128] and history[rows+2,16896].
+// Verification leaves state unchanged. Snapshot i uses history rows i..i+2.
+inline hipError_t LaunchGdpDecode(hipStream_t stream, int rows, GdpWeights w, GdpRows io,
+                                  GdpState state, GdpState snapshots = {}) {
+  if (rows < 1 || rows > 4 || !gdp_detail::valid(w, io, state)) return hipErrorInvalidValue;
+  if (!snapshots.matrix && !snapshots.history && rows == 1) {
+    gdp_detail::scan<512, false><<<kGdpHeads, 512, 0, stream>>>(rows, w, io, state, state);
+  } else {
+    if (!gdp_detail::separate(rows, state, snapshots)) return hipErrorInvalidValue;
+    gdp_detail::scan<512, true><<<kGdpHeads, 512, 0, stream>>>(rows, w, io, state, snapshots);
+  }
+  return hipGetLastError();
+}
+
+// Commit exactly the accepted prefix. Zero discards the whole window. To avoid
+// copies, use the selected matrix and history offsets as the next state instead.
+// Keep that view disjoint from the next window's destination buffers.
+inline hipError_t AcceptGdpPrefix(hipStream_t stream, int rows, int accepted, GdpState state, GdpState snapshots) {
+  if (rows < 1 || rows > 4 || accepted < 0 || accepted > rows || !gdp_detail::separate(rows, state, snapshots))
+    return hipErrorInvalidValue;
+  if (!accepted) return hipSuccess;
+  int i = accepted - 1;
+  auto err = hipMemcpyAsync(state.matrix, snapshots.matrix + i * kGdpMatrix, sizeof(float) * kGdpMatrix,
+                            hipMemcpyDeviceToDevice, stream);
+  if (err != hipSuccess) return err;
+  return hipMemcpyAsync(state.history, snapshots.history + i * kGdpChannels, sizeof(float) * 3 * kGdpChannels,
+                        hipMemcpyDeviceToDevice, stream);
+}
+
+// Process one contiguous prefill chunk of any positive length. Only the final
+// matrix and raw history return to global memory. Pass them to the next chunk.
+inline hipError_t LaunchGdpPrefill(hipStream_t stream, int rows, GdpWeights w, GdpRows io, GdpState state) {
+  if (rows < 1 || !gdp_detail::valid(w, io, state)) return hipErrorInvalidValue;
+  gdp_detail::scan<512, false><<<kGdpHeads, 512, 0, stream>>>(rows, w, io, state, state);
+  return hipGetLastError();
+}
+
+// streams[T,3,3072] initially contains three copies of each embedding. The
+// optional write changes it in place. The next sublayer can take either read.
+// Pass {} for unused descriptors. Only the streams can change in place.
+inline hipError_t LaunchWideResidual(hipStream_t stream, int rows, float* streams, WideRead first,
+                                     WideRead second = {}, WideWrite write = {}) {
+  if (rows < 1 || !streams || !first.logits || !first.norm || !first.output) return hipErrorInvalidValue;
+  if ((second.logits || second.norm || second.output) && (!second.logits || !second.norm || !second.output))
+    return hipErrorInvalidValue;
+  if ((write.update || write.extra || write.logits || write.retention) &&
+      (!write.update || !write.logits || !write.retention)) return hipErrorInvalidValue;
+  gdp_detail::residual<512><<<rows, 512, 0, stream>>>(streams, first, second, write);
+  return hipGetLastError();
+}
+
+}  // namespace crucible::nemochonk::kernels
