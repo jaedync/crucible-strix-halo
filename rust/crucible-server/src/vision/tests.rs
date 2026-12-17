@@ -248,3 +248,36 @@ fn tower_fault_reads_the_index() {
     assert_eq!(tower_fault(&root), Some(HY4_TOWER_MISSING));
     std::fs::remove_dir_all(&root).expect("remove the folder");
 }
+
+#[test]
+fn glm5next_tower_fault_accepts_bf16_vision_and_rejects_text_only() {
+    let with_vis = std::env::temp_dir().join(format!("crucible-glm5-vis-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&with_vis);
+    std::fs::create_dir_all(&with_vis).expect("make glm5 vis folder");
+    std::fs::write(
+        with_vis.join("config.json"),
+        r#"{"model_type":"glm5_next","text_config":{"model_type":"glm5_next_text"},"vision_config":{"model_type":"glm5_next_vision"}}"#,
+    )
+    .expect("write glm5 vis config");
+    // Plain BF16 vision tensors in model.safetensors.index.json must NOT trigger Qwen's TOWER_MISSING.
+    std::fs::write(
+        with_vis.join("model.safetensors.index.json"),
+        r#"{"weight_map":{"model.visual.blocks.0.attn.qkv.weight":"model-00014.safetensors"}}"#,
+    )
+    .expect("write glm5 index");
+    assert_eq!(tower_fault(&with_vis), None);
+    assert_eq!(crate::cli::formats::tower_fault(&with_vis), None);
+    std::fs::remove_dir_all(&with_vis).expect("clean glm5 vis folder");
+
+    let text_only = std::env::temp_dir().join(format!("crucible-glm5-text-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&text_only);
+    std::fs::create_dir_all(&text_only).expect("make glm5 text folder");
+    std::fs::write(
+        text_only.join("config.json"),
+        r#"{"model_type":"glm5_next","text_config":{"model_type":"glm5_next_text"}}"#,
+    )
+    .expect("write glm5 text config");
+    assert_eq!(tower_fault(&text_only), Some(GLM5NEXT_TOWER_MISSING));
+    assert_eq!(crate::cli::formats::tower_fault(&text_only), Some(GLM5NEXT_TOWER_MISSING));
+    std::fs::remove_dir_all(&text_only).expect("clean glm5 text folder");
+}

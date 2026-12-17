@@ -22,6 +22,7 @@ The same text is in the notes of each release on GitHub.
 
 - Added SHA-256 content-digest image-aware prefix and conversation caching plus partial-image encoding for `GLM-5.3-Flash` (`engine/model/glm5next/vision_cache.h`, `engine/serve/glm5next_reserved_frontiers.h`, `engine/ffi/glm5next_backend.h`, and `engine/ffi/glm5next_ffi.hip`).
 - Replaced multimodal bypass resets with atomic `OpenWithImages`, mid-image boundary clamping, full 256-bit prefix digest verification, and per-chunk encoding of uncached images only.
+- Fixed CLI `--vision` tower validation (`tower_fault`) to accept native BF16 vision tensors in `GLM-5.3-Flash` checkpoints without requiring a Qwen `vision_k6.safetensors` sidecar.
 - Added host and GPU multimodal cache parity suites (`tests/glm5next/test_glm5next_vision_cache.cc` and `tests/glm5next/test_glm5next_vision_cache_gpu.hip`).
 
 ### Documentation and CLI help clarity (Issue `#17`)

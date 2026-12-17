@@ -30,6 +30,7 @@ pub const DEEPSEEKV41_MIN_PIXELS: i64 = 295_936;
 pub const DEEPSEEKV41_MAX_PIXELS: i64 = 2048 * 2048;
 pub const DEEPSEEKV41_MAX_IMAGE_TOKENS: i64 = 1024;
 pub const DEEPSEEKV41_TOWER_MISSING: &str = "this DeepSeek-V4.1 checkpoint has no vision_config";
+pub const GLM5NEXT_TOWER_MISSING: &str = "this GLM-5.3-Flash checkpoint has no vision_config";
 pub const MIN_PIXELS: i64 = 256 * 256;
 pub const MAX_PIXELS: i64 = 2560 * 1440;
 
@@ -137,6 +138,12 @@ pub fn tower_fault(checkpoint: &Path) -> Option<&'static str> {
         return match crate::cli::formats::deepseekv41_config(checkpoint) {
             Ok(cfg) if cfg.has_vision => None,
             _ => Some(DEEPSEEKV41_TOWER_MISSING),
+        };
+    }
+    if crate::cli::formats::is_glm5next(checkpoint) {
+        return match crate::cli::formats::glm5next_config(checkpoint) {
+            Ok(cfg) if cfg.vision.is_some() => None,
+            _ => Some(GLM5NEXT_TOWER_MISSING),
         };
     }
     if checkpoint.join("vision_k6.safetensors").exists() {

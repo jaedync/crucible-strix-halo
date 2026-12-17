@@ -640,6 +640,9 @@ pub fn prepare_serve_full(
                             "GLM-5.3-Flash --short-ctx {eff_short_ctx} must be in 1..{eff_ctx} when --short-streams > 0"
                         ));
                     }
+                    if run.vision && cfg.vision.is_none() {
+                        return Err(format!("GLM-5.3-Flash --vision: {}", crate::vision::GLM5NEXT_TOWER_MISSING));
+                    }
                     if fp.weights_bytes > 0 {
                         let full_streams = eff_streams - eff_short_streams;
                         if let Err(need) = memory_fit::glm5next_layout_fits_uma(
