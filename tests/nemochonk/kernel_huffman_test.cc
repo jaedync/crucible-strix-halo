@@ -1,6 +1,7 @@
 // clang++ -std=c++20 -O2 -I. tests/nemochonk/kernel_huffman_test.cc -o test-huffman
 // Optional: test-huffman PATH OFFSET_BYTES ROWS
 #include "bench/nemochonk_kernels/huffman.h"
+#include "bench/nemochonk_kernels/huffman_wave.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -14,10 +15,40 @@ void Check(bool condition, const char* message) {
   if (!condition) throw std::runtime_error(message);
 }
 
+// Exercise the device reader against the original bits. The independent host
+// reader below uses absolute bit positions instead of this sliding window.
+void CheckWave(const h::Packed& packed, size_t r, const uint16_t* input) {
+  const auto& row = packed.rows[r];
+  if (row.Raw()) return;
+  const auto* low = packed.words.data() + row.start[0] - h::kCols / 4;
+  for (unsigned lane = 0; lane < 32; ++lane) {
+    uint32_t even = 0, odd = 0;
+    for (unsigned j = 0; j < lane; ++j) {
+      even += row.lengths[j] & 0x00ff00ff;
+      odd += (row.lengths[j] >> 8) & 0x00ff00ff;
+    }
+    for (unsigned g = 0; g < 4; ++g) {
+      const unsigned start = ((g % 2 ? odd : even) >> (g / 2 * 16)) & 0xffff;
+      h::Window window;
+      std::memcpy(&window, packed.words.data() + row.start[g] + start / 32, sizeof(window));
+      window.Advance(start & 31);
+      for (unsigned t = 0; t < 3; ++t) {
+        const auto* bytes = low + ((t * 2 + g / 2) * 32 + lane) * 4 + g % 2 * 2;
+        const auto* w = input + g * 768 + t * 256 + lane * 8;
+        for (unsigned j = 0; j < 4; ++j) {
+          const auto pair = window.Next(packed.table.data(), packed.escape_bits, bytes[j / 2], j % 2);
+          Check((pair & 65535) == w[2 * j] && (pair >> 16) == w[2 * j + 1], "lane reader");
+        }
+      }
+    }
+  }
+}
+
 h::Packed RoundTrip(std::span<const uint16_t> input) {
   auto packed = h::Pack(input);
   Check(packed.rows.size() * h::kCols == input.size(), "row count");
   for (size_t r = 0; r < packed.rows.size(); ++r) {
+    CheckWave(packed, r, input.data() + r * h::kCols);
     const auto decoded = h::DecodeRow(packed, r);
     Check(std::equal(decoded.begin(), decoded.end(), input.data() + r * h::kCols), "round trip");
   }
