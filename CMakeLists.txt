@@ -867,16 +867,21 @@ set_target_properties(crucible_plugin_nemochonk_host PROPERTIES OUTPUT_NAME cruc
   LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib" LINK_DEPENDS "${NEMO_MAP}")
 
 add_hip_tu(nemochonk_backend engine/ffi/nemochonk_backend.cc NEMO_FORWARD -x hip)
-set(NEMO_OBJECTS "${NEMO_FORWARD}")
+set(NEMO_OBJECTS "")
 set(NEMO_GPU_TESTS "")
-foreach(op IN ITEMS linear gdp dsa ops)
+foreach(op IN ITEMS linear gdp dsa ops parity)
   set(obj "")
-  if(NOT op STREQUAL "ops")
+  if(op STREQUAL "parity")
+    set(obj ${NEMO_OBJECTS})
+    add_hip_tu(nemochonk_parity_check tests/nemochonk/parity.cc test_obj -x hip)
+  else()
+    add_hip_tu(nemochonk_${op}_check tests/nemochonk/test_${op}.hip test_obj)
+  endif()
+  if(NOT op STREQUAL "ops" AND NOT op STREQUAL "parity")
     add_hip_tu(nemochonk_${op} engine/model/nemochonk/${op}.hip obj)
     list(APPEND NEMO_OBJECTS "${obj}")
   endif()
   set(check "${CMAKE_BINARY_DIR}/bin/nemochonk_${op}_gpu")
-  add_hip_tu(nemochonk_${op}_check tests/nemochonk/test_${op}.hip test_obj)
   add_custom_command(OUTPUT "${check}"
     COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/bin"
     COMMAND "${HIPCC}" --offload-arch=${GPU_ARCH} --rocm-path=${ROCM_PATH}
@@ -885,6 +890,7 @@ foreach(op IN ITEMS linear gdp dsa ops)
   list(APPEND NEMO_GPU_TESTS "${check}")
 endforeach()
 add_custom_target(nemochonk_gpu_tests DEPENDS ${NEMO_GPU_TESTS})
+list(APPEND NEMO_OBJECTS "${NEMO_FORWARD}")
 set(NEMO_SO "${CMAKE_BINARY_DIR}/lib/libcrucible_nemochonk.so")
 add_custom_command(OUTPUT "${NEMO_SO}"
   COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/lib"

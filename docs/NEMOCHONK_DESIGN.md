@@ -98,6 +98,9 @@ Read the shortcut from the **pre-mixer** streams. Apply the separate shortcut RM
 Select ten experts by `sigmoid(gate*z) + router_biases`. Normalize only their unbiased sigmoid scores to a sum of 3.16.
 Project z to 768. Compute the weighted sum of expert outputs, apply the latent RMS, then project back to 3,072.
 Add the shared FFN output from the **post-mixer** read before the residual write.
+The routed activation rounds the clamp to BF16 before the square. Dense and shared activations round after the square.
+Accumulate the two target updates in FP32 before the wide write. For MTP, round the combined update to BF16.
+Native RMS rounds the normalized vector to BF16 before gain. Wide RMS applies the gain before that rounding.
 
 The three draft steps reuse `mtp_layers.0.` with a single residual stream. The embedding and output head belong to the target.
 Project `[RMS_e(embedding[t+1]), RMS_h(hidden[t])]` in that order. Use the final normalized target hidden state for the first step.
@@ -135,3 +138,22 @@ For one stream with capacity C, reserve these bytes:
 Each GDP state uses `4*(24*64*128 + 3*(3072+9216+4608)) = 989184` bytes. Two banks of 32 use 63,307,776 bytes.
 The admission formula gives 66,966,697,216 bytes at C=1,048,576. With 8 GiB for the host, 25.63 GiB remain on 96 GiB and 57.63 GiB on 128 GiB.
 These are reservations, not measured free memory. The driver must expose enough memory at load time.
+
+## Reproduce the operator checks
+
+Run the Python tests with CPU PyTorch and NumPy. The parity test compiles the host driver and compares all output elements.
+Use the same fixture on a gfx1151 host with ROCm 10.2. The commands below assume an existing CMake build directory.
+
+```sh
+python3 -m pytest -q tests/nemochonk
+cmake --build build --target nemochonk_gpu_tests crucible_plugin_nemochonk
+python3 tests/nemochonk/test_nemochonk_parity.py > build/nano.bin
+for exact in 0 1; do
+  export CRUCIBLE_EXACT=$exact
+  build/bin/nemochonk_parity_gpu < build/nano.bin
+  for op in linear gdp dsa ops; do build/bin/nemochonk_${op}_gpu; done
+done
+```
+
+The comparison limit is 1e-5 absolute. Compare GPU single-row and batched projections bit for bit.
+Check replay against an unchanged copy of the recurrent state. The operator fixtures do not require a checkpoint.
