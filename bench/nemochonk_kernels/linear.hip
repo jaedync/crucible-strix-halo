@@ -102,10 +102,13 @@ struct Experts {
     const auto tag = std::string(down ? "W2_" : "W1_") + to_string(rows);
     if (rows<=8) {
       timer.Compare(tag,slots*matrix,2.*k*n*slots,[&](int b) {
-        if (b) return ExpertDecode(table.ptr,indices.ptr,rows,x.ptr,y.ptr,down,false,nullptr);
         dim3 grid(n/4,slots);
-        if (down) linear::ExpertKernel<linear::kCold,4096,768,false><<<grid,128>>>(table.ptr,indices.ptr,x.ptr,y.ptr,false);
-        else linear::ExpertKernel<linear::kCold,768,4096,false><<<grid,128>>>(table.ptr,indices.ptr,x.ptr,y.ptr,false);
+        auto submit=[&]<bool Rotate>() {
+          if (down) linear::ExpertKernel<linear::kCold,4096,768,Rotate><<<grid,128>>>(table.ptr,indices.ptr,x.ptr,y.ptr,false);
+          else linear::ExpertKernel<linear::kCold,768,4096,Rotate><<<grid,128>>>(table.ptr,indices.ptr,x.ptr,y.ptr,false);
+        };
+        if (b) submit.template operator()<true>();
+        else submit.template operator()<false>();
         return hipGetLastError();
       });
       return;

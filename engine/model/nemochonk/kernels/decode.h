@@ -220,7 +220,9 @@ inline hipError_t ExpertDecode(ExpertTable table, const int* ids, int rows, cons
   if (!table || !ids || !x || !y || rows<1 || rows>4096 || (down && activate)) return hipErrorInvalidValue;
   const dim3 grid((down ? 768 : 4096)/kWaves,rows*linear::kTop);
   if (down) ExpertKernel<kCold,4096,768><<<grid,kThreads,0,stream>>>(table,ids,x,y,false);
-  else ExpertKernel<kCold,768,4096><<<grid,kThreads,0,stream>>>(table,ids,x,y,activate);
+  // Only the 2048-byte W2 rows need the channel rotation. W1 has a
+  // 384-byte row stride and reads faster in ascending order.
+  else ExpertKernel<kCold,768,4096,false><<<grid,kThreads,0,stream>>>(table,ids,x,y,activate);
   return hipGetLastError();
 }
 }  // namespace crucible::nemochonk::kernels

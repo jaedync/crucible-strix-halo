@@ -211,25 +211,25 @@ static void ExactOrder() {
   for (int i=0;i<rows;++i) assert(std::memcmp(expected.data(),all.data()+i*32,32*sizeof(float))==0);
   const char* setting=std::getenv("CRUCIBLE_EXACT");
   const bool exact=setting && std::string(setting)=="1";
-  Buffer<int> perm(90), ordinal(90);
-  Buffer<Tile> tiles(TileBound(90));
+  Buffer<int> perm(rows*10), ordinal(rows*10);
+  Buffer<Tile> tiles(TileBound(rows*10));
   RouteScratch scratch{tiles.ptr,perm.ptr,ordinal.ptr};
-  for (int count:{8,9}) {
+  for (int count:{8,9,16,17}) {
     const auto status=ExpertProject(dt.ptr,ids.ptr,count,x.ptr,batch.ptr,false,false,exact,{},nullptr);
-    const bool wmma=!exact && count>8;
+    const bool wmma=!exact && count>16;
     assert(status==(wmma ? hipErrorInvalidValue : hipSuccess));
     NK_CHECK(ExpertProject(dt.ptr,ids.ptr,count,x.ptr,batch.ptr,false,false,exact,scratch,nullptr));
     const auto grouped=batch.Get();
-    if (wmma) NK_CHECK(ExpertPrefill(dt.ptr,tiles.ptr,perm.ptr,90,x.ptr,batch.ptr,false,false,nullptr));
+    if (wmma) NK_CHECK(ExpertPrefillLds(dt.ptr,tiles.ptr,perm.ptr,count*10,x.ptr,batch.ptr,false,false,nullptr));
     else NK_CHECK(ExpertDecode(dt.ptr,ids.ptr,count,x.ptr,batch.ptr,false,false,nullptr));
     assert(std::memcmp(grouped.data(),batch.Get().data(),count*10*n*sizeof(float))==0);
     NK_CHECK(DenseProject(db.ptr,x.ptr,batch.ptr,count,32,k,32,exact,nullptr));
     const auto dense=batch.Get();
-    if (wmma) NK_CHECK(DensePrefill(db.ptr,x.ptr,batch.ptr,count,32,k,32,nullptr));
+    if (!exact && count>8) NK_CHECK(DensePrefill(db.ptr,x.ptr,batch.ptr,count,32,k,32,nullptr));
     else NK_CHECK(DenseDecode(db.ptr,x.ptr,batch.ptr,count,32,k,32,nullptr));
     assert(std::memcmp(dense.data(),batch.Get().data(),count*32*sizeof(float))==0);
   }
-  std::printf("PASS dispatch exact=%d at rows 8 and 9; cancellation and fused W1 match AR\n",exact);
+  std::printf("PASS dispatch exact=%d at rows 8, 9, 16 and 17; cancellation and fused W1 match AR\n",exact);
 }
 
 static void ReplayRoutes() {

@@ -32,6 +32,7 @@ Include `engine/model/nemochonk/kernels/tiled.h`. Use the namespace `crucible::n
 
 Pass the engine's exact flag to both projection functions. Exact mode uses the decode reduction for all batch sizes.
 This preserves the single-row arithmetic order. WMMA can differ from a serial FP32 sum and from decode.
+In the other mode, `ExpertProject` uses decode through 16 tokens, then coalesced LDS tiles. The dense switch is at nine tokens.
 For grouped prefill, allocate `TileBound(slots)` descriptors and two separate integer arrays of length `slots`.
 Use `slots = 10 * rows` with at most 4096 rows. The grouping step requires no host synchronization.
 Reuse the plan from `GroupRoutes` with `ExpertPrefill` or `ExpertPrefillLds` while the routes stay the same.
@@ -137,7 +138,7 @@ The linear, GDP and DSA probes alternate AB and BA for eight adjacent pairs. The
 - MXFP8: verify the packed codes and scales against an independent CPU conversion for all 104 matrices.
   The benchmark uses one matrix of each of the six shapes. It compares the prepared BF16 equivalent with on-chip expansion.
   GEMV bandwidth uses BF16-equivalent bytes. Multiply the packed rate by 33/64 for the physical weight bytes per second.
-- Expert decode: ascending versus channel-staggered reads. Both arms use `slc dlc`.
+- Expert decode: ascending versus channel-staggered reads. Both arms use `slc dlc`. W1 uses ascending reads. W2 uses staggered reads.
 - Dense decode: one row per wave versus four independent chains. The second path reuses weights for four verify rows.
 - Expert prefill: decode versus LDS at 9 and 16 rows. The LDS timing includes grouping. Larger batches compare the two tiles with a precomputed plan.
 - Dense prefill: register versus LDS tiles. GDP: 256 versus 512 threads. DSA: the label gives the cache hints or split counts.

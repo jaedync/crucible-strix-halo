@@ -164,4 +164,16 @@ inline hipError_t ExpertPrefillLds(ExpertTable table, const Tile* tiles, const i
   else linear::TiledKernel<768><<<grid,linear::kThreads,0,stream>>>(table,tiles,perm,x,y,activate);
   return hipGetLastError();
 }
+// Balanced top-10 batches through 16 rows favor decode over grouping.
+// Larger groups benefit from coalescing W across up to 64 routes.
+inline hipError_t ExpertProject(ExpertTable table, const int* ids, int rows, const float* x,
+                                float* y, bool down, bool activate, bool exact,
+                                RouteScratch scratch, hipStream_t stream) {
+  if (exact || rows<=16) return ExpertDecode(table,ids,rows,x,y,down,activate,stream);
+  if (rows>4096 || !x || !y || !table || (down && activate)) return hipErrorInvalidValue;
+  const int slots = rows*linear::kTop;
+  hipError_t err = GroupRoutes(ids,slots,scratch.tiles,scratch.perm,scratch.ordinal,stream);
+  if (err!=hipSuccess) return err;
+  return ExpertPrefillLds(table,scratch.tiles,scratch.perm,slots,x,y,down,activate,stream);
+}
 }  // namespace crucible::nemochonk::kernels
