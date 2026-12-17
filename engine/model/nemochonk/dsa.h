@@ -178,7 +178,10 @@ inline void select(Work& w, uint32_t* keys, const Row<Mtp>* rows, int n,
     float score = 0;
     for (int h = 0; h < 4; ++h) {
       const float d = index_dot<128, 4>(w.iq[h], [&](int j) { return unpack_fp8(key.codes[j]); });
-      score = std::fma(std::max(0.0f, d), w.weights[h], score);
+      // Round each product before the head reduction. Contracting the second
+      // product with the sum breaks exact cancellation and changes top-k ties.
+      const volatile float weighted = std::max(0.0f, d) * w.weights[h];
+      score += weighted;
     }
     keys[i] = score_key(score * key.scale);
     if (i == topk - 1) std::make_heap(ids, ids + topk, better);

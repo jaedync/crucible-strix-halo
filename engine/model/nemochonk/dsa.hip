@@ -117,10 +117,12 @@ __global__ void __launch_bounds__(threads) score_rows(
     float score = 0;
 #pragma unroll
     for (int h = 0; h < 4; ++h) {
+      // The signed products must round independently before the head sum.
+#pragma clang fp contract(off)
       float dot = 0;
 #pragma unroll
       for (int j = 0; j < 4; ++j) dot = fmaf(q[h][j], k[j], dot);
-      score = fmaf(fmaxf(0.0f, wave_sum(dot)), work->w.weights[h], score);
+      score += fmaxf(0.0f, wave_sum(dot)) * work->w.weights[h];
     }
     if (lane == 0) keys[i] = score_key(score * index.scale);
   }

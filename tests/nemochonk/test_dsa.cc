@@ -125,6 +125,23 @@ void test_dense(bool mtp) {
   }
 }
 
+void test_opposite_heads(bool mtp) {
+  Session s(mtp, 2049), seed(mtp, 1);
+  Inputs x;
+  x.ik[0] = 1;
+  seed.step(x, 0);
+  for (int pos = 0; pos < 2048; ++pos) s.copy_row(pos, seed);
+  // Both heads see the same dot. The signed products cancel at every key,
+  // even when the last dot times the non-binary weight scale needs rounding.
+  x.iq[0] = x.iq[128] = 1;
+  x.iw[0] = 1;
+  x.iw[1] = -1;
+  x.ik[0] = 1.25f;
+  x.v[0] = 2048;
+  s.step(x, 2048);
+  for (int h = 0; h < 16; ++h) CHECK(s.y[h * 256] == 0);
+}
+
 void test_sparse_and_rewind(bool mtp) {
   constexpr int pos = 4100;
   Session s(mtp, pos + 2), seed(mtp, 1);
@@ -185,6 +202,7 @@ int main() {
   for (bool mtp : {false, true}) {
     test_encoding(mtp);
     test_dense(mtp);
+    test_opposite_heads(mtp);
     test_sparse_and_rewind(mtp);
   }
   std::puts("NemoChonk DSA CPU: PASS");

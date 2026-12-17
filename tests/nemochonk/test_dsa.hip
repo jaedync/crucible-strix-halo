@@ -141,6 +141,21 @@ void run() {
   if (std::memcmp(previous.data(), actual.data(), sizeof(previous)))
     throw std::runtime_error("DSA rewind did not reproduce output bits");
 
+  // Equal queries with opposite weights cancel at every key. A fused
+  // multiply-add on only the second product would admit the last row.
+  x = {};
+  x.ik[0] = 1;
+  dsa_detail::store_row(rows[0], x.k, x.v, x.ik);
+  std::fill_n(rows.begin() + 1, 2047, rows[0]);
+  cache.upload(rows.data(), 2048);
+  x.iq[0] = x.iq[128] = 1;
+  x.iw[0] = 1;
+  x.iw[1] = -1;
+  x.ik[0] = 1.25f;
+  x.v[0] = 2048;
+  step(2048);
+  if (actual[0] != 0) throw std::runtime_error("DSA opposite heads did not cancel");
+
   std::array<uint8_t, 64> guard;
   scratch.read(guard.data(), guard.size(), scratch_bytes);
   for (auto b : guard) if (b != 0xa5) throw std::runtime_error("DSA scratch overrun");
