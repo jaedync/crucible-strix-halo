@@ -61,13 +61,13 @@ void compare(const char* format, int m, int n, int k, const std::vector<float>& 
 std::mt19937 random_bits(1301);
 float sample() { return std::uniform_real_distribution<float>(-1.f, 1.f)(random_bits); }
 
-void dense(int m, int n, int k, bool mx, bool exact = false) {
+void dense(int m, int n, int k, bool mx, bool diagonal = false) {
   std::vector<float> x(m * k), scales(mx ? n * k / 32 : 1), expected(m * n);
   std::vector<uint16_t> w(n * k);
   for (auto& v : x) v = sample();
   for (auto& v : w) v = std::bit_cast<uint32_t>(sample() / std::sqrt(float(k))) >> 16;
   for (auto& v : scales) v = std::ldexp(1.f, int(random_bits() % 5) - 16);
-  if (exact) {
+  if (diagonal) {
     // A diagonal matrix isolates scaling, saturation and RNE from the dot.
     std::fill(w.begin(), w.end(), 0);
     std::fill(x.begin(), x.end(), 0.f);
@@ -85,7 +85,7 @@ void dense(int m, int n, int k, bool mx, bool exact = false) {
   gpu_linear(batch.p, a.p, b.p, mx ? s.p : nullptr, m, n, k);
   for (int i = 0; i < m; ++i)
     gpu_linear(single.p + i * n, a.p + i * k, b.p, mx ? s.p : nullptr, 1, n, k);
-  compare(mx ? "MXFP8" : "BF16", m, n, k, expected, batch, single, exact);
+  compare(mx ? "MXFP8" : "BF16", m, n, k, expected, batch, single, diagonal);
 }
 
 void fp8_rounding() {
@@ -153,6 +153,11 @@ int main() {
     experts(10, 33, 768, broadcast);
     experts(35, 17, 96, broadcast);
     experts(39, 33, 4096, broadcast);
+  }
+  // Keep the original random sequence and cover both sides of the strip boundary.
+  for (bool mx : {false, true}) {
+    dense(4, 17, 128, mx);
+    dense(4, 17, 160, mx);
   }
   std::puts("NemoChonk linear GPU tests passed");
 }

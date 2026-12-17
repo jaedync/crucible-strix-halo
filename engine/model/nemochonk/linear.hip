@@ -234,16 +234,26 @@ __global__ void __launch_bounds__(8 * N) dense_kernel(float* y, const float* x, 
   project<F>(tile, y + row * n, x + row * k, w, s, min(M, m - int(row)), n, k, ~0u);
 }
 
-// Unscaled BF16 also accepts non-model widths, without padded vector reads.
-__global__ void __launch_bounds__(128) bf16_tail(float* y, const float* x, const uint16_t* w,
-                                                int n, int k) {
+// A partial strip fits in one wave per output, without LDS or padded WMMA
+// products. On gfx1151 those products can shift an isolated -128 by one ULP.
+__global__ void __launch_bounds__(128) wave_projection(float* y, const float* x, const uint16_t* w,
+                                                      const float* scales, int n, int k) {
   const int lane = threadIdx.x & 31, col = blockIdx.x * 4 + (threadIdx.x >> 5);
   if (col >= n) return;
   const size_t row = blockIdx.y;
   float sum = 0;
   for (size_t i = lane; i < size_t(k); i += 32) {
-    const float a = __uint_as_float(unsigned(bf16(x[row * k + i])) << 16);
-    sum = fmaf(a, __uint_as_float(unsigned(w[size_t(col) * k + i]) << 16), sum);
+    const size_t index = size_t(col) * k + i;
+    const float input[1] = {x[row * k + i]};
+    uint16_t a, b = w[index];
+    if (scales) {
+      // MX dimensions are multiples of 32, so all lanes participate in write_x.
+      write_x<1, true>(&a, input);
+      b = mxfp8(b, __float_as_uint(scales[index / 32]) >> 23);
+    } else {
+      a = bf16(input[0]);
+    }
+    sum = fmaf(__uint_as_float(unsigned(a) << 16), __uint_as_float(unsigned(b) << 16), sum);
   }
   for (int d = 16; d > 0; d /= 2) sum += __shfl_down(sum, d);
   if (lane == 0) y[row * n + col] = sum;
@@ -295,8 +305,8 @@ void gpu_linear(float* y, const float* x, const uint16_t* w, const float* scales
                 int m, int n, int k) {
   linear_detail::check_shape(m, n, k, scales != nullptr);
   if (m == 0) return;
-  if (k % 32) {
-    bf16_tail<<<dim3((n - 1) / 4 + 1, m), 128>>>(y, x, w, n, k);
+  if (k < kStrip || k % 32) {
+    wave_projection<<<dim3((n - 1) / 4 + 1, m), 128>>>(y, x, w, scales, n, k);
   } else {
     auto launch = [&]<Kind F>() {
       if (m == 1) dense<F, 1>(y, x, w, scales, m, n, k);
