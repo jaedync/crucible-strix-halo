@@ -158,14 +158,13 @@ inline void LaunchBlockFp(DeviceBlockFp weights, const float* x, const int* ids,
 
 // A workgroup owns a whole Hadamard output block. The input transform runs
 // directly in LDS. Each supported I is a multiple of 128, so span % PF == 0.
-template <int Rows, int K = 2>
+template <int Rows, bool Stream = false, int K = 2>
 __device__ __forceinline__ void RoutedDot(int k, const crucible::LinJob& job,
-                                         const crucible::GemvItem& item, uint32_t* xs) {
+                                         const crucible::GemvItem& item, uint32_t* xs, bool input = true) {
   constexpr int kLimit = (Rows > 4) ? kExl3Row8MaxK : crucible::kMaxWideDecodeK;
-  // Non-temporal streaming weight loads (CACHE=4) are bitwise identical to CACHE=0
-  // while keeping KV, blocks, suh/svh, and activations hot in the 32 MiB MALL.
-  if (k == K) crucible::LinGemvBody<K, Rows, 4, false, true>(job, item, xs, true);
-  else if constexpr (K < kLimit) RoutedDot<Rows, K + 1>(k, job, item, xs);
+  // Only disjoint decode tiles skip both caches. Expert tasks may reuse weights.
+  if (k == K) crucible::LinGemvBody<K, Rows, Stream ? 6 : 0, false, true>(job, item, xs, input);
+  else if constexpr (K < kLimit) RoutedDot<Rows, Stream, K + 1>(k, job, item, xs, input);
 }
 
 template <bool Grouped>
@@ -260,8 +259,8 @@ __device__ __forceinline__ void RoutedDotK4Chunked(
   const int o1 = 4 * lane;
   auto load_tile = [&](int tile, uint32_t* d) {
     const int so = tile * (kT * 4);
-    d[0] = __builtin_amdgcn_raw_buffer_load_b32(rs, o0, so, 4);
-    d[1] = __builtin_amdgcn_raw_buffer_load_b32(rs, o1, so, 4);
+    d[0] = __builtin_amdgcn_raw_buffer_load_b32(rs, o0, so, 0);
+    d[1] = __builtin_amdgcn_raw_buffer_load_b32(rs, o1, so, 0);
   };
 
   uint32_t ring[kPf][2];
@@ -433,8 +432,8 @@ __global__ void __launch_bounds__(256) InklingRoutedExl3K4Row1Kernel(
   const int o1 = 4 * lane;
   auto load_tile = [&](int tile, uint32_t* d) {
     const int so = tile * (kT * 4);
-    d[0] = __builtin_amdgcn_raw_buffer_load_b32(rs, o0, so, 4);
-    d[1] = __builtin_amdgcn_raw_buffer_load_b32(rs, o1, so, 4);
+    d[0] = __builtin_amdgcn_raw_buffer_load_b32(rs, o0, so, 6);
+    d[1] = __builtin_amdgcn_raw_buffer_load_b32(rs, o1, so, 6);
   };
 
   uint32_t ring[kPf][2];

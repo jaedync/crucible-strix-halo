@@ -577,6 +577,11 @@ int main() {
       CHECK(rb_layout.verify_mla_offset >= rb_layout.verify_kda_replay_offset);
       CHECK(rb_layout.total_bytes == 257330176u);  // The Rust fit check uses the same replay layout.
     }
+    // A score row and the following IDs share the idle KDA allocation during prefill.
+    for (size_t blocks : {0u, 1023u, 1024u, 1025u, 2048u, 3072u, 65536u, 1u << 20}) {
+      const bool pad = blocks && blocks < (1u << 20) && blocks % 1024 == 0;
+      CHECK(DsaScorePitch(blocks) == blocks + (pad ? 64 : 0));
+    }
     // The router writes all rows. Grouped outputs use a bounded chunk, including non-divisors of 32768.
     for (int rows : {16, 31, 257, 1024, 2048, 4096}) {
       const Glm5NextWorkspaceLayout ws(cfg, rows, 262144, 128, 16, false);

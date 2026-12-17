@@ -337,6 +337,15 @@ inline void EnqueueForwardBody(
     const bool stage_swa = !lw.is_full && n_tokens > 1;
     float* chunk_k = stage_swa && verify ? verify->Rows(st, kv_slot.k, true) : ws.k_chunk;
     float* chunk_v = stage_swa && verify ? verify->Rows(st, kv_slot.v, true) : ws.v_chunk;
+    // The SWA commit precedes MoE on this stream. Verification uses dense rollback rows.
+    const bool exact = crucible::NumericsExact();
+    const bool tiled = !exact && g.head_dim == 128 && n_tokens >= 16;
+    const int pitch = stage_swa && !verify && tiled
+                          ? int(SwaChunkPitch(kv_dim, n_tokens, ws.expert_slots * g.moe_inter)) : kv_dim;
+    if (pitch != kv_dim) {
+      chunk_k = ws.expert_gu;
+      chunk_v = chunk_k + size_t(n_tokens) * pitch;
+    }
     InklingKvConvClipKernel<<<dim3(g.kv_heads, n_tokens), 256, 0, stream>>>(
         ws.k_lin, ws.v_lin, ws.k_in, ws.v_in,
         lw.k_sconv_w, lw.k_sconv_dyn, lw.v_sconv_w, lw.v_sconv_dyn,
@@ -345,7 +354,7 @@ inline void EnqueueForwardBody(
         n_tokens, pos0, pos_dev, g.kv_heads, g.head_dim, d, g.sconv_kernel,
         kv_slot.capacity, lw.is_full, stage_swa, g.qk_l2_clip, g.rms_norm_eps, bf16_act_rounding,
         (verify && hist_len > 0) ? verify->Rows(st, conv_slot.k, false) : nullptr,
-        (verify && hist_len > 0) ? verify->Rows(st, conv_slot.v, false) : nullptr);
+        (verify && hist_len > 0) ? verify->Rows(st, conv_slot.v, false) : nullptr, pitch);
     if (!verify && n_tokens > 1 && hist_len > 0) {
       update_conv(ws.k_lin, conv_slot.k, kv_dim);
       update_conv(ws.v_lin, conv_slot.v, kv_dim);
@@ -354,7 +363,6 @@ inline void EnqueueForwardBody(
 
     // 5. Q + Rel clip + log-scale + rel_proj + sink_proj.
     const int rel_ext = lw.is_full ? g.rel_extent : g.sliding_window;
-    const bool exact = crucible::NumericsExact();
     const int splits = !exact && lw.is_full ? SplitCount(ws, n_tokens, pos0) : 0;
     // Zero-materialization GQA-shared flash attention skips the [R, q_heads, rel_ext]
     // bias table and shares each KV tile across all 3 query heads. Require >=64 tokens
@@ -386,21 +394,21 @@ inline void EnqueueForwardBody(
       LaunchInklingAttnFlashT<kFlashRounded>(
           ws.q_lin, kv_slot.k, kv_slot.v, stage_swa ? chunk_k : nullptr, stage_swa ? chunk_v : nullptr,
           ws.bias_table, lw.rel_proj, ws.sinks, ws.gate_lin, n_tokens, pos0, g.q_heads, g.kv_heads, rel_ext,
-          g.sliding_window, kv_slot.capacity, lw.is_full, bf16_act_rounding, ws.attn_gated, stream);
-    } else if (!exact && g.head_dim == 128 && n_tokens >= 16) {
+          g.sliding_window, kv_slot.capacity, lw.is_full, bf16_act_rounding, ws.attn_gated, stream, pitch);
+    } else if (tiled) {
       InklingAttnPrefillWmmaKernel<<<dim3(g.q_heads, (n_tokens + 15) / 16), 128, 0, stream>>>(
           ws.q_lin, kv_slot.k, kv_slot.v,
           stage_swa ? chunk_k : nullptr, stage_swa ? chunk_v : nullptr,
           ws.bias_table, ws.sinks, ws.gate_lin,
           n_tokens, pos0, g.q_heads, g.kv_heads, rel_ext,
-          g.sliding_window, kv_slot.capacity, lw.is_full, bf16_act_rounding, ws.attn_gated);
+          g.sliding_window, kv_slot.capacity, lw.is_full, bf16_act_rounding, ws.attn_gated, pitch);
     } else if (g.head_dim == 128) attend.template operator()<true>();
     else attend.template operator()<false>();
     if (stage_swa && !verify) {
       const int keep = std::min(n_tokens, kv_slot.capacity);
       const int start_t = n_tokens - keep;
       InklingCommitSwaChunkKernel<<<dim3((kv_dim + 255) / 256, keep), 256, 0, stream>>>(
-          ws.k_chunk, ws.v_chunk, kv_slot.k, kv_slot.v, pos0, pos_dev, start_t, keep, kv_dim, kv_slot.capacity);
+          chunk_k, chunk_v, kv_slot.k, kv_slot.v, pos0, pos_dev, start_t, keep, kv_dim, kv_slot.capacity, pitch);
     }
     HIP_OK(hipGetLastError());
 

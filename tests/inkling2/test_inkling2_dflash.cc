@@ -436,13 +436,16 @@ static void TestSelector() {
   }
   std::vector<float> un0(cand.size(), 0.0f);
   s = BuildDFlashLattice(w, hproj.data(), cand.data(), un0.data(), P, 3);
-  CHECK(s[size_t(K - 1)] == DFlashSoftcap(DFlashRoundBf16(2.0f * R), 30.0f));
+  // Bookworm libm can differ from compiler-folded tanhf by one ULP. Keep
+  // the exact comparison, but evaluate both softcaps at run time.
+  const volatile float correction = DFlashRoundBf16(2.0f * R);
+  CHECK(s[size_t(K - 1)] == DFlashSoftcap(correction, 30.0f));
   DFlashGreedyWalk(g, s.data(), cand.data(), P, path.data(), tok.data());
   CHECK(path[0] == K - 1);
   // After-correction softcap: cap(unary + dot), not cap(unary) + dot.
   std::fill(un0.begin(), un0.end(), 25.0f);
   s = BuildDFlashLattice(w, hproj.data(), cand.data(), un0.data(), P, 3);
-  CHECK(s[size_t(K - 1)] == DFlashSoftcap(25.0f + DFlashRoundBf16(2.0f * R), 30.0f));
+  CHECK(s[size_t(K - 1)] == DFlashSoftcap(25.0f + correction, 30.0f));
   CHECK(s[size_t(K - 1)] < 30.0f);
 
   // Sampled walk law: u = 0 -> index 0; u near 1 -> last index; q rows are softmax(scores / T).

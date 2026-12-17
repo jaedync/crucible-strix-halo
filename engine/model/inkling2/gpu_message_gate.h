@@ -235,7 +235,7 @@ __global__ void __launch_bounds__(128) InklingMsgGateDownFastBf16Kernel(InklingA
   const int n4 = d >> 2;
   for (int i = tid; i < n4; i += 128) {
     const uint32_t boff = uint32_t(i) * 8u;
-    constexpr int kCache = NT ? 4 : 0;
+    constexpr int kCache = NT ? 6 : 0;
     const U32x2 rwh = __builtin_amdgcn_raw_buffer_load_b64(w_rsrc, boff, 0, kCache);
     const U32x2 rwm = __builtin_amdgcn_raw_buffer_load_b64(w_rsrc, boff, wm_byte_off, kCache);
     const uint2 wh2 = make_uint2(rwh[0], rwh[1]);
@@ -299,7 +299,7 @@ __global__ void __launch_bounds__(128) InklingMsgGateApplyFastBf16Kernel(Inkling
   if (col < d) {
     for (int r = wave; r < rank; r += 4) {
       const int roff = r * row_bytes;
-      constexpr int kCache = NT ? 4 : 0;
+      constexpr int kCache = NT ? 6 : 0;
       const uint32_t pf = __builtin_amdgcn_raw_buffer_load_b32(f_rsrc, col_boff, roff, kCache);
       const uint32_t pg = __builtin_amdgcn_raw_buffer_load_b32(g_rsrc, col_boff, roff, kCache);
       const float wf0 = UnpackBf16Half(pf, 0), wf1 = UnpackBf16Half(pf, 1);

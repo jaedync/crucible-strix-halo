@@ -370,6 +370,15 @@ inline constexpr int AttentionSplits(const Inkling2Geometry& g, int capacity, in
   if (floats / per_split < 2) return 0;
   return int(std::min(size_t(kMaxSplits), floats / per_split));
 }
+// During attention the gate/up buffer is idle. Each half can hold one pitched SWA plane.
+inline constexpr size_t SwaChunkPitch(size_t width, size_t rows, size_t plane_capacity) {
+  constexpr size_t page = 4096 / sizeof(float);
+  constexpr size_t limit = (4u << 20) / sizeof(float);
+  if (!rows || !width || width >= limit || width % page) return width;
+  const size_t padded = width + 256 / sizeof(float);
+  return padded <= plane_capacity / rows ? padded : width;
+}
+
 inline constexpr int Exl3ChunkRows(int input, int remaining, int capacity) {
   constexpr int kHalfElements = (48 * 1024) / sizeof(uint16_t);
   const int available = std::min(remaining, capacity);

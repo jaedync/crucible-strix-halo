@@ -99,6 +99,13 @@ struct Glm5NextMoeRoute {
 
 inline constexpr int kGlm5NextMlaPrefillChunk = kGlm5NextDefaultMlaPrefillChunk;  // 1024 (cuts W_uk/W_uv DRAM reads 4x!)
 inline constexpr int kGlm5NextDsaScoreBatch = 64;
+
+// Adjacent queries access the same pool IDs. Offset their LPDDR5X banks on 4 KiB strides.
+inline constexpr size_t DsaScorePitch(size_t blocks) {
+  constexpr size_t page = 4096 / sizeof(float);
+  constexpr size_t limit = (4u << 20) / sizeof(float);
+  return blocks && blocks < limit && blocks % page == 0 ? blocks + 256 / sizeof(float) : blocks;
+}
 inline constexpr int kGlm5NextMaxMoeTasksPerBucket = 36864;
 inline constexpr int kGlm5NextMoeTaskBuckets = 6;  // [0:guh_lo, 1:guh_hi, 2:gui, 3:dnh_lo, 4:dnh_hi, 5:dni]
 inline constexpr int kGlm5NextMaxMoeTasks = kGlm5NextMoeTaskBuckets * kGlm5NextMaxMoeTasksPerBucket;
