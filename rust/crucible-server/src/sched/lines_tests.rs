@@ -37,6 +37,34 @@ fn test_a_line_without_counts_stays_as_before() {
 }
 
 #[test]
+fn test_count_token_seqs_tracks_multi_token_dsml_delimiters() {
+    let mut turn = turn_of(9, r#"{"think_open": true}"#);
+    let mut matched = 0usize;
+    let start = [10, 11, 10, 12];
+    let end = [10, 13, 11];
+    // Thinking (3 tokens, includes false tool start + think_end=5):
+    for tok in [10, 11, 5] {
+        count_token_seqs(&mut turn, tok, 5, &start, &end, &mut matched);
+    }
+    // Answer with overlapping false prefix [10, 11, 10, 11, 10] (5) + final matching 12 (1 tool token):
+    for tok in [10, 11, 10, 11, 10, 12] {
+        count_token_seqs(&mut turn, tok, 5, &start, &end, &mut matched);
+    }
+    // Inside ToolCall: payload (2) + close [10, 13, 11] (3) -> 5 more tool tokens (total 6 tool tokens):
+    for tok in [99, 98, 10, 13, 11] {
+        count_token_seqs(&mut turn, tok, 5, &start, &end, &mut matched);
+    }
+    // Back to Answer (2 tokens):
+    for tok in [77, 78] {
+        count_token_seqs(&mut turn, tok, 5, &start, &end, &mut matched);
+    }
+    assert_eq!(int_of(turn.get("think_tokens")), Some(3));
+    assert_eq!(int_of(turn.get("answer_tokens")), Some(7));
+    assert_eq!(int_of(turn.get("tool_tokens")), Some(6));
+    assert_eq!(matched, 0);
+}
+
+#[test]
 fn test_engine_counts_win_over_server_counts() {
     let turn = turn_of(4, r#"{"spec_rounds": 12, "round_tokens": 30}"#);
     let event = d(&format!(r#"{{"completion_tokens": 34, {ENGINE}}}"#));

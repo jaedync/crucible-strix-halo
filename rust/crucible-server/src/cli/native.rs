@@ -432,13 +432,33 @@ impl Startup for NativeStartup {
     }
     fn vision_settings(&mut self, call: Call<NativeObj>, family: &str) -> R<NativeObj> {
         // dataclasses.asdict(VisionSettings(...)): the value that ServiceOptions.vision holds.
+        let vision_family = match family {
+            "hy4" => crate::vision::HY4_VISION,
+            "glm5next" => crate::vision::GLM5NEXT_VISION,
+            "deepseekv41" => {
+                let ckpt = kw_str(&call, "checkpoint");
+                let mut vf = ckpt
+                    .as_deref()
+                    .and_then(|p| super::formats::deepseekv41_config(std::path::Path::new(p)).ok())
+                    .map(|c| c.vision_family())
+                    .unwrap_or(crate::vision::DEEPSEEKV41_VISION);
+                if let Some(id) = ckpt
+                    .as_deref()
+                    .and_then(|p| crucible_chat::deepseekv41::DeepseekV41Tokenizer::load(std::path::Path::new(p)).ok())
+                    .and_then(|t| t.image_token_id())
+                {
+                    let tok_id = i64::from(id);
+                    vf.start = tok_id;
+                    vf.pad = tok_id;
+                    vf.end = tok_id;
+                }
+                vf
+            }
+            _ => crate::vision::QWEN_VISION,
+        };
         let mut settings = crate::vision::VisionSettings {
-            family: match family {
-                "hy4" => crate::vision::HY4_VISION,
-                "glm5next" => crate::vision::GLM5NEXT_VISION,
-                _ => crate::vision::QWEN_VISION,
-            },
-            reorder_tool_results: matches!(family, "qwen" | "glm5next"),
+            family: vision_family,
+            reorder_tool_results: matches!(family, "qwen" | "glm5next" | "deepseekv41"),
             ..crate::vision::VisionSettings::default()
         };
         if let Some(v) = kw_int(&call, "max_pixels") {
@@ -571,9 +591,31 @@ impl Startup for NativeStartup {
         let b = backend_of(backend)?;
         Ok((b.session_pair().map(|p| p.1), crate::pyval::as_int(Some(&b.context()))))
     }
-    fn update_check(&mut self, _version: &str, _label: &str, _disabled: bool) -> R<()> {
-        // server/update_check.py asks GitHub over HTTPS; this crate has no TLS client. The check is a notice only, so
-        // the native start skips it (open item of the report).
+    fn update_check(&mut self, version: &str, _label: &str, disabled: bool) -> R<()> {
+        if disabled
+            || super::update_check::is_env_disabled_with(|k| self.env.get(k).cloned())
+            || super::update_check::process_already_checked()
+        {
+            return Ok(());
+        }
+        super::update_check::mark_process_checked();
+        let opts = super::update_check::UpdateCheckOptions { disabled, ..Default::default() };
+        if let Some(info) = super::update_check::check_for_update_with_now(
+            version,
+            &opts,
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0),
+        ) {
+            let installed_tag = super::update_check::SemVer::parse(version)
+                .map(super::update_check::SemVer::tag_string)
+                .unwrap_or_else(|| version.to_string());
+            crate::conn::stderr_write(&format!(
+                "crucible: update available {} (installed {installed_tag}); run 'crucible update'\n",
+                info.tag
+            ));
+        }
         Ok(())
     }
     fn watch_target(&mut self, backend: &NativeObj, server: &NativeObj) -> Arc<dyn WatchTarget> {
@@ -1021,7 +1063,7 @@ mod tests {
     #[test]
     fn vision_settings_round_trips_through_vision_module() {
         let mut s = NativeStartup::new(vec!["crucible-server".into()]);
-        for family in ["qwen", "hy4", "glm5next", "flashnext"] {
+        for family in ["qwen", "hy4", "glm5next", "deepseekv41", "flashnext"] {
             let mut call = Call::new(vec![]);
             call.kwargs.push(("max_pixels".into(), A::V(Value::Int(1_000_000))));
             call.kwargs.push(("max_images".into(), A::V(Value::Int(4))));
@@ -1037,10 +1079,11 @@ mod tests {
             let want = match family {
                 "hy4" => crate::vision::HY4_VISION,
                 "glm5next" => crate::vision::GLM5NEXT_VISION,
+                "deepseekv41" => crate::vision::DEEPSEEKV41_VISION,
                 _ => crate::vision::QWEN_VISION,
             };
             assert_eq!(parsed.family, want);
-            assert_eq!(parsed.reorder_tool_results, matches!(family, "qwen" | "glm5next"));
+            assert_eq!(parsed.reorder_tool_results, matches!(family, "qwen" | "glm5next" | "deepseekv41"));
         }
     }
 

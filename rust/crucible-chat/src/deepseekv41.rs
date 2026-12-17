@@ -52,6 +52,8 @@ pub const DSML: &str = "\u{ff5c}DSML\u{ff5c}";
 pub const CALLS_OPEN: &str = "<\u{ff5c}DSML\u{ff5c} calls>";
 pub const CALLS_CLOSE: &str = "</\u{ff5c}DSML\u{ff5c} calls>";
 pub const IMAGE: &str = "<\u{ff5c}deepseek_image\u{ff5c}>";
+/// Default `<｜deepseek_image｜>` token ID in `deepseek-ai/DeepSeek-V4.1-Flash-1214`.
+pub const IMAGE_TOKEN_ID: u32 = 129_264;
 /// Zero-width space after `<` turns a literal image token spelling into ordinary BPE text.
 pub const IMAGE_ESCAPED: &str = "<\u{200b}\u{ff5c}deepseek_image\u{ff5c}>";
 
@@ -857,6 +859,11 @@ impl DeepseekV41Tokenizer {
                 }
             }
         }
+        if !control_ids.contains_key(IMAGE) {
+            if let Some(id) = pair.full.token_to_id(IMAGE) {
+                control_ids.insert(IMAGE.to_string(), id);
+            }
+        }
         let mut names: Vec<&String> = control_ids.keys().collect();
         names.sort_by_key(|n| std::cmp::Reverse(n.chars().count()));
         let control_re = if names.is_empty() {
@@ -955,6 +962,10 @@ impl DeepseekV41Tokenizer {
 
     pub fn dsml_id(&self) -> Option<u32> {
         self.token_to_id(DSML)
+    }
+
+    pub fn image_token_id(&self) -> Option<u32> {
+        self.token_to_id(IMAGE)
     }
 
     /// Decode token IDs without stripping special tokens.

@@ -9,46 +9,54 @@ It serves OpenAI and Anthropic APIs with exact speculative decoding and a tiered
 | **[Qwen3.8-Flash-Next](docs/QUICKSTART.md)**<br>MTP-7 | EXL3 `3.05`, **`4.05`**, `4.18 bpw`<br>96 to 128 GB · 524K ctx | `v0.44.28`<br>16K prefill: **2,394**<br>1 stream: **76.6 / 74.4**<br>8 streams: **169.9 / 169.9** |
 | **[Inkling-2-Mini](docs/BENCHMARKS.md)**<br>DFlash2 | EXL3 **`4.09`**, `5.10 bpw`<br>96 GB · 128K ctx | `v0.44.28`<br>16K prefill: **1,025**<br>1 stream: **92.1 / 87.6**<br>8 streams: **190.7 / 156.4** |
 | **[GLM-5.3-Flash](docs/GLM5.md)**<br>MTP-3 | EXL3 **`2.60 bpw`** (vision)<br>128 GB · 1M ctx | `v0.44.28`<br>16K prefill: **686**<br>1 stream: **27.1 / 24.5**<br>4 streams: **43.0 / 41.6** |
-| **[DeepSeek-V4.1-Flash](docs/DEEPSEEK_V41_DESIGN.md)**<br>1017, 1214 | EXL3 **`1.68`**, `1.60 bpw`<br>128 GB UMA + 189 GiB NVMe Engram<br>1M native · 262K live verified | `v0.44.30` (1017)<br>16K prefill: **1,108** (64K: **1,058**)<br>[Approximate above 140 tokens](docs/BENCHMARKS.md#deepseek-v41-flash-v04430)<br>1 stream AR: **21.9 / 20.8**<br>1 stream DSpark 5: **28.5 / 26.3** |
+| **[DeepSeek-V4.1-Flash](docs/DEEPSEEK_V41_DESIGN.md)**<br>1017, 1214 | EXL3 **`1.68`**, `1.60 bpw` (vision)<br>128 GB UMA + 189 GiB NVMe Engram<br>1M native · 262K live verified | `v0.44.30` (1017)<br>16K prefill: **1,108** (64K: **1,058**)<br>[Approximate above 140 tokens](docs/BENCHMARKS.md#deepseek-v41-flash-v04430)<br>1 stream AR: **21.9 / 20.8**<br>1 stream DSpark 5: **28.5 / 26.3** |
 
 ## Install and serve
 
-**One archive.** Install the server and all five model plugins (SHA-256 verified):
+**Install** into `~/crucible` (Flash-Next on `:8790`, SHA-256 verified):
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/jaedync/crucible-strix-halo/main/install.sh | bash
 ```
 
-**Serve a model.** It detects the family, sets its model ID, and fits UMA slots (`--vision`, `--lora`):
+**Switch models** (stop `:8790` first; `pull`, `list`, and `setup` also work):
 
 ```sh
-build/crucible serve <checkpoint-or-hf-repo> --port 8790
+cd ~/crucible
+build/crucible models
+build/crucible serve qwen4
 ```
 
-**Build from source** with ROCm 10.2:
+**Stay current.** Interactive runs check GitHub releases:
+
+```sh
+build/crucible update
+```
+
+**Build from source** (needs system ROCm 10.2):
 
 <!-- results:start clone -->
 ```sh
-git clone --branch v0.44.33 https://github.com/jaedync/crucible-strix-halo.git
+git clone --branch v0.45.0 https://github.com/jaedync/crucible-strix-halo.git
 cd crucible-strix-halo
 ./crucible setup
 ```
 <!-- results:end clone -->
 
-Send a test request:
+Test the server:
 
 ```sh
 curl -sS http://127.0.0.1:8790/v1/chat/completions -H 'Content-Type: application/json' \
   -d '{"model":"crucible","messages":[{"role":"user","content":"Say hello."}]}'
 ```
 
-[Setup guide](docs/QUICKSTART.md) · [Service](docs/QUICKSTART.md#run-as-a-service) · [Docker](docs/DOCKER.md) · [Clients](docs/OPENAI_CLIENTS.md) · [Upgrades](docs/UPDATES.md#upgrade-to-the-release-bundle)
+[Setup](docs/QUICKSTART.md) · [Service](docs/QUICKSTART.md#run-as-a-service) · [Docker](docs/DOCKER.md) · [Clients](docs/OPENAI_CLIENTS.md) · [Updates](docs/UPDATES.md)
 
 ## What you need
 
 - **Hardware:** AMD Ryzen AI Max+ 395 (Radeon 8060S, `gfx1151`). Use 96 or 128 GB as shown above.
 - **OS:** Linux x86_64 (`GLIBC >= 2.36`).
-- **ROCm:** Built with ROCm 10.2. `./crucible setup` installs the private ROCm 10.2 runtime.
+- **ROCm:** Release uses private ROCm 10.2 (`./crucible setup`); source needs system ROCm 10.2.
 - **GPU memory:** Two kernel parameters expose unified memory to the GPU ([setup steps](docs/QUICKSTART.md#step-2-let-the-gpu-use-the-memory)).
 - **Disk:** 31 to 125 GB per model or 305 GiB for DeepSeek on NVMe. Reserve up to 200 GiB for KV cache.
 
@@ -125,7 +133,7 @@ Flash-Next EXL3 packs ([`turboderp/Qwen3.8-Flash-Next-exl3`](https://huggingface
 - [Qwen4-35B-A3B](docs/QWEN4.md), [GLM-5.3-Flash](docs/GLM5.md), [Why Crucible](docs/WHY_CRUCIBLE.md), [Architecture](docs/ARCHITECTURE.md), [Server](docs/SERVER.md), and [all documents](docs/README.md).
 - [Changelog](CHANGELOG.md): changes and known limits for each release.
 - [Security](SECURITY.md) and [remote access](docs/REMOTE_ACCESS.md). The server listens on `127.0.0.1` without TLS or a key; public binds require a key.
-- [Updates](docs/UPDATES.md): update with `./crucible update` (`./crucible update --check` checks GitHub without changing files; automatic rollback on failure).
+- [Updates](docs/UPDATES.md): update with `build/crucible update` or `./crucible update` (`--check` reads GitHub only; automatic rollback on failure).
 
 This is research software for one GPU architecture.
 

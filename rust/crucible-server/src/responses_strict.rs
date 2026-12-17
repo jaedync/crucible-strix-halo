@@ -52,7 +52,7 @@ fn counted(function: &Dict, choice: Option<&Value>) -> bool {
 
 /// responses_strict.fits: the budgets after one tool with strict true, or None when strict checks refuse it. The
 /// Python code catches ApiError and SchemaLimitError here: a refusal is the fallback, not an error of the request.
-fn fits(function: &Dict, budget: &Budget, choice: Option<&Value>) -> Option<Budget> {
+fn fits(function: &Dict, budget: &Budget, choice: Option<&Value>, call_form: Option<&str>) -> Option<Budget> {
     let (grammar, nodes) = budget;
     let mut strict = function.clone();
     strict.insert("strict".into(), Value::Bool(true));
@@ -60,7 +60,11 @@ fn fits(function: &Dict, budget: &Budget, choice: Option<&Value>) -> Option<Budg
         validate_tools(&Value::List(vec![Value::Dict(crate::dict! {"type" => "function", "function" => strict})]))
             .ok()?;
     let tool = tools.into_iter().next()?;
-    call_format(&tool, true).ok()?;
+    match call_form {
+        Some("deepseekv41") => crate::structured::deepseekv41::call_format(&tool, true).ok()?,
+        Some("hy4") => crate::structured::hy4::call_format(&tool, true).ok()?,
+        _ => call_format(&tool, true).ok()?,
+    };
     let mut trial_grammar = grammar.clone();
     let mut trial_nodes = nodes.clone();
     if counted(function, choice) {
@@ -110,6 +114,7 @@ fn apply_default(
     answer: Option<&Value>,
     choice: Option<&Value>,
     structured: bool,
+    call_form: Option<&str>,
 ) {
     let mut budget = if structured { strict_budget(tools, unset, answer, choice) } else { None };
     for &i in unset {
@@ -117,7 +122,7 @@ fn apply_default(
         let Some(Value::Dict(function)) = function_mut(&mut tools[i]) else {
             continue;
         };
-        let after = budget.as_ref().and_then(|b| fits(function, b, choice));
+        let after = budget.as_ref().and_then(|b| fits(function, b, choice, call_form));
         function.insert("strict".into(), Value::Bool(after.is_some()));
         if after.is_some() {
             budget = after;
@@ -135,7 +140,7 @@ fn function_mut(tool: &mut Value) -> Option<&mut Value> {
 
 /// responses_strict.strict_default: http.py calls this with the chat body of a Responses request before
 /// validate_request. It sets strict on each function tool that has none (chat_tools leaves the key out).
-pub fn strict_default(chat: &mut Value, structured: bool) {
+pub fn strict_default(chat: &mut Value, structured: bool, call_form: Option<&str>) {
     let Value::Dict(chat) = chat else {
         return;
     };
@@ -153,7 +158,7 @@ pub fn strict_default(chat: &mut Value, structured: bool) {
         .filter(|(_, tool)| tool.get("function").and_then(Value::as_dict).is_some_and(|f| !f.contains_key("strict")))
         .map(|(i, _)| i)
         .collect();
-    apply_default(tools, &unset, answer.as_ref(), choice.as_ref(), structured);
+    apply_default(tools, &unset, answer.as_ref(), choice.as_ref(), structured, call_form);
 }
 
 /// responses_strict.prompt_request: the request with the template's tools when the template renders strict flags (an
@@ -230,7 +235,7 @@ mod tests {
     #[test]
     fn test_an_engine_without_structured_output_runs_the_tool_without_a_grammar() {
         let mut body = chat(&[ADD.to_string(), with_strict("true"), with_strict("false")]);
-        strict_default(&mut body, false);
+        strict_default(&mut body, false, None);
         assert_eq!(strict_flags(&body), ["false", "true", "false"]);
         // The server's strict goes at the end of the function, as the Python dict assignment puts it.
         let keys: Vec<String> = body.get("tools").and_then(Value::as_list).expect("tools")[0]
@@ -246,18 +251,49 @@ mod tests {
     #[test]
     fn test_no_tools_change_nothing() {
         let mut body = json(r#"{"messages": [], "tools": []}"#);
-        strict_default(&mut body, true);
+        strict_default(&mut body, true, None);
         assert_eq!(dumps_ascii(&body), r#"{"messages": [], "tools": []}"#);
         let mut body = json(r#"{"messages": []}"#);
-        strict_default(&mut body, false);
+        strict_default(&mut body, false, None);
         assert_eq!(dumps_ascii(&body), r#"{"messages": []}"#);
     }
 
     #[test]
     fn test_explicit_strict_keeps_its_value() {
         let mut body = chat(&[with_strict("true"), with_strict("false")]);
-        strict_default(&mut body, true);
+        strict_default(&mut body, true, None);
         assert_eq!(strict_flags(&body), ["true", "false"]);
+    }
+
+    #[test]
+    fn test_deepseekv41_call_form_falls_back_on_dsml_unsafe_tools_and_accepts_qwen_end_tag_text() {
+        // Repro R2-H1 A: a parameter name containing `"` is valid in JSON/Qwen but invalid as a DSML attribute.
+        // With strict omitted on DeepSeek-V4.1, strict_default must fall back to strict=false so chat validation passes.
+        let quote_param = r#"{"type": "function", "function": {"name": "query", "parameters": {"type": "object", "properties": {"col\"1": {"type": "string"}}, "required": ["col\"1"], "additionalProperties": false}}}"#;
+        // Repro R2-H1 B: a string enum holding a DSML close tag must fall back on DeepSeek-V4.1, while a string enum
+        // holding Qwen's `</parameter>` stays strict=true on DeepSeek-V4.1.
+        let dsml_enum = format!(
+            r#"{{"type": "function", "function": {{"name": "mark", "parameters": {{"type": "object", "properties": {{"m": {{"type": "string", "enum": ["ok", "</{} parameter>"]}}}}, "required": ["m"], "additionalProperties": false}}}}}}"#,
+            crucible_chat::deepseekv41::DSML
+        );
+        let qwen_enum = r#"{"type": "function", "function": {"name": "qmark", "parameters": {"type": "object", "properties": {"m": {"type": "string", "enum": ["ok", "</parameter>"]}}, "required": ["m"], "additionalProperties": false}}}"#;
+        let mut body = chat(&[quote_param.to_string(), dsml_enum, qwen_enum.to_string()]);
+        strict_default(&mut body, true, Some("deepseekv41"));
+        assert_eq!(strict_flags(&body), ["false", "false", "true"]);
+        // Downstream structured::constraint with call_form="deepseekv41" must accept the defaulted body without error.
+        let body_dict = body.as_dict().unwrap();
+        let tools = body_dict.get("tools").unwrap().as_list().unwrap();
+        let choice = Value::str("auto");
+        let built = crate::structured::constraint(
+            body_dict,
+            "chat",
+            tools,
+            &choice,
+            true,
+            "text.format",
+            Some("deepseekv41"),
+        );
+        assert!(built.is_ok(), "strict_default produced a tool rejected by deepseekv41 constraint: {built:?}");
     }
 
     fn request(tools: &[String]) -> Request {

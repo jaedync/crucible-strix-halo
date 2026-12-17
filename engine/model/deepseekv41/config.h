@@ -377,6 +377,8 @@ inline void ParseTextFields(st::Scanner& s, DeepseekV41Config& cfg) {
       g.dspark_n_routed_experts = ReadInt32(s, "dspark_n_routed_experts");
     } else if (key == "dspark_num_experts_per_tok") {
       g.dspark_num_experts_per_tok = ReadInt32(s, "dspark_num_experts_per_tok");
+    } else if (key == "image_token_id") {
+      g.image_token_id = ReadInt32(s, "image_token_id");
     } else {
       s.Skip();
     }
@@ -418,6 +420,16 @@ inline void ParseVisionConfig(st::Scanner& s, DeepseekV41Config& cfg) {
       v.max_image_tokens = ReadInt32(s, "vision_config.max_image_tokens");
     } else if (key == "min_pixels") {
       v.min_pixels = ReadInt32(s, "vision_config.min_pixels");
+    } else if (key == "max_wh_ratio") {
+      s.Ws();
+      if (s.Peek('n')) {
+        s.Skip();
+        v.max_wh_ratio = 0;
+      } else {
+        v.max_wh_ratio = ReadInt32(s, "vision_config.max_wh_ratio");
+      }
+    } else if (key == "rms_norm_eps") {
+      v.rms_norm_eps = ReadFloat(s, "vision_config.rms_norm_eps");
     } else {
       s.Skip();
     }
@@ -471,6 +483,9 @@ inline void ValidateDeepseekV41Config(const DeepseekV41Config& cfg) {
   }
   if (cfg.has_vision && !cfg.vision.IsValid()) {
     throw std::runtime_error("deepseek_v41 config: invalid vision geometry");
+  }
+  if (cfg.has_vision && cfg.vision.AlignerInDim() < cfg.geom.hidden_size) {
+    throw std::runtime_error("deepseek_v41 config: vision aligner input width is smaller than text hidden_size");
   }
   if (cfg.scoring_func != "sqrtsoftplus" && cfg.scoring_func != "sigmoid" && cfg.scoring_func != "softmax") {
     throw std::runtime_error("deepseek_v41 config: unsupported scoring_func \"" + cfg.scoring_func + "\"");

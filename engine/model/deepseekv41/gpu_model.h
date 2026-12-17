@@ -31,6 +31,7 @@
 #include "split_attention.h"
 #include "tiled_index.h"
 #include "head_screen.h"
+#include "vision_gpu.h"
 #include "../../layers/numerics.h"
 
 namespace crucible::deepseekv41 {
@@ -687,21 +688,22 @@ inline void RunDeviceMoeSublayer(const Dsv41DeviceLinear& gate_proj, const float
                                  const DeepseekV41Geometry& g, int scoring_mode, const float* sub_in,
                                  const uint8_t* d_image_mask, int rows, bool exact_mode, Dsv41DeviceWorkspace& ws,
                                  float* sub_out, hipStream_t stream, Dsv41PhaseProfiler* prof = nullptr,
-                                 int route_skip = 0) {
+                                 int route_skip = 0, int denom_k = 0, int native_k = 0) {
   const int H = g.hidden_size;
   const int I = g.moe_intermediate_size;
   if (rows <= route_skip || topk <= 0) return;
+  const int eff_denom_k = (denom_k > 0) ? denom_k : topk;
+  const int eff_native_k = (native_k > 0) ? native_k : topk;
+  const int do_norm = (g.norm_topk_prob && (eff_native_k > 1 || eff_denom_k > 1)) ? 1 : 0;
   // Keep the original batch for router and shared projections, expert dispatch and K splits.
   // Compact only the routed suffix into slot zero. A one-row decode would change the arithmetic.
-  const int batch_slots = rows * topk;
   const int routed_rows = rows - route_skip;
-  const int total_slots = routed_rows * topk;
+  const size_t total_slots_sz = static_cast<size_t>(routed_rows) * static_cast<size_t>(topk);
   const size_t offset = static_cast<size_t>(route_skip) * H;
   const float* routed_in = sub_in + offset;
-  const unsigned slot_grid_y = ClampGridDimY(static_cast<size_t>(total_slots));
-  const unsigned row_grid_y = ClampGridDimY(static_cast<size_t>(routed_rows));
+  const bool need_chunk = (ws.moe_slot_cap > 0u) && (total_slots_sz > ws.moe_slot_cap);
 
-  // 1. Router gate projection + scoring_func + noaux_tc top-k selection.
+  // 1. Router gate projection across all rows.
   if (prof) prof->StartGpu(stream);
   if (!exact_mode && rows >= 64 && gate_proj.IsDenseF16() && H % 256 == 0 && n_experts % 16 == 0) {
     RunRouterPrefill(sub_in, gate_proj.weight_f16, rows, H, n_experts, ws.moe_logits, stream);
@@ -709,223 +711,230 @@ inline void RunDeviceMoeSublayer(const Dsv41DeviceLinear& gate_proj, const float
     RunDeviceLinear(gate_proj, sub_in, rows, /*round_bf16=*/false, exact_mode, ws.exl3_xh_a, ws.exl3_part_a,
                     ws.moe_logits, stream, ws.exl3_part_a_cap);
   }
-  hipLaunchKernelGGL(Dsv41MoeGateKernel, dim3(static_cast<unsigned>(routed_rows)), dim3(256), 0, stream,
-                     ws.moe_logits + static_cast<size_t>(route_skip) * n_experts, gate_bias, gate_bias_vl,
-                     d_image_mask ? d_image_mask + route_skip : nullptr, routed_rows, n_experts, topk, g.gate_temp,
-                     g.routed_scaling_factor, g.norm_topk_prob ? 1 : 0, scoring_mode, ws.moe_topk_ids, ws.moe_topk_w);
-  CheckLaunch("MoeGate");
-  if (prof) prof->StopGpu(stream, prof->moe_gate_ms);
 
-  // Use zero-sync channel-staggered fused GEMV for decode AND speculative verify/draft (rows <= 8);
-  // A packed tile uses one 32-bit raw buffer descriptor for all transformed input rows.
-  const bool use_staggered = all_exl3 && (!exact_mode) && (rows <= 8) && widths.Fast();
-  const bool packable = all_exl3 && !exact_mode && rows > 8 && n_experts <= kDsv41RouteExperts &&
-                        Dsv41RouteTileCapacity(batch_slots, n_experts) <= 65535 &&
-                        (H % 128 == 0) && (I % 128 == 0) &&
-                        static_cast<size_t>(batch_slots) * std::max(H, I) * sizeof(__half) <= (1ull << 31);
-  const bool grouped = packable && widths.Grouped();
-  const bool is_mixed = !all_exl3 && !all_dense;
-  std::vector<int> h_mixed_ids;
-  if (is_mixed) {
-    h_mixed_ids.resize(static_cast<size_t>(total_slots), -1);
-    HIP_OK(hipMemcpyAsync(h_mixed_ids.data(), ws.moe_topk_ids, static_cast<size_t>(total_slots) * sizeof(int),
-                          hipMemcpyDeviceToHost, stream));
-    HIP_OK(hipStreamSynchronize(stream));
-  }
-  // 2. Routed experts w1, w3 -> SwiGLU -> w2.
-  if (prof) prof->StartGpu(stream);
-  Dsv41MoeSmallBucket* d_small_buckets = nullptr;
-  int* d_small_n_unique = nullptr;
-  const bool use_small_multi = use_staggered && (rows > 1) && (batch_slots <= 64);
-  // For Flash, the two down partials are larger than the four up partials.
-  const bool split_decode = rows == 1 && !exact_mode && !crucible::NumericsExact() &&
-                            ws.exl3_part_a_cap >= 2u * batch_slots * H && ws.exl3_part_b_cap >= 4u * batch_slots * I;
-  const bool verify_moe = all_exl3 && widths.Fast() && H == 5120 && I == 2304 && topk == 6 &&
-                          ((exact_mode && rows == 6) || split_decode);
-  if (verify_moe) {
-    RunVerifyMoe(widths, d_experts, total_slots, topk, H, I, g.swiglu_limit, routed_in, ws, stream);
-  } else if (grouped) {
-    RunGroupedMoe(widths, d_experts, n_experts, total_slots, topk, H, I, g.swiglu_limit, routed_in, ws, stream);
-  } else if (all_exl3) {
-    // Transform input rows into xh_a (w1.in_scale) and xh_b (w3.in_scale).
-    const size_t in_blks = static_cast<size_t>(total_slots) * static_cast<size_t>(H >> 7);
-    hipLaunchKernelGGL(Dsv41MoeExl3InTransformKernel, dim3(static_cast<unsigned>((in_blks + 7u) / 8u)), dim3(256), 0,
-                       stream, d_experts, ws.moe_topk_ids, routed_in, total_slots, topk, H, /*is_down=*/0, ws.exl3_xh_a,
-                       ws.exl3_xh_b);
-    CheckLaunch("MoeExl3InUp");
+  auto run_routed = [&](int pass_batch_rows, int pass_rows, const float* pass_logits, const uint8_t* pass_img_mask,
+                        const float* pass_in) -> bool {
+    const int batch_slots = pass_batch_rows * topk;
+    const int total_slots = pass_rows * topk;
+    const unsigned slot_grid_y = ClampGridDimY(static_cast<size_t>(total_slots));
 
-    int s_up = 1;
-    if (use_staggered) {
-      const int n_groups = I >> 7;
-      const int n_chunks = H >> 7;
-      const size_t part_cap = std::min(ws.exl3_part_a_cap, ws.exl3_part_b_cap);
-      if (use_small_multi) {
-        d_small_buckets = reinterpret_cast<Dsv41MoeSmallBucket*>(ws.moe_wmma_buckets);
-        d_small_n_unique = ws.moe_wmma_order;
-        hipLaunchKernelGGL(Dsv41MoeGroupSmallRowsKernel, dim3(1), dim3(32), 0, stream, ws.moe_topk_ids, total_slots,
-                           d_small_buckets, d_small_n_unique);
-        CheckLaunch("MoeGroupSmallRows");
-        for (int cand : {2, 1}) {
-          if ((n_chunks % cand) == 0 &&
-              static_cast<size_t>(cand) * static_cast<size_t>(batch_slots) * static_cast<size_t>(I) <= part_cap) {
-            s_up = cand;
-            break;
+    hipLaunchKernelGGL(Dsv41MoeGateKernel, dim3(static_cast<unsigned>(pass_rows)), dim3(256), 0, stream,
+                       pass_logits, gate_bias, gate_bias_vl, pass_img_mask, pass_rows, n_experts, topk, eff_denom_k,
+                       g.gate_temp, g.routed_scaling_factor, do_norm, scoring_mode, ws.moe_topk_ids, ws.moe_topk_w);
+    CheckLaunch("MoeGate");
+    if (prof) prof->StopGpu(stream, prof->moe_gate_ms);
+
+    // Use zero-sync channel-staggered fused GEMV for decode AND speculative verify/draft (rows <= 8);
+    // A packed tile uses one 32-bit raw buffer descriptor for all transformed input rows.
+    const bool use_staggered = all_exl3 && (!exact_mode) && (pass_batch_rows <= 8) && widths.Fast();
+    const bool packable = all_exl3 && !exact_mode && pass_batch_rows > 8 && n_experts <= kDsv41RouteExperts &&
+                          Dsv41RouteTileCapacity(batch_slots, n_experts) <= 65535 &&
+                          (H % 128 == 0) && (I % 128 == 0) &&
+                          static_cast<size_t>(batch_slots) * std::max(H, I) * sizeof(__half) <= (1ull << 31);
+    const bool grouped = packable && widths.Grouped();
+    const bool is_mixed = !all_exl3 && !all_dense;
+    std::vector<int> h_mixed_ids;
+    if (is_mixed) {
+      h_mixed_ids.resize(static_cast<size_t>(total_slots), -1);
+      HIP_OK(hipMemcpyAsync(h_mixed_ids.data(), ws.moe_topk_ids, static_cast<size_t>(total_slots) * sizeof(int),
+                            hipMemcpyDeviceToHost, stream));
+      HIP_OK(hipStreamSynchronize(stream));
+    }
+    // 2. Routed experts w1, w3 -> SwiGLU -> w2.
+    if (prof) prof->StartGpu(stream);
+    Dsv41MoeSmallBucket* d_small_buckets = nullptr;
+    int* d_small_n_unique = nullptr;
+    const bool use_small_multi = use_staggered && (pass_batch_rows > 1) && (batch_slots <= 64);
+    // For Flash, the two down partials are larger than the four up partials.
+    const bool split_decode = pass_batch_rows == 1 && !exact_mode && !crucible::NumericsExact() &&
+                              ws.exl3_part_a_cap >= 2u * batch_slots * H && ws.exl3_part_b_cap >= 4u * batch_slots * I;
+    const bool verify_moe = all_exl3 && widths.Fast() && H == 5120 && I == 2304 && topk == 6 &&
+                            ((exact_mode && pass_batch_rows == 6) || split_decode);
+    if (verify_moe) {
+      RunVerifyMoe(widths, d_experts, total_slots, topk, H, I, g.swiglu_limit, pass_in, ws, stream);
+    } else if (grouped) {
+      RunGroupedMoe(widths, d_experts, n_experts, total_slots, topk, H, I, g.swiglu_limit, pass_in, ws, stream);
+    } else if (all_exl3) {
+      // Transform input rows into xh_a (w1.in_scale) and xh_b (w3.in_scale).
+      const size_t in_blks = static_cast<size_t>(total_slots) * static_cast<size_t>(H >> 7);
+      hipLaunchKernelGGL(Dsv41MoeExl3InTransformKernel, dim3(static_cast<unsigned>((in_blks + 7u) / 8u)), dim3(256), 0,
+                         stream, d_experts, ws.moe_topk_ids, pass_in, total_slots, topk, H, /*is_down=*/0, ws.exl3_xh_a,
+                         ws.exl3_xh_b);
+      CheckLaunch("MoeExl3InUp");
+
+      int s_up = 1;
+      if (use_staggered) {
+        const int n_groups = I >> 7;
+        const int n_chunks = H >> 7;
+        const size_t part_cap = std::min(ws.exl3_part_a_cap, ws.exl3_part_b_cap);
+        if (use_small_multi) {
+          d_small_buckets = reinterpret_cast<Dsv41MoeSmallBucket*>(ws.moe_wmma_buckets);
+          d_small_n_unique = ws.moe_wmma_order;
+          hipLaunchKernelGGL(Dsv41MoeGroupSmallRowsKernel, dim3(1), dim3(32), 0, stream, ws.moe_topk_ids, total_slots,
+                             d_small_buckets, d_small_n_unique);
+          CheckLaunch("MoeGroupSmallRows");
+          for (int cand : {2, 1}) {
+            if ((n_chunks % cand) == 0 &&
+                static_cast<size_t>(cand) * static_cast<size_t>(batch_slots) * static_cast<size_t>(I) <= part_cap) {
+              s_up = cand;
+              break;
+            }
           }
+          const dim3 g_up(static_cast<unsigned>(n_groups), static_cast<unsigned>(2 * s_up),
+                          static_cast<unsigned>(total_slots));
+          DispatchFastMoe(widths.gate_up, [&]<int K>() {
+            hipLaunchKernelGGL(Dsv41MoeFastGemvMultiKernel<K>, g_up, dim3(256), 0, stream, d_experts, d_small_buckets,
+                               d_small_n_unique, total_slots, ws.exl3_xh_a, ws.exl3_xh_b, H, I, s_up, /*is_down=*/0,
+                               ws.exl3_part_a, ws.exl3_part_b);
+          });
+          CheckLaunch("MoeFastUpMulti");
+        } else {
+          for (int cand : {4, 2, 1}) {
+            if ((n_chunks % cand) == 0 && (n_chunks / cand) >= 2 &&
+                static_cast<size_t>(cand) * static_cast<size_t>(batch_slots) * static_cast<size_t>(I) <= part_cap) {
+              s_up = cand;
+              break;
+            }
+          }
+          const dim3 g_up(static_cast<unsigned>(n_groups), static_cast<unsigned>(2 * s_up),
+                          static_cast<unsigned>(total_slots));
+          DispatchFastMoe(widths.gate_up, [&]<int K>() {
+            hipLaunchKernelGGL(Dsv41MoeFastGemvR1Kernel<K>, g_up, dim3(256), 0, stream, d_experts, ws.moe_topk_ids,
+                               total_slots, ws.exl3_xh_a, ws.exl3_xh_b, H, I, s_up, /*is_down=*/0, ws.exl3_part_a,
+                               ws.exl3_part_b);
+          });
+          CheckLaunch("MoeFastUpR1");
         }
-        const dim3 g_up(static_cast<unsigned>(n_groups), static_cast<unsigned>(2 * s_up),
-                        static_cast<unsigned>(total_slots));
-        DispatchFastMoe(widths.gate_up, [&]<int K>() {
-          hipLaunchKernelGGL(Dsv41MoeFastGemvMultiKernel<K>, g_up, dim3(256), 0, stream, d_experts, d_small_buckets,
-                             d_small_n_unique, total_slots, ws.exl3_xh_a, ws.exl3_xh_b, H, I, s_up, /*is_down=*/0,
-                             ws.exl3_part_a, ws.exl3_part_b);
-        });
-        CheckLaunch("MoeFastUpMulti");
       } else {
-        for (int cand : {4, 2, 1}) {
-          if ((n_chunks % cand) == 0 && (n_chunks / cand) >= 2 &&
-              static_cast<size_t>(cand) * static_cast<size_t>(batch_slots) * static_cast<size_t>(I) <= part_cap) {
-            s_up = cand;
-            break;
-          }
+        // Exact ascending GEMV across all present K-widths (covers exact mode & heterogeneous K experts).
+        std::vector<int> k_present;
+        for (const auto& ex : host_experts) {
+          if (ex.w1.IsExl3() && std::find(k_present.begin(), k_present.end(), ex.w1.exl3_k) == k_present.end())
+            k_present.push_back(ex.w1.exl3_k);
+          if (ex.w3.IsExl3() && std::find(k_present.begin(), k_present.end(), ex.w3.exl3_k) == k_present.end())
+            k_present.push_back(ex.w3.exl3_k);
         }
-        const dim3 g_up(static_cast<unsigned>(n_groups), static_cast<unsigned>(2 * s_up),
-                        static_cast<unsigned>(total_slots));
-        DispatchFastMoe(widths.gate_up, [&]<int K>() {
-          hipLaunchKernelGGL(Dsv41MoeFastGemvR1Kernel<K>, g_up, dim3(256), 0, stream, d_experts, ws.moe_topk_ids,
-                             total_slots, ws.exl3_xh_a, ws.exl3_xh_b, H, I, s_up, /*is_down=*/0, ws.exl3_part_a,
-                             ws.exl3_part_b);
-        });
-        CheckLaunch("MoeFastUpR1");
+        for (int kc : k_present) {
+          LaunchMoeExactForK(kc, d_experts, ws.moe_topk_ids, total_slots, ws.exl3_xh_a, ws.exl3_xh_b, H, I, 0,
+                             ws.exl3_part_a, ws.exl3_part_b, stream);
+        }
       }
+
+      const size_t out_up_blks = static_cast<size_t>(total_slots) * static_cast<size_t>(I >> 7);
+      hipLaunchKernelGGL(Dsv41MoeExl3OutTransformKernel, dim3(static_cast<unsigned>((out_up_blks + 7u) / 8u)), dim3(256),
+                         0, stream, d_experts, ws.moe_topk_ids, ws.exl3_part_a, ws.exl3_part_b, total_slots, I, s_up, 0,
+                         /*round_bf16=*/1, ws.moe_gate, ws.moe_up);
+      CheckLaunch("MoeExl3OutUp");
+    } else if (all_dense) {
+      const dim3 g_up(static_cast<unsigned>((I + 7) / 8), slot_grid_y);
+      hipLaunchKernelGGL(Dsv41MoeDenseLinearKernel, g_up, dim3(256), 0, stream, d_experts, ws.moe_topk_ids, pass_in,
+                         total_slots, topk, H, I, 0, 1, ws.moe_gate);
+      hipLaunchKernelGGL(Dsv41MoeDenseLinearKernel, g_up, dim3(256), 0, stream, d_experts, ws.moe_topk_ids, pass_in,
+                         total_slots, topk, H, I, 1, 1, ws.moe_up);
+      CheckLaunch("MoeDenseUp");
     } else {
-      // Exact ascending GEMV across all present K-widths (covers exact mode & heterogeneous K experts).
-      std::vector<int> k_present;
-      for (const auto& ex : host_experts) {
-        if (ex.w1.IsExl3() && std::find(k_present.begin(), k_present.end(), ex.w1.exl3_k) == k_present.end())
-          k_present.push_back(ex.w1.exl3_k);
-        if (ex.w3.IsExl3() && std::find(k_present.begin(), k_present.end(), ex.w3.exl3_k) == k_present.end())
-          k_present.push_back(ex.w3.exl3_k);
-      }
-      for (int kc : k_present) {
-        LaunchMoeExactForK(kc, d_experts, ws.moe_topk_ids, total_slots, ws.exl3_xh_a, ws.exl3_xh_b, H, I, 0,
-                           ws.exl3_part_a, ws.exl3_part_b, stream);
+      for (int s = 0; s < total_slots; ++s) {
+        const int e = h_mixed_ids[static_cast<size_t>(s)];
+        float* dst_g = ws.moe_gate + static_cast<size_t>(s) * static_cast<size_t>(I);
+        float* dst_u = ws.moe_up + static_cast<size_t>(s) * static_cast<size_t>(I);
+        if (e < 0 || e >= n_experts) {
+          HIP_OK(hipMemsetAsync(dst_g, 0, static_cast<size_t>(I) * sizeof(float), stream));
+          HIP_OK(hipMemsetAsync(dst_u, 0, static_cast<size_t>(I) * sizeof(float), stream));
+          continue;
+        }
+        const float* xr = pass_in + static_cast<size_t>(s / topk) * static_cast<size_t>(H);
+        RunDeviceLinear(host_experts[static_cast<size_t>(e)].w1, xr, 1, true, exact_mode, ws.exl3_xh_a, ws.exl3_part_a,
+                        dst_g, stream);
+        RunDeviceLinear(host_experts[static_cast<size_t>(e)].w3, xr, 1, true, exact_mode, ws.exl3_xh_a, ws.exl3_part_a,
+                        dst_u, stream);
       }
     }
 
-    const size_t out_up_blks = static_cast<size_t>(total_slots) * static_cast<size_t>(I >> 7);
-    hipLaunchKernelGGL(Dsv41MoeExl3OutTransformKernel, dim3(static_cast<unsigned>((out_up_blks + 7u) / 8u)), dim3(256),
-                       0, stream, d_experts, ws.moe_topk_ids, ws.exl3_part_a, ws.exl3_part_b, total_slots, I, s_up, 0,
-                       /*round_bf16=*/1, ws.moe_gate, ws.moe_up);
-    CheckLaunch("MoeExl3OutUp");
-  } else if (all_dense) {
-    const dim3 g_up(static_cast<unsigned>((I + 7) / 8), slot_grid_y);
-    hipLaunchKernelGGL(Dsv41MoeDenseLinearKernel, g_up, dim3(256), 0, stream, d_experts, ws.moe_topk_ids, routed_in,
-                       total_slots, topk, H, I, 0, 1, ws.moe_gate);
-    hipLaunchKernelGGL(Dsv41MoeDenseLinearKernel, g_up, dim3(256), 0, stream, d_experts, ws.moe_topk_ids, routed_in,
-                       total_slots, topk, H, I, 1, 1, ws.moe_up);
-    CheckLaunch("MoeDenseUp");
-  } else {
-    for (int s = 0; s < total_slots; ++s) {
-      const int e = h_mixed_ids[static_cast<size_t>(s)];
-      float* dst_g = ws.moe_gate + static_cast<size_t>(s) * static_cast<size_t>(I);
-      float* dst_u = ws.moe_up + static_cast<size_t>(s) * static_cast<size_t>(I);
-      if (e < 0 || e >= n_experts) {
-        HIP_OK(hipMemsetAsync(dst_g, 0, static_cast<size_t>(I) * sizeof(float), stream));
-        HIP_OK(hipMemsetAsync(dst_u, 0, static_cast<size_t>(I) * sizeof(float), stream));
-        continue;
-      }
-      const float* xr = routed_in + static_cast<size_t>(s / topk) * static_cast<size_t>(H);
-      RunDeviceLinear(host_experts[static_cast<size_t>(e)].w1, xr, 1, true, exact_mode, ws.exl3_xh_a, ws.exl3_part_a,
-                      dst_g, stream);
-      RunDeviceLinear(host_experts[static_cast<size_t>(e)].w3, xr, 1, true, exact_mode, ws.exl3_xh_a, ws.exl3_part_a,
-                      dst_u, stream);
+    if (!grouped && !verify_moe) {
+      hipLaunchKernelGGL(Dsv41SwigluClampedKernel, dim3(static_cast<unsigned>((I + 255) / 256), slot_grid_y),
+                         dim3(256), 0, stream, ws.moe_gate, ws.moe_up, ws.moe_topk_w, total_slots, I,
+                         g.swiglu_limit, 1, ws.moe_act);
+      CheckLaunch("MoeSwiglu");
     }
-  }
 
-  if (!grouped && !verify_moe) {
-    hipLaunchKernelGGL(Dsv41SwigluClampedKernel, dim3(static_cast<unsigned>((I + 255) / 256), slot_grid_y),
-                       dim3(256), 0, stream, ws.moe_gate, ws.moe_up, ws.moe_topk_w, total_slots, I,
-                       g.swiglu_limit, 1, ws.moe_act);
-    CheckLaunch("MoeSwiglu");
-  }
+    // The grouped path already wrote the down projection in rank order.
+    if (all_exl3 && !grouped && !verify_moe) {
+      const size_t in_dn_blks = static_cast<size_t>(total_slots) * static_cast<size_t>(I >> 7);
+      hipLaunchKernelGGL(Dsv41MoeExl3InTransformKernel, dim3(static_cast<unsigned>((in_dn_blks + 7u) / 8u)), dim3(256), 0,
+                         stream, d_experts, ws.moe_topk_ids, ws.moe_act, total_slots, topk, I, /*is_down=*/1,
+                         ws.exl3_xh_a, nullptr);
+      CheckLaunch("MoeExl3InDown");
 
-  // The grouped path already wrote the down projection in rank order.
-  if (all_exl3 && !grouped && !verify_moe) {
-    const size_t in_dn_blks = static_cast<size_t>(total_slots) * static_cast<size_t>(I >> 7);
-    hipLaunchKernelGGL(Dsv41MoeExl3InTransformKernel, dim3(static_cast<unsigned>((in_dn_blks + 7u) / 8u)), dim3(256), 0,
-                       stream, d_experts, ws.moe_topk_ids, ws.moe_act, total_slots, topk, I, /*is_down=*/1,
-                       ws.exl3_xh_a, nullptr);
-    CheckLaunch("MoeExl3InDown");
-
-    int s_dn = 1;
-    if (use_staggered) {
-      const int n_groups = H >> 7;
-      const int n_chunks = I >> 7;
-      if (use_small_multi) {
-        const dim3 g_dn(static_cast<unsigned>(n_groups), 1u, static_cast<unsigned>(total_slots));
-        DispatchFastMoe(widths.down, [&]<int K>() {
-          hipLaunchKernelGGL(Dsv41MoeFastGemvMultiKernel<K>, g_dn, dim3(256), 0, stream, d_experts, d_small_buckets,
-                             d_small_n_unique, total_slots, ws.exl3_xh_a, nullptr, I, H, 1, /*is_down=*/1,
-                             ws.exl3_part_a, nullptr);
-        });
-        CheckLaunch("MoeFastDownMulti");
+      int s_dn = 1;
+      if (use_staggered) {
+        const int n_groups = H >> 7;
+        const int n_chunks = I >> 7;
+        if (use_small_multi) {
+          const dim3 g_dn(static_cast<unsigned>(n_groups), 1u, static_cast<unsigned>(total_slots));
+          DispatchFastMoe(widths.down, [&]<int K>() {
+            hipLaunchKernelGGL(Dsv41MoeFastGemvMultiKernel<K>, g_dn, dim3(256), 0, stream, d_experts, d_small_buckets,
+                               d_small_n_unique, total_slots, ws.exl3_xh_a, nullptr, I, H, 1, /*is_down=*/1,
+                               ws.exl3_part_a, nullptr);
+          });
+          CheckLaunch("MoeFastDownMulti");
+        } else {
+          for (int cand : {2, 1}) {
+            if ((n_chunks % cand) == 0 && (n_chunks / cand) >= 2 &&
+                static_cast<size_t>(cand) * static_cast<size_t>(batch_slots) * static_cast<size_t>(H) <=
+                    ws.exl3_part_a_cap) {
+              s_dn = cand;
+              break;
+            }
+          }
+          const dim3 g_dn(static_cast<unsigned>(n_groups), static_cast<unsigned>(s_dn),
+                          static_cast<unsigned>(total_slots));
+          DispatchFastMoe(widths.down, [&]<int K>() {
+            hipLaunchKernelGGL(Dsv41MoeFastGemvR1Kernel<K>, g_dn, dim3(256), 0, stream, d_experts, ws.moe_topk_ids,
+                               total_slots, ws.exl3_xh_a, nullptr, I, H, s_dn, /*is_down=*/1, ws.exl3_part_a, nullptr);
+          });
+          CheckLaunch("MoeFastDownR1");
+        }
       } else {
-        for (int cand : {2, 1}) {
-          if ((n_chunks % cand) == 0 && (n_chunks / cand) >= 2 &&
-              static_cast<size_t>(cand) * static_cast<size_t>(batch_slots) * static_cast<size_t>(H) <=
-                  ws.exl3_part_a_cap) {
-            s_dn = cand;
-            break;
-          }
+        std::vector<int> k_present;
+        for (const auto& ex : host_experts) {
+          if (ex.w2.IsExl3() && std::find(k_present.begin(), k_present.end(), ex.w2.exl3_k) == k_present.end())
+            k_present.push_back(ex.w2.exl3_k);
         }
-        const dim3 g_dn(static_cast<unsigned>(n_groups), static_cast<unsigned>(s_dn),
-                        static_cast<unsigned>(total_slots));
-        DispatchFastMoe(widths.down, [&]<int K>() {
-          hipLaunchKernelGGL(Dsv41MoeFastGemvR1Kernel<K>, g_dn, dim3(256), 0, stream, d_experts, ws.moe_topk_ids,
-                             total_slots, ws.exl3_xh_a, nullptr, I, H, s_dn, /*is_down=*/1, ws.exl3_part_a, nullptr);
-        });
-        CheckLaunch("MoeFastDownR1");
+        for (int kc : k_present) {
+          LaunchMoeExactForK(kc, d_experts, ws.moe_topk_ids, total_slots, ws.exl3_xh_a, nullptr, I, H, 1, ws.exl3_part_a,
+                             nullptr, stream);
+        }
       }
-    } else {
-      std::vector<int> k_present;
-      for (const auto& ex : host_experts) {
-        if (ex.w2.IsExl3() && std::find(k_present.begin(), k_present.end(), ex.w2.exl3_k) == k_present.end())
-          k_present.push_back(ex.w2.exl3_k);
-      }
-      for (int kc : k_present) {
-        LaunchMoeExactForK(kc, d_experts, ws.moe_topk_ids, total_slots, ws.exl3_xh_a, nullptr, I, H, 1, ws.exl3_part_a,
-                           nullptr, stream);
+
+      const size_t out_dn_blks = static_cast<size_t>(total_slots) * static_cast<size_t>(H >> 7);
+      hipLaunchKernelGGL(Dsv41MoeExl3OutTransformKernel, dim3(static_cast<unsigned>((out_dn_blks + 7u) / 8u)), dim3(256),
+                         0, stream, d_experts, ws.moe_topk_ids, ws.exl3_part_a, nullptr, total_slots, H, s_dn, 1,
+                         /*round_bf16=*/1, ws.moe_exp_out, nullptr);
+      CheckLaunch("MoeExl3OutDown");
+    } else if (all_dense) {
+      const dim3 g_dn(static_cast<unsigned>((H + 7) / 8), slot_grid_y);
+      hipLaunchKernelGGL(Dsv41MoeDenseLinearKernel, g_dn, dim3(256), 0, stream, d_experts, ws.moe_topk_ids, ws.moe_act,
+                         total_slots, topk, I, H, 2, 1, ws.moe_exp_out);
+      CheckLaunch("MoeDenseDown");
+    } else if (is_mixed) {
+      for (int s = 0; s < total_slots; ++s) {
+        const int e = h_mixed_ids[static_cast<size_t>(s)];
+        float* dst_o = ws.moe_exp_out + static_cast<size_t>(s) * static_cast<size_t>(H);
+        if (e < 0 || e >= n_experts) {
+          HIP_OK(hipMemsetAsync(dst_o, 0, static_cast<size_t>(H) * sizeof(float), stream));
+          continue;
+        }
+        const float* ar = ws.moe_act + static_cast<size_t>(s) * static_cast<size_t>(I);
+        RunDeviceLinear(host_experts[static_cast<size_t>(e)].w2, ar, 1, true, exact_mode, ws.exl3_xh_a, ws.exl3_part_a,
+                        dst_o, stream);
       }
     }
+    if (prof) prof->StopGpu(stream, prof->moe_routed_ms);
+    return grouped;
+  };
 
-    const size_t out_dn_blks = static_cast<size_t>(total_slots) * static_cast<size_t>(H >> 7);
-    hipLaunchKernelGGL(Dsv41MoeExl3OutTransformKernel, dim3(static_cast<unsigned>((out_dn_blks + 7u) / 8u)), dim3(256),
-                       0, stream, d_experts, ws.moe_topk_ids, ws.exl3_part_a, nullptr, total_slots, H, s_dn, 1,
-                       /*round_bf16=*/1, ws.moe_exp_out, nullptr);
-    CheckLaunch("MoeExl3OutDown");
-  } else if (all_dense) {
-    const dim3 g_dn(static_cast<unsigned>((H + 7) / 8), slot_grid_y);
-    hipLaunchKernelGGL(Dsv41MoeDenseLinearKernel, g_dn, dim3(256), 0, stream, d_experts, ws.moe_topk_ids, ws.moe_act,
-                       total_slots, topk, I, H, 2, 1, ws.moe_exp_out);
-    CheckLaunch("MoeDenseDown");
-  } else if (is_mixed) {
-    for (int s = 0; s < total_slots; ++s) {
-      const int e = h_mixed_ids[static_cast<size_t>(s)];
-      float* dst_o = ws.moe_exp_out + static_cast<size_t>(s) * static_cast<size_t>(H);
-      if (e < 0 || e >= n_experts) {
-        HIP_OK(hipMemsetAsync(dst_o, 0, static_cast<size_t>(H) * sizeof(float), stream));
-        continue;
-      }
-      const float* ar = ws.moe_act + static_cast<size_t>(s) * static_cast<size_t>(I);
-      RunDeviceLinear(host_experts[static_cast<size_t>(e)].w2, ar, 1, true, exact_mode, ws.exl3_xh_a, ws.exl3_part_a,
-                      dst_o, stream);
-    }
-  }
-
-  // 3. Shared expert (when configured) + sum routed + shared.
-  if (prof) prof->StopGpu(stream, prof->moe_routed_ms);
-  if (prof) prof->StartGpu(stream);
-  if (has_shared) {
+  auto run_shared = [&]() {
+    if (!has_shared) return;
     const int shared_inter = g.moe_intermediate_size * g.n_shared_experts;
     const bool pair_fast = shared_expert.w1.IsExl3() && shared_expert.w3.IsExl3() &&
                            shared_expert.w1.exl3_k == shared_expert.w3.exl3_k &&
@@ -1028,18 +1037,49 @@ inline void RunDeviceMoeSublayer(const Dsv41DeviceLinear& gate_proj, const float
     CheckLaunch("SharedSwiglu");
     RunDeviceLinear(shared_expert.w2, ws.shared_act, rows, true, exact_mode, ws.exl3_xh_a, ws.exl3_part_a,
                     ws.shared_out, stream, ws.exl3_part_a_cap);
+  };
+
+  auto run_reduce = [&](int pass_rows, bool grouped_pass, const float* shared_ptr, float* out_ptr) {
+    const unsigned row_grid_y = ClampGridDimY(static_cast<size_t>(pass_rows));
+    if (grouped_pass) {
+      hipLaunchKernelGGL(Dsv41PackedReduceKernel, dim3((H + 1023) / 1024, row_grid_y), dim3(256), 0, stream,
+                         reinterpret_cast<const uint16_t*>(ws.moe_exp_out), shared_ptr, pass_rows, topk, H, out_ptr);
+    } else {
+      hipLaunchKernelGGL(Dsv41MoeReduceAddKernel,
+                         dim3(static_cast<unsigned>((H + 255) / 256), row_grid_y), dim3(256), 0, stream,
+                         ws.moe_exp_out, shared_ptr, pass_rows, topk, H, 1, out_ptr);
+    }
+    CheckLaunch("MoeReduceAdd");
+  };
+
+  if (!need_chunk) {
+    const bool grouped = run_routed(rows, routed_rows, ws.moe_logits + static_cast<size_t>(route_skip) * n_experts,
+                                    d_image_mask ? d_image_mask + route_skip : nullptr, routed_in);
+    if (prof) prof->StartGpu(stream);
+    run_shared();
+    run_reduce(routed_rows, grouped, has_shared ? ws.shared_out + offset : nullptr, sub_out);
+    if (prof) prof->StopGpu(stream, prof->moe_shared_ms);
+    return;
   }
-  const float* shared = has_shared ? ws.shared_out + offset : nullptr;
-  if (grouped) {
-    hipLaunchKernelGGL(Dsv41PackedReduceKernel, dim3((H + 1023) / 1024, row_grid_y), dim3(256), 0, stream,
-                       reinterpret_cast<const uint16_t*>(ws.moe_exp_out), shared, routed_rows, topk, H, sub_out);
-  } else {
-    hipLaunchKernelGGL(Dsv41MoeReduceAddKernel,
-                       dim3(static_cast<unsigned>((H + 255) / 256), row_grid_y), dim3(256), 0, stream,
-                       ws.moe_exp_out, shared, routed_rows, topk, H, 1, sub_out);
-  }
-  CheckLaunch("MoeReduceAdd");
+
+  // Wider thinking prefill (routed_rows * topk > moe_slot_cap): run shared expert once across all rows, then
+  // chunk routed rows cleanly inside moe_slot_cap so zero extra UMA workspace is required.
+  if (prof) prof->StopGpu(stream, prof->moe_gate_ms);
+  if (prof) prof->StartGpu(stream);
+  run_shared();
   if (prof) prof->StopGpu(stream, prof->moe_shared_ms);
+  const int chunk_rows = std::max(1, static_cast<int>(ws.moe_slot_cap / static_cast<size_t>(topk)));
+  for (int r0 = 0; r0 < routed_rows; r0 += chunk_rows) {
+    const int rc = std::min(chunk_rows, routed_rows - r0);
+    if (prof) prof->StartGpu(stream);
+    const bool grouped = run_routed(rc, rc, ws.moe_logits + static_cast<size_t>(route_skip + r0) * n_experts,
+                                    d_image_mask ? d_image_mask + route_skip + r0 : nullptr,
+                                    routed_in + static_cast<size_t>(r0) * H);
+    if (prof) prof->StartGpu(stream);
+    run_reduce(rc, grouped, has_shared ? ws.shared_out + static_cast<size_t>(route_skip + r0) * H : nullptr,
+               sub_out + static_cast<size_t>(r0) * H);
+    if (prof) prof->StopGpu(stream, prof->moe_shared_ms);
+  }
 }
 
 }  // namespace gpu_detail
@@ -1103,20 +1143,43 @@ class DeepseekV41GpuModel {
                              hipStream_t stream, const std::vector<uint8_t>* image_mask = nullptr,
                              bool capture_dspark_taps = false, Dsv41VerifyRollback* rb = nullptr,
                              bool compute_logits = true, HeadScreenHint hint = HeadScreenHint::kExact,
-                             int prompt_tokens = 0) {
+                             int prompt_tokens = 0, Dsv41MoeRoute moe_route = {},
+                             Dsv41VisionGpuWorkspace* vision_ws = nullptr,
+                             const std::vector<int>* override_rows = nullptr,
+                             const std::vector<float>* override_embeds = nullptr) {
     const DeepseekV41Config& cfg = w_->cfg;
     const DeepseekV41Geometry& g = cfg.geom;
     const int seqlen = static_cast<int>(input_ids.size());
     if (seqlen <= 0) throw std::invalid_argument("deepseek_v41 gpu_model: empty input_ids");
     if (seqlen > ws_.max_rows) throw std::invalid_argument("deepseek_v41 gpu_model: seqlen exceeds workspace max_rows");
+    if (moe_route.top_k < 0 || moe_route.top_k > g.MaxRouteK()) {
+      throw std::invalid_argument("deepseek_v41 gpu_model: moe_route top_k out of range");
+    }
+    const Dsv41MoeRoute eff_route = g.ResolveMoeRoute(moe_route);
     if (image_mask != nullptr && image_mask->size() < input_ids.size()) {
       throw std::invalid_argument("deepseek_v41 gpu_model: image_mask shorter than input_ids");
     }
+    if ((override_rows == nullptr) != (override_embeds == nullptr)) {
+      throw std::invalid_argument("deepseek_v41 gpu_model: override_rows and override_embeds must both be set or null");
+    }
+    const bool has_overrides = (override_rows != nullptr && !override_rows->empty());
+    if (has_overrides) {
+      if (vision_ws == nullptr || vision_ws->max_tokens <= 0) {
+        throw std::invalid_argument("deepseek_v41 gpu_model: override_rows requires an initialized vision workspace");
+      }
+      if (override_embeds->size() != override_rows->size() * static_cast<size_t>(g.hidden_size)) {
+        throw std::invalid_argument("deepseek_v41 gpu_model: override_embeds size mismatch");
+      }
+      for (int r : *override_rows) {
+        if (r < 0 || r >= seqlen) {
+          throw std::out_of_range("deepseek_v41 gpu_model: override row index out of sequence range");
+        }
+      }
+    }
     const int start_pos = st.pos;
     const int end_pos = start_pos + seqlen;
-    const auto plan = ResolveDsv41PrefillPlan(cfg, prompt_tokens, exact_mode, full_logits || rb || image_mask,
-                                              compute_logits, start_pos, st.pending_decoder_begin,
-                                              st.decoder_window_valid);
+    const auto plan = ResolveDsv41PrefillPlan(cfg, prompt_tokens, exact_mode, full_logits || rb, compute_logits,
+                                              start_pos, st.pending_decoder_begin, st.decoder_window_valid);
     if (!plan.CanAppend(start_pos, st.pending_decoder_begin) ||
         (!st.decoder_window_valid && start_pos > 0 && plan.begin == 0) ||
         (plan.begin && (end_pos > prompt_tokens || (compute_logits && end_pos != prompt_tokens)))) {
@@ -1193,14 +1256,14 @@ class DeepseekV41GpuModel {
     gpu_detail::CheckLaunch("SetPositions");
 
     const int out_rows = full_logits ? seqlen : 1;
-    const int screen_blocks = ScreenBlocks(hint, exact_mode || image_mask, out_rows);
+    const int screen_blocks = ScreenBlocks(hint, exact_mode || image_mask || has_overrides, out_rows);
     const bool capture = graphs_.enabled && graphs_.target_safe && stream && !prof_ptr && !image_mask &&
-                         compute_logits && !plan.begin && seqlen <= gpu_detail::Dsv41GraphCache::kRows;
+                         !has_overrides && compute_logits && !plan.begin && seqlen <= gpu_detail::Dsv41GraphCache::kRows;
     const int bucket = gpu_detail::Dsv41GraphCache::kIndexBucket;
     const int limit = capture ? std::min(ws_.max_seq_len, ((end_pos + bucket - 1) / bucket) * bucket) : 0;
     const gpu_detail::Dsv41GraphKey key{st.allocation_id, ws_.allocation_id, rb ? rb->allocation_id : 0,
-                                       limit, screen_blocks, seqlen, start_pos & 1, exact_mode, full_logits,
-                                       capture_dspark_taps};
+                                       limit, screen_blocks, seqlen, start_pos & 1, eff_route.top_k, exact_mode,
+                                       full_logits, capture_dspark_taps, eff_route.alpha_norm};
     auto* graph = capture ? &graphs_.Target(key) : nullptr;
     auto upload = [&](int slot) {
       const double wt0 = prof_ptr ? gpu_detail::Dsv41PhaseProfiler::NowMs() : 0.0;
@@ -1220,7 +1283,8 @@ class DeepseekV41GpuModel {
     auto run = [&] {
       if (rb) SaveVerify(st, rb, seqlen, capture, stream);
       RunTargetLayers(st, rb, seqlen, exact_mode, capture_dspark_taps, d_img_ptr, d_eng_ptr,
-                      has_engram_tbl, graph, limit, upload, stream, plan);
+                      has_engram_tbl, graph, limit, upload, stream, plan, eff_route, vision_ws, override_rows,
+                      override_embeds);
       if (!compute_logits) return;
       CollapseHead(seqlen, out_rows, stream);
       if (capture) ProjectHead(0, out_rows, exact_mode, stream, screen_blocks);
@@ -1443,7 +1507,7 @@ class DeepseekV41GpuModel {
     auto run = [&] { RunDraftLayers(st, k_cap, exact_mode, capture, stream, screen_blocks); };
     if (capture) {
       const gpu_detail::Dsv41GraphKey key{st.allocation_id, ws_.allocation_id, 0, 0, screen_blocks, k_cap, 0,
-                                         exact_mode, false, false};
+                                         w_->dspark.topk, exact_mode, false, false, false};
       graphs_.Draft(key).Run(key, stream, run, [](int) {});
     } else {
       run();
@@ -1507,7 +1571,10 @@ class DeepseekV41GpuModel {
   void RunTargetLayers(Dsv41DeviceState& st, Dsv41VerifyRollback* rb, int seqlen, bool exact_mode,
                        bool capture_dspark_taps, const uint8_t* d_img_ptr, const uint8_t* d_eng_ptr,
                        bool has_engram_tbl, gpu_detail::Dsv41Graph* graph, int limit, Upload upload,
-                       hipStream_t stream, Dsv41PrefillPlan plan) {
+                       hipStream_t stream, Dsv41PrefillPlan plan, Dsv41MoeRoute eff_route,
+                       Dsv41VisionGpuWorkspace* vision_ws = nullptr,
+                       const std::vector<int>* override_rows = nullptr,
+                       const std::vector<float>* override_embeds = nullptr) {
     const auto& cfg = w_->cfg;
     const auto& g = cfg.geom;
     const int H = g.hidden_size, HC = g.hc_mult;
@@ -1520,6 +1587,21 @@ class DeepseekV41GpuModel {
     hipLaunchKernelGGL(Dsv41EmbedExpandKernel, dim3(static_cast<unsigned>(seqlen)), dim3(256), 0, stream,
                        w_->embed_bf16, ws_.d_token_ids, seqlen, HC, H, h_cur, pm_cur);
     gpu_detail::CheckLaunch("EmbedExpand");
+    if (override_rows != nullptr && !override_rows->empty()) {
+      const int n_ov = static_cast<int>(override_rows->size());
+      const int chunk_cap = std::max(1, vision_ws->max_tokens);
+      for (int off = 0; off < n_ov; off += chunk_cap) {
+        const int cnt = std::min(chunk_cap, n_ov - off);
+        HIP_OK(hipMemcpyWithStream(vision_ws->d_override_rows, override_rows->data() + off,
+                                   static_cast<size_t>(cnt) * sizeof(int), hipMemcpyHostToDevice, stream));
+        HIP_OK(hipMemcpyWithStream(vision_ws->span,
+                                   override_embeds->data() + static_cast<size_t>(off) * static_cast<size_t>(H),
+                                   static_cast<size_t>(cnt) * static_cast<size_t>(H) * sizeof(float),
+                                   hipMemcpyHostToDevice, stream));
+        LaunchDsv41ScatterImageEmbedsTu(vision_ws->d_override_rows, vision_ws->span, cnt, HC, H, /*round_bf16=*/true,
+                                        h_cur, stream);
+      }
+    }
 
     // Shared cross-layer attention/indexer state (strictly device-resident in ws_.shared_topk_raw & ws_.shared_cand_blocks!).
     int shared_kv_src_slot = -1;
@@ -1586,6 +1668,8 @@ class DeepseekV41GpuModel {
           h_nxt += static_cast<size_t>(skip) * HC * H;
           pm_cur += skip * HC;
           pm_nxt += skip * HC;
+          if (d_img_ptr) d_img_ptr += skip;
+          if (d_eng_ptr) d_eng_ptr += skip;
           hipLaunchKernelGGL(Dsv41SetSeqIntsKernel, dim3((seqlen + 255) / 256), dim3(256), 0, stream,
                              ws_.d_positions, seqlen, start_pos, 1, 0);
           gpu_detail::CheckLaunch("DecoderPositions");
@@ -1613,12 +1697,13 @@ class DeepseekV41GpuModel {
                                           ws_.sub_in, stream);
       if (prof_ptr) prof_ptr->StopGpu(stream, prof_.hc_ms);
 
+      const int moe_denom_k = eff_route.alpha_norm ? g.num_experts_per_tok : eff_route.top_k;
       gpu_detail::RunDeviceMoeSublayer(dl.gate_proj, dl.gate_bias, dl.gate_bias_vl, dl.d_experts, dl.experts,
                                        dl.all_experts_exl3, dl.all_experts_dense, dl.moe_widths,
-                                       dl.shared_expert, g.n_routed_experts, g.num_experts_per_tok,
+                                       dl.shared_expert, g.n_routed_experts, eff_route.top_k,
                                        g.n_shared_experts > 0, g, gpu_detail::ScoringModeFromConfig(cfg.scoring_func),
                                        ws_.sub_in, d_img_ptr, seqlen, exact_mode, ws_, ws_.sub_out, stream, prof_ptr,
-                                       route_skip);
+                                       route_skip, moe_denom_k, g.num_experts_per_tok);
 
       if (prof_ptr) prof_ptr->StartGpu(stream);
       const size_t first = static_cast<size_t>(route_skip) * HC;

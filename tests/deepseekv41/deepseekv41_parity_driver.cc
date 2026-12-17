@@ -49,6 +49,8 @@ int main(int argc, char** argv) {
   std::vector<int> prefill_chunks;
   std::vector<int> decode_ids;
   bool simulate_quant = true;
+  int moe_top_k = 0;
+  bool moe_alpha_norm = false;
 
   for (int i = 1; i < argc; ++i) {
     const std::string a = argv[i];
@@ -58,6 +60,8 @@ int main(int argc, char** argv) {
     else if (a == "--decode" && i + 1 < argc) decode_ids = ParseCsvInts(argv[++i]);
     else if (a == "--out-logits" && i + 1 < argc) out_logits_path = argv[++i];
     else if (a == "--plugin" && i + 1 < argc) plugin_path = argv[++i];
+    else if (a == "--moe-top-k" && i + 1 < argc) moe_top_k = std::stoi(argv[++i]);
+    else if (a == "--moe-alpha-norm") moe_alpha_norm = true;
     else if (a == "--no-act-quant") simulate_quant = false;
     else {
       std::fprintf(stderr, "unknown argument: %s\n", a.c_str());
@@ -79,9 +83,10 @@ int main(int argc, char** argv) {
     std::vector<int> emitted_ids;
 
     // 1. Prefill step (single pass or multi-chunk continuation).
+    const Dsv41MoeRoute route{moe_top_k, moe_alpha_norm};
     std::vector<float> pf_logits;
     if (prefill_chunks.empty()) {
-      pf_logits = model.Forward(prefill_ids, st, /*full_logits=*/false);
+      pf_logits = model.Forward(prefill_ids, st, /*full_logits=*/false, nullptr, nullptr, nullptr, route);
     } else {
       size_t off = 0;
       for (int clen : prefill_chunks) {
@@ -90,7 +95,7 @@ int main(int argc, char** argv) {
         }
         std::vector<int> slice(prefill_ids.begin() + static_cast<ptrdiff_t>(off),
                                prefill_ids.begin() + static_cast<ptrdiff_t>(off + static_cast<size_t>(clen)));
-        pf_logits = model.Forward(slice, st, /*full_logits=*/false);
+        pf_logits = model.Forward(slice, st, /*full_logits=*/false, nullptr, nullptr, nullptr, route);
         off += static_cast<size_t>(clen);
       }
       if (off != prefill_ids.size()) throw std::invalid_argument("--prefill-chunks sum != --prefill length");
@@ -102,7 +107,7 @@ int main(int argc, char** argv) {
     // 2. Decode steps (either forced teacher tokens from --decode or autoregressive greedy tokens).
     for (size_t i = 0; i < decode_ids.size(); ++i) {
       const int tok = (decode_ids[i] >= 0) ? decode_ids[i] : next_tok;
-      std::vector<float> dec_logits = model.Forward({tok}, st, /*full_logits=*/false);
+      std::vector<float> dec_logits = model.Forward({tok}, st, /*full_logits=*/false, nullptr, nullptr, nullptr, route);
       all_logits.insert(all_logits.end(), dec_logits.begin(), dec_logits.end());
       next_tok = Argmax(dec_logits);
       emitted_ids.push_back(next_tok);

@@ -15,7 +15,16 @@ inline constexpr int kMaxDeepseekV41KvSources = 16;
 inline constexpr int kMaxDeepseekV41IndexSources = 32;
 inline constexpr int kMaxDeepseekV41EngramLayers = 8;
 inline constexpr int kMaxDeepseekV41DsparkTargets = 8;
+inline constexpr int kDeepseekV41MaxThinkMoeTopK = 32;
 inline constexpr uint32_t kDsv41MaxGridDimY = 65535u;
+
+// Dynamic thinking-only MoE router override (top_k = 0 selects checkpoint native num_experts_per_tok).
+struct Dsv41MoeRoute {
+  int top_k = 0;
+  bool alpha_norm = false;
+
+  constexpr bool operator==(const Dsv41MoeRoute&) const = default;
+};
 
 // Clamps a 2D kernel launch gridDim.y count to HIP's 16-bit hardware limit (65535) for grid-strided kernels.
 constexpr uint32_t ClampGridDimY(size_t count, uint32_t max_grid_y = kDsv41MaxGridDimY) noexcept {
@@ -34,9 +43,41 @@ struct DeepseekV41VisionGeometry {
   int downsample_ratio = 0;
   int max_image_tokens = 0;
   int min_pixels = 0;
+  int max_wh_ratio = 0;        // 0 => null (unset, matches DeepSeek-V4.1-Flash config.json)
+  float rms_norm_eps = 1e-6f;  // vision.py:25 RMSNorm default eps = 1e-6
 
   constexpr int HeadDim() const noexcept {
     return num_attention_heads > 0 ? (hidden_size / num_attention_heads) : 0;
+  }
+
+  constexpr int PatchDim() const noexcept { return 3 * patch_size * patch_size; }
+
+  constexpr int AlignerInDim() const noexcept { return hidden_size * downsample_ratio * downsample_ratio; }
+
+  constexpr int VitGridH(int height_px) const noexcept { return patch_size > 0 ? (height_px / patch_size) : 0; }
+  constexpr int VitGridW(int width_px) const noexcept { return patch_size > 0 ? (width_px / patch_size) : 0; }
+
+  constexpr int LlmGridH(int height_px) const noexcept {
+    const int nh = VitGridH(height_px);
+    return downsample_ratio > 0 ? ((nh + downsample_ratio - 1) / downsample_ratio) : 0;
+  }
+
+  constexpr int LlmGridW(int width_px) const noexcept {
+    const int nw = VitGridW(width_px);
+    return downsample_ratio > 0 ? ((nw + downsample_ratio - 1) / downsample_ratio) : 0;
+  }
+
+  constexpr int NumImageTokens(int height_px, int width_px) const noexcept {
+    const int lh = LlmGridH(height_px);
+    const int lw = LlmGridW(width_px);
+    return (lh > 0 && lw > 0) ? (lh * (lw + 1) + 2) : 0;
+  }
+
+  // Upper bound on ViT patch count for a single image whose LLM token count is <= max_image_tokens.
+  constexpr int MaxVitPatches() const noexcept {
+    if (max_image_tokens < 4 || downsample_ratio <= 0) return 0;
+    const int max_llm_cells = max_image_tokens - 3;  // single-row extreme: 1 * (lw + 1) + 2 <= max_image_tokens
+    return max_llm_cells * downsample_ratio * downsample_ratio;
   }
 
   static constexpr bool IsFinite(float x) noexcept {
@@ -46,11 +87,19 @@ struct DeepseekV41VisionGeometry {
 
   constexpr bool IsValid() const noexcept {
     if (num_hidden_layers <= 0 || num_hidden_layers > 256) return false;
-    if (hidden_size <= 0 || intermediate_size <= 0 || num_attention_heads <= 0) return false;
+    if (hidden_size <= 0 || hidden_size > 16384 || intermediate_size <= 0 || intermediate_size > 65536 ||
+        num_attention_heads <= 0 || num_attention_heads > 256) {
+      return false;
+    }
     if ((hidden_size % num_attention_heads) != 0) return false;
-    if (HeadDim() <= 0 || (HeadDim() % 2) != 0) return false;
-    if (patch_size <= 0 || downsample_ratio <= 0 || max_image_tokens <= 0 || min_pixels <= 0) return false;
+    if (HeadDim() <= 0 || HeadDim() > 128 || (HeadDim() % 4) != 0) return false;
+    if (patch_size <= 0 || patch_size > 128 || downsample_ratio <= 0 || downsample_ratio > 16 ||
+        max_image_tokens < 4 || max_image_tokens > 4096 || min_pixels <= 0 || min_pixels > 16777216) {
+      return false;
+    }
+    if (max_wh_ratio < 0) return false;
     if (!IsFinite(rope_theta) || !(rope_theta > 0.0f)) return false;
+    if (!IsFinite(rms_norm_eps) || !(rms_norm_eps >= 0.0f)) return false;
     return true;
   }
 
@@ -142,6 +191,14 @@ struct DeepseekV41Geometry {
     return (engram_max_ngram_size > 1 && engram_n_heads > 0) ? ((engram_max_ngram_size - 1) * engram_n_heads) : 0;
   }
   constexpr int EngramConcatDim() const noexcept { return EngramHashCols() * engram_head_dim; }
+  constexpr int MaxRouteK() const noexcept {
+    if (n_routed_experts <= 0) return 0;
+    return n_routed_experts < kDeepseekV41MaxThinkMoeTopK ? n_routed_experts : kDeepseekV41MaxThinkMoeTopK;
+  }
+  constexpr Dsv41MoeRoute ResolveMoeRoute(Dsv41MoeRoute route) const noexcept {
+    const int k = route.top_k > 0 ? route.top_k : num_experts_per_tok;
+    return {k, route.alpha_norm && k != num_experts_per_tok};
+  }
 
   constexpr bool IsValid() const noexcept {
     if (vocab_size <= 0 || vocab_size > 2000000) return false;
@@ -345,8 +402,23 @@ inline constexpr DeepseekV41Geometry kDeepseekV41Tiny = {
     .dspark_num_experts_per_tok = 0,
 };
 
+inline constexpr DeepseekV41VisionGeometry kDeepseekV41TinyVision = {
+    .num_hidden_layers = 2,
+    .hidden_size = 128,
+    .num_attention_heads = 4,
+    .intermediate_size = 128,
+    .patch_size = 4,
+    .rope_theta = 10000.0f,
+    .downsample_ratio = 3,
+    .max_image_tokens = 128,
+    .min_pixels = 16,
+    .max_wh_ratio = 0,
+    .rms_norm_eps = 1e-6f,
+};
+
 static_assert(kDeepseekV41Flash.IsValid());
 static_assert(kDeepseekV41Vision.IsValid());
 static_assert(kDeepseekV41Tiny.IsValid());
+static_assert(kDeepseekV41TinyVision.IsValid());
 
 }  // namespace crucible::deepseekv41

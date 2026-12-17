@@ -41,6 +41,12 @@ struct SyntheticCkptOptions {
   int attn_k = 4;      // 4 for attention projections
   int wo_slice_k = 5;  // 5 for wo_a.slice.{0,1}
   int head_k = 6;      // 6 for head
+  bool include_vision = false;
+  bool vision_use_exl3 = false;         // split EXL3 K=6 (turboderp 1.68bpw style) vs fused dense BF16 (1214 / tekosML)
+  bool vision_emit_dup_wqkv_w1 = false; // emit unused BF16 wqkv/w1 alongside split EXL3 (turboderp 1.68bpw quirk)
+  bool vision_model_prefix = false;     // emit model.vision.* / model.aligner.* / model.image_*
+  bool vision_distinct_bias_vl = false; // give gate.bias_vl a strong opposite bias from gate.bias
+  int vision_k = 6;
   uint32_t seed = 20261214u;
 };
 
@@ -193,11 +199,13 @@ inline void BuildSyntheticCheckpoint(const std::filesystem::path& dir, const Syn
   constexpr int kMarkovRank = 32;
 
   // 1. Write config.json matching config.h schema.
+  const DeepseekV41VisionGeometry vg = kDeepseekV41TinyVision;
   {
     std::ofstream cfg(dir / "config.json");
     cfg << "{\n"
         << "  \"architectures\": [\"DeepseekV41ForCausalLM\"],\n"
         << "  \"model_type\": \"deepseek_v41\",\n"
+        << "  \"image_token_id\": 250,\n"
         << "  \"text_config\": {\n"
         << "    \"model_type\": \"deepseek_v41_text\",\n"
         << "    \"vocab_size\": " << kVocab << ",\n"
@@ -256,8 +264,26 @@ inline void BuildSyntheticCheckpoint(const std::filesystem::path& dir, const Syn
         << "    \"bos_token_id\": 0,\n"
         << "    \"eos_token_id\": [1],\n"
         << "    \"pad_token_id\": 2\n"
-        << "  }\n"
-        << "}\n";
+        << "  }";
+    if (opt.include_vision) {
+      cfg << ",\n"
+          << "  \"vision_config\": {\n"
+          << "    \"model_type\": \"deepseek_v41_vision\",\n"
+          << "    \"num_hidden_layers\": " << vg.num_hidden_layers << ",\n"
+          << "    \"hidden_size\": " << vg.hidden_size << ",\n"
+          << "    \"num_attention_heads\": " << vg.num_attention_heads << ",\n"
+          << "    \"intermediate_size\": " << vg.intermediate_size << ",\n"
+          << "    \"patch_size\": " << vg.patch_size << ",\n"
+          << "    \"rope_theta\": " << vg.rope_theta << ",\n"
+          << "    \"downsample_ratio\": " << vg.downsample_ratio << ",\n"
+          << "    \"max_image_tokens\": " << vg.max_image_tokens << ",\n"
+          << "    \"min_pixels\": " << vg.min_pixels << ",\n"
+          << "    \"max_wh_ratio\": null\n"
+          << "  }\n";
+    } else {
+      cfg << "\n";
+    }
+    cfg << "}\n";
   }
 
   std::map<std::string, std::string> weight_map;
@@ -379,7 +405,11 @@ inline void BuildSyntheticCheckpoint(const std::filesystem::path& dir, const Syn
         for (int e = 0; e < kRouted; ++e) gbias[static_cast<size_t>(e)] = (e < kTopk) ? 4.0f : -4.0f;
       }
       sl.push_back({fp + ".gate.bias", "F32", {kRouted}, PackF32(gbias)});
-      sl.push_back({fp + ".gate.bias_vl", "F32", {kRouted}, PackF32(RandNormal(rng, kRouted, 0.05f))});
+      std::vector<float> gbias_vl = RandNormal(rng, kRouted, 0.05f);
+      if (opt.vision_distinct_bias_vl) {
+        for (int e = 0; e < kRouted; ++e) gbias_vl[static_cast<size_t>(e)] = (e >= kRouted - kTopk) ? 6.0f : -6.0f;
+      }
+      sl.push_back({fp + ".gate.bias_vl", "F32", {kRouted}, PackF32(gbias_vl)});
       constexpr int gate_up[] = {2, 15, 15, 1, 15, 1};
       constexpr int down[] = {2, 25, 2, 2, 25, 2};
       const int gu = opt.flash_1214 ? gate_up[layer_idx] : opt.expert_k;
@@ -455,6 +485,78 @@ inline void BuildSyntheticCheckpoint(const std::filesystem::path& dir, const Syn
     AppendLinear(s5, rng, last_mp + ".markov_head.markov_w2", kVocab, kMarkovRank, false, 0, 0.08f);
     AppendLinear(s5, rng, last_mp + ".confidence_head.proj", 1, kHidden + kMarkovRank, false, 0, 0.05f);
     emit_shard("model-00005-of-00005.safetensors", s5);
+  }
+
+  // Shard 6 (optional): DeepSeek-V4.1 vision tower + 3x3 aligner + learned delimiters
+  if (opt.include_vision) {
+    std::vector<RawTensor> sv;
+    const std::string vp = opt.vision_model_prefix ? "model.vision" : "vision";
+    const std::string ap = opt.vision_model_prefix ? "model.aligner" : "aligner";
+    const std::string dp = opt.vision_model_prefix ? "model." : "";
+    const int VH = vg.hidden_size;
+    const int VI = vg.intermediate_size;
+    const int P = vg.PatchDim();
+    const int A_in = vg.AlignerInDim();
+
+    sv.push_back({vp + ".patch_embed.proj.weight", opt.vision_use_exl3 ? "F16" : "BF16", {VH, P},
+                  opt.vision_use_exl3 ? PackF16(RandNormal(rng, static_cast<size_t>(VH * P), 0.06f))
+                                      : PackBf16(RandNormal(rng, static_cast<size_t>(VH * P), 0.06f))});
+    sv.push_back({vp + ".patch_embed.proj.bias", opt.vision_use_exl3 ? "F16" : "BF16", {VH},
+                  opt.vision_use_exl3 ? PackF16(RandNormal(rng, static_cast<size_t>(VH), 0.02f))
+                                      : PackBf16(RandNormal(rng, static_cast<size_t>(VH), 0.02f))});
+    for (int l = 0; l < vg.num_hidden_layers; ++l) {
+      const std::string bp = vp + ".blocks." + std::to_string(l);
+      sv.push_back({bp + ".norm1.weight", "BF16", {VH},
+                    PackBf16(std::vector<float>(static_cast<size_t>(VH), 1.0f + 0.03f * float(l)))});
+      sv.push_back({bp + ".norm2.weight", "BF16", {VH},
+                    PackBf16(std::vector<float>(static_cast<size_t>(VH), 0.95f + 0.04f * float(l)))});
+      if (opt.vision_use_exl3) {
+        AppendLinear(sv, rng, bp + ".attn.q_proj", VH, VH, true, opt.vision_k, 0.05f);
+        sv.push_back({bp + ".attn.q_proj.bias", "F16", {VH}, PackF16(RandNormal(rng, static_cast<size_t>(VH), 0.02f))});
+        AppendLinear(sv, rng, bp + ".attn.k_proj", VH, VH, true, opt.vision_k, 0.05f);
+        sv.push_back({bp + ".attn.k_proj.bias", "F16", {VH}, PackF16(RandNormal(rng, static_cast<size_t>(VH), 0.02f))});
+        AppendLinear(sv, rng, bp + ".attn.v_proj", VH, VH, true, opt.vision_k, 0.05f);
+        sv.push_back({bp + ".attn.v_proj.bias", "F16", {VH}, PackF16(RandNormal(rng, static_cast<size_t>(VH), 0.02f))});
+        if (opt.vision_emit_dup_wqkv_w1) {
+          // Deliberately distinct garbage in unused BF16 duplicates to prove loader picks EXL3 split tensors.
+          sv.push_back({bp + ".attn.wqkv.weight", "BF16", {3 * VH, VH},
+                        PackBf16(std::vector<float>(static_cast<size_t>(3 * VH * VH), 9.0f))});
+          sv.push_back({bp + ".attn.wqkv.bias", "BF16", {3 * VH},
+                        PackBf16(std::vector<float>(static_cast<size_t>(3 * VH), 9.0f))});
+        }
+      } else {
+        AppendLinear(sv, rng, bp + ".attn.wqkv", 3 * VH, VH, false, 0, 0.05f);
+        sv.push_back({bp + ".attn.wqkv.bias", "BF16", {3 * VH}, PackBf16(RandNormal(rng, static_cast<size_t>(3 * VH), 0.02f))});
+      }
+      AppendLinear(sv, rng, bp + ".attn.wo", VH, VH, opt.vision_use_exl3, opt.vision_k, 0.05f);
+      sv.push_back({bp + ".attn.wo.bias", opt.vision_use_exl3 ? "F16" : "BF16", {VH},
+                    opt.vision_use_exl3 ? PackF16(RandNormal(rng, static_cast<size_t>(VH), 0.02f))
+                                        : PackBf16(RandNormal(rng, static_cast<size_t>(VH), 0.02f))});
+      if (opt.vision_use_exl3) {
+        AppendLinear(sv, rng, bp + ".mlp.gate_proj", VI, VH, true, opt.vision_k, 0.05f);
+        AppendLinear(sv, rng, bp + ".mlp.up_proj", VI, VH, true, opt.vision_k, 0.05f);
+        if (opt.vision_emit_dup_wqkv_w1) {
+          sv.push_back({bp + ".mlp.w1.weight", "BF16", {2 * VI, VH},
+                        PackBf16(std::vector<float>(static_cast<size_t>(2 * VI * VH), -9.0f))});
+        }
+      } else {
+        AppendLinear(sv, rng, bp + ".mlp.w1", 2 * VI, VH, false, 0, 0.05f);
+      }
+      AppendLinear(sv, rng, bp + ".mlp.w2", VH, VI, opt.vision_use_exl3, opt.vision_k, 0.05f);
+    }
+    sv.push_back({vp + ".norm.weight", "BF16", {VH}, PackBf16(std::vector<float>(static_cast<size_t>(VH), 1.05f))});
+    AppendLinear(sv, rng, ap + ".w1", kHidden, A_in, opt.vision_use_exl3, opt.vision_k, 0.04f);
+    sv.push_back({ap + ".w1.bias", opt.vision_use_exl3 ? "F16" : "BF16", {kHidden},
+                  opt.vision_use_exl3 ? PackF16(RandNormal(rng, static_cast<size_t>(kHidden), 0.02f))
+                                      : PackBf16(RandNormal(rng, static_cast<size_t>(kHidden), 0.02f))});
+    AppendLinear(sv, rng, ap + ".w2", kHidden, kHidden, opt.vision_use_exl3, opt.vision_k, 0.04f);
+    sv.push_back({ap + ".w2.bias", opt.vision_use_exl3 ? "F16" : "BF16", {kHidden},
+                  opt.vision_use_exl3 ? PackF16(RandNormal(rng, static_cast<size_t>(kHidden), 0.02f))
+                                      : PackBf16(RandNormal(rng, static_cast<size_t>(kHidden), 0.02f))});
+    sv.push_back({dp + "image_start", "BF16", {kHidden}, PackBf16(RandNormal(rng, static_cast<size_t>(kHidden), 0.1f))});
+    sv.push_back({dp + "image_newline", "BF16", {kHidden}, PackBf16(RandNormal(rng, static_cast<size_t>(kHidden), 0.1f))});
+    sv.push_back({dp + "image_end", "BF16", {kHidden}, PackBf16(RandNormal(rng, static_cast<size_t>(kHidden), 0.1f))});
+    emit_shard("model-00006-of-00006.safetensors", sv);
   }
 
   // 4. Write model.safetensors.index.json.

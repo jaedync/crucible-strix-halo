@@ -76,6 +76,7 @@ fn tool_replay_the_extension_skips_requests_that_it_cannot_help() {
         digest: String::new(),
         unit: crucible_server::vision::UNIT,
         row_end: false,
+        downsample_ratio: 0,
     }];
     changed.push(x);
     let mut x = request();

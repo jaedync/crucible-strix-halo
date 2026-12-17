@@ -240,17 +240,26 @@ int main(int argc, char** argv) {
   CHECK(lines[0].find("\"ping\":true") != std::string::npos);
   CHECK(lines[0].find(R"("output_sampling":1,)") != std::string::npos);
   CHECK(lines[0].find(R"("tool_sampling":1,)") != std::string::npos);
-  CHECK(lines[0].find(R"("think_moe_top_k_max":0,)") != std::string::npos);
+  CHECK(lines[0].find(R"("tool_sampling_multi":1,)") != std::string::npos);
+  CHECK(lines[0].find(R"("constraint":1,)") != std::string::npos);
+  CHECK(lines[0].find(R"("think_moe_top_k_max":8,)") != std::string::npos);
 
   auto send_cmd = [&](const std::string& cmd) {
     CHECK(vt.serve_command(srv, cmd.c_str(), cmd.size()) == CRUCIBLE_OK);
   };
   send_cmd(R"({"op":"ping"})");
-  // The checkpoint fixes the router width. Reject even its native k and keep the session usable.
-  for (const std::string fields : {R"("think_moe_top_k":2)", R"("think_moe_top_k":6,"think_moe_alpha_norm":true)",
+  // Out-of-range router width, orphan alpha_norm, orphan/oversized think_moe_end, and bad phase options must fail
+  // closed while keeping the session usable.
+  for (const std::string fields : {R"("think_moe_top_k":9,"in_thinking":1,"think_end_id":5)",
+                                   R"("think_moe_top_k":0,"in_thinking":1,"think_end_id":5)",
                                    R"("think_moe_alpha_norm":false)", R"("think_moe_end":1)",
+                                   R"("think_moe_top_k":4,"think_moe_end":2)",
+                                   R"("think_moe_top_k":4,"in_thinking":1)",
                                    R"("output_sampling":{"top_k":257})", R"("in_thinking":1,"output_sampling":{})",
                                    R"("tool_sampling":{},"tool_start_id":1,"tool_end_id":1)",
+                                   R"("tool_sampling":{},"tool_start_ids":[1,2],"tool_end_ids":[1,2])",
+                                   R"("tool_sampling":{},"tool_start_ids":[],"tool_end_ids":[1,2])",
+                                   R"("tool_sampling":{},"tool_start_id":1,"tool_start_ids":[1,2],"tool_end_ids":[3,4])",
                                    R"("tool_sampling":{"min_p":2},"tool_start_id":1,"tool_end_id":2)"}) {
     const size_t before = lines.size();
     send_cmd(R"({"op":"open","request_id":10,"request":{"ids":[3],)" + fields + "}}");
@@ -258,7 +267,12 @@ int main(int argc, char** argv) {
           lines[before].find(R"("recoverable":true)") != std::string::npos);
   }
   for (const std::string fields : {R"("output_sampling":{"temperature":0},"think_end_id":5,"in_thinking":1)",
+                                   R"("think_moe_top_k":4,"think_moe_alpha_norm":true,"think_end_id":5,"in_thinking":1)",
+                                   R"("think_moe_top_k":4,"think_moe_alpha_norm":false,"think_moe_end":1)",
+                                   R"("think_moe_top_k":8,"think_end_id":5,"in_thinking":1)",
                                    R"("tool_sampling":{},"tool_start_id":6,"tool_end_id":7,"in_tool_call":1)",
+                                   R"("tool_sampling":{"top_p":0.5},"tool_start_ids":[6,7,8],"tool_end_ids":[9,7,8],)"
+                                   R"("output_sampling":{"top_k":2},"temperature":0.8,"think_end_id":5,"in_thinking":1)",
                                    R"("tool_sampling":{"top_p":0.5},"tool_start_id":6,"tool_end_id":7,)"
                                    R"("output_sampling":{"top_k":2},"temperature":0.8,"think_end_id":5,"in_thinking":1)"}) {
     const size_t before = lines.size();
@@ -311,10 +325,15 @@ int main(int argc, char** argv) {
   }
   CHECK(nonrec_step_errs == 2);
   CHECK(stray_toks == 0);
-  // Unsupported open field, max_tokens=0, spec=17, empty step/verify_step, and "request" before "op" order.
+  // Invalid top_logprobs/constraint options, max_tokens=0, spec=17, and "request" before "op" order must fail closed.
   const size_t before_unsup = lines.size();
-  send_cmd(R"({"op":"open","request_id":7,"request":{"ids":[3,4],"max_tokens":1,"top_logprobs":2}})");
+  send_cmd(R"({"op":"open","request_id":7,"request":{"ids":[3,4],"max_tokens":2,"top_logprobs":2}})");
+  send_cmd(R"({"op":"open","request_id":7,"request":{"ids":[3,4],"max_tokens":1,"temperature":0.5,"top_logprobs":2}})");
+  send_cmd(R"({"op":"open","request_id":7,"request":{"ids":[3,4],"max_tokens":1,"top_logprobs":21}})");
+  send_cmd(R"({"op":"open","request_id":7,"request":{"ids":[3,4],"max_tokens":1,"output_sampling":{},"top_logprobs":2}})");
   send_cmd(R"({"op":"open","request_id":7,"request":{"ids":[3,4],"max_tokens":1,"constraint":{}}})");
+  send_cmd(R"({"op":"open","request_id":7,"request":{"ids":[3,4],"max_tokens":1,"constraint":{"kind":"json_object"},"top_logprobs":2}})");
+  send_cmd(R"({"op":"open","request_id":7,"request":{"ids":[3,4],"max_tokens":1,"constraint_from":0}})");
   send_cmd(R"({"op":"open","request_id":7,"request":{"ids":[3,4],"max_tokens":0}})");
   send_cmd(R"({"op":"open","request_id":7,"request":{"ids":[3,4],"max_tokens":1,"spec":17}})");
   send_cmd(R"({"request":{"ids":[3,4],"max_tokens":1,"constraint":{}},"op":"open","request_id":7})");
@@ -330,8 +349,22 @@ int main(int argc, char** argv) {
       saw_req_before_op_open = true;
     }
   }
-  CHECK(open_rec_errs == 5);
+  CHECK(open_rec_errs == 10);
   CHECK(saw_req_before_op_open);
+  // Valid top_logprobs=4 (max_tokens=1, temperature=0) must emit a token event with "logprobs":[[...]].
+  {
+    const size_t b_lp = lines.size();
+    send_cmd(R"({"op":"open","request_id":7,"request":{"ids":[3,4],"max_tokens":1,"temperature":0.0,"top_logprobs":4}})");
+    send_cmd(R"({"op":"prefill","request_id":7})");
+    bool saw_lp = false;
+    for (size_t i = b_lp; i < lines.size(); ++i) {
+      if (lines[i].find("\"event\":\"token\"") != std::string::npos &&
+          lines[i].find("\"logprobs\":[[") != std::string::npos) {
+        saw_lp = true;
+      }
+    }
+    CHECK(saw_lp);
+  }
   // Regression M-R2-2 & L-R3-1: empty request_ids and non-open ops carrying stray "request" must emit recoverable=false.
   const size_t before_empty = lines.size();
   send_cmd(R"({"op":"step","request_ids":[]})");
@@ -528,8 +561,8 @@ int main(int argc, char** argv) {
     if (l.find("\"event\":\"token\"") != std::string::npos) ++token_events;
     if (l.find("\"event\":\"done\"") != std::string::npos) ++done_events;
   }
-  CHECK(token_events == 6 + completed_tails);  // req 1 (2) + req 8 (1) + req 9 (3) + completed tails
-  CHECK(done_events == 3 + completed_tails);
+  CHECK(token_events == 7 + completed_tails);  // req 1 (2) + req 7 logprobs (1) + req 8 (1) + req 9 (3) + completed tails
+  CHECK(done_events == 4 + completed_tails);
 
   fs::remove_all(base);
   dlclose(handle);

@@ -454,6 +454,24 @@ int main() {
     CHECK(ClampGridDimY(100000u, 100000u) == 65535u);
   }
 
+  // 3b. Dynamic MoE routing geometry + zero-UMA-bloat Flash workspace sizing.
+  {
+    CHECK(kDeepseekV41Flash.MaxRouteK() == 32);
+    CHECK(kDeepseekV41Tiny.MaxRouteK() == 8);
+    CHECK(kDeepseekV41Flash.ResolveMoeRoute({}) == (Dsv41MoeRoute{6, false}));
+    CHECK(kDeepseekV41Flash.ResolveMoeRoute({6, true}) == (Dsv41MoeRoute{6, false}));
+    CHECK(kDeepseekV41Flash.ResolveMoeRoute({10, true}) == (Dsv41MoeRoute{10, true}));
+    CHECK(kDeepseekV41Flash.ResolveMoeRoute({1, false}) == (Dsv41MoeRoute{1, false}));
+
+    DeepseekV41Config flash_cfg;
+    // Production Flash prefill widths (>= 32 rows) have T * 6 >= 6 * 32 = 192 -> 0 extra bytes.
+    const uint64_t ws_256 = PlanDeepseekV41WorkspaceBytes(flash_cfg, 256, 262144);
+    const uint64_t ws_2048 = PlanDeepseekV41WorkspaceBytes(flash_cfg, 2048, 262144);
+    const uint64_t ws_6 = PlanDeepseekV41WorkspaceBytes(flash_cfg, 6, 262144);
+    CHECK(ws_256 > 0 && ws_2048 > ws_256);
+    CHECK(ws_6 > 0 && ws_6 < ws_256);
+  }
+
   // 4. Directory detector check.
   const fs::path tmp = fs::temp_directory_path() / ("crucible_dsv41_cfg_" + std::to_string(::getpid()));
   fs::create_directories(tmp);

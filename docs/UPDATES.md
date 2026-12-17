@@ -12,6 +12,23 @@ Crucible releases use `v0.<train>.<fix>`.
 - `<train>` increments (`v0.(N+1).0`) for a new model family or bundled plugin, a new public API capability, or a platform or ROCm floor change.
 - `<fix>` increments (`v0.N.(M+1)`) for bug fixes, hardening, single-family kernel speedups, small additive API fields, and documentation refreshes.
 
+## Native self-update
+
+The unified Rust binary updates release bundles directly without Python:
+
+```sh
+build/crucible update            # prompt and install the latest verified release
+build/crucible update --check    # check GitHub Releases without changing files
+build/crucible update --yes      # install without a confirmation prompt
+build/crucible update --tag v0.45.0
+```
+
+`build/crucible update` fetches `SHA256SUMS` and `crucible-<TAG>-linux-x86_64-gfx1151.tar.gz` over HTTPS from GitHub Releases.
+It verifies the archive SHA-256 hash, validates the flat USTAR `manifest.json` (schema v2) sizes and hashes, and runs a staged `--version` self-test before modifying installed files.
+It then swaps `build/crucible` and `build/lib/*` atomically with `.prev` backups and runs a post-swap self-test.
+If any check fails, it restores the `.prev` files automatically.
+In a source checkout without a release bundle, `build/crucible update` directs you to `./crucible update` or `make update`.
+
 ## Upgrade to the release bundle
 
 Each bundle release has two files:
@@ -42,16 +59,27 @@ To build per-family `.so` plugins locally from source, use CMake and Ninja (`CMa
 
 ## Release notifications
 
-**Watch for releases.** On GitHub, select Watch, then Custom, then Releases. GitHub sends you a message for each
-new release.
+**Automatic startup check.** `build/crucible serve`, `setup`, `models`, and `list` check GitHub Releases once every 12 hours with a 3-second timeout (`--json` skips prompts).
+The check caches the latest tag and timestamp in `~/.cache/crucible/update-check.json` (mode `0600`).
+In an interactive terminal, an available update prints the release URL and asks `Update now? [y/N]`.
+If you answer `y`, Crucible runs the verified self-update and starts the new binary directly.
+In non-interactive terminals, `--systemd`, or background runs, Crucible prints one notice line and continues without blocking.
 
-**Check from the CLI.** The unified Rust server (`build/crucible`) makes no outbound network requests at start.
-It accepts `--no-update-check` and `CRUCIBLE_NO_UPDATE_CHECK=1` for compatibility.
-To check GitHub for a newer release without changing any files, run:
+Disable startup checks with any of these settings:
+
+- `--no-update-check` (all subcommands) or `--offline` (`serve`, `setup`, and `pull`)
+- `CRUCIBLE_NO_UPDATE_CHECK=1`
+- `CI=1` (or `CI=true`; `CI=0` or `CI=false` keeps checks active)
+- `CRUCIBLE_CONTAINER_OPEN_BIND=1`
+
+**Manual check.** Check GitHub for a newer release without changing files:
 
 ```sh
+build/crucible update --check
 ./crucible update --check
 ```
+
+**Watch on GitHub.** Select Watch, then Custom, then Releases on the repository page to receive release emails.
 
 ## Source builds
 

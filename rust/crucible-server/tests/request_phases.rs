@@ -266,6 +266,39 @@ fn tokenizer_overrides_family_defaults_and_inkling_shares_the_end_marker() {
     let ds = engine();
     ds.config_mut().markers = [128_799, 128_806, -1];
     assert!(refused(&ds, &request, &SubmitOptions::new()).message.contains("single-token"));
+
+    // Multi-token DSML tool delimiters require tool_sampling_multi_ready on the engine.
+    let ds_opts = SubmitOptions::from_dict(&dict! {
+        "think_end_id" => 128_799,
+        "tool_start_id" => Value::Null,
+        "tool_end_id" => Value::Null,
+        "tool_start_ids" => vec![Value::Int(60), Value::Int(128_806), Value::Int(100), Value::Int(62)],
+        "tool_end_ids" => vec![Value::Int(60), Value::Int(47), Value::Int(128_806), Value::Int(100), Value::Int(62)],
+    });
+    assert_eq!(refused(&ds, &request, &ds_opts).code.as_deref(), Some("tool_sampling_unsupported"));
+    ds.config_mut().tool_sampling_multi_ready = true;
+    let ds_job = job(&ds, &request, &ds_opts);
+    assert!(!ds_job.payload.contains_key("tool_start_id"));
+    assert!(!ds_job.payload.contains_key("tool_end_id"));
+    check(&ds_job.payload, "tool_start_ids", "[60,128806,100,62]");
+    check(&ds_job.payload, "tool_end_ids", "[60,47,128806,100,62]");
+
+    // Continuation resume_phases replays multi-token open/close sequences and ignores partial prefixes.
+    let prompt = [10, 11];
+    let mut ids = prompt.to_vec();
+    ids.extend([60, 128_806, 100, 62, 128_799]); // tool tag during thinking is ignored; think_end at index 6
+    ids.extend([60, 128_806, 99]); // partial false prefix after think_end
+    let after_false = continuation_request(&request, 4, &prompt, Some(false));
+    let j_false = build_job(&ds, &ids, &after_false, &ds_opts).unwrap();
+    check(&j_false.payload, "think_moe_end", "6");
+    assert!(!j_false.payload.contains_key("in_tool_call"));
+    ids.extend([60, 128_806, 100, 62, 55]); // full DSML open -> now inside tool call
+    let j_open = build_job(&ds, &ids, &after_false, &ds_opts).unwrap();
+    check(&j_open.payload, "in_tool_call", "1");
+    assert!(matches!(j_open.turn_get("in_tool"), Some(Value::Bool(true))));
+    ids.extend([60, 47, 128_806, 100, 62]); // full DSML close -> back in output
+    let j_closed = build_job(&ds, &ids, &after_false, &ds_opts).unwrap();
+    assert!(!j_closed.payload.contains_key("in_tool_call"));
 }
 
 #[test]

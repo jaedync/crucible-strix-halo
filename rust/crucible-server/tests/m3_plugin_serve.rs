@@ -213,7 +213,23 @@ fn unified_crucible_binary_reports_version_and_help() {
     let help = Command::new(bin).arg("--help").output().expect("run crucible --help");
     assert!(help.status.success());
     let htxt = String::from_utf8_lossy(&help.stdout);
-    assert!(htxt.contains("serve CHECKPOINT") && htxt.contains("setup") && htxt.contains("pull"));
+    assert!(
+        htxt.contains("serve CHECKPOINT")
+            && htxt.contains("models")
+            && htxt.contains("list")
+            && htxt.contains("setup")
+            && htxt.contains("pull")
+            && htxt.contains("update")
+    );
+
+    let models_json = Command::new(bin).args(["models", "--json"]).output().expect("run crucible models --json");
+    assert!(models_json.status.success(), "stderr={}", String::from_utf8_lossy(&models_json.stderr));
+    let mtxt = String::from_utf8_lossy(&models_json.stdout);
+    assert!(mtxt.contains("\"alias\": \"qwen4\"") && mtxt.contains("\"alias\": \"deepseek\""), "out={mtxt}");
+
+    let upd_help = Command::new(bin).args(["update", "--help"]).output().expect("run crucible update --help");
+    assert!(upd_help.status.success());
+    assert!(String::from_utf8_lossy(&upd_help.stdout).contains("--check"));
 
     let check = Command::new(bin).args(["setup", "--check"]).output().expect("run crucible setup --check");
     assert!(check.status.success(), "stderr={}", String::from_utf8_lossy(&check.stderr));
@@ -233,6 +249,30 @@ fn unified_crucible_binary_reports_version_and_help() {
         .expect("run crucible pull --offline");
     assert!(!pull.status.success());
     assert!(String::from_utf8_lossy(&pull.stderr).contains("--offline"));
+
+    // H7-R2: `crucible pull` resolves both short alias and `<org>/<repo>` even when matching folders exist in cwd.
+    let cwd_trap = dir.join("cwd-trap");
+    std::fs::create_dir_all(cwd_trap.join("qwen4")).unwrap();
+    std::fs::create_dir_all(cwd_trap.join("ProCreations/Qwen4-35B-A3B-EXL3-4.5bpw")).unwrap();
+    for spec in ["qwen4", "ProCreations/Qwen4-35B-A3B-EXL3-4.5bpw"] {
+        let out = Command::new(bin)
+            .args(["pull", "--offline", spec])
+            .current_dir(&cwd_trap)
+            .env("HF_HUB_CACHE", &dir)
+            .output()
+            .expect("run crucible pull in cwd with matching dir");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "expected offline cache miss (exit 1), got exit {:?}, stderr={stderr}", out.status.code());
+        assert!(stderr.contains("--offline") && !stderr.contains("invalid model alias"), "stderr={stderr}");
+    }
+
+    // L-R2-1: `crucible setup --dry-run --model bad-alias` validates the alias even when no ROCm is installed.
+    let bad_setup = Command::new(bin)
+        .args(["setup", "--dry-run", "--model", "nonexistent-alias-xyz"])
+        .env("HOME", &dir)
+        .output()
+        .expect("run crucible setup --dry-run --model");
+    assert_eq!(bad_setup.status.code(), Some(2), "stderr={}", String::from_utf8_lossy(&bad_setup.stderr));
 
     let q4 = dir.join("q4-exl3");
     std::fs::create_dir_all(&q4).unwrap();

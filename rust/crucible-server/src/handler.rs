@@ -596,7 +596,7 @@ impl<'s> Handler<'s> {
             structured: s.structured(),
             format_field: format_field.unwrap_or("response_format").to_string(),
             render_strict,
-            call_form: if s.call_form_hy4() { Some("hy4".into()) } else { None },
+            call_form: s.call_form().map(str::to_string),
             allow_numeric_reasoning_effort: s.tokenizer.flag("deepseekv41"),
         })
     }
@@ -754,7 +754,7 @@ impl<'s> Handler<'s> {
         let (kind, body, format_field, render_strict) = if let Some(adapter) = self.adapter.clone() {
             self.api_body = self.read_body()?;
             let mut body = adapter.chat_body(&self.api_body)?;
-            adapter.strict_default(&mut body, service.structured())?;
+            adapter.strict_default(&mut body, service.structured(), service.call_form())?;
             ("chat", body, Some(adapter.format_field()), adapter.render_strict())
         } else if route == "/v1/chat/completions" || route == "/v1/completions" {
             let kind = if route == "/v1/chat/completions" { "chat" } else { "completion" };

@@ -219,6 +219,20 @@ fn settings_round_trip_through_the_asdict_value() {
     assert_eq!(VisionSettings::from_value(&parse("{}")), Ok(VisionSettings::default()));
     assert!(VisionSettings::from_value(&parse(r#"{"max_line_bytes": 1}"#)).is_err());
     assert!(VisionSettings::from_value(&parse(r#"{"max_images": "2"}"#)).is_err());
+    // Regression H4 + L3: explicit downsample_ratio: 0 keeps Qwen family intact; unknown family fields and negative limits fail.
+    assert_eq!(
+        VisionSettings::from_value(&parse(r#"{"family": {"pad": 248056, "unit": 32, "downsample_ratio": 0}}"#)),
+        Ok(VisionSettings::default())
+    );
+    assert_eq!(
+        VisionSettings::from_value(&parse(r#"{"family": {"pad": 248056, "downsample_ratio": 0}}"#)),
+        Ok(VisionSettings::default())
+    );
+    assert!(VisionSettings::from_value(&parse(r#"{"family": {"bogus": 1}}"#)).is_err());
+    assert!(VisionSettings::from_value(&parse(r#"{"max_pixels": -1}"#)).is_err());
+    // Regression H4: huge max_pixels saturates instead of overflowing in decode_bytes.
+    let huge = VisionSettings { max_pixels: i64::MAX, ..VisionSettings::default() };
+    assert!(decode_bytes(b"not-an-image", &huge, 0).is_err());
 }
 
 #[test]

@@ -101,6 +101,54 @@ pub const DEEPSEEKV41_ENGRAM_MAX_NGRAM_SIZE: i64 = 4;
 pub const DEEPSEEKV41_ENGRAM_N_HEADS: i64 = 8;
 pub const DEEPSEEKV41_ENGRAM_HEAD_DIM: i64 = 256;
 
+/// Validated `deepseek_v41_vision` vision tower geometry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeepseekV41VisionConfig {
+    pub num_hidden_layers: i64,
+    pub hidden_size: i64,
+    pub num_attention_heads: i64,
+    pub intermediate_size: i64,
+    pub patch_size: i64,
+    pub downsample_ratio: i64,
+    pub max_image_tokens: i64,
+    pub min_pixels: i64,
+}
+
+impl DeepseekV41VisionConfig {
+    /// Canonical DeepSeek-V4.1-Flash vision tower (`deepseek-ai/DeepSeek-V4.1-Flash-1214`).
+    pub fn flash_41() -> Self {
+        DeepseekV41VisionConfig {
+            num_hidden_layers: 32,
+            hidden_size: 1024,
+            num_attention_heads: 16,
+            intermediate_size: 2816,
+            patch_size: crate::vision::DEEPSEEKV41_PATCH,
+            downsample_ratio: crate::vision::DEEPSEEKV41_DOWNSAMPLE,
+            max_image_tokens: crate::vision::DEEPSEEKV41_MAX_IMAGE_TOKENS,
+            min_pixels: crate::vision::DEEPSEEKV41_MIN_PIXELS,
+        }
+    }
+
+    pub fn patch_dim(&self) -> u64 {
+        3u64.saturating_mul(self.patch_size.max(0) as u64).saturating_mul(self.patch_size.max(0) as u64)
+    }
+
+    pub fn aligner_in_dim(&self) -> u64 {
+        (self.hidden_size.max(0) as u64)
+            .saturating_mul(self.downsample_ratio.max(0) as u64)
+            .saturating_mul(self.downsample_ratio.max(0) as u64)
+    }
+
+    pub fn max_vit_patches(&self) -> u64 {
+        if self.max_image_tokens < 4 || self.downsample_ratio <= 0 {
+            return 0;
+        }
+        ((self.max_image_tokens - 3) as u64)
+            .saturating_mul(self.downsample_ratio as u64)
+            .saturating_mul(self.downsample_ratio as u64)
+    }
+}
+
 /// Validated DeepSeek-V4.1-Flash (`deepseek_v41`) config.json fields used by CLI discovery and 128 GiB UMA memory fit.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeepseekV41Config {
@@ -135,7 +183,9 @@ pub struct DeepseekV41Config {
     pub engram_head_dim: i64,
     pub engram_compressed_vocab_size: i64,
     pub eos_token_ids: Vec<i64>,
+    pub image_token_id: i64,
     pub has_vision: bool,
+    pub vision: Option<DeepseekV41VisionConfig>,
 }
 
 impl DeepseekV41Config {
@@ -180,7 +230,27 @@ impl DeepseekV41Config {
             engram_head_dim: DEEPSEEKV41_ENGRAM_HEAD_DIM,
             engram_compressed_vocab_size: 99_092,
             eos_token_ids: vec![1],
+            image_token_id: crucible_chat::deepseekv41::IMAGE_TOKEN_ID as i64,
             has_vision: with_vision,
+            vision: with_vision.then(DeepseekV41VisionConfig::flash_41),
+        }
+    }
+
+    /// Vision family parameters for this checkpoint (production Flash 4.1 or custom synthetic test config).
+    pub fn vision_family(&self) -> crate::vision::VisionFamily {
+        let Some(v) = &self.vision else {
+            return crate::vision::DEEPSEEKV41_VISION;
+        };
+        crate::vision::VisionFamily {
+            start: self.image_token_id,
+            pad: self.image_token_id,
+            end: self.image_token_id,
+            unit: v.patch_size,
+            min_pixels: v.min_pixels,
+            max_pixels: crate::vision::DEEPSEEKV41_MAX_PIXELS,
+            row_end: true,
+            downsample_ratio: v.downsample_ratio,
+            per_image_max_tokens: v.max_image_tokens,
         }
     }
 
@@ -1660,18 +1730,62 @@ pub fn deepseekv41_config(checkpoint: &Path) -> Result<DeepseekV41Config, String
         Some(_) => return Err("deepseek_v41 quantization_config must be an object or null".into()),
     }
 
-    let has_vision = match config.get("vision_config") {
-        None | Some(Value::Null) => false,
+    let explicit_img_id = text_cfg.get("image_token_id").or_else(|| config.get("image_token_id"));
+    let image_token_id = match explicit_img_id {
+        None | Some(Value::Null) => crucible_chat::deepseekv41::IMAGE_TOKEN_ID as i64,
+        Some(Value::Int(id)) if *id >= 0 && *id < vocab_size => *id,
+        Some(other) => return Err(format!("deepseek_v41 invalid image_token_id: {other:?}")),
+    };
+
+    let vision = match config.get("vision_config") {
+        None | Some(Value::Null) => None,
         Some(Value::Dict(vc)) => {
             match vc.get("model_type") {
                 None | Some(Value::Null) => {}
                 Some(Value::Str(vt)) if vt == DEEPSEEKV41_VISION_MODEL_TYPE => {}
                 Some(other) => return Err(format!("deepseek_v41 unsupported vision_config.model_type: {other:?}")),
             }
-            true
+            let defaults = DeepseekV41VisionConfig::flash_41();
+            let v_layers = require_dsv41_int(vc, "num_hidden_layers", defaults.num_hidden_layers)?;
+            let v_hidden = require_dsv41_int(vc, "hidden_size", defaults.hidden_size)?;
+            let v_heads = require_dsv41_int(vc, "num_attention_heads", defaults.num_attention_heads)?;
+            let v_inter = require_dsv41_int(vc, "intermediate_size", defaults.intermediate_size)?;
+            let v_patch = require_dsv41_int(vc, "patch_size", defaults.patch_size)?;
+            let v_downsample = require_dsv41_int(vc, "downsample_ratio", defaults.downsample_ratio)?;
+            let v_max_tok = require_dsv41_int(vc, "max_image_tokens", defaults.max_image_tokens)?;
+            let v_min_px = require_dsv41_int(vc, "min_pixels", defaults.min_pixels)?;
+            if !(1..=256).contains(&v_layers)
+                || !(1..=16384).contains(&v_hidden)
+                || !(1..=256).contains(&v_heads)
+                || v_hidden % v_heads != 0
+                || (v_hidden / v_heads) > 128
+                || (v_hidden / v_heads) % 4 != 0
+                || !(1..=65536).contains(&v_inter)
+                || !(1..=128).contains(&v_patch)
+                || !(1..=16).contains(&v_downsample)
+                || !(4..=4096).contains(&v_max_tok)
+                || !(1..=16_777_216).contains(&v_min_px)
+                || v_hidden.saturating_mul(v_downsample).saturating_mul(v_downsample) < hidden_size
+            {
+                return Err("deepseek_v41 invalid vision_config geometry".into());
+            }
+            if image_token_id < 0 || image_token_id >= vocab_size {
+                return Err(format!("deepseek_v41 image_token_id {image_token_id} out of vocab range {vocab_size}"));
+            }
+            Some(DeepseekV41VisionConfig {
+                num_hidden_layers: v_layers,
+                hidden_size: v_hidden,
+                num_attention_heads: v_heads,
+                intermediate_size: v_inter,
+                patch_size: v_patch,
+                downsample_ratio: v_downsample,
+                max_image_tokens: v_max_tok,
+                min_pixels: v_min_px,
+            })
         }
         Some(_) => return Err("deepseek_v41 vision_config must be an object or null".into()),
     };
+    let has_vision = vision.is_some();
 
     Ok(DeepseekV41Config {
         hidden_size,
@@ -1705,7 +1819,9 @@ pub fn deepseekv41_config(checkpoint: &Path) -> Result<DeepseekV41Config, String
         engram_head_dim,
         engram_compressed_vocab_size,
         eos_token_ids,
+        image_token_id,
         has_vision,
+        vision,
     })
 }
 
@@ -1787,6 +1903,12 @@ engine does not compare them";
 pub fn tower_fault(checkpoint: &Path) -> Option<&'static str> {
     if is_hy4(checkpoint) {
         return Some(HY4_TOWER_MISSING);
+    }
+    if is_deepseekv41(checkpoint) {
+        return match deepseekv41_config(checkpoint) {
+            Ok(cfg) if cfg.has_vision => None,
+            _ => Some(crate::vision::DEEPSEEKV41_TOWER_MISSING),
+        };
     }
     if checkpoint.join("vision_k6.safetensors").exists() {
         return None;

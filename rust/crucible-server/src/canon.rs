@@ -67,11 +67,29 @@ pub(crate) fn verified(limits: &SamplingLimits, backend: &dyn Backend, tokenizer
         Value::Int(id) if (0..vocab).contains(&id) => Some(id),
         _ => None,
     };
+    let seq = |v: Value| -> Option<Vec<i64>> {
+        let list = v.as_list()?;
+        if !(1..=16).contains(&list.len()) {
+            return None;
+        }
+        list.iter().map(|item| match item {
+            Value::Int(id) if (0..vocab).contains(id) => Some(*id),
+            _ => None,
+        }).collect()
+    };
     let end = marker(tokenizer.think_end_id())?;
     if recipe.tool.is_some() {
-        let start = marker(tokenizer.tool_start_id())?;
-        let stop = marker(tokenizer.tool_end_id())?;
-        if start == stop || start == end {
+        let single = marker(tokenizer.tool_start_id())
+            .zip(marker(tokenizer.tool_end_id()))
+            .filter(|(start, stop)| start != stop && *start != end);
+        let multi = if single.is_none() && limits.tool_sampling_multi {
+            seq(tokenizer.tool_start_ids())
+                .zip(seq(tokenizer.tool_end_ids()))
+                .filter(|(start, stop)| start != stop && start.as_slice() != [end])
+        } else {
+            None
+        };
+        if single.is_none() && multi.is_none() {
             return None;
         }
     }

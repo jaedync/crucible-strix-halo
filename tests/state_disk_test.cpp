@@ -146,6 +146,7 @@ StateDiskOptions Options(const std::string& identity, Logs& logs, const std::str
   // The tier logic is under test, not the host disk: a fixed 1 TiB of free space, whatever the real filesystem holds.
   // A test of the reserve or the full path sets its own free_space after this.
   options.free_space = [] { return uint64_t(1) << 40; };
+  options.nvme_temp_celsius = [] { return std::optional<int>{40}; };
   return options;
 }
 
@@ -2081,6 +2082,111 @@ void QsaKvLayoutStateDiskRoundTrip() {
   }
 }
 
+void ThermalGuard() {
+  // Sysfs parsing: takes max valid millidegree sensor, ignores zero/malformed, handles missing sysfs.
+  const fs::path fake_sysfs = Root() / "fake-sysfs-thermal";
+  fs::remove_all(fake_sysfs);
+  assert(!ReadNvmeTempFromSysfs(fake_sysfs).has_value());
+  const fs::path hdir = fake_sysfs / "class/nvme/nvme0/hwmon/hwmon2";
+  fs::create_directories(hdir);
+  {
+    std::ofstream(hdir / "temp1_input") << "68000\n";
+    std::ofstream(hdir / "temp2_input") << "74500\n";
+    std::ofstream(hdir / "temp3_input") << "0\n";
+    std::ofstream(hdir / "temp4_input") << "notanumber\n";
+  }
+  assert(ReadNvmeTempFromSysfs(fake_sysfs) == std::optional<int>{74});
+  assert(ReadNvmeTempFromSysfs(fake_sysfs, {"nvme0"}) == std::optional<int>{74});
+  assert(!ReadNvmeTempFromSysfs(fake_sysfs, {"nvme9"}).has_value());
+  assert(NvmeControllerName("nvme0n1p2") == "nvme0");
+  assert(NvmeControllerName("nvme0c0n1") == "nvme0");
+  assert(NvmeControllerName("nvme12n1") == "nvme12");
+  assert(NvmeControllerName("sda1").empty());
+  // Non-NVMe backing block device must not false-positive on an unrelated hot NVMe controller (M9 regression).
+  {
+    struct stat st{};
+    if (::stat(fake_sysfs.c_str(), &st) == 0 && major(st.st_dev) != 0) {
+      const std::string dev_key = std::to_string(major(st.st_dev)) + ":" + std::to_string(minor(st.st_dev));
+      const fs::path sata_node = fake_sysfs / "devices/pci0/ata1/block/sda/sda1";
+      fs::create_directories(sata_node);
+      fs::create_directories(fake_sysfs / "dev/block");
+      fs::create_symlink(sata_node, fake_sysfs / "dev/block" / dev_key);
+      // nvme0 is 74 C above, but fake_sysfs resolves to SATA sda1 -> must return nullopt.
+      assert(!ReadNvmeTempCelsius(fake_sysfs, fake_sysfs).has_value());
+    }
+  }
+  fs::remove_all(fake_sysfs);
+
+  // Runtime guard: >= 73 C skips background spills, keeps reads working, caches polls, resumes < 73 C.
+  Logs logs;
+  std::atomic<int> temp_c = 45;
+  std::atomic<int> polls = 0;
+  auto opts = Options("z", logs, "thermal-guard");
+  opts.thermal_pause_celsius = 73;
+  opts.thermal_poll_seconds = 0.05;
+  opts.thermal_log_seconds = 60.0;
+  opts.nvme_temp_celsius = [&] {
+    ++polls;
+    return std::optional<int>{temp_c.load()};
+  };
+  Disk disk(opts);
+  assert(disk.Enabled());
+  const auto policy = Policy();
+  const auto Any = [](const StateMeta&) { return true; };
+
+  // Cool (45 C): first state writes cleanly.
+  const std::vector<int> k1 = {10, 20, 30, 40, 50};
+  const auto s1 = Make(k1, 16384, 1);
+  assert(disk.Spill(k1, policy, false, false, false, s1, *s1).empty());
+  assert(disk.Drain(10.0));
+  assert(disk.Entries() == 1);
+  assert(disk.Stats().written == 1 && disk.Stats().refused_thermal == 0);
+
+  // Wait past cache TTL, then heat to 73 C: spills are skipped, rate-limited notice logged once, reads still work.
+  std::this_thread::sleep_for(std::chrono::milliseconds(70));
+  temp_c = 73;
+  const int polls_before_hot = polls.load();
+  const std::vector<int> k2 = {10, 20, 30, 40, 50, 60};
+  const auto s2 = Make(k2, 16384, 2);
+  assert(disk.Spill(k2, policy, false, false, false, s2, *s2).empty());
+  assert(disk.Drain(10.0));
+  const std::vector<int> k3 = {10, 20, 30, 40, 50, 60, 70};
+  const auto s3 = Make(k3, 16384, 3);
+  assert(disk.Spill(k3, policy, false, false, false, s3, *s3).empty());
+  assert(disk.Drain(10.0));
+  assert(disk.Entries() == 1);
+  assert(disk.Stats().refused_thermal == 2);
+  // Second spill occurred inside the 50 ms cache window so only 1 poll ran.
+  assert(polls.load() == polls_before_hot + 1);
+  {
+    std::lock_guard lock(logs.mutex);
+    int pause_notices = 0;
+    for (const auto& line : logs.lines)
+      if (line.find("state_disk thermal_pause") != std::string::npos) ++pause_notices;
+    assert(pause_notices == 1);
+  }
+  // Reads of already-spilled states stay unaffected while NVMe is hot.
+  const auto meta1 = disk.Best(k1, policy, false, Any);
+  assert(meta1.has_value());
+  for (int i = 0; i < 200; ++i) {
+    const auto st = disk.Stage(*meta1, uint64_t(64) << 20);
+    if (st.state == StageState::Ready) break;
+    assert(st.state == StageState::Reading);
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  const auto ready1 = disk.Ready(k1, policy, false, Any);
+  assert(ready1.snapshot && ready1.snapshot->bytes == s1->bytes);
+  disk.Consume(ready1);
+
+  // Cool back down below 73 C: spills resume cleanly.
+  std::this_thread::sleep_for(std::chrono::milliseconds(70));
+  temp_c = 72;
+  assert(disk.Spill(k2, policy, false, false, false, s2, *s2).empty());
+  assert(disk.Drain(10.0));
+  assert(disk.Entries() == 2);
+  assert(disk.Stats().written == 2 && disk.Stats().refused_thermal == 2);
+}
+
 int main(int argc, char** argv) {
   // `state_disk_test NAME`: one of the review tests alone (a RED run of a test that stops the process).
   if (argc > 1) {
@@ -2133,6 +2239,7 @@ int main(int argc, char** argv) {
   StopEndsAWrite();
   PoolBf16StateDiskRoundTrip();
   QsaKvLayoutStateDiskRoundTrip();
+  ThermalGuard();
   fs::remove_all(Root().parent_path());
   std::puts("state_disk_test passed");
 }

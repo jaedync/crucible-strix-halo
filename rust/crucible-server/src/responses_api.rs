@@ -1013,8 +1013,8 @@ impl Adapter for Responses {
     fn chat_body(&self, body: &Value) -> Result<Value, ApiError> {
         chat_body(body)
     }
-    fn strict_default(&self, body: &mut Value, structured: bool) -> Result<bool, ApiError> {
-        crate::responses_strict::strict_default(body, structured);
+    fn strict_default(&self, body: &mut Value, structured: bool, call_form: Option<&str>) -> Result<bool, ApiError> {
+        crate::responses_strict::strict_default(body, structured, call_form);
         Ok(true)
     }
     fn prompt_request(&self, request: Request, api_body: &Value) -> Result<Request, ApiError> {

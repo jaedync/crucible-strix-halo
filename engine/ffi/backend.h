@@ -14,8 +14,10 @@
 #include <string_view>
 #include <vector>
 
+#include "../runtime/constraint.h"
 #include "../runtime/tenant.h"
 #include "../runtime/sampling.h"
+#include "../serve/logprobs.h"
 #include "crucible_c_api.h"
 
 namespace crucible::ffi {
@@ -78,6 +80,9 @@ struct OpenRequest {
   int lookup = 0, lookup_min = 8;  // Optional batch-v1 prompt lookup.
   bool ablate = false;
   sampling::Phases phases;
+  int top_logprobs = 0;
+  std::optional<ConstraintSpec> constraint;
+  int constraint_from = -1;
 };
 
 struct Event {
@@ -94,6 +99,8 @@ struct Event {
   double capture_seconds = 0, restore_seconds = 0;
   std::string message;  // ERROR events
   size_t slot_device_bytes = 0, slot_checkpoint_bytes = 0;
+  std::vector<TokenLogprob> logprobs;
+  std::optional<ConstraintCounts> constraint_counts;
 };
 
 using Events = std::vector<Event>;

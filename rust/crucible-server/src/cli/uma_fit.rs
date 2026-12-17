@@ -707,8 +707,9 @@ fn recommend_deepseekv41_defaults(
     ckpt: &CheckpointFootprint,
     budget_bytes: u64,
     prefill_rows: i64,
+    include_vision: bool,
 ) -> UmaDefaults {
-    let cfg = ckpt.deepseekv41_config.clone().unwrap_or_else(|| formats::DeepseekV41Config::flash_41(false));
+    let cfg = ckpt.deepseekv41_config.clone().unwrap_or_else(|| formats::DeepseekV41Config::flash_41(include_vision));
     let reserve_mib = match host.class {
         MemoryClass::Full128G | MemoryClass::Unknown => DEEPSEEKV41_RESERVE_MIB_128G,
         MemoryClass::Mid96G | MemoryClass::Small => 6144,
@@ -748,7 +749,7 @@ fn recommend_deepseekv41_defaults(
     };
     for &(streams, ctx, cache_mib) in candidates {
         if ckpt.weights_bytes == 0
-            || memory_fit::deepseekv41_layout_fits_uma(
+            || memory_fit::deepseekv41_layout_fits_uma_with_vision(
                 budget_bytes,
                 ckpt.weights_bytes,
                 reserve_bytes,
@@ -760,6 +761,7 @@ fn recommend_deepseekv41_defaults(
                 cache_mib,
                 prefill_rows,
                 include_mtp,
+                include_vision,
             )
             .is_ok()
         {
@@ -789,7 +791,12 @@ fn recommend_deepseekv41_defaults(
 /// Returns `None` for Hy4 checkpoints (single-slot fixed contract).
 pub fn recommend_defaults(host: &HostMemory, ckpt: &CheckpointFootprint, ple_host: bool) -> Option<UmaDefaults> {
     let moe = MoeFit::resolve(None, None, false);
-    recommend_with_run(host, ckpt, ple_host, memory_fit::GlmRun::from(ckpt.mtp_window != 0), moe)
+    let run = memory_fit::GlmRun {
+        mtp: ckpt.mtp_window != 0,
+        vision: !ckpt.is_deepseekv41,
+        ..memory_fit::GlmRun::default()
+    };
+    recommend_with_run(host, ckpt, ple_host, run, moe)
 }
 
 pub(super) fn recommend_with_run(
@@ -808,7 +815,7 @@ pub(super) fn recommend_with_run(
     let reserve_mib = reserve_mib_for_class(host.class);
     if ckpt.is_deepseekv41 {
         let budget = glm5next_budget_bytes(host)?;
-        return Some(recommend_deepseekv41_defaults(host, ckpt, budget, run.prefill));
+        return Some(recommend_deepseekv41_defaults(host, ckpt, budget, run.prefill, run.vision));
     }
     if ckpt.is_glm5next {
         let budget = glm5next_budget_bytes(host)?;

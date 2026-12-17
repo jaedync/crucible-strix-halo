@@ -2026,13 +2026,18 @@ Dsv41EngramVerifyKernel(const float* x, const __half* w, int in_dim, int hc, int
 
 // Scoring + top-k selection for up to 512 experts per row (384 for V4.1 backbone, 128 for DSpark).
 // scoring_mode: 0 = sqrtsoftplus, 1 = sigmoid, 2 = softmax.
+// denom_k > 0 sets the Eq. 4 per-token alpha_norm denominator rank count Z_k (0 defaults to topk).
 __global__ void __launch_bounds__(256)
 Dsv41MoeGateKernel(const float* __restrict__ logits, const float* __restrict__ bias,
                    const float* __restrict__ bias_vl, const uint8_t* __restrict__ image_mask, int rows, int n_experts,
-                   int topk, float gate_temp, float route_scale, int norm_topk_prob, int scoring_mode,
+                   int topk, int denom_k, float gate_temp, float route_scale, int norm_topk_prob, int scoring_mode,
                    int* __restrict__ out_indices, float* __restrict__ out_weights) {
   const int row = static_cast<int>(blockIdx.x);
-  if (row >= rows || n_experts <= 0 || n_experts > 512 || topk <= 0 || topk > n_experts || !(gate_temp > 0.0f)) return;
+  const int eff_denom = (denom_k > 0) ? denom_k : topk;
+  if (row >= rows || n_experts <= 0 || n_experts > 512 || topk <= 0 || topk > n_experts || eff_denom <= 0 ||
+      eff_denom > n_experts || !(gate_temp > 0.0f)) {
+    return;
+  }
   __shared__ float s_scores[512];
   __shared__ float s_sel[512];
   __shared__ uint8_t s_used[512];
@@ -2098,8 +2103,9 @@ Dsv41MoeGateKernel(const float* __restrict__ logits, const float* __restrict__ b
   int* dst_idx = out_indices + static_cast<size_t>(row) * static_cast<size_t>(topk);
   float* dst_w = out_weights + static_cast<size_t>(row) * static_cast<size_t>(topk);
 
+  const int select_k = (topk > eff_denom) ? topk : eff_denom;
   float wsum = 0.0f;
-  for (int k = 0; k < topk; ++k) {
+  for (int k = 0; k < select_k; ++k) {
     float best_v = -INFINITY;
     int best_e = n_experts;
     for (int e = static_cast<int>(threadIdx.x); e < n_experts; e += 256) {
@@ -2136,12 +2142,14 @@ Dsv41MoeGateKernel(const float* __restrict__ logits, const float* __restrict__ b
         }
       }
       if (ge < n_experts) {
-        dst_idx[k] = ge;
         const float raw_w = s_scores[ge];
-        dst_w[k] = raw_w;
-        wsum += raw_w;
+        if (k < topk) {
+          dst_idx[k] = ge;
+          dst_w[k] = raw_w;
+        }
+        if (k < eff_denom) wsum += raw_w;
         s_used[ge] = 1u;
-      } else {
+      } else if (k < topk) {
         dst_idx[k] = -1;
         dst_w[k] = 0.0f;
       }
@@ -2149,7 +2157,7 @@ Dsv41MoeGateKernel(const float* __restrict__ logits, const float* __restrict__ b
     __syncthreads();
   }
   if (threadIdx.x == 0) {
-    const float inv = (norm_topk_prob && topk > 1) ? (route_scale / (wsum + 1e-20f)) : route_scale;
+    const float inv = norm_topk_prob ? (route_scale / (wsum + 1e-20f)) : route_scale;
     for (int k = 0; k < topk; ++k) dst_w[k] *= inv;
   }
 }

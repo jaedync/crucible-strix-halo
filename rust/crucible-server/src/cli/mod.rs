@@ -5,6 +5,7 @@
 //! (each collaborator is the patched Python name in the test process).
 pub mod api_key;
 pub mod argparse;
+pub mod catalog;
 pub mod defaults;
 pub mod formats;
 mod glm5next_fit;
@@ -23,8 +24,10 @@ pub mod rocm_setup;
 pub mod rpc_startup;
 pub mod run;
 pub mod sd_notify;
+pub mod self_update;
 mod stage_fit;
 pub mod startup;
 pub mod temp_env;
 pub mod uma_fit;
+pub mod update_check;
 pub mod zero_config;

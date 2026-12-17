@@ -117,7 +117,7 @@ pub trait Adapter: Send + Sync {
     fn render_strict(&self) -> bool;
     fn chat_body(&self, body: &Value) -> Result<Value, ApiError>;
     /// The strict default of a tool with none (responses_api.strict_default); false when the API has none.
-    fn strict_default(&self, _body: &mut Value, _structured: bool) -> Result<bool, ApiError> {
+    fn strict_default(&self, _body: &mut Value, _structured: bool, _call_form: Option<&str>) -> Result<bool, ApiError> {
         Ok(false)
     }
     /// The adapter's prompt rule (responses_api.prompt_request).

@@ -1,7 +1,7 @@
 //! Shared HTTPS-only HTTP client (`ureq` 3 + `rustls` + `webpki-roots`, zero OpenSSL) for native Rust downloads:
 //! `mtp_fc_hidden_bf16.safetensors`, Hugging Face Hub checkpoints, and the pinned ROCm runtime wheel ranges.
 use std::io::{Read, Write};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use ureq::config::RedirectAuthHeaders;
 use ureq::Agent;
 
@@ -19,6 +19,50 @@ pub enum ResumeStatus {
     Partial206,
     /// Server returned HTTP 200 (full file from byte 0).
     Full200,
+}
+
+/// Optional transfer controls for streaming downloads (bandwidth cap + live progress callback).
+#[derive(Default)]
+pub struct TransferHooks<'a> {
+    pub limit_rate_bps: Option<u64>,
+    pub on_content_length: Option<&'a mut dyn FnMut(u64)>,
+    pub on_bytes: Option<&'a mut dyn FnMut(u64)>,
+}
+
+/// Parse a user-facing rate limit such as `60`, `60M`, `60MB/s`, `500K`, or `1.5G` into bytes per second.
+/// Bare numbers are interpreted as MB/s (`1_000_000` bytes/s).
+pub fn parse_rate_limit(raw: &str) -> Result<u64, String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return Err("rate limit cannot be empty".into());
+    }
+    let split_at = s
+        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .unwrap_or(s.len());
+    let (num_part, unit_part) = s.split_at(split_at);
+    let value: f64 = num_part
+        .parse()
+        .map_err(|_| format!("invalid rate limit {raw:?}: expected a positive number such as 60 or 60M"))?;
+    if !value.is_finite() || value <= 0.0 {
+        return Err(format!("invalid rate limit {raw:?}: must be greater than zero"));
+    }
+    let unit = unit_part.trim().to_ascii_lowercase();
+    let unit = unit.strip_suffix("/s").unwrap_or(&unit);
+    let mult: f64 = match unit {
+        "" | "m" | "mb" => 1_000_000.0,
+        "mib" => 1_048_576.0,
+        "k" | "kb" => 1_000.0,
+        "kib" => 1_024.0,
+        "g" | "gb" => 1_000_000_000.0,
+        "gib" => 1_073_741_824.0,
+        "b" => 1.0,
+        _ => return Err(format!("unsupported rate limit unit in {raw:?} (use K, M, G, or bare MB/s)")),
+    };
+    let bps = value * mult;
+    if !bps.is_finite() || bps < 1000.0 || bps > (u64::MAX / 2) as f64 {
+        return Err(format!("rate limit {raw:?} is out of range (minimum 1 KB/s)"));
+    }
+    Ok(bps.round() as u64)
 }
 
 /// Extract `(scheme, lowercase_host)` from `url`, rejecting userinfo (`@`) and malformed authorities.
@@ -155,6 +199,30 @@ pub fn stream_to_writer<W: Write>(
     allow_insecure_local: bool,
     writer: &mut W,
 ) -> Result<(u16, u64), String> {
+    stream_to_writer_with(
+        agent,
+        url,
+        max_bytes,
+        byte_range,
+        bearer_token,
+        allow_insecure_local,
+        writer,
+        TransferHooks::default(),
+    )
+}
+
+/// Same as [`stream_to_writer`], with optional rate limiting and byte-progress callback.
+#[allow(clippy::too_many_arguments)]
+pub fn stream_to_writer_with<W: Write>(
+    agent: &Agent,
+    url: &str,
+    max_bytes: u64,
+    byte_range: Option<(u64, u64)>,
+    bearer_token: Option<&str>,
+    allow_insecure_local: bool,
+    writer: &mut W,
+    hooks: TransferHooks<'_>,
+) -> Result<(u16, u64), String> {
     validate_url(url, allow_insecure_local)?;
     let mut req = agent.get(url).header("User-Agent", USER_AGENT);
     if let Some((start, end)) = byte_range {
@@ -181,7 +249,18 @@ pub fn stream_to_writer<W: Write>(
     } else if status != 200 {
         return Err(format!("download failed for {url}: HTTP {status}"));
     }
-    let total = copy_bounded(resp.body_mut().as_reader(), max_bytes, url, writer)?;
+    let mut hooks = hooks;
+    if let Some(cb) = hooks.on_content_length.as_deref_mut() {
+        if let Some(len) = resp
+            .headers()
+            .get("content-length")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<u64>().ok())
+        {
+            cb(len);
+        }
+    }
+    let total = copy_bounded_with(resp.body_mut().as_reader(), max_bytes, url, writer, hooks)?;
     Ok((status, total))
 }
 
@@ -194,6 +273,30 @@ pub fn stream_resumable<W: Write, F: FnOnce(ResumeStatus) -> Result<W, String>>(
     resume_from: u64,
     bearer_token: Option<&str>,
     allow_insecure_local: bool,
+    open_writer: F,
+) -> Result<(ResumeStatus, u64), String> {
+    stream_resumable_with(
+        agent,
+        url,
+        expected_total_size,
+        resume_from,
+        bearer_token,
+        allow_insecure_local,
+        TransferHooks::default(),
+        open_writer,
+    )
+}
+
+/// Same as [`stream_resumable`], with optional bandwidth throttling and live progress callback.
+#[allow(clippy::too_many_arguments)]
+pub fn stream_resumable_with<W: Write, F: FnOnce(ResumeStatus) -> Result<W, String>>(
+    agent: &Agent,
+    url: &str,
+    expected_total_size: u64,
+    resume_from: u64,
+    bearer_token: Option<&str>,
+    allow_insecure_local: bool,
+    hooks: TransferHooks<'_>,
     open_writer: F,
 ) -> Result<(ResumeStatus, u64), String> {
     validate_url(url, allow_insecure_local)?;
@@ -220,14 +323,26 @@ pub fn stream_resumable<W: Write, F: FnOnce(ResumeStatus) -> Result<W, String>>(
         return Err(format!("download failed for {url}: HTTP {status}"));
     };
     let mut writer = open_writer(resume_status)?;
-    let written = copy_bounded(resp.body_mut().as_reader(), max_bytes, url, &mut writer)?;
+    let written = copy_bounded_with(resp.body_mut().as_reader(), max_bytes, url, &mut writer, hooks)?;
     writer.flush().map_err(|e| format!("flush failed for {url}: {e}"))?;
     Ok((resume_status, written))
 }
 
-fn copy_bounded<R: Read, W: Write>(mut reader: R, max_bytes: u64, url: &str, writer: &mut W) -> Result<u64, String> {
-    let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
+fn copy_bounded_with<R: Read, W: Write>(
+    mut reader: R,
+    max_bytes: u64,
+    url: &str,
+    writer: &mut W,
+    mut hooks: TransferHooks<'_>,
+) -> Result<u64, String> {
+    let chunk_size = match hooks.limit_rate_bps {
+        Some(bps) if bps > 0 => (bps / 8).clamp(4096, STREAM_CHUNK_BYTES as u64) as usize,
+        _ => STREAM_CHUNK_BYTES,
+    };
+    let mut buf = vec![0u8; chunk_size];
     let mut total: u64 = 0;
+    let mut window_start = Instant::now();
+    let mut window_bytes: u64 = 0;
     loop {
         let n = reader.read(&mut buf).map_err(|e| format!("read failed for {url}: {e}"))?;
         if n == 0 {
@@ -238,6 +353,24 @@ fn copy_bounded<R: Read, W: Write>(mut reader: R, max_bytes: u64, url: &str, wri
             return Err(format!("response exceeded {max_bytes} bytes for {url}"));
         }
         writer.write_all(&buf[..n]).map_err(|e| format!("write failed for {url}: {e}"))?;
+        if let Some(cb) = hooks.on_bytes.as_deref_mut() {
+            cb(n as u64);
+        }
+        if let Some(bps) = hooks.limit_rate_bps.filter(|&b| b > 0) {
+            // Bounded 1-second pacing window prevents unbounded post-stall bursts.
+            let elapsed = window_start.elapsed();
+            if elapsed >= Duration::from_secs(1) {
+                window_start = Instant::now();
+                window_bytes = n as u64;
+            } else {
+                window_bytes = window_bytes.saturating_add(n as u64);
+            }
+            let target = Duration::from_secs_f64(window_bytes as f64 / bps as f64);
+            let now_elapsed = window_start.elapsed();
+            if target > now_elapsed {
+                std::thread::sleep(target - now_elapsed);
+            }
+        }
     }
     Ok(total)
 }
@@ -276,5 +409,43 @@ mod tests {
         assert!(!url_matches_hf_host("http://huggingface.co/Qwen/x", None));
         assert_eq!(percent_encode_segment("refs/pr/1"), "refs%2Fpr%2F1");
         assert_eq!(percent_encode_segment("a b#c?d%e.bin"), "a%20b%23c%3Fd%25e.bin");
+    }
+
+    #[test]
+    fn parse_rate_limit_handles_bare_mb_units_and_rejects_bad_values() {
+        assert_eq!(parse_rate_limit("60").unwrap(), 60_000_000);
+        assert_eq!(parse_rate_limit("60M").unwrap(), 60_000_000);
+        assert_eq!(parse_rate_limit("60MB/s").unwrap(), 60_000_000);
+        assert_eq!(parse_rate_limit("500K").unwrap(), 500_000);
+        assert_eq!(parse_rate_limit("1K").unwrap(), 1_000);
+        assert_eq!(parse_rate_limit("1KB").unwrap(), 1_000);
+        assert_eq!(parse_rate_limit("1KiB").unwrap(), 1_024);
+        assert_eq!(parse_rate_limit("1.5G").unwrap(), 1_500_000_000);
+        assert_eq!(parse_rate_limit("10MiB").unwrap(), 10 * 1_048_576);
+        for bad in ["", "0", "-10M", "abc", "50X", "100B", "NaN"] {
+            assert!(parse_rate_limit(bad).is_err(), "expected err for {bad:?}");
+        }
+    }
+
+    #[test]
+    fn copy_bounded_with_throttles_bandwidth_and_reports_progress() {
+        let payload = vec![0xABu8; 32 * 1024];
+        let mut out = Vec::new();
+        let mut reported = 0u64;
+        let t0 = Instant::now();
+        let mut cb = |n: u64| reported += n;
+        let written = copy_bounded_with(
+            payload.as_slice(),
+            payload.len() as u64,
+            "https://example.invalid/blob",
+            &mut out,
+            TransferHooks { limit_rate_bps: Some(256 * 1024), on_content_length: None, on_bytes: Some(&mut cb) },
+        )
+        .unwrap();
+        let elapsed = t0.elapsed();
+        assert_eq!(written, payload.len() as u64);
+        assert_eq!(reported, payload.len() as u64);
+        assert_eq!(out, payload);
+        assert!(elapsed >= Duration::from_millis(100), "expected throttle delay, got {elapsed:?}");
     }
 }

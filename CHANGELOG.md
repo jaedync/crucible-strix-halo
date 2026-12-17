@@ -3,6 +3,36 @@
 Releases are numbered `v0.<train>.<fix>`. This file lists the newest release first.
 The same text is in the notes of each release on GitHub.
 
+## v0.45.0 (2026-12-16)
+
+### DeepSeek-V4.1-Flash multimodal vision and image-aware caching
+
+- Added the 32-layer vision tower and 3x3 spatial aligner for `DeepSeek-V4.1-Flash` (`crucible serve --vision`, internal plugin `--vision 1`, `has_vision: true`, zero memory overhead when vision is off).
+- Supported both dense BF16 vision weights (`tekosML/DeepSeek-V4.1-Flash-1214-EXL3-1.60bpw`) and split EXL3 `K=6` vision weights (`turboderp` `1.68 bpw`).
+- Applied per-token MoE router `bias_vl` selection and Engram `DEAD = -1` masking across image spans, including chunks that cross image boundaries.
+- Added image-aware content-digest prefix and conversation caching so follow-up turns resume past earlier images without re-encoding them.
+- Enabled full OpenAI Chat, OpenAI Responses, and Anthropic Messages multimodal inputs plus unified memory accounting for the DeepSeek vision tower (`docs/DEEPSEEK_V41_VISION.md`).
+
+### DeepSeek-V4.1 dynamic thinking MoE routing, DSML phase sampling, logprobs, and structured output
+
+- Added thinking-only dynamic MoE routing (`think_moe_top_k` `1..=32`) and Equation 4 `think_moe_alpha_norm` on `sqrtsoftplus` and `noaux_tc` routers. This includes lossless DSpark rollback and `PhaseTenant` cache isolation.
+- Added allocation-free multi-token KMP DSML phase boundary matching for `tool_sampling` (`tool_sampling_multi: 1`).
+- Added `top_logprobs` (up to `20` entries at `max_tokens: 1, temperature: 0`) and `xgrammar` structured output (`json_object`, `json_schema`, and DSML structural tags) on `libcrucible_deepseekv41.so`.
+- Fixed a zero-length `memcpy` UBSan issue in `engine/runtime/constraint_xgr.cc` and cleared vision slot buffers on constraint dead-end exits.
+
+### Zero-gap CLI onboarding, native self-update, and NVMe thermal spill guard
+
+- Added a curated 12-model catalog (`crucible models`, `crucible list`, and synced `packs.py`) for direct short-alias startup (`crucible serve qwen4`).
+- Added live progress reporting, a `16 GiB` `statvfs` free-space reserve guard, and `--limit-rate` bandwidth caps to `crucible pull`.
+- Added native `12h` GitHub release update checks with interactive TTY prompts and zero-Python SHA-256 verified self-update (`crucible update`, `--check`, and automatic rollback).
+- Added guided multi-family `crucible setup`, conservative automatic `--state-dir` spillover selection, and a `73 C` NVMe sysfs thermal pause for `state_disk.h` background spills.
+- Updated `README.md`, `docs/QUICKSTART.md`, and `docs/UPDATES.md` with the quickstart spotlight and native update flow.
+
+### Wide-mixed K prefill groups
+
+- Grouped wide-mixed fused prefill items by width class (`K6`, `K3..5`, `K7`, `K8`) so packs such as `Vemloir/Qwen3.8-Flash-Next-sc-exl3-4.05bpw` run fused prefill at full speed (PR `#103`, closes `#102`).
+- Added startup detection for non-fuseable `K7`/`K8` groups in `engine/model/flashnext/prefill_wide.h` so `ChoosePrefillRows` selects the safe small-row path at load time.
+
 ## v0.44.33 (2026-12-16)
 
 ### Flash-Next MoE stream-grid decode speedup

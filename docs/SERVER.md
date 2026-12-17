@@ -65,8 +65,8 @@ Each entry has a `capabilities` object. Its booleans describe the loaded engine.
 
 | Field | Meaning |
 | --- | --- |
-| `phase_sampling` | The engine supports separate reasoning and output settings. DeepSeek-V4.1 DSML uses multiple tokens for tool delimiters, so it cannot use `tool_sampling`. |
-| `think_moe_top_k` | The engine accepts an expert count for reasoning. Qwen4 MoE, Flash-Next, GLM-5.3 and Inkling-2 support this option. DeepSeek-V4.1 and dense models use fixed routing. |
+| `phase_sampling` | The engine supports separate reasoning, output, and tool settings (`tool_sampling` includes multi-token DeepSeek-V4.1 DSML delimiters). |
+| `think_moe_top_k` | The engine accepts an expert count (`1..=32`) for reasoning. All five MoE families (Qwen4 MoE, Flash-Next, GLM-5.3, Inkling-2, and DeepSeek-V4.1) support this option. Dense models use fixed routing. |
 | `ablate` | The engine accepts ablation per request (`CRUCIBLE_ABLATE=<file> CRUCIBLE_ABLATE_MODE=request`). |
 | `loop` | The engine accepts loop passes per request (`CRUCIBLE_LOOP_ADAPTER=...,mode=request`). |
 | `canon` | The server has a verified recipe for this family and the engine supports it. In v0.44.31, only `qwen4_moe` (`Qwen4-35B-A3B`) carries a verified phase-sampling and thinking-route (`k=12`, `alpha_norm`) recipe. |
@@ -89,8 +89,8 @@ The `X-Crucible-Adapted` response header and the `crucible_adapted` log entry id
 Each entry reports the known context limit per slot in `max_model_len` and `context_length`.
 Looped IDs use the lower of the slot limit and the loop limit.
 The response also includes `crucible_version`. Use `GET /v1/crucible/version` for the version and the git commit.
-The Rust server accepts `--no-update-check` and `CRUCIBLE_NO_UPDATE_CHECK=1` for compatibility. It checks for updates only on request.
-Run `./crucible update --check` to check GitHub for a newer release (see [Updates](UPDATES.md)).
+By default, interactive CLI runs check GitHub Releases once every 12 hours; pass `--no-update-check`, `--offline`, or `CRUCIBLE_NO_UPDATE_CHECK=1` to disable startup checks.
+Run `build/crucible update --check` or `./crucible update --check` to check GitHub manually (see [Updates](UPDATES.md)).
 
 ### Readiness and load
 
@@ -612,16 +612,15 @@ Tool markers inside reasoning leave the phase unchanged.
 
 Both objects accept `temperature`, `top_k`, `top_p`, `min_p`, `presence_penalty`, `frequency_penalty` and `repetition_penalty`.
 Output inherits omitted fields from the request. Tool calls inherit them from output. All phases use the same seed and penalty history.
-The server returns HTTP 400 for `tool_sampling` if either tool delimiter requires multiple tokens.
-This applies to the DeepSeek-V4.1 DSML template.
+For single-token tool delimiters, the server sends `tool_start_id` and `tool_end_id`. On plugins that advertise `tool_sampling_multi: 1` (such as DeepSeek-V4.1 DSML), the server sends multi-token delimiter sequences and matches them in-stream. On plugins without `tool_sampling_multi: 1`, a multi-token delimiter returns HTTP 400.
 
-Qwen4 MoE, Flash-Next, GLM and Inkling accept `think_moe_top_k` from 1 through the model limit, at most 32.
+All five MoE families (Qwen4 MoE, Flash-Next, GLM, Inkling, and DeepSeek-V4.1) accept `think_moe_top_k` from 1 through the model limit, at most 32.
 With `enable_thinking: true`, the requested count applies to the prompt and reasoning.
 The engine uses the native count for the reasoning close and subsequent tokens.
 With reasoning off, the engine uses the native count from the first prompt token.
 The GLM-5.3-Flash chat template opens `<think>` even with `enable_thinking: false`.
 With `think_moe_alpha_norm: true`, the router divides by the sum for the native expert count instead of the requested count.
-This option requires `think_moe_top_k`. DeepSeek-V4.1 uses six experts and returns HTTP 400 for a routing override.
+This option requires `think_moe_top_k`. Dense models return HTTP 400 for a routing override.
 
 The batch-v1 ready event reports `output_sampling`, `tool_sampling` and `think_moe_top_k_max`.
 The server resolves delimiter IDs from the tokenizer. The worker accepts `think_end_id`, `tool_start_id` and `tool_end_id`.

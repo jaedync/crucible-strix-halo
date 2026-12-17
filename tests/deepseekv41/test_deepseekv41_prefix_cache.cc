@@ -780,6 +780,65 @@ static void TestRandomizedPropertyFuzz(const std::string& ckpt_dir) {
   std::printf("  [OK] TestRandomizedPropertyFuzz (%d verified runs, %d cache hits)\n", total_checked, cache_hits);
 }
 
+static void TestThinkMoePrefixCacheIsolation(const std::string& ckpt_dir) {
+  ScopedExactEnv exact_on("1");
+  LoadConfig lc;
+  lc.checkpoint = ckpt_dir;
+  lc.context = 128;
+  lc.prefill_rows = 8;
+  lc.mtp_window = 32;
+  DeepseekV41HostEngine eng(lc);
+
+  SessionConfig sc;
+  sc.slots = 1;
+  sc.cache_mib = 32;
+  auto sess = eng.CreateSession(sc);
+  auto& dsv = dynamic_cast<DeepseekV41Session&>(*sess);
+
+  const std::vector<int> prompt = {5, 11, 19, 23, 29, 31, 37, 41};
+  OpenRequest r_stock;
+  r_stock.ids = prompt;
+  r_stock.max_tokens = 4;
+  r_stock.default_stop = false;
+  r_stock.temperature = 0.0;
+  r_stock.spec = 5;
+  r_stock.cache_prefix_tokens = 6;
+
+  OpenRequest r_k4 = r_stock;
+  r_k4.phases.in_thinking = true;
+  r_k4.phases.think_end_id = 250;
+  r_k4.phases.think_moe_top_k = 4;
+  r_k4.phases.think_moe_alpha_norm = false;
+
+  OpenRequest r_k4a = r_k4;
+  r_k4a.phases.think_moe_alpha_norm = true;
+
+  // Populate stock cache, then verify routed k=4 and k=4+alpha do NOT hit stock cache (tenant isolation).
+  const RunResult stock1 = RunRequest(dsv, 1, r_stock, true);
+  CHECK(stock1.opened_cached == 0);
+  const RunResult k4_1 = RunRequest(dsv, 2, r_k4, true);
+  CHECK(k4_1.opened_cached == 0);
+  const RunResult k4a_1 = RunRequest(dsv, 3, r_k4a, true);
+  CHECK(k4a_1.opened_cached == 0);
+
+  // Follow-up extending k4's prompt with SAME routing parameters hits the prompt-prefix snapshot at pos=6, NOT a
+  // generated tail, and matches a fresh cold run bit-for-bit!
+  OpenRequest r_k4_branch = r_k4;
+  r_k4_branch.ids.push_back(k4_1.tokens[0]);
+  r_k4_branch.ids.push_back(k4_1.tokens[1]);
+  const RunResult k4_branch = RunRequest(dsv, 4, r_k4_branch, true);
+  CHECK(k4_branch.opened_cached == prompt.size());
+
+  SessionConfig sc_cold;
+  sc_cold.slots = 1;
+  sc_cold.cache_mib = 0;
+  auto cold_sess = eng.CreateSession(sc_cold);
+  auto& cold = dynamic_cast<DeepseekV41Session&>(*cold_sess);
+  const RunResult k4_branch_cold = RunRequest(cold, 1, r_k4_branch, true);
+  CHECK(k4_branch.tokens == k4_branch_cold.tokens);
+  std::printf("  [OK] TestThinkMoePrefixCacheIsolation\n");
+}
+
 int main() {
   const fs::path base = fs::temp_directory_path() / ("crucible_dsv41_pcache_" + std::to_string(::getpid()));
   fs::remove_all(base);
@@ -795,6 +854,7 @@ int main() {
   TestSnapshotCompactRoundTrip(base.string());
   TestHostSessionScenarios(base.string());
   TestServeProtocolTelemetry(base.string());
+  TestThinkMoePrefixCacheIsolation(base.string());
   TestRandomizedPropertyFuzz(base.string());
 
   fs::remove_all(base);

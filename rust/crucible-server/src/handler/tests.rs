@@ -185,6 +185,7 @@ impl Backend for Script {
         crate::traits::SamplingLimits {
             arch: (self.mask & 4 != 0).then(|| "synthetic_matrix".into()),
             tool_sampling: true,
+            tool_sampling_multi: false,
             think_moe_top_k_max: 16,
         }
     }

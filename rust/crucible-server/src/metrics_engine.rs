@@ -9,7 +9,7 @@ pub const PREFIXES: [&str; 3] =
     ["duplicate request field: ", "MTP cache allocation failed: ", "MTP cache initialization failed: "];
 
 /// KNOWN: the engine's fixed serve messages (sorted; generated from server/engine_messages.py v0.42.11).
-pub const KNOWN: [&str; 310] = [
+pub const KNOWN: [&str; 315] = [
     "--dflash is only supported on Qwen4 GPU builds",
     "BindSlotLoopBanks: bank ID out of range",
     "BindSlotLoopBanks: no such stream",
@@ -113,6 +113,7 @@ pub const KNOWN: [&str; 310] = [
     "constraint_vocab: an added token ID is out of range",
     "constraint_vocab: bad vocabulary size or stop token",
     "constraint_vocab: no model vocabulary",
+    "constraint_vocab: reasoning requires </think> token",
     "constraint_vocab: the library refused the vocabulary",
     "constraint_vocab: the tokenizer file does not open",
     "constraint_vocab: the tokenizer file is not JSON",
@@ -187,6 +188,7 @@ pub const KNOWN: [&str; 310] = [
     "model logits have no finite value",
     "mtp-window must be in [0,262144]",
     "mtp_prefix must be in [0,262144]",
+    "multi-token tool delimiters are not supported by this engine",
     "negative token mapping",
     "nested verification pass",
     "no encoder work is pending",
@@ -253,6 +255,7 @@ pub const KNOWN: [&str; 310] = [
     "spec must be in [0,8)",
     "spec step returned no tokens",
     "spec_step needs an active speculative request after prefill",
+    "specify either tool_start_id/tool_end_id or tool_start_ids/tool_end_ids, not both",
     "speculative acceptance returned no tokens",
     "speculative draft state does not match the emitted tokens",
     "speculative proposal does not fit its row cap",
@@ -294,6 +297,8 @@ pub const KNOWN: [&str; 310] = [
     "this worker decodes a speculative request only with spec_step",
     "this worker has no packed verification",
     "token integer exceeds the supported range",
+    "tool token delimiter sequences must have 1 to 16 token IDs",
+    "tool_sampling requires distinct tool delimiter sequences",
     "top_k must be in [0, vocabulary]",
     "top_logprobs must be 0 to 20 and needs max_tokens 1 and temperature 0",
     "top_p must be in [0, 1]",

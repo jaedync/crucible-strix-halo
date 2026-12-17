@@ -226,15 +226,21 @@ add_test(NAME deepseekv41_stream_loader_test COMMAND deepseekv41_stream_loader_t
 
 add_executable(deepseekv41_dspark_test tests/deepseekv41/test_deepseekv41_dspark.cc)
 target_include_directories(deepseekv41_dspark_test PRIVATE "${CMAKE_SOURCE_DIR}")
-target_link_libraries(deepseekv41_dspark_test PRIVATE crucible_host Threads::Threads)
+target_link_libraries(deepseekv41_dspark_test PRIVATE crucible_host crucible_constraint Threads::Threads)
 target_compile_options(deepseekv41_dspark_test PRIVATE -O2 -UNDEBUG)
 add_test(NAME deepseekv41_dspark_test COMMAND deepseekv41_dspark_test)
 
 add_executable(deepseekv41_prefix_cache_test tests/deepseekv41/test_deepseekv41_prefix_cache.cc)
 target_include_directories(deepseekv41_prefix_cache_test PRIVATE "${CMAKE_SOURCE_DIR}")
-target_link_libraries(deepseekv41_prefix_cache_test PRIVATE crucible_host Threads::Threads)
+target_link_libraries(deepseekv41_prefix_cache_test PRIVATE crucible_host crucible_constraint Threads::Threads)
 target_compile_options(deepseekv41_prefix_cache_test PRIVATE -O2 -UNDEBUG)
 add_test(NAME deepseekv41_prefix_cache_test COMMAND deepseekv41_prefix_cache_test)
+
+add_executable(deepseekv41_vision_test tests/deepseekv41/vision_test.cpp)
+target_include_directories(deepseekv41_vision_test PRIVATE "${CMAKE_SOURCE_DIR}")
+target_link_libraries(deepseekv41_vision_test PRIVATE crucible_host crucible_constraint Threads::Threads)
+target_compile_options(deepseekv41_vision_test PRIVATE -O2 -UNDEBUG)
+add_test(NAME deepseekv41_vision_test COMMAND deepseekv41_vision_test)
 
 add_executable(deepseekv41_parity_driver tests/deepseekv41/deepseekv41_parity_driver.cc)
 target_include_directories(deepseekv41_parity_driver PRIVATE "${CMAKE_SOURCE_DIR}")
@@ -702,7 +708,7 @@ add_library(crucible_plugin_deepseekv41_host SHARED
   engine/ffi/deepseekv41_backend.cc
 )
 target_compile_options(crucible_plugin_deepseekv41_host PRIVATE -O2 -g -fPIC -fvisibility=hidden)
-target_link_libraries(crucible_plugin_deepseekv41_host PRIVATE crucible_host Threads::Threads)
+target_link_libraries(crucible_plugin_deepseekv41_host PRIVATE crucible_host crucible_constraint Threads::Threads)
 target_link_options(crucible_plugin_deepseekv41_host PRIVATE
   "-Wl,--version-script=${CMAKE_SOURCE_DIR}/engine/ffi/plugin_v1.map"
 )
@@ -718,8 +724,9 @@ target_link_libraries(deepseekv41_plugin_abi_test PRIVATE ${CMAKE_DL_LIBS})
 add_test(NAME deepseekv41_plugin_abi_test
          COMMAND deepseekv41_plugin_abi_test "$<TARGET_FILE:crucible_plugin_deepseekv41_host>")
 
-add_hip_tu(crucible_deepseekv41_kernels engine/model/deepseekv41/deepseekv41_kernels_tu.hip DEEPSEEKV41_KERNELS_OBJ)
-add_hip_tu(crucible_deepseekv41_ffi     engine/ffi/deepseekv41_ffi.hip                    DEEPSEEKV41_FFI_OBJ)
+add_hip_tu(crucible_deepseekv41_kernels        engine/model/deepseekv41/deepseekv41_kernels_tu.hip        DEEPSEEKV41_KERNELS_OBJ)
+add_hip_tu(crucible_deepseekv41_vision_kernels engine/model/deepseekv41/deepseekv41_vision_kernels_tu.hip DEEPSEEKV41_VISION_KERNELS_OBJ)
+add_hip_tu(crucible_deepseekv41_ffi            engine/ffi/deepseekv41_ffi.hip                             DEEPSEEKV41_FFI_OBJ)
 
 set(CRUCIBLE_PLUGIN_DEEPSEEKV41_SO "${CMAKE_BINARY_DIR}/lib/libcrucible_deepseekv41.so")
 add_custom_command(
@@ -730,17 +737,64 @@ add_custom_command(
           $<TARGET_OBJECTS:crucible_c_api>
           "${DEEPSEEKV41_FFI_OBJ}"
           "${DEEPSEEKV41_KERNELS_OBJ}"
+          "${DEEPSEEKV41_VISION_KERNELS_OBJ}"
           -Wl,--start-group
           "$<TARGET_FILE:crucible_host>"
+          "$<TARGET_FILE:crucible_constraint>"
+          "$<TARGET_FILE:crucible_xgr_core>"
           -Wl,--end-group
           "-Wl,--version-script=${CMAKE_SOURCE_DIR}/engine/ffi/plugin_v1.map"
           ${CRUCIBLE_LINK_RPATH} -pthread
           -o "${CRUCIBLE_PLUGIN_DEEPSEEKV41_SO}"
-  DEPENDS crucible_plugin_v1_deepseekv41_obj crucible_c_api crucible_deepseekv41_ffi crucible_deepseekv41_kernels crucible_host
-          "${DEEPSEEKV41_FFI_OBJ}" "${DEEPSEEKV41_KERNELS_OBJ}"
+  DEPENDS crucible_plugin_v1_deepseekv41_obj crucible_c_api crucible_deepseekv41_ffi
+          crucible_deepseekv41_kernels crucible_deepseekv41_vision_kernels crucible_host
+          crucible_constraint crucible_xgr_core
+          "${DEEPSEEKV41_FFI_OBJ}" "${DEEPSEEKV41_KERNELS_OBJ}" "${DEEPSEEKV41_VISION_KERNELS_OBJ}"
           "${CMAKE_SOURCE_DIR}/engine/ffi/plugin_v1.map"
           $<TARGET_OBJECTS:crucible_plugin_v1_deepseekv41_obj> $<TARGET_OBJECTS:crucible_c_api>
   COMMENT "LINK ${CRUCIBLE_PLUGIN_DEEPSEEKV41_SO} (crucible_plugin_v1 family=deepseekv41)"
   COMMAND_EXPAND_LISTS
 )
 add_custom_target(crucible_plugin_deepseekv41 DEPENDS "${CRUCIBLE_PLUGIN_DEEPSEEKV41_SO}")
+
+add_hip_tu(test_deepseekv41_vision_gpu_obj tests/deepseekv41/test_deepseekv41_vision_gpu.hip TEST_DSV41_VISION_GPU_OBJ)
+set(TEST_DEEPSEEKV41_VISION_GPU_BIN "${CMAKE_BINARY_DIR}/bin/test_deepseekv41_vision_gpu")
+add_custom_command(
+  OUTPUT "${TEST_DEEPSEEKV41_VISION_GPU_BIN}"
+  COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/bin"
+  COMMAND "${HIPCC}" --offload-arch=${GPU_ARCH} --rocm-path=${ROCM_PATH}
+          "${TEST_DSV41_VISION_GPU_OBJ}"
+          "${DEEPSEEKV41_KERNELS_OBJ}"
+          "${DEEPSEEKV41_VISION_KERNELS_OBJ}"
+          -Wl,--start-group
+          "$<TARGET_FILE:crucible_host>"
+          -Wl,--end-group
+          ${CRUCIBLE_LINK_RPATH} -pthread
+          -o "${TEST_DEEPSEEKV41_VISION_GPU_BIN}"
+  DEPENDS test_deepseekv41_vision_gpu_obj crucible_deepseekv41_kernels crucible_deepseekv41_vision_kernels crucible_host
+          "${TEST_DSV41_VISION_GPU_OBJ}" "${DEEPSEEKV41_KERNELS_OBJ}" "${DEEPSEEKV41_VISION_KERNELS_OBJ}"
+  COMMENT "LINK ${TEST_DEEPSEEKV41_VISION_GPU_BIN}"
+  COMMAND_EXPAND_LISTS
+)
+add_custom_target(test_deepseekv41_vision_gpu DEPENDS "${TEST_DEEPSEEKV41_VISION_GPU_BIN}")
+
+add_hip_tu(test_deepseekv41_e2e_synthetic_obj tests/deepseekv41/test_deepseekv41_e2e_synthetic.hip TEST_DSV41_E2E_SYNTH_OBJ)
+set(TEST_DEEPSEEKV41_E2E_SYNTH_BIN "${CMAKE_BINARY_DIR}/bin/test_deepseekv41_e2e_synthetic")
+add_custom_command(
+  OUTPUT "${TEST_DEEPSEEKV41_E2E_SYNTH_BIN}"
+  COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/bin"
+  COMMAND "${HIPCC}" --offload-arch=${GPU_ARCH} --rocm-path=${ROCM_PATH}
+          "${TEST_DSV41_E2E_SYNTH_OBJ}"
+          "${DEEPSEEKV41_KERNELS_OBJ}"
+          "${DEEPSEEKV41_VISION_KERNELS_OBJ}"
+          -Wl,--start-group
+          "$<TARGET_FILE:crucible_host>"
+          -Wl,--end-group
+          ${CRUCIBLE_LINK_RPATH} -ldl -pthread
+          -o "${TEST_DEEPSEEKV41_E2E_SYNTH_BIN}"
+  DEPENDS test_deepseekv41_e2e_synthetic_obj crucible_deepseekv41_kernels crucible_deepseekv41_vision_kernels crucible_host
+          "${TEST_DSV41_E2E_SYNTH_OBJ}" "${DEEPSEEKV41_KERNELS_OBJ}" "${DEEPSEEKV41_VISION_KERNELS_OBJ}"
+  COMMENT "LINK ${TEST_DEEPSEEKV41_E2E_SYNTH_BIN}"
+  COMMAND_EXPAND_LISTS
+)
+add_custom_target(test_deepseekv41_e2e_synthetic DEPENDS "${TEST_DEEPSEEKV41_E2E_SYNTH_BIN}")
