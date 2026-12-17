@@ -81,7 +81,7 @@ Do not redistribute checkpoint shards under the engine's license.
 | Qwen4-35B-A3B | `Qwen/Qwen4-35B-A3B-FP8`, `ProCreations/Qwen4-35B-A3B-EXL3-5.05bpw`, `heni86/Qwen4-35B-A3B-exl3-4.0bpw-hq`, `turboderp/Qwen4-35B-A3B-exl3` | **Apache-2.0** |
 | GLM-5.3-Flash | `turboderp/GLM-5.3-Flash-exl3` (`sc_2.60bpw`), `tekosML/GLM-5.3-Flash-EXL3-91GB` (upstream `zai-org/GLM-5.3-Flash`) | **MIT License** |
 | Qwen3.8-Flash-Next | `turboderp/Qwen3.8-Flash-Next-exl3` (`3.05bpw_h5_ng5`, `4.05bpw_h6_ng6`, `4.18bpw_h6_ng8`) | **Qwen Community License 1.0** |
-| DeepSeek-V4.1-Flash | `turboderp/DeepSeek-V4.1-Flash-1017-exl3` (`1.68bpw`), `tekosML/DeepSeek-V4.1-Flash-1214-EXL3-1.60bpw` | **MIT License** |
+| DeepSeek-V4.1-Flash | `turboderp/DeepSeek-V4.1-Flash-1017-exl3` (`1.68bpw`), `tekosML/DeepSeek-V4.1-Flash-1214-EXL3-1.60bpw`, `vcruz305/DSV4.1-Flash-1214-SAGE-REXL3-1.55bpw`, `Mia-AiLab/DeepSeek-V4.1-Flash-1214-One-DGX-Spark` | **MIT License** |
 | Inkling 2 Mini | `thinkingmachines/Inkling-2-Mini` | **Apache-2.0** |
 | NemoChonk-Nano-95B-A7B-Preview | `mistralai/NemoChonk-Nano-95B-A7B-Preview` | **Mistral 5 Ecosystem Open-Weight License** |
 
@@ -151,6 +151,8 @@ Verified DeepSeek-V4.1-Flash EXL3 packs carry the **MIT License** (`Copyright (c
 |---|---|
 | `turboderp/DeepSeek-V4.1-Flash-1017-exl3` (`1.68bpw`) | `4a72d55980fd56672eec4f9aabdff239fc961a29` |
 | `tekosML/DeepSeek-V4.1-Flash-1214-EXL3-1.60bpw` | `4c50e518102133f3b071141087be2ba2f303ed09` (`4c50e518`) |
+| `vcruz305/DSV4.1-Flash-1214-SAGE-REXL3-1.55bpw` | `943a30c66b391db14b70bf01efdeffde23d45a90` |
+| `Mia-AiLab/DeepSeek-V4.1-Flash-1214-One-DGX-Spark` | `32e2342f` |
 
 Sources checked on 2026-12-14 and 2026-12-15:
 

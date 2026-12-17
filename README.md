@@ -142,5 +142,5 @@ This is research software for one GPU architecture.
 
 The engine uses Apache-2.0 ([LICENSE](LICENSE), [NOTICE](NOTICE)).
 **Model licenses:** Apache-2.0 for Qwen4 and Inkling-2-Mini, MIT for GLM-5.3-Flash and DeepSeek-V4.1-Flash, Qwen Community License 1.0 for Qwen3.8-Flash-Next, and Mistral 5 Ecosystem Open-Weight License for NemoChonk-Nano-95B-A7B-Preview.
-Read [model weight licenses](docs/THIRD_PARTY.md#model-weights) before downloading weights.
-This repository does not include weights.
+Read [model licenses](docs/THIRD_PARTY.md#model-weights) before downloading.
+This repository includes no weights.

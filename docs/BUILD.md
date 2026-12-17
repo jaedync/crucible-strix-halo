@@ -35,10 +35,10 @@ The ISA is the same as with plain `hipcc`. Run `make SPLIT=0` for plain `hipcc`.
 
 Every `hipcc` recipe runs through `tools/hipcc_checked.sh`. `hipcc` exits 0 when the system kills its compiler (for example out of memory). The helper removes the old output first and fails when the compiler leaves no output. The engine recipe also writes `build/engine/crucible.build-info` (commit, clean tree, hash). This record applies to the standalone engine.
 
-On a clean release tag, `make release-engine` builds the Rust server and the five portable plugins (`libcrucible_flashnext.so`, `libcrucible_qwen4.so`, `libcrucible_glm5next.so`, `libcrucible_inkling2.so`, and `libcrucible_deepseekv41.so`).
+On a clean release tag, `make release-engine` builds the Rust server and the six portable plugins (`libcrucible_flashnext.so`, `libcrucible_qwen4.so`, `libcrucible_glm5next.so`, `libcrucible_inkling2.so`, `libcrucible_deepseekv41.so`, and `libcrucible_nemochonk.so`).
 The server build needs static JPEG, zlib and WebP libraries.
 The plugin build uses `tools/build_release_plugins.sh` and a container runtime.
-The packager checks the FlashNext plugin against its build stamp and reads the dependencies of all six files.
+The packager checks the FlashNext plugin against its build stamp and reads the dependencies of all seven files.
 It writes the archive and `SHA256SUMS` to `dist/release-<TAG>/`.
 
 After a kernel change:

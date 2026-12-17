@@ -86,7 +86,7 @@ CMake and Ninja build the plugins:
 - [DeepSeek-V4.1-Flash](DEEPSEEK_V41_DESIGN.md): `libcrucible_deepseekv41.so`
 - [NemoChonk-Nano-95B-A7B](NEMOCHONK_DESIGN.md): `libcrucible_nemochonk.so`
 
-The server uses `config.json` from the mounted model to select the plugin.
+The server uses `config.json` (or `params.json` for NemoChonk) from the mounted model to select the plugin.
 
 These build arguments change the defaults:
 
