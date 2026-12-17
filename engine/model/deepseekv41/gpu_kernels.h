@@ -20,6 +20,7 @@
 #include "gpu_state.h"
 #include "native_kv.h"
 #include "gpu_weights.h"
+#include "prefill_policy.h"
 
 namespace crucible::deepseekv41 {
 
@@ -2449,12 +2450,12 @@ __device__ __forceinline__ void Dsv41Exl3FastGemvBody(const uint32_t* tiles, con
   B64u2 pf2_64;
   auto load_chunk = [&](int cc) {
     const int so = cc * kChunkBytes;
-    pf0 = __builtin_amdgcn_raw_buffer_load_b128(rs, lane * 16, so, 4);
-    pf1 = __builtin_amdgcn_raw_buffer_load_b128(rs, (32 + lane) * 16, so, 4);
+    pf0 = __builtin_amdgcn_raw_buffer_load_b128(rs, lane * 16, so, kDsv41StreamOnceAux);
+    pf1 = __builtin_amdgcn_raw_buffer_load_b128(rs, (32 + lane) * 16, so, kDsv41StreamOnceAux);
     if constexpr (K == 5) {
-      pf2_64 = __builtin_amdgcn_raw_buffer_load_b64(rs, 256 * 4 + lane * 8, so, 4);
+      pf2_64 = __builtin_amdgcn_raw_buffer_load_b64(rs, 256 * 4 + lane * 8, so, kDsv41StreamOnceAux);
     } else if constexpr (K == 6) {
-      pf2_128 = __builtin_amdgcn_raw_buffer_load_b128(rs, (64 + lane) * 16, so, 4);
+      pf2_128 = __builtin_amdgcn_raw_buffer_load_b128(rs, (64 + lane) * 16, so, kDsv41StreamOnceAux);
     }
   };
   auto store_chunk_and_xs = [&](int cc) {
@@ -3004,10 +3005,10 @@ struct Dsv41MoeChunk {
 
   __device__ __forceinline__ void Load(__amdgpu_buffer_rsrc_t rs, int lane, int chunk) {
     const int offset = chunk * lines * 128;
-    if constexpr (lines >= 4) first = __builtin_amdgcn_raw_buffer_load_b128(rs, lane * 16, offset, 4);
+    if constexpr (lines >= 4) first = __builtin_amdgcn_raw_buffer_load_b128(rs, lane * 16, offset, kDsv41StreamOnceAux);
     if constexpr (lines < 4 || lines == 6)
-      pair = __builtin_amdgcn_raw_buffer_load_b64(rs, (lines == 6 ? 512 : 0) + lane * 8, offset, 4);
-    if constexpr (lines % 2) tail = __builtin_amdgcn_raw_buffer_load_b32(rs, (lines - 1) * 128 + lane * 4, offset, 4);
+      pair = __builtin_amdgcn_raw_buffer_load_b64(rs, (lines == 6 ? 512 : 0) + lane * 8, offset, kDsv41StreamOnceAux);
+    if constexpr (lines % 2) tail = __builtin_amdgcn_raw_buffer_load_b32(rs, (lines - 1) * 128 + lane * 4, offset, kDsv41StreamOnceAux);
   }
 
   __device__ __forceinline__ void Store(uint32_t* dst, int lane) const {

@@ -1,4 +1,4 @@
-// Host-visible dispatch rules for DeepSeek-V4.1 prefill kernels. Pure C++20 (standard library only),
+// Host-visible dispatch rules for DeepSeek-V4.1 prefill and decode kernels. Pure C++20 (standard library only),
 // so host tests pin each rule without HIP and the GPU orchestrator reads the same constants.
 #pragma once
 
@@ -33,5 +33,12 @@ constexpr bool Dsv41UsePackedWoA(bool exact_mode, bool grouped, int rows, int wo
   return grouped && !exact_mode && rows >= kDsv41PackedMinRows && Dsv41PackedDenseWidth(wo_a_k) &&
          Dsv41PackedBytesFit(rows, grp_in);
 }
+
+// Cache policy operand (aux) of gfx11 raw buffer loads: bit 1 is slc, bit 2 is dlc.
+// Decode GEMVs (Dsv41Exl3FastGemvBody, Dsv41MoeChunk) read each weight tile once per launch. slc|dlc keeps those
+// tiles out of L2 and the 32 MiB MALL, so activations and KV stay resident (hw-plumb phase 1: 58x more L2 hits
+// and 3.66x to 3.78x hot-set bandwidth). Kernels that share weight tiles across workgroups (every prefill GEMM,
+// and the exact multi-row GEMVs) keep their policy: slc|dlc cost Dsv41DenseK6 41 percent on silicon.
+constexpr int kDsv41StreamOnceAux = 6;
 
 }  // namespace crucible::deepseekv41
