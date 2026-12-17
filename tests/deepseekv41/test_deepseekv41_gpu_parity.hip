@@ -2297,15 +2297,18 @@ static void TestMoeHighGridYBounds(hipStream_t stream) {
   const size_t max_hi = static_cast<size_t>(std::max(kH, kI));
   // 0xFF bytes form quiet NaNs in both FP32 (0xFFFFFFFF) and FP16 (0xFFFF), catching skipped rows >= 65535.
   auto poison_moe = [&]() {
+    const size_t exact_s = ws.moe_exact_slot_cap;
+    const size_t gate_up_b = std::max(total_slots * kI * sizeof(uint16_t), exact_s * kI * sizeof(float));
+    const size_t exp_out_b = std::max(total_slots * kH * sizeof(uint16_t), exact_s * kH * sizeof(float));
     HIP_OK(hipMemsetAsync(d_out_bulk, 0xFF, static_cast<size_t>(kRows) * kH * sizeof(float), stream));
     HIP_OK(hipMemsetAsync(ws.exl3_xh_a, 0xFF, total_slots * max_hi * sizeof(__half), stream));
-    HIP_OK(hipMemsetAsync(ws.exl3_part_a, 0xFF, total_slots * max_hi * sizeof(float), stream));
+    HIP_OK(hipMemsetAsync(ws.exl3_part_a, 0xFF, ws.exl3_part_a_cap * sizeof(float), stream));
     HIP_OK(hipMemsetAsync(ws.exl3_xh_b, 0xFF, total_slots * kH * sizeof(__half), stream));
-    HIP_OK(hipMemsetAsync(ws.exl3_part_b, 0xFF, total_slots * kI * sizeof(float), stream));
-    HIP_OK(hipMemsetAsync(ws.moe_gate, 0xFF, total_slots * kI * sizeof(float), stream));
-    HIP_OK(hipMemsetAsync(ws.moe_up, 0xFF, total_slots * kI * sizeof(float), stream));
-    HIP_OK(hipMemsetAsync(ws.moe_act, 0xFF, total_slots * kI * sizeof(float), stream));
-    HIP_OK(hipMemsetAsync(ws.moe_exp_out, 0xFF, total_slots * kH * sizeof(float), stream));
+    HIP_OK(hipMemsetAsync(ws.exl3_part_b, 0xFF, ws.exl3_part_b_cap * sizeof(float), stream));
+    HIP_OK(hipMemsetAsync(ws.moe_gate, 0xFF, gate_up_b, stream));
+    HIP_OK(hipMemsetAsync(ws.moe_up, 0xFF, gate_up_b, stream));
+    HIP_OK(hipMemsetAsync(ws.moe_act, 0xFF, exact_s * kI * sizeof(float), stream));
+    HIP_OK(hipMemsetAsync(ws.moe_exp_out, 0xFF, exp_out_b, stream));
   };
 
   // Path A: Dense MoE (Dsv41MoeDenseLinearKernel + Dsv41SwigluClampedKernel, total_slots = 69,632 > 65,535).

@@ -270,8 +270,17 @@ void TestLongPrefill1214(bool exact_mode, hipStream_t stream) {
     const auto gl2 = gpu.Forward(prompt, gs2, false, exact_mode, stream);
     CHECK(static_cast<int>(gl.size()) == cfg.geom.vocab_size);
     CHECK(gl.size() == gl2.size() && std::memcmp(gl.data(), gl2.data(), gl.size() * sizeof(float)) == 0);
+    // P1 strip-chunked PHASE_ATTN parity: force 3 strips of 32 rows (on 96-row prefill) and require 0-ULP memcmp == 0!
+    Dsv41DeviceState gs_strip = gpu.CreateState(256, false);
+    const int saved_strip = gpu.Workspace().attn_strip_rows;
+    gpu.Workspace().attn_strip_rows = 32;
+    const auto gl_strip = gpu.Forward(prompt, gs_strip, false, exact_mode, stream);
+    gpu.Workspace().attn_strip_rows = saved_strip;
+    CHECK(gl_strip.size() == gl.size() &&
+          std::memcmp(gl_strip.data(), gl.data(), gl.size() * sizeof(float)) == 0);
     const double cos = Cosine(cl, gl);
-    std::printf("  1214 96-row prefill: cos=%.6f cpu_tok=%d gpu_tok=%d\n", cos, ArgmaxOf(cl), ArgmaxOf(gl));
+    std::printf("  1214 96-row prefill: cos=%.6f cpu_tok=%d gpu_tok=%d strip32_eq=%d\n", cos, ArgmaxOf(cl),
+                ArgmaxOf(gl), std::memcmp(gl_strip.data(), gl.data(), gl.size() * sizeof(float)) == 0 ? 1 : 0);
     CHECK(cos > 0.94);
     CHECK(ArgmaxOf(cl) == ArgmaxOf(gl));
   }

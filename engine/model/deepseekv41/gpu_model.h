@@ -228,13 +228,27 @@ inline void RunDeviceLinear(const Dsv41DeviceLinear& lin, const float* src, int 
     return;
   }
 
+  const bool is_fast_k = (lin.exl3_k == 4 || lin.exl3_k == 5 || lin.exl3_k == 6);
+  const bool can_fast = is_fast_k && (rows <= 6) && ((lin.in_dim & 127) == 0) && ((lin.out_dim & 127) == 0);
+  if (!can_fast && part_cap > 0 && static_cast<size_t>(rows) * static_cast<size_t>(lin.out_dim) > part_cap) {
+    int max_rows = static_cast<int>(part_cap / static_cast<size_t>(lin.out_dim));
+    if (max_rows <= 0) {
+      throw std::invalid_argument("deepseek_v41 gpu: exl3 part_scratch smaller than one output row");
+    }
+    if (max_rows >= 32) max_rows &= ~31;
+    for (int r0 = 0; r0 < rows; r0 += max_rows) {
+      const int rc = std::min(max_rows, rows - r0);
+      RunDeviceLinear(lin, src + static_cast<size_t>(r0) * static_cast<size_t>(lin.in_dim), rc, round_bf16, exact_mode,
+                      xh_scratch, part_scratch, dst + static_cast<size_t>(r0) * static_cast<size_t>(lin.out_dim),
+                      stream, part_cap);
+    }
+    return;
+  }
+
   const int in_blks = rows * (lin.in_dim >> 7);
   hipLaunchKernelGGL(Dsv41Exl3InTransformKernel, dim3(static_cast<unsigned>((in_blks + 7) / 8)), dim3(256), 0, stream,
                      src, lin.in_scale, rows, lin.in_dim, xh_scratch);
   CheckLaunch("Exl3InTransform");
-
-  const bool is_fast_k = (lin.exl3_k == 4 || lin.exl3_k == 5 || lin.exl3_k == 6);
-  const bool can_fast = is_fast_k && (rows <= 6) && ((lin.in_dim & 127) == 0) && ((lin.out_dim & 127) == 0);
   if (can_fast) {
     const int n_blocks = lin.out_dim >> 7;
     const int n_chunks = lin.in_dim >> 7;
@@ -731,7 +745,26 @@ inline void RunDeviceMoeSublayer(const Dsv41DeviceLinear& gate_proj, const float
   const size_t total_slots_sz = static_cast<size_t>(routed_rows) * static_cast<size_t>(topk);
   const size_t offset = static_cast<size_t>(route_skip) * H;
   const float* routed_in = sub_in + offset;
-  const bool need_chunk = (ws.moe_slot_cap > 0u) && (total_slots_sz > ws.moe_slot_cap);
+  // Grouped BF16 prefill uses up to ws.moe_slot_cap and never touches moe_act or exl3_part_a/b.
+  // Non-grouped paths (exact_mode, dense, mixed, or non-grouped EXL3) write FP32 and cap at ws.moe_exact_slot_cap.
+  const bool can_group_all =
+      all_exl3 && !exact_mode && rows > 8 && n_experts <= kDsv41RouteExperts && widths.Grouped() &&
+      (H % 128 == 0) && (I % 128 == 0) &&
+      Dsv41RouteTileCapacity(static_cast<int>(std::min<size_t>(total_slots_sz, static_cast<size_t>(INT_MAX))),
+                             n_experts) <= 65535 &&
+      total_slots_sz * static_cast<size_t>(std::max(H, I)) * sizeof(__half) <= (1ull << 31);
+  size_t effective_slot_cap = ws.moe_slot_cap;
+  if (!can_group_all && ws.moe_exact_slot_cap > 0u) {
+    effective_slot_cap = ws.moe_exact_slot_cap;
+    if (ws.exl3_part_a_cap > 0u) {
+      effective_slot_cap = std::min(effective_slot_cap, ws.exl3_part_a_cap / static_cast<size_t>(std::max(H, I)));
+    }
+    if (ws.exl3_part_b_cap > 0u) {
+      effective_slot_cap = std::min(effective_slot_cap, ws.exl3_part_b_cap / static_cast<size_t>(I));
+    }
+    effective_slot_cap = std::max<size_t>(static_cast<size_t>(topk), effective_slot_cap);
+  }
+  const bool need_chunk = (effective_slot_cap > 0u) && (total_slots_sz > effective_slot_cap);
 
   // 1. Router gate projection across all rows.
   if (prof) prof->StartGpu(stream);
@@ -1121,7 +1154,7 @@ inline void RunDeviceMoeSublayer(const Dsv41DeviceLinear& gate_proj, const float
   if (prof) prof->StartGpu(stream);
   run_shared();
   if (prof) prof->StopGpu(stream, prof->moe_shared_ms);
-  const int chunk_rows = std::max(1, static_cast<int>(ws.moe_slot_cap / static_cast<size_t>(topk)));
+  const int chunk_rows = std::max(1, static_cast<int>(effective_slot_cap / static_cast<size_t>(topk)));
   for (int r0 = 0; r0 < routed_rows; r0 += chunk_rows) {
     const int rc = std::min(chunk_rows, routed_rows - r0);
     if (prof) prof->StartGpu(stream);
@@ -1246,6 +1279,18 @@ class DeepseekV41GpuModel {
     }
     if (rb != nullptr && seqlen > rb->max_steps) {
       throw std::invalid_argument("deepseek_v41 gpu_model: seqlen exceeds rollback buffer capacity");
+    }
+    if (capture_dspark_taps && !cfg.dspark_target_layer_ids.empty()) {
+      bool has_encoder_tap = false;
+      for (int tl : cfg.dspark_target_layer_ids) {
+        if (tl < Dsv41PrefillPlan::kDecoder) has_encoder_tap = true;
+      }
+      const int live_tap_rows =
+          (has_encoder_tap || plan.begin == 0) ? seqlen : (seqlen - plan.Skip(start_pos, seqlen));
+      if (live_tap_rows > ws_.dspark_tap_max_rows) {
+        throw std::invalid_argument(
+            "deepseek_v41 gpu_model: DSpark tap capture rows exceed workspace dspark_tap_max_rows");
+      }
     }
 
     const double wall_t0 = prof_.enabled ? gpu_detail::Dsv41PhaseProfiler::NowMs() : 0.0;
@@ -1491,8 +1536,8 @@ class DeepseekV41GpuModel {
     const int HD = g.head_dim;
     const int RD = g.qk_rope_head_dim;
     const int W = g.sliding_window;
-    if (n_rows > ws_.max_rows) {
-      throw std::invalid_argument("deepseek_v41 gpu_model: DSpark UpdateKv n_rows exceeds workspace max_rows");
+    if (n_rows > ws_.dspark_tap_max_rows) {
+      throw std::invalid_argument("deepseek_v41 gpu_model: DSpark UpdateKv n_rows exceeds workspace dspark_tap_max_rows");
     }
     if (st.mtp_pos + n_rows > st.max_seq_len || st.mtp_pos + n_rows > ws_.max_seq_len) {
       throw std::out_of_range("deepseek_v41 gpu_model: DSpark UpdateKv exceeds max_seq_len");
@@ -1502,7 +1547,7 @@ class DeepseekV41GpuModel {
                        ws_.d_positions, n_rows, st.mtp_pos, 1, 0);
     gpu_detail::CheckLaunch("DsparkSetPos");
 
-    gpu_detail::RunDeviceLinear(w_->dspark.main_proj, ws_.dspark_taps, n_rows, true, exact_mode, ws_.exl3_xh_a,
+    gpu_detail::RunDeviceLinear(w_->dspark.main_proj, ws_.dspark_taps, n_rows, true, exact_mode, ws_.exl3_xh_post,
                                 ws_.exl3_part_a, ws_.dspark_main_x, stream, ws_.exl3_part_a_cap);
     hipLaunchKernelGGL(Dsv41RmsNormKernel, dim3(static_cast<unsigned>(n_rows)), dim3(256), 0, stream, ws_.dspark_main_x,
                        w_->dspark.main_norm, n_rows, H, g.rms_norm_eps, 1, ws_.dspark_main_x);
@@ -1510,16 +1555,17 @@ class DeepseekV41GpuModel {
 
     for (size_t m = 0; m < w_->dspark.layers.size(); ++m) {
       const Dsv41DeviceDsparkLayer& ml = w_->dspark.layers[m];
-      gpu_detail::RunDeviceLinear(ml.wkv, ws_.dspark_main_x, n_rows, true, exact_mode, ws_.exl3_xh_a, ws_.exl3_part_a,
-                                  ws_.cur_win_kv, stream, ws_.exl3_part_a_cap);
-      hipLaunchKernelGGL(Dsv41RmsNormKernel, dim3(static_cast<unsigned>(n_rows)), dim3(256), 0, stream, ws_.cur_win_kv,
-                         ml.kv_norm, n_rows, HD, g.rms_norm_eps, 1, ws_.cur_win_kv);
+      gpu_detail::RunDeviceLinear(ml.wkv, ws_.dspark_main_x, n_rows, true, exact_mode, ws_.exl3_xh_post,
+                                  ws_.exl3_part_a, ws_.cur_win_kv_post, stream, ws_.exl3_part_a_cap);
+      hipLaunchKernelGGL(Dsv41RmsNormKernel, dim3(static_cast<unsigned>(n_rows)), dim3(256), 0, stream,
+                         ws_.cur_win_kv_post, ml.kv_norm, n_rows, HD, g.rms_norm_eps, 1, ws_.cur_win_kv_post);
       gpu_detail::CheckLaunch("DsparkKvNorm");
       hipLaunchKernelGGL(Dsv41RopeAdjacentKernel, dim3(static_cast<unsigned>(n_rows)), dim3(128), 0, stream,
-                         ws_.cur_win_kv, ws_.rope_slide_freqs, ws_.d_positions, n_rows, 1, HD, RD, 0, 1);
+                         ws_.cur_win_kv_post, ws_.rope_slide_freqs, ws_.d_positions, n_rows, 1, HD, RD, 0, 1);
       gpu_detail::CheckLaunch("DsparkKvRope");
       hipLaunchKernelGGL(Dsv41WindowRingWriteKernel, dim3(n_rows), dim3(256), 0, stream,
-                         ws_.cur_win_kv, st.mtp_pos, n_rows, W, HD, st.mtp_window_kv[m], st.native, nullptr, nullptr);
+                         ws_.cur_win_kv_post, st.mtp_pos, n_rows, W, HD, st.mtp_window_kv[m], st.native, nullptr,
+                         nullptr);
       gpu_detail::CheckLaunch("DsparkRingWrite");
     }
     st.mtp_pos += n_rows;
@@ -1666,6 +1712,9 @@ class DeepseekV41GpuModel {
     if (total_rows > ws_.max_rows || total_rows > kDsv41MaxBatchRows) {
       throw std::invalid_argument("deepseek_v41 gpu_model: BatchedForward total_rows exceeds workspace capacity");
     }
+    if (any_taps && total_rows > ws_.dspark_tap_max_rows) {
+      throw std::invalid_argument("deepseek_v41 gpu_model: BatchedForward tap capture exceeds dspark_tap_max_rows");
+    }
 
     // Check whether all slots share identical MoE route; build Dsv41RowMoeRouteArgs if heterogeneous.
     bool uniform_route = true;
@@ -1763,7 +1812,7 @@ class DeepseekV41GpuModel {
           HIP_OK(hipMemcpyWithStream(ws_.engram_emb, host_emb, bytes, hipMemcpyHostToDevice, stream));
         }
         gpu_detail::RunDeviceLinear(dl.engram.wkv, ws_.engram_emb, total_rows, /*round_bf16=*/true, exact_mode,
-                                    ws_.exl3_xh_a, ws_.exl3_part_a, ws_.engram_kv, stream, ws_.exl3_part_a_cap);
+                                    ws_.exl3_xh_engram, ws_.exl3_part_a, ws_.engram_kv, stream, ws_.exl3_part_a_cap);
         hipLaunchKernelGGL(Dsv41EngramGatePackedKernel, dim3(static_cast<unsigned>(total_rows * HC)), dim3(256), 0,
                            stream, h_cur, ws_.engram_kv, dl.engram.q_weight, dl.engram.k_weight, nullptr, total_rows,
                            HC, H, g.rms_norm_eps, /*round_bf16=*/1);
@@ -1852,12 +1901,12 @@ class DeepseekV41GpuModel {
     std::vector<float> flat_logits(static_cast<size_t>(out_rows) * static_cast<size_t>(V), 0.0f);
     const bool single_pass_union =
         (screen_blocks == 0) && (out_rows > ws_.lm_head_max_rows) &&
-        (static_cast<size_t>(out_rows) * static_cast<size_t>(V) * sizeof(float) <= ws_.phase_union_bytes) &&
+        (static_cast<size_t>(out_rows) * static_cast<size_t>(V) * sizeof(float) <= ws_.post_tail_bytes) &&
         (static_cast<size_t>(out_rows) * static_cast<size_t>(V) <= ws_.exl3_part_a_cap);
 
     if (single_pass_union) {
-      auto* dst_union = reinterpret_cast<float*>(ws_.phase_union_base);
-      gpu_detail::RunDeviceLinear(w_->head, head_in, out_rows, /*round_bf16=*/false, exact_mode, ws_.exl3_xh_a,
+      auto* dst_union = reinterpret_cast<float*>(ws_.post_tail_base);
+      gpu_detail::RunDeviceLinear(w_->head, head_in, out_rows, /*round_bf16=*/false, exact_mode, ws_.exl3_xh_post,
                                   ws_.exl3_part_a, dst_union, stream, ws_.exl3_part_a_cap);
       HIP_OK(hipMemcpyWithStream(flat_logits.data(), dst_union, flat_logits.size() * sizeof(float),
                                  hipMemcpyDeviceToHost, stream));
@@ -1871,7 +1920,7 @@ class DeepseekV41GpuModel {
                         stream);
         } else {
           gpu_detail::RunDeviceLinear(w_->head, head_in + static_cast<size_t>(r0) * static_cast<size_t>(H), rc,
-                                      /*round_bf16=*/false, exact_mode, ws_.exl3_xh_a, ws_.exl3_part_a, ws_.logits,
+                                      /*round_bf16=*/false, exact_mode, ws_.exl3_xh_post, ws_.exl3_part_a, ws_.logits,
                                       stream, ws_.exl3_part_a_cap);
         }
         const size_t n_elems = static_cast<size_t>(rc) * static_cast<size_t>(V);
@@ -1914,7 +1963,7 @@ class DeepseekV41GpuModel {
     std::vector<Dsv41GpuDsparkUpdateSlot> active;
     active.reserve(slots.size());
     int total_keep = 0;
-    const int max_tap_rows = std::min(ws_.max_rows, kDsv41MaxBatchRows);
+    const int max_tap_rows = std::min(ws_.dspark_tap_max_rows, kDsv41MaxBatchRows);
     for (const auto& s : slots) {
       if (!s.state || s.n_rows <= 0) continue;
       if (s.tap_row_offset < 0 || s.tap_row_offset > max_tap_rows || s.n_rows > max_tap_rows - s.tap_row_offset) {
@@ -1951,20 +2000,20 @@ class DeepseekV41GpuModel {
             ws_.dspark_taps + static_cast<size_t>(s.tap_row_offset) * static_cast<size_t>(n_taps) * static_cast<size_t>(H);
         hipLaunchKernelGGL(Dsv41SetSeqIntsKernel, dim3(static_cast<unsigned>((s.n_rows + 255) / 256)), dim3(256), 0,
                            stream, ws_.d_positions, s.n_rows, s.state->mtp_pos, 1, 0);
-        gpu_detail::RunDeviceLinear(w_->dspark.main_proj, slot_taps, s.n_rows, true, exact_mode, ws_.exl3_xh_a,
+        gpu_detail::RunDeviceLinear(w_->dspark.main_proj, slot_taps, s.n_rows, true, exact_mode, ws_.exl3_xh_post,
                                     ws_.exl3_part_a, ws_.dspark_main_x, stream, ws_.exl3_part_a_cap);
         hipLaunchKernelGGL(Dsv41RmsNormKernel, dim3(static_cast<unsigned>(s.n_rows)), dim3(256), 0, stream,
                            ws_.dspark_main_x, w_->dspark.main_norm, s.n_rows, H, g.rms_norm_eps, 1, ws_.dspark_main_x);
         for (size_t m = 0; m < w_->dspark.layers.size(); ++m) {
           const Dsv41DeviceDsparkLayer& ml = w_->dspark.layers[m];
-          gpu_detail::RunDeviceLinear(ml.wkv, ws_.dspark_main_x, s.n_rows, true, exact_mode, ws_.exl3_xh_a,
-                                      ws_.exl3_part_a, ws_.cur_win_kv, stream, ws_.exl3_part_a_cap);
+          gpu_detail::RunDeviceLinear(ml.wkv, ws_.dspark_main_x, s.n_rows, true, exact_mode, ws_.exl3_xh_post,
+                                      ws_.exl3_part_a, ws_.cur_win_kv_post, stream, ws_.exl3_part_a_cap);
           hipLaunchKernelGGL(Dsv41RmsNormKernel, dim3(static_cast<unsigned>(s.n_rows)), dim3(256), 0, stream,
-                             ws_.cur_win_kv, ml.kv_norm, s.n_rows, HD, g.rms_norm_eps, 1, ws_.cur_win_kv);
+                             ws_.cur_win_kv_post, ml.kv_norm, s.n_rows, HD, g.rms_norm_eps, 1, ws_.cur_win_kv_post);
           hipLaunchKernelGGL(Dsv41RopeAdjacentKernel, dim3(static_cast<unsigned>(s.n_rows)), dim3(128), 0, stream,
-                             ws_.cur_win_kv, ws_.rope_slide_freqs, ws_.d_positions, s.n_rows, 1, HD, RD, 0, 1);
+                             ws_.cur_win_kv_post, ws_.rope_slide_freqs, ws_.d_positions, s.n_rows, 1, HD, RD, 0, 1);
           hipLaunchKernelGGL(Dsv41WindowRingWriteKernel, dim3(static_cast<unsigned>(s.n_rows)), dim3(256), 0, stream,
-                             ws_.cur_win_kv, s.state->mtp_pos, s.n_rows, W, HD, s.state->mtp_window_kv[m],
+                             ws_.cur_win_kv_post, s.state->mtp_pos, s.n_rows, W, HD, s.state->mtp_window_kv[m],
                              simulate_act_quant_, nullptr, nullptr);
         }
         s.state->mtp_pos += s.n_rows;
@@ -1998,7 +2047,7 @@ class DeepseekV41GpuModel {
                                hipMemcpyHostToDevice, stream));
 
     // 2. Shared main_proj + main_norm + per-layer wkv -> kv_norm -> RoPE -> per-slot ring write.
-    gpu_detail::RunDeviceLinear(w_->dspark.main_proj, ws_.h_a, total_keep, true, exact_mode, ws_.exl3_xh_a,
+    gpu_detail::RunDeviceLinear(w_->dspark.main_proj, ws_.h_a, total_keep, true, exact_mode, ws_.exl3_xh_post,
                                 ws_.exl3_part_a, ws_.dspark_main_x, stream, ws_.exl3_part_a_cap);
     hipLaunchKernelGGL(Dsv41RmsNormKernel, dim3(static_cast<unsigned>(total_keep)), dim3(256), 0, stream,
                        ws_.dspark_main_x, w_->dspark.main_norm, total_keep, H, g.rms_norm_eps, 1, ws_.dspark_main_x);
@@ -2010,16 +2059,16 @@ class DeepseekV41GpuModel {
         wargs.ring[u] = active[static_cast<size_t>(u)].state->mtp_window_kv[m];
         wargs.steps[u] = nullptr;
       }
-      gpu_detail::RunDeviceLinear(ml.wkv, ws_.dspark_main_x, total_keep, true, exact_mode, ws_.exl3_xh_a,
-                                  ws_.exl3_part_a, ws_.cur_win_kv, stream, ws_.exl3_part_a_cap);
+      gpu_detail::RunDeviceLinear(ml.wkv, ws_.dspark_main_x, total_keep, true, exact_mode, ws_.exl3_xh_post,
+                                  ws_.exl3_part_a, ws_.cur_win_kv_post, stream, ws_.exl3_part_a_cap);
       hipLaunchKernelGGL(Dsv41RmsNormKernel, dim3(static_cast<unsigned>(total_keep)), dim3(256), 0, stream,
-                         ws_.cur_win_kv, ml.kv_norm, total_keep, HD, g.rms_norm_eps, 1, ws_.cur_win_kv);
+                         ws_.cur_win_kv_post, ml.kv_norm, total_keep, HD, g.rms_norm_eps, 1, ws_.cur_win_kv_post);
       gpu_detail::CheckLaunch("DsparkBatchedKvNorm");
       hipLaunchKernelGGL(Dsv41RopeAdjacentKernel, dim3(static_cast<unsigned>(total_keep)), dim3(128), 0, stream,
-                         ws_.cur_win_kv, ws_.rope_slide_freqs, ws_.d_positions, total_keep, 1, HD, RD, 0, 1);
+                         ws_.cur_win_kv_post, ws_.rope_slide_freqs, ws_.d_positions, total_keep, 1, HD, RD, 0, 1);
       gpu_detail::CheckLaunch("DsparkBatchedKvRope");
       hipLaunchKernelGGL(Dsv41BatchedWindowRingWriteKernel, dim3(static_cast<unsigned>(total_keep)), dim3(256), 0,
-                         stream, ws_.cur_win_kv, wargs, total_keep, W, HD, simulate_act_quant_, nullptr);
+                         stream, ws_.cur_win_kv_post, wargs, total_keep, W, HD, simulate_act_quant_, nullptr);
       gpu_detail::CheckLaunch("DsparkBatchedRingWrite");
     }
     for (int u = 0; u < U; ++u) {
@@ -2193,17 +2242,17 @@ class DeepseekV41GpuModel {
                                             g.rms_norm_eps, exact_mode, ws_.hc_part, ws_.hc_inv_rms, ws_.attn_pre,
                                             ws_.attn_post, ws_.attn_comb, ws_.sub_in, stream);
 
-        gpu_detail::RunDeviceLinear(ml.wq_a, ws_.sub_in, total_rows, true, exact_mode, ws_.exl3_xh_a, ws_.exl3_part_a,
-                                    ws_.qr, stream, ws_.exl3_part_a_cap);
+        gpu_detail::RunDeviceLinear(ml.wq_a, ws_.sub_in, total_rows, true, exact_mode, ws_.exl3_xh_attn,
+                                    ws_.exl3_part_attn, ws_.qr, stream, ws_.exl3_part_attn_cap);
         hipLaunchKernelGGL(Dsv41RmsNormKernel, dim3(static_cast<unsigned>(total_rows)), dim3(256), 0, stream, ws_.qr,
                            ml.q_norm, total_rows, QL, g.rms_norm_eps, 1, ws_.qr);
-        gpu_detail::RunDeviceLinear(ml.wq_b, ws_.qr, total_rows, true, exact_mode, ws_.exl3_xh_a, ws_.exl3_part_a,
-                                    ws_.q, stream, ws_.exl3_part_a_cap);
+        gpu_detail::RunDeviceLinear(ml.wq_b, ws_.qr, total_rows, true, exact_mode, ws_.exl3_xh_attn, ws_.exl3_part_attn,
+                                    ws_.q, stream, ws_.exl3_part_attn_cap);
         hipLaunchKernelGGL(Dsv41RopeAdjacentKernel, dim3(static_cast<unsigned>(total_rows * NH)), dim3(128), 0, stream,
                            ws_.q, ws_.rope_slide_freqs, ws_.d_positions, total_rows, NH, HD, RD, 0, 1);
 
-        gpu_detail::RunDeviceLinear(ml.wkv, ws_.sub_in, total_rows, true, exact_mode, ws_.exl3_xh_a, ws_.exl3_part_a,
-                                    ws_.cur_win_kv, stream, ws_.exl3_part_a_cap);
+        gpu_detail::RunDeviceLinear(ml.wkv, ws_.sub_in, total_rows, true, exact_mode, ws_.exl3_xh_attn,
+                                    ws_.exl3_part_attn, ws_.cur_win_kv, stream, ws_.exl3_part_attn_cap);
         hipLaunchKernelGGL(Dsv41RmsNormKernel, dim3(static_cast<unsigned>(total_rows)), dim3(256), 0, stream,
                            ws_.cur_win_kv, ml.kv_norm, total_rows, HD, g.rms_norm_eps, 1, ws_.cur_win_kv);
         hipLaunchKernelGGL(Dsv41RopeAdjacentKernel, dim3(static_cast<unsigned>(total_rows)), dim3(128), 0, stream,
@@ -2272,9 +2321,9 @@ class DeepseekV41GpuModel {
                              stream, ws_.attn_o, n_blks);
         }
         gpu_detail::RunWoAGroupsGpu(ml.wo_a_groups, ml.d_wo_a_groups, ml.wo_a_exl3_k, g, total_rows, exact_mode,
-                                    ws_.attn_o, ws_.q, ws_.exl3_part_a, ws_.exl3_part_a_cap, ws_.o_mid, stream);
-        gpu_detail::RunDeviceLinear(ml.wo_b, ws_.o_mid, total_rows, true, exact_mode, ws_.exl3_xh_a, ws_.exl3_part_a,
-                                    ws_.sub_out, stream, ws_.exl3_part_a_cap);
+                                    ws_.attn_o, ws_.q, ws_.exl3_part_attn, ws_.exl3_part_attn_cap, ws_.o_mid, stream);
+        gpu_detail::RunDeviceLinear(ml.wo_b, ws_.o_mid, total_rows, true, exact_mode, ws_.exl3_xh_attn,
+                                    ws_.exl3_part_attn, ws_.sub_out, stream, ws_.exl3_part_attn_cap);
 
         hipLaunchKernelGGL(Dsv41HcPostResKernel, dim3(static_cast<unsigned>(total_rows * HC)), dim3(256), 0, stream,
                            ws_.sub_out, h_cur, ws_.attn_post, ws_.attn_comb, total_rows, HC, H, 1, h_nxt);
@@ -2319,13 +2368,13 @@ class DeepseekV41GpuModel {
       HIP_OK(hipMemcpyWithStream(d_draft_ids, h_init_ids.data(), h_init_ids.size() * sizeof(int), hipMemcpyHostToDevice,
                                  stream));
 
-      // Project shared lm_head across all C_sub * B_blk rows in ONE pass (ws_.logits or dead phase_union),
+      // Project shared lm_head across all C_sub * B_blk rows in ONE pass (ws_.logits or post_tail_base after PHASE_POST),
       // falling back to slot sub-chunks only if a tiny workspace cannot hold all rows simultaneously.
       const size_t total_logits_elems = static_cast<size_t>(total_rows) * static_cast<size_t>(V);
       const bool fit_ws_logits =
           (total_rows <= ws_.lm_head_max_rows) && (total_logits_elems <= ws_.exl3_part_a_cap);
       const bool fit_phase_union =
-          !fit_ws_logits && (total_logits_elems * sizeof(float) <= ws_.phase_union_bytes) &&
+          !fit_ws_logits && (total_logits_elems * sizeof(float) <= ws_.post_tail_bytes) &&
           (total_logits_elems <= ws_.exl3_part_a_cap);
       const bool has_markov =
           (m_rank > 0) && (w_->dspark.markov_w1_f32 != nullptr || w_->dspark.markov_w1_bf16 != nullptr);
@@ -2333,8 +2382,8 @@ class DeepseekV41GpuModel {
       auto run_markov_and_conf = [&](int s_off, int s_cnt, float* logits_buf, float* bias_buf, bool batched_bias) {
         const int s_rows = s_cnt * B_blk;
         gpu_detail::RunDeviceLinear(w_->head, ws_.normed + static_cast<size_t>(s_off * B_blk) * static_cast<size_t>(H),
-                                    s_rows, /*round_bf16=*/false, exact_mode, ws_.exl3_xh_a, ws_.exl3_part_a, logits_buf,
-                                    stream, ws_.exl3_part_a_cap);
+                                    s_rows, /*round_bf16=*/false, exact_mode, ws_.exl3_xh_post, ws_.exl3_part_a,
+                                    logits_buf, stream, ws_.exl3_part_a_cap);
         int* sub_ids = d_draft_ids + static_cast<size_t>(s_off * id_stride);
         const float* sub_collapsed = ws_.collapsed + static_cast<size_t>(s_off * B_blk) * static_cast<size_t>(H);
         float* sub_conf_in = d_conf_in + static_cast<size_t>(s_off * max_k_cap) * static_cast<size_t>(H + m_rank);
@@ -2347,15 +2396,15 @@ class DeepseekV41GpuModel {
                                t, V, m_rank, d_markov_x);
             gpu_detail::CheckLaunch("DsparkBatchedMarkovGather");
             if (batched_bias) {
-              gpu_detail::RunDeviceLinear(w_->dspark.markov_w2, d_markov_x, s_cnt, false, exact_mode, ws_.exl3_xh_a,
+              gpu_detail::RunDeviceLinear(w_->dspark.markov_w2, d_markov_x, s_cnt, false, exact_mode, ws_.exl3_xh_post,
                                           ws_.exl3_part_a, bias_buf, stream, ws_.exl3_part_a_cap);
               step_bias = bias_buf;
             } else {
               for (int sb = 0; sb < s_cnt; ++sb) {
                 gpu_detail::RunDeviceLinear(w_->dspark.markov_w2,
                                             d_markov_x + static_cast<size_t>(sb) * static_cast<size_t>(m_rank), 1,
-                                            false, exact_mode, ws_.exl3_xh_a, ws_.exl3_part_a, ws_.dspark_markov_bias,
-                                            stream, ws_.exl3_part_a_cap);
+                                            false, exact_mode, ws_.exl3_xh_post, ws_.exl3_part_a,
+                                            ws_.dspark_markov_bias, stream, ws_.exl3_part_a_cap);
                 hipLaunchKernelGGL(Dsv41AddBiasArgmaxKernel, dim3(1), dim3(256), 0, stream,
                                    logits_buf + static_cast<size_t>(sb * B_blk + t) * static_cast<size_t>(V),
                                    ws_.dspark_markov_bias, V, sub_ids + sb * id_stride + t + 1, nullptr, 0);
@@ -2378,14 +2427,14 @@ class DeepseekV41GpuModel {
       };
 
       if (fit_ws_logits || fit_phase_union) {
-        float* logits_buf = fit_ws_logits ? ws_.logits : reinterpret_cast<float*>(ws_.phase_union_base);
+        float* logits_buf = fit_ws_logits ? ws_.logits : reinterpret_cast<float*>(ws_.post_tail_base);
         float* bias_buf = nullptr;
         const size_t bias_elems = static_cast<size_t>(C_sub) * static_cast<size_t>(V);
         if (bias_elems <= ws_.exl3_part_a_cap) {
           if (fit_phase_union && C_sub <= ws_.lm_head_max_rows) {
             bias_buf = ws_.logits;
-          } else if (fit_ws_logits && bias_elems * sizeof(float) <= ws_.phase_union_bytes) {
-            bias_buf = reinterpret_cast<float*>(ws_.phase_union_base);
+          } else if (fit_ws_logits && bias_elems * sizeof(float) <= ws_.post_tail_bytes) {
+            bias_buf = reinterpret_cast<float*>(ws_.post_tail_base);
           }
         }
         run_markov_and_conf(0, C_sub, logits_buf, bias_buf, bias_buf != nullptr);
@@ -2396,8 +2445,8 @@ class DeepseekV41GpuModel {
           const int sc = std::min(lm_slots, C_sub - s0);
           float* bias_buf = nullptr;
           const size_t bias_elems = static_cast<size_t>(sc) * static_cast<size_t>(V);
-          if (bias_elems <= ws_.exl3_part_a_cap && bias_elems * sizeof(float) <= ws_.phase_union_bytes) {
-            bias_buf = reinterpret_cast<float*>(ws_.phase_union_base);
+          if (bias_elems <= ws_.exl3_part_a_cap && bias_elems * sizeof(float) <= ws_.post_tail_bytes) {
+            bias_buf = reinterpret_cast<float*>(ws_.post_tail_base);
           }
           run_markov_and_conf(s0, sc, ws_.logits, bias_buf, bias_buf != nullptr);
         }
@@ -2405,8 +2454,8 @@ class DeepseekV41GpuModel {
 
       const int conf_total = C_sub * max_k_cap;
       if (w_->dspark.has_confidence) {
-        gpu_detail::RunDeviceLinear(w_->dspark.confidence_proj, d_conf_in, conf_total, false, exact_mode, ws_.exl3_xh_a,
-                                    ws_.exl3_part_a, d_conf_out, stream, ws_.exl3_part_a_cap);
+        gpu_detail::RunDeviceLinear(w_->dspark.confidence_proj, d_conf_in, conf_total, false, exact_mode,
+                                    ws_.exl3_xh_post, ws_.exl3_part_a, d_conf_out, stream, ws_.exl3_part_a_cap);
         hipLaunchKernelGGL(Dsv41SigmoidInplaceKernel, dim3(static_cast<unsigned>((conf_total + 63) / 64)), dim3(64), 0,
                            stream, d_conf_out, conf_total);
         gpu_detail::CheckLaunch("DsparkBatchedConfSigmoid");
@@ -2540,7 +2589,7 @@ class DeepseekV41GpuModel {
           gpu_detail::CheckLaunch("EngramVerify");
         } else {
           gpu_detail::RunDeviceLinear(dl.engram.wkv, ws_.engram_emb, seqlen, /*round_bf16=*/true, exact_mode,
-                                      ws_.exl3_xh_a, ws_.exl3_part_a, ws_.engram_kv, stream);
+                                      ws_.exl3_xh_engram, ws_.exl3_part_a, ws_.engram_kv, stream, ws_.exl3_part_a_cap);
           hipLaunchKernelGGL(Dsv41EngramGatePackedKernel, dim3(static_cast<unsigned>(seqlen * HC)), dim3(256), 0, stream,
                              h_cur, ws_.engram_kv, dl.engram.q_weight, dl.engram.k_weight, d_eng_ptr, seqlen, HC, H,
                              g.rms_norm_eps, /*round_bf16=*/1);
@@ -2685,8 +2734,8 @@ class DeepseekV41GpuModel {
       return;
     }
     gpu_detail::RunDeviceLinear(w_->head, ws_.normed + static_cast<size_t>(r0) * static_cast<size_t>(H), rc,
-                                /*round_bf16=*/false, exact_mode, ws_.exl3_xh_a, ws_.exl3_part_a, ws_.logits, stream,
-                                ws_.exl3_part_a_cap);
+                                /*round_bf16=*/false, exact_mode, ws_.exl3_xh_post, ws_.exl3_part_a, ws_.logits,
+                                stream, ws_.exl3_part_a_cap);
   }
 
   void RunDraftLayers(const Dsv41DeviceState& st, int k_cap, bool exact_mode, bool capture, hipStream_t stream,
@@ -2728,12 +2777,12 @@ class DeepseekV41GpuModel {
                                           ws_.hc_part, ws_.hc_inv_rms, ws_.attn_pre, ws_.attn_post, ws_.attn_comb,
                                           ws_.sub_in, stream);
 
-      gpu_detail::RunDeviceLinear(ml.wq_a, ws_.sub_in, B_blk, true, exact_mode, ws_.exl3_xh_a, ws_.exl3_part_a, ws_.qr,
-                                  stream, ws_.exl3_part_a_cap);
+      gpu_detail::RunDeviceLinear(ml.wq_a, ws_.sub_in, B_blk, true, exact_mode, ws_.exl3_xh_attn, ws_.exl3_part_attn,
+                                  ws_.qr, stream, ws_.exl3_part_attn_cap);
       hipLaunchKernelGGL(Dsv41RmsNormKernel, dim3(static_cast<unsigned>(B_blk)), dim3(256), 0, stream, ws_.qr,
                          ml.q_norm, B_blk, QL, g.rms_norm_eps, 1, ws_.qr);
-      gpu_detail::RunDeviceLinear(ml.wq_b, ws_.qr, B_blk, true, exact_mode, ws_.exl3_xh_a, ws_.exl3_part_a, ws_.q,
-                                  stream, ws_.exl3_part_a_cap);
+      gpu_detail::RunDeviceLinear(ml.wq_b, ws_.qr, B_blk, true, exact_mode, ws_.exl3_xh_attn, ws_.exl3_part_attn, ws_.q,
+                                  stream, ws_.exl3_part_attn_cap);
       hipLaunchKernelGGL(Dsv41RopeAdjacentKernel, dim3(static_cast<unsigned>(B_blk * NH)), dim3(128), 0, stream, ws_.q,
                          ws_.rope_slide_freqs, ws_.d_positions, B_blk, NH, HD, RD, 0, 1);
 
@@ -2742,8 +2791,8 @@ class DeepseekV41GpuModel {
                            st.mtp_window_kv[m], p0, hist, W, HD, ws_.kv_bank, st.native, positions);
       }
       float* kv_blk = ws_.kv_bank + static_cast<size_t>(hist) * static_cast<size_t>(HD);
-      gpu_detail::RunDeviceLinear(ml.wkv, ws_.sub_in, B_blk, true, exact_mode, ws_.exl3_xh_a, ws_.exl3_part_a, kv_blk,
-                                  stream, ws_.exl3_part_a_cap);
+      gpu_detail::RunDeviceLinear(ml.wkv, ws_.sub_in, B_blk, true, exact_mode, ws_.exl3_xh_attn, ws_.exl3_part_attn,
+                                  kv_blk, stream, ws_.exl3_part_attn_cap);
       hipLaunchKernelGGL(Dsv41RmsNormKernel, dim3(static_cast<unsigned>(B_blk)), dim3(256), 0, stream, kv_blk,
                          ml.kv_norm, B_blk, HD, g.rms_norm_eps, 1, kv_blk);
       hipLaunchKernelGGL(Dsv41RopeAdjacentKernel, dim3(static_cast<unsigned>(B_blk)), dim3(128), 0, stream, kv_blk,
@@ -2771,9 +2820,9 @@ class DeepseekV41GpuModel {
                            stream, ws_.attn_o, n_blks);
       }
       gpu_detail::RunWoAGroupsGpu(ml.wo_a_groups, ml.d_wo_a_groups, ml.wo_a_exl3_k, g, B_blk, exact_mode, ws_.attn_o,
-                                  ws_.q, ws_.exl3_part_a, ws_.exl3_part_a_cap, ws_.o_mid, stream);
-      gpu_detail::RunDeviceLinear(ml.wo_b, ws_.o_mid, B_blk, true, exact_mode, ws_.exl3_xh_a, ws_.exl3_part_a,
-                                  ws_.sub_out, stream, ws_.exl3_part_a_cap);
+                                  ws_.q, ws_.exl3_part_attn, ws_.exl3_part_attn_cap, ws_.o_mid, stream);
+      gpu_detail::RunDeviceLinear(ml.wo_b, ws_.o_mid, B_blk, true, exact_mode, ws_.exl3_xh_attn, ws_.exl3_part_attn,
+                                  ws_.sub_out, stream, ws_.exl3_part_attn_cap);
 
       hipLaunchKernelGGL(Dsv41HcPostResKernel, dim3(static_cast<unsigned>(B_blk * HC)), dim3(256), 0, stream,
                          ws_.sub_out, h_cur, ws_.attn_post, ws_.attn_comb, B_blk, HC, H, 1, h_nxt);
@@ -2823,7 +2872,7 @@ class DeepseekV41GpuModel {
                              ws_.dspark_markov_bias, blocks);
           gpu_detail::CheckLaunch("DsparkBiasBlocks");
         } else {
-          gpu_detail::RunDeviceLinear(w2, ws_.sub_in, 1, false, exact_mode, ws_.exl3_xh_a,
+          gpu_detail::RunDeviceLinear(w2, ws_.sub_in, 1, false, exact_mode, ws_.exl3_xh_post,
                                       ws_.exl3_part_a, ws_.dspark_markov_bias, stream, ws_.exl3_part_a_cap);
         }
         bias_ptr = ws_.dspark_markov_bias;
@@ -2841,7 +2890,7 @@ class DeepseekV41GpuModel {
     }
     if (w_->dspark.has_confidence) {
       gpu_detail::RunDeviceLinear(w_->dspark.confidence_proj, ws_.dspark_conf_in, k_cap, false, exact_mode,
-                                  ws_.exl3_xh_a, ws_.exl3_part_a, ws_.dspark_conf_out, stream);
+                                  ws_.exl3_xh_post, ws_.exl3_part_a, ws_.dspark_conf_out, stream, ws_.exl3_part_a_cap);
       hipLaunchKernelGGL(Dsv41SigmoidInplaceKernel, dim3(static_cast<unsigned>((k_cap + 63) / 64)), dim3(64), 0, stream,
                          ws_.dspark_conf_out, k_cap);
       gpu_detail::CheckLaunch("DsparkConfSigmoid");
@@ -2883,16 +2932,16 @@ class DeepseekV41GpuModel {
         if (ratio == 1) {
           n_new_groups = seqlen;
           first_new_group = start_pos;
-          gpu_detail::RunDeviceLinear(dl.compressor.wkv, ws_.sub_in, seqlen, true, exact_mode, ws_.exl3_xh_a,
-                                      ws_.exl3_part_a, ws_.comp_latents, stream, ws_.exl3_part_a_cap);
+          gpu_detail::RunDeviceLinear(dl.compressor.wkv, ws_.sub_in, seqlen, true, exact_mode, ws_.exl3_xh_attn,
+                                      ws_.exl3_part_attn, ws_.comp_latents, stream, ws_.exl3_part_attn_cap);
           hipLaunchKernelGGL(Dsv41RmsNormKernel, dim3(static_cast<unsigned>(seqlen)), dim3(256), 0, stream,
                              ws_.comp_latents, dl.compressor.norm_weight, seqlen, HD, g.rms_norm_eps, 1,
                              ws_.comp_latents);
         } else {
-          gpu_detail::RunDeviceLinear(dl.compressor.wkv, ws_.sub_in, seqlen, false, exact_mode, ws_.exl3_xh_a,
-                                      ws_.exl3_part_a, ws_.comp_kv_tmp, stream, ws_.exl3_part_a_cap);
-          gpu_detail::RunDeviceLinear(dl.compressor.wgate, ws_.sub_in, seqlen, false, exact_mode, ws_.exl3_xh_a,
-                                      ws_.exl3_part_a, ws_.comp_sc_tmp, stream, ws_.exl3_part_a_cap);
+          gpu_detail::RunDeviceLinear(dl.compressor.wkv, ws_.sub_in, seqlen, false, exact_mode, ws_.exl3_xh_attn,
+                                      ws_.exl3_part_attn, ws_.comp_kv_tmp, stream, ws_.exl3_part_attn_cap);
+          gpu_detail::RunDeviceLinear(dl.compressor.wgate, ws_.sub_in, seqlen, false, exact_mode, ws_.exl3_xh_attn,
+                                      ws_.exl3_part_attn, ws_.comp_sc_tmp, stream, ws_.exl3_part_attn_cap);
           float* kv_st = st.comp_kv_state[static_cast<size_t>(shared_kv_src_slot)];
           float* sc_st = st.comp_score_state[static_cast<size_t>(shared_kv_src_slot)];
           const size_t row_b = static_cast<size_t>(HD) * sizeof(float);
@@ -2983,19 +3032,17 @@ class DeepseekV41GpuModel {
     const double* rope_freqs = (ratio > 0) ? ws_.rope_comp_freqs : ws_.rope_slide_freqs;
     const float attn_scale = 1.0f / std::sqrt(static_cast<float>(HD));
 
-    // 1. Q projection + RoPE and window KV projection + RoPE + FP8 act quant.
+    // 1. Q-LoRA down projection and window KV projection + RoPE + window ring update across all seqlen rows.
+    //    wq_b -> RoPE -> SparseAttn -> InvRoPE -> wo_a runs in strips of ws_.attn_strip_rows (<= 2048) below so
+    //    ws_.q and ws_.attn_o halve at T=4096 while keeping PHASE_ATTN <= PHASE_MOE.
     if (prof_.enabled) prof_.StartGpu(stream);
-    gpu_detail::RunDeviceLinear(dl.wq_a, ws_.sub_in, seqlen, true, exact_mode, ws_.exl3_xh_a, ws_.exl3_part_a, ws_.qr,
-                                stream, ws_.exl3_part_a_cap);
+    gpu_detail::RunDeviceLinear(dl.wq_a, ws_.sub_in, seqlen, true, exact_mode, ws_.exl3_xh_attn, ws_.exl3_part_attn,
+                                ws_.qr, stream, ws_.exl3_part_attn_cap);
     hipLaunchKernelGGL(Dsv41RmsNormKernel, dim3(static_cast<unsigned>(seqlen)), dim3(256), 0, stream, ws_.qr,
                        dl.q_norm, seqlen, QL, g.rms_norm_eps, 1, ws_.qr);
-    gpu_detail::RunDeviceLinear(dl.wq_b, ws_.qr, seqlen, true, exact_mode, ws_.exl3_xh_a, ws_.exl3_part_a, ws_.q,
-                                stream, ws_.exl3_part_a_cap);
-    hipLaunchKernelGGL(Dsv41RopeAdjacentKernel, dim3(static_cast<unsigned>(seqlen * NH)), dim3(128), 0, stream, ws_.q,
-                       rope_freqs, ws_.d_positions, seqlen, NH, HD, RD, 0, 1);
 
-    gpu_detail::RunDeviceLinear(dl.wkv, ws_.sub_in, seqlen, true, exact_mode, ws_.exl3_xh_a, ws_.exl3_part_a,
-                                ws_.cur_win_kv, stream, ws_.exl3_part_a_cap);
+    gpu_detail::RunDeviceLinear(dl.wkv, ws_.sub_in, seqlen, true, exact_mode, ws_.exl3_xh_attn, ws_.exl3_part_attn,
+                                ws_.cur_win_kv, stream, ws_.exl3_part_attn_cap);
     hipLaunchKernelGGL(Dsv41RmsNormKernel, dim3(static_cast<unsigned>(seqlen)), dim3(256), 0, stream, ws_.cur_win_kv,
                        dl.kv_norm, seqlen, HD, g.rms_norm_eps, 1, ws_.cur_win_kv);
     hipLaunchKernelGGL(Dsv41RopeAdjacentKernel, dim3(static_cast<unsigned>(seqlen)), dim3(128), 0, stream,
@@ -3029,7 +3076,7 @@ class DeepseekV41GpuModel {
     const int compress_len = RunCompressedGpu(dl, start_pos, seqlen, exact_mode, st, shared_kv_src_slot,
                                               shared_comp_k, rb, stream, limit, /*keys_only=*/false);
 
-    // 3. Zero-sync on-device attn_idxs build + Split-bank sparse attention (BF16 WMMA or exact) + inv RoPE + wo_a + wo_b.
+    // 3. Zero-sync on-device attn_idxs build across all seqlen rows, then strip-chunked wq_b -> Attn -> wo_a.
     if (prof_.enabled) prof_.StartGpu(stream);
     const int comp_k = (ratio > 0 && compress_len > 0) ? shared_comp_k : 0;
     const int n_topk_total = win_k + comp_k;
@@ -3041,50 +3088,102 @@ class DeepseekV41GpuModel {
     const Dsv41KvBank comp_bank(ratio > 0 && compress_len > 0 ? st.compress_kv[shared_kv_src_slot] : nullptr,
                                 st.native);
     const bool flash = !exact_mode && HD == 512 && (NH % 16) == 0;
-    // Between QKV and wo_a the EXL3 partial buffer has no live values.
     constexpr int max_split_keys = kDeepseekV41Flash.sliding_window + kDeepseekV41Flash.index_topk;
-    if (flash && seqlen == 1 && n_topk_total >= 256 && n_topk_total <= max_split_keys && NH <= 64 &&
-        gpu_detail::SplitAttentionFloats(seqlen, NH, n_topk_total) <= ws_.exl3_part_a_cap) {
-      gpu_detail::RunSplitAttention(ws_.q, win_bank_ptr, win_bank_len, comp_bank, dl.attn_sink, ws_.attn_idxs,
-                                    seqlen, NH, n_topk_total, attn_scale, ws_.exl3_part_a, ws_.attn_o, stream, live_count);
-    } else if (flash && NH % 32 == 0 && seqlen >= 6 && n_topk_total >= 256 && n_topk_total <= max_split_keys) {
-      // Reuse the projection scratch only during attention. Do not
-      // expand a long bank for a short query or during graph replay.
-      const bool stage = !limit && seqlen >= 32 && compress_len <= seqlen * 128;
-      const auto bank = stage ? gpu_detail::StagePrefillKeys(comp_bank, compress_len, ws_.exl3_part_a,
-                                                           ws_.exl3_part_a_cap, stream) : comp_bank;
-      auto launch = [&]<bool Prefill, bool Expanded>() {
-        hipLaunchKernelGGL((Dsv41SparseAttnSplitWmmaKernel<32, Prefill, Expanded>), dim3(NH / 32, seqlen), dim3(512), 0,
-                           stream, ws_.q, win_bank_ptr, win_bank_len, bank, dl.attn_sink, ws_.attn_idxs,
-                           seqlen, NH, HD, n_topk_total, attn_scale, 1, ws_.attn_o, live_count);
-      };
-      if (seqlen <= 8) launch.template operator()<false, false>();
-      else if (bank.native && bank.data) launch.template operator()<true, false>();
-      else launch.template operator()<true, true>();
-      gpu_detail::CheckLaunch("Flash32");
-    } else if (flash) {
-      hipLaunchKernelGGL(Dsv41SparseAttnSplitWmmaKernel<16>,
-                         dim3(static_cast<unsigned>(NH / 16), static_cast<unsigned>(seqlen)), dim3(256), 0, stream,
-                         ws_.q, win_bank_ptr, win_bank_len, comp_bank, dl.attn_sink, ws_.attn_idxs, seqlen, NH, HD,
-                         n_topk_total, attn_scale, 1, ws_.attn_o, live_count);
-      gpu_detail::CheckLaunch("SparseAttnSplitWmma");
-    } else {
-      hipLaunchKernelGGL(Dsv41SparseAttnSplitKernel, dim3(static_cast<unsigned>(seqlen * NH)), dim3(256), 0, stream,
-                         ws_.q, win_bank_ptr, win_bank_len, comp_bank, dl.attn_sink, ws_.attn_idxs, seqlen, NH, HD,
-                         n_topk_total, attn_scale, 1, ws_.attn_o, live_count);
-      gpu_detail::CheckLaunch("SparseAttnSplit");
+    const int strip_cap = std::max(1, ws_.attn_strip_rows);
+    const bool use_flash32 = flash && NH % 32 == 0 && seqlen >= 6 && n_topk_total >= 256 &&
+                             n_topk_total <= max_split_keys;
+    const bool stage = use_flash32 && !limit && seqlen >= 32 && compress_len <= seqlen * 128;
+    // Hoist StagePrefillKeys across strips only when neither wq_b nor wo_a writes exl3_part_attn inside any strip.
+    const bool packed_f16_wqb =
+        dl.wq_b.IsDenseF16() && dl.wq_b.out_dim >= 1024 &&
+        static_cast<size_t>(dl.wq_b.out_dim) * dl.wq_b.in_dim * sizeof(__half) <= (1ull << 31);
+    const bool woa_grouped = dl.wo_a_exl3_k > 0 && dl.d_wo_a_groups && (g.OGroupInDim() & 127) == 0 &&
+                             (g.o_lora_rank & 127) == 0;
+    bool can_hoist_stage = stage;
+    if (can_hoist_stage) {
+      for (int s0 = 0; s0 < seqlen; s0 += strip_cap) {
+        const int sc = std::min(strip_cap, seqlen - s0);
+        const bool wqb_no_part =
+            !dl.wq_b.IsExl3() ||
+            Dsv41UsePackedDense(exact_mode, sc, true, dl.wq_b.exl3_k, packed_f16_wqb, dl.wq_b.in_dim, dl.wq_b.out_dim);
+        const bool woa_no_part = Dsv41UsePackedWoA(exact_mode, woa_grouped, sc, dl.wo_a_exl3_k, g.OGroupInDim());
+        if (!wqb_no_part || !woa_no_part) {
+          can_hoist_stage = false;
+          break;
+        }
+      }
+    }
+    const auto hoisted_bank =
+        can_hoist_stage
+            ? gpu_detail::StagePrefillKeys(comp_bank, compress_len, ws_.exl3_part_attn, ws_.exl3_part_attn_cap, stream)
+            : comp_bank;
+    if (prof_.enabled) prof_.StopGpu(stream, prof_.attn_core_ms);
+
+    const int OT = g.OTotalRank();
+    for (int s0 = 0; s0 < seqlen; s0 += strip_cap) {
+      const int sc = std::min(strip_cap, seqlen - s0);
+      const int* strip_pos = ws_.d_positions + s0;
+      const int* strip_idxs = ws_.attn_idxs + static_cast<size_t>(s0) * static_cast<size_t>(n_topk_total);
+
+      if (prof_.enabled) prof_.StartGpu(stream);
+      gpu_detail::RunDeviceLinear(dl.wq_b, ws_.qr + static_cast<size_t>(s0) * static_cast<size_t>(QL), sc, true,
+                                  exact_mode, ws_.exl3_xh_attn, ws_.exl3_part_attn, ws_.q, stream,
+                                  ws_.exl3_part_attn_cap);
+      hipLaunchKernelGGL(Dsv41RopeAdjacentKernel, dim3(static_cast<unsigned>(sc * NH)), dim3(128), 0, stream, ws_.q,
+                         rope_freqs, strip_pos, sc, NH, HD, RD, 0, 1);
+      if (prof_.enabled) prof_.StopGpu(stream, prof_.attn_qkv_ms);
+
+      if (prof_.enabled) prof_.StartGpu(stream);
+      // Between wq_b and wo_a, exl3_part_attn holds SplitAttention scratch or staged compressed keys.
+      if (flash && seqlen == 1 && n_topk_total >= 256 && n_topk_total <= max_split_keys && NH <= 64 &&
+          gpu_detail::SplitAttentionFloats(sc, NH, n_topk_total) <= ws_.exl3_part_attn_cap) {
+        gpu_detail::RunSplitAttention(ws_.q, win_bank_ptr, win_bank_len, comp_bank, dl.attn_sink, strip_idxs, sc, NH,
+                                      n_topk_total, attn_scale, ws_.exl3_part_attn, ws_.attn_o, stream, live_count);
+      } else if (use_flash32) {
+        const auto bank =
+            can_hoist_stage
+                ? hoisted_bank
+                : (stage ? gpu_detail::StagePrefillKeys(comp_bank, compress_len, ws_.exl3_part_attn,
+                                                        ws_.exl3_part_attn_cap, stream)
+                         : comp_bank);
+        auto launch = [&]<bool Prefill, bool Expanded>() {
+          hipLaunchKernelGGL((Dsv41SparseAttnSplitWmmaKernel<32, Prefill, Expanded>), dim3(NH / 32, sc), dim3(512), 0,
+                             stream, ws_.q, win_bank_ptr, win_bank_len, bank, dl.attn_sink, strip_idxs, sc, NH, HD,
+                             n_topk_total, attn_scale, 1, ws_.attn_o, live_count);
+        };
+        if (seqlen <= 8) launch.template operator()<false, false>();
+        else if (bank.native && bank.data) launch.template operator()<true, false>();
+        else launch.template operator()<true, true>();
+        gpu_detail::CheckLaunch("Flash32");
+      } else if (flash) {
+        hipLaunchKernelGGL(Dsv41SparseAttnSplitWmmaKernel<16>,
+                           dim3(static_cast<unsigned>(NH / 16), static_cast<unsigned>(sc)), dim3(256), 0, stream,
+                           ws_.q, win_bank_ptr, win_bank_len, comp_bank, dl.attn_sink, strip_idxs, sc, NH, HD,
+                           n_topk_total, attn_scale, 1, ws_.attn_o, live_count);
+        gpu_detail::CheckLaunch("SparseAttnSplitWmma");
+      } else {
+        hipLaunchKernelGGL(Dsv41SparseAttnSplitKernel, dim3(static_cast<unsigned>(sc * NH)), dim3(256), 0, stream,
+                           ws_.q, win_bank_ptr, win_bank_len, comp_bank, dl.attn_sink, strip_idxs, sc, NH, HD,
+                           n_topk_total, attn_scale, 1, ws_.attn_o, live_count);
+        gpu_detail::CheckLaunch("SparseAttnSplit");
+      }
+
+      hipLaunchKernelGGL(Dsv41RopeAdjacentKernel, dim3(static_cast<unsigned>(sc * NH)), dim3(128), 0, stream,
+                         ws_.attn_o, rope_freqs, strip_pos, sc, NH, HD, RD, 1, 1);
+      gpu_detail::CheckLaunch("AttnInvRope");
+      if (prof_.enabled) prof_.StopGpu(stream, prof_.attn_core_ms);
+
+      if (prof_.enabled) prof_.StartGpu(stream);
+      gpu_detail::RunWoAGroupsGpu(dl.wo_a_groups, dl.d_wo_a_groups, dl.wo_a_exl3_k, g, sc, exact_mode, ws_.attn_o,
+                                  ws_.q, ws_.exl3_part_attn, ws_.exl3_part_attn_cap,
+                                  ws_.o_mid + static_cast<size_t>(s0) * static_cast<size_t>(OT), stream,
+                                  simulate_act_quant_);
+      if (prof_.enabled) prof_.StopGpu(stream, prof_.attn_out_ms);
     }
 
-    hipLaunchKernelGGL(Dsv41RopeAdjacentKernel, dim3(static_cast<unsigned>(seqlen * NH)), dim3(128), 0, stream,
-                       ws_.attn_o, rope_freqs, ws_.d_positions, seqlen, NH, HD, RD, 1, 1);
-    gpu_detail::CheckLaunch("AttnInvRope");
-
-    if (prof_.enabled) prof_.StopGpu(stream, prof_.attn_core_ms);
     if (prof_.enabled) prof_.StartGpu(stream);
-    gpu_detail::RunWoAGroupsGpu(dl.wo_a_groups, dl.d_wo_a_groups, dl.wo_a_exl3_k, g, seqlen, exact_mode, ws_.attn_o,
-                                ws_.q, ws_.exl3_part_a, ws_.exl3_part_a_cap, ws_.o_mid, stream, simulate_act_quant_);
-    gpu_detail::RunDeviceLinear(dl.wo_b, ws_.o_mid, seqlen, true, exact_mode, ws_.exl3_xh_a, ws_.exl3_part_a,
-                                ws_.sub_out, stream, ws_.exl3_part_a_cap);
+    gpu_detail::RunDeviceLinear(dl.wo_b, ws_.o_mid, seqlen, true, exact_mode, ws_.exl3_xh_attn, ws_.exl3_part_attn,
+                                ws_.sub_out, stream, ws_.exl3_part_attn_cap);
     if (prof_.enabled) prof_.StopGpu(stream, prof_.attn_out_ms);
   }
 
@@ -3105,8 +3204,8 @@ class DeepseekV41GpuModel {
     // 1. Append new index keys if this layer owns k_cache.
     if (prof_.enabled) prof_.StartGpu(stream);
     if (dl.indexer.owns_k && n_new_groups > 0) {
-      gpu_detail::RunDeviceLinear(dl.indexer.wk, ws_.comp_latents, n_new_groups, true, exact_mode, ws_.exl3_xh_a,
-                                  ws_.exl3_part_a, ws_.idx_k_tmp, stream, ws_.exl3_part_a_cap);
+      gpu_detail::RunDeviceLinear(dl.indexer.wk, ws_.comp_latents, n_new_groups, true, exact_mode, ws_.exl3_xh_attn,
+                                  ws_.exl3_part_attn, ws_.idx_k_tmp, stream, ws_.exl3_part_attn_cap);
       hipLaunchKernelGGL(Dsv41RmsNormKernel, dim3(static_cast<unsigned>(n_new_groups)), dim3(256), 0, stream,
                          ws_.idx_k_tmp, dl.indexer.k_norm, n_new_groups, IHD, g.rms_norm_eps, 1, ws_.idx_k_tmp);
       hipLaunchKernelGGL(Dsv41SetSeqIntsKernel, dim3(static_cast<unsigned>((n_new_groups + 255) / 256)), dim3(256), 0,
@@ -3123,8 +3222,8 @@ class DeepseekV41GpuModel {
     }
 
     // 2. Project indexer queries & head weights, apply RoPE + FP4 g32 UE8M0 quant.
-    gpu_detail::RunDeviceLinear(dl.indexer.wq_b, ws_.qr, seqlen, true, exact_mode, ws_.exl3_xh_a, ws_.exl3_part_a,
-                                ws_.idx_q, stream, ws_.exl3_part_a_cap);
+    gpu_detail::RunDeviceLinear(dl.indexer.wq_b, ws_.qr, seqlen, true, exact_mode, ws_.exl3_xh_attn, ws_.exl3_part_attn,
+                                ws_.idx_q, stream, ws_.exl3_part_attn_cap);
     hipLaunchKernelGGL(Dsv41RopeAdjacentKernel, dim3(static_cast<unsigned>(seqlen * INH)), dim3(128), 0, stream,
                        ws_.idx_q, ws_.rope_comp_freqs, ws_.d_positions, seqlen, INH, IHD, RD, 0, 1);
     gpu_detail::CheckLaunch("IndexerQRope");
@@ -3135,8 +3234,8 @@ class DeepseekV41GpuModel {
                          ws_.idx_q, total_el, 32, /*scale_e4m3=*/0);
       gpu_detail::CheckLaunch("IndexerQFp4");
     }
-    gpu_detail::RunDeviceLinear(dl.indexer.weights_proj, ws_.sub_in, seqlen, true, exact_mode, ws_.exl3_xh_a,
-                                ws_.exl3_part_a, ws_.idx_head_w, stream, ws_.exl3_part_a_cap);
+    gpu_detail::RunDeviceLinear(dl.indexer.weights_proj, ws_.sub_in, seqlen, true, exact_mode, ws_.exl3_xh_attn,
+                                ws_.exl3_part_attn, ws_.idx_head_w, stream, ws_.exl3_part_attn_cap);
 
     hipLaunchKernelGGL(Dsv41SetSeqIntsKernel, dim3(static_cast<unsigned>((seqlen + 255) / 256)), dim3(256), 0, stream,
                        ws_.d_comp_lens, seqlen, start_pos, ratio, 1, positions);
@@ -3166,11 +3265,11 @@ class DeepseekV41GpuModel {
       const auto* queries = ws_.idx_q + static_cast<size_t>(r0) * INH * IHD;
       const auto* weights = ws_.idx_head_w + static_cast<size_t>(r0) * INH;
       const Dsv41KvBank keys(st.index_k[kv_src_slot], st.native);
-      // The partial buffer is free after projecting the head weights.
+      // The PHASE_ATTN partial buffer (280 MiB at T >= 2048) is free after projecting the head weights.
       if (!exact_mode && simulate_act_quant_ && INH == 32 && IHD == 128 &&
-          gpu_detail::UseByteIndex(seqlen, rc, end_comp, ws_.exl3_part_a_cap)) {
+          gpu_detail::UseByteIndex(seqlen, rc, end_comp, ws_.exl3_part_attn_cap)) {
         gpu_detail::RunByteIndex(queries, weights, keys, ws_.d_comp_lens + r0, d_cand_ptr, rc, end_comp,
-                                 w_scale, ws_.exl3_part_a, ws_.idx_scores, stream);
+                                 w_scale, ws_.exl3_part_attn, ws_.idx_scores, stream);
       } else if (INH == 32 && IHD == 128 && (rc > 1 || end_comp >= 2048)) {
         hipLaunchKernelGGL(Dsv41TiledIndexKernel, dim3((end_comp + 7) / 8, rc), dim3(256), 0, stream,
                            queries, weights, keys, ws_.d_comp_lens + r0, d_cand_ptr, end_comp, w_scale, ws_.idx_scores);
@@ -3249,17 +3348,17 @@ class DeepseekV41GpuModel {
         }
       }
       if (ratio == 1) {
-        gpu_detail::RunDeviceLinear(dl.compressor.wkv, ws_.sub_in, total_rows, true, exact_mode, ws_.exl3_xh_a,
-                                    ws_.exl3_part_a, ws_.comp_latents, stream, ws_.exl3_part_a_cap);
+        gpu_detail::RunDeviceLinear(dl.compressor.wkv, ws_.sub_in, total_rows, true, exact_mode, ws_.exl3_xh_attn,
+                                    ws_.exl3_part_attn, ws_.comp_latents, stream, ws_.exl3_part_attn_cap);
         hipLaunchKernelGGL(Dsv41RmsNormKernel, dim3(static_cast<unsigned>(total_rows)), dim3(256), 0, stream,
                            ws_.comp_latents, dl.compressor.norm_weight, total_rows, HD, g.rms_norm_eps, 1,
                            ws_.comp_latents);
         gpu_detail::CheckLaunch("BatchedCompNormR1");
       } else {
-        gpu_detail::RunDeviceLinear(dl.compressor.wkv, ws_.sub_in, total_rows, false, exact_mode, ws_.exl3_xh_a,
-                                    ws_.exl3_part_a, ws_.comp_kv_tmp, stream, ws_.exl3_part_a_cap);
-        gpu_detail::RunDeviceLinear(dl.compressor.wgate, ws_.sub_in, total_rows, false, exact_mode, ws_.exl3_xh_a,
-                                    ws_.exl3_part_a, ws_.comp_sc_tmp, stream, ws_.exl3_part_a_cap);
+        gpu_detail::RunDeviceLinear(dl.compressor.wkv, ws_.sub_in, total_rows, false, exact_mode, ws_.exl3_xh_attn,
+                                    ws_.exl3_part_attn, ws_.comp_kv_tmp, stream, ws_.exl3_part_attn_cap);
+        gpu_detail::RunDeviceLinear(dl.compressor.wgate, ws_.sub_in, total_rows, false, exact_mode, ws_.exl3_xh_attn,
+                                    ws_.exl3_part_attn, ws_.comp_sc_tmp, stream, ws_.exl3_part_attn_cap);
         hipLaunchKernelGGL(Dsv41BatchedCompressorStepKernel, dim3(static_cast<unsigned>(C)), dim3(256), 0, stream,
                            ws_.comp_kv_tmp, ws_.comp_sc_tmp, dl.compressor.norm_weight, cargs, C, ratio, HD,
                            g.rms_norm_eps, 1, ws_.comp_latents);
@@ -3299,8 +3398,8 @@ class DeepseekV41GpuModel {
 
     // 1. Append new index keys for all completed groups across all C slots in one pass.
     if (dl.indexer.owns_k && total_new_groups > 0) {
-      gpu_detail::RunDeviceLinear(dl.indexer.wk, ws_.comp_latents, total_new_groups, true, exact_mode, ws_.exl3_xh_a,
-                                  ws_.exl3_part_a, ws_.idx_k_tmp, stream, ws_.exl3_part_a_cap);
+      gpu_detail::RunDeviceLinear(dl.indexer.wk, ws_.comp_latents, total_new_groups, true, exact_mode, ws_.exl3_xh_attn,
+                                  ws_.exl3_part_attn, ws_.idx_k_tmp, stream, ws_.exl3_part_attn_cap);
       hipLaunchKernelGGL(Dsv41RmsNormKernel, dim3(static_cast<unsigned>(total_new_groups)), dim3(256), 0, stream,
                          ws_.idx_k_tmp, dl.indexer.k_norm, total_new_groups, IHD, g.rms_norm_eps, 1, ws_.idx_k_tmp);
       hipLaunchKernelGGL(Dsv41RopeAdjacentKernel, dim3(static_cast<unsigned>(total_new_groups)), dim3(128), 0, stream,
@@ -3321,8 +3420,8 @@ class DeepseekV41GpuModel {
     }
 
     // 2. Shared indexer query & head-weight projections across all total_rows.
-    gpu_detail::RunDeviceLinear(dl.indexer.wq_b, ws_.qr, total_rows, true, exact_mode, ws_.exl3_xh_a, ws_.exl3_part_a,
-                                ws_.idx_q, stream, ws_.exl3_part_a_cap);
+    gpu_detail::RunDeviceLinear(dl.indexer.wq_b, ws_.qr, total_rows, true, exact_mode, ws_.exl3_xh_attn,
+                                ws_.exl3_part_attn, ws_.idx_q, stream, ws_.exl3_part_attn_cap);
     hipLaunchKernelGGL(Dsv41RopeAdjacentKernel, dim3(static_cast<unsigned>(total_rows * INH)), dim3(128), 0, stream,
                        ws_.idx_q, ws_.rope_comp_freqs, ws_.d_positions, total_rows, INH, IHD, RD, 0, 1);
     gpu_detail::CheckLaunch("BatchedIdxQRope");
@@ -3333,8 +3432,8 @@ class DeepseekV41GpuModel {
                          ws_.idx_q, total_el, 32, /*scale_e4m3=*/0);
       gpu_detail::CheckLaunch("BatchedIdxQFp4");
     }
-    gpu_detail::RunDeviceLinear(dl.indexer.weights_proj, ws_.sub_in, total_rows, true, exact_mode, ws_.exl3_xh_a,
-                                ws_.exl3_part_a, ws_.idx_head_w, stream, ws_.exl3_part_a_cap);
+    gpu_detail::RunDeviceLinear(dl.indexer.weights_proj, ws_.sub_in, total_rows, true, exact_mode, ws_.exl3_xh_attn,
+                                ws_.exl3_part_attn, ws_.idx_head_w, stream, ws_.exl3_part_attn_cap);
 
     std::vector<int> comp_lens(static_cast<size_t>(total_rows));
     for (int b = 0; b < C; ++b) {
@@ -3378,9 +3477,9 @@ class DeepseekV41GpuModel {
         const auto* queries = ws_.idx_q + static_cast<size_t>(r0) * static_cast<size_t>(INH * IHD);
         const auto* weights = ws_.idx_head_w + static_cast<size_t>(r0) * static_cast<size_t>(INH);
         if (!exact_mode && simulate_act_quant_ && INH == 32 && IHD == 128 &&
-            gpu_detail::UseByteIndex(row_cnt[b], rc, end_comp, ws_.exl3_part_a_cap)) {
+            gpu_detail::UseByteIndex(row_cnt[b], rc, end_comp, ws_.exl3_part_attn_cap)) {
           gpu_detail::RunByteIndex(queries, weights, keys, ws_.d_comp_lens + r0, d_cand_ptr, rc, end_comp, w_scale,
-                                   ws_.exl3_part_a, ws_.idx_scores, stream);
+                                   ws_.exl3_part_attn, ws_.idx_scores, stream);
         } else if (INH == 32 && IHD == 128 && (rc > 1 || end_comp >= 2048)) {
           hipLaunchKernelGGL(Dsv41TiledIndexKernel, dim3((end_comp + 7) / 8, rc), dim3(256), 0, stream, queries,
                              weights, keys, ws_.d_comp_lens + r0, d_cand_ptr, end_comp, w_scale, ws_.idx_scores);
@@ -3424,18 +3523,21 @@ class DeepseekV41GpuModel {
     const double* rope_freqs = (ratio > 0) ? ws_.rope_comp_freqs : ws_.rope_slide_freqs;
     const float attn_scale = 1.0f / std::sqrt(static_cast<float>(HD));
 
+    if (total_rows > ws_.attn_strip_rows) {
+      throw std::invalid_argument("deepseek_v41 gpu_model: RunBatchedAttentionLayerGpu exceeds attn_strip_rows");
+    }
     // 1. Shared Q + window KV projections & RoPE across all total_rows.
-    gpu_detail::RunDeviceLinear(dl.wq_a, ws_.sub_in, total_rows, true, exact_mode, ws_.exl3_xh_a, ws_.exl3_part_a,
-                                ws_.qr, stream, ws_.exl3_part_a_cap);
+    gpu_detail::RunDeviceLinear(dl.wq_a, ws_.sub_in, total_rows, true, exact_mode, ws_.exl3_xh_attn,
+                                ws_.exl3_part_attn, ws_.qr, stream, ws_.exl3_part_attn_cap);
     hipLaunchKernelGGL(Dsv41RmsNormKernel, dim3(static_cast<unsigned>(total_rows)), dim3(256), 0, stream, ws_.qr,
                        dl.q_norm, total_rows, QL, g.rms_norm_eps, 1, ws_.qr);
-    gpu_detail::RunDeviceLinear(dl.wq_b, ws_.qr, total_rows, true, exact_mode, ws_.exl3_xh_a, ws_.exl3_part_a, ws_.q,
-                                stream, ws_.exl3_part_a_cap);
+    gpu_detail::RunDeviceLinear(dl.wq_b, ws_.qr, total_rows, true, exact_mode, ws_.exl3_xh_attn, ws_.exl3_part_attn,
+                                ws_.q, stream, ws_.exl3_part_attn_cap);
     hipLaunchKernelGGL(Dsv41RopeAdjacentKernel, dim3(static_cast<unsigned>(total_rows * NH)), dim3(128), 0, stream,
                        ws_.q, rope_freqs, ws_.d_positions, total_rows, NH, HD, RD, 0, 1);
 
-    gpu_detail::RunDeviceLinear(dl.wkv, ws_.sub_in, total_rows, true, exact_mode, ws_.exl3_xh_a, ws_.exl3_part_a,
-                                ws_.cur_win_kv, stream, ws_.exl3_part_a_cap);
+    gpu_detail::RunDeviceLinear(dl.wkv, ws_.sub_in, total_rows, true, exact_mode, ws_.exl3_xh_attn, ws_.exl3_part_attn,
+                                ws_.cur_win_kv, stream, ws_.exl3_part_attn_cap);
     hipLaunchKernelGGL(Dsv41RmsNormKernel, dim3(static_cast<unsigned>(total_rows)), dim3(256), 0, stream,
                        ws_.cur_win_kv, dl.kv_norm, total_rows, HD, g.rms_norm_eps, 1, ws_.cur_win_kv);
     hipLaunchKernelGGL(Dsv41RopeAdjacentKernel, dim3(static_cast<unsigned>(total_rows)), dim3(128), 0, stream,
@@ -3526,9 +3628,9 @@ class DeepseekV41GpuModel {
       gpu_detail::CheckLaunch("BatchedBuildAttnIdxs");
 
       if (flash && total_rows <= 4 && max_n_topk >= 256 && max_n_topk <= max_split_keys && NH <= 64 &&
-          gpu_detail::SplitAttentionFloats(total_rows, NH, max_n_topk) <= ws_.exl3_part_a_cap) {
+          gpu_detail::SplitAttentionFloats(total_rows, NH, max_n_topk) <= ws_.exl3_part_attn_cap) {
         gpu_detail::RunBatchedSplitAttention(ws_.q, dead_h_nxt, aargs, simulate_act_quant_, dl.attn_sink, ws_.attn_idxs,
-                                             total_rows, NH, max_n_topk, attn_scale, ws_.exl3_part_a, ws_.attn_o,
+                                             total_rows, NH, max_n_topk, attn_scale, ws_.exl3_part_attn, ws_.attn_o,
                                              stream);
       } else if (flash && NH % 32 == 0 && total_rows >= 6 && max_n_topk >= 256 && max_n_topk <= max_split_keys) {
         hipLaunchKernelGGL(Dsv41BatchedSparseAttnSplitWmmaKernel<32>,
@@ -3602,9 +3704,10 @@ class DeepseekV41GpuModel {
                        ws_.attn_o, rope_freqs, ws_.d_positions, total_rows, NH, HD, RD, 1, 1);
     gpu_detail::CheckLaunch("BatchedAttnInvRope");
     gpu_detail::RunWoAGroupsGpu(dl.wo_a_groups, dl.d_wo_a_groups, dl.wo_a_exl3_k, g, total_rows, exact_mode, ws_.attn_o,
-                                ws_.q, ws_.exl3_part_a, ws_.exl3_part_a_cap, ws_.o_mid, stream, simulate_act_quant_);
-    gpu_detail::RunDeviceLinear(dl.wo_b, ws_.o_mid, total_rows, true, exact_mode, ws_.exl3_xh_a, ws_.exl3_part_a,
-                                ws_.sub_out, stream, ws_.exl3_part_a_cap);
+                                ws_.q, ws_.exl3_part_attn, ws_.exl3_part_attn_cap, ws_.o_mid, stream,
+                                simulate_act_quant_);
+    gpu_detail::RunDeviceLinear(dl.wo_b, ws_.o_mid, total_rows, true, exact_mode, ws_.exl3_xh_attn, ws_.exl3_part_attn,
+                                ws_.sub_out, stream, ws_.exl3_part_attn_cap);
   }
 
   const Dsv41DeviceWeights* w_ = nullptr;

@@ -254,6 +254,12 @@ target_link_libraries(deepseekv41_vision_test PRIVATE crucible_host crucible_con
 target_compile_options(deepseekv41_vision_test PRIVATE -O2 -UNDEBUG)
 add_test(NAME deepseekv41_vision_test COMMAND deepseekv41_vision_test)
 
+# v0.45.2 aliased workspace layout and live-range disjointness proof (arena_plan.h).
+add_executable(deepseekv41_arena_aliasing_test tests/deepseekv41/test_deepseekv41_arena_aliasing.cc)
+target_include_directories(deepseekv41_arena_aliasing_test PRIVATE "${CMAKE_SOURCE_DIR}")
+target_compile_options(deepseekv41_arena_aliasing_test PRIVATE -O2 -UNDEBUG)
+add_test(NAME deepseekv41_arena_aliasing_test COMMAND deepseekv41_arena_aliasing_test)
+
 # v0.45.2 prefill dispatch rules (prefill_policy.h).
 add_executable(deepseekv41_prefill_policy_test tests/deepseekv41/test_deepseekv41_prefill_policy.cc)
 target_include_directories(deepseekv41_prefill_policy_test PRIVATE "${CMAKE_SOURCE_DIR}")

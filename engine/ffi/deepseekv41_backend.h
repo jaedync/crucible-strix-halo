@@ -1773,7 +1773,8 @@ class DeepseekV41HostEngine final : public EngineBackend {
     }
     info_.vocab = cfg_.geom.vocab_size;
     info_.context = req_ctx;
-    info_.prefill_rows = config.prefill_rows > 0 ? config.prefill_rows : 256;
+    info_.prefill_rows = config.prefill_rows > 0 ? config.prefill_rows
+                                                 : std::min(crucible::deepseekv41::kDsv41DefaultPrefillRows, req_ctx);
     info_.eos = cfg_.PrimaryEos();
     info_.layers = cfg_.geom.num_hidden_layers;
     info_.hidden = cfg_.geom.hidden_size;
@@ -1889,7 +1890,7 @@ class DeepseekV41HostServe final : public ServeBackend {
     if (short_streams > 0 && (short_ctx <= 0 || short_ctx >= ctx)) {
       throw ServeEnded(CRUCIBLE_E_INVALID_ARGUMENT, 2, "deepseekv41 serve: --short-ctx must be in 1..ctx-1");
     }
-    if (prefill_rows <= 0) prefill_rows = std::min(256, std::max(1, ctx));
+    if (prefill_rows <= 0) prefill_rows = std::min(crucible::deepseekv41::kDsv41DefaultPrefillRows, std::max(1, ctx));
 
     LoadConfig lc;
     lc.checkpoint = config.checkpoint;
