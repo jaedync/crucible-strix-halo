@@ -85,18 +85,22 @@ def fp8_cache(x: Tensor, group: int = 128) -> tuple[Tensor, Tensor]:
     return raw, scales.masked_fill(blocks.eq(0).all(-1), 0)
 
 
-def linear(x: Tensor, weight: Tensor, scales: Tensor | None = None) -> Tensor:
-    """Return FP32 dot products. Scaled matrices also require MXFP8 inputs."""
+def _linear_inputs(x: Tensor, weight: Tensor, scales: Tensor | None) -> tuple[Tensor, Tensor]:
     if scales is None:
         if weight.dtype == torch.uint8:
             raise ValueError("Packed weights require block scales")
-        return F.linear(bf16(x), weight.float())
+        return bf16(x), weight.float()
     if weight.shape[-1] * 2 == x.shape[-1]:
         matrix = dequant_mxfp4(weight, scales)
     else:
         raw = weight if weight.dtype == torch.uint8 else quant_mxfp8(weight, scales)
         matrix = dequant_mxfp8(raw, scales)
-    return F.linear(dequant_mxfp8(*quant_act(x)), matrix)
+    return dequant_mxfp8(*quant_act(x)), matrix
+
+
+def linear(x: Tensor, weight: Tensor, scales: Tensor | None = None) -> Tensor:
+    """Return FP32 dot products. Scaled matrices also require MXFP8 inputs."""
+    return F.linear(*_linear_inputs(x, weight, scales))
 
 
 def rms(x: Tensor, weight: Tensor, eps: float = 1e-5) -> Tensor:
@@ -184,7 +188,7 @@ def route(logits: Tensor, bias: Tensor, topk: int) -> tuple[Tensor, Tensor]:
     """Use score bias for selection, but normalize the original scores."""
     if not 1 <= topk <= logits.shape[-1]:
         raise ValueError("The router must choose between one and all experts")
-    scores = logits.float().sigmoid()
+    scores = torch.stack([row.sigmoid() for row in logits.float()])
     ids = (scores + bias).argsort(dim=-1, descending=True, stable=True)[:, :topk]
     selected = scores.gather(1, ids)
     return ids, selected / selected.sum(-1, keepdim=True) * 3.16
@@ -362,10 +366,14 @@ class TinyModel:
         self.config = config
         self.weights = tiny_weights(config) if weights is None else weights
 
-    def _project(self, name: str, x: Tensor) -> Tensor:
+    def _project(self, name: str, x: Tensor, *, fp32: bool = False) -> Tensor:
         w = self.weights
         scales = w.get(name + ".weight_scale", w.get(name + ".qscale_weight"))
-        return bf16(linear(x, w[name + ".weight"], scales))
+        inputs, matrix = _linear_inputs(x, w[name + ".weight"], scales)
+        # Use the same dot-product order for a single token and a whole batch.
+        # A GEMM/GEMV switch can change which BF16 neighbor wins a tie.
+        outputs = torch.stack([matrix.mv(row) for row in inputs])
+        return outputs if fp32 else bf16(outputs)
 
     def _norm(self, name: str, x: Tensor) -> Tensor:
         # Native RMSNorm casts the normalized row before applying its gain.
@@ -453,7 +461,7 @@ class TinyModel:
     def moe(self, layer: str, shortcut: Tensor, shared: Tensor) -> tuple[Tensor, Tensor]:
         """The router and latent down projection both see the pre-mixer shortcut."""
         c, w = self.config, self.weights
-        logits = linear(shortcut, w[layer + ".gate.weight"])
+        logits = self._project(layer + ".gate", shortcut, fp32=True)
         ids, weights = route(logits, w[layer + ".router_biases"], c.topk)
         latent = self._project(layer + ".routed_expert_down_proj", shortcut)
         outputs = latent.new_empty(len(latent), c.topk, c.latent_dim)
@@ -467,10 +475,6 @@ class TinyModel:
         normed = self._norm(layer + ".routed_expert_norm", mixed)
         routed = self._project(layer + ".routed_expert_up_proj", normed)
         return routed, self._ffn(layer + ".shared_experts", shared)
-
-    def _logits(self, hidden: Tensor) -> Tensor:
-        # Fixed reduction over the last dimension for both prefill and decode.
-        return (hidden[:, None] * self.weights["output.weight"].float()).sum(-1)
 
     def forward(self, ids: Tensor, cache: Cache | None = None) -> tuple[Tensor, Tensor, Cache]:
         """Return post-norm hidden rows, FP32 logits and the extended cache."""
@@ -496,7 +500,7 @@ class TinyModel:
             streams = bf16(wide_write(streams, update, w[conn + "writer.write_logit"],
                                       w[conn + "writer.discount.retention_logit"]))
         hidden = self._read(streams, "wide_residual_readout", "norm")
-        return hidden, self._logits(hidden), updated
+        return hidden, self._project("output", hidden, fp32=True), updated
 
     def mtp(self, ids: Tensor, hidden: Tensor, cache: AttentionState | None = None
             ) -> tuple[Tensor, Tensor, AttentionState]:
@@ -513,7 +517,7 @@ class TinyModel:
         ffn_in = self._norm(layer + ".ffn_norm", residual)
         routed, shared = self.moe(layer, shortcut, ffn_in)
         feedback = self._norm("mtp_norm", bf16(residual) + bf16(routed + shared))
-        return feedback, self._logits(feedback), state
+        return feedback, self._project("output", feedback, fp32=True), state
 
     def draft3(self, prompt: Tensor, hidden: Tensor, next_id: int) -> tuple[Tensor, Tensor]:
         """Prefill the shared drafter with shifted IDs. Greedily propose three tokens."""

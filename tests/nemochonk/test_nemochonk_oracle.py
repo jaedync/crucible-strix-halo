@@ -433,6 +433,17 @@ class TinyTextModel(unittest.TestCase):
         exact(scores, logits[3:])
         exact(final, full)
 
+    def test_projection_bf16_halfway_case_does_not_depend_on_batch_width(self):
+        # In layer 5's output projection, GEMM and GEMV put the first value on
+        # different sides of a BF16 midpoint for token 14 at position 3.
+        model = o.TinyModel(self.cfg, o.tiny_weights(self.cfg, seed=1))
+        ids = torch.tensor([30, 6, 28, 14, 14, 6, 3, 1])
+        h, logits, _ = model.forward(ids)
+        _, _, prefix = model.forward(ids[:3])
+        step, scores, _ = model.forward(ids[3:4], prefix)
+        exact(step[0], h[3])
+        exact(scores[0], logits[3])
+
     def test_trunk_shortcut_reads_streams_before_attention(self):
         cfg = o.TinyConfig(pattern="*E")
         model = o.TinyModel(cfg)
