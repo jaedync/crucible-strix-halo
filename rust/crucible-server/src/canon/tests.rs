@@ -99,9 +99,55 @@ fn qwen4_moe_verified_recipe_matches_s1r1_and_unproven_families_stay_unset() {
     assert!(changes.contains(&"canon:output_sampling".to_string()));
     assert!(changes.contains(&"canon:tool_sampling".to_string()));
 
-    for unproven in ["qwen4_exp", "glm5_next", "deepseek_v41", "inkling2_loop"] {
+    for unproven in ["glm5_next", "deepseek_v41", "inkling2_loop"] {
         assert!(VERIFIED.iter().all(|(name, _)| *name != unproven), "unproven family {unproven} should stay unset");
     }
+}
+
+#[test]
+fn qwen4_exp_verified_recipe_matches_s0r1() {
+    let flash_limits = SamplingLimits {
+        arch: Some("qwen4_exp".into()),
+        tool_sampling: true,
+        tool_sampling_multi: false,
+        think_moe_top_k_max: 32,
+    };
+    let (_, make) = VERIFIED.iter().find(|(name, _)| *name == "qwen4_exp").expect("qwen4_exp recipe");
+    let recipe = make();
+    assert!(recipe.valid(248_320, &flash_limits));
+    assert!(!recipe.valid(248_320, &SamplingLimits { think_moe_top_k_max: 11, ..flash_limits }));
+
+    let mut controls = dict! {
+        "temperature" => 0.2,
+        "top_p" => 0.5,
+        "think_moe_top_k" => 10,
+        "think_moe_alpha_norm" => false,
+        "output_sampling" => dict! {"temperature" => 0.4, "min_p" => 0.1},
+        "tool_sampling" => dict! {"temperature" => 0.1},
+        "extra_body" => dict! {"think_moe_top_k" => 16, "temperature" => 0.3, "seed" => 11},
+    };
+    let mut changes = vec![];
+    recipe.apply(&mut controls, true, &mut changes).unwrap();
+    let expected = dict! {
+        "temperature" => 1.0,
+        "top_p" => 0.95,
+        "top_k" => 20,
+        "min_p" => 0.0,
+        "presence_penalty" => 0.0,
+        "frequency_penalty" => 0.0,
+        "repetition_penalty" => 1.0,
+        "output_sampling" => Dict::new(),
+        "tool_sampling" => Dict::new(),
+        "think_moe_top_k" => 12,
+        "think_moe_alpha_norm" => true,
+        "extra_body" => dict! {"seed" => 11},
+    };
+    assert!(crucible_chat::value::py_eq(&Value::Dict(controls), &Value::Dict(expected)));
+    assert!(changes.contains(&"canon:think_moe_top_k".to_string()));
+    assert!(changes.contains(&"canon:think_moe_alpha_norm".to_string()));
+    assert!(changes.contains(&"canon:temperature".to_string()));
+    assert!(changes.contains(&"canon:output_sampling".to_string()));
+    assert!(changes.contains(&"canon:tool_sampling".to_string()));
 }
 
 #[test]
