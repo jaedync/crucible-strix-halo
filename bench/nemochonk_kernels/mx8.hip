@@ -4,6 +4,7 @@
 #include "engine/model/nemochonk/kernels/mxfp8.h"
 
 #include <bit>
+#include <cstring>
 #include <random>
 #include <set>
 #include <stdexcept>
@@ -67,6 +68,16 @@ struct Projection {
       // GB/s counts original BF16 bytes for both arms. The packed stream
       // contains 33/64 as many bytes. Only the GEMV reuses one complete row.
       timer.Compare(label,rows<=4 ? 2*bf.n : 0,2.*rows*n*k,launch);
+      if (rows==256) {
+        auto panel=[&](int wide) {
+          if (wide) return Mx8Panel(mx,x.ptr,y.ptr,rows,n,nullptr);
+          return launch(1);
+        };
+        NK_CHECK(panel(1));
+        if (std::memcmp(y.Get().data(),a.data(),a.size()*sizeof(float)))
+          throw std::runtime_error("wide panel differs from BF16");
+        timer.Compare(label+"_panel",0,2.*rows*n*k,panel);
+      }
     }
   }
 };

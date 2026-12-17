@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "kernel_fixture.h"
-#include "engine/model/nemochonk/kernels/tiled.h"
+#include "engine/model/nemochonk/kernels/panel.h"
 #include <algorithm>
 #include <bit>
 #include <cassert>
@@ -106,6 +106,9 @@ static void Experts(bool down, int rows, bool real, bool prefill) {
     NK_CHECK(ExpertPrefillPacked(dt.ptr,groups.ptr,perm.ptr,slots,dx.ptr,dy.ptr,down,false,nullptr));
     auto fast=dy.Get();
     assert(std::memcmp(fast.data(),tiled.data(),fast.size()*sizeof(float))==0);
+    NK_CHECK(hipMemset(dy.ptr,0xff,dy.n*sizeof(float)));
+    NK_CHECK(ExpertPanel(dt.ptr,groups.ptr,perm.ptr,slots,dx.ptr,dy.ptr,down,false,nullptr));
+    assert(std::memcmp(dy.Get().data(),tiled.data(),tiled.size()*sizeof(float))==0);
     Error comparison;
     for (size_t i=0;i<tiled.size();++i) comparison.Add(tiled[i],out[i]);
     comparison.Report("LDS vs register",k,rows,1e-6f);
@@ -148,6 +151,9 @@ static void Dense(int k, int n, int rows, bool real) {
     NK_CHECK(hipMemset(dy.ptr,0xff,dy.n*sizeof(float)));
     NK_CHECK(DensePrefillLds(dw.ptr,dx.ptr,dy.ptr,rows,n,k,n+3,nullptr));
     const auto tiled=dy.Get();
+    NK_CHECK(hipMemset(dy.ptr,0xff,dy.n*sizeof(float)));
+    NK_CHECK(DensePanel(dw.ptr,dx.ptr,dy.ptr,rows,n,k,n+3,nullptr));
+    assert(std::memcmp(dy.Get().data(),tiled.data(),tiled.size()*sizeof(float))==0);
     for (int r=0;r<rows;++r)
       assert(std::memcmp(&tiled[r*(n+3)],&out[r*(n+3)],n*sizeof(float))==0);
   }
@@ -280,7 +286,7 @@ static void ReplayRoutes() {
   Buffer<Tile> tiles(TileBound(slots));
   hipStream_t stream;
   NK_CHECK(hipStreamCreate(&stream));
-  for (auto project : {ExpertPrefill,ExpertPrefillLds,ExpertPrefillPacked}) {
+  for (auto project : {ExpertPrefill,ExpertPrefillLds,ExpertPrefillPacked,ExpertPanel}) {
     hipGraph_t graph;
     hipGraphExec_t exec;
     NK_CHECK(hipStreamBeginCapture(stream,hipStreamCaptureModeThreadLocal));
@@ -327,7 +333,18 @@ static void GroupTest() {
       auto order = perm.Get();
       std::vector<int> seen(slots,0);
       int next = 0;
-      for (auto group : tasks.Get()) {
+      const auto plan=tasks.Get();
+      std::vector<int> panel_seen(slots);
+      for (int i=0;i<int(plan.size());++i) {
+        const auto group=plan[i];
+        const int span=linear::PanelSpan(plan.data(),i,int(plan.size()));
+        assert(span>=0 && span<=80 && group.first+span<=slots);
+        for (int j=0;j<span;++j) {
+          const int slot=order[group.first+j];
+          assert(slot>=0 && slot<slots && !panel_seen[slot]);
+          panel_seen[slot]=1;
+          assert((ids[slot]<0 ? 512 : ids[slot])==group.expert);
+        }
         if (!group.count) continue;
         assert(group.count>=1 && group.count<=16 && group.first>=0 && group.first<=slots-group.count);
         for (int j=0;j<group.count;++j) {
@@ -338,7 +355,7 @@ static void GroupTest() {
           ++next;
         }
       }
-      assert(next==slots);
+      assert(next==slots && seen==panel_seen);
     }
   }
 }
@@ -396,6 +413,7 @@ int main(int argc, char** argv) {
     Experts(down,17,real,true);
     Experts(down,135,real,true);
     Experts(down,277,real,true);
+    Experts(down,363,real,true);
   }
   for (int rows : {1,2,3,4,8,35,65}) {
     Dense(3072,256,rows,real);

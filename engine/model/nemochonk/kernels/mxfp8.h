@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
-#include "tiled.h"
+#include "panel.h"
 
 namespace crucible::nemochonk::kernels {
 // Only for checkpoint matrices with an explicit qscale_weight tensor.
@@ -132,6 +132,12 @@ inline hipError_t PackMx8(const uint16_t* w, const float* qscale, uint8_t* value
       linear::Overlap(qscale,count/32,bad,1) || linear::Overlap(values,count,bad,1) ||
       linear::Overlap(scales,count/32,bad,1)) return hipErrorInvalidValue;
   mx8::Pack<<<count/256,256,0,stream>>>(w,qscale,values,scales,bad);
+  return hipGetLastError();
+}
+
+inline hipError_t Mx8Panel(Mx8Matrix matrix,const float* x,float* y,int rows,int stride,hipStream_t stream) {
+  const dim3 grid((matrix.n+127)/128,(rows+127)/128);
+  linear::DensePanelKernel<<<grid,256,0,stream>>>(mx8::Fragments{matrix},x,y,rows,matrix.n,matrix.k,stride);
   return hipGetLastError();
 }
 

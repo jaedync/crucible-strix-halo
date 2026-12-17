@@ -3,6 +3,7 @@
 #include "engine/model/nemochonk/kernels/mxfp8.h"
 
 #include <bit>
+#include <cstring>
 #include <cassert>
 #include <random>
 
@@ -49,6 +50,11 @@ static void Project(int n, int k) {
     NK_CHECK(Mx8Project(matrix,dx.ptr,y.ptr,rows,n+3,exact,nullptr));
     NK_CHECK(DenseProject(dw.ptr,dx.ptr,ref.ptr,rows,n,k,n+3,exact,nullptr));
     auto a=y.Get(), b=ref.Get();
+    if (!exact && rows>8) {
+      NK_CHECK(hipMemset(y.ptr,0xff,y.n*sizeof(float)));
+      NK_CHECK(Mx8Panel(matrix,dx.ptr,y.ptr,rows,n+3,nullptr));
+      assert(std::memcmp(y.Get().data(),a.data(),a.size()*sizeof(float))==0);
+    }
     for (size_t i=0;i<a.size();++i) {
       if (i<size_t(rows)*(n+3) && i%(n+3)<size_t(n)) assert(std::isfinite(a[i]));
       if (std::bit_cast<unsigned>(a[i])!=std::bit_cast<unsigned>(b[i])) {

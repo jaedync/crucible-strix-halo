@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "measure.h"
-#include "engine/model/nemochonk/kernels/tiled.h"
+#include "engine/model/nemochonk/kernels/panel.h"
 #include <cstring>
 #include <random>
 
@@ -63,6 +63,10 @@ static void Dense(measure::Timer& timer, const fs::path& root, bool head) {
     });
   }
   if (head) return;
+  timer.Compare("dense_panel256",0,2.*k*n*256,[&](int b) {
+    if (b) return DensePanel(w.ptr,x.ptr,y.ptr,256,n,k,n,nullptr);
+    return DensePrefillLds(w.ptr,x.ptr,y.ptr,256,n,k,n,nullptr);
+  });
   timer.Compare("dense_pf256",0,2.*k*n*256,[&](int b) {
     if (b) return DensePrefillLds(w.ptr,x.ptr,y.ptr,256,n,k,n,nullptr);
     return DensePrefill(w.ptr,x.ptr,y.ptr,256,n,k,n,nullptr);
@@ -117,7 +121,7 @@ struct Experts {
     timer.Compare(tag,distinct*matrix,2.*k*n*slots,launch);
   }
 
-  void Run(measure::Timer& timer, int rows, bool down, bool paired) {
+  void Run(measure::Timer& timer, int rows, bool down, const std::string& mode) {
     const int slots = rows*10, k = down ? 4096 : 768, n = down ? 768 : 4096;
     Buffer<float> x(size_t(down ? slots : rows)*k), y(size_t(slots)*n);
     SetInput(x.ptr,x.n);
@@ -141,9 +145,10 @@ struct Experts {
       return;
     }
     NK_CHECK(GroupRoutes(indices.ptr,slots,tiles.ptr,perm.ptr,ordinal.ptr,nullptr));
-    if (paired) {
+    if (mode=="paired" || mode=="panel") {
+      const bool panel=mode=="panel";
       timer.Compare(tag,0,2.*k*n*slots,[&](int b) {
-        auto project=b ? ExpertPrefillPacked : ExpertPrefillLds;
+        auto project=panel ? (b ? ExpertPanel : ExpertPrefillPacked) : (b ? ExpertPrefillPacked : ExpertPrefillLds);
         return project(table.ptr,tiles.ptr,perm.ptr,slots,x.ptr,y.ptr,down,false,nullptr);
       });
       return;
@@ -164,7 +169,7 @@ struct Experts {
 };
 
 int main(int argc, char** argv) {
-  if (argc!=3) { std::fprintf(stderr,"usage: linear_bench checkpoint-dir decode|prefill|dense|paired|verify\n"); return 2; }
+  if (argc!=3) { std::fprintf(stderr,"usage: linear_bench checkpoint-dir decode|prefill|dense|paired|panel|verify\n"); return 2; }
   measure::Timer timer;
   const fs::path root = argv[1];
   const std::string mode = argv[2];
@@ -175,12 +180,12 @@ int main(int argc, char** argv) {
   } else if (mode=="dense") {
     Dense(timer,root,false);
     Dense(timer,root,true);
-  } else if (mode=="prefill" || mode=="decode" || mode=="paired") {
+  } else if (mode=="prefill" || mode=="decode" || mode=="paired" || mode=="panel") {
     Experts data(root);
     for (int rows : {1,4,8,9,16,128,512,4096}) {
       if ((rows<=8) != (mode=="decode")) continue;
-      if (mode=="paired" && rows<128) continue;
-      for (bool down : {false,true}) data.Run(timer,rows,down,mode=="paired");
+      if ((mode=="paired" || mode=="panel") && rows<128) continue;
+      for (bool down : {false,true}) data.Run(timer,rows,down,mode);
     }
   } else return 2;
   return 0;
