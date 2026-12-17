@@ -152,7 +152,7 @@ __global__ void __launch_bounds__(256) Dsv41PackIu4IndexKernel(
 __global__ void __launch_bounds__(256) Dsv41Iu4IndexKernel(
     const uint8_t* __restrict__ data, const float* __restrict__ weights, const float* __restrict__ scales,
     const int* __restrict__ lengths, const uint8_t* __restrict__ mask, int cols, float scale,
-    float* __restrict__ scores) {
+    float* __restrict__ scores, int score_stride = 0, int mask_stride = 0) {
   using I2 = int __attribute__((ext_vector_type(2)));
   using I8 = int __attribute__((ext_vector_type(8)));
 
@@ -166,11 +166,14 @@ __global__ void __launch_bounds__(256) Dsv41Iu4IndexKernel(
   const int len = lengths[row];
   const int c0 = first + lane;
   const int c1 = first + 16 + lane;
-  const size_t row_off = static_cast<size_t>(row) * static_cast<size_t>(cols);
+  const size_t s_stride = static_cast<size_t>(score_stride > 0 ? score_stride : cols);
+  const size_t m_stride = static_cast<size_t>(mask_stride > 0 ? mask_stride : cols);
+  const size_t s_row_off = static_cast<size_t>(row) * s_stride;
+  const size_t m_row_off = static_cast<size_t>(row) * m_stride;
   if (first >= len) {
     if (!parity) {
-      if (c0 < cols) scores[row_off + static_cast<size_t>(c0)] = -INFINITY;
-      if (c1 < cols) scores[row_off + static_cast<size_t>(c1)] = -INFINITY;
+      if (c0 < cols) scores[s_row_off + static_cast<size_t>(c0)] = -INFINITY;
+      if (c1 < cols) scores[s_row_off + static_cast<size_t>(c1)] = -INFINITY;
     }
     return;
   }
@@ -223,19 +226,21 @@ __global__ void __launch_bounds__(256) Dsv41Iu4IndexKernel(
   const float tot1 = s1 + __shfl_xor(s1, 16);
   if (!parity) {
     if (c0 < cols) {
-      const size_t off0 = row_off + static_cast<size_t>(c0);
-      scores[off0] = (c0 < len && (!mask || mask[off0])) ? tot0 : -INFINITY;
+      const size_t soff0 = s_row_off + static_cast<size_t>(c0);
+      const size_t moff0 = m_row_off + static_cast<size_t>(c0);
+      scores[soff0] = (c0 < len && (!mask || mask[moff0])) ? tot0 : -INFINITY;
     }
     if (c1 < cols) {
-      const size_t off1 = row_off + static_cast<size_t>(c1);
-      scores[off1] = (c1 < len && (!mask || mask[off1])) ? tot1 : -INFINITY;
+      const size_t soff1 = s_row_off + static_cast<size_t>(c1);
+      const size_t moff1 = m_row_off + static_cast<size_t>(c1);
+      scores[soff1] = (c1 < len && (!mask || mask[moff1])) ? tot1 : -INFINITY;
     }
   }
 }
 
 inline void RunIu4Index(const float* q, const float* weights, Dsv41KvBank keys, const int* lengths,
                         const uint8_t* mask, int rows, int cols, float scale, float* scratch, float* scores,
-                        hipStream_t stream) {
+                        hipStream_t stream, int score_stride = 0, int mask_stride = 0) {
   if (rows <= 0 || cols <= 0) return;
   const size_t vectors = static_cast<size_t>(rows) * static_cast<size_t>(kIu4IndexHeads) + static_cast<size_t>(cols);
   const int key_blocks = (cols + 7) / 8;
@@ -258,10 +263,11 @@ inline void RunIu4Index(const float* q, const float* weights, Dsv41KvBank keys, 
                      dim3(static_cast<unsigned>((cols + kIu4KeysPerBlock - 1) / kIu4KeysPerBlock),
                           static_cast<unsigned>(rows)),
                      dim3(256), 0, stream, reinterpret_cast<const uint8_t*>(codes), weights, scales, lengths, mask,
-                     cols, scale, scores);
+                     cols, scale, scores, score_stride, mask_stride);
   check("Iu4Index");
   hipLaunchKernelGGL(Dsv41TiledIndexKernel, dim3(static_cast<unsigned>(key_blocks), static_cast<unsigned>(rows)),
-                     dim3(256), 0, stream, q, weights, keys, lengths, mask, cols, scale, scores, fallback);
+                     dim3(256), 0, stream, q, weights, keys, lengths, mask, cols, scale, scores, fallback,
+                     score_stride, mask_stride);
   check("Iu4IndexFallback");
 }
 

@@ -407,12 +407,46 @@ void TestRandomizedPropertySweep() {
   }
 }
 
+void TestLpddr5xStridePadding() {
+  // Non-4KiB-multiple and >= 4 MiB strides are safe and stay unpadded.
+  CHECK(!Dsv41Is4KBankCliffBytes(0));
+  CHECK(!Dsv41Is4KBankCliffBytes(528));      // native FP8 window_kv row
+  CHECK(!Dsv41Is4KBankCliffBytes(288));      // native FP4 compress_kv row
+  CHECK(!Dsv41Is4KBankCliffBytes(68));       // native FP4 index_k row
+  CHECK(!Dsv41Is4KBankCliffBytes(2048));     // 2 KiB contiguous baseline
+  CHECK(!Dsv41Is4KBankCliffBytes(4096 + 256));
+  CHECK(!Dsv41Is4KBankCliffBytes(4u << 20)); // 4 MiB clears the cliff (239.7 GB/s)
+
+  // Every 4 KiB-multiple stride < 4 MiB triggers LPDDR5X bank camping and receives +256 B stagger.
+  for (size_t cliff : {size_t(4096), size_t(8192), size_t(16384), size_t(32768), size_t(65536), size_t(262144),
+                       size_t(1048576), size_t(1048576 + 4096), size_t(2097152), size_t(2097152 + 4096)}) {
+    CHECK(Dsv41Is4KBankCliffBytes(cliff));
+    const int cols_f32 = static_cast<int>(cliff / sizeof(float));
+    const int padded_f32 = Dsv41PadRowStrideElems(cols_f32, sizeof(float));
+    CHECK(padded_f32 == cols_f32 + 64);
+    CHECK((static_cast<size_t>(padded_f32) * sizeof(float)) % 4096u == 256u);
+    CHECK(!Dsv41Is4KBankCliffBytes(static_cast<size_t>(padded_f32) * sizeof(float)));
+
+    const int cols_u8 = static_cast<int>(cliff);
+    const int padded_u8 = Dsv41PadRowStrideElems(cols_u8, sizeof(uint8_t));
+    CHECK(padded_u8 == cols_u8 + 256);
+    CHECK(!Dsv41Is4KBankCliffBytes(static_cast<size_t>(padded_u8)));
+  }
+
+  // Non-cliff dimensions (e.g., 1M FP32 = 4 MiB, 1023 floats, 0) stay unchanged.
+  CHECK(Dsv41PadRowStrideElems(1048576, sizeof(float)) == 1048576);
+  CHECK(Dsv41PadRowStrideElems(1023, sizeof(float)) == 1023);
+  CHECK(Dsv41PadRowStrideElems(512, sizeof(float)) == 512);
+  CHECK(Dsv41PadRowStrideElems(0, sizeof(float)) == 0);
+}
+
 }  // namespace
 
 int main() {
   TestFlash1214ExactBudgets();
   TestCanaryPoisoningSimulation();
   TestRandomizedPropertySweep();
+  TestLpddr5xStridePadding();
   if (g_failures != 0) {
     std::fprintf(stderr, "deepseekv41_arena_aliasing_test: %d failure(s)\n", g_failures);
     return 1;

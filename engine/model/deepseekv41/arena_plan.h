@@ -17,6 +17,21 @@ inline constexpr int kDsv41AttnStripMaxRows = 2048;
 inline constexpr int kDsv41DsparkTapCapRows = 256;
 inline constexpr int kDsv41ExactMoeCapRows = 256;
 
+// Strix Halo LPDDR5X bank-camping cliff (hw-plumb-phase1 probe_bank_stride_tlb):
+// every 4 KiB-multiple row stride below 4 MiB drops DRAM bandwidth by 14%..49% (120.6-204.4 vs 238.4 GB/s).
+// Adding +256 B staggers channels and recovers 92%..94% of peak bandwidth (219.6-223.5 GB/s).
+constexpr bool Dsv41Is4KBankCliffBytes(size_t row_bytes) noexcept {
+  return row_bytes >= 4096u && row_bytes < (size_t(4) << 20) && (row_bytes % 4096u == 0u);
+}
+
+constexpr int Dsv41PadRowStrideElems(int cols, size_t elem_bytes) noexcept {
+  if (cols <= 0 || elem_bytes == 0u) return cols;
+  const size_t row_bytes = static_cast<size_t>(cols) * elem_bytes;
+  if (!Dsv41Is4KBankCliffBytes(row_bytes)) return cols;
+  const size_t pad_elems = (256u + elem_bytes - 1u) / elem_bytes;
+  return cols + static_cast<int>(pad_elems);
+}
+
 enum class KvPrecisionTier : uint8_t {
   // Reference spec: FP4 E2M1 + group-16 E4M3 compressed KV (288 B), FP4 + group-32 E8M0 indexer K (68 B),
   // FP8 E4M3 + group-32 E8M0 sliding-window KV (528 B).

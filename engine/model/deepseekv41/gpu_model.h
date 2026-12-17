@@ -71,7 +71,7 @@ inline Dsv41KvBank StagePrefillKeys(Dsv41KvBank bank, int rows, float* scratch, 
 
 inline void RunByteIndex(const float* q, const float* weights, Dsv41KvBank keys, const int* lengths,
                          const uint8_t* mask, int rows, int cols, float scale, float* scratch, float* scores,
-                         hipStream_t stream) {
+                         hipStream_t stream, int score_stride = 0, int mask_stride = 0) {
   const size_t vectors = static_cast<size_t>(rows) * 32 + cols;
   const int blocks = (cols + 7) / 8;
   auto* codes = reinterpret_cast<signed char*>(scratch);
@@ -81,10 +81,10 @@ inline void RunByteIndex(const float* q, const float* weights, Dsv41KvBank keys,
                      q, keys, cols, codes, scales, fallback);
   CheckLaunch("PackIndex");
   hipLaunchKernelGGL(Dsv41ByteIndexKernel, dim3((cols + 127) / 128, rows), dim3(256), 0, stream,
-                     codes, weights, scales, lengths, mask, cols, scale, scores);
+                     codes, weights, scales, lengths, mask, cols, scale, scores, score_stride, mask_stride);
   CheckLaunch("ByteIndex");
   hipLaunchKernelGGL(Dsv41TiledIndexKernel, dim3(blocks, rows), dim3(256), 0, stream,
-                     q, weights, keys, lengths, mask, cols, scale, scores, fallback);
+                     q, weights, keys, lengths, mask, cols, scale, scores, fallback, score_stride, mask_stride);
   CheckLaunch("IndexFallback");
 }
 
@@ -3251,14 +3251,43 @@ class DeepseekV41GpuModel {
                                : 0;
     const int kb = is_cand_src ? std::min(g.candidate_topk_blocks, num_blocks) : 0;
 
-    // Zero-sync on-GPU scoring + radix top-K + candidate block expansion across bounded score chunks!
-    for (int r0 = 0; r0 < seqlen; r0 += ws_.idx_score_rows) {
-      const int rc = std::min(ws_.idx_score_rows, seqlen - r0);
+    struct IdxChunkPlan {
+      int chunk_rows = 1;
+      int score_stride = 0;
+      int mask_stride = 0;
+      int bscore_stride = 0;
+    };
+    auto plan_idx_strides = [&](int ec, int nb, bool cand_src, bool use_c) -> IdxChunkPlan {
+      const size_t scores_cap = static_cast<size_t>(ws_.idx_score_rows) * static_cast<size_t>(ws_.max_comp_len);
+      const size_t cbs = static_cast<size_t>(std::max(1, g.candidate_block_size));
+      const size_t max_cblocks = (static_cast<size_t>(ws_.max_comp_len) + cbs - 1u) / cbs;
+      const size_t bscores_cap = static_cast<size_t>(ws_.idx_score_rows) * max_cblocks;
+      // Preserve chunk_rows >= min(idx_score_rows, 8) so UseIu4Index stays active at 1M context.
+      const size_t min_rc = static_cast<size_t>(std::max(1, std::min(ws_.idx_score_rows, 8)));
+
+      int s_st = Dsv41PadRowStrideElems(ec, sizeof(float));
+      if (s_st <= 0 || scores_cap / static_cast<size_t>(s_st) < min_rc) s_st = ec;
+      int m_st = use_c ? Dsv41PadRowStrideElems(ec, sizeof(uint8_t)) : ec;
+      if (m_st <= 0 || scores_cap / static_cast<size_t>(m_st) < min_rc) m_st = ec;
+      int b_st = cand_src ? Dsv41PadRowStrideElems(nb, sizeof(float)) : nb;
+      if (cand_src && (b_st <= 0 || bscores_cap / static_cast<size_t>(b_st) < min_rc)) b_st = nb;
+
+      int chunk = ws_.idx_score_rows;
+      if (s_st > 0) chunk = std::min(chunk, static_cast<int>(scores_cap / static_cast<size_t>(s_st)));
+      if (use_c && m_st > 0) chunk = std::min(chunk, static_cast<int>(scores_cap / static_cast<size_t>(m_st)));
+      if (cand_src && b_st > 0) chunk = std::min(chunk, static_cast<int>(bscores_cap / static_cast<size_t>(b_st)));
+      return {std::max(1, chunk), s_st, m_st, b_st};
+    };
+    const IdxChunkPlan idx_plan = plan_idx_strides(end_comp, num_blocks, is_cand_src, uses_cand);
+
+    // Zero-sync on-GPU scoring + radix top-K + candidate block expansion across bounded, bank-staggered score chunks!
+    for (int r0 = 0; r0 < seqlen; r0 += idx_plan.chunk_rows) {
+      const int rc = std::min(idx_plan.chunk_rows, seqlen - r0);
       const uint8_t* d_cand_ptr = nullptr;
       if (uses_cand) {
         hipLaunchKernelGGL(Dsv41ExpandCandMaskKernel, dim3(static_cast<unsigned>(rc)), dim3(256), 0, stream,
                            ws_.shared_cand_blocks, ws_.shared_cand_counts, std::max(1, g.candidate_topk_blocks), r0,
-                           rc, end_comp, g.candidate_block_size, ws_.cand_mask);
+                           rc, end_comp, g.candidate_block_size, ws_.cand_mask, idx_plan.mask_stride);
         gpu_detail::CheckLaunch("ExpandCandMask");
         d_cand_ptr = ws_.cand_mask;
       }
@@ -3272,17 +3301,21 @@ class DeepseekV41GpuModel {
       if (!exact_mode && simulate_act_quant_ && INH == 32 && IHD == 128 &&
           UseIu4Index(seqlen, rc, end_comp, ws_.exl3_part_attn_cap)) {
         RunIu4Index(queries, weights, keys, ws_.d_comp_lens + r0, d_cand_ptr, rc, end_comp, w_scale,
-                    ws_.exl3_part_attn, ws_.idx_scores, stream);
+                    ws_.exl3_part_attn, ws_.idx_scores, stream, idx_plan.score_stride, idx_plan.mask_stride);
       } else if (!exact_mode && simulate_act_quant_ && INH == 32 && IHD == 128 &&
                  gpu_detail::UseByteIndex(seqlen, rc, end_comp, ws_.exl3_part_attn_cap)) {
         gpu_detail::RunByteIndex(queries, weights, keys, ws_.d_comp_lens + r0, d_cand_ptr, rc, end_comp,
-                                 w_scale, ws_.exl3_part_attn, ws_.idx_scores, stream);
+                                 w_scale, ws_.exl3_part_attn, ws_.idx_scores, stream,
+                                 idx_plan.score_stride, idx_plan.mask_stride);
       } else if (INH == 32 && IHD == 128 && (rc > 1 || end_comp >= 2048)) {
         hipLaunchKernelGGL(Dsv41TiledIndexKernel, dim3((end_comp + 7) / 8, rc), dim3(256), 0, stream,
-                           queries, weights, keys, ws_.d_comp_lens + r0, d_cand_ptr, end_comp, w_scale, ws_.idx_scores);
+                           queries, weights, keys, ws_.d_comp_lens + r0, d_cand_ptr, end_comp, w_scale,
+                           ws_.idx_scores, static_cast<const int*>(nullptr),
+                           idx_plan.score_stride, idx_plan.mask_stride);
       } else {
         hipLaunchKernelGGL(Dsv41IndexerScoreKernel, dim3(end_comp, rc), dim3(256), 0, stream, queries, weights,
-                           keys, ws_.d_comp_lens + r0, d_cand_ptr, rc, end_comp, INH, IHD, w_scale, ws_.idx_scores);
+                           keys, ws_.d_comp_lens + r0, d_cand_ptr, rc, end_comp, INH, IHD, w_scale, ws_.idx_scores,
+                           idx_plan.score_stride, idx_plan.mask_stride);
       }
       gpu_detail::CheckLaunch("IndexerScore");
 
@@ -3290,17 +3323,18 @@ class DeepseekV41GpuModel {
         const unsigned gx = static_cast<unsigned>((num_blocks + 255) / 256);
         hipLaunchKernelGGL(Dsv41CandidateBlockMaxKernel, dim3(gx, static_cast<unsigned>(rc)), dim3(256), 0, stream,
                            ws_.idx_scores, ws_.d_comp_lens + r0, rc, end_comp, g.candidate_block_size,
-                           ws_.cand_bscores);
+                           ws_.cand_bscores, idx_plan.score_stride, idx_plan.bscore_stride);
         gpu_detail::CheckLaunch("CandidateBlockMax");
         hipLaunchKernelGGL(Dsv41RadixTopKSelectKernel, dim3(static_cast<unsigned>(rc)), dim3(256), 0, stream,
                            ws_.cand_bscores, nullptr, r0, rc, num_blocks, kb, std::max(1, g.candidate_topk_blocks),
-                           /*is_cand_blocks=*/1, ws_.shared_cand_blocks, ws_.shared_cand_counts);
+                           /*is_cand_blocks=*/1, ws_.shared_cand_blocks, ws_.shared_cand_counts,
+                           idx_plan.bscore_stride);
         gpu_detail::CheckLaunch("RadixCandTopK");
       }
 
       hipLaunchKernelGGL(Dsv41RadixTopKSelectKernel, dim3(static_cast<unsigned>(rc)), dim3(256), 0, stream,
                          ws_.idx_scores, ws_.d_comp_lens + r0, r0, rc, end_comp, topk, std::max(1, g.index_topk),
-                         /*is_cand_blocks=*/0, ws_.shared_topk_raw, nullptr);
+                         /*is_cand_blocks=*/0, ws_.shared_topk_raw, nullptr, idx_plan.score_stride);
       gpu_detail::CheckLaunch("RadixIdxTopK");
     }
     if (prof_.enabled) prof_.StopGpu(stream, prof_.idx_gpu_ms);
@@ -3470,14 +3504,35 @@ class DeepseekV41GpuModel {
       const Dsv41KvBank keys(slots[static_cast<size_t>(b)].state->index_k[static_cast<size_t>(kv_src_slot)],
                              simulate_act_quant_);
 
-      for (int r_loc = 0; r_loc < row_cnt[b]; r_loc += ws_.idx_score_rows) {
+      const size_t scores_cap = static_cast<size_t>(ws_.idx_score_rows) * static_cast<size_t>(ws_.max_comp_len);
+      const size_t cbs = static_cast<size_t>(std::max(1, g.candidate_block_size));
+      const size_t max_cblocks = (static_cast<size_t>(ws_.max_comp_len) + cbs - 1u) / cbs;
+      const size_t bscores_cap = static_cast<size_t>(ws_.idx_score_rows) * max_cblocks;
+      const size_t min_rc = static_cast<size_t>(std::max(1, std::min(ws_.idx_score_rows, 8)));
+      int s_st = Dsv41PadRowStrideElems(end_comp, sizeof(float));
+      if (s_st <= 0 || scores_cap / static_cast<size_t>(s_st) < min_rc) s_st = end_comp;
+      int m_st = uses_cand ? Dsv41PadRowStrideElems(end_comp, sizeof(uint8_t)) : end_comp;
+      if (m_st <= 0 || scores_cap / static_cast<size_t>(m_st) < min_rc) m_st = end_comp;
+      int b_st = is_cand_src ? Dsv41PadRowStrideElems(num_blocks, sizeof(float)) : num_blocks;
+      if (is_cand_src && (b_st <= 0 || bscores_cap / static_cast<size_t>(b_st) < min_rc)) b_st = num_blocks;
+      int chunk_rows = ws_.idx_score_rows;
+      if (s_st > 0) chunk_rows = std::min(chunk_rows, static_cast<int>(scores_cap / static_cast<size_t>(s_st)));
+      if (uses_cand && m_st > 0) {
+        chunk_rows = std::min(chunk_rows, static_cast<int>(scores_cap / static_cast<size_t>(m_st)));
+      }
+      if (is_cand_src && b_st > 0) {
+        chunk_rows = std::min(chunk_rows, static_cast<int>(bscores_cap / static_cast<size_t>(b_st)));
+      }
+      chunk_rows = std::max(1, chunk_rows);
+
+      for (int r_loc = 0; r_loc < row_cnt[b]; r_loc += chunk_rows) {
         const int r0 = row_off[b] + r_loc;
-        const int rc = std::min(ws_.idx_score_rows, row_cnt[b] - r_loc);
+        const int rc = std::min(chunk_rows, row_cnt[b] - r_loc);
         const uint8_t* d_cand_ptr = nullptr;
         if (uses_cand) {
           hipLaunchKernelGGL(Dsv41ExpandCandMaskKernel, dim3(static_cast<unsigned>(rc)), dim3(256), 0, stream,
                              ws_.shared_cand_blocks, ws_.shared_cand_counts, std::max(1, g.candidate_topk_blocks), r0,
-                             rc, end_comp, g.candidate_block_size, ws_.cand_mask);
+                             rc, end_comp, g.candidate_block_size, ws_.cand_mask, m_st);
           gpu_detail::CheckLaunch("BatchedExpandCandMask");
           d_cand_ptr = ws_.cand_mask;
         }
@@ -3486,17 +3541,19 @@ class DeepseekV41GpuModel {
         if (!exact_mode && simulate_act_quant_ && INH == 32 && IHD == 128 &&
             UseIu4Index(row_cnt[b], rc, end_comp, ws_.exl3_part_attn_cap)) {
           RunIu4Index(queries, weights, keys, ws_.d_comp_lens + r0, d_cand_ptr, rc, end_comp, w_scale,
-                      ws_.exl3_part_attn, ws_.idx_scores, stream);
+                      ws_.exl3_part_attn, ws_.idx_scores, stream, s_st, m_st);
         } else if (!exact_mode && simulate_act_quant_ && INH == 32 && IHD == 128 &&
                    gpu_detail::UseByteIndex(row_cnt[b], rc, end_comp, ws_.exl3_part_attn_cap)) {
           gpu_detail::RunByteIndex(queries, weights, keys, ws_.d_comp_lens + r0, d_cand_ptr, rc, end_comp, w_scale,
-                                   ws_.exl3_part_attn, ws_.idx_scores, stream);
+                                   ws_.exl3_part_attn, ws_.idx_scores, stream, s_st, m_st);
         } else if (INH == 32 && IHD == 128 && (rc > 1 || end_comp >= 2048)) {
           hipLaunchKernelGGL(Dsv41TiledIndexKernel, dim3((end_comp + 7) / 8, rc), dim3(256), 0, stream, queries,
-                             weights, keys, ws_.d_comp_lens + r0, d_cand_ptr, end_comp, w_scale, ws_.idx_scores);
+                             weights, keys, ws_.d_comp_lens + r0, d_cand_ptr, end_comp, w_scale, ws_.idx_scores,
+                             static_cast<const int*>(nullptr), s_st, m_st);
         } else {
           hipLaunchKernelGGL(Dsv41IndexerScoreKernel, dim3(end_comp, rc), dim3(256), 0, stream, queries, weights, keys,
-                             ws_.d_comp_lens + r0, d_cand_ptr, rc, end_comp, INH, IHD, w_scale, ws_.idx_scores);
+                             ws_.d_comp_lens + r0, d_cand_ptr, rc, end_comp, INH, IHD, w_scale, ws_.idx_scores,
+                             s_st, m_st);
         }
         gpu_detail::CheckLaunch("BatchedIdxScore");
 
@@ -3504,15 +3561,15 @@ class DeepseekV41GpuModel {
           const unsigned gx = static_cast<unsigned>((num_blocks + 255) / 256);
           hipLaunchKernelGGL(Dsv41CandidateBlockMaxKernel, dim3(gx, static_cast<unsigned>(rc)), dim3(256), 0, stream,
                              ws_.idx_scores, ws_.d_comp_lens + r0, rc, end_comp, g.candidate_block_size,
-                             ws_.cand_bscores);
+                             ws_.cand_bscores, s_st, b_st);
           hipLaunchKernelGGL(Dsv41RadixTopKSelectKernel, dim3(static_cast<unsigned>(rc)), dim3(256), 0, stream,
                              ws_.cand_bscores, nullptr, r0, rc, num_blocks, kb, std::max(1, g.candidate_topk_blocks),
-                             /*is_cand_blocks=*/1, ws_.shared_cand_blocks, ws_.shared_cand_counts);
+                             /*is_cand_blocks=*/1, ws_.shared_cand_blocks, ws_.shared_cand_counts, b_st);
           gpu_detail::CheckLaunch("BatchedRadixCandTopK");
         }
         hipLaunchKernelGGL(Dsv41RadixTopKSelectKernel, dim3(static_cast<unsigned>(rc)), dim3(256), 0, stream,
                            ws_.idx_scores, ws_.d_comp_lens + r0, r0, rc, end_comp, topk, std::max(1, g.index_topk),
-                           /*is_cand_blocks=*/0, ws_.shared_topk_raw, nullptr);
+                           /*is_cand_blocks=*/0, ws_.shared_topk_raw, nullptr, s_st);
         gpu_detail::CheckLaunch("BatchedRadixIdxTopK");
       }
     }

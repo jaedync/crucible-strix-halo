@@ -535,6 +535,37 @@ void TestIndexerIu4(hipStream_t stream) {
     CHECK(rec512 >= 0.980);
     CHECK(rec2048 >= 0.970);
     CHECK(mass2048 >= 0.999);
+
+    // Part 3 (P3b): +256 B LPDDR5X stride staggering on cols=4096 (16 KiB exact pow2) must produce 0-ULP
+    // identical scores and radix top-K indices vs unpadded stride, without touching padding canaries.
+    const int s_pad = Dsv41PadRowStrideElems(cols, sizeof(float));
+    CHECK(s_pad == cols + 64);
+    Dsv41DeviceArena pad_arena(4u << 20);
+    auto* d_got_pad = reinterpret_cast<float*>(pad_arena.AllocBytes(static_cast<size_t>(rows) * s_pad * sizeof(float)));
+    auto* d_topk_unpad = reinterpret_cast<int*>(pad_arena.AllocBytes(static_cast<size_t>(rows) * 2048u * sizeof(int)));
+    auto* d_topk_pad = reinterpret_cast<int*>(pad_arena.AllocBytes(static_cast<size_t>(rows) * 2048u * sizeof(int)));
+    std::vector<float> h_canary_init(static_cast<size_t>(rows) * s_pad, 12345.0f);
+    HIP_OK(hipMemcpyAsync(d_got_pad, h_canary_init.data(), h_canary_init.size() * sizeof(float),
+                          hipMemcpyHostToDevice, stream));
+    RunIu4Index(d_q, d_w, bank, d_lens, nullptr, rows, cols, w_scale, d_scratch, d_got_pad, stream, s_pad, 0);
+    hipLaunchKernelGGL(Dsv41RadixTopKSelectKernel, dim3(static_cast<unsigned>(rows)), dim3(256), 0, stream, d_got,
+                       d_lens, 0, rows, cols, 2048, 2048, 0, d_topk_unpad, nullptr, cols);
+    hipLaunchKernelGGL(Dsv41RadixTopKSelectKernel, dim3(static_cast<unsigned>(rows)), dim3(256), 0, stream, d_got_pad,
+                       d_lens, 0, rows, cols, 2048, 2048, 0, d_topk_pad, nullptr, s_pad);
+    std::vector<float> h_got_pad(static_cast<size_t>(rows) * s_pad);
+    std::vector<int> h_tu(static_cast<size_t>(rows) * 2048u), h_tp(static_cast<size_t>(rows) * 2048u);
+    HIP_OK(hipMemcpyAsync(h_got_pad.data(), d_got_pad, h_got_pad.size() * sizeof(float), hipMemcpyDeviceToHost, stream));
+    HIP_OK(hipMemcpyAsync(h_tu.data(), d_topk_unpad, h_tu.size() * sizeof(int), hipMemcpyDeviceToHost, stream));
+    HIP_OK(hipMemcpyAsync(h_tp.data(), d_topk_pad, h_tp.size() * sizeof(int), hipMemcpyDeviceToHost, stream));
+    HIP_OK(hipStreamSynchronize(stream));
+    for (int r = 0; r < rows; ++r) {
+      CHECK(std::memcmp(h_got.data() + static_cast<size_t>(r) * cols,
+                        h_got_pad.data() + static_cast<size_t>(r) * s_pad,
+                        static_cast<size_t>(cols) * sizeof(float)) == 0);
+      for (int p = cols; p < s_pad; ++p) CHECK(h_got_pad[static_cast<size_t>(r) * s_pad + p] == 12345.0f);
+    }
+    CHECK(std::memcmp(h_tu.data(), h_tp.data(), h_tu.size() * sizeof(int)) == 0);
+    std::printf("  indexer_iu4 +256B LPDDR5X stride stagger (cols=%d -> stride=%d): 0-ULP + canary PASS\n", cols, s_pad);
   }
 }
 
