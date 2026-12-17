@@ -477,6 +477,7 @@ class Engine {
 
   void Reset() {
     sequence_->Reset();
+    ClearPendingSideLists();
     overlap_logits_.Clear();
     head_screen_ws_.active = false;
     head_screen_plan_ = nullptr;
@@ -736,6 +737,8 @@ class Engine {
                            const std::string& dump = "", int mtp_pos = -1) {
     InPrefillScope decode_scope(in_prefill_, false);
     SettlePleSide();
+    ClearPendingSideLists();
+    SideListGuard side_guard{side_gdn_sli_, side_qsa_sli_};
     const int pos0 = (int)sequence_->hist.size();
     const int row_limit = R > kMaxRows ? SpanRows() : kMaxRows;
     const int cap = sequence_->EffectiveCapacity(ActivePassLoop());
@@ -806,10 +809,13 @@ class Engine {
       }
       overlap_logits_.Set(sequence_, sequence_->hist.size());
       FinishPleGather();
+      side_guard.armed = false;
       return ids;
     }
     overlap_logits_.Clear();
-    return Head(m_.final_hc, P, R);
+    auto out = Head(m_.final_hc, P, R);
+    side_guard.armed = false;
+    return out;
   }
 
   bool CanOverlapMtp(int mtp_pos, int R) const {

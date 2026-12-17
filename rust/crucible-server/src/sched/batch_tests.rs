@@ -1054,7 +1054,7 @@ fn test_a_spec_step_of_13_tokens_is_accepted() {
         for id in 2..2 + SPEC_SPAN_MAX as i64 {
             batch.validate_event(&token(1, 5, id), op, &[1], &mut tokens).expect("in span");
         }
-        assert_eq!(tokens[&1].len(), 13);
+        assert_eq!(tokens[&1].len(), SPEC_SPAN_MAX);
         assert!(err_is_runtime(batch.validate_event(&token(1, 5, 50), op, &[1], &mut tokens)));
     }
 }

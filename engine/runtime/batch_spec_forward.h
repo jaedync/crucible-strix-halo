@@ -69,6 +69,8 @@
     for (const auto& span:spans)
       CheckRopeRows(prefixes[span.stream].length,(int)span.tokens.size(),sequences_[span.stream]->rope_mode);
     SettlePleSide();
+    ClearPendingSideLists();
+    SideListGuard side_guard{side_gdn_sli_, side_qsa_sli_};
     std::vector<int> tokens;
     for (const auto& span:spans) tokens.insert(tokens.end(),span.tokens.begin(),span.tokens.end());
     const int rows=tokens.size();
@@ -95,7 +97,9 @@
                    [&](int layer) {
                      Dump(dump,layer+1,rows);
                    });
-    return Head(m_.final_hc,P,rows);
+    auto out=Head(m_.final_hc,P,rows);
+    side_guard.armed=false;
+    return out;
   }
   // One MTP pass over several requests' rows (grouped drafting). Each span is Mtp(stacks, tokens, R, mpos, score)
   // on its own stream: the shared projections run over all rows, attention per span on its stream's MTP cache.
@@ -449,18 +453,49 @@
   float* qsa_raw_side_=nullptr;
   size_t qsa_raw_side_slots_=0;
   std::vector<int> side_qsa_sli_;
+  struct SideListGuard {
+    std::vector<int>& gdn;
+    std::vector<int>& qsa;
+    bool armed = true;
+    ~SideListGuard() {
+      if (armed) {
+        gdn.clear();
+        qsa.clear();
+      }
+    }
+  };
+  void ClearPendingSideLists() {
+    side_gdn_sli_.clear();
+    side_qsa_sli_.clear();
+  }
   void EnsureGdnSide(size_t slots) {
     if (slots <= gdn_side_slots_) return;
-    const size_t cap = std::max(slots, size_t(kLayers - kLayers / kQsaPeriod));
-    if (gdn_side_) HIP_OK(hipFree(gdn_side_));
-    gdn_side_ = Zeros<float>(cap * size_t(kGdnSideRows) * kGdnQkvWidth);
+    const size_t base = size_t(kLayers - kLayers / kQsaPeriod);
+    const size_t cap = std::max(slots, gdn_side_slots_ ? gdn_side_slots_ * 2 : base);
+    const size_t layer_elems = size_t(kGdnSideRows) * kGdnQkvWidth;
+    float* next = Zeros<float>(cap * layer_elems);
+    if (gdn_side_) {
+      if (gdn_side_slots_ > 0) {
+        HIP_OK(hipMemcpyAsync(next, gdn_side_, gdn_side_slots_ * layer_elems * sizeof(float), hipMemcpyDeviceToDevice, 0));
+      }
+      HIP_OK(hipFree(gdn_side_));
+    }
+    gdn_side_ = next;
     gdn_side_slots_ = cap;
   }
   void EnsureQsaRawSide(size_t slots) {
     if (slots <= qsa_raw_side_slots_) return;
-    const size_t cap = std::max(slots, size_t(kLayers / kQsaPeriod));
-    if (qsa_raw_side_) HIP_OK(hipFree(qsa_raw_side_));
-    qsa_raw_side_ = Zeros<float>(cap * size_t(kQsaRawSideRows) * kIdxDim);
+    const size_t base = size_t(kLayers / kQsaPeriod);
+    const size_t cap = std::max(slots, qsa_raw_side_slots_ ? qsa_raw_side_slots_ * 2 : base);
+    const size_t layer_elems = size_t(kQsaRawSideRows) * kIdxDim;
+    float* next = Zeros<float>(cap * layer_elems);
+    if (qsa_raw_side_) {
+      if (qsa_raw_side_slots_ > 0) {
+        HIP_OK(hipMemcpyAsync(next, qsa_raw_side_, qsa_raw_side_slots_ * layer_elems * sizeof(float), hipMemcpyDeviceToDevice, 0));
+      }
+      HIP_OK(hipFree(qsa_raw_side_));
+    }
+    qsa_raw_side_ = next;
     qsa_raw_side_slots_ = cap;
   }
  public:
