@@ -11,11 +11,16 @@ struct Fake final : Model {
   Fake(const std::string& root, int) { if (root.empty()) throw std::runtime_error("bad checkpoint"); }
   int LogitRows() const { return 0; }
   uint32_t state = 0, saved = 0;
-  int end = 0, rollbacks = 0, limit = 0;
+  int end = 0, rollbacks = 0, limit = 0, committed = 0, waits = 0;
+  bool fail_sync = false;
+  void Synchronize() override {
+    ++waits;
+    if (fail_sync) throw Failure(CRUCIBLE_E_DEVICE,"deferred device error");
+  }
   std::vector<float> scores = std::vector<float>(4*32);
   void Reset() override { end = 0; state = 0; }
   void Save() override { saved = state; }
-  void Restore() override { state = saved; ++rollbacks; }
+  void Restore(int kept) override { state = saved; committed = kept; ++rollbacks; }
   static int Next(uint32_t& s, int id) { s = s*17u + id; return 3+(s%29); }
   std::vector<int> Propose(int id, int pos, int depth) override {
     assert(pos == end);
@@ -30,6 +35,10 @@ struct Fake final : Model {
   }
   void Target(std::span<const int> ids, int pos, int rows) override {
     assert(pos == end && rows <= int(ids.size()));
+    if (committed) {
+      assert(rows == 0 && int(ids.size()) == committed);
+      committed = 0;
+    }
     std::fill(scores.begin(), scores.end(), -100.f);
     int skip = int(ids.size()) - rows;
     for (int token : ids) {
@@ -117,5 +126,13 @@ int main() {
       ev = rng()%3 ? session.SpecStep(trial) : session.Step({uint64_t(trial)});
     }
   }
-  assert(model.rollbacks > 30 && !session.Poisoned());
+  assert(model.rollbacks > 30 && !session.Poisoned() && model.waits >= 500);
+  model.fail_sync = true;
+  try { session.Settle(); assert(false); }
+  catch (const Failure& e) { assert(e.Status() == CRUCIBLE_E_DEVICE); }
+  assert(session.Poisoned());
+  constexpr uint64_t need = 66966697216ULL;
+  assert(FitsNano(need, need+(8ULL<<30), 8192));
+  assert(!FitsNano(need, need+(8ULL<<30)-1, 8192));
+  assert(!FitsNano(need, 42, 8192));
 }

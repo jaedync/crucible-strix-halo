@@ -81,6 +81,7 @@ inline void CheckScales(const std::string& name, const uint8_t* src, size_t byte
   }
 }
 
+struct NemoCapacityError : std::runtime_error { using std::runtime_error::runtime_error; };
 class Weights {
  public:
   explicit Weights(const std::string& root, int context) {
@@ -100,7 +101,7 @@ class Weights {
 #ifdef __HIPCC__
     size_t available = 0, total = 0;
     HIP_OK(hipMemGetInfo(&available,&total));
-    Require(available >= need, "insufficient GPU memory for this context");
+    if (available < need) throw NemoCapacityError("insufficient GPU memory for this context");
 #else
     const long pages = sysconf(_SC_AVPHYS_PAGES), page = sysconf(_SC_PAGESIZE);
     Require(pages > 0 && page > 0 && uint64_t(pages)*page >= need, "insufficient host memory");

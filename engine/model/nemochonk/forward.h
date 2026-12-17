@@ -53,7 +53,16 @@ class Network final : public Model {
     // Position zero overwrites each KV prefix before it can be read.
   }
   void Save() override { Buffer::Copy(snapshot_.Data(),state_.Data(),kBank); }
-  void Restore() override { Buffer::Copy(state_.Data(),snapshot_.Data(),kBank); }
+  void Restore(int kept) override {
+    Require(kept > 0 && kept <= logit_rows_, "invalid verification prefix");
+    logit_rows_ = kept;
+    Buffer::Copy(state_.Data(),snapshot_.Data(),kBank);
+  }
+  void Synchronize() override {
+#ifdef __HIPCC__
+    HIP_OK(hipStreamSynchronize(0));
+#endif
+  }
   void Target(std::span<const int> tokens, int pos, int rows) override {
     int m = int(tokens.size());
     Require(m > 0 && m <= kChunk && pos >= 0 && pos <= cap_-m && rows >= 0 && rows <= std::min(m,4),

@@ -9,7 +9,8 @@ class Model {
   virtual ~Model() = default;
   virtual void Reset() = 0;
   virtual void Save() = 0;
-  virtual void Restore() = 0;
+  virtual void Restore(int committed_rows) = 0;
+  virtual void Synchronize() = 0;
   virtual std::vector<int> Propose(int token, int pos, int depth) = 0;
   virtual void Target(std::span<const int> tokens, int pos, int logit_rows) = 0;
   virtual void Commit(std::span<const int> tokens, int pos, bool mtp) = 0;

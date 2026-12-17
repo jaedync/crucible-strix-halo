@@ -4,12 +4,20 @@
 #include "../model/nemochonk/schema.h"
 #include "../runtime/sampling_penalty.h"
 #include "../gfx1151/runtime_memory_policy.h"
+#ifdef __HIPCC__
+#include "../runtime/batch_admission.h"
+#include "../model/nemochonk/weights.h"
+#endif
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <span>
 
 namespace crucible::nemochonk {
+inline bool FitsNano(uint64_t need, uint64_t available, int reserve_mib) {
+  return reserve_mib >= 0 && available >= need && available-need >= (uint64_t(reserve_mib) << 20);
+}
+
 class NemoSession final : public ffi::SessionBackend {
   using Clock = std::chrono::steady_clock;
   using Events = ffi::Events;
@@ -18,9 +26,12 @@ class NemoSession final : public ffi::SessionBackend {
   NemoSession(Model& model, int capacity, bool draft) : model_(model), capacity_(capacity), draft_(draft) {}
   ffi::SessionInfo Info() const override { return {1,capacity_,kChunk}; }
   bool Poisoned() const override { return poisoned_; }
-  void Settle() override {}
+  void Settle() override {
+    Guard([&] { model_.Synchronize(); return Events{}; });
+  }
   void Close(uint64_t id) override {
     Check(id_ == id && id, "unknown request");
+    Settle();
     id_ = 0;
   }
   Events Open(uint64_t id, const ffi::OpenRequest& r) override {
@@ -117,6 +128,8 @@ class NemoSession final : public ffi::SessionBackend {
   }
   void Finish(Events& out) {
     if (!progress_.stopped && progress_.completion_tokens < uint64_t(request_.max_tokens)) return;
+    // An MTP cache write can still be in flight after the final target logit download.
+    model_.Synchronize();
     progress_.kind = CRUCIBLE_EVENT_DONE;
     out.push_back(progress_);
     id_ = 0;
@@ -145,7 +158,7 @@ class NemoSession final : public ffi::SessionBackend {
       input.resize(out.size());
       if (int(input.size()) <= depth) {
         // Never invert a delta update. Restore the unmodified bits, then replay just committed inputs.
-        model_.Restore();
+        model_.Restore(int(input.size()));
         model_.Target(input,cursor_,0);
       }
       Commit(input);
@@ -185,7 +198,7 @@ class NemoClaim {
 template<class Network> class NemoEngine final : public ffi::EngineBackend {
  public:
   explicit NemoEngine(const ffi::LoadConfig& cfg)
-      : context_(cfg.context), draft_(cfg.mtp_window != 0), network_(cfg.checkpoint,context_) {}
+      : context_(AdmitContext(cfg.context)), draft_(cfg.mtp_window != 0), network_(cfg.checkpoint,context_) {}
   ffi::EngineInfo Info() const override { return {kVocab,context_,kChunk,2,72,kWidth}; }
   std::unique_ptr<ffi::SessionBackend> CreateSession(const ffi::SessionConfig& cfg) override {
     if (created_) throw ffi::Failure(CRUCIBLE_E_BUSY,"reload the engine before creating another session");
@@ -205,6 +218,14 @@ template<class Network> class NemoEngine final : public ffi::EngineBackend {
     }
   }
  private:
+  static int AdmitContext(int context) {
+#ifdef __HIPCC__
+    // Check the process claim first. A duplicate load must report BUSY even if memory is low.
+    if (!FitsNano(Reservation(context),AvailableHostMemory().value_or(0),8192))
+      throw ffi::Failure(CRUCIBLE_E_REFUSED,"NemoChonk needs more free host memory for this context");
+#endif
+    return context;
+  }
   NemoClaim claim_;  // Release only after all device buffers are free.
   bool created_ = false;
   int context_;
