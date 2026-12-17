@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <vector>
@@ -44,7 +45,8 @@ void Record(const crucible_event_t* e, void* data) {
 Run Generate(crucible_engine_t* engine, crucible_session_t* session, int vocab, int spec, double temperature) {
   Run run;
   run.tokens.reserve(kSteps);
-  run.logits.resize(size_t(vocab)*kSteps);
+  // A missing write must fail the finite check, even if both passes skip it.
+  run.logits.resize(size_t(vocab)*kSteps,std::numeric_limits<float>::quiet_NaN());
   const uint64_t id = 1 + spec;
   crucible_open_req_t r{};
   r.struct_size = sizeof(r);
@@ -86,7 +88,8 @@ void Compare(crucible_engine_t* engine, crucible_session_t* session, int vocab, 
     auto mtp = Generate(engine,session,vocab,spec,temperature);
     if (ar.tokens != mtp.tokens || std::memcmp(ar.logits.data(),mtp.logits.data(),bytes))
       throw std::runtime_error("speculative output differs from AR");
-    if (mtp.proposed <= mtp.accepted) throw std::runtime_error("no rejection exercised");
+    if (mtp.accepted <= 0 || mtp.proposed <= mtp.accepted)
+      throw std::runtime_error("expected both accepted and rejected drafts");
     std::printf("spec=%d accepted=%lld proposed=%lld bitwise match\n",spec,
                 static_cast<long long>(mtp.accepted),static_cast<long long>(mtp.proposed));
   }
