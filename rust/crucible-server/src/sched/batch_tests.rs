@@ -1030,7 +1030,7 @@ fn test_limit_is_the_engine_one() {
     let rest = &text[at + "inline constexpr int kSpecSpanMax = ".len()..];
     let value: usize = rest[..rest.find(';').expect(";")].parse().expect("number");
     assert_eq!(SPEC_SPAN_MAX, value);
-    assert_eq!(SPEC_SPAN_MAX, 13);
+    assert_eq!(SPEC_SPAN_MAX, 16);
 }
 
 fn span_backend() -> (Batch, Arc<SchedJob>) {

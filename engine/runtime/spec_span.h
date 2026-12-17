@@ -1,12 +1,12 @@
-// Single-session verify span. CRUCIBLE_SPEC_SPAN=N (9..13) lets one session verify up
+// Single-session verify span. CRUCIBLE_SPEC_SPAN=N (9..16) lets one session verify up
 // to N rows in one pass (draft depth N - 1); unset or 8 keeps the trunk limit of kMaxRows rows. Exact: only the
 // verify width changes, and every row's result is the row's own (the packed passes of 9..16 rows prove the trunk
 // layers). The pure rules are here so a CPU test checks them (tests/spec_span_test.cpp).
 //
-// Why 13 and not 16: the GDN qkv ring and the QSA raw-key ring have 16 slots and the next forward reads 3 old rows,
-// so a span may write at most 13 new slots. The PLE ring reads 9 old rows, so rows from 8 on of a span go to a side
-// buffer and enter the ring only when the host keeps them (Engine::Truncate). Spans of 14..16 rows need the same side
-// rows for the GDN and QSA rings (next step in the findings file).
+// Why 16: the PLE ring reads 9 old rows, so rows from 8 on of a span go to ple_side_ and enter the ring only
+// when the host keeps them (Engine::Truncate / SettlePleSide). The GDN qkv ring and the QSA raw-key ring have
+// 16 slots and the next forward reads 3 old rows, so rows from 13 on go to gdn_side_ / qsa_raw_side_ and enter
+// their rings on settlement as well. Past 16 hits GdnVerifySplitKernel's 32 KiB LDS and kHeadScreenMaxRows=16.
 #pragma once
 #include <cstdio>
 #include <cstdlib>
@@ -19,9 +19,13 @@
 #include "fatal.h"
 
 namespace crucible {
-inline constexpr int kSpecSpanMax = 13;
+inline constexpr int kSpecSpanMax = 16;
 inline constexpr int kSpecSpanPendRows = 2 * kMaxRows;  // 16 pending GDN rows per head for solo verify spans
 inline constexpr int kPleSideRows = kSpecSpanMax - kMaxRows;  // span rows past the PLE ring's safe 8
+inline constexpr int kGdnRingSafeRows = 13;  // 16-slot GDN qkv ring keeps 3 old rows
+inline constexpr int kGdnSideRows = kSpecSpanMax - kGdnRingSafeRows;  // 3 side rows for spans 14..16
+inline constexpr int kQsaRawRingSafeRows = 13;  // 16-slot QSA raw-key ring keeps 3 old rows
+inline constexpr int kQsaRawSideRows = kSpecSpanMax - kQsaRawRingSafeRows;  // 3 side rows for spans 14..16
 
 // nullptr, "" and "8": kMaxRows (off). "9".."13": that span. Anything else: -1 (the caller stops).
 inline int ResolveSpecSpan(const char* v) {
@@ -43,6 +47,16 @@ inline constexpr bool PleSideRow(int row) { return row >= kMaxRows; }
 inline constexpr int PleSideKeep(int rows, int kept) {
   const int k = kept < rows ? kept : rows;
   return k > kMaxRows ? k - kMaxRows : 0;
+}
+inline constexpr bool GdnSideRow(int row) { return row >= kGdnRingSafeRows; }
+inline constexpr int GdnSideKeep(int rows, int kept) {
+  const int k = kept < rows ? kept : rows;
+  return k > kGdnRingSafeRows ? k - kGdnRingSafeRows : 0;
+}
+inline constexpr bool QsaRawSideRow(int row) { return row >= kQsaRawRingSafeRows; }
+inline constexpr int QsaRawSideKeep(int rows, int kept) {
+  const int k = kept < rows ? kept : rows;
+  return k > kQsaRawRingSafeRows ? k - kQsaRawRingSafeRows : 0;
 }
 // MTP passes (rows each, oldest pairs first) that leave at most `keep` of `pending` pairs (keep >= 1). The MTP takes
 // kMaxRows rows per call.
