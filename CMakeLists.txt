@@ -279,6 +279,12 @@ target_link_libraries(deepseekv41_router_wmma_host_test PRIVATE Threads::Threads
 target_compile_options(deepseekv41_router_wmma_host_test PRIVATE -O2 -UNDEBUG)
 add_test(NAME deepseekv41_router_wmma_host_test COMMAND deepseekv41_router_wmma_host_test)
 
+# v0.45.2 Wht128 iu4 Lightning Indexer packing, budget, fallback, and recall checks (indexer_iu4.h).
+add_executable(deepseekv41_indexer_iu4_host_test tests/deepseekv41/test_deepseekv41_indexer_iu4_host.cc)
+target_include_directories(deepseekv41_indexer_iu4_host_test PRIVATE "${CMAKE_SOURCE_DIR}")
+target_compile_options(deepseekv41_indexer_iu4_host_test PRIVATE -O2 -UNDEBUG)
+add_test(NAME deepseekv41_indexer_iu4_host_test COMMAND deepseekv41_indexer_iu4_host_test)
+
 add_executable(deepseekv41_parity_driver tests/deepseekv41/deepseekv41_parity_driver.cc)
 target_include_directories(deepseekv41_parity_driver PRIVATE "${CMAKE_SOURCE_DIR}")
 target_link_libraries(deepseekv41_parity_driver PRIVATE crucible_host Threads::Threads)

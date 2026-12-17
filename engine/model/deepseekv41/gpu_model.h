@@ -28,6 +28,7 @@
 #include "gpu_state.h"
 #include "gpu_weights.h"
 #include "hc_fused.h"
+#include "indexer_iu4.h"
 #include "prefill_wmma.h"
 #include "router_wmma.h"
 #include "split_attention.h"
@@ -3266,8 +3267,14 @@ class DeepseekV41GpuModel {
       const auto* weights = ws_.idx_head_w + static_cast<size_t>(r0) * INH;
       const Dsv41KvBank keys(st.index_k[kv_src_slot], st.native);
       // The PHASE_ATTN partial buffer (280 MiB at T >= 2048) is free after projecting the head weights.
+      // Default prefill uses the orthonormal Wht128 INT4 WMMA indexer (32 keys/wave, 68.52 MiB at 1M);
+      // CRUCIBLE_EXACT=1 keeps exact FP32 scoring.
       if (!exact_mode && simulate_act_quant_ && INH == 32 && IHD == 128 &&
-          gpu_detail::UseByteIndex(seqlen, rc, end_comp, ws_.exl3_part_attn_cap)) {
+          UseIu4Index(seqlen, rc, end_comp, ws_.exl3_part_attn_cap)) {
+        RunIu4Index(queries, weights, keys, ws_.d_comp_lens + r0, d_cand_ptr, rc, end_comp, w_scale,
+                    ws_.exl3_part_attn, ws_.idx_scores, stream);
+      } else if (!exact_mode && simulate_act_quant_ && INH == 32 && IHD == 128 &&
+                 gpu_detail::UseByteIndex(seqlen, rc, end_comp, ws_.exl3_part_attn_cap)) {
         gpu_detail::RunByteIndex(queries, weights, keys, ws_.d_comp_lens + r0, d_cand_ptr, rc, end_comp,
                                  w_scale, ws_.exl3_part_attn, ws_.idx_scores, stream);
       } else if (INH == 32 && IHD == 128 && (rc > 1 || end_comp >= 2048)) {
@@ -3477,7 +3484,11 @@ class DeepseekV41GpuModel {
         const auto* queries = ws_.idx_q + static_cast<size_t>(r0) * static_cast<size_t>(INH * IHD);
         const auto* weights = ws_.idx_head_w + static_cast<size_t>(r0) * static_cast<size_t>(INH);
         if (!exact_mode && simulate_act_quant_ && INH == 32 && IHD == 128 &&
-            gpu_detail::UseByteIndex(row_cnt[b], rc, end_comp, ws_.exl3_part_attn_cap)) {
+            UseIu4Index(row_cnt[b], rc, end_comp, ws_.exl3_part_attn_cap)) {
+          RunIu4Index(queries, weights, keys, ws_.d_comp_lens + r0, d_cand_ptr, rc, end_comp, w_scale,
+                      ws_.exl3_part_attn, ws_.idx_scores, stream);
+        } else if (!exact_mode && simulate_act_quant_ && INH == 32 && IHD == 128 &&
+                   gpu_detail::UseByteIndex(row_cnt[b], rc, end_comp, ws_.exl3_part_attn_cap)) {
           gpu_detail::RunByteIndex(queries, weights, keys, ws_.d_comp_lens + r0, d_cand_ptr, rc, end_comp, w_scale,
                                    ws_.exl3_part_attn, ws_.idx_scores, stream);
         } else if (INH == 32 && IHD == 128 && (rc > 1 || end_comp >= 2048)) {

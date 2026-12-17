@@ -19,11 +19,13 @@
 #include <hip/hip_runtime.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <numeric>
 #include <random>
 #include <string>
 #include <vector>
@@ -344,6 +346,198 @@ void TestRouterWmma(hipStream_t stream) {
   }
 }
 
+// P2c: Wht128 iu4 Lightning Indexer GPU verification:
+//   1) Exact 0-ULP integer WMMA parity of Dsv41Iu4IndexKernel vs host INT4 reference (causal lengths + cand_mask +
+//      non-multiple-of-256 tail keys);
+//   2) Per-tile FP32 fallback isolation for extreme/non-finite query rows and key blocks;
+//   3) End-to-end RunIu4Index top-K recall >= 0.975 and score-mass capture >= 0.999 vs Dsv41TiledIndexKernel at 4K keys.
+void TestIndexerIu4(hipStream_t stream) {
+  constexpr int rows = 8, heads = 32, dim = 128;
+  const float w_scale = (1.0f / std::sqrt(float(dim))) * (1.0f / std::sqrt(float(heads)));
+
+  // Part 1: Direct Dsv41Iu4IndexKernel 0-ULP check on known packed nibbles, non-multiple-of-256 cols, causal + mask.
+  {
+    constexpr int cols = 539;
+    std::mt19937 rng(45211u);
+    std::uniform_int_distribution<int> qd(-7, 7);
+    std::uniform_real_distribution<float> sd(0.05f, 1.5f);
+    const size_t vectors = static_cast<size_t>(rows) * heads + cols;
+    std::vector<uint16_t> h_codes(vectors * 32u);
+    std::vector<float> h_scales(vectors), h_w(static_cast<size_t>(rows) * heads);
+    std::vector<uint8_t> h_mask(static_cast<size_t>(rows) * cols);
+    for (size_t i = 0; i < h_codes.size(); ++i) h_codes[i] = Iu4Pack4Nibbles(qd(rng), qd(rng), qd(rng), qd(rng));
+    for (float& s : h_scales) s = sd(rng);
+    for (float& w : h_w) w = sd(rng);
+    for (uint8_t& m : h_mask) m = static_cast<uint8_t>((rng() % 3) != 0);
+    const std::vector<int> h_lens = {0, 1, 17, 255, 256, 257, 513, cols};
+
+    Dsv41DeviceArena arena(8u << 20);
+    auto* d_codes = arena.UploadVector(h_codes);
+    auto* d_scales = arena.UploadVector(h_scales);
+    auto* d_w = arena.UploadVector(h_w);
+    auto* d_lens = arena.UploadVector(h_lens);
+    auto* d_mask = arena.UploadVector(h_mask);
+    auto* d_out = reinterpret_cast<float*>(arena.AllocBytes(static_cast<size_t>(rows) * cols * sizeof(float)));
+
+    for (bool masked : {false, true}) {
+      HIP_OK(hipMemsetAsync(d_out, 0xFF, static_cast<size_t>(rows) * cols * sizeof(float), stream));
+      hipLaunchKernelGGL(Dsv41Iu4IndexKernel,
+                         dim3(static_cast<unsigned>((cols + kIu4KeysPerBlock - 1) / kIu4KeysPerBlock),
+                              static_cast<unsigned>(rows)),
+                         dim3(256), 0, stream, reinterpret_cast<const uint8_t*>(d_codes), d_w, d_scales, d_lens,
+                         masked ? d_mask : nullptr, cols, w_scale, d_out);
+      std::vector<float> h_got(static_cast<size_t>(rows) * cols);
+      HIP_OK(hipMemcpyAsync(h_got.data(), d_out, h_got.size() * sizeof(float), hipMemcpyDeviceToHost, stream));
+      HIP_OK(hipStreamSynchronize(stream));
+      for (int r = 0; r < rows; ++r) {
+        const int len = std::min(cols, h_lens[static_cast<size_t>(r)]);
+        for (int c = 0; c < cols; ++c) {
+          const size_t off = static_cast<size_t>(r) * cols + c;
+          if (c >= len || (masked && !h_mask[off])) {
+            CHECK(std::isinf(h_got[off]) && h_got[off] < 0.0f);
+            continue;
+          }
+          // Match exact 4-way FMA + parity reduction order of Dsv41Iu4IndexKernel.
+          float sum_p[2] = {0.0f, 0.0f};
+          for (int parity = 0; parity < 2; ++parity) {
+            float p[4] = {};
+            for (int h = 0; h < 2; ++h) {
+              for (int j = 0; j < 8; ++j) {
+                const int head = r * 32 + h * 16 + 2 * j + parity;
+                const size_t qv = static_cast<size_t>(cols) + static_cast<size_t>(head);
+                int dot = 0;
+                for (int lane = 0; lane < 32; ++lane) {
+                  const uint16_t qa = h_codes[qv * 32u + lane];
+                  const uint16_t kb = h_codes[static_cast<size_t>(c) * 32u + lane];
+                  for (int i = 0; i < 4; ++i) dot += Iu4UnpackNibble(qa, i) * Iu4UnpackNibble(kb, i);
+                }
+                const float val = float(dot) * (h_scales[static_cast<size_t>(c)] * h_scales[qv]);
+                const float next = std::fmaf(val, h_w[static_cast<size_t>(head)] * w_scale, p[j & 3]);
+                p[j & 3] = val > 0.0f ? next : p[j & 3];
+              }
+            }
+            sum_p[parity] = (p[0] + p[2]) + (p[1] + p[3]);
+          }
+          const float ref = sum_p[0] + sum_p[1];
+          CHECK(std::memcmp(&ref, &h_got[off], sizeof(float)) == 0);
+        }
+      }
+    }
+    std::printf("  indexer_iu4 direct kernel (cols=%d, masked=0/1): 0-ULP PASS\n", cols);
+  }
+
+  // Part 2: End-to-end RunIu4Index recall + extreme/NaN tile fallback vs Dsv41TiledIndexKernel at cols=4096.
+  {
+    constexpr int cols = 4096;
+    constexpr int kTopics = 12;
+    std::mt19937 rng(45212u);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    std::uniform_real_distribution<float> wd(0.25f, 1.5f);
+    std::vector<float> basis(kTopics * dim);
+    for (float& x : basis) x = nd(rng) * 0.5f;
+
+    std::vector<uint16_t> h_k_bf16(static_cast<size_t>(cols) * dim);
+    std::vector<float> h_q(static_cast<size_t>(rows) * heads * dim);
+    std::vector<float> h_w(static_cast<size_t>(rows) * heads);
+    for (int c = 0; c < cols; ++c) {
+      const int t1 = c % kTopics, t2 = (c * 7 + 3) % kTopics;
+      const float a1 = 0.6f + 0.8f * std::fabs(nd(rng)), a2 = 0.35f * nd(rng);
+      for (int d = 0; d < dim; ++d) {
+        float v = a1 * basis[t1 * dim + d] + a2 * basis[t2 * dim + d] + 0.35f * nd(rng);
+        if (d == 0) v *= 8.0f;  // single-channel nuisance outlier rescued by Wht128
+        h_k_bf16[static_cast<size_t>(c) * dim + d] = crucible::exl3_host::F32ToBf16Bits(v);
+      }
+    }
+    for (int r = 0; r < rows; ++r) {
+      const int pref = r % kTopics;
+      for (int h = 0; h < heads; ++h) {
+        h_w[static_cast<size_t>(r) * heads + h] = wd(rng);
+        const int ht = (pref + (h % 3)) % kTopics;
+        for (int d = 0; d < dim; ++d) {
+          float v = 1.1f * basis[ht * dim + d] + 0.3f * nd(rng);
+          if (d == 0) v *= 0.1f;
+          h_q[(static_cast<size_t>(r) * heads + h) * dim + d] = v;
+        }
+      }
+    }
+    // Inject one fallback-triggering key block (1e20f) and one fallback-triggering query row (1e20f).
+    h_k_bf16[static_cast<size_t>(35) * dim + 5] = crucible::exl3_host::F32ToBf16Bits(1e20f);
+    h_q[(static_cast<size_t>(7) * heads + 2) * dim + 3] = 1e20f;
+
+    const std::vector<int> h_lens(rows, cols);
+    const size_t scratch_floats = Iu4IndexFloats(rows, cols);
+    Dsv41DeviceArena arena(16u << 20);
+    auto* d_q = arena.UploadVector(h_q);
+    auto* d_w = arena.UploadVector(h_w);
+    auto* d_k = arena.UploadVector(h_k_bf16);
+    auto* d_lens = arena.UploadVector(h_lens);
+    auto* d_scratch = reinterpret_cast<float*>(arena.AllocBytes(scratch_floats * sizeof(float)));
+    auto* d_ref = reinterpret_cast<float*>(arena.AllocBytes(static_cast<size_t>(rows) * cols * sizeof(float)));
+    auto* d_got = reinterpret_cast<float*>(arena.AllocBytes(static_cast<size_t>(rows) * cols * sizeof(float)));
+    const Dsv41KvBank bank(d_k);
+
+    hipLaunchKernelGGL(Dsv41TiledIndexKernel, dim3((cols + 7) / 8, rows), dim3(256), 0, stream, d_q, d_w, bank, d_lens,
+                       nullptr, cols, w_scale, d_ref);
+    RunIu4Index(d_q, d_w, bank, d_lens, nullptr, rows, cols, w_scale, d_scratch, d_got, stream);
+
+    std::vector<float> h_ref(static_cast<size_t>(rows) * cols), h_got(static_cast<size_t>(rows) * cols);
+    HIP_OK(hipMemcpyAsync(h_ref.data(), d_ref, h_ref.size() * sizeof(float), hipMemcpyDeviceToHost, stream));
+    HIP_OK(hipMemcpyAsync(h_got.data(), d_got, h_got.size() * sizeof(float), hipMemcpyDeviceToHost, stream));
+    HIP_OK(hipStreamSynchronize(stream));
+
+    // Fallback row 7 and fallback key block 4 (keys 32..39) must be 0-ULP identical to Dsv41TiledIndexKernel.
+    CHECK(std::memcmp(h_ref.data() + static_cast<size_t>(7) * cols, h_got.data() + static_cast<size_t>(7) * cols,
+                      static_cast<size_t>(cols) * sizeof(float)) == 0);
+    for (int r = 0; r < rows; ++r) {
+      CHECK(std::memcmp(h_ref.data() + static_cast<size_t>(r) * cols + 32,
+                        h_got.data() + static_cast<size_t>(r) * cols + 32, 8 * sizeof(float)) == 0);
+    }
+
+    // Measure top-512 (top-12.5% selectivity matching 2048/16K) and top-2048 recall & score-mass on clean rows 0..6.
+    double rec512 = 0.0, rec2048 = 0.0, mass2048 = 0.0;
+    for (int r = 0; r < 7; ++r) {
+      const float* ex = h_ref.data() + static_cast<size_t>(r) * cols;
+      const float* ap = h_got.data() + static_cast<size_t>(r) * cols;
+      auto topk = [&](const float* s, int k) {
+        std::vector<int> idx(cols);
+        std::iota(idx.begin(), idx.end(), 0);
+        std::partial_sort(idx.begin(), idx.begin() + k, idx.end(),
+                          [&](int a, int b) { return s[a] != s[b] ? s[a] > s[b] : a < b; });
+        idx.resize(static_cast<size_t>(k));
+        return idx;
+      };
+      for (int k : {512, 2048}) {
+        const auto ex_top = topk(ex, k), ap_top = topk(ap, k);
+        std::vector<uint8_t> in_ex(cols, 0);
+        double em = 0.0, am = 0.0;
+        for (int i : ex_top) {
+          in_ex[static_cast<size_t>(i)] = 1;
+          em += std::max(0.0, double(ex[i]));
+        }
+        int hits = 0;
+        for (int i : ap_top) {
+          if (in_ex[static_cast<size_t>(i)]) ++hits;
+          am += std::max(0.0, double(ex[i]));
+        }
+        if (k == 512) {
+          rec512 += double(hits) / 512.0;
+        } else {
+          rec2048 += double(hits) / 2048.0;
+          mass2048 += em > 0.0 ? (am / em) : 1.0;
+        }
+      }
+    }
+    rec512 /= 7.0;
+    rec2048 /= 7.0;
+    mass2048 /= 7.0;
+    std::printf("  indexer_iu4 e2e (cols=%d, 8x outlier + fallback): rec@512=%.4f rec@2048=%.4f mass@2048=%.5f\n",
+                cols, rec512, rec2048, mass2048);
+    CHECK(rec512 >= 0.980);
+    CHECK(rec2048 >= 0.970);
+    CHECK(mass2048 >= 0.999);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -355,6 +549,7 @@ int main() {
   TestPackedDenseWidths(stream);
   TestPackedWoAK6(stream);
   TestRouterWmma(stream);
+  TestIndexerIu4(stream);
   RunV0452HcFusedCases(stream, g_failures);
   TestLongPrefill1214(exact_mode, stream);
   HIP_OK(hipStreamSynchronize(stream));
