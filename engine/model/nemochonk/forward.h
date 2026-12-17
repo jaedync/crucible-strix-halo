@@ -21,6 +21,29 @@ inline constexpr auto Dsa = cpu_dsa;
 #endif
 
 struct Workspace {
+#ifdef __HIPCC__
+  // Only one branch uses a slot at a time on the default stream. Readout
+  // replaces the last shortcut. Teacher forcing keeps that hidden row live
+  // until it copies the next anchor, but does not use the target streams.
+  union { float streams[kChunk*3*kWidth]; float residual[kChunk*kWidth]; };
+  union { float shortcut[kChunk*kWidth]; float hidden[kChunk*kWidth]; };
+  float x[kChunk*kWidth], update[kChunk*kWidth], anchor[kWidth], feedback[kWidth];
+  union { float heads[kChunk*4096]; float routed[kChunk*kWidth]; float temp[kChunk*kWidth]; };
+  // W1 writes BF16 for prefill. Decode and the exact path fit their FP32
+  // intermediates in the same bytes. The fused GDP input also fits here.
+  union {
+    float expert_mid[kChunk*kTop*kInner/2];
+    float mid[kChunk*kDenseWidth];
+    float q[kChunk*4096];
+    float concat[kChunk*2*kWidth];
+  };
+  float k[kExactChunk*9216], v[kExactChunk*4608];
+  static_assert(kExactChunk*4608>=kChunk*256 && kExactChunk<=kChunk/2);
+  float gate[kExactChunk*1536], decay[kExactChunk*24], beta[kExactChunk*72];
+  float iq[kChunk*512], ik[kChunk*128], iw[kChunk*4];
+  float routing[kChunk*kExperts], down[kChunk*kLatent], mixture[kChunk*kLatent];
+  gpu::Scratch gpu;
+#else
   // The target hidden rows survive draft teacher forcing. Proposal rows never replace the anchor.
   float streams[kChunk*3*kWidth], hidden[kChunk*kWidth], anchor[kWidth], feedback[kWidth];
   float concat[kChunk*2*kWidth], residual[kChunk*kWidth];
@@ -30,11 +53,6 @@ struct Workspace {
   float temp[kChunk*kWidth], iq[kChunk*512], ik[kChunk*128], iw[kChunk*4];
   float mid[kChunk*kDenseWidth], routing[kChunk*kExperts], down[kChunk*kLatent];
   float mixture[kChunk*kLatent], routed[kChunk*kWidth];
-#ifdef __HIPCC__
-  gpu::Scratch gpu;
-  gpu::AttentionScratch attention;
-  float expert_mid[kChunk*kTop*kInner], expert_out[kChunk*kTop*kLatent];
-#else
   float expert_mid[kTop*kInner], expert_out[kTop*kLatent];
 #endif
   float weights[kChunk*kTop];
@@ -44,9 +62,9 @@ struct Workspace {
 inline constexpr size_t kBank = kGdp * gdp_state_bytes();
 static_assert(gdp_scratch_bytes() == 0 && kBank == 31653888);
 #ifdef __HIPCC__
-// The existing admission bound includes the original BF16 and FP32 scale
-// tensors. MXFP8 saves over 1 GiB even if every Huffman row falls back to BF16.
-static_assert(kBank + gpu::kSnapshots + sizeof(Workspace) < (512 << 20));
+// The exact MXFP8 pack saves more than the workspace and snapshot bank.
+static_assert(sizeof(Workspace)<(512 << 20));
+static_assert(kBank + gpu::kSnapshots + sizeof(Workspace) < (1ULL << 30));
 #else
 static_assert(2*kBank + sizeof(Workspace) + kStage < (256 << 20));
 #endif
@@ -55,7 +73,7 @@ static_assert(kDsa*dsa_row_bytes(false) + dsa_row_bytes(true) == 6436);
 class Network final : public Model {
  public:
   Network(const std::string& root, int capacity)
-      : w_(root,capacity), plan_(w_), work_(sizeof(Workspace)), a_(reinterpret_cast<Workspace*>(work_.Data())),
+      : w_(root,capacity,exact_), plan_(w_), work_(sizeof(Workspace)), a_(reinterpret_cast<Workspace*>(work_.Data())),
         state_(kBank),
 #ifdef __HIPCC__
         snapshot_(gpu::kSnapshots), cap_(capacity) {
@@ -65,6 +83,7 @@ class Network final : public Model {
     for (int i=0;i<=kDsa;++i) kv_[i].Allocate(dsa_row_bytes(i==kDsa)*cap_);
 #endif
   }
+  int PassRows() const override { return exact_ ? kExactChunk : kChunk; }
   void Reset() override {
     state_.Zero(kBank);
     logit_rows_ = 0;
@@ -93,7 +112,7 @@ class Network final : public Model {
   }
   void Target(std::span<const int> tokens, int pos, int rows) override {
     int m = int(tokens.size());
-    Require(m > 0 && m <= kChunk && pos >= 0 && pos <= cap_-m && rows >= 0 && rows <= std::min(m,4),
+    Require(m > 0 && m <= PassRows() && pos >= 0 && pos <= cap_-m && rows >= 0 && rows <= std::min(m,4),
             "invalid target span");
 #ifdef __HIPCC__
     Embed(a_->streams,tokens,3);
@@ -157,8 +176,13 @@ class Network final : public Model {
       if (i) gpu::EmbedRows<<<dim3(kWidth/256,1),256>>>(a_->concat,plan_.embedding,a_->gpu.tokens+i-1,1);
       else Ops::Embed(a_->concat,Embedding(token),1);
       DraftBody(i ? a_->feedback : a_->anchor,pos+i-1);
-      Head(a_->feedback,1,false);
-      gpu::Select(&a_->gpu,a_->logits,a_->gpu.tokens+i);
+      if (exact_) {
+        Head(a_->feedback,1,false);
+        gpu::Select(&a_->gpu,a_->logits,a_->gpu.tokens+i);
+      } else {
+        HIP_OK(kernels::g64::Draft(plan_.draft_head,a_->feedback,a_->gpu.draft_logits));
+        gpu::Select(&a_->gpu,a_->gpu.draft_logits,a_->gpu.tokens+i);
+      }
 #else
       Draft(token,i ? a_->feedback : a_->anchor,pos+i-1);
       Head(a_->feedback,1);
@@ -174,8 +198,21 @@ class Network final : public Model {
   }
   std::span<const float> Logits(int row) override {
     Require(row >= 0 && row < logit_rows_, "unavailable logits");
+#ifdef __HIPCC__
+    // Keep the full rows available for the C ABI and phase changes without
+    // transferring 1 MiB per row for an ordinary greedy request.
+    if (host_.empty()) {
+      host_.resize(logit_rows_*kVocab);
+      Buffer::Fetch(host_.data(),a_->logits,host_.size()*sizeof(float));
+    }
+#endif
     return {host_.data()+row*kVocab,kVocab};
   }
+#ifdef __HIPCC__
+  std::span<const int> Greedy() const override {
+    return {selected_.data(),exact_ ? 0u : size_t(logit_rows_)};
+  }
+#endif
   int LogitRows() const { return logit_rows_; }
  private:
   static void CheckLaunch() {
@@ -189,6 +226,13 @@ class Network final : public Model {
   }
   void Head(const float* h, int m, bool fetch=true) {
 #ifdef __HIPCC__
+    if (!exact_) {
+      HIP_OK(kernels::g64::Project<false>(plan_.target_head,h,a_->logits,m));
+      gpu::SelectTarget(&a_->gpu,a_->logits,m,selected_.data());
+      host_.clear();
+      logit_rows_=m;
+      return;
+    }
     HIP_OK(kernels::huffman::Project(plan_.head,h,a_->logits,m,nullptr));
     if (!fetch) return;
 #else
@@ -198,9 +242,14 @@ class Network final : public Model {
     Buffer::Fetch(host_.data(),a_->logits,host_.size()*sizeof(float));
     logit_rows_ = m;
   }
-  void Bf(float* y, const float* x, BfWeight w, int m, int n, int k=kWidth, bool round=true) {
+  void Bf(float* y, const float* x, Plain w, int m, int n, int k=kWidth, bool round=true) {
 #ifdef __HIPCC__
-    gpu::Dense(w,x,y,m,n,k,exact_);
+    if (!exact_) {
+      if (round) HIP_OK(kernels::g64::Project<true>(w.q8,x,y,m));
+      else HIP_OK(kernels::g64::Project<false>(w.q8,x,y,m));
+      return;
+    }
+    gpu::Dense(w.bf,x,y,m,n,k,true);
 #else
     Linear(y,x,w,nullptr,m,n,k);
 #endif
@@ -216,7 +265,8 @@ class Network final : public Model {
   }
   void Mx(float* y, const float* prepared, Scaled w, int m) {
 #ifdef __HIPCC__
-    HIP_OK(kernels::Mx8Project<true>(w,prepared,y,m,w.n,exact_,nullptr));
+    if (exact_) HIP_OK(kernels::Mx8Project<true>(w.mx,prepared,y,m,w.n,true,nullptr));
+    else HIP_OK(kernels::g64::Project<true>(w.q8,prepared,y,m));
 #else
     Linear(y,prepared,w.weight,w.scales,m,w.n,w.k);
     Ops::Round(y,m*w.n);
@@ -244,13 +294,23 @@ class Network final : public Model {
 #endif
   void Recurrent(const RecurrentWeights& w, int m, int layer) {
 #ifdef __HIPCC__
-    gpu::ProjectLossless(&a_->gpu,w.q,a_->x,a_->q,m,exact_);
-    gpu::ProjectLossless(&a_->gpu,w.k,a_->x,a_->k,m,exact_);
-    gpu::ProjectLossless(&a_->gpu,w.v,a_->x,a_->v,m,exact_);
-    gpu::ProjectLossless(&a_->gpu,w.gate,a_->x,a_->gate,m,exact_);
-    Bf(a_->decay,a_->x,w.decay,m,24,kWidth,false);
-    Bf(a_->beta,a_->x,w.beta,m,72,kWidth,false);
-    kernels::GdpRows io{a_->q,a_->decay,a_->heads,kWidth,24,1536,true,a_->k,a_->v,a_->gate,a_->beta};
+    kernels::GdpRows io{};
+    if (exact_) {
+      gpu::ProjectLossless(&a_->gpu,w.q,a_->x,a_->q,m,true);
+      gpu::ProjectLossless(&a_->gpu,w.k,a_->x,a_->k,m,true);
+      gpu::ProjectLossless(&a_->gpu,w.v,a_->x,a_->v,m,true);
+      gpu::ProjectLossless(&a_->gpu,w.gate,a_->x,a_->gate,m,true);
+      gpu::Dense(w.decay,a_->x,a_->decay,m,24,kWidth,true);
+      gpu::Dense(w.beta,a_->x,a_->beta,m,72,kWidth,true);
+      io={a_->q,a_->decay,a_->heads,kWidth,24,1536,true,a_->k,a_->v,a_->gate,a_->beta};
+    } else {
+      // GDP and MoE run on separate layers. Reuse the two expert buffers
+      // for the contiguous Q/K/V/gate and decay/beta projections.
+      static_assert(kTop*kInner/2>=kernels::kGdpInput && kExperts>=kernels::kGdpLogits);
+      HIP_OK(kernels::g64::Project<true>(w.input,a_->x,a_->expert_mid,m));
+      HIP_OK(kernels::g64::Project<true>(w.logits,a_->x,a_->routing,m));
+      io={a_->expert_mid,a_->routing,a_->heads,kernels::kGdpInput,kernels::kGdpLogits,kernels::kGdpOutput,true};
+    }
     const auto state = gpu::State(state_.Data(),layer,false);
     if (verifying_)
       HIP_OK(kernels::LaunchGdpDecode(nullptr,m,w.params,io,state,gpu::State(snapshot_.Data(),layer,true)));
@@ -287,7 +347,7 @@ class Network final : public Model {
       Bf(a_->iw,a_->x,w.iw,m,4);
     }
 #ifdef __HIPCC__
-    kv_[layer].Attend(&a_->attention,a_->q,a_->k,a_->v,a_->iq,a_->ik,a_->iw,a_->heads,pos,m,layer==kDsa,exact_);
+    kv_[layer].Attend(&a_->gpu.attention,a_->q,a_->k,a_->v,a_->iq,a_->ik,a_->iw,a_->heads,pos,m,layer==kDsa,exact_);
 #else
     for (int i=0;i<m;++i)
       Dsa(a_->heads+i*4096,a_->q+i*4096,a_->k+i*256,a_->v+i*256,a_->iq+i*512,
@@ -313,8 +373,8 @@ class Network final : public Model {
     auto table = w.table;
 #ifdef __HIPCC__
     Ops::Route(a_->indices,a_->weights,a_->routing,w.bias,m);
-    gpu::Experts(&a_->gpu,table,a_->indices,a_->down,a_->expert_mid,a_->expert_out,m,exact_);
-    Ops::Mix(a_->mixture,a_->expert_out,a_->weights,kLatent,m);
+    gpu::Experts(&a_->gpu,table,a_->indices,a_->down,a_->expert_mid,a_->gpu.expert_out,m,exact_);
+    Ops::Mix(a_->mixture,a_->gpu.expert_out,a_->weights,kLatent,m);
 #else
     for (int i=0;i<m;++i) {
       Ops::Route(a_->indices,a_->weights,a_->routing+i*kExperts,w.bias);
@@ -379,6 +439,11 @@ class Network final : public Model {
     Ops::Add(a_->residual,a_->residual,a_->update,kWidth,false);
     Norm(a_->feedback,a_->residual,plan_.final_norm,1);
   }
+#ifdef __HIPCC__
+  const bool exact_ = NumericsExact();
+#else
+  static constexpr bool exact_ = true;
+#endif
   Weights w_;
   const WeightPlan plan_;
   Buffer work_;
@@ -386,7 +451,7 @@ class Network final : public Model {
   Buffer state_, snapshot_;
 #ifdef __HIPCC__
   std::array<gpu::Cache,kDsa+1> kv_;
-  const bool exact_ = NumericsExact();
+  std::array<int,gpu::kMaxVerify> selected_;
   bool verifying_ = false;
 #else
   Buffer scratch_;

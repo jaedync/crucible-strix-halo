@@ -49,6 +49,17 @@ void CheckWinners() {
     fixture::Buffer<float> logits(scores);
     if (gpu::Winner(scratch.ptr,logits.ptr)!=id) throw std::runtime_error("draft argmax tie order");
   }
+  // An invalid uncommitted row must not affect an earlier valid winner.
+  scores.resize(4*kVocab,-INFINITY);
+  scores[kVocab+37]=1;
+  scores[kVocab+91]=1;
+  scores[2*kVocab+19]=NAN;
+  scores[2*kVocab+20]=2;
+  scores[3*kVocab]=INFINITY;
+  fixture::Buffer<float> logits(scores);
+  std::array<int,4> ids;
+  gpu::SelectTarget(scratch.ptr,logits.ptr,4,ids.data());
+  if (ids!=std::array<int,4>{0,37,-1,-1}) throw std::runtime_error("target argmax row or tie order");
 }
 
 void CheckDraftCache() {

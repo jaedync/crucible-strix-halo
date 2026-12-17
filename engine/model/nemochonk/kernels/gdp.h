@@ -273,8 +273,9 @@ __global__ void __launch_bounds__(Threads) scan(int rows, GdpWeights weights, Gd
       float inv = 1.f / sqrtf(wave_sum(y0 * y0 + y1 * y1) / kValue + kEps);
       float* y = io.output + size_t(t) * io.output_stride + pair;
       float a = y0 * inv * gdp_lo(norm), b = y1 * inv * gdp_hi(norm);
-      y[0] = separate ? bf(a) : a;
-      y[1] = separate ? bf(b) : b;
+      // Native wo consumes BF16 for both split and fused input projections.
+      y[0] = (io.native || separate) ? bf(a) : a;
+      y[1] = (io.native || separate) ? bf(b) : b;
     }
   }
   if constexpr (!Snapshots) {
@@ -334,7 +335,9 @@ __global__ void __launch_bounds__(Threads) residual(float* streams, WideRead a, 
 #pragma unroll
     for (int s = 0; s < 3; ++s) {
       float* stream = streams + row * 3 + s * kWideWidth + col;
-      float x = stream_value<Native>(*stream);
+      // Native streams start at BF16 embeddings. Every write below
+      // restores that precision before the following mixer reads it.
+      float x = *stream;
       if (writing) {
         x = stream_value<Native>(fmaf(update, coefficients[2][s], x * coefficients[3][s]));
         *stream = x;

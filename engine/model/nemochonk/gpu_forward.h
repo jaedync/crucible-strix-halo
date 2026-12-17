@@ -11,28 +11,49 @@ constexpr size_t kSnapshotFloats = kMaxVerify*k::kGdpMatrix + (kMaxVerify+2)*k::
 constexpr size_t kSnapshots = kGdp*kSnapshotFloats*sizeof(float);
 constexpr int kCandidates = 256;
 
+struct AttentionScratch {
+  static constexpr int kScoreCount = 8*kNemoContext;
+  static constexpr int kSplits = 64;
+  static constexpr size_t kBytes = k::dsa_workspace_bytes(8,kSplits);
+  alignas(16) uint8_t partials[kBytes];
+  float scores[kScoreCount];
+  // Each pass consumes at most 256 queries, even in a 2K prompt chunk.
+  int ids[8*kSplits/2*k::kDsaTopK];
+  k::DsaIndexQuery queries[kChunk];
+};
+
 struct Scratch {
-  float prepared[kChunk*kDenseWidth];
-  uint16_t expanded[9216*kWidth];
+  // Input preparation, exact GDP expansion, attention and routed W2 run
+  // in disjoint phases. Each consumer finishes before the next write.
+  union {
+    float prepared[kChunk*kDenseWidth];
+    uint16_t expanded[9216*kWidth];
+    AttentionScratch attention;
+    float expert_out[kChunk*kTop*kLatent];
+    float draft_logits[kVocab];
+  };
   int perm[kTop*kChunk], ordinal[kTop*kChunk];
   k::Tile tiles[kTop*kChunk];  // At most one descriptor per route.
   int tokens[kChunk];
-  float maxima[kCandidates];
-  int winners[kCandidates], winner;
+  float maxima[kMaxVerify*kCandidates];
+  int winners[kMaxVerify*kCandidates], winner, target[kMaxVerify];
 };
 
 // The same tree selects a block winner and the final token. Ties use the
 // first vocabulary position, independent of the order of blocks and waves.
-template<bool Final>
+template<bool Final,bool Target=false>
 __global__ void Argmax(const float* scores, const int* ids, float* maxima, int* winners) {
   __shared__ float values[8];
   __shared__ int indices[8];
   int t = threadIdx.x;
+  const int base = blockIdx.y*kCandidates;
+  scores += Final ? base : blockIdx.y*kVocab;
   float best = -INFINITY;
   int index = 0;  // A degenerate row still needs an in-range embedding index.
   for (int i=blockIdx.x*256+t; i<(Final ? kCandidates : kVocab); i+=gridDim.x*256) {
-    int id = Final ? ids[i] : i;
+    int id = Final ? ids[base+i] : i;
     float value = scores[i];
+    if constexpr (Target) value=isnan(value) ? INFINITY : value;
     if (value>best || (value==best && id<index)) { best=value; index=id; }
   }
   for (int round=0;round<2;++round) {
@@ -49,14 +70,22 @@ __global__ void Argmax(const float* scores, const int* ids, float* maxima, int* 
     index = t<8 ? indices[t] : kVocab;
   }
   if (!t) {
-    if constexpr (!Final) maxima[blockIdx.x]=best;
-    winners[blockIdx.x]=index;
+    if constexpr (!Final) {
+      maxima[base+blockIdx.x]=best;
+      winners[base+blockIdx.x]=index;
+    } else winners[blockIdx.y]=Target && !isfinite(best) ? -1 : index;
   }
 }
 
 inline void Select(Scratch* a, const float* logits, int* token) {
   Argmax<false><<<kCandidates,256>>>(logits,nullptr,a->maxima,a->winners);
   Argmax<true><<<1,256>>>(a->maxima,a->winners,nullptr,token);
+}
+
+inline void SelectTarget(Scratch* a, const float* logits, int rows, int* ids) {
+  Argmax<false,true><<<dim3(kCandidates,rows),256>>>(logits,nullptr,a->maxima,a->winners);
+  Argmax<true,true><<<dim3(1,rows),256>>>(a->maxima,a->winners,nullptr,a->target);
+  Buffer::Fetch(ids,a->target,rows*sizeof(int));
 }
 
 inline int Winner(Scratch* a, const float* logits) {
@@ -104,16 +133,24 @@ inline void Experts(Scratch* a, k::ExpertTable table, const int* ids, float* dow
                     float* out, int m, bool exact) {
   const int slots = m*kTop;
   const bool grouped = m>kMaxVerify && !exact;
-  if (grouped) HIP_OK(k::GroupRoutes(ids,slots,a->tiles,a->perm,a->ordinal,nullptr));
-  auto project = [&](const float* x, float* y, bool second) {
-    if (!grouped) HIP_OK(k::ExpertDecode<true>(table,ids,m,x,y,second,!second,nullptr));
-    else if (!second) HIP_OK(k::ExpertPanel(table,a->tiles,a->perm,slots,x,y,false,true,nullptr));
-    else HIP_OK((k::LaunchTiles<true,true>(table,a->tiles,a->perm,slots,x,y,true,false,nullptr)));
-  };
   HIP_OK(k::PrepareInput(down,down,m*kLatent,true,nullptr));
-  project(down,mid,false);
+  if (grouped) {
+    HIP_OK(k::GroupRoutes(ids,slots,a->tiles,a->perm,a->ordinal,nullptr));
+    // The first panel rounds the activation and packs it for W2. Its
+    // destination can reuse the larger FP32 decode/verification buffer.
+    auto* packed=reinterpret_cast<uint16_t*>(mid);
+    const int bound=k::TileBound(slots);
+    k::linear::ExpertPanelKernel<kLatent><<<dim3(kInner/128,bound),128>>>(
+        table,a->tiles,a->perm,down,packed,true);
+    HIP_OK(hipGetLastError());
+    k::linear::TiledKernel<kInner,true,true><<<dim3(kLatent/64,bound),k::linear::kNemoThreads>>>(
+        table,a->tiles,a->perm,packed,out,false);
+    HIP_OK(hipGetLastError());
+    return;
+  }
+  HIP_OK(k::ExpertDecode<true>(table,ids,m,down,mid,false,true,nullptr));
   HIP_OK(k::PrepareInput(mid,mid,slots*kInner,true,nullptr));
-  project(mid,out,true);
+  HIP_OK(k::ExpertDecode<true>(table,ids,m,mid,out,true,false,nullptr));
 }
 
 inline void Dense(BfWeight weights, const float* x, float* y, int m, int n, int width, bool exact) {
@@ -142,16 +179,6 @@ __global__ void ConsecutiveIds(int* ids, int count) {
   int i = blockIdx.x*256+threadIdx.x;
   if (i<count) ids[blockIdx.y*count+i] = i;
 }
-
-struct AttentionScratch {
-  static constexpr int kScoreCount = 8*kNemoContext;
-  static constexpr int kSplits = 64;
-  static constexpr size_t kBytes = k::dsa_workspace_bytes(8,kSplits);
-  alignas(16) uint8_t partials[kBytes];
-  float scores[kScoreCount];
-  int ids[kChunk*k::kDsaTopK];
-  k::DsaIndexQuery queries[kChunk];
-};
 
 class Cache {
  public:
@@ -183,11 +210,13 @@ class Cache {
         HIP_OK(k::launch_dsa_index_scores(a->queries+r,Pages(),a->scores,batch,nullptr));
         HIP_OK(k::launch_dsa_select(a->scores,a->ids,batch,count,nullptr));
       }
-      auto attend = [&](auto* rows) {
-        HIP_OK(k::launch_dsa_mqa(q+r*4096,rows,a->ids,out+r*4096,nullptr,batch,count,splits,
-                                 a->partials,sizeof(a->partials),nullptr));
+      auto attend = [&]<bool Prefill=false>(auto* rows) {
+        HIP_OK(k::launch_dsa_mqa<Prefill>(q+r*4096,rows,a->ids,out+r*4096,nullptr,batch,count,splits,
+                                         a->partials,sizeof(a->partials),nullptr));
       };
-      if (draft) attend(Draft()); else attend(Target());
+      if (draft) attend(Draft());
+      else if (exact || m<=kMaxVerify) attend(Target());
+      else attend.template operator()<true>(Target());
     }
   }
  private:

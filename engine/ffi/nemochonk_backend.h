@@ -24,7 +24,7 @@ class NemoSession final : public ffi::SessionBackend {
   using Event = ffi::Event;
  public:
   NemoSession(Model& model, int capacity, bool draft) : model_(model), capacity_(capacity), draft_(draft) {}
-  ffi::SessionInfo Info() const override { return {1,capacity_,kChunk}; }
+  ffi::SessionInfo Info() const override { return {1,capacity_,model_.PassRows()}; }
   bool Poisoned() const override { return poisoned_; }
   void Settle() override {
     Guard([&] { model_.Synchronize(); return Events{}; });
@@ -79,7 +79,7 @@ class NemoSession final : public ffi::SessionBackend {
       auto start = Clock::now();
       if (!cursor_) model_.Reset();
       auto prompt = std::span<const int>(request_.ids);
-      int n = std::min(kChunk, int(prompt.size()) - cursor_);
+      int n = std::min(model_.PassRows(), int(prompt.size()) - cursor_);
       auto chunk = prompt.subspan(cursor_,n);
       bool final = cursor_ + n == int(prompt.size());
       model_.Target(chunk,cursor_, final && request_.max_tokens ? 1 : 0);
@@ -115,9 +115,15 @@ class NemoSession final : public ffi::SessionBackend {
     cursor_ += int(ids.size());
   }
   void Emit(Events& out, int row) {
-    auto logits = model_.Logits(row);
     const auto& active = request_.phases.Active(options_,phase_.phase);
-    last_ = sampling::Draw(logits,active,history_,request_.ids.size()+progress_.completion_tokens);
+    const auto greedy = model_.Greedy();
+    if (!active.HostDraw() && !greedy.empty()) {
+      // Rejected rows never reach this point. Only a committed row can fail the request.
+      sampling::RequireFiniteHeadIds(greedy.subspan(row,1));
+      last_ = greedy[row];
+    } else {
+      last_ = sampling::Draw(model_.Logits(row),active,history_,request_.ids.size()+progress_.completion_tokens);
+    }
     if (history_.Active()) history_.Add(last_);
     phase_ = request_.phases.Step(phase_,last_);
     auto& stops = request_.stop_ids;
@@ -127,7 +133,7 @@ class NemoSession final : public ffi::SessionBackend {
     auto event = progress_;
     event.kind = CRUCIBLE_EVENT_TOKEN;
     event.token = last_;
-    if (request_.top_logprobs) event.logprobs = TopLogprobs(logits,request_.top_logprobs);
+    if (request_.top_logprobs) event.logprobs = TopLogprobs(model_.Logits(row),request_.top_logprobs);
     out.push_back(std::move(event));
   }
   void Finish(Events& out) {

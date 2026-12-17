@@ -61,20 +61,38 @@ template<class Weight> struct PanelDense {
   }
 };
 
-template<int M,int K,class Weight>
+// Each half-wave owns one activation group in two 16-column fragments.
+// Apply the same power-of-two rounding as InputKernel before the W2 read.
+__device__ __forceinline__ void StoreActivated(uint16_t* dst,float a,float b) {
+  auto activate=[](float v) {
+    const float z=format::ClampedSquare(format::Expand(format::Bfloat(v)));
+    return uint16_t(__float_as_uint(z)>>16);
+  };
+  const uint16_t x=activate(a), y=activate(b);
+  int peak=max(int(x),int(y));
+#pragma unroll
+  for (int d=8;d;d/=2) peak=max(peak,__shfl_xor(peak,d,16));
+  const int biased=max(0,(peak>>7)-8+((peak&127)>96));
+  const float scale=format::Scale(biased);
+  dst[0]=peak ? format::Prepare(x,scale) : 0;
+  dst[16]=peak ? format::Prepare(y,scale) : 0;
+}
+
+template<int M,int K,bool Round=false,bool Full=false,class Weight,class Output>
 __device__ __forceinline__ void PanelBody(PanelStage* stages,Weight weight, const int* perm,
-                                         const float* x,float* y,int span,int n,int k,int stride,bool activate) {
+                                         const float* x,Output* y,int span,int n,int k,int stride,bool activate) {
   constexpr bool routed=K!=0;
   constexpr int threads=routed ? 128 : 256;
   constexpr int groups=routed ? M/16 : 4;
   constexpr int loads=(M*4+threads-1)/threads;
   const int t=threadIdx.x, first=blockIdx.x*128, lane=t&31;
   const int r0=(t/128)*64, c0=((t/32)&3)*32+(lane&15);
-  const int col=min(first+(routed ? t : t/2),n-1);
+  const int col=Full ? first+t/2 : min(first+(routed ? t : t/2),n-1);
   const float* src[loads];
 #pragma unroll
   for (int i=0;i<loads;++i) {
-    int r=min((t+i*threads)/4,span-1);
+    int r=(t+i*threads)/4;
+    if constexpr (!Full) r=min(r,span-1);
     if constexpr (routed) r=perm[r]/(K==768 ? kTop : 1);
     src[i]=x+size_t(r)*k+(t&3)*8;
   }
@@ -105,13 +123,20 @@ __device__ __forceinline__ void PanelBody(PanelStage* stages,Weight weight, cons
 #pragma unroll
   for (int i=0;i<groups*8;++i) {
     const int r=r0+2*i+(lane>>4);
-    if (r>=span) continue;
+    if (!Full && r>=span) continue;
     const int out=routed ? perm[r] : r;
+    if constexpr (std::is_same_v<Output,uint16_t>) {
+      StoreActivated(y+size_t(out)*stride+first+c0,acc[i/8][0][i%8],acc[i/8][1][i%8]);
+      continue;
+    }
 #pragma unroll
     for (int h=0;h<2;++h) {
       const int dst=first+c0+h*16;
       const float v=acc[i/8][h][i%8];
-      if (dst<n) y[size_t(out)*stride+dst]=activate ? format::ClampedSquare(format::Expand(format::Bfloat(v))) : v;
+      if (Full || dst<n) {
+        const float rounded=format::Expand(format::Bfloat(v));
+        y[size_t(out)*stride+dst]=activate ? format::ClampedSquare(rounded) : Round ? rounded : v;
+      }
     }
   }
 }
@@ -130,9 +155,9 @@ __host__ __device__ inline int PanelSpan(const Tile* tiles,int i,int bound) {
   return tile.span;
 }
 
-template<int K>
+template<int K,class Output>
 __global__ void __launch_bounds__(128) ExpertPanelKernel(ExpertTable table,const Tile* tiles,
-    const int* perm,const float* x,float* y,bool activate) {
+    const int* perm,const float* x,Output* y,bool activate) {
   Tile tile=tiles[blockIdx.y];
   tile.span=PanelSpan(tiles,blockIdx.y,gridDim.y);
   if (!tile.span) return;
@@ -150,12 +175,12 @@ __global__ void __launch_bounds__(128) ExpertPanelKernel(ExpertTable table,const
   else PanelBody<80,K>(stages,w,perm,x,y,tile.span,n,K,n,activate);
 }
 
-template<class Weight>
+template<class Weight,bool Round=false>
 __global__ void __launch_bounds__(256) DensePanelKernel(Weight weight,const float* x,float* y,
                                                         int rows,int n,int k,int stride) {
   __shared__ PanelStage stages[2];
   const int first=blockIdx.y*128;
-  PanelBody<128,0>(stages,PanelDense<Weight>{weight},nullptr,x+size_t(first)*k,y+size_t(first)*stride,
+  PanelBody<128,0,Round>(stages,PanelDense<Weight>{weight},nullptr,x+size_t(first)*k,y+size_t(first)*stride,
                    min(rows-first,128),n,k,stride,false);
 }
 }  // namespace linear

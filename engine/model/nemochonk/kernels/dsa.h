@@ -351,7 +351,7 @@ __device__ __forceinline__ void rescale_sum(float scale, float& sum, float& resi
 
 // Each block covers all 16 heads. Eight waves load K, and eight load V. Each
 // wave then owns one query head. Each lane owns four columns in each 128-group.
-template <class Row>
+template <class Row, bool Prefill>
 __global__ void __launch_bounds__(512) mqa(const float* __restrict__ query, const Row* __restrict__ cache,
                                           const int* __restrict__ ids, float* __restrict__ out,
                                           float* __restrict__ lse, DsaBatch batch, int k, int splits,
@@ -371,7 +371,10 @@ __global__ void __launch_bounds__(512) mqa(const float* __restrict__ query, cons
     __builtin_memcpy(&q[g], query + h * 256 + g * 128 + lane * 4, 16);
   }
   float maximum = -inf, denominator = 0, denom_error = 0;
-  for (int base = split * 8; base < k; base += splits * 8) {
+  // The prefill planner emits a compact, causal prefix with padding only
+  // at the end. The general control also accepts arbitrary holes and order.
+  const int span = Prefill ? min(k,visible) : k;
+  for (int base = split * 8; base < span; base += splits * 8) {
     const int pos = base + slot;
     const int id = pos < k ? ids[r * k + pos] : -1;
     const bool valid = unsigned(id) < unsigned(visible);
@@ -406,9 +409,15 @@ __global__ void __launch_bounds__(512) mqa(const float* __restrict__ query, cons
       for (int g = 0; g < 2; ++g) {
         const F32x4 key = tile[0][i][g][lane];
 #pragma unroll
-        for (int d = 0; d < 4; ++d) add_product(q[g][d], key[d], dot, dot_error);
+        for (int d = 0; d < 4; ++d) {
+          if constexpr (Prefill) dot = fmaf(q[g][d],key[d],dot);
+          else add_product(q[g][d], key[d], dot, dot_error);
+        }
       }
-      dot = wave_sum<32>(dot, dot_error);
+      if constexpr (Prefill) {
+#pragma unroll
+        for (int d=16;d;d/=2) dot += __shfl_xor(dot,d,32);
+      } else dot = wave_sum<32>(dot, dot_error);
       logit[i] = live[i] ? dot * 0.0625f : -inf;  // 1/sqrt(256)
       next = fmaxf(next, logit[i]);
     }
@@ -421,7 +430,8 @@ __global__ void __launch_bounds__(512) mqa(const float* __restrict__ query, cons
 #pragma unroll
       for (int d = 0; d < 4; ++d) {
         float a = acc[g][d], e = error[g][d];
-        rescale_sum(rescale, a, e);
+        if constexpr (Prefill) a *= rescale;
+        else rescale_sum(rescale, a, e);
         acc[g][d] = a;
         error[g][d] = e;
       }
@@ -437,7 +447,8 @@ __global__ void __launch_bounds__(512) mqa(const float* __restrict__ query, cons
 #pragma unroll
         for (int d = 0; d < 4; ++d) {
           float a = acc[g][d], e = error[g][d];
-          add_product(p, v[d], a, e);
+          if constexpr (Prefill) a = fmaf(p,v[d],a);
+          else add_product(p, v[d], a, e);
           acc[g][d] = a;
           error[g][d] = e;
         }
@@ -565,7 +576,9 @@ inline hipError_t launch_dsa_select(const float* scores, int* ids, DsaBatch batc
 // ids[queries][k] may contain holes. Ignore negative, future and out-of-cache IDs.
 // Optional lse[queries][16] uses natural logs. Empty rows return zero and LSE +inf.
 // Supply dsa_workspace_bytes(queries, splits) bytes. Use splits=1 to avoid the merge.
-template <class Row>
+// Prefill=true requires compact IDs and uses FP32 FMAs for the Q8 path.
+// Decode, verification, and the exact model keep compensated products.
+template <bool Prefill=false, class Row>
 inline hipError_t launch_dsa_mqa(const float* query, const Row* cache, const int* ids,
                                  float* out, float* lse, DsaBatch batch, int k, int splits,
                                  void* workspace, size_t bytes, hipStream_t stream) {
@@ -576,7 +589,7 @@ inline hipError_t launch_dsa_mqa(const float* query, const Row* cache, const int
                      bytes < dsa_workspace_bytes(batch.queries, splits))) return hipErrorInvalidValue;
   auto* partials = static_cast<dsa_detail::Partial*>(workspace);
   const dim3 grid(splits, batch.queries);
-  dsa_detail::mqa<Row><<<grid, 512, 0, stream>>>(query, cache, ids, out, lse, batch, k, splits, partials);
+  dsa_detail::mqa<Row,Prefill><<<grid, 512, 0, stream>>>(query, cache, ids, out, lse, batch, k, splits, partials);
   const hipError_t status = hipGetLastError();
   if (status != hipSuccess || splits == 1) return status;
   dsa_detail::merge<><<<batch.queries * 16, 256, 0, stream>>>(partials, out, lse, splits);

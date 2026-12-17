@@ -8,7 +8,7 @@
 #include "../../gfx1151/common.h"
 #include "kernels/gdp.h"
 #include "kernels/huffman_device.h"
-#include "kernels/mxfp8.h"
+#include "kernels/g64.h"
 #endif
 
 namespace crucible::nemochonk {
@@ -106,6 +106,19 @@ struct LosslessMatrix {
   }
 };
 
+struct GroupedMatrix {
+  Buffer packed;
+  kernels::g64::Matrix view{};
+
+  kernels::g64::Matrix Allocate(int n, int k, bool four=false) {
+    const size_t count=size_t(n)*k, bytes=four ? count/2 : count;
+    packed.Allocate(bytes+count/32);
+    view={packed.Data(),reinterpret_cast<uint16_t*>(packed.Data()+bytes),n,k,
+          k==kWidth && n!=kVocab && n%128==0};
+    return view;
+  }
+};
+
 struct ScaledMatrix {
   Buffer packed;
   kernels::Mx8Matrix view{};
@@ -123,7 +136,7 @@ struct ScaledMatrix {
 struct NemoCapacityError : std::runtime_error { using std::runtime_error::runtime_error; };
 class Weights {
  public:
-  explicit Weights(const std::string& root, int context) {
+  explicit Weights(const std::string& root, int context, bool exact=true) : exact_(exact) {
     ValidateParams(ReadText(root + "/params.json"));
     auto schema = Schema();
     auto index = ParseIndex(ReadText(root + "/consolidated.safetensors.index.json"),schema);
@@ -149,7 +162,8 @@ class Weights {
     size_t available = 0, total = 0;
     HIP_OK(hipMemGetInfo(&available,&total));
     if (available < need) throw NemoCapacityError("insufficient GPU memory for this context");
-    PackProjections(root,schema,index,offsets);
+    if (exact_) PackProjections(root,schema,index,offsets);
+    else PackG64(root,schema,index,offsets);
 #else
     const long pages = sysconf(_SC_AVPHYS_PAGES), page = sysconf(_SC_PAGESIZE);
     Require(pages > 0 && page > 0 && uint64_t(pages)*page >= need, "insufficient host memory");
@@ -190,9 +204,73 @@ class Weights {
   kernels::Mx8Matrix Mx8(const std::string& key) const { return scaled_.at(key).view; }
   kernels::huffman::View Lossless(const std::string& key) const { return lossless_.at(key).view; }
   kernels::GdpWeights Gdp(int layer) const { return gdp_[layer]; }
+  bool Exact() const { return exact_; }
+  kernels::g64::Matrix Q8(const std::string& key) const { return grouped_.at(key).view; }
+  kernels::g64::Matrix DraftHead() const { return draft_.view; }
 #endif
  private:
+  const bool exact_;
 #ifdef __HIPCC__
+  using Offsets = std::unordered_map<std::string,uint64_t>;
+  void PackG64(const std::string& root, Layout& schema, const Index& index, const Offsets& offsets) {
+    Buffer source(kStage), scales(kStage/16), error(sizeof(int));
+    std::vector<uint16_t> raw(kStage/2);
+    std::vector<float> qs(kStage/64);
+    error.Zero(sizeof(int));
+    auto* bad=reinterpret_cast<int*>(error.Data());
+    auto* w=reinterpret_cast<uint16_t*>(source.Data());
+    auto read=[&](const std::string& name, size_t start, size_t bytes, void* dst) {
+      File file(root+"/"+Shard(index.at(name)));
+      file.Read(offsets.at(name)+start,dst,bytes);
+      schema.at(name).resident=false;
+    };
+    // Pack complete rows into the final allocation. The two heads share
+    // one BF16 upload per slice, without a second read of the checkpoint.
+    auto append=[&](const std::string& key, kernels::g64::Matrix dst, int first) {
+      const auto name=key+".weight", scale=key+".qscale_weight";
+      const int n=schema.at(name).shape[0], k=dst.k;
+      const int step=int(raw.size()/k/64)*64;
+      for (int i=0;i<n;i+=step) {
+        const int rows=std::min(n-i,step);
+        const size_t start=size_t(i)*k, count=size_t(rows)*k;
+        read(name,start*2,count*2,raw.data());
+        Buffer::Upload(w,raw.data(),count*2);
+        if (schema.contains(scale)) {
+          // Match the official projection before requantizing. The BF16
+          // source already carries the exponent, not an unscaled FP8 code.
+          read(scale,start/8,count/8,qs.data());
+          Buffer::Upload(scales.Data(),qs.data(),count/8);
+          HIP_OK(kernels::PrepareDense(w,reinterpret_cast<float*>(scales.Data()),count,bad,nullptr));
+        }
+        const size_t offset=size_t(first+i)*k;
+        HIP_OK(kernels::g64::Pack<false>(w,{dst.values+offset,dst.scales+offset/64,rows,k,dst.panel},bad));
+        if (key=="output") {
+          const auto d=draft_.view;
+          HIP_OK(kernels::g64::Pack<true>(w,{d.values+start/2,d.scales+start/64,rows,k},bad));
+        }
+      }
+      return n;
+    };
+    for (size_t i=0;i<kPattern.size();++i) if (kPattern[i]=='M') {
+      const auto p="layers."+std::to_string(i)+".attention.";
+      auto input=grouped_[p+"input"].Allocate(kernels::kGdpInput,kWidth);
+      int first=0;
+      for (auto part:{"wq","wk","wv","wo_gate"}) first+=append(p+part,input,first);
+      auto logits=grouped_[p+"logits"].Allocate(kernels::kGdpLogits,kWidth);
+      const int beta_start=append(p+"w_decay",logits,0);
+      append(p+"w_beta",logits,beta_start);
+    }
+    draft_.Allocate(kVocab,kWidth,true);
+    for (const auto& [name,t]:schema) {
+      if (!t.resident || t.dtype!="BF16" || t.shape.size()!=2 || t.shape[1]%64 ||
+          !name.ends_with(".weight") || name=="tok_embeddings.weight") continue;
+      const auto key=name.substr(0,name.size()-7);
+      append(key,grouped_[key].Allocate(t.shape[0],t.shape[1]),0);
+    }
+    int invalid;
+    Buffer::Fetch(&invalid,bad,sizeof(invalid));
+    Require(!invalid,"invalid projection weight or scale");
+  }
   void PackProjections(const std::string& root, Layout& schema, const Index& index,
                        const std::unordered_map<std::string,uint64_t>& offsets) {
     const size_t max_count = size_t(kDenseWidth)*kWidth;
@@ -241,6 +319,8 @@ class Weights {
       }
     }
   }
+  GroupedMatrix draft_;
+  std::unordered_map<std::string,GroupedMatrix> grouped_;
   Buffer filters_;
   std::array<kernels::GdpWeights,kGdp> gdp_;
   std::unordered_map<std::string,ScaledMatrix> scaled_;
@@ -281,33 +361,41 @@ class Weights {
 using BfWeight = const uint16_t*;
 #ifdef __HIPCC__
 using WideLogits = const float*;
-using Scaled = kernels::Mx8Matrix;
+using Quantized = kernels::g64::Matrix;
+struct Scaled { kernels::Mx8Matrix mx; Quantized q8; int n; };
+struct Plain { BfWeight bf; Quantized q8; };
 using Lossless = kernels::huffman::View;
 #else
 using WideLogits = BfWeight;
+using Plain = BfWeight;
 struct Scaled { BfWeight weight; const float* scales; int n,k; };
 using Lossless = BfWeight;
 #endif
 struct WideWeights { WideLogits read; BfWeight norm; };
 struct DenseWeights { Scaled w1,w2; };
 struct ExpertWeights {
-  BfWeight gate,down,norm,up;
+  Plain gate,down;
+  BfWeight norm;
+  Plain up;
   const float* bias;
   const uint8_t* const* table;
   DenseWeights shared;
 };
 struct RecurrentWeights {
   Lossless q,k,v,gate;
-  BfWeight decay,beta,out;
+  BfWeight decay,beta;
+  Plain out;
 #ifdef __HIPCC__
   kernels::GdpWeights params;
+  Quantized input,logits;
 #else
   BfWeight qc,kc,vc,log,bias,norm;
 #endif
 };
 struct AttentionWeights {
   Scaled q,k,v,iq,out;
-  BfWeight ik,iw,q_norm,q_bias,k_norm,k_bias;
+  Plain ik,iw;
+  BfWeight q_norm,q_bias,k_norm,k_bias;
 };
 struct LayerWeights {
   WideWeights first,shortcut;
@@ -342,7 +430,14 @@ struct WeightPlan {
     }
     readout = {Logits("wide_residual_readout.read_logit"),w.Bf("norm.weight")};
     embedding = w.Bf("tok_embeddings.weight");
-    head = View("output");
+#ifdef __HIPCC__
+    if (!w.Exact()) {
+      target_head=w.Q8("output");
+      draft_head=w.DraftHead();
+    } else head=View("output");
+#else
+    head=View("output");
+#endif
     input = Mx("mtp_linear",kWidth,2*kWidth);
     embed_norm = w.Bf("mtp_norm_e.weight");
     hidden_norm = w.Bf("mtp_norm_h.weight");
@@ -357,7 +452,10 @@ struct WeightPlan {
   std::array<LayerWeights,kPattern.size()> layers{};
   WideWeights readout;
   BfWeight embedding,embed_norm,hidden_norm,final_norm,shortcut_norm,attention_norm,ffn_norm;
-  Lossless head;
+  Lossless head{};
+#ifdef __HIPCC__
+  Quantized target_head{},draft_head{};
+#endif
   Scaled input;
   AttentionWeights draft_attention;
   ExpertWeights draft_experts;
@@ -378,24 +476,37 @@ struct WeightPlan {
   }
   Scaled Mx(const std::string& key, int n, int k=kWidth) const {
 #ifdef __HIPCC__
-    return w_.Mx8(key);
+    if (w_.Exact()) return {w_.Mx8(key),{},n};
+    return {{},w_.Q8(key),n};
 #else
     return {w_.Bf(key+".weight"),w_.Float(key+".qscale_weight"),n,k};
+#endif
+  }
+  Plain Projection(const std::string& key) const {
+#ifdef __HIPCC__
+    if (!w_.Exact()) return {nullptr,w_.Q8(key)};
+    return {w_.Bf(key+".weight"),{}};
+#else
+    return w_.Bf(key+".weight");
 #endif
   }
   DenseWeights Dense(const std::string& p, int inner) const {
     return {Mx(p+"w1",inner),Mx(p+"w2",kWidth,inner)};
   }
   ExpertWeights Experts(const std::string& p, int index) const {
-    return {w_.Bf(p+"gate.weight"),w_.Bf(p+"routed_expert_down_proj.weight"),
-            w_.Bf(p+"routed_expert_norm.weight"),w_.Bf(p+"routed_expert_up_proj.weight"),
+    return {Projection(p+"gate"),Projection(p+"routed_expert_down_proj"),
+            w_.Bf(p+"routed_expert_norm.weight"),Projection(p+"routed_expert_up_proj"),
             w_.Float(p+"router_biases"),w_.Experts(index),Dense(p+"shared_experts.",kInner)};
   }
   RecurrentWeights GdpLayer(const std::string& p, int index) const {
-    return {View(p+"wq"),View(p+"wk"),View(p+"wv"),View(p+"wo_gate"),
-            w_.Bf(p+"w_decay.weight"),w_.Bf(p+"w_beta.weight"),w_.Bf(p+"wo.weight"),
 #ifdef __HIPCC__
-            w_.Gdp(index)};
+    if (!w_.Exact()) return {{},{},{},{},nullptr,nullptr,Projection(p+"wo"),w_.Gdp(index),
+                              w_.Q8(p+"input"),w_.Q8(p+"logits")};
+#endif
+    return {View(p+"wq"),View(p+"wk"),View(p+"wv"),View(p+"wo_gate"),
+            w_.Bf(p+"w_decay.weight"),w_.Bf(p+"w_beta.weight"),Projection(p+"wo"),
+#ifdef __HIPCC__
+            w_.Gdp(index),{},{}};
 #else
             w_.Bf(p+"q_conv1d.weight"),w_.Bf(p+"k_conv1d.weight"),w_.Bf(p+"v_conv1d.weight"),
             w_.Bf(p+"decay.A_log"),w_.Bf(p+"decay.dt_bias"),w_.Bf(p+"o_norm.weight")};
@@ -404,7 +515,7 @@ struct WeightPlan {
   AttentionWeights Attention(const std::string& p) const {
     const auto i=p+"indexer.";
     return {Mx(p+"wq",4096),Mx(p+"wk",256),Mx(p+"wv",256),Mx(i+"wq_b",512),Mx(p+"wo",kWidth,4096),
-            w_.Bf(i+"wk.weight"),w_.Bf(i+"weights_proj.weight"),w_.Bf(i+"q_input_norm.weight"),
+            Projection(i+"wk"),Projection(i+"weights_proj"),w_.Bf(i+"q_input_norm.weight"),
             w_.Bf(i+"q_input_norm.bias"),w_.Bf(i+"k_norm.weight"),w_.Bf(i+"k_norm.bias")};
   }
   const Weights& w_;

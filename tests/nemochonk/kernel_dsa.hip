@@ -298,6 +298,13 @@ void check_attention(nk::DsaBatch batch, int k, std::initializer_list<int> split
     const auto result = out.read(stream), logs = lse.read(stream);
     compare("MQA vs serial FP32 diagnostic", result, serial, 1e-5f, true);
     compare("LSE vs serial FP32 diagnostic", logs, serial_lse, 1e-5f, true);
+    if (n>=2048) {
+      // This case has a full, unpadded prefix. Check the faster prompt FMAs
+      // independently of the compensated decode implementation.
+      HIP_DSA(nk::launch_dsa_mqa<true>(dq.data,kv.data,di.data,out.data,lse.data,batch,k,s,
+                                      workspace.data,workspace.bytes(),stream));
+      compare("prefill vs FP64",out.read(stream),fp64,1e-5f);
+    }
     compare("MQA vs FP64", result, fp64);
     compare("MQA vs compensated FP32", result, expected, n <= 1 ? 0.0f : 1e-5f);
     compare("LSE vs compensated FP32", logs, expected_lse);

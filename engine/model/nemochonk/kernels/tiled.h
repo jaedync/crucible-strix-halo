@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 #include "prefill.h"
+#include <type_traits>
 
 namespace crucible::nemochonk::kernels {
 namespace linear {
@@ -44,9 +45,9 @@ __device__ __forceinline__ void ExpandPairs(short* dst, const uint8_t* src, unsi
   }
 }
 
-template<int M,int K,bool Paired,bool Striped>
+template<int M,int K,bool Paired,bool Striped,class Input>
 __device__ __forceinline__ void TiledBody(ExpertTable table, const Tile tile, const int* perm,
-                                          const float* x, float* y, bool activate,
+                                          const Input* x, float* y, bool activate,
                                           Strip* lhs, Strip* rhs) {
   constexpr int N = K==768 ? 4096 : 768;
   constexpr int aLoad = M*kStrip/kNemoThreads;
@@ -56,7 +57,7 @@ __device__ __forceinline__ void TiledBody(ExpertTable table, const Tile tile, co
   const int base=(first+t/2)*K+kw;
   const uint8_t* weight=table[index];
   const uint8_t* scales=table[index+kExperts]+base/32;
-  const float* src[M/8];
+  const Input* src[M/8];
 #pragma unroll
   for (int i=0;i<(Paired ? M/8 : 1);++i) {
     int r=Paired ? t/16+8*i : row;
@@ -74,8 +75,12 @@ __device__ __forceinline__ void TiledBody(ExpertTable table, const Tile tile, co
       for (int i=0;i<M/8;++i) {
         // PrepareInput already produced BF16 values. Move pairs directly
         // to LDS without repeating the conversion for each output tile.
-        const float* z=src[i]+j;
+        const Input* z=src[i]+j;
         auto* dst=lhs[t/16+i*8].value+(t&15)*4;
+        if constexpr (std::is_same_v<Input,uint16_t>) {
+          __builtin_memcpy(dst,z,4*sizeof(uint16_t));
+          continue;
+        }
 #pragma unroll
         for (int d=0;d<4;d+=2) {
           unsigned pair=__builtin_amdgcn_perm(__float_as_uint(z[d+1]),__float_as_uint(z[d]),0x07060302u);
@@ -113,9 +118,9 @@ __device__ __forceinline__ void TiledBody(ExpertTable table, const Tile tile, co
   }
 }
 
-template<int K,bool Paired=false,bool Striped=false>
+template<int K,bool Paired=false,bool Striped=false,class Input>
 __global__ void __launch_bounds__(kNemoThreads) TiledKernel(
-    ExpertTable table, const Tile* tasks, const int* perm, const float* x, float* y, bool activate) {
+    ExpertTable table, const Tile* tasks, const int* perm, const Input* x, float* y, bool activate) {
   const Tile tile = tasks[blockIdx.y];
   if (!tile.span) return;
   if (tile.expert==kExperts) {

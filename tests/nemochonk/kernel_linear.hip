@@ -109,6 +109,26 @@ static void Experts(bool down, int rows, bool real, bool prefill) {
     NK_CHECK(hipMemset(dy.ptr,0xff,dy.n*sizeof(float)));
     NK_CHECK(ExpertPanel(dt.ptr,groups.ptr,perm.ptr,slots,dx.ptr,dy.ptr,down,false,nullptr));
     assert(std::memcmp(dy.Get().data(),tiled.data(),tiled.size()*sizeof(float))==0);
+    if (!down) {
+      Buffer<uint16_t> packed(dy.n);
+      NK_CHECK(ExpertPanel(dt.ptr,groups.ptr,perm.ptr,slots,dx.ptr,dy.ptr,false,true,nullptr));
+      NK_CHECK(PrepareInput(dy.ptr,dy.ptr,dy.n,true,nullptr));
+      const dim3 grid(n/128,TileBound(slots));
+      linear::ExpertPanelKernel<768><<<grid,128>>>(dt.ptr,groups.ptr,perm.ptr,dx.ptr,packed.ptr,true);
+      NK_CHECK(hipGetLastError());
+      const auto prepared=dy.Get();
+      const auto compact=packed.Get();
+      for (size_t i=0;i<dy.n;++i) assert(format::Expand(compact[i])==prepared[i]);
+    } else {
+      std::vector<uint16_t> packed(x.size());
+      std::transform(x.begin(),x.end(),packed.begin(),format::Bfloat);
+      Buffer<uint16_t> src(packed);
+      NK_CHECK(hipMemset(dy.ptr,0xff,dy.n*sizeof(float)));
+      const dim3 grid(n/64,TileBound(slots));
+      linear::TiledKernel<4096,true><<<grid,linear::kNemoThreads>>>(dt.ptr,groups.ptr,perm.ptr,src.ptr,dy.ptr,false);
+      NK_CHECK(hipGetLastError());
+      assert(std::memcmp(dy.Get().data(),tiled.data(),tiled.size()*sizeof(float))==0);
+    }
     Error comparison;
     for (size_t i=0;i<tiled.size();++i) comparison.Add(tiled[i],out[i]);
     comparison.Report("LDS vs register",k,rows,1e-6f);

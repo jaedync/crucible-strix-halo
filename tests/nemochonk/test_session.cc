@@ -18,6 +18,9 @@ struct Fake final : Model {
     if (fail_sync) throw Failure(CRUCIBLE_E_DEVICE,"deferred device error");
   }
   std::vector<float> scores = std::vector<float>(4*32);
+  std::array<int,4> greedy{};
+  int fetched=0;
+  std::span<const int> Greedy() const override { return greedy; }
   void Reset() override { end = 0; state = 0; }
   void Save() override { saved = state; }
   void Rollback(std::span<const int> kept, int pos) override {
@@ -48,7 +51,10 @@ struct Fake final : Model {
     int skip = int(ids.size()) - rows;
     for (int token : ids) {
       int top = Next(state,token);
-      if (skip <= 0) scores[-skip*32 + top] = 100.f;
+      if (skip <= 0) {
+        scores[-skip*32 + top] = 100.f;
+        greedy[-skip]=top;
+      }
       --skip;
     }
   }
@@ -56,7 +62,7 @@ struct Fake final : Model {
     assert(pos == end);
     end += static_cast<int>(ids.size());
   }
-  std::span<const float> Logits(int row) override { return {scores.data() + row*32,32}; }
+  std::span<const float> Logits(int row) override { ++fetched; return {scores.data() + row*32,32}; }
 };
 void CheckOwnership() {
   LoadConfig cfg{"fixture",96,16,0};
@@ -94,6 +100,7 @@ int main() {
   assert(session.Prefill(10,{},0,{}).empty() && model.end == kChunk);
   assert(session.PrefillBatch({10}).empty() && model.end == 2*kChunk);
   assert(session.PrefillBatch({10}).back().kind == CRUCIBLE_EVENT_DONE && model.end == 2*kChunk+1);
+  assert(model.fetched==0);
   std::mt19937 rng(241);
   for (int trial=1;trial<=500;++trial) {
     OpenRequest req;
@@ -105,6 +112,7 @@ int main() {
     if (trial%3==0) req.stop_ids = {6,10};
     if (trial%7==0) req.presence_penalty = .75;
     if (trial%9==0) req.temperature = .6;
+    model.fetched=0;
     auto opened = session.Open(trial,req);
     assert(opened.size()==1 && opened[0].kind==CRUCIBLE_EVENT_OPENED);
     uint32_t state = 0;
@@ -131,6 +139,7 @@ int main() {
       if (rng()%19==0) { session.Close(trial); break; }
       ev = rng()%3 ? session.SpecStep(trial) : session.Step({uint64_t(trial)});
     }
+    assert(model.fetched==((req.temperature>0 || req.presence_penalty) ? count : 0));
   }
   assert(model.rollbacks > 30 && !session.Poisoned() && model.waits >= 500);
   model.fail_sync = true;
