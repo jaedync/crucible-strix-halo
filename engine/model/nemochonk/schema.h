@@ -10,7 +10,8 @@
 namespace crucible::nemochonk {
 inline constexpr std::string_view kPattern =
     "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-";
-inline constexpr int kWidth = 3072, kVocab = 262144, kMaxContext = 1 << 20;
+inline constexpr int kWidth = 3072, kVocab = 262144, kNemoContext = 1 << 20;
+inline constexpr int kDenseWidth = 4*kWidth, kVisionInner = 3*2048;
 inline constexpr int kExperts = 512, kTop = 10, kLatent = 768, kInner = 4096;
 inline constexpr int kGdp = 32, kDsa = 8, kMoe = 28, kChunk = 16;
 inline constexpr uint64_t kResident = 59944695040ULL;
@@ -107,9 +108,9 @@ inline void Vision(Layout& tensors) {
     for (std::string w : {"wq","wk","wv","wo"}) layer.Add("attention." + w + ".weight", {2048,2048});
     layer.Add("attention_norm.weight", {2048});
     layer.Add("ffn_norm.weight", {2048});
-    layer.Add("feed_forward.w1.weight", {6144,2048});
-    layer.Add("feed_forward.w2.weight", {2048,6144});
-    layer.Add("feed_forward.w3.weight", {6144,2048});
+    layer.Add("feed_forward.w1.weight", {kVisionInner,2048});
+    layer.Add("feed_forward.w2.weight", {2048,kVisionInner});
+    layer.Add("feed_forward.w3.weight", {kVisionInner,2048});
   }
 }
 }  // namespace schema
@@ -138,8 +139,8 @@ inline Layout Schema() {
         g.Add("shortcut_moe_reader.read_logit", {3});
         g.Moe();
       } else {
-        g.Dense("ffn.ffn.w1", 12288,kWidth);
-        g.Dense("ffn.ffn.w2", kWidth,12288);
+        g.Dense("ffn.ffn.w1", kDenseWidth,kWidth);
+        g.Dense("ffn.ffn.w2", kWidth,kDenseWidth);
       }
     } else {
       g.Connection("attention");

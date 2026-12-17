@@ -95,6 +95,7 @@ Each module has one row in the table.
 | `engine/model/inkling2/` | model/inkling2 | 3 | `engine/model/inkling2/README.md` | Inkling 2 Mini geometry, pack validation, CPU oracle, state layout |
 | `engine/model/glm5next/` | model/glm5next | 3 | `engine/model/glm5next/README.md` | GLM-5.3-Flash geometry, config validation, 128 GB UMA planner, CPU text and vision reference |
 | `engine/model/deepseekv41/` | model/deepseekv41 | 3 | `engine/model/deepseekv41/README.md` | DeepSeek-V4.1-Flash geometry, config validation, 128 GiB UMA planner, SSD Engram reader, CPU reference, and Wave32 HIP kernels |
+| `engine/model/nemochonk/` | model/nemochonk | 3 | `engine/model/nemochonk/README.md` | Nano Preview checkpoint, text model, MTP, CPU reference and HIP kernels |
 | `engine/runtime/` | runtime | 4 | `engine/runtime/README.md` | `Engine` parts, decode, sampling, drafts, caches |
 | `engine/serve/` | serve | 5 | `engine/serve/README.md` | Serve protocols and batched sessions |
 | `engine/cli/` | cli | 6 | `engine/cli/README.md` | `gen` and bench modes |

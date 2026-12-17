@@ -366,7 +366,7 @@ function(add_hip_tu TARGET_NAME SRC_REL OUT_OBJ_VAR)
             -I${ROCM_PATH}/include
             -DMODULAR_BUILD=1
             -MMD -MP -MF "${DEP_PATH}"
-            -c "${SRC_ABS}" -o "${OBJ_PATH}"
+            ${ARGN} -c "${SRC_ABS}" -o "${OBJ_PATH}"
     DEPFILE "${DEP_PATH}"
     DEPENDS "${SRC_ABS}"
     COMMENT "HIP (${GPU_ARCH}, no-rdc) ${SRC_REL}"
@@ -852,3 +852,64 @@ add_custom_command(
   COMMAND_EXPAND_LISTS
 )
 add_custom_target(test_deepseekv41_batched_gpu DEPENDS "${TEST_DEEPSEEKV41_BATCHED_GPU_BIN}")
+
+# NemoChonk uses the same forward and session code in the CPU oracle and the HIP plugin.
+add_library(nemochonk_entry OBJECT engine/ffi/plugin_v1.cc engine/ffi/nemochonk_serve.cc)
+target_compile_options(nemochonk_entry PRIVATE -O2 -fPIC -fvisibility=hidden)
+target_compile_definitions(nemochonk_entry PRIVATE CRUCIBLE_PLUGIN_FAMILY="nemochonk")
+set(NEMO_MAP "${CMAKE_SOURCE_DIR}/engine/ffi/plugin_v1.map")
+add_library(crucible_plugin_nemochonk_host SHARED engine/ffi/nemochonk_backend.cc
+  $<TARGET_OBJECTS:nemochonk_entry> $<TARGET_OBJECTS:crucible_c_api>)
+target_compile_options(crucible_plugin_nemochonk_host PRIVATE -O2 -fvisibility=hidden)
+target_link_libraries(crucible_plugin_nemochonk_host PRIVATE crucible_host Threads::Threads)
+target_link_options(crucible_plugin_nemochonk_host PRIVATE "-Wl,--version-script=${NEMO_MAP}")
+set_target_properties(crucible_plugin_nemochonk_host PROPERTIES OUTPUT_NAME crucible_nemochonk_host
+  LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib" LINK_DEPENDS "${NEMO_MAP}")
+
+add_hip_tu(nemochonk_backend engine/ffi/nemochonk_backend.cc NEMO_FORWARD -x hip)
+set(NEMO_OBJECTS "${NEMO_FORWARD}")
+set(NEMO_GPU_TESTS "")
+foreach(op IN ITEMS linear gdp dsa ops)
+  set(obj "")
+  if(NOT op STREQUAL "ops")
+    add_hip_tu(nemochonk_${op} engine/model/nemochonk/${op}.hip obj)
+    list(APPEND NEMO_OBJECTS "${obj}")
+  endif()
+  set(check "${CMAKE_BINARY_DIR}/bin/nemochonk_${op}_gpu")
+  add_hip_tu(nemochonk_${op}_check tests/nemochonk/test_${op}.hip test_obj)
+  add_custom_command(OUTPUT "${check}"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/bin"
+    COMMAND "${HIPCC}" --offload-arch=${GPU_ARCH} --rocm-path=${ROCM_PATH}
+            "${test_obj}" ${obj} ${CRUCIBLE_LINK_RPATH} -o "${check}"
+    DEPENDS "${test_obj}" ${obj} VERBATIM)
+  list(APPEND NEMO_GPU_TESTS "${check}")
+endforeach()
+add_custom_target(nemochonk_gpu_tests DEPENDS ${NEMO_GPU_TESTS})
+set(NEMO_SO "${CMAKE_BINARY_DIR}/lib/libcrucible_nemochonk.so")
+add_custom_command(OUTPUT "${NEMO_SO}"
+  COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/lib"
+  COMMAND "${HIPCC}" -shared -fPIC --offload-arch=${GPU_ARCH} --rocm-path=${ROCM_PATH}
+          $<TARGET_OBJECTS:nemochonk_entry> $<TARGET_OBJECTS:crucible_c_api> ${NEMO_OBJECTS}
+          "$<TARGET_FILE:crucible_host>" "-Wl,--version-script=${NEMO_MAP}" -Wl,-z,defs
+          ${CRUCIBLE_LINK_RPATH} -pthread -o "${NEMO_SO}"
+  DEPENDS nemochonk_entry crucible_c_api crucible_host "${NEMO_MAP}" ${NEMO_OBJECTS}
+          $<TARGET_OBJECTS:nemochonk_entry> $<TARGET_OBJECTS:crucible_c_api>
+  COMMAND_EXPAND_LISTS VERBATIM)
+add_custom_target(crucible_plugin_nemochonk DEPENDS "${NEMO_SO}")
+
+foreach(unit IN ITEMS loader ops session plugin linear gdp dsa serve)
+  set(check nemochonk_${unit}_test)
+  add_executable(${check} tests/nemochonk/test_${unit}.cc)
+  target_compile_options(${check} PRIVATE -UNDEBUG)
+  target_include_directories(${check} PRIVATE "${CMAKE_SOURCE_DIR}")
+  target_link_libraries(${check} PRIVATE crucible_host Threads::Threads ${CMAKE_DL_LIBS})
+  if(unit STREQUAL "plugin")
+    add_dependencies(${check} crucible_plugin_nemochonk_host)
+    add_test(NAME ${check} COMMAND ${check} $<TARGET_FILE:crucible_plugin_nemochonk_host>)
+  else()
+    if(unit STREQUAL "serve")
+      target_sources(${check} PRIVATE engine/ffi/nemochonk_serve.cc)
+    endif()
+    add_test(NAME ${check} COMMAND ${check})
+  endif()
+endforeach()

@@ -142,7 +142,7 @@ inline Index ParseIndex(std::string_view json, const Layout& schema) {
   return index;
 }
 struct Entry { std::string name; uint64_t start, end; };
-inline std::vector<Entry> ParseHeader(std::string_view text, const Layout& schema, uint64_t payload) {
+inline std::vector<Entry> ParseNemoHeader(std::string_view text, const Layout& schema, uint64_t payload) {
   st::Scanner s(text, "shard", true);
   std::vector<Entry> entries;
   Object(s, [&](const std::string& key) {
@@ -184,7 +184,7 @@ template<class Copy> void Stream(const std::string& root, const Layout& schema, 
     File file(root + "/" + Shard(i));
     auto header = file.Header();
     uint64_t base = 8 + header.size();
-    auto entries = ParseHeader(header, schema, file.size-base);
+    auto entries = ParseNemoHeader(header, schema, file.size-base);
     for (const auto& e : entries) {
       Require(index.at(e.name) == i, "wrong shard");
       ++count;

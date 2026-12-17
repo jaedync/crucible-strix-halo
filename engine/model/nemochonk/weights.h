@@ -65,7 +65,7 @@ class Buffer {
 };
 
 inline uint64_t Reservation(int context) {
-  Require(context > 0 && context <= kMaxContext, "context outside 1..1048576");
+  Require(context > 0 && context <= kNemoContext, "context outside 1..1048576");
   return kResident + kTables + (256ULL<<20) + 262144 + 6440ULL*context;
 }
 inline void CheckScales(const std::string& name, const uint8_t* src, size_t bytes) {
@@ -94,7 +94,7 @@ class Weights {
       File file(root + "/" + Shard(i));
       auto header = file.Header();
       Require(file.size-8-header.size() == sizes[i], "incomplete shard");
-      for (auto& e : ParseHeader(header,schema,sizes[i])) Require(index.at(e.name) == i, "wrong shard");
+      for (auto& e : ParseNemoHeader(header,schema,sizes[i])) Require(index.at(e.name) == i, "wrong shard");
     }
     const auto need = Reservation(context);
 #ifdef __HIPCC__

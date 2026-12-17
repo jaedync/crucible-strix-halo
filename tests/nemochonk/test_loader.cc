@@ -1,6 +1,8 @@
 #include "../../engine/model/nemochonk/weights.h"
 #include <cassert>
 #include <iostream>
+#include <filesystem>
+#include <fstream>
 
 using namespace crucible::nemochonk;
 
@@ -9,7 +11,48 @@ template<class F> void rejects(F f) {
   assert(false && "accepted invalid checkpoint");
 }
 
+void StreamFixture() {
+  namespace fs = std::filesystem;
+  char pattern[] = "nemo-shards-XXXXXX";
+  assert(mkdtemp(pattern));
+  const std::string root = pattern;
+  Layout schema;
+  Index index;
+  for (int i=0;i<4;++i) {
+    std::string name = "x" + std::to_string(i);
+    auto header = "{\"" + name + R"(":{"shape":[17],"dtype":"U8","data_offsets":[0,17]}})";
+    uint64_t length = header.size();
+    std::ofstream out(root+"/"+Shard(i),std::ios::binary);
+    out.write(reinterpret_cast<const char*>(&length),sizeof(length));
+    out << header << std::string(17,char('a'+i));
+    assert(out.good());
+    schema.emplace(name, Tensor{"U8",{17},i!=2});
+    index.emplace(name,i);
+  }
+  for (size_t block : {1,4,7,16,17,32}) {
+    std::array<size_t,4> ends{};
+    Stream(root,schema,index,[&](const std::string& name, size_t offset, const uint8_t* src, size_t n) {
+      int i = index.at(name), open = 0;
+      for (const auto& fd : fs::directory_iterator("/proc/self/fd")) {
+        std::error_code ec;
+        if (fs::read_symlink(fd,ec).parent_path() == fs::absolute(root)) ++open;
+      }
+      assert(open == 1 && n && n <= block && offset == ends[i]);
+      for (size_t j=0;j<n;++j) assert(src[j] == 'a'+i);
+      ends[i] += n;
+    },block);
+    assert((ends == std::array<size_t,4>{17,17,0,17}));
+  }
+  auto sink = [](const auto&...) { assert(false); };
+  rejects([&] { Stream(root,schema,index,sink,kStage+1); });
+  index.at("x0") = 1;
+  rejects([&] { Stream(root,schema,index,sink,32); });
+  for (int i=0;i<4;++i) fs::remove(root+"/"+Shard(i));
+  fs::remove(root);
+}
+
 int main(int argc, char** argv) {
+  StreamFixture();
   assert(Reservation(1048576) == 66966697216ULL);
   rejects([] { Reservation(0); });
   rejects([] { Reservation(1048577); });
@@ -32,15 +75,15 @@ int main(int argc, char** argv) {
   assert(total == 63283851710ULL && resident == 59944695040ULL);
   const std::string good = R"({"x":{"shape":[2],"dtype":"BF16","data_offsets":[0,4]}})";
   const Layout small{{"x", {"BF16", {2}}}};
-  assert(ParseHeader(good, small, 4).size() == 1);
+  assert(ParseNemoHeader(good, small, 4).size() == 1);
   for (auto [before, after] : {std::pair{"[2]", "[3]"}, {"BF16", "F32"}, {"[0,4]", "[1,5]"},
                                {"[2]", "[18446744073709551615]"}, {"[2]", "[2],\"shape\":[2]"}, {"[0,4]", "[0,3]"}}) {
     auto bad = good;
     bad.replace(bad.find(before), std::strlen(before), after);
-    rejects([&] { ParseHeader(bad, small, 4); });
+    rejects([&] { ParseNemoHeader(bad, small, 4); });
   }
-  rejects([&] { ParseHeader(good, small, 5); });
-  rejects([&] { ParseHeader(good.substr(0, good.size()-1) + "," + good.substr(1), small, 4); });
+  rejects([&] { ParseNemoHeader(good, small, 5); });
+  rejects([&] { ParseNemoHeader(good.substr(0, good.size()-1) + "," + good.substr(1), small, 4); });
   rejects([&] { ParseIndex(R"({"weight_map":{"x":"../x"}})", small); });
   rejects([&] { ValidateParams(R"({"dim":3072,"dim":4})"); });
   if (argc == 2) {
@@ -51,7 +94,7 @@ int main(int argc, char** argv) {
     size_t count = 0;
     for (int i = 0; i < 4; ++i) {
       File f(root + "/shard" + std::to_string(i+1) + ".head");
-      auto entries = ParseHeader(f.Header(), schema, sizes[i]);
+      auto entries = ParseNemoHeader(f.Header(), schema, sizes[i]);
       for (const auto& e : entries) assert(index.at(e.name) == i);
       count += entries.size();
     }

@@ -439,3 +439,18 @@ engine/exl3/head_screen_policy.h	engine/exl3/head_screen_policy.h	exl3	Pure host
 engine/exl3/head_screen.h	engine/exl3/head_screen.h	exl3	Wave32 gfx1151 front-ordered 2-bit coarse lm_head screen, top-B 128-token block selector, and sparse exact EXL3 rescore kernels.	Tests: tests/head_screen_gpu_test.hip.
 engine/exl3/head_screen_tu.hip	engine/exl3/head_screen_tu.hip	exl3	Standalone gfx1151 translation unit for 2-bit lm_head screening kernels (zero -fgpu-rdc).	Tests: tests/head_screen_gpu_test.hip; kernel_regs.py zero-spill gate.
 engine/model/flashnext/prefill_wide.h	engine/model/flashnext/prefill_wide.h	model/flashnext	Startup walk of wide K7/K8 group fuseability for ChoosePrefillRows.	New file (issue #102): ratchet R1 keeps layer walks out of engine/runtime/.
+engine/model/nemochonk/schema.h	engine/model/nemochonk/schema.h	model/nemochonk	Checkpoint tensor names, types and dimensions.	Tests: tests/nemochonk/.
+engine/model/nemochonk/loader.h	engine/model/nemochonk/loader.h	model/nemochonk	Bounded safetensors reader and parameter validation.	Tests: tests/nemochonk/.
+engine/model/nemochonk/weights.h	engine/model/nemochonk/weights.h	model/nemochonk	Weight storage, expert pointer tables and admission.	Tests: tests/nemochonk/.
+engine/model/nemochonk/ops.h	engine/model/nemochonk/ops.h	model/nemochonk	Wide residual, normalization, router and activation operations.	Tests: tests/nemochonk/.
+engine/model/nemochonk/model.h	engine/model/nemochonk/model.h	model/nemochonk	Forward and speculative state interface.	Tests: tests/nemochonk/.
+engine/model/nemochonk/forward.h	engine/model/nemochonk/forward.h	model/nemochonk	Shared text and MTP forward schedule.	Tests: tests/nemochonk/.
+engine/model/nemochonk/linear.h	engine/model/nemochonk/linear.h	model/nemochonk	CPU projection reference and HIP interface.	Tests: tests/nemochonk/.
+engine/model/nemochonk/linear.hip	engine/model/nemochonk/linear.hip	model/nemochonk	Wave32 dense and routed projections.	Tests: tests/nemochonk/.
+engine/model/nemochonk/gdp.h	engine/model/nemochonk/gdp.h	model/nemochonk	GDP recurrence reference and state layout.	Tests: tests/nemochonk/.
+engine/model/nemochonk/gdp.hip	engine/model/nemochonk/gdp.hip	model/nemochonk	GDP recurrence and convolution kernels.	Tests: tests/nemochonk/.
+engine/model/nemochonk/dsa.h	engine/model/nemochonk/dsa.h	model/nemochonk	Sparse MQA reference and cache layout.	Tests: tests/nemochonk/.
+engine/model/nemochonk/dsa.hip	engine/model/nemochonk/dsa.hip	model/nemochonk	FP8 index and sparse MQA kernels.	Tests: tests/nemochonk/.
+engine/ffi/nemochonk_backend.h	engine/ffi/nemochonk_backend.h	ffi	Sampling, verification and session lifecycle.	Tests: tests/nemochonk/.
+engine/ffi/nemochonk_backend.cc	engine/ffi/nemochonk_backend.cc	ffi	Model loader and engine binding.	Tests: tests/nemochonk/.
+engine/ffi/nemochonk_serve.cc	engine/ffi/nemochonk_serve.cc	ffi	Single-stream batch-v1 protocol.	Tests: tests/nemochonk/.
