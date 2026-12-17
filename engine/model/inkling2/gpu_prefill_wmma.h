@@ -36,7 +36,7 @@ __global__ void __launch_bounds__(128) InklingAttnPrefillWmmaKernel(
     const float* __restrict__ gate_lin,
     int n_tokens, int pos0, int q_heads, int kv_heads, int rel_ext,
     int sliding_window, int kv_cap, bool is_full, bool bf16_act,
-    float* __restrict__ attn_gated_out) {
+    float* __restrict__ attn_gated_out, int chunk_pitch = 0) {
   constexpr int HD = 128;
   constexpr int BQ = 16;
   constexpr int BK = 32;
@@ -107,7 +107,7 @@ __global__ void __launch_bounds__(128) InklingAttnPrefillWmmaKernel(
         if (pk <= k_max) {
           const bool from_chunk = (k_chunk != nullptr) && (pk >= pos0);
           const size_t k_idx = from_chunk ? size_t(pk - pos0) : size_t(is_full ? pk : (pk % kv_cap));
-          const size_t base_off = k_idx * kv_dim + size_t(kvh) * HD + lane * 4;
+          const size_t base_off = k_idx * (from_chunk && chunk_pitch ? chunk_pitch : kv_dim) + size_t(kvh) * HD + lane * 4;
           const float4 kv = *reinterpret_cast<const float4*>((from_chunk ? k_chunk : kv_k) + base_off);
           const float4 vv = *reinterpret_cast<const float4*>((from_chunk ? v_chunk : kv_v) + base_off);
           kh4 = {(_Float16)kv.x, (_Float16)kv.y, (_Float16)kv.z, (_Float16)kv.w};

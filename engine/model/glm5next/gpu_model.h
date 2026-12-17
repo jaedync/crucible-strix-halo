@@ -1204,7 +1204,11 @@ struct SparsePrefillBuffers {
 
 inline SparsePrefillBuffers SparseBuffers(const Glm5NextGeometry& g, Glm5NextDeviceWorkspace& ws,
                                          int rows, int keys, bool fast_flash) {
-  const SparsePrefillBuffers standard{kGlm5NextDsaScoreBatch, ws.dsa_score_stride, ws.dsa_sel_stride,
+  // The persistent pool and the Rust fit estimate use the unpadded context capacity.
+  // Only change the pitch of temporary scores, never the logical number of keys.
+  const size_t pitch = DsaScorePitch(CeilDiv(size_t(keys), size_t(g.index_kpool)));
+  const size_t stride64 = std::min(pitch, ws.dsa_score_stride);
+  const SparsePrefillBuffers standard{kGlm5NextDsaScoreBatch, stride64, ws.dsa_sel_stride,
                                       ws.dsa_block_scores, ws.dsa_sel_indices_batch, ws.dsa_n_sel_batch, nullptr};
   constexpr size_t batch = 512;
   if (!fast_flash || rows < int(batch) || keys <= g.index_topk || keys > kDsaPrefillMaxKeys ||
@@ -1213,7 +1217,7 @@ inline SparsePrefillBuffers SparseBuffers(const Glm5NextGeometry& g, Glm5NextDev
   // KDA and MLA layers use the same stream and never run concurrently on this workspace.
   // Reuse the two idle QKV buffers rather than increasing the per-session allocation.
   const size_t capacity = size_t(ws.max_r) * 3 * g.KdaProjWidth();
-  const size_t stride = (keys + 3) / 4;
+  const size_t stride = pitch;
   const int sel_stride = DsaSelectionStride(g.index_topk, g.index_kpool);
   const size_t id_count = batch * size_t(sel_stride);
   if (size_t(keys) * g.kv_lora_rank > 2 * capacity || batch * stride + id_count + batch > capacity) return standard;
