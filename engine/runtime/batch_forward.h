@@ -408,7 +408,15 @@
         QsaPrepKernel<QsaArgs, 0, false, true, kQsaPoolBf16, false, kQsaKvLayoutFp16><<<dim3(kQsaPrepUnits, R), 256>>>(a);
       if (a.c.pool_bf16) QsaPoolKernel<QsaArgs, true><<<1, 256>>>(a);
       else QsaPoolKernel<QsaArgs, false><<<1, 256>>>(a);
-      LaunchQsaRetainRaw(a);
+      if (!in_prefill_ && batch_streams_.empty() && R > kQsaRawRingSafeRows && a.c.raw_slots > 0) {
+        const size_t slot = side_qsa_sli_.size();
+        const size_t layer_stride = size_t(kQsaRawSideRows) * kIdxDim;
+        EnsureQsaRawSide(slot + 1);
+        side_qsa_sli_.push_back(StateLayer(li));
+        LaunchQsaRetainRawSpan(a, qsa_raw_side_ + slot * layer_stride);
+      } else {
+        LaunchQsaRetainRaw(a);
+      }
 #ifdef CRUCIBLE_QSA_TRACE
       QsaTrace(li, 1);
 #endif
@@ -422,7 +430,14 @@
 #endif
       if (!warming_) CaptureQsa(a, li);
     } else {
-      const GdnArgs ga = GdnRow(li, L, G, R, pos0, replay, commit, state, row);
+      GdnArgs ga = GdnRow(li, L, G, R, pos0, replay, commit, state, row);
+      if (!in_prefill_ && batch_streams_.empty() && R > kGdnRingSafeRows) {
+        const size_t slot = side_gdn_sli_.size();
+        const size_t layer_stride = size_t(kGdnSideRows) * kGdnQkvWidth;
+        EnsureGdnSide(slot + 1);
+        ga.hist_side = gdn_side_ + slot * layer_stride;
+        side_gdn_sli_.push_back(StateLayer(li));
+      }
 #ifdef QWEN4_MODEL_TARGET
       // Gate GdnVerifySplit to R >= 2: at R == 1 (Solo AR), 32-block GdnVerifyKernel leaves 8 CUs
       // open for concurrent Lookahead MALL prefetching; at R >= 2, 128-block split cuts GDN ~31%.

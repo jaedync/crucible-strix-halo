@@ -382,10 +382,12 @@ __device__ __forceinline__ void PersistentGdn(ComputeContext& ct, int task, GdnA
       }
     }
   }
-  // Ring slots of this forward never alias the three slots any block reads.
+  // Ring slots of this forward never alias the three slots any block reads; rows >= 13 write to hist_side when set.
   if (hf == 0) {
     for (int r = 0; r < a.R; ++r) {
-      float* hs = a.hist + (size_t)((a.pos0 + r) & 15) * kGdnQkvWidth;
+      float* hs = (a.hist_side && r >= 13)
+                      ? (a.hist_side + (size_t)(r - 13) * kGdnQkvWidth)
+                      : (a.hist + (size_t)((a.pos0 + r) & 15) * kGdnQkvWidth);
       const float* q = a.qkv + (size_t)r * kGdnQkvWidth;
       hs[chv] = q[chv];
       if (h % kGdnVPerK == 0) {

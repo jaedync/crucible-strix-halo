@@ -316,6 +316,7 @@ struct GdnArgs {
   int commit;             // rows of this forward whose state update is certain
   int pack_rows = 0, pack_off = 0;  // prefill: xh_out in the packed GEMM layout
   const float* ab_delta = nullptr;  // optional [R][96] LoRA delta for in_proj_a (0..47) and in_proj_b (48..95)
+  float* hist_side = nullptr;       // optional [3][kGdnQkvWidth] side buffer for solo span rows 13..15
 };
 
 // Out-projection input index: row-major [R][6144], or (pack_rows > 0) the
@@ -586,10 +587,12 @@ __global__ void __launch_bounds__(256) GdnKernel(Args args) {
       }
     }
   }
-  // Ring slots of this forward never alias the three slots any block reads.
+  // Ring slots of this forward never alias the three slots any block reads; rows >= 13 write to hist_side when set.
   if (hf == 0) {
     for (int r = 0; r < a.R; ++r) {
-      float* hs = a.hist + (size_t)((a.pos0 + r) & 15) * kGdnQkvWidth;
+      float* hs = (a.hist_side && r >= 13)
+                      ? (a.hist_side + (size_t)(r - 13) * kGdnQkvWidth)
+                      : (a.hist + (size_t)((a.pos0 + r) & 15) * kGdnQkvWidth);
       const float* q = a.qkv + (size_t)r * kGdnQkvWidth;
       hs[chv] = q[chv];
       if (h % kGdnVPerK == 0) {
@@ -999,6 +1002,7 @@ __device__ __forceinline__ float QsaRawValue(const QsaArgs& a, int position, int
 // Bulk preparation must not overwrite the old tail before every pool reads it.
 #if defined(MODULAR_BUILD) && !defined(MODULAR_QSA_TU)
 void LaunchQsaRetainRaw(const QsaArgs& a, hipStream_t stream = nullptr);
+void LaunchQsaRetainRawSpan(const QsaArgs& a, float* raw_side, hipStream_t stream = nullptr);
 #else
 __global__ void QsaRetainRawKernel(QsaArgs a) {
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -1008,12 +1012,27 @@ __global__ void QsaRetainRawKernel(QsaArgs a) {
   a.c.ik_raw[QsaRawOffset(a.c.raw_slots, a.pos0 + row, dimension)] =
       a.idx[(size_t)row * kQsaIdxWidth + 512 + dimension];
 }
+__global__ void QsaRetainRawSpanKernel(QsaArgs a, float* raw_side) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= a.R * kIdxDim) return;
+  const int row = i / kIdxDim, dimension = i % kIdxDim;
+  const float val = a.idx[(size_t)row * kQsaIdxWidth + 512 + dimension];
+  if (row >= 13) raw_side[(size_t)(row - 13) * kIdxDim + dimension] = val;
+  else a.c.ik_raw[QsaRawOffset(a.c.raw_slots, a.pos0 + row, dimension)] = val;
+}
 #ifndef MODULAR_BUILD
 inline
 #endif
 void LaunchQsaRetainRaw(const QsaArgs& a, hipStream_t stream = nullptr) {
   if (QsaRawUsesChunk(a.c.raw_slots, a.R))
     QsaRetainRawKernel<<<(a.c.raw_slots * kIdxDim + 255) / 256, 256, 0, stream>>>(a);
+}
+#ifndef MODULAR_BUILD
+inline
+#endif
+void LaunchQsaRetainRawSpan(const QsaArgs& a, float* raw_side, hipStream_t stream = nullptr) {
+  if (QsaRawUsesChunk(a.c.raw_slots, a.R))
+    QsaRetainRawSpanKernel<<<(a.R * kIdxDim + 255) / 256, 256, 0, stream>>>(a, raw_side);
 }
 #endif
 
@@ -1348,6 +1367,19 @@ __global__ void __launch_bounds__(512) PleMixSpanKernel(PleArgs a, float* side) 
 __global__ void __launch_bounds__(256) PleSideCommitKernel(float* ring, const float* side, int pos0) {
   const int i = blockIdx.x * 256 + threadIdx.x, j = blockIdx.y;
   if (i < kWide) ring[(size_t)((pos0 + kMaxRows + j) & 15) * kWide + i] = side[(size_t)j * kWide + i];
+}
+
+// Copies side rows [0, count) of a verify span that started at pos0 into the 16-slot GDN qkv ring (rows 13..).
+__global__ void __launch_bounds__(256) GdnHistSideCommitKernel(float* hist, const float* side, int pos0) {
+  const int i = blockIdx.x * 256 + threadIdx.x, j = blockIdx.y;
+  if (i < kGdnQkvWidth) hist[(size_t)((pos0 + 13 + j) & 15) * kGdnQkvWidth + i] = side[(size_t)j * kGdnQkvWidth + i];
+}
+
+// Copies side rows [0, count) of a verify span that started at pos0 into the 16-slot QSA raw-key ring (rows 13..).
+__global__ void __launch_bounds__(256) QsaRawSideCommitKernel(float* ik_raw, int raw_slots, const float* side, int pos0) {
+  const int i = threadIdx.x, j = blockIdx.y;
+  if (i < kIdxDim)
+    ik_raw[QsaRawOffset(raw_slots, pos0 + 13 + j, i)] = side[(size_t)j * kIdxDim + i];
 }
 
 // ---- MTP input fusion ------------------------------------------------------------

@@ -20,8 +20,8 @@ inline int ResolveGdnVerify(const char* v) {
 // min_rows is the resolved value. A forward of `rows` rows runs GdnVerifyKernel when it reaches the threshold.
 inline constexpr bool GdnVerifyUses(int min_rows, int rows) { return min_rows > 0 && rows >= min_rows; }
 
-// The 16-slot qkv ring must preserve the 3 prior rows until all column blocks finish reading them.
-inline constexpr int kGdnSplitMaxRows = 16 - 3;
+// The 16-slot qkv ring preserves 3 prior rows; rows 13..15 of a solo verify span write to hist_side.
+inline constexpr int kGdnSplitMaxRows = 16;
 inline constexpr bool GdnVerifySplitBoundsValid(unsigned spans, int max_span_r, int max_span_kr, bool has_xh_base) {
   return spans > 0 && spans <= static_cast<unsigned>(kMaxStreams) && max_span_r >= 1 && max_span_r <= kGdnSplitMaxRows &&
          max_span_kr >= max_span_r && max_span_kr <= 31 && (spans == 1 || has_xh_base);

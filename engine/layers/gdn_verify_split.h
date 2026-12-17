@@ -192,9 +192,11 @@ __global__ void __launch_bounds__(256) GdnVerifySplitKernel(Args args, GdnSplitS
     const int i = a.replay + r;
     if (w == 0) pe[128 + j_col] = L.v[i][lane];
   }
-  // Write qkv ring slots (a.R <= kSpecSpanMax = 13 guarantees zero aliasing with the 3 prior ring slots).
+  // Write qkv ring slots (rows >= 13 write to hist_side when set so 3 prior ring slots stay intact).
   for (int r = 0; r < a.R; ++r) {
-    float* hs = a.hist + (size_t)((a.pos0 + r) & 15) * kGdnQkvWidth;
+    float* hs = (a.hist_side && r >= 13)
+                    ? (a.hist_side + (size_t)(r - 13) * kGdnQkvWidth)
+                    : (a.hist + (size_t)((a.pos0 + r) & 15) * kGdnQkvWidth);
     const float* qsrc = a.qkv + (size_t)r * kGdnQkvWidth;
     if (w == 0) hs[chv] = qsrc[chv];
     if (cb == 0 && (h % kGdnVPerK) == 0) hs[chqk] = qsrc[chqk];

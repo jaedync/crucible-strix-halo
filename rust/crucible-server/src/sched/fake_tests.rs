@@ -296,14 +296,15 @@ fn test_turn_metrics_and_trace() {
 
 #[test]
 fn test_output_room_follows_the_engine_span() {
-    // Room for one span and done: the default and 8 keep trunk's 9, 13 needs 14.
+    // Room for one span and done: the default and 8 keep trunk's 9, 13 needs 14, 16 needs 17.
     for (span, room) in [
         (None, 32 - 9),
         (Some(""), 32 - 9),
         (Some("8"), 32 - 9),
         (Some("10"), 32 - 11),
         (Some("13"), 32 - 14),
-        (Some("99"), 32 - 14),
+        (Some("16"), 32 - 17),
+        (Some("99"), 32 - 17),
     ] {
         let env: Vec<(&str, &str)> = span.map(|s| vec![("CRUCIBLE_SPEC_SPAN", s)]).unwrap_or_default();
         let b = start(fake_options(&env));

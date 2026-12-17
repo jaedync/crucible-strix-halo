@@ -278,9 +278,9 @@ void TestDraftQ2TilePairBijection() {
 }
 
 void TestGdnHistRingNonAliasingBound() {
-  // Confirm why GdnVerifySplit caps active forwards at R <= kSpecSpanMax (13):
-  // 16-slot ring buffer reads up to 3 prior slots (pos0 - 3 .. pos0 - 1).
-  static_assert(kGdnSplitMaxRows == kSpecSpanMax && kSpecSpanMax == 13);
+  // GdnVerifySplit caps active forwards at R <= kSpecSpanMax (16):
+  // 16-slot ring buffer reads up to 3 prior slots (pos0 - 3 .. pos0 - 1), and rows 13..15 write to hist_side.
+  static_assert(kGdnSplitMaxRows == kSpecSpanMax && kSpecSpanMax == 16);
   // The limit applies to each span, not the packed total or the sum of replay and forward rows.
   for (int rows = 1; rows <= kSpecSpanMax; ++rows) assert(GdnVerifySplitBoundsValid(1, rows, rows, false));
   assert(GdnVerifySplitBoundsValid(1, kSpecSpanMax, kSpecSpanMax + 8, false));
@@ -312,9 +312,11 @@ void TestGdnHistRingNonAliasingBound() {
           if (r - back < 0) read_slots[(pos0 + r - back) & 15] = true;
         }
       }
-      for (int r = 0; r < R; ++r) assert(!read_slots[(pos0 + r) & 15]);
+      for (int r = 0; r < R; ++r) {
+        if (!GdnSideRow(r)) assert(!read_slots[(pos0 + r) & 15]);
+      }
     }
-    // And verify R = 14 WOULD alias (pos0 - 3) & 15 == (pos0 + 13) & 15.
+    // And verify R = 14 WOULD alias (pos0 - 3) & 15 == (pos0 + 13) & 15 without hist_side.
     assert(((pos0 - 3) & 15) == ((pos0 + 13) & 15));
   }
 }

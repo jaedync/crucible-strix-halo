@@ -69,6 +69,8 @@
     for (const auto& span:spans)
       CheckRopeRows(prefixes[span.stream].length,(int)span.tokens.size(),sequences_[span.stream]->rope_mode);
     SettlePleSide();
+    ClearPendingSideLists();
+    SideListGuard side_guard{side_gdn_sli_, side_qsa_sli_};
     std::vector<int> tokens;
     for (const auto& span:spans) tokens.insert(tokens.end(),span.tokens.begin(),span.tokens.end());
     const int rows=tokens.size();
@@ -95,7 +97,9 @@
                    [&](int layer) {
                      Dump(dump,layer+1,rows);
                    });
-    return Head(m_.final_hc,P,rows);
+    auto out=Head(m_.final_hc,P,rows);
+    side_guard.armed=false;
+    return out;
   }
   // One MTP pass over several requests' rows (grouped drafting). Each span is Mtp(stacks, tokens, R, mpos, score)
   // on its own stream: the shared projections run over all rows, attention per span on its stream's MTP cache.
@@ -439,19 +443,97 @@
       } else PleMixKernel<<<kStreams,512>>>(args);
     }
   }
-  // The PLE side rows of the last lone span past kMaxRows rows (VerificationPle): stream, first position, rows.
+  // The PLE/GDN/QSA side rows of the last lone span past kMaxRows rows: stream, first position, rows.
   struct PleSide { int stream=-1,pos0=0,rows=0; };
   PleSide side_;
   float* ple_side_=nullptr;
+  float* gdn_side_=nullptr;
+  size_t gdn_side_slots_=0;
+  std::vector<int> side_gdn_sli_;
+  float* qsa_raw_side_=nullptr;
+  size_t qsa_raw_side_slots_=0;
+  std::vector<int> side_qsa_sli_;
+  struct SideListGuard {
+    std::vector<int>& gdn;
+    std::vector<int>& qsa;
+    bool armed = true;
+    ~SideListGuard() {
+      if (armed) {
+        gdn.clear();
+        qsa.clear();
+      }
+    }
+  };
+  void ClearPendingSideLists() {
+    side_gdn_sli_.clear();
+    side_qsa_sli_.clear();
+  }
+  void EnsureGdnSide(size_t slots) {
+    if (slots <= gdn_side_slots_) return;
+    const size_t base = size_t(kLayers - kLayers / kQsaPeriod);
+    const size_t cap = std::max(slots, gdn_side_slots_ ? gdn_side_slots_ * 2 : base);
+    const size_t layer_elems = size_t(kGdnSideRows) * kGdnQkvWidth;
+    float* next = Zeros<float>(cap * layer_elems);
+    if (gdn_side_) {
+      if (gdn_side_slots_ > 0) {
+        HIP_OK(hipMemcpyAsync(next, gdn_side_, gdn_side_slots_ * layer_elems * sizeof(float), hipMemcpyDeviceToDevice, 0));
+      }
+      HIP_OK(hipFree(gdn_side_));
+    }
+    gdn_side_ = next;
+    gdn_side_slots_ = cap;
+  }
+  void EnsureQsaRawSide(size_t slots) {
+    if (slots <= qsa_raw_side_slots_) return;
+    const size_t base = size_t(kLayers / kQsaPeriod);
+    const size_t cap = std::max(slots, qsa_raw_side_slots_ ? qsa_raw_side_slots_ * 2 : base);
+    const size_t layer_elems = size_t(kQsaRawSideRows) * kIdxDim;
+    float* next = Zeros<float>(cap * layer_elems);
+    if (qsa_raw_side_) {
+      if (qsa_raw_side_slots_ > 0) {
+        HIP_OK(hipMemcpyAsync(next, qsa_raw_side_, qsa_raw_side_slots_ * layer_elems * sizeof(float), hipMemcpyDeviceToDevice, 0));
+      }
+      HIP_OK(hipFree(qsa_raw_side_));
+    }
+    qsa_raw_side_ = next;
+    qsa_raw_side_slots_ = cap;
+  }
  public:
-  // Copies the side rows that the span's stream keeps (its history length now) into its PLE ring. Truncate calls
-  // it after acceptance; each forward calls it first, so a span whose rows were all kept settles there.
+  // Copies the side rows that the span's stream keeps (its history length now) into its PLE, GDN, and QSA rings.
+  // Truncate calls it after acceptance; each forward calls it first, so a span whose rows were all kept settles there.
   void SettlePleSide() {
-    if (side_.stream<0) return;
+    if (side_.stream<0) {
+      side_gdn_sli_.clear();
+      side_qsa_sli_.clear();
+      return;
+    }
     const PleSide side=std::exchange(side_,PleSide{});
+    const auto gdn_sli=std::exchange(side_gdn_sli_,{});
+    const auto qsa_sli=std::exchange(side_qsa_sli_,{});
     const SequenceState& s=*sequences_[side.stream];
     const long kept=long(s.hist.size())-side.pos0;
-    const int count=PleSideKeep(side.rows,int(std::clamp<long>(kept,0,side.rows)));
+    const int clamped_kept=int(std::clamp<long>(kept,0,side.rows));
+    const int count=PleSideKeep(side.rows,clamped_kept);
     if (count>0) PleSideCommitKernel<<<dim3((kWide+255)/256,count),256>>>(s.ple_ring,ple_side_,side.pos0);
+    const int gdn_count=GdnSideKeep(side.rows,clamped_kept);
+    if (gdn_count>0 && gdn_side_) {
+      const size_t layer_stride=size_t(kGdnSideRows)*kGdnQkvWidth;
+      for (size_t i=0; i<gdn_sli.size(); ++i) {
+        const auto it=s.ghist.find(gdn_sli[i]);
+        if (it!=s.ghist.end())
+          GdnHistSideCommitKernel<<<dim3((kGdnQkvWidth+255)/256,gdn_count),256>>>(
+              it->second, gdn_side_+i*layer_stride, side.pos0);
+      }
+    }
+    const int qsa_count=QsaRawSideKeep(side.rows,clamped_kept);
+    if (qsa_count>0 && qsa_raw_side_) {
+      const size_t layer_stride=size_t(kQsaRawSideRows)*kIdxDim;
+      for (size_t i=0; i<qsa_sli.size(); ++i) {
+        const auto it=s.qc.find(qsa_sli[i]);
+        if (it!=s.qc.end() && it->second.raw_slots>0)
+          QsaRawSideCommitKernel<<<dim3(1,qsa_count),256>>>(
+              it->second.ik_raw, it->second.raw_slots, qsa_raw_side_+i*layer_stride, side.pos0);
+      }
+    }
   }
  private:

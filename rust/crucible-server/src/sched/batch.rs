@@ -25,7 +25,7 @@ use std::sync::Arc;
 /// server/batch_backend.py: SMALL_ROW_CHUNK
 pub const SMALL_ROW_CHUNK: i64 = 8;
 /// server/batch_backend.py: SPEC_SPAN_MAX (kSpecSpanMax of engine/runtime/spec_span.h)
-pub const SPEC_SPAN_MAX: usize = 13;
+pub const SPEC_SPAN_MAX: usize = 16;
 /// server/batch_backend.py: PASS_ROWS, DEFAULT_PACKED_ROWS, PACKED_ROWS, WIDE_DECODERS, AR_DECODERS (engine/runtime/packed_rows_option.h)
 pub const PASS_ROWS: i64 = 8;
 pub const DEFAULT_PACKED_ROWS: i64 = 16;

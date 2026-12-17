@@ -102,7 +102,7 @@ inline constexpr SwitchInfo kSwitches[] = {
   {"CRUCIBLE_ROPE_MODE", K::kProfile, "plain", "runtime", 606, 0, SR, "RoPE mode (rope_mode.h): plain (default, native 262,144); yarn:2 or yarn:4 TEST ONLY, every sequence YaRN from token 0, context cap 524,288 or 1,048,576, no --state-dir; auto:2 or auto:4 sequences start plain and the host sets YaRN per request"},
   {"CRUCIBLE_ROUTE_DUMP", K::kDiagnostic, "unset", "runtime", 0, 0, N, "appends every MoE routing record to a file"},
   {"CRUCIBLE_SERVE_PROFILE", K::kDiagnostic, "0", "serve", 0, 0, S, "packed-pass timings on stderr every N passes"},
-  {"CRUCIBLE_SPEC_SPAN", K::kExactSpeed, "8", "serve", 0, 20, SR, "rows of one single-session verify span: 8 (default) the trunk limit, 9..13 a longer span (draft depth up to N - 1 for requests at spec 7); bitwise equal"},
+  {"CRUCIBLE_SPEC_SPAN", K::kExactSpeed, "8", "serve", 0, 20, SR, "rows of one single-session verify span: 8 (default) the trunk limit, 9..16 a longer span (draft depth up to N - 1 for requests at spec 7); bitwise equal"},
   {"CRUCIBLE_SPEC_STATS", K::kDiagnostic, "off", "serve", 0, 0, S, "draft counts on stderr"},
   {"CRUCIBLE_STATE_CACHE", K::kExactSpeed, "tuned", "runtime", 0, 20, SR, "row policy state cache 0..6"},
   {"CRUCIBLE_STATIC_CACHE", K::kExactSpeed, "tuned", "runtime", 0, 20, SR, "row policy static cache 0..4"},
