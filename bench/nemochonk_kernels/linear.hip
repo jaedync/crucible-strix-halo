@@ -90,7 +90,7 @@ struct Experts {
     NK_CHECK(hipMemcpy(table.ptr,views.data(),table.n*sizeof(views[0]),hipMemcpyHostToDevice));
   }
 
-  void Run(measure::Timer& timer, int rows, bool down) {
+  void Run(measure::Timer& timer, int rows, bool down, bool paired) {
     const int slots = rows*10, k = down ? 4096 : 768, n = down ? 768 : 4096;
     Buffer<float> x(size_t(down ? slots : rows)*k), y(size_t(slots)*n);
     SetInput(x.ptr,x.n);
@@ -114,6 +114,13 @@ struct Experts {
       return;
     }
     NK_CHECK(GroupRoutes(indices.ptr,slots,tiles.ptr,perm.ptr,ordinal.ptr,nullptr));
+    if (paired) {
+      timer.Compare(tag,0,2.*k*n*slots,[&](int b) {
+        auto project=b ? ExpertPrefillPacked : ExpertPrefillLds;
+        return project(table.ptr,tiles.ptr,perm.ptr,slots,x.ptr,y.ptr,down,false,nullptr);
+      });
+      return;
+    }
     if (rows<=16) {
       timer.Compare(tag,0,2.*k*n*slots,[&](int b) {
         if (!b) return ExpertDecode(table.ptr,indices.ptr,rows,x.ptr,y.ptr,down,false,nullptr);
@@ -130,18 +137,19 @@ struct Experts {
 };
 
 int main(int argc, char** argv) {
-  if (argc!=3) { std::fprintf(stderr,"usage: linear_bench checkpoint-dir decode|prefill|dense\n"); return 2; }
+  if (argc!=3) { std::fprintf(stderr,"usage: linear_bench checkpoint-dir decode|prefill|dense|paired\n"); return 2; }
   measure::Timer timer;
   const fs::path root = argv[1];
   const std::string mode = argv[2];
   if (mode=="dense") {
     Dense(timer,root,false);
     Dense(timer,root,true);
-  } else if (mode=="prefill" || mode=="decode") {
+  } else if (mode=="prefill" || mode=="decode" || mode=="paired") {
     Experts data(root);
     for (int rows : {1,4,8,9,16,128,512,4096}) {
       if ((rows<=8) != (mode=="decode")) continue;
-      for (bool down : {false,true}) data.Run(timer,rows,down);
+      if (mode=="paired" && rows<128) continue;
+      for (bool down : {false,true}) data.Run(timer,rows,down,mode=="paired");
     }
   } else return 2;
   return 0;

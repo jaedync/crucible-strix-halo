@@ -84,6 +84,7 @@ done
 ./dsa1 --bench
 ./linear_bench "$MODEL" decode
 ./linear_bench "$MODEL" prefill
+./linear_bench "$MODEL" paired
 ./linear_bench "$MODEL" dense
 ./mx8_bench "$MODEL/consolidated-00001-of-00004.safetensors" verify
 ./mx8_bench "$MODEL/consolidated-00001-of-00004.safetensors" bench
@@ -141,6 +142,8 @@ The linear, GDP and DSA probes alternate AB and BA for eight adjacent pairs. The
 - Expert decode: ascending versus channel-staggered reads. Both arms use `slc dlc`. W1 uses ascending reads. W2 uses staggered reads.
 - Dense decode: one row per wave versus four independent chains. The second path reuses weights for four verify rows.
 - Expert prefill: decode versus LDS at 9 and 16 rows. The LDS timing includes grouping. Larger batches compare the two tiles with a precomputed plan.
+- Paired prefill: the LDS control expands E2M1 through FP32. The second path constructs the two BF16 bytes directly.
+  Both paths keep the same WMMA order. The second path also maps a half wave to 64 adjacent inputs.
 - Dense prefill: register versus LDS tiles. GDP: 256 versus 512 threads. DSA: the label gives the cache hints or split counts.
 - Bandwidth counts useful weight or KV bytes. The head comparison counts native bytes for effective bandwidth and packed bytes for storage bandwidth.
   The prefill rate counts two operations per active weight per route. These are kernel measurements, not model token rates.

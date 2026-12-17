@@ -43,6 +43,18 @@ int main() {
       }
     }
   }
+  for (int e=0;e<253;++e) {
+    const fmt::BfTable table(e);
+    for (unsigned b=0;b<256;++b) {
+      const uint32_t word=0x01010101u*b ^ 0x12345678u;
+      uint32_t pairs[4];
+      table.Unpack(word,pairs);
+      for (int j=0;j<8;++j) {
+        uint16_t bits=pairs[j/2]>>(16*(j%2));
+        Same(fmt::Expand(bits),fmt::Weight(word>>(8*(j/2)),j,e));
+      }
+    }
+  }
   assert(std::isnan(fmt::Scale(255)));
   std::array<uint8_t,16> block{};
   for (int e=0;e<=255;++e) for (int b=0;b<256;++b) {

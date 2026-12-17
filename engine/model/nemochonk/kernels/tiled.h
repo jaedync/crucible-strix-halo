@@ -32,7 +32,19 @@ __device__ __forceinline__ void ExpandBlock(short* dst, const uint8_t* src, unsi
   }
 }
 
-template<int M,int K>
+__device__ __forceinline__ void ExpandPairs(short* dst, const uint8_t* src, unsigned e) {
+  const format::BfTable table(e);
+  U32x4 packed;
+  __builtin_memcpy(&packed,src,sizeof(packed));
+#pragma unroll
+  for (int j=0;j<4;++j) {
+    unsigned decoded[4];
+    table.Unpack(packed[j],decoded);
+    __builtin_memcpy(dst+8*j,decoded,sizeof(decoded));
+  }
+}
+
+template<int M,int K,bool Paired>
 __device__ __forceinline__ void TiledBody(ExpertTable table, const Tile tile, const int* perm,
                                           const float* x, float* y, bool activate,
                                           Strip* lhs, Strip* rhs) {
@@ -44,16 +56,32 @@ __device__ __forceinline__ void TiledBody(ExpertTable table, const Tile tile, co
   const int base=(first+t/2)*K+kw;
   const uint8_t* weight=table[index]+base/2;
   const uint8_t* scales=table[index+kExperts]+base/32;
-  const int slot=perm[tile.first+(row<tile.span ? row : 0)];
-  const float* src=x+size_t(K==768 ? slot/kTop : slot)*K+kx;
+  const float* src[M/8];
+#pragma unroll
+  for (int i=0;i<(Paired ? M/8 : 1);++i) {
+    int r=Paired ? t/16+8*i : row;
+    int slot=perm[tile.first+(r<tile.span ? r : 0)];
+    src[i]=x+size_t(K==768 ? slot/kTop : slot)*K+(Paired ? (t&15)*4 : kx);
+  }
   const int col=(t/32)*16+(lane&15);
   Float8 acc[M/16] = {};
 #pragma unroll 1
   for (int j=0;j<K;j+=kStrip) {
     if (j) __syncthreads();
+    if constexpr (Paired) {
+      // Each half-wave reads one contiguous 64-element input strip.
 #pragma unroll
-    for (int i=0;i<aLoad;++i) lhs[row].value[kx+i]=short(format::Bfloat(src[j+i]));
-    ExpandBlock(rhs[t/2].value+kw,weight+j/2,scales[j/32]);
+      for (int i=0;i<M/8;++i) {
+#pragma unroll
+        for (int d=0;d<4;++d)
+          lhs[t/16+i*8].value[(t&15)*4+d]=short(format::Bfloat(src[i][j+d]));
+      }
+      ExpandPairs(rhs[t/2].value+kw,weight+j/2,scales[j/32]);
+    } else {
+#pragma unroll
+      for (int i=0;i<aLoad;++i) lhs[row].value[kx+i]=short(format::Bfloat(src[0][j+i]));
+      ExpandBlock(rhs[t/2].value+kw,weight+j/2,scales[j/32]);
+    }
     __syncthreads();
 #pragma unroll
     for (int l=0;l<kStrip;l+=16) {
@@ -77,7 +105,7 @@ __device__ __forceinline__ void TiledBody(ExpertTable table, const Tile tile, co
   }
 }
 
-template<int K>
+template<int K,bool Paired=false>
 __global__ void __launch_bounds__(kThreads) TiledKernel(
     ExpertTable table, const Tile* tasks, const int* perm, const float* x, float* y, bool activate) {
   const Tile tile = tasks[blockIdx.y];
@@ -89,8 +117,8 @@ __global__ void __launch_bounds__(kThreads) TiledKernel(
     return;
   }
   __shared__ Strip lhs[64],rhs[64];
-  if (tile.span<=16) TiledBody<16,K>(table,tile,perm,x,y,activate,lhs,rhs);
-  else TiledBody<64,K>(table,tile,perm,x,y,activate,lhs,rhs);
+  if (tile.span<=16) TiledBody<16,K,Paired>(table,tile,perm,x,y,activate,lhs,rhs);
+  else TiledBody<64,K,Paired>(table,tile,perm,x,y,activate,lhs,rhs);
 }
 struct DenseBf {
   const uint16_t* w;
@@ -154,16 +182,20 @@ inline hipError_t DensePrefillLds(const uint16_t* w, const float* x, float* y, i
   return hipGetLastError();
 }
 
-inline hipError_t ExpertPrefillLds(ExpertTable table, const Tile* tiles, const int* perm, int slots,
+template<bool Paired>
+inline hipError_t LaunchTiles(ExpertTable table, const Tile* tiles, const int* perm, int slots,
                                    const float* x, float* y, bool down, bool activate, hipStream_t stream) {
   const int bound=TileBound(slots);
   if (!table || !tiles || !perm || !bound || slots%linear::kTop || !x || !y || (down && activate))
     return hipErrorInvalidValue;
   const dim3 grid((down ? 768 : 4096)/64,bound);
-  if (down) linear::TiledKernel<4096><<<grid,linear::kThreads,0,stream>>>(table,tiles,perm,x,y,false);
-  else linear::TiledKernel<768><<<grid,linear::kThreads,0,stream>>>(table,tiles,perm,x,y,activate);
+  if (down) linear::TiledKernel<4096,Paired><<<grid,linear::kThreads,0,stream>>>(table,tiles,perm,x,y,false);
+  else linear::TiledKernel<768,Paired><<<grid,linear::kThreads,0,stream>>>(table,tiles,perm,x,y,activate);
   return hipGetLastError();
 }
+inline constexpr auto ExpertPrefillLds = LaunchTiles<false>;
+inline constexpr auto ExpertPrefillPacked = LaunchTiles<true>;
+
 // Balanced top-10 batches through 16 rows favor decode over grouping.
 // Larger groups benefit from coalescing W across up to 64 routes.
 inline hipError_t ExpertProject(ExpertTable table, const int* ids, int rows, const float* x,

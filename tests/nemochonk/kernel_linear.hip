@@ -102,6 +102,10 @@ static void Experts(bool down, int rows, bool real, bool prefill) {
     NK_CHECK(hipMemset(dy.ptr,0xff,dy.n*sizeof(float)));
     NK_CHECK(ExpertPrefillLds(dt.ptr,groups.ptr,perm.ptr,slots,dx.ptr,dy.ptr,down,false,nullptr));
     auto tiled = dy.Get();
+    NK_CHECK(hipMemset(dy.ptr,0xff,dy.n*sizeof(float)));
+    NK_CHECK(ExpertPrefillPacked(dt.ptr,groups.ptr,perm.ptr,slots,dx.ptr,dy.ptr,down,false,nullptr));
+    auto fast=dy.Get();
+    assert(std::memcmp(fast.data(),tiled.data(),fast.size()*sizeof(float))==0);
     Error comparison;
     for (size_t i=0;i<tiled.size();++i) comparison.Add(tiled[i],out[i]);
     comparison.Report("LDS vs register",k,rows,1e-6f);

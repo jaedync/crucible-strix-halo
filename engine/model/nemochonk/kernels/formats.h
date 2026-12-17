@@ -45,6 +45,47 @@ NEMO_FORMAT bool ValidBlock(const uint8_t* packed, uint8_t exponent) {
   return true;
 }
 
+// Build two eight-byte tables per block. Each permutation decodes four
+// magnitudes. The lower byte alternates with exponent parity. At e=0 or 1
+// some codes are BF16 subnormals and need separate low-byte entries.
+struct BfTable {
+  uint32_t lo0,lo1,hi0,hi1;
+  NEMO_FORMAT explicit BfTable(unsigned e) {
+    lo0=(e&1) ? 0xc0800000u : 0x40008000u;
+    lo1=(e&1) ? 0xc0804000u : 0x4000c080u;
+    if (e<2) lo0=e ? 0xc0804000u : 0x60402000u;
+    hi0=(e>>1)*0x01010000u+((e?e-1:0)>>1)*256u;
+    hi1=((e+1)>>1)*0x0101u+((e+2)>>1)*0x01010000u;
+  }
+
+  NEMO_FORMAT static uint32_t Bytes(uint32_t a,uint32_t b,uint32_t selectors) {
+#ifdef __HIP_DEVICE_COMPILE__
+    return __builtin_amdgcn_perm(b,a,selectors);
+#else
+    uint64_t data=a|(uint64_t(b)<<32);
+    uint32_t result=0;
+    for (int j=0;j<4;++j) {
+      unsigned index=(selectors>>(j*8))&7;
+      result|=uint32_t((data>>(index*8))&255)<<(j*8);
+    }
+    return result;
+#endif
+  }
+
+  NEMO_FORMAT void Unpack(uint32_t word,uint32_t (&out)[4]) const {
+    uint32_t even=word&0x07070707u,odd=(word>>4)&0x07070707u;
+    uint32_t l=Bytes(lo0,lo1,even), r=Bytes(lo0,lo1,odd);
+    uint32_t h=Bytes(hi0,hi1,even)|((word<<4)&0x80808080u);
+    uint32_t s=Bytes(hi0,hi1,odd)|(word&0x80808080u);
+    uint32_t a=Bytes(l,h,0x05010400u), b=Bytes(r,s,0x05010400u);
+    uint32_t c=Bytes(l,h,0x07030602u), d=Bytes(r,s,0x07030602u);
+    out[0]=Bytes(a,b,0x05040100u);
+    out[1]=Bytes(a,b,0x07060302u);
+    out[2]=Bytes(c,d,0x05040100u);
+    out[3]=Bytes(c,d,0x07060302u);
+  }
+};
+
 NEMO_FORMAT bool ValidQScale(float s) {
   uint32_t bits = __builtin_bit_cast(uint32_t, s);
   return !(bits & 0x807fffffu) && bits && bits < 0x7f800000u;
