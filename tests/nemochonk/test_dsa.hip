@@ -157,6 +157,20 @@ void run() {
   step(2048);
   if (actual[0] != 0) throw std::runtime_error("DSA opposite heads did not cancel");
 
+  // Compare before replacing the random rows. A zero-filled cache would
+  // hide a stray zero store. Bound the extra host memory to one page of rows.
+  auto check_cache = [&] {
+    constexpr int batch = 2048;
+    std::vector<Row> copy(batch);
+    for (int offset = 0; offset < capacity; offset += batch) {
+      const int count = std::min(batch, capacity - offset);
+      cache.read(copy.data(), count, offset);
+      if (std::memcmp(rows.data() + offset, copy.data(), count * sizeof(Row)))
+        throw std::runtime_error("DSA changed unrelated cache rows");
+    }
+  };
+  check_cache();
+
   // The last row has the only positive index score. At full capacity its
   // value must contribute 2048 / 2048 even though the other rows all tie.
   x = {};
@@ -170,10 +184,7 @@ void run() {
   std::array<uint8_t, 64> guard;
   scratch.read(guard.data(), guard.size(), scratch_bytes);
   for (auto b : guard) if (b != 0xa5) throw std::runtime_error("DSA scratch overrun");
-  std::vector<Row> gpu_rows(capacity);
-  cache.read(gpu_rows.data(), capacity);
-  if (std::memcmp(rows.data(), gpu_rows.data(), capacity * sizeof(Row)))
-    throw std::runtime_error("DSA changed unrelated cache rows");
+  check_cache();
   std::printf("NemoChonk DSA %s: PASS capacity=%d max_abs_error=%.9g\n", Mtp ? "BF16" : "FP8", capacity, worst);
 }
 
