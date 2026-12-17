@@ -34,6 +34,18 @@ constexpr bool Dsv41UsePackedWoA(bool exact_mode, bool grouped, int rows, int wo
          Dsv41PackedBytesFit(rows, grp_in);
 }
 
+// Routed MoE prefill tile height (rows per expert tile). The 128-row tile reuses each decoded weight fragment over
+// eight row blocks but pads short expert lists. hw-plumb phase 1 Suite 3.4 (gfx1151, aux=0, ms per 4096 tokens):
+// at T=1920 (30 rows per expert) the 32-row tile wins in every cell (K=1: 25.12 vs 26.54, K=1.5: 26.06 vs 27.12,
+// K=2: 26.61 vs 29.86, down K=2: 26.70 vs 29.09); at T>=2048 the 128-row tile is the measured choice
+// (T=4096: 21.13 to 23.45). Switch at an average of 32 rows per expert. The T=1920 end-to-end drop comes from
+// the smaller chunk, not from this rule.
+constexpr int kDsv41RouteRowsSmall = 32;
+constexpr int kDsv41RouteRowsWide = 128;
+constexpr int Dsv41RouteHeightFor(bool fast_width, int slots, int experts) {
+  return fast_width && slots >= kDsv41RouteRowsSmall * experts ? kDsv41RouteRowsWide : kDsv41RouteRowsSmall;
+}
+
 // Cache policy operand (aux) of gfx11 raw buffer loads: bit 1 is slc, bit 2 is dlc.
 // Decode GEMVs (Dsv41Exl3FastGemvBody, Dsv41MoeChunk) read each weight tile once per launch. slc|dlc keeps those
 // tiles out of L2 and the 32 MiB MALL, so activations and KV stay resident (hw-plumb phase 1: 58x more L2 hits

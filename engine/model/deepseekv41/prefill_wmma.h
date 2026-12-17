@@ -7,14 +7,13 @@
 
 namespace crucible::deepseekv41 {
 
-constexpr int kDsv41RouteRows = 32;
+constexpr int kDsv41RouteRows = kDsv41RouteRowsSmall;
 constexpr int kDsv41RouteExperts = 512;  // Dsv41MoeGateKernel's score array
 
-// Each extra 16 rows reuses the decoded fragment, but consumes eight more
-// accumulators per column tile. Use the largest tile only for a busy grid.
+// Each extra 16 rows reuses the decoded fragment, but consumes eight more accumulators per column tile.
+// Dsv41RouteHeightFor (prefill_policy.h) holds the silicon-measured switch point.
 inline int Dsv41RouteHeight(int k, int slots, int experts) {
-  if (!Dsv41MoeWidths::FastWidth(k)) return kDsv41RouteRows;
-  return slots >= kDsv41RouteRows * experts ? 128 : kDsv41RouteRows;
+  return Dsv41RouteHeightFor(Dsv41MoeWidths::FastWidth(k), slots, experts);
 }
 
 // The first tile for each active expert needs one row. Additional tiles need a full tile of rows.

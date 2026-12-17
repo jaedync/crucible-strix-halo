@@ -98,11 +98,29 @@ static void TestPolicyProperty() {
   }
 }
 
+// The MoE tile height follows the silicon table at the prefill grids of interest (384 experts, top-6).
+static void TestRouteHeight() {
+  constexpr auto g = kDeepseekV41Flash;
+  const int experts = g.n_routed_experts, topk = g.num_experts_per_tok;
+  struct Grid { int rows, height; };
+  for (const Grid grid : {Grid{1920, 32}, Grid{2047, 32}, Grid{2048, 128}, Grid{2560, 128}, Grid{3072, 128},
+                          Grid{4096, 128}}) {
+    CHECK(Dsv41RouteHeightFor(true, grid.rows * topk, experts) == grid.height);
+    CHECK(Dsv41RouteHeightFor(false, grid.rows * topk, experts) == kDsv41RouteRowsSmall);
+  }
+  // Same rule as v0.45.1 (slots >= 32 * experts) for every slot count around the switch point.
+  for (int slots = 0; slots < 40000; slots += 7) {
+    const int old_rule = slots >= 32 * experts ? 128 : 32;
+    CHECK(Dsv41RouteHeightFor(true, slots, experts) == old_rule);
+  }
+}
+
 int main() {
   TestPackedWidths();
   TestFlashProjections();
   TestShapeLimits();
   TestPolicyProperty();
+  TestRouteHeight();
   if (g_failures != 0) {
     std::fprintf(stderr, "deepseekv41_prefill_policy_test: %d failure(s)\n", g_failures);
     return 1;
