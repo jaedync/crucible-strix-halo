@@ -97,6 +97,11 @@ __device__ __forceinline__ float Dsv41BlockSum256(float v, float* smem) {
 }
 
 // Exact device IEEE-754 RNE FP8 E4M3FN and FP4 E2M1FN helpers matching engram_reader.h bit-for-bit.
+__device__ __forceinline__ float Dsv41BlockScale(uint8_t code) {
+  // UE8M0 code zero is 2^-127, not zero. The uploader rejects code 255.
+  return __uint_as_float(code ? unsigned(code) << 23 : 0x00400000u);
+}
+
 __device__ __forceinline__ float Dsv41F8E4M3FnToF32(uint8_t b) {
   const uint32_t sign = static_cast<uint32_t>(b & 0x80u) << 24;
   const uint32_t exp = (b >> 3) & 0x0Fu;
@@ -3545,7 +3550,14 @@ Dsv41MoeDenseLinearKernel(const Dsv41DeviceExpert* __restrict__ experts, const i
     const int src_row = (mat_kind == 2) ? slot : (slot / topk);
     const float* xr = src + static_cast<size_t>(src_row) * static_cast<size_t>(in_dim);
     float acc = 0.0f;
-    if (lin.IsDenseF16()) {
+    if (lin.IsBlockFp8()) {
+      const auto* wr = Dsv41UniformPtr(lin.weight_fp8) + size_t(o) * in_dim;
+      const auto* sc = Dsv41UniformPtr(lin.block_scale) + size_t(o / 32) * (in_dim / 32);
+      for (int i = lane; i < in_dim; i += 32) {
+        const float w = Dsv41F8E4M3FnToF32(wr[i]) * Dsv41BlockScale(sc[i / 32]);
+        acc = fmaf(xr[i], w, acc);
+      }
+    } else if (lin.IsDenseF16()) {
       const __half* wr = Dsv41UniformPtr(lin.weight_f16) + static_cast<size_t>(o) * static_cast<size_t>(in_dim);
       for (int i = lane; i < in_dim; i += 32) acc = fmaf(xr[i], __half2float(wr[i]), acc);
     } else if (lin.weight_f32 != nullptr) {

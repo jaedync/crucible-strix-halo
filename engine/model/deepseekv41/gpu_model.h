@@ -25,6 +25,7 @@
 #include "dspark.h"
 #include "decode_graph.h"
 #include "gpu_kernels.h"
+#include "fp8_linear.h"
 #include "gpu_state.h"
 #include "gpu_weights.h"
 #include "hc_fused.h"
@@ -175,13 +176,35 @@ inline void RunPackedDense(const Dsv41DeviceLinear& lin, const Dsv41DeviceLinear
   }
 }
 
-// Dispatches native F16/FP32 dense linear or EXL3 mul1 K in {1, 15, 2, 25, 3, 35, 4..8} linear projection on GPU.
+inline void RunBlockFp8(const Dsv41DeviceLinear& lin, const Dsv41DeviceLinear* groups, int count,
+                        const float* x, int rows, bool round, bool exact, float* y, hipStream_t stream) {
+  if (!exact && rows >= 16) {
+    const dim3 grid((lin.out_dim + 63) / 64, (rows + 31) / 32, count);
+    hipLaunchKernelGGL(Dsv41Fp8WmmaKernel, grid, dim3(128), 0, stream, lin, groups, x, rows, round, y);
+  } else {
+    const dim3 grid(lin.out_dim / 4, (rows + 7) / 8, count);
+    if (rows == 1) {
+      hipLaunchKernelGGL((Dsv41Fp8GemvKernel<1, true>), grid, dim3(128), 0, stream, lin, groups, x, rows, round, y);
+    } else if (rows <= 8) {
+      hipLaunchKernelGGL((Dsv41Fp8GemvKernel<8, true>), grid, dim3(128), 0, stream, lin, groups, x, rows, round, y);
+    } else {
+      hipLaunchKernelGGL((Dsv41Fp8GemvKernel<8, false>), grid, dim3(128), 0, stream, lin, groups, x, rows, round, y);
+    }
+  }
+  CheckLaunch("BlockFp8");
+}
+
+// Dispatches native FP8/F16/FP32 dense linear or EXL3 mul1 K in {1, 15, 2, 25, 3, 35, 4..8} linear projection on GPU.
 // Uses coalesced double-buffered staggered K=4/5/6 GEMV (R=1..6) with K-split and fused WHT128+svh on decode/verify,
 // row-invariant exact order under exact_mode (0-ULP AR == verify), and FP16 WMMA for prefill.
 inline void RunDeviceLinear(const Dsv41DeviceLinear& lin, const float* src, int rows, bool round_bf16, bool exact_mode,
                             __half* xh_scratch, float* part_scratch, float* dst, hipStream_t stream,
                             size_t part_cap = 0) {
   if (rows <= 0) return;
+  if (lin.IsBlockFp8()) {
+    RunBlockFp8(lin, nullptr, 1, src, rows, round_bf16, exact_mode, dst, stream);
+    return;
+  }
   const bool packed_f16 = lin.IsDenseF16() && lin.out_dim >= 1024 &&
                           static_cast<size_t>(lin.out_dim) * lin.in_dim * sizeof(__half) <= (1ull << 31);
   if (Dsv41UsePackedDense(exact_mode, rows, xh_scratch != nullptr, lin.IsExl3() ? lin.exl3_k : -1, packed_f16,
@@ -482,6 +505,11 @@ inline void RunHcMixesAndPreNormGpu(const float* streams, const float* hc_fn, co
   CheckLaunch("HcPreMixRmsNorm");
 }
 
+inline bool BlockFp8Groups(const std::vector<Dsv41DeviceLinear>& groups) {
+  return !groups.empty() && groups.front().IsBlockFp8() &&
+         std::all_of(groups.begin(), groups.end(), [](const auto& lin) { return lin.IsBlockFp8(); });
+}
+
 inline void RunWoAGroupsGpu(const std::vector<Dsv41DeviceLinear>& wo_a_groups, const Dsv41DeviceLinear* d_wo_a_groups,
                             int wo_a_exl3_k, const DeepseekV41Geometry& g, int rows, bool exact_mode,
                             float* attn_o, float* dead_q_alias, float* part_scratch, size_t part_cap,
@@ -500,6 +528,10 @@ inline void RunWoAGroupsGpu(const std::vector<Dsv41DeviceLinear>& wo_a_groups, c
     const int blocks = rows * (g.num_attention_heads * g.head_dim / 32);
     hipLaunchKernelGGL(Dsv41ActQuantFp8Ue8m0Kernel, dim3((blocks + 7) / 8), dim3(256), 0, stream, attn_o, blocks);
     CheckLaunch("AttnOutFp8");
+  }
+  if (d_wo_a_groups && BlockFp8Groups(wo_a_groups)) {
+    RunBlockFp8(wo_a_groups.front(), d_wo_a_groups, o_groups, attn_o, rows, true, exact_mode, o_mid, stream);
+    return;
   }
   if (grouped) {
     const int total_in_blks = o_groups * rows * (grp_in >> 7);
@@ -3107,7 +3139,8 @@ class DeepseekV41GpuModel {
         const bool wqb_no_part =
             !dl.wq_b.IsExl3() ||
             Dsv41UsePackedDense(exact_mode, sc, true, dl.wq_b.exl3_k, packed_f16_wqb, dl.wq_b.in_dim, dl.wq_b.out_dim);
-        const bool woa_no_part = Dsv41UsePackedWoA(exact_mode, woa_grouped, sc, dl.wo_a_exl3_k, g.OGroupInDim());
+        const bool woa_no_part = gpu_detail::BlockFp8Groups(dl.wo_a_groups) ||
+            Dsv41UsePackedWoA(exact_mode, woa_grouped, sc, dl.wo_a_exl3_k, g.OGroupInDim());
         if (!wqb_no_part || !woa_no_part) {
           can_hoist_stage = false;
           break;

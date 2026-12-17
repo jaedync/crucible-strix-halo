@@ -190,7 +190,7 @@ inline bool HasDense(Dsv41TensorReader& ck, const std::string& p) { return ck.Ha
 // Dense BF16/F16 vision linears upload as native F16 (2 B/elem) so dense BF16 checkpoints stay ~926 MiB
 // and run through FP16 WMMA on gfx1151. Dense F32 uploads as F32; EXL3 mul1 uploads via PlanLinearUpload.
 inline size_t VisionLinearArenaBytes(Dsv41TensorReader& ck, const std::string& prefix, int in_dim, int out_dim) {
-  if (HasExl3(ck, prefix)) {
+  if (HasExl3(ck, prefix) || ck.Info(prefix + ".weight").dtype == "F8_E4M3") {
     return gpu_weights_detail::LinearArenaBytes(ck, prefix, in_dim, out_dim);
   }
   const std::string wname = prefix + ".weight";
@@ -202,7 +202,7 @@ inline size_t VisionLinearArenaBytes(Dsv41TensorReader& ck, const std::string& p
 
 inline Dsv41DeviceLinear PlanVisionLinearUpload(Dsv41TensorReader& ck, const std::string& prefix, int in_dim, int out_dim,
                                                 Dsv41DeviceArena& arena, std::vector<Dsv41UploadOp>& ops) {
-  if (HasExl3(ck, prefix)) {
+  if (HasExl3(ck, prefix) || ck.Info(prefix + ".weight").dtype == "F8_E4M3") {
     return gpu_weights_detail::PlanLinearUpload(ck, prefix, in_dim, out_dim, arena, ops);
   }
   Dsv41DeviceLinear lin;
@@ -385,7 +385,7 @@ inline Dsv41DeviceVisionWeights LoadDeepseekV41GpuVisionWeights(const std::strin
 
   // Pass 3: execute bounded-staging stream upload.
   const int eff_workers = std::max(1, stream_cfg.num_workers);
-  const size_t eff_stage = std::max<size_t>(4096u, stream_cfg.stage_bytes);
+  const size_t eff_stage = Dsv41StageBytes(ops, stream_cfg);
   gpu_weights_detail::HipPinnedStages pinned(eff_workers, eff_stage);
   gpu_weights_detail::HipDeviceStreamSink sink(eff_workers);
   out.stream_stats = ExecuteDsv41StreamPlan(dir, ops, stream_cfg, sink, &pinned);
