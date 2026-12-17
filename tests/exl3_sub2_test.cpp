@@ -70,7 +70,26 @@ bool Check() {
   return true;
 }
 
+// A stripe transposes one group of columns at a time. Check both group boundaries
+// and the last packet of an odd-length stream against a destination-first walk.
+bool CheckStripes() {
+  for (int count : {1, 3, 18, 40, 128}) {
+    size_t expected = 0;
+    for (int group = 0; group < 3; ++group) {
+      for (int chunk = 0; chunk < count; ++chunk) {
+        for (int b = 0; b < sub2::kStripe; ++b) {
+          const int column = group * sub2::kStripe + b;
+          const size_t index = sub2::StripeBase(column, count) + chunk * sub2::kStripe;
+          if (index != expected++) return false;
+        }
+      }
+    }
+  }
+  return true;
+}
+
 int main() {
+  if (!CheckStripes()) return 1;
   if (!Check<1>() || !Check<15>() || !Check<2>()) return 1;
   std::puts("PASS: 655360 pairs and 393216 lane windows");
 }

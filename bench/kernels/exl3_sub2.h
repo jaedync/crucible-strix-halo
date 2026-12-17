@@ -1,6 +1,8 @@
 // Exact mul1 experiments for 1, 1.5 and 2 bpw. The CPU test uses the same pair arithmetic as the LDS path.
 #pragma once
 
+#include <cstddef>
+
 #include "../../engine/exl3/kernels/codebook.h"
 #include "../../engine/exl3/kernels/lane_window.h"
 
@@ -16,6 +18,13 @@ template <int K>
 SUB2_HD constexpr int Offset(int j) {
   static_assert(K == 1 || K == 15 || K == 2);
   return K == 15 ? j + (j + 1) / 2 : j * K;
+}
+
+// Each packet covers eight tiles of one column block. Storing the same packet
+// index from 32 blocks together removes the power-of-two pitch between waves.
+constexpr int kStripe = 32;
+SUB2_HD constexpr size_t StripeBase(int column, int count) {
+  return size_t(column / kStripe) * count * kStripe + column % kStripe;
 }
 
 // Two states 16 bits apart occupy the high and low halves of a single funnel shift.

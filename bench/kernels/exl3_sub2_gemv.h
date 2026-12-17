@@ -1,5 +1,6 @@
 // Bench-only gfx1151 mul1 kernels. Full wave32 groups, O divisible by 64, I a positive multiple of 128.
-// Both paths consume the original column-block-major ring and accumulate tiles in increasing order.
+// Only Stripe changes the column-block-major layout. It requires O divisible by 512.
+// All paths preserve the original tile order within each accumulation chain.
 #pragma once
 
 #include "exl3_sub2.h"
@@ -7,7 +8,7 @@
 
 namespace crucible::sub2 {
 
-enum class Mode { Probe, Chunk, High, Table, Paired, Dual };
+enum class Mode { Probe, Chunk, High, Table, Paired, Dual, Scheduled, Stripe };
 constexpr int kWaves = 4;
 constexpr int kChunk = 8;
 constexpr int kStreamOnce = 6;  // slc dlc for weights only. Activations have cross-wave reuse.
@@ -76,16 +77,67 @@ __device__ __forceinline__ void Decode(uint32_t u, uint32_t v, int shift,
   }
 }
 
+// Issue all eight independent high products before the dependent multiply-adds.
+// This uses the order from TileMulPairsSched (prefill_moe_tile.h), but keeps the
+// constants in SGPRs instead of appending literals to the unrolled instructions.
+__device__ __forceinline__ void ScheduledPairs(const uint32_t s[8], __half2 P[4]) {
+  uint32_t t0, t1, t2, t3, t4, t5, t6, t7, o[4];
+  asm("v_pk_mul_lo_u16 %[t0], %[s0], %[m] op_sel_hi:[1,1]\n\t"
+      "v_pk_mul_lo_u16 %[t1], %[s1], %[m] op_sel_hi:[0,1]\n\t"
+      "v_pk_mul_lo_u16 %[t2], %[s2], %[m] op_sel_hi:[0,1]\n\t"
+      "v_pk_mul_lo_u16 %[t3], %[s3], %[m] op_sel_hi:[0,1]\n\t"
+      "v_pk_mul_lo_u16 %[t4], %[s4], %[m] op_sel_hi:[0,1]\n\t"
+      "v_pk_mul_lo_u16 %[t5], %[s5], %[m] op_sel_hi:[0,1]\n\t"
+      "v_pk_mul_lo_u16 %[t6], %[s6], %[m] op_sel_hi:[0,1]\n\t"
+      "v_pk_mul_lo_u16 %[t7], %[s7], %[m] op_sel_hi:[0,1]\n\t"
+      "v_mad_u32_u16 %[t0], %[s0].h, %[mlo], %[t0]\n\t"
+      "v_mad_u32_u16 %[t2], %[s2].l, %[mlo], %[t2]\n\t"
+      "v_mad_u32_u16 %[t4], %[s4].l, %[mlo], %[t4]\n\t"
+      "v_mad_u32_u16 %[t6], %[s6].l, %[mlo], %[t6]\n\t"
+      "v_mad_u32_u16 %[t1], %[s1].l, %[mlo], %[t1]\n\t"
+      "v_sad_u8 %[t0], %[t0], 0, %[base]\n\t"
+      "v_mad_u32_u16 %[t3], %[s3].l, %[mlo], %[t3]\n\t"
+      "v_sad_u8 %[t2], %[t2], 0, %[base]\n\t"
+      "v_mad_u32_u16 %[t5], %[s5].l, %[mlo], %[t5]\n\t"
+      "v_sad_u8 %[t4], %[t4], 0, %[base]\n\t"
+      "v_mad_u32_u16 %[t7], %[s7].l, %[mlo], %[t7]\n\t"
+      "v_sad_u8 %[t6], %[t6], 0, %[base]\n\t"
+      "v_sad_hi_u8 %[t1], %[t1], 0, %[t0]\n\t"
+      "v_sad_hi_u8 %[t3], %[t3], 0, %[t2]\n\t"
+      "v_sad_hi_u8 %[t5], %[t5], 0, %[t4]\n\t"
+      "v_sad_hi_u8 %[t7], %[t7], 0, %[t6]\n\t"
+      "v_pk_fma_f16 %[o0], %[t1], %[inv], %[bias]\n\t"
+      "v_pk_fma_f16 %[o1], %[t3], %[inv], %[bias]\n\t"
+      "v_pk_fma_f16 %[o2], %[t5], %[inv], %[bias]\n\t"
+      "v_pk_fma_f16 %[o3], %[t7], %[inv], %[bias]"
+      : [t0] "=&v"(t0), [t1] "=&v"(t1), [t2] "=&v"(t2), [t3] "=&v"(t3), [t4] "=&v"(t4), [t5] "=&v"(t5),
+        [t6] "=&v"(t6), [t7] "=&v"(t7), [o0] "=v"(o[0]), [o1] "=v"(o[1]), [o2] "=v"(o[2]), [o3] "=v"(o[3])
+      : [s0] "v"(s[0]), [s1] "v"(s[1]), [s2] "v"(s[2]), [s3] "v"(s[3]), [s4] "v"(s[4]), [s5] "v"(s[5]),
+        [s6] "v"(s[6]), [s7] "v"(s[7]), [m] "s"(kMul1 & 0xffff0000u), [inv] "s"(0x1eee1eeeu),
+        [mlo] "s"(kMul1 & 65535u), [base] "s"(0x64006400u), [bias] "s"(0xc931c931u));
+#pragma unroll
+  for (int i = 0; i < 4; ++i) P[i] = __builtin_bit_cast(__half2, o[i]);
+}
+
 template <int K, Mode M>
 __device__ __forceinline__ void OriginalTile(const uint32_t* src, const uint32_t* xs, int lane,
                                              const typename PairTable<K>::Entry* lut, float& lo, float& hi) {
   const LaneWindow<K> win(lane);
   constexpr int T = TileDwords(K);
   __half2 p[4];
-  Decode<K, M>(src[win.d0], src[(win.d0 + 1) % T], win.shift, lut, p);
+  if constexpr (M == Mode::Scheduled || M == Mode::Stripe) {
+    const uint32_t bits = AlignBit(src[win.d0], src[(win.d0 + 1) % T], 32 - win.shift);
+    uint32_t states[8];
+    states[0] = bits;
+#pragma unroll
+    for (int j = 1; j < 8; ++j) states[j] = bits >> (16 - Offset<K>(j));
+    ScheduledPairs(states, p);
+  } else {
+    Decode<K, M>(src[win.d0], src[(win.d0 + 1) % T], win.shift, lut, p);
+  }
   const auto a = __builtin_bit_cast(__half2, xs[lane & 3]);
   const auto d = __builtin_bit_cast(__half2, xs[(lane & 3) + 4]);
-  if constexpr (M == Mode::High) {
+  if constexpr (M == Mode::High || M == Mode::Scheduled || M == Mode::Stripe) {
     // Put the common activation in different source slots to avoid a VOPD bank conflict.
     lo = Dot2(p[0], a, lo);
     hi = Dot2(a, p[2], hi);
@@ -195,8 +247,8 @@ struct Packet {
   uint32_t tail;
   U32x2 activation;
 
-  __device__ __forceinline__ void Load(__amdgpu_buffer_rsrc_t rs, const __half2* x, int lane, int chunk) {
-    const int offset = chunk * words * 4;
+  __device__ __forceinline__ void Load(__amdgpu_buffer_rsrc_t rs, const __half2* x, int lane, int chunk, int stride) {
+    const int offset = chunk * stride * words * 4;
     if constexpr (K == 2) quad = LoadB128<kStreamOnce>(rs, lane * 16, offset);
     else pair = __builtin_amdgcn_raw_buffer_load_b64(rs, lane * 8, offset, kStreamOnce);
     if constexpr (K == 15) tail = __builtin_amdgcn_raw_buffer_load_b32(rs, lane * 4 + 256, offset, kStreamOnce);
@@ -225,15 +277,17 @@ __global__ void __launch_bounds__(128) Sub2Chunk(const uint32_t* __restrict__ ti
   }
   const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x >> 5), lane = threadIdx.x & 31;
   const int b = blockIdx.x * kWaves + wave, chunks = inputs / (16 * kChunk);
-  const auto rs = StreamRsrc(tiles + size_t(b) * chunks * W, chunks * W * 4);
+  constexpr int stride = M == Mode::Stripe ? kStripe : 1;
+  const size_t first = M == Mode::Stripe ? StripeBase(b, chunks) : size_t(b) * chunks;
+  const auto rs = StreamRsrc(tiles + first * W, ((chunks - 1) * stride + 1) * W * 4);
   uint32_t* wt = buf[wave];
   uint32_t* xs = wt + W;
   Packet<K> packet;
-  packet.Load(rs, x, lane, 0);
+  packet.Load(rs, x, lane, 0, stride);
   float lo = 0, hi = 0;
   for (int c = 0; c < chunks; ++c) {
     packet.Store(wt, xs, lane);
-    if (c + 1 < chunks) packet.Load(rs, x, lane, c + 1);
+    if (c + 1 < chunks) packet.Load(rs, x, lane, c + 1, stride);
 #pragma unroll
     for (int f = 0; f < kChunk; ++f) {
       const uint32_t* src = wt + f * T;

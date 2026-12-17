@@ -4,7 +4,7 @@
 
 #include <bit>
 #include <cmath>
-#include <cstring>
+#include <string_view>
 #include <random>
 
 namespace {
@@ -27,6 +27,7 @@ void Evict(uint4* p) {
 
 struct Problem {
   uint32_t* tiles;
+  uint32_t* striped;
   __half2* x;
   float* y;
   uint4* flush;
@@ -34,6 +35,7 @@ struct Problem {
 
   void Init() {
     HIP_CHECK(hipMalloc(&tiles, size_t(kRows) * kInputs / 4));
+    HIP_CHECK(hipMalloc(&striped, size_t(kRows) * kInputs / 4));
     HIP_CHECK(hipMalloc(&x, kInputs * sizeof(__half)));
     HIP_CHECK(hipMalloc(&y, kRows * sizeof(float)));
     HIP_CHECK(hipMalloc(&flush, kFlushBytes));
@@ -60,9 +62,49 @@ struct Problem {
     HIP_CHECK(hipFree(flush));
     HIP_CHECK(hipFree(y));
     HIP_CHECK(hipFree(x));
+    HIP_CHECK(hipFree(striped));
     HIP_CHECK(hipFree(tiles));
   }
 };
+
+// Transpose packets once outside the timed decode. The reference always reads the
+// original allocation. Both allocations contain the same number of weight bytes.
+template <int K>
+__global__ void StripePackets(const uint32_t* src, uint32_t* dst, int count) {
+  constexpr int words = kChunk * crucible::TileDwords(K);
+  const int b = blockIdx.x, c = blockIdx.y, i = threadIdx.x;
+  const auto packet = StripeBase(b, count) + c * kStripe;
+  dst[packet * words + i] = src[(size_t(b) * count + c) * words + i];
+}
+
+double Elapsed(bench::EventTimer& timer) {
+  const double ms = timer.EndMs();
+  if (!(ms > 0) || !std::isfinite(ms)) {
+    std::fprintf(stderr, "Invalid GPU event time: %g ms\n", ms);
+    std::exit(1);
+  }
+  return ms;
+}
+
+template <int K>
+void Pack(const Problem& p, bool timing) {
+  if (p.rows % (16 * kStripe) || p.inputs % (16 * kChunk)) {
+    std::fprintf(stderr, "A stripe requires complete column groups and packets.\n");
+    std::exit(1);
+  }
+  const int count = p.inputs / (16 * kChunk);
+  const dim3 grid(p.rows / 16, count), block(kChunk * crucible::TileDwords(K));
+  bench::EventTimer timer;
+  std::vector<double> times;
+  for (int i = 0; i < (timing ? 9 : 1); ++i) {
+    Evict(p.flush);
+    timer.Begin();
+    hipLaunchKernelGGL(StripePackets<K>, grid, block, 0, nullptr, p.tiles, p.striped, count);
+    HIP_CHECK(hipGetLastError());
+    times.push_back(Elapsed(timer));
+  }
+  if (timing) std::printf("PACK K=%d ms=%.6f\n", K, bench::Median(times));
+}
 
 template <int K, Mode M>
 void Launch(const Problem& p) {
@@ -71,7 +113,8 @@ void Launch(const Problem& p) {
   if constexpr (M == Mode::Probe)
     hipLaunchKernelGGL(Sub2Probe<K>, grid, block, 0, nullptr, p.tiles, p.x, p.y, p.rows, p.inputs);
   else
-    hipLaunchKernelGGL((Sub2Chunk<K, M>), grid, block, 0, nullptr, p.tiles, p.x, p.y, p.inputs);
+    hipLaunchKernelGGL((Sub2Chunk<K, M>), grid, block, 0, nullptr,
+                       M == Mode::Stripe ? p.striped : p.tiles, p.x, p.y, p.inputs);
   HIP_CHECK(hipGetLastError());
 }
 
@@ -110,12 +153,7 @@ void Measure(const Problem& p, const char* label, int pair) {
     Evict(p.flush);
     timer.Begin();
     Launch<K, M>(p);
-    const double elapsed = timer.EndMs();
-    if (!(elapsed > 0) || !std::isfinite(elapsed)) {
-      std::fprintf(stderr, "Invalid GPU event time: %g ms\n", elapsed);
-      std::exit(1);
-    }
-    times.push_back(elapsed);
+    times.push_back(Elapsed(timer));
   }
   sampler.Stop();
   // Hardware telemetry spans each whole arm, including the eviction passes.
@@ -130,7 +168,7 @@ void Measure(const Problem& p, const char* label, int pair) {
 
 template <int K, Mode M, Mode Ref>
 void Compare(const Problem& p, const char* label) {
-  constexpr const char* ref = Ref == Mode::Probe ? "probe" : "chunk";
+  constexpr const char* ref = Ref == Mode::Probe ? "probe" : Ref == Mode::Chunk ? "chunk" : "scheduled";
   for (int warm = 0; warm < 40; ++warm) {
     Launch<K, Ref>(p);
     Launch<K, M>(p);
@@ -144,39 +182,47 @@ void Compare(const Problem& p, const char* label) {
 }
 
 template <int K>
-void Run(const Problem& p, const char* mode, bool vs_chunk = false) {
-  const bool pmc = std::strcmp(mode, "--pmc") == 0;
-  const bool check = std::strcmp(mode, "--check") == 0;
+void Run(const Problem& p, std::string_view mode, std::string_view option = {}) {
+  const bool check = mode == "--check" || mode == "--pmc";
   const auto ref = Output<K, Mode::Probe>(p);
-  if (vs_chunk) Check<K, Mode::Chunk>(p, ref, "chunk");
+  if (option == "--vs-chunk") Check<K, Mode::Chunk>(p, ref, "chunk");
+  if (option == "--vs-scheduled") Check<K, Mode::Scheduled>(p, ref, "scheduled");
   auto test = [&]<Mode M>(const char* name) {
-    if (check || pmc || std::strcmp(name, mode) == 0) Check<K, M>(p, ref, name);
-    if (!check && !pmc && std::strcmp(name, mode) == 0) {
-      if (vs_chunk) Compare<K, M, Mode::Chunk>(p, name);
-      else Compare<K, M, Mode::Probe>(p, name);
-    }
+    if (!check && mode != name) return;
+    if constexpr (M == Mode::Stripe) Pack<K>(p, !check);
+    Check<K, M>(p, ref, name);
+    if (check) return;
+    if (option == "--vs-chunk") Compare<K, M, Mode::Chunk>(p, name);
+    else if (option == "--vs-scheduled") Compare<K, M, Mode::Scheduled>(p, name);
+    else Compare<K, M, Mode::Probe>(p, name);
   };
   test.template operator()<Mode::Chunk>("chunk");
   test.template operator()<Mode::Paired>("paired");
   test.template operator()<Mode::Dual>("dual");
   test.template operator()<Mode::High>("high");
   test.template operator()<Mode::Table>("table");
+  test.template operator()<Mode::Scheduled>("scheduled");
+  test.template operator()<Mode::Stripe>("stripe");
 }
 }  // namespace
 
 int main(int argc, char** argv) {
-  const bool ablate = argc == 3 && !std::strcmp(argv[2], "--vs-chunk");
-  const bool timing = argc >= 2 && (!std::strcmp(argv[1], "paired") || !std::strcmp(argv[1], "dual") ||
-                                    !std::strcmp(argv[1], "high") || !std::strcmp(argv[1], "table"));
-  const bool control = argc == 2 && (!std::strcmp(argv[1], "--check") || !std::strcmp(argv[1], "--pmc") ||
-                                     !std::strcmp(argv[1], "chunk"));
-  if (!control && !(timing && (argc == 2 || ablate))) {
-    std::fprintf(stderr, "usage: exl3_sub2 --check|--pmc|chunk or exl3_sub2 paired|dual|high|table [--vs-chunk]\n");
+  const std::string_view mode = argc > 1 ? argv[1] : "";
+  const std::string_view option = argc > 2 ? argv[2] : "";
+  const bool ablate = argc == 3 && option == "--vs-chunk";
+  const bool layout = argc == 3 && option == "--vs-scheduled" && mode == "stripe";
+  const bool timing = mode == "paired" || mode == "dual" || mode == "high" || mode == "table" ||
+                      mode == "scheduled" || mode == "stripe";
+  const bool control = argc == 2 && (mode == "--check" || mode == "--pmc" || mode == "chunk");
+  if (!control && !(timing && (argc == 2 || ablate || layout))) {
+    std::fprintf(stderr, "usage: exl3_sub2 --check|--pmc|chunk\n"
+                         "       exl3_sub2 paired|dual|high|table|scheduled|stripe [--vs-chunk]\n"
+                         "       exl3_sub2 stripe --vs-scheduled\n");
     return 2;
   }
   Problem p{};
   p.Init();
-  if (std::strcmp(argv[1], "--check") == 0) {
+  if (mode == "--check") {
     for (int inputs : {128, 384, 2304, 5120}) {
       p.Fill(2048, inputs, 137 + inputs);
       Run<1>(p, argv[1]);
@@ -185,8 +231,8 @@ int main(int argc, char** argv) {
     }
   }
   p.Fill(kRows, kInputs, 0x21ac);
-  Run<1>(p, argv[1], ablate);
-  Run<15>(p, argv[1], ablate);
-  Run<2>(p, argv[1], ablate);
+  Run<1>(p, mode, option);
+  Run<15>(p, mode, option);
+  Run<2>(p, mode, option);
   p.Free();
 }
