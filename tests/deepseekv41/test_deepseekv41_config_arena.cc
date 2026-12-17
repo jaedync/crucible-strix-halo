@@ -269,8 +269,17 @@ int main() {
   CHECK(cfg.quant.quant_method == "exl3");
   CHECK(cfg.quant.codebook == "mul1");
   CHECK(cfg.quant.head_bits == 6);
-  CHECK(cfg.quant.mtp_bits == 2);
+  CHECK(cfg.quant.mtp_bits == 2.0);
   CHECK(cfg.quant.vision_bits == 6);
+  // Fractional mtp_bits (1.5) and native BF16 vision_bits (16) from adaptive 1214 packs.
+  {
+    std::string frac = MakeOfficialDeepseekV41Exl3ConfigJson();
+    frac.replace(frac.find("\"vision_bits\": 6"), 16, "\"vision_bits\": 16");
+    frac.replace(frac.find("\"mtp_bits\": 2"), 13, "\"mtp_bits\": 1.5");
+    const DeepseekV41Config fcfg = ParseDeepseekV41ConfigJson(frac);
+    CHECK(fcfg.quant.vision_bits == 16);
+    CHECK(fcfg.quant.mtp_bits == 1.5);
+  }
   CHECK(cfg.kv_source_layer_ids == std::vector<int>({2, 8, 14, 20}));
   CHECK(cfg.index_source_layer_ids == std::vector<int>({2, 8, 14, 20, 24, 28, 32, 36}));
   CHECK(cfg.engram_layer_ids == std::vector<int>({1, 14}));
