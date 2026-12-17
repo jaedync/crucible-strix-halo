@@ -176,6 +176,8 @@ kernels/prefill_gdn.h	engine/layers/kernels/prefill_gdn.h	layers/kernels	Chunked
 kernels/prefill_gdn_packed.h	bench/kernels/prefill_gdn_packed.h	bench	Bench-only kernel header; packed GDN.	Decision (Oct 10): next to its benches, so that it moves once.
 bench/kernels/exl3_gemv.h	bench/kernels/exl3_gemv.h	bench	Bench-only kernel header: the 1-8 row EXL3 GEMV and the debug tile decoder from engine/exl3/kernels/exl3_gemv.h.	New file: no engine launch, so it leaves engine/.
 bench/kernels/exl3_ring.h	bench/kernels/exl3_ring.h	bench	Bench-only kernel header: the dense ring kernel LinRingKernel from engine/exl3/exl3_ring.h.	New file: no engine launch, so it leaves engine/.
+bench/kernels/exl3_sub2.h	bench/kernels/exl3_sub2.h	bench	Exact paired mul1 lookup.	Shared by the EXL3 probe and its CPU test.
+bench/kernels/exl3_sub2_gemv.h	bench/kernels/exl3_sub2_gemv.h	bench	Sub-2-bpw EXL3 decode experiments.	Standalone GEMV probe only.
 bench/kernels/hc_multirow.h	bench/kernels/hc_multirow.h	bench	Bench-only kernel header: HcRowsDotsRegister from engine/layers/kernels/hc_multirow.h.	New file: no engine launch, so it leaves engine/.
 bench/kernels/moe_rows.h	bench/kernels/moe_rows.h	bench	Bench-only kernel header: the unique-expert MoE path of ops.h and the first compact-row kernels of moe_rows.h.	New file: no engine launch, so it leaves engine/.
 bench/kernels/prefill_hc.h	bench/kernels/prefill_hc.h	bench	Bench-only kernel header: the first prefill HC stages and the HC dots and dense GEMM variants of prefill_hc.h.	New file: no engine launch, so it leaves engine/.
