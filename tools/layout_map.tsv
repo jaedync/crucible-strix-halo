@@ -461,6 +461,7 @@ engine/model/nemochonk/weights.h	engine/model/nemochonk/weights.h	model/nemochon
 engine/model/nemochonk/ops.h	engine/model/nemochonk/ops.h	model/nemochonk	Wide residual, normalization, router and activation operations.	Tests: tests/nemochonk/.
 engine/model/nemochonk/model.h	engine/model/nemochonk/model.h	model/nemochonk	Forward and speculative state interface.	Tests: tests/nemochonk/.
 engine/model/nemochonk/forward.h	engine/model/nemochonk/forward.h	model/nemochonk	Shared text and MTP forward schedule.	Tests: tests/nemochonk/.
+engine/model/nemochonk/gpu_forward.h	engine/model/nemochonk/gpu_forward.h	model/nemochonk	GPU workspace, Huffman/MXFP8/MXFP4 dispatch, argmax, and DSA cache adapter.	Tests: tests/nemochonk/.
 engine/model/nemochonk/linear.h	engine/model/nemochonk/linear.h	model/nemochonk	CPU projection reference and HIP interface.	Tests: tests/nemochonk/.
 engine/model/nemochonk/linear.hip	engine/model/nemochonk/linear.hip	model/nemochonk	Wave32 dense and routed projections.	Tests: tests/nemochonk/.
 engine/model/nemochonk/gdp.h	engine/model/nemochonk/gdp.h	model/nemochonk	GDP recurrence reference and state layout.	Tests: tests/nemochonk/.

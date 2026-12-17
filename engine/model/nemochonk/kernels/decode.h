@@ -39,10 +39,16 @@ __device__ __forceinline__ float Sum(float v) {
   return v;
 }
 
+template<bool Activate=false>
 static __global__ void InputKernel(const float* x, float* y, unsigned n, bool mx) {
   const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i>=n) return;
   uint16_t raw = format::Bfloat(x[i]);
+  if constexpr (Activate) {
+    // Unlike routed W1, the shared and dense clamps round only after squaring.
+    const float z = fmaxf(0.f,16.f*tanhf(format::Expand(raw)/16.f));
+    raw = format::Bfloat(z*z);
+  }
   if (mx) {
     int peak = raw & 0x7fff;
 #pragma unroll
@@ -65,10 +71,32 @@ static __global__ void PrepareKernel(uint16_t* w, const float* scales, unsigned 
   atomicExch(bad,1);
 }
 
+// A W2 row has 16 strips of 128 bytes. Transpose strips within 16 rows,
+// not the BF16 products or the accumulation order. Scales stay row-major.
+__device__ __forceinline__ unsigned W2Offset(unsigned i) {
+  return (i & ~0x7f80u) | ((i & 0x780u)<<4) | ((i & 0x7800u)>>4);
+}
+
+template<class = void>
+__global__ void StripeW2(uint8_t* const* planes) {
+  const int group = blockIdx.z, id = blockIdx.y, strip = blockIdx.x;
+  auto* w = reinterpret_cast<U32x4*>(planes[(group*4+2)*linear::kExperts+id])+strip*2048;
+  // Only the lower index of each pair writes the two strips. The diagonal
+  // already has its final layout.
+  for (unsigned i=threadIdx.x; i<2048; i+=blockDim.x) {
+    unsigned j=W2Offset(i*16)/16;
+    if (i<j) {
+      U32x4 a=w[i], b=w[j];
+      w[i]=b;
+      w[j]=a;
+    }
+  }
+}
+
 // Four adjacent lanes consume one 32-value block. Scale only once after
 // the eight products. This keeps tiny scales out of half arithmetic.
 // As for the BF16 projections, use finite model activations (|x| < 2^122).
-template<int Cache, int K, int N, bool Stagger, int Count>
+template<int Cache, int K, int N, bool Stagger, int Count, bool Striped=false>
 __device__ __forceinline__ void ExpertRows(
     ExpertTable table, int id, const int* slots, const float* x, float* y, bool activate) {
   const int lane = threadIdx.x & 31;
@@ -90,7 +118,9 @@ __device__ __forceinline__ void ExpertRows(
 #pragma clang loop unroll_count(unroll)
   for (int step=0;step<K/256;++step) {
     const int j = (Stagger ? phase(step) : step)*256;
-    const unsigned p = __builtin_amdgcn_raw_buffer_load_b32(wr,row*(K/2)+lane*4+j/2,0,Cache);
+    unsigned offset = row*(K/2)+lane*4+j/2;
+    if constexpr (Striped) offset=W2Offset(offset);
+    const unsigned p = __builtin_amdgcn_raw_buffer_load_b32(wr,offset,0,Cache);
     const unsigned s = __shfl(exps,j/128+(lane>>4),32);
     const float scale = format::Scale(s >> ((lane & 12)*2));
     const NemoHalf8 a = Unpack(p);
@@ -112,7 +142,7 @@ __device__ __forceinline__ void ExpertRows(
 // The first slot for each expert computes every matching route in the window.
 // A wave ballot covers slots 0..31 and a second one covers slots 32..39.
 // Use route IDs, not the top-k rank: ranks can change between draft rows.
-template<int Cache, int K, int N, bool Stagger=true, bool Merge=false>
+template<int Cache, int K, int N, bool Stagger=true, bool Merge=false, bool Striped=false>
 __global__ void __launch_bounds__(kNemoThreads) ExpertKernel(
     ExpertTable table, const int* ids, const float* x, float* y, bool activate) {
   const int slot=blockIdx.y, lane=threadIdx.x&31;
@@ -137,13 +167,13 @@ __global__ void __launch_bounds__(kNemoThreads) ExpertKernel(
         if (r<n) selected[r]=__builtin_ctzll(mask);
         mask&=mask-1;
       }
-      if (n==2) ExpertRows<Cache,K,N,Stagger,2>(table,id,selected,x,y,activate);
-      else if (n==3) ExpertRows<Cache,K,N,Stagger,3>(table,id,selected,x,y,activate);
-      else ExpertRows<Cache,K,N,Stagger,4>(table,id,selected,x,y,activate);
+      if (n==2) ExpertRows<Cache,K,N,Stagger,2,Striped>(table,id,selected,x,y,activate);
+      else if (n==3) ExpertRows<Cache,K,N,Stagger,3,Striped>(table,id,selected,x,y,activate);
+      else ExpertRows<Cache,K,N,Stagger,4,Striped>(table,id,selected,x,y,activate);
       return;
     }
   }
-  ExpertRows<Cache,K,N,Stagger,1>(table,id,&slot,x,y,activate);
+  ExpertRows<Cache,K,N,Stagger,1,Striped>(table,id,&slot,x,y,activate);
 }
 
 // Match the four streams of the lossless head decoder, including the
@@ -223,7 +253,7 @@ inline bool DenseShape(int rows, int n, int k, int stride) {
 // Identical input and output pointers are valid. Partial overlap is not.
 inline hipError_t PrepareInput(const float* x, float* y, size_t count, bool mx, hipStream_t stream) {
   if (!x || !y || !count || count%32 || count>0x7fffffffu) return hipErrorInvalidValue;
-  linear::InputKernel<<<(count+255)/256,256,0,stream>>>(x,y,count,mx);
+  linear::InputKernel<><<<(count+255)/256,256,0,stream>>>(x,y,count,mx);
   return hipGetLastError();
 }
 
@@ -260,6 +290,7 @@ inline hipError_t DenseDecode(const uint16_t* w, const float* x, float* y, int r
 
 // ids[rows,10] selects a W1 or W2 table. W1 reads x[rows,768], W2 reads
 // x[rows,10,4096]. Both outputs keep the routing order y[rows,10,N].
+template<bool StripedW2=false>
 inline hipError_t ExpertDecode(ExpertTable table, const int* ids, int rows, const float* x,
                                float* y, bool down, bool activate, hipStream_t stream) {
   using namespace linear;
@@ -267,9 +298,9 @@ inline hipError_t ExpertDecode(ExpertTable table, const int* ids, int rows, cons
   const dim3 grid((down ? 768 : 4096)/kWaves,rows*linear::kTop);
   // Only the 2048-byte W2 rows benefit from channel rotation.
   if (rows>=2 && rows<=4) {
-    if (down) ExpertKernel<kCold,4096,768,true,true><<<grid,kNemoThreads,0,stream>>>(table,ids,x,y,false);
+    if (down) ExpertKernel<kCold,4096,768,true,true,StripedW2><<<grid,kNemoThreads,0,stream>>>(table,ids,x,y,false);
     else ExpertKernel<kCold,768,4096,false,true><<<grid,kNemoThreads,0,stream>>>(table,ids,x,y,activate);
-  } else if (down) ExpertKernel<kCold,4096,768><<<grid,kNemoThreads,0,stream>>>(table,ids,x,y,false);
+  } else if (down) ExpertKernel<kCold,4096,768,true,false,StripedW2><<<grid,kNemoThreads,0,stream>>>(table,ids,x,y,false);
   else ExpertKernel<kCold,768,4096,false><<<grid,kNemoThreads,0,stream>>>(table,ids,x,y,activate);
   return hipGetLastError();
 }

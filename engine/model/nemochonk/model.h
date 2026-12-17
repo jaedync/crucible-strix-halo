@@ -3,13 +3,13 @@
 #include <vector>
 
 namespace crucible::nemochonk {
-// The model publishes new recurrent state only at Commit. Save/Restore cover speculative GDP writes.
+// The model publishes new recurrent state only at Commit. Save/Rollback cover speculative GDP writes.
 class Model {
  public:
   virtual ~Model() = default;
   virtual void Reset() = 0;
   virtual void Save() = 0;
-  virtual void Restore(int committed_rows) = 0;
+  virtual void Rollback(std::span<const int> kept, int pos) = 0;
   virtual void Synchronize() = 0;
   virtual std::vector<int> Propose(int token, int pos, int depth) = 0;
   virtual void Target(std::span<const int> tokens, int pos, int logit_rows) = 0;

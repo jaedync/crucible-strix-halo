@@ -35,6 +35,10 @@ struct GdpRows {
   int qkv_stride = kGdpInput;
   int logit_stride = kGdpLogits;
   int output_stride = kGdpOutput;
+  bool native = false;  // Nano rounds the recurrent readout before the SiLU gate.
+  // Direct projection buffers avoid an extra stack and round trip. Here
+  // qkv_gate and decay_beta point to just Q and decay, respectively.
+  const float *key = nullptr, *value = nullptr, *gate = nullptr, *beta = nullptr;
 };
 
 struct GdpState {
@@ -105,6 +109,8 @@ __device__ __forceinline__ float gdp_dot(const float* x, const float* y) {
   for (int i = 0; i < 4; ++i) sum = fmaf(x[i], y[i], sum);
   return wave_sum(sum);
 }
+
+__device__ __forceinline__ float bf(float x) { return format::Expand(format::Bfloat(x)); }
 
 struct Filter {
   float oldest, middle, latest;
@@ -180,27 +186,35 @@ __global__ void __launch_bounds__(Threads) scan(int rows, GdpWeights weights, Gd
     bias = scalar(weights.dt_bias, kGdpHeads, h);
   }
 
+  const bool separate = io.key != nullptr;
   for (int t = 0; t < rows; ++t) {
     const float* x = io.qkv_gate + size_t(t) * io.qkv_stride;
     const float* logits = io.decay_beta + size_t(t) * io.logit_stride;
     if (tid == 224) {
-      float a = logits[h] + bias;
+      float a = (separate ? bf(logits[h]) : logits[h]) + bias;
       float dt = a > 20.f ? a : log1pf(expf(a));
       head.alpha = expf(rate * dt);
     }
-    if (tid >= 225 && tid < 228)
-      head.beta[tid - 225] = sigmoid(logits[kGdpHeads + h * kSteps + tid - 225]);
+    if (tid >= 225 && tid < 228) {
+      int j = h*kSteps+tid-225;
+      head.beta[tid-225] = sigmoid(separate ? bf(io.beta[t*kGdpHeads*kSteps+j]) : logits[kGdpHeads+j]);
+    }
     float gate0 = 0, gate1 = 0;
     if (wave == 6) {
-      gate0 = silu(x[kGdpChannels + pair]);
-      gate1 = silu(x[kGdpChannels + pair + 1]);
+      gate0 = silu(separate ? bf(io.gate[t*kGdpOutput+pair]) : x[kGdpChannels+pair]);
+      gate1 = silu(separate ? bf(io.gate[t*kGdpOutput+pair+1]) : x[kGdpChannels+pair+1]);
     }
     if (tid < 176) {
       float a[4];
 #pragma unroll
       for (int i = 0; i < 4; ++i) {
         const int c = first + i * stride;
-        a[i] = filters[i].next(x[c]);
+        float raw;
+        if (!separate) raw = x[c];
+        else if (wave==0) raw = bf(x[c]);
+        else if (wave<4) raw = bf(io.key[t*kQ*kSteps+c-kQ]);
+        else raw = bf(io.value[t*kGdpOutput*kSteps+c-kQK]);
+        a[i] = filters[i].next(raw);
         if constexpr (Snapshots) {
           // The last two inputs overlap between consecutive history windows.
           if (t == 0) filters[i].save(dest.history, c);
@@ -242,7 +256,7 @@ __global__ void __launch_bounds__(Threads) scan(int rows, GdpWeights weights, Gd
 #pragma unroll
     for (int v = 0; v < values; ++v) {
       float y = gdp_dot(state[v], query);
-      if (lane == 0) head.readout[v0 + v] = y;
+      if (lane == 0) head.readout[v0 + v] = io.native ? format::Expand(format::Bfloat(y)) : y;
     }
     if (Snapshots || t + 1 == rows) {
       float* dst = dest.matrix + (Snapshots ? t * kGdpMatrix : 0) + base;
@@ -258,8 +272,9 @@ __global__ void __launch_bounds__(Threads) scan(int rows, GdpWeights weights, Gd
       float y1 = head.readout[lane * 2 + 1] * gate1;
       float inv = 1.f / sqrtf(wave_sum(y0 * y0 + y1 * y1) / kValue + kEps);
       float* y = io.output + size_t(t) * io.output_stride + pair;
-      y[0] = y0 * inv * gdp_lo(norm);
-      y[1] = y1 * inv * gdp_hi(norm);
+      float a = y0 * inv * gdp_lo(norm), b = y1 * inv * gdp_hi(norm);
+      y[0] = separate ? bf(a) : a;
+      y[1] = separate ? bf(b) : b;
     }
   }
   if constexpr (!Snapshots) {
@@ -275,6 +290,16 @@ __global__ void __launch_bounds__(Threads) scan(int rows, GdpWeights weights, Gd
 template <bool Native>
 __device__ __forceinline__ float stream_value(float x) {
   if constexpr (Native) return format::Expand(format::Bfloat(x));
+  return x;
+}
+
+// The plugin's BF16 boundary makes the RMS reduction order observable.
+// Match the 256-thread normalization tree even when two reads share a write.
+template<bool Native>
+__device__ __forceinline__ float residual_sum(float x) {
+  if constexpr (!Native) return wave_sum(x);
+#pragma unroll
+  for (int d=16;d;d/=2) x+=__shfl_down(x,d,32);
   return x;
 }
 
@@ -299,7 +324,7 @@ __global__ void __launch_bounds__(Threads) residual(float* streams, WideRead a, 
   float sa = 0, sb = 0;
 #pragma unroll
   for (int i = 0; i < pairs * 2; ++i) {
-    int col = (tid + i / 2 * Threads) * 2 + i % 2;
+    int col = Native ? tid + i*Threads : (tid + i / 2 * Threads) * 2 + i % 2;
     float update = 0;
     if (writing) {
       update = w.update[row + col];
@@ -324,13 +349,30 @@ __global__ void __launch_bounds__(Threads) residual(float* streams, WideRead a, 
     sa = fmaf(u, u, sa);
     if (two) sb = fmaf(v, v, sb);
   }
-  sa = wave_sum(sa);
-  if (two) sb = wave_sum(sb);
+  sa = residual_sum<Native>(sa);
+  if (two) sb = residual_sum<Native>(sb);
   if (lane == 0) {
     partial[0][wave] = sa;
     if (two) partial[1][wave] = sb;
   }
   __syncthreads();
+  if constexpr (Native) {
+    sa = sb = 0;
+#pragma unroll
+    for (int w=0;w<waves;++w) {
+      sa += partial[0][w];
+      if (two) sb += partial[1][w];
+    }
+    float ra = 1.f / sqrtf(sa / kWideWidth + kEps);
+    float rb = two ? 1.f / sqrtf(sb / kWideWidth + kEps) : 0.f;
+#pragma unroll
+    for (int i=0;i<pairs*2;++i) {
+      int col = tid + i*Threads;
+      a.output[row+col] = bf(first[i]*ra*format::Expand(a.norm[col]));
+      if (two) b.output[row+col] = bf(second[i]*rb*format::Expand(b.norm[col]));
+    }
+    return;
+  }
   float ra = 1.f / sqrtf(wave_sum(lane < waves ? partial[0][lane] : 0.f) / kWideWidth + kEps);
   float rb = 0;
   if (two) rb = 1.f / sqrtf(wave_sum(lane < waves ? partial[1][lane] : 0.f) / kWideWidth + kEps);
@@ -359,7 +401,8 @@ inline bool valid(GdpState s) {
 
 inline bool valid(GdpWeights w, GdpRows io, GdpState s) {
   return w.conv && w.o_norm && w.a_log && w.dt_bias && io.qkv_gate && io.decay_beta && io.output &&
-         io.qkv_stride >= kGdpInput && io.logit_stride >= kGdpLogits && io.output_stride >= kGdpOutput && valid(s);
+         io.qkv_stride >= (io.key ? kQ : kGdpInput) && io.logit_stride >= (io.key ? kGdpHeads : kGdpLogits) &&
+         io.output_stride >= kGdpOutput && valid(s);
 }
 
 inline bool separate(int rows, GdpState s, GdpState snapshots) {
@@ -425,7 +468,7 @@ inline hipError_t LaunchWideResidual(hipStream_t stream, int rows, float* stream
     return hipErrorInvalidValue;
   if ((write.update || write.extra || write.logits || write.retention) &&
       (!write.update || !write.logits || !write.retention)) return hipErrorInvalidValue;
-  if (native) gdp_detail::residual<512,true><<<rows,512,0,stream>>>(streams,first,second,write);
+  if (native) gdp_detail::residual<256,true><<<rows,256,0,stream>>>(streams,first,second,write);
   else gdp_detail::residual<512><<<rows,512,0,stream>>>(streams,first,second,write);
   return hipGetLastError();
 }

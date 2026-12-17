@@ -44,7 +44,7 @@ __device__ __forceinline__ void ExpandPairs(short* dst, const uint8_t* src, unsi
   }
 }
 
-template<int M,int K,bool Paired>
+template<int M,int K,bool Paired,bool Striped>
 __device__ __forceinline__ void TiledBody(ExpertTable table, const Tile tile, const int* perm,
                                           const float* x, float* y, bool activate,
                                           Strip* lhs, Strip* rhs) {
@@ -54,7 +54,7 @@ __device__ __forceinline__ void TiledBody(ExpertTable table, const Tile tile, co
   const int row=t*aLoad/kStrip, kx=t*aLoad%kStrip, kw=(t&1)*32;
   const int index=(K==768 ? 0 : 2*kExperts) + tile.expert;
   const int base=(first+t/2)*K+kw;
-  const uint8_t* weight=table[index]+base/2;
+  const uint8_t* weight=table[index];
   const uint8_t* scales=table[index+kExperts]+base/32;
   const float* src[M/8];
 #pragma unroll
@@ -72,15 +72,23 @@ __device__ __forceinline__ void TiledBody(ExpertTable table, const Tile tile, co
       // Each half-wave reads one contiguous 64-element input strip.
 #pragma unroll
       for (int i=0;i<M/8;++i) {
+        // PrepareInput already produced BF16 values. Move pairs directly
+        // to LDS without repeating the conversion for each output tile.
+        const float* z=src[i]+j;
+        auto* dst=lhs[t/16+i*8].value+(t&15)*4;
 #pragma unroll
-        for (int d=0;d<4;++d)
-          lhs[t/16+i*8].value[(t&15)*4+d]=short(format::Bfloat(src[i][j+d]));
+        for (int d=0;d<4;d+=2) {
+          unsigned pair=__builtin_amdgcn_perm(__float_as_uint(z[d+1]),__float_as_uint(z[d]),0x07060302u);
+          __builtin_memcpy(dst+d,&pair,sizeof(pair));
+        }
       }
-      ExpandPairs(rhs[t/2].value+kw,weight+j/2,scales[j/32]);
+      unsigned offset=(base+j)/2;
+      if constexpr (Striped) offset=W2Offset(offset);
+      ExpandPairs(rhs[t/2].value+kw,weight+offset,scales[j/32]);
     } else {
 #pragma unroll
       for (int i=0;i<aLoad;++i) lhs[row].value[kx+i]=short(format::Bfloat(src[0][j+i]));
-      ExpandBlock(rhs[t/2].value+kw,weight+j/2,scales[j/32]);
+      ExpandBlock(rhs[t/2].value+kw,weight+(base+j)/2,scales[j/32]);
     }
     __syncthreads();
 #pragma unroll
@@ -105,7 +113,7 @@ __device__ __forceinline__ void TiledBody(ExpertTable table, const Tile tile, co
   }
 }
 
-template<int K,bool Paired=false>
+template<int K,bool Paired=false,bool Striped=false>
 __global__ void __launch_bounds__(kNemoThreads) TiledKernel(
     ExpertTable table, const Tile* tasks, const int* perm, const float* x, float* y, bool activate) {
   const Tile tile = tasks[blockIdx.y];
@@ -117,8 +125,8 @@ __global__ void __launch_bounds__(kNemoThreads) TiledKernel(
     return;
   }
   __shared__ Strip lhs[64],rhs[64];
-  if (tile.span<=16) TiledBody<16,K,Paired>(table,tile,perm,x,y,activate,lhs,rhs);
-  else TiledBody<64,K,Paired>(table,tile,perm,x,y,activate,lhs,rhs);
+  if (tile.span<=16) TiledBody<16,K,Paired,Striped>(table,tile,perm,x,y,activate,lhs,rhs);
+  else TiledBody<64,K,Paired,Striped>(table,tile,perm,x,y,activate,lhs,rhs);
 }
 struct DenseBf {
   const uint16_t* w;
@@ -131,7 +139,7 @@ struct DenseBf {
 
 // A 2x2 wave grid shares the input rows and dense weights. Both operands
 // use the same padded stride. Bounds checks affect only the fringe tiles.
-template<class Weight>
+template<class Weight,bool Round=false>
 __global__ void __launch_bounds__(kNemoThreads) DenseLdsKernel(
     Weight weight, const float* x, float* y, int rows, int n, int k, int stride) {
   __shared__ Strip lhs[64],rhs[64];
@@ -169,7 +177,8 @@ __global__ void __launch_bounds__(kNemoThreads) DenseLdsKernel(
 #pragma unroll
     for (int h=0;h<2;++h) {
       const int dst=block_col+col+16*h;
-      if (dst<n) y[size_t(row)*stride+dst]=sums[i/8][h][i%8];
+      const float z=sums[i/8][h][i%8];
+      if (dst<n) y[size_t(row)*stride+dst]=Round ? format::Expand(format::Bfloat(z)) : z;
     }
   }
 }
@@ -182,14 +191,14 @@ inline hipError_t DensePrefillLds(const uint16_t* w, const float* x, float* y, i
   return hipGetLastError();
 }
 
-template<bool Paired>
+template<bool Paired,bool StripedW2=false>
 inline hipError_t LaunchTiles(ExpertTable table, const Tile* tiles, const int* perm, int slots,
                                    const float* x, float* y, bool down, bool activate, hipStream_t stream) {
   const int bound=TileBound(slots);
   if (!table || !tiles || !perm || !bound || slots%linear::kTop || !x || !y || (down && activate))
     return hipErrorInvalidValue;
   const dim3 grid((down ? 768 : 4096)/64,bound);
-  if (down) linear::TiledKernel<4096,Paired><<<grid,linear::kNemoThreads,0,stream>>>(table,tiles,perm,x,y,false);
+  if (down) linear::TiledKernel<4096,Paired,StripedW2><<<grid,linear::kNemoThreads,0,stream>>>(table,tiles,perm,x,y,false);
   else linear::TiledKernel<768,Paired><<<grid,linear::kNemoThreads,0,stream>>>(table,tiles,perm,x,y,activate);
   return hipGetLastError();
 }

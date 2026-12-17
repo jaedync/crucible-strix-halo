@@ -113,6 +113,6 @@ static void ReplayTiny() {
 
 int main() {
   ReplayTiny();
-  for (int k:{3072,4096,12288}) Project(79,k);
+  for (int k:{3072,4096,6144,12288}) Project(79,k);
   NK_CHECK(hipDeviceSynchronize());
 }

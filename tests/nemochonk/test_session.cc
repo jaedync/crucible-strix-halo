@@ -20,7 +20,12 @@ struct Fake final : Model {
   std::vector<float> scores = std::vector<float>(4*32);
   void Reset() override { end = 0; state = 0; }
   void Save() override { saved = state; }
-  void Restore(int kept) override { state = saved; committed = kept; ++rollbacks; }
+  void Rollback(std::span<const int> kept, int pos) override {
+    state = saved;
+    committed = int(kept.size());
+    ++rollbacks;
+    Target(kept,pos,0);
+  }
   static int Next(uint32_t& s, int id) { s = s*17u + id; return 3+(s%29); }
   std::vector<int> Propose(int id, int pos, int depth) override {
     assert(pos == end);
@@ -77,17 +82,18 @@ void CheckOwnership() {
 int main() {
   CheckOwnership();
   Fake model;
-  NemoSession session(model, 96, true);
+  NemoSession session(model, 2*kChunk+1, true);
+  assert(session.Info().pass_rows >= 128);
   OpenRequest long_prompt;
-  long_prompt.ids.assign(33, 4);
+  long_prompt.ids.assign(2*kChunk+1, 4);
   long_prompt.max_tokens = 1;
   session.Open(10,long_prompt);
   bool rejected = false;
   try { session.PrefillBatch({10,11}); } catch (const Failure& e) { rejected = e.Status()==CRUCIBLE_E_REFUSED; }
   assert(rejected && model.end == 0);
-  assert(session.Prefill(10,{},0,{}).empty() && model.end == 16);
-  assert(session.PrefillBatch({10}).empty() && model.end == 32);
-  assert(session.PrefillBatch({10}).back().kind == CRUCIBLE_EVENT_DONE && model.end == 33);
+  assert(session.Prefill(10,{},0,{}).empty() && model.end == kChunk);
+  assert(session.PrefillBatch({10}).empty() && model.end == 2*kChunk);
+  assert(session.PrefillBatch({10}).back().kind == CRUCIBLE_EVENT_DONE && model.end == 2*kChunk+1);
   std::mt19937 rng(241);
   for (int trial=1;trial<=500;++trial) {
     OpenRequest req;

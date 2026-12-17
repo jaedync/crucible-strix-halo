@@ -13,7 +13,10 @@ inline constexpr std::string_view kPattern =
 inline constexpr int kWidth = 3072, kVocab = 262144, kNemoContext = 1 << 20;
 inline constexpr int kDenseWidth = 4*kWidth, kVisionInner = 3*2048;
 inline constexpr int kExperts = 512, kTop = 10, kLatent = 768, kInner = 4096;
-inline constexpr int kGdp = 32, kDsa = 8, kMoe = 28, kChunk = 16;
+inline constexpr int kGdp = 32, kDsa = 8, kMoe = 28, kChunk = 256;
+// The batch-v1 client negotiates a 16-row grid. A native pass can cover multiple grid units.
+inline constexpr int kPrefillGrid = 16;
+static_assert(kChunk % kPrefillGrid == 0);
 inline constexpr uint64_t kResident = 59944695040ULL;
 inline constexpr uint64_t kTables = (kMoe + 1) * 4 * kExperts * sizeof(void*);
 inline constexpr uint64_t Aligned(uint64_t bytes) { return (bytes + 255) & ~uint64_t(255); }

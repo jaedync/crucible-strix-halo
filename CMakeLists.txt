@@ -921,7 +921,8 @@ foreach(op IN ITEMS linear gdp dsa ops parity)
   list(APPEND NEMO_GPU_TESTS "${check}")
 endforeach()
 add_custom_target(nemochonk_gpu_tests DEPENDS ${NEMO_GPU_TESTS})
-list(APPEND NEMO_OBJECTS "${NEMO_FORWARD}")
+# The scalar HIP operators above are parity controls. Only the fused TU runs in the plugin.
+set(NEMO_OBJECTS "${NEMO_FORWARD}")
 set(NEMO_SO "${CMAKE_BINARY_DIR}/lib/libcrucible_nemochonk.so")
 add_custom_command(OUTPUT "${NEMO_SO}"
   COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/lib"

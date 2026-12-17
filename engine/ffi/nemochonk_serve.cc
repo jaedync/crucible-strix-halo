@@ -1,6 +1,7 @@
 // Single-slot batch-v1 bridge for the NemoChonk plugin. The Rust frontend encodes
 // reasoning effort and tool delimiters in the prompt. Only token IDs reach the model.
 #include "backend.h"
+#include "../model/nemochonk/schema.h"
 #include "../runtime/batch_admission.h"
 #include "../serve/serve_line.h"
 #include "../serve/serve_settings.h"
@@ -17,7 +18,7 @@
 namespace crucible::ffi {
 namespace {
 constexpr int kContextLimit = 1 << 20;
-constexpr int kChunk = 16;
+constexpr int kGrid = nemochonk::kPrefillGrid;
 constexpr int kDraftDepth = 3;
 constexpr size_t kStopLimit = 1024;  // Same bound as the raw C ABI.
 
@@ -33,7 +34,7 @@ Settings ParseArgs(const ServeConfig& config) {
   auto& session = settings.session;
   load.checkpoint = config.checkpoint;
   load.context = kContextLimit;
-  load.prefill_rows = kChunk;
+  load.prefill_rows = kGrid;
   session.fit = true;
   session.slot_resume = false;
   std::set<std::string_view> seen;
@@ -50,7 +51,7 @@ Settings ParseArgs(const ServeConfig& config) {
       if (ServeNumber<int>(value) != 1) throw std::runtime_error("NemoChonk requires --streams 1");
     } else if (flag == "--prefill") {
       const int rows = ServeNumber<int>(value);
-      if (rows != 0 && rows != kChunk) throw std::runtime_error("--prefill must be 0 or 16");
+      if (rows != 0 && rows != kGrid) throw std::runtime_error("--prefill must be 0 or 16");
     } else if (flag == "--mtp-window") {
       load.mtp_window = ServeNumber<int>(value);
       if (load.mtp_window < 0 || load.mtp_window > 262144) throw std::runtime_error("--mtp-window must be in [0,262144]");
@@ -283,13 +284,14 @@ class NemoServe final : public ServeBackend {
       : sink_(std::move(sink)), engine_(LoadEngineBackend(settings.load)), no_mtp_(settings.load.mtp_window == 0) {
     if (!engine_) throw Failure(CRUCIBLE_E_ENGINE, "NemoChonk engine did not load");
     info_ = engine_->Info();
-    if (info_.context != settings.load.context || info_.prefill_rows != kChunk || info_.eos < 0 ||
+    if (info_.context != settings.load.context || info_.prefill_rows != kGrid || info_.eos < 0 ||
         info_.eos >= info_.vocab || info_.layers <= 0 || info_.hidden <= 0)
       throw Failure(CRUCIBLE_E_ENGINE, "invalid NemoChonk engine information");
     session_ = engine_->CreateSession(settings.session);
     if (!session_ || session_->Poisoned()) throw Failure(CRUCIBLE_E_ENGINE, "NemoChonk session did not start");
     const auto si = session_->Info();
     if (si.slots != 1 || si.context != info_.context) throw Failure(CRUCIBLE_E_ENGINE, "invalid NemoChonk slot layout");
+    pass_rows_ = si.pass_rows;
     sink_(NemoReady(info_));
   }
 
@@ -396,16 +398,16 @@ class NemoServe final : public ServeBackend {
     if (prefill != (slot_->generated == 0))
       throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "wrong operation for the current request phase");
     Events events;
-    // With no interleaved decoders, every=16 requests one native prompt chunk.
-    if (prefill) events = session_->Prefill(cmd.id, {}, kChunk, {});
+    // Report the actual native cursor, not the negotiated grid size.
+    if (prefill) events = session_->Prefill(cmd.id, {}, kGrid, {});
     else if (cmd.op == "step") events = session_->Step({cmd.id});
     else if (cmd.op == "verify_step") events = session_->VerifyStep({cmd.id});
     else events = session_->SpecStep(cmd.id);
     CheckSession();
     if (events.empty()) {
-      if (!prefill || slot_->prompt - slot_->cursor <= kChunk)
+      if (!prefill || slot_->prompt - slot_->cursor <= pass_rows_)
         throw Failure(CRUCIBLE_E_ENGINE, "NemoChonk omitted a token or completion");
-      slot_->cursor += kChunk;
+      slot_->cursor += pass_rows_;
       cursor = slot_->cursor;
       return;
     }
@@ -445,6 +447,7 @@ class NemoServe final : public ServeBackend {
   std::unique_ptr<EngineBackend> engine_;
   std::unique_ptr<SessionBackend> session_;
   EngineInfo info_;
+  size_t pass_rows_;
   bool no_mtp_;
   std::optional<Slot> slot_;
   std::optional<int> exit_;

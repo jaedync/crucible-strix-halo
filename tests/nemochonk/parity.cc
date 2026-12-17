@@ -5,6 +5,13 @@
 
 namespace {
 using namespace crucible::nemochonk;
+#ifdef __HIPCC__
+// The small PyTorch fixtures use the general shapes of the HIP controls.
+constexpr auto Linear = gpu_linear;
+constexpr auto Experts = gpu_experts;
+constexpr auto Gdp = gpu_gdp;
+constexpr auto Dsa = gpu_dsa;
+#endif
 
 template<class T> struct Input {
   Buffer buffer;
