@@ -163,9 +163,6 @@ static void Dense(int k, int n, int rows, bool real) {
   error.Report(rows<=8 ? "BF16 GEMV" : "BF16 WMMA",k,rows,(real || rows>8) ? 1e-5f : 0.f);
 }
 
-// Equal inputs can differ after a WMMA contraction and a lane reduction.
-// Use a cancellation at K=128 followed by small positive terms. The
-// subsequent nonlinearity makes the rounding point observable at W2.
 static void HeadOrder() {
   // Dense and Huffman must keep the same four 768-column chains.
   std::vector<uint16_t> w(3072);
@@ -181,6 +178,7 @@ static void HeadOrder() {
   }
 }
 
+// Cancellation at K=128 makes the rounding point observable at W2.
 static void ExactOrder() {
   constexpr int rows=17, k=768, n=4096;
   std::vector<uint8_t> w(n*k/2), scales(n*k/32,127);
@@ -211,12 +209,37 @@ static void ExactOrder() {
   auto expected=one.Get(), all=batch.Get();
   assert(expected[0]>0);
   for (int i=0;i<rows;++i) assert(std::memcmp(expected.data(),all.data()+i*32,32*sizeof(float))==0);
-  puts("Exact mode: cancellation, fused W1 and dense batch match single-row decode bitwise");
+  const char* setting=std::getenv("CRUCIBLE_EXACT");
+  const bool exact=setting && std::string(setting)=="1";
+  Buffer<int> perm(90), ordinal(90);
+  Buffer<Tile> tiles(TileBound(90));
+  RouteScratch scratch{tiles.ptr,perm.ptr,ordinal.ptr};
+  for (int count:{8,9}) {
+    const auto status=ExpertProject(dt.ptr,ids.ptr,count,x.ptr,batch.ptr,false,false,exact,{},nullptr);
+    const bool wmma=!exact && count>8;
+    assert(status==(wmma ? hipErrorInvalidValue : hipSuccess));
+    NK_CHECK(ExpertProject(dt.ptr,ids.ptr,count,x.ptr,batch.ptr,false,false,exact,scratch,nullptr));
+    const auto grouped=batch.Get();
+    if (wmma) NK_CHECK(ExpertPrefill(dt.ptr,tiles.ptr,perm.ptr,90,x.ptr,batch.ptr,false,false,nullptr));
+    else NK_CHECK(ExpertDecode(dt.ptr,ids.ptr,count,x.ptr,batch.ptr,false,false,nullptr));
+    assert(std::memcmp(grouped.data(),batch.Get().data(),count*10*n*sizeof(float))==0);
+    NK_CHECK(DenseProject(db.ptr,x.ptr,batch.ptr,count,32,k,32,exact,nullptr));
+    const auto dense=batch.Get();
+    if (wmma) NK_CHECK(DensePrefill(db.ptr,x.ptr,batch.ptr,count,32,k,32,nullptr));
+    else NK_CHECK(DenseDecode(db.ptr,x.ptr,batch.ptr,count,32,k,32,nullptr));
+    assert(std::memcmp(dense.data(),batch.Get().data(),count*32*sizeof(float))==0);
+  }
+  std::printf("PASS dispatch exact=%d at rows 8 and 9; cancellation and fused W1 match AR\n",exact);
 }
 
 static void ReplayRoutes() {
   constexpr int rows=17, slots=rows*10, n=4096, k=768;
-  Buffer<uint8_t> w(std::vector<uint8_t>(n*k/2,0x22)), s(std::vector<uint8_t>(n*k/32,127));
+  std::vector<uint8_t> raw(n*k/2,0x22), scales(n*k/32,127);
+  // The isolated block must survive. A half conversion before scaling would
+  // erase all 32 terms despite meeting a loose absolute-error check.
+  std::fill(raw.begin()+16,raw.begin()+k/2,0);
+  scales[0]=78;
+  Buffer<uint8_t> w(raw), s(scales);
   std::vector<const uint8_t*> table(4*512);
   table[0]=w.ptr;
   table[512]=s.ptr;
@@ -242,7 +265,10 @@ static void ReplayRoutes() {
       NK_CHECK(hipGraphLaunch(exec,stream));
       NK_CHECK(hipStreamSynchronize(stream));
       auto out=y.Get();
-      for (int i=0;i<slots*n;++i) assert(out[i]==(src[i/n]==0 ? k : 0));
+      for (int i=0;i<slots*n;++i) {
+        float dot=i%n ? float(k) : 0x1p-44f;
+        assert(out[i]==(src[i/n]==0 ? dot : 0.f));
+      }
     }
     NK_CHECK(hipGraphExecDestroy(exec));
     NK_CHECK(hipGraphDestroy(graph));

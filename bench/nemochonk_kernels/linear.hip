@@ -113,8 +113,9 @@ struct Experts {
     NK_CHECK(GroupRoutes(indices.ptr,slots,tiles.ptr,perm.ptr,ordinal.ptr,nullptr));
     if (rows<=16) {
       timer.Compare(tag,0,2.*k*n*slots,[&](int b) {
-        if (b) return ExpertPrefillLds(table.ptr,tiles.ptr,perm.ptr,slots,x.ptr,y.ptr,down,false,nullptr);
-        return ExpertDecode(table.ptr,indices.ptr,rows,x.ptr,y.ptr,down,false,nullptr);
+        if (!b) return ExpertDecode(table.ptr,indices.ptr,rows,x.ptr,y.ptr,down,false,nullptr);
+        NK_CHECK(GroupRoutes(indices.ptr,slots,tiles.ptr,perm.ptr,ordinal.ptr,nullptr));
+        return ExpertPrefillLds(table.ptr,tiles.ptr,perm.ptr,slots,x.ptr,y.ptr,down,false,nullptr);
       });
       return;
     }

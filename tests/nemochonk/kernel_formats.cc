@@ -44,6 +44,12 @@ int main() {
     }
   }
   assert(std::isnan(fmt::Scale(255)));
+  std::array<uint8_t,16> block{};
+  for (int e=0;e<=255;++e) for (int b=0;b<256;++b) {
+    block[15]=uint8_t(b);
+    const bool finite=std::isfinite(fmt::Weight(b,0,e)) && std::isfinite(fmt::Weight(b,1,e));
+    assert(fmt::ValidBlock(block.data(),uint8_t(e))==finite);
+  }
   for (float bad : {0.f, -0.f, -1.f, 1.5f, INFINITY, NAN}) assert(!fmt::ValidQScale(bad));
   for (unsigned b = 0; b < 65536; ++b) {
     const float v = std::bit_cast<float>(b << 16);
