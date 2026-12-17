@@ -128,41 +128,50 @@ void Measure(const Problem& p, const char* label, int pair) {
               K, label, pair, ms, bytes / (ms * 1e6), sampler.MeanMhz(), sampler.MeanWatts(), sampler.Count());
 }
 
-template <int K, Mode M>
+template <int K, Mode M, Mode Ref>
 void Compare(const Problem& p, const char* label) {
+  constexpr const char* ref = Ref == Mode::Probe ? "probe" : "chunk";
+  for (int warm = 0; warm < 40; ++warm) {
+    Launch<K, Ref>(p);
+    Launch<K, M>(p);
+  }
+  HIP_CHECK(hipDeviceSynchronize());
   for (int i = 0; i < 8; ++i) {
-    if (!(i & 1)) Measure<K, Mode::Probe>(p, "probe", i);
+    if (!(i & 1)) Measure<K, Ref>(p, ref, i);
     Measure<K, M>(p, label, i);
-    if (i & 1) Measure<K, Mode::Probe>(p, "probe", i);
+    if (i & 1) Measure<K, Ref>(p, ref, i);
   }
 }
 
 template <int K>
-void Run(const Problem& p, const char* mode) {
+void Run(const Problem& p, const char* mode, bool vs_chunk = false) {
   const bool pmc = std::strcmp(mode, "--pmc") == 0;
   const bool check = std::strcmp(mode, "--check") == 0;
   const auto ref = Output<K, Mode::Probe>(p);
+  if (vs_chunk) Check<K, Mode::Chunk>(p, ref, "chunk");
   auto test = [&]<Mode M>(const char* name) {
     if (check || pmc || std::strcmp(name, mode) == 0) Check<K, M>(p, ref, name);
     if (!check && !pmc && std::strcmp(name, mode) == 0) {
-      for (int warm = 0; warm < 40; ++warm) {
-        Launch<K, Mode::Probe>(p);
-        Launch<K, M>(p);
-      }
-      HIP_CHECK(hipDeviceSynchronize());
-      Compare<K, M>(p, name);
+      if (vs_chunk) Compare<K, M, Mode::Chunk>(p, name);
+      else Compare<K, M, Mode::Probe>(p, name);
     }
   };
   test.template operator()<Mode::Chunk>("chunk");
+  test.template operator()<Mode::Paired>("paired");
+  test.template operator()<Mode::Dual>("dual");
   test.template operator()<Mode::High>("high");
   test.template operator()<Mode::Table>("table");
 }
 }  // namespace
 
 int main(int argc, char** argv) {
-  if (argc != 2 || (std::strcmp(argv[1], "--pmc") && std::strcmp(argv[1], "--check") &&
-                    std::strcmp(argv[1], "chunk") && std::strcmp(argv[1], "high") && std::strcmp(argv[1], "table"))) {
-    std::fprintf(stderr, "usage: exl3_sub2 --check|--pmc|chunk|high|table\n");
+  const bool ablate = argc == 3 && !std::strcmp(argv[2], "--vs-chunk");
+  const bool timing = argc >= 2 && (!std::strcmp(argv[1], "paired") || !std::strcmp(argv[1], "dual") ||
+                                    !std::strcmp(argv[1], "high") || !std::strcmp(argv[1], "table"));
+  const bool control = argc == 2 && (!std::strcmp(argv[1], "--check") || !std::strcmp(argv[1], "--pmc") ||
+                                     !std::strcmp(argv[1], "chunk"));
+  if (!control && !(timing && (argc == 2 || ablate))) {
+    std::fprintf(stderr, "usage: exl3_sub2 --check|--pmc|chunk or exl3_sub2 paired|dual|high|table [--vs-chunk]\n");
     return 2;
   }
   Problem p{};
@@ -176,8 +185,8 @@ int main(int argc, char** argv) {
     }
   }
   p.Fill(kRows, kInputs, 0x21ac);
-  Run<1>(p, argv[1]);
-  Run<15>(p, argv[1]);
-  Run<2>(p, argv[1]);
+  Run<1>(p, argv[1], ablate);
+  Run<15>(p, argv[1], ablate);
+  Run<2>(p, argv[1], ablate);
   p.Free();
 }

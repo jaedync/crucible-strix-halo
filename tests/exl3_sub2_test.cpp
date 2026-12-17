@@ -6,6 +6,33 @@
 
 using namespace crucible;
 
+// Read each position through the new lane mapping. Compare before the byte sum, so a
+// collision in the codebook cannot hide a wrong state, lane, or end-of-tile wrap.
+template <int K>
+bool CheckPacked(const uint32_t* tile, int lane, const uint32_t st[8]) {
+  using Window = sub2::PairedWindow<K>;
+  for (int j = 0; j < 8; ++j) {
+    uint32_t state;
+    if constexpr (K == 15) {
+      const int pair = j / 2;
+      if (j & 1) state = Window::Word(tile, lane, pair) >> 16;
+      else state = Window::Word(tile, Window::Peer(lane, pair), (pair + 2) % 4) & 65535u;
+    } else {
+      const int q = lane % 4;
+      const int packed = (lane & ~3) + 2 * (j / 4) + (q / K) % 2;
+      const auto word = Window::Word(tile, packed, j % 4);
+      if (q == Window::First(packed)) state = word >> 16;
+      else if (q == Window::Second(packed)) state = word & 65535u;
+      else return false;
+    }
+    if (state != (st[j] & 65535u)) {
+      std::fprintf(stderr, "K=%d bad packed state at lane %d position %d\n", K, lane, j);
+      return false;
+    }
+  }
+  return true;
+}
+
 template <int K>
 bool Check() {
   using Lut = sub2::PairTable<K>;
@@ -29,6 +56,7 @@ bool Check() {
       const auto a = w[win.d0], b = w[(win.d0 + 1) % TileDwords(K)];
       uint32_t st[8];
       LaneStates<K>(a, b, 0, win.shift, st);
+      if (!CheckPacked<K>(w, lane, st)) return false;
       const auto bits = AlignBit(a, b, 32 - win.shift);
       for (int j = 0; j < 4; ++j) {
         const auto pair = Lut::Products(entries, bits >> (16 - sub2::Offset<K>(2 * j + 1)));
