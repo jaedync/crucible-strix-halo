@@ -140,12 +140,26 @@ static __global__ void __launch_bounds__(kThreads) DenseTiles(
 }
 }  // namespace linear
 
+namespace linear {
+template<class T, class U>
+inline bool Overlap(const T* a, size_t n, const U* b, size_t m) {
+  uintptr_t x = reinterpret_cast<uintptr_t>(a), y = reinterpret_cast<uintptr_t>(b);
+  return x<=y ? y-x < sizeof(T)*n : x-y < sizeof(U)*m;
+}
+}  // namespace linear
+
 // Reuse the same tile plan for W1 and W2. Allocate TileBound(slots) descriptors
 // and two int[slots] arrays. Out-of-range IDs are padding: their outputs stay untouched.
 inline hipError_t GroupRoutes(const int* ids, int slots, Tile* tiles, int* perm, int* ordinal,
                               hipStream_t stream) {
   const int bound = TileBound(slots);
-  if (!ids || !bound || !tiles || !perm || !ordinal || perm==ordinal) return hipErrorInvalidValue;
+  using linear::Overlap;
+  if (!ids || !bound || !tiles || !perm || !ordinal) return hipErrorInvalidValue;
+  // The scatter reads both ids and ordinal after the first pass. Any overlap
+  // here can silently redirect a route before another thread consumes it.
+  if (Overlap(ids,slots,perm,slots) || Overlap(ids,slots,ordinal,slots) || Overlap(perm,slots,ordinal,slots) ||
+      Overlap(ids,slots,tiles,bound) || Overlap(perm,slots,tiles,bound) || Overlap(ordinal,slots,tiles,bound))
+    return hipErrorInvalidValue;
   linear::GroupKernel<<<1,512,0,stream>>>(ids,slots,bound,tiles,perm,ordinal);
   return hipGetLastError();
 }

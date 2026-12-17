@@ -178,6 +178,13 @@ static void ExactOrder() {
 
 static void GroupTest() {
   assert(!TileBound(-1) && !TileBound(40961));
+  constexpr int n=70;
+  Buffer<int> ids(n+1), perm(n), ord(n);
+  Buffer<Tile> tiles(TileBound(n));
+  assert(GroupRoutes(ids.ptr,n,tiles.ptr,ids.ptr,ord.ptr,nullptr)==hipErrorInvalidValue);
+  assert(GroupRoutes(ids.ptr,n,tiles.ptr,perm.ptr,ids.ptr,nullptr)==hipErrorInvalidValue);
+  assert(GroupRoutes(ids.ptr,n,tiles.ptr,perm.ptr,ids.ptr+1,nullptr)==hipErrorInvalidValue);
+  assert(GroupRoutes(ids.ptr,n,tiles.ptr,(int*)tiles.ptr,ord.ptr,nullptr)==hipErrorInvalidValue);
   for (int slots : {1,15,16,17,511,512,513,1280,40959,40960}) {
     for (int experts : {1,17,512}) {
       std::vector<int> ids(slots);
