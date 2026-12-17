@@ -79,6 +79,23 @@ The native linear test uses one complete expert and 256 dense rows. It also test
 The performance probe loads all 512 layer-12 experts in numeric order and uses synthetic, balanced top-10 routes.
 Only use the benchmark offsets with the pinned checkpoint. The Huffman probe compares the stored BF16 values without MXFP8 preparation.
 
+## Cold traffic bounds
+
+For one main-model token, count all two-dimensional trunk tensors that end in `.weight`, except the routed experts.
+The pinned headers give 6,774,128,640 bytes in BF16. Add the following reads:
+
+- 28 routed layers × 10 experts × 3,342,336 bytes per expert = 935,854,080 bytes.
+- 262144 × 3072 × 2 bytes for the output head = 1,610,612,736 bytes.
+
+The total is 9,320,595,456 bytes. At 245.5 GB/s, this gives a ceiling of 26.34 tokens/s for single-token cold decode.
+This calculation assumes one DRAM read per active weight. It excludes KV, state and activation traffic.
+It also excludes staging, routing and compute time. It does not apply to speculative throughput or a different weight representation.
+
+For T tokens with ten routes each, the balanced benchmark touches all 512 experts at T ≥ 52.
+Each active weight costs 17/32 bytes with scales. With one cold read per expert, the limit in TFLOPS is
+`2 * T * 10 * 245.5 / (512 * (17/32) * 1000)`. At T=128 and T=512 this gives 2.31 and 9.24 TFLOPS.
+Larger batches allow more work per weight read. These bounds are calculations, not device timings.
+
 ## How to read the timings
 
 HIP events exclude the 64 MiB read/write pass before each arm. The probe records the clock and package power for each arm.
