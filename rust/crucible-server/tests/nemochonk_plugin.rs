@@ -1,0 +1,266 @@
+//! CPU checks for NemoChonk Nano Preview. No GPU, model payload, or network needed.
+use crucible_chat::{pyjson, template::model_family};
+use crucible_server::cli::nemochonk::{admit, resident_bytes};
+use crucible_server::cli::plugin_link::{checkpoint_family, find_plugin};
+use crucible_server::cli::uma_fit::{classify_mem_kb, HostMemory};
+use crucible_server::cli::{hf_hub, zero_config};
+use crucible_server::sched::backend::{family_stop_ids, EngineConfig};
+use crucible_server::sched::batch_backend::ReadyCheck;
+use std::fs;
+use std::path::PathBuf;
+
+struct Scratch(PathBuf);
+impl Scratch {
+    fn new(name: &str) -> Self {
+        let path = std::env::temp_dir().join(format!("nano-{name}-{}", std::process::id()));
+        fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+}
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.0).unwrap();
+    }
+}
+
+fn host(gib: u64, free: u64) -> HostMemory {
+    let total = Some(gib << 20);
+    HostMemory {
+        mem_total_kb: total,
+        mem_available_kb: Some(free << 20),
+        class: classify_mem_kb(total),
+        kfd_gfx: vec![],
+    }
+}
+
+#[test]
+fn only_historical_bundles_may_omit_the_nano_plugin() {
+    use crucible_server::cli::self_update::parse_and_validate_manifest;
+    let mut names = vec!["crucible".to_string()];
+    for name in ["flashnext", "qwen4", "glm5next", "inkling2", "deepseekv41"] {
+        names.push(format!("libcrucible_{name}.so"));
+    }
+    let manifest = |names: &[String], tag: &str| {
+        let members = names
+            .iter()
+            .map(|n| format!(r#""{n}":{{"size":1,"sha256":"{}"}}"#, "1".repeat(64)))
+            .collect::<Vec<_>>()
+            .join(",");
+        let commit = "0".repeat(40);
+        let raw = format!(
+            r#"{{"schema_version":2,"arch":"gfx1151","tag":"{tag}","rocm_series":"10.2","commit":"{commit}","build_info":{{"dirty":0,"commit":"{commit}"}},"members":{{{members}}}}}"#
+        );
+        parse_and_validate_manifest(raw.as_bytes(), tag)
+    };
+    assert!(manifest(&names, "v0.45.1").is_ok());
+    assert!(manifest(&names, "v0.45.2").is_err());
+    names.push("libcrucible_nemochonk.so".into());
+    assert!(manifest(&names, "v0.45.2").is_ok());
+}
+
+#[test]
+fn name_or_tekken_alone_never_selects_the_nano_plugin() {
+    let dir = Scratch::new("nemochonk");
+    fs::write(dir.0.join("tekken.json"), "{}").unwrap();
+    fs::write(dir.0.join("params.json"), r#"{"dim":3072,"n_layers":72,"vocab_size":262144}"#).unwrap();
+    assert_ne!(model_family(&dir.0), "nemochonk");
+    fs::write(dir.0.join("params.json"), r#"{"dim":3072,"n_layers":72,"vocab_size":262144,"gdp":{"num_householder":3},"converted":{"PackMxfp4RoutedExperts":true},"moe":{"num_experts":512}}"#).unwrap();
+    assert_eq!(model_family(&dir.0), "nemochonk");
+    assert_eq!(checkpoint_family(&dir.0), "nemochonk");
+    assert_eq!(family_stop_ids(&dir.0), [2]);
+    let plugin = dir.0.join("libcrucible_nemochonk.so");
+    fs::write(&plugin, "").unwrap();
+    assert_eq!(find_plugin(checkpoint_family(&dir.0), dir.0.to_str(), None), Some(plugin));
+    assert!(hf_hub::check_snapshot(&dir.0).is_err());
+    fs::remove_file(dir.0.join("tekken.json")).unwrap();
+    assert_ne!(model_family(&dir.0), "nemochonk");
+}
+
+#[test]
+fn admission_counts_the_draft_cache_even_when_speculation_is_off() {
+    assert_eq!(resident_bytes(1 << 20).unwrap(), 66_966_697_216);
+    assert_eq!(resident_bytes(2).unwrap() - resident_bytes(1).unwrap(), 6_440);
+    for bad in [0, -1, (1 << 20) + 1, i64::MAX] {
+        assert!(resident_bytes(bad).is_err());
+    }
+    for gib in [96, 128] {
+        admit(&host(gib, gib - 8), 1 << 20, 8192).unwrap();
+        assert!(admit(&host(gib, 54), 1 << 20, 8192).is_err());
+    }
+    assert!(admit(&host(128, 128), 1, i64::MAX).is_err());
+    assert!(admit(&host(128, 128), 1, -1).is_err());
+}
+
+fn chat(extra: &str) -> Result<crucible_server::request::Request, crucible_server::error::ApiError> {
+    use crucible_server::api::{validate_request, ValidateOptions};
+    let mut options = ValidateOptions::new("nano");
+    options.default_thinking = true;
+    options.vocab = 262144;
+    options.call_form = Some("nemochonk".into());
+    let body = format!(r#"{{"messages":[{{"role":"user","content":"Hello"}}]{extra}}}"#);
+    validate_request(&pyjson::loads(&body).unwrap(), "chat", &options)
+}
+
+#[test]
+fn http_validation_retains_the_v15_effort_without_qwen_aliases() {
+    assert_eq!(chat("").unwrap().reasoning_effort, "high");
+    for effort in ["low", "high", "max"] {
+        assert_eq!(chat(&format!(r#", "reasoning_effort":"{effort}""#)).unwrap().reasoning_effort, effort);
+        assert_eq!(
+            chat(&format!(r#", "chat_template_kwargs":{{"reasoning_effort":"{effort}"}}"#)).unwrap().reasoning_effort,
+            effort
+        );
+    }
+    for bad in ["minimal", "medium", "xhigh", "off", "none"] {
+        assert!(chat(&format!(r#", "reasoning_effort":"{bad}""#)).is_err());
+    }
+    assert!(chat(r#", "reasoning_effort":"max", "chat_template_kwargs":{"reasoning_effort":"xhigh"}"#).is_err());
+    assert!(chat(r#", "reasoning_effort":"max", "chat_template_kwargs":{"reasoning_effort":"high"}"#).is_err());
+    assert!(chat(r#", "draft_adapt":1"#).is_err());
+    assert!(chat(r#", "logprobs":true, "max_tokens":1"#).is_err());
+}
+
+#[test]
+#[ignore = "set NEMOCHONK_CHECKPOINT to a Nano Preview directory with params.json and tekken.json"]
+fn native_chat_ids_stop_and_utf8_stream_match_tekken() {
+    use crucible_server::cli::native_tokenizer::NativeTokenizer;
+    use crucible_server::traits::Tokenizer;
+    let root = PathBuf::from(std::env::var_os("NEMOCHONK_CHECKPOINT").unwrap());
+    let t = NativeTokenizer::load(&root, "text").unwrap();
+    assert!(t.flag("nemochonk"));
+    assert_eq!(t.stop_ids().unwrap(), [2]);
+    assert!(!t.has("closed_think_ids"));
+    assert_eq!(
+        t.encode(&chat("").unwrap()).unwrap(),
+        [1, 36, 3745, 69242, 1322, 7435, 1719, 1449, 1557, 1418, 34037, 23665, 37, 3, 21424, 4]
+    );
+    let ids = [34, 1240, 1159, 1144, 1172, 35, 21424, 2];
+    let mut text = String::new();
+    let stream = t.stream().unwrap();
+    for id in ids {
+        text.push_str(&t.step(&stream, id).unwrap());
+    }
+    assert_eq!(text, "[THINK]🐬[/THINK]Hello");
+    assert_eq!(t.decode(&ids).unwrap(), text);
+}
+
+/// Uses the production batch-v1 bridge linked to the synthetic C++ backend from test_serve.cc.
+#[test]
+#[ignore = "set NEMOCHONK_MOCK_PLUGIN to the CPU bridge fixture and NEMOCHONK_CHECKPOINT to a v15 checkpoint"]
+fn batch_v1_serves_real_chat_ids_through_the_cpu_bridge() {
+    use crucible_chat::{Dict, Value};
+    use crucible_server::cli::native_tokenizer::NativeTokenizer;
+    use crucible_server::cli::plugin_link::PluginServeLineLink;
+    use crucible_server::sched::backend::{os_environ, Shared};
+    use crucible_server::sched::batch_backend::{BatchOptions, BatchedEngineBackend};
+    use crucible_server::sched::lines::CaptureSink;
+    use crucible_server::traits::{Backend, Tokenizer};
+    use std::sync::Arc;
+    let root = PathBuf::from(std::env::var_os("NEMOCHONK_CHECKPOINT").unwrap());
+    let plugin = PathBuf::from(std::env::var_os("NEMOCHONK_MOCK_PLUGIN").unwrap());
+    let tokenizer = NativeTokenizer::load(&root, "text").unwrap();
+    let opts = BatchOptions {
+        executable: plugin.display().to_string(),
+        checkpoint: root.display().to_string(),
+        context: 512,
+        streams: 1,
+        prefill: Some(0),
+        lookup: 0,
+        mtp_window: 4096,
+        engine_options: vec!["--host-reserve-mib".into(), "8192".into()],
+        sink: Some(Arc::new(CaptureSink::default())),
+        environ: Some(os_environ()),
+        ..BatchOptions::default()
+    };
+    let backend = BatchedEngineBackend::start_with_link(opts, move |argv, _, shared: Arc<Shared>| {
+        Ok(PluginServeLineLink::start(&plugin, Some("nemochonk"), argv, shared)?)
+    })
+    .unwrap();
+    assert_eq!(backend.model_info_vocab(), 262144);
+    for spec in [0, 3] {
+        let mut request = chat(r#", "max_tokens":8, "reasoning_effort":"max", "tools":[{"type":"function","function":{"name":"run","parameters":{"type":"object"}}}]"#).unwrap();
+        request.spec = spec;
+        let ids = tokenizer.encode(&request).unwrap();
+        assert!(ids.len() > 32 && ids.starts_with(&[1, 5]));
+        let job = backend.submit(&ids, &request, &Dict::new()).unwrap();
+        let mut tokens = Vec::new();
+        loop {
+            let event = job.next_event(15.0).unwrap().expect("event");
+            match event.get("event").and_then(Value::as_str) {
+                Some("token") => {
+                    let Some(Value::Int(id)) = event.get("id") else { panic!("{event:?}") };
+                    tokens.push(*id);
+                }
+                Some("done") => break,
+                _ => panic!("unexpected event {event:?}"),
+            }
+        }
+        assert_eq!(tokens.first(), Some(&1));
+        assert_eq!(tokens.last(), Some(&2));
+    }
+    backend.close().unwrap();
+}
+
+#[test]
+fn batch_v1_zero_prefill_selects_the_nano_grid() {
+    let mut config = EngineConfig { context: 4096, stop_ids: vec![2], ..EngineConfig::default() };
+    let mut check =
+        ReadyCheck { streams: 1, expected_contexts: vec![4096], requested_prefill: Some(0), ..ReadyCheck::default() };
+    let ready = r#"{"event":"ready","protocol":"batch-v1","streams":1,"context":4096,"prefill_rows":16,"slot_contexts":[4096],"model":{"arch":"nemochonk","vocab":262144,"eos":2,"layers":72,"hidden":3072}}"#;
+    check.validate(&mut config, &pyjson::loads(ready).unwrap()).unwrap();
+    assert!(check.validate(&mut config, &pyjson::loads(&ready.replace(":16,", ":64,")).unwrap()).is_err());
+    assert!(check.validate(&mut config, &pyjson::loads(&ready.replace("262144", "262143")).unwrap()).is_err());
+}
+
+#[test]
+#[ignore = "set NEMOCHONK_CHECKPOINT to a Nano Preview directory with all four shard headers and full logical sizes"]
+fn pinned_headers_and_zero_config() {
+    let root = PathBuf::from(std::env::var_os("NEMOCHONK_CHECKPOINT").unwrap());
+    hf_hub::check_snapshot(&root).unwrap();
+    // A correct logical file size is not proof of a compatible layout. Inject a bad first header.
+    let bad = Scratch::new("wrong-layout");
+    for name in ["params.json", "tekken.json", "consolidated.safetensors.index.json"] {
+        std::os::unix::fs::symlink(root.join(name), bad.0.join(name)).unwrap();
+    }
+    let first = "consolidated-00001-of-00004.safetensors";
+    fs::File::create(bad.0.join(first)).unwrap().set_len(19_998_636_842).unwrap();
+    assert!(hf_hub::check_snapshot(&bad.0).unwrap_err().contains(first));
+    let prepare = |mem: HostMemory, options: &[&str]| {
+        let mut args = vec!["crucible".into(), root.to_string_lossy().to_string()];
+        args.extend(options.iter().map(ToString::to_string));
+        zero_config::prepare_serve_with(&args, None, &mem, &Default::default(), &Default::default())
+    };
+    for gib in [96, 128] {
+        let opts = prepare(host(gib, gib - 8), &[]).unwrap();
+        for pair in [["--streams", "1"], ["--ctx", "1048576"], ["--conversation-cache-mib", "0"]] {
+            assert!(opts.argv.windows(2).any(|w| w == pair), "{:?}", opts.argv);
+        }
+    }
+    for opts in [["--ctx", "1048577"], ["--streams", "2"], ["--conversation-cache-mib", "256"]] {
+        assert!(prepare(host(128, 120), &opts).is_err());
+    }
+    assert!(prepare(host(96, 40), &["--no-auto-fit"]).is_err());
+    assert!(prepare(host(128, 120), &["--lookup", "7"]).is_err());
+    assert!(prepare(host(128, 120), &["--slot-resume", "1"]).is_err());
+    prepare(
+        host(96, 86),
+        &[
+            "--no-auto-fit",
+            "--ctx",
+            "65536",
+            "--streams",
+            "1",
+            "--prefill",
+            "0",
+            "--slot-resume",
+            "0",
+            "--fit",
+            "off",
+            "--host-reserve-mib",
+            "8192",
+            "--mtp-window",
+            "0",
+        ],
+    )
+    .unwrap();
+}

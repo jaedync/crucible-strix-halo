@@ -8,7 +8,28 @@ The Rust side of the unified binary. The crates:
 - `crucible-gen`: greedy generation through the C ABI, linked with the real `libcrucible_engine.a`.
 - `crucible-chat` (M1): the chat templates, tokenizers and output parsers (originally ported from the retired Python server).
   See `crucible-chat/README.md`.
-- `crucible-server` (M2-M3): the unified zero-Python HTTP server and CLI binary (`build/crucible`), loading per-family engine plugins (`libcrucible_qwen4.so`, `libcrucible_flashnext.so`, `libcrucible_glm5next.so`, `libcrucible_inkling2.so`, `libcrucible_deepseekv41.so`) via `crucible_plugin_v1`.
+- `crucible-server` (M2-M3): the unified zero-Python HTTP server and CLI binary (`build/crucible`), loading per-family engine plugins (`libcrucible_qwen4.so`, `libcrucible_flashnext.so`, `libcrucible_glm5next.so`, `libcrucible_inkling2.so`, `libcrucible_deepseekv41.so`, `libcrucible_nemochonk.so`) via `crucible_plugin_v1`.
+
+## NemoChonk Nano Preview
+
+`crucible serve nemochonk` selects `mistralai/NemoChonk-Nano-95B-A7B-Preview` at revision
+`9cd610c3f4de49ebdaed5ca745acee74757713d6`. You can also supply the local checkpoint directory.
+The server checks the pinned metadata, tokenizer, four shard sizes and all four safetensors headers.
+This check does not verify the weight payloads.
+
+- Use one batch slot, text input and up to 1,048,576 positions. The plugin uses 16 prefill rows.
+- Keep the conversation cache, disk state and prompt lookup off. The server uses those defaults.
+- Set `reasoning_effort` to `low`, `high` (default), or `max`. Set `spec` to 0 (default) through 3.
+- Put ordinary text in messages. Only the template inserts control IDs. The server checks all calls before it sends any tool delta.
+
+To check prompt IDs against the pinned v15 tokenizer, set `NEMOCHONK_CHECKPOINT` to the local checkpoint directory.
+Run these commands from `rust/`:
+
+```sh
+cargo test -p crucible-chat --test nemochonk -- --include-ignored
+cargo test -p crucible-server --test nemochonk_plugin -- --include-ignored --skip batch_v1_serves_real_chat_ids_through_the_cpu_bridge
+cargo test -p crucible-server --test m3_plugin_serve nemochonk_http -- --ignored
+```
 
 ## Tests on the fake engine
 

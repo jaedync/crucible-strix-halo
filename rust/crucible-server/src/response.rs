@@ -76,6 +76,7 @@ pub struct CompletionResponse {
     pub think: ThinkSplitter,
     deepseek_dsml_id: Option<u32>,
     inkling: Option<Box<crucible_chat::inkling2::Inkling2StreamParser>>,
+    nemochonk: Option<Box<crucible_chat::nemochonk::Parser>>,
     pub reasoning_tokens: i64,
     pub closed: Option<ThinkCap>,
     pub end_of_turn_kept: [i64; 2],
@@ -175,10 +176,14 @@ impl CompletionResponse {
             _ => None,
         };
         let inkling = (chat && service.tokenizer.flag("inkling2")).then(Box::default);
+        let nemochonk = (chat && service.tokenizer.flag("nemochonk")).then(Box::default);
         let mut think = ThinkSplitter::new(opens_thinking(request, glm5next), think_end, end_id);
-        if inkling.is_some() {
-            // The Inkling parser reads the channel from each message, including the first one.
+        if inkling.is_some() || nemochonk.is_some() {
+            // The model generates its own opening marker. Do not start in the Qwen reasoning channel.
             think.thinking = false;
+        }
+        if nemochonk.is_some() {
+            think.enabled = false;
         }
         Ok(CompletionResponse {
             request: request.clone(),
@@ -196,6 +201,7 @@ impl CompletionResponse {
             think,
             deepseek_dsml_id,
             inkling,
+            nemochonk,
             reasoning_tokens: 0,
             closed: None,
             end_of_turn_kept: [0, 0],
@@ -384,6 +390,19 @@ impl CompletionResponse {
         self.token_time = server_time;
         let raw_delta = service.tokenizer.step(&self.stream, token)?;
         self.raw_text.push_str(&raw_delta);
+        if let Some(parser) = &mut self.nemochonk {
+            let id = u32::try_from(token).map_err(|_| ApiError::status("Invalid token ID.", 502))?;
+            let delta = parser.feed(id, &raw_delta);
+            if !delta.reasoning.is_empty() {
+                self.think.enabled = true;
+                self.think.reasoning.push_str(delta.reasoning);
+                self.reasoning_tokens += 1;
+                return self.reasoning(wire, delta.reasoning, Some(token));
+            }
+            let text = self.stop_filter.feed(delta.content);
+            self.text.push_str(&text);
+            return self.content(wire, &text, Some(token));
+        }
         if self.inkling.is_some() {
             return self.inkling_token(wire, token, &raw_delta);
         }
@@ -431,7 +450,8 @@ impl CompletionResponse {
     /// CompletionResponse.calls_from_reasoning
     pub fn calls_from_reasoning(&mut self) -> Res<bool> {
         // Re-reading decoded text would promote ordinary token spellings to real DSML controls.
-        if self.inkling.is_some() || self.deepseek_dsml_id.is_some() || self.tools.is_none() {
+        if self.inkling.is_some() || self.nemochonk.is_some() || self.deepseek_dsml_id.is_some() || self.tools.is_none()
+        {
             return Ok(false);
         }
         let text = if self.think.thinking {
@@ -459,6 +479,36 @@ impl CompletionResponse {
         }
     }
 
+    /// Native JSON calls are atomic. Never emit a partial group, even when its first call is valid.
+    fn native_calls_message(
+        &mut self,
+        family: &str,
+        calls: Option<Vec<Value>>,
+        eos_seen: bool,
+        text: &str,
+        reason: &str,
+    ) -> Res<(Value, Vec<Value>, String)> {
+        let mut message = dict! {"role" => "assistant", "content" => text};
+        if self.stop_filter.stopped || (reason == "length" && !eos_seen) {
+            return Ok((Value::Dict(message), vec![], reason.into()));
+        }
+        let calls = calls
+            .ok_or_else(|| ApiError::status(format!("{family} returned an incomplete or invalid tool call."), 502))?;
+        let (calls, deltas) = match self.tools.as_mut() {
+            Some(tools) => tools.checked_json_calls(calls).map_err(tool_fail)?,
+            None if calls.is_empty() => (calls, vec![]),
+            None => return Err(ApiError::status(format!("{family} returned an unrequested tool call."), 502).into()),
+        };
+        if calls.is_empty() {
+            return Ok((Value::Dict(message), deltas, reason.into()));
+        }
+        if text.is_empty() {
+            message.insert("content".into(), Value::Null);
+        }
+        message.insert("tool_calls".into(), Value::List(calls));
+        Ok((Value::Dict(message), deltas, "tool_calls".into()))
+    }
+
     pub fn finish(&mut self, wire: &mut Wire, service: &Service, event: &Dict) -> Res<()> {
         let decoded = service.tokenizer.decode(&self.ids)?;
         if !decoded.starts_with(&self.raw_text) {
@@ -466,7 +516,12 @@ impl CompletionResponse {
         }
         let rest = decoded[self.raw_text.len()..].to_string();
         let upstream = event.get("finish_reason").and_then(Value::as_str).unwrap_or("");
-        let (reasoning_tail, answer, native) = if let Some(parser) = &mut self.inkling {
+        let (reasoning_tail, answer, native) = if let Some(parser) = &mut self.nemochonk {
+            let delta = parser.text(&rest);
+            self.think.enabled |= !delta.reasoning.is_empty();
+            self.think.reasoning.push_str(delta.reasoning);
+            (delta.reasoning.into(), delta.content.into(), None)
+        } else if let Some(parser) = &mut self.inkling {
             inkling::finish(parser, &rest, upstream)
         } else if let (Some(dsml), Some(tools)) = (self.deepseek_dsml_id, self.tools.as_mut()) {
             let (reasoning, answer) = tools.deepseek_token(&mut self.think, &rest, None, dsml, true);
@@ -481,7 +536,11 @@ impl CompletionResponse {
         let mut reason = if self.stop_filter.stopped { "stop" } else { upstream }.to_string();
         let mut deltas = vec![];
         let mut message;
-        if let Some(end) = native {
+        if let Some(parser) = &mut self.nemochonk {
+            let eos_seen = parser.stopped();
+            let calls = parser.finish().ok();
+            (message, deltas, reason) = self.native_calls_message("NemoChonk", calls, eos_seen, &full_text, &reason)?;
+        } else if let Some(end) = native {
             (message, deltas, reason) = self.inkling_message(end, &full_text, &reason)?;
         } else if let Some(text) = self.reasoning_calls.clone() {
             let mut parser = self.reasoning_parser(&text)?;
@@ -504,7 +563,7 @@ impl CompletionResponse {
         }
         if self.think.enabled {
             if let Value::Dict(d) = &mut message {
-                let reasoning = if self.deepseek_dsml_id.is_some() {
+                let reasoning = if self.deepseek_dsml_id.is_some() || self.nemochonk.is_some() {
                     self.think.reasoning.as_str()
                 } else {
                     crucible_chat::pystr::strip(&self.think.reasoning)

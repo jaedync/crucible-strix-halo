@@ -1,0 +1,162 @@
+//! Mistral v15 text framing. Inputs are the server's normalized OpenAI messages.
+use super::{control, ARGS, END_THINK, EOS, THINK, TOOL_CALLS};
+use crate::pyjson::{self, DumpOptions};
+use crate::{Dict, Error, Result, Value};
+use std::collections::HashMap;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Segment {
+    Control(u32),
+    Text(String),
+}
+use Segment::{Control, Text};
+
+/// For display only. Encoding this string would lose the distinction between text and controls.
+pub fn render(segments: &[Segment]) -> String {
+    segments
+        .iter()
+        .map(|s| match s {
+            Control(id) => control(*id).unwrap_or_default(),
+            Text(text) => text.as_str(),
+        })
+        .collect()
+}
+
+fn json(value: &Value) -> Result<String> {
+    pyjson::dumps_with(value, &DumpOptions::python(false)).map_err(|e| Error::Value(e.to_string()))
+}
+
+fn field<'a>(message: &'a Value, key: &str) -> Result<&'a str> {
+    message.get(key).and_then(Value::as_str).ok_or_else(|| Error::Value(format!("Missing {key} in chat history.")))
+}
+
+fn content(message: &Value) -> Result<String> {
+    match message.get("content") {
+        None | Some(Value::Null) => Ok(String::new()),
+        Some(Value::Str(s)) => Ok(s.clone()),
+        Some(Value::List(parts)) => parts.iter().map(|p| field(p, "text")).collect(),
+        _ => Err(Error::Value("NemoChonk requires text messages.".into())),
+    }
+}
+
+fn available(tools: &[Value]) -> Result<String> {
+    let mut definitions = Vec::with_capacity(tools.len());
+    for tool in tools {
+        let f = tool.get("function").ok_or_else(|| Error::Value("Missing function definition.".into()))?;
+        let spec = Dict::from([
+            ("name".into(), Value::str(field(f, "name")?)),
+            ("description".into(), Value::str(f.get("description").and_then(Value::as_str).unwrap_or_default())),
+            ("parameters".into(), f.get("parameters").cloned().unwrap_or_else(|| Value::Dict(Dict::new()))),
+        ]);
+        definitions.push(Value::Dict(Dict::from([
+            ("type".into(), Value::str("function")),
+            ("function".into(), Value::Dict(spec)),
+        ])));
+    }
+    json(&Value::List(definitions))
+}
+
+fn emit_call(out: &mut Vec<Segment>, call: &Value) -> Result<()> {
+    let f = call.get("function").ok_or_else(|| Error::Value("Missing function in tool call.".into()))?;
+    let args = match f.get("arguments") {
+        Some(Value::Str(s)) => pyjson::loads_with(s, crate::tools::output::strict_json()).ok(),
+        other => other.cloned(),
+    }
+    .filter(|v| v.as_dict().is_some())
+    .ok_or_else(|| Error::Value("Tool arguments must be a JSON object.".into()))?;
+    out.extend([Control(TOOL_CALLS), Text(field(f, "name")?.into()), Control(ARGS), Text(json(&args)?)]);
+    Ok(())
+}
+
+/// Insert the definitions and settings only at the first user turn. The model generates its own
+/// optional [THINK] token. No assistant prefix follows [/INST] or [/TOOL_RESULTS].
+pub fn prompt(
+    messages: &[Value],
+    tools: &[Value],
+    effort: Option<&str>,
+    preserve_thinking: bool,
+) -> Result<Vec<Segment>> {
+    let effort = effort.unwrap_or("high");
+    if !matches!(effort, "low" | "high" | "max") {
+        return Err(Error::Value("NemoChonk reasoning_effort must be low, high, or max.".into()));
+    }
+    let mut out = vec![Control(1)];
+    let mut first = true;
+    let mut pending = Vec::new();
+    for group in
+        messages.chunk_by(|a, b| a.get("role").and_then(Value::as_str) == b.get("role").and_then(Value::as_str))
+    {
+        let role = field(&group[0], "role")?;
+        match role {
+            "system" => {
+                for m in group {
+                    out.extend([Control(17), Text(content(m)?), Control(18)]);
+                }
+            }
+            "user" | "assistant" => {
+                if role == "user" {
+                    if first {
+                        if !tools.is_empty() {
+                            out.extend([Control(5), Text(available(tools)?), Control(6)]);
+                        }
+                        out.extend([Control(36), Text(format!(r#"{{"reasoning_effort": "{effort}"}}"#)), Control(37)]);
+                        first = false;
+                    }
+                    out.push(Control(3));
+                }
+                let mut text = String::new();
+                for m in group {
+                    if role == "assistant" && preserve_thinking {
+                        if let Some(s) = m
+                            .get("reasoning_content")
+                            .or_else(|| m.get("reasoning"))
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                        {
+                            if !text.is_empty() {
+                                out.push(Text(std::mem::take(&mut text)));
+                            }
+                            out.extend([Control(THINK), Text(s.into()), Control(END_THINK)]);
+                        }
+                    }
+                    let body = content(m)?;
+                    if !body.is_empty() {
+                        if !text.is_empty() {
+                            text.push_str("\n\n");
+                        }
+                        text.push_str(&body);
+                    }
+                }
+                if !text.is_empty() {
+                    out.push(Text(text));
+                }
+                if role == "user" {
+                    out.push(Control(4));
+                } else {
+                    for call in group.iter().filter_map(|m| m.get("tool_calls")?.as_list()).flatten() {
+                        pending.push(field(call, "id")?);
+                        emit_call(&mut out, call)?;
+                    }
+                    out.push(Control(EOS));
+                }
+            }
+            "tool" => {
+                // In v15 neither calls nor results carry IDs. Preserve the pairing by sorting results.
+                let mut by_id = HashMap::new();
+                for m in group {
+                    by_id.insert(field(m, "tool_call_id")?, m);
+                }
+                if group.len() != pending.len() {
+                    return Err(Error::Value("Incomplete tool results.".into()));
+                }
+                for id in pending.drain(..) {
+                    let m =
+                        by_id.remove(id).ok_or_else(|| Error::Value("Tool result does not match a call.".into()))?;
+                    out.extend([Control(7), Text(content(m)?), Control(8)]);
+                }
+            }
+            _ => return Err(Error::Value("Unsupported role in NemoChonk chat.".into())),
+        }
+    }
+    Ok(out)
+}

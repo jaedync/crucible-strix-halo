@@ -169,6 +169,58 @@ fn plugin_serve_line_link_serves_http_completions_and_health() {
     }
 }
 
+mod e1_common;
+
+#[test]
+#[ignore = "set NEMOCHONK_CHECKPOINT to a Nano Preview directory with params.json and tekken.json"]
+fn nemochonk_http_chat_matches_the_v15_tool_prompt_and_routes_real_ids() {
+    use crucible_server::cli::native_tokenizer::NativeTokenizer;
+    use e1_common::fakes::{FakeBackend, QueueJob, Submit};
+    let root = PathBuf::from(std::env::var_os("NEMOCHONK_CHECKPOINT").unwrap());
+    let tokenizer = Arc::new(NativeTokenizer::load(&root, "text").unwrap());
+    // mistral-common 2.0.0rc1, from_openai. The fake model only supplies generated IDs.
+    let expected = [
+        1, 5, 1091, 3745, 4999, 1557, 1418, 3980, 1588, 1418, 3980, 1557, 6333, 2061, 1557, 1418, 23563, 1588, 1418,
+        8490, 1557, 29130, 1418, 27766, 1557, 6333, 4999, 1557, 1418, 6692, 62551, 11686, 6, 36, 3745, 69242, 1322,
+        7435, 1719, 1449, 1557, 1418, 5332, 23665, 37, 3, 21424, 4,
+    ];
+    let generated = [34i64, 69775, 35, 21424, 9, 23563, 32, 3745, 1120, 1557, 1032, 1049, 1125, 2];
+    let backend = Arc::new(FakeBackend::new(Value::Int(512)));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let options = ServiceOptions { model: "nano".into(), default_thinking: true, ..Default::default() };
+    let service = Arc::new(Service::new(backend.clone(), tokenizer, options, None, None, Arc::new(NullLog)));
+    let server = Server::new(service);
+    let serving = server.clone();
+    let thread = std::thread::spawn(move || serving.serve(listener));
+    let ask = |body: &str| {
+        let req = format!("POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+        http_req(port, &req)
+    };
+    let (status, _) = ask(r#"{"messages":[{"role":"user","content":"Hi"}],"reasoning_effort":"medium"}"#);
+    assert_eq!(status, 400);
+    assert!(backend.submissions.lock().unwrap().is_empty());
+    for stream in [false, true] {
+        let mut events: Vec<_> =
+            generated.iter().map(|&id| Value::Dict(crucible_server::dict! {"event" => "token", "id" => id})).collect();
+        events.push(Value::Dict(crucible_server::dict! {"event" => "done", "finish_reason" => "stop", "prompt_tokens" => expected.len(), "completion_tokens" => generated.len()}));
+        *backend.submit.lock().unwrap() = Some(Submit::Job(QueueJob::new(events)));
+        let body = r#"{"messages":[{"role":"user","content":"Hello"}],"reasoning_effort":"max","tools":[{"type":"function","function":{"name":"run","parameters":{"type":"object"}}}],"stream":false,"max_tokens":30,"spec":0}"#.replace("false", &stream.to_string());
+        let (status, response) = ask(&body);
+        assert_eq!(status, 200, "{response}");
+        let submissions = backend.submissions.lock().unwrap();
+        assert_eq!(submissions.last().unwrap().0, expected);
+        for needle in ["reasoning_content", "Rc", "Hello", "tool_calls", "run", r#"{\"x\":1}"#] {
+            assert!(response.contains(needle), "missing {needle}: {response}");
+        }
+        assert!(!response.contains("[THINK]") && !response.contains("[ARGS]"));
+        assert_eq!(response.contains("[DONE]"), stream);
+    }
+    server.stop.store(true, Ordering::SeqCst);
+    let _ = TcpStream::connect(("127.0.0.1", port));
+    thread.join().unwrap();
+}
+
 #[test]
 fn offline_pull_checks_assets_before_reporting_a_snapshot() {
     let dir = std::env::temp_dir().join(format!("crucible-offline-assets-{}", std::process::id()));

@@ -861,8 +861,24 @@ pub(crate) fn validate_with_recipe(
             ));
         }
     }
-    let (thinking, effort, preserve, effort_word) =
+    let (thinking, mut effort, preserve, effort_word) =
         thinking_controls_with(&controls, o.default_thinking, o.allow_numeric_reasoning_effort)?;
+    let nemochonk = o.call_form.as_deref() == Some("nemochonk");
+    if nemochonk && kind == "chat" {
+        // Generic effort normalization aliases high, xhigh and max. v15 treats high and max as
+        // distinct values, so validate both spellings in the request before choosing a default.
+        let kwargs = controls.get("chat_template_kwargs").and_then(Value::as_dict);
+        let explicit = controls.get("reasoning_effort").and_then(Value::as_str);
+        let nested = kwargs.and_then(|d| d.get("reasoning_effort")).and_then(Value::as_str);
+        if explicit.zip(nested).is_some_and(|(a, b)| a != b) {
+            return Err(ApiError::param("The two reasoning_effort values disagree.", "reasoning_effort"));
+        }
+        let word = explicit.or(nested).unwrap_or(if thinking { "high" } else { "low" });
+        if !matches!(word, "low" | "high" | "max") {
+            return Err(ApiError::param("NemoChonk reasoning_effort must be low, high, or max.", "reasoning_effort"));
+        }
+        effort = word.into();
+    }
     let output_preset = o.defaults.output_sampling_preset.as_str();
     let defaults = o.defaults.for_mode(thinking);
     let supplied =
@@ -926,6 +942,9 @@ pub(crate) fn validate_with_recipe(
     } else {
         None
     };
+    if nemochonk && draft_adapt == Some(1) {
+        return Err(ApiError::param("NemoChonk does not support adaptive drafting.", "draft_adapt"));
+    }
     if draft_adapt == Some(1) && draft_head != "64k" {
         return Err(ApiError::param("draft_adapt 1 requires the 64k head.", "draft_adapt"));
     }
@@ -987,6 +1006,9 @@ pub(crate) fn validate_with_recipe(
         }
     }
     let top = scoring_count(body, kind, count, temperature, stream)?;
+    if nemochonk && top != 0 {
+        return Err(ApiError::param("NemoChonk does not support logprobs.", "logprobs"));
+    }
     let mut constraint =
         crate::structured::constraint(body, kind, &tools, &choice, parallel, &o.format_field, o.call_form.as_deref())?;
     if constraint.is_some() && !o.structured {

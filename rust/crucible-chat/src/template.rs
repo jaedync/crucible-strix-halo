@@ -49,8 +49,11 @@ pub fn read_template_sources(root: &Path) -> Result<(Value, String)> {
     }
 }
 
-/// The model family of a checkpoint, by its config.json (or config.k8.json for a K4-MC Hy4 pack).
+/// Detect the model from local metadata, not the checkpoint directory name.
 pub fn model_family(root: &Path) -> &'static str {
+    if crate::nemochonk::is_nano(root) {
+        return "nemochonk";
+    }
     let k4mc = std::fs::read_to_string(root.join("crucible_pack.json"))
         .ok()
         .and_then(|t| pyjson::loads(&t).ok())

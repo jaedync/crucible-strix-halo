@@ -15,6 +15,9 @@ use std::time::{Duration, Instant};
 
 /// Map a checkpoint folder's detected model family to its canonical plugin family name.
 pub fn checkpoint_family(checkpoint: &Path) -> &'static str {
+    if super::nemochonk::is_nano(checkpoint) {
+        return "nemochonk";
+    }
     if super::formats::is_deepseekv41(checkpoint) {
         return "deepseekv41";
     }
@@ -48,7 +51,7 @@ pub fn is_plugin_path(executable: &str) -> bool {
 pub fn is_default_engine_target(executable: &str, repo_root: &Path) -> bool {
     let target = Path::new(executable);
     let build = repo_root.join("build/engine");
-    ["crucible", "crucible-qwen4", "crucible-hy4", "crucible-inkling2", "crucible-glm5next", "crucible-deepseekv41"]
+    ["crucible", "crucible-qwen4", "crucible-hy4", "crucible-inkling2", "crucible-glm5next", "crucible-deepseekv41", "crucible-nemochonk"]
         .iter()
         .any(|name| target == build.join(name))
 }

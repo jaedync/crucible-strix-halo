@@ -1,0 +1,142 @@
+//! Single-slot Nano Preview admission. The four header hashes bind the memory plan to all 60,861
+//! tensor names, shapes, dtypes and offsets at revision 9cd610c3f4de49ebdaed5ca745acee74757713d6.
+//! The hashes include the eight-byte length. No tensor data enters the server process here.
+use super::options::Args;
+use super::uma_fit::{reserve_mib_for_class, HostMemory};
+pub use crucible_chat::nemochonk::is_nano;
+use sha2::{Digest, Sha256};
+use std::io::Read;
+use std::path::Path;
+
+pub const MAX_CONTEXT: i64 = 1_048_576;
+pub const PREFILL: i64 = 16;
+const MIB: u64 = 1 << 20;
+// The payload totals 63,283,851,710 bytes. The text plugin skips the vision tower, but loads MTP.
+const TEXT_AND_MTP: u64 = 59_944_695_040;
+const POINTERS: u64 = 475_136;
+const WORKSPACE: u64 = 256 * MIB; // Includes GDP and the loader's staging buffer.
+const DSA_ROWS: u64 = 8 * (528 + 132) + (1024 + 132); // FP8 target, BF16 draft, FP8 index per layer.
+const DSA_SCRATCH: u64 = 262_144;
+
+// Header size without length, payload size, and digest of the length and header.
+const SHARDS: [(u64, u64, &str); 4] = [
+    (2_132_120, 19_996_504_714, "b8ab3726f7cf96174393661cd101e88de06bc5b60fb8235f82de78496065872d"),
+    (2_489_560, 19_976_059_410, "0028ffb25aaebb42c32db52ba9cd9ade35122b88989f9836f97bc56eea32b60b"),
+    (1_880_672, 19_996_831_516, "af038c1add54b10f1936f9efd14d33848d3d8438540e2319279686d83d58f452"),
+    (228_448, 3_314_456_070, "b18c9257bd75ed2510d270100f07ea7c3156e299fbc862ec76cbdd5e814ac019"),
+];
+
+fn check_prefix(root: &Path, name: &str, length: u64, prefix: u64, digest: &str) -> Result<(), String> {
+    let invalid = || format!("NemoChonk: missing, incomplete, or unsupported {name} (expected Nano Preview)");
+    let file = std::fs::File::open(root.join(name)).map_err(|_| invalid())?;
+    let metadata = file.metadata().map_err(|_| invalid())?;
+    if !metadata.is_file() || metadata.len() != length {
+        return Err(invalid());
+    }
+    let mut hash = Sha256::new();
+    let read = std::io::copy(&mut file.take(prefix), &mut hash).map_err(|_| invalid())?;
+    if read != prefix || format!("{:x}", hash.finalize()) != digest {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+pub fn check_snapshot(root: &Path) -> Result<(), String> {
+    for (name, len, sha) in [
+        ("params.json", 3908, "71eac6d54e6636845b090254b840e7950992e0be5ff4a0fe0ef5e8fa03b4a297"),
+        ("tekken.json", 33_528_416, "27aeaa4a09f008272de4fb4636d39e11822ac0fe6b6c7431344a191d8f1bb70c"),
+        (
+            "consolidated.safetensors.index.json",
+            5_169_469,
+            "9e0350894488e0523c593261ce9a952fb89ef2c8b086ad75cba7943c848bd36c",
+        ),
+    ] {
+        check_prefix(root, name, len, len, sha)?;
+    }
+    for (i, (header, payload, digest)) in SHARDS.into_iter().enumerate() {
+        let name = format!("consolidated-{:05}-of-00004.safetensors", i + 1);
+        check_prefix(root, &name, 8 + header + payload, 8 + header, digest)?;
+    }
+    Ok(())
+}
+
+pub fn resident_bytes(ctx: i64) -> Result<u64, String> {
+    if !(1..=MAX_CONTEXT).contains(&ctx) {
+        return Err(format!("NemoChonk needs --ctx in 1..={MAX_CONTEXT}."));
+    }
+    // The bound above keeps both operations within u64. The DSA scratch uses one f32 per position.
+    Ok(TEXT_AND_MTP + POINTERS + WORKSPACE + DSA_SCRATCH + (DSA_ROWS + 4) * ctx as u64)
+}
+
+pub fn admit(host: &HostMemory, ctx: i64, reserve_mib: i64) -> Result<(), String> {
+    let resident = resident_bytes(ctx)?;
+    let need = u64::try_from(reserve_mib)
+        .ok()
+        .and_then(|m| m.checked_mul(MIB))
+        .and_then(|r| resident.checked_add(r))
+        .ok_or("NemoChonk: invalid admission reserve")?;
+    let budget = host
+        .mem_available_kb
+        .map(|a| a.min(host.mem_total_kb.unwrap_or(a)))
+        .and_then(|kb| kb.checked_mul(1024))
+        .ok_or("NemoChonk: cannot determine available UMA memory")?;
+    if need > budget {
+        return Err(format!("NemoChonk UMA memory fit refused: --ctx {ctx} and a {reserve_mib} MiB reserve need {need} bytes. Only {budget} bytes are available."));
+    }
+    Ok(())
+}
+
+/// Apply the same allocation checks to the zero-config CLI and direct server starts.
+pub(super) fn preflight(root: &Path, args: &Args, host: &HostMemory) -> Result<i64, String> {
+    if args.int("streams").unwrap_or(1) != 1
+        || args.int("short_streams").unwrap_or(0) != 0
+        || args.int("short_ctx").unwrap_or(0) != 0
+        || args.flag("serial")
+    {
+        return Err("NemoChonk requires one batch slot. Use --streams 1 without --serial or short slots.".into());
+    }
+    if args.int("conversation_cache_mib").unwrap_or(0) != 0
+        || args.str("state_dir").is_some()
+        || args.int("session_replay").unwrap_or(0) != 0
+    {
+        return Err("NemoChonk requires --conversation-cache-mib 0 without replay or disk state.".into());
+    }
+    if args.int("slot_resume").unwrap_or(0) != 0 || args.int("slot_checkpoints").unwrap_or(0) != 0 {
+        return Err("NemoChonk does not support slot replay or checkpoints.".into());
+    }
+    if args.int("lookup").unwrap_or(0) != 0 || args.flag("draft_stats") {
+        return Err("NemoChonk requires --lookup 0 without --draft-stats.".into());
+    }
+    if !matches!(args.int("prefill"), None | Some(0 | PREFILL)) {
+        return Err(format!("NemoChonk requires --prefill {PREFILL} or 0."));
+    }
+    if args.flag("vision") {
+        return Err("NemoChonk does not support --vision. Use text input.".into());
+    }
+    if args.str("content_special_tokens").as_deref() == Some("parse") {
+        return Err("NemoChonk requires --content-special-tokens text.".into());
+    }
+    if args.str("output_sampling_preset").is_some_and(|s| s != "none") {
+        return Err("NemoChonk does not support an output sampling preset.".into());
+    }
+    for key in ["dflash", "lora", "kv_cache_dtype", "draft_blocks", "draft_capture", "moe_top_k"] {
+        if !args.get(key).is_none() {
+            return Err(format!("NemoChonk does not support --{}.", key.replace('_', "-")));
+        }
+    }
+    if args.flag("moe_alpha_norm") {
+        return Err("NemoChonk does not support --moe-alpha-norm.".into());
+    }
+    let ctx = args.int("ctx").unwrap_or(MAX_CONTEXT);
+    let host_reserve = args.int("host_reserve_mib").unwrap_or_else(|| reserve_mib_for_class(host.class));
+    if !(1024..=super::run::MAX_CONVERSATION_CACHE_MIB).contains(&host_reserve) {
+        return Err("--host-reserve-mib must be in [1024,131072] MiB".into());
+    }
+    let reserve = args.int("admission_reserve_mib").unwrap_or(host_reserve);
+    if !(1024..=1_048_576).contains(&reserve) {
+        return Err("--admission-reserve-mib must be in [1024,1048576] MiB".into());
+    }
+    admit(host, ctx, reserve.max(host_reserve))?;
+    check_snapshot(root)?;
+    Ok(ctx)
+}

@@ -309,8 +309,19 @@ impl ReadyCheck {
         {
             return Err(SchedError::protocol("The engine did not return the selected batch protocol."));
         }
-        // GLM and DeepSeek-V4.1 resolve --prefill 0 to their default grids before reporting ready.
+        let nano = config.model.arch == "nemochonk";
+        if nano || config.markers == [35, 9, 2] {
+            let model = &config.model;
+            if !nano || !config.model_reported || self.streams != 1
+                || (model.vocab, model.eos, model.layers, model.hidden) != (262144, 2, 72, 3072)
+                || int_of(ready.get("prefill_rows")) != Some(crate::cli::nemochonk::PREFILL)
+            {
+                return Err(SchedError::protocol("The engine did not report a valid NemoChonk Nano layout."));
+            }
+        }
+        // These plugins resolve --prefill 0 to their default grids before reporting ready.
         let requested = match self.requested_prefill {
+            Some(0) if config.model.arch == "nemochonk" => Some(crate::cli::nemochonk::PREFILL),
             Some(0) if config.model.arch == "glm5_next" => Some(config.context.min(2048)),
             Some(0) if config.model.arch == "deepseek_v41" => Some(config.context.min(256)),
             other => other,

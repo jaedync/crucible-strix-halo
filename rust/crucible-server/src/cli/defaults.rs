@@ -86,6 +86,7 @@ pub(super) enum ModelFamily {
     Qwen4Dense,
     Glm,
     Inkling,
+    NemoChonk,
     DeepseekV41,
     Hy4,
     Unknown,
@@ -93,7 +94,10 @@ pub(super) enum ModelFamily {
 
 impl ModelFamily {
     pub(super) fn thinking(self) -> bool {
-        matches!(self, Self::Qwen4Moe | Self::Qwen4Dense | Self::Glm | Self::Inkling | Self::DeepseekV41)
+        matches!(
+            self,
+            Self::Qwen4Moe | Self::Qwen4Dense | Self::Glm | Self::Inkling | Self::NemoChonk | Self::DeepseekV41
+        )
     }
 
     fn profile(self) -> &'static [(&'static str, Num)] {
@@ -102,6 +106,9 @@ impl ModelFamily {
             Self::Glm => &[("temperature", Num::Float(1.0)), ("top_p", Num::Float(0.95))],
             Self::DeepseekV41 => &[("temperature", Num::Float(1.0)), ("top_p", Num::Float(1.0))],
             Self::Inkling => &[("temperature", Num::Float(1.0))],
+            Self::NemoChonk => {
+                &[("temperature", Num::Float(1.0)), ("top_p", Num::Float(1.0)), ("min_p", Num::Float(0.005))]
+            }
             Self::Hy4 => &[("temperature", Num::Float(0.9)), ("top_p", Num::Float(1.0))],
             Self::Unknown => &[],
         }
@@ -120,6 +127,11 @@ impl ModelFamily {
             if !settings.fields.iter().any(|(k, _)| k == key) {
                 settings.set(key, Field::Num(value));
             }
+        }
+        if self == Self::NemoChonk {
+            // Native MTP-3 is opt-in per request.
+            settings.set("spec", Field::Num(Num::Int(0)));
+            settings.set("max_spec", Field::Num(Num::Int(3)));
         }
         if self == Self::Hy4 {
             // HY4 has no draft head.

@@ -1773,6 +1773,25 @@ fn yarn_request_mode_the_fit_decides_the_mode_once() {
 }
 
 #[test]
+fn nemochonk_uses_the_native_million_positions_without_yarn() {
+    let mut options = opts("nemochonk");
+    options.defaults.max_tokens = MaxDefault::All;
+    let request = validate(r#"{"prompt":[42]}"#, "completion", &options).unwrap();
+    let mut tokenizer = FakeTokenizer::new(vec![42]);
+    tokenizer.flags.push("nemochonk");
+    let (s, _) = service(
+        FakeBackend::new(Value::Int(1_048_576)),
+        tokenizer,
+        ServiceOptions { rope_word: Some("auto:4".into()), rope_reserve: Some(32_768), ..ServiceOptions::default() },
+    );
+    for n in [1, 262_144, 262_145, 1_048_576] {
+        let fitted = s.fit(&request, n).unwrap();
+        assert_eq!(fitted.max_tokens, 1_048_576 - n + 1);
+        assert_eq!(fitted.rope_mode, None);
+    }
+}
+
+#[test]
 fn glm5next_max_room_fills_the_slot_across_the_flash_boundary() {
     let mut options = opts("glm-5.3-flash");
     options.defaults.max_tokens = MaxDefault::All;

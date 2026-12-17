@@ -1,7 +1,6 @@
 //! Inkling marks the channel of each message. It has no single Qwen think-end token.
-use super::{tool_fail, CompletionResponse};
-use crate::dict;
-use crate::error::{ApiError, Res};
+use super::CompletionResponse;
+use crate::error::Res;
 use crate::wire::Wire;
 use crucible_chat::inkling2::{Inkling2Finished, Inkling2StreamParser};
 use crucible_chat::Value;
@@ -30,29 +29,9 @@ impl CompletionResponse {
     ) -> Res<(Value, Vec<Value>, String)> {
         self.think.reasoning = finished.reasoning_content;
         self.think.enabled |= !self.think.reasoning.is_empty();
-        let mut message = dict! {"role" => "assistant", "content" => text};
-        // A token limit can split a parallel group. Do not release just the complete prefix.
         let eos_seen = self.inkling.as_deref().is_some_and(Inkling2StreamParser::stopped);
-        if self.stop_filter.stopped || (reason == "length" && !eos_seen) {
-            return Ok((Value::Dict(message), vec![], reason.into()));
-        }
-        if !finished.malformed.is_empty() {
-            return Err(ApiError::status("Inkling returned an incomplete or invalid tool call.", 502).into());
-        }
-        let calls = finished.tool_calls;
-        let (calls, deltas) = match self.tools.as_mut() {
-            Some(tools) => tools.checked_json_calls(calls).map_err(tool_fail)?,
-            None if calls.is_empty() => (calls, vec![]),
-            None => return Err(ApiError::status("Inkling returned an unrequested tool call.", 502).into()),
-        };
-        if calls.is_empty() {
-            return Ok((Value::Dict(message), deltas, reason.into()));
-        }
-        if text.is_empty() {
-            message.insert("content".into(), Value::Null);
-        }
-        message.insert("tool_calls".into(), Value::List(calls));
-        Ok((Value::Dict(message), deltas, "tool_calls".into()))
+        let calls = finished.malformed.is_empty().then_some(finished.tool_calls);
+        self.native_calls_message("Inkling", calls, eos_seen, text, reason)
     }
 }
 

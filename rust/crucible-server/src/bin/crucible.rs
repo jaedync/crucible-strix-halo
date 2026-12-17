@@ -1,5 +1,5 @@
 //! Unified `crucible` CLI binary (Pillar 2 M3): zero-Python server and tooling front-end loading per-family engine
-//! plugins (`libcrucible_qwen4.so`, `libcrucible_flashnext.so`, `libcrucible_glm5next.so`, `libcrucible_inkling2.so`, `libcrucible_deepseekv41.so`, ...) at runtime through `crucible_plugin_v1`.
+//! plugins (`libcrucible_qwen4.so`, `libcrucible_flashnext.so`, `libcrucible_glm5next.so`, `libcrucible_inkling2.so`, `libcrucible_deepseekv41.so`, `libcrucible_nemochonk.so`, ...) at runtime through `crucible_plugin_v1`.
 fn usage_text(prog: &str) -> String {
     format!(
         "usage: {prog} <command> [options]\n\

@@ -905,10 +905,10 @@ fn actions() -> Vec<Action> {
             kind: Kind::Store,
             convert: Some(to_int),
             choices: Some(strings(&["0", "1", "2", "3", "4", "5", "6", "7"])),
-            default: Arg::Int(7),
+            default: Arg::None,
             default_is_str: false,
             metavar: Some("0..7".into()),
-            help: Some("Prompt lookup depth for speculative requests (default 7; 0 turns it off). It copies earlier prompt or output tokens as drafts; outputs do not change.".into()),
+            help: Some("Prompt lookup depth for speculative requests. The default is 7. Set 0 to disable lookup. NemoChonk requires 0 and uses it by default.".into()),
             required: false,
         },
         Action {
