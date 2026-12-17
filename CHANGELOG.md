@@ -3,6 +3,33 @@
 Releases are numbered `v0.<train>.<fix>`. This file lists the newest release first.
 The same text is in the notes of each release on GitHub.
 
+## v0.45.1 (2026-12-17)
+
+### DeepSeek-V4.1 DSML `tool_sampling` BPE delimiter fix
+
+- Fixed DeepSeek-V4.1 multi-token DSML `tool_start_ids` and `tool_end_ids` in `NativeTokenizer` (`rust/crucible-server/src/cli/native_tokenizer.rs`) by stripping the trailing `>` from the delimiter prefix (`<｜DSML｜ calls` and `</｜DSML｜ calls`).
+- Live DeepSeek-V4.1-Flash BPE merges `">\n"` into single token `1018` (`>Ċ`), which previously prevented `Dsv41Sampler` and server turn counters from entering `Phase::ToolCall` when a newline followed `<｜DSML｜ calls>`.
+- Both bare `>` (`32`) and merged `>\n` (`1018`) now enter and exit `tool_sampling` cleanly while `<｜DSML｜ invoke>` and `<｜DSML｜ parameter>` stay unaffected.
+
+### DeepSeek-V4.1 cross-slot batched decode and DSpark verification
+
+- Added cross-slot batched autoregressive decode and batched DSpark verification for `C = 2..8` concurrent streams on `DeepSeek-V4.1-Flash` (`engine/model/deepseekv41/` and `engine/ffi/deepseekv41_ffi.hip`).
+- Shared dense, EXL3, MoE, Engram, `lm_head`, and DSpark MTP weight reads across active slots while preserving the untouched solo `C = 1` fast path and HIP Graph replay.
+- Reused existing prefill workspace buffers across disjoint lifetimes for `0 B` of extra UMA allocation (`engine/model/deepseekv41/arena_plan.h` unchanged) and added mixed-route `think_moe_top_k` and `alpha_norm` batch support.
+- Added host and GPU cross-slot batched parity suites (`tests/deepseekv41/test_deepseekv41_batched.cc` and `tests/deepseekv41/test_deepseekv41_batched_gpu.hip`).
+
+### GLM-5.3-Flash image-aware prefix caching
+
+- Added SHA-256 content-digest image-aware prefix and conversation caching plus partial-image encoding for `GLM-5.3-Flash` (`engine/model/glm5next/vision_cache.h`, `engine/serve/glm5next_reserved_frontiers.h`, `engine/ffi/glm5next_backend.h`, and `engine/ffi/glm5next_ffi.hip`).
+- Replaced multimodal bypass resets with atomic `OpenWithImages`, mid-image boundary clamping, full 256-bit prefix digest verification, and per-chunk encoding of uncached images only.
+- Fixed CLI `--vision` tower validation (`tower_fault`) to accept native BF16 vision tensors in `GLM-5.3-Flash` checkpoints without requiring a Qwen `vision_k6.safetensors` sidecar.
+- Added host and GPU multimodal cache parity suites (`tests/glm5next/test_glm5next_vision_cache.cc` and `tests/glm5next/test_glm5next_vision_cache_gpu.hip`).
+
+### Documentation and CLI help clarity (Issue `#17`)
+
+- Clarified `--mtp-window 0` help text (`rust/crucible-server/src/cli/options.rs`) and `docs/SERVER.md`: on Qwen4 and Flash-Next, `--mtp-window 0` sets an unbounded full-prompt MTP window (send `"spec": 0` in the request JSON to disable MTP during serving), whereas on GLM-5.3 and DeepSeek-V4.1, `--mtp-window 0` disables MTP at startup.
+- Documented `CRUCIBLE_EXACT=1` in CLI help and `docs/SERVER.md` for byte-exact greedy runs.
+
 ## v0.45.0 (2026-12-16)
 
 ### DeepSeek-V4.1-Flash multimodal vision and image-aware caching

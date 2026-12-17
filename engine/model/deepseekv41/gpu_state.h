@@ -489,6 +489,10 @@ struct Dsv41DeviceWorkspace {
   size_t exl3_part_a_cap = 0;    // float element capacity of exl3_part_a
   size_t exl3_part_b_cap = 0;    // float element capacity of exl3_part_b
 
+  // Disjoint phase-union slice inside `arena` (0 extra bytes): dead after final layer collapse/norm.
+  uint8_t* phase_union_base = nullptr;
+  size_t phase_union_bytes = 0;
+
   // Output logits & DSpark buffers.
   float* collapsed = nullptr;      // [max_rows, H]
   float* normed = nullptr;         // [max_rows, H]
@@ -536,6 +540,8 @@ struct Dsv41DeviceWorkspace {
     exl3_part_a = exl3_part_b = nullptr;
     exl3_part_a_cap = 0;
     exl3_part_b_cap = 0;
+    phase_union_base = nullptr;
+    phase_union_bytes = 0;
     collapsed = normed = logits = dspark_taps = dspark_main_x = dspark_markov_bias = nullptr;
     dspark_conf_in = dspark_conf_out = nullptr;
     dspark_draft_ids = nullptr;
@@ -706,6 +712,8 @@ struct Dsv41DeviceWorkspace {
       exl3_part_b_cap = exl3_part_b_elems;
       phase_high = std::max(phase_high, arena.offset);
       arena.offset = phase_high;
+      phase_union_base = arena.base + phase_start;
+      phase_union_bytes = phase_high - phase_start;
 
       // Upload compact sliding & YaRN compressed RoPE frequencies (256 B each, zero 512 MiB host spike!).
       const std::vector<double> fs =
@@ -720,6 +728,22 @@ struct Dsv41DeviceWorkspace {
       throw;
     }
   }
+};
+
+// Descriptor for one slot in a cross-slot GPU batched forward pass (AR decode or DSpark verify).
+struct Dsv41GpuBatchSlot {
+  Dsv41DeviceState* state = nullptr;
+  std::vector<int> input_ids;
+  bool capture_dspark_taps = false;
+  Dsv41VerifyRollback* rb = nullptr;
+  Dsv41MoeRoute moe_route = {};
+};
+
+// Descriptor for one slot in a cross-slot GPU batched DSpark MTP KV update from ws_.dspark_taps.
+struct Dsv41GpuDsparkUpdateSlot {
+  Dsv41DeviceState* state = nullptr;
+  int tap_row_offset = 0;
+  int n_rows = 0;
 };
 
 }  // namespace crucible::deepseekv41

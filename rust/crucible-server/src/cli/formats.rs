@@ -1910,6 +1910,12 @@ pub fn tower_fault(checkpoint: &Path) -> Option<&'static str> {
             _ => Some(crate::vision::DEEPSEEKV41_TOWER_MISSING),
         };
     }
+    if is_glm5next(checkpoint) {
+        return match glm5next_config(checkpoint) {
+            Ok(cfg) if cfg.vision.is_some() => None,
+            _ => Some(crate::vision::GLM5NEXT_TOWER_MISSING),
+        };
+    }
     if checkpoint.join("vision_k6.safetensors").exists() {
         return None;
     }

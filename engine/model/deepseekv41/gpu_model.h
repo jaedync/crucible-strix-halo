@@ -118,6 +118,26 @@ inline void RunSplitAttention(const float* q, const float* win, int win_len, Dsv
   CheckLaunch("SplitValues");
 }
 
+inline void RunBatchedSplitAttention(const float* q, const float* win_base, const Dsv41BatchedAttnArgs& args,
+                                     bool native, const float* sink, const int* ids, int rows, int heads,
+                                     int idx_stride, float scale, float* scratch, float* dst, hipStream_t stream) {
+  const int tiles = (idx_stride + 31) / 32;
+  const int entries = rows * heads * tiles * 32;
+  auto* values = reinterpret_cast<uint16_t*>(scratch);
+  float* scores = scratch + static_cast<size_t>(rows) * static_cast<size_t>(tiles) * (32u * 512u / 2u);
+  auto* prob = reinterpret_cast<uint16_t*>(scores + entries);
+  float* factors = scores + entries + entries / 2;
+  hipLaunchKernelGGL(Dsv41BatchedSplitScoreKernel, dim3(tiles, heads / 16, rows), dim3(256), 0, stream,
+                     q, win_base, args, native, ids, heads, idx_stride, scale, scores, values);
+  CheckLaunch("BatchedSplitScores");
+  hipLaunchKernelGGL(Dsv41SplitSoftmaxKernel, dim3(rows * heads / 8), dim3(128), 0, stream,
+                     scores, sink, heads, tiles, prob, factors);
+  CheckLaunch("BatchedSplitSoftmax");
+  hipLaunchKernelGGL(Dsv41SplitValueKernel, dim3(32, heads / 16, rows), dim3(32), 0, stream,
+                     prob, values, factors, heads, tiles, dst);
+  CheckLaunch("BatchedSplitValues");
+}
+
 inline void RunPackedDense(const Dsv41DeviceLinear& lin, const Dsv41DeviceLinear* groups, int count,
                            const float* src, int rows, bool round, __half* x, float* dst, hipStream_t stream,
                            bool quantize = false) {
@@ -688,7 +708,8 @@ inline void RunDeviceMoeSublayer(const Dsv41DeviceLinear& gate_proj, const float
                                  const DeepseekV41Geometry& g, int scoring_mode, const float* sub_in,
                                  const uint8_t* d_image_mask, int rows, bool exact_mode, Dsv41DeviceWorkspace& ws,
                                  float* sub_out, hipStream_t stream, Dsv41PhaseProfiler* prof = nullptr,
-                                 int route_skip = 0, int denom_k = 0, int native_k = 0) {
+                                 int route_skip = 0, int denom_k = 0, int native_k = 0,
+                                 const Dsv41RowMoeRouteArgs* mixed_routes = nullptr) {
   const int H = g.hidden_size;
   const int I = g.moe_intermediate_size;
   if (rows <= route_skip || topk <= 0) return;
@@ -713,14 +734,21 @@ inline void RunDeviceMoeSublayer(const Dsv41DeviceLinear& gate_proj, const float
   }
 
   auto run_routed = [&](int pass_batch_rows, int pass_rows, const float* pass_logits, const uint8_t* pass_img_mask,
-                        const float* pass_in) -> bool {
+                        const float* pass_in, int route_row_off) -> bool {
     const int batch_slots = pass_batch_rows * topk;
     const int total_slots = pass_rows * topk;
     const unsigned slot_grid_y = ClampGridDimY(static_cast<size_t>(total_slots));
 
-    hipLaunchKernelGGL(Dsv41MoeGateKernel, dim3(static_cast<unsigned>(pass_rows)), dim3(256), 0, stream,
-                       pass_logits, gate_bias, gate_bias_vl, pass_img_mask, pass_rows, n_experts, topk, eff_denom_k,
-                       g.gate_temp, g.routed_scaling_factor, do_norm, scoring_mode, ws.moe_topk_ids, ws.moe_topk_w);
+    if (mixed_routes != nullptr) {
+      hipLaunchKernelGGL(Dsv41MoeGateMixedKernel, dim3(static_cast<unsigned>(pass_rows)), dim3(256), 0, stream,
+                         pass_logits, gate_bias, gate_bias_vl, pass_img_mask, pass_rows, n_experts, topk,
+                         *mixed_routes, route_row_off, g.gate_temp, g.routed_scaling_factor, scoring_mode,
+                         ws.moe_topk_ids, ws.moe_topk_w);
+    } else {
+      hipLaunchKernelGGL(Dsv41MoeGateKernel, dim3(static_cast<unsigned>(pass_rows)), dim3(256), 0, stream,
+                         pass_logits, gate_bias, gate_bias_vl, pass_img_mask, pass_rows, n_experts, topk, eff_denom_k,
+                         g.gate_temp, g.routed_scaling_factor, do_norm, scoring_mode, ws.moe_topk_ids, ws.moe_topk_w);
+    }
     CheckLaunch("MoeGate");
     if (prof) prof->StopGpu(stream, prof->moe_gate_ms);
 
@@ -748,8 +776,8 @@ inline void RunDeviceMoeSublayer(const Dsv41DeviceLinear& gate_proj, const float
     // For Flash, the two down partials are larger than the four up partials.
     const bool split_decode = pass_batch_rows == 1 && !exact_mode && !crucible::NumericsExact() &&
                               ws.exl3_part_a_cap >= 2u * batch_slots * H && ws.exl3_part_b_cap >= 4u * batch_slots * I;
-    const bool verify_moe = all_exl3 && widths.Fast() && H == 5120 && I == 2304 && topk == 6 &&
-                            ((exact_mode && pass_batch_rows == 6) || split_decode);
+    const bool verify_moe = (mixed_routes == nullptr) && all_exl3 && widths.Fast() && H == 5120 && I == 2304 &&
+                            topk == 6 && ((exact_mode && pass_batch_rows == 6) || split_decode);
     if (verify_moe) {
       RunVerifyMoe(widths, d_experts, total_slots, topk, H, I, g.swiglu_limit, pass_in, ws, stream);
     } else if (grouped) {
@@ -1039,9 +1067,20 @@ inline void RunDeviceMoeSublayer(const Dsv41DeviceLinear& gate_proj, const float
                     ws.shared_out, stream, ws.exl3_part_a_cap);
   };
 
-  auto run_reduce = [&](int pass_rows, bool grouped_pass, const float* shared_ptr, float* out_ptr) {
+  auto run_reduce = [&](int pass_rows, bool grouped_pass, const float* shared_ptr, float* out_ptr,
+                        int route_row_off) {
     const unsigned row_grid_y = ClampGridDimY(static_cast<size_t>(pass_rows));
-    if (grouped_pass) {
+    if (mixed_routes != nullptr) {
+      if (grouped_pass) {
+        hipLaunchKernelGGL(Dsv41PackedReduceMixedKernel, dim3((H + 1023) / 1024, row_grid_y), dim3(256), 0, stream,
+                           reinterpret_cast<const uint16_t*>(ws.moe_exp_out), shared_ptr, pass_rows, topk,
+                           *mixed_routes, route_row_off, H, out_ptr);
+      } else {
+        hipLaunchKernelGGL(Dsv41MoeReduceAddMixedKernel,
+                           dim3(static_cast<unsigned>((H + 255) / 256), row_grid_y), dim3(256), 0, stream,
+                           ws.moe_exp_out, shared_ptr, pass_rows, topk, *mixed_routes, route_row_off, H, 1, out_ptr);
+      }
+    } else if (grouped_pass) {
       hipLaunchKernelGGL(Dsv41PackedReduceKernel, dim3((H + 1023) / 1024, row_grid_y), dim3(256), 0, stream,
                          reinterpret_cast<const uint16_t*>(ws.moe_exp_out), shared_ptr, pass_rows, topk, H, out_ptr);
     } else {
@@ -1054,10 +1093,10 @@ inline void RunDeviceMoeSublayer(const Dsv41DeviceLinear& gate_proj, const float
 
   if (!need_chunk) {
     const bool grouped = run_routed(rows, routed_rows, ws.moe_logits + static_cast<size_t>(route_skip) * n_experts,
-                                    d_image_mask ? d_image_mask + route_skip : nullptr, routed_in);
+                                    d_image_mask ? d_image_mask + route_skip : nullptr, routed_in, route_skip);
     if (prof) prof->StartGpu(stream);
     run_shared();
-    run_reduce(routed_rows, grouped, has_shared ? ws.shared_out + offset : nullptr, sub_out);
+    run_reduce(routed_rows, grouped, has_shared ? ws.shared_out + offset : nullptr, sub_out, route_skip);
     if (prof) prof->StopGpu(stream, prof->moe_shared_ms);
     return;
   }
@@ -1074,10 +1113,10 @@ inline void RunDeviceMoeSublayer(const Dsv41DeviceLinear& gate_proj, const float
     if (prof) prof->StartGpu(stream);
     const bool grouped = run_routed(rc, rc, ws.moe_logits + static_cast<size_t>(route_skip + r0) * n_experts,
                                     d_image_mask ? d_image_mask + route_skip + r0 : nullptr,
-                                    routed_in + static_cast<size_t>(r0) * H);
+                                    routed_in + static_cast<size_t>(r0) * H, route_skip + r0);
     if (prof) prof->StartGpu(stream);
     run_reduce(rc, grouped, has_shared ? ws.shared_out + static_cast<size_t>(route_skip + r0) * H : nullptr,
-               sub_out + static_cast<size_t>(r0) * H);
+               sub_out + static_cast<size_t>(r0) * H, route_skip + r0);
     if (prof) prof->StopGpu(stream, prof->moe_shared_ms);
   }
 }
@@ -1535,6 +1574,849 @@ class DeepseekV41GpuModel {
                    exact_mode ? 1 : 0, gpu_detail::Dsv41PhaseProfiler::NowMs() - t0);
     }
     return prop;
+  }
+
+  // Cross-slot batched forward across C >= 1 independent slots (AR decode, DSpark verify, or mixed).
+  // Shares all backbone dense/EXL3/MoE/head weight reads across all C slots with 0 extra GPU bytes.
+  // Delegates C == 1 directly to untouched Forward() so solo HIP Graph replay has 0.0% overhead.
+  std::vector<std::vector<float>> BatchedForward(const std::vector<Dsv41GpuBatchSlot>& slots, bool full_logits,
+                                                 bool exact_mode, hipStream_t stream,
+                                                 HeadScreenHint hint = HeadScreenHint::kExact) {
+    const DeepseekV41Config& cfg = w_->cfg;
+    const DeepseekV41Geometry& g = cfg.geom;
+    if (slots.empty()) throw std::invalid_argument("deepseek_v41 gpu_model: empty BatchedForward slots");
+    if (slots.size() == 1u) {
+      const auto& s = slots[0];
+      if (!s.state) throw std::invalid_argument("deepseek_v41 gpu_model: null slot state");
+      return {Forward(s.input_ids, *s.state, full_logits, exact_mode, stream, nullptr, s.capture_dspark_taps, s.rb,
+                      /*compute_logits=*/true, hint, 0, s.moe_route)};
+    }
+    const int C = static_cast<int>(slots.size());
+    if (C > kDsv41MaxBatchSlots) {
+      throw std::invalid_argument("deepseek_v41 gpu_model: BatchedForward slot count exceeds kDsv41MaxBatchSlots");
+    }
+
+    // Validate all slots fail-closed before mutating any device or host state.
+    int row_off[kDsv41MaxBatchSlots] = {};
+    int row_cnt[kDsv41MaxBatchSlots] = {};
+    int start_pos[kDsv41MaxBatchSlots] = {};
+    Dsv41MoeRoute eff_routes[kDsv41MaxBatchSlots] = {};
+    int total_rows = 0;
+    bool any_taps = false;
+    for (int b = 0; b < C; ++b) {
+      const auto& s = slots[static_cast<size_t>(b)];
+      if (!s.state) throw std::invalid_argument("deepseek_v41 gpu_model: null slot state");
+      for (int prev = 0; prev < b; ++prev) {
+        if (slots[static_cast<size_t>(prev)].state == s.state) {
+          throw std::invalid_argument("deepseek_v41 gpu_model: duplicate device state pointer in BatchedForward");
+        }
+      }
+      if (s.input_ids.empty()) {
+        throw std::invalid_argument("deepseek_v41 gpu_model: empty slot input_ids in BatchedForward");
+      }
+      const int max_rows_cap = std::min(ws_.max_rows, kDsv41MaxBatchRows);
+      if (s.input_ids.size() > static_cast<size_t>(max_rows_cap - total_rows)) {
+        throw std::invalid_argument("deepseek_v41 gpu_model: BatchedForward total_rows exceeds workspace capacity");
+      }
+      const int n = static_cast<int>(s.input_ids.size());
+      if (s.moe_route.top_k < 0 || s.moe_route.top_k > g.MaxRouteK()) {
+        throw std::invalid_argument("deepseek_v41 gpu_model: moe_route top_k out of range");
+      }
+      const Dsv41DeviceState& st = *s.state;
+      if (st.native != simulate_act_quant_ || (s.rb && s.rb->window_row_bytes != st.row_bytes.window_pos_bytes)) {
+        throw std::invalid_argument("deepseek_v41 gpu_model: inconsistent KV storage");
+      }
+      if (!st.decoder_window_valid || st.pending_decoder_begin != 0) {
+        throw std::invalid_argument("deepseek_v41 gpu_model: BatchedForward requires completed prefill state");
+      }
+      if (s.rb != nullptr && n > s.rb->max_steps) {
+        throw std::invalid_argument("deepseek_v41 gpu_model: slot seqlen exceeds rollback buffer capacity");
+      }
+      const int sp = st.pos;
+      if (sp < 0 || sp > st.max_seq_len || sp > ws_.max_seq_len || n > st.max_seq_len - sp ||
+          n > ws_.max_seq_len - sp) {
+        throw std::out_of_range("deepseek_v41 gpu_model: slot sequence exceeds max_seq_len");
+      }
+      for (int tok : s.input_ids) {
+        if (tok < 0 || tok >= g.vocab_size) {
+          throw std::out_of_range("deepseek_v41 gpu_model: token id out of vocab range");
+        }
+      }
+      row_off[b] = total_rows;
+      row_cnt[b] = n;
+      start_pos[b] = sp;
+      eff_routes[b] = g.ResolveMoeRoute(s.moe_route);
+      any_taps = any_taps || s.capture_dspark_taps;
+      total_rows += n;
+    }
+    if (total_rows > ws_.max_rows || total_rows > kDsv41MaxBatchRows) {
+      throw std::invalid_argument("deepseek_v41 gpu_model: BatchedForward total_rows exceeds workspace capacity");
+    }
+
+    // Check whether all slots share identical MoE route; build Dsv41RowMoeRouteArgs if heterogeneous.
+    bool uniform_route = true;
+    int batch_max_topk = eff_routes[0].top_k;
+    Dsv41RowMoeRouteArgs mixed_route_args = {};
+    for (int b = 0; b < C; ++b) {
+      if (eff_routes[b].top_k != eff_routes[0].top_k || eff_routes[b].alpha_norm != eff_routes[0].alpha_norm) {
+        uniform_route = false;
+      }
+      batch_max_topk = std::max(batch_max_topk, eff_routes[b].top_k);
+      const int denom_k = eff_routes[b].alpha_norm ? g.num_experts_per_tok : eff_routes[b].top_k;
+      const uint8_t do_norm = (g.norm_topk_prob && (g.num_experts_per_tok > 1 || denom_k > 1)) ? 1u : 0u;
+      for (int t = 0; t < row_cnt[b]; ++t) {
+        const int r = row_off[b] + t;
+        mixed_route_args.topk[r] = static_cast<uint8_t>(eff_routes[b].top_k);
+        mixed_route_args.denom_k[r] = static_cast<uint8_t>(denom_k);
+        mixed_route_args.do_norm[r] = do_norm;
+      }
+    }
+
+    // 0. Capture rollback snapshots and compute per-slot Engram hashes into one packed prefetch batch.
+    const bool has_engram_tbl = !cfg.engram_layer_ids.empty() && engram_worker_.Active();
+    std::vector<int64_t> all_engram_hashes;
+    if (!cfg.engram_layer_ids.empty()) {
+      all_engram_hashes.reserve(static_cast<size_t>(total_rows) * cfg.engram_layer_ids.size() *
+                                static_cast<size_t>(g.EngramHashCols()));
+    }
+    for (int b = 0; b < C; ++b) {
+      const auto& s = slots[static_cast<size_t>(b)];
+      if (s.rb != nullptr) {
+        s.rb->saved_pos = start_pos[b];
+        s.rb->steps = row_cnt[b];
+        s.rb->max_restorable_steps = row_cnt[b];
+        s.rb->saved_engram_size = s.state->engram_hash.Cache().size();
+        SaveVerify(*s.state, s.rb, row_cnt[b], /*capture=*/false, stream);
+      }
+      if (!cfg.engram_layer_ids.empty()) {
+        const auto h_b = s.state->engram_hash.ComputeHashes(s.input_ids, start_pos[b], nullptr);
+        all_engram_hashes.insert(all_engram_hashes.end(), h_b.begin(), h_b.end());
+      }
+    }
+    if (has_engram_tbl) engram_worker_.EnqueuePass(std::move(all_engram_hashes), total_rows);
+
+    struct PrefetchDrainGuard {
+      EngramPrefetchWorker* w;
+      hipStream_t stream;
+      bool pending = false;
+      ~PrefetchDrainGuard() {
+        if (pending) HIP_OK_CLEANUP(hipStreamSynchronize(stream));
+        if (w) w->DrainAll();
+      }
+    } drain_guard{has_engram_tbl ? &engram_worker_ : nullptr, stream};
+
+    // 1. Pack token IDs & positions for all C slots and upload in two coalesced H2D copies.
+    std::vector<int> packed_ids(static_cast<size_t>(total_rows));
+    std::vector<int> packed_pos(static_cast<size_t>(total_rows));
+    for (int b = 0; b < C; ++b) {
+      const auto& s = slots[static_cast<size_t>(b)];
+      for (int t = 0; t < row_cnt[b]; ++t) {
+        const int r = row_off[b] + t;
+        packed_ids[static_cast<size_t>(r)] = s.input_ids[static_cast<size_t>(t)];
+        packed_pos[static_cast<size_t>(r)] = start_pos[b] + t;
+      }
+    }
+    HIP_OK(hipMemcpyWithStream(ws_.d_token_ids, packed_ids.data(), static_cast<size_t>(total_rows) * sizeof(int),
+                               hipMemcpyHostToDevice, stream));
+    HIP_OK(hipMemcpyWithStream(ws_.d_positions, packed_pos.data(), static_cast<size_t>(total_rows) * sizeof(int),
+                               hipMemcpyHostToDevice, stream));
+
+    const int H = g.hidden_size;
+    const int HC = g.hc_mult;
+    float* h_cur = ws_.h_a;
+    float* h_nxt = ws_.h_b;
+    float* pm_cur = ws_.pre_mix;
+    float* pm_nxt = ws_.ffn_pre;
+    hipLaunchKernelGGL(Dsv41EmbedExpandKernel, dim3(static_cast<unsigned>(total_rows)), dim3(256), 0, stream,
+                       w_->embed_bf16, ws_.d_token_ids, total_rows, HC, H, h_cur, pm_cur);
+    gpu_detail::CheckLaunch("BatchedEmbedExpand");
+
+    int shared_kv_src_slot = -1;
+    int shared_comp_k[kDsv41MaxBatchSlots] = {};
+    const int n_dspark_taps = static_cast<int>(cfg.dspark_target_layer_ids.size());
+
+    // 2. Run all backbone layers across the packed cross-slot batch.
+    for (int layer_idx = 0; layer_idx < g.num_hidden_layers; ++layer_idx) {
+      const Dsv41DeviceLayerWeights& dl = w_->layers[static_cast<size_t>(layer_idx)];
+
+      if (dl.has_engram && has_engram_tbl) {
+        const float* host_emb = engram_worker_.WaitSlot(dl.engram.slot_idx);
+        const size_t bytes = static_cast<size_t>(total_rows) * static_cast<size_t>(g.EngramConcatDim()) * sizeof(float);
+        if (engram_worker_.Pinned(dl.engram.slot_idx)) {
+          drain_guard.pending = true;
+          HIP_OK(hipMemcpyAsync(ws_.engram_emb, host_emb, bytes, hipMemcpyHostToDevice, stream));
+        } else {
+          HIP_OK(hipMemcpyWithStream(ws_.engram_emb, host_emb, bytes, hipMemcpyHostToDevice, stream));
+        }
+        gpu_detail::RunDeviceLinear(dl.engram.wkv, ws_.engram_emb, total_rows, /*round_bf16=*/true, exact_mode,
+                                    ws_.exl3_xh_a, ws_.exl3_part_a, ws_.engram_kv, stream, ws_.exl3_part_a_cap);
+        hipLaunchKernelGGL(Dsv41EngramGatePackedKernel, dim3(static_cast<unsigned>(total_rows * HC)), dim3(256), 0,
+                           stream, h_cur, ws_.engram_kv, dl.engram.q_weight, dl.engram.k_weight, nullptr, total_rows,
+                           HC, H, g.rms_norm_eps, /*round_bf16=*/1);
+        gpu_detail::CheckLaunch("BatchedEngramGate");
+      }
+
+      if (any_taps && n_dspark_taps > 0) {
+        for (int ti = 0; ti < n_dspark_taps; ++ti) {
+          if (cfg.dspark_target_layer_ids[static_cast<size_t>(ti)] == layer_idx) {
+            hipLaunchKernelGGL(Dsv41CaptureStreamMeanKernel, dim3(static_cast<unsigned>(total_rows)), dim3(256), 0,
+                               stream, h_cur, total_rows, HC, H, n_dspark_taps, ti, ws_.dspark_taps);
+            gpu_detail::CheckLaunch("BatchedCaptureTaps");
+          }
+        }
+      }
+
+      // Attention sub-block: packed HC -> batched QKV/Window/Comp/Indexer/Attn/O -> packed HC post.
+      gpu_detail::RunHcMixesAndPreNormGpu(h_cur, dl.hc_attn_fn, dl.hc_attn_scale, dl.hc_attn_base, pm_cur, dl.attn_norm,
+                                          total_rows, HC, H, g.hc_sinkhorn_iters, g.hc_eps, g.rms_norm_eps, exact_mode,
+                                          ws_.hc_part, ws_.hc_inv_rms, ws_.attn_pre, ws_.attn_post, ws_.attn_comb,
+                                          ws_.sub_in, stream);
+
+      RunBatchedAttentionLayerGpu(dl, slots, C, row_off, row_cnt, start_pos, total_rows, exact_mode, h_nxt,
+                                  shared_kv_src_slot, shared_comp_k, stream);
+
+      hipLaunchKernelGGL(Dsv41HcPostResKernel, dim3(static_cast<unsigned>(total_rows * HC)), dim3(256), 0, stream,
+                         ws_.sub_out, h_cur, ws_.attn_post, ws_.attn_comb, total_rows, HC, H, 1, h_nxt);
+      gpu_detail::CheckLaunch("BatchedHcPostAttn");
+      std::swap(h_cur, h_nxt);
+
+      // MoE FFN sub-block: packed HC -> uniform or mixed-route MoE -> packed HC post.
+      gpu_detail::RunHcMixesAndPreNormGpu(h_cur, dl.hc_ffn_fn, dl.hc_ffn_scale, dl.hc_ffn_base, ws_.attn_pre,
+                                          dl.ffn_norm, total_rows, HC, H, g.hc_sinkhorn_iters, g.hc_eps, g.rms_norm_eps,
+                                          exact_mode, ws_.hc_part, ws_.hc_inv_rms, pm_nxt, ws_.ffn_post, ws_.ffn_comb,
+                                          ws_.sub_in, stream);
+
+      const int moe_denom_k = eff_routes[0].alpha_norm ? g.num_experts_per_tok : eff_routes[0].top_k;
+      gpu_detail::RunDeviceMoeSublayer(dl.gate_proj, dl.gate_bias, dl.gate_bias_vl, dl.d_experts, dl.experts,
+                                       dl.all_experts_exl3, dl.all_experts_dense, dl.moe_widths, dl.shared_expert,
+                                       g.n_routed_experts, uniform_route ? eff_routes[0].top_k : batch_max_topk,
+                                       g.n_shared_experts > 0, g, gpu_detail::ScoringModeFromConfig(cfg.scoring_func),
+                                       ws_.sub_in, nullptr, total_rows, exact_mode, ws_, ws_.sub_out, stream, nullptr,
+                                       0, moe_denom_k, g.num_experts_per_tok,
+                                       uniform_route ? nullptr : &mixed_route_args);
+
+      hipLaunchKernelGGL(Dsv41HcPostResKernel, dim3(static_cast<unsigned>(total_rows * HC)), dim3(256), 0, stream,
+                         ws_.sub_out, h_cur, ws_.ffn_post, ws_.ffn_comb, total_rows, HC, H, 1, h_nxt);
+      gpu_detail::CheckLaunch("BatchedHcPostFfn");
+      std::swap(h_cur, h_nxt);
+      std::swap(pm_cur, pm_nxt);
+    }
+
+    for (int b = 0; b < C; ++b) {
+      slots[static_cast<size_t>(b)].state->pos = start_pos[b] + row_cnt[b];
+    }
+
+    // 3. Final collapse -> norm -> shared lm_head projection (single-pass via phase_union when it fits!).
+    hipLaunchKernelGGL(Dsv41HcPreMixKernel, dim3(static_cast<unsigned>(total_rows)), dim3(256), 0, stream, h_cur,
+                       pm_cur, total_rows, HC, H, 1, ws_.collapsed);
+    gpu_detail::CheckLaunch("BatchedHcPreFinal");
+    hipLaunchKernelGGL(Dsv41RmsNormKernel, dim3(static_cast<unsigned>(total_rows)), dim3(256), 0, stream, ws_.collapsed,
+                       w_->norm_weight, total_rows, H, g.rms_norm_eps, 1, ws_.normed);
+    gpu_detail::CheckLaunch("BatchedRmsNormFinal");
+
+    const float* head_in = ws_.normed;
+    const int out_rows = full_logits ? total_rows : C;
+    if (!full_logits && total_rows != C) {
+      Dsv41GatherRowsArgs gargs = {};
+      for (int b = 0; b < C; ++b) gargs.src_row[b] = static_cast<uint8_t>(row_off[b] + row_cnt[b] - 1);
+      hipLaunchKernelGGL(Dsv41GatherRowsF32Kernel, dim3(static_cast<unsigned>(C)), dim3(256), 0, stream, ws_.normed,
+                         gargs, C, H, ws_.collapsed);
+      gpu_detail::CheckLaunch("BatchedGatherLastNormed");
+      head_in = ws_.collapsed;
+    }
+
+    const int V = g.vocab_size;
+    const int screen_blocks = ScreenBlocks(hint, exact_mode, out_rows);
+    std::vector<float> flat_logits(static_cast<size_t>(out_rows) * static_cast<size_t>(V), 0.0f);
+    const bool single_pass_union =
+        (screen_blocks == 0) && (out_rows > ws_.lm_head_max_rows) &&
+        (static_cast<size_t>(out_rows) * static_cast<size_t>(V) * sizeof(float) <= ws_.phase_union_bytes) &&
+        (static_cast<size_t>(out_rows) * static_cast<size_t>(V) <= ws_.exl3_part_a_cap);
+
+    if (single_pass_union) {
+      auto* dst_union = reinterpret_cast<float*>(ws_.phase_union_base);
+      gpu_detail::RunDeviceLinear(w_->head, head_in, out_rows, /*round_bf16=*/false, exact_mode, ws_.exl3_xh_a,
+                                  ws_.exl3_part_a, dst_union, stream, ws_.exl3_part_a_cap);
+      HIP_OK(hipMemcpyWithStream(flat_logits.data(), dst_union, flat_logits.size() * sizeof(float),
+                                 hipMemcpyDeviceToHost, stream));
+    } else {
+      const int max_by_part = std::max(1, static_cast<int>(ws_.exl3_part_a_cap / static_cast<size_t>(V)));
+      const int lm_chunk = std::max(1, std::min(ws_.lm_head_max_rows, screen_blocks ? ws_.lm_head_max_rows : max_by_part));
+      for (int r0 = 0; r0 < out_rows; r0 += lm_chunk) {
+        const int rc = std::min(lm_chunk, out_rows - r0);
+        if (screen_blocks) {
+          screen_.Score(head_in + static_cast<size_t>(r0) * static_cast<size_t>(H), rc, screen_blocks, ws_.logits,
+                        stream);
+        } else {
+          gpu_detail::RunDeviceLinear(w_->head, head_in + static_cast<size_t>(r0) * static_cast<size_t>(H), rc,
+                                      /*round_bf16=*/false, exact_mode, ws_.exl3_xh_a, ws_.exl3_part_a, ws_.logits,
+                                      stream, ws_.exl3_part_a_cap);
+        }
+        const size_t n_elems = static_cast<size_t>(rc) * static_cast<size_t>(V);
+        HIP_OK(hipMemcpyWithStream(flat_logits.data() + static_cast<size_t>(r0) * static_cast<size_t>(V), ws_.logits,
+                                   n_elems * sizeof(float), hipMemcpyDeviceToHost, stream));
+      }
+    }
+    drain_guard.pending = false;
+
+    std::vector<std::vector<float>> out_per_slot(static_cast<size_t>(C));
+    for (int b = 0; b < C; ++b) {
+      const int rows_b = full_logits ? row_cnt[b] : 1;
+      const int src_off = full_logits ? row_off[b] : b;
+      const size_t begin_el = static_cast<size_t>(src_off) * static_cast<size_t>(V);
+      const size_t cnt_el = static_cast<size_t>(rows_b) * static_cast<size_t>(V);
+      out_per_slot[static_cast<size_t>(b)].assign(flat_logits.begin() + static_cast<ptrdiff_t>(begin_el),
+                                                  flat_logits.begin() + static_cast<ptrdiff_t>(begin_el + cnt_el));
+    }
+    return out_per_slot;
+  }
+
+  // Batched DSpark MTP sliding-window KV update across multiple slots from packed ws_.dspark_taps.
+  // Reads main_proj and all 3 MTP wkv matrices ONCE across all kept rows with 0 extra GPU bytes.
+  void UpdateDsparkKvBatched(const std::vector<Dsv41GpuDsparkUpdateSlot>& slots, bool exact_mode, hipStream_t stream) {
+    if (!w_->dspark.loaded || slots.empty()) return;
+    if (slots.size() == 1u && slots[0].tap_row_offset == 0) {
+      if (slots[0].state && slots[0].n_rows > 0) {
+        UpdateDsparkKvFromTaps(*slots[0].state, slots[0].n_rows, exact_mode, stream);
+      }
+      return;
+    }
+    const DeepseekV41Geometry& g = w_->cfg.geom;
+    const int H = g.hidden_size;
+    const int HC = g.hc_mult;
+    const int HD = g.head_dim;
+    const int RD = g.qk_rope_head_dim;
+    const int W = g.sliding_window;
+    const int n_taps = std::max(1, static_cast<int>(w_->cfg.dspark_target_layer_ids.size()));
+
+    std::vector<Dsv41GpuDsparkUpdateSlot> active;
+    active.reserve(slots.size());
+    int total_keep = 0;
+    const int max_tap_rows = std::min(ws_.max_rows, kDsv41MaxBatchRows);
+    for (const auto& s : slots) {
+      if (!s.state || s.n_rows <= 0) continue;
+      if (s.tap_row_offset < 0 || s.tap_row_offset > max_tap_rows || s.n_rows > max_tap_rows - s.tap_row_offset) {
+        throw std::out_of_range("deepseek_v41 gpu_model: UpdateDsparkKvBatched tap offset out of range");
+      }
+      if (s.state->mtp_pos < 0 || s.state->mtp_pos > s.state->max_seq_len || s.state->mtp_pos > ws_.max_seq_len ||
+          s.n_rows > s.state->max_seq_len - s.state->mtp_pos || s.n_rows > ws_.max_seq_len - s.state->mtp_pos) {
+        throw std::out_of_range("deepseek_v41 gpu_model: UpdateDsparkKvBatched exceeds max_seq_len");
+      }
+      if (s.state->native != simulate_act_quant_) {
+        throw std::invalid_argument("deepseek_v41 gpu_model: UpdateDsparkKvBatched inconsistent KV storage");
+      }
+      for (const auto& prev : active) {
+        if (prev.state == s.state) {
+          throw std::invalid_argument("deepseek_v41 gpu_model: duplicate state in UpdateDsparkKvBatched");
+        }
+      }
+      if (s.n_rows > max_tap_rows - total_keep) {
+        throw std::invalid_argument("deepseek_v41 gpu_model: UpdateDsparkKvBatched exceeds batch limits");
+      }
+      active.push_back(s);
+      total_keep += s.n_rows;
+    }
+    if (active.empty()) return;
+    const int U = static_cast<int>(active.size());
+    if (U > kDsv41MaxBatchSlots) {
+      throw std::invalid_argument("deepseek_v41 gpu_model: UpdateDsparkKvBatched exceeds batch limits");
+    }
+    const size_t h_a_elems = static_cast<size_t>(ws_.max_rows) * static_cast<size_t>(HC) * static_cast<size_t>(H);
+    if (static_cast<size_t>(total_keep) * static_cast<size_t>(n_taps) * static_cast<size_t>(H) > h_a_elems) {
+      // Fallback for non-Flash geometries where hc_mult < n_taps: read each slot's slice directly from ws_.dspark_taps.
+      for (const auto& s : active) {
+        const float* slot_taps =
+            ws_.dspark_taps + static_cast<size_t>(s.tap_row_offset) * static_cast<size_t>(n_taps) * static_cast<size_t>(H);
+        hipLaunchKernelGGL(Dsv41SetSeqIntsKernel, dim3(static_cast<unsigned>((s.n_rows + 255) / 256)), dim3(256), 0,
+                           stream, ws_.d_positions, s.n_rows, s.state->mtp_pos, 1, 0);
+        gpu_detail::RunDeviceLinear(w_->dspark.main_proj, slot_taps, s.n_rows, true, exact_mode, ws_.exl3_xh_a,
+                                    ws_.exl3_part_a, ws_.dspark_main_x, stream, ws_.exl3_part_a_cap);
+        hipLaunchKernelGGL(Dsv41RmsNormKernel, dim3(static_cast<unsigned>(s.n_rows)), dim3(256), 0, stream,
+                           ws_.dspark_main_x, w_->dspark.main_norm, s.n_rows, H, g.rms_norm_eps, 1, ws_.dspark_main_x);
+        for (size_t m = 0; m < w_->dspark.layers.size(); ++m) {
+          const Dsv41DeviceDsparkLayer& ml = w_->dspark.layers[m];
+          gpu_detail::RunDeviceLinear(ml.wkv, ws_.dspark_main_x, s.n_rows, true, exact_mode, ws_.exl3_xh_a,
+                                      ws_.exl3_part_a, ws_.cur_win_kv, stream, ws_.exl3_part_a_cap);
+          hipLaunchKernelGGL(Dsv41RmsNormKernel, dim3(static_cast<unsigned>(s.n_rows)), dim3(256), 0, stream,
+                             ws_.cur_win_kv, ml.kv_norm, s.n_rows, HD, g.rms_norm_eps, 1, ws_.cur_win_kv);
+          hipLaunchKernelGGL(Dsv41RopeAdjacentKernel, dim3(static_cast<unsigned>(s.n_rows)), dim3(128), 0, stream,
+                             ws_.cur_win_kv, ws_.rope_slide_freqs, ws_.d_positions, s.n_rows, 1, HD, RD, 0, 1);
+          hipLaunchKernelGGL(Dsv41WindowRingWriteKernel, dim3(static_cast<unsigned>(s.n_rows)), dim3(256), 0, stream,
+                             ws_.cur_win_kv, s.state->mtp_pos, s.n_rows, W, HD, s.state->mtp_window_kv[m],
+                             simulate_act_quant_, nullptr, nullptr);
+        }
+        s.state->mtp_pos += s.n_rows;
+      }
+      gpu_detail::CheckLaunch("DsparkBatchedDirectFallback");
+      return;
+    }
+
+    // 1. Compact kept tap rows from ws_.dspark_taps into dead ws_.h_a and upload positions.
+    Dsv41GatherRowsArgs gargs = {};
+    Dsv41BatchedWindowArgs wargs = {};
+    std::vector<int> positions(static_cast<size_t>(total_keep));
+    int cur_row = 0;
+    for (int u = 0; u < U; ++u) {
+      const auto& s = active[static_cast<size_t>(u)];
+      wargs.start_pos[u] = s.state->mtp_pos;
+      wargs.row_off[u] = cur_row;
+      wargs.row_cnt[u] = s.n_rows;
+      wargs.win_mode[u] = 0u;
+      for (int t = 0; t < s.n_rows; ++t) {
+        gargs.src_row[cur_row] = static_cast<uint8_t>(s.tap_row_offset + t);
+        wargs.row_slot[cur_row] = static_cast<uint8_t>(u);
+        positions[static_cast<size_t>(cur_row)] = s.state->mtp_pos + t;
+        ++cur_row;
+      }
+    }
+    hipLaunchKernelGGL(Dsv41GatherRowsF32Kernel, dim3(static_cast<unsigned>(total_keep)), dim3(256), 0, stream,
+                       ws_.dspark_taps, gargs, total_keep, n_taps * H, ws_.h_a);
+    gpu_detail::CheckLaunch("DsparkGatherTaps");
+    HIP_OK(hipMemcpyWithStream(ws_.d_positions, positions.data(), static_cast<size_t>(total_keep) * sizeof(int),
+                               hipMemcpyHostToDevice, stream));
+
+    // 2. Shared main_proj + main_norm + per-layer wkv -> kv_norm -> RoPE -> per-slot ring write.
+    gpu_detail::RunDeviceLinear(w_->dspark.main_proj, ws_.h_a, total_keep, true, exact_mode, ws_.exl3_xh_a,
+                                ws_.exl3_part_a, ws_.dspark_main_x, stream, ws_.exl3_part_a_cap);
+    hipLaunchKernelGGL(Dsv41RmsNormKernel, dim3(static_cast<unsigned>(total_keep)), dim3(256), 0, stream,
+                       ws_.dspark_main_x, w_->dspark.main_norm, total_keep, H, g.rms_norm_eps, 1, ws_.dspark_main_x);
+    gpu_detail::CheckLaunch("DsparkBatchedMainNorm");
+
+    for (size_t m = 0; m < w_->dspark.layers.size(); ++m) {
+      const Dsv41DeviceDsparkLayer& ml = w_->dspark.layers[m];
+      for (int u = 0; u < U; ++u) {
+        wargs.ring[u] = active[static_cast<size_t>(u)].state->mtp_window_kv[m];
+        wargs.steps[u] = nullptr;
+      }
+      gpu_detail::RunDeviceLinear(ml.wkv, ws_.dspark_main_x, total_keep, true, exact_mode, ws_.exl3_xh_a,
+                                  ws_.exl3_part_a, ws_.cur_win_kv, stream, ws_.exl3_part_a_cap);
+      hipLaunchKernelGGL(Dsv41RmsNormKernel, dim3(static_cast<unsigned>(total_keep)), dim3(256), 0, stream,
+                         ws_.cur_win_kv, ml.kv_norm, total_keep, HD, g.rms_norm_eps, 1, ws_.cur_win_kv);
+      gpu_detail::CheckLaunch("DsparkBatchedKvNorm");
+      hipLaunchKernelGGL(Dsv41RopeAdjacentKernel, dim3(static_cast<unsigned>(total_keep)), dim3(128), 0, stream,
+                         ws_.cur_win_kv, ws_.rope_slide_freqs, ws_.d_positions, total_keep, 1, HD, RD, 0, 1);
+      gpu_detail::CheckLaunch("DsparkBatchedKvRope");
+      hipLaunchKernelGGL(Dsv41BatchedWindowRingWriteKernel, dim3(static_cast<unsigned>(total_keep)), dim3(256), 0,
+                         stream, ws_.cur_win_kv, wargs, total_keep, W, HD, simulate_act_quant_, nullptr);
+      gpu_detail::CheckLaunch("DsparkBatchedRingWrite");
+    }
+    for (int u = 0; u < U; ++u) {
+      active[static_cast<size_t>(u)].state->mtp_pos += active[static_cast<size_t>(u)].n_rows;
+    }
+  }
+
+  // Batched DSpark 3-layer block-parallel draft proposal across C_d >= 1 concurrent slots.
+  // Shares all 3 MTP layers, lm_head, Markov bigram projections, and confidence head across all slots.
+  // Delegates C_d == 1 directly to untouched ProposeDsparkBlock() (preserves solo draft HIP Graph replay).
+  std::vector<DsparkProposal> ProposeDsparkBatch(const std::vector<int>& seed_tokens,
+                                                 const std::vector<const Dsv41DeviceState*>& states,
+                                                 const std::vector<int>& max_drafts, float conf_threshold,
+                                                 bool exact_mode, hipStream_t stream,
+                                                 HeadScreenHint hint = HeadScreenHint::kExact) {
+    const size_t N = seed_tokens.size();
+    if (states.size() != N || max_drafts.size() != N) {
+      throw std::invalid_argument("deepseek_v41 gpu_model: ProposeDsparkBatch size mismatch");
+    }
+    std::vector<DsparkProposal> out(N);
+    if (!w_->dspark.loaded || N == 0u) return out;
+    if (N == 1u) {
+      if (!states[0]) throw std::invalid_argument("deepseek_v41 gpu_model: null state in ProposeDsparkBatch");
+      out[0] = ProposeDsparkBlock(seed_tokens[0], *states[0], max_drafts[0], conf_threshold, exact_mode, stream, hint);
+      return out;
+    }
+
+    const DeepseekV41Geometry& g = w_->cfg.geom;
+    const int B_blk = std::max(1, g.dspark_block_size);
+    const int V = g.vocab_size;
+    const int H = g.hidden_size;
+    const int HC = g.hc_mult;
+    const int NH = g.num_attention_heads;
+    const int HD = g.head_dim;
+    const int RD = g.qk_rope_head_dim;
+    const int QL = g.q_lora_rank;
+    const int W = g.sliding_window;
+    const int m_rank = g.dspark_markov_rank;
+
+    if (B_blk > 1 && (g.dspark_noise_token_id < 0 || g.dspark_noise_token_id >= V)) {
+      throw std::out_of_range("deepseek_v41 gpu_model: dspark_noise_token_id out of vocab range");
+    }
+    std::vector<size_t> valid;
+    valid.reserve(N);
+    for (size_t i = 0; i < N; ++i) {
+      if (!states[i]) throw std::invalid_argument("deepseek_v41 gpu_model: null state in ProposeDsparkBatch");
+      if (seed_tokens[i] < 0 || seed_tokens[i] >= V) {
+        throw std::out_of_range("deepseek_v41 gpu_model: DSpark seed_token out of vocab range");
+      }
+      if (states[i]->native != simulate_act_quant_) {
+        throw std::invalid_argument("deepseek_v41 gpu_model: ProposeDsparkBatch inconsistent KV storage");
+      }
+      const int p0 = states[i]->mtp_pos;
+      if (p0 + B_blk <= states[i]->max_seq_len && p0 + B_blk <= ws_.max_seq_len && B_blk <= ws_.max_rows) {
+        valid.push_back(i);
+      }
+    }
+    if (valid.empty()) return out;
+
+    const size_t h_a_elems = static_cast<size_t>(ws_.max_rows) * static_cast<size_t>(HC) * static_cast<size_t>(H);
+    const size_t h_b_elems = h_a_elems;
+    const size_t per_slot_conf = static_cast<size_t>(B_blk) * static_cast<size_t>(H + m_rank);
+    int max_sub = std::min(kDsv41MaxBatchSlots, std::min(ws_.max_rows, kDsv41MaxBatchRows) / B_blk);
+    if (per_slot_conf > 0u) max_sub = std::min(max_sub, static_cast<int>(h_a_elems / per_slot_conf));
+    // Account for the exact 256-byte alignments inserted between draft_ids, conf_out, and markov_x inside ws_.h_b.
+    while (max_sub >= 2) {
+      const size_t ids_f = AlignUp256(static_cast<size_t>(max_sub * (B_blk + 1)) * sizeof(int)) / sizeof(float);
+      const size_t conf_f = AlignUp256(static_cast<size_t>(max_sub * B_blk) * sizeof(float)) / sizeof(float);
+      const size_t need_hb = ids_f + conf_f + static_cast<size_t>(max_sub) * static_cast<size_t>(m_rank);
+      if (need_hb <= h_b_elems) break;
+      --max_sub;
+    }
+    // Require enough scratch to hold at least C_sub * B_blk draft logits or fallback cleanly.
+    if (max_sub < 2 || valid.size() == 1u) {
+      for (size_t idx : valid) {
+        out[idx] =
+            ProposeDsparkBlock(seed_tokens[idx], *states[idx], max_drafts[idx], conf_threshold, exact_mode, stream, hint);
+      }
+      return out;
+    }
+
+    const float attn_scale = 1.0f / std::sqrt(static_cast<float>(HD));
+    const size_t h_nxt_rows = (static_cast<size_t>(ws_.max_rows) * static_cast<size_t>(HC) * static_cast<size_t>(H)) /
+                              static_cast<size_t>(HD);
+
+    for (size_t v0 = 0; v0 < valid.size(); v0 += static_cast<size_t>(max_sub)) {
+      const int C_sub = static_cast<int>(std::min<size_t>(static_cast<size_t>(max_sub), valid.size() - v0));
+      if (C_sub == 1) {
+        const size_t idx = valid[v0];
+        out[idx] =
+            ProposeDsparkBlock(seed_tokens[idx], *states[idx], max_drafts[idx], conf_threshold, exact_mode, stream, hint);
+        continue;
+      }
+
+      const int total_rows = C_sub * B_blk;
+      int k_cap[kDsv41MaxBatchSlots] = {};
+      int max_k_cap = 1;
+      int total_win_rows = 0;
+      int max_hist = 0;
+      int max_win_k = 0;
+      Dsv41BatchedWindowArgs wargs = {};
+      Dsv41BatchedAttnArgs aargs = {};
+      std::vector<int> blk_ids(static_cast<size_t>(total_rows), g.dspark_noise_token_id);
+      std::vector<int> positions(static_cast<size_t>(total_rows), 0);
+
+      for (int b = 0; b < C_sub; ++b) {
+        const size_t idx = valid[v0 + static_cast<size_t>(b)];
+        const int p0 = states[idx]->mtp_pos;
+        const int hist = std::min(W, p0);
+        const int bank_len = hist + B_blk;
+        k_cap[b] = (max_drafts[idx] > 0) ? std::min(max_drafts[idx], B_blk) : B_blk;
+        max_k_cap = std::max(max_k_cap, k_cap[b]);
+
+        wargs.start_pos[b] = p0;
+        wargs.row_off[b] = b * B_blk;
+        wargs.row_cnt[b] = B_blk;
+        wargs.prev_len[b] = hist;
+        wargs.win_bank_off[b] = total_win_rows;
+        wargs.win_mode[b] = 3u;
+
+        aargs.comp_data[b] = nullptr;
+        aargs.win_bank_off[b] = total_win_rows;
+        aargs.win_bank_len[b] = bank_len;
+        aargs.win_k[b] = bank_len;
+        aargs.comp_k[b] = 0;
+        aargs.start_pos[b] = p0;
+        aargs.row_off[b] = b * B_blk;
+        aargs.win_mode[b] = 3u;
+
+        blk_ids[static_cast<size_t>(b * B_blk)] = seed_tokens[idx];
+        for (int t = 0; t < B_blk; ++t) {
+          const int r = b * B_blk + t;
+          wargs.row_slot[r] = static_cast<uint8_t>(b);
+          aargs.row_slot[r] = static_cast<uint8_t>(b);
+          positions[static_cast<size_t>(r)] = p0 + t;
+        }
+        total_win_rows += bank_len;
+        max_hist = std::max(max_hist, hist);
+        max_win_k = std::max(max_win_k, bank_len);
+      }
+
+      HIP_OK(hipMemcpyWithStream(ws_.d_token_ids, blk_ids.data(), static_cast<size_t>(total_rows) * sizeof(int),
+                                 hipMemcpyHostToDevice, stream));
+      HIP_OK(hipMemcpyWithStream(ws_.d_positions, positions.data(), static_cast<size_t>(total_rows) * sizeof(int),
+                                 hipMemcpyHostToDevice, stream));
+
+      float* h_cur = ws_.h_a;
+      float* h_nxt = ws_.h_b;
+      float* pm_cur = ws_.pre_mix;
+      float* pm_nxt = ws_.ffn_pre;
+      hipLaunchKernelGGL(Dsv41EmbedExpandKernel, dim3(static_cast<unsigned>(total_rows)), dim3(256), 0, stream,
+                         w_->embed_bf16, ws_.d_token_ids, total_rows, HC, H, h_cur, pm_cur);
+      gpu_detail::CheckLaunch("DsparkBatchedEmbed");
+
+      const bool use_coalesced_bank = (static_cast<size_t>(total_win_rows) <= h_nxt_rows);
+      if (use_coalesced_bank) {
+        hipLaunchKernelGGL(Dsv41BatchedBuildAttnIdxsKernel, dim3(static_cast<unsigned>(total_rows)), dim3(256), 0,
+                           stream, nullptr, 0, aargs, total_rows, W, max_win_k, ws_.attn_idxs);
+        gpu_detail::CheckLaunch("DsparkBatchedBuildIdxs");
+      }
+
+      for (size_t m = 0; m < w_->dspark.layers.size(); ++m) {
+        const Dsv41DeviceDsparkLayer& ml = w_->dspark.layers[m];
+        for (int b = 0; b < C_sub; ++b) {
+          wargs.ring[b] = states[valid[v0 + static_cast<size_t>(b)]]->mtp_window_kv[m];
+          wargs.steps[b] = nullptr;
+        }
+
+        gpu_detail::RunHcMixesAndPreNormGpu(h_cur, ml.hc_attn_fn, ml.hc_attn_scale, ml.hc_attn_base, pm_cur,
+                                            ml.attn_norm, total_rows, HC, H, g.hc_sinkhorn_iters, g.hc_eps,
+                                            g.rms_norm_eps, exact_mode, ws_.hc_part, ws_.hc_inv_rms, ws_.attn_pre,
+                                            ws_.attn_post, ws_.attn_comb, ws_.sub_in, stream);
+
+        gpu_detail::RunDeviceLinear(ml.wq_a, ws_.sub_in, total_rows, true, exact_mode, ws_.exl3_xh_a, ws_.exl3_part_a,
+                                    ws_.qr, stream, ws_.exl3_part_a_cap);
+        hipLaunchKernelGGL(Dsv41RmsNormKernel, dim3(static_cast<unsigned>(total_rows)), dim3(256), 0, stream, ws_.qr,
+                           ml.q_norm, total_rows, QL, g.rms_norm_eps, 1, ws_.qr);
+        gpu_detail::RunDeviceLinear(ml.wq_b, ws_.qr, total_rows, true, exact_mode, ws_.exl3_xh_a, ws_.exl3_part_a,
+                                    ws_.q, stream, ws_.exl3_part_a_cap);
+        hipLaunchKernelGGL(Dsv41RopeAdjacentKernel, dim3(static_cast<unsigned>(total_rows * NH)), dim3(128), 0, stream,
+                           ws_.q, ws_.rope_slide_freqs, ws_.d_positions, total_rows, NH, HD, RD, 0, 1);
+
+        gpu_detail::RunDeviceLinear(ml.wkv, ws_.sub_in, total_rows, true, exact_mode, ws_.exl3_xh_a, ws_.exl3_part_a,
+                                    ws_.cur_win_kv, stream, ws_.exl3_part_a_cap);
+        hipLaunchKernelGGL(Dsv41RmsNormKernel, dim3(static_cast<unsigned>(total_rows)), dim3(256), 0, stream,
+                           ws_.cur_win_kv, ml.kv_norm, total_rows, HD, g.rms_norm_eps, 1, ws_.cur_win_kv);
+        hipLaunchKernelGGL(Dsv41RopeAdjacentKernel, dim3(static_cast<unsigned>(total_rows)), dim3(128), 0, stream,
+                           ws_.cur_win_kv, ws_.rope_slide_freqs, ws_.d_positions, total_rows, 1, HD, RD, 0, 1);
+        if (simulate_act_quant_) {
+          const int n_blks = total_rows * (HD / 32);
+          hipLaunchKernelGGL(Dsv41ActQuantFp8Ue8m0Kernel, dim3(static_cast<unsigned>((n_blks + 7) / 8)), dim3(256), 0,
+                             stream, ws_.cur_win_kv, n_blks);
+        }
+
+        if (use_coalesced_bank) {
+          if (max_hist > 0) {
+            hipLaunchKernelGGL(Dsv41BatchedWindowRingCopyKernel,
+                               dim3(static_cast<unsigned>(max_hist), static_cast<unsigned>(C_sub)), dim3(256), 0,
+                               stream, wargs, C_sub, W, HD, h_nxt, simulate_act_quant_, /*phase=*/0);
+          }
+          hipLaunchKernelGGL(Dsv41BatchedCopyRowsToBankKernel, dim3(static_cast<unsigned>(total_rows)), dim3(256), 0,
+                             stream, ws_.cur_win_kv, wargs, total_rows, HD, h_nxt);
+          if (!exact_mode && HD == 512 && (NH % 16) == 0) {
+            hipLaunchKernelGGL(Dsv41BatchedSparseAttnSplitWmmaKernel<16>,
+                               dim3(static_cast<unsigned>(NH / 16), static_cast<unsigned>(total_rows)), dim3(256), 0,
+                               stream, ws_.q, h_nxt, aargs, simulate_act_quant_, ml.attn_sink, ws_.attn_idxs, max_win_k,
+                               total_rows, NH, HD, attn_scale, 1, ws_.attn_o);
+          } else {
+            hipLaunchKernelGGL(Dsv41BatchedSparseAttnSplitKernel, dim3(static_cast<unsigned>(total_rows * NH)),
+                               dim3(256), 0, stream, ws_.q, h_nxt, aargs, simulate_act_quant_, ml.attn_sink,
+                               ws_.attn_idxs, max_win_k, total_rows, NH, HD, attn_scale, 1, ws_.attn_o);
+          }
+        } else {
+          for (int b = 0; b < C_sub; ++b) {
+            const int p0 = wargs.start_pos[b];
+            const int hist = wargs.prev_len[b];
+            const int bank_len = hist + B_blk;
+            if (hist > 0) {
+              hipLaunchKernelGGL(Dsv41WindowRingCopyKernel, dim3(static_cast<unsigned>(hist)), dim3(256), 0, stream,
+                                 wargs.ring[b], p0, hist, W, HD, ws_.kv_bank, simulate_act_quant_, nullptr);
+            }
+            HIP_OK(hipMemcpyAsync(ws_.kv_bank + static_cast<size_t>(hist) * static_cast<size_t>(HD),
+                                  ws_.cur_win_kv + static_cast<size_t>(b * B_blk) * static_cast<size_t>(HD),
+                                  static_cast<size_t>(B_blk) * static_cast<size_t>(HD) * sizeof(float),
+                                  hipMemcpyDeviceToDevice, stream));
+            hipLaunchKernelGGL(Dsv41BuildAttnIdxsKernel, dim3(static_cast<unsigned>(B_blk)), dim3(256), 0, stream,
+                               nullptr, 0, B_blk, p0, W, /*win_mode=*/3, bank_len, bank_len, 0, ws_.attn_idxs, nullptr,
+                               0, nullptr);
+            const float* q_b = ws_.q + static_cast<size_t>(b * B_blk) * static_cast<size_t>(NH * HD);
+            float* o_b = ws_.attn_o + static_cast<size_t>(b * B_blk) * static_cast<size_t>(NH * HD);
+            if (!exact_mode && HD == 512 && (NH % 16) == 0) {
+              hipLaunchKernelGGL(Dsv41SparseAttnSplitWmmaKernel<16>,
+                                 dim3(static_cast<unsigned>(NH / 16), static_cast<unsigned>(B_blk)), dim3(256), 0,
+                                 stream, q_b, ws_.kv_bank, bank_len, Dsv41KvBank(nullptr, simulate_act_quant_),
+                                 ml.attn_sink, ws_.attn_idxs, B_blk, NH, HD, bank_len, attn_scale, 1, o_b, nullptr);
+            } else {
+              hipLaunchKernelGGL(Dsv41SparseAttnSplitKernel, dim3(static_cast<unsigned>(B_blk * NH)), dim3(256), 0,
+                                 stream, q_b, ws_.kv_bank, bank_len, Dsv41KvBank(nullptr, simulate_act_quant_),
+                                 ml.attn_sink, ws_.attn_idxs, B_blk, NH, HD, bank_len, attn_scale, 1, o_b, nullptr);
+            }
+          }
+        }
+        gpu_detail::CheckLaunch("DsparkBatchedAttn");
+
+        hipLaunchKernelGGL(Dsv41RopeAdjacentKernel, dim3(static_cast<unsigned>(total_rows * NH)), dim3(128), 0, stream,
+                           ws_.attn_o, ws_.rope_slide_freqs, ws_.d_positions, total_rows, NH, HD, RD, 1, 1);
+        if (simulate_act_quant_) {
+          const int n_blks = total_rows * (NH * HD / 32);
+          hipLaunchKernelGGL(Dsv41ActQuantFp8Ue8m0Kernel, dim3(static_cast<unsigned>((n_blks + 7) / 8)), dim3(256), 0,
+                             stream, ws_.attn_o, n_blks);
+        }
+        gpu_detail::RunWoAGroupsGpu(ml.wo_a_groups, ml.d_wo_a_groups, ml.wo_a_exl3_k, g, total_rows, exact_mode,
+                                    ws_.attn_o, ws_.q, ws_.exl3_part_a, ws_.exl3_part_a_cap, ws_.o_mid, stream);
+        gpu_detail::RunDeviceLinear(ml.wo_b, ws_.o_mid, total_rows, true, exact_mode, ws_.exl3_xh_a, ws_.exl3_part_a,
+                                    ws_.sub_out, stream, ws_.exl3_part_a_cap);
+
+        hipLaunchKernelGGL(Dsv41HcPostResKernel, dim3(static_cast<unsigned>(total_rows * HC)), dim3(256), 0, stream,
+                           ws_.sub_out, h_cur, ws_.attn_post, ws_.attn_comb, total_rows, HC, H, 1, h_nxt);
+        std::swap(h_cur, h_nxt);
+
+        gpu_detail::RunHcMixesAndPreNormGpu(h_cur, ml.hc_ffn_fn, ml.hc_ffn_scale, ml.hc_ffn_base, ws_.attn_pre,
+                                            ml.ffn_norm, total_rows, HC, H, g.hc_sinkhorn_iters, g.hc_eps,
+                                            g.rms_norm_eps, exact_mode, ws_.hc_part, ws_.hc_inv_rms, pm_nxt,
+                                            ws_.ffn_post, ws_.ffn_comb, ws_.sub_in, stream);
+        gpu_detail::RunDeviceMoeSublayer(ml.gate_proj, ml.gate_bias, nullptr, ml.d_experts, ml.experts,
+                                         ml.all_experts_exl3, ml.all_experts_dense, ml.moe_widths, ml.shared_expert,
+                                         w_->dspark.n_routed_experts, w_->dspark.topk, g.n_shared_experts > 0, g,
+                                         gpu_detail::ScoringModeFromConfig(w_->cfg.scoring_func), ws_.sub_in, nullptr,
+                                         total_rows, exact_mode, ws_, ws_.sub_out, stream);
+        hipLaunchKernelGGL(Dsv41HcPostResKernel, dim3(static_cast<unsigned>(total_rows * HC)), dim3(256), 0, stream,
+                           ws_.sub_out, h_cur, ws_.ffn_post, ws_.ffn_comb, total_rows, HC, H, 1, h_nxt);
+        gpu_detail::CheckLaunch("DsparkBatchedHcPostFfn");
+        std::swap(h_cur, h_nxt);
+        std::swap(pm_cur, pm_nxt);
+      }
+
+      // Final collapse (ws_.collapsed holds pre_norm for confidence_head) -> final_norm.
+      hipLaunchKernelGGL(Dsv41HcPreMixKernel, dim3(static_cast<unsigned>(total_rows)), dim3(256), 0, stream, h_cur,
+                         pm_cur, total_rows, HC, H, 1, ws_.collapsed);
+      hipLaunchKernelGGL(Dsv41RmsNormKernel, dim3(static_cast<unsigned>(total_rows)), dim3(256), 0, stream,
+                         ws_.collapsed, w_->dspark.final_norm, total_rows, H, g.rms_norm_eps, 1, ws_.normed);
+      gpu_detail::CheckLaunch("DsparkBatchedFinalNorm");
+
+      // Alias dead h_a (conf_in) and dead h_b (draft_ids, conf_out, markov_x) with 0 extra GPU bytes!
+      const int id_stride = B_blk + 1;
+      auto* d_draft_ids = reinterpret_cast<int*>(ws_.h_b);
+      const size_t ids_floats = AlignUp256(static_cast<size_t>(C_sub * id_stride) * sizeof(int)) / sizeof(float);
+      float* d_conf_out = ws_.h_b + ids_floats;
+      const size_t conf_floats = AlignUp256(static_cast<size_t>(C_sub * max_k_cap) * sizeof(float)) / sizeof(float);
+      float* d_markov_x = d_conf_out + conf_floats;
+      float* d_conf_in = ws_.h_a;
+
+      std::vector<int> h_init_ids(static_cast<size_t>(C_sub * id_stride), 0);
+      for (int b = 0; b < C_sub; ++b) {
+        h_init_ids[static_cast<size_t>(b * id_stride)] = seed_tokens[valid[v0 + static_cast<size_t>(b)]];
+      }
+      HIP_OK(hipMemcpyWithStream(d_draft_ids, h_init_ids.data(), h_init_ids.size() * sizeof(int), hipMemcpyHostToDevice,
+                                 stream));
+
+      // Project shared lm_head across all C_sub * B_blk rows in ONE pass (ws_.logits or dead phase_union),
+      // falling back to slot sub-chunks only if a tiny workspace cannot hold all rows simultaneously.
+      const size_t total_logits_elems = static_cast<size_t>(total_rows) * static_cast<size_t>(V);
+      const bool fit_ws_logits =
+          (total_rows <= ws_.lm_head_max_rows) && (total_logits_elems <= ws_.exl3_part_a_cap);
+      const bool fit_phase_union =
+          !fit_ws_logits && (total_logits_elems * sizeof(float) <= ws_.phase_union_bytes) &&
+          (total_logits_elems <= ws_.exl3_part_a_cap);
+      const bool has_markov =
+          (m_rank > 0) && (w_->dspark.markov_w1_f32 != nullptr || w_->dspark.markov_w1_bf16 != nullptr);
+
+      auto run_markov_and_conf = [&](int s_off, int s_cnt, float* logits_buf, float* bias_buf, bool batched_bias) {
+        const int s_rows = s_cnt * B_blk;
+        gpu_detail::RunDeviceLinear(w_->head, ws_.normed + static_cast<size_t>(s_off * B_blk) * static_cast<size_t>(H),
+                                    s_rows, /*round_bf16=*/false, exact_mode, ws_.exl3_xh_a, ws_.exl3_part_a, logits_buf,
+                                    stream, ws_.exl3_part_a_cap);
+        int* sub_ids = d_draft_ids + static_cast<size_t>(s_off * id_stride);
+        const float* sub_collapsed = ws_.collapsed + static_cast<size_t>(s_off * B_blk) * static_cast<size_t>(H);
+        float* sub_conf_in = d_conf_in + static_cast<size_t>(s_off * max_k_cap) * static_cast<size_t>(H + m_rank);
+
+        for (int t = 0; t < max_k_cap; ++t) {
+          const float* step_bias = nullptr;
+          if (has_markov) {
+            hipLaunchKernelGGL(Dsv41BatchedGatherRowsF32Kernel, dim3(static_cast<unsigned>(s_cnt)), dim3(256), 0,
+                               stream, w_->dspark.markov_w1_f32, w_->dspark.markov_w1_bf16, sub_ids, s_cnt, id_stride,
+                               t, V, m_rank, d_markov_x);
+            gpu_detail::CheckLaunch("DsparkBatchedMarkovGather");
+            if (batched_bias) {
+              gpu_detail::RunDeviceLinear(w_->dspark.markov_w2, d_markov_x, s_cnt, false, exact_mode, ws_.exl3_xh_a,
+                                          ws_.exl3_part_a, bias_buf, stream, ws_.exl3_part_a_cap);
+              step_bias = bias_buf;
+            } else {
+              for (int sb = 0; sb < s_cnt; ++sb) {
+                gpu_detail::RunDeviceLinear(w_->dspark.markov_w2,
+                                            d_markov_x + static_cast<size_t>(sb) * static_cast<size_t>(m_rank), 1,
+                                            false, exact_mode, ws_.exl3_xh_a, ws_.exl3_part_a, ws_.dspark_markov_bias,
+                                            stream, ws_.exl3_part_a_cap);
+                hipLaunchKernelGGL(Dsv41AddBiasArgmaxKernel, dim3(1), dim3(256), 0, stream,
+                                   logits_buf + static_cast<size_t>(sb * B_blk + t) * static_cast<size_t>(V),
+                                   ws_.dspark_markov_bias, V, sub_ids + sb * id_stride + t + 1, nullptr, 0);
+                gpu_detail::CheckLaunch("DsparkMarkovArgmaxFallback");
+              }
+            }
+          }
+          if (!has_markov || batched_bias) {
+            hipLaunchKernelGGL(Dsv41BatchedAddBiasArgmaxKernel, dim3(static_cast<unsigned>(s_cnt)), dim3(256), 0,
+                               stream, logits_buf, step_bias, s_cnt, B_blk, t, V, id_stride, sub_ids);
+            gpu_detail::CheckLaunch("DsparkBatchedArgmax");
+          }
+          if (w_->dspark.has_confidence) {
+            hipLaunchKernelGGL(Dsv41BatchedConcatMarkovConfKernel, dim3(static_cast<unsigned>(s_cnt)), dim3(256), 0,
+                               stream, sub_collapsed, w_->dspark.markov_w1_f32, w_->dspark.markov_w1_bf16, sub_ids,
+                               s_cnt, B_blk, max_k_cap, t, id_stride, V, H, m_rank, sub_conf_in);
+            gpu_detail::CheckLaunch("DsparkBatchedConfConcat");
+          }
+        }
+      };
+
+      if (fit_ws_logits || fit_phase_union) {
+        float* logits_buf = fit_ws_logits ? ws_.logits : reinterpret_cast<float*>(ws_.phase_union_base);
+        float* bias_buf = nullptr;
+        const size_t bias_elems = static_cast<size_t>(C_sub) * static_cast<size_t>(V);
+        if (bias_elems <= ws_.exl3_part_a_cap) {
+          if (fit_phase_union && C_sub <= ws_.lm_head_max_rows) {
+            bias_buf = ws_.logits;
+          } else if (fit_ws_logits && bias_elems * sizeof(float) <= ws_.phase_union_bytes) {
+            bias_buf = reinterpret_cast<float*>(ws_.phase_union_base);
+          }
+        }
+        run_markov_and_conf(0, C_sub, logits_buf, bias_buf, bias_buf != nullptr);
+      } else {
+        const int max_by_part = std::max(1, static_cast<int>(ws_.exl3_part_a_cap / static_cast<size_t>(V)));
+        const int lm_slots = std::max(1, std::min(ws_.lm_head_max_rows, max_by_part) / B_blk);
+        for (int s0 = 0; s0 < C_sub; s0 += lm_slots) {
+          const int sc = std::min(lm_slots, C_sub - s0);
+          float* bias_buf = nullptr;
+          const size_t bias_elems = static_cast<size_t>(sc) * static_cast<size_t>(V);
+          if (bias_elems <= ws_.exl3_part_a_cap && bias_elems * sizeof(float) <= ws_.phase_union_bytes) {
+            bias_buf = reinterpret_cast<float*>(ws_.phase_union_base);
+          }
+          run_markov_and_conf(s0, sc, ws_.logits, bias_buf, bias_buf != nullptr);
+        }
+      }
+
+      const int conf_total = C_sub * max_k_cap;
+      if (w_->dspark.has_confidence) {
+        gpu_detail::RunDeviceLinear(w_->dspark.confidence_proj, d_conf_in, conf_total, false, exact_mode, ws_.exl3_xh_a,
+                                    ws_.exl3_part_a, d_conf_out, stream, ws_.exl3_part_a_cap);
+        hipLaunchKernelGGL(Dsv41SigmoidInplaceKernel, dim3(static_cast<unsigned>((conf_total + 63) / 64)), dim3(64), 0,
+                           stream, d_conf_out, conf_total);
+        gpu_detail::CheckLaunch("DsparkBatchedConfSigmoid");
+      }
+
+      std::vector<int> h_ids(static_cast<size_t>(C_sub * id_stride), 0);
+      std::vector<float> h_conf(static_cast<size_t>(conf_total), 1.0f);
+      HIP_OK(hipMemcpyWithStream(h_ids.data(), d_draft_ids, h_ids.size() * sizeof(int), hipMemcpyDeviceToHost, stream));
+      if (w_->dspark.has_confidence) {
+        HIP_OK(hipMemcpyWithStream(h_conf.data(), d_conf_out, h_conf.size() * sizeof(float), hipMemcpyDeviceToHost,
+                                   stream));
+      }
+
+      for (int b = 0; b < C_sub; ++b) {
+        const size_t idx = valid[v0 + static_cast<size_t>(b)];
+        const int kc = k_cap[b];
+        DsparkProposal& p = out[idx];
+        const size_t id_off = static_cast<size_t>(b * id_stride + 1);
+        const size_t c_off = static_cast<size_t>(b * max_k_cap);
+        p.draft_tokens.assign(h_ids.begin() + static_cast<ptrdiff_t>(id_off),
+                              h_ids.begin() + static_cast<ptrdiff_t>(id_off + static_cast<size_t>(kc)));
+        p.confidences.assign(h_conf.begin() + static_cast<ptrdiff_t>(c_off),
+                             h_conf.begin() + static_cast<ptrdiff_t>(c_off + static_cast<size_t>(kc)));
+        int keep_len = 0;
+        for (int t = 0; t < kc; ++t) {
+          if (p.confidences[static_cast<size_t>(t)] >= conf_threshold) ++keep_len;
+          else break;
+        }
+        p.confidence_keep_len = exact_mode ? kc : keep_len;
+      }
+    }
+    return out;
   }
 
  private:
@@ -2261,6 +3143,412 @@ class DeepseekV41GpuModel {
     }
     if (prof_.enabled) prof_.StopGpu(stream, prof_.idx_gpu_ms);
     return topk;
+  }
+
+  void RunBatchedCompressedGpu(const Dsv41DeviceLayerWeights& dl, const std::vector<Dsv41GpuBatchSlot>& slots, int C,
+                               const int* row_off, const int* row_cnt, const int* start_pos, int total_rows,
+                               bool exact_mode, int& shared_kv_src_slot, int* shared_comp_k, hipStream_t stream) {
+    const auto& cfg = w_->cfg;
+    const auto& g = cfg.geom;
+    const int HD = g.head_dim;
+    const int RD = g.qk_rope_head_dim;
+    const int ratio = dl.compress_ratio;
+    if (ratio <= 0) return;
+
+    int total_new_groups = 0;
+    Dsv41BatchedCompStepArgs cargs = {};
+    Dsv41BatchedStoreKeyArgs sk_kv = {};
+    Dsv41BatchedStoreKeyArgs sk_idx = {};
+    std::vector<int> comp_positions;
+    comp_positions.reserve(static_cast<size_t>(total_rows));
+
+    if (dl.is_kv_source) {
+      shared_kv_src_slot = cfg.KvSourceSlotIndex(dl.layer_id);
+      for (int b = 0; b < C; ++b) {
+        const auto& s = slots[static_cast<size_t>(b)];
+        Dsv41DeviceState& st = *s.state;
+        sk_kv.dst_base[b] = st.compress_kv[static_cast<size_t>(shared_kv_src_slot)];
+        sk_idx.dst_base[b] = st.index_k[static_cast<size_t>(shared_kv_src_slot)];
+        cargs.start_pos[b] = start_pos[b];
+        cargs.row_off[b] = row_off[b];
+        cargs.row_cnt[b] = row_cnt[b];
+        cargs.grp_off[b] = total_new_groups;
+        if (ratio > 1) {
+          cargs.kv_st[b] = st.comp_kv_state[static_cast<size_t>(shared_kv_src_slot)];
+          cargs.sc_st[b] = st.comp_score_state[static_cast<size_t>(shared_kv_src_slot)];
+          cargs.step_kv[b] = s.rb ? s.rb->step_comp_kv[static_cast<size_t>(shared_kv_src_slot)] : nullptr;
+          cargs.step_sc[b] = s.rb ? s.rb->step_comp_sc[static_cast<size_t>(shared_kv_src_slot)] : nullptr;
+        }
+        for (int t = 0; t < row_cnt[b]; ++t) {
+          const int pos = start_pos[b] + t;
+          if (((pos + 1) % ratio) == 0) {
+            const int g_idx = pos / ratio;
+            sk_kv.grp_slot[total_new_groups] = static_cast<uint8_t>(b);
+            sk_kv.grp_idx[total_new_groups] = g_idx;
+            sk_idx.grp_slot[total_new_groups] = static_cast<uint8_t>(b);
+            sk_idx.grp_idx[total_new_groups] = g_idx;
+            comp_positions.push_back(g_idx * ratio);
+            ++total_new_groups;
+          }
+        }
+      }
+      if (ratio == 1) {
+        gpu_detail::RunDeviceLinear(dl.compressor.wkv, ws_.sub_in, total_rows, true, exact_mode, ws_.exl3_xh_a,
+                                    ws_.exl3_part_a, ws_.comp_latents, stream, ws_.exl3_part_a_cap);
+        hipLaunchKernelGGL(Dsv41RmsNormKernel, dim3(static_cast<unsigned>(total_rows)), dim3(256), 0, stream,
+                           ws_.comp_latents, dl.compressor.norm_weight, total_rows, HD, g.rms_norm_eps, 1,
+                           ws_.comp_latents);
+        gpu_detail::CheckLaunch("BatchedCompNormR1");
+      } else {
+        gpu_detail::RunDeviceLinear(dl.compressor.wkv, ws_.sub_in, total_rows, false, exact_mode, ws_.exl3_xh_a,
+                                    ws_.exl3_part_a, ws_.comp_kv_tmp, stream, ws_.exl3_part_a_cap);
+        gpu_detail::RunDeviceLinear(dl.compressor.wgate, ws_.sub_in, total_rows, false, exact_mode, ws_.exl3_xh_a,
+                                    ws_.exl3_part_a, ws_.comp_sc_tmp, stream, ws_.exl3_part_a_cap);
+        hipLaunchKernelGGL(Dsv41BatchedCompressorStepKernel, dim3(static_cast<unsigned>(C)), dim3(256), 0, stream,
+                           ws_.comp_kv_tmp, ws_.comp_sc_tmp, dl.compressor.norm_weight, cargs, C, ratio, HD,
+                           g.rms_norm_eps, 1, ws_.comp_latents);
+        gpu_detail::CheckLaunch("BatchedCompStep");
+      }
+      if (total_new_groups > 0) {
+        HIP_OK(hipMemcpyWithStream(ws_.d_comp_positions, comp_positions.data(),
+                                   static_cast<size_t>(total_new_groups) * sizeof(int), hipMemcpyHostToDevice, stream));
+      }
+    }
+
+    if (dl.is_index_source) {
+      RunBatchedIndexerGpu(dl, slots, C, row_off, row_cnt, start_pos, total_rows, total_new_groups, sk_idx,
+                           shared_kv_src_slot, exact_mode, shared_comp_k, stream);
+    }
+
+    if (dl.is_kv_source && total_new_groups > 0) {
+      hipLaunchKernelGGL(Dsv41RopeAdjacentKernel, dim3(static_cast<unsigned>(total_new_groups)), dim3(128), 0, stream,
+                         ws_.comp_latents, ws_.rope_comp_freqs, ws_.d_comp_positions, total_new_groups, 1, HD, RD, 0, 1);
+      hipLaunchKernelGGL(Dsv41BatchedStoreKeysKernel, dim3(static_cast<unsigned>(total_new_groups)), dim3(256), 0,
+                         stream, ws_.comp_latents, sk_kv, total_new_groups, HD, /*index=*/false, simulate_act_quant_);
+      gpu_detail::CheckLaunch("BatchedStoreCompKv");
+    }
+  }
+
+  void RunBatchedIndexerGpu(const Dsv41DeviceLayerWeights& dl, const std::vector<Dsv41GpuBatchSlot>& slots, int C,
+                            const int* row_off, const int* row_cnt, const int* start_pos, int total_rows,
+                            int total_new_groups, const Dsv41BatchedStoreKeyArgs& sk_idx, int kv_src_slot,
+                            bool exact_mode, int* shared_comp_k, hipStream_t stream) {
+    const DeepseekV41Geometry& g = w_->cfg.geom;
+    const int ratio = dl.compress_ratio;
+    const int IHD = g.index_head_dim;
+    const int INH = g.index_n_heads;
+    const int RD = g.qk_rope_head_dim;
+    const bool is_cand_src = (dl.layer_id == g.candidate_source_layer_id);
+    const bool uses_cand = (g.candidate_source_layer_id >= 0 && g.candidate_source_layer_id < dl.layer_id);
+
+    // 1. Append new index keys for all completed groups across all C slots in one pass.
+    if (dl.indexer.owns_k && total_new_groups > 0) {
+      gpu_detail::RunDeviceLinear(dl.indexer.wk, ws_.comp_latents, total_new_groups, true, exact_mode, ws_.exl3_xh_a,
+                                  ws_.exl3_part_a, ws_.idx_k_tmp, stream, ws_.exl3_part_a_cap);
+      hipLaunchKernelGGL(Dsv41RmsNormKernel, dim3(static_cast<unsigned>(total_new_groups)), dim3(256), 0, stream,
+                         ws_.idx_k_tmp, dl.indexer.k_norm, total_new_groups, IHD, g.rms_norm_eps, 1, ws_.idx_k_tmp);
+      hipLaunchKernelGGL(Dsv41RopeAdjacentKernel, dim3(static_cast<unsigned>(total_new_groups)), dim3(128), 0, stream,
+                         ws_.idx_k_tmp, ws_.rope_comp_freqs, ws_.d_comp_positions, total_new_groups, 1, IHD, RD, 0, 1);
+      hipLaunchKernelGGL(Dsv41BatchedStoreKeysKernel, dim3(static_cast<unsigned>(total_new_groups)), dim3(256), 0,
+                         stream, ws_.idx_k_tmp, sk_idx, total_new_groups, IHD, /*index=*/true, simulate_act_quant_);
+      gpu_detail::CheckLaunch("BatchedStoreIdxK");
+    }
+
+    // Check if any slot has compressed keys to index.
+    bool any_comp = false;
+    for (int b = 0; b < C; ++b) {
+      if ((start_pos[b] + row_cnt[b]) / ratio > 0) any_comp = true;
+    }
+    if (!any_comp) {
+      for (int b = 0; b < C; ++b) shared_comp_k[b] = 0;
+      return;
+    }
+
+    // 2. Shared indexer query & head-weight projections across all total_rows.
+    gpu_detail::RunDeviceLinear(dl.indexer.wq_b, ws_.qr, total_rows, true, exact_mode, ws_.exl3_xh_a, ws_.exl3_part_a,
+                                ws_.idx_q, stream, ws_.exl3_part_a_cap);
+    hipLaunchKernelGGL(Dsv41RopeAdjacentKernel, dim3(static_cast<unsigned>(total_rows * INH)), dim3(128), 0, stream,
+                       ws_.idx_q, ws_.rope_comp_freqs, ws_.d_positions, total_rows, INH, IHD, RD, 0, 1);
+    gpu_detail::CheckLaunch("BatchedIdxQRope");
+    if (simulate_act_quant_) {
+      const int total_el = total_rows * INH * IHD;
+      const int n_waves = (total_el + 31) / 32;
+      hipLaunchKernelGGL(Dsv41Fp4ActQuantKernel, dim3(static_cast<unsigned>((n_waves + 7) / 8)), dim3(256), 0, stream,
+                         ws_.idx_q, total_el, 32, /*scale_e4m3=*/0);
+      gpu_detail::CheckLaunch("BatchedIdxQFp4");
+    }
+    gpu_detail::RunDeviceLinear(dl.indexer.weights_proj, ws_.sub_in, total_rows, true, exact_mode, ws_.exl3_xh_a,
+                                ws_.exl3_part_a, ws_.idx_head_w, stream, ws_.exl3_part_a_cap);
+
+    std::vector<int> comp_lens(static_cast<size_t>(total_rows));
+    for (int b = 0; b < C; ++b) {
+      for (int t = 0; t < row_cnt[b]; ++t) {
+        comp_lens[static_cast<size_t>(row_off[b] + t)] = (start_pos[b] + t + 1) / ratio;
+      }
+    }
+    HIP_OK(hipMemcpyWithStream(ws_.d_comp_lens, comp_lens.data(), static_cast<size_t>(total_rows) * sizeof(int),
+                               hipMemcpyHostToDevice, stream));
+
+    // 3. Per-slot zero-waste scoring & radix top-K (exact match to solo C=1 on every slot's own end_comp).
+    const float w_scale = (1.0f / std::sqrt(static_cast<float>(IHD))) * (1.0f / std::sqrt(static_cast<float>(INH)));
+    for (int b = 0; b < C; ++b) {
+      const int end_comp = (start_pos[b] + row_cnt[b]) / ratio;
+      if (end_comp <= 0) {
+        shared_comp_k[b] = 0;
+        continue;
+      }
+      const int topk = std::min(g.index_topk, end_comp);
+      shared_comp_k[b] = topk;
+      const int num_blocks = is_cand_src
+                                 ? static_cast<int>((static_cast<size_t>(end_comp) +
+                                                     static_cast<size_t>(g.candidate_block_size) - 1u) /
+                                                    static_cast<size_t>(g.candidate_block_size))
+                                 : 0;
+      const int kb = is_cand_src ? std::min(g.candidate_topk_blocks, num_blocks) : 0;
+      const Dsv41KvBank keys(slots[static_cast<size_t>(b)].state->index_k[static_cast<size_t>(kv_src_slot)],
+                             simulate_act_quant_);
+
+      for (int r_loc = 0; r_loc < row_cnt[b]; r_loc += ws_.idx_score_rows) {
+        const int r0 = row_off[b] + r_loc;
+        const int rc = std::min(ws_.idx_score_rows, row_cnt[b] - r_loc);
+        const uint8_t* d_cand_ptr = nullptr;
+        if (uses_cand) {
+          hipLaunchKernelGGL(Dsv41ExpandCandMaskKernel, dim3(static_cast<unsigned>(rc)), dim3(256), 0, stream,
+                             ws_.shared_cand_blocks, ws_.shared_cand_counts, std::max(1, g.candidate_topk_blocks), r0,
+                             rc, end_comp, g.candidate_block_size, ws_.cand_mask);
+          gpu_detail::CheckLaunch("BatchedExpandCandMask");
+          d_cand_ptr = ws_.cand_mask;
+        }
+        const auto* queries = ws_.idx_q + static_cast<size_t>(r0) * static_cast<size_t>(INH * IHD);
+        const auto* weights = ws_.idx_head_w + static_cast<size_t>(r0) * static_cast<size_t>(INH);
+        if (!exact_mode && simulate_act_quant_ && INH == 32 && IHD == 128 &&
+            gpu_detail::UseByteIndex(row_cnt[b], rc, end_comp, ws_.exl3_part_a_cap)) {
+          gpu_detail::RunByteIndex(queries, weights, keys, ws_.d_comp_lens + r0, d_cand_ptr, rc, end_comp, w_scale,
+                                   ws_.exl3_part_a, ws_.idx_scores, stream);
+        } else if (INH == 32 && IHD == 128 && (rc > 1 || end_comp >= 2048)) {
+          hipLaunchKernelGGL(Dsv41TiledIndexKernel, dim3((end_comp + 7) / 8, rc), dim3(256), 0, stream, queries,
+                             weights, keys, ws_.d_comp_lens + r0, d_cand_ptr, end_comp, w_scale, ws_.idx_scores);
+        } else {
+          hipLaunchKernelGGL(Dsv41IndexerScoreKernel, dim3(end_comp, rc), dim3(256), 0, stream, queries, weights, keys,
+                             ws_.d_comp_lens + r0, d_cand_ptr, rc, end_comp, INH, IHD, w_scale, ws_.idx_scores);
+        }
+        gpu_detail::CheckLaunch("BatchedIdxScore");
+
+        if (is_cand_src) {
+          const unsigned gx = static_cast<unsigned>((num_blocks + 255) / 256);
+          hipLaunchKernelGGL(Dsv41CandidateBlockMaxKernel, dim3(gx, static_cast<unsigned>(rc)), dim3(256), 0, stream,
+                             ws_.idx_scores, ws_.d_comp_lens + r0, rc, end_comp, g.candidate_block_size,
+                             ws_.cand_bscores);
+          hipLaunchKernelGGL(Dsv41RadixTopKSelectKernel, dim3(static_cast<unsigned>(rc)), dim3(256), 0, stream,
+                             ws_.cand_bscores, nullptr, r0, rc, num_blocks, kb, std::max(1, g.candidate_topk_blocks),
+                             /*is_cand_blocks=*/1, ws_.shared_cand_blocks, ws_.shared_cand_counts);
+          gpu_detail::CheckLaunch("BatchedRadixCandTopK");
+        }
+        hipLaunchKernelGGL(Dsv41RadixTopKSelectKernel, dim3(static_cast<unsigned>(rc)), dim3(256), 0, stream,
+                           ws_.idx_scores, ws_.d_comp_lens + r0, r0, rc, end_comp, topk, std::max(1, g.index_topk),
+                           /*is_cand_blocks=*/0, ws_.shared_topk_raw, nullptr);
+        gpu_detail::CheckLaunch("BatchedRadixIdxTopK");
+      }
+    }
+  }
+
+  void RunBatchedAttentionLayerGpu(const Dsv41DeviceLayerWeights& dl, const std::vector<Dsv41GpuBatchSlot>& slots,
+                                   int C, const int* row_off, const int* row_cnt, const int* start_pos, int total_rows,
+                                   bool exact_mode, float* dead_h_nxt, int& shared_kv_src_slot, int* shared_comp_k,
+                                   hipStream_t stream) {
+    const DeepseekV41Geometry& g = w_->cfg.geom;
+    const int H = g.hidden_size;
+    const int HC = g.hc_mult;
+    const int NH = g.num_attention_heads;
+    const int HD = g.head_dim;
+    const int RD = g.qk_rope_head_dim;
+    const int QL = g.q_lora_rank;
+    const int W = g.sliding_window;
+    const int ratio = dl.compress_ratio;
+    const double* rope_freqs = (ratio > 0) ? ws_.rope_comp_freqs : ws_.rope_slide_freqs;
+    const float attn_scale = 1.0f / std::sqrt(static_cast<float>(HD));
+
+    // 1. Shared Q + window KV projections & RoPE across all total_rows.
+    gpu_detail::RunDeviceLinear(dl.wq_a, ws_.sub_in, total_rows, true, exact_mode, ws_.exl3_xh_a, ws_.exl3_part_a,
+                                ws_.qr, stream, ws_.exl3_part_a_cap);
+    hipLaunchKernelGGL(Dsv41RmsNormKernel, dim3(static_cast<unsigned>(total_rows)), dim3(256), 0, stream, ws_.qr,
+                       dl.q_norm, total_rows, QL, g.rms_norm_eps, 1, ws_.qr);
+    gpu_detail::RunDeviceLinear(dl.wq_b, ws_.qr, total_rows, true, exact_mode, ws_.exl3_xh_a, ws_.exl3_part_a, ws_.q,
+                                stream, ws_.exl3_part_a_cap);
+    hipLaunchKernelGGL(Dsv41RopeAdjacentKernel, dim3(static_cast<unsigned>(total_rows * NH)), dim3(128), 0, stream,
+                       ws_.q, rope_freqs, ws_.d_positions, total_rows, NH, HD, RD, 0, 1);
+
+    gpu_detail::RunDeviceLinear(dl.wkv, ws_.sub_in, total_rows, true, exact_mode, ws_.exl3_xh_a, ws_.exl3_part_a,
+                                ws_.cur_win_kv, stream, ws_.exl3_part_a_cap);
+    hipLaunchKernelGGL(Dsv41RmsNormKernel, dim3(static_cast<unsigned>(total_rows)), dim3(256), 0, stream,
+                       ws_.cur_win_kv, dl.kv_norm, total_rows, HD, g.rms_norm_eps, 1, ws_.cur_win_kv);
+    hipLaunchKernelGGL(Dsv41RopeAdjacentKernel, dim3(static_cast<unsigned>(total_rows)), dim3(128), 0, stream,
+                       ws_.cur_win_kv, rope_freqs, ws_.d_positions, total_rows, 1, HD, RD, 0, 1);
+
+    Dsv41BatchedWindowArgs wargs = {};
+    Dsv41BatchedAttnArgs aargs = {};
+    int total_win_rows = 0;
+    int max_phase0 = 0;
+    bool has_phase1 = false;
+    for (int b = 0; b < C; ++b) {
+      const auto& s = slots[static_cast<size_t>(b)];
+      const int sp = start_pos[b];
+      const int cnt = row_cnt[b];
+      const uint8_t wm = (sp == 0) ? 0u : (cnt == 1 ? 1u : 2u);
+      const int prev_len = std::min(sp, W);
+      const int bank_len = (wm == 0u) ? cnt : (wm == 1u ? W : prev_len + cnt);
+      const int wk = (wm == 1u) ? W : std::min(sp + cnt, W);
+
+      wargs.ring[b] = s.state->window_kv[static_cast<size_t>(dl.layer_id)];
+      wargs.steps[b] = (s.rb && cnt > W) ? s.rb->step_win_write[static_cast<size_t>(dl.layer_id)] : nullptr;
+      wargs.start_pos[b] = sp;
+      wargs.row_off[b] = row_off[b];
+      wargs.row_cnt[b] = cnt;
+      wargs.prev_len[b] = prev_len;
+      wargs.win_bank_off[b] = total_win_rows;
+      wargs.win_mode[b] = wm;
+
+      aargs.win_bank_off[b] = total_win_rows;
+      aargs.win_bank_len[b] = bank_len;
+      aargs.win_k[b] = wk;
+      aargs.start_pos[b] = sp;
+      aargs.row_off[b] = row_off[b];
+      aargs.win_mode[b] = wm;
+
+      for (int t = 0; t < cnt; ++t) {
+        const int r = row_off[b] + t;
+        wargs.row_slot[r] = static_cast<uint8_t>(b);
+        aargs.row_slot[r] = static_cast<uint8_t>(b);
+      }
+      if (wm == 2u) max_phase0 = std::max(max_phase0, prev_len);
+      if (wm == 1u) has_phase1 = true;
+      total_win_rows += bank_len;
+    }
+
+    const size_t h_nxt_rows = (static_cast<size_t>(ws_.max_rows) * static_cast<size_t>(HC) * static_cast<size_t>(H)) /
+                              static_cast<size_t>(HD);
+    const bool use_coalesced_bank = (static_cast<size_t>(total_win_rows) <= h_nxt_rows);
+
+    if (use_coalesced_bank) {
+      if (max_phase0 > 0) {
+        hipLaunchKernelGGL(Dsv41BatchedWindowRingCopyKernel,
+                           dim3(static_cast<unsigned>(max_phase0), static_cast<unsigned>(C)), dim3(256), 0, stream,
+                           wargs, C, W, HD, dead_h_nxt, simulate_act_quant_, /*phase=*/0);
+      }
+      hipLaunchKernelGGL(Dsv41BatchedWindowRingWriteKernel, dim3(static_cast<unsigned>(total_rows)), dim3(256), 0,
+                         stream, ws_.cur_win_kv, wargs, total_rows, W, HD, simulate_act_quant_, dead_h_nxt);
+      if (has_phase1) {
+        hipLaunchKernelGGL(Dsv41BatchedWindowRingCopyKernel,
+                           dim3(static_cast<unsigned>(W), static_cast<unsigned>(C)), dim3(256), 0, stream, wargs, C, W,
+                           HD, dead_h_nxt, simulate_act_quant_, /*phase=*/1);
+      }
+      gpu_detail::CheckLaunch("BatchedWindowRing");
+    }
+
+    // 2. Compressed KV + Two-Level Sparse Indexer (when ratio > 0).
+    RunBatchedCompressedGpu(dl, slots, C, row_off, row_cnt, start_pos, total_rows, exact_mode, shared_kv_src_slot,
+                            shared_comp_k, stream);
+
+    // 3. Batched attention core (coalesced via dead_h_nxt, or per-slot ws_.kv_bank fallback for tiny workspaces).
+    int max_n_topk = 0;
+    for (int b = 0; b < C; ++b) {
+      const int comp_len = (ratio > 0) ? ((start_pos[b] + row_cnt[b]) / ratio) : 0;
+      const int ck = (ratio > 0 && comp_len > 0) ? shared_comp_k[b] : 0;
+      aargs.comp_k[b] = ck;
+      aargs.comp_data[b] =
+          (ratio > 0 && comp_len > 0) ? slots[static_cast<size_t>(b)].state->compress_kv[static_cast<size_t>(shared_kv_src_slot)] : nullptr;
+      max_n_topk = std::max(max_n_topk, aargs.win_k[b] + ck);
+    }
+
+    const bool flash = !exact_mode && HD == 512 && (NH % 16) == 0;
+    constexpr int max_split_keys = kDeepseekV41Flash.sliding_window + kDeepseekV41Flash.index_topk;
+
+    if (use_coalesced_bank) {
+      hipLaunchKernelGGL(Dsv41BatchedBuildAttnIdxsKernel, dim3(static_cast<unsigned>(total_rows)), dim3(256), 0, stream,
+                         ws_.shared_topk_raw, std::max(1, g.index_topk), aargs, total_rows, W, max_n_topk,
+                         ws_.attn_idxs);
+      gpu_detail::CheckLaunch("BatchedBuildAttnIdxs");
+
+      if (flash && total_rows <= 4 && max_n_topk >= 256 && max_n_topk <= max_split_keys && NH <= 64 &&
+          gpu_detail::SplitAttentionFloats(total_rows, NH, max_n_topk) <= ws_.exl3_part_a_cap) {
+        gpu_detail::RunBatchedSplitAttention(ws_.q, dead_h_nxt, aargs, simulate_act_quant_, dl.attn_sink, ws_.attn_idxs,
+                                             total_rows, NH, max_n_topk, attn_scale, ws_.exl3_part_a, ws_.attn_o,
+                                             stream);
+      } else if (flash && NH % 32 == 0 && total_rows >= 6 && max_n_topk >= 256 && max_n_topk <= max_split_keys) {
+        hipLaunchKernelGGL(Dsv41BatchedSparseAttnSplitWmmaKernel<32>,
+                           dim3(static_cast<unsigned>(NH / 32), static_cast<unsigned>(total_rows)), dim3(512), 0,
+                           stream, ws_.q, dead_h_nxt, aargs, simulate_act_quant_, dl.attn_sink, ws_.attn_idxs,
+                           max_n_topk, total_rows, NH, HD, attn_scale, 1, ws_.attn_o);
+        gpu_detail::CheckLaunch("BatchedFlash32");
+      } else if (flash) {
+        hipLaunchKernelGGL(Dsv41BatchedSparseAttnSplitWmmaKernel<16>,
+                           dim3(static_cast<unsigned>(NH / 16), static_cast<unsigned>(total_rows)), dim3(256), 0,
+                           stream, ws_.q, dead_h_nxt, aargs, simulate_act_quant_, dl.attn_sink, ws_.attn_idxs,
+                           max_n_topk, total_rows, NH, HD, attn_scale, 1, ws_.attn_o);
+        gpu_detail::CheckLaunch("BatchedFlash16");
+      } else {
+        hipLaunchKernelGGL(Dsv41BatchedSparseAttnSplitKernel, dim3(static_cast<unsigned>(total_rows * NH)), dim3(256),
+                           0, stream, ws_.q, dead_h_nxt, aargs, simulate_act_quant_, dl.attn_sink, ws_.attn_idxs,
+                           max_n_topk, total_rows, NH, HD, attn_scale, 1, ws_.attn_o);
+        gpu_detail::CheckLaunch("BatchedSparseAttnSplit");
+      }
+    } else {
+      for (int b = 0; b < C; ++b) {
+        const int sp = start_pos[b];
+        const int cnt = row_cnt[b];
+        const int wm = static_cast<int>(wargs.win_mode[b]);
+        const int prev_len = wargs.prev_len[b];
+        const int bank_len = aargs.win_bank_len[b];
+        const int wk = aargs.win_k[b];
+        const int ck = aargs.comp_k[b];
+        const int n_topk = wk + ck;
+        float* cur_b = ws_.cur_win_kv + static_cast<size_t>(row_off[b]) * static_cast<size_t>(HD);
+        const float* win_ptr = (wm == 0) ? cur_b : ws_.kv_bank;
+        if (wm == 2 && prev_len > 0) {
+          hipLaunchKernelGGL(Dsv41WindowRingCopyKernel, dim3(static_cast<unsigned>(prev_len)), dim3(256), 0, stream,
+                             wargs.ring[b], sp, prev_len, W, HD, ws_.kv_bank, simulate_act_quant_, nullptr);
+        }
+        hipLaunchKernelGGL(Dsv41WindowRingWriteKernel, dim3(static_cast<unsigned>(cnt)), dim3(256), 0, stream, cur_b, sp,
+                           cnt, W, HD, wargs.ring[b], simulate_act_quant_, nullptr, wargs.steps[b]);
+        if (wm == 1) {
+          hipLaunchKernelGGL(Dsv41WindowRingCopyKernel, dim3(static_cast<unsigned>(W)), dim3(256), 0, stream,
+                             wargs.ring[b], W, W, W, HD, ws_.kv_bank, simulate_act_quant_, nullptr);
+        } else if (wm == 2) {
+          HIP_OK(hipMemcpyAsync(ws_.kv_bank + static_cast<size_t>(prev_len) * static_cast<size_t>(HD), cur_b,
+                                static_cast<size_t>(cnt) * static_cast<size_t>(HD) * sizeof(float),
+                                hipMemcpyDeviceToDevice, stream));
+        }
+        const int* topk_src =
+            (ck > 0) ? (ws_.shared_topk_raw + static_cast<size_t>(row_off[b]) * static_cast<size_t>(std::max(1, g.index_topk)))
+                     : nullptr;
+        hipLaunchKernelGGL(Dsv41BuildAttnIdxsKernel, dim3(static_cast<unsigned>(cnt)), dim3(256), 0, stream, topk_src,
+                           std::max(1, g.index_topk), cnt, sp, W, wm, wk, bank_len, ck, ws_.attn_idxs, nullptr, ratio,
+                           nullptr);
+        const Dsv41KvBank comp_bank(aargs.comp_data[b], simulate_act_quant_);
+        const float* q_b = ws_.q + static_cast<size_t>(row_off[b]) * static_cast<size_t>(NH * HD);
+        float* o_b = ws_.attn_o + static_cast<size_t>(row_off[b]) * static_cast<size_t>(NH * HD);
+        if (flash) {
+          hipLaunchKernelGGL(Dsv41SparseAttnSplitWmmaKernel<16>,
+                             dim3(static_cast<unsigned>(NH / 16), static_cast<unsigned>(cnt)), dim3(256), 0, stream,
+                             q_b, win_ptr, bank_len, comp_bank, dl.attn_sink, ws_.attn_idxs, cnt, NH, HD, n_topk,
+                             attn_scale, 1, o_b, nullptr);
+        } else {
+          hipLaunchKernelGGL(Dsv41SparseAttnSplitKernel, dim3(static_cast<unsigned>(cnt * NH)), dim3(256), 0, stream,
+                             q_b, win_ptr, bank_len, comp_bank, dl.attn_sink, ws_.attn_idxs, cnt, NH, HD, n_topk,
+                             attn_scale, 1, o_b, nullptr);
+        }
+      }
+      gpu_detail::CheckLaunch("BatchedAttnFallback");
+    }
+
+    // 4. Shared inverse RoPE + wo_a + wo_b across all total_rows.
+    hipLaunchKernelGGL(Dsv41RopeAdjacentKernel, dim3(static_cast<unsigned>(total_rows * NH)), dim3(128), 0, stream,
+                       ws_.attn_o, rope_freqs, ws_.d_positions, total_rows, NH, HD, RD, 1, 1);
+    gpu_detail::CheckLaunch("BatchedAttnInvRope");
+    gpu_detail::RunWoAGroupsGpu(dl.wo_a_groups, dl.d_wo_a_groups, dl.wo_a_exl3_k, g, total_rows, exact_mode, ws_.attn_o,
+                                ws_.q, ws_.exl3_part_a, ws_.exl3_part_a_cap, ws_.o_mid, stream, simulate_act_quant_);
+    gpu_detail::RunDeviceLinear(dl.wo_b, ws_.o_mid, total_rows, true, exact_mode, ws_.exl3_xh_a, ws_.exl3_part_a,
+                                ws_.sub_out, stream, ws_.exl3_part_a_cap);
   }
 
   const Dsv41DeviceWeights* w_ = nullptr;

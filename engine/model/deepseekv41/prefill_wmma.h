@@ -203,6 +203,30 @@ __global__ void __launch_bounds__(256) Dsv41PackedReduceKernel(
   }
 }
 
+// Per-row heterogeneous rank count reduction for grouped MoE on mixed-route batches.
+__global__ void __launch_bounds__(256) Dsv41PackedReduceMixedKernel(
+    const uint16_t* __restrict__ values, const float* __restrict__ shared, int rows, int batch_topk,
+    Dsv41RowMoeRouteArgs routes, int row_offset, int dim, float* __restrict__ out) {
+  const int col = 4 * (blockIdx.x * 256 + threadIdx.x);
+  if (col >= dim) return;
+  for (int row = blockIdx.y; row < rows; row += gridDim.y) {
+    if (row_offset + row >= kDsv41MaxBatchRows) continue;
+    const int rk = static_cast<int>(routes.topk[row_offset + row]);
+    float v[4] = {};
+    for (int k = 0; k < rk; ++k) {
+      const auto* src = values + (static_cast<size_t>(row) * batch_topk + k) * dim + col;
+#pragma unroll
+      for (int i = 0; i < 4; ++i) v[i] += Dsv41Bf16BitsToF32(src[i]);
+    }
+    const size_t base = static_cast<size_t>(row) * dim + col;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      if (shared) v[i] += shared[base + i];
+      out[base + i] = Dsv41RoundBf16(v[i]);
+    }
+  }
+}
+
 // The output projection consumes groups of four scalars per lane. Eight
 // neighboring lanes share one FP8 scale. Keep the same E4M3 ties and clamps.
 __device__ __forceinline__ void Dsv41QuantPackGroup(float (&x)[4]) {

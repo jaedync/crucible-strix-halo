@@ -211,6 +211,25 @@ DsparkProposal RunDsv41ProposeDsparkTu(DeepseekV41GpuModel& model, int seed_toke
   return model.ProposeDsparkBlock(seed_token, st, max_drafts, conf_threshold, exact_mode, stream, hint);
 }
 
+std::vector<std::vector<float>> RunDsv41BatchedForwardTu(DeepseekV41GpuModel& model,
+                                                         const std::vector<Dsv41GpuBatchSlot>& slots, bool full_logits,
+                                                         bool exact_mode, hipStream_t stream, HeadScreenHint hint) {
+  return model.BatchedForward(slots, full_logits, exact_mode, stream, hint);
+}
+
+void RunDsv41UpdateDsparkKvBatchedTu(DeepseekV41GpuModel& model, const std::vector<Dsv41GpuDsparkUpdateSlot>& slots,
+                                     bool exact_mode, hipStream_t stream) {
+  model.UpdateDsparkKvBatched(slots, exact_mode, stream);
+}
+
+std::vector<DsparkProposal> RunDsv41ProposeDsparkBatchTu(DeepseekV41GpuModel& model,
+                                                         const std::vector<int>& seed_tokens,
+                                                         const std::vector<const Dsv41DeviceState*>& states,
+                                                         const std::vector<int>& max_drafts, float conf_threshold,
+                                                         bool exact_mode, hipStream_t stream, HeadScreenHint hint) {
+  return model.ProposeDsparkBatch(seed_tokens, states, max_drafts, conf_threshold, exact_mode, stream, hint);
+}
+
 const void* Dsv41KernelTableAnchor() noexcept {
   static const void* const kTable[] = {
       reinterpret_cast<const void*>(&LaunchDsv41RmsNorm),
@@ -233,6 +252,9 @@ const void* Dsv41KernelTableAnchor() noexcept {
       reinterpret_cast<const void*>(&RunDsv41RestoreVerifyStepTu),
       reinterpret_cast<const void*>(&RunDsv41UpdateDsparkKvTu),
       reinterpret_cast<const void*>(&RunDsv41ProposeDsparkTu),
+      reinterpret_cast<const void*>(&RunDsv41BatchedForwardTu),
+      reinterpret_cast<const void*>(&RunDsv41UpdateDsparkKvBatchedTu),
+      reinterpret_cast<const void*>(&RunDsv41ProposeDsparkBatchTu),
   };
   return static_cast<const void*>(kTable);
 }

@@ -204,7 +204,8 @@ pub trait Tokenizer: Send + Sync {
     fn tool_end_id(&self) -> Value {
         Value::Null
     }
-    /// Multi-token tool delimiter sequences (e.g. DeepSeek-V4.1 DSML `<｜DSML｜ calls>` / `</｜DSML｜ calls>`).
+    /// Multi-token tool delimiter prefixes (e.g. DeepSeek-V4.1 DSML `<｜DSML｜ calls` / `</｜DSML｜ calls`,
+    /// omitting trailing `>` so both `>` and BPE-merged `>\n` trigger phase transitions).
     fn tool_start_ids(&self) -> Value {
         Value::Null
     }

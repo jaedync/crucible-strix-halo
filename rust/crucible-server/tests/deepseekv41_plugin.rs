@@ -1231,7 +1231,8 @@ fn deepseekv41_native_tokenizer_loads_without_jinja_and_blocks_control_injection
     // The bare DSML token is not a single-token opening or closing tag.
     assert!(tok.has("tool_start_id") && tok.has("tool_end_id"));
     assert!(tok.tool_start_id().is_null() && tok.tool_end_id().is_null());
-    // Multi-token DSML delimiters (<｜DSML｜ calls> / </｜DSML｜ calls>) are exported via tool_start_ids/tool_end_ids.
+    // Multi-token DSML delimiter prefixes (<｜DSML｜ calls / </｜DSML｜ calls, omitting `>` so both `>` and `>\n` match)
+    // are exported via tool_start_ids/tool_end_ids.
     assert!(tok.has("tool_start_ids") && tok.has("tool_end_ids"));
     let start_ids = tok.tool_start_ids();
     let end_ids = tok.tool_end_ids();
@@ -1251,6 +1252,8 @@ fn deepseekv41_native_tokenizer_loads_without_jinja_and_blocks_control_injection
     assert!(end_list.len() >= 2 && end_list.len() <= 16);
     assert!(start_list.contains(&128_806));
     assert!(end_list.contains(&128_806));
+    assert_eq!(tok.decode(&start_list).unwrap(), CALLS_OPEN.strip_suffix('>').unwrap());
+    assert_eq!(tok.decode(&end_list).unwrap(), CALLS_CLOSE.strip_suffix('>').unwrap());
     assert_ne!(start_list, end_list);
     assert_eq!(family_parsers_for(false, false, false, true), (Flavor::DeepseekV41, THINK_END));
 
@@ -2882,4 +2885,195 @@ fn deepseekv41_live_multimodal_openai_anthropic_and_prefix_cache() {
 
     backend.close().expect("close live vision backend");
     let _ = fs::remove_dir_all(&ckpt);
+}
+
+/// Synthetic DeepSeek-V4.1 BPE tokenizer reproducing the real `DeepSeek-V4.1-Flash-1214` merges:
+/// `<` -> 30, `>` -> 32, `>\n` (`>Ċ`) -> 1018, `</` -> 1718, ` calls` -> 10699, ` invoke` -> 10700,
+/// ` parameter` -> 10701, `｜DSML｜` -> 128825.
+fn synthetic_deepseekv41_bpe_dsml_tokenizer_json() -> String {
+    let mut vocab = Dict::new();
+    let table = gpt2_byte_to_char();
+    // Place '<' (0x3c) at 30 and '>' (0x3e) at 32, keeping all 256 byte tokens unique.
+    let mut next_id = 300i64;
+    for (b, ch) in table.iter().enumerate() {
+        let id = match b as u8 {
+            b'<' => 30,
+            b'>' => 32,
+            _ => {
+                let id = next_id;
+                next_id += 1;
+                id
+            }
+        };
+        vocab.insert(ch.to_string(), Value::Int(id));
+    }
+    // BPE merged tokens matching real DeepSeek-V4.1-Flash-1214 IDs.
+    let merges_and_ids: [(&str, &str, &str, i64); 19] = [
+        (">", "\u{010a}", ">\u{010a}", 1018),
+        ("<", "/", "</", 1718),
+        ("\u{0120}", "c", "\u{0120}c", 10690),
+        ("\u{0120}c", "a", "\u{0120}ca", 10691),
+        ("\u{0120}ca", "l", "\u{0120}cal", 10692),
+        ("\u{0120}cal", "l", "\u{0120}call", 10693),
+        ("\u{0120}call", "s", "\u{0120}calls", 10699),
+        ("\u{0120}", "i", "\u{0120}i", 10694),
+        ("\u{0120}i", "n", "\u{0120}in", 10695),
+        ("\u{0120}in", "v", "\u{0120}inv", 10696),
+        ("\u{0120}inv", "o", "\u{0120}invo", 10697),
+        ("\u{0120}invo", "k", "\u{0120}invok", 10698),
+        ("\u{0120}invok", "e", "\u{0120}invoke", 10700),
+        ("\u{0120}", "p", "\u{0120}p", 10710),
+        ("\u{0120}p", "a", "\u{0120}pa", 10711),
+        ("\u{0120}pa", "r", "\u{0120}par", 10712),
+        ("\u{0120}par", "a", "\u{0120}para", 10713),
+        ("\u{0120}para", "m", "\u{0120}param", 10714),
+        ("\u{0120}param", "s", "\u{0120}params", 10701),
+    ];
+    let mut merges = Vec::new();
+    for (a, b, merged, id) in merges_and_ids {
+        vocab.insert(merged.to_string(), Value::Int(id));
+        merges.push(Value::List(vec![Value::str(a), Value::str(b)]));
+    }
+    let added: [(&str, i64, bool, bool); 11] = [
+        (BOS, 0, false, true),
+        (EOS, 1, false, true),
+        (PAD, 2, false, true),
+        (THINK_OPEN, 128_798, true, false),
+        (THINK_END, 128_799, true, false),
+        (SYSTEM, 128_801, true, false),
+        (USER, 128_802, true, false),
+        (ASSISTANT, 128_803, true, false),
+        (DSML, 128_825, true, false),
+        (REMINDER, 128_810, true, false),
+        (IMAGE, 128_815, false, true),
+    ];
+    let mut added_list = Vec::new();
+    for (content, id, normalized, special) in added {
+        vocab.insert(content.to_string(), Value::Int(id));
+        let mut entry = Dict::new();
+        entry.insert("id".into(), Value::Int(id));
+        entry.insert("content".into(), Value::str(content));
+        entry.insert("single_word".into(), Value::Bool(false));
+        entry.insert("lstrip".into(), Value::Bool(false));
+        entry.insert("rstrip".into(), Value::Bool(false));
+        entry.insert("normalized".into(), Value::Bool(normalized));
+        entry.insert("special".into(), Value::Bool(special));
+        added_list.push(Value::Dict(entry));
+    }
+    let bl = Value::Dict(crucible_server::dict! {
+        "type" => "ByteLevel",
+        "add_prefix_space" => false,
+        "trim_offsets" => true,
+        "use_regex" => false
+    });
+    let root = Value::Dict(crucible_server::dict! {
+        "version" => "1.0",
+        "truncation" => Value::Null,
+        "padding" => Value::Null,
+        "added_tokens" => Value::List(added_list),
+        "normalizer" => Value::Null,
+        "pre_tokenizer" => bl.clone(),
+        "post_processor" => Value::Null,
+        "decoder" => bl,
+        "model" => Value::Dict(crucible_server::dict! {
+            "type" => "BPE",
+            "dropout" => Value::Null,
+            "unk_token" => Value::Null,
+            "continuing_subword_prefix" => Value::Null,
+            "end_of_word_suffix" => Value::Null,
+            "fuse_unk" => false,
+            "byte_fallback" => false,
+            "vocab" => Value::Dict(vocab),
+            "merges" => Value::List(merges)
+        })
+    });
+    pyjson::dumps(&root)
+}
+
+/// Regression: live DeepSeek-V4.1-Flash BPE merges `">\n"` into token 1018 (`>Ċ`), turning
+/// `<｜DSML｜ calls>\n` into `[30, 128825, 10699, 1018]` instead of `[30, 128825, 10699, 32]`.
+/// `tool_start_ids`/`tool_end_ids` must strip the trailing `>` so both `>` (32) and `>\n` (1018)
+/// enter and exit tool phase without colliding with `<｜DSML｜ invoke>` or `<｜DSML｜ params>`.
+#[test]
+fn deepseekv41_dsml_tool_delimiters_match_merged_gt_newline_token() {
+    let dir = scratch("dsml-gt-nl");
+    fs::write(dir.join("config.json"), deepseek_v41_flash_config_json()).unwrap();
+    fs::write(dir.join("tokenizer.json"), synthetic_deepseekv41_bpe_dsml_tokenizer_json()).unwrap();
+
+    let tok = NativeTokenizer::load(&dir, "text").expect("load bpe deepseekv41 tokenizer");
+    let raw_tok = crucible_chat::deepseekv41::DeepseekV41Tokenizer::load(&dir).unwrap();
+    let ints = |v: Value| -> Vec<i64> {
+        v.as_list()
+            .expect("list")
+            .iter()
+            .map(|x| match x {
+                Value::Int(i) => *i,
+                other => panic!("expected int, got {other:?}"),
+            })
+            .collect()
+    };
+    let start_seq = ints(tok.tool_start_ids());
+    let end_seq = ints(tok.tool_end_ids());
+    assert_eq!(start_seq, vec![30, 128_825, 10_699]);
+    assert_eq!(end_seq, vec![1718, 128_825, 10_699]);
+
+    // Confirm real BPE sequences for bare `>` (32) and merged `>\n` (1018) plus `<｜DSML｜ invoke>`.
+    let open_bare: Vec<i64> =
+        raw_tok.tokenize_segment(CALLS_OPEN, true).unwrap().into_iter().map(i64::from).collect();
+    let open_nl: Vec<i64> =
+        raw_tok.tokenize_segment(&format!("{CALLS_OPEN}\n"), true).unwrap().into_iter().map(i64::from).collect();
+    let close_bare: Vec<i64> =
+        raw_tok.tokenize_segment(CALLS_CLOSE, true).unwrap().into_iter().map(i64::from).collect();
+    let close_nl: Vec<i64> =
+        raw_tok.tokenize_segment(&format!("{CALLS_CLOSE}\n"), true).unwrap().into_iter().map(i64::from).collect();
+    let invoke_open: Vec<i64> =
+        raw_tok.tokenize_segment(&format!("<{DSML} invoke>\n"), true).unwrap().into_iter().map(i64::from).collect();
+    let invoke_close: Vec<i64> =
+        raw_tok.tokenize_segment(&format!("</{DSML} invoke>\n"), true).unwrap().into_iter().map(i64::from).collect();
+    assert_eq!(open_bare, vec![30, 128_825, 10_699, 32]);
+    assert_eq!(open_nl, vec![30, 128_825, 10_699, 1018]);
+    assert_eq!(close_bare, vec![1718, 128_825, 10_699, 32]);
+    assert_eq!(close_nl, vec![1718, 128_825, 10_699, 1018]);
+    assert_eq!(invoke_open, vec![30, 128_825, 10_700, 1018]);
+    assert_eq!(invoke_close, vec![1718, 128_825, 10_700, 1018]);
+
+    // Exercise count_token_seqs across:
+    // 1. `<｜DSML｜ invoke>\n` in answer must NOT trigger tool phase.
+    // 2. `<｜DSML｜ calls>\n` (1018) MUST enter tool phase, `</｜DSML｜ invoke>\n` stays in tool phase,
+    //    `</｜DSML｜ calls>\n` (1018) MUST exit tool phase.
+    // 3. `<｜DSML｜ calls>` (32) MUST enter tool phase and `</｜DSML｜ calls>` (32) MUST exit tool phase.
+    for (open_toks, close_toks) in [(&open_nl, &close_nl), (&open_bare, &close_bare)] {
+        let mut turn = Dict::new();
+        turn.insert("think_open".into(), Value::Bool(false));
+        let mut matched = 0usize;
+        for &id in &invoke_open {
+            crucible_server::sched::lines::count_token_seqs(&mut turn, id, 128_799, &start_seq, &end_seq, &mut matched);
+        }
+        assert!(
+            !turn.get("in_tool").is_some_and(Value::truthy),
+            "<｜DSML｜ invoke> must not spuriously enter tool phase"
+        );
+        assert_eq!(int_of(turn.get("tool_tokens")), None);
+
+        for &id in open_toks {
+            crucible_server::sched::lines::count_token_seqs(&mut turn, id, 128_799, &start_seq, &end_seq, &mut matched);
+        }
+        assert!(turn.get("in_tool").is_some_and(Value::truthy), "open {open_toks:?} must enter tool phase");
+
+        for &id in &invoke_close {
+            crucible_server::sched::lines::count_token_seqs(&mut turn, id, 128_799, &start_seq, &end_seq, &mut matched);
+        }
+        assert!(
+            turn.get("in_tool").is_some_and(Value::truthy),
+            "</｜DSML｜ invoke> must not spuriously exit tool phase"
+        );
+
+        for &id in close_toks {
+            crucible_server::sched::lines::count_token_seqs(&mut turn, id, 128_799, &start_seq, &end_seq, &mut matched);
+        }
+        assert!(!turn.get("in_tool").is_some_and(Value::truthy), "close {close_toks:?} must exit tool phase");
+        assert!(int_of(turn.get("tool_tokens")).unwrap_or(0) >= 8);
+    }
+
+    let _ = fs::remove_dir_all(&dir);
 }

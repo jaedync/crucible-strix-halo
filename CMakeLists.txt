@@ -193,6 +193,12 @@ target_link_libraries(glm5next_vision_ref_test PRIVATE crucible_host Threads::Th
 target_compile_options(glm5next_vision_ref_test PRIVATE -O2 -UNDEBUG)
 add_test(NAME glm5next_vision_ref_test COMMAND glm5next_vision_ref_test)
 
+add_executable(glm5next_vision_cache_test tests/glm5next/test_glm5next_vision_cache.cc)
+target_include_directories(glm5next_vision_cache_test PRIVATE "${CMAKE_SOURCE_DIR}")
+target_link_libraries(glm5next_vision_cache_test PRIVATE crucible_host Threads::Threads)
+target_compile_options(glm5next_vision_cache_test PRIVATE -O2 -UNDEBUG)
+add_test(NAME glm5next_vision_cache_test COMMAND glm5next_vision_cache_test)
+
 add_executable(glm5next_pack_reader_test tests/glm5next/test_glm5next_pack_reader.cc)
 target_include_directories(glm5next_pack_reader_test PRIVATE "${CMAKE_SOURCE_DIR}")
 target_link_libraries(glm5next_pack_reader_test PRIVATE crucible_host Threads::Threads)
@@ -229,6 +235,12 @@ target_include_directories(deepseekv41_dspark_test PRIVATE "${CMAKE_SOURCE_DIR}"
 target_link_libraries(deepseekv41_dspark_test PRIVATE crucible_host crucible_constraint Threads::Threads)
 target_compile_options(deepseekv41_dspark_test PRIVATE -O2 -UNDEBUG)
 add_test(NAME deepseekv41_dspark_test COMMAND deepseekv41_dspark_test)
+
+add_executable(deepseekv41_batched_test tests/deepseekv41/test_deepseekv41_batched.cc)
+target_include_directories(deepseekv41_batched_test PRIVATE "${CMAKE_SOURCE_DIR}")
+target_link_libraries(deepseekv41_batched_test PRIVATE crucible_host crucible_constraint Threads::Threads)
+target_compile_options(deepseekv41_batched_test PRIVATE -O2 -UNDEBUG)
+add_test(NAME deepseekv41_batched_test COMMAND deepseekv41_batched_test)
 
 add_executable(deepseekv41_prefix_cache_test tests/deepseekv41/test_deepseekv41_prefix_cache.cc)
 target_include_directories(deepseekv41_prefix_cache_test PRIVATE "${CMAKE_SOURCE_DIR}")
@@ -691,6 +703,27 @@ add_custom_command(
 )
 add_custom_target(crucible_plugin_glm5next DEPENDS "${CRUCIBLE_PLUGIN_GLM5NEXT_SO}")
 
+add_hip_tu(test_glm5next_vision_cache_gpu_obj tests/glm5next/test_glm5next_vision_cache_gpu.hip TEST_GLM5NEXT_VISION_CACHE_GPU_OBJ)
+set(TEST_GLM5NEXT_VISION_CACHE_GPU_BIN "${CMAKE_BINARY_DIR}/bin/test_glm5next_vision_cache_gpu")
+add_custom_command(
+  OUTPUT "${TEST_GLM5NEXT_VISION_CACHE_GPU_BIN}"
+  COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/bin"
+  COMMAND "${HIPCC}" --offload-arch=${GPU_ARCH} --rocm-path=${ROCM_PATH}
+          "${TEST_GLM5NEXT_VISION_CACHE_GPU_OBJ}"
+          "${GLM5NEXT_FFI_OBJ}"
+          "${GLM5NEXT_KERNELS_OBJ}"
+          -Wl,--start-group
+          "$<TARGET_FILE:crucible_host>"
+          -Wl,--end-group
+          ${CRUCIBLE_LINK_RPATH} -pthread
+          -o "${TEST_GLM5NEXT_VISION_CACHE_GPU_BIN}"
+  DEPENDS test_glm5next_vision_cache_gpu_obj crucible_glm5next_ffi crucible_glm5next_kernels crucible_host
+          "${TEST_GLM5NEXT_VISION_CACHE_GPU_OBJ}" "${GLM5NEXT_FFI_OBJ}" "${GLM5NEXT_KERNELS_OBJ}"
+  COMMENT "LINK ${TEST_GLM5NEXT_VISION_CACHE_GPU_BIN}"
+  COMMAND_EXPAND_LISTS
+)
+add_custom_target(test_glm5next_vision_cache_gpu DEPENDS "${TEST_GLM5NEXT_VISION_CACHE_GPU_BIN}")
+
 # ---------------------------------------------------------------------------
 # 8. DeepSeek-V4.1-Flash (deepseek_v41) per-family dynamic engine plugin:
 #    - crucible_plugin_deepseekv41: lib/libcrucible_deepseekv41.so (HIP gfx1151, independent of engine.hip)
@@ -798,3 +831,24 @@ add_custom_command(
   COMMAND_EXPAND_LISTS
 )
 add_custom_target(test_deepseekv41_e2e_synthetic DEPENDS "${TEST_DEEPSEEKV41_E2E_SYNTH_BIN}")
+
+add_hip_tu(test_deepseekv41_batched_gpu_obj tests/deepseekv41/test_deepseekv41_batched_gpu.hip TEST_DSV41_BATCHED_GPU_OBJ)
+set(TEST_DEEPSEEKV41_BATCHED_GPU_BIN "${CMAKE_BINARY_DIR}/bin/test_deepseekv41_batched_gpu")
+add_custom_command(
+  OUTPUT "${TEST_DEEPSEEKV41_BATCHED_GPU_BIN}"
+  COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/bin"
+  COMMAND "${HIPCC}" --offload-arch=${GPU_ARCH} --rocm-path=${ROCM_PATH}
+          "${TEST_DSV41_BATCHED_GPU_OBJ}"
+          "${DEEPSEEKV41_KERNELS_OBJ}"
+          "${DEEPSEEKV41_VISION_KERNELS_OBJ}"
+          -Wl,--start-group
+          "$<TARGET_FILE:crucible_host>"
+          -Wl,--end-group
+          ${CRUCIBLE_LINK_RPATH} -ldl -pthread
+          -o "${TEST_DEEPSEEKV41_BATCHED_GPU_BIN}"
+  DEPENDS test_deepseekv41_batched_gpu_obj crucible_deepseekv41_kernels crucible_deepseekv41_vision_kernels crucible_host
+          "${TEST_DSV41_BATCHED_GPU_OBJ}" "${DEEPSEEKV41_KERNELS_OBJ}" "${DEEPSEEKV41_VISION_KERNELS_OBJ}"
+  COMMENT "LINK ${TEST_DEEPSEEKV41_BATCHED_GPU_BIN}"
+  COMMAND_EXPAND_LISTS
+)
+add_custom_target(test_deepseekv41_batched_gpu DEPENDS "${TEST_DEEPSEEKV41_BATCHED_GPU_BIN}")

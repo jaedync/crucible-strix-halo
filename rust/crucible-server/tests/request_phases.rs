@@ -299,6 +299,30 @@ fn tokenizer_overrides_family_defaults_and_inkling_shares_the_end_marker() {
     ids.extend([60, 47, 128_806, 100, 62]); // full DSML close -> back in output
     let j_closed = build_job(&ds, &ids, &after_false, &ds_opts).unwrap();
     assert!(!j_closed.payload.contains_key("in_tool_call"));
+
+    // DeepSeek-V4.1 BPE `">\n"` (1018) regression: 3-token prefixes [30, 128825, 10699] / [1718, 128825, 10699]
+    // trigger in_tool_call for both `>` (32) and merged `>\n` (1018), while `<｜DSML｜ invoke>` (10700) does not.
+    let bpe_opts = SubmitOptions::from_dict(&dict! {
+        "think_end_id" => 128_799,
+        "tool_start_id" => Value::Null,
+        "tool_end_id" => Value::Null,
+        "tool_start_ids" => vec![Value::Int(30), Value::Int(128_825), Value::Int(10_699)],
+        "tool_end_ids" => vec![Value::Int(1718), Value::Int(128_825), Value::Int(10_699)],
+    });
+    for tail in [1018_i64, 32_i64] {
+        let mut seq = vec![10, 11, 128_799, 30, 128_825, 10_700, tail];
+        let j_inv = build_job(&ds, &seq, &after_false, &bpe_opts).unwrap();
+        assert!(!j_inv.payload.contains_key("in_tool_call"));
+        seq.extend([30, 128_825, 10_699, tail]);
+        let j_in = build_job(&ds, &seq, &after_false, &bpe_opts).unwrap();
+        check(&j_in.payload, "in_tool_call", "1");
+        seq.extend([1718, 128_825, 10_700, tail]);
+        let j_still_in = build_job(&ds, &seq, &after_false, &bpe_opts).unwrap();
+        check(&j_still_in.payload, "in_tool_call", "1");
+        seq.extend([1718, 128_825, 10_699, tail]);
+        let j_out = build_job(&ds, &seq, &after_false, &bpe_opts).unwrap();
+        assert!(!j_out.payload.contains_key("in_tool_call"));
+    }
 }
 
 #[test]
