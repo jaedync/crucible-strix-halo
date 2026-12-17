@@ -84,7 +84,7 @@ static bool ExtractIntField(const std::string& json, const std::string& key, int
 
 int main(int argc, char** argv) {
   if (argc < 2) {
-    std::fprintf(stderr, "usage: %s <path/to/libcrucible_deepseekv41.so>\n", argv[0]);
+    std::fprintf(stderr, "usage: %s <path/to/libcrucible_deepseekv41.so> [--rexl3]\n", argv[0]);
     return 2;
   }
   const std::string so_path = argv[1];
@@ -96,6 +96,10 @@ int main(int argc, char** argv) {
 
   test_util::SyntheticCkptOptions opt;
   opt.use_exl3 = true;
+  if (argc == 3 && std::string_view(argv[2]) == "--rexl3") {
+    opt.rexl3 = opt.split_engram = true;
+    std::puts("  SAGE REXL3: block FP8, unsplit wo_a, mixed EXL3 and DSpark");
+  }
   opt.expert_k = 15;
   opt.shared_k = 2;
   opt.attn_k = 4;

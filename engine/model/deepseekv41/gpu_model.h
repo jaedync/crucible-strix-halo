@@ -423,8 +423,17 @@ inline void DispatchFastMoe(int k, F&& launch, Args... args) {
     case 2: return launch.template operator()<2>(args...);
     case 25: return launch.template operator()<25>(args...);
     case 3: return launch.template operator()<3>(args...);
+    case 35: return launch.template operator()<35>(args...);
+    case 4: return launch.template operator()<4>(args...);
     default: throw std::invalid_argument("deepseek_v41 gpu: unsupported fused MoE width");
   }
+}
+
+// The GEMVs already partition their writes by the slot's actual projection width.
+// Dispatch only widths present in this layer. Never copy active routes to the CPU.
+template <class F>
+inline void DispatchFastMoe(Dsv41MoeWidths widths, bool down, F&& launch) {
+  widths.Each(down, [&](int k) { DispatchFastMoe(k, launch); });
 }
 
 inline void RunGroupedMoe(Dsv41MoeWidths widths, const Dsv41DeviceExpert* experts, int n_experts, int slots, int topk,
@@ -437,7 +446,7 @@ inline void RunGroupedMoe(Dsv41MoeWidths widths, const Dsv41DeviceExpert* expert
   auto project = [&](int kind, const __half* x, int cols, float* dst) {
     const dim3 grid(cols / 128, capacity);
     auto launch = [&]<int K>() {
-      if constexpr (Dsv41MoeWidths::FastWidth(K)) {
+      if constexpr (K == 0 || Dsv41MoeWidths::FastWidth(K)) {
         // Most experts have short lists even at 2K. Keep those waves on the
         // low-register kernel and reuse weights across 128 rows for busy lists.
         if (height == 128) {
@@ -449,6 +458,11 @@ inline void RunGroupedMoe(Dsv41MoeWidths widths, const Dsv41DeviceExpert* expert
       hipLaunchKernelGGL(Dsv41RouteProjectKernel<K>, grid, dim3(128), 0, stream, experts, ws.moe_wmma_buckets,
                          ws.moe_wmma_order, x, slots, kind, dst);
     };
+    if (widths.Mixed()) {
+      launch.template operator()<0>();
+      CheckLaunch("MixedRouteProject");
+      return;
+    }
     switch (kind == 2 ? widths.down : widths.gate_up) {
       case 1: launch.template operator()<1>(); break;
       case 15: launch.template operator()<15>(); break;
@@ -734,9 +748,6 @@ inline void RunVerifyMoe(Dsv41MoeWidths widths, const Dsv41DeviceExpert* experts
                          ws.moe_wmma_order, ws.moe_topk_ids, slots, ws.exl3_xh_a, xb, in, out, down,
                          ws.exl3_part_a, down ? nullptr : ws.exl3_part_b);
       CheckLaunch("MoeDecodeSplit");
-      hipLaunchKernelGGL(Dsv41MoeExl3OutTransformKernel, dim3((slots * (out / 128) + 7) / 8), dim3(256), 0, stream,
-                         experts, ws.moe_topk_ids, ws.exl3_part_a, down ? nullptr : ws.exl3_part_b, slots, out,
-                         down ? 2 : 4, down, 1, a, b);
     } else {
       const int blocks = std::min(512, slots * (down ? 1 : 2) * (out / 128));
       hipLaunchKernelGGL((Dsv41VerifyExpertKernel<K, false>), dim3(blocks), dim3(256), 0, stream, experts, routes,
@@ -747,11 +758,22 @@ inline void RunVerifyMoe(Dsv41MoeWidths widths, const Dsv41DeviceExpert* experts
   hipLaunchKernelGGL(Dsv41MoeExl3InTransformKernel, dim3((slots * (H / 128) + 7) / 8), dim3(256), 0, stream,
                      experts, ws.moe_topk_ids, src, slots, topk, H, 0, ws.exl3_xh_a, ws.exl3_xh_b);
   CheckLaunch("MoeInput");
-  DispatchFastMoe(widths.gate_up, project, false);
+  // Split partials from every bucket must be ready before the single output transform.
+  auto project_all = [&](bool down) {
+    widths.Each(down, [&](int k) { DispatchFastMoe(k, project, down); });
+    if (split) {
+      const int out = down ? H : I;
+      hipLaunchKernelGGL(Dsv41MoeExl3OutTransformKernel, dim3((slots * (out / 128) + 7) / 8), dim3(256), 0, stream,
+                         experts, ws.moe_topk_ids, ws.exl3_part_a, down ? nullptr : ws.exl3_part_b, slots, out,
+                         down ? 2 : 4, down, 1, down ? ws.moe_exp_out : ws.moe_gate, down ? nullptr : ws.moe_up);
+      CheckLaunch("MoeSplitOutput");
+    }
+  };
+  project_all(false);
   hipLaunchKernelGGL(Dsv41VerifySwiGluKernel, dim3((slots * (I / 128) + 7) / 8), dim3(256), 0, stream,
                      experts, ws.moe_topk_ids, ws.moe_gate, ws.moe_up, ws.moe_topk_w, slots, I, limit, 1, ws.exl3_xh_a);
   CheckLaunch("MoeSwiGluInput");
-  DispatchFastMoe(widths.down, project, true);
+  project_all(true);
 }
 
 // Executes routed + shared MoE sublayer on GPU.
@@ -890,7 +912,7 @@ inline void RunDeviceMoeSublayer(const Dsv41DeviceLinear& gate_proj, const float
           }
           const dim3 g_up(static_cast<unsigned>(n_groups), static_cast<unsigned>(2 * s_up),
                           static_cast<unsigned>(total_slots));
-          DispatchFastMoe(widths.gate_up, [&]<int K>() {
+          DispatchFastMoe(widths, false, [&]<int K>() {
             hipLaunchKernelGGL(Dsv41MoeFastGemvMultiKernel<K>, g_up, dim3(256), 0, stream, d_experts, d_small_buckets,
                                d_small_n_unique, total_slots, ws.exl3_xh_a, ws.exl3_xh_b, H, I, s_up, /*is_down=*/0,
                                ws.exl3_part_a, ws.exl3_part_b);
@@ -906,7 +928,7 @@ inline void RunDeviceMoeSublayer(const Dsv41DeviceLinear& gate_proj, const float
           }
           const dim3 g_up(static_cast<unsigned>(n_groups), static_cast<unsigned>(2 * s_up),
                           static_cast<unsigned>(total_slots));
-          DispatchFastMoe(widths.gate_up, [&]<int K>() {
+          DispatchFastMoe(widths, false, [&]<int K>() {
             hipLaunchKernelGGL(Dsv41MoeFastGemvR1Kernel<K>, g_up, dim3(256), 0, stream, d_experts, ws.moe_topk_ids,
                                total_slots, ws.exl3_xh_a, ws.exl3_xh_b, H, I, s_up, /*is_down=*/0, ws.exl3_part_a,
                                ws.exl3_part_b);
@@ -979,7 +1001,7 @@ inline void RunDeviceMoeSublayer(const Dsv41DeviceLinear& gate_proj, const float
         const int n_chunks = I >> 7;
         if (use_small_multi) {
           const dim3 g_dn(static_cast<unsigned>(n_groups), 1u, static_cast<unsigned>(total_slots));
-          DispatchFastMoe(widths.down, [&]<int K>() {
+          DispatchFastMoe(widths, true, [&]<int K>() {
             hipLaunchKernelGGL(Dsv41MoeFastGemvMultiKernel<K>, g_dn, dim3(256), 0, stream, d_experts, d_small_buckets,
                                d_small_n_unique, total_slots, ws.exl3_xh_a, nullptr, I, H, 1, /*is_down=*/1,
                                ws.exl3_part_a, nullptr);
@@ -996,7 +1018,7 @@ inline void RunDeviceMoeSublayer(const Dsv41DeviceLinear& gate_proj, const float
           }
           const dim3 g_dn(static_cast<unsigned>(n_groups), static_cast<unsigned>(s_dn),
                           static_cast<unsigned>(total_slots));
-          DispatchFastMoe(widths.down, [&]<int K>() {
+          DispatchFastMoe(widths, true, [&]<int K>() {
             hipLaunchKernelGGL(Dsv41MoeFastGemvR1Kernel<K>, g_dn, dim3(256), 0, stream, d_experts, ws.moe_topk_ids,
                                total_slots, ws.exl3_xh_a, nullptr, I, H, s_dn, /*is_down=*/1, ws.exl3_part_a, nullptr);
           });
@@ -1221,8 +1243,8 @@ class DeepseekV41GpuModel {
     prof_.Init();
     static_assert(Dsv41HeadScreen::Bytes() == 186250496, "Update the DeepSeek UMA admission budget");
     if (crucible::HeadScreenFromEnv()) screen_.Init(w_->head);
-    // Mixed experts and grouped prefill copy routes to the host. Capturing
-    // either would invalidate the stream. The target supports ratios 1 and 2.
+    // Only layers that mix dense and EXL3 experts copy routes to the host.
+    // Different EXL3 widths in the same layer keep the route IDs on the GPU.
     const auto homogeneous = [](const auto& layer) { return layer.all_experts_dense || layer.all_experts_exl3; };
     graphs_.target_safe = std::all_of(w_->layers.begin(), w_->layers.end(), [&](const auto& layer) {
       return homogeneous(layer) && layer.compress_ratio <= 2;

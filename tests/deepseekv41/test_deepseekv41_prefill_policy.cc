@@ -2,10 +2,13 @@
 // cover every K=5 and K=6 dense projection of the 1214 pack, and CRUCIBLE_EXACT=1 must keep the GEMV order.
 #include "../../engine/model/deepseekv41/geometry.h"
 #include "../../engine/model/deepseekv41/prefill_policy.h"
+#include "../../engine/model/deepseekv41/moe_widths.h"
 
 #include <cstdint>
 #include <cstdio>
 #include <random>
+#include <set>
+#include <vector>
 
 using namespace crucible::deepseekv41;
 
@@ -115,7 +118,40 @@ static void TestRouteHeight() {
   }
 }
 
+static void TestMixedWidths() {
+  struct Mat { int exl3_k; };
+  struct Expert { Mat w1, w2, w3; };
+  constexpr int codes[] = {1, 15, 2, 25, 3, 35, 4};
+  std::mt19937 rng(89);
+  std::vector<Expert> experts;
+  CHECK(!Dsv41MoeWidths::Detect(experts).Grouped());
+  for (int up : codes) for (int down : codes) {
+    experts.assign(384, Expert{{up}, {down}, {up}});
+    auto uniform = Dsv41MoeWidths::Detect(experts);
+    CHECK(!uniform.Mixed() && uniform.Grouped() && uniform.gate_up == up && uniform.down == down);
+    for (int i = 0; i < 10; ++i) {
+      experts[rng() % experts.size()] = {{codes[rng() % 7]}, {codes[rng() % 7]}, {codes[rng() % 7]}};
+      const auto widths = Dsv41MoeWidths::Detect(experts);
+      CHECK(widths.Fast() && widths.Grouped());
+      for (bool is_down : {false, true}) {
+        std::set<int> want, seen;
+        for (const auto& ex : experts) {
+          want.insert(is_down ? ex.w2.exl3_k : ex.w1.exl3_k);
+          if (!is_down) want.insert(ex.w3.exl3_k);
+        }
+        widths.Each(is_down, [&](int k) { CHECK(seen.insert(k).second); });
+        CHECK(want == seen);
+      }
+    }
+  }
+  experts.front().w1.exl3_k = 6;
+  CHECK(!Dsv41MoeWidths::Detect(experts).Grouped());
+  experts.front().w1.exl3_k = -2;
+  CHECK(!Dsv41MoeWidths::Detect(experts).Fast());
+}
+
 int main() {
+  TestMixedWidths();
   TestPackedWidths();
   TestFlashProjections();
   TestShapeLimits();

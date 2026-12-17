@@ -33,6 +33,14 @@
 namespace fs = std::filesystem;
 using namespace crucible::deepseekv41;
 
+// The standalone test owns gpu_model.h. Link the vision TU without a second copy of the model kernels.
+namespace crucible::deepseekv41 {
+void RunDsv41DeviceLinearTu(const Dsv41DeviceLinear& lin, const float* src, int rows, bool round, bool exact,
+                            __half* xh, float* part, float* dst, hipStream_t stream, size_t cap) {
+  gpu_detail::RunDeviceLinear(lin, src, rows, round, exact, xh, part, dst, stream, cap);
+}
+}  // namespace crucible::deepseekv41
+
 // Check both sides of the signed offset limit without allocating an 8 GiB query tensor.
 static_assert(Dsv41SparseHeadOffset(65535, 64, 63, 512) == (size_t{1} << 31) - 512);
 static_assert(Dsv41SparseHeadOffset(65536, 64, 0, 512) == (size_t{1} << 31));
@@ -1851,7 +1859,7 @@ static void TestRoutedWidths(HostExpert h, const Layer& layer, const DeepseekV41
   CHECK(widths.gate_up == h.w1.exl3_k && widths.down == h.w2.exl3_k && widths.Fast());
   auto mixed = layer.experts;
   mixed.back().w3.exl3_k = 4;
-  CHECK(!Dsv41MoeWidths::Detect(mixed).Grouped());
+  CHECK(Dsv41MoeWidths::Detect(mixed).Grouped() && Dsv41MoeWidths::Detect(mixed).Fast());
   mixed = layer.experts;
   mixed.back().w2.exl3_k = 6;
   CHECK(!Dsv41MoeWidths::Detect(mixed).Grouped());

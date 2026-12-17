@@ -24,6 +24,7 @@
 #include "config.h"
 #include "engram_reader.h"
 #include "stream_loader.h"
+#include "moe_widths.h"
 
 namespace crucible::deepseekv41 {
 
@@ -111,25 +112,6 @@ struct Dsv41DeviceExpert {
   Dsv41DeviceLinear w1;
   Dsv41DeviceLinear w2;
   Dsv41DeviceLinear w3;
-};
-
-// One launch covers every routed expert, but the two projections need not share a width.
-struct Dsv41MoeWidths {
-  int gate_up = 0;
-  int down = 0;
-
-  static constexpr bool FastWidth(int k) { return k == 1 || k == 15 || k == 2 || k == 25 || k == 3; }
-  bool Fast() const { return FastWidth(gate_up) && FastWidth(down); }
-  bool Grouped() const { return gate_up > 0 && down > 0; }
-
-  static Dsv41MoeWidths Detect(const std::vector<Dsv41DeviceExpert>& experts) {
-    if (experts.empty()) return {};
-    const Dsv41MoeWidths k{experts.front().w1.exl3_k, experts.front().w2.exl3_k};
-    for (const auto& ex : experts) {
-      if (ex.w1.exl3_k != k.gate_up || ex.w3.exl3_k != k.gate_up || ex.w2.exl3_k != k.down) return {};
-    }
-    return k;
-  }
 };
 
 struct Dsv41DeviceCompressor {

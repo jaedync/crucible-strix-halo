@@ -3003,7 +3003,7 @@ Dsv41MoeGroupSmallRowsKernel(const int* __restrict__ ids, int total_slots, Dsv41
 }
 
 #if defined(__HIP_DEVICE_COMPILE__)
-// Eight consecutive tiles span 2..6 cache lines. Load whole lines without
+// Eight consecutive tiles span 2..8 cache lines. Load whole lines without
 // crossing the end of a split, including the odd line of a half-bit width.
 template <int K>
 struct Dsv41MoeChunk {
@@ -3011,21 +3011,25 @@ struct Dsv41MoeChunk {
   static constexpr int lines = 8 * crucible::TileDwords(K) / 32;
   using Pair = uint32_t __attribute__((ext_vector_type(2)));
   using Quad = uint32_t __attribute__((ext_vector_type(4)));
-  Quad first;
+  Quad first, second;
   Pair pair;
   uint32_t tail;
 
   __device__ __forceinline__ void Load(__amdgpu_buffer_rsrc_t rs, int lane, int chunk) {
     const int offset = chunk * lines * 128;
     if constexpr (lines >= 4) first = __builtin_amdgcn_raw_buffer_load_b128(rs, lane * 16, offset, kDsv41StreamOnceAux);
-    if constexpr (lines < 4 || lines == 6)
-      pair = __builtin_amdgcn_raw_buffer_load_b64(rs, (lines == 6 ? 512 : 0) + lane * 8, offset, kDsv41StreamOnceAux);
+    if constexpr (lines == 8)
+      second = __builtin_amdgcn_raw_buffer_load_b128(rs, 512 + lane * 16, offset, kDsv41StreamOnceAux);
+    if constexpr (lines < 4 || lines == 6 || lines == 7)
+      pair = __builtin_amdgcn_raw_buffer_load_b64(rs, (lines >= 6 ? 512 : 0) + lane * 8, offset, kDsv41StreamOnceAux);
     if constexpr (lines % 2) tail = __builtin_amdgcn_raw_buffer_load_b32(rs, (lines - 1) * 128 + lane * 4, offset, kDsv41StreamOnceAux);
   }
 
   __device__ __forceinline__ void Store(uint32_t* dst, int lane) const {
     if constexpr (lines >= 4) reinterpret_cast<Quad*>(dst)[lane] = first;
-    if constexpr (lines < 4 || lines == 6) reinterpret_cast<Pair*>(dst)[(lines == 6 ? 64 : 0) + lane] = pair;
+    if constexpr (lines == 8) reinterpret_cast<Quad*>(dst)[32 + lane] = second;
+    if constexpr (lines < 4 || lines == 6 || lines == 7)
+      reinterpret_cast<Pair*>(dst)[(lines >= 6 ? 64 : 0) + lane] = pair;
     if constexpr (lines % 2) dst[(lines - 1) * 32 + lane] = tail;
   }
 };
@@ -3110,7 +3114,7 @@ Dsv41MoeFastGemvR1Kernel(const Dsv41DeviceExpert* __restrict__ experts, const in
     for (int f = 0; f < kChunk; ++f) {
       const uint32_t* tp = wt_wave + f * kT;
       __half2 P[4];
-      crucible::DecodeLane<K, crucible::kMulTrue16, crucible::kCbMul1>(tp[d0], tp[d1], 0u, win.shift, P);
+      crucible::DecodeLane<K, crucible::kMulTrue16, crucible::kCbMul1>(tp[d0], tp[d1], K == 35 ? tp[(d0 + 2) % kT] : 0u, win.shift, P);
       const uint32_t* xr = xs_wave + f * 8;
       const uint32_t xa = xr[q];
       const uint32_t xb = xr[4 + q];
@@ -3231,7 +3235,7 @@ Dsv41MoeFastGemvMultiKernel(const Dsv41DeviceExpert* __restrict__ experts,
       for (int f = 0; f < kChunk; ++f) {
         const uint32_t* tp = wt_wave + f * kT;
         __half2 P[4];
-        crucible::DecodeLane<K, crucible::kMulTrue16, crucible::kCbMul1>(tp[d0], tp[d1], 0u, win.shift, P);
+        crucible::DecodeLane<K, crucible::kMulTrue16, crucible::kCbMul1>(tp[d0], tp[d1], K == 35 ? tp[(d0 + 2) % kT] : 0u, win.shift, P);
         const uint32_t* xr = xs_wave + f * 8;
         const uint32_t xa = xr[q];
         const uint32_t xb = xr[4 + q];
@@ -3280,7 +3284,7 @@ Dsv41MoeFastGemvMultiKernel(const Dsv41DeviceExpert* __restrict__ experts,
     for (int f = 0; f < kChunk; ++f) {
       const uint32_t* tp = wt_wave + f * kT;
       __half2 P[4];
-      crucible::DecodeLane<K, crucible::kMulTrue16, crucible::kCbMul1>(tp[d0], tp[d1], 0u, win.shift, P);
+      crucible::DecodeLane<K, crucible::kMulTrue16, crucible::kCbMul1>(tp[d0], tp[d1], K == 35 ? tp[(d0 + 2) % kT] : 0u, win.shift, P);
 #pragma unroll
       for (int k = 0; k < 8; ++k) {
         if (k < cnt) {
@@ -3413,7 +3417,7 @@ __global__ void __launch_bounds__(256) Dsv41VerifyExpertKernel(
       for (int f = 0; f < kChunk; ++f) {
         const uint32_t* tp = wt_wave + f * kT;
         __half2 P[4];
-        crucible::DecodeLane<K, crucible::kMulTrue16, crucible::kCbMul1>(tp[d0], tp[d1], 0u, win.shift, P);
+        crucible::DecodeLane<K, crucible::kMulTrue16, crucible::kCbMul1>(tp[d0], tp[d1], K == 35 ? tp[(d0 + 2) % kT] : 0u, win.shift, P);
         const int xoff = f * 8 + q;
 #pragma unroll
         for (int r = 0; r < R_MAX; ++r) {
