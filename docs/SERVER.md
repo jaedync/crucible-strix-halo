@@ -324,12 +324,13 @@ The server protects itself against a bad client:
   headroom (the full 1940 blocks: 397.8 MB or 477.3 MB, so 292.8 MB or 351.3 MB more). The engine prints
   `serve draft head: N blocks from --draft-blocks, X MB (the built-in head: 512 blocks, Y MB)` at startup.
 - `mtp_prefix`: Set the warm-up limit for a request from `0` through `262144`. The server uses
-  `--mtp-window N` if you omit the field. Qwen4 uses `0` (the full prompt) by default. Flash-Next uses `4096`.
-  For GLM-5.3-Flash, the default startup value is `4096`. On GLM, use `--mtp-window 0` to disable MTP
-  or set `spec` to `0` for one request.
-  For Qwen4 and Flash-Next, batched serve reserves the slot context for a zero window. A positive window
-  reserves the smallest of the slot context, `262144` and `N + 33024` positions. A request override changes
-  the drafts, not the allocation. For example, with `--mtp-window 4096` the MTP restarts after at most
+  `--mtp-window N` when a request omits this field.
+  On Qwen4 (default `0`) and Flash-Next (default `4096`), `--mtp-window 0` sets an unbounded full-prompt MTP window.
+  To disable MTP during serving on Qwen4 or Flash-Next, send `"spec": 0` in the request JSON.
+  On GLM-5.3-Flash (default `4096`) and DeepSeek-V4.1, `--mtp-window 0` disables MTP at startup (or send `"spec": 0` for one request).
+  For Qwen4 and Flash-Next, batched serve reserves the full slot context for a zero window. A positive window
+  reserves the smallest of the slot context, `262144`, and `N + 33024` positions. A request override changes
+  the drafts, not the allocation. For example, with `--mtp-window 4096`, MTP restarts after at most
   `37120` positions. Use `--mtp-window 0` for full-history continuation across long requests.
 - Draft vocabulary data is a server setting, off by default. `--draft-capture DIR` (an absolute path; the
   server makes it 0700) writes `DIR/draft-counts-YYYY-MM-DD.json` (0600) every 10 minutes and at stop: for each UTC
@@ -581,6 +582,8 @@ The server also skips checkpoint and family penalties in this case. It keeps exp
   does not change.
 - The startup log shows the active sampling settings. `GET /health` and each `GET /v1/models` entry include `sampling_defaults`.
   This object shows the default thinking switch, temperature, filters, and penalties before a request overrides them.
+
+Set `CRUCIBLE_EXACT=1` in the server environment when greedy runs must match byte-for-byte across speculation widths, batch sizes, or cache states.
 
 On Flash-Next, greedy output is the same for every run of a request, and a sampled request that sends a `seed` gives
 the same tokens each time. Sampled output changes with the `seed` field. On Qwen4 (`v0.42.9` release binary), greedy
