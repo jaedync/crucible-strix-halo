@@ -2,7 +2,7 @@
 // huffman PATH OFFSET_BYTES [ROWS]     (little-endian BF16, row-major, 3072 columns)
 #include "bench/common.h"
 #include "bench/moe_pair_stats.h"
-#include "engine/gfx1151/cache_hints.h"
+#include "engine/model/nemochonk/kernels/decode.h"
 #include "huffman_wave.h"
 
 #include <cmath>
@@ -46,16 +46,6 @@ __device__ __forceinline__ float NativeRow(__amdgpu_buffer_rsrc_t data, unsigned
     }
   }
   return Reduce(a);
-}
-
-__global__ __launch_bounds__(kThreads) void NativeGemv(const uint16_t* weights, const float* x,
-                                                        float* out, unsigned rows) {
-  const unsigned row = blockIdx.x * kWaves + threadIdx.x / kLanes;
-  if (row >= rows) return;
-  const auto data = StreamRsrc(reinterpret_cast<const uint32_t*>(weights), rows * kCols * 2);
-  const unsigned lane = threadIdx.x % kLanes;
-  const float sum = NativeRow(data, row * kCols * 2, x, lane);
-  if (lane == 0) out[row] = sum;
 }
 
 // Scan two 16-bit lengths per lane. The maximum sum is 32 * (128 + 31),
@@ -222,7 +212,7 @@ void Benchmark(const std::vector<uint16_t>& w, const Packed& packed) {
                                         reinterpret_cast<const U32x4*>(lut.ptr), packed.escape_bits,
                                         input.ptr, b.ptr, rows);
     } else {
-      NativeGemv<<<blocks, kThreads>>>(native.ptr, input.ptr, a.ptr, rows);
+      HIP_CHECK(crucible::nemochonk::kernels::DenseDecode(native.ptr,input.ptr,a.ptr,1,rows,kCols,rows,nullptr));
     }
     HIP_CHECK(hipGetLastError());
   };
@@ -245,6 +235,8 @@ void Benchmark(const std::vector<uint16_t>& w, const Packed& packed) {
       launch(compressed);
       p[arm] = timer.EndMs();
       sampler.Stop();
+      if (!sampler.Count() || !(sampler.MeanMhz()>0) || !(sampler.MeanWatts()>0))
+        throw std::runtime_error("missing GPU clock or package power");
       std::printf("pair=%u arm=%u variant=%s ms=%.6f samples=%zu sclk_mhz=%.1f ppt_w=%.2f temp_c=%.1f\n",
                   n, arm, compressed ? "huffman" : "native", p[arm], sampler.Count(), sampler.MeanMhz(),
                   sampler.MeanWatts(), sampler.MaxTemp());
@@ -254,11 +246,14 @@ void Benchmark(const std::vector<uint16_t>& w, const Packed& packed) {
   }
   Check(a, b, w, x.data(), packed);
   const auto stats = crucible_bench::PairStats(pairs);
+  std::vector<double> reduction;
+  for (auto p:pairs) reduction.push_back(100.*(1.-(p[1]+p[2])/(p[0]+p[3])));
+  const double paired_percent=crucible_bench::PairMedian(reduction);
   std::printf("pairs=8 flush_rw_mib=64 native_ms=%.6f huffman_ms=%.6f paired_delta_ms=%.6f "
-              "min_delta_ms=%.6f max_delta_ms=%.6f latency_reduction_pct=%.3f "
+              "min_delta_ms=%.6f max_delta_ms=%.6f paired_latency_reduction_pct=%.3f "
               "native_GBs=%.3f huffman_effective_GBs=%.3f huffman_storage_GBs=%.3f\n",
               stats.baseline, stats.candidate, stats.delta, stats.minimum_delta, stats.maximum_delta,
-              100 * (1 - stats.candidate / stats.baseline), w.size() * 2e-6 / stats.baseline,
+              paired_percent, w.size() * 2e-6 / stats.baseline,
               w.size() * 2e-6 / stats.candidate, packed.Bytes() * 1e-6 / stats.candidate);
 }
 }  // namespace

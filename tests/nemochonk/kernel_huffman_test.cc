@@ -55,7 +55,29 @@ h::Packed RoundTrip(std::span<const uint16_t> input) {
   return packed;
 }
 
+void TestWindowLimit() {
+  // Lane 0 uses 120 bits. Lane 1 needs the entire next window, including
+  // one 18-bit literal. The eight alignment bits belong to lane 0.
+  std::vector<h::detail::Code> codes(65536,{0,10});
+  std::array<uint16_t,h::kCols> input{};
+  const unsigned at = h::detail::Column(0,0,1);
+  input[at]=0x0100;
+  const unsigned symbol=h::detail::Pair(input.data()+at);
+  codes[symbol]={1,18};
+  std::array<uint32_t,h::kCols/2> words{};
+  h::Row row;
+  unsigned used;
+  Check(h::detail::EncodeRow(input.data(),codes,0,row,words.data(),used),"128-bit window");
+  Check((row.lengths[0]&255)==128 && (row.lengths[1]&255)==128,"lane alignment");
+  Check(words[row.start[0]+4]==1,"literal position");
+  codes[symbol].length=19;
+  row={};
+  words.fill(0);
+  Check(!h::detail::EncodeRow(input.data(),codes,0,row,words.data(),used),"129-bit row fallback");
+}
+
 void TestSynthetic() {
+  TestWindowLimit();
   std::mt19937 rng(0x345fa106);
   std::vector<uint16_t> weights(48 * h::kCols, 0x8000);
   const auto constant = RoundTrip(weights);

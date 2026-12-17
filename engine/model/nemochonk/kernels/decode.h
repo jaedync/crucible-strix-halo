@@ -3,6 +3,7 @@
 
 #include "formats.h"
 #include "../../../gfx1151/cache_hints.h"
+#include "../../../gfx1151/channel_stagger.h"
 
 namespace crucible::nemochonk::kernels {
 // Device pointer planes in Weights::Experts order: W1, S1, W2, S2.
@@ -63,7 +64,8 @@ static __global__ void PrepareKernel(uint16_t* w, const float* scales, unsigned 
 
 // Four adjacent lanes consume one 32-value block. Scale only once after
 // the eight products. This keeps tiny scales out of half arithmetic.
-template<int Cache, int K, int N>
+// As for the BF16 projections, use finite model activations (|x| < 2^122).
+template<int Cache, int K, int N, bool Stagger=true>
 __global__ void __launch_bounds__(kThreads) ExpertKernel(
     ExpertTable table, const int* ids, const float* x, float* y, bool activate) {
   const int slot = blockIdx.y, lane = threadIdx.x & 31;
@@ -77,11 +79,18 @@ __global__ void __launch_bounds__(kThreads) ExpertKernel(
   const auto wr = StreamRsrc(reinterpret_cast<const uint32_t*>(table[index]),N*K/2);
   const auto sr = StreamRsrc(reinterpret_cast<const uint32_t*>(table[index+kExperts]),N*K/32);
   const float* src = x + (K == 768 ? slot/kTop : slot)*K;
+  // One coalesced read per scale row. Wave-local row numbers belong in
+  // voffset: a divergent soffset emits a serialized waterfall loop.
+  const unsigned exps = __builtin_amdgcn_raw_buffer_load_b32(sr,row*(K/32)+min(lane,K/128-1)*4,0,Cache);
+  // Use physical coordinates, never the route slot or token index. This
+  // keeps the same tree when an expert moves between verify and AR calls.
+  const ChannelStagger phase{K/256, DenseChannelOffset(K/256,threadIdx.x>>5,blockIdx.x)};
   float sum = 0;
-#pragma unroll 3
-  for (int j=0; j<K; j+=256) {
-    const unsigned p = __builtin_amdgcn_raw_buffer_load_b32(wr,lane*4,row*(K/2)+j/2,Cache);
-    const unsigned s = __builtin_amdgcn_raw_buffer_load_b32(sr,(lane>>4)*4,row*(K/32)+j/32,Cache);
+#pragma unroll 4
+  for (int step=0;step<K/256;++step) {
+    const int j = (Stagger ? phase(step) : step)*256;
+    const unsigned p = __builtin_amdgcn_raw_buffer_load_b32(wr,row*(K/2)+lane*4+j/2,0,Cache);
+    const unsigned s = __shfl(exps,j/128+(lane>>4),32);
     const float scale = format::Scale(s >> ((lane & 12)*2));
     const Half8 a = Unpack(p);
     float part = 0;
@@ -93,17 +102,54 @@ __global__ void __launch_bounds__(kThreads) ExpertKernel(
   if (!lane) y[slot*N+row] = activate ? format::ClampedSquare(format::Expand(format::Bfloat(sum))) : sum;
 }
 
+// Match the four streams of the lossless head decoder, including the
+// ascending lane tree. R=4 shares each weight load across the verify rows.
+template<int Rows>
+__global__ void __launch_bounds__(kThreads) HeadKernel(
+    const uint16_t* w, const float* x, float* y, int n, int stride) {
+  const int row=blockIdx.x*kWaves+(threadIdx.x>>5), lane=threadIdx.x&31;
+  if (row>=n) return;
+  constexpr int k=3072;
+  const auto rs=StreamRsrc(reinterpret_cast<const uint32_t*>(w),unsigned(n)*k*2);
+  const int first=blockIdx.y*Rows;
+  float sum[Rows][4]={};
+#pragma unroll 1
+  for (int t=0;t<3;++t) {
+#pragma unroll
+    for (int g=0;g<4;++g) {
+      int j=g*768+t*256+lane*8;
+      const auto v=LoadB128<kCold>(rs,(row*k+j)*2,0);
+#pragma unroll
+      for (int r=0;r<Rows;++r) {
+        const float* src=x+(first+r)*k+j;
+#pragma unroll
+        for (int i=0;i<4;++i) {
+          sum[r][g]=fmaf(format::Expand(v[i]),src[2*i],sum[r][g]);
+          sum[r][g]=fmaf(format::Expand(v[i]>>16),src[2*i+1],sum[r][g]);
+        }
+      }
+    }
+  }
+#pragma unroll
+  for (int r=0;r<Rows;++r) {
+    float v=(sum[r][0]+sum[r][1])+(sum[r][2]+sum[r][3]);
+#pragma unroll
+    for (int d=1;d<32;d*=2) v+=__shfl_xor(v,d,32);
+    if (!lane) y[size_t(first+r)*stride+row]=v;
+  }
+}
+
 template<int Cache>
 __global__ void __launch_bounds__(kThreads) DenseKernel(
     const uint16_t* w, const float* x, float* y, int n, int k, int stride) {
   const int row = blockIdx.x*kWaves + (threadIdx.x>>5), lane = threadIdx.x & 31;
   if (row >= n) return;
-  const auto rs = StreamRsrc(reinterpret_cast<const uint32_t*>(w + size_t(row)*k),k*2);
+  const auto rs = StreamRsrc(reinterpret_cast<const uint32_t*>(w + size_t(blockIdx.x)*kWaves*k),kWaves*k*2);
   const float* src = x + size_t(blockIdx.y)*k;
   float sum = 0;
 #pragma unroll 3
   for (int j=0;j<k;j+=256) {
-    const auto v = LoadB128<Cache>(rs,lane*16,j*2);
+    const auto v = LoadB128<Cache>(rs,(row%kWaves)*k*2+lane*16,j*2);
 #pragma unroll
     for (int i=0;i<4;++i) {
       sum = fmaf(format::Expand(v[i]),src[j+lane*8+2*i],sum);
@@ -140,7 +186,12 @@ inline hipError_t PrepareDense(uint16_t* w, const float* scales, size_t count, i
 inline hipError_t DenseDecode(const uint16_t* w, const float* x, float* y, int rows,
                               int n, int k, int stride, hipStream_t stream) {
   if (!w || !x || !y || !linear::DenseShape(rows,n,k,stride)) return hipErrorInvalidValue;
-  linear::DenseKernel<linear::kCold><<<dim3((n+3)/4,rows),linear::kThreads,0,stream>>>(w,x,y,n,k,stride);
+  const int blocks=(n+linear::kWaves-1)/linear::kWaves;
+  if (k==3072 && rows%4==0)
+    linear::HeadKernel<4><<<dim3(blocks,rows/4),linear::kThreads,0,stream>>>(w,x,y,n,stride);
+  else if (k==3072)
+    linear::HeadKernel<1><<<dim3(blocks,rows),linear::kThreads,0,stream>>>(w,x,y,n,stride);
+  else linear::DenseKernel<linear::kCold><<<dim3(blocks,rows),linear::kThreads,0,stream>>>(w,x,y,n,k,stride);
   return hipGetLastError();
 }
 
