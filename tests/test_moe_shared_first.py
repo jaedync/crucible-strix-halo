@@ -68,7 +68,10 @@ int main() {
         # MoeAnyBody/MoeAnyBodyChunked guard KS!=KR for K4+K4 MTP0, kWideMoeGroupASize balances Group A/B; ROCm 10.2
         # isa_diff verifies 26/26 narrow and 46/46 existing wide R1-2 kernels ISA- and resource-identical on both Qwen4
         # and Flash-Next, with 0 scratch/VGPR/SGPR spills across 1,353 Qwen4 and 1,121 Flash-Next kernels).
-        expected="2fef9495f59ed2c6d2f99c01892abd1aff17a801f92a816c6682882a44f3e0a3"
+        # Repinned on purpose by v0.46.0 gfx1151 cache-hint refinement (MoeGemvCols and MoeGemvColsChunked route
+        # raw_buffer_load_b32 through DecodeStreamCacheHint(CACHE) so streaming decode loads use aux=6 SLC/DLC bypass;
+        # verified 0-ULP on live gfx1151 silicon and 0 scratch/VGPR/SGPR spills across 1,615 Qwen4 Bookworm ROCm 10.2 kernels).
+        expected="2586d02f5e7a99cbb57e543d050b1b3095733fc1d8cc7a3cbe9fb295f1cb3bd9"
         # A LIVE contract, not the bytes of one commit: this pin must change only with an ISA review. It stays a working-tree
         # check on purpose.
         self.assertEqual(hashlib.sha256((ROOT/"engine/layers/moe_rows.h").read_bytes()).hexdigest(),expected,
