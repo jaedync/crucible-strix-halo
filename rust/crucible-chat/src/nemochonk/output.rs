@@ -45,6 +45,10 @@ fn call_id() -> String {
 }
 
 impl Parser {
+    pub fn in_reasoning(&self) -> bool {
+        self.state == State::Reasoning
+    }
+
     pub fn stopped(&self) -> bool {
         self.state == State::Done
     }

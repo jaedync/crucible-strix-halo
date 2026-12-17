@@ -521,7 +521,7 @@ pub fn prepare_serve_full(
     // 4. 96 GB / 128 GB Strix Halo UMA auto-fit for omitted layout flags (inserted before `--` at index 1).
     if is_nemochonk {
         // The Nano Preview plugin has one fixed layout. Disabling auto-fit does not bypass admission.
-        let ctx = super::nemochonk::preflight(&ckpt, &parsed, host)?;
+        let (ctx, _) = super::nemochonk::preflight(&ckpt, &parsed, host)?;
         if !flags.no_auto_fit {
             let mut layout = Vec::new();
             for (dest, value) in [("ctx", ctx), ("streams", 1), ("conversation_cache_mib", 0)] {

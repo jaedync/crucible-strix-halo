@@ -52,8 +52,12 @@ fn only_historical_bundles_may_omit_the_nano_plugin() {
         );
         parse_and_validate_manifest(raw.as_bytes(), tag)
     };
-    assert!(manifest(&names, "v0.45.1").is_ok());
-    assert!(manifest(&names, "v0.45.2").is_err());
+    for tag in ["v0.44.27", "v0.44.33", "v0.45.0", "v0.45.1"] {
+        assert!(manifest(&names, tag).is_ok());
+    }
+    for tag in ["v0.44.26", "v0.44.34", "v0.45.2", "v0.46.0"] {
+        assert!(manifest(&names, tag).is_err());
+    }
     names.push("libcrucible_nemochonk.so".into());
     assert!(manifest(&names, "v0.45.2").is_ok());
 }
@@ -89,6 +93,23 @@ fn admission_counts_the_draft_cache_even_when_speculation_is_off() {
     }
     assert!(admit(&host(128, 128), 1, i64::MAX).is_err());
     assert!(admit(&host(128, 128), 1, -1).is_err());
+    // An explicit lower host reserve is allowed. The plugin receives this value too.
+    admit(&host(96, 65), 1 << 20, 1024).unwrap();
+}
+
+#[test]
+fn admission_excludes_cma_pages_and_fails_closed_on_bad_meminfo() {
+    use crucible_server::cli::nemochonk::host_from_meminfo;
+    let base = "MemTotal: 100663296 kB\nMemAvailable: 83886080 kB\n";
+    admit(&host_from_meminfo(base).unwrap(), 1 << 20, 16384).unwrap();
+    let host = host_from_meminfo(&format!("{base}CmaFree: 9437184 kB\n")).unwrap();
+    assert_eq!(host.mem_available_kb, Some(71 << 20));
+    assert!(admit(&host, 1 << 20, 16384).is_err());
+    for bad in ["x kB", "9 KiB", "9 kB x", "18446744073709551615 kB"] {
+        assert!(host_from_meminfo(&format!("{base}CmaFree: {bad}\n")).is_err());
+    }
+    assert!(host_from_meminfo("MemTotal: 10 kB").is_err());
+    assert!(host_from_meminfo("MemAvailable: -1 kB").is_err());
 }
 
 fn chat(extra: &str) -> Result<crucible_server::request::Request, crucible_server::error::ApiError> {
@@ -116,6 +137,10 @@ fn http_validation_retains_the_v15_effort_without_qwen_aliases() {
     }
     assert!(chat(r#", "reasoning_effort":"max", "chat_template_kwargs":{"reasoning_effort":"xhigh"}"#).is_err());
     assert!(chat(r#", "reasoning_effort":"max", "chat_template_kwargs":{"reasoning_effort":"high"}"#).is_err());
+    for field in crucible_server::api::BUDGET_FIELDS {
+        assert!(chat(&format!(r#", "{field}":1"#)).is_err());
+        assert!(chat(&format!(r#", "chat_template_kwargs":{{"{field}":1}}"#)).is_err());
+    }
     assert!(chat(r#", "draft_adapt":1"#).is_err());
     assert!(chat(r#", "logprobs":true, "max_tokens":1"#).is_err());
 }
@@ -133,6 +158,15 @@ fn native_chat_ids_stop_and_utf8_stream_match_tekken() {
     assert_eq!(
         t.encode(&chat("").unwrap()).unwrap(),
         [1, 36, 3745, 69242, 1322, 7435, 1719, 1449, 1557, 1418, 34037, 23665, 37, 3, 21424, 4]
+    );
+    let request = chat(r#", "tools":[{"type":"function","function":{"name":"run"}}]"#).unwrap();
+    assert_eq!(
+        t.encode(&request).unwrap(),
+        [
+            1, 5, 1091, 3745, 4999, 1557, 1418, 3980, 1588, 1418, 3980, 1557, 6333, 2061, 1557, 1418, 23563, 1588,
+            1418, 8490, 1557, 29130, 1418, 27766, 1557, 1426, 3500, 11686, 6, 36, 3745, 69242, 1322, 7435, 1719, 1449,
+            1557, 1418, 34037, 23665, 37, 3, 21424, 4
+        ]
     );
     let ids = [34, 1240, 1159, 1144, 1172, 35, 21424, 2];
     let mut text = String::new();
@@ -241,6 +275,7 @@ fn pinned_headers_and_zero_config() {
     }
     assert!(prepare(host(96, 40), &["--no-auto-fit"]).is_err());
     assert!(prepare(host(128, 120), &["--lookup", "7"]).is_err());
+    assert!(prepare(host(128, 120), &["--max-thinking-tokens", "1"]).is_err());
     assert!(prepare(host(128, 120), &["--slot-resume", "1"]).is_err());
     prepare(
         host(96, 86),

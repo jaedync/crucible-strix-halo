@@ -279,8 +279,10 @@ fn hy4_start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Family, Ear
     let path_text = |p: PathBuf| normalize_path(&p.to_string_lossy());
     if super::nemochonk::is_nano(&ckpt) {
         // Direct crucible-server starts bypass zero_config. Check the final options and current free memory too.
-        let host = super::uma_fit::probe_host(Path::new("/proc"), Path::new("/sys"));
-        let ctx = super::nemochonk::preflight(&ckpt, args, &host).map_err(|msg| m.error(&msg))?;
+        let meminfo = std::fs::read_to_string("/proc/meminfo").map_err(|e| m.error(&format!("/proc/meminfo: {e}")))?;
+        let host = super::nemochonk::host_from_meminfo(&meminfo).map_err(|msg| m.error(&msg))?;
+        let (ctx, reserve) = super::nemochonk::preflight(&ckpt, args, &host).map_err(|msg| m.error(&msg))?;
+        args.set("host_reserve_mib", Arg::Int(reserve));
         if args.get("engine").is_none() {
             args.set("engine", Arg::Str(path_text(build.join("crucible-nemochonk"))));
         }
@@ -991,15 +993,15 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
         let mode = m.s.capture_mode(capture.as_ref().expect("made")).map_err(Flow::Raise)?;
         m.say(&format!("draft capture: {mode} mode{}", if draft_stats { ", per-token draft stats on" } else { "" }));
     }
-    // Hy4-flash cannot use the conversation cache.
-    if !hy4 {
+    // Do not recommend enabling a cache on plugins that do not implement it.
+    if !hy4 && family.model != ModelFamily::NemoChonk {
         if let Some(notice) = conversation_cache_notice(conversation_cache_mib) {
             m.say(&notice);
         }
     }
     if let Some(notice) = ngram_notice_for_family(
         m.s.env("CRUCIBLE_PLE_HOST").as_deref(),
-        matches!(family.model, ModelFamily::Qwen4Dense | ModelFamily::DeepseekV41),
+        matches!(family.model, ModelFamily::Qwen4Dense | ModelFamily::DeepseekV41 | ModelFamily::NemoChonk),
     ) {
         m.say(notice);
     }

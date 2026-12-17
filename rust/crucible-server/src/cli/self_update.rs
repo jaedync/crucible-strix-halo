@@ -146,7 +146,9 @@ pub fn parse_and_validate_manifest(bytes: &[u8], expected_tag: &str) -> Result<V
     if !members.contains_key("crucible") {
         return Err("release manifest missing crucible binary".into());
     }
-    let historical = SemVer::parse(expected_tag).is_some_and(|v| v <= SemVer { major: 0, minor: 45, patch: 1 });
+    // Only the published five-plugin bundles predate the Nano plugin. Do not exempt new backports.
+    let historical = matches!(expected_tag,
+        "v0.44.27" | "v0.44.28" | "v0.44.29" | "v0.44.30" | "v0.44.31" | "v0.44.32" | "v0.44.33" | "v0.45.0" | "v0.45.1");
     for fam in CORE_FAMILIES {
         if fam == "nemochonk" && historical {
             continue;

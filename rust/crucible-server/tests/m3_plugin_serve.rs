@@ -184,7 +184,8 @@ fn nemochonk_http_chat_matches_the_v15_tool_prompt_and_routes_real_ids() {
         8490, 1557, 29130, 1418, 27766, 1557, 6333, 4999, 1557, 1418, 6692, 62551, 11686, 6, 36, 3745, 69242, 1322,
         7435, 1719, 1449, 1557, 1418, 5332, 23665, 37, 3, 21424, 4,
     ];
-    let generated = [34i64, 69775, 35, 21424, 9, 23563, 32, 3745, 1120, 1557, 1032, 1049, 1125, 2];
+    // Four ordinary byte tokens produce one Unicode scalar in a reasoning block.
+    let generated = [34i64, 1240, 1159, 1144, 1172, 35, 21424, 9, 23563, 32, 3745, 1120, 1557, 1032, 1049, 1125, 2];
     let backend = Arc::new(FakeBackend::new(Value::Int(512)));
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -210,7 +211,10 @@ fn nemochonk_http_chat_matches_the_v15_tool_prompt_and_routes_real_ids() {
         assert_eq!(status, 200, "{response}");
         let submissions = backend.submissions.lock().unwrap();
         assert_eq!(submissions.last().unwrap().0, expected);
-        for needle in ["reasoning_content", "Rc", "Hello", "tool_calls", "run", r#"{\"x\":1}"#] {
+        if !stream {
+            assert!(response.contains(r#""reasoning_tokens": 4"#), "{response}");
+        }
+        for needle in ["reasoning_content", r#"\ud83d\udc2c"#, "Hello", "tool_calls", "run", r#"{\"x\":1}"#] {
             assert!(response.contains(needle), "missing {needle}: {response}");
         }
         assert!(!response.contains("[THINK]") && !response.contains("[ARGS]"));

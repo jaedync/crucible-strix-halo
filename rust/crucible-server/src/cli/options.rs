@@ -920,7 +920,7 @@ fn actions() -> Vec<Action> {
             default: Arg::None,
             default_is_str: false,
             metavar: Some("0..262144".into()),
-            help: Some("MTP warm-up rows (mtp_prefix). On Qwen4 (default 0) and Flash-Next (default 4096), 0 sets an unbounded full-prompt MTP window; send \"spec\": 0 in the request JSON to disable MTP during serving. On GLM-5.3 (default 4096) and DeepSeek-V4.1, 0 disables MTP at startup. Set CRUCIBLE_EXACT=1 for byte-exact greedy runs.".into()),
+            help: Some("MTP warm-up rows (mtp_prefix). On Qwen4 (default 0) and Flash-Next (default 4096), 0 sets an unbounded full-prompt MTP window; send \"spec\": 0 in the request JSON to disable MTP during serving. On GLM-5.3 (default 4096) and DeepSeek-V4.1, 0 disables MTP at startup. On NemoChonk, 0 disables MTP and a positive value enables it. Set CRUCIBLE_EXACT=1 for byte-exact greedy runs.".into()),
             required: false,
         },
         Action {
@@ -1016,7 +1016,7 @@ fn actions() -> Vec<Action> {
             default: Arg::None,
             default_is_str: false,
             metavar: None,
-            help: Some("Thinking for chat requests that omit the switch and effort. Default on for Qwen4, Inkling and GLM. Default off for Flash-Next and HY4.".into()),
+            help: Some("Thinking for chat requests that omit the switch and effort. Default on for Qwen4, Inkling, GLM and NemoChonk. Default off for Flash-Next and HY4.".into()),
             required: false,
         },
         Action {

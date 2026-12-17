@@ -131,7 +131,8 @@ impl ModelFamily {
         if self == Self::NemoChonk {
             // Native MTP-3 is opt-in per request.
             settings.set("spec", Field::Num(Num::Int(0)));
-            settings.set("max_spec", Field::Num(Num::Int(3)));
+            let max_spec = if args.int("mtp_window") == Some(0) { 0 } else { 3 };
+            settings.set("max_spec", Field::Num(Num::Int(max_spec)));
         }
         if self == Self::Hy4 {
             // HY4 has no draft head.
@@ -374,6 +375,18 @@ mod tests {
             d.describe(),
             "top_k 20; non-thinking: temperature 0.7, top_k 0, top_p 1, min_p 0, presence_penalty 1.5"
         );
+    }
+
+    #[test]
+    fn nemo_defaults_only_offer_speculation_when_the_draft_is_loaded() {
+        let checkpoint = std::env::temp_dir().join("unused-nano-defaults");
+        for (window, max_spec) in [(4096, 3), (0, 0)] {
+            let mut args = Args(Default::default());
+            args.set("mtp_window", Arg::Int(window));
+            let d = ModelFamily::NemoChonk.defaults(&checkpoint, &args, Field::Max).unwrap().native();
+            assert_eq!((d.temperature, d.top_p, d.min_p), (1.0, 1.0, 0.005));
+            assert_eq!((d.spec, d.max_spec), (0, max_spec));
+        }
     }
 
     #[test]

@@ -950,6 +950,13 @@ pub(crate) fn validate_with_recipe(
     }
     let stream = boolean(optional("stream").or(Some(&Value::Bool(false))), "stream")?;
     let budget = thinking_budget(&controls)?;
+    if nemochonk && budget.is_some() {
+        let kwargs = controls.get("chat_template_kwargs").and_then(Value::as_dict);
+        let field = std::iter::once(&controls).chain(kwargs).find_map(|source| {
+            BUDGET_FIELDS.into_iter().find(|key| source.get(*key).is_some_and(|v| !v.is_null()))
+        }).unwrap_or("max_thinking_tokens");
+        return Err(ApiError::param("NemoChonk uses reasoning_effort instead of a thinking token limit.", field));
+    }
     let token_ids = boolean(Some(get_or(body, "return_token_ids", &Value::Bool(false))), "return_token_ids")?;
     let empty = Value::Dict(Dict::new());
     let options = body.get("stream_options").filter(|v| !v.is_null()).unwrap_or(&empty);
@@ -1067,7 +1074,15 @@ pub(crate) fn validate_with_recipe(
     r.draft_head = draft_head;
     r.mtp_prefix = mtp_prefix;
     r.draft_adapt = draft_adapt;
-    r.render_tools = if o.structured || !o.render_strict { rendered_tools(&tools) } else { None };
+    r.render_tools = if nemochonk {
+        // Validation supplies a generic object schema for an omitted parameters field. Mistral v15
+        // renders it as {} instead. Retain the original definitions only for prompt rendering.
+        body.get("tools").and_then(Value::as_list).map(<[Value]>::to_vec)
+    } else if o.structured || !o.render_strict {
+        rendered_tools(&tools)
+    } else {
+        None
+    };
     r.tools = tools;
     r.tool_choice = choice;
     r.parallel_tool_calls = parallel;

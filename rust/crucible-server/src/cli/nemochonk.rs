@@ -86,8 +86,36 @@ pub fn admit(host: &HostMemory, ctx: i64, reserve_mib: i64) -> Result<(), String
     Ok(())
 }
 
+/// Mirror HostMemoryFromMeminfo in engine/runtime/batch_admission.h. Linux includes free CMA
+/// pages in MemAvailable, but pinned host and GPU allocations cannot use these pages.
+pub fn host_from_meminfo(text: &str) -> Result<HostMemory, String> {
+    let (mut total, mut available, mut cma) = (None, None, None);
+    for line in text.lines() {
+        let mut columns = line.split_ascii_whitespace();
+        let field = match columns.next() {
+            Some("MemTotal:") => &mut total,
+            Some("MemAvailable:") => &mut available,
+            Some("CmaFree:") => &mut cma,
+            _ => continue,
+        };
+        let kb = columns.next().and_then(|s| s.parse::<u64>().ok()).filter(|v| v.checked_mul(1024).is_some());
+        if kb.is_none() || columns.next() != Some("kB") || columns.next().is_some() || field.is_some() {
+            return Err("NemoChonk: invalid memory count in /proc/meminfo".into());
+        }
+        *field = kb;
+    }
+    let free = available.ok_or("NemoChonk: missing MemAvailable")?.saturating_sub(cma.unwrap_or(0));
+    Ok(HostMemory {
+        mem_total_kb: total,
+        mem_available_kb: Some(free),
+        kfd_gfx: Vec::new(),
+        class: super::uma_fit::classify_mem_kb(total),
+    })
+}
+
 /// Apply the same allocation checks to the zero-config CLI and direct server starts.
-pub(super) fn preflight(root: &Path, args: &Args, host: &HostMemory) -> Result<i64, String> {
+/// Return the selected context and the reserve the plugin must enforce at allocation time.
+pub(super) fn preflight(root: &Path, args: &Args, host: &HostMemory) -> Result<(i64, i64), String> {
     if args.int("streams").unwrap_or(1) != 1
         || args.int("short_streams").unwrap_or(0) != 0
         || args.int("short_ctx").unwrap_or(0) != 0
@@ -119,7 +147,8 @@ pub(super) fn preflight(root: &Path, args: &Args, host: &HostMemory) -> Result<i
     if args.str("output_sampling_preset").is_some_and(|s| s != "none") {
         return Err("NemoChonk does not support an output sampling preset.".into());
     }
-    for key in ["dflash", "lora", "kv_cache_dtype", "draft_blocks", "draft_capture", "moe_top_k"] {
+    for key in ["dflash", "lora", "kv_cache_dtype", "draft_blocks", "draft_capture", "moe_top_k", "max_thinking_tokens"]
+    {
         if !args.get(key).is_none() {
             return Err(format!("NemoChonk does not support --{}.", key.replace('_', "-")));
         }
@@ -133,10 +162,11 @@ pub(super) fn preflight(root: &Path, args: &Args, host: &HostMemory) -> Result<i
         return Err("--host-reserve-mib must be in [1024,131072] MiB".into());
     }
     let reserve = args.int("admission_reserve_mib").unwrap_or(host_reserve);
-    if !(1024..=1_048_576).contains(&reserve) {
-        return Err("--admission-reserve-mib must be in [1024,1048576] MiB".into());
+    if !(1024..=super::run::MAX_CONVERSATION_CACHE_MIB).contains(&reserve) {
+        return Err("NemoChonk requires --admission-reserve-mib in [1024,131072] MiB".into());
     }
-    admit(host, ctx, reserve.max(host_reserve))?;
+    let reserve = reserve.max(host_reserve);
+    admit(host, ctx, reserve)?;
     check_snapshot(root)?;
-    Ok(ctx)
+    Ok((ctx, reserve))
 }

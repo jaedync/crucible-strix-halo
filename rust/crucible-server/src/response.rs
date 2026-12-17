@@ -392,11 +392,13 @@ impl CompletionResponse {
         self.raw_text.push_str(&raw_delta);
         if let Some(parser) = &mut self.nemochonk {
             let id = u32::try_from(token).map_err(|_| ApiError::status("Invalid token ID.", 502))?;
+            // A multibyte code point can span several ordinary IDs, even when step returns no text.
+            let reasoning_token = id >= crucible_chat::nemochonk::SPECIALS && parser.in_reasoning();
             let delta = parser.feed(id, &raw_delta);
-            if !delta.reasoning.is_empty() {
+            if reasoning_token || !delta.reasoning.is_empty() {
                 self.think.enabled = true;
                 self.think.reasoning.push_str(delta.reasoning);
-                self.reasoning_tokens += 1;
+                self.reasoning_tokens += i64::from(reasoning_token);
                 return self.reasoning(wire, delta.reasoning, Some(token));
             }
             let text = self.stop_filter.feed(delta.content);
