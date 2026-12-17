@@ -3746,9 +3746,9 @@ int main() {
                              dsrc.ptr, dsu.ptr, dxhp.ptr, M, I);
           hipLaunchKernelGGL(Glm5NextExl3DecodeWmmaKernel<6>, dim3(G), dim3(256), 0, nullptr,
                              dt.ptr, dxhp.ptr, dsv.ptr, dbi.ptr, dref.ptr, I, O, O, M);
-          hipLaunchKernelGGL(Glm5NextExl3CoopDecodeWmmaK6Kernel, dim3(G), dim3(256), 0, nullptr,
+          hipLaunchKernelGGL(Glm5NextExl3CoopDecodeWmmaK6Kernel<true>, dim3(G), dim3(256), 0, nullptr,
                              dt.ptr, dxhp.ptr, dsv.ptr, dbi.ptr, dcoop.ptr, I, O, O, M);
-          hipLaunchKernelGGL(Glm5NextExl3StagDecodeWmmaK6Kernel, dim3(G), dim3(256), 0, nullptr,
+          hipLaunchKernelGGL(Glm5NextExl3StagDecodeWmmaK6Kernel<false>, dim3(G), dim3(256), 0, nullptr,
                              dt.ptr, dxhp.ptr, dsv.ptr, dbi.ptr, dstag.ptr, I, O, O, M);
           HIP_CHECK(hipDeviceSynchronize());
           const auto ref = dref.ToHost(), c = dcoop.ToHost(), s = dstag.ToHost();

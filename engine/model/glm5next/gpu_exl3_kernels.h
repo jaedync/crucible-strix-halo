@@ -1245,7 +1245,7 @@ __global__ void __launch_bounds__(128) Glm5NextExl3PrefillK6OutKernel(
 
 // Each wave computes a 16-column tile. Prefetch both WMMA operands so the dot product
 // does not wait for an activation load issued in the same iteration.
-template <int K>
+template <int K, bool Stream = false>
 __global__ void __launch_bounds__(256) Glm5NextExl3DecodeWmmaKernel(
     const uint32_t* __restrict__ tiles, const __half* __restrict__ xh_packed,
     const __half* __restrict__ svh, const float* __restrict__ bias, float* __restrict__ dst,
@@ -1255,7 +1255,7 @@ __global__ void __launch_bounds__(256) Glm5NextExl3DecodeWmmaKernel(
   __shared__ float stage[16 * 128];
   constexpr int kT = 8 * K;
   constexpr int kPf = 4;
-  constexpr int kCache = 4;  // non-temporal weight streaming (zero L2/MALL pollution!)
+  constexpr int kCache = Stream ? 6 : 0;
   constexpr bool kNeedW2 = (K >= 5);
 
   const int b0 = static_cast<int>(blockIdx.x) * 8;
@@ -1322,6 +1322,7 @@ __global__ void __launch_bounds__(256) Glm5NextExl3DecodeWmmaKernel(
 // Persistent staggered K=6 WMMA decode kernel (M in 5..16, I > 4096 or small A; off under CRUCIBLE_EXACT=1).
 // Removes sched_barrier stalls and breaks 96/192 KiB column-stride DRAM camping via wave+group A-stagger.
 // Grid: min(40, O/128), Block: 256. SCRATCH=0.
+template <bool Stream>
 __global__ void __launch_bounds__(256) Glm5NextExl3StagDecodeWmmaK6Kernel(
     const uint32_t* __restrict__ tiles, const __half* __restrict__ xh_packed,
     const __half* __restrict__ svh, const float* __restrict__ bias, float* __restrict__ dst,
@@ -1330,7 +1331,7 @@ __global__ void __launch_bounds__(256) Glm5NextExl3StagDecodeWmmaK6Kernel(
   __shared__ float stage[16 * 128];
   constexpr int kT = 48;
   constexpr int kPf = 4;
-  constexpr int kCache = 4;
+  constexpr int kCache = Stream ? 6 : 0;
 
   const int lane = static_cast<int>(threadIdx.x) & 31;
   const int wave = __builtin_amdgcn_readfirstlane(static_cast<int>(threadIdx.x) >> 5);
@@ -1399,6 +1400,7 @@ __global__ void __launch_bounds__(256) Glm5NextExl3StagDecodeWmmaK6Kernel(
 // Persistent cooperative 8-wave same-column K=6 WMMA decode kernel (M in 5..16, I <= 4096; off under CRUCIBLE_EXACT=1).
 // All 8 waves stream one 16-column slab contiguously via b128, reaching 214-226 GB/s on large matrices and
 // replacing 60-88 GB/s StreamGemv on small-O matrices (shared.gate/up, mla.q_a, mla.kv_a). Grid: min(40, O/128). SCRATCH=0.
+template <bool Stream>
 __global__ void __launch_bounds__(256) Glm5NextExl3CoopDecodeWmmaK6Kernel(
     const uint32_t* __restrict__ tiles, const __half* __restrict__ xh_packed,
     const __half* __restrict__ svh, const float* __restrict__ bias, float* __restrict__ dst,
@@ -1449,9 +1451,9 @@ __global__ void __launch_bounds__(256) Glm5NextExl3CoopDecodeWmmaK6Kernel(
       B128u4 wbuf[3];
       auto load_wt = [&](int ci) {
         const int so = ci * kChunkBytes;
-        wbuf[0] = crucible::LoadB128<crucible::kCacheDlc>(rs, lane * 16, so);
-        wbuf[1] = crucible::LoadB128<crucible::kCacheDlc>(rs, (32 + lane) * 16, so);
-        wbuf[2] = crucible::LoadB128<crucible::kCacheDlc>(rs, (64 + lane) * 16, so);
+        wbuf[0] = crucible::LoadB128<Stream ? 6 : 0>(rs, lane * 16, so);
+        wbuf[1] = crucible::LoadB128<Stream ? 6 : 0>(rs, (32 + lane) * 16, so);
+        wbuf[2] = crucible::LoadB128<Stream ? 6 : 0>(rs, (64 + lane) * 16, so);
       };
       crucible::GemmF8 acc = {};
       if (w_chunks > 0) load_wt(0);
@@ -4386,26 +4388,32 @@ inline void LaunchGlm5NextLinearEx(const Glm5NextLinearRef& lin, const void* d_s
             static_cast<size_t>(stream_cap) * static_cast<size_t>(lin.in_dim) <= sc.xh_packed_elems) {
           hipLaunchKernelGGL(Glm5NextExl3InPackedKernel, dim3(static_cast<unsigned>((in_waves + 7) / 8)), dim3(256), 0,
                              stream, src_r, lin.suh, sc.xh_packed, stream_cap, lin.in_dim);
-          if (lin.k == 6) {
-            const unsigned wgrid = static_cast<unsigned>(std::min(40, n_out_groups));
-            if (lin.in_dim <= 4096 && (a_blocks & 7) == 0 && a_blocks >= 64) {
-              hipLaunchKernelGGL(Glm5NextExl3CoopDecodeWmmaK6Kernel, dim3(wgrid), dim3(256), 0, stream,
-                                 lin.tiles, sc.xh_packed, lin.svh, lin.bias, dst_r,
+          // A tail of a longer prefill reuses the full projection, even if
+          // the final dispatch fits in a single wave tile.
+          auto project = [&]<bool Stream>() {
+            if (lin.k == 6) {
+              const unsigned wgrid = static_cast<unsigned>(std::min(40, n_out_groups));
+              if (lin.in_dim <= 4096 && (a_blocks & 7) == 0 && a_blocks >= 64) {
+                hipLaunchKernelGGL(Glm5NextExl3CoopDecodeWmmaK6Kernel<Stream>, dim3(wgrid), dim3(256), 0, stream,
+                                   lin.tiles, sc.xh_packed, lin.svh, lin.bias, dst_r,
+                                   lin.in_dim, lin.out_dim, out_stride, stream_cap);
+              } else {
+                hipLaunchKernelGGL(Glm5NextExl3StagDecodeWmmaK6Kernel<Stream>, dim3(wgrid), dim3(256), 0, stream,
+                                   lin.tiles, sc.xh_packed, lin.svh, lin.bias, dst_r,
+                                   lin.in_dim, lin.out_dim, out_stride, stream_cap);
+              }
+            } else if (lin.k == 5) {
+              hipLaunchKernelGGL((Glm5NextExl3DecodeWmmaKernel<5, Stream>), dim3(static_cast<unsigned>(n_out_groups)), dim3(256), 0,
+                                 stream, lin.tiles, sc.xh_packed, lin.svh, lin.bias, dst_r,
                                  lin.in_dim, lin.out_dim, out_stride, stream_cap);
             } else {
-              hipLaunchKernelGGL(Glm5NextExl3StagDecodeWmmaK6Kernel, dim3(wgrid), dim3(256), 0, stream,
-                                 lin.tiles, sc.xh_packed, lin.svh, lin.bias, dst_r,
+              hipLaunchKernelGGL((Glm5NextExl3DecodeWmmaKernel<4, Stream>), dim3(static_cast<unsigned>(n_out_groups)), dim3(256), 0,
+                                 stream, lin.tiles, sc.xh_packed, lin.svh, lin.bias, dst_r,
                                  lin.in_dim, lin.out_dim, out_stride, stream_cap);
             }
-          } else if (lin.k == 5) {
-            hipLaunchKernelGGL((Glm5NextExl3DecodeWmmaKernel<5>), dim3(static_cast<unsigned>(n_out_groups)), dim3(256), 0,
-                               stream, lin.tiles, sc.xh_packed, lin.svh, lin.bias, dst_r,
-                               lin.in_dim, lin.out_dim, out_stride, stream_cap);
-          } else {
-            hipLaunchKernelGGL((Glm5NextExl3DecodeWmmaKernel<4>), dim3(static_cast<unsigned>(n_out_groups)), dim3(256), 0,
-                               stream, lin.tiles, sc.xh_packed, lin.svh, lin.bias, dst_r,
-                               lin.in_dim, lin.out_dim, out_stride, stream_cap);
-          }
+          };
+          if (n_tokens == stream_cap) project.template operator()<true>();
+          else project.template operator()<false>();
           HIP_OK(hipGetLastError());
           r0 += stream_cap;
           continue;
