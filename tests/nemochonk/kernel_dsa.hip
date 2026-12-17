@@ -174,7 +174,7 @@ void index_test(hipStream_t stream) {
 }
 
 // A lost positive residual changes the last selected ID, not just the score error.
-void index_cutoff_test(hipStream_t stream) {
+void index_cutoff_test(hipStream_t stream, int stride, float large, float small) {
   constexpr int k = nk::kDsaTopK, n = k + 1;
   constexpr nk::DsaBatch batch{1, n, k};
   std::vector<nk::DsaIndexQuery> query(1);
@@ -184,13 +184,14 @@ void index_cutoff_test(hipStream_t stream) {
   std::array<float, 512> q{};
   std::array<float, 128> key{};
   const float gates[4] = {1};
-  q[0] = q[16] = key[0] = 1;
-  q[32] = 0x1p-13f;
+  q[0] = q[stride] = key[0] = large;
+  q[2 * stride] = small;
   dsa_ref::pack_index_q(q.data(), gates, q_bytes);
   for (int p = 0; p < k - 1; ++p) dsa_ref::pack_index_k(key.data(), page_bytes, p);
-  // Position k-1 is zero. At k, the first two lanes cancel exactly.
-  key[16] = -1;
-  key[32] = 0x1p-13f;
+  // Position k-1 is zero. At k, the first two products cancel exactly.
+  // Stride 16 crosses lanes. Stride 1 pairs the small term with the first positive term.
+  key[stride] = -large;
+  key[2 * stride] = small;
   dsa_ref::pack_index_k(key.data(), page_bytes, k);
   const float expected = dsa_ref::score(q_bytes, page_bytes, k);
   Buffer<nk::DsaIndexQuery> dq(query);
@@ -304,15 +305,16 @@ void check_attention(nk::DsaBatch batch, int k, std::initializer_list<int> split
 }
 
 void attention_precision_test(hipStream_t stream) {
-  {
+  // Offset 8 uses a third lane. Offset 128 adds the small product to +64 in lane 0.
+  for (int offset : {8, 128}) {
     std::vector<float> q(4096), key(512), value(512);
     for (int h = 0; h < 16; ++h) {
       q[h * 256] = q[h * 256 + 4] = 8;
-      q[h * 256 + 8] = 0x1p-9f;
+      q[h * 256 + offset] = 0x1p-9f;
     }
     key[256] = 8;
     key[256 + 4] = -8;
-    key[256 + 8] = 0x1p-9f;
+    key[256 + offset] = 0x1p-9f;
     value[256] = 448;
     check_attention({1, 2, 1}, 2, {1, 2}, stream, q, key, value, {0, 1});
   }
@@ -328,6 +330,11 @@ void attention_precision_test(hipStream_t stream) {
     ids[8] = 1;
     ids[16] = 2;
     check_attention({1, 3, 2}, 17, {1, 3}, stream, q, key, value, ids);
+    // The small term shares a split with +1536. Only the merge sees -1536.
+    ids.resize(9);
+    ids[1] = 1;
+    ids[8] = 2;
+    check_attention({1, 3, 2}, 9, {1, 2}, stream, q, key, value, ids);
   }
   {
     std::vector<float> q(4096), key(256), value(256);
@@ -420,7 +427,10 @@ int main(int argc, char** argv) {
   for (int n : {0, 1, 2048, 2057, 65541}) select_test(n, 2048, stream);
   select_test(479, 1, stream);
   index_test(stream);
-  index_cutoff_test(stream);
+  for (int stride : {16, 1}) {
+    index_cutoff_test(stream, stride, 1, 0x1p-13f);
+    index_cutoff_test(stream, stride, 448, 0x1p-9f);  // Largest and smallest nonzero E4M3FN values.
+  }
   attention_precision_test(stream);
   attention_test({1, 0, -1}, 0, {1, 4}, stream);
   attention_test({3, 1, -1}, 1, {1, 4}, stream);

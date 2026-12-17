@@ -17,7 +17,7 @@ inline constexpr int kDsaTopK = 2048;
 inline constexpr int kDsaContext = 1 << 20;
 
 // All cache bytes encode finite E4M3FN (bias 7, maximum 448), not FNUZ.
-// Each scale is zero or a power of two in FP32. Multiply the decoded values by it.
+// Each scale is zero or a power of two in FP32. The decoded K/V times its scale must fit FP32.
 struct alignas(16) DsaKvRow {
   uint8_t k[256];
   uint8_t v[256];
@@ -63,6 +63,16 @@ CRUCIBLE_DSA_HD constexpr float scale(float amax) {
 CRUCIBLE_DSA_HD constexpr uint8_t encode(float x) { return format::EncodeE4(x); }
 CRUCIBLE_DSA_HD constexpr uint32_t half_pair(uint32_t x) { return format::HalfPair(x); }
 
+// HalfPair stores x * 2^-8. Convert to units of the smallest E4M3FN step, 2^-9.
+CRUCIBLE_DSA_HD constexpr int index_units(_Float16 half) { return int(float(half) * 0x1p17f); }
+
+// The full dot in these units is at most 128 * (448 * 512)^2 < 2^43 in magnitude.
+// Both pieces fit FP32 exactly. Scale by 2^-18 and round once, without an i64 cast to FP32.
+CRUCIBLE_DSA_HD constexpr float index_dot(int64_t sum) {
+  const int high = int(sum >> 20), low = int(sum & 0xfffff);
+  return float(high) * 4.0f + float(low) * 0x1p-18f;
+}
+
 // Ascending unsigned order for finite floats. Reserve 0 for excluded positions.
 CRUCIBLE_DSA_HD constexpr uint32_t score_key(float score) {
   const unsigned bits = __builtin_bit_cast(uint32_t, score);
@@ -73,8 +83,8 @@ CRUCIBLE_DSA_HD constexpr uint32_t score_key(float score) {
 }
 
 struct alignas(16) Partial {
-  float numerator[256];
-  float maximum, denominator;
+  float numerator[256], residual[256];
+  float maximum, denominator, denom_error;
 };
 
 }  // namespace dsa_detail
@@ -92,6 +102,7 @@ namespace dsa_detail {
 
 using Half2 = _Float16 __attribute__((ext_vector_type(2)));
 using U32x4 = unsigned __attribute__((ext_vector_type(4)));
+using I32x4 = int __attribute__((ext_vector_type(4)));
 using F32x4 = float __attribute__((ext_vector_type(4)));
 inline constexpr float inf = __builtin_inff();
 
@@ -162,6 +173,22 @@ __global__ void __launch_bounds__(160) pack_index(const float* __restrict__ q, c
   }
 }
 
+__device__ __forceinline__ I32x4 index_group(unsigned bytes) {
+  const Half2 even = __builtin_bit_cast(Half2, half_pair(bytes));
+  const Half2 odd = __builtin_bit_cast(Half2, half_pair(bytes >> 8));
+  return {index_units(even[0]), index_units(odd[0]), index_units(even[1]), index_units(odd[1])};
+}
+
+// XOR within each eight-lane group. Move both halves through the register path.
+template <int Mask>
+__device__ __forceinline__ int64_t index_peer(int64_t x) {
+  using Pair = int __attribute__((ext_vector_type(2)));
+  const Pair v = __builtin_bit_cast(Pair, x);
+  const Pair peer = {__builtin_amdgcn_mov_dpp(v[0], 0x160 | Mask, 15, 15, true),
+                     __builtin_amdgcn_mov_dpp(v[1], 0x160 | Mask, 15, 15, true)};
+  return __builtin_bit_cast(int64_t, peer);
+}
+
 // Four groups of eight lanes per wave. Each lane owns 16 columns for all four heads.
 // Scan a page per block. Reuse the decoded Q over four independent groups of keys.
 template <int CacheHint>
@@ -173,16 +200,13 @@ __global__ void __launch_bounds__(128) index_scores(const DsaIndexQuery* __restr
   const auto& q = query[r];
   const auto resource = __builtin_amdgcn_make_buffer_rsrc(
       const_cast<DsaIndexPage*>(pages + blockIdx.x), short(0), sizeof(DsaIndexPage), 0x31004000);
-  Half2 qh[4][8];
+  I32x4 qh[4][4];
 #pragma unroll
   for (int h = 0; h < 4; ++h) {
     U32x4 raw;
     __builtin_memcpy(&raw, q.q[h] + lane * 16, 16);
 #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-      qh[h][2 * i] = __builtin_bit_cast(Half2, half_pair(raw[i]));
-      qh[h][2 * i + 1] = __builtin_bit_cast(Half2, half_pair(raw[i] >> 8));
-    }
+    for (int i = 0; i < 4; ++i) qh[h][i] = index_group(raw[i]);
   }
 #pragma unroll 1
   for (int step = 0; step < 64; step += 16) {
@@ -191,22 +215,28 @@ __global__ void __launch_bounds__(128) index_scores(const DsaIndexQuery* __restr
     if (p < visible) {
       const U32x4 raw = __builtin_amdgcn_raw_buffer_load_b128(resource, slot * 128 + lane * 16, 0, CacheHint);
       const unsigned bits = __builtin_amdgcn_raw_buffer_load_b32(resource, 8192 + slot * 4, 0, CacheHint);
-      float dot[4] = {};
+      // Keep even the smallest product through cancellation in a lane or across lanes.
+      int64_t dot[4] = {};
 #pragma unroll
       for (int i = 0; i < 4; ++i) {
-        const Half2 a = __builtin_bit_cast(Half2, half_pair(raw[i]));
-        const Half2 b = __builtin_bit_cast(Half2, half_pair(raw[i] >> 8));
+        const I32x4 key = index_group(raw[i]);
 #pragma unroll
         for (int h = 0; h < 4; ++h) {
-          dot[h] = __builtin_amdgcn_fdot2(a, qh[h][2 * i], dot[h], false);
-          dot[h] = __builtin_amdgcn_fdot2(b, qh[h][2 * i + 1], dot[h], false);
+#pragma unroll
+          for (int d = 0; d < 4; ++d) {
+            // Force a signed multiply-add. Clang otherwise emits unsigned MADs and sign corrections.
+            asm("v_mad_i64_i32 %0, null, %1, %2, %0" : "+v"(dot[h]) : "v"(key[d]), "v"(qh[h][i][d]));
+          }
         }
       }
       score = 0;
 #pragma unroll
       for (int h = 0; h < 4; ++h) {
-        // Restore both binary16 bias shifts. ReLU precedes the signed gate.
-        score += fmaxf(0.0f, wave_sum<8>(dot[h]) * 65536.0f) * q.weight[h];
+        dot[h] += index_peer<4>(dot[h]);
+        dot[h] += index_peer<2>(dot[h]);
+        dot[h] += index_peer<1>(dot[h]);
+        // ReLU precedes the signed gate.
+        score += fmaxf(0.0f, index_dot(dot[h])) * q.weight[h];
       }
       score *= __builtin_bit_cast(float, bits);
     }
@@ -358,14 +388,14 @@ __global__ void __launch_bounds__(512) mqa(const float* __restrict__ query, cons
     float next = maximum;
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
-      float dot = 0;
+      float dot = 0, dot_error = 0;
 #pragma unroll
       for (int g = 0; g < 2; ++g) {
         const F32x4 key = tile[0][i][g][lane];
 #pragma unroll
-        for (int d = 0; d < 4; ++d) dot = fmaf(q[g][d], key[d], dot);
+        for (int d = 0; d < 4; ++d) add_product(q[g][d], key[d], dot, dot_error);
       }
-      dot = wave_sum<32>(dot);
+      dot = wave_sum<32>(dot, dot_error);
       logit[i] = live[i] ? dot * 0.0625f : -inf;  // 1/sqrt(256)
       next = fmaxf(next, logit[i]);
     }
@@ -402,26 +432,27 @@ __global__ void __launch_bounds__(512) mqa(const float* __restrict__ query, cons
     }
     __syncthreads();
   }
-  denominator += denom_error;
-#pragma unroll
-  for (int g = 0; g < 2; ++g) acc[g] += error[g];
   if (splits == 1) {
+    denominator += denom_error;
     const float divisor = denominator ? denominator : 1.0f;
 #pragma unroll
     for (int g = 0; g < 2; ++g) {
-      const F32x4 result = acc[g] / divisor;
+      const F32x4 result = (acc[g] + error[g]) / divisor;
       __builtin_memcpy(out + h * 256 + g * 128 + lane * 4, &result, 16);
     }
     if (lse && !lane) lse[h] = denominator ? maximum + logf(denominator) : inf;
   } else {
+    // Another split can cancel the high part. Keep the residual until the merge.
     Partial& partial = partials[h * splits + split];
 #pragma unroll
     for (int g = 0; g < 2; ++g) {
       __builtin_memcpy(partial.numerator + g * 128 + lane * 4, &acc[g], 16);
+      __builtin_memcpy(partial.residual + g * 128 + lane * 4, &error[g], 16);
     }
     if (!lane) {
       partial.maximum = maximum;
       partial.denominator = denominator;
+      partial.denom_error = denom_error;
     }
   }
 }
@@ -444,6 +475,7 @@ __global__ void __launch_bounds__(256) merge(const Partial* __restrict__ partial
       const float w = expf(src[s].maximum - origin);
       weights[s] = w;
       add_product(src[s].denominator, w, sum, error);
+      error = fmaf(src[s].denom_error, w, error);
     }
     sum = wave_sum<32>(sum, error);
     if (!d) {
@@ -454,7 +486,10 @@ __global__ void __launch_bounds__(256) merge(const Partial* __restrict__ partial
   __syncthreads();
   float numerator = 0, error = 0;
 #pragma unroll 4
-  for (int s = 0; s < splits; ++s) add_product(weights[s], src[s].numerator[d], numerator, error);
+  for (int s = 0; s < splits; ++s) {
+    add_product(weights[s], src[s].numerator[d], numerator, error);
+    add_product(weights[s], src[s].residual[d], numerator, error);
+  }
   out[h * 256 + d] = (numerator + error) / divisor;
 }
 
@@ -462,6 +497,9 @@ __global__ void __launch_bounds__(256) merge(const Partial* __restrict__ partial
 
 // All launchers enqueue on 'stream'. Arrays are contiguous, non-overlapping device
 // buffers. Supply finite inputs, with no overflow in scales, dot products or sums.
+// For both packers, require |x| < 0x1.fp127f for each FP8 source value (Q, K or V).
+// At equality E4M3FN rounds to magnitude 256 (code 120) at scale 2^120.
+// Decoding would overflow FP32 even for finite BF16 input.
 // K and V are [count][256] FP32, usually BF16 projection results widened to FP32.
 inline hipError_t launch_dsa_pack_kv(const float* k, const float* v, DsaKvRow* dst, int count,
                                      hipStream_t stream) {

@@ -30,6 +30,17 @@ int main() {
         const float expected = dsa_ref::fp8(i ? b : a);
         check(std::bit_cast<unsigned>(float(v) * 256) == std::bit_cast<unsigned>(expected),
               "packed finite E4M3FN widening");
+        check(dd::index_units(v) == expected * 512.0f, "exact fixed-point index operand");
+      }
+    }
+  }
+  // Probe the first rounding midpoint above each power of two in the dot range.
+  for (int bit = 0; bit <= 42; ++bit) {
+    const int64_t unit = int64_t(1) << bit, half = unit >> 24;
+    for (int sign : {1, -1}) {
+      for (int delta = -1; delta <= 1; ++delta) {
+        const int64_t sum = sign * (unit + half + delta);
+        check(dd::index_dot(sum) == float(double(sum) * 0x1p-18), "fixed-point dot rounding");
       }
     }
   }
@@ -42,6 +53,14 @@ int main() {
   }
   check(dd::scale(0x1.ep127f) == 0x1p120f && dsa_ref::scale(0x1.ep127f) == 0x1p120f,
         "largest FP8 block scale");
+  // At this BF16 midpoint ties-to-even selects code 120. Decoding would overflow FP32.
+  constexpr float limit = 0x1.fp127f;
+  for (float x : {std::nextafter(limit, 0.0f), limit}) {
+    const float s = dd::scale(x);
+    const uint8_t code = dd::encode(x / s);
+    check(s == 0x1p120f && code == (x < limit ? 119 : 120), "FP8 cache overflow boundary");
+    check(std::isfinite(dsa_ref::fp8(code) * s) == (x < limit), "decoded FP32 range");
+  }
   for (int e = -126; e <= 119; ++e) {
     const float edge = std::ldexp(448.0f, e);
     for (float x : {std::nextafter(edge, 0.0f), edge, std::nextafter(edge, dsa_ref::inf)}) {
@@ -60,7 +79,7 @@ int main() {
   constexpr nk::DsaBatch shape{6, 3, -1};
   for (int i = 0; i < 6; ++i) check(shape.visible(i) == std::min(i, 3), "causal boundary");
   check(nk::dsa_workspace_bytes(1, 1) == 0, "unsplit storage");
-  check(nk::dsa_workspace_bytes(3, 7) == 3 * 7 * 16 * 1040, "split storage");
+  check(nk::dsa_workspace_bytes(3, 7) == 3 * 7 * 16 * 2064, "split storage with residuals");
 
   // Signed gates act after ReLU. The second key starts a new page.
   std::array<uint8_t, 8448 * 2> pages{};
