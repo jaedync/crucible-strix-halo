@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Summarize complete cold ABBA runs. Never extrapolate from partial shards."""
 import argparse
+import hashlib
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 from math import isfinite
@@ -82,10 +83,24 @@ def pairs(lines):
     return result
 
 
+def inventory(matrices, shards):
+    if sorted(shards) != [(1,153),(2,144),(3,123)]:
+        raise ValueError('missing or duplicate shard completion records')
+    # Sorted name, output count and input count from snapshot 9cd610c3.
+    keys = sorted(f'{m.name} {m.n} {m.k}' for m in matrices)
+    digest = hashlib.sha256('\n'.join(keys).encode()).hexdigest()
+    if digest != '747853e0c0e6042e9f5669d79776aac5ef0a0e82828c4c8d2d53737f436f5c2f':
+        raise ValueError('unexpected matrix identity or shape')
+
+
 def summarize(lines):
     results = pairs(lines)
     matrices = {}
+    shards = []
     for line in lines:
+        if line.startswith('complete shard='):
+            done = fields(line.split()[1:])
+            shards.append((int(done['shard']), int(done['matrices'])))
         if not line.startswith('matrix layers.'):
             continue
         _, name, *args = line.split()
@@ -93,6 +108,7 @@ def summarize(lines):
         if name in matrices or m.raw != m.n*m.k*2 or m.packed <= 0:
             raise ValueError(f'bad matrix: {name}')
         matrices[name] = m
+    inventory(matrices.values(), shards)
     if (Counter(m.k for m in matrices.values()) != {3072:264,1536:32,768:28,4:96}
             or sum(m.raw for m in matrices.values()) != 4307877888):
         raise ValueError('expected all 420 unscaled trunk matrices')

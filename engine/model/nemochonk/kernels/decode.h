@@ -142,25 +142,33 @@ __global__ void __launch_bounds__(kThreads) HeadKernel(
   }
 }
 
-template<int Cache>
+template<int Cache,int Rows=1>
 __global__ void __launch_bounds__(kThreads) DenseKernel(
     const uint16_t* w, const float* x, float* y, int n, int k, int stride) {
   const int row = blockIdx.x*kWaves + (threadIdx.x>>5), lane = threadIdx.x & 31;
   if (row >= n) return;
   const auto rs = StreamRsrc(reinterpret_cast<const uint32_t*>(w + size_t(blockIdx.x)*kWaves*k),kWaves*k*2);
-  const float* src = x + size_t(blockIdx.y)*k;
-  float sum = 0;
-#pragma unroll 3
+  const size_t first = size_t(blockIdx.y)*Rows;
+  float sum[Rows] = {};
+  constexpr int unroll = Rows==1 ? 3 : 1;
+#pragma clang loop unroll_count(unroll)
   for (int j=0;j<k;j+=256) {
     const auto v = LoadB128<Cache>(rs,(row%kWaves)*k*2+lane*16,j*2);
 #pragma unroll
-    for (int i=0;i<4;++i) {
-      sum = fmaf(format::Expand(v[i]),src[j+lane*8+2*i],sum);
-      sum = fmaf(format::Expand(v[i]>>16),src[j+lane*8+2*i+1],sum);
+    for (int r=0;r<Rows;++r) {
+      const float* src = x + (first+r)*k+j+lane*8;
+#pragma unroll
+      for (int i=0;i<4;++i) {
+        sum[r] = fmaf(format::Expand(v[i]),src[2*i],sum[r]);
+        sum[r] = fmaf(format::Expand(v[i]>>16),src[2*i+1],sum[r]);
+      }
     }
   }
-  sum = Sum(sum);
-  if (!lane) y[size_t(blockIdx.y)*stride+row] = sum;
+#pragma unroll
+  for (int r=0;r<Rows;++r) {
+    float result=Sum(sum[r]);
+    if (!lane) y[(first+r)*stride+row] = result;
+  }
 }
 
 inline bool DenseShape(int rows, int n, int k, int stride) {
@@ -192,8 +200,14 @@ inline hipError_t DenseDecode(const uint16_t* w, const float* x, float* y, int r
   const int blocks=(n+linear::kWaves-1)/linear::kWaves;
   if (k==3072 && rows%4==0)
     linear::HeadKernel<4><<<dim3(blocks,rows/4),linear::kThreads,0,stream>>>(w,x,y,n,stride);
+  else if (k==3072 && rows==3)
+    linear::HeadKernel<3><<<blocks,linear::kThreads,0,stream>>>(w,x,y,n,stride);
+  else if (k==3072 && rows==2)
+    linear::HeadKernel<2><<<blocks,linear::kThreads,0,stream>>>(w,x,y,n,stride);
   else if (k==3072)
     linear::HeadKernel<1><<<dim3(blocks,rows),linear::kThreads,0,stream>>>(w,x,y,n,stride);
+  else if (rows%4==0)
+    linear::DenseKernel<linear::kCold,4><<<dim3(blocks,rows/4),linear::kThreads,0,stream>>>(w,x,y,n,k,stride);
   else linear::DenseKernel<linear::kCold><<<dim3(blocks,rows),linear::kThreads,0,stream>>>(w,x,y,n,k,stride);
   return hipGetLastError();
 }

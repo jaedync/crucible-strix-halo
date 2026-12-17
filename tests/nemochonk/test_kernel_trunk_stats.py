@@ -25,6 +25,13 @@ class ColdTiming(unittest.TestCase):
             with self.assertRaises(ValueError):
                 stats.pairs(bad)
 
+    def test_wrong_matrix_identity_or_incomplete_shards(self):
+        fake = [stats.Matrix('layers.999.not_a_real_matrix.weight',9216,3072,56623104,39281782,0)]
+        with self.assertRaisesRegex(ValueError,'identity'):
+            stats.inventory(fake,[(1,153),(2,144),(3,123)])
+        with self.assertRaisesRegex(ValueError,'shard'):
+            stats.inventory(fake,[(1,153),(2,144)])
+
     def test_gate(self):
         self.assertFalse(stats.original_gate(9216,3072))
         self.assertTrue(stats.original_gate(2560,6144))

@@ -363,7 +363,7 @@ int main(int argc, char** argv) {
     Experts(down,135,real,true);
     Experts(down,277,real,true);
   }
-  for (int rows : {1,4,8,35,65}) {
+  for (int rows : {1,2,3,4,8,35,65}) {
     Dense(3072,256,rows,real);
     Dense(12288,72,rows,false);
   }

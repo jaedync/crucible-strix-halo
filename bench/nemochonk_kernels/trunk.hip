@@ -29,11 +29,8 @@ struct Probe {
 
   Probe(const trunk::Matrix& m,const h::Packed& p) :
     native(m.data),words(p.words),lut(std::vector<uint32_t>(p.table.begin(),p.table.end())),
-    index(p.rows),input(Input(m.k)),plain(m.n*4),packed(m.n*4),rows(m.n),k(m.k),
-    blocks((p.rows.size()+h::kWaves-1)/h::kWaves),escape(p.escape_bits) {
-    NK_CHECK(hipMemset(plain.ptr,0xff,plain.n*4));
-    NK_CHECK(hipMemset(packed.ptr,0x7f,packed.n*4));
-  }
+    index(p.rows),input(Input(m.k)),plain(m.n*4+32),packed(m.n*4+32),rows(m.n),k(m.k),
+    blocks((p.rows.size()+h::kWaves-1)/h::kWaves),escape(p.escape_bits) {}
 
   template<unsigned K,unsigned Batch>
   hipError_t Huff() {
@@ -59,17 +56,28 @@ struct Probe {
     return Huff<3072,Batch>();
   }
 
-  template<unsigned Batch> void Compare(measure::Timer& timer,const std::string& name) {
-    auto launch=[&](bool b){return Run<Batch>(b);};
-    NK_CHECK(launch(false));
-    NK_CHECK(launch(true));
+  template<unsigned Batch> void Check(const std::string& name) {
+    // Poison each batch separately so an earlier width cannot hide a missing store.
+    NK_CHECK(hipMemset(plain.ptr,0xff,plain.n*sizeof(float)));
+    NK_CHECK(hipMemset(packed.ptr,0x7f,packed.n*sizeof(float)));
+    NK_CHECK(Run<Batch>(false));
+    NK_CHECK(Run<Batch>(true));
     auto a=plain.Get(),b=packed.Get();
     for (size_t i=0;i<Batch*rows;++i)
       if (!std::isfinite(a[i]) || std::bit_cast<uint32_t>(a[i])!=std::bit_cast<uint32_t>(b[i]))
         throw std::runtime_error(name+" output mismatch at "+std::to_string(i));
+    for (size_t i=Batch*rows;i<a.size();++i)
+      if (std::bit_cast<uint32_t>(a[i])!=0xffffffffu || std::bit_cast<uint32_t>(b[i])!=0x7f7f7f7fu)
+        throw std::runtime_error(name+" write beyond active rows");
+  }
+
+  template<unsigned Batch> void Compare(measure::Timer& timer,const std::string& name) {
+    auto launch=[&](bool b){return Run<Batch>(b);};
+    Check<Batch>(name);
     const std::string label=name+"/"+std::to_string(Batch);
     std::printf("parity %s rows=%u ulp=0\n",label.c_str(),rows*Batch);
     timer.Compare(label,native.n*2,2.*native.n*Batch,launch);
+    Check<Batch>(name);
   }
 };
 
