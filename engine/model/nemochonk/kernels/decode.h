@@ -58,8 +58,11 @@ static __global__ void PrepareKernel(uint16_t* w, const float* scales, unsigned 
   unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= n) return;
   const float s = scales[i/32];
-  if (format::ValidQScale(s)) w[i] = format::Prepare(w[i],s);
-  else atomicExch(bad,1);
+  if (format::ValidQScale(s) && (w[i]&0x7f80)!=0x7f80) {
+    const auto rounded = format::Prepare(w[i],s);
+    if ((rounded&0x7f80)!=0x7f80) { w[i]=rounded; return; }
+  }
+  atomicExch(bad,1);
 }
 
 // Four adjacent lanes consume one 32-value block. Scale only once after

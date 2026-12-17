@@ -25,8 +25,12 @@ static __global__ void Pack(const uint16_t* src, const float* qscale, uint8_t* v
     atomicExch(bad,1);
     return;
   }
-  if (!(i&31)) scales[i/32]=__float_as_uint(s)>>23;
-  values[i]=format::EncodeE4(format::Expand(w)/s);
+  const unsigned e=__float_as_uint(s)>>23;
+  const uint8_t code=format::EncodeE4(format::Expand(w)/s);
+  // Rounding can lift the largest finite BF16 value to exactly 2^128.
+  if (e+((code&127)>>3)>=262) { atomicExch(bad,1); return; }
+  if (!(i&31)) scales[i/32]=e;
+  values[i]=code;
 }
 
 using Half2 = _Float16 __attribute__((ext_vector_type(2)));
@@ -136,6 +140,9 @@ inline hipError_t Mx8Project(Mx8Matrix matrix, const float* x, float* y, int row
   const int n=matrix.n,k=matrix.k;
   if (!matrix.values || !matrix.scales || !mx8::Shape(n,k) || !x || !y ||
       rows<1 || rows>4096 || stride<n) return hipErrorInvalidValue;
+  const size_t count=size_t(n)*k, output=size_t(rows-1)*stride+n;
+  if (linear::Overlap(x,size_t(rows)*k,y,output) || linear::Overlap(matrix.values,count,y,output) ||
+      linear::Overlap(matrix.scales,count/32,y,output)) return hipErrorInvalidValue;
   if (rows>8 && !exact) {
     linear::DenseLdsKernel<<<dim3((n+63)/64,(rows+63)/64),linear::kThreads,0,stream>>>(
         mx8::Fragments{matrix},x,y,rows,n,k,stride);

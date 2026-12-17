@@ -19,6 +19,10 @@ static void Project(int n, int k) {
     const float val = (int(rng()%2049)-1024)*std::ldexp(1.f,-int(rng()%12));
     w[i]=format::Bfloat(val*s[i/32]);
   }
+  for (int e=1;e<10;++e) {
+    s[e]=std::ldexp(1.f,e-127);
+    for (int j=0;j<32;++j) w[32*e+j]=format::Bfloat(s[e]*j/16.f);
+  }
   Buffer<uint16_t> dw(w);
   Buffer<float> sx(s), dx(x), y(67*(n+3)), ref(67*(n+3));
   Buffer<uint8_t> codes(w.size()), exp(s.size());
@@ -55,6 +59,16 @@ static void Project(int n, int k) {
     }
   }
   assert(Mx8Project(matrix,dx.ptr,y.ptr,3,n-1,true,nullptr)==hipErrorInvalidValue);
+  assert(Mx8Project(matrix,dx.ptr,dx.ptr,1,n,false,nullptr)==hipErrorInvalidValue);
+  assert(Mx8Project(matrix,dx.ptr,(float*)codes.ptr,1,n,false,nullptr)==hipErrorInvalidValue);
+  assert(Mx8Project(matrix,dx.ptr,(float*)exp.ptr,1,n,false,nullptr)==hipErrorInvalidValue);
+  const uint16_t large=0x7f78;
+  const float power=0x1p120f;
+  NK_CHECK(hipMemcpy(dw.ptr,&large,2,hipMemcpyHostToDevice));
+  NK_CHECK(hipMemcpy(sx.ptr,&power,4,hipMemcpyHostToDevice));
+  NK_CHECK(PackMx8(dw.ptr,sx.ptr,codes.ptr,exp.ptr,n,k,bad.ptr,nullptr));
+  assert(bad.Get()[0]==1);
+  NK_CHECK(hipMemset(bad.ptr,0,sizeof(int)));
   NK_CHECK(hipMemset(sx.ptr,0,sizeof(float)));
   NK_CHECK(PackMx8(dw.ptr,sx.ptr,codes.ptr,exp.ptr,n,k,bad.ptr,nullptr));
   assert(bad.Get()[0]==1);
