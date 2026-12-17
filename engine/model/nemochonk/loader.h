@@ -2,6 +2,7 @@
 
 #include "schema.h"
 #include "../../exl3/safetensors.h"
+#include "../../runtime/sha256.h"
 #include <algorithm>
 #include <bit>
 #include <cerrno>
@@ -80,47 +81,13 @@ template<class F> void Object(st::Scanner& s, F field) {
   s.Expect('}');
 }
 
-using Fields = std::unordered_map<std::string,std::string>;
-inline void FieldsFrom(st::Scanner& s, std::string_view text, Fields& fields,
-                       const std::string& prefix = "", unsigned depth = 0) {
-  Require(depth < 12, "params nesting too deep");
-  Object(s, [&](const auto& name) {
-    Require(name.find('.') == std::string::npos, "invalid params key");
-    const auto key = prefix + name;
-    if (s.Peek('{')) return FieldsFrom(s, text, fields, key + ".", depth+1);
-    s.Ws();
-    auto start = s.pos();
-    s.Skip();
-    fields.emplace(key, text.substr(start, s.pos()-start));
-  });
-}
 inline void ValidateParams(std::string_view text) {
-  st::Scanner s(text, "params.json", true);
-  Fields values;
-  FieldsFrom(s, text, values);
-  s.Finish();
-  const Fields expected{
-    {"dim","3072"},{"n_layers","72"},{"vocab_size","262144"},{"max_position_embeddings","1048576"},
-    {"hybrid_layer_pattern","\"" + std::string(kPattern) + "\""},{"norm_eps","1e-05"},
-    {"n_heads","16"},{"n_kv_heads","1"},{"head_dim","256"},{"nope","\"nope\""},
-    {"dsa.topk","2048"},{"dsa.n_heads","4"},{"dsa.head_dim","128"},{"dsa.norm_eps","1e-06"},
-    {"dsa.fp8_indexer","true"},{"dsa.fp8_kv_cache","true"},{"dsa.match_nope","true"},
-    {"gdp.n_qk_heads","24"},{"gdp.n_v_heads","24"},{"gdp.qk_head_dim","128"},
-    {"gdp.v_head_dim","64"},{"gdp.conv_kernel_size","4"},{"gdp.num_householder","3"},
-    {"gdp.decay.activation","\"softplus\""},{"gdp.output_gate","\"mamba2\""},
-    {"residual.wide_residual.num_residuals","3"},{"residual.wide_residual.retention.max_forget","0.1"},
-    {"moe.num_experts","512"},{"moe.num_experts_per_tok","10"},{"moe.routed_scale","3.16"},
-    {"moe.expert_latent_dim","768"},{"moe.expert_hidden_dim","4096"},{"moe.num_shared_experts","1"},
-    {"moe.expert_latent_rms_norm","true"},{"moe.shortcut_moe_pos1","true"},
-    {"moe.renorm_strategy","\"NORMALIZED_SIGMOID\""},{"moe.router_bias_space","\"score\""},
-    {"ffn_type","\"squared_relu\""},{"squared_relu_tanh_clamp_scale","16.0"},
-    {"converted.PackMxfp4RoutedExperts","true"},{"quantization.qformat_weight","\"fp8_e4m3\""},
-    {"quantization.block_size_in","32"},{"quantization.block_size_out","1"},
-    {"mtp.depth","3"},{"mtp.n_layers","1"},{"mtp.shortcut_moe","true"},{"mtp.is_moe","true"},
-    {"mtp.dsa.fp8_kv_cache","false"},{"mtp.dsa.fp8_indexer","true"},{"mtp.dsa.topk","2048"}};
-  for (const auto& [k,v] : expected) {
-    if (values[k] != v) throw std::runtime_error("NemoChonk: incompatible params.json field " + k);
-  }
+  // Bind the direct ABI to the same revision as the Rust server. Several flags
+  // change arithmetic without changing a single tensor shape (e.g. MTP norms).
+  Sha256 hash;
+  hash.Update(reinterpret_cast<const uint8_t*>(text.data()),text.size());
+  Require(hash.HexDigest() == "71eac6d54e6636845b090254b840e7950992e0be5ff4a0fe0ef5e8fa03b4a297",
+          "incompatible params.json; use the original Nano Preview revision 9cd610c3");
 }
 using Index = std::unordered_map<std::string,int>;
 inline Index ParseIndex(std::string_view json, const Layout& schema) {

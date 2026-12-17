@@ -88,7 +88,10 @@ int main(int argc, char** argv) {
   rejects([&] { ValidateParams(R"({"dim":3072,"dim":4})"); });
   if (argc == 2) {
     const std::string root = argv[1];
-    ValidateParams(ReadText(root + "/params.json"));
+    auto params = ReadText(root + "/params.json");
+    ValidateParams(params);
+    params.replace(params.find("megatron"),8,"eagle");
+    rejects([&] { ValidateParams(params); });
     const auto index = ParseIndex(ReadText(root + "/consolidated.safetensors.index.json"), schema);
     const uint64_t sizes[] = {19996504714ULL,19976059410ULL,19996831516ULL,3314456070ULL};
     size_t count = 0;
