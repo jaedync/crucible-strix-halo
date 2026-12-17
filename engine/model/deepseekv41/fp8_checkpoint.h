@@ -94,6 +94,8 @@ inline bool Dsv41BlockFp8(Dsv41TensorReader& ck, const std::string& prefix, int 
     if (ck.Has(prefix + ".scale")) throw std::runtime_error("deepseek_v41: unexpected scale on " + prefix);
     return false;
   }
+  if (ck.Has(prefix + ".trellis") || ck.Has(prefix + ".mcg") || ck.Has(prefix + ".out_scales"))
+    throw std::runtime_error("deepseek_v41: conflicting FP8 projection format on " + prefix);
   const auto& scale = ck.Info(prefix + ".scale");
   if (in_dim <= 0 || out_dim <= 0 || in_dim % 32 || out_dim % 32 ||
       weight.shape != std::vector<int64_t>{out_dim, in_dim} || scale.dtype != "F8_E8M0" ||

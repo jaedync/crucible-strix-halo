@@ -19,6 +19,7 @@
 #include <fstream>
 #include <random>
 #include <string>
+#include <tuple>
 #include <unistd.h>
 #include <vector>
 
@@ -291,6 +292,42 @@ static void CheckBlockScales(const fs::path& dir) {
   auto bad_w = w;
   bad_w.bytes.back() = 0xff;
   check(bad_w, s, false);
+  // An exponent alone cannot establish overflow. Only its own 32x32 tile matters.
+  for (const auto [code, exponent, ok] : {std::tuple{0x7e, 246, true}, {0x7e, 247, false},
+                                         {0x7e, 254, false}, {0x38, 254, true}}) {
+    auto weight = w, scale = s;
+    weight.bytes.back() = code;
+    weight.bytes[0] = 0x7e;
+    scale.bytes.back() = exponent;
+    WriteShard(dir / "a.safetensors", {weight});
+    WriteShard(dir / "b.safetensors", {scale});
+    st::Checkpoint index(dir.string());
+    Dsv41TensorReader reader(index);
+    std::vector<uint8_t> data(w.bytes.size()), factors(s.bytes.size());
+    auto ops = std::vector{MakeDsv41RawDirectOp(reader, w.name, data.data(), data.size()),
+                           MakeDsv41RawDirectOp(reader, s.name, factors.data(), factors.size())};
+    HostDeviceSink sink;
+    try {
+      (void)ExecuteDsv41StreamPlan(dir.string(), ops, {2, 4096, 4096}, sink);
+      CHECK(ok);
+    } catch (const std::runtime_error&) {
+      CHECK(!ok);
+    }
+  }
+  // Unsplit wo_a must not validate the dense shape and then plan a stray trellis instead.
+  WriteShard(dir / "a.safetensors", {w, {"proj.trellis", "I16", {1}, {0, 0}}});
+  WriteShard(dir / "b.safetensors", {s});
+  std::ofstream(dir / "model.safetensors.index.json")
+      << R"({"weight_map":{"proj.weight":"a.safetensors","proj.trellis":"a.safetensors","proj.scale":"b.safetensors"}})";
+  st::Checkpoint index(dir.string());
+  Dsv41TensorReader ck(index);
+  bool rejected = false;
+  try {
+    stream_detail::ValidateWoA(ck, "proj", 96, 32, 2);
+  } catch (const std::runtime_error&) {
+    rejected = true;
+  }
+  CHECK(rejected);
 }
 
 static void CheckRexl3(const fs::path& dir, bool split) {
@@ -422,6 +459,7 @@ int main() {
     HostDeviceSink sink;
     const Dsv41StreamStats st_res = ExecuteDsv41StreamPlan(base.string(), ops, scfg, sink);
 
+    CHECK(st_res.staging_bytes == size_t(workers) * 2 * scfg.stage_bytes);
     CHECK(st_res.shards_loaded == 4u);
     CHECK(st_res.ops_completed == ops.size());
     CHECK(st_res.max_open_shard_fds == 1u);
@@ -488,8 +526,20 @@ int main() {
 
     // Regression H3: default combined host staging (raw + pinned across workers) must stay <= 64 MiB.
     {
-      const Dsv41StreamConfig def_cfg{};
-      CHECK(static_cast<size_t>(def_cfg.num_workers) * 2u * def_cfg.stage_bytes <= (size_t(64) << 20));
+      Dsv41UploadOp k5, k6;
+      k5.kind = k6.kind = Dsv41UploadOpKind::kExl3Trellis;
+      k5.p1 = 2304;
+      k5.p2 = 5;
+      k6.p1 = 5120;
+      k6.p2 = 6;
+      CHECK(Dsv41StageBytes({k5, k6}, {}) * 4 * 2 == (size_t(64) << 20));
+      bool rejected = false;
+      try {
+        (void)Dsv41StageBytes({k5, k6}, {4, (size_t(8) << 20) + 1});
+      } catch (const std::invalid_argument&) {
+        rejected = true;
+      }
+      CHECK(rejected);
     }
 
     // Regression M6: checked size_t overflow in public op builders.

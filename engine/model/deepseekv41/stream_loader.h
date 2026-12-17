@@ -14,6 +14,7 @@
 #include <cstring>
 #include <exception>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -70,6 +71,7 @@ struct Dsv41UploadOp {
   int p0 = 0;  // in_dim (EXL3)
   int p1 = 0;  // out_dim (EXL3)
   int p2 = 0;  // k (EXL3)
+  std::shared_ptr<const st::TensorInfo> fp8_weights;  // For range checks on the matching scale op.
 };
 
 // Defaults enforce <= 64 MiB combined host staging across 4 workers (8 MiB raw + 8 MiB pinned per worker)
@@ -79,6 +81,18 @@ struct Dsv41StreamConfig {
   size_t stage_bytes = size_t(8) << 20;
   size_t window_bytes = size_t(64) << 20;
 };
+
+inline size_t Dsv41StageBytes(const std::vector<Dsv41UploadOp>& ops, const Dsv41StreamConfig& cfg) {
+  size_t stage = std::max<size_t>(4096, cfg.stage_bytes);
+  // A transposed EXL3 strip must hold at least one complete row of tiles.
+  for (const auto& op : ops) {
+    if (op.kind == Dsv41UploadOpKind::kExl3Trellis)
+      stage = std::max(stage, size_t(op.p1 / 16) * crucible::TileDwords(op.p2) * sizeof(uint32_t));
+  }
+  if (stage > (size_t{32} << 20) / std::max(1, cfg.num_workers))
+    throw std::invalid_argument("deepseek_v41: reduce upload workers or stage size to fit 64 MiB");
+  return stage;
+}
 
 inline size_t CheckedStreamMul(size_t a, size_t b, const char* what) {
   if (a != 0u && b > std::numeric_limits<size_t>::max() / a) {
@@ -96,6 +110,7 @@ struct Dsv41StreamStats {
   size_t bytes_read = 0;
   size_t bytes_evicted = 0;
   size_t large_exl3_strip_ops = 0;
+  size_t staging_bytes = 0;
 };
 
 inline Dsv41UploadOp MakeDsv41RawDirectOp(auto& ck, const std::string& name, uint8_t* dst, size_t bytes) {
@@ -110,6 +125,14 @@ inline Dsv41UploadOp MakeDsv41RawDirectOp(auto& ck, const std::string& name, uin
   op.dst = dst;
   op.dst_bytes = bytes;
   op.kind = Dsv41UploadOpKind::kRawDirect;
+  if (ti.dtype == "F8_E8M0") {
+    if (!name.ends_with(".scale")) throw std::runtime_error("deepseek_v41: expected FP8 scale suffix");
+    const auto& w = ck.Info(name.substr(0, name.size() - 6) + ".weight");
+    if (w.dtype != "F8_E4M3" || w.shape.size() != 2 || w.shape[0] <= 0 || w.shape[1] <= 0 ||
+        w.shape[0] % 32 || w.shape[1] % 32 || ti.shape != std::vector<int64_t>{w.shape[0] / 32, w.shape[1] / 32})
+      throw std::runtime_error("deepseek_v41: mismatched block scale on " + name);
+    op.fp8_weights = std::make_shared<st::TensorInfo>(w);
+  }
   // Only raw copies support FP8. Scalar conversion ops must not interpret byte codes as halves.
   op.src_dtype = ti.dtype == "F8_E4M3" ? Dsv41SrcDtype::kE4M3 :
                  ti.dtype == "F8_E8M0" ? Dsv41SrcDtype::kE8M0 : ParseDsv41SrcDtype(ti.dtype, name);
@@ -294,6 +317,39 @@ struct ScopedFd {
   ScopedFd(const ScopedFd&) = delete;
   ScopedFd& operator=(const ScopedFd&) = delete;
 };
+
+// Codes up to 246 cannot overflow: 448 * 2^119 fits in FP32. For higher
+// exponents the answer depends on the corresponding 32x32 tile. Reuse the
+// idle upload stages and close each scale file before opening its weights.
+inline void CheckLargeFp8Scales(const std::string& dir, const Dsv41UploadOp& op, uint8_t* scales,
+                               uint8_t* weights, size_t stage_bytes) {
+  const auto& w = *op.fp8_weights;
+  const size_t cols = w.shape[1], scale_cols = cols / 32;
+  for (size_t base = 0; base < op.file_bytes; base += stage_bytes) {
+    const size_t n = std::min(stage_bytes, op.file_bytes - base);
+    {
+      ScopedFd fd(::open((dir + "/" + op.shard).c_str(), O_RDONLY | O_CLOEXEC));
+      if (fd.fd < 0) throw std::runtime_error("deepseek_v41: cannot reopen " + op.shard);
+      PreadExact(fd.fd, scales, n, op.file_offset + base, op.shard);
+    }
+    if (*std::max_element(scales, scales + n) <= 246) continue;
+    ScopedFd fd(::open((dir + "/" + w.file).c_str(), O_RDONLY | O_CLOEXEC));
+    if (fd.fd < 0) throw std::runtime_error("deepseek_v41: cannot reopen " + w.file);
+    for (size_t i = 0; i < n; ++i) {
+      if (scales[i] <= 246) continue;
+      const size_t tile = base + i;
+      const size_t start = (tile / scale_cols) * 32 * cols + (tile % scale_cols) * 32;
+      const float scale = F8E8M0ToF32(scales[i]);
+      for (int r = 0; r < 32; ++r) {
+        PreadExact(fd.fd, weights, 32, w.begin + start + r * cols, w.file);
+        for (int j = 0; j < 32; ++j) {
+          if (!std::isfinite(F8E4M3FnToF32(weights[j]) * scale))
+            throw std::runtime_error("deepseek_v41: FP8 block overflows FP32 in " + w.file);
+        }
+      }
+    }
+  }
+}
 
 struct DefaultStageProvider {
   std::vector<std::vector<uint8_t>> stages;
@@ -725,7 +781,8 @@ inline Dsv41StreamStats ExecuteDsv41StreamPlan(const std::string& dir, const std
   if (ops.empty()) return stats;
 
   const int workers = std::max(1, cfg.num_workers);
-  const size_t stage_bytes = std::max<size_t>(4096u, cfg.stage_bytes);
+  const size_t stage_bytes = Dsv41StageBytes(ops, cfg);
+  stats.staging_bytes = size_t(workers) * 2 * stage_bytes;
   const size_t window_bytes = std::max<size_t>(stage_bytes, cfg.window_bytes);
 
   stream_detail::DefaultStageProvider default_stages;
@@ -746,8 +803,10 @@ inline Dsv41StreamStats ExecuteDsv41StreamPlan(const std::string& dir, const std
     });
   }
 
-  // Lazy raw staging buffers (unused by kRawDirect); combined with StageProvider <= 64 MiB at defaults (4 * 2 * 8 MiB).
-  std::vector<std::vector<uint8_t>> raw_bufs(static_cast<size_t>(workers));
+  // A vector that grows from a K5 to a K6 strip can double its capacity. Use
+  // one fixed allocation so no worker ever holds two raw strips at once.
+  auto raw_bufs = std::make_unique_for_overwrite<uint8_t[]>(size_t(workers) * stage_bytes);
+  std::atomic<bool> large_scales{false};
 
   std::atomic<size_t> fadvise_calls{0};
   std::atomic<size_t> bytes_read{0};
@@ -755,10 +814,9 @@ inline Dsv41StreamStats ExecuteDsv41StreamPlan(const std::string& dir, const std
   std::atomic<size_t> large_exl3_ops{0};
 
   auto run_op = [&](int fd, const Dsv41UploadOp& op, int w) {
-    auto& raw_vec = raw_bufs[static_cast<size_t>(w)];
     auto ensure_raw = [&](size_t n) -> uint8_t* {
-      if (raw_vec.size() < n) raw_vec.resize(n);
-      return raw_vec.data();
+      if (n > stage_bytes) throw std::runtime_error("deepseek_v41: raw upload exceeds stage");
+      return raw_bufs.get() + size_t(w) * stage_bytes;
     };
 
     if (op.kind == Dsv41UploadOpKind::kRawDirect) {
@@ -768,8 +826,11 @@ inline Dsv41StreamStats ExecuteDsv41StreamPlan(const std::string& dir, const std
         uint8_t* stage = stage_provider->StageFor(w, n);
         stream_detail::PreadExact(fd, stage, n, op.file_offset + off, op.shard);
         bytes_read.fetch_add(n, std::memory_order_relaxed);
-        if (op.src_dtype == Dsv41SrcDtype::kE8M0 && std::memchr(stage, 255, n))
-          throw std::runtime_error("deepseek_v41: invalid UE8M0 scale in " + op.shard);
+        if (op.src_dtype == Dsv41SrcDtype::kE8M0) {
+          const auto peak = *std::max_element(stage, stage + n);
+          if (peak == 255) throw std::runtime_error("deepseek_v41: invalid UE8M0 scale in " + op.shard);
+          if (peak > 246) large_scales.store(true, std::memory_order_relaxed);
+        }
         if (op.src_dtype == Dsv41SrcDtype::kE4M3 && (std::memchr(stage, 127, n) || std::memchr(stage, 255, n)))
           throw std::runtime_error("deepseek_v41: invalid E4M3FN weight in " + op.shard);
         sink.Copy1D(op.dst + off, stage, n, w);
@@ -947,6 +1008,12 @@ inline Dsv41StreamStats ExecuteDsv41StreamPlan(const std::string& dir, const std
     ++stats.shards_loaded;
   }
 
+  if (large_scales.load(std::memory_order_relaxed)) {
+    for (const auto& op : ops) {
+      if (op.fp8_weights)
+        stream_detail::CheckLargeFp8Scales(dir, op, stage_provider->StageFor(0, stage_bytes), raw_bufs.get(), stage_bytes);
+    }
+  }
   stats.fadvise_dontneed_calls = fadvise_calls.load(std::memory_order_relaxed);
   stats.bytes_read = bytes_read.load(std::memory_order_relaxed);
   stats.bytes_evicted = bytes_evicted.load(std::memory_order_relaxed);
