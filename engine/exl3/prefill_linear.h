@@ -212,8 +212,11 @@ struct PrefillTileWalk {
 // tiles in the front order (j.front_s > 0); the WMMA sequence is the same, so
 // the results are bitwise equal. COPY > 0 only makes a separate instantiation (the same code): see
 // PrefillMoeGemmBody.
-template<int K,int RM,int NB,bool EARLY_A=true,bool SKIP=true,bool ORDER=SKIP,bool HALF_OUT=false,bool FRONT=false,int COPY=0> __device__ __forceinline__ void PrefillWideBody(const Exl3GemmJob& j,
-    const Exl3GemmItem& it, uint32_t* ws, GemmF8* keep=nullptr) {
+template<int K,int RM,int NB,bool EARLY_A=true,bool SKIP=true,bool ORDER=SKIP,bool HALF_OUT=false,bool FRONT=false,int COPY=0,
+         class Columns=std::nullptr_t> __device__ __forceinline__ void PrefillWideBody(const Exl3GemmJob& j,
+    const Exl3GemmItem& it, uint32_t* ws, GemmF8* keep=nullptr, Columns columns=nullptr) {
+  constexpr bool packet_order = !std::is_same_v<Columns, std::nullptr_t>;
+  static_assert(!FRONT || !packet_order);
   constexpr int T=TileDwords(K);
   const int lane=threadIdx.x&31, wave=__builtin_amdgcn_readfirstlane(threadIdx.x>>5);
   const int b=it.b0+wave*NB;
@@ -223,7 +226,10 @@ template<int K,int RM,int NB,bool EARLY_A=true,bool SKIP=true,bool ORDER=SKIP,bo
   __amdgpu_buffer_rsrc_t rs[NB];
 #pragma unroll
   for (int n=0; n<NB; ++n) {
-    if constexpr (FRONT) {
+    if constexpr (packet_order) {
+      const size_t col=columns.base+n*columns.column_step;
+      rs[n]=StreamRsrc(j.tiles+col*T,columns.Extent(A)*T*4);
+    } else if constexpr (FRONT) {
       const size_t col=PrefillTileWalk::Col(b+n), total=(size_t)A*(j.O/16);
       rs[n]=StreamRsrc(j.tiles+col*T,(uint32_t)((total-col)*T*4));
     } else {
@@ -265,6 +271,7 @@ template<int K,int RM,int NB,bool EARLY_A=true,bool SKIP=true,bool ORDER=SKIP,bo
     if constexpr (EARLY_A) load_a();
     int next=(a+1)*T*4;
     if constexpr (FRONT) { walk.Next(); next=walk.base*T*4; }
+    if constexpr (packet_order) next=columns.Offset(a+1)*T*4;
     GemmH16 bfs[EARLY_A ? 1 : NB];
     if constexpr (!EARLY_A) {
       // Exl3GemmBody's order: decode and exchange first, then A, then refill.

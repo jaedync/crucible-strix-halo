@@ -189,6 +189,54 @@ static void CheckProjectionBounds(const fs::path& dir) {
   rejects(true);
 }
 
+// Walk the output in physical order. This oracle uses neither the device
+// descriptor nor its address formula and checks the short last stripe.
+static void CheckExpertStripes(const fs::path& dir) {
+  fs::create_directories(dir);
+  std::ofstream(dir / "model.safetensors.index.json") << R"({"weight_map":{"w.trellis":"model.safetensors"}})";
+  std::mt19937 rng(8008);
+  HostDeviceSink sink;
+  for (auto [in, out] : {std::pair{5120, 2304}, std::pair{2304, 5120}, std::pair{384, 128}}) {
+    const int A = in / 16, B = out / 16;
+    for (int k : {1, 15, 2}) {
+      const size_t tile = crucible::TileDwords(k) * sizeof(uint32_t);
+      const size_t bytes = size_t(A) * B * tile;
+      RawTensorSpec tensor{"w.trellis", "I16", {A, B, int64_t(tile / 2)}, MakeRandomBytes(rng, bytes)};
+      WriteShard(dir / "model.safetensors", {tensor});
+      st::Checkpoint ck(dir.string());
+      std::vector<uint8_t> dst(bytes);
+      auto op = MakeDsv41Exl3TrellisOp(ck, tensor.name, dst.data(), in, out, k);
+      CHECK(!op.striped);
+      CHECK(!op.StripeIfFits(4096));
+      CHECK(op.StripeIfFits(Dsv41StreamConfig{}.stage_bytes));
+      ck.EvictAndReleaseAll();
+      Dsv41StreamConfig cfg;
+      cfg.num_workers = 1;
+      const auto stats = ExecuteDsv41StreamPlan(dir.string(), {op}, cfg, sink);
+      CHECK(stats.bytes_read == bytes);
+      size_t cursor = 0;
+      for (int group = 0; group < B; group += 32) {
+        for (int start = 0; start < A; start += 8) {
+          for (int b = group; b < std::min(group + 32, B); ++b) {
+            const Dsv41ExpertColumn col(b, A, B, true), native(b, A, B, false);
+            CHECK(col.base + col.Extent(A) <= size_t(A) * B);
+            CHECK(col.Offset(A) >= col.Extent(A));
+            CHECK(col.Extent(A) == (A - 8) * col.stride + 8);
+            if (b % 2 == 0) CHECK(col.base + col.column_step == Dsv41ExpertColumn(b + 1, A, B, true).base);
+            for (int a = start; a < start + 8; ++a) {
+              CHECK(col.base + col.Offset(a) == cursor);
+              CHECK(native.base + native.Offset(a) == size_t(b) * A + a);
+              CHECK(std::memcmp(&dst[cursor * tile], &tensor.bytes[(size_t(a) * B + b) * tile], tile) == 0);
+              ++cursor;
+            }
+          }
+        }
+      }
+      CHECK(cursor * tile == bytes);
+    }
+  }
+}
+
 static void CheckSplitProjection(const fs::path& dir) {
   test_util::SyntheticCkptOptions opt;
   opt.use_exl3 = true;
@@ -252,6 +300,7 @@ int main() {
   fs::create_directories(base);
   CheckSplitProjection(base / "split");
   CheckProjectionBounds(base / "projection");
+  CheckExpertStripes(base / "stripes");
 
   std::mt19937 rng(20261214u);
 
@@ -318,6 +367,7 @@ int main() {
     ops.push_back(MakeDsv41Exl3TrellisOp(ck, "ex15.trellis", reinterpret_cast<uint8_t*>(dst_k15.data()), I, O, 15));
     ops.push_back(MakeDsv41SliceToF32Op(ck, "wo_a.weight", reinterpret_cast<uint8_t*>(dst_wo_s0.data()), 32u * 128u, 0));
 
+    CHECK(!ops[2].StripeIfFits(Dsv41StreamConfig{}.stage_bytes));
     ck.EvictAndReleaseAll();
     CHECK(ck.MappedShardCount() == 0u);
 
@@ -334,6 +384,7 @@ int main() {
     CHECK(st_res.fadvise_dontneed_calls >= st_res.windows_processed + st_res.shards_loaded);
     CHECK(st_res.bytes_evicted >= st_res.bytes_read);
     CHECK(st_res.large_exl3_strip_ops == 3u);
+    CHECK(st_res.staging_bytes == size_t(workers) * 2 * scfg.stage_bytes);
 
     // Exact byte parity against host EXL3 repacker.
     auto check_repack = [&](const RawTensorSpec& spec, int k, const std::vector<uint32_t>& got) {
@@ -392,10 +443,31 @@ int main() {
     }
     CHECK(threw);
 
+    // The stage limit must apply before the first allocation or shard open.
+    threw = false;
+    try {
+      (void)ExecuteDsv41StreamPlan(base.string(), {bad_op}, {4, size_t(32) << 20}, sink);
+    } catch (const std::invalid_argument&) {
+      threw = true;
+    }
+    CHECK(threw);
+
     // Regression H3: default combined host staging (raw + pinned across workers) must stay <= 64 MiB.
     {
-      const Dsv41StreamConfig def_cfg{};
-      CHECK(static_cast<size_t>(def_cfg.num_workers) * 2u * def_cfg.stage_bytes <= (size_t(64) << 20));
+      Dsv41UploadOp k5, k6;
+      k5.kind = k6.kind = Dsv41UploadOpKind::kExl3Trellis;
+      k5.p1 = 2304;
+      k5.p2 = 5;
+      k6.p1 = 5120;
+      k6.p2 = 6;
+      CHECK(Dsv41StageBytes({k5, k6}, {}) * 4 * 2 == (size_t(64) << 20));
+      bool rejected = false;
+      try {
+        (void)Dsv41StageBytes({k5, k6}, {4, (size_t(8) << 20) + 1});
+      } catch (const std::invalid_argument&) {
+        rejected = true;
+      }
+      CHECK(rejected);
     }
 
     // Regression M6: checked size_t overflow in public op builders.

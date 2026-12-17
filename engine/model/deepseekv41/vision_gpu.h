@@ -384,7 +384,7 @@ inline Dsv41DeviceVisionWeights LoadDeepseekV41GpuVisionWeights(const std::strin
 
   // Pass 3: execute bounded-staging stream upload.
   const int eff_workers = std::max(1, stream_cfg.num_workers);
-  const size_t eff_stage = std::max<size_t>(4096u, stream_cfg.stage_bytes);
+  const size_t eff_stage = Dsv41StageBytes(ops, stream_cfg);
   gpu_weights_detail::HipPinnedStages pinned(eff_workers, eff_stage);
   gpu_weights_detail::HipDeviceStreamSink sink(eff_workers);
   out.stream_stats = ExecuteDsv41StreamPlan(dir, ops, stream_cfg, sink, &pinned);

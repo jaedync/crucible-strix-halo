@@ -427,10 +427,33 @@ static void TestHcPrefill(hipStream_t stream) {
   CHECK(std::memcmp(ref.data(), got.data(), got.size() * sizeof(float)) == 0);
 }
 
+// Build the physical stream independently of the upload planner. Leave the
+// original descriptor intact for bit comparisons against the native kernels.
+static Dsv41DeviceLinear StripedTestCopy(Dsv41DeviceArena& arena, Dsv41DeviceLinear lin,
+                                        const std::vector<uint32_t>& src) {
+  if (lin.exl3_k != 1 && lin.exl3_k != 15 && lin.exl3_k != 2) return lin;
+  const int A = lin.in_dim / 16, B = lin.out_dim / 16;
+  const int words = crucible::TileDwords(lin.exl3_k);
+  std::vector<uint32_t> packets;
+  packets.reserve(src.size());
+  for (int g = 0; g < B; g += 32) {
+    for (int a = 0; a < A; a += 8) {
+      for (int b = g; b < std::min(g + 32, B); ++b) {
+        auto first = src.begin() + (b * A + a) * words;
+        packets.insert(packets.end(), first, first + 8 * words);
+      }
+    }
+  }
+  CHECK(packets.size() == src.size());
+  lin.tiles = arena.UploadVector(packets);
+  lin.striped = 1;
+  return lin;
+}
+
 static void TestSplitDecode(int k, hipStream_t stream) {
-  constexpr int slots = 6, width = 1536, cols = 256;
+  constexpr int slots = 6, width = 1536, cols = 768;
   std::mt19937 rng(916);
-  Dsv41DeviceArena a(4u << 20);
+  Dsv41DeviceArena a(12u << 20);
   std::vector<uint32_t> tiles(width / 16 * (cols / 16) * crucible::TileDwords(k));
   for (auto& v : tiles) v = rng();
   Dsv41DeviceLinear lin;
@@ -438,15 +461,22 @@ static void TestSplitDecode(int k, hipStream_t stream) {
   lin.in_dim = width;
   lin.out_dim = cols;
   lin.exl3_k = k;
-  std::vector<Dsv41DeviceExpert> indexed;
+  const auto first = StripedTestCopy(a, lin, tiles);
+  std::vector<Dsv41DeviceExpert> indexed, packed;
   for (int s = 0; s < slots; ++s) {
     for (auto& v : tiles) v = rng();
     auto variant = lin;
     variant.tiles = a.UploadVector(tiles);
     indexed.push_back({lin, variant, variant});
+    const auto next = StripedTestCopy(a, variant, tiles);
+    packed.push_back({first, next, next});
   }
   auto* experts = a.UploadVector(indexed);
-  auto* ids = a.UploadVector(std::vector<int>{5, 2, 0, 1, 4, 3});
+  auto* striped = a.UploadVector(packed);
+  auto* ids = a.UploadVector(std::vector<int>{5, 2, 5, 5, 2, 3});
+  auto* buckets = a.UploadVector(std::vector<Dsv41MoeSmallBucket>(slots));
+  auto* count = a.UploadVector(std::vector<int>(1));
+  hipLaunchKernelGGL(Dsv41MoeGroupSmallRowsKernel, dim3(1), dim3(32), 0, stream, ids, slots, buckets, count);
   std::vector<uint16_t> x(slots * width);
   auto input = [&] {
     for (auto& v : x) v = crucible::exl3_host::F32ToHalfBits((int(rng() % 1024) - 512) / 1024.0f);
@@ -458,25 +488,53 @@ static void TestSplitDecode(int k, hipStream_t stream) {
   auto* pb = a.UploadVector(std::vector<float>(slots * 4 * cols));
   for (bool down : {false, true}) {
     const int splits = down ? 2 : 4;
-    const size_t bytes = slots * splits * cols * sizeof(float);
-    auto parts = [&] {
-      std::vector<float> result(slots * splits * cols * (down ? 1 : 2));
+    auto parts = [&](int n) {
+      const size_t bytes = slots * n * cols * sizeof(float);
+      std::vector<float> result(slots * n * cols * (down ? 1 : 2));
       HIP_OK(hipMemcpyWithStream(result.data(), pa, bytes, hipMemcpyDeviceToHost, stream));
       if (!down) HIP_OK(hipMemcpyWithStream(result.data() + result.size() / 2, pb, bytes, hipMemcpyDeviceToHost, stream));
       HIP_OK(hipStreamSynchronize(stream));
       return result;
     };
-    auto run = [&]<int K>() {
-      hipLaunchKernelGGL(Dsv41MoeFastGemvR1Kernel<K>, dim3(cols / 128, (down ? 1 : 2) * splits, slots), dim3(256),
-                         0, stream, experts, ids, slots, xa, xb, width, cols, splits, down, pa, pb);
-      auto ref = parts();
+    // A missing write must not pass by reusing the previous native or striped result.
+    auto poison = [&] {
+      const size_t bytes = slots * splits * cols * sizeof(float);
       HIP_OK(hipMemsetAsync(pa, 0xff, bytes, stream));
       HIP_OK(hipMemsetAsync(pb, 0xff, bytes, stream));
+    };
+    auto run = [&]<int K>() {
+      auto exact = [&](const Dsv41DeviceExpert* weights) {
+        hipLaunchKernelGGL(Dsv41MoeExactGemvKernel<K>, dim3(cols / 128, 3), dim3(256), 0, stream,
+                           weights, ids, slots, xa, xb, width, cols, down, pa, pb);
+        return parts(1);
+      };
+      const auto native = exact(experts);
+      poison();
+      const auto result = exact(striped);
+      CHECK(std::memcmp(native.data(), result.data(), native.size() * sizeof(float)) == 0);
+      const dim3 grid(cols / 128, (down ? 1 : 2) * splits, slots);
+      auto r1 = [&](const Dsv41DeviceExpert* weights) {
+        hipLaunchKernelGGL(Dsv41MoeFastGemvR1Kernel<K>, grid, dim3(256), 0, stream, weights, ids, slots,
+                           xa, xb, width, cols, splits, down, pa, pb);
+      };
+      r1(experts);
+      const auto ref = parts(splits);
+      auto check = [&] {
+        const auto got = parts(splits);
+        CHECK(std::memcmp(ref.data(), got.data(), got.size() * sizeof(float)) == 0);
+      };
+      poison();
+      r1(striped);
+      check();
+      poison();
       // Force each block to visit several tasks, including a different split and expert.
-      hipLaunchKernelGGL((Dsv41VerifyExpertKernel<K, true>), dim3(7), dim3(256), 0, stream, experts, nullptr,
+      hipLaunchKernelGGL((Dsv41VerifyExpertKernel<K, true>), dim3(7), dim3(256), 0, stream, striped, nullptr,
                          nullptr, ids, slots, xa, xb, width, cols, down, pa, pb);
-      auto got = parts();
-      CHECK(std::memcmp(ref.data(), got.data(), got.size() * sizeof(float)) == 0);
+      check();
+      poison();
+      hipLaunchKernelGGL(Dsv41MoeFastGemvMultiKernel<K>, grid, dim3(256), 0, stream, striped, buckets, count,
+                         slots, xa, xb, width, cols, splits, down, pa, pb);
+      check();
     };
     gpu_detail::DispatchFastMoe(k, run);
   }
@@ -484,7 +542,7 @@ static void TestSplitDecode(int k, hipStream_t stream) {
 
 // Keep the routes fixed. Six extra unused experts force the 32-row dispatch
 // on the same data. Include the split at 32 and remainders after 128.
-static void TestHotExpert(const Dsv41DeviceLinear& lin, hipStream_t stream) {
+static void TestHotExpert(const Dsv41DeviceLinear& lin, const Dsv41DeviceLinear& routed, hipStream_t stream) {
   const int dim = lin.in_dim;
   CHECK(dim == lin.out_dim);
   std::mt19937 rng(418);
@@ -492,6 +550,7 @@ static void TestHotExpert(const Dsv41DeviceLinear& lin, hipStream_t stream) {
     Dsv41DeviceArena arena(4u << 20);
     const size_t n = static_cast<size_t>(rows) * dim;
     auto* experts = arena.UploadVector(std::vector<Dsv41DeviceExpert>(8, {lin, lin, lin}));
+    auto* striped = arena.UploadVector(std::vector<Dsv41DeviceExpert>(8, {routed, routed, routed}));
     std::vector<int> ids(rows, 1);
     ids[rows / 2] = -1;
     std::vector<float> data(n);
@@ -509,7 +568,8 @@ static void TestHotExpert(const Dsv41DeviceLinear& lin, hipStream_t stream) {
     ws.moe_exp_out = reinterpret_cast<float*>(arena.AllocBytes(n * 4));
     auto run = [&](int count) {
       HIP_OK(hipMemsetAsync(ws.moe_exp_out, 0xff, n * 4, stream));
-      gpu_detail::RunGroupedMoe({lin.exl3_k, lin.exl3_k}, experts, count, rows, 1, dim, dim, 10.0f, input, ws, stream);
+      gpu_detail::RunGroupedMoe({lin.exl3_k, lin.exl3_k}, count == 8 ? experts : striped, count, rows, 1, dim, dim,
+                                10.0f, input, ws, stream);
       std::vector<uint16_t> result(n);
       HIP_OK(hipMemcpyWithStream(result.data(), ws.moe_exp_out, n * 2, hipMemcpyDeviceToHost, stream));
       return result;
@@ -520,11 +580,11 @@ static void TestHotExpert(const Dsv41DeviceLinear& lin, hipStream_t stream) {
   }
 }
 
-static void TestVerifyExperts(const Dsv41DeviceLinear& lin, hipStream_t stream) {
+static void TestVerifyExperts(const Dsv41DeviceLinear& lin, const Dsv41DeviceLinear& routed, hipStream_t stream) {
   constexpr int rows = 6, ranks = 2, slots = rows * ranks, width = 256;
   constexpr size_t bytes = slots * width * sizeof(float);
   Dsv41DeviceArena a(1u << 20);
-  auto* experts = a.UploadVector(std::vector<Dsv41DeviceExpert>(4, {lin, lin, lin}));
+  auto* experts = a.UploadVector(std::vector<Dsv41DeviceExpert>(4, {routed, routed, routed}));
   Dsv41DeviceWorkspace ws;
   auto floats = [&] { return a.UploadVector(std::vector<float>(slots * width)); };
   ws.moe_gate = floats();
@@ -832,7 +892,8 @@ static void TestOperatorKernels(hipStream_t stream) {
     // original rows even with unused experts and a non-identity permutation.
     {
       Dsv41DeviceArena a(256u << 10);
-      auto* ex = a.UploadVector(std::vector<Dsv41DeviceExpert>(3, {lin, lin, lin}));
+      const auto routed = StripedTestCopy(a, lin, tiles);
+      auto* ex = a.UploadVector(std::vector<Dsv41DeviceExpert>(3, {routed, routed, routed}));
       Dsv41DeviceWorkspace ws;
       ws.moe_topk_ids = a.UploadVector(std::vector<int>{2, 0, 2, 0, 0});
       ws.moe_topk_w = a.UploadVector(std::vector<float>{0.25f, 0.5f, 0.75f, 0.125f, 1});
@@ -905,8 +966,10 @@ static void TestOperatorKernels(hipStream_t stream) {
     // Channel-staggered K=15 and K=2 fused MoE decode GEMV vs Exact MoE GEMV!
     if (Dsv41MoeWidths::FastWidth(k)) {
       CheckBasis(lin, tiles, suh, svh, stream);
-      TestHotExpert(lin, stream);
-      TestVerifyExperts(lin, stream);
+      Dsv41DeviceArena extra(t_bytes + 256);
+      const auto routed = StripedTestCopy(extra, lin, tiles);
+      TestHotExpert(lin, routed, stream);
+      TestVerifyExperts(lin, routed, stream);
       TestSplitDecode(k, stream);
     }
     if (k == 15 || k == 2) {
@@ -914,10 +977,11 @@ static void TestOperatorKernels(hipStream_t stream) {
       h_exp[0].w1 = lin;
       h_exp[0].w3 = lin;
       h_exp[0].w2 = lin;
-      h_exp[1] = h_exp[0];
-      std::vector<int> h_ids = {0, 1};
-      std::vector<int> h_ids_dup = {0, 0};
       Dsv41DeviceArena ma(256u * 1024u);
+      const auto routed = StripedTestCopy(ma, lin, tiles);
+      h_exp[1] = {routed, routed, routed};
+      std::vector<int> h_ids = {0, 1};
+      std::vector<int> h_ids_dup = {1, 1};
       Dsv41DeviceExpert* d_exp = ma.UploadVector(h_exp);
       int* d_ids = ma.UploadVector(h_ids);
       int* d_ids_dup = ma.UploadVector(h_ids_dup);
@@ -952,7 +1016,8 @@ static void TestOperatorKernels(hipStream_t stream) {
       int* d_nu = reinterpret_cast<int*>(ma.AllocBytes(16u));
       float* d_oa_ml = reinterpret_cast<float*>(ma.AllocBytes(2u * O * 4u));
       float* d_ob_ml = reinterpret_cast<float*>(ma.AllocBytes(2u * O * 4u));
-      // Test both distinct experts (cnt=1) and duplicate experts (cnt=2) in Multi MoE kernel!
+      HIP_OK(hipMemsetAsync(d_pa_r1, 0xff, S_test * 2u * O * sizeof(float), stream));
+      HIP_OK(hipMemsetAsync(d_pb_r1, 0xff, S_test * 2u * O * sizeof(float), stream));
       hipLaunchKernelGGL(Dsv41MoeGroupSmallRowsKernel, dim3(1), dim3(32), 0, stream, d_ids_dup, 2, d_sb, d_nu);
       if (k == 15) {
         hipLaunchKernelGGL(Dsv41MoeFastGemvMultiKernel<15>, dim3(O >> 7, 2 * S_test, 2), dim3(256), 0, stream, d_exp,
@@ -1741,7 +1806,7 @@ static void TestDecoderReplay(const fs::path& dir, hipStream_t stream) {
 // A zero sigmoid logit and a scale of two isolate one expert from router rounding.
 static std::vector<float> RoutedOutput(const Dsv41DeviceExpert* device, const std::vector<Dsv41DeviceExpert>& experts,
                                        DeepseekV41Config cfg, const std::vector<float>& input, bool exact,
-                                       bool check_unfused, hipStream_t stream) {
+                                       const Dsv41DeviceExpert* native, hipStream_t stream) {
   constexpr int dim = 128;
   const int n = static_cast<int>(input.size()) / dim;
   auto& g = cfg.geom;
@@ -1769,9 +1834,9 @@ static std::vector<float> RoutedOutput(const Dsv41DeviceExpert* device, const st
     const size_t offset = results.size();
     results.resize(offset + rows * dim);
     HIP_OK(hipMemcpyWithStream(results.data() + offset, ws.sub_out, bytes, hipMemcpyDeviceToHost, stream));
-    if (!check_unfused) continue;
+    if (!native) continue;
     // Use a separate projection at each stage, with the same dot instruction and reduction order.
-    const auto& ex = experts.front();
+    const auto& ex = *native;
     auto apply = [&](const Dsv41DeviceLinear& lin, const float* src, float* dst) {
       gpu_detail::RunDeviceLinear(lin, src, rows, true, exact || rows <= 8, ws.exl3_xh_a, ws.exl3_part_a, dst, stream);
     };
@@ -1859,7 +1924,17 @@ static void TestRoutedWidths(HostExpert h, const Layer& layer, const DeepseekV41
   std::vector<float> input(128 * 65);
   std::mt19937 rng(1214);
   for (auto& v : input) v = (int(rng() % 17) - 8) / 8.0f;
-  const auto random = RoutedOutput(layer.d_experts, layer.experts, cfg, input, exact, true, stream);
+  Dsv41DeviceArena native_arena(1u << 20);
+  auto native = layer.experts.front();
+  auto restore = [&](Dsv41DeviceLinear& lin, const HostLinear& host) {
+    CHECK(lin.striped == (lin.exl3_k == 1 || lin.exl3_k == 15 || lin.exl3_k == 2));
+    lin.tiles = native_arena.UploadVector(host.exl3_tiles);
+    lin.striped = 0;
+  };
+  restore(native.w1, h.w1);
+  restore(native.w2, h.w2);
+  restore(native.w3, h.w3);
+  const auto random = RoutedOutput(layer.d_experts, layer.experts, cfg, input, exact, &native, stream);
   const auto host_random = HostRoutes(h, input, exact);
   CHECK(host_random == random);
   const auto serial = HostRoutes(h, input, exact, true);
@@ -1871,7 +1946,7 @@ static void TestRoutedWidths(HostExpert h, const Layer& layer, const DeepseekV41
   const std::vector<Dsv41DeviceExpert> controlled{WalshExpert(h, arena)};
   for (size_t i = 0; i < input.size(); ++i) input[i] = (i & 16) ? (1 + i / 128) / 128.0f : 0;
   const auto host = HostRoutes(h, input, exact);
-  const auto gpu = RoutedOutput(arena.UploadVector(controlled), controlled, cfg, input, exact, false, stream);
+  const auto gpu = RoutedOutput(arena.UploadVector(controlled), controlled, cfg, input, exact, nullptr, stream);
   CHECK(std::any_of(host.begin(), host.end(), [](float v) { return std::fabs(v) > 0; }));
   CHECK(host == gpu);
   std::printf("  K=%d/%d exact=%d host Walsh=%zu/%zu host random=%zu/%zu serial max_abs=%g\n",
@@ -1889,6 +1964,17 @@ static void TestFullModelParity(const fs::path& ckpt_dir, const char* label, boo
 
   // GPU streaming weight load + GPU orchestrator.
   Dsv41DeviceWeights gpu_w = LoadDeepseekV41GpuWeights(ckpt_dir.string(), /*load_dspark=*/true);
+  auto check_layout = [](const auto& layer) {
+    for (const auto& ex : layer.experts) {
+      for (const auto* lin : {&ex.w1, &ex.w2, &ex.w3}) {
+        const int k = lin->exl3_k;
+        CHECK(lin->striped == (layer.all_experts_exl3 && (k == 1 || k == 15 || k == 2)));
+      }
+    }
+    CHECK(!layer.shared_expert.w1.striped && !layer.shared_expert.w2.striped && !layer.shared_expert.w3.striped);
+  };
+  for (const auto& layer : gpu_w.layers) check_layout(layer);
+  for (const auto& layer : gpu_w.dspark.layers) check_layout(layer);
   if (std::string(label) == "flash-1214") {
     for (size_t i = 0; i < hw.layers.size(); ++i)
       TestRoutedWidths(hw.layers[i].experts.front(), gpu_w.layers[i], cfg, exact_mode, stream);

@@ -14,6 +14,7 @@
 #include <cstring>
 #include <exception>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -21,6 +22,7 @@
 #include <type_traits>
 #include <vector>
 
+#include "expert_stripe.h"
 #include "../../exl3/host_exl3.h"
 #include "../../exl3/safetensors.h"
 #include "config.h"
@@ -54,6 +56,14 @@ inline Dsv41SrcDtype ParseDsv41SrcDtype(const std::string& dt, const std::string
 inline size_t Dsv41SrcElemBytes(Dsv41SrcDtype dt) noexcept { return dt == Dsv41SrcDtype::kF32 ? 4u : 2u; }
 
 struct Dsv41UploadOp {
+  bool striped = false;
+
+  // Keep the existing 2D upload for matrices that exceed one staging buffer.
+  bool StripeIfFits(size_t stage_bytes) {
+    striped = kind == Dsv41UploadOpKind::kExl3Trellis && Dsv41ExpertColumn::Supports(p2) && file_bytes <= stage_bytes;
+    return striped;
+  }
+
   std::string shard;
   uint64_t file_offset = 0;
   size_t file_bytes = 0;
@@ -75,6 +85,18 @@ struct Dsv41StreamConfig {
   size_t window_bytes = size_t(64) << 20;
 };
 
+inline size_t Dsv41StageBytes(const std::vector<Dsv41UploadOp>& ops, const Dsv41StreamConfig& cfg) {
+  size_t stage = std::max<size_t>(4096, cfg.stage_bytes);
+  // A transposed EXL3 strip must hold at least one complete row of tiles.
+  for (const auto& op : ops) {
+    if (op.kind == Dsv41UploadOpKind::kExl3Trellis)
+      stage = std::max(stage, size_t(op.p1 / 16) * crucible::TileDwords(op.p2) * sizeof(uint32_t));
+  }
+  if (stage > (size_t{32} << 20) / std::max(1, cfg.num_workers))
+    throw std::invalid_argument("deepseek_v41: reduce upload workers or stage size to fit 64 MiB");
+  return stage;
+}
+
 inline size_t CheckedStreamMul(size_t a, size_t b, const char* what) {
   if (a != 0u && b > std::numeric_limits<size_t>::max() / a) {
     throw std::overflow_error(std::string("deepseek_v41 stream_loader overflow: ") + what);
@@ -91,6 +113,7 @@ struct Dsv41StreamStats {
   size_t bytes_read = 0;
   size_t bytes_evicted = 0;
   size_t large_exl3_strip_ops = 0;
+  size_t staging_bytes = 0;
 };
 
 inline Dsv41UploadOp MakeDsv41RawDirectOp(st::Checkpoint& ck, const std::string& name, uint8_t* dst, size_t bytes) {
@@ -703,7 +726,8 @@ inline Dsv41StreamStats ExecuteDsv41StreamPlan(const std::string& dir, const std
   if (ops.empty()) return stats;
 
   const int workers = std::max(1, cfg.num_workers);
-  const size_t stage_bytes = std::max<size_t>(4096u, cfg.stage_bytes);
+  const size_t stage_bytes = Dsv41StageBytes(ops, cfg);
+  stats.staging_bytes = size_t(workers) * 2 * stage_bytes;
   const size_t window_bytes = std::max<size_t>(stage_bytes, cfg.window_bytes);
 
   stream_detail::DefaultStageProvider default_stages;
@@ -724,8 +748,9 @@ inline Dsv41StreamStats ExecuteDsv41StreamPlan(const std::string& dir, const std
     });
   }
 
-  // Lazy raw staging buffers (unused by kRawDirect); combined with StageProvider <= 64 MiB at defaults (4 * 2 * 8 MiB).
-  std::vector<std::vector<uint8_t>> raw_bufs(static_cast<size_t>(workers));
+  // A vector that grows from a K5 to a K6 strip can double its capacity. Use
+  // one fixed allocation so no worker ever holds two raw strips at once.
+  auto raw_bufs = std::make_unique_for_overwrite<uint8_t[]>(size_t(workers) * stage_bytes);
 
   std::atomic<size_t> fadvise_calls{0};
   std::atomic<size_t> bytes_read{0};
@@ -733,10 +758,9 @@ inline Dsv41StreamStats ExecuteDsv41StreamPlan(const std::string& dir, const std
   std::atomic<size_t> large_exl3_ops{0};
 
   auto run_op = [&](int fd, const Dsv41UploadOp& op, int w) {
-    auto& raw_vec = raw_bufs[static_cast<size_t>(w)];
     auto ensure_raw = [&](size_t n) -> uint8_t* {
-      if (raw_vec.size() < n) raw_vec.resize(n);
-      return raw_vec.data();
+      if (n > stage_bytes) throw std::runtime_error("deepseek_v41: raw upload exceeds stage");
+      return raw_bufs.get() + size_t(w) * stage_bytes;
     };
 
     if (op.kind == Dsv41UploadOpKind::kRawDirect) {
@@ -762,6 +786,9 @@ inline Dsv41StreamStats ExecuteDsv41StreamPlan(const std::string& dir, const std
       const int B = op.p1 / 16;
       const size_t t_bytes = static_cast<size_t>(crucible::TileDwords(op.p2)) * sizeof(uint32_t);
       const size_t row_bytes = static_cast<size_t>(B) * t_bytes;
+      if (op.striped && op.file_bytes > stage_bytes) {
+        throw std::runtime_error("deepseek_v41 stream_loader: expert stripe exceeds the planned stage");
+      }
       if (op.file_bytes <= stage_bytes) {
         uint8_t* raw = ensure_raw(op.file_bytes);
         uint8_t* stage = stage_provider->StageFor(w, op.file_bytes);
@@ -770,8 +797,8 @@ inline Dsv41StreamStats ExecuteDsv41StreamPlan(const std::string& dir, const std
         for (int a = 0; a < A; ++a) {
           const uint8_t* src_row = raw + static_cast<size_t>(a) * row_bytes;
           for (int b = 0; b < B; ++b) {
-            std::memcpy(stage + (static_cast<size_t>(b) * static_cast<size_t>(A) + static_cast<size_t>(a)) * t_bytes,
-                        src_row + static_cast<size_t>(b) * t_bytes, t_bytes);
+            const Dsv41ExpertColumn col(b, A, B, op.striped);
+            std::memcpy(stage + (col.base + col.Offset(a)) * t_bytes, src_row + size_t(b) * t_bytes, t_bytes);
           }
         }
         sink.Copy1D(op.dst, stage, op.file_bytes, w);
