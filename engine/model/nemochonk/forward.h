@@ -55,7 +55,7 @@ static_assert(kDsa*dsa_row_bytes(false) + dsa_row_bytes(true) == 6436);
 class Network final : public Model {
  public:
   Network(const std::string& root, int capacity)
-      : w_(root,capacity), work_(sizeof(Workspace)), a_(reinterpret_cast<Workspace*>(work_.Data())),
+      : w_(root,capacity), plan_(w_), work_(sizeof(Workspace)), a_(reinterpret_cast<Workspace*>(work_.Data())),
         state_(kBank),
 #ifdef __HIPCC__
         snapshot_(gpu::kSnapshots), cap_(capacity) {
@@ -97,45 +97,51 @@ class Network final : public Model {
             "invalid target span");
 #ifdef __HIPCC__
     Embed(a_->streams,tokens,3);
-    if (verifying_) verify_rows_ = m;
 #else
     for (int r=0;r<m;++r) Ops::Embed(a_->streams + r*3*kWidth,Embedding(tokens[r]),3);
 #endif
-    int dsa = 0, gdp = 0, moe = 0;
     for (size_t i=0;i<kPattern.size();++i) {
-      auto kind = kPattern[i];
-      auto p = "layers." + std::to_string(kind=='E' ? i-1 : i) + ".";
-      auto branch = p + (kind=='E' || kind=='-' ? "ffn" : "attention");
-      auto conn = branch + "_connection.";
-      Wide(a_->x,conn+"reader",branch+"_norm",m);
-      if (i+1 < kPattern.size() && kPattern[i+1]=='E')
-        Wide(a_->shortcut,p+"shortcut_moe_reader",p+"shortcut_moe_pre_norm",m);
-      switch (kind) {
-        case 'M': Recurrent(p+"attention.",m,gdp++); break;
-        case '*': Attention(p+"attention.",m,pos,dsa++); break;
-        case '-': Dense(p+"ffn.ffn.",m,kDenseWidth); break;
-        case 'E': Mixture(p,m,moe++); break;
+      const auto& l = plan_.layers[i];
+#ifdef __HIPCC__
+      // The previous writer and both readers use the same three streams.
+      // Read the shortcut before this mixer changes the streams.
+      Wide(a_->x,l.first,l.shortcut,m,i);
+#else
+      Wide(a_->x,l.first,m);
+      if (l.shortcut.read) Wide(a_->shortcut,l.shortcut,m);
+#endif
+      switch (kPattern[i]) {
+        case 'M': Recurrent(l.recurrent,m,l.index); break;
+        case '*': Attention(l.attention,m,pos,l.index); break;
+        case '-': Dense(l.dense,m); break;
+        case 'E': Mixture(l.experts,m,false); break;
       }
-      Ops::Write(a_->streams,a_->update,w_.Bf(conn+"writer.write_logit"),
-                 w_.Bf(conn+"writer.discount.retention_logit"),m,kWidth);
+#ifndef __HIPCC__
+      Ops::Write(a_->streams,a_->update,l.write,l.retention,m,kWidth);
+#endif
     }
-    Wide(a_->hidden,"wide_residual_readout","norm",m);
+#ifdef __HIPCC__
+    Wide(a_->hidden,plan_.readout,{},m,kPattern.size());
+#else
+    Wide(a_->hidden,plan_.readout,m);
+#endif
     if (rows) Head(a_->hidden + (m-rows)*kWidth,rows);
     CheckLaunch();
   }
   void Commit(std::span<const int> tokens, int pos, bool mtp) override {
 #ifdef __HIPCC__
-    if (verifying_) {
-      for (int layer=0;layer<kGdp;++layer)
-        HIP_OK(kernels::AcceptGdpPrefix(nullptr,verify_rows_,int(tokens.size()),
-            gpu::State(state_.Data(),layer,false),gpu::State(snapshot_.Data(),layer,true)));
+    const bool proposed = verifying_;
+    if (proposed) {
+      gpu::Accept(state_.Data(),snapshot_.Data(),int(tokens.size()));
       verifying_ = false;
     }
 #endif
     if (!mtp) return;
     // Replace tentative feedback with true target states. The first prompt token has no predecessor.
 #ifdef __HIPCC__
-    Teach(tokens,pos);
+    // The first proposal already stored this token with the real anchor.
+    if (proposed || !pos) Teach(tokens.subspan(1),pos,false);
+    else Teach(tokens,pos-1,true);
 #else
     for (int i = pos ? 0 : 1; i < int(tokens.size()); ++i)
       Draft(tokens[i],i ? a_->hidden + (i-1)*kWidth : a_->anchor,pos+i-1);
@@ -145,19 +151,25 @@ class Network final : public Model {
   }
   std::vector<int> Propose(int token, int pos, int depth) override {
     Require(depth >= 1 && depth <= 3 && pos > 0 && pos <= cap_-depth, "invalid draft span");
-    std::vector<int> ids;
+    std::vector<int> ids(depth);
     for (int i=0;i<depth;++i) {
-      Draft(token,i ? a_->feedback : a_->anchor,pos+i-1);
 #ifdef __HIPCC__
+      if (i) gpu::EmbedRows<<<dim3(kWidth/256,1),256>>>(a_->concat,plan_.embedding,a_->gpu.tokens+i-1,1);
+      else Ops::Embed(a_->concat,Embedding(token),1);
+      DraftBody(i ? a_->feedback : a_->anchor,pos+i-1);
       Head(a_->feedback,1,false);
-      token = gpu::Winner(&a_->gpu,a_->logits);
+      gpu::Select(&a_->gpu,a_->logits,a_->gpu.tokens+i);
 #else
+      Draft(token,i ? a_->feedback : a_->anchor,pos+i-1);
       Head(a_->feedback,1);
       auto scores = Logits(0);
       token = int(std::max_element(scores.begin(),scores.end()) - scores.begin());
+      ids[i] = token;
 #endif
-      ids.push_back(token);
     }
+#ifdef __HIPCC__
+    Buffer::Fetch(ids.data(),a_->gpu.tokens,ids.size()*sizeof(int));
+#endif
     return ids;
   }
   std::span<const float> Logits(int row) override {
@@ -173,90 +185,107 @@ class Network final : public Model {
   }
   const uint16_t* Embedding(int token) const {
     Require(token >= 0 && token < kVocab, "invalid input token");
-    return w_.Bf("tok_embeddings.weight") + size_t(token)*kWidth;
+    return plan_.embedding + size_t(token)*kWidth;
   }
   void Head(const float* h, int m, bool fetch=true) {
 #ifdef __HIPCC__
-    HIP_OK(kernels::huffman::Project(w_.Lossless("output"),h,a_->logits,m,nullptr));
+    HIP_OK(kernels::huffman::Project(plan_.head,h,a_->logits,m,nullptr));
     if (!fetch) return;
 #else
-    Linear(a_->logits,h,w_.Bf("output.weight"),nullptr,m,kVocab,kWidth);
+    Linear(a_->logits,h,plan_.head,nullptr,m,kVocab,kWidth);
 #endif
     host_.resize(m*kVocab);
     Buffer::Fetch(host_.data(),a_->logits,host_.size()*sizeof(float));
     logit_rows_ = m;
   }
-  void Project(float* y, const float* x, const std::string& key, int m, int n,
-               int k = kWidth, bool scaled = false) {
+  void Bf(float* y, const float* x, BfWeight w, int m, int n, int k=kWidth, bool round=true) {
 #ifdef __HIPCC__
-    if (scaled) {
-      HIP_OK(kernels::PrepareInput(x,a_->gpu.prepared,m*k,true,nullptr));
-      HIP_OK(kernels::Mx8Project(w_.Mx8(key),a_->gpu.prepared,y,m,n,exact_,nullptr));
-    } else {
-      // Norm and the routing mix already produce BF16. Only GDP heads need conversion.
-      if (x==a_->heads) {
-        HIP_OK(kernels::PrepareInput(x,a_->gpu.prepared,m*k,false,nullptr));
-        x = a_->gpu.prepared;
-      }
-      gpu::Dense(&a_->gpu,w_,key,x,y,m,n,k,exact_);
-    }
+    gpu::Dense(w,x,y,m,n,k,exact_);
 #else
-    auto scales = scaled ? w_.Float(key+".qscale_weight") : nullptr;
-    Linear(y,x,w_.Bf(key+".weight"),scales,m,n,k);
+    Linear(y,x,w,nullptr,m,n,k);
 #endif
-    Ops::Round(y,m*n);
+    if (round) Ops::Round(y,m*n);
   }
-  void Norm(float* y, const float* x, const std::string& name, int m, int width=kWidth, bool center=false) {
-    Ops::Norm(y,x,w_.Bf(name+".weight"),center ? w_.Bf(name+".bias") : nullptr,m,width,!center);
-  }
-  void Wide(float* y, const std::string& reader, const std::string& norm, int m) {
-    Ops::Read(y,a_->streams,w_.Bf(reader+".read_logit"),m,kWidth);
-    Ops::Norm(y,y,w_.Bf(norm+".weight"),nullptr,m,kWidth);
-  }
-  void Recurrent(const std::string& p, int m, int layer) {
+  const float* Prepare(const float* x, int count) {
 #ifdef __HIPCC__
-    auto project = [&](float* y, const char* key, int n) {
-      gpu::Dense(&a_->gpu,w_,p+key,a_->x,y,m,n,kWidth,exact_);
-    };
-    project(a_->q,"wq",3072);
-    project(a_->k,"wk",9216);
-    project(a_->v,"wv",4608);
-    project(a_->gate,"wo_gate",1536);
-    project(a_->decay,"w_decay",24);
-    project(a_->beta,"w_beta",72);
-    gpu::StackGdp<<<dim3(kernels::kGdpInput/256,m),256>>>(a_->gpu.gdp_input,a_->gpu.gdp_logits,
-        a_->q,a_->k,a_->v,a_->gate,a_->decay,a_->beta);
-    kernels::GdpRows io{a_->gpu.gdp_input,a_->gpu.gdp_logits,a_->heads};
-    io.native = true;
+    HIP_OK(kernels::PrepareInput(x,a_->gpu.prepared,count,true,nullptr));
+    return a_->gpu.prepared;
+#else
+    return x;
+#endif
+  }
+  void Mx(float* y, const float* prepared, Scaled w, int m) {
+#ifdef __HIPCC__
+    HIP_OK(kernels::Mx8Project<true>(w,prepared,y,m,w.n,exact_,nullptr));
+#else
+    Linear(y,prepared,w.weight,w.scales,m,w.n,w.k);
+    Ops::Round(y,m*w.n);
+#endif
+  }
+  void Norm(float* y, const float* x, BfWeight weight, int m, int width=kWidth, BfWeight bias=nullptr) {
+    Ops::Norm(y,x,weight,bias,m,width,!bias);
+  }
+#ifdef __HIPCC__
+  void Wide(float* y, WideWeights r, WideWeights shortcut, int m, size_t i) {
+    kernels::WideWrite write{};
+    if (i) {
+      const auto& previous = plan_.layers[i-1];
+      write = {a_->update,kPattern[i-1]=='E' ? a_->routed : nullptr,previous.write,previous.retention};
+    }
+    kernels::WideRead second{};
+    if (shortcut.read) second = {shortcut.read,shortcut.norm,a_->shortcut};
+    HIP_OK(kernels::LaunchWideResidual(nullptr,m,a_->streams,{r.read,r.norm,y},second,write,true));
+  }
+#else
+  void Wide(float* y, WideWeights r, int m) {
+    Ops::Read(y,a_->streams,r.read,m,kWidth);
+    Ops::Norm(y,y,r.norm,nullptr,m,kWidth);
+  }
+#endif
+  void Recurrent(const RecurrentWeights& w, int m, int layer) {
+#ifdef __HIPCC__
+    gpu::ProjectLossless(&a_->gpu,w.q,a_->x,a_->q,m,exact_);
+    gpu::ProjectLossless(&a_->gpu,w.k,a_->x,a_->k,m,exact_);
+    gpu::ProjectLossless(&a_->gpu,w.v,a_->x,a_->v,m,exact_);
+    gpu::ProjectLossless(&a_->gpu,w.gate,a_->x,a_->gate,m,exact_);
+    Bf(a_->decay,a_->x,w.decay,m,24,kWidth,false);
+    Bf(a_->beta,a_->x,w.beta,m,72,kWidth,false);
+    kernels::GdpRows io{a_->q,a_->decay,a_->heads,kWidth,24,1536,true,a_->k,a_->v,a_->gate,a_->beta};
     const auto state = gpu::State(state_.Data(),layer,false);
     if (verifying_)
-      HIP_OK(kernels::LaunchGdpDecode(nullptr,m,w_.Gdp(layer),io,state,gpu::State(snapshot_.Data(),layer,true)));
-    else HIP_OK(kernels::LaunchGdpPrefill(nullptr,m,w_.Gdp(layer),io,state));
+      HIP_OK(kernels::LaunchGdpDecode(nullptr,m,w.params,io,state,gpu::State(snapshot_.Data(),layer,true)));
+    else HIP_OK(kernels::LaunchGdpPrefill(nullptr,m,w.params,io,state));
 #else
-    Project(a_->q,a_->x,p+"wq",m,3072);
-    Project(a_->k,a_->x,p+"wk",m,9216);
-    Project(a_->v,a_->x,p+"wv",m,4608);
-    Project(a_->gate,a_->x,p+"wo_gate",m,1536);
-    Project(a_->decay,a_->x,p+"w_decay",m,24);
-    Project(a_->beta,a_->x,p+"w_beta",m,72);
+    Bf(a_->q,a_->x,w.q,m,3072);
+    Bf(a_->k,a_->x,w.k,m,9216);
+    Bf(a_->v,a_->x,w.v,m,4608);
+    Bf(a_->gate,a_->x,w.gate,m,1536);
+    Bf(a_->decay,a_->x,w.decay,m,24);
+    Bf(a_->beta,a_->x,w.beta,m,72);
     for (int i=0;i<m;++i)
       Gdp(a_->heads+i*1536,a_->q+i*3072,a_->k+i*9216,a_->v+i*4608,a_->gate+i*1536,
-          a_->decay+i*24,a_->beta+i*72,w_.Bf(p+"q_conv1d.weight"),w_.Bf(p+"k_conv1d.weight"),
-          w_.Bf(p+"v_conv1d.weight"),w_.Bf(p+"decay.A_log"),w_.Bf(p+"decay.dt_bias"),
-          w_.Bf(p+"o_norm.weight"),state_.Data()+layer*gdp_state_bytes(),nullptr);
+          a_->decay+i*24,a_->beta+i*72,w.qc,w.kc,w.vc,w.log,w.bias,w.norm,
+          state_.Data()+layer*gdp_state_bytes(),nullptr);
 #endif
-    Project(a_->update,a_->heads,p+"wo",m,kWidth,1536);
+    Bf(a_->update,a_->heads,w.out,m,kWidth,1536);
   }
-  void Attention(const std::string& p, int m, int pos, int layer) {
-    Project(a_->q,a_->x,p+"wq",m,4096,kWidth,true);
-    Project(a_->k,a_->x,p+"wk",m,256,kWidth,true);
-    Project(a_->v,a_->x,p+"wv",m,256,kWidth,true);
-    const auto index = p+"indexer.";
-    Norm(a_->temp,a_->x,index+"q_input_norm",m,kWidth,true);
-    Project(a_->iq,a_->temp,index+"wq_b",m,512,kWidth,true);
-    Project(a_->ik,a_->x,index+"wk",m,128);
-    Norm(a_->ik,a_->ik,index+"k_norm",m,128,true);
-    Project(a_->iw,a_->x,index+"weights_proj",m,4);
+  void Keys(const AttentionWeights& w, const float* prepared, int m) {
+    Mx(a_->k,prepared,w.k,m);
+    Mx(a_->v,prepared,w.v,m);
+    Bf(a_->ik,a_->x,w.ik,m,128);
+    Norm(a_->ik,a_->ik,w.k_norm,m,128,w.k_bias);
+  }
+  void Attention(const AttentionWeights& w, int m, int pos, int layer) {
+    const auto* prepared = Prepare(a_->x,m*kWidth);
+    Mx(a_->q,prepared,w.q,m);
+    Keys(w,prepared,m);
+    // Before eviction, every visible position participates. Store index
+    // keys for later queries, but omit queries and scores that cannot filter.
+    if (pos+m>dsa_detail::topk) {
+      Norm(a_->temp,a_->x,w.q_norm,m,kWidth,w.q_bias);
+      Mx(a_->iq,Prepare(a_->temp,m*kWidth),w.iq,m);
+      Bf(a_->iw,a_->x,w.iw,m,4);
+    }
 #ifdef __HIPCC__
     kv_[layer].Attend(&a_->attention,a_->q,a_->k,a_->v,a_->iq,a_->ik,a_->iw,a_->heads,pos,m,layer==kDsa,exact_);
 #else
@@ -264,87 +293,94 @@ class Network final : public Model {
       Dsa(a_->heads+i*4096,a_->q+i*4096,a_->k+i*256,a_->v+i*256,a_->iq+i*512,
           a_->ik+i*128,a_->iw+i*4,kv_[layer].Data(),scratch_.Data(),pos+i,layer==kDsa);
 #endif
-    Project(a_->update,a_->heads,p+"wo",m,kWidth,4096,true);
+    Mx(a_->update,Prepare(a_->heads,m*4096),w.out,m);
   }
-  void Dense(const std::string& p, int m, int inner) {
-    Project(a_->mid,a_->x,p+"w1",m,inner,kWidth,true);
-    Ops::Activate(a_->mid,m*inner);
-    Project(a_->update,a_->mid,p+"w2",m,kWidth,inner,true);
-  }
-  void Mixture(const std::string& p, int m, int group) {
+  void Dense(const DenseWeights& w, int m) {
+    Mx(a_->mid,Prepare(a_->x,m*kWidth),w.w1,m);
+    const int count=m*w.w1.n;
 #ifdef __HIPCC__
-    gpu::Dense(&a_->gpu,w_,p+"gate",a_->shortcut,a_->routing,m,kExperts,kWidth,exact_);
+    kernels::linear::InputKernel<true><<<count/256,256>>>(a_->mid,a_->gpu.prepared,count,true);
+    Mx(a_->update,a_->gpu.prepared,w.w2,m);
 #else
-    Linear(a_->routing,a_->shortcut,w_.Bf(p+"gate.weight"),nullptr,m,kExperts,kWidth);
+    Ops::Activate(a_->mid,count);
+    Mx(a_->update,a_->mid,w.w2,m);
 #endif
-    Project(a_->down,a_->shortcut,p+"routed_expert_down_proj",m,kLatent);
-    auto table = w_.Experts(group);
+  }
+  void Mixture(const ExpertWeights& w, int m, bool draft) {
+    Bf(a_->routing,a_->shortcut,w.gate,m,kExperts,kWidth,false);
+    // The expert input preparation already rounds the latent projection.
+    Bf(a_->down,a_->shortcut,w.down,m,kLatent,kWidth,false);
+    auto table = w.table;
 #ifdef __HIPCC__
-    Ops::Route(a_->indices,a_->weights,a_->routing,w_.Float(p+"router_biases"),m);
+    Ops::Route(a_->indices,a_->weights,a_->routing,w.bias,m);
     gpu::Experts(&a_->gpu,table,a_->indices,a_->down,a_->expert_mid,a_->expert_out,m,exact_);
     Ops::Mix(a_->mixture,a_->expert_out,a_->weights,kLatent,m);
 #else
     for (int i=0;i<m;++i) {
-      Ops::Route(a_->indices,a_->weights,a_->routing+i*kExperts,w_.Float(p+"router_biases"));
+      Ops::Route(a_->indices,a_->weights,a_->routing+i*kExperts,w.bias);
       Experts(a_->expert_mid,a_->down+i*kLatent,table,table+kExperts,a_->indices,kTop,kInner,kLatent,true);
       Ops::Activate(a_->expert_mid,kTop*kInner,true);
       Experts(a_->expert_out,a_->expert_mid,table+2*kExperts,table+3*kExperts,a_->indices,kTop,kLatent,kInner,false);
       Ops::Mix(a_->mixture+i*kLatent,a_->expert_out,a_->weights,kLatent);
     }
 #endif
-    Norm(a_->mixture,a_->mixture,p+"routed_expert_norm",m,kLatent);
-    Project(a_->routed,a_->mixture,p+"routed_expert_up_proj",m,kWidth,kLatent);
-    Dense(p+"shared_experts.",m,kInner);
-    // Target streams add both BF16 branches in FP32. The MTP block returns one BF16 update.
-    Ops::Add(a_->update,a_->update,a_->routed,m*kWidth,group==kMoe);
+    Norm(a_->mixture,a_->mixture,w.norm,m,kLatent);
+    Bf(a_->routed,a_->mixture,w.up,m,kWidth,kLatent);
+    Dense(w.shared,m);
+    // Target wide writes add the branches in FP32. The draft has no wide writer.
+#ifdef __HIPCC__
+    if (!draft) return;
+#endif
+    Ops::Add(a_->update,a_->update,a_->routed,m*kWidth,draft);
   }
 #ifdef __HIPCC__
   void Embed(float* dst, std::span<const int> tokens, int streams) {
     if (tokens.size()==1) return Ops::Embed(dst,Embedding(tokens[0]),streams);
     // NemoSession validates the whole prompt before opening the slot.
     Buffer::Upload(a_->gpu.tokens,tokens.data(),tokens.size_bytes());
-    gpu::EmbedRows<<<dim3(kWidth/256,tokens.size()),256>>>(dst,w_.Bf("tok_embeddings.weight"),a_->gpu.tokens,streams);
+    gpu::EmbedRows<<<dim3(kWidth/256,tokens.size()),256>>>(dst,plan_.embedding,a_->gpu.tokens,streams);
   }
-  void Teach(std::span<const int> tokens, int pos) {
+  void Teach(std::span<const int> tokens, int pos, bool use_anchor) {
     // Only the draft KV and index keys survive teacher forcing. Skip attention
     // readout and the draft FFN, and project all committed predecessors together.
-    if (!pos) tokens = tokens.subspan(1);
     const int m = int(tokens.size());
     if (!m) return;
     Embed(a_->temp,tokens,1);
-    Norm(a_->temp,a_->temp,"mtp_norm_e",m);
-    if (pos) Buffer::Copy(a_->x,a_->anchor,kWidth*sizeof(float));
-    const int from_chunk = m-(pos!=0);
-    if (from_chunk) Buffer::Copy(a_->x+(pos ? kWidth : 0),a_->hidden,from_chunk*kWidth*sizeof(float));
-    Norm(a_->x,a_->x,"mtp_norm_h",m);
+    Norm(a_->temp,a_->temp,plan_.embed_norm,m);
+    if (!use_anchor) {
+      Buffer::Copy(a_->x,a_->hidden,m*kWidth*sizeof(float));
+    } else {
+      Buffer::Copy(a_->x,a_->anchor,kWidth*sizeof(float));
+      if (m>1) Buffer::Copy(a_->x+kWidth,a_->hidden,(m-1)*kWidth*sizeof(float));
+    }
+    Norm(a_->x,a_->x,plan_.hidden_norm,m);
     gpu::Concat<<<dim3(kWidth/256,m),256>>>(a_->concat,a_->temp,a_->x);
-    Project(a_->residual,a_->concat,"mtp_linear",m,kWidth,2*kWidth,true);
-    Norm(a_->x,a_->residual,"mtp_layers.0.attention_norm",m);
-    const std::string p = "mtp_layers.0.attention.";
-    Project(a_->k,a_->x,p+"wk",m,256,kWidth,true);
-    Project(a_->v,a_->x,p+"wv",m,256,kWidth,true);
-    Project(a_->ik,a_->x,p+"indexer.wk",m,128);
-    Norm(a_->ik,a_->ik,p+"indexer.k_norm",m,128,true);
-    kv_[kDsa].StoreDraft(a_->k,a_->v,a_->ik,pos ? pos-1 : 0,m);
+    Mx(a_->residual,Prepare(a_->concat,m*2*kWidth),plan_.input,m);
+    Norm(a_->x,a_->residual,plan_.attention_norm,m);
+    Keys(plan_.draft_attention,Prepare(a_->x,m*kWidth),m);
+    kv_[kDsa].StoreDraft(a_->k,a_->v,a_->ik,pos,m);
   }
 #endif
   void Draft(int token, const float* h, int pos) {
-    const std::string p = "mtp_layers.0.";
     Ops::Embed(a_->concat,Embedding(token),1);
-    Norm(a_->concat,a_->concat,"mtp_norm_e",1);
-    Norm(a_->concat+kWidth,h,"mtp_norm_h",1);
-    Project(a_->residual,a_->concat,"mtp_linear",1,kWidth,2*kWidth,true);
-    Norm(a_->shortcut,a_->residual,p+"shortcut_moe_pre_norm",1);
-    Norm(a_->x,a_->residual,p+"attention_norm",1);
-    Attention(p+"attention.",1,pos,kDsa);
+    DraftBody(h,pos);
+  }
+  void DraftBody(const float* h, int pos) {
+    Norm(a_->concat,a_->concat,plan_.embed_norm,1);
+    Norm(a_->concat+kWidth,h,plan_.hidden_norm,1);
+    Mx(a_->residual,Prepare(a_->concat,2*kWidth),plan_.input,1);
+    Norm(a_->shortcut,a_->residual,plan_.shortcut_norm,1);
+    Norm(a_->x,a_->residual,plan_.attention_norm,1);
+    Attention(plan_.draft_attention,1,pos,kDsa);
     Ops::Add(a_->residual,a_->residual,a_->update,kWidth,false);
-    Norm(a_->x,a_->residual,p+"ffn_norm",1);
+    Norm(a_->x,a_->residual,plan_.ffn_norm,1);
     Ops::Round(a_->residual,kWidth);
-    Mixture(p,1,kMoe);
+    Mixture(plan_.draft_experts,1,true);
     Ops::Add(a_->residual,a_->residual,a_->update,kWidth,false);
-    Norm(a_->feedback,a_->residual,"mtp_norm",1);
+    Norm(a_->feedback,a_->residual,plan_.final_norm,1);
   }
   Weights w_;
+  const WeightPlan plan_;
   Buffer work_;
   Workspace* a_;
   Buffer state_, snapshot_;
@@ -352,7 +388,6 @@ class Network final : public Model {
   std::array<gpu::Cache,kDsa+1> kv_;
   const bool exact_ = NumericsExact();
   bool verifying_ = false;
-  int verify_rows_ = 0;
 #else
   Buffer scratch_;
   std::array<Buffer,kDsa+1> kv_;

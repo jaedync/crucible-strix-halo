@@ -14,7 +14,6 @@ constexpr int kCandidates = 256;
 struct Scratch {
   float prepared[kChunk*kDenseWidth];
   uint16_t expanded[9216*kWidth];
-  float gdp_input[kChunk*k::kGdpInput], gdp_logits[kChunk*k::kGdpLogits];
   int perm[kTop*kChunk], ordinal[kTop*kChunk];
   k::Tile tiles[kTop*kChunk];  // At most one descriptor per route.
   int tokens[kChunk];
@@ -30,7 +29,7 @@ __global__ void Argmax(const float* scores, const int* ids, float* maxima, int* 
   __shared__ int indices[8];
   int t = threadIdx.x;
   float best = -INFINITY;
-  int index = kVocab;
+  int index = 0;  // A degenerate row still needs an in-range embedding index.
   for (int i=blockIdx.x*256+t; i<(Final ? kCandidates : kVocab); i+=gridDim.x*256) {
     int id = Final ? ids[i] : i;
     float value = scores[i];
@@ -55,9 +54,13 @@ __global__ void Argmax(const float* scores, const int* ids, float* maxima, int* 
   }
 }
 
-inline int Winner(Scratch* a, const float* logits) {
+inline void Select(Scratch* a, const float* logits, int* token) {
   Argmax<false><<<kCandidates,256>>>(logits,nullptr,a->maxima,a->winners);
-  Argmax<true><<<1,256>>>(a->maxima,a->winners,nullptr,&a->winner);
+  Argmax<true><<<1,256>>>(a->maxima,a->winners,nullptr,token);
+}
+
+inline int Winner(Scratch* a, const float* logits) {
+  Select(a,logits,&a->winner);
   int result;
   Buffer::Fetch(&result,&a->winner,sizeof(result));
   return result;
@@ -75,13 +78,20 @@ __global__ void Concat(float* dst, const float* embeddings, const float* hidden)
   dst[row*2*kWidth+kWidth+col] = hidden[row*kWidth+col];
 }
 
-__global__ void StackGdp(float* input, float* logits, const float* q, const float* key,
-                         const float* value, const float* gate, const float* decay, const float* beta) {
-  const int r = blockIdx.y, i = blockIdx.x*256+threadIdx.x;
-  float x = i<3072 ? q[r*3072+i] : i<k::gdp_detail::kQK ? key[r*9216+i-3072] :
-            i<k::kGdpChannels ? value[r*4608+i-k::gdp_detail::kQK] : gate[r*1536+i-k::kGdpChannels];
-  input[r*k::kGdpInput+i] = RoundBf(x);
-  if (i<k::kGdpLogits) logits[r*k::kGdpLogits+i] = RoundBf(i<24 ? decay[r*24+i] : beta[r*72+i-24]);
+// Each layer owns disjoint matrix and history ranges. The selected history
+// begins two rows before the last input of the accepted window.
+__global__ void AcceptPrefix(float* live, const float* snapshots, int last) {
+  constexpr int matrix = k::kGdpMatrix, words = matrix + 3*k::kGdpChannels;
+  int i = blockIdx.x*blockDim.x+threadIdx.x;
+  const float* layer = snapshots+blockIdx.y*kSnapshotFloats;
+  int offset = i<matrix ? last*matrix : (kMaxVerify-1)*matrix + last*k::kGdpChannels;
+  if (i<words) live[blockIdx.y*words+i] = layer[offset+i];
+}
+
+inline void Accept(uint8_t* state, const uint8_t* snapshots, int kept) {
+  constexpr int words = k::kGdpMatrix + 3*k::kGdpChannels;
+  AcceptPrefix<<<dim3((words+255)/256,kGdp),256>>>(reinterpret_cast<float*>(state),
+      reinterpret_cast<const float*>(snapshots),kept-1);
 }
 
 inline k::GdpState State(uint8_t* base, int layer, bool snapshot) {
@@ -96,8 +106,9 @@ inline void Experts(Scratch* a, k::ExpertTable table, const int* ids, float* dow
   const bool grouped = m>kMaxVerify && !exact;
   if (grouped) HIP_OK(k::GroupRoutes(ids,slots,a->tiles,a->perm,a->ordinal,nullptr));
   auto project = [&](const float* x, float* y, bool second) {
-    if (grouped) HIP_OK(k::ExpertPrefillPacked(table,a->tiles,a->perm,slots,x,y,second,!second,nullptr));
-    else HIP_OK(k::ExpertDecode(table,ids,m,x,y,second,!second,nullptr));
+    if (!grouped) HIP_OK(k::ExpertDecode<true>(table,ids,m,x,y,second,!second,nullptr));
+    else if (!second) HIP_OK(k::ExpertPanel(table,a->tiles,a->perm,slots,x,y,false,true,nullptr));
+    else HIP_OK((k::LaunchTiles<true,true>(table,a->tiles,a->perm,slots,x,y,true,false,nullptr)));
   };
   HIP_OK(k::PrepareInput(down,down,m*kLatent,true,nullptr));
   project(down,mid,false);
@@ -105,22 +116,18 @@ inline void Experts(Scratch* a, k::ExpertTable table, const int* ids, float* dow
   project(mid,out,true);
 }
 
-inline void Dense(Scratch* a, const Weights& w, const std::string& key, const float* x,
-                  float* y, int m, int n, int width, bool exact) {
-  const uint16_t* weights;
-  if (width==kWidth && (n==9216 || n==4608)) {
-    auto view = w.Lossless(key);
-    if (m<=kMaxVerify) {
-      HIP_OK(k::huffman::Project(view,x,y,m,nullptr));
-      return;
-    }
-    HIP_OK(k::huffman::ExpandRows(view,0,n,a->expanded,nullptr));
-    weights = a->expanded;
-  } else {
-    weights = w.Bf(key+".weight");
-  }
+inline void Dense(BfWeight weights, const float* x, float* y, int m, int n, int width, bool exact) {
   if (exact || m<=kMaxVerify) HIP_OK(k::DenseDecode(weights,x,y,m,n,width,n,nullptr));
-  else HIP_OK(k::DensePrefillLds(weights,x,y,m,n,width,n,nullptr));
+  else HIP_OK(k::DensePanel(weights,x,y,m,n,width,n,nullptr));
+}
+
+inline void ProjectLossless(Scratch* a, Lossless view, const float* x, float* y, int m, bool exact) {
+  if (m<=kMaxVerify) {
+    HIP_OK(k::huffman::Project(view,x,y,m,nullptr));
+    return;
+  }
+  HIP_OK(k::huffman::ExpandRows(view,0,view.rows,a->expanded,nullptr));
+  Dense(a->expanded,x,y,m,view.rows,kWidth,exact);
 }
 
 __global__ void PackDraft(const float* key, const float* value, k::DsaDraftRow* rows) {
@@ -161,8 +168,9 @@ class Cache {
               int pos, int m, bool draft, bool exact) {
     if (draft) PackDraft<<<m,256>>>(key,value,Draft()+pos);
     else HIP_OK(k::launch_dsa_pack_kv(key,value,Target()+pos,m,nullptr));
-    HIP_OK(k::launch_dsa_pack_index(iq,ik,iw,a->queries,Pages(),m,pos,nullptr));
     const int context = pos+m, count = std::min(context,k::kDsaTopK);
+    if (context<=k::kDsaTopK) k::dsa_detail::pack_index<><<<m,160>>>(nullptr,ik,nullptr,nullptr,Pages(),pos);
+    else HIP_OK(k::launch_dsa_pack_index(iq,ik,iw,a->queries,Pages(),m,pos,nullptr));
     // Keep the reduction identical across verify widths. Limit temporary
     // scores at 1M to eight queries, independent of the prefill chunk size.
     const int splits = exact || m<=kMaxVerify ? AttentionScratch::kSplits : 2;

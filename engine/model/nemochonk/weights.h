@@ -113,8 +113,9 @@ struct ScaledMatrix {
   void Load(const uint16_t* w, const float* scales, int n, int k, int* bad) {
     const size_t count = size_t(n)*k;
     packed.Allocate(count+count/32);
-    HIP_OK(kernels::PackMx8(w,scales,packed.Data(),packed.Data()+count,n,k,bad,nullptr));
-    view = {packed.Data(),packed.Data()+count,n,k};
+    const bool striped = k==kInner;
+    HIP_OK(kernels::PackMx8(w,scales,packed.Data(),packed.Data()+count,n,k,bad,nullptr,striped));
+    view = {packed.Data(),packed.Data()+count,n,k,striped};
   }
 };
 #endif
@@ -158,11 +159,11 @@ class Weights {
       CheckScales(key,src,size);
 #ifdef __HIPCC__
       // The 256-byte arena alignment leaves room for these expanded scalars.
-      if (key.ends_with(".A_log") || key.ends_with(".dt_bias")) {
+      if (key.ends_with(".A_log") || key.ends_with(".dt_bias") || key.ends_with("_logit")) {
         std::array<float,kernels::kGdpHeads> expanded;
-        for (size_t j=0;j<expanded.size();++j)
+        for (size_t j=0;j<size/sizeof(uint16_t);++j)
           expanded[j] = kernels::format::Expand(reinterpret_cast<const uint16_t*>(src)[j]);
-        Buffer::Upload(address_.at(key),expanded.data(),sizeof(expanded));
+        Buffer::Upload(address_.at(key),expanded.data(),size*2);
         return;
       }
 #endif
@@ -170,6 +171,9 @@ class Weights {
     });
     MakeTables();
 #ifdef __HIPCC__
+    kernels::linear::StripeW2<><<<dim3(kLatent/16,kExperts,kMoe+1),256>>>(
+        reinterpret_cast<uint8_t* const*>(tables_.Data()));
+    HIP_OK(hipGetLastError());
     StackFilters();
 #endif
   }
@@ -214,7 +218,7 @@ class Weights {
         Buffer::Upload(scales.Data(),qs.data(),qs.size()*sizeof(float));
         scaled_[key].Load(reinterpret_cast<uint16_t*>(source.Data()),reinterpret_cast<float*>(scales.Data()),
                           n,k,reinterpret_cast<int*>(error.Data()));
-      } else if (key=="output" || (k==kWidth && (n==9216 || n==4608))) {
+      } else if (key=="output" || (k==kWidth && (n==9216 || n==4608 || n==kWidth || n==1536))) {
         std::vector<uint16_t> raw(size_t(n)*k);
         read(name,raw.data());
         lossless_[key].Load(raw);
@@ -270,5 +274,139 @@ class Weights {
   std::array<Buffer,4> arenas_;
   std::unordered_map<std::string,uint8_t*> address_;
   Buffer tables_;
+};
+
+// Resolve names only while loading. The forward pass uses the same typed
+// schedule on CPU and GPU, with device views for the packed projections.
+using BfWeight = const uint16_t*;
+#ifdef __HIPCC__
+using WideLogits = const float*;
+using Scaled = kernels::Mx8Matrix;
+using Lossless = kernels::huffman::View;
+#else
+using WideLogits = BfWeight;
+struct Scaled { BfWeight weight; const float* scales; int n,k; };
+using Lossless = BfWeight;
+#endif
+struct WideWeights { WideLogits read; BfWeight norm; };
+struct DenseWeights { Scaled w1,w2; };
+struct ExpertWeights {
+  BfWeight gate,down,norm,up;
+  const float* bias;
+  const uint8_t* const* table;
+  DenseWeights shared;
+};
+struct RecurrentWeights {
+  Lossless q,k,v,gate;
+  BfWeight decay,beta,out;
+#ifdef __HIPCC__
+  kernels::GdpWeights params;
+#else
+  BfWeight qc,kc,vc,log,bias,norm;
+#endif
+};
+struct AttentionWeights {
+  Scaled q,k,v,iq,out;
+  BfWeight ik,iw,q_norm,q_bias,k_norm,k_bias;
+};
+struct LayerWeights {
+  WideWeights first,shortcut;
+  WideLogits write,retention;
+  RecurrentWeights recurrent;
+  AttentionWeights attention;
+  ExpertWeights experts;
+  DenseWeights dense;
+  int index;
+};
+
+struct WeightPlan {
+  explicit WeightPlan(const Weights& w) : w_(w) {
+    int gdp=0, dsa=0, moe=0;
+    for (size_t i=0;i<layers.size();++i) {
+      auto& l = layers[i];
+      const char kind = kPattern[i];
+      const auto p = "layers."+std::to_string(kind=='E' ? i-1 : i)+".";
+      const auto branch = p+(kind=='E' || kind=='-' ? "ffn" : "attention");
+      const auto conn = branch+"_connection.";
+      l.first = {Logits(conn+"reader.read_logit"),w.Bf(branch+"_norm.weight")};
+      if (i+1<layers.size() && kPattern[i+1]=='E')
+        l.shortcut = {Logits(p+"shortcut_moe_reader.read_logit"),w.Bf(p+"shortcut_moe_pre_norm.weight")};
+      l.write = Logits(conn+"writer.write_logit");
+      l.retention = Logits(conn+"writer.discount.retention_logit");
+      switch (kind) {
+        case 'M': l.index=gdp++; l.recurrent=GdpLayer(p+"attention.",l.index); break;
+        case '*': l.index=dsa++; l.attention=Attention(p+"attention."); break;
+        case '-': l.dense=Dense(p+"ffn.ffn.",kDenseWidth); break;
+        case 'E': l.experts=Experts(p,moe++); break;
+      }
+    }
+    readout = {Logits("wide_residual_readout.read_logit"),w.Bf("norm.weight")};
+    embedding = w.Bf("tok_embeddings.weight");
+    head = View("output");
+    input = Mx("mtp_linear",kWidth,2*kWidth);
+    embed_norm = w.Bf("mtp_norm_e.weight");
+    hidden_norm = w.Bf("mtp_norm_h.weight");
+    final_norm = w.Bf("mtp_norm.weight");
+    const std::string p = "mtp_layers.0.";
+    shortcut_norm = w.Bf(p+"shortcut_moe_pre_norm.weight");
+    attention_norm = w.Bf(p+"attention_norm.weight");
+    ffn_norm = w.Bf(p+"ffn_norm.weight");
+    draft_attention = Attention(p+"attention.");
+    draft_experts = Experts(p,kMoe);
+  }
+  std::array<LayerWeights,kPattern.size()> layers{};
+  WideWeights readout;
+  BfWeight embedding,embed_norm,hidden_norm,final_norm,shortcut_norm,attention_norm,ffn_norm;
+  Lossless head;
+  Scaled input;
+  AttentionWeights draft_attention;
+  ExpertWeights draft_experts;
+ private:
+  WideLogits Logits(const std::string& key) const {
+#ifdef __HIPCC__
+    return w_.Float(key);
+#else
+    return w_.Bf(key);
+#endif
+  }
+  Lossless View(const std::string& key) const {
+#ifdef __HIPCC__
+    return w_.Lossless(key);
+#else
+    return w_.Bf(key+".weight");
+#endif
+  }
+  Scaled Mx(const std::string& key, int n, int k=kWidth) const {
+#ifdef __HIPCC__
+    return w_.Mx8(key);
+#else
+    return {w_.Bf(key+".weight"),w_.Float(key+".qscale_weight"),n,k};
+#endif
+  }
+  DenseWeights Dense(const std::string& p, int inner) const {
+    return {Mx(p+"w1",inner),Mx(p+"w2",kWidth,inner)};
+  }
+  ExpertWeights Experts(const std::string& p, int index) const {
+    return {w_.Bf(p+"gate.weight"),w_.Bf(p+"routed_expert_down_proj.weight"),
+            w_.Bf(p+"routed_expert_norm.weight"),w_.Bf(p+"routed_expert_up_proj.weight"),
+            w_.Float(p+"router_biases"),w_.Experts(index),Dense(p+"shared_experts.",kInner)};
+  }
+  RecurrentWeights GdpLayer(const std::string& p, int index) const {
+    return {View(p+"wq"),View(p+"wk"),View(p+"wv"),View(p+"wo_gate"),
+            w_.Bf(p+"w_decay.weight"),w_.Bf(p+"w_beta.weight"),w_.Bf(p+"wo.weight"),
+#ifdef __HIPCC__
+            w_.Gdp(index)};
+#else
+            w_.Bf(p+"q_conv1d.weight"),w_.Bf(p+"k_conv1d.weight"),w_.Bf(p+"v_conv1d.weight"),
+            w_.Bf(p+"decay.A_log"),w_.Bf(p+"decay.dt_bias"),w_.Bf(p+"o_norm.weight")};
+#endif
+  }
+  AttentionWeights Attention(const std::string& p) const {
+    const auto i=p+"indexer.";
+    return {Mx(p+"wq",4096),Mx(p+"wk",256),Mx(p+"wv",256),Mx(i+"wq_b",512),Mx(p+"wo",kWidth,4096),
+            w_.Bf(i+"wk.weight"),w_.Bf(i+"weights_proj.weight"),w_.Bf(i+"q_input_norm.weight"),
+            w_.Bf(i+"q_input_norm.bias"),w_.Bf(i+"k_norm.weight"),w_.Bf(i+"k_norm.bias")};
+  }
+  const Weights& w_;
 };
 }  // namespace crucible::nemochonk
