@@ -123,16 +123,25 @@ fn chat(extra: &str) -> Result<crucible_server::request::Request, String> {
 }
 
 #[test]
-fn http_validation_retains_the_v15_effort_without_qwen_aliases() {
+fn http_validation_maps_openai_efforts_to_v15_levels() {
     assert_eq!(chat("").unwrap().reasoning_effort, "high");
-    for effort in ["low", "high", "max"] {
-        assert_eq!(chat(&format!(r#", "reasoning_effort":"{effort}""#)).unwrap().reasoning_effort, effort);
+    for (input, expected) in [
+        ("off", "low"),
+        ("none", "low"),
+        ("minimal", "low"),
+        ("low", "low"),
+        ("medium", "high"),
+        ("high", "high"),
+        ("xhigh", "max"),
+        ("max", "max"),
+    ] {
+        assert_eq!(chat(&format!(r#", "reasoning_effort":"{input}""#)).unwrap().reasoning_effort, expected);
         assert_eq!(
-            chat(&format!(r#", "chat_template_kwargs":{{"reasoning_effort":"{effort}"}}"#)).unwrap().reasoning_effort,
-            effort
+            chat(&format!(r#", "chat_template_kwargs":{{"reasoning_effort":"{input}"}}"#)).unwrap().reasoning_effort,
+            expected
         );
     }
-    for bad in ["minimal", "medium", "xhigh", "off", "none"] {
+    for bad in ["turbo", ""] {
         assert!(chat(&format!(r#", "reasoning_effort":"{bad}""#)).is_err());
     }
     assert!(chat(r#", "reasoning_effort":"max", "chat_template_kwargs":{"reasoning_effort":"xhigh"}"#).is_err());
