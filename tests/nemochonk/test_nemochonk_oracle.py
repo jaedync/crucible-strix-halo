@@ -243,6 +243,15 @@ class Equations(unittest.TestCase):
         exact(o.causal_topk(scores[2:], 1), torch.tensor([[0], [1]]))
         exact(o.causal_topk(scores[:1, :1], 3), torch.tensor([[0, -1, -1]]))
 
+    def test_index_weights_round_before_signed_cancellation(self):
+        q = torch.zeros(1, 4, 128)
+        q[0, 0, 0], q[0, 1, 0] = 1., 7.
+        k = torch.zeros(2049, 128)
+        k[-1, 0] = 1.125
+        scores = o.dsa_scores(q, k, torch.tensor([[7., -1., 0., 0.]]))
+        self.assertEqual(scores[0, -1].item(), 2.0 ** -25)
+        self.assertEqual(o.causal_topk(scores, 2048)[0, -1].item(), 2048)
+
     def test_sparse_mqa_matches_masked_dense_attention(self):
         rng = torch.Generator().manual_seed(92)
         q = torch.randn(5, 3, 8, generator=rng)

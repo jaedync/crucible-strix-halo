@@ -159,7 +159,9 @@ def dsa_scores(q: Tensor, k: Tensor, weights: Tensor) -> Tensor:
     """Unmasked index scores from dequantized rows, with signed head weights."""
     _, heads, width = q.shape
     by_head = (q @ k.T).relu()
-    return (by_head * weights.unsqueeze(-1)).sum(1) / math.sqrt(heads * width)
+    # Scaling after the sum changes the selected row for nearly cancelling heads.
+    scaled = weights * (1.0 / math.sqrt(heads * width))
+    return (by_head * scaled.unsqueeze(-1)).sum(1)
 
 
 def causal_topk(scores: Tensor, topk: int) -> Tensor:
