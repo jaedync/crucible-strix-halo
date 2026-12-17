@@ -49,7 +49,7 @@ struct Projection {
     NK_CHECK(PrepareInput(x.ptr,x.ptr,x.n,true,nullptr));
     NK_CHECK(PrepareDense(bf.ptr,q.ptr,bf.n,bad.ptr,nullptr));
     if (bad.Get()[0]) throw std::runtime_error("bad BF16 staging scale");
-    for (int rows : {1,4,256}) {
+    for (int rows : {1,2,3,4,256}) {
       auto launch=[&](int b) {
         if (b) return Mx8Project(mx,x.ptr,y.ptr,rows,n,false,nullptr);
         if (rows>8) return DensePrefillLds(bf.ptr,x.ptr,reference.ptr,rows,n,k,n,nullptr);

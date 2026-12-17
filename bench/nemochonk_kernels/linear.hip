@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "measure.h"
 #include "engine/model/nemochonk/kernels/tiled.h"
+#include <cstring>
 #include <random>
 
 using namespace crucible::nemochonk::kernels;
@@ -90,6 +91,32 @@ struct Experts {
     NK_CHECK(hipMemcpy(table.ptr,views.data(),table.n*sizeof(views[0]),hipMemcpyHostToDevice));
   }
 
+  void Verify(measure::Timer& timer,int rows,bool down,int shift) {
+    const int slots=rows*10, k=down ? 4096 : 768, n=down ? 768 : 4096;
+    Buffer<float> x(size_t(down ? slots : rows)*k), y(size_t(slots)*n), ref(y.n);
+    SetInput(x.ptr,x.n);
+    NK_CHECK(PrepareInput(x.ptr,x.ptr,x.n,true,nullptr));
+    std::vector<int> ids(slots);
+    for (int i=0;i<slots;++i) ids[i]=((i%10+shift*(i/10))*73+17)%512;
+    Buffer<int> di(ids);
+    auto launch=[&](bool reuse) {
+      if (reuse) return ExpertDecode(table.ptr,di.ptr,rows,x.ptr,y.ptr,down,false,nullptr);
+      dim3 grid(n/4,slots);
+      if (down) linear::ExpertKernel<6,4096,768,true><<<grid,128>>>(table.ptr,di.ptr,x.ptr,ref.ptr,false);
+      else linear::ExpertKernel<6,768,4096,false><<<grid,128>>>(table.ptr,di.ptr,x.ptr,ref.ptr,false);
+      return hipGetLastError();
+    };
+    NK_CHECK(launch(false));
+    NK_CHECK(launch(true));
+    if (std::memcmp(y.Get().data(),ref.Get().data(),y.n*sizeof(float))) {
+      std::fprintf(stderr,"verify outputs differ\n");
+      std::exit(1);
+    }
+    int distinct=10+(rows-1)*shift;
+    auto tag=std::string(down ? "W2" : "W1")+"_R"+to_string(rows)+"_unique"+to_string(distinct);
+    timer.Compare(tag,distinct*matrix,2.*k*n*slots,launch);
+  }
+
   void Run(measure::Timer& timer, int rows, bool down, bool paired) {
     const int slots = rows*10, k = down ? 4096 : 768, n = down ? 768 : 4096;
     Buffer<float> x(size_t(down ? slots : rows)*k), y(size_t(slots)*n);
@@ -137,11 +164,15 @@ struct Experts {
 };
 
 int main(int argc, char** argv) {
-  if (argc!=3) { std::fprintf(stderr,"usage: linear_bench checkpoint-dir decode|prefill|dense|paired\n"); return 2; }
+  if (argc!=3) { std::fprintf(stderr,"usage: linear_bench checkpoint-dir decode|prefill|dense|paired|verify\n"); return 2; }
   measure::Timer timer;
   const fs::path root = argv[1];
   const std::string mode = argv[2];
-  if (mode=="dense") {
+  if (mode=="verify") {
+    Experts data(root);
+    for (int rows:{2,3,4}) for (int shift:{0,3,10}) for (bool down:{false,true})
+      data.Verify(timer,rows,down,shift);
+  } else if (mode=="dense") {
     Dense(timer,root,false);
     Dense(timer,root,true);
   } else if (mode=="prefill" || mode=="decode" || mode=="paired") {
