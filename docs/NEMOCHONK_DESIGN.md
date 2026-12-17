@@ -87,7 +87,8 @@ Normalize Q and each K with `x/sqrt(dot(x,x)+1e-6)`. For each of the 24 heads, k
 ### Sparse MQA
 
 Use no positional rotation. Compute index queries from `wq_b(LayerNorm(x))`, the key from `LayerNorm(wk(x))`, and four weights from `weights_proj(x)`.
-For each visible position j, compute `sum_h weight[h]*ReLU(dot(iq[h],ik[j]))/sqrt(4*128)` with FP8 index vectors.
+Scale each head weight by `1/sqrt(4*128)` before multiplication.
+For each visible position j, sum `scaled_weight[h]*ReLU(dot(iq[h],ik[j]))` across heads with FP8 index vectors.
 Select the highest 2,048 scores, or the entire causal prefix if shorter. Prefer the earlier position on ties.
 All 16 query heads use the same selected positions and the same K and V head.
 Compute `softmax_j(dot(q[h],k[j])/16)` over that set. Sum V with those probabilities. Concatenate the heads and apply `wo`.
@@ -164,3 +165,7 @@ The second uses five sequences of 20 steps with the wave32 reduction order in `g
 Each lane accumulates four products. Reduce 32 lane totals by halving the distance from 16 to 1.
 The second reference rounds after each fused update. A different FP32 reduction can cross a BF16 midpoint before gating.
 Thus the 1e-5 check applies to the specified operations and fixtures, not to every PyTorch backend.
+
+For a real checkpoint, build the optional `nemochonk_rollback_gpu` target. Run `build/bin/nemochonk_rollback_gpu MODEL_DIR` in each exactness mode.
+This test compares all 262,144 FP32 logits on each of 48 steps with plain decoding, at draft depths one through three.
+It uses greedy and seeded sampling. It also checks that the C ABI refuses access to rejected rows.

@@ -39,7 +39,7 @@ def fixture():
     def numbers(*shape):
         return ref.bf16(torch.randn(*shape, generator=rng) * 0.125)
 
-    # Native key width and small output dimensions keep the fixture below 2 MiB.
+    # Small output dimensions keep projection checks cheap at the native key width.
     x = numbers(3, 768)
     w = numbers(32, 768).bfloat16()
     scales = torch.full((32, 24), 2.0**-10)

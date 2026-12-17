@@ -903,6 +903,21 @@ add_custom_command(OUTPUT "${NEMO_SO}"
   COMMAND_EXPAND_LISTS VERBATIM)
 add_custom_target(crucible_plugin_nemochonk DEPENDS "${NEMO_SO}")
 
+# Exercise the private C ABI without adding exports to the shared object.
+add_library(nemochonk_rollback_driver OBJECT EXCLUDE_FROM_ALL tests/nemochonk/test_rollback.cc)
+set(NEMO_ROLLBACK "${CMAKE_BINARY_DIR}/bin/nemochonk_rollback_gpu")
+add_custom_command(OUTPUT "${NEMO_ROLLBACK}"
+  COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/bin"
+  COMMAND "${HIPCC}" --offload-arch=${GPU_ARCH} --rocm-path=${ROCM_PATH}
+          $<TARGET_OBJECTS:nemochonk_rollback_driver> $<TARGET_OBJECTS:nemochonk_entry>
+          $<TARGET_OBJECTS:crucible_c_api> ${NEMO_OBJECTS} "$<TARGET_FILE:crucible_host>"
+          ${CRUCIBLE_LINK_RPATH} -pthread -o "${NEMO_ROLLBACK}"
+  DEPENDS nemochonk_rollback_driver nemochonk_entry crucible_c_api crucible_host ${NEMO_OBJECTS}
+          $<TARGET_OBJECTS:nemochonk_rollback_driver> $<TARGET_OBJECTS:nemochonk_entry>
+          $<TARGET_OBJECTS:crucible_c_api>
+  COMMAND_EXPAND_LISTS VERBATIM)
+add_custom_target(nemochonk_rollback_gpu DEPENDS "${NEMO_ROLLBACK}")
+
 foreach(unit IN ITEMS loader ops session plugin linear gdp dsa serve)
   set(check nemochonk_${unit}_test)
   add_executable(${check} tests/nemochonk/test_${unit}.cc)
