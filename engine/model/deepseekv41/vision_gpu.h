@@ -184,12 +184,12 @@ namespace vision_gpu_detail {
 
 inline size_t AlignSz(size_t n) { return static_cast<size_t>(AlignUp256(n)); }
 
-inline bool HasExl3(st::Checkpoint& ck, const std::string& p) { return ck.Has(p + ".trellis"); }
-inline bool HasDense(st::Checkpoint& ck, const std::string& p) { return ck.Has(p + ".weight"); }
+inline bool HasExl3(Dsv41TensorReader& ck, const std::string& p) { return ck.Has(p + ".trellis"); }
+inline bool HasDense(Dsv41TensorReader& ck, const std::string& p) { return ck.Has(p + ".weight"); }
 
 // Dense BF16/F16 vision linears upload as native F16 (2 B/elem) so dense BF16 checkpoints stay ~926 MiB
 // and run through FP16 WMMA on gfx1151. Dense F32 uploads as F32; EXL3 mul1 uploads via PlanLinearUpload.
-inline size_t VisionLinearArenaBytes(st::Checkpoint& ck, const std::string& prefix, int in_dim, int out_dim) {
+inline size_t VisionLinearArenaBytes(Dsv41TensorReader& ck, const std::string& prefix, int in_dim, int out_dim) {
   if (HasExl3(ck, prefix)) {
     return gpu_weights_detail::LinearArenaBytes(ck, prefix, in_dim, out_dim);
   }
@@ -200,7 +200,7 @@ inline size_t VisionLinearArenaBytes(st::Checkpoint& ck, const std::string& pref
   return AlignSz(elems * sizeof(float));
 }
 
-inline Dsv41DeviceLinear PlanVisionLinearUpload(st::Checkpoint& ck, const std::string& prefix, int in_dim, int out_dim,
+inline Dsv41DeviceLinear PlanVisionLinearUpload(Dsv41TensorReader& ck, const std::string& prefix, int in_dim, int out_dim,
                                                 Dsv41DeviceArena& arena, std::vector<Dsv41UploadOp>& ops) {
   if (HasExl3(ck, prefix)) {
     return gpu_weights_detail::PlanLinearUpload(ck, prefix, in_dim, out_dim, arena, ops);
@@ -234,7 +234,8 @@ inline Dsv41DeviceVisionWeights LoadDeepseekV41GpuVisionWeights(const std::strin
   if (!cfg.has_vision || !cfg.vision.IsValid()) {
     throw std::invalid_argument("deepseek_v41 vision_gpu: checkpoint has no valid vision_config");
   }
-  st::Checkpoint ck(dir);
+  st::Checkpoint index(dir);
+  Dsv41TensorReader ck(index);
   // Fail-closed validation of all vision tensor shapes, dtypes, and EXL3 mul1 codebooks before allocating VRAM.
   (void)ValidateDeepseekV41Pack(ck, cfg, /*include_dspark=*/false, /*include_vision=*/true);
   const DeepseekV41VisionGeometry& vg = cfg.vision;

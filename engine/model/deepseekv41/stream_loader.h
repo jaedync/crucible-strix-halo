@@ -24,7 +24,7 @@
 #include "../../exl3/host_exl3.h"
 #include "../../exl3/safetensors.h"
 #include "config.h"
-#include "engram_reader.h"
+#include "fp8_checkpoint.h"
 
 namespace crucible::deepseekv41 {
 
@@ -41,6 +41,8 @@ enum class Dsv41SrcDtype : uint8_t {
   kBf16 = 1,
   kF16 = 2,
   kI16 = 3,
+  kE4M3 = 4,
+  kE8M0 = 5,
 };
 
 inline Dsv41SrcDtype ParseDsv41SrcDtype(const std::string& dt, const std::string& name) {
@@ -51,7 +53,10 @@ inline Dsv41SrcDtype ParseDsv41SrcDtype(const std::string& dt, const std::string
   throw std::runtime_error("deepseek_v41 stream_loader: unsupported dtype " + dt + " on " + name);
 }
 
-inline size_t Dsv41SrcElemBytes(Dsv41SrcDtype dt) noexcept { return dt == Dsv41SrcDtype::kF32 ? 4u : 2u; }
+inline size_t Dsv41SrcElemBytes(Dsv41SrcDtype dt) noexcept {
+  if (dt == Dsv41SrcDtype::kE4M3 || dt == Dsv41SrcDtype::kE8M0) return 1u;
+  return dt == Dsv41SrcDtype::kF32 ? 4u : 2u;
+}
 
 struct Dsv41UploadOp {
   std::string shard;
@@ -93,7 +98,7 @@ struct Dsv41StreamStats {
   size_t large_exl3_strip_ops = 0;
 };
 
-inline Dsv41UploadOp MakeDsv41RawDirectOp(st::Checkpoint& ck, const std::string& name, uint8_t* dst, size_t bytes) {
+inline Dsv41UploadOp MakeDsv41RawDirectOp(auto& ck, const std::string& name, uint8_t* dst, size_t bytes) {
   const st::TensorInfo& ti = ck.Info(name);
   if (static_cast<size_t>(ti.end - ti.begin) != bytes) {
     throw std::runtime_error("deepseek_v41 stream_loader: raw byte count mismatch on " + name);
@@ -105,11 +110,13 @@ inline Dsv41UploadOp MakeDsv41RawDirectOp(st::Checkpoint& ck, const std::string&
   op.dst = dst;
   op.dst_bytes = bytes;
   op.kind = Dsv41UploadOpKind::kRawDirect;
-  op.src_dtype = ParseDsv41SrcDtype(ti.dtype, name);
+  // Only raw copies support FP8. Scalar conversion ops must not interpret byte codes as halves.
+  op.src_dtype = ti.dtype == "F8_E4M3" ? Dsv41SrcDtype::kE4M3 :
+                 ti.dtype == "F8_E8M0" ? Dsv41SrcDtype::kE8M0 : ParseDsv41SrcDtype(ti.dtype, name);
   return op;
 }
 
-inline Dsv41UploadOp MakeDsv41Exl3TrellisOp(st::Checkpoint& ck, const std::string& name, uint8_t* dst, int in_dim,
+inline Dsv41UploadOp MakeDsv41Exl3TrellisOp(auto& ck, const std::string& name, uint8_t* dst, int in_dim,
                                             int out_dim, int k) {
   if (!crucible::exl3_host::IsSupportedHostExl3K(k) || in_dim <= 0 || out_dim <= 0 || (in_dim % 128) != 0 ||
       (out_dim % 128) != 0) {
@@ -140,7 +147,7 @@ inline Dsv41UploadOp MakeDsv41Exl3TrellisOp(st::Checkpoint& ck, const std::strin
   return op;
 }
 
-inline Dsv41UploadOp MakeDsv41ToF32Op(st::Checkpoint& ck, const std::string& name, uint8_t* dst, size_t elems,
+inline Dsv41UploadOp MakeDsv41ToF32Op(auto& ck, const std::string& name, uint8_t* dst, size_t elems,
                                       size_t elem_offset = 0) {
   const st::TensorInfo& ti = ck.Info(name);
   const Dsv41SrcDtype sdt = ParseDsv41SrcDtype(ti.dtype, name);
@@ -170,7 +177,7 @@ inline Dsv41UploadOp MakeDsv41ToF32Op(st::Checkpoint& ck, const std::string& nam
   return op;
 }
 
-inline Dsv41UploadOp MakeDsv41SliceToF32Op(st::Checkpoint& ck, const std::string& name, uint8_t* dst, size_t elems,
+inline Dsv41UploadOp MakeDsv41SliceToF32Op(auto& ck, const std::string& name, uint8_t* dst, size_t elems,
                                            size_t elem_offset) {
   const st::TensorInfo& ti = ck.Info(name);
   const Dsv41SrcDtype sdt = ParseDsv41SrcDtype(ti.dtype, name);
@@ -197,7 +204,7 @@ inline Dsv41UploadOp MakeDsv41SliceToF32Op(st::Checkpoint& ck, const std::string
   return op;
 }
 
-inline Dsv41UploadOp MakeDsv41ToF16Op(st::Checkpoint& ck, const std::string& name, uint8_t* dst, size_t elems) {
+inline Dsv41UploadOp MakeDsv41ToF16Op(auto& ck, const std::string& name, uint8_t* dst, size_t elems) {
   const st::TensorInfo& ti = ck.Info(name);
   const Dsv41SrcDtype sdt = ParseDsv41SrcDtype(ti.dtype, name);
   if (sdt == Dsv41SrcDtype::kI16) {
@@ -220,7 +227,7 @@ inline Dsv41UploadOp MakeDsv41ToF16Op(st::Checkpoint& ck, const std::string& nam
   return op;
 }
 
-inline Dsv41UploadOp MakeDsv41ToBf16Op(st::Checkpoint& ck, const std::string& name, uint8_t* dst, size_t elems) {
+inline Dsv41UploadOp MakeDsv41ToBf16Op(auto& ck, const std::string& name, uint8_t* dst, size_t elems) {
   const st::TensorInfo& ti = ck.Info(name);
   const Dsv41SrcDtype sdt = ParseDsv41SrcDtype(ti.dtype, name);
   if (sdt == Dsv41SrcDtype::kI16) {
@@ -301,13 +308,13 @@ struct DefaultStageProvider {
   }
 };
 
-inline std::string PickExistingName(const st::Checkpoint& ck, const std::string& a, const std::string& b) {
+inline std::string PickExistingName(const Dsv41TensorReader& ck, const std::string& a, const std::string& b) {
   if (ck.Has(a)) return a;
   if (ck.Has(b)) return b;
   return a;
 }
 
-inline void ValidateDenseShape(st::Checkpoint& ck, const std::string& name, const std::vector<int64_t>& shape) {
+inline void ValidateDenseShape(Dsv41TensorReader& ck, const std::string& name, const std::vector<int64_t>& shape) {
   const st::TensorInfo& ti = ck.Info(name);
   if (ti.dtype != "F32" && ti.dtype != "BF16" && ti.dtype != "F16") {
     throw std::runtime_error("deepseek_v41 validate: expected F32/BF16/F16 on " + name + ", got " + ti.dtype);
@@ -317,7 +324,7 @@ inline void ValidateDenseShape(st::Checkpoint& ck, const std::string& name, cons
   }
 }
 
-inline Dsv41ValidatedLinear ValidateLinearMeta(st::Checkpoint& ck, const std::string& prefix, int in_dim, int out_dim) {
+inline Dsv41ValidatedLinear ValidateLinearMeta(Dsv41TensorReader& ck, const std::string& prefix, int in_dim, int out_dim) {
   Dsv41ValidatedLinear out;
   out.in_dim = in_dim;
   out.out_dim = out_dim;
@@ -366,15 +373,24 @@ inline Dsv41ValidatedLinear ValidateLinearMeta(st::Checkpoint& ck, const std::st
     return out;
   }
 
+  if (Dsv41BlockFp8(ck, prefix, in_dim, out_dim)) return out;
   ValidateDenseShape(ck, prefix + ".weight", {out_dim, in_dim});
   out.exl3_k = 0;
   return out;
 }
 
-inline Dsv41ValidatedLinear ValidateLinearAlt(st::Checkpoint& ck, const std::string& p1, const std::string& p2,
+inline Dsv41ValidatedLinear ValidateLinearAlt(Dsv41TensorReader& ck, const std::string& p1, const std::string& p2,
                                               int in_dim, int out_dim) {
   if (ck.Has(p1 + ".trellis") || ck.Has(p1 + ".weight")) return ValidateLinearMeta(ck, p1, in_dim, out_dim);
   return ValidateLinearMeta(ck, p2, in_dim, out_dim);
+}
+
+inline void ValidateWoA(Dsv41TensorReader& ck, const std::string& prefix, int in, int rank, int groups) {
+  if (Dsv41BlockFp8(ck, prefix, in, rank * groups)) {
+    if (rank % 32) throw std::runtime_error("deepseek_v41: unaligned FP8 group on " + prefix);
+  } else {
+    ValidateDenseShape(ck, prefix + ".weight", {rank * groups, in});
+  }
 }
 
 struct Dsv41VisionPrefixes {
@@ -383,7 +399,7 @@ struct Dsv41VisionPrefixes {
   std::string delim;    // "" or "model."
 };
 
-inline Dsv41VisionPrefixes ResolveDsv41VisionPrefixes(const st::Checkpoint& ck) {
+inline Dsv41VisionPrefixes ResolveDsv41VisionPrefixes(const Dsv41TensorReader& ck) {
   Dsv41VisionPrefixes p;
   if (ck.Has("vision.patch_embed.proj.weight")) p.vision = "vision";
   else if (ck.Has("model.vision.patch_embed.proj.weight")) p.vision = "model.vision";
@@ -396,7 +412,7 @@ inline Dsv41VisionPrefixes ResolveDsv41VisionPrefixes(const st::Checkpoint& ck) 
   return p;
 }
 
-inline void ValidatePatchEmbedShape(st::Checkpoint& ck, const std::string& name, int hidden, int patch_size) {
+inline void ValidatePatchEmbedShape(Dsv41TensorReader& ck, const std::string& name, int hidden, int patch_size) {
   const st::TensorInfo& ti = ck.Info(name);
   if (ti.dtype != "F32" && ti.dtype != "BF16" && ti.dtype != "F16") {
     throw std::runtime_error("deepseek_v41 validate: expected F32/BF16/F16 on " + name + ", got " + ti.dtype);
@@ -438,13 +454,13 @@ inline void UploadDsv41EngramProjection(const EngramSsdTable& table, int slot, u
 
 // Validate Engram headers via pread before any model shard can be mapped.
 // Validate all backbone (and optional DSpark MTP) tensors under st::NoMappedReads.
-inline Dsv41PackValidationSummary ValidateDeepseekV41Pack(st::Checkpoint& ck, const DeepseekV41Config& cfg,
+inline Dsv41PackValidationSummary ValidateDeepseekV41Pack(Dsv41TensorReader& ck, const DeepseekV41Config& cfg,
                                                           bool include_mtp, bool include_vision = false) {
   const DeepseekV41Geometry& g = cfg.geom;
-  st::NoMappedReads no_map(ck);
+  st::NoMappedReads no_map(ck.Index());
   Dsv41PackValidationSummary sum;
-  sum.engram_table.Open(ck, cfg);
-  (void)ck.Prefetch(ck.NamesEndingWith(".mul1"), /*threads=*/16, /*max_bytes=*/sizeof(uint32_t));
+  sum.engram_table.Open(ck.Index(), cfg);
+  ck.PrefetchMarkers();
 
   auto count_lin = [&](const Dsv41ValidatedLinear& vl) {
     if (vl.exl3_k > 0) ++sum.exl3_matrices;
@@ -488,7 +504,7 @@ inline Dsv41PackValidationSummary ValidateDeepseekV41Pack(st::Checkpoint& ck, co
         count_lin(stream_detail::ValidateLinearMeta(ck, ap + ".wo_a.slice." + std::to_string(grp), grp_in, g.o_lora_rank));
       }
     } else {
-      stream_detail::ValidateDenseShape(ck, ap + ".wo_a.weight", {g.OTotalRank(), grp_in});
+      stream_detail::ValidateWoA(ck, ap + ".wo_a", grp_in, g.o_lora_rank, g.o_groups);
       sum.dense_matrices += static_cast<size_t>(g.o_groups);
     }
     count_lin(stream_detail::ValidateLinearMeta(ck, ap + ".wo_b", g.OTotalRank(), g.hidden_size));
@@ -571,7 +587,7 @@ inline Dsv41PackValidationSummary ValidateDeepseekV41Pack(st::Checkpoint& ck, co
           count_lin(stream_detail::ValidateLinearMeta(ck, ap + ".wo_a.slice." + std::to_string(grp), grp_in, g.o_lora_rank));
         }
       } else {
-        stream_detail::ValidateDenseShape(ck, ap + ".wo_a.weight", {g.OTotalRank(), grp_in});
+        stream_detail::ValidateWoA(ck, ap + ".wo_a", grp_in, g.o_lora_rank, g.o_groups);
         sum.dense_matrices += static_cast<size_t>(g.o_groups);
       }
       count_lin(stream_detail::ValidateLinearMeta(ck, ap + ".wo_b", g.OTotalRank(), g.hidden_size));
@@ -692,6 +708,12 @@ inline Dsv41PackValidationSummary ValidateDeepseekV41Pack(st::Checkpoint& ck, co
   return sum;
 }
 
+inline Dsv41PackValidationSummary ValidateDeepseekV41Pack(st::Checkpoint& index, const DeepseekV41Config& cfg,
+                                                          bool include_mtp, bool include_vision = false) {
+  Dsv41TensorReader ck(index);
+  return ValidateDeepseekV41Pack(ck, cfg, include_mtp, include_vision);
+}
+
 // Executes upload ops strictly one shard at a time in ascending file-offset order.
 // Evicts Linux page cache via POSIX_FADV_DONTNEED after every large chunk, every bounded window, and each shard.
 // DeviceSink must provide Copy1D(dst, src, bytes, worker) and Copy2D(dst, dpitch, src, spitch, width, height, worker).
@@ -746,6 +768,10 @@ inline Dsv41StreamStats ExecuteDsv41StreamPlan(const std::string& dir, const std
         uint8_t* stage = stage_provider->StageFor(w, n);
         stream_detail::PreadExact(fd, stage, n, op.file_offset + off, op.shard);
         bytes_read.fetch_add(n, std::memory_order_relaxed);
+        if (op.src_dtype == Dsv41SrcDtype::kE8M0 && std::memchr(stage, 255, n))
+          throw std::runtime_error("deepseek_v41: invalid UE8M0 scale in " + op.shard);
+        if (op.src_dtype == Dsv41SrcDtype::kE4M3 && (std::memchr(stage, 127, n) || std::memchr(stage, 255, n)))
+          throw std::runtime_error("deepseek_v41: invalid E4M3FN weight in " + op.shard);
         sink.Copy1D(op.dst + off, stage, n, w);
         if (per_chunk_evict) {
           (void)::posix_fadvise(fd, static_cast<off_t>(op.file_offset + off), static_cast<off_t>(n),

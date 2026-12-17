@@ -6,6 +6,7 @@
 #include "../../engine/model/deepseekv41/pack_reader.h"
 #include "../../engine/model/deepseekv41/stream_loader.h"
 #include "../../engine/runtime/fatal.h"
+#include "../../engine/model/deepseekv41/dspark.h"
 #include "synthetic_ckpt.h"
 
 #include <algorithm>
@@ -246,10 +247,103 @@ static void CheckSplitProjection(const fs::path& dir) {
   }
 }
 
+static void CheckBlockScales(const fs::path& dir) {
+  fs::create_directories(dir);
+  const RawTensorSpec w{"proj.weight", "F8_E4M3", {64, 96}, std::vector<uint8_t>(64 * 96, 0x38)};
+  const RawTensorSpec s{"proj.scale", "F8_E8M0", {2, 3}, {0, 126, 127, 128, 129, 130}};
+  std::ofstream(dir / "model.safetensors.index.json")
+      << R"({"weight_map":{"proj.weight":"a.safetensors","proj.scale":"b.safetensors"}})";
+  auto check = [&](RawTensorSpec value, RawTensorSpec scale, bool valid) {
+    WriteShard(dir / "a.safetensors", {value});
+    WriteShard(dir / "b.safetensors", {scale});
+    try {
+      st::Checkpoint index(dir.string());
+      Dsv41TensorReader ck(index);
+      const auto meta = stream_detail::ValidateLinearAlt(ck, "missing", "proj", 96, 64);
+      CHECK(meta.prefix == "proj" && meta.exl3_k == 0);
+      std::vector<uint8_t> codes(w.bytes.size()), blocks(s.bytes.size());
+      const std::vector<Dsv41UploadOp> ops = {
+          MakeDsv41RawDirectOp(ck, w.name, codes.data(), codes.size()),
+          MakeDsv41RawDirectOp(ck, s.name, blocks.data(), blocks.size())};
+      HostDeviceSink sink;
+      auto stats = ExecuteDsv41StreamPlan(dir.string(), ops, {2, 4096, 4096}, sink);
+      CHECK(valid && stats.max_open_shard_fds == 1 && stats.bytes_read == 6150);
+      CHECK(codes == w.bytes && blocks == s.bytes && index.MappedShardCount() == 0);
+      auto lin = pack_detail::LoadLinearAlt(ck, "missing", "proj", 96, 64);
+      CHECK(lin.weight_f32[0] == 0x1p-127f && lin.weight_f32[32] == 0.5f && lin.weight_f32.back() == 8.f);
+    } catch (const std::runtime_error&) {
+      CHECK(!valid);
+    }
+  };
+  check(w, s, true);
+  auto bad = s;
+  bad.shape = {3, 2};
+  check(w, bad, false);
+  bad = s;
+  bad.dtype = "U8";
+  check(w, bad, false);
+  bad = s;
+  bad.name = "other.scale";
+  check(w, bad, false);
+  bad = s;
+  bad.bytes[5] = 255;
+  check(w, bad, false);
+  auto bad_w = w;
+  bad_w.bytes.back() = 0xff;
+  check(bad_w, s, false);
+}
+
+static void CheckRexl3(const fs::path& dir, bool split) {
+  test_util::SyntheticCkptOptions opt;
+  opt.use_exl3 = opt.rexl3 = opt.split_engram = true;
+  opt.split_fp8_wo_a = split;
+  test_util::BuildSyntheticCheckpoint(dir, opt);
+  crucible::FatalScope scope(crucible::FatalMode::kThrow);
+  try {
+    const auto cfg = LoadDeepseekV41Config(dir.string());
+    st::Checkpoint ck(dir.string());
+    const auto validated = ValidateDeepseekV41Pack(ck, cfg, true);
+    CHECK(validated.has_dspark);
+    const auto host = LoadDeepseekV41HostCheckpoint(dir.string());
+    const auto draft = TryLoadHostDsparkWeights(ck, cfg);
+    CHECK(draft.loaded && draft.layers.size() == 3);
+    CHECK(draft.main_proj.IsValid() && draft.main_proj.exl3_k == 0);
+    auto check = [&](const auto& layer) {
+      CHECK(layer.wq_a.IsValid() && layer.wq_a.exl3_k == 0);
+      CHECK(layer.wkv.IsValid() && layer.wkv.exl3_k == 0);
+      CHECK(layer.wo_a_groups.size() == 2);
+      for (size_t g = 0; g < 2; ++g) {
+        const auto& w = layer.wo_a_groups[g];
+        CHECK(w.IsValid() && w.exl3_k == 0);
+        for (size_t i = 0; i < w.weight_f32.size(); ++i) {
+          const size_t row = i / 128 + (split ? 0 : g * 128);
+          const size_t block = (row / 32) * 4 + (i % 128) / 32;
+          const float ref = std::ldexp((row * 128 + i % 128) % 3 ? -0.5f : 1.0f, int(block % 7) - 7);
+          if (w.weight_f32[i] != ref) { CHECK(false); break; }
+        }
+      }
+    };
+    for (const auto& layer : host.layers) check(layer);
+    for (const auto& layer : draft.layers) {
+      check(layer);
+      CHECK(layer.wo_b.IsValid() && layer.wo_b.exl3_k == 0);
+      CHECK(layer.shared_expert.w2.IsValid() && layer.shared_expert.w2.exl3_k == 0);
+    }
+    CHECK(host.layers[2].indexer.wq_b.exl3_k == 0);
+    CHECK(host.layers[0].experts[0].w1.exl3_k == 1 && host.layers[0].experts[6].w1.exl3_k == 4);
+  } catch (const std::exception& ex) {
+    std::fprintf(stderr, "REXL3 load failed: %s\n", ex.what());
+    ++g_failures;
+  }
+}
+
 int main() {
   const fs::path base = fs::temp_directory_path() / ("crucible_dsv41_stream_" + std::to_string(::getpid()));
   fs::remove_all(base);
   fs::create_directories(base);
+  CheckBlockScales(base / "block-scales");
+  CheckRexl3(base / "unsplit-fp8", false);
+  CheckRexl3(base / "split-fp8", true);
   CheckSplitProjection(base / "split");
   CheckProjectionBounds(base / "projection");
 

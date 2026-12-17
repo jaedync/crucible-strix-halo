@@ -585,6 +585,7 @@ class EngramSsdTable {
   }
 
  private:
+  friend class Dsv41TensorReader;
   struct Shard {
     int fd = -1;
     std::unordered_map<std::string, st::TensorInfo> tensors;

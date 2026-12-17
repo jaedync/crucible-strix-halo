@@ -271,7 +271,7 @@ namespace gpu_weights_detail {
 
 inline size_t AlignSz(size_t n) { return static_cast<size_t>(AlignUp256(n)); }
 
-inline size_t LinearArenaBytes(st::Checkpoint& ck, const std::string& prefix, int in_dim, int out_dim) {
+inline size_t LinearArenaBytes(Dsv41TensorReader& ck, const std::string& prefix, int in_dim, int out_dim) {
   const std::string trellis_name = prefix + ".trellis";
   if (ck.Has(trellis_name)) {
     const st::TensorInfo& ti = ck.Info(trellis_name);
@@ -289,13 +289,13 @@ inline size_t LinearArenaBytes(st::Checkpoint& ck, const std::string& prefix, in
   return AlignSz(elems * sizeof(float));
 }
 
-inline size_t LinearAltArenaBytes(st::Checkpoint& ck, const std::string& p1, const std::string& p2, int in_dim,
+inline size_t LinearAltArenaBytes(Dsv41TensorReader& ck, const std::string& p1, const std::string& p2, int in_dim,
                                   int out_dim) {
   if (ck.Has(p1 + ".trellis") || ck.Has(p1 + ".weight")) return LinearArenaBytes(ck, p1, in_dim, out_dim);
   return LinearArenaBytes(ck, p2, in_dim, out_dim);
 }
 
-inline Dsv41DeviceLinear PlanLinearUpload(st::Checkpoint& ck, const std::string& prefix, int in_dim, int out_dim,
+inline Dsv41DeviceLinear PlanLinearUpload(Dsv41TensorReader& ck, const std::string& prefix, int in_dim, int out_dim,
                                           Dsv41DeviceArena& arena, std::vector<Dsv41UploadOp>& ops) {
   Dsv41DeviceLinear lin;
   lin.in_dim = in_dim;
@@ -334,7 +334,7 @@ inline Dsv41DeviceLinear PlanLinearUpload(st::Checkpoint& ck, const std::string&
   return lin;
 }
 
-inline Dsv41DeviceLinear PlanLinearAltUpload(st::Checkpoint& ck, const std::string& p1, const std::string& p2,
+inline Dsv41DeviceLinear PlanLinearAltUpload(Dsv41TensorReader& ck, const std::string& p1, const std::string& p2,
                                              int in_dim, int out_dim, Dsv41DeviceArena& arena,
                                              std::vector<Dsv41UploadOp>& ops) {
   if (ck.Has(p1 + ".trellis") || ck.Has(p1 + ".weight")) {
@@ -343,7 +343,7 @@ inline Dsv41DeviceLinear PlanLinearAltUpload(st::Checkpoint& ck, const std::stri
   return PlanLinearUpload(ck, p2, in_dim, out_dim, arena, ops);
 }
 
-inline const float* PlanF32Upload(st::Checkpoint& ck, const std::string& name, size_t elems, Dsv41DeviceArena& arena,
+inline const float* PlanF32Upload(Dsv41TensorReader& ck, const std::string& name, size_t elems, Dsv41DeviceArena& arena,
                                   std::vector<Dsv41UploadOp>& ops) {
   uint8_t* dst = arena.AllocBytes(elems * sizeof(float));
   ops.push_back(MakeDsv41ToF32Op(ck, name, dst, elems));
@@ -477,7 +477,8 @@ inline Dsv41DeviceWeights LoadDeepseekV41GpuWeights(const std::string& dir, bool
   if (!std::filesystem::exists(root / "model.safetensors.index.json")) {
     throw std::runtime_error("deepseek_v41 gpu_weights: model.safetensors.index.json not found in " + dir);
   }
-  st::Checkpoint ck(dir);
+  st::Checkpoint index(dir);
+  Dsv41TensorReader ck(index);
   Dsv41PackValidationSummary valid = ValidateDeepseekV41Pack(ck, out.cfg, include_mtp);
   out.engram_table = std::move(valid.engram_table);
 
@@ -641,7 +642,7 @@ inline Dsv41DeviceWeights LoadDeepseekV41GpuWeights(const std::string& dir, bool
   }
 
   // Release all mmap/read_fds before allocating UMA GPU arenas so host RSS never spikes.
-  ck.EvictAndReleaseAll();
+  index.EvictAndReleaseAll();
 
   // Pass 2: allocate arenas and build deterministic upload ops (zero disk I/O).
   out.arena0_moe_layers.reserve(arena0_bytes.size());

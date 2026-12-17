@@ -37,6 +37,8 @@ struct SyntheticCkptOptions {
   int n_shared_experts = 1;
   int expert_k = 15;   // 15 (1.5 bpw) or 2 (2.0 bpw) for routed experts
   bool flash_1214 = false;
+  bool rexl3 = false;
+  bool split_fp8_wo_a = false;
   int shared_k = 2;    // 2 (2.0 bpw) for shared experts
   int attn_k = 4;      // 4 for attention projections
   int wo_slice_k = 5;  // 5 for wo_a.slice.{0,1}
@@ -138,6 +140,14 @@ inline void AppendLinear(std::vector<RawTensor>& dst, std::mt19937& rng, const s
   dst.push_back({prefix + ".mul1", "I32", {1}, std::move(mul1)});
 }
 
+inline void AppendBlockFp8(std::vector<RawTensor>& dst, const std::string& prefix, int rows, int cols) {
+  std::vector<uint8_t> weights(rows * cols), scales((rows / 32) * (cols / 32));
+  for (size_t i = 0; i < weights.size(); ++i) weights[i] = i % 3 ? 0xb0 : 0x38;
+  for (size_t i = 0; i < scales.size(); ++i) scales[i] = 120 + i % 7;
+  dst.push_back({prefix + ".weight", "F8_E4M3", {rows, cols}, std::move(weights)});
+  dst.push_back({prefix + ".scale", "F8_E8M0", {rows / 32, cols / 32}, std::move(scales)});
+}
+
 inline void AppendNorm(std::vector<RawTensor>& dst, std::mt19937& rng, const std::string& name, int dim) {
   std::uniform_real_distribution<float> dist(0.85f, 1.15f);
   std::vector<float> v(static_cast<size_t>(dim));
@@ -185,6 +195,7 @@ inline void BuildSyntheticCheckpoint(const std::filesystem::path& dir, const Syn
   constexpr int kCandTopk = 2;
   constexpr int kMoeInter = 128;
   constexpr int kRouted = 8;
+  constexpr int widths[] = {1, 15, 2, 25, 3, 35, 4};
   constexpr int kTopk = 2;
   const int kShared = std::max(0, opt.n_shared_experts);
   constexpr int kEngramMaxN = 3;
@@ -345,13 +356,22 @@ inline void BuildSyntheticCheckpoint(const std::filesystem::path& dir, const Syn
       AppendHcParams(sl, rng, lp + ".hc_ffn", kHc, kHidden);
 
       const std::string ap = lp + ".attn";
-      AppendLinear(sl, rng, ap + ".wq_a", kQLora, kHidden, opt.use_exl3, opt.attn_k);
+      if (opt.rexl3) AppendBlockFp8(sl, ap + ".wq_a", kQLora, kHidden);
+      else AppendLinear(sl, rng, ap + ".wq_a", kQLora, kHidden, opt.use_exl3, opt.attn_k);
       AppendNorm(sl, rng, ap + ".q_norm.weight", kQLora);
       AppendLinear(sl, rng, ap + ".wq_b", kHeads * kHeadDim, kQLora, opt.use_exl3, opt.attn_k);
-      AppendLinear(sl, rng, ap + ".wkv", kHeadDim, kHidden, opt.use_exl3, opt.attn_k);
+      if (opt.rexl3) AppendBlockFp8(sl, ap + ".wkv", kHeadDim, kHidden);
+      else AppendLinear(sl, rng, ap + ".wkv", kHeadDim, kHidden, opt.use_exl3, opt.attn_k);
       AppendNorm(sl, rng, ap + ".kv_norm.weight", kHeadDim);
       sl.push_back({ap + ".attn_sink", "F32", {kHeads}, PackF32(RandNormal(rng, kHeads, 0.25f))});
-      if (opt.use_exl3) {
+      if (opt.rexl3) {
+        if (opt.split_fp8_wo_a) {
+          for (int grp = 0; grp < kOGroups; ++grp)
+            AppendBlockFp8(sl, ap + ".wo_a.slice." + std::to_string(grp), kOLora, kHeads / kOGroups * kHeadDim);
+        } else {
+          AppendBlockFp8(sl, ap + ".wo_a", kOGroups * kOLora, kHeads / kOGroups * kHeadDim);
+        }
+      } else if (opt.use_exl3) {
         for (int grp = 0; grp < kOGroups; ++grp) {
           AppendLinear(sl, rng, ap + ".wo_a.slice." + std::to_string(grp), kOLora, (kHeads / kOGroups) * kHeadDim, true,
                        opt.wo_slice_k);
@@ -378,7 +398,8 @@ inline void BuildSyntheticCheckpoint(const std::filesystem::path& dir, const Syn
       // Indexer source (L2 owns_k, L4 owns_k + candidate_source, L5 consumes Level-1 candidates & L4's index_k)
       if (layer_idx == 2 || layer_idx == 4 || layer_idx == 5) {
         const std::string ip = ap + ".indexer";
-        AppendLinear(sl, rng, ip + ".wq_b", kIdxHeads * kIdxHeadDim, kQLora, opt.use_exl3, opt.attn_k);
+        if (opt.rexl3) AppendBlockFp8(sl, ip + ".wq_b", kIdxHeads * kIdxHeadDim, kQLora);
+        else AppendLinear(sl, rng, ip + ".wq_b", kIdxHeads * kIdxHeadDim, kQLora, opt.use_exl3, opt.attn_k);
         AppendLinear(sl, rng, ip + ".weights_proj", kIdxHeads, kHidden, false, 0, 0.05f);
         if (layer_idx == 2 || layer_idx == 4) {
           AppendLinear(sl, rng, ip + ".wk", kIdxHeadDim, kHeadDim, false, 0, 0.05f);
@@ -417,9 +438,9 @@ inline void BuildSyntheticCheckpoint(const std::filesystem::path& dir, const Syn
       for (int e = 0; e < kRouted; ++e) {
         const std::string ex = fp + ".experts." + std::to_string(e);
         const bool ex_exl3 = opt.use_exl3 && !(opt.mix_dense_exl3_experts && e == 0);
-        AppendLinear(sl, rng, ex + ".w1", kMoeInter, kHidden, ex_exl3, gu);
-        AppendLinear(sl, rng, ex + ".w3", kMoeInter, kHidden, ex_exl3, gu);
-        AppendLinear(sl, rng, ex + ".w2", kHidden, kMoeInter, ex_exl3, dn);
+        AppendLinear(sl, rng, ex + ".w1", kMoeInter, kHidden, ex_exl3, opt.rexl3 ? widths[e % 7] : gu);
+        AppendLinear(sl, rng, ex + ".w3", kMoeInter, kHidden, ex_exl3, opt.rexl3 ? widths[e % 7] : gu);
+        AppendLinear(sl, rng, ex + ".w2", kHidden, kMoeInter, ex_exl3, opt.rexl3 ? widths[(e + 2) % 7] : dn);
       }
       if (kShared > 0) {
         AppendLinear(sl, rng, fp + ".shared_experts.w1", kShared * kMoeInter, kHidden, opt.use_exl3, opt.shared_k);
@@ -434,7 +455,8 @@ inline void BuildSyntheticCheckpoint(const std::filesystem::path& dir, const Syn
   // Shard 5: DSpark 3-layer MTP drafter (mtp.0..2)
   if (opt.include_dspark) {
     std::vector<RawTensor> s5;
-    AppendLinear(s5, rng, "mtp.0.main_proj", kHidden, 3 * kHidden, opt.use_exl3, opt.attn_k);
+    if (opt.rexl3) AppendBlockFp8(s5, "mtp.0.main_proj", kHidden, 3 * kHidden);
+    else AppendLinear(s5, rng, "mtp.0.main_proj", kHidden, 3 * kHidden, opt.use_exl3, opt.attn_k);
     AppendNorm(s5, rng, "mtp.0.main_norm.weight", kHidden);
     for (int m = 0; m < kMtpLayers; ++m) {
       const std::string mp = "mtp." + std::to_string(m);
@@ -444,13 +466,23 @@ inline void BuildSyntheticCheckpoint(const std::filesystem::path& dir, const Syn
       AppendHcParams(s5, rng, mp + ".hc_ffn", kHc, kHidden);
 
       const std::string ap = mp + ".attn";
-      AppendLinear(s5, rng, ap + ".wq_a", kQLora, kHidden, opt.use_exl3, opt.attn_k);
+      if (opt.rexl3) AppendBlockFp8(s5, ap + ".wq_a", kQLora, kHidden);
+      else AppendLinear(s5, rng, ap + ".wq_a", kQLora, kHidden, opt.use_exl3, opt.attn_k);
       AppendNorm(s5, rng, ap + ".q_norm.weight", kQLora);
-      AppendLinear(s5, rng, ap + ".wq_b", kHeads * kHeadDim, kQLora, opt.use_exl3, opt.attn_k);
-      AppendLinear(s5, rng, ap + ".wkv", kHeadDim, kHidden, opt.use_exl3, opt.attn_k);
+      if (opt.rexl3) AppendBlockFp8(s5, ap + ".wq_b", kHeads * kHeadDim, kQLora);
+      else AppendLinear(s5, rng, ap + ".wq_b", kHeads * kHeadDim, kQLora, opt.use_exl3, opt.attn_k);
+      if (opt.rexl3) AppendBlockFp8(s5, ap + ".wkv", kHeadDim, kHidden);
+      else AppendLinear(s5, rng, ap + ".wkv", kHeadDim, kHidden, opt.use_exl3, opt.attn_k);
       AppendNorm(s5, rng, ap + ".kv_norm.weight", kHeadDim);
       s5.push_back({ap + ".attn_sink", "F32", {kHeads}, PackF32(RandNormal(rng, kHeads, 0.2f))});
-      if (opt.use_exl3) {
+      if (opt.rexl3) {
+        if (opt.split_fp8_wo_a) {
+          for (int grp = 0; grp < kOGroups; ++grp)
+            AppendBlockFp8(s5, ap + ".wo_a.slice." + std::to_string(grp), kOLora, kHeads / kOGroups * kHeadDim);
+        } else {
+          AppendBlockFp8(s5, ap + ".wo_a", kOGroups * kOLora, kHeads / kOGroups * kHeadDim);
+        }
+      } else if (opt.use_exl3) {
         for (int grp = 0; grp < kOGroups; ++grp) {
           AppendLinear(s5, rng, ap + ".wo_a.slice." + std::to_string(grp), kOLora, (kHeads / kOGroups) * kHeadDim, true,
                        opt.wo_slice_k);
@@ -460,7 +492,8 @@ inline void BuildSyntheticCheckpoint(const std::filesystem::path& dir, const Syn
                       PackBf16(RandNormal(rng, static_cast<size_t>(kOGroups * kOLora * (kHeads / kOGroups) * kHeadDim),
                                           0.04f))});
       }
-      AppendLinear(s5, rng, ap + ".wo_b", kHidden, kOGroups * kOLora, opt.use_exl3, opt.attn_k);
+      if (opt.rexl3) AppendBlockFp8(s5, ap + ".wo_b", kHidden, kOGroups * kOLora);
+      else AppendLinear(s5, rng, ap + ".wo_b", kHidden, kOGroups * kOLora, opt.use_exl3, opt.attn_k);
 
       const std::string fp = mp + ".ffn";
       AppendLinear(s5, rng, fp + ".gate", kDsparkRouted, kHidden, false, 0, 0.05f);
@@ -468,14 +501,17 @@ inline void BuildSyntheticCheckpoint(const std::filesystem::path& dir, const Syn
       const int draft_k = opt.flash_1214 ? 3 : opt.expert_k;
       for (int e = 0; e < kDsparkRouted; ++e) {
         const std::string ex = fp + ".experts." + std::to_string(e);
-        AppendLinear(s5, rng, ex + ".w1", kMoeInter, kHidden, opt.use_exl3, draft_k);
-        AppendLinear(s5, rng, ex + ".w3", kMoeInter, kHidden, opt.use_exl3, draft_k);
-        AppendLinear(s5, rng, ex + ".w2", kHidden, kMoeInter, opt.use_exl3, draft_k);
+        AppendLinear(s5, rng, ex + ".w1", kMoeInter, kHidden, opt.use_exl3, opt.rexl3 ? widths[e % 7] : draft_k);
+        AppendLinear(s5, rng, ex + ".w3", kMoeInter, kHidden, opt.use_exl3, opt.rexl3 ? widths[e % 7] : draft_k);
+        AppendLinear(s5, rng, ex + ".w2", kHidden, kMoeInter, opt.use_exl3, opt.rexl3 ? widths[(e + 2) % 7] : draft_k);
       }
       if (kShared > 0) {
-        AppendLinear(s5, rng, fp + ".shared_experts.w1", kShared * kMoeInter, kHidden, opt.use_exl3, opt.shared_k);
-        AppendLinear(s5, rng, fp + ".shared_experts.w3", kShared * kMoeInter, kHidden, opt.use_exl3, opt.shared_k);
-        AppendLinear(s5, rng, fp + ".shared_experts.w2", kHidden, kShared * kMoeInter, opt.use_exl3, opt.shared_k);
+        if (opt.rexl3) AppendBlockFp8(s5, fp + ".shared_experts.w1", kShared * kMoeInter, kHidden);
+        else AppendLinear(s5, rng, fp + ".shared_experts.w1", kShared * kMoeInter, kHidden, opt.use_exl3, opt.shared_k);
+        if (opt.rexl3) AppendBlockFp8(s5, fp + ".shared_experts.w3", kShared * kMoeInter, kHidden);
+        else AppendLinear(s5, rng, fp + ".shared_experts.w3", kShared * kMoeInter, kHidden, opt.use_exl3, opt.shared_k);
+        if (opt.rexl3) AppendBlockFp8(s5, fp + ".shared_experts.w2", kHidden, kShared * kMoeInter);
+        else AppendLinear(s5, rng, fp + ".shared_experts.w2", kHidden, kShared * kMoeInter, opt.use_exl3, opt.shared_k);
       }
     }
     const std::string last_mp = "mtp." + std::to_string(kMtpLayers - 1);
