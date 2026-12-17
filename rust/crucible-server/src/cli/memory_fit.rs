@@ -389,9 +389,10 @@ pub fn deepseekv41_workspace_bytes(cfg: &super::formats::DeepseekV41Config, max_
     deepseekv41_live_workspace_bytes(cfg, max_prefill_rows, cfg.max_position_embeddings)
 }
 
-/// Live phase-aliased GPU execution workspace bytes mirroring `Dsv41DeviceWorkspace::DeviceBytes`
-/// in `engine/model/deepseekv41/gpu_state.h` (persistent HC/EXL3-a/DSpark + union of Engram/Attn/MoE
-/// phases, 32 MiB indexer score cap, on-the-fly RoPE frequencies, and chunked lm_head rows).
+/// Live phase-aliased GPU execution workspace bytes mirroring `PlanDeepseekV41WorkspaceLayout`
+/// in `engine/model/deepseekv41/arena_plan.h` (PERSIST + union of ENGRAM/ATTN/MOE/POST phases,
+/// 32 MiB persistent EXL3 partial, strip-chunked Q/O <= 2048 + 280 MiB PHASE_ATTN partial,
+/// BF16 grouped / FP32 exact-capped MoE, and 256-row capped DSpark taps).
 pub fn deepseekv41_live_workspace_bytes(
     cfg: &super::formats::DeepseekV41Config,
     max_prefill_rows: i64,
@@ -399,6 +400,9 @@ pub fn deepseekv41_live_workspace_bytes(
 ) -> u64 {
     const IDX_SCORE_BUDGET_BYTES: u64 = 32u64 << 20;
     const MOE_BUCKET_BYTES: u64 = 12; // struct Dsv41MoeWmmaBucket { int expert_id, start, count; }
+    const ATTN_STRIP_MAX_ROWS: u64 = 2048;
+    const DSPARK_TAP_CAP_ROWS: u64 = 256;
+    const EXACT_MOE_CAP_ROWS: u64 = 256;
 
     let has_mtp = cfg.num_nextn_predict_layers > 0;
     let dspark_block_size: u64 = if has_mtp { 5 } else { 0 };
@@ -411,10 +415,14 @@ pub fn deepseekv41_live_workspace_bytes(
     let max_score_rows = (IDX_SCORE_BUDGET_BYTES / m_comp.saturating_mul(4).max(1)).max(1);
     let score_rows = m_rows.min(max_score_rows);
     let lm_rows = m_rows.min(blk_min.max(16));
+    let strip_rows = m_rows.min(ATTN_STRIP_MAX_ROWS);
+    let tap_rows = m_rows.min(DSPARK_TAP_CAP_ROWS.max(blk_min));
 
     let t = m_rows;
+    let t_s = strip_rows;
     let t_lm = lm_rows;
     let t_idx = score_rows;
+    let t_tap = tap_rows;
     let h = cfg.hidden_size.max(0) as u64;
     let hc = cfg.hc_mult.max(1) as u64;
     let nh = cfg.num_attention_heads.max(0) as u64;
@@ -422,7 +430,6 @@ pub fn deepseekv41_live_workspace_bytes(
     let rd_half = (cfg.qk_rope_head_dim.max(0) / 2) as u64;
     let ql = cfg.q_lora_rank.max(0) as u64;
     let ot = (cfg.o_groups.max(0) as u64).saturating_mul(cfg.o_lora_rank.max(0) as u64);
-    let ogroup_in = if cfg.o_groups > 0 { nh.saturating_mul(hd) / (cfg.o_groups as u64) } else { 0 };
     let ihd = cfg.index_head_dim.max(1) as u64;
     let inh = cfg.index_n_heads.max(1) as u64;
     let dspark_e = if has_mtp { 128u64 } else { 0 };
@@ -439,23 +446,56 @@ pub fn deepseekv41_live_workspace_bytes(
     let m_rank: u64 = if has_mtp { 256 } else { 0 };
     let cbs = cfg.candidate_block_size.max(1) as u64;
     let max_cblocks = m_comp.saturating_add(cbs - 1) / cbs;
-
-    let max_exl3_in = [h, ql, ot, i_dim, si, eng_cat, n_taps.saturating_mul(h), m_rank, ogroup_in]
-        .into_iter()
-        .max()
-        .unwrap_or(0);
-    let non_vocab_out =
-        [h, ql, nh.saturating_mul(hd), ot, i_dim, si, (hc + 1).saturating_mul(h), inh.saturating_mul(ihd), e_max]
-            .into_iter()
-            .max()
-            .unwrap_or(0);
-    let moe_slots = t.saturating_mul(k_max).max(blk_min.saturating_mul(k_route_max));
-    let exl3_xh_a = t.saturating_mul(max_exl3_in).max(moe_slots.saturating_mul(h.max(i_dim)));
-    let exl3_xh_b = moe_slots.saturating_mul(h);
-    let exl3_part_a =
-        t.saturating_mul(non_vocab_out).max(moe_slots.saturating_mul(h.max(i_dim))).max(t_lm.saturating_mul(v));
-    let exl3_part_b = moe_slots.saturating_mul(i_dim);
     let kv_bank_rows = (cfg.sliding_window.max(0) as u64).saturating_add(t);
+
+    let moe_slots = t.saturating_mul(k_max).max(blk_min.saturating_mul(k_route_max));
+    let exact_slots =
+        moe_slots.min(EXACT_MOE_CAP_ROWS.saturating_mul(k_max).max(blk_min.saturating_mul(k_route_max)));
+
+    let part_persist_min_elems = exact_slots
+        .saturating_mul(h.max(i_dim))
+        .max(t_lm.saturating_mul(v))
+        .max(t.min(EXACT_MOE_CAP_ROWS).saturating_mul(h.max(si).max((hc + 1).saturating_mul(h)).max(e_max)));
+    let part_persist_raw = part_persist_min_elems.saturating_mul(4);
+    let part_persist_bytes = if part_persist_raw <= (32u64 << 20) && t >= 256 && h >= 4096 {
+        32u64 << 20
+    } else {
+        align_up_256(part_persist_raw)
+    };
+
+    let max_attn_in = h.max(ql).max(ot).max(hd).max(ihd);
+    let max_attn_out = ql.max(nh.saturating_mul(hd)).max(ot).max(hd).max(ihd).max(inh.saturating_mul(ihd));
+    let mut part_attn_min_elems = t.min(EXACT_MOE_CAP_ROWS).saturating_mul(max_attn_out);
+    let split_tiles = m_topk.saturating_add(31) / 32;
+    let split_elems = split_tiles
+        .saturating_mul((32u64 * 512 / 2).saturating_add(nh.saturating_mul(32 + 16 + 1)))
+        .saturating_add(nh);
+    part_attn_min_elems = part_attn_min_elems.max(split_elems);
+    if t >= 1024 && t_idx >= 8 && m_comp >= 128 && inh == 32 && ihd == 128 {
+        let byte_idx_elems = t_idx
+            .saturating_mul(32)
+            .saturating_add(m_comp)
+            .saturating_mul(33)
+            .saturating_add(m_comp.saturating_add(7) / 8)
+            .saturating_add(t_idx);
+        part_attn_min_elems = part_attn_min_elems.max(byte_idx_elems);
+    }
+    let mut part_attn_bytes = align_up_256(part_attn_min_elems.saturating_mul(4));
+    if h >= 4096 && nh >= 32 {
+        if t >= 2048 {
+            part_attn_bytes = part_attn_bytes.max(280u64 << 20);
+        } else if t >= 1024 {
+            part_attn_bytes = part_attn_bytes.max(160u64 << 20);
+        }
+    }
+
+    let xh_moe_a_elems = t.saturating_mul(h.max(si)).max(moe_slots.saturating_mul(h.max(i_dim)));
+    let xh_moe_b_elems = moe_slots.saturating_mul(h);
+    let xh_post_elems = t_lm
+        .saturating_mul(h)
+        .max(t_tap.saturating_mul(n_taps).saturating_mul(h))
+        .max(blk_sz.saturating_mul(h.saturating_add(m_rank)))
+        .max(t.min(64).saturating_mul(h.saturating_add(m_rank)));
 
     let add = |acc: u64, bytes: u64| acc.saturating_add(align_up_256(bytes));
     let persist = [
@@ -476,23 +516,17 @@ pub fn deepseekv41_live_workspace_bytes(
         t.saturating_mul(hc).saturating_mul(4),
         t.saturating_mul(hc).saturating_mul(4),
         t.saturating_mul(hc).saturating_mul(hc).saturating_mul(4),
-        // Four split projections and the inverse RMS for HC.
         t.saturating_mul(hc).saturating_mul(hc + 2).saturating_mul(16),
         t.saturating_mul(4),
         t.saturating_mul(h).max(m_rank).saturating_mul(4),
         t.saturating_mul(h).saturating_mul(4),
         t.saturating_mul(m_topk).saturating_mul(4),
-        // Selected keys, candidate blocks and counts survive the indexer phase.
         t.saturating_mul(idx_topk.max(1)).saturating_mul(4),
         t.saturating_mul(cfg.candidate_topk_blocks.max(1) as u64).saturating_mul(4),
         t.saturating_mul(4),
-        exl3_xh_a.saturating_mul(2),
-        exl3_part_a.saturating_mul(4),
-        t.saturating_mul(h).saturating_mul(4),
-        t.saturating_mul(h).saturating_mul(4),
+        part_persist_bytes,
         t_lm.saturating_mul(v).saturating_mul(4),
-        t.saturating_mul(n_taps).saturating_mul(h).saturating_mul(4),
-        t.saturating_mul(h).saturating_mul(4),
+        t_tap.saturating_mul(n_taps).saturating_mul(h).saturating_mul(4),
         v.saturating_mul(4),
         blk_sz.saturating_mul(h.saturating_add(m_rank)).saturating_mul(4),
         blk_sz.saturating_mul(4),
@@ -504,16 +538,17 @@ pub fn deepseekv41_live_workspace_bytes(
     let phase_engram = [
         t.saturating_mul(eng_cat).saturating_mul(4),
         t.saturating_mul(hc + 1).saturating_mul(h).saturating_mul(4),
+        t.saturating_mul(eng_cat).saturating_mul(2),
     ]
     .into_iter()
     .fold(0u64, add);
 
     let phase_attn = [
         t.saturating_mul(ql).saturating_mul(4),
-        t.saturating_mul(nh).saturating_mul(hd).saturating_mul(4),
+        t_s.saturating_mul(nh).saturating_mul(hd).saturating_mul(4),
         t.saturating_mul(hd).saturating_mul(4),
         kv_bank_rows.saturating_mul(hd).saturating_mul(4),
-        t.saturating_mul(nh).saturating_mul(hd).saturating_mul(4),
+        t_s.saturating_mul(nh).saturating_mul(hd).saturating_mul(4),
         t.saturating_mul(ot).saturating_mul(4),
         t.saturating_mul(hd).saturating_mul(4),
         t.saturating_mul(hd).saturating_mul(4),
@@ -524,32 +559,46 @@ pub fn deepseekv41_live_workspace_bytes(
         t_idx.saturating_mul(m_comp).saturating_mul(4),
         t_idx.saturating_mul(max_cblocks).saturating_mul(4),
         t_idx.saturating_mul(m_comp),
+        t.saturating_mul(max_attn_in).saturating_mul(2),
+        part_attn_bytes,
     ]
     .into_iter()
     .fold(0u64, add);
 
+    let moe_gate_up_bytes = moe_slots.saturating_mul(i_dim).saturating_mul(2).max(exact_slots.saturating_mul(i_dim).saturating_mul(4));
+    let moe_exp_out_bytes = moe_slots.saturating_mul(h).saturating_mul(2).max(exact_slots.saturating_mul(h).saturating_mul(4));
     let phase_moe = [
         t.saturating_mul(e_max).saturating_mul(4),
         moe_slots.saturating_mul(4),
         moe_slots.saturating_mul(4),
-        moe_slots.saturating_mul(i_dim).saturating_mul(4),
-        moe_slots.saturating_mul(i_dim).saturating_mul(4),
-        moe_slots.saturating_mul(i_dim).saturating_mul(4),
-        moe_slots.saturating_mul(h).saturating_mul(4),
+        moe_gate_up_bytes,
+        moe_gate_up_bytes,
+        exact_slots.saturating_mul(i_dim).saturating_mul(4),
+        moe_exp_out_bytes,
         moe_slots.saturating_mul(4),
-        // Dsv41BucketCapacity: each small-row descriptor occupies four WMMA descriptors.
         moe_slots.max(4 * moe_slots.min(64)).saturating_mul(MOE_BUCKET_BYTES),
         t.saturating_mul(si).saturating_mul(4),
         t.saturating_mul(si).saturating_mul(4),
         t.saturating_mul(si).saturating_mul(4),
         t.saturating_mul(h).saturating_mul(4),
-        exl3_xh_b.saturating_mul(2),
-        exl3_part_b.saturating_mul(4),
+        xh_moe_a_elems.saturating_mul(2),
+        xh_moe_b_elems.saturating_mul(2),
+        exact_slots.saturating_mul(i_dim).saturating_mul(4),
     ]
     .into_iter()
     .fold(0u64, add);
 
-    persist.saturating_add(phase_engram.max(phase_attn).max(phase_moe))
+    let phase_post = [
+        t.saturating_mul(h).saturating_mul(4),
+        t.saturating_mul(h).saturating_mul(4),
+        t.saturating_mul(h).saturating_mul(4),
+        xh_post_elems.saturating_mul(2),
+        t_tap.saturating_mul(hd).saturating_mul(4),
+    ]
+    .into_iter()
+    .fold(0u64, add);
+
+    persist.saturating_add(phase_engram.max(phase_attn).max(phase_moe).max(phase_post))
 }
 
 /// The native slot includes the packed banks and the reserved int32 token history.
@@ -685,7 +734,7 @@ pub fn deepseekv41_layout_fits_uma_with_vision(
     {
         return Err(u64::MAX);
     }
-    let prefill = if max_prefill_rows > 0 { max_prefill_rows } else { full_ctx.min(256) };
+    let prefill = if max_prefill_rows > 0 { max_prefill_rows } else { full_ctx.min(4096) };
     let full_bytes = (full_streams as u64).saturating_mul(deepseekv41_live_slot_bytes(cfg, full_ctx, include_mtp));
     let short_bytes = (short_streams as u64).saturating_mul(deepseekv41_live_slot_bytes(cfg, short_ctx, include_mtp));
     let workspace = deepseekv41_live_workspace_bytes(cfg, prefill, full_ctx);
@@ -771,7 +820,7 @@ pub fn deepseekv41_fits_uma(
         0,
         0,
         cache_mib,
-        256,
+        0,
         include_mtp,
     )
 }

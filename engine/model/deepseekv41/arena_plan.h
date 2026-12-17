@@ -12,6 +12,26 @@
 
 namespace crucible::deepseekv41 {
 
+inline constexpr int kDsv41DefaultPrefillRows = 4096;
+inline constexpr int kDsv41AttnStripMaxRows = 2048;
+inline constexpr int kDsv41DsparkTapCapRows = 256;
+inline constexpr int kDsv41ExactMoeCapRows = 256;
+
+// Strix Halo LPDDR5X bank-camping cliff (hw-plumb-phase1 probe_bank_stride_tlb):
+// every 4 KiB-multiple row stride below 4 MiB drops DRAM bandwidth by 14%..49% (120.6-204.4 vs 238.4 GB/s).
+// Adding +256 B staggers channels and recovers 92%..94% of peak bandwidth (219.6-223.5 GB/s).
+constexpr bool Dsv41Is4KBankCliffBytes(size_t row_bytes) noexcept {
+  return row_bytes >= 4096u && row_bytes < (size_t(4) << 20) && (row_bytes % 4096u == 0u);
+}
+
+constexpr int Dsv41PadRowStrideElems(int cols, size_t elem_bytes) noexcept {
+  if (cols <= 0 || elem_bytes == 0u) return cols;
+  const size_t row_bytes = static_cast<size_t>(cols) * elem_bytes;
+  if (!Dsv41Is4KBankCliffBytes(row_bytes)) return cols;
+  const size_t pad_elems = (256u + elem_bytes - 1u) / elem_bytes;
+  return cols + static_cast<int>(pad_elems);
+}
+
 enum class KvPrecisionTier : uint8_t {
   // Reference spec: FP4 E2M1 + group-16 E4M3 compressed KV (288 B), FP4 + group-32 E8M0 indexer K (68 B),
   // FP8 E4M3 + group-32 E8M0 sliding-window KV (528 B).
@@ -174,10 +194,89 @@ inline size_t Dsv41BucketCapacity(size_t slots) {
   return std::max(slots, 4 * std::min<size_t>(slots, 64));
 }
 
+// Byte span of one 256-byte-aligned buffer inside Dsv41DeviceWorkspace::arena.
+struct Dsv41BufferSpan {
+  uint64_t offset = 0;
+  uint64_t bytes = 0;
+
+  constexpr uint64_t End() const noexcept { return offset + bytes; }
+  constexpr bool Overlaps(const Dsv41BufferSpan& other) const noexcept {
+    return bytes > 0 && other.bytes > 0 && offset < other.End() && other.offset < End();
+  }
+};
+
+// Single-source-of-truth live-range-aliased GPU workspace layout shared by PlanDeepseekV41WorkspaceBytes,
+// Dsv41DeviceWorkspace::Init, and host interval-disjointness tests.
+// Phases:
+//   PERSIST:      cross-layer residuals, HC mixes, sub_in/out, attn_idxs, shared top-k, 32 MiB exl3_part_persist,
+//                 chunked logits, capped dspark_taps (<= 256 rows), DSpark draft scratch.
+//   PHASE_ENGRAM: engram_emb, engram_kv, exl3_xh_engram.
+//   PHASE_ATTN:   qr, strip-chunked q & attn_o (<= 2048 rows), cur_win_kv, kv_bank, o_mid, compressor/indexer scratch,
+//                 exl3_xh_attn, exl3_part_attn (280 MiB at T >= 2048 on Flash: 1M ByteIndex + 560K StagePrefillKeys).
+//   PHASE_MOE:    routed MoE (BF16 grouped up to moe_slot_cap, FP32 exact/verify up to moe_exact_slot_cap),
+//                 shared expert, exl3_xh_moe_a/b, exl3_part_b (capped at moe_exact_slot_cap).
+//   PHASE_POST:   collapsed, normed, dspark_main_x, exl3_xh_post, cur_win_kv_post, followed by post_tail for
+//                 batched single-pass lm_head/Markov scratch without overlapping collapsed/normed/dspark_main_x.
+struct DeepseekV41WorkspaceLayout {
+  int max_rows = 0;
+  int max_seq_len = 0;
+  int max_comp_len = 0;
+  int max_topk_total = 0;
+  int idx_score_rows = 0;
+  int lm_head_max_rows = 0;
+  int attn_strip_rows = 0;
+  int dspark_tap_max_rows = 0;
+  size_t moe_slot_cap = 0;
+  size_t moe_exact_slot_cap = 0;
+  size_t exl3_part_persist_cap = 0;
+  size_t exl3_part_attn_cap = 0;
+  size_t exl3_part_b_cap = 0;
+
+  uint64_t persist_bytes = 0;
+  uint64_t phase_engram_bytes = 0;
+  uint64_t phase_attn_bytes = 0;
+  uint64_t phase_moe_bytes = 0;
+  uint64_t phase_post_bytes = 0;
+  uint64_t phase_union_offset = 0;
+  uint64_t phase_union_bytes = 0;
+  uint64_t post_tail_offset = 0;
+  uint64_t post_tail_bytes = 0;
+  uint64_t total_bytes = 0;
+
+  // PERSIST spans.
+  Dsv41BufferSpan rope_slide_freqs, rope_comp_freqs;
+  Dsv41BufferSpan d_token_ids, d_positions, d_comp_positions, d_comp_lens, d_image_mask, d_engram_mask;
+  Dsv41BufferSpan h_a, h_b, pre_mix, attn_pre, attn_post, attn_comb, ffn_pre, ffn_post, ffn_comb;
+  Dsv41BufferSpan hc_part, hc_inv_rms, sub_in, sub_out;
+  Dsv41BufferSpan attn_idxs, shared_topk_raw, shared_cand_blocks, shared_cand_counts;
+  Dsv41BufferSpan exl3_part_persist;
+  Dsv41BufferSpan logits, dspark_taps, dspark_markov_bias, dspark_conf_in, dspark_conf_out, dspark_draft_ids;
+
+  // PHASE_ENGRAM spans.
+  Dsv41BufferSpan engram_emb, engram_kv, exl3_xh_engram;
+
+  // PHASE_ATTN spans.
+  Dsv41BufferSpan qr, q, cur_win_kv, kv_bank, attn_o, o_mid;
+  Dsv41BufferSpan comp_kv_tmp, comp_sc_tmp, comp_latents;
+  Dsv41BufferSpan idx_k_tmp, idx_q, idx_head_w, idx_scores, cand_bscores, cand_mask;
+  Dsv41BufferSpan exl3_xh_attn, exl3_part_attn;
+
+  // PHASE_MOE spans.
+  Dsv41BufferSpan moe_logits, moe_topk_ids, moe_topk_w;
+  Dsv41BufferSpan moe_gate, moe_up, moe_act, moe_exp_out;
+  Dsv41BufferSpan moe_wmma_order, moe_wmma_buckets;
+  Dsv41BufferSpan shared_gate, shared_up, shared_act, shared_out;
+  Dsv41BufferSpan exl3_xh_moe_a, exl3_xh_moe_b, exl3_part_b;
+
+  // PHASE_POST spans.
+  Dsv41BufferSpan collapsed, normed, dspark_main_x, exl3_xh_post, cur_win_kv_post;
+};
+
 // The GPU aliases disjoint phases. Keep the allocation and admission test
-// on this calculation, including the score cap and bucket alignment.
-inline uint64_t PlanDeepseekV41WorkspaceBytes(const DeepseekV41Config& cfg, int max_batch_rows, int max_ctx_len,
-                                              size_t idx_score_budget_bytes = (size_t(32) << 20)) {
+// on this single calculation, including the score cap, strip cap, and bucket alignment.
+inline DeepseekV41WorkspaceLayout PlanDeepseekV41WorkspaceLayout(
+    const DeepseekV41Config& cfg, int max_batch_rows, int max_ctx_len,
+    size_t idx_score_budget_bytes = (size_t(32) << 20)) {
   if (max_batch_rows <= 0 || max_batch_rows > 4096 || max_ctx_len <= 0 || !cfg.geom.IsValid()) {
     throw std::invalid_argument("deepseek_v41 arena_plan: invalid workspace shape");
   }
@@ -193,10 +292,14 @@ inline uint64_t PlanDeepseekV41WorkspaceBytes(const DeepseekV41Config& cfg, int 
       std::max<size_t>(1u, idx_score_budget_bytes / (static_cast<size_t>(m_comp) * sizeof(float)));
   const int score_rows = static_cast<int>(std::min<size_t>(static_cast<size_t>(m_rows), max_score_rows));
   const int lm_rows = std::min(m_rows, std::max(blk_min, 16));
+  const int strip_rows = std::min(m_rows, kDsv41AttnStripMaxRows);
+  const int tap_rows = std::min(m_rows, std::max(kDsv41DsparkTapCapRows, blk_min));
 
   const size_t T = static_cast<size_t>(m_rows);
+  const size_t T_s = static_cast<size_t>(strip_rows);
   const size_t T_lm = static_cast<size_t>(lm_rows);
   const size_t T_idx = static_cast<size_t>(score_rows);
+  const size_t T_tap = static_cast<size_t>(tap_rows);
   const size_t H = static_cast<size_t>(g.hidden_size);
   const size_t HC = static_cast<size_t>(g.hc_mult);
   const size_t NH = static_cast<size_t>(g.num_attention_heads);
@@ -219,99 +322,189 @@ inline uint64_t PlanDeepseekV41WorkspaceBytes(const DeepseekV41Config& cfg, int 
   const size_t cbs = static_cast<size_t>(std::max(1, g.candidate_block_size));
   const size_t max_cblocks = (static_cast<size_t>(m_comp) + cbs - 1u) / cbs;
   const size_t sub_in_elems = std::max(T * H, m_rank);
-  const size_t max_exl3_in =
-      std::max({H, QL, OT, I, SI, eng_cat, n_taps * H, m_rank, static_cast<size_t>(g.OGroupInDim())});
-  const size_t non_vocab_out = std::max({H, QL, NH * HD, OT, I, SI, (HC + 1u) * H, INH * IHD, E_max});
-  // Size MoE scratch for both native prefill (T * K_max) and full verify width at MaxRouteK() (blk_min * K_route_max).
-  // At Flash prefill widths (>= 32 rows), T * 6 >= 6 * 32 = 192 adds 0 extra bytes; wider prefill chunks routed rows.
-  const size_t moe_slots = std::max(T * K_max, blk_min_sz * K_route_max);
-  const size_t exl3_xh_a_elems = std::max(T * max_exl3_in, moe_slots * std::max(H, I));
-  const size_t exl3_xh_b_elems = moe_slots * H;
-  const size_t exl3_part_a_elems = std::max({T * non_vocab_out, moe_slots * std::max(H, I), T_lm * V});
-  const size_t exl3_part_b_elems = moe_slots * I;
   const size_t kv_bank_rows = static_cast<size_t>(g.sliding_window) + T;
 
-  auto al = [](size_t n) -> uint64_t { return AlignUp256(n); };
-  uint64_t persist = 0;
-  auto add_p = [&](size_t bytes) { persist = CheckedAdd(persist, al(bytes), "ws_persist"); };
-  add_p(RD_half * sizeof(double));
-  add_p(RD_half * sizeof(double));
-  add_p(T * sizeof(int));
-  add_p(T * sizeof(int));
-  add_p(T * sizeof(int));
-  add_p(T * sizeof(int));
-  add_p(T * sizeof(uint8_t));
-  add_p(T * sizeof(uint8_t));
-  add_p(T * HC * H * sizeof(float));
-  add_p(T * HC * H * sizeof(float));
-  add_p(T * HC * sizeof(float));
-  add_p(T * HC * sizeof(float));
-  add_p(T * HC * sizeof(float));
-  add_p(T * HC * HC * sizeof(float));
-  add_p(T * HC * sizeof(float));
-  add_p(T * HC * sizeof(float));
-  add_p(T * HC * HC * sizeof(float));
-  add_p(4u * T * static_cast<size_t>(g.MixHcDim()) * sizeof(float));
-  add_p(T * sizeof(float));
-  add_p(sub_in_elems * sizeof(float));
-  add_p(T * H * sizeof(float));
-  add_p(T * m_topk * sizeof(int));  // attn_idxs (persists across DSpark layers)
-  add_p(T * std::max<size_t>(1u, idx_topk) * sizeof(int));
-  add_p(T * static_cast<size_t>(std::max(1, g.candidate_topk_blocks)) * sizeof(int));
-  add_p(T * sizeof(int));
-  add_p(exl3_xh_a_elems * sizeof(uint16_t));
-  add_p(exl3_part_a_elems * sizeof(float));
-  add_p(T * H * sizeof(float));
-  add_p(T * H * sizeof(float));
-  add_p(T_lm * V * sizeof(float));
-  add_p(T * n_taps * H * sizeof(float));
-  add_p(T * H * sizeof(float));
-  add_p(V * sizeof(float));
-  add_p(blk_sz * (H + m_rank) * sizeof(float));
-  add_p(blk_sz * sizeof(float));
-  add_p((blk_sz + 1u) * sizeof(int));
+  // Size routed MoE for full grouped BF16 prefill (moe_slots) and capped FP32 exact/verify paths (exact_slots).
+  const size_t moe_slots = std::max(T * K_max, blk_min_sz * K_route_max);
+  const size_t exact_slots =
+      std::min(moe_slots, std::max(static_cast<size_t>(kDsv41ExactMoeCapRows) * K_max, blk_min_sz * K_route_max));
 
-  // Disjoint sublayer phases aliased into one shared region (Engram vs Attention/Indexer vs MoE).
-  uint64_t phase_engram = 0;
-  phase_engram += al(T * eng_cat * sizeof(float));
-  phase_engram += al(T * (HC + 1u) * H * sizeof(float));
+  // Persistent EXL3 partial scratch (32 MiB on Flash at T >= 256): covers exact MoE, chunked lm_head,
+  // 64-row batched head (31.56 MiB <= 32 MiB), and capped Engram/shared/DSpark fallbacks.
+  const size_t part_persist_min_elems = std::max({
+      exact_slots * std::max(H, I),
+      T_lm * V,
+      std::min<size_t>(T, static_cast<size_t>(kDsv41ExactMoeCapRows)) *
+          std::max({H, SI, (HC + 1u) * H, E_max}),
+  });
+  const uint64_t part_persist_raw = CheckedMul(part_persist_min_elems, sizeof(float), "part_persist");
+  const uint64_t part_persist_bytes =
+      (part_persist_raw <= (32ULL << 20) && T >= 256u && H >= 4096u) ? (32ULL << 20) : AlignUp256(part_persist_raw);
 
-  uint64_t phase_attn = 0;
-  phase_attn += al(T * QL * sizeof(float));
-  phase_attn += al(T * NH * HD * sizeof(float));
-  phase_attn += al(T * HD * sizeof(float));
-  phase_attn += al(kv_bank_rows * HD * sizeof(float));
-  phase_attn += al(T * NH * HD * sizeof(float));
-  phase_attn += al(T * OT * sizeof(float));
-  phase_attn += al(T * HD * sizeof(float));
-  phase_attn += al(T * HD * sizeof(float));
-  phase_attn += al(T * HD * sizeof(float));
-  phase_attn += al(T * IHD * sizeof(float));
-  phase_attn += al(T * INH * IHD * sizeof(float));
-  phase_attn += al(T * INH * sizeof(float));
-  phase_attn += al(T_idx * static_cast<size_t>(m_comp) * sizeof(float));
-  phase_attn += al(T_idx * max_cblocks * sizeof(float));
-  phase_attn += al(T_idx * static_cast<size_t>(m_comp) * sizeof(uint8_t));
+  // Attention EXL3/indexer/staging scratch inside PHASE_ATTN: holds SplitAttention, 1M ByteIndex (132.53 MiB),
+  // and hoisted StagePrefillKeys (280 MiB at T >= 2048 on Flash -> 560K tokens at 0 extra bytes over PHASE_MOE).
+  const size_t max_attn_in = std::max({H, QL, OT, HD, IHD});
+  const size_t max_attn_out = std::max({QL, NH * HD, OT, HD, IHD, INH * IHD});
+  size_t part_attn_min_elems = std::min<size_t>(T, static_cast<size_t>(kDsv41ExactMoeCapRows)) * max_attn_out;
+  const size_t split_tiles = (m_topk + 31u) / 32u;
+  const size_t split_elems = split_tiles * (32u * 512u / 2u + NH * (32u + 16u + 1u)) + NH;
+  part_attn_min_elems = std::max(part_attn_min_elems, split_elems);
+  if (T >= 1024u && T_idx >= 8u && m_comp >= 128 && INH == 32u && IHD == 128u) {
+    const size_t byte_idx_elems =
+        (T_idx * 32u + static_cast<size_t>(m_comp)) * 33u + (static_cast<size_t>(m_comp) + 7u) / 8u + T_idx;
+    part_attn_min_elems = std::max(part_attn_min_elems, byte_idx_elems);
+  }
+  uint64_t part_attn_bytes = AlignUp256(CheckedMul(part_attn_min_elems, sizeof(float), "part_attn"));
+  if (H >= 4096u && NH >= 32u) {
+    if (T >= 2048u) {
+      part_attn_bytes = std::max<uint64_t>(part_attn_bytes, 280ULL << 20);
+    } else if (T >= 1024u) {
+      part_attn_bytes = std::max<uint64_t>(part_attn_bytes, 160ULL << 20);
+    }
+  }
 
-  uint64_t phase_moe = 0;
-  phase_moe += al(T * E_max * sizeof(float));
-  phase_moe += al(moe_slots * sizeof(int));
-  phase_moe += al(moe_slots * sizeof(float));
-  phase_moe += al(moe_slots * I * sizeof(float));
-  phase_moe += al(moe_slots * I * sizeof(float));
-  phase_moe += al(moe_slots * I * sizeof(float));
-  phase_moe += al(moe_slots * H * sizeof(float));
-  phase_moe += al(moe_slots * sizeof(int));
-  phase_moe += al(Dsv41BucketCapacity(moe_slots) * sizeof(Dsv41MoeWmmaBucket));
-  phase_moe += al(T * SI * sizeof(float));
-  phase_moe += al(T * SI * sizeof(float));
-  phase_moe += al(T * SI * sizeof(float));
-  phase_moe += al(T * H * sizeof(float));
-  phase_moe += al(exl3_xh_b_elems * sizeof(uint16_t));
-  phase_moe += al(exl3_part_b_elems * sizeof(float));
+  const size_t xh_moe_a_elems = std::max(T * std::max(H, SI), moe_slots * std::max(H, I));
+  const size_t xh_moe_b_elems = moe_slots * H;
+  const size_t xh_post_elems = std::max({
+      T_lm * H,
+      T_tap * n_taps * H,
+      blk_sz * (H + m_rank),
+      std::min<size_t>(T, 64u) * (H + m_rank),
+  });
 
-  const uint64_t phase_union = std::max({phase_engram, phase_attn, phase_moe});
-  return CheckedAdd(persist, phase_union, "ws_total");
+  DeepseekV41WorkspaceLayout L{};
+  L.max_rows = m_rows;
+  L.max_seq_len = m_seq;
+  L.max_comp_len = m_comp;
+  L.max_topk_total = static_cast<int>(m_topk);
+  L.idx_score_rows = score_rows;
+  L.lm_head_max_rows = lm_rows;
+  L.attn_strip_rows = strip_rows;
+  L.dspark_tap_max_rows = tap_rows;
+  L.moe_slot_cap = moe_slots;
+  L.moe_exact_slot_cap = exact_slots;
+  L.exl3_part_persist_cap = static_cast<size_t>(part_persist_bytes / sizeof(float));
+  L.exl3_part_attn_cap = static_cast<size_t>(part_attn_bytes / sizeof(float));
+  L.exl3_part_b_cap = exact_slots * I;
+
+  auto place = [](uint64_t& cursor, uint64_t raw_bytes, const char* what) -> Dsv41BufferSpan {
+    const uint64_t aligned = AlignUp256(raw_bytes);
+    const Dsv41BufferSpan sp{cursor, aligned};
+    cursor = CheckedAdd(cursor, aligned, what);
+    return sp;
+  };
+
+  // 1. PERSIST region.
+  uint64_t cur = 0;
+  L.rope_slide_freqs = place(cur, CheckedMul(RD_half, sizeof(double), "rope_s"), "ws_persist");
+  L.rope_comp_freqs = place(cur, CheckedMul(RD_half, sizeof(double), "rope_c"), "ws_persist");
+  L.d_token_ids = place(cur, CheckedMul(T, sizeof(int), "tok"), "ws_persist");
+  L.d_positions = place(cur, CheckedMul(T, sizeof(int), "pos"), "ws_persist");
+  L.d_comp_positions = place(cur, CheckedMul(T, sizeof(int), "cpos"), "ws_persist");
+  L.d_comp_lens = place(cur, CheckedMul(T, sizeof(int), "clen"), "ws_persist");
+  L.d_image_mask = place(cur, T, "ws_persist");
+  L.d_engram_mask = place(cur, T, "ws_persist");
+  L.h_a = place(cur, CheckedMul(CheckedMul(T, HC, "ha_th"), CheckedMul(H, sizeof(float), "ha_hf"), "ha"), "ws_persist");
+  L.h_b = place(cur, CheckedMul(CheckedMul(T, HC, "hb_th"), CheckedMul(H, sizeof(float), "hb_hf"), "hb"), "ws_persist");
+  L.pre_mix = place(cur, CheckedMul(T * HC, sizeof(float), "pm"), "ws_persist");
+  L.attn_pre = place(cur, CheckedMul(T * HC, sizeof(float), "apre"), "ws_persist");
+  L.attn_post = place(cur, CheckedMul(T * HC, sizeof(float), "apost"), "ws_persist");
+  L.attn_comb = place(cur, CheckedMul(T * HC * HC, sizeof(float), "acomb"), "ws_persist");
+  L.ffn_pre = place(cur, CheckedMul(T * HC, sizeof(float), "fpre"), "ws_persist");
+  L.ffn_post = place(cur, CheckedMul(T * HC, sizeof(float), "fpost"), "ws_persist");
+  L.ffn_comb = place(cur, CheckedMul(T * HC * HC, sizeof(float), "fcomb"), "ws_persist");
+  L.hc_part = place(cur, CheckedMul(4u * T * static_cast<size_t>(g.MixHcDim()), sizeof(float), "hcp"), "ws_persist");
+  L.hc_inv_rms = place(cur, CheckedMul(T, sizeof(float), "hcir"), "ws_persist");
+  L.sub_in = place(cur, CheckedMul(sub_in_elems, sizeof(float), "sub_in"), "ws_persist");
+  L.sub_out = place(cur, CheckedMul(T * H, sizeof(float), "sub_out"), "ws_persist");
+  L.attn_idxs = place(cur, CheckedMul(T * m_topk, sizeof(int), "aidx"), "ws_persist");
+  L.shared_topk_raw = place(cur, CheckedMul(T * std::max<size_t>(1u, idx_topk), sizeof(int), "topk"), "ws_persist");
+  L.shared_cand_blocks =
+      place(cur, CheckedMul(T * static_cast<size_t>(std::max(1, g.candidate_topk_blocks)), sizeof(int), "cblk"),
+            "ws_persist");
+  L.shared_cand_counts = place(cur, CheckedMul(T, sizeof(int), "ccnt"), "ws_persist");
+  L.exl3_part_persist = place(cur, part_persist_bytes, "ws_persist");
+  L.logits = place(cur, CheckedMul(T_lm * V, sizeof(float), "logits"), "ws_persist");
+  L.dspark_taps = place(cur, CheckedMul(T_tap * n_taps * H, sizeof(float), "taps"), "ws_persist");
+  L.dspark_markov_bias = place(cur, CheckedMul(V, sizeof(float), "mbias"), "ws_persist");
+  L.dspark_conf_in = place(cur, CheckedMul(blk_sz * (H + m_rank), sizeof(float), "cin"), "ws_persist");
+  L.dspark_conf_out = place(cur, CheckedMul(blk_sz, sizeof(float), "cout"), "ws_persist");
+  L.dspark_draft_ids = place(cur, CheckedMul(blk_sz + 1u, sizeof(int), "dids"), "ws_persist");
+  L.persist_bytes = cur;
+  L.phase_union_offset = cur;
+
+  // 2. PHASE_ENGRAM (disjoint from ATTN, MOE, POST).
+  uint64_t p_eng = L.phase_union_offset;
+  L.engram_emb = place(p_eng, CheckedMul(T * eng_cat, sizeof(float), "eemb"), "ws_engram");
+  L.engram_kv = place(p_eng, CheckedMul(T * (HC + 1u) * H, sizeof(float), "ekv"), "ws_engram");
+  L.exl3_xh_engram = place(p_eng, CheckedMul(T * eng_cat, sizeof(uint16_t), "exhe"), "ws_engram");
+  L.phase_engram_bytes = p_eng - L.phase_union_offset;
+
+  // 3. PHASE_ATTN (strip-chunked q & attn_o + 280 MiB exl3_part_attn; disjoint from ENGRAM, MOE, POST).
+  uint64_t p_attn = L.phase_union_offset;
+  L.qr = place(p_attn, CheckedMul(T * QL, sizeof(float), "qr"), "ws_attn");
+  L.q = place(p_attn, CheckedMul(T_s * NH * HD, sizeof(float), "q"), "ws_attn");
+  L.cur_win_kv = place(p_attn, CheckedMul(T * HD, sizeof(float), "wkv"), "ws_attn");
+  L.kv_bank = place(p_attn, CheckedMul(kv_bank_rows * HD, sizeof(float), "kvb"), "ws_attn");
+  L.attn_o = place(p_attn, CheckedMul(T_s * NH * HD, sizeof(float), "ao"), "ws_attn");
+  L.o_mid = place(p_attn, CheckedMul(T * OT, sizeof(float), "omid"), "ws_attn");
+  L.comp_kv_tmp = place(p_attn, CheckedMul(T * HD, sizeof(float), "ckv"), "ws_attn");
+  L.comp_sc_tmp = place(p_attn, CheckedMul(T * HD, sizeof(float), "csc"), "ws_attn");
+  L.comp_latents = place(p_attn, CheckedMul(T * HD, sizeof(float), "clat"), "ws_attn");
+  L.idx_k_tmp = place(p_attn, CheckedMul(T * IHD, sizeof(float), "ik"), "ws_attn");
+  L.idx_q = place(p_attn, CheckedMul(T * INH * IHD, sizeof(float), "iq"), "ws_attn");
+  L.idx_head_w = place(p_attn, CheckedMul(T * INH, sizeof(float), "ihw"), "ws_attn");
+  L.idx_scores = place(p_attn, CheckedMul(T_idx * static_cast<size_t>(m_comp), sizeof(float), "isc"), "ws_attn");
+  L.cand_bscores = place(p_attn, CheckedMul(T_idx * max_cblocks, sizeof(float), "cbsc"), "ws_attn");
+  L.cand_mask = place(p_attn, CheckedMul(T_idx, static_cast<size_t>(m_comp), "cmask"), "ws_attn");
+  L.exl3_xh_attn = place(p_attn, CheckedMul(T * max_attn_in, sizeof(uint16_t), "exha"), "ws_attn");
+  L.exl3_part_attn = place(p_attn, part_attn_bytes, "ws_attn");
+  L.phase_attn_bytes = p_attn - L.phase_union_offset;
+
+  // 4. PHASE_MOE (BF16 grouped + FP32 exact_slots; disjoint from ENGRAM, ATTN, POST).
+  uint64_t p_moe = L.phase_union_offset;
+  const uint64_t moe_gate_up_bytes = std::max(CheckedMul(moe_slots * I, sizeof(uint16_t), "mgu16"),
+                                              CheckedMul(exact_slots * I, sizeof(float), "mgu32"));
+  const uint64_t moe_exp_out_bytes = std::max(CheckedMul(moe_slots * H, sizeof(uint16_t), "meo16"),
+                                              CheckedMul(exact_slots * H, sizeof(float), "meo32"));
+  L.moe_logits = place(p_moe, CheckedMul(T * E_max, sizeof(float), "mlog"), "ws_moe");
+  L.moe_topk_ids = place(p_moe, CheckedMul(moe_slots, sizeof(int), "mids"), "ws_moe");
+  L.moe_topk_w = place(p_moe, CheckedMul(moe_slots, sizeof(float), "mw"), "ws_moe");
+  L.moe_gate = place(p_moe, moe_gate_up_bytes, "ws_moe");
+  L.moe_up = place(p_moe, moe_gate_up_bytes, "ws_moe");
+  L.moe_act = place(p_moe, CheckedMul(exact_slots * I, sizeof(float), "mact"), "ws_moe");
+  L.moe_exp_out = place(p_moe, moe_exp_out_bytes, "ws_moe");
+  L.moe_wmma_order = place(p_moe, CheckedMul(moe_slots, sizeof(int), "mord"), "ws_moe");
+  L.moe_wmma_buckets =
+      place(p_moe, CheckedMul(Dsv41BucketCapacity(moe_slots), sizeof(Dsv41MoeWmmaBucket), "mbkt"), "ws_moe");
+  L.shared_gate = place(p_moe, CheckedMul(T * SI, sizeof(float), "sg"), "ws_moe");
+  L.shared_up = place(p_moe, CheckedMul(T * SI, sizeof(float), "su"), "ws_moe");
+  L.shared_act = place(p_moe, CheckedMul(T * SI, sizeof(float), "sa"), "ws_moe");
+  L.shared_out = place(p_moe, CheckedMul(T * H, sizeof(float), "so"), "ws_moe");
+  L.exl3_xh_moe_a = place(p_moe, CheckedMul(xh_moe_a_elems, sizeof(uint16_t), "exma"), "ws_moe");
+  L.exl3_xh_moe_b = place(p_moe, CheckedMul(xh_moe_b_elems, sizeof(uint16_t), "exmb"), "ws_moe");
+  L.exl3_part_b = place(p_moe, CheckedMul(exact_slots * I, sizeof(float), "epb"), "ws_moe");
+  L.phase_moe_bytes = p_moe - L.phase_union_offset;
+
+  // 5. PHASE_POST (head collapse/norm + DSpark KV/Markov/conf scratch; disjoint from ENGRAM, ATTN, MOE).
+  uint64_t p_post = L.phase_union_offset;
+  L.collapsed = place(p_post, CheckedMul(T * H, sizeof(float), "col"), "ws_post");
+  L.normed = place(p_post, CheckedMul(T * H, sizeof(float), "nrm"), "ws_post");
+  L.dspark_main_x = place(p_post, CheckedMul(T * H, sizeof(float), "dmx"), "ws_post");
+  L.exl3_xh_post = place(p_post, CheckedMul(xh_post_elems, sizeof(uint16_t), "exhp"), "ws_post");
+  L.cur_win_kv_post = place(p_post, CheckedMul(T_tap * HD, sizeof(float), "wkvp"), "ws_post");
+  L.phase_post_bytes = p_post - L.phase_union_offset;
+
+  L.phase_union_bytes = std::max({L.phase_engram_bytes, L.phase_attn_bytes, L.phase_moe_bytes, L.phase_post_bytes});
+  L.post_tail_offset = CheckedAdd(L.phase_union_offset, L.phase_post_bytes, "ws_post_tail");
+  L.post_tail_bytes = L.phase_union_bytes - L.phase_post_bytes;
+  L.total_bytes = CheckedAdd(L.persist_bytes, L.phase_union_bytes, "ws_total");
+  return L;
+}
+
+inline uint64_t PlanDeepseekV41WorkspaceBytes(const DeepseekV41Config& cfg, int max_batch_rows, int max_ctx_len,
+                                              size_t idx_score_budget_bytes = (size_t(32) << 20)) {
+  return PlanDeepseekV41WorkspaceLayout(cfg, max_batch_rows, max_ctx_len, idx_score_budget_bytes).total_bytes;
 }
 
 inline uint64_t PlanDeepseekV41WorkspaceBytes(const DeepseekV41Config& cfg, int max_batch_rows) {
@@ -442,7 +635,7 @@ inline DeepseekV41MemoryPlan PlanDeepseekV41MemoryBytes(const DeepseekV41Config&
   }
   if (!cfg.engram_layer_ids.empty()) out.engram_cache_bytes = 256u << 20;
   const auto& g = cfg.geom;
-  const int rows = max_prefill_rows == 0 ? std::min(ctx, 256) : max_prefill_rows;
+  const int rows = max_prefill_rows == 0 ? std::min(ctx, kDsv41DefaultPrefillRows) : max_prefill_rows;
   out.workspace_bytes = PlanDeepseekV41WorkspaceBytes(cfg, rows, ctx);
   if (include_vision && cfg.has_vision) {
     out.vision_workspace_bytes = PlanDeepseekV41VisionWorkspaceBytes(cfg);

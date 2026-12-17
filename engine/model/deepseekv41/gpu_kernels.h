@@ -20,6 +20,7 @@
 #include "gpu_state.h"
 #include "native_kv.h"
 #include "gpu_weights.h"
+#include "prefill_policy.h"
 
 namespace crucible::deepseekv41 {
 
@@ -1642,14 +1643,15 @@ Dsv41BuildAttnIdxsKernel(const int* __restrict__ shared_topk_raw, int index_topk
   }
 }
 
-// Expands persistent device candidate block IDs into per-chunk uint8 cand_mask[rc, end_comp] on GPU.
+// Expands persistent device candidate block IDs into per-chunk uint8 cand_mask[rc, mask_stride] on GPU.
 __global__ void __launch_bounds__(256)
 Dsv41ExpandCandMaskKernel(const int* __restrict__ cand_blocks, const int* __restrict__ cand_counts,
                           int cand_stride, int r0, int rc, int end_comp, int block_size,
-                          uint8_t* __restrict__ out_mask) {
+                          uint8_t* __restrict__ out_mask, int mask_stride = 0) {
   const int i = static_cast<int>(blockIdx.x);
   if (i >= rc) return;
-  uint8_t* row_m = out_mask + static_cast<size_t>(i) * static_cast<size_t>(end_comp);
+  const size_t stride = static_cast<size_t>(mask_stride > 0 ? mask_stride : end_comp);
+  uint8_t* row_m = out_mask + static_cast<size_t>(i) * stride;
   for (int p = static_cast<int>(threadIdx.x); p < end_comp; p += 256) row_m[p] = 0u;
   __syncthreads();
   const int cnt = cand_counts[r0 + i];
@@ -1703,14 +1705,15 @@ __device__ __forceinline__ int Dsv41BlockPrefixSum256(int v, int* s_warp, int& t
 __global__ void __launch_bounds__(256)
 Dsv41RadixTopKSelectKernel(const float* __restrict__ scores, const int* __restrict__ comp_lens, int r0, int rc,
                            int N, int K, int out_stride, int is_cand_blocks, int* __restrict__ out_ids,
-                           int* __restrict__ out_counts) {
+                           int* __restrict__ out_counts, int score_stride = 0) {
   const int i = static_cast<int>(blockIdx.x);
   if (i >= rc || N <= 0 || K <= 0) {
     if (i < rc && is_cand_blocks && threadIdx.x == 0 && out_counts != nullptr) out_counts[r0 + i] = 0;
     return;
   }
   const int tid = static_cast<int>(threadIdx.x);
-  const float* sc = scores + static_cast<size_t>(i) * static_cast<size_t>(N);
+  const size_t s_stride = static_cast<size_t>(score_stride > 0 ? score_stride : N);
+  const float* sc = scores + static_cast<size_t>(i) * s_stride;
   const int clen = (comp_lens != nullptr) ? comp_lens[i] : N;
   int* dst = out_ids + static_cast<size_t>(r0 + i) * static_cast<size_t>(out_stride);
   constexpr uint32_t kNegInfKey = 0x007FFFFFu;
@@ -1811,15 +1814,17 @@ __global__ void __launch_bounds__(256)
 Dsv41IndexerScoreKernel(const float* __restrict__ q_idx, const float* __restrict__ head_w,
                         Dsv41KvBank k_cache, const int* __restrict__ comp_lens,
                         const uint8_t* __restrict__ cand_mask, int rows, int end_comp, int n_heads, int head_dim,
-                        float w_scale, float* __restrict__ out_scores) {
+                        float w_scale, float* __restrict__ out_scores, int score_stride = 0, int mask_stride = 0) {
   const int row = static_cast<int>(blockIdx.y);
   const int c = static_cast<int>(blockIdx.x);
   if (row >= rows || c >= end_comp) return;
+  const size_t s_stride = static_cast<size_t>(score_stride > 0 ? score_stride : end_comp);
+  const size_t m_stride = static_cast<size_t>(mask_stride > 0 ? mask_stride : end_comp);
   const int clen = comp_lens[row];
   const uint8_t allowed =
-      (cand_mask == nullptr) ? 1u : cand_mask[static_cast<size_t>(row) * static_cast<size_t>(end_comp) + c];
+      (cand_mask == nullptr) ? 1u : cand_mask[static_cast<size_t>(row) * m_stride + c];
   if (c >= clen || allowed == 0u) {
-    if (threadIdx.x == 0) out_scores[static_cast<size_t>(row) * static_cast<size_t>(end_comp) + c] = -INFINITY;
+    if (threadIdx.x == 0) out_scores[static_cast<size_t>(row) * s_stride + c] = -INFINITY;
     return;
   }
   __shared__ float s_red[8];
@@ -1837,29 +1842,32 @@ Dsv41IndexerScoreKernel(const float* __restrict__ q_idx, const float* __restrict
     if (lane == 0 && dot > 0.0f) acc = fmaf(dot, wr[h] * w_scale, acc);
   }
   const float total = Dsv41BlockSum256(acc, s_red);
-  if (threadIdx.x == 0) out_scores[static_cast<size_t>(row) * static_cast<size_t>(end_comp) + c] = total;
+  if (threadIdx.x == 0) out_scores[static_cast<size_t>(row) * s_stride + c] = total;
 }
 
 // Level-1 block amax + newest-block +inf pinning.
 __global__ void __launch_bounds__(256)
 Dsv41CandidateBlockMaxKernel(const float* __restrict__ scores, const int* __restrict__ comp_lens, int rows,
-                             int end_comp, int block_size, float* __restrict__ out_bscores) {
+                             int end_comp, int block_size, float* __restrict__ out_bscores,
+                             int score_stride = 0, int bscore_stride = 0) {
   const int num_blocks = (end_comp + block_size - 1) / block_size;
   const int row = static_cast<int>(blockIdx.y);
   const int b = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
   if (row >= rows || b >= num_blocks) return;
+  const size_t s_stride = static_cast<size_t>(score_stride > 0 ? score_stride : end_comp);
+  const size_t b_stride = static_cast<size_t>(bscore_stride > 0 ? bscore_stride : num_blocks);
   const int clen = comp_lens[row];
   const int last = (clen > 0) ? ((clen - 1) / block_size) : -1;
   if (b == last) {
-    out_bscores[static_cast<size_t>(row) * static_cast<size_t>(num_blocks) + b] = INFINITY;
+    out_bscores[static_cast<size_t>(row) * b_stride + b] = INFINITY;
     return;
   }
-  const float* sr = scores + static_cast<size_t>(row) * static_cast<size_t>(end_comp);
+  const float* sr = scores + static_cast<size_t>(row) * s_stride;
   const int p0 = b * block_size;
   const int p1 = (p0 + block_size < end_comp) ? (p0 + block_size) : end_comp;
   float best = -INFINITY;
   for (int p = p0; p < p1; ++p) best = fmaxf(best, sr[p]);
-  out_bscores[static_cast<size_t>(row) * static_cast<size_t>(num_blocks) + b] = best;
+  out_bscores[static_cast<size_t>(row) * b_stride + b] = best;
 }
 
 // ---------------------------------------------------------------------------
@@ -2449,12 +2457,12 @@ __device__ __forceinline__ void Dsv41Exl3FastGemvBody(const uint32_t* tiles, con
   B64u2 pf2_64;
   auto load_chunk = [&](int cc) {
     const int so = cc * kChunkBytes;
-    pf0 = __builtin_amdgcn_raw_buffer_load_b128(rs, lane * 16, so, 4);
-    pf1 = __builtin_amdgcn_raw_buffer_load_b128(rs, (32 + lane) * 16, so, 4);
+    pf0 = __builtin_amdgcn_raw_buffer_load_b128(rs, lane * 16, so, kDsv41StreamOnceAux);
+    pf1 = __builtin_amdgcn_raw_buffer_load_b128(rs, (32 + lane) * 16, so, kDsv41StreamOnceAux);
     if constexpr (K == 5) {
-      pf2_64 = __builtin_amdgcn_raw_buffer_load_b64(rs, 256 * 4 + lane * 8, so, 4);
+      pf2_64 = __builtin_amdgcn_raw_buffer_load_b64(rs, 256 * 4 + lane * 8, so, kDsv41StreamOnceAux);
     } else if constexpr (K == 6) {
-      pf2_128 = __builtin_amdgcn_raw_buffer_load_b128(rs, (64 + lane) * 16, so, 4);
+      pf2_128 = __builtin_amdgcn_raw_buffer_load_b128(rs, (64 + lane) * 16, so, kDsv41StreamOnceAux);
     }
   };
   auto store_chunk_and_xs = [&](int cc) {
@@ -3004,10 +3012,10 @@ struct Dsv41MoeChunk {
 
   __device__ __forceinline__ void Load(__amdgpu_buffer_rsrc_t rs, int lane, int chunk) {
     const int offset = chunk * lines * 128;
-    if constexpr (lines >= 4) first = __builtin_amdgcn_raw_buffer_load_b128(rs, lane * 16, offset, 4);
+    if constexpr (lines >= 4) first = __builtin_amdgcn_raw_buffer_load_b128(rs, lane * 16, offset, kDsv41StreamOnceAux);
     if constexpr (lines < 4 || lines == 6)
-      pair = __builtin_amdgcn_raw_buffer_load_b64(rs, (lines == 6 ? 512 : 0) + lane * 8, offset, 4);
-    if constexpr (lines % 2) tail = __builtin_amdgcn_raw_buffer_load_b32(rs, (lines - 1) * 128 + lane * 4, offset, 4);
+      pair = __builtin_amdgcn_raw_buffer_load_b64(rs, (lines == 6 ? 512 : 0) + lane * 8, offset, kDsv41StreamOnceAux);
+    if constexpr (lines % 2) tail = __builtin_amdgcn_raw_buffer_load_b32(rs, (lines - 1) * 128 + lane * 4, offset, kDsv41StreamOnceAux);
   }
 
   __device__ __forceinline__ void Store(uint32_t* dst, int lane) const {

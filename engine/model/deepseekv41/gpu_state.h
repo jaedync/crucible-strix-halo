@@ -410,6 +410,8 @@ struct Dsv41DeviceWorkspace {
   int max_comp_len = 0;
   int max_topk_total = 0;
   int idx_score_rows = 0;
+  int attn_strip_rows = 0;
+  int dspark_tap_max_rows = 0;
 
   Dsv41DeviceArena arena;
 
@@ -479,26 +481,36 @@ struct Dsv41DeviceWorkspace {
   float* shared_up = nullptr;    // [max_rows, shared_inter]
   float* shared_act = nullptr;   // [max_rows, shared_inter]
   float* shared_out = nullptr;   // [max_rows, H]
-  size_t moe_slot_cap = 0;       // allocated routed MoE slot capacity (>= max(T * K_max, blk_min * K_route_max))
+  size_t moe_slot_cap = 0;       // grouped BF16 routed MoE slot capacity (>= max(T * K_max, blk_min * K_route_max))
+  size_t moe_exact_slot_cap = 0; // FP32 exact/verify/dense routed MoE slot capacity (capped at <= 256 rows)
 
-  // EXL3 shared transform/partial scratch.
-  __half* exl3_xh_a = nullptr;   // [max_exl3_rows * max_exl3_in]
-  __half* exl3_xh_b = nullptr;   // [max_exl3_rows * max_exl3_in]
-  float* exl3_part_a = nullptr;  // [max_exl3_rows * max_exl3_out]
-  float* exl3_part_b = nullptr;  // [max_exl3_rows * max_exl3_out]
-  size_t exl3_part_a_cap = 0;    // float element capacity of exl3_part_a
-  size_t exl3_part_b_cap = 0;    // float element capacity of exl3_part_b
+  // Phase-scoped EXL3 transform/partial scratch.
+  __half* exl3_xh_engram = nullptr; // PHASE_ENGRAM [T * eng_cat]
+  __half* exl3_xh_attn = nullptr;   // PHASE_ATTN [T * max_attn_in]
+  __half* exl3_xh_a = nullptr;      // PHASE_MOE primary [max(T * max(H, SI), moe_slots * max(H, I))]
+  __half* exl3_xh_b = nullptr;      // PHASE_MOE secondary [moe_slots * H]
+  __half* exl3_xh_post = nullptr;   // PHASE_POST [max(T_lm * H, dspark_tap_rows * n_taps * H, ...)]
+  float* exl3_part_a = nullptr;     // PERSIST EXL3 partial scratch (32 MiB on Flash at T >= 256)
+  float* exl3_part_attn = nullptr;  // PHASE_ATTN partial/ByteIndex/StagePrefillKeys scratch (280 MiB at T >= 2048)
+  float* exl3_part_b = nullptr;     // PHASE_MOE secondary partial scratch [exact_slots * I]
+  size_t exl3_part_a_cap = 0;       // float element capacity of exl3_part_a (PERSIST)
+  size_t exl3_part_attn_cap = 0;    // float element capacity of exl3_part_attn (PHASE_ATTN)
+  size_t exl3_part_b_cap = 0;       // float element capacity of exl3_part_b (PHASE_MOE)
 
-  // Disjoint phase-union slice inside `arena` (0 extra bytes): dead after final layer collapse/norm.
+  // Disjoint phase-union slice inside `arena` (0 extra bytes).
+  // `post_tail_base/bytes` sits AFTER PHASE_POST so batched lm_head/Markov scratch never overlaps collapsed/normed.
   uint8_t* phase_union_base = nullptr;
   size_t phase_union_bytes = 0;
+  uint8_t* post_tail_base = nullptr;
+  size_t post_tail_bytes = 0;
 
-  // Output logits & DSpark buffers.
-  float* collapsed = nullptr;      // [max_rows, H]
-  float* normed = nullptr;         // [max_rows, H]
-  float* logits = nullptr;         // [max_rows, vocab_size]
-  float* dspark_taps = nullptr;    // [max_rows, n_taps * H]
-  float* dspark_main_x = nullptr;  // [max_rows, H]
+  // Output logits & DSpark buffers (collapsed/normed/dspark_main_x/cur_win_kv_post live in PHASE_POST).
+  float* collapsed = nullptr;        // PHASE_POST [max_rows, H]
+  float* normed = nullptr;           // PHASE_POST [max_rows, H]
+  float* logits = nullptr;           // PERSIST [lm_head_max_rows, vocab_size]
+  float* dspark_taps = nullptr;      // PERSIST [dspark_tap_max_rows, n_taps * H]
+  float* dspark_main_x = nullptr;    // PHASE_POST [max_rows, H]
+  float* cur_win_kv_post = nullptr;  // PHASE_POST [dspark_tap_max_rows, head_dim]
   int lm_head_max_rows = 0;
   float* dspark_markov_bias = nullptr;  // [vocab_size]
   float* dspark_conf_in = nullptr;      // [dspark_block_size, H + markov_rank]
@@ -519,6 +531,8 @@ struct Dsv41DeviceWorkspace {
     max_comp_len = 0;
     max_topk_total = 0;
     idx_score_rows = 0;
+    attn_strip_rows = 0;
+    dspark_tap_max_rows = 0;
     lm_head_max_rows = 0;
     rope_slide_freqs = rope_comp_freqs = nullptr;
     d_token_ids = d_positions = d_comp_positions = d_comp_lens = nullptr;
@@ -536,13 +550,17 @@ struct Dsv41DeviceWorkspace {
     moe_wmma_buckets = nullptr;
     shared_gate = shared_up = shared_act = shared_out = nullptr;
     moe_slot_cap = 0;
-    exl3_xh_a = exl3_xh_b = nullptr;
-    exl3_part_a = exl3_part_b = nullptr;
+    moe_exact_slot_cap = 0;
+    exl3_xh_engram = exl3_xh_attn = exl3_xh_a = exl3_xh_b = exl3_xh_post = nullptr;
+    exl3_part_a = exl3_part_attn = exl3_part_b = nullptr;
     exl3_part_a_cap = 0;
+    exl3_part_attn_cap = 0;
     exl3_part_b_cap = 0;
     phase_union_base = nullptr;
     phase_union_bytes = 0;
-    collapsed = normed = logits = dspark_taps = dspark_main_x = dspark_markov_bias = nullptr;
+    post_tail_base = nullptr;
+    post_tail_bytes = 0;
+    collapsed = normed = logits = dspark_taps = dspark_main_x = cur_win_kv_post = dspark_markov_bias = nullptr;
     dspark_conf_in = dspark_conf_out = nullptr;
     dspark_draft_ids = nullptr;
   }
@@ -558,162 +576,118 @@ struct Dsv41DeviceWorkspace {
     Release();
     allocation_id = Dsv41NextAllocationId();
     const DeepseekV41Geometry& g = cfg.geom;
-    // Full DSpark verify evaluates [last_token, d0..d_{B-1}] = B + 1 rows.
-    const size_t blk_min_sz = static_cast<size_t>(std::max(0, g.dspark_block_size)) + 1u;
-    const int blk_min = static_cast<int>(blk_min_sz);
-    max_rows = std::max(max_batch_rows, blk_min);
-    max_seq_len = std::max(max_ctx_len, max_rows + 1);
-    max_comp_len = std::max(1, max_seq_len);
-    const size_t idx_topk = static_cast<size_t>(std::max(0, g.index_topk));
-    const size_t m_topk = static_cast<size_t>(g.sliding_window) + std::max(idx_topk, blk_min_sz);
-    max_topk_total = static_cast<int>(m_topk);
-    // Cap indexer score scratch at ~32 MiB so 1M context stays well inside 128 GiB UMA.
-    const size_t max_score_rows =
-        std::max<size_t>(1u, idx_score_budget_bytes / (static_cast<size_t>(max_comp_len) * sizeof(float)));
-    idx_score_rows = static_cast<int>(std::min<size_t>(static_cast<size_t>(max_rows), max_score_rows));
-    // Chunk lm_head output at <= max(B + 1, 16) rows so vocab-wide buffers never scale with full prefill T.
-    lm_head_max_rows = std::min(max_rows, std::max(blk_min, 16));
+    const DeepseekV41WorkspaceLayout L =
+        PlanDeepseekV41WorkspaceLayout(cfg, max_batch_rows, max_ctx_len, idx_score_budget_bytes);
+    max_rows = L.max_rows;
+    max_seq_len = L.max_seq_len;
+    max_comp_len = L.max_comp_len;
+    max_topk_total = L.max_topk_total;
+    idx_score_rows = L.idx_score_rows;
+    attn_strip_rows = L.attn_strip_rows;
+    dspark_tap_max_rows = L.dspark_tap_max_rows;
+    lm_head_max_rows = L.lm_head_max_rows;
+    moe_slot_cap = L.moe_slot_cap;
+    moe_exact_slot_cap = L.moe_exact_slot_cap;
+    exl3_part_a_cap = L.exl3_part_persist_cap;
+    exl3_part_attn_cap = L.exl3_part_attn_cap;
+    exl3_part_b_cap = L.exl3_part_b_cap;
 
-    const size_t T = static_cast<size_t>(max_rows);
-    const size_t T_lm = static_cast<size_t>(lm_head_max_rows);
-    const size_t T_idx = static_cast<size_t>(idx_score_rows);
-    const size_t H = static_cast<size_t>(g.hidden_size);
-    const size_t HC = static_cast<size_t>(g.hc_mult);
-    const size_t NH = static_cast<size_t>(g.num_attention_heads);
-    const size_t HD = static_cast<size_t>(g.head_dim);
     const size_t RD_half = static_cast<size_t>(g.qk_rope_head_dim / 2);
-    const size_t QL = static_cast<size_t>(g.q_lora_rank);
-    const size_t OT = static_cast<size_t>(g.OTotalRank());
-    const size_t IHD = static_cast<size_t>(std::max(1, g.index_head_dim));
-    const size_t INH = static_cast<size_t>(std::max(1, g.index_n_heads));
-    const size_t E_max = static_cast<size_t>(std::max(g.n_routed_experts, g.dspark_n_routed_experts));
-    const size_t K_max = static_cast<size_t>(std::max(g.num_experts_per_tok, g.dspark_num_experts_per_tok));
-    const size_t K_route_max = static_cast<size_t>(std::max(1, g.MaxRouteK()));
-    const size_t I = static_cast<size_t>(g.moe_intermediate_size);
-    const size_t SI = I * static_cast<size_t>(std::max(1, g.n_shared_experts));
-    const size_t V = static_cast<size_t>(g.vocab_size);
-    const size_t n_taps = static_cast<size_t>(std::max<size_t>(1u, cfg.dspark_target_layer_ids.size()));
-    const size_t eng_cat = static_cast<size_t>(std::max(1, g.EngramConcatDim()));
-    const size_t blk_sz = blk_min_sz;
-    const size_t m_rank = static_cast<size_t>(std::max(0, g.dspark_markov_rank));
-    const size_t cbs = static_cast<size_t>(std::max(1, g.candidate_block_size));
-    const size_t max_cblocks = (static_cast<size_t>(max_comp_len) + cbs - 1u) / cbs;
-    const size_t sub_in_elems = std::max(T * H, m_rank);
-
-    const size_t max_exl3_in =
-        std::max({H, QL, OT, I, SI, eng_cat, n_taps * H, m_rank, static_cast<size_t>(g.OGroupInDim())});
-    const size_t non_vocab_out = std::max({H, QL, NH * HD, OT, I, SI, (HC + 1u) * H, INH * IHD, E_max});
-    const size_t moe_slots = std::max(T * K_max, blk_min_sz * K_route_max);
-    moe_slot_cap = moe_slots;
-    const size_t exl3_xh_a_elems = std::max(T * max_exl3_in, moe_slots * std::max(H, I));
-    const size_t exl3_xh_b_elems = moe_slots * H;
-    const size_t exl3_part_a_elems = std::max({T * non_vocab_out, moe_slots * std::max(H, I), T_lm * V});
-    const size_t exl3_part_b_elems = moe_slots * I;
-    const size_t kv_bank_rows = static_cast<size_t>(g.sliding_window) + T;
-
-    const size_t total = static_cast<size_t>(DeviceBytes(cfg, max_batch_rows, max_ctx_len, idx_score_budget_bytes));
 
     try {
-      arena = Dsv41DeviceArena(total);
-      auto alloc_t = [&]<class Elem>(size_t count) -> Elem* {
-        return reinterpret_cast<Elem*>(arena.AllocBytes(count * sizeof(Elem)));
+      arena = Dsv41DeviceArena(static_cast<size_t>(L.total_bytes));
+      arena.offset = static_cast<size_t>(L.total_bytes);
+      auto ptr_at = [&]<class Elem>(Dsv41BufferSpan sp) -> Elem* {
+        return reinterpret_cast<Elem*>(arena.base + static_cast<size_t>(sp.offset));
       };
 
-      // Persistent cross-layer buffers.
-      rope_slide_freqs = alloc_t.template operator()<double>(RD_half);
-      rope_comp_freqs = alloc_t.template operator()<double>(RD_half);
+      // PERSIST region.
+      rope_slide_freqs = ptr_at.template operator()<double>(L.rope_slide_freqs);
+      rope_comp_freqs = ptr_at.template operator()<double>(L.rope_comp_freqs);
+      d_token_ids = ptr_at.template operator()<int>(L.d_token_ids);
+      d_positions = ptr_at.template operator()<int>(L.d_positions);
+      d_comp_positions = ptr_at.template operator()<int>(L.d_comp_positions);
+      d_comp_lens = ptr_at.template operator()<int>(L.d_comp_lens);
+      d_image_mask = ptr_at.template operator()<uint8_t>(L.d_image_mask);
+      d_engram_mask = ptr_at.template operator()<uint8_t>(L.d_engram_mask);
+      h_a = ptr_at.template operator()<float>(L.h_a);
+      h_b = ptr_at.template operator()<float>(L.h_b);
+      pre_mix = ptr_at.template operator()<float>(L.pre_mix);
+      attn_pre = ptr_at.template operator()<float>(L.attn_pre);
+      attn_post = ptr_at.template operator()<float>(L.attn_post);
+      attn_comb = ptr_at.template operator()<float>(L.attn_comb);
+      ffn_pre = ptr_at.template operator()<float>(L.ffn_pre);
+      ffn_post = ptr_at.template operator()<float>(L.ffn_post);
+      ffn_comb = ptr_at.template operator()<float>(L.ffn_comb);
+      hc_part = ptr_at.template operator()<float>(L.hc_part);
+      hc_inv_rms = ptr_at.template operator()<float>(L.hc_inv_rms);
+      sub_in = ptr_at.template operator()<float>(L.sub_in);
+      sub_out = ptr_at.template operator()<float>(L.sub_out);
+      attn_idxs = ptr_at.template operator()<int>(L.attn_idxs);
+      shared_topk_raw = ptr_at.template operator()<int>(L.shared_topk_raw);
+      shared_cand_blocks = ptr_at.template operator()<int>(L.shared_cand_blocks);
+      shared_cand_counts = ptr_at.template operator()<int>(L.shared_cand_counts);
+      exl3_part_a = ptr_at.template operator()<float>(L.exl3_part_persist);
+      logits = ptr_at.template operator()<float>(L.logits);
+      dspark_taps = ptr_at.template operator()<float>(L.dspark_taps);
+      dspark_markov_bias = ptr_at.template operator()<float>(L.dspark_markov_bias);
+      dspark_conf_in = ptr_at.template operator()<float>(L.dspark_conf_in);
+      dspark_conf_out = ptr_at.template operator()<float>(L.dspark_conf_out);
+      dspark_draft_ids = ptr_at.template operator()<int>(L.dspark_draft_ids);
 
-      d_token_ids = alloc_t.template operator()<int>(T);
-      d_positions = alloc_t.template operator()<int>(T);
-      d_comp_positions = alloc_t.template operator()<int>(T);
-      d_comp_lens = alloc_t.template operator()<int>(T);
-      d_image_mask = alloc_t.template operator()<uint8_t>(T);
-      d_engram_mask = alloc_t.template operator()<uint8_t>(T);
+      // PHASE_ENGRAM.
+      engram_emb = ptr_at.template operator()<float>(L.engram_emb);
+      engram_kv = ptr_at.template operator()<float>(L.engram_kv);
+      exl3_xh_engram = ptr_at.template operator()<__half>(L.exl3_xh_engram);
 
-      h_a = alloc_t.template operator()<float>(T * HC * H);
-      h_b = alloc_t.template operator()<float>(T * HC * H);
-      pre_mix = alloc_t.template operator()<float>(T * HC);
-      attn_pre = alloc_t.template operator()<float>(T * HC);
-      attn_post = alloc_t.template operator()<float>(T * HC);
-      attn_comb = alloc_t.template operator()<float>(T * HC * HC);
-      ffn_pre = alloc_t.template operator()<float>(T * HC);
-      ffn_post = alloc_t.template operator()<float>(T * HC);
-      ffn_comb = alloc_t.template operator()<float>(T * HC * HC);
-      hc_part = alloc_t.template operator()<float>(4u * T * static_cast<size_t>(g.MixHcDim()));
-      hc_inv_rms = alloc_t.template operator()<float>(T);
-      sub_in = alloc_t.template operator()<float>(sub_in_elems);
-      sub_out = alloc_t.template operator()<float>(T * H);
-      attn_idxs = alloc_t.template operator()<int>(T * m_topk);
-      shared_topk_raw = alloc_t.template operator()<int>(T * std::max<size_t>(1u, idx_topk));
-      shared_cand_blocks =
-          alloc_t.template operator()<int>(T * static_cast<size_t>(std::max(1, g.candidate_topk_blocks)));
-      shared_cand_counts = alloc_t.template operator()<int>(T);
+      // PHASE_ATTN.
+      qr = ptr_at.template operator()<float>(L.qr);
+      q = ptr_at.template operator()<float>(L.q);
+      cur_win_kv = ptr_at.template operator()<float>(L.cur_win_kv);
+      kv_bank = ptr_at.template operator()<float>(L.kv_bank);
+      attn_o = ptr_at.template operator()<float>(L.attn_o);
+      o_mid = ptr_at.template operator()<float>(L.o_mid);
+      comp_kv_tmp = ptr_at.template operator()<float>(L.comp_kv_tmp);
+      comp_sc_tmp = ptr_at.template operator()<float>(L.comp_sc_tmp);
+      comp_latents = ptr_at.template operator()<float>(L.comp_latents);
+      idx_k_tmp = ptr_at.template operator()<float>(L.idx_k_tmp);
+      idx_q = ptr_at.template operator()<float>(L.idx_q);
+      idx_head_w = ptr_at.template operator()<float>(L.idx_head_w);
+      idx_scores = ptr_at.template operator()<float>(L.idx_scores);
+      cand_bscores = ptr_at.template operator()<float>(L.cand_bscores);
+      cand_mask = ptr_at.template operator()<uint8_t>(L.cand_mask);
+      exl3_xh_attn = ptr_at.template operator()<__half>(L.exl3_xh_attn);
+      exl3_part_attn = ptr_at.template operator()<float>(L.exl3_part_attn);
 
-      exl3_xh_a = alloc_t.template operator()<__half>(exl3_xh_a_elems);
-      exl3_part_a = alloc_t.template operator()<float>(exl3_part_a_elems);
-      exl3_part_a_cap = exl3_part_a_elems;
+      // PHASE_MOE.
+      moe_logits = ptr_at.template operator()<float>(L.moe_logits);
+      moe_topk_ids = ptr_at.template operator()<int>(L.moe_topk_ids);
+      moe_topk_w = ptr_at.template operator()<float>(L.moe_topk_w);
+      moe_gate = ptr_at.template operator()<float>(L.moe_gate);
+      moe_up = ptr_at.template operator()<float>(L.moe_up);
+      moe_act = ptr_at.template operator()<float>(L.moe_act);
+      moe_exp_out = ptr_at.template operator()<float>(L.moe_exp_out);
+      moe_wmma_order = ptr_at.template operator()<int>(L.moe_wmma_order);
+      moe_wmma_buckets = ptr_at.template operator()<Dsv41MoeWmmaBucket>(L.moe_wmma_buckets);
+      shared_gate = ptr_at.template operator()<float>(L.shared_gate);
+      shared_up = ptr_at.template operator()<float>(L.shared_up);
+      shared_act = ptr_at.template operator()<float>(L.shared_act);
+      shared_out = ptr_at.template operator()<float>(L.shared_out);
+      exl3_xh_a = ptr_at.template operator()<__half>(L.exl3_xh_moe_a);
+      exl3_xh_b = ptr_at.template operator()<__half>(L.exl3_xh_moe_b);
+      exl3_part_b = ptr_at.template operator()<float>(L.exl3_part_b);
 
-      collapsed = alloc_t.template operator()<float>(T * H);
-      normed = alloc_t.template operator()<float>(T * H);
-      logits = alloc_t.template operator()<float>(T_lm * V);
-      dspark_taps = alloc_t.template operator()<float>(T * n_taps * H);
-      dspark_main_x = alloc_t.template operator()<float>(T * H);
-      dspark_markov_bias = alloc_t.template operator()<float>(V);
-      dspark_conf_in = alloc_t.template operator()<float>(blk_sz * (H + m_rank));
-      dspark_conf_out = alloc_t.template operator()<float>(blk_sz);
-      dspark_draft_ids = alloc_t.template operator()<int>(blk_sz + 1u);
+      // PHASE_POST + post_tail.
+      collapsed = ptr_at.template operator()<float>(L.collapsed);
+      normed = ptr_at.template operator()<float>(L.normed);
+      dspark_main_x = ptr_at.template operator()<float>(L.dspark_main_x);
+      exl3_xh_post = ptr_at.template operator()<__half>(L.exl3_xh_post);
+      cur_win_kv_post = ptr_at.template operator()<float>(L.cur_win_kv_post);
 
-      // Disjoint sublayer phase union: all 3 phases carve from the same arena offset!
-      const size_t phase_start = arena.offset;
-      size_t phase_high = phase_start;
-
-      // Phase A: Engram injection.
-      arena.offset = phase_start;
-      engram_emb = alloc_t.template operator()<float>(T * eng_cat);
-      engram_kv = alloc_t.template operator()<float>(T * (HC + 1u) * H);
-      phase_high = std::max(phase_high, arena.offset);
-
-      // Phase B: Attention + Compressor + Indexer.
-      arena.offset = phase_start;
-      qr = alloc_t.template operator()<float>(T * QL);
-      q = alloc_t.template operator()<float>(T * NH * HD);
-      cur_win_kv = alloc_t.template operator()<float>(T * HD);
-      kv_bank = alloc_t.template operator()<float>(kv_bank_rows * HD);
-      attn_o = alloc_t.template operator()<float>(T * NH * HD);
-      o_mid = alloc_t.template operator()<float>(T * OT);
-      comp_kv_tmp = alloc_t.template operator()<float>(T * HD);
-      comp_sc_tmp = alloc_t.template operator()<float>(T * HD);
-      comp_latents = alloc_t.template operator()<float>(T * HD);
-      idx_k_tmp = alloc_t.template operator()<float>(T * IHD);
-      idx_q = alloc_t.template operator()<float>(T * INH * IHD);
-      idx_head_w = alloc_t.template operator()<float>(T * INH);
-      idx_scores = alloc_t.template operator()<float>(T_idx * static_cast<size_t>(max_comp_len));
-      cand_bscores = alloc_t.template operator()<float>(T_idx * max_cblocks);
-      cand_mask = alloc_t.template operator()<uint8_t>(T_idx * static_cast<size_t>(max_comp_len));
-      phase_high = std::max(phase_high, arena.offset);
-
-      // Phase C: MoE (routed + grouped WMMA + shared + secondary EXL3 buffers).
-      arena.offset = phase_start;
-      moe_logits = alloc_t.template operator()<float>(T * E_max);
-      moe_topk_ids = alloc_t.template operator()<int>(moe_slots);
-      moe_topk_w = alloc_t.template operator()<float>(moe_slots);
-      moe_gate = alloc_t.template operator()<float>(moe_slots * I);
-      moe_up = alloc_t.template operator()<float>(moe_slots * I);
-      moe_act = alloc_t.template operator()<float>(moe_slots * I);
-      moe_exp_out = alloc_t.template operator()<float>(moe_slots * H);
-      moe_wmma_order = alloc_t.template operator()<int>(moe_slots);
-      moe_wmma_buckets = alloc_t.template operator()<Dsv41MoeWmmaBucket>(Dsv41BucketCapacity(moe_slots));
-      shared_gate = alloc_t.template operator()<float>(T * SI);
-      shared_up = alloc_t.template operator()<float>(T * SI);
-      shared_act = alloc_t.template operator()<float>(T * SI);
-      shared_out = alloc_t.template operator()<float>(T * H);
-      exl3_xh_b = alloc_t.template operator()<__half>(exl3_xh_b_elems);
-      exl3_part_b = alloc_t.template operator()<float>(exl3_part_b_elems);
-      exl3_part_b_cap = exl3_part_b_elems;
-      phase_high = std::max(phase_high, arena.offset);
-      arena.offset = phase_high;
-      phase_union_base = arena.base + phase_start;
-      phase_union_bytes = phase_high - phase_start;
+      phase_union_base = arena.base + static_cast<size_t>(L.phase_union_offset);
+      phase_union_bytes = static_cast<size_t>(L.phase_union_bytes);
+      post_tail_base = arena.base + static_cast<size_t>(L.post_tail_offset);
+      post_tail_bytes = static_cast<size_t>(L.post_tail_bytes);
 
       // Upload compact sliding & YaRN compressed RoPE frequencies (256 B each, zero 512 MiB host spike!).
       const std::vector<double> fs =

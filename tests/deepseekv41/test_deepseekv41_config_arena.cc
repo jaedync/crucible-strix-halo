@@ -380,10 +380,13 @@ int main() {
   const DeepseekV41MemoryPlan plan_1x1m =
       PlanDeepseekV41MemoryBytes(cfg, kTextDsparkBytes, 1, 1048576, 1024, true, 6ULL * kGiB, kUma125GiB);
   CHECK(plan_1x1m.fits);
-  CHECK(plan_1x1m.total_bytes == 131692258208ULL);
-  CHECK(plan_4x256k.total_bytes == 131701965728ULL);
+  CHECK(plan_1x1m.total_bytes == 131518440352ULL);
+  CHECK(plan_4x256k.total_bytes == 131528147872ULL);
+  // Aliased v0.45.2 layout cuts T=4096 workspace from 3.781 GiB to 2.017 GiB so 1 x 1M at T=4096 fits 125 GiB UMA!
   const auto large = PlanDeepseekV41MemoryBytes(cfg, kTextDsparkBytes, 1, 1048576, 4096, true, 6ULL * kGiB, kUma125GiB);
-  CHECK(large.total_bytes == 134881221536ULL && !large.fits);
+  CHECK(large.workspace_bytes == 2165817344ULL && large.fits);
+  const auto def_1m = PlanDeepseekV41MemoryBytes(cfg, kTextDsparkBytes, 1, 1048576, 0, true, 6ULL * kGiB, kUma125GiB);
+  CHECK(def_1m.total_bytes == large.total_bytes && def_1m.fits);
   CHECK(plan_1x1m.rollback_bytes == 305152);
   CHECK(plan_4x256k.rollback_bytes == 4 * plan_1x1m.rollback_bytes);
   CHECK(plan_4x256k.engram_cache_bytes == 256 * kMiB);

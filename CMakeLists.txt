@@ -254,6 +254,37 @@ target_link_libraries(deepseekv41_vision_test PRIVATE crucible_host crucible_con
 target_compile_options(deepseekv41_vision_test PRIVATE -O2 -UNDEBUG)
 add_test(NAME deepseekv41_vision_test COMMAND deepseekv41_vision_test)
 
+# v0.45.2 aliased workspace layout and live-range disjointness proof (arena_plan.h).
+add_executable(deepseekv41_arena_aliasing_test tests/deepseekv41/test_deepseekv41_arena_aliasing.cc)
+target_include_directories(deepseekv41_arena_aliasing_test PRIVATE "${CMAKE_SOURCE_DIR}")
+target_compile_options(deepseekv41_arena_aliasing_test PRIVATE -O2 -UNDEBUG)
+add_test(NAME deepseekv41_arena_aliasing_test COMMAND deepseekv41_arena_aliasing_test)
+
+# v0.45.2 prefill dispatch rules (prefill_policy.h).
+add_executable(deepseekv41_prefill_policy_test tests/deepseekv41/test_deepseekv41_prefill_policy.cc)
+target_include_directories(deepseekv41_prefill_policy_test PRIVATE "${CMAKE_SOURCE_DIR}")
+target_compile_options(deepseekv41_prefill_policy_test PRIVATE -O2 -UNDEBUG)
+add_test(NAME deepseekv41_prefill_policy_test COMMAND deepseekv41_prefill_policy_test)
+
+# v0.45.2 fused HC bitwise-order proof (hc_fused_math.h).
+add_executable(deepseekv41_hc_fused_host_test tests/deepseekv41/test_deepseekv41_hc_fused_host.cc)
+target_include_directories(deepseekv41_hc_fused_host_test PRIVATE "${CMAKE_SOURCE_DIR}")
+target_compile_options(deepseekv41_hc_fused_host_test PRIVATE -O2 -UNDEBUG)
+add_test(NAME deepseekv41_hc_fused_host_test COMMAND deepseekv41_hc_fused_host_test)
+
+# v0.45.2 WMMA router error bound and top-6 parity emulation (router_wmma.h).
+add_executable(deepseekv41_router_wmma_host_test tests/deepseekv41/test_deepseekv41_router_wmma_host.cc)
+target_include_directories(deepseekv41_router_wmma_host_test PRIVATE "${CMAKE_SOURCE_DIR}")
+target_link_libraries(deepseekv41_router_wmma_host_test PRIVATE Threads::Threads)
+target_compile_options(deepseekv41_router_wmma_host_test PRIVATE -O2 -UNDEBUG)
+add_test(NAME deepseekv41_router_wmma_host_test COMMAND deepseekv41_router_wmma_host_test)
+
+# v0.45.2 Wht128 iu4 Lightning Indexer packing, budget, fallback, and recall checks (indexer_iu4.h).
+add_executable(deepseekv41_indexer_iu4_host_test tests/deepseekv41/test_deepseekv41_indexer_iu4_host.cc)
+target_include_directories(deepseekv41_indexer_iu4_host_test PRIVATE "${CMAKE_SOURCE_DIR}")
+target_compile_options(deepseekv41_indexer_iu4_host_test PRIVATE -O2 -UNDEBUG)
+add_test(NAME deepseekv41_indexer_iu4_host_test COMMAND deepseekv41_indexer_iu4_host_test)
+
 add_executable(deepseekv41_parity_driver tests/deepseekv41/deepseekv41_parity_driver.cc)
 target_include_directories(deepseekv41_parity_driver PRIVATE "${CMAKE_SOURCE_DIR}")
 target_link_libraries(deepseekv41_parity_driver PRIVATE crucible_host Threads::Threads)
@@ -961,3 +992,24 @@ add_custom_command(
   COMMAND_EXPAND_LISTS
 )
 add_custom_target(test_huffman_silicon_v0452_gpu DEPENDS "${TEST_HUFFMAN_SILICON_V0452_BIN}")
+
+# v0.45.2 prefill sprint GPU parity binary (built offline, run on the GPU host in default and CRUCIBLE_EXACT=1).
+add_hip_tu(test_deepseekv41_prefill_v0452_gpu_obj tests/deepseekv41/test_deepseekv41_prefill_v0452_gpu.hip TEST_DSV41_PREFILL_V0452_GPU_OBJ)
+set(TEST_DEEPSEEKV41_PREFILL_V0452_GPU_BIN "${CMAKE_BINARY_DIR}/bin/test_deepseekv41_prefill_v0452_gpu")
+add_custom_command(
+  OUTPUT "${TEST_DEEPSEEKV41_PREFILL_V0452_GPU_BIN}"
+  COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/bin"
+  COMMAND "${HIPCC}" --offload-arch=${GPU_ARCH} --rocm-path=${ROCM_PATH}
+          "${TEST_DSV41_PREFILL_V0452_GPU_OBJ}"
+          "${DEEPSEEKV41_VISION_KERNELS_OBJ}"
+          -Wl,--start-group
+          "$<TARGET_FILE:crucible_host>"
+          -Wl,--end-group
+          ${CRUCIBLE_LINK_RPATH} -ldl -pthread
+          -o "${TEST_DEEPSEEKV41_PREFILL_V0452_GPU_BIN}"
+  DEPENDS test_deepseekv41_prefill_v0452_gpu_obj crucible_deepseekv41_vision_kernels crucible_host
+          "${TEST_DSV41_PREFILL_V0452_GPU_OBJ}" "${DEEPSEEKV41_VISION_KERNELS_OBJ}"
+  COMMENT "LINK ${TEST_DEEPSEEKV41_PREFILL_V0452_GPU_BIN}"
+  COMMAND_EXPAND_LISTS
+)
+add_custom_target(test_deepseekv41_prefill_v0452_gpu DEPENDS "${TEST_DEEPSEEKV41_PREFILL_V0452_GPU_BIN}")

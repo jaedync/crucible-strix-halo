@@ -3,17 +3,17 @@
 
 #include "../../exl3/prefill_linear.h"
 #include "gpu_kernels.h"
+#include "prefill_policy.h"
 
 namespace crucible::deepseekv41 {
 
-constexpr int kDsv41RouteRows = 32;
+constexpr int kDsv41RouteRows = kDsv41RouteRowsSmall;
 constexpr int kDsv41RouteExperts = 512;  // Dsv41MoeGateKernel's score array
 
-// Each extra 16 rows reuses the decoded fragment, but consumes eight more
-// accumulators per column tile. Use the largest tile only for a busy grid.
+// Each extra 16 rows reuses the decoded fragment, but consumes eight more accumulators per column tile.
+// Dsv41RouteHeightFor (prefill_policy.h) holds the silicon-measured switch point.
 inline int Dsv41RouteHeight(int k, int slots, int experts) {
-  if (!Dsv41MoeWidths::FastWidth(k)) return kDsv41RouteRows;
-  return slots >= kDsv41RouteRows * experts ? 128 : kDsv41RouteRows;
+  return Dsv41RouteHeightFor(Dsv41MoeWidths::FastWidth(k), slots, experts);
 }
 
 // The first tile for each active expert needs one row. Additional tiles need a full tile of rows.
@@ -271,14 +271,19 @@ __global__ void __launch_bounds__(256) Dsv41PackDenseKernel(
 
 constexpr int kDsv41DenseRows = 128;
 
-__global__ void __launch_bounds__(128) Dsv41K5ProjectKernel(
+// One instantiation per EXL3 width: a K=6 branch inside the K=5 body would raise its register count and
+// spill (exl3/prefill_linear.h notes 544 B scratch for a mixed K3..6 body). Weight loads keep aux=0 because
+// all 128-row tiles of a column block reuse the same weight tiles through L2 and MALL.
+template <int K>
+__global__ void __launch_bounds__(128) Dsv41DenseProjectKernel(
     Dsv41DeviceLinear lin, const Dsv41DeviceLinear* groups, int count, const __half* x, int rows,
     bool round, float* out) {
+  static_assert(Dsv41PackedDenseWidth(K), "packed dense prefill supports EXL3 K=5 and K=6");
   const int group = blockIdx.z;
   if (groups) lin = groups[group];
   const int first = blockIdx.y * kDsv41DenseRows;
   alignas(16) __shared__ float stage[16 * kFusedPad];
-  Dsv41PackedProject<5, kDsv41DenseRows / 16, false>(lin, x + static_cast<size_t>(group) * rows * lin.in_dim,
+  Dsv41PackedProject<K, kDsv41DenseRows / 16, false>(lin, x + static_cast<size_t>(group) * rows * lin.in_dim,
       rows, first, rows, nullptr, count * lin.out_dim, round, out + group * lin.out_dim, stage);
 }
 

@@ -323,7 +323,7 @@ impl ReadyCheck {
         let requested = match self.requested_prefill {
             Some(0) if config.model.arch == "nemochonk" => Some(crate::cli::nemochonk::PREFILL),
             Some(0) if config.model.arch == "glm5_next" => Some(config.context.min(2048)),
-            Some(0) if config.model.arch == "deepseek_v41" => Some(config.context.min(256)),
+            Some(0) if config.model.arch == "deepseek_v41" => Some(config.context.min(4096)),
             other => other,
         };
         match int_of(ready.get("prefill_rows")) {

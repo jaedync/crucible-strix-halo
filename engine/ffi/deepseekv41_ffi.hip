@@ -472,6 +472,15 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
           sub_end = moe_split;
           has_capture = false;
         }
+        const auto plan_peek = crucible::deepseekv41::ResolveDsv41PrefillPlan(
+            cfg_, static_cast<int>(total), exact_mode, /*full_logits=*/false, /*compute_logits=*/(sub_end >= total),
+            sl.dev_state.pos, sl.dev_state.pending_decoder_begin, sl.dev_state.decoder_window_valid);
+        const size_t tap_cap = static_cast<size_t>(
+            std::max(crucible::deepseekv41::kDsv41DsparkTapCapRows, std::max(0, cfg_.geom.dspark_block_size) + 1));
+        if (use_dspark && plan_peek.begin == 0 && (sub_end - sub_off) > tap_cap) {
+          sub_end = sub_off + tap_cap;
+          has_capture = false;
+        }
         if (has_capture) cap_pt = points[pt_idx++];
         const size_t sub_n = sub_end - sub_off;
         const bool is_last_sub = (sub_end >= total);
@@ -1337,7 +1346,7 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
   std::shared_ptr<Dsv41HipStream> stream_;
   std::shared_ptr<Dsv41ConstraintBundle> constraints_;
   SessionConfig session_cfg_;
-  int prefill_rows_ = 256;
+  int prefill_rows_ = crucible::deepseekv41::kDsv41DefaultPrefillRows;
   bool dspark_enabled_ = false;
   bool slot_resume_ = true;
   bool poisoned_ = false;
@@ -1364,7 +1373,9 @@ class DeepseekV41GpuEngine final : public EngineBackend {
     if (enable_vision && (!cfg_.has_vision || !cfg_.vision.IsValid())) {
       throw Failure(CRUCIBLE_E_CONFIG, "deepseekv41 gpu engine: --vision 1 requested but checkpoint has no vision_config");
     }
-    const int prefill_rows = config.prefill_rows > 0 ? config.prefill_rows : 256;
+    const int prefill_rows = config.prefill_rows > 0
+                                 ? config.prefill_rows
+                                 : std::min(crucible::deepseekv41::kDsv41DefaultPrefillRows, req_ctx);
     info_.vocab = cfg_.geom.vocab_size;
     info_.context = req_ctx;
     info_.prefill_rows = prefill_rows;

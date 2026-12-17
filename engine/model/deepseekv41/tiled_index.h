@@ -8,15 +8,18 @@ namespace crucible::deepseekv41 {
 __global__ void __launch_bounds__(256) Dsv41TiledIndexKernel(
     const float* __restrict__ q, const float* __restrict__ weights, Dsv41KvBank keys,
     const int* __restrict__ lengths, const uint8_t* __restrict__ mask, int cols, float scale,
-    float* __restrict__ scores, const int* fallback = nullptr) {
+    float* __restrict__ scores, const int* fallback = nullptr, int score_stride = 0, int mask_stride = 0) {
   if (fallback && !fallback[blockIdx.x] && !fallback[(cols + 7) / 8 + blockIdx.y]) return;
   constexpr int keys_per_tile = 8;
   const int row = blockIdx.y, first = blockIdx.x * keys_per_tile;
   const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
   const int rem = min(cols, lengths[row]) - first;
-  const size_t offset = static_cast<size_t>(row) * cols + first;
+  const size_t s_stride = static_cast<size_t>(score_stride > 0 ? score_stride : cols);
+  const size_t m_stride = static_cast<size_t>(mask_stride > 0 ? mask_stride : cols);
+  const size_t s_offset = static_cast<size_t>(row) * s_stride + first;
+  const size_t m_offset = static_cast<size_t>(row) * m_stride + first;
   if (rem <= 0) {
-    if (threadIdx.x < keys_per_tile && first + threadIdx.x < cols) scores[offset + threadIdx.x] = -INFINITY;
+    if (threadIdx.x < keys_per_tile && first + threadIdx.x < cols) scores[s_offset + threadIdx.x] = -INFINITY;
     return;
   }
   __shared__ float sums[8][keys_per_tile];
@@ -52,7 +55,7 @@ __global__ void __launch_bounds__(256) Dsv41TiledIndexKernel(
   // Dsv41BlockSum256 reduces the eight lane-zero values with XOR 4, 2, 1.
   const float even = (sums[0][i] + sums[4][i]) + (sums[2][i] + sums[6][i]);
   const float odd = (sums[1][i] + sums[5][i]) + (sums[3][i] + sums[7][i]);
-  scores[offset + i] = (i < rem && (!mask || mask[offset + i])) ? even + odd : -INFINITY;
+  scores[s_offset + i] = (i < rem && (!mask || mask[m_offset + i])) ? even + odd : -INFINITY;
 }
 
 // Fit each 128-value vector to an exact signed-byte lattice. Unrepresentable
@@ -107,16 +110,19 @@ __global__ void __launch_bounds__(256) Dsv41PackIndexKernel(
 __global__ void __launch_bounds__(256) Dsv41ByteIndexKernel(
     const signed char* __restrict__ data, const float* __restrict__ weights, const float* __restrict__ scales,
     const int* __restrict__ lengths, const uint8_t* __restrict__ mask, int cols, float scale,
-    float* __restrict__ scores) {
+    float* __restrict__ scores, int score_stride = 0, int mask_stride = 0) {
   using I4 = int __attribute__((ext_vector_type(4)));
   using I8 = int __attribute__((ext_vector_type(8)));
   const int row = blockIdx.y, lane = threadIdx.x & 15, parity = (threadIdx.x >> 4) & 1;
   const int first = blockIdx.x * 128 + (threadIdx.x >> 5) * 16;
   const int c = first + lane;
   if (first >= cols) return;
-  const size_t offset = static_cast<size_t>(row) * cols + c;
+  const size_t s_stride = static_cast<size_t>(score_stride > 0 ? score_stride : cols);
+  const size_t m_stride = static_cast<size_t>(mask_stride > 0 ? mask_stride : cols);
+  const size_t s_offset = static_cast<size_t>(row) * s_stride + c;
+  const size_t m_offset = static_cast<size_t>(row) * m_stride + c;
   if (first >= lengths[row]) {
-    if (!parity && c < cols) scores[offset] = -INFINITY;
+    if (!parity && c < cols) scores[s_offset] = -INFINITY;
     return;
   }
   const int key = min(c, cols - 1);
@@ -144,7 +150,7 @@ __global__ void __launch_bounds__(256) Dsv41ByteIndexKernel(
   }
   const float s = (partial[0] + partial[2]) + (partial[1] + partial[3]);
   const float total = s + __shfl_xor(s, 16);
-  if (!parity && c < cols) scores[offset] = c < lengths[row] && (!mask || mask[offset]) ? total : -INFINITY;
+  if (!parity && c < cols) scores[s_offset] = c < lengths[row] && (!mask || mask[m_offset]) ? total : -INFINITY;
 }
 
 }  // namespace crucible::deepseekv41

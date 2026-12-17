@@ -227,7 +227,7 @@ fn deepseekv41_full_shard_admission_uses_available_memory() {
     };
     let budget = uma_fit::glm5next_budget_bytes(&host).unwrap();
     let reserve = uma_fit::DEEPSEEKV41_RESERVE_MIB_128G as u64 * MIB;
-    for (slots, ctx, need) in [(4, 262_144, 131_875_720_821), (1, 1_048_576, 131_866_013_301)] {
+    for (slots, ctx, need) in [(4, 262_144, 133_954_569_333), (1, 1_048_576, 133_944_861_813)] {
         let fit = |bytes| memory_fit::deepseekv41_fits_uma(bytes, fp.weights_bytes, reserve, cfg, slots, ctx, 0, true);
         assert_eq!(fit(budget), Err(need));
         assert_eq!(fit(125 * 1024 * MIB), Ok(need));
@@ -237,8 +237,9 @@ fn deepseekv41_full_shard_admission_uses_available_memory() {
             budget, fp.weights_bytes, 4096 * MIB, cfg, 1, 1_048_576, 0, 0, 1, rows, true,
         )
     };
-    assert_eq!(fit(2048), Err(131_566_179_445));
-    assert!(fit(1920).is_ok());
+    assert_eq!(fit(4096), Err(131_798_426_741));
+    assert!(fit(3072).is_ok());
+    assert!(fit(2048).is_ok());
     fs::remove_dir_all(dir).unwrap();
 }
 
@@ -278,12 +279,12 @@ fn deepseekv41_128g_uma_fit_and_engram_ssd_exclusion() {
     let ws_256 = memory_fit::deepseekv41_live_workspace_bytes(&cfg, 256, 1_048_576);
     let ws_2048 = memory_fit::deepseekv41_live_workspace_bytes(&cfg, 2048, 1_048_576);
     let ws_4096 = memory_fit::deepseekv41_live_workspace_bytes(&cfg, 4096, 1_048_576);
-    // Dsv41DeviceWorkspace::DeviceBytes, Flash geometry. Check both sides of the
-    // attention/MoE workspace crossover, including the 32 MiB score cap.
-    assert_eq!(ws_256, 275_712_512);
-    assert_eq!(ws_2048, 2_034_233_344);
-    assert_eq!(ws_4096, 4_059_545_600);
-    assert_eq!(memory_fit::deepseekv41_live_workspace_bytes(&cfg, 256, 16_896), 262_085_120);
+    // PlanDeepseekV41WorkspaceBytes (aliased v0.45.2 layout), Flash geometry. Check both sides of the
+    // attention/MoE workspace crossover, including the 32 MiB score cap and 280 MiB PHASE_ATTN partial.
+    assert_eq!(ws_256, 282_003_968);
+    assert_eq!(ws_2048, 1_548_972_032);
+    assert_eq!(ws_4096, 2_165_817_344);
+    assert_eq!(memory_fit::deepseekv41_live_workspace_bytes(&cfg, 256, 16_896), 259_656_192);
 
     // From Dsv41DeviceState::DeviceBytes and Dsv41VerifyRollback::Init for Flash.
     let state = 936_163_328;
@@ -307,17 +308,17 @@ fn deepseekv41_128g_uma_fit_and_engram_ssd_exclusion() {
 
     // Flash device arenas and rollback buffers from the native C++ layout.
     // Exercise both sides of an alignment boundary and count the shared cache only once.
-    for (streams, ctx, expected) in [(4, 262_144, 130_918_352_288), (1, 1_048_575, 130_908_643_744)] {
+    for (streams, ctx, expected) in [(4, 262_144, 130_924_643_744), (1, 1_048_575, 130_914_935_200)] {
         let fit = |budget| memory_fit::deepseekv41_layout_fits_uma(
             budget, weights_text_dspark, reserve_6g, &cfg, streams, ctx, 0, 0, 0, 256, true,
         );
         assert_eq!(fit(expected), Ok(expected));
         assert_eq!(fit(expected - 1), Err(expected));
     }
-    // Both 4 x 256K and 1 x 1M fit inside the budget at prefill=256.
+    // Both 4 x 256K and 1 x 1M fit inside the budget at default prefill=4096.
     assert!(memory_fit::deepseekv41_fits_uma(budget_128, weights_text_dspark, reserve_6g, &cfg, 4, 262_144, 0, true).is_ok());
     assert!(memory_fit::deepseekv41_fits_uma(budget_128, weights_text_dspark, reserve_6g, &cfg, 1, 1_048_576, 0, true).is_ok());
-    // Native KV leaves room for 2048 prefill rows, but not 4096.
+    // Aliased v0.45.2 layout (2.017 GiB at T=4096) fits 256, 2048, and 4096 prefill rows at 1 x 1M.
     assert!(memory_fit::deepseekv41_layout_fits_uma(
         budget_128, weights_text_dspark, reserve_6g, &cfg, 1, 1_048_576, 0, 0, 0, 256, true
     )
@@ -329,7 +330,7 @@ fn deepseekv41_128g_uma_fit_and_engram_ssd_exclusion() {
     assert!(memory_fit::deepseekv41_layout_fits_uma(
         budget_128, weights_text_dspark, reserve_6g, &cfg, 1, 1_048_576, 0, 0, 0, 4096, true
     )
-    .is_err());
+    .is_ok());
     // Oversized 8 x 1M exceeds 128 GiB UMA and must be refused.
     assert!(memory_fit::deepseekv41_fits_uma(budget_128, weights_text_dspark, reserve_6g, &cfg, 8, 1_048_576, 0, true).is_err());
 
@@ -356,10 +357,12 @@ fn deepseekv41_128g_uma_fit_and_engram_ssd_exclusion() {
         mtp_window: 0,
     };
     let rec = uma_fit::recommend_defaults(&host_128, &fp, false).unwrap();
-    assert_eq!((rec.streams, rec.ctx, rec.conversation_cache_mib), (4, 262_144, 2048));
+    // With default prefill=4096 (2.017 GiB WS), heavier 1.68 bpw weights (114.35 GiB) keep 4 x 256K + 1024 MiB cache;
+    // lighter 1.60 bpw weights (109.59 GiB) keep 4 x 256K + 2048 MiB cache.
+    assert_eq!((rec.streams, rec.ctx, rec.conversation_cache_mib), (4, 262_144, 1024));
 
-    // Zero-config pre-flight injects 4 x 256K with 2048 MiB conversation cache, accepts explicit 1 x 1M at default/256 prefill;
-    // accepts 2048 prefill rows and refuses 4096 rows and 8 x 1M.
+    // Zero-config pre-flight injects 4 x 256K with 1024 MiB conversation cache, accepts 1 x 1M at default/2048/4096
+    // prefill rows, and refuses 8 x 1M.
     let ckpt = scratch("zcfg");
     write_flash_ckpt(&ckpt, weights_text_dspark);
     let ckpt_s = ckpt.to_string_lossy().into_owned();
@@ -371,7 +374,7 @@ fn deepseekv41_128g_uma_fit_and_engram_ssd_exclusion() {
     assert!(!prep.set_ple_host);
     assert!(prep.argv.windows(2).any(|p| p == ["--streams", "4"]));
     assert!(prep.argv.windows(2).any(|p| p == ["--ctx", "262144"]));
-    assert!(prep.argv.windows(2).any(|p| p == ["--conversation-cache-mib", "2048"]));
+    assert!(prep.argv.windows(2).any(|p| p == ["--conversation-cache-mib", "1024"]));
     assert!(prep.argv.windows(2).any(|p| p == ["--host-reserve-mib", "6144"]));
 
     let argv_1m: Vec<String> =
@@ -390,7 +393,7 @@ fn deepseekv41_128g_uma_fit_and_engram_ssd_exclusion() {
             .iter()
             .map(|s| s.to_string())
             .collect();
-    assert!(zero_config::prepare_serve_with(&argv_1m_p4096, None, &host_128, &hf, &mtp).is_err());
+    assert!(zero_config::prepare_serve_with(&argv_1m_p4096, None, &host_128, &hf, &mtp).is_ok());
 
     let argv_oom: Vec<String> =
         ["crucible-server", &ckpt_s, "--streams", "8", "--ctx", "1048576"].iter().map(|s| s.to_string()).collect();
@@ -2031,12 +2034,12 @@ fn regression_r2_ready_check_deepseekv41_prefill_zero_resolves_256() {
         requested_layout: (2, 262_144, 0),
         ..Default::default()
     };
-    let ready_256 = pyjson::loads(
-        r#"{"event":"ready","protocol":"batch-v1","context":262144,"streams":2,"prefill_rows":256,"slot_contexts":[262144,262144]}"#,
+    let ready_4096 = pyjson::loads(
+        r#"{"event":"ready","protocol":"batch-v1","context":262144,"streams":2,"prefill_rows":4096,"slot_contexts":[262144,262144]}"#,
     )
     .unwrap();
-    check.validate(&mut cfg, &ready_256).expect("deepseek_v41 --prefill 0 must accept ready.prefill_rows=256");
-    assert_eq!(check.prefill_rows, Some(256));
+    check.validate(&mut cfg, &ready_4096).expect("deepseek_v41 --prefill 0 must accept ready.prefill_rows=4096");
+    assert_eq!(check.prefill_rows, Some(4096));
 
     // A mismatched prefill_rows (e.g. 2048) is still rejected.
     let ready_wrong = pyjson::loads(
@@ -2045,7 +2048,7 @@ fn regression_r2_ready_check_deepseekv41_prefill_zero_resolves_256() {
     .unwrap();
     assert!(check.validate(&mut cfg, &ready_wrong).is_err());
 
-    // When context < 256, --prefill 0 resolves to context.min(256).
+    // When context < 4096, --prefill 0 resolves to context.min(4096).
     let mut small_cfg = EngineConfig { context: 128, ..Default::default() };
     small_cfg.model.arch = "deepseek_v41".into();
     let mut small_check = ReadyCheck {
