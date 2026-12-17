@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "kernel_fixture.h"
-#include "engine/model/nemochonk/kernels/prefill.h"
+#include "engine/model/nemochonk/kernels/tiled.h"
 #include <algorithm>
 #include <bit>
 #include <cassert>
@@ -98,6 +98,15 @@ static void Experts(bool down, int rows, bool real, bool prefill) {
     NK_CHECK(ExpertDecode(dt.ptr,di.ptr,rows,dx.ptr,dy.ptr,down,false,nullptr));
   }
   auto out = dy.Get();
+  if (prefill) {
+    NK_CHECK(hipMemset(dy.ptr,0xff,dy.n*sizeof(float)));
+    NK_CHECK(ExpertPrefillLds(dt.ptr,groups.ptr,perm.ptr,slots,dx.ptr,dy.ptr,down,false,nullptr));
+    auto tiled = dy.Get();
+    Error comparison;
+    for (size_t i=0;i<tiled.size();++i) comparison.Add(tiled[i],out[i]);
+    comparison.Report("LDS vs register",k,rows,1e-6f);
+    out = std::move(tiled);
+  }
   Error error;
   for (int i=0;i<slots;++i) {
     for (int j=0;j<n;j+=(rows==1 ? 1 : 127)) {
@@ -131,6 +140,20 @@ static void Dense(int k, int n, int rows, bool real) {
   if (rows <= 8) NK_CHECK(DenseDecode(dw.ptr,dx.ptr,dy.ptr,rows,n,k,n+3,nullptr));
   else NK_CHECK(DensePrefill(dw.ptr,dx.ptr,dy.ptr,rows,n,k,n+3,nullptr));
   auto out = dy.Get();
+  if (rows>8) {
+    NK_CHECK(hipMemset(dy.ptr,0xff,dy.n*sizeof(float)));
+    NK_CHECK(DensePrefillLds(dw.ptr,dx.ptr,dy.ptr,rows,n,k,n+3,nullptr));
+    const auto tiled=dy.Get();
+    for (int r=0;r<rows;++r)
+      assert(std::memcmp(&tiled[r*(n+3)],&out[r*(n+3)],n*sizeof(float))==0);
+  }
+  if (rows>1 && rows<=8) {
+    for (int r=0;r<rows;++r)
+      NK_CHECK(DenseDecode(dw.ptr,dx.ptr+r*k,dy.ptr+r*(n+3),1,n,k,n+3,nullptr));
+    auto ar = dy.Get();
+    for (int r=0;r<rows;++r)
+      assert(std::memcmp(&ar[r*(n+3)],&out[r*(n+3)],n*sizeof(float))==0);
+  }
   Error error;
   for (int i=0;i<rows;++i) for (int j=0;j<n;++j) {
     float ref = 0;
@@ -143,6 +166,21 @@ static void Dense(int k, int n, int rows, bool real) {
 // Equal inputs can differ after a WMMA contraction and a lane reduction.
 // Use a cancellation at K=128 followed by small positive terms. The
 // subsequent nonlinearity makes the rounding point observable at W2.
+static void HeadOrder() {
+  // Dense and Huffman must keep the same four 768-column chains.
+  std::vector<uint16_t> w(3072);
+  w[0]=format::Bfloat(1.f);
+  w[8]=format::Bfloat(0x1p-25f);
+  w[128]=format::Bfloat(-1.f);
+  Buffer<uint16_t> dw(w);
+  Buffer<float> x(std::vector<float>(4*3072,1.f)), y(4);
+  for (int rows : {1,4}) {
+    NK_CHECK(DenseDecode(dw.ptr,x.ptr,y.ptr,rows,1,3072,1,nullptr));
+    auto host=y.Get();
+    for (int i=0;i<rows;++i) assert(host[i]==0.f);
+  }
+}
+
 static void ExactOrder() {
   constexpr int rows=17, k=768, n=4096;
   std::vector<uint8_t> w(n*k/2), scales(n*k/32,127);
@@ -176,6 +214,42 @@ static void ExactOrder() {
   puts("Exact mode: cancellation, fused W1 and dense batch match single-row decode bitwise");
 }
 
+static void ReplayRoutes() {
+  constexpr int rows=17, slots=rows*10, n=4096, k=768;
+  Buffer<uint8_t> w(std::vector<uint8_t>(n*k/2,0x22)), s(std::vector<uint8_t>(n*k/32,127));
+  std::vector<const uint8_t*> table(4*512);
+  table[0]=w.ptr;
+  table[512]=s.ptr;
+  Buffer<const uint8_t*> dt(table);
+  Buffer<float> x(std::vector<float>(rows*k,1.f)), y(slots*n);
+  Buffer<int> ids(slots), perm(slots), ordinal(slots);
+  Buffer<Tile> tiles(TileBound(slots));
+  hipStream_t stream;
+  NK_CHECK(hipStreamCreate(&stream));
+  for (auto project : {ExpertPrefill,ExpertPrefillLds}) {
+    hipGraph_t graph;
+    hipGraphExec_t exec;
+    NK_CHECK(hipStreamBeginCapture(stream,hipStreamCaptureModeThreadLocal));
+    NK_CHECK(GroupRoutes(ids.ptr,slots,tiles.ptr,perm.ptr,ordinal.ptr,stream));
+    NK_CHECK(project(dt.ptr,tiles.ptr,perm.ptr,slots,x.ptr,y.ptr,false,false,stream));
+    NK_CHECK(hipStreamEndCapture(stream,&graph));
+    NK_CHECK(hipGraphInstantiate(&exec,graph,nullptr,nullptr,0));
+    std::vector<int> src(slots,0);
+    for (int pass=0;pass<3;++pass) {
+      if (pass==1) { src.front()=-1; src.back()=512; }
+      if (pass==2) std::fill(src.begin(),src.end(),-2);
+      NK_CHECK(hipMemcpy(ids.ptr,src.data(),slots*sizeof(int),hipMemcpyHostToDevice));
+      NK_CHECK(hipGraphLaunch(exec,stream));
+      NK_CHECK(hipStreamSynchronize(stream));
+      auto out=y.Get();
+      for (int i=0;i<slots*n;++i) assert(out[i]==(src[i/n]==0 ? k : 0));
+    }
+    NK_CHECK(hipGraphExecDestroy(exec));
+    NK_CHECK(hipGraphDestroy(graph));
+  }
+  NK_CHECK(hipStreamDestroy(stream));
+}
+
 static void GroupTest() {
   assert(!TileBound(-1) && !TileBound(40961));
   constexpr int n=70;
@@ -201,13 +275,13 @@ static void GroupTest() {
         assert(group.count>=1 && group.count<=16 && group.first>=0 && group.first<=slots-group.count);
         for (int j=0;j<group.count;++j) {
           int slot = order[group.first+j];
-          assert(slot>=0 && slot<slots && ids[slot]==group.expert && !seen[slot]);
+          assert(slot>=0 && slot<slots && !seen[slot]);
+          assert((ids[slot]<0 ? 512 : ids[slot])==group.expert);
           seen[slot] = 1;
           ++next;
         }
       }
-      assert(next==slots-(slots>16));
-      for (int i=0;i<slots;++i) assert(seen[i]==(ids[i]>=0));
+      assert(next==slots);
     }
   }
 }
@@ -252,15 +326,18 @@ static void PrepareTest() {
 
 int main(int argc, char** argv) {
   bool real = argc==2 && std::string(argv[1])=="--native";
+  HeadOrder();
   ExactOrder();
   ActivationTest();
+  ReplayRoutes();
   GroupTest();
   PrepareTest();
   for (bool down : {false,true}) {
     for (int r : {1,2,3,4,5,6,7,8}) Experts(down,r,real,false);
     Experts(down,135,real,true);
+    Experts(down,277,real,true);
   }
-  for (int rows : {1,4,8,35}) {
+  for (int rows : {1,4,8,35,65}) {
     Dense(3072,256,rows,real);
     Dense(12288,72,rows,false);
   }

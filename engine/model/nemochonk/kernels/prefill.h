@@ -3,12 +3,15 @@
 #include "decode.h"
 
 namespace crucible::nemochonk::kernels {
-struct Tile { int expert, first, count; };
+// span coalesces up to four consecutive tiles of the same expert. Only
+// the first descriptor of a coalesced group carries a nonzero span.
+struct Tile { int expert, first, count, span; };
 
 // The last partial tile for each active expert wastes at most 15 rows.
 inline int TileBound(int slots) {
   if (slots<1 || slots>40960) return 0;
-  return (slots + 15*(slots<512 ? slots : 512))/16;
+  // The extra bucket holds padding, including IDs that changed during replay.
+  return (slots + 15*(slots<513 ? slots : 513))/16;
 }
 
 namespace linear {
@@ -16,27 +19,28 @@ namespace linear {
 // The permutation can change, but each slot writes directly to its original row.
 static __global__ void __launch_bounds__(512) GroupKernel(
     const int* ids, int slots, int bound, Tile* tasks, int* perm, int* ordinal) {
-  __shared__ int count[kExperts], start[kExperts], next, groups;
+  __shared__ int count[kExperts+1], start[kExperts+1], next, groups;
   const int t = threadIdx.x;
   count[t] = 0;
-  if (!t) next = groups = 0;
+  if (!t) next = groups = count[kExperts] = 0;
   __syncthreads();
   for (int i=t;i<slots;i+=kExperts) {
-    int id = ids[i];
-    if (unsigned(id)<kExperts) ordinal[i] = atomicAdd(count+id,1);
+    int id = unsigned(ids[i])<kExperts ? ids[i] : kExperts;
+    ordinal[i] = atomicAdd(count+id,1);
   }
   __syncthreads();
-  const int size = count[t];
-  if (size) {
-    int pos = start[t] = atomicAdd(&next,size);
+  for (int id=t;id<=kExperts;id+=kExperts) {
+    const int size = count[id];
+    if (!size) continue;
+    int pos = start[id] = atomicAdd(&next,size);
     int task = atomicAdd(&groups,(size+15)/16);
-    for (int j=0;j<size;j+=16) tasks[task++] = {t,pos+j,min(size-j,16)};
+    for (int j=0;j<size;j+=16) tasks[task++] = {id,pos+j,min(size-j,16),j%64 ? 0 : min(size-j,64)};
   }
   __syncthreads();
   for (int i=groups+t;i<bound;i+=kExperts) tasks[i] = {};
   for (int i=t;i<slots;i+=kExperts) {
-    int id = ids[i];
-    if (unsigned(id)<kExperts) perm[start[id]+ordinal[i]] = i;
+    int id = unsigned(ids[i])<kExperts ? ids[i] : kExperts;
+    perm[start[id]+ordinal[i]] = i;
   }
 }
 
@@ -83,6 +87,11 @@ __global__ void __launch_bounds__(kThreads) ExpertTiles(
     ExpertTable table, const Tile* tasks, const int* perm, const float* x, float* y, bool activate) {
   const Tile tile = tasks[blockIdx.y];
   if (!tile.count) return;
+  if (tile.expert==kExperts) {
+    for (int i=threadIdx.x;i<tile.count*128;i+=kThreads)
+      y[size_t(perm[tile.first+i/128])*N+blockIdx.x*128+i%128]=0;
+    return;
+  }
   const int lane = threadIdx.x & 31, r = lane & 15;
   const int col = (blockIdx.x*kWaves + (threadIdx.x>>5))*32 + r;
   const int slot = perm[tile.first + (r<tile.count ? r : 0)];
@@ -149,7 +158,7 @@ inline bool Overlap(const T* a, size_t n, const U* b, size_t m) {
 }  // namespace linear
 
 // Reuse the same tile plan for W1 and W2. Allocate TileBound(slots) descriptors
-// and two int[slots] arrays. Out-of-range IDs are padding: their outputs stay untouched.
+// and two int[slots] arrays. Out-of-range IDs are padding: both projections write zeros.
 inline hipError_t GroupRoutes(const int* ids, int slots, Tile* tiles, int* perm, int* ordinal,
                               hipStream_t stream) {
   const int bound = TileBound(slots);
