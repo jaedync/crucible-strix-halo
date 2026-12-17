@@ -578,6 +578,9 @@ fn numbered_shard(stem: &str) -> Option<(&str, usize, usize)> {
 }
 
 pub fn check_snapshot(dir: &Path) -> Result<(), String> {
+    if super::nemochonk::is_nano(dir) {
+        return super::nemochonk::check_snapshot(dir);
+    }
     let mut problems = Vec::new();
     if !nonempty(&dir.join("config.json")) && !nonempty(&dir.join("config.k8.json")) {
         problems.push("missing model config".into());

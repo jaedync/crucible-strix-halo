@@ -861,8 +861,24 @@ pub(crate) fn validate_with_recipe(
             ));
         }
     }
-    let (thinking, effort, preserve, effort_word) =
+    let (thinking, mut effort, preserve, effort_word) =
         thinking_controls_with(&controls, o.default_thinking, o.allow_numeric_reasoning_effort)?;
+    let nemochonk = o.call_form.as_deref() == Some("nemochonk");
+    if nemochonk && kind == "chat" {
+        // Generic effort normalization aliases high, xhigh and max. v15 treats high and max as
+        // distinct values, so validate both spellings in the request before choosing a default.
+        let kwargs = controls.get("chat_template_kwargs").and_then(Value::as_dict);
+        let explicit = controls.get("reasoning_effort").and_then(Value::as_str);
+        let nested = kwargs.and_then(|d| d.get("reasoning_effort")).and_then(Value::as_str);
+        if explicit.zip(nested).is_some_and(|(a, b)| a != b) {
+            return Err(ApiError::param("The two reasoning_effort values disagree.", "reasoning_effort"));
+        }
+        let word = explicit.or(nested).unwrap_or(if thinking { "high" } else { "low" });
+        if !matches!(word, "low" | "high" | "max") {
+            return Err(ApiError::param("NemoChonk reasoning_effort must be low, high, or max.", "reasoning_effort"));
+        }
+        effort = word.into();
+    }
     let output_preset = o.defaults.output_sampling_preset.as_str();
     let defaults = o.defaults.for_mode(thinking);
     let supplied =
@@ -926,11 +942,21 @@ pub(crate) fn validate_with_recipe(
     } else {
         None
     };
+    if nemochonk && draft_adapt == Some(1) {
+        return Err(ApiError::param("NemoChonk does not support adaptive drafting.", "draft_adapt"));
+    }
     if draft_adapt == Some(1) && draft_head != "64k" {
         return Err(ApiError::param("draft_adapt 1 requires the 64k head.", "draft_adapt"));
     }
     let stream = boolean(optional("stream").or(Some(&Value::Bool(false))), "stream")?;
     let budget = thinking_budget(&controls)?;
+    if nemochonk && budget.is_some() {
+        let kwargs = controls.get("chat_template_kwargs").and_then(Value::as_dict);
+        let field = std::iter::once(&controls).chain(kwargs).find_map(|source| {
+            BUDGET_FIELDS.into_iter().find(|key| source.get(*key).is_some_and(|v| !v.is_null()))
+        }).unwrap_or("max_thinking_tokens");
+        return Err(ApiError::param("NemoChonk uses reasoning_effort instead of a thinking token limit.", field));
+    }
     let token_ids = boolean(Some(get_or(body, "return_token_ids", &Value::Bool(false))), "return_token_ids")?;
     let empty = Value::Dict(Dict::new());
     let options = body.get("stream_options").filter(|v| !v.is_null()).unwrap_or(&empty);
@@ -987,6 +1013,9 @@ pub(crate) fn validate_with_recipe(
         }
     }
     let top = scoring_count(body, kind, count, temperature, stream)?;
+    if nemochonk && top != 0 {
+        return Err(ApiError::param("NemoChonk does not support logprobs.", "logprobs"));
+    }
     let mut constraint =
         crate::structured::constraint(body, kind, &tools, &choice, parallel, &o.format_field, o.call_form.as_deref())?;
     if constraint.is_some() && !o.structured {
@@ -1045,7 +1074,15 @@ pub(crate) fn validate_with_recipe(
     r.draft_head = draft_head;
     r.mtp_prefix = mtp_prefix;
     r.draft_adapt = draft_adapt;
-    r.render_tools = if o.structured || !o.render_strict { rendered_tools(&tools) } else { None };
+    r.render_tools = if nemochonk {
+        // Validation supplies a generic object schema for an omitted parameters field. Mistral v15
+        // renders it as {} instead. Retain the original definitions only for prompt rendering.
+        body.get("tools").and_then(Value::as_list).map(<[Value]>::to_vec)
+    } else if o.structured || !o.render_strict {
+        rendered_tools(&tools)
+    } else {
+        None
+    };
     r.tools = tools;
     r.tool_choice = choice;
     r.parallel_tool_calls = parallel;

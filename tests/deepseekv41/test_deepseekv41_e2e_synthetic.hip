@@ -84,7 +84,7 @@ static bool ExtractIntField(const std::string& json, const std::string& key, int
 
 int main(int argc, char** argv) {
   if (argc < 2) {
-    std::fprintf(stderr, "usage: %s <path/to/libcrucible_deepseekv41.so>\n", argv[0]);
+    std::fprintf(stderr, "usage: %s <path/to/libcrucible_deepseekv41.so> [--rexl3|--external-engram]\n", argv[0]);
     return 2;
   }
   const std::string so_path = argv[1];
@@ -96,11 +96,20 @@ int main(int argc, char** argv) {
 
   test_util::SyntheticCkptOptions opt;
   opt.use_exl3 = true;
+  if (argc == 3 && std::string_view(argv[2]) == "--rexl3") {
+    opt.rexl3 = opt.split_engram = true;
+    std::puts("  SAGE REXL3: block FP8, unsplit wo_a, mixed EXL3 and DSpark");
+  }
   opt.expert_k = 15;
   opt.shared_k = 2;
   opt.attn_k = 4;
   opt.wo_slice_k = 5;
   opt.head_k = 6;
+  if (argc == 3 && std::string_view(argv[2]) == "--external-engram") {
+    opt.external_engram = true;
+    opt.shared_k = opt.attn_k = 5;
+    std::puts("  External Engram: local shards, EXL3 K5 dense and wkv, mixed experts");
+  }
   opt.include_dspark = true;
   opt.include_engram = true;
   test_util::BuildSyntheticCheckpoint(base, opt);
@@ -206,6 +215,8 @@ int main(int argc, char** argv) {
       Dsv41GpuStateView cap_view(cap_st, stream);
       Dsv41PrefixSnapshot snap = Dsv41PrefixSnapshot::Capture(cap_view, true, false, exact_mode);
       CHECK(snap.Bytes() > 0u);
+      // Identical chunk boundaries isolate the restore from row-dependent fast arithmetic.
+      const auto continued = RunDsv41ForwardTu(*gpu_m.p, suffix, cap_st, false, exact_mode, stream);
 
       // Restore into a dirty state and verify continuation matches cold GPU prefill bit-for-bit in exact mode.
       Dsv41DeviceState dirty_st;
@@ -216,6 +227,7 @@ int main(int argc, char** argv) {
       snap.Restore(dirty_view);
       const std::vector<float> resumed_lg = RunDsv41ForwardTu(*gpu_m.p, suffix, dirty_st, false, exact_mode, stream);
       CHECK(resumed_lg.size() == cold_long.size());
+      CHECK(resumed_lg == continued);
       float snap_diff = 0.0f;
       int bit_mismatches = 0;
       for (size_t i = 0; i < cold_long.size(); ++i) {

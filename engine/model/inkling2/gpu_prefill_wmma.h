@@ -36,7 +36,7 @@ __global__ void __launch_bounds__(128) InklingAttnPrefillWmmaKernel(
     const float* __restrict__ gate_lin,
     int n_tokens, int pos0, int q_heads, int kv_heads, int rel_ext,
     int sliding_window, int kv_cap, bool is_full, bool bf16_act,
-    float* __restrict__ attn_gated_out) {
+    float* __restrict__ attn_gated_out, int chunk_pitch = 0) {
   constexpr int HD = 128;
   constexpr int BQ = 16;
   constexpr int BK = 32;
@@ -107,7 +107,7 @@ __global__ void __launch_bounds__(128) InklingAttnPrefillWmmaKernel(
         if (pk <= k_max) {
           const bool from_chunk = (k_chunk != nullptr) && (pk >= pos0);
           const size_t k_idx = from_chunk ? size_t(pk - pos0) : size_t(is_full ? pk : (pk % kv_cap));
-          const size_t base_off = k_idx * kv_dim + size_t(kvh) * HD + lane * 4;
+          const size_t base_off = k_idx * (from_chunk && chunk_pitch ? chunk_pitch : kv_dim) + size_t(kvh) * HD + lane * 4;
           const float4 kv = *reinterpret_cast<const float4*>((from_chunk ? k_chunk : kv_k) + base_off);
           const float4 vv = *reinterpret_cast<const float4*>((from_chunk ? v_chunk : kv_v) + base_off);
           kh4 = {(_Float16)kv.x, (_Float16)kv.y, (_Float16)kv.z, (_Float16)kv.w};
@@ -435,6 +435,12 @@ __global__ void __launch_bounds__(128) InklingAttnVerifySlotsWmmaKernel(
 // ---------------------------------------------------------------------------
 // Short prompts (<64 rows) and DFlash unembed (P=7) keep the 8 KiB LDS single-launch 32-row kernel.
 // Long prefill chunks (>=64 rows) pre-transform FP16 WHT-128 inputs once and run 128-row RM=8 WMMA (32 KiB LDS).
+// Adjacent WMMA rows share a wave. Flip bit 4 on odd rows so their stores hit
+// different banks. The four adjacent floats for LinOutLane stay together.
+__device__ __forceinline__ int WmmaOutColumn(int row, int col) {
+  return col ^ ((row & 1) << 4);
+}
+
 template <int RM>
 union Exl3WmmaSmem {
   _Float16 xs[RM * 16][128];
@@ -460,9 +466,9 @@ __device__ __forceinline__ void Exl3Wmma32Body(
   const int bo0 = o0 * 4, bo1 = o1 * 4, bo2 = o2 * 4;
   auto load_tile = [&](int a_idx, uint32_t& lw0, uint32_t& lw1, uint32_t& lw2) {
     const int so = a_idx * (T * 4);
-    lw0 = __builtin_amdgcn_raw_buffer_load_b32(rs, bo0, so, 4);
-    lw1 = __builtin_amdgcn_raw_buffer_load_b32(rs, bo1, so, 4);
-    if constexpr (K >= 5) lw2 = __builtin_amdgcn_raw_buffer_load_b32(rs, bo2, so, 4);
+    lw0 = __builtin_amdgcn_raw_buffer_load_b32(rs, bo0, so, 0);
+    lw1 = __builtin_amdgcn_raw_buffer_load_b32(rs, bo1, so, 0);
+    if constexpr (K >= 5) lw2 = __builtin_amdgcn_raw_buffer_load_b32(rs, bo2, so, 0);
     else lw2 = 0u;
   };
 
@@ -532,14 +538,15 @@ __device__ __forceinline__ void Exl3Wmma32Body(
     if (h == 1) __syncthreads();
 #pragma unroll
     for (int z = 0; z < 8; ++z) {
-      smem.out_tile[crucible::prefill::FragmentRow(z)][w * 16 + row16] = (h == 0) ? acc0[z] : acc1[z];
+      const int row = crucible::prefill::FragmentRow(z);
+      smem.out_tile[row][WmmaOutColumn(row, w * 16 + row16)] = (h == 0) ? acc0[z] : acc1[z];
     }
     __syncthreads();
     const int r_base = h * 16;
     const int n_h = min(16, rows - r_base);
     for (int r = w; r < n_h; r += 8) {
       float v[4];
-      crucible::LinOutLane(&smem.out_tile[r][lane * 4], sv_h, v);
+      crucible::LinOutLane(&smem.out_tile[r][WmmaOutColumn(r, lane * 4)], sv_h, v);
       float* d = dst + size_t(r_base + r) * O + oc0;
 #pragma unroll
       for (int i = 0; i < 4; ++i) d[i] = v[i];
@@ -608,23 +615,12 @@ __device__ __forceinline__ void Exl3WmmaBody(
   const int o1 = (o0 + 1 < T) ? (o0 + 1) : (o0 + 1 - T);
   const int o2 = (o0 + 2 < T) ? (o0 + 2) : (o0 + 2 - T);
   const uint32_t* tile_base = tiles + size_t(b_tile) * size_t(A) * size_t(T);
-  const __amdgpu_buffer_rsrc_t rs = crucible::StreamRsrc(tile_base, uint32_t(A) * uint32_t(T) * 4u);
-  const int bo0 = o0 * 4, bo1 = o1 * 4, bo2 = o2 * 4;
-  constexpr int kCache = (RM == 8) ? 0 : 4;
   auto load_tile = [&](int a_idx, uint32_t& lw0, uint32_t& lw1, uint32_t& lw2) {
-    if constexpr (kCache == 0) {
-      const uint32_t* tp = tile_base + size_t(a_idx) * size_t(T);
-      lw0 = tp[o0];
-      lw1 = tp[o1];
-      if constexpr (K >= 5) lw2 = tp[o2];
-      else lw2 = 0u;
-    } else {
-      const int so = a_idx * (T * 4);
-      lw0 = __builtin_amdgcn_raw_buffer_load_b32(rs, bo0, so, kCache);
-      lw1 = __builtin_amdgcn_raw_buffer_load_b32(rs, bo1, so, kCache);
-      if constexpr (K >= 5) lw2 = __builtin_amdgcn_raw_buffer_load_b32(rs, bo2, so, kCache);
-      else lw2 = 0u;
-    }
+    const uint32_t* tp = tile_base + size_t(a_idx) * size_t(T);
+    lw0 = tp[o0];
+    lw1 = tp[o1];
+    if constexpr (K >= 5) lw2 = tp[o2];
+    else lw2 = 0u;
   };
 
   typedef uint32_t U4 __attribute__((ext_vector_type(4)));
@@ -689,13 +685,14 @@ __device__ __forceinline__ void Exl3WmmaBody(
     if (h > 0) __syncthreads();
 #pragma unroll
     for (int z = 0; z < 8; ++z) {
-      smem.out_tile[crucible::prefill::FragmentRow(z)][w * 16 + row16] = acc[h][z];
+      const int row = crucible::prefill::FragmentRow(z);
+      smem.out_tile[row][WmmaOutColumn(row, w * 16 + row16)] = acc[h][z];
     }
     __syncthreads();
     const int n_h = min(16, rows - r_base);
     for (int r = w; r < n_h; r += 8) {
       float v[4];
-      crucible::LinOutLane(&smem.out_tile[r][lane * 4], sv_h, v);
+      crucible::LinOutLane(&smem.out_tile[r][WmmaOutColumn(r, lane * 4)], sv_h, v);
       float* d = dst + size_t(r_base + r) * O + oc0;
 #pragma unroll
       for (int i = 0; i < 4; ++i) d[i] = v[i];

@@ -440,7 +440,8 @@ __global__ void __launch_bounds__(256) InklingKvConvClipKernel(
     float* __restrict__ kv_k_dst, float* __restrict__ kv_v_dst,
     int n_tokens, int pos_arg, const int* __restrict__ pos_dev, int kv_heads, int head_dim, int hidden, int sconv_k,
     int kv_cap, bool is_full, bool write_linear_chunk, float qk_l2_clip, float eps, bool bf16_act,
-    float* __restrict__ stage_conv_k = nullptr, float* __restrict__ stage_conv_v = nullptr) {
+    float* __restrict__ stage_conv_k = nullptr, float* __restrict__ stage_conv_v = nullptr,
+    int chunk_pitch = 0) {
   const int pos0 = DevicePosition(pos_arg, pos_dev);
   const int h = blockIdx.x;
   const int t = blockIdx.y;
@@ -535,8 +536,9 @@ __global__ void __launch_bounds__(256) InklingKvConvClipKernel(
     const float v_inv = rsqrtf(v_sq / float(head_dim) + eps);
     const int pos = pos0 + t;
     const int idx = write_linear_chunk ? t : (is_full ? pos : (pos % kv_cap));
-    kv_k_dst[size_t(idx) * size_t(kv_dim) + size_t(c)] = DevMaybeBf16(kval * k_mult, bf16_act);
-    kv_v_dst[size_t(idx) * size_t(kv_dim) + size_t(c)] = DevMaybeBf16(vval * v_inv, bf16_act);
+    const int pitch = write_linear_chunk && chunk_pitch ? chunk_pitch : kv_dim;
+    kv_k_dst[size_t(idx) * pitch + c] = DevMaybeBf16(kval * k_mult, bf16_act);
+    kv_v_dst[size_t(idx) * pitch + c] = DevMaybeBf16(vval * v_inv, bf16_act);
   }
 }
 
@@ -547,14 +549,14 @@ __global__ void __launch_bounds__(256) InklingKvConvClipKernel(
 __global__ void __launch_bounds__(256) InklingCommitSwaChunkKernel(
     const float* __restrict__ k_chunk, const float* __restrict__ v_chunk,
     float* __restrict__ kv_k_cache, float* __restrict__ kv_v_cache,
-    int pos_arg, const int* __restrict__ pos_dev, int start_t, int keep, int kv_dim, int kv_cap) {
+    int pos_arg, const int* __restrict__ pos_dev, int start_t, int keep, int kv_dim, int kv_cap, int chunk_pitch = 0) {
   const int pos0 = DevicePosition(pos_arg, pos_dev);
   const int c = blockIdx.x * 256 + threadIdx.x;
   const int off = blockIdx.y;
   if (c >= kv_dim || off >= keep) return;
   const int t = start_t + off;
   const int ring_idx = (pos0 + t) % kv_cap;
-  const size_t src = size_t(t) * size_t(kv_dim) + size_t(c);
+  const size_t src = size_t(t) * (chunk_pitch ? chunk_pitch : kv_dim) + c;
   const size_t dst = size_t(ring_idx) * size_t(kv_dim) + size_t(c);
   kv_k_cache[dst] = k_chunk[src];
   kv_v_cache[dst] = v_chunk[src];

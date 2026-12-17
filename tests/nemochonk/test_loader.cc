@@ -1,0 +1,107 @@
+#include "../../engine/model/nemochonk/weights.h"
+#include <cassert>
+#include <iostream>
+#include <filesystem>
+#include <fstream>
+
+using namespace crucible::nemochonk;
+
+template<class F> void rejects(F f) {
+  try { f(); } catch (const std::runtime_error&) { return; }
+  assert(false && "accepted invalid checkpoint");
+}
+
+void StreamFixture() {
+  namespace fs = std::filesystem;
+  char pattern[] = "nemo-shards-XXXXXX";
+  assert(mkdtemp(pattern));
+  const std::string root = pattern;
+  Layout schema;
+  Index index;
+  for (int i=0;i<4;++i) {
+    std::string name = "x" + std::to_string(i);
+    auto header = "{\"" + name + R"(":{"shape":[17],"dtype":"U8","data_offsets":[0,17]}})";
+    uint64_t length = header.size();
+    std::ofstream out(root+"/"+Shard(i),std::ios::binary);
+    out.write(reinterpret_cast<const char*>(&length),sizeof(length));
+    out << header << std::string(17,char('a'+i));
+    assert(out.good());
+    schema.emplace(name, Tensor{"U8",{17},i!=2});
+    index.emplace(name,i);
+  }
+  for (size_t block : {1,4,7,16,17,32}) {
+    std::array<size_t,4> ends{};
+    Stream(root,schema,index,[&](const std::string& name, size_t offset, const uint8_t* src, size_t n) {
+      int i = index.at(name), open = 0;
+      for (const auto& fd : fs::directory_iterator("/proc/self/fd")) {
+        std::error_code ec;
+        if (fs::read_symlink(fd,ec).parent_path() == fs::absolute(root)) ++open;
+      }
+      assert(open == 1 && n && n <= block && offset == ends[i]);
+      for (size_t j=0;j<n;++j) assert(src[j] == 'a'+i);
+      ends[i] += n;
+    },block);
+    assert((ends == std::array<size_t,4>{17,17,0,17}));
+  }
+  auto sink = [](const auto&...) { assert(false); };
+  rejects([&] { Stream(root,schema,index,sink,kStage+1); });
+  index.at("x0") = 1;
+  rejects([&] { Stream(root,schema,index,sink,32); });
+  for (int i=0;i<4;++i) fs::remove(root+"/"+Shard(i));
+  fs::remove(root);
+}
+
+int main(int argc, char** argv) {
+  StreamFixture();
+  assert(Reservation(1048576) == 66966697216ULL);
+  rejects([] { Reservation(0); });
+  rejects([] { Reservation(1048577); });
+  uint8_t scale = 255;
+  rejects([&] { CheckScales("w1.weight_scale", &scale, 1); });
+  float invalid = .7f;
+  rejects([&] { CheckScales("wk.qscale_weight", reinterpret_cast<uint8_t*>(&invalid), 4); });
+  const auto schema = Schema();
+  assert(schema.size() == 60861);
+  assert(schema.contains("layers.5.experts.511.w1.weight_scale"));
+  assert(!schema.contains("layers.6.gate.weight"));
+  assert(schema.at("layers.71.ffn.ffn.w1.weight").shape[0] == 12288);
+  assert(schema.at("mtp_layers.0.attention.indexer.wq_b.qscale_weight").dtype == "F32");
+  assert(schema.at("layers.0.attention.wk.weight").shape[0] == 9216);
+  uint64_t total = 0, resident = 0;
+  for (const auto& [key, t] : schema) {
+    total += t.Bytes();
+    if (t.resident) resident += Aligned(t.Bytes());
+  }
+  assert(total == 63283851710ULL && resident == 59944695040ULL);
+  const std::string good = R"({"x":{"shape":[2],"dtype":"BF16","data_offsets":[0,4]}})";
+  const Layout small{{"x", {"BF16", {2}}}};
+  assert(ParseNemoHeader(good, small, 4).size() == 1);
+  for (auto [before, after] : {std::pair{"[2]", "[3]"}, {"BF16", "F32"}, {"[0,4]", "[1,5]"},
+                               {"[2]", "[18446744073709551615]"}, {"[2]", "[2],\"shape\":[2]"}, {"[0,4]", "[0,3]"}}) {
+    auto bad = good;
+    bad.replace(bad.find(before), std::strlen(before), after);
+    rejects([&] { ParseNemoHeader(bad, small, 4); });
+  }
+  rejects([&] { ParseNemoHeader(good, small, 5); });
+  rejects([&] { ParseNemoHeader(good.substr(0, good.size()-1) + "," + good.substr(1), small, 4); });
+  rejects([&] { ParseIndex(R"({"weight_map":{"x":"../x"}})", small); });
+  rejects([&] { ValidateParams(R"({"dim":3072,"dim":4})"); });
+  if (argc == 2) {
+    const std::string root = argv[1];
+    auto params = ReadText(root + "/params.json");
+    ValidateParams(params);
+    params.replace(params.find("megatron"),8,"eagle");
+    rejects([&] { ValidateParams(params); });
+    const auto index = ParseIndex(ReadText(root + "/consolidated.safetensors.index.json"), schema);
+    const uint64_t sizes[] = {19996504714ULL,19976059410ULL,19996831516ULL,3314456070ULL};
+    size_t count = 0;
+    for (int i = 0; i < 4; ++i) {
+      File f(root + "/shard" + std::to_string(i+1) + ".head");
+      auto entries = ParseNemoHeader(f.Header(), schema, sizes[i]);
+      for (const auto& e : entries) assert(index.at(e.name) == i);
+      count += entries.size();
+    }
+    assert(count == schema.size());
+    std::cout << count << " pinned tensors verified\n";
+  }
+}

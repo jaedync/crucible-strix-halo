@@ -78,7 +78,7 @@ class OnboardingCatalogTest(unittest.TestCase):
             )
             for m in packs.CATALOG
         ]
-        self.assertGreaterEqual(len(py_entries), 12)
+        self.assertGreaterEqual(len(py_entries), 13)
         self.assertEqual(py_entries, rust_entries)
         self.assertEqual(set(packs.PACKS.keys()), {"4.05", "3.05", "4.18"})
         self.assertEqual(packs.resolve_catalog("QWEN4").alias, "qwen4")
@@ -92,7 +92,7 @@ class OnboardingCatalogTest(unittest.TestCase):
         text = "\n".join(lines)
         self.assertNotIn("\u2014", text)
         self.assertNotIn("\u2013", text)
-        for alias in ("qwen4", "flash-next", "inkling2", "glm5", "deepseek"):
+        for alias in ("qwen4", "flash-next", "nemochonk", "inkling2", "glm5", "deepseek"):
             self.assertIn(alias, text)
 
         json_lines = []
@@ -103,6 +103,10 @@ class OnboardingCatalogTest(unittest.TestCase):
         self.assertEqual(len(data["models"]), len(packs.CATALOG))
         aliases = [m["alias"] for m in data["models"]]
         self.assertEqual(aliases, [m.alias for m in packs.CATALOG])
+        nemo = data["models"][aliases.index("nemochonk")]
+        self.assertEqual(nemo["family"], "nemochonk")
+        self.assertEqual(nemo["revision"], "9cd610c3f4de49ebdaed5ca745acee74757713d6")
+        self.assertIn(f"{nemo['repo']}@{nemo['revision']}", text)
 
 
 if __name__ == "__main__":

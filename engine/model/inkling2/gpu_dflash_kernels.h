@@ -57,7 +57,7 @@ __global__ void __launch_bounds__(256) DFlashBf16LinearKernel(const float* __res
   const __amdgpu_buffer_rsrc_t wr_rsrc =
       __builtin_amdgcn_make_buffer_rsrc(const_cast<uint16_t*>(wr), short(0), in_dim * 2, 0x31004000);
   for (int i = lane * 8; i < in_dim; i += 256) {
-    const U32x4 raw = __builtin_amdgcn_raw_buffer_load_b128(wr_rsrc, uint32_t(i) * 2u, 0, 4);
+    const U32x4 raw = __builtin_amdgcn_raw_buffer_load_b128(wr_rsrc, uint32_t(i) * 2u, 0, 0);
     const uint4 u = make_uint4(raw[0], raw[1], raw[2], raw[3]);
     float wv[8];
     wv[0] = __uint_as_float(u.x << 16); wv[1] = __uint_as_float(u.x & 0xFFFF0000u);
@@ -547,12 +547,12 @@ __global__ void __launch_bounds__(256) DFlashWmmaKernel(
   F8 acc[RM] = {};
   const int k0 = 16 * wave;
   if (k0 < in_dim) {
-    U32x4 packed = __builtin_amdgcn_raw_buffer_load_b128(w_rsrc, w_row_off + uint32_t(k0 + half * 8) * 2u, 0, 4);
+    U32x4 packed = __builtin_amdgcn_raw_buffer_load_b128(w_rsrc, w_row_off + uint32_t(k0 + half * 8) * 2u, 0, 0);
     for (int k = k0; k < in_dim; k += 128) {
       const U32x4 cur_w = packed;
       const int k_next = k + 128;
       if (k_next < in_dim) {
-        packed = __builtin_amdgcn_raw_buffer_load_b128(w_rsrc, w_row_off + uint32_t(k_next + half * 8) * 2u, 0, 4);
+        packed = __builtin_amdgcn_raw_buffer_load_b128(w_rsrc, w_row_off + uint32_t(k_next + half * 8) * 2u, 0, 0);
       }
       B16 b = {};
       const uint32_t words[] = {cur_w[0], cur_w[1], cur_w[2], cur_w[3]};

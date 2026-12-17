@@ -18,6 +18,7 @@ pub mod mtp_fetch;
 pub mod native;
 pub mod native_backend;
 pub mod native_tokenizer;
+pub mod nemochonk;
 pub mod options;
 pub mod plugin_link;
 pub mod rocm_setup;

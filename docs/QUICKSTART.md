@@ -15,7 +15,7 @@ n-gram table are options at the end.
 | Machine | Ryzen AI Max+ 395 with Radeon 8060S (gfx1151) and 128 GB of memory. A 96 GB machine (88 GiB to 120 GiB) runs the 3.05 pack with 2 sessions of 262,144 tokens. Other machines are not supported. |
 | Download | About 107 GB (the 4.05 pack). The 3.05 pack is about 85 GB, the 4.18 pack about 122 GB. |
 | Disk | About 110 GB for the pack (90 GB for 3.05, 125 GB for 4.18), plus up to 200 GiB (215 GB) for the conversation cache. Use an SSD. |
-| Time | One command: the pack download, plus about 1 to 2 minutes (it downloads the server and five plugins). Steps 3 to 6 by hand: the download, plus a source build with ROCm 10.2+. |
+| Time | One command: the pack download, plus about 1 to 2 minutes (it downloads the server and six plugins). Steps 3 to 6 by hand: the download, plus a source build with ROCm 10.2+. |
 
 ## One command
 
@@ -116,7 +116,7 @@ build/crucible serve qwen4       # serve by short alias, local path, or owner/re
 build/crucible setup             # guided host check (GTT, NVMe temp, ROCm, TMPDIR) and model picker
 ```
 
-- **Curated aliases:** `qwen4`, `qwen4-hq`, `qwen4-5.05`, `flash-next`, `flash-next-96g`, `flash-next-4.18`, `inkling2`, `inkling2-5.10`, `glm5`, `glm5-2.60`, `deepseek`, and `deepseek-1017`. `./crucible models` prints the same catalog from a source checkout.
+- **Curated aliases:** `qwen4`, `qwen4-hq`, `qwen4-5.05`, `flash-next`, `flash-next-96g`, `flash-next-4.18`, `nemochonk`, `inkling2`, `inkling2-5.10`, `glm5`, `glm5-2.60`, `deepseek`, and `deepseek-1017`. `./crucible models` prints the same catalog from a source checkout.
 - **Download controls:** `build/crucible pull` shows a single-line TTY progress bar (about 4 Hz) with file size, MB/s, ETA, and total percent. Piped or non-TTY output prints clean newline summaries with zero control codes. Pass `--limit-rate <MB/s>` to cap bandwidth. Before any download starts, Crucible checks remaining bytes plus a 16 GiB SSD safety reserve (`--force-space` overrides the reserve).
 - **Guided setup:** `build/crucible setup` checks GPU GTT capacity, NVMe temperature, ROCm runtime, and `TMPDIR`. It filters the model picker to host RAM, prints safe defaults, and offers immediate launch. Pass `--check`, `--dry-run`, `--offline`, or `--model <alias>` for non-interactive runs.
 - **Automatic SSD spillover and thermal protection:** On batched Qwen4 MoE and Flash-Next runs, Crucible enables `~/.cache/crucible/states` automatically when no opt-out or YaRN switch is set. It uses only a local non-tmpfs, non-ZFS volume with at least 48 GiB free. It caps the cache at `min(64 GiB, 25% of free space)` and keeps the 300 GiB/day wear guard active. Pass `--no-state-dir` to keep KV states in memory only. If the backing NVMe controller reaches 73 C, the engine pauses new background KV spills. Reads of cached states continue until the drive cools below 73 C.
@@ -261,7 +261,7 @@ Fallback: if `make` stops with `argument facts drift` (another ROCm build), run 
 **Check:**
 
 ```sh
-test -x build/engine/crucible && build/crucible --version   # expect: crucible 0.45.1 or newer
+test -x build/engine/crucible && build/crucible --version   # expect: crucible 0.46.0 or newer
 ```
 
 ## Step 5: download the 4.05 pack

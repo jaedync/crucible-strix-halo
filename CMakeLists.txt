@@ -254,6 +254,37 @@ target_link_libraries(deepseekv41_vision_test PRIVATE crucible_host crucible_con
 target_compile_options(deepseekv41_vision_test PRIVATE -O2 -UNDEBUG)
 add_test(NAME deepseekv41_vision_test COMMAND deepseekv41_vision_test)
 
+# v0.45.2 aliased workspace layout and live-range disjointness proof (arena_plan.h).
+add_executable(deepseekv41_arena_aliasing_test tests/deepseekv41/test_deepseekv41_arena_aliasing.cc)
+target_include_directories(deepseekv41_arena_aliasing_test PRIVATE "${CMAKE_SOURCE_DIR}")
+target_compile_options(deepseekv41_arena_aliasing_test PRIVATE -O2 -UNDEBUG)
+add_test(NAME deepseekv41_arena_aliasing_test COMMAND deepseekv41_arena_aliasing_test)
+
+# v0.45.2 prefill dispatch rules (prefill_policy.h).
+add_executable(deepseekv41_prefill_policy_test tests/deepseekv41/test_deepseekv41_prefill_policy.cc)
+target_include_directories(deepseekv41_prefill_policy_test PRIVATE "${CMAKE_SOURCE_DIR}")
+target_compile_options(deepseekv41_prefill_policy_test PRIVATE -O2 -UNDEBUG)
+add_test(NAME deepseekv41_prefill_policy_test COMMAND deepseekv41_prefill_policy_test)
+
+# v0.45.2 fused HC bitwise-order proof (hc_fused_math.h).
+add_executable(deepseekv41_hc_fused_host_test tests/deepseekv41/test_deepseekv41_hc_fused_host.cc)
+target_include_directories(deepseekv41_hc_fused_host_test PRIVATE "${CMAKE_SOURCE_DIR}")
+target_compile_options(deepseekv41_hc_fused_host_test PRIVATE -O2 -UNDEBUG)
+add_test(NAME deepseekv41_hc_fused_host_test COMMAND deepseekv41_hc_fused_host_test)
+
+# v0.45.2 WMMA router error bound and top-6 parity emulation (router_wmma.h).
+add_executable(deepseekv41_router_wmma_host_test tests/deepseekv41/test_deepseekv41_router_wmma_host.cc)
+target_include_directories(deepseekv41_router_wmma_host_test PRIVATE "${CMAKE_SOURCE_DIR}")
+target_link_libraries(deepseekv41_router_wmma_host_test PRIVATE Threads::Threads)
+target_compile_options(deepseekv41_router_wmma_host_test PRIVATE -O2 -UNDEBUG)
+add_test(NAME deepseekv41_router_wmma_host_test COMMAND deepseekv41_router_wmma_host_test)
+
+# v0.45.2 Wht128 iu4 Lightning Indexer packing, budget, fallback, and recall checks (indexer_iu4.h).
+add_executable(deepseekv41_indexer_iu4_host_test tests/deepseekv41/test_deepseekv41_indexer_iu4_host.cc)
+target_include_directories(deepseekv41_indexer_iu4_host_test PRIVATE "${CMAKE_SOURCE_DIR}")
+target_compile_options(deepseekv41_indexer_iu4_host_test PRIVATE -O2 -UNDEBUG)
+add_test(NAME deepseekv41_indexer_iu4_host_test COMMAND deepseekv41_indexer_iu4_host_test)
+
 add_executable(deepseekv41_parity_driver tests/deepseekv41/deepseekv41_parity_driver.cc)
 target_include_directories(deepseekv41_parity_driver PRIVATE "${CMAKE_SOURCE_DIR}")
 target_link_libraries(deepseekv41_parity_driver PRIVATE crucible_host Threads::Threads)
@@ -366,7 +397,7 @@ function(add_hip_tu TARGET_NAME SRC_REL OUT_OBJ_VAR)
             -I${ROCM_PATH}/include
             -DMODULAR_BUILD=1
             -MMD -MP -MF "${DEP_PATH}"
-            -c "${SRC_ABS}" -o "${OBJ_PATH}"
+            ${ARGN} -c "${SRC_ABS}" -o "${OBJ_PATH}"
     DEPFILE "${DEP_PATH}"
     DEPENDS "${SRC_ABS}"
     COMMENT "HIP (${GPU_ARCH}, no-rdc) ${SRC_REL}"
@@ -852,3 +883,136 @@ add_custom_command(
   COMMAND_EXPAND_LISTS
 )
 add_custom_target(test_deepseekv41_batched_gpu DEPENDS "${TEST_DEEPSEEKV41_BATCHED_GPU_BIN}")
+
+# NemoChonk uses the same forward and session code in the CPU oracle and the HIP plugin.
+add_library(nemochonk_entry OBJECT engine/ffi/plugin_v1.cc engine/ffi/nemochonk_serve.cc)
+target_compile_options(nemochonk_entry PRIVATE -O2 -fPIC -fvisibility=hidden)
+target_compile_definitions(nemochonk_entry PRIVATE CRUCIBLE_PLUGIN_FAMILY="nemochonk")
+set(NEMO_MAP "${CMAKE_SOURCE_DIR}/engine/ffi/plugin_v1.map")
+add_library(crucible_plugin_nemochonk_host SHARED engine/ffi/nemochonk_backend.cc
+  $<TARGET_OBJECTS:nemochonk_entry> $<TARGET_OBJECTS:crucible_c_api>)
+target_compile_options(crucible_plugin_nemochonk_host PRIVATE -O2 -fvisibility=hidden)
+target_link_libraries(crucible_plugin_nemochonk_host PRIVATE crucible_host Threads::Threads)
+target_link_options(crucible_plugin_nemochonk_host PRIVATE "-Wl,--version-script=${NEMO_MAP}")
+set_target_properties(crucible_plugin_nemochonk_host PROPERTIES OUTPUT_NAME crucible_nemochonk_host
+  LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib" LINK_DEPENDS "${NEMO_MAP}")
+
+add_hip_tu(nemochonk_backend engine/ffi/nemochonk_backend.cc NEMO_FORWARD -x hip)
+set(NEMO_OBJECTS "")
+set(NEMO_GPU_TESTS "")
+foreach(op IN ITEMS linear gdp dsa ops parity g64 kld)
+  set(obj "")
+  if(op STREQUAL "parity")
+    set(obj ${NEMO_OBJECTS})
+    add_hip_tu(nemochonk_parity_check tests/nemochonk/parity.cc test_obj -x hip)
+  elseif(op STREQUAL "g64")
+    add_hip_tu(nemochonk_g64_check tests/nemochonk/kernel_g64.hip test_obj)
+  else()
+    add_hip_tu(nemochonk_${op}_check tests/nemochonk/test_${op}.hip test_obj)
+  endif()
+  if(op MATCHES "^(linear|gdp|dsa)$")
+    add_hip_tu(nemochonk_${op} engine/model/nemochonk/${op}.hip obj)
+    list(APPEND NEMO_OBJECTS "${obj}")
+  endif()
+  set(check "${CMAKE_BINARY_DIR}/bin/nemochonk_${op}_gpu")
+  add_custom_command(OUTPUT "${check}"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/bin"
+    COMMAND "${HIPCC}" --offload-arch=${GPU_ARCH} --rocm-path=${ROCM_PATH}
+            "${test_obj}" ${obj} ${CRUCIBLE_LINK_RPATH} -o "${check}"
+    DEPENDS "${test_obj}" ${obj} VERBATIM)
+  list(APPEND NEMO_GPU_TESTS "${check}")
+endforeach()
+add_custom_target(nemochonk_gpu_tests DEPENDS ${NEMO_GPU_TESTS})
+# The scalar HIP operators above are parity controls. Only the fused TU runs in the plugin.
+set(NEMO_OBJECTS "${NEMO_FORWARD}")
+set(NEMO_SO "${CMAKE_BINARY_DIR}/lib/libcrucible_nemochonk.so")
+add_custom_command(OUTPUT "${NEMO_SO}"
+  COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/lib"
+  COMMAND "${HIPCC}" -shared -fPIC --offload-arch=${GPU_ARCH} --rocm-path=${ROCM_PATH}
+          $<TARGET_OBJECTS:nemochonk_entry> $<TARGET_OBJECTS:crucible_c_api> ${NEMO_OBJECTS}
+          "$<TARGET_FILE:crucible_host>" "-Wl,--version-script=${NEMO_MAP}" -Wl,-z,defs
+          ${CRUCIBLE_LINK_RPATH} -pthread -o "${NEMO_SO}"
+  DEPENDS nemochonk_entry crucible_c_api crucible_host "${NEMO_MAP}" ${NEMO_OBJECTS}
+          $<TARGET_OBJECTS:nemochonk_entry> $<TARGET_OBJECTS:crucible_c_api>
+  COMMAND_EXPAND_LISTS VERBATIM)
+add_custom_target(crucible_plugin_nemochonk DEPENDS "${NEMO_SO}")
+
+# Exercise the private C ABI without adding exports to the shared object.
+add_library(nemochonk_rollback_driver OBJECT EXCLUDE_FROM_ALL tests/nemochonk/test_rollback.cc)
+set(NEMO_ROLLBACK "${CMAKE_BINARY_DIR}/bin/nemochonk_rollback_gpu")
+add_custom_command(OUTPUT "${NEMO_ROLLBACK}"
+  COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/bin"
+  COMMAND "${HIPCC}" --offload-arch=${GPU_ARCH} --rocm-path=${ROCM_PATH}
+          $<TARGET_OBJECTS:nemochonk_rollback_driver> $<TARGET_OBJECTS:nemochonk_entry>
+          $<TARGET_OBJECTS:crucible_c_api> ${NEMO_OBJECTS} "$<TARGET_FILE:crucible_host>"
+          ${CRUCIBLE_LINK_RPATH} -pthread -o "${NEMO_ROLLBACK}"
+  DEPENDS nemochonk_rollback_driver nemochonk_entry crucible_c_api crucible_host ${NEMO_OBJECTS}
+          $<TARGET_OBJECTS:nemochonk_rollback_driver> $<TARGET_OBJECTS:nemochonk_entry>
+          $<TARGET_OBJECTS:crucible_c_api>
+  COMMAND_EXPAND_LISTS VERBATIM)
+add_custom_target(nemochonk_rollback_gpu DEPENDS "${NEMO_ROLLBACK}")
+
+foreach(unit IN ITEMS loader ops session plugin linear gdp dsa serve)
+  set(check nemochonk_${unit}_test)
+  add_executable(${check} tests/nemochonk/test_${unit}.cc)
+  target_compile_options(${check} PRIVATE -UNDEBUG)
+  target_include_directories(${check} PRIVATE "${CMAKE_SOURCE_DIR}")
+  target_link_libraries(${check} PRIVATE crucible_host Threads::Threads ${CMAKE_DL_LIBS})
+  if(unit STREQUAL "plugin")
+    add_dependencies(${check} crucible_plugin_nemochonk_host)
+    add_test(NAME ${check} COMMAND ${check} $<TARGET_FILE:crucible_plugin_nemochonk_host>)
+  else()
+    if(unit STREQUAL "serve")
+      target_sources(${check} PRIVATE engine/ffi/nemochonk_serve.cc)
+    endif()
+    add_test(NAME ${check} COMMAND ${check})
+  endif()
+endforeach()
+
+# ---------------------------------------------------------------------------
+# 9. Crucible v0.45.2 Wave32 BF16 Huffman-in-LDS & gfx1151 Silicon Suite
+# ---------------------------------------------------------------------------
+add_executable(huffman_bf16_codec_test tests/huffman_bf16_codec_test.cpp)
+target_include_directories(huffman_bf16_codec_test PRIVATE "${CMAKE_SOURCE_DIR}")
+target_link_libraries(huffman_bf16_codec_test PRIVATE Threads::Threads)
+add_test(NAME huffman_bf16_codec_test COMMAND huffman_bf16_codec_test)
+
+add_executable(stride_mall_v0452_test tests/stride_mall_v0452_test.cpp)
+target_include_directories(stride_mall_v0452_test PRIVATE "${CMAKE_SOURCE_DIR}")
+add_test(NAME stride_mall_v0452_test COMMAND stride_mall_v0452_test)
+
+add_hip_tu(test_huffman_silicon_v0452_gpu_obj tests/test_huffman_silicon_v0452_gpu.hip TEST_HUFFMAN_SILICON_V0452_OBJ)
+set(TEST_HUFFMAN_SILICON_V0452_BIN "${CMAKE_BINARY_DIR}/bin/test_huffman_silicon_v0452_gpu")
+add_custom_command(
+  OUTPUT "${TEST_HUFFMAN_SILICON_V0452_BIN}"
+  COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/bin"
+  COMMAND "${HIPCC}" --offload-arch=${GPU_ARCH} --rocm-path=${ROCM_PATH}
+          "${TEST_HUFFMAN_SILICON_V0452_OBJ}"
+          ${CRUCIBLE_LINK_RPATH} -pthread
+          -o "${TEST_HUFFMAN_SILICON_V0452_BIN}"
+  DEPENDS test_huffman_silicon_v0452_gpu_obj "${TEST_HUFFMAN_SILICON_V0452_OBJ}"
+  COMMENT "LINK ${TEST_HUFFMAN_SILICON_V0452_BIN}"
+  COMMAND_EXPAND_LISTS
+)
+add_custom_target(test_huffman_silicon_v0452_gpu DEPENDS "${TEST_HUFFMAN_SILICON_V0452_BIN}")
+
+# v0.45.2 prefill sprint GPU parity binary (built offline, run on the GPU host in default and CRUCIBLE_EXACT=1).
+add_hip_tu(test_deepseekv41_prefill_v0452_gpu_obj tests/deepseekv41/test_deepseekv41_prefill_v0452_gpu.hip TEST_DSV41_PREFILL_V0452_GPU_OBJ)
+set(TEST_DEEPSEEKV41_PREFILL_V0452_GPU_BIN "${CMAKE_BINARY_DIR}/bin/test_deepseekv41_prefill_v0452_gpu")
+add_custom_command(
+  OUTPUT "${TEST_DEEPSEEKV41_PREFILL_V0452_GPU_BIN}"
+  COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/bin"
+  COMMAND "${HIPCC}" --offload-arch=${GPU_ARCH} --rocm-path=${ROCM_PATH}
+          "${TEST_DSV41_PREFILL_V0452_GPU_OBJ}"
+          "${DEEPSEEKV41_VISION_KERNELS_OBJ}"
+          -Wl,--start-group
+          "$<TARGET_FILE:crucible_host>"
+          -Wl,--end-group
+          ${CRUCIBLE_LINK_RPATH} -ldl -pthread
+          -o "${TEST_DEEPSEEKV41_PREFILL_V0452_GPU_BIN}"
+  DEPENDS test_deepseekv41_prefill_v0452_gpu_obj crucible_deepseekv41_vision_kernels crucible_host
+          "${TEST_DSV41_PREFILL_V0452_GPU_OBJ}" "${DEEPSEEKV41_VISION_KERNELS_OBJ}"
+  COMMENT "LINK ${TEST_DEEPSEEKV41_PREFILL_V0452_GPU_BIN}"
+  COMMAND_EXPAND_LISTS
+)
+add_custom_target(test_deepseekv41_prefill_v0452_gpu DEPENDS "${TEST_DEEPSEEKV41_PREFILL_V0452_GPU_BIN}")

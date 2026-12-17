@@ -1,0 +1,171 @@
+# NemoChonk Nano: text inference contract
+
+The target is [NemoChonk-Nano-95B-A7B-Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/tree/9cd610c3f4de49ebdaed5ca745acee74757713d6).
+This document specifies the checkpoint and the reference operations. In `v0.46.0`, the default `gfx1151` GPU path packs trunk linears as `Q8_G64` at load time, uses a `Q4_G64` draft head for `Propose` only (verified against full `Q8_G64`), and keeps routed experts in native `MXFP4`; `CRUCIBLE_EXACT=1` keeps the original `MXFP8` and BF16 projections.
+
+Sources: [Mistral's inference code](https://github.com/mistral/Mistral5-NemoChonk-Preview/tree/16916ca8d880553d3fa46e40715654c1b6d2f2c3/vllm/models/mistral/mistral_large5/nvidia),
+its `common/layer_pattern.py` and `transformers_utils/configs/mistral.py`, and
+[mistral-common 1.13.1](https://pypi.org/project/mistral-common/1.13.1/), specifically `InstructTokenizerV15` and its base classes.
+
+## On disk
+
+The pinned revision has `params.json`, `tekken.json` and `consolidated.safetensors.index.json`.
+The index maps 60,861 names to four files. The following lengths exclude the eight-byte little-endian prefix.
+
+| Shard | JSON bytes | Payload bytes | U8 | BF16 | F32 |
+|---|---:|---:|---:|---:|---:|
+| 1 | 2,132,120 | 19,996,504,714 | 18,700 | 444 | 141 |
+| 2 | 2,489,560 | 19,976,059,410 | 22,260 | 318 | 0 |
+| 3 | 1,880,672 | 19,996,831,516 | 16,408 | 554 | 0 |
+| 4 | 228,448 | 3,314,456,070 | 2,024 | 12 | 0 |
+
+The complete name and shape specification is executable: [schema.h](../engine/model/nemochonk/schema.h).
+The loader checks each name, type, dimension and byte interval. The index cannot select other filenames.
+The server and direct plugin both require the pinned `params.json` bytes. Changing the MTP norm strategy changes inference without changing any tensor shape.
+Each data block starts at byte `8 + header_length`. The transfer buffer holds at most 64 MiB.
+The loader opens one shard at a time. It checks the vision tensors and skips their payloads.
+A future image encoder can supply projected input vectors before the three embedding copies. The plugin ABI stays at v1.
+
+The 72 symbols in `hybrid_layer_pattern` describe 40 mixers and 32 feed-forward operations.
+Use zero-based symbol positions as `layers.i.` prefixes. An `E` uses the preceding mixer's position, not its own.
+The four dense operations use positions 1, 3, 69 and 71.
+The eight `*` mixers use 5, 12, 21, 30, 39, 48, 57 and 64. Each has its own full indexer.
+The other 32 mixers use GDP. Read all matrix shapes as [output, input].
+
+| Relative name | Shape and storage |
+|---|---|
+| `tok_embeddings.weight`, `output.weight` | Separate BF16 [262144,3072] matrices |
+| `norm.weight`, `attention_norm.weight`, `ffn_norm.weight` | BF16 [3072] |
+| `{attention,ffn}_connection.{reader.read_logit,writer.write_logit,writer.discount.retention_logit}` | BF16 [3] each |
+| GDP `attention.{wq,wk,wv,wo_gate,w_decay,w_beta}.weight` | BF16 [3072/9216/4608/1536/24/72,3072] |
+| GDP `attention.{q,k,v}_conv1d.weight` | BF16 [3072/9216/4608,4] |
+| GDP `attention.decay.{A_log,dt_bias}`, `attention.o_norm.weight`, `attention.wo.weight` | BF16 [24], [1536], [3072,1536] |
+| DSA `attention.{wq,wk,wv,wo}` | Scaled [4096,3072], [256,3072], [256,3072], [3072,4096] |
+| DSA `attention.indexer.{wq_b,wk,weights_proj}` | Scaled [512,3072], BF16 [128,3072] and [4,3072] |
+| DSA `attention.indexer.{q_input_norm,k_norm}.{weight,bias}` | BF16 [3072] and [128] |
+| `ffn.ffn.{w1,w2}`, `shared_experts.{w1,w2}` | Scaled [H,3072] and [3072,H], H=12288 or 4096 |
+| `shortcut_moe_reader.read_logit`, `shortcut_moe_pre_norm.weight` | BF16 [3], [3072] |
+| `gate.weight`, `router_biases` | BF16 [512,3072], F32 [512] |
+| `routed_expert_{down_proj,norm,up_proj}.weight` | BF16 [768,3072], [768], [3072,768] |
+| `experts.j.{w1,w2}.weight` | U8 [4096,384], [768,2048], j=0..511 |
+| `experts.j.{w1,w2}.weight_scale` | U8 [4096,24], [768,128] |
+| `mtp_linear`, `mtp_norm{,_e,_h}.weight` | Scaled [3072,6144], BF16 [3072] |
+
+## Arithmetic
+
+A scaled matrix has **BF16** `.weight[N,K]` and F32 `.qscale_weight[N,K/32]` on disk.
+The 49,152 scales in `layers.5.attention.indexer.wq_b` are powers of two from 2^-14 to 2^-11.
+Use the supplied weight scales. Do not estimate them from the weights.
+
+- For E2M1, take the low nibble first. Bit 3 selects the sign. Bits 0..2 select 0, 0.5, 1, 1.5, 2, 3, 4 or 6.
+  Multiply by the UE8M0 scale `2^(byte-127)` for that row and group of 32 columns. Byte 255 denotes NaN.
+- For E4M3FN, the sign is bit 7. The magnitude is `(1+mantissa/8)*2^(exponent-7)` for a nonzero exponent.
+  Exponent 0 gives `mantissa/512`. Exponent 15 with mantissa 7 denotes NaN.
+  Use `Q(x,s)=s*E4M3FN_RNE(clamp(x/s,-448,448))`. RNE means nearest with ties to even.
+  A zero block gives zero. For dynamic scales, round `max(abs(x))/448` up to a power of two.
+  Use 32 values per activation block for MX projections. The FP8 index and KV caches use groups of 128.
+- The projection is `x W^T`. Use FP32 accumulation and BF16 activation boundaries. The router and output head return FP32 logits.
+  Only the scaled and routed projections use MX activation rounding. Keep the packed experts in their native format.
+  The model's specified FP8 rounding is distinct from a new checkpoint quantization.
+- Use `RMS(x,g)=g*x/sqrt(mean(x*x)+1e-5)`. Indexer LayerNorm subtracts the mean first and uses epsilon 1e-6 and an additive bias.
+
+### Wide residual and GDP
+
+Initialize all three streams with the token embedding. Read `sum_s sigmoid(read_logit[s])*stream[s]`, then apply RMS.
+For update `u`, write `stream[s] = (1-0.1*sigmoid(-retention_logit[s]))*stream[s] + 2*sigmoid(write_logit[s])*u`.
+The initial training scales do not multiply the trained weights. Use `wide_residual_readout.read_logit` and `norm.weight` before the output head.
+
+For each GDP channel, apply `SiLU(sum_{i=0..3} tap[i]*x[t-3+i])` to the raw Q, K and V projections.
+Pad the initial history with zeros. Use `SiLU(x)=x*sigmoid(x)`. Reshape K and V by head, update number, then coordinate.
+Normalize Q and each K with `x/sqrt(dot(x,x)+1e-6)`. For each of the 24 heads, keep an FP32 matrix S[64,128].
+
+1. Set `d = -exp(A_log)*softplus(w_decay*x + dt_bias)`, where `softplus(z)=log(1+exp(z))`. Use z above 20.
+2. Multiply S by `exp(d)` once per token.
+3. For j=0,1,2 in order, set `S = S + sigmoid(beta_logit[j])*(v[j]-S*k[j])*k[j]^T`.
+4. Compute `S*q/sqrt(128)`. Multiply by `SiLU(wo_gate*x)` before the RMS over each group of 64. Apply `wo`.
+
+### Sparse MQA
+
+Use no positional rotation. Compute index queries from `wq_b(LayerNorm(x))`, the key from `LayerNorm(wk(x))`, and four weights from `weights_proj(x)`.
+Scale each head weight by `1/sqrt(4*128)` before multiplication.
+For each visible position j, sum `scaled_weight[h]*ReLU(dot(iq[h],ik[j]))` across heads with FP8 index vectors.
+Select the highest 2,048 scores, or the entire causal prefix if shorter. Prefer the earlier position on ties.
+All 16 query heads use the same selected positions and the same K and V head.
+Compute `softmax_j(dot(q[h],k[j])/16)` over that set. Sum V with those probabilities. Concatenate the heads and apply `wo`.
+
+### Dense FFN, shortcut MoE and MTP
+
+Use `A(x)=max(0,16*tanh(x/16))^2` and `FFN(x)=w2*A(w1*x)` for dense, routed and shared experts.
+Read the shortcut from the **pre-mixer** streams. Apply the separate shortcut RMS to obtain z.
+Select ten experts by `sigmoid(gate*z) + router_biases`. Normalize only their unbiased sigmoid scores to a sum of 3.16.
+Project z to 768. Compute the weighted sum of expert outputs, apply the latent RMS, then project back to 3,072.
+Add the shared FFN output from the **post-mixer** read before the residual write.
+The routed activation rounds the clamp to BF16 before the square. Dense and shared activations round after the square.
+Accumulate the two target updates in FP32 before the wide write. For MTP, round the combined update to BF16.
+Native RMS rounds the normalized vector to BF16 before gain. Wide RMS applies the gain before that rounding.
+
+The three draft steps reuse `mtp_layers.0.` with a single residual stream. The embedding and output head belong to the target.
+Project `[RMS_e(embedding[t+1]), RMS_h(hidden[t])]` in that order. Use the final normalized target hidden state for the first step.
+Add sparse attention on the normalized input. Add the shortcut MoE and shared FFN. Apply `mtp_norm` before feedback and logits.
+Use BF16 for draft KV and FP8 for its index. Commit only tokens from the target distribution.
+On rejection, restore the saved GDP bytes and replay the accepted input prefix. Reset cache visibility by position, not by inverse arithmetic.
+
+## Tekken and chat
+
+The model card calls the tokenizer n4-v6. The serialized format is Tekken v15.
+Use the file's Unicode pattern for pre-tokenization. Merge adjacent byte sequences in ascending rank order within each piece.
+Add 1,000 to the regular rank. The 261,144 regular entries include the 256 individual bytes. Decode byte fragments across tokens.
+
+Start with BOS 1. Delimit system text with 17/18. Before the first user turn, put available tools in 5/6 and model settings in 36/37.
+Use UTF-8 JSON with spaces after commas and colons. Sort only top-level setting names.
+The setting `reasoning_effort` accepts `low`, `high` (default) and `max`. Wrap each user turn in 3/4.
+Use 34/35 for `[THINK]` and `[/THINK]`. Each tool call uses 9, the name, 32 and the JSON arguments.
+Repeat the sequence for parallel calls. Use 7/8 around each result. V15 validates call IDs but omits token 33 from the wire format.
+End a complete assistant turn with EOS 2. Reserve 10/12/13 for image, break and end.
+
+## UMA reservation
+
+The payload is 63,283,851,710 bytes. Vision accounts for 3,339,231,232 bytes. The text and draft tensors use 59,944,620,478 bytes before alignment.
+For one stream with capacity C, reserve these bytes:
+
+| Component | Bytes |
+|---|---:|
+| Text and MTP weights, 256-byte alignment per tensor | 59,944,695,040 |
+| Four pointer arrays for each of 29 expert groups | 475,136 |
+| Eight target KV and index caches | 8 × (512 + 16 + 128 + 4) × C |
+| MTP KV and index | (1024 + 128 + 4) × C |
+| Reusable DSA workspace | 262,144 + 4 × C |
+| Fixed allowance for staging, GDP and working buffers | 268,435,456 |
+
+Each GDP state uses `4*(24*64*128 + 3*(3072+9216+4608)) = 989184` bytes. Two banks of 32 use 63,307,776 bytes.
+The admission formula gives 66,966,697,216 bytes at C=1,048,576. With 8 GiB for the host, 25.63 GiB remain on 96 GiB and 57.63 GiB on 128 GiB.
+These are reservations, not measured free memory. The driver must expose enough memory at load time.
+
+## Reproduce the operator checks
+
+Run the Python tests with CPU PyTorch and NumPy. The parity test compiles the host driver and compares all output elements.
+Use the same fixture on a gfx1151 host with ROCm 10.2. The commands below assume an existing CMake build directory.
+
+```sh
+python3 -m pytest -q tests/nemochonk
+cmake --build build --target nemochonk_gpu_tests crucible_plugin_nemochonk
+python3 tests/nemochonk/test_nemochonk_parity.py > build/nano.bin
+for exact in 0 1; do
+  export CRUCIBLE_EXACT=$exact
+  build/bin/nemochonk_parity_gpu < build/nano.bin
+  for op in linear gdp dsa ops; do build/bin/nemochonk_${op}_gpu; done
+done
+```
+
+The comparison limit is 1e-5 absolute. Compare GPU single-row and batched projections bit for bit.
+Check replay against an unchanged copy of the recurrent state. The operator fixtures do not require a checkpoint.
+
+The fixture includes two GDP checks. The first compares two steps against the tensor equations.
+The second uses five sequences of 20 steps with the wave32 reduction order in `gdp_wave.py`.
+Each lane accumulates four products. Reduce 32 lane totals by halving the distance from 16 to 1.
+The second reference rounds after each fused update. A different FP32 reduction can cross a BF16 midpoint before gating.
+Thus the 1e-5 check applies to the specified operations and fixtures, not to every PyTorch backend.
+
+For a real checkpoint, build the optional `nemochonk_rollback_gpu` target. Run `build/bin/nemochonk_rollback_gpu MODEL_DIR` in each exactness mode.
+This test compares all 262,144 FP32 logits on each of 48 steps with plain decoding, at draft depths one through three.
+It uses greedy and seeded sampling. It also checks that the C ABI refuses access to rejected rows.

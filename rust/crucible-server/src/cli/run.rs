@@ -277,6 +277,28 @@ fn hy4_start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Family, Ear
         );
     }
     let path_text = |p: PathBuf| normalize_path(&p.to_string_lossy());
+    if super::nemochonk::is_nano(&ckpt) {
+        // Direct crucible-server starts bypass zero_config. Check the final options and current free memory too.
+        let meminfo = std::fs::read_to_string("/proc/meminfo").map_err(|e| m.error(&format!("/proc/meminfo: {e}")))?;
+        let host = super::nemochonk::host_from_meminfo(&meminfo).map_err(|msg| m.error(&msg))?;
+        let (ctx, reserve) = super::nemochonk::preflight(&ckpt, args, &host).map_err(|msg| m.error(&msg))?;
+        args.set("host_reserve_mib", Arg::Int(reserve));
+        if args.get("engine").is_none() {
+            args.set("engine", Arg::Str(path_text(build.join("crucible-nemochonk"))));
+        }
+        if args.str("model_name").unwrap_or_default().is_empty() {
+            args.set("model_name", Arg::Str("nemochonk-nano-95b-a7b-preview".into()));
+        }
+        args.set("ctx", Arg::Int(ctx));
+        args.set("conversation_cache_mib", Arg::Int(0));
+        args.set("prefill", Arg::Int(super::nemochonk::PREFILL));
+        // Explicit zero is equivalent to omission. Generic slot controls otherwise require replay.
+        args.set("slot_resume", Arg::None);
+        args.set("slot_checkpoints", Arg::None);
+        family.native_positions = super::nemochonk::MAX_CONTEXT;
+        family.model = ModelFamily::NemoChonk;
+        return Ok(family);
+    }
     if !formats::is_hy4(&ckpt) {
         if formats::is_deepseekv41(&ckpt) {
             let info = formats::deepseekv41_config(&ckpt).map_err(|msg| m.error(&msg))?;
@@ -682,7 +704,7 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
         return Err(m.error("--short-streams needs 1..streams-1 slots (not with --serial) and --short-ctx below --ctx"));
     }
     let mut host_reserve = args.int("host_reserve_mib");
-    if host_reserve.is_some_and(|h| conversation_cache_mib == 0 || !(1024..=MAX_CONVERSATION_CACHE_MIB).contains(&h)) {
+    if host_reserve.is_some_and(|h| (conversation_cache_mib == 0 && family.model != ModelFamily::NemoChonk) || !(1024..=MAX_CONVERSATION_CACHE_MIB).contains(&h)) {
         return Err(m.error(&format!(
             "--host-reserve-mib needs --conversation-cache-mib and a value in [1024,{MAX_CONVERSATION_CACHE_MIB}]"
         )));
@@ -844,7 +866,7 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
     if let Some(h) = host_reserve {
         engine_options.extend(["--host-reserve-mib".into(), h.to_string()]);
     }
-    if let Some(a) = admission {
+    if let Some(a) = admission.filter(|_| family.model != ModelFamily::NemoChonk) {
         engine_options.extend(["--admission-reserve-mib".into(), a.to_string()]);
     }
     if let Some(b) = args.str("draft_blocks") {
@@ -971,15 +993,15 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
         let mode = m.s.capture_mode(capture.as_ref().expect("made")).map_err(Flow::Raise)?;
         m.say(&format!("draft capture: {mode} mode{}", if draft_stats { ", per-token draft stats on" } else { "" }));
     }
-    // Hy4-flash cannot use the conversation cache.
-    if !hy4 {
+    // Do not recommend enabling a cache on plugins that do not implement it.
+    if !hy4 && family.model != ModelFamily::NemoChonk {
         if let Some(notice) = conversation_cache_notice(conversation_cache_mib) {
             m.say(&notice);
         }
     }
     if let Some(notice) = ngram_notice_for_family(
         m.s.env("CRUCIBLE_PLE_HOST").as_deref(),
-        matches!(family.model, ModelFamily::Qwen4Dense | ModelFamily::DeepseekV41),
+        matches!(family.model, ModelFamily::Qwen4Dense | ModelFamily::DeepseekV41 | ModelFamily::NemoChonk),
     ) {
         m.say(notice);
     }
@@ -1005,7 +1027,7 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
         prefill,
         session_replay,
         engine_options,
-        lookup: args.int("lookup").unwrap_or(7),
+        lookup: args.int("lookup").unwrap_or(if family.model == ModelFamily::NemoChonk { 0 } else { 7 }),
         streams: args.int("streams").unwrap_or(1),
         short_streams,
         short_ctx,

@@ -50,8 +50,8 @@ struct Window {
   U2 hi[kFront6Depth];
 
   __device__ __forceinline__ void Load(int step, int d, int lane) {
-    lo[d] = LoadB128<kCacheDlc>(rs, lane * 16 + step * stride, 0);
-    hi[d] = __builtin_amdgcn_raw_buffer_load_b64(rs, lane * 8 + step * stride, 512, kCacheDlc);
+    lo[d] = LoadB128<kCacheSlcDlc>(rs, lane * 16 + step * stride, 0);
+    hi[d] = __builtin_amdgcn_raw_buffer_load_b64(rs, lane * 8 + step * stride, 512, kCacheSlcDlc);
     __builtin_amdgcn_sched_barrier(0);
   }
 };

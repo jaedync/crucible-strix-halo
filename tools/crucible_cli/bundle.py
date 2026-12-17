@@ -9,10 +9,21 @@ import zlib
 
 ARCH = "gfx1151"
 ROCM_SERIES = "10.2"
-FAMILIES = ("deepseekv41", "flashnext", "glm5next", "inkling2", "qwen4")
+FAMILIES = ("deepseekv41", "flashnext", "glm5next", "inkling2", "nemochonk", "qwen4")
 FILES = ("crucible", *(f"libcrucible_{family}.so" for family in FAMILIES))
 MAX_UNPACKED = 4 << 30
 MAX_MANIFEST = 1 << 20
+
+
+def published_families(tag):
+    # Only these published tags shipped five plugins. Never infer the list from the download.
+    if tag in ("v0.44.27", "v0.44.28", "v0.44.29", "v0.44.30", "v0.44.31", "v0.44.32", "v0.44.33", "v0.45.0", "v0.45.1"):
+        return ("deepseekv41", "flashnext", "glm5next", "inkling2", "qwen4")
+    return FAMILIES
+
+
+def published_files(tag):
+    return ("crucible", *(f"libcrucible_{family}.so" for family in published_families(tag)))
 
 
 def asset_name(tag):
@@ -74,9 +85,10 @@ def _copy(src, size, dst):
     return digest.hexdigest()
 
 
-def verify(path, tag, commit=None, output=None):
-    """Read a flat USTAR stream once. Only the caller can choose output paths, in a private staging folder."""
-    remaining = {*FILES, "manifest.json"}
+def verify(path, tag, commit=None, output=None, *, published=False):
+    """Check the current build by default. Standalone consumers can request a published tag's file list."""
+    files = published_files(tag) if published else FILES
+    remaining = {*files, "manifest.json"}
     actual = {}
     total = 0
     try:
@@ -93,7 +105,7 @@ def verify(path, tag, commit=None, output=None):
                     raise ValueError(f"Archive member {name} is empty or too large.")
                 if name == "manifest.json":
                     manifest = json.loads(src.read(item.size).decode(), object_pairs_hook=_unique)
-                    check_manifest(manifest, tag, commit)
+                    check_manifest(manifest, tag, commit, files=files)
                 else:
                     with output(name) if output else contextlib.nullcontext() as dst:
                         actual[name] = {"size": item.size, "sha256": _copy(src, item.size, dst)}
@@ -105,7 +117,7 @@ def verify(path, tag, commit=None, output=None):
                 raise ValueError("Unexpected member or invalid end of release archive.")
     except (tarfile.TarError, OSError, EOFError, zlib.error, RecursionError) as exc:
         raise ValueError(f"Cannot unpack the release archive: {exc}") from exc
-    for name in FILES:
+    for name in files:
         if actual[name] != manifest["members"][name]:
             raise ValueError(f"The size or SHA-256 of {name} does not match the release manifest.")
     return manifest

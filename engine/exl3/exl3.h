@@ -259,9 +259,10 @@ __device__ __forceinline__ void LinGemvBody(const LinJob& job, const GemvItem& i
       // Front prefetches past the span must not read other chunks.
       const int so = Front ? (tile < span ? ((tile >> 2) * items * 32 + (tile & 3)) * T * 4 : 0x40000000)
                            : tile * T * 4;
-      dst[0] = __builtin_amdgcn_raw_buffer_load_b32(rs, o0, so, CACHE);
-      dst[1] = __builtin_amdgcn_raw_buffer_load_b32(rs, o1, so, CACHE);
-      dst[2] = __builtin_amdgcn_raw_buffer_load_b32(rs, o2, so, CACHE);
+      constexpr int kEffCache = DecodeStreamCacheHint(CACHE);
+      dst[0] = __builtin_amdgcn_raw_buffer_load_b32(rs, o0, so, kEffCache);
+      dst[1] = __builtin_amdgcn_raw_buffer_load_b32(rs, o1, so, kEffCache);
+      dst[2] = __builtin_amdgcn_raw_buffer_load_b32(rs, o2, so, kEffCache);
     };
     float acc[R][2];
 #pragma unroll

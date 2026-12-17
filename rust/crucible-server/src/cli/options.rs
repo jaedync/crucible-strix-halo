@@ -655,8 +655,8 @@ fn actions() -> Vec<Action> {
             choices: None,
             default: Arg::None,
             default_is_str: false,
-            metavar: Some("0..248320".into()),
-            help: Some("Override the model top_k. Use 0 to disable the filter.".into()),
+            metavar: Some("N".into()),
+            help: Some("Override the model top_k up to its vocabulary size. Use 0 to disable the filter.".into()),
             required: false,
         },
         Action {
@@ -905,10 +905,10 @@ fn actions() -> Vec<Action> {
             kind: Kind::Store,
             convert: Some(to_int),
             choices: Some(strings(&["0", "1", "2", "3", "4", "5", "6", "7"])),
-            default: Arg::Int(7),
+            default: Arg::None,
             default_is_str: false,
             metavar: Some("0..7".into()),
-            help: Some("Prompt lookup depth for speculative requests (default 7; 0 turns it off). It copies earlier prompt or output tokens as drafts; outputs do not change.".into()),
+            help: Some("Prompt lookup depth for speculative requests. The default is 7. Set 0 to disable lookup. NemoChonk requires 0 and uses it by default.".into()),
             required: false,
         },
         Action {
@@ -920,7 +920,7 @@ fn actions() -> Vec<Action> {
             default: Arg::None,
             default_is_str: false,
             metavar: Some("0..262144".into()),
-            help: Some("MTP warm-up rows (mtp_prefix). On Qwen4 (default 0) and Flash-Next (default 4096), 0 sets an unbounded full-prompt MTP window; send \"spec\": 0 in the request JSON to disable MTP during serving. On GLM-5.3 (default 4096) and DeepSeek-V4.1, 0 disables MTP at startup. Set CRUCIBLE_EXACT=1 for byte-exact greedy runs.".into()),
+            help: Some("MTP warm-up rows (mtp_prefix). On Qwen4 (default 0) and Flash-Next (default 4096), 0 sets an unbounded full-prompt MTP window; send \"spec\": 0 in the request JSON to disable MTP during serving. On GLM-5.3 (default 4096) and DeepSeek-V4.1, 0 disables MTP at startup. On NemoChonk, 0 disables MTP and a positive value enables it. Set CRUCIBLE_EXACT=1 for byte-exact greedy runs.".into()),
             required: false,
         },
         Action {
@@ -1016,7 +1016,7 @@ fn actions() -> Vec<Action> {
             default: Arg::None,
             default_is_str: false,
             metavar: None,
-            help: Some("Thinking for chat requests that omit the switch and effort. Default on for Qwen4, Inkling and GLM. Default off for Flash-Next and HY4.".into()),
+            help: Some("Thinking for chat requests that omit the switch and effort. Default on for Qwen4, Inkling, GLM and NemoChonk. Default off for Flash-Next and HY4.".into()),
             required: false,
         },
         Action {

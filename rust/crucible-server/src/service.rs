@@ -296,6 +296,8 @@ impl Service {
     pub fn call_form(&self) -> Option<&'static str> {
         if self.tokenizer.flag("hy4") {
             Some("hy4")
+        } else if self.tokenizer.flag("nemochonk") {
+            Some("nemochonk")
         } else if self.tokenizer.flag("deepseekv41") {
             Some("deepseekv41")
         } else {
@@ -384,11 +386,10 @@ impl Service {
 
     /// Service.fit
     pub fn fit(&self, request: &Request, prompt_count: i64) -> Res<Request> {
-        // The GLM and DeepSeek-V4.1 plugins admit only native slots (context <= max_position_embeddings).
-        // Neither the Flash-Next position limit nor its YaRN reserve applies to them.
-        let glm5next = self.tokenizer.flag("glm5next");
+        // Native slots do not use the Flash-Next position limit or its YaRN reserve.
+        let native_slot = self.tokenizer.flag("glm5next") || self.tokenizer.flag("nemochonk");
         let deepseekv41 = self.tokenizer.flag("deepseekv41");
-        if self.opt.rope_reserve.is_some() && !glm5next && !deepseekv41 {
+        if self.opt.rope_reserve.is_some() && !native_slot && !deepseekv41 {
             return self.fit_reserve(request, prompt_count);
         }
         if !(request.max_tokens_all || self.opt.clamp_max_tokens) {
@@ -397,7 +398,7 @@ impl Service {
         let context = self.context_for(request, self.context_required()?);
         let room = context - prompt_count + 1;
         if request.max_tokens_all {
-            let native = if glm5next {
+            let native = if native_slot {
                 context
             } else if self.tokenizer.flag("qwen4") || deepseekv41 {
                 MAX_POSITION_EMBEDDINGS

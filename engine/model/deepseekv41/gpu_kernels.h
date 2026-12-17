@@ -16,10 +16,12 @@
 
 #include "../../exl3/exl3.h"
 #include "../../exl3/kernels/exl3_gemm.h"
+#include "../../exl3/kernels/sub2_mul1.h"
 #include "../../gfx1151/common.h"
 #include "gpu_state.h"
 #include "native_kv.h"
 #include "gpu_weights.h"
+#include "prefill_policy.h"
 
 namespace crucible::deepseekv41 {
 
@@ -29,6 +31,13 @@ __device__ __forceinline__ const T* Dsv41UniformPtr(const T* p) {
   const uint32_t lo = __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(u));
   const uint32_t hi = __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(u >> 32));
   return reinterpret_cast<const T*>((static_cast<uint64_t>(hi) << 32) | static_cast<uint64_t>(lo));
+}
+
+template <int K>
+__device__ __forceinline__ Dsv41ExpertColumn Dsv41ExpertLayout(const Dsv41DeviceLinear& lin, int b,
+                                                             int tiles, int out_dim) {
+  const bool striped = Dsv41ExpertColumn::Supports(K) && __builtin_amdgcn_readfirstlane(lin.striped);
+  return Dsv41ExpertColumn(b, tiles, out_dim >> 4, striped);
 }
 
 __device__ __forceinline__ float Dsv41RoundBf16(float x) {
@@ -96,6 +105,11 @@ __device__ __forceinline__ float Dsv41BlockSum256(float v, float* smem) {
 }
 
 // Exact device IEEE-754 RNE FP8 E4M3FN and FP4 E2M1FN helpers matching engram_reader.h bit-for-bit.
+__device__ __forceinline__ float Dsv41BlockScale(uint8_t code) {
+  // UE8M0 code zero is 2^-127, not zero. The uploader rejects code 255.
+  return __uint_as_float(code ? unsigned(code) << 23 : 0x00400000u);
+}
+
 __device__ __forceinline__ float Dsv41F8E4M3FnToF32(uint8_t b) {
   const uint32_t sign = static_cast<uint32_t>(b & 0x80u) << 24;
   const uint32_t exp = (b >> 3) & 0x0Fu;
@@ -1642,14 +1656,15 @@ Dsv41BuildAttnIdxsKernel(const int* __restrict__ shared_topk_raw, int index_topk
   }
 }
 
-// Expands persistent device candidate block IDs into per-chunk uint8 cand_mask[rc, end_comp] on GPU.
+// Expands persistent device candidate block IDs into per-chunk uint8 cand_mask[rc, mask_stride] on GPU.
 __global__ void __launch_bounds__(256)
 Dsv41ExpandCandMaskKernel(const int* __restrict__ cand_blocks, const int* __restrict__ cand_counts,
                           int cand_stride, int r0, int rc, int end_comp, int block_size,
-                          uint8_t* __restrict__ out_mask) {
+                          uint8_t* __restrict__ out_mask, int mask_stride = 0) {
   const int i = static_cast<int>(blockIdx.x);
   if (i >= rc) return;
-  uint8_t* row_m = out_mask + static_cast<size_t>(i) * static_cast<size_t>(end_comp);
+  const size_t stride = static_cast<size_t>(mask_stride > 0 ? mask_stride : end_comp);
+  uint8_t* row_m = out_mask + static_cast<size_t>(i) * stride;
   for (int p = static_cast<int>(threadIdx.x); p < end_comp; p += 256) row_m[p] = 0u;
   __syncthreads();
   const int cnt = cand_counts[r0 + i];
@@ -1703,14 +1718,15 @@ __device__ __forceinline__ int Dsv41BlockPrefixSum256(int v, int* s_warp, int& t
 __global__ void __launch_bounds__(256)
 Dsv41RadixTopKSelectKernel(const float* __restrict__ scores, const int* __restrict__ comp_lens, int r0, int rc,
                            int N, int K, int out_stride, int is_cand_blocks, int* __restrict__ out_ids,
-                           int* __restrict__ out_counts) {
+                           int* __restrict__ out_counts, int score_stride = 0) {
   const int i = static_cast<int>(blockIdx.x);
   if (i >= rc || N <= 0 || K <= 0) {
     if (i < rc && is_cand_blocks && threadIdx.x == 0 && out_counts != nullptr) out_counts[r0 + i] = 0;
     return;
   }
   const int tid = static_cast<int>(threadIdx.x);
-  const float* sc = scores + static_cast<size_t>(i) * static_cast<size_t>(N);
+  const size_t s_stride = static_cast<size_t>(score_stride > 0 ? score_stride : N);
+  const float* sc = scores + static_cast<size_t>(i) * s_stride;
   const int clen = (comp_lens != nullptr) ? comp_lens[i] : N;
   int* dst = out_ids + static_cast<size_t>(r0 + i) * static_cast<size_t>(out_stride);
   constexpr uint32_t kNegInfKey = 0x007FFFFFu;
@@ -1811,15 +1827,17 @@ __global__ void __launch_bounds__(256)
 Dsv41IndexerScoreKernel(const float* __restrict__ q_idx, const float* __restrict__ head_w,
                         Dsv41KvBank k_cache, const int* __restrict__ comp_lens,
                         const uint8_t* __restrict__ cand_mask, int rows, int end_comp, int n_heads, int head_dim,
-                        float w_scale, float* __restrict__ out_scores) {
+                        float w_scale, float* __restrict__ out_scores, int score_stride = 0, int mask_stride = 0) {
   const int row = static_cast<int>(blockIdx.y);
   const int c = static_cast<int>(blockIdx.x);
   if (row >= rows || c >= end_comp) return;
+  const size_t s_stride = static_cast<size_t>(score_stride > 0 ? score_stride : end_comp);
+  const size_t m_stride = static_cast<size_t>(mask_stride > 0 ? mask_stride : end_comp);
   const int clen = comp_lens[row];
   const uint8_t allowed =
-      (cand_mask == nullptr) ? 1u : cand_mask[static_cast<size_t>(row) * static_cast<size_t>(end_comp) + c];
+      (cand_mask == nullptr) ? 1u : cand_mask[static_cast<size_t>(row) * m_stride + c];
   if (c >= clen || allowed == 0u) {
-    if (threadIdx.x == 0) out_scores[static_cast<size_t>(row) * static_cast<size_t>(end_comp) + c] = -INFINITY;
+    if (threadIdx.x == 0) out_scores[static_cast<size_t>(row) * s_stride + c] = -INFINITY;
     return;
   }
   __shared__ float s_red[8];
@@ -1837,29 +1855,32 @@ Dsv41IndexerScoreKernel(const float* __restrict__ q_idx, const float* __restrict
     if (lane == 0 && dot > 0.0f) acc = fmaf(dot, wr[h] * w_scale, acc);
   }
   const float total = Dsv41BlockSum256(acc, s_red);
-  if (threadIdx.x == 0) out_scores[static_cast<size_t>(row) * static_cast<size_t>(end_comp) + c] = total;
+  if (threadIdx.x == 0) out_scores[static_cast<size_t>(row) * s_stride + c] = total;
 }
 
 // Level-1 block amax + newest-block +inf pinning.
 __global__ void __launch_bounds__(256)
 Dsv41CandidateBlockMaxKernel(const float* __restrict__ scores, const int* __restrict__ comp_lens, int rows,
-                             int end_comp, int block_size, float* __restrict__ out_bscores) {
+                             int end_comp, int block_size, float* __restrict__ out_bscores,
+                             int score_stride = 0, int bscore_stride = 0) {
   const int num_blocks = (end_comp + block_size - 1) / block_size;
   const int row = static_cast<int>(blockIdx.y);
   const int b = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
   if (row >= rows || b >= num_blocks) return;
+  const size_t s_stride = static_cast<size_t>(score_stride > 0 ? score_stride : end_comp);
+  const size_t b_stride = static_cast<size_t>(bscore_stride > 0 ? bscore_stride : num_blocks);
   const int clen = comp_lens[row];
   const int last = (clen > 0) ? ((clen - 1) / block_size) : -1;
   if (b == last) {
-    out_bscores[static_cast<size_t>(row) * static_cast<size_t>(num_blocks) + b] = INFINITY;
+    out_bscores[static_cast<size_t>(row) * b_stride + b] = INFINITY;
     return;
   }
-  const float* sr = scores + static_cast<size_t>(row) * static_cast<size_t>(end_comp);
+  const float* sr = scores + static_cast<size_t>(row) * s_stride;
   const int p0 = b * block_size;
   const int p1 = (p0 + block_size < end_comp) ? (p0 + block_size) : end_comp;
   float best = -INFINITY;
   for (int p = p0; p < p1; ++p) best = fmaxf(best, sr[p]);
-  out_bscores[static_cast<size_t>(row) * static_cast<size_t>(num_blocks) + b] = best;
+  out_bscores[static_cast<size_t>(row) * b_stride + b] = best;
 }
 
 // ---------------------------------------------------------------------------
@@ -2449,12 +2470,12 @@ __device__ __forceinline__ void Dsv41Exl3FastGemvBody(const uint32_t* tiles, con
   B64u2 pf2_64;
   auto load_chunk = [&](int cc) {
     const int so = cc * kChunkBytes;
-    pf0 = __builtin_amdgcn_raw_buffer_load_b128(rs, lane * 16, so, 4);
-    pf1 = __builtin_amdgcn_raw_buffer_load_b128(rs, (32 + lane) * 16, so, 4);
+    pf0 = __builtin_amdgcn_raw_buffer_load_b128(rs, lane * 16, so, kDsv41StreamOnceAux);
+    pf1 = __builtin_amdgcn_raw_buffer_load_b128(rs, (32 + lane) * 16, so, kDsv41StreamOnceAux);
     if constexpr (K == 5) {
-      pf2_64 = __builtin_amdgcn_raw_buffer_load_b64(rs, 256 * 4 + lane * 8, so, 4);
+      pf2_64 = __builtin_amdgcn_raw_buffer_load_b64(rs, 256 * 4 + lane * 8, so, kDsv41StreamOnceAux);
     } else if constexpr (K == 6) {
-      pf2_128 = __builtin_amdgcn_raw_buffer_load_b128(rs, (64 + lane) * 16, so, 4);
+      pf2_128 = __builtin_amdgcn_raw_buffer_load_b128(rs, (64 + lane) * 16, so, kDsv41StreamOnceAux);
     }
   };
   auto store_chunk_and_xs = [&](int cc) {
@@ -2922,9 +2943,9 @@ Dsv41MoeExactGemvKernel(const Dsv41DeviceExpert* __restrict__ experts, const int
     const Dsv41DeviceLinear lin = is_down ? experts[e].w2 : (z == 0 ? experts[e].w1 : experts[e].w3);
     if (__builtin_amdgcn_readfirstlane(lin.exl3_k) != K) continue;
 
-    const __amdgpu_buffer_rsrc_t rs =
-        crucible::StreamRsrc(Dsv41UniformPtr(lin.tiles) + static_cast<size_t>(b) * static_cast<size_t>(A) * T,
-                             static_cast<uint32_t>(static_cast<size_t>(A) * T * 4));
+    const auto column = Dsv41ExpertLayout<K>(lin, b, A, out_dim);
+    const auto rs = crucible::StreamRsrc(Dsv41UniformPtr(lin.tiles) + column.base * T,
+                                         static_cast<uint32_t>(column.Extent(A) * T * 4u));
     const __half* xh_ptr = Dsv41UniformPtr((z == 0) ? xh_a : xh_b);
     const uint32_t* xg =
         reinterpret_cast<const uint32_t*>(xh_ptr + static_cast<size_t>(slot) * static_cast<size_t>(in_dim));
@@ -2932,7 +2953,7 @@ Dsv41MoeExactGemvKernel(const Dsv41DeviceExpert* __restrict__ experts, const int
     float acc0 = 0.0f;
     float acc1 = 0.0f;
     for (int a = 0; a < A; ++a) {
-      const int so = a * T * 4;
+      const int so = column.Offset(a) * T * 4;
       const uint32_t w0 = __builtin_amdgcn_raw_buffer_load_b32(rs, o0, so, 4);
       const uint32_t w1 = __builtin_amdgcn_raw_buffer_load_b32(rs, o1, so, 4);
       const uint32_t w2 = kNeedW2 ? __builtin_amdgcn_raw_buffer_load_b32(rs, o2, so, 4) : 0u;
@@ -2990,7 +3011,7 @@ Dsv41MoeGroupSmallRowsKernel(const int* __restrict__ ids, int total_slots, Dsv41
 }
 
 #if defined(__HIP_DEVICE_COMPILE__)
-// Eight consecutive tiles span 2..6 cache lines. Load whole lines without
+// Eight consecutive tiles span 2..8 cache lines. Load whole lines without
 // crossing the end of a split, including the odd line of a half-bit width.
 template <int K>
 struct Dsv41MoeChunk {
@@ -2998,21 +3019,25 @@ struct Dsv41MoeChunk {
   static constexpr int lines = 8 * crucible::TileDwords(K) / 32;
   using Pair = uint32_t __attribute__((ext_vector_type(2)));
   using Quad = uint32_t __attribute__((ext_vector_type(4)));
-  Quad first;
+  Quad first, second;
   Pair pair;
   uint32_t tail;
 
   __device__ __forceinline__ void Load(__amdgpu_buffer_rsrc_t rs, int lane, int chunk) {
     const int offset = chunk * lines * 128;
-    if constexpr (lines >= 4) first = __builtin_amdgcn_raw_buffer_load_b128(rs, lane * 16, offset, 4);
-    if constexpr (lines < 4 || lines == 6)
-      pair = __builtin_amdgcn_raw_buffer_load_b64(rs, (lines == 6 ? 512 : 0) + lane * 8, offset, 4);
-    if constexpr (lines % 2) tail = __builtin_amdgcn_raw_buffer_load_b32(rs, (lines - 1) * 128 + lane * 4, offset, 4);
+    if constexpr (lines >= 4) first = __builtin_amdgcn_raw_buffer_load_b128(rs, lane * 16, offset, kDsv41StreamOnceAux);
+    if constexpr (lines == 8)
+      second = __builtin_amdgcn_raw_buffer_load_b128(rs, 512 + lane * 16, offset, kDsv41StreamOnceAux);
+    if constexpr (lines < 4 || lines == 6 || lines == 7)
+      pair = __builtin_amdgcn_raw_buffer_load_b64(rs, (lines >= 6 ? 512 : 0) + lane * 8, offset, kDsv41StreamOnceAux);
+    if constexpr (lines % 2) tail = __builtin_amdgcn_raw_buffer_load_b32(rs, (lines - 1) * 128 + lane * 4, offset, kDsv41StreamOnceAux);
   }
 
   __device__ __forceinline__ void Store(uint32_t* dst, int lane) const {
     if constexpr (lines >= 4) reinterpret_cast<Quad*>(dst)[lane] = first;
-    if constexpr (lines < 4 || lines == 6) reinterpret_cast<Pair*>(dst)[(lines == 6 ? 64 : 0) + lane] = pair;
+    if constexpr (lines == 8) reinterpret_cast<Quad*>(dst)[32 + lane] = second;
+    if constexpr (lines < 4 || lines == 6 || lines == 7)
+      reinterpret_cast<Pair*>(dst)[(lines >= 6 ? 64 : 0) + lane] = pair;
     if constexpr (lines % 2) dst[(lines - 1) * 32 + lane] = tail;
   }
 };
@@ -3063,10 +3088,9 @@ Dsv41MoeFastGemvR1Kernel(const Dsv41DeviceExpert* __restrict__ experts, const in
   using B64u2 = uint32_t __attribute__((ext_vector_type(2)));
   uint32_t* wt_wave = s_wt + wave * kChunkDwords;
   uint32_t* xs_wave = s_xs + wave * kXChunkDwords;
-  const auto rs = crucible::StreamRsrc(
-      Dsv41UniformPtr(lin.tiles) +
-          (static_cast<size_t>(b) * static_cast<size_t>(A) + static_cast<size_t>(a0)) * static_cast<size_t>(kT),
-      static_cast<uint32_t>(static_cast<size_t>(span) * static_cast<size_t>(kT) * 4u));
+  const auto column = Dsv41ExpertLayout<K>(lin, b, A, out_dim);
+  const auto rs = crucible::StreamRsrc(Dsv41UniformPtr(lin.tiles) + (column.base + column.Offset(a0)) * kT,
+                                       static_cast<uint32_t>(column.Extent(span) * kT * 4u));
   const uint32_t* xg = Dsv41UniformPtr(reinterpret_cast<const uint32_t*>((z == 0) ? xh_a : xh_b)) +
                        static_cast<size_t>(slot) * static_cast<size_t>(A) * 8u;
 
@@ -3078,7 +3102,7 @@ Dsv41MoeFastGemvR1Kernel(const Dsv41DeviceExpert* __restrict__ experts, const in
   };
 
   Dsv41MoeChunk<K> chunk;
-  auto load_chunk = [&](int cc) { chunk.Load(rs, lane, cc); };
+  auto load_chunk = [&](int cc) { chunk.Load(rs, lane, cc * column.stride); };
   auto store_chunk_and_xs = [&](int cc) {
     chunk.Store(wt_wave, lane);
     const size_t xbase = static_cast<size_t>(a0 + (cc << 3)) * 8u;
@@ -3097,7 +3121,7 @@ Dsv41MoeFastGemvR1Kernel(const Dsv41DeviceExpert* __restrict__ experts, const in
     for (int f = 0; f < kChunk; ++f) {
       const uint32_t* tp = wt_wave + f * kT;
       __half2 P[4];
-      crucible::DecodeLane<K, crucible::kMulTrue16, crucible::kCbMul1>(tp[d0], tp[d1], 0u, win.shift, P);
+      crucible::DecodeLane<K, crucible::kMulTrue16, crucible::kCbMul1>(tp[d0], tp[d1], K == 35 ? tp[(d0 + 2) % kT] : 0u, win.shift, P);
       const uint32_t* xr = xs_wave + f * 8;
       const uint32_t xa = xr[q];
       const uint32_t xb = xr[4 + q];
@@ -3177,10 +3201,9 @@ Dsv41MoeFastGemvMultiKernel(const Dsv41DeviceExpert* __restrict__ experts,
   using B64u2 = uint32_t __attribute__((ext_vector_type(2)));
   uint32_t* wt_wave = s_wt + wave * kChunkDwords;
   uint32_t* xs_wave = s_xs + wave * (8 * kXChunkDwords);
-  const auto rs = crucible::StreamRsrc(
-      Dsv41UniformPtr(lin.tiles) +
-          (static_cast<size_t>(b) * static_cast<size_t>(A) + static_cast<size_t>(a0)) * static_cast<size_t>(kT),
-      static_cast<uint32_t>(static_cast<size_t>(span) * static_cast<size_t>(kT) * 4u));
+  const auto column = Dsv41ExpertLayout<K>(lin, b, A, out_dim);
+  const auto rs = crucible::StreamRsrc(Dsv41UniformPtr(lin.tiles) + (column.base + column.Offset(a0)) * kT,
+                                       static_cast<uint32_t>(column.Extent(span) * kT * 4u));
   const uint32_t* xh_base = Dsv41UniformPtr(reinterpret_cast<const uint32_t*>((z == 0) ? xh_a : xh_b));
   const size_t x_row_u32 = static_cast<size_t>(A) * 8u;
 
@@ -3192,7 +3215,7 @@ Dsv41MoeFastGemvMultiKernel(const Dsv41DeviceExpert* __restrict__ experts,
   };
 
   Dsv41MoeChunk<K> chunk;
-  auto load_chunk = [&](int cc) { chunk.Load(rs, lane, cc); };
+  auto load_chunk = [&](int cc) { chunk.Load(rs, lane, cc * column.stride); };
   auto store_wt = [&]() {
     chunk.Store(wt_wave, lane);
   };
@@ -3218,7 +3241,7 @@ Dsv41MoeFastGemvMultiKernel(const Dsv41DeviceExpert* __restrict__ experts,
       for (int f = 0; f < kChunk; ++f) {
         const uint32_t* tp = wt_wave + f * kT;
         __half2 P[4];
-        crucible::DecodeLane<K, crucible::kMulTrue16, crucible::kCbMul1>(tp[d0], tp[d1], 0u, win.shift, P);
+        crucible::DecodeLane<K, crucible::kMulTrue16, crucible::kCbMul1>(tp[d0], tp[d1], K == 35 ? tp[(d0 + 2) % kT] : 0u, win.shift, P);
         const uint32_t* xr = xs_wave + f * 8;
         const uint32_t xa = xr[q];
         const uint32_t xb = xr[4 + q];
@@ -3263,11 +3286,13 @@ Dsv41MoeFastGemvMultiKernel(const Dsv41DeviceExpert* __restrict__ experts,
     }
     crucible::GemmWaveSync();
     if (c + 1 < n_chunks) load_chunk(c_at(c + 1));
-#pragma unroll
+    // Each tile expands to eight slot updates. Limit the code footprint of the striped specializations.
+    constexpr int kTileUnroll = Dsv41ExpertColumn::Supports(K) ? 4 : kChunk;
+#pragma unroll kTileUnroll
     for (int f = 0; f < kChunk; ++f) {
       const uint32_t* tp = wt_wave + f * kT;
       __half2 P[4];
-      crucible::DecodeLane<K, crucible::kMulTrue16, crucible::kCbMul1>(tp[d0], tp[d1], 0u, win.shift, P);
+      crucible::DecodeLane<K, crucible::kMulTrue16, crucible::kCbMul1>(tp[d0], tp[d1], K == 35 ? tp[(d0 + 2) % kT] : 0u, win.shift, P);
 #pragma unroll
       for (int k = 0; k < 8; ++k) {
         if (k < cnt) {
@@ -3313,6 +3338,7 @@ __global__ void __launch_bounds__(256) Dsv41VerifyExpertKernel(
 #if defined(__HIP_DEVICE_COMPILE__)
   constexpr int R_MAX = Split ? 1 : 6, kT = crucible::TileDwords(K), kChunk = 8;
   constexpr int kChunkDw = kChunk * kT;
+  constexpr bool paired = Split && (K == 1 || K == 2);
   // Reuse the weight buffer for the output WHT. K=1 needs more space for six rows than for eight waves of weights.
   constexpr int lds_words = 8 * kChunkDw > R_MAX * 128 ? 8 * kChunkDw : R_MAX * 128;
   using Words2 = uint32_t __attribute__((ext_vector_type(2)));
@@ -3363,24 +3389,29 @@ __global__ void __launch_bounds__(256) Dsv41VerifyExpertKernel(
     const int b = grp * 8 + wave;
 
     const int offset = split * span;
-    const auto rs = crucible::StreamRsrc(Dsv41UniformPtr(lin.tiles) + (static_cast<size_t>(b) * A + offset) * kT,
-                                         static_cast<uint32_t>(span * kT * 4u));
+    const auto column = Dsv41ExpertLayout<K>(lin, b, A, out_dim);
+    const auto rs = crucible::StreamRsrc(Dsv41UniformPtr(lin.tiles) + (column.base + column.Offset(offset)) * kT,
+                                         static_cast<uint32_t>(column.Extent(span) * kT * 4u));
     // Preserve the live 4/2 partition and channel phase, including the split index.
     const int phase = Split ? __builtin_amdgcn_readfirstlane(
                                   (wave * 3 + grp * 5 + z * 7 + e * 3 + split) % n_chunks) : 0;
     auto chunk_at = [&](int i) { return i + phase < n_chunks ? i + phase : i + phase - n_chunks; };
 
     Dsv41MoeChunk<K> weights;
-    auto load_w = [&](int chunk) { weights.Load(rs, lane, chunk); };
+    auto load_w = [&](int chunk) { weights.Load(rs, lane, chunk * column.stride); };
     auto store_chunk = [&](int cc) {
       weights.Store(wt_wave, lane);
       const size_t dbase = static_cast<size_t>(offset) * 8 + cc * 64 + lane * 2;
 #pragma unroll
       for (int r = 0; r < R_MAX; ++r) {
         if (r < cnt) {
-          reinterpret_cast<Words2*>(xs_wave + r * 64)[lane] =
-              *reinterpret_cast<const Words2*>(
-                  xh_u32 + static_cast<size_t>(sl[r]) * xrow + dbase);
+          const auto x = *reinterpret_cast<const Words2*>(xh_u32 + static_cast<size_t>(sl[r]) * xrow + dbase);
+          if constexpr (paired) {
+            xs_wave[sub2::PairedWindow<K>::ActivationSlot(2 * lane)] = x[0];
+            xs_wave[sub2::PairedWindow<K>::ActivationSlot(2 * lane + 1)] = x[1];
+          } else {
+            reinterpret_cast<Words2*>(xs_wave + r * 64)[lane] = x;
+          }
         }
       }
       crucible::GemmWaveSync();
@@ -3396,11 +3427,29 @@ __global__ void __launch_bounds__(256) Dsv41VerifyExpertKernel(
     for (int c = 0; c < n_chunks; ++c) {
       store_chunk(chunk_at(c));
       if (c + 1 < n_chunks) load_w(chunk_at(c + 1));
+      if constexpr (Split && Dsv41ExpertColumn::Supports(K)) {
+        // Full unrolling keeps the paired activation quartets at fixed VGPRs.
+#pragma unroll
+        for (int f = 0; f < kChunk; ++f) {
+          const uint32_t* tp = wt_wave + f * kT;
+          if constexpr (paired) {
+            sub2::PairedStep<K>(tp, xs_wave, lane, f, acc[0][0], acc[0][1]);
+          } else {
+            __half2 p[4];
+            sub2::ScheduledLane<K>(tp[d0], tp[d1], win.shift, p);
+            const uint32_t* xr = xs_wave + f * 8 + q;
+            crucible::DualDot2(p, __builtin_bit_cast(__half2, xr[0]), __builtin_bit_cast(__half2, xr[4]),
+                                acc[0][0], acc[0][1]);
+          }
+        }
+        crucible::GemmWaveSync();
+        continue;
+      }
 #pragma unroll 4
       for (int f = 0; f < kChunk; ++f) {
         const uint32_t* tp = wt_wave + f * kT;
         __half2 P[4];
-        crucible::DecodeLane<K, crucible::kMulTrue16, crucible::kCbMul1>(tp[d0], tp[d1], 0u, win.shift, P);
+        crucible::DecodeLane<K, crucible::kMulTrue16, crucible::kCbMul1>(tp[d0], tp[d1], K == 35 ? tp[(d0 + 2) % kT] : 0u, win.shift, P);
         const int xoff = f * 8 + q;
 #pragma unroll
         for (int r = 0; r < R_MAX; ++r) {
@@ -3418,6 +3467,11 @@ __global__ void __launch_bounds__(256) Dsv41VerifyExpertKernel(
       crucible::GemmWaveSync();
     }
 
+    if constexpr (paired) {
+      float* part = (z ? out_b : out_a) + (static_cast<size_t>(split) * slots + u) * out_dim;
+      sub2::PairedFinish<K>(acc[0][0], acc[0][1], lane, part + b * 16);
+      continue;
+    }
 #pragma unroll
     for (int r = 0; r < R_MAX; ++r) {
       if (r < cnt) {
@@ -3537,7 +3591,14 @@ Dsv41MoeDenseLinearKernel(const Dsv41DeviceExpert* __restrict__ experts, const i
     const int src_row = (mat_kind == 2) ? slot : (slot / topk);
     const float* xr = src + static_cast<size_t>(src_row) * static_cast<size_t>(in_dim);
     float acc = 0.0f;
-    if (lin.IsDenseF16()) {
+    if (lin.IsBlockFp8()) {
+      const auto* wr = Dsv41UniformPtr(lin.weight_fp8) + size_t(o) * in_dim;
+      const auto* sc = Dsv41UniformPtr(lin.block_scale) + size_t(o / 32) * (in_dim / 32);
+      for (int i = lane; i < in_dim; i += 32) {
+        const float w = Dsv41F8E4M3FnToF32(wr[i]) * Dsv41BlockScale(sc[i / 32]);
+        acc = fmaf(xr[i], w, acc);
+      }
+    } else if (lin.IsDenseF16()) {
       const __half* wr = Dsv41UniformPtr(lin.weight_f16) + static_cast<size_t>(o) * static_cast<size_t>(in_dim);
       for (int i = lane; i < in_dim; i += 32) acc = fmaf(xr[i], __half2float(wr[i]), acc);
     } else if (lin.weight_f32 != nullptr) {

@@ -235,7 +235,11 @@ pub fn build_native_backend_with_mode(
     {
         // M3a M2: point opts.executable at the resolved plugin .so so engine_id logs the actual loaded file.
         opts.executable = plugin_path.to_string_lossy().into_owned();
-        let expected = if explicit { None } else { Some(super::plugin_link::checkpoint_family(&ckpt_path)) };
+        let expected = if explicit && !super::nemochonk::is_nano(&ckpt_path) {
+            None
+        } else {
+            Some(super::plugin_link::checkpoint_family(&ckpt_path))
+        };
         let backend = BatchedEngineBackend::start_with_link(opts, move |argv, env, shared| {
             // M3a R2 H1: freeze server_version()/server_commit() OnceLocks before apply_filtered_env strips CRUCIBLE_ROOT.
             let _ = crate::version::server_version();
@@ -247,6 +251,9 @@ pub fn build_native_backend_with_mode(
         })
         .map_err(map_sched_error)?;
         return Ok(backend);
+    }
+    if super::nemochonk::is_nano(&ckpt_path) {
+        return Err(Raised::native("FileNotFoundError", "NemoChonk requires libcrucible_nemochonk.so."));
     }
     let backend = BatchedEngineBackend::start(opts).map_err(map_sched_error)?;
     Ok(backend)

@@ -427,6 +427,43 @@ static void CheckSplitRows() {
   table.LookupSingleRow(1, 0, row.data());
   CHECK(row.front() == -0.5f);
   table.Close();
+  // A separate manifest must override a stale monolithic file, but never a partial main index.
+  const std::string f1 = "model-00047-of-00048.safetensors", f14 = "model-00048-of-00048.safetensors";
+  WriteSafetensorsFile(dir / f1, {w1, s1});
+  WriteSafetensorsFile(dir / f14, {w14, s14});
+  auto external = [&](const std::string& file, bool complete = true) {
+    std::ofstream out(dir / "external_engram.json");
+    out << R"({"source":"DeepSeek-V4.1-Flash-1214","weight_map":{)"
+        << '"' << w1.name << "\":\"" << file << "\",\"" << s1.name << "\":\"" << f1 << "\",\""
+        << w14.name << "\":\"" << f14 << '"';
+    if (complete) out << ",\"" << s14.name << "\":\"" << f14 << '"';
+    out << "}}";
+  };
+  external(f1);
+  table.Open(legacy, cfg);
+  CHECK(CountOpenFds() == before + 2 && legacy.MappedShardCount() == 0);
+  table.LookupSingleRow(0, 1, row.data());
+  CHECK(row.front() == 2.0f);
+  table.LookupSingleRow(1, 0, row.data());
+  CHECK(row.back() == -0.5f);
+  table.Close();
+  index(false);
+  rejects();
+  std::ofstream(dir / "model.safetensors.index.json") << R"({"weight_map":{}})";
+  external(f1, false);
+  rejects();
+  fs::create_symlink(f1, dir / "linked.safetensors");
+  for (const auto& file : {"../" + dir.filename().string() + "/" + f1, (dir / f1).string(),
+                           std::string("linked.safetensors"), std::string("..\\outside.safetensors")}) {
+    external(file);
+    rejects();
+  }
+  std::ofstream(dir / "external_engram.json") << R"({"weight_map":{},"weight_map":{}})";
+  rejects();
+  index(true);
+  table.Open(ck, cfg);
+  CHECK(CountOpenFds() == before + 2);
+  table.Close();
   fs::remove_all(dir);
 }
 

@@ -456,12 +456,13 @@ pub fn prepare_serve_full(
     }
     let ple_host_active = set_ple_host || existing_ple_env == Some("1");
 
+    let is_nemochonk = super::nemochonk::is_nano(&ckpt);
     let is_inkling2 = formats::is_inkling2(&ckpt);
     let is_glm5next = formats::is_glm5next(&ckpt);
     let is_deepseekv41 = formats::is_deepseekv41(&ckpt);
 
     // 3. Native Rust Qwen4 mtp_fc_hidden_bf16.safetensors fetch (not applicable to Inkling 2, GLM-5.3-Flash, or DeepSeek-V4.1)
-    if !flags.no_auto_mtp && !flags.has_dflash && !is_inkling2 && !is_glm5next && !is_deepseekv41 {
+    if !flags.no_auto_mtp && !flags.has_dflash && !is_inkling2 && !is_glm5next && !is_deepseekv41 && !is_nemochonk {
         let mut m_opts = mtp_opts.clone();
         m_opts.offline = m_opts.offline || flags.offline;
         if let Some(applied) = mtp_fetch::ensure_mtp_patch(&ckpt, &m_opts)? {
@@ -518,7 +519,20 @@ pub fn prepare_serve_full(
     }
 
     // 4. 96 GB / 128 GB Strix Halo UMA auto-fit for omitted layout flags (inserted before `--` at index 1).
-    if !flags.no_auto_fit && !flags.serial {
+    if is_nemochonk {
+        // The Nano Preview plugin has one fixed layout. Disabling auto-fit does not bypass admission.
+        let (ctx, _) = super::nemochonk::preflight(&ckpt, &parsed, host)?;
+        if !flags.no_auto_fit {
+            let mut layout = Vec::new();
+            for (dest, value) in [("ctx", ctx), ("streams", 1), ("conversation_cache_mib", 0)] {
+                if parsed.get(dest).is_none() {
+                    layout.extend([format!("--{}", dest.replace('_', "-")), value.to_string()]);
+                }
+            }
+            out.splice(1..1, layout);
+            notes.push(format!("crucible: NemoChonk Nano Preview, one slot, {ctx} positions, {} resident bytes before reserve", super::nemochonk::resident_bytes(ctx)?));
+        }
+    } else if !flags.no_auto_fit && !flags.serial {
         // The native parser resolves abbreviations, repeated flags and Python integer syntax.
         let mut flags = flags;
         flags.explicit_ctx = parsed.int("ctx");
@@ -540,7 +554,8 @@ pub fn prepare_serve_full(
             parsed.int("prefill"),
             parsed.str("dflash").is_some(),
         );
-        let (fp, storage, moe) = uma_fit::measure_checkpoint_for_window(&ckpt, window, dtype.as_deref(), moe);
+        let (fp, storage, moe) =
+            uma_fit::measure_checkpoint_for_run(&ckpt, window, dtype.as_deref(), moe, parsed.flag("vision"));
         let run = memory_fit::GlmRun {
             prefill: moe.prefill.unwrap_or(0),
             mtp: window != 0,
@@ -1453,7 +1468,7 @@ pub fn run_setup(args: &[String]) -> i32 {
         rt.lib.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "none".into()),
     );
     println!("Pinned fallback runtime: ROCm {} (HIP {}, {} files)", pin.rocm, pin.hip, pin.members.len());
-    for fam in ["qwen4", "flashnext", "hy4", "inkling2", "glm5next", "deepseekv41"] {
+    for fam in ["qwen4", "flashnext", "hy4", "inkling2", "glm5next", "deepseekv41", "nemochonk"] {
         if let Some(p) = plugin_link::find_plugin(fam, plugin_env.as_deref(), exe_path.as_deref()) {
             println!("Plugin {fam}: {}", p.display());
         }

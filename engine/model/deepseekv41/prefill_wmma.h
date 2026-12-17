@@ -3,17 +3,17 @@
 
 #include "../../exl3/prefill_linear.h"
 #include "gpu_kernels.h"
+#include "prefill_policy.h"
 
 namespace crucible::deepseekv41 {
 
-constexpr int kDsv41RouteRows = 32;
+constexpr int kDsv41RouteRows = kDsv41RouteRowsSmall;
 constexpr int kDsv41RouteExperts = 512;  // Dsv41MoeGateKernel's score array
 
-// Each extra 16 rows reuses the decoded fragment, but consumes eight more
-// accumulators per column tile. Use the largest tile only for a busy grid.
+// Each extra 16 rows reuses the decoded fragment, but consumes eight more accumulators per column tile.
+// Dsv41RouteHeightFor (prefill_policy.h) holds the silicon-measured switch point.
 inline int Dsv41RouteHeight(int k, int slots, int experts) {
-  if (!Dsv41MoeWidths::FastWidth(k)) return kDsv41RouteRows;
-  return slots >= kDsv41RouteRows * experts ? 128 : kDsv41RouteRows;
+  return Dsv41RouteHeightFor(Dsv41MoeWidths::FastWidth(k), slots, experts);
 }
 
 // The first tile for each active expert needs one row. Additional tiles need a full tile of rows.
@@ -129,7 +129,14 @@ __device__ __forceinline__ void Dsv41PackedProject(const Dsv41DeviceLinear& lin,
   const Exl3GemmJob job{Dsv41UniformPtr(lin.tiles), x, nullptr, nullptr, lin.in_dim, lin.out_dim, end, 1, K, rows, 0};
   const Exl3GemmItem item{0, 0, first, b0};
   GemmF8 accum[2 * RM];
-  PrefillWideBody<K, RM, 2, true, Routed, true>(job, item, reinterpret_cast<uint32_t*>(stage), accum);
+  if constexpr (Routed && Dsv41ExpertColumn::Supports(K)) {
+    // Both blocks belong to the same stripe because the wave starts at an even block.
+    const int b = b0 + 2 * __builtin_amdgcn_readfirstlane(threadIdx.x >> 5);
+    const auto column = Dsv41ExpertLayout<K>(lin, b, lin.in_dim >> 4, lin.out_dim);
+    PrefillWideBody<K, RM, 2, true, Routed, true>(job, item, reinterpret_cast<uint32_t*>(stage), accum, column);
+  } else {
+    PrefillWideBody<K, RM, 2, true, Routed, true>(job, item, reinterpret_cast<uint32_t*>(stage), accum);
+  }
   const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
   const int col = b0 * 16 + lane * 4;
   __half sc[4];
@@ -176,8 +183,25 @@ __global__ void __launch_bounds__(128) Dsv41RouteProjectKernel(
   const auto& ex = experts[tile.expert_id];
   const auto& lin = kind == 0 ? ex.w1 : (kind == 1 ? ex.w3 : ex.w2);
   alignas(16) __shared__ float stage[16 * kFusedPad];
-  Dsv41PackedProject<K, Height / 16, true>(lin, x, slots, tile.start, tile.start + tile.count,
-                                                   order, lin.out_dim, true, out, stage);
+  auto project = [&]<int Width>() {
+    Dsv41PackedProject<Width, Height / 16, true>(lin, x, slots, tile.start, tile.start + tile.count,
+                                                order, lin.out_dim, true, out, stage);
+  };
+  if constexpr (K != 0) {
+    project.template operator()<K>();
+  } else {
+    // Each grouped tile contains one expert. Dispatch once per workgroup rather
+    // than launching a full grid of mostly empty tasks for every possible K.
+    switch (__builtin_amdgcn_readfirstlane(lin.exl3_k)) {
+      case 1: project.template operator()<1>(); break;
+      case 15: project.template operator()<15>(); break;
+      case 2: project.template operator()<2>(); break;
+      case 25: project.template operator()<25>(); break;
+      case 3: project.template operator()<3>(); break;
+      case 35: project.template operator()<35>(); break;
+      case 4: project.template operator()<4>(); break;
+    }
+  }
 }
 
 // All routed projections round to BF16 before the next operator. Preserve
@@ -271,14 +295,19 @@ __global__ void __launch_bounds__(256) Dsv41PackDenseKernel(
 
 constexpr int kDsv41DenseRows = 128;
 
-__global__ void __launch_bounds__(128) Dsv41K5ProjectKernel(
+// One instantiation per EXL3 width: a K=6 branch inside the K=5 body would raise its register count and
+// spill (exl3/prefill_linear.h notes 544 B scratch for a mixed K3..6 body). Weight loads keep aux=0 because
+// all 128-row tiles of a column block reuse the same weight tiles through L2 and MALL.
+template <int K>
+__global__ void __launch_bounds__(128) Dsv41DenseProjectKernel(
     Dsv41DeviceLinear lin, const Dsv41DeviceLinear* groups, int count, const __half* x, int rows,
     bool round, float* out) {
+  static_assert(Dsv41PackedDenseWidth(K), "packed dense prefill supports EXL3 K=5 and K=6");
   const int group = blockIdx.z;
   if (groups) lin = groups[group];
   const int first = blockIdx.y * kDsv41DenseRows;
   alignas(16) __shared__ float stage[16 * kFusedPad];
-  Dsv41PackedProject<5, kDsv41DenseRows / 16, false>(lin, x + static_cast<size_t>(group) * rows * lin.in_dim,
+  Dsv41PackedProject<K, kDsv41DenseRows / 16, false>(lin, x + static_cast<size_t>(group) * rows * lin.in_dim,
       rows, first, rows, nullptr, count * lin.out_dim, round, out + group * lin.out_dim, stage);
 }
 

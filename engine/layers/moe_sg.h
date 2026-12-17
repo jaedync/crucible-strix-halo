@@ -277,6 +277,7 @@ __device__ __forceinline__ void MoeSgUnitK4(const LinJob& j, int cb, uint32_t* x
   // Full rounds only (32/8 on Qwen4, 40/10 on Flash-Next): each ring slot keeps its registers, and a block ends at the
   // end of a round.
   if (steps % D != 0) __builtin_trap();
+  constexpr int kEffCache = DecodeStreamCacheHint(CACHE);
   if constexpr (StageX) {
     static_assert(CB == 1, "StageX supports single column block per gate/up unit");
     if (steps & 1) __builtin_trap();
@@ -285,7 +286,7 @@ __device__ __forceinline__ void MoeSgUnitK4(const LinJob& j, int cb, uint32_t* x
     B128u4 wr[D];
 #pragma unroll
     for (int f = 0; f < D; ++f) {
-      wr[f] = __builtin_amdgcn_raw_buffer_load_b128(rs, lane * 16, f * 512, CACHE);
+      wr[f] = __builtin_amdgcn_raw_buffer_load_b128(rs, lane * 16, f * 512, kEffCache);
       __builtin_amdgcn_sched_barrier(0);
     }
     auto step = [&](int s, int f, auto do_stage) {
@@ -305,7 +306,7 @@ __device__ __forceinline__ void MoeSgUnitK4(const LinJob& j, int cb, uint32_t* x
         SgTranspose(v, lane);
         SgTranspose(p, lane);
       }
-      wr[f] = __builtin_amdgcn_raw_buffer_load_b128(rs, lane * 16, (s + D) * 512, CACHE);
+      wr[f] = __builtin_amdgcn_raw_buffer_load_b128(rs, lane * 16, (s + D) * 512, kEffCache);
       __builtin_amdgcn_sched_barrier(0);
       const uint32_t* xsl = xw + (s & 1) * N * 32 + e * 8;
 #pragma unroll
@@ -376,7 +377,7 @@ __device__ __forceinline__ void MoeSgUnitK4(const LinJob& j, int cb, uint32_t* x
 #pragma unroll
   for (int f = 0; f < D; ++f) {
     xs.Load(xstep(f + 1), xr[(f + 1) % D]);
-    wr[f] = __builtin_amdgcn_raw_buffer_load_b128(rs, lane * 16, f * 512, CACHE);
+    wr[f] = __builtin_amdgcn_raw_buffer_load_b128(rs, lane * 16, f * 512, kEffCache);
     __builtin_amdgcn_sched_barrier(0);
   }
   xs.Store(xw, xw + 2 * N * 32, x0, lane);
@@ -394,7 +395,7 @@ __device__ __forceinline__ void MoeSgUnitK4(const LinJob& j, int cb, uint32_t* x
     }
     // Refill immediately after transpose (wr[f] and xr[(f+1)%D] are dead) to maximize load overlap and lower VGPRs.
     if constexpr (MUT != 11) xs.Load(xstep(s + 1 + D), xr[(f + 1) % D]);
-    wr[f] = __builtin_amdgcn_raw_buffer_load_b128(rs, lane * 16, (s + D) * 512, CACHE);
+    wr[f] = __builtin_amdgcn_raw_buffer_load_b128(rs, lane * 16, (s + D) * 512, kEffCache);
     __builtin_amdgcn_sched_barrier(0);
     const uint32_t* xsl = xw + (s & 1) * N * 32 + e * 8;
 #pragma unroll
@@ -454,12 +455,13 @@ __device__ __forceinline__ void MoeSgUnitK6(const LinJob& j, int cb, uint32_t* x
   const int o0 = 4 * win.d0, o1 = 4 * ((win.d0 + 1) % T), o2 = 4 * ((win.d0 + 2) % T);
   uint32_t wr[DS][4][3];
   auto load_step = [&](int s, uint32_t (&dst)[4][3]) {
+    constexpr int kEffCache = DecodeStreamCacheHint(CACHE);
 #pragma unroll
     for (int g = 0; g < 4; ++g) {
       const int so = (4 * s + g) * T * 4;
-      dst[g][0] = __builtin_amdgcn_raw_buffer_load_b32(rs, o0, so, CACHE);
-      dst[g][1] = __builtin_amdgcn_raw_buffer_load_b32(rs, o1, so, CACHE);
-      dst[g][2] = __builtin_amdgcn_raw_buffer_load_b32(rs, o2, so, CACHE);
+      dst[g][0] = __builtin_amdgcn_raw_buffer_load_b32(rs, o0, so, kEffCache);
+      dst[g][1] = __builtin_amdgcn_raw_buffer_load_b32(rs, o1, so, kEffCache);
+      dst[g][2] = __builtin_amdgcn_raw_buffer_load_b32(rs, o2, so, kEffCache);
     }
   };
   float acc[N][2];
@@ -620,24 +622,25 @@ struct SgWtChunk {
 
   template <int CACHE>
   __device__ __forceinline__ void Load(int s, Reg& r) const {
+    constexpr int kEffCache = DecodeStreamCacheHint(CACHE);
     const int so = s * kStepBytes;
     if constexpr (K == 3) {
-      r.a2 = __builtin_amdgcn_raw_buffer_load_b64(rs, vo0, so, CACHE);
-      r.b1 = __builtin_amdgcn_raw_buffer_load_b32(rs, vo1, so, CACHE);
+      r.a2 = __builtin_amdgcn_raw_buffer_load_b64(rs, vo0, so, kEffCache);
+      r.b1 = __builtin_amdgcn_raw_buffer_load_b32(rs, vo1, so, kEffCache);
     } else if constexpr (K == 35) {
-      r.a2 = __builtin_amdgcn_raw_buffer_load_b64(rs, vo0, so, CACHE);
-      r.b1 = __builtin_amdgcn_raw_buffer_load_b32(rs, vo1, so, CACHE);
-      r.c1 = __builtin_amdgcn_raw_buffer_load_b32(rs, vo2, so, CACHE);
+      r.a2 = __builtin_amdgcn_raw_buffer_load_b64(rs, vo0, so, kEffCache);
+      r.b1 = __builtin_amdgcn_raw_buffer_load_b32(rs, vo1, so, kEffCache);
+      r.c1 = __builtin_amdgcn_raw_buffer_load_b32(rs, vo2, so, kEffCache);
     } else if constexpr (K == 5) {
-      r.a4 = __builtin_amdgcn_raw_buffer_load_b128(rs, vo0, so, CACHE);
-      r.b1 = __builtin_amdgcn_raw_buffer_load_b32(rs, vo1, so, CACHE);
+      r.a4 = __builtin_amdgcn_raw_buffer_load_b128(rs, vo0, so, kEffCache);
+      r.b1 = __builtin_amdgcn_raw_buffer_load_b32(rs, vo1, so, kEffCache);
     } else if constexpr (K == 6) {
-      r.a4 = __builtin_amdgcn_raw_buffer_load_b128(rs, vo0, so, CACHE);
-      r.a2 = __builtin_amdgcn_raw_buffer_load_b64(rs, vo1, so, CACHE);
+      r.a4 = __builtin_amdgcn_raw_buffer_load_b128(rs, vo0, so, kEffCache);
+      r.a2 = __builtin_amdgcn_raw_buffer_load_b64(rs, vo1, so, kEffCache);
     } else {  // K == 7
-      r.a4 = __builtin_amdgcn_raw_buffer_load_b128(rs, vo0, so, CACHE);
-      r.a2 = __builtin_amdgcn_raw_buffer_load_b64(rs, vo1, so, CACHE);
-      r.c1 = __builtin_amdgcn_raw_buffer_load_b32(rs, vo2, so, CACHE);
+      r.a4 = __builtin_amdgcn_raw_buffer_load_b128(rs, vo0, so, kEffCache);
+      r.a2 = __builtin_amdgcn_raw_buffer_load_b64(rs, vo1, so, kEffCache);
+      r.c1 = __builtin_amdgcn_raw_buffer_load_b32(rs, vo2, so, kEffCache);
     }
   }
 
@@ -678,11 +681,12 @@ __device__ __forceinline__ void MoeSgUnitK8(const LinJob& j, int cb, uint32_t* x
   const uint32_t* tiles = UniformPtr(j.tiles);
   const auto rs = StreamRsrc(tiles + (size_t)cb * A * T, (uint32_t)CB * A * T * 4);
   auto xstep = [&](int s) { return CB == 1 ? s : s % steps; };
+  constexpr int kEffCache = DecodeStreamCacheHint(CACHE);
   B128u2 wr[DS][4];
   auto load_step = [&](int s, B128u2 (&dst)[4]) {
 #pragma unroll
     for (int g = 0; g < 4; ++g)
-      dst[g] = __builtin_amdgcn_raw_buffer_load_b64(rs, lane * 8, (4 * s + g) * 256, CACHE);
+      dst[g] = __builtin_amdgcn_raw_buffer_load_b64(rs, lane * 8, (4 * s + g) * 256, kEffCache);
   };
   float acc[N][2];
 #pragma unroll
@@ -731,7 +735,7 @@ __device__ __forceinline__ void MoeSgUnitK8(const LinJob& j, int cb, uint32_t* x
         const uint32_t w0 = (lane & 15) == 0 ? px : p16;
         __half2 P[4];
         DecodeLane<8, kMulMode>(w0, wa, wb, 24, P);
-        wr[f][g] = __builtin_amdgcn_raw_buffer_load_b64(rs, lane * 8, (4 * (s + DS) + g) * 256, CACHE);
+        wr[f][g] = __builtin_amdgcn_raw_buffer_load_b64(rs, lane * 8, (4 * (s + DS) + g) * 256, kEffCache);
         __builtin_amdgcn_sched_barrier(0);
 #pragma unroll
         for (int r = 0; r < N; ++r) {
@@ -788,7 +792,7 @@ __device__ __forceinline__ void MoeSgUnitK8(const LinJob& j, int cb, uint32_t* x
         const uint32_t w0 = (lane & 15) == 0 ? px : p16;
         __half2 P[4];
         DecodeLane<8, kMulMode>(w0, wa, wb, 24, P);
-        wr[f][g] = __builtin_amdgcn_raw_buffer_load_b64(rs, lane * 8, (4 * (s + DS) + g) * 256, CACHE);
+        wr[f][g] = __builtin_amdgcn_raw_buffer_load_b64(rs, lane * 8, (4 * (s + DS) + g) * 256, kEffCache);
         __builtin_amdgcn_sched_barrier(0);
 #pragma unroll
         for (int r = 0; r < N; ++r) {

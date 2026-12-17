@@ -1,0 +1,14 @@
+#include "nemochonk_backend.h"
+#include "../model/nemochonk/forward.h"
+
+namespace crucible::ffi {
+std::unique_ptr<EngineBackend> LoadEngineBackend(const LoadConfig& cfg) {
+  if (cfg.context < 1 || cfg.context > nemochonk::kNemoContext)
+    throw Failure(CRUCIBLE_E_INVALID_ARGUMENT,"NemoChonk context outside 1..1048576");
+  try {
+    return std::make_unique<nemochonk::NemoEngine<nemochonk::Network>>(cfg);
+  } catch (const nemochonk::NemoCapacityError& e) {
+    throw Failure(CRUCIBLE_E_REFUSED,e.what());
+  }
+}
+}  // namespace crucible::ffi

@@ -87,7 +87,7 @@ impl Tiktoken {
                 _ => None,
             };
             let end = next.as_ref().map_or(text.len(), |m| m.start());
-            self.encode_ordinary(&text[start..end], &mut out)?;
+            self.encode_ordinary(&text[start..end], &mut out, false)?;
             match next {
                 Some(m) => {
                     out.push(self.specials[m.as_str()]);
@@ -98,14 +98,35 @@ impl Tiktoken {
         }
     }
 
-    fn encode_ordinary(&self, text: &str, out: &mut Vec<Rank>) -> Result<(), TiktokenError> {
+    fn encode_piece(&self, piece: &[u8], out: &mut Vec<Rank>) -> Result<(), TiktokenError> {
+        if let Some(token) = self.encoder.get(piece) {
+            out.push(*token);
+            return Ok(());
+        }
+        byte_pair_encode(piece, &self.encoder, out)
+    }
+
+    pub(crate) fn encode_ordinary(
+        &self,
+        text: &str,
+        out: &mut Vec<Rank>,
+        group_digits: bool,
+    ) -> Result<(), TiktokenError> {
         for piece in self.pattern.find_iter(text) {
-            let piece = piece.map_err(|e| TiktokenError(e.to_string()))?.as_str().as_bytes();
-            if let Some(token) = self.encoder.get(piece) {
-                out.push(*token);
-                continue;
+            let piece = piece.map_err(|e| TiktokenError(e.to_string()))?.as_str();
+            let mut start = 0;
+            if group_digits && piece.chars().next().is_some_and(char::is_numeric) {
+                // The v15 pattern groups numeric runs in threes from the right. Count Unicode
+                // numbers, not bytes. A regex lookahead on every third digit would be quadratic.
+                let len = piece.chars().count();
+                for (i, (end, _)) in piece.char_indices().enumerate().skip(1) {
+                    if (len - i).is_multiple_of(3) {
+                        self.encode_piece(&piece.as_bytes()[start..end], out)?;
+                        start = end;
+                    }
+                }
             }
-            byte_pair_encode(piece, &self.encoder, out)?;
+            self.encode_piece(&piece.as_bytes()[start..], out)?;
         }
         Ok(())
     }

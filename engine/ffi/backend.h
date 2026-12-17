@@ -37,6 +37,8 @@ struct LoadConfig {
   int context = 0;
   int prefill_rows = -1;
   int mtp_window = -1;
+  // Backends that allocate the entire slot at load need the reserve before CreateSession.
+  int host_reserve_mib = 8192;
 };
 
 struct EngineInfo {

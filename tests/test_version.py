@@ -5,6 +5,8 @@ from pathlib import Path
 
 import pytest
 
+from bundle_fakes import FAMILIES
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -57,8 +59,7 @@ def test_bundled_plugin_families_match_across_release_bundle_and_installer():
     import release_engine
     from crucible_cli import bundle
 
-    expected = ("deepseekv41", "flashnext", "glm5next", "inkling2", "qwen4")
-    assert release_engine.FAMILIES == expected
-    assert bundle.FAMILIES == expected
-    joined = ", ".join(f'"{family}"' for family in expected)
+    assert release_engine.FAMILIES == FAMILIES
+    assert bundle.FAMILIES == FAMILIES
+    joined = ", ".join(f'"{family}"' for family in FAMILIES)
     assert f"FAMILIES = ({joined})" in (ROOT / "install.sh").read_text()

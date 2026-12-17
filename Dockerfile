@@ -1,6 +1,6 @@
 # Zero-Python container image of Crucible for gfx1151, built from a pinned release tag.
-# The image holds no model: mount an EXL3 pack or a Qwen4 checkpoint as a volume (docs/DOCKER.md).
-ARG CRUCIBLE_VERSION=v0.45.1
+# The image holds no model. Mount a supported checkpoint as a volume (docs/DOCKER.md).
+ARG CRUCIBLE_VERSION=v0.46.0
 ARG ROCM_IMAGE=docker.io/rocm/dev-ubuntu-24.04:10.2.0-full
 ARG RUNTIME_IMAGE=docker.io/library/ubuntu:24.04
 ARG RUST_IMAGE=docker.io/library/rust:1.91-slim-bookworm
@@ -14,7 +14,7 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/*
 RUN git clone --depth 1 --branch "${CRUCIBLE_VERSION}" "${CRUCIBLE_REPO}" /opt/crucible
 WORKDIR /opt/crucible
-# Build the per-family engine plugins (libcrucible_qwen4.so, libcrucible_flashnext.so, libcrucible_glm5next.so, libcrucible_inkling2.so, libcrucible_deepseekv41.so) with zero RPATH.
+# The published five-plugin tags have no NemoChonk target. Require it for all new builds.
 RUN cmake -S . -B build/qwen4 -G Ninja -DGPU_ARCH=gfx1151 -DQWEN4_MODEL_TARGET=ON -DCRUCIBLE_EMBED_RPATH=OFF \
  && ninja -C build/qwen4 -j "${BUILD_JOBS}" crucible_plugin \
  && cmake -S . -B build/flashnext -G Ninja -DGPU_ARCH=gfx1151 -DQWEN4_MODEL_TARGET=OFF -DCRUCIBLE_EMBED_RPATH=OFF \
@@ -25,6 +25,11 @@ RUN cmake -S . -B build/qwen4 -G Ninja -DGPU_ARCH=gfx1151 -DQWEN4_MODEL_TARGET=O
  && cp build/flashnext/lib/libcrucible_glm5next.so /opt/crucible/lib/crucible/libcrucible_glm5next.so \
  && cp build/flashnext/lib/libcrucible_inkling2.so /opt/crucible/lib/crucible/libcrucible_inkling2.so \
  && cp build/flashnext/lib/libcrucible_deepseekv41.so /opt/crucible/lib/crucible/libcrucible_deepseekv41.so \
+ && case "$CRUCIBLE_VERSION" in \
+      v0.44.2[7-9]|v0.44.3[0-3]|v0.45.[01]) ;; \
+      *) ninja -C build/flashnext -j "${BUILD_JOBS}" crucible_plugin_nemochonk \
+         && cp build/flashnext/lib/libcrucible_nemochonk.so /opt/crucible/lib/crucible/ ;; \
+    esac \
  && rm -rf build/qwen4 build/flashnext .git
 
 FROM ${RUST_IMAGE} AS rust-build

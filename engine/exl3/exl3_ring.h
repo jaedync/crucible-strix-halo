@@ -47,7 +47,7 @@ __device__ __forceinline__ void Load(const LinJob& job, const GemvItem& item,
       vo = col < item.nb ? ((item.b0 + col) * A + a0) * T * 4 + off * 16 : (int)bytes;
       so = seq * kChunk * T * 4;
     }
-    const auto raw = __builtin_amdgcn_raw_buffer_load_b128(rs, vo, so, 0);
+    const auto raw = __builtin_amdgcn_raw_buffer_load_b128(rs, vo, so, kCacheSlcDlc);
     return *reinterpret_cast<const uint4*>(&raw);
   };
 #define LR_LD(R, S) \

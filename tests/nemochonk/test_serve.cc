@@ -1,0 +1,486 @@
+// CPU-only batch-v1 contract test. Link the bridge with this mock, not the model backend.
+#include "../../engine/ffi/backend.h"
+#include "../../engine/exl3/safetensors.h"
+#include "../../engine/serve/serve_line.h"
+
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <limits>
+#include <map>
+#include <utility>
+
+namespace {
+using namespace crucible::ffi;
+
+#define CHECK(condition)                                                           \
+  do {                                                                             \
+    if (!(condition)) {                                                            \
+      std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #condition);   \
+      std::exit(1);                                                                \
+    }                                                                              \
+  } while (false)
+
+// Keep the raw JSON values so the test distinguishes booleans, strings and numbers.
+using Object = std::map<std::string, std::string>;
+Object Fields(std::string_view line) {
+  CHECK(line.find('\n') == line.npos && line.find('\0') == line.npos);
+  st::Scanner s(line, "event", true);
+  Object fields;
+  s.Expect('{');
+  while (!s.Peek('}')) {
+    const auto key = s.Str();
+    s.Expect(':');
+    s.Ws();
+    const size_t start = s.pos();
+    s.Skip();
+    CHECK(fields.emplace(key, line.substr(start, s.pos() - start)).second);
+    s.Separator('}');
+  }
+  s.Expect('}');
+  s.Finish();
+  return fields;
+}
+
+struct Mock {
+  LoadConfig load;
+  SessionConfig config;
+  OpenRequest request;
+  int load_failure = 0, create_failure = 0, open_failure = 0;
+  bool fail_after_open = false, prefill_error = false, poison_step = false, poison_reply = false;
+  bool fatal_step = false, stale_token = false, bad_count = false;
+  bool fail_settle = false, incomplete_context = false, ignore_stop = false, wrong_reason = false;
+  bool poisoned = false;
+  int loads = 0, opens = 0, closes = 0, settles = 0, prefills = 0, steps = 0;
+  uint64_t active = 0, generation = 0, cursor = 0, generated = 0;
+} mock;
+
+class Session final : public SessionBackend {
+ public:
+  SessionInfo Info() const override { return {1, mock.load.context, mock.load.context > 256 ? 256 : 16}; }
+  bool Poisoned() const override { return mock.poisoned; }
+  Events Open(uint64_t id, const OpenRequest& request) override {
+    CHECK(id && !mock.active);
+    ++mock.opens;
+    if (mock.open_failure) throw Failure(mock.open_failure, "cannot \"open\"\nthis request");
+    mock.request = request;
+    mock.active = id;
+    ++mock.generation;
+    mock.generated = mock.cursor = 0;
+    if (mock.fail_after_open) throw std::runtime_error("failure after slot assignment");
+    return {Make(CRUCIBLE_EVENT_OPENED)};
+  }
+  Events Prefill(uint64_t id, const std::vector<uint64_t>& decoders, int every, const PartCallback& part) override {
+    CHECK(mock.active == id && decoders.empty() && every == 16 && !part);
+    ++mock.prefills;
+    if (mock.prefill_error) {
+      Event error = Make(CRUCIBLE_EVENT_ERROR);
+      error.message = "a \"quoted\" error\nline";
+      mock.active = 0;
+      return {error};
+    }
+    mock.cursor += Info().pass_rows;
+    if (mock.cursor < mock.request.ids.size()) return {};
+    return Generate({1});
+  }
+  Events Step(const std::vector<uint64_t>& ids) override {
+    CHECK(ids.size() == 1 && ids.front() == mock.active);
+    ++mock.steps;
+    if (mock.fatal_step) throw crucible::FatalError(crucible::FatalKind::kDevice, 1, "fatal");
+    if (mock.poison_step) {
+      mock.poisoned = true;
+      throw Failure(CRUCIBLE_E_DEVICE, "device failure");
+    }
+    if (mock.poison_reply) mock.poisoned = true;
+    return Generate({2});
+  }
+  Events VerifyStep(const std::vector<uint64_t>& ids) override {
+    CHECK(ids.size() == 1 && ids.front() == mock.active);
+    return Generate({3, 4});
+  }
+  Events SpecStep(uint64_t id) override {
+    CHECK(mock.active == id);
+    return Generate({5, 6, 2});
+  }
+  void Close(uint64_t id) override {
+    CHECK(mock.active == id && !Poisoned());
+    mock.active = 0;
+    ++mock.closes;
+  }
+  void Settle() override {
+    CHECK(!Poisoned());
+    ++mock.settles;
+    if (mock.fail_settle) throw Failure(CRUCIBLE_E_DEVICE, "cannot settle");
+  }
+
+ private:
+  Event Make(int kind) const {
+    Event e;
+    e.kind = kind;
+    e.request_id = mock.active;
+    e.slot_generation = mock.generation;
+    e.slot_context = mock.incomplete_context ? 0 : mock.load.context;
+    return e;
+  }
+  Events Generate(std::initializer_list<int> ids) {
+    const auto& req = mock.request;
+    Events out;
+    bool stopped = false;
+    for (const int token : ids) {
+      if (mock.generated == uint64_t(req.max_tokens)) break;
+      auto e = Make(CRUCIBLE_EVENT_TOKEN);
+      e.token = token;
+      if (mock.stale_token) ++e.slot_generation;
+      out.push_back(e);
+      ++mock.generated;
+      stopped = req.default_stop ? token == 2 : std::ranges::find(req.stop_ids, token) != req.stop_ids.end();
+      if (mock.ignore_stop) stopped = false;
+      if (stopped) break;
+    }
+    if (stopped || mock.generated == uint64_t(req.max_tokens)) {
+      auto e = Make(CRUCIBLE_EVENT_DONE);
+      e.prompt_tokens = req.ids.size();
+      e.completion_tokens = mock.generated + mock.bad_count;
+      e.stopped = mock.wrong_reason ? !stopped : stopped;
+      e.prefill_seconds = 0.125;
+      e.decode_seconds = 0.25;
+      e.restore_seconds = -1;
+      e.capture_seconds = std::numeric_limits<double>::infinity();
+      e.cache_bytes = 123;
+      e.has_draft = req.spec != 0;
+      e.draft_proposed = 4;
+      e.draft_accepted = 3;
+      e.draft_steps = 2;
+      out.push_back(e);
+      mock.active = 0;  // The engine releases the request, not the bridge.
+    }
+    return out;
+  }
+};
+
+class Engine final : public EngineBackend {
+ public:
+  EngineInfo Info() const override { return {262144, mock.load.context, 16, 2, 72, 3072}; }
+  std::unique_ptr<SessionBackend> CreateSession(const SessionConfig& config) override {
+    mock.config = config;
+    if (mock.create_failure) throw Failure(mock.create_failure, "no room\nfor \"KV\"");
+    return std::make_unique<Session>();
+  }
+  void CopyLogits(int, int, float*) override { CHECK(false); }
+  int LogitRows() const override { return 0; }
+};
+
+struct Test {
+  std::string first;
+  std::vector<Object> lines;
+  std::unique_ptr<ServeBackend> serve;
+  explicit Test(std::vector<std::string> args = {"--ctx", "64", "--streams", "1"}) {
+    mock = {};
+    serve = StartServeBackend({"model", std::move(args)}, [&](auto line) {
+      if (lines.empty()) first = line;
+      lines.push_back(Fields(line));
+    });
+    CHECK(lines.size() == 1 && lines[0].at("event") == "\"ready\"");
+  }
+  void Send(std::string_view line, std::string_view op, std::optional<int> exit = {}) {
+    lines.clear();
+    CHECK(serve->Command(line) == exit);
+    CHECK(!lines.empty());
+    CHECK(lines.back().at("event") == "\"batch_end\"");
+    CHECK(lines.back().at("op") == "\"" + std::string(op) + "\"");
+    const auto& seconds = lines.back().at("engine_s");
+    CHECK(seconds.find_first_of(".eE") != seconds.npos && std::stod(seconds) >= 0);
+    for (size_t i = 0; i + 1 < lines.size(); ++i) CHECK(lines[i].at("event") != "\"batch_end\"");
+  }
+  void Bad(std::string_view line, std::string_view op, bool recoverable) {
+    Send(line, op);
+    CHECK(lines.size() == 2 && lines[0].at("event") == "\"error\"");
+    CHECK(lines[0].at("recoverable") == (recoverable ? "true" : "false"));
+    CHECK(lines[0].at("error").size() > 2);
+  }
+  void Open() {
+    Send(R"({"op":"open","request_id":1,"request":{"ids":[7,8],"max_tokens":2}})", "open");
+    CHECK(lines.size() == 2 && lines[0].at("event") == "\"opened\"");
+  }
+};
+
+void Startup() {
+  Test t({"--streams", "1", "--prefill", "16", "--ctx", "65536", "--mtp-window", "4096", "--vision", "0",
+          "--conversation-cache-mib", "0", "--host-reserve-mib", "11264", "--fit", "off"});
+  const auto& ready = t.lines[0];
+  CHECK(ready.at("protocol") == "\"batch-v1\"" && ready.at("family") == "\"nemochonk\"");
+  CHECK(ready.at("context") == "65536" && ready.at("streams") == "1" && ready.at("slot_contexts") == "[65536]");
+  CHECK(ready.at("prefill_rows") == "16" && ready.at("line_bytes") == std::to_string(crucible::ServeLineBytes(65536)));
+  CHECK(ready.at("ping") == "true" && ready.at("prefill_interleave") == "false" && ready.at("has_vision") == "false");
+  CHECK(!ready.contains("ablate_request") && !ready.contains("constraint") && !ready.contains("output_sampling"));
+  CHECK(Fields(ready.at("model")) == Fields(R"({"arch":"nemochonk","vocab":262144,"eos":2,"layers":72,"hidden":3072})"));
+  CHECK(mock.load.checkpoint == "model" && mock.load.context == 65536 && mock.load.prefill_rows == 16);
+  CHECK(mock.load.mtp_window == 4096 && mock.config.slots == 1 && mock.config.slot_contexts == std::vector<int>{65536});
+  CHECK(mock.config.cache_mib == 0 && !mock.config.fit && mock.config.host_reserve_mib == 11264);
+  CHECK(mock.load.host_reserve_mib == 11264);
+  t.Send(R"({"op":"ping"})", "ping");
+  CHECK(t.lines.size() == 1);
+  t.Send(R"({"op":"shutdown"})", "shutdown");
+  CHECK(t.lines.size() == 1);
+  CHECK(t.serve->Finish() == 0 && mock.settles == 1);
+}
+
+void StartupErrors() {
+  auto fail = [](std::vector<std::string> args, int status, int code) {
+    std::vector<Object> lines;
+    try {
+      StartServeBackend({"model", std::move(args)}, [&](auto line) { lines.push_back(Fields(line)); });
+      CHECK(false);
+    } catch (const ServeEnded& e) {
+      CHECK(e.Status() == status && e.ExitStatus() == code);
+      if (status == CRUCIBLE_E_REFUSED) {
+        CHECK(lines.size() == 1 && lines[0].at("event") == "\"admission_refused\"");
+        CHECK(st::Scanner(lines[0].at("error"), "error", true).Str() == e.what());
+      } else CHECK(lines.empty());
+    }
+  };
+  mock = {};
+  for (const auto& args : std::vector<std::vector<std::string>>{
+           {"--streams", "0"}, {"--streams", "2"}, {"--streams", "1x"}, {"--streams", "1", "--ctx"},
+           {"--streams", "1", "--ctx", "0"}, {"--streams", "1", "--ctx", "1048577"},
+           {"--streams", "1", "--prefill", "32"}, {"--streams", "1", "--mtp-window", "262145"},
+           {"--streams", "1", "--vision", "1"}, {"--streams", "1", "--conversation-cache-mib", "10"},
+           {"--streams", "1", "--host-reserve-mib", "1000"}, {"--streams", "1", "--state-dir", "/states"},
+           {"--streams", "1", "--fit", "yes"}, {"--streams", "1", "--streams", "1"}, {"--streams", "1", "--bad"}}) {
+    fail(args, CRUCIBLE_E_INVALID_ARGUMENT, 2);
+  }
+  CHECK(mock.loads == 0);
+  mock.load_failure = CRUCIBLE_E_ENGINE;
+  fail({"--streams", "1"}, CRUCIBLE_E_ENGINE, 1);
+  mock.load_failure = 0;
+  mock.create_failure = CRUCIBLE_E_REFUSED;
+  fail({"--streams", "1"}, CRUCIBLE_E_REFUSED, 4);
+}
+
+void RustRequest() {
+  Test t;
+  t.Send(R"({"op":"open","request_id":1,"request":{"ids":[1,500,262143],"max_tokens":8,"spec":3,"stop_ids":[2],)"
+         R"("temperature":0.7,"top_k":12,"top_p":0.95,"min_p":0.02,"seed":18446744073709551615,)"
+         R"("cache_control":"bypass","cache_prefix_tokens":2,"shared_prefix_tokens":1,"draft_q":0.3,)"
+         R"("draft_head":"64k","mtp_prefix":4096,"draft_adapt":0,"presence_penalty":-1,"frequency_penalty":1.25,)"
+         R"("repetition_penalty":1.1,"penalty_prompt":2,"lookup":0,"lookup_min":8,)"
+         R"("tenant":"ab0123456789cdefab0123456789cdefab0123456789cdefab0123456789cdeF"}})", "open");
+  CHECK(t.lines.size() == 2);
+  CHECK(t.lines[0] == Fields(R"({"event":"opened","request_id":1,"slot_generation":1,"slot_context":64,"cached_tokens":0})"));
+  const auto& r = mock.request;
+  CHECK(r.ids == std::vector<int>({1, 500, 262143}) && r.max_tokens == 8 && r.spec == 3 && r.slot_context == 64);
+  CHECK(!r.default_stop && r.stop_ids == std::vector<int>{2} && r.seed == UINT64_MAX);
+  CHECK(r.temperature == 0.7 && r.top_k == 12 && r.top_p == 0.95 && r.min_p == 0.02);
+  CHECK(r.presence_penalty == -1 && r.frequency_penalty == 1.25 && r.repetition_penalty == 1.1 && r.penalty_prompt == 2);
+  CHECK(r.cache_control == "bypass" && r.cache_prefix_tokens == 2 && r.shared_prefix_tokens == 1);
+  CHECK(r.tenant.front() == 0xab && r.tenant.back() == 0xef);
+  t.Bad(R"({"op":"open","request_id":2,"request":{"ids":[9]}})", "open", true);
+  t.Bad(R"({"op":"open","request_id":1,"request":{"ids":[9]}})", "open", true);
+  t.Bad(R"({"op":"step","request_ids":[1]})", "step", false);
+  t.Bad(R"({"op":"prefill","request_id":2})", "prefill", false);
+  CHECK(mock.opens == 1 && mock.prefills == 0 && mock.steps == 0);
+  t.Send(R"({"op":"prefill","request_id":1})", "prefill");
+  CHECK(t.lines.size() == 2 && t.lines[1].at("cursor") == "3");
+  // sched/link.rs:plain_token bypasses general JSON parsing only for this exact spelling.
+  CHECK(t.first == R"({"event":"token","request_id":1,"slot_generation":1,"id":1})");
+  t.Bad(R"({"op":"prefill","request_id":1})", "prefill", false);
+  t.Bad(R"({"op":"step","request_ids":[1,1]})", "step", false);
+  t.Bad(R"({"op":"step","request_ids":[1,2]})", "step", false);
+  t.Bad(R"({"op":"verify_step","request_ids":[]})", "verify_step", false);
+  t.Bad(R"({"op":"close","request_id":2})", "close", false);
+  CHECK(mock.closes == 0 && mock.steps == 0 && mock.prefills == 1);
+  t.Send(R"({"op":"verify_step","request_ids":[1]})", "verify_step");
+  CHECK(t.lines.size() == 3 && t.lines[0].at("id") == "3" && t.lines[1].at("id") == "4");
+  t.Send(R"({"op":"spec_step","request_id":1})", "spec_step");
+  CHECK(t.lines.size() == 5 && t.lines[0].at("id") == "5" && t.lines[1].at("id") == "6" && t.lines[2].at("id") == "2");
+  const auto& done = t.lines[3];
+  CHECK(done.at("event") == "\"done\"" && done.at("request_id") == "1" && done.at("slot_generation") == "1");
+  CHECK(done.at("prompt_tokens") == "3" && done.at("completion_tokens") == "6" && done.at("finish_reason") == "\"stop\"");
+  CHECK(done.at("slot_context") == "64" && done.at("cache_hit") == "false" && done.at("cached_tokens") == "0");
+  CHECK(done.at("prefill_tokens") == "3" && done.at("cache_bytes") == "123");
+  CHECK(std::stod(done.at("prefill_seconds")) == 0.125 && std::stod(done.at("decode_seconds")) == 0.25);
+  CHECK(std::stod(done.at("restore_seconds")) == 0 && std::stod(done.at("capture_seconds")) == 0);
+  CHECK(done.at("draft_proposed") == "4" && done.at("draft_accepted") == "3" && done.at("spec_steps") == "2");
+  t.Open();
+  CHECK(t.lines[0].at("slot_generation") == "2" && mock.request.default_stop && mock.request.spec == 0);
+  t.Send(R"({"op":"prefill","request_id":1})", "prefill");
+  t.Send(R"({"op":"step","request_ids":[1]})", "step");
+  CHECK(t.lines.size() == 3 && t.lines[0].at("id") == "2" && t.lines[1].at("finish_reason") == "\"stop\"");
+  CHECK(!t.lines[1].contains("draft_proposed") && t.serve->Finish() == 0 && mock.closes == 0);
+}
+
+void ChunksAndCancellation() {
+  Test t({"--streams", "1", "--ctx", "33", "--prefill", "0", "--no-mtp"});
+  CHECK(mock.load.prefill_rows == 16 && mock.load.mtp_window == 0);
+  t.Bad(R"({"op":"open","request_id":1,"request":{"ids":[1],"spec":1}})", "open", true);
+  const auto open = R"({"request":{"ids":[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,)"
+                    R"(27,28,29,30,31,32,33],"max_tokens":1,"stop_ids":[]},"request_id":1,"op":"open"})";
+  const auto prefill = R"({"op":"prefill","request_id":1})";
+  t.Send(open, "open");
+  CHECK(!mock.request.default_stop && mock.request.stop_ids.empty());
+  t.Send(prefill, "prefill");
+  CHECK(t.lines.size() == 1 && t.lines.back().at("cursor") == "16");
+  t.Send(R"({"op":"close","request_id":1})", "close");
+  CHECK(t.lines.size() == 1 && mock.closes == 1);
+  t.Send(open, "open");
+  t.Send(prefill, "prefill");
+  CHECK(t.lines.size() == 1 && t.lines.back().at("cursor") == "16");
+  t.Send(prefill, "prefill");
+  CHECK(t.lines.size() == 1 && t.lines.back().at("cursor") == "32");
+  t.Send(prefill, "prefill");
+  CHECK(t.lines.size() == 3 && t.lines.back().at("cursor") == "33");
+  CHECK(t.lines[1].at("finish_reason") == "\"length\"" && t.lines[1].at("completion_tokens") == "1");
+  t.Send(R"({"op":"open","request_id":1,"request":{"ids":[1],"max_tokens":0}})", "open");
+  t.Send(prefill, "prefill");
+  CHECK(t.lines.size() == 2 && t.lines[0].at("event") == "\"done\"" && t.lines[0].at("completion_tokens") == "0");
+  t.Open();
+  CHECK(t.serve->Finish() == 0 && mock.closes == 2 && mock.settles == 1);
+}
+
+void ExplicitStops() {
+  Test t({"--streams", "1", "--ctx", "2"});
+  mock.incomplete_context = true;  // Use the one selected slot even if an event omits its capacity.
+  t.Send(R"({"op":"open","request_id":18446744073709551615,"request":{"ids":[1],"max_tokens":2,"stop_ids":[]}})",
+         "open");
+  CHECK(mock.active == UINT64_MAX && t.lines[0].at("slot_context") == "2");
+  t.Send(R"({"op":"prefill","request_id":18446744073709551615})", "prefill");
+  t.Send(R"({"op":"step","request_ids":[18446744073709551615]})", "step");
+  CHECK(t.lines.size() == 3 && t.lines[0].at("request_id") == "18446744073709551615" && t.lines[0].at("id") == "2");
+  CHECK(t.lines[1].at("finish_reason") == "\"length\"" && t.lines[1].at("slot_context") == "2");
+  t.Bad(R"({"op":"close","request_id":18446744073709551615})", "close", false);
+  CHECK(t.serve->Finish() == 0 && mock.closes == 0);
+}
+
+void LongPrompt() {
+  Test t({"--streams", "1"});
+  constexpr int n = 1 << 20;
+  CHECK(mock.load.context == n && t.lines[0].at("line_bytes") == std::to_string(crucible::ServeLineBytes(n)));
+  std::string line = R"({"op":"open","request_id":1,"request":{"max_tokens":1,"ids":[262143)";
+  line.reserve(7 * n + 100);
+  for (int i = 1; i < n; ++i) line += ",262143";
+  line += "]}}";
+  t.Send(line, "open");
+  CHECK(mock.request.ids.size() == n && mock.request.ids.back() == 262143);
+  for (int pass=1;pass<=3;++pass) {
+    t.Send(R"({"op":"prefill","request_id":1})", "prefill");
+    CHECK(t.lines.size()==1 && t.lines.back().at("cursor")==std::to_string(pass*256));
+  }
+  t.Send(R"({"op":"close","request_id":1})", "close");
+  line.resize(crucible::ServeLineBytes(n) + 1, ' ');
+  t.Bad(line, "invalid", false);
+  CHECK(mock.opens == 1 && t.serve->Finish() == 0);
+}
+
+void Rejections() {
+  Test t;
+  for (const std::string fields : {R"("ids":[])", R"("ids":[-1])", R"("ids":[262144])", R"("ids":[4294967297])",
+       R"("ids":[1],"ids":[2])", R"("ids":[1,2],"max_tokens":64)", R"("ids":[1],"max_tokens":2147483647)",
+       R"("ids":[1],"max_tokens":-1)", R"("ids":[1],"spec":4)", R"("ids":[1],"stop_ids":[-1])",
+       R"("ids":[1],"default_stop":1)", R"("ids":[1],"temperature":-0.1)", R"("ids":[1],"top_k":262145)",
+       R"("ids":[1],"seed":-1)", R"("ids":[1],"min_p":2)", R"("ids":[1],"frequency_penalty":-2.1)",
+       R"("ids":[1],"repetition_penalty":0)", R"("ids":[1],"penalty_prompt":2)", R"("ids":[1],"lookup":8)",
+       R"("ids":[1],"draft_q":2)", R"("ids":[1],"tenant":"not-hex")", R"("ids":[1],"cache_control":"invalid")",
+       R"("ids":[1],"cache_prefix_tokens":2)", R"("ids":[1],"shared_prefix_tokens":-1)", R"("ids":[1],"slot_context":65)",
+       R"("ids":[1],"reasoning_effort":"max")", R"("ids":[1],"images":[])", R"("ids":[1],"constraint":{})",
+       R"("ids":[1],"ablate":1)", R"("ids":[1],"top_logprobs":3)", R"("ids":[1],"output_sampling":{})"}) {
+    t.Bad(R"({"request":{)" + fields + R"(},"op":"open","request_id":1})", "open", true);
+    CHECK(t.lines[0].at("error").find("not-hex") == std::string::npos);
+  }
+  CHECK(mock.opens == 0);
+  t.Bad(R"({"op":"ping","request_id":1})", "ping", false);
+  t.Bad(R"({"op":"bogus"})", "bogus", false);
+  t.Bad(R"({"op":"open","request_id":1,"request":{"ids":[2]},"request_ids":[1]})", "open", true);
+  t.Bad(R"({"op":"open","request_id":1,"request":{"ids":[2],"tenant":null}})", "open", true);
+  t.Bad(R"({"op":"ping"} trailing)", "ping", false);
+  t.Bad(R"({"op":"prefill","request_id":1,"request_ids":[2],"every":1})", "prefill", false);
+  t.Bad(R"({"op":"spec_step","request_id":0})", "spec_step", false);
+  t.Bad(R"({"op":"ping","op":"ping"})", "ping", false);
+  t.Bad("{", "invalid", false);
+  mock.open_failure = CRUCIBLE_E_REFUSED;
+  t.Bad(R"({"op":"open","request_id":1,"request":{"ids":[1]}})", "open", true);
+  CHECK(st::Scanner(t.lines[0].at("error"), "error", true).Str() == "cannot \"open\"\nthis request");
+  mock.open_failure = 0;
+  t.Open();
+  mock.prefill_error = true;
+  t.Bad(R"({"op":"prefill","request_id":1})", "prefill", true);
+  CHECK(t.lines[0].at("request_id") == "1" && t.lines[0].at("slot_generation") == "1");
+  CHECK(st::Scanner(t.lines[0].at("error"), "error", true).Str() == "a \"quoted\" error\nline");
+  t.Open();
+  CHECK(t.serve->Finish() == 0 && mock.closes == 1);
+}
+
+void FatalErrors() {
+  {
+    Test t;
+    mock.fail_after_open = true;
+    t.Send(R"({"op":"open","request_id":1,"request":{"ids":[7]}})", "open", 1);
+    CHECK(t.lines.size() == 2 && t.lines[0].at("recoverable") == "false");
+    CHECK(t.serve->Finish() == 1 && mock.settles == 0 && mock.closes == 0);
+  }
+  {
+    Test t;
+    mock.fail_settle = true;
+    try {
+      t.serve->Finish();
+      CHECK(false);
+    } catch (const ServeEnded& e) {
+      CHECK(e.Status() == CRUCIBLE_E_DEVICE && e.ExitStatus() == 1);
+    }
+    CHECK(t.serve->Finish() == 1 && mock.settles == 1);
+  }
+  {
+    Test t;
+    // A speculative pass that crosses a stop ID cannot publish its first token either.
+    t.Send(R"({"op":"open","request_id":1,"request":{"ids":[7],"spec":3,"max_tokens":8,"stop_ids":[3]}})", "open");
+    t.Send(R"({"op":"prefill","request_id":1})", "prefill");
+    mock.ignore_stop = true;
+    t.Send(R"({"op":"verify_step","request_ids":[1]})", "verify_step", 1);
+    CHECK(t.lines.size() == 2 && t.lines[0].at("event") == "\"error\"");
+  }
+  for (int mode = 0; mode < 6; ++mode) {
+    Test t;
+    t.Open();
+    t.Send(R"({"op":"prefill","request_id":1})", "prefill");
+    mock.poison_step = mode == 0;
+    mock.stale_token = mode == 1;
+    mock.fatal_step = mode == 2;
+    mock.poison_reply = mode == 3;
+    mock.bad_count = mode == 4;
+    mock.wrong_reason = mode == 5;
+    const auto step = R"({"op":"step","request_ids":[1]})";
+    if (mock.fatal_step) {
+      try {
+        t.serve->Command(step);
+        CHECK(false);
+      } catch (const crucible::FatalError& e) {
+        CHECK(e.Kind() == crucible::FatalKind::kDevice);
+      }
+    } else {
+      t.Send(step, "step", 1);
+      CHECK(t.lines.size() == 2 && t.lines[0].at("event") == "\"error\"" && t.lines[0].at("recoverable") == "false");
+      CHECK(t.serve->Finish() == 1 && mock.settles == 0 && mock.closes == 0);
+    }
+  }
+}
+}  // namespace
+
+namespace crucible::ffi {
+std::unique_ptr<EngineBackend> LoadEngineBackend(const LoadConfig& config) {
+  ++mock.loads;
+  if (mock.load_failure) throw Failure(mock.load_failure, "load failed");
+  mock.load = config;
+  return std::make_unique<Engine>();
+}
+}  // namespace crucible::ffi
+
+int main() {
+  Startup();
+  StartupErrors();
+  RustRequest();
+  ChunksAndCancellation();
+  ExplicitStops();
+  LongPrompt();
+  Rejections();
+  FatalErrors();
+  std::puts("NemoChonk batch-v1 serve tests passed");
+}

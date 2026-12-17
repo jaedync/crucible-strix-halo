@@ -327,6 +327,65 @@ pub(super) fn engram_projection_bytes(key: &str, cfg: &super::formats::DeepseekV
     }
 }
 
+/// Match the aligned uploads in `gpu_weights.h` and `vision_gpu.h`. Shard names do not identify
+/// SSD tables or the optional tower. Use the indexed tensor name and its own shape, including mixed-K tiles.
+pub(super) fn deepseekv41_tensor_bytes(
+    cfg: &super::formats::DeepseekV41Config,
+    key: &str,
+    tensor: &crucible_chat::Value,
+    include_mtp: bool,
+    include_vision: bool,
+) -> Option<u64> {
+    use crucible_chat::Value;
+    let key = key.strip_prefix("model.").unwrap_or(key);
+    let vision = key.starts_with("vision.")
+        || key.starts_with("aligner.")
+        || matches!(key, "image_start" | "image_newline" | "image_end");
+    if (vision && !include_vision)
+        || (key.starts_with("mtp.") && (!include_mtp || key.ends_with(".gate.bias_vl")))
+        || key.ends_with(".mul1")
+        || key.ends_with(".engram.embed.weight")
+        || key.ends_with(".engram.embed.scale")
+        || key.ends_with(".engram.wkv.scale")
+    {
+        return Some(0);
+    }
+    let dtype = tensor.get("dtype")?.as_str()?;
+    let shape = tensor.get("shape")?.as_list()?;
+    let elements = shape.iter().try_fold(1u64, |n, dim| match dim {
+        Value::Int(d) if *d > 0 => Some(n.saturating_mul(*d as u64)),
+        _ => None,
+    })?;
+    let groups = cfg.o_groups.max(1) as u64;
+    let markov_embed = key.ends_with(".markov_head.embed.weight") || key.ends_with(".markov_head.markov_w1.weight");
+    let linear = shape.len() == 2 && key.ends_with(".weight") && !key.ends_with(".patch_embed.proj.weight");
+    let width = match dtype {
+        // Engram expands once. Other FP8 matrices and their 32x32 scale grids stay in separate byte arrays.
+        "F8_E4M3" if key.ends_with(".engram.wkv.weight") => 2,
+        "F8_E4M3" | "F8_E8M0" => 1,
+        "I16" => 2, // EXL3 trellis
+        "F16" if key.ends_with(".suh") || key.ends_with(".svh") => 2,
+        _ if matches!(key, "embed.weight" | "embed_tokens.weight") => 2,
+        "BF16" if markov_embed || (vision && linear) => 2,
+        // PlanWoA uses SliceToF32 for each group of a non-FP8 unsplit matrix.
+        "F32" | "BF16" | "F16" if key.ends_with(".wo_a.weight") => {
+            return Some(align_up_256(elements.div_ceil(groups).saturating_mul(4)).saturating_mul(groups));
+        }
+        "F16" if linear && !markov_embed => 2,
+        "F32" | "BF16" | "F16" => 4,
+        _ => return None,
+    };
+    let mut bytes = align_up_256(elements.saturating_mul(width));
+    if key.ends_with(".gate.bias") || key.ends_with(".gate.e_score_correction_bias") {
+        // One router per layer. Its length gives the actual expert count, also for the smaller DSpark layers.
+        const LINEAR: u64 = 56; // sizeof(Dsv41DeviceLinear), three per Dsv41DeviceExpert
+        bytes = bytes
+            .saturating_add(align_up_256(elements.saturating_mul(3 * LINEAR)))
+            .saturating_add(align_up_256(groups.saturating_mul(LINEAR)));
+    }
+    Some(bytes)
+}
+
 /// Exact per-slot byte footprint for DeepSeek-V4.1-Flash, mirroring `engine/model/deepseekv41/arena_plan.h::PlanDeepseekV41SlotBytes`
 /// byte-for-byte. Both Engram layouts share one host row cache across all slots.
 pub fn deepseekv41_stream_bytes_with_tier(
@@ -389,9 +448,10 @@ pub fn deepseekv41_workspace_bytes(cfg: &super::formats::DeepseekV41Config, max_
     deepseekv41_live_workspace_bytes(cfg, max_prefill_rows, cfg.max_position_embeddings)
 }
 
-/// Live phase-aliased GPU execution workspace bytes mirroring `Dsv41DeviceWorkspace::DeviceBytes`
-/// in `engine/model/deepseekv41/gpu_state.h` (persistent HC/EXL3-a/DSpark + union of Engram/Attn/MoE
-/// phases, 32 MiB indexer score cap, on-the-fly RoPE frequencies, and chunked lm_head rows).
+/// Live phase-aliased GPU execution workspace bytes mirroring `PlanDeepseekV41WorkspaceLayout`
+/// in `engine/model/deepseekv41/arena_plan.h` (PERSIST + union of ENGRAM/ATTN/MOE/POST phases,
+/// 32 MiB persistent EXL3 partial, strip-chunked Q/O <= 2048 + 280 MiB PHASE_ATTN partial,
+/// BF16 grouped / FP32 exact-capped MoE, and 256-row capped DSpark taps).
 pub fn deepseekv41_live_workspace_bytes(
     cfg: &super::formats::DeepseekV41Config,
     max_prefill_rows: i64,
@@ -399,6 +459,9 @@ pub fn deepseekv41_live_workspace_bytes(
 ) -> u64 {
     const IDX_SCORE_BUDGET_BYTES: u64 = 32u64 << 20;
     const MOE_BUCKET_BYTES: u64 = 12; // struct Dsv41MoeWmmaBucket { int expert_id, start, count; }
+    const ATTN_STRIP_MAX_ROWS: u64 = 2048;
+    const DSPARK_TAP_CAP_ROWS: u64 = 256;
+    const EXACT_MOE_CAP_ROWS: u64 = 256;
 
     let has_mtp = cfg.num_nextn_predict_layers > 0;
     let dspark_block_size: u64 = if has_mtp { 5 } else { 0 };
@@ -411,10 +474,14 @@ pub fn deepseekv41_live_workspace_bytes(
     let max_score_rows = (IDX_SCORE_BUDGET_BYTES / m_comp.saturating_mul(4).max(1)).max(1);
     let score_rows = m_rows.min(max_score_rows);
     let lm_rows = m_rows.min(blk_min.max(16));
+    let strip_rows = m_rows.min(ATTN_STRIP_MAX_ROWS);
+    let tap_rows = m_rows.min(DSPARK_TAP_CAP_ROWS.max(blk_min));
 
     let t = m_rows;
+    let t_s = strip_rows;
     let t_lm = lm_rows;
     let t_idx = score_rows;
+    let t_tap = tap_rows;
     let h = cfg.hidden_size.max(0) as u64;
     let hc = cfg.hc_mult.max(1) as u64;
     let nh = cfg.num_attention_heads.max(0) as u64;
@@ -422,7 +489,6 @@ pub fn deepseekv41_live_workspace_bytes(
     let rd_half = (cfg.qk_rope_head_dim.max(0) / 2) as u64;
     let ql = cfg.q_lora_rank.max(0) as u64;
     let ot = (cfg.o_groups.max(0) as u64).saturating_mul(cfg.o_lora_rank.max(0) as u64);
-    let ogroup_in = if cfg.o_groups > 0 { nh.saturating_mul(hd) / (cfg.o_groups as u64) } else { 0 };
     let ihd = cfg.index_head_dim.max(1) as u64;
     let inh = cfg.index_n_heads.max(1) as u64;
     let dspark_e = if has_mtp { 128u64 } else { 0 };
@@ -439,23 +505,56 @@ pub fn deepseekv41_live_workspace_bytes(
     let m_rank: u64 = if has_mtp { 256 } else { 0 };
     let cbs = cfg.candidate_block_size.max(1) as u64;
     let max_cblocks = m_comp.saturating_add(cbs - 1) / cbs;
-
-    let max_exl3_in = [h, ql, ot, i_dim, si, eng_cat, n_taps.saturating_mul(h), m_rank, ogroup_in]
-        .into_iter()
-        .max()
-        .unwrap_or(0);
-    let non_vocab_out =
-        [h, ql, nh.saturating_mul(hd), ot, i_dim, si, (hc + 1).saturating_mul(h), inh.saturating_mul(ihd), e_max]
-            .into_iter()
-            .max()
-            .unwrap_or(0);
-    let moe_slots = t.saturating_mul(k_max).max(blk_min.saturating_mul(k_route_max));
-    let exl3_xh_a = t.saturating_mul(max_exl3_in).max(moe_slots.saturating_mul(h.max(i_dim)));
-    let exl3_xh_b = moe_slots.saturating_mul(h);
-    let exl3_part_a =
-        t.saturating_mul(non_vocab_out).max(moe_slots.saturating_mul(h.max(i_dim))).max(t_lm.saturating_mul(v));
-    let exl3_part_b = moe_slots.saturating_mul(i_dim);
     let kv_bank_rows = (cfg.sliding_window.max(0) as u64).saturating_add(t);
+
+    let moe_slots = t.saturating_mul(k_max).max(blk_min.saturating_mul(k_route_max));
+    let exact_slots =
+        moe_slots.min(EXACT_MOE_CAP_ROWS.saturating_mul(k_max).max(blk_min.saturating_mul(k_route_max)));
+
+    let part_persist_min_elems = exact_slots
+        .saturating_mul(h.max(i_dim))
+        .max(t_lm.saturating_mul(v))
+        .max(t.min(EXACT_MOE_CAP_ROWS).saturating_mul(h.max(si).max((hc + 1).saturating_mul(h)).max(e_max)));
+    let part_persist_raw = part_persist_min_elems.saturating_mul(4);
+    let part_persist_bytes = if part_persist_raw <= (32u64 << 20) && t >= 256 && h >= 4096 {
+        32u64 << 20
+    } else {
+        align_up_256(part_persist_raw)
+    };
+
+    let max_attn_in = h.max(ql).max(ot).max(hd).max(ihd);
+    let max_attn_out = ql.max(nh.saturating_mul(hd)).max(ot).max(hd).max(ihd).max(inh.saturating_mul(ihd));
+    let mut part_attn_min_elems = t.min(EXACT_MOE_CAP_ROWS).saturating_mul(max_attn_out);
+    let split_tiles = m_topk.saturating_add(31) / 32;
+    let split_elems = split_tiles
+        .saturating_mul((32u64 * 512 / 2).saturating_add(nh.saturating_mul(32 + 16 + 1)))
+        .saturating_add(nh);
+    part_attn_min_elems = part_attn_min_elems.max(split_elems);
+    if t >= 1024 && t_idx >= 8 && m_comp >= 128 && inh == 32 && ihd == 128 {
+        let byte_idx_elems = t_idx
+            .saturating_mul(32)
+            .saturating_add(m_comp)
+            .saturating_mul(33)
+            .saturating_add(m_comp.saturating_add(7) / 8)
+            .saturating_add(t_idx);
+        part_attn_min_elems = part_attn_min_elems.max(byte_idx_elems);
+    }
+    let mut part_attn_bytes = align_up_256(part_attn_min_elems.saturating_mul(4));
+    if h >= 4096 && nh >= 32 {
+        if t >= 2048 {
+            part_attn_bytes = part_attn_bytes.max(280u64 << 20);
+        } else if t >= 1024 {
+            part_attn_bytes = part_attn_bytes.max(160u64 << 20);
+        }
+    }
+
+    let xh_moe_a_elems = t.saturating_mul(h.max(si)).max(moe_slots.saturating_mul(h.max(i_dim)));
+    let xh_moe_b_elems = moe_slots.saturating_mul(h);
+    let xh_post_elems = t_lm
+        .saturating_mul(h)
+        .max(t_tap.saturating_mul(n_taps).saturating_mul(h))
+        .max(blk_sz.saturating_mul(h.saturating_add(m_rank)))
+        .max(t.min(64).saturating_mul(h.saturating_add(m_rank)));
 
     let add = |acc: u64, bytes: u64| acc.saturating_add(align_up_256(bytes));
     let persist = [
@@ -476,23 +575,17 @@ pub fn deepseekv41_live_workspace_bytes(
         t.saturating_mul(hc).saturating_mul(4),
         t.saturating_mul(hc).saturating_mul(4),
         t.saturating_mul(hc).saturating_mul(hc).saturating_mul(4),
-        // Four split projections and the inverse RMS for HC.
         t.saturating_mul(hc).saturating_mul(hc + 2).saturating_mul(16),
         t.saturating_mul(4),
         t.saturating_mul(h).max(m_rank).saturating_mul(4),
         t.saturating_mul(h).saturating_mul(4),
         t.saturating_mul(m_topk).saturating_mul(4),
-        // Selected keys, candidate blocks and counts survive the indexer phase.
         t.saturating_mul(idx_topk.max(1)).saturating_mul(4),
         t.saturating_mul(cfg.candidate_topk_blocks.max(1) as u64).saturating_mul(4),
         t.saturating_mul(4),
-        exl3_xh_a.saturating_mul(2),
-        exl3_part_a.saturating_mul(4),
-        t.saturating_mul(h).saturating_mul(4),
-        t.saturating_mul(h).saturating_mul(4),
+        part_persist_bytes,
         t_lm.saturating_mul(v).saturating_mul(4),
-        t.saturating_mul(n_taps).saturating_mul(h).saturating_mul(4),
-        t.saturating_mul(h).saturating_mul(4),
+        t_tap.saturating_mul(n_taps).saturating_mul(h).saturating_mul(4),
         v.saturating_mul(4),
         blk_sz.saturating_mul(h.saturating_add(m_rank)).saturating_mul(4),
         blk_sz.saturating_mul(4),
@@ -504,16 +597,17 @@ pub fn deepseekv41_live_workspace_bytes(
     let phase_engram = [
         t.saturating_mul(eng_cat).saturating_mul(4),
         t.saturating_mul(hc + 1).saturating_mul(h).saturating_mul(4),
+        t.saturating_mul(eng_cat).saturating_mul(2),
     ]
     .into_iter()
     .fold(0u64, add);
 
     let phase_attn = [
         t.saturating_mul(ql).saturating_mul(4),
-        t.saturating_mul(nh).saturating_mul(hd).saturating_mul(4),
+        t_s.saturating_mul(nh).saturating_mul(hd).saturating_mul(4),
         t.saturating_mul(hd).saturating_mul(4),
         kv_bank_rows.saturating_mul(hd).saturating_mul(4),
-        t.saturating_mul(nh).saturating_mul(hd).saturating_mul(4),
+        t_s.saturating_mul(nh).saturating_mul(hd).saturating_mul(4),
         t.saturating_mul(ot).saturating_mul(4),
         t.saturating_mul(hd).saturating_mul(4),
         t.saturating_mul(hd).saturating_mul(4),
@@ -524,32 +618,46 @@ pub fn deepseekv41_live_workspace_bytes(
         t_idx.saturating_mul(m_comp).saturating_mul(4),
         t_idx.saturating_mul(max_cblocks).saturating_mul(4),
         t_idx.saturating_mul(m_comp),
+        t.saturating_mul(max_attn_in).saturating_mul(2),
+        part_attn_bytes,
     ]
     .into_iter()
     .fold(0u64, add);
 
+    let moe_gate_up_bytes = moe_slots.saturating_mul(i_dim).saturating_mul(2).max(exact_slots.saturating_mul(i_dim).saturating_mul(4));
+    let moe_exp_out_bytes = moe_slots.saturating_mul(h).saturating_mul(2).max(exact_slots.saturating_mul(h).saturating_mul(4));
     let phase_moe = [
         t.saturating_mul(e_max).saturating_mul(4),
         moe_slots.saturating_mul(4),
         moe_slots.saturating_mul(4),
-        moe_slots.saturating_mul(i_dim).saturating_mul(4),
-        moe_slots.saturating_mul(i_dim).saturating_mul(4),
-        moe_slots.saturating_mul(i_dim).saturating_mul(4),
-        moe_slots.saturating_mul(h).saturating_mul(4),
+        moe_gate_up_bytes,
+        moe_gate_up_bytes,
+        exact_slots.saturating_mul(i_dim).saturating_mul(4),
+        moe_exp_out_bytes,
         moe_slots.saturating_mul(4),
-        // Dsv41BucketCapacity: each small-row descriptor occupies four WMMA descriptors.
         moe_slots.max(4 * moe_slots.min(64)).saturating_mul(MOE_BUCKET_BYTES),
         t.saturating_mul(si).saturating_mul(4),
         t.saturating_mul(si).saturating_mul(4),
         t.saturating_mul(si).saturating_mul(4),
         t.saturating_mul(h).saturating_mul(4),
-        exl3_xh_b.saturating_mul(2),
-        exl3_part_b.saturating_mul(4),
+        xh_moe_a_elems.saturating_mul(2),
+        xh_moe_b_elems.saturating_mul(2),
+        exact_slots.saturating_mul(i_dim).saturating_mul(4),
     ]
     .into_iter()
     .fold(0u64, add);
 
-    persist.saturating_add(phase_engram.max(phase_attn).max(phase_moe))
+    let phase_post = [
+        t.saturating_mul(h).saturating_mul(4),
+        t.saturating_mul(h).saturating_mul(4),
+        t.saturating_mul(h).saturating_mul(4),
+        xh_post_elems.saturating_mul(2),
+        t_tap.saturating_mul(hd).saturating_mul(4),
+    ]
+    .into_iter()
+    .fold(0u64, add);
+
+    persist.saturating_add(phase_engram.max(phase_attn).max(phase_moe).max(phase_post))
 }
 
 /// The native slot includes the packed banks and the reserved int32 token history.
@@ -685,12 +793,12 @@ pub fn deepseekv41_layout_fits_uma_with_vision(
     {
         return Err(u64::MAX);
     }
-    let prefill = if max_prefill_rows > 0 { max_prefill_rows } else { full_ctx.min(256) };
+    let prefill = if max_prefill_rows > 0 { max_prefill_rows } else { full_ctx.min(4096) };
     let full_bytes = (full_streams as u64).saturating_mul(deepseekv41_live_slot_bytes(cfg, full_ctx, include_mtp));
     let short_bytes = (short_streams as u64).saturating_mul(deepseekv41_live_slot_bytes(cfg, short_ctx, include_mtp));
     let workspace = deepseekv41_live_workspace_bytes(cfg, prefill, full_ctx);
     // When --vision 1 is active, reserve the phase-aliased GPU vision scratch workspace (212.5 MiB on Flash 4.1).
-    // Vision weights sit in shared shards already counted by weights_bytes.
+    // The checkpoint measurement includes the tower weights only when vision is on.
     let vision_ws = if include_vision && cfg.has_vision { deepseekv41_vision_workspace_bytes(cfg) } else { 0 };
     // One raw Engram row cache belongs to the open table, not to each stream.
     let row_cache = if cfg.engram_layer_ids.is_empty() { 0 } else { 256 << 20 };
@@ -771,7 +879,7 @@ pub fn deepseekv41_fits_uma(
         0,
         0,
         cache_mib,
-        256,
+        0,
         include_mtp,
     )
 }
@@ -958,6 +1066,53 @@ mod tests {
             "Sessions: 3 of 262,144 tokens (memory fit; 4 requested)."
         );
         assert_eq!(sessions_line(Some(3), None, None), None);
+    }
+
+    #[test]
+    fn deepseekv41_dense_uploads_keep_their_loader_width_and_alignment() {
+        let cfg = crate::cli::formats::DeepseekV41Config::flash_41(true);
+        let bytes = |key: &str, dtype, shape| {
+            let header = crucible_chat::pyjson::loads(&format!(r#"{{"dtype":"{dtype}","shape":[{shape}]}}"#)).unwrap();
+            deepseekv41_tensor_bytes(&cfg, key, &header, true, true).unwrap()
+        };
+        assert_eq!(bytes("layers.0.attn.wkv.weight", "F16", "512,5120"), 512 * 5120 * 2);
+        assert_eq!(bytes("layers.0.attn.wkv.weight", "BF16", "512,5120"), 512 * 5120 * 4);
+        assert_eq!(bytes("model.embed_tokens.weight", "BF16", "129280,5120"), 129280 * 5120 * 2);
+        assert_eq!(bytes("mtp.2.markov_head.markov_w1.weight", "F16", "129280,256"), 129280 * 256 * 4);
+        assert_eq!(bytes("layers.0.attn.wo_a.slice.0.weight", "F16", "1024,4096"), 1024 * 4096 * 2);
+        // PlanWoA expands a non-FP8 unsplit matrix into separately aligned F32 slices.
+        assert_eq!(bytes("layers.0.attn.wo_a.weight", "F16", "8,32"), 8 * 256);
+        assert_eq!(bytes("layers.0.attn.wo_a.slice.0.scale", "F8_E8M0", "1,4"), 256);
+    }
+
+    #[test]
+    fn rexl3_1m_prefill_with_dspark_keeps_six_gib_for_the_host() {
+        let cfg = crate::cli::formats::DeepseekV41Config::flash_41(true);
+        // 943a30c66b39: 153 FP8 code/scale pairs. The two Engram projections use F16 instead.
+        let native = 2_315_780_096 + 2_261_504;
+        let exl3 = 111_335_587_840 + 707_140_096; // trellises + F16 input and output scales
+        let embeddings = 1_390_018_560; // BF16 token and Markov embeddings
+        let expanded = 629_145_600 + 537_001_984; // Engram wkv in F16 and BF16 tensors promoted to F32
+        let text = native + exl3 + embeddings + expanded + 169_262_336 + 2_667_008; // F32 + descriptor tables
+        assert_eq!(text, 117_088_865_024);
+        for (vision, expected) in [(false, 127_293_808_640), (true, 128_488_796_160)] {
+            let weights = text + if vision { deepseekv41_vision_weight_bytes(&cfg, false) } else { 0 };
+            let fit = |budget| {
+                deepseekv41_layout_fits_uma_with_vision(
+                    budget, weights, 6 << 30, &cfg, 1, 1_048_576, 0, 0, 0, 4096, true, vision,
+                )
+            };
+            assert_eq!(fit(128 << 30), Ok(expected));
+            // Even with the 2 GiB auto-fit cache and the 6 GiB reserve, at least 6 GiB remains.
+            assert_eq!(
+                deepseekv41_layout_fits_uma_with_vision(
+                    122 << 30, weights, 6 << 30, &cfg, 1, 1_048_576, 0, 0, 2048, 4096, true, vision,
+                ),
+                Ok(expected + (2 << 30)),
+            );
+            assert_eq!(fit(expected), Ok(expected));
+            assert_eq!(fit(expected - 1), Err(expected));
+        }
     }
 
     #[test]

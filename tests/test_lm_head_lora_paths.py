@@ -41,11 +41,11 @@ class LmHeadLoraPathsTest(unittest.TestCase):
         run_exact = _slice(overlap, "void RunExact(", "template <int R> void Gemv(")
         self.assertIn("LaunchLmHeadLoraAdd(", _slice(run_exact, "LinOutKernel<<<", "ArgmaxKernel<<<"))
         begin_bf16 = _slice(overlap, "void BeginBf16(", "const float* Stacks()")
-        self.assertIn("LaunchLmHeadLoraAdd(", _slice(begin_bf16, "LaunchBf16Linear(", "ArgmaxKernel<<<"))
+        self.assertIn("LaunchLmHeadLoraAdd(", _slice(begin_bf16, "LaunchBf16LinearView(", "ArgmaxKernel<<<"))
 
         engine_hip = (ROOT / "engine/engine.hip").read_text()
         forward_async = _slice(engine_hip, "OverlapScope overlap_guard(overlap_active_);", "ids = overlap_->Finish(")
-        self.assertIn("overlap_->BeginBf16(m_.head.bf16, x_, H_, R, lora_dev);", forward_async)
+        self.assertIn("overlap_->BeginBf16(m_.head.bf16, m_.head.huff, x_, H_, R, lora_dev);", forward_async)
         self.assertIn("overlap_->Begin(P.head, x_, H_, R, lora_dev,", forward_async)
 
 

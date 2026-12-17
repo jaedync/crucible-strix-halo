@@ -396,6 +396,103 @@ fn structured_stop_strings_skip_constrained_answers() {
 }
 
 #[test]
+fn nemochonk_stream_and_message_check_parallel_calls_before_release() {
+    use crucible_server::error::Res;
+    use crucible_server::request::Request;
+    use crucible_server::service::Service;
+    use crucible_server::traits::{StreamState, Tokenizer};
+    struct Pieces;
+    impl Tokenizer for Pieces {
+        fn has(&self, _: &str) -> bool {
+            false
+        }
+        fn flag(&self, name: &str) -> bool {
+            name == "nemochonk"
+        }
+        fn encode(&self, _: &Request) -> Res<Vec<i64>> {
+            unreachable!()
+        }
+        fn encode_images(&self, _: &Request) -> Res<(Vec<i64>, Vec<i64>)> {
+            unreachable!()
+        }
+        fn render_chat(&self, _: &Request) -> Res<String> {
+            unreachable!()
+        }
+        fn stream(&self) -> Res<StreamState> {
+            Ok(StreamState::Value(Value::Null))
+        }
+        fn step(&self, _: &StreamState, token: i64) -> Res<String> {
+            self.decode(&[token])
+        }
+        fn decode(&self, ids: &[i64]) -> Res<String> {
+            Ok(ids
+                .iter()
+                .map(|id| match id {
+                    34 => "[THINK]",
+                    35 => "[/THINK]",
+                    9 => "[TOOL_CALLS]",
+                    32 => "[ARGS]",
+                    2 => "",
+                    1001 => " plan ",
+                    1002 => "answer",
+                    1003 => "ping",
+                    1004 => r#"{"n":1}"#,
+                    1005 => r#"{"n":false}"#,
+                    1006 => "[TOOL_CALLS]",
+                    _ => unreachable!(),
+                })
+                .collect())
+        }
+    }
+    let s = Service::new(
+        Arc::new(FakeBackend::new(Value::Null)),
+        Arc::new(Pieces),
+        named("nano"),
+        None,
+        None,
+        Arc::new(Lines::default()),
+    );
+    let body = r#"{"messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function",
+        "function":{"name":"ping","parameters":{"type":"object","properties":{"n":{"type":"integer"}}}}}]}"#;
+    let mut request = validate(body, "chat", &opts("crucible")).unwrap();
+    for stream in [false, true] {
+        request.stream = stream;
+        for (tail, finish, count) in [
+            (vec![], "length", Some(0)),
+            (vec![9, 1003], "length", Some(0)),
+            (vec![9, 1003, 32, 1004, 2], "stop", Some(2)),
+            (vec![9, 1003, 32, 1005, 2], "stop", None),
+            (vec![], "stop", Some(1)),
+        ] {
+            let (mut w, raw) = wire();
+            let mut response = CompletionResponse::new(&s, &request, &[1], None).unwrap();
+            for token in [34, 1001, 35, 1002, 1006, 9, 1003, 32, 1004].into_iter().chain(tail) {
+                response.token(&mut w, &s, token, Value::Null).unwrap();
+            }
+            let before = String::from_utf8(raw.lock().unwrap().clone()).unwrap();
+            assert!(!before.contains("ping") && !before.contains("[ARGS]"));
+            if stream {
+                assert!(before.contains(" plan ") && before.contains("answer"));
+            }
+            let result = response.finish(&mut w, &s, &crucible_server::dict! {"finish_reason" => finish});
+            let text = String::from_utf8(raw.lock().unwrap().clone()).unwrap();
+            let Some(count) = count else {
+                assert_eq!(api(result.unwrap_err()).status, 502);
+                assert!(!text.contains("ping"));
+                continue;
+            };
+            result.unwrap();
+            let m = response.message.unwrap();
+            assert_eq!(m.get("content").and_then(Value::as_str), Some("answer[TOOL_CALLS]"));
+            assert_eq!(m.get("reasoning_content").and_then(Value::as_str), Some(" plan "));
+            assert_eq!(m.get("tool_calls").and_then(Value::as_list).map_or(0, <[_]>::len), count);
+            assert_eq!(text.matches("ping").count(), count);
+            assert!(!text.contains("[THINK]") && !text.contains("[ARGS]"));
+        }
+    }
+}
+
+#[test]
 fn a_cut_inkling_call_returns_length_without_executable_calls() {
     let mut t = FakeTokenizer::new(vec![]);
     t.flags = vec!["inkling2"];

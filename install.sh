@@ -26,8 +26,8 @@
 #   it makes a replaced release file visible as a commit on main (who replaces SHA256SUMS must change this line too);
 #   it does not protect against a person who can push to main.
 # An empty pin gives a WARN line; a pin that is present and does not match stops the install (exit 4).
-PIN_TAG="v0.45.1"
-PIN_SUMS_SHA256="fcd296e84304945fb28edec2db5fd83d7ce1796046c262ea2c0cbf028fd2f7bd"
+PIN_TAG="v0.46.0"
+PIN_SUMS_SHA256=""
 REPO_URL_DEFAULT="https://github.com/jaedync/crucible-strix-halo.git"
 RELEASE_BASE_DEFAULT="https://github.com/jaedync/crucible-strix-halo/releases/download"
 GPU_ARCH_NAME="gfx1151"
@@ -824,10 +824,21 @@ import zlib
 
 ARCH = "gfx1151"
 ROCM_SERIES = "10.2"
-FAMILIES = ("deepseekv41", "flashnext", "glm5next", "inkling2", "qwen4")
+FAMILIES = ("deepseekv41", "flashnext", "glm5next", "inkling2", "nemochonk", "qwen4")
 FILES = ("crucible", *(f"libcrucible_{family}.so" for family in FAMILIES))
 MAX_UNPACKED = 4 << 30
 MAX_MANIFEST = 1 << 20
+
+
+def published_families(tag):
+    # Only these published tags shipped five plugins. Never infer the list from the download.
+    if tag in ("v0.44.27", "v0.44.28", "v0.44.29", "v0.44.30", "v0.44.31", "v0.44.32", "v0.44.33", "v0.45.0", "v0.45.1"):
+        return ("deepseekv41", "flashnext", "glm5next", "inkling2", "qwen4")
+    return FAMILIES
+
+
+def published_files(tag):
+    return ("crucible", *(f"libcrucible_{family}.so" for family in published_families(tag)))
 
 
 def asset_name(tag):
@@ -889,9 +900,10 @@ def _copy(src, size, dst):
     return digest.hexdigest()
 
 
-def verify(path, tag, commit=None, output=None):
-    """Read a flat USTAR stream once. Only the caller can choose output paths, in a private staging folder."""
-    remaining = {*FILES, "manifest.json"}
+def verify(path, tag, commit=None, output=None, *, published=False):
+    """Check the current build by default. Standalone consumers can request a published tag's file list."""
+    files = published_files(tag) if published else FILES
+    remaining = {*files, "manifest.json"}
     actual = {}
     total = 0
     try:
@@ -908,7 +920,7 @@ def verify(path, tag, commit=None, output=None):
                     raise ValueError(f"Archive member {name} is empty or too large.")
                 if name == "manifest.json":
                     manifest = json.loads(src.read(item.size).decode(), object_pairs_hook=_unique)
-                    check_manifest(manifest, tag, commit)
+                    check_manifest(manifest, tag, commit, files=files)
                 else:
                     with output(name) if output else contextlib.nullcontext() as dst:
                         actual[name] = {"size": item.size, "sha256": _copy(src, item.size, dst)}
@@ -920,7 +932,7 @@ def verify(path, tag, commit=None, output=None):
                 raise ValueError("Unexpected member or invalid end of release archive.")
     except (tarfile.TarError, OSError, EOFError, zlib.error, RecursionError) as exc:
         raise ValueError(f"Cannot unpack the release archive: {exc}") from exc
-    for name in FILES:
+    for name in files:
         if actual[name] != manifest["members"][name]:
             raise ValueError(f"The size or SHA-256 of {name} does not match the release manifest.")
     return manifest
@@ -968,13 +980,13 @@ def _read_bundle_meta(path):
     return values
 
 
-def bundle_compat(path):
+def bundle_compat(path, tag):
     values = _read_bundle_meta(Path(path))
     return (
         values.get("ARCH") == ARCH
         and values.get("ROCM_SERIES") == ROCM_SERIES
         and isinstance(values.get("FAMILIES"), (tuple, list))
-        and tuple(values["FAMILIES"]) == tuple(FAMILIES)
+        and tuple(values["FAMILIES"]) == published_families(tag)
     )
 
 
@@ -1021,13 +1033,13 @@ def retired_engines(engines):
                         yield path
 
 
-def place(work, build):
+def place(work, build, tag):
     for folder in (build, build / "lib", build / "engine"):
         if folder.is_symlink():
             raise ValueError(f"Refusing a linked folder: {folder}")
         folder.mkdir(exist_ok=True)
     # Copy across file systems before the first rename. Keep the old files until the record is in place.
-    targets = {name: installed_path(build, name) for name in FILES}
+    targets = {name: installed_path(build, name) for name in published_files(tag)}
     targets["release.json"] = build / "engine/release.json"
     with tempfile.TemporaryDirectory(dir=build) as tmp:
         stage = Path(tmp)
@@ -1068,16 +1080,16 @@ try:
             sys.exit(1)
         data = json.loads(record.read_text(), object_pairs_hook=_unique)
         try:
-            check_install(root, data, tag)
+            check_install(root, data, tag, files=published_files(tag))
         except ValueError:
             if not args:
                 raise
             prior = prior_bundle_files(Path(args[0]))
-            if not prior or prior == FILES:
+            if not prior or prior == published_files(tag):
                 raise
             check_install(root, data, tag, files=prior)
     elif action == "place":
-        place(root, Path(args[0]))
+        place(root, Path(args[0]), tag)
     elif action == "hash":
         print(sums_hash((root / "SHA256SUMS").read_bytes(), asset_name(tag)))
     elif action == "compat":
@@ -1086,12 +1098,12 @@ try:
             cur = cur / part
             if cur.is_symlink():
                 sys.exit(1)
-        if not cur.is_file() or not bundle_compat(cur):
+        if not cur.is_file() or not bundle_compat(cur, tag):
             sys.exit(1)
     elif action == "verify":
         name = asset_name(tag)
         output = None if args[0] == "1" else lambda n: (root / n).open("xb")
-        m = verify(root / name, tag, output=output)
+        m = verify(root / name, tag, output=output, published=True)
         (root / "release.json").write_text(json.dumps({**m, "format": 2, "asset": name}) + "\n")
         print(m["commit"], m["glibc_floor"], m["glibcxx_floor"], *m["needs_extra"], sep="\n")
 except (OSError, ValueError, RecursionError, SyntaxError) as exc:

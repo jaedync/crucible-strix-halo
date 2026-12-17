@@ -468,6 +468,13 @@ pub fn constraint(
     form: Option<&str>,
 ) -> Result<Option<Value>, ApiError> {
     let answer = response_format(body.get("response_format"), kind, field)?;
+    if form == Some("nemochonk") {
+        // The Nano plugin checks native JSON calls at the response boundary. Never arm Qwen tags.
+        if answer.is_some() {
+            return Err(ApiError::param("This engine has no structured output.", field).with_code("constraint_unsupported"));
+        }
+        return Ok(None);
+    }
     let need_calls = kind == "chat"
         && !tools.is_empty()
         && choice.as_str() != Some("none")

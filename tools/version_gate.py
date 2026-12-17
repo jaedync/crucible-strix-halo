@@ -88,7 +88,7 @@ def check_manifest(tag: str, tree: Path, assets: Path) -> list[str]:
                               capture_output=True, text=True, check=False)
         if proc.returncode or not SHA40_RE.fullmatch(proc.stdout.strip()):
             return [f"Public tree {tree} has no tag {tag}. Tag the release commit before uploading."]
-        bundle.verify(archive, tag, proc.stdout.strip())
+        bundle.verify(archive, tag, proc.stdout.strip(), published=True)
     except (OSError, ValueError) as exc:
         return [str(exc)]
     return []

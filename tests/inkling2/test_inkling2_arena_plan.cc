@@ -400,6 +400,11 @@ static void TestAttentionSpans() {
 }
 
 int main() {
+  // Two padded planes must fit in the idle gate/up allocation, including a partial batch.
+  static_assert(SwaChunkPitch(1024, 65, 65 * 1088) == 1088);
+  static_assert(SwaChunkPitch(1024, 65, 65 * 1088 - 1) == 1024);
+  static_assert(SwaChunkPitch(1025, 65, 65 * 1089) == 1025);
+  static_assert(SwaChunkPitch(1 << 20, 1, 1 << 21) == 1 << 20);
   TestAttentionSpans();
   TestAttentionStorage();
   TestExpertGroupBounds();

@@ -30,7 +30,7 @@ struct Exl3ProjectionBatch {
   }
 };
 
-template <int Rows>
+template <int Rows, bool Stream = false>
 __global__ void __launch_bounds__(256) InklingProjectionKernel(const Exl3ProjectionBatch batch, int first) {
   extern __shared__ uint32_t xs[];
   int index = 0;
@@ -52,7 +52,7 @@ __global__ void __launch_bounds__(256) InklingProjectionKernel(const Exl3Project
   job.S = 1;
   job.R = Rows;
   job.epi = crucible::kEpiStore;
-  RoutedDot<Rows>(p.k, job, {0, 0, blk * 8, 8}, xs);
+  RoutedDot<Rows, Stream>(p.k, job, {0, 0, blk * 8, 8}, xs);
   __syncthreads();
   const int wave = threadIdx.x / 32;
   if (wave < Rows) crucible::LinWriteBlock(job, wave, blk);
@@ -71,6 +71,7 @@ inline void LaunchExl3Projections(const Exl3ProjectionBatch& batch, int rows, hi
     if (width == 8) InklingProjectionKernel<8><<<grid, 256, bytes, stream>>>(batch, first);
     else if (width == 4) InklingProjectionKernel<4><<<grid, 256, bytes, stream>>>(batch, first);
     else if (width == 2) InklingProjectionKernel<2><<<grid, 256, bytes, stream>>>(batch, first);
+    else if (rows == 1) InklingProjectionKernel<1, true><<<grid, 256, bytes, stream>>>(batch, first);
     else InklingProjectionKernel<1><<<grid, 256, bytes, stream>>>(batch, first);
     HIP_OK(hipGetLastError());
     first += tiles * width;
@@ -105,7 +106,7 @@ __global__ void __launch_bounds__(256) InklingProjectionSplit1Kernel(
   job.S = splits;
   job.R = 1;
   job.epi = crucible::kEpiStore;
-  RoutedDot<1>(p.k, job, {0, s, blk * 8, 8}, xs);
+  RoutedDot<1, true>(p.k, job, {0, s, blk * 8, 8}, xs);
 }
 
 __global__ void __launch_bounds__(32) InklingProjectionSplit1ReduceKernel(
@@ -184,7 +185,7 @@ __global__ void __launch_bounds__(256) InklingProjectionSplit8Kernel(
   job.S = splits;
   job.R = 8;
   job.epi = crucible::kEpiStore;
-  RoutedDot<8>(p.k, job, {0, s, blk * 8, 8}, xs);
+  RoutedDot<8, true>(p.k, job, {0, s, blk * 8, 8}, xs);
 }
 
 __global__ void __launch_bounds__(256) InklingProjectionSplit8ReduceKernel(

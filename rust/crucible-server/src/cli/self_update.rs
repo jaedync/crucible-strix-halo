@@ -19,7 +19,7 @@ use std::time::Duration;
 pub const DEFAULT_RELEASE_DOWNLOAD_BASE: &str = "https://github.com/jaedync/crucible-strix-halo/releases/download";
 pub const ARCH: &str = "gfx1151";
 pub const ROCM_SERIES: &str = "10.2";
-pub const CORE_FAMILIES: [&str; 5] = ["deepseekv41", "flashnext", "glm5next", "inkling2", "qwen4"];
+pub const CORE_FAMILIES: [&str; 6] = ["deepseekv41", "flashnext", "glm5next", "inkling2", "nemochonk", "qwen4"];
 const MAX_SUMS_BYTES: u64 = 1024;
 const MAX_ARCHIVE_BYTES: u64 = 3u64 << 30;
 const MAX_UNPACKED_BYTES: u64 = 4u64 << 30;
@@ -146,7 +146,13 @@ pub fn parse_and_validate_manifest(bytes: &[u8], expected_tag: &str) -> Result<V
     if !members.contains_key("crucible") {
         return Err("release manifest missing crucible binary".into());
     }
+    // Only the published five-plugin bundles predate the Nano plugin. Do not exempt new backports.
+    let historical = matches!(expected_tag,
+        "v0.44.27" | "v0.44.28" | "v0.44.29" | "v0.44.30" | "v0.44.31" | "v0.44.32" | "v0.44.33" | "v0.45.0" | "v0.45.1");
     for fam in CORE_FAMILIES {
+        if fam == "nemochonk" && historical {
+            continue;
+        }
         let plugin = format!("libcrucible_{fam}.so");
         if !members.contains_key(&plugin) {
             return Err(format!("release manifest missing required plugin {plugin}"));
@@ -1247,7 +1253,7 @@ mod tests {
         assert_eq!(fs::read_to_string(&bin).unwrap(), old_script);
         assert_eq!(fs::read_to_string(lib.join("libcrucible_qwen4.so")).unwrap(), "old-qwen4\n");
 
-        // 4. Valid bundle update swaps binary + all 5 plugins and keeps .prev backups!
+        // 4. A valid update swaps the binary and all plugins and keeps .prev backups.
         let (base, h) = spawn_mock_http(good_routes, 2);
         let cfg_ok = UpdateConfig {
             api_url: format!("{base}/api/latest"),

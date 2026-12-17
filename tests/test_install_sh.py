@@ -17,7 +17,7 @@ import unittest
 import unittest.mock
 from pathlib import Path
 
-from bundle_fakes import FOUR_PLUGINS, STEM as ASSET_STEM, write_bundle
+from bundle_fakes import FIVE_FAMILIES, FIVE_PLUGINS, FOUR_FAMILIES, FOUR_PLUGINS, STEM as ASSET_STEM, bundle_source, write_bundle
 
 ROOT = Path(__file__).resolve().parents[1]
 INSTALL = ROOT / "install.sh"
@@ -187,6 +187,27 @@ class InstallTestCase(unittest.TestCase):
 
 
 class GoodDownloadTest(InstallTestCase):
+    def test_published_five_plugin_release_installs_and_rechecks_without_download(self):
+        tag = "v0.45.1"
+        run([REAL_GIT, "-C", str(self.w.src), "tag", tag], check=True)
+        write_bundle(self.w.release, tag, self.w.commit, plugins=FIVE_PLUGINS)
+        pin = sha256(self.w.release / "SHA256SUMS")
+        for _ in range(2):
+            result = self.w.install("--yes", "--tag", tag, via_pipe=True, CRUCIBLE_SUMS_SHA256=pin)
+            self.assertEqual(result.returncode, 0, self.out(result))
+        self.assertEqual(len(self.w.calls("curl")), 2)
+        build = self.w.dir / "build"
+        self.assertEqual({p.name for p in (build / "lib").iterdir()}, set(FIVE_PLUGINS))
+        self.assertIn(f"release engine {tag} (sha256 checked)", self.w.install("status").stdout)
+        (build / "lib" / FIVE_PLUGINS[0]).write_bytes(b"corrupt")
+        self.assertNotIn("sha256 checked", self.w.install("status").stdout)
+
+    def test_new_release_cannot_omit_nemochonk_even_with_matching_hashes(self):
+        self.w.make_release(plugins=FIVE_PLUGINS)
+        r = self.w.install("--yes", via_pipe=True, CRUCIBLE_SUMS_SHA256=sha256(self.w.release / "SHA256SUMS"))
+        self.assertEqual(r.returncode, 4, self.out(r))
+        self.assertFalse(self.w.dir.exists())
+
     def test_tag_flag_overrides_environment_and_is_not_passed_to_setup(self):
         for option in ("--tag", "--version", "--tag=", "--version="):
             args = [option + TAG] if option.endswith("=") else [option, TAG]
@@ -1380,16 +1401,16 @@ class LegacyUpdateBridgeTest(InstallTestCase):
         self.assertNotIn("OLD_UPDATER_CALLED", self.out(r))
         self.assertEqual(json.loads(rec.read_text())["tag"], new_tag)
 
-    def _install_four_plugin_build(self, tag, commit):
+    def _install_prior_build(self, tag, commit, plugins):
         build = self.w.dir / "build"
         (build / "lib").mkdir(parents=True, exist_ok=True)
         (build / "engine").mkdir(parents=True, exist_ok=True)
         members = {}
         srv = build / "crucible"
-        srv.write_bytes(b"old-four-plugin-server\n")
+        srv.write_bytes(b"old-plugin-server\n")
         srv.chmod(0o755)
         members["crucible"] = {"size": srv.stat().st_size, "sha256": sha256(srv)}
-        for name in FOUR_PLUGINS:
+        for name in plugins:
             p = build / "lib" / name
             p.write_bytes(f"old-{name}\n".encode())
             p.chmod(0o755)
@@ -1411,16 +1432,17 @@ class LegacyUpdateBridgeTest(InstallTestCase):
         }
         (build / "engine/release.json").write_text(json.dumps(record) + "\n")
 
-    def test_piped_update_bridges_stale_four_plugin_bundle_to_five_plugin_install_sh(self):
-        five_families = 'FAMILIES = ("deepseekv41", "flashnext", "glm5next", "inkling2", "qwen4")'
-        four_families = 'FAMILIES = ("flashnext", "glm5next", "inkling2", "qwen4")'
-        current_bundle = (ROOT / "tools/crucible_cli/bundle.py").read_text()
-        self.assertIn(five_families, current_bundle)
-        old_bundle = current_bundle.replace(five_families, four_families, 1)
+    def test_piped_update_bridges_stale_four_plugin_bundle(self):
+        self._check_piped_plugin_upgrade(FOUR_FAMILIES, FOUR_PLUGINS)
+
+    def test_piped_update_bridges_stale_five_plugin_bundle(self):
+        self._check_piped_plugin_upgrade(FIVE_FAMILIES, FIVE_PLUGINS)
+
+    def _check_piped_plugin_upgrade(self, families, plugins):
         old_tag, old_commit, new_tag, _ = self._prepare_legacy_repo(
-            old_bundle=old_bundle, old_update="# v0.44.25 updater without stage delegation\n",
+            old_bundle=bundle_source(families), old_update="# updater without stage delegation\n",
         )
-        self._install_four_plugin_build(old_tag, old_commit)
+        self._install_prior_build(old_tag, old_commit, plugins)
         st = self.w.install("status")
         self.assertEqual(st.returncode, 0, self.out(st))
         self.assertIn(f"release engine {old_tag} (sha256 checked)", st.stdout)
@@ -1433,16 +1455,14 @@ class LegacyUpdateBridgeTest(InstallTestCase):
         record = json.loads((self.w.dir / "build/engine/release.json").read_text())
         self.assertEqual(record["tag"], new_tag)
         self.assertIn("libcrucible_deepseekv41.so", record["members"])
+        self.assertTrue((self.w.dir / "build/lib/libcrucible_nemochonk.so").is_file())
+        self.assertIn("libcrucible_nemochonk.so", record["members"])
 
     def test_piped_update_keeps_source_build_when_four_plugin_binary_is_tampered(self):
-        five_families = 'FAMILIES = ("deepseekv41", "flashnext", "glm5next", "inkling2", "qwen4")'
-        four_families = 'FAMILIES = ("flashnext", "glm5next", "inkling2", "qwen4")'
-        current_bundle = (ROOT / "tools/crucible_cli/bundle.py").read_text()
-        old_bundle = current_bundle.replace(five_families, four_families, 1)
         old_tag, old_commit, new_tag, _ = self._prepare_legacy_repo(
-            old_bundle=old_bundle, old_update="# v0.44.25 updater without stage delegation\n",
+            old_bundle=bundle_source(FOUR_FAMILIES), old_update="# v0.44.25 updater without stage delegation\n",
         )
-        self._install_four_plugin_build(old_tag, old_commit)
+        self._install_prior_build(old_tag, old_commit, FOUR_PLUGINS)
         (self.w.dir / "build/crucible").write_bytes(b"locally-rebuilt-server\n")
         r = self.w.install("update", "--yes", "--tag", new_tag, via_pipe=True,
                            CRUCIBLE_SUMS_SHA256=sha256(self.w.release / "SHA256SUMS"))

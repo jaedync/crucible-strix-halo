@@ -58,7 +58,8 @@ struct HostDsparkWeights {
   bool has_confidence = false;
 };
 
-inline HostDsparkWeights TryLoadHostDsparkWeights(st::Checkpoint& ck, const DeepseekV41Config& cfg) {
+inline HostDsparkWeights TryLoadHostDsparkWeights(st::Checkpoint& index, const DeepseekV41Config& cfg) {
+  Dsv41TensorReader ck(index);
   HostDsparkWeights out;
   const DeepseekV41Geometry& g = cfg.geom;
   if (g.num_nextn_predict_layers <= 0) return out;
@@ -105,7 +106,7 @@ inline HostDsparkWeights TryLoadHostDsparkWeights(st::Checkpoint& ck, const Deep
             pack_detail::LoadLinear(ck, ap + ".wo_a.slice." + std::to_string(grp), grp_in, g.o_lora_rank);
       }
     } else {
-      const std::vector<float> full = pack_detail::LoadTensorF32(ck, ap + ".wo_a.weight", {g.OTotalRank(), grp_in});
+      const std::vector<float> full = pack_detail::LoadDenseLinear(ck, ap + ".wo_a", grp_in, g.OTotalRank());
       const size_t slice_elems = static_cast<size_t>(g.o_lora_rank) * static_cast<size_t>(grp_in);
       for (int grp = 0; grp < g.o_groups; ++grp) {
         HostLinear& sl = ml.wo_a_groups[static_cast<size_t>(grp)];

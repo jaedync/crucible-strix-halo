@@ -380,10 +380,27 @@ int main() {
   const DeepseekV41MemoryPlan plan_1x1m =
       PlanDeepseekV41MemoryBytes(cfg, kTextDsparkBytes, 1, 1048576, 1024, true, 6ULL * kGiB, kUma125GiB);
   CHECK(plan_1x1m.fits);
-  CHECK(plan_1x1m.total_bytes == 131692258208ULL);
-  CHECK(plan_4x256k.total_bytes == 131701965728ULL);
+  CHECK(plan_1x1m.total_bytes == 131518440352ULL);
+  CHECK(plan_4x256k.total_bytes == 131528147872ULL);
+  // Aliased v0.45.2 layout cuts T=4096 workspace from 3.781 GiB to 2.017 GiB so 1 x 1M at T=4096 fits 125 GiB UMA!
   const auto large = PlanDeepseekV41MemoryBytes(cfg, kTextDsparkBytes, 1, 1048576, 4096, true, 6ULL * kGiB, kUma125GiB);
-  CHECK(large.total_bytes == 134881221536ULL && !large.fits);
+  CHECK(large.workspace_bytes == 2165817344ULL && large.fits);
+  // The 153 native matrices include MTP main_proj and the nine MTP shared projections.
+  const uint64_t fp8 = 43 * (PlanDsv41Fp8Bytes(5120, 1280) + PlanDsv41Fp8Bytes(5120, 512) +
+                            PlanDsv41Fp8Bytes(4096, 8192)) + 8 * PlanDsv41Fp8Bytes(1280, 4096) +
+                       6 * PlanDsv41Fp8Bytes(5120, 8192) + 9 * PlanDsv41Fp8Bytes(5120, 2304) +
+                       PlanDsv41Fp8Bytes(15360, 5120);
+  CHECK(fp8 == 2318041600ULL);
+  CHECK(PlanDsv41Fp8Bytes(96, 64) == 6144 + 256);
+  for (bool vision : {false, true}) {
+    const uint64_t other = 114770823424ULL;  // Aligned text and DSpark arenas, excluding block FP8.
+    const auto plan = PlanDeepseekV41MemoryBytes(cfg, other + fp8 + (vision ? PlanDeepseekV41VisionWeightBytes(cfg) : 0),
+        1, 1048576, 4096, true, 6ULL * kGiB, 128ULL * kGiB, KvPrecisionTier::kNativeFp4Fp8, vision);
+    CHECK(plan.fits && plan.total_bytes == (vision ? 128488796160ULL : 127293808640ULL));
+  }
+
+  const auto def_1m = PlanDeepseekV41MemoryBytes(cfg, kTextDsparkBytes, 1, 1048576, 0, true, 6ULL * kGiB, kUma125GiB);
+  CHECK(def_1m.total_bytes == large.total_bytes && def_1m.fits);
   CHECK(plan_1x1m.rollback_bytes == 305152);
   CHECK(plan_4x256k.rollback_bytes == 4 * plan_1x1m.rollback_bytes);
   CHECK(plan_4x256k.engram_cache_bytes == 256 * kMiB);

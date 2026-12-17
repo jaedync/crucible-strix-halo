@@ -198,7 +198,7 @@ void Engine::InitPrefill() {
     const size_t max_rtiles = (routes + 15) / 16 + kExperts;
     fp8_pf_gu_tiles_ = Scratch<qwen4::Fp8PrefillTile>(max_rtiles * ((kMoeInter + 63) / 64));
     fp8_pf_dn_tiles_ = Scratch<qwen4::Fp8PrefillTile>(max_rtiles * ((kHidden + 63) / 64));
-    fp8_pf_counts_ = Zeros<int>(2);
+    fp8_pf_counts_ = Zeros<int>(2 * (crucible::kFp8MallMaxBands + 1));
     return;
   }
 #endif
@@ -351,15 +351,16 @@ void Engine::PrefillBlock(int li, const Layer& L, const PrefillLayer& P, int R, 
 #ifdef QWEN4_MODEL_TARGET
   if (bf16_attn) {
     const void* xin = half_x ? static_cast<const void*>(pf_x_) : static_cast<const void*>(x_);
+    uint16_t* const wtmp = reinterpret_cast<uint16_t*>(pf_wcopy_);
     if (L.attn) {
       if (!cache_only)
-        qwen4::LaunchBf16Linear(L.qsa.q.bf16,kQsaQWidth,kHidden,xin,kHidden,q_,kQsaQWidth,nullptr,R,half_x,false);
-      qwen4::LaunchBf16Linear(L.qsa.k.bf16,kQsaKvWidth,kHidden,xin,kHidden,k_,kQsaKvWidth,nullptr,R,half_x,false);
-      qwen4::LaunchBf16Linear(L.qsa.v.bf16,kQsaKvWidth,kHidden,xin,kHidden,v_,kQsaKvWidth,nullptr,R,half_x,false);
-      qwen4::LaunchBf16Linear(L.qsa.idx.bf16,kQsaIdxWidth,kHidden,xin,kHidden,idx_,kQsaIdxWidth,nullptr,R,half_x,false);
+        qwen4::LaunchBf16LinearView(L.qsa.q.bf16,L.qsa.q.huff,kQsaQWidth,kHidden,xin,kHidden,q_,kQsaQWidth,nullptr,R,half_x,false,nullptr,false,false,wtmp,pf_wcopy_cap_);
+      qwen4::LaunchBf16LinearView(L.qsa.k.bf16,L.qsa.k.huff,kQsaKvWidth,kHidden,xin,kHidden,k_,kQsaKvWidth,nullptr,R,half_x,false,nullptr,false,false,wtmp,pf_wcopy_cap_);
+      qwen4::LaunchBf16LinearView(L.qsa.v.bf16,L.qsa.v.huff,kQsaKvWidth,kHidden,xin,kHidden,v_,kQsaKvWidth,nullptr,R,half_x,false,nullptr,false,false,wtmp,pf_wcopy_cap_);
+      qwen4::LaunchBf16LinearView(L.qsa.idx.bf16,L.qsa.idx.huff,kQsaIdxWidth,kHidden,xin,kHidden,idx_,kQsaIdxWidth,nullptr,R,half_x,false,nullptr,false,false,wtmp,pf_wcopy_cap_);
     } else {
-      qwen4::LaunchBf16Linear(L.gdn.qkv.bf16,kGdnQkvWidth,kHidden,xin,kHidden,qkv_,kGdnQkvWidth,nullptr,R,half_x,false);
-      qwen4::LaunchBf16Linear(L.gdn.z.bf16,kGdnValueWidth,kHidden,xin,kHidden,z_,kGdnValueWidth,nullptr,R,half_x,false);
+      qwen4::LaunchBf16LinearView(L.gdn.qkv.bf16,L.gdn.qkv.huff,kGdnQkvWidth,kHidden,xin,kHidden,qkv_,kGdnQkvWidth,nullptr,R,half_x,false,nullptr,false,false,wtmp,pf_wcopy_cap_);
+      qwen4::LaunchBf16LinearView(L.gdn.z.bf16,L.gdn.z.huff,kGdnValueWidth,kHidden,xin,kHidden,z_,kGdnValueWidth,nullptr,R,half_x,false,nullptr,false,false,wtmp,pf_wcopy_cap_);
     }
   } else
 #endif
@@ -501,10 +502,11 @@ void Engine::PrefillBlock(int li, const Layer& L, const PrefillLayer& P, int R, 
 #ifdef QWEN4_MODEL_TARGET
   if (bf16_attn) {
     const Lin& olin = L.attn ? L.qsa.o : L.gdn.out;
+    uint16_t* const wtmp = reinterpret_cast<uint16_t*>(pf_wcopy_);
     if (abl_attn)
-      qwen4::LaunchBf16Linear(olin.bf16,kHidden,olin.I,out,olin.I,abl_y_,kHidden,nullptr,R,true,false);
+      qwen4::LaunchBf16LinearView(olin.bf16,olin.huff,kHidden,olin.I,out,olin.I,abl_y_,kHidden,nullptr,R,true,false,nullptr,false,false,wtmp,pf_wcopy_cap_);
     else
-      qwen4::LaunchBf16Linear(olin.bf16,kHidden,olin.I,out,olin.I,PrefillH(R),PrefillHStride(R),post_,R,true,true);
+      qwen4::LaunchBf16LinearView(olin.bf16,olin.huff,kHidden,olin.I,out,olin.I,PrefillH(R),PrefillHStride(R),post_,R,true,true,nullptr,false,false,wtmp,pf_wcopy_cap_);
   } else
 #endif
   (abl_attn && abl_request_ ? P.output_abl : P.output).Run(false,true,lin,direct);
@@ -529,8 +531,17 @@ void Engine::PrefillMoeHalf(int li, const Layer& L, const PrefillLayer& P, int R
   R-=first;
   const bool moe_gate_lora = loop_active_passes_ > 0 && li < kLayers && HasLoopLora(loop_pass_, li, LoopTarget::kMoeGate);
   const bool sh_lora = loop_active_passes_ > 0 && li < kLayers && HasLoopSharedLora(loop_pass_, li);
-  HcRead(L.hcm,R,true,xh_,!L.moe.is_fp8 && half_x && moe.packed && !moe_gate_lora && !sh_lora,H,ldh,shape_rows,h_fp16); Mark("hc_mix");
-  LaunchDense(L.moe.router,kExperts+1,kHidden,x_,kHidden,rlog_,kExperts+1,R,true);
+  const bool router_half_only = !L.moe.is_fp8 && half_x && moe.packed && !moe_gate_lora && !sh_lora;
+  HcRead(L.hcm,R,true,xh_,router_half_only,H,ldh,shape_rows,h_fp16); Mark("hc_mix");
+  if (!NumericsExact() && L.moe.router_huff.Valid() && R <= kPackedRows) {
+    const bool router_in_xh =
+        crucible::PrefillRouterUsesXh(router_half_only, HcReadUsesBulkPrefill(in_prefill_, R, prefill_rows_));
+    crucible::huff_bf16::LaunchBf16HuffmanGemv(
+        L.moe.router_huff, router_in_xh ? static_cast<const void*>(xh_) : static_cast<const void*>(x_), kHidden,
+        rlog_, kExperts + 1, nullptr, R, router_in_xh, false, kExperts + 1, kStreams, R > 4);
+  } else {
+    LaunchDense(L.moe.router,kExperts+1,kHidden,x_,kHidden,rlog_,kExperts+1,R,true);
+  }
   if (moe_gate_lora)
     LoopLoraAddF32(x_, kHidden, rlog_, kExperts + 1, loop_pass_, li, LoopTarget::kMoeGate, R);
 #ifdef MODULAR_BUILD
@@ -555,22 +566,29 @@ void Engine::PrefillMoeHalf(int li, const Layer& L, const PrefillLayer& P, int R
     else prefill::LaunchMoeDispatchDyn(a.dispatch);
     const int total_routes = R * moe_top_k_;
     qwen4::Fp8MoeInverseKernel<<<(total_routes+255)/256,256>>>(a.dispatch.pairs,a.inverse,total_routes);
-    qwen4::Fp8MoePrefillPlanKernel<<<1,256>>>(a.dispatch.offsets,fp8_pf_gu_tiles_,fp8_pf_dn_tiles_,fp8_pf_counts_);
+    const int mall_bands = crucible::ChooseFp8MoeMallBands(total_routes, kExperts);
+    int* const gu_band_off = fp8_pf_counts_;
+    int* const dn_band_off = fp8_pf_counts_ + (crucible::kFp8MallMaxBands + 1);
+    qwen4::Fp8MoePrefillPlanBandsKernel<<<1,256>>>(
+        a.dispatch.offsets,mall_bands,fp8_pf_gu_tiles_,fp8_pf_dn_tiles_,gu_band_off,dn_band_off);
     Mark("moe_route");
     float* routed_mid = a.pg;
     float* shared_g = a.pg + (size_t)total_routes * kMoeInter;
     float* shared_u = a.pu;
     float* routed_dn = a.pd;
     float* shared_dn = a.pd + (size_t)total_routes * kHidden;
-    qwen4::Fp8MoePrefillGateUpKernel<<<1024,256>>>(
-        L.moe.d_fp8_experts,fp8_pf_gu_tiles_,fp8_pf_counts_,a.dispatch.row_ids,x_,routed_mid);
+    for (int b = 0; b < mall_bands; ++b) {
+      qwen4::Fp8MoePrefillGateUpKernel<<<1024,256>>>(
+          L.moe.d_fp8_experts,fp8_pf_gu_tiles_,gu_band_off + b + 1,a.dispatch.row_ids,x_,routed_mid,gu_band_off + b);
+      qwen4::Fp8MoePrefillDownKernel<<<1024,256>>>(
+          L.moe.d_fp8_experts,fp8_pf_dn_tiles_,dn_band_off + b + 1,routed_mid,routed_dn,dn_band_off + b);
+    }
     Mark("moe_gateup");
-    qwen4::Fp8MoePrefillDownKernel<<<1024,256>>>(
-        L.moe.d_fp8_experts,fp8_pf_dn_tiles_,fp8_pf_counts_+1,routed_mid,routed_dn);
-    qwen4::LaunchBf16Linear(L.moe.sg.bf16,kMoeInter,kHidden,x_,kHidden,shared_g,kMoeInter,nullptr,R,false,false);
-    qwen4::LaunchBf16Linear(L.moe.su.bf16,kMoeInter,kHidden,x_,kHidden,shared_u,kMoeInter,nullptr,R,false,false);
+    const size_t moe_wcap = pf_moe_bf16_scratch_ ? static_cast<size_t>(kHidden) * kHidden : 0;
+    qwen4::LaunchBf16LinearView(L.moe.sg.bf16,L.moe.sg.huff,kMoeInter,kHidden,x_,kHidden,shared_g,kMoeInter,nullptr,R,false,false,nullptr,false,false,pf_moe_bf16_scratch_,moe_wcap);
+    qwen4::LaunchBf16LinearView(L.moe.su.bf16,L.moe.su.huff,kMoeInter,kHidden,x_,kHidden,shared_u,kMoeInter,nullptr,R,false,false,nullptr,false,false,pf_moe_bf16_scratch_,moe_wcap);
     qwen4::SwigluKernel<<<((size_t)R*kMoeInter+255)/256,256>>>(shared_g,shared_u,shared_g,(size_t)R*kMoeInter);
-    qwen4::LaunchBf16Linear(L.moe.sd.bf16,kHidden,kMoeInter,shared_g,kMoeInter,shared_dn,kHidden,nullptr,R,false,false);
+    qwen4::LaunchBf16LinearView(L.moe.sd.bf16,L.moe.sd.huff,kHidden,kMoeInter,shared_g,kMoeInter,shared_dn,kHidden,nullptr,R,false,false,nullptr,false,false,pf_moe_bf16_scratch_,moe_wcap);
     Mark("moe_down");
     if (const float* ab=AblMlp(li)) {
       if (!MoeOverrideActive())
@@ -899,7 +917,7 @@ std::vector<int> Engine::Prefill(const int* tokens, int R, const std::string& du
   Mark("hc_mix");
 #ifdef QWEN4_MODEL_TARGET
   if (m_.head.IsBf16())
-    qwen4::LaunchBf16Linear(m_.head.bf16,kVocab,kHidden,x_,kHidden,logits_,kVocab,nullptr,1,false,false);
+    qwen4::LaunchBf16LinearView(m_.head.bf16,m_.head.huff,kVocab,kHidden,x_,kHidden,logits_,kVocab,nullptr,1,false,false);
   else
 #endif
   RunGroup(pf_head_,true,true);
@@ -966,14 +984,15 @@ void Engine::PrefillBlockBatch(int li, const Layer& L, const PrefillLayer& P, co
   const bool bf16_attn = L.attn ? L.qsa.q.IsBf16() : L.gdn.qkv.IsBf16();
 #ifdef QWEN4_MODEL_TARGET
   if (bf16_attn) {
+    uint16_t* const wtmp = reinterpret_cast<uint16_t*>(pf_wcopy_);
     if (L.attn) {
-      qwen4::LaunchBf16Linear(L.qsa.q.bf16, kQsaQWidth, kHidden, pf_x_, kHidden, q_, kQsaQWidth, nullptr, R, true, false);
-      qwen4::LaunchBf16Linear(L.qsa.k.bf16, kQsaKvWidth, kHidden, pf_x_, kHidden, k_, kQsaKvWidth, nullptr, R, true, false);
-      qwen4::LaunchBf16Linear(L.qsa.v.bf16, kQsaKvWidth, kHidden, pf_x_, kHidden, v_, kQsaKvWidth, nullptr, R, true, false);
-      qwen4::LaunchBf16Linear(L.qsa.idx.bf16, kQsaIdxWidth, kHidden, pf_x_, kHidden, idx_, kQsaIdxWidth, nullptr, R, true, false);
+      qwen4::LaunchBf16LinearView(L.qsa.q.bf16, L.qsa.q.huff, kQsaQWidth, kHidden, pf_x_, kHidden, q_, kQsaQWidth, nullptr, R, true, false, nullptr, false, false, wtmp, pf_wcopy_cap_);
+      qwen4::LaunchBf16LinearView(L.qsa.k.bf16, L.qsa.k.huff, kQsaKvWidth, kHidden, pf_x_, kHidden, k_, kQsaKvWidth, nullptr, R, true, false, nullptr, false, false, wtmp, pf_wcopy_cap_);
+      qwen4::LaunchBf16LinearView(L.qsa.v.bf16, L.qsa.v.huff, kQsaKvWidth, kHidden, pf_x_, kHidden, v_, kQsaKvWidth, nullptr, R, true, false, nullptr, false, false, wtmp, pf_wcopy_cap_);
+      qwen4::LaunchBf16LinearView(L.qsa.idx.bf16, L.qsa.idx.huff, kQsaIdxWidth, kHidden, pf_x_, kHidden, idx_, kQsaIdxWidth, nullptr, R, true, false, nullptr, false, false, wtmp, pf_wcopy_cap_);
     } else {
-      qwen4::LaunchBf16Linear(L.gdn.qkv.bf16, kGdnQkvWidth, kHidden, pf_x_, kHidden, qkv_, kGdnQkvWidth, nullptr, R, true, false);
-      qwen4::LaunchBf16Linear(L.gdn.z.bf16, kGdnValueWidth, kHidden, pf_x_, kHidden, z_, kGdnValueWidth, nullptr, R, true, false);
+      qwen4::LaunchBf16LinearView(L.gdn.qkv.bf16, L.gdn.qkv.huff, kGdnQkvWidth, kHidden, pf_x_, kHidden, qkv_, kGdnQkvWidth, nullptr, R, true, false, nullptr, false, false, wtmp, pf_wcopy_cap_);
+      qwen4::LaunchBf16LinearView(L.gdn.z.bf16, L.gdn.z.huff, kGdnValueWidth, kHidden, pf_x_, kHidden, z_, kGdnValueWidth, nullptr, R, true, false, nullptr, false, false, wtmp, pf_wcopy_cap_);
     }
   } else
 #endif
@@ -1030,7 +1049,8 @@ void Engine::PrefillBlockBatch(int li, const Layer& L, const PrefillLayer& P, co
 #ifdef QWEN4_MODEL_TARGET
   if (bf16_attn) {
     const Lin& olin = L.attn ? L.qsa.o : L.gdn.out;
-    qwen4::LaunchBf16Linear(olin.bf16, kHidden, olin.I, out, olin.I, PrefillH(R), PrefillHStride(R), post_, R, true, true);
+    uint16_t* const wtmp = reinterpret_cast<uint16_t*>(pf_wcopy_);
+    qwen4::LaunchBf16LinearView(olin.bf16, olin.huff, kHidden, olin.I, out, olin.I, PrefillH(R), PrefillHStride(R), post_, R, true, true, nullptr, false, false, wtmp, pf_wcopy_cap_);
   } else
 #endif
   P.output.Run(false, true, lin, direct);
@@ -1114,7 +1134,7 @@ std::vector<int> Engine::PrefillBatch(const std::vector<PrefillSpan>& spans) {
       HIP_OK(hipMemcpyAsync(x_, x_ + (size_t)last_row * kHidden, kHidden * sizeof(float), hipMemcpyDeviceToDevice, 0));
 #ifdef QWEN4_MODEL_TARGET
     if (m_.head.IsBf16())
-      qwen4::LaunchBf16Linear(m_.head.bf16, kVocab, kHidden, x_, kHidden, logits_, kVocab, nullptr, 1, false, false);
+      qwen4::LaunchBf16LinearView(m_.head.bf16, m_.head.huff, kVocab, kHidden, x_, kHidden, logits_, kVocab, nullptr, 1, false, false);
     else
 #endif
     RunGroup(pf_head_, true, true);
@@ -1226,12 +1246,15 @@ bool Engine::MtpWarm(const float* first, const float* rows, const int* tokens, i
   Mark("start");
   MtpPrepPairsKernel<<<count,1024>>>(m_.embed,tok_,first,rows,m_.mtp.ne1,m_.mtp.nh1,eple_,qkv_);
 #ifdef QWEN4_MODEL_TARGET
-  if (m_.mtp.fe.IsBf16())
-    qwen4::LaunchBf16Linear(m_.mtp.fe.bf16,kHidden,kHidden,eple_,kHidden,z_,kHidden,nullptr,count,false,false);
-  if (m_.mtp.fh.IsBf16())
-    // qkv_ and kv_ store [count][kStreams][kHidden] contiguously: read m_.mtp.fh.bf16 once for all streams.
-    qwen4::LaunchBf16Linear(m_.mtp.fh.bf16,kHidden,kHidden,qkv_,kHidden,kv_,kHidden,nullptr,kStreams*count,
-                            false,false);
+  {
+    const size_t moe_wcap = pf_moe_bf16_scratch_ ? static_cast<size_t>(kHidden) * kHidden : 0;
+    if (m_.mtp.fe.IsBf16())
+      qwen4::LaunchBf16LinearView(m_.mtp.fe.bf16,m_.mtp.fe.huff,kHidden,kHidden,eple_,kHidden,z_,kHidden,nullptr,count,false,false,nullptr,false,false,pf_moe_bf16_scratch_,moe_wcap);
+    if (m_.mtp.fh.IsBf16())
+      // qkv_ and kv_ store [count][kStreams][kHidden] contiguously: read m_.mtp.fh once for all streams.
+      qwen4::LaunchBf16LinearView(m_.mtp.fh.bf16,m_.mtp.fh.huff,kHidden,kHidden,qkv_,kHidden,kv_,kHidden,nullptr,kStreams*count,
+                                  false,false,nullptr,false,false,pf_moe_bf16_scratch_,moe_wcap);
+  }
 #endif
   if (plan && !plan->fuse.empty()) {
     const auto lin=[&](const char* n) { Mark(n); };

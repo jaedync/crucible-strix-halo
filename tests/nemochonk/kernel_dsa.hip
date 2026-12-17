@@ -1,0 +1,451 @@
+// hipcc -std=c++20 -O3 --offload-arch=gfx1151 -I. tests/nemochonk/kernel_dsa.hip -o kernel_dsa
+#include "../../engine/model/nemochonk/kernels/dsa.h"
+#include "kernel_dsa_ref.h"
+#include "../../bench/nemochonk_kernels/dsa.h"
+
+#include <bit>
+#include <numeric>
+#include <random>
+
+namespace nk = crucible::nemochonk::kernels;
+using dsa_ref::check;
+
+namespace {
+
+void hip_check(hipError_t status, const char* expr, int line) {
+  if (status != hipSuccess) {
+    std::fprintf(stderr, "line %d: %s: %s\n", line, expr, hipGetErrorString(status));
+    std::exit(1);
+  }
+}
+#define HIP_DSA(expr) hip_check((expr), #expr, __LINE__)
+
+template <class T>
+struct Buffer {
+  T* data = nullptr;
+  size_t count;
+  explicit Buffer(size_t n) : count(n) {
+    if (n) HIP_DSA(hipMalloc(&data, bytes()));
+  }
+  explicit Buffer(const std::vector<T>& host) : Buffer(host.size()) {
+    if (count) HIP_DSA(hipMemcpy(data, host.data(), bytes(), hipMemcpyHostToDevice));
+  }
+  Buffer(const Buffer&) = delete;
+  Buffer& operator=(const Buffer&) = delete;
+  ~Buffer() {
+    if (data) HIP_DSA(hipFree(data));
+  }
+  size_t bytes() const { return count * sizeof(T); }
+  std::vector<T> read(hipStream_t stream) const {
+    HIP_DSA(hipStreamSynchronize(stream));
+    std::vector<T> host(count);
+    if (count) HIP_DSA(hipMemcpy(host.data(), data, bytes(), hipMemcpyDeviceToHost));
+    return host;
+  }
+};
+
+void compare(const char* name, const std::vector<float>& result, const std::vector<float>& expected,
+             float tolerance = 1e-5f, bool diagnostic = false) {
+  check(result.size() == expected.size(), "comparison shape");
+  const auto ordered = [](float f) {
+    const unsigned bits = std::bit_cast<unsigned>(f);
+    return bits >> 31 ? 0x80000000u - (bits & 0x7fffffffu) : 0x80000000u + bits;
+  };
+  float peak = 0;
+  size_t exact = 0, index = 0;
+  unsigned max_ulp = 0, peak_ulp = 0;
+  for (size_t i = 0; i < expected.size(); ++i) {
+    const float a = result[i], b = expected[i];
+    exact += std::bit_cast<unsigned>(a) == std::bit_cast<unsigned>(b);
+    if (a == b) continue;
+    check(std::isfinite(a) && std::isfinite(b), "nonfinite mismatch");
+    const float delta = std::abs(a - b);
+    const unsigned ulp = std::max(ordered(a), ordered(b)) - std::min(ordered(a), ordered(b));
+    if (delta > peak) {
+      index = i;
+      peak = delta;
+      peak_ulp = ulp;
+    }
+    max_ulp = std::max(max_ulp, ulp);
+  }
+  std::printf("%s n=%zu bit_equal=%zu max_abs=%.9g at=%zu ulp_at_max_abs=%u max_ulp=%u status=%s\n",
+              name, result.size(), exact, peak, index, peak_ulp, max_ulp, peak <= tolerance ? "pass" : "miss");
+  if (peak > tolerance && !diagnostic) {
+    std::fprintf(stderr, "%s at %zu: got %.9g, expected %.9g, error %.9g\n", name, index, result[index],
+                 expected[index], peak);
+    std::exit(1);
+  }
+}
+
+template <class T>
+void compare_bytes(const Buffer<T>& actual, const std::vector<uint8_t>& expected, hipStream_t stream) {
+  check(expected.size() == actual.bytes(), "cache wire size");
+  const auto host = actual.read(stream);
+  const auto* bytes = reinterpret_cast<const uint8_t*>(host.data());
+  for (size_t i = 0; i < expected.size(); ++i) {
+    if (bytes[i] != expected[i]) {
+      std::fprintf(stderr, "cache mismatch at %zu: got %02x, expected %02x\n", i, bytes[i], expected[i]);
+      std::exit(1);
+    }
+  }
+}
+
+void fill(std::vector<float>& values, std::mt19937& rng) {
+  for (float& v : values) v = (int(rng() % 257) - 128) / 64.0f;
+}
+
+void select_test(int n, int k, hipStream_t stream) {
+  nk::DsaBatch batch{5, n, std::max(-1, n - 5)};
+  std::vector<float> scores(size_t(n) * 5);
+  std::mt19937 rng(177);
+  for (int p = 0; p < n; ++p) {
+    scores[p] = (int(rng() % 23) - 11) / 4.0f;
+    scores[n + p] = (p & 1) ? -0.0f : 0.0f;
+    scores[2 * n + p] = p % 9 ? -float(p) : dsa_ref::inf;
+    scores[3 * n + p] = p % 3 ? -dsa_ref::inf : std::numeric_limits<float>::quiet_NaN();
+    scores[4 * n + p] = std::bit_cast<float>(uint32_t(rng()));
+  }
+  Buffer<float> device_scores(scores);
+  Buffer<int> ids(size_t(5) * k);
+  HIP_DSA(nk::launch_dsa_select(device_scores.data, ids.data, batch, k, stream));
+  const auto got = ids.read(stream);
+  for (int r = 0; r < 5; ++r) {
+    auto ref = dsa_ref::select(n ? scores.data() + n * r : nullptr, batch.visible(r), k);
+    check(std::equal(ref.begin(), ref.end(), got.begin() + k * r), "radix selection / cache order");
+  }
+  HIP_DSA(nk::launch_dsa_select(device_scores.data, ids.data, batch, k, stream));
+  check(got == ids.read(stream), "deterministic selection");
+}
+
+void index_test(hipStream_t stream) {
+  constexpr int n = 2115, count = 4, k = 2048;
+  const nk::DsaBatch batch{count, n, n - count};
+  std::mt19937 rng(31);
+  std::vector<float> q(n * 512), key(n * 128), gates(n * 4);
+  fill(q, rng);
+  fill(key, rng);
+  fill(gates, rng);
+  std::fill_n(q.data(), 128, 0.0f);
+  std::fill_n(key.data(), 128, -0.0f);
+  std::fill_n(q.end() - 512, 128, 0.0f);
+  // A few E4M3FN subnormals and negative gates must reach the dot product.
+  key[128] = 448.0f;
+  for (int d = 1; d < 128; ++d) key[128 + d] = float((d % 15) - 7) / 512;
+  for (int i = n - count; i < n; ++i) {
+    for (int h = 0; h < 4; ++h) q[i * 512 + h * 128] = 0;
+    gates[i * 4 + 2] = -1.5f;
+  }
+  Buffer<float> dq(q), dk(key), dw(gates);
+  Buffer<nk::DsaIndexPage> pages((n + 63) / 64);
+  Buffer<nk::DsaIndexQuery> index_q(n);
+  HIP_DSA(hipMemsetAsync(pages.data, 0xa5, pages.bytes(), stream));
+  for (int first : {0, 65}) {
+    const int size = first ? n - first : 65;
+    HIP_DSA(nk::launch_dsa_pack_index(dq.data + 512 * first, dk.data + 128 * first, dw.data + 4 * first,
+                                      index_q.data + first, pages.data, size, first, stream));
+  }
+  std::vector<uint8_t> page_bytes(pages.bytes(), 0xa5), query_bytes(index_q.bytes());
+  for (int i = 0; i < n; ++i) {
+    dsa_ref::pack_index_k(key.data() + i * 128, page_bytes.data(), i);
+    dsa_ref::pack_index_q(q.data() + i * 512, gates.data() + i * 4, query_bytes.data() + i * 528);
+  }
+  compare_bytes(pages, page_bytes, stream);
+  compare_bytes(index_q, query_bytes, stream);
+  std::vector<float> expected(n * count, -dsa_ref::inf);
+  for (int r = 0; r < count; ++r) {
+    for (int p = 0; p < batch.visible(r); ++p) {
+      expected[r * n + p] = dsa_ref::score(query_bytes.data() + (n - count + r) * 528, page_bytes.data(), p);
+    }
+  }
+  Buffer<float> scores(n * count);
+  Buffer<int> ids(count * k);
+  const auto* query = index_q.data + n - count;
+  HIP_DSA(nk::launch_dsa_index_scores(query, pages.data, scores.data, batch, stream));
+  HIP_DSA(nk::launch_dsa_select(scores.data, ids.data, batch, k, stream));
+  const auto result = scores.read(stream);
+  compare("index scores", result, expected);
+  const auto selected = ids.read(stream);
+  for (int r = 0; r < count; ++r) {
+    const auto ref = dsa_ref::select(expected.data() + n * r, batch.visible(r), k);
+    check(std::equal(ref.begin(), ref.end(), selected.begin() + r * k), "FP32 oracle top-2048");
+  }
+  HIP_DSA(nk::launch_dsa_index_scores<0>(query, pages.data, scores.data, batch, stream));
+  compare("index cache hint", scores.read(stream), result, 0);
+}
+
+// A lost positive residual changes the last selected ID, not just the score error.
+void index_cutoff_test(hipStream_t stream, int stride, float large, float small) {
+  constexpr int k = nk::kDsaTopK, n = k + 1;
+  constexpr nk::DsaBatch batch{1, n, k};
+  std::vector<nk::DsaIndexQuery> query(1);
+  std::vector<nk::DsaIndexPage> pages((n + 63) / 64);
+  auto* q_bytes = reinterpret_cast<uint8_t*>(query.data());
+  auto* page_bytes = reinterpret_cast<uint8_t*>(pages.data());
+  std::array<float, 512> q{};
+  std::array<float, 128> key{};
+  const float gates[4] = {1};
+  q[0] = q[stride] = key[0] = large;
+  q[2 * stride] = small;
+  dsa_ref::pack_index_q(q.data(), gates, q_bytes);
+  for (int p = 0; p < k - 1; ++p) dsa_ref::pack_index_k(key.data(), page_bytes, p);
+  // Position k-1 is zero. At k, the first two products cancel exactly.
+  // Stride 16 crosses lanes. Stride 1 pairs the small term with the first positive term.
+  key[stride] = -large;
+  key[2 * stride] = small;
+  dsa_ref::pack_index_k(key.data(), page_bytes, k);
+  const float expected = dsa_ref::score(q_bytes, page_bytes, k);
+  Buffer<nk::DsaIndexQuery> dq(query);
+  Buffer<nk::DsaIndexPage> dp(pages);
+  Buffer<float> scores(n);
+  Buffer<int> ids(k);
+  HIP_DSA(nk::launch_dsa_index_scores(dq.data, dp.data, scores.data, batch, stream));
+  HIP_DSA(nk::launch_dsa_select(scores.data, ids.data, batch, k, stream));
+  const auto result = scores.read(stream);
+  check(expected > 0 && result[k - 1] == 0 && result[k] == expected, "index cutoff residual");
+  const auto selected = ids.read(stream);
+  for (int i = 0; i < k; ++i) check(selected[i] == (i == k - 1 ? k : i), "index cutoff membership");
+
+  // Only the last row contributes to the uniform softmax.
+  std::vector<nk::DsaKvRow> cache(n);
+  cache[k].v[0] = dsa_ref::encode(1);
+  cache[k].scale[2] = 1;
+  Buffer<nk::DsaKvRow> kv(cache);
+  Buffer<float> zeros(std::vector<float>(4096)), out(4096);
+  Buffer<uint8_t> workspace(nk::dsa_workspace_bytes(1, 8));
+  HIP_DSA(nk::launch_dsa_mqa(zeros.data, kv.data, ids.data, out.data, nullptr, batch, k, 8,
+                             workspace.data, workspace.bytes(), stream));
+  const auto y = out.read(stream);
+  for (int h = 0; h < 16; ++h) check(y[h * 256] == 1.0f / k, "index cutoff attention");
+}
+
+void check_attention(nk::DsaBatch batch, int k, std::initializer_list<int> splits, hipStream_t stream,
+                     const std::vector<float>& query, const std::vector<float>& key,
+                     const std::vector<float>& value, const std::vector<int>& ids);
+
+void attention_test(nk::DsaBatch batch, int k, std::initializer_list<int> splits,
+                    hipStream_t stream, float probe_scale = 1, bool extreme = false) {
+  const int n = batch.context, count = batch.queries;
+  std::mt19937 rng(117);
+  std::vector<float> key(n * 256), value(n * 256), query(count * 4096);
+  fill(key, rng);
+  fill(value, rng);
+  fill(query, rng);
+  if (n) {
+    std::fill_n(key.begin(), 128, 0.0f);
+    // Exercise the same maximum, subnormal and halfway codes at two block scales.
+    value[0] = 448 * probe_scale;
+    for (int i = 1; i < 128; ++i) value[i] = probe_scale * (i - 64) / 1024.0f;
+  }
+  if (extreme) {
+    std::fill(query.begin(), query.end(), 0.0f);
+    for (int h = 0; h < 16; ++h) query[h * 256 + 128] = h & 1 ? 1024.0f : -1024.0f;
+    for (int i = 0; i < n; ++i) key[i * 256 + 128] = i == n - 1 ? 10 : -10;
+  }
+  std::vector<int> ids(k * count, -1), permutation(n);
+  std::iota(permutation.begin(), permutation.end(), 0);
+  for (int r = 0; r < count; ++r) {
+    if (!extreme) std::shuffle(permutation.begin(), permutation.end(), rng);
+    std::copy_n(permutation.begin(), std::min(n, k), ids.begin() + r * k);
+    if (k >= 4 && k < 2048 && !extreme) {
+      ids[r * k] = 0;
+      ids[r * k + 1] = -1;
+      ids[r * k + 2] = n;
+      ids[r * k + 3] = std::numeric_limits<int>::min();
+      if (r == 1 && k > 16) std::fill_n(ids.begin() + r * k + 8, 8, -1);
+    }
+  }
+  check_attention(batch, k, splits, stream, query, key, value, ids);
+}
+
+void check_attention(nk::DsaBatch batch, int k, std::initializer_list<int> splits, hipStream_t stream,
+                     const std::vector<float>& query, const std::vector<float>& key,
+                     const std::vector<float>& value, const std::vector<int>& ids) {
+  const int n = batch.context, count = batch.queries;
+  Buffer<float> dk(key), dv(value), dq(query), out(count * 4096), lse(count * 16);
+  Buffer<int> di(ids);
+  Buffer<nk::DsaKvRow> kv(n);
+  HIP_DSA(nk::launch_dsa_pack_kv(dk.data, dv.data, kv.data, n, stream));
+  std::vector<uint8_t> rows(kv.bytes());
+  for (int p = 0; p < n; ++p) {
+    dsa_ref::pack_kv(key.data() + p * 256, value.data() + p * 256, rows.data() + p * 528);
+  }
+  compare_bytes(kv, rows, stream);
+  std::vector<float> expected(out.count), expected_lse(lse.count), serial(out.count), serial_lse(lse.count),
+      fp64(out.count), fp64_lse(lse.count);
+  for (int r = 0; r < count; ++r) {
+    const auto oracle = [&](auto compute, auto& y, auto& logs) {
+      compute(query.data() + r * 4096, rows.data(), k ? ids.data() + r * k : nullptr, k,
+              batch.visible(r), y.data() + r * 4096, logs.data() + r * 16);
+    };
+    oracle(dsa_ref::attention<false>, serial, serial_lse);
+    oracle(dsa_ref::attention<true>, expected, expected_lse);
+    oracle(dsa_ref::attention64, fp64, fp64_lse);
+  }
+  compare("serial FP32 vs FP64 diagnostic", serial, fp64, 1e-5f, true);
+  compare("compensated FP32 vs FP64", expected, fp64);
+  compare("compensated LSE vs FP64", expected_lse, fp64_lse);
+  for (int s : splits) {
+    Buffer<uint8_t> workspace(nk::dsa_workspace_bytes(count, s));
+    std::printf("attention queries=%d context=%d k=%d splits=%d\n", count, n, k, s);
+    const auto launch = [&](size_t bytes) {
+      return nk::launch_dsa_mqa(dq.data, kv.data, di.data, out.data, lse.data, batch, k, s,
+                                workspace.data, bytes, stream);
+    };
+    if (workspace.bytes()) check(launch(workspace.bytes() - 1) == hipErrorInvalidValue, "short workspace");
+    HIP_DSA(hipMemsetAsync(out.data, 0xff, out.bytes(), stream));
+    HIP_DSA(hipMemsetAsync(lse.data, 0xff, lse.bytes(), stream));
+    HIP_DSA(launch(workspace.bytes()));
+    const auto result = out.read(stream), logs = lse.read(stream);
+    compare("MQA vs serial FP32 diagnostic", result, serial, 1e-5f, true);
+    compare("LSE vs serial FP32 diagnostic", logs, serial_lse, 1e-5f, true);
+    if (n>=2048) {
+      // This case has a full, unpadded prefix. Check the faster prompt FMAs
+      // independently of the compensated decode implementation.
+      HIP_DSA(nk::launch_dsa_mqa<true>(dq.data,kv.data,di.data,out.data,lse.data,batch,k,s,
+                                      workspace.data,workspace.bytes(),stream));
+      compare("prefill vs FP64",out.read(stream),fp64,1e-5f);
+    }
+    compare("MQA vs FP64", result, fp64);
+    compare("MQA vs compensated FP32", result, expected, n <= 1 ? 0.0f : 1e-5f);
+    compare("LSE vs compensated FP32", logs, expected_lse);
+  }
+}
+
+void attention_precision_test(hipStream_t stream) {
+  // Offset 8 uses a third lane. Offset 128 adds the small product to +64 in lane 0.
+  for (int offset : {8, 128}) {
+    std::vector<float> q(4096), key(512), value(512);
+    for (int h = 0; h < 16; ++h) {
+      q[h * 256] = q[h * 256 + 4] = 8;
+      q[h * 256 + offset] = 0x1p-9f;
+    }
+    key[256] = 8;
+    key[256 + 4] = -8;
+    key[256 + offset] = 0x1p-9f;
+    value[256] = 448;
+    check_attention({1, 2, 1}, 2, {1, 2}, stream, q, key, value, {0, 1});
+  }
+  {
+    std::vector<float> q(4096), key(768), value(768);
+    value[0] = 1536;
+    value[256] = 0x1p-14f;
+    value[512] = -1536;
+    check_attention({1, 3, 2}, 3, {1, 2}, stream, q, key, value, {0, 1, 2});
+    // Repeat across tile boundaries and across the final merge.
+    std::vector<int> ids(17, -1);
+    ids[0] = 0;
+    ids[8] = 1;
+    ids[16] = 2;
+    check_attention({1, 3, 2}, 17, {1, 3}, stream, q, key, value, ids);
+    // The small term shares a split with +1536. Only the merge sees -1536.
+    ids.resize(9);
+    ids[1] = 1;
+    ids[8] = 2;
+    check_attention({1, 3, 2}, 9, {1, 2}, stream, q, key, value, ids);
+  }
+  {
+    std::vector<float> q(4096), key(256), value(256);
+    value[0] = 0x1.ep127f;  // 240 * 2^120; 256 * 2^120 would overflow.
+    value[128] = 0x1p-149f;
+    check_attention({1, 1, 0}, 1, {1, 2}, stream, q, key, value, {0});
+  }
+}
+
+void benchmark(hipStream_t stream) {
+  dsa_bench::ColdAbba timing(stream);
+  std::mt19937 rng(19);
+  const auto fp8 = [&] { return uint8_t((rng() & 128u) | (rng() % 121)); };
+  std::vector<nk::DsaIndexQuery> host_q(1);
+  for (int h = 0; h < 4; ++h) {
+    for (uint8_t& code : host_q[0].q[h]) code = fp8();
+    host_q[0].weight[h] = (h - 1.5f) * 0.04419417382415922f / 128;
+  }
+  Buffer<nk::DsaIndexQuery> query(host_q);
+  for (const int n : {16384, 131072, 1048576}) {
+    const nk::DsaBatch batch{1, n, n - 1};
+    std::vector<nk::DsaIndexPage> host_pages(n / 64);
+    for (auto& page : host_pages) {
+      for (auto& row : page.k) {
+        for (uint8_t& code : row) code = fp8();
+      }
+      std::fill_n(page.scale, 64, 1.0f / 128);
+    }
+    Buffer<nk::DsaIndexPage> pages(host_pages);
+    Buffer<float> scores(n);
+    const auto scan = [&](bool candidate) {
+      return candidate ? nk::launch_dsa_index_scores(query.data, pages.data, scores.data, batch, stream)
+                       : nk::launch_dsa_index_scores<0>(query.data, pages.data, scores.data, batch, stream);
+    };
+    HIP_DSA(scan(false));
+    const auto control = scores.read(stream);
+    HIP_DSA(scan(true));
+    compare("index controls", scores.read(stream), control, 0);
+    char label[96];
+    std::snprintf(label, sizeof(label), "index context=%d aux=0/6", n);
+    timing.run(label, size_t(n) * 132, scan);
+    if (n != 16384) continue;
+
+    constexpr int k = 2048;
+    Buffer<int> ids(k);
+    HIP_DSA(nk::launch_dsa_select(scores.data, ids.data, batch, k, stream));
+    const auto selected = ids.read(stream);
+    check(selected == dsa_ref::select(control.data(), n, k), "benchmark membership");
+    std::vector<nk::DsaKvRow> host_kv(n);
+    for (auto& row : host_kv) {
+      for (uint8_t& code : row.k) code = fp8();
+      for (uint8_t& code : row.v) code = fp8();
+      std::fill_n(row.scale, 4, 1.0f / 128);
+    }
+    std::vector<float> host_query(4096), expected(4096), expected_lse(16);
+    fill(host_query, rng);
+    dsa_ref::attention<true>(host_query.data(), reinterpret_cast<const uint8_t*>(host_kv.data()), selected.data(),
+                             k, n, expected.data(), expected_lse.data());
+    Buffer<nk::DsaKvRow> kv(host_kv);
+    Buffer<float> q(host_query), out(4096);
+    Buffer<uint8_t> workspace(nk::dsa_workspace_bytes(1, 64));
+    const auto attention = [&](bool candidate) {
+      return nk::launch_dsa_mqa(q.data, kv.data, ids.data, out.data, nullptr, batch, k, candidate ? 64 : 8,
+                                workspace.data, workspace.bytes(), stream);
+    };
+    for (bool candidate : {false, true}) {
+      HIP_DSA(attention(candidate));
+      compare("benchmark MQA", out.read(stream), expected);
+    }
+    timing.run("MQA context=16384 topk=2048 splits=8/64", k * 528, attention);
+    timing.run("scan+select+MQA context=16384 aux=0/6 splits=8/64", 0, [&](bool candidate) {
+      HIP_DSA(scan(candidate));
+      HIP_DSA(nk::launch_dsa_select(scores.data, ids.data, batch, k, stream));
+      return attention(candidate);
+    });
+    compare("benchmark pipeline", out.read(stream), expected);
+  }
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  const bool bench = argc == 2 && std::strcmp(argv[1], "--bench") == 0;
+  check(argc == 1 || bench, "usage: kernel_dsa [--bench]");
+  hipStream_t stream;
+  HIP_DSA(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking));
+  HIP_DSA(nk::launch_dsa_index_scores(nullptr, nullptr, nullptr, {0, 0, -1}, stream));
+  check(nk::launch_dsa_select(nullptr, nullptr, {1, 2, 0}, 2049, stream) == hipErrorInvalidValue,
+        "oversize top-k");
+  for (int n : {0, 1, 2048, 2057, 65541}) select_test(n, 2048, stream);
+  select_test(479, 1, stream);
+  index_test(stream);
+  for (int stride : {16, 1}) {
+    index_cutoff_test(stream, stride, 1, 0x1p-13f);
+    index_cutoff_test(stream, stride, 448, 0x1p-9f);  // Largest and smallest nonzero E4M3FN values.
+  }
+  attention_precision_test(stream);
+  attention_test({1, 0, -1}, 0, {1, 4}, stream);
+  attention_test({3, 1, -1}, 1, {1, 4}, stream);
+  attention_test({4, 72, 64}, 69, {1, 3, 13}, stream);
+  attention_test({3, 97, 92}, 79, {1, 3, 13}, stream, 1.0f / 128);
+  attention_test({1, 37, 36}, 37, {1, 4}, stream, 1.0f, true);
+  attention_test({1, 2071, 2070}, 2048, {8, 64, 128}, stream);
+  std::puts("DSA parity passed");
+  if (bench) benchmark(stream);
+  HIP_DSA(hipStreamDestroy(stream));
+}

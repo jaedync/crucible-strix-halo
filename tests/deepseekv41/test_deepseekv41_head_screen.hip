@@ -58,7 +58,8 @@ Dsv41DeviceLinear MakeHead(Dsv41DeviceArena& arena) {
     constexpr size_t width = 8 * T * sizeof(uint32_t);
     HIP_OK(hipMemcpy2D(start, (H / 16) * T * sizeof(uint32_t), patch.data(), width, width, 8, hipMemcpyHostToDevice));
   }
-  return {H, V, 6, tiles, arena.UploadVector(in), arena.UploadVector(out)};
+  return {.in_dim = H, .out_dim = V, .exl3_k = 6, .tiles = tiles,
+          .in_scale = arena.UploadVector(in), .out_scale = arena.UploadVector(out)};
 }
 
 // A suppressed token must not use a bias left over from a previous step.

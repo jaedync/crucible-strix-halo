@@ -147,7 +147,7 @@ __global__ void __launch_bounds__(32 * G) InklingAttnFlashKernel(
     const float* __restrict__ rel, const float* __restrict__ rel_proj,
     const float* __restrict__ sinks, const float* __restrict__ gate_lin,
     int n_tokens, int pos_arg, int q_heads, int rel_ext, int sliding_window, int kv_cap, bool is_full,
-    bool bf16_act, float* __restrict__ attn_gated_out, const int* pos_dev = nullptr) {
+    bool bf16_act, float* __restrict__ attn_gated_out, const int* pos_dev = nullptr, int chunk_pitch = 0) {
   const int pos0 = Split ? DevicePosition(pos_arg, pos_dev) : pos_arg;
   constexpr int HD = kFlashHd, BQ = kFlashBq, BN = kFlashBn, NT = 32 * G;
   constexpr int SLOTS = BQ + BN;  // 47 used, one pad row.
@@ -255,7 +255,7 @@ __global__ void __launch_bounds__(32 * G) InklingAttnFlashKernel(
         bool from_chunk = false;
         // Split decode reads only the full cache. Keep ring and staged addresses out of VGPRs.
         const int64_t row = Split ? int64_t(pk) : FlashKvRow(pk, pos0, kv_cap, is_full, staged, &from_chunk);
-        const int64_t off = row * kv_dim + int64_t(kvh) * HD + c4 * 4;
+        const int64_t off = row * (from_chunk && chunk_pitch ? chunk_pitch : kv_dim) + int64_t(kvh) * HD + c4 * 4;
         kv = *reinterpret_cast<const float4*>((from_chunk ? k_chunk : kv_k) + off);
         if constexpr (!FlashSmem<G, Prec, Bf16>::kOverlapKv) {
           vv = *reinterpret_cast<const float4*>((from_chunk ? v_chunk : kv_v) + off);
@@ -400,7 +400,7 @@ __global__ void __launch_bounds__(32 * G) InklingAttnFlashKernel(
         if (pk <= range.k_max) {
           bool from_chunk = false;
           const int64_t row = Split ? int64_t(pk) : FlashKvRow(pk, pos0, kv_cap, is_full, staged, &from_chunk);
-          const int64_t off = row * kv_dim + int64_t(kvh) * HD + c4 * 4;
+          const int64_t off = row * (from_chunk && chunk_pitch ? chunk_pitch : kv_dim) + int64_t(kvh) * HD + c4 * 4;
           vv = *reinterpret_cast<const float4*>((from_chunk ? v_chunk : kv_v) + off);
         }
         uint16_t vh[4], vl[4];
@@ -483,11 +483,11 @@ inline void LaunchInklingAttnFlashT(
     const float* q, const float* kv_k, const float* kv_v, const float* k_chunk, const float* v_chunk,
     const float* rel, const float* rel_proj, const float* sinks, const float* gate_lin,
     int n_tokens, int pos0, int q_heads, int kv_heads, int rel_ext, int sliding_window, int kv_cap,
-    bool is_full, bool bf16_act, float* out, hipStream_t stream) {
+    bool is_full, bool bf16_act, float* out, hipStream_t stream, int chunk_pitch = 0) {
   const dim3 grid(kv_heads, (n_tokens + kFlashBq - 1) / kFlashBq);
   InklingAttnFlashKernel<3, 16, Prec, Bf16><<<grid, 96, 0, stream>>>(
       q, kv_k, kv_v, k_chunk, v_chunk, rel, rel_proj, sinks, gate_lin, n_tokens, pos0, q_heads, rel_ext,
-      sliding_window, kv_cap, is_full, bf16_act, out);
+      sliding_window, kv_cap, is_full, bf16_act, out, nullptr, chunk_pitch);
 }
 
 

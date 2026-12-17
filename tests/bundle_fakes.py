@@ -2,11 +2,25 @@
 import hashlib
 import io
 import json
+import re
 import tarfile
+from pathlib import Path
 
 STEM = "crucible-{tag}-linux-x86_64-gfx1151.tar"
-FOUR_PLUGINS = tuple(f"libcrucible_{family}.so" for family in ("flashnext", "glm5next", "inkling2", "qwen4"))
-PLUGINS = tuple(f"libcrucible_{family}.so" for family in ("deepseekv41", "flashnext", "glm5next", "inkling2", "qwen4"))
+FOUR_FAMILIES = ("flashnext", "glm5next", "inkling2", "qwen4")
+FIVE_FAMILIES = ("deepseekv41", *FOUR_FAMILIES)
+FAMILIES = ("deepseekv41", "flashnext", "glm5next", "inkling2", "nemochonk", "qwen4")
+FOUR_PLUGINS = tuple(f"libcrucible_{family}.so" for family in FOUR_FAMILIES)
+FIVE_PLUGINS = tuple(f"libcrucible_{family}.so" for family in FIVE_FAMILIES)
+PLUGINS = tuple(f"libcrucible_{family}.so" for family in FAMILIES)
+
+
+def bundle_source(families):
+    """Simulate a tagged verifier with its own fixed list of plugin families."""
+    src = (Path(__file__).resolve().parents[1] / "tools/crucible_cli/bundle.py").read_text()
+    src, count = re.subn(r"^FAMILIES = .+$", f"FAMILIES = {families!r}", src, flags=re.M)
+    assert count == 1
+    return src
 
 
 def write_bundle(folder, tag, commit, server=b"server", *, change=None, plugins=PLUGINS, **fields):

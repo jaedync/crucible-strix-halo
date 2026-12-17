@@ -134,6 +134,20 @@ pub const CATALOG: &[CatalogEntry] = &[
         default_pick: false,
     },
     CatalogEntry {
+        alias: "nemochonk",
+        family: "nemochonk",
+        display_name: "NemoChonk-Nano-95B-A7B-Preview",
+        repo: "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+        revision: "9cd610c3f4de49ebdaed5ca745acee74757713d6",
+        bpw: "MXFP4/FP8",
+        min_ram_gb: 96,
+        ram_tier: "96 GB",
+        disk_gb: 64,
+        license: "Mistral 5 Ecosystem Open-Weight License",
+        modifiers: &["MTP"],
+        default_pick: false,
+    },
+    CatalogEntry {
         alias: "inkling2",
         family: "inkling2",
         display_name: "Inkling-2-Mini",
@@ -403,8 +417,11 @@ pub struct LocalCheckpoint {
     pub modifiers: Vec<String>,
 }
 
-/// Detect the Crucible model family from `dir/config.json` (or `config.k8.json`).
+/// Detect the Crucible model family from the local model metadata.
 pub fn detect_checkpoint_family(dir: &Path) -> Option<&'static str> {
+    if super::nemochonk::is_nano(dir) {
+        return Some("nemochonk");
+    }
     if formats::is_deepseekv41(dir) {
         return Some("deepseekv41");
     }
@@ -427,6 +444,9 @@ pub fn detect_checkpoint_family(dir: &Path) -> Option<&'static str> {
 }
 
 fn has_mtp_assets(dir: &Path, family: &str) -> bool {
+    if family == "nemochonk" {
+        return dir.join("consolidated-00004-of-00004.safetensors").is_file();
+    }
     for name in ["mtp_fc_hidden_bf16.safetensors", "mtp.safetensors", "mtp4.safetensors"] {
         if dir.join(name).is_file() {
             return true;
@@ -672,13 +692,16 @@ pub fn scan_local_checkpoints(cache_dir: &Path, extra_dirs: &[PathBuf]) -> Vec<L
             continue;
         }
         let mut candidates = Vec::new();
-        if dir.join("config.json").exists() || dir.join("config.k8.json").exists() {
+        let has_metadata = |p: &Path| {
+            ["config.json", "config.k8.json", "params.json"].iter().any(|name| p.join(name).is_file())
+        };
+        if has_metadata(dir) {
             candidates.push(dir.clone());
         } else if let Ok(entries) = fs::read_dir(dir) {
             let mut subdirs: Vec<PathBuf> = entries
                 .flatten()
                 .map(|e| e.path())
-                .filter(|p| p.is_dir() && (p.join("config.json").exists() || p.join("config.k8.json").exists()))
+                .filter(|p| p.is_dir() && has_metadata(p))
                 .collect();
             subdirs.sort();
             candidates.extend(subdirs);
@@ -826,7 +849,7 @@ mod tests {
     }
 
     #[test]
-    fn catalog_covers_all_five_families_with_valid_unique_specs() {
+    fn catalog_covers_all_families_with_valid_unique_specs() {
         let mut aliases = HashSet::new();
         let mut families = HashSet::new();
         for entry in CATALOG {
@@ -837,7 +860,7 @@ mod tests {
             assert_eq!(hf_hub::parse_repo_spec(&entry.repo_display()), Some(spec));
             assert!(entry.disk_gb > 0 && entry.min_ram_gb >= 96);
         }
-        for fam in ["qwen4", "flashnext", "inkling2", "glm5next", "deepseekv41"] {
+        for fam in ["qwen4", "flashnext", "inkling2", "glm5next", "deepseekv41", "nemochonk"] {
             assert!(families.contains(fam), "missing family {fam}");
         }
     }

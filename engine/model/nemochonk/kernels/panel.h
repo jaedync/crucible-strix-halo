@@ -1,0 +1,202 @@
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+#include "tiled.h"
+
+namespace crucible::nemochonk::kernels {
+namespace linear {
+// A stage has four planes of eight adjacent BF16 values. Each WMMA
+// half-wave reads consecutive vectors in each plane, independent of K.
+struct PanelStage {
+  U32x4 a[4][128], b[4][128];
+};
+
+__device__ __forceinline__ void PanelSync() {
+  // As in GemmGroupSync, only LDS is shared between waves. Keep global
+  // prefetches independent from the fence between the two LDS stages.
+  __builtin_amdgcn_fence(__ATOMIC_RELEASE,"workgroup","local");
+  __builtin_amdgcn_s_barrier();
+  __builtin_amdgcn_fence(__ATOMIC_ACQUIRE,"workgroup","local");
+}
+
+__device__ __forceinline__ Short16 Join(const U32x4 (&plane)[4][128],int row,int p) {
+  const U32x4 pair[2]={plane[p][row],plane[p+1][row]};
+  return __builtin_bit_cast(Short16,pair);
+}
+
+// PrepareInput already rounded each FP32 value to BF16. Extract the
+// high halves in pairs without a second conversion or a global copy.
+__device__ __forceinline__ U32x4 Prepared(const float* x) {
+  U32x4 out;
+#pragma unroll
+  for (int i=0;i<4;++i)
+    out[i]=__builtin_amdgcn_perm(__float_as_uint(x[2*i+1]),__float_as_uint(x[2*i]),0x07060302u);
+  return out;
+}
+
+struct PanelExpert {
+  const uint8_t* weight;
+  const uint8_t* scale;
+  __device__ __forceinline__ void Store(PanelStage& stage,int t,size_t offset) const {
+    U32x4 raw;
+    __builtin_memcpy(&raw,weight+offset/2,sizeof(raw));
+    const format::BfTable lut(scale[offset/32]);
+#pragma unroll
+    for (int p=0;p<4;++p) {
+      unsigned v[4];
+      lut.Unpack(raw[p],v);
+      stage.b[p][t]=__builtin_bit_cast(U32x4,v);
+    }
+  }
+};
+
+template<class Weight> struct PanelDense {
+  Weight weight;
+  __device__ __forceinline__ void Store(PanelStage& stage,int t,size_t offset) const {
+    const int p=(t&1)*2;
+    const Short16 data=weight(offset+8*p);
+    U32x4 pair[2];
+    __builtin_memcpy(pair,&data,sizeof(data));
+    stage.b[p][t/2]=pair[0];
+    stage.b[p+1][t/2]=pair[1];
+  }
+};
+
+// Each half-wave owns one activation group in two 16-column fragments.
+// Apply the same power-of-two rounding as InputKernel before the W2 read.
+__device__ __forceinline__ void StoreActivated(uint16_t* dst,float a,float b) {
+  auto activate=[](float v) {
+    const float z=format::ClampedSquare(format::Expand(format::Bfloat(v)));
+    return uint16_t(__float_as_uint(z)>>16);
+  };
+  const uint16_t x=activate(a), y=activate(b);
+  int peak=max(int(x),int(y));
+#pragma unroll
+  for (int d=8;d;d/=2) peak=max(peak,__shfl_xor(peak,d,16));
+  const int biased=max(0,(peak>>7)-8+((peak&127)>96));
+  const float scale=format::Scale(biased);
+  dst[0]=peak ? format::Prepare(x,scale) : 0;
+  dst[16]=peak ? format::Prepare(y,scale) : 0;
+}
+
+template<int M,int K,bool Round=false,bool Full=false,class Weight,class Output>
+__device__ __forceinline__ void PanelBody(PanelStage* stages,Weight weight, const int* perm,
+                                         const float* x,Output* y,int span,int n,int k,int stride,bool activate) {
+  constexpr bool routed=K!=0;
+  constexpr int threads=routed ? 128 : 256;
+  constexpr int groups=routed ? M/16 : 4;
+  constexpr int loads=(M*4+threads-1)/threads;
+  const int t=threadIdx.x, first=blockIdx.x*128, lane=t&31;
+  const int r0=(t/128)*64, c0=((t/32)&3)*32+(lane&15);
+  const int col=Full ? first+t/2 : min(first+(routed ? t : t/2),n-1);
+  const float* src[loads];
+#pragma unroll
+  for (int i=0;i<loads;++i) {
+    int r=(t+i*threads)/4;
+    if constexpr (!Full) r=min(r,span-1);
+    if constexpr (routed) r=perm[r]/(K==768 ? kTop : 1);
+    src[i]=x+size_t(r)*k+(t&3)*8;
+  }
+  Float8 acc[groups][2]={};
+  // One barrier per K block. Each wave reads only the previous stage
+  // while other waves can start filling the alternate stage.
+#pragma unroll 2
+  for (int j=0;j<k;j+=32) {
+    auto& stage=stages[(j/32)&1];
+    weight.Store(stage,t,size_t(col)*k+j);
+#pragma unroll
+    for (int i=0;i<loads;++i) {
+      const int r=(t+i*threads)/4;
+      if (r<M) stage.a[t&3][r]=Prepared(src[i]+j);
+    }
+    PanelSync();
+#pragma unroll
+    for (int p=0;p<4;p+=2) {
+      const Short16 b0=Join(stage.b,c0,p), b1=Join(stage.b,c0+16,p);
+#pragma unroll
+      for (int i=0;i<groups;++i) {
+        const Short16 a=Join(stage.a,r0+16*i+(lane&15),p);
+        acc[i][0]=__builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a,b0,acc[i][0]);
+        acc[i][1]=__builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a,b1,acc[i][1]);
+      }
+    }
+  }
+#pragma unroll
+  for (int i=0;i<groups*8;++i) {
+    const int r=r0+2*i+(lane>>4);
+    if (!Full && r>=span) continue;
+    const int out=routed ? perm[r] : r;
+    if constexpr (std::is_same_v<Output,uint16_t>) {
+      StoreActivated(y+size_t(out)*stride+first+c0,acc[i/8][0][i%8],acc[i/8][1][i%8]);
+      continue;
+    }
+#pragma unroll
+    for (int h=0;h<2;++h) {
+      const int dst=first+c0+h*16;
+      const float v=acc[i/8][h][i%8];
+      if (Full || dst<n) {
+        const float rounded=format::Expand(format::Bfloat(v));
+        y[size_t(out)*stride+dst]=activate ? format::ClampedSquare(rounded) : Round ? rounded : v;
+      }
+    }
+  }
+}
+
+// A balanced 4096-token batch has 80 routes per expert. Fold a tail
+// of at most 16 into the preceding 64 to avoid reading the matrix twice.
+// GroupRoutes keeps the 16-row descriptors for an expert contiguous.
+__host__ __device__ inline int PanelSpan(const Tile* tiles,int i,int bound) {
+  const Tile tile=tiles[i];
+  if (!tile.span) return 0;
+  if (tile.span<=16 && i>=4 && tiles[i-4].expert==tile.expert && tiles[i-4].span==64) return 0;
+  if (tile.span==64 && i+4<bound) {
+    const Tile tail=tiles[i+4];
+    if (tail.expert==tile.expert && tail.span<=16) return 64+tail.span;
+  }
+  return tile.span;
+}
+
+template<int K,class Output>
+__global__ void __launch_bounds__(128) ExpertPanelKernel(ExpertTable table,const Tile* tiles,
+    const int* perm,const float* x,Output* y,bool activate) {
+  Tile tile=tiles[blockIdx.y];
+  tile.span=PanelSpan(tiles,blockIdx.y,gridDim.y);
+  if (!tile.span) return;
+  constexpr int n=K==768 ? 4096 : 768;
+  perm+=tile.first;
+  if (tile.expert==kExperts) {
+    for (int i=0;i<tile.span;++i) y[size_t(perm[i])*n+blockIdx.x*128+threadIdx.x]=0;
+    return;
+  }
+  __shared__ PanelStage stages[2];
+  const int index=tile.expert+(K==768 ? 0 : 2*kExperts);
+  PanelExpert w{table[index],table[index+kExperts]};
+  if (tile.span<=16) PanelBody<16,K>(stages,w,perm,x,y,tile.span,n,K,n,activate);
+  else if (tile.span<=64) PanelBody<64,K>(stages,w,perm,x,y,tile.span,n,K,n,activate);
+  else PanelBody<80,K>(stages,w,perm,x,y,tile.span,n,K,n,activate);
+}
+
+template<class Weight,bool Round=false>
+__global__ void __launch_bounds__(256) DensePanelKernel(Weight weight,const float* x,float* y,
+                                                        int rows,int n,int k,int stride) {
+  __shared__ PanelStage stages[2];
+  const int first=blockIdx.y*128;
+  PanelBody<128,0,Round>(stages,PanelDense<Weight>{weight},nullptr,x+size_t(first)*k,y+size_t(first)*stride,
+                   min(rows-first,128),n,k,stride,false);
+}
+}  // namespace linear
+
+inline hipError_t ExpertPanel(ExpertTable table,const Tile* tiles,const int* perm,int slots,
+                             const float* x,float* y,bool down,bool activate,hipStream_t stream) {
+  const dim3 grid((down ? 768 : 4096)/128,TileBound(slots));
+  if (down) linear::ExpertPanelKernel<4096><<<grid,128,0,stream>>>(table,tiles,perm,x,y,false);
+  else linear::ExpertPanelKernel<768><<<grid,128,0,stream>>>(table,tiles,perm,x,y,activate);
+  return hipGetLastError();
+}
+
+inline hipError_t DensePanel(const uint16_t* w,const float* x,float* y,int rows,
+                            int n,int k,int stride,hipStream_t stream) {
+  const dim3 grid((n+127)/128,(rows+127)/128);
+  linear::DensePanelKernel<<<grid,256,0,stream>>>(linear::DenseBf{w},x,y,rows,n,k,stride);
+  return hipGetLastError();
+}
+}  // namespace crucible::nemochonk::kernels

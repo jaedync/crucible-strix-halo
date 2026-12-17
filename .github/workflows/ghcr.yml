@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Release tag to package (for example, v0.45.1)
+        description: Release tag to package (for example, v0.46.0)
         required: true
         type: string
       update_latest:
@@ -212,6 +212,7 @@ jobs:
           PY
 
       - name: Download and verify release assets
+        id: assets
         env:
           TAG: ${{ steps.meta.outputs.tag }}
           COMMIT: ${{ steps.meta.outputs.commit }}
@@ -231,6 +232,7 @@ jobs:
 
           python3 -I - "$ctx" "$TAG" "$COMMIT" "$ASSET" <<'PY'
           import hashlib
+          import os
           import pathlib
           import sys
 
@@ -255,7 +257,7 @@ jobs:
           with archive.open("rb") as src:
               if hashlib.file_digest(src, "sha256").hexdigest() != digest:
                   raise SystemExit(f"SHA256SUMS mismatch for {asset}")
-          manifest = bundle.verify(archive, tag, commit)
+          manifest = bundle.verify(archive, tag, commit, published=True)
           build_info = manifest.get("build_info", {})
           flashnext_sha = manifest["members"]["libcrucible_flashnext.so"]["sha256"]
           if (
@@ -264,6 +266,8 @@ jobs:
               or build_info.get("binary_sha256") != flashnext_sha
           ):
               raise SystemExit(f"Release build_info is not a clean build of {commit}: {build_info!r}")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              print("families=" + " ".join(bundle.published_families(tag)), file=out)
           print(f"Verified {asset} for {tag} ({commit[:12]}, dirty=0)")
           PY
 
@@ -292,6 +296,7 @@ jobs:
 
       - name: Smoke test built runtime image
         env:
+          FAMILIES: ${{ steps.assets.outputs.families }}
           TAG: ${{ steps.meta.outputs.tag }}
           VERSION: ${{ steps.meta.outputs.version }}
           COMMIT: ${{ steps.meta.outputs.commit }}
@@ -311,7 +316,8 @@ jobs:
 
           setup_check=$(docker run --rm --user 65534:65534 --entrypoint /opt/crucible/bin/crucible "$ref" setup --check)
           printf '%s\n' "$setup_check" | grep -q 'ROCm runtime: system (state=current, version=10\.2\.'
-          for family in deepseekv41 flashnext glm5next inkling2 qwen4; do
+          read -r -a families <<< "${FAMILIES:?missing verified plugin families}"
+          for family in "${families[@]}"; do
             printf '%s\n' "$setup_check" | grep -q "Plugin ${family}: /opt/crucible/lib/crucible/libcrucible_${family}\.so"
           done
 
