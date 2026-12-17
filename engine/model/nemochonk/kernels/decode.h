@@ -68,41 +68,82 @@ static __global__ void PrepareKernel(uint16_t* w, const float* scales, unsigned 
 // Four adjacent lanes consume one 32-value block. Scale only once after
 // the eight products. This keeps tiny scales out of half arithmetic.
 // As for the BF16 projections, use finite model activations (|x| < 2^122).
-template<int Cache, int K, int N, bool Stagger=true>
-__global__ void __launch_bounds__(kThreads) ExpertKernel(
-    ExpertTable table, const int* ids, const float* x, float* y, bool activate) {
-  const int slot = blockIdx.y, lane = threadIdx.x & 31;
-  const int row = blockIdx.x * kWaves + (threadIdx.x >> 5);
-  const int id = ids[slot];
-  if (unsigned(id) >= kExperts) {
-    if (!lane) y[slot*N+row] = 0;
-    return;
-  }
+template<int Cache, int K, int N, bool Stagger, int Count>
+__device__ __forceinline__ void ExpertRows(
+    ExpertTable table, int id, const int* slots, const float* x, float* y, bool activate) {
+  const int lane = threadIdx.x & 31;
+  const int row = blockIdx.x*kWaves+(threadIdx.x>>5);
   const int index = (K==768 ? 0 : 2*kExperts) + id;
   const auto wr = StreamRsrc(reinterpret_cast<const uint32_t*>(table[index]),N*K/2);
   const auto sr = StreamRsrc(reinterpret_cast<const uint32_t*>(table[index+kExperts]),N*K/32);
-  const float* src = x + (K == 768 ? slot/kTop : slot)*K;
+  const float* src[Count];
+#pragma unroll
+  for (int r=0;r<Count;++r) src[r]=x+(K==768 ? slots[r]/kTop : slots[r])*K;
   // One coalesced read per scale row. Wave-local row numbers belong in
   // voffset: a divergent soffset emits a serialized waterfall loop.
   const unsigned exps = __builtin_amdgcn_raw_buffer_load_b32(sr,row*(K/32)+min(lane,K/128-1)*4,0,Cache);
   // Use physical coordinates, never the route slot or token index. This
   // keeps the same tree when an expert moves between verify and AR calls.
   const ChannelStagger phase{K/256, DenseChannelOffset(K/256,threadIdx.x>>5,blockIdx.x)};
-  float sum = 0;
-#pragma unroll 4
+  float sum[Count]={};
+  constexpr int unroll=Count==1 ? 4 : 1;
+#pragma clang loop unroll_count(unroll)
   for (int step=0;step<K/256;++step) {
     const int j = (Stagger ? phase(step) : step)*256;
     const unsigned p = __builtin_amdgcn_raw_buffer_load_b32(wr,row*(K/2)+lane*4+j/2,0,Cache);
     const unsigned s = __shfl(exps,j/128+(lane>>4),32);
     const float scale = format::Scale(s >> ((lane & 12)*2));
     const Half8 a = Unpack(p);
-    float part = 0;
 #pragma unroll
-    for (int i=0;i<8;++i) part = fmaf(float(a[i]),src[j+lane*8+i],part);
-    sum = fmaf(part,scale,sum);
+    for (int r=0;r<Count;++r) {
+      float part=0;
+#pragma unroll
+      for (int i=0;i<8;++i) part=fmaf(float(a[i]),src[r][j+lane*8+i],part);
+      sum[r]=fmaf(part,scale,sum[r]);
+    }
   }
-  sum = Sum(sum);
-  if (!lane) y[slot*N+row] = activate ? format::ClampedSquare(format::Expand(format::Bfloat(sum))) : sum;
+#pragma unroll
+  for (int r=0;r<Count;++r) {
+    float value=Sum(sum[r]);
+    if (!lane) y[slots[r]*N+row]=activate ? format::ClampedSquare(format::Expand(format::Bfloat(value))) : value;
+  }
+}
+
+// The first slot for each expert computes every matching route in the window.
+// A wave ballot covers slots 0..31 and a second one covers slots 32..39.
+// Use route IDs, not the top-k rank: ranks can change between draft rows.
+template<int Cache, int K, int N, bool Stagger=true, bool Merge=false>
+__global__ void __launch_bounds__(kThreads) ExpertKernel(
+    ExpertTable table, const int* ids, const float* x, float* y, bool activate) {
+  const int slot=blockIdx.y, lane=threadIdx.x&31;
+  const int id=ids[slot];
+  if (unsigned(id)>=kExperts) {
+    if (!lane) y[slot*N+blockIdx.x*kWaves+(threadIdx.x>>5)]=0;
+    return;
+  }
+  if constexpr (Merge) {
+    const int count=gridDim.y;
+    const uint64_t low=__ballot(lane<count && ids[lane]==id);
+    const uint64_t high=__ballot(lane+32<count && ids[lane+32]==id);
+    uint64_t mask=low|(high<<32);
+    int n=__popcll(mask);
+    // A legal top-10 list has unique IDs. Repeated IDs within a single
+    // list can exceed four matches; keep the independent path in that case.
+    if (n>1 && n<=4) {
+      if (slot!=__builtin_ctzll(mask)) return;
+      int selected[4]={};
+#pragma unroll
+      for (int r=0;r<4;++r) {
+        if (r<n) selected[r]=__builtin_ctzll(mask);
+        mask&=mask-1;
+      }
+      if (n==2) ExpertRows<Cache,K,N,Stagger,2>(table,id,selected,x,y,activate);
+      else if (n==3) ExpertRows<Cache,K,N,Stagger,3>(table,id,selected,x,y,activate);
+      else ExpertRows<Cache,K,N,Stagger,4>(table,id,selected,x,y,activate);
+      return;
+    }
+  }
+  ExpertRows<Cache,K,N,Stagger,1>(table,id,&slot,x,y,activate);
 }
 
 // Match the four streams of the lossless head decoder, including the
@@ -208,6 +249,10 @@ inline hipError_t DenseDecode(const uint16_t* w, const float* x, float* y, int r
     linear::HeadKernel<1><<<dim3(blocks,rows),linear::kThreads,0,stream>>>(w,x,y,n,stride);
   else if (rows%4==0)
     linear::DenseKernel<linear::kCold,4><<<dim3(blocks,rows/4),linear::kThreads,0,stream>>>(w,x,y,n,k,stride);
+  else if (rows==3)
+    linear::DenseKernel<linear::kCold,3><<<blocks,linear::kThreads,0,stream>>>(w,x,y,n,k,stride);
+  else if (rows==2)
+    linear::DenseKernel<linear::kCold,2><<<blocks,linear::kThreads,0,stream>>>(w,x,y,n,k,stride);
   else linear::DenseKernel<linear::kCold><<<dim3(blocks,rows),linear::kThreads,0,stream>>>(w,x,y,n,k,stride);
   return hipGetLastError();
 }
@@ -219,9 +264,11 @@ inline hipError_t ExpertDecode(ExpertTable table, const int* ids, int rows, cons
   using namespace linear;
   if (!table || !ids || !x || !y || rows<1 || rows>4096 || (down && activate)) return hipErrorInvalidValue;
   const dim3 grid((down ? 768 : 4096)/kWaves,rows*linear::kTop);
-  if (down) ExpertKernel<kCold,4096,768><<<grid,kThreads,0,stream>>>(table,ids,x,y,false);
-  // Only the 2048-byte W2 rows need the channel rotation. W1 has a
-  // 384-byte row stride and reads faster in ascending order.
+  // Only the 2048-byte W2 rows benefit from channel rotation.
+  if (rows>=2 && rows<=4) {
+    if (down) ExpertKernel<kCold,4096,768,true,true><<<grid,kThreads,0,stream>>>(table,ids,x,y,false);
+    else ExpertKernel<kCold,768,4096,false,true><<<grid,kThreads,0,stream>>>(table,ids,x,y,activate);
+  } else if (down) ExpertKernel<kCold,4096,768><<<grid,kThreads,0,stream>>>(table,ids,x,y,false);
   else ExpertKernel<kCold,768,4096,false><<<grid,kThreads,0,stream>>>(table,ids,x,y,activate);
   return hipGetLastError();
 }

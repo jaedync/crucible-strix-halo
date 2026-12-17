@@ -114,6 +114,8 @@ template<int K>
 inline void Launch(Mx8Matrix matrix, const float* x, float* y, int rows, int stride, hipStream_t stream) {
   const int blocks=(matrix.n+linear::kWaves-1)/linear::kWaves;
   if (rows%4==0) Gemv<K,4><<<dim3(blocks,rows/4),linear::kThreads,0,stream>>>(matrix,x,y,stride);
+  else if (rows==3) Gemv<K,3><<<blocks,linear::kThreads,0,stream>>>(matrix,x,y,stride);
+  else if (rows==2) Gemv<K,2><<<blocks,linear::kThreads,0,stream>>>(matrix,x,y,stride);
   else Gemv<K,1><<<dim3(blocks,rows),linear::kThreads,0,stream>>>(matrix,x,y,stride);
 }
 }  // namespace mx8

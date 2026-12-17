@@ -236,6 +236,33 @@ static void ExactOrder() {
   std::printf("PASS dispatch exact=%d at rows 8, 9, 16 and 17; cancellation and fused W1 match AR\n",exact);
 }
 
+static void SharedRoutes(bool down) {
+  const int n=down ? 768 : 4096, k=down ? 4096 : 768;
+  std::vector<uint8_t> w(n*k/2), s(n*k/32);
+  for (auto& v:w) v=rng();
+  for (auto& v:s) v=112+rng()%10;
+  Buffer<uint8_t> dw(w), ds(s), zero(std::vector<uint8_t>(w.size(),0));
+  std::vector<const uint8_t*> table(2048);
+  const int start=down ? 1024 : 0;
+  for (int id=0;id<512;++id) {
+    table[start+id]=id%3 ? dw.ptr : zero.ptr;
+    table[start+512+id]=ds.ptr;
+  }
+  Buffer<const uint8_t*> dt(table);
+  Buffer<float> dx(Input(40*k,.017f)), y(40*n), ref(40*n);
+  for (int rows:{2,3,4}) for (int shift:{0,1,6,10}) {
+    std::vector<int> ids(10*rows);
+    for (int i=0;i<rows*10;++i) ids[i]=i%10+(i/10)*shift;
+    Buffer<int> di(ids);
+    NK_CHECK(hipMemset(y.ptr,0xff,y.n*sizeof(float)));
+    NK_CHECK(ExpertDecode(dt.ptr,di.ptr,rows,dx.ptr,y.ptr,down,!down,nullptr));
+    for (int r=0;r<rows;++r)
+      NK_CHECK(ExpertDecode(dt.ptr,di.ptr+10*r,1,dx.ptr+r*k*(down?10:1),ref.ptr+r*n*10,down,!down,nullptr));
+    assert(std::memcmp(y.Get().data(),ref.Get().data(),n*rows*10*sizeof(float))==0);
+  }
+  puts("PASS shared and distinct routes, R2..4 match separate AR bitwise");
+}
+
 static void ReplayRoutes() {
   constexpr int rows=17, slots=rows*10, n=4096, k=768;
   std::vector<uint8_t> raw(n*k/2,0x22), scales(n*k/32,127);
@@ -253,7 +280,7 @@ static void ReplayRoutes() {
   Buffer<Tile> tiles(TileBound(slots));
   hipStream_t stream;
   NK_CHECK(hipStreamCreate(&stream));
-  for (auto project : {ExpertPrefill,ExpertPrefillLds}) {
+  for (auto project : {ExpertPrefill,ExpertPrefillLds,ExpertPrefillPacked}) {
     hipGraph_t graph;
     hipGraphExec_t exec;
     NK_CHECK(hipStreamBeginCapture(stream,hipStreamCaptureModeThreadLocal));
@@ -359,11 +386,14 @@ int main(int argc, char** argv) {
   HeadOrder();
   ExactOrder();
   ActivationTest();
+  SharedRoutes(false);
+  SharedRoutes(true);
   ReplayRoutes();
   GroupTest();
   PrepareTest();
   for (bool down : {false,true}) {
     for (int r : {1,2,3,4,5,6,7,8}) Experts(down,r,real,false);
+    Experts(down,17,real,true);
     Experts(down,135,real,true);
     Experts(down,277,real,true);
   }

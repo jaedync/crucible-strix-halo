@@ -43,7 +43,7 @@ static void Project(int n, int k) {
   NK_CHECK(PrepareDense(dw.ptr,sx.ptr,w.size(),bad.ptr,nullptr));
   NK_CHECK(PrepareInput(dx.ptr,dx.ptr,x.size(),true,nullptr));
   Mx8Matrix matrix{codes.ptr,exp.ptr,n,k};
-  for (int rows : {1,2,4,8,17,67}) for (bool exact:{false,true}) {
+  for (int rows : {1,2,3,4,8,17,67}) for (bool exact:{false,true}) {
     NK_CHECK(hipMemset(y.ptr,0xff,y.n*sizeof(float)));
     NK_CHECK(hipMemset(ref.ptr,0xff,ref.n*sizeof(float)));
     NK_CHECK(Mx8Project(matrix,dx.ptr,y.ptr,rows,n+3,exact,nullptr));

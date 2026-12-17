@@ -193,8 +193,15 @@ inline hipError_t LaunchTiles(ExpertTable table, const Tile* tiles, const int* p
   else linear::TiledKernel<768,Paired><<<grid,linear::kThreads,0,stream>>>(table,tiles,perm,x,y,activate);
   return hipGetLastError();
 }
-inline constexpr auto ExpertPrefillLds = LaunchTiles<false>;
-inline constexpr auto ExpertPrefillPacked = LaunchTiles<true>;
+inline hipError_t ExpertPrefillLds(ExpertTable table, const Tile* tiles, const int* perm, int slots,
+                                     const float* x, float* y, bool down, bool activate, hipStream_t stream) {
+  return LaunchTiles<false>(table,tiles,perm,slots,x,y,down,activate,stream);
+}
+
+inline hipError_t ExpertPrefillPacked(ExpertTable table, const Tile* tiles, const int* perm, int slots,
+                                     const float* x, float* y, bool down, bool activate, hipStream_t stream) {
+  return LaunchTiles<true>(table,tiles,perm,slots,x,y,down,activate,stream);
+}
 
 // Balanced top-10 batches through 16 rows favor decode over grouping.
 // Larger groups benefit from coalescing W across up to 64 routes.
