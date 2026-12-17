@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
-#include "engine/model/nemochonk/kernels/decode.h"
+#include "decode.h"
 #include "huffman_wave.h"
 
-namespace nemochonk::huffman {
+namespace crucible::nemochonk::kernels::huffman {
 using crucible::LoadB128;
 using crucible::StreamRsrc;
 using crucible::U32x4;
@@ -90,14 +90,6 @@ __device__ __forceinline__ void ShortRows(__amdgpu_buffer_rsrc_t data, U32x4 sta
   }
 }
 
-[[maybe_unused]] static __global__ void FourTap(const uint16_t* w,const float* x,float* y,int rows) {
-  const int row=blockIdx.x*256+threadIdx.x;
-  if (row>=rows) return;
-  const auto rs=StreamRsrc(reinterpret_cast<const uint32_t*>(w),rows*8);
-  const auto p=__builtin_amdgcn_raw_buffer_load_b64(rs,row*8,0,kCold);
-  y[row]=Dot2(Dot2(0,p[0],x),p[1],x+2);
-}
-
 template<unsigned K=kCols,unsigned Batch=1>
 __global__ __launch_bounds__(kThreads) void HuffmanGemv(const uint32_t* words, unsigned word_bytes,
                                                          const Row* index, const U32x4* table,
@@ -180,4 +172,33 @@ __global__ __launch_bounds__(kThreads) void HuffmanGemv(const uint32_t* words, u
   }
 }
 
-}  // namespace nemochonk::huffman
+// For 3072-column projections. Copy the three arrays from Pack once.
+// All pointers are device addresses. Row starts count words, not bytes.
+struct View {
+  const uint32_t* words;
+  const Row* index;
+  const uint32_t* table;
+  unsigned word_count;
+  unsigned rows;
+  unsigned escape_bits;
+};
+
+template<unsigned R>
+inline void Launch(View view,const float* x,float* y,hipStream_t stream) {
+  const unsigned blocks=(view.rows+kWaves-1)/kWaves;
+  HuffmanGemv<kCols,R><<<blocks,kThreads,0,stream>>>(view.words,view.word_count*4,view.index,
+      reinterpret_cast<const U32x4*>(view.table),view.escape_bits,x,y,view.rows);
+}
+
+// FP32 x[R,3072] and y[R,view.rows]. Every decoded pair feeds all R vectors.
+inline hipError_t Project(View view,const float* x,float* y,int rows,hipStream_t stream) {
+  switch (rows) {
+    case 1: Launch<1>(view,x,y,stream); break;
+    case 2: Launch<2>(view,x,y,stream); break;
+    case 3: Launch<3>(view,x,y,stream); break;
+    case 4: Launch<4>(view,x,y,stream); break;
+    default: return hipErrorInvalidValue;
+  }
+  return hipGetLastError();
+}
+}  // namespace crucible::nemochonk::kernels::huffman

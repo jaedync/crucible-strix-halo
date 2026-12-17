@@ -107,7 +107,7 @@ def inventory(matrices, shards):
         raise ValueError('unexpected matrix identity or shape')
 
 
-def summarize(lines):
+def summarize(lines, all_widths=False):
     results = pairs(lines)
     matrices = {}
     shards = []
@@ -131,7 +131,7 @@ def summarize(lines):
     by_shape = defaultdict(list)
     for m in matrices.values():
         times = []
-        for r in range(1, 5 if m.large() else 2):
+        for r in range(1, 5 if (m.large() or (all_widths and m.k==3072)) else 2):
             name = f'{m.name}/{r}'
             if name not in results or results[name].rows != m.n*r:
                 raise ValueError(f'incomplete output check: {name}')
@@ -139,7 +139,9 @@ def summarize(lines):
             times.append(t)
             by_shape[m.n,m.k,r].append(t)
         accept = m.candidate(times)
+        expanded = (len(times)==4 and m.raw > m.packed and all(t.wins>=7 and t.percent>0 for t in times))
         totals.update(raw=m.raw, packed=m.packed, original=int(original_gate(m.n,m.k)),
+                      expanded=int(expanded), expanded_saved=(m.raw-m.packed) if expanded else 0,
                       wins=int(times[0].percent>0), candidates=int(accept),
                       saved=(m.raw-m.packed) if accept else 0, rows=m.n,
                       ar_ms=times[0].native, gated_ms=times[0].packed if accept else times[0].native)
@@ -155,5 +157,6 @@ def summarize(lines):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('logs',nargs='+',type=Path)
+    parser.add_argument('--all-widths',action='store_true')
     args = parser.parse_args()
-    summarize([line for p in args.logs for line in p.read_text().splitlines()])
+    summarize([line for p in args.logs for line in p.read_text().splitlines()],args.all_widths)

@@ -2,12 +2,13 @@
 // huffman PATH OFFSET_BYTES [ROWS]     (little-endian BF16, row-major, 3072 columns)
 #include "bench/common.h"
 #include "bench/moe_pair_stats.h"
-#include "huffman_device.h"
+#include "engine/model/nemochonk/kernels/huffman_device.h"
+#include "huffman_input.h"
 
 #include <cmath>
 #include <random>
 
-namespace nemochonk::huffman {
+namespace crucible::nemochonk::kernels::huffman {
 namespace {
 constexpr unsigned kFlushBytes = 64u << 20;
 
@@ -53,20 +54,20 @@ float Reference(const uint16_t* w, const float* x) {
 }
 
 void Check(const Device<float>& native, const Device<float>& decoded, const std::vector<uint16_t>& w,
-           const float* x, const Packed& packed) {
+           const float* x, const Packed& packed, unsigned batch) {
   const size_t rows = packed.rows.size();
-  std::vector<float> a(rows), b(rows);
-  HIP_CHECK(hipMemcpy(a.data(), native.ptr, rows * 4, hipMemcpyDeviceToHost));
-  HIP_CHECK(hipMemcpy(b.data(), decoded.ptr, rows * 4, hipMemcpyDeviceToHost));
+  std::vector<float> a(rows*batch), b(rows*batch);
+  HIP_CHECK(hipMemcpy(a.data(), native.ptr, a.size()*4, hipMemcpyDeviceToHost));
+  HIP_CHECK(hipMemcpy(b.data(), decoded.ptr, b.size()*4, hipMemcpyDeviceToHost));
   unsigned cpu_rows = 0;
   bool checked_raw = false;
-  for (size_t r = 0; r < rows; ++r) {
-    const bool sample = r % std::max<size_t>(1, rows / 64) == 0 || r + 1 == rows ||
-                        (!checked_raw && packed.rows[r].Raw());
+  for (size_t r = 0; r < a.size(); ++r) {
+    const bool sample = (r%rows) % std::max<size_t>(1,rows/64)==0 || (r%rows)+1==rows ||
+                        (!checked_raw && packed.rows[r%rows].Raw());
     float expected = a[r];
     if (sample) {
-      expected = Reference(w.data() + r * kCols, x);
-      checked_raw |= packed.rows[r].Raw();
+      expected = Reference(w.data()+(r%rows)*kCols,x+(r/rows)*kCols);
+      checked_raw |= packed.rows[r%rows].Raw();
       ++cpu_rows;
     }
     if (!std::isfinite(a[r]) || std::bit_cast<uint32_t>(a[r]) != std::bit_cast<uint32_t>(b[r]) ||
@@ -75,37 +76,35 @@ void Check(const Device<float>& native, const Device<float>& decoded, const std:
       throw std::runtime_error("non-finite output or parity failure");
     }
   }
-  std::printf("parity_ulp=0 gpu_rows=%zu cpu_rows=%u\n", rows, cpu_rows);
+  std::printf("parity_ulp=0 gpu_rows=%zu cpu_rows=%u R=%u\n",a.size(),cpu_rows,batch);
 }
 
-void Benchmark(const std::vector<uint16_t>& w, const Packed& packed) {
+void Benchmark(const std::vector<uint16_t>& w, const Packed& packed, unsigned batch) {
   const unsigned rows = packed.rows.size();
-  std::array<float, kCols> x;
+  std::vector<float> x(batch*kCols);
   std::mt19937 rng(0x6888a6c4);
   for (float& value : x) value = (int(rng() >> 8) - 0x800000) * 0x1p-23f;
   Device<uint16_t> native(w.size(), w.data());
   Device<uint32_t> words(packed.words.size(), packed.words.data());
   Device<Row> index(rows, packed.rows.data());
   Device<uint32_t> lut(kTableSize, packed.table.data());
-  Device<float> input(kCols, x.data()), a(rows), b(rows);
+  Device<float> input(x.size(),x.data()), a(batch*rows), b(batch*rows);
   Device<uint4> eviction(kFlushBytes / sizeof(uint4));
   HIP_CHECK(hipMemset(eviction.ptr, 0x51, kFlushBytes));
-  HIP_CHECK(hipMemset(a.ptr, 0xff, rows * 4));
-  HIP_CHECK(hipMemset(b.ptr, 0x7f, rows * 4));
-  const unsigned blocks = (rows + kWaves - 1) / kWaves;
+  HIP_CHECK(hipMemset(a.ptr,0xff,batch*rows*4));
+  HIP_CHECK(hipMemset(b.ptr,0x7f,batch*rows*4));
+  const View view{words.ptr,index.ptr,lut.ptr,unsigned(packed.words.size()),rows,packed.escape_bits};
   auto launch = [&](bool compressed) {
     if (compressed) {
-      HuffmanGemv<><<<blocks, kThreads>>>(words.ptr, packed.words.size() * 4, index.ptr,
-                                        reinterpret_cast<const U32x4*>(lut.ptr), packed.escape_bits,
-                                        input.ptr, b.ptr, rows);
+      HIP_CHECK(Project(view,input.ptr,b.ptr,batch,nullptr));
     } else {
-      HIP_CHECK(crucible::nemochonk::kernels::DenseDecode(native.ptr,input.ptr,a.ptr,1,rows,kCols,rows,nullptr));
+      HIP_CHECK(crucible::nemochonk::kernels::DenseDecode(native.ptr,input.ptr,a.ptr,batch,rows,kCols,rows,nullptr));
     }
     HIP_CHECK(hipGetLastError());
   };
   launch(false);
   launch(true);
-  Check(a, b, w, x.data(), packed);
+  Check(a,b,w,x.data(),packed,batch);
 
   bench::EventTimer timer;
   bench::Sampler sampler(1);
@@ -131,7 +130,7 @@ void Benchmark(const std::vector<uint16_t>& w, const Packed& packed) {
     std::fflush(stdout);
     pairs.push_back(p);
   }
-  Check(a, b, w, x.data(), packed);
+  Check(a,b,w,x.data(),packed,batch);
   const auto stats = crucible_bench::PairStats(pairs);
   std::vector<double> reduction;
   for (auto p:pairs) reduction.push_back(100.*(1.-(p[1]+p[2])/(p[0]+p[3])));
@@ -144,10 +143,10 @@ void Benchmark(const std::vector<uint16_t>& w, const Packed& packed) {
               w.size() * 2e-6 / stats.candidate, packed.Bytes() * 1e-6 / stats.candidate);
 }
 }  // namespace
-}  // namespace nemochonk::huffman
+}  // namespace crucible::nemochonk::kernels::huffman
 
 int main(int argc, char** argv) try {
-  namespace h = nemochonk::huffman;
+  namespace h = crucible::nemochonk::kernels::huffman;
   if (argc != 3 && argc != 4) throw std::invalid_argument("usage: huffman PATH OFFSET_BYTES [ROWS=262144]");
   const auto weights = h::ReadMatrix(argv[1], argv[2], argc == 4 ? argv[3] : "262144");
   const auto packed = h::Pack(weights);
@@ -156,7 +155,7 @@ int main(int argc, char** argv) try {
               packed.rows.size(), h::kCols, argv[2], weights.size() * 2, packed.Bytes(), packed.RawRows(),
               8.0 * packed.Bytes() / weights.size(), (weights.size() * 2.0 - packed.Bytes()) / (1 << 20));
   std::fflush(stdout);
-  h::Benchmark(weights, packed);
+  for (unsigned batch : {1u,2u,3u,4u}) h::Benchmark(weights,packed,batch);
 } catch (const std::exception& e) {
   std::fprintf(stderr, "FAIL: %s\n", e.what());
   return 1;

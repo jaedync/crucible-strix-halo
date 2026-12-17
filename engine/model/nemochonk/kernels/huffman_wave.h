@@ -8,7 +8,7 @@
 #define HUFFMAN_HD inline
 #endif
 
-namespace nemochonk::huffman {
+namespace crucible::nemochonk::kernels::huffman {
 
 // One dword-aligned B128 read supplies all 12 pairs. The packer limits the
 // initial skip to 31 bits and each subsequent code to 10 + 16 bits.
@@ -45,6 +45,6 @@ struct Window {
 };
 static_assert(sizeof(Window) == 16);
 
-}  // namespace nemochonk::huffman
+}  // namespace crucible::nemochonk::kernels::huffman
 
 #undef HUFFMAN_HD

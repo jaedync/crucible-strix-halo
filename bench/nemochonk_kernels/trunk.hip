@@ -1,15 +1,26 @@
 // SPDX-License-Identifier: Apache-2.0
 // Measure every unscaled main-model matrix separately. K=4 is a four-tap
 // control, not an estimate of the complete fused recurrent kernel.
-#include "huffman_device.h"
+#include "engine/model/nemochonk/kernels/huffman_device.h"
 #include "measure.h"
 #include "trunk_data.h"
 #include <bit>
 #include <random>
 #include <stdexcept>
 
+namespace crucible::nemochonk::kernels::huffman {
+[[maybe_unused]] static __global__ void FourTap(const uint16_t* w,const float* x,float* y,int rows) {
+  const int row=blockIdx.x*256+threadIdx.x;
+  if (row>=rows) return;
+  const auto rs=StreamRsrc(reinterpret_cast<const uint32_t*>(w),rows*8);
+  const auto p=__builtin_amdgcn_raw_buffer_load_b64(rs,row*8,0,kCold);
+  y[row]=Dot2(Dot2(0,p[0],x),p[1],x+2);
+}
+
+}  // namespace crucible::nemochonk::kernels::huffman
+
 namespace {
-namespace h=nemochonk::huffman;
+namespace h=crucible::nemochonk::kernels::huffman;
 using fixture::Buffer;
 
 struct Probe {
@@ -53,7 +64,8 @@ struct Probe {
       if (k==1536) return Huff<1536,1>();
     }
     if (k!=3072) return hipErrorInvalidValue;
-    return Huff<3072,Batch>();
+    h::View view{words.ptr,index.ptr,lut.ptr,unsigned(words.n),unsigned(rows),escape};
+    return h::Project(view,input.ptr,packed.ptr,Batch,nullptr);
   }
 
   void Reset() {
@@ -95,7 +107,7 @@ struct Probe {
   }
 };
 
-void Test(measure::Timer& timer,const trunk::Matrix& m) {
+void Test(measure::Timer& timer,const trunk::Matrix& m,bool all_widths=false) {
   const auto pack=h::Pack(m.data);
   if (pack.rows.size()*h::kCols!=m.data.size()) throw std::runtime_error("wrong row count");
   for (size_t r=0;r<pack.rows.size();++r) {
@@ -107,7 +119,7 @@ void Test(measure::Timer& timer,const trunk::Matrix& m) {
               m.n,m.k,m.data.size()*2,pack.Bytes(),pack.RawRows());
   Probe p(m,pack);
   p.Compare<1>(timer,m.name);
-  if (m.k==3072 && m.data.size()*2>=(24u<<20)) {
+  if (m.k==3072 && (all_widths || m.data.size()*2>=(24u<<20))) {
     p.Compare<2>(timer,m.name);
     p.Compare<3>(timer,m.name);
     p.Compare<4>(timer,m.name);
@@ -136,13 +148,13 @@ void Synthetic(measure::Timer& timer) {
 int main(int argc,char** argv) try {
   measure::Timer timer;
   if (argc==2 && std::string(argv[1])=="--self-test") Synthetic(timer);
-  else if (argc==3) {
+  else if (argc==3 || (argc==4 && std::string_view(argv[3])=="--all-widths")) {
     std::string_view id=argv[2];
     if (id.size()!=1 || id[0]<'1' || id[0]>'3') throw std::invalid_argument("shard must be 1, 2 or 3");
     int shard=id[0]-'0';
-    auto count=trunk::Each(argv[1],shard,[&](const auto& m){Test(timer,m);});
+    auto count=trunk::Each(argv[1],shard,[&](const auto& m){Test(timer,m,argc==4);});
     std::printf("complete shard=%d matrices=%d\n",shard,count);
-  } else throw std::runtime_error("usage: trunk_bench --self-test | CHECKPOINT SHARD_NUMBER");
+  } else throw std::runtime_error("usage: trunk_bench --self-test | CHECKPOINT SHARD_NUMBER [--all-widths]");
   return 0;
 } catch (const std::exception& ex) {
   std::fprintf(stderr,"trunk: %s\n",ex.what());
