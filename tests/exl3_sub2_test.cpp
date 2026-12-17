@@ -88,7 +88,50 @@ bool CheckStripes() {
   return true;
 }
 
+// The vector read must feed the original two q chains in tile order.
+template <int K>
+bool CheckActivations() {
+  using Window = sub2::PairedWindow<K>;
+  int lds[64]{};
+  for (int i = 0; i < 64; ++i) {
+    const auto offset = Window::ActivationSlot(i);
+    if (offset < 0 || offset >= 64) return false;
+    lds[offset] = i;
+  }
+  for (int lane = 0; lane < 32; ++lane) {
+    for (int tile = 0; tile < 8; ++tile) {
+      const int start = tile * 8 + (lane & 1) * 4;
+      for (int half = 0; half < 2; ++half) {
+        const int base = tile * 8 + half * 4;
+        if (lds[start + half * 2] != base + Window::First(lane) ||
+            lds[start + half * 2 + 1] != base + Window::Second(lane)) return false;
+      }
+    }
+  }
+  return true;
+}
+
+// A final stripe can cover fewer than 32 blocks, including 2,304 rows.
+bool CheckTail(int width) {
+  for (int blocks : {4, 16, 32, 36, 128, 144, 320, 512, 528, 4096, 4112}) {
+    for (int count : {1, 3, 18, 40, 128}) {
+      size_t index = 0;
+      for (int group = 0; group < blocks; group += width) {
+        for (int chunk = 0; chunk < count; ++chunk) {
+          for (int b = group; b < blocks && b < group + width; ++b) {
+            if (sub2::StripeBase(b, count, width) + chunk * sub2::StripeWidth(b, blocks, width) != index++) return false;
+          }
+        }
+      }
+      if (index != size_t(blocks) * count) return false;
+    }
+  }
+  return true;
+}
+
 int main() {
+  for (int width : {32, 512, 4096}) if (!CheckTail(width)) return 1;
+  if (!CheckActivations<1>() || !CheckActivations<2>()) return 1;
   if (!CheckStripes()) return 1;
   if (!Check<1>() || !Check<15>() || !Check<2>()) return 1;
   std::puts("PASS: 655360 pairs and 393216 lane windows");

@@ -28,6 +28,7 @@ void Evict(uint4* p) {
 struct Problem {
   uint32_t* tiles;
   uint32_t* striped;
+  uint32_t* wide;
   __half2* x;
   float* y;
   uint4* flush;
@@ -36,6 +37,7 @@ struct Problem {
   void Init() {
     HIP_CHECK(hipMalloc(&tiles, size_t(kRows) * kInputs / 4));
     HIP_CHECK(hipMalloc(&striped, size_t(kRows) * kInputs / 4));
+    HIP_CHECK(hipMalloc(&wide, size_t(kRows) * kInputs / 4));
     HIP_CHECK(hipMalloc(&x, kInputs * sizeof(__half)));
     HIP_CHECK(hipMalloc(&y, kRows * sizeof(float)));
     HIP_CHECK(hipMalloc(&flush, kFlushBytes));
@@ -62,18 +64,19 @@ struct Problem {
     HIP_CHECK(hipFree(flush));
     HIP_CHECK(hipFree(y));
     HIP_CHECK(hipFree(x));
+    HIP_CHECK(hipFree(wide));
     HIP_CHECK(hipFree(striped));
     HIP_CHECK(hipFree(tiles));
   }
 };
 
 // Transpose packets once outside the timed decode. The reference always reads the
-// original allocation. Both allocations contain the same number of weight bytes.
-template <int K>
+// original allocation. The three physical layouts have identical byte counts.
+template <int K, Mode M>
 __global__ void StripePackets(const uint32_t* src, uint32_t* dst, int count) {
   constexpr int words = kChunk * crucible::TileDwords(K);
   const int b = blockIdx.x, c = blockIdx.y, i = threadIdx.x;
-  const auto packet = StripeBase(b, count) + c * kStripe;
+  const auto packet = StripeBase(b, count, kWidth<K, M>) + c * StripeWidth(b, gridDim.x, kWidth<K, M>);
   dst[packet * words + i] = src[(size_t(b) * count + c) * words + i];
 }
 
@@ -86,10 +89,10 @@ double Elapsed(bench::EventTimer& timer) {
   return ms;
 }
 
-template <int K>
+template <int K, Mode M>
 void Pack(const Problem& p, bool timing) {
-  if (p.rows % (16 * kStripe) || p.inputs % (16 * kChunk)) {
-    std::fprintf(stderr, "A stripe requires complete column groups and packets.\n");
+  if (p.rows % (16 * kWaves) || p.inputs % (16 * kChunk)) {
+    std::fprintf(stderr, "A stripe requires complete waves and packets.\n");
     std::exit(1);
   }
   const int count = p.inputs / (16 * kChunk);
@@ -99,7 +102,8 @@ void Pack(const Problem& p, bool timing) {
   for (int i = 0; i < (timing ? 9 : 1); ++i) {
     Evict(p.flush);
     timer.Begin();
-    hipLaunchKernelGGL(StripePackets<K>, grid, block, 0, nullptr, p.tiles, p.striped, count);
+    hipLaunchKernelGGL((StripePackets<K, M>), grid, block, 0, nullptr, p.tiles,
+                       M == Mode::Ahead ? p.wide : p.striped, count);
     HIP_CHECK(hipGetLastError());
     times.push_back(Elapsed(timer));
   }
@@ -114,7 +118,7 @@ void Launch(const Problem& p) {
     hipLaunchKernelGGL(Sub2Probe<K>, grid, block, 0, nullptr, p.tiles, p.x, p.y, p.rows, p.inputs);
   else
     hipLaunchKernelGGL((Sub2Chunk<K, M>), grid, block, 0, nullptr,
-                       M == Mode::Stripe ? p.striped : p.tiles, p.x, p.y, p.inputs);
+                       M == Mode::Ahead ? p.wide : Striped(M) ? p.striped : p.tiles, p.x, p.y, p.inputs);
   HIP_CHECK(hipGetLastError());
 }
 
@@ -168,7 +172,8 @@ void Measure(const Problem& p, const char* label, int pair) {
 
 template <int K, Mode M, Mode Ref>
 void Compare(const Problem& p, const char* label) {
-  constexpr const char* ref = Ref == Mode::Probe ? "probe" : Ref == Mode::Chunk ? "chunk" : "scheduled";
+  constexpr const char* ref = Ref == Mode::Stripe ? "stripe" : Ref == Mode::Probe ? "probe" :
+                              Ref == Mode::Chunk ? "chunk" : "scheduled";
   for (int warm = 0; warm < 40; ++warm) {
     Launch<K, Ref>(p);
     Launch<K, M>(p);
@@ -187,12 +192,20 @@ void Run(const Problem& p, std::string_view mode, std::string_view option = {}) 
   const auto ref = Output<K, Mode::Probe>(p);
   if (option == "--vs-chunk") Check<K, Mode::Chunk>(p, ref, "chunk");
   if (option == "--vs-scheduled") Check<K, Mode::Scheduled>(p, ref, "scheduled");
+  if (option == "--vs-stripe") {
+    Pack<K, Mode::Stripe>(p, false);
+    Check<K, Mode::Stripe>(p, ref, "stripe");
+  }
   auto test = [&]<Mode M>(const char* name) {
     if (!check && mode != name) return;
-    if constexpr (M == Mode::Stripe) Pack<K>(p, !check);
+    if constexpr (M == Mode::Stripe || M == Mode::Ahead) Pack<K, M>(p, !check);
+    if constexpr (M == Mode::Fused) {
+      if (!check && option != "--vs-stripe") Pack<K, Mode::Stripe>(p, true);
+    }
     Check<K, M>(p, ref, name);
     if (check) return;
-    if (option == "--vs-chunk") Compare<K, M, Mode::Chunk>(p, name);
+    if (option == "--vs-stripe") Compare<K, M, Mode::Stripe>(p, name);
+    else if (option == "--vs-chunk") Compare<K, M, Mode::Chunk>(p, name);
     else if (option == "--vs-scheduled") Compare<K, M, Mode::Scheduled>(p, name);
     else Compare<K, M, Mode::Probe>(p, name);
   };
@@ -203,6 +216,8 @@ void Run(const Problem& p, std::string_view mode, std::string_view option = {}) 
   test.template operator()<Mode::Table>("table");
   test.template operator()<Mode::Scheduled>("scheduled");
   test.template operator()<Mode::Stripe>("stripe");
+  test.template operator()<Mode::Fused>("fused");
+  test.template operator()<Mode::Ahead>("ahead");
 }
 }  // namespace
 
@@ -211,13 +226,15 @@ int main(int argc, char** argv) {
   const std::string_view option = argc > 2 ? argv[2] : "";
   const bool ablate = argc == 3 && option == "--vs-chunk";
   const bool layout = argc == 3 && option == "--vs-scheduled" && mode == "stripe";
+  const bool paired = argc == 3 && option == "--vs-stripe" && (mode == "fused" || mode == "ahead");
   const bool timing = mode == "paired" || mode == "dual" || mode == "high" || mode == "table" ||
-                      mode == "scheduled" || mode == "stripe";
+                      mode == "scheduled" || mode == "stripe" || mode == "fused" || mode == "ahead";
   const bool control = argc == 2 && (mode == "--check" || mode == "--pmc" || mode == "chunk");
-  if (!control && !(timing && (argc == 2 || ablate || layout))) {
+  if (!control && !(timing && (argc == 2 || ablate || layout || paired))) {
     std::fprintf(stderr, "usage: exl3_sub2 --check|--pmc|chunk\n"
-                         "       exl3_sub2 paired|dual|high|table|scheduled|stripe [--vs-chunk]\n"
-                         "       exl3_sub2 stripe --vs-scheduled\n");
+                         "       exl3_sub2 paired|dual|high|table|scheduled|stripe|fused|ahead [--vs-chunk]\n"
+                         "       exl3_sub2 stripe --vs-scheduled\n"
+                         "       exl3_sub2 fused|ahead --vs-stripe\n");
     return 2;
   }
   Problem p{};
@@ -229,6 +246,10 @@ int main(int argc, char** argv) {
       Run<15>(p, argv[1]);
       Run<2>(p, argv[1]);
     }
+    p.Fill(2304, 5120, 2512);
+    Run<1>(p, mode);
+    Run<15>(p, mode);
+    Run<2>(p, mode);
   }
   p.Fill(kRows, kInputs, 0x21ac);
   Run<1>(p, mode, option);

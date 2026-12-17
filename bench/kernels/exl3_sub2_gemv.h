@@ -1,5 +1,5 @@
 // Bench-only gfx1151 mul1 kernels. Full wave32 groups, O divisible by 64, I a positive multiple of 128.
-// Only Stripe changes the column-block-major layout. It requires O divisible by 512.
+// Stripe, Fused and Ahead support partial stripes without padding.
 // All paths preserve the original tile order within each accumulation chain.
 #pragma once
 
@@ -8,7 +8,13 @@
 
 namespace crucible::sub2 {
 
-enum class Mode { Probe, Chunk, High, Table, Paired, Dual, Scheduled, Stripe };
+enum class Mode { Probe, Chunk, High, Table, Paired, Dual, Scheduled, Stripe, Fused, Ahead };
+__host__ __device__ constexpr bool Fused(Mode m) { return m == Mode::Fused || m == Mode::Ahead; }
+__host__ __device__ constexpr bool Striped(Mode m) { return m == Mode::Stripe || Fused(m); }
+
+// Longer streams spread the outstanding requests of the deeper queue.
+template <int K, Mode M>
+inline constexpr int kWidth = M != Mode::Ahead || K == 1 ? kStripe : K == 15 ? 4096 : 512;
 constexpr int kWaves = 4;
 constexpr int kChunk = 8;
 constexpr int kStreamOnce = 6;  // slc dlc for weights only. Activations have cross-wave reuse.
@@ -77,67 +83,20 @@ __device__ __forceinline__ void Decode(uint32_t u, uint32_t v, int shift,
   }
 }
 
-// Issue all eight independent high products before the dependent multiply-adds.
-// This uses the order from TileMulPairsSched (prefill_moe_tile.h), but keeps the
-// constants in SGPRs instead of appending literals to the unrolled instructions.
-__device__ __forceinline__ void ScheduledPairs(const uint32_t s[8], __half2 P[4]) {
-  uint32_t t0, t1, t2, t3, t4, t5, t6, t7, o[4];
-  asm("v_pk_mul_lo_u16 %[t0], %[s0], %[m] op_sel_hi:[1,1]\n\t"
-      "v_pk_mul_lo_u16 %[t1], %[s1], %[m] op_sel_hi:[0,1]\n\t"
-      "v_pk_mul_lo_u16 %[t2], %[s2], %[m] op_sel_hi:[0,1]\n\t"
-      "v_pk_mul_lo_u16 %[t3], %[s3], %[m] op_sel_hi:[0,1]\n\t"
-      "v_pk_mul_lo_u16 %[t4], %[s4], %[m] op_sel_hi:[0,1]\n\t"
-      "v_pk_mul_lo_u16 %[t5], %[s5], %[m] op_sel_hi:[0,1]\n\t"
-      "v_pk_mul_lo_u16 %[t6], %[s6], %[m] op_sel_hi:[0,1]\n\t"
-      "v_pk_mul_lo_u16 %[t7], %[s7], %[m] op_sel_hi:[0,1]\n\t"
-      "v_mad_u32_u16 %[t0], %[s0].h, %[mlo], %[t0]\n\t"
-      "v_mad_u32_u16 %[t2], %[s2].l, %[mlo], %[t2]\n\t"
-      "v_mad_u32_u16 %[t4], %[s4].l, %[mlo], %[t4]\n\t"
-      "v_mad_u32_u16 %[t6], %[s6].l, %[mlo], %[t6]\n\t"
-      "v_mad_u32_u16 %[t1], %[s1].l, %[mlo], %[t1]\n\t"
-      "v_sad_u8 %[t0], %[t0], 0, %[base]\n\t"
-      "v_mad_u32_u16 %[t3], %[s3].l, %[mlo], %[t3]\n\t"
-      "v_sad_u8 %[t2], %[t2], 0, %[base]\n\t"
-      "v_mad_u32_u16 %[t5], %[s5].l, %[mlo], %[t5]\n\t"
-      "v_sad_u8 %[t4], %[t4], 0, %[base]\n\t"
-      "v_mad_u32_u16 %[t7], %[s7].l, %[mlo], %[t7]\n\t"
-      "v_sad_u8 %[t6], %[t6], 0, %[base]\n\t"
-      "v_sad_hi_u8 %[t1], %[t1], 0, %[t0]\n\t"
-      "v_sad_hi_u8 %[t3], %[t3], 0, %[t2]\n\t"
-      "v_sad_hi_u8 %[t5], %[t5], 0, %[t4]\n\t"
-      "v_sad_hi_u8 %[t7], %[t7], 0, %[t6]\n\t"
-      "v_pk_fma_f16 %[o0], %[t1], %[inv], %[bias]\n\t"
-      "v_pk_fma_f16 %[o1], %[t3], %[inv], %[bias]\n\t"
-      "v_pk_fma_f16 %[o2], %[t5], %[inv], %[bias]\n\t"
-      "v_pk_fma_f16 %[o3], %[t7], %[inv], %[bias]"
-      : [t0] "=&v"(t0), [t1] "=&v"(t1), [t2] "=&v"(t2), [t3] "=&v"(t3), [t4] "=&v"(t4), [t5] "=&v"(t5),
-        [t6] "=&v"(t6), [t7] "=&v"(t7), [o0] "=v"(o[0]), [o1] "=v"(o[1]), [o2] "=v"(o[2]), [o3] "=v"(o[3])
-      : [s0] "v"(s[0]), [s1] "v"(s[1]), [s2] "v"(s[2]), [s3] "v"(s[3]), [s4] "v"(s[4]), [s5] "v"(s[5]),
-        [s6] "v"(s[6]), [s7] "v"(s[7]), [m] "s"(kMul1 & 0xffff0000u), [inv] "s"(0x1eee1eeeu),
-        [mlo] "s"(kMul1 & 65535u), [base] "s"(0x64006400u), [bias] "s"(0xc931c931u));
-#pragma unroll
-  for (int i = 0; i < 4; ++i) P[i] = __builtin_bit_cast(__half2, o[i]);
-}
-
 template <int K, Mode M>
 __device__ __forceinline__ void OriginalTile(const uint32_t* src, const uint32_t* xs, int lane,
                                              const typename PairTable<K>::Entry* lut, float& lo, float& hi) {
   const LaneWindow<K> win(lane);
   constexpr int T = TileDwords(K);
   __half2 p[4];
-  if constexpr (M == Mode::Scheduled || M == Mode::Stripe) {
-    const uint32_t bits = AlignBit(src[win.d0], src[(win.d0 + 1) % T], 32 - win.shift);
-    uint32_t states[8];
-    states[0] = bits;
-#pragma unroll
-    for (int j = 1; j < 8; ++j) states[j] = bits >> (16 - Offset<K>(j));
-    ScheduledPairs(states, p);
+  if constexpr (M == Mode::Scheduled || Striped(M)) {
+    ScheduledLane<K>(src[win.d0], src[(win.d0 + 1) % T], win.shift, p);
   } else {
     Decode<K, M>(src[win.d0], src[(win.d0 + 1) % T], win.shift, lut, p);
   }
   const auto a = __builtin_bit_cast(__half2, xs[lane & 3]);
   const auto d = __builtin_bit_cast(__half2, xs[(lane & 3) + 4]);
-  if constexpr (M == Mode::High || M == Mode::Scheduled || M == Mode::Stripe) {
+  if constexpr (M == Mode::High || M == Mode::Scheduled || Striped(M)) {
     // Put the common activation in different source slots to avoid a VOPD bank conflict.
     lo = Dot2(p[0], a, lo);
     hi = Dot2(a, p[2], hi);
@@ -223,22 +182,33 @@ __device__ __forceinline__ void PairedTile(const uint32_t* src, const uint32_t* 
   }
 }
 
-// Preserve the reference tree (q0 + q1) + (q2 + q3), including the order of each add.
-template <int K>
-__device__ __forceinline__ void PairedFinish(float a, float b, int lane, float* dst) {
-  if constexpr (K == 1) {
-    a += __shfl_xor(a, 1);
-    b += __shfl_xor(b, 1);
-    a += b;
+// A shared activation cannot occupy the same source slot in both halves of a
+// VOPD. Swap the second dot's operands and rotate the prefetched LDS pairs.
+__device__ __forceinline__ void FractionDots(const __half2 p[4], const uint32_t* x, int bank, float& lo, float& hi) {
+  register float a asm("v38") = lo, b asm("v39") = hi;
+  register uint32_t w0 asm("v42") = __builtin_bit_cast(uint32_t, p[0]);
+  register uint32_t w1 asm("v43") = __builtin_bit_cast(uint32_t, p[1]);
+  register uint32_t w2 asm("v41") = __builtin_bit_cast(uint32_t, p[2]);
+  register uint32_t w3 asm("v40") = __builtin_bit_cast(uint32_t, p[3]);
+#define SUB2_DOT_PAIR(X, Y)                                                                   \
+  register uint32_t x0 asm(X) = x[0], x1 asm(Y) = x[4];                                       \
+  asm("v_dual_dot2acc_f32_f16 %0, %2, %6 :: v_dual_dot2acc_f32_f16 %1, %6, %4\n\t"          \
+      "v_dual_dot2acc_f32_f16 %0, %3, %7 :: v_dual_dot2acc_f32_f16 %1, %7, %5"              \
+      : "+v"(a), "+v"(b) : "v"(w0), "v"(w1), "v"(w2), "v"(w3), "v"(x0), "v"(x1))
+  if (bank == 0) {
+    SUB2_DOT_PAIR("v24", "v25");
+  } else if (bank == 1) {
+    SUB2_DOT_PAIR("v28", "v29");
   } else {
-    a += b;
-    a += __shfl_xor(a, 1);
+    SUB2_DOT_PAIR("v32", "v33");
   }
-  if (!(lane & 1)) dst[(lane >> 2) + ((lane & 2) << 2)] = a;
+#undef SUB2_DOT_PAIR
+  lo = a;
+  hi = b;
 }
 
 // Each wave reads 2, 3 or 4 complete 128-byte lines. The odd line stays in bounds at K=1.5.
-template <int K>
+template <int K, Mode M>
 struct Packet {
   using U32x2 = uint32_t __attribute__((ext_vector_type(2)));
   static constexpr int words = kChunk * TileDwords(K);
@@ -247,19 +217,30 @@ struct Packet {
   uint32_t tail;
   U32x2 activation;
 
-  __device__ __forceinline__ void Load(__amdgpu_buffer_rsrc_t rs, const __half2* x, int lane, int chunk, int stride) {
+  __device__ __forceinline__ void Load(__amdgpu_buffer_rsrc_t rs, const __half2* x, int lane, int chunk,
+                                        int stride, int inputs) {
     const int offset = chunk * stride * words * 4;
     if constexpr (K == 2) quad = LoadB128<kStreamOnce>(rs, lane * 16, offset);
     else pair = __builtin_amdgcn_raw_buffer_load_b64(rs, lane * 8, offset, kStreamOnce);
     if constexpr (K == 15) tail = __builtin_amdgcn_raw_buffer_load_b32(rs, lane * 4 + 256, offset, kStreamOnce);
-    activation = reinterpret_cast<const U32x2*>(x)[chunk * 32 + lane];
+    if constexpr (Fused(M)) {
+      const auto act = StreamRsrc(reinterpret_cast<const uint32_t*>(x), inputs * sizeof(__half));
+      activation = __builtin_amdgcn_raw_buffer_load_b64(act, lane * 8, chunk * 256, 0);
+    } else {
+      activation = reinterpret_cast<const U32x2*>(x)[chunk * 32 + lane];
+    }
   }
 
   __device__ __forceinline__ void Store(uint32_t* wt, uint32_t* xs, int lane) const {
     if constexpr (K == 2) reinterpret_cast<U32x4*>(wt)[lane] = quad;
     else reinterpret_cast<U32x2*>(wt)[lane] = pair;
     if constexpr (K == 15) wt[64 + lane] = tail;
-    reinterpret_cast<U32x2*>(xs)[lane] = activation;
+    if constexpr (Fused(M) && K != 15) {
+      xs[PairedWindow<K>::ActivationSlot(2 * lane)] = activation[0];
+      xs[PairedWindow<K>::ActivationSlot(2 * lane + 1)] = activation[1];
+    } else {
+      reinterpret_cast<U32x2*>(xs)[lane] = activation;
+    }
     GemmWaveSync();
   }
 };
@@ -277,21 +258,34 @@ __global__ void __launch_bounds__(128) Sub2Chunk(const uint32_t* __restrict__ ti
   }
   const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x >> 5), lane = threadIdx.x & 31;
   const int b = blockIdx.x * kWaves + wave, chunks = inputs / (16 * kChunk);
-  constexpr int stride = M == Mode::Stripe ? kStripe : 1;
-  const size_t first = M == Mode::Stripe ? StripeBase(b, chunks) : size_t(b) * chunks;
+  const int stride = Striped(M) ? StripeWidth(b, gridDim.x * kWaves, kWidth<K, M>) : 1;
+  const size_t first = Striped(M) ? StripeBase(b, chunks, kWidth<K, M>) : size_t(b) * chunks;
   const auto rs = StreamRsrc(tiles + first * W, ((chunks - 1) * stride + 1) * W * 4);
   uint32_t* wt = buf[wave];
   uint32_t* xs = wt + W;
-  Packet<K> packet;
-  packet.Load(rs, x, lane, 0, stride);
+  constexpr int depth = M != Mode::Ahead || K == 1 ? 1 : K == 15 ? 8 : 12;
+  Packet<K, M> batch[depth]{};
+#pragma unroll
+  for (int i = 0; i < depth; ++i) {
+    if (i < chunks) batch[i].Load(rs, x, lane, i, stride, inputs);
+  }
   float lo = 0, hi = 0;
   for (int c = 0; c < chunks; ++c) {
-    packet.Store(wt, xs, lane);
-    if (c + 1 < chunks) packet.Load(rs, x, lane, c + 1, stride);
+    batch[0].Store(wt, xs, lane);
+#pragma unroll
+    for (int i = 1; i < depth; ++i) batch[i - 1] = batch[i];
+    if (c + depth < chunks) batch[depth - 1].Load(rs, x, lane, c + depth, stride, inputs);
 #pragma unroll
     for (int f = 0; f < kChunk; ++f) {
       const uint32_t* src = wt + f * T;
-      if constexpr (M == Mode::Paired || M == Mode::Dual) {
+      if constexpr (Fused(M) && K != 15) {
+        PairedStep<K>(src, xs, lane, f, lo, hi);
+      } else if constexpr (M == Mode::Ahead && K == 15) {
+        const LaneWindow<K> win(lane);
+        __half2 p[4];
+        ScheduledLane<K>(src[win.d0], src[(win.d0 + 1) % T], win.shift, p);
+        FractionDots(p, xs + 8 * f + (lane & 3), f % 3, lo, hi);
+      } else if constexpr (M == Mode::Paired || M == Mode::Dual) {
         PairedTile<K, M>(src, xs + f * 8, lane, lo, hi);
       } else {
         OriginalTile<K, M>(src, xs + f * 8, lane, lut, lo, hi);
@@ -299,8 +293,11 @@ __global__ void __launch_bounds__(128) Sub2Chunk(const uint32_t* __restrict__ ti
     }
     GemmWaveSync();
   }
-  if constexpr ((M == Mode::Paired || M == Mode::Dual) && K != 15) PairedFinish<K>(lo, hi, lane, y + b * 16);
-  else Finish(lo, hi, lane, y + b * 16);
+  if constexpr ((M == Mode::Paired || M == Mode::Dual || Fused(M)) && K != 15) {
+    PairedFinish<K>(lo, hi, lane, y + b * 16);
+  } else {
+    Finish(lo, hi, lane, y + b * 16);
+  }
 }
 
 }  // namespace crucible::sub2
