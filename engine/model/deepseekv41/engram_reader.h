@@ -597,8 +597,8 @@ class EngramSsdTable {
     }
   };
 
-  static void ReadHeader(const std::string& path, Shard& guard) {
-    guard.fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+  static void ReadHeader(const std::string& path, Shard& guard, bool external = false) {
+    guard.fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | (external ? O_NOFOLLOW | O_NONBLOCK : 0));
     if (guard.fd < 0) {
       throw std::runtime_error("deepseek_v41 engram: cannot open " + path + ": " + std::strerror(errno));
     }
@@ -682,6 +682,57 @@ class EngramSsdTable {
     }
   }
 
+  using ExternalMap = std::unordered_map<std::string, std::string>;
+
+  // The source field is descriptive. Only local shard basenames can supply rows.
+  static ExternalMap ExternalEmbeddings(const st::Checkpoint& ck, const DeepseekV41Config& cfg) {
+    const auto path = ck.PathOf("external_engram.json");
+    Shard manifest;
+    manifest.fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (manifest.fd < 0) {
+      if (errno == ENOENT) return {};
+      throw std::runtime_error("deepseek_v41: cannot open external_engram.json");
+    }
+    constexpr off_t kMaxManifest = 64 * 1024;
+    struct stat sb{};
+    if (::fstat(manifest.fd, &sb) || !S_ISREG(sb.st_mode) || sb.st_size <= 0 || sb.st_size > kMaxManifest)
+      throw std::runtime_error("deepseek_v41: invalid external_engram.json size or type");
+    std::string json(static_cast<size_t>(sb.st_size), '\0');
+    PreadExact(manifest.fd, reinterpret_cast<uint8_t*>(json.data()), json.size(), 0, path.c_str());
+    st::Scanner sc(json, path, /*recover=*/true);
+    ExternalMap files;
+    bool found = false;
+    sc.Expect('{');
+    while (!sc.Peek('}')) {
+      const auto key = sc.Str();
+      sc.Expect(':');
+      if (key == "weight_map") {
+        if (found) throw std::runtime_error("deepseek_v41: duplicate external weight_map");
+        found = true;
+        sc.Expect('{');
+        while (!sc.Peek('}')) {
+          const auto name = sc.Str();
+          sc.Expect(':');
+          const auto file = sc.Str();
+          if (!file.ends_with(".safetensors") || file.front() == '.' || file.find("..") != std::string::npos ||
+              file.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.") !=
+                  std::string::npos || !files.emplace(name, file).second)
+            throw std::runtime_error("deepseek_v41: invalid external Engram shard or repeated tensor");
+          sc.Separator('}');
+        }
+        sc.Expect('}');
+      } else {
+        sc.Skip();
+      }
+      sc.Separator('}');
+    }
+    sc.Expect('}');
+    sc.Finish();
+    if (!found || files.size() != 2 * cfg.engram_layer_ids.size())
+      throw std::runtime_error("deepseek_v41: incomplete external Engram index");
+    return files;
+  }
+
   void OpenImpl(const std::string& legacy, const st::Checkpoint* ck, const DeepseekV41Config& cfg) {
     Close();
     if (cfg.engram_layer_ids.size() != cfg.engram_num_embeddings.size()) {
@@ -692,6 +743,7 @@ class EngramSsdTable {
              entry.first.ends_with(".engram.wkv.scale");
     });
     if (cfg.engram_layer_ids.empty() && !indexed) return;
+    const auto external = ck && !indexed ? ExternalEmbeddings(*ck, cfg) : ExternalMap{};
 
     // Bind a tensor to the exact shard in the index. A partial split must not
     // pick up any missing rows or scales from a stale 1017 file.
@@ -699,10 +751,12 @@ class EngramSsdTable {
     std::unordered_set<std::string> bound;
     auto resolve = [&](const std::string& name, const char* dtype, int64_t rows, int cols, bool use_index) -> Range {
       if (use_index && !ck->Has(name)) throw std::runtime_error("deepseek_v41 engram: missing index entry " + name);
-      const auto& file = use_index ? ck->IndexMap().at(name) : legacy;
+      const bool sidecar = !use_index && !external.empty();
+      if (sidecar && !external.contains(name)) throw std::runtime_error("deepseek_v41: missing external entry " + name);
+      const auto& file = use_index ? ck->IndexMap().at(name) : (sidecar ? external.at(name) : legacy);
       auto [it, inserted] = shards.try_emplace(file);
       Shard& shard = it->second;
-      if (inserted) ReadHeader(use_index ? ck->PathOf(file) : legacy, shard);
+      if (inserted) ReadHeader((use_index || sidecar) ? ck->PathOf(file) : legacy, shard, sidecar);
       auto t = shard.tensors.find(name);
       if (t == shard.tensors.end() || t->second.dtype != dtype || t->second.shape != std::vector<int64_t>{rows, cols}) {
         throw std::runtime_error("deepseek_v41 engram: missing or invalid tensor " + name);
