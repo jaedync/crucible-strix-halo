@@ -35,6 +35,7 @@ class NemoSession final : public ffi::SessionBackend {
     id_ = 0;
   }
   Events Open(uint64_t id, const ffi::OpenRequest& r) override {
+    CheckHealthy();
     Check(!id_ && id, "one active request per session");
     Check(r.slot_context >= 0 && r.slot_context <= capacity_, "invalid slot context");
     int cap = r.slot_context ? r.slot_context : capacity_;
@@ -102,8 +103,11 @@ class NemoSession final : public ffi::SessionBackend {
   static double Seconds(Clock::time_point start) {
     return std::chrono::duration<double>(Clock::now()-start).count();
   }
-  template<class F> Events Guard(F run) {
+  void CheckHealthy() const {
     if (poisoned_) throw ffi::Failure(CRUCIBLE_E_POISONED,"session state is uncertain");
+  }
+  template<class F> Events Guard(F run) {
+    CheckHealthy();
     try { return run(); } catch (...) { poisoned_ = true; throw; }
   }
   void Commit(std::span<const int> ids) {

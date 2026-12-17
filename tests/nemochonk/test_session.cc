@@ -131,6 +131,8 @@ int main() {
   try { session.Settle(); assert(false); }
   catch (const Failure& e) { assert(e.Status() == CRUCIBLE_E_DEVICE); }
   assert(session.Poisoned());
+  try { session.Open(501, long_prompt); assert(false); }
+  catch (const Failure& e) { assert(e.Status() == CRUCIBLE_E_POISONED); }
   constexpr uint64_t need = 66966697216ULL;
   assert(FitsNano(need, need+(8ULL<<30), 8192));
   assert(!FitsNano(need, need+(8ULL<<30)-1, 8192));
