@@ -260,6 +260,21 @@ struct WideGpu {
   k::WideWrite writer(bool add) const { return {update.p, add ? extra.p : nullptr, write.p, retention.p}; }
 };
 
+void native_wide(hipStream_t stream) {
+  // A single changed channel distinguishes all three stream rounding rules.
+  r::WideFixture x(1);
+  std::fill(x.streams.begin(),x.streams.end(),1.f);
+  std::fill(x.norm.begin(),x.norm.end(),r::bf16(1.f));
+  x.update[0]=1.f;
+  WideGpu f(x);
+  check(k::LaunchWideResidual(stream,1,f.streams.p,f.a(),{},f.writer(false),true));
+  check(hipStreamSynchronize(stream));
+  const auto y=f.first.get(), streams=f.streams.get();
+  if (y[0]!=2.0625f || streams[0]!=r::unpack(r::bf16(1.95f)))
+    throw std::runtime_error("BF16 stream or normalization rounding");
+  for (float v:y) if (v!=r::unpack(r::bf16(v))) throw std::runtime_error("BF16 output precision");
+}
+
 void wide(hipStream_t stream) {
   r::Random rand;
   constexpr int rows = 5;
@@ -371,6 +386,7 @@ int main(int argc, char** argv) {
     exact_update(stream);
     rollback(stream);
     wide(stream);
+    native_wide(stream);
     std::printf("PASS GDP R=1..4, 32 windows, T=137 splits, wide reads: max_abs=%.9g bitwise_checks=%zu\n",
                 maximum, exact_values);
     if (bench) benchmark(stream);

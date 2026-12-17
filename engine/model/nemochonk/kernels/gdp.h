@@ -1,6 +1,7 @@
 #pragma once
 
 #include <hip/hip_runtime.h>
+#include "formats.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -271,7 +272,13 @@ __global__ void __launch_bounds__(Threads) scan(int rows, GdpWeights weights, Gd
 
 // Each thread handles adjacent pairs for coalesced BF16 norm reads. A write
 // updates all streams before either read. Each read uses its own RMS divisor.
-template <int Threads>
+template <bool Native>
+__device__ __forceinline__ float stream_value(float x) {
+  if constexpr (Native) return format::Expand(format::Bfloat(x));
+  return x;
+}
+
+template <int Threads, bool Native = false>
 __global__ void __launch_bounds__(Threads) residual(float* streams, WideRead a, WideRead b, WideWrite w) {
   constexpr int pairs = kWideWidth / (2 * Threads), waves = Threads / 32;
   static_assert(kWideWidth % (2 * Threads) == 0);
@@ -280,8 +287,8 @@ __global__ void __launch_bounds__(Threads) residual(float* streams, WideRead a, 
   const bool writing = w.update != nullptr, two = b.output != nullptr;
   __shared__ float coefficients[4][3], partial[2][waves];
   if (tid < 3) {
-    coefficients[0][tid] = sigmoid(scalar(a.logits, 3, tid));
-    if (two) coefficients[1][tid] = sigmoid(scalar(b.logits, 3, tid));
+    coefficients[0][tid] = stream_value<Native>(sigmoid(scalar(a.logits, 3, tid)));
+    if (two) coefficients[1][tid] = stream_value<Native>(sigmoid(scalar(b.logits, 3, tid)));
     if (writing) {
       coefficients[2][tid] = 2.f * sigmoid(scalar(w.logits, 3, tid));
       coefficients[3][tid] = fmaf(-0.1f, sigmoid(-scalar(w.retention, 3, tid)), 1.f);
@@ -302,14 +309,16 @@ __global__ void __launch_bounds__(Threads) residual(float* streams, WideRead a, 
 #pragma unroll
     for (int s = 0; s < 3; ++s) {
       float* stream = streams + row * 3 + s * kWideWidth + col;
-      float x = *stream;
+      float x = stream_value<Native>(*stream);
       if (writing) {
-        x = fmaf(update, coefficients[2][s], x * coefficients[3][s]);
+        x = stream_value<Native>(fmaf(update, coefficients[2][s], x * coefficients[3][s]));
         *stream = x;
       }
       u = fmaf(x, coefficients[0][s], u);
       if (two) v = fmaf(x, coefficients[1][s], v);
     }
+    u = stream_value<Native>(u);
+    v = stream_value<Native>(v);
     first[i] = u;
     second[i] = v;
     sa = fmaf(u, u, sa);
@@ -329,12 +338,12 @@ __global__ void __launch_bounds__(Threads) residual(float* streams, WideRead a, 
   for (int i = 0; i < pairs; ++i) {
     int col = (tid + i * Threads) * 2;
     uint32_t wa = norm_pair(a.norm, kWideWidth, col);
-    a.output[row + col] = first[2 * i] * ra * lo(wa);
-    a.output[row + col + 1] = first[2 * i + 1] * ra * hi(wa);
+    a.output[row + col] = stream_value<Native>(first[2 * i] * ra * lo(wa));
+    a.output[row + col + 1] = stream_value<Native>(first[2 * i + 1] * ra * hi(wa));
     if (two) {
       uint32_t wb = norm_pair(b.norm, kWideWidth, col);
-      b.output[row + col] = second[2 * i] * rb * lo(wb);
-      b.output[row + col + 1] = second[2 * i + 1] * rb * hi(wb);
+      b.output[row + col] = stream_value<Native>(second[2 * i] * rb * lo(wb));
+      b.output[row + col + 1] = stream_value<Native>(second[2 * i + 1] * rb * hi(wb));
     }
   }
 }
@@ -407,14 +416,17 @@ inline hipError_t LaunchGdpPrefill(hipStream_t stream, int rows, GdpWeights w, G
 // streams[T,3,3072] initially contains three copies of each embedding. The
 // optional write changes it in place. The next sublayer can take either read.
 // Pass {} for unused descriptors. Only the streams can change in place.
+// For the BF16 checkpoint, set native=true. FP32 storage then carries BF16
+// stream values, read coefficients, mixes and normalized outputs.
 inline hipError_t LaunchWideResidual(hipStream_t stream, int rows, float* streams, WideRead first,
-                                     WideRead second = {}, WideWrite write = {}) {
+                                     WideRead second = {}, WideWrite write = {}, bool native = false) {
   if (rows < 1 || !streams || !first.logits || !first.norm || !first.output) return hipErrorInvalidValue;
   if ((second.logits || second.norm || second.output) && (!second.logits || !second.norm || !second.output))
     return hipErrorInvalidValue;
   if ((write.update || write.extra || write.logits || write.retention) &&
       (!write.update || !write.logits || !write.retention)) return hipErrorInvalidValue;
-  gdp_detail::residual<512><<<rows, 512, 0, stream>>>(streams, first, second, write);
+  if (native) gdp_detail::residual<512,true><<<rows,512,0,stream>>>(streams,first,second,write);
+  else gdp_detail::residual<512><<<rows,512,0,stream>>>(streams,first,second,write);
   return hipGetLastError();
 }
 
