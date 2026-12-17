@@ -1,0 +1,128 @@
+// SPDX-License-Identifier: Apache-2.0
+// Measure every unscaled main-model matrix separately. K=4 is a four-tap
+// control, not an estimate of the complete fused recurrent kernel.
+#include "huffman_device.h"
+#include "measure.h"
+#include "trunk_data.h"
+#include <bit>
+#include <random>
+#include <stdexcept>
+
+namespace {
+namespace h=nemochonk::huffman;
+using fixture::Buffer;
+
+struct Probe {
+  Buffer<uint16_t> native;
+  Buffer<uint32_t> words, lut;
+  Buffer<h::Row> index;
+  Buffer<float> input, plain, packed;
+  int rows, k, blocks;
+  unsigned escape;
+
+  static std::vector<float> Input(int k) {
+    std::vector<float> v(4*k);
+    std::mt19937 rng(0x1151);
+    for (auto& z:v) z=(int(rng()>>8)-0x800000)*0x1p-23f;
+    return v;
+  }
+
+  Probe(const trunk::Matrix& m,const h::Packed& p) :
+    native(m.data),words(p.words),lut(std::vector<uint32_t>(p.table.begin(),p.table.end())),
+    index(p.rows),input(Input(m.k)),plain(m.n*4),packed(m.n*4),rows(m.n),k(m.k),
+    blocks((p.rows.size()+h::kWaves-1)/h::kWaves),escape(p.escape_bits) {
+    NK_CHECK(hipMemset(plain.ptr,0xff,plain.n*4));
+    NK_CHECK(hipMemset(packed.ptr,0x7f,packed.n*4));
+  }
+
+  template<unsigned K,unsigned Batch>
+  hipError_t Huff() {
+    h::HuffmanGemv<K,Batch><<<blocks,h::kThreads>>>(words.ptr,words.n*4,index.ptr,
+        reinterpret_cast<const crucible::U32x4*>(lut.ptr),escape,input.ptr,packed.ptr,index.n);
+    return hipGetLastError();
+  }
+
+  template<unsigned Batch>
+  hipError_t Run(bool compressed) {
+    if (!compressed) {
+      if (k!=4) return crucible::nemochonk::kernels::DenseDecode(
+          native.ptr,input.ptr,plain.ptr,Batch,rows,k,rows,nullptr);
+      h::FourTap<<<(rows+255)/256,256>>>(native.ptr,input.ptr,plain.ptr,rows);
+      return hipGetLastError();
+    }
+    if constexpr (Batch==1) {
+      if (k==4) return Huff<4,1>();
+      if (k==768) return Huff<768,1>();
+      if (k==1536) return Huff<1536,1>();
+    }
+    if (k!=3072) return hipErrorInvalidValue;
+    return Huff<3072,Batch>();
+  }
+
+  template<unsigned Batch> void Compare(measure::Timer& timer,const std::string& name) {
+    auto launch=[&](bool b){return Run<Batch>(b);};
+    NK_CHECK(launch(false));
+    NK_CHECK(launch(true));
+    auto a=plain.Get(),b=packed.Get();
+    for (size_t i=0;i<Batch*rows;++i)
+      if (!std::isfinite(a[i]) || std::bit_cast<uint32_t>(a[i])!=std::bit_cast<uint32_t>(b[i]))
+        throw std::runtime_error(name+" output mismatch at "+std::to_string(i));
+    const std::string label=name+"/"+std::to_string(Batch);
+    std::printf("parity %s rows=%u ulp=0\n",label.c_str(),rows*Batch);
+    timer.Compare(label,native.n*2,2.*native.n*Batch,launch);
+  }
+};
+
+void Test(measure::Timer& timer,const trunk::Matrix& m) {
+  const auto pack=h::Pack(m.data);
+  if (pack.rows.size()*h::kCols!=m.data.size()) throw std::runtime_error("wrong row count");
+  for (size_t r=0;r<pack.rows.size();++r) {
+    auto decoded=h::DecodeRow(pack,r);
+    if (!std::equal(decoded.begin(),decoded.end(),m.data.data()+r*h::kCols))
+      throw std::runtime_error(m.name+" host round-trip mismatch");
+  }
+  std::printf("matrix %s n=%d k=%d raw=%zu packed=%zu fallback=%zu\n",m.name.c_str(),
+              m.n,m.k,m.data.size()*2,pack.Bytes(),pack.RawRows());
+  Probe p(m,pack);
+  p.Compare<1>(timer,m.name);
+  if (m.k==3072 && m.data.size()*2>=(24u<<20)) {
+    p.Compare<2>(timer,m.name);
+    p.Compare<3>(timer,m.name);
+    p.Compare<4>(timer,m.name);
+  }
+}
+
+void Synthetic(measure::Timer& timer) {
+  std::mt19937 rng(0xbaf);
+  for (int width:{4,768,1536,3072}) {
+    trunk::Matrix m{"fixture_"+std::to_string(width),9*3072/width,width,std::vector<uint16_t>(9*3072)};
+    for (size_t i=0;i<m.data.size();++i)
+      m.data[i]=i/3072==3 ? uint16_t((rng()%0x7000)+1) : uint16_t(0x3b00+(rng()%512));
+    auto pack=h::Pack(m.data);
+    if (pack.RawRows()!=1) throw std::runtime_error("fixture must cover native fallback");
+    Test(timer,m);
+    if (width==3072) {
+      Probe p(m,pack);
+      p.Compare<2>(timer,m.name);
+      p.Compare<3>(timer,m.name);
+      p.Compare<4>(timer,m.name);
+    }
+  }
+}
+}  // namespace
+
+int main(int argc,char** argv) try {
+  measure::Timer timer;
+  if (argc==2 && std::string(argv[1])=="--self-test") Synthetic(timer);
+  else if (argc==3) {
+    std::string_view id=argv[2];
+    if (id.size()!=1 || id[0]<'1' || id[0]>'3') throw std::invalid_argument("shard must be 1, 2 or 3");
+    int shard=id[0]-'0';
+    auto count=trunk::Each(argv[1],shard,[&](const auto& m){Test(timer,m);});
+    std::printf("complete shard=%d matrices=%d\n",shard,count);
+  } else throw std::runtime_error("usage: trunk_bench --self-test | CHECKPOINT SHARD_NUMBER");
+  return 0;
+} catch (const std::exception& ex) {
+  std::fprintf(stderr,"trunk: %s\n",ex.what());
+  return 1;
+}

@@ -24,7 +24,7 @@ Include `engine/model/nemochonk/kernels/tiled.h`. Use the namespace `crucible::n
 4. Use `DenseProject` with row-major FP32 activations. The output stride counts floats. K must be a multiple of 256.
 5. Use `ExpertProject` with four device pointer arrays in one table. The order is W1, S1, W2, S2, with 512 entries each.
    W1 has shape [4096,384] and S1 has shape [4096,24]. W2 has shape [768,2048] and S2 has shape [768,128].
-   The low nibble gives the even column. Scale byte zero means 2^-127. Reject byte 255 when you load the weights.
+   The low nibble gives the even column. Scale byte zero means 2^-127. Call `format::ValidBlock` at load time to reject NaN and overflow.
    The two latent projections use BF16 [768,3072] and [3072,768] weights.
 6. Pass ten IDs per token. Set `down=false` for W1 and `down=true` for W2. Only W1 accepts `activate=true`.
    The fused path rounds the projection and the tanh clamp to BF16 before it squares the positive part.
@@ -36,6 +36,18 @@ For grouped prefill, allocate `TileBound(slots)` descriptors and two separate in
 Use `slots = 10 * rows` with at most 4096 rows. The grouping step requires no host synchronization.
 Reuse the plan from `GroupRoutes` with `ExpertPrefill` or `ExpertPrefillLds` while the routes stay the same.
 A replay must run grouping again if the IDs change. IDs outside 0 through 511 produce zero outputs.
+
+### Packed MXFP8 weights
+
+Include `engine/model/nemochonk/kernels/mxfp8.h`. Use this option instead of `PrepareDense` when the checkpoint supplies scales.
+
+1. Allocate separate device buffers for `n*k` E4M3FN bytes and `n*k/32` UE8M0 bytes.
+2. Clear a separate device error flag. Call `PackMx8` on the original BF16 and FP32 pair.
+3. Check the error flag after the stream completes. Use the packed matrix only when the flag is zero.
+4. Prepare the input with `mx=true`. Call `Mx8Project` with the packed view, input, output, row count, output stride, exact flag and stream.
+
+Only 104 of the 524 non-routed trunk matrices have scales. These 104 matrices all reside in shard 1.
+The packed path preserves the projected arithmetic of the MXFP8 control. MXFP8 rounding can change the original BF16 weights.
 
 ### Recurrence and sparse attention
 
@@ -63,6 +75,7 @@ for mode in 0 1; do
   export CRUCIBLE_EXACT=$mode
   ./linear$mode
   ./linear$mode --native
+  ./mx8$mode
   ./gdp$mode
   ./dsa$mode
 done
@@ -71,13 +84,28 @@ done
 ./linear_bench "$MODEL" decode
 ./linear_bench "$MODEL" prefill
 ./linear_bench "$MODEL" dense
+./mx8_bench "$MODEL/consolidated-00001-of-00004.safetensors" verify
+./mx8_bench "$MODEL/consolidated-00001-of-00004.safetensors" bench
 ./huffman_bench "$MODEL/consolidated-00004-of-00004.safetensors" 12849768 262144
 ./huffman_bench "$MODEL/consolidated-00001-of-00004.safetensors" 288793874 12288
+./trunk_bench --self-test
+for shard in 1 2 3; do
+  ./trunk_bench "$MODEL" "$shard" > "trunk-$shard.log"
+done
 ~~~
 
 The native linear test uses one complete expert and 256 dense rows. It also tests the routing permutations with synthetic IDs.
 The performance probe loads all 512 layer-12 experts in numeric order and uses synthetic, balanced top-10 routes.
 Only use the benchmark offsets with the pinned checkpoint. The Huffman probe compares the stored BF16 values without MXFP8 preparation.
+
+Run `python3 bench/nemochonk_kernels/trunk_stats.py "$OUT"/trunk-*.log` from the repository root.
+The summary requires all 420 unscaled BF16 matrices and zero-ULP output checks. It rejects incomplete ABBA data.
+The four-tap probe measures the filter dot only. It does not time the fused GDP update.
+
+The earlier BF16 rule accepts whole rows of at least 2048 columns, aligned to 256, except multiples of 4096.
+It also requires at least 128 MiB or a width above 2048 divisible by 2048 and at least 24 MiB.
+None of these trunk shapes meets that rule. For a separate candidate test, measure the 3072-wide projections of at least 24 MiB at R=1 through 4.
+Require a smaller payload and at least seven wins per eight pairs at every R. This test does not change the engine policy.
 
 ## Cold traffic bounds
 
@@ -88,6 +116,10 @@ The pinned headers give 6,774,128,640 bytes in BF16. Add the following reads:
 - 262144 × 3072 × 2 bytes for the output head = 1,610,612,736 bytes.
 
 The total is 9,320,595,456 bytes. At 245.5 GB/s, this gives a ceiling of 26.34 tokens/s for single-token cold decode.
+Packing only the official MXFP8 pairs reduces 2,466,250,752 bytes to 1,271,660,544 bytes.
+The remaining 420 matrices still need 4,307,877,888 BF16 bytes. With a 1,120,305,012-byte compressed head, the total becomes 7,635,697,524 bytes.
+The cold ceiling then rises to 32.15 tokens/s.
+
 This calculation assumes one DRAM read per active weight. It excludes KV, state and activation traffic.
 It also excludes staging, routing and compute time. It does not apply to speculative throughput or a different weight representation.
 
@@ -102,9 +134,12 @@ HIP events exclude the 64 MiB read/write pass before each arm. The probe records
 Short runs can share a sensor interval. The readings give operating conditions, not energy per kernel.
 The linear, GDP and DSA probes alternate AB and BA for eight adjacent pairs. The Huffman probe runs eight full ABBA rounds.
 
+- MXFP8: verify the packed codes and scales against an independent CPU conversion for all 104 matrices.
+  The benchmark uses one matrix of each of the six shapes. It compares the prepared BF16 equivalent with on-chip expansion.
+  GEMV bandwidth uses BF16-equivalent bytes. Multiply the packed rate by 33/64 for the physical weight bytes per second.
 - Expert decode: ascending versus channel-staggered reads. Both arms use `slc dlc`.
 - Dense decode: one row per wave versus four independent chains. The second path reuses weights for four verify rows.
-- Expert prefill: decode versus LDS at 9 and 16 rows. Larger batches compare register and LDS tiles with a precomputed routing plan.
+- Expert prefill: decode versus LDS at 9 and 16 rows. The LDS timing includes grouping. Larger batches compare the two tiles with a precomputed plan.
 - Dense prefill: register versus LDS tiles. GDP: 256 versus 512 threads. DSA: the label gives the cache hints or split counts.
 - Bandwidth counts useful weight or KV bytes. The head comparison counts native bytes for effective bandwidth and packed bytes for storage bandwidth.
   The prefill rate counts two operations per active weight per route. These are kernel measurements, not model token rates.

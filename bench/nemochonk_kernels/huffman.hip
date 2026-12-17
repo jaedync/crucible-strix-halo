@@ -2,127 +2,14 @@
 // huffman PATH OFFSET_BYTES [ROWS]     (little-endian BF16, row-major, 3072 columns)
 #include "bench/common.h"
 #include "bench/moe_pair_stats.h"
-#include "engine/model/nemochonk/kernels/decode.h"
-#include "huffman_wave.h"
+#include "huffman_device.h"
 
 #include <cmath>
 #include <random>
 
 namespace nemochonk::huffman {
 namespace {
-using crucible::LoadB128;
-using crucible::StreamRsrc;
-using crucible::U32x4;
-constexpr unsigned kThreads = 256;
-constexpr unsigned kWaves = kThreads / kLanes;
 constexpr unsigned kFlushBytes = 64u << 20;
-constexpr int kCold = 6;  // slc dlc for weight and row reads, not for the reused x and table.
-
-__device__ __forceinline__ float Dot2(float acc, uint32_t pair, const float* x) {
-  acc = fmaf(__uint_as_float(pair << 16), x[0], acc);
-  return fmaf(__uint_as_float(pair & 0xffff0000u), x[1], acc);
-}
-
-// Each lane uses four independent chains of 24 FP32 FMAs. Never change the
-// weight order between the two paths, including the native row fallback.
-__device__ __forceinline__ float Reduce(const float (&a)[kStreams]) {
-  float sum = (a[0] + a[1]) + (a[2] + a[3]);
-#pragma unroll
-  for (int step = 1; step < 32; step *= 2) sum += __shfl_xor(sum, step, 32);
-  return sum;
-}
-
-__device__ __forceinline__ float NativeRow(__amdgpu_buffer_rsrc_t data, unsigned base,
-                                           const float* x, unsigned lane) {
-  float a[kStreams]{};
-#pragma unroll
-  for (unsigned t = 0; t < kSlices; ++t) {
-#pragma unroll
-    for (unsigned g = 0; g < kStreams; ++g) {
-      const unsigned col = ((g * kSlices + t) * kLanes + lane) * 8;
-      const auto w = LoadB128<kCold>(data, base + col * 2, 0);
-#pragma unroll
-      for (unsigned i = 0; i < 4; ++i) a[g] = Dot2(a[g], w[i], x + col + 2 * i);
-    }
-  }
-  return Reduce(a);
-}
-
-// Scan two 16-bit lengths per lane. The maximum sum is 32 * (128 + 31),
-// so no carry can reach the upper half. Each scan yields two bit offsets.
-__device__ __forceinline__ uint32_t Exclusive(uint32_t lengths, unsigned lane) {
-  // DPP row_shr zero-fills at the left edge of each 16-lane row.
-  // Broadcast the lower row's total to carry it into the upper row.
-  uint32_t v = lengths;
-  v += __builtin_amdgcn_mov_dpp(int(v), 0x111, 0xf, 0xf, true);
-  v += __builtin_amdgcn_mov_dpp(int(v), 0x112, 0xf, 0xf, true);
-  v += __builtin_amdgcn_mov_dpp(int(v), 0x114, 0xf, 0xf, true);
-  v += __builtin_amdgcn_mov_dpp(int(v), 0x118, 0xf, 0xf, true);
-  const uint32_t carry = __builtin_amdgcn_readlane(v, 15);
-  return v - lengths + (lane >= 16 ? carry : 0);
-}
-
-__global__ __launch_bounds__(kThreads) void HuffmanGemv(const uint32_t* words, unsigned word_bytes,
-                                                         const Row* index, const U32x4* table,
-                                                         unsigned escape_bits, const float* x,
-                                                         float* out, unsigned rows) {
-  __shared__ uint32_t lut[kTableSize];
-  static_assert(kTableSize == kThreads * 4);
-  const auto entry = table[threadIdx.x];
-  const unsigned row = blockIdx.x * kWaves + threadIdx.x / kLanes;
-  const unsigned lane = threadIdx.x % kLanes;
-  const auto data = StreamRsrc(words, word_bytes);
-  const auto headers = StreamRsrc(reinterpret_cast<const uint32_t*>(index), rows * sizeof(Row));
-  // Keep all waves active through the barrier. Tail waves prefetch row zero.
-  const unsigned header = (row < rows ? row : 0) * sizeof(Row);
-  const auto start = LoadB128<kCold>(headers, header, 0);
-  const auto lengths = __builtin_amdgcn_raw_buffer_load_b32(headers, header + 16 + lane * 4, 0, kCold);
-#pragma unroll
-  for (unsigned i = 0; i < 4; ++i) lut[4 * threadIdx.x + i] = entry[i];
-  // A local-only fence lets header reads stay in flight during LUT staging.
-  __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
-  __builtin_amdgcn_s_barrier();
-  __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
-  if (row >= rows) return;
-  if (start[0] == start[1]) {
-    const float sum = NativeRow(data, start[0] * 4, x, lane);
-    if (lane == 0) out[row] = sum;
-    return;
-  }
-
-  const unsigned even = Exclusive(lengths & 0x00ff00ff, lane);
-  const unsigned odd = Exclusive((lengths >> 8) & 0x00ff00ff, lane);
-  Window streams[kStreams];
-#pragma unroll
-  for (unsigned g = 0; g < kStreams; ++g) {
-    const unsigned bit = ((g % 2 ? odd : even) >> (g / 2 * 16)) & 65535;
-    streams[g] = __builtin_bit_cast(Window, LoadB128<kCold>(data, (start[g] + bit / 32) * 4, 0));
-    streams[g].Advance(bit & 31);
-  }
-
-  float a[kStreams]{};
-  const unsigned low_base = start[0] * 4 - kCols;
-#pragma unroll
-  for (unsigned t = 0; t < kSlices; ++t) {
-    U32x4 low[2];
-#pragma unroll
-    for (unsigned j = 0; j < 2; ++j) {
-      low[j] = LoadB128<kCold>(data, low_base + ((2 * t + j) * kLanes + lane) * 16, 0);
-    }
-#pragma unroll
-    for (unsigned i = 0; i < 4; ++i) {
-#pragma unroll
-      for (unsigned g = 0; g < kStreams; ++g) {
-        const unsigned col = ((g * kSlices + t) * kLanes + lane) * 8 + i * 2;
-        const uint32_t bytes = low[g / 2][(g % 2) * 2 + i / 2];
-        const auto pair = streams[g].Next(lut, escape_bits, bytes, i % 2);
-        a[g] = Dot2(a[g], pair, x + col);
-      }
-    }
-  }
-  const float sum = Reduce(a);
-  if (lane == 0) out[row] = sum;
-}
 
 // One full read and write of a separate 64 MiB allocation, in the same
 // stream as the events. The start event follows this launch in stream order.
@@ -208,7 +95,7 @@ void Benchmark(const std::vector<uint16_t>& w, const Packed& packed) {
   const unsigned blocks = (rows + kWaves - 1) / kWaves;
   auto launch = [&](bool compressed) {
     if (compressed) {
-      HuffmanGemv<<<blocks, kThreads>>>(words.ptr, packed.words.size() * 4, index.ptr,
+      HuffmanGemv<><<<blocks, kThreads>>>(words.ptr, packed.words.size() * 4, index.ptr,
                                         reinterpret_cast<const U32x4*>(lut.ptr), packed.escape_bits,
                                         input.ptr, b.ptr, rows);
     } else {
