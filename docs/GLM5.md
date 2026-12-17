@@ -6,10 +6,10 @@ The EXL3 experts include half-integer widths (`K=2.5` and `K=3.5`).
 The single MTP layer supports speculative decoding with up to seven draft tokens (`spec=1..7`), including concurrent batches.
 The plugin also supports `hipGraph` decode capture, `glm5_next_vision` image input, reasoning effort control and `<tool_call>` XML parsing.
 
-## Text conversation cache
+## Conversation cache
 
-A positive `--conversation-cache-mib` gives the GLM HIP server a host RAM budget for text prompts.
-A request can restore the longest saved prefix with matching rendered token IDs in its tenant.
+A positive `--conversation-cache-mib` gives the GLM HIP server a host RAM budget for text and multimodal prompts.
+A request can restore the longest saved prefix with matching rendered token IDs and image content digests in its tenant.
 The ordinary host cache uses the original prefill grid. A repeat processes the final chunk again.
 Slot checkpoints can also save the final logits.
 
@@ -24,7 +24,7 @@ state, the last hidden row, and MTP state when the producer used speculation. A 
 requires a checkpoint with warmed MTP state. Autoregressive requests can use either kind.
 A larger `--prefill` can leave a larger suffix to evaluate.
 The API reports actual reuse in `usage.prompt_tokens_details.cached_tokens`.
-Image requests bypass the cache. Disk persistence and generated-tail replay are outside this path.
+As of `v0.45.1`, multimodal requests key image tokens by SHA-256 pixel digest and geometry so follow-up turns reuse cached KV past earlier images and encode only new images. Swapped images with the same dimensions invalidate at the changed image boundary. Disk persistence and generated-tail replay are outside this path.
 Tool-tail extension jobs default to off for GLM; ordinary tool conversations can still reuse text prefixes.
 
 ### Optional slot checkpoints
