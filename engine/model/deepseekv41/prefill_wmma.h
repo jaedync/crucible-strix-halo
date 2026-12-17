@@ -129,7 +129,14 @@ __device__ __forceinline__ void Dsv41PackedProject(const Dsv41DeviceLinear& lin,
   const Exl3GemmJob job{Dsv41UniformPtr(lin.tiles), x, nullptr, nullptr, lin.in_dim, lin.out_dim, end, 1, K, rows, 0};
   const Exl3GemmItem item{0, 0, first, b0};
   GemmF8 accum[2 * RM];
-  PrefillWideBody<K, RM, 2, true, Routed, true>(job, item, reinterpret_cast<uint32_t*>(stage), accum);
+  if constexpr (Routed && Dsv41ExpertColumn::Supports(K)) {
+    // Both blocks belong to the same stripe because the wave starts at an even block.
+    const int b = b0 + 2 * __builtin_amdgcn_readfirstlane(threadIdx.x >> 5);
+    const auto column = Dsv41ExpertLayout<K>(lin, b, lin.in_dim >> 4, lin.out_dim);
+    PrefillWideBody<K, RM, 2, true, Routed, true>(job, item, reinterpret_cast<uint32_t*>(stage), accum, column);
+  } else {
+    PrefillWideBody<K, RM, 2, true, Routed, true>(job, item, reinterpret_cast<uint32_t*>(stage), accum);
+  }
   const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
   const int col = b0 * 16 + lane * 4;
   __half sc[4];

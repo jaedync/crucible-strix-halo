@@ -90,6 +90,7 @@ struct Dsv41DeviceArena {
 // Device-copyable linear weight descriptor supporting EXL3 mul1 (K=1, 15, 2, 25, 3, 35, 4..8),
 // native dense F16 (exl3_k == -1), and dense FP32 (exl3_k == 0).
 struct Dsv41DeviceLinear {
+  int striped = 0;  // Four 32-bit fields fit before the first pointer.
   int in_dim = 0;
   int out_dim = 0;
   int exl3_k = 0;  // 0 => weight_f32; -1 => native weight_f16; >0 => EXL3 mul1 tiles + in_scale/out_scale
@@ -102,6 +103,8 @@ struct Dsv41DeviceLinear {
   __host__ __device__ bool IsExl3() const noexcept { return exl3_k > 0; }
   __host__ __device__ bool IsDenseF16() const noexcept { return exl3_k == -1 && weight_f16 != nullptr; }
 };
+
+static_assert(sizeof(Dsv41DeviceLinear) == 56);
 
 struct Dsv41DeviceExpert {
   Dsv41DeviceLinear w1;
@@ -348,6 +351,22 @@ inline const float* PlanF32Upload(st::Checkpoint& ck, const std::string& name, s
   uint8_t* dst = arena.AllocBytes(elems * sizeof(float));
   ops.push_back(MakeDsv41ToF32Op(ck, name, dst, elems));
   return reinterpret_cast<const float*>(dst);
+}
+
+// Only all-EXL3 layers use the routed kernels. A mixed dense layer can
+// dispatch a single expert through the ordinary column-major linear path.
+inline void PlanExpertStripes(std::vector<Dsv41DeviceExpert>& experts, std::vector<Dsv41UploadOp>& ops,
+                              size_t start, size_t stage_bytes) {
+  size_t i = start;
+  for (auto& ex : experts) {
+    for (auto* lin : {&ex.w1, &ex.w2, &ex.w3}) {
+      while (i < ops.size() && ops[i].kind != Dsv41UploadOpKind::kExl3Trellis) ++i;
+      if (i == ops.size() || ops[i].dst != reinterpret_cast<const uint8_t*>(lin->tiles)) {
+        throw std::logic_error("deepseek_v41: routed expert upload does not match its descriptor");
+      }
+      lin->striped = ops[i++].StripeIfFits(stage_bytes);
+    }
+  }
 }
 
 struct HipPinnedStages {
@@ -793,6 +812,7 @@ inline Dsv41DeviceWeights LoadDeepseekV41GpuWeights(const std::string& dir, bool
           ck, fp + ".gate.bias_vl", static_cast<size_t>(g.n_routed_experts), out.arena2_small_embed, ops);
     }
 
+    const size_t expert_start = ops.size();
     dl.experts.resize(static_cast<size_t>(g.n_routed_experts));
     bool all_exl3 = true;
     bool all_dense = true;
@@ -809,6 +829,7 @@ inline Dsv41DeviceWeights LoadDeepseekV41GpuWeights(const std::string& dir, bool
     dl.all_experts_exl3 = all_exl3;
     dl.all_experts_dense = all_dense;
     dl.moe_widths = Dsv41MoeWidths::Detect(dl.experts);
+    if (all_exl3) gpu_weights_detail::PlanExpertStripes(dl.experts, ops, expert_start, stream_cfg.stage_bytes);
     dl.d_experts = out.arena2_small_embed.UploadVector(dl.experts);
 
     if (g.n_shared_experts > 0) {
@@ -909,6 +930,7 @@ inline Dsv41DeviceWeights LoadDeepseekV41GpuWeights(const std::string& dir, bool
           ck, stream_detail::PickExistingName(ck, fp + ".gate.bias", fp + ".gate.e_score_correction_bias"),
           static_cast<size_t>(dspark_e), out.arena2_small_embed, ops);
 
+      const size_t expert_start = ops.size();
       ml.experts.resize(static_cast<size_t>(dspark_e));
       bool all_exl3 = true, all_dense = true;
       Dsv41DeviceArena& moe_arena = out.arena0_moe_layers[static_cast<size_t>(g.num_hidden_layers + m)];
@@ -924,6 +946,7 @@ inline Dsv41DeviceWeights LoadDeepseekV41GpuWeights(const std::string& dir, bool
       ml.all_experts_exl3 = all_exl3;
       ml.all_experts_dense = all_dense;
       ml.moe_widths = Dsv41MoeWidths::Detect(ml.experts);
+      if (all_exl3) gpu_weights_detail::PlanExpertStripes(ml.experts, ops, expert_start, stream_cfg.stage_bytes);
       ml.d_experts = out.arena2_small_embed.UploadVector(ml.experts);
 
       if (g.n_shared_experts > 0) {
@@ -965,7 +988,7 @@ inline Dsv41DeviceWeights LoadDeepseekV41GpuWeights(const std::string& dir, bool
 
   // Pass 3: execute bounded-staging stream plan (<= 64 MiB pinned host staging across workers, 1 open shard fd).
   const int eff_workers = std::max(1, stream_cfg.num_workers);
-  const size_t eff_stage = std::max<size_t>(4096u, stream_cfg.stage_bytes);
+  const size_t eff_stage = Dsv41StageBytes(ops, stream_cfg);
   gpu_weights_detail::HipPinnedStages pinned(eff_workers, eff_stage);
   gpu_weights_detail::HipDeviceStreamSink sink(eff_workers);
   out.stream_stats = ExecuteDsv41StreamPlan(dir, ops, stream_cfg, sink, &pinned);

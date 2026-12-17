@@ -16,6 +16,7 @@
 
 #include "../../exl3/exl3.h"
 #include "../../exl3/kernels/exl3_gemm.h"
+#include "../../exl3/kernels/sub2_mul1.h"
 #include "../../gfx1151/common.h"
 #include "gpu_state.h"
 #include "native_kv.h"
@@ -30,6 +31,13 @@ __device__ __forceinline__ const T* Dsv41UniformPtr(const T* p) {
   const uint32_t lo = __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(u));
   const uint32_t hi = __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(u >> 32));
   return reinterpret_cast<const T*>((static_cast<uint64_t>(hi) << 32) | static_cast<uint64_t>(lo));
+}
+
+template <int K>
+__device__ __forceinline__ Dsv41ExpertColumn Dsv41ExpertLayout(const Dsv41DeviceLinear& lin, int b,
+                                                             int tiles, int out_dim) {
+  const bool striped = Dsv41ExpertColumn::Supports(K) && __builtin_amdgcn_readfirstlane(lin.striped);
+  return Dsv41ExpertColumn(b, tiles, out_dim >> 4, striped);
 }
 
 __device__ __forceinline__ float Dsv41RoundBf16(float x) {
@@ -2930,9 +2938,9 @@ Dsv41MoeExactGemvKernel(const Dsv41DeviceExpert* __restrict__ experts, const int
     const Dsv41DeviceLinear lin = is_down ? experts[e].w2 : (z == 0 ? experts[e].w1 : experts[e].w3);
     if (__builtin_amdgcn_readfirstlane(lin.exl3_k) != K) continue;
 
-    const __amdgpu_buffer_rsrc_t rs =
-        crucible::StreamRsrc(Dsv41UniformPtr(lin.tiles) + static_cast<size_t>(b) * static_cast<size_t>(A) * T,
-                             static_cast<uint32_t>(static_cast<size_t>(A) * T * 4));
+    const auto column = Dsv41ExpertLayout<K>(lin, b, A, out_dim);
+    const auto rs = crucible::StreamRsrc(Dsv41UniformPtr(lin.tiles) + column.base * T,
+                                         static_cast<uint32_t>(column.Extent(A) * T * 4u));
     const __half* xh_ptr = Dsv41UniformPtr((z == 0) ? xh_a : xh_b);
     const uint32_t* xg =
         reinterpret_cast<const uint32_t*>(xh_ptr + static_cast<size_t>(slot) * static_cast<size_t>(in_dim));
@@ -2940,7 +2948,7 @@ Dsv41MoeExactGemvKernel(const Dsv41DeviceExpert* __restrict__ experts, const int
     float acc0 = 0.0f;
     float acc1 = 0.0f;
     for (int a = 0; a < A; ++a) {
-      const int so = a * T * 4;
+      const int so = column.Offset(a) * T * 4;
       const uint32_t w0 = __builtin_amdgcn_raw_buffer_load_b32(rs, o0, so, 4);
       const uint32_t w1 = __builtin_amdgcn_raw_buffer_load_b32(rs, o1, so, 4);
       const uint32_t w2 = kNeedW2 ? __builtin_amdgcn_raw_buffer_load_b32(rs, o2, so, 4) : 0u;
@@ -3071,10 +3079,9 @@ Dsv41MoeFastGemvR1Kernel(const Dsv41DeviceExpert* __restrict__ experts, const in
   using B64u2 = uint32_t __attribute__((ext_vector_type(2)));
   uint32_t* wt_wave = s_wt + wave * kChunkDwords;
   uint32_t* xs_wave = s_xs + wave * kXChunkDwords;
-  const auto rs = crucible::StreamRsrc(
-      Dsv41UniformPtr(lin.tiles) +
-          (static_cast<size_t>(b) * static_cast<size_t>(A) + static_cast<size_t>(a0)) * static_cast<size_t>(kT),
-      static_cast<uint32_t>(static_cast<size_t>(span) * static_cast<size_t>(kT) * 4u));
+  const auto column = Dsv41ExpertLayout<K>(lin, b, A, out_dim);
+  const auto rs = crucible::StreamRsrc(Dsv41UniformPtr(lin.tiles) + (column.base + column.Offset(a0)) * kT,
+                                       static_cast<uint32_t>(column.Extent(span) * kT * 4u));
   const uint32_t* xg = Dsv41UniformPtr(reinterpret_cast<const uint32_t*>((z == 0) ? xh_a : xh_b)) +
                        static_cast<size_t>(slot) * static_cast<size_t>(A) * 8u;
 
@@ -3086,7 +3093,7 @@ Dsv41MoeFastGemvR1Kernel(const Dsv41DeviceExpert* __restrict__ experts, const in
   };
 
   Dsv41MoeChunk<K> chunk;
-  auto load_chunk = [&](int cc) { chunk.Load(rs, lane, cc); };
+  auto load_chunk = [&](int cc) { chunk.Load(rs, lane, cc * column.stride); };
   auto store_chunk_and_xs = [&](int cc) {
     chunk.Store(wt_wave, lane);
     const size_t xbase = static_cast<size_t>(a0 + (cc << 3)) * 8u;
@@ -3185,10 +3192,9 @@ Dsv41MoeFastGemvMultiKernel(const Dsv41DeviceExpert* __restrict__ experts,
   using B64u2 = uint32_t __attribute__((ext_vector_type(2)));
   uint32_t* wt_wave = s_wt + wave * kChunkDwords;
   uint32_t* xs_wave = s_xs + wave * (8 * kXChunkDwords);
-  const auto rs = crucible::StreamRsrc(
-      Dsv41UniformPtr(lin.tiles) +
-          (static_cast<size_t>(b) * static_cast<size_t>(A) + static_cast<size_t>(a0)) * static_cast<size_t>(kT),
-      static_cast<uint32_t>(static_cast<size_t>(span) * static_cast<size_t>(kT) * 4u));
+  const auto column = Dsv41ExpertLayout<K>(lin, b, A, out_dim);
+  const auto rs = crucible::StreamRsrc(Dsv41UniformPtr(lin.tiles) + (column.base + column.Offset(a0)) * kT,
+                                       static_cast<uint32_t>(column.Extent(span) * kT * 4u));
   const uint32_t* xh_base = Dsv41UniformPtr(reinterpret_cast<const uint32_t*>((z == 0) ? xh_a : xh_b));
   const size_t x_row_u32 = static_cast<size_t>(A) * 8u;
 
@@ -3200,7 +3206,7 @@ Dsv41MoeFastGemvMultiKernel(const Dsv41DeviceExpert* __restrict__ experts,
   };
 
   Dsv41MoeChunk<K> chunk;
-  auto load_chunk = [&](int cc) { chunk.Load(rs, lane, cc); };
+  auto load_chunk = [&](int cc) { chunk.Load(rs, lane, cc * column.stride); };
   auto store_wt = [&]() {
     chunk.Store(wt_wave, lane);
   };
@@ -3271,7 +3277,9 @@ Dsv41MoeFastGemvMultiKernel(const Dsv41DeviceExpert* __restrict__ experts,
     }
     crucible::GemmWaveSync();
     if (c + 1 < n_chunks) load_chunk(c_at(c + 1));
-#pragma unroll
+    // Each tile expands to eight slot updates. Limit the code footprint of the striped specializations.
+    constexpr int kTileUnroll = Dsv41ExpertColumn::Supports(K) ? 4 : kChunk;
+#pragma unroll kTileUnroll
     for (int f = 0; f < kChunk; ++f) {
       const uint32_t* tp = wt_wave + f * kT;
       __half2 P[4];
@@ -3321,6 +3329,7 @@ __global__ void __launch_bounds__(256) Dsv41VerifyExpertKernel(
 #if defined(__HIP_DEVICE_COMPILE__)
   constexpr int R_MAX = Split ? 1 : 6, kT = crucible::TileDwords(K), kChunk = 8;
   constexpr int kChunkDw = kChunk * kT;
+  constexpr bool paired = Split && (K == 1 || K == 2);
   // Reuse the weight buffer for the output WHT. K=1 needs more space for six rows than for eight waves of weights.
   constexpr int lds_words = 8 * kChunkDw > R_MAX * 128 ? 8 * kChunkDw : R_MAX * 128;
   using Words2 = uint32_t __attribute__((ext_vector_type(2)));
@@ -3371,24 +3380,29 @@ __global__ void __launch_bounds__(256) Dsv41VerifyExpertKernel(
     const int b = grp * 8 + wave;
 
     const int offset = split * span;
-    const auto rs = crucible::StreamRsrc(Dsv41UniformPtr(lin.tiles) + (static_cast<size_t>(b) * A + offset) * kT,
-                                         static_cast<uint32_t>(span * kT * 4u));
+    const auto column = Dsv41ExpertLayout<K>(lin, b, A, out_dim);
+    const auto rs = crucible::StreamRsrc(Dsv41UniformPtr(lin.tiles) + (column.base + column.Offset(offset)) * kT,
+                                         static_cast<uint32_t>(column.Extent(span) * kT * 4u));
     // Preserve the live 4/2 partition and channel phase, including the split index.
     const int phase = Split ? __builtin_amdgcn_readfirstlane(
                                   (wave * 3 + grp * 5 + z * 7 + e * 3 + split) % n_chunks) : 0;
     auto chunk_at = [&](int i) { return i + phase < n_chunks ? i + phase : i + phase - n_chunks; };
 
     Dsv41MoeChunk<K> weights;
-    auto load_w = [&](int chunk) { weights.Load(rs, lane, chunk); };
+    auto load_w = [&](int chunk) { weights.Load(rs, lane, chunk * column.stride); };
     auto store_chunk = [&](int cc) {
       weights.Store(wt_wave, lane);
       const size_t dbase = static_cast<size_t>(offset) * 8 + cc * 64 + lane * 2;
 #pragma unroll
       for (int r = 0; r < R_MAX; ++r) {
         if (r < cnt) {
-          reinterpret_cast<Words2*>(xs_wave + r * 64)[lane] =
-              *reinterpret_cast<const Words2*>(
-                  xh_u32 + static_cast<size_t>(sl[r]) * xrow + dbase);
+          const auto x = *reinterpret_cast<const Words2*>(xh_u32 + static_cast<size_t>(sl[r]) * xrow + dbase);
+          if constexpr (paired) {
+            xs_wave[sub2::PairedWindow<K>::ActivationSlot(2 * lane)] = x[0];
+            xs_wave[sub2::PairedWindow<K>::ActivationSlot(2 * lane + 1)] = x[1];
+          } else {
+            reinterpret_cast<Words2*>(xs_wave + r * 64)[lane] = x;
+          }
         }
       }
       crucible::GemmWaveSync();
@@ -3404,6 +3418,24 @@ __global__ void __launch_bounds__(256) Dsv41VerifyExpertKernel(
     for (int c = 0; c < n_chunks; ++c) {
       store_chunk(chunk_at(c));
       if (c + 1 < n_chunks) load_w(chunk_at(c + 1));
+      if constexpr (Split && Dsv41ExpertColumn::Supports(K)) {
+        // Full unrolling keeps the paired activation quartets at fixed VGPRs.
+#pragma unroll
+        for (int f = 0; f < kChunk; ++f) {
+          const uint32_t* tp = wt_wave + f * kT;
+          if constexpr (paired) {
+            sub2::PairedStep<K>(tp, xs_wave, lane, f, acc[0][0], acc[0][1]);
+          } else {
+            __half2 p[4];
+            sub2::ScheduledLane<K>(tp[d0], tp[d1], win.shift, p);
+            const uint32_t* xr = xs_wave + f * 8 + q;
+            crucible::DualDot2(p, __builtin_bit_cast(__half2, xr[0]), __builtin_bit_cast(__half2, xr[4]),
+                                acc[0][0], acc[0][1]);
+          }
+        }
+        crucible::GemmWaveSync();
+        continue;
+      }
 #pragma unroll 4
       for (int f = 0; f < kChunk; ++f) {
         const uint32_t* tp = wt_wave + f * kT;
@@ -3426,6 +3458,11 @@ __global__ void __launch_bounds__(256) Dsv41VerifyExpertKernel(
       crucible::GemmWaveSync();
     }
 
+    if constexpr (paired) {
+      float* part = (z ? out_b : out_a) + (static_cast<size_t>(split) * slots + u) * out_dim;
+      sub2::PairedFinish<K>(acc[0][0], acc[0][1], lane, part + b * 16);
+      continue;
+    }
 #pragma unroll
     for (int r = 0; r < R_MAX; ++r) {
       if (r < cnt) {
