@@ -92,10 +92,20 @@ __global__ void __launch_bounds__(kThreads) TiledKernel(
   if (tile.span<=16) TiledBody<16,K>(table,tile,perm,x,y,activate,lhs,rhs);
   else TiledBody<64,K>(table,tile,perm,x,y,activate,lhs,rhs);
 }
+struct DenseBf {
+  const uint16_t* w;
+  __device__ __forceinline__ Short16 operator()(size_t offset) const {
+    Short16 b;
+    __builtin_memcpy(&b,w+offset,sizeof(b));
+    return b;
+  }
+};
+
 // A 2x2 wave grid shares the input rows and dense weights. Both operands
 // use the same padded stride. Bounds checks affect only the fringe tiles.
-static __global__ void __launch_bounds__(kThreads) DenseLdsKernel(
-    const uint16_t* w, const float* x, float* y, int rows, int n, int k, int stride) {
+template<class Weight>
+__global__ void __launch_bounds__(kThreads) DenseLdsKernel(
+    Weight weight, const float* x, float* y, int rows, int n, int k, int stride) {
   __shared__ Strip lhs[64],rhs[64];
   const int t=threadIdx.x, lane=t&31;
   const int block_row=blockIdx.y*64, block_col=blockIdx.x*64;
@@ -106,8 +116,7 @@ static __global__ void __launch_bounds__(kThreads) DenseLdsKernel(
   for (int j=0;j<k;j+=32) {
     const int start=(t&1)*16;
     const Short16 a=ReadBf(x+size_t(src_row)*k+j+start);
-    Short16 b;
-    __builtin_memcpy(&b,w+size_t(src_col)*k+j+start,sizeof(b));
+    const Short16 b=weight(size_t(src_col)*k+j+start);
     if (j) __syncthreads();
     __builtin_memcpy(lhs[t/2].value+start,&a,sizeof(a));
     __builtin_memcpy(rhs[t/2].value+start,&b,sizeof(b));
@@ -141,7 +150,7 @@ static __global__ void __launch_bounds__(kThreads) DenseLdsKernel(
 inline hipError_t DensePrefillLds(const uint16_t* w, const float* x, float* y, int rows,
                                  int n, int k, int stride, hipStream_t stream) {
   if (!w || !x || !y || !linear::DenseShape(rows,n,k,stride)) return hipErrorInvalidValue;
-  linear::DenseLdsKernel<<<dim3((n+63)/64,(rows+63)/64),linear::kThreads,0,stream>>>(w,x,y,rows,n,k,stride);
+  linear::DenseLdsKernel<<<dim3((n+63)/64,(rows+63)/64),linear::kThreads,0,stream>>>(linear::DenseBf{w},x,y,rows,n,k,stride);
   return hipGetLastError();
 }
 

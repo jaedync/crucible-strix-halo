@@ -1,6 +1,7 @@
 // NemoChonk target-model DSA, gfx1151 Wave32. The MTP draft uses a different KV type.
 #pragma once
 
+#include "formats.h"
 #include <cstddef>
 #include <cstdint>
 #if defined(__HIPCC__) || defined(__HIP__)
@@ -59,26 +60,8 @@ CRUCIBLE_DSA_HD constexpr float scale(float amax) {
   return __builtin_bit_cast(float, (bits + 0x7fffffu) & 0x7f800000u);
 }
 
-// Round finite FP32 to E4M3FN, nearest with ties to even. Preserve signed zero.
-CRUCIBLE_DSA_HD constexpr uint8_t encode(float x) {
-  const uint32_t raw = __builtin_bit_cast(uint32_t, x);
-  const unsigned sign = (raw >> 24) & 128u, mag = raw & 0x7fffffffu;
-  if (mag >= 0x43e00000u) return uint8_t(sign | 126u);  // 448
-  if (mag < 0x3c800000u) {  // Subnormal. One step is 2^-9.
-    const float f = __builtin_bit_cast(float, mag) * 512.0f;
-    const unsigned n = unsigned(f);
-    const float remainder = f - float(n);
-    return uint8_t(sign | (n + unsigned(remainder > 0.5f || (remainder == 0.5f && (n & 1)))));
-  }
-  const unsigned rounded = mag + 0x7ffffu + ((mag >> 20) & 1u);
-  return uint8_t(sign | ((rounded - (120u << 23)) >> 20));
-}
-
-// Bytes 0 and 2 become two binary16 values with a common factor 2^-8.
-// This also preserves E4M3 subnormals on gfx1151 with FP16 denormals enabled.
-CRUCIBLE_DSA_HD constexpr uint32_t half_pair(uint32_t x) {
-  return ((x & 0x007f007fu) << 7) | ((x & 0x00800080u) << 8);
-}
+CRUCIBLE_DSA_HD constexpr uint8_t encode(float x) { return format::EncodeE4(x); }
+CRUCIBLE_DSA_HD constexpr uint32_t half_pair(uint32_t x) { return format::HalfPair(x); }
 
 // Ascending unsigned order for finite floats. Reserve 0 for excluded positions.
 CRUCIBLE_DSA_HD constexpr uint32_t score_key(float score) {

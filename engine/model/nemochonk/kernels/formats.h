@@ -33,9 +33,42 @@ NEMO_FORMAT float Weight(uint8_t pair, int column, uint8_t exponent) {
   return ((c & 8) ? -.5f : .5f) * float(twice) * Scale(exponent);
 }
 
+// Reject overflow at load time. A scale of 2^127 can encode magnitudes
+// below 2, and 2^126 can encode magnitudes below 4. Signs do not matter.
+NEMO_FORMAT bool ValidBlock(const uint8_t* packed, uint8_t exponent) {
+  if (exponent<253) return true;
+  if (exponent==255) return false;
+  const unsigned limit=exponent==254 ? 4 : 6;
+  for (int i=0;i<16;++i) {
+    if ((packed[i]&7u)>=limit || ((packed[i]>>4)&7u)>=limit) return false;
+  }
+  return true;
+}
+
 NEMO_FORMAT bool ValidQScale(float s) {
   uint32_t bits = __builtin_bit_cast(uint32_t, s);
   return !(bits & 0x807fffffu) && bits && bits < 0x7f800000u;
+}
+
+// Round finite FP32 to E4M3FN, nearest with ties to even. Preserve signed zero.
+NEMO_FORMAT constexpr uint8_t EncodeE4(float x) {
+  const uint32_t raw = __builtin_bit_cast(uint32_t, x);
+  const unsigned sign = (raw >> 24) & 128u, mag = raw & 0x7fffffffu;
+  if (mag >= 0x43e00000u) return uint8_t(sign | 126u);  // 448
+  if (mag < 0x3c800000u) {  // Subnormal. One step is 2^-9.
+    const float f = __builtin_bit_cast(float, mag) * 512.0f;
+    const unsigned n = unsigned(f);
+    const float remainder = f - float(n);
+    return uint8_t(sign | (n + unsigned(remainder > 0.5f || (remainder == 0.5f && (n & 1)))));
+  }
+  const unsigned rounded = mag + 0x7ffffu + ((mag >> 20) & 1u);
+  return uint8_t(sign | ((rounded - (120u << 23)) >> 20));
+}
+
+// Bytes 0 and 2 become two binary16 values with a common factor 2^-8.
+// This also preserves E4M3 subnormals on gfx1151 with FP16 denormals enabled.
+NEMO_FORMAT constexpr uint32_t HalfPair(uint32_t x) {
+  return ((x & 0x007f007fu) << 7) | ((x & 0x00800080u) << 8);
 }
 
 // E4M3FN saturates at 448. Subnormals have a fixed quantum of 2^-9.
