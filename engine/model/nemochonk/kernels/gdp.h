@@ -436,6 +436,75 @@ __global__ void __launch_bounds__(Threads) residual(Storage* streams, WideRead a
   }
 }
 
+// Round the FP32 bits in place. Keep the NaN sign and payload and set
+// the quiet bit. One select avoids a divergent branch on every value.
+__device__ __forceinline__ float RoundBf(float x) {
+  unsigned bits=__float_as_uint(x);
+  unsigned rounded=bits+0x7fff+((bits>>16)&1);
+  return __uint_as_float(((bits&0x7fffffff)>0x7f800000 ? bits|0x400000 : rounded)&0xffff0000);
+}
+
+// A decode row has only eight waves. Issue the independent reads before
+// any in-place writes so the GPU can overlap their memory latency. Keep
+// the same 12 FMAs per thread and the same RMS tree as residual().
+template<bool Two, bool Extra, class Storage>
+__global__ void __launch_bounds__(256) WidePrepared(Storage* __restrict__ streams, WideRead a,
+                                                     WideRead b, WideWrite w, WideFactors factors) {
+  constexpr int Threads=256, reads=Two ? 2 : 1, count=kWideWidth/Threads;
+  const int tid=threadIdx.x;
+  const size_t row=size_t(blockIdx.x)*kWideWidth;
+  float mixed[reads][count], norm[reads][count], input[3][count], update[count];
+  __shared__ float partial[reads][Threads/32];
+#pragma unroll
+  for (int i=0;i<count;++i) {
+    const int col=tid+i*Threads;
+    update[i]=w.update[row+col];
+    if constexpr (Extra) update[i]+=w.extra[row+col];
+#pragma unroll
+    for (int s=0;s<3;++s) {
+      auto x=streams[3*row+s*kWideWidth+col];
+      if constexpr (std::is_same_v<Storage,float>) input[s][i]=x;
+      else input[s][i]=format::Expand(x);
+    }
+#pragma unroll
+    for (int r=0;r<reads;++r) norm[r][i]=format::Expand((r ? b : a).norm[col]);
+  }
+#pragma unroll
+  for (int i=0;i<count;++i) {
+    const int col=tid+i*Threads;
+    float sum[reads]={};
+#pragma unroll
+    for (int s=0;s<3;++s) {
+      float x=RoundBf(fmaf(update[i],factors.values[2][s],input[s][i]*factors.values[3][s]));
+      if constexpr (std::is_same_v<Storage,float>) streams[3*row+s*kWideWidth+col]=x;
+      else streams[3*row+s*kWideWidth+col]=uint16_t(__float_as_uint(x)>>16);
+#pragma unroll
+      for (int r=0;r<reads;++r) sum[r]=fmaf(x,factors.values[r][s],sum[r]);
+    }
+#pragma unroll
+    for (int r=0;r<reads;++r) mixed[r][i]=RoundBf(sum[r]);
+  }
+#pragma unroll
+  for (int r=0;r<reads;++r) {
+    float sum=0;
+#pragma unroll
+    for (int i=0;i<count;++i) sum=fmaf(mixed[r][i],mixed[r][i],sum);
+    sum=residual_sum<true>(sum);
+    if (!(tid%32)) partial[r][tid/32]=sum;
+  }
+  __syncthreads();
+#pragma unroll
+  for (int r=0;r<reads;++r) {
+    float sum=0;
+#pragma unroll
+    for (int wave=0;wave<Threads/32;++wave) sum+=partial[r][wave];
+    float inv=1.f/sqrtf(sum/kWideWidth+kEps);
+#pragma unroll
+    for (int i=0;i<count;++i)
+      (r ? b : a).output[row+tid+i*Threads]=RoundBf(mixed[r][i]*inv*norm[r][i]);
+  }
+}
+
 inline bool overlaps(float* a, size_t na, float* b, size_t nb) {
   uintptr_t x = reinterpret_cast<uintptr_t>(a), y = reinterpret_cast<uintptr_t>(b);
   return x <= y ? y - x < na * sizeof(float) : x - y < nb * sizeof(float);
@@ -652,7 +721,7 @@ template<class Storage>
 inline hipError_t ApplyWide(hipStream_t stream,int rows,Storage* streams,WideRead a,WideRead b,
                             WideWrite w,WideFactors factors) {
   auto launch=[&]<bool Two,bool Extra>() {
-    gdp_detail::residual<256,true,true,Two,Extra><<<rows,256,0,stream>>>(streams,a,b,w,factors);
+    gdp_detail::WidePrepared<Two,Extra><<<rows,256,0,stream>>>(streams,a,b,w,factors);
   };
   if (b.output) {
     if (w.extra) launch.template operator()<true,true>();

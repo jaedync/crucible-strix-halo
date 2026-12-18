@@ -291,8 +291,9 @@ struct WideGpu {
 
 void packed_wide(hipStream_t stream) {
   r::Random rand;
-  constexpr int rows=5;
-  for (int mode=0;mode<6;++mode) {
+  // Check the FP32 decode path, including mixed verification windows, against
+  // the native 256-thread tree and the BF16 prompt path.
+  for (int rows : {1, 2, 3, 4, 5, 6, 7, 8, 17, 32}) for (int mode=0;mode<6;++mode) {
     r::WideFixture x(rows);
     rand.init(x);
     std::vector<uint16_t> bits(x.streams.size());
@@ -365,6 +366,39 @@ void wide(hipStream_t stream) {
   }
 }
 
+// Compare the original prepared kernel with the load-first schedule.
+// Repeat short launches to keep the event interval above the noise floor.
+template<bool Two>
+void prepared_benchmark(measure::Timer& timer, int rows) {
+  auto stream=timer.stream;
+  r::Random rand;
+  r::WideFixture x(rows);
+  rand.init(x);
+  WideGpu f(x);
+  Device<float> saved(x.streams);
+  Device<k::WideFactors> factors(1);
+  auto second=Two ? f.b() : k::WideRead{};
+  auto write=f.writer(Two);
+  k::PrepareWide<<<1,32,0,stream>>>(f.a().logits,second.logits,write.logits,write.retention,factors.p);
+  check(hipGetLastError());
+  check(hipStreamSynchronize(stream));
+  const auto values=factors.get()[0];
+  auto reset=[&] {
+    check(hipMemcpyAsync(f.streams.p,saved.p,saved.count*sizeof(float),hipMemcpyDeviceToDevice,stream));
+  };
+  auto label=std::string("wide-prepared-32x-")+(Two ? "two-" : "one-")+std::to_string(rows);
+  timer.Compare(label,0,0,reset,[&](int b) {
+    for (int i=0;i<32;++i) {
+      if (b) check(k::ApplyWide(stream,rows,f.streams.p,f.a(),second,write,values));
+      else {
+        k::gdp_detail::residual<256,true,true,Two,Two><<<rows,256,0,stream>>>(f.streams.p,f.a(),second,write,values);
+        check(hipGetLastError());
+      }
+    }
+    return hipSuccess;
+  });
+}
+
 // A and B do the same work. A has eight waves per head or row. B uses
 // sixteen. The two warmup launches also check the alternative mapping.
 void benchmark(hipStream_t stream) {
@@ -413,6 +447,10 @@ void benchmark(hipStream_t stream) {
     compare("bench state", result.matrix.get(), matrix, true);
     compare("bench history", result.history.get(), history, true);
     timer.run(verify ? "GDP-verify" : rows == 1 ? "GDP-AR" : "GDP-prefill", rows, reset, launch);
+  }
+  for (int rows : {1, 4, 8}) {
+    prepared_benchmark<false>(timer.timer,rows);
+    prepared_benchmark<true>(timer.timer,rows);
   }
   for (int rows : {1, 4, 128}) {
     r::WideFixture x(rows);
