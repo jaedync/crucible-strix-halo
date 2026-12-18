@@ -3,6 +3,7 @@
 #include "backend.h"
 #include "../model/nemochonk/schema.h"
 #include "../model/nemochonk/tree.h"
+#include "../model/nemochonk/vision_cache.h"
 #include "../runtime/batch_admission.h"
 #include "../serve/serve_line.h"
 #include "../serve/serve_settings.h"
@@ -73,7 +74,11 @@ Settings ParseArgs(const ServeConfig& config) {
       if (on != 0 && on != 1) throw std::runtime_error(flag + " must be 0 or 1");
       if (flag == "--slot-resume") session.slot_resume = on;
       else replay = on;
-    } else if (flag == "--vision" || flag == "--short-streams" || flag == "--short-ctx" ||
+    } else if (flag == "--vision") {
+      const int on = ServeNumber<int>(value);
+      if (on != 0 && on != 1) throw std::runtime_error("--vision must be 0 or 1");
+      load.vision = on != 0;
+    } else if (flag == "--short-streams" || flag == "--short-ctx" ||
                flag == "--slot-checkpoints") {
       if (ServeNumber<int>(value) != 0) throw std::runtime_error("NemoChonk supports only " + flag + " 0");
     } else {
@@ -103,7 +108,8 @@ std::string NemoReady(const EngineInfo& info, const SessionInfo& session) {
                      R"(,"layers":)" + std::to_string(info.layers);
   return R"({"event":"ready","protocol":"batch-v1","family":"nemochonk",)" + model +
          R"(,"context":)" + context + R"(,"streams":)" + std::to_string(session.slots) + R"(,"slot_contexts":[)" + contexts +
-         R"(],"prefill_rows":)" + rows + R"(,"ping":true,"cache_tail":false,"has_vision":false,)" + features +
+         R"(],"prefill_rows":)" + rows + R"(,"ping":true,"cache_tail":false,"has_vision":)" +
+         (info.has_vision ? "true," : "false,") + features +
          R"(,"line_bytes":)" + std::to_string(ServeLineBytes(info.context)) +
          R"(,"model":{"arch":"nemochonk",)" + model + R"(,"hidden":)" + std::to_string(info.hidden) + "}}";
 }
@@ -179,6 +185,11 @@ OpenRequest ParseRequest(std::string_view json, const EngineInfo& info) {
       if (RequestInt(s) != 0) throw std::runtime_error("NemoChonk supports only " + k + " 0");
     } else if (k == "rope") {
       if (s.Str() != "plain") throw std::runtime_error("NemoChonk does not support RoPE scaling");
+    } else if (k == "images") {
+      auto parsed = nemochonk::ParseImagesArray(s);
+      r.images.reserve(parsed.size());
+      for (auto& img : parsed)
+        r.images.push_back({img.offset, img.height, img.width, std::move(img.digest), std::move(img.path)});
     } else {
       throw std::runtime_error("unsupported request field" + (ProtocolName(k) ? ": " + k : std::string{}));
     }
@@ -208,6 +219,13 @@ OpenRequest ParseRequest(std::string_view json, const EngineInfo& info) {
                                   r.frequency_penalty, r.repetition_penalty, r.penalty_prompt};
   if (const auto error = options.Error(info.vocab); !error.empty()) throw std::runtime_error(error);
   if (r.penalty_prompt > int64_t(r.ids.size())) throw std::runtime_error("penalty_prompt exceeds prompt length");
+  if (!r.images.empty()) {
+    if (!info.has_vision) throw std::runtime_error("this engine runs without the vision tower; start serve with --vision 1");
+    std::vector<nemochonk::ImageInput> imgs;
+    imgs.reserve(r.images.size());
+    for (const auto& img : r.images) imgs.push_back({img.offset, img.height, img.width, img.digest, img.path});
+    nemochonk::ValidateImages(imgs, r.ids);
+  }
   return r;
 }
 

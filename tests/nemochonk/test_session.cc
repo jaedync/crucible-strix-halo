@@ -10,7 +10,7 @@ using namespace crucible::nemochonk;
 // The rolling checksum changes on every input, including rejected draft rows.
 struct Fake : Model {
   Fake() = default;
-  Fake(const std::string& root, int) { if (root.empty()) throw std::runtime_error("bad checkpoint"); }
+  Fake(const std::string& root, int, bool = false) { if (root.empty()) throw std::runtime_error("bad checkpoint"); }
   int LogitRows() const { return 0; }
   uint32_t state = 0, saved = 0;
   int end = 0, rollbacks = 0, limit = 0, committed = 0, waits = 0;
@@ -1027,4 +1027,73 @@ int main() {
   assert(FitsSession(need, 2048, need+(10240ULL<<20), need, 8192));
   assert(!FitsSession(need, 2048, need+(10240ULL<<20), need-1, 8192));
   assert(!FitsSession(need, 2048, need+(10240ULL<<20)-1, need, 8192));
+
+  // Vision staging, override injection, and image-aware prefix cache hit/miss.
+  {
+    struct VisionFake : Fake {
+      int encoded_calls = 0;
+      int override_rows_seen = 0;
+      bool HasVision() const override { return true; }
+      std::vector<float> EncodeVisionImage(const uint8_t* rgb, int h, int w) override {
+        ++encoded_calls;
+        const int n = (h / kVisionUnit) * (w / kVisionUnit);
+        return std::vector<float>(size_t(n) * kWidth, float(rgb[0]) / 255.f);
+      }
+      void PrefillWithOverrides(std::span<const int> ids, int pos, int logits, bool mtp,
+                                std::span<const int> local_rows, std::span<const float> flat_embeds) override {
+        override_rows_seen += int(local_rows.size());
+        assert(flat_embeds.size() == local_rows.size() * kWidth);
+        Prefill(ids, pos, logits, mtp);
+      }
+    };
+    auto write_rgb = [](const std::string& path, uint8_t fill) {
+      std::vector<uint8_t> rgb(28u * 56u * 3u, fill);
+      FILE* f = std::fopen(path.c_str(), "wb");
+      assert(f && std::fwrite(rgb.data(), 1, rgb.size(), f) == rgb.size());
+      std::fclose(f);
+      return ComputeImageDigest(28, 56, rgb.data(), rgb.size());
+    };
+    const std::string p1 = "/tmp/nemochonk_test_vis1_" + std::to_string(getpid()) + ".rgb";
+    const std::string p2 = "/tmp/nemochonk_test_vis2_" + std::to_string(getpid()) + ".rgb";
+    const std::string d1 = write_rgb(p1, 42);
+    const std::string d2 = write_rgb(p2, 99);
+
+    VisionFake vm;
+    NemoSession vs(vm, 128, false, 16, true, 1);
+    // Prompt: [1, 3, 10, 10, 13, 4] (1x2 image -> [10, 10, 13] at offset 2, len 3)
+    OpenRequest r1;
+    r1.ids = {1, 3, 10, 10, 13, 4};
+    r1.max_tokens = 1;
+    r1.images = {{2, 28, 56, d1, p1}};
+    auto ev1 = vs.Open(1, r1);
+    assert(ev1.size() == 1 && ev1[0].cached_tokens == 0);
+    auto pf1 = vs.Prefill(1, {}, 16, {});
+    assert(!pf1.empty() && vm.encoded_calls == 1 && vm.override_rows_seen == 2);
+
+    // Turn 2: SAME image + follow-up tokens -> cache hit covering image, NO re-encode!
+    OpenRequest r2 = r1;
+    r2.ids = {1, 3, 10, 10, 13, 4, 20, 21};
+    auto ev2 = vs.Open(2, r2);
+    assert(ev2.size() == 1 && ev2[0].cached_tokens == 6);
+    auto pf2 = vs.Prefill(2, {}, 16, {});
+    assert(!pf2.empty() && vm.encoded_calls == 1 && vm.override_rows_seen == 2);
+
+    // Turn 3: DIFFERENT image (same dims, different digest) -> cache MISS, re-encode!
+    OpenRequest r3 = r2;
+    r3.images = {{2, 28, 56, d2, p2}};
+    auto ev3 = vs.Open(3, r3);
+    assert(ev3.size() == 1 && ev3[0].cached_tokens == 0);
+    auto pf3 = vs.Prefill(3, {}, 16, {});
+    assert(!pf3.empty() && vm.encoded_calls == 2 && vm.override_rows_seen == 4);
+
+    // Bad digest -> recoverable REFUSED without poisoning
+    OpenRequest rbad = r1;
+    rbad.images[0].digest = d2;
+    try { vs.Open(4, rbad); assert(false); }
+    catch (const Failure& e) { assert(e.Status() == CRUCIBLE_E_REFUSED); }
+    assert(!vs.Poisoned());
+
+    std::remove(p1.c_str());
+    std::remove(p2.c_str());
+  }
 }
