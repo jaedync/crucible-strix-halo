@@ -289,7 +289,7 @@ class Weights {
         } else {
           // Each slice starts at a panel boundary in both bit planes.
           auto* extra=dst.values+size_t(dst.n)*k/2+offset*(dst.bits-4)/8;
-          HIP_OK(kernels::g64::PackLow(w,{dst.values+offset/2,dst.scales+offset/32,rows,k,false,dst.bits},bad,extra));
+          HIP_OK(kernels::g64::PackLow(w,{dst.values+offset/2,dst.scales+offset/32,rows,k,false,dst.bits,0,dst.row_major},bad,extra));
         }
         if (key=="output" && !source_row && i<draft_.view.n) {
           const auto d=draft_.view;
@@ -323,7 +323,10 @@ class Weights {
         head.Allocate(high,kWidth);
         head.view.panel=false;
         append(key,head.view,0);
-        append(key,grouped_["output_tail"].Allocate(kVocab-high,kWidth,6),0,high);
+        auto& tail=grouped_["output_tail"];
+        auto view=tail.Allocate(kVocab-high,kWidth,6);
+        tail.view.row_major=view.row_major=true;
+        append(key,view,0,high);
         continue;
       }
       const int bits=ProjectionBits(key,t.shape[0],t.shape[1]);

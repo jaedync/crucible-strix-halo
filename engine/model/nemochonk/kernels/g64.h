@@ -294,13 +294,18 @@ __global__ void __launch_bounds__(linear::kNemoThreads) DraftTailKernel(
   if constexpr (!Low) Dot<1,false,false,3072,false,true>(a,x,y,first+selected);
   else {
     // Match the four FMA chains in LowDecode for the selected tail ID.
+    const auto xr = StreamRsrc(reinterpret_cast<const uint32_t*>(x), 3072 * sizeof(float));
     float sum=0;
-#pragma unroll 2
+#pragma clang loop unroll_count(6)
     for (int j=lane*16;j<3072;j+=512) {
       const Block<6,true> group(a,first+selected,j);
       float p[4]={};
 #pragma unroll
-      for (int i=0;i<16;++i) p[i%4]=fmaf(group.Value(i),x[j+i],p[i%4]);
+      for (int t=0;t<16;t+=4) {
+        const auto v=__builtin_bit_cast(mx8::Four,LoadB128<0>(xr,(j+t)*4,0));
+#pragma unroll
+        for (int i=0;i<4;++i) p[i]=fmaf(group.Value(t+i),v[i],p[i]);
+      }
       sum=fmaf((p[0]+p[1])+(p[2]+p[3]),group.scale,sum);
     }
     const float score=linear::Sum(sum);
@@ -395,8 +400,10 @@ __device__ __forceinline__ void BatchDot(
       for (int c=0;c<cols;++c) {
 #pragma unroll
         for (int r=0;r<slice;++r) {
-          const auto& p=part[c][r];
-          sums[c][base+r]=fmaf((p[0]+p[1])+(p[2]+p[3]),scale[c],sums[c][base+r]);
+          if (base+r<Rows) {
+            const auto& p=part[c][r];
+            sums[c][base+r]=fmaf((p[0]+p[1])+(p[2]+p[3]),scale[c],sums[c][base+r]);
+          }
         }
       }
     }

@@ -30,7 +30,7 @@ inline void Network::DecodeGdp(const RecurrentWeights& w,int m,int layer,const E
   // Unlike the prompt layout, decay/beta and routing are live together.
   static_assert(std::size_t(gpu::kFusedRows)*kernels::kGdpLogits<=kExactChunk*72);
   static_assert(kPattern.find("MM")==std::string_view::npos && kPattern.find("*M")==std::string_view::npos);
-  const auto* input=m>4 ? a_->gpu.prepared : a_->x;
+  const auto* input=m>6 ? a_->gpu.prepared : a_->x;
   gpu::InputGrid grid{input,a_->x,a_->shortcut,{w.input,a_->expert_mid},{},{},{w.logits,a_->beta},{},{}};
   if (next) {
     grid.gate={next->gate.q8,a_->routing};
@@ -39,24 +39,30 @@ inline void Network::DecodeGdp(const RecurrentWeights& w,int m,int layer,const E
   gpu::ProjectInput<4,5>(grid,m);
   kernels::GdpRows io{a_->expert_mid,a_->beta,a_->heads,kernels::kGdpInput,kernels::kGdpLogits,
                       kernels::kGdpOutput,true};
-  const auto state=gpu::State(slot_->live.Data(),layer,false);
-  const auto saved=gpu::State(slot_->saved.Data(),layer,true);
+  const kernels::GdpState live_base{reinterpret_cast<float*>(slot_->live.Data()),nullptr};
+  const kernels::GdpState saved_base{reinterpret_cast<float*>(slot_->saved.Data()),nullptr};
   if (!next) {
     if (pass_) RunRecurrent(io,w.params,layer);
     else if (fork_.Branched()) {
-      kernels::gdp_detail::scan<512,true,false,true><<<kernels::kGdpHeads,512>>>(
-          m,w.params,io,state,saved,nullptr,0,fork_);
+      kernels::gdp_detail::scan<512,true,false,true,true><<<kernels::kGdpHeads,512>>>(
+          m,w.params,io,live_base,saved_base,nullptr,layer,fork_,slot_->gdp_map);
+      HIP_OK(hipGetLastError());
+    } else if (verifying_) {
+      kernels::gdp_detail::scan<512,true,false,false,true><<<kernels::kGdpHeads,512>>>(
+          m,w.params,io,live_base,saved_base,nullptr,layer,{},slot_->gdp_map);
+      HIP_OK(hipGetLastError());
+    } else {
+      kernels::gdp_detail::scan<512,false,false,false,true><<<kernels::kGdpHeads,512>>>(
+          m,w.params,io,live_base,saved_base,nullptr,layer,{},slot_->gdp_map);
       HIP_OK(hipGetLastError());
     }
-    else if (verifying_) HIP_OK(kernels::LaunchGdpDecode(nullptr,m,w.params,io,state,saved));
-    else HIP_OK(kernels::LaunchGdpPrefill(nullptr,m,w.params,io,state));
     return Bf(a_->update,a_->heads,w.out,m,kWidth,1536);
   }
   const gpu::Routing route{{a_->indices,a_->weights,a_->routing,next->bias},a_->down};
   const dim3 blocks(kernels::kGdpHeads+m,pass_ ? pass_->sequences : 1);
   auto launch=[&]<bool Batch,bool Save,bool Tree=false>() {
-    gpu::ScanRoute<Save,Batch,Tree><<<blocks,512>>>(m,w.params,io,state,saved,
-                                              Batch ? DevicePass()->gdp : nullptr,layer,route,fork_);
+    gpu::ScanRoute<Save,Batch,Tree,true><<<blocks,512>>>(m,w.params,io,live_base,saved_base,
+                                              Batch ? DevicePass()->gdp : nullptr,layer,route,fork_,slot_->gdp_map);
     HIP_OK(hipGetLastError());
   };
   if (pass_) {
@@ -78,7 +84,7 @@ template<int Bits> inline void Network::DecodeMixture(const ExpertWeights& w,int
                               {w.shared.w1.q8,shared},a_->x,m);
   // W2 has consumed the routed W1 activation. Its storage can now
   // hold the packed shared W1 activation without an in-place transpose.
-  auto* packed=Bits==5 && m>4 ? reinterpret_cast<uint16_t*>(a_->mid) : nullptr;
+  auto* packed=Bits==5 && m>6 ? reinterpret_cast<uint16_t*>(a_->mid) : nullptr;
   gpu::MixAndNormalize(a_->mixture,a_->gpu.expert_out,a_->weights,w.norm,m,shared,packed);
   if constexpr (Bits==4) {
     gpu::ProjectPair<Bits>(shared,{w.shared.w2.q8,a_->update},a_->mixture,{w.up.q8,a_->routed},m);

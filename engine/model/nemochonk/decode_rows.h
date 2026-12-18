@@ -65,7 +65,7 @@ inline void DecodeAttention(AttentionScratch* a,CacheRows cache,const float* q,c
   // nonempty splits and merge tree as the separate attention kernels.
   using Row=std::conditional_t<Draft,k::DsaDraftRow,k::DsaKvRow>;
   auto* partials=reinterpret_cast<Partial*>(a->partials);
-  const int splits=cache.batch ? std::min(AttentionScratch::kSplits,(context+7)/8) : AttentionScratch::kSplits;
+  const int splits=std::max(1,std::min(AttentionScratch::kSplits,(context+7)/8));
   const dim3 grid(splits,rows);
   if (cache.batch) {
     AttentionView view{cache.batch,context};

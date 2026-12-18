@@ -10,6 +10,7 @@ struct Matrix {
   bool panel = false;
   int bits = 8;
   int pitch = 0;  // Split vocabulary projections write slices of a full logit row.
+  bool row_major = false;  // Contiguous per-row Q6 layout for output_tail random/band access.
 };
 
 // Keep one cache line of nibbles together. A verify wave visits four
@@ -59,7 +60,7 @@ __global__ void PackLowGroups(const uint16_t* src, Matrix a, int* bad, uint8_t* 
 #pragma unroll
   for (int d = 4; d; d /= 2) word |= __shfl_xor(word, d, 8);
   if (i & 7) return;
-  const unsigned index = LowOffset(i / a.k, i % a.k, a.k) / 8;
+  const unsigned index = (a.row_major ? i : LowOffset(i / a.k, i % a.k, a.k)) / 8;
   reinterpret_cast<uint32_t*>(a.values)[index] = uint32_t(word);
   if constexpr (Bits == 5) extra[index] = word >> 32;
   if constexpr (Bits == 6) reinterpret_cast<uint16_t*>(extra)[index] = word >> 32;
@@ -87,16 +88,23 @@ struct Block {
   __device__ __forceinline__ Block(Matrix a, unsigned row, unsigned j) {
     // The Q4 screen has ordinary row-major codes and one scale per 64.
     static_assert(!Head || Bits == 4);
-    const unsigned i = (Head ? row * a.k + j : LowOffset(row, j, a.k)) / 16;
+    const unsigned i = (Head || a.row_major ? row * a.k + j : LowOffset(row, j, a.k)) / 16;
     const auto* extra = a.values + unsigned(a.n * a.k) / 2;
     if constexpr (Stream) {
       // Decode visits each weight once. Keep the cache for shared inputs.
       const auto w = StreamRsrc(reinterpret_cast<const uint32_t*>(a.values), a.n * a.k / 2);
       lo = __builtin_amdgcn_raw_buffer_load_b64(w, i * 8, 0, linear::kCold);
-    } else
+      if constexpr (Bits == 6) {
+        const auto e = StreamRsrc(reinterpret_cast<const uint32_t*>(extra), a.n * a.k / 4);
+        hi = __builtin_amdgcn_raw_buffer_load_b32(e, i * 4, 0, linear::kCold);
+      } else if constexpr (Bits == 5) {
+        hi = reinterpret_cast<const uint16_t*>(extra)[i];
+      }
+    } else {
       lo = reinterpret_cast<const PackedCodePair*>(a.values)[i];
-    if constexpr (Bits == 5) hi = reinterpret_cast<const uint16_t*>(extra)[i];
-    if constexpr (Bits == 6) hi = reinterpret_cast<const uint32_t*>(extra)[i];
+      if constexpr (Bits == 5) hi = reinterpret_cast<const uint16_t*>(extra)[i];
+      if constexpr (Bits == 6) hi = reinterpret_cast<const uint32_t*>(extra)[i];
+    }
     scale = format::Expand(a.scales[(row * a.k + j) / (Head ? 64 : 32)]);
   }
   __device__ __forceinline__ float Value(int t) const {
@@ -416,7 +424,7 @@ __device__ __forceinline__ float DecodeRow(const float (&sums)[Rows], unsigned l
 // packed batches. Keep two for 32 rows to bound the accumulator count.
 template <int Bits, int Rows, bool Packed = false>
 inline constexpr int kLowCols = Rows == 1 ? 1 :
-    (Packed ? Rows <= 16 : Bits == 4 && (Rows == 3 || Rows == 4 || Rows == 6)) ? 4 : 2;
+    (Packed ? Rows <= 16 : Bits == 4 && (Rows >= 3 && Rows <= 6)) ? 4 : 2;
 
 // Unpack each weight once per wave. Stage up to four rows at a time for
 // wide batches. Finish one row before the next to bound live FMA chains.
@@ -426,8 +434,8 @@ __device__ __forceinline__ void LowDot(Matrix a, const float* x, float* y, unsig
   constexpr int cols = kLowCols<Bits, Rows, Packed>, bytes = Packed ? 2 : 4;
   // A mixed grid shares its VGPR allocation with all other paths.
   // Use shorter slices there without changing any FMA dependency.
-  constexpr int slice = Compact ? (Rows%2 ? 1 : 2) : Rows > 6 ? 4 : cols == 4 && Rows % 2 == 0 ? 2 : Rows;
-  static_assert(Rows > 0 && Rows <= 32 && Rows % slice == 0);
+  constexpr int slice = Compact ? (Rows%2 ? 1 : 2) : Rows > 6 ? 4 : Rows >= 5 ? 2 : (cols == 4 && Rows % 2 == 0 ? 2 : Rows);
+  static_assert(Rows > 0 && Rows <= 32 && slice > 0 && slice <= 4);
   constexpr bool stream = Bits != 5 || Rows > 1;
   const unsigned k = a.k, lane = threadIdx.x & 31;
   const auto xr = StreamRsrc(reinterpret_cast<const uint32_t*>(x), rows * k * bytes);
@@ -471,9 +479,11 @@ __device__ __forceinline__ void LowDot(Matrix a, const float* x, float* y, unsig
         }
 #pragma unroll
         for (int c = 0; c < cols; ++c) {
-          const auto& p = parts[c];
-          auto& sum = sums[c][base + r];
-          sum = fmaf((p[0] + p[1]) + (p[2] + p[3]), scale[c], sum);
+          if (base + r < Rows) {
+            const auto& p = parts[c];
+            auto& sum = sums[c][base + r];
+            sum = fmaf((p[0] + p[1]) + (p[2] + p[3]), scale[c], sum);
+          }
         }
       }
     }

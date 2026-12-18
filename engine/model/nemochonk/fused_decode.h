@@ -53,7 +53,7 @@ __device__ __forceinline__ bool LowRange(unsigned& wave,Projection p,const float
   constexpr int cols=k::g64::kLowCols<Bits,Rows,Packed>;
   const unsigned row=wave*cols;
   if (row<unsigned(p.w.n)) {
-    k::g64::LowDot<Bits,Rows,Packed,Compact>(p.w,x,p.y,row,Rows<=4 ? Rows : rows,p.w.n,Round);
+    k::g64::LowDot<Bits,Rows,Packed,Compact>(p.w,x,p.y,row,Rows<=6 ? Rows : rows,p.w.n,Round);
     return true;
   }
   wave-=p.w.n/cols;
@@ -79,7 +79,7 @@ __device__ __forceinline__ bool Q8Range(unsigned& wave,Projection p,const float*
 template<int Rows,int Bits,int Down>
 __global__ void __launch_bounds__(k::linear::kNemoThreads) InputProjections(InputGrid p,int rows) {
   unsigned wave=blockIdx.x*k::linear::kWaves+threadIdx.x/32;
-  constexpr bool packed=Rows>4 && Bits==4 && Down==5;
+  constexpr bool packed=Rows>6 && Bits==4 && Down==5;
   if (LowRange<Rows,Bits,true,false,packed>(wave,p.main,p.x,rows)) return;
   if constexpr (Bits==4 && Down==5) {
     if (Q8Range<Rows,false,true>(wave,p.index,p.raw,rows)) return;
@@ -99,9 +99,11 @@ template<class Launch> inline void DecodeWidth(int rows,Launch launch) {
     case 2: launch.template operator()<2>(); break;
     case 3: launch.template operator()<3>(); break;
     case 4: launch.template operator()<4>(); break;
+    case 5: launch.template operator()<5>(); break;
+    case 6: launch.template operator()<6>(); break;
     default:
       // A buffer descriptor masks loads beyond the last complete row.
-      if (rows>=5 && rows<=8) launch.template operator()<8>();
+      if (rows>=7 && rows<=8) launch.template operator()<8>();
       else if (rows>=9 && rows<=kFusedRows) launch.template operator()<16>();
       else throw std::runtime_error("invalid fused decode width");
   }
@@ -111,7 +113,7 @@ template<class Launch> inline void DecodeWidth(int rows,Launch launch) {
 template<int Bits,int Down>
 inline void ProjectInput(InputGrid p,int rows) {
   DecodeWidth(rows,[&]<int R>() {
-    constexpr bool packed=R>4 && Bits==4 && Down==5;
+    constexpr bool packed=R>6 && Bits==4 && Down==5;
     constexpr int cols=k::g64::kLowCols<Bits,R,packed>, panel=R>=4 ? 2 : 1;
     constexpr int index=Down==4 ? cols : Bits==4 && R<=4 ? 1 : panel;
     const int waves=(p.main.w.n+p.key.w.n+p.value.w.n)/cols+p.index.w.n/index+
@@ -126,12 +128,13 @@ struct Routing {
   vector_ops::Router router;
   float* down;
 };
-template<bool Save,bool Batch,bool Tree=false>
+template<bool Save,bool Batch,bool Tree=false,bool Mapped=false>
 __global__ void __launch_bounds__(512) ScanRoute(int rows,k::GdpWeights w,k::GdpRows io,
                                                  k::GdpState state,k::GdpState saved,
-                                                 const k::GdpWindow* windows,int layer,Routing route,TreeFork fork) {
+                                                 const k::GdpWindow* windows,int layer,Routing route,TreeFork fork,
+                                                 k::GdpBankMap map={}) {
   if (blockIdx.x<k::kGdpHeads)
-    k::gdp_detail::scan_body<512,Save,Batch,Tree>(rows,w,io,state,Save ? saved : state,windows,layer,fork);
+    k::gdp_detail::scan_body<512,Save,Batch,Tree,Mapped>(rows,w,io,state,(Mapped || Save) ? saved : state,windows,layer,fork,map);
   else if (!blockIdx.y) RouteRow(route.router,route.down,blockIdx.x-k::kGdpHeads);
 }
 
@@ -175,7 +178,7 @@ template<int Rows,int Bits,bool Down>
 __global__ void __launch_bounds__(k::linear::kNemoThreads) ExpertProjection(ExpertGrid e,Projection p,const float* x,
                                                                           int rows,int groups) {
   if (blockIdx.y<unsigned(groups)) {
-    const int slots=(Rows>4 ? rows : Rows)*kTop;
+    const int slots=(Rows>6 ? rows : Rows)*kTop;
     using namespace k::linear;
     if constexpr (Rows>4) ExpertGroups<Down>(e,slots,groups);
     else if constexpr (Down) ExpertBody<kCold,4096,768,true,(Rows>1),true,2,true>(e.table,e.ids,e.x,e.y,false,slots);
@@ -203,14 +206,14 @@ template<int Rows,int Bits>
 __global__ void __launch_bounds__(k::linear::kNemoThreads) OutputPair(
     const float* x,Projection shared,const float* mixture,Projection up,int rows) {
   unsigned wave=blockIdx.x*k::linear::kWaves+threadIdx.x/32;
-  if (!LowRange<Rows,Bits,true,false,(Rows>4 && Bits==5)>(wave,shared,x,rows))
+  if (!LowRange<Rows,Bits,true,false,(Rows>6 && Bits==5)>(wave,shared,x,rows))
     Q8Range<Rows,false,true>(wave,up,mixture,rows);
 }
 
 template<int Bits>
 inline void ProjectPair(const float* x,Projection shared,const float* mixture,Projection up,int rows) {
   DecodeWidth(rows,[&]<int R>() {
-    const int waves=shared.w.n/k::g64::kLowCols<Bits,R,(R>4 && Bits==5)>+up.w.n/(R>4 ? 2 : 1);
+    const int waves=shared.w.n/k::g64::kLowCols<Bits,R,(R>6 && Bits==5)>+up.w.n/(R>4 ? 2 : 1);
     OutputPair<R,Bits><<<waves/k::linear::kWaves,k::linear::kNemoThreads>>>(x,shared,mixture,up,rows);
   });
 }
@@ -223,13 +226,13 @@ __global__ void __launch_bounds__((1024/k::g64::kLowCols<5,Rows>)) DenseActivate
   __shared__ float tile[Rows*32];
   const unsigned first=blockIdx.x*32;
   const unsigned col=first+(threadIdx.x/32)*k::g64::kLowCols<5,Rows>;
-  k::g64::LowDot<5,Rows,false,true>(w,x,tile,col,Rows<=4 ? Rows : rows,32,true,first);
+  k::g64::LowDot<5,Rows,false,true>(w,x,tile,col,Rows<=6 ? Rows : rows,32,true,first);
   __syncthreads();
   const int t=threadIdx.x;
-  if (t<(Rows<=4 ? Rows : rows)*32) {
+  if (t<(Rows<=6 ? Rows : rows)*32) {
     const int col=(t/32)*kDenseWidth+first+t%32;
     const auto bits=k::linear::InputValue<true>(tile,t,true);
-    if constexpr (Rows>4) k::g64::StoreDecodeBits(reinterpret_cast<uint16_t*>(out),col,bits);
+    if constexpr (Rows>6) k::g64::StoreDecodeBits(reinterpret_cast<uint16_t*>(out),col,bits);
     else out[col]=k::format::Expand(bits);
   }
 }
@@ -294,49 +297,25 @@ __global__ void __launch_bounds__(256) WideGdp(WideFinish finish,k::WideWrite w)
     });
 }
 
-// All projection blocks publish their outputs before announcing arrival.
-// The final block (not necessarily the highest ID) performs the next wide
-// read. Nobody spins or waits for unscheduled work. Arrival order cannot
-// affect the 256-thread RMS tree; each row still owns exactly eight waves.
-template<int Rows,bool Routed>
-__global__ void __launch_bounds__(256*Rows) OutputWide(
-    const float* x,Projection shared,const float* mixture,Projection up,WideFinish finish) {
-  const unsigned tid=threadIdx.x+256*threadIdx.y;
-  unsigned wave=blockIdx.x*(8*Rows)+tid/32;
-  if (!LowRange<Rows,5,true,true>(wave,shared,x) && Routed) Q8Range<Rows,false,true>(wave,up,mixture);
-  __shared__ bool last;
-  __threadfence();
-  __syncthreads();
-  if (!tid) {
-    last=__hip_atomic_fetch_add(finish.done,1u,__ATOMIC_ACQ_REL,__HIP_MEMORY_SCOPE_AGENT)==gridDim.x-1;
-    if (last) __hip_atomic_store(finish.done,0u,__ATOMIC_RELAXED,__HIP_MEMORY_SCOPE_AGENT);
-  }
-  __syncthreads();
-  if (!last) return;
-  __atomic_thread_fence(__ATOMIC_ACQUIRE);
-  const k::WideWrite w{shared.y,up.y,nullptr,nullptr};
-  auto store=[](int,float* y,size_t i,float v) { y[i]=v; };
-  if (finish.second.output)
-    k::gdp_detail::WideBody<true,Routed,false,Rows>(finish.streams,finish.first,finish.second,w,finish.factors,store);
-  else k::gdp_detail::WideBody<false,Routed,false,Rows>(finish.streams,finish.first,finish.second,w,finish.factors,store);
-}
-
 template<bool Routed=true>
 inline void ProjectWide(const float* x,Projection shared,const float* mixture,Projection up,int rows,WideFinish finish) {
   DecodeWidth(rows,[&]<int R>() {
-    if constexpr (R<=4) {
-      constexpr int waves=kWidth/k::g64::kLowCols<5,R>+(Routed ? kWidth : 0);
-      static_assert(waves%(8*R)==0);
-      OutputWide<R,Routed><<<waves/(8*R),dim3(256,R)>>>(x,shared,mixture,up,finish);
-    } else {
-      // More than four RMS trees cannot fit in the last workgroup.
-      constexpr int waves=kWidth/k::g64::kLowCols<5,R,true>+(Routed ? kWidth/2 : 0);
+    constexpr bool packed=R>6;
+    if constexpr (Routed) {
+      constexpr int waves=kWidth/k::g64::kLowCols<5,R,packed>+kWidth/(R>4 ? 2 : 1);
       OutputPair<R,5><<<waves/k::linear::kWaves,k::linear::kNemoThreads>>>(x,shared,mixture,up,rows);
-      HIP_OK(hipGetLastError());
-      const k::WideWrite w{shared.y,up.y,nullptr,nullptr};
-      if (finish.second.output) WideGdp<Routed,true><<<rows,256>>>(finish,w);
-      else WideGdp<Routed,false><<<rows,256>>>(finish,w);
+    } else if constexpr (packed) {
+      constexpr int waves=kWidth/k::g64::kLowCols<5,R,true>;
+      OutputPair<R,5><<<waves/k::linear::kWaves,k::linear::kNemoThreads>>>(x,shared,nullptr,{},rows);
+    } else {
+      constexpr int waves=kWidth/k::g64::kLowCols<5,R,false>;
+      k::g64::LowDecode<5,R,true><<<waves/k::linear::kWaves,k::linear::kNemoThreads>>>(shared.w,x,shared.y);
     }
+    HIP_OK(hipGetLastError());
+    if constexpr (!packed) finish.packed=nullptr;
+    const k::WideWrite w{shared.y,up.y,nullptr,nullptr};
+    if (finish.second.output) WideGdp<Routed,true><<<rows,256>>>(finish,w);
+    else WideGdp<Routed,false><<<rows,256>>>(finish,w);
   });
 }
 }  // namespace crucible::nemochonk::gpu

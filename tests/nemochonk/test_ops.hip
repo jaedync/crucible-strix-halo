@@ -114,7 +114,7 @@ struct DecodeProbe {
 };
 
 const float* PackWideInput(fixture::Buffer<float>& work,const float* x,int count,int m) {
-  if (m<=4) return x;
+  if (m<=6) return x;
   kernels::g64::PackDecode<<<(count+2047)/2048,256>>>(x,reinterpret_cast<uint32_t*>(work.ptr),count);
   check(hipGetLastError());
   return work.ptr;
@@ -204,8 +204,8 @@ void CheckDenseAndEmbed() {
     kernels::linear::InputKernel<true><<<m*kDenseWidth/256,256>>>(dense.expected.ptr,dense.expected.ptr,m*kDenseWidth,true);
     gpu::DenseInput(dense.w,x.ptr,dense.actual.ptr,m);
     PackWideInput(work,dense.expected.ptr,m*kDenseWidth,m);
-    auto a=dense.actual.Get(),b=m>4 ? work.Get() : dense.expected.Get();
-    if (std::memcmp(a.data(),b.data(),m*kDenseWidth*(m>4 ? sizeof(uint16_t) : sizeof(float))))
+    auto a=dense.actual.Get(),b=m>6 ? work.Get() : dense.expected.Get();
+    if (std::memcmp(a.data(),b.data(),m*kDenseWidth*(m>6 ? sizeof(uint16_t) : sizeof(float))))
       throw std::runtime_error("dense W1 pack differs");
   }
 }

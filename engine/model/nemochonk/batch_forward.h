@@ -26,7 +26,7 @@ inline void Network::RunRecurrent(kernels::GdpRows io,kernels::GdpWeights weight
   // complete interval for one head, including every tentative GDP state.
   const dim3 grid(kernels::kGdpHeads,pass_->sequences);
   auto launch=[&]<bool Save>() {
-    kernels::gdp_detail::scan<512,Save,true><<<grid,512>>>(0,weights,io,{}, {},DevicePass()->gdp,layer);
+    kernels::gdp_detail::scan<512,Save,true,false,true><<<grid,512>>>(0,weights,io,{}, {},DevicePass()->gdp,layer);
     HIP_OK(hipGetLastError());
   };
   if (pass_->verify) launch.template operator()<true>();
@@ -156,7 +156,10 @@ inline void Network::CommitBatch(std::span<const DecodeRow> rows,const gpu::Wind
   for (size_t i=0;i<rows.size();++i) {
     const auto& w=windows[i];
     auto& s=*slots_[rows[i].slot];
-    if (w.count>1) gpu::Accept(s.live.Data(),s.saved.Data(),w.kept);
+    if (w.count>1) {
+      if (exact_) gpu::Accept(s.live.Data(),s.saved.Data(),w.kept);
+      else s.gdp_map.Commit(w.kept);
+    }
     const int last=w.first+w.kept-1;
     Buffer::Copy(s.Anchor(),a_->hidden+last*kWidth,kWidth*sizeof(float));
     if (!exact_) {
@@ -203,6 +206,7 @@ inline void Network::VerifyTree(int pos,TreeWindow window,const AcceptRows& acce
   } catch (...) {
     fork_={};
     verifying_=false;
+    gdp_mapped_verify_=false;
     logit_rows_=0;
     throw;
   }
@@ -256,8 +260,9 @@ inline void Network::DecodeBatch(std::span<const DecodeRow> rows,const AcceptRow
     auto& s=*slots_[r.slot];
     w.first=p.count;
     p.verify|=w.count>1;
+    if (exact_) MaterializeLive(s);
     p.gdp[p.sequences++]={reinterpret_cast<float*>(s.live.Data()),reinterpret_cast<float*>(s.saved.Data()),
-                          w.first,w.count};
+                          w.first,w.count,s.gdp_map};
     for (int j=0;j<w.count;++j) {
       for (int l=0;l<kDsa;++l) p.attention[l].Add(s.kv[l],r.pos+j);
       p.Append(w.input[j],r.pos+j,s.race);

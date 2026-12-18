@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <type_traits>
 #include <algorithm>
+#include <stdexcept>
 
 namespace crucible::nemochonk::kernels {
 
@@ -21,8 +22,48 @@ inline constexpr int kGdpInput = kGdpChannels + kGdpOutput;
 inline constexpr int kGdpLogits = 96;
 inline constexpr int kGdpMatrix = kGdpHeads * 64 * 128;
 inline constexpr int kGdpWindowRows = 8;
+inline constexpr size_t kGdpLiveFloats = kGdpMatrix + 3 * kGdpChannels;
 inline constexpr size_t kGdpWindowFloats = kGdpWindowRows*kGdpMatrix + (kGdpWindowRows+2)*kGdpChannels;
 inline constexpr int kWideWidth = 3072;
+
+// Zero-copy indirection over the existing live (1 matrix + 3 history) and
+// snapshot (8 matrices + 10 history) banks. Live slots never overlap the
+// snapshot targets of the next verify pass, so cancellation keeps them intact.
+struct GdpBankMap {
+  int8_t live_mat = kGdpWindowRows;
+  int8_t live_hist[3] = {kGdpWindowRows + 2, kGdpWindowRows + 3, kGdpWindowRows + 4};
+  int8_t snap_hist[kGdpWindowRows + 2] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9};
+  uint8_t pad[2] = {};
+
+  __host__ __device__ bool Canonical() const {
+    return live_mat == kGdpWindowRows && live_hist[0] == kGdpWindowRows + 2 &&
+           live_hist[1] == kGdpWindowRows + 3 && live_hist[2] == kGdpWindowRows + 4;
+  }
+  __host__ __device__ int PhysMat(int t) const { return t == live_mat ? kGdpWindowRows : t; }
+  void Reset() {
+    live_mat = kGdpWindowRows;
+    live_hist[0] = kGdpWindowRows + 2;
+    live_hist[1] = kGdpWindowRows + 3;
+    live_hist[2] = kGdpWindowRows + 4;
+    for (int i = 0; i < kGdpWindowRows + 2; ++i) snap_hist[i] = int8_t(i);
+  }
+  void Commit(int kept, int last = -1) {
+    const int depth = kept - 1;
+    const int row = last < 0 ? depth : last;
+    if (depth < 0 || depth >= kGdpWindowRows || row < 0 || row >= kGdpWindowRows) {
+      throw std::out_of_range("GdpBankMap::Commit: invalid kept/last bounds");
+    }
+    live_mat = int8_t(PhysMat(row));
+    const int8_t h0 = snap_hist[depth], h1 = snap_hist[depth + 1], h2 = snap_hist[row + 2];
+    live_hist[0] = h0;
+    live_hist[1] = h1;
+    live_hist[2] = h2;
+    int k = 0;
+    for (int i = 0; i < kGdpWindowRows + 5; ++i) {
+      if (i != h0 && i != h1 && i != h2) snap_hist[k++] = int8_t(i);
+    }
+  }
+};
 
 struct GdpWeights {
   const uint16_t* conv;    // [16896,4], stacked Q, K, V filters, oldest tap first
@@ -56,6 +97,7 @@ struct GdpState {
 struct GdpWindow {
   float *live, *saved;
   int first, count;
+  GdpBankMap map{};
 };
 
 struct WideFactors { float values[4][3]; };
@@ -131,12 +173,15 @@ struct Filter {
   uint32_t w01, w23;
 
   __device__ __forceinline__ void load(GdpWeights w, const float* history, int c) {
+    load_rows(w, history, history + kGdpChannels, history + 2 * kGdpChannels, c);
+  }
+  __device__ __forceinline__ void load_rows(GdpWeights w, const float* h0, const float* h1, const float* h2, int c) {
     auto weights = __builtin_amdgcn_raw_buffer_load_b64(buffer(w.conv, kGdpChannels * 8), c * 8, 0, 6);
     w01 = weights[0];
     w23 = weights[1];
-    oldest = history[c];
-    middle = history[kGdpChannels + c];
-    latest = history[2 * kGdpChannels + c];
+    oldest = h0[c];
+    middle = h1[c];
+    latest = h2[c];
   }
   __device__ __forceinline__ float next(float raw) {
     float x = oldest * gdp_lo(w01);
@@ -149,9 +194,12 @@ struct Filter {
     return silu(x);
   }
   __device__ __forceinline__ void save(float* history, int c) const {
-    history[c] = oldest;
-    history[kGdpChannels + c] = middle;
-    history[2 * kGdpChannels + c] = latest;
+    save_rows(history, history + kGdpChannels, history + 2 * kGdpChannels, c);
+  }
+  __device__ __forceinline__ void save_rows(float* h0, float* h1, float* h2, int c) const {
+    h0[c] = oldest;
+    h1[c] = middle;
+    h2[c] = latest;
   }
 };
 
@@ -162,15 +210,28 @@ struct Head {
   float readout[kValue];
 };
 
+__device__ __forceinline__ float* bank_mat(float* live, float* saved, int layer, int idx) {
+  return idx == kGdpWindowRows ? live + size_t(layer) * kGdpLiveFloats
+                               : saved + size_t(layer) * kGdpWindowFloats + size_t(idx) * kGdpMatrix;
+}
+__device__ __forceinline__ float* bank_hist(float* live, float* saved, int layer, int idx) {
+  return idx >= kGdpWindowRows + 2
+             ? live + size_t(layer) * kGdpLiveFloats + kGdpMatrix + size_t(idx - (kGdpWindowRows + 2)) * kGdpChannels
+             : saved + size_t(layer) * kGdpWindowFloats + size_t(kGdpWindowRows) * kGdpMatrix +
+                   size_t(idx) * kGdpChannels;
+}
+
 // A block owns the entire head for a chunk. The matrix stays in VGPRs.
 // Four waves prepare Q and K. The next 48 lanes prepare V. Wave 6 gates
 // and normalizes the result. Wave 7 prepares the scalar recurrence factors.
 // All waves participate in every update and readout.
-template <int Threads, bool Snapshots, bool Batched=false, bool Tree=false>
+template <int Threads, bool Snapshots, bool Batched=false, bool Tree=false, bool Mapped=false>
 __device__ __forceinline__ void scan_body(int rows, GdpWeights weights, GdpRows io,
                                                 GdpState initial, GdpState dest,
-                                                const GdpWindow* windows=nullptr, int layer=0, TreeFork fork={}) {
+                                                const GdpWindow* windows=nullptr, int layer=0, TreeFork fork={},
+                                                GdpBankMap map={}) {
   static_assert(!Tree || (Snapshots && !Batched && kGdpWindowRows>=TreeRows(kTreeDepth)));
+  float *live_base = nullptr, *saved_base = nullptr;
   if constexpr (Batched) {
     const auto w = windows[blockIdx.y];
     const int f=w.first;
@@ -184,25 +245,36 @@ __device__ __forceinline__ void scan_body(int rows, GdpWeights weights, GdpRows 
       io.gate += f*kGdpOutput;
       io.beta += f*kGdpHeads*kSteps;
     }
-    auto* live=w.live+layer*(kGdpMatrix+3*kGdpChannels);
-    initial={live,live+kGdpMatrix};
-    if constexpr (Snapshots) {
-      auto* saved=w.saved+layer*kGdpWindowFloats;
-      // A sibling without a draft can publish its one row in place.
-      dest=rows==1 ? initial : GdpState{saved,saved+kGdpWindowRows*kGdpMatrix};
-    } else dest=initial;
+    if constexpr (Mapped) {
+      live_base = w.live;
+      saved_base = w.saved;
+      map = w.map;
+    } else {
+      auto* live=w.live+layer*(kGdpMatrix+3*kGdpChannels);
+      initial={live,live+kGdpMatrix};
+      if constexpr (Snapshots) {
+        auto* saved=w.saved+layer*kGdpWindowFloats;
+        // A sibling without a draft can publish its one row in place.
+        dest=rows==1 ? initial : GdpState{saved,saved+kGdpWindowRows*kGdpMatrix};
+      } else dest=initial;
+    }
+  } else if constexpr (Mapped) {
+    live_base = initial.matrix;
+    saved_base = dest.matrix;
   }
+  const bool in_place = !Snapshots || (Batched && rows == 1);
   static_assert(Threads == 256 || Threads == 512);
   constexpr int values = kValue / (Threads / 32);
   __shared__ Head head;
   const int h = blockIdx.x, tid = threadIdx.x, wave = tid / 32, lane = tid % 32;
   const int v0 = wave * values;
   const int base = (h * kValue + v0) * kKey + lane;
+  const float* init_mat = Mapped ? bank_mat(live_base, saved_base, layer, map.live_mat) : initial.matrix;
   float state[values][4];
 #pragma unroll
   for (int v = 0; v < values; ++v)
 #pragma unroll
-    for (int i = 0; i < 4; ++i) state[v][i] = initial.matrix[base + v * kKey + i * 32];
+    for (int i = 0; i < 4; ++i) state[v][i] = init_mat[base + v * kKey + i * 32];
 
   // The head owns 704 channels. Each of the first 176 threads filters four.
   const int first = wave == 0 ? h * kKey + lane
@@ -211,8 +283,16 @@ __device__ __forceinline__ void scan_body(int rows, GdpWeights weights, GdpRows 
   const int stride = wave < 4 ? 32 : 48;
   Filter filters[4];
   if (tid < 176) {
+    if constexpr (Mapped) {
+      const float* h0 = bank_hist(live_base, saved_base, layer, map.live_hist[0]);
+      const float* h1 = bank_hist(live_base, saved_base, layer, map.live_hist[1]);
+      const float* h2 = bank_hist(live_base, saved_base, layer, map.live_hist[2]);
 #pragma unroll
-    for (int i = 0; i < 4; ++i) filters[i].load(weights, initial.history, first + i * stride);
+      for (int i = 0; i < 4; ++i) filters[i].load_rows(weights, h0, h1, h2, first + i * stride);
+    } else {
+#pragma unroll
+      for (int i = 0; i < 4; ++i) filters[i].load(weights, initial.history, first + i * stride);
+    }
   }
   const int pair = h * kValue + lane * 2;
   uint32_t norm = 0;
@@ -230,14 +310,23 @@ __device__ __forceinline__ void scan_body(int rows, GdpWeights weights, GdpRows 
     if constexpr (Tree) {
       if (t>=fork.leaf) {
         const int parent=fork.Parent(t);
-        const float* src=dest.matrix+parent*kGdpMatrix+base;
+        const float* src = (Mapped ? bank_mat(live_base, saved_base, layer, map.PhysMat(parent))
+                                   : dest.matrix + parent * kGdpMatrix) + base;
 #pragma unroll
         for (int v=0;v<values;++v)
 #pragma unroll
           for (int i=0;i<4;++i) state[v][i]=src[v*kKey+i*32];
         if (tid<176) {
+          if constexpr (Mapped) {
+            const float* h0 = bank_hist(live_base, saved_base, layer, map.snap_hist[parent]);
+            const float* h1 = bank_hist(live_base, saved_base, layer, map.snap_hist[parent + 1]);
+            const float* h2 = bank_hist(live_base, saved_base, layer, map.snap_hist[parent + 2]);
 #pragma unroll
-          for (int i=0;i<4;++i) filters[i].load(weights,dest.history+parent*kGdpChannels,first+i*stride);
+            for (int i=0;i<4;++i) filters[i].load_rows(weights, h0, h1, h2, first+i*stride);
+          } else {
+#pragma unroll
+            for (int i=0;i<4;++i) filters[i].load(weights,dest.history+parent*kGdpChannels,first+i*stride);
+          }
         }
       }
     }
@@ -259,6 +348,20 @@ __device__ __forceinline__ void scan_body(int rows, GdpWeights weights, GdpRows 
     }
     if (tid < 176) {
       float a[4];
+      float *sh0 = nullptr, *sh1 = nullptr, *sh2 = nullptr;
+      if constexpr (Mapped && Snapshots) {
+        if (in_place) {
+          sh0 = bank_hist(live_base, saved_base, layer, map.live_hist[0]);
+          sh1 = bank_hist(live_base, saved_base, layer, map.live_hist[1]);
+          sh2 = bank_hist(live_base, saved_base, layer, map.live_hist[2]);
+        } else if (t == 0) {
+          sh0 = bank_hist(live_base, saved_base, layer, map.snap_hist[0]);
+          sh1 = bank_hist(live_base, saved_base, layer, map.snap_hist[1]);
+          sh2 = bank_hist(live_base, saved_base, layer, map.snap_hist[2]);
+        } else {
+          sh2 = bank_hist(live_base, saved_base, layer, map.snap_hist[t + 2]);
+        }
+      }
 #pragma unroll
       for (int i = 0; i < 4; ++i) {
         const int c = first + i * stride;
@@ -271,8 +374,13 @@ __device__ __forceinline__ void scan_body(int rows, GdpWeights weights, GdpRows 
         if constexpr (Snapshots) {
           // Store each new input once, in physical row order. A leaf
           // shares the other two history rows with its parent.
-          if (t == 0) filters[i].save(dest.history, c);
-          else dest.history[(t + 2) * kGdpChannels + c] = filters[i].latest;
+          if constexpr (Mapped) {
+            if (in_place || t == 0) filters[i].save_rows(sh0, sh1, sh2, c);
+            else sh2[c] = filters[i].latest;
+          } else {
+            if (t == 0) filters[i].save(dest.history, c);
+            else dest.history[(t + 2) * kGdpChannels + c] = filters[i].latest;
+          }
         }
       }
       if (wave < 4) {
@@ -313,7 +421,8 @@ __device__ __forceinline__ void scan_body(int rows, GdpWeights weights, GdpRows 
       if (lane == 0) head.readout[v0 + v] = io.native ? format::Expand(format::Bfloat(y)) : y;
     }
     if (Snapshots || t + 1 == rows) {
-      float* dst = dest.matrix + (Snapshots ? t * kGdpMatrix : 0) + base;
+      float* dst = (Mapped ? bank_mat(live_base, saved_base, layer, in_place ? map.live_mat : map.PhysMat(t))
+                           : dest.matrix + (Snapshots ? t * kGdpMatrix : 0)) + base;
 #pragma unroll
       for (int v = 0; v < values; ++v)
 #pragma unroll
@@ -334,17 +443,26 @@ __device__ __forceinline__ void scan_body(int rows, GdpWeights weights, GdpRows 
   }
   if constexpr (!Snapshots) {
     if (tid < 176) {
+      if constexpr (Mapped) {
+        float* h0 = bank_hist(live_base, saved_base, layer, map.live_hist[0]);
+        float* h1 = bank_hist(live_base, saved_base, layer, map.live_hist[1]);
+        float* h2 = bank_hist(live_base, saved_base, layer, map.live_hist[2]);
 #pragma unroll
-      for (int i = 0; i < 4; ++i) filters[i].save(dest.history, first + i * stride);
+        for (int i = 0; i < 4; ++i) filters[i].save_rows(h0, h1, h2, first + i * stride);
+      } else {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) filters[i].save(dest.history, first + i * stride);
+      }
     }
   }
 }
 
-template <int Threads, bool Snapshots, bool Batched=false, bool Tree=false>
+template <int Threads, bool Snapshots, bool Batched=false, bool Tree=false, bool Mapped=false>
 __global__ void __launch_bounds__(Threads) scan(int rows, GdpWeights weights, GdpRows io,
                                                 GdpState initial, GdpState dest,
-                                                const GdpWindow* windows=nullptr, int layer=0, TreeFork fork={}) {
-  scan_body<Threads,Snapshots,Batched,Tree>(rows,weights,io,initial,dest,windows,layer,fork);
+                                                const GdpWindow* windows=nullptr, int layer=0, TreeFork fork={},
+                                                GdpBankMap map={}) {
+  scan_body<Threads,Snapshots,Batched,Tree,Mapped>(rows,weights,io,initial,dest,windows,layer,fork,map);
 }
 
 // Each thread handles adjacent pairs for coalesced BF16 norm reads. A write
