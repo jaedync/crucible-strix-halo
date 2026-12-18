@@ -172,18 +172,21 @@ __global__ void Concat(float* dst, const float* embeddings, const float* hidden)
 
 // Each layer owns disjoint matrix and history ranges. The selected history
 // begins two rows before the last input of the accepted window.
-__global__ void AcceptPrefix(float* live, const float* snapshots, int last) {
+__global__ void AcceptPrefix(float* live, const float* snapshots, int depth, int last) {
   constexpr int matrix = k::kGdpMatrix, words = matrix + 3*k::kGdpChannels;
   int i = blockIdx.x*blockDim.x+threadIdx.x;
   const float* layer = snapshots+blockIdx.y*kSnapshotFloats;
-  int offset = i<matrix ? last*matrix : (kLookupRows-1)*matrix + last*k::kGdpChannels;
+  // The first two history rows belong to the parent. Only the matrix
+  // and the new input come from the selected physical row.
+  const int history=i<matrix+2*k::kGdpChannels ? depth : last;
+  int offset = i<matrix ? last*matrix : (kLookupRows-1)*matrix + history*k::kGdpChannels;
   if (i<words) live[blockIdx.y*words+i] = layer[offset+i];
 }
 
-inline void Accept(uint8_t* state, const uint8_t* snapshots, int kept) {
+inline void Accept(uint8_t* state, const uint8_t* snapshots, int kept, int last=-1) {
   constexpr int words = k::kGdpMatrix + 3*k::kGdpChannels;
   AcceptPrefix<<<dim3((words+255)/256,kGdp),256>>>(reinterpret_cast<float*>(state),
-      reinterpret_cast<const float*>(snapshots),kept-1);
+      reinterpret_cast<const float*>(snapshots),kept-1,last<0 ? kept-1 : last);
 }
 
 inline k::GdpState State(uint8_t* base, int layer, bool snapshot) {
@@ -267,8 +270,9 @@ __global__ void TreeIds(int* ids,int count,int pos,TreeFork fork) {
 // Sparse selection skips nonfinite scores before the cutoff and compacts
 // in position order. Mask the other branch before either operation.
 __global__ void MaskSiblings(float* scores,int context,int pos,TreeFork fork) {
-  const int j=fork.parent+1+threadIdx.x;
-  if (j<fork.leaf) scores[fork.leaf*context+pos+j]=-INFINITY;
+  const int row=fork.leaf+blockIdx.x;
+  const int j=fork.Parent(row)+1+threadIdx.x;
+  if (j<row) scores[row*context+pos+j]=-INFINITY;
 }
 
 class Cache {
@@ -307,7 +311,7 @@ class Cache {
     else HIP_OK(k::launch_dsa_pack_index(iq,ik,iw,a->queries,Pages(),m,pos,nullptr));
     // Keep the reduction identical across verify widths. Limit temporary
     // scores at 1M to eight queries, independent of the prefill chunk size.
-    const bool panel = !exact && (prefill || m>kMaxVerify);
+    const bool panel = !exact && (prefill || m>kLookupRows);
     const int splits = panel ? 2 : AttentionScratch::kSplits;
     const int limit = std::min(AttentionScratch::kScoreCount/context,8*AttentionScratch::kSplits/splits);
     // Split on absolute positions, not pass size. Appending to a restored
@@ -325,12 +329,12 @@ class Cache {
       const int boundary=tiled ? end : r<first ? std::min(m,first) : m;
       k::DsaBatch batch{std::min(limit,boundary-r),context,pos+r};
       if (fork.Branched()) {
-        // A four-row tree always fits in a single score batch, even at 1M.
+        // An eight-row tree fits in a single score batch, even at 1M.
         Require(!draft && !panel && batch.queries==m,"invalid tree attention pass");
         if (context<=k::kDsaTopK) TreeIds<<<dim3((count+255)/256,m),256>>>(a->ids,count,pos,fork);
         else {
           HIP_OK(k::launch_dsa_index_scores(a->queries,Pages(),a->scores,batch,nullptr));
-          MaskSiblings<<<1,32>>>(a->scores,context,pos,fork);
+          MaskSiblings<<<m-fork.leaf,32>>>(a->scores,context,pos,fork);
           HIP_OK(k::launch_dsa_select(a->scores,a->ids,batch,count,nullptr));
         }
       } else if (context<=k::kDsaTopK) {

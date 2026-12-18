@@ -245,7 +245,15 @@ static void Experts(bool down) {
   // projections. Include the subnormal scale and the last scale in a row.
   for (size_t i=0;i<exponents.size();i+=113) exponents[i]=i%2 ? 0 : 109;
   exponents.back()=125;
-  if (down) std::fill_n(exponents.begin()+16,16,122);
+  if (down) {
+    std::fill_n(exponents.begin()+16,16,122);
+    // Force different even and odd exponents in every escape position.
+    // Alternate raw and packed runs across a complete W2 row.
+    for (int i=0;i<128;++i) exponents[128+i]=i/16%2 ? 119+i%4 : 109+i%16;
+  } else {
+    // Cross both boundaries of the two W1 scale words with distinct escapes.
+    for (int i=0;i<48;++i) exponents[24+i]=i/12%3 ? 119+i%4 : 109+i%12;
+  }
   const auto codes=down ? expert_scales::Pack<true>(exponents) : expert_scales::Pack<false>(exponents);
   Buffer<uint32_t> encoded(codes);
   Buffer<uint8_t> w(raw), s(exponents), zero(std::vector<uint8_t>(raw.size()));

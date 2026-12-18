@@ -18,7 +18,8 @@ inline void Network::FinishDense(const DenseWeights& w,int m,size_t layer) {
     if (extra.read) second={extra.read,extra.norm,a_->shortcut};
   }
   gpu::ProjectWide<false>(a_->mid,{w.w2.q8,a_->update},nullptr,{},m,
-      {a_->streams,{first.read,first.norm,last ? a_->hidden : a_->x},second,wide_[layer],&a_->gpu.output_done});
+      {a_->streams,{first.read,first.norm,last ? a_->hidden : a_->x},second,wide_[layer],&a_->gpu.output_done,
+       last ? nullptr : reinterpret_cast<uint16_t*>(a_->gpu.prepared)});
 }
 
 // A shortcut reads the same streams as GDP (or DSA), before the
@@ -27,8 +28,10 @@ inline void Network::FinishDense(const DenseWeights& w,int m,size_t layer) {
 // share a dispatch. The next wide read remains a kernel boundary.
 inline void Network::DecodeGdp(const RecurrentWeights& w,int m,int layer,const ExpertWeights* next) {
   // Unlike the prompt layout, decay/beta and routing are live together.
-  static_assert(std::size_t(gpu::kMaxVerify)*kernels::kGdpLogits<=kExactChunk*72);
-  gpu::InputGrid grid{a_->x,a_->x,a_->shortcut,{w.input,a_->expert_mid},{},{},{w.logits,a_->beta},{},{}};
+  static_assert(std::size_t(gpu::kFusedRows)*kernels::kGdpLogits<=kExactChunk*72);
+  static_assert(kPattern.find("MM")==std::string_view::npos && kPattern.find("*M")==std::string_view::npos);
+  const auto* input=m>4 ? a_->gpu.prepared : a_->x;
+  gpu::InputGrid grid{input,a_->x,a_->shortcut,{w.input,a_->expert_mid},{},{},{w.logits,a_->beta},{},{}};
   if (next) {
     grid.gate={next->gate.q8,a_->routing};
     grid.down={next->down.q8,a_->down};
@@ -42,7 +45,7 @@ inline void Network::DecodeGdp(const RecurrentWeights& w,int m,int layer,const E
     if (pass_) RunRecurrent(io,w.params,layer);
     else if (fork_.Branched()) {
       kernels::gdp_detail::scan<512,true,false,true><<<kernels::kGdpHeads,512>>>(
-          m,w.params,io,state,saved,nullptr,0,fork_.parent);
+          m,w.params,io,state,saved,nullptr,0,fork_);
       HIP_OK(hipGetLastError());
     }
     else if (verifying_) HIP_OK(kernels::LaunchGdpDecode(nullptr,m,w.params,io,state,saved));
@@ -53,7 +56,7 @@ inline void Network::DecodeGdp(const RecurrentWeights& w,int m,int layer,const E
   const dim3 blocks(kernels::kGdpHeads+m,pass_ ? pass_->sequences : 1);
   auto launch=[&]<bool Batch,bool Save,bool Tree=false>() {
     gpu::ScanRoute<Save,Batch,Tree><<<blocks,512>>>(m,w.params,io,state,saved,
-                                              Batch ? DevicePass()->gdp : nullptr,layer,route,fork_.parent);
+                                              Batch ? DevicePass()->gdp : nullptr,layer,route,fork_);
     HIP_OK(hipGetLastError());
   };
   if (pass_) {
@@ -62,18 +65,21 @@ inline void Network::DecodeGdp(const RecurrentWeights& w,int m,int layer,const E
   } else if (fork_.Branched()) launch.template operator()<false,true,true>();
   else if (verifying_) launch.template operator()<false,true>();
   else launch.template operator()<false,false>();
-  gpu::ProjectExperts<6,false>({next->table,a_->indices,a_->down,a_->expert_mid},
+  gpu::ProjectExperts<6,false>({next->table,a_->indices,a_->down,a_->expert_mid,&a_->gpu},
                                {w.out.q8,a_->update},a_->heads,m);
 }
 
 template<int Bits> inline void Network::DecodeMixture(const ExpertWeights& w,int m,size_t layer) {
   // The ordinary shared and routed W1 outputs alias each other. DSA keys
   // are already cached, so reuse their space for the shared activation.
-  static_assert(gpu::kMaxVerify*kInner<=kExactChunk*9216);
+  static_assert(gpu::kFusedRows*kInner<=kExactChunk*9216);
   auto* shared=a_->k;
-  gpu::ProjectExperts<Bits,true>({w.table,a_->indices,a_->expert_mid,a_->gpu.expert_out},
+  gpu::ProjectExperts<Bits,true>({w.table,a_->indices,a_->expert_mid,a_->gpu.expert_out,&a_->gpu},
                               {w.shared.w1.q8,shared},a_->x,m);
-  gpu::MixAndNormalize(a_->mixture,a_->gpu.expert_out,a_->weights,w.norm,m,shared);
+  // W2 has consumed the routed W1 activation. Its storage can now
+  // hold the packed shared W1 activation without an in-place transpose.
+  auto* packed=Bits==5 && m>4 ? reinterpret_cast<uint16_t*>(a_->mid) : nullptr;
+  gpu::MixAndNormalize(a_->mixture,a_->gpu.expert_out,a_->weights,w.norm,m,shared,packed);
   if constexpr (Bits==4) {
     gpu::ProjectPair<Bits>(shared,{w.shared.w2.q8,a_->update},a_->mixture,{w.up.q8,a_->routed},m);
   } else {
@@ -86,8 +92,9 @@ template<int Bits> inline void Network::DecodeMixture(const ExpertWeights& w,int
     kernels::WideRead first{next.first.read,next.first.norm,a_->x};
     kernels::WideRead second{};
     if (next.shortcut.read) second={next.shortcut.read,next.shortcut.norm,a_->shortcut};
-    gpu::ProjectWide(shared,{w.shared.w2.q8,a_->update},a_->mixture,{w.up.q8,a_->routed},m,
-                     {a_->streams,first,second,wide_[layer],&a_->gpu.output_done});
+    gpu::ProjectWide(packed ? a_->mid : shared,{w.shared.w2.q8,a_->update},a_->mixture,{w.up.q8,a_->routed},m,
+                     {a_->streams,first,second,wide_[layer],&a_->gpu.output_done,
+                      reinterpret_cast<uint16_t*>(a_->gpu.prepared)});
   }
 }
 

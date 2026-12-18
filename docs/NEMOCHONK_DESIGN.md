@@ -113,28 +113,33 @@ The routed activation rounds the clamp to BF16 before the square. Dense and shar
 Accumulate the two target updates in FP32 before the wide write. For MTP, round the combined update to BF16.
 Native RMS rounds the normalized vector to BF16 before gain. Wide RMS applies the gain before that rounding.
 
-The three draft steps reuse `mtp_layers.0.` with a single residual stream. The embedding and output head belong to the target.
+All draft steps reuse `mtp_layers.0.` with a single residual stream. The embedding and output head belong to the target.
 Project `[RMS_e(embedding[t+1]), RMS_h(hidden[t])]` in that order. Use the final normalized target hidden state for the first step.
 Add sparse attention on the normalized input. Add the shortcut MoE and shared FFN. Apply `mtp_norm` before feedback and logits.
 Use BF16 for draft KV and FP8 for its index. Commit only tokens from the target distribution.
 On rejection, the GPU commits the GDP snapshot at the last accepted input. The CPU restores its saved GDP bytes and replays those inputs.
 The committed length limits KV visibility.
 
-The server uses MTP-3 by default. Use `--mtp-window 0` at startup or send `"spec": 0` in a request to disable it.
-MTP-3 sets an upper bound. In one slot, a linear draft needs a lead of 2 to continue.
+The server defaults to MTP-5 for greedy requests in one slot and MTP-3 for sampled requests or multiple slots.
+Use `--mtp-window 0` at startup or send `"spec": 0` in a request to disable it.
+`spec` sets an upper bound on the chain length. In one slot, a linear draft needs a lead of 2 to continue.
 The third linear proposal requires a lead of at least 3 on both previous decisions.
 
-With one slot and the vendor sampler, a full MTP-3 window can use a tree instead.
+With one GPU slot and the vendor sampler, a full MTP-3 window can use a tree instead.
 The four target rows hold a chain or a main path with one extra leaf.
-The leaf can share the root or the first proposal as its parent.
+In default mode, set `spec` to 4 or 5 for a longer tree with up to seven or eight target rows, respectively.
+The draft can add one leaf at the root and another at the first proposal.
+Each leaf competes with the primary token at the same position. The draft estimates the probability of reaching each candidate.
+The proposal count includes both leaves, but an MTP pass emits at most `spec + 1` tokens.
 A sparse query excludes siblings before selection. A dense query packs its ancestors and its own key in serial order.
 The GDP scan reloads both the parent matrix and the three convolution inputs before it evaluates the leaf.
 Only the target draw can select a child. A mismatch emits the target draw and ends verification.
-When the target selects the extra leaf, its state replaces the rejected sibling at the same logical depth.
+When the target selects a leaf, its state replaces the rejected sibling at the same logical depth.
+The commit takes the latest convolution input from that leaf and the other two from its parent.
 
 With multiple slots, the minimum leads are 2, 3 and 4. A lead below 3 ends the window.
 With six or more active requests, the default path skips MTP. It updates draft keys from committed target states.
-Speculation resumes when the batch shrinks. Exact mode keeps the requested MTP depth.
+Speculation resumes when the batch shrinks. Exact mode and sessions with multiple slots limit MTP to three steps.
 
 The first 16,384 IDs use a Q4 draft head. Each remaining band of 32 IDs contributes one candidate.
 The draft ranks each band with the previous committed row. It can use coarse scores for this ranking only.

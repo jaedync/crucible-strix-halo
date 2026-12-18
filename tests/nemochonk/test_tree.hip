@@ -21,8 +21,9 @@ void Exercise(Network& net,int pos) {
     net.Readout();
   };
   int rows=0,commits=0;
-  for (auto fork:{TreeFork{0,2},TreeFork{0,3},TreeFork{1,3}}) {
-    TreeWindow window{{1032,1050,1043,1418},fork.leaf+1,fork};
+  for (auto fork:{TreeFork{0,2},TreeFork{0,3},TreeFork{1,3},TreeFork{0,4,1},
+                  TreeFork{1,5,0},TreeFork{0,6,1},TreeFork{1,6,0}}) {
+    TreeWindow window{{1032,1050,1043,1418,1034,1055,1077,1110},fork.leaf+1+(fork.second>=0),fork};
     const auto input=window.Input();
     for (int last=-1;last<window.count;++last) {
       restore();
@@ -33,7 +34,7 @@ void Exercise(Network& net,int pos) {
       struct Cancel {};
       try {
         net.VerifyTree(pos,window,[&](int,int,std::span<const int> tokens,TreeFork plan) {
-          Require(plan.leaf==fork.leaf && plan.parent==fork.parent && tokens.size()==input.size(),"tree changed");
+          Require(plan==fork && tokens.size()==input.size(),"tree changed");
           if (last<0) throw Cancel{};
           for (int j=0;j<window.count;++j) {
             auto row=net.Logits(j);
@@ -44,6 +45,9 @@ void Exercise(Network& net,int pos) {
         Require(last>=0,"tree ignored cancellation");
       } catch (const Cancel&) {
         Require(last<0 && !net.LogitRows(),"cancelled tree exposed logits");
+        std::vector<uint8_t> cancelled(saved.size());
+        net.Transfer(pos,cancelled.data(),false,true);
+        Require(cancelled==saved,"cancelled tree changed the live prefix");
         continue;
       }
       const int kept=fork.Depth(last)+1;

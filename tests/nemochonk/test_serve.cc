@@ -58,7 +58,7 @@ struct Mock {
   bool poisoned = false;
   int loads = 0, opens = 0, closes = 0, settles = 0, prefills = 0, steps = 0;
   uint64_t generation = 0, stale_id = 0;
-  int batches = 0, draft_depth = 3;
+  int batches = 0, draft_depth = 3, extra_leaves = 0;
   bool omit_last = false, early_token = false;
 };
 // Each Rust integration test runs the plugin on a dedicated owner thread.
@@ -150,7 +150,7 @@ class Session final : public SessionBackend {
     const auto& req = slot.request;
     if (verify) {
       const int depth = std::min({mock.draft_depth, req.spec, req.max_tokens - int(slot.generated) - 1});
-      slot.proposed += depth;
+      slot.proposed += depth + mock.extra_leaves;
       if (depth) ++slot.draft_steps;
     }
     Events out;
@@ -493,11 +493,25 @@ void LongPrompt() {
   CHECK(mock.opens == 1 && t.serve->Finish() == 0);
 }
 
+void DeepTree() {
+  for (int depth : {4,5}) {
+    Test t;
+    mock.draft_depth = depth;
+    mock.extra_leaves = 2;
+    t.Send(R"({"op":"open","request_id":1,"request":{"ids":[1],"max_tokens":10,"spec":)" +
+           std::to_string(depth) + "}}", "open");
+    t.Send(R"({"op":"prefill","request_id":1})", "prefill");
+    t.Send(R"({"op":"verify_step","request_ids":[1]})", "verify_step");
+    CHECK(t.lines.back().at("pass_rows") == std::to_string(1+depth+2));
+    t.Send(R"({"op":"close","request_id":1})", "close");
+  }
+}
+
 void Rejections() {
   Test t;
   for (const std::string fields : {R"("ids":[])", R"("ids":[-1])", R"("ids":[262144])", R"("ids":[4294967297])",
        R"("ids":[1],"ids":[2])", R"("ids":[1,2],"max_tokens":64)", R"("ids":[1],"max_tokens":2147483647)",
-       R"("ids":[1],"max_tokens":-1)", R"("ids":[1],"spec":4)", R"("ids":[1],"stop_ids":[-1])",
+       R"("ids":[1],"max_tokens":-1)", R"("ids":[1],"spec":6)", R"("ids":[1],"stop_ids":[-1])",
        R"("ids":[1],"default_stop":1)", R"("ids":[1],"temperature":-0.1)", R"("ids":[1],"top_k":262145)",
        R"("ids":[1],"seed":-1)", R"("ids":[1],"min_p":2)", R"("ids":[1],"frequency_penalty":-2.1)",
        R"("ids":[1],"repetition_penalty":0)", R"("ids":[1],"penalty_prompt":2)", R"("ids":[1],"lookup":8)",
@@ -605,6 +619,7 @@ int main() {
   MalformedPeer();
   ExplicitStops();
   LongPrompt();
+  DeepTree();
   Rejections();
   FatalErrors();
   std::puts("NemoChonk batch-v1 serve tests passed");

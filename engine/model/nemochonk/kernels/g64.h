@@ -327,10 +327,10 @@ inline hipError_t Draft(Matrix a,const float* x,float* y) {
 // and LowDecode. WMMA would round the operands and change routing decisions.
 // Bits==0 selects one wider Q4_G64 draft column, not the Q4_G32 trunk.
 template<int Bits,int Rows,bool Packed=false>
-__global__ void __launch_bounds__(linear::kNemoThreads) BatchDecode(
-    Matrix a,const float* x,float* y,int rows,int stride,bool round) {
+__device__ __forceinline__ void BatchDot(
+    Matrix a,const float* x,float* y,int rows,int stride,bool round,unsigned wave) {
   constexpr int width=Bits==0 ? 32 : 16, cols=Bits==0 ? 1 : 2;
-  const unsigned wave=blockIdx.x*linear::kWaves+threadIdx.x/32, lane=threadIdx.x&31;
+  const unsigned lane=threadIdx.x&31;
   if constexpr (Bits>=4 && Bits<=6) {
     const unsigned first=wave*kLowCols<Bits,Rows,Packed>;
     if (first<unsigned(a.n)) LowDot<Bits,Rows,Packed>(a,x,y,first,rows,stride,round);
@@ -412,6 +412,12 @@ __global__ void __launch_bounds__(linear::kNemoThreads) BatchDecode(
   }
 }
 
+template<int Bits,int Rows,bool Packed=false>
+__global__ void __launch_bounds__(linear::kNemoThreads) BatchDecode(
+    Matrix a,const float* x,float* y,int rows,int stride,bool round) {
+  BatchDot<Bits,Rows,Packed>(a,x,y,rows,stride,round,blockIdx.x*linear::kWaves+threadIdx.x/32);
+}
+
 // The wide residual reader already rounded these two inputs to BF16.
 // Lay out each 512-element strip as two contiguous wave loads. The extra
 // pack pays off on the two largest projections, GDP input and readout.
@@ -426,13 +432,17 @@ static __global__ void PackDecode(const float* src,uint32_t* dst,int count) {
   __builtin_memcpy(dst+offset/2,&values,16);
 }
 
+__device__ __forceinline__ void StoreDecodeBits(uint16_t* dst,unsigned i,uint16_t bits) {
+  const unsigned offset=i/512*512+(i%16/8)*256+(i%512/16)*8+i%8;
+  dst[offset]=bits;
+}
+
 // Prepare each MX group once. Store its BF16 bits in the same two
 // half-strips as PackDecode instead of expanding them to FP32 first.
 template<bool Activate>
 static __global__ void PackPrepared(const float* x,uint16_t* y) {
   const int i=blockIdx.x*256+threadIdx.x;
-  const int offset=i/512*512+(i%16/8)*256+(i%512/16)*8+i%8;
-  y[offset]=linear::InputValue<Activate>(x,i,true);
+  StoreDecodeBits(y,i,linear::InputValue<Activate>(x,i,true));
 }
 
 template<int Bits,bool Activate>

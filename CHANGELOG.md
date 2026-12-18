@@ -3,6 +3,21 @@
 Releases are numbered `v0.<train>.<fix>`. This file lists the newest release first.
 The same text is in the notes of each release on GitHub.
 
+## v0.46.7 (2026-12-18)
+
+### NemoChonk-Nano `175.5 / 172.0 tok/s` `C = 8`, `89.6 / 84.0 tok/s` `C = 1`, `2,627 tok/s` `16K` prefill, and fused 16-row batch grids
+
+- Extended fused NemoChonk decode and grouped expert grids from `4` through `16` target rows (`engine/model/nemochonk/{decode_forward.h,fused_decode.h,fused_mixture.h,forward.h,kernels/g64.h}`), reusing route orders and packed BF16 activations across wide batches to cut `C = 8` launches from `780 / 787` to `346 / 350` (`-56% / -55%`) and `C = 4` launches from `747 / 753` to `384 / 391` (`-49% / -48%`, `386` zero-spill kernels in Bookworm ROCm `10.2`).
+- Added adaptive `MTP-4` and `MTP-5` draft verification with up to two terminal siblings (`engine/model/nemochonk/{tree.h,kernels/tree_layout.h,forward.h}`, `rust/crucible-server/src/sched/batch.rs`), defaulting single-slot greedy (`T=0`) HTTP requests to depth `5`, keeping depth `3` for sampled (`T>0`) requests, and honoring explicit `spec` overrides and multi-slot limits.
+- Optimized packed `W1` and `W2` prefill panels (`engine/model/nemochonk/kernels/{panel.h,tiled.h}`) by preloading two `W1` scale words per row, specializing short prompt panels, and overlapping packed `W2` weight/scale/input reads with WMMA instructions (`48/48` microbenchmark pair wins each).
+- Fixed verified sibling counting separately from emitted tokens (`rust/crucible-server/src/sched/batch.rs`) and separated the Nano tree layout header from host draft policy (`engine/model/nemochonk/kernels/tree_layout.h`), with regression tests covering all wide tree budgets and temperature-aware defaults.
+- Measured live on Radeon 8060S (`gfx1151`, ROCm `10.2`, `n = 5` alternating pairs vs `v0.46.6`, `57.27 / 57.91 / 58.95 GiB` peak UMA at `C = 1 / 4 / 8`, `66.85 C` max NVMe):
+  - Cold prefill (`5/5` wins): `2K` **`2,641.8 tok/s`** (`+3.2%`), `16K` **`2,627.5 tok/s`** (`+2.0%`); mixed-text `2K / 16K` **`2,518.1 / 2,526.3 tok/s`**.
+  - `1` stream (`T=0 / T=1`): `MTP-5 / MTP-3` **`89.59 / 83.96 tok/s`** (`+2.9%` `5/5` greedy, `+0.4%` `3/5` sampled; independent `8`-pair `192`-request check measured **`89.93 / 84.21 tok/s`**, `8/8` greedy / `4/8` sampled), AR `53.65 / 53.79 tok/s` (`-0.5% / -0.7%`; `54.06 / 53.92`, `-0.5% / -0.4%` in the `8`-pair check).
+  - `1` stream copy/edit (`--lookup 7`, `T=0`): **`186.26 tok/s`** after reasoning (`+2.0%`, `5/5` wins, `110/110` accepted), **`146.66 tok/s`** including reasoning (`+1.3%`, `5/5` wins), **`139.32 tok/s`** live rename (`+0.4%`, `3/5` wins).
+  - Multi-stream (`T=0 / T=1`, `5/5` wins): `C = 4` `MTP-3` **`140.78 / 133.65 tok/s`** (`+2.4% / +2.5%`), `C = 8` automatic **`175.55 / 171.98 tok/s`** (`+3.4% / +3.3%`).
+- Verified live quality and parity (unchanged `v0.46.6` weight map after `33` load-time lower-bit maps missed KL/Top-1 limits): `162`-row original `KL(exact || runtime)` **`0.01101` nats** (`157/162` Top-1), `288`-row held-out OOD `KL` **`0.01315` nats** (`276/288` Top-1), `11,232` default and `3,744` exact full FP32 logit rows matched `C = 1` AR across `C = 1, 4, 8`, depths `0, 3, 4, 5`, and `T = 0, 0.7, 1.0`; `19,968` lookup rows, `327` tree logit rows, `120` state snapshots, `18` cache hashes per mode (`36` total), `48/48` CTests (native, Bookworm, ASan/UBSan), `1,455` Rust sanitizer tests, and `2,349` Python tests passed.
+
 ## v0.46.6 (2026-12-18)
 
 ### NemoChonk-Nano `87.2 / 84.1 tok/s` `C = 1`, `2,581 tok/s` `16K` prefill, `170.3 tok/s` auto `C = 8`, and lossless `2`-bit `UE8M0` scale packing (`-1.92 GiB`)

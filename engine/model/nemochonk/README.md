@@ -23,6 +23,12 @@ Exact mode uses the original MXFP8 and BF16 projections.
 The GPU processes up to 4,096 prompt tokens per pass in default mode and 256 in exact mode.
 The CPU reference uses 256. With multiple slots, the default GPU mode yields after 512 prompt tokens.
 
+With one GPU slot, the server defaults to MTP-5 at temperature zero and MTP-3 at positive temperatures.
+Set `spec` to select a depth from 0 through 5.
+The verifier can check two extra alternatives at the first two steps, up to eight rows in total.
+Only the target selects tokens. No pass emits more than `spec + 1` tokens from MTP.
+Exact mode and sessions with multiple slots limit MTP to three steps.
+
 Use `--lookup 7` for exact suffix proposals on copy and edit requests.
 At six or more active requests, default mode skips MTP and keeps the draft cache current.
 A session can use one to eight slots. Each slot owns its KV and GDP state.

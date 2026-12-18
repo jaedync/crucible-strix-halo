@@ -70,7 +70,7 @@ class NemoSession final : public ffi::SessionBackend {
           r.max_tokens <= cap - int(r.ids.size()) + 1, "request exceeds context");
     Check(std::all_of(r.ids.begin(), r.ids.end(), Valid) &&
           std::all_of(r.stop_ids.begin(), r.stop_ids.end(), Valid), "invalid token ID");
-    Check(r.spec >= 0 && r.spec <= 3 && (!r.spec || draft_), "MTP depth must be enabled and at most three");
+    Check(r.spec >= 0 && r.spec <= kTreeDepth && (!r.spec || draft_), "MTP depth must be enabled and at most five");
     Check(r.cache_control=="auto" || r.cache_control=="refresh" || r.cache_control=="bypass", "invalid cache policy");
     Check(r.cache_prefix_tokens >= 0 && size_t(r.cache_prefix_tokens) <= r.ids.size() &&
           r.shared_prefix_tokens >= 0 && size_t(r.shared_prefix_tokens) <= r.ids.size(), "invalid cache prefix");
@@ -311,7 +311,7 @@ class NemoSession final : public ffi::SessionBackend {
     }
     // The last emitted token is the next input, not part of this commit.
     // A lateral leaf replaces its sibling, never the shared ancestors.
-    if (row==fork.leaf) {
+    if (fork.Lateral(row)) {
       s.cache.Append(input.first(fork.Depth(row)));
       s.cache.Append(input.subspan(row,1));
     } else s.cache.Append(input.first(row+1));
@@ -329,7 +329,7 @@ class NemoSession final : public ffi::SessionBackend {
       for (size_t i=0;i<ids.size();++i) {
         const auto& s = *batch[i];
         const int remaining = s.request.max_tokens-int(s.progress.completion_tokens);
-        const int depth = verify ? std::min(s.request.spec,remaining-1) : 0;
+        const int depth = verify ? std::min({s.request.spec,remaining-1,slots_.size()==1 ? kTreeDepth : 3}) : 0;
         if (verify && s.lookup) matches[i]=s.lookup->Draft(std::min({limit,s.request.lookup,remaining-1}));
         rows[i] = {s.index,s.last,s.cursor,matches[i].empty() ? depth : 0,
                    draft_ && (s.request.spec || s.cache.live),matches[i]};
