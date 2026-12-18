@@ -222,7 +222,7 @@ inline void Network::DecodeBatch(std::span<const DecodeRow> rows,const AcceptRow
       // draft logits. Use the separate packed-pass buffer for draft scores.
       DraftScores(Scores());
       gpu::SelectTarget(&a_->gpu,Scores(),1,selected_.data(),packets_.data(),slot_->race);
-      return RankDraft(packets_[0],slot_->race,r.pos+step+1);
+      return RankDraft(packets_[0],slot_->race,r.pos+step+1,step);
     });
     return VerifyTree(r.pos,window,accept);
   }

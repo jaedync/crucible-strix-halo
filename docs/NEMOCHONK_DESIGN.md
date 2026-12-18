@@ -118,8 +118,17 @@ On rejection, the GPU commits the GDP snapshot at the last accepted input. The C
 The committed length limits KV visibility.
 
 The server uses MTP-3 by default. Use `--mtp-window 0` at startup or send `"spec": 0` in a request to disable it.
-MTP-3 sets an upper bound. In one slot, the second proposal requires a score lead of at least 2.
-The third requires a lead of at least 3 on both previous decisions.
+MTP-3 sets an upper bound. In one slot, a linear draft needs a lead of 2 to continue.
+The third linear proposal requires a lead of at least 3 on both previous decisions.
+
+With one slot and the vendor sampler, a full MTP-3 window can use a tree instead.
+The four target rows hold a chain or a main path with one extra leaf.
+The leaf can share the root or the first proposal as its parent.
+A sparse query excludes siblings before selection. A dense query packs its ancestors and its own key in serial order.
+The GDP scan reloads both the parent matrix and the three convolution inputs before it evaluates the leaf.
+Only the target draw can select a child. A mismatch emits the target draw and ends verification.
+When the target selects the extra leaf, its state replaces the rejected sibling at the same logical depth.
+
 With multiple slots, the minimum leads are 2, 3 and 4. A lead below 3 ends the window.
 With six or more active requests, the default path skips MTP. It updates draft keys from committed target states.
 Speculation resumes when the batch shrinks. Exact mode keeps the requested MTP depth.
@@ -256,6 +265,9 @@ Thus the 1e-5 check applies to the specified operations and fixtures, not to eve
 For a real checkpoint, build the optional `nemochonk_rollback_gpu` target. Run `build/bin/nemochonk_rollback_gpu MODEL_DIR` in each exactness mode.
 This test compares all 262,144 FP32 logits on each of 48 steps with plain decoding, at draft depths one through three.
 It uses greedy and seeded sampling. It also checks that the C ABI refuses access to rejected rows.
+
+Run `build/bin/nemochonk_tree_gpu MODEL_DIR` with default numerics to check all tree paths against serial decode.
+The test compares full logits, GDP, KV, index keys and the draft anchor across page and sparse attention boundaries.
 
 Build `nemochonk_lookup_gpu` to test file edits. Run `build/bin/nemochonk_lookup_gpu MODEL_DIR` in each mode.
 The test compares full FP32 rows against serial AR at temperatures 0, 0.7 and 1.

@@ -45,14 +45,13 @@ struct TreeFork {
 
 struct DraftPair {
   int first=-1, second=-1;
-  float lead=0, mass=0;
-  bool Split() const { return second>=0 && lead<1.5f && mass>=.85f; }
+  float primary=0, alternate=0;
 };
 
-// Use the two highest *perturbed* scores, but measure their combined
-// probability before adding noise. Neither packet order nor block boundaries
-// can hide the runner-up. The target sampler never uses these probabilities.
-inline DraftPair RankDraft(const Packet& p,Race race,int position) {
+// The target shares the draft noise, so rank *perturbed* scores. Temper
+// the race to estimate the chance of agreement, with less confidence at
+// greater depth. The target sampler never uses these estimates.
+inline DraftPair RankDraft(const Packet& p,Race race,int position,int step) {
   if (p.count<=0 || p.count>Packet::capacity) return {};
   double peak=-INFINITY;
   for (int i=0;i<p.count;++i) peak=std::max(peak,double(p.items[i].value));
@@ -63,13 +62,14 @@ inline DraftPair RankDraft(const Packet& p,Race race,int position) {
     const auto [id,value]=p.items[i];
     const double logp=(value-peak)/race.temperature;
     const double u=sampling::KeyedUniform(race.seed,position,id);
-    const Entry item{id,logp-std::log(-std::log(u)),std::exp(logp)};
+    const double score=logp-std::log(-std::log(u));
+    const Entry item{id,score,std::exp((.7-.1*step)*score)};
     mass+=item.weight;
     if (better(item,first)) { second=first; first=item; }
     else if (better(item,second)) second=item;
   }
   if (!(mass>0) || first.id<0) return {};
-  return {first.id,second.id,float(first.score-second.score),float((first.weight+second.weight)/mass)};
+  return {first.id,second.id,float(first.weight/mass),float(second.weight/mass)};
 }
 
 struct TreeWindow {
@@ -81,29 +81,37 @@ struct TreeWindow {
   void Split(int parent,int id) { fork={parent,count}; Append(id); }
 };
 
-// On 1,008 sampled frontiers, a close first race was often diffuse. Buy
-// a sibling only for a concentrated pair. Otherwise use the linear policy,
-// dropping low-mass guesses as the cost of another target row increases.
+// Eight sampled requests took about 14 ms/token. Another target row
+// cost about 3 ms. Score each node by the chance of reaching it. A sibling
+// reuses a draft score. Extending the chain also costs a draft pass.
 template<class Propose>
 TreeWindow PlanTree(int root,Propose propose) {
   TreeWindow w;
   w.tokens[0]=root;
   const auto a=propose(0,root);
-  if (a.first<0 || (a.lead<2 && a.mass<.25f)) return w;
+  constexpr float first=.25f, extend=.45f, extra=.22f;
+  if (a.primary<first) return w;
   w.Append(a.first);
-  if (!a.Split() && a.lead<2) return w;
-  const auto b=propose(1,a.first);
-  if (a.Split()) {
-    if (b.first>=0 && b.lead>=1 && b.mass>=.5f) w.Append(b.first);
-    w.Split(0,a.second);
+  const auto b=a.primary>=extend ? propose(1,a.first) : DraftPair{};
+  const float path=a.primary*b.primary;
+  if (path<extra) {
+    if (a.alternate>=first) w.Split(0,a.second);
     return w;
   }
-  if (b.first<0 || (b.lead<2 && b.mass<.5f)) return w;
   w.Append(b.first);
-  if (b.Split()) w.Split(1,b.second);
-  else if (std::min(a.lead,b.lead)>=3) {
+  const float child=a.primary*b.alternate, side=std::max(a.alternate,child);
+  // If another draft looks more useful than either sibling, compare its
+  // actual score before spending the last target row.
+  if (path>=extend && path*.5f>=side) {
     const auto c=propose(2,b.first);
-    if (c.first>=0 && (c.lead>=2 || c.mass>=.75f)) w.Append(c.first);
+    if (path*c.primary>=std::max(extra,side)) {
+      w.Append(c.first);
+      return w;
+    }
+  }
+  if (side>=extra) {
+    if (a.alternate>child) w.Split(0,a.second);
+    else w.Split(1,b.second);
   }
   return w;
 }

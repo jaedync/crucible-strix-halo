@@ -291,7 +291,7 @@ struct TreeSample : Fake {
       p.items[0]={(top+2)%32,97.f};
       p.items[1]={top,99.f};
       p.items[2]={(top+1)%32,100.f};
-      return RankDraft(p,race,r.pos+step+1);
+      return RankDraft(p,race,r.pos+step+1,step);
     });
     const auto input=w.Input();
     if (w.fork.Branched()) ++branches[w.fork.parent];
@@ -313,7 +313,7 @@ struct TreeSample : Fake {
   }
 };
 void CheckTreeSampling() {
-  const DraftPair close{7,8,.25f,.95f}, strong{7,-1,INFINITY,1.f}, diffuse{7,8,.1f,.1f};
+  const DraftPair close{7,8,.55f,.4f}, strong{7,-1,1.f,0.f}, diffuse{7,8,.1f,.1f};
   auto plan=[](DraftPair first,DraftPair second) {
     return PlanTree(6,[&](int j,int token) { assert(token==(j ? 7 : 6)); return j ? second : first; });
   };
@@ -322,6 +322,15 @@ void CheckTreeSampling() {
   assert(child.fork.parent==1 && child.fork.leaf==3 && child.Input()[3]==8);
   assert(short_tree.fork.parent==0 && short_tree.fork.leaf==2 && short_tree.Input()[2]==8);
   assert(plan(strong,strong).Input().size()==4 && plan(diffuse,strong).Input().size()==1);
+  // Both races are close. Use the more probable *path*, not just the
+  // higher conditional probability, for the single free lateral row.
+  assert(plan({7,8,.65f,.28f},close).fork.parent==0);
+  assert(plan({7,8,.7f,.25f},close).fork.parent==1);
+  const auto switch_path=PlanTree(6,[&](int j,int) {
+    if (!j) return DraftPair{7,8,.7f,.27f};
+    return j==1 ? strong : diffuse;
+  });
+  assert(switch_path.fork.parent==0 && switch_path.fork.leaf==3);
   assert(root.fork.Child(root.Input(),0,8)==3 && root.fork.Child(root.Input(),1,8)==-1);
   assert(child.fork.Child(child.Input(),0,8)==-1 && child.fork.Child(child.Input(),1,8)==3);
   // Rejected siblings must never appear in an attention tile, even as holes.
