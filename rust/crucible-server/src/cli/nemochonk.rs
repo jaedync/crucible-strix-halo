@@ -399,7 +399,7 @@ mod tests {
         for name in ["model-00001-of-00001.safetensors", "model.safetensors.index.json"] {
             std::fs::write(dir.join(name), "{}").unwrap();
         }
-        let parser = super::super::options::parser("crucible", "0.48.0", 80);
+        let parser = super::super::options::parser("crucible", "0.48.1", 80);
         let dir_s = dir.to_string_lossy().into_owned();
 
         // L1: explicit lower --admission-reserve-mib wins over --memory-reserve-gib.
