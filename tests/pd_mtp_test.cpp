@@ -1,5 +1,6 @@
 // A producer captures the target logits before the final MTP chunk clobbers them.
 // Only the consumer publishes the first token and pending carry.
+#include <algorithm>
 #include "batch_mock_engine.h"
 #include "../engine/serve/batch_mtp_history.h"
 using namespace crucible;
@@ -17,7 +18,9 @@ int main() {
   h.open = [&](auto, auto, const auto&, size_t cached) { steps.push_back(cached ? 10 : 1); };
   h.chunk = [&](auto, size_t start, int rows, bool) {
     steps.push_back(start + rows);
-    if (start == 4) e.last.clear();
+    // Overwrite every row as a real pairing pass would. Keep the buffer
+    // valid so a late copy reads the wrong logits deterministically.
+    if (start == 4) std::fill(e.last.begin(), e.last.end(), 0);
   };
   h.first = [&](auto, int token) {
     assert(token == 7);
