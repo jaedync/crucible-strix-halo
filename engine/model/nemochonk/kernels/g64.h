@@ -453,7 +453,11 @@ inline hipError_t ProjectBf(Matrix a,const float* x,float* y,int rows,uint32_t* 
 
 template<int Bits>
 inline hipError_t ProjectBatch(Matrix a,const float* x,float* y,int rows,int stride,bool round) {
-  if (rows<1 || rows>(Bits==0 ? 8 : 32) || stride<a.n) return hipErrorInvalidValue;
+  if (a.n<=0 || rows<1 || rows>(Bits==0 ? 8 : 32) || stride<a.n) return hipErrorInvalidValue;
+  // LowDot reads and writes both columns. Only Q8 masks a partial pair.
+  if constexpr (Bits>=4 && Bits<=6) {
+    if (a.n%2) return hipErrorInvalidValue;
+  }
   constexpr int block=linear::kWaves*(Bits==0 ? 1 : 2);
   const int blocks=(a.n+block-1)/block;
   if (rows<=8) BatchDecode<Bits,8><<<blocks,linear::kNemoThreads>>>(a,x,y,rows,stride,round);

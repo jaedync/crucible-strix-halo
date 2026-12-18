@@ -38,6 +38,14 @@ static void Projection(int bits, int n, int k, bool panel=false) {
   Buffer<float> x(Input(32*k)), y(33*n), one(32*n);
   g64::Matrix a{dw.ptr,ds.ptr,n,k,panel,bits};
   for (int r=0;r<32;++r) NK_CHECK(g64::Project<Round>(a,x.ptr+r*k,one.ptr+r*n,1));
+  if (bits>=4 && bits<=6) {
+    // The backing buffer includes the second column. A logical row with
+    // odd width must fail before a paired low-bit load or store.
+    auto odd=a;
+    --odd.n;
+    for (int rows : {7,12,32})
+      assert(g64::Project<Round>(odd,x.ptr,y.ptr,rows,false,true)==hipErrorInvalidValue);
+  }
   const auto expected=one.Get();
   for (int rows=1;rows<=32;++rows) {
     NK_CHECK(hipMemset(y.ptr,0xff,y.n*sizeof(float)));
