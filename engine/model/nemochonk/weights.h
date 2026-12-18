@@ -110,11 +110,11 @@ struct GroupedMatrix {
   Buffer packed;
   kernels::g64::Matrix view{};
 
-  kernels::g64::Matrix Allocate(int n, int k, bool four=false) {
-    const size_t count=size_t(n)*k, bytes=four ? count/2 : count;
-    packed.Allocate(bytes+count/32);
+  kernels::g64::Matrix Allocate(int n, int k, int bits=8) {
+    const size_t count=size_t(n)*k, bytes=count*bits/8;
+    packed.Allocate(bytes+count/(bits==8 ? 32 : 16));
     view={packed.Data(),reinterpret_cast<uint16_t*>(packed.Data()+bytes),n,k,
-          k==kWidth && n!=kVocab && n%128==0};
+          bits==8 && k==kWidth && n!=kVocab && n%128==0,bits};
     return view;
   }
 };
@@ -212,6 +212,15 @@ class Weights {
   const bool exact_;
 #ifdef __HIPCC__
   using Offsets = std::unordered_map<std::string,uint64_t>;
+  // Preserve the target head, routing and index scores at eight bits.
+  // GDP output needs a finer scale than the concatenated input.
+  static int ProjectionBits(const std::string& key,int n,int k) {
+    if (key.starts_with("mtp")) return n%32==0 && k%512==0 && !key.ends_with(".gate") ? 4 : 8;
+    if (!key.starts_with("layers.")) return 8;
+    if (key.find(".attention.")!=std::string::npos && key.find(".indexer.")==std::string::npos) return 6;
+    if (key.ends_with(".w1") || key.ends_with(".w2") || key.ends_with(".routed_expert_down_proj")) return 5;
+    return 8;
+  }
   void PackG64(const std::string& root, Layout& schema, const Index& index, const Offsets& offsets) {
     Buffer source(kStage), scales(kStage/16), error(sizeof(int));
     std::vector<uint16_t> raw(kStage/2);
@@ -243,29 +252,41 @@ class Weights {
           HIP_OK(kernels::PrepareDense(w,reinterpret_cast<float*>(scales.Data()),count,bad,nullptr));
         }
         const size_t offset=size_t(first+i)*k;
-        HIP_OK(kernels::g64::Pack<false>(w,{dst.values+offset,dst.scales+offset/64,rows,k,dst.panel},bad));
-        if (key=="output") {
+        if (dst.bits==8) {
+          HIP_OK(kernels::g64::Pack<false>(w,{dst.values+offset,dst.scales+offset/64,rows,k,dst.panel},bad));
+        } else {
+          // Each slice starts at a panel boundary in both bit planes.
+          auto* extra=dst.values+size_t(dst.n)*k/2+offset*(dst.bits-4)/8;
+          HIP_OK(kernels::g64::PackLow(w,{dst.values+offset/2,dst.scales+offset/32,rows,k,false,dst.bits},bad,extra));
+        }
+        if (key=="output" && i<draft_.view.n) {
           const auto d=draft_.view;
-          HIP_OK(kernels::g64::Pack<true>(w,{d.values+start/2,d.scales+start/64,rows,k},bad));
+          HIP_OK(kernels::g64::Pack<true>(w,{d.values+start/2,d.scales+start/64,std::min(rows,d.n-i),k},bad));
         }
       }
       return n;
     };
     for (size_t i=0;i<kPattern.size();++i) if (kPattern[i]=='M') {
       const auto p="layers."+std::to_string(i)+".attention.";
-      auto input=grouped_[p+"input"].Allocate(kernels::kGdpInput,kWidth);
+      auto input=grouped_[p+"input"].Allocate(kernels::kGdpInput,kWidth,4);
       int first=0;
       for (auto part:{"wq","wk","wv","wo_gate"}) first+=append(p+part,input,first);
       auto logits=grouped_[p+"logits"].Allocate(kernels::kGdpLogits,kWidth);
       const int beta_start=append(p+"w_decay",logits,0);
       append(p+"w_beta",logits,beta_start);
     }
-    draft_.Allocate(kVocab,kWidth,true);
+    // Only proposals use a prefix of the Tekken ranks. The target still
+    // verifies every row against the complete vocabulary.
+    constexpr int draft_rows=16384;
+    constexpr size_t count=size_t(draft_rows)*kWidth;
+    draft_.packed.Allocate(count/2+count/32);
+    draft_.view={draft_.packed.Data(),reinterpret_cast<uint16_t*>(draft_.packed.Data()+count/2),draft_rows,kWidth};
     for (const auto& [name,t]:schema) {
       if (!t.resident || t.dtype!="BF16" || t.shape.size()!=2 || t.shape[1]%64 ||
           !name.ends_with(".weight") || name=="tok_embeddings.weight") continue;
       const auto key=name.substr(0,name.size()-7);
-      append(key,grouped_[key].Allocate(t.shape[0],t.shape[1]),0);
+      const int bits=ProjectionBits(key,t.shape[0],t.shape[1]);
+      append(key,grouped_[key].Allocate(t.shape[0],t.shape[1],bits),0);
     }
     int invalid;
     Buffer::Fetch(&invalid,bad,sizeof(invalid));

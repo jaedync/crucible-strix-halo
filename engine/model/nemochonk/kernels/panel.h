@@ -110,7 +110,7 @@ __device__ __forceinline__ void PanelBody(PanelStage* stages,Weight weight, cons
   const int r0=(t/128)*64, c0=((t/32)&3)*32+(lane&15);
   const int col=Full ? first+t/2 : min(first+(routed ? t : t/2),n-1);
   constexpr bool packed=std::is_same_v<Input,uint16_t>;
-  static_assert(!packed || (Full && !routed));
+  static_assert(!packed || Full || K==768);
   const Input* src[loads];
 #pragma unroll
   for (int i=0;i<loads;++i) {
@@ -129,7 +129,11 @@ __device__ __forceinline__ void PanelBody(PanelStage* stages,Weight weight, cons
 #pragma unroll
     for (int i=0;i<loads;++i) {
       const int r=(t+i*threads)/4;
-      if constexpr (packed) {
+      if constexpr (packed && routed) {
+        const int row=i*32+t%32;
+        const int index=(j/8+t/32)*weight.slots+weight.base+min(row,span-1);
+        if (row<M) stage.a[t/32][row]=reinterpret_cast<const U32x4*>(x)[index];
+      } else if constexpr (packed) {
         const auto* tile=reinterpret_cast<const U32x4*>(x+j*128);
         stage.a[2*i+t/128][t%128]=tile[i*threads+t];
       } else if (r<M) stage.a[t&3][r]=Prepared(src[i]+j);
@@ -185,9 +189,18 @@ __host__ __device__ inline int PanelSpan(const Tile* tiles,int i,int bound) {
   return tile.span;
 }
 
-template<int K,class Output>
+// A prompt reuses each route across 32 output tiles. Store contiguous
+// vectors of eight BF16 values in the same order as the expert panels.
+[[maybe_unused]] static __global__ void GroupInput(const float* x,uint16_t* dst,const int* perm,int slots) {
+  constexpr int vectors=768/8;
+  const int i=blockIdx.x*256+threadIdx.x;
+  const int r=i/vectors, col=i%vectors;
+  if (r<slots) reinterpret_cast<U32x4*>(dst)[col*slots+r]=Prepared(x+(perm[r]/kTop)*768+col*8);
+}
+
+template<int K,class Output,class Input>
 __global__ void __launch_bounds__(128) ExpertPanelKernel(ExpertTable table,const Tile* tiles,
-    const int* perm,const float* x,Output* y,bool activate,const uint16_t* activation,int slots) {
+    const int* perm,const Input* x,Output* y,bool activate,const uint16_t* activation,int slots) {
   Tile tile=tiles[blockIdx.y];
   tile.span=PanelSpan(tiles,blockIdx.y,gridDim.y);
   if (!tile.span) return;
@@ -203,6 +216,8 @@ __global__ void __launch_bounds__(128) ExpertPanelKernel(ExpertTable table,const
   const int index=tile.expert+(K==768 ? 0 : 2*kExperts);
   PanelExpert w{table[index],table[index+kExperts],activation,slots,tile.first};
   if (tile.span<=16) PanelBody<16,K>(stages,w,perm,x,y,tile.span,n,K,n,activate);
+  else if (tile.span<=32) PanelBody<32,K>(stages,w,perm,x,y,tile.span,n,K,n,activate);
+  else if (tile.span<=48) PanelBody<48,K>(stages,w,perm,x,y,tile.span,n,K,n,activate);
   else if (tile.span<=64) PanelBody<64,K>(stages,w,perm,x,y,tile.span,n,K,n,activate);
   else PanelBody<80,K>(stages,w,perm,x,y,tile.span,n,K,n,activate);
 }

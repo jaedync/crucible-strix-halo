@@ -230,6 +230,9 @@ void attention_test(nk::DsaBatch batch, int k, std::initializer_list<int> splits
   fill(key, rng);
   fill(value, rng);
   fill(query, rng);
+  if (n>=2048) {
+    for (float& v:query) v=nk::format::Expand(nk::format::Bfloat(v));
+  }
   if (n) {
     std::fill_n(key.begin(), 128, 0.0f);
     // Exercise the same maximum, subnormal and halfway codes at two block scales.
@@ -280,6 +283,21 @@ void check_attention(nk::DsaBatch batch, int k, std::initializer_list<int> split
     oracle(dsa_ref::attention<false>, serial, serial_lse);
     oracle(dsa_ref::attention<true>, expected, expected_lse);
     oracle(dsa_ref::attention64, fp64, fp64_lse);
+  }
+  if (n>=2048) {
+    using namespace nk::dsa_detail;
+    Buffer<Decoded> decoded(n);
+    Buffer<Partial> partials(count*16*2);
+    DecodeKV<<<(n+3)/4,256,0,stream>>>(kv.data,decoded.data,n);
+    HIP_DSA(hipGetLastError());
+    HIP_DSA(nk::launch_dsa_panel(dq.data,decoded.data,di.data,out.data,batch,k,partials.data,stream));
+    const auto panel=out.read(stream);
+    compare("WMMA attention vs FP64",panel,fp64,1e-5f);
+    for (int i=0;i<count;++i) {
+      HIP_DSA(nk::launch_dsa_panel(dq.data+i*4096,decoded.data,di.data+i*k,out.data+i*4096,
+                                   {1,n,batch.first+i},k,partials.data,stream));
+    }
+    compare("WMMA split prompt",out.read(stream),panel,0);
   }
   compare("serial FP32 vs FP64 diagnostic", serial, fp64, 1e-5f, true);
   compare("compensated FP32 vs FP64", expected, fp64);
@@ -459,6 +477,7 @@ int main(int argc, char** argv) {
   attention_test({3, 97, 92}, 79, {1, 3, 13}, stream, 1.0f / 128);
   attention_test({1, 37, 36}, 37, {1, 4}, stream, 1.0f, true);
   attention_test({1, 2071, 2070}, 2048, {8, 64, 128}, stream);
+  attention_test({4, 2307, 2303}, 2048, {2}, stream);
   std::puts("DSA parity passed");
   if (bench) benchmark(stream);
   HIP_DSA(hipStreamDestroy(stream));

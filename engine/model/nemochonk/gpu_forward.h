@@ -177,8 +177,12 @@ inline void Experts(Scratch* a, k::ExpertTable table, const int* ids, float* dow
     // destination can reuse the larger FP32 decode/verification buffer.
     auto* packed=reinterpret_cast<uint16_t*>(mid);
     const int bound=k::TileBound(slots);
+    // W2 first writes out after W1 has finished reading the grouped rows.
+    auto* grouped_x=reinterpret_cast<uint16_t*>(out);
+    k::linear::GroupInput<<<(slots*(kLatent/8)+255)/256,256>>>(down,grouped_x,a->perm,slots);
+    HIP_OK(hipGetLastError());
     k::linear::ExpertPanelKernel<kLatent><<<dim3(kInner/128,bound),128>>>(
-        table,a->tiles,a->perm,down,packed,true,a->activation,slots);
+        table,a->tiles,a->perm,grouped_x,packed,true,a->activation,slots);
     HIP_OK(hipGetLastError());
     k::linear::TiledKernel<kInner,true,true><<<dim3(kLatent/64,bound),k::linear::kNemoThreads>>>(
         table,a->tiles,a->perm,packed,out,false,slots);
@@ -239,7 +243,7 @@ class Cache {
   }
   void Attend(AttentionScratch* a, const float* q, const float* key, const float* value,
               const float* iq, const float* ik, const float* iw, float* out,
-              int pos, int m, bool draft, bool exact, bool prefill=false) {
+              int pos, int m, bool draft, bool exact, bool prefill, uint16_t* scratch) {
     if (draft) PackDraft<<<m,256>>>(key,value,Draft()+pos);
     else HIP_OK(k::launch_dsa_pack_kv(key,value,Target()+pos,m,nullptr));
     const int context = pos+m, count = std::min(context,k::kDsaTopK);
@@ -250,8 +254,20 @@ class Cache {
     const bool panel = !exact && (prefill || m>kMaxVerify);
     const int splits = panel ? 2 : AttentionScratch::kSplits;
     const int limit = std::min(AttentionScratch::kScoreCount/context,8*AttentionScratch::kSplits/splits);
-    for (int r=0;r<m;r+=limit) {
-      k::DsaBatch batch{std::min(limit,m-r),context,pos+r};
+    // Split on absolute positions, not pass size. Appending to a restored
+    // prefix must use the same reduction as prefilling it in one pass.
+    using namespace k::dsa_detail;
+    const int first=panel && !draft ? std::max(0,kPanelStart-pos) : m;
+    const int end=std::min(m,kPanelLimit-pos);
+    auto* decoded=reinterpret_cast<Decoded*>(scratch);
+    if (first<end) {
+      DecodeKV<<<(pos+end+3)/4,256>>>(Target(),decoded,pos+end);
+      HIP_OK(hipGetLastError());
+    }
+    for (int r=0;r<m;) {
+      const bool tiled=r>=first && r<end;
+      const int boundary=tiled ? end : r<first ? std::min(m,first) : m;
+      k::DsaBatch batch{std::min(limit,boundary-r),context,pos+r};
       if (context<=k::kDsaTopK) {
         ConsecutiveIds<<<dim3((count+255)/256,batch.queries),256>>>(a->ids,count);
       } else {
@@ -264,7 +280,11 @@ class Cache {
       };
       if (draft) attend(Draft());
       else if (!panel) attend(Target());
-      else attend.template operator()<true>(Target());
+      else if (tiled) {
+        HIP_OK(k::launch_dsa_panel(q+r*4096,decoded,a->ids,out+r*4096,batch,count,
+                                   reinterpret_cast<Partial*>(a->partials),nullptr));
+      } else attend.template operator()<true>(Target());
+      r+=batch.queries;
     }
   }
  private:

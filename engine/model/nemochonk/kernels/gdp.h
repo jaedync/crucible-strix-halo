@@ -48,6 +48,8 @@ struct GdpState {
   float* history;  // [3,16896], raw QKV from the oldest to the latest token
 };
 
+struct WideFactors { float values[4][3]; };
+
 struct WideRead {
   const float* logits;   // [3]
   const uint16_t* norm;  // [3072], BF16 bits
@@ -306,23 +308,28 @@ __device__ __forceinline__ float residual_sum(float x) {
   return x;
 }
 
-template <int Threads, bool Native = false, class Storage>
-__global__ void __launch_bounds__(Threads) residual(Storage* streams, WideRead a, WideRead b, WideWrite w) {
+template <int Threads, bool Native = false, bool Prepared=false, bool Two=false, bool Extra=false, class Storage>
+__global__ void __launch_bounds__(Threads) residual(Storage* streams, WideRead a, WideRead b, WideWrite w,
+                                                   WideFactors factors={}) {
   constexpr int pairs = kWideWidth / (2 * Threads), waves = Threads / 32;
   static_assert(kWideWidth % (2 * Threads) == 0);
   const int tid = threadIdx.x, lane = tid % 32, wave = tid / 32;
   const size_t row = size_t(blockIdx.x) * kWideWidth;
-  const bool writing = w.update != nullptr, two = b.output != nullptr;
-  __shared__ float coefficients[4][3], partial[2][waves];
-  if (tid < 3) {
-    coefficients[0][tid] = stream_value<Native>(sigmoid(scalar(a.logits, 3, tid)));
-    if (two) coefficients[1][tid] = stream_value<Native>(sigmoid(scalar(b.logits, 3, tid)));
-    if (writing) {
-      coefficients[2][tid] = 2.f * sigmoid(scalar(w.logits, 3, tid));
-      coefficients[3][tid] = fmaf(-0.1f, sigmoid(-scalar(w.retention, 3, tid)), 1.f);
+  const bool writing = Prepared || w.update != nullptr, two = Prepared ? Two : b.output != nullptr;
+  __shared__ float partial[2][waves];
+  __shared__ WideFactors shared;
+  if constexpr (!Prepared) {
+    if (tid < 3) {
+      shared.values[0][tid] = stream_value<Native>(sigmoid(scalar(a.logits, 3, tid)));
+      if (two) shared.values[1][tid] = stream_value<Native>(sigmoid(scalar(b.logits, 3, tid)));
+      if (writing) {
+        shared.values[2][tid] = 2.f * sigmoid(scalar(w.logits, 3, tid));
+        shared.values[3][tid] = fmaf(-0.1f, sigmoid(-scalar(w.retention, 3, tid)), 1.f);
+      }
     }
+    __syncthreads();
   }
-  __syncthreads();
+  const auto& coefficients=Prepared ? factors.values : shared.values;
   float first[pairs * 2], second[pairs * 2];
   float sa = 0, sb = 0;
 #pragma unroll
@@ -331,7 +338,7 @@ __global__ void __launch_bounds__(Threads) residual(Storage* streams, WideRead a
     float update = 0;
     if (writing) {
       update = w.update[row + col];
-      if (w.extra) update += w.extra[row + col];
+      if (Prepared ? Extra : w.extra!=nullptr) update += w.extra[row + col];
     }
     float u = 0, v = 0;
 #pragma unroll
@@ -595,6 +602,33 @@ inline hipError_t LaunchGdpParallel(hipStream_t stream,int rows,GdpWeights w,Gdp
     }
   }
   return hipSuccess;
+}
+
+// The same checkpoint logits apply to every token. Compute on the device
+// once to preserve the native expf and BF16 rounding rules.
+static __global__ void PrepareWide(const float* a,const float* b,const float* write,
+                                   const float* retention,WideFactors* out) {
+  using namespace gdp_detail;
+  const int i=threadIdx.x;
+  if (i>=3) return;
+  out->values[0][i]=stream_value<true>(sigmoid(a[i]));
+  out->values[1][i]=b ? stream_value<true>(sigmoid(b[i])) : 0.f;
+  out->values[2][i]=2.f*sigmoid(write[i]);
+  out->values[3][i]=fmaf(-0.1f,sigmoid(-retention[i]),1.f);
+}
+
+template<class Storage>
+inline hipError_t ApplyWide(hipStream_t stream,int rows,Storage* streams,WideRead a,WideRead b,
+                            WideWrite w,WideFactors factors) {
+  auto launch=[&]<bool Two,bool Extra>() {
+    gdp_detail::residual<256,true,true,Two,Extra><<<rows,256,0,stream>>>(streams,a,b,w,factors);
+  };
+  if (b.output) {
+    if (w.extra) launch.template operator()<true,true>();
+    else launch.template operator()<true,false>();
+  } else if (w.extra) launch.template operator()<false,true>();
+  else launch.template operator()<false,false>();
+  return hipGetLastError();
 }
 
 // streams[T,3,3072] initially contains three copies of each embedding. The

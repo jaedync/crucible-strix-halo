@@ -1,7 +1,13 @@
 # NemoChonk Nano: text inference contract
 
 The target is [NemoChonk-Nano-95B-A7B-Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/tree/9cd610c3f4de49ebdaed5ca745acee74757713d6).
-This document specifies the checkpoint and the reference operations. Since `v0.46.0`, the default `gfx1151` GPU path packs trunk linears as `Q8_G64` at load time, uses a `Q4_G64` draft head for `Propose` only (verified against full `Q8_G64`), and keeps routed experts in native `MXFP4`; `CRUCIBLE_EXACT=1` keeps the original `MXFP8` and BF16 projections.
+This document specifies the checkpoint and the reference operations.
+The default `gfx1151` path packs projections at load time.
+GDP inputs use Q4. Dense and shared FFNs and routed down projections use Q5.
+GDP outputs and DSA query, key, value and output projections use Q6.
+Each group of 32 weights shares a signed BF16 scale fitted by least squares.
+The router, index projections and full output head of the target use `Q8_G64`.
+Both modes keep routed experts in native `MXFP4`. `CRUCIBLE_EXACT=1` keeps the original `MXFP8` and BF16 projections.
 
 Sources: [Mistral's inference code](https://github.com/mistral/Mistral5-NemoChonk-Preview/tree/16916ca8d880553d3fa46e40715654c1b6d2f2c3/vllm/models/mistral/mistral_large5/nvidia),
 its `common/layer_pattern.py` and `transformers_utils/configs/mistral.py`, and
@@ -112,6 +118,10 @@ On rejection, the GPU commits the GDP snapshot at the last accepted input. The C
 The committed length limits KV visibility.
 
 The server uses MTP-3 by default. Use `--mtp-window 0` at startup or send `"spec": 0` in a request to disable it.
+MTP-3 sets an upper bound. The draft stops early when the two highest block scores differ by less than one.
+The first 16,384 IDs use a Q4 draft head. Each remaining band of 32 IDs contributes one candidate.
+The draft selects that ID from the last committed target row and scores it with the Q8 head.
+The target always verifies against the full vocabulary.
 For the vendor sampler, the target and draft use the same random key for each seed, absolute position and token ID.
 The target selects the largest `p_i / (-log U_i)` after filtering. Independent exponential clocks with rates `p_i` give each ID probability `p_i`.
 The verifier emits that draw even on a mismatch. The draft changes only the number of rows that the verifier can commit.

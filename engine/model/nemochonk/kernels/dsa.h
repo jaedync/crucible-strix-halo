@@ -526,7 +526,121 @@ __global__ void __launch_bounds__(256) merge(const Partial* __restrict__ partial
   out[h * 256 + d] = (numerator + error) / divisor;
 }
 
+// Reuse this expanded prefix across prompt queries only. The persistent
+// cache and all snapshots retain the original FP8 representation.
+constexpr int kPanelStart = 128, kPanelLimit = 32768;
+using B16 = short __attribute__((ext_vector_type(16)));
+using F8 = float __attribute__((ext_vector_type(8)));
+struct alignas(32) Decoded {
+  B16 key[16];
+  uint16_t value[256];
+};
+static __global__ void DecodeKV(const DsaKvRow* rows, Decoded* decoded, int count) {
+  int row = blockIdx.x * 4 + threadIdx.x / 64, j = threadIdx.x % 64;
+  if (row >= count) return;
+  auto key = unpack4(reinterpret_cast<const unsigned*>(rows[row].k)[j], rows[row].scale[j / 32]);
+  auto value = unpack4(reinterpret_cast<const unsigned*>(rows[row].v)[j], rows[row].scale[2 + j / 32]);
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    reinterpret_cast<short*>(decoded[row].key)[4 * j + i] = format::Bfloat(key[i]);
+    decoded[row].value[4 * j + i] = format::Bfloat(value[i]);
+  }
+}
+// A wave evaluates all sixteen query heads against sixteen selected keys.
+// Share the probabilities across the 256 value channels in the block.
+static __global__ void __launch_bounds__(256)
+    GatherAttention(const float* __restrict__ query, const Decoded* __restrict__ cache,
+                    const int* __restrict__ ids, DsaBatch batch, int k, Partial* __restrict__ partials) {
+  constexpr int Splits = 2;
+  __shared__ B16 qs[16][16];
+  __shared__ float score[128][16];
+  __shared__ int key[128];
+  __shared__ float rescale[16];
+  const int t = threadIdx.x, w = t / 32, l = t & 31, r = blockIdx.y, split = blockIdx.x;
+  const int visible = batch.visible(r), span = min(k, visible);
+  // The query projection already rounded to BF16.
+  B16 q;
+#pragma unroll
+  for (int j = 0; j < 16; ++j) q[j] = __float_as_uint(query[r * 4096 + t * 16 + j]) >> 16;
+  qs[t % 16][t / 16] = q;
+  float maximum = -inf, denominator = 0;
+  float sums[16] = {};
+  for (int base = split * 128; base < span; base += 128 * Splits) {
+    __syncthreads();
+    const int i = w * 16 + (l & 15);
+    int id = base + i < span ? ids[r * k + base + i] : -1;
+    const bool valid = unsigned(id) < unsigned(visible);
+    if (l < 16) key[i] = valid ? id : 0;
+    F8 acc = {};
+#pragma unroll 4
+    for (int j = 0; j < 16; ++j) {
+      auto a = qs[j][l & 15];
+      auto b = cache[valid ? id : 0].key[j];
+      acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, acc);
+    }
+#pragma unroll
+    for (int h = 0; h < 8; ++h) score[i][2 * h + l / 16] = valid ? acc[h] * 0.0625f : -inf;
+    __syncthreads();
+    // A half wave normalizes one head over the current 128 keys.
+    float peak = maximum;
+    float s[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      s[j] = score[(t & 15) + 16 * j][t / 16];
+      peak = fmaxf(peak, s[j]);
+    }
+#pragma unroll
+    for (int d = 8; d; d /= 2) peak = fmaxf(peak, __shfl_xor(peak, d, 16));
+    float local = 0;
+    const float origin = peak == -inf ? 0 : peak;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const float p = expf(s[j] - origin);
+      local += p;
+      score[(t & 15) + 16 * j][t / 16] = p;
+    }
+#pragma unroll
+    for (int d = 8; d; d /= 2) local += __shfl_xor(local, d, 16);
+    const float scale = expf(maximum - origin);
+    denominator = fmaf(denominator, scale, local);
+    maximum = peak;
+    if (!(t % 16)) rescale[t / 16] = scale;
+    __syncthreads();
+#pragma unroll
+    for (int h = 0; h < 16; ++h) sums[h] *= rescale[h];
+#pragma unroll 4
+    for (int j = 0; j < min(span - base, 128); ++j) {
+      const float v = format::Expand(cache[key[j]].value[t]);
+#pragma unroll
+      for (int h = 0; h < 16; ++h) sums[h] = fmaf(v, score[j][h], sums[h]);
+    }
+  }
+#pragma unroll
+  for (int h = 0; h < 16; ++h) {
+    auto& partial = partials[(r * 16 + h) * Splits + split];
+    partial.numerator[t] = sums[h];
+    partial.residual[t] = 0;
+  }
+  if (!(t % 16)) {
+    auto& partial = partials[(r * 16 + t / 16) * Splits + split];
+    partial.denominator = denominator;
+    partial.denom_error = 0;
+    partial.maximum = maximum;
+  }
+}
 }  // namespace dsa_detail
+
+// The selected IDs must form a compact causal list with padding at the end.
+inline hipError_t launch_dsa_panel(const float* q, const dsa_detail::Decoded* rows, const int* ids,
+                                   float* out, DsaBatch batch, int count, dsa_detail::Partial* scratch,
+                                   hipStream_t stream) {
+  dsa_detail::GatherAttention<<<dim3(2, batch.queries), 256, 0, stream>>>(q, rows, ids, batch, count,
+                                                                          scratch);
+  auto status = hipGetLastError();
+  if (status != hipSuccess) return status;
+  dsa_detail::merge<><<<batch.queries * 16, 256, 0, stream>>>(scratch, out, nullptr, 2);
+  return hipGetLastError();
+}
 
 // All launchers enqueue on 'stream'. Arrays are contiguous, non-overlapping device
 // buffers. Supply finite inputs, with no overflow in scales, dot products or sums.

@@ -103,7 +103,140 @@ static void CheckMatrix(int n, int k) {
   std::printf("PASS Q%d_G64 n=%d k=%d\n",Four ? 4 : 8,n,k);
 }
 
+// Unpack independently on the host, including the groups shared by
+// adjacent lanes. Check both WMMA paths against the stored BF16 weights.
+template<int Bits>
+static void CheckLow(int k) {
+  constexpr int n=128, count=512, limit=1<<(Bits-1);
+  std::mt19937 rng(k+Bits);
+  std::vector<uint16_t> w(n*k);
+  std::vector<float> x(count*k);
+  for (int i=32;i<n*k;++i) w[i]=format::Bfloat((int(rng()%1025)-512)/256.f);
+  for (float& v:x) v=(int(rng()%33)-16)/16.f;
+  Buffer<uint16_t> dw(w), scales(w.size()/32), packed(x.size());
+  Buffer<uint8_t> codes(w.size()*Bits/8);
+  Buffer<int> bad(std::vector<int>{0});
+  Buffer<float> dx(x), dy(count*n), single(n);
+  g64::Matrix a{codes.ptr,scales.ptr,n,k,false,Bits};
+  NK_CHECK(g64::PackLow(dw.ptr,a,bad.ptr,codes.ptr+w.size()/2));
+  assert(!bad.Get()[0]);
+  const auto q=codes.Get();
+  const auto s=scales.Get();
+  std::vector<float> dense(w.size());
+  double mse=0;
+  for (int i=0;i<n*k;++i) {
+    const int row=i/k, col=i%k;
+    const int off=((row/32*(k/128)+col/128)*32+row%32)*128+col%128;
+    uint64_t word=0;
+    for (int j=0;j<4;++j) word|=uint64_t(q[off/8*4+j])<<(8*j);
+    for (int j=0;j<Bits-4;++j) word|=uint64_t(q[w.size()/2+off/8*(Bits-4)+j])<<(32+8*j);
+    const int raw=(word>>(off%8*Bits))&(2*limit-1);
+    dense[i]=format::Expand(s[i/32])*(raw>=limit ? raw-2*limit : raw);
+    mse+=std::pow(dense[i]-format::Expand(w[i]),2);
+  }
+  assert(mse/w.size()<2.0/(limit*limit));
+  for (int m:{1,2,3,4,5,6,67,128}) {
+    NK_CHECK(g64::Project<false>(a,dx.ptr,dy.ptr,m));
+    const auto out=dy.Get();
+    if (m==128 && k!=1536) {
+      Buffer<uint16_t> tile(w.size());
+      NK_CHECK(g64::ProjectPanel(a,dx.ptr,dy.ptr,m,packed.ptr,tile.ptr));
+      auto panel=dy.Get();
+      for (int i=0;i<m*n;++i) assert(panel[i]==format::Expand(format::Bfloat(out[i])));
+    }
+    for (int r=0;r<m;++r) {
+      if (m<=6) {
+        NK_CHECK(g64::Project<false>(a,dx.ptr+r*k,single.ptr,1));
+        auto values=single.Get();
+        assert(std::equal(values.begin(),values.end(),out.begin()+r*n));
+      }
+      for (int c=0;c<n;++c) {
+        double total=0;
+        for (int j=0;j<k;++j) {
+          float v=dense[c*k+j];
+          if (m>6) v=format::Expand(format::Bfloat(v));
+          total+=double(v)*x[r*k+j];
+        }
+        assert(std::abs(total-out[r*n+c])<0.002);
+      }
+    }
+  }
+  {
+    Buffer<uint16_t> tile(w.size());
+    NK_CHECK(g64::Project<true>(a,dx.ptr,dy.ptr,count));
+    const auto ref=dy.Get();
+    NK_CHECK(hipMemset(dy.ptr,0,dy.n*sizeof(float)));
+    NK_CHECK(g64::ProjectPanel(a,dx.ptr,dy.ptr,count,packed.ptr,tile.ptr));
+    assert(dy.Get()==ref);
+    NK_CHECK(g64::Project<false>(a,dx.ptr,dy.ptr,count));
+    const auto raw=dy.Get();
+    NK_CHECK(hipMemset(dy.ptr,0,dy.n*sizeof(float)));
+    NK_CHECK((g64::ProjectPanel<false,false,false>(a,dx.ptr,dy.ptr,count,packed.ptr,tile.ptr)));
+    assert(dy.Get()==raw);
+  }
+  std::printf("PASS Q%d_G32 n=%d k=%d\n",Bits,n,k);
+}
+
+// The GDP input has enough columns to reuse one LDS buffer. Compare it
+// against the regular two-stage kernel at the actual model dimensions.
+static void CheckGdpPanel() {
+  constexpr int n=18432,k=3072,m=512;
+  std::mt19937 rng(26);
+  std::vector<uint8_t> codes(n*k/2);
+  std::vector<float> x(m*k);
+  for (auto& v:codes) v=rng();
+  for (auto& v:x) v=(int(rng()%257)-128)/128.f;
+  Buffer<uint8_t> raw(codes);
+  Buffer<uint16_t> scales(std::vector<uint16_t>(n*k/32,format::Bfloat(0.125f)));
+  Buffer<uint16_t> packed(x.size()), tile(n*k);
+  Buffer<float> dx(x),y(m*n);
+  g64::Matrix a{raw.ptr,scales.ptr,n,k,false,4};
+  NK_CHECK(g64::ProjectPanel(a,dx.ptr,y.ptr,m,packed.ptr));
+  const auto ref=y.Get();
+  NK_CHECK(hipMemset(y.ptr,0,y.n*sizeof(float)));
+  NK_CHECK(g64::ProjectPanel(a,dx.ptr,y.ptr,m,packed.ptr,tile.ptr));
+  assert(y.Get()==ref);
+}
+
+// Every band admits one contextual candidate. A high logit left from an
+// earlier proposal must not remain eligible in a later band.
+static void CheckTail() {
+  constexpr int n=384,k=3072,first=128;
+  std::vector<uint16_t> w(n*k);
+  std::vector<float> x(k),p(n);
+  std::mt19937 rng(779);
+  for (auto& v:w) v=format::Bfloat((int(rng()%257)-128)/128.f);
+  for (float& v:x) v=(int(rng()%1025)-512)/512.f;
+  Buffer<uint16_t> dw(w), scales(w.size()/64);
+  Buffer<uint8_t> codes(w.size());
+  Buffer<int> bad(std::vector<int>{0});
+  Buffer<float> dx(x), full(n), tail(std::vector<float>(n,42.f));
+  g64::Matrix a{codes.ptr,scales.ptr,n,k};
+  NK_CHECK(g64::Pack<false>(dw.ptr,a,bad.ptr));
+  NK_CHECK(g64::Project<false>(a,dx.ptr,full.ptr,1));
+  const auto ref=full.Get();
+  for (int step=0;step<=32;++step) {
+    for (float& v:p) v=step ? float(rng()%8) : 0.f;
+    Buffer<float> device(p);
+    NK_CHECK(g64::DraftTail(a,dx.ptr,tail.ptr,device.ptr,first));
+    auto out=tail.Get();
+    for (int i=0;i<first;++i) assert(out[i]==42.f);
+    for (int i=first;i<n;i+=32) {
+      const int best=std::max_element(p.begin()+i,p.begin()+i+32)-p.begin();
+      for (int j=i;j<i+32;++j) assert(out[j]==(j==best ? ref[j] : -INFINITY));
+    }
+  }
+  std::puts("PASS contextual draft tail");
+}
+
 int main() {
+  CheckGdpPanel();
+  CheckTail();
+  for (int k:{1536,3072,4096,12288}) {
+    CheckLow<4>(k);
+    CheckLow<5>(k);
+    CheckLow<6>(k);
+  }
   for (int k:{768,1536,3072,4096,6144,12288}) CheckMatrix<false>(k==4096 ? 128 : 73,k);
   CheckMatrix<false>(256,3072);
   CheckMatrix<false>(128,12288);

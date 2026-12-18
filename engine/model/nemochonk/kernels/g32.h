@@ -1,0 +1,290 @@
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+#include "mxfp8.h"
+
+namespace crucible::nemochonk::kernels::g64 {
+struct Matrix {
+  uint8_t* values;
+  uint16_t* scales;
+  int n, k;
+  bool panel = false;
+  int bits = 8;
+};
+
+// Keep one cache line of nibbles together. A verify wave visits four
+// lines; a WMMA tile consumes four successive 32-element slices of each.
+__device__ __forceinline__ unsigned LowOffset(unsigned row, unsigned j, int k) {
+  return (row & ~31u) * k + (j / 128) * 4096 + (row & 31) * 128 + j % 128;
+}
+
+// A wave fits one 32-element block. Fit both end points with a signed
+// scale so the larger extreme can use the additional negative code.
+template <int Bits>
+__global__ void PackLowGroups(const uint16_t* src, Matrix a, int* bad, uint8_t* extra) {
+  constexpr int limit = 1 << (Bits - 1);
+  const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= unsigned(a.n * a.k)) return;
+  const float x = format::Expand(src[i]);
+  if (!isfinite(x)) atomicExch(bad, 1);
+  float peak = x;
+#pragma unroll
+  for (int d = 16; d; d /= 2) {
+    const float v = __shfl_xor(peak, d, 32);
+    if (fabsf(v) > fabsf(peak) || (fabsf(v) == fabsf(peak) && v < peak)) peak = v;
+  }
+  float best = 0, err = INFINITY;
+  for (int iter = 0; iter < 9; ++iter) {
+    const float trial = peak ? -peak / (limit - 1 + 0.25f * iter) : 1.f;
+    const float q = fminf(limit - 1, fmaxf(-limit, rintf(x / trial)));
+    float xy = x * q, xx = q * q;
+#pragma unroll
+    for (int d = 16; d; d /= 2) {
+      xy += __shfl_xor(xy, d, 32);
+      xx += __shfl_xor(xx, d, 32);
+    }
+    const float s = xx ? format::Expand(format::Bfloat(xy / xx)) : 0;
+    const float diff = x - q * s;
+    float mse = diff * diff;
+#pragma unroll
+    for (int d = 16; d; d /= 2) mse += __shfl_xor(mse, d, 32);
+    if (mse < err) {
+      best = s;
+      err = mse;
+    }
+  }
+  const int q = best ? int(fminf(limit - 1, fmaxf(-limit, rintf(x / best)))) : 0;
+  if (!(i & 31)) a.scales[i / 32] = format::Bfloat(best);
+  uint64_t word = uint64_t(q & ((1 << Bits) - 1)) << ((i & 7) * Bits);
+#pragma unroll
+  for (int d = 4; d; d /= 2) word |= __shfl_xor(word, d, 8);
+  if (i & 7) return;
+  const unsigned index = LowOffset(i / a.k, i % a.k, a.k) / 8;
+  reinterpret_cast<uint32_t*>(a.values)[index] = uint32_t(word);
+  if constexpr (Bits == 5) extra[index] = word >> 32;
+  if constexpr (Bits == 6) reinterpret_cast<uint16_t*>(extra)[index] = word >> 32;
+}
+
+inline hipError_t PackLow(const uint16_t* src, Matrix a, int* bad, uint8_t* extra) {
+  if (!src || !a.values || !a.scales || !bad || (a.bits > 4 && !extra) || a.n <= 0 || a.k <= 0 ||
+      a.n % 32 || a.k % 512 || a.bits < 4 || a.bits > 6 || int64_t(a.n) * a.k > INT32_MAX)
+    return hipErrorInvalidValue;
+  const int grid = a.n * a.k / 256;
+  if (a.bits == 4) PackLowGroups<4><<<grid, 256>>>(src, a, bad, extra);
+  if (a.bits == 5) PackLowGroups<5><<<grid, 256>>>(src, a, bad, extra);
+  if (a.bits == 6) PackLowGroups<6><<<grid, 256>>>(src, a, bad, extra);
+  return hipGetLastError();
+}
+
+// Sixteen codes use one aligned 64-bit load and, above four bits, a
+// parallel 16- or 32-bit load. Only two codes cross a word boundary.
+template <int Bits, bool Stream = false>
+struct Block {
+  using PackedCodePair = unsigned __attribute__((ext_vector_type(2)));
+  PackedCodePair lo;
+  unsigned hi = 0;
+  float scale;
+  __device__ __forceinline__ Block(Matrix a, unsigned row, unsigned j) {
+    const unsigned i = LowOffset(row, j, a.k) / 16;
+    const auto* extra = a.values + unsigned(a.n * a.k) / 2;
+    if constexpr (Stream) {
+      // Decode visits each weight once. Keep the cache for shared inputs.
+      const auto w = StreamRsrc(reinterpret_cast<const uint32_t*>(a.values), a.n * a.k / 2);
+      lo = __builtin_amdgcn_raw_buffer_load_b64(w, i * 8, 0, linear::kCold);
+    } else
+      lo = reinterpret_cast<const PackedCodePair*>(a.values)[i];
+    if constexpr (Bits == 5) hi = reinterpret_cast<const uint16_t*>(extra)[i];
+    if constexpr (Bits == 6) hi = reinterpret_cast<const uint32_t*>(extra)[i];
+    scale = format::Expand(a.scales[(row * a.k + j) / 32]);
+  }
+  __device__ __forceinline__ float Value(int t) const {
+    const unsigned offset = (t & 7) * Bits;
+    const unsigned word = lo[t / 8];
+    if (offset + Bits <= 32) return float(int(word << (32 - Bits - offset)) >> (32 - Bits));
+    const unsigned tail = hi >> ((t / 8) * (Bits - 4) * 8);
+    const unsigned v = offset >= 32 ? tail >> (offset - 32) : (word >> offset) | (tail << (32 - offset));
+    return float(int(v << (32 - Bits)) >> (32 - Bits));
+  }
+};
+
+template <int Bits>
+struct LowPrefill {
+  Matrix a;
+  __device__ __forceinline__ linear::Short16 operator()(size_t i) const {
+    Block<Bits> block(a, unsigned(i) / a.k, unsigned(i) % a.k);
+    linear::Short16 fragment;
+#pragma unroll
+    for (int j = 0; j < 16; ++j) {
+      const unsigned bits = __float_as_uint(block.Value(j) * block.scale);
+      fragment[j] = short((bits + 0x7fff + ((bits >> 16) & 1)) >> 16);
+    }
+    return fragment;
+  }
+};
+
+// Expand the matrix once rather than decoding it for every 128 rows.
+// Both operands now have the same layout as the four LDS planes.
+template <int Bits>
+__global__ void ExpandTile(LowPrefill<Bits> source, uint16_t* dst, int k) {
+  const unsigned t = blockIdx.x * 256 + threadIdx.x;
+  const unsigned row = t % 128, col = t / 128, tile = col / (k / 16), j = col % (k / 16);
+  const auto b = source((tile * 128 + row) * k + j * 16);
+  U32x4 v[2];
+  __builtin_memcpy(v, &b, sizeof(b));
+  auto* d = reinterpret_cast<U32x4*>(dst);
+  d[col * 256 + row] = v[0];
+  d[col * 256 + 128 + row] = v[1];
+}
+
+// Process adjacent row tiles together so they reuse the same weight lines.
+// The 16 KiB single-stage tile has higher occupancy for the GDP input.
+template <int Group, int Stages, bool Round>
+__global__ void __launch_bounds__(256)
+    TileProduct(const uint16_t* __restrict__ x, const uint16_t* __restrict__ w, float* __restrict__ y, int n,
+                int k) {
+  using namespace linear;
+  __shared__ PanelStage stages[Stages];
+  const int tile = blockIdx.x / Group;
+  const int cx = tile % (n / 128);
+  const int ry = tile / (n / 128) * Group + blockIdx.x % Group;
+  const int t = threadIdx.x, lane = t & 31;
+  const int r0 = (t / 128) * 64, c0 = ((t / 32) & 3) * 32 + (lane & 15);
+  const U32x4* in = reinterpret_cast<const U32x4*>(x + ry * 128 * k);
+  const U32x4* wt = reinterpret_cast<const U32x4*>(w + cx * 128 * k);
+  Float8 acc[4][2] = {};
+#pragma clang loop unroll_count(Stages)
+  for (int j = 0; j < k / 32; ++j) {
+    auto& s = stages[j % Stages];
+    const auto a = in[j * 512 + t], b = wt[j * 512 + t], c = in[j * 512 + t + 256], d = wt[j * 512 + t + 256];
+    if constexpr (Stages == 1) PanelSync();
+    s.a[t / 128][t % 128] = a;
+    s.a[2 + t / 128][t % 128] = c;
+    s.b[t / 128][t % 128] = b;
+    s.b[2 + t / 128][t % 128] = d;
+    PanelSync();
+#pragma unroll
+    for (int p = 0; p < 4; p += 2) {
+      const auto b0 = Join(s.b, c0, p), b1 = Join(s.b, c0 + 16, p);
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const auto aa = Join(s.a, r0 + 16 * i + (lane & 15), p);
+        acc[i][0] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(aa, b0, acc[i][0]);
+        acc[i][1] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(aa, b1, acc[i][1]);
+      }
+    }
+  }
+#pragma unroll
+  for (int i = 0; i < 32; ++i) {
+    int r = ry * 128 + r0 + 2 * i + (lane >> 4);
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+      const float v = acc[i / 8][h][i % 8];
+      y[r * n + cx * 128 + c0 + h * 16] = Round ? format::Expand(format::Bfloat(v)) : v;
+    }
+  }
+}
+
+template <bool Round>
+inline hipError_t ProjectTiles(Matrix a, const uint16_t* packed, float* y, int rows, uint16_t* tile) {
+  const int grid = a.n * a.k / 4096;
+  if (a.bits == 4)
+    ExpandTile<4><<<grid, 256>>>({a}, tile, a.k);
+  else if (a.bits == 5)
+    ExpandTile<5><<<grid, 256>>>({a}, tile, a.k);
+  else
+    ExpandTile<6><<<grid, 256>>>({a}, tile, a.k);
+  auto status = hipGetLastError();
+  if (status != hipSuccess) return status;
+  const int blocks = rows * a.n / (128 * 128);
+  if (a.n > linear::kMaxDenseK)
+    TileProduct<4, 1, Round><<<blocks, 256>>>(packed, tile, y, a.n, a.k);
+  else
+    TileProduct<4, 2, Round><<<blocks, 256>>>(packed, tile, y, a.n, a.k);
+  return hipGetLastError();
+}
+
+template <int Bits>
+__global__ void __launch_bounds__(256) LowPanel(Matrix a, const uint16_t* x, float* y) {
+  __shared__ linear::PanelStage stages[2];
+  const int first = blockIdx.y * 128;
+  linear::PanelBody<128, 0, true, true>(stages, linear::PanelDense<LowPrefill<Bits>>{{a}}, nullptr,
+                                        x + first * a.k, y + first * a.n, 128, a.n, a.k, a.n, false);
+}
+
+// Share each unpack across rows, and each input fragment across two
+// columns. Keep the same reduction tree for AR and verification.
+template <int Bits, int Rows, bool Round>
+__global__ void __launch_bounds__(linear::kNemoThreads) LowDecode(Matrix a, const float* x, float* y) {
+  constexpr int width = 16, cols = Rows == 1 ? 1 : 2;
+  const unsigned row = (blockIdx.x * linear::kWaves + threadIdx.x / 32) * cols, lane = threadIdx.x & 31;
+  const unsigned k = a.k;
+  float sums[cols][Rows] = {};
+#pragma unroll 1
+  for (unsigned j = lane * 16; j < k; j += 512) {
+    const Block<Bits, Bits != 5> first(a, row, j);
+    const Block<Bits, Bits != 5> second(a, row + cols - 1, j);
+    float parts[cols][Rows][4] = {};
+#pragma unroll
+    for (int t = 0; t < width; t += 4) {
+      mx8::Four v[Rows];
+#pragma unroll
+      for (int r = 0; r < Rows; ++r)
+        v[r] = __builtin_bit_cast(mx8::Four, *reinterpret_cast<const U32x4*>(x + r * k + j + t));
+#pragma unroll
+      for (int c = 0; c < cols; ++c) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          const float weight = (c ? second : first).Value(t + i);
+#pragma unroll
+          for (int r = 0; r < Rows; ++r) parts[c][r][i] = fmaf(weight, v[r][i], parts[c][r][i]);
+        }
+      }
+    }
+#pragma unroll
+    for (int c = 0; c < cols; ++c)
+#pragma unroll
+      for (int r = 0; r < Rows; ++r) {
+        const auto& p = parts[c][r];
+        sums[c][r] = fmaf((p[0] + p[1]) + (p[2] + p[3]), (c ? second : first).scale, sums[c][r]);
+      }
+  }
+#pragma unroll
+  for (int c = 0; c < cols; ++c)
+#pragma unroll
+    for (int r = 0; r < Rows; ++r) {
+      const float v = linear::Sum(sums[c][r]);
+      if (!lane) y[r * a.n + row + c] = Round ? format::Expand(format::Bfloat(v)) : v;
+    }
+}
+
+template <int Bits, bool Round>
+inline hipError_t ProjectLow(Matrix a, const float* x, float* y, int rows, bool prefill) {
+  auto launch = [&]<int R>() {
+    const int blocks = a.n / linear::kWaves / (R == 1 ? 1 : 2);
+    LowDecode<Bits, R, Round><<<blocks, linear::kNemoThreads>>>(a, x, y);
+  };
+  switch (prefill ? 0 : rows) {
+    case 1:
+      launch.template operator()<1>();
+      break;
+    case 2:
+      launch.template operator()<2>();
+      break;
+    case 3:
+      launch.template operator()<3>();
+      break;
+    case 4:
+      launch.template operator()<4>();
+      break;
+    case 5:
+      launch.template operator()<5>();
+      break;
+    case 6:
+      launch.template operator()<6>();
+      break;
+    default:
+      linear::DensePanelKernel<LowPrefill<Bits>, Round><<<dim3((a.n + 127) / 128, (rows + 127) / 128), 256>>>(
+          LowPrefill<Bits>{a}, x, y, rows, a.n, a.k, a.n);
+  }
+  return hipGetLastError();
+}
+}  // namespace crucible::nemochonk::kernels::g64

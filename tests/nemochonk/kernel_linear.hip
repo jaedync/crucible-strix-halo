@@ -119,6 +119,13 @@ static void Experts(bool down, int rows, bool real, bool prefill) {
       NK_CHECK(hipGetLastError());
       const auto prepared=dy.Get();
       const auto compact=packed.Get();
+      Buffer<uint16_t> grouped(slots*k);
+      linear::GroupInput<<<(slots*k/8+255)/256,256>>>(dx.ptr,grouped.ptr,perm.ptr,slots);
+      NK_CHECK(hipGetLastError());
+      NK_CHECK(hipMemset(packed.ptr,0xff,packed.n*sizeof(uint16_t)));
+      linear::ExpertPanelKernel<768><<<grid,128>>>(dt.ptr,groups.ptr,perm.ptr,grouped.ptr,packed.ptr,true,table.ptr,slots);
+      NK_CHECK(hipGetLastError());
+      assert(packed.Get()==compact);
       auto order=perm.Get();
       for (int i=0;i<slots;++i)
         for (int j=0;j<n;++j)
@@ -453,6 +460,7 @@ int main(int argc, char** argv) {
     for (int r : {1,2,3,4,5,6,7,8}) Experts(down,r,real,false);
     Experts(down,17,real,true);
     Experts(down,135,real,true);
+    Experts(down,181,real,true);
     Experts(down,277,real,true);
     Experts(down,363,real,true);
   }

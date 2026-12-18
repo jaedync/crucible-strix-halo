@@ -3,8 +3,15 @@
 This module defines the Nano Preview checkpoint, text model, MTP head and device operations.
 The host and HIP builds use the same forward schedule. The FFI layer manages requests, sampling and rollback.
 
-The default GPU path packs the linear weights as Q8_G64 at load time.
-Only draft proposals use the Q4_G64 head. The target verifies them with the Q8_G64 head.
+The default GPU path packs the GDP inputs as Q4 and the GDP outputs as Q6.
+The DSA query, key, value and output projections use Q6.
+The dense and shared FFNs and routed down projections use Q5.
+These projections use one fitted BF16 scale per 32 weights.
+The target router, index projections and output head use Q8 with 64 weights per scale.
+The draft uses Q4 for large projections and the first 16,384 vocabulary rows.
+For each remaining band of 32 IDs, the draft scores one candidate with the target weights.
+The previous committed target logits determine the candidate.
+The target verifies each proposal against all 262,144 tokens.
 Both modes keep the routed experts in MXFP4.
 
 Exact mode uses the original MXFP8 and BF16 projections.

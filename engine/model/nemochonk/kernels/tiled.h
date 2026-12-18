@@ -137,6 +137,10 @@ __global__ void __launch_bounds__(kNemoThreads) TiledKernel(
   }
   __shared__ Strip lhs[64],rhs[64];
   if (tile.span<=16) TiledBody<16,K,Paired,Striped>(table,tile,perm,x,y,activate,lhs,rhs,slots);
+  else if (tile.span<=32) TiledBody<32,K,Paired,Striped>(table,tile,perm,x,y,activate,lhs,rhs,slots);
+  // The unpaired load width must divide a strip. A 48-row tile needs
+  // 24 values per thread, which would cross the 64-value boundary.
+  else if (Paired && tile.span<=48) TiledBody<48,K,Paired,Striped>(table,tile,perm,x,y,activate,lhs,rhs,slots);
   else TiledBody<64,K,Paired,Striped>(table,tile,perm,x,y,activate,lhs,rhs,slots);
 }
 struct DenseBf {

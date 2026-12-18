@@ -199,6 +199,8 @@ class NemoSession final : public ffi::SessionBackend {
       std::vector<int> input{last_};
       if (depth) {
         auto draft = model_.Propose(last_,cursor_,depth);
+        Check(!draft.empty() && draft.size()<=size_t(depth),"invalid MTP proposal length");
+        depth=int(draft.size());
         input.insert(input.end(),draft.begin(),draft.end());
         progress_.draft_proposed += depth;
         ++progress_.draft_steps;
