@@ -137,7 +137,7 @@ docker run --rm --name crucible \
 - `--device /dev/kfd --device /dev/dri` give the container access to the GPU.
 - `--group-add` adds the numeric IDs of the host groups `video` and `render`. The names in the image can have other IDs.
 - `--security-opt seccomp=unconfined` is the setting that we tested. The ROCm container documentation uses it.
-- With `--vision`, the server writes the pixels of each request to `/dev/shm`: 11.1 MB for each 2560x1440 image. The
+- When vision is active (the default for multimodal checkpoints; disable with `--no-vision`), the server writes the pixels of each request to `/dev/shm`: 11.1 MB for each 2560x1440 image. The
   default 64 MB holds 4 such images and `--shm-size=1g` holds 95; a larger request uses the temp folder of the container.
 - The arguments after the image name go to `crucible serve`. The first argument is the pack directory in the container.
 - `--host 0.0.0.0` is necessary in the container, because Docker forwards the port to the container address.
@@ -233,7 +233,7 @@ docker run --rm --name crucible \
 ```
 
 - Without `--ctx`, the server uses 32,768 tokens. The model's native limit is 1,048,576.
-- The draft environment variables above are for Flash-Next packs. `--vision` also works on Qwen4, GLM-5.3-Flash, DeepSeek-V4.1-Flash, and Mistral 5 Nano.
+- The draft environment variables above are for Flash-Next packs. Vision is enabled by default on Qwen4, Flash-Next, GLM-5.3-Flash, DeepSeek-V4.1-Flash, and Mistral 5 Nano; pass `--no-vision` to disable it or `--vision` to require it.
 
 ## Stop
 

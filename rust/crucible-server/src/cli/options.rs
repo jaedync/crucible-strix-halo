@@ -372,6 +372,18 @@ fn actions() -> Vec<Action> {
             required: false,
         },
         Action {
+            option_strings: vec!["--memory-reserve-gib".into()],
+            dest: "memory_reserve_gib".into(),
+            kind: Kind::Store,
+            convert: Some(to_int),
+            choices: None,
+            default: Arg::None,
+            default_is_str: false,
+            metavar: Some("1..128".into()),
+            help: Some("Unified memory reserve in GiB kept free for the OS and host tools. Sets both the start-time admission reserve and the conversation cache host reserve unless --admission-reserve-mib or --host-reserve-mib overrides either one. Batched server only.".into()),
+            required: false,
+        },
+        Action {
             option_strings: vec!["--host-reserve-mib".into()],
             dest: "host_reserve_mib".into(),
             kind: Kind::Store,
@@ -764,19 +776,19 @@ fn actions() -> Vec<Action> {
             default: Arg::None,
             default_is_str: false,
             metavar: Some("N".into()),
-            help: Some("Largest request body: 1..64 MiB, or 1..1024 MiB with --vision (default 256). The default holds 16 bytes for each --ctx token, at least 1 MiB: 1 at 32768, 4 at 262144, 8 at 524288. ./crucible passes --max-body-mib 16.".into()),
+            help: Some("Largest request body: 1..64 MiB for text-only (default at least 16 MiB), or 1..1024 MiB with vision active (default 256 MiB).".into()),
             required: false,
         },
         Action {
-            option_strings: vec!["--vision".into()],
+            option_strings: vec!["--vision".into(), "--no-vision".into()],
             dest: "vision".into(),
-            kind: Kind::StoreTrue,
+            kind: Kind::BoolOptional,
             convert: None,
             choices: None,
-            default: Arg::Bool(false),
+            default: Arg::None,
             default_is_str: false,
             metavar: None,
-            help: Some("Load the vision tower and accept image_url parts (base64 data: URLs).".into()),
+            help: Some("Load the vision tower and accept image_url parts (base64 data: URLs). Enabled automatically when the checkpoint has a runnable vision tower and fits in UMA memory. Use --no-vision to disable image input and reclaim RAM.".into()),
             required: false,
         },
         Action {
@@ -1074,12 +1086,36 @@ impl Args {
     pub fn flag(&self, dest: &str) -> bool {
         self.get(dest).flag()
     }
+    pub fn opt_flag(&self, dest: &str) -> Option<bool> {
+        match self.get(dest) {
+            Arg::Bool(b) => Some(*b),
+            _ => None,
+        }
+    }
     pub fn str(&self, dest: &str) -> Option<String> {
         self.get(dest).str().map(str::to_string)
     }
     /// args.host as the address object.
     pub fn host(&self) -> Ip {
         ip_address(self.get("host").str().unwrap_or("127.0.0.1")).expect("listen_address checked it")
+    }
+}
+
+/// Requested vision mode from CLI flags: omitted (`Auto`), explicit `--vision` (`On`), or `--no-vision` (`Off`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VisionMode {
+    Auto,
+    On,
+    Off,
+}
+
+impl VisionMode {
+    pub fn from_args(args: &Args) -> Self {
+        match args.opt_flag("vision") {
+            Some(true) => Self::On,
+            Some(false) => Self::Off,
+            None => Self::Auto,
+        }
     }
 }
 
@@ -1166,5 +1202,39 @@ mod tests {
         assert_eq!(d1.int("moe_top_k"), Some(16));
         assert!(d1.flag("moe_alpha_norm"));
         assert!(p.parse_args(&["/tmp/ckpt".into(), "--moe-top-k".into(), "abc".into()]).is_err());
+    }
+
+    #[test]
+    fn vision_bool_optional_parses_auto_on_off_and_last_wins() {
+        let p = parser("crucible-server", "0.47.0", 80);
+        let auto = Args(p.parse_args(&["/tmp/ckpt".into()]).expect("auto"));
+        assert_eq!(auto.opt_flag("vision"), None);
+        assert_eq!(VisionMode::from_args(&auto), VisionMode::Auto);
+
+        let on = Args(p.parse_args(&["/tmp/ckpt".into(), "--vision".into()]).expect("on"));
+        assert_eq!(on.opt_flag("vision"), Some(true));
+        assert_eq!(VisionMode::from_args(&on), VisionMode::On);
+
+        let off = Args(p.parse_args(&["/tmp/ckpt".into(), "--no-vision".into()]).expect("off"));
+        assert_eq!(off.opt_flag("vision"), Some(false));
+        assert_eq!(VisionMode::from_args(&off), VisionMode::Off);
+
+        let on_then_off =
+            Args(p.parse_args(&["/tmp/ckpt".into(), "--vision".into(), "--no-vision".into()]).expect("last off"));
+        assert_eq!(VisionMode::from_args(&on_then_off), VisionMode::Off);
+
+        let off_then_on =
+            Args(p.parse_args(&["/tmp/ckpt".into(), "--no-vision".into(), "--vision".into()]).expect("last on"));
+        assert_eq!(VisionMode::from_args(&off_then_on), VisionMode::On);
+    }
+
+    #[test]
+    fn memory_reserve_gib_parses_integer_or_omitted() {
+        let p = parser("crucible-server", "0.47.0", 80);
+        let d0 = Args(p.parse_args(&["/tmp/ckpt".into()]).expect("default"));
+        assert_eq!(d0.int("memory_reserve_gib"), None);
+        let d1 = Args(p.parse_args(&["/tmp/ckpt".into(), "--memory-reserve-gib".into(), "12".into()]).expect("12"));
+        assert_eq!(d1.int("memory_reserve_gib"), Some(12));
+        assert!(p.parse_args(&["/tmp/ckpt".into(), "--memory-reserve-gib".into(), "nope".into()]).is_err());
     }
 }

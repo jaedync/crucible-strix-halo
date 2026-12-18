@@ -235,6 +235,8 @@ pub(super) struct Layout {
     pub streams: i64,
     pub reserve: i64,
     pub device: u64,
+    pub vision: bool,
+    pub vision_degraded: bool,
 }
 
 /// Apply the same allocation checks to the zero-config CLI and direct server starts.
@@ -253,7 +255,6 @@ pub(super) fn preflight(root: &Path, args: &Args, host: &HostMemory) -> Result<L
     if !matches!(args.int("prefill"), None | Some(0 | PREFILL)) {
         return Err(format!("NemoChonk requires --prefill {PREFILL} or 0."));
     }
-    let vision = args.flag("vision");
     if args.str("content_special_tokens").as_deref() == Some("parse") {
         return Err("NemoChonk requires --content-special-tokens text.".into());
     }
@@ -269,13 +270,21 @@ pub(super) fn preflight(root: &Path, args: &Args, host: &HostMemory) -> Result<L
     if args.flag("moe_alpha_norm") {
         return Err("NemoChonk does not support --moe-alpha-norm.".into());
     }
+    let mem_reserve_mib = match args.int("memory_reserve_gib") {
+        Some(g) if (1..=128).contains(&g) => Some(g * 1024),
+        Some(_) => return Err("--memory-reserve-gib must be in [1,128] GiB".into()),
+        None => None,
+    };
     // Keep the default total KV capacity at or below one million tokens.
     let ctx = args.int("ctx").unwrap_or(MAX_CONTEXT / streams);
-    let host_reserve = args.int("host_reserve_mib").unwrap_or_else(|| reserve_mib_for_class(host.class));
+    let host_reserve = args
+        .int("host_reserve_mib")
+        .or(mem_reserve_mib)
+        .unwrap_or_else(|| reserve_mib_for_class(host.class));
     if !(1024..=super::run::MAX_CONVERSATION_CACHE_MIB).contains(&host_reserve) {
         return Err("--host-reserve-mib must be in [1024,131072] MiB".into());
     }
-    let reserve = args.int("admission_reserve_mib").unwrap_or(host_reserve);
+    let reserve = args.int("admission_reserve_mib").or(mem_reserve_mib).unwrap_or(host_reserve);
     if !(1024..=super::run::MAX_CONVERSATION_CACHE_MIB).contains(&reserve) {
         return Err("NemoChonk requires --admission-reserve-mib in [1024,131072] MiB".into());
     }
@@ -283,7 +292,83 @@ pub(super) fn preflight(root: &Path, args: &Args, host: &HostMemory) -> Result<L
     let cache = args.int("conversation_cache_mib").unwrap_or(DEFAULT_CACHE_MIB);
     let replay = args.int("session_replay").unwrap_or(i64::from(cache != 0));
     let resume = args.int("slot_resume").unwrap_or(replay) != 0;
-    let device = admit_layout_with_vision(host, ctx, streams, resume, reserve, cache, vision)?;
+    let (device, vision, vision_degraded) =
+        admit_for_vision_mode(host, ctx, streams, resume, reserve, cache, super::options::VisionMode::from_args(args))?;
     check_snapshot(root)?;
-    Ok(Layout { ctx, streams, reserve, device })
+    Ok(Layout { ctx, streams, reserve, device, vision, vision_degraded })
+}
+
+pub fn admit_for_vision_mode(
+    host: &HostMemory,
+    ctx: i64,
+    streams: i64,
+    resume: bool,
+    reserve_mib: i64,
+    cache_mib: i64,
+    mode: super::options::VisionMode,
+) -> Result<(u64, bool, bool), String> {
+    match mode {
+        super::options::VisionMode::On => {
+            Ok((admit_layout_with_vision(host, ctx, streams, resume, reserve_mib, cache_mib, true)?, true, false))
+        }
+        super::options::VisionMode::Off => {
+            Ok((admit_layout_with_vision(host, ctx, streams, resume, reserve_mib, cache_mib, false)?, false, false))
+        }
+        super::options::VisionMode::Auto => {
+            match admit_layout_with_vision(host, ctx, streams, resume, reserve_mib, cache_mib, true) {
+                Ok(dev) => Ok((dev, true, false)),
+                Err(_) => match admit_layout_with_vision(host, ctx, streams, resume, reserve_mib, cache_mib, false) {
+                    Ok(dev) => Ok((dev, false, true)),
+                    Err(err) => Err(err),
+                },
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cli::options::VisionMode;
+    use crate::cli::uma_fit::classify_mem_kb;
+
+    fn host_gib(total: u64, free: u64) -> HostMemory {
+        let t = Some(total << 20);
+        HostMemory {
+            mem_total_kb: t,
+            mem_available_kb: Some(free << 20),
+            kfd_gfx: vec![],
+            class: classify_mem_kb(t),
+        }
+    }
+
+    #[test]
+    fn auto_vision_admits_on_96g_128g_degrades_on_tight_uma_and_explicit_vision_fails_closed() {
+        // 96 GB / 128 GB Strix Halo: vision is ON by default (3,339,231,232 B + 528 MiB included).
+        for gib in [96, 128] {
+            let h = host_gib(gib, gib - 8);
+            let (dev, vision, degraded) = admit_for_vision_mode(&h, MAX_CONTEXT, 1, true, 8192, DEFAULT_CACHE_MIB, VisionMode::Auto).unwrap();
+            assert!(vision && !degraded, "{gib} GB must admit vision by default");
+            let text_dev = admit_layout_with_vision(&h, MAX_CONTEXT, 1, true, 8192, DEFAULT_CACHE_MIB, false).unwrap();
+            assert_eq!(dev - text_dev, VISION_WEIGHTS + VISION_WORKSPACE);
+        }
+
+        // Tight host: text-only fits 63 GiB free + 1 GiB reserve + 2 GiB cache, but vision (+3.63 GiB) does not.
+        let tight = host_gib(96, 63);
+        let (_, vision_auto, degraded_auto) =
+            admit_for_vision_mode(&tight, MAX_CONTEXT, 1, false, 1024, DEFAULT_CACHE_MIB, VisionMode::Auto).unwrap();
+        assert!(!vision_auto && degraded_auto, "Auto must degrade gracefully to text-only on tight UMA");
+
+        // Explicit --vision fails closed on tight host.
+        assert!(admit_for_vision_mode(&tight, MAX_CONTEXT, 1, false, 1024, DEFAULT_CACHE_MIB, VisionMode::On).is_err());
+
+        // Explicit --no-vision succeeds silently (not marked degraded).
+        let (_, vision_off, degraded_off) =
+            admit_for_vision_mode(&tight, MAX_CONTEXT, 1, false, 1024, DEFAULT_CACHE_MIB, VisionMode::Off).unwrap();
+        assert!(!vision_off && !degraded_off);
+
+        // Too tight even for text-only fails closed in Auto mode too.
+        let tiny = host_gib(96, 50);
+        assert!(admit_for_vision_mode(&tiny, MAX_CONTEXT, 1, false, 1024, DEFAULT_CACHE_MIB, VisionMode::Auto).is_err());
+    }
 }

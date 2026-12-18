@@ -30,6 +30,8 @@ fn mtp_rows(context: i64, window: i64) -> i64 {
 }
 /// Runtime scratch and demand-paged working-set cushion required when auto-fitting above 4 concurrent streams.
 const WIDE_STREAM_SCRATCH_CUSHION_BYTES: u64 = 4 * BYTES_PER_GIB;
+/// Vision encoder scratch allowance for Qwen4 and Flash-Next at default 2560x1440 pixels (matches VisionEncoder::ScratchBytesFor).
+pub const QWEN_VISION_SCRATCH_BYTES: u64 = 448 * BYTES_PER_MIB;
 const CACHE_96G_MIB: i64 = 4096;
 const CACHE_TIGHT_MIB: i64 = 2048;
 
@@ -393,6 +395,7 @@ fn measure_storage(
     let mut weights_bytes: u64 = 0;
     let mut counted_mtp = false;
     let mut counted_mtp4 = false;
+    let mut counted_vision_k6 = false;
     let mut has_mtp = false;
     let mut exl3 = false;
     let check_inkling_head = is_inkling2 && !exact && head_screen != "0";
@@ -428,6 +431,8 @@ fn measure_storage(
                                 counted_mtp = true;
                             } else if name == "mtp4.safetensors" {
                                 counted_mtp4 = true;
+                            } else if name == "vision_k6.safetensors" {
+                                counted_vision_k6 = true;
                             }
                             if check_inkling_head && k == INKLING_HEAD {
                                 // Reserve conservatively when only the index is present during preflight.
@@ -528,6 +533,18 @@ fn measure_storage(
         if !counted_mtp4 {
             // Standalone mtp4.safetensors (official Dec 7 1207 BF16/FP8 MTP sidecar, ~912 MiB) sits outside index.json.
             if let Ok(meta) = fs::metadata(checkpoint.join("mtp4.safetensors")) {
+                weights_bytes = weights_bytes.saturating_add(meta.len());
+            }
+        }
+        if vision
+            && !counted_vision_k6
+            && !is_hy4
+            && !is_inkling2
+            && !is_glm5next
+            && !is_deepseekv41
+        {
+            // Standalone vision_k6.safetensors (~310 MiB) sits outside model.safetensors.index.json when added as a sidecar.
+            if let Ok(meta) = fs::metadata(checkpoint.join("vision_k6.safetensors")) {
                 weights_bytes = weights_bytes.saturating_add(meta.len());
             }
         }
@@ -743,12 +760,13 @@ fn recommend_deepseekv41_defaults(
     budget_bytes: u64,
     prefill_rows: i64,
     include_vision: bool,
+    reserve_override_mib: Option<i64>,
 ) -> UmaDefaults {
     let cfg = ckpt.deepseekv41_config.clone().unwrap_or_else(|| formats::DeepseekV41Config::flash_41(include_vision));
-    let reserve_mib = match host.class {
+    let reserve_mib = reserve_override_mib.unwrap_or(match host.class {
         MemoryClass::Full128G | MemoryClass::Unknown => DEEPSEEKV41_RESERVE_MIB_128G,
         MemoryClass::Mid96G | MemoryClass::Small => 6144,
-    };
+    });
     let reserve_bytes = (reserve_mib as u64).saturating_mul(BYTES_PER_MIB);
     let cap = |c: i64| c.min(cfg.max_position_embeddings);
     let include_mtp = ckpt.mtp_window != 0 && cfg.num_nextn_predict_layers > 0;
@@ -826,12 +844,19 @@ fn recommend_deepseekv41_defaults(
 /// Returns `None` for Hy4 checkpoints (single-slot fixed contract).
 pub fn recommend_defaults(host: &HostMemory, ckpt: &CheckpointFootprint, ple_host: bool) -> Option<UmaDefaults> {
     let moe = MoeFit::resolve(None, None, false);
+    let vision = if ckpt.is_deepseekv41 {
+        ckpt.deepseekv41_config.as_ref().is_some_and(|c| c.has_vision)
+    } else if ckpt.is_glm5next {
+        ckpt.glm5next_config.as_ref().is_some_and(|c| c.vision.is_some())
+    } else {
+        !ckpt.is_inkling2 && !ckpt.is_hy4
+    };
     let run = memory_fit::GlmRun {
         mtp: ckpt.mtp_window != 0,
-        vision: !ckpt.is_deepseekv41,
+        vision,
         ..memory_fit::GlmRun::default()
     };
-    recommend_with_run(host, ckpt, ple_host, run, moe)
+    recommend_with_run(host, ckpt, ple_host, run, moe, None)
 }
 
 pub(super) fn recommend_with_run(
@@ -840,17 +865,22 @@ pub(super) fn recommend_with_run(
     ple_host: bool,
     run: memory_fit::GlmRun,
     moe: MoeFit,
+    reserve_override_mib: Option<i64>,
 ) -> Option<UmaDefaults> {
     if ckpt.is_hy4 {
         return None;
     }
     let Some(budget_bytes) = effective_budget_bytes(host) else {
-        return Some(full_128g_defaults(host.class));
+        let mut defaults = full_128g_defaults(host.class);
+        if let Some(r) = reserve_override_mib {
+            defaults.host_reserve_mib = r;
+        }
+        return Some(defaults);
     };
-    let reserve_mib = reserve_mib_for_class(host.class);
+    let reserve_mib = reserve_override_mib.unwrap_or_else(|| reserve_mib_for_class(host.class));
     if ckpt.is_deepseekv41 {
         let budget = glm5next_budget_bytes(host)?;
-        return Some(recommend_deepseekv41_defaults(host, ckpt, budget, run.prefill, run.vision));
+        return Some(recommend_deepseekv41_defaults(host, ckpt, budget, run.prefill, run.vision, reserve_override_mib));
     }
     if ckpt.is_glm5next {
         let budget = glm5next_budget_bytes(host)?;
@@ -863,10 +893,12 @@ pub(super) fn recommend_with_run(
     // (reclaimable, already reflected in MemAvailable), not pinned GPU VRAM. Only charge ple_bytes when the
     // table is GPU-resident (ple_host == false).
     let ple_overhead = if !ckpt.is_qwen4_dense && !ple_host && ckpt.ple_bytes > 0 { ckpt.ple_bytes } else { 0 };
+    let vision_scratch = if run.vision { QWEN_VISION_SCRATCH_BYTES } else { 0 };
     let fixed_bytes = ckpt
         .weights_bytes
         .saturating_add(ple_overhead)
         .saturating_add(ckpt.head_screen_bytes)
+        .saturating_add(vision_scratch)
         .saturating_add(if ckpt.is_qwen4_dense { 0 } else { moe.stage_bytes(ckpt.is_qwen4) })
         .saturating_add((reserve_mib as u64).saturating_mul(BYTES_PER_MIB));
     let headroom = budget_bytes.saturating_sub(fixed_bytes);
@@ -904,7 +936,7 @@ pub(super) fn recommend_with_run(
                 }
             }
             if ckpt.weights_bytes == 0 || headroom >= slot_bytes.saturating_mul(4).saturating_add(cache_bytes) {
-                Some(full_128g_defaults(host.class))
+                Some(UmaDefaults { host_reserve_mib: reserve_mib, ..full_128g_defaults(host.class) })
             } else if headroom >= slot_bytes.saturating_mul(2).saturating_add((CACHE_96G_MIB as u64) * BYTES_PER_MIB) {
                 // Tighter headroom on 128 GB (e.g. 80-95 GB pack with background memory pressure): 2 full + 2 short.
                 Some(UmaDefaults {
@@ -1295,10 +1327,20 @@ mod tests {
         .map(String::from)
         .to_vec();
         let text_fit = crate::cli::zero_config::prepare_serve_with(&argv, None, &host, &hf, &fetch);
+        let ample_host = HostMemory {
+            mem_available_kb: Some((base + mtp + tower + (6 << 30) + 3_762_492_672 + 222_797_824 + (64 << 20)) / 1024),
+            ..host.clone()
+        };
+        let auto_vision_fit = crate::cli::zero_config::prepare_serve_with(&argv, None, &ample_host, &hf, &fetch);
         argv.push("--vision".into());
         let vision_fit = crate::cli::zero_config::prepare_serve_with(&argv, None, &host, &hf, &fetch);
         fs::remove_dir_all(dir).unwrap();
-        text_fit.unwrap();
+        let degraded = text_fit.unwrap();
+        assert!(degraded.argv.iter().any(|a| a == "--no-vision"), "{:?}", degraded.argv);
+        assert!(degraded.notes.iter().any(|n| n == formats::VISION_DEGRADED_NOTE), "{:?}", degraded.notes);
+        let auto_on = auto_vision_fit.unwrap();
+        assert!(!auto_on.argv.iter().any(|a| a == "--no-vision"), "{:?}", auto_on.argv);
+        assert!(!auto_on.notes.iter().any(|n| n == formats::VISION_DEGRADED_NOTE), "{:?}", auto_on.notes);
         assert!(vision_fit.unwrap_err().contains("UMA memory fit refused"));
         assert_eq!(default.weights_bytes, base + mtp);
         assert_eq!(text.weights_bytes, default.weights_bytes);
