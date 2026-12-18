@@ -299,6 +299,12 @@ inline NemoAblationSet LoadNemoAblationFile(const std::string& path, bool allow_
   return set;
 }
 
+// Dedicated exception for NemoChonk ablation loading/config failures so FFI error attribution
+// stays scoped to CRUCIBLE_ABLATE without catching unrelated std::invalid_argument exceptions.
+struct NemoAblationError : std::invalid_argument {
+  using std::invalid_argument::invalid_argument;
+};
+
 // Loads CRUCIBLE_ABLATE / CRUCIBLE_ABLATE_MODE for NemoChonk. Returns std::nullopt when unset.
 // Fail-closed on invalid CRUCIBLE_ABLATE_MODE, missing file, bad format, or unpinned SHA-256.
 inline std::optional<NemoAblationSet> LoadNemoAblationFromEnv(bool& request_mode, std::string& path_out) {
@@ -308,17 +314,22 @@ inline std::optional<NemoAblationSet> LoadNemoAblationFromEnv(bool& request_mode
   const char* mode = SwitchText("CRUCIBLE_ABLATE_MODE");
   if (mode && *mode) {
     if (std::string_view(mode) != "request") {
-      throw std::invalid_argument("CRUCIBLE_ABLATE_MODE must be request (or unset for process-wide ablation)");
+      throw NemoAblationError("CRUCIBLE_ABLATE_MODE must be request (or unset for process-wide ablation)");
     }
     if (!path || !*path) {
-      throw std::invalid_argument("CRUCIBLE_ABLATE_MODE=request needs CRUCIBLE_ABLATE=FILE");
+      throw NemoAblationError("CRUCIBLE_ABLATE_MODE=request needs CRUCIBLE_ABLATE=FILE");
     }
     request_mode = true;
   }
   if (!path || !*path) return std::nullopt;
   const char* any = SwitchText("CRUCIBLE_ABLATE_ANY_CHECKPOINT");
   const bool allow_unpinned = any && std::string_view(any) == "1";
-  NemoAblationSet set = LoadNemoAblationFile(path, allow_unpinned);
+  NemoAblationSet set;
+  try {
+    set = LoadNemoAblationFile(path, allow_unpinned);
+  } catch (const std::invalid_argument& e) {
+    throw NemoAblationError(e.what());
+  }
   path_out = path;
   if (!set.pin && allow_unpinned) {
     std::fprintf(stderr, "CRUCIBLE_ABLATE_ANY_CHECKPOINT=1: NemoChonk sidecar pin check skipped (measurement only)\n");

@@ -1,6 +1,6 @@
 # Abliterated mode (opt-in)
 
-Crucible supports opt-in runtime abliteration for three model families:
+Crucible supports opt-in runtime abliteration for three model families with reviewed sidecars (plus custom sidecars on GLM-5.3-Flash and Inkling-2-Mini):
 
 - **Mistral 5 Nano (NemoChonk)** (`NemoChonk-Nano-95B-A7B-Preview`)
 - **Qwen3.8-Flash-Next** (EXL3 3.05 bpw and EXL3 4.05 bpw packs)

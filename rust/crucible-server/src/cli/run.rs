@@ -336,9 +336,6 @@ fn hy4_start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Family, Ear
             if args.get("lora").str().is_some() {
                 return Err(m.error("--lora is only supported for Flash-Next and Qwen4 MoE checkpoints"));
             }
-            if args.str("ablate").is_some() || args.str("ablate_mode").is_some() {
-                return Err(m.error("--ablate is not supported for DeepSeek-V4.1 checkpoints"));
-            }
             if let Some(dt @ ("q8" | "q8-q4_1")) = args.str("kv_cache_dtype").as_deref() {
                 return Err(m.error(&format!("--kv-cache-dtype {dt} is only supported for Qwen4 MoE and Flash-Next checkpoints")));
             }
@@ -359,9 +356,6 @@ fn hy4_start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Family, Ear
             }
             if args.get("lora").str().is_some() {
                 return Err(m.error("--lora is only supported for Flash-Next and Qwen4 MoE checkpoints"));
-            }
-            if args.str("ablate").is_some() || args.str("ablate_mode").is_some() {
-                return Err(m.error("--ablate is not supported for DeepSeek-V4.1 checkpoints"));
             }
             if let Some(dt @ ("q8" | "q8-q4_1")) = args.str("kv_cache_dtype").as_deref() {
                 return Err(m.error(&format!("--kv-cache-dtype {dt} is only supported for Qwen4 MoE and Flash-Next checkpoints")));
@@ -390,7 +384,7 @@ fn hy4_start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Family, Ear
                 return Err(m.error("--lora is only supported for Flash-Next and Qwen4 MoE checkpoints"));
             }
             if args.str("ablate").is_some() || args.str("ablate_mode").is_some() {
-                return Err(m.error("--ablate is not supported for DeepSeek-V4.1 checkpoints"));
+                return Err(m.error("--ablate is not supported for Qwen4 dense checkpoints"));
             }
             if let Some(dt @ ("q8" | "q8-q4_1")) = args.str("kv_cache_dtype").as_deref() {
                 return Err(m.error(&format!("--kv-cache-dtype {dt} is only supported for Qwen4 MoE and Flash-Next checkpoints")));

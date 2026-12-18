@@ -294,3 +294,159 @@ fn cli_maps_ablate_flags_to_engine_env_and_preserves_env_backward_compat() {
         std::env::remove_var("CRUCIBLE_ABLATE_MODE");
     }
 }
+
+fn write_glm5next_tokenizer(dir: &Path) {
+    fs::write(
+        dir.join("chat_template.jinja"),
+        "{{ reasoning_effort }}{% if add_generation_prompt %}<think>{% endif %}",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("tokenizer.json"),
+        r#"{"model":{"type":"WordLevel","unk_token":"unknown","vocab":{
+            "unknown":0,"plan":1,"OK":2,"low":3,"<|endoftext|>":154820,"<|user|>":154827,"<|observation|>":154829,
+            "<|begin_of_image|>":154830,"<|end_of_image|>":154831,"<|image|>":154854,"<think>":154841,"</think>":154842}},
+            "added_tokens":[
+                {"id":154841,"content":"<think>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true},
+                {"id":154842,"content":"</think>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true}]}"#,
+    )
+    .unwrap();
+}
+
+fn write_inkling2_tokenizer(dir: &Path) {
+    let mut vocab = vec![r#""a":0,"b":1"#.to_string()];
+    let mut added = Vec::new();
+    for &(tok, id) in &crucible_chat::inkling2::SPECIAL_IDS {
+        vocab.push(format!(r#""{tok}":{id}"#));
+        added.push(format!(
+            r#"{{"id":{id},"content":"{tok}","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true}}"#
+        ));
+    }
+    fs::write(
+        dir.join("tokenizer.json"),
+        format!(
+            r#"{{"version":"1.0","truncation":null,"padding":null,"added_tokens":[{}],"normalizer":null,"pre_tokenizer":{{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":true,"use_regex":false}},"post_processor":null,"decoder":{{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":true,"use_regex":false}},"model":{{"type":"BPE","dropout":null,"unk_token":null,"continuing_subword_prefix":null,"end_of_word_suffix":null,"fuse_unk":false,"byte_fallback":false,"vocab":{{{}}},"merges":[]}}}}"#,
+            added.join(","),
+            vocab.join(","),
+        ),
+    )
+    .unwrap();
+    fs::write(
+        dir.join("tokenizer_config.json"),
+        r#"{"eos_token":"<|content_model_end_sampling|>","chat_template":"{% for m in messages %}{{ m.role }}:{{ m.content }}\n{% endfor %}"}"#,
+    )
+    .unwrap();
+}
+
+#[test]
+fn cli_supports_glm5_inkling2_qwen4_moe_and_rejects_qwen4_dense_with_exact_error() {
+    let s = Scratch::new("families");
+    let sidecar = s.0.join("abliteration_edit.safetensors");
+    fs::write(&sidecar, b"dummy").unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_crucible-server");
+
+    // 1. GLM-5.3-Flash, Inkling-2-Mini, and Qwen4 MoE must accept --ablate and forward CRUCIBLE_ABLATE + MODE=request.
+    for (tag, cfg_json) in [
+        ("glm5_next", r#"{"model_type":"glm5_next","max_position_embeddings":131072}"#),
+        ("inkling2_loop", r#"{"model_type":"inkling2_loop","max_position_embeddings":131072}"#),
+        ("qwen4_moe", r#"{"model_type":"qwen4_moe","hidden_size":2048}"#),
+    ] {
+        let ckpt = s.0.join(tag);
+        fs::create_dir_all(&ckpt).unwrap();
+        fs::write(ckpt.join("config.json"), cfg_json).unwrap();
+        match tag {
+            "glm5_next" => write_glm5next_tokenizer(&ckpt),
+            "inkling2_loop" => write_inkling2_tokenizer(&ckpt),
+            _ => write_minimal_tokenizer(&ckpt),
+        }
+
+        let env_log = s.0.join(format!("env_{tag}.txt"));
+        let fake_engine = s.0.join(format!("fake_engine_{tag}.sh"));
+        fs::write(
+            &fake_engine,
+            format!(
+                "#!/bin/sh\nprintf 'ABLATE=%s\\nMODE=%s\\n' \"$CRUCIBLE_ABLATE\" \"$CRUCIBLE_ABLATE_MODE\" > \"{}\"\nexit 2\n",
+                env_log.to_str().unwrap()
+            ),
+        )
+        .unwrap();
+        let mut perms = fs::metadata(&fake_engine).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&fake_engine, perms).unwrap();
+
+        let out = std::process::Command::new(bin)
+            .env_remove("CRUCIBLE_ABLATE")
+            .env_remove("CRUCIBLE_ABLATE_MODE")
+            .args([
+                "serve",
+                ckpt.to_str().unwrap(),
+                "--engine",
+                fake_engine.to_str().unwrap(),
+                "--no-update-check",
+                "--no-vision",
+                "--ablate",
+                sidecar.to_str().unwrap(),
+            ])
+            .output()
+            .expect("spawn crucible-server");
+        let got = fs::read_to_string(&env_log).unwrap_or_else(|e| {
+            panic!(
+                "{tag}: fake engine did not run ({e}); status={:?}, stderr={}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr)
+            )
+        });
+        assert_eq!(got, format!("ABLATE={}\nMODE=request\n", sidecar.to_str().unwrap()), "{tag}");
+    }
+
+    // 2. Qwen4 dense must fail closed with the Qwen4 dense family name (not DeepSeek-V4.1).
+    let q4d_ckpt = s.0.join("qwen4_dense");
+    fs::create_dir_all(&q4d_ckpt).unwrap();
+    fs::write(q4d_ckpt.join("config.json"), r#"{"model_type":"qwen4","max_position_embeddings":262144}"#).unwrap();
+    let q4d_out = std::process::Command::new(bin)
+        .env_remove("CRUCIBLE_ABLATE")
+        .env_remove("CRUCIBLE_ABLATE_MODE")
+        .args([
+            "serve",
+            q4d_ckpt.to_str().unwrap(),
+            "--no-update-check",
+            "--no-vision",
+            "--ablate",
+            sidecar.to_str().unwrap(),
+        ])
+        .output()
+        .expect("spawn crucible-server for qwen4_dense");
+    assert_eq!(q4d_out.status.code(), Some(2));
+    let q4d_err = String::from_utf8_lossy(&q4d_out.stderr);
+    assert!(
+        q4d_err.contains("--ablate is not supported for Qwen4 dense checkpoints"),
+        "unexpected stderr: {q4d_err}"
+    );
+    assert!(!q4d_err.contains("DeepSeek-V4.1"), "wrong family in stderr: {q4d_err}");
+
+    // 3. DeepSeek-V4.1 must fail closed with its own family name.
+    let ds_ckpt = s.0.join("deepseek_v41");
+    fs::create_dir_all(&ds_ckpt).unwrap();
+    fs::write(ds_ckpt.join("config.json"), r#"{"model_type":"deepseek_v41","max_position_embeddings":163840}"#)
+        .unwrap();
+    let ds_out = std::process::Command::new(bin)
+        .env_remove("CRUCIBLE_ABLATE")
+        .env_remove("CRUCIBLE_ABLATE_MODE")
+        .args([
+            "serve",
+            ds_ckpt.to_str().unwrap(),
+            "--no-update-check",
+            "--no-vision",
+            "--ablate",
+            sidecar.to_str().unwrap(),
+        ])
+        .output()
+        .expect("spawn crucible-server for deepseek_v41");
+    assert_eq!(ds_out.status.code(), Some(2));
+    let ds_err = String::from_utf8_lossy(&ds_out.stderr);
+    assert!(
+        ds_err.contains("--ablate is not supported for DeepSeek-V4.1 checkpoints"),
+        "unexpected stderr: {ds_err}"
+    );
+}

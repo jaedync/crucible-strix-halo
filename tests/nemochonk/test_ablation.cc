@@ -14,6 +14,7 @@
 #include <random>
 #include <sstream>
 #include <string>
+#include <unistd.h>
 #include <vector>
 
 using namespace crucible::ffi;
@@ -213,7 +214,8 @@ void CheckParserAndValidation() {
     std::map<std::string, TensorSpec> m{{"B.8", {"F32", {kWidth, 3}, FloatBytes(B)}},
                                         {"s.8", {"F32", {3}, FloatBytes({1.15f, 1.15f, 1.15f})}}};
     const auto bytes = BuildSafetensors(m);
-    const std::string tmp_path = "/tmp/nemochonk_ablation_pin_test.safetensors";
+    const std::string tmp_path =
+        "/tmp/nemochonk_ablation_pin_test_" + std::to_string(static_cast<long>(getpid())) + ".safetensors";
     {
       FILE* f = std::fopen(tmp_path.c_str(), "wb");
       assert(f != nullptr);

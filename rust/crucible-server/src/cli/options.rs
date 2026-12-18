@@ -1028,7 +1028,7 @@ fn actions() -> Vec<Action> {
             default: Arg::None,
             default_is_str: false,
             metavar: Some("PATH".into()),
-            help: Some("Opt-in runtime abliteration sidecar file (maps to CRUCIBLE_ABLATE). Serves both the stock model and <model>-abliterated in one process by default (--ablate-mode request). Off by default; never downloads sidecars.".into()),
+            help: Some("Opt-in runtime abliteration sidecar file (maps to CRUCIBLE_ABLATE). Serves both the stock model and <model>-ablit (alias <model>-abliterated) in one process by default (--ablate-mode request). Off by default; never downloads sidecars.".into()),
             required: false,
         },
         Action {
@@ -1040,7 +1040,7 @@ fn actions() -> Vec<Action> {
             default: Arg::None,
             default_is_str: false,
             metavar: Some("request|all".into()),
-            help: Some("Abliteration mode with --ablate: request (default; serves both stock and <model>-abliterated per request via CRUCIBLE_ABLATE_MODE=request) or all (process-wide abliteration for every request).".into()),
+            help: Some("Abliteration mode with --ablate: request (default; serves both stock and <model>-ablit per request via CRUCIBLE_ABLATE_MODE=request) or all (process-wide abliteration for every request).".into()),
             required: false,
         },
         Action {
