@@ -39,24 +39,30 @@ inline void Network::DecodeGdp(const RecurrentWeights& w,int m,int layer,const E
   gpu::ProjectInput<4,5>(grid,m);
   kernels::GdpRows io{a_->expert_mid,a_->beta,a_->heads,kernels::kGdpInput,kernels::kGdpLogits,
                       kernels::kGdpOutput,true};
-  const auto state=gpu::State(slot_->live.Data(),layer,false);
-  const auto saved=gpu::State(slot_->saved.Data(),layer,true);
+  const kernels::GdpState live_base{reinterpret_cast<float*>(slot_->live.Data()),nullptr};
+  const kernels::GdpState saved_base{reinterpret_cast<float*>(slot_->saved.Data()),nullptr};
   if (!next) {
     if (pass_) RunRecurrent(io,w.params,layer);
     else if (fork_.Branched()) {
-      kernels::gdp_detail::scan<512,true,false,true><<<kernels::kGdpHeads,512>>>(
-          m,w.params,io,state,saved,nullptr,0,fork_);
+      kernels::gdp_detail::scan<512,true,false,true,true><<<kernels::kGdpHeads,512>>>(
+          m,w.params,io,live_base,saved_base,nullptr,layer,fork_,slot_->gdp_map);
+      HIP_OK(hipGetLastError());
+    } else if (verifying_) {
+      kernels::gdp_detail::scan<512,true,false,false,true><<<kernels::kGdpHeads,512>>>(
+          m,w.params,io,live_base,saved_base,nullptr,layer,{},slot_->gdp_map);
+      HIP_OK(hipGetLastError());
+    } else {
+      kernels::gdp_detail::scan<512,false,false,false,true><<<kernels::kGdpHeads,512>>>(
+          m,w.params,io,live_base,saved_base,nullptr,layer,{},slot_->gdp_map);
       HIP_OK(hipGetLastError());
     }
-    else if (verifying_) HIP_OK(kernels::LaunchGdpDecode(nullptr,m,w.params,io,state,saved));
-    else HIP_OK(kernels::LaunchGdpPrefill(nullptr,m,w.params,io,state));
     return Bf(a_->update,a_->heads,w.out,m,kWidth,1536);
   }
   const gpu::Routing route{{a_->indices,a_->weights,a_->routing,next->bias},a_->down};
   const dim3 blocks(kernels::kGdpHeads+m,pass_ ? pass_->sequences : 1);
   auto launch=[&]<bool Batch,bool Save,bool Tree=false>() {
-    gpu::ScanRoute<Save,Batch,Tree><<<blocks,512>>>(m,w.params,io,state,saved,
-                                              Batch ? DevicePass()->gdp : nullptr,layer,route,fork_);
+    gpu::ScanRoute<Save,Batch,Tree,true><<<blocks,512>>>(m,w.params,io,live_base,saved_base,
+                                              Batch ? DevicePass()->gdp : nullptr,layer,route,fork_,slot_->gdp_map);
     HIP_OK(hipGetLastError());
   };
   if (pass_) {

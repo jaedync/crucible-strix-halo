@@ -85,6 +85,7 @@ struct SlotState {
   Buffer saved{gpu::kSnapshots}, prompt, prior;
   std::array<gpu::Cache,kDsa+1> kv;
   Race race{};
+  kernels::GdpBankMap gdp_map{};
 #else
   Buffer saved{kBank};
   std::array<Buffer,kDsa+1> kv;
@@ -157,6 +158,9 @@ class Network final : public Model {
   int PassRows() const override { return exact_ ? kExactChunk : kChunk; }
   void Reset() override {
     slot_->live.Zero(kBank);
+#ifdef __HIPCC__
+    slot_->gdp_map.Reset();
+#endif
     logit_rows_ = 0;
     // Position zero overwrites each KV prefix before it can be read.
   }
@@ -170,6 +174,10 @@ class Network final : public Model {
       else Buffer::Fetch(host,device,bytes);
       host += bytes;
     };
+#ifdef __HIPCC__
+    if (restore) slot_->gdp_map.Reset();
+    else MaterializeLive(*slot_);
+#endif
     copy(slot_->live.Data(),kBank);
     copy(slot_->Anchor(),(kWidth*sizeof(float)));
     for (int i=0;i<kDsa+int(mtp);++i) {
@@ -254,6 +262,7 @@ class Network final : public Model {
   bool NeedsRebase() const override { return !exact_; }
   void SavePrompt() override {
     if (exact_) return;
+    MaterializeLive(*slot_);
     Buffer::Copy(PromptBank(),slot_->live.Data(),kBank);
     Buffer::Copy(PromptBank()+kBank,slot_->Anchor(),(kWidth*sizeof(float)));
   }
@@ -262,6 +271,7 @@ class Network final : public Model {
     // WMMA prefill and GEMV decode round differently. The old KV rows
     // are immutable. Recompute only committed output rows in prompt order.
     Buffer::Copy(slot_->live.Data(),PromptBank(),kBank);
+    slot_->gdp_map.Reset();
     Buffer::Copy(slot_->Anchor(),PromptBank()+kBank,(kWidth*sizeof(float)));
     while (!ids.empty()) {
       const auto part = ids.first(std::min(ids.size(),size_t(PassRows())));
@@ -301,6 +311,8 @@ class Network final : public Model {
     Require(m > 0 && m <= PassRows() && pos >= 0 && pos <= cap_-m && rows >= 0 && rows <= std::min(m,Workspace::kLogitRows),
             "invalid target span");
 #ifdef __HIPCC__
+    gdp_mapped_verify_ = verifying_ && FuseDecode(m) && !pass_;
+    if (!FuseDecode(m) && !pass_) MaterializeLive(*slot_);
     if (FuseDecode(m)) {
       static_assert(kPattern.starts_with("M-"));
       if (!pass_ && m>1) Buffer::Upload(a_->gpu.tokens,tokens.data(),tokens.size_bytes());
@@ -382,8 +394,10 @@ class Network final : public Model {
 #ifdef __HIPCC__
     const bool proposed = verifying_;
     if (proposed) {
-      gpu::Accept(slot_->live.Data(),slot_->saved.Data(),int(tokens.size()),last);
+      if (gdp_mapped_verify_) slot_->gdp_map.Commit(int(tokens.size()),last);
+      else gpu::Accept(slot_->live.Data(),slot_->saved.Data(),int(tokens.size()),last);
       verifying_ = false;
+      gdp_mapped_verify_ = false;
     }
 #endif
     if (!mtp) {
@@ -496,6 +510,11 @@ class Network final : public Model {
  private:
 #ifdef __HIPCC__
   bool FuseDecode(int m) const { return !exact_ && !prefill_ && m<=gpu::kFusedRows; }
+  void MaterializeLive(SlotState& s) {
+    if (s.gdp_map.Canonical()) return;
+    gpu::Materialize(s.live.Data(), s.saved.Data(), s.gdp_map);
+    s.gdp_map.Reset();
+  }
   void FinishDense(const DenseWeights&,int,size_t);
   void DecodeGdp(const RecurrentWeights&,int,int,const ExpertWeights*);
   template<int Bits=5> void DecodeMixture(const ExpertWeights&,int,size_t layer=0);
@@ -954,7 +973,7 @@ class Network final : public Model {
   std::array<int,gpu::kBatchRows> selected_, published_;
   TreeFork fork_{};
   bool compacted_=false;
-  bool verifying_ = false, prefill_ = false;
+  bool verifying_ = false, prefill_ = false, gdp_mapped_verify_ = false;
   gpu::VisionGpuWorkspace vision_ws_;
 #else
   Buffer scratch_;

@@ -189,6 +189,46 @@ inline void Accept(uint8_t* state, const uint8_t* snapshots, int kept, int last=
       reinterpret_cast<const float*>(snapshots),kept-1,last<0 ? kept-1 : last);
 }
 
+// Materialize the live matrix and three history rows back into canonical live
+// layout before host transfer, prompt save, or non-mapped prefill/exact paths.
+// One thread handles all three history rows for a channel so in-place swaps
+// within live history never race.
+__global__ void MaterializeGdp(float* live, const float* saved, k::GdpBankMap map) {
+  constexpr int matrix = k::kGdpMatrix, total = matrix + k::kGdpChannels;
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= total) return;
+  const int layer = blockIdx.y;
+  float* dst = live + size_t(layer) * k::kGdpLiveFloats;
+  if (i < matrix) {
+    if (map.live_mat != k::kGdpWindowRows) {
+      const float* src = saved + size_t(layer) * k::kGdpWindowFloats + size_t(map.live_mat) * matrix;
+      dst[i] = src[i];
+    }
+  } else {
+    const int c = i - matrix;
+    auto read_row = [&](int idx) -> float {
+      if (idx >= k::kGdpWindowRows + 2)
+        return dst[matrix + (idx - (k::kGdpWindowRows + 2)) * k::kGdpChannels + c];
+      return saved[size_t(layer) * k::kGdpWindowFloats + size_t(k::kGdpWindowRows) * matrix +
+                   size_t(idx) * k::kGdpChannels + c];
+    };
+    const float h0 = read_row(map.live_hist[0]);
+    const float h1 = read_row(map.live_hist[1]);
+    const float h2 = read_row(map.live_hist[2]);
+    dst[matrix + c] = h0;
+    dst[matrix + k::kGdpChannels + c] = h1;
+    dst[matrix + 2 * k::kGdpChannels + c] = h2;
+  }
+}
+
+inline void Materialize(uint8_t* state, const uint8_t* snapshots, k::GdpBankMap map) {
+  if (map.Canonical()) return;
+  constexpr int total = k::kGdpMatrix + k::kGdpChannels;
+  MaterializeGdp<<<dim3((total + 255) / 256, kGdp), 256>>>(
+      reinterpret_cast<float*>(state), reinterpret_cast<const float*>(snapshots), map);
+  HIP_OK(hipGetLastError());
+}
+
 inline k::GdpState State(uint8_t* base, int layer, bool snapshot) {
   constexpr size_t live = k::kGdpMatrix+3*k::kGdpChannels;
   float* matrix = reinterpret_cast<float*>(base)+layer*(snapshot ? kSnapshotFloats : live);
