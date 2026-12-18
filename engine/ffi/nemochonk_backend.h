@@ -52,7 +52,7 @@ class NemoSession final : public ffi::SessionBackend {
   }
   ffi::SessionInfo Info() const override {
     const int rows = model_.PassRows();
-    return {int(slots_.size()),capacity_,slots_.size()==1 ? rows : std::min(rows,512)};
+    return {int(slots_.size()),capacity_,slots_.size()==1 ? rows : std::min(rows,512),rows};
   }
   bool Poisoned() const override { return poisoned_; }
   void Settle() override {
@@ -125,7 +125,8 @@ class NemoSession final : public ffi::SessionBackend {
     auto batch = Resolve(ids,false);
     return Guard([&] {
       Events out;
-      for (size_t i=0;i<ids.size();++i) PrefillOne(*batch[i],out);
+      const int chunk_rows = Info().pass_rows;
+      for (size_t i=0;i<ids.size();++i) PrefillOne(*batch[i],out,chunk_rows);
       return out;
     });
   }
@@ -133,6 +134,9 @@ class NemoSession final : public ffi::SessionBackend {
                  const ffi::PartCallback& part) override {
     auto& s = Find(id);
     Check(!s.progress.completion_tokens, "invalid prefill");
+    // Choose chunk size before part() so a decoder finishing inside VerifyStep
+    // cannot desynchronize NemoSession and NemoServe on this chunk.
+    const int chunk_rows = PrefillChunkRows(id, !decoders.empty());
     // The native prefill pass is indivisible. Run one complete verification
     // before each bounded chunk, never between target and commit.
     if (!decoders.empty()) {
@@ -141,7 +145,7 @@ class NemoSession final : public ffi::SessionBackend {
     }
     return Guard([&] {
       Events out;
-      PrefillOne(s,out);
+      PrefillOne(s,out,chunk_rows);
       return out;
     });
   }
@@ -201,12 +205,22 @@ class NemoSession final : public ffi::SessionBackend {
     }
     return batch;
   }
-  void PrefillOne(Slot& s, Events& out) {
+  bool HasActiveDecoder(uint64_t exclude_id) const {
+    for (const auto& s : slots_) {
+      if (s.id && s.id != exclude_id && s.progress.completion_tokens > 0) return true;
+    }
+    return false;
+  }
+  int PrefillChunkRows(uint64_t id, bool has_decoders) const {
+    const auto info = Info();
+    return (has_decoders || HasActiveDecoder(id)) ? info.pass_rows : info.full_pass_rows;
+  }
+  void PrefillOne(Slot& s, Events& out, int chunk_rows) {
     auto start = Clock::now();
     model_.Select(s.index);
     if (!s.cursor) model_.Reset();
     auto prompt = std::span<const int>(s.request.ids);
-    const int end = std::min(s.cursor+Info().pass_rows,int(prompt.size()));
+    const int end = std::min(s.cursor+chunk_rows,int(prompt.size()));
     const bool final = end==int(prompt.size());
     if (s.cache.host) {
       // A capture can split the pass, but the externally reported cursor

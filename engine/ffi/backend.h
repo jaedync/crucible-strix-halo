@@ -60,7 +60,7 @@ struct SessionConfig {
 };
 
 struct SessionInfo {
-  int slots = 0, context = 0, pass_rows = 0;
+  int slots = 0, context = 0, pass_rows = 0, full_pass_rows = 0;
 };
 
 struct OpenRequest {
