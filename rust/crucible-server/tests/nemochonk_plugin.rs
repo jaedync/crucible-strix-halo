@@ -125,7 +125,16 @@ fn chat(extra: &str) -> Result<crucible_server::request::Request, String> {
 
 #[test]
 fn http_validation_maps_openai_efforts_to_v15_levels() {
-    assert_eq!(chat("").unwrap().reasoning_effort, "high");
+    let default_req = chat("").unwrap();
+    assert_eq!(default_req.reasoning_effort, "high");
+    assert_eq!(default_req.effort_word.as_deref(), Some("high"));
+    assert!(crucible_chat::nemochonk::prompt(
+        &default_req.messages,
+        &default_req.tools,
+        default_req.effort_word.as_deref(),
+        true,
+    )
+    .is_ok());
     for (input, expected) in [
         ("off", "low"),
         ("none", "low"),
@@ -136,11 +145,16 @@ fn http_validation_maps_openai_efforts_to_v15_levels() {
         ("xhigh", "max"),
         ("max", "max"),
     ] {
-        assert_eq!(chat(&format!(r#", "reasoning_effort":"{input}""#)).unwrap().reasoning_effort, expected);
-        assert_eq!(
-            chat(&format!(r#", "chat_template_kwargs":{{"reasoning_effort":"{input}"}}"#)).unwrap().reasoning_effort,
-            expected
+        let req = chat(&format!(r#", "reasoning_effort":"{input}""#)).unwrap();
+        assert_eq!(req.reasoning_effort, expected);
+        assert_eq!(req.effort_word.as_deref(), Some(expected));
+        assert!(
+            crucible_chat::nemochonk::prompt(&req.messages, &req.tools, req.effort_word.as_deref(), true).is_ok(),
+            "nemochonk::prompt must accept normalized effort_word for input {input}"
         );
+        let nested = chat(&format!(r#", "chat_template_kwargs":{{"reasoning_effort":"{input}"}}"#)).unwrap();
+        assert_eq!(nested.reasoning_effort, expected);
+        assert_eq!(nested.effort_word.as_deref(), Some(expected));
     }
     for bad in ["turbo", ""] {
         assert!(chat(&format!(r#", "reasoning_effort":"{bad}""#)).is_err());

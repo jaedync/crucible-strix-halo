@@ -861,7 +861,7 @@ pub(crate) fn validate_with_recipe(
             ));
         }
     }
-    let (thinking, mut effort, preserve, effort_word) =
+    let (thinking, mut effort, preserve, mut effort_word) =
         thinking_controls_with(&controls, o.default_thinking, o.allow_numeric_reasoning_effort)?;
     let nemochonk = o.call_form.as_deref() == Some("nemochonk");
     if nemochonk && kind == "chat" {
@@ -874,7 +874,7 @@ pub(crate) fn validate_with_recipe(
             return Err(ApiError::param("The two reasoning_effort values disagree.", "reasoning_effort"));
         }
         let word = explicit.or(nested).unwrap_or(if thinking { "high" } else { "low" });
-        effort = match word {
+        let mapped = match word {
             "off" | "none" | "minimal" | "low" => "low",
             "medium" | "high" => "high",
             "xhigh" | "max" => "max",
@@ -884,8 +884,9 @@ pub(crate) fn validate_with_recipe(
                     "reasoning_effort",
                 ));
             }
-        }
-        .into();
+        };
+        effort = mapped.into();
+        effort_word = Some(mapped.into());
     }
     let output_preset = o.defaults.output_sampling_preset.as_str();
     let defaults = o.defaults.for_mode(thinking);
