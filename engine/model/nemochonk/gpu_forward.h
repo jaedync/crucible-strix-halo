@@ -198,7 +198,7 @@ inline void Experts(Scratch* a, k::ExpertTable table, const int* ids, float* dow
   if (exact) HIP_OK(k::PrepareInput(down,down,m*kLatent,true,nullptr));
   if (batched && m>kMaxVerify && m<=kBatchRows) {
     HIP_OK(k::GroupRoutes<true>(ids,slots,a->tiles,a->perm,a->ordinal,nullptr));
-    auto project=exact ? k::ExpertDecodeGrouped<true> : k::ExpertDecodeGrouped<true,2>;
+    auto project=exact ? k::ExpertDecodeGrouped<true> : k::ExpertDecodeGrouped<true,2,true>;
     HIP_OK(project(table,a->tiles,a->perm,slots,down,mid,false,true,nullptr));
     HIP_OK(k::PrepareInput(mid,mid,slots*kInner,true,nullptr));
     HIP_OK(project(table,a->tiles,a->perm,slots,mid,out,true,false,nullptr));
@@ -214,13 +214,13 @@ inline void Experts(Scratch* a, k::ExpertTable table, const int* ids, float* dow
     auto* grouped_x=reinterpret_cast<uint16_t*>(out);
     k::linear::GroupInput<<<(slots*(kLatent/8)+255)/256,256>>>(down,grouped_x,a->perm,slots);
     HIP_OK(hipGetLastError());
-    k::linear::PackedW1<<<dim3(kInner/128,bound),128>>>(table,a->tiles,grouped_x,packed,a->activation,slots);
+    k::linear::PackedW1<true><<<dim3(kInner/128,bound),128>>>(table,a->tiles,grouped_x,packed,a->activation,slots);
     HIP_OK(hipGetLastError());
-    k::linear::PackedW2<<<dim3(kLatent/64,bound),128>>>(table,a->tiles,a->perm,packed,out,slots);
+    k::linear::PackedW2<true><<<dim3(kLatent/64,bound),128>>>(table,a->tiles,a->perm,packed,out,slots);
     HIP_OK(hipGetLastError());
     return;
   }
-  auto project=exact ? k::ExpertDecode<true> : k::ExpertDecode<true,2>;
+  auto project=exact ? k::ExpertDecode<true> : k::ExpertDecode<true,2,true>;
   HIP_OK(project(table,ids,m,down,mid,false,true,nullptr));
   HIP_OK(k::PrepareInput(mid,mid,slots*kInner,true,nullptr));
   HIP_OK(project(table,ids,m,mid,out,true,false,nullptr));

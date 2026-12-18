@@ -1,4 +1,5 @@
 #include "../../engine/model/nemochonk/weights.h"
+#include "../../engine/model/nemochonk/kernels/expert_scales.h"
 #include <cassert>
 #include <iostream>
 #include <filesystem>
@@ -51,8 +52,48 @@ void StreamFixture() {
   fs::remove(root);
 }
 
+namespace scales = crucible::nemochonk::kernels::expert_scales;
+
+template<bool Down>
+static void ScalePacking() {
+  constexpr unsigned count=kInner*kLatent/32, width=Down ? 16 : 12;
+  std::vector<uint8_t> raw(count);
+  auto round_trip=[&]() {
+    const auto packed=scales::Pack<Down>(raw);
+    for (unsigned i=0;i<count;++i) {
+      assert(scales::Read<Down>(packed.data(),i)==raw[i]);
+      const auto word=scales::Quad<Down>(packed.data(),i/4);
+      assert(uint8_t(word>>(8*(i%4)))==raw[i]);
+    }
+    return packed.size();
+  };
+  // Cover every byte of four packed codes and all W1 bases for a full
+  // four-value palette, including subnormal scales. W2 uses 119..122.
+  for (unsigned i=0;i<count;++i) {
+    int base=Down ? 119 : (i/width)%252;
+    raw[i]=base+(((i/4)>>(2*(i%4)))&3);
+  }
+  assert(round_trip()==count/width);
+  // The all-ones W2 code collides with the escape tag. Preserve it even
+  // when all four codes are valid. Put escapes at both ends of the matrix.
+  std::fill(raw.begin(),raw.begin()+width,Down ? 122 : 0);
+  if constexpr (!Down) raw[width-1]=254;
+  raw.back()=0;
+  raw[count-2]=254;
+  assert(round_trip()==count/width+2*(width/4));
+  // The final escape offset must still fit if every block needs fallback.
+  for (unsigned i=0;i<count;++i) raw[i]=i%255;
+  assert(round_trip()==count/width+count/4);
+  raw.back()=255;
+  try { scales::Pack<Down>(raw); assert(false); } catch (const std::invalid_argument&) {}
+  raw.pop_back();
+  try { scales::Pack<Down>(raw); assert(false); } catch (const std::invalid_argument&) {}
+}
+
 int main(int argc, char** argv) {
   StreamFixture();
+  ScalePacking<false>();
+  ScalePacking<true>();
   assert(Reservation(1048576) == 67621008640ULL);
   constexpr uint64_t mib = 1ULL << 20;
   constexpr uint64_t saved=32ULL*(8*24*64*128 + 10*16896)*sizeof(float);

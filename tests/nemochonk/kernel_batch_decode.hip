@@ -176,7 +176,7 @@ static void CompactPlans() {
 
 // Compare both production panels with the original kernels on incomplete
 // strips, merged panels, padding IDs and consecutive full panels.
-static void PrefillExperts(ExpertTable table,bool down) {
+static void PrefillExperts(ExpertTable table,ExpertTable packed,bool down) {
   const int k=down ? 4096 : 768;
   std::vector<int> routes;
   int expert=1;
@@ -198,7 +198,7 @@ static void PrefillExperts(ExpertTable table,bool down) {
     const dim3 grid(12,bound);
     linear::TiledKernel<4096,true,true><<<dim3(12,ref_tiles.n),128>>>(table,ref_tiles.ptr,perm.ptr,x.ptr,ref.ptr,false,slots);
     NK_CHECK(hipGetLastError());
-    linear::PackedW2<<<grid,128>>>(table,tiles.ptr,perm.ptr,x.ptr,out.ptr,slots);
+    linear::PackedW2<true><<<grid,128>>>(packed,tiles.ptr,perm.ptr,x.ptr,out.ptr,slots);
     NK_CHECK(hipGetLastError());
     Check(out,ref.Get(),ref.n);
   } else {
@@ -210,7 +210,7 @@ static void PrefillExperts(ExpertTable table,bool down) {
     const dim3 grid(32,bound);
     linear::ExpertPanelKernel<768><<<dim3(32,ref_tiles.n),128>>>(table,ref_tiles.ptr,perm.ptr,x.ptr,ref.ptr,true,activation.ptr,slots);
     NK_CHECK(hipGetLastError());
-    linear::PackedW1<<<grid,128>>>(table,tiles.ptr,x.ptr,out.ptr,activation.ptr,slots);
+    linear::PackedW1<true><<<grid,128>>>(packed,tiles.ptr,x.ptr,out.ptr,activation.ptr,slots);
     NK_CHECK(hipGetLastError());
     assert(ref.Get()==out.Get());
   }
@@ -220,7 +220,14 @@ static void Experts(bool down) {
   const int n=down ? 768 : 4096, k=down ? 4096 : 768;
   std::vector<uint8_t> raw(n*k/2), exponents(n*k/32);
   for (auto& v:raw) v=rng();
-  for (auto& v:exponents) v=110+rng()%16;
+  for (auto& v:exponents) v=119+rng()%4;
+  // Force tag collisions and raw blocks next to packed blocks in both
+  // projections. Include the subnormal scale and the last scale in a row.
+  for (size_t i=0;i<exponents.size();i+=113) exponents[i]=i%2 ? 0 : 109;
+  exponents.back()=125;
+  if (down) std::fill_n(exponents.begin()+16,16,122);
+  const auto codes=down ? expert_scales::Pack<true>(exponents) : expert_scales::Pack<false>(exponents);
+  Buffer<uint32_t> encoded(codes);
   Buffer<uint8_t> w(raw), s(exponents), zero(std::vector<uint8_t>(raw.size()));
   std::vector<const uint8_t*> planes(4*512);
   const int base=down ? 1024 : 0;
@@ -229,7 +236,9 @@ static void Experts(bool down) {
     planes[base+512+id]=s.ptr;
   }
   Buffer<const uint8_t*> table(planes);
-  PrefillExperts(table.ptr,down);
+  for (int id=0;id<512;++id) planes[base+512+id]=reinterpret_cast<const uint8_t*>(encoded.ptr);
+  Buffer<const uint8_t*> packed(planes);
+  PrefillExperts(table.ptr,packed.ptr,down);
   Buffer<float> x(Input(320*k)), y(321*n), one(320*n);
   Buffer<int> perm(320), ordinal(320);
   Buffer<Tile> tiles(TileBound(320));
@@ -258,12 +267,13 @@ static void Experts(bool down) {
       NK_CHECK(ExpertDecode<true>(table.ptr,ids.ptr+10*r,1,x.ptr+r*k*(down ? 10 : 1),one.ptr+10*r*n,down,!down,nullptr));
     const auto ref=one.Get();
     if (rows<=4) {
-      NK_CHECK((ExpertDecode<true,2>(table.ptr,ids.ptr,rows,x.ptr,y.ptr,down,!down,nullptr)));
+      NK_CHECK((ExpertDecode<true,2,true>(packed.ptr,ids.ptr,rows,x.ptr,y.ptr,down,!down,nullptr)));
       Check(y,ref,slots*n);
       NK_CHECK(hipMemset(y.ptr,0xff,y.n*sizeof(float)));
     }
-    for (auto project:{ExpertDecodeGrouped<true>,ExpertDecodeGrouped<true,2>}) {
-      NK_CHECK(project(table.ptr,tiles.ptr,perm.ptr,slots,x.ptr,y.ptr,down,!down,nullptr));
+    for (bool compact:{false,true}) {
+      auto project=compact ? ExpertDecodeGrouped<true,2,true> : ExpertDecodeGrouped<true>;
+      NK_CHECK(project(compact ? packed.ptr : table.ptr,tiles.ptr,perm.ptr,slots,x.ptr,y.ptr,down,!down,nullptr));
       Check(y,ref,slots*n);
       NK_CHECK(hipMemset(y.ptr,0xff,y.n*sizeof(float)));
     }

@@ -155,7 +155,7 @@ struct W2Stage {
   U32x4 a[8][128], b[8][64];
 };
 
-template<int M>
+template<int M,bool Packed>
 __device__ __forceinline__ void PackedBody(ExpertTable table,Tile tile,const int* perm,const uint16_t* x,
                                            float* y,int slots,W2Stage& stage) {
   constexpr int aLoads=M/16;
@@ -175,7 +175,8 @@ __device__ __forceinline__ void PackedBody(ExpertTable table,Tile tile,const int
     // for another workgroup while each wave accumulates up to 64 dots.
     U32x4 raw;
     __builtin_memcpy(&raw,weight+W2Offset((base+j)/2),sizeof(raw));
-    const format::BfTable lut(scale[(base+j)/32]);
+    const auto* codes=reinterpret_cast<const uint32_t*>(scale);
+    const format::BfTable lut(Packed ? expert_scales::Read<true>(codes,(base+j)/32) : scale[(base+j)/32]);
     U32x4 input[aLoads];
 #pragma unroll
     for (int l=0;l<aLoads;++l) {
@@ -224,7 +225,8 @@ __device__ __forceinline__ void PackedBody(ExpertTable table,Tile tile,const int
   }
 }
 
-[[maybe_unused]] static __global__ void __launch_bounds__(128) PackedW2(
+template<bool Packed=false>
+static __global__ void __launch_bounds__(128) PackedW2(
     ExpertTable table,const Tile* tiles,const int* perm,
     const uint16_t* x,float* y,int slots) {
   const Tile tile=tiles[blockIdx.y];
@@ -234,7 +236,7 @@ __device__ __forceinline__ void PackedBody(ExpertTable table,Tile tile,const int
     return;
   }
   __shared__ W2Stage stage;
-  auto call=[&]<int M>() {PackedBody<M>(table,tile,perm,x,y,slots,stage);};
+  auto call=[&]<int M>() {PackedBody<M,Packed>(table,tile,perm,x,y,slots,stage);};
   if (tile.span<=16) call.template operator()<16>();
   else if (tile.span<=32) call.template operator()<32>();
   else if (tile.span<=48) call.template operator()<48>();

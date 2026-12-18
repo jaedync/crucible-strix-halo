@@ -2,6 +2,7 @@
 #include "loader.h"
 #include <array>
 #include <cmath>
+#include <deque>
 #include <memory>
 #include <new>
 #ifdef __HIPCC__
@@ -185,6 +186,16 @@ class Weights {
 #endif
     Reserve(schema,index);
     Stream(root,schema,index,[&](const std::string& key, uint64_t offset, const uint8_t* src, size_t size) {
+#ifdef __HIPCC__
+      if (CompactScales(key)) {
+        Require(offset==0,"partial expert scale matrix");
+        const std::span<const uint8_t> raw(src,size);
+        const auto words=key.ends_with(".w2.weight_scale") ? kernels::expert_scales::Pack<true>(raw)
+                                                          : kernels::expert_scales::Pack<false>(raw);
+        StoreScales(key,words);
+        return;
+      }
+#endif
       CheckScales(key,src,size);
 #ifdef __HIPCC__
       // The 256-byte arena alignment leaves room for these expanded scalars.
@@ -364,6 +375,24 @@ class Weights {
       }
     }
   }
+  // The number of escape words depends on the matrix. Grow the scale
+  // storage in slabs instead of scanning the checkpoint twice or making
+  // one device allocation per expert. No matrix crosses a slab boundary.
+  void StoreScales(const std::string& key, std::span<const uint32_t> words) {
+    constexpr size_t slab=8<<20;
+    const auto bytes=Aligned(words.size_bytes());
+    Require(bytes<=slab,"oversized scale matrix");
+    if (bytes>scale_free_) {
+      scale_slabs_.emplace_back(slab);
+      scale_free_=slab;
+    }
+    scale_free_-=bytes;
+    auto* dest=scale_slabs_.back().Data()+scale_free_;
+    Buffer::Upload(dest,words.data(),words.size_bytes());
+    address_.emplace(key,dest);
+  }
+  std::deque<Buffer> scale_slabs_;
+  size_t scale_free_=0;
   GroupedMatrix draft_;
   std::unordered_map<std::string,GroupedMatrix> grouped_;
   Buffer filters_;
@@ -371,12 +400,20 @@ class Weights {
   std::unordered_map<std::string,ScaledMatrix> scaled_;
   std::unordered_map<std::string,LosslessMatrix> lossless_;
 #endif
+  bool CompactScales([[maybe_unused]] const std::string& key) const {
+#ifdef __HIPCC__
+    return !exact_ && key.ends_with(".weight_scale");
+#else
+    return false;
+#endif
+  }
   void Reserve(const Layout& schema, const Index& index) {
     std::array<uint64_t,4> sizes{};
-    for (const auto& [key,t] : schema) if (t.resident) sizes[index.at(key)] += Aligned(t.Bytes());
+    for (const auto& [key,t] : schema)
+      if (t.resident && !CompactScales(key)) sizes[index.at(key)] += Aligned(t.Bytes());
     for (int i=0; i<4; ++i) arenas_[i].Allocate(sizes[i]);
     for (const auto& [key,t] : schema) {
-      if (!t.resident) continue;
+      if (!t.resident || CompactScales(key)) continue;
       auto i = index.at(key);
       sizes[i] -= Aligned(t.Bytes());
       address_.emplace(key,arenas_[i].Data()+sizes[i]);
