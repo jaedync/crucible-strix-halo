@@ -21,21 +21,27 @@ inline void Network::DecodeGdp(const RecurrentWeights& w,int m,int layer,const E
   const auto saved=gpu::State(slot_->saved.Data(),layer,true);
   if (!next) {
     if (pass_) RunRecurrent(io,w.params,layer);
+    else if (fork_.Branched()) {
+      kernels::gdp_detail::scan<512,true,false,true><<<kernels::kGdpHeads,512>>>(
+          m,w.params,io,state,saved,nullptr,0,fork_.parent);
+      HIP_OK(hipGetLastError());
+    }
     else if (verifying_) HIP_OK(kernels::LaunchGdpDecode(nullptr,m,w.params,io,state,saved));
     else HIP_OK(kernels::LaunchGdpPrefill(nullptr,m,w.params,io,state));
     return Bf(a_->update,a_->heads,w.out,m,kWidth,1536);
   }
   const gpu::Routing route{{a_->indices,a_->weights,a_->routing,next->bias},a_->down};
   const dim3 blocks(kernels::kGdpHeads+m,pass_ ? pass_->sequences : 1);
-  auto launch=[&]<bool Batch,bool Save>() {
-    gpu::ScanRoute<Save,Batch><<<blocks,512>>>(m,w.params,io,state,saved,
-                                              Batch ? DevicePass()->gdp : nullptr,layer,route);
+  auto launch=[&]<bool Batch,bool Save,bool Tree=false>() {
+    gpu::ScanRoute<Save,Batch,Tree><<<blocks,512>>>(m,w.params,io,state,saved,
+                                              Batch ? DevicePass()->gdp : nullptr,layer,route,fork_.parent);
     HIP_OK(hipGetLastError());
   };
   if (pass_) {
     if (pass_->verify) launch.template operator()<true,true>();
     else launch.template operator()<true,false>();
-  } else if (verifying_) launch.template operator()<false,true>();
+  } else if (fork_.Branched()) launch.template operator()<false,true,true>();
+  else if (verifying_) launch.template operator()<false,true>();
   else launch.template operator()<false,false>();
   gpu::ProjectExperts<6,false>({next->table,a_->indices,a_->down,a_->expert_mid},
                                {w.out.q8,a_->update},a_->heads,m);

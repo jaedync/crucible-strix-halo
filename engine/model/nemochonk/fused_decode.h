@@ -117,12 +117,12 @@ struct Routing {
   vector_ops::Router router;
   float* down;
 };
-template<bool Save,bool Batch>
+template<bool Save,bool Batch,bool Tree=false>
 __global__ void __launch_bounds__(512) ScanRoute(int rows,k::GdpWeights w,k::GdpRows io,
                                                  k::GdpState state,k::GdpState saved,
-                                                 const k::GdpWindow* windows,int layer,Routing route) {
+                                                 const k::GdpWindow* windows,int layer,Routing route,int parent) {
   if (blockIdx.x<k::kGdpHeads)
-    k::gdp_detail::scan_body<512,Save,Batch>(rows,w,io,state,Save ? saved : state,windows,layer);
+    k::gdp_detail::scan_body<512,Save,Batch,Tree>(rows,w,io,state,Save ? saved : state,windows,layer,parent);
   else if (!blockIdx.y) RouteRow(route.router,route.down,blockIdx.x-k::kGdpHeads);
 }
 

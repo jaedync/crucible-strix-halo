@@ -22,11 +22,21 @@ struct CacheRows {
 // The remaining blocks can route the shortcut while KV is packed.
 template<bool Draft>
 __global__ void __launch_bounds__(512) PackRoute(CacheRows cache,const float* key,const float* value,
-                                                 vector_ops::Normalize op,int rows,Routing route) {
+                                                 vector_ops::Normalize op,int rows,Routing route,
+                                                 int* ids=nullptr,TreeFork fork={}) {
   const int r=blockIdx.x,t=threadIdx.x;
   if (r>=rows) {
     RouteRow(route.router,route.down,r-rows);
     return;
+  }
+  // Compact the leaf's visible keys in serial order. Each rank then
+  // occupies the same lane in the softmax reduction as a scalar query.
+  if (ids) {
+    const int pos=cache.first.pos,count=pos+rows;
+    for (int i=t;i<count;i+=512) {
+      const int key=fork.Key(r,i-pos);
+      ids[r*count+i]=i>=pos && key<0 ? -1 : pos+key;
+    }
   }
   __shared__ float index[128];
   op.x+=r*128;
@@ -46,9 +56,10 @@ __global__ void __launch_bounds__(512) PackRoute(CacheRows cache,const float* ke
 template<bool Draft>
 inline void DecodeAttention(AttentionScratch* a,CacheRows cache,const float* q,const float* key,
                             const float* value,vector_ops::Normalize index,float* out,
-                            int rows,int context,Routing route) {
+                            int rows,int context,Routing route,TreeFork fork={}) {
   using namespace k::dsa_detail;
-  PackRoute<Draft><<<route.down ? 2*rows : rows,512>>>(cache,key,value,index,rows,route);
+  int* ids=fork.Branched() ? a->ids : nullptr;
+  PackRoute<Draft><<<route.down ? 2*rows : rows,512>>>(cache,key,value,index,rows,route,ids,fork);
   HIP_OK(hipGetLastError());
   // A null ID array means [0,context). Keep the same causal mask,
   // nonempty splits and merge tree as the separate attention kernels.
@@ -61,7 +72,7 @@ inline void DecodeAttention(AttentionScratch* a,CacheRows cache,const float* q,c
     mqa<Row,false><<<grid,512>>>(q,nullptr,nullptr,out,nullptr,view,context,splits,partials);
   } else {
     k::DsaBatch batch{rows,context,cache.first.pos};
-    mqa<Row,false><<<grid,512>>>(q,static_cast<const Row*>(cache.first.kv),nullptr,out,nullptr,
+    mqa<Row,false><<<grid,512>>>(q,static_cast<const Row*>(cache.first.kv),ids,out,nullptr,
                                  batch,context,splits,partials);
   }
   HIP_OK(hipGetLastError());

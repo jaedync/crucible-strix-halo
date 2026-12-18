@@ -411,7 +411,7 @@ class Network final : public Model {
   int LogitRows() const { return logit_rows_; }
  private:
 #ifdef __HIPCC__
-  bool FuseDecode(int m) const { return !exact_ && !prefill_ && !fork_.Branched() && m<=gpu::kMaxVerify; }
+  bool FuseDecode(int m) const { return !exact_ && !prefill_ && m<=gpu::kMaxVerify; }
   void DecodeGdp(const RecurrentWeights&,int,int,const ExpertWeights*);
   template<int Bits=5> void DecodeMixture(const ExpertWeights&,int,size_t layer=0);
   void DecodeDraft(gpu::DraftSource,int,int,float*);
@@ -663,7 +663,7 @@ class Network final : public Model {
         auto attend=[&]<bool Draft>() {
           gpu::DecodeAttention<Draft>(&a_->gpu.attention,cache,a_->q,a_->k,a_->v,
               {nullptr,a_->ik,w.k_norm,w.k_bias,128,false},a_->heads,m,context,
-              {{a_->indices,a_->weights,a_->routing,next->bias},a_->down});
+              {{a_->indices,a_->weights,a_->routing,next->bias},a_->down},Draft ? TreeFork{} : fork_);
           gpu::ProjectExperts<Draft ? 4 : 6,false>({next->table,a_->indices,a_->down,a_->expert_mid},
                                                    {w.out.q8,a_->update},a_->heads,m);
         };
