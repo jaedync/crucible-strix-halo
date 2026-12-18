@@ -3,6 +3,7 @@
 #include "../model/nemochonk/model.h"
 #include "../model/nemochonk/schema.h"
 #include "../runtime/sampling_penalty.h"
+#include "../runtime/draft_policy.h"
 #include "../serve/serve_settings.h"
 #include "../gfx1151/runtime_memory_policy.h"
 #ifdef __HIPCC__
@@ -39,6 +40,7 @@ class NemoSession final : public ffi::SessionBackend {
     sampling::PhaseState phase;
     sampling::PenaltyHistory history;
     PrefixCache::Resident cache;
+    std::optional<LookupIndex> lookup;
   };
  public:
   NemoSession(Model& model, int capacity, bool draft, int cache_mib=0, bool resume=false, int slots=1)
@@ -72,7 +74,9 @@ class NemoSession final : public ffi::SessionBackend {
     Check(r.cache_control=="auto" || r.cache_control=="refresh" || r.cache_control=="bypass", "invalid cache policy");
     Check(r.cache_prefix_tokens >= 0 && size_t(r.cache_prefix_tokens) <= r.ids.size() &&
           r.shared_prefix_tokens >= 0 && size_t(r.shared_prefix_tokens) <= r.ids.size(), "invalid cache prefix");
-    Check(!r.ablate && !r.constraint && !r.lookup && !r.phases.think_moe_top_k,
+    Check(r.lookup>=0 && r.lookup<kLookupRows && r.lookup_min>=1 && r.lookup_min<=32,
+          "lookup must be in [0,7] and lookup_min in [1,32]");
+    Check(!r.ablate && !r.constraint && !r.phases.think_moe_top_k,
           "unsupported request option");
     Check(r.top_logprobs >= 0 && r.top_logprobs <= kMaxTopLogprobs, "invalid logprob count");
     sampling::Options o{r.temperature,r.top_k,r.top_p,r.min_p,r.seed,r.presence_penalty,
@@ -88,7 +92,13 @@ class NemoSession final : public ffi::SessionBackend {
     s.progress = {};
     s.progress.slot_context = cap;
     s.progress.prompt_tokens = r.ids.size();
-    s.progress.has_draft = r.spec > 0;
+    s.progress.has_draft = r.spec > 0 || r.lookup > 0;
+    s.lookup.reset();
+    if (r.lookup) {
+      // A copied span may start anywhere in the prompt, even after a prefix hit.
+      s.lookup.emplace(r.lookup_min,r.ids.size()+size_t(r.max_tokens));
+      s.lookup->Append(r.ids);
+    }
     s.progress.slot_generation = ++generation_;
     s.progress.request_id = id;
     s.progress.kind = CRUCIBLE_EVENT_OPENED;
@@ -239,6 +249,7 @@ class NemoSession final : public ffi::SessionBackend {
     cache_.Finish(s.cache,prompt);
     model_.Synchronize();
     if (s.cache.live && size_t(s.cursor)>s.request.ids.size()) s.progress.capture_seconds += Seconds(start);
+    s.lookup.reset();
     s.id = 0;
   }
   int Draw(Slot& s, int row, const sampling::Options& active) {
@@ -262,6 +273,8 @@ class NemoSession final : public ffi::SessionBackend {
     } else {
       s.last = Draw(s,row,active);
     }
+    // Rejected proposals must never become suffix matches on a later pass.
+    if (s.lookup) s.lookup->Append({&s.last,1});
     if (s.history.Active()) s.history.Add(s.last);
     s.phase = s.request.phases.Step(s.phase,s.last);
     auto& stops = s.request.stop_ids;
@@ -302,12 +315,16 @@ class NemoSession final : public ffi::SessionBackend {
     return Guard([&] {
       auto start = Clock::now();
       std::array<DecodeRow,kMaxSlots> rows;
+      std::array<std::vector<int>,kMaxSlots> matches;
+      const int limit=kPackedRows/int(ids.size())-1;
       std::array<Events,kMaxSlots> events;
       for (size_t i=0;i<ids.size();++i) {
         const auto& s = *batch[i];
         const int remaining = s.request.max_tokens-int(s.progress.completion_tokens);
         const int depth = verify ? std::min(s.request.spec,remaining-1) : 0;
-        rows[i] = {s.index,s.last,s.cursor,depth,draft_ && (s.request.spec || s.cache.live)};
+        if (verify && s.lookup) matches[i]=s.lookup->Draft(std::min({limit,s.request.lookup,remaining-1}));
+        rows[i] = {s.index,s.last,s.cursor,matches[i].empty() ? depth : 0,
+                   draft_ && (s.request.spec || s.cache.live),matches[i]};
       }
       model_.DecodeBatch(std::span(rows).first(ids.size()),[&](int i, int offset, std::span<const int> input) {
         return Accept(*batch[i],events[i],offset,input);

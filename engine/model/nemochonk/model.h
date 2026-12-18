@@ -18,6 +18,19 @@ struct Packet {
   struct Item { int id; float value; } items[capacity];
 };
 
+// The next proposal is useful only if the whole preceding chain survives.
+// On 870 three-draft windows the second token cleared its marginal cost
+// at a lead of two, the third at three. Use the weakest link so far.
+inline bool ExtendDraft(int step, float minimum_lead) {
+  return minimum_lead >= (step==0 ? 2.f : 3.f);
+}
+
+// At large widths the routed weight traffic from rejected tokens costs
+// more than a serial step. Use the active batch, not the configured slots.
+inline bool UseBatchDraft(int active, bool exact) {
+  return exact || active<6;
+}
+
 // With several streams, a rejected row also costs routed expert reads.
 // Require a larger lead on deeper steps, which depend on all prior draws.
 enum class DraftAction { Discard, Last, Continue };
@@ -27,9 +40,13 @@ inline DraftAction PlanDraft(int step, float lead) {
   return step==2 || lead<continue_lead ? DraftAction::Last : DraftAction::Continue;
 }
 
+inline constexpr int kLookupRows=8;
+inline constexpr int kPackedRows=kMaxSlots*4;
+
 struct DecodeRow {
   int slot, token, pos, depth;
   bool mtp;
+  std::span<const int> lookup{};
 };
 // Return the committed length, including the initial input. Only the
 // callback can sample: it owns the per-request penalties and stop rules.
@@ -48,7 +65,10 @@ class Model {
     for (const auto& r : rows) {
       Select(r.slot);
       std::vector<int> input{r.token};
-      if (r.depth) {
+      if (!r.lookup.empty()) {
+        input.insert(input.end(),r.lookup.begin(),r.lookup.end());
+        Save();
+      } else if (r.depth) {
         auto proposal = Propose(r.token,r.pos,r.depth);
         if (proposal.empty() || int(proposal.size())>r.depth) throw std::runtime_error("invalid MTP proposal length");
         input.insert(input.end(),proposal.begin(),proposal.end());

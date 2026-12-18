@@ -13,12 +13,11 @@ struct PanelStage {
 __device__ __forceinline__ void PanelSync() {
   // As in GemmGroupSync, only LDS is shared between waves. Keep global
   // prefetches independent from the fence between the two LDS stages.
-  __builtin_amdgcn_fence(__ATOMIC_RELEASE,"workgroup","local");
-  __builtin_amdgcn_s_barrier();
-  __builtin_amdgcn_fence(__ATOMIC_ACQUIRE,"workgroup","local");
+  PackedSync();
 }
 
-__device__ __forceinline__ Short16 Join(const U32x4 (&plane)[4][128],int row,int p) {
+template<int Rows>
+__device__ __forceinline__ Short16 Join(const U32x4 (&plane)[4][Rows],int row,int p) {
   const U32x4 pair[2]={plane[p][row],plane[p+1][row]};
   return __builtin_bit_cast(Short16,pair);
 }
@@ -77,18 +76,24 @@ __device__ __forceinline__ uint16_t RoundActivated(uint16_t raw,int biased) {
 // W1 rounds its accumulator before the clamp. Compute the exact device
 // result once per BF16 input instead of evaluating tanh for every route.
 constexpr int kActivationCount=1<<16;
-static __global__ void InitActivation(uint16_t* table) {
+static __global__ void InitActivation(uint16_t* table,uint16_t* dense) {
   const int i=blockIdx.x*256+threadIdx.x;
   table[i]=format::Bfloat(format::ClampedSquare(format::Expand(i)));
+  if (dense) {
+    // The dense path does not round the result of the clamp before squaring.
+    const float z=fmaxf(0.f,16.f*tanhf(format::Expand(i)/16.f));
+    dense[i]=format::Bfloat(z*z);
+  }
 }
 
-inline hipError_t InitActivationTable(uint16_t* table) {
-  InitActivation<<<kActivationCount/256,256>>>(table);
+inline hipError_t InitActivationTable(uint16_t* table,uint16_t* dense=nullptr) {
+  InitActivation<<<kActivationCount/256,256>>>(table,dense);
   return hipGetLastError();
 }
 
 // Each half-wave owns one activation group in two 16-column fragments.
 // Apply the same power-of-two rounding as InputKernel before the W2 read.
+template<int Gap=16>
 __device__ __forceinline__ void StoreActivated(uint16_t* dst,float a,float b,const uint16_t* activation) {
   const uint16_t x=activation[format::Bfloat(a)], y=activation[format::Bfloat(b)];
   int peak=max(int(x),int(y));
@@ -96,7 +101,7 @@ __device__ __forceinline__ void StoreActivated(uint16_t* dst,float a,float b,con
   for (int d=8;d;d/=2) peak=max(peak,__shfl_xor(peak,d,16));
   const int biased=max(0,(peak>>7)-8+((peak&127)>96));
   dst[0]=RoundActivated(x,biased);
-  dst[16]=RoundActivated(y,biased);
+  dst[Gap]=RoundActivated(y,biased);
 }
 
 template<int M,int K,bool Round=false,bool Full=false,class Weight,class Output,class Input>
@@ -196,6 +201,72 @@ __host__ __device__ inline int PanelSpan(const Tile* tiles,int i,int bound) {
   const int i=blockIdx.x*256+threadIdx.x;
   const int r=i/vectors, col=i%vectors;
   if (r<slots) reinterpret_cast<U32x4*>(dst)[col*slots+r]=Prepared(x+(perm[r]/kTop)*768+col*8);
+}
+
+// One LDS stage fits four workgroups. Prefetch the next 32-element strip
+// into registers while the other waves consume the current stage.
+template<int M>
+__device__ __forceinline__ void FirstBody(PanelStage& stage,PanelExpert w,const uint16_t* x,uint16_t* y,int span) {
+  constexpr int groups=M/16,loads=(M+31)/32;
+  const int t=threadIdx.x,first=blockIdx.x*128;
+  const int col=first+t,c0=t/32*32+(t&15);
+  Float8 acc[groups][2]={};
+#pragma unroll 1
+  for (int j=0;j<768;j+=32) {
+    U32x4 inputs[loads];
+#pragma unroll
+    for (int i=0;i<loads;++i) {
+      const int r=i*32+t%32;
+      inputs[i]=reinterpret_cast<const U32x4*>(x)[(j/8+t/32)*w.slots+w.base+min(r,span-1)];
+    }
+    const int at=col*768+j;
+    U32x4 raw;
+    __builtin_memcpy(&raw,w.weight+at/2,sizeof(raw));
+    const format::BfTable lut(w.scale[at/32]);
+    if (j) PanelSync();
+#pragma unroll
+    for (int i=0;i<loads;++i) {
+      const int r=i*32+t%32;
+      if (r<M) stage.a[t/32][r]=inputs[i];
+    }
+#pragma unroll
+    for (int p=0;p<4;++p) {
+      unsigned v[4];
+      lut.Unpack(raw[p],v);
+      stage.b[p][t]=__builtin_bit_cast(U32x4,v);
+    }
+    PanelSync();
+#pragma unroll
+    for (int p=0;p<4;p+=2) {
+      const Short16 b0=Join(stage.b,c0,p),b1=Join(stage.b,c0+16,p);
+#pragma unroll
+      for (int m=0;m<groups;++m) {
+        const Short16 a=Join(stage.a,16*m+(t&15),p);
+        acc[m][0]=__builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a,b0,acc[m][0]);
+        acc[m][1]=__builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a,b1,acc[m][1]);
+      }
+    }
+  }
+#pragma unroll
+  for (int i=0;i<groups*8;++i) {
+    const int r=2*i+(t/16%2);
+    if (r>=span) continue;
+    const int c=first+c0;
+    const int off=(c/64*w.slots+w.base+r)*64+c%64;
+    StoreActivated(y+off,acc[i/8][0][i%8],acc[i/8][1][i%8],w.activation);
+  }
+}
+
+[[maybe_unused]] static __global__ void __launch_bounds__(128) PackedW1(
+    ExpertTable table,const Tile* tiles,const uint16_t* x,uint16_t* y,const uint16_t* activation,int slots) {
+  const Tile tile=tiles[blockIdx.y];
+  const int span=PanelSpan(tiles,blockIdx.y,gridDim.y);
+  if (!span || tile.expert==kExperts) return;
+  __shared__ PanelStage stage;
+  PanelExpert w{table[tile.expert],table[tile.expert+kExperts],activation,slots,tile.first};
+  if (span<=32) FirstBody<32>(stage,w,x,y,span);
+  else if (span<=64) FirstBody<64>(stage,w,x,y,span);
+  else FirstBody<80>(stage,w,x,y,span);
 }
 
 template<int K,class Output,class Input>

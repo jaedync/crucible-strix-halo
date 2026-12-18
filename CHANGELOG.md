@@ -3,6 +3,20 @@
 Releases are numbered `v0.<train>.<fix>`. This file lists the newest release first.
 The same text is in the notes of each release on GitHub.
 
+## v0.46.5 (2026-12-18)
+
+### NemoChonk-Nano `2,516 tok/s` `16K` prefill, `81.1 tok/s` `C = 1`, `165.0 tok/s` auto `C = 8`, and lossless `--lookup 7` (`176.8 tok/s` copy)
+
+- Added exact suffix-match prompt lookup (`--lookup 0..7`, default `0`, `engine/model/nemochonk/{forward.h,batch_forward.h}`, `engine/ffi/nemochonk_backend.h`, `rust/crucible-server/src/{cli/options.rs,sched/batch.rs}`) covering the full prompt, restored prefixes, and committed output with per-slot rollback and target-exact verification.
+- Fused NemoChonk prompt and decode kernels (`engine/model/nemochonk/{fused_mixture.h,kernels/{decode,dsa,g32,g64,gdp,panel,tiled}.h}`): 1-launch GDP scan per layer per chunk (`768 -> 32` launches), `4,096`-row prompt chunks, LDS unpacking for Q4 GDP weights through `2,048` rows, two-row GDP key reuse, normalized prompt residual panels, direct dense `W1 -> W2` panel writes, 4-column low-bit output sharing, tiled exact DSA scoring, split `Q8` (first `65,536` IDs) / `Q6` tail target `lm_head`, and automatic AR crossover at `>= 6` active streams (`283` zero-spill kernels in Bookworm ROCm `10.2`).
+- Fixed interrupted batch-pass cleanup with an RAII `PassScope` guard (`engine/model/nemochonk/batch_forward.h`) and added odd-width rejection on paired `Q4/Q5/Q6` projections (`engine/model/nemochonk/kernels/g64.h`), with GPU regression tests.
+- Measured live on Radeon 8060S (`gfx1151`, ROCm `10.2`, `n = 5` alternating pairs vs `v0.46.4`, `5/5` wins on all 12 workloads, `58.78` / `59.43` / `60.46 GiB` peak UMA at `C = 1 / 4 / 8`, `68.85 C` max NVMe):
+  - Cold prefill: `2K` **`2,494.2 tok/s`** (`+27.4%`), `16K` **`2,516.2 tok/s`** (`+41.6%`); varied mixed-text `2K / 16K` **`2,351.7 / 2,411.0 tok/s`** (`+25.9% / +43.7%`).
+  - `1` stream (`T=0 / T=1`): AR **`49.5 / 49.1 tok/s`** (`+9.2% / +8.3%`), `MTP-3` **`81.1 / 72.4 tok/s`** (`+15.7% / +10.3%`).
+  - `1` stream copy/edit (`--lookup 7`, `T=0`, identical `128`-token outputs to AR): **`176.8 tok/s`** after reasoning (`+72.7%` vs `MTP-3`, `110/110` accepted), **`137.8 tok/s`** including reasoning (`+48.7%`), and **`131.6 tok/s`** on a live identifier rename (`+29.6%`).
+  - Multi-stream (`T=0 / T=1`): `C = 4` `MTP-3` **`132.2 / 127.4 tok/s`** (`+9.4%`), `C = 8` automatic **`165.0 / 163.2 tok/s`** (`+13.2% / +14.1%`).
+- Verified live quality and parity: `162`-row original `KL(exact || runtime)` improved to **`0.01101` nats** (`157/162` Top-1), new unseen `288`-row held-out OOD `KL` (`72` each code, prose, JSON, math) measured **`0.01315` nats** (`276/288` Top-1), `7,488` AR/MTP and `19,968` lookup full FP32 logit rows matched serial AR across `C = 1, 4, 8` and `T = 0, 0.7, 1.0`, and all `18` historical exact-cache hashes plus `48/48` CTests (native, Bookworm, ASan/UBSan), `1,455` Rust tests, and `2,325` Python tests passed.
+
 ## v0.46.4 (2026-12-17)
 
 ### NemoChonk-Nano true 1..8-slot batched concurrency (`148.9 tok/s` at `C = 8`, `120.7 tok/s` at `C = 4`) and aligned CLI catalog defaults

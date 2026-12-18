@@ -143,6 +143,121 @@ __global__ void __launch_bounds__(kNemoThreads) TiledKernel(
   else if (Paired && tile.span<=48) TiledBody<48,K,Paired,Striped>(table,tile,perm,x,y,activate,lhs,rhs,slots);
   else TiledBody<64,K,Paired,Striped>(table,tile,perm,x,y,activate,lhs,rhs,slots);
 }
+// Adjacent 64-row descriptors from the same expert can share a weight
+// panel. Pair aligned descriptors, never by route order or expert rank.
+__device__ __forceinline__ int PackedSpan(const Tile* tiles,int i,int bound) {
+  const Tile tile=tiles[i];
+  if (!tile.span) return 0;
+  if (i&4) {
+    if (tiles[i-4].expert==tile.expert && tiles[i-4].span==64) return 0;
+  } else if (tile.span==64 && i+4<bound) {
+    const Tile other=tiles[i+4];
+    if (other.expert==tile.expert) return 64+other.span;
+  }
+  return tile.span;
+}
+
+__device__ __forceinline__ void PackedSync() {
+  __builtin_amdgcn_fence(__ATOMIC_RELEASE,"workgroup","local");
+  __builtin_amdgcn_s_barrier();
+  __builtin_amdgcn_fence(__ATOMIC_ACQUIRE,"workgroup","local");
+}
+
+// A 64-element strip has eight planes of eight BF16 values. Rotate the
+// row in each plane so adjacent vector stores do not hit one LDS bank.
+struct W2Stage {
+  U32x4 a[8][128], b[8][64];
+};
+
+template<int M>
+__device__ __forceinline__ void PackedBody(ExpertTable table,Tile tile,const int* perm,const uint16_t* x,
+                                           float* y,int slots,W2Stage& stage) {
+  constexpr int aLoads=M/16;
+  constexpr int groups=M<=64 ? M/16 : M/32;
+  constexpr int outputs=M<=64 ? 1 : 2;
+  const int t=threadIdx.x,lane=t&31,first=blockIdx.x*64;
+  const int r0=M<=64 ? 0 : t/64*groups*16;
+  const int c0=M<=64 ? (t/32)*16+lane%16 : ((t/32)&1)*32+lane%16;
+  const int index=2*kExperts+tile.expert;
+  const auto* weight=table[index];
+  const auto* scale=table[index+kExperts];
+  const int base=(first+t/2)*4096+(t&1)*32;
+  Float8 acc[groups][outputs]={};
+#pragma unroll 1
+  for (int j=0;j<4096;j+=64) {
+    // Read the next strip before the LDS fence. One stage leaves room
+    // for another workgroup while each wave accumulates up to 64 dots.
+    U32x4 raw;
+    __builtin_memcpy(&raw,weight+W2Offset((base+j)/2),sizeof(raw));
+    const format::BfTable lut(scale[(base+j)/32]);
+    U32x4 input[aLoads];
+#pragma unroll
+    for (int l=0;l<aLoads;++l) {
+      const int r=16*l+t/8;
+      const int grouped=tile.first+min(r,tile.span-1);
+      const int at=((j/64)*slots+grouped)*8+t%8;
+      input[l]=reinterpret_cast<const U32x4*>(x)[at];
+    }
+    if (j) PackedSync();
+#pragma unroll
+    for (int l=0;l<aLoads;++l) stage.a[t%8][(16*l+t/8)^(t%8)]=input[l];
+#pragma unroll
+    for (int p=0;p<4;++p) {
+      unsigned v[4];
+      lut.Unpack(raw[p],v);
+      stage.b[(t&1)*4+p][(t/2)^((t&1)*4)]=__builtin_bit_cast(U32x4,v);
+    }
+    PackedSync();
+#pragma unroll
+    for (int p=0;p<8;p+=2) {
+      Short16 rhs[outputs];
+#pragma unroll
+      for (int h=0;h<outputs;++h) {
+        const int col=(c0+16*h)^(p&4);
+        const U32x4 b[2]={stage.b[p][col],stage.b[p+1][col]};
+        rhs[h]=__builtin_bit_cast(Short16,b);
+      }
+#pragma unroll
+      for (int m=0;m<groups;++m) {
+        const int row=r0+m*16+lane%16;
+        const U32x4 a[2]={stage.a[p][row^p],stage.a[p+1][row^(p+1)]};
+        const Short16 lhs=__builtin_bit_cast(Short16,a);
+#pragma unroll
+        for (int h=0;h<outputs;++h)
+          acc[m][h]=__builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(lhs,rhs[h],acc[m][h]);
+      }
+    }
+  }
+#pragma unroll
+  for (int i=0;i<8*groups;++i) {
+    const int row=r0+2*i+(lane>>4);
+    if (row>=tile.span) continue;
+    const int out=perm[tile.first+row];
+#pragma unroll
+    for (int h=0;h<outputs;++h) y[out*768+first+c0+16*h]=acc[i/8][h][i%8];
+  }
+}
+
+[[maybe_unused]] static __global__ void __launch_bounds__(128) PackedW2(
+    ExpertTable table,const Tile* tiles,const int* perm,
+    const uint16_t* x,float* y,int slots) {
+  Tile tile=tiles[blockIdx.y];
+  tile.span=PackedSpan(tiles,blockIdx.y,gridDim.y);
+  if (!tile.span) return;
+  if (tile.expert==kExperts) {
+    for (int i=threadIdx.x;i<tile.span*64;i+=128) y[perm[tile.first+i/64]*768+blockIdx.x*64+i%64]=0;
+    return;
+  }
+  __shared__ W2Stage stage;
+  auto call=[&]<int M>() {PackedBody<M>(table,tile,perm,x,y,slots,stage);};
+  if (tile.span<=16) call.template operator()<16>();
+  else if (tile.span<=32) call.template operator()<32>();
+  else if (tile.span<=48) call.template operator()<48>();
+  else if (tile.span<=64) call.template operator()<64>();
+  else if (tile.span<=96) call.template operator()<96>();
+  else call.template operator()<128>();
+}
+
 struct DenseBf {
   const uint16_t* w;
   __device__ __forceinline__ Short16 operator()(size_t offset) const {

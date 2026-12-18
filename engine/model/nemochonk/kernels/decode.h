@@ -98,14 +98,43 @@ __global__ void StripeW2(uint8_t* const* planes) {
   }
 }
 
+// Halve the lanes per dot at every step. The lower half keeps the even
+// dot. The upper half keeps the odd dot. Both use Sum's 16,8,4,2,1 tree.
+template<int D,int Size>
+__device__ __forceinline__ float ExpertFold(const float (&src)[Size]) {
+  if constexpr (D==0) return src[0];
+  else {
+    constexpr int count=Size==1 ? 1 : Size/2;
+    float dst[count];
+#pragma unroll
+    for (int i=0;i<count;++i) {
+      const float x=src[2*i], y=src[Size==1 ? 0 : 2*i+1];
+      const int peer=__float_as_int((threadIdx.x&D) ? x : y);
+      int other;
+      if constexpr (D==16) other=__builtin_amdgcn_permlanex16(peer,peer,0x76543210u,0xfedcba98u,false,false);
+      else other=__builtin_amdgcn_mov_dpp(peer,0x160|D,15,15,true);
+      dst[i]=(threadIdx.x&D) ? __int_as_float(other)+y : x+__int_as_float(other);
+    }
+    return ExpertFold<D/2>(dst);
+  }
+}
+
+// W1 streams adjacent groups. Keep W2 columns half a matrix apart:
+// 384 rows change the group index by 96, a multiple of its 16 phases.
+template<int K,int N,int Cols>
+__device__ __forceinline__ int ExpertRow(int c) {
+  static_assert(Cols==1 || Cols==2);
+  if constexpr (K==768) return (blockIdx.x*kWaves+(threadIdx.x>>5))*Cols+c;
+  return blockIdx.x*kWaves+(threadIdx.x>>5)+c*(N/Cols);
+}
+
 // Four adjacent lanes consume one 32-value block. Scale only once after
 // the eight products. This keeps tiny scales out of half arithmetic.
 // As for the BF16 projections, use finite model activations (|x| < 2^122).
-template<int Cache, int K, int N, bool Stagger, int Count, bool Striped=false>
+template<int Cache, int K, int N, bool Stagger, int Count, bool Striped=false, int Cols=1>
 __device__ __forceinline__ void ExpertRows(
     ExpertTable table, int id, const int* slots, const float* x, float* y, bool activate, int valid=Count) {
   const int lane = threadIdx.x & 31;
-  const int row = blockIdx.x*kWaves+(threadIdx.x>>5);
   const int index = (K==768 ? 0 : 2*kExperts) + id;
   const auto wr = StreamRsrc(reinterpret_cast<const uint32_t*>(table[index]),N*K/2);
   const auto sr = StreamRsrc(reinterpret_cast<const uint32_t*>(table[index+kExperts]),N*K/32);
@@ -122,21 +151,31 @@ __device__ __forceinline__ void ExpertRows(
   }
   // One coalesced read per scale row. Wave-local row numbers belong in
   // voffset: a divergent soffset emits a serialized waterfall loop.
-  const unsigned exps = __builtin_amdgcn_raw_buffer_load_b32(sr,row*(K/32)+min(lane,K/128-1)*4,0,Cache);
+  unsigned exps[Cols];
+#pragma unroll
+  for (int c=0;c<Cols;++c) {
+    const int row=ExpertRow<K,N,Cols>(c);
+    exps[c]=__builtin_amdgcn_raw_buffer_load_b32(sr,row*(K/32)+min(lane,K/128-1)*4,0,Cache);
+  }
   // Use physical coordinates, never the route slot or token index. This
   // keeps the same tree when an expert moves between verify and AR calls.
   const ChannelStagger phase{K/256, DenseChannelOffset(K/256,threadIdx.x>>5,blockIdx.x)};
-  float sum[Count]={};
+  float sum[Cols][Count]={};
   constexpr int unroll=Count==1 ? 4 : 1;
 #pragma clang loop unroll_count(unroll)
   for (int step=0;step<K/256;++step) {
     const int j = (Stagger ? phase(step) : step)*256;
-    unsigned offset = row*(K/2)+lane*4+j/2;
-    if constexpr (Striped) offset=W2Offset(offset);
-    const unsigned p = __builtin_amdgcn_raw_buffer_load_b32(wr,offset,0,Cache);
-    const unsigned s = __shfl(exps,j/128+(lane>>4),32);
-    const float scale = format::Scale(s >> ((lane & 12)*2));
-    const NemoHalf8 a = Unpack(p);
+    float scale[Cols];
+    NemoHalf8 a[Cols];
+#pragma unroll
+    for (int c=0;c<Cols;++c) {
+      unsigned offset = ExpertRow<K,N,Cols>(c)*(K/2)+lane*4+j/2;
+      if constexpr (Striped) offset=W2Offset(offset);
+      const unsigned p = __builtin_amdgcn_raw_buffer_load_b32(wr,offset,0,Cache);
+      const unsigned s = __shfl(exps[c],j/128+(lane>>4),32);
+      scale[c] = format::Scale(s >> ((lane & 12)*2));
+      a[c] = Unpack(p);
+    }
     if constexpr (Count>4) {
       // Keep eight independent input loads in flight for each four routes.
 #pragma unroll
@@ -147,43 +186,63 @@ __device__ __forceinline__ void ExpertRows(
         for (int r=0;r<4;++r) __builtin_memcpy(v[r],src[base+r]+j+lane*8,sizeof(v[r]));
         __builtin_amdgcn_sched_barrier(0);
 #pragma unroll
-        for (int r=0;r<4;++r) {
+        for (int r=0;r<4;++r) for (int c=0;c<Cols;++c) {
           float part=0;
 #pragma unroll
-          for (int i=0;i<8;++i) part=fmaf(float(a[i]),v[r][i],part);
-          sum[base+r]=fmaf(part,scale,sum[base+r]);
+          for (int i=0;i<8;++i) part=fmaf(float(a[c][i]),v[r][i],part);
+          sum[c][base+r]=fmaf(part,scale[c],sum[c][base+r]);
         }
       }
     } else {
 #pragma unroll
-      for (int r=0;r<Count;++r) {
+      for (int r=0;r<Count;++r) for (int c=0;c<Cols;++c) {
         float part=0;
 #pragma unroll
-        for (int i=0;i<8;++i) part=fmaf(float(a[i]),src[r][j+lane*8+i],part);
-        sum[r]=fmaf(part,scale,sum[r]);
+        for (int i=0;i<8;++i) part=fmaf(float(a[c][i]),src[r][j+lane*8+i],part);
+        sum[c][r]=fmaf(part,scale[c],sum[c][r]);
       }
     }
   }
+  if constexpr (Cols==1) {
 #pragma unroll
-  for (int r=0;r<Count;++r) {
-    float value=Sum(sum[r]);
-    if constexpr (Count>4) {
-      const int dst=__shfl(route,r,32);
-      if (!lane && r<valid) y[dst*N+row]=activate ? format::ClampedSquare(format::Expand(format::Bfloat(value))) : value;
-    } else if (!lane) y[slots[r]*N+row]=activate ? format::ClampedSquare(format::Expand(format::Bfloat(value))) : value;
+    for (int r=0;r<Count;++r) {
+      const int row=ExpertRow<K,N,Cols>(0);
+      const float value=Sum(sum[0][r]);
+      if constexpr (Count>4) {
+        const int dst=__shfl(route,r,32);
+        if (!lane && r<valid) y[dst*N+row]=activate ? format::ClampedSquare(format::Expand(format::Bfloat(value))) : value;
+      } else if (!lane) y[slots[r]*N+row]=activate ? format::ClampedSquare(format::Expand(format::Bfloat(value))) : value;
+    }
+  } else {
+    static_assert(Cols==2 && Count<=16);
+    float parts[Cols*(Count==3 ? 4 : Count)]={};
+#pragma unroll
+    for (int r=0;r<Count;++r) for (int c=0;c<Cols;++c) parts[2*r+c]=sum[c][r];
+    const float value=ExpertFold<16>(parts);
+    // Lane bit 4 selects the column. Bits 3 through 0 select the route
+    // in reverse order. Suppress the unused lanes, including a padded 4th.
+    const int r=__builtin_bitreverse32(unsigned(lane))>>28;
+    const int row=ExpertRow<K,N,Cols>(lane>>4);
+    int dst=0;
+    if constexpr (Count>4) dst=__shfl(route,r,32);
+    else {
+#pragma unroll
+      for (int i=0;i<Count;++i) if (r==i) dst=slots[i];
+    }
+    if (r<valid) y[dst*N+row]=activate ? format::ClampedSquare(format::Expand(format::Bfloat(value))) : value;
   }
 }
 
 // The first slot for each expert computes every matching route in the window.
 // A wave ballot covers slots 0..31 and a second one covers slots 32..39.
 // Use route IDs, not the top-k rank: ranks can change between draft rows.
-template<int Cache, int K, int N, bool Stagger=true, bool Merge=false, bool Striped=false>
+template<int Cache, int K, int N, bool Stagger=true, bool Merge=false, bool Striped=false, int Cols=1>
 __global__ void __launch_bounds__(kNemoThreads) ExpertKernel(
     ExpertTable table, const int* ids, const float* x, float* y, bool activate) {
   const int slot=blockIdx.y, lane=threadIdx.x&31;
   const int id=ids[slot];
   if (unsigned(id)>=kExperts) {
-    if (!lane) y[slot*N+blockIdx.x*kWaves+(threadIdx.x>>5)]=0;
+    if (lane<Cols) y[slot*N+ExpertRow<K,N,Cols>(lane)]=0;
     return;
   }
   if constexpr (Merge) {
@@ -202,13 +261,13 @@ __global__ void __launch_bounds__(kNemoThreads) ExpertKernel(
         if (r<n) selected[r]=__builtin_ctzll(mask);
         mask&=mask-1;
       }
-      if (n==2) ExpertRows<Cache,K,N,Stagger,2,Striped>(table,id,selected,x,y,activate);
-      else if (n==3) ExpertRows<Cache,K,N,Stagger,3,Striped>(table,id,selected,x,y,activate);
-      else ExpertRows<Cache,K,N,Stagger,4,Striped>(table,id,selected,x,y,activate);
+      if (n==2) ExpertRows<Cache,K,N,Stagger,2,Striped,Cols>(table,id,selected,x,y,activate);
+      else if (n==3) ExpertRows<Cache,K,N,Stagger,3,Striped,Cols>(table,id,selected,x,y,activate);
+      else ExpertRows<Cache,K,N,Stagger,4,Striped,Cols>(table,id,selected,x,y,activate);
       return;
     }
   }
-  ExpertRows<Cache,K,N,Stagger,1,Striped>(table,id,&slot,x,y,activate);
+  ExpertRows<Cache,K,N,Stagger,1,Striped,Cols>(table,id,&slot,x,y,activate);
 }
 
 // Match the four streams of the lossless head decoder, including the
@@ -324,18 +383,18 @@ inline hipError_t DenseDecode(const uint16_t* w, const float* x, float* y, int r
 
 // ids[rows,10] selects a W1 or W2 table. W1 reads x[rows,768], W2 reads
 // x[rows,10,4096]. Both outputs keep the routing order y[rows,10,N].
-template<bool StripedW2=false>
+template<bool StripedW2=false,int Cols=1>
 inline hipError_t ExpertDecode(ExpertTable table, const int* ids, int rows, const float* x,
                                float* y, bool down, bool activate, hipStream_t stream) {
   using namespace linear;
   if (!table || !ids || !x || !y || rows<1 || rows>4096 || (down && activate)) return hipErrorInvalidValue;
-  const dim3 grid((down ? 768 : 4096)/kWaves,rows*linear::kTop);
+  const dim3 grid((down ? 768 : 4096)/(kWaves*Cols),rows*linear::kTop);
   // Only the 2048-byte W2 rows benefit from channel rotation.
   if (rows>=2 && rows<=4) {
-    if (down) ExpertKernel<kCold,4096,768,true,true,StripedW2><<<grid,kNemoThreads,0,stream>>>(table,ids,x,y,false);
-    else ExpertKernel<kCold,768,4096,false,true><<<grid,kNemoThreads,0,stream>>>(table,ids,x,y,activate);
-  } else if (down) ExpertKernel<kCold,4096,768,true,false,StripedW2><<<grid,kNemoThreads,0,stream>>>(table,ids,x,y,false);
-  else ExpertKernel<kCold,768,4096,false><<<grid,kNemoThreads,0,stream>>>(table,ids,x,y,activate);
+    if (down) ExpertKernel<kCold,4096,768,true,true,StripedW2,Cols><<<grid,kNemoThreads,0,stream>>>(table,ids,x,y,false);
+    else ExpertKernel<kCold,768,4096,false,true,false,Cols><<<grid,kNemoThreads,0,stream>>>(table,ids,x,y,activate);
+  } else if (down) ExpertKernel<kCold,4096,768,true,false,StripedW2,Cols><<<grid,kNemoThreads,0,stream>>>(table,ids,x,y,false);
+  else ExpertKernel<kCold,768,4096,false,false,false,Cols><<<grid,kNemoThreads,0,stream>>>(table,ids,x,y,activate);
   return hipGetLastError();
 }
 }  // namespace crucible::nemochonk::kernels

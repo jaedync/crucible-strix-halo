@@ -66,7 +66,10 @@ thread_local Mock mock;
 
 class Session final : public SessionBackend {
  public:
-  SessionInfo Info() const override { return {mock.config.slots, mock.load.context, mock.load.context > 256 ? 256 : 16}; }
+  SessionInfo Info() const override {
+    const int rows=mock.config.slots==1 && mock.load.context==(1<<20) ? 4096 : 256;
+    return {mock.config.slots, mock.load.context, mock.load.context > 256 ? rows : 16};
+  }
   bool Poisoned() const override { return mock.poisoned; }
   Events Open(uint64_t id, const OpenRequest& request) override {
     CHECK(id && !mock.active.contains(id) && mock.active.size() < size_t(mock.config.slots));
@@ -482,7 +485,7 @@ void LongPrompt() {
   CHECK(mock.active.at(1).request.ids.size() == n && mock.active.at(1).request.ids.back() == 262143);
   for (int pass=1;pass<=3;++pass) {
     t.Send(R"({"op":"prefill","request_id":1})", "prefill");
-    CHECK(t.lines.size()==1 && t.lines.back().at("cursor")==std::to_string(pass*256));
+    CHECK(t.lines.size()==1 && t.lines.back().at("cursor")==std::to_string(pass*4096));
   }
   t.Send(R"({"op":"close","request_id":1})", "close");
   line.resize(crucible::ServeLineBytes(n) + 1, ' ');

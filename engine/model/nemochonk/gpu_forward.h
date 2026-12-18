@@ -10,13 +10,14 @@
 namespace crucible::nemochonk::gpu {
 namespace k = kernels;
 constexpr int kMaxVerify = 4;
-constexpr int kBatchRows = kMaxSlots*kMaxVerify;
+constexpr int kBatchRows = kPackedRows;
+static_assert(kLookupRows==k::kGdpWindowRows);
 struct CacheRow {
   void* kv;
   k::DsaIndexPage* pages;
   int pos;
 };
-constexpr size_t kSnapshotFloats = kMaxVerify*k::kGdpMatrix + (kMaxVerify+2)*k::kGdpChannels;
+constexpr size_t kSnapshotFloats = k::kGdpWindowFloats;
 constexpr size_t kSnapshots = kGdp*kSnapshotFloats*sizeof(float);
 constexpr int kCandidates = 256;
 
@@ -30,7 +31,7 @@ struct AttentionScratch {
     float scores[kScoreCount];
   };
   CacheRow batch[kBatchRows];
-  // Each pass consumes at most 256 queries, even in a 2K prompt chunk.
+  // An attention panel consumes at most 256 queries per pass.
   int ids[8*kSplits/2*k::kDsaTopK];
   k::DsaIndexQuery queries[kChunk];
 };
@@ -49,7 +50,7 @@ struct Scratch {
   int perm[kTop*kChunk], ordinal[kTop*kChunk];
   k::Tile tiles[kTop*kChunk];  // At most one descriptor per route.
   int tokens[kChunk];
-  uint16_t activation[k::linear::kActivationCount];
+  uint16_t activation[k::linear::kActivationCount], dense_activation[k::linear::kActivationCount];
   float maxima[kBatchRows*kCandidates];
   int winners[kBatchRows*kCandidates], winner, target[kBatchRows];
 };
@@ -174,7 +175,7 @@ __global__ void AcceptPrefix(float* live, const float* snapshots, int last) {
   constexpr int matrix = k::kGdpMatrix, words = matrix + 3*k::kGdpChannels;
   int i = blockIdx.x*blockDim.x+threadIdx.x;
   const float* layer = snapshots+blockIdx.y*kSnapshotFloats;
-  int offset = i<matrix ? last*matrix : (kMaxVerify-1)*matrix + last*k::kGdpChannels;
+  int offset = i<matrix ? last*matrix : (kLookupRows-1)*matrix + last*k::kGdpChannels;
   if (i<words) live[blockIdx.y*words+i] = layer[offset+i];
 }
 
@@ -187,19 +188,20 @@ inline void Accept(uint8_t* state, const uint8_t* snapshots, int kept) {
 inline k::GdpState State(uint8_t* base, int layer, bool snapshot) {
   constexpr size_t live = k::kGdpMatrix+3*k::kGdpChannels;
   float* matrix = reinterpret_cast<float*>(base)+layer*(snapshot ? kSnapshotFloats : live);
-  return {matrix,matrix+(snapshot ? kMaxVerify : 1)*k::kGdpMatrix};
+  return {matrix,matrix+(snapshot ? kLookupRows : 1)*k::kGdpMatrix};
 }
 
 inline void Experts(Scratch* a, k::ExpertTable table, const int* ids, float* down, float* mid,
                     float* out, int m, bool exact, bool prefill, bool batched=false) {
   const int slots = m*kTop;
   const bool grouped = (prefill || (!batched && m>kMaxVerify)) && !exact;
-  HIP_OK(k::PrepareInput(down,down,m*kLatent,true,nullptr));
+  if (exact) HIP_OK(k::PrepareInput(down,down,m*kLatent,true,nullptr));
   if (batched && m>kMaxVerify && m<=kBatchRows) {
     HIP_OK(k::GroupRoutes<true>(ids,slots,a->tiles,a->perm,a->ordinal,nullptr));
-    HIP_OK(k::ExpertDecodeGrouped<true>(table,a->tiles,a->perm,slots,down,mid,false,true,nullptr));
+    auto project=exact ? k::ExpertDecodeGrouped<true> : k::ExpertDecodeGrouped<true,2>;
+    HIP_OK(project(table,a->tiles,a->perm,slots,down,mid,false,true,nullptr));
     HIP_OK(k::PrepareInput(mid,mid,slots*kInner,true,nullptr));
-    HIP_OK(k::ExpertDecodeGrouped<true>(table,a->tiles,a->perm,slots,mid,out,true,false,nullptr));
+    HIP_OK(project(table,a->tiles,a->perm,slots,mid,out,true,false,nullptr));
     return;
   }
   if (grouped) {
@@ -212,17 +214,16 @@ inline void Experts(Scratch* a, k::ExpertTable table, const int* ids, float* dow
     auto* grouped_x=reinterpret_cast<uint16_t*>(out);
     k::linear::GroupInput<<<(slots*(kLatent/8)+255)/256,256>>>(down,grouped_x,a->perm,slots);
     HIP_OK(hipGetLastError());
-    k::linear::ExpertPanelKernel<kLatent><<<dim3(kInner/128,bound),128>>>(
-        table,a->tiles,a->perm,grouped_x,packed,true,a->activation,slots);
+    k::linear::PackedW1<<<dim3(kInner/128,bound),128>>>(table,a->tiles,grouped_x,packed,a->activation,slots);
     HIP_OK(hipGetLastError());
-    k::linear::TiledKernel<kInner,true,true><<<dim3(kLatent/64,bound),k::linear::kNemoThreads>>>(
-        table,a->tiles,a->perm,packed,out,false,slots);
+    k::linear::PackedW2<<<dim3(kLatent/64,bound),128>>>(table,a->tiles,a->perm,packed,out,slots);
     HIP_OK(hipGetLastError());
     return;
   }
-  HIP_OK(k::ExpertDecode<true>(table,ids,m,down,mid,false,true,nullptr));
+  auto project=exact ? k::ExpertDecode<true> : k::ExpertDecode<true,2>;
+  HIP_OK(project(table,ids,m,down,mid,false,true,nullptr));
   HIP_OK(k::PrepareInput(mid,mid,slots*kInner,true,nullptr));
-  HIP_OK(k::ExpertDecode<true>(table,ids,m,mid,out,true,false,nullptr));
+  HIP_OK(project(table,ids,m,mid,out,true,false,nullptr));
 }
 
 inline void Dense(BfWeight weights, const float* x, float* y, int m, int n, int width, bool exact) {
@@ -303,7 +304,17 @@ class Cache {
       if (context<=k::kDsaTopK) {
         ConsecutiveIds<<<dim3((count+255)/256,batch.queries),256>>>(a->ids,count);
       } else {
-        HIP_OK(k::launch_dsa_index_scores(a->queries+r,Pages(),a->scores,batch,nullptr));
+        if (tiled && context<=kPanelLimit) {
+          // Use the unused tail of the projection buffer. Keep the decoded
+          // prefix live until all the score batches finish this layer.
+          constexpr size_t panels=kPanelLimit/16+(kChunk+3)/4;
+          static_assert(kPanelLimit*sizeof(Decoded)+panels*sizeof(IndexPanel) <=
+                        size_t(k::kGdpInput)*kWidth*sizeof(uint16_t));
+          auto* packed=reinterpret_cast<IndexPanel*>(decoded+kPanelLimit);
+          HIP_OK(k::launch_dsa_panel_scores(a->queries+r,Pages(),a->scores,batch,packed,r==first,nullptr));
+        } else {
+          HIP_OK(k::launch_dsa_index_scores(a->queries+r,Pages(),a->scores,batch,nullptr));
+        }
         HIP_OK(k::launch_dsa_select(a->scores,a->ids,batch,count,nullptr));
       }
       auto attend = [&]<bool Prefill=false>(auto* rows) {
@@ -328,4 +339,5 @@ class Cache {
 }  // namespace crucible::nemochonk::gpu
 
 #include "batch_attention.h"
+#include "fused_mixture.h"
 #include "batch_pass.h"

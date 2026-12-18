@@ -82,7 +82,7 @@ fn name_or_tekken_alone_never_selects_the_nano_plugin() {
 
 #[test]
 fn admission_counts_the_draft_cache_even_when_speculation_is_off() {
-    assert_eq!(resident_bytes(1 << 20).unwrap(), 66_966_697_216);
+    assert_eq!(resident_bytes(1 << 20).unwrap(), 67_621_008_640);
     assert_eq!(resident_bytes(2).unwrap() - resident_bytes(1).unwrap(), 6_440);
     for bad in [0, -1, (1 << 20) + 1, i64::MAX] {
         assert!(resident_bytes(bad).is_err());
@@ -105,10 +105,11 @@ fn all_slots_share_weights_but_pay_for_their_own_kv_state_and_resume() {
     for streams in 1..=8 {
         let ctx = (1 << 20) / streams;
         let extra = streams as u64 - 1;
-        let base = resident_bytes(ctx).unwrap() + extra * (6440 * ctx as u64 + 160 * mib);
+        let base = resident_bytes(ctx).unwrap() + extra * (6440 * ctx as u64 + 272 * mib);
         for resume in [false, true] {
-            let expected =
-                if streams == 1 { base } else { base + (64 + 32 * streams as u64 * u64::from(resume)) * mib };
+            let prompt = if streams > 1 && resume { 32 * streams as u64 } else { 0 };
+            let lookup = streams as u64 * (64 * ctx as u64 + mib);
+            let expected = base + (64 + prompt) * mib + lookup;
             let mut h = host(96, 80);
             let kb = (expected + (8192 + 2048) * mib).div_ceil(1024);
             h.mem_available_kb = Some(kb);
@@ -426,7 +427,10 @@ fn pinned_headers_and_zero_config() {
         assert!(prepare(host(128, 120), &opts).is_err(), "{opts:?}");
     }
     assert!(prepare(host(96, 40), &["--no-auto-fit"]).is_err());
-    assert!(prepare(host(128, 120), &["--lookup", "7"]).is_err());
+    prepare(host(128, 120), &["--lookup", "7"]).unwrap();
+    let parser = crucible_server::cli::options::parser("crucible", "", 80);
+    let invalid = [root.to_string_lossy().into_owned(), "--lookup".into(), "8".into()];
+    assert!(parser.parse_args(&invalid).is_err());
     assert!(prepare(host(128, 120), &["--max-thinking-tokens", "1"]).is_err());
     prepare(host(128, 120), &["--slot-resume", "1", "--session-replay", "1", "--conversation-cache-mib", "256"])
         .unwrap();

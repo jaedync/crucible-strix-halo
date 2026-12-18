@@ -117,6 +117,60 @@ void select_test(int n, int k, hipStream_t stream) {
   check(got == ids.read(stream), "deterministic selection");
 }
 
+// Compare every bit with the signed 64-bit index. Include a partial page,
+// a partial query tile and a second call that reuses the packed keys.
+void panel_index_test(hipStream_t stream, int n, int rows, bool bench) {
+  std::vector<nk::DsaIndexPage> pages((n + 63) / 64);
+  std::vector<nk::DsaIndexQuery> query(rows);
+  std::mt19937 rng(456);
+  const auto code = [&] { return uint8_t((rng() & 128u) | (rng() % 127)); };
+  for (auto& page : pages) {
+    for (auto& row : page.k) for (auto& value : row) value = code();
+    for (auto& scale : page.scale) scale = 1.0f / (1 << (rng() % 9));
+  }
+  for (auto& q : query) {
+    for (auto& head : q.q) for (auto& value : head) value = code();
+    for (auto& weight : q.weight) weight = (int(rng() % 65536) - 32768) * 1.231e-7f;
+  }
+  // Largest products and exact cancellation down to one E4M3FN quantum squared.
+  std::fill_n(query[0].q[0], 128, 126);
+  std::fill_n(pages[0].k[0], 128, 126);
+  query[1] = {};
+  query[1].weight[0] = 1;
+  query[1].q[0][0] = query[1].q[0][1] = 126;
+  query[1].q[0][2] = 1;
+  pages[0].k[1][0] = 126;
+  pages[0].k[1][1] = 254;
+  pages[0].k[1][2] = 1;
+  Buffer<nk::DsaIndexQuery> q(query);
+  Buffer<nk::DsaIndexPage> keys(pages);
+  Buffer<nk::dsa_detail::IndexPanel> panels((n + 15) / 16 + (rows + 3) / 4);
+  Buffer<float> scores(n * rows);
+  const nk::DsaBatch batch{rows, n, n - rows};
+  const auto scan = [&](bool panel) {
+    return panel ? nk::launch_dsa_panel_scores(q.data, keys.data, scores.data, batch, panels.data, true, stream)
+                 : nk::launch_dsa_index_scores(q.data, keys.data, scores.data, batch, stream);
+  };
+  HIP_DSA(scan(false));
+  const auto control = scores.read(stream);
+  HIP_DSA(hipMemsetAsync(scores.data, 0xff, scores.bytes(), stream));
+  HIP_DSA(scan(true));
+  check(!std::memcmp(scores.read(stream).data(), control.data(), scores.bytes()), "WMMA index bit parity");
+  HIP_DSA(hipMemsetAsync(scores.data, 0xff, scores.bytes(), stream));
+  int r = 0;
+  for (int width : {1, 4, 8, rows - 13}) {
+    const nk::DsaBatch sub{width, n, batch.first + r};
+    HIP_DSA(nk::launch_dsa_panel_scores(q.data + r, keys.data, scores.data + r * n, sub,
+                                         panels.data, !r, stream));
+    r += width;
+  }
+  check(!std::memcmp(scores.read(stream).data(), control.data(), scores.bytes()), "WMMA index split parity");
+  if (bench) {
+    dsa_bench::ColdAbba timing(stream);
+    timing.run("index context=16384 queries=256 scalar/WMMA+pack", size_t(n) * 132, scan);
+  }
+}
+
 void index_test(hipStream_t stream) {
   constexpr int n = 2115, count = 4, k = 2048;
   const nk::DsaBatch batch{count, n, n - count};
@@ -297,7 +351,8 @@ void check_attention(nk::DsaBatch batch, int k, std::initializer_list<int> split
       HIP_DSA(nk::launch_dsa_panel(dq.data+i*4096,decoded.data,di.data+i*k,out.data+i*4096,
                                    {1,n,batch.first+i},k,partials.data,stream));
     }
-    compare("WMMA split prompt",out.read(stream),panel,0);
+    const auto split = out.read(stream);
+    check(!std::memcmp(split.data(), panel.data(), out.bytes()), "WMMA split prompt bit parity");
   }
   compare("serial FP32 vs FP64 diagnostic", serial, fp64, 1e-5f, true);
   compare("compensated FP32 vs FP64", expected, fp64);
@@ -466,6 +521,8 @@ int main(int argc, char** argv) {
   for (int n : {0, 1, 2048, 2057, 65541}) select_test(n, 2048, stream);
   select_test(479, 1, stream);
   index_test(stream);
+  panel_index_test(stream, 2115, 19, false);
+  panel_index_test(stream, 16384, 256, bench);
   for (int stride : {16, 1}) {
     index_cutoff_test(stream, stride, 1, 0x1p-13f);
     index_cutoff_test(stream, stride, 448, 0x1p-9f);  // Largest and smallest nonzero E4M3FN values.
@@ -478,6 +535,8 @@ int main(int argc, char** argv) {
   attention_test({1, 37, 36}, 37, {1, 4}, stream, 1.0f, true);
   attention_test({1, 2071, 2070}, 2048, {8, 64, 128}, stream);
   attention_test({4, 2307, 2303}, 2048, {2}, stream);
+  // A final partial tile must not contribute any padded values.
+  attention_test({3, 2048, 2045}, 191, {2}, stream);
   std::puts("DSA parity passed");
   if (bench) benchmark(stream);
   HIP_DSA(hipStreamDestroy(stream));

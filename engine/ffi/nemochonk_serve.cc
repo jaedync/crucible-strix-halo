@@ -323,7 +323,7 @@ class NemoServe final : public ServeBackend {
     if (!session_ || session_->Poisoned()) throw Failure(CRUCIBLE_E_ENGINE, "NemoChonk session did not start");
     const auto si = session_->Info();
     if (si.slots != settings.session.slots || si.context != info_.context || si.pass_rows < kGrid ||
-        si.pass_rows > 2048 || si.pass_rows % kGrid != 0)
+        si.pass_rows > (si.slots==1 ? nemochonk::kPromptRows : 2048) || si.pass_rows % kGrid != 0)
       throw Failure(CRUCIBLE_E_ENGINE, "invalid NemoChonk slot layout");
     capacity_ = si.slots;
     pass_rows_ = si.pass_rows;
@@ -423,7 +423,7 @@ class NemoServe final : public ServeBackend {
       if (e.kind != CRUCIBLE_EVENT_OPENED || !e.slot_generation || (e.slot_context && e.slot_context != info_.context) ||
           e.cached_tokens > request.ids.size()) throw Failure(CRUCIBLE_E_ENGINE, "invalid NemoChonk slot lease");
       slots_.emplace(cmd.id, Slot{e.slot_generation, request.ids.size(), e.cached_tokens, request.max_tokens, 0,
-                                 request.spec, request.default_stop ? std::vector<int>{info_.eos} : request.stop_ids});
+                                 std::max(request.spec,request.lookup), request.default_stop ? std::vector<int>{info_.eos} : request.stop_ids});
     }
     sink_(EventLine(e, info_.context));
   }

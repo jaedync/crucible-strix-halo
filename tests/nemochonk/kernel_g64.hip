@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cmath>
+#include <cstring>
 #include <random>
 
 using namespace crucible::nemochonk::kernels;
@@ -177,8 +178,18 @@ static void CheckLow(int k) {
   std::printf("PASS Q%d_G32 n=%d k=%d\n",Bits,n,k);
 }
 
-// The GDP input has enough columns to reuse one LDS buffer. Compare it
-// against the regular two-stage kernel at the actual model dimensions.
+// Cover both sides of each tie, including signed zero and NaN payloads.
+__global__ void CheckGdpRound(int* bad) {
+  const unsigned upper=(blockIdx.x*256+threadIdx.x)<<16;
+  const unsigned lower[]={0,1,0x7fff,0x8000,0x8001,0xffff};
+  for (unsigned tail:lower) {
+    float x=__uint_as_float(upper|tail);
+    if (__float_as_uint(g64::GdpRound(x))!=(unsigned(format::Bfloat(x))<<16)) atomicExch(bad,1);
+  }
+}
+
+// Compare the fused GDP input against the regular two-stage kernel at
+// the actual model dimensions. Compare every FP32 output bit.
 static void CheckGdpPanel() {
   constexpr int n=18432,k=3072,m=512;
   std::mt19937 rng(26);
@@ -187,7 +198,9 @@ static void CheckGdpPanel() {
   for (auto& v:codes) v=rng();
   for (auto& v:x) v=(int(rng()%257)-128)/128.f;
   Buffer<uint8_t> raw(codes);
-  Buffer<uint16_t> scales(std::vector<uint16_t>(n*k/32,format::Bfloat(0.125f)));
+  std::vector<uint16_t> s(n*k/32);
+  for (auto& v:s) v=uint16_t((rng()&0x807f)|0x3b00);
+  Buffer<uint16_t> scales(s);
   Buffer<uint16_t> packed(x.size()), tile(n*k);
   Buffer<float> dx(x),y(m*n);
   g64::Matrix a{raw.ptr,scales.ptr,n,k,false,4};
@@ -195,7 +208,93 @@ static void CheckGdpPanel() {
   const auto ref=y.Get();
   NK_CHECK(hipMemset(y.ptr,0,y.n*sizeof(float)));
   NK_CHECK(g64::ProjectPanel(a,dx.ptr,y.ptr,m,packed.ptr,tile.ptr));
-  assert(y.Get()==ref);
+  const auto actual=y.Get();
+  assert(std::memcmp(actual.data(),ref.data(),m*n*sizeof(float))==0);
+
+  Buffer<int> bad(std::vector<int>{0});
+  CheckGdpRound<<<256,256>>>(bad.ptr);
+  NK_CHECK(hipGetLastError());
+  assert(!bad.Get()[0]);
+
+  // The 96-column Q8 projection reads the input pack from the Q4 projection.
+  g64::Matrix logits{raw.ptr,scales.ptr,96,k};
+  Buffer<float> expected(m*96), got(m*96);
+  NK_CHECK(g64::Project<true>(logits,dx.ptr,expected.ptr,m));
+  NK_CHECK(g64::ProjectLogits(logits,packed.ptr,got.ptr,m));
+  assert(std::memcmp(expected.Get().data(),got.Get().data(),m*96*sizeof(float))==0);
+}
+
+// Dense W1 and W2 must use the same MX rounding as the row-major path.
+// Check the packed layout directly, including both sides of each 128-row seam.
+template<int K,bool Activate>
+static void CheckPackedInput() {
+  constexpr int m=256;
+  std::mt19937 rng(K);
+  std::vector<float> x(m*K);
+  for (auto& v:x) v=(int(rng()%8193)-4096)/257.f;
+  Buffer<float> dx(x), prepared(m*K);
+  Buffer<uint16_t> packed(m*K);
+  linear::InputKernel<Activate><<<m*K/256,256>>>(dx.ptr,prepared.ptr,m*K,true);
+  NK_CHECK(hipGetLastError());
+  g64::PackPanel<K,true,Activate><<<m*K/2048,256>>>(dx.ptr,packed.ptr);
+  NK_CHECK(hipGetLastError());
+  const auto want=prepared.Get();
+  const auto got=packed.Get();
+  for (int i=0;i<m*K;++i) {
+    const int row=i/K, col=i%K;
+    const int offset=row/128*128*K+(col/8*128+row%128)*8+col%8;
+    assert(got[offset]==format::Bfloat(want[i]));
+  }
+}
+
+// The dense clamp rounds after squaring. Check every possible BF16 input
+// and every scale that a group containing that value can require.
+__global__ void CheckClamp(const float* x,const uint16_t* table,int* bad) {
+  const int i=blockIdx.x*256+threadIdx.x;
+  const auto raw=linear::InputValue<true>(x,i,false);
+  if (raw!=table[i]) atomicExch(bad,1);
+  const int first=max(0,(raw>>7)-8+((raw&127)>96));
+  for (int biased=first;biased<=127;++biased)
+    if (linear::RoundActivated(raw,biased)!=format::Prepare(raw,format::Scale(biased))) atomicExch(bad,1);
+}
+
+static void CheckDensePair(int n) {
+  constexpr int k=3072,m=512;
+  std::vector<float> probe(linear::kActivationCount);
+  for (int i=0;i<linear::kActivationCount;++i) probe[i]=format::Expand(i);
+  Buffer<float> values(probe);
+  Buffer<uint16_t> routed(probe.size()), table(probe.size());
+  Buffer<int> bad(std::vector<int>{0});
+  NK_CHECK(linear::InitActivationTable(routed.ptr,table.ptr));
+  CheckClamp<<<probe.size()/256,256>>>(values.ptr,table.ptr,bad.ptr);
+  NK_CHECK(hipGetLastError());
+  assert(!bad.Get()[0]);
+
+  std::mt19937 rng(n);
+  std::vector<uint8_t> codes(n*k*5/8);
+  std::vector<uint16_t> scales(n*k/32);
+  std::vector<float> x(m*k);
+  for (auto& v:codes) v=rng();
+  for (auto& v:scales) v=uint16_t((rng()&0x807f)|0x3b00);
+  for (auto& v:x) v=(int(rng()%8193)-4096)/4097.f;
+  Buffer<uint8_t> dc(codes);
+  Buffer<uint16_t> ds(scales),packed(m*n),mid(m*n),tile(n*k);
+  Buffer<float> dx(x),tmp(m*n),ref(m*k),out(m*k);
+  g64::Matrix w1{dc.ptr,ds.ptr,n,k,false,5},w2{dc.ptr,ds.ptr,k,n,false,5};
+  NK_CHECK(g64::ProjectDensePair(w1,w2,dx.ptr,out.ptr,m,packed.ptr,mid.ptr,tile.ptr,table.ptr));
+  NK_CHECK(g64::ProjectPanel<true>(w1,dx.ptr,tmp.ptr,m,packed.ptr,tile.ptr));
+  NK_CHECK((g64::ProjectPanel<true,true>(w2,tmp.ptr,ref.ptr,m,packed.ptr,tile.ptr)));
+  assert(mid.Get()==packed.Get());
+  const auto expected=ref.Get();
+  assert(std::memcmp(out.Get().data(),expected.data(),m*k*sizeof(float))==0);
+  // The same rows can straddle a prefix append and take the short paths.
+  for (int first:{0,128}) {
+    const int rows=first ? m-first : 128;
+    NK_CHECK(g64::ProjectPanel<true>(w1,dx.ptr+first*k,tmp.ptr,rows,packed.ptr,tile.ptr));
+    NK_CHECK((g64::ProjectPanel<true,true>(w2,tmp.ptr,out.ptr+first*k,rows,packed.ptr,tile.ptr)));
+  }
+  assert(std::memcmp(out.Get().data(),expected.data(),m*k*sizeof(float))==0);
+  std::printf("PASS dense pair n=%d k=%d\n",n,k);
 }
 
 // Every band admits one contextual candidate. A high logit left from an
@@ -231,6 +330,11 @@ static void CheckTail() {
 
 int main() {
   CheckGdpPanel();
+  CheckPackedInput<3072,false>();
+  CheckPackedInput<4096,true>();
+  CheckPackedInput<12288,true>();
+  CheckDensePair(4096);
+  CheckDensePair(12288);
   CheckTail();
   for (int k:{1536,3072,4096,12288}) {
     CheckLow<4>(k);

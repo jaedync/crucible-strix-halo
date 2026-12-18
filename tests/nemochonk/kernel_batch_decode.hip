@@ -4,6 +4,7 @@
 #include "../../engine/model/nemochonk/kernels/g64.h"
 #include "../../engine/model/nemochonk/kernels/batch_decode.h"
 
+#include <algorithm>
 #include <cassert>
 #include <cstring>
 #include <random>
@@ -37,6 +38,14 @@ static void Projection(int bits, int n, int k, bool panel=false) {
   Buffer<float> x(Input(32*k)), y(33*n), one(32*n);
   g64::Matrix a{dw.ptr,ds.ptr,n,k,panel,bits};
   for (int r=0;r<32;++r) NK_CHECK(g64::Project<Round>(a,x.ptr+r*k,one.ptr+r*n,1));
+  if (bits>=4 && bits<=6) {
+    // The backing buffer includes the second column. A logical row with
+    // odd width must fail before a paired low-bit load or store.
+    auto odd=a;
+    --odd.n;
+    for (int rows : {7,12,32})
+      assert(g64::Project<Round>(odd,x.ptr,y.ptr,rows,false,true)==hipErrorInvalidValue);
+  }
   const auto expected=one.Get();
   for (int rows=1;rows<=32;++rows) {
     NK_CHECK(hipMemset(y.ptr,0xff,y.n*sizeof(float)));
@@ -65,6 +74,39 @@ static void WideBf(int bits) {
   }
 }
 
+// The precision boundary must not change the row pitch or expose a
+// neighboring row when the batch ends inside a slice.
+static void SplitHead() {
+  constexpr int k=3072, first=128, high=256, low=384, n=high+low;
+  auto input=Input(32*k);
+  for (auto& v:input) v=format::Expand(format::Bfloat(v));
+  std::vector<uint8_t> codes(n*k);
+  for (auto& v:codes) v=rng();
+  Buffer<uint8_t> w(codes);
+  Buffer<uint16_t> scale(std::vector<uint16_t>(n*k/32,format::Bfloat(.117f)));
+  Buffer<float> x(input), ref(32*n), output(33*n);
+  Buffer<uint32_t> work(32*k/2);
+  g64::Matrix a{w.ptr,scale.ptr,high,k}, b{w.ptr+high*k,scale.ptr+high*k/64,low,k,false,6};
+  for (int r=0;r<32;++r) {
+    NK_CHECK(g64::Project<false>(a,x.ptr+r*k,ref.ptr+r*n,1));
+    NK_CHECK(g64::Project<false>(b,x.ptr+r*k,ref.ptr+r*n+high,1));
+  }
+  auto expected=ref.Get();
+  for (int m=1;m<=32;++m) {
+    NK_CHECK(hipMemset(output.ptr,0xff,output.n*4));
+    NK_CHECK(g64::Readout(a,b,x.ptr,output.ptr,m,work.ptr));
+    Check(output,expected,m*n);
+  }
+  NK_CHECK(hipMemset(output.ptr,0xff,output.n*4));
+  NK_CHECK(g64::DraftBands(a,b,x.ptr,output.ptr,ref.ptr,first,8));
+  auto values=output.Get();
+  for (int r=0;r<8;++r) for (int j=first;j<n;j+=32) {
+    auto start=expected.begin()+r*n+j;
+    int selected=int(std::max_element(start,start+32)-start);
+    for (int i=0;i<32;++i) assert(values[r*n+j+i]==(i==selected ? start[i] : -INFINITY));
+  }
+}
+
 static void DraftHeads() {
   constexpr int k=3072,n=384,prefix=128;
   std::vector<uint8_t> raw(n*k);
@@ -88,6 +130,47 @@ static void DraftHeads() {
   }
 }
 
+// Compare both production panels with the original kernels on incomplete
+// strips, merged panels, padding IDs and consecutive full panels.
+static void PrefillExperts(ExpertTable table,bool down) {
+  const int k=down ? 4096 : 768;
+  std::vector<int> routes;
+  int expert=1;
+  for (int count:{1,16,17,32,33,48,49,64,65,79,80,81,95,96,97,127,128,129,253,509})
+    routes.insert(routes.end(),count,expert++);
+  routes.insert(routes.end(),135,-1);
+  std::shuffle(routes.begin(),routes.end(),rng);
+  const int slots=routes.size(),bound=TileBound(slots);
+  Buffer<int> ids(routes),perm(slots),ordinal(slots);
+  Buffer<Tile> tiles(bound);
+  NK_CHECK(GroupRoutes(ids.ptr,slots,tiles.ptr,perm.ptr,ordinal.ptr,nullptr));
+  std::vector<uint16_t> data(slots*k);
+  for (auto& v:data) v=format::Bfloat((int(rng()%8193)-4096)/4097.f);
+  Buffer<uint16_t> x(data);
+  if (down) {
+    Buffer<float> ref(slots*768),out(ref.n+768);
+    NK_CHECK(hipMemset(out.ptr,0xff,out.n*sizeof(float)));
+    const dim3 grid(12,bound);
+    linear::TiledKernel<4096,true,true><<<grid,128>>>(table,tiles.ptr,perm.ptr,x.ptr,ref.ptr,false,slots);
+    NK_CHECK(hipGetLastError());
+    linear::PackedW2<<<grid,128>>>(table,tiles.ptr,perm.ptr,x.ptr,out.ptr,slots);
+    NK_CHECK(hipGetLastError());
+    Check(out,ref.Get(),ref.n);
+  } else {
+    Buffer<uint16_t> activation(linear::kActivationCount),ref(slots*4096+4096),out(ref.n);
+    NK_CHECK(linear::InitActivationTable(activation.ptr));
+    // Both kernels leave the padding routes intact. W2 never reads them.
+    NK_CHECK(hipMemset(ref.ptr,0xff,ref.n*sizeof(uint16_t)));
+    NK_CHECK(hipMemset(out.ptr,0xff,out.n*sizeof(uint16_t)));
+    const dim3 grid(32,bound);
+    linear::ExpertPanelKernel<768><<<grid,128>>>(table,tiles.ptr,perm.ptr,x.ptr,ref.ptr,true,activation.ptr,slots);
+    NK_CHECK(hipGetLastError());
+    linear::PackedW1<<<grid,128>>>(table,tiles.ptr,x.ptr,out.ptr,activation.ptr,slots);
+    NK_CHECK(hipGetLastError());
+    assert(ref.Get()==out.Get());
+  }
+}
+
 static void Experts(bool down) {
   const int n=down ? 768 : 4096, k=down ? 4096 : 768;
   std::vector<uint8_t> raw(n*k/2), exponents(n*k/32);
@@ -101,16 +184,20 @@ static void Experts(bool down) {
     planes[base+512+id]=s.ptr;
   }
   Buffer<const uint8_t*> table(planes);
+  PrefillExperts(table.ptr,down);
   Buffer<float> x(Input(320*k)), y(321*n), one(320*n);
   Buffer<int> perm(320), ordinal(320);
   Buffer<Tile> tiles(TileBound(320));
-  for (int rows:{5,7,8,9,13,16,17,23,31,32}) {
+  for (int rows:{1,2,3,4,5,6,7,8,9,13,16,17,23,31,32}) {
     const int slots=rows*10;
     std::vector<int> routes(slots);
     for (int r=0;r<rows;++r) for (int j=0;j<10;++j) {
       // Rotate the rank. Repeat one expert across all rows and others less often.
       routes[r*10+(j+r)%10]=j==0 ? 1 : j==9 ? -1 : 10+j+10*(r%(j+1));
     }
+    // Exercise singleton groups, a partial queue, and duplicates in a replay.
+    if (rows==6) for (int i=0;i<slots;++i) routes[i]=i;
+    if (rows==31) for (int i=0;i<slots/2;++i) routes[i]=2;
     Buffer<int> ids(routes);
     NK_CHECK(hipMemset(y.ptr,0xff,y.n*sizeof(float)));
     NK_CHECK(GroupRoutes<true>(ids.ptr,slots,tiles.ptr,perm.ptr,ordinal.ptr,nullptr));
@@ -122,10 +209,19 @@ static void Experts(bool down) {
       covered+=t.span;
     }
     assert(covered==slots);
-    NK_CHECK(ExpertDecodeGrouped<true>(table.ptr,tiles.ptr,perm.ptr,slots,x.ptr,y.ptr,down,!down,nullptr));
     for (int r=0;r<rows;++r)
       NK_CHECK(ExpertDecode<true>(table.ptr,ids.ptr+10*r,1,x.ptr+r*k*(down ? 10 : 1),one.ptr+10*r*n,down,!down,nullptr));
-    Check(y,one.Get(),slots*n);
+    const auto ref=one.Get();
+    if (rows<=4) {
+      NK_CHECK((ExpertDecode<true,2>(table.ptr,ids.ptr,rows,x.ptr,y.ptr,down,!down,nullptr)));
+      Check(y,ref,slots*n);
+      NK_CHECK(hipMemset(y.ptr,0xff,y.n*sizeof(float)));
+    }
+    for (auto project:{ExpertDecodeGrouped<true>,ExpertDecodeGrouped<true,2>}) {
+      NK_CHECK(project(table.ptr,tiles.ptr,perm.ptr,slots,x.ptr,y.ptr,down,!down,nullptr));
+      Check(y,ref,slots*n);
+      NK_CHECK(hipMemset(y.ptr,0xff,y.n*sizeof(float)));
+    }
   }
 }
 
@@ -140,6 +236,7 @@ int main() {
   Projection<true>(8,128,3072,true);
   Projection<false>(8,257,3072);
   Projection<true>(5,128,12288);
+  SplitHead();
   WideBf(4);
   WideBf(8);
   DraftHeads();

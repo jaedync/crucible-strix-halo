@@ -69,17 +69,22 @@ class Buffer {
 
 inline uint64_t Reservation(int context) {
   Require(context > 0 && context <= kNemoContext, "context outside 1..1048576");
-  return kResident + kTables + (256ULL<<20) + 262144 + 6440ULL*context;
+  return kResident + kTables + (880ULL<<20) + 262144 + 6440ULL*context;
 }
 // Admission at session creation covers only allocations after engine load.
-// Each additional slot holds a GDP bank, four verification states, a draft
+// Each additional slot holds a GDP bank, eight verification states, a draft
 // anchor and prior logits. Live tail replay also needs a prompt bank.
 inline uint64_t AdditionalReservation(int context, int slots, bool resume, int cache_mib) {
   Require(context>0 && context<=kNemoContext && slots>=1 && slots<=kMaxSlots && cache_mib>=0,
           "invalid session memory plan");
   constexpr uint64_t mib=1ULL<<20;
-  const uint64_t shared=slots==1 ? 0 : (64 + (resume ? slots*32 : 0))*mib;
-  return cache_mib*mib + shared + (slots-1)*(6440ULL*context + 160*mib);
+  // Single-slot lookup also uses the packed pass. Each peer needs
+  // 104.25 MiB beyond the previous four-row rollback bank.
+  const uint64_t shared=(64 + (resume && slots>1 ? slots*32 : 0))*mib;
+  // LookupIndex uses up to two 14-byte chains plus a four-byte token per
+  // ring entry. Round up to a power of two and allow two bucket arrays.
+  const uint64_t lookup=slots*(64ULL*context + mib);
+  return cache_mib*mib + shared + lookup + (slots-1)*(6440ULL*context + 272*mib);
 }
 inline void CheckScales(const std::string& name, const uint8_t* src, size_t bytes) {
   if (name.ends_with(".qscale_weight")) {
@@ -222,7 +227,7 @@ class Weights {
   const bool exact_;
 #ifdef __HIPCC__
   using Offsets = std::unordered_map<std::string,uint64_t>;
-  // Preserve the target head, routing and index scores at eight bits.
+  // Preserve routing and index scores at eight bits. Pack the readout separately.
   // GDP output needs a finer scale than the concatenated input.
   static int ProjectionBits(const std::string& key,int n,int k) {
     if (key.starts_with("mtp")) return n%32==0 && k%512==0 && !key.ends_with(".gate") ? 4 : 8;
@@ -245,13 +250,13 @@ class Weights {
     };
     // Pack complete rows into the final allocation. The two heads share
     // one BF16 upload per slice, without a second read of the checkpoint.
-    auto append=[&](const std::string& key, kernels::g64::Matrix dst, int first) {
+    auto append=[&](const std::string& key, kernels::g64::Matrix dst, int first, int source_row=0) {
       const auto name=key+".weight", scale=key+".qscale_weight";
-      const int n=schema.at(name).shape[0], k=dst.k;
+      const int n=std::min(dst.n-first,int(schema.at(name).shape[0])-source_row), k=dst.k;
       const int step=int(raw.size()/k/64)*64;
       for (int i=0;i<n;i+=step) {
         const int rows=std::min(n-i,step);
-        const size_t start=size_t(i)*k, count=size_t(rows)*k;
+        const size_t start=size_t(source_row+i)*k, count=size_t(rows)*k;
         read(name,start*2,count*2,raw.data());
         Buffer::Upload(w,raw.data(),count*2);
         if (schema.contains(scale)) {
@@ -269,7 +274,7 @@ class Weights {
           auto* extra=dst.values+size_t(dst.n)*k/2+offset*(dst.bits-4)/8;
           HIP_OK(kernels::g64::PackLow(w,{dst.values+offset/2,dst.scales+offset/32,rows,k,false,dst.bits},bad,extra));
         }
-        if (key=="output" && i<draft_.view.n) {
+        if (key=="output" && !source_row && i<draft_.view.n) {
           const auto d=draft_.view;
           HIP_OK(kernels::g64::Pack<true>(w,{d.values+start/2,d.scales+start/64,std::min(rows,d.n-i),k},bad));
         }
@@ -295,6 +300,15 @@ class Weights {
       if (!t.resident || t.dtype!="BF16" || t.shape.size()!=2 || t.shape[1]%64 ||
           !name.ends_with(".weight") || name=="tok_embeddings.weight") continue;
       const auto key=name.substr(0,name.size()-7);
+      if (key=="output") {
+        constexpr int high=65536;
+        auto& head=grouped_[key];
+        head.Allocate(high,kWidth);
+        head.view.panel=false;
+        append(key,head.view,0);
+        append(key,grouped_["output_tail"].Allocate(kVocab-high,kWidth,6),0,high);
+        continue;
+      }
       const int bits=ProjectionBits(key,t.shape[0],t.shape[1]);
       append(key,grouped_[key].Allocate(t.shape[0],t.shape[1],bits),0);
     }
@@ -464,6 +478,7 @@ struct WeightPlan {
 #ifdef __HIPCC__
     if (!w.Exact()) {
       target_head=w.Q8("output");
+      target_tail=w.Q8("output_tail");
       draft_head=w.DraftHead();
     } else head=View("output");
 #else
@@ -485,7 +500,7 @@ struct WeightPlan {
   BfWeight embedding,embed_norm,hidden_norm,final_norm,shortcut_norm,attention_norm,ffn_norm;
   Lossless head{};
 #ifdef __HIPCC__
-  Quantized target_head{},draft_head{};
+  Quantized target_head{},target_tail{},draft_head{};
 #endif
   Scaled input;
   AttentionWeights draft_attention;

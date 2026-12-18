@@ -61,14 +61,19 @@ struct Workspace {
 #endif
   float weights[kChunk*kTop];
   int indices[kChunk*kTop];
-  float logits[4*kVocab];
+#ifdef __HIPCC__
+  static constexpr int kLogitRows=gpu::kMaxVerify;
+#else
+  static constexpr int kLogitRows=kLookupRows;
+#endif
+  float logits[kLogitRows*kVocab];
 };
 inline constexpr size_t kBank = kGdp * gdp_state_bytes();
 static_assert(gdp_scratch_bytes() == 0 && kBank == 31653888);
 #ifdef __HIPCC__
 // The exact MXFP8 pack saves more than the workspace and snapshot bank.
-static_assert(sizeof(Workspace)<(512 << 20));
-static_assert(kBank + gpu::kSnapshots + sizeof(Workspace) < (1ULL << 30));
+static_assert(sizeof(Workspace)<(1024ULL << 20));
+static_assert(kBank + gpu::kSnapshots + sizeof(Workspace) < (1280ULL << 20));
 #else
 static_assert(2*kBank + sizeof(Workspace) + kStage < (256 << 20));
 #endif
@@ -107,7 +112,7 @@ class Network final : public Model {
     Select(0);
 #ifdef __HIPCC__
     if (!exact_) {
-      HIP_OK(kernels::linear::InitActivationTable(a_->gpu.activation));
+      HIP_OK(kernels::linear::InitActivationTable(a_->gpu.activation,a_->gpu.dense_activation));
       // The concatenated GDP input is the largest packed projection.
       static_assert(kernels::kGdpInput>=kDenseWidth);
       static_assert(kernels::dsa_detail::kPanelLimit*sizeof(kernels::dsa_detail::Decoded) <=
@@ -130,12 +135,12 @@ class Network final : public Model {
   }
   void Configure(int slots, bool resume) override {
     Require(slots>0 && slots<=kMaxSlots,"invalid slot count");
-    if (slots==1) return;
+    // Even a single slot can verify an eight-row prompt match.
     for (int i=1;i<slots;++i) slots_[i]=std::make_unique<SlotState>(cap_);
 #ifdef __HIPCC__
     for (int i=0;i<slots;++i) {
-      if (!exact_) slots_[i]->prior.Allocate(kVocab*sizeof(float));
-      if (resume && !exact_) slots_[i]->prompt.Allocate(kBank+kWidth*sizeof(float));
+      if (slots>1 && !exact_) slots_[i]->prior.Allocate(kVocab*sizeof(float));
+      if (slots>1 && resume && !exact_) slots_[i]->prompt.Allocate(kBank+kWidth*sizeof(float));
     }
     packed_logits_.Allocate(gpu::kBatchRows*kVocab*sizeof(float));
     metadata_.Allocate(sizeof(gpu::Pass));
@@ -233,7 +238,7 @@ class Network final : public Model {
     if (pass_) Require(m>0 && m<=gpu::kBatchRows && rows==m,"invalid packed target");
     else
 #endif
-    Require(m > 0 && m <= PassRows() && pos >= 0 && pos <= cap_-m && rows >= 0 && rows <= std::min(m,4),
+    Require(m > 0 && m <= PassRows() && pos >= 0 && pos <= cap_-m && rows >= 0 && rows <= std::min(m,Workspace::kLogitRows),
             "invalid target span");
 #ifdef __HIPCC__
     if (pass_) {
@@ -259,7 +264,7 @@ class Network final : public Model {
         case 'M': Recurrent(l.recurrent,m,l.index); break;
         case '*': Attention(l.attention,m,pos,l.index); break;
         case '-': Dense(l.dense,m); break;
-        case 'E': Mixture(l.experts,m,false); break;
+        case 'E': Mixture(l.experts,m,false,i>1 && kPattern[i-1]=='M'); break;
       }
 #ifndef __HIPCC__
       Ops::Write(a_->streams,a_->update,l.write,l.retention,m,kWidth);
@@ -300,6 +305,9 @@ class Network final : public Model {
   std::vector<int> Propose(int token, int pos, int depth) override {
     Require(depth >= 1 && depth <= 3 && pos > 0 && pos <= cap_-depth, "invalid draft span");
     std::vector<int> ids(depth);
+#ifdef __HIPCC__
+    float minimum_lead=INFINITY;
+#endif
     for (int i=0;i<depth;++i) {
 #ifdef __HIPCC__
       if (i) gpu::EmbedRows<<<dim3(kWidth/256,1),256>>>(a_->concat,plan_.embedding,a_->gpu.tokens+i-1,1);
@@ -313,12 +321,16 @@ class Network final : public Model {
         // Rollback truncates logit_rows_ to the accepted prefix. Never rank
         // tail tokens with a rejected row or advance the target sampler.
         Require(logit_rows_>0,"proposal needs a target row");
-        const auto* prior=a_->logits+(logit_rows_-1)*kVocab;
-        HIP_OK(kernels::g64::DraftTail(plan_.target_head,a_->feedback,a_->gpu.draft_logits,prior,plan_.draft_head.n));
+        const auto* prior=a_->logits+(compacted_ ? 0 : logit_rows_-1)*kVocab;
+        HIP_OK(kernels::g64::DraftBands(plan_.target_head,plan_.target_tail,a_->feedback,
+                                         a_->gpu.draft_logits,prior,plan_.draft_head.n,1));
         gpu::Select(&a_->gpu,a_->gpu.draft_logits,a_->gpu.tokens+i,slot_->race,pos+i+1);
-        if (i+1<depth && CloseDraft()) {
-          ids.resize(i+1);
-          break;
+        if (i+1<depth) {
+          minimum_lead=std::min(DraftLead(),minimum_lead);
+          if (!ExtendDraft(i,minimum_lead)) {
+            ids.resize(i+1);
+            break;
+          }
         }
       }
 #else
@@ -370,10 +382,10 @@ class Network final : public Model {
   // One score per block is enough to detect a close race across blocks.
   // A tie within a block can only add verification work. It cannot change
   // the target decision. For sampled drafts these are the perturbed scores.
-  bool CloseDraft() const {
+  float DraftLead() const {
     std::array<float,gpu::kCandidates> scores;
     Buffer::Fetch(scores.data(),a_->gpu.maxima,sizeof(scores));
-    return ScoreLead(scores.data())<1.f;
+    return ScoreLead(scores.data());
   }
   static float ScoreLead(const float* maxima) {
     std::span<const float> scores(maxima,gpu::kCandidates);
@@ -387,9 +399,9 @@ class Network final : public Model {
   uint8_t* PromptBank() {
     // Another slot can prefill before this one finishes decoding.
     if (slot_->prompt.Data()) return slot_->prompt.Data();
-    // Four decode rows use only the front of the 2K-row expert workspace.
+    // The packed decode rows use only the front of the prompt workspace.
     constexpr size_t offset = sizeof(a_->expert_mid)-kBank-(kWidth*sizeof(float));
-    static_assert(offset >= gpu::kMaxVerify*kTop*kInner*sizeof(float));
+    static_assert(offset >= gpu::kBatchRows*kTop*kInner*sizeof(float));
     return reinterpret_cast<uint8_t*>(a_->expert_mid)+offset;
   }
 #endif
@@ -407,7 +419,7 @@ class Network final : public Model {
     if (pass_) return BatchHead(h,m);
     compacted_=false;
     if (!exact_) {
-      HIP_OK(kernels::g64::Project<false>(plan_.target_head,h,a_->logits,m));
+      HIP_OK(kernels::g64::Readout(plan_.target_head,plan_.target_tail,h,a_->logits,m,nullptr));
       gpu::SelectTarget(&a_->gpu,a_->logits,m,selected_.data(),packets_.data(),slot_->race);
       if (slot_->prior.Data()) Buffer::Copy(slot_->prior.Data(),a_->logits+(m-1)*kVocab,kVocab*sizeof(float));
       host_.clear();
@@ -474,7 +486,9 @@ class Network final : public Model {
     kernels::WideRead second{};
     if (shortcut.read) second = {shortcut.read,shortcut.norm,a_->shortcut};
     if (!exact_ && i) {
-      if (!pass_ && m>gpu::kMaxVerify)
+      if (m%512==0 && i<kPattern.size() && kPattern[i]=='M')
+        HIP_OK(kernels::ApplyWide<true>(nullptr,m,a_->packed_streams,{r.read,r.norm,y},second,write,wide_[i-1]));
+      else if (!pass_ && m>gpu::kMaxVerify)
         HIP_OK(kernels::ApplyWide(nullptr,m,a_->packed_streams,{r.read,r.norm,y},second,write,wide_[i-1]));
       else HIP_OK(kernels::ApplyWide(nullptr,m,a_->streams,{r.read,r.norm,y},second,write,wide_[i-1]));
     } else if (!exact_ && !pass_ && m>gpu::kMaxVerify)
@@ -492,8 +506,12 @@ class Network final : public Model {
     kernels::GdpRows io{};
     if (!exact_ && m%128==0) {
       auto* packed=reinterpret_cast<uint16_t*>(a_->gpu.prepared);
-      HIP_OK(kernels::g64::ProjectPanel(w.input,a_->x,a_->expert_mid,m,packed,Tiles()));
-      HIP_OK(kernels::g64::Project<true>(w.logits,a_->x,a_->routing,m));
+      // The first GDP layer reads the embedding without a residual update.
+      if (layer && m%512==0) {
+        packed=reinterpret_cast<uint16_t*>(a_->x);
+        HIP_OK(kernels::g64::ProjectTiles<true>(w.input,packed,a_->expert_mid,m,Tiles()));
+      } else HIP_OK(kernels::g64::ProjectPanel(w.input,a_->x,a_->expert_mid,m,packed,Tiles()));
+      HIP_OK(kernels::g64::ProjectLogits(w.logits,packed,a_->routing,m));
       io={a_->expert_mid,a_->routing,a_->heads,kernels::kGdpInput,kernels::kGdpLogits,kernels::kGdpOutput,true};
     } else if (exact_) {
       gpu::ProjectLossless(&a_->gpu,w.q,a_->x,a_->q,m,true);
@@ -517,10 +535,8 @@ class Network final : public Model {
     if (pass_) RunRecurrent(io,w.params,layer);
     else if (verifying_)
       HIP_OK(kernels::LaunchGdpDecode(nullptr,m,w.params,io,state,gpu::State(slot_->saved.Data(),layer,true)));
-    else if (!exact_ && m>=128) {
-      static_assert(kernels::kGdpWorkFloats<=kChunk*kDenseWidth);
-      HIP_OK(kernels::LaunchGdpParallel(nullptr,m,w.params,io,state,a_->gpu.prepared));
-    } else HIP_OK(kernels::LaunchGdpPrefill(nullptr,m,w.params,io,state));
+    else if (!exact_ && m>=128) HIP_OK(kernels::LaunchGdpParallel(nullptr,m,w.params,io,state));
+    else HIP_OK(kernels::LaunchGdpPrefill(nullptr,m,w.params,io,state));
 #else
     Bf(a_->q,a_->x,w.q,m,3072);
     Bf(a_->k,a_->x,w.k,m,9216);
@@ -571,6 +587,12 @@ class Network final : public Model {
 #ifdef __HIPCC__
     if (!exact_ && m%128==0) {
       auto* packed=reinterpret_cast<uint16_t*>(a_->gpu.prepared);
+      if (m%512==0 && w.w1.q8.bits==5 && w.w2.q8.bits==5) {
+        auto* mid=reinterpret_cast<uint16_t*>(a_->mid);
+        HIP_OK(kernels::g64::ProjectDensePair(w.w1.q8,w.w2.q8,a_->x,a_->update,m,packed,mid,Tiles(),
+                                             a_->gpu.dense_activation));
+        return;
+      }
       HIP_OK(kernels::g64::ProjectPanel<true>(w.w1.q8,a_->x,a_->mid,m,packed,Tiles()));
       HIP_OK((kernels::g64::ProjectPanel<true,true>(w.w2.q8,a_->mid,a_->update,m,packed,Tiles())));
       return;
@@ -586,13 +608,16 @@ class Network final : public Model {
     Mx(a_->update,a_->mid,w.w2,m);
 #endif
   }
-  void Mixture(const ExpertWeights& w, int m, bool draft) {
+  void Mixture(const ExpertWeights& w, int m, bool draft, [[maybe_unused]] bool after_gdp=false) {
 #ifdef __HIPCC__
     if (!exact_ && !draft && m%512==0) {
-      // Routing and the latent projection read the same shortcut. Transpose
-      // it only once. Both outputs stay FP32 until expert preparation.
+      // Both projections reuse the shortcut panel from the GDP reader.
+      // After attention the shortcut still needs a separate transpose.
       auto* packed=reinterpret_cast<uint16_t*>(a_->gpu.prepared);
-      HIP_OK((kernels::g64::ProjectPanel<false,false,false>(w.down.q8,a_->shortcut,a_->down,m,packed,Tiles())));
+      if (after_gdp) {
+        packed=reinterpret_cast<uint16_t*>(a_->shortcut);
+        HIP_OK(kernels::g64::ProjectTiles<false>(w.down.q8,packed,a_->down,m,Tiles()));
+      } else HIP_OK((kernels::g64::ProjectPanel<false,false,false>(w.down.q8,a_->shortcut,a_->down,m,packed,Tiles())));
       kernels::g64::Panel3072<false,true><<<dim3(kExperts/128,m/128),256>>>(w.gate.q8,packed,a_->routing,m);
       HIP_OK(hipGetLastError());
     } else
@@ -603,9 +628,11 @@ class Network final : public Model {
     }
     auto table = w.table;
 #ifdef __HIPCC__
-    Ops::Route(a_->indices,a_->weights,a_->routing,w.bias,m);
+    if (exact_) Ops::Route(a_->indices,a_->weights,a_->routing,w.bias,m);
+    else gpu::RouteAndPrepare(a_->indices,a_->weights,a_->routing,w.bias,a_->down,m);
     gpu::Experts(&a_->gpu,table,a_->indices,a_->down,a_->expert_mid,a_->gpu.expert_out,m,exact_,prefill_,pass_!=nullptr);
-    Ops::Mix(a_->mixture,a_->gpu.expert_out,a_->weights,kLatent,m);
+    if (exact_) Ops::Mix(a_->mixture,a_->gpu.expert_out,a_->weights,kLatent,m);
+    else gpu::MixAndNormalize(a_->mixture,a_->gpu.expert_out,a_->weights,w.norm,m);
 #else
     for (int i=0;i<m;++i) {
       Ops::Route(a_->indices,a_->weights,a_->routing+i*kExperts,w.bias);
@@ -615,7 +642,7 @@ class Network final : public Model {
       Ops::Mix(a_->mixture+i*kLatent,a_->expert_out,a_->weights,kLatent);
     }
 #endif
-    Norm(a_->mixture,a_->mixture,w.norm,m,kLatent);
+    if (exact_) Norm(a_->mixture,a_->mixture,w.norm,m,kLatent);
     Bf(a_->routed,a_->mixture,w.up,m,kWidth,kLatent);
     Dense(w.shared,m);
     // Target wide writes add the branches in FP32. The draft has no wide writer.

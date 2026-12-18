@@ -16,7 +16,7 @@ const MIB: u64 = 1 << 20;
 // The payload totals 63,283,851,710 bytes. The text plugin skips the vision tower, but loads MTP.
 const TEXT_AND_MTP: u64 = 59_944_695_040;
 const POINTERS: u64 = 475_136;
-const WORKSPACE: u64 = 256 * MIB; // Includes GDP and the loader's staging buffer.
+const WORKSPACE: u64 = 880 * MIB; // Includes the extra 2K prefill rows, GDP and loader staging.
 const DSA_ROWS: u64 = 8 * (528 + 132) + (1024 + 132); // FP8 target, BF16 draft, FP8 index per layer.
 const DSA_SCRATCH: u64 = 262_144;
 
@@ -94,12 +94,15 @@ pub fn admit_layout(
     if !(0..=super::run::MAX_CONVERSATION_CACHE_MIB).contains(&cache_mib) {
         return Err("--conversation-cache-mib must be in [0,131072] MiB".into());
     }
-    let mut device = resident_bytes(ctx)?;
+    // A single slot can also use a packed pass with seven lookup proposals.
+    let mut device = resident_bytes(ctx)? + 64 * MIB;
+    // Reserve the full-context suffix index even for clients that enable it after startup.
+    device += streams as u64 * (64 * ctx as u64 + MIB);
     if streams > 1 {
         // Slot zero is in the base allocation. Each peer needs its own KV, GDP and rollback banks.
         // The packed pass uses shared scratch. Resume also saves a prompt image per slot.
         let n = streams as u64;
-        device += (n - 1) * ((DSA_ROWS + 4) * ctx as u64 + 160 * MIB) + 64 * MIB;
+        device += (n - 1) * ((DSA_ROWS + 4) * ctx as u64 + 272 * MIB);
         if resume {
             device += n * 32 * MIB;
         }
@@ -165,8 +168,8 @@ pub(super) fn preflight(root: &Path, args: &Args, host: &HostMemory) -> Result<L
     if args.str("state_dir").is_some() || args.int("slot_checkpoints").unwrap_or(0) != 0 {
         return Err("NemoChonk supports in-memory replay without disk state or slot checkpoints.".into());
     }
-    if args.int("lookup").unwrap_or(0) != 0 || args.flag("draft_stats") {
-        return Err("NemoChonk requires --lookup 0 without --draft-stats.".into());
+    if args.flag("draft_stats") {
+        return Err("NemoChonk does not support --draft-stats.".into());
     }
     if !matches!(args.int("prefill"), None | Some(0 | PREFILL)) {
         return Err(format!("NemoChonk requires --prefill {PREFILL} or 0."));

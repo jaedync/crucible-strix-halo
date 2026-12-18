@@ -90,12 +90,12 @@ void parallel_prefill(hipStream_t stream) {
   r::Random rand;
   r::Weights w;
   r::State initial;
-  constexpr int count = 1025;
+  constexpr int count = 2049;
   r::Inputs in(count, 7);
   rand.init(w, in, initial);
   Fixture f(w, in, initial, count);
-  Device<float> scratch(k::kGdpWorkFloats);
-  for (int rows : {5, 127, 256, 1024, count}) {
+  invalid(k::LaunchGdpParallel(stream,count,f.weights(),f.rows(),f.live.view()));
+  for (int rows : {1, 2, 3, 4, 5, 6, 7, 8, 9, 127, 128, 129, 256, 1025, 2048, count}) {
     auto io = f.rows();
     io.native = true;
     f.live.upload(initial);
@@ -105,7 +105,7 @@ void parallel_prefill(hipStream_t stream) {
     auto matrix = f.live.matrix.get(), history = f.live.history.get();
     f.live.upload(initial);
     check(hipMemset(f.out.p, 0, f.out.count * sizeof(float)));
-    check(k::LaunchGdpParallel(stream, rows, f.weights(), io, f.live.view(), scratch.p));
+    check(k::LaunchGdpParallel(stream, rows, f.weights(), io, f.live.view()));
     check(hipStreamSynchronize(stream));
     compare("parallel output", f.out.get(y.size()), y, true);
     compare("parallel state", f.live.matrix.get(), matrix, true);
@@ -291,8 +291,9 @@ struct WideGpu {
 
 void packed_wide(hipStream_t stream) {
   r::Random rand;
-  constexpr int rows=5;
-  for (int mode=0;mode<6;++mode) {
+  // Check the FP32 decode path, including mixed verification windows, against
+  // the native 256-thread tree and the BF16 prompt path.
+  for (int rows : {1, 2, 3, 4, 5, 6, 7, 8, 17, 32}) for (int mode=0;mode<6;++mode) {
     r::WideFixture x(rows);
     rand.init(x);
     std::vector<uint16_t> bits(x.streams.size());
@@ -330,6 +331,43 @@ void packed_wide(hipStream_t stream) {
   }
 }
 
+void wide_panels(hipStream_t stream) {
+  constexpr int rows=512, width=k::kWideWidth;
+  r::Random random;
+  r::WideFixture x(rows);
+  random.init(x);
+  std::vector<uint16_t> bits(x.streams.size());
+  std::transform(x.streams.begin(),x.streams.end(),bits.begin(),r::bf16);
+  WideGpu ref(x), actual(x);
+  Device<k::WideFactors> factors(1);
+  for (bool two : {false,true}) for (bool extra : {false,true}) {
+    Device<uint16_t> a(bits), b(bits);
+    const auto w=ref.writer(extra);
+    auto second=two ? ref.b() : k::WideRead{};
+    k::PrepareWide<<<1,32,0,stream>>>(ref.a().logits,second.logits,w.logits,w.retention,factors.p);
+    check(hipGetLastError());
+    check(hipStreamSynchronize(stream));
+    const auto f=factors.get()[0];
+    check(k::ApplyWide(stream,rows,a.p,ref.a(),second,w,f));
+    second=two ? actual.b() : k::WideRead{};
+    invalid(k::ApplyWide<true>(stream,rows-1,b.p,actual.a(),second,w,f));
+    check(k::ApplyWide<true>(stream,rows,b.p,actual.a(),second,w,f));
+    check(hipStreamSynchronize(stream));
+    if (a.get()!=b.get()) throw std::runtime_error("packed residual stream changed");
+    auto verify=[](const auto& plain,const auto& panel) {
+      const auto values=plain.get();
+      std::vector<uint16_t> packed(rows*width);
+      check(hipMemcpy(packed.data(),panel.p,packed.size()*2,hipMemcpyDeviceToHost));
+      for (int i=0;i<rows;++i) for (int j=0;j<width;++j) {
+        const int at=i/128*128*width+(j/8*128+i%128)*8+j%8;
+        if (packed[at]!=r::bf16(values[i*width+j])) throw std::runtime_error("wide panel mismatch");
+      }
+    };
+    verify(ref.first,actual.first);
+    if (two) verify(ref.second,actual.second);
+  }
+}
+
 void native_wide(hipStream_t stream) {
   // A single changed channel distinguishes all three stream rounding rules.
   r::WideFixture x(1);
@@ -363,6 +401,39 @@ void wide(hipStream_t stream) {
     compare("wide first", f.first.get(), x.first);
     compare("wide second", f.second.get(), x.second, !two);
   }
+}
+
+// Compare the original prepared kernel with the load-first schedule.
+// Repeat short launches to keep the event interval above the noise floor.
+template<bool Two>
+void prepared_benchmark(measure::Timer& timer, int rows) {
+  auto stream=timer.stream;
+  r::Random rand;
+  r::WideFixture x(rows);
+  rand.init(x);
+  WideGpu f(x);
+  Device<float> saved(x.streams);
+  Device<k::WideFactors> factors(1);
+  auto second=Two ? f.b() : k::WideRead{};
+  auto write=f.writer(Two);
+  k::PrepareWide<<<1,32,0,stream>>>(f.a().logits,second.logits,write.logits,write.retention,factors.p);
+  check(hipGetLastError());
+  check(hipStreamSynchronize(stream));
+  const auto values=factors.get()[0];
+  auto reset=[&] {
+    check(hipMemcpyAsync(f.streams.p,saved.p,saved.count*sizeof(float),hipMemcpyDeviceToDevice,stream));
+  };
+  auto label=std::string("wide-prepared-32x-")+(Two ? "two-" : "one-")+std::to_string(rows);
+  timer.Compare(label,0,0,reset,[&](int b) {
+    for (int i=0;i<32;++i) {
+      if (b) check(k::ApplyWide(stream,rows,f.streams.p,f.a(),second,write,values));
+      else {
+        k::gdp_detail::residual<256,true,true,Two,Two><<<rows,256,0,stream>>>(f.streams.p,f.a(),second,write,values);
+        check(hipGetLastError());
+      }
+    }
+    return hipSuccess;
+  });
 }
 
 // A and B do the same work. A has eight waves per head or row. B uses
@@ -414,6 +485,10 @@ void benchmark(hipStream_t stream) {
     compare("bench history", result.history.get(), history, true);
     timer.run(verify ? "GDP-verify" : rows == 1 ? "GDP-AR" : "GDP-prefill", rows, reset, launch);
   }
+  for (int rows : {1, 4, 8}) {
+    prepared_benchmark<false>(timer.timer,rows);
+    prepared_benchmark<true>(timer.timer,rows);
+  }
   for (int rows : {1, 4, 128}) {
     r::WideFixture x(rows);
     rand.init(x);
@@ -459,6 +534,7 @@ int main(int argc, char** argv) {
     wide(stream);
     native_wide(stream);
     packed_wide(stream);
+    wide_panels(stream);
     std::printf("PASS GDP R=1..4, 32 windows, T=137 splits, wide reads: max_abs=%.9g bitwise_checks=%zu\n",
                 maximum, exact_values);
     if (bench) benchmark(stream);

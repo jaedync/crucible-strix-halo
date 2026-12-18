@@ -1,6 +1,26 @@
 #pragma once
 
 namespace crucible::nemochonk {
+// A pass points into the caller's stack. Drafts and interrupted target
+// passes must not leave any rows visible through the engine's logit API.
+class PassScope {
+ public:
+  PassScope(const gpu::Pass*& active,int& rows,const gpu::Pass& pass) : active_(active),rows_(rows) {
+    active_=&pass;
+  }
+  PassScope(const PassScope&)=delete;
+  PassScope& operator=(const PassScope&)=delete;
+  ~PassScope() {
+    active_=nullptr;
+    if (!committed_) rows_=0;
+  }
+  void Publish() { committed_=true; }
+ private:
+  const gpu::Pass*& active_;
+  int& rows_;
+  bool committed_=false;
+};
+
 inline void Network::RunRecurrent(kernels::GdpRows io,kernels::GdpWeights weights,int layer) {
   // The Y coordinate is a sequence, never a row. Each block advances the
   // complete interval for one head, including every tentative GDP state.
@@ -22,8 +42,8 @@ inline void Network::BatchHead(const float* h, int m) {
     return;
   }
   auto* a=&a_->gpu;
-  if (m>6) HIP_OK(kernels::g64::ProjectBf(plan_.target_head,h,Scores(),m,reinterpret_cast<uint32_t*>(a->prepared),false));
-  else HIP_OK(kernels::g64::Project<false>(plan_.target_head,h,Scores(),m,false,true));
+  HIP_OK(kernels::g64::Readout(plan_.target_head,plan_.target_tail,h,Scores(),m,
+                               reinterpret_cast<uint32_t*>(a->prepared)));
   gpu::SelectTarget(a,Scores(),m,selected_.data());
   if (!pass_->sampled) return;
   HIP_OK(hipMemsetAsync(a->packets,0,m*sizeof(Packet),0));
@@ -54,7 +74,8 @@ inline void Network::DraftRows(const gpu::Pass& p,int m) {
     static_assert(sizeof(a_->expert_mid)>=kMaxSlots*kVocab*sizeof(float));
     gpu::GatherRows<<<dim3(kVocab/256,m),256>>>(a_->expert_mid,DevicePass()->prior,kVocab);
     HIP_OK(kernels::g64::Draft(plan_.draft_head,a_->hidden,Scores(),m,kVocab));
-    HIP_OK(kernels::g64::DraftTail(plan_.target_head,a_->hidden,Scores(),a_->expert_mid,plan_.draft_head.n,m));
+    HIP_OK(kernels::g64::DraftBands(plan_.target_head,plan_.target_tail,a_->hidden,Scores(),
+                                    a_->expert_mid,plan_.draft_head.n,m));
   }
   gpu::SelectDraft(&a_->gpu,Scores(),m,DevicePass(),p.sampled);
 }
@@ -75,7 +96,7 @@ inline void Network::ProposeBatch(std::span<const DecodeRow> rows,gpu::Windows& 
       p.Append(w.input[step],r.pos+step+1,s.race);
     }
     if (!p.count) break;
-    pass_=&p;
+    PassScope scope(pass_,logit_rows_,p);
     Buffer::Upload(DevicePass(),&p,sizeof(p));
     DraftRows(p,p.count);
     int ids[kMaxSlots];
@@ -90,7 +111,6 @@ inline void Network::ProposeBatch(std::span<const DecodeRow> rows,gpu::Windows& 
       w.feedback=a_->hidden+i*kWidth;
       w.input[w.count++]=ids[i];
     }
-    pass_=nullptr;
   }
 }
 
@@ -103,7 +123,9 @@ inline void Network::TeachBatch(std::span<const DecodeRow> rows,const gpu::Windo
     auto& s=*slots_[r.slot];
     // Proposal zero already used the true anchor. Replace subsequent
     // provisional rows with teacher-forced keys from this slot only.
-    for (int j=r.depth>0;j<w.kept;++j) {
+    // At the AR crossover no draft KV was written. A later, narrower
+    // batch may use it, so include the first row in teacher forcing.
+    for (int j=r.depth>0 && UseBatchDraft(int(rows.size()),exact_);j<w.kept;++j) {
       p.source[p.count]=j ? a_->hidden+(w.first+j-1)*kWidth : s.Anchor();
       p.attention[kDsa].Add(s.kv[kDsa],r.pos+j-1);
       p.Append(w.input[j],0,{});
@@ -132,7 +154,11 @@ inline void Network::CommitBatch(std::span<const DecodeRow> rows,const gpu::Wind
     if (w.count>1) gpu::Accept(s.live.Data(),s.saved.Data(),w.kept);
     const int last=w.first+w.kept-1;
     Buffer::Copy(s.Anchor(),a_->hidden+last*kWidth,kWidth*sizeof(float));
-    if (!exact_) Buffer::Copy(s.prior.Data(),Scores()+last*kVocab,kVocab*sizeof(float));
+    if (!exact_) {
+      // A one-slot lookup miss returns to scalar drafting on the next pass.
+      float* prior=slots_[1] ? reinterpret_cast<float*>(s.prior.Data()) : a_->logits;
+      Buffer::Copy(prior,Scores()+last*kVocab,kVocab*sizeof(float));
+    }
     // The ABI may copy only emitted rows, never a rejected suffix.
     for (int j=w.first;j<=last;++j) published_[logit_rows_++]=j;
   }
@@ -141,7 +167,8 @@ inline void Network::CommitBatch(std::span<const DecodeRow> rows,const gpu::Wind
 }
 
 inline void Network::DecodeBatch(std::span<const DecodeRow> rows,const AcceptRows& accept) {
-  if (!metadata_.Data()) return Model::DecodeBatch(rows,accept);
+  if (!metadata_.Data() || (!slots_[1] && rows.size()==1 && rows[0].lookup.empty()))
+    return Model::DecodeBatch(rows,accept);
   Require(!rows.empty() && rows.size()<=kMaxSlots,"invalid slot batch");
   gpu::Windows windows{};
   unsigned used=0;
@@ -150,9 +177,16 @@ inline void Network::DecodeBatch(std::span<const DecodeRow> rows,const AcceptRow
     Require(r.slot>=0 && r.slot<kMaxSlots && slots_[r.slot] && !(used&(1u<<r.slot)) &&
             r.depth>=0 && r.depth<=3 && r.pos>0 && r.pos<cap_-r.depth,"invalid slot window");
     used|=1u<<r.slot;
-    windows[i].input[0]=r.token;
+    auto& w=windows[i];
+    w.input[0]=r.token;
+    if (!r.lookup.empty()) {
+      Require(!r.depth && r.lookup.size()<kLookupRows && int(r.lookup.size())<cap_-r.pos,
+              "invalid lookup span");
+      std::copy(r.lookup.begin(),r.lookup.end(),w.input+1);
+      w.count+=int(r.lookup.size());
+    }
   }
-  ProposeBatch(rows,windows);
+  if (UseBatchDraft(int(rows.size()),exact_)) ProposeBatch(rows,windows);
   gpu::Pass p{};
   for (size_t i=0;i<rows.size();++i) {
     const auto& r=rows[i];
@@ -167,7 +201,7 @@ inline void Network::DecodeBatch(std::span<const DecodeRow> rows,const AcceptRow
       p.Append(w.input[j],r.pos+j,s.race);
     }
   }
-  pass_=&p;
+  PassScope scope(pass_,logit_rows_,p);
   Buffer::Upload(DevicePass(),&p,sizeof(p));
   Target({p.tokens,size_t(p.count)},0,p.count);
   for (size_t i=0;i<rows.size();++i) {
@@ -176,6 +210,6 @@ inline void Network::DecodeBatch(std::span<const DecodeRow> rows,const AcceptRow
     Require(w.kept>0 && w.kept<=w.count,"invalid committed row count");
   }
   CommitBatch(rows,windows);
-  pass_=nullptr;
+  scope.Publish();
 }
 }  // namespace crucible::nemochonk

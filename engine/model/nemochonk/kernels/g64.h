@@ -84,12 +84,72 @@ __global__ void __launch_bounds__(256) Panel3072(Matrix a,const Input* x,float* 
 // tiles. Match the LDS plane order so every wave reads a contiguous strip.
 template<int K,bool Prepare,bool Activate>
 __global__ void PackPanel(const float* x,uint16_t* dst) {
-  const unsigned tid=blockIdx.x*256+threadIdx.x;
-  const unsigned i=Prepare ? tid/8 : tid;
-  const unsigned row=i/(K/8), col=i%(K/8);
+  // Transpose eight-value vectors in LDS. Each wave reads consecutive
+  // inputs, and neighboring lanes write complete cache lines together.
+  constexpr int rows=Prepare ? 64 : 8, cols=256/rows;
+  static_assert(K%(cols*8)==0);
+  __shared__ U32x4 tile[rows][cols+1];
+  const unsigned t=threadIdx.x;
+  const unsigned r0=blockIdx.x/(K/8/cols)*rows, c0=blockIdx.x%(K/8/cols)*cols;
+  if constexpr (Prepare) {
+    // Keep all 32 elements of each MX group in the same wave.
+#pragma unroll
+    for (int i=0;i<8;++i) {
+      const unsigned r=t/32+i*8;
+      const unsigned src=(r0+r)*K+c0*8+t%32;
+      reinterpret_cast<uint16_t*>(tile[r])[t%32]=linear::InputValue<Activate>(x,src,true);
+    }
+  } else tile[t/cols][t%cols]=linear::Prepared(x+(r0+t/cols)*K+(c0+t%cols)*8);
+  __syncthreads();
+  const unsigned row=r0+t%rows, col=c0+t/rows;
   const unsigned offset=(row/128*(K/8)+col)*128+row%128;
-  if constexpr (Prepare) dst[offset*8+tid%8]=linear::InputValue<Activate>(x,tid,true);
-  else reinterpret_cast<U32x4*>(dst)[offset]=linear::Prepared(x+i*8);
+  reinterpret_cast<U32x4*>(dst)[offset]=tile[t%rows][t/rows];
+}
+
+// Reuse the packed GDP input for decay and beta. The 96 columns fill
+// three 32-column blocks, with one 32-row output tile per wave.
+static __global__ void __launch_bounds__(64) LogitPanel(Matrix a,const uint16_t* x,float* y) {
+  using namespace linear;
+  struct Stage { U32x4 in[4][64], weight[4][32]; };
+  __shared__ Stage stages[2];
+  const int t=threadIdx.x, lane=t&31, first=blockIdx.y*64, col=blockIdx.x*32;
+  const auto* src=reinterpret_cast<const U32x4*>(x+first/128*128*3072);
+  Float8 acc[2][2]={};
+#pragma unroll 2
+  for (int j=0;j<3072;j+=32) {
+    auto& stage=stages[j/32%2];
+    const auto data=Q8G64Prefill<false>{a}((col+t/2)*3072+j+(t&1)*16);
+    U32x4 pair[2];
+    __builtin_memcpy(pair,&data,sizeof(data));
+    stage.weight[(t&1)*2][t/2]=pair[0];
+    stage.weight[(t&1)*2+1][t/2]=pair[1];
+#pragma unroll
+    for (int p=0;p<4;++p) stage.in[p][t]=src[(j/8+p)*128+first%128+t];
+    PanelSync();
+#pragma unroll
+    for (int p=0;p<4;p+=2) {
+      const auto b0=Join(stage.weight,lane&15,p), b1=Join(stage.weight,16+(lane&15),p);
+#pragma unroll
+      for (int i=0;i<2;++i) {
+        const auto u=Join(stage.in,(t/32)*32+16*i+(lane&15),p);
+        acc[i][0]=__builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(u,b0,acc[i][0]);
+        acc[i][1]=__builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(u,b1,acc[i][1]);
+      }
+    }
+  }
+#pragma unroll
+  for (int i=0;i<16;++i) {
+    const int row=first+(t/32)*32+2*i+(lane>>4);
+#pragma unroll
+    for (int h=0;h<2;++h)
+      y[row*96+col+(lane&15)+h*16]=format::Expand(format::Bfloat(acc[i/8][h][i%8]));
+  }
+}
+
+inline hipError_t ProjectLogits(Matrix a,const uint16_t* packed,float* y,int rows) {
+  if (a.n!=96 || a.k!=3072 || a.bits!=8 || a.panel || rows<=0 || rows%128) return hipErrorInvalidValue;
+  LogitPanel<<<dim3(3,rows/64),64>>>(a,packed,y);
+  return hipGetLastError();
 }
 
 template<int K>
@@ -104,7 +164,7 @@ template<bool Prepare=false,bool Activate=false,bool Round=true>
 inline hipError_t ProjectPanel(Matrix a,const float* x,float* y,int rows,uint16_t* packed,uint16_t* tile=nullptr) {
   if (a.n%128 || rows<=0 || rows%128) return hipErrorInvalidValue;
   auto launch=[&]<int K>() {
-    PackPanel<K,Prepare,Activate><<<rows*K/(Prepare ? 256 : 2048),256>>>(x,packed);
+    PackPanel<K,Prepare,Activate><<<rows*K/2048,256>>>(x,packed);
     auto status=hipGetLastError();
     if (status!=hipSuccess) return status;
     if (tile && a.bits!=8 && rows%512==0) return ProjectTiles<Round>(a,packed,y,rows,tile);
@@ -122,6 +182,24 @@ inline hipError_t ProjectPanel(Matrix a,const float* x,float* y,int rows,uint16_
   if (!a.panel && a.k==4096) return launch.template operator()<4096>();
   if (!a.panel && a.k==linear::kMaxDenseK) return launch.template operator()<linear::kMaxDenseK>();
   return hipErrorInvalidValue;
+}
+
+// Dense and shared W1 use the same activation as InputValue<true>.
+// Their packed BF16 output replaces the FP32 intermediate and W2 pack.
+inline hipError_t ProjectDensePair(Matrix w1,Matrix w2,const float* x,float* y,int rows,
+                                   uint16_t* packed,uint16_t* mid,uint16_t* tile,const uint16_t* activation) {
+  if (rows<=0 || rows%512 || w1.k!=3072 || w2.n!=3072 || w1.bits!=5 || w2.bits!=5 ||
+      w1.n!=w2.k || (w1.n!=4096 && w1.n!=linear::kMaxDenseK)) return hipErrorInvalidValue;
+  PackPanel<3072,true,false><<<rows*3072/2048,256>>>(x,packed);
+  auto status=hipGetLastError();
+  if (status!=hipSuccess) return status;
+  ExpandTile<5><<<w1.n*w1.k/4096,256>>>({w1},tile,w1.k);
+  status=hipGetLastError();
+  if (status!=hipSuccess) return status;
+  TileProduct<128,true><<<rows*w1.n/(128*128),128>>>(packed,tile,mid,w1.n,w1.k,activation);
+  status=hipGetLastError();
+  if (status!=hipSuccess) return status;
+  return ProjectTiles<true>(w2,mid,y,rows,tile);
 }
 
 // Keep the same FMA and reduction trees for AR and verification. During
@@ -180,7 +258,7 @@ __device__ __forceinline__ void Dot(Matrix a,const float* x,float* y,unsigned id
 #pragma unroll
     for (int r=0;r<Rows;++r) {
       const float v=linear::Sum(sums[c][r]);
-      if (!lane) y[r*a.n+row+c]=Round ? format::Expand(format::Bfloat(v)) : v;
+      if (!lane) y[r*(a.pitch ? a.pitch : a.n)+row+c]=Round ? format::Expand(format::Bfloat(v)) : v;
     }
 }
 
@@ -195,13 +273,14 @@ static __global__ void __launch_bounds__(linear::kNemoThreads) Q4G64DraftHead(Ma
 
 // Rare tokens are not uniformly distributed among Tekken ranks. Keep
 // the best contextual candidate in each 32-token band outside the prefix.
-template<bool Batched=false>
+template<bool Batched=false,bool Low=false>
 __global__ void __launch_bounds__(linear::kNemoThreads) DraftTailKernel(
     Matrix a,const float* x,float* y,const float* prior,int prefix) {
   if constexpr (Batched) {
     x+=blockIdx.y*3072;
-    y+=blockIdx.y*a.n;
-    prior+=blockIdx.y*a.n;
+    const int pitch=a.pitch ? a.pitch : a.n;
+    y+=blockIdx.y*pitch;
+    prior+=blockIdx.y*pitch;
   }
   const int lane=threadIdx.x&31;
   const unsigned first=prefix+blockIdx.x*linear::kNemoThreads+(threadIdx.x&~31u);
@@ -212,7 +291,21 @@ __global__ void __launch_bounds__(linear::kNemoThreads) DraftTailKernel(
   const unsigned mask=__ballot(v==peak);
   const int selected=mask ? __ffs(mask)-1 : 0;
   if (lane!=selected) y[first+lane]=-INFINITY;
-  Dot<1,false,false,3072,false,true>(a,x,y,first+selected);
+  if constexpr (!Low) Dot<1,false,false,3072,false,true>(a,x,y,first+selected);
+  else {
+    // Match the four FMA chains in LowDecode for the selected tail ID.
+    float sum=0;
+#pragma unroll 2
+    for (int j=lane*16;j<3072;j+=512) {
+      const Block<6,true> group(a,first+selected,j);
+      float p[4]={};
+#pragma unroll
+      for (int i=0;i<16;++i) p[i%4]=fmaf(group.Value(i),x[j+i],p[i%4]);
+      sum=fmaf((p[0]+p[1])+(p[2]+p[3]),group.scale,sum);
+    }
+    const float score=linear::Sum(sum);
+    if (!lane) y[first+selected]=score;
+  }
 }
 
 inline hipError_t DraftTail(Matrix a,const float* x,float* y,const float* prior,int prefix,int rows=1) {
@@ -237,7 +330,13 @@ template<int Bits,int Rows,bool Packed=false>
 __global__ void __launch_bounds__(linear::kNemoThreads) BatchDecode(
     Matrix a,const float* x,float* y,int rows,int stride,bool round) {
   constexpr int width=Bits==0 ? 32 : 16, cols=Bits==0 ? 1 : 2;
-  const unsigned row=(blockIdx.x*linear::kWaves+threadIdx.x/32)*cols, lane=threadIdx.x&31;
+  const unsigned wave=blockIdx.x*linear::kWaves+threadIdx.x/32, lane=threadIdx.x&31;
+  if constexpr (Bits>=4 && Bits<=6) {
+    const unsigned first=wave*kLowCols<Bits,Rows,Packed>;
+    if (first<unsigned(a.n)) LowDot<Bits,Rows,Packed>(a,x,y,first,rows,stride,round);
+    return;
+  }
+  const unsigned row=wave*cols;
   if (row>=unsigned(a.n)) return;
   const unsigned k=a.k;
   constexpr int slice=Packed ? 4 : 2, bytes=Packed ? 2 : 4;
@@ -248,21 +347,14 @@ __global__ void __launch_bounds__(linear::kNemoThreads) BatchDecode(
     float weight[cols][width],scale[cols];
 #pragma unroll
     for (int c=0;c<cols;++c) {
-      if constexpr (Bits==0 || Bits==8) {
-        const unsigned col=min(row+c,unsigned(a.n-1));
-        const auto wr=StreamRsrc(reinterpret_cast<const uint32_t*>(a.values),a.n*k/(Bits==0 ? 2 : 1));
-        const unsigned off=Offset(col*k+j,k);
-        const unsigned addr=a.panel ? PanelOffset(col,j) : off/(Bits==0 ? 2 : 1);
-        const auto packed=LoadB128<linear::kCold>(wr,addr,0);
-        scale[c]=format::Expand(a.scales[off/64]);
+      const unsigned col=min(row+c,unsigned(a.n-1));
+      const auto wr=StreamRsrc(reinterpret_cast<const uint32_t*>(a.values),a.n*k/(Bits==0 ? 2 : 1));
+      const unsigned off=Offset(col*k+j,k);
+      const unsigned addr=a.panel ? PanelOffset(col,j) : off/(Bits==0 ? 2 : 1);
+      const auto packed=LoadB128<linear::kCold>(wr,addr,0);
+      scale[c]=format::Expand(a.scales[off/64]);
 #pragma unroll
-        for (int i=0;i<width;++i) weight[c][i]=Signed<Bits==0>(packed[i/(width/4)],i%(width/4));
-      } else {
-        const Block<Bits,Bits!=5> block(a,row+c,j);
-        scale[c]=block.scale;
-#pragma unroll
-        for (int i=0;i<width;++i) weight[c][i]=block.Value(i);
-      }
+      for (int i=0;i<width;++i) weight[c][i]=Signed<Bits==0>(packed[i/(width/4)],i%(width/4));
     }
 #pragma unroll
     for (int base=0;base<Rows;base+=slice) {
@@ -334,13 +426,18 @@ static __global__ void PackDecode(const float* src,uint32_t* dst,int count) {
   __builtin_memcpy(dst+offset/2,&values,16);
 }
 
-inline hipError_t ProjectBf(Matrix a,const float* x,float* y,int rows,uint32_t* work,bool round) {
-  if (!work || rows<1 || rows>32 || a.k!=3072 || (a.bits!=4 && a.bits!=8) || a.panel || a.n%32)
+// A vocabulary slice starts at y and retains the pitch of the full logits.
+inline hipError_t ProjectBf(Matrix a,const float* x,float* y,int rows,uint32_t* work,bool round,int stride=0) {
+  if (!stride) stride=a.n;
+  if (!work || rows<1 || rows>32 || a.k!=3072 || a.panel || a.n<=0 || a.n%32 ||
+      (a.bits!=4 && a.bits!=5 && a.bits!=6 && a.bits!=8) || int64_t(a.n)*a.k>INT32_MAX ||
+      stride<a.n || int64_t(rows-1)*stride+a.n>INT32_MAX)
     return hipErrorInvalidValue;
   PackDecode<<<(rows*a.k+2047)/2048,256>>>(x,work,rows*a.k);
   auto launch=[&]<int Bits,int R>() {
-    BatchDecode<Bits,R,true><<<a.n/(linear::kWaves*2),linear::kNemoThreads>>>(
-        a,reinterpret_cast<float*>(work),y,rows,a.n,round);
+    constexpr int cols=Bits==8 ? 2 : kLowCols<Bits,R,true>;
+    BatchDecode<Bits,R,true><<<a.n/(linear::kWaves*cols),linear::kNemoThreads>>>(
+        a,reinterpret_cast<float*>(work),y,rows,stride,round);
   };
   auto run=[&]<int Bits>() {
     if (rows<=8) launch.template operator()<Bits,8>();
@@ -348,13 +445,19 @@ inline hipError_t ProjectBf(Matrix a,const float* x,float* y,int rows,uint32_t* 
     else launch.template operator()<Bits,32>();
   };
   if (a.bits==4) run.template operator()<4>();
+  else if (a.bits==5) run.template operator()<5>();
+  else if (a.bits==6) run.template operator()<6>();
   else run.template operator()<8>();
   return hipGetLastError();
 }
 
 template<int Bits>
 inline hipError_t ProjectBatch(Matrix a,const float* x,float* y,int rows,int stride,bool round) {
-  if (rows<1 || rows>(Bits==0 ? 8 : 32) || stride<a.n) return hipErrorInvalidValue;
+  if (a.n<=0 || rows<1 || rows>(Bits==0 ? 8 : 32) || stride<a.n) return hipErrorInvalidValue;
+  // LowDot reads and writes both columns. Only Q8 masks a partial pair.
+  if constexpr (Bits>=4 && Bits<=6) {
+    if (a.n%2) return hipErrorInvalidValue;
+  }
   constexpr int block=linear::kWaves*(Bits==0 ? 1 : 2);
   const int blocks=(a.n+block-1)/block;
   if (rows<=8) BatchDecode<Bits,8><<<blocks,linear::kNemoThreads>>>(a,x,y,rows,stride,round);
@@ -406,6 +509,31 @@ inline hipError_t Project(Matrix a,const float* x,float* y,int rows,bool prefill
       else linear::DensePanelKernel<Q8G64Prefill<false>,Round><<<grid,256>>>(
           Q8G64Prefill<false>{a},x,y,rows,a.n,a.k,a.n);
   }
+  return hipGetLastError();
+}
+// Keep the common Tekken ranks in Q8 and use Q6 groups for the remainder.
+// Both parts always score every row. The sampler sees one contiguous vector.
+inline bool HeadShape(Matrix high,Matrix low) {
+  return high.bits==8 && low.bits==6 && !high.panel && !low.panel && high.k==3072 && low.k==3072 &&
+         high.n>0 && low.n>0 && high.n%128==0 && low.n%128==0 && int64_t(high.n)+low.n<=262144;
+}
+inline hipError_t Readout(Matrix high,Matrix low,const float* x,float* y,int rows,uint32_t* work) {
+  if (!HeadShape(high,low) || rows<1 || rows>32) return hipErrorInvalidValue;
+  high.pitch=low.pitch=high.n+low.n;
+  auto part=[&](Matrix a,float* out) {
+    if (rows>4) return ProjectBf(a,x,out,rows,work,false,a.pitch);
+    return Project<false>(a,x,out,rows);
+  };
+  const auto status=part(high,y);
+  return status==hipSuccess ? part(low,y+high.n) : status;
+}
+inline hipError_t DraftBands(Matrix high,Matrix low,const float* x,float* y,const float* prior,int prefix,int rows) {
+  if (!HeadShape(high,low)) return hipErrorInvalidValue;
+  high.pitch=low.pitch=high.n+low.n;
+  const auto status=DraftTail(high,x,y,prior,prefix,rows);
+  if (status!=hipSuccess) return status;
+  DraftTailKernel<true,true><<<dim3(low.n/linear::kNemoThreads,rows),linear::kNemoThreads>>>(
+      low,x,y+high.n,prior+high.n,0);
   return hipGetLastError();
 }
 }  // namespace crucible::nemochonk::kernels::g64

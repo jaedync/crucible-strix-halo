@@ -560,6 +560,47 @@ fn nano_interleave_reserves_one_pass_per_chunk() {
 }
 
 #[test]
+fn nano_lookup_can_verify_more_rows_than_the_mtp_depth() {
+    for rows in [8, 9] {
+        let mut s = scripted();
+        s.batch.shared.config_mut().model.arch = "nemochonk".into();
+        let request = job(r#"{"ids":[1],"max_tokens":16,"spec":3,"lookup":7}"#);
+        let mut entry = live(request.clone());
+        entry.generation = 1;
+        s.batch.active.insert(1, entry);
+        s.link.push([
+            token(1, 1, 3),
+            v(&format!(r#"{{"event":"batch_end","op":"spec_step","pass_rows":{rows}}}"#)),
+        ]);
+        let result = s.batch.command(d(r#"{"op":"spec_step","request_id":1}"#), None);
+        if rows == 8 {
+            result.unwrap();
+            assert_eq!(int_of(request.turn_get("pass_rows").as_ref()), Some(rows));
+        } else {
+            assert!(err_is_runtime(result));
+        }
+    }
+}
+
+#[test]
+fn nano_lookup_respects_the_packed_target_capacity() {
+    for rows in [32, 33, 64] {
+        let mut s = scripted();
+        s.batch.shared.config_mut().model.arch = "nemochonk".into();
+        for id in 1..=8 {
+            let mut entry = live(job(r#"{"ids":[1],"max_tokens":16,"spec":3,"lookup":7}"#));
+            entry.generation = id;
+            s.batch.active.insert(id, entry);
+            s.link.push([token(id, id, 3)]);
+        }
+        s.link.push([v(&format!(r#"{{"event":"batch_end","op":"verify_step","pass_rows":{rows}}}"#))]);
+        let cmd = d(r#"{"op":"verify_step","request_ids":[1,2,3,4,5,6,7,8]}"#);
+        let result = s.batch.command(cmd, None);
+        assert_eq!(result.is_ok(), rows == 32);
+    }
+}
+
+#[test]
 fn nano_counts_verified_rows_including_rejected_drafts() {
     // A legacy Nano plugin omits pass_rows. Other architectures still use their own row caps.
     let report = r#", "pass_rows": 26"#;

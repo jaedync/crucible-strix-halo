@@ -19,6 +19,8 @@ inline constexpr int kGdpOutput = 1536;
 inline constexpr int kGdpInput = kGdpChannels + kGdpOutput;
 inline constexpr int kGdpLogits = 96;
 inline constexpr int kGdpMatrix = kGdpHeads * 64 * 128;
+inline constexpr int kGdpWindowRows = 8;
+inline constexpr size_t kGdpWindowFloats = kGdpWindowRows*kGdpMatrix + (kGdpWindowRows+2)*kGdpChannels;
 inline constexpr int kWideWidth = 3072;
 
 struct GdpWeights {
@@ -60,7 +62,7 @@ struct WideFactors { float values[4][3]; };
 struct WideRead {
   const float* logits;   // [3]
   const uint16_t* norm;  // [3072], BF16 bits
-  float* output;         // [T,3072]
+  float* output;         // [T,3072], or BF16 panels with ApplyWide<true>
 };
 
 struct WideWrite {
@@ -183,9 +185,9 @@ __global__ void __launch_bounds__(Threads) scan(int rows, GdpWeights weights, Gd
     auto* live=w.live+layer*(kGdpMatrix+3*kGdpChannels);
     initial={live,live+kGdpMatrix};
     if constexpr (Snapshots) {
-      auto* saved=w.saved+layer*(4*kGdpMatrix+6*kGdpChannels);
+      auto* saved=w.saved+layer*kGdpWindowFloats;
       // A sibling without a draft can publish its one row in place.
-      dest=rows==1 ? initial : GdpState{saved,saved+4*kGdpMatrix};
+      dest=rows==1 ? initial : GdpState{saved,saved+kGdpWindowRows*kGdpMatrix};
     } else dest=initial;
   }
   static_assert(Threads == 256 || Threads == 512);
@@ -434,6 +436,93 @@ __global__ void __launch_bounds__(Threads) residual(Storage* streams, WideRead a
   }
 }
 
+// Round the FP32 bits in place. Keep the NaN sign and payload and set
+// the quiet bit. One select avoids a divergent branch on every value.
+__device__ __forceinline__ float RoundBf(float x) {
+  unsigned bits=__float_as_uint(x);
+  unsigned rounded=bits+0x7fff+((bits>>16)&1);
+  return __uint_as_float(((bits&0x7fffffff)>0x7f800000 ? bits|0x400000 : rounded)&0xffff0000);
+}
+
+// A decode row has only eight waves. Issue the independent reads before
+// any in-place writes so the GPU can overlap their memory latency. Keep
+// the same 12 FMAs per thread and the same RMS tree as residual().
+template<bool Two, bool Extra, bool Panel, class Storage>
+__global__ void __launch_bounds__(Panel ? 512 : 256) WidePrepared(Storage* __restrict__ streams, WideRead a,
+                                                     WideRead b, WideWrite w, WideFactors factors) {
+  constexpr int Threads=256, reads=Two ? 2 : 1, count=kWideWidth/Threads;
+  constexpr int rows=Panel ? 2 : 1;
+  const int tid=threadIdx.x, rank=Panel ? threadIdx.y : 0;
+  const size_t row=(size_t(blockIdx.x)*rows+rank)*kWideWidth;
+  float mixed[reads][count], norm[reads][count], input[3][count], update[count];
+  __shared__ float partial[rows][reads][Threads/32];
+  __shared__ uint16_t tile[rows][reads][Panel ? kWideWidth : 1];
+#pragma unroll
+  for (int i=0;i<count;++i) {
+    const int col=tid+i*Threads;
+    update[i]=w.update[row+col];
+    if constexpr (Extra) update[i]+=w.extra[row+col];
+#pragma unroll
+    for (int s=0;s<3;++s) {
+      auto x=streams[3*row+s*kWideWidth+col];
+      if constexpr (std::is_same_v<Storage,float>) input[s][i]=x;
+      else input[s][i]=format::Expand(x);
+    }
+#pragma unroll
+    for (int r=0;r<reads;++r) norm[r][i]=format::Expand((r ? b : a).norm[col]);
+  }
+#pragma unroll
+  for (int i=0;i<count;++i) {
+    const int col=tid+i*Threads;
+    float sum[reads]={};
+#pragma unroll
+    for (int s=0;s<3;++s) {
+      float x=RoundBf(fmaf(update[i],factors.values[2][s],input[s][i]*factors.values[3][s]));
+      if constexpr (std::is_same_v<Storage,float>) streams[3*row+s*kWideWidth+col]=x;
+      else streams[3*row+s*kWideWidth+col]=uint16_t(__float_as_uint(x)>>16);
+#pragma unroll
+      for (int r=0;r<reads;++r) sum[r]=fmaf(x,factors.values[r][s],sum[r]);
+    }
+#pragma unroll
+    for (int r=0;r<reads;++r) mixed[r][i]=RoundBf(sum[r]);
+  }
+#pragma unroll
+  for (int r=0;r<reads;++r) {
+    float sum=0;
+#pragma unroll
+    for (int i=0;i<count;++i) sum=fmaf(mixed[r][i],mixed[r][i],sum);
+    sum=residual_sum<true>(sum);
+    if (!(tid%32)) partial[rank][r][tid/32]=sum;
+  }
+  __syncthreads();
+#pragma unroll
+  for (int r=0;r<reads;++r) {
+    float sum=0;
+#pragma unroll
+    for (int wave=0;wave<Threads/32;++wave) sum+=partial[rank][r][wave];
+    float inv=1.f/sqrtf(sum/kWideWidth+kEps);
+#pragma unroll
+    for (int i=0;i<count;++i) {
+      const float value=RoundBf(mixed[r][i]*inv*norm[r][i]);
+      if constexpr (Panel) tile[rank][r][tid+i*Threads]=uint16_t(__float_as_uint(value)>>16);
+      else (r ? b : a).output[row+tid+i*Threads]=value;
+    }
+  }
+  if constexpr (Panel) {
+    // Adjacent lanes write a pair of rows in the 128-row WMMA layout.
+    // The 256 lanes of each row keep the original RMS reduction tree.
+    __syncthreads();
+    constexpr int vectors=kWideWidth/8;
+    for (int i=tid+rank*Threads;i<vectors*rows*reads;i+=rows*Threads) {
+      const int z=i%rows, col=i/rows%vectors, r=i/(vectors*rows);
+      const int index=blockIdx.x*rows+z;
+      const int offset=(index/128*vectors+col)*128+index%128;
+      auto* dst=reinterpret_cast<uint16_t*>((r ? b : a).output);
+      __builtin_memcpy(dst+8*offset,&tile[z][r][8*col],16);
+    }
+  }
+}
+
 inline bool overlaps(float* a, size_t na, float* b, size_t nb) {
   uintptr_t x = reinterpret_cast<uintptr_t>(a), y = reinterpret_cast<uintptr_t>(b);
   return x <= y ? y - x < na * sizeof(float) : x - y < nb * sizeof(float);
@@ -501,136 +590,164 @@ inline hipError_t LaunchGdpPrefill(hipStream_t stream, int rows, GdpWeights w, G
 }
 
 namespace gdp_detail {
-struct alignas(16) PreparedRow {
-  float qk[1+kSteps][kKey], value[kSteps*kValue], beta[kSteps], alpha;
-};
-// Keep one tile of filtered rows (about 17 MiB) inside the 32 MiB MALL.
-constexpr int kTile = 256;
-
-// Compute each four-tap window independently of the state recurrence.
-// A wave uses the same lane order for the norm as scan().
-static __global__ void __launch_bounds__(192) FilterRows(int rows, GdpWeights w, GdpRows io,
-                                                          GdpState state, PreparedRow* table) {
-  const int tid=threadIdx.x, lane=tid%32, wave=tid/32, h=blockIdx.x, t=blockIdx.y;
-  PreparedRow& row=table[h*rows+t];
-  const float* logits=io.decay_beta+t*io.logit_stride;
-  if (!tid) {
-    const float a=logits[h]+w.dt_bias[h];
-    row.alpha=expf(-expf(w.a_log[h])*(a>20.f ? a : log1pf(expf(a))));
+// One block owns each head. Keep the history and the recurrent matrix
+// in registers while the waves prepare eight inputs at a time in LDS.
+constexpr int kScanTile=8;
+static __global__ void __launch_bounds__(512) FusedScan(int rows, GdpWeights w, GdpRows io, GdpState state) {
+  constexpr int channels=kGdpChannels/kGdpHeads, width=kKey*(1+kSteps), tile=kScanTile;
+  constexpr int threads=512, step=8, values=2, parts=32/step, dims=4*parts;
+  constexpr int gateWave=(channels-width)/32+1;
+  static_assert(width==threads && parts==4 && tile*4==32);
+  alignas(16) __shared__ Head heads[tile];
+  const int h=blockIdx.x, tid=threadIdx.x, lane=tid%32, wave=tid/32;
+  // The first eight waves keep two value rows per eight lanes. Each
+  // group reads a key only once for both rows. A lane owns four adjacent
+  // columns of each 32-column stripe, one 128-bit LDS read per stripe.
+  const int v0=tid/step*values, keyLane=tid%step;
+  const auto column=[&](int i) { return keyLane*parts+(i/parts)*32+i%parts; };
+  float matrix[values][dims];
+  float* src=state.matrix+h*kValue*kKey;
+  if (v0<kValue) {
+#pragma unroll
+    for (int v=0;v<values;++v)
+#pragma unroll
+      for (int i=0;i<dims;++i) matrix[v][i]=src[(v0+v)*kKey+column(i)];
   }
-  if (tid<3) row.beta[tid]=sigmoid(logits[kGdpHeads+h*3+tid]);
-  if (tid>=176) return;
-  const int first=wave==0 ? h*128+lane : wave<4 ? kQ+(h*3+wave-1)*128+lane
-                                               : kQK+h*192+tid-128;
-  float a[4];
+  // Every lane filters one Q or K channel. Waves 0..5 also filter V.
+  // Wave 6 computes decay and beta. Waves 7..14 gate the eight results.
+  const int qk=tid<kKey ? h*kKey+tid : kQ+h*kSteps*kKey+tid-kKey;
+  const int value=kQK+h*kSteps*kValue+tid;
+  Filter fq, fv;
+  fq.load(w,state.history,qk);
+  if (tid<channels-width) fv.load(w,state.history,value);
+  const int pair=h*kValue+lane*2, g=wave-gateWave;
+  uint32_t norm=0;
+  if (g>=0 && g<tile) norm=norm_pair(w.o_norm,kGdpOutput,pair);
+  float rate=-expf(w.a_log[h]),bias=w.dt_bias[h];
+  float raw[tile], v[tile];
+  auto load=[&](int t) {
 #pragma unroll
-  for (int i=0;i<4;++i) {
-    const int c=first+i*(wave<4 ? 32 : 48);
-    auto read=[&](int r) {
-      return r<0 ? state.history[(r+3)*kGdpChannels+c] : io.qkv_gate[r*io.qkv_stride+c];
-    };
-    auto taps=__builtin_amdgcn_raw_buffer_load_b64(buffer(w.conv,kGdpChannels*8),c*8,0,0);
-    Filter f{read(t-3),read(t-2),read(t-1),taps[0],taps[1]};
-    a[i]=f.next(read(t));
-  }
-  if (wave<4) {
-    float inv=1.f/sqrtf(gdp_dot(a,a)+1e-6f);
-    if (!wave) inv*=0.08838834764831844f;
+    for (int i=0;i<tile;++i) raw[i]=io.qkv_gate[size_t(t+i)*io.qkv_stride+qk];
+    if (tid<channels-width) {
 #pragma unroll
-    for (int i=0;i<4;++i) row.qk[wave][lane+32*i]=a[i]*inv;
-  } else {
-#pragma unroll
-    for (int i=0;i<4;++i) row.value[tid-128+i*48]=a[i];
-  }
-}
-
-// Each wave owns independent value rows for the whole tile. No workgroup
-// barrier is needed between tokens. Keep the scalar FMA and XOR trees.
-template<int Values>
-__global__ void __launch_bounds__(128) Columns(int rows,const PreparedRow* table,float* matrix,GdpRows io) {
-  const int lane=threadIdx.x%32, v0=(blockIdx.x*4+threadIdx.x/32)*Values, h=blockIdx.y;
-  float s[Values][4];
-  matrix+=(h*64+v0)*128+lane;
-#pragma unroll
-  for (int v=0;v<Values;++v)
-#pragma unroll
-    for (int i=0;i<4;++i) s[v][i]=matrix[v*128+i*32];
+      for (int i=0;i<tile;++i) v[i]=io.qkv_gate[size_t(t+i)*io.qkv_stride+value];
+    }
+    if (wave==gateWave-1) {
+      const int col=lane%4 ? kGdpHeads+h*kSteps+lane%4-1 : h;
+      return make_float2(io.decay_beta[size_t(t+lane/4)*io.logit_stride+col],0.f);
+    } else if (g>=0 && g<tile) {
+      const float* gate=io.qkv_gate+size_t(t+g)*io.qkv_stride+kGdpChannels+pair;
+      return make_float2(gate[0],gate[1]);
+    }
+    return make_float2(0.f,0.f);
+  };
+  float2 z=load(0);
 #pragma unroll 1
-  for (int t=0;t<rows;++t) {
-    const PreparedRow& r=table[h*rows+t];
+  for (int t=0;t<rows;t+=tile) {
+    float gate0=0,gate1=0;
 #pragma unroll
-    for (int v=0;v<Values;++v)
+    for (int i=0;i<tile;++i) heads[i].qk[tid/kKey][tid%kKey]=fq.next(raw[i]);
+    if (tid<channels-width) {
 #pragma unroll
-      for (int i=0;i<4;++i) s[v][i]*=r.alpha;
+      for (int i=0;i<tile;++i) heads[i].v[tid]=fv.next(v[i]);
+    }
+    if (wave==gateWave-1) {
+      if (lane%4) heads[lane/4].beta[lane%4-1]=sigmoid(z.x);
+      else {
+        float x=z.x+bias;
+        heads[lane/4].alpha=expf(rate*(x>20.f ? x : log1pf(expf(x))));
+      }
+    } else if (g>=0 && g<tile) {
+      gate0=silu(z.x); gate1=silu(z.y);
+    }
+    __syncthreads();
 #pragma unroll
-    for (int j=0;j<4;++j) {
-      float key[4];
+    for (int j=0;j<tile;j+=threads/kKey) {
+      float* qk=heads[j+wave/4].qk[wave%4];
+      float a[4];
 #pragma unroll
-      for (int i=0;i<4;++i) key[i]=r.qk[(j+1)%4][lane+i*32];
+      for (int i=0;i<4;++i) a[i]=qk[lane+i*32];
+      float inv=1.f/sqrtf(gdp_dot(a,a)+1e-6f);
+      if (!(wave%4)) inv*=0.08838834764831844f;
 #pragma unroll
-      for (int v=0;v<Values;++v) {
-        float dot=gdp_dot(s[v],key);
-        if (j==3) {
-          if (!lane) io.output[t*io.output_stride+h*64+v0+v]=bf(dot);
-        } else {
-          const float delta=(r.value[j*kValue+v0+v]-dot)*r.beta[j];
+      for (int i=0;i<4;++i) qk[lane+i*32]=a[i]*inv;
+    }
+    __syncthreads();
+    // Overlap global reads for the next tile with the ordered recurrence.
+    if (t+tile<rows) z=load(t+tile);
+    if (v0<kValue) {
+#pragma unroll 1
+      for (int n=0;n<tile;++n) {
+        const Head& head=heads[n];
 #pragma unroll
-          for (int i=0;i<4;++i) s[v][i]=fmaf(delta,key[i],s[v][i]);
+        for (int v=0;v<values;++v)
+#pragma unroll
+          for (int i=0;i<dims;++i) matrix[v][i]*=head.alpha;
+#pragma unroll
+        for (int j=0;j<4;++j) {
+          float key[dims];
+#pragma unroll
+          for (int i=0;i<dims;++i) key[i]=head.qk[(j+1)%4][column(i)];
+#pragma unroll
+          for (int v=0;v<values;++v) {
+            // Keep scan()'s four FMAs per logical lane. XOR 1 and 2
+            // are local. Physical XOR 1, 2 and 4 do logical XOR 4, 8 and 16.
+            float x[parts]={};
+#pragma unroll
+            for (int p=0;p<parts;++p)
+#pragma unroll
+              for (int i=0;i<4;++i) x[p]=fmaf(matrix[v][i*parts+p],key[i*parts+p],x[p]);
+            float dot=(x[0]+x[1])+(x[2]+x[3]);
+            dot+=row_peer<1>(dot);
+            dot+=row_peer<2>(dot);
+            dot+=row_peer<4>(dot);
+            if (j==3) {
+              if (!keyLane) heads[n].readout[v0+v]=dot;
+            } else {
+              const float delta=(head.v[j*kValue+v0+v]-dot)*head.beta[j];
+#pragma unroll
+              for (int i=0;i<dims;++i) matrix[v][i]=fmaf(delta,key[i],matrix[v][i]);
+            }
+          }
         }
       }
     }
-  }
-#pragma unroll
-  for (int v=0;v<Values;++v)
-#pragma unroll
-    for (int i=0;i<4;++i) matrix[v*128+i*32]=s[v][i];
-}
-
-static __global__ void GateRows(int rows,GdpWeights w,GdpRows io,float* history) {
-  const int h=blockIdx.x, t=blockIdx.y, pair=h*64+threadIdx.x*2;
-  float* y=io.output+t*io.output_stride+pair;
-  const float* gate=io.qkv_gate+t*io.qkv_stride+kGdpChannels+pair;
-  const float a=y[0]*silu(gate[0]), b=y[1]*silu(gate[1]);
-  const float inv=1.f/sqrtf(wave_sum(a*a+b*b)/64+kEps);
-  const auto norm=norm_pair(w.o_norm,kGdpOutput,pair);
-  y[0]=bf(a*inv*gdp_lo(norm));
-  y[1]=bf(b*inv*gdp_hi(norm));
-  for (int i=(t*kGdpHeads+h)*32+threadIdx.x;i<kGdpChannels;i+=rows*kGdpHeads*32) {
-#pragma unroll
-    for (int j=0;j<3;++j) {
-      const int r=rows-3+j;
-      history[j*kGdpChannels+i]=r<0 ? history[(r+3)*kGdpChannels+i] : io.qkv_gate[r*io.qkv_stride+i];
+    __syncthreads();
+    if (g>=0 && g<tile) {
+      float a=RoundBf(heads[g].readout[lane*2])*gate0, b=RoundBf(heads[g].readout[lane*2+1])*gate1;
+      float inv=1.f/sqrtf(wave_sum(a*a+b*b)/kValue+kEps);
+      float* y=io.output+size_t(t+g)*io.output_stride+pair;
+      y[0]=RoundBf(a*inv*gdp_lo(norm));
+      y[1]=RoundBf(b*inv*gdp_hi(norm));
     }
   }
+  fq.save(state.history,qk);
+  if (tid<channels-width) fv.save(state.history,value);
+  if (v0<kValue) {
+#pragma unroll
+    for (int v=0;v<values;++v)
+#pragma unroll
+      for (int i=0;i<dims;++i) src[(v0+v)*kKey+column(i)]=matrix[v][i];
+  }
 }
+
 }  // namespace gdp_detail
 
-inline constexpr size_t kGdpWorkFloats=gdp_detail::kTile*kGdpHeads*sizeof(gdp_detail::PreparedRow)/sizeof(float);
-
-inline hipError_t LaunchGdpParallel(hipStream_t stream,int rows,GdpWeights w,GdpRows io,
-                                    GdpState state,float* scratch) {
+// A full prompt chunk takes one launch. A short tail continues from the
+// same live state, without reading padding or inventing filter inputs.
+inline hipError_t LaunchGdpParallel(hipStream_t stream,int rows,GdpWeights w,GdpRows io,GdpState state) {
   using namespace gdp_detail;
-  if (rows<=0 || !scratch || !io.native || io.key || !valid(w,io,state)) return hipErrorInvalidValue;
-  auto* table=reinterpret_cast<PreparedRow*>(scratch);
-  for (int i=0;i<rows;i+=kTile) {
-    const int n=std::min(kTile,rows-i);
-    FilterRows<<<dim3(kGdpHeads,n),192,0,stream>>>(n,w,io,state,table);
+  if (rows<=0 || !io.native || io.key || !valid(w,io,state)) return hipErrorInvalidValue;
+  const int full=rows-rows%kScanTile;
+  if (full) {
+    FusedScan<<<kGdpHeads,512,0,stream>>>(full,w,io,state);
     auto err=hipGetLastError();
-    if (err!=hipSuccess) return err;
-    constexpr int values=2;
-    Columns<values><<<dim3(16/values,kGdpHeads),128,0,stream>>>(n,table,state.matrix,io);
-    err=hipGetLastError();
-    if (err!=hipSuccess) return err;
-    GateRows<<<dim3(kGdpHeads,n),32,0,stream>>>(n,w,io,state.history);
-    err=hipGetLastError();
-    if (err!=hipSuccess) return err;
-    if (i+n<rows) {
-      io.qkv_gate+=n*io.qkv_stride;
-      io.decay_beta+=n*io.logit_stride;
-      io.output+=n*io.output_stride;
-    }
+    if (err!=hipSuccess || full==rows) return err;
+    io.qkv_gate+=size_t(full)*io.qkv_stride;
+    io.decay_beta+=size_t(full)*io.logit_stride;
+    io.output+=size_t(full)*io.output_stride;
   }
-  return hipSuccess;
+  return LaunchGdpPrefill(stream,rows-full,w,io,state);
 }
 
 // The same checkpoint logits apply to every token. Compute on the device
@@ -646,11 +763,13 @@ static __global__ void PrepareWide(const float* a,const float* b,const float* wr
   out->values[3][i]=fmaf(-0.1f,sigmoid(-retention[i]),1.f);
 }
 
-template<class Storage>
+template<bool Panel=false,class Storage>
 inline hipError_t ApplyWide(hipStream_t stream,int rows,Storage* streams,WideRead a,WideRead b,
                             WideWrite w,WideFactors factors) {
+  if (Panel && (rows<=0 || rows%128)) return hipErrorInvalidValue;
+  constexpr int batch=Panel ? 2 : 1;
   auto launch=[&]<bool Two,bool Extra>() {
-    gdp_detail::residual<256,true,true,Two,Extra><<<rows,256,0,stream>>>(streams,a,b,w,factors);
+    gdp_detail::WidePrepared<Two,Extra,Panel><<<rows/batch,dim3(256,batch),0,stream>>>(streams,a,b,w,factors);
   };
   if (b.output) {
     if (w.extra) launch.template operator()<true,true>();
