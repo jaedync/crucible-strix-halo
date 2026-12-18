@@ -65,27 +65,49 @@ struct ConstraintCounts {
   int cache_hit = 0;
 };
 
-// The phases of a request: reasoning (no mask) until the think-end token, then the grammar. Rollback undoes both.
+// The phases of a request: reasoning (no mask) until the think-end token, then the grammar.
+// When think_start >= 0 (e.g. Mistral v15 optional [THINK]), a reasoning request starts in kPendingThink:
+// token 0 may either enter reasoning via think_start or enter the grammar directly. Rollback undoes all phases.
 class Constraint {
  public:
   Constraint(std::unique_ptr<GrammarState> grammar, int vocab, int stop_token, bool reasoning,
-             int think_end = kConstraintThinkEnd)
-      : grammar_(std::move(grammar)), vocab_(vocab), stop_(stop_token), think_end_(think_end), armed_(!reasoning) {
+             int think_end = kConstraintThinkEnd, int think_start = -1, int think_min_token = 0)
+      : grammar_(std::move(grammar)),
+        vocab_(vocab),
+        stop_(stop_token),
+        think_end_(think_end),
+        think_start_(think_start),
+        think_min_token_(think_min_token),
+        phase_(!reasoning ? Phase::kArmed : (think_start >= 0 ? Phase::kPendingThink : Phase::kInThink)) {
     if (!grammar_ || vocab_ <= 0) throw std::invalid_argument("constraint needs a grammar and a vocabulary");
   }
-  bool Armed() const { return armed_; }
+  bool Armed() const { return phase_ == Phase::kArmed; }
+  bool Free() const { return phase_ == Phase::kInThink && think_min_token_ <= 0; }
   int Vocab() const { return vocab_; }
   int StopToken() const { return stop_; }
-  bool Terminated() const { return armed_ && grammar_->Terminated(); }
+  bool Terminated() const { return phase_ == Phase::kArmed && grammar_->Terminated(); }
   // No token was legal at a choice (DeadEndToken): the session ends the request with kConstraintDeadEndMessage.
   bool DeadEnd() const { return dead_end_; }
   void MarkDeadEnd() { dead_end_ = true; }
   // Commits one token. false: refused, nothing changes.
   bool Accept(int token) {
     if (token < 0 || token >= vocab_) return false;
-    if (!armed_) {
-      if (token == think_end_) { armed_ = true; history_.push_back(kArm); }
-      else history_.push_back(kFree);
+    if (phase_ == Phase::kPendingThink) {
+      if (token == think_start_) {
+        phase_ = Phase::kInThink;
+        history_.push_back(kEnterThink);
+        return true;
+      }
+      if (grammar_->Terminated() || !grammar_->Accept(token)) return false;
+      phase_ = Phase::kArmed;
+      history_.push_back(kEnterGrammar);
+      ++counts.tokens;
+      return true;
+    }
+    if (phase_ == Phase::kInThink) {
+      if (token == think_end_) { phase_ = Phase::kArmed; history_.push_back(kArm); return true; }
+      if (token < think_min_token_) return false;
+      history_.push_back(kFree);
       return true;
     }
     if (grammar_->Terminated() || !grammar_->Accept(token)) return false;
@@ -94,7 +116,8 @@ class Constraint {
     return true;
   }
   bool Allows(int token) {
-    if (!armed_) return token >= 0 && token < vocab_;
+    if (phase_ == Phase::kInThink)
+      return token >= 0 && token < vocab_ && (token == think_end_ || token >= think_min_token_);
     if (!Accept(token)) return false;
     Rollback(1);
     return true;
@@ -106,9 +129,16 @@ class Constraint {
       const uint8_t kind = history_.back();
       history_.pop_back();
       if (kind == kGrammar) { ++grammar; --counts.tokens; }
-      else if (kind == kArm) {
+      else if (kind == kEnterGrammar) {
+        ++grammar;
+        --counts.tokens;
+        grammar_->Rollback(std::exchange(grammar, 0));
+        phase_ = Phase::kPendingThink;
+      } else if (kind == kArm) {
         if (grammar) grammar_->Rollback(std::exchange(grammar, 0));
-        armed_ = false;
+        phase_ = Phase::kInThink;
+      } else if (kind == kEnterThink) {
+        phase_ = Phase::kPendingThink;
       }
     }
     if (grammar) grammar_->Rollback(grammar);
@@ -128,21 +158,30 @@ class Constraint {
   // The legal tokens now, as 32-bit words (all legal in the reasoning phase).
   void FillMask(std::vector<uint32_t>& words) {
     words.assign(size_t(vocab_ + 31) / 32, 0);
-    if (!armed_) {
-      for (int t = 0; t < vocab_; ++t) words[size_t(t) / 32] |= 1u << (t % 32);
+    if (phase_ == Phase::kInThink) {
+      if (think_min_token_ <= 0) {
+        for (int t = 0; t < vocab_; ++t) words[size_t(t) / 32] |= 1u << (t % 32);
+      } else {
+        if (think_end_ >= 0 && think_end_ < vocab_)
+          words[size_t(think_end_) / 32] |= 1u << (think_end_ % 32);
+        for (int t = think_min_token_; t < vocab_; ++t) words[size_t(t) / 32] |= 1u << (t % 32);
+      }
       return;
     }
     if (!grammar_->Terminated()) grammar_->FillMask(words);
+    if (phase_ == Phase::kPendingThink && think_start_ >= 0 && think_start_ < vocab_)
+      words[size_t(think_start_) / 32] |= 1u << (think_start_ % 32);
     // Rows past the vocabulary (pad bits of the last word) are never legal.
     if (vocab_ % 32) words.back() &= (1u << (vocab_ % 32)) - 1;
   }
   ConstraintCounts counts;
 
  private:
-  static constexpr uint8_t kFree = 0, kArm = 1, kGrammar = 2;
+  enum class Phase : uint8_t { kPendingThink, kInThink, kArmed };
+  static constexpr uint8_t kFree = 0, kArm = 1, kGrammar = 2, kEnterThink = 3, kEnterGrammar = 4;
   std::unique_ptr<GrammarState> grammar_;
-  int vocab_, stop_, think_end_;
-  bool armed_;
+  int vocab_, stop_, think_end_, think_start_, think_min_token_;
+  Phase phase_;
   bool dead_end_ = false;
   std::vector<uint8_t> history_;
 };
@@ -364,7 +403,7 @@ inline int MaskedKeyedDraw(std::span<const float> logits, const sampling::Option
 inline int ChooseKeyed(Constraint& c, std::span<const float> logits, const sampling::Options& options,
                        uint64_t seed, uint64_t position) {
   const bool filtered = options.top_k > 0 || options.top_p < 1 || options.min_p > 0;
-  if (!c.Armed() || !filtered) {
+  if (c.Free() || !filtered) {
     const int drawn = sampling::FromLogits(logits, options).KeyedSample(seed, position);
     if (c.Accept(drawn)) return drawn;
     const auto start = std::chrono::steady_clock::now();

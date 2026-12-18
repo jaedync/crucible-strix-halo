@@ -7,6 +7,7 @@
 #include "linear.h"
 #ifdef __HIPCC__
 #include "gpu_forward.h"
+#include "vision_gpu.h"
 #include "kernels/head_screen.h"
 #endif
 
@@ -102,12 +103,13 @@ struct SlotState {
 
 class Network final : public Model {
  public:
-  Network(const std::string& root, int capacity)
-      : w_(root,capacity,exact_), plan_(w_), work_(sizeof(Workspace)), a_(reinterpret_cast<Workspace*>(work_.Data())),
+  Network(const std::string& root, int capacity, bool vision = false)
+      : w_(root,capacity,exact_,vision), plan_(w_), work_(sizeof(Workspace)), a_(reinterpret_cast<Workspace*>(work_.Data())),
         cap_(capacity) {
     slots_[0]=std::make_unique<SlotState>(cap_);
     Select(0);
 #ifdef __HIPCC__
+    if (vision) vision_ws_.Init();
     if (!exact_) {
       HIP_OK(kernels::linear::InitActivationTable(a_->gpu.activation,a_->gpu.dense_activation));
       HIP_OK(hipMemsetAsync(&a_->gpu.output_done,0,sizeof(unsigned),nullptr));
@@ -184,12 +186,70 @@ class Network final : public Model {
     if (restore) logit_rows_ = 0;
   }
   void Readout() override { Head(slot_->Anchor(),1); }
+  bool HasVision() const override { return plan_.vision.loaded; }
+  std::vector<float> EncodeVisionImage(const uint8_t* rgb_hwc, int height, int width) override {
+#ifdef __HIPCC__
+    return gpu::GpuEncodeVisionImage(plan_.vision, vision_ws_, rgb_hwc, height, width);
+#else
+    return CpuEncodeVisionImage(plan_.vision, rgb_hwc, height, width);
+#endif
+  }
+  void PrefillWithOverrides(std::span<const int> ids, int pos, int logits, bool mtp,
+                            std::span<const int> local_rows, std::span<const float> flat_embeds) override {
+    if (local_rows.empty()) return Prefill(ids, pos, logits, mtp);
+    Require(plan_.vision.loaded, "embedding overrides require a loaded vision tower");
+    Require(flat_embeds.size() == local_rows.size() * size_t(kWidth), "invalid embed override size");
+    const size_t n = ids.size();
+    for (int row : local_rows) {
+      Require(row >= 0 && size_t(row) < n, "embed override row out of range");
+    }
+#ifdef __HIPCC__
+    const size_t aligned = (n / 512) * 512;
+    if (!exact_ && n > 512 && aligned != n && logits <= int(n - aligned)) {
+      std::vector<int> head_rows, tail_rows;
+      std::vector<float> head_embeds, tail_embeds;
+      for (size_t i = 0; i < local_rows.size(); ++i) {
+        const int row = local_rows[i];
+        const float* src = flat_embeds.data() + i * size_t(kWidth);
+        if (size_t(row) < aligned) {
+          head_rows.push_back(row);
+          head_embeds.insert(head_embeds.end(), src, src + kWidth);
+        } else {
+          tail_rows.push_back(row - int(aligned));
+          tail_embeds.insert(tail_embeds.end(), src, src + kWidth);
+        }
+      }
+      PrefillWithOverrides(ids.first(aligned), pos, 0, mtp, head_rows, head_embeds);
+      PrefillWithOverrides(ids.subspan(aligned), pos + int(aligned), logits, mtp, tail_rows, tail_embeds);
+      return;
+    }
+#endif
+    override_rows_ = local_rows;
+    override_embeds_ = flat_embeds;
+    struct Clear {
+      std::span<const int>& r;
+      std::span<const float>& e;
+      ~Clear() { r = {}; e = {}; }
+    } clear{override_rows_, override_embeds_};
+    Prefill(ids, pos, logits, mtp);
+  }
 #ifdef __HIPCC__
   void Prefill(std::span<const int> ids, int pos, int logits, bool mtp) override {
     // Even a single appended row must use the cold prompt reduction order.
-    prefill_ = true;
-    Model::Prefill(ids,pos,logits,mtp);
-    prefill_ = false;
+    struct PrefillScope {
+      bool& flag;
+      bool prev;
+      explicit PrefillScope(bool& f) : flag(f), prev(f) { flag = true; }
+      ~PrefillScope() { flag = prev; }
+    } scope(prefill_);
+    const size_t n = ids.size();
+    const size_t aligned = (n / 512) * 512;
+    if (!exact_ && n > 512 && aligned != n && logits <= int(n - aligned)) {
+      Model::Prefill(ids.first(aligned),pos,0,mtp);
+      Model::Prefill(ids.subspan(aligned),pos+int(aligned),logits,mtp);
+    } else {
+      Model::Prefill(ids,pos,logits,mtp);
+    }
   }
   bool NeedsRebase() const override { return !exact_; }
   void SavePrompt() override {
@@ -253,9 +313,25 @@ class Network final : public Model {
     } else if (!exact_ && m>gpu::kMaxVerify) {
       Buffer::Upload(a_->gpu.tokens,tokens.data(),tokens.size_bytes());
       gpu::EmbedRows<<<dim3(kWidth/256,m),256>>>(a_->packed_streams,plan_.embedding,a_->gpu.tokens,3);
-    } else Embed(a_->streams,tokens,3);
+      if (!override_rows_.empty())
+        gpu::ScatterEmbedOverrides(a_->packed_streams, vision_ws_, override_rows_, override_embeds_, 3, 0, m);
+    } else {
+      Embed(a_->streams,tokens,3);
+      if (!override_rows_.empty())
+        gpu::ScatterEmbedOverrides(a_->streams, vision_ws_, override_rows_, override_embeds_, 3, 0, m);
+    }
 #else
     for (int r=0;r<m;++r) Ops::Embed(a_->streams + r*3*kWidth,Embedding(tokens[r]),3);
+    Require(override_embeds_.size() == override_rows_.size() * size_t(kWidth), "invalid embed override size");
+    for (size_t idx = 0; idx < override_rows_.size(); ++idx) {
+      const int row = override_rows_[idx];
+      Require(row >= 0 && row < m, "embed override row out of range");
+      const float* src = override_embeds_.data() + idx * kWidth;
+      for (int s = 0; s < 3; ++s) {
+        float* dst = a_->streams + (size_t(row) * 3 + s) * kWidth;
+        for (int c = 0; c < kWidth; ++c) dst[c] = RoundBf(src[c]);
+      }
+    }
 #endif
     for (size_t i=0;i<kPattern.size();++i) {
       const auto& l = plan_.layers[i];
@@ -320,8 +396,18 @@ class Network final : public Model {
     if (proposed || !pos) Teach(tokens.subspan(1),pos,false);
     else Teach(tokens,pos-1,true);
 #else
-    for (int i = pos ? 0 : 1; i < int(tokens.size()); ++i)
-      Draft(tokens[i],i ? a_->hidden + (i-1)*kWidth : slot_->Anchor(),pos+i-1);
+    for (int i = pos ? 0 : 1; i < int(tokens.size()); ++i) {
+      const float* override_row = nullptr;
+      for (size_t idx = 0; idx < override_rows_.size(); ++idx) {
+        if (override_rows_[idx] == i) { override_row = override_embeds_.data() + idx * kWidth; break; }
+      }
+      if (override_row) {
+        for (int c = 0; c < kWidth; ++c) a_->concat[c] = RoundBf(override_row[c]);
+        DraftBody(i ? a_->hidden + (i-1)*kWidth : slot_->Anchor(), pos+i-1);
+      } else {
+        Draft(tokens[i],i ? a_->hidden + (i-1)*kWidth : slot_->Anchor(),pos+i-1);
+      }
+    }
 #endif
     Buffer::Copy(slot_->Anchor(),a_->hidden+(tokens.size()-1)*kWidth,kWidth*sizeof(float));
     CheckLaunch();
@@ -809,6 +895,8 @@ class Network final : public Model {
       return DecodeDraft(src,m,pos,nullptr);
     }
     Embed(a_->temp,tokens,1);
+    if (!override_rows_.empty())
+      gpu::ScatterEmbedOverrides(a_->temp, vision_ws_, override_rows_, override_embeds_, 1, use_anchor ? 0 : 1, m);
     Norm(a_->temp,a_->temp,plan_.embed_norm,m);
     if (!use_anchor) {
       Buffer::Copy(a_->x,a_->hidden,m*kWidth*sizeof(float));
@@ -867,9 +955,12 @@ class Network final : public Model {
   TreeFork fork_{};
   bool compacted_=false;
   bool verifying_ = false, prefill_ = false;
+  gpu::VisionGpuWorkspace vision_ws_;
 #else
   Buffer scratch_;
 #endif
+  std::span<const int> override_rows_;
+  std::span<const float> override_embeds_;
   int cap_, logit_rows_ = 0;
   std::vector<float> host_;
 };

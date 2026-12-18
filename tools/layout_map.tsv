@@ -479,6 +479,9 @@ engine/model/nemochonk/gdp.h	engine/model/nemochonk/gdp.h	model/nemochonk	GDP re
 engine/model/nemochonk/gdp.hip	engine/model/nemochonk/gdp.hip	model/nemochonk	GDP recurrence and convolution kernels.	Tests: tests/nemochonk/.
 engine/model/nemochonk/dsa.h	engine/model/nemochonk/dsa.h	model/nemochonk	Sparse MQA reference and cache layout.	Tests: tests/nemochonk/.
 engine/model/nemochonk/dsa.hip	engine/model/nemochonk/dsa.hip	model/nemochonk	FP8 index and sparse MQA kernels.	Tests: tests/nemochonk/.
+engine/model/nemochonk/vision.h	engine/model/nemochonk/vision.h	model/nemochonk	Pixtral vision encoder weight plan and CPU reference.	Tests: tests/nemochonk/test_vision_parity.py.
+engine/model/nemochonk/vision_cache.h	engine/model/nemochonk/vision_cache.h	model/nemochonk	Image validation, staging and digest-verified prefix cache helpers.	Tests: tests/nemochonk/test_session.cc, tests/nemochonk/test_serve.cc.
+engine/model/nemochonk/vision_gpu.h	engine/model/nemochonk/vision_gpu.h	model/nemochonk	Zero-spill Wave32 HIP vision encoder, workspace and override scatter.	Tests: tests/nemochonk/test_vision.hip.
 engine/ffi/nemochonk_backend.h	engine/ffi/nemochonk_backend.h	ffi	Sampling, verification and session lifecycle.	Tests: tests/nemochonk/.
 engine/ffi/nemochonk_cache.h	engine/ffi/nemochonk_cache.h	ffi	Tenant-scoped live slot and host snapshots.	Tests: tests/nemochonk/.
 engine/ffi/nemochonk_backend.cc	engine/ffi/nemochonk_backend.cc	ffi	Model loader and engine binding.	Tests: tests/nemochonk/.

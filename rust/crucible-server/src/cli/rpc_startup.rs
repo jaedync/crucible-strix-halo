@@ -447,13 +447,14 @@ fn vision_family_ref(family: &str) -> &'static str {
     match family {
         "hy4" => "HY4_VISION",
         "glm5next" => "GLM5NEXT_VISION",
+        "nemochonk" => "NEMOCHONK_VISION",
         "deepseekv41" => "DEEPSEEKV41_VISION",
         _ => "QWEN_VISION",
     }
 }
 
 fn vision_reorder_tool_results(family: &str) -> bool {
-    matches!(family, "qwen" | "glm5next" | "deepseekv41")
+    matches!(family, "qwen" | "glm5next" | "deepseekv41" | "nemochonk")
 }
 
 #[cfg(test)]
@@ -464,11 +465,13 @@ mod tests {
     fn rpc_vision_family_matches_native_startup() {
         assert_eq!(vision_family_ref("hy4"), "HY4_VISION");
         assert_eq!(vision_family_ref("glm5next"), "GLM5NEXT_VISION");
+        assert_eq!(vision_family_ref("nemochonk"), "NEMOCHONK_VISION");
         assert_eq!(vision_family_ref("deepseekv41"), "DEEPSEEKV41_VISION");
         assert_eq!(vision_family_ref("qwen"), "QWEN_VISION");
         assert_eq!(vision_family_ref("flashnext"), "QWEN_VISION");
         assert!(vision_reorder_tool_results("qwen"));
         assert!(vision_reorder_tool_results("glm5next"));
+        assert!(vision_reorder_tool_results("nemochonk"));
         assert!(vision_reorder_tool_results("deepseekv41"));
         assert!(!vision_reorder_tool_results("flashnext"));
         assert!(!vision_reorder_tool_results("hy4"));

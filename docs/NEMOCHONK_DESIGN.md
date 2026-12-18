@@ -1,4 +1,4 @@
-# NemoChonk Nano: text inference contract
+# NemoChonk Nano: text and vision inference contract
 
 The target is [NemoChonk-Nano-95B-A7B-Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/tree/9cd610c3f4de49ebdaed5ca745acee74757713d6).
 This document specifies the checkpoint and the reference operations.
@@ -32,8 +32,9 @@ The complete name and shape specification is executable: [schema.h](../engine/mo
 The loader checks each name, type, dimension and byte interval. The index cannot select other filenames.
 The server and direct plugin both require the pinned `params.json` bytes. Changing the MTP norm strategy changes inference without changing any tensor shape.
 Each data block starts at byte `8 + header_length`. The transfer buffer holds at most 64 MiB.
-The loader opens one shard at a time. It checks the vision tensors and skips their payloads.
-A future image encoder can supply projected input vectors before the three embedding copies. The plugin ABI stays at v1.
+The loader opens one shard at a time. In text-only mode it checks the vision tensors and skips their payloads.
+With `--vision`, the loader reads the `3,339,231,232`-byte BF16 vision tower and reserves a `528 MiB` GPU scratch arena.
+It injects projected `[N_img, 3072]` embeddings at `[IMG]` (`10`) positions before the three residual embedding copies. The plugin ABI stays at v1.
 
 The 72 symbols in `hybrid_layer_pattern` describe 40 mixers and 32 feed-forward operations.
 Use zero-based symbol positions as `layers.i.` prefixes. An `E` uses the preceding mixer's position, not its own.
@@ -189,6 +190,15 @@ The draft uses the last committed row of its own slot.
 
 With multiple slots, prefill yields after 512 tokens or 256 in exact mode.
 An interleaved command runs one decode pass before that chunk. It never interrupts a speculative update.
+In default mode, an unaligned prefill chunk above 512 tokens splits into `(m / 512) * 512` aligned rows and an `m % 512` tail.
+The tiled 512-row kernels run on the aligned bulk, and visual embedding overrides slice cleanly across the boundary.
+
+## Structured output and logprobs
+
+The plugin compiles native `xgrammar` constraints (`json_schema`, `json_object`, and Tekken v15 token-ID `[TOOL_CALLS]`/`[ARGS]` strict tool grammars) from `tekken.json`.
+A 3-state reasoning gate handles optional `[THINK]` (`34`) and `[/THINK]` (`35`) spans and masks Tekken control tokens during reasoning.
+The gate stays compatible with MTP verification and multi-slot serving.
+`/v1/completions` supports `top_logprobs` (`0..20`, `max_tokens: 1`, `temperature: 0`, `stream: false`, no active constraint) through `Model::Logits(0)`.
 
 ## Prefix reuse
 
@@ -219,21 +229,33 @@ Use UTF-8 JSON with spaces after commas and colons. Sort only top-level setting 
 The wire setting `reasoning_effort` accepts `low`, `high` (default) and `max`; the HTTP API maps standard OpenAI words (`off`, `none`, `minimal` -> `low`; `medium` -> `high`; `xhigh` -> `max`) onto them. Wrap each user turn in 3/4.
 Use 34/35 for `[THINK]` and `[/THINK]`. Each tool call uses 9, the name, 32 and the JSON arguments.
 Repeat the sequence for parallel calls. Use 7/8 around each result. V15 validates call IDs but omits token 33 from the wire format.
-End a complete assistant turn with EOS 2. Reserve 10/12/13 for image, break and end.
+End a complete assistant turn with EOS 2. Reserve 10/12/13 for `[IMG]`, `[IMG_BREAK]` and `[IMG_END]`.
+
+## Vision
+
+Start `crucible serve` with `--vision` to load the 30-layer Pixtral vision tower (`hidden=2048`, 16 heads, `intermediate=6144` SwiGLU, `patch=14`, `max_image_size=1540`, `spatial_merge_size=2`).
+The tower uses 2D interleaved RoPE (`theta=10000`), `ln_pre` and `pre_mm_projector_norm` RMSNorm (`eps=1e-5`), a channel-major `2x2` `patch_merger`, and a 2-layer GELU-tanh `vision_language_adapter`.
+Each image resizes to `(h_tok * 28, w_tok * 28)` with `1 <= h_tok, w_tok <= 55`.
+In the prompt, the image expands as `([10] * w_tok + [12]) * h_tok`, and the final `12` becomes `13`.
+Projected vectors replace only `[IMG]` (`10`) embeddings before the three wide-residual stream copies and MTP teacher forcing; `[IMG_BREAK]` and `[IMG_END]` keep their vocabulary embeddings.
+Prefix cache entries and live slot resume track `(offset, end, height, width, sha256_digest)` for each image.
+Follow-up turns reuse cached image KV without running the vision tower again, while distinct same-size images miss cleanly.
 
 ## UMA reservation
 
 The payload is 63,283,851,710 bytes. Vision accounts for 3,339,231,232 bytes. The text and draft tensors use 59,944,620,478 bytes before alignment.
+Default mode charges packed trunk and scale bytes (`52,690,170,560` bytes). Exact mode (`CRUCIBLE_EXACT=1`) charges uncompressed BF16 and UE8M0 bytes (`59,944,695,040` bytes).
 For one stream with capacity C, reserve these bytes:
 
 | Component | Bytes |
 |---|---:|
-| Text and MTP weights, 256-byte alignment per tensor | 59,944,695,040 |
+| Text and MTP weights (default packed / `CRUCIBLE_EXACT=1`) | 52,690,170,560 / 59,944,695,040 |
 | Four pointer arrays for each of 29 expert groups | 475,136 |
 | Eight target KV and index caches | 8 × (512 + 16 + 128 + 4) × C |
 | MTP KV and index | (1024 + 128 + 4) × C |
 | Reusable DSA workspace | 262,144 + 4 × C |
-| Fixed allowance for staging, GDP and working buffers | 922,746,880 |
+| Fixed allowance for workspace, GDP bank, and snapshot bank (`1,280 MiB`) | 1,342,177,280 |
+| Vision tower and scratch arena (`--vision` only: `3,339,231,232` + `528 MiB`) | 3,892,879,360 |
 | Host snapshot prefix cache (default `--conversation-cache-mib 2048`) | 2,147,483,648 |
 
 Each live GDP bank uses 31,653,888 bytes. Eight rollback positions use 212.625 MiB per slot, including the shared history rows.
@@ -248,8 +270,10 @@ For N slots, add these allowances to the base:
 - `N × (64 × C bytes + 1 MiB)` for suffix indexes.
 - 32 MiB per slot if N exceeds one and resume is on.
 
-At 1,048,576 positions in one slot, the total is 67,756,274,944 bytes before the host cache and reserve.
-The default host cache increases this to 69,903,758,592 bytes.
+At 1,048,576 positions in one slot, the base reservation before shared buffers, suffix index, host cache, and reserve is:
+
+- Default text (`CRUCIBLE_EXACT=0`): `60,785,914,560` bytes (`64,678,793,920` bytes with `--vision`).
+- Exact text (`CRUCIBLE_EXACT=1`): `68,040,439,040` bytes (`71,933,318,400` bytes with `--vision`).
 
 The host cache has one budget for all slots. Admission checks both host and device memory before it allocates the extra slots.
 These are reservations, not measured free memory.
@@ -263,6 +287,7 @@ Use the same fixture on a gfx1151 host with ROCm 10.2. The commands below assume
 python3 -m pytest -q tests/nemochonk
 cmake --build build --target nemochonk_gpu_tests crucible_plugin_nemochonk
 python3 tests/nemochonk/test_nemochonk_parity.py > build/nano.bin
+python3 tests/nemochonk/test_vision_parity.py --gpu-fixture | build/bin/nemochonk_vision_gpu
 for exact in 0 1; do
   export CRUCIBLE_EXACT=$exact
   build/bin/nemochonk_parity_gpu < build/nano.bin

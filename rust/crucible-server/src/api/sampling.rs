@@ -129,7 +129,14 @@ fn expanded(
 
 /// Token counts depend on template switches, but never on sampling or token limits.
 pub(crate) fn copy_prompt_controls(body: &Dict, out: &mut Dict) -> Result<(), ApiError> {
-    let controls = expanded(body, false, None, &mut Vec::new())?;
+    let mut merged = Dict::new();
+    for key in ["enable_thinking", "reasoning_effort", "chat_template_kwargs"] {
+        if let Some(value) = out.get(key) {
+            insert(&mut merged, key, value)?;
+        }
+    }
+    copy_controls(body, &mut merged)?;
+    let controls = expanded(&merged, false, None, &mut Vec::new())?;
     for key in ["enable_thinking", "reasoning_effort", "chat_template_kwargs"] {
         if let Some(value) = controls.get(key) {
             insert(out, key, value)?;

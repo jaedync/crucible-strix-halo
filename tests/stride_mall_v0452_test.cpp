@@ -130,6 +130,43 @@ void TestBf16LinearViewAndRouterDispatch() {
     EXPECT(!ex_wmma, "CRUCIBLE_EXACT=1 never selects WMMA");
   }
 
+  // Regression for Issue #124: bulk_prefill=true removes the R<=32 GEMV cliff for R > kMaxRows (8),
+  // so solo short prompts (R = 9..32) and packed PrefillBatch prompts (R > 32) share WMMA reduction order.
+  for (int R : {1, 4, 8}) {
+    EXPECT(SelectBf16LinearPath(R, I, false, false, true) == Bf16LinearPath::kGemvExact,
+           "bulk_prefill=true R <= kMaxRows stays on kGemvExact");
+    EXPECT(SelectBf16LinearPath(R, I, true, false, true) == Bf16LinearPath::kGemvExact,
+           "bulk_prefill=true residual R <= kMaxRows stays on kGemvExact");
+  }
+  for (int R : {9, 16, 29, 32, 33}) {
+    EXPECT(SelectBf16LinearPath(R, I, false, false, true) == Bf16LinearPath::kWmma64,
+           "bulk_prefill=true R=9..33 residual=false uses kWmma64");
+    EXPECT(SelectBf16LinearPath(R, I, true, false, true) == Bf16LinearPath::kWmma64,
+           "bulk_prefill=true R=9..33 residual=true uses kWmma64");
+    const Bf16LinearPath ex_bp = SelectBf16LinearPath(R, I, false, true, true);
+    EXPECT(ex_bp == (R > 16 ? Bf16LinearPath::kGemvChunked16 : Bf16LinearPath::kGemvExact),
+           "bulk_prefill=true with exact_decode=true stays on GEMV");
+  }
+  EXPECT(SelectBf16LinearPath(64, I, false, false, true) == Bf16LinearPath::kWmma128,
+         "bulk_prefill=true R=64 residual=false uses kWmma128");
+  EXPECT(SelectBf16LinearPath(64, I, true, false, true) == Bf16LinearPath::kWmma64,
+         "bulk_prefill=true R=64 residual=true uses kWmma64");
+  EXPECT(SelectBf16LinearPath(64, I, false, true, true) == Bf16LinearPath::kGemvChunked16,
+         "bulk_prefill=true R=64 exact_decode=true stays on kGemvChunked16");
+  // bulk_prefill=false preserves decode/verify GEMV guard for R <= kPackedRows (32).
+  for (int R : {9, 16}) {
+    EXPECT(SelectBf16LinearPath(R, I, false, false, false) == Bf16LinearPath::kGemvExact,
+           "bulk_prefill=false R=9..16 stays on kGemvExact");
+  }
+  for (int R : {29, 32}) {
+    EXPECT(SelectBf16LinearPath(R, I, false, false, false) == Bf16LinearPath::kGemvChunked16,
+           "bulk_prefill=false R=17..32 stays on kGemvChunked16");
+  }
+  EXPECT(SelectBf16LinearPath(33, I, false, false, false) == Bf16LinearPath::kWmma64,
+         "bulk_prefill=false R=33 uses kWmma64");
+  EXPECT(SelectBf16LinearPath(64, I, false, false, false) == Bf16LinearPath::kWmma128,
+         "bulk_prefill=false R=64 uses kWmma128");
+
   // Regression for C2: PrefillMoeHalf router input must read xh_ iff HcRead ran bulk prefill with half_only=true.
   EXPECT(PrefillRouterUsesXh(true, true), "bulk prefill + half_only=true -> router reads xh_");
   EXPECT(!PrefillRouterUsesXh(false, true), "bulk prefill + half_only=false -> router reads x_");

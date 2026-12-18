@@ -82,7 +82,19 @@ fn name_or_tekken_alone_never_selects_the_nano_plugin() {
 
 #[test]
 fn admission_counts_the_draft_cache_even_when_speculation_is_off() {
-    assert_eq!(resident_bytes(1 << 20).unwrap(), 67_621_008_640);
+    use crucible_server::cli::nemochonk::{admit_layout_for, parse_exact_env, resident_bytes_for, AdmissionMode};
+    use std::ffi::OsStr;
+    assert!(!parse_exact_env(None).unwrap());
+    assert!(!parse_exact_env(Some(OsStr::new("0"))).unwrap());
+    assert!(parse_exact_env(Some(OsStr::new("1"))).unwrap());
+    for bad in ["", "2", "true", " 1", "01"] {
+        assert!(parse_exact_env(Some(OsStr::new(bad))).is_err(), "expected error for CRUCIBLE_EXACT={bad:?}");
+    }
+    assert_eq!(resident_bytes_for(1 << 20, true, false).unwrap(), 68_040_439_040);
+    assert_eq!(resident_bytes_for(1 << 20, false, false).unwrap(), 60_785_914_560);
+    assert_eq!(resident_bytes_for(1 << 20, true, true).unwrap(), 71_933_318_400);
+    assert_eq!(resident_bytes_for(1 << 20, false, true).unwrap(), 64_678_793_920);
+    assert_eq!(resident_bytes_for(2, false, false).unwrap() - resident_bytes_for(1, false, false).unwrap(), 6_440);
     assert_eq!(resident_bytes(2).unwrap() - resident_bytes(1).unwrap(), 6_440);
     for bad in [0, -1, (1 << 20) + 1, i64::MAX] {
         assert!(resident_bytes(bad).is_err());
@@ -95,7 +107,20 @@ fn admission_counts_the_draft_cache_even_when_speculation_is_off() {
     assert!(admit(&host(128, 128), 1, -1, 0).is_err());
     // An explicit lower host reserve is allowed. The plugin receives this value too.
     admit(&host(96, 65), 1 << 20, 1024, 0).unwrap();
-    assert!(admit(&host(96, 65), 1 << 20, 1024, 2048).is_err());
+    let packed_text = AdmissionMode { exact: false, vision: false };
+    let exact_text = AdmissionMode { exact: true, vision: false };
+    let packed_vision = AdmissionMode { exact: false, vision: true };
+    // Exact mode still refuses 65 GiB free with 1 GiB reserve + 2 GiB cache; default mode fits.
+    assert!(admit_layout_for(&host(96, 65), 1 << 20, 1, false, 1024, 2048, exact_text).is_err());
+    assert!(admit_layout_for(&host(96, 65), 1 << 20, 1, false, 1024, 2048, packed_text).is_ok());
+    // Default mode with vision (+3.63 GiB) refuses 63 GiB free + 1 GiB reserve + 2 GiB cache and admits 65 GiB.
+    assert!(admit_layout_for(&host(96, 63), 1 << 20, 1, false, 1024, 2048, packed_vision).is_err());
+    assert!(admit_layout_for(&host(96, 65), 1 << 20, 1, false, 1024, 2048, packed_vision).is_ok());
+    // Issue #143 part 3: 8 x 212,992 on a 128 GB host (~115 GiB MemAvailable) with 45 GiB reserve
+    // admits in default packed mode and refuses accurately in exact mode (CRUCIBLE_EXACT=1).
+    let host_128_45g = host(128, 115);
+    assert!(admit_layout_for(&host_128_45g, 212_992, 8, true, 45 * 1024, 2048, packed_text).is_ok());
+    assert!(admit_layout_for(&host_128_45g, 212_992, 8, true, 45 * 1024, 2048, exact_text).is_err());
 }
 
 #[test]
@@ -193,6 +218,15 @@ fn http_validation_maps_openai_efforts_to_v15_levels() {
     }
     assert!(chat(r#", "draft_adapt":1"#).is_err());
     assert!(chat(r#", "logprobs":true, "max_tokens":1"#).is_err());
+    {
+        use crucible_server::api::{validate_request, ValidateOptions};
+        let mut options = ValidateOptions::new("nano");
+        options.vocab = 262144;
+        options.call_form = Some("nemochonk".into());
+        let body = pyjson::loads(r#"{"prompt":"Hello","logprobs":true,"top_logprobs":5,"max_tokens":1,"temperature":0}"#).unwrap();
+        let lp = validate_request(&body, "completion", &options).unwrap();
+        assert_eq!(lp.top_logprobs, 5);
+    }
 }
 
 #[test]
@@ -456,4 +490,78 @@ fn pinned_headers_and_zero_config() {
         ],
     )
     .unwrap();
+}
+
+#[test]
+fn vision_resize_expand_prompt_and_admission() {
+    use crucible_chat::nemochonk::{self, Segment};
+    use crucible_server::cli::nemochonk::{
+        admit_layout_with_vision, resident_bytes, resident_bytes_with_vision, VISION_WEIGHTS, VISION_WORKSPACE,
+    };
+    use crucible_server::vision::{expand_pads, nemochonk_resize, VisionImage, VisionSettings, NEMOCHONK_VISION};
+
+    // Admission accounts for 3.34 GB vision weights + 528 MiB workspace only when vision is enabled.
+    let base = resident_bytes(1 << 20).unwrap();
+    let vis = resident_bytes_with_vision(1 << 20, true).unwrap();
+    assert_eq!(vis - base, VISION_WEIGHTS + VISION_WORKSPACE);
+    let mut h = host(128, 80);
+    let mib = 1u64 << 20;
+    let dev = admit_layout_with_vision(&h, 1 << 20, 1, true, 8192, 2048, true).unwrap();
+    assert_eq!(dev, admit_layout_with_vision(&h, 1 << 20, 1, true, 8192, 2048, false).unwrap() + VISION_WEIGHTS + VISION_WORKSPACE);
+    h.mem_available_kb = Some(((dev + (8192 + 2048) * mib) / 1024) - 1);
+    assert!(admit_layout_with_vision(&h, 1 << 20, 1, true, 8192, 2048, true).is_err());
+
+    // Resize matches mistral-common ImageEncoder._image_to_num_tokens.
+    assert_eq!(nemochonk_resize(28, 28, NEMOCHONK_VISION.max_pixels).unwrap(), (28, 28));
+    assert_eq!(nemochonk_resize(57, 29, NEMOCHONK_VISION.max_pixels).unwrap(), (84, 56));
+    assert_eq!(nemochonk_resize(3080, 1540, NEMOCHONK_VISION.max_pixels).unwrap(), (1540, 784));
+    assert_eq!(nemochonk_resize(2000, 2000, NEMOCHONK_VISION.max_pixels).unwrap(), (1540, 1540));
+
+    // VisionSettings round-trip recognizes NEMOCHONK_VISION.
+    let settings = VisionSettings { family: NEMOCHONK_VISION, reorder_tool_results: true, ..VisionSettings::default() };
+    assert_eq!(VisionSettings::from_value(&settings.to_value()).unwrap(), settings);
+
+    // Prompt framing emits Control(10) in exact part order for user and tool images.
+    let msgs = pyjson::loads(
+        r#"[{"role":"user","content":[{"type":"text","text":"Describe: "},{"type":"image"},{"type":"text","text":" in brief."}]}]"#,
+    )
+    .unwrap();
+    let segs = nemochonk::prompt(msgs.as_list().unwrap(), &[], Some("high"), true).unwrap();
+    assert!(segs.contains(&Segment::Control(nemochonk::IMAGE)));
+    assert_eq!(
+        nemochonk::render(&segs),
+        r#"<s>[MODEL_SETTINGS]{"reasoning_effort": "high"}[/MODEL_SETTINGS][INST]Describe: [IMG] in brief.[/INST]"#
+    );
+
+    // Text part with explicit "type":"text" and "image":null must NOT be treated as an image.
+    let text_with_null_image = pyjson::loads(
+        r#"[{"role":"user","content":[{"type":"text","text":"x","image":null}]}]"#,
+    )
+    .unwrap();
+    let segs_null = nemochonk::prompt(text_with_null_image.as_list().unwrap(), &[], Some("high"), true).unwrap();
+    assert!(!segs_null.contains(&Segment::Control(nemochonk::IMAGE)));
+    assert_eq!(
+        nemochonk::render(&segs_null),
+        r#"<s>[MODEL_SETTINGS]{"reasoning_effort": "high"}[/MODEL_SETTINGS][INST]x[/INST]"#
+    );
+
+    // Catalog advertises vision modifier alongside MTP-3.
+    let entry = crucible_server::cli::catalog::find_alias("nemochonk").unwrap();
+    assert!(entry.modifiers.contains(&"vision"));
+
+    // Expand one [IMG] placeholder for a 56x84 (2x3 merged) image -> [10,10,10,12, 10,10,10,13].
+    let img = VisionImage {
+        height: 56,
+        width: 84,
+        rgb: vec![0u8; 56 * 84 * 3].into(),
+        digest: "0".repeat(64),
+        unit: 28,
+        row_end: true,
+        downsample_ratio: 0,
+    };
+    assert_eq!(img.tokens(), 8);
+    let ids = vec![1, 3, 1000, 10, 1001, 4];
+    let (expanded, offsets) = expand_pads(&ids, &[img], &NEMOCHONK_VISION).unwrap();
+    assert_eq!(offsets, vec![3]);
+    assert_eq!(expanded, vec![1, 3, 1000, 10, 10, 10, 12, 10, 10, 10, 13, 1001, 4]);
 }

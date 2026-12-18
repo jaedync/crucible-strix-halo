@@ -4,13 +4,14 @@
 #include <cstring>
 #include <cstdio>
 #include <random>
+#include <unistd.h>
 using namespace crucible::ffi;
 using namespace crucible::nemochonk;
 
 // The rolling checksum changes on every input, including rejected draft rows.
 struct Fake : Model {
   Fake() = default;
-  Fake(const std::string& root, int) { if (root.empty()) throw std::runtime_error("bad checkpoint"); }
+  Fake(const std::string& root, int, bool = false) { if (root.empty()) throw std::runtime_error("bad checkpoint"); }
   int LogitRows() const { return 0; }
   uint32_t state = 0, saved = 0;
   int end = 0, rollbacks = 0, limit = 0, committed = 0, waits = 0;
@@ -1027,4 +1028,623 @@ int main() {
   assert(FitsSession(need, 2048, need+(10240ULL<<20), need, 8192));
   assert(!FitsSession(need, 2048, need+(10240ULL<<20), need-1, 8192));
   assert(!FitsSession(need, 2048, need+(10240ULL<<20)-1, need, 8192));
+
+  // Verify 512-row prefill alignment split preserves cache frontiers and final logit emission.
+  {
+    struct RecordingFake : Fake {
+      struct Call { int pos, size, logits; };
+      std::vector<Call> calls;
+      int PassRows() const override { return 4096; }
+      void Prefill(std::span<const int> ids, int pos, int logits, bool mtp) override {
+        calls.push_back({pos, int(ids.size()), logits});
+        Model::Prefill(ids, pos, logits, mtp);
+      }
+    } rec;
+    NemoSession s(rec, 4096, true, 16, true, 1);
+    OpenRequest r;
+    r.ids.assign(2903, 7);
+    r.max_tokens = 1;
+    r.default_stop = false;
+    s.Open(1, r);
+    auto ev = s.Prefill(1, {}, 16, {});
+    assert(ev.size() == 2 && ev[0].kind == CRUCIBLE_EVENT_TOKEN && ev[1].kind == CRUCIBLE_EVENT_DONE);
+    assert(rec.calls.size() == 2);
+    assert(rec.calls[0].pos == 0 && rec.calls[0].size == 2560 && rec.calls[0].logits == 0);
+    assert(rec.calls[1].pos == 2560 && rec.calls[1].size == 343 && rec.calls[1].logits == 1);
+
+    // Cache prefix frontier at 1500 splits each sub-span into 512-aligned bulk + tail.
+    rec.calls.clear();
+    r.cache_control = "refresh";
+    r.cache_prefix_tokens = 1500;
+    s.Open(2, r);
+    ev = s.Prefill(2, {}, 16, {});
+    assert(ev.size() == 2 && ev[1].kind == CRUCIBLE_EVENT_DONE);
+    assert(rec.calls.size() == 4);
+    assert(rec.calls[0].pos == 0 && rec.calls[0].size == 1024 && rec.calls[0].logits == 0);
+    assert(rec.calls[1].pos == 1024 && rec.calls[1].size == 476 && rec.calls[1].logits == 0);
+    assert(rec.calls[2].pos == 1500 && rec.calls[2].size == 1024 && rec.calls[2].logits == 0);
+    assert(rec.calls[3].pos == 2524 && rec.calls[3].size == 379 && rec.calls[3].logits == 1);
+
+    // Already 512-aligned prompt runs in a single call.
+    rec.calls.clear();
+    r.ids.assign(2048, 9);
+    r.cache_prefix_tokens = 0;
+    s.Open(3, r);
+    ev = s.Prefill(3, {}, 16, {});
+    assert(ev.size() == 2 && rec.calls.size() == 1);
+    assert(rec.calls[0].pos == 0 && rec.calls[0].size == 2048 && rec.calls[0].logits == 1);
+  }
+
+  // Verify Tekken v15 xgrammar structured output: optional [THINK]/[/THINK], token-ID tool calls,
+  // rollback across all phases, greedy refusal fallback, and MTP-3 speculative verification.
+  {
+    const std::string path = "/tmp/nemochonk_test_tekken_" + std::to_string(getpid()) + ".json";
+    {
+      auto b64 = [](uint8_t byte) {
+        static constexpr char kA[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        std::string out(4, '=');
+        out[0] = kA[byte >> 2];
+        out[1] = kA[(byte & 3) << 4];
+        return out;
+      };
+      FILE* f = std::fopen(path.c_str(), "wb");
+      assert(f);
+      std::fprintf(f, "{\"config\":{\"version\":\"v15\",\"default_vocab_size\":192,\"default_num_special_tokens\":64},\"special_tokens\":[");
+      for (int i = 0; i < 64; ++i) {
+        const char* s = i == 2 ? "</s>" : i == 9 ? "[TOOL_CALLS]" : i == 32 ? "[ARGS]" : i == 34 ? "[THINK]" : i == 35 ? "[/THINK]" : "<sp>";
+        std::fprintf(f, "%s{\"rank\":%d,\"token_str\":\"%s\",\"is_control\":%s}",
+                     i ? "," : "", i, s, (i == 34 || i == 35) ? "false" : "true");
+      }
+      std::fprintf(f, "],\"vocab\":[");
+      for (int b = 0; b < 128; ++b) {
+        auto enc = b64(uint8_t(b));
+        std::fprintf(f, "%s{\"rank\":%d,\"token_bytes\":\"%s\"}", b ? "," : "", b, enc.c_str());
+      }
+      std::fprintf(f, "]}");
+      std::fclose(f);
+    }
+    auto vocab = crucible::LoadTekkenConstraintVocab(path, 192, kEos, {kToolCalls, kArgs});
+    std::remove(path.c_str());
+
+    const auto tok = [](char c) { return 64 + int(static_cast<unsigned char>(c)); };
+    const crucible::ConstraintSpec json_spec{
+        "json_schema",
+        R"({"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"],"additionalProperties":false})",
+        true};
+    // Path A: optional [THINK] -> masked reasoning (control tokens 0..63 except [/THINK] rejected) -> [/THINK] -> JSON -> EOS.
+    auto c = crucible::MakeConstraint(*vocab, json_spec, kThinkEnd, kThinkStart);
+    assert(!c->Armed() && !c->Free());
+    assert(c->Allows(kThinkStart) && c->Allows(tok('{')) && !c->Allows(tok('x')));
+    assert(c->Accept(kThinkStart));
+    // Tekken v15 masks control tokens (< specials) during kInThink, so Free() is false.
+    assert(!c->Free() && !c->Armed());
+    // High #1 regression: [TOOL_CALLS] (9), </s> (2), [ARGS] (32), [THINK] (34), and illegal specials (10) are rejected in kInThink.
+    for (int forbidden : {kEos, kToolCalls, 10, kArgs, kThinkStart}) {
+      assert(!c->Allows(forbidden));
+      assert(!c->Accept(forbidden));
+    }
+    {
+      std::vector<uint32_t> mask;
+      c->FillMask(mask);
+      for (int forbidden : {kEos, kToolCalls, 10, kArgs, kThinkStart}) assert(!crucible::MaskAllows(mask, forbidden));
+      assert(crucible::MaskAllows(mask, kThinkEnd));
+      assert(crucible::MaskAllows(mask, tok('!')));
+      // ChooseGreedy and ChooseKeyed (with and without top_k/min_p) must never emit control tokens in kInThink.
+      std::vector<float> logits(192, -10.f);
+      logits[kToolCalls] = 30.f;
+      logits[kEos] = 29.f;
+      logits[10] = 28.f;
+      logits[tok('a')] = 15.f;
+      auto cg = crucible::MakeConstraint(*vocab, json_spec, kThinkEnd, kThinkStart);
+      assert(cg->Accept(kThinkStart));
+      const int chosen_g = crucible::ChooseGreedy(*cg, kToolCalls, [&] { return logits; });
+      assert(chosen_g == tok('a'));
+      auto ck = crucible::MakeConstraint(*vocab, json_spec, kThinkEnd, kThinkStart);
+      assert(ck->Accept(kThinkStart));
+      crucible::sampling::Options opts;
+      opts.temperature = 0.7;
+      opts.top_k = 4;
+      opts.min_p = 0.05;
+      opts.seed = 7;
+      const int chosen_k = crucible::ChooseKeyed(*ck, logits, opts, 7, 1);
+      assert(chosen_k == tok('a'));
+    }
+    c->Rollback(1);
+    assert(!c->Free() && !c->Armed() && c->Allows(kThinkStart));
+    assert(c->Accept(kThinkStart));
+    assert(c->Accept(tok('!')));  // arbitrary reasoning token
+    assert(c->Accept(kThinkEnd));
+    assert(c->Armed());
+    c->Rollback(2);
+    assert(!c->Free() && !c->Armed() && !c->Allows(kToolCalls) && c->Allows(kThinkEnd));
+    assert(c->Accept(tok('a')) && c->Accept(kThinkEnd) && c->Armed());
+    assert(!c->Accept(kThinkStart));  // [THINK] forbidden once armed
+    assert(!c->Accept(kToolCalls));   // [TOOL_CALLS] forbidden inside json_schema
+    for (char ch : std::string(R"({"ok":true})")) assert(c->Accept(tok(ch)));
+    assert(c->Accept(kEos) && c->Terminated());
+
+    // Path B: skip [THINK] directly into JSON.
+    auto c2 = crucible::MakeConstraint(*vocab, json_spec, kThinkEnd, kThinkStart);
+    assert(c2->Accept(tok('{')) && c2->Armed());
+    c2->Rollback(1);
+    assert(!c2->Armed() && !c2->Free() && c2->Allows(kThinkStart));
+
+    // Path C: reasoning=false forbids [THINK] at step 0.
+    auto c3 = crucible::MakeConstraint(*vocab, {"json_schema", json_spec.spec, false}, kThinkEnd, kThinkStart);
+    assert(c3->Armed() && !c3->Allows(kThinkStart) && c3->Allows(tok('{')));
+
+    // Path D: structural_tag with BOTH json_schema and native token-ID tool call.
+    const std::string combo = R"({"type":"structural_tag","format":{"type":"or","elements":[)"
+                              R"({"type":"json_schema","json_schema":{"type":"object","properties":{"a":{"type":"string"}},"required":["a"],"additionalProperties":false},"max_whitespace_cnt":16},)"
+                              R"({"type":"sequence","elements":[{"type":"token","token":9},{"type":"const_string","value":"fn"},{"type":"token","token":32},{"type":"json_schema","json_schema":{"type":"object","properties":{"x":{"type":"integer"}},"required":["x"],"additionalProperties":false},"max_whitespace_cnt":16}]}]}})";
+    auto c4 = crucible::MakeConstraint(*vocab, {"structural_tag", combo, true}, kThinkEnd, kThinkStart);
+    // Token 9 ([TOOL_CALLS]) is accepted as tool call trigger, followed by fn [ARGS] {"x":1} </s>.
+    assert(c4->Accept(kToolCalls));
+    assert(c4->Accept(tok('f')) && c4->Accept(tok('n')) && c4->Accept(kArgs));
+    for (char ch : std::string(R"({"x":1})")) assert(c4->Accept(tok(ch)));
+    assert(c4->Accept(kEos) && c4->Terminated());
+
+    // Token 9 ([TOOL_CALLS]) is NEVER accepted inside a JSON string value!
+    auto c5 = crucible::MakeConstraint(*vocab, {"structural_tag", combo, false}, kThinkEnd, kThinkStart);
+    for (char ch : std::string(R"({"a":")")) assert(c5->Accept(tok(ch)));
+    assert(!c5->Accept(kToolCalls) && !c5->Accept(kArgs));
+    for (char ch : std::string(R"(hi"})")) assert(c5->Accept(tok(ch)));
+    assert(c5->Accept(kEos) && c5->Terminated());
+
+    // Path E (Medium #5a): token_dispatch (tool_choice: "auto" + strict tool) with reasoning=false and reasoning=true.
+    const std::string auto_dispatch =
+        R"({"type":"structural_tag","format":{"type":"token_dispatch","rules":[[9,{"type":"sequence","elements":[)"
+        R"({"type":"const_string","value":"fn"},{"type":"token","token":32},)"
+        R"({"type":"json_schema","json_schema":{"type":"object","properties":{"x":{"type":"integer"}},"required":["x"],"additionalProperties":false},"max_whitespace_cnt":16}]}]],)"
+        R"("loop":false,"exclude_tokens":[32]}})";
+    for (bool reasoning : {false, true}) {
+      auto td = crucible::MakeConstraint(*vocab, {"structural_tag", auto_dispatch, reasoning}, kThinkEnd, kThinkStart);
+      if (reasoning) {
+        assert(td->Accept(kThinkStart));
+        assert(!td->Accept(kToolCalls) && !td->Accept(kEos) && !td->Accept(10));
+        assert(td->Accept(tok('p')) && td->Accept(kThinkEnd));
+      } else {
+        assert(!td->Accept(kThinkStart));
+      }
+      assert(td->Accept(tok('h')) && td->Accept(tok('i')));
+      assert(!td->Accept(kArgs));  // stray [ARGS] forbidden in prose
+      assert(td->Accept(kToolCalls));
+      assert(td->Accept(tok('f')) && td->Accept(tok('n')) && td->Accept(kArgs));
+      for (char ch : std::string(R"({"x":7})")) assert(td->Accept(tok(ch)));
+      assert(td->Accept(kEos) && td->Terminated());
+
+      // Pure prose ending in </s> is also allowed in auto mode.
+      auto td_prose = crucible::MakeConstraint(*vocab, {"structural_tag", auto_dispatch, reasoning}, kThinkEnd, kThinkStart);
+      assert(td_prose->Accept(tok('o')) && td_prose->Accept(tok('k')) && td_prose->Accept(kEos) && td_prose->Terminated());
+    }
+
+    // End-to-end NemoSession with constraint + MTP-3 verification (greedy + sampled).
+    struct ConstrainedFake : Model {
+      std::vector<int> want;
+      std::vector<float> logits = std::vector<float>(8 * 192, -10.f);
+      std::array<int, 8> greedy{};
+      int prompt_len = 4;
+      void Reset() override {}
+      size_t SnapshotBytes(int, bool) const override { return 4; }
+      void Transfer(int, uint8_t*, bool, bool) override {}
+      void Readout() override {}
+      void Save() override {}
+      void Rollback(std::span<const int>, int) override {}
+      void Synchronize() override {}
+      std::span<const int> Greedy() const override { return greedy; }
+      std::span<const float> Logits(int row) override { return {logits.data() + row * 192, 192}; }
+      std::vector<int> Propose(int, int pos, int depth) override {
+        std::vector<int> out;
+        for (int i = 0; i < depth; ++i) {
+          size_t idx = size_t(std::max(0, pos - prompt_len + 1 + i));
+          out.push_back(idx < want.size() ? want[idx] : 64 + 'Z');
+        }
+        return out;
+      }
+      void Target(std::span<const int> ids, int pos, int rows) override {
+        std::fill(logits.begin(), logits.end(), -10.f);
+        const int first_out = pos + int(ids.size()) - rows;
+        for (int r = 0; r < rows; ++r) {
+          size_t idx = size_t(std::max(0, first_out + r - prompt_len + 1));
+          // On row 0 deliberately put an illegal token ('Z') highest so ChooseGreedy must mask it!
+          int legal = idx < want.size() ? want[idx] : kEos;
+          logits[r * 192 + legal] = 20.f;
+          if (r == 0 && legal != kEos) {
+            logits[r * 192 + 64 + 'Z'] = 30.f;
+            greedy[r] = 64 + 'Z';
+          } else {
+            greedy[r] = legal;
+          }
+        }
+      }
+      void Commit(std::span<const int>, int, bool) override {}
+    } cf;
+    std::string target_str = R"({"ok":true})";
+    for (char ch : target_str) cf.want.push_back(tok(ch));
+    cf.want.push_back(kEos);
+
+    NemoSession cs(cf, 256, true, 0, false, 1, [vocab](const crucible::ConstraintSpec& s) {
+      return crucible::MakeConstraint(*vocab, s, kThinkEnd, kThinkStart);
+    });
+    for (double temp : {0.0, 0.7}) {
+      OpenRequest req;
+      req.ids = {1, 3, 64 + 'a', 4};
+      req.max_tokens = 32;
+      req.spec = 3;
+      req.temperature = temp;
+      req.top_k = temp > 0 ? 16 : 0;
+      req.seed = 42;
+      req.constraint = crucible::ConstraintSpec{"json_schema", json_spec.spec, false};
+      cs.Open(1, req);
+      std::string got;
+      bool done = false;
+      auto ev = cs.Prefill(1, {}, 16, {});
+      while (!done) {
+        for (const auto& e : ev) {
+          if (e.kind == CRUCIBLE_EVENT_TOKEN && e.token != kEos) got.push_back(char(e.token - 64));
+          if (e.kind == CRUCIBLE_EVENT_DONE) {
+            assert(e.stopped && e.constraint_counts.has_value());
+            done = true;
+          }
+        }
+        if (!done) ev = cs.SpecStep(1);
+      }
+      assert(got == target_str);
+    }
+
+    // Medium #5b: constraint_dead_end isolation in a 2-slot concurrent VerifyStep batch.
+    // Slot 1 hits an empty grammar node after 1 token -> CRUCIBLE_EVENT_ERROR with kConstraintDeadEndMessage.
+    // Slot 2 runs concurrently in the same batch and completes cleanly with CRUCIBLE_EVENT_DONE and !Poisoned().
+    struct DeadEndAfterOne final : crucible::GrammarState {
+      int step = 0;
+      bool Accept(int token) override {
+        if (step == 0 && token == 64 + '{') { ++step; return true; }
+        return false;
+      }
+      void Rollback(int n) override { step -= n; }
+      void FillMask(std::span<uint32_t> words) override {
+        std::fill(words.begin(), words.end(), 0u);
+        if (step == 0) words[(64 + '{') / 32] |= 1u << ((64 + '{') % 32);
+      }
+      bool Terminated() const override { return false; }
+    };
+    struct TwoSlotConstrained : Model {
+      std::array<std::vector<int>, 2> want;
+      std::vector<float> logits = std::vector<float>(16 * 192, -10.f);
+      std::array<int, 16> greedy{};
+      int selected = 0, prompt_len = 4;
+      void Configure(int n, bool) override { assert(n == 2); }
+      void Select(int i) override { selected = i; }
+      void Reset() override {}
+      size_t SnapshotBytes(int, bool) const override { return 4; }
+      void Transfer(int, uint8_t*, bool, bool) override {}
+      void Readout() override {}
+      void Save() override {}
+      void Rollback(std::span<const int>, int) override {}
+      void Synchronize() override {}
+      std::span<const int> Greedy() const override { return greedy; }
+      std::span<const float> Logits(int row) override { return {logits.data() + row * 192, 192}; }
+      std::vector<int> Propose(int, int pos, int depth) override {
+        std::vector<int> out;
+        for (int i = 0; i < depth; ++i) {
+          size_t idx = size_t(std::max(0, pos - prompt_len + 1 + i));
+          out.push_back(idx < want[selected].size() ? want[selected][idx] : kEos);
+        }
+        return out;
+      }
+      void Target(std::span<const int> ids, int pos, int rows) override {
+        const int first_out = pos + int(ids.size()) - rows;
+        for (int r = 0; r < rows; ++r) {
+          std::fill_n(logits.data() + r * 192, 192, -10.f);
+          size_t idx = size_t(std::max(0, first_out + r - prompt_len + 1));
+          int tok_id = idx < want[selected].size() ? want[selected][idx] : kEos;
+          logits[r * 192 + tok_id] = 20.f;
+          greedy[r] = tok_id;
+        }
+      }
+      void Commit(std::span<const int>, int, bool) override {}
+      void DecodeBatch(std::span<const DecodeRow> rows, const AcceptRows& accept) override {
+        std::vector<std::vector<int>> windows;
+        int offset = 0;
+        for (const auto& r : rows) {
+          selected = r.slot;
+          auto& input = windows.emplace_back(1, r.token);
+          if (r.depth) {
+            auto drafts = Propose(r.token, r.pos, r.depth);
+            input.insert(input.end(), drafts.begin(), drafts.end());
+          }
+          const int first_out = r.pos;
+          for (size_t k = 0; k < input.size(); ++k) {
+            std::fill_n(logits.data() + (offset + k) * 192, 192, -10.f);
+            size_t idx = size_t(std::max(0, first_out + int(k) - prompt_len + 1));
+            int tok_id = idx < want[r.slot].size() ? want[r.slot][idx] : kEos;
+            logits[(offset + k) * 192 + tok_id] = 20.f;
+            greedy[offset + k] = tok_id;
+          }
+          offset += int(input.size());
+        }
+        offset = 0;
+        for (size_t i = 0; i < rows.size(); ++i) {
+          const int kept = accept(int(i), offset, windows[i], {});
+          assert(kept >= 1 && kept <= int(windows[i].size()));
+          offset += int(windows[i].size());
+        }
+      }
+    } two;
+    two.want[0] = {tok('{'), tok('}')};
+    for (char ch : target_str) two.want[1].push_back(tok(ch));
+    two.want[1].push_back(kEos);
+
+    NemoSession iso(two, 256, true, 0, false, 2, [vocab](const crucible::ConstraintSpec& s) {
+      if (s.spec == "DEAD_END") {
+        return std::make_shared<crucible::Constraint>(std::make_unique<DeadEndAfterOne>(), 192, kEos, false, kThinkEnd, kThinkStart);
+      }
+      return crucible::MakeConstraint(*vocab, s, kThinkEnd, kThinkStart);
+    });
+    OpenRequest r1, r2;
+    r1.ids = {1, 3, tok('a'), 4};
+    r1.max_tokens = 8;
+    r1.spec = 3;
+    r1.constraint = crucible::ConstraintSpec{"json_schema", "DEAD_END", false};
+    r2.ids = {1, 3, tok('b'), 4};
+    r2.max_tokens = 32;
+    r2.spec = 3;
+    r2.constraint = crucible::ConstraintSpec{"json_schema", json_spec.spec, false};
+    iso.Open(1, r1);
+    iso.Open(2, r2);
+    auto pf = iso.PrefillBatch({1, 2});
+    assert(pf.size() == 2 && pf[0].token == tok('{') && pf[1].token == tok('{'));
+    std::string got2(1, '{');
+    bool req1_err = false, req2_done = false;
+    auto batch_ev = iso.VerifyStep({1, 2});
+    for (const auto& e : batch_ev) {
+      if (e.request_id == 1) {
+        assert(e.kind == CRUCIBLE_EVENT_ERROR && e.message == crucible::kConstraintDeadEndMessage);
+        req1_err = true;
+      } else {
+        assert(e.request_id == 2);
+        if (e.kind == CRUCIBLE_EVENT_TOKEN && e.token != kEos) got2.push_back(char(e.token - 64));
+        if (e.kind == CRUCIBLE_EVENT_DONE) req2_done = true;
+      }
+    }
+    assert(req1_err && !iso.Poisoned());
+    while (!req2_done) {
+      for (const auto& e : iso.VerifyStep({2})) {
+        assert(e.request_id == 2);
+        if (e.kind == CRUCIBLE_EVENT_TOKEN && e.token != kEos) got2.push_back(char(e.token - 64));
+        if (e.kind == CRUCIBLE_EVENT_DONE) {
+          assert(e.stopped && e.constraint_counts.has_value());
+          req2_done = true;
+        }
+      }
+    }
+    assert(got2 == target_str && !iso.Poisoned());
+  }
+
+  // Vision staging, override injection, and image-aware prefix cache hit/miss.
+  {
+    struct VisionFake : Fake {
+      int encoded_calls = 0;
+      int override_rows_seen = 0;
+      bool HasVision() const override { return true; }
+      std::vector<float> EncodeVisionImage(const uint8_t* rgb, int h, int w) override {
+        ++encoded_calls;
+        const int n = (h / kVisionUnit) * (w / kVisionUnit);
+        return std::vector<float>(size_t(n) * kWidth, float(rgb[0]) / 255.f);
+      }
+      void PrefillWithOverrides(std::span<const int> ids, int pos, int logits, bool mtp,
+                                std::span<const int> local_rows, std::span<const float> flat_embeds) override {
+        override_rows_seen += int(local_rows.size());
+        assert(flat_embeds.size() == local_rows.size() * kWidth);
+        Prefill(ids, pos, logits, mtp);
+      }
+    };
+    auto write_rgb = [](const std::string& path, uint8_t fill) {
+      std::vector<uint8_t> rgb(28u * 56u * 3u, fill);
+      FILE* f = std::fopen(path.c_str(), "wb");
+      assert(f && std::fwrite(rgb.data(), 1, rgb.size(), f) == rgb.size());
+      std::fclose(f);
+      return ComputeImageDigest(28, 56, rgb.data(), rgb.size());
+    };
+    const std::string p1 = "/tmp/nemochonk_test_vis1_" + std::to_string(getpid()) + ".rgb";
+    const std::string p2 = "/tmp/nemochonk_test_vis2_" + std::to_string(getpid()) + ".rgb";
+    const std::string d1 = write_rgb(p1, 42);
+    const std::string d2 = write_rgb(p2, 99);
+
+    VisionFake vm;
+    NemoSession vs(vm, 128, false, 16, true, 1);
+    // Prompt: [1, 3, 10, 10, 13, 4] (1x2 image -> [10, 10, 13] at offset 2, len 3)
+    OpenRequest r1;
+    r1.ids = {1, 3, 10, 10, 13, 4};
+    r1.max_tokens = 1;
+    r1.images = {{2, 28, 56, d1, p1}};
+    auto ev1 = vs.Open(1, r1);
+    assert(ev1.size() == 1 && ev1[0].cached_tokens == 0);
+    auto pf1 = vs.Prefill(1, {}, 16, {});
+    assert(!pf1.empty() && vm.encoded_calls == 1 && vm.override_rows_seen == 2);
+
+    // Turn 2: SAME image + follow-up tokens -> cache hit covering image, NO re-encode!
+    OpenRequest r2 = r1;
+    r2.ids = {1, 3, 10, 10, 13, 4, 20, 21};
+    auto ev2 = vs.Open(2, r2);
+    assert(ev2.size() == 1 && ev2[0].cached_tokens == 6);
+    auto pf2 = vs.Prefill(2, {}, 16, {});
+    assert(!pf2.empty() && vm.encoded_calls == 1 && vm.override_rows_seen == 2);
+
+    // Turn 3: DIFFERENT image (same dims, different digest) -> cache MISS, re-encode!
+    OpenRequest r3 = r2;
+    r3.images = {{2, 28, 56, d2, p2}};
+    auto ev3 = vs.Open(3, r3);
+    assert(ev3.size() == 1 && ev3[0].cached_tokens == 0);
+    auto pf3 = vs.Prefill(3, {}, 16, {});
+    assert(!pf3.empty() && vm.encoded_calls == 2 && vm.override_rows_seen == 4);
+
+    // Bad digest -> recoverable REFUSED without poisoning
+    OpenRequest rbad = r1;
+    rbad.images[0].digest = d2;
+    try { vs.Open(4, rbad); assert(false); }
+    catch (const Failure& e) { assert(e.Status() == CRUCIBLE_E_REFUSED); }
+    assert(!vs.Poisoned());
+
+    // Regression: cancelling a multi-chunk vision prefill mid-image must NOT leave a reusable
+    // live prefix that a later text-only or multimodal request can match across the split image.
+    {
+      struct ChunkVisionFake : VisionFake {
+        int PassRows() const override { return 16; }
+      };
+      const std::string pm = "/tmp/nemochonk_test_vis_mid_" + std::to_string(getpid()) + ".rgb";
+      std::vector<uint8_t> rgbm(56u * 84u * 3u, 77);
+      FILE* fm = std::fopen(pm.c_str(), "wb");
+      assert(fm && std::fwrite(rgbm.data(), 1, rgbm.size(), fm) == rgbm.size());
+      std::fclose(fm);
+      const std::string dm = ComputeImageDigest(56, 84, rgbm.data(), rgbm.size());
+
+      // Image spans [10, 18) (56x84 => 2x3 merged => [10,10,10,12, 10,10,10,13]), straddling chunk=16.
+      std::vector<int> split_ids = {1, 3, 20, 21, 22, 23, 24, 25, 26, 27,
+                                    10, 10, 10, 12, 10, 10, 10, 13, 4, 28};
+      const std::vector<ImageInput> split_imgs = {{10, 56, 84, dm, pm}};
+      const auto split_meta = ExtractCachedImageMeta(split_imgs, 16);
+      assert(split_meta.size() == 1 && split_meta[0].offset == 10 && split_meta[0].end == 18);
+      assert(!CachedImagesMatch(split_meta, {}, 16));
+      assert(!CachedImagesMatch(split_meta, split_imgs, 16));
+
+      ChunkVisionFake cvm;
+      NemoSession cvs(cvm, 128, false, 16, true, 1);
+      OpenRequest r_split;
+      r_split.ids = split_ids;
+      r_split.max_tokens = 1;
+      r_split.images = {{10, 56, 84, dm, pm}};
+      auto ev_open = cvs.Open(10, r_split);
+      assert(ev_open.size() == 1 && ev_open[0].cached_tokens == 0);
+      // First chunk prefills [0, 16), stopping mid-image, then client cancels.
+      auto ev_chunk1 = cvs.Prefill(10, {}, 16, {});
+      assert(ev_chunk1.empty());
+      cvs.Close(10);
+
+      // Next request with identical prefix (text-only) MUST NOT reuse the split-image live slot.
+      OpenRequest r_text;
+      r_text.ids = split_ids;
+      r_text.max_tokens = 1;
+      auto ev_text = cvs.Open(11, r_text);
+      assert(ev_text.size() == 1 && ev_text[0].cached_tokens == 0);
+      cvs.Close(11);
+
+      // Next request with the same image MUST ALSO NOT reuse the split-image live slot.
+      auto ev_same = cvs.Open(12, r_split);
+      assert(ev_same.size() == 1 && ev_same[0].cached_tokens == 0);
+      cvs.Close(12);
+
+      std::remove(pm.c_str());
+    }
+
+    // Regression: unaligned >512-row prefill split slices and shifts vision overrides across
+    // the 512-row boundary for both an image spanning 512 and an image inside the tail.
+    {
+      struct SplitVisionFake : Fake {
+        struct Call {
+          int pos = 0;
+          int size = 0;
+          int logits = 0;
+          std::vector<int> rows;
+          std::vector<float> first_vals;
+        };
+        std::vector<Call> calls;
+        int encoded_calls = 0;
+        int PassRows() const override { return 4096; }
+        bool HasVision() const override { return true; }
+        std::vector<float> EncodeVisionImage(const uint8_t* rgb, int h, int w) override {
+          ++encoded_calls;
+          const int n = (h / kVisionUnit) * (w / kVisionUnit);
+          std::vector<float> out(size_t(n) * kWidth, 0.f);
+          for (int i = 0; i < n; ++i) {
+            const float v = float(rgb[0]) * 100.f + float(i);
+            std::fill_n(out.data() + size_t(i) * kWidth, kWidth, v);
+          }
+          return out;
+        }
+        void Prefill(std::span<const int> ids, int pos, int logits, bool mtp) override {
+          calls.push_back({pos, int(ids.size()), logits, {}, {}});
+          Model::Prefill(ids, pos, logits, mtp);
+        }
+        void PrefillWithOverrides(std::span<const int> ids, int pos, int logits, bool mtp,
+                                  std::span<const int> local_rows, std::span<const float> flat_embeds) override {
+          assert(flat_embeds.size() == local_rows.size() * kWidth);
+          Call c{pos, int(ids.size()), logits, {local_rows.begin(), local_rows.end()}, {}};
+          for (size_t i = 0; i < local_rows.size(); ++i) {
+            assert(local_rows[i] >= 0 && local_rows[i] < int(ids.size()));
+            c.first_vals.push_back(flat_embeds[i * kWidth]);
+          }
+          calls.push_back(std::move(c));
+          Model::Prefill(ids, pos, logits, mtp);
+        }
+      } svf;
+
+      const std::string ps1 = "/tmp/nemochonk_test_vis_split1_" + std::to_string(getpid()) + ".rgb";
+      const std::string ps2 = "/tmp/nemochonk_test_vis_split2_" + std::to_string(getpid()) + ".rgb";
+      std::vector<uint8_t> rgb1(56u * 84u * 3u, 11);  // 2x3 merged -> 8 prompt tokens [10,10,10,12, 10,10,10,13]
+      std::vector<uint8_t> rgb2(28u * 56u * 3u, 22);  // 1x2 merged -> 3 prompt tokens [10,10,13]
+      {
+        FILE* f1 = std::fopen(ps1.c_str(), "wb");
+        assert(f1 && std::fwrite(rgb1.data(), 1, rgb1.size(), f1) == rgb1.size());
+        std::fclose(f1);
+        FILE* f2 = std::fopen(ps2.c_str(), "wb");
+        assert(f2 && std::fwrite(rgb2.data(), 1, rgb2.size(), f2) == rgb2.size());
+        std::fclose(f2);
+      }
+      const std::string ds1 = ComputeImageDigest(56, 84, rgb1.data(), rgb1.size());
+      const std::string ds2 = ComputeImageDigest(28, 56, rgb2.data(), rgb2.size());
+
+      // Prompt of 600 tokens (>512, unaligned):
+      //   Image 1 at [508, 516): rows 508,509,510=[IMG], 511=[IMG_BREAK], 512,513,514=[IMG], 515=[IMG_END]
+      //   Image 2 at [520, 523): rows 520,521=[IMG], 522=[IMG_END] (wholly inside tail [512, 600))
+      OpenRequest rsplit;
+      rsplit.ids.assign(600, 7);
+      const int span1[8] = {10, 10, 10, 12, 10, 10, 10, 13};
+      for (int i = 0; i < 8; ++i) rsplit.ids[508 + i] = span1[i];
+      const int span2[3] = {10, 10, 13};
+      for (int i = 0; i < 3; ++i) rsplit.ids[520 + i] = span2[i];
+      rsplit.max_tokens = 1;
+      rsplit.default_stop = false;
+      rsplit.images = {{508, 56, 84, ds1, ps1}, {520, 28, 56, ds2, ps2}};
+
+      NemoSession svs(svf, 4096, true, 16, true, 1);
+      auto open_ev = svs.Open(1, rsplit);
+      assert(open_ev.size() == 1 && open_ev[0].cached_tokens == 0);
+      auto pf_ev = svs.Prefill(1, {}, 16, {});
+      assert(pf_ev.size() == 2 && pf_ev[0].kind == CRUCIBLE_EVENT_TOKEN && pf_ev[1].kind == CRUCIBLE_EVENT_DONE);
+      assert(svf.encoded_calls == 2);
+      assert(svf.calls.size() == 2);
+      // Sub-call 0: aligned head [0, 512) has Image 1 row 0 ([508, 509, 510] -> embeds 0, 1, 2).
+      assert(svf.calls[0].pos == 0 && svf.calls[0].size == 512 && svf.calls[0].logits == 0);
+      assert((svf.calls[0].rows == std::vector<int>{508, 509, 510}));
+      assert((svf.calls[0].first_vals == std::vector<float>{1100.f, 1101.f, 1102.f}));
+      // Sub-call 1: unaligned tail [512, 600) has Image 1 row 1 shifted to [0, 1, 2] (embeds 3, 4, 5)
+      // plus Image 2 shifted to [8, 9] (embeds 0, 1).
+      assert(svf.calls[1].pos == 512 && svf.calls[1].size == 88 && svf.calls[1].logits == 1);
+      assert((svf.calls[1].rows == std::vector<int>{0, 1, 2, 8, 9}));
+      assert((svf.calls[1].first_vals == std::vector<float>{1103.f, 1104.f, 1105.f, 2200.f, 2201.f}));
+
+      // Also verify an image wholly inside the tail when head [0, 512) has no overrides.
+      svf.calls.clear();
+      OpenRequest rtail;
+      rtail.ids.assign(600, 7);
+      for (int i = 0; i < 3; ++i) rtail.ids[520 + i] = span2[i];
+      rtail.max_tokens = 1;
+      rtail.default_stop = false;
+      rtail.cache_control = "bypass";
+      rtail.images = {{520, 28, 56, ds2, ps2}};
+      svs.Open(2, rtail);
+      auto pf_tail = svs.Prefill(2, {}, 16, {});
+      assert(pf_tail.size() == 2 && svf.calls.size() == 2);
+      assert(svf.calls[0].pos == 0 && svf.calls[0].size == 512 && svf.calls[0].rows.empty());
+      assert(svf.calls[1].pos == 512 && svf.calls[1].size == 88 && (svf.calls[1].rows == std::vector<int>{8, 9}));
+      assert((svf.calls[1].first_vals == std::vector<float>{2200.f, 2201.f}));
+
+      std::remove(ps1.c_str());
+      std::remove(ps2.c_str());
+    }
+
+    std::remove(p1.c_str());
+    std::remove(p2.c_str());
+  }
 }

@@ -88,6 +88,16 @@ class Model {
     Target(ids,pos,logits);
     Commit(ids,pos,mtp);
   }
+  virtual bool HasVision() const { return false; }
+  virtual std::vector<float> EncodeVisionImage(const uint8_t*, int, int) {
+    throw std::runtime_error("NemoChonk: vision tower is not loaded");
+  }
+  virtual void PrefillWithOverrides(std::span<const int> ids, int pos, int logits, bool mtp,
+                                    std::span<const int> local_rows, std::span<const float> flat_embeds) {
+    if (local_rows.empty()) return Prefill(ids, pos, logits, mtp);
+    (void)flat_embeds;
+    throw std::runtime_error("NemoChonk: embedding overrides require vision support");
+  }
   // Backends with different decode arithmetic rebase only the new tail before reuse.
   virtual bool NeedsRebase() const { return false; }
   virtual void SavePrompt() {}

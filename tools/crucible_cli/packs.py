@@ -66,7 +66,7 @@ CATALOG = (
                  "4.18", 128, "128 GB", 125, "Qwen Community License 1.0", ("MTP-7", "vision"), False),
     CatalogModel("nemochonk", "nemochonk", "NemoChonk-Nano-95B-A7B-Preview", "mistralai/NemoChonk-Nano-95B-A7B-Preview",
                  "9cd610c3f4de49ebdaed5ca745acee74757713d6", "4.41 (MXFP4+Q4/5/6)", 96, "96 to 128 GB", 64,
-                 "Mistral 5 Ecosystem Open-Weight License", ("MTP-3",), True),
+                 "Mistral 5 Ecosystem Open-Weight License", ("MTP-3", "vision"), True),
     CatalogModel("inkling2", "inkling2", "Inkling-2-Mini", "r0b0tlab/Inkling-2-Mini-EXL3-4.09bpw-SAGE-REXL3", "main",
                  "4.09 SAGE", 96, "96 to 128 GB", 16, "Apache-2.0", ("DFlash2",), True),
     CatalogModel("inkling2-5.10", "inkling2", "Inkling-2-Mini", "turboderp/Inkling-2-Mini-exl3", "sc_5.10bpw",

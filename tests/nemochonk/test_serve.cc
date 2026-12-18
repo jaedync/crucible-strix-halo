@@ -168,6 +168,9 @@ class Session final : public SessionBackend {
       if (verify && !out.empty()) ++slot.accepted;
       auto e = Make(id, CRUCIBLE_EVENT_TOKEN);
       e.token = token;
+      if (req.top_logprobs > 0 && slot.generated == 0) {
+        e.logprobs = {{token, -0.125f}, {token + 1, -2.5f}};
+      }
       if (mock.stale_token || mock.stale_id == id) ++e.slot_generation;
       out.push_back(e);
       ++slot.generated;
@@ -185,6 +188,13 @@ class Session final : public SessionBackend {
       e.restore_seconds = -1;
       e.capture_seconds = std::numeric_limits<double>::infinity();
       e.cache_bytes = 123;
+      if (req.constraint) {
+        crucible::ConstraintCounts cc;
+        cc.tokens = long(slot.generated);
+        cc.refusals = 1;
+        cc.cache_hit = 1;
+        e.constraint_counts = cc;
+      }
       out.push_back(e);
       mock.active.erase(id);  // The engine releases the request, not the bridge.
     }
@@ -194,7 +204,7 @@ class Session final : public SessionBackend {
 
 class Engine final : public EngineBackend {
  public:
-  EngineInfo Info() const override { return {262144, mock.load.context, 16, 2, 72, 3072}; }
+  EngineInfo Info() const override { return {262144, mock.load.context, 16, 2, 72, 3072, false, false, mock.load.vision}; }
   std::unique_ptr<SessionBackend> CreateSession(const SessionConfig& config) override {
     mock.config = config;
     if (mock.create_failure) throw Failure(mock.create_failure, "no room\nfor \"KV\"");
@@ -246,7 +256,8 @@ void Startup() {
   CHECK(ready.at("context") == "65536" && ready.at("streams") == "1" && ready.at("slot_contexts") == "[65536]");
   CHECK(ready.at("prefill_rows") == "16" && ready.at("line_bytes") == std::to_string(crucible::ServeLineBytes(65536)));
   CHECK(ready.at("ping") == "true" && ready.at("prefill_interleave") == "false" && ready.at("has_vision") == "false");
-  CHECK(!ready.contains("ablate_request") && !ready.contains("constraint") && !ready.contains("output_sampling"));
+  CHECK(ready.at("constraint") == "1");
+  CHECK(!ready.contains("ablate_request") && !ready.contains("output_sampling"));
   CHECK(Fields(ready.at("model")) == Fields(R"({"arch":"nemochonk","vocab":262144,"eos":2,"layers":72,"hidden":3072})"));
   CHECK(mock.load.checkpoint == "model" && mock.load.context == 65536 && mock.load.prefill_rows == 16);
   CHECK(mock.load.mtp_window == 4096 && mock.config.slots == 1 && mock.config.slot_contexts == std::vector<int>{65536});
@@ -257,6 +268,19 @@ void Startup() {
   t.Send(R"({"op":"shutdown"})", "shutdown");
   CHECK(t.lines.size() == 1);
   CHECK(t.serve->Finish() == 0 && mock.settles == 1);
+  Test vision({"--streams", "1", "--ctx", "65536", "--vision", "1"});
+  CHECK(vision.lines[0].at("has_vision") == "true" && vision.lines[0].at("constraint") == "1" && mock.load.vision);
+  vision.Send(R"({"op":"open","request_id":1,"request":{"ids":[1,3,10,10,12,10,10,13,4],"max_tokens":2,)"
+              R"("images":[{"offset":2,"height":56,"width":56,"digest":")"
+              R"(0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","path":"/tmp/img.rgb"}],)"
+              R"("constraint":{"kind":"json_schema","spec":"{\"type\":\"object\"}","reasoning":0}}})", "open");
+  CHECK(vision.lines.size() == 2 && vision.lines[0].at("event") == "\"opened\"");
+  CHECK(mock.active.at(1).request.images.size() == 1 && mock.active.at(1).request.images[0].offset == 2);
+  CHECK(mock.active.at(1).request.constraint.has_value() && mock.active.at(1).request.constraint->kind == "json_schema");
+  vision.Bad(R"({"op":"open","request_id":2,"request":{"ids":[1,3,10,10,12,10,10,12,4],"max_tokens":2,)"
+             R"("images":[{"offset":2,"height":56,"width":56,"digest":")"
+             R"(0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","path":"/tmp/img.rgb"}]}})",
+             "open", true);
   Test cached({"--streams", "1", "--conversation-cache-mib", "256", "--session-replay", "1", "--slot-resume", "1"});
   CHECK(mock.config.cache_mib == 256 && mock.config.slot_resume);
   CHECK(mock.load.host_reserve_mib == mock.config.host_reserve_mib);
@@ -281,7 +305,7 @@ void StartupErrors() {
            {"--streams", "0"}, {"--streams", "9"}, {"--streams", "1x"}, {"--streams", "1", "--ctx"},
            {"--streams", "1", "--ctx", "0"}, {"--streams", "1", "--ctx", "1048577"},
            {"--streams", "1", "--prefill", "32"}, {"--streams", "1", "--mtp-window", "262145"},
-           {"--streams", "1", "--vision", "1"}, {"--streams", "1", "--conversation-cache-mib", "-1"},
+           {"--streams", "1", "--vision", "2"}, {"--streams", "1", "--conversation-cache-mib", "-1"},
            {"--streams", "1", "--host-reserve-mib", "1000"}, {"--streams", "1", "--state-dir", "/states"},
            {"--streams", "1", "--fit", "yes"}, {"--streams", "1", "--streams", "1"}, {"--streams", "1", "--bad"}}) {
     fail(args, CRUCIBLE_E_INVALID_ARGUMENT, 2);
@@ -560,7 +584,9 @@ void Rejections() {
        R"("ids":[1],"repetition_penalty":0)", R"("ids":[1],"penalty_prompt":2)", R"("ids":[1],"lookup":8)",
        R"("ids":[1],"draft_q":2)", R"("ids":[1],"tenant":"not-hex")", R"("ids":[1],"cache_control":"invalid")",
        R"("ids":[1],"cache_prefix_tokens":2)", R"("ids":[1],"shared_prefix_tokens":-1)", R"("ids":[1],"slot_context":65)",
-       R"("ids":[1],"reasoning_effort":"max")", R"("ids":[1],"images":[])", R"("ids":[1],"constraint":{})",
+       R"("ids":[1],"reasoning_effort":"max")",
+       R"("ids":[1,10,13],"images":[{"offset":1,"height":28,"width":28,"digest":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","path":"/tmp/x.rgb"}])",
+       R"("ids":[1],"constraint":{})",
        R"("ids":[1],"ablate":1)", R"("ids":[1],"top_logprobs":3)", R"("ids":[1],"output_sampling":{})"}) {
     t.Bad(R"({"request":{)" + fields + R"(},"op":"open","request_id":1})", "open", true);
     CHECK(t.lines[0].at("error").find("not-hex") == std::string::npos);
@@ -666,5 +692,29 @@ int main() {
   DeepTree();
   Rejections();
   FatalErrors();
+  // Verify structured output and top_logprobs protocol fields, emission, and JSON serialization.
+  {
+    Test t;
+    t.Send(R"({"op":"open","request_id":1,"request":{"ids":[7,8],"max_tokens":1,"temperature":0,"top_logprobs":2}})", "open");
+    CHECK(t.lines.size() == 2 && t.lines[0].at("event") == "\"opened\"");
+    t.Send(R"({"op":"prefill","request_id":1})", "prefill");
+    CHECK(t.lines.size() == 3 && t.lines[0].at("event") == "\"token\"");
+    CHECK(t.lines[0].at("logprobs") == "[[1,-0.125],[2,-2.5]]");
+    CHECK(t.lines[1].at("event") == "\"done\"");
+
+    t.Bad(R"({"op":"open","request_id":2,"request":{"ids":[7,8],"max_tokens":2,"temperature":0,"top_logprobs":3}})", "open", true);
+    t.Bad(R"({"op":"open","request_id":3,"request":{"ids":[7,8],"max_tokens":1,"temperature":0,"top_logprobs":3,"constraint":{"kind":"json_object","spec":"","reasoning":0}}})", "open", true);
+    t.Send(R"({"op":"open","request_id":4,"request":{"ids":[7,8],"max_tokens":1,"constraint":{"kind":"json_schema","spec":"{\"type\":\"object\"}","reasoning":1},"constraint_from":2}})", "open");
+    CHECK(t.lines.size() == 2 && t.lines[0].at("event") == "\"opened\"");
+    CHECK(mock.active.at(4).request.constraint.has_value());
+    CHECK(mock.active.at(4).request.constraint->kind == "json_schema" && mock.active.at(4).request.constraint->reasoning);
+    CHECK(mock.active.at(4).request.constraint_from == 2);
+    t.Send(R"({"op":"prefill","request_id":4})", "prefill");
+    CHECK(t.lines.size() == 3 && t.lines[0].at("event") == "\"token\"");
+    CHECK(t.lines[1].at("event") == "\"done\"" && t.lines[1].contains("constraint"));
+    const auto cc = Fields(t.lines[1].at("constraint"));
+    CHECK(cc.at("tokens") == "1" && cc.at("refusals") == "1" && cc.at("cache_hit") == "1");
+    t.Bad(R"({"op":"open","request_id":5,"request":{"ids":[7,8],"max_tokens":4,"constraint_from":1}})", "open", true);
+  }
   std::puts("NemoChonk batch-v1 serve tests passed");
 }

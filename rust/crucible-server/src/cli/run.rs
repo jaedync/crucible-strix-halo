@@ -822,6 +822,8 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
         };
         let (template, family_pixels) = if family.model == ModelFamily::DeepseekV41 {
             ("deepseekv41", dsv_vision_pixels)
+        } else if family.model == ModelFamily::NemoChonk {
+            ("nemochonk", crate::vision::NEMOCHONK_VISION.max_pixels)
         } else if family.model == ModelFamily::Glm {
             ("glm5next", crate::vision::GLM5NEXT_VISION.max_pixels)
         } else if is_hy4 {

@@ -13,10 +13,18 @@ pub const MAX_STREAMS: i64 = 8;
 pub const PREFILL: i64 = 16;
 pub const DEFAULT_CACHE_MIB: i64 = 2048;
 const MIB: u64 = 1 << 20;
-// The payload totals 63,283,851,710 bytes. The text plugin skips the vision tower, but loads MTP.
+// The payload totals 63,283,851,710 bytes. Without --vision, the plugin skips the vision tower and loads MTP.
+// Exact mode (CRUCIBLE_EXACT=1) keeps uncompressed BF16 projections and 8-bit UE8M0 expert scales.
+// Default mode packs trunk projections to Q4/Q5/Q6/Q8 (2,964,176,256 B), keeps remaining arenas
+// (48,323,761,408 B), packs lossless 2-bit UE8M0 scales into 102 x 8 MiB slabs (855,638,016 B),
+// and adds filters (4,325,376 B), tiles (113,246,208 B), and the head screen (429,023,296 B).
+// Vision (--vision) adds 3,339,231,232 bytes of BF16 tower weights plus 528 MiB dedicated workspace.
 const TEXT_AND_MTP: u64 = 59_944_695_040;
+const PACKED_TEXT_AND_MTP: u64 = 52_690_170_560;
+pub const VISION_WEIGHTS: u64 = 3_339_231_232;
+pub const VISION_WORKSPACE: u64 = 528 * MIB;
 const POINTERS: u64 = 475_136;
-const WORKSPACE: u64 = 880 * MIB; // Includes the extra 2K prefill rows, GDP and loader staging.
+const WORKSPACE: u64 = 1280 * MIB; // Covers sizeof(Workspace) + kBank + gpu::kSnapshots (< 1280 MiB per forward.h:73).
 const DSA_ROWS: u64 = 8 * (528 + 132) + (1024 + 132); // FP8 target, BF16 draft, FP8 index per layer.
 const DSA_SCRATCH: u64 = 262_144;
 
@@ -62,12 +70,34 @@ pub fn check_snapshot(root: &Path) -> Result<(), String> {
     Ok(())
 }
 
-pub fn resident_bytes(ctx: i64) -> Result<u64, String> {
+pub fn parse_exact_env(value: Option<&std::ffi::OsStr>) -> Result<bool, String> {
+    match value.map(std::ffi::OsStr::to_str) {
+        None | Some(Some("0")) => Ok(false),
+        Some(Some("1")) => Ok(true),
+        Some(_) => Err("CRUCIBLE_EXACT needs 0 or 1.".into()),
+    }
+}
+
+pub fn exact_mode() -> Result<bool, String> {
+    parse_exact_env(std::env::var_os("CRUCIBLE_EXACT").as_deref())
+}
+
+pub fn resident_bytes_for(ctx: i64, exact: bool, vision: bool) -> Result<u64, String> {
     if !(1..=MAX_CONTEXT).contains(&ctx) {
         return Err(format!("NemoChonk needs --ctx in 1..={MAX_CONTEXT}."));
     }
+    let weights = if exact { TEXT_AND_MTP } else { PACKED_TEXT_AND_MTP };
     // The bound above keeps both operations within u64. The DSA scratch uses one f32 per position.
-    Ok(TEXT_AND_MTP + POINTERS + WORKSPACE + DSA_SCRATCH + (DSA_ROWS + 4) * ctx as u64)
+    let base = weights + POINTERS + WORKSPACE + DSA_SCRATCH + (DSA_ROWS + 4) * ctx as u64;
+    Ok(if vision { base + VISION_WEIGHTS + VISION_WORKSPACE } else { base })
+}
+
+pub fn resident_bytes_with_vision(ctx: i64, vision: bool) -> Result<u64, String> {
+    resident_bytes_for(ctx, exact_mode()?, vision)
+}
+
+pub fn resident_bytes(ctx: i64) -> Result<u64, String> {
+    resident_bytes_for(ctx, exact_mode()?, false)
 }
 
 pub fn admit(host: &HostMemory, ctx: i64, reserve_mib: i64, cache_mib: i64) -> Result<(), String> {
@@ -81,6 +111,13 @@ fn check_streams(streams: i64) -> Result<(), String> {
     Ok(())
 }
 
+/// Weight packing and vision tower selection for NemoChonk admission.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AdmissionMode {
+    pub exact: bool,
+    pub vision: bool,
+}
+
 /// Return device bytes before the host cache and reserve. Mirror the native session allocation.
 pub fn admit_layout(
     host: &HostMemory,
@@ -90,12 +127,54 @@ pub fn admit_layout(
     reserve_mib: i64,
     cache_mib: i64,
 ) -> Result<u64, String> {
+    admit_layout_for(
+        host,
+        ctx,
+        streams,
+        resume,
+        reserve_mib,
+        cache_mib,
+        AdmissionMode { exact: exact_mode()?, vision: false },
+    )
+}
+
+pub fn admit_layout_with_vision(
+    host: &HostMemory,
+    ctx: i64,
+    streams: i64,
+    resume: bool,
+    reserve_mib: i64,
+    cache_mib: i64,
+    vision: bool,
+) -> Result<u64, String> {
+    admit_layout_for(
+        host,
+        ctx,
+        streams,
+        resume,
+        reserve_mib,
+        cache_mib,
+        AdmissionMode { exact: exact_mode()?, vision },
+    )
+}
+
+/// Return device bytes before the host cache and reserve for default (`exact = false`) or
+/// uncompressed (`exact = true`, `CRUCIBLE_EXACT=1`) weight packing, with optional `--vision`.
+pub fn admit_layout_for(
+    host: &HostMemory,
+    ctx: i64,
+    streams: i64,
+    resume: bool,
+    reserve_mib: i64,
+    cache_mib: i64,
+    mode: AdmissionMode,
+) -> Result<u64, String> {
     check_streams(streams)?;
     if !(0..=super::run::MAX_CONVERSATION_CACHE_MIB).contains(&cache_mib) {
         return Err("--conversation-cache-mib must be in [0,131072] MiB".into());
     }
     // A single slot can also use a packed pass with seven lookup proposals.
-    let mut device = resident_bytes(ctx)? + 64 * MIB;
+    let mut device = resident_bytes_for(ctx, mode.exact, mode.vision)? + 64 * MIB;
     // Reserve the full-context suffix index even for clients that enable it after startup.
     device += streams as u64 * (64 * ctx as u64 + MIB);
     if streams > 1 {
@@ -174,9 +253,7 @@ pub(super) fn preflight(root: &Path, args: &Args, host: &HostMemory) -> Result<L
     if !matches!(args.int("prefill"), None | Some(0 | PREFILL)) {
         return Err(format!("NemoChonk requires --prefill {PREFILL} or 0."));
     }
-    if args.flag("vision") {
-        return Err("NemoChonk does not support --vision. Use text input.".into());
-    }
+    let vision = args.flag("vision");
     if args.str("content_special_tokens").as_deref() == Some("parse") {
         return Err("NemoChonk requires --content-special-tokens text.".into());
     }
@@ -206,7 +283,7 @@ pub(super) fn preflight(root: &Path, args: &Args, host: &HostMemory) -> Result<L
     let cache = args.int("conversation_cache_mib").unwrap_or(DEFAULT_CACHE_MIB);
     let replay = args.int("session_replay").unwrap_or(i64::from(cache != 0));
     let resume = args.int("slot_resume").unwrap_or(replay) != 0;
-    let device = admit_layout(host, ctx, streams, resume, reserve, cache)?;
+    let device = admit_layout_with_vision(host, ctx, streams, resume, reserve, cache, vision)?;
     check_snapshot(root)?;
     Ok(Layout { ctx, streams, reserve, device })
 }

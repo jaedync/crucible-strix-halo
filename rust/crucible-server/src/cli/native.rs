@@ -435,6 +435,7 @@ impl Startup for NativeStartup {
         let vision_family = match family {
             "hy4" => crate::vision::HY4_VISION,
             "glm5next" => crate::vision::GLM5NEXT_VISION,
+            "nemochonk" => crate::vision::NEMOCHONK_VISION,
             "deepseekv41" => {
                 let ckpt = kw_str(&call, "checkpoint");
                 let mut vf = ckpt
@@ -458,7 +459,7 @@ impl Startup for NativeStartup {
         };
         let mut settings = crate::vision::VisionSettings {
             family: vision_family,
-            reorder_tool_results: matches!(family, "qwen" | "glm5next" | "deepseekv41"),
+            reorder_tool_results: matches!(family, "qwen" | "glm5next" | "deepseekv41" | "nemochonk"),
             ..crate::vision::VisionSettings::default()
         };
         if let Some(v) = kw_int(&call, "max_pixels") {
@@ -1079,11 +1080,12 @@ mod tests {
             let want = match family {
                 "hy4" => crate::vision::HY4_VISION,
                 "glm5next" => crate::vision::GLM5NEXT_VISION,
+                "nemochonk" => crate::vision::NEMOCHONK_VISION,
                 "deepseekv41" => crate::vision::DEEPSEEKV41_VISION,
                 _ => crate::vision::QWEN_VISION,
             };
             assert_eq!(parsed.family, want);
-            assert_eq!(parsed.reorder_tool_results, matches!(family, "qwen" | "glm5next" | "deepseekv41"));
+            assert_eq!(parsed.reorder_tool_results, matches!(family, "qwen" | "glm5next" | "deepseekv41" | "nemochonk"));
         }
     }
 

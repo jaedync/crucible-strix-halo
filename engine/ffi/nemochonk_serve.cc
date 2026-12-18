@@ -3,6 +3,7 @@
 #include "backend.h"
 #include "../model/nemochonk/schema.h"
 #include "../model/nemochonk/tree.h"
+#include "../model/nemochonk/vision_cache.h"
 #include "../runtime/batch_admission.h"
 #include "../serve/serve_line.h"
 #include "../serve/serve_settings.h"
@@ -73,7 +74,11 @@ Settings ParseArgs(const ServeConfig& config) {
       if (on != 0 && on != 1) throw std::runtime_error(flag + " must be 0 or 1");
       if (flag == "--slot-resume") session.slot_resume = on;
       else replay = on;
-    } else if (flag == "--vision" || flag == "--short-streams" || flag == "--short-ctx" ||
+    } else if (flag == "--vision") {
+      const int on = ServeNumber<int>(value);
+      if (on != 0 && on != 1) throw std::runtime_error("--vision must be 0 or 1");
+      load.vision = on != 0;
+    } else if (flag == "--short-streams" || flag == "--short-ctx" ||
                flag == "--slot-checkpoints") {
       if (ServeNumber<int>(value) != 0) throw std::runtime_error("NemoChonk supports only " + flag + " 0");
     } else {
@@ -103,7 +108,8 @@ std::string NemoReady(const EngineInfo& info, const SessionInfo& session) {
                      R"(,"layers":)" + std::to_string(info.layers);
   return R"({"event":"ready","protocol":"batch-v1","family":"nemochonk",)" + model +
          R"(,"context":)" + context + R"(,"streams":)" + std::to_string(session.slots) + R"(,"slot_contexts":[)" + contexts +
-         R"(],"prefill_rows":)" + rows + R"(,"ping":true,"cache_tail":false,"has_vision":false,)" + features +
+         R"(],"prefill_rows":)" + rows + R"(,"ping":true,"cache_tail":false,"has_vision":)" +
+         (info.has_vision ? "true," : "false,") + R"("constraint":1,)" + features +
          R"(,"line_bytes":)" + std::to_string(ServeLineBytes(info.context)) +
          R"(,"model":{"arch":"nemochonk",)" + model + R"(,"hidden":)" + std::to_string(info.hidden) + "}}";
 }
@@ -126,6 +132,31 @@ std::vector<int> Tokens(st::Scanner& s, size_t limit, int vocab) {
 // Only echo bounded field and operation names. Never put request values in an error.
 bool ProtocolName(std::string_view text) {
   return !text.empty() && text.size() <= 48 && text.find_first_not_of("abcdefghijklmnopqrstuvwxyz_0123456789") == text.npos;
+}
+
+ConstraintSpec ParseConstraintSpec(st::Scanner& s) {
+  ConstraintSpec spec;
+  std::set<std::string> fields;
+  s.Expect('{');
+  while (!s.Peek('}')) {
+    const auto k = s.Str();
+    if (!fields.insert(k).second) throw std::runtime_error("duplicate constraint field");
+    s.Expect(':');
+    if (k == "kind") spec.kind = s.Str();
+    else if (k == "spec") spec.spec = s.Str();
+    else if (k == "reasoning") {
+      const int v = RequestInt(s);
+      if (v != 0 && v != 1) throw std::runtime_error("constraint reasoning must be 0 or 1");
+      spec.reasoning = (v == 1);
+    } else {
+      throw std::runtime_error("unknown constraint field; check the serve protocol documentation");
+    }
+    s.Separator('}');
+  }
+  s.Expect('}');
+  if (spec.kind != "json_schema" && spec.kind != "json_object" && spec.kind != "structural_tag")
+    throw std::runtime_error("constraint kind must be json_schema, json_object or structural_tag");
+  return spec;
 }
 
 OpenRequest ParseRequest(std::string_view json, const EngineInfo& info) {
@@ -177,8 +208,19 @@ OpenRequest ParseRequest(std::string_view json, const EngineInfo& info) {
     else if (k == "mtp_prefix") draft.mtp_prefix = RequestInt(s);
     else if (k == "draft_adapt" || k == "draft_detail") {
       if (RequestInt(s) != 0) throw std::runtime_error("NemoChonk supports only " + k + " 0");
+    } else if (k == "top_logprobs") r.top_logprobs = RequestInt(s);
+    else if (k == "constraint") r.constraint = ParseConstraintSpec(s);
+    else if (k == "constraint_from") {
+      r.constraint_from = RequestInt(s);
+      if (r.constraint_from < 0)
+        throw std::runtime_error("constraint_from needs a constraint and must be inside the prompt");
     } else if (k == "rope") {
       if (s.Str() != "plain") throw std::runtime_error("NemoChonk does not support RoPE scaling");
+    } else if (k == "images") {
+      auto parsed = nemochonk::ParseImagesArray(s);
+      r.images.reserve(parsed.size());
+      for (auto& img : parsed)
+        r.images.push_back({img.offset, img.height, img.width, std::move(img.digest), std::move(img.path)});
     } else {
       throw std::runtime_error("unsupported request field" + (ProtocolName(k) ? ": " + k : std::string{}));
     }
@@ -208,6 +250,20 @@ OpenRequest ParseRequest(std::string_view json, const EngineInfo& info) {
                                   r.frequency_penalty, r.repetition_penalty, r.penalty_prompt};
   if (const auto error = options.Error(info.vocab); !error.empty()) throw std::runtime_error(error);
   if (r.penalty_prompt > int64_t(r.ids.size())) throw std::runtime_error("penalty_prompt exceeds prompt length");
+  if (r.top_logprobs < 0 || r.top_logprobs > kMaxTopLogprobs ||
+      (r.top_logprobs > 0 && (r.max_tokens != 1 || r.temperature != 0)))
+    throw std::runtime_error("top_logprobs must be 0 to 20 and needs max_tokens 1 and temperature 0");
+  if (r.top_logprobs > 0 && r.constraint)
+    throw std::runtime_error("constraint_scoring: a constrained request has no top_logprobs");
+  if (r.constraint_from >= 0 && (!r.constraint || size_t(r.constraint_from) > r.ids.size()))
+    throw std::runtime_error("constraint_from needs a constraint and must be inside the prompt");
+  if (!r.images.empty()) {
+    if (!info.has_vision) throw std::runtime_error("this engine runs without the vision tower; start serve with --vision 1");
+    std::vector<nemochonk::ImageInput> imgs;
+    imgs.reserve(r.images.size());
+    for (const auto& img : r.images) imgs.push_back({img.offset, img.height, img.width, img.digest, img.path});
+    nemochonk::ValidateImages(imgs, r.ids);
+  }
   return r;
 }
 
@@ -283,8 +339,21 @@ std::string EventLine(const Event& e, int context) {
   const auto lease = R"(,"request_id":)" + std::to_string(e.request_id) +
                      R"(,"slot_generation":)" + std::to_string(e.slot_generation);
   // Keep this spelling identical to sched/link.rs:plain_token in the Rust host.
-  if (e.kind == CRUCIBLE_EVENT_TOKEN)
-    return R"({"event":"token")" + lease + R"(,"id":)" + std::to_string(e.token) + "}";
+  if (e.kind == CRUCIBLE_EVENT_TOKEN) {
+    if (e.logprobs.empty())
+      return R"({"event":"token")" + lease + R"(,"id":)" + std::to_string(e.token) + "}";
+    std::ostringstream out;
+    out.imbue(std::locale::classic());
+    out << std::setprecision(9) << R"({"event":"token")" << lease << R"(,"id":)" << e.token << R"(,"logprobs":[)";
+    for (size_t i = 0; i < e.logprobs.size(); ++i) {
+      const double lp = static_cast<double>(e.logprobs[i].logprob);
+      const double safe_lp = std::isfinite(lp) ? lp : 0.0;
+      if (i) out << ',';
+      out << '[' << e.logprobs[i].id << ',' << safe_lp << ']';
+    }
+    out << "]}";
+    return std::move(out).str();
+  }
   if (e.kind == CRUCIBLE_EVENT_OPENED)
     return R"({"event":"opened")" + lease + R"(,"slot_context":)" + std::to_string(context) +
            R"(,"cached_tokens":)" + std::to_string(e.cached_tokens) + "}";
@@ -305,6 +374,9 @@ std::string EventLine(const Event& e, int context) {
   if (e.has_draft) {
     out << R"(,"draft_proposed":)" << e.draft_proposed << R"(,"draft_accepted":)" << e.draft_accepted
         << R"(,"spec_steps":)" << e.draft_steps;
+  }
+  if (e.constraint_counts) {
+    out << R"(,"constraint":)" << ConstraintCountsJson(*e.constraint_counts);
   }
   out << '}';
   return std::move(out).str();
@@ -477,7 +549,7 @@ class NemoServe final : public ServeBackend {
             (e.slot_context && e.slot_context != info_.context))
           throw Failure(CRUCIBLE_E_ENGINE, "invalid NemoChonk completion");
         out.done = true;
-      } else if (e.kind == CRUCIBLE_EVENT_ERROR && !out.count) {
+      } else if (e.kind == CRUCIBLE_EVENT_ERROR) {
         out.error = true;
       } else throw Failure(CRUCIBLE_E_ENGINE, "invalid NemoChonk output span");
     }

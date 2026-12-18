@@ -9,7 +9,7 @@ These documents are part of the public source tree.
 | [GLM5.md](GLM5.md) | GLM-5.3-Flash multimodal plugin build, EXL3 checkpoint setup, and measured v0.44.0 to v0.44.2 speeds on Radeon 8060S |
 | [DEEPSEEK_V41_DESIGN.md](DEEPSEEK_V41_DESIGN.md) | DeepSeek-V4.1-Flash standalone plugin architecture, EXL3 K-bit coverage, UMA budget, and release bundling |
 | [DEEPSEEK_V41_VISION.md](DEEPSEEK_V41_VISION.md) | DeepSeek-V4.1-Flash 32-layer vision tower, 3x3 aligner, and image-aware prefix caching |
-| [NEMOCHONK_DESIGN.md](NEMOCHONK_DESIGN.md) | NemoChonk-Nano-95B-A7B-Preview tensor layout, text inference contract, and `Q8_G64` / `CRUCIBLE_EXACT=1` execution modes |
+| [NEMOCHONK_DESIGN.md](NEMOCHONK_DESIGN.md) | NemoChonk-Nano-95B-A7B-Preview tensor layout, text and vision inference contract, structured output, and `Q8_G64` / `CRUCIBLE_EXACT=1` execution modes |
 | [WHY_CRUCIBLE.md](WHY_CRUCIBLE.md) | Five design choices: EXL3, KL gates, private ROCm runtime, unified memory, and runtime addons |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | The modules, the data flow, the exactness rules, serving, caches and speculative decoding |
 | [how-it-got-fast.md](how-it-got-fast.md) | Six ideas behind the speed, in plain words |

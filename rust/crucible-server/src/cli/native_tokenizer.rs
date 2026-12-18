@@ -8,7 +8,7 @@ use crate::error::{ApiError, Fail, Res};
 use crate::request::Request;
 use crate::sched::prefix_marks::{HeadTokenizer, PrefixMarks};
 use crate::traits::{RenderedPrompt, StreamState, Tokenizer};
-use crate::vision::{expand_pads, VisionFamily, DEEPSEEKV41_VISION, GLM5NEXT_VISION, HY4_VISION, QWEN_VISION};
+use crate::vision::{expand_pads, VisionFamily, DEEPSEEKV41_VISION, GLM5NEXT_VISION, HY4_VISION, NEMOCHONK_VISION, QWEN_VISION};
 use crucible_chat::content::{ContentEncoder, Restore};
 use crucible_chat::{inkling2, nemochonk};
 use crucible_chat::qwen4::{prepare_chat_inputs, template_effort, EncodeOptions, Qwen4ChatEncoder, Segment};
@@ -219,7 +219,7 @@ impl NativeTokenizer {
                 tool_ids: [nemochonk::TOOL_CALLS, nemochonk::EOS].map(|id| Some(i64::from(id))),
                 tool_seqs: [None, None],
                 turn_start: "[INST]",
-                vision: QWEN_VISION, // No image requests: --vision is rejected before startup.
+                vision: NEMOCHONK_VISION,
                 think_close: OnceLock::new(),
                 end_of_turn_cache: Mutex::new(HashMap::new()),
                 prefix_marks_state: PrefixMarks::new(),
@@ -729,7 +729,7 @@ impl Tokenizer for NativeTokenizer {
             // v15 generates its own channel markers.
             return matches!(
                 name,
-                "render_prompt" | "cache_prefix_tokens" | "think_end_id" | "tool_start_id" | "tool_end_id"
+                "render_prompt" | "encode_images" | "cache_prefix_tokens" | "think_end_id" | "tool_start_id" | "tool_end_id"
             );
         }
         // Inkling uses separate messages for reasoning and text. Injecting a Qwen

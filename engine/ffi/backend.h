@@ -32,6 +32,11 @@ class Failure : public std::runtime_error {
   int32_t status_;
 };
 
+struct RequestImage {
+  int offset = 0, height = 0, width = 0;
+  std::string digest, path;
+};
+
 struct LoadConfig {
   std::string checkpoint;
   int context = 0;
@@ -39,12 +44,14 @@ struct LoadConfig {
   int mtp_window = -1;
   // Backends that allocate the entire slot at load need the reserve before CreateSession.
   int host_reserve_mib = 8192;
+  bool vision = false;
 };
 
 struct EngineInfo {
   int vocab = 0, context = 0, prefill_rows = 0, eos = 0, layers = 0, hidden = 0;
   bool fake = false;
   bool ablate_request = false;
+  bool has_vision = false;
 };
 
 struct SessionConfig {
@@ -85,6 +92,7 @@ struct OpenRequest {
   int top_logprobs = 0;
   std::optional<ConstraintSpec> constraint;
   int constraint_from = -1;
+  std::vector<RequestImage> images;
 };
 
 struct Event {

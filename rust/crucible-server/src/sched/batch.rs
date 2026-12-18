@@ -334,18 +334,132 @@ impl Batch {
         self.shared.clock.monotonic()
     }
 
-    fn job_prefix_tokens(job: &SchedJob) -> Vec<i64> {
-        if let Some(prompt) = &job.payload.prompt {
-            return prompt.ids().iter().take(256).copied().collect();
+    fn image_token_key(digest: &str, height: i64, width: i64, token_idx: i64) -> i64 {
+        // Negative 31-bit content-dependent key matching Glm5NextImageTokenKey (never collides with vocab IDs >= 0).
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mix = |h: &mut u64, byte: u8| {
+            *h ^= u64::from(byte);
+            *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        };
+        for b in digest.bytes() {
+            mix(&mut h, b.to_ascii_lowercase());
         }
-        if let Some(Value::List(ids)) = job.payload.fields.get("ids") {
-            return ids.iter().take(256).filter_map(|v| int_of(Some(v))).collect();
+        for v in [height as u32, width as u32, token_idx as u32] {
+            for b in v.to_le_bytes() {
+                mix(&mut h, b);
+            }
         }
-        Vec::new()
+        h ^= h >> 29;
+        h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        h ^= h >> 32;
+        i64::from((0x8000_0000u32 | (h as u32 & 0x7FFF_FFFFu32)) as i32)
+    }
+
+    fn image_tail_key(offset: i64, height: i64, width: i64, digest: &str) -> i64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mix = |h: &mut u64, bytes: &[u8]| {
+            for &b in bytes {
+                *h ^= u64::from(b);
+                *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        };
+        mix(&mut h, b"I:");
+        mix(&mut h, &offset.to_le_bytes());
+        mix(&mut h, &height.to_le_bytes());
+        mix(&mut h, &width.to_le_bytes());
+        for b in digest.bytes() {
+            mix(&mut h, &[b.to_ascii_lowercase()]);
+        }
+        h ^= h >> 29;
+        h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        h ^= h >> 32;
+        i64::from((0x8000_0000u32 | (h as u32 & 0x7FFF_FFFFu32)) as i32)
+    }
+
+    fn parsed_image_spans(job: &SchedJob) -> Vec<(usize, i64, i64, &str)> {
+        let Some(Value::List(images)) = job.payload.fields.get("images") else {
+            return Vec::new();
+        };
+        if images.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(images.len());
+        for item in images {
+            let Some(offset) = int_of(item.get("offset")).filter(|&o| o >= 0) else {
+                continue;
+            };
+            let Some(digest) = item.get("digest").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let height = int_of(item.get("height")).unwrap_or(0);
+            let width = int_of(item.get("width")).unwrap_or(0);
+            out.push((offset as usize, height, width, digest));
+        }
+        out.sort_unstable_by_key(|s| s.0);
+        out
+    }
+
+    pub fn job_prefix_tokens(job: &SchedJob) -> Vec<i64> {
+        let mut prefix: Vec<i64> = if let Some(prompt) = &job.payload.prompt {
+            prompt.ids().iter().take(256).copied().collect()
+        } else if let Some(Value::List(ids)) = job.payload.fields.get("ids") {
+            ids.iter().take(256).filter_map(|v| int_of(Some(v))).collect()
+        } else {
+            return Vec::new();
+        };
+        let spans = Self::parsed_image_spans(job);
+        if spans.is_empty() {
+            return prefix;
+        }
+        let head_len = prefix.len();
+        let mut tail_added = 0usize;
+        for (idx, &(offset, height, width, digest)) in spans.iter().enumerate() {
+            if offset < head_len {
+                let pad_id = prefix[offset];
+                let next_start = spans.get(idx + 1).map_or(head_len, |n| n.0.min(head_len));
+                let is_nemochonk_span = pad_id == i64::from(crucible_chat::nemochonk::IMAGE)
+                    && height > 0
+                    && width > 0
+                    && height % 28 == 0
+                    && width % 28 == 0;
+                if is_nemochonk_span {
+                    // Tekken v15 encodes each image row as [IMG]*w + [IMG_BREAK] (12) and ends with [IMG_END] (13).
+                    let img = i64::from(crucible_chat::nemochonk::IMAGE);
+                    let img_break = i64::from(crucible_chat::nemochonk::IMAGE_BREAK);
+                    let img_end = i64::from(crucible_chat::nemochonk::IMAGE_END);
+                    let span_len =
+                        (height / 28).saturating_mul((width / 28).saturating_add(1)) as usize;
+                    let limit = next_start.min(offset.saturating_add(span_len));
+                    let mut k = 0usize;
+                    while offset + k < limit {
+                        let tok = prefix[offset + k];
+                        if tok != img && tok != img_break && tok != img_end {
+                            break;
+                        }
+                        prefix[offset + k] = Self::image_token_key(digest, height, width, k as i64);
+                        k += 1;
+                        if tok == img_end {
+                            break;
+                        }
+                    }
+                } else {
+                    let mut k = 0usize;
+                    while offset + k < next_start && prefix[offset + k] == pad_id {
+                        prefix[offset + k] = Self::image_token_key(digest, height, width, k as i64);
+                        k += 1;
+                    }
+                }
+            } else if head_len == 256 && tail_added < 16 {
+                prefix.push(Self::image_tail_key(offset as i64, height, width, digest));
+                tail_added += 1;
+            }
+        }
+        prefix
     }
 
     pub fn job_session_key(job: &SchedJob) -> u64 {
-        // FNV-1a over tenant, model overrides and the first 64 tokens. Keep the stock hash unchanged.
+        // FNV-1a over tenant, model overrides and the first 64 tokens (image-aware when images are present).
+        // Keep the stock hash unchanged for text-only requests.
         let mut h: u64 = 0xcbf29ce484222325;
         let mix = |h: &mut u64, bytes: &[u8]| {
             for &b in bytes {
@@ -368,7 +482,13 @@ impl Batch {
             }
         }
         let mut hashed_tokens = 0usize;
-        if let Some(prompt) = &job.payload.prompt {
+        let has_images = job.payload.fields.get("images").is_some_and(Value::truthy);
+        if has_images {
+            for tok in Self::job_prefix_tokens(job).into_iter().take(64) {
+                mix(&mut h, &tok.to_le_bytes());
+                hashed_tokens += 1;
+            }
+        } else if let Some(prompt) = &job.payload.prompt {
             for &tok in prompt.ids().iter().take(64) {
                 mix(&mut h, &tok.to_le_bytes());
                 hashed_tokens += 1;
