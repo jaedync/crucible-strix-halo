@@ -14,11 +14,19 @@ trap 'rm -rf "$tmpdir"' EXIT
 run_one() {
   local bin="$1" idx="$2"
   local log="$tmpdir/$idx.log"
+  local start="${EPOCHREALTIME}"
+  local rc=0
   if "$bin" >"$log" 2>&1; then
+    rc=0
+  else
+    rc=$?
+  fi
+  local end="${EPOCHREALTIME}"
+  printf '%s\t%s\t%s\n' "$bin" "$start" "$end" >"$tmpdir/$idx.time"
+  if [ "$rc" -eq 0 ]; then
     printf 'PASS %s\n' "$bin"
     return 0
   else
-    local rc=$?
     printf 'FAIL %s (exit %d)\n' "$bin" "$rc" >&2
     cat "$log" >&2
     return "$rc"
@@ -46,5 +54,34 @@ while [ "$active" -gt 0 ]; do
   fi
   active=$((active - 1))
 done
+
+if [ -n "${CPP_JUNIT_XML:-}" ]; then
+  python3 -I - "$tmpdir" "$CPP_JUNIT_XML" <<'PY'
+import glob
+import os
+import sys
+from xml.sax.saxutils import quoteattr
+
+tmpdir, out_path = sys.argv[1], sys.argv[2]
+rows = []
+for path in sorted(glob.glob(os.path.join(tmpdir, "*.time"))):
+    with open(path, encoding="utf-8") as fh:
+        parts = fh.read().strip().split("\t")
+    if len(parts) != 3:
+        continue
+    name, start, end = parts
+    elapsed = max(0.0, float(end) - float(start))
+    rows.append((name, elapsed))
+
+os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
+with open(out_path, "w", encoding="utf-8") as out:
+    out.write('<?xml version="1.0" encoding="UTF-8"?>\n')
+    out.write('<testsuite name="cpp-shard">\n')
+    for name, elapsed in sorted(rows):
+        q = quoteattr(name)
+        out.write(f'  <testcase name={q} file={q} time="{elapsed:.3f}"/>\n')
+    out.write('</testsuite>\n')
+PY
+fi
 
 exit "$status"

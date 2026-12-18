@@ -22,9 +22,46 @@ class CiWorkflowTests(unittest.TestCase):
             self.assertRegex(ref, r"^[^@]+@[0-9a-f]{40}$", f"unpinned action: {ref}")
         # Every job has an explicit timeout-minutes <= 15.
         timeouts = [int(m) for m in re.findall(r"timeout-minutes:\s+(\d+)", text)]
-        self.assertGreaterEqual(len(timeouts), 7)
+        self.assertGreaterEqual(len(timeouts), 12)
         for t in timeouts:
             self.assertLessEqual(t, 15, f"job timeout too high: {t}")
+
+    def test_workflow_rust_split_caches_and_gate(self):
+        text = WORKFLOW.read_text()
+        # Split Rust jobs run in parallel after plan; pytest-tests waits on rust-build only.
+        for job in ("rust-build:", "rust-clippy:", "rust-test:", "rust-asan:"):
+            self.assertIn(f"\n  {job}\n", text, f"missing split Rust job {job}")
+        self.assertIn("needs: [plan, cpp-constraint, rust-build]", text)
+        # Gate must require all split Rust jobs, C++ shards, pytest shards, and misc.
+        for req in ("CPP_CONSTRAINT", "CPP", "RUST_BUILD", "RUST_CLIPPY", "RUST_TEST", "RUST_ASAN", "TESTS", "MISC"):
+            self.assertIn(f'test "${req}" = success', text, f"tests-ok missing required check {req}")
+        # Cargo caches must include github.sha (no immutable Cargo.lock-only key) and save only on main.
+        cargo_keys = re.findall(r"key:\s+(cargo-[^\n]+)", text)
+        self.assertGreaterEqual(len(cargo_keys), 8)
+        for key in cargo_keys:
+            self.assertIn("${{ github.sha }}", key, f"immutable Cargo cache key: {key}")
+        # Every cache/save step must be gated to main (never pollute cache quota from PRs).
+        save_blocks = re.findall(r"-\s+name:[^\n]+\n(?:\s+if:\s+([^\n]+)\n)?\s+uses:\s+actions/cache/save@", text)
+        self.assertGreaterEqual(len(save_blocks), 8)
+        for cond in save_blocks:
+            self.assertTrue(cond, "actions/cache/save step missing if: guard")
+            self.assertIn("refs/heads/main", cond, f"cache/save not restricted to main: {cond}")
+
+    def test_workflow_shell_scripts_parse_cleanly(self):
+        text = WORKFLOW.read_text()
+        try:
+            import yaml
+        except ImportError:
+            self.skipTest("PyYAML not installed")
+        doc = yaml.safe_load(text)
+        self.assertIn("jobs", doc)
+        for job_name, job in doc["jobs"].items():
+            for idx, step in enumerate(job.get("steps", [])):
+                script = step.get("run")
+                if not script:
+                    continue
+                r = subprocess.run(["bash", "-n"], input=script, capture_output=True, text=True)
+                self.assertEqual(r.returncode, 0, f"bash -n failed in {job_name} step {idx}: {r.stderr}")
 
     def test_cpp_shard_union_covers_all_cpu_tests_without_duplicates(self):
         def make_list(target):
@@ -41,22 +78,22 @@ class CiWorkflowTests(unittest.TestCase):
         self.assertIn("build/tests/constraint_property_test", c_build)
         self.assertIn("build/tests/draft_vocab_test", nc_build)
 
-        # Verify ci.mjs shards packs 100% of nc_build across 4 shards with zero drops.
+        # Verify ci.mjs shards packs 100% of nc_build across 8 shards with zero drops.
         r = subprocess.run(
             ["node", str(CI_DIR / "ci.mjs"), "shards", "--timings", str(CI_DIR / "timings-cpp.json"),
-             "--count", "4", "--matrix"],
+             "--count", "8", "--matrix"],
             input="\n".join(nc_build) + "\n",
             cwd=ROOT, capture_output=True, text=True, check=True,
         )
         matrix = json.loads(r.stdout)["include"]
-        self.assertEqual(len(matrix), 4)
+        self.assertEqual(len(matrix), 8)
         packed = [f for row in matrix for f in row["files"]]
         self.assertEqual(len(packed), len(set(packed)))
         self.assertEqual(set(packed), set(nc_build))
 
     def test_pytest_shard_unions_cover_all_test_files(self):
         for folder, timings_name, count in (
-            ("tests", "timings-tests.json", 3),
+            ("tests", "timings-tests.json", 6),
         ):
             files = sorted(p.relative_to(ROOT).as_posix() for p in (ROOT / folder).glob("test_*.py"))
             r = subprocess.run(
@@ -173,6 +210,42 @@ class CiWorkflowTests(unittest.TestCase):
                 cwd=ROOT, capture_output=True, text=True,
             )
             self.assertEqual(r.returncode, 0, f"stdout={r.stdout}\nstderr={r.stderr}")
+
+    def test_run_cpp_shard_writes_junit_xml_parsed_by_ci_timings(self):
+        """CPP_JUNIT_XML records per-target wall seconds that ci.mjs timings parses into timings-cpp.json."""
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            a = t / "alpha_test"
+            b = t / "beta_test"
+            a.write_text("#!/usr/bin/env bash\nsleep 0.05\n")
+            b.write_text("#!/usr/bin/env bash\nexit 0\n")
+            a.chmod(0o755)
+            b.chmod(0o755)
+            xml_out = t / "report-cpp-1.xml"
+            timings_out = t / "timings-cpp.json"
+            env = {**os.environ, "CPP_JUNIT_XML": str(xml_out)}
+            r = subprocess.run(
+                ["bash", str(CI_DIR / "run_cpp_shard.sh"), "2", str(a), str(b)],
+                cwd=ROOT, env=env, capture_output=True, text=True,
+            )
+            self.assertEqual(r.returncode, 0, f"stdout={r.stdout}\nstderr={r.stderr}")
+            self.assertTrue(xml_out.is_file())
+            r2 = subprocess.run(
+                ["node", str(CI_DIR / "ci.mjs"), "timings", str(xml_out), "--out", str(timings_out)],
+                cwd=ROOT, capture_output=True, text=True, check=True,
+            )
+            data = json.loads(timings_out.read_text())
+            self.assertEqual(data["version"], 1)
+            self.assertIn(str(a), data["files"])
+            self.assertIn(str(b), data["files"])
+            self.assertGreaterEqual(data["files"][str(a)], 0.04)
+
+    def test_pre_push_check_script_is_executable_and_valid_bash(self):
+        script = ROOT / "tools/pre_push_check.sh"
+        self.assertTrue(script.is_file(), "missing tools/pre_push_check.sh")
+        self.assertTrue(os.access(script, os.X_OK), "tools/pre_push_check.sh must be executable")
+        r = subprocess.run(["bash", "-n", str(script)], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
 
 
 if __name__ == "__main__":
