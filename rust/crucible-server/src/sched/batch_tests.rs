@@ -583,6 +583,27 @@ fn nano_lookup_can_verify_more_rows_than_the_mtp_depth() {
 }
 
 #[test]
+fn nano_counts_only_single_slot_tree_siblings() {
+    for (streams, spec, limit) in [(1, 3, 4), (1, 4, 7), (1, 5, 8), (4, 5, 4), (8, 4, 4)] {
+        for rows in [limit, limit + 1] {
+            let mut s = scripted();
+            s.batch.shared.config_mut().model.arch = "nemochonk".into();
+            s.batch.streams = streams;
+            let request = job(&format!(r#"{{"ids":[1],"max_tokens":16,"spec":{spec}}}"#));
+            let mut entry = live(request.clone());
+            entry.generation = 1;
+            s.batch.active.insert(1, entry);
+            s.link.push([
+                token(1, 1, 3),
+                v(&format!(r#"{{"event":"batch_end","op":"spec_step","pass_rows":{rows}}}"#)),
+            ]);
+            let result = s.batch.command(d(r#"{"op":"spec_step","request_id":1}"#), None);
+            assert_eq!(result.is_ok(), rows == limit, "streams={streams} spec={spec} rows={rows}");
+        }
+    }
+}
+
+#[test]
 fn nano_lookup_respects_the_packed_target_capacity() {
     for rows in [32, 33, 64] {
         let mut s = scripted();
