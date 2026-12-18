@@ -157,11 +157,15 @@ void TestZeroUseAfterEvictAndCowPartialFork() {
   CHECK(pool.GetPageState(full_pid) == PageState::Active);
   CHECK(pool.GetPageState(partial_pid) == PageState::Active);
 
-  // Mutate Sequence 2 by appending 1 token -> must trigger CoW on partial_pid!
+  // Mutate Sequence 2 by appending 1 token -> must trigger CoW on partial_pid and report CowCopyDesc!
   const int32_t tok_a[1] = {9001};
   auto g2 = pool.AppendTokens(2, tok_a, clk);
   CHECK(g2.status == GrowStatus::Ok);
   CHECK(g2.cow_copies == 1);
+  CHECK(g2.cow_copy.has_value());
+  CHECK(g2.cow_copy->src_page_id == partial_pid);
+  CHECK(g2.cow_copy->dst_page_id == pool.GetPageTableView(2).page_ids[1]);
+  CHECK(g2.cow_copy->partial_len == 6);
   CHECK(pool.Stats().cow_copies == 1);
   CHECK(pool.GetPageTableView(1).page_ids[1] == partial_pid);
   CHECK(pool.GetPageTableView(2).page_ids[1] != partial_pid);
@@ -340,7 +344,7 @@ void TestSpillBudgetAndPoolSaturation() {
     sc.max_pending_bytes = 32 * kMiB;
     SpillBudget b(sc);
     SpillTicket t;
-    CHECK(b.TryEnqueue(kNemoPageBudgetBytes, 1.0, 1, 45.0, &t) == SpillDecision::DropRateLimited);
+    CHECK(b.TryEnqueue(kNemoPageBudgetBytes, 1.0, 1, 45.0, t) == SpillDecision::DropRateLimited);
     CHECK(!t.active);
     CHECK(b.Stats().drop_rate_limited == 1);
     CHECK(b.PendingPages() == 0);
@@ -359,16 +363,16 @@ void TestSpillBudgetAndPoolSaturation() {
     // 50,000,000 / 412,160 = 121.31 -> exactly 121 pages fit in initial burst, 122nd drops!
     for (int i = 0; i < 121; ++i) {
       SpillTicket t;
-      CHECK(b.TryEnqueue(kNemoPageBudgetBytes, 0.0, 1, 45.0, &t) == SpillDecision::Enqueue);
+      CHECK(b.TryEnqueue(kNemoPageBudgetBytes, 0.0, 1, 45.0, t) == SpillDecision::Enqueue);
       tickets.push_back(t);
     }
     SpillTicket overflow;
-    CHECK(b.TryEnqueue(kNemoPageBudgetBytes, 0.0, 1, 45.0, &overflow) == SpillDecision::DropRateLimited);
+    CHECK(b.TryEnqueue(kNemoPageBudgetBytes, 0.0, 1, 45.0, overflow) == SpillDecision::DropRateLimited);
     // Advance clock by 0.01 s -> +500,000 B refilled -> 1 more page fits!
     SpillTicket refilled;
-    CHECK(b.TryEnqueue(kNemoPageBudgetBytes, 0.01, 1, 45.0, &refilled) == SpillDecision::Enqueue);
-    b.Complete(refilled, true);
-    for (auto& t : tickets) b.Complete(t, true);
+    CHECK(b.TryEnqueue(kNemoPageBudgetBytes, 0.01, 1, 45.0, refilled) == SpillDecision::Enqueue);
+    CHECK(b.Complete(refilled, true));
+    for (auto& t : tickets) CHECK(b.Complete(t, true));
     CHECK(b.PendingPages() == 0);
     CHECK(b.Stats().completed == 122);
   }
@@ -383,16 +387,16 @@ void TestSpillBudgetAndPoolSaturation() {
     sc.max_pending_bytes = 16 * kMiB;
     SpillBudget b(sc);
     SpillTicket t1, t2, t3;
-    CHECK(b.TryEnqueue(kNemoPageBudgetBytes, 1.0, 10, 45.0, &t1) == SpillDecision::Enqueue);
-    CHECK(b.TryEnqueue(kNemoPageBudgetBytes, 1.0, 10, 45.0, &t2) == SpillDecision::Enqueue);
-    CHECK(b.TryEnqueue(kNemoPageBudgetBytes, 1.0, 10, 45.0, &t3) == SpillDecision::DropWriteCap);
+    CHECK(b.TryEnqueue(kNemoPageBudgetBytes, 1.0, 10, 45.0, t1) == SpillDecision::Enqueue);
+    CHECK(b.TryEnqueue(kNemoPageBudgetBytes, 1.0, 10, 45.0, t2) == SpillDecision::Enqueue);
+    CHECK(b.TryEnqueue(kNemoPageBudgetBytes, 1.0, 10, 45.0, t3) == SpillDecision::DropWriteCap);
     // Roll to day 11 while t1 is still in flight; completing t1 must not underflow day 11 counters!
-    CHECK(b.TryEnqueue(kNemoPageBudgetBytes, 2.0, 11, 45.0, &t3) == SpillDecision::Enqueue);
-    b.Complete(t1, true);
-    b.Complete(t2, false);
+    CHECK(b.TryEnqueue(kNemoPageBudgetBytes, 2.0, 11, 45.0, t3) == SpillDecision::Enqueue);
+    CHECK(b.Complete(t1, true));
+    CHECK(b.Complete(t2, false));
     CHECK(b.DayReservedBytes() == kNemoPageBudgetBytes);
     CHECK(b.DayWrittenBytes() == 0);
-    b.Complete(t3, true);
+    CHECK(b.Complete(t3, true));
     CHECK(b.DayReservedBytes() == 0);
     CHECK(b.DayWrittenBytes() == kNemoPageBudgetBytes);
     CHECK(b.PendingPages() == 0);
@@ -408,13 +412,13 @@ void TestSpillBudgetAndPoolSaturation() {
     sc.max_pending_bytes = 16 * kMiB;
     SpillBudget b(sc);
     SpillTicket t1, t2, t3;
-    CHECK(b.TryEnqueue(kNemoPageBudgetBytes, 1.0, 1, 45.0, &t1) == SpillDecision::Enqueue);
-    CHECK(b.TryEnqueue(kNemoPageBudgetBytes, 1.0, 1, 45.0, &t2) == SpillDecision::Enqueue);
-    CHECK(b.TryEnqueue(kNemoPageBudgetBytes, 1.0, 1, 45.0, &t3) == SpillDecision::DropQueueFull);
-    b.Complete(t1, true);
-    CHECK(b.TryEnqueue(kNemoPageBudgetBytes, 1.0, 1, 45.0, &t3) == SpillDecision::Enqueue);
-    b.Complete(t2, true);
-    b.Complete(t3, true);
+    CHECK(b.TryEnqueue(kNemoPageBudgetBytes, 1.0, 1, 45.0, t1) == SpillDecision::Enqueue);
+    CHECK(b.TryEnqueue(kNemoPageBudgetBytes, 1.0, 1, 45.0, t2) == SpillDecision::Enqueue);
+    CHECK(b.TryEnqueue(kNemoPageBudgetBytes, 1.0, 1, 45.0, t3) == SpillDecision::DropQueueFull);
+    CHECK(b.Complete(t1, true));
+    CHECK(b.TryEnqueue(kNemoPageBudgetBytes, 1.0, 1, 45.0, t3) == SpillDecision::Enqueue);
+    CHECK(b.Complete(t2, true));
+    CHECK(b.Complete(t3, true));
   }
 
   // 5e. NVMe thermal gate (< 73.0 C, fails closed on >= 73.0 C or NaN).
@@ -424,16 +428,17 @@ void TestSpillBudgetAndPoolSaturation() {
     sc.max_nvme_temp_c = 73.0;
     SpillBudget b(sc);
     SpillTicket t;
-    CHECK(b.TryEnqueue(kNemoPageBudgetBytes, 1.0, 1, 73.0, &t) == SpillDecision::DropThermal);
-    CHECK(b.TryEnqueue(kNemoPageBudgetBytes, 1.0, 1, 78.5, &t) == SpillDecision::DropThermal);
-    CHECK(b.TryEnqueue(kNemoPageBudgetBytes, 1.0, 1, std::numeric_limits<double>::quiet_NaN(), &t) ==
+    CHECK(b.TryEnqueue(kNemoPageBudgetBytes, 1.0, 1, 73.0, t) == SpillDecision::DropThermal);
+    CHECK(b.TryEnqueue(kNemoPageBudgetBytes, 1.0, 1, 78.5, t) == SpillDecision::DropThermal);
+    CHECK(b.TryEnqueue(kNemoPageBudgetBytes, 1.0, 1, std::numeric_limits<double>::quiet_NaN(), t) ==
           SpillDecision::DropThermal);
     CHECK(b.Stats().drop_thermal == 3);
-    CHECK(b.TryEnqueue(kNemoPageBudgetBytes, 1.0, 1, 72.9, &t) == SpillDecision::Enqueue);
-    b.Complete(t, true);
+    CHECK(b.TryEnqueue(kNemoPageBudgetBytes, 1.0, 1, 72.9, t) == SpillDecision::Enqueue);
+    CHECK(b.Complete(t, true));
   }
 
-  // 5f. End-to-end pool progress under every saturation mode (0 MB/s, daily cap, queue full, thermal >= 73 C).
+  // 5f. End-to-end pool progress under every background spill saturation mode
+  // (0 MB/s, daily cap, queue full, thermal >= 73 C).
   for (int mode = 0; mode < 4; ++mode) {
     KvPagePoolConfig cfg;
     cfg.total_pages = 8;
@@ -450,14 +455,19 @@ void TestSpillBudgetAndPoolSaturation() {
     FifoAdmissionController ctrl(pool);
     PoolClock clk{1.0, 1, temp};
 
-    // Run 30 back-to-back 4-page sequences (total 120 pages > 8 pool pages) with zero spill completions
-    // in modes 0/1/3 (all drops happen in O(1)) and normal spill completions in mode 2.
+    // Run 30 back-to-back 4-page sequences with explicit background eviction attempting async spills
+    // after each completion; saturated guards drop in O(1) while active requests make 100% progress.
     for (uint64_t i = 1; i <= 30; ++i) {
       auto prompt = MakeTokens(static_cast<int32_t>(i * 1000), 256);  // 4 pages
       auto res = ctrl.Submit({i, kLocalTenant, prompt, {}, 0}, clk);
       CHECK(res.status == AdmitStatus::Admitted);
       CHECK(ctrl.CompleteSequence(i, clk).empty());
+      while (pool.ColdLeafCount() > 0) {
+        pool.EvictOneColdLeaf(clk, /*allow_spill=*/true);
+      }
       if (mode == 2) {
+        auto drained = pool.DrainEnqueuedSpills();
+        CHECK(drained.size() == pool.Counts().spilling_pages);
         for (int32_t pid : pool.SpillingPageIds()) ctrl.CompleteSpill(pid, true, clk);
       }
       ctrl.CheckInvariants();
@@ -660,18 +670,204 @@ void TestSelfPrefixNonEvictionAndEdgeCases() {
   sc.max_rate_bytes_per_sec = 10ULL << 20;
   sc.burst_bytes = 2 * kNemoPageBudgetBytes;
   SpillBudget budget(sc);
-  SpillTicket t;
-  CHECK(budget.TryEnqueue(kNemoPageBudgetBytes, 100.0, 1, 50.0, &t) == SpillDecision::Enqueue);
-  CHECK(budget.TryEnqueue(kNemoPageBudgetBytes, 50.0, 1, 50.0, nullptr) == SpillDecision::Enqueue);
-  CHECK(budget.TryEnqueue(kNemoPageBudgetBytes, std::numeric_limits<double>::quiet_NaN(), 1, 50.0, nullptr) ==
+  SpillTicket t1, t2, t3;
+  CHECK(budget.TryEnqueue(kNemoPageBudgetBytes, 100.0, 1, 50.0, t1) == SpillDecision::Enqueue);
+  CHECK(budget.TryEnqueue(kNemoPageBudgetBytes, 50.0, 1, 50.0, t2) == SpillDecision::Enqueue);
+  CHECK(budget.TryEnqueue(kNemoPageBudgetBytes, std::numeric_limits<double>::quiet_NaN(), 1, 50.0, t3) ==
         SpillDecision::DropRateLimited);
-  budget.Complete(t, true);
-  budget.Complete(t, true);  // idempotent second call must not underflow
+  CHECK(budget.Complete(t1, true));
+  CHECK(!budget.Complete(t1, true));  // idempotent second call must not underflow
   CHECK(budget.Stats().completed == 1);
   CHECK(budget.PendingPages() == 1);
+  CHECK(budget.Complete(t2, true));
+  CHECK(budget.PendingPages() == 0);
 }
 
-// 9. Randomized adversarial state-machine fuzzer (>= 60,000 steps across 6 seeds).
+// 9. Explicit regression tests for adversarial review findings H1, H2, H3, H4, M1, M2, and L1-L5.
+void TestReviewRegressionsH1ToH4AndM1M2() {
+  // H1 regression: 100-page cold cache + 1-page request must evict ONLY 1 cold page directly to Free
+  // (spilling_pages == 0, cold_cached_pages == 99), and a second 1-page request admits immediately!
+  {
+    KvPagePoolConfig cfg;
+    cfg.total_pages = 100;
+    cfg.spill.daily_write_cap_bytes = 100ULL << 30;
+    cfg.spill.max_rate_bytes_per_sec = 1000ULL << 20;
+    cfg.spill.burst_bytes = 1000ULL << 20;
+    cfg.spill.max_pending_pages = 256;
+    cfg.spill.max_pending_bytes = 128ULL << 20;
+    KvPagePool pool(cfg);
+    FifoAdmissionController ctrl(pool);
+    PoolClock clk{1.0, 1, 45.0};
+
+    // Fill all 100 pages as ColdCached (with a GDP checkpoint attached on the leaf for M1 check).
+    auto cold_100 = MakeTokens(1000, 100 * kKvPageTokens);
+    CHECK(ctrl.Submit({1, kLocalTenant, cold_100, {}, 0}, clk).status == AdmitStatus::Admitted);
+    CHECK(pool.AttachGdpCheckpoint(1, 99, 9901));
+    CHECK(ctrl.CompleteSequence(1, clk).empty());
+    CHECK(pool.Counts().cold_cached_pages == 100);
+    CHECK(pool.Counts().free_pages == 0);
+    CHECK(pool.Counts().spilling_pages == 0);
+
+    // Submit a 1-page request: must evict ONLY 1 cold leaf directly to Free, zero spills!
+    auto req_a = MakeTokens(90000, kKvPageTokens);
+    auto ra = ctrl.Submit({2, kLocalTenant, req_a, {}, 0}, clk);
+    CHECK(ra.status == AdmitStatus::Admitted);
+    CHECK(pool.Counts().spilling_pages == 0);
+    CHECK(pool.Counts().cold_cached_pages == 99);
+    CHECK(pool.Counts().active_unique_pages == 1);
+
+    // M1 check: GDP checkpoint detached inside AllocateUrgentPages was NOT discarded!
+    auto evicted_gdps = pool.DrainEvictedGdpCheckpoints();
+    CHECK(evicted_gdps.size() == 1 && evicted_gdps[0].checkpoint_id == 9901);
+    CHECK(pool.DrainEvictedGdpCheckpoints().empty());
+
+    // Second 1-page request must also admit immediately (proving cold cache was not wiped into Spilling).
+    auto req_b = MakeTokens(95000, kKvPageTokens);
+    auto rb = ctrl.Submit({3, kLocalTenant, req_b, {}, 0}, clk);
+    CHECK(rb.status == AdmitStatus::Admitted);
+    CHECK(pool.Counts().spilling_pages == 0);
+    CHECK(pool.Counts().cold_cached_pages == 98);
+    CHECK(pool.Counts().active_unique_pages == 2);
+    ctrl.CheckInvariants();
+  }
+
+  // H2 regression: oscillating/backward day_id (10 -> 9 -> 10 -> 0) must NEVER reset daily wear cap!
+  {
+    SpillBudgetConfig sc;
+    sc.daily_write_cap_bytes = 2 * kNemoPageBudgetBytes;
+    sc.max_rate_bytes_per_sec = 1000ULL << 20;
+    sc.burst_bytes = 1000ULL << 20;
+    sc.max_pending_pages = 16;
+    sc.max_pending_bytes = 16ULL << 20;
+    SpillBudget b(sc);
+    SpillTicket t1, t2, t3;
+    CHECK(b.TryEnqueue(kNemoPageBudgetBytes, 1.0, 10, 45.0, t1) == SpillDecision::Enqueue);
+    CHECK(b.TryEnqueue(kNemoPageBudgetBytes, 1.1, 10, 45.0, t2) == SpillDecision::Enqueue);
+    CHECK(b.Complete(t1, true));
+    CHECK(b.Complete(t2, true));
+    CHECK(b.DayWrittenBytes() == 2 * kNemoPageBudgetBytes);
+
+    // Oscillate day_id backward (9, 0) and back to 10: every spill must still be refused as DropWriteCap!
+    CHECK(b.TryEnqueue(kNemoPageBudgetBytes, 1.2, 9, 45.0, t3) == SpillDecision::DropWriteCap);
+    CHECK(b.TryEnqueue(kNemoPageBudgetBytes, 1.3, 10, 45.0, t3) == SpillDecision::DropWriteCap);
+    CHECK(b.TryEnqueue(kNemoPageBudgetBytes, 1.4, 0, 45.0, t3) == SpillDecision::DropWriteCap);
+    CHECK(b.CurrentDayId() == 10);
+    CHECK(b.DayWrittenBytes() == 2 * kNemoPageBudgetBytes);
+
+    // Monotonic advance to day 11 resets daily cap cleanly.
+    CHECK(b.TryEnqueue(kNemoPageBudgetBytes, 1.5, 11, 45.0, t3) == SpillDecision::Enqueue);
+    CHECK(b.CurrentDayId() == 11);
+    CHECK(b.Complete(t3, true));
+    CHECK(b.DayWrittenBytes() == kNemoPageBudgetBytes);
+  }
+
+  // H3 regression: duplicate copy, fabricated ticket, tampered bytes, and cross-budget ticket.
+  {
+    SpillBudgetConfig sc;
+    sc.daily_write_cap_bytes = 100ULL << 30;
+    sc.max_rate_bytes_per_sec = 1000ULL << 20;
+    sc.burst_bytes = 1000ULL << 20;
+    sc.max_pending_pages = 16;
+    sc.max_pending_bytes = 16ULL << 20;
+    SpillBudget b1(sc), b2(sc);
+
+    SpillTicket t1;
+    CHECK(b1.TryEnqueue(kNemoPageBudgetBytes, 1.0, 1, 45.0, t1) == SpillDecision::Enqueue);
+    SpillTicket t1_copy = t1;
+
+    // Cross-budget ticket must be rejected by b2 without corrupting b1 or t1!
+    CHECK(!b2.Complete(t1, true));
+    CHECK(t1.active);
+    CHECK(b1.PendingPages() == 1 && b2.PendingPages() == 0);
+
+    // Fabricated ticket must be rejected without mutating counters.
+    SpillTicket forged{999999, t1.budget_id, kNemoPageBudgetBytes, 1, true};
+    CHECK(!b1.Complete(forged, true));
+    CHECK(b1.PendingPages() == 1 && b1.Stats().completed == 0);
+
+    // Tampering with ticket.bytes before Complete must still use the authoritative enqueued byte count.
+    t1.bytes = kNemoPageBudgetBytes * 99;
+    CHECK(b1.Complete(t1, true));
+    CHECK(b1.PendingPages() == 0);
+    CHECK(b1.PendingBytes() == 0);
+    CHECK(b1.DayWrittenBytes() == kNemoPageBudgetBytes);
+    CHECK(b1.Stats().completed == 1);
+
+    // Completing the copied ticket must be rejected with zero double-counting or underflow!
+    CHECK(!b1.Complete(t1_copy, true));
+    CHECK(b1.PendingPages() == 0);
+    CHECK(b1.DayWrittenBytes() == kNemoPageBudgetBytes);
+    CHECK(b1.Stats().completed == 1);
+  }
+
+  // H4 regression: ForkSequence must fail while a FIFO head waits, preventing indefinite starvation.
+  {
+    KvPagePoolConfig cfg;
+    cfg.total_pages = 10;
+    cfg.spill.daily_write_cap_bytes = 0;
+    KvPagePool pool(cfg);
+    FifoAdmissionController ctrl(pool);
+    PoolClock clk{1.0, 1, 45.0};
+
+    // Active R1 holds 6 pages (4 free remain).
+    auto p1 = MakeTokens(100, 6 * kKvPageTokens);
+    CHECK(ctrl.Submit({1, kLocalTenant, p1, {}, 0}, clk).status == AdmitStatus::Admitted);
+
+    // Large R2 needs 8 pages -> queues at FIFO head.
+    auto p2 = MakeTokens(2000, 8 * kKvPageTokens);
+    CHECK(ctrl.Submit({2, kLocalTenant, p2, {}, 0}, clk).status == AdmitStatus::Queued);
+    CHECK(ctrl.FrontRequestId() == 2);
+
+    // Forking R1 while R2 waits at the FIFO head MUST be refused!
+    CHECK(!ctrl.ForkSequence(1, 3));
+    CHECK(!pool.HasSequence(3));
+    ctrl.CheckInvariants();
+
+    // Once R1 completes and R2 is admitted (queue empty), forking R2 succeeds again.
+    auto adm = ctrl.CompleteSequence(1, clk);
+    CHECK(adm.size() == 1 && adm[0] == 2);
+    CHECK(ctrl.QueueSize() == 0);
+    CHECK(ctrl.ForkSequence(2, 4));
+    CHECK(pool.HasSequence(4));
+    ctrl.CheckInvariants();
+  }
+
+  // M2 & L1/L3 regression: seq_id == 0 rejected; empty/inverted image spans ignored; total_pages > INT32_MAX rejected.
+  {
+    KvPagePoolConfig cfg;
+    cfg.total_pages = 4;
+    KvPagePool pool(cfg);
+    PoolClock clk{1.0, 1, 45.0};
+    auto tok = MakeTokens(1, kKvPageTokens);
+    CHECK(!pool.OpenSequence(0, kLocalTenant, tok, {}, clk, 1));
+    CHECK(pool.OpenSequence(1, kLocalTenant, tok, {}, clk, 1));
+    CHECK(!pool.ForkSequence(1, 0, 2));
+    CHECK(!pool.ForkSequence(0, 2, 2));
+
+    // L3: empty (offset == end) and inverted (end < offset) image spans must match text-only digest.
+    const std::vector<ImageSpanDesc> bogus = {
+        {10, 10, 28, 28, MakeDigest(0xAA)},
+        {30, 20, 28, 28, MakeDigest(0xBB)},
+    };
+    CHECK(ComputeBlockImageDigest(bogus, 0, kKvPageTokens) == BlockDigest{});
+
+    // L1: PagesForTokens wrap-safety on near-SIZE_MAX input and constructor guard on total_pages > INT32_MAX.
+    CHECK(KvPagePool::PagesForTokens(std::numeric_limits<size_t>::max()) ==
+          (std::numeric_limits<size_t>::max() - 1) / kKvPageTokens + 1);
+    bool threw = false;
+    try {
+      KvPagePoolConfig bad;
+      bad.total_pages = static_cast<uint32_t>(std::numeric_limits<int32_t>::max()) + 1u;
+      KvPagePool invalid_pool(bad);
+      (void)invalid_pool;
+    } catch (const std::invalid_argument&) {
+      threw = true;
+    }
+    CHECK(threw);
+  }
+}
+
+// 10. Randomized adversarial state-machine fuzzer (>= 60,000 steps across 6 seeds).
 void TestRandomizedStateMachineFuzzer() {
   constexpr int kSeeds = 6;
   constexpr int kStepsPerSeed = 10000;  // 60,000 total steps!
@@ -892,7 +1088,8 @@ int main() {
   TestStrictFifoAndAntiStarvation();
   TestDeadlockFreedom16ConcurrentGrowingSequences();
   TestSelfPrefixNonEvictionAndEdgeCases();
+  TestReviewRegressionsH1ToH4AndM1M2();
   TestRandomizedStateMachineFuzzer();
-  std::printf("PASS kv_page_pool_test all 9 suites\n");
+  std::printf("PASS kv_page_pool_test all 10 suites\n");
   return 0;
 }

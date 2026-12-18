@@ -107,8 +107,12 @@ inline void HashLittleEndian32(Sha256& sha, uint32_t value) {
   sha.Update(bytes, sizeof(bytes));
 }
 
-// Computes the content digest over every image span overlapping [block_start, block_start + block_len).
-// Returns all-zero digest for text-only blocks.
+inline uint64_t KvSaturatingAdd(uint64_t a, uint64_t b) noexcept {
+  return a > std::numeric_limits<uint64_t>::max() - b ? std::numeric_limits<uint64_t>::max() : a + b;
+}
+
+// Computes the content digest over every valid image span overlapping [block_start, block_start + block_len).
+// Ignores empty or inverted spans (end <= offset) and returns all-zero digest for text-only blocks.
 inline BlockDigest ComputeBlockImageDigest(std::span<const ImageSpanDesc> images, size_t block_start,
                                            size_t block_len) {
   if (images.empty() || block_len == 0) return {};
@@ -118,7 +122,7 @@ inline BlockDigest ComputeBlockImageDigest(std::span<const ImageSpanDesc> images
   static constexpr char kTag[] = "crucible-kv-block-img-v1";
   Sha256 sha;
   for (const auto& img : images) {
-    if (img.end <= start || img.offset >= end) continue;
+    if (img.end <= img.offset || img.end <= start || img.offset >= end) continue;
     if (!any) {
       sha.Update(reinterpret_cast<const uint8_t*>(kTag), sizeof(kTag) - 1);
       any = true;
@@ -258,10 +262,26 @@ enum class GrowStatus : uint8_t {
   UnknownSequence = 4,
 };
 
+struct CowCopyDesc {
+  int32_t src_page_id = kInvalidPageId;
+  int32_t dst_page_id = kInvalidPageId;
+  uint32_t partial_len = 0;
+
+  bool operator==(const CowCopyDesc&) const = default;
+};
+
+struct EnqueuedSpillDesc {
+  int32_t page_id = kInvalidPageId;
+  PageKey key{};
+
+  bool operator==(const EnqueuedSpillDesc&) const = default;
+};
+
 struct GrowResult {
   GrowStatus status = GrowStatus::Ok;
   uint32_t cow_copies = 0;
   uint32_t allocated_pages = 0;
+  std::optional<CowCopyDesc> cow_copy;
   std::vector<uint64_t> preempted_request_ids;
 };
 
@@ -293,8 +313,9 @@ class KvPagePool {
   };
 
   explicit KvPagePool(KvPagePoolConfig config) : config_(config), spill_budget_(config.spill) {
-    if (config_.total_pages == 0) {
-      throw std::invalid_argument("KvPagePool requires at least one page");
+    if (config_.total_pages == 0 ||
+        config_.total_pages > static_cast<uint32_t>(std::numeric_limits<int32_t>::max())) {
+      throw std::invalid_argument("KvPagePool total_pages must be in [1, INT32_MAX]");
     }
     pages_.resize(config_.total_pages);
     free_list_.reserve(config_.total_pages);
@@ -341,6 +362,20 @@ class KvPagePool {
     for (const auto& [page_id, _] : spilling_) ids.push_back(page_id);
     std::sort(ids.begin(), ids.end());
     return ids;
+  }
+
+  // Drains GDP checkpoints detached by eviction or release so Phase 2B can reclaim their banks.
+  std::vector<GdpCheckpointMeta> DrainEvictedGdpCheckpoints() {
+    std::vector<GdpCheckpointMeta> out;
+    out.swap(evicted_gdp_checkpoints_);
+    return out;
+  }
+
+  // Drains newly enqueued SSD spill descriptors so Phase 2B's async writer can persist them.
+  std::vector<EnqueuedSpillDesc> DrainEnqueuedSpills() {
+    std::vector<EnqueuedSpillDesc> out;
+    out.swap(enqueued_spills_);
+    return out;
   }
 
   // Computes the longest exact prefix-tree match and exact page allocation requirement without mutating state.
@@ -393,7 +428,11 @@ class KvPagePool {
   bool OpenSequence(uint64_t seq_id, const StateTenant& tenant, std::span<const int32_t> tokens,
                     std::span<const ImageSpanDesc> images, PoolClock clock, uint64_t admit_order,
                     AdmitResult* out_result = nullptr) {
-    if (tokens.empty() || sequences_.contains(seq_id)) return false;
+    if (seq_id == 0 || tokens.empty() ||
+        tokens.size() > static_cast<size_t>(std::numeric_limits<int32_t>::max()) ||
+        sequences_.contains(seq_id)) {
+      return false;
+    }
     const PrefixPlan plan = PlanPrefix(tenant, tokens, images);
     if (!CanAdmitPlan(plan)) return false;
 
@@ -473,7 +512,7 @@ class KvPagePool {
 
   // Zero-copy fork of an active sequence (shares all full and partial pages; CoW triggers on first write).
   bool ForkSequence(uint64_t src_seq_id, uint64_t dst_seq_id, uint64_t admit_order) {
-    if (sequences_.contains(dst_seq_id)) return false;
+    if (src_seq_id == 0 || dst_seq_id == 0 || sequences_.contains(dst_seq_id)) return false;
     if (config_.max_active_sequences > 0 && sequences_.size() >= config_.max_active_sequences) return false;
     const auto it = sequences_.find(src_seq_id);
     if (it == sequences_.end()) return false;
@@ -524,6 +563,11 @@ class KvPagePool {
     }
 
     ActiveSequence& seq = it->second;
+    const size_t max_tokens = static_cast<size_t>(std::numeric_limits<int32_t>::max());
+    if (new_tokens.size() > max_tokens - seq.tokens.size()) {
+      res.status = GrowStatus::ExceedsPoolCapacity;
+      return res;
+    }
     const size_t final_pages = PagesForTokens(seq.tokens.size() + new_tokens.size());
     if (final_pages > counts_.total_pages) {
       res.status = GrowStatus::ExceedsPoolCapacity;
@@ -563,6 +607,7 @@ class KvPagePool {
         ++stats_.cow_copies;
         ++res.cow_copies;
         ++res.allocated_pages;
+        res.cow_copy = CowCopyDesc{old_tail_id, cow_page, seq.partial_tokens};
       }
 
       const int32_t tail_id = seq.page_ids.back();
@@ -636,7 +681,7 @@ class KvPagePool {
         static_cast<uint32_t>((logical_full_page_index + 1) * kKvPageTokens),
         bytes,
     };
-    gdp_checkpoint_bytes_ += bytes;
+    gdp_checkpoint_bytes_ = KvSaturatingAdd(gdp_checkpoint_bytes_, bytes);
     ++stats_.gdp_checkpoints_attached;
     return true;
   }
@@ -762,7 +807,7 @@ class KvPagePool {
 
     SpillTicket ticket;
     const SpillDecision decision =
-        spill_budget_.TryEnqueue(config_.page_bytes, clock.now_s, clock.day_id, clock.nvme_temp_c, &ticket);
+        spill_budget_.TryEnqueue(config_.page_bytes, clock.now_s, clock.day_id, clock.nvme_temp_c, ticket);
     out.spill_decision = decision;
 
     if (decision == SpillDecision::Enqueue) {
@@ -770,6 +815,7 @@ class KvPagePool {
       --counts_.cold_cached_pages;
       ++counts_.spilling_pages;
       spilling_.emplace(page_id, SpillingEntry{key, ticket});
+      enqueued_spills_.push_back(EnqueuedSpillDesc{page_id, key});
       ++stats_.spills_enqueued;
     } else {
       TransitionColdToFree(page_id);
@@ -812,7 +858,7 @@ class KvPagePool {
     std::vector<uint32_t> computed_refs(counts_.total_pages, 0);
 
     for (const auto& [seq_id, seq] : sequences_) {
-      if (seq.request_id != seq_id || seq.tokens.empty()) {
+      if (seq_id == 0 || seq.request_id != seq_id || seq.tokens.empty()) {
         throw std::logic_error("active sequence metadata corrupted");
       }
       const size_t expected_pages = PagesForTokens(seq.tokens.size());
@@ -945,7 +991,7 @@ class KvPagePool {
       }
       if (n.gdp_checkpoint.has_value()) {
         ++gdp_count;
-        gdp_bytes += n.gdp_checkpoint->bytes;
+        gdp_bytes = KvSaturatingAdd(gdp_bytes, n.gdp_checkpoint->bytes);
       }
       const bool should_be_leaf = (p.state == PageState::ColdCached && n.children.empty());
       if (should_be_leaf) {
@@ -980,7 +1026,7 @@ class KvPagePool {
   }
 
   static constexpr size_t PagesForTokens(size_t token_count) noexcept {
-    return token_count == 0 ? 0 : (token_count + kKvPageTokens - 1) / kKvPageTokens;
+    return token_count == 0 ? 0 : (token_count - 1) / kKvPageTokens + 1;
   }
 
  private:
@@ -1064,8 +1110,8 @@ class KvPagePool {
 
   void PinTreeNodeActive(uint32_t node_id, bool promote) noexcept {
     TreeNode& node = nodes_[node_id];
-    if (promote) PromoteNode(node_id);
     RemoveFromEvictionList(node_id);
+    if (promote) PromoteNode(node_id);
     PageDesc& page = pages_[static_cast<size_t>(node.page_id)];
     if (page.state == PageState::ColdCached) {
       page.state = PageState::Active;
@@ -1148,10 +1194,14 @@ class KvPagePool {
     std::optional<GdpCheckpointMeta> evicted_gdp = node.gdp_checkpoint;
     if (evicted_gdp.has_value()) {
       --gdp_checkpoint_count_;
-      gdp_checkpoint_bytes_ -= evicted_gdp->bytes;
+      gdp_checkpoint_bytes_ =
+          gdp_checkpoint_bytes_ >= evicted_gdp->bytes ? gdp_checkpoint_bytes_ - evicted_gdp->bytes : 0;
+      evicted_gdp_checkpoints_.push_back(*evicted_gdp);
       ++stats_.gdp_checkpoints_evicted;
     }
-    hash_index_.erase(node.key);
+    if (auto it = hash_index_.find(node.key); it != hash_index_.end() && it->second == node_id) {
+      hash_index_.erase(it);
+    }
     node.alive = false;
     node.gdp_checkpoint.reset();
     node.children.clear();
@@ -1212,16 +1262,14 @@ class KvPagePool {
     }
   }
 
-  // Allocates `count` physical pages for an active sequence. Spills surplus cold leaves through SpillBudget
-  // while guaranteeing that urgent pages drop directly to Free so active requests never wait on SSD I/O.
+  // Allocates `count` physical pages for an active sequence. Urgent demand allocation evicts only
+  // the exact deficit directly from ColdCached to Free (never draining unrelated cold pages into
+  // Spilling); async SSD spills run through explicit background EvictOneColdLeaf(clock, true).
   std::vector<int32_t> AllocateUrgentPages(uint32_t count, PoolClock clock) {
     std::vector<int32_t> out;
     out.reserve(count);
     while (counts_.free_pages < count && ColdLeafCount() > 0) {
-      const uint32_t deficit = count - counts_.free_pages;
-      // Only send a cold leaf to async spill if enough other cold pages remain to satisfy `deficit` now.
-      const bool allow_spill = counts_.cold_cached_pages > deficit;
-      EvictOneColdLeaf(clock, allow_spill);
+      EvictOneColdLeaf(clock, /*allow_spill=*/false);
     }
     if (counts_.free_pages < count) return out;
     for (uint32_t i = 0; i < count; ++i) {
@@ -1247,6 +1295,7 @@ class KvPagePool {
   std::vector<PageDesc> pages_;
   std::vector<int32_t> free_list_;
   std::unordered_map<int32_t, SpillingEntry> spilling_;
+  std::vector<EnqueuedSpillDesc> enqueued_spills_;
 
   std::vector<TreeNode> nodes_;
   std::vector<uint32_t> free_node_slots_;
@@ -1255,6 +1304,7 @@ class KvPagePool {
   std::list<uint32_t> protected_leaves_;
   size_t gdp_checkpoint_count_ = 0;
   uint64_t gdp_checkpoint_bytes_ = 0;
+  std::vector<GdpCheckpointMeta> evicted_gdp_checkpoints_;
 
   std::unordered_map<uint64_t, ActiveSequence> sequences_;
 };
@@ -1284,6 +1334,10 @@ class FifoAdmissionController {
     if (request.request_id == 0 || pool_.HasSequence(request.request_id) ||
         queued_ids_.contains(request.request_id)) {
       res.status = AdmitStatus::RejectedDuplicate;
+      return res;
+    }
+    if (request.prompt_tokens.size() > static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
+      res.status = AdmitStatus::RejectedExceedsPool;
       return res;
     }
     const size_t prompt_pages = KvPagePool::PagesForTokens(request.prompt_tokens.size());
@@ -1379,8 +1433,11 @@ class FifoAdmissionController {
   }
 
   // Zero-copy fork of an active sequence registered with the controller's arrival order.
+  // Refuses forks while any request waits in the FIFO queue so forks cannot starve the FIFO head.
   bool ForkSequence(uint64_t src_request_id, uint64_t dst_request_id) {
-    if (dst_request_id == 0 || pool_.HasSequence(dst_request_id) || queued_ids_.contains(dst_request_id)) {
+    if (!queue_.empty()) return false;
+    if (src_request_id == 0 || dst_request_id == 0 || pool_.HasSequence(dst_request_id) ||
+        queued_ids_.contains(dst_request_id)) {
       return false;
     }
     const uint64_t order = ++next_arrival_order_;

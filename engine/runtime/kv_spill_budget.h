@@ -3,9 +3,11 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <unordered_map>
 
 namespace crucible {
 
@@ -44,6 +46,8 @@ struct SpillBudgetConfig {
 };
 
 struct SpillTicket {
+  uint64_t ticket_id = 0;
+  uint64_t budget_id = 0;
   uint64_t bytes = 0;
   uint64_t day_id = 0;
   bool active = false;
@@ -62,16 +66,18 @@ struct SpillBudgetStats {
 
 class SpillBudget {
  public:
-  explicit SpillBudget(SpillBudgetConfig config = {}) : config_(config) {
+  explicit SpillBudget(SpillBudgetConfig config = {})
+      : config_(config), budget_id_(NextBudgetId()) {
     burst_cap_ = EffectiveBurst(config_);
     tokens_ = static_cast<double>(burst_cap_);
   }
 
   // Decides in O(1) whether an evicted cold page of `bytes` may enter the async SSD spill queue.
   // Saturated or over-budget pages return a Drop* decision immediately without blocking.
+  // Requires a SpillTicket reference so callers cannot leak pending slots by omitting the ticket.
   SpillDecision TryEnqueue(uint64_t bytes, double now_s, uint64_t day_id, double nvme_temp_c,
-                           SpillTicket* ticket_out = nullptr) noexcept {
-    if (ticket_out) *ticket_out = {};
+                           SpillTicket& ticket_out) {
+    ticket_out = {};
     AdvanceClock(now_s);
     RollDay(day_id);
 
@@ -108,49 +114,74 @@ class SpillBudget {
       return SpillDecision::DropRateLimited;
     }
 
+    const uint64_t ticket_id = next_ticket_id_++;
+    const uint64_t recorded_day = current_day_id_;
+    active_tickets_.emplace(ticket_id, ActiveTicket{bytes, recorded_day});
+
     tokens_ = std::max(0.0, tokens_ - need);
     ++pending_pages_;
     pending_bytes_ += bytes;
     day_reserved_bytes_ += bytes;
     ++stats_.enqueued;
 
-    if (ticket_out) {
-      ticket_out->bytes = bytes;
-      ticket_out->day_id = day_id;
-      ticket_out->active = true;
-    }
+    ticket_out.ticket_id = ticket_id;
+    ticket_out.budget_id = budget_id_;
+    ticket_out.bytes = bytes;
+    ticket_out.day_id = recorded_day;
+    ticket_out.active = true;
     return SpillDecision::Enqueue;
   }
 
-  // Finalizes an in-flight async spill ticket in O(1). Safe against duplicate calls.
-  void Complete(SpillTicket& ticket, bool succeeded) noexcept {
-    if (!ticket.active) return;
+  // Finalizes an in-flight async spill ticket in O(1).
+  // Rejects copied, already-completed, fabricated, or cross-budget tickets without mutating state.
+  bool Complete(SpillTicket& ticket, bool succeeded) noexcept {
+    if (!ticket.active || ticket.budget_id != budget_id_) return false;
+    const auto it = active_tickets_.find(ticket.ticket_id);
+    if (it == active_tickets_.end()) {
+      ticket.active = false;
+      return false;
+    }
+    const ActiveTicket record = it->second;
+    active_tickets_.erase(it);
     ticket.active = false;
+
     if (pending_pages_ > 0) --pending_pages_;
-    pending_bytes_ = pending_bytes_ >= ticket.bytes ? pending_bytes_ - ticket.bytes : 0;
-    if (has_day_ && ticket.day_id == current_day_id_) {
-      day_reserved_bytes_ = day_reserved_bytes_ >= ticket.bytes ? day_reserved_bytes_ - ticket.bytes : 0;
+    pending_bytes_ = pending_bytes_ >= record.bytes ? pending_bytes_ - record.bytes : 0;
+    if (has_day_ && record.day_id == current_day_id_) {
+      day_reserved_bytes_ = day_reserved_bytes_ >= record.bytes ? day_reserved_bytes_ - record.bytes : 0;
       if (succeeded) {
-        day_written_bytes_ = SaturatingAdd(day_written_bytes_, ticket.bytes);
+        day_written_bytes_ = SaturatingAdd(day_written_bytes_, record.bytes);
       }
     }
     if (succeeded) {
       ++stats_.completed;
-      stats_.total_bytes_written = SaturatingAdd(stats_.total_bytes_written, ticket.bytes);
+      stats_.total_bytes_written = SaturatingAdd(stats_.total_bytes_written, record.bytes);
     } else {
       ++stats_.failed;
     }
+    return true;
   }
 
   uint32_t PendingPages() const noexcept { return pending_pages_; }
   uint64_t PendingBytes() const noexcept { return pending_bytes_; }
   uint64_t DayWrittenBytes() const noexcept { return day_written_bytes_; }
   uint64_t DayReservedBytes() const noexcept { return day_reserved_bytes_; }
+  uint64_t CurrentDayId() const noexcept { return current_day_id_; }
   double AvailableTokens() const noexcept { return tokens_; }
   const SpillBudgetConfig& Config() const noexcept { return config_; }
   const SpillBudgetStats& Stats() const noexcept { return stats_; }
 
  private:
+  struct ActiveTicket {
+    uint64_t bytes = 0;
+    uint64_t day_id = 0;
+  };
+
+  static uint64_t NextBudgetId() noexcept {
+    static std::atomic<uint64_t> counter{1};
+    return counter.fetch_add(1, std::memory_order_relaxed);
+  }
+
   static uint64_t EffectiveBurst(const SpillBudgetConfig& cfg) noexcept {
     if (cfg.max_rate_bytes_per_sec == 0) return 0;
     return cfg.burst_bytes > 0 ? cfg.burst_bytes : cfg.max_rate_bytes_per_sec;
@@ -183,20 +214,22 @@ class SpillBudget {
     tokens_ = std::min(static_cast<double>(burst_cap_), tokens_ + refill);
   }
 
+  // Only advance the calendar day monotonically forward so clock/DST step-backs cannot reset wear caps.
   void RollDay(uint64_t day_id) noexcept {
     if (!has_day_) {
       has_day_ = true;
       current_day_id_ = day_id;
       return;
     }
-    if (day_id != current_day_id_) {
-      current_day_id_ = day_id;
-      day_written_bytes_ = 0;
-      day_reserved_bytes_ = 0;
-    }
+    if (day_id <= current_day_id_) return;
+    current_day_id_ = day_id;
+    day_written_bytes_ = 0;
+    day_reserved_bytes_ = 0;
   }
 
   SpillBudgetConfig config_{};
+  uint64_t budget_id_ = 0;
+  uint64_t next_ticket_id_ = 1;
   uint64_t burst_cap_ = 0;
   double tokens_ = 0.0;
   double last_time_s_ = 0.0;
@@ -207,6 +240,7 @@ class SpillBudget {
   uint64_t day_reserved_bytes_ = 0;
   uint32_t pending_pages_ = 0;
   uint64_t pending_bytes_ = 0;
+  std::unordered_map<uint64_t, ActiveTicket> active_tickets_;
   SpillBudgetStats stats_{};
 };
 
