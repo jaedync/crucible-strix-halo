@@ -36,6 +36,8 @@ __device__ __forceinline__ U32x4 Prepared(const float* x) {
 struct PanelExpert {
   const uint8_t* weight;
   const uint8_t* scale;
+  const uint16_t* activation;
+  int slots, base;
   __device__ __forceinline__ void Store(PanelStage& stage,int t,size_t offset) const {
     U32x4 raw;
     __builtin_memcpy(&raw,weight+offset/2,sizeof(raw));
@@ -61,26 +63,40 @@ template<class Weight> struct PanelDense {
   }
 };
 
+// A nonnegative BF16 input already fits the group's E4M3 range. Adding a
+// power of two places its ULP at the E4M3 quantum, including the fixed
+// subnormal step scale/512. Scale up first to normalize tiny BF16 inputs.
+__device__ __forceinline__ uint16_t RoundActivated(uint16_t raw,int biased) {
+  const float x=format::Expand(raw);
+  const int exponent=int(__float_as_uint(x*65536.f)>>23)-16;
+  const int floor=(biased ? biased : -1)-6;
+  const float bias=__uint_as_float(unsigned(max(exponent,floor)+20)<<23);
+  return __float_as_uint(__fadd_rn(x,bias)-bias)>>16;
+}
+
+// W1 rounds its accumulator before the clamp. Compute the exact device
+// result once per BF16 input instead of evaluating tanh for every route.
+constexpr int kActivationCount=1<<16;
+static __global__ void InitActivation(uint16_t* table) {
+  const int i=blockIdx.x*256+threadIdx.x;
+  table[i]=format::Bfloat(format::ClampedSquare(format::Expand(i)));
+}
+
 // Each half-wave owns one activation group in two 16-column fragments.
 // Apply the same power-of-two rounding as InputKernel before the W2 read.
-__device__ __forceinline__ void StoreActivated(uint16_t* dst,float a,float b) {
-  auto activate=[](float v) {
-    const float z=format::ClampedSquare(format::Expand(format::Bfloat(v)));
-    return uint16_t(__float_as_uint(z)>>16);
-  };
-  const uint16_t x=activate(a), y=activate(b);
+__device__ __forceinline__ void StoreActivated(uint16_t* dst,float a,float b,const uint16_t* activation) {
+  const uint16_t x=activation[format::Bfloat(a)], y=activation[format::Bfloat(b)];
   int peak=max(int(x),int(y));
 #pragma unroll
   for (int d=8;d;d/=2) peak=max(peak,__shfl_xor(peak,d,16));
   const int biased=max(0,(peak>>7)-8+((peak&127)>96));
-  const float scale=format::Scale(biased);
-  dst[0]=peak ? format::Prepare(x,scale) : 0;
-  dst[16]=peak ? format::Prepare(y,scale) : 0;
+  dst[0]=RoundActivated(x,biased);
+  dst[16]=RoundActivated(y,biased);
 }
 
-template<int M,int K,bool Round=false,bool Full=false,class Weight,class Output>
+template<int M,int K,bool Round=false,bool Full=false,class Weight,class Output,class Input>
 __device__ __forceinline__ void PanelBody(PanelStage* stages,Weight weight, const int* perm,
-                                         const float* x,Output* y,int span,int n,int k,int stride,bool activate) {
+                                         const Input* x,Output* y,int span,int n,int k,int stride,bool activate) {
   constexpr bool routed=K!=0;
   constexpr int threads=routed ? 128 : 256;
   constexpr int groups=routed ? M/16 : 4;
@@ -88,7 +104,9 @@ __device__ __forceinline__ void PanelBody(PanelStage* stages,Weight weight, cons
   const int t=threadIdx.x, first=blockIdx.x*128, lane=t&31;
   const int r0=(t/128)*64, c0=((t/32)&3)*32+(lane&15);
   const int col=Full ? first+t/2 : min(first+(routed ? t : t/2),n-1);
-  const float* src[loads];
+  constexpr bool packed=std::is_same_v<Input,uint16_t>;
+  static_assert(!packed || (Full && !routed));
+  const Input* src[loads];
 #pragma unroll
   for (int i=0;i<loads;++i) {
     int r=(t+i*threads)/4;
@@ -106,7 +124,10 @@ __device__ __forceinline__ void PanelBody(PanelStage* stages,Weight weight, cons
 #pragma unroll
     for (int i=0;i<loads;++i) {
       const int r=(t+i*threads)/4;
-      if (r<M) stage.a[t&3][r]=Prepared(src[i]+j);
+      if constexpr (packed) {
+        const auto* tile=reinterpret_cast<const U32x4*>(x+j*128);
+        stage.a[2*i+t/128][t%128]=tile[i*threads+t];
+      } else if (r<M) stage.a[t&3][r]=Prepared(src[i]+j);
     }
     PanelSync();
 #pragma unroll
@@ -126,7 +147,11 @@ __device__ __forceinline__ void PanelBody(PanelStage* stages,Weight weight, cons
     if (!Full && r>=span) continue;
     const int out=routed ? perm[r] : r;
     if constexpr (std::is_same_v<Output,uint16_t>) {
-      StoreActivated(y+size_t(out)*stride+first+c0,acc[i/8][0][i%8],acc[i/8][1][i%8]);
+      // W2 consumes the same grouped rows in 64-column strips. Leave them
+      // in route order until its final scatter to avoid random gathers.
+      const int col=first+c0;
+      const int offset=(col/kStrip*weight.slots+weight.base+r)*kStrip+col%kStrip;
+      StoreActivated(y+offset,acc[i/8][0][i%8],acc[i/8][1][i%8],weight.activation);
       continue;
     }
 #pragma unroll
@@ -157,19 +182,21 @@ __host__ __device__ inline int PanelSpan(const Tile* tiles,int i,int bound) {
 
 template<int K,class Output>
 __global__ void __launch_bounds__(128) ExpertPanelKernel(ExpertTable table,const Tile* tiles,
-    const int* perm,const float* x,Output* y,bool activate) {
+    const int* perm,const float* x,Output* y,bool activate,const uint16_t* activation,int slots) {
   Tile tile=tiles[blockIdx.y];
   tile.span=PanelSpan(tiles,blockIdx.y,gridDim.y);
   if (!tile.span) return;
   constexpr int n=K==768 ? 4096 : 768;
   perm+=tile.first;
   if (tile.expert==kExperts) {
-    for (int i=0;i<tile.span;++i) y[size_t(perm[i])*n+blockIdx.x*128+threadIdx.x]=0;
+    // W2 writes zeros for padding and never reads its intermediates.
+    if constexpr (std::is_same_v<Output,float>)
+      for (int i=0;i<tile.span;++i) y[size_t(perm[i])*n+blockIdx.x*128+threadIdx.x]=0;
     return;
   }
   __shared__ PanelStage stages[2];
   const int index=tile.expert+(K==768 ? 0 : 2*kExperts);
-  PanelExpert w{table[index],table[index+kExperts]};
+  PanelExpert w{table[index],table[index+kExperts],activation,slots,tile.first};
   if (tile.span<=16) PanelBody<16,K>(stages,w,perm,x,y,tile.span,n,K,n,activate);
   else if (tile.span<=64) PanelBody<64,K>(stages,w,perm,x,y,tile.span,n,K,n,activate);
   else PanelBody<80,K>(stages,w,perm,x,y,tile.span,n,K,n,activate);
@@ -188,8 +215,8 @@ __global__ void __launch_bounds__(256) DensePanelKernel(Weight weight,const floa
 inline hipError_t ExpertPanel(ExpertTable table,const Tile* tiles,const int* perm,int slots,
                              const float* x,float* y,bool down,bool activate,hipStream_t stream) {
   const dim3 grid((down ? 768 : 4096)/128,TileBound(slots));
-  if (down) linear::ExpertPanelKernel<4096><<<grid,128,0,stream>>>(table,tiles,perm,x,y,false);
-  else linear::ExpertPanelKernel<768><<<grid,128,0,stream>>>(table,tiles,perm,x,y,activate);
+  if (down) linear::ExpertPanelKernel<4096><<<grid,128,0,stream>>>(table,tiles,perm,x,y,false,nullptr,slots);
+  else linear::ExpertPanelKernel<768><<<grid,128,0,stream>>>(table,tiles,perm,x,y,activate,nullptr,slots);
   return hipGetLastError();
 }
 

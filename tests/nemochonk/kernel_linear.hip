@@ -110,22 +110,30 @@ static void Experts(bool down, int rows, bool real, bool prefill) {
     NK_CHECK(ExpertPanel(dt.ptr,groups.ptr,perm.ptr,slots,dx.ptr,dy.ptr,down,false,nullptr));
     assert(std::memcmp(dy.Get().data(),tiled.data(),tiled.size()*sizeof(float))==0);
     if (!down) {
-      Buffer<uint16_t> packed(dy.n);
+      Buffer<uint16_t> packed(dy.n), table(linear::kActivationCount);
+      linear::InitActivation<<<linear::kActivationCount/256,256>>>(table.ptr);
+      NK_CHECK(hipGetLastError());
       NK_CHECK(ExpertPanel(dt.ptr,groups.ptr,perm.ptr,slots,dx.ptr,dy.ptr,false,true,nullptr));
       NK_CHECK(PrepareInput(dy.ptr,dy.ptr,dy.n,true,nullptr));
       const dim3 grid(n/128,TileBound(slots));
-      linear::ExpertPanelKernel<768><<<grid,128>>>(dt.ptr,groups.ptr,perm.ptr,dx.ptr,packed.ptr,true);
+      linear::ExpertPanelKernel<768><<<grid,128>>>(dt.ptr,groups.ptr,perm.ptr,dx.ptr,packed.ptr,true,table.ptr,slots);
       NK_CHECK(hipGetLastError());
       const auto prepared=dy.Get();
       const auto compact=packed.Get();
-      for (size_t i=0;i<dy.n;++i) assert(format::Expand(compact[i])==prepared[i]);
+      auto order=perm.Get();
+      for (int i=0;i<slots;++i)
+        for (int j=0;j<n;++j)
+          assert(format::Expand(compact[(j/64*slots+i)*64+j%64])==prepared[order[i]*n+j]);
     } else {
       std::vector<uint16_t> packed(x.size());
-      std::transform(x.begin(),x.end(),packed.begin(),format::Bfloat);
+      auto order=perm.Get();
+      for (int i=0;i<slots;++i)
+        for (int j=0;j<k;++j)
+          packed[(j/64*slots+i)*64+j%64]=format::Bfloat(x[order[i]*k+j]);
       Buffer<uint16_t> src(packed);
       NK_CHECK(hipMemset(dy.ptr,0xff,dy.n*sizeof(float)));
       const dim3 grid(n/64,TileBound(slots));
-      linear::TiledKernel<4096,true><<<grid,linear::kNemoThreads>>>(dt.ptr,groups.ptr,perm.ptr,src.ptr,dy.ptr,false);
+      linear::TiledKernel<4096,true><<<grid,linear::kNemoThreads>>>(dt.ptr,groups.ptr,perm.ptr,src.ptr,dy.ptr,false,slots);
       NK_CHECK(hipGetLastError());
       assert(std::memcmp(dy.Get().data(),tiled.data(),tiled.size()*sizeof(float))==0);
     }
@@ -418,7 +426,21 @@ static void PrepareTest() {
   assert(bad.Get()[0]);
 }
 
+// Every nonnegative finite BF16 up to the activation cap, with each
+// attainable group scale. Exercise ties and E4M3 subnormals on the device.
+__global__ void CheckRounding(int* failures) {
+  int raw=blockIdx.x*256+threadIdx.x, biased=blockIdx.y;
+  if (raw>0x4380) return;
+  float scale=format::Scale(biased);
+  if (format::Expand(raw)>448.f*scale) return;
+  if (linear::RoundActivated(raw,biased)!=format::Prepare(raw,scale)) atomicAdd(failures,1);
+}
+
 int main(int argc, char** argv) {
+  Buffer<int> failures(std::vector<int>{0});
+  CheckRounding<<<dim3(68,128),256>>>(failures.ptr);
+  NK_CHECK(hipGetLastError());
+  assert(!failures.Get()[0]);
   bool real = argc==2 && std::string(argv[1])=="--native";
   HeadOrder();
   ExactOrder();

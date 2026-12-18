@@ -79,12 +79,50 @@ template<bool Panel> struct Q8G64Prefill {
 
 // The 3072-wide projections have no partial column tiles. Use a compile-time
 // K so the strip address and the row pitch stay outside the WMMA loop.
-template<bool Round,bool Full>
-__global__ void __launch_bounds__(256) Panel3072(Matrix a,const float* x,float* y,int rows) {
+template<bool Round,bool Full,class Input>
+__global__ void __launch_bounds__(256) Panel3072(Matrix a,const Input* x,float* y,int rows) {
   __shared__ linear::PanelStage stages[2];
   const int first=blockIdx.y*128;
   linear::PanelBody<128,0,Round,Full>(stages,linear::PanelDense<Q8G64Prefill<true>>{{a}},nullptr,
       x+first*3072,y+first*a.n,min(rows-first,128),a.n,3072,a.n,false);
+}
+
+// Each 128-row strip reuses the same activations across 144 GDP output
+// tiles. Match the LDS plane order so every wave reads a contiguous strip.
+template<int K,bool Prepare,bool Activate>
+__global__ void PackPanel(const float* x,uint16_t* dst) {
+  const unsigned tid=blockIdx.x*256+threadIdx.x;
+  const unsigned i=Prepare ? tid/8 : tid;
+  const unsigned row=i/(K/8), col=i%(K/8);
+  const unsigned offset=(row/128*(K/8)+col)*128+row%128;
+  if constexpr (Prepare) dst[offset*8+tid%8]=linear::InputValue<Activate>(x,tid,true);
+  else reinterpret_cast<U32x4*>(dst)[offset]=linear::Prepared(x+i*8);
+}
+
+template<int K>
+__global__ void __launch_bounds__(256) PackedDense(Matrix a,const uint16_t* x,float* y) {
+  __shared__ linear::PanelStage stages[2];
+  const int first=blockIdx.y*128;
+  linear::PanelBody<128,0,true,true>(stages,linear::PanelDense<Q8G64Prefill<false>>{{a}},nullptr,
+      x+first*K,y+first*a.n,128,a.n,K,a.n,false);
+}
+
+template<bool Prepare=false,bool Activate=false>
+inline hipError_t ProjectPanel(Matrix a,const float* x,float* y,int rows,uint16_t* packed) {
+  if (a.n%128 || rows<=0 || rows%128) return hipErrorInvalidValue;
+  auto launch=[&]<int K>() {
+    PackPanel<K,Prepare,Activate><<<rows*K/(Prepare ? 256 : 2048),256>>>(x,packed);
+    auto status=hipGetLastError();
+    if (status!=hipSuccess) return status;
+    dim3 grid(a.n/128,rows/128);
+    if constexpr (K==3072) Panel3072<true,true><<<grid,256>>>(a,packed,y,rows);
+    else PackedDense<K><<<grid,256>>>(a,packed,y);
+    return hipGetLastError();
+  };
+  if (a.panel && a.k==3072) return launch.template operator()<3072>();
+  if (!a.panel && a.k==4096) return launch.template operator()<4096>();
+  if (!a.panel && a.k==linear::kMaxDenseK) return launch.template operator()<linear::kMaxDenseK>();
+  return hipErrorInvalidValue;
 }
 
 // A wave computes one output column for every verify row. Scale each

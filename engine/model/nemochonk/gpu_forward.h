@@ -35,6 +35,7 @@ struct Scratch {
   int perm[kTop*kChunk], ordinal[kTop*kChunk];
   k::Tile tiles[kTop*kChunk];  // At most one descriptor per route.
   int tokens[kChunk];
+  uint16_t activation[k::linear::kActivationCount];
   float maxima[kMaxVerify*kCandidates];
   int winners[kMaxVerify*kCandidates], winner, target[kMaxVerify];
 };
@@ -95,9 +96,12 @@ inline int Winner(Scratch* a, const float* logits) {
   return result;
 }
 
-__global__ void EmbedRows(float* dst, const uint16_t* table, const int* ids, int streams) {
+template<class Storage>
+__global__ void EmbedRows(Storage* dst, const uint16_t* table, const int* ids, int streams) {
   int row = blockIdx.y, col = blockIdx.x*256+threadIdx.x;
-  float val = UnpackBf(table[ids[row]*kWidth+col]);
+  Storage val;
+  if constexpr (std::is_same_v<Storage,uint16_t>) val=table[ids[row]*kWidth+col];
+  else val=UnpackBf(table[ids[row]*kWidth+col]);
   for (int s=0;s<streams;++s) dst[(row*streams+s)*kWidth+col]=val;
 }
 
@@ -141,10 +145,10 @@ inline void Experts(Scratch* a, k::ExpertTable table, const int* ids, float* dow
     auto* packed=reinterpret_cast<uint16_t*>(mid);
     const int bound=k::TileBound(slots);
     k::linear::ExpertPanelKernel<kLatent><<<dim3(kInner/128,bound),128>>>(
-        table,a->tiles,a->perm,down,packed,true);
+        table,a->tiles,a->perm,down,packed,true,a->activation,slots);
     HIP_OK(hipGetLastError());
     k::linear::TiledKernel<kInner,true,true><<<dim3(kLatent/64,bound),k::linear::kNemoThreads>>>(
-        table,a->tiles,a->perm,packed,out,false);
+        table,a->tiles,a->perm,packed,out,false,slots);
     HIP_OK(hipGetLastError());
     return;
   }

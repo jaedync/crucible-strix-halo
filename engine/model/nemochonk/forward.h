@@ -25,7 +25,11 @@ struct Workspace {
   // Only one branch uses a slot at a time on the default stream. Readout
   // replaces the last shortcut. Teacher forcing keeps that hidden row live
   // until it copies the next anchor, but does not use the target streams.
-  union { float streams[kChunk*3*kWidth]; float residual[kChunk*kWidth]; };
+  union {
+    float streams[kChunk*3*kWidth];
+    uint16_t packed_streams[kChunk*3*kWidth];
+    float residual[kChunk*kWidth];
+  };
   union { float shortcut[kChunk*kWidth]; float hidden[kChunk*kWidth]; };
   float x[kChunk*kWidth], update[kChunk*kWidth], anchor[kWidth], feedback[kWidth];
   union { float heads[kChunk*4096]; float routed[kChunk*kWidth]; float temp[kChunk*kWidth]; };
@@ -78,6 +82,10 @@ class Network final : public Model {
 #ifdef __HIPCC__
         snapshot_(gpu::kSnapshots), cap_(capacity) {
     for (int i=0;i<=kDsa;++i) kv_[i].Allocate(cap_,i==kDsa);
+    if (!exact_) {
+      kernels::linear::InitActivation<<<kernels::linear::kActivationCount/256,256>>>(a_->gpu.activation);
+      CheckLaunch();
+    }
 #else
         snapshot_(kBank), scratch_(dsa_scratch_bytes(capacity)), cap_(capacity) {
     for (int i=0;i<=kDsa;++i) kv_[i].Allocate(dsa_row_bytes(i==kDsa)*cap_);
@@ -115,7 +123,10 @@ class Network final : public Model {
     Require(m > 0 && m <= PassRows() && pos >= 0 && pos <= cap_-m && rows >= 0 && rows <= std::min(m,4),
             "invalid target span");
 #ifdef __HIPCC__
-    Embed(a_->streams,tokens,3);
+    if (!exact_ && m>gpu::kMaxVerify) {
+      Buffer::Upload(a_->gpu.tokens,tokens.data(),tokens.size_bytes());
+      gpu::EmbedRows<<<dim3(kWidth/256,m),256>>>(a_->packed_streams,plan_.embedding,a_->gpu.tokens,3);
+    } else Embed(a_->streams,tokens,3);
 #else
     for (int r=0;r<m;++r) Ops::Embed(a_->streams + r*3*kWidth,Embedding(tokens[r]),3);
 #endif
@@ -284,7 +295,9 @@ class Network final : public Model {
     }
     kernels::WideRead second{};
     if (shortcut.read) second = {shortcut.read,shortcut.norm,a_->shortcut};
-    HIP_OK(kernels::LaunchWideResidual(nullptr,m,a_->streams,{r.read,r.norm,y},second,write,true));
+    if (!exact_ && m>gpu::kMaxVerify)
+      HIP_OK(kernels::LaunchWideResidual(nullptr,m,a_->packed_streams,{r.read,r.norm,y},second,write,true));
+    else HIP_OK(kernels::LaunchWideResidual(nullptr,m,a_->streams,{r.read,r.norm,y},second,write,true));
   }
 #else
   void Wide(float* y, WideWeights r, int m) {
@@ -307,14 +320,20 @@ class Network final : public Model {
       // GDP and MoE run on separate layers. Reuse the two expert buffers
       // for the contiguous Q/K/V/gate and decay/beta projections.
       static_assert(kTop*kInner/2>=kernels::kGdpInput && kExperts>=kernels::kGdpLogits);
-      HIP_OK(kernels::g64::Project<true>(w.input,a_->x,a_->expert_mid,m));
+      if (m%128==0) {
+        auto* packed=reinterpret_cast<uint16_t*>(a_->gpu.prepared);
+        HIP_OK(kernels::g64::ProjectPanel(w.input,a_->x,a_->expert_mid,m,packed));
+      } else HIP_OK(kernels::g64::Project<true>(w.input,a_->x,a_->expert_mid,m));
       HIP_OK(kernels::g64::Project<true>(w.logits,a_->x,a_->routing,m));
       io={a_->expert_mid,a_->routing,a_->heads,kernels::kGdpInput,kernels::kGdpLogits,kernels::kGdpOutput,true};
     }
     const auto state = gpu::State(state_.Data(),layer,false);
     if (verifying_)
       HIP_OK(kernels::LaunchGdpDecode(nullptr,m,w.params,io,state,gpu::State(snapshot_.Data(),layer,true)));
-    else HIP_OK(kernels::LaunchGdpPrefill(nullptr,m,w.params,io,state));
+    else if (!exact_ && m>=128) {
+      static_assert(kernels::kGdpWorkFloats<=kChunk*kDenseWidth);
+      HIP_OK(kernels::LaunchGdpParallel(nullptr,m,w.params,io,state,a_->gpu.prepared));
+    } else HIP_OK(kernels::LaunchGdpPrefill(nullptr,m,w.params,io,state));
 #else
     Bf(a_->q,a_->x,w.q,m,3072);
     Bf(a_->k,a_->x,w.k,m,9216);
@@ -356,6 +375,14 @@ class Network final : public Model {
     Mx(a_->update,Prepare(a_->heads,m*4096),w.out,m);
   }
   void Dense(const DenseWeights& w, int m) {
+#ifdef __HIPCC__
+    if (!exact_ && m%128==0) {
+      auto* packed=reinterpret_cast<uint16_t*>(a_->gpu.prepared);
+      HIP_OK(kernels::g64::ProjectPanel<true>(w.w1.q8,a_->x,a_->mid,m,packed));
+      HIP_OK((kernels::g64::ProjectPanel<true,true>(w.w2.q8,a_->mid,a_->update,m,packed)));
+      return;
+    }
+#endif
     Mx(a_->mid,Prepare(a_->x,m*kWidth),w.w1,m);
     const int count=m*w.w1.n;
 #ifdef __HIPCC__
