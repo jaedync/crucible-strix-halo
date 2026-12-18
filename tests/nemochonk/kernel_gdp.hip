@@ -84,6 +84,35 @@ void invalid(hipError_t status) {
   if (status != hipErrorInvalidValue) throw std::runtime_error("invalid arguments accepted");
 }
 
+// Native rounding can turn a small difference in a dot product into a
+// different token. Check both sides of a tile and the live continuation.
+void parallel_prefill(hipStream_t stream) {
+  r::Random rand;
+  r::Weights w;
+  r::State initial;
+  constexpr int count = 1025;
+  r::Inputs in(count, 7);
+  rand.init(w, in, initial);
+  Fixture f(w, in, initial, count);
+  Device<float> scratch(k::kGdpWorkFloats);
+  for (int rows : {5, 127, 256, 1024, count}) {
+    auto io = f.rows();
+    io.native = true;
+    f.live.upload(initial);
+    check(k::LaunchGdpPrefill(stream, rows, f.weights(), io, f.live.view()));
+    check(hipStreamSynchronize(stream));
+    auto y = f.out.get(rows * in.output_stride);
+    auto matrix = f.live.matrix.get(), history = f.live.history.get();
+    f.live.upload(initial);
+    check(hipMemset(f.out.p, 0, f.out.count * sizeof(float)));
+    check(k::LaunchGdpParallel(stream, rows, f.weights(), io, f.live.view(), scratch.p));
+    check(hipStreamSynchronize(stream));
+    compare("parallel output", f.out.get(y.size()), y, true);
+    compare("parallel state", f.live.matrix.get(), matrix, true);
+    compare("parallel history", f.live.history.get(), history, true);
+  }
+}
+
 void prefill(hipStream_t stream) {
   constexpr int count = 137;
   r::Random rand;
@@ -260,6 +289,31 @@ struct WideGpu {
   k::WideWrite writer(bool add) const { return {update.p, add ? extra.p : nullptr, write.p, retention.p}; }
 };
 
+void packed_wide(hipStream_t stream) {
+  r::Random rand;
+  constexpr int rows=5;
+  for (int mode=0;mode<6;++mode) {
+    r::WideFixture x(rows);
+    rand.init(x);
+    std::vector<uint16_t> bits(x.streams.size());
+    std::transform(x.streams.begin(),x.streams.end(),bits.begin(),r::bf16);
+    std::transform(bits.begin(),bits.end(),x.streams.begin(),r::unpack);
+    WideGpu f(x), g(x);
+    Device<uint16_t> packed(bits);
+    auto write=mode>=2 ? f.writer(mode>=4) : k::WideWrite{};
+    check(k::LaunchWideResidual(stream,rows,f.streams.p,f.a(),mode%2 ? f.b() : k::WideRead{},write,true));
+    invalid(k::LaunchWideResidual(stream,rows,packed.p,g.a()));
+    invalid(k::LaunchWideResidual(stream,rows,packed.p,{},g.b(),write,true));
+    check(k::LaunchWideResidual(stream,rows,packed.p,g.a(),mode%2 ? g.b() : k::WideRead{},write,true));
+    check(hipStreamSynchronize(stream));
+    auto s=packed.get();
+    std::transform(s.begin(),s.end(),x.streams.begin(),r::unpack);
+    compare("packed streams",x.streams,f.streams.get(),true);
+    compare("packed first",g.first.get(),f.first.get(),true);
+    if (mode%2) compare("packed second",g.second.get(),f.second.get(),true);
+  }
+}
+
 void native_wide(hipStream_t stream) {
   // A single changed channel distinguishes all three stream rounding rules.
   r::WideFixture x(1);
@@ -383,10 +437,12 @@ int main(int argc, char** argv) {
     hipStream_t stream;
     check(hipStreamCreate(&stream));
     prefill(stream);
+    parallel_prefill(stream);
     exact_update(stream);
     rollback(stream);
     wide(stream);
     native_wide(stream);
+    packed_wide(stream);
     std::printf("PASS GDP R=1..4, 32 windows, T=137 splits, wide reads: max_abs=%.9g bitwise_checks=%zu\n",
                 maximum, exact_values);
     if (bench) benchmark(stream);

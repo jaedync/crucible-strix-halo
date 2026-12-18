@@ -349,6 +349,17 @@ __device__ __forceinline__ void rescale_sum(float scale, float& sum, float& resi
   sum = next;
 }
 
+// Match the descending XOR reduction without sending five shuffles per
+// logit through LDS. Only the first exchange crosses a 16-lane row.
+__device__ __forceinline__ float prefill_sum(float x) {
+  int bits=__float_as_int(x);
+  x+=__int_as_float(__builtin_amdgcn_permlanex16(bits,bits,0x76543210u,0xfedcba98u,false,false));
+  x+=__int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x),0x168,15,15,true));
+  x+=__int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x),0x164,15,15,true));
+  x+=__int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x),0x162,15,15,true));
+  return x+__int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x),0x161,15,15,true));
+}
+
 // Each block covers all 16 heads. Eight waves load K, and eight load V. Each
 // wave then owns one query head. Each lane owns four columns in each 128-group.
 template <class Row, bool Prefill>
@@ -391,9 +402,9 @@ __global__ void __launch_bounds__(512) mqa(const float* __restrict__ query, cons
                format::Expand(raw[1]),format::Expand(raw[1]>>16)};
         } else {
           const unsigned raw = __builtin_amdgcn_raw_buffer_load_b32(
-              resource, offset + part * 256 + g * 128 + lane * 4, 0, 6);
+              resource, offset + part * 256 + g * 128 + lane * 4, 0, Prefill ? 0 : 6);
           const unsigned bits = __builtin_amdgcn_raw_buffer_load_b32(
-              resource, offset + 512 + (part * 2 + g) * 4, 0, 6);
+              resource, offset + 512 + (part * 2 + g) * 4, 0, Prefill ? 0 : 6);
           x = unpack4(raw, __builtin_bit_cast(float, bits));
         }
       }
@@ -414,10 +425,8 @@ __global__ void __launch_bounds__(512) mqa(const float* __restrict__ query, cons
           else add_product(q[g][d], key[d], dot, dot_error);
         }
       }
-      if constexpr (Prefill) {
-#pragma unroll
-        for (int d=16;d;d/=2) dot += __shfl_xor(dot,d,32);
-      } else dot = wave_sum<32>(dot, dot_error);
+      if constexpr (Prefill) dot=prefill_sum(dot);
+      else dot = wave_sum<32>(dot, dot_error);
       logit[i] = live[i] ? dot * 0.0625f : -inf;  // 1/sqrt(256)
       next = fmaxf(next, logit[i]);
     }

@@ -12,6 +12,7 @@ using ExpertTable = const uint8_t* const*;
 
 namespace linear {
 constexpr int kNemoThreads = 128;
+constexpr int kMaxDenseK = 4 * 3072;
 constexpr int kWaves = kNemoThreads / 32;
 constexpr int kTop = 10;
 constexpr int kExperts = 512;
@@ -39,10 +40,8 @@ __device__ __forceinline__ float Sum(float v) {
   return v;
 }
 
-template<bool Activate=false>
-static __global__ void InputKernel(const float* x, float* y, unsigned n, bool mx) {
-  const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i>=n) return;
+template<bool Activate>
+__device__ __forceinline__ uint16_t InputValue(const float* x,unsigned i,bool mx) {
   uint16_t raw = format::Bfloat(x[i]);
   if constexpr (Activate) {
     // Unlike routed W1, the shared and dense clamps round only after squaring.
@@ -57,7 +56,13 @@ static __global__ void InputKernel(const float* x, float* y, unsigned n, bool mx
     const int biased = max(0,(peak>>7)-8+((peak & 127)>96));
     if (peak) raw = format::Prepare(raw,format::Scale(biased));
   }
-  y[i] = format::Expand(raw);
+  return raw;
+}
+
+template<bool Activate=false>
+static __global__ void InputKernel(const float* x, float* y, unsigned n, bool mx) {
+  const unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
+  if (i<n) y[i]=format::Expand(InputValue<Activate>(x,i,mx));
 }
 
 static __global__ void PrepareKernel(uint16_t* w, const float* scales, unsigned n, int* bad) {
@@ -243,7 +248,6 @@ __global__ void __launch_bounds__(kNemoThreads) DenseKernel(
 }
 
 inline bool DenseShape(int rows, int n, int k, int stride) {
-  constexpr int kMaxDenseK = 4 * 3072;
   return rows>0 && rows<=4096 && n>0 && n<=262144 && k>0 && k<=kMaxDenseK && !(k%256) && stride>=n;
 }
 }  // namespace linear

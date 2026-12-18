@@ -423,11 +423,25 @@ void benchmark(hipStream_t stream) {
 
 }  // namespace
 
+// Preserve the descending XOR tree, including cancellation across lane 16.
+__global__ void CheckPrefillSum(int* failures) {
+  unsigned i=blockIdx.x*256+threadIdx.x;
+  unsigned bits=i*2654435761u;
+  float x=__uint_as_float((bits&0x807fffffu)|((96+bits%55)<<23));
+  float expected=x;
+  for (int d=16;d;d/=2) expected+=__shfl_xor(expected,d,32);
+  if (__float_as_uint(nk::dsa_detail::prefill_sum(x))!=__float_as_uint(expected)) atomicAdd(failures,1);
+}
+
 int main(int argc, char** argv) {
   const bool bench = argc == 2 && std::strcmp(argv[1], "--bench") == 0;
   check(argc == 1 || bench, "usage: kernel_dsa [--bench]");
   hipStream_t stream;
   HIP_DSA(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking));
+  Buffer<int> failures(std::vector<int>{0});
+  CheckPrefillSum<<<128,256,0,stream>>>(failures.data);
+  HIP_DSA(hipGetLastError());
+  check(!failures.read(stream)[0],"prefill dot order");
   HIP_DSA(nk::launch_dsa_index_scores(nullptr, nullptr, nullptr, {0, 0, -1}, stream));
   check(nk::launch_dsa_select(nullptr, nullptr, {1, 2, 0}, 2049, stream) == hipErrorInvalidValue,
         "oversize top-k");
