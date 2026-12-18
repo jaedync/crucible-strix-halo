@@ -1917,6 +1917,9 @@ pub fn tower_fault(checkpoint: &Path) -> Option<&'static str> {
             _ => Some(crate::vision::DEEPSEEKV41_TOWER_MISSING),
         };
     }
+    if super::nemochonk::is_nano(checkpoint) {
+        return None;
+    }
     if is_glm5next(checkpoint) {
         return match glm5next_config(checkpoint) {
             Ok(cfg) if cfg.vision.is_some() => None,

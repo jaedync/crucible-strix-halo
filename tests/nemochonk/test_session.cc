@@ -11,7 +11,7 @@ using namespace crucible::nemochonk;
 // The rolling checksum changes on every input, including rejected draft rows.
 struct Fake : Model {
   Fake() = default;
-  Fake(const std::string& root, int) { if (root.empty()) throw std::runtime_error("bad checkpoint"); }
+  Fake(const std::string& root, int, bool = false) { if (root.empty()) throw std::runtime_error("bad checkpoint"); }
   int LogitRows() const { return 0; }
   uint32_t state = 0, saved = 0;
   int end = 0, rollbacks = 0, limit = 0, committed = 0, waits = 0;
@@ -1419,5 +1419,232 @@ int main() {
       }
     }
     assert(got2 == target_str && !iso.Poisoned());
+  }
+
+  // Vision staging, override injection, and image-aware prefix cache hit/miss.
+  {
+    struct VisionFake : Fake {
+      int encoded_calls = 0;
+      int override_rows_seen = 0;
+      bool HasVision() const override { return true; }
+      std::vector<float> EncodeVisionImage(const uint8_t* rgb, int h, int w) override {
+        ++encoded_calls;
+        const int n = (h / kVisionUnit) * (w / kVisionUnit);
+        return std::vector<float>(size_t(n) * kWidth, float(rgb[0]) / 255.f);
+      }
+      void PrefillWithOverrides(std::span<const int> ids, int pos, int logits, bool mtp,
+                                std::span<const int> local_rows, std::span<const float> flat_embeds) override {
+        override_rows_seen += int(local_rows.size());
+        assert(flat_embeds.size() == local_rows.size() * kWidth);
+        Prefill(ids, pos, logits, mtp);
+      }
+    };
+    auto write_rgb = [](const std::string& path, uint8_t fill) {
+      std::vector<uint8_t> rgb(28u * 56u * 3u, fill);
+      FILE* f = std::fopen(path.c_str(), "wb");
+      assert(f && std::fwrite(rgb.data(), 1, rgb.size(), f) == rgb.size());
+      std::fclose(f);
+      return ComputeImageDigest(28, 56, rgb.data(), rgb.size());
+    };
+    const std::string p1 = "/tmp/nemochonk_test_vis1_" + std::to_string(getpid()) + ".rgb";
+    const std::string p2 = "/tmp/nemochonk_test_vis2_" + std::to_string(getpid()) + ".rgb";
+    const std::string d1 = write_rgb(p1, 42);
+    const std::string d2 = write_rgb(p2, 99);
+
+    VisionFake vm;
+    NemoSession vs(vm, 128, false, 16, true, 1);
+    // Prompt: [1, 3, 10, 10, 13, 4] (1x2 image -> [10, 10, 13] at offset 2, len 3)
+    OpenRequest r1;
+    r1.ids = {1, 3, 10, 10, 13, 4};
+    r1.max_tokens = 1;
+    r1.images = {{2, 28, 56, d1, p1}};
+    auto ev1 = vs.Open(1, r1);
+    assert(ev1.size() == 1 && ev1[0].cached_tokens == 0);
+    auto pf1 = vs.Prefill(1, {}, 16, {});
+    assert(!pf1.empty() && vm.encoded_calls == 1 && vm.override_rows_seen == 2);
+
+    // Turn 2: SAME image + follow-up tokens -> cache hit covering image, NO re-encode!
+    OpenRequest r2 = r1;
+    r2.ids = {1, 3, 10, 10, 13, 4, 20, 21};
+    auto ev2 = vs.Open(2, r2);
+    assert(ev2.size() == 1 && ev2[0].cached_tokens == 6);
+    auto pf2 = vs.Prefill(2, {}, 16, {});
+    assert(!pf2.empty() && vm.encoded_calls == 1 && vm.override_rows_seen == 2);
+
+    // Turn 3: DIFFERENT image (same dims, different digest) -> cache MISS, re-encode!
+    OpenRequest r3 = r2;
+    r3.images = {{2, 28, 56, d2, p2}};
+    auto ev3 = vs.Open(3, r3);
+    assert(ev3.size() == 1 && ev3[0].cached_tokens == 0);
+    auto pf3 = vs.Prefill(3, {}, 16, {});
+    assert(!pf3.empty() && vm.encoded_calls == 2 && vm.override_rows_seen == 4);
+
+    // Bad digest -> recoverable REFUSED without poisoning
+    OpenRequest rbad = r1;
+    rbad.images[0].digest = d2;
+    try { vs.Open(4, rbad); assert(false); }
+    catch (const Failure& e) { assert(e.Status() == CRUCIBLE_E_REFUSED); }
+    assert(!vs.Poisoned());
+
+    // Regression: cancelling a multi-chunk vision prefill mid-image must NOT leave a reusable
+    // live prefix that a later text-only or multimodal request can match across the split image.
+    {
+      struct ChunkVisionFake : VisionFake {
+        int PassRows() const override { return 16; }
+      };
+      const std::string pm = "/tmp/nemochonk_test_vis_mid_" + std::to_string(getpid()) + ".rgb";
+      std::vector<uint8_t> rgbm(56u * 84u * 3u, 77);
+      FILE* fm = std::fopen(pm.c_str(), "wb");
+      assert(fm && std::fwrite(rgbm.data(), 1, rgbm.size(), fm) == rgbm.size());
+      std::fclose(fm);
+      const std::string dm = ComputeImageDigest(56, 84, rgbm.data(), rgbm.size());
+
+      // Image spans [10, 18) (56x84 => 2x3 merged => [10,10,10,12, 10,10,10,13]), straddling chunk=16.
+      std::vector<int> split_ids = {1, 3, 20, 21, 22, 23, 24, 25, 26, 27,
+                                    10, 10, 10, 12, 10, 10, 10, 13, 4, 28};
+      const std::vector<ImageInput> split_imgs = {{10, 56, 84, dm, pm}};
+      const auto split_meta = ExtractCachedImageMeta(split_imgs, 16);
+      assert(split_meta.size() == 1 && split_meta[0].offset == 10 && split_meta[0].end == 18);
+      assert(!CachedImagesMatch(split_meta, {}, 16));
+      assert(!CachedImagesMatch(split_meta, split_imgs, 16));
+
+      ChunkVisionFake cvm;
+      NemoSession cvs(cvm, 128, false, 16, true, 1);
+      OpenRequest r_split;
+      r_split.ids = split_ids;
+      r_split.max_tokens = 1;
+      r_split.images = {{10, 56, 84, dm, pm}};
+      auto ev_open = cvs.Open(10, r_split);
+      assert(ev_open.size() == 1 && ev_open[0].cached_tokens == 0);
+      // First chunk prefills [0, 16), stopping mid-image, then client cancels.
+      auto ev_chunk1 = cvs.Prefill(10, {}, 16, {});
+      assert(ev_chunk1.empty());
+      cvs.Close(10);
+
+      // Next request with identical prefix (text-only) MUST NOT reuse the split-image live slot.
+      OpenRequest r_text;
+      r_text.ids = split_ids;
+      r_text.max_tokens = 1;
+      auto ev_text = cvs.Open(11, r_text);
+      assert(ev_text.size() == 1 && ev_text[0].cached_tokens == 0);
+      cvs.Close(11);
+
+      // Next request with the same image MUST ALSO NOT reuse the split-image live slot.
+      auto ev_same = cvs.Open(12, r_split);
+      assert(ev_same.size() == 1 && ev_same[0].cached_tokens == 0);
+      cvs.Close(12);
+
+      std::remove(pm.c_str());
+    }
+
+    // Regression: unaligned >512-row prefill split slices and shifts vision overrides across
+    // the 512-row boundary for both an image spanning 512 and an image inside the tail.
+    {
+      struct SplitVisionFake : Fake {
+        struct Call {
+          int pos = 0;
+          int size = 0;
+          int logits = 0;
+          std::vector<int> rows;
+          std::vector<float> first_vals;
+        };
+        std::vector<Call> calls;
+        int encoded_calls = 0;
+        int PassRows() const override { return 4096; }
+        bool HasVision() const override { return true; }
+        std::vector<float> EncodeVisionImage(const uint8_t* rgb, int h, int w) override {
+          ++encoded_calls;
+          const int n = (h / kVisionUnit) * (w / kVisionUnit);
+          std::vector<float> out(size_t(n) * kWidth, 0.f);
+          for (int i = 0; i < n; ++i) {
+            const float v = float(rgb[0]) * 100.f + float(i);
+            std::fill_n(out.data() + size_t(i) * kWidth, kWidth, v);
+          }
+          return out;
+        }
+        void Prefill(std::span<const int> ids, int pos, int logits, bool mtp) override {
+          calls.push_back({pos, int(ids.size()), logits, {}, {}});
+          Model::Prefill(ids, pos, logits, mtp);
+        }
+        void PrefillWithOverrides(std::span<const int> ids, int pos, int logits, bool mtp,
+                                  std::span<const int> local_rows, std::span<const float> flat_embeds) override {
+          assert(flat_embeds.size() == local_rows.size() * kWidth);
+          Call c{pos, int(ids.size()), logits, {local_rows.begin(), local_rows.end()}, {}};
+          for (size_t i = 0; i < local_rows.size(); ++i) {
+            assert(local_rows[i] >= 0 && local_rows[i] < int(ids.size()));
+            c.first_vals.push_back(flat_embeds[i * kWidth]);
+          }
+          calls.push_back(std::move(c));
+          Model::Prefill(ids, pos, logits, mtp);
+        }
+      } svf;
+
+      const std::string ps1 = "/tmp/nemochonk_test_vis_split1_" + std::to_string(getpid()) + ".rgb";
+      const std::string ps2 = "/tmp/nemochonk_test_vis_split2_" + std::to_string(getpid()) + ".rgb";
+      std::vector<uint8_t> rgb1(56u * 84u * 3u, 11);  // 2x3 merged -> 8 prompt tokens [10,10,10,12, 10,10,10,13]
+      std::vector<uint8_t> rgb2(28u * 56u * 3u, 22);  // 1x2 merged -> 3 prompt tokens [10,10,13]
+      {
+        FILE* f1 = std::fopen(ps1.c_str(), "wb");
+        assert(f1 && std::fwrite(rgb1.data(), 1, rgb1.size(), f1) == rgb1.size());
+        std::fclose(f1);
+        FILE* f2 = std::fopen(ps2.c_str(), "wb");
+        assert(f2 && std::fwrite(rgb2.data(), 1, rgb2.size(), f2) == rgb2.size());
+        std::fclose(f2);
+      }
+      const std::string ds1 = ComputeImageDigest(56, 84, rgb1.data(), rgb1.size());
+      const std::string ds2 = ComputeImageDigest(28, 56, rgb2.data(), rgb2.size());
+
+      // Prompt of 600 tokens (>512, unaligned):
+      //   Image 1 at [508, 516): rows 508,509,510=[IMG], 511=[IMG_BREAK], 512,513,514=[IMG], 515=[IMG_END]
+      //   Image 2 at [520, 523): rows 520,521=[IMG], 522=[IMG_END] (wholly inside tail [512, 600))
+      OpenRequest rsplit;
+      rsplit.ids.assign(600, 7);
+      const int span1[8] = {10, 10, 10, 12, 10, 10, 10, 13};
+      for (int i = 0; i < 8; ++i) rsplit.ids[508 + i] = span1[i];
+      const int span2[3] = {10, 10, 13};
+      for (int i = 0; i < 3; ++i) rsplit.ids[520 + i] = span2[i];
+      rsplit.max_tokens = 1;
+      rsplit.default_stop = false;
+      rsplit.images = {{508, 56, 84, ds1, ps1}, {520, 28, 56, ds2, ps2}};
+
+      NemoSession svs(svf, 4096, true, 16, true, 1);
+      auto open_ev = svs.Open(1, rsplit);
+      assert(open_ev.size() == 1 && open_ev[0].cached_tokens == 0);
+      auto pf_ev = svs.Prefill(1, {}, 16, {});
+      assert(pf_ev.size() == 2 && pf_ev[0].kind == CRUCIBLE_EVENT_TOKEN && pf_ev[1].kind == CRUCIBLE_EVENT_DONE);
+      assert(svf.encoded_calls == 2);
+      assert(svf.calls.size() == 2);
+      // Sub-call 0: aligned head [0, 512) has Image 1 row 0 ([508, 509, 510] -> embeds 0, 1, 2).
+      assert(svf.calls[0].pos == 0 && svf.calls[0].size == 512 && svf.calls[0].logits == 0);
+      assert((svf.calls[0].rows == std::vector<int>{508, 509, 510}));
+      assert((svf.calls[0].first_vals == std::vector<float>{1100.f, 1101.f, 1102.f}));
+      // Sub-call 1: unaligned tail [512, 600) has Image 1 row 1 shifted to [0, 1, 2] (embeds 3, 4, 5)
+      // plus Image 2 shifted to [8, 9] (embeds 0, 1).
+      assert(svf.calls[1].pos == 512 && svf.calls[1].size == 88 && svf.calls[1].logits == 1);
+      assert((svf.calls[1].rows == std::vector<int>{0, 1, 2, 8, 9}));
+      assert((svf.calls[1].first_vals == std::vector<float>{1103.f, 1104.f, 1105.f, 2200.f, 2201.f}));
+
+      // Also verify an image wholly inside the tail when head [0, 512) has no overrides.
+      svf.calls.clear();
+      OpenRequest rtail;
+      rtail.ids.assign(600, 7);
+      for (int i = 0; i < 3; ++i) rtail.ids[520 + i] = span2[i];
+      rtail.max_tokens = 1;
+      rtail.default_stop = false;
+      rtail.cache_control = "bypass";
+      rtail.images = {{520, 28, 56, ds2, ps2}};
+      svs.Open(2, rtail);
+      auto pf_tail = svs.Prefill(2, {}, 16, {});
+      assert(pf_tail.size() == 2 && svf.calls.size() == 2);
+      assert(svf.calls[0].pos == 0 && svf.calls[0].size == 512 && svf.calls[0].rows.empty());
+      assert(svf.calls[1].pos == 512 && svf.calls[1].size == 88 && (svf.calls[1].rows == std::vector<int>{8, 9}));
+      assert((svf.calls[1].first_vals == std::vector<float>{2200.f, 2201.f}));
+
+      std::remove(ps1.c_str());
+      std::remove(ps2.c_str());
+    }
+
+    std::remove(p1.c_str());
+    std::remove(p2.c_str());
   }
 }

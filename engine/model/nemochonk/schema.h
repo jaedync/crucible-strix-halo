@@ -106,8 +106,13 @@ struct Group {
   }
 };
 
-inline void Vision(Layout& tensors) {
-  Group root{tensors, "", false};
+inline bool IsVisionTensor(std::string_view name) noexcept {
+  return name.starts_with("vision_encoder.") || name.starts_with("patch_merger.") ||
+         name.starts_with("pre_mm_projector_norm.") || name.starts_with("vision_language_adapter.");
+}
+
+inline void Vision(Layout& tensors, bool resident = false) {
+  Group root{tensors, "", resident};
   root.Add("vision_encoder.ln_pre.weight", {2048});
   root.Add("vision_encoder.patch_conv.weight", {2048,3,14,14});
   root.Add("patch_merger.merging_layer.weight", {2048,8192});
@@ -115,7 +120,7 @@ inline void Vision(Layout& tensors) {
   root.Add("vision_language_adapter.w_in.weight", {3072,2048});
   root.Add("vision_language_adapter.w_out.weight", {3072,3072});
   for (int i = 0; i < 30; ++i) {
-    Group layer{tensors, "vision_encoder.transformer.layers." + std::to_string(i) + ".", false};
+    Group layer{tensors, "vision_encoder.transformer.layers." + std::to_string(i) + ".", resident};
     for (std::string w : {"wq","wk","wv","wo"}) layer.Add("attention." + w + ".weight", {2048,2048});
     layer.Add("attention_norm.weight", {2048});
     layer.Add("ffn_norm.weight", {2048});
@@ -126,7 +131,7 @@ inline void Vision(Layout& tensors) {
 }
 }  // namespace schema
 
-inline Layout Schema() {
+inline Layout Schema(bool vision = false) {
   Layout tensors;
   schema::Group root{tensors, ""};
   root.Add("tok_embeddings.weight", {kVocab,kWidth});
@@ -159,7 +164,7 @@ inline Layout Schema() {
       if (kind == 'M') mixer.Gdp(); else mixer.Dsa();
     }
   }
-  schema::Vision(tensors);
+  schema::Vision(tensors, vision);
   return tensors;
 }
 }  // namespace crucible::nemochonk

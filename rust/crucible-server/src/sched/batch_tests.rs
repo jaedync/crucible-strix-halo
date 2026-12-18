@@ -1877,5 +1877,111 @@ fn test_multimodal_image_digest_keys_hit_same_image_and_isolate_distinct_images(
     }
 }
 
+#[test]
+fn test_nemochonk_image_spans_unsorted_and_short_prompt_tail_guard() {
+    use super::slot_lru::SlotFinishReason;
+
+    // 2x3 merged NemoChonk image (56x84): [10,10,10,12, 10,10,10,13] (8 tokens).
+    let make_nemo_job = |img1_digest: &str, img2_digest: Option<&str>, reverse_images: bool, extra: &[i64]| {
+        let mut ids: Vec<i64> = vec![1, 3, 200, 201];
+        let off1 = ids.len() as i64;
+        ids.extend([10, 10, 10, 12, 10, 10, 10, 13]);
+        ids.extend([300, 301]);
+        let mut images = vec![Value::Dict(crate::dict! {
+            "offset" => Value::Int(off1),
+            "height" => Value::Int(56),
+            "width" => Value::Int(84),
+            "digest" => Value::str(img1_digest),
+            "path" => Value::str("/dev/shm/nemo-test/0.rgb"),
+        })];
+        if let Some(d2) = img2_digest {
+            let off2 = ids.len() as i64;
+            ids.extend([10, 10, 12, 10, 10, 13]); // 56x56 (2x2 merged -> 6 tokens)
+            images.push(Value::Dict(crate::dict! {
+                "offset" => Value::Int(off2),
+                "height" => Value::Int(56),
+                "width" => Value::Int(56),
+                "digest" => Value::str(d2),
+                "path" => Value::str("/dev/shm/nemo-test/1.rgb"),
+            }));
+        }
+        ids.push(4);
+        ids.extend_from_slice(extra);
+        if reverse_images {
+            images.reverse();
+        }
+        SchedJob::new(crate::dict! {
+            "ids" => crate::pyval::ints(&ids),
+            "images" => Value::List(images),
+            "max_tokens" => 32i64,
+        })
+    };
+
+    let d_red = "aaaa0123456789abcdef0123456789abcdef0123456789abcdef0123456789aa";
+    let d_blue = "bbbb0123456789abcdef0123456789abcdef0123456789abcdef0123456789bb";
+    let d_green = "cccc0123456789abcdef0123456789abcdef0123456789abcdef0123456789cc";
+
+    let j_red = make_nemo_job(d_red, None, false, &[]);
+    let j_blue = make_nemo_job(d_blue, None, false, &[]);
+    let p_red = super::batch::Batch::job_prefix_tokens(&j_red);
+    let p_blue = super::batch::Batch::job_prefix_tokens(&j_blue);
+
+    // Every position inside [4..12) ([10,10,10,12,10,10,10,13]) must be hashed (< 0) and distinct between images!
+    assert_eq!(p_red.len(), 15);
+    assert_eq!(&p_red[..4], &[1, 3, 200, 201]);
+    assert_eq!(&p_red[12..], &[300, 301, 4]);
+    for pos in 4..12 {
+        assert!(p_red[pos] < 0, "pos {pos} in NemoChonk image span must be hashed");
+        assert!(p_blue[pos] < 0, "pos {pos} in NemoChonk image span must be hashed");
+        assert_ne!(p_red[pos], p_blue[pos], "pos {pos} must differ for distinct same-size images");
+    }
+
+    // Unsorted images array must produce the exact same prefix tokens and session key as sorted!
+    let j_sorted = make_nemo_job(d_red, Some(d_green), false, &[500, 501]);
+    let j_unsorted = make_nemo_job(d_red, Some(d_green), true, &[500, 501]);
+    assert_eq!(
+        super::batch::Batch::job_prefix_tokens(&j_sorted),
+        super::batch::Batch::job_prefix_tokens(&j_unsorted)
+    );
+    assert_eq!(
+        super::batch::Batch::job_session_key(&j_sorted),
+        super::batch::Batch::job_session_key(&j_unsorted)
+    );
+
+    // SlotEvictionTracker isolates distinct same-size NemoChonk images and hits on Turn 2.
+    let mut tracker = super::slot_lru::SlotEvictionTracker::default();
+    tracker.configure_slots(&[131_072, 131_072], 0.0);
+    let s0 = tracker
+        .acquire_in_class_with_prefix(131_072, 1, super::batch::Batch::job_session_key(&j_red), 1000, &p_red, 1.0)
+        .unwrap();
+    assert_eq!(s0, 0);
+    tracker.finish_request(1, SlotFinishReason::Stop, Some(1020), 2.0);
+    let s1 = tracker
+        .acquire_in_class_with_prefix(131_072, 2, super::batch::Batch::job_session_key(&j_blue), 1000, &p_blue, 3.0)
+        .unwrap();
+    assert_eq!(s1, 1);
+    tracker.finish_request(2, SlotFinishReason::Stop, Some(1020), 4.0);
+    let j_red_t2 = make_nemo_job(d_red, None, false, &[600, 601, 602]);
+    let p_red_t2 = super::batch::Batch::job_prefix_tokens(&j_red_t2);
+    let s2 = tracker
+        .acquire_in_class_with_prefix(131_072, 3, super::batch::Batch::job_session_key(&j_red_t2), 1100, &p_red_t2, 5.0)
+        .unwrap();
+    assert_eq!(s2, 0);
+
+    // Short prompt (< 256 tokens) must NOT emit image_tail_key for out-of-range offsets.
+    let j_short_oob = SchedJob::new(crate::dict! {
+        "ids" => crate::pyval::ints(&[1, 3, 200, 4]),
+        "images" => Value::List(vec![Value::Dict(crate::dict! {
+            "offset" => Value::Int(300),
+            "height" => Value::Int(56),
+            "width" => Value::Int(56),
+            "digest" => Value::str(d_red),
+            "path" => Value::str("/dev/shm/nemo-test/oob.rgb"),
+        })]),
+        "max_tokens" => 8i64,
+    });
+    assert_eq!(super::batch::Batch::job_prefix_tokens(&j_short_oob), vec![1, 3, 200, 4]);
+}
+
 #[allow(dead_code)] // a type check of the test seam
 fn _uses(_: LiveRequest, _: SubmitOptions) {}

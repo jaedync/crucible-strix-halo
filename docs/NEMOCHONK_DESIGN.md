@@ -32,8 +32,8 @@ The complete name and shape specification is executable: [schema.h](../engine/mo
 The loader checks each name, type, dimension and byte interval. The index cannot select other filenames.
 The server and direct plugin both require the pinned `params.json` bytes. Changing the MTP norm strategy changes inference without changing any tensor shape.
 Each data block starts at byte `8 + header_length`. The transfer buffer holds at most 64 MiB.
-The loader opens one shard at a time. It checks the vision tensors and skips their payloads.
-A future image encoder can supply projected input vectors before the three embedding copies. The plugin ABI stays at v1.
+The loader opens one shard at a time. In text-only mode it checks the vision tensors and skips their payloads.
+With `--vision`, it loads the `3,339,231,232`-byte BF16 vision tower alongside a `528 MiB` GPU scratch arena and injects projected `[N_img, 3072]` embeddings at `[IMG]` (`10`) positions before the three residual embedding copies. The plugin ABI stays at v1.
 
 The 72 symbols in `hybrid_layer_pattern` describe 40 mixers and 32 feed-forward operations.
 Use zero-based symbol positions as `layers.i.` prefixes. An `E` uses the preceding mixer's position, not its own.
@@ -219,7 +219,14 @@ Use UTF-8 JSON with spaces after commas and colons. Sort only top-level setting 
 The wire setting `reasoning_effort` accepts `low`, `high` (default) and `max`; the HTTP API maps standard OpenAI words (`off`, `none`, `minimal` -> `low`; `medium` -> `high`; `xhigh` -> `max`) onto them. Wrap each user turn in 3/4.
 Use 34/35 for `[THINK]` and `[/THINK]`. Each tool call uses 9, the name, 32 and the JSON arguments.
 Repeat the sequence for parallel calls. Use 7/8 around each result. V15 validates call IDs but omits token 33 from the wire format.
-End a complete assistant turn with EOS 2. Reserve 10/12/13 for image, break and end.
+End a complete assistant turn with EOS 2. Reserve 10/12/13 for `[IMG]`, `[IMG_BREAK]` and `[IMG_END]`.
+
+## Vision
+
+Start `crucible serve` with `--vision` to load the 30-layer Pixtral vision tower (`hidden=2048`, 16 heads, `intermediate=6144` SwiGLU, `patch=14`, `max_image_size=1540`, `spatial_merge_size=2`, 2D interleaved RoPE `theta=10000`, `ln_pre` and `pre_mm_projector_norm` RMSNorm `eps=1e-5`, channel-major `2x2` `patch_merger`, and 2-layer GELU-tanh `vision_language_adapter`).
+Each image resizes to `(h_tok * 28, w_tok * 28)` (`1 <= h_tok, w_tok <= 55`) and expands in the prompt as `([10] * w_tok + [12]) * h_tok` with the final `12` replaced by `13`.
+Projected vectors replace only `[IMG]` (`10`) embeddings before the three wide-residual stream copies and MTP teacher forcing; `[IMG_BREAK]` and `[IMG_END]` keep their vocabulary embeddings.
+Prefix cache entries and live slot resume track `(offset, end, height, width, sha256_digest)` per image so multi-turn follow-ups reuse cached image KV without re-running the vision tower, while different images with matching dimensions miss cleanly.
 
 ## UMA reservation
 

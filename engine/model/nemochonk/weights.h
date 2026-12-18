@@ -1,5 +1,6 @@
 #pragma once
 #include "loader.h"
+#include "vision.h"
 #include <array>
 #include <cmath>
 #include <deque>
@@ -68,10 +69,11 @@ class Buffer {
   uint8_t* ptr_ = nullptr;
 };
 
-inline uint64_t Reservation(int context, bool exact = true) {
+inline uint64_t Reservation(int context, bool exact = true, bool vision = false) {
   Require(context > 0 && context <= kNemoContext, "context outside 1..1048576");
   // Covers sizeof(Workspace) + kBank + gpu::kSnapshots (< 1280 MiB per forward.h:73).
-  return (exact ? kResident : kPackedResident) + kTables + (1280ULL<<20) + 262144 + 6440ULL*context;
+  const uint64_t base = (exact ? kResident : kPackedResident) + kTables + (1280ULL<<20) + 262144 + 6440ULL*context;
+  return vision ? base + kVisionResident + kVisionWorkspaceBytes : base;
 }
 // Admission at session creation covers only allocations after engine load.
 // Each additional slot holds a GDP bank, eight verification states, a draft
@@ -153,9 +155,10 @@ struct ScaledMatrix {
 struct NemoCapacityError : std::runtime_error { using std::runtime_error::runtime_error; };
 class Weights {
  public:
-  explicit Weights(const std::string& root, int context, bool exact=true) : exact_(exact) {
+  explicit Weights(const std::string& root, int context, bool exact=true, bool vision=false)
+      : exact_(exact), vision_(vision) {
     ValidateParams(ReadText(root + "/params.json"));
-    auto schema = Schema();
+    auto schema = Schema(vision_);
     auto index = ParseIndex(ReadText(root + "/consolidated.safetensors.index.json"),schema);
     // Reject incomplete downloads before reserving tens of GiB. Stream checks the reopened files too.
 #ifdef __HIPCC__
@@ -174,7 +177,7 @@ class Weights {
 #endif
       }
     }
-    const auto need = Reservation(context, exact_);
+    const auto need = Reservation(context, exact_, vision_);
 #ifdef __HIPCC__
     size_t available = 0, total = 0;
     HIP_OK(hipMemGetInfo(&available,&total));
@@ -227,6 +230,7 @@ class Weights {
   const uint8_t* const* Experts(int group) const {
     return reinterpret_cast<const uint8_t* const*>(tables_.Data()) + group*4*kExperts;
   }
+  bool HasVision() const noexcept { return vision_; }
 #ifdef __HIPCC__
   kernels::Mx8Matrix Mx8(const std::string& key) const { return scaled_.at(key).view; }
   kernels::huffman::View Lossless(const std::string& key) const { return lossless_.at(key).view; }
@@ -237,6 +241,7 @@ class Weights {
 #endif
  private:
   const bool exact_;
+  const bool vision_;
 #ifdef __HIPCC__
   using Offsets = std::unordered_map<std::string,uint64_t>;
   // Preserve routing and index scores at eight bits. Pack the readout separately.
@@ -310,7 +315,7 @@ class Weights {
     draft_.view={draft_.packed.Data(),reinterpret_cast<uint16_t*>(draft_.packed.Data()+count/2),draft_rows,kWidth};
     for (const auto& [name,t]:schema) {
       if (!t.resident || t.dtype!="BF16" || t.shape.size()!=2 || t.shape[1]%64 ||
-          !name.ends_with(".weight") || name=="tok_embeddings.weight") continue;
+          !name.ends_with(".weight") || name=="tok_embeddings.weight" || schema::IsVisionTensor(name)) continue;
       const auto key=name.substr(0,name.size()-7);
       if (key=="output") {
         constexpr int high=65536;
@@ -340,7 +345,8 @@ class Weights {
       t.resident = false;  // Stream still checks the header, but skips this payload.
     };
     for (const auto& [name,t] : schema) {
-      if (!t.resident || t.dtype!="BF16" || t.shape.size()!=2 || !name.ends_with(".weight")) continue;
+      if (!t.resident || t.dtype!="BF16" || t.shape.size()!=2 || !name.ends_with(".weight") ||
+          schema::IsVisionTensor(name)) continue;
       const auto key = name.substr(0,name.size()-7);
       const auto scale = key+".qscale_weight";
       const int n = t.shape[0], k = t.shape[1];
@@ -532,6 +538,29 @@ struct WeightPlan {
     ffn_norm = w.Bf(p+"ffn_norm.weight");
     draft_attention = Attention(p+"attention.");
     draft_experts = Experts(p,kMoe);
+    if (w.HasVision()) {
+      vision.loaded = true;
+      vision.patch_conv = w.Bf("vision_encoder.patch_conv.weight");
+      vision.ln_pre = w.Bf("vision_encoder.ln_pre.weight");
+      vision.pre_mm_projector_norm = w.Bf("pre_mm_projector_norm.weight");
+      vision.patch_merger = w.Bf("patch_merger.merging_layer.weight");
+      vision.adapter_w_in = w.Bf("vision_language_adapter.w_in.weight");
+      vision.adapter_w_out = w.Bf("vision_language_adapter.w_out.weight");
+      for (int i = 0; i < kVisionLayers; ++i) {
+        const std::string lp = "vision_encoder.transformer.layers." + std::to_string(i) + ".";
+        vision.layers[i] = {
+            w.Bf(lp + "attention_norm.weight"),
+            w.Bf(lp + "ffn_norm.weight"),
+            w.Bf(lp + "attention.wq.weight"),
+            w.Bf(lp + "attention.wk.weight"),
+            w.Bf(lp + "attention.wv.weight"),
+            w.Bf(lp + "attention.wo.weight"),
+            w.Bf(lp + "feed_forward.w1.weight"),
+            w.Bf(lp + "feed_forward.w2.weight"),
+            w.Bf(lp + "feed_forward.w3.weight"),
+        };
+      }
+    }
   }
   std::array<LayerWeights,kPattern.size()> layers{};
   WideWeights readout;
@@ -543,6 +572,7 @@ struct WeightPlan {
   Scaled input;
   AttentionWeights draft_attention;
   ExpertWeights draft_experts;
+  VisionWeightsPlan vision;
  private:
   WideLogits Logits(const std::string& key) const {
 #ifdef __HIPCC__

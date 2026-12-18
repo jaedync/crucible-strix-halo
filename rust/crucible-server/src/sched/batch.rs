@@ -395,6 +395,7 @@ impl Batch {
             let width = int_of(item.get("width")).unwrap_or(0);
             out.push((offset as usize, height, width, digest));
         }
+        out.sort_unstable_by_key(|s| s.0);
         out
     }
 
@@ -416,12 +417,38 @@ impl Batch {
             if offset < head_len {
                 let pad_id = prefix[offset];
                 let next_start = spans.get(idx + 1).map_or(head_len, |n| n.0.min(head_len));
-                let mut k = 0usize;
-                while offset + k < next_start && prefix[offset + k] == pad_id {
-                    prefix[offset + k] = Self::image_token_key(digest, height, width, k as i64);
-                    k += 1;
+                let is_nemochonk_span = pad_id == i64::from(crucible_chat::nemochonk::IMAGE)
+                    && height > 0
+                    && width > 0
+                    && height % 28 == 0
+                    && width % 28 == 0;
+                if is_nemochonk_span {
+                    // Tekken v15 encodes each image row as [IMG]*w + [IMG_BREAK] (12) and ends with [IMG_END] (13).
+                    let img = i64::from(crucible_chat::nemochonk::IMAGE);
+                    let img_break = i64::from(crucible_chat::nemochonk::IMAGE_BREAK);
+                    let img_end = i64::from(crucible_chat::nemochonk::IMAGE_END);
+                    let span_len = ((height / 28) * (width / 28 + 1)) as usize;
+                    let limit = next_start.min(offset.saturating_add(span_len));
+                    let mut k = 0usize;
+                    while offset + k < limit {
+                        let tok = prefix[offset + k];
+                        if tok != img && tok != img_break && tok != img_end {
+                            break;
+                        }
+                        prefix[offset + k] = Self::image_token_key(digest, height, width, k as i64);
+                        k += 1;
+                        if tok == img_end {
+                            break;
+                        }
+                    }
+                } else {
+                    let mut k = 0usize;
+                    while offset + k < next_start && prefix[offset + k] == pad_id {
+                        prefix[offset + k] = Self::image_token_key(digest, height, width, k as i64);
+                        k += 1;
+                    }
                 }
-            } else if tail_added < 16 {
+            } else if head_len == 256 && tail_added < 16 {
                 prefix.push(Self::image_tail_key(offset as i64, height, width, digest));
                 tail_added += 1;
             }

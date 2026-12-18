@@ -47,6 +47,9 @@ class NemoSession final : public ffi::SessionBackend {
     std::optional<LookupIndex> lookup;
     std::shared_ptr<Constraint> grammar;
     bool dead_end = false;
+    std::vector<ImageInput> images;
+    std::vector<StagedImage> staged_images;
+    std::vector<EncodedImageSpan> encoded_images;
   };
  public:
   NemoSession(Model& model, int capacity, bool draft, int cache_mib=0, bool resume=false, int slots=1,
@@ -116,13 +119,41 @@ class NemoSession final : public ffi::SessionBackend {
       }
       Check(!grammar->Terminated(), "constraint_replay: the output so far is complete");
     }
-    auto& s = Choose(id,r);
+    std::vector<ImageInput> imgs = ToImageInputs(r.images);
+    if (!imgs.empty()) {
+      Check(model_.HasVision(), "this engine runs without the vision tower; start serve with --vision 1");
+      try {
+        ValidateImages(imgs, r.ids);
+      } catch (const std::runtime_error& e) {
+        throw ffi::Failure(CRUCIBLE_E_REFUSED, e.what());
+      }
+    }
+    auto& s = Choose(id,r,imgs);
+    std::vector<StagedImage> staged(imgs.size());
+    if (!imgs.empty()) {
+      const size_t planned = cache_.PlannedMatch(s.cache, r, imgs);
+      const auto need = ImagesToEncode(imgs, planned);
+      size_t kept_bytes = 0;
+      try {
+        for (size_t idx : need) {
+          const size_t bytes = imgs[idx].Bytes();
+          const bool keep = kept_bytes + bytes <= kVisionStagedRgbBudget;
+          staged[idx] = VerifyAndStageImage(imgs[idx], keep);
+          if (keep) kept_bytes += bytes;
+        }
+      } catch (const std::runtime_error& e) {
+        throw ffi::Failure(CRUCIBLE_E_REFUSED, e.what());
+      }
+    }
     s.history = sampling::RequestPenalties(r.ids,o,r.phases,kVocab);
     s.request = r;
     s.options = o;
     s.phase = r.phases.InitialState();
     s.grammar = std::move(grammar);
     s.dead_end = false;
+    s.images = std::move(imgs);
+    s.staged_images = std::move(staged);
+    s.encoded_images.assign(s.images.size(), {});
     s.progress = {};
     s.progress.slot_context = cap;
     s.progress.prompt_tokens = r.ids.size();
@@ -148,7 +179,7 @@ class NemoSession final : public ffi::SessionBackend {
       }
       race.screen=!r.top_logprobs && !r.phases.HasSampling() && (!o.HostDraw() || race.temperature>0);
       model_.SetRace(race);
-      s.cursor = cache_.Open(s.cache,r);
+      s.cursor = cache_.Open(s.cache,r,s.images);
       s.progress.cached_tokens = s.cursor;
       if (s.cursor) s.progress.restore_seconds = Seconds(start);
       s.id = id;
@@ -202,7 +233,7 @@ class NemoSession final : public ffi::SessionBackend {
     CheckHealthy();
     try { return run(); } catch (...) { poisoned_ = true; throw; }
   }
-  Slot& Choose(uint64_t id, const ffi::OpenRequest& r) {
+  Slot& Choose(uint64_t id, const ffi::OpenRequest& r, const std::vector<ImageInput>& imgs) {
     Slot* best = nullptr;
     size_t longest = 0;
     // Prefer the longest matching live continuation. Break ties by using
@@ -211,7 +242,7 @@ class NemoSession final : public ffi::SessionBackend {
     for (auto& s : slots_) {
       Check(id && s.id!=id,"invalid or duplicate request ID");
       if (s.id) continue;
-      const size_t match = s.cache.Match(r);
+      const size_t match = s.cache.Match(r,imgs);
       if (!best || match>longest || (match==longest && age(s)<age(*best))) {
         best = &s;
         longest = match;
@@ -274,22 +305,53 @@ class NemoSession final : public ffi::SessionBackend {
   void PrefillTo(Slot& s, std::span<const int> prompt, int end, bool final) {
     if (s.cursor<end) {
       auto chunk = prompt.subspan(s.cursor,end-s.cursor);
-      const int logits = final && s.request.max_tokens ? 1 : 0;
-      const bool mtp = draft_ && (s.request.spec || s.cache.host || s.cache.live);
+      const bool want_mtp = draft_ && (s.request.spec || s.cache.host || s.cache.live);
+      const int want_logits = final && s.request.max_tokens ? 1 : 0;
+      if (!s.images.empty()) {
+        for (size_t i = 0; i < s.images.size(); ++i) {
+          const auto& img = s.images[i];
+          if (img.offset < end && img.End() > s.cursor && s.encoded_images[i].embeds.empty()) {
+            auto rgb = ConsumeStagedImage(s.staged_images[i], img);
+            auto embeds = model_.EncodeVisionImage(rgb.data(), img.height, img.width);
+            s.encoded_images[i] = {img.offset, img.End(), img.GridH(), img.GridW(), std::move(embeds)};
+          }
+        }
+      }
+      auto run_span = [&](std::span<const int> span, int span_pos, int span_logits) {
+        if (!s.images.empty()) {
+          std::vector<int> local_rows;
+          std::vector<float> flat_embeds;
+          CollectChunkOverrides(s.encoded_images, span_pos, int(span.size()), local_rows, flat_embeds);
+          if (!local_rows.empty()) {
+            model_.PrefillWithOverrides(span, span_pos, span_logits, want_mtp, local_rows, flat_embeds);
+            return;
+          }
+        }
+        // A later request can enable MTP on a prefix produced with spec=0.
+        model_.Prefill(span, span_pos, span_logits, want_mtp);
+      };
       const size_t aligned = (chunk.size() / 512) * 512;
       if (model_.PassRows() >= 512 && chunk.size() > 512 && aligned != chunk.size()) {
-        model_.Prefill(chunk.first(aligned),s.cursor,0,mtp);
-        model_.Prefill(chunk.subspan(aligned),s.cursor+int(aligned),logits,mtp);
+        run_span(chunk.first(aligned), s.cursor, 0);
+        run_span(chunk.subspan(aligned), s.cursor + int(aligned), want_logits);
       } else {
-        // A later request can enable MTP on a prefix produced with spec=0.
-        model_.Prefill(chunk,s.cursor,logits,mtp);
+        run_span(chunk, s.cursor, want_logits);
+      }
+      if (!s.images.empty()) {
+        for (size_t i = 0; i < s.images.size(); ++i) {
+          if (end >= s.images[i].End() && !s.encoded_images[i].embeds.empty()) {
+            s.encoded_images[i].embeds.clear();
+            s.encoded_images[i].embeds.shrink_to_fit();
+          }
+        }
       }
       s.cache.Append(chunk);
+      s.cache.RememberImages(s.images, size_t(end));
       s.cursor = end;
     } else if (s.request.max_tokens) model_.Readout();
     if (s.cache.host && (final || end==s.request.cache_prefix_tokens || end==s.request.shared_prefix_tokens)) {
       auto start = Clock::now();
-      cache_.Capture(s.cache,prompt.first(end),s.request.cache_control=="refresh");
+      cache_.Capture(s.cache,prompt.first(end),s.images,s.request.cache_control=="refresh");
       s.progress.capture_seconds += Seconds(start);
     }
   }
@@ -299,12 +361,22 @@ class NemoSession final : public ffi::SessionBackend {
     // A disconnect must not block the other slots for a full tail replay.
     // Further committed tokens stay in the client transcript. The next
     // turn prefills them under the usual interleave policy.
+    if (s.cache.live && ClampCachedTokens(s.cursor, s.images) != s.cursor) {
+      // A cancelled prefill that stopped mid-image leaves partial visual KV/GDP state.
+      // Invalidate the live slot so no later request can match across a split image span.
+      s.cache.live = false;
+      s.cache.ids.clear();
+      s.cache.images.clear();
+    }
     const size_t prompt=s.request.ids.size();
     if (slots_.size()>1 && model_.NeedsRebase() && s.cache.ids.size()>prompt+Info().pass_rows)
       s.cache.ids.resize(prompt+Info().pass_rows);
     cache_.Finish(s.cache,prompt);
     model_.Synchronize();
     if (s.cache.live && size_t(s.cursor)>s.request.ids.size()) s.progress.capture_seconds += Seconds(start);
+    s.images.clear();
+    s.staged_images.clear();
+    s.encoded_images.clear();
     s.lookup.reset();
     s.grammar.reset();
     s.dead_end = false;
@@ -468,13 +540,15 @@ class NemoClaim {
 template<class Network> class NemoEngine final : public ffi::EngineBackend {
  public:
   explicit NemoEngine(const ffi::LoadConfig& cfg)
-      : context_(AdmitContext(cfg.context,cfg.host_reserve_mib)), reserve_mib_(cfg.host_reserve_mib),
+      : context_(AdmitContext(cfg.context,cfg.host_reserve_mib,cfg.vision)), reserve_mib_(cfg.host_reserve_mib),
         draft_(cfg.mtp_window != 0),
         constraints_(StartConstraintService([ckpt = cfg.checkpoint] {
           return LoadTekkenConstraintVocab(ckpt + "/tekken.json", kVocab, kEos, {kToolCalls, kArgs});
         })),
-        network_(cfg.checkpoint,context_) {}
-  ffi::EngineInfo Info() const override { return {kVocab,context_,kPrefillGrid,2,72,kWidth}; }
+        network_(cfg.checkpoint,context_,cfg.vision) {}
+  ffi::EngineInfo Info() const override {
+    return {kVocab,context_,kPrefillGrid,2,72,kWidth,false,false,network_.HasVision()};
+  }
   std::unique_ptr<ffi::SessionBackend> CreateSession(const ffi::SessionConfig& cfg) override {
     if (created_) throw ffi::Failure(CRUCIBLE_E_BUSY,"reload the engine before creating another session");
     if (cfg.cache_mib < 0 || cfg.cache_mib > kServeMaxCacheMib)
@@ -507,10 +581,10 @@ template<class Network> class NemoEngine final : public ffi::EngineBackend {
     }
   }
  private:
-  static int AdmitContext(int context, [[maybe_unused]] int reserve_mib) {
+  static int AdmitContext(int context, [[maybe_unused]] int reserve_mib, [[maybe_unused]] bool vision) {
 #ifdef __HIPCC__
     // Check the process claim first. A duplicate load must report BUSY even if memory is low.
-    if (!FitsNano(Reservation(context, NumericsExact()),AvailableHostMemory().value_or(0),reserve_mib))
+    if (!FitsNano(Reservation(context, NumericsExact(), vision),AvailableHostMemory().value_or(0),reserve_mib))
       throw ffi::Failure(CRUCIBLE_E_REFUSED,"NemoChonk needs more free host memory for this context");
 #endif
     return context;
