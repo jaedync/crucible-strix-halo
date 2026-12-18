@@ -68,9 +68,9 @@ class Buffer {
   uint8_t* ptr_ = nullptr;
 };
 
-inline uint64_t Reservation(int context) {
+inline uint64_t Reservation(int context, bool exact = true) {
   Require(context > 0 && context <= kNemoContext, "context outside 1..1048576");
-  return kResident + kTables + (880ULL<<20) + 262144 + 6440ULL*context;
+  return (exact ? kResident : kPackedResident) + kTables + (880ULL<<20) + 262144 + 6440ULL*context;
 }
 // Admission at session creation covers only allocations after engine load.
 // Each additional slot holds a GDP bank, eight verification states, a draft
@@ -173,7 +173,7 @@ class Weights {
 #endif
       }
     }
-    const auto need = Reservation(context);
+    const auto need = Reservation(context, exact_);
 #ifdef __HIPCC__
     size_t available = 0, total = 0;
     HIP_OK(hipMemGetInfo(&available,&total));

@@ -188,7 +188,14 @@ class Network final : public Model {
   void Prefill(std::span<const int> ids, int pos, int logits, bool mtp) override {
     // Even a single appended row must use the cold prompt reduction order.
     prefill_ = true;
-    Model::Prefill(ids,pos,logits,mtp);
+    const size_t n = ids.size();
+    const size_t aligned = (n / 512) * 512;
+    if (!exact_ && n > 512 && aligned != n && logits <= int(n - aligned)) {
+      Model::Prefill(ids.first(aligned),pos,0,mtp);
+      Model::Prefill(ids.subspan(aligned),pos+int(aligned),logits,mtp);
+    } else {
+      Model::Prefill(ids,pos,logits,mtp);
+    }
     prefill_ = false;
   }
   bool NeedsRebase() const override { return !exact_; }

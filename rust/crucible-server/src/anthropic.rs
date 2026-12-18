@@ -795,4 +795,52 @@ mod tests {
             assert!(!got.contains("COUNTCANARY"));
         }
     }
+
+    #[test]
+    fn count_tokens_matches_messages_when_think_false_combines_with_effort_or_thinking() {
+        use crate::api::{validate_request, ValidateOptions};
+        let opts = ValidateOptions { default_thinking: true, ..ValidateOptions::new("m") };
+
+        // think: false alongside output_config.effort must keep thinking enabled on both endpoints.
+        for extra in [
+            r#""output_config": {"effort": "high"}, "think": false"#,
+            r#""output_config": {"effort": "high"}, "extra_body": {"think": false}"#,
+        ] {
+            let count_raw = format!(r#"{{"messages": [{{"role": "user", "content": "hi"}}], {extra}}}"#);
+            let msg_raw = format!(r#"{{"messages": [{{"role": "user", "content": "hi"}}], "max_tokens": 16, {extra}}}"#);
+            let count_body = chat_body(&j(&count_raw)).unwrap();
+            let msg_body = crate::messages_api::chat_body(&j(&msg_raw)).unwrap();
+            let count_req = validate_request(&count_body, "chat", &opts).unwrap();
+            let msg_req = validate_request(&msg_body, "chat", &opts).unwrap();
+            assert_eq!(count_req.enable_thinking, msg_req.enable_thinking, "{extra}");
+            assert!(count_req.enable_thinking, "{extra}");
+            assert_eq!(count_req.reasoning_effort, msg_req.reasoning_effort, "{extra}");
+        }
+
+        // think: false alongside thinking.type=enabled must conflict (400) on both endpoints.
+        for extra in [
+            r#""thinking": {"type": "enabled", "budget_tokens": 1024}, "think": false"#,
+            r#""thinking": {"type": "enabled", "budget_tokens": 1024}, "output_config": {"effort": "high"}, "think": false"#,
+        ] {
+            let count_raw = format!(r#"{{"messages": [{{"role": "user", "content": "hi"}}], {extra}}}"#);
+            let msg_raw = format!(r#"{{"messages": [{{"role": "user", "content": "hi"}}], "max_tokens": 16, {extra}}}"#);
+            let count_res = chat_body(&j(&count_raw)).and_then(|b| validate_request(&b, "chat", &opts));
+            let msg_res = crate::messages_api::chat_body(&j(&msg_raw)).and_then(|b| validate_request(&b, "chat", &opts));
+            assert!(count_res.is_err(), "count_tokens should refuse conflict: {extra}");
+            assert!(msg_res.is_err(), "messages should refuse conflict: {extra}");
+            assert_eq!(count_res.unwrap_err().status, msg_res.unwrap_err().status);
+        }
+
+        // think: false alongside thinking.type=disabled must agree (thinking disabled) on both endpoints.
+        let extra = r#""thinking": {"type": "disabled"}, "output_config": {"effort": "high"}, "think": false"#;
+        let count_body = chat_body(&j(&format!(r#"{{"messages": [{{"role": "user", "content": "hi"}}], {extra}}}"#))).unwrap();
+        let msg_body = crate::messages_api::chat_body(&j(&format!(
+            r#"{{"messages": [{{"role": "user", "content": "hi"}}], "max_tokens": 16, {extra}}}"#
+        )))
+        .unwrap();
+        let count_req = validate_request(&count_body, "chat", &opts).unwrap();
+        let msg_req = validate_request(&msg_body, "chat", &opts).unwrap();
+        assert_eq!(count_req.enable_thinking, msg_req.enable_thinking);
+        assert!(!count_req.enable_thinking);
+    }
 }

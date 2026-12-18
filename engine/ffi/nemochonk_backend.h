@@ -2,11 +2,13 @@
 #include "nemochonk_cache.h"
 #include "../model/nemochonk/model.h"
 #include "../model/nemochonk/schema.h"
+#include "../runtime/constraint_vocab.h"
 #include "../runtime/sampling_penalty.h"
 #include "../runtime/draft_policy.h"
 #include "../serve/serve_settings.h"
 #include "../gfx1151/runtime_memory_policy.h"
 #ifdef __HIPCC__
+#include "../layers/numerics.h"
 #include "../runtime/batch_admission.h"
 #include "../model/nemochonk/weights.h"
 #endif
@@ -18,6 +20,8 @@
 #include <span>
 
 namespace crucible::nemochonk {
+inline constexpr int kEos = 2, kToolCalls = 9, kArgs = 32, kThinkStart = 34, kThinkEnd = 35;
+
 inline bool FitsNano(uint64_t need, uint64_t available, int reserve_mib) {
   return reserve_mib >= 0 && available >= need && available-need >= (uint64_t(reserve_mib) << 20);
 }
@@ -41,10 +45,14 @@ class NemoSession final : public ffi::SessionBackend {
     sampling::PenaltyHistory history;
     PrefixCache::Resident cache;
     std::optional<LookupIndex> lookup;
+    std::shared_ptr<Constraint> grammar;
+    bool dead_end = false;
   };
  public:
-  NemoSession(Model& model, int capacity, bool draft, int cache_mib=0, bool resume=false, int slots=1)
-      : model_(model), cache_(model,cache_mib,resume,draft), capacity_(capacity), draft_(draft) {
+  NemoSession(Model& model, int capacity, bool draft, int cache_mib=0, bool resume=false, int slots=1,
+              ConstraintFactory constraints={})
+      : model_(model), cache_(model,cache_mib,resume,draft), capacity_(capacity), draft_(draft),
+        constraints_(std::move(constraints)) {
     Check(slots>=1 && slots<=kMaxSlots, "invalid slot count");
     slots_.resize(slots);
     for (int i=0;i<slots;++i) slots_[i].index = i;
@@ -76,19 +84,45 @@ class NemoSession final : public ffi::SessionBackend {
           r.shared_prefix_tokens >= 0 && size_t(r.shared_prefix_tokens) <= r.ids.size(), "invalid cache prefix");
     Check(r.lookup>=0 && r.lookup<kLookupRows && r.lookup_min>=1 && r.lookup_min<=32,
           "lookup must be in [0,7] and lookup_min in [1,32]");
-    Check(!r.ablate && !r.constraint && !r.phases.think_moe_top_k,
-          "unsupported request option");
+    Check(!r.ablate && !r.phases.think_moe_top_k, "unsupported request option");
     Check(r.top_logprobs >= 0 && r.top_logprobs <= kMaxTopLogprobs, "invalid logprob count");
+    if (r.top_logprobs > 0) {
+      Check(!r.constraint, "constraint_scoring: a constrained request has no top_logprobs");
+    }
+    Check(r.constraint_from >= -1 &&
+          (r.constraint_from < 0 || (r.constraint && size_t(r.constraint_from) <= r.ids.size())),
+          "constraint_from: the output start is past the prompt");
     sampling::Options o{r.temperature,r.top_k,r.top_p,r.min_p,r.seed,r.presence_penalty,
                         r.frequency_penalty,r.repetition_penalty,r.penalty_prompt};
     Check(o.Error(kVocab).empty() && o.penalty_prompt <= int(r.ids.size()), "invalid sampling parameters");
     if (r.phases.output_sampling) Check(r.phases.output_sampling->Error(kVocab).empty(), "invalid output sampling");
     if (r.phases.tool_sampling) Check(r.phases.tool_sampling->Error(kVocab).empty(), "invalid tool sampling");
+    std::shared_ptr<Constraint> grammar;
+    if (r.constraint) {
+      if (!constraints_)
+        throw ffi::Failure(CRUCIBLE_E_REFUSED, "constraint_unsupported: this engine has no structured output");
+      try {
+        grammar = constraints_(*r.constraint);
+      } catch (const ConstraintError& e) {
+        throw ffi::Failure(CRUCIBLE_E_REFUSED, e.what());
+      }
+      const int stop_tok = grammar->StopToken();
+      const bool has_stop = (r.default_stop && stop_tok == kEos) ||
+                            std::find(r.stop_ids.begin(), r.stop_ids.end(), stop_tok) != r.stop_ids.end();
+      Check(has_stop, "constraint_stop: a constrained request must stop on the grammar's stop token");
+      const size_t from = r.constraint_from < 0 ? r.ids.size() : size_t(r.constraint_from);
+      for (size_t i = from; i < r.ids.size(); ++i) {
+        Check(grammar->Accept(r.ids[i]), "constraint_replay: the output so far breaks the constraint");
+      }
+      Check(!grammar->Terminated(), "constraint_replay: the output so far is complete");
+    }
     auto& s = Choose(id,r);
     s.history = sampling::RequestPenalties(r.ids,o,r.phases,kVocab);
     s.request = r;
     s.options = o;
     s.phase = r.phases.InitialState();
+    s.grammar = std::move(grammar);
+    s.dead_end = false;
     s.progress = {};
     s.progress.slot_context = cap;
     s.progress.prompt_tokens = r.ids.size();
@@ -106,9 +140,9 @@ class NemoSession final : public ffi::SessionBackend {
       auto start = Clock::now();
       model_.Select(s.index);
       // The compact path needs one unpenalized min-p filter for every row.
-      // Other policies keep the full target sampler, including phase changes.
+      // Constrained sampled requests need full exact logits before filtering.
       Race race{};
-      if (o.temperature>0 && o.top_k==0 && o.top_p==1 && o.min_p>0 && !o.Penalized() && !r.phases.HasSampling()) {
+      if (!s.grammar && o.temperature>0 && o.top_k==0 && o.top_p==1 && o.min_p>0 && !o.Penalized() && !r.phases.HasSampling()) {
         // Round outward. The host repeats the exact min-p comparison.
         race = {o.temperature,o.temperature*(std::log(o.min_p)-1e-6),o.seed};
       }
@@ -240,9 +274,16 @@ class NemoSession final : public ffi::SessionBackend {
   void PrefillTo(Slot& s, std::span<const int> prompt, int end, bool final) {
     if (s.cursor<end) {
       auto chunk = prompt.subspan(s.cursor,end-s.cursor);
-      // A later request can enable MTP on a prefix produced with spec=0.
-      model_.Prefill(chunk,s.cursor,final && s.request.max_tokens ? 1 : 0,
-                     draft_ && (s.request.spec || s.cache.host || s.cache.live));
+      const int logits = final && s.request.max_tokens ? 1 : 0;
+      const bool mtp = draft_ && (s.request.spec || s.cache.host || s.cache.live);
+      const size_t aligned = (chunk.size() / 512) * 512;
+      if (model_.PassRows() >= 512 && chunk.size() > 512 && aligned != chunk.size()) {
+        model_.Prefill(chunk.first(aligned),s.cursor,0,mtp);
+        model_.Prefill(chunk.subspan(aligned),s.cursor+int(aligned),logits,mtp);
+      } else {
+        // A later request can enable MTP on a prefix produced with spec=0.
+        model_.Prefill(chunk,s.cursor,logits,mtp);
+      }
       s.cache.Append(chunk);
       s.cursor = end;
     } else if (s.request.max_tokens) model_.Readout();
@@ -265,6 +306,8 @@ class NemoSession final : public ffi::SessionBackend {
     model_.Synchronize();
     if (s.cache.live && size_t(s.cursor)>s.request.ids.size()) s.progress.capture_seconds += Seconds(start);
     s.lookup.reset();
+    s.grammar.reset();
+    s.dead_end = false;
     s.id = 0;
   }
   int Draw(Slot& s, int row, const sampling::Options& active) {
@@ -281,7 +324,34 @@ class NemoSession final : public ffi::SessionBackend {
   void Emit(Slot& s, Events& out, int row) {
     const auto& active = s.request.phases.Active(s.options,s.phase.phase);
     const auto greedy = model_.Greedy();
-    if (!active.HostDraw() && !greedy.empty() && greedy[row]!=-2) {
+    if (s.grammar) {
+      const auto position = s.request.ids.size() + s.progress.completion_tokens;
+      if (active.Penalized() && s.history.Active()) {
+        s.last = ChoosePenalized(*s.grammar,model_.Logits(row),active,s.history,position);
+      } else if (active.temperature > 0) {
+        s.last = ChooseKeyed(*s.grammar,model_.Logits(row),active,active.seed,position);
+      } else {
+        int g = -2;
+        if (!greedy.empty() && greedy[row] != -2) {
+          sampling::RequireFiniteHeadIds(greedy.subspan(row,1));
+          g = greedy[row];
+        } else {
+          g = sampling::FromLogits(model_.Logits(row),active).KeyedSample(active.seed,position);
+        }
+        s.last = ChooseGreedy(*s.grammar,g,[&] {
+          auto lg = model_.Logits(row);
+          return std::vector<float>(lg.begin(),lg.end());
+        });
+      }
+      if (s.grammar->DeadEnd()) {
+        s.dead_end = true;
+        auto event = s.progress;
+        event.kind = CRUCIBLE_EVENT_ERROR;
+        event.message = kConstraintDeadEndMessage;
+        out.push_back(std::move(event));
+        return;
+      }
+    } else if (!active.HostDraw() && !greedy.empty() && greedy[row]!=-2) {
       // Rejected rows never reach this point. Only a committed row can fail the request.
       sampling::RequireFiniteHeadIds(greedy.subspan(row,1));
       s.last = greedy[row];
@@ -293,7 +363,7 @@ class NemoSession final : public ffi::SessionBackend {
     if (s.history.Active()) s.history.Add(s.last);
     s.phase = s.request.phases.Step(s.phase,s.last);
     auto& stops = s.request.stop_ids;
-    s.progress.stopped = (s.request.default_stop && s.last == 2) ||
+    s.progress.stopped = (s.request.default_stop && s.last == kEos) ||
                          std::find(stops.begin(),stops.end(),s.last) != stops.end();
     ++s.progress.completion_tokens;
     auto event = s.progress;
@@ -303,7 +373,12 @@ class NemoSession final : public ffi::SessionBackend {
     out.push_back(std::move(event));
   }
   void Finish(Slot& s, Events& out) {
+    if (s.dead_end) {
+      Release(s);
+      return;
+    }
     if (!s.progress.stopped && s.progress.completion_tokens<uint64_t(s.request.max_tokens)) return;
+    if (s.grammar) s.progress.constraint_counts = s.grammar->counts;
     Release(s);
     s.progress.cache_bytes = cache_.Bytes();
     s.progress.kind = CRUCIBLE_EVENT_DONE;
@@ -317,10 +392,11 @@ class NemoSession final : public ffi::SessionBackend {
     int row=0;
     for (;;) {
       Emit(s,out,offset+row);
+      if (s.dead_end) break;
       const int next=fork.Child(input,row,s.last);
       if (next<0) break;
       ++s.progress.draft_accepted;
-      if (s.progress.stopped) break;
+      if (s.progress.stopped || (s.grammar && s.grammar->Terminated())) break;
       row=next;
     }
     // The last emitted token is the next input, not part of this commit.
@@ -367,6 +443,7 @@ class NemoSession final : public ffi::SessionBackend {
   PrefixCache cache_;
   int capacity_;
   bool draft_, poisoned_ = false;
+  ConstraintFactory constraints_;
   uint64_t generation_ = 0;
   std::vector<Slot> slots_;
 };
@@ -392,7 +469,11 @@ template<class Network> class NemoEngine final : public ffi::EngineBackend {
  public:
   explicit NemoEngine(const ffi::LoadConfig& cfg)
       : context_(AdmitContext(cfg.context,cfg.host_reserve_mib)), reserve_mib_(cfg.host_reserve_mib),
-        draft_(cfg.mtp_window != 0), network_(cfg.checkpoint,context_) {}
+        draft_(cfg.mtp_window != 0),
+        constraints_(StartConstraintService([ckpt = cfg.checkpoint] {
+          return LoadTekkenConstraintVocab(ckpt + "/tekken.json", kVocab, kEos, {kToolCalls, kArgs});
+        })),
+        network_(cfg.checkpoint,context_) {}
   ffi::EngineInfo Info() const override { return {kVocab,context_,kPrefillGrid,2,72,kWidth}; }
   std::unique_ptr<ffi::SessionBackend> CreateSession(const ffi::SessionConfig& cfg) override {
     if (created_) throw ffi::Failure(CRUCIBLE_E_BUSY,"reload the engine before creating another session");
@@ -412,7 +493,9 @@ template<class Network> class NemoEngine final : public ffi::EngineBackend {
     if (!FitsSession(need,cfg.cache_mib,AvailableHostMemory().value_or(0),available,reserve_mib_))
       throw ffi::Failure(CRUCIBLE_E_REFUSED,"NemoChonk needs more free memory for these slots and cache");
 #endif
-    auto session = std::make_unique<NemoSession>(network_,cap,draft_,cfg.cache_mib,cfg.slot_resume,cfg.slots);
+    auto session = std::make_unique<NemoSession>(
+        network_,cap,draft_,cfg.cache_mib,cfg.slot_resume,cfg.slots,
+        ServeConstraintFactory(constraints_,kThinkEnd,kThinkStart));
     created_ = true;
     return session;
   }
@@ -427,7 +510,7 @@ template<class Network> class NemoEngine final : public ffi::EngineBackend {
   static int AdmitContext(int context, [[maybe_unused]] int reserve_mib) {
 #ifdef __HIPCC__
     // Check the process claim first. A duplicate load must report BUSY even if memory is low.
-    if (!FitsNano(Reservation(context),AvailableHostMemory().value_or(0),reserve_mib))
+    if (!FitsNano(Reservation(context, NumericsExact()),AvailableHostMemory().value_or(0),reserve_mib))
       throw ffi::Failure(CRUCIBLE_E_REFUSED,"NemoChonk needs more free host memory for this context");
 #endif
     return context;
@@ -436,6 +519,7 @@ template<class Network> class NemoEngine final : public ffi::EngineBackend {
   bool created_ = false;
   int context_, reserve_mib_;
   bool draft_;
+  std::shared_ptr<ConstraintService> constraints_;
   Network network_;
 };
 }  // namespace crucible::nemochonk

@@ -134,6 +134,31 @@ fn checked_json_calls_rejects_non_object_and_non_finite_arguments_as_parameter_j
 }
 
 #[test]
+fn checked_json_calls_maps_work_budget_exhaustion_to_malformed_parameter_json() {
+    // A schema with many branches + a large array argument exhausts WorkBudget inside matches(...).
+    let items: Vec<String> = (0..10_000).map(|i| i.to_string()).collect();
+    let big_args = format!(r#"{{"xs":[{}]}}"#, items.join(","));
+    let tools = list(
+        r#"[{"type":"function","function":{"name":"bulk","strict":true,"parameters":{
+            "type":"object","properties":{"xs":{"type":"array","items":{"anyOf":[{"type":"integer"},{"type":"string"}]}}},
+            "required":["xs"]}}}]"#,
+    );
+    let req = ToolRequest {
+        tools,
+        tool_choice: Value::str("auto"),
+        parallel_tool_calls: true,
+        constraint: false,
+    };
+    let mut out = ToolOutput::new(Flavor::Checkpoint, req, true, false).unwrap();
+    let call = list(&format!(
+        r#"[{{"id":"111111111","type":"function","function":{{"name":"bulk","arguments":{}}}}}]"#,
+        pyjson::dumps_compact(&Value::str(&big_args)).unwrap()
+    ));
+    let err = out.checked_json_calls(call).unwrap_err();
+    assert!(matches!(err, ToolError::Malformed { code: "parameter_json", .. }), "err={err:?}");
+}
+
+#[test]
 #[ignore = "set NEMOCHONK_CHECKPOINT to a Nano Preview directory with tekken.json"]
 fn exact_tekken_v15_ids() {
     let root = PathBuf::from(std::env::var_os("NEMOCHONK_CHECKPOINT").unwrap());

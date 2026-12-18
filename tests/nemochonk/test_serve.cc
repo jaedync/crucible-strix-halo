@@ -246,7 +246,8 @@ void Startup() {
   CHECK(ready.at("context") == "65536" && ready.at("streams") == "1" && ready.at("slot_contexts") == "[65536]");
   CHECK(ready.at("prefill_rows") == "16" && ready.at("line_bytes") == std::to_string(crucible::ServeLineBytes(65536)));
   CHECK(ready.at("ping") == "true" && ready.at("prefill_interleave") == "false" && ready.at("has_vision") == "false");
-  CHECK(!ready.contains("ablate_request") && !ready.contains("constraint") && !ready.contains("output_sampling"));
+  CHECK(ready.at("constraint") == "1");
+  CHECK(!ready.contains("ablate_request") && !ready.contains("output_sampling"));
   CHECK(Fields(ready.at("model")) == Fields(R"({"arch":"nemochonk","vocab":262144,"eos":2,"layers":72,"hidden":3072})"));
   CHECK(mock.load.checkpoint == "model" && mock.load.context == 65536 && mock.load.prefill_rows == 16);
   CHECK(mock.load.mtp_window == 4096 && mock.config.slots == 1 && mock.config.slot_contexts == std::vector<int>{65536});
@@ -666,5 +667,21 @@ int main() {
   DeepTree();
   Rejections();
   FatalErrors();
+  // Verify structured output and top_logprobs protocol fields.
+  {
+    Test t;
+    t.Send(R"({"op":"open","request_id":1,"request":{"ids":[7,8],"max_tokens":1,"temperature":0,"top_logprobs":3}})", "open");
+    CHECK(t.lines.size() == 2 && t.lines[0].at("event") == "\"opened\"");
+    t.Send(R"({"op":"close","request_id":1})", "close");
+    t.Bad(R"({"op":"open","request_id":2,"request":{"ids":[7,8],"max_tokens":2,"temperature":0,"top_logprobs":3}})", "open", true);
+    t.Bad(R"({"op":"open","request_id":3,"request":{"ids":[7,8],"max_tokens":1,"temperature":0,"top_logprobs":3,"constraint":{"kind":"json_object","spec":"","reasoning":0}}})", "open", true);
+    t.Send(R"({"op":"open","request_id":4,"request":{"ids":[7,8],"max_tokens":4,"constraint":{"kind":"json_schema","spec":"{\"type\":\"object\"}","reasoning":1},"constraint_from":2}})", "open");
+    CHECK(t.lines.size() == 2 && t.lines[0].at("event") == "\"opened\"");
+    CHECK(mock.active.at(4).request.constraint.has_value());
+    CHECK(mock.active.at(4).request.constraint->kind == "json_schema" && mock.active.at(4).request.constraint->reasoning);
+    CHECK(mock.active.at(4).request.constraint_from == 2);
+    t.Send(R"({"op":"close","request_id":4})", "close");
+    t.Bad(R"({"op":"open","request_id":5,"request":{"ids":[7,8],"max_tokens":4,"constraint_from":1}})", "open", true);
+  }
   std::puts("NemoChonk batch-v1 serve tests passed");
 }

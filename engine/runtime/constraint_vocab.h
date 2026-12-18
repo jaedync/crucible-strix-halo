@@ -34,6 +34,11 @@ inline ConstraintFamily Hy4ConstraintFamily() {
 // The same load for a family: its text tokens in place of the Qwen call tags.
 std::shared_ptr<ConstraintVocab> LoadConstraintVocab(const std::string& tokenizer_json_path,
                                                      const ConstraintFamily& family);
+// Mistral Tekken v15 vocabulary (tekken.json): raw byte tokens offset by special token count,
+// `stop` (e.g. 2 = </s>) as stop token, and `control_tokens` (e.g. 9 = [TOOL_CALLS], 32 = [ARGS])
+// given unique non-UTF-8 sentinels so only explicit {"type":"token","token":id} rules match them.
+std::shared_ptr<ConstraintVocab> LoadTekkenConstraintVocab(const std::string& tekken_json_path, int rows, int stop,
+                                                           const std::vector<int>& control_tokens);
 // A raw vocabulary (tests): token i is the text tokens[i]; an empty text is never legal; `stop` ends the grammar.
 std::shared_ptr<ConstraintVocab> MakeConstraintVocab(const std::vector<std::string>& tokens, int stop);
 int ConstraintVocabRows(const ConstraintVocab& vocab);
@@ -41,7 +46,7 @@ int ConstraintVocabRows(const ConstraintVocab& vocab);
 // request's constraint in its first phase. Throws ConstraintError with a fixed message (no schema text). The serve
 // loop never calls this: it uses ConstraintService.
 std::shared_ptr<Constraint> MakeConstraint(ConstraintVocab& vocab, const ConstraintSpec& spec,
-                                           int think_end = kConstraintThinkEnd);
+                                           int think_end = kConstraintThinkEnd, int think_start = -1);
 // The vendored library version (a CPU test checks the pin).
 std::string ConstraintLibraryVersion();
 
@@ -71,10 +76,10 @@ CompileStatus CompileConstraint(ConstraintService& service, const ConstraintSpec
 // The constraint of a compiled `spec`. Throws ConstraintError: constraint_pending when it is not compiled (the serve
 // loop never waits for a compile), or the refusal of its compile.
 std::shared_ptr<Constraint> OpenCompiledConstraint(ConstraintService& service, const ConstraintSpec& spec,
-                                                   int think_end = kConstraintThinkEnd);
+                                                   int think_end = kConstraintThinkEnd, int think_start = -1);
 // The serve loop's factory (BatchSession::SetConstraintFactory): it never waits. A spec that is not compiled yet
 // queues its compile and throws ConstraintError kPendingMessage (the server opens it again, server/batch_backend.py);
 // a refused compile throws its refusal at once.
 ConstraintFactory ServeConstraintFactory(std::shared_ptr<ConstraintService> service,
-                                         int think_end = kConstraintThinkEnd);
+                                         int think_end = kConstraintThinkEnd, int think_start = -1);
 }  // namespace crucible

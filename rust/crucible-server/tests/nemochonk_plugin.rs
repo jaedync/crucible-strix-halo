@@ -82,7 +82,10 @@ fn name_or_tekken_alone_never_selects_the_nano_plugin() {
 
 #[test]
 fn admission_counts_the_draft_cache_even_when_speculation_is_off() {
-    assert_eq!(resident_bytes(1 << 20).unwrap(), 67_621_008_640);
+    use crucible_server::cli::nemochonk::{admit_layout_for, resident_bytes_for};
+    assert_eq!(resident_bytes_for(1 << 20, true).unwrap(), 67_621_008_640);
+    assert_eq!(resident_bytes_for(1 << 20, false).unwrap(), 60_366_484_160);
+    assert_eq!(resident_bytes_for(2, false).unwrap() - resident_bytes_for(1, false).unwrap(), 6_440);
     assert_eq!(resident_bytes(2).unwrap() - resident_bytes(1).unwrap(), 6_440);
     for bad in [0, -1, (1 << 20) + 1, i64::MAX] {
         assert!(resident_bytes(bad).is_err());
@@ -95,7 +98,14 @@ fn admission_counts_the_draft_cache_even_when_speculation_is_off() {
     assert!(admit(&host(128, 128), 1, -1, 0).is_err());
     // An explicit lower host reserve is allowed. The plugin receives this value too.
     admit(&host(96, 65), 1 << 20, 1024, 0).unwrap();
-    assert!(admit(&host(96, 65), 1 << 20, 1024, 2048).is_err());
+    // Exact mode still refuses 65 GiB free with 1 GiB reserve + 2 GiB cache; default mode fits.
+    assert!(admit_layout_for(&host(96, 65), 1 << 20, 1, false, 1024, 2048, true).is_err());
+    assert!(admit_layout_for(&host(96, 65), 1 << 20, 1, false, 1024, 2048, false).is_ok());
+    // Issue #143 part 3: 8 x 212,992 on a 128 GB host (~115 GiB MemAvailable) with 45 GiB reserve
+    // admits in default packed mode and refuses accurately in exact mode (CRUCIBLE_EXACT=1).
+    let host_128_45g = host(128, 115);
+    assert!(admit_layout_for(&host_128_45g, 212_992, 8, true, 45 * 1024, 2048, false).is_ok());
+    assert!(admit_layout_for(&host_128_45g, 212_992, 8, true, 45 * 1024, 2048, true).is_err());
 }
 
 #[test]
@@ -193,6 +203,15 @@ fn http_validation_maps_openai_efforts_to_v15_levels() {
     }
     assert!(chat(r#", "draft_adapt":1"#).is_err());
     assert!(chat(r#", "logprobs":true, "max_tokens":1"#).is_err());
+    {
+        use crucible_server::api::{validate_request, ValidateOptions};
+        let mut options = ValidateOptions::new("nano");
+        options.vocab = 262144;
+        options.call_form = Some("nemochonk".into());
+        let body = pyjson::loads(r#"{"prompt":"Hello","logprobs":true,"top_logprobs":5,"max_tokens":1,"temperature":0}"#).unwrap();
+        let lp = validate_request(&body, "completion", &options).unwrap();
+        assert_eq!(lp.top_logprobs, 5);
+    }
 }
 
 #[test]

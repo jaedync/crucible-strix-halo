@@ -693,7 +693,15 @@ impl ToolOutput {
             if !matches!(args, Value::Dict(_)) {
                 return Err(malformed("function arguments must be a JSON object.", "parameter_json"));
             }
-            if !matches(&args, parameters, parameters, &mut budget)? {
+            let matched = match matches(&args, parameters, parameters, &mut budget) {
+                Ok(matched) => matched,
+                Err(error @ (ToolError::Malformed { .. } | ToolError::Escape(_))) => return Err(error),
+                Err(ToolError::Stopped) => unreachable!("only the stream stops"),
+                Err(ToolError::Api(_) | ToolError::Value(_) | ToolError::Type(_)) => {
+                    return Err(malformed("invalid JSON value or parameter schema.", "parameter_json"))
+                }
+            };
+            if !matched {
                 if strict {
                     return Err(malformed("the arguments do not match the advertised schema.", "schema_mismatch"));
                 }

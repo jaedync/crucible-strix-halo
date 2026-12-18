@@ -8,6 +8,7 @@ pub mod deepseekv41;
 pub mod format_grammar;
 pub mod grammar_limits;
 pub mod hy4;
+pub mod nemochonk;
 pub mod pattern_grammar;
 pub mod schema_exact;
 
@@ -468,13 +469,6 @@ pub fn constraint(
     form: Option<&str>,
 ) -> Result<Option<Value>, ApiError> {
     let answer = response_format(body.get("response_format"), kind, field)?;
-    if form == Some("nemochonk") {
-        // The Nano plugin checks native JSON calls at the response boundary. Never arm Qwen tags.
-        if answer.is_some() {
-            return Err(ApiError::param("This engine has no structured output.", field).with_code("constraint_unsupported"));
-        }
-        return Ok(None);
-    }
     let need_calls = kind == "chat"
         && !tools.is_empty()
         && choice.as_str() != Some("none")
@@ -501,6 +495,7 @@ pub fn constraint(
     enum Built {
         Qwen(Calls),
         Block(Value),
+        NemoAuto(Value),
     }
     let calls = if !need_calls {
         None
@@ -508,6 +503,11 @@ pub fn constraint(
         hy4::tool_format(tools, choice, parallel)?.map(Built::Block)
     } else if form == Some("deepseekv41") {
         deepseekv41::tool_format(tools, choice, parallel)?.map(Built::Block)
+    } else if form == Some("nemochonk") {
+        nemochonk::tool_format(tools, choice, parallel, answer.is_some())?.map(|built| match built {
+            nemochonk::BuiltCalls::Block(format) => Built::Block(format),
+            nemochonk::BuiltCalls::AutoWithAnswer(calls) => Built::NemoAuto(calls),
+        })
     } else {
         tool_format(tools, choice, parallel)?.map(Built::Qwen)
     };
@@ -570,6 +570,10 @@ pub fn constraint(
                 None => text_then_calls(false),
             }
         }
+        (Some(Built::NemoAuto(calls)), Some(answer)) => {
+            Value::Dict(dict! {"type" => "or", "elements" => vec![answer_format(answer), calls]})
+        }
+        (Some(Built::NemoAuto(calls)), None) => calls,
         (Some(Built::Qwen(Calls::Format(format))), _) => format,
     };
     let spec = compact(&Value::Dict(dict! {"type" => "structural_tag", "format" => format}))?;

@@ -253,8 +253,8 @@ uint32_t KindCode(const std::string& kind) {
 }
 
 // The compile itself (only in a helper child). Throws ConstraintError with a fixed message.
-xgrammar::CompiledGrammar Compile(xgrammar::GrammarCompiler& compiler, uint32_t kind, const std::string& spec,
-                                  bool reasoning) {
+xgrammar::CompiledGrammar Compile(xgrammar::GrammarCompiler& compiler, const xgrammar::TokenizerInfo& info,
+                                  uint32_t kind, const std::string& spec, bool reasoning) {
   std::optional<xgrammar::Grammar> grammar;
   if (kind == 0 || kind == 1) {
     if (kind == 1 && !spec.empty()) Refuse(HelperStatus::kSpec);
@@ -268,7 +268,7 @@ xgrammar::CompiledGrammar Compile(xgrammar::GrammarCompiler& compiler, uint32_t 
     }
   } else if (kind == 2) {
     try {
-      auto result = xgrammar::Grammar::FromStructuralTag(spec);
+      auto result = xgrammar::Grammar::FromStructuralTag(spec, info);
       if (std::holds_alternative<xgrammar::StructuralTagError>(result)) Refuse(HelperStatus::kTag);
       grammar = std::get<xgrammar::Grammar>(std::move(result));
     } catch (const ConstraintError&) {
@@ -425,7 +425,7 @@ uint64_t AddressSpaceBytes() {
   std::string payload;
   try {
     xgrammar::GrammarCompiler compiler(info, 8, false);
-    const auto compiled = Compile(compiler, kind, spec, reasoning);
+    const auto compiled = Compile(compiler, info, kind, spec, reasoning);
     try {
       CheckMatcher(compiled, rows, stop, special);
     } catch (const std::bad_alloc&) {
@@ -795,14 +795,15 @@ struct ConstraintVocab {
     TrimHeap();
     return *grammar;
   }
-  std::shared_ptr<Constraint> Open(const xgrammar::CompiledGrammar& grammar, const ConstraintSpec& spec, int think_end) {
+  std::shared_ptr<Constraint> Open(const xgrammar::CompiledGrammar& grammar, const ConstraintSpec& spec, int think_end,
+                                   int think_start = -1) {
     std::unique_ptr<GrammarState> state;
     try {
       state = std::make_unique<XgrammarState>(grammar, rows, special);
     } catch (const std::exception&) {
       Refuse(HelperStatus::kMatcher);
     }
-    return std::make_shared<Constraint>(std::move(state), rows, stop, spec.reasoning, think_end);
+    return std::make_shared<Constraint>(std::move(state), rows, stop, spec.reasoning, think_end, think_start);
   }
 };
 
@@ -866,6 +867,120 @@ std::shared_ptr<ConstraintVocab> LoadConstraintVocab(const std::string& path, co
   return built;
 }
 
+namespace {
+std::string DecodeBase64Strict(const std::string& input) {
+  static constexpr int8_t kTable[256] = {
+      -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1, -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+      -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,62,-1,-1,-1,63, 52,53,54,55,56,57,58,59,60,61,-1,-1,-1,-2,-1,-1,
+      -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9,10,11,12,13,14, 15,16,17,18,19,20,21,22,23,24,25,-1,-1,-1,-1,-1,
+      -1,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40, 41,42,43,44,45,46,47,48,49,50,51,-1,-1,-1,-1,-1,
+      -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1, -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+      -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1, -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+      -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1, -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+      -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1, -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+  };
+  if (input.size() % 4 != 0) throw ConstraintError("constraint_vocab: the library refused the vocabulary");
+  std::string out;
+  out.reserve((input.size() / 4) * 3);
+  for (size_t i = 0; i < input.size(); i += 4) {
+    const int8_t a = kTable[static_cast<unsigned char>(input[i])];
+    const int8_t b = kTable[static_cast<unsigned char>(input[i + 1])];
+    const int8_t c = kTable[static_cast<unsigned char>(input[i + 2])];
+    const int8_t d = kTable[static_cast<unsigned char>(input[i + 3])];
+    if (a < 0 || b < 0 || c == -1 || d == -1) throw ConstraintError("constraint_vocab: the library refused the vocabulary");
+    if (c == -2 && (d != -2 || i + 4 != input.size()))
+      throw ConstraintError("constraint_vocab: the library refused the vocabulary");
+    if (d == -2 && i + 4 != input.size())
+      throw ConstraintError("constraint_vocab: the library refused the vocabulary");
+    out.push_back(static_cast<char>((a << 2) | (b >> 4)));
+    if (c >= 0) out.push_back(static_cast<char>(((b & 15) << 4) | (c >> 2)));
+    if (d >= 0) out.push_back(static_cast<char>(((c & 3) << 6) | d));
+  }
+  return out;
+}
+}  // namespace
+
+std::shared_ptr<ConstraintVocab> LoadTekkenConstraintVocab(const std::string& path, int rows, int stop,
+                                                           const std::vector<int>& control_tokens) {
+  if (rows <= 0 || stop < 0 || stop >= rows)
+    throw ConstraintError("constraint_vocab: bad vocabulary size or stop token");
+  std::vector<std::string> tokens(static_cast<size_t>(rows));
+  {
+    const std::string text = ReadFile(path);
+    picojson::value root;
+    const std::string error = picojson::parse(root, text);
+    if (!error.empty() || !root.is<picojson::object>())
+      throw ConstraintError("constraint_vocab: the tokenizer file is not JSON");
+    const auto& object = root.get<picojson::object>();
+    const auto cfg_it = object.find("config");
+    if (cfg_it == object.end() || !cfg_it->second.is<picojson::object>())
+      throw ConstraintError("constraint_vocab: no model vocabulary");
+    const auto& cfg = cfg_it->second.get<picojson::object>();
+    const auto spec_cnt_it = cfg.find("default_num_special_tokens");
+    if (spec_cnt_it == cfg.end() || !spec_cnt_it->second.is<int64_t>())
+      throw ConstraintError("constraint_vocab: no model vocabulary");
+    const int64_t specials = spec_cnt_it->second.get<int64_t>();
+    if (specials <= 0 || specials >= rows)
+      throw ConstraintError("constraint_vocab: bad vocabulary size or stop token");
+
+    const auto specials_it = object.find("special_tokens");
+    if (specials_it == object.end() || !specials_it->second.is<picojson::array>())
+      throw ConstraintError("constraint_vocab: no model vocabulary");
+    for (const auto& entry : specials_it->second.get<picojson::array>()) {
+      if (!entry.is<picojson::object>()) continue;
+      const auto& f = entry.get<picojson::object>();
+      const auto rank_it = f.find("rank"), str_it = f.find("token_str");
+      if (rank_it == f.end() || str_it == f.end() || !rank_it->second.is<int64_t>() ||
+          !str_it->second.is<std::string>())
+        continue;
+      const int64_t rank = rank_it->second.get<int64_t>();
+      if (rank < 0 || rank >= specials)
+        throw ConstraintError("constraint_vocab: an added token ID is out of range");
+      if (rank == stop) {
+        tokens[size_t(rank)] = str_it->second.get<std::string>();
+      }
+    }
+    if (tokens[size_t(stop)].empty())
+      throw ConstraintError("constraint_vocab: bad vocabulary size or stop token");
+    // Assign non-UTF-8 byte sentinels (0xFE 0xFF + id) to explicit grammar control tokens
+    // so they are never special-rejected by xgrammar yet never match UTF-8 JSON or text rules.
+    for (const int id : control_tokens) {
+      if (id < 0 || id >= specials || id == stop)
+        throw ConstraintError("constraint_vocab: an added token ID is out of range");
+      std::string sentinel(4, '\0');
+      sentinel[0] = static_cast<char>(0xfe);
+      sentinel[1] = static_cast<char>(0xff);
+      sentinel[2] = static_cast<char>(id & 0xff);
+      sentinel[3] = static_cast<char>((id >> 8) & 0xff);
+      tokens[size_t(id)] = std::move(sentinel);
+    }
+
+    const auto vocab_it = object.find("vocab");
+    if (vocab_it == object.end() || !vocab_it->second.is<picojson::array>())
+      throw ConstraintError("constraint_vocab: no model vocabulary");
+    for (const auto& entry : vocab_it->second.get<picojson::array>()) {
+      if (!entry.is<picojson::object>())
+        throw ConstraintError("constraint_vocab: no model vocabulary");
+      const auto& f = entry.get<picojson::object>();
+      const auto rank_it = f.find("rank"), bytes_it = f.find("token_bytes");
+      if (rank_it == f.end() || bytes_it == f.end() || !rank_it->second.is<int64_t>() ||
+          !bytes_it->second.is<std::string>())
+        throw ConstraintError("constraint_vocab: no model vocabulary");
+      const int64_t id = specials + rank_it->second.get<int64_t>();
+      if (id < specials || id >= rows)
+        throw ConstraintError("constraint_vocab: a token ID is out of range");
+      std::string decoded = DecodeBase64Strict(bytes_it->second.get<std::string>());
+      if (decoded.empty()) throw ConstraintError("constraint_vocab: the library refused the vocabulary");
+      tokens[size_t(id)] = std::move(decoded);
+    }
+  }
+  auto built = Build(tokens, rows, stop, false);
+  tokens.clear();
+  tokens.shrink_to_fit();
+  TrimHeap();
+  return built;
+}
+
 std::shared_ptr<ConstraintVocab> MakeConstraintVocab(const std::vector<std::string>& tokens, int stop) {
   return Build(tokens, int(tokens.size()), stop, false);
 }
@@ -885,7 +1000,8 @@ size_t ConstraintCacheEntries(const ConstraintVocab& vocab) {
   return vocab.lru.size();
 }
 
-std::shared_ptr<Constraint> MakeConstraint(ConstraintVocab& vocab, const ConstraintSpec& spec, int think_end) {
+std::shared_ptr<Constraint> MakeConstraint(ConstraintVocab& vocab, const ConstraintSpec& spec, int think_end,
+                                           int think_start) {
   const auto start = HelperClock::now();
   const ConstraintVocab::Key key{spec.kind, spec.spec, spec.reasoning};
   int hit = 1;
@@ -894,7 +1010,7 @@ std::shared_ptr<Constraint> MakeConstraint(ConstraintVocab& vocab, const Constra
     hit = 0;
     grammar = vocab.CompileAndCache(spec);
   }
-  auto constraint = vocab.Open(*grammar, spec, think_end);
+  auto constraint = vocab.Open(*grammar, spec, think_end, think_start);
   constraint->counts.cache_hit = hit;
   constraint->counts.compile_us = std::chrono::duration<double, std::micro>(HelperClock::now() - start).count();
   return constraint;
@@ -929,7 +1045,7 @@ class ConstraintService {
     return {CompileState::kCompiling, ""};
   }
 
-  std::shared_ptr<Constraint> Open(const ConstraintSpec& spec, int think_end) {
+  std::shared_ptr<Constraint> Open(const ConstraintSpec& spec, int think_end, int think_start = -1) {
     const ConstraintVocab::Key key{spec.kind, spec.spec, spec.reasoning};
     std::shared_ptr<ConstraintVocab> vocab;
     {
@@ -940,7 +1056,7 @@ class ConstraintService {
     }
     const auto grammar = vocab ? vocab->Find(key) : std::nullopt;
     if (!grammar) throw ConstraintError(kPendingMessage);
-    auto constraint = vocab->Open(*grammar, spec, think_end);
+    auto constraint = vocab->Open(*grammar, spec, think_end, think_start);
     constraint->counts.cache_hit = 1;
     return constraint;
   }
@@ -998,16 +1114,17 @@ std::shared_ptr<ConstraintService> StartConstraintService(std::function<std::sha
   return std::make_shared<ConstraintService>(std::move(load));
 }
 CompileStatus CompileConstraint(ConstraintService& service, const ConstraintSpec& spec) { return service.Compile(spec); }
-std::shared_ptr<Constraint> OpenCompiledConstraint(ConstraintService& service, const ConstraintSpec& spec, int think_end) {
-  return service.Open(spec, think_end);
+std::shared_ptr<Constraint> OpenCompiledConstraint(ConstraintService& service, const ConstraintSpec& spec,
+                                                   int think_end, int think_start) {
+  return service.Open(spec, think_end, think_start);
 }
-ConstraintFactory ServeConstraintFactory(std::shared_ptr<ConstraintService> service, int think_end) {
-  return [service = std::move(service), think_end](const ConstraintSpec& spec) {
+ConstraintFactory ServeConstraintFactory(std::shared_ptr<ConstraintService> service, int think_end, int think_start) {
+  return [service = std::move(service), think_end, think_start](const ConstraintSpec& spec) {
     const auto status = service->Compile(spec);
     if (status.state == CompileState::kRefused) throw ConstraintError(status.message);
     if (status.state == CompileState::kCompiling) throw ConstraintError(kPendingMessage);
     // Ready now; an eviction between the two calls is pending again (the next open compiles it again).
-    return service->Open(spec, think_end);
+    return service->Open(spec, think_end, think_start);
   };
 }
 

@@ -892,7 +892,7 @@ set(NEMO_MAP "${CMAKE_SOURCE_DIR}/engine/ffi/plugin_v1.map")
 add_library(crucible_plugin_nemochonk_host SHARED engine/ffi/nemochonk_backend.cc
   $<TARGET_OBJECTS:nemochonk_entry> $<TARGET_OBJECTS:crucible_c_api>)
 target_compile_options(crucible_plugin_nemochonk_host PRIVATE -O2 -fvisibility=hidden)
-target_link_libraries(crucible_plugin_nemochonk_host PRIVATE crucible_host Threads::Threads)
+target_link_libraries(crucible_plugin_nemochonk_host PRIVATE crucible_host crucible_constraint Threads::Threads)
 target_link_options(crucible_plugin_nemochonk_host PRIVATE "-Wl,--version-script=${NEMO_MAP}")
 set_target_properties(crucible_plugin_nemochonk_host PROPERTIES OUTPUT_NAME crucible_nemochonk_host
   LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib" LINK_DEPENDS "${NEMO_MAP}")
@@ -930,9 +930,10 @@ add_custom_command(OUTPUT "${NEMO_SO}"
   COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/lib"
   COMMAND "${HIPCC}" -shared -fPIC --offload-arch=${GPU_ARCH} --rocm-path=${ROCM_PATH}
           $<TARGET_OBJECTS:nemochonk_entry> $<TARGET_OBJECTS:crucible_c_api> ${NEMO_OBJECTS}
-          "$<TARGET_FILE:crucible_host>" "-Wl,--version-script=${NEMO_MAP}" -Wl,-z,defs
+          -Wl,--start-group "$<TARGET_FILE:crucible_host>" "$<TARGET_FILE:crucible_constraint>"
+          "$<TARGET_FILE:crucible_xgr_core>" -Wl,--end-group "-Wl,--version-script=${NEMO_MAP}" -Wl,-z,defs
           ${CRUCIBLE_LINK_RPATH} -pthread -o "${NEMO_SO}"
-  DEPENDS nemochonk_entry crucible_c_api crucible_host "${NEMO_MAP}" ${NEMO_OBJECTS}
+  DEPENDS nemochonk_entry crucible_c_api crucible_host crucible_constraint crucible_xgr_core "${NEMO_MAP}" ${NEMO_OBJECTS}
           $<TARGET_OBJECTS:nemochonk_entry> $<TARGET_OBJECTS:crucible_c_api>
   COMMAND_EXPAND_LISTS VERBATIM)
 add_custom_target(crucible_plugin_nemochonk DEPENDS "${NEMO_SO}")
@@ -945,9 +946,11 @@ foreach(unit IN ITEMS rollback cache lookup)
     COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/bin"
     COMMAND "${HIPCC}" --offload-arch=${GPU_ARCH} --rocm-path=${ROCM_PATH}
             $<TARGET_OBJECTS:nemochonk_${unit}_driver> $<TARGET_OBJECTS:nemochonk_entry>
-            $<TARGET_OBJECTS:crucible_c_api> ${NEMO_OBJECTS} "$<TARGET_FILE:crucible_host>"
+            $<TARGET_OBJECTS:crucible_c_api> ${NEMO_OBJECTS}
+            -Wl,--start-group "$<TARGET_FILE:crucible_host>" "$<TARGET_FILE:crucible_constraint>"
+            "$<TARGET_FILE:crucible_xgr_core>" -Wl,--end-group
             ${CRUCIBLE_LINK_RPATH} -pthread -o "${NEMO_CHECK}"
-    DEPENDS nemochonk_${unit}_driver nemochonk_entry crucible_c_api crucible_host ${NEMO_OBJECTS}
+    DEPENDS nemochonk_${unit}_driver nemochonk_entry crucible_c_api crucible_host crucible_constraint crucible_xgr_core ${NEMO_OBJECTS}
             $<TARGET_OBJECTS:nemochonk_${unit}_driver> $<TARGET_OBJECTS:nemochonk_entry>
             $<TARGET_OBJECTS:crucible_c_api>
     COMMAND_EXPAND_LISTS VERBATIM)
@@ -959,7 +962,7 @@ foreach(unit IN ITEMS loader ops session plugin linear gdp dsa serve)
   add_executable(${check} tests/nemochonk/test_${unit}.cc)
   target_compile_options(${check} PRIVATE -UNDEBUG)
   target_include_directories(${check} PRIVATE "${CMAKE_SOURCE_DIR}")
-  target_link_libraries(${check} PRIVATE crucible_host Threads::Threads ${CMAKE_DL_LIBS})
+  target_link_libraries(${check} PRIVATE crucible_host crucible_constraint Threads::Threads ${CMAKE_DL_LIBS})
   if(unit STREQUAL "plugin")
     add_dependencies(${check} crucible_plugin_nemochonk_host)
     add_test(NAME ${check} COMMAND ${check} $<TARGET_FILE:crucible_plugin_nemochonk_host>)

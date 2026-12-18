@@ -1025,9 +1025,6 @@ pub(crate) fn validate_with_recipe(
         }
     }
     let top = scoring_count(body, kind, count, temperature, stream)?;
-    if nemochonk && top != 0 {
-        return Err(ApiError::param("NemoChonk does not support logprobs.", "logprobs"));
-    }
     let mut constraint =
         crate::structured::constraint(body, kind, &tools, &choice, parallel, &o.format_field, o.call_form.as_deref())?;
     if constraint.is_some() && !o.structured {

@@ -4,6 +4,7 @@
 #include <cstring>
 #include <cstdio>
 #include <random>
+#include <unistd.h>
 using namespace crucible::ffi;
 using namespace crucible::nemochonk;
 
@@ -1027,4 +1028,209 @@ int main() {
   assert(FitsSession(need, 2048, need+(10240ULL<<20), need, 8192));
   assert(!FitsSession(need, 2048, need+(10240ULL<<20), need-1, 8192));
   assert(!FitsSession(need, 2048, need+(10240ULL<<20)-1, need, 8192));
+
+  // Verify 512-row prefill alignment split preserves cache frontiers and final logit emission.
+  {
+    struct RecordingFake : Fake {
+      struct Call { int pos, size, logits; };
+      std::vector<Call> calls;
+      int PassRows() const override { return 4096; }
+      void Prefill(std::span<const int> ids, int pos, int logits, bool mtp) override {
+        calls.push_back({pos, int(ids.size()), logits});
+        Model::Prefill(ids, pos, logits, mtp);
+      }
+    } rec;
+    NemoSession s(rec, 4096, true, 16, true, 1);
+    OpenRequest r;
+    r.ids.assign(2903, 7);
+    r.max_tokens = 1;
+    r.default_stop = false;
+    s.Open(1, r);
+    auto ev = s.Prefill(1, {}, 16, {});
+    assert(ev.size() == 2 && ev[0].kind == CRUCIBLE_EVENT_TOKEN && ev[1].kind == CRUCIBLE_EVENT_DONE);
+    assert(rec.calls.size() == 2);
+    assert(rec.calls[0].pos == 0 && rec.calls[0].size == 2560 && rec.calls[0].logits == 0);
+    assert(rec.calls[1].pos == 2560 && rec.calls[1].size == 343 && rec.calls[1].logits == 1);
+
+    // Cache prefix frontier at 1500 splits each sub-span into 512-aligned bulk + tail.
+    rec.calls.clear();
+    r.cache_control = "refresh";
+    r.cache_prefix_tokens = 1500;
+    s.Open(2, r);
+    ev = s.Prefill(2, {}, 16, {});
+    assert(ev.size() == 2 && ev[1].kind == CRUCIBLE_EVENT_DONE);
+    assert(rec.calls.size() == 4);
+    assert(rec.calls[0].pos == 0 && rec.calls[0].size == 1024 && rec.calls[0].logits == 0);
+    assert(rec.calls[1].pos == 1024 && rec.calls[1].size == 476 && rec.calls[1].logits == 0);
+    assert(rec.calls[2].pos == 1500 && rec.calls[2].size == 1024 && rec.calls[2].logits == 0);
+    assert(rec.calls[3].pos == 2524 && rec.calls[3].size == 379 && rec.calls[3].logits == 1);
+
+    // Already 512-aligned prompt runs in a single call.
+    rec.calls.clear();
+    r.ids.assign(2048, 9);
+    r.cache_prefix_tokens = 0;
+    s.Open(3, r);
+    ev = s.Prefill(3, {}, 16, {});
+    assert(ev.size() == 2 && rec.calls.size() == 1);
+    assert(rec.calls[0].pos == 0 && rec.calls[0].size == 2048 && rec.calls[0].logits == 1);
+  }
+
+  // Verify Tekken v15 xgrammar structured output: optional [THINK]/[/THINK], token-ID tool calls,
+  // rollback across all phases, greedy refusal fallback, and MTP-3 speculative verification.
+  {
+    const std::string path = "/tmp/nemochonk_test_tekken_" + std::to_string(getpid()) + ".json";
+    {
+      auto b64 = [](uint8_t byte) {
+        static constexpr char kA[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        std::string out(4, '=');
+        out[0] = kA[byte >> 2];
+        out[1] = kA[(byte & 3) << 4];
+        return out;
+      };
+      FILE* f = std::fopen(path.c_str(), "wb");
+      assert(f);
+      std::fprintf(f, "{\"config\":{\"version\":\"v15\",\"default_vocab_size\":192,\"default_num_special_tokens\":64},\"special_tokens\":[");
+      for (int i = 0; i < 64; ++i) {
+        const char* s = i == 2 ? "</s>" : i == 9 ? "[TOOL_CALLS]" : i == 32 ? "[ARGS]" : i == 34 ? "[THINK]" : i == 35 ? "[/THINK]" : "<sp>";
+        std::fprintf(f, "%s{\"rank\":%d,\"token_str\":\"%s\",\"is_control\":%s}",
+                     i ? "," : "", i, s, (i == 34 || i == 35) ? "false" : "true");
+      }
+      std::fprintf(f, "],\"vocab\":[");
+      for (int b = 0; b < 128; ++b) {
+        auto enc = b64(uint8_t(b));
+        std::fprintf(f, "%s{\"rank\":%d,\"token_bytes\":\"%s\"}", b ? "," : "", b, enc.c_str());
+      }
+      std::fprintf(f, "]}");
+      std::fclose(f);
+    }
+    auto vocab = crucible::LoadTekkenConstraintVocab(path, 192, kEos, {kToolCalls, kArgs});
+    std::remove(path.c_str());
+
+    const auto tok = [](char c) { return 64 + int(static_cast<unsigned char>(c)); };
+    const crucible::ConstraintSpec json_spec{
+        "json_schema",
+        R"({"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"],"additionalProperties":false})",
+        true};
+    // Path A: optional [THINK] -> free reasoning -> [/THINK] -> JSON -> EOS, with Rollback checks.
+    auto c = crucible::MakeConstraint(*vocab, json_spec, kThinkEnd, kThinkStart);
+    assert(!c->Armed() && !c->Free());
+    assert(c->Allows(kThinkStart) && c->Allows(tok('{')) && !c->Allows(tok('x')));
+    assert(c->Accept(kThinkStart));
+    assert(c->Free() && !c->Armed());
+    c->Rollback(1);
+    assert(!c->Free() && !c->Armed() && c->Allows(kThinkStart));
+    assert(c->Accept(kThinkStart));
+    assert(c->Accept(tok('!')));  // arbitrary reasoning token
+    assert(c->Accept(kThinkEnd));
+    assert(c->Armed());
+    c->Rollback(2);
+    assert(c->Free());
+    assert(c->Accept(tok('a')) && c->Accept(kThinkEnd) && c->Armed());
+    assert(!c->Accept(kThinkStart));  // [THINK] forbidden once armed
+    assert(!c->Accept(kToolCalls));   // [TOOL_CALLS] forbidden inside json_schema
+    for (char ch : std::string(R"({"ok":true})")) assert(c->Accept(tok(ch)));
+    assert(c->Accept(kEos) && c->Terminated());
+
+    // Path B: skip [THINK] directly into JSON.
+    auto c2 = crucible::MakeConstraint(*vocab, json_spec, kThinkEnd, kThinkStart);
+    assert(c2->Accept(tok('{')) && c2->Armed());
+    c2->Rollback(1);
+    assert(!c2->Armed() && !c2->Free() && c2->Allows(kThinkStart));
+
+    // Path C: reasoning=false forbids [THINK] at step 0.
+    auto c3 = crucible::MakeConstraint(*vocab, {"json_schema", json_spec.spec, false}, kThinkEnd, kThinkStart);
+    assert(c3->Armed() && !c3->Allows(kThinkStart) && c3->Allows(tok('{')));
+
+    // Path D: structural_tag with BOTH json_schema and native token-ID tool call.
+    const std::string combo = R"({"type":"structural_tag","format":{"type":"or","elements":[)"
+                              R"({"type":"json_schema","json_schema":{"type":"object","properties":{"a":{"type":"string"}},"required":["a"],"additionalProperties":false},"max_whitespace_cnt":16},)"
+                              R"({"type":"sequence","elements":[{"type":"token","token":9},{"type":"const_string","value":"fn"},{"type":"token","token":32},{"type":"json_schema","json_schema":{"type":"object","properties":{"x":{"type":"integer"}},"required":["x"],"additionalProperties":false},"max_whitespace_cnt":16}]}]}})";
+    auto c4 = crucible::MakeConstraint(*vocab, {"structural_tag", combo, true}, kThinkEnd, kThinkStart);
+    // Token 9 ([TOOL_CALLS]) is accepted as tool call trigger, followed by fn [ARGS] {"x":1} </s>.
+    assert(c4->Accept(kToolCalls));
+    assert(c4->Accept(tok('f')) && c4->Accept(tok('n')) && c4->Accept(kArgs));
+    for (char ch : std::string(R"({"x":1})")) assert(c4->Accept(tok(ch)));
+    assert(c4->Accept(kEos) && c4->Terminated());
+
+    // Token 9 ([TOOL_CALLS]) is NEVER accepted inside a JSON string value!
+    auto c5 = crucible::MakeConstraint(*vocab, {"structural_tag", combo, false}, kThinkEnd, kThinkStart);
+    for (char ch : std::string(R"({"a":")")) assert(c5->Accept(tok(ch)));
+    assert(!c5->Accept(kToolCalls) && !c5->Accept(kArgs));
+    for (char ch : std::string(R"(hi"})")) assert(c5->Accept(tok(ch)));
+    assert(c5->Accept(kEos) && c5->Terminated());
+
+    // End-to-end NemoSession with constraint + MTP-3 verification (greedy + sampled).
+    struct ConstrainedFake : Model {
+      std::vector<int> want;
+      std::vector<float> logits = std::vector<float>(8 * 192, -10.f);
+      std::array<int, 8> greedy{};
+      int prompt_len = 4;
+      void Reset() override {}
+      size_t SnapshotBytes(int, bool) const override { return 4; }
+      void Transfer(int, uint8_t*, bool, bool) override {}
+      void Readout() override {}
+      void Save() override {}
+      void Rollback(std::span<const int>, int) override {}
+      void Synchronize() override {}
+      std::span<const int> Greedy() const override { return greedy; }
+      std::span<const float> Logits(int row) override { return {logits.data() + row * 192, 192}; }
+      std::vector<int> Propose(int, int pos, int depth) override {
+        std::vector<int> out;
+        for (int i = 0; i < depth; ++i) {
+          size_t idx = size_t(std::max(0, pos - prompt_len + 1 + i));
+          out.push_back(idx < want.size() ? want[idx] : 64 + 'Z');
+        }
+        return out;
+      }
+      void Target(std::span<const int> ids, int pos, int rows) override {
+        std::fill(logits.begin(), logits.end(), -10.f);
+        const int first_out = pos + int(ids.size()) - rows;
+        for (int r = 0; r < rows; ++r) {
+          size_t idx = size_t(std::max(0, first_out + r - prompt_len + 1));
+          // On row 0 deliberately put an illegal token ('Z') highest so ChooseGreedy must mask it!
+          int legal = idx < want.size() ? want[idx] : kEos;
+          logits[r * 192 + legal] = 20.f;
+          if (r == 0 && legal != kEos) {
+            logits[r * 192 + 64 + 'Z'] = 30.f;
+            greedy[r] = 64 + 'Z';
+          } else {
+            greedy[r] = legal;
+          }
+        }
+      }
+      void Commit(std::span<const int>, int, bool) override {}
+    } cf;
+    std::string target_str = R"({"ok":true})";
+    for (char ch : target_str) cf.want.push_back(tok(ch));
+    cf.want.push_back(kEos);
+
+    NemoSession cs(cf, 256, true, 0, false, 1, [vocab](const crucible::ConstraintSpec& s) {
+      return crucible::MakeConstraint(*vocab, s, kThinkEnd, kThinkStart);
+    });
+    for (double temp : {0.0, 0.7}) {
+      OpenRequest req;
+      req.ids = {1, 3, 64 + 'a', 4};
+      req.max_tokens = 32;
+      req.spec = 3;
+      req.temperature = temp;
+      req.top_k = temp > 0 ? 16 : 0;
+      req.seed = 42;
+      req.constraint = crucible::ConstraintSpec{"json_schema", json_spec.spec, false};
+      cs.Open(1, req);
+      std::string got;
+      bool done = false;
+      auto ev = cs.Prefill(1, {}, 16, {});
+      while (!done) {
+        for (const auto& e : ev) {
+          if (e.kind == CRUCIBLE_EVENT_TOKEN && e.token != kEos) got.push_back(char(e.token - 64));
+          if (e.kind == CRUCIBLE_EVENT_DONE) {
+            assert(e.stopped && e.constraint_counts.has_value());
+            done = true;
+          }
+        }
+        if (!done) ev = cs.SpecStep(1);
+      }
+      assert(got == target_str);
+    }
+  }
 }
