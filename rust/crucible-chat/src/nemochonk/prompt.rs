@@ -40,9 +40,14 @@ fn content(message: &Value) -> Result<String> {
 }
 
 fn is_image_part(part: &Value) -> bool {
-    matches!(part.get("type").and_then(Value::as_str), Some("image" | "image_url"))
-        || part.get("image").is_some()
-        || part.get("image_url").is_some()
+    match part.get("type") {
+        Some(Value::Str(t)) => matches!(t.as_str(), "image" | "image_url"),
+        None | Some(Value::Null) => {
+            matches!(part.get("image"), Some(v) if !matches!(v, Value::Null))
+                || matches!(part.get("image_url"), Some(v) if !matches!(v, Value::Null))
+        }
+        _ => false,
+    }
 }
 
 /// Emit text and image placeholders from one message. Consecutive non-empty text chunks across

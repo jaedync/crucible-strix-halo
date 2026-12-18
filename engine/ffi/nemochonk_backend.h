@@ -316,6 +316,13 @@ class NemoSession final : public ffi::SessionBackend {
     // A disconnect must not block the other slots for a full tail replay.
     // Further committed tokens stay in the client transcript. The next
     // turn prefills them under the usual interleave policy.
+    if (s.cache.live && ClampCachedTokens(s.cursor, s.images) != s.cursor) {
+      // A cancelled prefill that stopped mid-image leaves partial visual KV/GDP state.
+      // Invalidate the live slot so no later request can match across a split image span.
+      s.cache.live = false;
+      s.cache.ids.clear();
+      s.cache.images.clear();
+    }
     const size_t prompt=s.request.ids.size();
     if (slots_.size()>1 && model_.NeedsRebase() && s.cache.ids.size()>prompt+Info().pass_rows)
       s.cache.ids.resize(prompt+Info().pass_rows);

@@ -1093,6 +1093,57 @@ int main() {
     catch (const Failure& e) { assert(e.Status() == CRUCIBLE_E_REFUSED); }
     assert(!vs.Poisoned());
 
+    // Regression: cancelling a multi-chunk vision prefill mid-image must NOT leave a reusable
+    // live prefix that a later text-only or multimodal request can match across the split image.
+    {
+      struct ChunkVisionFake : VisionFake {
+        int PassRows() const override { return 16; }
+      };
+      const std::string pm = "/tmp/nemochonk_test_vis_mid_" + std::to_string(getpid()) + ".rgb";
+      std::vector<uint8_t> rgbm(56u * 84u * 3u, 77);
+      FILE* fm = std::fopen(pm.c_str(), "wb");
+      assert(fm && std::fwrite(rgbm.data(), 1, rgbm.size(), fm) == rgbm.size());
+      std::fclose(fm);
+      const std::string dm = ComputeImageDigest(56, 84, rgbm.data(), rgbm.size());
+
+      // Image spans [10, 18) (56x84 => 2x3 merged => [10,10,10,12, 10,10,10,13]), straddling chunk=16.
+      std::vector<int> split_ids = {1, 3, 20, 21, 22, 23, 24, 25, 26, 27,
+                                    10, 10, 10, 12, 10, 10, 10, 13, 4, 28};
+      const std::vector<ImageInput> split_imgs = {{10, 56, 84, dm, pm}};
+      const auto split_meta = ExtractCachedImageMeta(split_imgs, 16);
+      assert(split_meta.size() == 1 && split_meta[0].offset == 10 && split_meta[0].end == 18);
+      assert(!CachedImagesMatch(split_meta, {}, 16));
+      assert(!CachedImagesMatch(split_meta, split_imgs, 16));
+
+      ChunkVisionFake cvm;
+      NemoSession cvs(cvm, 128, false, 16, true, 1);
+      OpenRequest r_split;
+      r_split.ids = split_ids;
+      r_split.max_tokens = 1;
+      r_split.images = {{10, 56, 84, dm, pm}};
+      auto ev_open = cvs.Open(10, r_split);
+      assert(ev_open.size() == 1 && ev_open[0].cached_tokens == 0);
+      // First chunk prefills [0, 16), stopping mid-image, then client cancels.
+      auto ev_chunk1 = cvs.Prefill(10, {}, 16, {});
+      assert(ev_chunk1.empty());
+      cvs.Close(10);
+
+      // Next request with identical prefix (text-only) MUST NOT reuse the split-image live slot.
+      OpenRequest r_text;
+      r_text.ids = split_ids;
+      r_text.max_tokens = 1;
+      auto ev_text = cvs.Open(11, r_text);
+      assert(ev_text.size() == 1 && ev_text[0].cached_tokens == 0);
+      cvs.Close(11);
+
+      // Next request with the same image MUST ALSO NOT reuse the split-image live slot.
+      auto ev_same = cvs.Open(12, r_split);
+      assert(ev_same.size() == 1 && ev_same[0].cached_tokens == 0);
+      cvs.Close(12);
+
+      std::remove(pm.c_str());
+    }
+
     std::remove(p1.c_str());
     std::remove(p2.c_str());
   }

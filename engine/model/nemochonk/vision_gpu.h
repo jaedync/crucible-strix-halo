@@ -72,10 +72,11 @@ __global__ void __launch_bounds__(256) VisionPatchEmbedKernel(
 }
 
 // RMSNorm (eps = 1e-5) over [rows, dim], writing BF16-rounded FP32 output.
+// x and out may alias for in-place norms (ln_pre, pre_mm_projector_norm), so omit __restrict__ on them.
 // Grid: rows, Block: 256. SCRATCH=0.
 __global__ void __launch_bounds__(256) VisionRmsNormKernel(
-    const float* __restrict__ x, const uint16_t* __restrict__ w_bf16,
-    int dim, float* __restrict__ out) {
+    const float* x, const uint16_t* __restrict__ w_bf16,
+    int dim, float* out) {
   const int row = int(blockIdx.x);
   const int tid = int(threadIdx.x);
   const int warp = tid >> 5;
@@ -277,11 +278,11 @@ __global__ void __launch_bounds__(256) VisionRoundBfKernel(float* __restrict__ x
 template <class Storage>
 __global__ void __launch_bounds__(256) ScatterEmbedOverridesKernel(
     Storage* __restrict__ dst, const int* __restrict__ local_rows, const float* __restrict__ embeds,
-    int streams, int row_shift) {
+    int streams, int row_shift, int max_rows) {
   const int idx = int(blockIdx.y);
   const int col = int(blockIdx.x) * 256 + int(threadIdx.x);
   const int row = local_rows[idx] - row_shift;
-  if (row < 0) return;
+  if (row < 0 || row >= max_rows) return;
   const float val_f = RoundBf(embeds[size_t(idx) * size_t(kWidth) + size_t(col)]);
   Storage val;
   if constexpr (std::is_same_v<Storage, uint16_t>) {
@@ -478,14 +479,15 @@ inline std::vector<float> GpuEncodeVisionImage(
 template <class Storage>
 inline void ScatterEmbedOverrides(Storage* dst, VisionGpuWorkspace& ws,
                                   std::span<const int> local_rows, std::span<const float> flat_embeds,
-                                  int streams, int row_shift = 0) {
+                                  int streams, int row_shift, int max_rows) {
   if (local_rows.empty()) return;
   const int count = int(local_rows.size());
-  Require(count <= kChunk && flat_embeds.size() == size_t(count) * size_t(kWidth), "invalid embed override span");
+  Require(count <= kChunk && flat_embeds.size() == size_t(count) * size_t(kWidth) && max_rows > 0,
+          "invalid embed override span");
   Buffer::Upload(ws.override_rows, local_rows.data(), local_rows.size_bytes());
   Buffer::Upload(ws.out, flat_embeds.data(), flat_embeds.size_bytes());
   vision_detail::ScatterEmbedOverridesKernel<<<dim3(kWidth / 256, count), 256>>>(
-      dst, ws.override_rows, ws.out, streams, row_shift);
+      dst, ws.override_rows, ws.out, streams, row_shift, max_rows);
   HIP_OK(hipGetLastError());
 }
 

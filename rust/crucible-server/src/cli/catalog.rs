@@ -144,7 +144,7 @@ pub const CATALOG: &[CatalogEntry] = &[
         ram_tier: "96 to 128 GB",
         disk_gb: 64,
         license: "Mistral 5 Ecosystem Open-Weight License",
-        modifiers: &["MTP-3"],
+        modifiers: &["MTP-3", "vision"],
         default_pick: true,
     },
     CatalogEntry {

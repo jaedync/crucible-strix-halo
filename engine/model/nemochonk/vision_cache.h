@@ -284,12 +284,13 @@ inline int ClampCachedTokens(int count, const std::vector<ImageInput>& images) n
   return count;
 }
 
+// Preserve every image that overlaps [0, prefix_len), including any image split by prefix_len,
+// so CachedImagesMatch fails closed against partially prefilled image spans.
 inline std::vector<CachedImageMeta> ExtractCachedImageMeta(const std::vector<ImageInput>& images, size_t prefix_len) {
   std::vector<CachedImageMeta> out;
   for (const auto& img : images) {
-    const int end = img.End();
-    if (size_t(end) > prefix_len) break;
-    out.push_back({img.offset, end, img.height, img.width, LowercaseHex(img.digest)});
+    if (size_t(img.offset) >= prefix_len) break;
+    out.push_back({img.offset, img.End(), img.height, img.width, LowercaseHex(img.digest)});
   }
   return out;
 }

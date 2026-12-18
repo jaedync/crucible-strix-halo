@@ -277,16 +277,18 @@ class Network final : public Model {
       Buffer::Upload(a_->gpu.tokens,tokens.data(),tokens.size_bytes());
       gpu::EmbedRows<<<dim3(kWidth/256,m),256>>>(a_->packed_streams,plan_.embedding,a_->gpu.tokens,3);
       if (!override_rows_.empty())
-        gpu::ScatterEmbedOverrides(a_->packed_streams, vision_ws_, override_rows_, override_embeds_, 3, 0);
+        gpu::ScatterEmbedOverrides(a_->packed_streams, vision_ws_, override_rows_, override_embeds_, 3, 0, m);
     } else {
       Embed(a_->streams,tokens,3);
       if (!override_rows_.empty())
-        gpu::ScatterEmbedOverrides(a_->streams, vision_ws_, override_rows_, override_embeds_, 3, 0);
+        gpu::ScatterEmbedOverrides(a_->streams, vision_ws_, override_rows_, override_embeds_, 3, 0, m);
     }
 #else
     for (int r=0;r<m;++r) Ops::Embed(a_->streams + r*3*kWidth,Embedding(tokens[r]),3);
+    Require(override_embeds_.size() == override_rows_.size() * size_t(kWidth), "invalid embed override size");
     for (size_t idx = 0; idx < override_rows_.size(); ++idx) {
       const int row = override_rows_[idx];
+      Require(row >= 0 && row < m, "embed override row out of range");
       const float* src = override_embeds_.data() + idx * kWidth;
       for (int s = 0; s < 3; ++s) {
         float* dst = a_->streams + (size_t(row) * 3 + s) * kWidth;
@@ -857,7 +859,7 @@ class Network final : public Model {
     }
     Embed(a_->temp,tokens,1);
     if (!override_rows_.empty())
-      gpu::ScatterEmbedOverrides(a_->temp, vision_ws_, override_rows_, override_embeds_, 1, use_anchor ? 0 : 1);
+      gpu::ScatterEmbedOverrides(a_->temp, vision_ws_, override_rows_, override_embeds_, 1, use_anchor ? 0 : 1, m);
     Norm(a_->temp,a_->temp,plan_.embed_norm,m);
     if (!use_anchor) {
       Buffer::Copy(a_->x,a_->hidden,m*kWidth*sizeof(float));

@@ -499,6 +499,22 @@ fn vision_resize_expand_prompt_and_admission() {
         r#"<s>[MODEL_SETTINGS]{"reasoning_effort": "high"}[/MODEL_SETTINGS][INST]Describe: [IMG] in brief.[/INST]"#
     );
 
+    // Text part with explicit "type":"text" and "image":null must NOT be treated as an image.
+    let text_with_null_image = pyjson::loads(
+        r#"[{"role":"user","content":[{"type":"text","text":"x","image":null}]}]"#,
+    )
+    .unwrap();
+    let segs_null = nemochonk::prompt(text_with_null_image.as_list().unwrap(), &[], Some("high"), true).unwrap();
+    assert!(!segs_null.contains(&Segment::Control(nemochonk::IMAGE)));
+    assert_eq!(
+        nemochonk::render(&segs_null),
+        r#"<s>[MODEL_SETTINGS]{"reasoning_effort": "high"}[/MODEL_SETTINGS][INST]x[/INST]"#
+    );
+
+    // Catalog advertises vision modifier alongside MTP-3.
+    let entry = crucible_server::cli::catalog::find_alias("nemochonk").unwrap();
+    assert!(entry.modifiers.contains(&"vision"));
+
     // Expand one [IMG] placeholder for a 56x84 (2x3 merged) image -> [10,10,10,12, 10,10,10,13].
     let img = VisionImage {
         height: 56,
