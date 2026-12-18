@@ -3,6 +3,20 @@
 Releases are numbered `v0.<train>.<fix>`. This file lists the newest release first.
 The same text is in the notes of each release on GitHub.
 
+## v0.46.4 (2026-12-17)
+
+### NemoChonk-Nano true 1..8-slot batched concurrency (`148.9 tok/s` at `C = 8`, `120.7 tok/s` at `C = 4`) and aligned CLI catalog defaults
+
+- Added true 1 to 8 slot batched AR and `MTP-3` decode and verification for NemoChonk-Nano (`engine/model/nemochonk/{batch_attention.h,batch_forward.h,batch_pass.h,kernels/batch_decode.h}`, `engine/ffi/{nemochonk_backend.h,nemochonk_serve.cc,nemochonk_cache.h}`, `rust/crucible-server/src/{cli/nemochonk.rs,sched/batch.rs}`), packing up to 32 active target rows across shared trunk, head, and grouped `W1/W2` expert routes while keeping per-slot GDP history, DSA KV, sampling state, prefix branching, in-slot resume, and bounded `--prefill-interleave 1` overlap (`257` zero-spill kernels in Bookworm ROCm `10.2`).
+- Measured live on Radeon 8060S (`gfx1151`, ROCm `10.2`, alternating prose and code prompts, `128` output tokens per client, 3-run medians, UMA peaks `58.21` to `59.33 GiB` across `1 × 1M` through `8 × 131K` and `61.58 GiB` under `C = 8` cache pressure):
+  - `C = 2`: `74.1 / 73.7 tok/s` AR (`T=0 / T=1`), `88.1 / 84.6 tok/s` `MTP-3`.
+  - `C = 4` (`4 × 262K`, `58.70 GiB`): `108.3 / 107.8 tok/s` AR, **`120.7 / 116.2 tok/s`** `MTP-3`.
+  - `C = 8` (`8 × 131K`, `59.33 GiB`): **`148.9 / 147.7 tok/s`** AR (`{"spec": 0}`), `146.0 / 142.8 tok/s` `MTP-3`.
+  - Single-stream parity (`n = 6` ABBA pairs vs `v0.46.3`): worst change `-0.18%`, prose `MTP-3` `70.21 / 65.75 tok/s`, math `MTP-3` `67.02 / 81.34 tok/s`, cold `2K / 16K` prefill `1,952 / 1,776 tok/s`.
+  - Shared-prefix reuse and latency: 4 concurrent HTTP clients reused `16,386` tokens in `0.698 s` warm TTFT (`0.174 s` max gap); a cold `16,408`-token HTTP prefill overlapping 3 decoding clients kept the max inter-token gap at `0.475 s`.
+- Verified live correctness and isolation: `4,608` full FP32 logit rows matched independent 1-slot AR bit-for-bit across `C = 4` and `C = 8` (`T=0` and `T=0.7`, AR and `MTP-3`), `8/8` multi-slot rollback cases passed `[3, 0, 2, 1]` in one step, live cancellation and replacement preserved surviving streams bit-for-bit, and `162`-row `KL(exact || runtime)` stayed at `0.01116` nats (`157/162` Top-1).
+- Aligned curated CLI catalog defaults (`rust/crucible-server/src/cli/catalog.rs`, `tools/crucible_cli/packs.py`, `docs/QUICKSTART.md`) with the `README.md` measured packs: `qwen4` defaults to `4.08 HQ` (`qwen4-4.5` for `4.5 bpw`), `glm5` defaults to `2.60 bpw` (`glm5-91g` for `91 GB`), and `nemochonk` is now a `default_pick` (`4.41 (MXFP4+Q4/5/6)`, `96 to 128 GB`, `MTP-3`).
+
 ## v0.46.3 (2026-12-17)
 
 ### NemoChonk-Nano mixed-precision trunk, adaptive contextual `MTP-3`, and WMMA prefill (`70.2` prose / `81.5` math `tok/s` `MTP-3`, `1,969` / `1,785 tok/s` prefill)

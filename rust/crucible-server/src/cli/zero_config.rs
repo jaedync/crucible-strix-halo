@@ -2198,7 +2198,7 @@ mod tests {
         .unwrap();
         assert_eq!(chosen.as_ref().map(|(a, _)| a.as_str()), Some("qwen4"));
         assert_eq!(chosen.as_ref().map(|(_, p)| p.as_path()), Some(cache_dir.join("fake-snap").as_path()));
-        assert_eq!(pulled.as_deref(), Some("ProCreations/Qwen4-35B-A3B-EXL3-4.5bpw"));
+        assert_eq!(pulled.as_deref(), Some("heni86/Qwen4-35B-A3B-exl3-4.0bpw-hq"));
         let txt = String::from_utf8(out).unwrap();
         assert!(txt.contains("crucible serve qwen4") && txt.contains("73 C NVMe thermal pause"), "{txt}");
 
