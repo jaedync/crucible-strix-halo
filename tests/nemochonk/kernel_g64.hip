@@ -255,6 +255,14 @@ static void CheckPackedInput() {
     const int offset=row/128*128*K+(col/8*128+row%128)*8+col%8;
     assert(got[offset]==format::Bfloat(want[i]));
   }
+  // Batched decode visits each 512-value strip in two wave loads.
+  g64::PackPrepared<Activate><<<m*K/256,256>>>(dx.ptr,packed.ptr);
+  NK_CHECK(hipGetLastError());
+  const auto batch=packed.Get();
+  for (int i=0;i<m*K;++i) {
+    const int j=i/16, lane=j%32, half=i%16/8;
+    assert(batch[(j/32*64+half*32+lane)*8+i%8]==format::Bfloat(want[i]));
+  }
 }
 
 // The dense clamp rounds after squaring. Check every possible BF16 input

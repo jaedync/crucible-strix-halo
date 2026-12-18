@@ -690,6 +690,12 @@ class Network final : public Model {
       Dsa(a_->heads+i*4096,a_->q+i*4096,a_->k+i*256,a_->v+i*256,a_->iq+i*512,
           a_->ik+i*128,a_->iw+i*4,slot_->kv[layer].Data(),scratch_.Data(),pos+i,layer==kDsa);
 #endif
+#ifdef __HIPCC__
+    if (!exact_ && pass_ && m>=8 && w.out.q8.bits==6) {
+      HIP_OK((kernels::g64::PreparedBatch<6,false>(w.out.q8,a_->heads,a_->update,m,a_->gpu.prepared)));
+      return;
+    }
+#endif
     const auto* input=Prepare(a_->heads,m*4096);
 #ifdef __HIPCC__
     if (next) {
@@ -702,6 +708,13 @@ class Network final : public Model {
   }
   void Dense(const DenseWeights& w, int m) {
 #ifdef __HIPCC__
+    if (!exact_ && pass_ && m>=8 && w.w1.q8.bits==5 && w.w2.q8.bits==5) {
+      // The shared W1 at eight rows still fits the two-column path better.
+      if (m==8 && w.w1.n==kInner) Mx(a_->mid,Prepare(a_->x,m*kWidth),w.w1,m);
+      else HIP_OK((kernels::g64::PreparedBatch<5,false>(w.w1.q8,a_->x,a_->mid,m,a_->gpu.prepared)));
+      HIP_OK((kernels::g64::PreparedBatch<5,true>(w.w2.q8,a_->mid,a_->update,m,a_->gpu.prepared)));
+      return;
+    }
     if (!exact_ && m%128==0) {
       auto* packed=reinterpret_cast<uint16_t*>(a_->gpu.prepared);
       if (m%512==0 && w.w1.q8.bits==5 && w.w2.q8.bits==5) {

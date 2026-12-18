@@ -54,6 +54,26 @@ static void Projection(int bits, int n, int k, bool panel=false) {
   }
 }
 
+template<int Bits,bool Activate>
+static void PreparedProjection(int k) {
+  constexpr int n=128;
+  std::vector<uint8_t> codes(n*k*Bits/8);
+  for (auto& v:codes) v=rng();
+  Buffer<uint8_t> weights(codes);
+  Buffer<uint16_t> scales(std::vector<uint16_t>(n*k/32,format::Bfloat(.117f)));
+  Buffer<float> x(Input(32*k)),work(32*k),y(33*n),ref(32*n);
+  g64::Matrix a{weights.ptr,scales.ptr,n,k,false,Bits};
+  linear::InputKernel<Activate><<<32*k/256,256>>>(x.ptr,work.ptr,32*k,true);
+  NK_CHECK(hipGetLastError());
+  for (int i=0;i<32;++i) NK_CHECK(g64::Project<true>(a,work.ptr+i*k,ref.ptr+i*n,1));
+  const auto expected=ref.Get();
+  for (int rows:{8,9,12,16,17,31,32}) {
+    NK_CHECK(hipMemset(y.ptr,0xff,y.n*sizeof(float)));
+    NK_CHECK((g64::PreparedBatch<Bits,Activate>(a,x.ptr,y.ptr,rows,work.ptr)));
+    Check(y,expected,rows*n);
+  }
+}
+
 static void WideBf(int bits) {
   constexpr int k=3072, n=256;
   auto data=Input(32*k);
@@ -292,6 +312,10 @@ int main() {
   Projection<false>(8,257,3072);
   Projection<true>(5,128,12288);
   SplitHead();
+  PreparedProjection<5,false>(3072);
+  PreparedProjection<5,true>(4096);
+  PreparedProjection<5,true>(12288);
+  PreparedProjection<6,false>(4096);
   WideBf(4);
   WideBf(8);
   DraftHeads();
