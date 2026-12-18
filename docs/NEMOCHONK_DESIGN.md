@@ -33,7 +33,8 @@ The loader checks each name, type, dimension and byte interval. The index cannot
 The server and direct plugin both require the pinned `params.json` bytes. Changing the MTP norm strategy changes inference without changing any tensor shape.
 Each data block starts at byte `8 + header_length`. The transfer buffer holds at most 64 MiB.
 The loader opens one shard at a time. In text-only mode it checks the vision tensors and skips their payloads.
-With `--vision`, it loads the `3,339,231,232`-byte BF16 vision tower alongside a `528 MiB` GPU scratch arena and injects projected `[N_img, 3072]` embeddings at `[IMG]` (`10`) positions before the three residual embedding copies. The plugin ABI stays at v1.
+With `--vision`, the loader reads the `3,339,231,232`-byte BF16 vision tower and reserves a `528 MiB` GPU scratch arena.
+It injects projected `[N_img, 3072]` embeddings at `[IMG]` (`10`) positions before the three residual embedding copies. The plugin ABI stays at v1.
 
 The 72 symbols in `hybrid_layer_pattern` describe 40 mixers and 32 feed-forward operations.
 Use zero-based symbol positions as `layers.i.` prefixes. An `E` uses the preceding mixer's position, not its own.
@@ -189,13 +190,15 @@ The draft uses the last committed row of its own slot.
 
 With multiple slots, prefill yields after 512 tokens or 256 in exact mode.
 An interleaved command runs one decode pass before that chunk. It never interrupts a speculative update.
-In default mode, any unaligned prefill chunk above 512 tokens splits into `(m / 512) * 512` aligned rows followed by the `m % 512` tail so tiled 512-row kernels run on the bulk while slicing any visual embedding overrides across the boundary.
+In default mode, an unaligned prefill chunk above 512 tokens splits into `(m / 512) * 512` aligned rows and an `m % 512` tail.
+The tiled 512-row kernels run on the aligned bulk, and visual embedding overrides slice cleanly across the boundary.
 
 ## Structured output and logprobs
 
 The plugin compiles native `xgrammar` constraints (`json_schema`, `json_object`, and Tekken v15 token-ID `[TOOL_CALLS]`/`[ARGS]` strict tool grammars) from `tekken.json`.
-A 3-state reasoning gate handles optional `[THINK]` (`34`) and `[/THINK]` (`35`) spans, masks Tekken control tokens during reasoning, and stays compatible with MTP verification and multi-slot serving.
-`/v1/completions` supports `top_logprobs` (`0..20` with `max_tokens: 1`, `temperature: 0`, and no active constraint) through the existing `Logits(0)` readout path.
+A 3-state reasoning gate handles optional `[THINK]` (`34`) and `[/THINK]` (`35`) spans and masks Tekken control tokens during reasoning.
+The gate stays compatible with MTP verification and multi-slot serving.
+`/v1/completions` supports `top_logprobs` (`0..20`, `max_tokens: 1`, `temperature: 0`, `stream: false`, no active constraint) through `Model::Logits(0)`.
 
 ## Prefix reuse
 
@@ -230,10 +233,13 @@ End a complete assistant turn with EOS 2. Reserve 10/12/13 for `[IMG]`, `[IMG_BR
 
 ## Vision
 
-Start `crucible serve` with `--vision` to load the 30-layer Pixtral vision tower (`hidden=2048`, 16 heads, `intermediate=6144` SwiGLU, `patch=14`, `max_image_size=1540`, `spatial_merge_size=2`, 2D interleaved RoPE `theta=10000`, `ln_pre` and `pre_mm_projector_norm` RMSNorm `eps=1e-5`, channel-major `2x2` `patch_merger`, and 2-layer GELU-tanh `vision_language_adapter`).
-Each image resizes to `(h_tok * 28, w_tok * 28)` (`1 <= h_tok, w_tok <= 55`) and expands in the prompt as `([10] * w_tok + [12]) * h_tok` with the final `12` replaced by `13`.
+Start `crucible serve` with `--vision` to load the 30-layer Pixtral vision tower (`hidden=2048`, 16 heads, `intermediate=6144` SwiGLU, `patch=14`, `max_image_size=1540`, `spatial_merge_size=2`).
+The tower uses 2D interleaved RoPE (`theta=10000`), `ln_pre` and `pre_mm_projector_norm` RMSNorm (`eps=1e-5`), a channel-major `2x2` `patch_merger`, and a 2-layer GELU-tanh `vision_language_adapter`.
+Each image resizes to `(h_tok * 28, w_tok * 28)` with `1 <= h_tok, w_tok <= 55`.
+In the prompt, the image expands as `([10] * w_tok + [12]) * h_tok`, and the final `12` becomes `13`.
 Projected vectors replace only `[IMG]` (`10`) embeddings before the three wide-residual stream copies and MTP teacher forcing; `[IMG_BREAK]` and `[IMG_END]` keep their vocabulary embeddings.
-Prefix cache entries and live slot resume track `(offset, end, height, width, sha256_digest)` per image so multi-turn follow-ups reuse cached image KV without re-running the vision tower, while different images with matching dimensions miss cleanly.
+Prefix cache entries and live slot resume track `(offset, end, height, width, sha256_digest)` for each image.
+Follow-up turns reuse cached image KV without running the vision tower again, while distinct same-size images miss cleanly.
 
 ## UMA reservation
 
@@ -281,6 +287,7 @@ Use the same fixture on a gfx1151 host with ROCm 10.2. The commands below assume
 python3 -m pytest -q tests/nemochonk
 cmake --build build --target nemochonk_gpu_tests crucible_plugin_nemochonk
 python3 tests/nemochonk/test_nemochonk_parity.py > build/nano.bin
+python3 tests/nemochonk/test_vision_parity.py --gpu-fixture | build/bin/nemochonk_vision_gpu
 for exact in 0 1; do
   export CRUCIBLE_EXACT=$exact
   build/bin/nemochonk_parity_gpu < build/nano.bin

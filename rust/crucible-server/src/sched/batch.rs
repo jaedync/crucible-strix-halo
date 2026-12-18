@@ -427,7 +427,8 @@ impl Batch {
                     let img = i64::from(crucible_chat::nemochonk::IMAGE);
                     let img_break = i64::from(crucible_chat::nemochonk::IMAGE_BREAK);
                     let img_end = i64::from(crucible_chat::nemochonk::IMAGE_END);
-                    let span_len = ((height / 28) * (width / 28 + 1)) as usize;
+                    let span_len =
+                        (height / 28).saturating_mul((width / 28).saturating_add(1)) as usize;
                     let limit = next_start.min(offset.saturating_add(span_len));
                     let mut k = 0usize;
                     while offset + k < limit {

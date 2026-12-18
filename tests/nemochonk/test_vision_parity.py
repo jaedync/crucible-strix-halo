@@ -312,7 +312,7 @@ int main() {
 
 
 if __name__ == "__main__":
-    # Emit binary fixture for full-geometry GPU parity test on fw01 when called with --gpu-fixture
+    # Emit binary fixture for full-geometry GPU parity test on a Strix Halo GPU when called with --gpu-fixture
     if "--gpu-fixture" in sys.argv:
         # Full NemoChonk vision dimensions (2048/16/6144/3072) with 2 layers for fast GPU check
         num_layers, hidden, heads, inner, text_dim = 2, 2048, 16, 6144, 3072

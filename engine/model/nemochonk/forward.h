@@ -199,15 +199,17 @@ class Network final : public Model {
     if (local_rows.empty()) return Prefill(ids, pos, logits, mtp);
     Require(plan_.vision.loaded, "embedding overrides require a loaded vision tower");
     Require(flat_embeds.size() == local_rows.size() * size_t(kWidth), "invalid embed override size");
-#ifdef __HIPCC__
     const size_t n = ids.size();
+    for (int row : local_rows) {
+      Require(row >= 0 && size_t(row) < n, "embed override row out of range");
+    }
+#ifdef __HIPCC__
     const size_t aligned = (n / 512) * 512;
     if (!exact_ && n > 512 && aligned != n && logits <= int(n - aligned)) {
       std::vector<int> head_rows, tail_rows;
       std::vector<float> head_embeds, tail_embeds;
       for (size_t i = 0; i < local_rows.size(); ++i) {
         const int row = local_rows[i];
-        Require(row >= 0 && size_t(row) < n, "embed override row out of range");
         const float* src = flat_embeds.data() + i * size_t(kWidth);
         if (size_t(row) < aligned) {
           head_rows.push_back(row);
@@ -234,7 +236,12 @@ class Network final : public Model {
 #ifdef __HIPCC__
   void Prefill(std::span<const int> ids, int pos, int logits, bool mtp) override {
     // Even a single appended row must use the cold prompt reduction order.
-    prefill_ = true;
+    struct PrefillScope {
+      bool& flag;
+      bool prev;
+      explicit PrefillScope(bool& f) : flag(f), prev(f) { flag = true; }
+      ~PrefillScope() { flag = prev; }
+    } scope(prefill_);
     const size_t n = ids.size();
     const size_t aligned = (n / 512) * 512;
     if (!exact_ && n > 512 && aligned != n && logits <= int(n - aligned)) {
@@ -243,7 +250,6 @@ class Network final : public Model {
     } else {
       Model::Prefill(ids,pos,logits,mtp);
     }
-    prefill_ = false;
   }
   bool NeedsRebase() const override { return !exact_; }
   void SavePrompt() override {
