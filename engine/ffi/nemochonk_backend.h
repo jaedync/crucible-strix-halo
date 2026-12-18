@@ -112,6 +112,7 @@ class NemoSession final : public ffi::SessionBackend {
         // Round outward. The host repeats the exact min-p comparison.
         race = {o.temperature,o.temperature*(std::log(o.min_p)-1e-6),o.seed};
       }
+      race.screen=!r.top_logprobs && !r.phases.HasSampling() && (!o.HostDraw() || race.temperature>0);
       model_.SetRace(race);
       s.cursor = cache_.Open(s.cache,r);
       s.progress.cached_tokens = s.cursor;

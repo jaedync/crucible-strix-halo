@@ -11,6 +11,8 @@ namespace crucible::nemochonk {
 struct Race {
   double temperature = 0, margin = 0;
   uint64_t seed = 0;
+  // Only an unmodified greedy or compact min-p draw can skip logits.
+  bool screen = false;
 };
 struct Packet {
   static constexpr int capacity = 1024;

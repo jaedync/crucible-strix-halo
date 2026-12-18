@@ -12,7 +12,7 @@ void Exercise(Network& net,int pos) {
   std::vector<int> prefix(pos,1460);
   prefix.front()=1;
   net.Reset();
-  net.SetRace({1.,std::log(.005)-1e-6,42});
+  net.SetRace({1.,std::log(.005)-1e-6,42,true});
   net.Prefill(prefix,0,1,true);
   std::vector<uint8_t> saved(net.SnapshotBytes(pos,true));
   net.Transfer(pos,saved.data(),false,true);

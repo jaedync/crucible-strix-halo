@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "kernel_fixture.h"
 #include "../../engine/model/nemochonk/kernels/g64.h"
+#include "../../engine/model/nemochonk/kernels/head_screen.h"
 
 #include <algorithm>
 #include <cassert>
@@ -337,7 +338,58 @@ static void CheckTail() {
   std::puts("PASS contextual draft tail");
 }
 
+// Force ties at the maximum and the exact min-p threshold. Exercise the
+// first and last token in each format and a row outside the FP32 proof.
+static void CheckScreen() {
+  constexpr int k=3072, high=65536, n=262144, low=n-high;
+  Buffer<screen::Table> table(1);
+  Buffer<uint8_t> codes(high*k+low*k*3/4);
+  Buffer<uint16_t> scales(high*k/64+low*k/32);
+  g64::Matrix a{codes.ptr,scales.ptr,high,k};
+  g64::Matrix b{codes.ptr+high*k,scales.ptr+high*k/64,low,k,false,6};
+  NK_CHECK(hipMemset(codes.ptr,0,codes.n));
+  NK_CHECK(hipMemset(scales.ptr,0,scales.n*2));
+  auto put=[&](int id,int value,float scale) {
+    const auto raw=format::Bfloat(scale);
+    if (id<high) {
+      NK_CHECK(hipMemset(a.values+id*k,value,1));
+      NK_CHECK(hipMemcpy(a.scales+id*k/64,&raw,2,hipMemcpyHostToDevice));
+    } else {
+      const int row=id-high, offset=(row/32*32*k+row%32*128)/2;
+      NK_CHECK(hipMemset(b.values+offset,value&63,1));
+      NK_CHECK(hipMemcpy(b.scales+row*k/32,&raw,2,hipMemcpyHostToDevice));
+    }
+  };
+  put(0,20,1); put(high-1,20,1); put(1,15,1);
+  put(high,-19,-1); put(n-1,15,1); put(2,1,0x1p-31f);
+  NK_CHECK(screen::Build(a,b,table.ptr));
+  std::vector<float> data(8*k);
+  for (int i=0;i<8;++i) data[i*k]=1;
+  data[5*k]=0; // No candidate cap, even for an all-zero row.
+  data[6*k]=0x1p31f; // Out-of-range activation: rescore the entire row.
+  Buffer<float> x(data), full(8*n), sparse(8*n), rough(8*n);
+  Buffer<uint32_t> work(8*k/2);
+  NK_CHECK(g64::Readout(a,b,x.ptr,full.ptr,8,work.ptr));
+  const auto ref=full.Get();
+  assert(ref[0]==20 && ref[high-1]==20 && ref[high]==19 && ref[1]==15 && ref[n-1]==15);
+  for (int rows:{1,4,8}) for (double margin:{0.,-5.}) {
+    NK_CHECK(screen::Project(a,b,table.ptr,x.ptr,rough.ptr,sparse.ptr,rows,margin));
+    const auto got=sparse.Get();
+    for (int r=0;r<rows;++r) {
+      const int start=r*n;
+      for (int i=start;i<start+n;++i) {
+        if (got[i]==-INFINITY) assert(double(ref[i])-ref[start]<margin);
+        else assert(std::memcmp(&got[i],&ref[i],sizeof(float))==0);
+      }
+      assert(got[start+2]==ref[start+2]);
+      assert(got[start+3]==(r==5 || r==6 ? 0 : -INFINITY));
+    }
+  }
+  std::puts("PASS bounded target: ties, both formats, exceptional scales and activations");
+}
+
 int main() {
+  CheckScreen();
   CheckGdpPanel();
   CheckPackedInput<3072,false>();
   CheckPackedInput<4096,true>();

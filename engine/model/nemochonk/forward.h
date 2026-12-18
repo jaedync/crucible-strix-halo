@@ -7,6 +7,7 @@
 #include "linear.h"
 #ifdef __HIPCC__
 #include "gpu_forward.h"
+#include "kernels/head_screen.h"
 #endif
 
 namespace crucible::nemochonk {
@@ -128,6 +129,8 @@ class Network final : public Model {
         HIP_OK(hipGetLastError());
       }
       Buffer::Fetch(wide_.data(),factors,sizeof(wide_));
+      screen_.Allocate(kernels::screen::kBytes);
+      HIP_OK(kernels::screen::Build(plan_.target_head,plan_.target_tail,Screen()));
     }
 #else
     scratch_.Allocate(dsa_scratch_bytes(capacity));
@@ -368,7 +371,16 @@ class Network final : public Model {
     if (host_.empty()) {
       const int n=compacted_ ? published_[logit_rows_-1]+1 : logit_rows_;
       host_.resize(n*kVocab);
-      Buffer::Fetch(host_.data(),(compacted_ || pass_) ? Scores() : a_->logits,host_.size()*sizeof(float));
+      const float* source=(compacted_ || pass_) ? Scores() : a_->logits;
+      if (screened_) {
+        // Neither an overflow nor an ABI read may overwrite the prior for
+        // the next draft. Commit, rollback and tail replay can all reuse
+        // the ordinary hidden buffer before this call.
+        HIP_OK(kernels::g64::Readout(plan_.target_head,plan_.target_tail,Screen()->hidden,
+                                     a_->x,n,reinterpret_cast<uint32_t*>(a_->gpu.prepared)));
+        source=a_->x;
+      }
+      Buffer::Fetch(host_.data(),source,host_.size()*sizeof(float));
     }
 #endif
     return {host_.data()+row*kVocab,kVocab};
@@ -402,6 +414,31 @@ class Network final : public Model {
                                      logits,prior,plan_.draft_head.n,1));
   }
   void BatchHead(const float*,int);
+  kernels::screen::Table* Screen() const {
+    return reinterpret_cast<kernels::screen::Table*>(screen_.Data());
+  }
+  // The draft needs a score in every band, even if the target sampler
+  // excludes the entire band. Store coarse scores as the draft prior and
+  // put only exact scores in the selection buffer. Never expose either
+  // through Logits(). An ineligible row sends the whole batch to Readout.
+  const float* TargetScores(const float* h,float* prior,int rows) {
+    static_assert(sizeof(a_->x)>=kernels::screen::max_rows*kVocab*sizeof(float));
+    double margin=0;
+    screened_=rows<=kernels::screen::max_rows;
+    for (int i=0;i<rows && screened_;++i) {
+      const auto& race=pass_ ? pass_->races[i] : slot_->race;
+      screened_=race.screen && race.margin>=-6 && race.margin<=0;
+      margin=std::min(margin,race.margin);
+    }
+    if (!screened_) {
+      HIP_OK(kernels::g64::Readout(plan_.target_head,plan_.target_tail,h,prior,rows,
+                                   reinterpret_cast<uint32_t*>(a_->gpu.prepared)));
+      return prior;
+    }
+    Buffer::Copy(Screen()->hidden,h,rows*kWidth*sizeof(float));
+    HIP_OK(kernels::screen::Project(plan_.target_head,plan_.target_tail,Screen(),h,prior,a_->x,rows,margin));
+    return a_->x;
+  }
   void ProposeBatch(std::span<const DecodeRow>,gpu::Windows&);
   void DraftRows(const gpu::Pass&,int);
   void CommitBatch(std::span<const DecodeRow>,const gpu::Windows&);
@@ -447,8 +484,8 @@ class Network final : public Model {
     if (pass_) return BatchHead(h,m);
     compacted_=false;
     if (!exact_) {
-      HIP_OK(kernels::g64::Readout(plan_.target_head,plan_.target_tail,h,a_->logits,m,nullptr));
-      gpu::SelectTarget(&a_->gpu,a_->logits,m,selected_.data(),packets_.data(),slot_->race);
+      const auto* scores=TargetScores(h,a_->logits,m);
+      gpu::SelectTarget(&a_->gpu,scores,m,selected_.data(),packets_.data(),slot_->race);
       if (slot_->prior.Data()) Buffer::Copy(slot_->prior.Data(),a_->logits+(m-1)*kVocab,kVocab*sizeof(float));
       host_.clear();
       logit_rows_=m;
@@ -801,7 +838,8 @@ class Network final : public Model {
   uint16_t* Tiles() const { return reinterpret_cast<uint16_t*>(tiles_.Data()); }
   Buffer tiles_;
   std::array<kernels::WideFactors,kPattern.size()> wide_{};
-  Buffer metadata_, packed_logits_;
+  Buffer metadata_, packed_logits_, screen_;
+  bool screened_=false;
   const gpu::Pass* pass_=nullptr;
   gpu::Pass* DevicePass() const { return reinterpret_cast<gpu::Pass*>(metadata_.Data()); }
   float* Scores() const { return reinterpret_cast<float*>(packed_logits_.Data()); }

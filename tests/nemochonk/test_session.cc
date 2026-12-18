@@ -224,6 +224,28 @@ void CheckSampling() {
   r.min_p=.005;
   r.max_tokens=3;
   r.spec=1;
+  // A raw maximum and one min-p margin do not certify a different
+  // sampling phase, penalties, top-k/p or a log probability request.
+  auto screen=[&](OpenRequest request,bool expected) {
+    session.Open(1,request);
+    assert(model.race.screen==expected);
+    session.Close(1);
+  };
+  screen(r,true);
+  auto request=r;
+  request.temperature=0;
+  screen(request,true);
+  request.presence_penalty=1;
+  screen(request,false);
+  request=r; request.presence_penalty=-1; screen(request,false);
+  request=r; request.frequency_penalty=.25; screen(request,false);
+  request=r; request.repetition_penalty=1.1; screen(request,false);
+  request=r; request.min_p=0; screen(request,false);
+  request=r; request.top_k=5; screen(request,false);
+  request=r; request.top_p=.9; screen(request,false);
+  request=r; request.top_logprobs=1; screen(request,false);
+  request=r; request.phases.output_sampling=crucible::sampling::Options{}; screen(request,false);
+  request=r; request.phases.tool_sampling=crucible::sampling::Options{}; screen(request,false);
   // Device arrival order differs from vocabulary order.
   model.packet.count=3;
   model.packet.items[0]={2,-2.f};

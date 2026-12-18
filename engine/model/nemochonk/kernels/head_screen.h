@@ -1,0 +1,194 @@
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+#include "g64.h"
+
+namespace crucible::nemochonk::kernels::screen {
+constexpr int k=3072, vocab=262144, max_rows=8, seeds=256;
+
+// This table never replaces the target. It bounds the score of each
+// vocabulary row in the runtime's Q8_G64 and Q6_G32 matrices.
+struct Table {
+  uint8_t codes[vocab*k/2];
+  uint16_t scales[vocab*k/32];
+  uint32_t packed[max_rows*k/2];
+  float hidden[max_rows*k];  // Unmodified input for a later full-logit request.
+  float radius[vocab];
+  float peaks[max_rows][seeds];
+  float2 cutoff[max_rows];
+};
+constexpr size_t kBytes=sizeof(Table);
+// The original reservation charges a BF16 head. Both target matrices,
+// the draft prefix and this table together still fit in that allocation.
+static_assert(kBytes+65536ULL*k*33/32+196608ULL*k*13/16+16384ULL*k*17/32<=2ULL*vocab*k);
+
+// Inputs and scales must already be BF16. With magnitudes in [2^-30,
+// 2^30] or zero, products, squared errors, reductions and unscaled FMAs
+// stay in normal FP32 range or equal zero. Rescore other values.
+__device__ __forceinline__ bool Safe(float v) {
+  const unsigned bits=__float_as_uint(v)&0x7fffffff;
+  return !bits || (!(bits&0xffff) && bits>=0x30800000 && bits<=0x4e800000);
+}
+
+template<int Bits>
+__global__ void Pack(g64::Matrix src,Table* dst,int first) {
+  __shared__ float2 partial[4];
+  const int t=threadIdx.x, lane=t%32, row=blockIdx.x, id=row+first;
+  float ww=0,ee=0;
+  for (int j=2*t;j<k;j+=256) {
+    float scale,u,v;
+    if constexpr (Bits==8) {
+      scale=format::Expand(src.scales[(row*k+j)/64]);
+      u=int8_t(src.values[row*k+j])*scale;
+      v=int8_t(src.values[row*k+j+1])*scale;
+    } else {
+      const g64::Block<6> b(src,row,j&~15);
+      scale=b.scale;
+      u=b.Value(j%16)*scale;
+      v=b.Value(j%16+1)*scale;
+    }
+    if (!Safe(scale)) { ee=INFINITY; u=v=0; }
+    float peak=fabsf(u)>fabsf(v) ? u : v;
+#pragma unroll
+    for (int d=8;d;d/=2) {
+      const float z=__shfl_xor(peak,d,16);
+      if (fabsf(z)>fabsf(peak) || (fabsf(z)==fabsf(peak) && z<peak)) peak=z;
+    }
+    auto code=[](float x,float s) {
+      return s ? int(fminf(7.f,fmaxf(-8.f,rintf(x/s)))) : 0;
+    };
+    float s=-peak/7.5f;
+    for (int iter=0;iter<3;++iter) {
+      const int a=code(u,s),b=code(v,s);
+      float xy=a*u+b*v, xx=a*a+b*b;
+#pragma unroll
+      for (int d=8;d;d/=2) {
+        xy+=__shfl_xor(xy,d,16);
+        xx+=__shfl_xor(xx,d,16);
+      }
+      s=xx ? xy/xx : 0;
+    }
+    s=format::Expand(format::Bfloat(s));
+    if (!Safe(s)) { ee=INFINITY; s=0; }
+    const int a=code(u,s), b=code(v,s);
+    if (lane%16==0) dst->scales[(id*k+j)/32]=format::Bfloat(s);
+    dst->codes[g64::LowOffset(id,j,k)/2]=(a&15)|((b&15)<<4);
+    const float x=u-a*s,y=v-b*s;
+    ee+=x*x+y*y;
+    ww+=u*u+v*v;
+  }
+  const float2 sum{linear::Sum(ee),linear::Sum(ww)};
+  if (!lane) partial[t/32]=sum;
+  __syncthreads();
+  if (t) return;
+  ee=ww=0;
+  for (auto p:partial) { ee+=p.x; ww+=p.y; }
+  // Let E=W-Q. Each decoded integer times a BF16 scale is exact in
+  // FP32. Both score trees have fewer than 32 roundings per leaf. The
+  // error of each dot is bounded by gamma(32)*||x||*||W|| (or ||Q||).
+  // Norm reductions have fewer than 128 roundings per leaf. gamma(128)
+  // is below 8e-6. Inflate both factors and use ||Q|| <= ||W||+||E||.
+  dst->radius[id]=1.0005f*sqrtf(ee)+0.0005f*sqrtf(ww);
+}
+inline hipError_t Build(g64::Matrix hi,g64::Matrix lo,Table* table) {
+  if (!table || !g64::HeadShape(hi,lo) || hi.n+lo.n!=vocab) return hipErrorInvalidValue;
+  Pack<8><<<hi.n,128>>>(hi,table,0);
+  auto status=hipGetLastError();
+  if (status!=hipSuccess) return status;
+  Pack<6><<<lo.n,128>>>(lo,table,hi.n);
+  return hipGetLastError();
+}
+
+// Replay precisely the four FMA chains, group scale and reduction of
+// Dot and LowDot. Only lane zero has the target score.
+__device__ __forceinline__ float Score(g64::Matrix hi,g64::Matrix lo,const float* x,int id) {
+  const int lane=threadIdx.x%32;
+  float sum=0;
+#pragma unroll 2
+  for (int j=lane*16;j<k;j+=512) {
+    float p[4]={},scale;
+    if (id<hi.n) {
+      const int off=id*k+j;
+      const auto w=*reinterpret_cast<const U32x4*>(hi.values+off);
+      scale=format::Expand(hi.scales[off/64]);
+#pragma unroll
+      for (int i=0;i<16;++i) p[i%4]=fmaf(g64::Signed<false>(w[i/4],i%4),x[j+i],p[i%4]);
+    } else {
+      const g64::Block<6,true> b(lo,id-hi.n,j);
+      scale=b.scale;
+#pragma unroll
+      for (int i=0;i<16;++i) p[i%4]=fmaf(b.Value(i),x[j+i],p[i%4]);
+    }
+    sum=fmaf((p[0]+p[1])+(p[2]+p[3]),scale,sum);
+  }
+  return linear::Sum(sum);
+}
+
+// Any exact score lower-bounds the maximum. Use one candidate from
+// each shard so the lower bound stays tight even with a close race.
+static __global__ void Seed(g64::Matrix hi,g64::Matrix lo,const float* x,const float* rough,Table* table) {
+  const int r=blockIdx.y, shard=blockIdx.x*4+threadIdx.x/32;
+  const int first=shard*(vocab/seeds), lane=threadIdx.x%32;
+  int id=first+lane;
+  float best=-INFINITY;
+#pragma unroll
+  for (int i=first+lane;i<first+vocab/seeds;i+=32) {
+    float v=rough[r*vocab+i];
+    if (v>best) { best=v; id=i; }
+  }
+#pragma unroll
+  for (int d=16;d;d/=2) {
+    float v=__shfl_down(best,d,32);
+    int i=__shfl_down(id,d,32);
+    if (v>best) { best=v; id=i; }
+  }
+  const float score=Score(hi,lo,x+r*k,__shfl(id,0,32));
+  if (!lane) table->peaks[r][shard]=score;
+}
+
+static __global__ void Prepare(const float* x,Table* table) {
+  const int r=blockIdx.x,t=threadIdx.x;
+  float xx=0,peak=-INFINITY;
+  for (int j=t;j<k;j+=32) {
+    const float v=x[r*k+j];
+    xx=Safe(v) ? fmaf(v,v,xx) : INFINITY;
+  }
+  for (int i=t;i<seeds;i+=32) peak=fmaxf(peak,table->peaks[r][i]);
+  xx=linear::Sum(xx);
+#pragma unroll
+  for (int d=16;d;d/=2) peak=fmaxf(peak,__shfl_down(peak,d,32));
+  if (!t) table->cutoff[r]={peak,1.0005f*sqrtf(xx)};
+}
+
+static __global__ void Rescore(g64::Matrix hi,g64::Matrix lo,const float* x,const float* rough,
+                               float* y,const Table* table,double margin) {
+  const int r=blockIdx.y,i=blockIdx.x*128+threadIdx.x,lane=i%32;
+  const auto bound=table->cutoff[r];
+  const double delta=double(rough[r*vocab+i])-bound.x+double(bound.y)*table->radius[i];
+  // Strictly below: preserve all ties and every element Gather may read.
+  // Do not drop invalid candidates. The ordinary sampler handles them.
+  unsigned mask=__ballot(!(delta<margin) || !isfinite(delta));
+  float v=-INFINITY;
+  while (mask) {
+    const int j=__ffs(mask)-1;
+    const float total=Score(hi,lo,x+r*k,(i&~31)+j);
+    const float score=__shfl(total,0,32);
+    if (lane==j) v=score;
+    mask&=mask-1;
+  }
+  y[r*vocab+i]=v;
+}
+
+inline hipError_t Project(g64::Matrix hi,g64::Matrix lo,Table* table,const float* x,float* rough,
+                          float* sparse,int rows,double margin) {
+  if (!table || !g64::HeadShape(hi,lo) || hi.n+lo.n!=vocab || rows<1 || rows>max_rows)
+    return hipErrorInvalidValue;
+  g64::Matrix a{table->codes,table->scales,vocab,k,false,4};
+  const auto status=rows<=4 ? g64::ProjectLow<4,false>(a,x,rough,rows,false) :
+      g64::ProjectBf(a,x,rough,rows,table->packed,false);
+  if (status!=hipSuccess) return status;
+  Seed<<<dim3(seeds/4,rows),128>>>(hi,lo,x,rough,table);
+  Prepare<<<rows,32>>>(x,table);
+  Rescore<<<dim3(vocab/128,rows),128>>>(hi,lo,x,rough,sparse,table,margin);
+  return hipGetLastError();
+}
+}  // namespace crucible::nemochonk::kernels::screen

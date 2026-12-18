@@ -42,12 +42,11 @@ inline void Network::BatchHead(const float* h, int m) {
     return;
   }
   auto* a=&a_->gpu;
-  HIP_OK(kernels::g64::Readout(plan_.target_head,plan_.target_tail,h,Scores(),m,
-                               reinterpret_cast<uint32_t*>(a->prepared)));
-  gpu::SelectTarget(a,Scores(),m,selected_.data());
+  const auto* scores=TargetScores(h,Scores(),m);
+  gpu::SelectTarget(a,scores,m,selected_.data());
   if (!pass_->sampled) return;
   HIP_OK(hipMemsetAsync(a->packets,0,m*sizeof(Packet),0));
-  gpu::Gather<true><<<dim3(gpu::kCandidates,m),256>>>(Scores(),a->target,a->packets,0,DevicePass()->races);
+  gpu::Gather<true><<<dim3(gpu::kCandidates,m),256>>>(scores,a->target,a->packets,0,DevicePass()->races);
   Buffer::Fetch(packets_.data(),a->packets,m*sizeof(Packet));
   for (int i=0;i<m;++i) if (pass_->races[i].temperature>0) selected_[i]=-2;
 }
@@ -191,6 +190,8 @@ inline void Network::VerifyTree(int pos,TreeWindow window,const AcceptRows& acce
       // anchor, its logits rank the next draft, and the ABI sees no holes.
       for (int j=0;j<kDsa;++j) slot_->kv[j].Promote(pos+depth,pos+last);
       Buffer::Copy(a_->hidden+depth*kWidth,a_->hidden+last*kWidth,kWidth*sizeof(float));
+      // Lazy full logits read this copy after the ordinary workspace changes.
+      if (screened_) Buffer::Copy(Screen()->hidden+depth*kWidth,Screen()->hidden+last*kWidth,kWidth*sizeof(float));
       Buffer::Copy(a_->logits+depth*kVocab,a_->logits+last*kVocab,kVocab*sizeof(float));
       packets_[depth]=packets_[last];
       host_.clear();
