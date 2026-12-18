@@ -143,20 +143,6 @@ __global__ void __launch_bounds__(kNemoThreads) TiledKernel(
   else if (Paired && tile.span<=48) TiledBody<48,K,Paired,Striped>(table,tile,perm,x,y,activate,lhs,rhs,slots);
   else TiledBody<64,K,Paired,Striped>(table,tile,perm,x,y,activate,lhs,rhs,slots);
 }
-// Adjacent 64-row descriptors from the same expert can share a weight
-// panel. Pair aligned descriptors, never by route order or expert rank.
-__device__ __forceinline__ int PackedSpan(const Tile* tiles,int i,int bound) {
-  const Tile tile=tiles[i];
-  if (!tile.span) return 0;
-  if (i&4) {
-    if (tiles[i-4].expert==tile.expert && tiles[i-4].span==64) return 0;
-  } else if (tile.span==64 && i+4<bound) {
-    const Tile other=tiles[i+4];
-    if (other.expert==tile.expert) return 64+other.span;
-  }
-  return tile.span;
-}
-
 __device__ __forceinline__ void PackedSync() {
   __builtin_amdgcn_fence(__ATOMIC_RELEASE,"workgroup","local");
   __builtin_amdgcn_s_barrier();
@@ -241,8 +227,7 @@ __device__ __forceinline__ void PackedBody(ExpertTable table,Tile tile,const int
 [[maybe_unused]] static __global__ void __launch_bounds__(128) PackedW2(
     ExpertTable table,const Tile* tiles,const int* perm,
     const uint16_t* x,float* y,int slots) {
-  Tile tile=tiles[blockIdx.y];
-  tile.span=PackedSpan(tiles,blockIdx.y,gridDim.y);
+  const Tile tile=tiles[blockIdx.y];
   if (!tile.span) return;
   if (tile.expert==kExperts) {
     for (int i=threadIdx.x;i<tile.span*64;i+=128) y[perm[tile.first+i/64]*768+blockIdx.x*64+i%64]=0;

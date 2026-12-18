@@ -205,11 +205,11 @@ inline void Experts(Scratch* a, k::ExpertTable table, const int* ids, float* dow
     return;
   }
   if (grouped) {
-    HIP_OK(k::GroupRoutes(ids,slots,a->tiles,a->perm,a->ordinal,nullptr));
+    HIP_OK((k::GroupRoutes<false,128>(ids,slots,a->tiles,a->perm,a->ordinal,nullptr)));
     // The first panel rounds the activation and packs it for W2. Its
     // destination can reuse the larger FP32 decode/verification buffer.
     auto* packed=reinterpret_cast<uint16_t*>(mid);
-    const int bound=k::TileBound(slots);
+    const int bound=k::TileBound<128>(slots);
     // W2 first writes out after W1 has finished reading the grouped rows.
     auto* grouped_x=reinterpret_cast<uint16_t*>(out);
     k::linear::GroupInput<<<(slots*(kLatent/8)+255)/256,256>>>(down,grouped_x,a->perm,slots);

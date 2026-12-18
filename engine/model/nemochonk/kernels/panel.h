@@ -260,13 +260,14 @@ __device__ __forceinline__ void FirstBody(PanelStage& stage,PanelExpert w,const 
 [[maybe_unused]] static __global__ void __launch_bounds__(128) PackedW1(
     ExpertTable table,const Tile* tiles,const uint16_t* x,uint16_t* y,const uint16_t* activation,int slots) {
   const Tile tile=tiles[blockIdx.y];
-  const int span=PanelSpan(tiles,blockIdx.y,gridDim.y);
+  const int span=tile.span;
   if (!span || tile.expert==kExperts) return;
   __shared__ PanelStage stage;
   PanelExpert w{table[tile.expert],table[tile.expert+kExperts],activation,slots,tile.first};
   if (span<=32) FirstBody<32>(stage,w,x,y,span);
   else if (span<=64) FirstBody<64>(stage,w,x,y,span);
-  else FirstBody<80>(stage,w,x,y,span);
+  else if (span<=96) FirstBody<96>(stage,w,x,y,span);
+  else FirstBody<128>(stage,w,x,y,span);
 }
 
 template<int K,class Output,class Input>
