@@ -246,10 +246,11 @@ The server log gets one `crucible_lenient` line for each request that had ignore
 names, never their values.
 The startup log says when the mode is on.
 Use `enable_thinking`, `think`, or `thinking.type` for Chat. The types `enabled` and `adaptive` turn thinking on. The type `disabled` turns it off.
-`think` accepts a boolean or `"low"`, `"medium"`, `"high"`; when `reasoning_effort` (or `reasoning.effort`) is also set without `enable_thinking`, a leaked `think: false` from Open WebUI does not disable thinking.
+`think` accepts a boolean or `"low"`, `"medium"`, or `"high"` (the effort strings enable thinking and set `reasoning_effort`).
+When `reasoning_effort`, `reasoning.effort`, or `chat_template_kwargs.reasoning_effort` is set without `enable_thinking` or `thinking.type`, a leaked `think: false` from Open WebUI does not disable thinking.
 Only `enabled` accepts `thinking.budget_tokens`. It sets `max_thinking_tokens` to an integer from 1 through 262144.
-Chat accepts `thinking` and `reasoning` inside `extra_body`. Conflicting values return HTTP 400.
-A different name, such as `think`, returns HTTP 400.
+Chat accepts `think`, `thinking`, and `reasoning` inside `extra_body`. Conflicting values return HTTP 400.
+A different name, such as `thinking_mode`, returns HTTP 400.
 
 A history message takes `role`, `content`, and `reasoning_content`.
 An assistant message also takes `tool_calls`. A tool message also takes `tool_call_id` and `name`.

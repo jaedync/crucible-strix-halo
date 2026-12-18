@@ -13,8 +13,9 @@ Compare rates only for the same prompts, pack, settings and stream count. Some e
 
 ## Verbatim Copy Sweep v0.46.7
 
-We measured single-stream greedy (`T=0`) verbatim C++ snippet reproduction across all six model families on the 128 GB Radeon 8060S with ROCm 10.2 (`v0.46.7`, `256` output tokens, `0` reasoning tokens, `3`-run medians, strict-quiet server).
-This column shows the upper bound on prompt-copy workloads (`--lookup 7` on five families, DFlash2 on Inkling-2-Mini) alongside the real-world prose and code column in the [README](../README.md).
+We measured single-stream greedy (`T=0`) verbatim C++ snippet reproduction across all six model families on the 128 GB Radeon 8060S with ROCm 10.2.
+Each row gives the `3`-run median on an idle dedicated `v0.46.7` server (`256` output tokens, `0` reasoning tokens).
+This column shows the upper bound on prompt-copy workloads (`--lookup 7` on five families, DFlash2 on Inkling-2-Mini) next to the real-world prose and code column in the [README](../README.md).
 
 | Model | Measured pack | Speculative mode | Copy `T=0` median (tok/s) | Trials (tok/s) |
 |---|---|---|---:|---|
