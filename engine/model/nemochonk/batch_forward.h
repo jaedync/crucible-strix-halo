@@ -53,20 +53,24 @@ inline void Network::BatchHead(const float* h, int m) {
 }
 
 inline void Network::DraftRows(const gpu::Pass& p,int m) {
-  gpu::DraftInputs(DevicePass(),plan_.embedding,a_->temp,a_->x,m);
-  Norm(a_->temp,a_->temp,plan_.embed_norm,m);
-  Norm(a_->x,a_->x,plan_.hidden_norm,m);
-  gpu::Concat<<<dim3(kWidth/256,m),256>>>(a_->concat,a_->temp,a_->x);
-  Mx(a_->residual,Prepare(a_->concat,2*m*kWidth),plan_.input,m);
-  Norm(a_->shortcut,a_->residual,plan_.shortcut_norm,m);
-  Norm(a_->x,a_->residual,plan_.attention_norm,m);
-  Attention(plan_.draft_attention,m,0,kDsa);
-  Ops::Add(a_->residual,a_->residual,a_->update,m*kWidth,false);
-  Norm(a_->x,a_->residual,plan_.ffn_norm,m);
-  Ops::Round(a_->residual,m*kWidth);
-  Mixture(plan_.draft_experts,m,true);
-  Ops::Add(a_->residual,a_->residual,a_->update,m*kWidth,false);
-  Norm(a_->hidden,a_->residual,plan_.final_norm,m);
+  if (FuseDecode(m)) {
+    DecodeDraft({plan_.embedding,DevicePass()->tokens,DevicePass()->source,nullptr,nullptr},m,0,a_->hidden);
+  } else {
+    gpu::DraftInputs(DevicePass(),plan_.embedding,a_->temp,a_->x,m);
+    Norm(a_->temp,a_->temp,plan_.embed_norm,m);
+    Norm(a_->x,a_->x,plan_.hidden_norm,m);
+    gpu::Concat<<<dim3(kWidth/256,m),256>>>(a_->concat,a_->temp,a_->x);
+    Mx(a_->residual,Prepare(a_->concat,2*m*kWidth),plan_.input,m);
+    Norm(a_->shortcut,a_->residual,plan_.shortcut_norm,m);
+    Norm(a_->x,a_->residual,plan_.attention_norm,m);
+    Attention(plan_.draft_attention,m,0,kDsa);
+    Ops::Add(a_->residual,a_->residual,a_->update,m*kWidth,false);
+    Norm(a_->x,a_->residual,plan_.ffn_norm,m);
+    Ops::Round(a_->residual,m*kWidth);
+    Mixture(plan_.draft_experts,m,true);
+    Ops::Add(a_->residual,a_->residual,a_->update,m*kWidth,false);
+    Norm(a_->hidden,a_->residual,plan_.final_norm,m);
+  }
   if (exact_) gpu::ExactHead(plan_.head,a_->hidden,Scores(),m);
   else {
     // The contextual tail must see the last committed target row, not
@@ -134,6 +138,8 @@ inline void Network::TeachBatch(std::span<const DecodeRow> rows,const gpu::Windo
   const int m=p.count;
   if (!m) return;
   Buffer::Upload(DevicePass(),&p,sizeof(p));
+  if (FuseDecode(m))
+    return DecodeDraft({plan_.embedding,DevicePass()->tokens,DevicePass()->source,nullptr,nullptr},m,0,nullptr);
   gpu::DraftInputs(DevicePass(),plan_.embedding,a_->temp,a_->x,m);
   Norm(a_->temp,a_->temp,plan_.embed_norm,m);
   Norm(a_->x,a_->x,plan_.hidden_norm,m);

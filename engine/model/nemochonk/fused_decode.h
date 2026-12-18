@@ -46,12 +46,12 @@ struct InputGrid {
   Projection main,key,value,index,gate,down;
 };
 
-template<int Rows,int Bits,bool Round=true>
+template<int Rows,int Bits,bool Round=true,bool Compact=false>
 __device__ __forceinline__ bool LowRange(unsigned& wave,Projection p,const float* x) {
   constexpr int cols=k::g64::kLowCols<Bits,Rows>;
   const unsigned row=wave*cols;
   if (row<unsigned(p.w.n)) {
-    k::g64::LowDot<Bits,Rows>(p.w,x,p.y,row,Rows,p.w.n,Round);
+    k::g64::LowDot<Bits,Rows,false,Compact>(p.w,x,p.y,row,Rows,p.w.n,Round);
     return true;
   }
   wave-=p.w.n/cols;
@@ -86,7 +86,7 @@ __global__ void __launch_bounds__(k::linear::kNemoThreads) InputProjections(Inpu
     } else if (Q8Range<Rows,true,true>(wave,p.index,p.raw)) return;
   }
   if (Q8Range<Rows,true,false>(wave,p.gate,p.shortcut)) return;
-  LowRange<Rows,Down,false>(wave,p.down,p.shortcut);
+  LowRange<Rows,Down,false,true>(wave,p.down,p.shortcut);
 }
 
 template<class Launch> inline void DecodeWidth(int rows,Launch launch) {
@@ -146,7 +146,7 @@ __global__ void __launch_bounds__(k::linear::kNemoThreads) ExpertProjection(Expe
     return;
   }
   unsigned wave=((blockIdx.y-slots)*gridDim.x+blockIdx.x)*k::linear::kWaves+threadIdx.x/32;
-  LowRange<Rows,Bits>(wave,p,x);
+  LowRange<Rows,Bits,true,true>(wave,p,x);
 }
 
 template<int Bits,bool Down>

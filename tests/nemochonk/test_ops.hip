@@ -132,6 +132,36 @@ void CheckDecodeGrids() {
   }
 }
 
+void CheckDraftNorm() {
+  constexpr int m=4, n=m*kWidth;
+  std::vector<float> x(n);
+  std::vector<uint16_t> bits(n);
+  for (int i=0;i<n;++i) bits[i]=kernels::format::Bfloat(x[i]=(i%251-125)*0.029f);
+  fixture::Buffer<float> row(x),update(x),routed(x),mix(n),ref(n),expected(n),dst(n),hidden(n),embed(n);
+  fixture::Buffer<uint16_t> e(bits),gain(std::vector<uint16_t>(kWidth,0x3fb0));
+  fixture::Buffer<float> packed(2*n),pair(2*n);
+  fixture::Buffer<int> ids(std::vector<int>{2,1,3,0});
+  gpu::DraftInput<<<dim3(m,2),256>>>({e.ptr,ids.ptr,nullptr,row.ptr,nullptr},gain.ptr,gain.ptr,packed.ptr);
+  gpu::EmbedRows<<<dim3(kWidth/256,m),256>>>(embed.ptr,e.ptr,ids.ptr,1);
+  GpuOps::Norm(hidden.ptr,row.ptr,gain.ptr,nullptr,m,kWidth,true);
+  GpuOps::Norm(embed.ptr,embed.ptr,gain.ptr,nullptr,m,kWidth,true);
+  gpu::Concat<<<dim3(kWidth/256,m),256>>>(pair.ptr,embed.ptr,hidden.ptr);
+  check(kernels::PrepareInput(pair.ptr,pair.ptr,2*n,true,nullptr));
+  if (pair.Get()!=packed.Get()) throw std::runtime_error("draft input norm or concatenation differs");
+  for (bool final:{false,true}) {
+    if (final) GpuOps::Add(mix.ptr,update.ptr,routed.ptr,n,true);
+    GpuOps::Add(ref.ptr,row.ptr,final ? mix.ptr : update.ptr,n,false);
+    GpuOps::Norm(expected.ptr,ref.ptr,gain.ptr,nullptr,m,kWidth,true);
+    if (!final) {
+      GpuOps::Round(ref.ptr,n);
+      check(kernels::PrepareInput(expected.ptr,expected.ptr,n,true,nullptr));
+    }
+    gpu::DraftResidual(row.ptr,update.ptr,final ? routed.ptr : nullptr,gain.ptr,dst.ptr,nullptr,m);
+    if (expected.Get()!=dst.Get() || (!final && ref.Get()!=row.Get()))
+      throw std::runtime_error("draft residual or RMS order differs");
+  }
+}
+
 void CheckWinners() {
   fixture::Buffer<gpu::Scratch> scratch(1);
   std::vector<float> scores(kVocab,-10.f);
@@ -193,6 +223,39 @@ void CheckRaggedAttention() {
   }
 }
 
+void CheckShortAttention() {
+  constexpr int m=4, n=m*4096;
+  std::vector<float> x(n);
+  for (int i=0;i<n;++i) x[i]=(i%131-65)*0.01371f;
+  fixture::Buffer<float> in(x),ik(m*128),ref(n),out(n);
+  fixture::Buffer<uint16_t> gain(std::vector<uint16_t>(128,0x3f90)),bias(std::vector<uint16_t>(128,0x3d80));
+  fixture::Buffer<gpu::AttentionScratch> scratch(1);
+  GpuOps::Norm(ik.ptr,in.ptr,gain.ptr,bias.ptr,m,128,false);
+  for (bool draft:{false,true}) {
+    gpu::Cache a,b;
+    a.Allocate(m,draft);
+    b.Allocate(m,draft);
+    a.Attend(scratch.ptr,in.ptr,in.ptr,in.ptr,nullptr,ik.ptr,nullptr,ref.ptr,0,m,draft,false,false,nullptr);
+    check(kernels::PrepareInput(ref.ptr,ref.ptr,n,true,nullptr));
+    auto launch=[&]<bool Draft>() {
+      gpu::DecodeAttention<Draft>(scratch.ptr,{b.Row(0),nullptr},in.ptr,in.ptr,in.ptr,
+          {nullptr,in.ptr,gain.ptr,bias.ptr,128,false},out.ptr,m,m,{});
+    };
+    if (draft) launch.template operator()<true>();
+    else launch.template operator()<false>();
+    auto cache=[&](gpu::Cache& slot) {
+      std::vector<uint8_t> bytes;
+      slot.Transfer(m,draft,[&](void* data,size_t size) {
+        const size_t offset=bytes.size();
+        bytes.resize(offset+size);
+        Buffer::Fetch(bytes.data()+offset,data,size);
+      });
+      return bytes;
+    };
+    if (cache(a)!=cache(b) || ref.Get()!=out.Get()) throw std::runtime_error("decode attention or index differs");
+  }
+}
+
 void CheckDraftCache() {
   // Zero queries make the output the causal mean. Values below the E4M3
   // rounding interval distinguish draft BF16 from target storage.
@@ -219,9 +282,11 @@ int main() {
   CheckFusedMixture();
   CheckWideDecode();
   CheckDecodeGrids();
+  CheckDraftNorm();
   CheckWinners();
   CheckDraftCache();
   CheckRaggedAttention();
+  CheckShortAttention();
   Vectors expected{}, result{}, *gpu = nullptr;
   for (int i=0;i<kWidth;++i) {
     expected.streams[i] = i%2 ? 107.f/512 : 2.f;

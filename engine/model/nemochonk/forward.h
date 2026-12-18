@@ -320,9 +320,16 @@ class Network final : public Model {
 #endif
     for (int i=0;i<depth;++i) {
 #ifdef __HIPCC__
-      if (i) gpu::EmbedRows<<<dim3(kWidth/256,1),256>>>(a_->concat,plan_.embedding,a_->gpu.tokens+i-1,1);
-      else Ops::Embed(a_->concat,Embedding(token),1);
-      DraftBody(i ? a_->feedback : slot_->Anchor(),pos+i-1);
+      const auto* h=i ? a_->feedback : slot_->Anchor();
+      if (FuseDecode(1)) {
+        gpu::DraftSource src{i ? plan_.embedding : Embedding(token),i ? a_->gpu.tokens+i-1 : nullptr,
+                             nullptr,h,nullptr};
+        DecodeDraft(src,1,pos+i-1,a_->feedback);
+      } else {
+        if (i) gpu::EmbedRows<<<dim3(kWidth/256,1),256>>>(a_->concat,plan_.embedding,a_->gpu.tokens+i-1,1);
+        else Ops::Embed(a_->concat,Embedding(token),1);
+        DraftBody(h,pos+i-1);
+      }
       if (exact_) {
         Head(a_->feedback,1,false);
         gpu::Select(&a_->gpu,a_->logits,a_->gpu.tokens+i,slot_->race,pos+i+1);
@@ -385,7 +392,8 @@ class Network final : public Model {
 #ifdef __HIPCC__
   bool FuseDecode(int m) const { return !exact_ && !prefill_ && m<=gpu::kMaxVerify; }
   void DecodeGdp(const RecurrentWeights&,int,int,const ExpertWeights*);
-  void DecodeMixture(const ExpertWeights&,int);
+  template<int Bits=5> void DecodeMixture(const ExpertWeights&,int);
+  void DecodeDraft(gpu::DraftSource,int,int,float*);
   void BatchHead(const float*,int);
   void ProposeBatch(std::span<const DecodeRow>,gpu::Windows&);
   void DraftRows(const gpu::Pass&,int);
@@ -584,8 +592,25 @@ class Network final : public Model {
                  [[maybe_unused]] const ExpertWeights* next=nullptr) {
 #ifdef __HIPCC__
     if (next) {
-      gpu::ProjectInput<6,5>({a_->gpu.prepared,a_->x,a_->shortcut,{w.q.q8,a_->q},{w.k.q8,a_->k},
-          {w.v.q8,a_->v},{w.ik.q8,a_->ik},{next->gate.q8,a_->routing},{next->down.q8,a_->down}},m);
+      const bool draft=layer==kDsa;
+      gpu::InputGrid grid{a_->gpu.prepared,a_->x,a_->shortcut,{w.q.q8,a_->q},{w.k.q8,a_->k},
+                          {w.v.q8,a_->v},{w.ik.q8,a_->ik},{next->gate.q8,a_->routing},{next->down.q8,a_->down}};
+      if (draft) gpu::ProjectInput<4,4>(grid,m);
+      else gpu::ProjectInput<6,5>(grid,m);
+      const int context=pass_ ? pass_->attention[layer].context : pos+m;
+      if (context<=kernels::kDsaTopK) {
+        gpu::CacheRows cache{slot_->kv[layer].Row(pos),pass_ ? DevicePass()->attention[layer].rows : nullptr};
+        auto attend=[&]<bool Draft>() {
+          gpu::DecodeAttention<Draft>(&a_->gpu.attention,cache,a_->q,a_->k,a_->v,
+              {nullptr,a_->ik,w.k_norm,w.k_bias,128,false},a_->heads,m,context,
+              {{a_->indices,a_->weights,a_->routing,next->bias},a_->down});
+          gpu::ProjectExperts<Draft ? 4 : 6,false>({next->table,a_->indices,a_->down,a_->expert_mid},
+                                                   {w.out.q8,a_->update},a_->heads,m);
+        };
+        if (draft) attend.template operator()<true>();
+        else attend.template operator()<false>();
+        return;
+      }
       Norm(a_->ik,a_->ik,w.k_norm,m,128,w.k_bias);
       gpu::RouteAndPrepare(a_->indices,a_->weights,a_->routing,next->bias,a_->down,m);
     } else
@@ -617,8 +642,11 @@ class Network final : public Model {
 #endif
     const auto* input=Prepare(a_->heads,m*4096);
 #ifdef __HIPCC__
-    if (next) return gpu::ProjectExperts<6,false>({next->table,a_->indices,a_->down,a_->expert_mid},
-                                                 {w.out.q8,a_->update},input,m);
+    if (next) {
+      const gpu::ExpertGrid grid{next->table,a_->indices,a_->down,a_->expert_mid};
+      if (layer==kDsa) return gpu::ProjectExperts<4,false>(grid,{w.out.q8,a_->update},input,m);
+      return gpu::ProjectExperts<6,false>(grid,{w.out.q8,a_->update},input,m);
+    }
 #endif
     Mx(a_->update,input,w.out,m);
   }
@@ -705,6 +733,12 @@ class Network final : public Model {
     // readout and the draft FFN, and project all committed predecessors together.
     const int m = int(tokens.size());
     if (!m) return;
+    if (FuseDecode(m)) {
+      if (m>1) Buffer::Upload(a_->gpu.tokens,tokens.data(),tokens.size_bytes());
+      gpu::DraftSource src{m>1 ? plan_.embedding : Embedding(tokens[0]),m>1 ? a_->gpu.tokens : nullptr,
+                           nullptr,a_->hidden,use_anchor ? slot_->Anchor() : nullptr};
+      return DecodeDraft(src,m,pos,nullptr);
+    }
     Embed(a_->temp,tokens,1);
     Norm(a_->temp,a_->temp,plan_.embed_norm,m);
     if (!use_anchor) {

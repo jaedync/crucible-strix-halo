@@ -41,14 +41,37 @@ inline void Network::DecodeGdp(const RecurrentWeights& w,int m,int layer,const E
                                {w.out.q8,a_->update},a_->heads,m);
 }
 
-inline void Network::DecodeMixture(const ExpertWeights& w,int m) {
+template<int Bits> inline void Network::DecodeMixture(const ExpertWeights& w,int m) {
   // The ordinary shared and routed W1 outputs alias each other. DSA keys
   // are already cached, so reuse their space for the shared activation.
   static_assert(gpu::kMaxVerify*kInner<=kExactChunk*9216);
   auto* shared=a_->k;
-  gpu::ProjectExperts<5,true>({w.table,a_->indices,a_->expert_mid,a_->gpu.expert_out},
+  gpu::ProjectExperts<Bits,true>({w.table,a_->indices,a_->expert_mid,a_->gpu.expert_out},
                               {w.shared.w1.q8,shared},a_->x,m);
   gpu::MixAndNormalize(a_->mixture,a_->gpu.expert_out,a_->weights,w.norm,m,shared);
-  gpu::ProjectPair<5>(shared,{w.shared.w2.q8,a_->update},a_->mixture,{w.up.q8,a_->routed},m);
+  gpu::ProjectPair<Bits>(shared,{w.shared.w2.q8,a_->update},a_->mixture,{w.up.q8,a_->routed},m);
+}
+
+inline void Network::DecodeDraft(gpu::DraftSource src,int m,int pos,float* out) {
+  // A teacher only populates the draft cache. It must not touch the
+  // shortcut: that aliases the committed target hidden rows.
+  gpu::DraftInput<<<dim3(m,2),256>>>(src,plan_.embed_norm,plan_.hidden_norm,a_->concat);
+  Mx(a_->residual,a_->concat,plan_.input,m);
+  gpu::DraftBranches<<<dim3(m,out ? 2 : 1),256>>>(a_->residual,plan_.attention_norm,plan_.shortcut_norm,
+                                                 a_->x,a_->gpu.prepared,a_->shortcut);
+  HIP_OK(hipGetLastError());
+  const auto& w=plan_.draft_attention;
+  if (!out) {
+    gpu::ProjectInput<4,4>({a_->gpu.prepared,a_->x,nullptr,{},{w.k.q8,a_->k},{w.v.q8,a_->v},
+                           {w.ik.q8,a_->ik},{},{}},m);
+    gpu::CacheRows cache{slot_->kv[kDsa].Row(pos),pass_ ? DevicePass()->attention[kDsa].rows : nullptr};
+    gpu::PackRoute<true><<<m,512>>>(cache,a_->k,a_->v,{nullptr,a_->ik,w.k_norm,w.k_bias,128,false},m,{});
+    HIP_OK(hipGetLastError());
+    return;
+  }
+  Attention(w,m,pos,kDsa,&plan_.draft_experts);
+  gpu::DraftResidual(a_->residual,a_->update,nullptr,plan_.ffn_norm,a_->x,a_->expert_mid,m);
+  DecodeMixture<4>(plan_.draft_experts,m);
+  gpu::DraftResidual(a_->residual,a_->update,a_->routed,plan_.final_norm,out,nullptr,m);
 }
 }  // namespace crucible::nemochonk

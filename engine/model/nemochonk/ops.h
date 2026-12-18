@@ -166,7 +166,9 @@ __device__ inline float Sum(float x) {
   __shared__ float partial[kNormThreads/32];
   int t = threadIdx.x;
   for (int d = 16; d; d /= 2) x += __shfl_down(x,d,32);
-  if (t % 32 == 0) partial[t/32] = x;
+  // A fused block may have spare waves. Only the original eight waves
+  // contribute to the 256-thread normalization tree.
+  if (t < kNormThreads && t % 32 == 0) partial[t/32] = x;
   __syncthreads();
   float result = 0;
   for (int i = 0; i < kNormThreads/32; ++i) result += partial[i];

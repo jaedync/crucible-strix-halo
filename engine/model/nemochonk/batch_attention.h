@@ -19,10 +19,10 @@ struct AttentionView {
 // Write every KV and index key before any query can use it. Each block
 // owns one absolute position, including the provisional verification tail.
 template<bool Draft>
-__global__ void PackRows(const CacheRow* rows, const float* key, const float* value,
-                         const float* iq, const float* ik, const float* iw, k::DsaIndexQuery* queries) {
+__device__ __forceinline__ void PackRow(CacheRow row, const float* key, const float* value,
+                                       const float* iq, const float* index, const float* iw,
+                                       k::DsaIndexQuery* queries) {
   const int r=blockIdx.x, t=threadIdx.x, wave=t/32;
-  const CacheRow row=rows[r];
   using k::dsa_detail::pack_group;
   if (wave<4) {
     if constexpr (Draft) {
@@ -39,13 +39,19 @@ __global__ void PackRows(const CacheRow* rows, const float* key, const float* va
     }
   } else if (wave==4) {
     auto& page=row.pages[row.pos/64];
-    float scale=pack_group(ik+r*128,page.k[row.pos%64]);
+    float scale=pack_group(index,page.k[row.pos%64]);
     if (!(t&31)) page.scale[row.pos%64]=scale;
   } else {
     const int h=wave-5;
     float scale=pack_group(iq+(r*4+h)*128,queries[r].q[h]);
     if (!(t&31)) queries[r].weight[h]=(iw[r*4+h]*scale)*0.04419417382415922f;
   }
+}
+
+template<bool Draft>
+__global__ void PackRows(const CacheRow* rows, const float* key, const float* value,
+                         const float* iq, const float* ik, const float* iw, k::DsaIndexQuery* queries) {
+  PackRow<Draft>(rows[blockIdx.x],key,value,iq,ik+blockIdx.x*128,iw,queries);
 }
 
 inline void AttendBatch(const AttentionMap& map, AttentionScratch* a, const float* q,

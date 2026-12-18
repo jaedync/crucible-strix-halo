@@ -418,11 +418,13 @@ inline constexpr int kLowCols = Rows == 1 ? 1 :
 
 // Unpack each weight once per wave. Stage up to four rows at a time for
 // wide batches. Finish one row before the next to bound live FMA chains.
-template <int Bits, int Rows, bool Packed = false>
+template <int Bits, int Rows, bool Packed = false, bool Compact = false>
 __device__ __forceinline__ void LowDot(Matrix a, const float* x, float* y, unsigned row, int rows, int stride,
                                        bool round) {
   constexpr int cols = kLowCols<Bits, Rows, Packed>, bytes = Packed ? 2 : 4;
-  constexpr int slice = Rows > 6 ? 4 : cols == 4 && Rows % 2 == 0 ? 2 : Rows;
+  // A mixed grid shares its VGPR allocation with all other paths.
+  // Use shorter slices there without changing any FMA dependency.
+  constexpr int slice = Compact ? (Rows%2 ? 1 : 2) : Rows > 6 ? 4 : cols == 4 && Rows % 2 == 0 ? 2 : Rows;
   static_assert(Rows > 0 && Rows <= 32 && Rows % slice == 0);
   constexpr bool stream = Bits != 5 || Rows > 1;
   const unsigned k = a.k, lane = threadIdx.x & 31;
