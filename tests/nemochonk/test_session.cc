@@ -714,6 +714,13 @@ void CheckLookup() {
 }
 int main() {
   CheckLookup();
+  for (int width=1;width<=kMaxSlots;++width) {
+    assert(UseBatchDraft(width,true));
+    assert(UseBatchDraft(width,false)==(width<6));
+  }
+  assert(!ExtendDraft(0,1.99f) && ExtendDraft(0,2.f));
+  assert(!ExtendDraft(1,2.99f) && ExtendDraft(1,3.f));
+  assert(!ExtendDraft(1,NAN));
   // Batched proposals are optional. A near tie must not buy a target
   // row merely to find out that the next draft token is uncertain.
   assert(PlanDraft(0,1.99f)==DraftAction::Discard);

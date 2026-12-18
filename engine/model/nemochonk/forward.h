@@ -308,6 +308,9 @@ class Network final : public Model {
   std::vector<int> Propose(int token, int pos, int depth) override {
     Require(depth >= 1 && depth <= 3 && pos > 0 && pos <= cap_-depth, "invalid draft span");
     std::vector<int> ids(depth);
+#ifdef __HIPCC__
+    float minimum_lead=INFINITY;
+#endif
     for (int i=0;i<depth;++i) {
 #ifdef __HIPCC__
       if (i) gpu::EmbedRows<<<dim3(kWidth/256,1),256>>>(a_->concat,plan_.embedding,a_->gpu.tokens+i-1,1);
@@ -324,9 +327,12 @@ class Network final : public Model {
         const auto* prior=a_->logits+(compacted_ ? 0 : logit_rows_-1)*kVocab;
         HIP_OK(kernels::g64::DraftTail(plan_.target_head,a_->feedback,a_->gpu.draft_logits,prior,plan_.draft_head.n));
         gpu::Select(&a_->gpu,a_->gpu.draft_logits,a_->gpu.tokens+i,slot_->race,pos+i+1);
-        if (i+1<depth && CloseDraft()) {
-          ids.resize(i+1);
-          break;
+        if (i+1<depth) {
+          minimum_lead=std::min(DraftLead(),minimum_lead);
+          if (!ExtendDraft(i,minimum_lead)) {
+            ids.resize(i+1);
+            break;
+          }
         }
       }
 #else
@@ -378,10 +384,10 @@ class Network final : public Model {
   // One score per block is enough to detect a close race across blocks.
   // A tie within a block can only add verification work. It cannot change
   // the target decision. For sampled drafts these are the perturbed scores.
-  bool CloseDraft() const {
+  float DraftLead() const {
     std::array<float,gpu::kCandidates> scores;
     Buffer::Fetch(scores.data(),a_->gpu.maxima,sizeof(scores));
-    return ScoreLead(scores.data())<1.f;
+    return ScoreLead(scores.data());
   }
   static float ScoreLead(const float* maxima) {
     std::span<const float> scores(maxima,gpu::kCandidates);

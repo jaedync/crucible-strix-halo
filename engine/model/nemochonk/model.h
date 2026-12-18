@@ -18,6 +18,19 @@ struct Packet {
   struct Item { int id; float value; } items[capacity];
 };
 
+// The next proposal is useful only if the whole preceding chain survives.
+// On 870 three-draft windows the second token cleared its marginal cost
+// at a lead of two, the third at three. Use the weakest link so far.
+inline bool ExtendDraft(int step, float minimum_lead) {
+  return minimum_lead >= (step==0 ? 2.f : 3.f);
+}
+
+// At large widths the routed weight traffic from rejected tokens costs
+// more than a serial step. Use the active batch, not the configured slots.
+inline bool UseBatchDraft(int active, bool exact) {
+  return exact || active<6;
+}
+
 // With several streams, a rejected row also costs routed expert reads.
 // Require a larger lead on deeper steps, which depend on all prior draws.
 enum class DraftAction { Discard, Last, Continue };

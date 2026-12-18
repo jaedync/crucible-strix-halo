@@ -103,7 +103,9 @@ inline void Network::TeachBatch(std::span<const DecodeRow> rows,const gpu::Windo
     auto& s=*slots_[r.slot];
     // Proposal zero already used the true anchor. Replace subsequent
     // provisional rows with teacher-forced keys from this slot only.
-    for (int j=r.depth>0;j<w.kept;++j) {
+    // At the AR crossover no draft KV was written. A later, narrower
+    // batch may use it, so include the first row in teacher forcing.
+    for (int j=r.depth>0 && UseBatchDraft(int(rows.size()),exact_);j<w.kept;++j) {
       p.source[p.count]=j ? a_->hidden+(w.first+j-1)*kWidth : s.Anchor();
       p.attention[kDsa].Add(s.kv[kDsa],r.pos+j-1);
       p.Append(w.input[j],0,{});
@@ -164,7 +166,7 @@ inline void Network::DecodeBatch(std::span<const DecodeRow> rows,const AcceptRow
       w.count+=int(r.lookup.size());
     }
   }
-  ProposeBatch(rows,windows);
+  if (UseBatchDraft(int(rows.size()),exact_)) ProposeBatch(rows,windows);
   gpu::Pass p{};
   for (size_t i=0;i<rows.size();++i) {
     const auto& r=rows[i];
