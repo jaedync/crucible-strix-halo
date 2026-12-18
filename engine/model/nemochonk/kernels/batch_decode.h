@@ -7,17 +7,17 @@ namespace linear {
 // GroupRoutes gives W1 and W2 the same permutation. Keep the physical
 // column and wave indices, so W2 uses the same channel rotation as AR.
 // Separate the rare wide groups to keep the singleton path register-light.
-template<int K, int N, bool Striped, int Max>
+template<int K, int N, bool Striped, int Max, int Cols>
 __device__ __forceinline__ void DecodeGroup(
     ExpertTable table, Tile tile, const int* perm, const float* x, float* y, bool activate) {
   const int* slots=perm+tile.first;
   if (tile.expert==kExperts) {
-    for (int i=threadIdx.x;i<tile.span*kWaves;i+=kNemoThreads)
-      y[slots[i/kWaves]*N+blockIdx.x*kWaves+i%kWaves]=0;
+    for (int i=threadIdx.x;i<tile.span*kWaves*Cols;i+=kNemoThreads)
+      y[slots[i/(kWaves*Cols)]*N+blockIdx.x*kWaves*Cols+i%(kWaves*Cols)]=0;
     return;
   }
   auto run=[&]<int Count>(int start,int valid) {
-    ExpertRows<kCold,K,N,K==4096,Count,Striped>(table,tile.expert,slots+start,x,y,activate,valid);
+    ExpertRows<kCold,K,N,K==4096,Count,Striped,Cols>(table,tile.expert,slots+start,x,y,activate,valid);
   };
   if constexpr (Max==4) {
     if (tile.span==1) run.template operator()<1>(0,1);
@@ -40,18 +40,18 @@ __device__ __forceinline__ void DecodeGroup(
 
 // The compact queues end at the first empty or opposite-size tile. Bound
 // dispatch overhead even when every route selects a different expert.
-template<int K,int N,bool Striped,int Max>
+template<int K,int N,bool Striped,int Max,int Cols=1>
 __global__ void __launch_bounds__(kNemoThreads) GroupedDecodeKernel(
     ExpertTable table,const Tile* tiles,const int* perm,const float* x,float* y,bool activate,int slots) {
   for (int i=blockIdx.y;i<slots;i+=gridDim.y) {
     const Tile tile=tiles[Max==4 ? i : slots-1-i];
     if (!tile.span || (tile.span>4)!=(Max>4)) return;
-    DecodeGroup<K,N,Striped,Max>(table,tile,perm,x,y,activate);
+    DecodeGroup<K,N,Striped,Max,Cols>(table,tile,perm,x,y,activate);
   }
 }
 }  // namespace linear
 
-template<bool StripedW2=false>
+template<bool StripedW2=false,int Cols=1>
 inline hipError_t ExpertDecodeGrouped(ExpertTable table, const Tile* tiles, const int* perm, int slots,
                                       const float* x, float* y, bool down, bool activate, hipStream_t stream) {
   using namespace linear;
@@ -59,15 +59,19 @@ inline hipError_t ExpertDecodeGrouped(ExpertTable table, const Tile* tiles, cons
     return hipErrorInvalidValue;
   auto launch=[&]<int Max>() {
     const int groups=Max==4 ? (slots+3)/4 : (slots+31)/32;
-    const dim3 grid((down ? 768 : 4096)/kWaves,groups);
-    if (down) GroupedDecodeKernel<4096,768,StripedW2,Max><<<grid,kNemoThreads,0,stream>>>(table,tiles,perm,x,y,false,slots);
-    else GroupedDecodeKernel<768,4096,false,Max><<<grid,kNemoThreads,0,stream>>>(table,tiles,perm,x,y,activate,slots);
+    const dim3 grid((down ? 768 : 4096)/(kWaves*Cols),groups);
+    if (down) GroupedDecodeKernel<4096,768,StripedW2,Max,Cols><<<grid,kNemoThreads,0,stream>>>(table,tiles,perm,x,y,false,slots);
+    else GroupedDecodeKernel<768,4096,false,Max,Cols><<<grid,kNemoThreads,0,stream>>>(table,tiles,perm,x,y,activate,slots);
     return hipGetLastError();
   };
   auto status=launch.template operator()<4>();
   if (status!=hipSuccess) return status;
   if (slots<=8*kTop) return launch.template operator()<8>();
-  if (slots<=16*kTop) return launch.template operator()<16>();
-  return launch.template operator()<32>();
+  // With two columns, cap the accumulators at 32 to avoid spills. A
+  // larger group uses consecutive 16-route windows in DecodeGroup.
+  if constexpr (Cols==1) {
+    if (slots>16*kTop) return launch.template operator()<32>();
+  }
+  return launch.template operator()<16>();
 }
 }  // namespace crucible::nemochonk::kernels

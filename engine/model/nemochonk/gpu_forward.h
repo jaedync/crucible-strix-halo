@@ -198,9 +198,10 @@ inline void Experts(Scratch* a, k::ExpertTable table, const int* ids, float* dow
   if (exact) HIP_OK(k::PrepareInput(down,down,m*kLatent,true,nullptr));
   if (batched && m>kMaxVerify && m<=kBatchRows) {
     HIP_OK(k::GroupRoutes<true>(ids,slots,a->tiles,a->perm,a->ordinal,nullptr));
-    HIP_OK(k::ExpertDecodeGrouped<true>(table,a->tiles,a->perm,slots,down,mid,false,true,nullptr));
+    auto project=exact ? k::ExpertDecodeGrouped<true> : k::ExpertDecodeGrouped<true,2>;
+    HIP_OK(project(table,a->tiles,a->perm,slots,down,mid,false,true,nullptr));
     HIP_OK(k::PrepareInput(mid,mid,slots*kInner,true,nullptr));
-    HIP_OK(k::ExpertDecodeGrouped<true>(table,a->tiles,a->perm,slots,mid,out,true,false,nullptr));
+    HIP_OK(project(table,a->tiles,a->perm,slots,mid,out,true,false,nullptr));
     return;
   }
   if (grouped) {
@@ -221,9 +222,10 @@ inline void Experts(Scratch* a, k::ExpertTable table, const int* ids, float* dow
     HIP_OK(hipGetLastError());
     return;
   }
-  HIP_OK(k::ExpertDecode<true>(table,ids,m,down,mid,false,true,nullptr));
+  auto project=exact ? k::ExpertDecode<true> : k::ExpertDecode<true,2>;
+  HIP_OK(project(table,ids,m,down,mid,false,true,nullptr));
   HIP_OK(k::PrepareInput(mid,mid,slots*kInner,true,nullptr));
-  HIP_OK(k::ExpertDecode<true>(table,ids,m,mid,out,true,false,nullptr));
+  HIP_OK(project(table,ids,m,mid,out,true,false,nullptr));
 }
 
 inline void Dense(BfWeight weights, const float* x, float* y, int m, int n, int width, bool exact) {

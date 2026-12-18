@@ -104,13 +104,16 @@ static void Experts(bool down) {
   Buffer<float> x(Input(320*k)), y(321*n), one(320*n);
   Buffer<int> perm(320), ordinal(320);
   Buffer<Tile> tiles(TileBound(320));
-  for (int rows:{5,7,8,9,13,16,17,23,31,32}) {
+  for (int rows:{1,2,3,4,5,6,7,8,9,13,16,17,23,31,32}) {
     const int slots=rows*10;
     std::vector<int> routes(slots);
     for (int r=0;r<rows;++r) for (int j=0;j<10;++j) {
       // Rotate the rank. Repeat one expert across all rows and others less often.
       routes[r*10+(j+r)%10]=j==0 ? 1 : j==9 ? -1 : 10+j+10*(r%(j+1));
     }
+    // Exercise singleton groups, a partial queue, and duplicates in a replay.
+    if (rows==6) for (int i=0;i<slots;++i) routes[i]=i;
+    if (rows==31) for (int i=0;i<slots/2;++i) routes[i]=2;
     Buffer<int> ids(routes);
     NK_CHECK(hipMemset(y.ptr,0xff,y.n*sizeof(float)));
     NK_CHECK(GroupRoutes<true>(ids.ptr,slots,tiles.ptr,perm.ptr,ordinal.ptr,nullptr));
@@ -122,10 +125,19 @@ static void Experts(bool down) {
       covered+=t.span;
     }
     assert(covered==slots);
-    NK_CHECK(ExpertDecodeGrouped<true>(table.ptr,tiles.ptr,perm.ptr,slots,x.ptr,y.ptr,down,!down,nullptr));
     for (int r=0;r<rows;++r)
       NK_CHECK(ExpertDecode<true>(table.ptr,ids.ptr+10*r,1,x.ptr+r*k*(down ? 10 : 1),one.ptr+10*r*n,down,!down,nullptr));
-    Check(y,one.Get(),slots*n);
+    const auto ref=one.Get();
+    if (rows<=4) {
+      NK_CHECK((ExpertDecode<true,2>(table.ptr,ids.ptr,rows,x.ptr,y.ptr,down,!down,nullptr)));
+      Check(y,ref,slots*n);
+      NK_CHECK(hipMemset(y.ptr,0xff,y.n*sizeof(float)));
+    }
+    for (auto project:{ExpertDecodeGrouped<true>,ExpertDecodeGrouped<true,2>}) {
+      NK_CHECK(project(table.ptr,tiles.ptr,perm.ptr,slots,x.ptr,y.ptr,down,!down,nullptr));
+      Check(y,ref,slots*n);
+      NK_CHECK(hipMemset(y.ptr,0xff,y.n*sizeof(float)));
+    }
   }
 }
 
