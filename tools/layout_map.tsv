@@ -61,6 +61,8 @@ engine/runtime/draft_accept.h	engine/runtime/draft_accept.h	runtime	Draft accept
 engine/runtime/dflash_lookup_greedy.h	engine/runtime/dflash_lookup_greedy.h	runtime	Greedy DFlash2 and prompt lookup decode loop shared by gen_cli.h and CPU property tests.	New file (tdlk-review M1); tests/dflash_lookup_prop_test.cpp.
 engine/runtime/draft_stop.h	engine/runtime/draft_stop.h	runtime	No draft row after a stop ID or past the token limit.	
 engine/runtime/gen_options.h	engine/runtime/gen_options.h	runtime	Generation options and draft selection rules (moved down from cli).	
+engine/runtime/kv_page_pool.h	engine/runtime/kv_page_pool.h	runtime	Unified dynamic 64-token paged KV pool, refcounted prefix tree, and strict FIFO admission controller.	Tests: tests/kv_page_pool_test.cpp.
+engine/runtime/kv_spill_budget.h	engine/runtime/kv_spill_budget.h	runtime	Daily wear cap, MB/s token bucket, bounded queue, and thermal gate for async KV spill.	Tests: tests/kv_page_pool_test.cpp.
 engine/runtime/prefill_rows.h	engine/runtime/prefill_rows.h	runtime	Prefill row limits (moved down from engine.hip).	
 engine/draft_vocab.h	engine/runtime/draft_vocab.h	runtime	Embedded draft vocabulary selection.	
 engine/draft_warmup.h	engine/runtime/draft_warmup.h	runtime	Bounded auxiliary prefix for proposals.	

@@ -10,6 +10,7 @@ These documents are part of the public source tree.
 | [DEEPSEEK_V41_DESIGN.md](DEEPSEEK_V41_DESIGN.md) | DeepSeek-V4.1-Flash standalone plugin architecture, EXL3 K-bit coverage, UMA budget, and release bundling |
 | [DEEPSEEK_V41_VISION.md](DEEPSEEK_V41_VISION.md) | DeepSeek-V4.1-Flash 32-layer vision tower, 3x3 aligner, and image-aware prefix caching |
 | [NEMOCHONK_DESIGN.md](NEMOCHONK_DESIGN.md) | NemoChonk-Nano-95B-A7B-Preview tensor layout, text and vision inference contract, structured output, and `Q8_G64` / `CRUCIBLE_EXACT=1` execution modes |
+| [UNIFIED_KV_POOL.md](UNIFIED_KV_POOL.md) | Unified dynamic 64-token paged KV pool, refcounted prefix page tree, rate-limited SSD spill budget, strict FIFO admission, and NemoChonk Phase 2B GPU interface |
 | [WHY_CRUCIBLE.md](WHY_CRUCIBLE.md) | Five design choices: EXL3, KL gates, private ROCm runtime, unified memory, and runtime addons |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | The modules, the data flow, the exactness rules, serving, caches and speculative decoding |
 | [PREFILL_DECODE.md](PREFILL_DECODE.md) | Experimental remote prefill for two Linux hosts over private TCP links |
