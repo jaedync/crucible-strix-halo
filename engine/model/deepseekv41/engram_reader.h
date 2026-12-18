@@ -744,6 +744,15 @@ class EngramSsdTable {
     });
     if (cfg.engram_layer_ids.empty() && !indexed) return;
     const auto external = ck && !indexed ? ExternalEmbeddings(*ck, cfg) : ExternalMap{};
+    // Mia's One-DGX-Spark pack stores the two external shards under external_engram/.
+    // Accept either that layout or the shards at the checkpoint root.
+    std::string external_dir;
+    if (!external.empty()) {
+      const std::string manifest_path = ck->PathOf("external_engram.json");
+      const size_t slash = manifest_path.find_last_of('/');
+      external_dir = (slash == std::string::npos ? std::string(".") : manifest_path.substr(0, slash)) +
+                     "/external_engram/";
+    }
 
     // Bind a tensor to the exact shard in the index. A partial split must not
     // pick up any missing rows or scales from a stale 1017 file.
@@ -754,9 +763,14 @@ class EngramSsdTable {
       const bool sidecar = !use_index && !external.empty();
       if (sidecar && !external.contains(name)) throw std::runtime_error("deepseek_v41: missing external entry " + name);
       const auto& file = use_index ? ck->IndexMap().at(name) : (sidecar ? external.at(name) : legacy);
+      std::string shard_path = (use_index || sidecar) ? ck->PathOf(file) : legacy;
+      if (sidecar && ::access(shard_path.c_str(), R_OK) != 0) {
+        const std::string nested = external_dir + file;
+        if (::access(nested.c_str(), R_OK) == 0) shard_path = nested;
+      }
       auto [it, inserted] = shards.try_emplace(file);
       Shard& shard = it->second;
-      if (inserted) ReadHeader((use_index || sidecar) ? ck->PathOf(file) : legacy, shard, sidecar);
+      if (inserted) ReadHeader(shard_path, shard, sidecar);
       auto t = shard.tensors.find(name);
       if (t == shard.tensors.end() || t->second.dtype != dtype || t->second.shape != std::vector<int64_t>{rows, cols}) {
         throw std::runtime_error("deepseek_v41 engram: missing or invalid tensor " + name);

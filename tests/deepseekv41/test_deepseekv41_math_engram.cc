@@ -447,6 +447,20 @@ static void CheckSplitRows() {
   table.LookupSingleRow(1, 0, row.data());
   CHECK(row.back() == -0.5f);
   table.Close();
+  // Mia's One-DGX-Spark pack keeps the external shards under external_engram/.
+  fs::create_directories(dir / "external_engram");
+  fs::rename(dir / f1, dir / "external_engram" / f1);
+  fs::rename(dir / f14, dir / "external_engram" / f14);
+  table.Open(legacy, cfg);
+  CHECK(CountOpenFds() == before + 2 && legacy.MappedShardCount() == 0);
+  table.LookupSingleRow(0, 1, row.data());
+  CHECK(row.front() == 2.0f);
+  table.LookupSingleRow(1, 0, row.data());
+  CHECK(row.back() == -0.5f);
+  table.Close();
+  fs::rename(dir / "external_engram" / f1, dir / f1);
+  fs::rename(dir / "external_engram" / f14, dir / f14);
+  fs::remove(dir / "external_engram");
   index(false);
   rejects();
   std::ofstream(dir / "model.safetensors.index.json") << R"({"weight_map":{}})";
