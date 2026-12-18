@@ -1373,6 +1373,16 @@ class DeepseekV41GpuEngine final : public EngineBackend {
     if (enable_vision && (!cfg_.has_vision || !cfg_.vision.IsValid())) {
       throw Failure(CRUCIBLE_E_CONFIG, "deepseekv41 gpu engine: --vision 1 requested but checkpoint has no vision_config");
     }
+    if (config.dsv41_expert_cache_mib > 1048576 ||
+        (config.dsv41_expert_cache_mib != 0 && config.dsv41_expert_cache_mib < 512)) {
+      throw Failure(CRUCIBLE_E_INVALID_ARGUMENT,
+                    "deepseekv41 gpu engine: --dsv41-expert-cache must be 0 or >= 512 MiB");
+    }
+    if (config.dsv41_expert_cache_mib == 0 &&
+        (!config.dsv41_expert_store.empty() || config.dsv41_expert_trace)) {
+      throw Failure(CRUCIBLE_E_INVALID_ARGUMENT,
+                    "deepseekv41 gpu engine: --dsv41-expert-store/--dsv41-expert-trace need --dsv41-expert-cache > 0");
+    }
     const int prefill_rows = config.prefill_rows > 0
                                  ? config.prefill_rows
                                  : std::min(crucible::deepseekv41::kDsv41DefaultPrefillRows, req_ctx);
@@ -1388,8 +1398,20 @@ class DeepseekV41GpuEngine final : public EngineBackend {
     const std::filesystem::path root(config.checkpoint);
     if (std::filesystem::exists(root / "model.safetensors.index.json")) {
       try {
+        crucible::deepseekv41::Dsv41ExpertStreamSettings expert_stream;
+        if (config.dsv41_expert_cache_mib > 0) {
+          expert_stream.enabled = true;
+          expert_stream.cache_bytes =
+              static_cast<size_t>(config.dsv41_expert_cache_mib) * 1024ull * 1024ull;
+          expert_stream.store_dir = config.dsv41_expert_store.empty()
+                                        ? config.checkpoint + "-expert-sidecar"
+                                        : config.dsv41_expert_store;
+          expert_stream.trace = config.dsv41_expert_trace;
+        }
         auto loaded = std::make_shared<crucible::deepseekv41::Dsv41DeviceWeights>(
-            crucible::deepseekv41::LoadDeepseekV41GpuWeights(config.checkpoint, enable_dspark_));
+            crucible::deepseekv41::LoadDeepseekV41GpuWeights(config.checkpoint, enable_dspark_,
+                                                             crucible::deepseekv41::Dsv41StreamConfig{},
+                                                             std::move(expert_stream)));
         crucible::deepseekv41::Dsv41GpuModelPtr raw(crucible::deepseekv41::CreateDsv41GpuModelTu(
             loaded.get(), prefill_rows, req_ctx, /*simulate_act_quant=*/true));
         gpu_model_ = std::shared_ptr<crucible::deepseekv41::DeepseekV41GpuModel>(

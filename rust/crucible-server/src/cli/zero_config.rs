@@ -769,6 +769,23 @@ pub fn prepare_serve_full(
         return Ok(PreparedServe { argv: out, set_ple_host, notes });
     };
     let parsed = options::Args(parsed);
+    let dsv41_expert_stream = if is_deepseekv41 {
+        uma_fit::resolve_dsv41_expert_stream(
+            parsed.int("dsv41_expert_cache"),
+            parsed.str("dsv41_expert_store").as_deref(),
+            parsed.flag("dsv41_expert_trace"),
+            &ckpt,
+        )
+        .map_err(|e| e.to_string())?
+    } else {
+        if parsed.int("dsv41_expert_cache").is_some()
+            || parsed.str("dsv41_expert_store").is_some()
+            || parsed.flag("dsv41_expert_trace")
+        {
+            return Err("--dsv41-expert-cache/--dsv41-expert-store/--dsv41-expert-trace are for DeepSeek-V4.1-Flash checkpoints only".into());
+        }
+        None
+    };
     let explicit_window = parsed.int("mtp_window");
     let window = explicit_window.unwrap_or_else(|| crate::request::default_mtp_window(qwen4));
     if !(0..=crate::api::MAX_MTP_WINDOW).contains(&window) {
@@ -874,8 +891,15 @@ pub fn prepare_serve_full(
         let attempts: &[bool] = if can_degrade { &[true, false] } else { &[initial_vision] };
         let mut resolved: Option<(uma_fit::CheckpointFootprint, uma_fit::SlotStorage, super::moe_fit::MoeFit, uma_fit::UmaDefaults, bool, bool)> = None;
         for (idx_try, &try_vision) in attempts.iter().enumerate() {
-            let (fp, storage, moe) =
-                uma_fit::measure_checkpoint_for_run(&ckpt, window, dtype.as_deref(), moe_base, try_vision);
+            let (fp, storage, moe) = uma_fit::measure_checkpoint_for_run(
+                &ckpt,
+                window,
+                dtype.as_deref(),
+                moe_base,
+                try_vision,
+                dsv41_expert_stream.as_ref(),
+            )
+            .map_err(|e| e.to_string())?;
             let run = memory_fit::GlmRun {
                 prefill: moe.prefill.unwrap_or(0),
                 mtp: window != 0,
@@ -2446,7 +2470,9 @@ mod tests {
             None,
             super::super::moe_fit::MoeFit::default(),
             false,
-        );
+            None,
+        )
+        .unwrap();
         let text_need = fp_txt.weights_bytes
             + fp_txt.head_screen_bytes
             + moe_txt.stage_bytes(true)
@@ -2641,7 +2667,9 @@ mod tests {
             None,
             super::super::moe_fit::MoeFit::default(),
             true,
-        );
+            None,
+        )
+        .unwrap();
         let need_d_32k = uma_fit::qwen_or_flashnext_need_bytes(
             &dense, &fp_d, &st_d, &moe_d, false, true, 4, 32_768, 0, 0, 2048, 8192,
         );

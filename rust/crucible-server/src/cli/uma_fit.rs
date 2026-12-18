@@ -11,9 +11,10 @@ use super::rocm_setup;
 use super::run::{CONVERSATION_CACHE_MIB_DEFAULT, CTX_DEFAULT, HOST_RESERVE_MIB_DEFAULT};
 use crucible_chat::pyjson;
 use crucible_chat::Value;
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const KIB_PER_GIB: u64 = 1024 * 1024;
 const BYTES_PER_MIB: u64 = 1 << 20;
@@ -300,7 +301,8 @@ pub(super) fn measure_checkpoint_for_window(
     dtype: Option<&str>,
     moe: MoeFit,
 ) -> (CheckpointFootprint, SlotStorage, MoeFit) {
-    measure_checkpoint_for_run(checkpoint, window, dtype, moe, false)
+    measure_checkpoint_for_run(checkpoint, window, dtype, moe, false, None)
+        .expect("default checkpoint measurement cannot fail")
 }
 
 pub(super) fn measure_checkpoint_for_run(
@@ -309,7 +311,8 @@ pub(super) fn measure_checkpoint_for_run(
     dtype: Option<&str>,
     moe: MoeFit,
     vision: bool,
-) -> (CheckpointFootprint, SlotStorage, MoeFit) {
+    expert_stream: Option<&Dsv41ExpertStream>,
+) -> Result<(CheckpointFootprint, SlotStorage, MoeFit), String> {
     let compact = std::env::var("CRUCIBLE_COMPACT_STATE").ok().as_deref() != Some("0");
     let exact = std::env::var("CRUCIBLE_EXACT").ok();
     let env_kv = std::env::var("CRUCIBLE_QSA_KV_QUANT").ok();
@@ -321,17 +324,23 @@ pub(super) fn measure_checkpoint_for_run(
         checkpoint,
         compact,
         window,
-        StorageModes { exact: exact.as_deref() == Some("1"), pool: &pool, head_screen: &head_screen, vision },
+        StorageModes {
+            exact: exact.as_deref() == Some("1"),
+            pool: &pool,
+            head_screen: &head_screen,
+            vision,
+            expert_stream,
+        },
         kv_layout,
         pending_rows(&span),
-    );
+    )?;
     // Resolve the working geometry once, before both the recommendation and the explicit layout check.
     if let (Some(cfg), Some(k)) = (&mut fp.glm5next_config, moe.top_k) {
         if cfg.n_routed_experts > 0 && cfg.num_experts_per_tok > 0 {
             cfg.num_experts_per_tok = k;
         }
     }
-    (fp, storage, MoeFit { pack, ..moe })
+    Ok((fp, storage, MoeFit { pack, ..moe }))
 }
 
 /// Same as [`measure_checkpoint`], with deterministic switches for host tests.
@@ -341,8 +350,10 @@ pub fn measure_checkpoint_with(checkpoint: &Path, compact: bool) -> CheckpointFo
 
 pub fn measure_checkpoint_with_kv(checkpoint: &Path, compact: bool, kv_layout: KvCacheLayout) -> CheckpointFootprint {
     let window = crate::request::default_mtp_window(formats::is_qwen4(checkpoint));
-    let modes = StorageModes { exact: false, pool: "auto", head_screen: "auto", vision: false };
-    measure_storage(checkpoint, compact, window, modes, kv_layout, 8).0
+    let modes = StorageModes { exact: false, pool: "auto", head_screen: "auto", vision: false, expert_stream: None };
+    measure_storage(checkpoint, compact, window, modes, kv_layout, 8)
+        .expect("default checkpoint measurement cannot fail")
+        .0
 }
 
 /// True when `name` is a single or sharded PLE n-gram sidecar (`ngram_embedding.safetensors` or
@@ -403,17 +414,286 @@ fn inkling_screen_shape(path: &Path) -> Option<bool> {
 }
 
 /// Read one header at a time. No tensor data, including Engram embedding rows, enters host RAM here.
+/// Returns (all counted tensor bytes, main-layer routed-expert tensor bytes).
 fn deepseekv41_shard_bytes(
     path: &Path,
     keys: &[&str],
     cfg: &formats::DeepseekV41Config,
     mtp: bool,
     vision: bool,
-) -> Option<u64> {
+) -> Option<(u64, u64)> {
     let (_, header) = super::mtp_fetch::read_safetensors_header(path)?;
-    keys.iter().try_fold(0u64, |sum, &key| {
+    let mut total = 0u64;
+    let mut routed = 0u64;
+    for &key in keys {
         let bytes = memory_fit::deepseekv41_tensor_bytes(cfg, key, header.get(key)?, mtp, vision)?;
-        Some(sum.saturating_add(bytes))
+        total = total.saturating_add(bytes);
+        if deepseekv41_routed_expert_key(key, cfg) {
+            routed = routed.saturating_add(bytes);
+        }
+    }
+    Some((total, routed))
+}
+
+/// True for a routed-expert weight of one of the main transformer layers (the records the sidecar replaces).
+fn deepseekv41_routed_expert_key(key: &str, cfg: &formats::DeepseekV41Config) -> bool {
+    let key = key.strip_prefix("model.").unwrap_or(key);
+    let Some(rest) = key.strip_prefix("layers.") else { return false };
+    let Some((layer, rest)) = rest.split_once('.') else { return false };
+    let Ok(layer) = layer.parse::<i64>() else { return false };
+    layer >= 0
+        && layer < cfg.num_hidden_layers
+        && (rest.starts_with("ffn.experts.") || rest.starts_with("mlp.experts."))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Dsv41ExpertStream {
+    pub cache_mib: u64,
+    pub store_dir: PathBuf,
+    pub trace: bool,
+}
+
+/// Parse and validate the DeepSeek-V4.1 expert streaming CLI options. `--dsv41-expert-cache`
+/// omitted or 0 disables streaming; a positive value must be at least 512 MiB (matching C++).
+pub(super) fn resolve_dsv41_expert_stream(
+    cache_mib: Option<i64>,
+    store: Option<&str>,
+    trace: bool,
+    checkpoint: &Path,
+) -> Result<Option<Dsv41ExpertStream>, String> {
+    let Some(cache_mib) = cache_mib else {
+        if store.is_some() || trace {
+            return Err("--dsv41-expert-store/--dsv41-expert-trace need --dsv41-expert-cache".into());
+        }
+        return Ok(None);
+    };
+    if !(0..=1_048_576).contains(&cache_mib) {
+        return Err("--dsv41-expert-cache must be in [0,1048576] MiB".into());
+    }
+    if cache_mib == 0 {
+        if store.is_some() || trace {
+            return Err("--dsv41-expert-cache 0 disables streaming; remove --dsv41-expert-store/--dsv41-expert-trace".into());
+        }
+        return Ok(None);
+    }
+    if cache_mib < 512 {
+        return Err("--dsv41-expert-cache must be 0 or >= 512 MiB".into());
+    }
+    let store_dir = match store {
+        Some(dir) if !dir.is_empty() => PathBuf::from(dir),
+        _ => PathBuf::from(format!("{}-expert-sidecar", checkpoint.display())),
+    };
+    Ok(Some(Dsv41ExpertStream { cache_mib: cache_mib as u64, store_dir, trace }))
+}
+
+fn hex_digest(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0xf) as usize] as char);
+    }
+    out
+}
+
+fn dsv41_file_sha256(path: &Path) -> String {
+    fs::read(path).ok().map(|bytes| hex_digest(&Sha256::digest(&bytes))).unwrap_or_else(|| "-".into())
+}
+
+fn dsv41_checkpoint_fingerprint(checkpoint: &Path) -> String {
+    let mut text = String::new();
+    for name in ["config.json", "quantization_config.json", "model.safetensors.index.json"] {
+        text.push_str(&format!("{name}:{}\n", dsv41_file_sha256(&checkpoint.join(name))));
+    }
+    hex_digest(&Sha256::digest(text.as_bytes()))
+}
+
+fn dsv41_tile_dwords(k: u64) -> Option<u64> {
+    if (1..=8).contains(&k) {
+        Some(8 * k)
+    } else if k == 15 || k == 25 || k == 35 {
+        Some(4 * (2 * (k / 10) + 1))
+    } else {
+        None
+    }
+}
+
+fn parse_u64_field(text: &str, what: &str) -> Result<u64, String> {
+    if text.is_empty() || text.starts_with('-') || text.starts_with('+') {
+        return Err(format!("invalid {what} in schema"));
+    }
+    text.parse::<u64>().map_err(|_| format!("invalid {what} in schema"))
+}
+
+#[derive(Debug)]
+struct Dsv41ExpertSidecarAccounting {
+    cache_bytes: u64,
+    staging_bytes: u64,
+}
+
+/// Fail closed when the sidecar directory, manifest or checkpoint fingerprint cannot be used.
+pub(super) fn validate_dsv41_expert_stream(
+    checkpoint: &Path,
+    cfg: &formats::DeepseekV41Config,
+    stream: &Dsv41ExpertStream,
+) -> Result<(), String> {
+    dsv41_expert_sidecar_accounting(checkpoint, cfg, stream).map(|_| ())
+}
+
+/// Validate the sidecar manifest and compute its UMA cache plus the two pinned staging buffers.
+fn dsv41_expert_sidecar_accounting(
+    checkpoint: &Path,
+    cfg: &formats::DeepseekV41Config,
+    stream: &Dsv41ExpertStream,
+) -> Result<Dsv41ExpertSidecarAccounting, String> {
+    let store = &stream.store_dir;
+    let bin = store.join("experts.bin");
+    let bin_meta = fs::metadata(&bin).map_err(|e| {
+        format!(
+            "DeepSeek-V4.1 expert streaming sidecar missing {}: {e} \
+             (build it with tools/build_dsv41_expert_sidecar.py or pass --dsv41-expert-store)",
+            bin.display()
+        )
+    })?;
+    if !bin_meta.is_file() || bin_meta.len() == 0 {
+        return Err(format!("DeepSeek-V4.1 expert streaming sidecar {} is not a non-empty regular file", bin.display()));
+    }
+    let manifest = store.join("manifest.tsv");
+    let text = fs::read_to_string(&manifest)
+        .map_err(|e| format!("DeepSeek-V4.1 expert streaming manifest unreadable {}: {e}", manifest.display()))?;
+    let layers = cfg.num_hidden_layers.max(0) as u64;
+    let experts = cfg.n_routed_experts.max(0) as u64;
+    let hidden = cfg.hidden_size.max(0) as u64;
+    let inter = cfg.moe_intermediate_size.max(0) as u64;
+    if layers == 0 || experts == 0 || hidden == 0 || inter == 0 {
+        return Err("DeepSeek-V4.1 expert streaming needs a positive layer/expert/hidden/inter geometry".into());
+    }
+    let expected_fp = dsv41_checkpoint_fingerprint(checkpoint);
+    let mut meta = BTreeMap::<&str, &str>::new();
+    let mut saw_columns = false;
+    let mut rows = 0u64;
+    let mut max_record = 0u64;
+    let mut seen = vec![false; (layers * experts) as usize];
+    let in_dims = [hidden, inter, hidden];
+    let out_dims = [inter, hidden, inter];
+    for line in text.lines() {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix('#') {
+            if saw_columns {
+                return Err(format!("{}: metadata after column header", manifest.display()));
+            }
+            let rest = rest.trim_start();
+            let (key, value) =
+                rest.split_once('=').ok_or_else(|| format!("{}: bad metadata line", manifest.display()))?;
+            if meta.insert(key, value).is_some() {
+                return Err(format!("{}: duplicate metadata {key}", manifest.display()));
+            }
+            continue;
+        }
+        if !saw_columns {
+            let expect = |key: &str| {
+                meta.get(key).ok_or_else(|| format!("{}: missing metadata {key}", manifest.display()))
+            };
+            let cols = line.split('\t').collect::<Vec<_>>();
+            let expected_cols = [
+                "layer", "expert", "offset", "length", "w1_k", "w1_tiles_off", "w1_tiles_bytes",
+                "w1_in_off", "w1_in_bytes", "w1_out_off", "w1_out_bytes", "w2_k", "w2_tiles_off",
+                "w2_tiles_bytes", "w2_in_off", "w2_in_bytes", "w2_out_off", "w2_out_bytes", "w3_k",
+                "w3_tiles_off", "w3_tiles_bytes", "w3_in_off", "w3_in_bytes", "w3_out_off",
+                "w3_out_bytes",
+            ];
+            if meta.len() != 7
+                || *expect("format")? != "crucible-dsv41-expert-sidecar"
+                || *expect("version")? != "2"
+                || parse_u64_field(expect("layers")?, "layers")? != layers
+                || parse_u64_field(expect("experts")?, "experts")? != experts
+                || parse_u64_field(expect("hidden")?, "hidden")? != hidden
+                || parse_u64_field(expect("inter")?, "inter")? != inter
+                || *expect("checkpoint_fingerprint")? != expected_fp
+                || cols.as_slice() != expected_cols
+            {
+                return Err(format!("{}: metadata or column header does not match the checkpoint", manifest.display()));
+            }
+            saw_columns = true;
+            continue;
+        }
+        let f = line.split('\t').collect::<Vec<_>>();
+        if f.len() != 25 {
+            return Err(format!("{}: bad manifest row ({} fields)", manifest.display(), f.len()));
+        }
+        let layer = f[0].parse::<u64>().map_err(|_| "bad manifest layer".to_string())?;
+        let expert = f[1].parse::<u64>().map_err(|_| "bad manifest expert".to_string())?;
+        if layer >= layers || expert >= experts {
+            return Err(format!("{}: layer/expert out of range", manifest.display()));
+        }
+        let slot = (layer * experts + expert) as usize;
+        if seen[slot] {
+            return Err(format!("{}: duplicate manifest row", manifest.display()));
+        }
+        seen[slot] = true;
+        let offset = parse_u64_field(f[2], "offset")?;
+        let length = parse_u64_field(f[3], "length")?;
+        if length == 0 || offset % 4096 != 0 || length % 4096 != 0 {
+            return Err(format!("{}: unaligned manifest record", manifest.display()));
+        }
+        if offset > bin_meta.len() || length > bin_meta.len() - offset {
+            return Err(format!("{}: manifest record lies outside experts.bin", manifest.display()));
+        }
+        let mut spans = Vec::with_capacity(9);
+        for p in 0..3usize {
+            let b = 4 + p * 7;
+            let k = parse_u64_field(f[b], "k")?;
+            let tile_dwords = dsv41_tile_dwords(k)
+                .ok_or_else(|| format!("{}: invalid EXL3 k in manifest", manifest.display()))?;
+            let tiles_off = parse_u64_field(f[b + 1], "tiles_off")?;
+            let tiles_bytes = parse_u64_field(f[b + 2], "tiles_bytes")?;
+            let in_off = parse_u64_field(f[b + 3], "in_off")?;
+            let in_bytes = parse_u64_field(f[b + 4], "in_bytes")?;
+            let out_off = parse_u64_field(f[b + 5], "out_off")?;
+            let out_bytes = parse_u64_field(f[b + 6], "out_bytes")?;
+            if tiles_off % 256 != 0 || in_off % 256 != 0 || out_off % 256 != 0 {
+                return Err(format!("{}: unaligned manifest section", manifest.display()));
+            }
+            let expected_tiles = (out_dims[p] / 16)
+                .checked_mul(in_dims[p] / 16)
+                .and_then(|v| v.checked_mul(tile_dwords))
+                .and_then(|v| v.checked_mul(4))
+                .ok_or_else(|| format!("{}: manifest section size overflow", manifest.display()))?;
+            let expected_in = in_dims[p].saturating_mul(2);
+            let expected_out = out_dims[p].saturating_mul(2);
+            if tiles_bytes != expected_tiles || in_bytes != expected_in || out_bytes != expected_out {
+                return Err(format!("{}: section size does not match manifest geometry", manifest.display()));
+            }
+            for (off, bytes) in [(tiles_off, tiles_bytes), (in_off, in_bytes), (out_off, out_bytes)] {
+                let end = off
+                    .checked_add(bytes)
+                    .filter(|end| *end <= length)
+                    .ok_or_else(|| format!("{}: manifest section lies outside record", manifest.display()))?;
+                spans.push((off, end));
+            }
+        }
+        spans.sort_unstable();
+        for pair in spans.windows(2) {
+            if pair[1].0 < pair[0].1 {
+                return Err(format!("{}: overlapping manifest sections", manifest.display()));
+            }
+        }
+        rows += 1;
+        max_record = max_record.max(length);
+    }
+    if !saw_columns {
+        return Err(format!("{}: missing manifest header", manifest.display()));
+    }
+    if rows != layers.saturating_mul(experts) {
+        return Err(format!("{}: manifest has {rows} of {} experts", manifest.display(), layers * experts));
+    }
+    let staging_bytes = max_record.saturating_mul(2);
+    Ok(Dsv41ExpertSidecarAccounting {
+        cache_bytes: stream.cache_mib.saturating_mul(BYTES_PER_MIB),
+        staging_bytes,
     })
 }
 
@@ -422,16 +702,17 @@ struct StorageModes<'a> {
     pool: &'a str,
     head_screen: &'a str,
     vision: bool,
+    expert_stream: Option<&'a Dsv41ExpertStream>,
 }
 
 fn measure_storage(
     checkpoint: &Path,
     compact: bool,
     window: i64,
-    StorageModes { exact, pool, head_screen, vision }: StorageModes<'_>,
+    StorageModes { exact, pool, head_screen, vision, expert_stream }: StorageModes<'_>,
     kv_layout: KvCacheLayout,
     pending_rows: u64,
-) -> (CheckpointFootprint, SlotStorage, MoePack) {
+) -> Result<(CheckpointFootprint, SlotStorage, MoePack), String> {
     let is_qwen4_dense = formats::is_qwen4_dense(checkpoint);
     let is_qwen4 = is_qwen4_dense || formats::is_qwen4_moe(checkpoint);
     let is_hy4 = formats::is_hy4(checkpoint);
@@ -445,6 +726,7 @@ fn measure_storage(
     let ple_bytes = if is_qwen4_dense || is_deepseekv41 { 0 } else { ple_sidecar_bytes(checkpoint).unwrap_or(0) };
 
     let mut weights_bytes: u64 = 0;
+    let mut routed_expert_bytes: u64 = 0;
     let mut counted_mtp = false;
     let mut counted_mtp4 = false;
     let mut counted_vision_k6 = false;
@@ -509,10 +791,21 @@ fn measure_storage(
                 }
                 for (shard, keys) in shards {
                     let path = checkpoint.join(shard);
-                    let device_bytes = deepseekv41_config.as_ref().and_then(|cfg| {
+                    let mut device_bytes = None;
+                    if let Some(cfg) = &deepseekv41_config {
                         let mtp = window != 0 && cfg.num_nextn_predict_layers > 0;
-                        deepseekv41_shard_bytes(&path, &keys, cfg, mtp, vision && cfg.has_vision)
-                    });
+                        if let Some((total, routed)) =
+                            deepseekv41_shard_bytes(&path, &keys, cfg, mtp, vision && cfg.has_vision)
+                        {
+                            device_bytes = Some(total);
+                            routed_expert_bytes = routed_expert_bytes.saturating_add(routed);
+                        } else if expert_stream.is_some() {
+                            return Err(format!(
+                                "DeepSeek-V4.1 expert streaming cannot account for unreadable shard header {}",
+                                path.display()
+                            ));
+                        }
+                    }
                     // Keep the file-size fallback for other families and incomplete or unreadable headers.
                     if let Some(bytes) = device_bytes.or_else(|| fs::metadata(path).ok().map(|m| m.len())) {
                         weights_bytes = weights_bytes.saturating_add(bytes);
@@ -621,6 +914,26 @@ fn measure_storage(
     } else {
         0
     };
+    if is_deepseekv41 {
+        if let Some(stream) = expert_stream {
+            let cfg = deepseekv41_config
+                .as_ref()
+                .ok_or_else(|| "DeepSeek-V4.1 expert streaming needs a readable config.json".to_string())?;
+            let sidecar = dsv41_expert_sidecar_accounting(checkpoint, cfg, stream)?;
+            if routed_expert_bytes == 0 {
+                return Err(
+                    "DeepSeek-V4.1 expert streaming found no main-layer routed-expert tensors in the checkpoint index"
+                        .into(),
+                );
+            }
+            // Replace the exact counted safetensors device bytes (not the padded sidecar file size)
+            // and charge the UMA cache plus both 4 KiB-padded pinned staging buffers.
+            weights_bytes = weights_bytes
+                .saturating_sub(routed_expert_bytes)
+                .saturating_add(sidecar.cache_bytes)
+                .saturating_add(sidecar.staging_bytes);
+        }
+    }
     let footprint = CheckpointFootprint {
         weights_bytes,
         ple_bytes,
@@ -638,7 +951,7 @@ fn measure_storage(
         mtp_window: window,
     };
     pack.mtp_fp8 |= counted_mtp4 || checkpoint.join("mtp4.safetensors").is_file();
-    (footprint, storage, pack)
+    Ok((footprint, storage, pack))
 }
 
 /// Effective UMA budget in bytes using `MemTotal` capped by `MemAvailable + 4 GiB` when both are known.
@@ -737,12 +1050,22 @@ pub(super) struct ServeVisionCheck<'a> {
     pub short_ctx: i64,
     pub cache_mib: i64,
     pub reserve_override_mib: Option<i64>,
+    pub expert_stream: Option<&'a Dsv41ExpertStream>,
 }
 
 /// Shared UMA fit check for vision-enabled startup on Qwen4, Flash-Next, GLM-5.3-Flash, and DeepSeek-V4.1-Flash.
 pub(super) fn check_serve_vision_uma(req: &ServeVisionCheck<'_>) -> VisionUmaOutcome {
-    let (fp_vis, storage_vis, moe_vis) =
-        measure_checkpoint_for_run(req.checkpoint, req.mtp_window, req.kv_cache_dtype, req.moe_base, true);
+    let (fp_vis, storage_vis, moe_vis) = match measure_checkpoint_for_run(
+        req.checkpoint,
+        req.mtp_window,
+        req.kv_cache_dtype,
+        req.moe_base,
+        true,
+        req.expert_stream,
+    ) {
+        Ok(v) => v,
+        Err(msg) => return VisionUmaOutcome::Refuse(msg),
+    };
     if fp_vis.weights_bytes == 0 || fp_vis.is_inkling2 || fp_vis.is_hy4 {
         return VisionUmaOutcome::Fit;
     }
@@ -780,8 +1103,17 @@ pub(super) fn check_serve_vision_uma(req: &ServeVisionCheck<'_>) -> VisionUmaOut
             budget as f64 / BYTES_PER_GIB as f64,
             req.host.class.label()
         );
-        let (fp_txt, _, _) =
-            measure_checkpoint_for_run(req.checkpoint, req.mtp_window, req.kv_cache_dtype, req.moe_base, false);
+        let (fp_txt, _, _) = match measure_checkpoint_for_run(
+            req.checkpoint,
+            req.mtp_window,
+            req.kv_cache_dtype,
+            req.moe_base,
+            false,
+            req.expert_stream,
+        ) {
+            Ok(v) => v,
+            Err(msg) => return VisionUmaOutcome::Refuse(msg),
+        };
         if memory_fit::deepseekv41_layout_fits_uma_with_vision(
             budget,
             fp_txt.weights_bytes,
@@ -880,8 +1212,17 @@ pub(super) fn check_serve_vision_uma(req: &ServeVisionCheck<'_>) -> VisionUmaOut
         need_vis as f64 / BYTES_PER_GIB as f64,
         budget as f64 / BYTES_PER_GIB as f64
     );
-    let (fp_txt, storage_txt, moe_txt) =
-        measure_checkpoint_for_run(req.checkpoint, req.mtp_window, req.kv_cache_dtype, req.moe_base, false);
+    let (fp_txt, storage_txt, moe_txt) = match measure_checkpoint_for_run(
+        req.checkpoint,
+        req.mtp_window,
+        req.kv_cache_dtype,
+        req.moe_base,
+        false,
+        req.expert_stream,
+    ) {
+        Ok(v) => v,
+        Err(msg) => return VisionUmaOutcome::Refuse(msg),
+    };
     let need_txt = qwen_or_flashnext_need_bytes(
         req.checkpoint,
         &fp_txt,
@@ -1488,8 +1829,8 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("config.json"), r#"{"model_type":"inkling2_loop"}"#).unwrap();
         let measure = |exact, head_screen| {
-            let modes = StorageModes { exact, pool: "auto", head_screen, vision: false };
-            measure_storage(&dir, true, 0, modes, KvCacheLayout::Fp16, 8).0.head_screen_bytes
+            let modes = StorageModes { exact, pool: "auto", head_screen, vision: false, expert_stream: None };
+            measure_storage(&dir, true, 0, modes, KvCacheLayout::Fp16, 8).unwrap().0.head_screen_bytes
         };
         let index = dir.join("model.safetensors.index.json");
         fs::write(&index, r#"{"weight_map":{"model.llm.unembed.weight":"dense.safetensors"}}"#).unwrap();
@@ -1522,7 +1863,16 @@ mod tests {
         )
         .unwrap();
         let measure = |window, exact, pool, head_screen, kv| {
-            measure_storage(&dir, true, window, StorageModes { exact, pool, head_screen, vision: false }, kv, 8).0
+            measure_storage(
+                &dir,
+                true,
+                window,
+                StorageModes { exact, pool, head_screen, vision: false, expert_stream: None },
+                kv,
+                8,
+            )
+            .unwrap()
+            .0
         };
         let before = measure_checkpoint_with(&dir, true);
         assert_eq!(before.weights_bytes, 4096);
@@ -1606,7 +1956,9 @@ mod tests {
         let base = fp8 + mixed + router + descriptors + 256 + engram;
         let mtp = 5120 * 15360 + 160 * 480 + 129280 * 256 * (2 + 4);
         let tower = 1024 * 588 * 4 + 5120 * 5120 * 2 + 5120 * 4;
-        let measure = |window, vision| measure_checkpoint_for_run(&dir, window, None, MoeFit::default(), vision).0;
+        let measure = |window, vision| {
+            measure_checkpoint_for_run(&dir, window, None, MoeFit::default(), vision, None).unwrap().0
+        };
         let default = measure_checkpoint_with(&dir, true);
         let text = measure(4096, false);
         let vision = measure(4096, true);
@@ -1769,8 +2121,10 @@ mod tests {
         fs::write(dir.join("model.safetensors"), vec![0u8; 10_000]).unwrap();
         fs::write(dir.join("vision_k6.safetensors"), vec![0u8; 4_096]).unwrap();
 
-        let (fp_vis, st_vis, moe_vis) = measure_checkpoint_for_run(&dir, 0, None, MoeFit::default(), true);
-        let (fp_txt, _, _) = measure_checkpoint_for_run(&dir, 0, None, MoeFit::default(), false);
+        let (fp_vis, st_vis, moe_vis) =
+            measure_checkpoint_for_run(&dir, 0, None, MoeFit::default(), true, None).unwrap();
+        let (fp_txt, _, _) =
+            measure_checkpoint_for_run(&dir, 0, None, MoeFit::default(), false, None).unwrap();
         assert_eq!(fp_vis.weights_bytes, 14_096);
         assert_eq!(fp_txt.weights_bytes, 10_000);
 
@@ -1799,5 +2153,65 @@ mod tests {
         assert_eq!(qwen4_unified_kv_page_bytes(10, 256, KvCacheLayout::Fp16, false), 1_474_560);
         assert_eq!(qwen4_unified_kv_segment_bytes(10, 128, KvCacheLayout::Fp16, true), 346_030_080);
         assert_eq!(qwen4_unified_kv_segment_bytes(12, 128, KvCacheLayout::Fp16, true), 415_236_096);
+    }
+
+    #[test]
+    fn dsv41_expert_stream_validates_options_and_sidecar_manifest() {
+        let dir = std::env::temp_dir().join(format!("crucible-uma-dsv41-stream-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("config.json"), r#"{"model_type":"deepseek_v41"}"#).unwrap();
+        fs::write(dir.join("model.safetensors.index.json"), r#"{"weight_map":{}}"#).unwrap();
+        let mut cfg = formats::DeepseekV41Config::flash_41(false);
+        cfg.num_hidden_layers = 1;
+        cfg.n_routed_experts = 1;
+        cfg.hidden_size = 128;
+        cfg.moe_intermediate_size = 128;
+        assert!(resolve_dsv41_expert_stream(Some(256), None, false, &dir).unwrap_err().contains(">= 512"));
+        assert!(resolve_dsv41_expert_stream(None, Some("/tmp/x"), false, &dir).is_err());
+        let store = dir.join("sidecar");
+        let stream = Dsv41ExpertStream { cache_mib: 512, store_dir: store.clone(), trace: false };
+        let missing = dsv41_expert_sidecar_accounting(&dir, &cfg, &stream).unwrap_err();
+        assert!(missing.contains("sidecar missing"), "{missing}");
+        fs::create_dir_all(&store).unwrap();
+        // 128x128 K=1: each projection is 2048 tiles + 256 in scale + 256 out scale = 2560 bytes,
+        // padded to 256-byte sections; three projections end at 7680 -> 8192-byte record.
+        let fp = dsv41_checkpoint_fingerprint(&dir);
+        assert_eq!(fp, "cea5242925331d8b54956da0e0d85bab4b3708792d2fe241b58b816be7d67d79");
+        let mut row = vec![
+            "0".to_string(),
+            "0".to_string(),
+            "0".to_string(),
+            "8192".to_string(),
+        ];
+        for p in 0..3usize {
+            let base = p * 2560;
+            row.extend([
+                "1".to_string(),
+                base.to_string(),
+                "2048".to_string(),
+                (base + 2048).to_string(),
+                "256".to_string(),
+                (base + 2304).to_string(),
+                "256".to_string(),
+            ]);
+        }
+        let header = "# format=crucible-dsv41-expert-sidecar\n# version=2\n# layers=1\n# experts=1\n\
+                      # hidden=128\n# inter=128\n";
+        let columns = "layer\texpert\toffset\tlength\tw1_k\tw1_tiles_off\tw1_tiles_bytes\tw1_in_off\t\
+                       w1_in_bytes\tw1_out_off\tw1_out_bytes\tw2_k\tw2_tiles_off\tw2_tiles_bytes\tw2_in_off\t\
+                       w2_in_bytes\tw2_out_off\tw2_out_bytes\tw3_k\tw3_tiles_off\tw3_tiles_bytes\tw3_in_off\t\
+                       w3_in_bytes\tw3_out_off\tw3_out_bytes\n";
+        fs::write(store.join("manifest.tsv"), format!("{header}# checkpoint_fingerprint={fp}\n{columns}{}\n", row.join("\t")))
+            .unwrap();
+        fs::write(store.join("experts.bin"), vec![0u8; 8192]).unwrap();
+        let acc = dsv41_expert_sidecar_accounting(&dir, &cfg, &stream).unwrap();
+        assert_eq!(acc.cache_bytes, 512 << 20);
+        assert_eq!(acc.staging_bytes, 16_384);
+        // A wrong EXL3 width code fails closed.
+        let bad = fs::read_to_string(store.join("manifest.tsv")).unwrap().replace("\t1\t0\t2048", "\t9\t0\t2048");
+        fs::write(store.join("manifest.tsv"), bad).unwrap();
+        assert!(dsv41_expert_sidecar_accounting(&dir, &cfg, &stream).is_err());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

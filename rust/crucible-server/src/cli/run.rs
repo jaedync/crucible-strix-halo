@@ -513,6 +513,31 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
     }
     let family = hy4_start(m, args)?;
     let hy4 = family.model == ModelFamily::Hy4;
+    let expert_stream = if family.model == ModelFamily::DeepseekV41 {
+        let checkpoint = m.fs(&args.str("checkpoint").unwrap_or_default());
+        let stream = super::uma_fit::resolve_dsv41_expert_stream(
+            args.int("dsv41_expert_cache"),
+            args.str("dsv41_expert_store").as_deref(),
+            args.flag("dsv41_expert_trace"),
+            &checkpoint,
+        )
+        .map_err(|e| m.error(&e))?;
+        if let Some(stream) = &stream {
+            let cfg = formats::deepseekv41_config(&checkpoint).map_err(|e| m.error(&e))?;
+            super::uma_fit::validate_dsv41_expert_stream(&checkpoint, &cfg, stream).map_err(|e| m.error(&e))?;
+        }
+        stream
+    } else {
+        if args.int("dsv41_expert_cache").is_some()
+            || args.str("dsv41_expert_store").is_some()
+            || args.flag("dsv41_expert_trace")
+        {
+            return Err(m.error(
+                "--dsv41-expert-cache/--dsv41-expert-store/--dsv41-expert-trace are for DeepSeek-V4.1-Flash checkpoints only",
+            ));
+        }
+        None
+    };
     let default_thinking = args.str("default_thinking").map_or_else(|| family.model.thinking(), |s| s == "on");
     // The three service names leave the environment here, so that no later child process inherits them.
     let pid = m.s.pid();
@@ -889,6 +914,7 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
                 short_ctx: if serial { 0 } else { short_ctx },
                 cache_mib: conversation_cache_mib,
                 reserve_override_mib: uma_reserve_override,
+                expert_stream: expert_stream.as_ref(),
             };
             let vision_required =
                 vision_mode == options::VisionMode::On || options::vision_required_by_flags(args);
@@ -993,6 +1019,15 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
     }
     if let Some(l) = args.str("lora") {
         engine_options.extend(["--lora".into(), l]);
+    }
+    if let Some(mib) = args.int("dsv41_expert_cache") {
+        engine_options.extend(["--dsv41-expert-cache".into(), mib.to_string()]);
+    }
+    if let Some(dir) = args.str("dsv41_expert_store") {
+        engine_options.extend(["--dsv41-expert-store".into(), dir]);
+    }
+    if args.flag("dsv41_expert_trace") {
+        engine_options.push("--dsv41-expert-trace".into());
     }
     if serial && !matches!(family.model, ModelFamily::Glm | ModelFamily::Inkling | ModelFamily::DeepseekV41) {
         engine_options.extend(["--mtp-prefix".into(), mtp_window.to_string()]);
@@ -2275,7 +2310,9 @@ mod tests {
             None,
             MoeFit::resolve(None, None, false),
             false,
-        );
+            None,
+        )
+        .unwrap();
         let text_need_1 = uma_fit::qwen_or_flashnext_need_bytes(
             &q4.0, &fp_txt, &st_txt, &moe_txt, false, false, 1, 262_144, 0, 0, 2048, 8192,
         );
@@ -2373,7 +2410,9 @@ mod tests {
             None,
             MoeFit::resolve(None, None, false),
             false,
-        );
+            None,
+        )
+        .unwrap();
         let fn_need = uma_fit::qwen_or_flashnext_need_bytes(
             &fn_dir.0, &fp_fn, &st_fn, &moe_fn, false, false, 1, 262_144, 0, 0, 2048, 8192,
         );
