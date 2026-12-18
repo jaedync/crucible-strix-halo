@@ -31,7 +31,7 @@ pub const PENALTY_FIELDS: [(&str, f64); 3] =
 pub const EFFORT_WORDS: [&str; 8] = ["off", "none", "minimal", "low", "medium", "high", "xhigh", "max"];
 
 /// REQUEST_FIELDS: the top-level fields of a chat or completion body.
-pub const REQUEST_FIELDS: [&str; 50] = [
+pub const REQUEST_FIELDS: [&str; 51] = [
     "model",
     "messages",
     "prompt",
@@ -43,6 +43,7 @@ pub const REQUEST_FIELDS: [&str; 50] = [
     "stream_options",
     "spec",
     "enable_thinking",
+    "think",
     "reasoning_effort",
     "chat_template_kwargs",
     "max_thinking_tokens",

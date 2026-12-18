@@ -1201,17 +1201,6 @@ fn lenient_every_field_outside_the_allow_list_is_refused_in_both_modes() {
     );
     check_served(r#"{"messages": [{"role": "user", "content": "hello"}], "max_tokens": 16, "seed": 42, "zeta": 1}"#, "chat", true, Expect::Err("zeta is not supported, also with --lenient-fields: the mode ignores only the fields that cannot change the output (docs/OPENAI_CLIENTS.md).", Some("zeta"), 400));
     check_served(
-        r#"{"messages": [{"role": "user", "content": "hello"}], "max_tokens": 16, "seed": 42, "think": true}"#,
-        "chat",
-        false,
-        Expect::Err(
-            "think is not supported. Use temperature, top_k, top_p, min_p, and seed for sampling.",
-            Some("think"),
-            400,
-        ),
-    );
-    check_served(r#"{"messages": [{"role": "user", "content": "hello"}], "max_tokens": 16, "seed": 42, "think": true}"#, "chat", true, Expect::Err("think is not supported, also with --lenient-fields: the mode ignores only the fields that cannot change the output (docs/OPENAI_CLIENTS.md).", Some("think"), 400));
-    check_served(
         r#"{"messages": [{"role": "user", "content": "hello"}], "max_tokens": 16, "seed": 42, "min_new_tokens": 1}"#,
         "chat",
         false,
@@ -1564,5 +1553,44 @@ fn lenient_strict_mode_refuses_any_window() {
             Some("repeat_last_n"),
             400,
         ),
+    );
+}
+
+#[test]
+fn open_webui_top_level_think_alias() {
+    // Open WebUI 0.14.2 sends top-level "think": false alongside mirostat: 0 and reasoning_effort.
+    check_served(
+        r#"{"messages": [{"role": "user", "content": "hello"}], "max_tokens": 16, "seed": 42, "think": false, "mirostat": 0, "reasoning_effort": "high", "stream": true}"#,
+        "chat",
+        true,
+        Expect::Full(
+            r#"{"kind": "chat", "model": "crucible", "max_tokens": 16, "spec": 7, "stream": true, "include_usage": false, "enable_thinking": false, "reasoning_effort": "xhigh", "return_token_ids": false, "prompt": null, "messages": [{"role": "user", "content": "hello", "reasoning_content": ""}], "temperature": 0.0, "top_k": 0, "top_p": 1.0, "min_p": 0.0, "seed": 42, "draft_q": 0.3, "draft_head": "64k", "mtp_prefix": 4096, "draft_adapt": null, "cache_control": "auto", "tools": [], "tool_choice": "auto", "parallel_tool_calls": true, "stop": [], "crucible_metrics": false, "preserve_thinking": null, "thinking_budget": null, "images": [], "top_logprobs": 0, "max_tokens_all": false, "thinking_skipped_by": null, "ablate": false, "constraint": null, "render_tools": null, "effort_word": "high", "rope_clamped_from": 0, "rope_mode": null, "presence_penalty": 0.0, "frequency_penalty": 0.0, "repetition_penalty": 1.0, "penalty_prompt": null, "supplied_sampling": []}"#,
+        ),
+    );
+    check_served(
+        r#"{"messages": [{"role": "user", "content": "hello"}], "max_tokens": 16, "seed": 42, "think": "high", "stream": true}"#,
+        "chat",
+        true,
+        Expect::Full(
+            r#"{"kind": "chat", "model": "crucible", "max_tokens": 16, "spec": 7, "stream": true, "include_usage": false, "enable_thinking": true, "reasoning_effort": "xhigh", "return_token_ids": false, "prompt": null, "messages": [{"role": "user", "content": "hello", "reasoning_content": ""}], "temperature": 0.0, "top_k": 0, "top_p": 1.0, "min_p": 0.0, "seed": 42, "draft_q": 0.3, "draft_head": "64k", "mtp_prefix": 4096, "draft_adapt": null, "cache_control": "auto", "tools": [], "tool_choice": "auto", "parallel_tool_calls": true, "stop": [], "crucible_metrics": false, "preserve_thinking": null, "thinking_budget": null, "images": [], "top_logprobs": 0, "max_tokens_all": false, "thinking_skipped_by": null, "ablate": false, "constraint": null, "render_tools": null, "effort_word": "high", "rope_clamped_from": 0, "rope_mode": null, "presence_penalty": 0.0, "frequency_penalty": 0.0, "repetition_penalty": 1.0, "penalty_prompt": null, "supplied_sampling": []}"#,
+        ),
+    );
+    check_served(
+        r#"{"messages": [{"role": "user", "content": "hello"}], "max_tokens": 16, "seed": 42, "think": "low", "reasoning_effort": "high"}"#,
+        "chat",
+        true,
+        Expect::Err("Conflicting values for reasoning_effort.", Some("reasoning_effort"), 400),
+    );
+    check_served(
+        r#"{"messages": [{"role": "user", "content": "hello"}], "max_tokens": 16, "seed": 42, "think": "bogus"}"#,
+        "chat",
+        true,
+        Expect::Err("think must be a boolean or one of low, medium, high.", Some("think"), 400),
+    );
+    check_served(
+        r#"{"messages": [{"role": "user", "content": "hello"}], "max_tokens": 16, "seed": 42, "think": true, "enable_thinking": false}"#,
+        "chat",
+        true,
+        Expect::Err("Conflicting values for enable_thinking.", Some("enable_thinking"), 400),
     );
 }
