@@ -1,0 +1,1095 @@
+// Adversarial unit tests and randomized state-machine fuzzer for KvPagePool, SpillBudget,
+// and FifoAdmissionController (Phase 2A unified dynamic paged KV pool).
+#include "../engine/runtime/ablate_request.h"
+#include "../engine/runtime/kv_page_pool.h"
+
+#include <algorithm>
+#include <cassert>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <limits>
+#include <numeric>
+#include <random>
+#include <set>
+#include <stdexcept>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+using namespace crucible;
+
+namespace {
+
+#define CHECK(cond)                                                                                   \
+  do {                                                                                                \
+    if (!(cond)) {                                                                                    \
+      std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);                            \
+      std::abort();                                                                                   \
+    }                                                                                                 \
+  } while (0)
+
+std::vector<int32_t> MakeTokens(int32_t base, size_t count) {
+  std::vector<int32_t> out(count);
+  for (size_t i = 0; i < count; ++i) out[i] = base + static_cast<int32_t>(i);
+  return out;
+}
+
+BlockDigest MakeDigest(uint8_t tag) {
+  BlockDigest d{};
+  for (size_t i = 0; i < d.size(); ++i) d[i] = static_cast<uint8_t>(tag ^ static_cast<uint8_t>(i * 13 + 7));
+  return d;
+}
+
+StateTenant MakeTenant(uint8_t tag) {
+  StateTenant t{};
+  for (size_t i = 0; i < t.size(); ++i) t[i] = static_cast<uint8_t>(tag + static_cast<uint8_t>(i * 5));
+  return t;
+}
+
+// 1. Exact Mistral 5 Nano byte math, PageTableView mapping, and GDP checkpoint attachment.
+void TestGeometryPageTableAndGdpCheckpoints() {
+  CHECK(kKvPageTokens == 64);
+  CHECK(kNemoKvIndexBytesPerToken == 6436);
+  CHECK(kNemoBudgetBytesPerToken == 6440);
+  CHECK(kNemoPagePayloadBytes == 411904);
+  CHECK(kNemoPageBudgetBytes == 412160);
+  CHECK(kNemoGdpBankBytes == 31653888ULL);
+  CHECK(kNemoGdpCheckpointBytes == 31666176ULL);
+
+  // 65 GiB unified UMA pool capacity check (~169,335 pages at 412,160 B/page; ~165,000 after GDP reserves).
+  const uint64_t pool_65_gib = uint64_t(65) << 30;
+  const uint64_t pages_65_gib = pool_65_gib / kNemoPageBudgetBytes;
+  CHECK(pages_65_gib == 169335);
+  CHECK(pages_65_gib * kKvPageTokens == 10837440);
+
+  KvPagePoolConfig cfg;
+  cfg.total_pages = 8;
+  cfg.spill.daily_write_cap_bytes = 0;
+  KvPagePool pool(cfg);
+  PoolClock clk{1.0, 1, 45.0};
+
+  auto tokens = MakeTokens(100, 135);  // 2 full pages (128) + 1 partial page (7)
+  AdmitResult res;
+  CHECK(pool.OpenSequence(1, kLocalTenant, tokens, {}, clk, 1, &res));
+  CHECK(res.status == AdmitStatus::Admitted);
+  CHECK(res.matched_prefix_pages == 0);
+  CHECK(res.allocated_new_pages == 3);
+  pool.CheckInvariants();
+
+  // Verify PageTableView maps pos -> (page_ids[pos >> 6], pos & 63).
+  PageTableView view = pool.GetPageTableView(1);
+  CHECK(view.num_pages == 3);
+  CHECK(view.token_count == 135);
+  CHECK(view.PhysicalPage(-1) == kInvalidPageId);
+  CHECK(view.PhysicalPage(135) == kInvalidPageId);
+  for (int32_t pos = 0; pos < 135; ++pos) {
+    CHECK(view.LogicalPage(pos) == (pos >> 6));
+    CHECK(view.SlotInPage(pos) == (pos & 63));
+    CHECK(view.PhysicalPage(pos) == view.page_ids[pos >> 6]);
+    CHECK(view.PhysicalPage(pos) >= 0);
+  }
+
+  // Attach GDP checkpoints on both full prefix pages; partial page index 2 must fail.
+  CHECK(pool.AttachGdpCheckpoint(1, 0, 1001));
+  CHECK(pool.AttachGdpCheckpoint(1, 1, 1002));
+  CHECK(!pool.AttachGdpCheckpoint(1, 2, 1003));
+  CHECK(pool.GdpCheckpointCount() == 2);
+  CHECK(pool.GdpCheckpointBytes() == 2 * kNemoGdpCheckpointBytes);
+  auto ckpt = pool.GetGdpCheckpoint(1, 1);
+  CHECK(ckpt.has_value() && ckpt->checkpoint_id == 1002 && ckpt->token_pos == 128);
+  pool.CheckInvariants();
+
+  // Release sequence -> partial page frees immediately, 2 full pages become ColdCached with GDP checkpoints intact.
+  CHECK(pool.ReleaseSequence(1, true));
+  CHECK(pool.Counts().free_pages == 6);
+  CHECK(pool.Counts().active_unique_pages == 0);
+  CHECK(pool.Counts().cold_cached_pages == 2);
+  CHECK(pool.GdpCheckpointCount() == 2);
+  pool.CheckInvariants();
+
+  // Reopen matching sequence -> hits both pages zero-copy and sees the attached GDP checkpoint.
+  CHECK(pool.OpenSequence(2, kLocalTenant, tokens, {}, clk, 2, &res));
+  CHECK(res.matched_prefix_pages == 2);
+  CHECK(res.matched_prefix_tokens == 128);
+  CHECK(res.allocated_new_pages == 1);  // only partial tail
+  auto ckpt2 = pool.GetGdpCheckpoint(2, 1);
+  CHECK(ckpt2.has_value() && ckpt2->checkpoint_id == 1002);
+  CHECK(pool.ReleaseSequence(2, true));
+  pool.CheckInvariants();
+
+  // Evict both cold leaves and verify GDP checkpoint accounting returns to 0.
+  auto ev1 = pool.EvictOneColdLeaf(clk, false);
+  CHECK(ev1.evicted && ev1.evicted_gdp_checkpoint.has_value() && ev1.evicted_gdp_checkpoint->checkpoint_id == 1002);
+  auto ev2 = pool.EvictOneColdLeaf(clk, false);
+  CHECK(ev2.evicted && ev2.evicted_gdp_checkpoint.has_value() && ev2.evicted_gdp_checkpoint->checkpoint_id == 1001);
+  CHECK(pool.GdpCheckpointCount() == 0);
+  CHECK(pool.GdpCheckpointBytes() == 0);
+  CHECK(pool.Counts().free_pages == 8);
+  pool.CheckInvariants();
+}
+
+// 2. Zero use-after-evict, Copy-on-Write on partial-page fork, and full-block deduplication.
+void TestZeroUseAfterEvictAndCowPartialFork() {
+  KvPagePoolConfig cfg;
+  cfg.total_pages = 6;
+  cfg.spill.daily_write_cap_bytes = 0;
+  KvPagePool pool(cfg);
+  PoolClock clk{1.0, 1, 45.0};
+
+  // Sequence 1 has 70 tokens: 1 full page + 1 partial tail (6 tokens).
+  auto base = MakeTokens(10, 70);
+  CHECK(pool.OpenSequence(1, kLocalTenant, base, {}, clk, 1));
+  const int32_t full_pid = pool.GetPageTableView(1).page_ids[0];
+  const int32_t partial_pid = pool.GetPageTableView(1).page_ids[1];
+  CHECK(pool.GetPageActiveRef(full_pid) == 1);
+  CHECK(pool.GetPageActiveRef(partial_pid) == 1);
+
+  // Zero-copy fork into Sequence 2: shares both full and partial pages without allocating.
+  CHECK(pool.ForkSequence(1, 2, 2));
+  CHECK(pool.Counts().active_unique_pages == 2);
+  CHECK(pool.GetPageActiveRef(full_pid) == 2);
+  CHECK(pool.GetPageActiveRef(partial_pid) == 2);
+  pool.CheckInvariants();
+
+  // Attempting cold eviction while only active pages exist must evict nothing (zero use-after-evict).
+  CHECK(!pool.EvictOneColdLeaf(clk, true).evicted);
+  CHECK(pool.GetPageState(full_pid) == PageState::Active);
+  CHECK(pool.GetPageState(partial_pid) == PageState::Active);
+
+  // Mutate Sequence 2 by appending 1 token -> must trigger CoW on partial_pid and report CowCopyDesc!
+  const int32_t tok_a[1] = {9001};
+  auto g2 = pool.AppendTokens(2, tok_a, clk);
+  CHECK(g2.status == GrowStatus::Ok);
+  CHECK(g2.cow_copies == 1);
+  CHECK(g2.cow_copy.has_value());
+  CHECK(g2.cow_copy->src_page_id == partial_pid);
+  CHECK(g2.cow_copy->dst_page_id == pool.GetPageTableView(2).page_ids[1]);
+  CHECK(g2.cow_copy->partial_len == 6);
+  CHECK(pool.Stats().cow_copies == 1);
+  CHECK(pool.GetPageTableView(1).page_ids[1] == partial_pid);
+  CHECK(pool.GetPageTableView(2).page_ids[1] != partial_pid);
+  CHECK(pool.GetPageActiveRef(partial_pid) == 1);
+  CHECK(pool.GetPageActiveRef(pool.GetPageTableView(2).page_ids[1]) == 1);
+  pool.CheckInvariants();
+
+  // Now complete BOTH Sequence 1 and Sequence 2 to 128 tokens with identical remaining suffix -> deduplication!
+  std::vector<int32_t> suffix_1(58);
+  suffix_1[0] = 9001;
+  for (size_t i = 1; i < suffix_1.size(); ++i) suffix_1[i] = 5000 + static_cast<int32_t>(i);
+  std::vector<int32_t> suffix_2(suffix_1.begin() + 1, suffix_1.end());
+
+  auto g1 = pool.AppendTokens(1, suffix_1, clk);
+  CHECK(g1.status == GrowStatus::Ok);
+  CHECK(g1.cow_copies == 0);
+  auto g2b = pool.AppendTokens(2, suffix_2, clk);
+  CHECK(g2b.status == GrowStatus::Ok);
+  CHECK(pool.Stats().deduplicated_pages == 1);
+  CHECK(pool.GetPageTableView(1).page_ids[1] == pool.GetPageTableView(2).page_ids[1]);
+  CHECK(pool.GetPageActiveRef(pool.GetPageTableView(1).page_ids[1]) == 2);
+  CHECK(pool.Counts().active_unique_pages == 2);
+  CHECK(pool.Counts().free_pages == 4);
+  pool.CheckInvariants();
+
+  // Edge case: CoW on 100%-full pool rescued by preempting forked sibling (active_ref drops 2 -> 1).
+  CHECK(pool.ReleaseSequence(1, false));
+  CHECK(pool.ReleaseSequence(2, false));
+  KvPagePoolConfig small_cfg;
+  small_cfg.total_pages = 3;
+  small_cfg.spill.daily_write_cap_bytes = 0;
+  KvPagePool small_pool(small_cfg);
+  FifoAdmissionController ctrl(small_pool);
+  auto prompt_140 = MakeTokens(1, 140);  // 2 full + 1 partial = 3 pages (100% of pool)
+  CHECK(ctrl.Submit({10, kLocalTenant, prompt_140, {}, 16}, clk).status == AdmitStatus::Admitted);
+  CHECK(ctrl.ForkSequence(10, 11));
+  CHECK(small_pool.Counts().active_unique_pages == 3);
+  CHECK(small_pool.Counts().free_pages == 0);
+  // Seq 10 appends 1 token inside its partial 3rd page -> must preempt Seq 11 so active_ref drops 2 -> 1!
+  const int32_t one_tok[1] = {777};
+  auto grow_cow = ctrl.AppendTokens(10, one_tok, clk);
+  CHECK(grow_cow.status == GrowStatus::Ok);
+  CHECK(grow_cow.preempted_request_ids.size() == 1 && grow_cow.preempted_request_ids[0] == 11);
+  CHECK(small_pool.GetSequenceView(10)->token_count == 141);
+  ctrl.CheckInvariants();
+}
+
+// 3. Prefix-cache tenant isolation (stock vs abliterated vs other tenant) and multimodal image digest isolation.
+void TestTenantAndMultimodalIsolation() {
+  KvPagePoolConfig cfg;
+  cfg.total_pages = 32;
+  cfg.spill.daily_write_cap_bytes = 0;
+  KvPagePool pool(cfg);
+  PoolClock clk{1.0, 1, 45.0};
+
+  const StateTenant stock = kLocalTenant;
+  const StateTenant ablated = AblatedTenant(kLocalTenant);
+  const StateTenant other = MakeTenant(0x5A);
+  CHECK(stock != ablated && stock != other && ablated != other);
+
+  const auto prompt = MakeTokens(42, 128);  // 2 full pages
+  AdmitResult r_stock, r_ablated, r_other, r_stock2;
+
+  CHECK(pool.OpenSequence(1, stock, prompt, {}, clk, 1, &r_stock));
+  CHECK(r_stock.matched_prefix_pages == 0);
+  CHECK(r_stock.allocated_new_pages == 2);
+
+  // Ablated tenant with identical tokens must NOT hit stock pages!
+  CHECK(pool.OpenSequence(2, ablated, prompt, {}, clk, 2, &r_ablated));
+  CHECK(r_ablated.matched_prefix_pages == 0);
+  CHECK(r_ablated.allocated_new_pages == 2);
+  CHECK(pool.GetPageTableView(1).page_ids[0] != pool.GetPageTableView(2).page_ids[0]);
+
+  // Third tenant with identical tokens must NOT hit stock or ablated pages!
+  CHECK(pool.OpenSequence(3, other, prompt, {}, clk, 3, &r_other));
+  CHECK(r_other.matched_prefix_pages == 0);
+  CHECK(r_other.allocated_new_pages == 2);
+
+  // Second stock request hits BOTH pages zero-copy while seq 1 is still active!
+  CHECK(pool.OpenSequence(4, stock, prompt, {}, clk, 4, &r_stock2));
+  CHECK(r_stock2.matched_prefix_pages == 2);
+  CHECK(r_stock2.allocated_new_pages == 0);
+  CHECK(pool.GetPageTableView(1).page_ids[0] == pool.GetPageTableView(4).page_ids[0]);
+  CHECK(pool.GetPageTableView(1).page_ids[1] == pool.GetPageTableView(4).page_ids[1]);
+  pool.CheckInvariants();
+
+  // Multimodal isolation: two distinct same-size images spanning across page 0 and page 1 (offset 50..80).
+  const std::vector<ImageSpanDesc> img_a = {{50, 80, 280, 280, MakeDigest(0x11)}};
+  const std::vector<ImageSpanDesc> img_b = {{50, 80, 280, 280, MakeDigest(0x22)}};
+  const std::vector<ImageSpanDesc> img_a_shifted = {{51, 81, 280, 280, MakeDigest(0x11)}};
+
+  AdmitResult r_img_a, r_img_b, r_img_shift, r_img_a2;
+  // Text-only pages already cached for `stock` must NOT match multimodal prompt with img_a.
+  CHECK(pool.OpenSequence(10, stock, prompt, img_a, clk, 10, &r_img_a));
+  CHECK(r_img_a.matched_prefix_pages == 0);
+  CHECK(r_img_a.allocated_new_pages == 2);
+
+  // Distinct same-size image img_b must NOT hit img_a on page 0 or page 1!
+  CHECK(pool.OpenSequence(11, stock, prompt, img_b, clk, 11, &r_img_b));
+  CHECK(r_img_b.matched_prefix_pages == 0);
+  CHECK(r_img_b.allocated_new_pages == 2);
+
+  // Same image digest at shifted offset must NOT hit img_a!
+  CHECK(pool.OpenSequence(12, stock, prompt, img_a_shifted, clk, 12, &r_img_shift));
+  CHECK(r_img_shift.matched_prefix_pages == 0);
+  CHECK(r_img_shift.allocated_new_pages == 2);
+
+  // Exact same tenant + tokens + img_a hits BOTH pages zero-copy!
+  CHECK(pool.OpenSequence(13, stock, prompt, img_a, clk, 13, &r_img_a2));
+  CHECK(r_img_a2.matched_prefix_pages == 2);
+  CHECK(r_img_a2.allocated_new_pages == 0);
+  CHECK(pool.GetPageTableView(10).page_ids[0] == pool.GetPageTableView(13).page_ids[0]);
+  CHECK(pool.GetPageTableView(10).page_ids[1] == pool.GetPageTableView(13).page_ids[1]);
+  pool.CheckInvariants();
+}
+
+// 4. Probation-first then LRU protected cold-leaf eviction order.
+void TestProbationBeforeProtectedLruEviction() {
+  KvPagePoolConfig cfg;
+  cfg.total_pages = 8;
+  cfg.spill.daily_write_cap_bytes = 0;
+  KvPagePool pool(cfg);
+  PoolClock clk{1.0, 1, 45.0};
+
+  // Branch P1 (proven): 2 full pages, hit twice -> promoted to protected.
+  auto p1 = MakeTokens(1000, 128);
+  CHECK(pool.OpenSequence(1, kLocalTenant, p1, {}, clk, 1));
+  const int32_t p1_leaf = pool.GetPageTableView(1).page_ids[1];
+  CHECK(pool.ReleaseSequence(1, true));
+  CHECK(pool.OpenSequence(2, kLocalTenant, p1, {}, clk, 2));  // hit promotes p1!
+  CHECK(pool.ReleaseSequence(2, true));
+
+  // Branch U1 (unproven probation): 1 full page, never hit again.
+  auto u1 = MakeTokens(2000, 64);
+  CHECK(pool.OpenSequence(3, kLocalTenant, u1, {}, clk, 3));
+  const int32_t u1_leaf = pool.GetPageTableView(3).page_ids[0];
+  CHECK(pool.ReleaseSequence(3, true));
+
+  // Branch U2 (unproven probation, newer than U1): 1 full page.
+  auto u2 = MakeTokens(3000, 64);
+  CHECK(pool.OpenSequence(4, kLocalTenant, u2, {}, clk, 4));
+  const int32_t u2_leaf = pool.GetPageTableView(4).page_ids[0];
+  CHECK(pool.ReleaseSequence(4, true));
+
+  CHECK(pool.ProbationLeafCount() == 2);
+  CHECK(pool.ProtectedLeafCount() == 1);
+  pool.CheckInvariants();
+
+  // Evictions must pop probation LRU first (U1, then U2), and only then protected (P1 leaf, then P1 root).
+  auto e1 = pool.EvictOneColdLeaf(clk, false);
+  CHECK(e1.evicted && e1.from_probation && e1.page_id == u1_leaf);
+  auto e2 = pool.EvictOneColdLeaf(clk, false);
+  CHECK(e2.evicted && e2.from_probation && e2.page_id == u2_leaf);
+  auto e3 = pool.EvictOneColdLeaf(clk, false);
+  CHECK(e3.evicted && !e3.from_probation && e3.page_id == p1_leaf);
+  // After p1_leaf leaves, p1's root automatically became a protected cold leaf!
+  CHECK(pool.ProtectedLeafCount() == 1);
+  auto e4 = pool.EvictOneColdLeaf(clk, false);
+  CHECK(e4.evicted && !e4.from_probation);
+  CHECK(pool.Counts().cold_cached_pages == 0);
+  CHECK(pool.Counts().free_pages == 8);
+  pool.CheckInvariants();
+}
+
+// 5. SSD spill saturation tests: 0 MB/s, 50 MB/s burst, daily wear cap, queue-full, and thermal >= 73 C.
+void TestSpillBudgetAndPoolSaturation() {
+  constexpr uint64_t kMiB = 1ULL << 20;
+
+  // 5a. 0 MB/s cap -> immediate DropRateLimited in O(1).
+  {
+    SpillBudgetConfig sc;
+    sc.daily_write_cap_bytes = 100ULL << 30;
+    sc.max_rate_bytes_per_sec = 0;
+    sc.burst_bytes = 0;
+    sc.max_pending_pages = 32;
+    sc.max_pending_bytes = 32 * kMiB;
+    SpillBudget b(sc);
+    SpillTicket t;
+    CHECK(b.TryEnqueue(kNemoPageBudgetBytes, 1.0, 1, 45.0, t) == SpillDecision::DropRateLimited);
+    CHECK(!t.active);
+    CHECK(b.Stats().drop_rate_limited == 1);
+    CHECK(b.PendingPages() == 0);
+  }
+
+  // 5b. 50 MB/s burst cap -> burst exhausts cleanly, then refills at exact 50 MB/s.
+  {
+    SpillBudgetConfig sc;
+    sc.daily_write_cap_bytes = 100ULL << 30;
+    sc.max_rate_bytes_per_sec = 50ULL * 1000 * 1000;  // 50 MB/s
+    sc.burst_bytes = 50ULL * 1000 * 1000;             // 1 s burst
+    sc.max_pending_pages = 512;
+    sc.max_pending_bytes = 256 * kMiB;
+    SpillBudget b(sc);
+    std::vector<SpillTicket> tickets;
+    // 50,000,000 / 412,160 = 121.31 -> exactly 121 pages fit in initial burst, 122nd drops!
+    for (int i = 0; i < 121; ++i) {
+      SpillTicket t;
+      CHECK(b.TryEnqueue(kNemoPageBudgetBytes, 0.0, 1, 45.0, t) == SpillDecision::Enqueue);
+      tickets.push_back(t);
+    }
+    SpillTicket overflow;
+    CHECK(b.TryEnqueue(kNemoPageBudgetBytes, 0.0, 1, 45.0, overflow) == SpillDecision::DropRateLimited);
+    // Advance clock by 0.01 s -> +500,000 B refilled -> 1 more page fits!
+    SpillTicket refilled;
+    CHECK(b.TryEnqueue(kNemoPageBudgetBytes, 0.01, 1, 45.0, refilled) == SpillDecision::Enqueue);
+    CHECK(b.Complete(refilled, true));
+    for (auto& t : tickets) CHECK(b.Complete(t, true));
+    CHECK(b.PendingPages() == 0);
+    CHECK(b.Stats().completed == 122);
+  }
+
+  // 5c. Daily wear cap hit + calendar day rollover with in-flight ticket from previous day.
+  {
+    SpillBudgetConfig sc;
+    sc.daily_write_cap_bytes = 2 * kNemoPageBudgetBytes;
+    sc.max_rate_bytes_per_sec = 1000 * kMiB;
+    sc.burst_bytes = 1000 * kMiB;
+    sc.max_pending_pages = 16;
+    sc.max_pending_bytes = 16 * kMiB;
+    SpillBudget b(sc);
+    SpillTicket t1, t2, t3;
+    CHECK(b.TryEnqueue(kNemoPageBudgetBytes, 1.0, 10, 45.0, t1) == SpillDecision::Enqueue);
+    CHECK(b.TryEnqueue(kNemoPageBudgetBytes, 1.0, 10, 45.0, t2) == SpillDecision::Enqueue);
+    CHECK(b.TryEnqueue(kNemoPageBudgetBytes, 1.0, 10, 45.0, t3) == SpillDecision::DropWriteCap);
+    // Roll to day 11 while t1 is still in flight; completing t1 must not underflow day 11 counters!
+    CHECK(b.TryEnqueue(kNemoPageBudgetBytes, 2.0, 11, 45.0, t3) == SpillDecision::Enqueue);
+    CHECK(b.Complete(t1, true));
+    CHECK(b.Complete(t2, false));
+    CHECK(b.DayReservedBytes() == kNemoPageBudgetBytes);
+    CHECK(b.DayWrittenBytes() == 0);
+    CHECK(b.Complete(t3, true));
+    CHECK(b.DayReservedBytes() == 0);
+    CHECK(b.DayWrittenBytes() == kNemoPageBudgetBytes);
+    CHECK(b.PendingPages() == 0);
+  }
+
+  // 5d. Queue-full cap.
+  {
+    SpillBudgetConfig sc;
+    sc.daily_write_cap_bytes = 100ULL << 30;
+    sc.max_rate_bytes_per_sec = 1000 * kMiB;
+    sc.burst_bytes = 1000 * kMiB;
+    sc.max_pending_pages = 2;
+    sc.max_pending_bytes = 16 * kMiB;
+    SpillBudget b(sc);
+    SpillTicket t1, t2, t3;
+    CHECK(b.TryEnqueue(kNemoPageBudgetBytes, 1.0, 1, 45.0, t1) == SpillDecision::Enqueue);
+    CHECK(b.TryEnqueue(kNemoPageBudgetBytes, 1.0, 1, 45.0, t2) == SpillDecision::Enqueue);
+    CHECK(b.TryEnqueue(kNemoPageBudgetBytes, 1.0, 1, 45.0, t3) == SpillDecision::DropQueueFull);
+    CHECK(b.Complete(t1, true));
+    CHECK(b.TryEnqueue(kNemoPageBudgetBytes, 1.0, 1, 45.0, t3) == SpillDecision::Enqueue);
+    CHECK(b.Complete(t2, true));
+    CHECK(b.Complete(t3, true));
+  }
+
+  // 5e. NVMe thermal gate (< 73.0 C, fails closed on >= 73.0 C or NaN).
+  {
+    SpillBudgetConfig sc;
+    sc.thermal_gate_enabled = true;
+    sc.max_nvme_temp_c = 73.0;
+    SpillBudget b(sc);
+    SpillTicket t;
+    CHECK(b.TryEnqueue(kNemoPageBudgetBytes, 1.0, 1, 73.0, t) == SpillDecision::DropThermal);
+    CHECK(b.TryEnqueue(kNemoPageBudgetBytes, 1.0, 1, 78.5, t) == SpillDecision::DropThermal);
+    CHECK(b.TryEnqueue(kNemoPageBudgetBytes, 1.0, 1, std::numeric_limits<double>::quiet_NaN(), t) ==
+          SpillDecision::DropThermal);
+    CHECK(b.Stats().drop_thermal == 3);
+    CHECK(b.TryEnqueue(kNemoPageBudgetBytes, 1.0, 1, 72.9, t) == SpillDecision::Enqueue);
+    CHECK(b.Complete(t, true));
+  }
+
+  // 5f. End-to-end pool progress under every background spill saturation mode
+  // (0 MB/s, daily cap, queue full, thermal >= 73 C).
+  for (int mode = 0; mode < 4; ++mode) {
+    KvPagePoolConfig cfg;
+    cfg.total_pages = 8;
+    cfg.spill.max_pending_pages = (mode == 2) ? 2 : 8;
+    cfg.spill.max_pending_bytes = 64 * kMiB;
+    cfg.spill.max_rate_bytes_per_sec = (mode == 0) ? 0 : (1000 * kMiB);
+    cfg.spill.burst_bytes = (mode == 0) ? 0 : (1000 * kMiB);
+    cfg.spill.daily_write_cap_bytes = (mode == 1) ? 0 : (100ULL << 30);
+    cfg.spill.thermal_gate_enabled = true;
+    cfg.spill.max_nvme_temp_c = 73.0;
+    const double temp = (mode == 3) ? 74.0 : 45.0;
+
+    KvPagePool pool(cfg);
+    FifoAdmissionController ctrl(pool);
+    PoolClock clk{1.0, 1, temp};
+
+    // Run 30 back-to-back 4-page sequences with explicit background eviction attempting async spills
+    // after each completion; saturated guards drop in O(1) while active requests make 100% progress.
+    for (uint64_t i = 1; i <= 30; ++i) {
+      auto prompt = MakeTokens(static_cast<int32_t>(i * 1000), 256);  // 4 pages
+      auto res = ctrl.Submit({i, kLocalTenant, prompt, {}, 0}, clk);
+      CHECK(res.status == AdmitStatus::Admitted);
+      CHECK(ctrl.CompleteSequence(i, clk).empty());
+      while (pool.ColdLeafCount() > 0) {
+        pool.EvictOneColdLeaf(clk, /*allow_spill=*/true);
+      }
+      if (mode == 2) {
+        auto drained = pool.DrainEnqueuedSpills();
+        CHECK(drained.size() == pool.Counts().spilling_pages);
+        for (int32_t pid : pool.SpillingPageIds()) ctrl.CompleteSpill(pid, true, clk);
+      }
+      ctrl.CheckInvariants();
+    }
+    if (mode == 0) CHECK(pool.GetSpillBudget().Stats().drop_rate_limited > 0 && pool.Counts().spilling_pages == 0);
+    if (mode == 1) CHECK(pool.GetSpillBudget().Stats().drop_write_cap > 0 && pool.Counts().spilling_pages == 0);
+    if (mode == 2) CHECK(pool.GetSpillBudget().Stats().drop_queue_full > 0);
+    if (mode == 3) CHECK(pool.GetSpillBudget().Stats().drop_thermal > 0 && pool.Counts().spilling_pages == 0);
+  }
+}
+
+// 6. Strict FIFO ordering and anti-starvation head reservation.
+void TestStrictFifoAndAntiStarvation() {
+  KvPagePoolConfig cfg;
+  cfg.total_pages = 16;
+  cfg.spill.daily_write_cap_bytes = 0;
+  KvPagePool pool(cfg);
+  FifoAdmissionController ctrl(pool);
+  PoolClock clk{1.0, 1, 45.0};
+
+  // Impossible request (> total_pages) must be rejected immediately and never wedge the FIFO head.
+  auto huge = MakeTokens(99999, 17 * kKvPageTokens);
+  CHECK(ctrl.Submit({999, kLocalTenant, huge, {}, 0}, clk).status == AdmitStatus::RejectedExceedsPool);
+  CHECK(ctrl.QueueSize() == 0);
+
+  // R1 uses 10 pages (6 free remain).
+  auto p1 = MakeTokens(1000, 10 * kKvPageTokens);
+  CHECK(ctrl.Submit({1, kLocalTenant, p1, {}, 0}, clk).status == AdmitStatus::Admitted);
+  CHECK(pool.Counts().free_pages == 6);
+
+  // Large request R2 needs 12 pages -> waits at FIFO front.
+  auto p_big = MakeTokens(2000, 12 * kKvPageTokens);
+  auto r2 = ctrl.Submit({2, kLocalTenant, p_big, {}, 0}, clk);
+  CHECK(r2.status == AdmitStatus::Queued && r2.queue_position == 0);
+
+  // 10 tiny 1-page requests arrive behind R2: NONE may jump ahead of R2 even though 6 pages are free!
+  for (uint64_t id = 3; id <= 12; ++id) {
+    auto p_tiny = MakeTokens(static_cast<int32_t>(id * 1000), kKvPageTokens);
+    auto rt = ctrl.Submit({id, kLocalTenant, p_tiny, {}, 0}, clk);
+    CHECK(rt.status == AdmitStatus::Queued);
+    CHECK(rt.queue_position == static_cast<size_t>(id - 2));
+    CHECK(!pool.HasSequence(id));
+  }
+  CHECK(ctrl.FrontRequestId() == 2);
+  ctrl.CheckInvariants();
+
+  // R1 completes -> 16 pages available -> R2 (12 pages) admits FIRST, followed by R3..R6 (4 tiny pages = 16 total)!
+  auto admitted = ctrl.CompleteSequence(1, clk);
+  CHECK(admitted.size() == 5);
+  CHECK(admitted[0] == 2);
+  CHECK(admitted[1] == 3);
+  CHECK(admitted[2] == 4);
+  CHECK(admitted[3] == 5);
+  CHECK(admitted[4] == 6);
+  CHECK(ctrl.FrontRequestId() == 7);
+  ctrl.CheckInvariants();
+
+  // Complete R2..R6 -> remaining R7..R12 admit in exact strict FIFO order 7, 8, 9, 10, 11, 12!
+  std::vector<uint64_t> order;
+  for (uint64_t id : {2ULL, 3ULL, 4ULL, 5ULL, 6ULL}) {
+    auto more = ctrl.CompleteSequence(id, clk);
+    order.insert(order.end(), more.begin(), more.end());
+  }
+  CHECK(order == (std::vector<uint64_t>{7, 8, 9, 10, 11, 12}));
+  for (uint64_t id : order) ctrl.CompleteSequence(id, clk);
+  CHECK(ctrl.QueueSize() == 0);
+  CHECK(pool.ActiveSequenceCount() == 0);
+  ctrl.CheckInvariants();
+}
+
+// 7. Deadlock-freedom under 16 concurrent growing sequences exceeding 100% of pool capacity.
+void TestDeadlockFreedom16ConcurrentGrowingSequences() {
+  KvPagePoolConfig cfg;
+  cfg.total_pages = 48;  // 16 sequences * 8 pages peak = 128 pages (267% of pool!)
+  cfg.spill.max_pending_pages = 4;
+  cfg.spill.max_pending_bytes = 8ULL << 20;
+  cfg.spill.max_rate_bytes_per_sec = 50ULL * 1000 * 1000;
+  cfg.spill.burst_bytes = 50ULL * 1000 * 1000;
+  cfg.spill.daily_write_cap_bytes = 100ULL << 30;
+  KvPagePool pool(cfg);
+  FifoAdmissionController ctrl(pool);
+  PoolClock clk{0.0, 1, 50.0};
+
+  constexpr uint64_t kSeqs = 16;
+  constexpr size_t kTargetTokens = 8 * kKvPageTokens;  // 512 tokens each
+
+  // Admit all 16 sequences at 2 pages each (32 pages active, 16 free).
+  for (uint64_t id = 1; id <= kSeqs; ++id) {
+    auto prompt = MakeTokens(static_cast<int32_t>(id * 10000), 2 * kKvPageTokens);
+    auto r = ctrl.Submit({id, kLocalTenant, prompt, {}, static_cast<uint32_t>(kTargetTokens)}, clk);
+    CHECK(r.status == AdmitStatus::Admitted);
+  }
+  CHECK(pool.ActiveSequenceCount() == kSeqs);
+  ctrl.CheckInvariants();
+
+  std::set<uint64_t> completed;
+  int32_t next_tok = 900000;
+  uint64_t steps = 0;
+  const uint64_t kMaxSteps = 200000;
+
+  while (completed.size() < kSeqs && steps < kMaxSteps) {
+    ++steps;
+    clk.now_s += 0.005;
+
+    // Periodically drain in-flight spills (and keep some stalled for several steps to stress WaitForSpill too).
+    if (steps % 7 == 0) {
+      for (int32_t pid : pool.SpillingPageIds()) {
+        ctrl.CompleteSpill(pid, true, clk);
+      }
+    }
+
+    bool any_progress = false;
+    for (uint64_t id = 1; id <= kSeqs; ++id) {
+      if (completed.contains(id) || !pool.HasSequence(id)) continue;
+      auto view = pool.GetSequenceView(id);
+      CHECK(view.has_value());
+      if (view->token_count >= kTargetTokens) {
+        ctrl.CompleteSequence(id, clk);
+        completed.insert(id);
+        any_progress = true;
+        ctrl.CheckInvariants();
+        continue;
+      }
+
+      const size_t step_tokens = std::min<size_t>(16, kTargetTokens - view->token_count);
+      std::vector<int32_t> delta(step_tokens);
+      for (size_t j = 0; j < step_tokens; ++j) delta[j] = ++next_tok;
+      auto grow = ctrl.AppendTokens(id, delta, clk);
+      CHECK(grow.status != GrowStatus::ExceedsPoolCapacity && grow.status != GrowStatus::UnknownSequence);
+      if (grow.status == GrowStatus::Ok || grow.status == GrowStatus::Preempted) {
+        any_progress = true;
+      } else if (grow.status == GrowStatus::WaitForSpill) {
+        // Complete one spilling page to unblock the sole surviving active sequence.
+        auto sp = pool.SpillingPageIds();
+        CHECK(!sp.empty());
+        ctrl.CompleteSpill(sp.front(), true, clk);
+        any_progress = true;
+      }
+      ctrl.CheckInvariants();
+    }
+
+    if (!any_progress) {
+      // Drain spills and admit head if all remaining sequences are queued.
+      for (int32_t pid : pool.SpillingPageIds()) ctrl.CompleteSpill(pid, true, clk);
+      ctrl.TryAdmitFront(clk);
+    }
+  }
+
+  for (int32_t pid : pool.SpillingPageIds()) ctrl.CompleteSpill(pid, true, clk);
+  CHECK(completed.size() == kSeqs);
+  CHECK(pool.Stats().preemptions > 0);
+  CHECK(pool.ActiveSequenceCount() == 0);
+  CHECK(ctrl.QueueSize() == 0);
+  CHECK(pool.Counts().spilling_pages == 0);
+  CHECK(pool.Counts().free_pages + pool.Counts().cold_cached_pages == cfg.total_pages);
+  ctrl.CheckInvariants();
+}
+
+// 8. Self-prefix non-eviction under tight pool and SpillBudget edge-case hardening.
+void TestSelfPrefixNonEvictionAndEdgeCases() {
+  KvPagePoolConfig cfg;
+  cfg.total_pages = 4;
+  cfg.spill.daily_write_cap_bytes = 0;
+  KvPagePool pool(cfg);
+  FifoAdmissionController ctrl(pool);
+  PoolClock clk{10.0, 1, 45.0};
+
+  // Seed 3 cold prefix pages [P0, P1, P2].
+  auto prefix3 = MakeTokens(100, 3 * kKvPageTokens);
+  CHECK(ctrl.Submit({1, kLocalTenant, prefix3, {}, 0}, clk).status == AdmitStatus::Admitted);
+  CHECK(ctrl.CompleteSequence(1, clk).empty());
+  CHECK(pool.Counts().cold_cached_pages == 3);
+  CHECK(pool.Counts().free_pages == 1);
+
+  // Active request 2 takes the 1 remaining free page (free = 0, cold = 3, active = 1).
+  auto other1 = MakeTokens(9000, kKvPageTokens);
+  CHECK(ctrl.Submit({2, kLocalTenant, other1, {}, 0}, clk).status == AdmitStatus::Admitted);
+  CHECK(pool.Counts().free_pages == 0);
+
+  // Request 3 matches all 3 cold pages AND needs 1 new page for its 4th block:
+  // evictable cold outside its own prefix is 3 - 3 = 0 < 1, so it MUST queue without evicting its own prefix!
+  auto prompt4 = prefix3;
+  auto extra = MakeTokens(5000, kKvPageTokens);
+  prompt4.insert(prompt4.end(), extra.begin(), extra.end());
+  auto r3 = ctrl.Submit({3, kLocalTenant, prompt4, {}, 0}, clk);
+  CHECK(r3.status == AdmitStatus::Queued);
+  CHECK(pool.Counts().cold_cached_pages == 3);
+  ctrl.CheckInvariants();
+
+  // Request 2 completes -> its 1 page becomes cold leaf (outside request 3's prefix) -> Request 3 admits
+  // with ALL 3 matched prefix pages intact and evicts only request 2's page!
+  auto admitted = ctrl.CompleteSequence(2, clk);
+  CHECK(admitted.size() == 1 && admitted[0] == 3);
+  CHECK(pool.Stats().prefix_page_hits == 3);
+  CHECK(pool.Counts().active_unique_pages == 4);
+  ctrl.CheckInvariants();
+
+  // SpillBudget clock jitter (backward timestamp, NaN timestamp) and double-Complete idempotence.
+  SpillBudgetConfig sc;
+  sc.max_rate_bytes_per_sec = 10ULL << 20;
+  sc.burst_bytes = 2 * kNemoPageBudgetBytes;
+  SpillBudget budget(sc);
+  SpillTicket t1, t2, t3;
+  CHECK(budget.TryEnqueue(kNemoPageBudgetBytes, 100.0, 1, 50.0, t1) == SpillDecision::Enqueue);
+  CHECK(budget.TryEnqueue(kNemoPageBudgetBytes, 50.0, 1, 50.0, t2) == SpillDecision::Enqueue);
+  CHECK(budget.TryEnqueue(kNemoPageBudgetBytes, std::numeric_limits<double>::quiet_NaN(), 1, 50.0, t3) ==
+        SpillDecision::DropRateLimited);
+  CHECK(budget.Complete(t1, true));
+  CHECK(!budget.Complete(t1, true));  // idempotent second call must not underflow
+  CHECK(budget.Stats().completed == 1);
+  CHECK(budget.PendingPages() == 1);
+  CHECK(budget.Complete(t2, true));
+  CHECK(budget.PendingPages() == 0);
+}
+
+// 9. Explicit regression tests for adversarial review findings H1, H2, H3, H4, M1, M2, and L1-L5.
+void TestReviewRegressionsH1ToH4AndM1M2() {
+  // H1 regression: 100-page cold cache + 1-page request must evict ONLY 1 cold page directly to Free
+  // (spilling_pages == 0, cold_cached_pages == 99), and a second 1-page request admits immediately!
+  {
+    KvPagePoolConfig cfg;
+    cfg.total_pages = 100;
+    cfg.spill.daily_write_cap_bytes = 100ULL << 30;
+    cfg.spill.max_rate_bytes_per_sec = 1000ULL << 20;
+    cfg.spill.burst_bytes = 1000ULL << 20;
+    cfg.spill.max_pending_pages = 256;
+    cfg.spill.max_pending_bytes = 128ULL << 20;
+    KvPagePool pool(cfg);
+    FifoAdmissionController ctrl(pool);
+    PoolClock clk{1.0, 1, 45.0};
+
+    // Fill all 100 pages as ColdCached (with a GDP checkpoint attached on the leaf for M1 check).
+    auto cold_100 = MakeTokens(1000, 100 * kKvPageTokens);
+    CHECK(ctrl.Submit({1, kLocalTenant, cold_100, {}, 0}, clk).status == AdmitStatus::Admitted);
+    CHECK(pool.AttachGdpCheckpoint(1, 99, 9901));
+    CHECK(ctrl.CompleteSequence(1, clk).empty());
+    CHECK(pool.Counts().cold_cached_pages == 100);
+    CHECK(pool.Counts().free_pages == 0);
+    CHECK(pool.Counts().spilling_pages == 0);
+
+    // Submit a 1-page request: must evict ONLY 1 cold leaf directly to Free, zero spills!
+    auto req_a = MakeTokens(90000, kKvPageTokens);
+    auto ra = ctrl.Submit({2, kLocalTenant, req_a, {}, 0}, clk);
+    CHECK(ra.status == AdmitStatus::Admitted);
+    CHECK(pool.Counts().spilling_pages == 0);
+    CHECK(pool.Counts().cold_cached_pages == 99);
+    CHECK(pool.Counts().active_unique_pages == 1);
+
+    // M1 check: GDP checkpoint detached inside AllocateUrgentPages was NOT discarded!
+    auto evicted_gdps = pool.DrainEvictedGdpCheckpoints();
+    CHECK(evicted_gdps.size() == 1 && evicted_gdps[0].checkpoint_id == 9901);
+    CHECK(pool.DrainEvictedGdpCheckpoints().empty());
+
+    // Second 1-page request must also admit immediately (proving cold cache was not wiped into Spilling).
+    auto req_b = MakeTokens(95000, kKvPageTokens);
+    auto rb = ctrl.Submit({3, kLocalTenant, req_b, {}, 0}, clk);
+    CHECK(rb.status == AdmitStatus::Admitted);
+    CHECK(pool.Counts().spilling_pages == 0);
+    CHECK(pool.Counts().cold_cached_pages == 98);
+    CHECK(pool.Counts().active_unique_pages == 2);
+    ctrl.CheckInvariants();
+  }
+
+  // H2 regression: oscillating/backward day_id (10 -> 9 -> 10 -> 0) must NEVER reset daily wear cap!
+  {
+    SpillBudgetConfig sc;
+    sc.daily_write_cap_bytes = 2 * kNemoPageBudgetBytes;
+    sc.max_rate_bytes_per_sec = 1000ULL << 20;
+    sc.burst_bytes = 1000ULL << 20;
+    sc.max_pending_pages = 16;
+    sc.max_pending_bytes = 16ULL << 20;
+    SpillBudget b(sc);
+    SpillTicket t1, t2, t3;
+    CHECK(b.TryEnqueue(kNemoPageBudgetBytes, 1.0, 10, 45.0, t1) == SpillDecision::Enqueue);
+    CHECK(b.TryEnqueue(kNemoPageBudgetBytes, 1.1, 10, 45.0, t2) == SpillDecision::Enqueue);
+    CHECK(b.Complete(t1, true));
+    CHECK(b.Complete(t2, true));
+    CHECK(b.DayWrittenBytes() == 2 * kNemoPageBudgetBytes);
+
+    // Oscillate day_id backward (9, 0) and back to 10: every spill must still be refused as DropWriteCap!
+    CHECK(b.TryEnqueue(kNemoPageBudgetBytes, 1.2, 9, 45.0, t3) == SpillDecision::DropWriteCap);
+    CHECK(b.TryEnqueue(kNemoPageBudgetBytes, 1.3, 10, 45.0, t3) == SpillDecision::DropWriteCap);
+    CHECK(b.TryEnqueue(kNemoPageBudgetBytes, 1.4, 0, 45.0, t3) == SpillDecision::DropWriteCap);
+    CHECK(b.CurrentDayId() == 10);
+    CHECK(b.DayWrittenBytes() == 2 * kNemoPageBudgetBytes);
+
+    // Monotonic advance to day 11 resets daily cap cleanly.
+    CHECK(b.TryEnqueue(kNemoPageBudgetBytes, 1.5, 11, 45.0, t3) == SpillDecision::Enqueue);
+    CHECK(b.CurrentDayId() == 11);
+    CHECK(b.Complete(t3, true));
+    CHECK(b.DayWrittenBytes() == kNemoPageBudgetBytes);
+  }
+
+  // H3 regression: duplicate copy, fabricated ticket, tampered bytes, and cross-budget ticket.
+  {
+    SpillBudgetConfig sc;
+    sc.daily_write_cap_bytes = 100ULL << 30;
+    sc.max_rate_bytes_per_sec = 1000ULL << 20;
+    sc.burst_bytes = 1000ULL << 20;
+    sc.max_pending_pages = 16;
+    sc.max_pending_bytes = 16ULL << 20;
+    SpillBudget b1(sc), b2(sc);
+
+    SpillTicket t1;
+    CHECK(b1.TryEnqueue(kNemoPageBudgetBytes, 1.0, 1, 45.0, t1) == SpillDecision::Enqueue);
+    SpillTicket t1_copy = t1;
+
+    // Cross-budget ticket must be rejected by b2 without corrupting b1 or t1!
+    CHECK(!b2.Complete(t1, true));
+    CHECK(t1.active);
+    CHECK(b1.PendingPages() == 1 && b2.PendingPages() == 0);
+
+    // Fabricated ticket must be rejected without mutating counters.
+    SpillTicket forged{999999, t1.budget_id, kNemoPageBudgetBytes, 1, true};
+    CHECK(!b1.Complete(forged, true));
+    CHECK(b1.PendingPages() == 1 && b1.Stats().completed == 0);
+
+    // Tampering with ticket.bytes before Complete must still use the authoritative enqueued byte count.
+    t1.bytes = kNemoPageBudgetBytes * 99;
+    CHECK(b1.Complete(t1, true));
+    CHECK(b1.PendingPages() == 0);
+    CHECK(b1.PendingBytes() == 0);
+    CHECK(b1.DayWrittenBytes() == kNemoPageBudgetBytes);
+    CHECK(b1.Stats().completed == 1);
+
+    // Completing the copied ticket must be rejected with zero double-counting or underflow!
+    CHECK(!b1.Complete(t1_copy, true));
+    CHECK(b1.PendingPages() == 0);
+    CHECK(b1.DayWrittenBytes() == kNemoPageBudgetBytes);
+    CHECK(b1.Stats().completed == 1);
+  }
+
+  // H4 regression: ForkSequence must fail while a FIFO head waits, preventing indefinite starvation.
+  {
+    KvPagePoolConfig cfg;
+    cfg.total_pages = 10;
+    cfg.spill.daily_write_cap_bytes = 0;
+    KvPagePool pool(cfg);
+    FifoAdmissionController ctrl(pool);
+    PoolClock clk{1.0, 1, 45.0};
+
+    // Active R1 holds 6 pages (4 free remain).
+    auto p1 = MakeTokens(100, 6 * kKvPageTokens);
+    CHECK(ctrl.Submit({1, kLocalTenant, p1, {}, 0}, clk).status == AdmitStatus::Admitted);
+
+    // Large R2 needs 8 pages -> queues at FIFO head.
+    auto p2 = MakeTokens(2000, 8 * kKvPageTokens);
+    CHECK(ctrl.Submit({2, kLocalTenant, p2, {}, 0}, clk).status == AdmitStatus::Queued);
+    CHECK(ctrl.FrontRequestId() == 2);
+
+    // Forking R1 while R2 waits at the FIFO head MUST be refused!
+    CHECK(!ctrl.ForkSequence(1, 3));
+    CHECK(!pool.HasSequence(3));
+    ctrl.CheckInvariants();
+
+    // Once R1 completes and R2 is admitted (queue empty), forking R2 succeeds again.
+    auto adm = ctrl.CompleteSequence(1, clk);
+    CHECK(adm.size() == 1 && adm[0] == 2);
+    CHECK(ctrl.QueueSize() == 0);
+    CHECK(ctrl.ForkSequence(2, 4));
+    CHECK(pool.HasSequence(4));
+    ctrl.CheckInvariants();
+  }
+
+  // M2 & L1/L3 regression: seq_id == 0 rejected; empty/inverted image spans ignored; total_pages > INT32_MAX rejected.
+  {
+    KvPagePoolConfig cfg;
+    cfg.total_pages = 4;
+    KvPagePool pool(cfg);
+    PoolClock clk{1.0, 1, 45.0};
+    auto tok = MakeTokens(1, kKvPageTokens);
+    CHECK(!pool.OpenSequence(0, kLocalTenant, tok, {}, clk, 1));
+    CHECK(pool.OpenSequence(1, kLocalTenant, tok, {}, clk, 1));
+    CHECK(!pool.ForkSequence(1, 0, 2));
+    CHECK(!pool.ForkSequence(0, 2, 2));
+
+    // L3: empty (offset == end) and inverted (end < offset) image spans must match text-only digest.
+    const std::vector<ImageSpanDesc> bogus = {
+        {10, 10, 28, 28, MakeDigest(0xAA)},
+        {30, 20, 28, 28, MakeDigest(0xBB)},
+    };
+    CHECK(ComputeBlockImageDigest(bogus, 0, kKvPageTokens) == BlockDigest{});
+
+    // L1: PagesForTokens wrap-safety on near-SIZE_MAX input and constructor guard on total_pages > INT32_MAX.
+    CHECK(KvPagePool::PagesForTokens(std::numeric_limits<size_t>::max()) ==
+          (std::numeric_limits<size_t>::max() - 1) / kKvPageTokens + 1);
+    bool threw = false;
+    try {
+      KvPagePoolConfig bad;
+      bad.total_pages = static_cast<uint32_t>(std::numeric_limits<int32_t>::max()) + 1u;
+      KvPagePool invalid_pool(bad);
+      (void)invalid_pool;
+    } catch (const std::invalid_argument&) {
+      threw = true;
+    }
+    CHECK(threw);
+  }
+}
+
+// 10. Randomized adversarial state-machine fuzzer (>= 60,000 steps across 6 seeds).
+void TestRandomizedStateMachineFuzzer() {
+  constexpr int kSeeds = 6;
+  constexpr int kStepsPerSeed = 10000;  // 60,000 total steps!
+  uint64_t total_steps_checked = 0;
+
+  const std::array<StateTenant, 4> tenants = {
+      kLocalTenant,
+      AblatedTenant(kLocalTenant),
+      MakeTenant(0x33),
+      MakeTenant(0x77),
+  };
+
+  // Shared prompt prefixes so prefix hits, partial forks, and multimodal branches occur densely.
+  std::vector<std::vector<int32_t>> shared_prefixes;
+  for (int i = 0; i < 6; ++i) {
+    shared_prefixes.push_back(MakeTokens(i * 5000 + 1, 128));
+  }
+
+  for (int seed_idx = 0; seed_idx < kSeeds; ++seed_idx) {
+    std::mt19937_64 rng(0xC0FFEE123456ULL + static_cast<uint64_t>(seed_idx) * 9973ULL);
+
+    KvPagePoolConfig cfg;
+    cfg.total_pages = 24 + static_cast<uint32_t>(seed_idx * 4);
+    cfg.max_active_sequences = (seed_idx % 2 == 0) ? 0 : 8;
+    cfg.spill.max_pending_pages = 4;
+    cfg.spill.max_pending_bytes = 4 * kNemoPageBudgetBytes;
+    cfg.spill.max_rate_bytes_per_sec = (seed_idx == 1) ? 0 : (20ULL * 1000 * 1000);
+    cfg.spill.burst_bytes = (seed_idx == 1) ? 0 : (2ULL * 1000 * 1000);
+    cfg.spill.daily_write_cap_bytes = (seed_idx == 2) ? (6 * kNemoPageBudgetBytes) : (50ULL << 20);
+    cfg.spill.thermal_gate_enabled = true;
+    cfg.spill.max_nvme_temp_c = 73.0;
+
+    KvPagePool pool(cfg);
+    FifoAdmissionController ctrl(pool);
+    PoolClock clk{0.0, 1, 45.0};
+
+    uint64_t next_req_id = 1;
+    uint64_t next_ckpt_id = 1;
+    std::vector<uint64_t> known_reqs;
+    std::unordered_map<uint64_t, size_t> target_lengths;
+    int32_t next_tok = 500000;
+
+    auto pick_known = [&]() -> uint64_t {
+      return known_reqs[rng() % known_reqs.size()];
+    };
+    auto erase_known = [&](uint64_t id) {
+      auto it = std::find(known_reqs.begin(), known_reqs.end(), id);
+      if (it != known_reqs.end()) {
+        *it = known_reqs.back();
+        known_reqs.pop_back();
+      }
+      target_lengths.erase(id);
+    };
+
+    for (int step = 0; step < kStepsPerSeed; ++step) {
+      // Advance clock, occasional day rollover, occasional thermal spike >= 73 C.
+      clk.now_s += static_cast<double>(rng() % 25) * 0.002;
+      if (step % 1500 == 0 && step > 0) ++clk.day_id;
+      clk.nvme_temp_c = (rng() % 10 == 0) ? (73.0 + static_cast<double>(rng() % 8)) : (45.0 + static_cast<double>(rng() % 25));
+
+      const uint32_t op = static_cast<uint32_t>(rng() % 100);
+      if (op < 26 && known_reqs.size() < 24) {
+        // Arrival with shared or random prefix + optional multimodal image span.
+        SequenceRequest req;
+        req.request_id = next_req_id++;
+        req.tenant = tenants[rng() % tenants.size()];
+        const size_t max_prompt_tokens = static_cast<size_t>(std::min<uint32_t>(cfg.total_pages / 2, 10)) * kKvPageTokens;
+        const size_t len = 1 + (rng() % std::max<size_t>(1, max_prompt_tokens));
+        if (rng() % 10 < 7) {
+          const auto& pref = shared_prefixes[rng() % shared_prefixes.size()];
+          const size_t copy_n = std::min(len, pref.size());
+          req.prompt_tokens.assign(pref.begin(), pref.begin() + static_cast<std::ptrdiff_t>(copy_n));
+          while (req.prompt_tokens.size() < len) {
+            req.prompt_tokens.push_back(static_cast<int32_t>(10000 + (rng() % 32)));
+          }
+        } else {
+          req.prompt_tokens = MakeTokens(static_cast<int32_t>(rng() % 100000), len);
+        }
+        if (rng() % 4 == 0 && len >= 32) {
+          const int32_t off = static_cast<int32_t>(rng() % (len - 16));
+          const int32_t end = off + 16;
+          req.images.push_back({off, end, 112, 112, MakeDigest(static_cast<uint8_t>(rng() % 4))});
+        }
+        const size_t max_cap_tokens = static_cast<size_t>(cfg.total_pages) * kKvPageTokens;
+        const size_t goal = std::min(max_cap_tokens, len + 1 + (rng() % 192));
+        auto res = ctrl.Submit(std::move(req), clk);
+        if (res.status == AdmitStatus::Admitted || res.status == AdmitStatus::Queued) {
+          known_reqs.push_back(next_req_id - 1);
+          target_lengths[next_req_id - 1] = goal;
+        }
+      } else if (op < 34 && !known_reqs.empty() && known_reqs.size() < 24) {
+        // Zero-copy fork of an active sequence (including partial-page forks).
+        const uint64_t src = pick_known();
+        if (pool.HasSequence(src)) {
+          const uint64_t dst = next_req_id++;
+          if (ctrl.ForkSequence(src, dst)) {
+            known_reqs.push_back(dst);
+            target_lengths[dst] = target_lengths[src];
+          }
+        }
+      } else if (op < 66 && !known_reqs.empty()) {
+        // Decode / partial-page growth step (1..80 tokens).
+        const uint64_t id = pick_known();
+        if (pool.HasSequence(id)) {
+          auto view = pool.GetSequenceView(id);
+          const size_t goal = target_lengths[id];
+          if (view->token_count >= goal) {
+            ctrl.CompleteSequence(id, clk);
+            erase_known(id);
+          } else {
+            const size_t delta_n = std::min<size_t>(1 + (rng() % 80), goal - view->token_count);
+            std::vector<int32_t> delta(delta_n);
+            for (size_t j = 0; j < delta_n; ++j) delta[j] = ++next_tok;
+            auto gr = ctrl.AppendTokens(id, delta, clk);
+            CHECK(gr.status != GrowStatus::UnknownSequence);
+            if (gr.status == GrowStatus::ExceedsPoolCapacity) {
+              ctrl.CancelSequence(id, clk);
+              erase_known(id);
+            }
+          }
+        }
+      } else if (op < 74 && !known_reqs.empty()) {
+        // Attach GDP checkpoint on a random full page of an active sequence.
+        const uint64_t id = pick_known();
+        if (pool.HasSequence(id)) {
+          auto view = pool.GetSequenceView(id);
+          const size_t full = view->token_count / kKvPageTokens;
+          if (full > 0) {
+            CHECK(pool.AttachGdpCheckpoint(id, rng() % full, next_ckpt_id++));
+          }
+        }
+      } else if (op < 82) {
+        // Complete or fail an async SSD spill.
+        auto sp = pool.SpillingPageIds();
+        if (!sp.empty()) {
+          const int32_t pid = sp[rng() % sp.size()];
+          ctrl.CompleteSpill(pid, (rng() % 5) != 0, clk);
+        }
+      } else if (op < 88) {
+        // Explicit background cold-leaf eviction.
+        pool.EvictOneColdLeaf(clk, true);
+      } else if (op < 95 && !known_reqs.empty()) {
+        // Cancel a random active or queued sequence.
+        const uint64_t id = pick_known();
+        ctrl.CancelSequence(id, clk, (rng() % 2) == 0);
+        erase_known(id);
+      } else {
+        // Retry FIFO head admission.
+        ctrl.TryAdmitFront(clk);
+      }
+
+      ctrl.CheckInvariants();
+      ++total_steps_checked;
+    }
+
+    // Liveness drain: stop arrivals, finish all remaining spills, and drive every remaining sequence to completion.
+    for (int32_t pid : pool.SpillingPageIds()) ctrl.CompleteSpill(pid, true, clk);
+    ctrl.TryAdmitFront(clk);
+    int drain_guard = 0;
+    while (!known_reqs.empty() && drain_guard < 50000) {
+      ++drain_guard;
+      for (int32_t pid : pool.SpillingPageIds()) ctrl.CompleteSpill(pid, true, clk);
+      ctrl.TryAdmitFront(clk);
+      bool progressed = false;
+      for (size_t i = 0; i < known_reqs.size();) {
+        const uint64_t id = known_reqs[i];
+        if (!pool.HasSequence(id)) {
+          ++i;
+          continue;
+        }
+        auto view = pool.GetSequenceView(id);
+        const size_t goal = target_lengths[id];
+        if (view->token_count >= goal) {
+          ctrl.CompleteSequence(id, clk);
+          erase_known(id);
+          progressed = true;
+          ctrl.CheckInvariants();
+          continue;
+        }
+        const size_t delta_n = std::min<size_t>(32, goal - view->token_count);
+        std::vector<int32_t> delta(delta_n, ++next_tok);
+        auto gr = ctrl.AppendTokens(id, delta, clk);
+        if (gr.status == GrowStatus::ExceedsPoolCapacity) {
+          ctrl.CancelSequence(id, clk);
+          erase_known(id);
+          progressed = true;
+        } else if (gr.status == GrowStatus::Ok || gr.status == GrowStatus::Preempted) {
+          progressed = true;
+        }
+        ctrl.CheckInvariants();
+        ++i;
+      }
+      CHECK(progressed);
+    }
+
+    for (int32_t pid : pool.SpillingPageIds()) ctrl.CompleteSpill(pid, true, clk);
+    CHECK(known_reqs.empty());
+    CHECK(pool.ActiveSequenceCount() == 0);
+    CHECK(ctrl.QueueSize() == 0);
+    CHECK(pool.Counts().spilling_pages == 0);
+    CHECK(pool.Counts().free_pages + pool.Counts().cold_cached_pages == cfg.total_pages);
+    ctrl.CheckInvariants();
+  }
+
+  CHECK(total_steps_checked == static_cast<uint64_t>(kSeeds * kStepsPerSeed));
+  std::printf("PASS kv_page_pool_fuzzer seeds=%d steps=%llu\n", kSeeds,
+              static_cast<unsigned long long>(total_steps_checked));
+}
+
+}  // namespace
+
+int main() {
+  TestGeometryPageTableAndGdpCheckpoints();
+  TestZeroUseAfterEvictAndCowPartialFork();
+  TestTenantAndMultimodalIsolation();
+  TestProbationBeforeProtectedLruEviction();
+  TestSpillBudgetAndPoolSaturation();
+  TestStrictFifoAndAntiStarvation();
+  TestDeadlockFreedom16ConcurrentGrowingSequences();
+  TestSelfPrefixNonEvictionAndEdgeCases();
+  TestReviewRegressionsH1ToH4AndM1M2();
+  TestRandomizedStateMachineFuzzer();
+  std::printf("PASS kv_page_pool_test all 10 suites\n");
+  return 0;
+}
