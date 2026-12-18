@@ -42,7 +42,7 @@ Each module also has a charter `README.md` in its directory.
 - Exact speculative decoding on Flash-Next with the model's draft head, and a keyed sampling law: a seeded request gives the same tokens at any speculation depth ([how](how-it-got-fast.md#3-guess-ahead-and-check); Qwen4 limits: [QWEN4.md](QWEN4.md#batch-exactness)).
 - Local OpenAI-compatible and Anthropic Messages server: chat, streaming, tools, up to 16 sessions on one engine ([server guide](SERVER.md)).
 - Conversation cache with an optional disk tier (`--state-dir`) ([session replay](SESSION_REPLAY.md)).
-- Image input, opt-in with `--vision`. No video.
+- Image input is enabled by default for multimodal checkpoints (`--no-vision` disables it). No video.
 - EXL3 packs from 2.18 to 4.18 bits per weight load. The qualified packs are 3.05 and 4.05 ([changelog](../CHANGELOG.md)).
 - Opt-in 16-bit n-gram table, built with one command ([NGRAM16](NGRAM16.md)).
 - Update by hand with `./crucible update` (automatic rollback on failure) or an optional timer ([Updates](UPDATES.md)).

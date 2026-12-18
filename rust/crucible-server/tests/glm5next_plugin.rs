@@ -125,7 +125,7 @@ fn write_glm53_ckpt(dir: &Path, weights_bytes: u64) {
     fs::write(dir.join("config.json"), glm53_flash_config_json()).unwrap();
     if weights_bytes > 0 {
         let index = format!(
-            r#"{{"metadata":{{"total_size":{weights_bytes}}},"weight_map":{{"model.embed_tokens.weight":"missing.safetensors"}}}}"#
+            r#"{{"metadata":{{"total_size":{weights_bytes}}},"weight_map":{{"model.embed_tokens.weight":"missing.safetensors","model.visual.patch_embed.proj.weight":"missing.safetensors"}}}}"#
         );
         fs::write(dir.join("model.safetensors.index.json"), index).unwrap();
     }
@@ -358,6 +358,14 @@ fn uma_fit_respects_the_available_budget_grid_and_mtp_mode() {
     };
     assert!(prepare(&["--streams", "2", "--ctx", "1_048_576"]).is_err());
     assert!(prepare(&["--streams=2", "--ctx=524288", "--vision"]).is_err());
+    let degraded = prepare(&["--streams=2", "--ctx=524288"]).unwrap();
+    assert!(degraded.argv.iter().any(|a| a == "--no-vision"), "{:?}", degraded.argv);
+    assert!(degraded.notes.iter().any(|n| n == formats::VISION_DEGRADED_NOTE), "{:?}", degraded.notes);
+    let silent_off = prepare(&["--streams=2", "--ctx=524288", "--no-vision"]).unwrap();
+    assert!(!silent_off.notes.iter().any(|n| n == formats::VISION_DEGRADED_NOTE), "{:?}", silent_off.notes);
+    let auto_on = prepare(&["--streams=2", "--ctx=262144"]).unwrap();
+    assert!(!auto_on.argv.iter().any(|a| a == "--no-vision"), "{:?}", auto_on.argv);
+    assert!(!auto_on.notes.iter().any(|n| n == formats::VISION_DEGRADED_NOTE), "{:?}", auto_on.notes);
     assert!(prepare(&["--streams=2", "--ctx=262144", "--vision"]).is_ok());
     assert!(prepare(&["--streams=4", "--ctx=262144", "--prefill=2048"]).is_err());
     assert!(prepare(&["--streams=4", "--ctx=262144", "--prefill=2048", "--host-reserve-mib=10240"]).is_ok());

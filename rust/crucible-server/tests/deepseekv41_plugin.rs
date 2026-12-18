@@ -2589,7 +2589,7 @@ fn deepseekv41_vision_config_and_uma_fit() {
     .expect("vision on fits");
     assert_eq!(need_on - need_off, 222_797_824, "--vision 1 must add exact aliased vision workspace");
 
-    // Default recommend_defaults leaves vision OFF so existing 128 GiB UMA admission is 100% unchanged.
+    // Vision defaults ON when has_vision is true, and still fits the same 4 x 256K layout at 108 GiB weights.
     let dir = scratch("vis-uma");
     write_flash_ckpt(&dir, 108u64 << 30);
     let host = HostMemory {

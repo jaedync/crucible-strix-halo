@@ -34,6 +34,7 @@ pub const DEEPSEEKV41_MAX_PIXELS: i64 = 2048 * 2048;
 pub const DEEPSEEKV41_MAX_IMAGE_TOKENS: i64 = 1024;
 pub const DEEPSEEKV41_TOWER_MISSING: &str = "this DeepSeek-V4.1 checkpoint has no vision_config";
 pub const GLM5NEXT_TOWER_MISSING: &str = "this GLM-5.3-Flash checkpoint has no vision_config";
+pub const INKLING2_TOWER_MISSING: &str = "Inkling 2 Mini is a text-only checkpoint and has no vision tower";
 pub const MIN_PIXELS: i64 = 256 * 256;
 pub const MAX_PIXELS: i64 = 2560 * 1440;
 
@@ -148,6 +149,9 @@ pub fn is_hy4(folder: &Path) -> bool {
 pub fn tower_fault(checkpoint: &Path) -> Option<&'static str> {
     if is_hy4(checkpoint) {
         return Some(HY4_TOWER_MISSING);
+    }
+    if crate::cli::formats::is_inkling2(checkpoint) {
+        return Some(INKLING2_TOWER_MISSING);
     }
     if crate::cli::formats::is_deepseekv41(checkpoint) {
         return match crate::cli::formats::deepseekv41_config(checkpoint) {

@@ -14,7 +14,7 @@ These tests use recorded token scripts, not model quality or GPU performance tes
 - API: Chat Completions, or the Responses API with no server-side state.
 - Model discovery: `GET /v1/models` returns the loaded model and available variants. Query parameters do not change the list.
 - Chat Completions accepts a leading `developer` message in place of the leading `system` message.
-- Input: text. Images need a server started with `--vision` (base64 `data:` URLs only; supported on Qwen4, Flash-Next, GLM-5.3-Flash, DeepSeek-V4.1-Flash, and Mistral 5 Nano).
+- Input: text and images (base64 `data:` URLs only). Vision is on by default for multimodal checkpoints that fit in UMA memory. This covers Qwen4, Flash-Next, GLM-5.3-Flash, DeepSeek-V4.1-Flash, and Mistral 5 Nano. Pass `--no-vision` to disable image input and save RAM.
 
 - Token count: `POST /v1/messages/count_tokens` takes an Anthropic Messages body and returns `{"input_tokens": N}`,
   the prompt size that Chat Completions prefills for the same conversation. It does no generation. The field
@@ -127,8 +127,8 @@ Diagnostic token IDs can therefore contain text that the visible response exclud
 The server returns OpenAI error objects with `message`, `type`, `param`, and `code`.
 Unsupported request features return HTTP 400 before queue submission.
 An unknown model returns HTTP 404.
-The default request body limit follows `--ctx`: 16 bytes per token, at least 1 MiB, or 4 MiB at 262,144 tokens.
-With `--vision`, the server default is 256 MiB instead.
+The default request body limit is 256 MiB when vision is active.
+For text-only servers (text-only checkpoints or `--no-vision`), the default limit is at least 16 MiB and scales at 16 bytes per `--ctx` token up to 64 MiB.
 The launcher `./crucible` passes `--max-body-mib 16`, so its limit is 16 MiB.
 A request body above the limit returns HTTP 413.
 A client address above `--max-requests-per-client` returns HTTP 429. This limit is off by default.
@@ -156,7 +156,7 @@ A number range whose values all have more than 6 decimal places returns HTTP 400
 An integer `const` or `enum` value outside the 64-bit range returns HTTP 400 `constraint_keyword`.
 A Qwen or GLM string argument can contain `</tool_call>` before its parameter end tag.
 A grammar with no legal next token ends only that request with HTTP 503 (a stream gets an error event).
-Images need `--vision`. Without it, an image part returns HTTP 400.
+When the server runs without vision (a text-only checkpoint, `--no-vision`, or automatic fallback under low memory), an image part returns HTTP 400.
 
 ## Accepted and refused request fields
 
@@ -275,7 +275,7 @@ the tokens are the same as for the equal `/v1/chat/completions` request. A CPU t
 and the engine request are equal. The server keeps no state: send the whole conversation in `input` each time.
 
 - `input`: text, or a list of items. A `message` item has the role `user`, `assistant`, `system` or `developer`, with
-  text or a list of `input_text` (user, system), `input_image` (user, needs `--vision`) or `output_text` (assistant)
+  text or a list of `input_text` (user, system), `input_image` (user, requires active vision) or `output_text` (assistant)
   parts. A `reasoning` item gives its `reasoning_text` content to the assistant `message` or `function_call` after
   it (`summary` and `encrypted_content` do not reach the prompt). When a `user`, `system` or `developer` item or the
   end of the input comes first, the reasoning is its own assistant turn with empty text, as a reasoning-only chat
@@ -407,7 +407,7 @@ prompt bytes and the engine request are equal. The message, tool and thinking ma
   or `context_management`), server tools, and content blocks other than text, image, `tool_use`, `tool_result`,
   thinking and `redacted_thinking` (for example `document` or `search_result`). The message names the block place,
   for example `messages[0].content[0].type`, and the supported types, never the type that the client sent.
-  An image needs a server with `--vision`.
+  An image requires active vision on the server (enabled by default for multimodal checkpoints).
 - `diagnostics` returns HTTP 400. It asks for prompt-cache diagnostic data (`diagnostics.previous_message_id`), and
   the server has none to give. The official Anthropic SDK leaves out `diagnostics` by default.
 - An assistant turn with only a `thinking` block (for example a reply that `max_tokens` ended) goes back unchanged.
@@ -481,7 +481,7 @@ Keep your existing providers and add this provider entry:
 
 Set `contextWindow` to the server's actual `--ctx` value or less.
 Pi compacts the history when a request gets the HTTP 400 text "exceeds the context window".
-For a server with `--vision`, set `"input": ["text", "image"]`.
+For a multimodal server (vision enabled by default), set `"input": ["text", "image"]`.
 Pi then sends images, including images from tool results, as `image_url` parts with base64 `data:` URLs.
 This profile keeps reasoning off.
 The flags select the system role and disable storage, long cache retention, and reasoning controls.

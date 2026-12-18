@@ -30,6 +30,8 @@ fn mtp_rows(context: i64, window: i64) -> i64 {
 }
 /// Runtime scratch and demand-paged working-set cushion required when auto-fitting above 4 concurrent streams.
 const WIDE_STREAM_SCRATCH_CUSHION_BYTES: u64 = 4 * BYTES_PER_GIB;
+/// Vision encoder scratch allowance for Qwen4 and Flash-Next at default 2560x1440 pixels (matches VisionEncoder::ScratchBytesFor).
+pub const QWEN_VISION_SCRATCH_BYTES: u64 = 448 * BYTES_PER_MIB;
 const CACHE_96G_MIB: i64 = 4096;
 const CACHE_TIGHT_MIB: i64 = 2048;
 
@@ -114,6 +116,7 @@ pub(super) struct SlotStorage {
     pool_bf16: bool,
     kv_layout: KvCacheLayout,
     window: i64,
+    has_mtp: bool,
 }
 
 impl SlotStorage {
@@ -123,6 +126,11 @@ impl SlotStorage {
 
     fn moe_slot_bytes(self, qwen4: bool) -> u64 {
         self.serve_slot_bytes(qwen4, CTX_DEFAULT, CTX_DEFAULT)
+    }
+
+    pub(super) fn dense_slot_bytes(self, cfg: &formats::Qwen4DenseConfig, ctx: i64, full_ctx: i64) -> u64 {
+        let rows = if self.has_mtp { mtp_rows(full_ctx, self.window).min(ctx) } else { 0 };
+        cfg.slot_state_bytes(ctx, self.pool_bf16, self.compact, rows)
     }
 
     pub(super) fn serve_slot_bytes(self, qwen4: bool, ctx: i64, full_ctx: i64) -> u64 {
@@ -137,11 +145,27 @@ impl SlotStorage {
 
 /// Default EXL3 storage. Without a weight index, budget the larger FP32 pool instead.
 pub fn qwen4_moe_slot_256k_bytes(compact: bool) -> u64 {
-    SlotStorage { pending_rows: 8, compact, kv_layout: KvCacheLayout::Fp16, pool_bf16: true, window: crate::request::default_mtp_window(true) }.moe_slot_bytes(true)
+    SlotStorage {
+        pending_rows: 8,
+        compact,
+        kv_layout: KvCacheLayout::Fp16,
+        pool_bf16: true,
+        window: crate::request::default_mtp_window(true),
+        has_mtp: true,
+    }
+    .moe_slot_bytes(true)
 }
 
 pub fn flashnext_slot_256k_bytes(compact: bool) -> u64 {
-    SlotStorage { pending_rows: 8, compact, kv_layout: KvCacheLayout::Fp16, pool_bf16: true, window: crate::request::default_mtp_window(false) }.moe_slot_bytes(false)
+    SlotStorage {
+        pending_rows: 8,
+        compact,
+        kv_layout: KvCacheLayout::Fp16,
+        pool_bf16: true,
+        window: crate::request::default_mtp_window(false),
+        has_mtp: true,
+    }
+    .moe_slot_bytes(false)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -393,6 +417,7 @@ fn measure_storage(
     let mut weights_bytes: u64 = 0;
     let mut counted_mtp = false;
     let mut counted_mtp4 = false;
+    let mut counted_vision_k6 = false;
     let mut has_mtp = false;
     let mut exl3 = false;
     let check_inkling_head = is_inkling2 && !exact && head_screen != "0";
@@ -428,6 +453,8 @@ fn measure_storage(
                                 counted_mtp = true;
                             } else if name == "mtp4.safetensors" {
                                 counted_mtp4 = true;
+                            } else if name == "vision_k6.safetensors" {
+                                counted_vision_k6 = true;
                             }
                             if check_inkling_head && k == INKLING_HEAD {
                                 // Reserve conservatively when only the index is present during preflight.
@@ -477,7 +504,7 @@ fn measure_storage(
     // ResolveQsaPoolBf16: exact mode wins. Unknown formats retain a conservative FP32 budget.
     let pool_bf16 = !exact && (pool == "1" || (matches!(pool, "" | "auto") && exl3));
     let eff_kv = if exact || is_qwen4_dense { KvCacheLayout::Fp16 } else { kv_layout };
-    let storage = SlotStorage { pending_rows, compact, pool_bf16, window, kv_layout: eff_kv };
+    let storage = SlotStorage { pending_rows, compact, pool_bf16, window, kv_layout: eff_kv, has_mtp };
     let slot_256k_bytes = if is_deepseekv41 {
         deepseekv41_config
             .as_ref()
@@ -507,7 +534,11 @@ fn measure_storage(
             for entry in entries.flatten() {
                 let name = entry.file_name();
                 let s = name.to_string_lossy();
-                if s.ends_with(".safetensors") && !is_ple_sidecar_name(&s) && !(is_deepseekv41 && memory_fit::is_engram_sidecar(&s)) {
+                if s.ends_with(".safetensors")
+                    && !is_ple_sidecar_name(&s)
+                    && !(is_deepseekv41 && memory_fit::is_engram_sidecar(&s))
+                    && (vision || s != "vision_k6.safetensors")
+                {
                     if check_inkling_head && !inkling_exl3_head {
                         inkling_exl3_head = inkling_screen_shape(&entry.path()).unwrap_or(false);
                     }
@@ -528,6 +559,18 @@ fn measure_storage(
         if !counted_mtp4 {
             // Standalone mtp4.safetensors (official Dec 7 1207 BF16/FP8 MTP sidecar, ~912 MiB) sits outside index.json.
             if let Ok(meta) = fs::metadata(checkpoint.join("mtp4.safetensors")) {
+                weights_bytes = weights_bytes.saturating_add(meta.len());
+            }
+        }
+        if vision
+            && !counted_vision_k6
+            && !is_hy4
+            && !is_inkling2
+            && !is_glm5next
+            && !is_deepseekv41
+        {
+            // Standalone vision_k6.safetensors (~310 MiB) sits outside model.safetensors.index.json when added as a sidecar.
+            if let Ok(meta) = fs::metadata(checkpoint.join("vision_k6.safetensors")) {
                 weights_bytes = weights_bytes.saturating_add(meta.len());
             }
         }
@@ -585,6 +628,248 @@ pub fn reserve_mib_for_class(class: MemoryClass) -> i64 {
         MemoryClass::Full128G | MemoryClass::Unknown => HOST_RESERVE_MIB_DEFAULT,
         MemoryClass::Mid96G => 8192,
         MemoryClass::Small => 6144,
+    }
+}
+
+/// Total UMA bytes needed by a Qwen4 (MoE or Dense) or Flash-Next layout.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn qwen_or_flashnext_need_bytes(
+    checkpoint: &Path,
+    fp: &CheckpointFootprint,
+    storage: &SlotStorage,
+    moe: &MoeFit,
+    ple_host_active: bool,
+    vision: bool,
+    streams: i64,
+    ctx: i64,
+    short_streams: i64,
+    short_ctx: i64,
+    cache_mib: i64,
+    reserve_mib: i64,
+) -> u64 {
+    let eff_streams = streams.max(1);
+    let short = short_streams.clamp(0, eff_streams);
+    let full = eff_streams - short;
+    let full_ctx = ctx.clamp(1, crate::rope::ROPE_MAX_POSITIONS);
+    let sc = short_ctx.clamp(0, full_ctx) + crate::sched::batch::PASS_ROWS;
+    let slots_bytes = if fp.is_qwen4_dense {
+        match formats::qwen4_dense_config(checkpoint) {
+            Ok(cfg) => {
+                let full_slot = storage.dense_slot_bytes(&cfg, full_ctx, full_ctx);
+                let short_slot = storage.dense_slot_bytes(&cfg, sc, full_ctx);
+                (full as u64)
+                    .saturating_mul(full_slot)
+                    .saturating_add((short as u64).saturating_mul(short_slot))
+            }
+            Err(_) => (full as u64)
+                .saturating_mul(storage.serve_slot_bytes(true, full_ctx, full_ctx))
+                .saturating_add((short as u64).saturating_mul(storage.serve_slot_bytes(true, sc, full_ctx))),
+        }
+    } else {
+        (full as u64)
+            .saturating_mul(storage.serve_slot_bytes(fp.is_qwen4, full_ctx, full_ctx))
+            .saturating_add((short as u64).saturating_mul(storage.serve_slot_bytes(fp.is_qwen4, sc, full_ctx)))
+    };
+    let ple_overhead = if !fp.is_qwen4_dense && !ple_host_active && fp.ple_bytes > 0 { fp.ple_bytes } else { 0 };
+    let vision_scratch = if vision { QWEN_VISION_SCRATCH_BYTES } else { 0 };
+    let eff_cache = (cache_mib.max(0) as u64).saturating_mul(BYTES_PER_MIB);
+    let eff_reserve = (reserve_mib.max(0) as u64).saturating_mul(BYTES_PER_MIB);
+    fp.weights_bytes
+        .saturating_add(ple_overhead)
+        .saturating_add(fp.head_screen_bytes)
+        .saturating_add(if fp.is_qwen4_dense { 0 } else { moe.stage_bytes(fp.is_qwen4) })
+        .saturating_add(vision_scratch)
+        .saturating_add(slots_bytes)
+        .saturating_add(eff_cache)
+        .saturating_add(eff_reserve)
+}
+
+/// Outcome of the shared startup vision UMA check used on direct `crucible-server`, `--no-auto-fit`, and `--serial`.
+pub(super) enum VisionUmaOutcome {
+    /// Vision fits in UMA (or checkpoint has no measurable weights / host memory budget is unknown).
+    Fit,
+    /// Vision exceeds UMA while text-only fits (safe to degrade to text-only in `VisionMode::Auto`).
+    DegradeToText(String),
+    /// Vision exceeds UMA and text-only also exceeds UMA (refuse without logging text-only degradation).
+    Refuse(String),
+}
+
+pub(super) struct ServeVisionCheck<'a> {
+    pub checkpoint: &'a Path,
+    pub host: &'a HostMemory,
+    pub mtp_window: i64,
+    pub kv_cache_dtype: Option<&'a str>,
+    pub moe_base: MoeFit,
+    pub ple_host_active: bool,
+    pub streams: i64,
+    pub ctx: i64,
+    pub short_streams: i64,
+    pub short_ctx: i64,
+    pub cache_mib: i64,
+    pub reserve_override_mib: Option<i64>,
+}
+
+/// Shared UMA fit check for vision-enabled startup on Qwen4, Flash-Next, GLM-5.3-Flash, and DeepSeek-V4.1-Flash.
+pub(super) fn check_serve_vision_uma(req: &ServeVisionCheck<'_>) -> VisionUmaOutcome {
+    let (fp_vis, storage_vis, moe_vis) =
+        measure_checkpoint_for_run(req.checkpoint, req.mtp_window, req.kv_cache_dtype, req.moe_base, true);
+    if fp_vis.weights_bytes == 0 || fp_vis.is_inkling2 || fp_vis.is_hy4 {
+        return VisionUmaOutcome::Fit;
+    }
+    let eff_streams = req.streams.max(1);
+    let short = req.short_streams.clamp(0, eff_streams);
+    let full = eff_streams - short;
+    if fp_vis.is_deepseekv41 {
+        let (Some(budget), Some(ref cfg)) = (glm5next_budget_bytes(req.host), &fp_vis.deepseekv41_config) else {
+            return VisionUmaOutcome::Fit;
+        };
+        let reserve_mib = req.reserve_override_mib.unwrap_or(DEEPSEEKV41_RESERVE_MIB_128G);
+        let reserve_bytes = (reserve_mib.max(0) as u64).saturating_mul(BYTES_PER_MIB);
+        let prefill = moe_vis.prefill.unwrap_or(0);
+        let include_mtp = req.mtp_window != 0 && cfg.num_nextn_predict_layers > 0;
+        let Err(need_vis) = memory_fit::deepseekv41_layout_fits_uma_with_vision(
+            budget,
+            fp_vis.weights_bytes,
+            reserve_bytes,
+            cfg,
+            full,
+            req.ctx,
+            short,
+            req.short_ctx,
+            req.cache_mib,
+            prefill,
+            include_mtp,
+            true,
+        ) else {
+            return VisionUmaOutcome::Fit;
+        };
+        let msg = format!(
+            "DeepSeek-V4.1 UMA memory fit refused: layout with vision needs {:.1} GiB, exceeding {:.1} GiB {} budget. \
+             Use --no-vision or lower --prefill, --streams, --ctx or --conversation-cache-mib.",
+            need_vis as f64 / BYTES_PER_GIB as f64,
+            budget as f64 / BYTES_PER_GIB as f64,
+            req.host.class.label()
+        );
+        let (fp_txt, _, _) =
+            measure_checkpoint_for_run(req.checkpoint, req.mtp_window, req.kv_cache_dtype, req.moe_base, false);
+        if memory_fit::deepseekv41_layout_fits_uma_with_vision(
+            budget,
+            fp_txt.weights_bytes,
+            reserve_bytes,
+            cfg,
+            full,
+            req.ctx,
+            short,
+            req.short_ctx,
+            req.cache_mib,
+            prefill,
+            include_mtp,
+            false,
+        )
+        .is_ok()
+        {
+            return VisionUmaOutcome::DegradeToText(msg);
+        }
+        return VisionUmaOutcome::Refuse(msg);
+    }
+    if fp_vis.is_glm5next {
+        let (Some(budget), Some(ref cfg)) = (glm5next_budget_bytes(req.host), &fp_vis.glm5next_config) else {
+            return VisionUmaOutcome::Fit;
+        };
+        let reserve_mib = req.reserve_override_mib.unwrap_or_else(|| reserve_mib_for_class(req.host.class));
+        let reserve_bytes = (reserve_mib.max(0) as u64).saturating_mul(BYTES_PER_MIB);
+        let run_vis = memory_fit::GlmRun {
+            prefill: moe_vis.prefill.unwrap_or(0),
+            mtp: req.mtp_window != 0,
+            vision: true,
+            ..Default::default()
+        };
+        let Err(need_vis) = memory_fit::glm5next_layout_fits_uma(
+            budget,
+            fp_vis.weights_bytes,
+            reserve_bytes,
+            cfg,
+            full,
+            req.ctx,
+            short,
+            req.short_ctx,
+            req.cache_mib,
+            run_vis,
+        ) else {
+            return VisionUmaOutcome::Fit;
+        };
+        let msg = format!(
+            "GLM-5.3-Flash UMA memory fit refused: layout with vision needs {:.1} GiB, exceeding {:.1} GiB {} budget. \
+             Use --no-vision or lower --prefill, --streams, --ctx or --conversation-cache-mib.",
+            need_vis as f64 / BYTES_PER_GIB as f64,
+            budget as f64 / BYTES_PER_GIB as f64,
+            req.host.class.label()
+        );
+        let run_txt = memory_fit::GlmRun { vision: false, ..run_vis };
+        if memory_fit::glm5next_layout_fits_uma(
+            budget,
+            fp_vis.weights_bytes,
+            reserve_bytes,
+            cfg,
+            full,
+            req.ctx,
+            short,
+            req.short_ctx,
+            req.cache_mib,
+            run_txt,
+        )
+        .is_ok()
+        {
+            return VisionUmaOutcome::DegradeToText(msg);
+        }
+        return VisionUmaOutcome::Refuse(msg);
+    }
+    let Some(budget) = effective_budget_bytes(req.host) else {
+        return VisionUmaOutcome::Fit;
+    };
+    let reserve_mib = req.reserve_override_mib.unwrap_or_else(|| reserve_mib_for_class(req.host.class));
+    let need_vis = qwen_or_flashnext_need_bytes(
+        req.checkpoint,
+        &fp_vis,
+        &storage_vis,
+        &moe_vis,
+        req.ple_host_active,
+        true,
+        eff_streams,
+        req.ctx,
+        short,
+        req.short_ctx,
+        req.cache_mib,
+        reserve_mib,
+    );
+    if need_vis <= budget {
+        return VisionUmaOutcome::Fit;
+    }
+    let msg = format!(
+        "UMA memory fit: layout with vision needs {:.1} GiB, exceeding {:.1} GiB budget",
+        need_vis as f64 / BYTES_PER_GIB as f64,
+        budget as f64 / BYTES_PER_GIB as f64
+    );
+    let (fp_txt, storage_txt, moe_txt) =
+        measure_checkpoint_for_run(req.checkpoint, req.mtp_window, req.kv_cache_dtype, req.moe_base, false);
+    let need_txt = qwen_or_flashnext_need_bytes(
+        req.checkpoint,
+        &fp_txt,
+        &storage_txt,
+        &moe_txt,
+        req.ple_host_active,
+        false,
+        eff_streams,
+        req.ctx,
+        short,
+        req.short_ctx,
+        req.cache_mib,
+        reserve_mib,
+    );
+    if need_txt <= budget {
+        VisionUmaOutcome::DegradeToText(msg)
+    } else {
+        VisionUmaOutcome::Refuse(msg)
     }
 }
 
@@ -743,12 +1028,13 @@ fn recommend_deepseekv41_defaults(
     budget_bytes: u64,
     prefill_rows: i64,
     include_vision: bool,
+    reserve_override_mib: Option<i64>,
 ) -> UmaDefaults {
     let cfg = ckpt.deepseekv41_config.clone().unwrap_or_else(|| formats::DeepseekV41Config::flash_41(include_vision));
-    let reserve_mib = match host.class {
+    let reserve_mib = reserve_override_mib.unwrap_or(match host.class {
         MemoryClass::Full128G | MemoryClass::Unknown => DEEPSEEKV41_RESERVE_MIB_128G,
         MemoryClass::Mid96G | MemoryClass::Small => 6144,
-    };
+    });
     let reserve_bytes = (reserve_mib as u64).saturating_mul(BYTES_PER_MIB);
     let cap = |c: i64| c.min(cfg.max_position_embeddings);
     let include_mtp = ckpt.mtp_window != 0 && cfg.num_nextn_predict_layers > 0;
@@ -826,12 +1112,19 @@ fn recommend_deepseekv41_defaults(
 /// Returns `None` for Hy4 checkpoints (single-slot fixed contract).
 pub fn recommend_defaults(host: &HostMemory, ckpt: &CheckpointFootprint, ple_host: bool) -> Option<UmaDefaults> {
     let moe = MoeFit::resolve(None, None, false);
+    let vision = if ckpt.is_deepseekv41 {
+        ckpt.deepseekv41_config.as_ref().is_some_and(|c| c.has_vision)
+    } else if ckpt.is_glm5next {
+        ckpt.glm5next_config.as_ref().is_some_and(|c| c.vision.is_some())
+    } else {
+        !ckpt.is_inkling2 && !ckpt.is_hy4
+    };
     let run = memory_fit::GlmRun {
         mtp: ckpt.mtp_window != 0,
-        vision: !ckpt.is_deepseekv41,
+        vision,
         ..memory_fit::GlmRun::default()
     };
-    recommend_with_run(host, ckpt, ple_host, run, moe)
+    recommend_with_run(host, ckpt, ple_host, run, moe, None)
 }
 
 pub(super) fn recommend_with_run(
@@ -840,17 +1133,22 @@ pub(super) fn recommend_with_run(
     ple_host: bool,
     run: memory_fit::GlmRun,
     moe: MoeFit,
+    reserve_override_mib: Option<i64>,
 ) -> Option<UmaDefaults> {
     if ckpt.is_hy4 {
         return None;
     }
     let Some(budget_bytes) = effective_budget_bytes(host) else {
-        return Some(full_128g_defaults(host.class));
+        let mut defaults = full_128g_defaults(host.class);
+        if let Some(r) = reserve_override_mib {
+            defaults.host_reserve_mib = r;
+        }
+        return Some(defaults);
     };
-    let reserve_mib = reserve_mib_for_class(host.class);
+    let reserve_mib = reserve_override_mib.unwrap_or_else(|| reserve_mib_for_class(host.class));
     if ckpt.is_deepseekv41 {
         let budget = glm5next_budget_bytes(host)?;
-        return Some(recommend_deepseekv41_defaults(host, ckpt, budget, run.prefill, run.vision));
+        return Some(recommend_deepseekv41_defaults(host, ckpt, budget, run.prefill, run.vision, reserve_override_mib));
     }
     if ckpt.is_glm5next {
         let budget = glm5next_budget_bytes(host)?;
@@ -863,10 +1161,12 @@ pub(super) fn recommend_with_run(
     // (reclaimable, already reflected in MemAvailable), not pinned GPU VRAM. Only charge ple_bytes when the
     // table is GPU-resident (ple_host == false).
     let ple_overhead = if !ckpt.is_qwen4_dense && !ple_host && ckpt.ple_bytes > 0 { ckpt.ple_bytes } else { 0 };
+    let vision_scratch = if run.vision { QWEN_VISION_SCRATCH_BYTES } else { 0 };
     let fixed_bytes = ckpt
         .weights_bytes
         .saturating_add(ple_overhead)
         .saturating_add(ckpt.head_screen_bytes)
+        .saturating_add(vision_scratch)
         .saturating_add(if ckpt.is_qwen4_dense { 0 } else { moe.stage_bytes(ckpt.is_qwen4) })
         .saturating_add((reserve_mib as u64).saturating_mul(BYTES_PER_MIB));
     let headroom = budget_bytes.saturating_sub(fixed_bytes);
@@ -904,7 +1204,7 @@ pub(super) fn recommend_with_run(
                 }
             }
             if ckpt.weights_bytes == 0 || headroom >= slot_bytes.saturating_mul(4).saturating_add(cache_bytes) {
-                Some(full_128g_defaults(host.class))
+                Some(UmaDefaults { host_reserve_mib: reserve_mib, ..full_128g_defaults(host.class) })
             } else if headroom >= slot_bytes.saturating_mul(2).saturating_add((CACHE_96G_MIB as u64) * BYTES_PER_MIB) {
                 // Tighter headroom on 128 GB (e.g. 80-95 GB pack with background memory pressure): 2 full + 2 short.
                 Some(UmaDefaults {
@@ -1113,7 +1413,7 @@ mod tests {
             glm5next_config: None,
             is_deepseekv41: false,
             deepseekv41_config: None,
-            slot_256k_bytes: SlotStorage { pending_rows: 8, compact: true, kv_layout: KvCacheLayout::Fp16, pool_bf16: false, window: 0 }.moe_slot_bytes(true),
+            slot_256k_bytes: SlotStorage { pending_rows: 8, compact: true, kv_layout: KvCacheLayout::Fp16, pool_bf16: false, window: 0, has_mtp: true }.moe_slot_bytes(true),
         };
         assert_eq!(q4_fp8_ple20.slot_256k_bytes, 6_361_869_824);
         let d128_ple_host = recommend_defaults(&host_128, &q4_fp8_ple20, true).unwrap();
@@ -1141,7 +1441,7 @@ mod tests {
         assert_eq!(mtp_rows(1_048_576, 262_144), 262_144);
         assert_eq!(mtp_rows(1024, 4096), 1024);
         assert_eq!(mtp_rows(262_144, 4096), 37_120);
-        let full = SlotStorage { pending_rows: 8, compact: true, kv_layout: KvCacheLayout::Fp16, pool_bf16: true, window: 0 };
+        let full = SlotStorage { pending_rows: 8, compact: true, kv_layout: KvCacheLayout::Fp16, pool_bf16: true, window: 0, has_mtp: true };
         let wide = SlotStorage { pending_rows: pending_rows("13"), ..full };
         assert_eq!(wide.moe_slot_bytes(true) - full.moe_slot_bytes(true), 30 * 32 * 8 * 258 * 4);
         let bounded = SlotStorage { window: 4096, ..full };
@@ -1295,10 +1595,20 @@ mod tests {
         .map(String::from)
         .to_vec();
         let text_fit = crate::cli::zero_config::prepare_serve_with(&argv, None, &host, &hf, &fetch);
+        let ample_host = HostMemory {
+            mem_available_kb: Some((base + mtp + tower + (6 << 30) + 3_762_492_672 + 222_797_824 + (64 << 20)) / 1024),
+            ..host.clone()
+        };
+        let auto_vision_fit = crate::cli::zero_config::prepare_serve_with(&argv, None, &ample_host, &hf, &fetch);
         argv.push("--vision".into());
         let vision_fit = crate::cli::zero_config::prepare_serve_with(&argv, None, &host, &hf, &fetch);
         fs::remove_dir_all(dir).unwrap();
-        text_fit.unwrap();
+        let degraded = text_fit.unwrap();
+        assert!(degraded.argv.iter().any(|a| a == "--no-vision"), "{:?}", degraded.argv);
+        assert!(degraded.notes.iter().any(|n| n == formats::VISION_DEGRADED_NOTE), "{:?}", degraded.notes);
+        let auto_on = auto_vision_fit.unwrap();
+        assert!(!auto_on.argv.iter().any(|a| a == "--no-vision"), "{:?}", auto_on.argv);
+        assert!(!auto_on.notes.iter().any(|n| n == formats::VISION_DEGRADED_NOTE), "{:?}", auto_on.notes);
         assert!(vision_fit.unwrap_err().contains("UMA memory fit refused"));
         assert_eq!(default.weights_bytes, base + mtp);
         assert_eq!(text.weights_bytes, default.weights_bytes);
@@ -1406,10 +1716,42 @@ mod tests {
         assert!(slots_q8_fp8 >= 4, "expected >=4 1M slots on FP8 under Q8, got {slots_q8_fp8}");
 
         // 256K Q8 slot savings (~5.47 GiB -> ~3.09 GiB, -43.5% with FP32 pool)
-        let bounded = SlotStorage { pending_rows: 8, compact: true, kv_layout: KvCacheLayout::Fp16, pool_bf16: false, window: 4096 };
+        let bounded = SlotStorage { pending_rows: 8, compact: true, kv_layout: KvCacheLayout::Fp16, pool_bf16: false, window: 4096, has_mtp: true };
         let s256_fp16 = bounded.moe_slot_bytes(true);
         let s256_q8 = SlotStorage { kv_layout: KvCacheLayout::Q8, ..bounded }.moe_slot_bytes(true);
         assert!((s256_fp16 as f64 / gib - 5.47).abs() < 0.05);
         assert!((s256_q8 as f64 / gib - 3.09).abs() < 0.05);
+    }
+
+    #[test]
+    fn fallback_dir_sum_excludes_vision_k6_when_vision_disabled_and_dense_need_scales_with_ctx() {
+        // L2: fallback directory scan (no model.safetensors.index.json) excludes vision_k6.safetensors when vision=false.
+        let dir = std::env::temp_dir().join(format!("crucible-uma-l2-m4-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("config.json"),
+            r#"{"model_type":"qwen4","text_config":{"model_type":"qwen4_text","hidden_size":4096,"num_hidden_layers":64,"intermediate_size":12288,"num_attention_heads":32,"num_key_value_heads":4,"head_dim":256,"linear_num_key_heads":16,"linear_num_value_heads":48,"linear_key_head_dim":128,"linear_value_head_dim":128,"indexer_n_heads":16,"indexer_kv_heads":1,"indexer_head_dim":256,"indexer_compress_ratio":4,"max_position_embeddings":524288}}"#,
+        )
+        .unwrap();
+        fs::write(dir.join("model.safetensors"), vec![0u8; 10_000]).unwrap();
+        fs::write(dir.join("vision_k6.safetensors"), vec![0u8; 4_096]).unwrap();
+
+        let (fp_vis, st_vis, moe_vis) = measure_checkpoint_for_run(&dir, 0, None, MoeFit::default(), true);
+        let (fp_txt, _, _) = measure_checkpoint_for_run(&dir, 0, None, MoeFit::default(), false);
+        assert_eq!(fp_vis.weights_bytes, 14_096);
+        assert_eq!(fp_txt.weights_bytes, 10_000);
+
+        // M4: Qwen4-27B Dense slot scaling changes with ctx and short slots instead of hardcoding slot_256k_bytes.
+        let need_32k = qwen_or_flashnext_need_bytes(&dir, &fp_vis, &st_vis, &moe_vis, false, true, 2, 32_768, 0, 0, 0, 0);
+        let need_256k =
+            qwen_or_flashnext_need_bytes(&dir, &fp_vis, &st_vis, &moe_vis, false, true, 2, 262_144, 0, 0, 0, 0);
+        let need_524k =
+            qwen_or_flashnext_need_bytes(&dir, &fp_vis, &st_vis, &moe_vis, false, true, 2, 524_288, 0, 0, 0, 0);
+        let need_short =
+            qwen_or_flashnext_need_bytes(&dir, &fp_vis, &st_vis, &moe_vis, false, true, 2, 262_144, 1, 32_768, 0, 0);
+        assert!(need_32k < need_short && need_short < need_256k && need_256k < need_524k);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

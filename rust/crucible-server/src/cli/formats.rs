@@ -1895,8 +1895,11 @@ pub fn generation_defaults(checkpoint: &Path) -> Result<Vec<(String, Num)>, PyEr
 // ---- vision (the start facts) ----
 pub const VISION_MAX_IMAGES: i64 = 256;
 pub const VISION_MAX_IMAGE_BYTES: i64 = 16 << 20;
+pub const TEXT_BODY_MIB_FLOOR: i64 = 16;
 pub const VISION_BODY_MIB: i64 = 256;
 pub const VISION_BODY_MIB_MAX: i64 = 1024;
+pub const VISION_DEGRADED_NOTE: &str =
+    "crucible: vision off (UMA memory cannot fit the vision tower); serving text-only. Use --no-vision to skip this check.";
 pub const QWEN_MAX_PIXELS: i64 = 2560 * 1440;
 pub const HY4_MAX_PIXELS: i64 = 2048 * 2048;
 pub const HY4_TOWER_MISSING: &str = "the engine does not run the Hy4-flash vision tower yet";
@@ -1910,6 +1913,9 @@ engine does not compare them";
 pub fn tower_fault(checkpoint: &Path) -> Option<&'static str> {
     if is_hy4(checkpoint) {
         return Some(HY4_TOWER_MISSING);
+    }
+    if is_inkling2(checkpoint) {
+        return Some(crate::vision::INKLING2_TOWER_MISSING);
     }
     if is_deepseekv41(checkpoint) {
         return match deepseekv41_config(checkpoint) {
@@ -1941,6 +1947,69 @@ pub fn tower_fault(checkpoint: &Path) -> Option<&'static str> {
     }
     (has("model.visual.blocks.0.attn.qkv.weight") && !has("model.visual.blocks.0.attn.q_proj.trellis"))
         .then_some(TOWER_MISSING)
+}
+
+/// Inspect `model.safetensors.index.json` (`weight_map`) or single-shard `model.safetensors` header.
+/// Returns `Some(true)` if any key in `keys` is present, `Some(false)` if a weight map or header exists
+/// without any matching key, or `None` when neither shard inventory is present.
+fn checkpoint_has_any_tensor(checkpoint: &Path, keys: &[&str]) -> Option<bool> {
+    if let Ok(Value::Dict(index)) = read_json(&checkpoint.join("model.safetensors.index.json")) {
+        if let Some(Value::Dict(wm)) = index.get("weight_map") {
+            return Some(keys.iter().any(|k| wm.contains_key(*k)));
+        }
+    }
+    if let Some((_, header)) = super::mtp_fetch::read_safetensors_header(&checkpoint.join("model.safetensors")) {
+        if let Some(map) = header.as_dict() {
+            return Some(keys.iter().any(|k| map.contains_key(*k)));
+        }
+    }
+    None
+}
+
+/// True when `checkpoint` has a probed runnable vision tower for its detected family.
+/// Used by automatic vision-by-default resolution when neither `--vision` nor `--no-vision` is passed.
+pub fn has_runnable_vision_tower(checkpoint: &Path) -> bool {
+    if !checkpoint.is_dir() || is_hy4(checkpoint) || is_inkling2(checkpoint) {
+        return false;
+    }
+    if super::nemochonk::is_nano(checkpoint) {
+        return true;
+    }
+    if is_deepseekv41(checkpoint) {
+        if !deepseekv41_config(checkpoint).is_ok_and(|cfg| cfg.has_vision) {
+            return false;
+        }
+        return checkpoint_has_any_tensor(
+            checkpoint,
+            &["vision.patch_embed.proj.weight", "model.vision.patch_embed.proj.weight"],
+        )
+        .unwrap_or(true);
+    }
+    if is_glm5next(checkpoint) {
+        if !glm5next_config(checkpoint).is_ok_and(|cfg| cfg.vision.is_some()) {
+            return false;
+        }
+        return checkpoint_has_any_tensor(checkpoint, &["model.visual.patch_embed.proj.weight"]).unwrap_or(true);
+    }
+    if tower_fault(checkpoint).is_some() {
+        return false;
+    }
+    if checkpoint.join("vision_k6.safetensors").is_file() {
+        return true;
+    }
+    if let Ok(Value::Dict(index)) = read_json(&checkpoint.join("model.safetensors.index.json")) {
+        if let Some(Value::Dict(wm)) = index.get("weight_map") {
+            return wm.contains_key("model.visual.patch_embed.proj.weight")
+                && wm.contains_key("model.visual.blocks.0.attn.q_proj.trellis");
+        }
+    }
+    if let Some((_, header)) = super::mtp_fetch::read_safetensors_header(&checkpoint.join("model.safetensors")) {
+        if let Some(map) = header.as_dict() {
+            return map.contains_key("model.visual.patch_embed.proj.weight")
+                && map.contains_key("model.visual.blocks.0.attn.q_proj.trellis");
+        }
+    }
+    false
 }
 
 /// http.context_body_mib: the smallest whole MiB that holds 16 bytes for each context token (at least 1).
@@ -2060,5 +2129,165 @@ mod tests {
             (context_body_mib(262144), context_body_mib(32768), context_body_mib(524288), context_body_mib(1)),
             (4, 1, 8, 1)
         );
+    }
+
+    #[test]
+    fn has_runnable_vision_tower_covers_all_families_and_faults() {
+        // 1. Qwen4 MoE: text-only, HF BF16 fault, embedded EXL3, and vision_k6 sidecar.
+        let q4 = folder("vis-q4");
+        std::fs::write(q4.join("config.json"), r#"{"model_type":"qwen4_moe","hidden_size":2048}"#).unwrap();
+        assert!(!has_runnable_vision_tower(&q4));
+        std::fs::write(
+            q4.join("model.safetensors.index.json"),
+            r#"{"weight_map":{"model.visual.blocks.0.attn.qkv.weight":"s.safetensors"}}"#,
+        )
+        .unwrap();
+        assert!(!has_runnable_vision_tower(&q4));
+        assert_eq!(tower_fault(&q4), Some(TOWER_MISSING));
+        std::fs::write(
+            q4.join("model.safetensors.index.json"),
+            r#"{"weight_map":{"model.visual.patch_embed.proj.weight":"s.safetensors","model.visual.blocks.0.attn.q_proj.trellis":"s.safetensors"}}"#,
+        )
+        .unwrap();
+        assert!(has_runnable_vision_tower(&q4));
+        assert_eq!(tower_fault(&q4), None);
+
+        // 2. Flash-Next with vision_k6.safetensors sidecar.
+        let fn_dir = folder("vis-fn");
+        std::fs::write(fn_dir.join("config.json"), r#"{"model_type":"qwen4_exp","hidden_size":2560}"#).unwrap();
+        assert!(!has_runnable_vision_tower(&fn_dir));
+        std::fs::write(fn_dir.join("vision_k6.safetensors"), b"tower").unwrap();
+        assert!(has_runnable_vision_tower(&fn_dir));
+        assert_eq!(tower_fault(&fn_dir), None);
+
+        // 3. GLM-5.3-Flash: with vs without vision_config.
+        let glm = folder("vis-glm");
+        std::fs::write(glm.join("config.json"), r#"{"model_type":"glm5_next"}"#).unwrap();
+        assert!(!has_runnable_vision_tower(&glm));
+        assert_eq!(tower_fault(&glm), Some(crate::vision::GLM5NEXT_TOWER_MISSING));
+        std::fs::write(
+            glm.join("config.json"),
+            r#"{"model_type":"glm5_next","vision_config":{"model_type":"glm5_next_vision","depth":24,"hidden_size":1024,"intermediate_size":4096,"num_heads":16,"image_size":448,"in_channels":3,"patch_size":14,"temporal_patch_size":2,"spatial_merge_size":2,"out_hidden_size":4096,"projection_intermediate_size":10240,"hidden_act":"silu"}}"#,
+        )
+        .unwrap();
+        assert!(has_runnable_vision_tower(&glm));
+        assert_eq!(tower_fault(&glm), None);
+
+        // 4. DeepSeek-V4.1-Flash: with vs without vision_config.
+        let dsv = folder("vis-dsv");
+        std::fs::write(dsv.join("config.json"), r#"{"model_type":"deepseek_v41"}"#).unwrap();
+        assert!(!has_runnable_vision_tower(&dsv));
+        assert_eq!(tower_fault(&dsv), Some(crate::vision::DEEPSEEKV41_TOWER_MISSING));
+        std::fs::write(dsv.join("config.json"), r#"{"model_type":"deepseek_v41","vision_config":{}}"#).unwrap();
+        assert!(has_runnable_vision_tower(&dsv));
+        assert_eq!(tower_fault(&dsv), None);
+
+        // 5. NemoChonk Nano Preview: always has runnable Pixtral vision tower.
+        let nemo = folder("vis-nemo");
+        std::fs::write(nemo.join("tekken.json"), "{}").unwrap();
+        std::fs::write(
+            nemo.join("params.json"),
+            r#"{"dim":3072,"n_layers":72,"vocab_size":262144,"gdp":{"num_householder":3},"converted":{"PackMxfp4RoutedExperts":true},"moe":{"num_experts":512}}"#,
+        )
+        .unwrap();
+        assert!(has_runnable_vision_tower(&nemo));
+        assert_eq!(tower_fault(&nemo), None);
+
+        // 6. Inkling 2 Mini and Hy4: text-only, fail closed on explicit --vision.
+        let ink = folder("vis-ink");
+        std::fs::write(ink.join("config.json"), r#"{"model_type":"inkling2_loop"}"#).unwrap();
+        assert!(!has_runnable_vision_tower(&ink));
+        assert_eq!(tower_fault(&ink), Some(crate::vision::INKLING2_TOWER_MISSING));
+        assert_eq!(crate::vision::tower_fault(&ink), Some(crate::vision::INKLING2_TOWER_MISSING));
+
+        let hy = folder("vis-hy4");
+        std::fs::write(hy.join("config.json"), r#"{"model_type":"hy_v4_flash"}"#).unwrap();
+        assert!(!has_runnable_vision_tower(&hy));
+        assert_eq!(tower_fault(&hy), Some(HY4_TOWER_MISSING));
+
+        for d in [q4, fn_dir, glm, dsv, nemo, ink, hy] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+
+    #[test]
+    fn has_runnable_vision_tower_verifies_glm_and_deepseek_tensor_keys_when_index_or_shard_present() {
+        let write_single_shard = |path: &Path, keys: &[&str]| {
+            let entries: Vec<String> = keys
+                .iter()
+                .map(|k| format!("\"{k}\":{{\"dtype\":\"BF16\",\"shape\":[1],\"data_offsets\":[0,2]}}"))
+                .collect();
+            let hdr = format!("{{{}}}", entries.join(","));
+            let mut blob = Vec::new();
+            blob.extend_from_slice(&(hdr.len() as u64).to_le_bytes());
+            blob.extend_from_slice(hdr.as_bytes());
+            blob.extend_from_slice(&[0u8; 2]);
+            std::fs::write(path, blob).unwrap();
+        };
+
+        // 1. DeepSeek-V4.1 text-only pack that kept stock vision_config in config.json.
+        let dsv = folder("m3-dsv-idx");
+        std::fs::write(dsv.join("config.json"), r#"{"model_type":"deepseek_v41","vision_config":{}}"#).unwrap();
+        std::fs::write(
+            dsv.join("model.safetensors.index.json"),
+            r#"{"weight_map":{"model.embed_tokens.weight":"s1.safetensors"}}"#,
+        )
+        .unwrap();
+        assert!(!has_runnable_vision_tower(&dsv));
+        std::fs::write(
+            dsv.join("model.safetensors.index.json"),
+            r#"{"weight_map":{"model.embed_tokens.weight":"s1.safetensors","vision.patch_embed.proj.weight":"s2.safetensors"}}"#,
+        )
+        .unwrap();
+        assert!(has_runnable_vision_tower(&dsv));
+        std::fs::write(
+            dsv.join("model.safetensors.index.json"),
+            r#"{"weight_map":{"model.embed_tokens.weight":"s1.safetensors","model.vision.patch_embed.proj.weight":"s2.safetensors"}}"#,
+        )
+        .unwrap();
+        assert!(has_runnable_vision_tower(&dsv));
+
+        // Single-shard DeepSeek-V4.1 model.safetensors without vs with vision key.
+        let dsv_single = folder("m3-dsv-single");
+        std::fs::write(dsv_single.join("config.json"), r#"{"model_type":"deepseek_v41","vision_config":{}}"#).unwrap();
+        write_single_shard(&dsv_single.join("model.safetensors"), &["model.embed_tokens.weight"]);
+        assert!(!has_runnable_vision_tower(&dsv_single));
+        write_single_shard(
+            &dsv_single.join("model.safetensors"),
+            &["model.embed_tokens.weight", "vision.patch_embed.proj.weight"],
+        );
+        assert!(has_runnable_vision_tower(&dsv_single));
+
+        // 2. GLM-5.3-Flash text-only pack that kept stock vision_config in config.json.
+        let glm = folder("m3-glm-idx");
+        let glm_cfg = r#"{"model_type":"glm5_next","vision_config":{"model_type":"glm5_next_vision","depth":24,"hidden_size":1024,"intermediate_size":4096,"num_heads":16,"image_size":448,"in_channels":3,"patch_size":14,"temporal_patch_size":2,"spatial_merge_size":2,"out_hidden_size":4096,"projection_intermediate_size":10240,"hidden_act":"silu"}}"#;
+        std::fs::write(glm.join("config.json"), glm_cfg).unwrap();
+        std::fs::write(
+            glm.join("model.safetensors.index.json"),
+            r#"{"weight_map":{"model.embed_tokens.weight":"s1.safetensors"}}"#,
+        )
+        .unwrap();
+        assert!(!has_runnable_vision_tower(&glm));
+        std::fs::write(
+            glm.join("model.safetensors.index.json"),
+            r#"{"weight_map":{"model.embed_tokens.weight":"s1.safetensors","model.visual.patch_embed.proj.weight":"s2.safetensors"}}"#,
+        )
+        .unwrap();
+        assert!(has_runnable_vision_tower(&glm));
+
+        // Single-shard GLM-5.3 model.safetensors without vs with vision key.
+        let glm_single = folder("m3-glm-single");
+        std::fs::write(glm_single.join("config.json"), glm_cfg).unwrap();
+        write_single_shard(&glm_single.join("model.safetensors"), &["model.embed_tokens.weight"]);
+        assert!(!has_runnable_vision_tower(&glm_single));
+        write_single_shard(
+            &glm_single.join("model.safetensors"),
+            &["model.embed_tokens.weight", "model.visual.patch_embed.proj.weight"],
+        );
+        assert!(has_runnable_vision_tower(&glm_single));
+
+        for d in [dsv, dsv_single, glm, glm_single] {
+            let _ = std::fs::remove_dir_all(d);
+        }
     }
 }

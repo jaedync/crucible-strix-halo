@@ -87,7 +87,7 @@ Every byte below is verified directly from the safetensors headers of `model-000
 | **Subtotal: Text backbone (no DSpark, no vision)** | **187,376** | **118,815,227,232** | **110.655** | Default min |
 | DSpark MTP layers (`mtp.0..2` + `main_proj` + `markov_head` + `confidence_head`) | 4,836 | 3,967,322,432 | 3.695 | Optional (`--mtp-window`) |
 | **Subtotal: Text + DSpark (no vision)** | **192,212** | **122,782,549,664** | **114.350** | Recommended default |
-| Vision tower + aligner (`vision.*`, `aligner.*`, `image_*`) | 1,200 | 936,917,896 | 0.873 | Optional (`--vision`) |
+| Vision tower + aligner (`vision.*`, `aligner.*`, `image_*`) | 1,200 | 936,917,896 | 0.873 | Default on (`--no-vision` opts out) |
 | **Total GPU shards (all 18 files)** | **193,412** | **123,719,467,560** | **115.223** | Full multimodal |
 
 ### 2.2 NVMe-Streamed Engram Table (`ngram_embedding.safetensors`)

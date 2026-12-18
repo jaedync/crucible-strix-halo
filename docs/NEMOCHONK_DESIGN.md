@@ -32,8 +32,9 @@ The complete name and shape specification is executable: [schema.h](../engine/mo
 The loader checks each name, type, dimension and byte interval. The index cannot select other filenames.
 The server and direct plugin both require the pinned `params.json` bytes. Changing the MTP norm strategy changes inference without changing any tensor shape.
 Each data block starts at byte `8 + header_length`. The transfer buffer holds at most 64 MiB.
-The loader opens one shard at a time. In text-only mode it checks the vision tensors and skips their payloads.
-With `--vision`, the loader reads the `3,339,231,232`-byte BF16 vision tower and reserves a `528 MiB` GPU scratch arena.
+The loader opens one shard at a time. With `--no-vision`, it checks the vision tensors and skips their payloads.
+By default, `crucible serve` loads the `3,339,231,232`-byte BF16 vision tower and reserves a `528 MiB` GPU scratch arena.
+When UMA memory cannot fit the tower, automatic startup disables vision with a one-line notice and serves text-only. Pass `--vision` to require vision or `--no-vision` to reclaim RAM.
 It injects projected `[N_img, 3072]` embeddings at `[IMG]` (`10`) positions before the three residual embedding copies. The plugin ABI stays at v1.
 
 The 72 symbols in `hybrid_layer_pattern` describe 40 mixers and 32 feed-forward operations.
@@ -233,7 +234,7 @@ End a complete assistant turn with EOS 2. Reserve 10/12/13 for `[IMG]`, `[IMG_BR
 
 ## Vision
 
-Start `crucible serve` with `--vision` to load the 30-layer Pixtral vision tower (`hidden=2048`, 16 heads, `intermediate=6144` SwiGLU, `patch=14`, `max_image_size=1540`, `spatial_merge_size=2`).
+`crucible serve` loads the 30-layer Pixtral vision tower by default (`hidden=2048`, 16 heads, `intermediate=6144` SwiGLU, `patch=14`, `max_image_size=1540`, `spatial_merge_size=2`). Pass `--no-vision` to skip the tower and save `3.63 GiB` of UMA memory. `--vision` remains accepted as an explicit requirement.
 The tower uses 2D interleaved RoPE (`theta=10000`), `ln_pre` and `pre_mm_projector_norm` RMSNorm (`eps=1e-5`), a channel-major `2x2` `patch_merger`, and a 2-layer GELU-tanh `vision_language_adapter`.
 Each image resizes to `(h_tok * 28, w_tok * 28)` with `1 <= h_tok, w_tok <= 55`.
 In the prompt, the image expands as `([10] * w_tok + [12]) * h_tok`, and the final `12` becomes `13`.
@@ -255,7 +256,7 @@ For one stream with capacity C, reserve these bytes:
 | MTP KV and index | (1024 + 128 + 4) × C |
 | Reusable DSA workspace | 262,144 + 4 × C |
 | Fixed allowance for workspace, GDP bank, and snapshot bank (`1,280 MiB`) | 1,342,177,280 |
-| Vision tower and scratch arena (`--vision` only: `3,339,231,232` + `528 MiB`) | 3,892,879,360 |
+| Vision tower and scratch arena (default on; omit with `--no-vision`: `3,339,231,232` + `528 MiB`) | 3,892,879,360 |
 | Host snapshot prefix cache (default `--conversation-cache-mib 2048`) | 2,147,483,648 |
 
 Each live GDP bank uses 31,653,888 bytes. Eight rollback positions use 212.625 MiB per slot, including the shared history rows.
@@ -272,8 +273,8 @@ For N slots, add these allowances to the base:
 
 At 1,048,576 positions in one slot, the base reservation before shared buffers, suffix index, host cache, and reserve is:
 
-- Default text (`CRUCIBLE_EXACT=0`): `60,785,914,560` bytes (`64,678,793,920` bytes with `--vision`).
-- Exact text (`CRUCIBLE_EXACT=1`): `68,040,439,040` bytes (`71,933,318,400` bytes with `--vision`).
+- Default packed (`CRUCIBLE_EXACT=0`): `64,678,793,920` bytes with vision enabled (`60,785,914,560` bytes with `--no-vision`).
+- Exact weights (`CRUCIBLE_EXACT=1`): `71,933,318,400` bytes with vision enabled (`68,040,439,040` bytes with `--no-vision`).
 
 The host cache has one budget for all slots. Admission checks both host and device memory before it allocates the extra slots.
 These are reservations, not measured free memory.

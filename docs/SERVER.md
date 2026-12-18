@@ -106,11 +106,13 @@ The load counts are snapshots. They exclude HTTP connections that still send or 
 If the engine stops, the server returns HTTP 503. Memory fitting (`--fit`) can reduce the requested slot count and `--ctx`.
 
 The start-time check keeps a reserve free: 9,216 MiB by default (8 GiB for the OS, 512 MiB for the engine plans and
-512 MiB for the server). `--admission-reserve-mib N` (1,024 to 1,048,576, batched server only) sets another value, and
-the engine prints it at start as `admission reserve: N MiB (...)`. A low value leaves less memory for the OS. On a
+512 MiB for the server). `--memory-reserve-gib N` (1 to 128 GiB, batched server only) sets both the admission reserve
+and the conversation cache host reserve in one option. `--admission-reserve-mib N` (1,024 to 1,048,576, batched server
+only) and `--host-reserve-mib N` (1,024 to 131,072) override each reserve individually, and the engine prints the
+admission reserve at start as `admission reserve: N MiB (...)`. A low value leaves less memory for the OS. On a
 unified-memory host the GPU uses the same memory, so use a low value only on a machine that runs little else.
-The conversation cache saves keep their own reserve, `--host-reserve-mib` (8,192 MiB by default). A low admission
-reserve can admit a cache that the saves cannot fill: to fill it, lower `--host-reserve-mib` too.
+A low admission reserve can admit a cache that the saves cannot fill: use `--memory-reserve-gib` or lower
+`--host-reserve-mib` too.
 Use `/v1/completions` with a `prompt` string for plain text.
 A completion can return the log-probabilities of its one next token. Set `logprobs` to true or `top_logprobs` to an
 integer from 0 to 20, with `max_tokens` 1, `temperature` 0 and `stream` false. The reply has `token_id`, `logprob` and
@@ -231,7 +233,7 @@ The request body is an Anthropic Messages body. `rust/crucible-server/src/anthro
 | Anthropic field | Chat request |
 |---|---|
 | `system` (text or text blocks), or a `system` message | the first `system` message (blocks become text parts) |
-| user `text` and `image` blocks, or string content | one `user` message; an image needs `--vision`, as in chat |
+| user `text` and `image` blocks, or string content | one `user` message; images work by default when vision is active |
 | user `tool_result` blocks | one `tool` message each, before the user's text, with `tool_call_id` = `tool_use_id`; text blocks are joined; `is_error: true` adds the text `Error: ` at the start |
 | assistant `text` blocks | `content` (joined) |
 | assistant `thinking` blocks | `reasoning_content` (joined); `redacted_thinking` is ignored |
@@ -470,7 +472,7 @@ The template replays assistant `reasoning_content` inside `<think>` for every tu
 The server renders the checkpoint's real chat template.
 It accepts system, user, assistant, and tool messages.
 It also accepts text content blocks, assistant `reasoning_content` (or `reasoning`, its alias), and assistant `tool_calls`.
-With `--vision`, it also accepts image content parts. See [Image input](#image-input).
+When vision is active (enabled by default for multimodal checkpoints), it also accepts image content parts. See [Image input](#image-input).
 It rejects video, unsupported sampling controls, and unknown fields. By default (`--lenient-fields on`), it ignores an
 allow-list of fields that cannot change the tokens and refuses all other unknown fields (see `docs/OPENAI_CLIENTS.md`,
 "Lenient request fields"). `--lenient-fields off` (or `CRUCIBLE_LENIENT_FIELDS=0`) refuses every unknown field.
@@ -490,8 +492,8 @@ A YaRN server (`--ctx` above 262144, or `CRUCIBLE_ROPE_MODE=auto:2|auto:4`) has 
 - The server lowers the `max_tokens` of a plain request to the plain limit (prompt + `max_tokens` - 1 = 262144).
 - A reply that reaches that limit ends with `finish_reason` `length`. The next request of the conversation runs YaRN.
 - A `crucible_rope` stderr line counts each clamp, each cut (a clamped reply that reached its limit) and each crossing.
-The default body limit holds 16 bytes for each `--ctx` token, at least 1 MiB (HTTP 413 above it): 1 MiB at 32768,
-4 MiB at 262144 and 8 MiB at 524288. `--max-body-mib N` sets N MiB (at most 64, or 1024 with `--vision`).
+The default body limit is 256 MiB when vision is active (`--max-body-mib` accepts 1 to 1024 MiB).
+For text-only servers, the default body limit is at least 16 MiB and scales at 16 bytes per `--ctx` token up to 64 MiB (`--max-body-mib` accepts 1 to 64 MiB; HTTP 413 above it).
 
 Without `--streams`, the server uses the batch worker with one stream (`--streams 1`).
 It processes one request at a time. The remaining requests wait in a queue.
@@ -632,9 +634,14 @@ The `think_moe_end` prefix length excludes the closing token. The worker uses th
 
 ## Image input
 
-Start the server with `--vision` to load the vision tower (about 0.3 GB).
-Without `--vision`, a request with an image part gets HTTP 400 with a message that names the flag.
-`--vision` also raises the default body limit to at least 256 MiB (`--max-body-mib` allows up to 1024 with `--vision`).
+Vision is enabled by default for multimodal checkpoints that have a runnable vision tower and fit in UMA memory.
+This covers Qwen4, Flash-Next, GLM-5.3-Flash, DeepSeek-V4.1-Flash, and Mistral 5 Nano.
+Text-only checkpoints such as Inkling-2-Mini and Hy4-flash start silently in text-only mode.
+If UMA memory cannot fit the vision tower during automatic startup, the server logs one line and degrades to text-only mode.
+Use `--no-vision` to disable image input and reclaim RAM.
+Use `--vision` to require image input and fail at startup if the checkpoint lacks a runnable vision tower or cannot fit in memory.
+When the server runs without vision, a request with an image part returns HTTP 400.
+Active vision sets the default request body limit to 256 MiB (`--max-body-mib` accepts up to 1024 MiB).
 
 Send each image as an OpenAI `image_url` part with a base64 `data:` URL:
 
@@ -661,7 +668,7 @@ Send each image as an OpenAI `image_url` part with a base64 `data:` URL:
   or above four times the maximum pixel count before the resize.
 - The conversation cache keys each image by a SHA-256 of its resized pixels.
   Two different images never share a cache entry. A cached image is not encoded again.
-- Text-only requests give the same tokens with and without `--vision`.
+- Text-only requests give the same tokens with vision on or off (`--no-vision`).
 - Video parts are not supported.
 
 ## Tool calls

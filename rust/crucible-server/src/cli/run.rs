@@ -282,6 +282,10 @@ fn hy4_start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Family, Ear
         let meminfo = std::fs::read_to_string("/proc/meminfo").map_err(|e| m.error(&format!("/proc/meminfo: {e}")))?;
         let host = super::nemochonk::host_from_meminfo(&meminfo).map_err(|msg| m.error(&msg))?;
         let layout = super::nemochonk::preflight(&ckpt, args, &host).map_err(|msg| m.error(&msg))?;
+        if layout.vision_degraded {
+            m.say(formats::VISION_DEGRADED_NOTE);
+        }
+        args.set("vision", Arg::Bool(layout.vision));
         args.set("host_reserve_mib", Arg::Int(layout.reserve));
         if args.get("engine").is_none() {
             args.set("engine", Arg::Str(path_text(build.join("crucible-nemochonk"))));
@@ -441,6 +445,7 @@ fn hy4_start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Family, Ear
         ("--conversation-cache-mib", args.int("conversation_cache_mib").is_some_and(|v| v != 0)),
         ("--short-streams", args.int("short_streams").is_some_and(|v| v != 0)),
         ("--fit", set("fit")),
+        ("--memory-reserve-gib", set("memory_reserve_gib")),
         ("--admission-reserve-mib", set("admission_reserve_mib")),
         ("--prompt-cache-ram-margin-gib", set("prompt_cache_ram_margin_gib")),
         ("--draft-blocks", set("draft_blocks")),
@@ -538,7 +543,7 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
         args.set("conversation_cache_mib", Arg::Int(0));
         if !hy4 && !serial {
             args.set("conversation_cache_mib", Arg::Int(CONVERSATION_CACHE_MIB_DEFAULT));
-            if args.get("host_reserve_mib").is_none() {
+            if args.get("host_reserve_mib").is_none() && args.get("memory_reserve_gib").is_none() {
                 args.set("host_reserve_mib", Arg::Int(HOST_RESERVE_MIB_DEFAULT));
             }
         }
@@ -552,6 +557,7 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
         ("--interleave-min-rows", "interleave_min_rows"),
         ("--draft-capture", "draft_capture"),
         ("--draft-blocks", "draft_blocks"),
+        ("--memory-reserve-gib", "memory_reserve_gib"),
         ("--admission-reserve-mib", "admission_reserve_mib"),
         ("--prompt-cache-ram-margin-gib", "prompt_cache_ram_margin_gib"),
     ] {
@@ -703,11 +709,22 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
     {
         return Err(m.error("--short-streams needs 1..streams-1 slots (not with --serial) and --short-ctx below --ctx"));
     }
+    let memory_reserve_gib = args.int("memory_reserve_gib");
+    if memory_reserve_gib.is_some_and(|g| !(1..=128).contains(&g)) {
+        return Err(m.error("--memory-reserve-gib must be in [1,128] GiB"));
+    }
+    let memory_reserve_mib = memory_reserve_gib.map(|g| g * 1024);
     let mut host_reserve = args.int("host_reserve_mib");
     if host_reserve.is_some_and(|h| (conversation_cache_mib == 0 && family.model != ModelFamily::NemoChonk) || !(1024..=MAX_CONVERSATION_CACHE_MIB).contains(&h)) {
         return Err(m.error(&format!(
             "--host-reserve-mib needs --conversation-cache-mib and a value in [1024,{MAX_CONVERSATION_CACHE_MIB}]"
         )));
+    }
+    if host_reserve.is_none()
+        && memory_reserve_mib.is_some()
+        && (conversation_cache_mib != 0 || family.model == ModelFamily::NemoChonk)
+    {
+        host_reserve = memory_reserve_mib;
     }
     let prompt_cache_ram_margin_gib = args.int("prompt_cache_ram_margin_gib");
     if prompt_cache_ram_margin_gib
@@ -741,10 +758,20 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
             }
         }
     }
-    let admission = args.int("admission_reserve_mib");
+    let explicit_host_reserve = args.int("host_reserve_mib");
+    let explicit_admission_reserve = args.int("admission_reserve_mib");
+    let admission = explicit_admission_reserve.or(memory_reserve_mib);
     if admission.is_some_and(|a| !(1024..=1048576).contains(&a)) {
         return Err(m.error("--admission-reserve-mib must be in [1024,1048576] MiB"));
     }
+    let uma_reserve_override = match (explicit_host_reserve, explicit_admission_reserve, memory_reserve_mib) {
+        (Some(h), Some(a), _) => Some(h.max(a)),
+        (None, Some(a), _) => Some(a),
+        (Some(h), None, Some(mem)) => Some(h.max(mem)),
+        (Some(h), None, None) => Some(h),
+        (None, None, Some(mem)) => Some(mem),
+        (None, None, None) => None,
+    };
     if args.int("session_replay").is_some_and(|v| v != 0) && conversation_cache_mib == 0 {
         return Err(m.error("--session-replay needs --conversation-cache-mib"));
     }
@@ -791,7 +818,66 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
     if disk_gib.is_some_and(|g| state_dir.is_none() || !(1..=65536).contains(&g)) {
         return Err(m.error("--state-disk-gib needs --state-dir and a value in [1,65536]"));
     }
-    let vision_on = args.flag("vision");
+    let checkpoint = args.str("checkpoint").unwrap_or_default();
+    let vision_mode = options::VisionMode::from_args(args);
+    let mut vision_on = match vision_mode {
+        options::VisionMode::On => true,
+        options::VisionMode::Off => false,
+        options::VisionMode::Auto => formats::has_runnable_vision_tower(&m.fs(&checkpoint)),
+    };
+    if vision_on {
+        match m.s.tower_fault(&checkpoint) {
+            Ok(Some(fault)) => {
+                if vision_mode == options::VisionMode::On {
+                    return Err(m.error(&format!("--vision: {fault}")));
+                }
+                vision_on = false;
+            }
+            Ok(None) => {}
+            Err(raised) => return Err(Flow::Raise(raised)),
+        }
+    }
+    if vision_on && family.model != ModelFamily::NemoChonk {
+        if let Some(host) = m.s.host_memory() {
+            let ckpt_path = m.fs(&checkpoint);
+            let kv_dtype = args.str("kv_cache_dtype");
+            let moe_base = super::moe_fit::MoeFit::resolve(
+                args.int("moe_top_k"),
+                prefill,
+                args.str("dflash").is_some(),
+            );
+            let ple_host_active = m.s.env("CRUCIBLE_PLE_HOST").as_deref() == Some("1");
+            let check = super::uma_fit::ServeVisionCheck {
+                checkpoint: &ckpt_path,
+                host: &host,
+                mtp_window,
+                kv_cache_dtype: kv_dtype.as_deref(),
+                moe_base,
+                ple_host_active,
+                streams: if serial { 1 } else { streams.unwrap_or(1) },
+                ctx,
+                short_streams: if serial { 0 } else { short_streams },
+                short_ctx: if serial { 0 } else { short_ctx },
+                cache_mib: conversation_cache_mib,
+                reserve_override_mib: uma_reserve_override,
+            };
+            let vision_required =
+                vision_mode == options::VisionMode::On || options::vision_required_by_flags(args);
+            match super::uma_fit::check_serve_vision_uma(&check) {
+                super::uma_fit::VisionUmaOutcome::Fit => {}
+                super::uma_fit::VisionUmaOutcome::DegradeToText(msg) => {
+                    if vision_required {
+                        return Err(m.error(&msg));
+                    }
+                    vision_on = false;
+                    m.say(formats::VISION_DEGRADED_NOTE);
+                }
+                super::uma_fit::VisionUmaOutcome::Refuse(msg) => {
+                    return Err(m.error(&msg));
+                }
+            }
+        }
+    }
     let max_pixels = args.int("vision_max_pixels");
     if max_pixels.is_some_and(|p| !vision_on || !(65536..=4194304).contains(&p)) {
         return Err(m.error("--vision-max-pixels needs --vision and a value in [65536,4194304]"));
@@ -803,14 +889,8 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
             return Err(m.error(&format!("{flag} needs --vision and a value in [1,{high}]")));
         }
     }
-    let checkpoint = args.str("checkpoint").unwrap_or_default();
     let mut vision = None;
     if vision_on {
-        match m.s.tower_fault(&checkpoint) {
-            Ok(Some(fault)) => return Err(m.error(&format!("--vision: {fault}"))),
-            Ok(None) => {}
-            Err(raised) => return Err(Flow::Raise(raised)),
-        }
         let is_hy4 = formats::is_hy4(&m.fs(&checkpoint));
         let dsv_vision_pixels = if family.model == ModelFamily::DeepseekV41 {
             formats::deepseekv41_config(&m.fs(&checkpoint))
@@ -859,10 +939,9 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
         let tail = if vision_on { "" } else { " without --vision" };
         return Err(m.error(&format!("--max-body-mib must be in [1,{body_high}]{tail}")));
     }
-    // yarn-line: the default body holds a text prompt that fills --ctx.
-    let max_body_mib = max_body.unwrap_or_else(|| {
-        body_high.min((if vision_on { formats::VISION_BODY_MIB } else { 1 }).max(formats::context_body_mib(ctx)))
-    });
+    // Default body limit: 256 MiB when vision is active, or at least 16 MiB for text-only agentic payloads.
+    let body_floor = if vision_on { formats::VISION_BODY_MIB } else { formats::TEXT_BODY_MIB_FLOOR };
+    let max_body_mib = max_body.unwrap_or_else(|| body_high.min(body_floor.max(formats::context_body_mib(ctx))));
     let mut engine_options: Vec<String> = if vision_on { vec!["--vision".into(), "1".into()] } else { vec![] };
     if let Some(path) = args.str("pd_config") {
         if serial {
@@ -1834,5 +1913,523 @@ mod tests {
             let flow = main(&mut startup);
             assert!(matches!(flow, Flow::Exit(2)), "expected exit 2, got {flow:?}");
         }
+    }
+
+    struct SpyWatch;
+    impl super::super::sd_notify::WatchTarget for SpyWatch {
+        fn fatal(&self) -> Result<super::super::sd_notify::Fatal, super::super::sd_notify::Fault> {
+            Ok(super::super::sd_notify::Fatal { truthy: false, text: String::new(), is_str: false })
+        }
+        fn ping_op(&self) -> Result<bool, super::super::sd_notify::Fault> { Ok(false) }
+        fn awaiting(&self) -> Result<bool, super::super::sd_notify::Fault> { Ok(false) }
+        fn process_state(&self) -> Result<Option<String>, super::super::sd_notify::Fault> { Ok(None) }
+        fn last_event_at(&self) -> Result<f64, super::super::sd_notify::Fault> { Ok(0.0) }
+        fn session_counts(&self) -> Result<(String, String), super::super::sd_notify::Fault> {
+            Ok(("0".into(), "1".into()))
+        }
+        fn exit_code(&self, _seconds: f64) -> Option<i64> { None }
+        fn server_port(&self) -> Option<String> { Some("8790".into()) }
+        fn http_alive_at(&self) -> Result<Option<f64>, super::super::sd_notify::Fault> { Ok(None) }
+        fn shutdown(&self) -> Result<(), super::super::sd_notify::Fault> { Ok(()) }
+    }
+
+    struct SpyStartup {
+        argv: Vec<String>,
+        stderr: String,
+        engine_options: Vec<String>,
+        vision_family: Option<String>,
+        vision_max_pixels: Option<i64>,
+        service_has_vision: Option<bool>,
+        service_max_body_mib: Option<i64>,
+        host_memory: Option<super::super::uma_fit::HostMemory>,
+    }
+
+    impl SpyStartup {
+        fn new(argv: Vec<String>) -> Self {
+            Self {
+                argv,
+                stderr: String::new(),
+                engine_options: Vec::new(),
+                vision_family: None,
+                vision_max_pixels: None,
+                service_has_vision: None,
+                service_max_body_mib: None,
+                host_memory: None,
+            }
+        }
+
+        fn with_host_memory(mut self, host: super::super::uma_fit::HostMemory) -> Self {
+            self.host_memory = Some(host);
+            self
+        }
+    }
+
+    impl Startup for SpyStartup {
+        type Obj = &'static str;
+        fn argv(&self) -> Vec<String> { self.argv.clone() }
+        fn prog(&self) -> String { "crucible serve".into() }
+        fn columns(&self) -> usize { 80 }
+        fn pid(&self) -> i64 { 1 }
+        fn cwd(&self) -> PathBuf { std::env::temp_dir() }
+        fn uid(&self) -> u32 { 1000 }
+        fn root(&self) -> PathBuf { std::env::temp_dir() }
+        fn env(&self, _name: &str) -> Option<String> { None }
+        fn env_pop(&mut self, _name: &str) -> Option<String> { None }
+        fn env_set(&mut self, _name: &str, _value: &str) {}
+        fn write(&mut self, _stream: Stream, text: &str) { self.stderr.push_str(text); }
+        fn log(&self) -> super::super::sd_notify::LogFn { Arc::new(|_| {}) }
+        fn host_memory(&self) -> Option<super::super::uma_fit::HostMemory> { self.host_memory.clone() }
+        fn container_markers(&mut self) -> Vec<String> { vec![] }
+        fn tower_fault(&mut self, checkpoint: &str) -> R<Option<String>> {
+            Ok(formats::tower_fault(Path::new(checkpoint)).map(str::to_string))
+        }
+        fn set_log_engine_text(&mut self, _on: bool) -> R<()> { Ok(()) }
+        fn install_stop(&mut self) -> R<Self::Obj> { Ok("stop") }
+        fn restore_stop(&mut self, _old: &Self::Obj) -> R<()> { Ok(()) }
+        fn draft_capture(&mut self, _call: Call<Self::Obj>) -> R<Self::Obj> { Ok("cap") }
+        fn capture_mode(&mut self, _capture: &Self::Obj) -> R<String> { Ok("counts".into()) }
+        fn tokenizer(&mut self, _call: Call<Self::Obj>) -> R<Self::Obj> { Ok("tok") }
+        fn serial_backend(&mut self, call: Call<Self::Obj>) -> R<Self::Obj> { self.batched_backend(call) }
+        fn batched_backend(&mut self, call: Call<Self::Obj>) -> R<Self::Obj> {
+            if let Some(A::Tuple(items)) = call.get("engine_options") {
+                self.engine_options = items
+                    .iter()
+                    .filter_map(|a| match a {
+                        A::V(Value::Str(s)) => Some(s.clone()),
+                        _ => None,
+                    })
+                    .collect();
+            }
+            Ok("backend")
+        }
+        fn set_attr(&mut self, _obj: &Self::Obj, _name: &str, _value: Value) -> R<()> { Ok(()) }
+        fn vision_settings(&mut self, call: Call<Self::Obj>, family: &str) -> R<Self::Obj> {
+            self.vision_family = Some(family.to_string());
+            if let Some(A::V(Value::Int(p))) = call.get("max_pixels") {
+                self.vision_max_pixels = Some(*p);
+            }
+            Ok("vision")
+        }
+        fn server_defaults(&mut self, _defaults: &PyDefaults) -> R<Self::Obj> { Ok("defaults") }
+        fn key_gate(&mut self, _digest: [u8; 32]) -> R<Self::Obj> { Ok("gate") }
+        fn service(&mut self, call: Call<Self::Obj>) -> R<Self::Obj> {
+            self.service_has_vision = Some(matches!(call.get("vision"), Some(A::Obj("vision"))));
+            if let Some(A::V(Value::Int(b))) = call.get("max_body_mib") {
+                self.service_max_body_mib = Some(*b);
+            }
+            Ok("service")
+        }
+        fn handler_for(&mut self, _service: &Self::Obj) -> R<Self::Obj> { Ok("handler") }
+        fn bind_server(&mut self, _host: Ip, _port: i64, _handler: &Self::Obj) -> R<Self::Obj> { Ok("server") }
+        fn backend_fit(&mut self, _backend: &Self::Obj) -> R<Option<memory_fit::MemoryFit>> { Ok(None) }
+        fn memory_holders_now(&mut self, _backend: &Self::Obj) -> R<Option<Vec<memory_fit::Holder>>> { Ok(None) }
+        fn session_facts(&mut self, _backend: &Self::Obj) -> R<(Option<i64>, Option<i64>)> { Ok((None, None)) }
+        fn update_check(&mut self, _version: &str, _label: &str, _disabled: bool) -> R<()> { Ok(()) }
+        fn watch_target(&mut self, _backend: &Self::Obj, _server: &Self::Obj) -> Arc<dyn super::super::sd_notify::WatchTarget> {
+            Arc::new(SpyWatch)
+        }
+        fn serve_forever(&mut self, _server: &Self::Obj) -> R<()> { Ok(()) }
+        fn server_close(&mut self, _server: &Self::Obj) -> R<()> { Ok(()) }
+        fn close(&mut self, _obj: &Self::Obj) -> R<()> { Ok(()) }
+    }
+
+    #[test]
+    fn vision_default_on_no_vision_opt_out_and_body_floor_across_families() {
+        // 1. Qwen4 MoE with vision_k6.safetensors: vision auto-enabled, 256 MiB body limit; --no-vision -> 16 MiB floor.
+        let q4 = Scratch::new("spy-q4-vis");
+        std::fs::write(q4.0.join("config.json"), r#"{"model_type":"qwen4_moe","hidden_size":2048}"#).unwrap();
+        std::fs::write(q4.0.join("vision_k6.safetensors"), b"tower").unwrap();
+        let q4_s = q4.0.to_string_lossy().into_owned();
+
+        let mut spy_auto = SpyStartup::new(vec!["crucible".into(), q4_s.clone(), "--no-update-check".into()]);
+        assert_eq!(main(&mut spy_auto), Flow::Return(0));
+        assert!(spy_auto.engine_options.windows(2).any(|w| w == ["--vision", "1"]), "{:?}", spy_auto.engine_options);
+        assert_eq!(spy_auto.vision_family.as_deref(), Some("qwen"));
+        assert_eq!(spy_auto.service_has_vision, Some(true));
+        assert_eq!(spy_auto.service_max_body_mib, Some(256));
+
+        // Explicit --vision remains a valid flag with identical behavior.
+        let mut spy_explicit =
+            SpyStartup::new(vec!["crucible".into(), q4_s.clone(), "--vision".into(), "--no-update-check".into()]);
+        assert_eq!(main(&mut spy_explicit), Flow::Return(0));
+        assert_eq!(spy_explicit.service_has_vision, Some(true));
+        assert_eq!(spy_explicit.service_max_body_mib, Some(256));
+
+        // Auto-vision accepts --vision-max-pixels without explicit --vision.
+        let mut spy_px = SpyStartup::new(vec![
+            "crucible".into(),
+            q4_s.clone(),
+            "--vision-max-pixels".into(),
+            "1000000".into(),
+            "--no-update-check".into(),
+        ]);
+        assert_eq!(main(&mut spy_px), Flow::Return(0));
+        assert_eq!(spy_px.vision_max_pixels, Some(1_000_000));
+
+        // --no-vision opts out cleanly and sets the text-only body floor to 16 MiB.
+        let mut spy_off = SpyStartup::new(vec![
+            "crucible".into(),
+            q4_s.clone(),
+            "--no-vision".into(),
+            "--ctx".into(),
+            "32768".into(),
+            "--no-update-check".into(),
+        ]);
+        assert_eq!(main(&mut spy_off), Flow::Return(0));
+        assert!(!spy_off.engine_options.iter().any(|s| s == "--vision"), "{:?}", spy_off.engine_options);
+        assert_eq!(spy_off.service_has_vision, Some(false));
+        assert_eq!(spy_off.service_max_body_mib, Some(16));
+
+        // --no-vision rejects --vision-max-pixels and --max-body-mib > 64.
+        let mut spy_bad_px = SpyStartup::new(vec![
+            "crucible".into(),
+            q4_s.clone(),
+            "--no-vision".into(),
+            "--vision-max-pixels".into(),
+            "1000000".into(),
+        ]);
+        assert_eq!(main(&mut spy_bad_px), Flow::Exit(2));
+        let mut spy_bad_body = SpyStartup::new(vec![
+            "crucible".into(),
+            q4_s.clone(),
+            "--no-vision".into(),
+            "--max-body-mib".into(),
+            "65".into(),
+        ]);
+        assert_eq!(main(&mut spy_bad_body), Flow::Exit(2));
+
+        // 2. Inkling 2 Mini and Hy4: silent text-only by default (16 MiB body floor); explicit --vision fails closed.
+        let ink = Scratch::new("spy-ink");
+        std::fs::write(ink.0.join("config.json"), r#"{"model_type":"inkling2_loop","eos_token_id":200006}"#).unwrap();
+        let ink_s = ink.0.to_string_lossy().into_owned();
+        let mut spy_ink = SpyStartup::new(vec!["crucible".into(), ink_s.clone(), "--no-update-check".into()]);
+        assert_eq!(main(&mut spy_ink), Flow::Return(0));
+        assert_eq!(spy_ink.service_has_vision, Some(false));
+        assert_eq!(spy_ink.service_max_body_mib, Some(16));
+        assert!(!spy_ink.stderr.contains("vision off"), "{}", spy_ink.stderr);
+        let mut spy_ink_vis = SpyStartup::new(vec!["crucible".into(), ink_s, "--vision".into()]);
+        assert_eq!(main(&mut spy_ink_vis), Flow::Exit(2));
+        assert!(spy_ink_vis.stderr.contains("text-only"), "{}", spy_ink_vis.stderr);
+
+        let hy = Scratch::new("spy-hy4");
+        std::fs::write(hy.0.join("config.json"), r#"{"model_type":"hy_v4_flash"}"#).unwrap();
+        std::fs::write(hy.0.join("generation_config.json"), r#"{"temperature":0.9,"top_p":1,"top_k":-1}"#).unwrap();
+        let hy_s = hy.0.to_string_lossy().into_owned();
+        let mut spy_hy = SpyStartup::new(vec!["crucible".into(), hy_s.clone(), "--no-update-check".into()]);
+        assert_eq!(main(&mut spy_hy), Flow::Return(0));
+        assert_eq!(spy_hy.service_has_vision, Some(false));
+        assert_eq!(spy_hy.service_max_body_mib, Some(16));
+        assert!(!spy_hy.stderr.contains("vision off"), "{}", spy_hy.stderr);
+        let mut spy_hy_vis = SpyStartup::new(vec!["crucible".into(), hy_s, "--vision".into()]);
+        assert_eq!(main(&mut spy_hy_vis), Flow::Exit(2));
+
+        // 3. GLM-5.3-Flash and DeepSeek-V4.1-Flash with vision_config auto-enable vision with 256 MiB body limit.
+        let glm = Scratch::new("spy-glm");
+        std::fs::write(
+            glm.0.join("config.json"),
+            r#"{"model_type":"glm5_next","vision_config":{"model_type":"glm5_next_vision","depth":24,"hidden_size":1024,"intermediate_size":4096,"num_heads":16,"image_size":448,"in_channels":3,"patch_size":14,"temporal_patch_size":2,"spatial_merge_size":2,"out_hidden_size":4096,"projection_intermediate_size":10240,"hidden_act":"silu"}}"#,
+        )
+        .unwrap();
+        let mut spy_glm = SpyStartup::new(vec!["crucible".into(), glm.0.to_string_lossy().into_owned(), "--no-update-check".into()]);
+        assert_eq!(main(&mut spy_glm), Flow::Return(0));
+        assert_eq!(spy_glm.vision_family.as_deref(), Some("glm5next"));
+        assert_eq!(spy_glm.service_has_vision, Some(true));
+        assert_eq!(spy_glm.service_max_body_mib, Some(256));
+
+        let dsv = Scratch::new("spy-dsv");
+        std::fs::write(dsv.0.join("config.json"), r#"{"model_type":"deepseek_v41","vision_config":{}}"#).unwrap();
+        let mut spy_dsv = SpyStartup::new(vec!["crucible".into(), dsv.0.to_string_lossy().into_owned(), "--no-update-check".into()]);
+        assert_eq!(main(&mut spy_dsv), Flow::Return(0));
+        assert_eq!(spy_dsv.vision_family.as_deref(), Some("deepseekv41"));
+        assert_eq!(spy_dsv.service_has_vision, Some(true));
+        assert_eq!(spy_dsv.service_max_body_mib, Some(256));
+    }
+
+    #[test]
+    fn memory_reserve_gib_sets_both_reserves_and_respects_specific_overrides() {
+        let q4 = Scratch::new("spy-mem-res");
+        std::fs::write(q4.0.join("config.json"), r#"{"model_type":"qwen4_moe","hidden_size":2048}"#).unwrap();
+        let q4_s = q4.0.to_string_lossy().into_owned();
+
+        let mut s1 = SpyStartup::new(vec![
+            "crucible".into(),
+            q4_s.clone(),
+            "--memory-reserve-gib".into(),
+            "12".into(),
+            "--no-update-check".into(),
+        ]);
+        assert_eq!(main(&mut s1), Flow::Return(0));
+        assert!(s1.engine_options.windows(2).any(|w| w == ["--host-reserve-mib", "12288"]), "{:?}", s1.engine_options);
+        assert!(s1.engine_options.windows(2).any(|w| w == ["--admission-reserve-mib", "12288"]), "{:?}", s1.engine_options);
+
+        // Specific --host-reserve-mib / --admission-reserve-mib override --memory-reserve-gib individually.
+        let mut s2 = SpyStartup::new(vec![
+            "crucible".into(),
+            q4_s.clone(),
+            "--memory-reserve-gib".into(),
+            "12".into(),
+            "--host-reserve-mib".into(),
+            "10240".into(),
+            "--no-update-check".into(),
+        ]);
+        assert_eq!(main(&mut s2), Flow::Return(0));
+        assert!(s2.engine_options.windows(2).any(|w| w == ["--host-reserve-mib", "10240"]), "{:?}", s2.engine_options);
+        assert!(s2.engine_options.windows(2).any(|w| w == ["--admission-reserve-mib", "12288"]), "{:?}", s2.engine_options);
+
+        let mut s3 = SpyStartup::new(vec![
+            "crucible".into(),
+            q4_s.clone(),
+            "--memory-reserve-gib".into(),
+            "12".into(),
+            "--conversation-cache-mib".into(),
+            "0".into(),
+            "--no-update-check".into(),
+        ]);
+        assert_eq!(main(&mut s3), Flow::Return(0));
+        assert!(!s3.engine_options.iter().any(|x| x == "--host-reserve-mib"), "{:?}", s3.engine_options);
+        assert!(s3.engine_options.windows(2).any(|w| w == ["--admission-reserve-mib", "12288"]), "{:?}", s3.engine_options);
+
+        // Out-of-range and --serial are rejected cleanly.
+        for bad in [
+            vec!["crucible".into(), q4_s.clone(), "--memory-reserve-gib".into(), "0".into()],
+            vec!["crucible".into(), q4_s.clone(), "--memory-reserve-gib".into(), "129".into()],
+            vec!["crucible".into(), q4_s, "--serial".into(), "--memory-reserve-gib".into(), "8".into()],
+        ] {
+            let mut sb = SpyStartup::new(bad);
+            assert_eq!(main(&mut sb), Flow::Exit(2));
+        }
+    }
+
+    #[test]
+    fn direct_run_main_degrades_auto_vision_across_non_nemochonk_families_and_serial() {
+        use super::super::moe_fit::MoeFit;
+        use super::super::uma_fit::{self, HostMemory, MemoryClass};
+        let host_kb = |bytes: u64, class: MemoryClass| HostMemory {
+            mem_total_kb: Some(bytes / 1024),
+            mem_available_kb: Some(bytes / 1024),
+            kfd_gfx: vec!["gfx1151".into()],
+            class,
+        };
+
+        // 1. Qwen4 MoE (batch + --serial): degrades gracefully on tight host, refuses explicit --vision / vision flags,
+        //    and refuses without VISION_DEGRADED_NOTE when even text-only overflows.
+        let q4 = Scratch::new("h2-q4");
+        std::fs::write(q4.0.join("config.json"), r#"{"model_type":"qwen4_moe","hidden_size":2048}"#).unwrap();
+        std::fs::write(q4.0.join("model.safetensors.index.json"), r#"{"metadata":{"total_size":32212254720}}"#).unwrap();
+        std::fs::write(q4.0.join("vision_k6.safetensors"), vec![0u8; 4096]).unwrap();
+        let q4_s = q4.0.to_string_lossy().into_owned();
+        let (fp_txt, st_txt, moe_txt) = uma_fit::measure_checkpoint_for_run(
+            &q4.0,
+            crate::request::default_mtp_window(true),
+            None,
+            MoeFit::resolve(None, None, false),
+            false,
+        );
+        let text_need_1 = uma_fit::qwen_or_flashnext_need_bytes(
+            &q4.0, &fp_txt, &st_txt, &moe_txt, false, false, 1, 262_144, 0, 0, 2048, 8192,
+        );
+        let tight_q4 = host_kb(text_need_1 + (64 << 20), MemoryClass::Small);
+        let mut spy_q4 = SpyStartup::new(vec![
+            "crucible-server".into(),
+            q4_s.clone(),
+            "--streams".into(),
+            "1".into(),
+            "--ctx".into(),
+            "262144".into(),
+            "--conversation-cache-mib".into(),
+            "2048".into(),
+            "--host-reserve-mib".into(),
+            "8192".into(),
+            "--no-update-check".into(),
+        ])
+        .with_host_memory(tight_q4.clone());
+        assert_eq!(main(&mut spy_q4), Flow::Return(0));
+        assert_eq!(spy_q4.service_has_vision, Some(false));
+        assert!(spy_q4.stderr.contains(formats::VISION_DEGRADED_NOTE), "{}", spy_q4.stderr);
+
+        // --serial mode also degrades auto-vision on tight UMA.
+        let text_need_serial = uma_fit::qwen_or_flashnext_need_bytes(
+            &q4.0, &fp_txt, &st_txt, &moe_txt, false, false, 1, 262_144, 0, 0, 0, 6144,
+        );
+        let tight_serial = host_kb(text_need_serial + (64 << 20), MemoryClass::Small);
+        let mut spy_ser = SpyStartup::new(vec![
+            "crucible-server".into(),
+            q4_s.clone(),
+            "--serial".into(),
+            "--ctx".into(),
+            "262144".into(),
+            "--no-update-check".into(),
+        ])
+        .with_host_memory(tight_serial);
+        assert_eq!(main(&mut spy_ser), Flow::Return(0));
+        assert_eq!(spy_ser.service_has_vision, Some(false));
+        assert!(spy_ser.stderr.contains(formats::VISION_DEGRADED_NOTE), "{}", spy_ser.stderr);
+
+        // Explicit --vision, --vision-max-pixels, and --max-body-mib 128 fail closed with NO VISION_DEGRADED_NOTE (H1 + M1).
+        for extra in [
+            vec!["--vision"],
+            vec!["--vision-max-pixels", "1000000"],
+            vec!["--max-body-mib", "128"],
+        ] {
+            let mut argv = vec![
+                "crucible-server",
+                &q4_s,
+                "--streams",
+                "1",
+                "--ctx",
+                "262144",
+                "--conversation-cache-mib",
+                "2048",
+                "--host-reserve-mib",
+                "8192",
+                "--no-update-check",
+            ];
+            argv.extend(extra);
+            let mut spy_fail = SpyStartup::new(argv.into_iter().map(String::from).collect())
+                .with_host_memory(tight_q4.clone());
+            assert_eq!(main(&mut spy_fail), Flow::Exit(2));
+            assert!(!spy_fail.stderr.contains(formats::VISION_DEGRADED_NOTE), "{}", spy_fail.stderr);
+        }
+
+        // Impossible host (even text-only does not fit): fails closed with NO VISION_DEGRADED_NOTE (M2).
+        let tiny = host_kb(16u64 << 30, MemoryClass::Small);
+        let mut spy_tiny = SpyStartup::new(vec![
+            "crucible-server".into(),
+            q4_s,
+            "--streams".into(),
+            "1".into(),
+            "--ctx".into(),
+            "262144".into(),
+            "--conversation-cache-mib".into(),
+            "2048".into(),
+            "--host-reserve-mib".into(),
+            "8192".into(),
+            "--no-update-check".into(),
+        ])
+        .with_host_memory(tiny);
+        assert_eq!(main(&mut spy_tiny), Flow::Exit(2));
+        assert!(!spy_tiny.stderr.contains(formats::VISION_DEGRADED_NOTE), "{}", spy_tiny.stderr);
+
+        // 2. Flash-Next direct start degrades auto-vision on tight host.
+        let fn_dir = Scratch::new("h2-fn");
+        std::fs::write(fn_dir.0.join("config.json"), r#"{"model_type":"qwen4_exp","hidden_size":2560}"#).unwrap();
+        std::fs::write(fn_dir.0.join("model.safetensors.index.json"), r#"{"metadata":{"total_size":32212254720}}"#)
+            .unwrap();
+        std::fs::write(fn_dir.0.join("vision_k6.safetensors"), vec![0u8; 4096]).unwrap();
+        let (fp_fn, st_fn, moe_fn) = uma_fit::measure_checkpoint_for_run(
+            &fn_dir.0,
+            crate::request::default_mtp_window(false),
+            None,
+            MoeFit::resolve(None, None, false),
+            false,
+        );
+        let fn_need = uma_fit::qwen_or_flashnext_need_bytes(
+            &fn_dir.0, &fp_fn, &st_fn, &moe_fn, false, false, 1, 262_144, 0, 0, 2048, 8192,
+        );
+        let mut spy_fn = SpyStartup::new(vec![
+            "crucible-server".into(),
+            fn_dir.0.to_string_lossy().into_owned(),
+            "--streams".into(),
+            "1".into(),
+            "--ctx".into(),
+            "262144".into(),
+            "--conversation-cache-mib".into(),
+            "2048".into(),
+            "--host-reserve-mib".into(),
+            "8192".into(),
+            "--no-update-check".into(),
+        ])
+        .with_host_memory(host_kb(fn_need + (64 << 20), MemoryClass::Small));
+        assert_eq!(main(&mut spy_fn), Flow::Return(0));
+        assert_eq!(spy_fn.service_has_vision, Some(false));
+        assert!(spy_fn.stderr.contains(formats::VISION_DEGRADED_NOTE), "{}", spy_fn.stderr);
+
+        // 3. GLM-5.3-Flash direct start degrades auto-vision when 2x524K fits text-only but not vision.
+        let glm = Scratch::new("h2-glm");
+        std::fs::write(
+            glm.0.join("config.json"),
+            r#"{"model_type":"glm5_next","vision_config":{"model_type":"glm5_next_vision","depth":24,"hidden_size":1024,"intermediate_size":4096,"num_heads":16,"image_size":448,"in_channels":3,"patch_size":14,"temporal_patch_size":2,"spatial_merge_size":2,"out_hidden_size":4096,"projection_intermediate_size":10240,"hidden_act":"silu"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            glm.0.join("model.safetensors.index.json"),
+            format!(
+                r#"{{"metadata":{{"total_size":{}}},"weight_map":{{"model.embed_tokens.weight":"missing.safetensors","model.visual.patch_embed.proj.weight":"missing.safetensors"}}}}"#,
+                101_300_000_000u64
+            ),
+        )
+        .unwrap();
+        let glm_cfg = formats::glm5next_config(&glm.0).unwrap();
+        let glm_text_need = memory_fit::glm5next_layout_fits_uma(
+            u64::MAX,
+            101_300_000_000u64,
+            (uma_fit::reserve_mib_for_class(MemoryClass::Full128G) as u64) << 20,
+            &glm_cfg,
+            2,
+            524_288,
+            0,
+            0,
+            2048,
+            memory_fit::GlmRun { prefill: 0, mtp: true, vision: false, ..Default::default() },
+        )
+        .unwrap();
+        let mut spy_glm = SpyStartup::new(vec![
+            "crucible-server".into(),
+            glm.0.to_string_lossy().into_owned(),
+            "--streams".into(),
+            "2".into(),
+            "--ctx".into(),
+            "524288".into(),
+            "--conversation-cache-mib".into(),
+            "2048".into(),
+            "--no-update-check".into(),
+        ])
+        .with_host_memory(host_kb(glm_text_need + (64 << 20), MemoryClass::Full128G));
+        assert_eq!(main(&mut spy_glm), Flow::Return(0));
+        assert_eq!(spy_glm.service_has_vision, Some(false));
+        assert!(spy_glm.stderr.contains(formats::VISION_DEGRADED_NOTE), "{}", spy_glm.stderr);
+
+        // 4. DeepSeek-V4.1-Flash direct start degrades auto-vision on tight host where text-only fits.
+        let dsv = Scratch::new("h2-dsv");
+        std::fs::write(dsv.0.join("config.json"), r#"{"model_type":"deepseek_v41","vision_config":{}}"#).unwrap();
+        std::fs::write(
+            dsv.0.join("model.safetensors.index.json"),
+            format!(
+                r#"{{"metadata":{{"total_size":{}}},"weight_map":{{"model.embed_tokens.weight":"missing.safetensors","vision.patch_embed.proj.weight":"missing.safetensors"}}}}"#,
+                108u64 << 30
+            ),
+        )
+        .unwrap();
+        let dsv_cfg = formats::deepseekv41_config(&dsv.0).unwrap();
+        let dsv_text_need = memory_fit::deepseekv41_layout_fits_uma_with_vision(
+            u64::MAX,
+            108u64 << 30,
+            6144u64 << 20,
+            &dsv_cfg,
+            2,
+            262_144,
+            0,
+            0,
+            2048,
+            0,
+            true,
+            false,
+        )
+        .unwrap();
+        let mut spy_dsv = SpyStartup::new(vec![
+            "crucible-server".into(),
+            dsv.0.to_string_lossy().into_owned(),
+            "--streams".into(),
+            "2".into(),
+            "--ctx".into(),
+            "262144".into(),
+            "--conversation-cache-mib".into(),
+            "2048".into(),
+            "--no-update-check".into(),
+        ])
+        .with_host_memory(host_kb(dsv_text_need + (64 << 20), MemoryClass::Full128G));
+        assert_eq!(main(&mut spy_dsv), Flow::Return(0));
+        assert_eq!(spy_dsv.service_has_vision, Some(false));
+        assert!(spy_dsv.stderr.contains(formats::VISION_DEGRADED_NOTE), "{}", spy_dsv.stderr);
     }
 }
