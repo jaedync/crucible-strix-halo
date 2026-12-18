@@ -210,6 +210,10 @@ __device__ __forceinline__ void FirstBody(PanelStage& stage,PanelExpert w,const 
   constexpr int groups=M/16,loads=(M+31)/32;
   const int t=threadIdx.x,first=blockIdx.x*128;
   const int col=first+t,c0=t/32*32+(t&15);
+  // A complete W1 row has two code words. Only escapes need another load.
+  const auto* codes=reinterpret_cast<const uint32_t*>(w.scale);
+  uint32_t words[2];
+  if constexpr (Packed) __builtin_memcpy(words,codes+col*2,sizeof(words));
   Float8 acc[groups][2]={};
 #pragma unroll 1
   for (int j=0;j<768;j+=32) {
@@ -222,8 +226,8 @@ __device__ __forceinline__ void FirstBody(PanelStage& stage,PanelExpert w,const 
     const int at=col*768+j;
     U32x4 raw;
     __builtin_memcpy(&raw,w.weight+at/2,sizeof(raw));
-    const auto* codes=reinterpret_cast<const uint32_t*>(w.scale);
-    const format::BfTable lut(Packed ? expert_scales::Read<false>(codes,at/32) : w.scale[at/32]);
+    const format::BfTable lut(Packed ? expert_scales::FromWord<false>(codes,words[j>=384],at/32)
+                                     : w.scale[at/32]);
     if (j) PanelSync();
 #pragma unroll
     for (int i=0;i<loads;++i) {
@@ -266,7 +270,8 @@ static __global__ void __launch_bounds__(128) PackedW1(
   if (!span || tile.expert==kExperts) return;
   __shared__ PanelStage stage;
   PanelExpert w{table[tile.expert],table[tile.expert+kExperts],activation,slots,tile.first};
-  if (span<=32) FirstBody<32,Packed>(stage,w,x,y,span);
+  if (span<=16) FirstBody<16,Packed>(stage,w,x,y,span);
+  else if (span<=32) FirstBody<32,Packed>(stage,w,x,y,span);
   else if (span<=64) FirstBody<64,Packed>(stage,w,x,y,span);
   else if (span<=96) FirstBody<96,Packed>(stage,w,x,y,span);
   else FirstBody<128,Packed>(stage,w,x,y,span);

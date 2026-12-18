@@ -250,6 +250,9 @@ static void Experts(bool down) {
     // Force different even and odd exponents in every escape position.
     // Alternate raw and packed runs across a complete W2 row.
     for (int i=0;i<128;++i) exponents[128+i]=i/16%2 ? 119+i%4 : 109+i%16;
+  } else {
+    // Cross both boundaries of the two W1 scale words with distinct escapes.
+    for (int i=0;i<48;++i) exponents[24+i]=i/12%3 ? 119+i%4 : 109+i%12;
   }
   const auto codes=down ? expert_scales::Pack<true>(exponents) : expert_scales::Pack<false>(exponents);
   Buffer<uint32_t> encoded(codes);
