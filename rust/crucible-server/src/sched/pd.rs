@@ -80,6 +80,7 @@ pub(super) struct Config {
     pub(super) threshold: usize,
     pub(super) limit: usize,
     pub(super) mtp: bool,
+    sampled: bool,
 }
 
 fn bad(message: &str) -> io::Error {
@@ -122,7 +123,17 @@ fn parse_config(text: &str, sender: bool) -> io::Result<(Config, Vec<String>)> {
     for name in values.keys() {
         if !matches!(
             name.as_str(),
-            "role" | "control" | "bind" | "peer" | "port" | "key-file" | "identity" | "threshold" | "max-rows" | "mtp"
+            "role"
+                | "control"
+                | "bind"
+                | "peer"
+                | "port"
+                | "key-file"
+                | "identity"
+                | "threshold"
+                | "max-rows"
+                | "mtp"
+                | "sampled"
         ) {
             return Err(bad(&format!("unknown PD configuration field {name:?}")));
         }
@@ -149,6 +160,12 @@ fn parse_config(text: &str, sender: bool) -> io::Result<(Config, Vec<String>)> {
         return Err(bad("PD threshold exceeds max-rows"));
     }
     let port = number("port", None, 65534)? as u16;
+    let sampled = match values.get("sampled") {
+        None => false,
+        Some(Value::Bool(true)) if sender => return Err(bad("PD sampled belongs on the decoder only")),
+        Some(Value::Bool(v)) => *v,
+        _ => return Err(bad("PD sampled must be a boolean")),
+    };
     let mtp = match values.get("mtp") {
         None => false,
         Some(Value::Bool(v)) => *v,
@@ -197,6 +214,9 @@ fn parse_config(text: &str, sender: bool) -> io::Result<(Config, Vec<String>)> {
         "--pd-max-rows".into(),
         limit.to_string(),
     ];
+    if sampled {
+        wire.push("--pd-sampled".into());
+    }
     if mtp {
         wire.push("--pd-mtp".into());
     }
@@ -208,6 +228,7 @@ fn parse_config(text: &str, sender: bool) -> io::Result<(Config, Vec<String>)> {
             threshold,
             limit,
             mtp,
+            sampled,
             bind: first(bind)?,
             peer: first(peer)?,
             admission: Default::default(),
@@ -642,33 +663,82 @@ pub(crate) struct Router {
     mtp: bool,
     // Hints only. An evicted prefix can always be recomputed by the local engine.
     recent: Mutex<History>,
+    local_logs: Mutex<std::collections::HashMap<&'static str, Instant>>,
 }
-fn eligible(r: &Request, mtp: bool) -> bool {
-    (r.spec == 0
-        || (mtp
-            && (1..=7).contains(&r.spec)
-            && r.max_tokens > 1
-            && r.draft_head == "64k"
-            && r.draft_q > 0.
-            && r.draft_adapt != Some(1)))
-        && r.temperature == 0.
-        && r.frequency_penalty == 0.
-        && r.presence_penalty == 0.
-        && r.repetition_penalty == 1.
-        && r.cache_control == "auto"
-        && r.images.is_empty()
-        && !r.ablate
-        && r.loop_passes == 0
-        && r.constraint.is_none()
-        && r.think_moe_top_k.is_none()
-        && matches!(r.rope_mode.as_deref(), None | Some("plain"))
-        && r.output_sampling.is_none()
-        && r.tool_sampling.is_none()
+fn local_reason(r: &Request, mtp: bool, sampled: bool) -> Option<&'static str> {
+    if r.constraint.is_some() {
+        return Some("constraint");
+    }
+    if r.output_sampling.is_some() {
+        return Some("output_sampling");
+    }
+    if r.tool_sampling.is_some() {
+        return Some("tool_sampling");
+    }
+    if r.think_moe_top_k.is_some() {
+        return Some("thinking_route");
+    }
+    if r.cache_control != "auto" {
+        return Some("cache_policy");
+    }
+    if !r.images.is_empty() || r.ablate || r.loop_passes != 0 || !matches!(r.rope_mode.as_deref(), None | Some("plain"))
+    {
+        return Some("unsupported_prompt");
+    }
+    if r.spec != 0 {
+        if !mtp {
+            return Some("mtp_disabled");
+        }
+        if r.max_tokens <= 1 {
+            return Some("short_draft");
+        }
+        if !(1..=7).contains(&r.spec)
+            || r.draft_head != "64k"
+            || !r.draft_q.is_finite()
+            || r.draft_q <= 0.
+            || r.draft_adapt == Some(1)
+        {
+            return Some("unsupported_draft");
+        }
+    }
+    if !sampled
+        && (r.temperature != 0. || r.frequency_penalty != 0. || r.presence_penalty != 0. || r.repetition_penalty != 1.)
+    {
+        return Some("sampled_disabled");
+    }
+    None
 }
+
+#[cfg(test)]
+fn eligible(r: &Request, mtp: bool, sampled: bool) -> bool {
+    local_reason(r, mtp, sampled).is_none()
+}
+
 // Keep the draft policy intact. BatchSession selects speculation only
 // when max_tokens > 1, even though the producer never samples a token.
 fn prepare_source(fields: &crucible_chat::Dict, ids: &[i64], spec: i64) -> (Payload, usize) {
     let mut source = fields.clone();
+    // A producer never owns the draw. Keep seed and penalty history solely
+    // on the decoder, including when a stale hit retries through prepare_job.
+    if [("temperature", 0.), ("presence_penalty", 0.), ("frequency_penalty", 0.), ("repetition_penalty", 1.)]
+        .iter()
+        .any(|(name, neutral)| crate::pyval::as_f64(fields.get(*name)).is_some_and(|v| v != *neutral))
+    {
+        for key in [
+            "seed",
+            "top_k",
+            "top_p",
+            "min_p",
+            "presence_penalty",
+            "frequency_penalty",
+            "repetition_penalty",
+            "penalty_prompt",
+        ] {
+            source.shift_remove(key);
+        }
+        source.insert("temperature".into(), Value::Float(0.));
+        source.insert("pd_full_logits".into(), Value::Int(1));
+    }
     source.insert("max_tokens".into(), Value::Int(if spec == 0 { 1 } else { 2 }));
     Payload::prepare(source, ids)
 }
@@ -717,6 +787,17 @@ impl Router {
                 .max()
                 .unwrap_or(0)
     }
+    // At most one diagnostic per fixed reason per minute. No tenant or prompt data.
+    fn report_local(&self, reason: &'static str) {
+        let now = Instant::now();
+        let mut logs = lock(&self.local_logs);
+        if logs.get(reason).is_some_and(|next| now < *next) {
+            return;
+        }
+        logs.insert(reason, now + Duration::from_secs(60));
+        drop(logs);
+        eprintln!("pd_route local reason={reason}");
+    }
     pub(super) fn dispatch(
         &self,
         job: &mut Arc<SchedJob>,
@@ -726,16 +807,21 @@ impl Router {
         gone: &mut dyn FnMut() -> bool,
     ) -> SchedResult<()> {
         let Some(config) = &self.config else { return Ok(()) };
-        if opts.after.is_some() || !eligible(r, self.mtp) {
+        let reason =
+            if opts.after.is_some() { Some("continuation") } else { local_reason(r, self.mtp, config.sampled) };
+        if let Some(reason) = reason {
+            self.report_local(reason);
             return Ok(());
         }
         if r.spec > 0 && !matches!(job.payload.fields.get("max_tokens"),Some(Value::Int(n)) if *n>1) {
+            self.report_local("short_draft");
             return Ok(());
         }
         let new = self.new_tokens(ids, job.payload.fields.get("tenant"));
         let threshold = config.threshold;
         let limit = config.limit;
         if new < threshold || ids.len() > limit {
+            self.report_local(if ids.len() > limit { "above_limit" } else { "below_threshold" });
             // Only a provisional cache hit can be reconsidered after admission.
             // Short, ineligible and already attempted jobs keep the zero sentinel.
             if (threshold..=limit).contains(&ids.len()) && job.payload.prompt.is_some() {
@@ -1172,6 +1258,24 @@ pub fn producer(args: Vec<std::ffi::OsString>) -> io::Result<()> {
     }
 }
 
+// The HTTP test uses the real signed prepare protocol with a CPU engine transcript.
+#[cfg(test)]
+pub(crate) fn serve_test_prompt(stream: &mut TcpStream, rows: usize) -> Value {
+    let key = control_key(&[42; 32], &"a".repeat(64)).unwrap();
+    let events = format!(
+        r#"{{"event":"opened","request_id":1}}
+{{"event":"batch_end","op":"open"}}
+{{"event":"batch_end","op":"prefill","cursor":{rows}}}
+{{"event":"batch_end","op":"close"}}
+"#
+    );
+    let mut commands = Vec::new();
+    prepare(stream, &key, true, 8192, &mut commands, &mut events.as_bytes()).unwrap();
+    let text = String::from_utf8(commands).unwrap();
+    let opened = pyjson::loads(text.lines().next().unwrap()).unwrap();
+    opened.get("request").unwrap().clone()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1413,17 +1517,211 @@ echo '{"event":"batch_end","op":"close"}'
         assert_eq!(r.new_tokens(&[1, 2, 3], None), 3);
     }
     #[test]
+    fn sampled_opt_in_is_decoder_only_and_strict() {
+        let scratch = super::super::testkit::Scratch::new();
+        let key = scratch.file("sampling-key");
+        std::fs::write(&key, [42; 32]).unwrap();
+        for sender in [false, true] {
+            let role = if sender { "send" } else { "recv" };
+            let config = format!(
+                r#"{{"role":"{role}","control":"127.0.0.1:7770","port":7771,
+                "bind":"127.0.0.1,127.0.0.2","peer":"127.0.0.1,127.0.0.3","key-file":{},
+                "identity":"{}","sampled":true,"mtp":true}}"#,
+                pyjson::dumps(&Value::str(&key)),
+                "a".repeat(64)
+            );
+            if sender {
+                assert!(parse_config(&config, true).err().unwrap().to_string().contains("decoder"));
+            } else {
+                let (cfg, args) = parse_config(&config, false).unwrap();
+                assert!(cfg.sampled && args.iter().any(|arg| arg == "--pd-sampled"));
+            }
+            let (cfg, disabled) =
+                parse_config(&config.replace(r#""sampled":true"#, r#""sampled":false"#), sender).unwrap();
+            assert!(!cfg.sampled && !disabled.iter().any(|arg| arg == "--pd-sampled"));
+            assert!(parse_config(&config.replace(r#""sampled":true"#, r#""sampled":1"#), sender).is_err());
+        }
+    }
+
+    #[test]
+    fn sampled_dispatch_preserves_decoder_law_and_normalizes_only_the_producer() {
+        for (spec, max_tokens, stale, temperature) in
+            [(0i64, 1i64, false, 0.7), (7, 128, false, 0.7), (7, 128, true, 0.7), (0, 128, false, 0.0)]
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut cfg = loopback_config(&listener);
+            cfg.sampled = true;
+            cfg.mtp = true;
+            let key = cfg.key.clone();
+            let router = Router { config: Some(cfg), mtp: true, ..Router::default() };
+            let fields = crate::dict! {
+                "spec"=>spec,"max_tokens"=>max_tokens,"draft_head"=>"64k","draft_q"=>0.3,
+                "draft_adapt"=>0i64,"mtp_prefix"=>256i64,"cache_control"=>"auto",
+                "tenant"=>"c".repeat(64),"seed"=>u64::MAX,"temperature"=>temperature,"top_k"=>20i64,"top_p"=>0.8,"min_p"=>0.05,
+                "presence_penalty"=>1.5,"frequency_penalty"=>0.25,"repetition_penalty"=>1.1
+            };
+            let ids = [7, 7, 1, 2, 3, 6];
+            let (payload, _) = Payload::prepare(fields.clone(), &ids);
+            let mut job = SchedJob::with_prompt(super::super::job::JobParts::new(payload.fields, 0.), payload.prompt);
+            let mut request = Request::new("chat", "pd", max_tokens, spec);
+            request.temperature = temperature;
+            request.presence_penalty = 1.5;
+            request.frequency_penalty = 0.25;
+            request.repetition_penalty = 1.1;
+            request.seed = u64::MAX;
+            if stale {
+                router.remember(&job, &[]);
+            }
+            let producer = std::thread::spawn(move || {
+                listener.set_nonblocking(true).unwrap();
+                let end = Instant::now() + Duration::from_secs(3);
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((s, _)) => break s,
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock && Instant::now() < end => {
+                            std::thread::sleep(Duration::from_millis(5))
+                        }
+                        Err(e) => panic!("producer never contacted: {e}"),
+                    }
+                };
+                stream.set_nonblocking(false).unwrap();
+                let mut events = br#"{"event":"opened","request_id":1}
+{"event":"batch_end","op":"open"}
+{"event":"batch_end","op":"prefill","cursor":6}
+{"event":"batch_end","op":"close"}
+"#
+                .as_slice();
+                let mut commands = Vec::new();
+                prepare(&mut stream, &key, true, 6, &mut commands, &mut events).unwrap();
+                let text = String::from_utf8(commands).unwrap();
+                let open = pyjson::loads(text.lines().next().unwrap()).unwrap();
+                let source = open.get("request").unwrap();
+                assert_eq!(source.get("tenant").unwrap().as_str().unwrap(), "c".repeat(64));
+                assert_eq!(crate::pyval::as_f64(source.get("temperature")), Some(0.));
+                assert!(matches!(source.get("pd_full_logits"), Some(Value::Int(1))));
+                for key in
+                    ["seed", "top_k", "top_p", "min_p", "presence_penalty", "frequency_penalty", "repetition_penalty"]
+                {
+                    assert!(source.get(key).is_none(), "{key}");
+                }
+            });
+            // Model the decoder worker approving one reservation on either
+            // direct dispatch or the stale-prefix retry, never both.
+            let until = Instant::now() + Duration::from_secs(4);
+            let (retry, ticket) = std::thread::scope(|scope| {
+                let worker = scope.spawn(|| loop {
+                    if let Some(control) = router.control() {
+                        let Control::Reserve { ticket, rows, mtp, reply, .. } = control else {
+                            panic!("unexpected cancellation before reservation");
+                        };
+                        assert_eq!((rows, mtp), (ids.len(), spec > 0));
+                        reply.send(Some(true)).unwrap();
+                        break ticket;
+                    }
+                    assert!(Instant::now() < until, "missing capacity request");
+                    std::thread::sleep(Duration::from_millis(1));
+                });
+                let mut gone = || Instant::now() >= until;
+                router.dispatch(&mut job, &ids, &request, &SubmitOptions::default(), &mut gone).unwrap();
+                let retry = stale.then(|| {
+                    assert_eq!(job.pd_threshold.swap(0, std::sync::atomic::Ordering::Relaxed), 3);
+                    assert!(lock(&job.pd_lease).is_none());
+                    router.prepare_miss(&job, 0).unwrap().run(&mut gone).unwrap().unwrap()
+                });
+                (retry, worker.join().unwrap())
+            });
+            producer.join().unwrap();
+            let target = retry.as_ref().unwrap_or(&job.payload);
+            let wire = pyjson::loads(target.prompt.as_ref().unwrap().line()).unwrap();
+            assert_eq!(wire.get("pd_ticket").and_then(Value::as_str), Some(ticket.as_str()));
+            assert!(wire.get("pd_full_logits").is_none());
+            assert!(lock(&job.pd_lease).is_some());
+            assert!(router.control().is_none());
+            assert_eq!(wire.get("cache_control").and_then(Value::as_str), Some("refresh"));
+            for (name, value) in fields.iter().filter(|(k, _)| k.as_str() != "cache_control") {
+                assert_eq!(pyjson::dumps(wire.get(name).unwrap()), pyjson::dumps(value), "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn sampled_excludes_phases_constraints_and_thinking_routes() {
+        let mut r = Request::new("chat", "pd", 10, 7);
+        r.temperature = 0.7;
+        assert_eq!(local_reason(&r, false, true), Some("mtp_disabled"));
+        let law = crate::request::OutputSampling {
+            temperature: 0.7,
+            top_k: 20,
+            top_p: 0.9,
+            min_p: 0.,
+            presence_penalty: 0.,
+            frequency_penalty: 0.,
+            repetition_penalty: 1.,
+        };
+        r.output_sampling = Some(law.clone());
+        assert_eq!(local_reason(&r, true, true), Some("output_sampling"));
+        r.output_sampling = None;
+        r.tool_sampling = Some(law);
+        assert_eq!(local_reason(&r, true, true), Some("tool_sampling"));
+        r.tool_sampling = None;
+        r.constraint = Some(Value::Bool(true));
+        assert_eq!(local_reason(&r, true, true), Some("constraint"));
+        r.constraint = None;
+        r.think_moe_top_k = Some(4);
+        assert_eq!(local_reason(&r, true, true), Some("thinking_route"));
+        let router = Router::default();
+        router.report_local("mtp_disabled");
+        let first = lock(&router.local_logs)["mtp_disabled"];
+        router.report_local("mtp_disabled");
+        assert_eq!(lock(&router.local_logs)["mtp_disabled"], first);
+        lock(&router.local_logs).insert("mtp_disabled", Instant::now());
+        router.report_local("mtp_disabled");
+        assert!(lock(&router.local_logs)["mtp_disabled"] > Instant::now());
+        assert_eq!(local_reason(&Request::new("chat", "pd", 1, 7), true, true), Some("short_draft"));
+    }
+
+    #[test]
+    fn sampled_continuation_and_size_limits_stay_local() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        for (rows, reason) in [(2, "below_threshold"), (7, "above_limit"), (4, "continuation")] {
+            let mut config = loopback_config(&listener);
+            config.sampled = true;
+            let router = Router { config: Some(config), ..Router::default() };
+            let ids = vec![3; rows];
+            let (payload, _) = Payload::prepare(crate::dict! {"temperature"=>0.7,"spec"=>0,"max_tokens"=>8}, &ids);
+            let mut job = SchedJob::with_prompt(super::super::job::JobParts::new(payload.fields, 0.), payload.prompt);
+            let mut request = Request::new("chat", "pd", 8, 0);
+            request.temperature = 0.7;
+            let mut opts = SubmitOptions::default();
+            if reason == "continuation" {
+                router.remember(&job, &[]);
+                opts.after = Some(job.clone());
+            }
+            router.dispatch(&mut job, &ids, &request, &opts, &mut || panic!("unexpected remote dispatch")).unwrap();
+            assert_eq!(job.pd_threshold.load(std::sync::atomic::Ordering::Relaxed), 0);
+            assert!(lock(&router.local_logs).contains_key(reason), "{reason}");
+        }
+    }
+
+    #[test]
     fn non_greedy_spec_and_bypass_are_local() {
         let mut r = Request::new("chat", "pd", 10, 0);
-        assert!(eligible(&r, false));
+        assert!(eligible(&r, false, false));
         r.spec = 2;
-        assert!(!eligible(&r, false));
+        assert!(!eligible(&r, false, false));
         r.spec = 0;
         r.cache_control = "bypass".into();
-        assert!(!eligible(&r, false));
+        assert!(!eligible(&r, false, false));
         r.cache_control = "auto".into();
         r.temperature = 0.7;
-        assert!(!eligible(&r, false));
+        assert!(!eligible(&r, false, false));
+        assert!(eligible(&r, false, true));
+        r.temperature = 0.;
+        r.presence_penalty = 1.;
+        assert!(!eligible(&r, false, false));
+        assert!(eligible(&r, false, true));
+        r.cache_control = "bypass".into();
+        assert!(!eligible(&r, false, true));
     }
     fn loopback_config(listener: &TcpListener) -> Config {
         Config {
@@ -1435,6 +1733,7 @@ echo '{"event":"batch_end","op":"close"}'
             threshold: 3,
             limit: 6,
             mtp: false,
+            sampled: false,
         }
     }
 
@@ -1810,31 +2109,33 @@ echo '{"event":"batch_end","op":"close"}'
         assert!(sampled.enable_thinking);
         assert_eq!(sampled.reasoning_effort, "xhigh");
         assert_eq!((sampled.spec, sampled.mtp_prefix, sampled.temperature), (7, 0, 1.0));
-        assert!(!eligible(&sampled, true));
+        assert!(!eligible(&sampled, true, false));
+        assert!(eligible(&sampled, true, true));
+        assert!(!eligible(&sampled, false, true));
         body.insert("temperature".into(), Value::Float(0.0));
         let greedy = parse(body.clone());
-        assert!(!eligible(&greedy, false));
-        assert!(eligible(&greedy, true));
+        assert!(!eligible(&greedy, false, false));
+        assert!(eligible(&greedy, true, false));
         body.insert("spec".into(), Value::Int(0));
-        assert!(eligible(&parse(body), false));
+        assert!(eligible(&parse(body), false, false));
     }
 
     #[test]
     fn mtp_is_opt_in_and_preserves_draft_payload() {
         let mut router = Router::default();
         let mut r = Request::new("chat", "pd", 128, 7);
-        assert!(!eligible(&r, router.mtp));
+        assert!(!eligible(&r, router.mtp, false));
         for head in ["--dflash", "--draft-blocks", "--lora"] {
             router.configure_mtp(true, &[head.into()]);
-            assert!(!eligible(&r, router.mtp));
+            assert!(!eligible(&r, router.mtp, false));
         }
         router.configure_mtp(true, &[]);
-        assert!(eligible(&r, router.mtp));
+        assert!(eligible(&r, router.mtp, false));
         r.max_tokens = 1;
-        assert!(!eligible(&r, router.mtp));
+        assert!(!eligible(&r, router.mtp, false));
         r.max_tokens = 128;
         r.temperature = 0.3;
-        assert!(!eligible(&r, router.mtp));
+        assert!(!eligible(&r, router.mtp, false));
         for spec in [1i64, 7] {
             for window in [0i64, 256, 4096] {
                 let fields = crate::dict! {"spec"=>spec,"max_tokens"=>128i64,"draft_head"=>"64k","draft_q"=>0.3,

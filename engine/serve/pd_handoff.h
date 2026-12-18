@@ -14,10 +14,10 @@ inline void CheckPairs(int spec, int window, size_t length, int mpos, bool carry
       (mpos && (!layer || !spec)) || (spec && window && mpos >= window))
     throw std::runtime_error("PD invalid MTP prompt boundary");
 }
-inline void Check(const ServeRequest& r, bool mtp) {
+inline void Check(const ServeRequest& r, bool mtp, bool sampled = false) {
   if ((r.spec && (!mtp || r.max_tokens <= 1)) || !r.images.empty() || !r.addons.IsStock() || r.constraint || r.rope != RopeMode::Plain ||
-      r.sampling.HostDraw() || r.sampling.temperature != 0)
-    throw std::runtime_error("PD supports only unmodified greedy text; speculation requires --pd-mtp and max_tokens>1");
+      r.output_sampling || r.tool_sampling || r.think_moe_top_k || (!sampled && r.sampling.HostDraw()))
+    throw std::runtime_error("PD supports single-policy text only; sampling requires --pd-sampled and speculation requires --pd-mtp");
 }
 inline std::string Prefix(const ServeRequest& r, const ConversationSnapshot& s, int prefill, const std::string& identity) {
   // Version the binary metadata layout independently of the release number.

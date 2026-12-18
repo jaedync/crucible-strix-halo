@@ -1216,6 +1216,9 @@ class BatchSession {
     }
     const auto prompt_hint = [&]() {
       if (!final) return crucible::HeadScreenHint::kGreedy;
+      // The decoder draws from the entire saved row. Skip the shortlist pass
+      // that CopyLogits would otherwise expand before the final MTP pairing.
+      if (cache_.pd_export && state.options.pd_full_logits) return crucible::HeadScreenHint::kExact;
       if (cache_.checkpoint_save && state.options.cache_control != "bypass") return crucible::HeadScreenHint::kExact;
       return RequestHeadScreenHint(state);
     }();

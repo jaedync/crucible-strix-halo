@@ -41,6 +41,7 @@ struct ServeRequest : DecodePolicy, sampling::Phases {
   // 1: the done event adds per-token draft counters (serve --draft-stats).
   int draft_detail = 0;
   std::string pd_ticket;
+  bool pd_full_logits = false;  // producer only, for a decoder-side draw
   // W1: the request's tenant key, 64 hex characters on the line; no field is the local tenant. Every cache,
   // slot and disk match stays inside it. Never logged.
   StateTenant tenant = kLocalTenant;
@@ -206,6 +207,10 @@ inline ServeRequest ParseServeRequest(const std::string& line, int ctx, const De
     // A tenant that is not one JSON string (another type, or a second tenant field) is a bad tenant: the empty value
     // fails ParseTenantHex below, so only this request is refused, with the fixed message.
     else if (key == "rope") rope_word = scanner.Str();
+    else if (key == "pd_full_logits") {
+      if (RequestInt(scanner) != 1) throw std::runtime_error("invalid PD ticket");
+      request.pd_full_logits = true;
+    }
     else if (key == "pd_ticket") {
       request.pd_ticket = scanner.Str();
       if (!ParseTenantHex(request.pd_ticket)) throw std::runtime_error("invalid PD ticket");
@@ -216,6 +221,7 @@ inline ServeRequest ParseServeRequest(const std::string& line, int ctx, const De
   }
   scanner.Expect('}');
   scanner.Finish();
+  if (request.pd_full_logits && request.pd_ticket.empty()) throw std::runtime_error("invalid PD ticket");
   // Explicit per-request draft_q disables Qwen4's default draft_value=1 unless draft_value was also passed.
   if (!fields.contains("draft_value") && fields.contains("draft_q")) request.draft_value = 0;
   if (request.top_logprobs < 0 || request.top_logprobs > kMaxTopLogprobs ||

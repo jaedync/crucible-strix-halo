@@ -131,7 +131,7 @@ class BatchPrefixCache {
           throw crucible::RecoverableOpenError("PD prompt exceeds reserved capacity");
         if (r.pd_ticket.empty() || (receiver_ && r.cache_control != "refresh"))
           throw crucible::RecoverableOpenError("PD requires a ticket and receiver refresh");
-        try { crucible::pd::Check(r, pd_.mtp); }
+        try { crucible::pd::Check(r, pd_.mtp, pd_.sampled); }
         catch (const std::exception& ex) { throw crucible::RecoverableOpenError(ex.what()); }
         if (r.spec && !mtp_) throw crucible::RecoverableOpenError("PD speculation requires native MTP");
         if (receiver_) {

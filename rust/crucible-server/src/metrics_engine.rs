@@ -30,7 +30,7 @@ pub const KNOWN: [&str; 333] = [
     "PD requires settled MTP pairs and final carry",
     "PD reservation exceeds receiver limits",
     "PD speculation requires native MTP",
-    "PD supports only unmodified greedy text; speculation requires --pd-mtp and max_tokens>1",
+    "PD supports single-policy text only; sampling requires --pd-sampled and speculation requires --pd-mtp",
     "PD ticket already consumed",
     "PD ticket missing or wrong prompt",
     "QSA cache allocation failed; reduce context or stream count",

@@ -96,6 +96,16 @@ static void TestExpiredTicketLocalPrefill(pd::Receiver& listener, ServeRequest r
 static void TestExpiredTicketDiskStage(pd::Receiver& listener, ServeRequest request) {
   request.cache_control = "refresh";
   request.max_tokens = 2;
+  request.sampling.temperature = 1.;
+  // Pick a draw distinguishable from the default seed on this exact row.
+  MockEngine oracle;
+  oracle.last = {(request.ids.back() + 1) % 16};
+  const auto row = oracle.CopyLogits(1);
+  request.sampling.seed = 0;
+  const auto draw = [&] { return sampling::Draw(row, request.sampling, {}, request.ids.size()); };
+  const int zero = draw();
+  while (request.sampling.seed < 128 && draw() == zero) ++request.sampling.seed;
+  assert(draw() != zero);
   auto now = std::chrono::steady_clock::now();
   pd::Ready probe;
   using namespace std::chrono_literals;
@@ -121,6 +131,7 @@ static void TestExpiredTicketDiskStage(pd::Receiver& listener, ServeRequest requ
     return {};
   };
   cache.restore = [&](const ServeRequest& local) {
+    assert(local.sampling.seed == request.sampling.seed);
     assert(polls == 2 && local.pd_ticket.empty() && local.cache_control == "auto");
     engine.histories[0].assign(local.ids.begin(), local.ids.begin() + 8192);
     BatchRestore hit{8192};
@@ -138,7 +149,9 @@ static void TestExpiredTicketDiskStage(pd::Receiver& listener, ServeRequest requ
   assert(engine.calls == 0);
   auto opened = session.Open(1, request, true);
   assert(opened.at(0).cached_tokens == 8192);
-  assert(session.Prefill(1).at(0).token == (request.ids.back() + 1) % 16);
+  const auto first = session.Prefill(1).at(0).token;
+  const auto scores = engine.CopyLogits(1);
+  assert(scores == row && first == draw() && first != zero);
   assert(engine.chunks.size() == 1 && std::abs(engine.chunks[0]) == 128);
   session.Close(1);
 }
@@ -180,9 +193,33 @@ int main() {
   std::iota(a.trunk_pool.begin(), a.trunk_pool.end(), 150);
   std::fill_n(a.trunk_raw.begin(), 16 * 128, 19);
   std::vector<float> stk((kMaxRows + 1) * kWide, 31), carry(kWide, 32);
-  std::vector<float> logits(kVocab, 9.5f);
+  std::vector<float> logits(kVocab);
+  std::iota(logits.begin(), logits.end(), 0.f);
   ServeRequest request;
   request.spec = 0;
+  {
+    const std::string prefix = R"({"ids":[1],"temperature":0,"spec":0,"stop_ids":[],"max_tokens":2,"pd_full_logits":)";
+    const auto suffix = std::string(R"(,"pd_ticket":")") + std::string(64, 'a') + R"("})";
+    assert(ParseServeRequest(prefix + "1" + suffix, 64).pd_full_logits);
+    Reject([&] { ParseServeRequest(prefix + "2" + suffix, 64); });
+    Reject([&] { ParseServeRequest(prefix + "1}", 64); });
+    auto sampled = request;
+    sampled.sampling.temperature = 0.7;
+    Reject([&] { pd::Check(sampled, false); });
+    pd::Check(sampled, false, true);
+    sampled.sampling.temperature = 0;
+    sampled.sampling.presence_penalty = 1.5;
+    Reject([&] { pd::Check(sampled, false); });
+    pd::Check(sampled, false, true);
+    sampled.think_moe_top_k = 1;
+    Reject([&] { pd::Check(sampled, false, true); });
+    sampled.think_moe_top_k = 0;
+    sampled.output_sampling = sampled.sampling;
+    Reject([&] { pd::Check(sampled, false, true); });
+    sampled.output_sampling.reset();
+    sampled.tool_sampling = sampled.sampling;
+    Reject([&] { pd::Check(sampled, false, true); });
+  }
   auto rx = cfg;
   std::swap(rx.peer, rx.bind);
   const auto send = pd::Reserve::For(a, 256ULL << 20, false, options);
@@ -214,9 +251,23 @@ int main() {
     r.prompt_only = true;
     auto source = ConversationStateIO::Save(e, a, r, stk.data(), carry.data());
     request.pd_ticket = std::string(64, rows == 8192 ? 'a' : 'b');
-    if (rows == 8192)
+    if (rows == 8192) {
       TestLayoutAndIdentityMismatch(listener, cfg, request, *source, ConversationStateIO::HeadBytes(a), logits);
+    }
+    request.pd_full_logits = true;
     assert(listener.ReserveTicket(request.pd_ticket, rows, false));
+    if (rows == 8192) {
+      // The receiver is ready for this ticket. Only the producer's policy
+      // check should stop it, before it can consume the reservation.
+      auto bad = request;
+      bad.sampling.temperature = 0.7;
+      try {
+        pd::Publish(cfg, bad, *source, ConversationStateIO::HeadBytes(a), 4096, 48, logits);
+        assert(false);
+      } catch (const std::runtime_error& error) {
+        assert(std::string_view(error.what()).starts_with("PD supports single-policy text only;"));
+      }
+    }
     pd::Publish(cfg, request, *source, ConversationStateIO::HeadBytes(a), 4096, 48, logits);
     auto refuse = [&] {
       try {
@@ -231,7 +282,13 @@ int main() {
     request.ids[0]++;
     refuse();
     request.ids[0]--;
-    auto out = listener.Claim(request);
+    auto decoder = request;
+    decoder.pd_full_logits = false;
+    decoder.sampling.temperature = 0.7;
+    decoder.sampling.seed = 42;
+    decoder.sampling.presence_penalty = 1.5;
+    pd::Check(decoder, false, true);
+    auto out = listener.Claim(decoder);
     refuse();
     // Claim is strictly single-use, even if a client replays a signed transaction with the same ID.
     if (rows == 8192) {

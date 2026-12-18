@@ -12,6 +12,10 @@ int main() {
       "1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef"};
   const auto pd = ParseBatchedServeSettings(pd_args).pd;
   assert(pd.role == "recv" && !pd.mtp && pd.max_rows == 23552 && pd.port == 35880);
+  assert(!pd.sampled);
+  auto sampled = pd_args;
+  sampled.push_back("--pd-sampled");
+  assert(ParseBatchedServeSettings(sampled).pd.sampled);
   auto extended = pd_args;
   extended.insert(extended.end(), {"--pd-mtp", "--pd-max-rows", "4096"});
   const auto mtp = ParseBatchedServeSettings(extended).pd;
@@ -22,6 +26,8 @@ int main() {
       assert(false);
     } catch (const std::invalid_argument&) {}
   };
+  sampled[3] = "send";
+  reject_pd(sampled);
   reject_pd({"--streams", "2", "--pd-mtp"});
   extended.push_back("--pd-mtp");
   reject_pd(extended);

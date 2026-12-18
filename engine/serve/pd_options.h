@@ -13,7 +13,7 @@ struct Options {
   std::string role, identity, key_file;
   std::array<std::string, 2> bind, peer;
   int port = 0, max_rows = 23552;
-  bool mtp = false;
+  bool mtp = false, sampled = false;
 
   static int Number(std::string_view key, std::string_view value, int high) {
     int n = 0;
@@ -44,6 +44,7 @@ struct Options {
     else throw std::invalid_argument("unknown PD engine option " + std::string(key));
   }
   void Validate() const {
+    if (role == "send" && sampled) throw std::invalid_argument("--pd-sampled is decoder-only");
     if (role != "send" && role != "recv") throw std::invalid_argument("PD needs --pd-native send or recv");
     if (bind[0].empty() || peer[0].empty() || !port || key_file.empty())
       throw std::invalid_argument("PD needs --pd-bind, --pd-peer, --pd-port and --pd-key-file");

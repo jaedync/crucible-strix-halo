@@ -64,6 +64,10 @@ inline BatchedServeSettings ParseBatchedServeSettings(std::span<const std::strin
   for (size_t index=0;index<args.size();) {
     const auto key=args[index++];
     if (!seen.insert(key).second) throw std::invalid_argument("duplicate batch option");
+    if (key == "--pd-sampled") {
+      has_pd = result.pd.sampled = true;
+      continue;
+    }
     if (key == "--pd-mtp") {
       has_pd = result.pd.mtp = true;
       continue;
