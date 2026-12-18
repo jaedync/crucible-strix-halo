@@ -3,6 +3,17 @@
 Releases are numbered `v0.<train>.<fix>`. This file lists the newest release first.
 The same text is in the notes of each release on GitHub.
 
+## v0.46.8 (2026-12-18)
+
+### Multi-slot Mistral 5 Nano uncontended prefill (`+54.6%`), non-strict tool-call passthrough, Open WebUI `think` compatibility, and README copy sweep
+
+- Restored full `4,096`-row prefill chunks on multi-slot Mistral 5 Nano (NemoChonk) deployments whenever other slots are idle (`engine/ffi/{backend.h,nemochonk_backend.h,nemochonk_serve.cc}`, `tests/nemochonk/{test_session.cc,test_serve.cc}`, fixes `#138`), while keeping `512`-row interleaved chunks whenever any slot is actively decoding (decided before `VerifyStep` so `NemoSession` and `NemoServe` stay in lockstep):
+  - Measured live on Radeon 8060S (`gfx1151`, ROCm `10.2`, `3`-run medians vs `v0.46.7`, `386` NemoChonk zero-spill kernels): `--streams 8` uncontended cold `21,252`-token prefill jumped from **`1,566.2` to `2,422.0 tok/s`** (**`+54.6%`**, `13.57 s` to `8.78 s`); `--streams 4` contended `3D + 1P` (`20,127`-token cold prefill overlapping 3 decoding clients) kept max inter-token gap at **`0.377 s`** (`p95 0.367 s` vs `0.380 s` / `0.368 s` on `v0.46.7`).
+- Forwarded valid JSON tool calls with `schema_mismatch` on non-strict tool definitions for Mistral 5 Nano and Inkling-2 instead of aborting agent loops with HTTP `502` (`rust/crucible-chat/src/tools/output.rs`, `rust/crucible-server/tests/e1_response.rs`, `rust/crucible-chat/tests/nemochonk.rs`, via `#139`), keeping `strict: true`, unknown functions, policy violations, and non-object or non-finite JSON arguments fail-closed (`502`).
+- Added top-level `think` compatibility (`rust/crucible-server/src/api.rs`, `rust/crucible-server/src/api/sampling.rs`, `rust/crucible-server/tests/e1_lenient.rs`, `docs/OPENAI_CLIENTS.md`, building on `#140`): standalone `think` accepts booleans or `"low"`, `"medium"`, `"high"`, while Open WebUI `0.14.2`'s leaked `think: false` alongside explicit `reasoning_effort` (or `reasoning.effort`) without `enable_thinking` preserves thinking instead of disabling it silently.
+- Split `rust/test_sanitized.sh` into a parallel `rust-asan` CI job (`.github/workflows/cpu.yml`) so `CPU tests/rust` completes well under the 15-minute job budget.
+- Added the `Copy (T=0)` column (`310.8` Qwen4, `164.8` Flash-Next, `122.6` Inkling-2, `75.9` GLM-5.3 91 GB, `57.6` DeepSeek-V4.1, `155.9` Mistral 5 Nano `tok/s`, measured on `v0.46.7`) and updated the display label to **Mistral 5 Nano (NemoChonk)** (`README.md`, `tools/readme/readme_budget.py`, `docs/BENCHMARKS.md`).
+
 ## v0.46.7 (2026-12-18)
 
 ### NemoChonk-Nano `175.5 / 172.0 tok/s` `C = 8`, `89.6 / 84.0 tok/s` `C = 1`, `2,627 tok/s` `16K` prefill, and fused 16-row batch grids
