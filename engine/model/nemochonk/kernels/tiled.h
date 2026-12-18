@@ -238,8 +238,9 @@ __device__ __forceinline__ void PackedBody(ExpertTable table,Tile tile,const int
   }
 }
 
-static __global__ void __launch_bounds__(128) PackedW2(ExpertTable table,const Tile* tiles,const int* perm,
-                                                       const uint16_t* x,float* y,int slots) {
+[[maybe_unused]] static __global__ void __launch_bounds__(128) PackedW2(
+    ExpertTable table,const Tile* tiles,const int* perm,
+    const uint16_t* x,float* y,int slots) {
   Tile tile=tiles[blockIdx.y];
   tile.span=PackedSpan(tiles,blockIdx.y,gridDim.y);
   if (!tile.span) return;

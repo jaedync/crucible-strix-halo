@@ -251,8 +251,8 @@ __device__ __forceinline__ void FirstBody(PanelStage& stage,PanelExpert w,const 
   }
 }
 
-static __global__ void __launch_bounds__(128) PackedW1(ExpertTable table,const Tile* tiles,
-    const uint16_t* x,uint16_t* y,const uint16_t* activation,int slots) {
+[[maybe_unused]] static __global__ void __launch_bounds__(128) PackedW1(
+    ExpertTable table,const Tile* tiles,const uint16_t* x,uint16_t* y,const uint16_t* activation,int slots) {
   const Tile tile=tiles[blockIdx.y];
   const int span=PanelSpan(tiles,blockIdx.y,gridDim.y);
   if (!span || tile.expert==kExperts) return;
