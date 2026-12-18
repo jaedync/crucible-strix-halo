@@ -340,4 +340,5 @@ class Cache {
 
 #include "batch_attention.h"
 #include "fused_mixture.h"
+#include "fused_decode.h"
 #include "batch_pass.h"

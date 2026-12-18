@@ -166,9 +166,9 @@ struct Head {
 // and normalizes the result. Wave 7 prepares the scalar recurrence factors.
 // All waves participate in every update and readout.
 template <int Threads, bool Snapshots, bool Batched=false>
-__global__ void __launch_bounds__(Threads) scan(int rows, GdpWeights weights, GdpRows io,
-                                                GdpState initial, GdpState dest,
-                                                const GdpWindow* windows=nullptr, int layer=0) {
+__device__ __forceinline__ void scan_body(int rows, GdpWeights weights, GdpRows io,
+                                           GdpState initial, GdpState dest,
+                                           const GdpWindow* windows=nullptr, int layer=0) {
   if constexpr (Batched) {
     const auto w = windows[blockIdx.y];
     const int f=w.first;
@@ -321,6 +321,13 @@ __global__ void __launch_bounds__(Threads) scan(int rows, GdpWeights weights, Gd
   }
 }
 
+template <int Threads, bool Snapshots, bool Batched=false>
+__global__ void __launch_bounds__(Threads) scan(int rows, GdpWeights weights, GdpRows io,
+                                                GdpState initial, GdpState dest,
+                                                const GdpWindow* windows=nullptr, int layer=0) {
+  scan_body<Threads,Snapshots,Batched>(rows,weights,io,initial,dest,windows,layer);
+}
+
 // Each thread handles adjacent pairs for coalesced BF16 norm reads. A write
 // updates all streams before either read. Each read uses its own RMS divisor.
 template <bool Native>
@@ -447,9 +454,9 @@ __device__ __forceinline__ float RoundBf(float x) {
 // A decode row has only eight waves. Issue the independent reads before
 // any in-place writes so the GPU can overlap their memory latency. Keep
 // the same 12 FMAs per thread and the same RMS tree as residual().
-template<bool Two, bool Extra, bool Panel, class Storage>
-__global__ void __launch_bounds__(Panel ? 512 : 256) WidePrepared(Storage* __restrict__ streams, WideRead a,
-                                                     WideRead b, WideWrite w, WideFactors factors) {
+template<bool Two, bool Extra, bool Panel, class Storage, class Store>
+__device__ __forceinline__ void WideBody(Storage* __restrict__ streams, WideRead a, WideRead b,
+                                         WideWrite w, WideFactors factors, Store store) {
   constexpr int Threads=256, reads=Two ? 2 : 1, count=kWideWidth/Threads;
   constexpr int rows=Panel ? 2 : 1;
   const int tid=threadIdx.x, rank=Panel ? threadIdx.y : 0;
@@ -505,7 +512,7 @@ __global__ void __launch_bounds__(Panel ? 512 : 256) WidePrepared(Storage* __res
     for (int i=0;i<count;++i) {
       const float value=RoundBf(mixed[r][i]*inv*norm[r][i]);
       if constexpr (Panel) tile[rank][r][tid+i*Threads]=uint16_t(__float_as_uint(value)>>16);
-      else (r ? b : a).output[row+tid+i*Threads]=value;
+      else store(r,(r ? b : a).output,row+tid+i*Threads,value);
     }
   }
   if constexpr (Panel) {
@@ -521,6 +528,12 @@ __global__ void __launch_bounds__(Panel ? 512 : 256) WidePrepared(Storage* __res
       __builtin_memcpy(dst+8*offset,&tile[z][r][8*col],16);
     }
   }
+}
+
+template<bool Two, bool Extra, bool Panel, class Storage>
+__global__ void __launch_bounds__(Panel ? 512 : 256) WidePrepared(Storage* __restrict__ streams, WideRead a,
+                                                     WideRead b, WideWrite w, WideFactors factors) {
+  WideBody<Two,Extra,Panel>(streams,a,b,w,factors,[](int,float* y,size_t i,float value) { y[i]=value; });
 }
 
 inline bool overlaps(float* a, size_t na, float* b, size_t nb) {

@@ -43,8 +43,7 @@ __device__ __forceinline__ float Sum(float v) {
 }
 
 template<bool Activate>
-__device__ __forceinline__ uint16_t InputValue(const float* x,unsigned i,bool mx) {
-  uint16_t raw = format::Bfloat(x[i]);
+__device__ __forceinline__ uint16_t InputBits(uint16_t raw,bool mx) {
   if constexpr (Activate) {
     // Unlike routed W1, the shared and dense clamps round only after squaring.
     const float z = fmaxf(0.f,16.f*tanhf(format::Expand(raw)/16.f));
@@ -59,6 +58,11 @@ __device__ __forceinline__ uint16_t InputValue(const float* x,unsigned i,bool mx
     if (peak) raw = format::Prepare(raw,format::Scale(biased));
   }
   return raw;
+}
+
+template<bool Activate>
+__device__ __forceinline__ uint16_t InputValue(const float* x,unsigned i,bool mx) {
+  return InputBits<Activate>(format::Bfloat(x[i]),mx);
 }
 
 template<bool Activate=false>
@@ -241,8 +245,8 @@ __device__ __forceinline__ void ExpertRows(
 // A wave ballot covers slots 0..31 and a second one covers slots 32..39.
 // Use route IDs, not the top-k rank: ranks can change between draft rows.
 template<int Cache, int K, int N, bool Stagger=true, bool Merge=false, bool Striped=false, int Cols=1, bool Packed=false>
-__global__ void __launch_bounds__(kNemoThreads) ExpertKernel(
-    ExpertTable table, const int* ids, const float* x, float* y, bool activate) {
+__device__ __forceinline__ void ExpertBody(
+    ExpertTable table, const int* ids, const float* x, float* y, bool activate, int count) {
   const int slot=blockIdx.y, lane=threadIdx.x&31;
   const int id=ids[slot];
   if (unsigned(id)>=kExperts) {
@@ -250,7 +254,6 @@ __global__ void __launch_bounds__(kNemoThreads) ExpertKernel(
     return;
   }
   if constexpr (Merge) {
-    const int count=gridDim.y;
     const uint64_t low=__ballot(lane<count && ids[lane]==id);
     const uint64_t high=__ballot(lane+32<count && ids[lane+32]==id);
     uint64_t mask=low|(high<<32);
@@ -272,6 +275,12 @@ __global__ void __launch_bounds__(kNemoThreads) ExpertKernel(
     }
   }
   ExpertRows<Cache,K,N,Stagger,1,Striped,Cols,Packed>(table,id,&slot,x,y,activate);
+}
+
+template<int Cache, int K, int N, bool Stagger=true, bool Merge=false, bool Striped=false, int Cols=1, bool Packed=false>
+__global__ void __launch_bounds__(kNemoThreads) ExpertKernel(
+    ExpertTable table, const int* ids, const float* x, float* y, bool activate) {
+  ExpertBody<Cache,K,N,Stagger,Merge,Striped,Cols,Packed>(table,ids,x,y,activate,gridDim.y);
 }
 
 // Match the four streams of the lossless head decoder, including the

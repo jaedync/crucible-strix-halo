@@ -10,16 +10,16 @@ __device__ __forceinline__ float WaveMax(float value) {
 
 // All waves see the same winning wave. Only that wave replaces its
 // nominee. First-set-bit at both levels breaks ties by smallest ID.
-__global__ void RoutePrepared(vector_ops::Router batch,float* down) {
+__device__ __forceinline__ void RouteRow(vector_ops::Router batch,float* down,int row) {
   constexpr int waves=kExperts/32;
   static_assert(waves<=32 && kExperts%32==0 && kLatent%32==0);
   __shared__ float peaks[waves];
   __shared__ int winners[waves];
   const int t=threadIdx.x,lane=t%32,wave=t/32;
-  auto op=batch.Row(blockIdx.x);
+  auto op=batch.Row(row);
   float score=op.Score(t);
   if (isnan(score)) score=-INFINITY;
-  down+=blockIdx.x*kLatent;
+  down+=row*kLatent;
   for (int i=t;i<kLatent;i+=kExperts)
     down[i]=k::format::Expand(k::linear::InputValue<false>(down,i,true));
   bool refresh=true;
@@ -45,6 +45,10 @@ __global__ void RoutePrepared(vector_ops::Router batch,float* down) {
   if (!t) op.Finish();
 }
 
+__global__ void RoutePrepared(vector_ops::Router batch,float* down) {
+  RouteRow(batch,down,blockIdx.x);
+}
+
 inline void RouteAndPrepare(int* ids,float* weights,const float* logits,const float* bias,float* down,int m) {
   RoutePrepared<<<m,kExperts>>>({ids,weights,logits,bias},down);
   HIP_OK(hipGetLastError());
@@ -52,10 +56,18 @@ inline void RouteAndPrepare(int* ids,float* weights,const float* logits,const fl
 
 // Keep the scalar mix order, BF16 boundaries and the RMS tree. Each
 // thread owns the same three columns as the separate normalization.
-__global__ void MixNorm(float* out,const float* x,const float* weights,const uint16_t* gain) {
+__global__ void MixNorm(float* out,const float* x,const float* weights,const uint16_t* gain,
+                        int rows,float* shared) {
   constexpr int step=vector_ops::kNormThreads,cols=kLatent/step;
-  static_assert(kLatent%step==0);
+  static_assert(kLatent%step==0 && kInner%step==0);
   const int row=blockIdx.x, lane=threadIdx.x;
+  // The shared W1 result uses the same number of threads per MX group.
+  // Its activation and the routed reduction have no data dependency.
+  if (row>=rows) {
+    const int i=(row-rows)*step+lane;
+    shared[i]=k::format::Expand(k::linear::InputValue<true>(shared,i,true));
+    return;
+  }
   x+=row*kTop*kLatent;
   weights+=row*kTop;
   float mixed[cols]={};
@@ -79,8 +91,10 @@ __global__ void MixNorm(float* out,const float* x,const float* weights,const uin
   }
 }
 
-inline void MixAndNormalize(float* out,const float* x,const float* weights,const uint16_t* gain,int m) {
-  MixNorm<<<m,vector_ops::kNormThreads>>>(out,x,weights,gain);
+inline void MixAndNormalize(float* out,const float* x,const float* weights,const uint16_t* gain,int m,
+                            float* shared=nullptr) {
+  const int blocks=m+(shared ? m*kInner/vector_ops::kNormThreads : 0);
+  MixNorm<<<blocks,vector_ops::kNormThreads>>>(out,x,weights,gain,m,shared);
   HIP_OK(hipGetLastError());
 }
 }  // namespace crucible::nemochonk::gpu

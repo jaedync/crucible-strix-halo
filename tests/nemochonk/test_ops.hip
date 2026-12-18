@@ -58,10 +58,78 @@ void CheckFusedMixture() {
   GpuOps::Mix(reference.ptr,raw.ptr,weights.ptr,kLatent,m);
   GpuOps::Norm(reference.ptr,reference.ptr,gain.ptr,nullptr,m,kLatent,true);
   gpu::RouteAndPrepare(routes.ptr,w.ptr,logits.ptr,offset.ptr,x.ptr,m);
-  gpu::MixAndNormalize(actual.ptr,raw.ptr,w.ptr,gain.ptr,m);
+  fixture::Buffer<float> shared(output), activated(m*kInner);
+  kernels::linear::InputKernel<true><<<m*kInner/256,256>>>(shared.ptr,activated.ptr,m*kInner,true);
+  gpu::MixAndNormalize(actual.ptr,raw.ptr,w.ptr,gain.ptr,m,shared.ptr);
   check(hipGetLastError());
+  auto ref=activated.Get(), result=shared.Get();
+  if (!std::equal(ref.begin(),ref.end(),result.begin())) throw std::runtime_error("shared W2 input differs");
   if (ids.Get()!=routes.Get() || weights.Get()!=w.Get() || prepared.Get()!=x.Get() || reference.Get()!=actual.Get())
     throw std::runtime_error("fused expert preparation or reduction differs");
+}
+
+void CheckWideDecode() {
+  // Use different streams, nontrivial retention and uneven MX groups. Both
+  // the unquantized indexer input and the MX projection input must survive.
+  constexpr int m=4, n=m*kWidth;
+  std::vector<float> values(n*3), mid(m*kTop*kInner);
+  for (int i=0;i<n*3;++i) values[i]=(i%103-51)*0.0137f;
+  for (size_t i=0;i<mid.size();++i) mid[i]=(int(i%137)-68)*0.0271f;
+  fixture::Buffer<float> ref(values),streams(values),update(values),extra(values),input(mid),expected(mid.size());
+  fixture::Buffer<float> x(n),shortcut(n),prepared(n),y(n),second(n),packed(n);
+  fixture::Buffer<uint16_t> gain(std::vector<uint16_t>(kWidth,0x3fc0));
+  kernels::WideFactors factors{{{.25f,.5f,.75f},{.125f,.25f,.5f},{1.f,.75f,.25f},{.95f,.99f,.91f}}};
+  kernels::WideWrite w{update.ptr,extra.ptr,nullptr,nullptr};
+  check(kernels::ApplyWide(nullptr,m,ref.ptr,{nullptr,gain.ptr,x.ptr},{nullptr,gain.ptr,shortcut.ptr},w,factors));
+  check(kernels::PrepareInput(x.ptr,prepared.ptr,n,true,nullptr));
+  check(kernels::PrepareInput(input.ptr,expected.ptr,mid.size(),true,nullptr));
+  gpu::WideDecode(streams.ptr,{nullptr,gain.ptr,y.ptr},{nullptr,gain.ptr,second.ptr},w,factors,packed.ptr,input.ptr,m);
+  if (streams.Get()!=ref.Get() || x.Get()!=y.Get() || shortcut.Get()!=second.Get() ||
+      packed.Get()!=prepared.Get() || input.Get()!=expected.Get())
+    throw std::runtime_error("decode wide, shortcut or MX rounding differs");
+}
+
+// Exercise boundaries between projection grids. Include a 768-wide Q8
+// input with a partial wave and both the panel and plain Q8 layouts.
+struct DecodeProbe {
+  fixture::Buffer<uint8_t> codes;
+  fixture::Buffer<uint16_t> scales;
+  fixture::Buffer<float> expected,actual;
+  kernels::g64::Matrix w;
+  DecodeProbe(int n,int k,int bits,bool panel=false) :
+      codes(Codes(n*k*bits/8)), scales(std::vector<uint16_t>(n*k/(bits==8 ? 64 : 32),0x3a80)),
+      expected(n*4),actual(n*4),w{codes.ptr,scales.ptr,n,k,panel,bits} {}
+  static std::vector<uint8_t> Codes(int size) {
+    std::vector<uint8_t> data(size);
+    for (int i=0;i<size;++i) data[i]=uint8_t((i%1237)*47+(i/173)%229);
+    return data;
+  }
+  gpu::Projection Target() { return {w,actual.ptr}; }
+  template<bool Round> void Compare(const float* x,int rows) {
+    check(kernels::g64::Project<Round>(w,x,expected.ptr,rows));
+    auto ref=expected.Get(), result=actual.Get();
+    if (std::memcmp(ref.data(),result.data(),rows*w.n*sizeof(float)))
+      throw std::runtime_error("decode projection grid differs");
+  }
+};
+
+void CheckDecodeGrids() {
+  std::vector<float> input(4*4096);
+  for (size_t i=0;i<input.size();++i) input[i]=(int(i%1031)-515)*0.0017f;
+  fixture::Buffer<float> src(input);
+  DecodeProbe q(384,kWidth,4), logits(96,kWidth,8), gate(kExperts,kWidth,8,true), down(kLatent,kWidth,5);
+  DecodeProbe shared(384,kInner,5), up(384,kLatent,8);
+  for (int m=1;m<=4;++m) {
+    const float *x=src.ptr, *shortcut=src.ptr+128;
+    gpu::ProjectInput<4,5>({x,x,shortcut,q.Target(),{},{},logits.Target(),gate.Target(),down.Target()},m);
+    q.Compare<true>(x,m);
+    logits.Compare<true>(x,m);
+    gate.Compare<false>(shortcut,m);
+    down.Compare<false>(shortcut,m);
+    gpu::ProjectPair<5>(x,shared.Target(),shortcut,up.Target(),m);
+    shared.Compare<true>(x,m);
+    up.Compare<true>(shortcut,m);
+  }
 }
 
 void CheckWinners() {
@@ -149,6 +217,8 @@ void CheckDraftCache() {
 
 int main() {
   CheckFusedMixture();
+  CheckWideDecode();
+  CheckDecodeGrids();
   CheckWinners();
   CheckDraftCache();
   CheckRaggedAttention();

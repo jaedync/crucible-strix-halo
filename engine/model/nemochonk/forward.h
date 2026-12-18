@@ -256,6 +256,16 @@ class Network final : public Model {
       // The previous writer and both readers use the same three streams.
       // Read the shortcut before this mixer changes the streams.
       Wide(a_->x,l.first,l.shortcut,m,i);
+      if (FuseDecode(m)) {
+        const auto* next=l.shortcut.read ? &plan_.layers[i+1].experts : nullptr;
+        switch (kPattern[i]) {
+          case 'M': DecodeGdp(l.recurrent,m,l.index,next); break;
+          case '*': Attention(l.attention,m,pos,l.index,next); break;
+          case '-': Mx(a_->mid,a_->x,l.dense.w1,m); DenseOutput(l.dense,m); break;
+          case 'E': DecodeMixture(l.experts,m); break;
+        }
+        continue;
+      }
 #else
       Wide(a_->x,l.first,m);
       if (l.shortcut.read) Wide(a_->shortcut,l.shortcut,m);
@@ -373,6 +383,9 @@ class Network final : public Model {
   int LogitRows() const { return logit_rows_; }
  private:
 #ifdef __HIPCC__
+  bool FuseDecode(int m) const { return !exact_ && !prefill_ && m<=gpu::kMaxVerify; }
+  void DecodeGdp(const RecurrentWeights&,int,int,const ExpertWeights*);
+  void DecodeMixture(const ExpertWeights&,int);
   void BatchHead(const float*,int);
   void ProposeBatch(std::span<const DecodeRow>,gpu::Windows&);
   void DraftRows(const gpu::Pass&,int);
@@ -485,7 +498,12 @@ class Network final : public Model {
     }
     kernels::WideRead second{};
     if (shortcut.read) second = {shortcut.read,shortcut.norm,a_->shortcut};
-    if (!exact_ && i) {
+    if (FuseDecode(m) && i && i<kPattern.size() && kPattern[i]!='M') {
+      // Only the DSA index projection still needs the raw wide read.
+      float* mx=kPattern[i]=='*' ? a_->gpu.prepared : y;
+      float* mid=kPattern[i]=='E' ? a_->expert_mid : nullptr;
+      gpu::WideDecode(a_->streams,{r.read,r.norm,y},second,write,wide_[i-1],mx,mid,m);
+    } else if (!exact_ && i) {
       if (m%512==0 && i<kPattern.size() && kPattern[i]=='M')
         HIP_OK(kernels::ApplyWide<true>(nullptr,m,a_->packed_streams,{r.read,r.norm,y},second,write,wide_[i-1]));
       else if (!pass_ && m>gpu::kMaxVerify)
@@ -562,10 +580,21 @@ class Network final : public Model {
     Bf(a_->ik,a_->x,w.ik,m,128);
     Norm(a_->ik,a_->ik,w.k_norm,m,128,w.k_bias);
   }
-  void Attention(const AttentionWeights& w, int m, int pos, int layer) {
-    const auto* prepared = Prepare(a_->x,m*kWidth);
-    Mx(a_->q,prepared,w.q,m);
-    Keys(w,prepared,m);
+  void Attention(const AttentionWeights& w, int m, int pos, int layer,
+                 [[maybe_unused]] const ExpertWeights* next=nullptr) {
+#ifdef __HIPCC__
+    if (next) {
+      gpu::ProjectInput<6,5>({a_->gpu.prepared,a_->x,a_->shortcut,{w.q.q8,a_->q},{w.k.q8,a_->k},
+          {w.v.q8,a_->v},{w.ik.q8,a_->ik},{next->gate.q8,a_->routing},{next->down.q8,a_->down}},m);
+      Norm(a_->ik,a_->ik,w.k_norm,m,128,w.k_bias);
+      gpu::RouteAndPrepare(a_->indices,a_->weights,a_->routing,next->bias,a_->down,m);
+    } else
+#endif
+    {
+      const auto* prepared = Prepare(a_->x,m*kWidth);
+      Mx(a_->q,prepared,w.q,m);
+      Keys(w,prepared,m);
+    }
     // Before eviction, every visible position participates. Store index
     // keys for later queries, but omit queries and scores that cannot filter.
     int context=pos+m;
@@ -586,7 +615,12 @@ class Network final : public Model {
       Dsa(a_->heads+i*4096,a_->q+i*4096,a_->k+i*256,a_->v+i*256,a_->iq+i*512,
           a_->ik+i*128,a_->iw+i*4,slot_->kv[layer].Data(),scratch_.Data(),pos+i,layer==kDsa);
 #endif
-    Mx(a_->update,Prepare(a_->heads,m*4096),w.out,m);
+    const auto* input=Prepare(a_->heads,m*4096);
+#ifdef __HIPCC__
+    if (next) return gpu::ProjectExperts<6,false>({next->table,a_->indices,a_->down,a_->expert_mid},
+                                                 {w.out.q8,a_->update},input,m);
+#endif
+    Mx(a_->update,input,w.out,m);
   }
   void Dense(const DenseWeights& w, int m) {
 #ifdef __HIPCC__
@@ -604,6 +638,9 @@ class Network final : public Model {
     }
 #endif
     Mx(a_->mid,Prepare(a_->x,m*kWidth),w.w1,m);
+    DenseOutput(w,m);
+  }
+  void DenseOutput(const DenseWeights& w,int m) {
     const int count=m*w.w1.n;
 #ifdef __HIPCC__
     kernels::linear::InputKernel<true><<<count/256,256>>>(a_->mid,a_->gpu.prepared,count,true);
@@ -734,4 +771,5 @@ class Network final : public Model {
 }  // namespace crucible::nemochonk
 #ifdef __HIPCC__
 #include "batch_forward.h"
+#include "decode_forward.h"
 #endif
