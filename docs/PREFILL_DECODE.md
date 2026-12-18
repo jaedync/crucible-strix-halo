@@ -81,3 +81,25 @@ Run the CPU suites in CONTRIBUTING.md, including the native and wire tests. Exer
 A predicted cache hit is provisional. If the actual open leaves at least the threshold uncached, the scheduler closes the slot before any local prefill and retries the producer once. Other requests can use that slot while preparation runs. A cancelled request does not reopen. If remote preparation fails, local admission remains available. At most 16 retry workers can run. At saturation the request stays local.
 
 Size host cache after subtracting snapshot staging and slot checkpoints. An SSD tier can preserve evicted conversation tails when many long sessions compete for RAM. Keep the host reserve and disk free-space guard intact.
+
+## Tuning
+
+The default `threshold` remains 4096. Start there for low follow-up latency. Try 2048 for more isolation, or 1024 when keeping active streams moving matters more than the new turn's first token. The decoder estimates uncached rows. The producer must also process generated tokens it never saw and can miss earlier cache entries.
+
+Measured on d6a5726 (the staging reservation change). On one pair of 128 GB gfx1151 hosts, four greedy counting streams ran alongside seven warm edits (384 to 4,608 new rows after 256 generated tokens). Qwen4 5.07 bpw, Q8 KV, speculative depth 7, 12 decoder slots and default interleaving. Each cell shows the median of three rotating rounds (min to max). Rate retained compares output during each first-token wait to the preceding 1.5 seconds. Producer time sums follow-ups only.
+
+| Threshold | Median rate retained | Median time to first token | Producer time |
+|---:|---:|---:|---:|
+| 4096 | 30.3% (28.8 to 31.8) | 0.76 s (0.75 to 0.77) | 2.98 s (2.98 to 2.98) |
+| 2048 | 51.1% (50.4 to 51.3) | 0.75 s (0.73 to 0.77) | 6.99 s (6.99 to 6.99) |
+| 1024 | 99.6% (97.6 to 99.9) | 1.65 s (1.58 to 1.65) | 10.43 s (10.36 to 10.45) |
+
+At 2048 instead of 4096, the 2,304 and 3,584-row turns moved to the producer. Their median first-token waits rose from 0.92 and 1.17 s to 2.52 and 1.58 s. Measure your own edit mix before lowering the threshold.
+
+Other observations from [the tuning experiments](https://github.com/jaedync/crucible-strix-halo/issues/130):
+
+- A four-layer decoder interval protected running streams but increased the incoming turn's wait for its first token.
+- A 2,048-row grid slowed cold producer prefills.
+- A 24,576-row producer launch saved only 0.14 s on an 18,432-row cold prompt.
+- Overlapping sends could hide at most 2% of producer time in a separate agent trace.
+- Simulated shortest-first scheduling increased aggregate waiting time on that trace.
