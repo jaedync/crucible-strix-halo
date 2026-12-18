@@ -6,10 +6,21 @@ These results come from one test machine, a Framework Desktop with a Ryzen AI Ma
 The GPU is a Radeon 8060S, gfx1151, with 40 compute units.
 [Calibration](CALIBRATION.md) records the measured limits and host setup.
 
-The [README](../README.md) shows the v0.44.28 four-family sweep and the v0.44.30 DeepSeek 1017 measurements.
-The v0.44.31 DeepSeek 1214 results are in the section below.
+The [README](../README.md) shows the `v0.44.28` four-family sweep, the `v0.44.31` DeepSeek-V4.1-Flash 1214 measurements, the `v0.46.7` verbatim copy sweep, and the `v0.48.0` Mistral 5 Nano single-stream decode results (`v0.46.7` for `16K` prefill, copy, and `8`-stream concurrency).
 The [four-family sweep](#unified-v04428-sweep) includes concurrent requests. DeepSeek uses one stream and longer inputs.
 Compare rates only for the same prompts, pack, settings and stream count. Some earlier tables cite commits from private development branches.
+
+## Mistral 5 Nano (NemoChonk) v0.48.0
+
+As of `v0.48.0` (Dec 18, 2026), we measured the strictly lossless decode roofline optimizations (`0.0000` nats KLD delta, bit-exact tokens, `0` register spills) on the 128 GB Radeon 8060S (`gfx1151`, ROCm 10.2) using the default `4.41 bpw` packed Mistral 5 Nano checkpoint in the direct engine benchmark (`64` decode tokens per prompt, `prose` and `math` suites, `T=1` with `top_p=0.95` and `min_p=0.005`, `3`-run mean).
+
+| Workload | Speculation | Measured rate (tok/s) | Notes |
+|---|---|---:|---|
+| `C=1` prose, `T=1` | `MTP-3` (`spec=3`) | **89.35** | Up from `83.54 tok/s` (`+7.0%`, direct bench) |
+| `C=1` prose, `T=0` | `MTP-5` (`spec=5`) | **95.25** | Single-stream greedy default (direct bench) |
+| `C=1` math, `T=1` | `MTP-3` / `MTP-5` | **106.49 / 111.78** | Sampled reasoning and math (direct bench) |
+| `C=4` prose, `T=1` | `MTP-3` (`spec=3`) | **170.85** | Four concurrent streams (direct bench; distinct from `v0.46.7` HTTP `8`-stream sweep) |
+| Cold prefill (`n=2048`) | Default | **2,653.6** | `2K` prompt prefill (direct bench) |
 
 ## Verbatim Copy Sweep v0.46.7
 
@@ -411,7 +422,7 @@ As of `v0.44.20` (Dec 13, 2026, Radeon 8060S `gfx1151`, 128 GB UMA, ROCm 10.2, `
 | `16K` prefill (`14,733` tok) | `4,469.86 tok/s` | `4,487.87 tok/s` | `4,474.84 tok/s` | `-0.29%` / `+0.11%` |
 | `128K` prefill (`124,610` tok, 6-run mean) | `32.8 s` | `31.7 s` | `31.3 s` | `-1.3%` / `-4.6%` wall time |
 
-## Crucible v0.44.19: Inkling 2 Mini Multi-Stream `--dflash` (`158.7 tok/s` `B=8` Greedy, `151.0 tok/s` `T=1.0`, `1.82x–1.92x`) (ROCm 10.2)
+## Crucible v0.44.19: Inkling 2 Mini Multi-Stream `--dflash` (`158.7 tok/s` `B=8` Greedy, `151.0 tok/s` `T=1.0`, `1.82x to 1.92x`) (ROCm 10.2)
 
 As of `v0.44.19` (Dec 13, 2026, Radeon 8060S `gfx1151`, 128 GB UMA, ROCm 10.2, `platform_profile=performance`), Inkling 2 Mini routes concurrent `--dflash` bursts (`B >= 3`) into batched AR while staging per-slot FP32 target taps via `DFlashScatterTapsSlotsKernel` (`9` VGPRs, `0` spills) into a pre-allocated 256-row deferred ring, flushing surviving slots back into solo DFlash via one batched `CommitDFlashContextTu` call (`119/119` zero-spill kernels on both ROCm 10.2 and ROCm 7.2, `7/7` `CRUCIBLE_EXACT=1` SHA-256 parity across `B=1 -> B=4 -> B=1` transitions). All measurements are 2-round interleaved ABBA runs on live `crucible serve --dflash --streams 8` against shipped `v0.44.18` on `Inkling-2-Mini` SAGE EXL3 `4.09 bpw`.
 
@@ -827,8 +838,7 @@ Values use **min / median / max**.
 
 The 4K range is wide. Do not use one sample as a stable performance claim.
 Percentages are analytical model ratios, not measured hardware utilization.
-Raw frozen evidence (`bench/suite/results/2026-10-03-main-45c3f0e-three/README.md`, in the tag `archive/pre-reset-2026-10-22`) preserves all six sessions and source verification.
-Fresh `c5dfa33` suite binaries are built. Their three-repetition device results remain pending.
+Raw frozen evidence (`bench/suite/results/2026-10-03-main-45c3f0e-three/README.md`, in the tag `archive/pre-reset-2026-10-22`) preserves all six sessions and source verification as of `45c3f0e`.
 
 ## Post-push regression check
 
