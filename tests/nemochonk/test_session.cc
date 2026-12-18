@@ -19,8 +19,8 @@ struct Fake : Model {
     ++waits;
     if (fail_sync) throw Failure(CRUCIBLE_E_DEVICE,"deferred device error");
   }
-  std::vector<float> scores = std::vector<float>(4*32);
-  std::array<int,4> greedy{};
+  std::vector<float> scores = std::vector<float>(8*32);
+  std::array<int,8> greedy{};
   int fetched=0, draft_limit=3, proposed=0;
   std::span<const int> Greedy() const override { return greedy; }
   void Reset() override { end = 0; state = 0; }
@@ -669,7 +669,51 @@ void FuzzPacked() {
   for (size_t i=0;i<clients.size();++i) if (clients[i].active) session.Close(i+1);
   assert(finished>200 && cancelled>50 && hits>200 && !session.Poisoned());
 }
+// Force the same suffix with all eight possible rollback frontiers. The
+// checksum includes all committed inputs, even when the output repeats.
+void CheckLookup() {
+  struct Copy : Fake {
+    void Target(std::span<const int> ids,int pos,int rows) override {
+      Fake::Target(ids,pos,rows);
+      for (int i=0;i<rows;++i) greedy[i]=pos+int(ids.size())-rows+i==9 ? 31 : 3;
+    }
+  } model;
+  NemoSession session(model,256,true);
+  std::mt19937 rng(632);
+  for (int trial=0;trial<128;++trial) {
+    OpenRequest r;
+    r.lookup=7;
+    r.lookup_min=1;
+    r.spec=trial%2 ? 3 : 0;
+    r.max_tokens=10+rng()%12;
+    r.cache_control="bypass";
+    r.default_stop=false;
+    r.ids={31,3,3,3,3,3,3,3,10,11};
+    const int match=trial%8;
+    if (match<7) r.ids[1+match]=17;
+    session.Open(1,r);
+    assert(session.PrefillBatch({1}).front().token==31);
+    auto events=session.SpecStep(1);
+    assert(events.front().draft_proposed==7 && int(events.size())==1+match);
+    int n=1;
+    for (;;) {
+      for (const auto& e:events) {
+        if (e.kind==CRUCIBLE_EVENT_DONE) break;
+        assert(e.token==3);
+        ++n;
+      }
+      if (events.back().kind==CRUCIBLE_EVENT_DONE) break;
+      events=session.SpecStep(1);
+    }
+    uint32_t sum=0;
+    for (int id:r.ids) Fake::Next(sum,id);
+    Fake::Next(sum,31);
+    for (int i=2;i<n;++i) Fake::Next(sum,3);
+    assert(n==r.max_tokens && model.state==sum);
+  }
+}
 int main() {
+  CheckLookup();
   // Batched proposals are optional. A near tie must not buy a target
   // row merely to find out that the next draft token is uncertain.
   assert(PlanDraft(0,1.99f)==DraftAction::Discard);

@@ -107,8 +107,8 @@ fn all_slots_share_weights_but_pay_for_their_own_kv_state_and_resume() {
         let extra = streams as u64 - 1;
         let base = resident_bytes(ctx).unwrap() + extra * (6440 * ctx as u64 + 160 * mib);
         for resume in [false, true] {
-            let expected =
-                if streams == 1 { base } else { base + (64 + 32 * streams as u64 * u64::from(resume)) * mib };
+            let prompt = if streams > 1 && resume { 32 * streams as u64 } else { 0 };
+            let expected = base + (64 + 112 * streams as u64 + prompt) * mib;
             let mut h = host(96, 80);
             let kb = (expected + (8192 + 2048) * mib).div_ceil(1024);
             h.mem_available_kb = Some(kb);
@@ -426,7 +426,8 @@ fn pinned_headers_and_zero_config() {
         assert!(prepare(host(128, 120), &opts).is_err(), "{opts:?}");
     }
     assert!(prepare(host(96, 40), &["--no-auto-fit"]).is_err());
-    assert!(prepare(host(128, 120), &["--lookup", "7"]).is_err());
+    prepare(host(128, 120), &["--lookup", "7"]).unwrap();
+    assert!(prepare(host(128, 120), &["--lookup", "8"]).is_err());
     assert!(prepare(host(128, 120), &["--max-thinking-tokens", "1"]).is_err());
     prepare(host(128, 120), &["--slot-resume", "1", "--session-replay", "1", "--conversation-cache-mib", "256"])
         .unwrap();

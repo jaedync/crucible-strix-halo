@@ -55,10 +55,10 @@ int main(int argc, char** argv) {
   StreamFixture();
   assert(Reservation(1048576) == 66966697216ULL);
   constexpr uint64_t mib = 1ULL << 20;
-  assert(AdditionalReservation(1048576,1,true,2048)==2048*mib);
+  assert(AdditionalReservation(1048576,1,true,2048)==(2048+64+112)*mib);
   for (int n=2; n<=8; ++n) {
     const int ctx=1048576/n;
-    const uint64_t extra=(n-1)*(6440ULL*ctx+160*mib)+64*mib;
+    const uint64_t extra=(n-1)*(6440ULL*ctx+160*mib)+(64+112*n)*mib;
     assert(AdditionalReservation(ctx,n,false,0)==extra);
     assert(AdditionalReservation(ctx,n,true,2048)==extra+(2048+32*n)*mib);
   }
