@@ -30,7 +30,7 @@ inline void Network::DecodeGdp(const RecurrentWeights& w,int m,int layer,const E
   // Unlike the prompt layout, decay/beta and routing are live together.
   static_assert(std::size_t(gpu::kFusedRows)*kernels::kGdpLogits<=kExactChunk*72);
   static_assert(kPattern.find("MM")==std::string_view::npos && kPattern.find("*M")==std::string_view::npos);
-  const auto* input=m>4 ? a_->gpu.prepared : a_->x;
+  const auto* input=m>6 ? a_->gpu.prepared : a_->x;
   gpu::InputGrid grid{input,a_->x,a_->shortcut,{w.input,a_->expert_mid},{},{},{w.logits,a_->beta},{},{}};
   if (next) {
     grid.gate={next->gate.q8,a_->routing};
@@ -84,7 +84,7 @@ template<int Bits> inline void Network::DecodeMixture(const ExpertWeights& w,int
                               {w.shared.w1.q8,shared},a_->x,m);
   // W2 has consumed the routed W1 activation. Its storage can now
   // hold the packed shared W1 activation without an in-place transpose.
-  auto* packed=Bits==5 && m>4 ? reinterpret_cast<uint16_t*>(a_->mid) : nullptr;
+  auto* packed=Bits==5 && m>6 ? reinterpret_cast<uint16_t*>(a_->mid) : nullptr;
   gpu::MixAndNormalize(a_->mixture,a_->gpu.expert_out,a_->weights,w.norm,m,shared,packed);
   if constexpr (Bits==4) {
     gpu::ProjectPair<Bits>(shared,{w.shared.w2.q8,a_->update},a_->mixture,{w.up.q8,a_->routed},m);

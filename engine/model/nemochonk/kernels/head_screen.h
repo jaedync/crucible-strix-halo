@@ -217,6 +217,8 @@ inline hipError_t Project(g64::Matrix hi,g64::Matrix lo,Table* table,const float
     case 2: status=launch.template operator()<2>(); break;
     case 3: status=launch.template operator()<3>(); break;
     case 4: status=launch.template operator()<4>(); break;
+    case 5: status=launch.template operator()<5>(); break;
+    case 6: status=launch.template operator()<6>(); break;
     default: status=launch.template operator()<8>(); break;
   }
   if (status!=hipSuccess) return status;

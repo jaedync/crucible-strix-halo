@@ -395,8 +395,10 @@ __device__ __forceinline__ void BatchDot(
       for (int c=0;c<cols;++c) {
 #pragma unroll
         for (int r=0;r<slice;++r) {
-          const auto& p=part[c][r];
-          sums[c][base+r]=fmaf((p[0]+p[1])+(p[2]+p[3]),scale[c],sums[c][base+r]);
+          if (base+r<Rows) {
+            const auto& p=part[c][r];
+            sums[c][base+r]=fmaf((p[0]+p[1])+(p[2]+p[3]),scale[c],sums[c][base+r]);
+          }
         }
       }
     }
