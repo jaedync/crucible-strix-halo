@@ -249,6 +249,118 @@ void CheckSampling() {
   std::printf("draws=%d accepted=%d TVD=%.8f\n",draws,accepted,tv);
   assert(tv<.006 && accepted>50000 && accepted<95000 && !count[3] && !count[4]);
 }
+// Every target row depends on all its ancestors. The drafter reverses the
+// two likely IDs and gives an impossible ID some mass. Compare every draw
+// and the committed checksum, not just the marginal distribution of token 1.
+struct TreeSample : Fake {
+  Race race{};
+  int branches[2]{}, lateral[2]{}, misses=0;
+  uint64_t sibling_seed[2]{};
+  void SetRace(Race r) override { race=r; }
+  void DecodeBatch(std::span<const DecodeRow> rows,const AcceptRows& accept) override {
+    const auto r=rows.front();
+    if (!r.depth) return Model::DecodeBatch(rows,accept);
+    assert(r.depth==3 && end==r.pos && race.temperature>0);
+    auto draft=state;
+    auto w=PlanTree(r.token,[&](int step,int token) {
+      const int top=Next(draft,token);
+      Packet p;
+      p.count=3;
+      p.items[0]={(top+2)%32,97.f};
+      p.items[1]={top,99.f};
+      p.items[2]={(top+1)%32,100.f};
+      return RankDraft(p,race,r.pos+step+1);
+    });
+    const auto input=w.Input();
+    if (w.fork.Branched()) ++branches[w.fork.parent];
+    std::fill(scores.begin(),scores.end(),-100.f);
+    uint32_t path[4];
+    for (int j=0;j<int(input.size());++j) {
+      path[j]=j ? path[w.fork.Parent(j)] : state;
+      Score(j,Next(path[j],input[j]));
+    }
+    const int last=accept(0,0,input,w.fork)-1;
+    assert(last>=0 && last<int(input.size()));
+    if (last==0) ++misses;
+    if (last==w.fork.leaf) {
+      ++lateral[w.fork.parent];
+      sibling_seed[w.fork.parent]=race.seed;
+    }
+    state=path[last];
+    end+=w.fork.Depth(last)+1;
+  }
+};
+void CheckTreeSampling() {
+  const DraftPair close{7,8,.25f,.95f}, strong{7,-1,INFINITY,1.f}, diffuse{7,8,.1f,.1f};
+  auto plan=[](DraftPair first,DraftPair second) {
+    return PlanTree(6,[&](int j,int token) { assert(token==(j ? 7 : 6)); return j ? second : first; });
+  };
+  auto root=plan(close,strong), child=plan(strong,close), short_tree=plan(close,diffuse);
+  assert(root.fork.parent==0 && root.fork.leaf==3 && root.Input()[3]==8);
+  assert(child.fork.parent==1 && child.fork.leaf==3 && child.Input()[3]==8);
+  assert(short_tree.fork.parent==0 && short_tree.fork.leaf==2 && short_tree.Input()[2]==8);
+  assert(plan(strong,strong).Input().size()==4 && plan(diffuse,strong).Input().size()==1);
+  assert(root.fork.Child(root.Input(),0,8)==3 && root.fork.Child(root.Input(),1,8)==-1);
+  assert(child.fork.Child(child.Input(),0,8)==-1 && child.fork.Child(child.Input(),1,8)==3);
+  // Rejected siblings must never appear in an attention tile, even as holes.
+  assert(root.fork.Key(3,0)==0 && root.fork.Key(3,1)==3 && root.fork.Key(3,2)==-1);
+  assert(child.fork.Key(3,1)==1 && child.fork.Key(3,2)==3 && child.fork.Key(3,3)==-1);
+  TreeSample model;
+  model.competing=true;
+  NemoSession session(model,64,true);
+  OpenRequest r;
+  r.ids={1}; r.default_stop=false; r.temperature=1; r.min_p=.005; r.max_tokens=5; r.spec=3;
+  constexpr int draws=100000;
+  std::array<int,32> count{};
+  for (int seed=0;seed<draws;++seed) {
+    r.seed=seed;
+    session.Open(1,r);
+    auto first=session.PrefillBatch({1});
+    uint32_t ref=0;
+    int top=Fake::Next(ref,1);
+    int position=1;
+    auto check=[&](const Event& e) {
+      std::array<float,32> logits;
+      logits.fill(-100.f);
+      logits[top]=100.f; logits[(top+1)%32]=99.75f;
+      auto p=crucible::sampling::FromLogits(logits,{1,0,1,.005});
+      assert(e.token==p.KeyedSample(seed,position));
+      if (position==2) ++count[(e.token-top+32)%32];
+      if (position<5) top=Fake::Next(ref,e.token);
+      ++position;
+    };
+    check(first.front());
+    auto events=session.SpecStep(1);
+    for (;;) {
+      for (const auto& e:events) if (e.kind==CRUCIBLE_EVENT_TOKEN) check(e);
+      if (events.back().kind==CRUCIBLE_EVENT_DONE) break;
+      events=session.Step({1});
+    }
+    assert(position==6 && model.state==ref && model.end==5);
+  }
+  const double tv=std::abs(double(count[0])/draws-1/(1+std::exp(-.25)));
+  assert(count[0]+count[1]==draws && tv<.006 && model.misses>0);
+  assert(model.lateral[0]>0 && model.lateral[1]>0);
+  // Cancel immediately after each lateral commit. Reopening that exact
+  // path must reuse the sibling, not its rejected neighbor or the bonus ID.
+  for (int parent:{0,1}) {
+    TreeSample live;
+    live.competing=true;
+    NemoSession resume(live,64,true,0,true);
+    r.ids={1}; r.seed=model.sibling_seed[parent];
+    resume.Open(1,r);
+    const int first=resume.PrefillBatch({1}).front().token;
+    auto out=resume.SpecStep(1);
+    assert(out.size()==size_t(parent+2) && live.lateral[parent]==1);
+    resume.Close(1);
+    r.ids.push_back(first);
+    for (size_t j=0;j+1<out.size();++j) r.ids.push_back(out[j].token);
+    assert(resume.Open(2,r).front().cached_tokens==r.ids.size());
+    resume.Close(2);
+  }
+  std::printf("tree draws=%d forks=%d/%d lateral=%d/%d misses=%d TVD=%.8f\n",draws,
+      model.branches[0],model.branches[1],model.lateral[0],model.lateral[1],model.misses,tv);
+}
 template<class F> void Refused(F run) {
   try { run(); assert(false); }
   catch (const Failure& e) { assert(e.Status()==CRUCIBLE_E_REFUSED); }
@@ -361,7 +473,7 @@ struct Packed : Fake {
     offset = 0;
     for (size_t i=0;i<rows.size();++i) {
       auto& b = banks[rows[i].slot];
-      b.kept = accept(int(i),offset,windows[i]);
+      b.kept = accept(int(i),offset,windows[i],{});
       assert(b.kept>=1 && b.kept<=int(windows[i].size()));
       offset += int(windows[i].size());
     }
@@ -746,6 +858,7 @@ int main() {
   CheckCache();
   CheckBoundedCache();
   CheckSampling();
+  CheckTreeSampling();
   Fake model;
   NemoSession session(model, 2*kChunk+1, true);
   assert(session.Info().pass_rows >= 128);

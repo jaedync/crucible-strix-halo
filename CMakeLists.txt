@@ -900,7 +900,7 @@ set_target_properties(crucible_plugin_nemochonk_host PROPERTIES OUTPUT_NAME cruc
 add_hip_tu(nemochonk_backend engine/ffi/nemochonk_backend.cc NEMO_FORWARD -x hip)
 set(NEMO_OBJECTS "")
 set(NEMO_GPU_TESTS "")
-foreach(op IN ITEMS linear gdp dsa ops parity g64 kld batch_decode)
+foreach(op IN ITEMS linear gdp dsa ops parity g64 kld batch_decode tree)
   set(obj "")
   if(op STREQUAL "parity")
     set(obj ${NEMO_OBJECTS})

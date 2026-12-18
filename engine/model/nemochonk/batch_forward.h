@@ -172,7 +172,57 @@ inline void Network::CommitBatch(std::span<const DecodeRow> rows,const gpu::Wind
   CheckLaunch();
 }
 
+inline void Network::VerifyTree(int pos,TreeWindow window,const AcceptRows& accept) {
+  const auto fork=window.fork;
+  Require(!exact_ && !slots_[1] && pos>0 && window.count>=1 && window.count<=4 &&
+          pos<=cap_-window.count && ((fork.leaf==-1 && fork.parent==-1) ||
+          (fork.leaf==window.count-1 && fork.parent>=0 && fork.parent<fork.leaf-1)),"invalid tree window");
+  for (int token:window.Input()) Require(token>=0 && token<kVocab,"invalid tree input");
+  Save();
+  fork_=fork;
+  try {
+    Target(window.Input(),pos,window.count);
+    const int end=accept(0,0,window.Input(),fork);
+    Require(end>=1 && end<=window.count,"invalid tree commit");
+    const int last=end-1;
+    const int depth=fork.Depth(last);
+    if (last==fork.leaf) {
+      // Compact just the final node. Its hidden state becomes the next
+      // anchor, its logits rank the next draft, and the ABI sees no holes.
+      for (int j=0;j<kDsa;++j) slot_->kv[j].Promote(pos+depth,pos+last);
+      Buffer::Copy(a_->hidden+depth*kWidth,a_->hidden+last*kWidth,kWidth*sizeof(float));
+      Buffer::Copy(a_->logits+depth*kVocab,a_->logits+last*kVocab,kVocab*sizeof(float));
+      packets_[depth]=packets_[last];
+      host_.clear();
+      window.tokens[depth]=window.tokens[last];
+    } else fork_={};
+    logit_rows_=depth+1;
+    Commit(window.Input().first(logit_rows_),pos,true);
+    fork_={};
+  } catch (...) {
+    fork_={};
+    verifying_=false;
+    logit_rows_=0;
+    throw;
+  }
+}
+
 inline void Network::DecodeBatch(std::span<const DecodeRow> rows,const AcceptRows& accept) {
+  if (!exact_ && metadata_.Data() && !slots_[1] && rows.size()==1 && rows[0].depth==3 &&
+      rows[0].mtp && rows[0].lookup.empty() && slots_[0]->race.temperature>0) {
+    const auto& r=rows.front();
+    Require(!r.slot && r.pos>0 && r.pos<=cap_-4,"invalid tree span");
+    Select(0);
+    const auto window=PlanTree(r.token,[&](int step,int token) {
+      Draft(token,step ? a_->feedback : slot_->Anchor(),r.pos+step-1);
+      // Gather into the existing packet scratch, which aliases the scalar
+      // draft logits. Use the separate packed-pass buffer for draft scores.
+      DraftScores(Scores());
+      gpu::SelectTarget(&a_->gpu,Scores(),1,selected_.data(),packets_.data(),slot_->race);
+      return RankDraft(packets_[0],slot_->race,r.pos+step+1);
+    });
+    return VerifyTree(r.pos,window,accept);
+  }
   if (!metadata_.Data() || (!slots_[1] && rows.size()==1 && rows[0].lookup.empty()))
     return Model::DecodeBatch(rows,accept);
   Require(!rows.empty() && rows.size()<=kMaxSlots,"invalid slot batch");
@@ -212,7 +262,7 @@ inline void Network::DecodeBatch(std::span<const DecodeRow> rows,const AcceptRow
   Target({p.tokens,size_t(p.count)},0,p.count);
   for (size_t i=0;i<rows.size();++i) {
     auto& w=windows[i];
-    w.kept=accept(int(i),w.first,{w.input,size_t(w.count)});
+    w.kept=accept(int(i),w.first,{w.input,size_t(w.count)},{});
     Require(w.kept>0 && w.kept<=w.count,"invalid committed row count");
   }
   CommitBatch(rows,windows);

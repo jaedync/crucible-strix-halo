@@ -165,10 +165,11 @@ struct Head {
 // Four waves prepare Q and K. The next 48 lanes prepare V. Wave 6 gates
 // and normalizes the result. Wave 7 prepares the scalar recurrence factors.
 // All waves participate in every update and readout.
-template <int Threads, bool Snapshots, bool Batched=false>
+template <int Threads, bool Snapshots, bool Batched=false, bool Tree=false>
 __device__ __forceinline__ void scan_body(int rows, GdpWeights weights, GdpRows io,
-                                           GdpState initial, GdpState dest,
-                                           const GdpWindow* windows=nullptr, int layer=0) {
+                                                GdpState initial, GdpState dest,
+                                                const GdpWindow* windows=nullptr, int layer=0, int parent=-1) {
+  static_assert(!Tree || (Snapshots && !Batched && kGdpWindowRows>=6));
   if constexpr (Batched) {
     const auto w = windows[blockIdx.y];
     const int f=w.first;
@@ -223,6 +224,21 @@ __device__ __forceinline__ void scan_body(int rows, GdpWeights weights, GdpRows 
 
   const bool separate = io.key != nullptr;
   for (int t = 0; t < rows; ++t) {
+    // A sibling resumes *both* the matrix and the time convolution. Each
+    // lane reloads its own snapshot writes. The update below is unchanged.
+    if constexpr (Tree) {
+      if (t==rows-1) {
+        const float* src=dest.matrix+parent*kGdpMatrix+base;
+#pragma unroll
+        for (int v=0;v<values;++v)
+#pragma unroll
+          for (int i=0;i<4;++i) state[v][i]=src[v*kKey+i*32];
+        if (tid<176) {
+#pragma unroll
+          for (int i=0;i<4;++i) filters[i].load(weights,dest.history+parent*kGdpChannels,first+i*stride);
+        }
+      }
+    }
     const float* x = io.qkv_gate + size_t(t) * io.qkv_stride;
     const float* logits = io.decay_beta + size_t(t) * io.logit_stride;
     if (tid == 224) {
@@ -252,7 +268,10 @@ __device__ __forceinline__ void scan_body(int rows, GdpWeights weights, GdpRows 
         a[i] = filters[i].next(raw);
         if constexpr (Snapshots) {
           // The last two inputs overlap between consecutive history windows.
-          if (t == 0) filters[i].save(dest.history, c);
+          // Reserve the final lookup snapshot for the sibling. It gets a
+          // full history without overwriting any ordinary commit point.
+          if (Tree && t==rows-1) filters[i].save(dest.history+(kGdpWindowRows-1)*kGdpChannels,c);
+          else if (t == 0) filters[i].save(dest.history, c);
           else dest.history[(t + 2) * kGdpChannels + c] = filters[i].latest;
         }
       }
@@ -294,7 +313,8 @@ __device__ __forceinline__ void scan_body(int rows, GdpWeights weights, GdpRows 
       if (lane == 0) head.readout[v0 + v] = io.native ? format::Expand(format::Bfloat(y)) : y;
     }
     if (Snapshots || t + 1 == rows) {
-      float* dst = dest.matrix + (Snapshots ? t * kGdpMatrix : 0) + base;
+      const int slot=Tree && t==rows-1 ? kGdpWindowRows-1 : t;
+      float* dst = dest.matrix + (Snapshots ? slot * kGdpMatrix : 0) + base;
 #pragma unroll
       for (int v = 0; v < values; ++v)
 #pragma unroll
@@ -321,11 +341,11 @@ __device__ __forceinline__ void scan_body(int rows, GdpWeights weights, GdpRows 
   }
 }
 
-template <int Threads, bool Snapshots, bool Batched=false>
+template <int Threads, bool Snapshots, bool Batched=false, bool Tree=false>
 __global__ void __launch_bounds__(Threads) scan(int rows, GdpWeights weights, GdpRows io,
                                                 GdpState initial, GdpState dest,
-                                                const GdpWindow* windows=nullptr, int layer=0) {
-  scan_body<Threads,Snapshots,Batched>(rows,weights,io,initial,dest,windows,layer);
+                                                const GdpWindow* windows=nullptr, int layer=0, int parent=-1) {
+  scan_body<Threads,Snapshots,Batched,Tree>(rows,weights,io,initial,dest,windows,layer,parent);
 }
 
 // Each thread handles adjacent pairs for coalesced BF16 norm reads. A write

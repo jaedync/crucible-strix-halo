@@ -1,0 +1,88 @@
+// SPDX-License-Identifier: Apache-2.0
+// Exercise every physical leaf against scalar decode. Synthetic tokens only.
+#include "../../engine/gfx1151/runtime_memory_policy.h"
+#include "../../engine/model/nemochonk/forward.h"
+#include <cstdio>
+#include <cstring>
+
+namespace {
+using namespace crucible::nemochonk;
+
+void Exercise(Network& net,int pos) {
+  std::vector<int> prefix(pos,1460);
+  prefix.front()=1;
+  net.Reset();
+  net.SetRace({1.,std::log(.005)-1e-6,42});
+  net.Prefill(prefix,0,1,true);
+  std::vector<uint8_t> saved(net.SnapshotBytes(pos,true));
+  net.Transfer(pos,saved.data(),false,true);
+  auto restore=[&] {
+    net.Transfer(pos,saved.data(),true,true);
+    net.Readout();
+  };
+  int rows=0,commits=0;
+  for (auto fork:{TreeFork{0,2},TreeFork{0,3},TreeFork{1,3}}) {
+    TreeWindow window{{1032,1050,1043,1418},fork.leaf+1,fork};
+    const auto input=window.Input();
+    for (int last=-1;last<window.count;++last) {
+      restore();
+      // The first draft always writes the KV row at pos-1. Later draft
+      // predictions can be wrong. Force both accepted and rejected siblings.
+      net.Propose(input[0],pos,3);
+      std::vector<float> raw;
+      struct Cancel {};
+      try {
+        net.VerifyTree(pos,window,[&](int,int,std::span<const int> tokens,TreeFork plan) {
+          Require(plan.leaf==fork.leaf && plan.parent==fork.parent && tokens.size()==input.size(),"tree changed");
+          if (last<0) throw Cancel{};
+          for (int j=0;j<window.count;++j) {
+            auto row=net.Logits(j);
+            raw.insert(raw.end(),row.begin(),row.end());
+          }
+          return last+1;
+        });
+        Require(last>=0,"tree ignored cancellation");
+      } catch (const Cancel&) {
+        Require(last<0 && !net.LogitRows(),"cancelled tree exposed logits");
+        continue;
+      }
+      const int kept=fork.Depth(last)+1;
+      Require(net.LogitRows()==kept,"rejected row visible");
+      std::vector<uint8_t> expected(net.SnapshotBytes(pos+kept,true)),actual(expected.size());
+      net.Transfer(pos+kept,actual.data(),false,true);
+      auto check=[&](int j,int row) {
+        Require(!std::memcmp(raw.data()+j*kVocab,net.Logits(row).data(),kVocab*sizeof(float)),"tree logit mismatch");
+      };
+      for (int j=0;j<kept;++j) check(j+1==kept ? last : j,j);
+      restore();
+      for (int j=0;j<kept;++j) {
+        const int index=j+1==kept ? last : j;
+        auto token=input.subspan(index,1);
+        net.Target(token,pos+j,1);
+        net.Commit(token,pos+j,true);
+        check(index,0);
+        ++rows;
+      }
+      net.Transfer(pos+kept,expected.data(),false,true);
+      Require(actual==expected,"tree left a different GDP, anchor, KV or index prefix");
+      ++commits;
+    }
+  }
+  std::printf("pos=%d rows=%d commits=%d full-logit and full-state parity\n",pos,rows,commits);
+}
+}  // namespace
+
+int main(int argc,char** argv) {
+  if (argc!=2) return 2;
+  try {
+    Require(crucible::SetRuntimeMemoryDefaults(),"cannot configure HIP memory defaults");
+    Require(!crucible::NumericsExact(),"use default numerics for the sampled tree test");
+    Network net(argv[1],4096);
+    net.Configure(1,false);
+    // Cross a 64-entry index page and the first sparse-selection boundary.
+    for (int pos:{62,2046,2110}) Exercise(net,pos);
+  } catch (const std::exception& e) {
+    std::fprintf(stderr,"tree: %s\n",e.what());
+    return 1;
+  }
+}

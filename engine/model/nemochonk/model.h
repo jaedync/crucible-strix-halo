@@ -1,23 +1,12 @@
 #pragma once
 #include "schema.h"
+#include "tree.h"
 #include <functional>
 #include <span>
 #include <stdexcept>
 #include <vector>
 
 namespace crucible::nemochonk {
-// A draft and its target race with the same noise at each absolute position.
-// Only the target draw can emit a token. A zero temperature disables the race.
-struct Race {
-  double temperature = 0, margin = 0;
-  uint64_t seed = 0;
-};
-struct Packet {
-  static constexpr int capacity = 1024;
-  int count;
-  struct Item { int id; float value; } items[capacity];
-};
-
 // The next proposal is useful only if the whole preceding chain survives.
 // On 870 three-draft windows the second token cleared its marginal cost
 // at a lead of two, the third at three. Use the weakest link so far.
@@ -48,9 +37,10 @@ struct DecodeRow {
   bool mtp;
   std::span<const int> lookup{};
 };
-// Return the committed length, including the initial input. Only the
-// callback can sample: it owns the per-request penalties and stop rules.
-using AcceptRows = std::function<int(int index, int offset, std::span<const int> input)>;
+// Return one past the last physical target row on the committed path.
+// This equals the committed length for linear windows. Only the callback
+// can sample: it owns the per-request penalties and stop rules.
+using AcceptRows = std::function<int(int index, int offset, std::span<const int> input, TreeFork fork)>;
 
 // The model publishes new recurrent state only at Commit. Save/Rollback cover speculative GDP writes.
 class Model {
@@ -75,7 +65,7 @@ class Model {
         Save();
       }
       Target(input,r.pos,int(input.size()));
-      const int kept = accept(index++,0,input);
+      const int kept = accept(index++,0,input,{});
       if (kept<1 || kept>int(input.size())) throw std::runtime_error("invalid committed window");
       if (kept<int(input.size())) {
         input.resize(kept);

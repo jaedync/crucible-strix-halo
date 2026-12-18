@@ -253,6 +253,23 @@ __global__ void ConsecutiveIds(int* ids, int count) {
   if (i<count) ids[blockIdx.y*count+i] = i;
 }
 
+// Keep the selected positions in serial order. A hole in the middle
+// would move terms to different lanes in the exact MQA reduction.
+__global__ void TreeIds(int* ids,int count,int pos,TreeFork fork) {
+  const int i=blockIdx.x*256+threadIdx.x, r=blockIdx.y;
+  if (i<count) {
+    const int key=fork.Key(r,i-pos);
+    ids[r*count+i]=i>=pos && key<0 ? -1 : pos+key;
+  }
+}
+
+// Sparse selection skips nonfinite scores before the cutoff and compacts
+// in position order. Mask the other branch before either operation.
+__global__ void MaskSiblings(float* scores,int context,int pos,TreeFork fork) {
+  const int j=fork.parent+1+threadIdx.x;
+  if (j<fork.leaf) scores[fork.leaf*context+pos+j]=-INFINITY;
+}
+
 class Cache {
  public:
   void Allocate(int capacity, bool draft) {
@@ -270,13 +287,18 @@ class Cache {
     }
   }
   CacheRow Row(int pos) const { return {rows_.Data(),Pages(),pos}; }
+  void Promote(int dst,int src) {
+    Buffer::Copy(Target()+dst,Target()+src,sizeof(k::DsaKvRow));
+    Buffer::Copy(Pages()[dst/64].k[dst%64],Pages()[src/64].k[src%64],128);
+    Buffer::Copy(&Pages()[dst/64].scale[dst%64],&Pages()[src/64].scale[src%64],sizeof(float));
+  }
   void StoreDraft(const float* key, const float* value, const float* ik, int pos, int m) {
     PackDraft<<<m,256>>>(key,value,Draft()+pos);
     k::dsa_detail::pack_index<><<<m,160>>>(nullptr,ik,nullptr,nullptr,Pages(),pos);
   }
   void Attend(AttentionScratch* a, const float* q, const float* key, const float* value,
               const float* iq, const float* ik, const float* iw, float* out,
-              int pos, int m, bool draft, bool exact, bool prefill, uint16_t* scratch) {
+              int pos, int m, bool draft, bool exact, bool prefill, uint16_t* scratch,TreeFork fork={}) {
     if (draft) PackDraft<<<m,256>>>(key,value,Draft()+pos);
     else HIP_OK(k::launch_dsa_pack_kv(key,value,Target()+pos,m,nullptr));
     const int context = pos+m, count = std::min(context,k::kDsaTopK);
@@ -301,7 +323,16 @@ class Cache {
       const bool tiled=r>=first && r<end;
       const int boundary=tiled ? end : r<first ? std::min(m,first) : m;
       k::DsaBatch batch{std::min(limit,boundary-r),context,pos+r};
-      if (context<=k::kDsaTopK) {
+      if (fork.Branched()) {
+        // A four-row tree always fits in a single score batch, even at 1M.
+        Require(!draft && !panel && batch.queries==m,"invalid tree attention pass");
+        if (context<=k::kDsaTopK) TreeIds<<<dim3((count+255)/256,m),256>>>(a->ids,count,pos,fork);
+        else {
+          HIP_OK(k::launch_dsa_index_scores(a->queries,Pages(),a->scores,batch,nullptr));
+          MaskSiblings<<<1,32>>>(a->scores,context,pos,fork);
+          HIP_OK(k::launch_dsa_select(a->scores,a->ids,batch,count,nullptr));
+        }
+      } else if (context<=k::kDsaTopK) {
         ConsecutiveIds<<<dim3((count+255)/256,batch.queries),256>>>(a->ids,count);
       } else {
         if (tiled && context<=kPanelLimit) {
