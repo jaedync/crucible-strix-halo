@@ -3,6 +3,21 @@
 Releases are numbered `v0.<train>.<fix>`. This file lists the newest release first.
 The same text is in the notes of each release on GitHub.
 
+## v0.46.6 (2026-12-18)
+
+### NemoChonk-Nano `87.2 / 84.1 tok/s` `C = 1`, `2,581 tok/s` `16K` prefill, `170.3 tok/s` auto `C = 8`, and lossless `2`-bit `UE8M0` scale packing (`-1.92 GiB`)
+
+- Packed NemoChonk routed expert `UE8M0` scales into lossless `2`-bit codes with row bases and escape handling (`engine/model/nemochonk/kernels/expert_scales.h`, `bench/nemochonk_kernels/scale_census.cc`), reproducing all `2,919,235,584` scale bytes bit-for-bit across all `29,696` matrices while reducing GPU memory by `2,063,597,568` bytes (`1.92 GiB`).
+- Fused `C = 1` NemoChonk decode grids (`engine/model/nemochonk/{decode_forward.h,decode_rows.h,fused_decode.h}`), combining independent projection grids, GDP, shortcut routing, draft residuals, index packing, DSA merge preparation, and final wide/dense residual updates to cut traced AR launches from `664` to `277` (`-58%`) and full `MTP-3` launches from `802` to `337` (`-58%`, `362` zero-spill kernels in Bookworm ROCm `10.2`), alongside shared `128`-row prompt panels and direct BF16 GDP prompt scans.
+- Added exact `Q4` residual-bound target `lm_head` screening (`engine/model/nemochonk/kernels/head_screen.h`) over all `262,144` vocab IDs, keeping exact `Q8`/`Q6` scores for all certified survivors (mean `31.8` greedy / `586` sampled candidates across `48` rows) while cutting target head time.
+- Added dynamic 4-row sampled speculative tree `MTP-3` verification (`engine/model/nemochonk/tree.h`, `tests/nemochonk/test_tree.hip`) with coupled target noise, path-coverage leaf ranking, fused branch masking and GDP parent restores, and bit-exact sibling hidden-row recovery (`100,000` coupled draws verified at `0.0004665` TV distance).
+- Measured live on Radeon 8060S (`gfx1151`, ROCm `10.2`, `n = 5` alternating pairs vs `v0.46.5`, `5/5` wins on every target workload, `57.26` / `57.91` / `58.94 GiB` peak UMA at `C = 1 / 4 / 8`, `68.85 C` max NVMe):
+  - Cold prefill: `2K` **`2,571.7 tok/s`** (`+4.1%`), `16K` **`2,581.0 tok/s`** (`+2.4%`); mixed-text `2K / 16K` **`2,424.1 / 2,473.2 tok/s`**.
+  - `1` stream (`T=0 / T=1`): AR **`54.49 / 54.27 tok/s`** (`+10.2% / +9.3%`), `MTP-3` **`87.21 / 84.14 tok/s`** (`+8.1% / +15.8%`).
+  - `1` stream copy/edit (`--lookup 7`, `T=0`, identical `128`-token outputs to AR): **`183.99 tok/s`** after reasoning (`+4.7%`, `110/110` accepted), **`144.45 tok/s`** including reasoning (`+6.1%`), and **`138.53 tok/s`** on live identifier rename (`+5.2%`).
+  - Multi-stream (`T=0 / T=1`): `C = 4` `MTP-3` **`137.97 / 130.97 tok/s`** (`+4.2% / +3.3%`), `C = 8` automatic **`170.32 / 166.27 tok/s`** (`+3.3% / +2.3%`).
+- Verified live quality and parity: `162`-row original `KL(exact || runtime)` **`0.01101` nats** (`157/162` Top-1), `288`-row held-out OOD `KL` **`0.01315` nats** (`276/288` Top-1), `7,488` AR/MTP and `19,968` lookup full FP32 logit rows matched serial AR across `C = 1, 4, 8` and `T = 0, 0.7, 1.0`, `66` forced-branch logit rows and `33` state snapshots matched bit-for-bit, and all `18` exact-cache hashes plus `48/48` CTests (native, Bookworm, ASan/UBSan), `1,453` ASan/UBSan Rust tests, and `2,349` Python tests passed.
+
 ## v0.46.5 (2026-12-18)
 
 ### NemoChonk-Nano `2,516 tok/s` `16K` prefill, `81.1 tok/s` `C = 1`, `165.0 tok/s` auto `C = 8`, and lossless `--lookup 7` (`176.8 tok/s` copy)
