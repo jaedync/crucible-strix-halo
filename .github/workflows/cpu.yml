@@ -106,7 +106,7 @@ jobs:
         with:
           python-version: '3.12'
       - name: Install compiler and ccache
-        run: sudo apt-get install -y --no-install-recommends g++-14 ccache
+        run: sudo apt-get install -y --no-install-recommends g++-14 ccache || (sudo apt-get update && sudo apt-get install -y --no-install-recommends g++-14 ccache)
       - name: Restore ccache
         id: ccache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -162,7 +162,7 @@ jobs:
         with:
           python-version: '3.12'
       - name: Install compiler and ccache
-        run: sudo apt-get install -y --no-install-recommends g++-14 ccache
+        run: sudo apt-get install -y --no-install-recommends g++-14 ccache || (sudo apt-get update && sudo apt-get install -y --no-install-recommends g++-14 ccache)
       - name: Restore latest C++ timings
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -209,12 +209,12 @@ jobs:
             CPP_JUNIT_XML="report-cpp-${SHARD_ID}.xml" bash .ci/run_cpp_shard.sh "$(nproc)" $shard_run
           fi
           if printf '%s\n' $build_targets | grep -qx 'build/tests/draft_vocab_test'; then
-            draft_start="${EPOCHREALTIME}"
+            LC_NUMERIC=C draft_start="${EPOCHREALTIME}"
             build/tests/draft_vocab_test tests/data/draft/blocks65536.txt
-            draft_end="${EPOCHREALTIME}"
+            LC_NUMERIC=C draft_end="${EPOCHREALTIME}"
             python3 -I - "$draft_start" "$draft_end" "report-cpp-${SHARD_ID}-draft.xml" <<'PY'
           import sys
-          elapsed = max(0.0, float(sys.argv[2]) - float(sys.argv[1]))
+          elapsed = max(0.0, float(sys.argv[2].replace(",", ".")) - float(sys.argv[1].replace(",", ".")))
           with open(sys.argv[3], "w", encoding="utf-8") as fh:
               fh.write('<?xml version="1.0" encoding="UTF-8"?>\n')
               fh.write('<testsuite name="cpp-draft">\n')
@@ -257,7 +257,6 @@ jobs:
           key: cargo-build-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust/Cargo.lock') }}-${{ github.sha }}
           restore-keys: |
             cargo-build-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust/Cargo.lock') }}-
-            cargo-build-v3-${{ runner.os }}-${{ runner.arch }}-
       - name: Build unified crucible binary
         run: |
           cargo fetch --manifest-path rust/Cargo.toml --locked
@@ -308,7 +307,6 @@ jobs:
           key: cargo-clippy-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust/Cargo.lock') }}-${{ github.sha }}
           restore-keys: |
             cargo-clippy-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust/Cargo.lock') }}-
-            cargo-clippy-v3-${{ runner.os }}-${{ runner.arch }}-
       - name: Restore ccache
         id: ccache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -376,7 +374,6 @@ jobs:
           key: cargo-test-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust/Cargo.lock') }}-${{ github.sha }}
           restore-keys: |
             cargo-test-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust/Cargo.lock') }}-
-            cargo-test-v3-${{ runner.os }}-${{ runner.arch }}-
       - name: Restore ccache
         id: ccache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -449,7 +446,6 @@ jobs:
           key: cargo-asan-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust/Cargo.lock') }}-${{ github.sha }}
           restore-keys: |
             cargo-asan-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust/Cargo.lock') }}-
-            cargo-asan-v3-${{ runner.os }}-${{ runner.arch }}-
       - name: Restore ccache
         id: ccache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -513,7 +509,7 @@ jobs:
         with:
           python-version: '3.12'
       - name: Install tested C++ compiler
-        run: sudo apt-get install -y --no-install-recommends g++-14
+        run: sudo apt-get install -y --no-install-recommends g++-14 || (sudo apt-get update && sudo apt-get install -y --no-install-recommends g++-14)
       - name: Cache Python CPU venv
         id: venv
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0

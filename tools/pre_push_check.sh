@@ -3,7 +3,7 @@
 # switch/layering ratchets, and README budget regressions before pushing to CI.
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+ROOT="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
 cd "$ROOT"
 
 PYTHON="${PYTHON:-python3}"

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Run a shard of compiled C++ CPU test binaries in parallel without silent retries.
 set -euo pipefail
+export LC_NUMERIC=C
 jobs="$1"
 shift
 if [ "$#" -eq 0 ]; then

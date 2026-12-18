@@ -41,10 +41,18 @@ class CiWorkflowTests(unittest.TestCase):
         for key in cargo_keys:
             self.assertIn("${{ github.sha }}", key, f"immutable Cargo cache key: {key}")
         # Every cache/save step must be gated to main (never pollute cache quota from PRs).
-        save_blocks = re.findall(r"-\s+name:[^\n]+\n(?:\s+if:\s+([^\n]+)\n)?\s+uses:\s+actions/cache/save@", text)
-        self.assertGreaterEqual(len(save_blocks), 8)
-        for cond in save_blocks:
-            self.assertTrue(cond, "actions/cache/save step missing if: guard")
+        import yaml
+        doc = yaml.safe_load(text)
+        save_steps = [
+            step
+            for job in doc["jobs"].values()
+            for step in job.get("steps", [])
+            if str(step.get("uses", "")).startswith("actions/cache/save@")
+        ]
+        self.assertGreaterEqual(len(save_steps), 8)
+        for step in save_steps:
+            cond = str(step.get("if", ""))
+            self.assertTrue(cond, f"actions/cache/save step missing if: guard: {step}")
             self.assertIn("refs/heads/main", cond, f"cache/save not restricted to main: {cond}")
 
     def test_workflow_shell_scripts_parse_cleanly(self):
