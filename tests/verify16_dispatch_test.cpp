@@ -117,6 +117,28 @@ void TestBf16DecodeBitExactGuardR17To32() {
   assert(SelectBf16LinearPath(64, kHidden, false, false) == Bf16LinearPath::kWmma128);
   assert(SelectBf16LinearPath(64, kHidden, true, false) == Bf16LinearPath::kWmma64);
   assert(SelectBf16LinearPath(64, kHidden, false, true) == Bf16LinearPath::kGemvChunked16);
+
+  // Issue #124: bulk_prefill = true removes the R <= 32 GEMV cliff for R > kMaxRows (8).
+  for (int R = 1; R <= kMaxRows; ++R) {
+    assert(SelectBf16LinearPath(R, kHidden, false, false, true) == Bf16LinearPath::kGemvExact);
+    assert(SelectBf16LinearPath(R, kHidden, true, false, true) == Bf16LinearPath::kGemvExact);
+  }
+  for (int R : {9, 16, 29, 32, 33}) {
+    assert(SelectBf16LinearPath(R, kHidden, false, false, true) == Bf16LinearPath::kWmma64);
+    assert(SelectBf16LinearPath(R, kMixerOutWidth, true, false, true) == Bf16LinearPath::kWmma64);
+    assert(SelectBf16LinearPath(R, kHidden, false, true, true) ==
+           (R > 16 ? Bf16LinearPath::kGemvChunked16 : Bf16LinearPath::kGemvExact));
+  }
+  assert(SelectBf16LinearPath(64, kHidden, false, false, true) == Bf16LinearPath::kWmma128);
+  assert(SelectBf16LinearPath(64, kMixerOutWidth, true, false, true) == Bf16LinearPath::kWmma64);
+  assert(SelectBf16LinearPath(64, kHidden, false, true, true) == Bf16LinearPath::kGemvChunked16);
+  // Explicit bulk_prefill = false preserves decode/verify GEMV guard.
+  assert(SelectBf16LinearPath(9, kHidden, false, false, false) == Bf16LinearPath::kGemvExact);
+  assert(SelectBf16LinearPath(16, kHidden, false, false, false) == Bf16LinearPath::kGemvExact);
+  assert(SelectBf16LinearPath(29, kHidden, false, false, false) == Bf16LinearPath::kGemvChunked16);
+  assert(SelectBf16LinearPath(32, kHidden, false, false, false) == Bf16LinearPath::kGemvChunked16);
+  assert(SelectBf16LinearPath(33, kHidden, false, false, false) == Bf16LinearPath::kWmma64);
+  assert(SelectBf16LinearPath(64, kHidden, false, false, false) == Bf16LinearPath::kWmma128);
 }
 
 void TestPrefillVsDecodeKernelSelection() {

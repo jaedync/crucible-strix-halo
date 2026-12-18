@@ -1385,9 +1385,9 @@ inline constexpr bool Bf16SquareShouldUseFp16R8(int O, int I, int R, bool half_x
 inline void LaunchBf16Linear(const uint16_t* W, int O, int I, const void* x_ptr, int ldx,
                              float* y, int ldy, const float* post, int R, bool half_x, bool residual,
                              hipStream_t stream = nullptr, bool allow_square_fp16_r8 = false,
-                             bool exact_decode = false) {
+                             bool exact_decode = false, bool bulk_prefill = false) {
   if (R <= 0) return;
-  const ::crucible::Bf16LinearPath path = ::crucible::SelectBf16LinearPath(R, I, residual, exact_decode);
+  const ::crucible::Bf16LinearPath path = ::crucible::SelectBf16LinearPath(R, I, residual, exact_decode, bulk_prefill);
   if (path == ::crucible::Bf16LinearPath::kWmma128) {
     // M-major grid: blockIdx.x = M-tile, blockIdx.y = N-tile (keeps 128-col W strip hot in L2).
     const dim3 grid((R + 63) / 64, (O + 127) / 128);
@@ -3510,21 +3510,21 @@ inline void LaunchBf16LinearView(const uint16_t* W, const ::crucible::huff_bf16:
                                  const float* post, int R, bool half_x, bool residual,
                                  hipStream_t stream = nullptr, bool allow_square_fp16_r8 = false,
                                  bool exact_decode = false, uint16_t* unpack_scratch = nullptr,
-                                 size_t unpack_cap_elems = 0) {
+                                 size_t unpack_cap_elems = 0, bool bulk_prefill = false) {
   if (R <= 0) return;
-  const ::crucible::Bf16LinearPath path = ::crucible::SelectBf16LinearPath(R, I, residual, exact_decode);
+  const ::crucible::Bf16LinearPath path = ::crucible::SelectBf16LinearPath(R, I, residual, exact_decode, bulk_prefill);
   const bool want_wmma = (path == ::crucible::Bf16LinearPath::kWmma128 || path == ::crucible::Bf16LinearPath::kWmma64);
   const ::crucible::Bf16LinearViewAction action = ::crucible::SelectBf16LinearViewAction(
       W != nullptr, huff.Valid(), want_wmma, O, I, unpack_scratch != nullptr, unpack_cap_elems);
   if (action == ::crucible::Bf16LinearViewAction::kRawLinear) {
     LaunchBf16Linear(W, O, I, x_ptr, ldx, y, ldy, post, R, half_x, residual, stream, allow_square_fp16_r8,
-                     exact_decode);
+                     exact_decode, bulk_prefill);
     return;
   }
   if (action == ::crucible::Bf16LinearViewAction::kUnpackThenWmma) {
     ::crucible::huff_bf16::LaunchBf16HuffmanUnpack(huff, unpack_scratch, stream);
     LaunchBf16Linear(unpack_scratch, O, I, x_ptr, ldx, y, ldy, post, R, half_x, residual, stream,
-                     allow_square_fp16_r8, exact_decode);
+                     allow_square_fp16_r8, exact_decode, bulk_prefill);
     return;
   }
   ::crucible::huff_bf16::LaunchBf16HuffmanGemv(huff, x_ptr, ldx, y, ldy, post, R, half_x, residual, kHidden, kStreams,
