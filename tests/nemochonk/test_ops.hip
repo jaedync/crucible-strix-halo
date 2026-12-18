@@ -60,6 +60,19 @@ void CheckWinners() {
   std::array<int,4> ids;
   gpu::SelectTarget(scratch.ptr,logits.ptr,4,ids.data());
   if (ids!=std::array<int,4>{0,37,-1,-1}) throw std::runtime_error("target argmax row or tie order");
+  std::array<Packet,4> packets;
+  gpu::SelectTarget(scratch.ptr,logits.ptr,4,ids.data(),packets.data(),{1,-8,1257});
+  // Row zero includes all ties at the threshold. Overflow and invalid rows
+  // must trigger a full draw instead of sampling a truncated packet.
+  if (packets[0].count!=kVocab || packets[1].count!=2 || packets[2].count || packets[3].count)
+    throw std::runtime_error("invalid min-p packet");
+  for (int pos=1;pos<=64;++pos) {
+    gpu::Select(scratch.ptr,logits.ptr+kVocab,scratch.ptr->tokens,{1,-8,1257},pos);
+    int picked;
+    Buffer::Fetch(&picked,scratch.ptr->tokens,sizeof(picked));
+    auto noise = [&](int id) { return crucible::sampling::KeyedUniform(1257,pos,id); };
+    if (picked!=(noise(37)>noise(91) ? 37 : 91)) throw std::runtime_error("wrong keyed draft");
+  }
 }
 
 void CheckDraftCache() {

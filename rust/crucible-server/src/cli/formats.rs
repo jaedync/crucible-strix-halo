@@ -1718,8 +1718,15 @@ pub fn deepseekv41_config(checkpoint: &Path) -> Result<DeepseekV41Config, String
                     Some(other) => return Err(format!("deepseek_v41 unsupported EXL3 codebook: {other:?}")),
                 }
                 for key in ["head_bits", "vision_bits", "mtp_bits"] {
-                    let bits = require_dsv41_int(qc, key, 0)?;
-                    if !(0..=8).contains(&bits) {
+                    let bits = match qc.get(key) {
+                        None | Some(Value::Null) => 0.0,
+                        Some(Value::Int(v)) => *v as f64,
+                        Some(Value::Float(v)) if v.is_finite() => *v,
+                        Some(other) => {
+                            return Err(format!("deepseek_v41 quantization_config.{key} invalid: {other:?}"));
+                        }
+                    };
+                    if !(0.0..=16.0).contains(&bits) {
                         return Err(format!("deepseek_v41 quantization_config.{key} out of range: {bits}"));
                     }
                 }

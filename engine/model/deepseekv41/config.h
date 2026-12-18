@@ -29,7 +29,7 @@ struct DeepseekV41QuantConfig {
   double bits = 0.0;
   int head_bits = 0;
   int vision_bits = 0;
-  int mtp_bits = 0;
+  double mtp_bits = 0.0;
   std::string out_scales;
   std::string codebook;  // "mul1" for EXL3
 };
@@ -457,7 +457,10 @@ inline void ParseQuantConfig(st::Scanner& s, DeepseekV41QuantConfig& q) {
     } else if (key == "vision_bits") {
       q.vision_bits = ReadInt32(s, "quantization_config.vision_bits");
     } else if (key == "mtp_bits") {
-      q.mtp_bits = ReadInt32(s, "quantization_config.mtp_bits");
+      q.mtp_bits = s.Real();
+      if (!std::isfinite(q.mtp_bits) || q.mtp_bits < 0.0 || q.mtp_bits > 16.0) {
+        throw std::runtime_error("deepseek_v41 config: quantization_config.mtp_bits out of range");
+      }
     } else if (key == "out_scales") {
       q.out_scales = s.Str();
     } else if (key == "codebook") {

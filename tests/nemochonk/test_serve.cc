@@ -223,6 +223,8 @@ void Startup() {
   t.Send(R"({"op":"shutdown"})", "shutdown");
   CHECK(t.lines.size() == 1);
   CHECK(t.serve->Finish() == 0 && mock.settles == 1);
+  Test cached({"--streams", "1", "--conversation-cache-mib", "256", "--session-replay", "1", "--slot-resume", "1"});
+  CHECK(mock.config.cache_mib == 256 && mock.config.slot_resume);
 }
 
 void StartupErrors() {
@@ -244,7 +246,7 @@ void StartupErrors() {
            {"--streams", "0"}, {"--streams", "2"}, {"--streams", "1x"}, {"--streams", "1", "--ctx"},
            {"--streams", "1", "--ctx", "0"}, {"--streams", "1", "--ctx", "1048577"},
            {"--streams", "1", "--prefill", "32"}, {"--streams", "1", "--mtp-window", "262145"},
-           {"--streams", "1", "--vision", "1"}, {"--streams", "1", "--conversation-cache-mib", "10"},
+           {"--streams", "1", "--vision", "1"}, {"--streams", "1", "--conversation-cache-mib", "-1"},
            {"--streams", "1", "--host-reserve-mib", "1000"}, {"--streams", "1", "--state-dir", "/states"},
            {"--streams", "1", "--fit", "yes"}, {"--streams", "1", "--streams", "1"}, {"--streams", "1", "--bad"}}) {
     fail(args, CRUCIBLE_E_INVALID_ARGUMENT, 2);

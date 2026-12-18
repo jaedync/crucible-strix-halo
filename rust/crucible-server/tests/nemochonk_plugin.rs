@@ -88,23 +88,24 @@ fn admission_counts_the_draft_cache_even_when_speculation_is_off() {
         assert!(resident_bytes(bad).is_err());
     }
     for gib in [96, 128] {
-        admit(&host(gib, gib - 8), 1 << 20, 8192).unwrap();
-        assert!(admit(&host(gib, 54), 1 << 20, 8192).is_err());
+        admit(&host(gib, gib - 8), 1 << 20, 8192, 0).unwrap();
+        assert!(admit(&host(gib, 54), 1 << 20, 8192, 0).is_err());
     }
-    assert!(admit(&host(128, 128), 1, i64::MAX).is_err());
-    assert!(admit(&host(128, 128), 1, -1).is_err());
+    assert!(admit(&host(128, 128), 1, i64::MAX, 0).is_err());
+    assert!(admit(&host(128, 128), 1, -1, 0).is_err());
     // An explicit lower host reserve is allowed. The plugin receives this value too.
-    admit(&host(96, 65), 1 << 20, 1024).unwrap();
+    admit(&host(96, 65), 1 << 20, 1024, 0).unwrap();
+    assert!(admit(&host(96, 65), 1 << 20, 1024, 2048).is_err());
 }
 
 #[test]
 fn admission_excludes_cma_pages_and_fails_closed_on_bad_meminfo() {
     use crucible_server::cli::nemochonk::host_from_meminfo;
     let base = "MemTotal: 100663296 kB\nMemAvailable: 83886080 kB\n";
-    admit(&host_from_meminfo(base).unwrap(), 1 << 20, 16384).unwrap();
+    admit(&host_from_meminfo(base).unwrap(), 1 << 20, 16384, 0).unwrap();
     let host = host_from_meminfo(&format!("{base}CmaFree: 9437184 kB\n")).unwrap();
     assert_eq!(host.mem_available_kb, Some(71 << 20));
-    assert!(admit(&host, 1 << 20, 16384).is_err());
+    assert!(admit(&host, 1 << 20, 16384, 0).is_err());
     for bad in ["x kB", "9 KiB", "9 kB x", "18446744073709551615 kB"] {
         assert!(host_from_meminfo(&format!("{base}CmaFree: {bad}\n")).is_err());
     }
@@ -123,16 +124,25 @@ fn chat(extra: &str) -> Result<crucible_server::request::Request, String> {
 }
 
 #[test]
-fn http_validation_retains_the_v15_effort_without_qwen_aliases() {
+fn http_validation_maps_openai_efforts_to_v15_levels() {
     assert_eq!(chat("").unwrap().reasoning_effort, "high");
-    for effort in ["low", "high", "max"] {
-        assert_eq!(chat(&format!(r#", "reasoning_effort":"{effort}""#)).unwrap().reasoning_effort, effort);
+    for (input, expected) in [
+        ("off", "low"),
+        ("none", "low"),
+        ("minimal", "low"),
+        ("low", "low"),
+        ("medium", "high"),
+        ("high", "high"),
+        ("xhigh", "max"),
+        ("max", "max"),
+    ] {
+        assert_eq!(chat(&format!(r#", "reasoning_effort":"{input}""#)).unwrap().reasoning_effort, expected);
         assert_eq!(
-            chat(&format!(r#", "chat_template_kwargs":{{"reasoning_effort":"{effort}"}}"#)).unwrap().reasoning_effort,
-            effort
+            chat(&format!(r#", "chat_template_kwargs":{{"reasoning_effort":"{input}"}}"#)).unwrap().reasoning_effort,
+            expected
         );
     }
-    for bad in ["minimal", "medium", "xhigh", "off", "none"] {
+    for bad in ["turbo", ""] {
         assert!(chat(&format!(r#", "reasoning_effort":"{bad}""#)).is_err());
     }
     assert!(chat(r#", "reasoning_effort":"max", "chat_template_kwargs":{"reasoning_effort":"xhigh"}"#).is_err());
@@ -168,6 +178,9 @@ fn native_chat_ids_stop_and_utf8_stream_match_tekken() {
             1557, 1418, 34037, 23665, 37, 3, 21424, 4
         ]
     );
+    let encoded = t.encode(&request).unwrap();
+    assert!(t.has("cache_prefix_tokens"));
+    assert!(matches!(t.cache_prefix_tokens(&request, &encoded).unwrap(), crucible_chat::Value::Int(41)));
     let ids = [34, 1240, 1159, 1144, 1172, 35, 21424, 2];
     let mut text = String::new();
     let stream = t.stream().unwrap();
@@ -267,17 +280,19 @@ fn pinned_headers_and_zero_config() {
     };
     for gib in [96, 128] {
         let opts = prepare(host(gib, gib - 8), &[]).unwrap();
-        for pair in [["--streams", "1"], ["--ctx", "1048576"], ["--conversation-cache-mib", "0"]] {
+        for pair in [["--streams", "1"], ["--ctx", "1048576"], ["--conversation-cache-mib", "2048"]] {
             assert!(opts.argv.windows(2).any(|w| w == pair), "{:?}", opts.argv);
         }
     }
-    for opts in [["--ctx", "1048577"], ["--streams", "2"], ["--conversation-cache-mib", "256"]] {
+    for opts in [["--ctx", "1048577"], ["--streams", "2"], ["--conversation-cache-mib", "131073"]] {
         assert!(prepare(host(128, 120), &opts).is_err());
     }
     assert!(prepare(host(96, 40), &["--no-auto-fit"]).is_err());
     assert!(prepare(host(128, 120), &["--lookup", "7"]).is_err());
     assert!(prepare(host(128, 120), &["--max-thinking-tokens", "1"]).is_err());
-    assert!(prepare(host(128, 120), &["--slot-resume", "1"]).is_err());
+    prepare(host(128, 120), &["--slot-resume", "1", "--session-replay", "1", "--conversation-cache-mib", "256"])
+        .unwrap();
+    assert!(prepare(host(128, 120), &["--conversation-cache-mib", "65536"]).is_err());
     prepare(
         host(96, 86),
         &[

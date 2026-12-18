@@ -3080,3 +3080,20 @@ fn deepseekv41_dsml_tool_delimiters_match_merged_gt_newline_token() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn deepseek_v41_accepts_fractional_mtp_bits_and_bf16_vision_bits() {
+    let dir = scratch("dsv41_fractional_mtp_bits");
+    let cfg = deepseek_v41_flash_config_json()
+        .replace("\"vision_bits\": 6", "\"vision_bits\": 16")
+        .replace("\"mtp_bits\": 2", "\"mtp_bits\": 1.5");
+    fs::write(dir.join("config.json"), &cfg).unwrap();
+    let res = crucible_server::cli::formats::deepseekv41_config(&dir);
+    assert!(res.is_ok(), "expected fractional mtp_bits=1.5 and vision_bits=16 to pass: {res:?}");
+
+    let bad = deepseek_v41_flash_config_json().replace("\"mtp_bits\": 2", "\"mtp_bits\": 17.5");
+    fs::write(dir.join("config.json"), &bad).unwrap();
+    assert!(crucible_server::cli::formats::deepseekv41_config(&dir).is_err());
+
+    let _ = fs::remove_dir_all(&dir);
+}

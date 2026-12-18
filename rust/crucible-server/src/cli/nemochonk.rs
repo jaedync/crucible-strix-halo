@@ -10,6 +10,7 @@ use std::path::Path;
 
 pub const MAX_CONTEXT: i64 = 1_048_576;
 pub const PREFILL: i64 = 16;
+pub const DEFAULT_CACHE_MIB: i64 = 2048;
 const MIB: u64 = 1 << 20;
 // The payload totals 63,283,851,710 bytes. The text plugin skips the vision tower, but loads MTP.
 const TEXT_AND_MTP: u64 = 59_944_695_040;
@@ -68,8 +69,11 @@ pub fn resident_bytes(ctx: i64) -> Result<u64, String> {
     Ok(TEXT_AND_MTP + POINTERS + WORKSPACE + DSA_SCRATCH + (DSA_ROWS + 4) * ctx as u64)
 }
 
-pub fn admit(host: &HostMemory, ctx: i64, reserve_mib: i64) -> Result<(), String> {
-    let resident = resident_bytes(ctx)?;
+pub fn admit(host: &HostMemory, ctx: i64, reserve_mib: i64, cache_mib: i64) -> Result<(), String> {
+    if !(0..=super::run::MAX_CONVERSATION_CACHE_MIB).contains(&cache_mib) {
+        return Err("--conversation-cache-mib must be in [0,131072] MiB".into());
+    }
+    let resident = resident_bytes(ctx)? + cache_mib as u64 * MIB;
     let need = u64::try_from(reserve_mib)
         .ok()
         .and_then(|m| m.checked_mul(MIB))
@@ -81,7 +85,7 @@ pub fn admit(host: &HostMemory, ctx: i64, reserve_mib: i64) -> Result<(), String
         .and_then(|kb| kb.checked_mul(1024))
         .ok_or("NemoChonk: cannot determine available UMA memory")?;
     if need > budget {
-        return Err(format!("NemoChonk UMA memory fit refused: --ctx {ctx} and a {reserve_mib} MiB reserve need {need} bytes. Only {budget} bytes are available."));
+        return Err(format!("NemoChonk UMA memory fit refused: --ctx {ctx}, a {cache_mib} MiB cache and a {reserve_mib} MiB reserve need {need} bytes. Only {budget} bytes are available."));
     }
     Ok(())
 }
@@ -123,14 +127,8 @@ pub(super) fn preflight(root: &Path, args: &Args, host: &HostMemory) -> Result<(
     {
         return Err("NemoChonk requires one batch slot. Use --streams 1 without --serial or short slots.".into());
     }
-    if args.int("conversation_cache_mib").unwrap_or(0) != 0
-        || args.str("state_dir").is_some()
-        || args.int("session_replay").unwrap_or(0) != 0
-    {
-        return Err("NemoChonk requires --conversation-cache-mib 0 without replay or disk state.".into());
-    }
-    if args.int("slot_resume").unwrap_or(0) != 0 || args.int("slot_checkpoints").unwrap_or(0) != 0 {
-        return Err("NemoChonk does not support slot replay or checkpoints.".into());
+    if args.str("state_dir").is_some() || args.int("slot_checkpoints").unwrap_or(0) != 0 {
+        return Err("NemoChonk supports in-memory replay without disk state or slot checkpoints.".into());
     }
     if args.int("lookup").unwrap_or(0) != 0 || args.flag("draft_stats") {
         return Err("NemoChonk requires --lookup 0 without --draft-stats.".into());
@@ -166,7 +164,7 @@ pub(super) fn preflight(root: &Path, args: &Args, host: &HostMemory) -> Result<(
         return Err("NemoChonk requires --admission-reserve-mib in [1024,131072] MiB".into());
     }
     let reserve = reserve.max(host_reserve);
-    admit(host, ctx, reserve)?;
+    admit(host, ctx, reserve, args.int("conversation_cache_mib").unwrap_or(DEFAULT_CACHE_MIB))?;
     check_snapshot(root)?;
     Ok((ctx, reserve))
 }

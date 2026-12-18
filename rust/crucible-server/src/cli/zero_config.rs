@@ -524,7 +524,8 @@ pub fn prepare_serve_full(
         let (ctx, _) = super::nemochonk::preflight(&ckpt, &parsed, host)?;
         if !flags.no_auto_fit {
             let mut layout = Vec::new();
-            for (dest, value) in [("ctx", ctx), ("streams", 1), ("conversation_cache_mib", 0)] {
+            let cache = super::nemochonk::DEFAULT_CACHE_MIB;
+            for (dest, value) in [("ctx", ctx), ("streams", 1), ("conversation_cache_mib", cache)] {
                 if parsed.get(dest).is_none() {
                     layout.extend([format!("--{}", dest.replace('_', "-")), value.to_string()]);
                 }

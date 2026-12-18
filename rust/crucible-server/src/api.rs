@@ -866,7 +866,7 @@ pub(crate) fn validate_with_recipe(
     let nemochonk = o.call_form.as_deref() == Some("nemochonk");
     if nemochonk && kind == "chat" {
         // Generic effort normalization aliases high, xhigh and max. v15 treats high and max as
-        // distinct values, so validate both spellings in the request before choosing a default.
+        // distinct values, so map standard OpenAI effort words onto low, high, and max here.
         let kwargs = controls.get("chat_template_kwargs").and_then(Value::as_dict);
         let explicit = controls.get("reasoning_effort").and_then(Value::as_str);
         let nested = kwargs.and_then(|d| d.get("reasoning_effort")).and_then(Value::as_str);
@@ -874,10 +874,18 @@ pub(crate) fn validate_with_recipe(
             return Err(ApiError::param("The two reasoning_effort values disagree.", "reasoning_effort"));
         }
         let word = explicit.or(nested).unwrap_or(if thinking { "high" } else { "low" });
-        if !matches!(word, "low" | "high" | "max") {
-            return Err(ApiError::param("NemoChonk reasoning_effort must be low, high, or max.", "reasoning_effort"));
+        effort = match word {
+            "off" | "none" | "minimal" | "low" => "low",
+            "medium" | "high" => "high",
+            "xhigh" | "max" => "max",
+            _ => {
+                return Err(ApiError::param(
+                    "NemoChonk reasoning_effort must be off, none, minimal, low, medium, high, xhigh, or max.",
+                    "reasoning_effort",
+                ));
+            }
         }
-        effort = word.into();
+        .into();
     }
     let output_preset = o.defaults.output_sampling_preset.as_str();
     let defaults = o.defaults.for_mode(thinking);

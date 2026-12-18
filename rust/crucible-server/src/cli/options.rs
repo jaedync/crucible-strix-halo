@@ -344,7 +344,7 @@ fn actions() -> Vec<Action> {
             default: Arg::None,
             default_is_str: false,
             metavar: Some("MiB".into()),
-            help: Some("Host memory for the saved states of conversations (default 9700 with --host-reserve-mib 11264, as ./crucible start; 0 with --serial and for a Hy4-flash checkpoint). 0 turns it off: every follow-up turn then prefills the whole conversation again. The memory fit can start a smaller cache.".into()),
+            help: Some("Host memory for conversation snapshots in MiB. The default is 9700 with --host-reserve-mib 11264, 2048 for NemoChonk, and 0 for --serial or Hy4-flash. Set 0 to disable host snapshots. The memory fit can start a smaller cache.".into()),
             required: false,
         },
         Action {
@@ -920,7 +920,7 @@ fn actions() -> Vec<Action> {
             default: Arg::None,
             default_is_str: false,
             metavar: Some("0..262144".into()),
-            help: Some("MTP warm-up rows (mtp_prefix). On Qwen4 (default 0) and Flash-Next (default 4096), 0 sets an unbounded full-prompt MTP window; send \"spec\": 0 in the request JSON to disable MTP during serving. On GLM-5.3 (default 4096) and DeepSeek-V4.1, 0 disables MTP at startup. On NemoChonk, 0 disables MTP and a positive value enables it. Set CRUCIBLE_EXACT=1 for byte-exact greedy runs.".into()),
+            help: Some("MTP warm-up rows (mtp_prefix). On Qwen4 (default 0) and Flash-Next (default 4096), 0 sets an unbounded full-prompt MTP window; send \"spec\": 0 in the request JSON to disable MTP during serving. On GLM-5.3 (default 4096) and DeepSeek-V4.1, 0 disables MTP at startup. NemoChonk uses MTP-3 by default. Set 0 to disable it. Set CRUCIBLE_EXACT=1 for byte-exact greedy runs.".into()),
             required: false,
         },
         Action {

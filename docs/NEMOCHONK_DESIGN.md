@@ -1,7 +1,7 @@
 # NemoChonk Nano: text inference contract
 
 The target is [NemoChonk-Nano-95B-A7B-Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/tree/9cd610c3f4de49ebdaed5ca745acee74757713d6).
-This document specifies the checkpoint and the reference operations. In `v0.46.0`, the default `gfx1151` GPU path packs trunk linears as `Q8_G64` at load time, uses a `Q4_G64` draft head for `Propose` only (verified against full `Q8_G64`), and keeps routed experts in native `MXFP4`; `CRUCIBLE_EXACT=1` keeps the original `MXFP8` and BF16 projections.
+This document specifies the checkpoint and the reference operations. Since `v0.46.0`, the default `gfx1151` GPU path packs trunk linears as `Q8_G64` at load time, uses a `Q4_G64` draft head for `Propose` only (verified against full `Q8_G64`), and keeps routed experts in native `MXFP4`; `CRUCIBLE_EXACT=1` keeps the original `MXFP8` and BF16 projections.
 
 Sources: [Mistral's inference code](https://github.com/mistral/Mistral5-NemoChonk-Preview/tree/16916ca8d880553d3fa46e40715654c1b6d2f2c3/vllm/models/mistral/mistral_large5/nvidia),
 its `common/layer_pattern.py` and `transformers_utils/configs/mistral.py`, and
@@ -108,7 +108,28 @@ The three draft steps reuse `mtp_layers.0.` with a single residual stream. The e
 Project `[RMS_e(embedding[t+1]), RMS_h(hidden[t])]` in that order. Use the final normalized target hidden state for the first step.
 Add sparse attention on the normalized input. Add the shortcut MoE and shared FFN. Apply `mtp_norm` before feedback and logits.
 Use BF16 for draft KV and FP8 for its index. Commit only tokens from the target distribution.
-On rejection, restore the saved GDP bytes and replay the accepted input prefix. Reset cache visibility by position, not by inverse arithmetic.
+On rejection, the GPU commits the GDP snapshot at the last accepted input. The CPU restores its saved GDP bytes and replays those inputs.
+The committed length limits KV visibility.
+
+The server uses MTP-3 by default. Use `--mtp-window 0` at startup or send `"spec": 0` in a request to disable it.
+For the vendor sampler, the target and draft use the same random key for each seed, absolute position and token ID.
+The target selects the largest `p_i / (-log U_i)` after filtering. Independent exponential clocks with rates `p_i` give each ID probability `p_i`.
+The verifier emits that draw even on a mismatch. The draft changes only the number of rows that the verifier can commit.
+
+## Prefix reuse
+
+The server reserves 2,048 MiB for host snapshots by default. Set `--conversation-cache-mib 0` to disable them.
+With replay enabled, the slot also keeps its committed prefix. Set `--slot-resume 0` to use only host snapshots.
+Each lookup checks the tenant and every prefix ID. A bypass skips reads and writes. A refresh skips reads.
+
+The host stores the prefix before the first user instruction and the full prompt. The slot also retains committed output IDs.
+The last emitted ID still needs a forward pass. A complete prompt hit needs only the output head.
+Each host snapshot contains the GDP bank, the final hidden row, target KV, draft KV, index keys and token IDs.
+The draft has one fewer row than the target because each row uses the next input.
+
+The default GPU path uses different reductions for prompt and decode rows. It saves the prompt bank in unused decode workspace.
+At completion it recomputes only the committed output rows with prompt reductions. Exact mode reuses the decode state directly.
+Run `build/bin/nemochonk_cache_gpu CHECKPOINT` in each mode to compare all logits with cold requests.
 
 ## Tekken and chat
 
@@ -118,7 +139,7 @@ Add 1,000 to the regular rank. The 261,144 regular entries include the 256 indiv
 
 Start with BOS 1. Delimit system text with 17/18. Before the first user turn, put available tools in 5/6 and model settings in 36/37.
 Use UTF-8 JSON with spaces after commas and colons. Sort only top-level setting names.
-The setting `reasoning_effort` accepts `low`, `high` (default) and `max`. Wrap each user turn in 3/4.
+The wire setting `reasoning_effort` accepts `low`, `high` (default) and `max`; the HTTP API maps standard OpenAI words (`off`, `none`, `minimal` -> `low`; `medium` -> `high`; `xhigh` -> `max`) onto them. Wrap each user turn in 3/4.
 Use 34/35 for `[THINK]` and `[/THINK]`. Each tool call uses 9, the name, 32 and the JSON arguments.
 Repeat the sequence for parallel calls. Use 7/8 around each result. V15 validates call IDs but omits token 33 from the wire format.
 End a complete assistant turn with EOS 2. Reserve 10/12/13 for image, break and end.
@@ -136,9 +157,10 @@ For one stream with capacity C, reserve these bytes:
 | MTP KV and index | (1024 + 128 + 4) × C |
 | Reusable DSA workspace | 262,144 + 4 × C |
 | Fixed allowance for staging, GDP and working buffers | 268,435,456 |
+| Host snapshot prefix cache (default `--conversation-cache-mib 2048`) | 2,147,483,648 |
 
 Each GDP state uses `4*(24*64*128 + 3*(3072+9216+4608)) = 989184` bytes. Two banks of 32 use 63,307,776 bytes.
-The admission formula gives 66,966,697,216 bytes at C=1,048,576. With 8 GiB for the host, 25.63 GiB remain on 96 GiB and 57.63 GiB on 128 GiB.
+At `C = 1,048,576`, the resident base is 66,966,697,216 bytes (`--conversation-cache-mib 0`), and the default admission total with the 2,048 MiB host cache is 69,114,180,864 bytes. With 8 GiB for the host, 23.63 GiB remain on 96 GiB and 55.63 GiB on 128 GiB (25.63 GiB and 57.63 GiB with `--conversation-cache-mib 0`).
 These are reservations, not measured free memory. The driver must expose enough memory at load time.
 
 ## Reproduce the operator checks
