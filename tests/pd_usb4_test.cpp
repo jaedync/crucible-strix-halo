@@ -1,5 +1,20 @@
 // CPU only. The four nonblocking socket pairs exercise the same byte loops as
 // the devices. Production descriptor admission must reject those sockets.
+#include <atomic>
+#include <unistd.h>
+// The stream loop finds these wrappers before the system calls. They stand
+// in for a driver that reports more bytes than it was asked to move.
+namespace crucible::pd::wire {
+static std::atomic<bool> excess_count{false};
+static ssize_t read(int fd, void* data, size_t count) {
+  const ssize_t n = ::read(fd, data, count);
+  return n > 0 && excess_count ? ssize_t(count + 1) : n;
+}
+static ssize_t write(int fd, const void* data, size_t count) {
+  const ssize_t n = ::write(fd, data, count);
+  return n > 0 && excess_count ? ssize_t(count + 1) : n;
+}
+}  // namespace crucible::pd::wire
 #include "pd_loopback.h"
 #include "../engine/serve/pd_options.h"
 #include <cassert>
@@ -207,6 +222,24 @@ void TestLaneProofAndControlLoss() {
   MustFail([&] { cfg.streams->Move(1, link.fd[0], &byte, 1, false, [&] { link.Check(); }); }, "control link");
 }
 
+void TestExcessByteCount() {
+  Lanes lanes, control;
+  const w::HostStreams sender(lanes.tx), receiver(lanes.rx);
+  char bytes[8]{};
+  sender.Move(0, control.tx[0], bytes, sizeof(bytes), true, [] {});
+  w::excess_count = true;
+  // One check per call. A wrapped remainder would start another pass.
+  for (bool tx : {true, false}) {
+    int passes = 0;
+    MustFail([&] {
+      (tx ? sender : receiver).Move(0, control.tx[0], bytes, sizeof(bytes), tx, [&] {
+        if (++passes > 1) throw std::runtime_error("second pass");
+      });
+    }, "invalid byte count");
+  }
+  w::excess_count = false;
+}
+
 enum class Break { Stall, Close, Flip };
 void TestBrokenPayload(Break fault) {
   Lanes lanes, bridge;
@@ -289,6 +322,7 @@ int main() {
   TestDescriptorAdmission();
   TestDescriptorChecks();
   TestLaneProofAndControlLoss();
+  TestExcessByteCount();
   for (auto fault : {Break::Stall, Break::Close, Break::Flip}) TestBrokenPayload(fault);
   for (auto fault : {Fault::None, Fault::Mode, Fault::WrongKey, Fault::Crossed, Fault::Lost,
                      Fault::Timeout, Fault::Damage, Fault::Cancel}) TestTransfer(fault);

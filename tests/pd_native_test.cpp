@@ -327,6 +327,24 @@ int main() {
   options.max_rows = 4096;
   assert(pd::Reserve::For(a, 256ULL << 20, false, options).rows == 4096);
   options.max_rows = n;
+  {
+    // A fenced decoder must refuse credit before the producer starts work.
+    auto usb_rx = rx;
+    usb_rx.streams = std::make_shared<pd::wire::HostStreams>(std::array<int, 4>{});
+    auto usb = ListenForTest<pd::Receiver>(usb_rx, b, 4096, receive.bytes, receive.rows);
+    const std::string first(64, 'a'), second(64, 'b');
+    assert(usb->ReserveTicket(first, 4096, false));
+    usb->Cancel(first);
+    const auto held = usb->HeldBytes();
+    usb_rx.streams->poisoned = true;
+    try {
+      usb->ReserveTicket(second, 4096, false);
+      assert(false);
+    } catch (const std::invalid_argument& error) {
+      assert(std::string_view(error.what()) == "USB4 group fenced");
+    }
+    assert(usb->HeldBytes() == held);
+  }
   auto receiver = ListenForTest<pd::Receiver>(rx, b, 4096, receive.bytes, receive.rows);
   cfg.port = rx.port;
   auto& listener = *receiver;

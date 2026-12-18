@@ -135,15 +135,37 @@ fn transport_fds(transport: Option<&Value>) -> io::Result<Option<[i32; 4]>> {
     Ok(Some(fds))
 }
 
+fn descriptor_error(fd: i32) -> io::Error {
+    let err = io::Error::last_os_error();
+    io::Error::new(err.kind(), format!("PD transport descriptor {fd}: {err}"))
+}
+
 // The operator lends these open descriptors for the lifetime of the
 // process. Never close arbitrary descriptor numbers from a configuration.
 // Protect them from further exec and allow only the engine to inherit them.
 fn protect_streams(fds: [i32; 4]) -> io::Result<()> {
+    // Check every descriptor before changing any flags. The engine repeats
+    // this with the device path, but must not inherit an unrelated file.
+    for fd in fds {
+        let mut info = std::mem::MaybeUninit::<libc::stat>::uninit();
+        // SAFETY: fstat checks fd validity and fills the struct on success.
+        let info = unsafe {
+            if libc::fstat(fd, info.as_mut_ptr()) < 0 {
+                return Err(descriptor_error(fd));
+            }
+            info.assume_init()
+        };
+        let kind = info.st_mode & libc::S_IFMT;
+        let misc_device = kind == libc::S_IFCHR && libc::major(info.st_rdev) == 10;
+        // Unit tests have no such devices and lend sockets instead.
+        if !misc_device && !(cfg!(test) && kind == libc::S_IFSOCK) {
+            return Err(bad(&format!("PD transport descriptor {fd} is not a USB4STREAM device")));
+        }
+    }
     for fd in fds {
         // SAFETY: F_SETFD takes integer arguments only and checks fd validity.
         if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
-            let err = io::Error::last_os_error();
-            return Err(io::Error::new(err.kind(), format!("PD transport descriptor {fd}: {err}")));
+            return Err(descriptor_error(fd));
         }
     }
     Ok(())
@@ -421,6 +443,12 @@ struct Admission {
     worker: std::sync::OnceLock<Arc<super::sync::Event>>,
 }
 impl Admission {
+    // Either host can report the fence. Log it once and stay local.
+    fn fence(&self) {
+        if !self.fenced.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            eprintln!("pd_route USB4 group fenced; using local prefill until restart");
+        }
+    }
     fn wake_worker(&self) {
         if let Some(event) = self.worker.get() {
             event.set();
@@ -499,6 +527,9 @@ impl Lease {
                     }
                     Ok(None) => {
                         self.outstanding = false;
+                        if self.admission.fenced.load(std::sync::atomic::Ordering::Acquire) {
+                            return Err(fenced());
+                        }
                         return Err(bad("PD reservation refused"));
                     }
                     Ok(Some(false)) => {
@@ -635,11 +666,8 @@ fn submit_reserved(
     let handshake = draining.unwrap_or(now) + HANDSHAKE;
     let result = exchange(payload, config.addr, config.bind, (&config.key, config.transport), handshake, budget, gone);
     if let Err(error) = &result {
-        if config.transport == Transport::Usb
-            && is_fenced(error)
-            && !config.admission.fenced.swap(true, std::sync::atomic::Ordering::AcqRel)
-        {
-            eprintln!("pd_route USB4 group fenced; using local prefill until restart");
+        if config.transport == Transport::Usb && is_fenced(error) {
+            config.admission.fence();
         }
         let cancelled = gone();
         let mut q = lock(&config.admission.queue);
@@ -709,6 +737,7 @@ fn dispatch_payload(
 const READY: u32 = 0;
 const REFUSED: u32 = u32::MAX;
 const FENCED: u32 = u32::MAX - 1;
+const FENCED_MESSAGE: &str = "USB4 group fenced";
 
 // Distinguish an authenticated terminal status from transient control
 // errors. A TCP disconnect by itself must not disable remote routing.
@@ -716,7 +745,7 @@ const FENCED: u32 = u32::MAX - 1;
 struct Fenced;
 impl std::fmt::Display for Fenced {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("USB4 group fenced")
+        f.write_str(FENCED_MESSAGE)
     }
 }
 impl std::error::Error for Fenced {}
@@ -897,6 +926,15 @@ impl Router {
 
     pub(super) fn control(&self) -> Option<Control> {
         lock(&self.config.as_ref()?.admission.queue).control.pop_front()
+    }
+
+    // The decoder engine can find its own lanes fenced before any producer
+    // reports it. Record that before the waiting submitter wakes.
+    pub(super) fn reservation_refused(&self, error: Option<&str>) {
+        let Some(config) = &self.config else { return };
+        if config.transport == Transport::Usb && error == Some(FENCED_MESSAGE) {
+            config.admission.fence();
+        }
     }
 
     pub(super) fn streams(&self) -> Option<[i32; 4]> {
@@ -1148,7 +1186,7 @@ fn command(input: &mut impl Write, output: &mut impl BufRead, op: &str, line: &s
             }
             Some("error") if !opened && !failed => {
                 failed = true;
-                group_fenced = response.get("error").and_then(Value::as_str) == Some("USB4 group fenced")
+                group_fenced = response.get("error").and_then(Value::as_str) == Some(FENCED_MESSAGE)
                     && (op == "open" || (op == "prefill" && response.get("request_id").is_some()));
                 if let Some(id) = response.get("request_id") {
                     if op != "prefill"
@@ -1793,6 +1831,65 @@ open(sys.argv[0]+".received","w").write(str(fds))
         for fd in lanes {
             // SAFETY: F_GETFD only reads the flags of the live socket.
             assert_eq!(unsafe { libc::fcntl(fd, libc::F_GETFD) }, libc::FD_CLOEXEC);
+        }
+    }
+
+    #[test]
+    fn usb4_rejects_files_and_other_devices_before_changing_any_flags() {
+        let sockets: Vec<_> = (0..4).map(|_| UnixStream::pair().unwrap()).collect();
+        let mut lanes: [i32; 4] = std::array::from_fn(|i| sockets[i].0.as_raw_fd());
+        // SAFETY: only the test-owned socket has its flags changed.
+        assert_eq!(unsafe { libc::fcntl(lanes[0], libc::F_SETFD, 0) }, 0);
+        // A regular file, and a character device with another major number.
+        for path in [std::env::current_exe().unwrap(), "/dev/null".into()] {
+            let file = std::fs::File::open(path).unwrap();
+            lanes[3] = file.as_raw_fd();
+            let error = protect_streams(lanes).unwrap_err().to_string();
+            assert!(error.contains("not a USB4STREAM device"), "{error}");
+            // SAFETY: F_GETFD only reads the flags of the live socket.
+            assert_eq!(unsafe { libc::fcntl(lanes[0], libc::F_GETFD) }, 0);
+        }
+    }
+
+    #[test]
+    fn usb4_decoder_fence_refuses_credit_and_stops_remote_offers() {
+        use super::super::testkit::{scripted, v};
+        for (transport, message, expected) in [
+            (Transport::Usb, "USB4 group fenced", true),
+            (Transport::Usb, "PD reservation exceeds receiver limits", false),
+            (Transport::Tcp, "USB4 group fenced", false),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let mut cfg = loopback_config(&listener);
+            cfg.transport = transport;
+            let mut s = scripted();
+            Arc::get_mut(&mut s.batch.shared).unwrap().pd =
+                Some(Box::new(Router { config: Some(cfg.clone()), ..Router::default() }));
+            s.link.push([
+                v(&format!(r#"{{"event":"error","recoverable":true,"error":"{message}"}}"#)),
+                v(r#"{"event":"batch_end","op":"pd_reserve"}"#),
+            ]);
+            let until = Instant::now() + Duration::from_secs(5);
+            let error = std::thread::scope(|scope| {
+                let submitter = scope.spawn(|| {
+                    submit_reserved(VALID, &cfg, until, Execution::for_rows(3), &mut || false, |gone| {
+                        Lease::new(&cfg.admission, "c".repeat(64)).wait(3, false, 8, until, gone)
+                    })
+                    .unwrap_err()
+                });
+                while !submitter.is_finished() {
+                    s.batch.work_once().unwrap();
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                submitter.join().unwrap()
+            });
+            assert_eq!(is_fenced(&error), expected, "{error}");
+            assert_eq!(cfg.admission.fenced.load(std::sync::atomic::Ordering::Acquire), expected);
+            // No credit was granted, so there is no producer work or cancel.
+            assert_eq!(listener.accept().unwrap_err().kind(), io::ErrorKind::WouldBlock);
+            assert_eq!(s.link.ops(), ["pd_reserve"]);
+            assert!(lock(&cfg.admission.queue).control.is_empty());
         }
     }
 

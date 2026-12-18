@@ -144,6 +144,8 @@ A shell redirect normally opens a blocking descriptor. The following example use
 ```python
 import contextlib, json, os, pathlib, subprocess, sys, tempfile
 
+if len(sys.argv) < 7:
+    sys.exit("usage: launch.py CONFIG DEVICE0 DEVICE1 DEVICE2 DEVICE3 COMMAND [ARGUMENT ...]")
 source, *args = sys.argv[1:]
 devices, command = args[:4], args[4:]
 with contextlib.ExitStack() as stack:
@@ -166,6 +168,6 @@ The control handshake checks transport agreement before opening a prompt. A dist
 
 Lane proofs share a five-second deadline bounded by the transfer deadline. A wrong proof fails immediately. A stall during payload I/O can occupy the producer for up to 60 seconds even if the decoder falls back after 12 seconds without progress. An uninterruptible kernel call or final close can outlast the application timeout.
 
-A lane failure fences all four streams. The producer refuses subsequent opens before computing any rows. The decoder logs the signed fence notice once and routes new work locally until restart. If the notice was lost, the producer reports the fence at the next open. There is no TCP payload downgrade.
+A lane failure fences all four streams. The producer refuses subsequent opens before computing any rows. The decoder logs the signed fence notice once and routes new work locally until restart. If the notice was lost, the producer reports the fence at the next open. A decoder whose own lanes failed also refuses new reservations, so a producer that restarted alone does no work for it. There is no TCP payload downgrade.
 
 Stop both programs and engines and close every supervisor reference. Check the driver and obtain fresh paired endpoints before restarting. The driver's README warns that the first exchange after a previous process exits can hit a receive CRC error. Verify a small transfer on fresh endpoints before accepting work. If it fails, keep local serving or restart both sides with the default TCP configuration. Never resume from a guessed byte offset.

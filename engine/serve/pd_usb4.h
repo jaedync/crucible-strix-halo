@@ -97,6 +97,8 @@ struct HostStreams {
       const size_t want = std::min<size_t>(count, 1 << 20);
       const ssize_t n = tx ? write(data, bytes, want) : read(data, bytes, want);
       if (n > 0) {
+        // The driver is out of tree. Do not let a bad count wrap the remainder.
+        if (size_t(n) > want) throw std::runtime_error("USB4 stream returned an invalid byte count");
         count -= n;
         bytes += n;
         continue;

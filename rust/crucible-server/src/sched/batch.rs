@@ -2368,7 +2368,10 @@ impl Batch {
                         },
                         // The worker still owns the next boundary. Drain it
                         // before waking the submitter to use local prefill.
-                        Some("error") if matches!(event.get("recoverable"), Some(Value::Bool(true))) => None,
+                        Some("error") if matches!(event.get("recoverable"), Some(Value::Bool(true))) => {
+                            router.reservation_refused(str_of(&event, "error"));
+                            None
+                        }
                         _ => return protocol("The engine returned an invalid PD capacity response."),
                     };
                     // Only a repeated full reply may bypass remote prefill.
