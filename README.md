@@ -127,7 +127,7 @@ Flash-Next EXL3 packs ([`turboderp/Qwen3.8-Flash-Next-exl3`](https://huggingface
 - The Rust `crucible` binary loads C++20 ROCm/HIP EXL3 and native MXFP4/Q8_G64 plugins (`libcrucible_*.so`) in-process. The source includes experimental `Qwen4-27B` code.
 - Exact speculative decoding (MTP and DFlash2): the target model verifies every draft token ([Qwen4 limits](docs/QWEN4.md#batch-exactness)).
 - Tiered memory and SSD KV cache for fast multi-turn conversation resume across restarts.
-- OpenAI Chat, OpenAI Responses, and Anthropic Messages APIs with streaming, tools, reasoning effort, vision (`--no-vision` opts out), `--lora`, `--ablate`, and up to 16 sessions.
+- OpenAI Chat, OpenAI Responses, and Anthropic Messages APIs with streaming, tools, reasoning effort, vision (`--no-vision` opts out), `--lora`, [`--ablate`](docs/ABLITERATED.md), and up to 16 sessions.
 - [Kiln](https://github.com/jaedync/crucible-kiln): multi-model dashboard and gateway.
 
 ## Read more

@@ -13,7 +13,7 @@ Abliterated mode is off by default. Crucible hosts no sidecar file and never dow
 Pass `--ablate <file>` to `crucible serve` to enable abliterated mode without environment variables:
 
 ```sh
-crucible serve <checkpoint> --ablate <sidecar.safetensors>
+build/crucible serve <checkpoint> --ablate <sidecar.safetensors>
 ```
 
 By default (`--ablate-mode request`), one server process serves both the stock model (`<model>`) and the abliterated model (`<model>-ablit`, with `<model>-abliterated` accepted as an alias and `"crucible_ablate": true` accepted on the stock model id). Stock requests receive zero changes and use a separate prefix cache tenant. Pass `--ablate-mode all` to apply the sidecar to every request in the process. The `CRUCIBLE_ABLATE` and `CRUCIBLE_ABLATE_MODE` environment variables remain supported for `crucible serve` and `crucible gen`.
@@ -35,7 +35,7 @@ By default (`--ablate-mode request`), one server process serves both the stock m
 hf download OpenUncensored/NemoChonk-Nano-95B-A7B-Uncensored abliteration_edit.safetensors \
   --revision ebe02149e9b716be26b00563031bbeed35c69ba2 --local-dir ~/models/ablation/nemochonk-openuncensored
 
-crucible serve ~/models/NemoChonk-Nano-95B-A7B-Preview \
+build/crucible serve ~/models/NemoChonk-Nano-95B-A7B-Preview \
   --ablate ~/models/ablation/nemochonk-openuncensored/abliteration_edit.safetensors
 ```
 
@@ -45,7 +45,7 @@ crucible serve ~/models/NemoChonk-Nano-95B-A7B-Preview \
 hf download andrevp/Qwen3.8-Flash-Next-exl3-3.05bpw-heretic abliteration.safetensors \
   --revision da2b870f01da36c6601557bc386d0d45c51b36fc --local-dir ~/models/exl3/ablation/andrevp-heretic-da2b870
 
-crucible serve ~/models/Qwen3.8-Flash-Next-exl3-3.05bpw \
+build/crucible serve ~/models/Qwen3.8-Flash-Next-exl3-3.05bpw \
   --ablate ~/models/exl3/ablation/andrevp-heretic-da2b870/abliteration.safetensors
 ```
 
@@ -56,7 +56,7 @@ python3 tools/ablation_pack.py repackage \
   ~/models/exl3/ablation/andrevp-heretic-da2b870/abliteration.safetensors \
   ~/models/exl3/ablation/andrevp-heretic-405 --pack 405
 
-crucible serve ~/models/Qwen3.8-Flash-Next-exl3-4.05bpw \
+build/crucible serve ~/models/Qwen3.8-Flash-Next-exl3-4.05bpw \
   --ablate ~/models/exl3/ablation/andrevp-heretic-405/heretic-andrevp-4.05bpw_h6_ng6.safetensors
 ```
 
@@ -70,7 +70,7 @@ python3 tools/qwen4_heretic_sidecar.py convert \
   ~/models/ablation/davetha-5c6958c/delta/qwen4-35b-a3b-heretic-delta.safetensors \
   ~/models/ablation/qwen4-base-shared-down.safetensors ~/models/ablation/qwen4-heretic --pack 408
 
-crucible serve ~/models/Qwen4-35B-A3B-exl3-4.08bpw-hq \
+build/crucible serve ~/models/Qwen4-35B-A3B-exl3-4.08bpw-hq \
   --ablate ~/models/ablation/qwen4-heretic/qwen4-heretic-davetha-exl3-4.08bpw-hq.safetensors
 ```
 
@@ -104,10 +104,10 @@ The checkpoint weights, MXFP4 routed experts, and MTP-3 draft head stay unchange
      --revision ebe02149e9b716be26b00563031bbeed35c69ba2 --local-dir ~/models/ablation/nemochonk-openuncensored
    ```
 
-2. Launch `crucible serve` with `--ablate`:
+2. Launch `build/crucible serve` with `--ablate`:
 
    ```sh
-   crucible serve ~/models/NemoChonk-Nano-95B-A7B-Preview \
+   build/crucible serve ~/models/NemoChonk-Nano-95B-A7B-Preview \
      --ablate ~/models/ablation/nemochonk-openuncensored/abliteration_edit.safetensors
    ```
 
@@ -607,7 +607,7 @@ The CLI rejects `--ablate` before engine startup when:
 
 The engine stops with exit code 2 when:
 
-- the file has a sha256 that is not in `kAblationPins` (`engine/layers/ablation.h`) or `kNemoAblationPins` (`engine/model/nemochonk/ablation.h`);
+- on Mistral 5 Nano (`kNemoAblationPins` in `engine/model/nemochonk/ablation.h`) or reviewed Flash-Next/Qwen4 sidecars (`kAblationPins` in `engine/layers/ablation.h`), the file sha256 is not in the reviewed pin table (unpinned zero-expert-touch `crucible.ablate.3` / rank-2 files on Flash-Next/Qwen4 and custom sidecars on GLM-5.3-Flash and Inkling-2-Mini are geometry-validated without a pin entry);
 - a tensor name, dtype, shape, orthonormality, strength range, or value is not valid;
 - the checkpoint does not match the geometry of the pin: expert K 3 and head K
   5 for the 3.05 pack, expert K 4 and head K 6 for the 4.05 pack, and for

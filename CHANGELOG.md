@@ -17,14 +17,14 @@ The same text is in the notes of each release on GitHub.
   - Measured on Radeon 8060S (`gfx1151`, ROCm `10.2`): `C=1` prose `T=1` `spec=3` increased from `83.54` to **`89.35 tok/s`** (`+7.0%`), `C=1` prose `T=0` `spec=5` reached **`95.25 tok/s`**, `C=1` math `T=1` `spec=3/5` reached **`106.49 / 111.78 tok/s`**, `C=4` prose `T=1` `spec=3` reached **`170.85 tok/s`**, and `PREFILL n=2048` reached **`2,653.6 tok/s`**.
 - Enabled vision by default and simplified server defaults (`#149`):
   - Turned on vision automatically across all multimodal families (Qwen4, Flash-Next, GLM-5.3-Flash, DeepSeek-V4.1-Flash, and Mistral 5 Nano) with `--no-vision` opt-out and graceful text-only fallback on tight UMA budgets.
-  - Set a `16 MiB` text-only `--max-body-mib` floor (`256 MiB` with vision), unified `--memory-reserve-gib`, and synchronized the Rust and Python onboarding catalogs.
+  - Set a `16 MiB` text-only `--max-body-mib` floor (`256 MiB` with vision), unified `--memory-reserve-gib`, and aligned auto-vision UMA checks across direct and auto-fit server startup paths.
 - Added experimental remote prompt prefill over two TCP links and optional `USB4STREAM` payloads (`#144` and `#145` by `@JCFrags`, `engine/serve/pd_*.h`, `rust/crucible-server/src/sched/pd.rs`, `docs/PREFILL_DECODE.md`):
   - Routes eligible prompts to a remote producer with authenticated state transfer, decoder staging reservations, single-policy sampled decode support, private key file permission checks, local recovery on fenced groups, and optional `USB4STREAM` payload transport.
 - Accepted nested `external_engram/<shard>` paths alongside root-level Engram shard files for DeepSeek-V4.1 (`#152` by `@DravenRayne`, `engine/model/deepseekv41/engram_reader.h`, `tests/deepseekv41/test_deepseekv41_math_engram.cc`).
 - Added the Phase 2A unified dynamic paged KV pool core (`#151`, `engine/runtime/{kv_page_pool.h,kv_spill_budget.h}`, `tests/kv_page_pool_test.cpp`, `docs/UNIFIED_KV_POOL.md`):
   - Implements a `64`-token refcounted page pool, a rate-limited SSD spill budget, a strict FIFO admission controller, and a `60,000`-step randomized state-machine fuzzer.
 - Sped up GitHub Actions CI and added local pre-push verification (`#148`, `.github/workflows/cpu.yml`, `tools/pre_push_check.sh`):
-  - Split Rust build, clippy, and test jobs in parallel, enabled `ccache` for `crucible-ffi` with main-only cache saves, expanded CPU suites to `8` C++ shards and `6` pytest shards, and added `tools/pre_push_check.sh`.
+  - Split Rust build, clippy, and test jobs in parallel, enabled `ccache` for Rust test/clippy C++ builds, switched C++ and Cargo caches to main-only saves, expanded CPU suites to `8` C++ shards and `6` pytest shards, and added `tools/pre_push_check.sh`.
 
 ## v0.47.0 (2026-12-18)
 

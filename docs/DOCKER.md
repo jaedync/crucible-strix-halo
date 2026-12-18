@@ -232,7 +232,7 @@ docker run --rm --name crucible \
   /models/qwen4 --host 0.0.0.0 --port 8790 --ctx 262144
 ```
 
-- Without `--ctx`, the server uses 32,768 tokens. The model's native limit is 1,048,576.
+- Without `--ctx`, the server defaults to 262,144 tokens (auto-fitted down when UMA memory is tight). The model's native limit is 1,048,576.
 - The draft environment variables above are for Flash-Next packs. Vision is enabled by default on Qwen4, Flash-Next, GLM-5.3-Flash, DeepSeek-V4.1-Flash, and Mistral 5 Nano. Pass `--no-vision` to disable vision, or pass `--vision` to require it.
 
 ## Stop
