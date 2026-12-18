@@ -158,7 +158,8 @@ Each slot has independent GDP, target KV, draft KV, index, anchor and sampling s
 A decode pass concatenates the active windows in request order. The trunk and head share weight reads across rows.
 The GDP kernel advances one head per slot in token order. Each attention row has its own cache and absolute position.
 W1 and W2 share a permutation of all routes. Grouping does not change the order of the ten contributions to a token.
-Only committed rows appear in the logit API. The draft uses the last committed row of its own slot.
+Only committed rows appear in the logit API. An interrupted pass publishes zero rows.
+The draft uses the last committed row of its own slot.
 
 With multiple slots, prefill yields after 512 tokens or 256 in exact mode.
 An interleaved command runs one decode pass before that chunk. It never interrupts a speculative update.
@@ -211,6 +212,8 @@ For one stream with capacity C, reserve these bytes:
 
 Each live GDP bank uses 31,653,888 bytes. Eight rollback positions use 212.625 MiB per slot, including the shared history rows.
 The single-slot GPU path uses up to 4,096 rows per prompt pass. The exact path uses 256.
+For full 512-row tiles, the residual kernel can write both normalized inputs in the BF16 panel layout.
+Each GDP head keeps its state in registers. The waves filter, update and gate successive tiles in the same launch.
 
 For N slots, add these allowances to the base:
 
