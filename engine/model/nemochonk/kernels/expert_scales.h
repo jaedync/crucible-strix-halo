@@ -17,18 +17,18 @@ namespace crucible::nemochonk::kernels::expert_scales {
 // W2: eight words per row. Sixteen 2-bit codes use the palette 119..122.
 // A tagged word points to raw quads after the fixed-size code plane.
 // Escape a tag collision too. No exponent or exponent ordering is lost.
-constexpr unsigned kCount=4096*768/32;
+constexpr unsigned kScalesPerMatrix=4096*768/32;
 constexpr uint32_t kEscape=0xffff0000u;
 constexpr unsigned kBase=119;
-static_assert(kCount/12+kCount/4<65536);
+static_assert(kScalesPerMatrix/12+kScalesPerMatrix/4<65536);
 
 template<bool Down>
 inline std::vector<uint32_t> Pack(std::span<const uint8_t> raw) {
-  if (raw.size()!=kCount || std::memchr(raw.data(),255,kCount))
+  if (raw.size()!=kScalesPerMatrix || std::memchr(raw.data(),255,kScalesPerMatrix))
     throw std::invalid_argument("invalid UE8M0 matrix");
   constexpr unsigned width=Down ? 16 : 12;
-  std::vector<uint32_t> words(kCount/width);
-  for (unsigned i=0;i<kCount;i+=width) {
+  std::vector<uint32_t> words(kScalesPerMatrix/width);
+  for (unsigned i=0;i<kScalesPerMatrix;i+=width) {
     unsigned base=kBase;
     if constexpr (!Down) {
       base=raw[i];
@@ -61,7 +61,7 @@ NEMO_SCALE_INLINE uint32_t ExpandQuad(uint32_t word,unsigned group,unsigned base
 }
 
 template<bool Down>
-NEMO_SCALE_INLINE uint32_t Quad(const uint32_t* words,unsigned q) {
+NEMO_SCALE_INLINE uint32_t UnpackScaleQuad(const uint32_t* words,unsigned q) {
   constexpr unsigned groups=Down ? 4 : 3;
   const uint32_t word=words[q/groups];
   if (word>=kEscape) return words[(word&65535u)+q%groups];

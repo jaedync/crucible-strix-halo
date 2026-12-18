@@ -62,7 +62,7 @@ static void ScalePacking() {
     const auto packed=scales::Pack<Down>(raw);
     for (unsigned i=0;i<count;++i) {
       assert(scales::Read<Down>(packed.data(),i)==raw[i]);
-      const auto word=scales::Quad<Down>(packed.data(),i/4);
+      const auto word=scales::UnpackScaleQuad<Down>(packed.data(),i/4);
       assert(uint8_t(word>>(8*(i%4)))==raw[i]);
     }
     return packed.size();

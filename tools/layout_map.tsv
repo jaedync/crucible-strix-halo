@@ -464,6 +464,12 @@ engine/model/nemochonk/forward.h	engine/model/nemochonk/forward.h	model/nemochon
 engine/model/nemochonk/batch_forward.h	engine/model/nemochonk/batch_forward.h	model/nemochonk	Batched draft, verification and commit across slots.	Tests: tests/nemochonk/.
 engine/model/nemochonk/batch_pass.h	engine/model/nemochonk/batch_pass.h	model/nemochonk	Row maps for packed decode and draft selection.	Tests: tests/nemochonk/.
 engine/model/nemochonk/batch_attention.h	engine/model/nemochonk/batch_attention.h	model/nemochonk	Per-row causal attention over independent KV caches.	Tests: tests/nemochonk/.
+engine/model/nemochonk/tree.h	engine/model/nemochonk/tree.h	model/nemochonk	Draft ranking, tree layout and sibling selection.	Tests: tests/nemochonk/test_tree.hip.
+engine/model/nemochonk/decode_forward.h	engine/model/nemochonk/decode_forward.h	model/nemochonk	Fused decode schedule for GDP, MoE and draft rows.	Tests: tests/nemochonk/test_ops.hip.
+engine/model/nemochonk/decode_rows.h	engine/model/nemochonk/decode_rows.h	model/nemochonk	Attention masks, input packing and draft normalization.	Tests: tests/nemochonk/test_ops.hip.
+engine/model/nemochonk/fused_decode.h	engine/model/nemochonk/fused_decode.h	model/nemochonk	Joint projection grids and residual updates.	Tests: tests/nemochonk/test_ops.hip.
+engine/model/nemochonk/kernels/expert_scales.h	engine/model/nemochonk/kernels/expert_scales.h	model/nemochonk/kernels	Lossless UE8M0 code packing and escape handling.	Tests: tests/nemochonk/test_loader.cc.
+engine/model/nemochonk/kernels/head_screen.h	engine/model/nemochonk/kernels/head_screen.h	model/nemochonk/kernels	Certified candidate bounds and exact rescoring.	Tests: tests/nemochonk/kernel_g64.hip.
 engine/model/nemochonk/kernels/batch_decode.h	engine/model/nemochonk/kernels/batch_decode.h	model/nemochonk/kernels	Grouped expert decode for up to 32 rows.	Tests: tests/nemochonk/kernel_batch_decode.hip.
 engine/model/nemochonk/fused_mixture.h	engine/model/nemochonk/fused_mixture.h	model/nemochonk	Fused expert routing, input preparation and mixture RMS normalization.	Tests: tests/nemochonk/test_ops.hip.
 engine/model/nemochonk/gpu_forward.h	engine/model/nemochonk/gpu_forward.h	model/nemochonk	GPU workspace, Huffman/MXFP8/MXFP4 dispatch, argmax, and DSA cache adapter.	Tests: tests/nemochonk/.

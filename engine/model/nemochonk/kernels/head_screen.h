@@ -3,15 +3,15 @@
 #include "g64.h"
 
 namespace crucible::nemochonk::kernels::screen {
-constexpr int k=3072, vocab=262144, max_rows=8, seeds=256;
+constexpr int kScreenWidth=3072, vocab=262144, max_rows=8, seeds=256;
 
 // This table never replaces the target. It bounds the score of each
 // vocabulary row in the runtime's Q8_G64 and Q6_G32 matrices.
 struct Table {
-  uint8_t codes[vocab*k/2];
-  uint16_t scales[vocab*k/64];
-  uint32_t packed[max_rows*k/2];
-  float hidden[max_rows*k];  // Unmodified input for a later full-logit request.
+  uint8_t codes[vocab*kScreenWidth/2];
+  uint16_t scales[vocab*kScreenWidth/64];
+  uint32_t packed[max_rows*kScreenWidth/2];
+  float hidden[max_rows*kScreenWidth];  // Unmodified input for a later full-logit request.
   float radius[vocab];
   float peaks[max_rows][seeds];
   float2 cutoff[max_rows];
@@ -19,7 +19,7 @@ struct Table {
 constexpr size_t kBytes=sizeof(Table);
 // The original reservation charges a BF16 head. Both target matrices,
 // the draft prefix and this table together still fit in that allocation.
-static_assert(kBytes+65536ULL*k*33/32+196608ULL*k*13/16+16384ULL*k*17/32<=2ULL*vocab*k);
+static_assert(kBytes+65536ULL*kScreenWidth*33/32+196608ULL*kScreenWidth*13/16+16384ULL*kScreenWidth*17/32<=2ULL*vocab*kScreenWidth);
 
 // Inputs and scales must already be BF16. With magnitudes in [2^-30,
 // 2^30] or zero, products, squared errors, reductions and unscaled FMAs
@@ -34,12 +34,12 @@ __global__ void Pack(g64::Matrix src,Table* dst,int first) {
   __shared__ float2 partial[4];
   const int t=threadIdx.x, lane=t%32, row=blockIdx.x, id=row+first;
   float ww=0,ee=0;
-  for (int j=2*t;j<k;j+=256) {
+  for (int j=2*t;j<kScreenWidth;j+=256) {
     float scale,u,v;
     if constexpr (Bits==8) {
-      scale=format::Expand(src.scales[(row*k+j)/64]);
-      u=int8_t(src.values[row*k+j])*scale;
-      v=int8_t(src.values[row*k+j+1])*scale;
+      scale=format::Expand(src.scales[(row*kScreenWidth+j)/64]);
+      u=int8_t(src.values[row*kScreenWidth+j])*scale;
+      v=int8_t(src.values[row*kScreenWidth+j+1])*scale;
     } else {
       const g64::Block<6> b(src,row,j&~15);
       scale=b.scale;
@@ -70,8 +70,8 @@ __global__ void Pack(g64::Matrix src,Table* dst,int first) {
     s=format::Expand(format::Bfloat(s));
     if (!Safe(s)) { ee=INFINITY; s=0; }
     const int a=code(u,s), b=code(v,s);
-    if (!lane) dst->scales[(id*k+j)/64]=format::Bfloat(s);
-    dst->codes[(id*k+j)/2]=(a&15)|((b&15)<<4);
+    if (!lane) dst->scales[(id*kScreenWidth+j)/64]=format::Bfloat(s);
+    dst->codes[(id*kScreenWidth+j)/2]=(a&15)|((b&15)<<4);
     const float x=u-a*s,y=v-b*s;
     ee+=x*x+y*y;
     ww+=u*u+v*v;
@@ -104,10 +104,10 @@ __device__ __forceinline__ float Score(g64::Matrix hi,g64::Matrix lo,const float
   const int lane=threadIdx.x%32;
   float sum=0;
 #pragma unroll 2
-  for (int j=lane*16;j<k;j+=512) {
+  for (int j=lane*16;j<kScreenWidth;j+=512) {
     float p[4]={},scale;
     if (id<hi.n) {
-      const int off=id*k+j;
+      const int off=id*kScreenWidth+j;
       const auto w=*reinterpret_cast<const U32x4*>(hi.values+off);
       scale=format::Expand(hi.scales[off/64]);
 #pragma unroll
@@ -141,15 +141,15 @@ static __global__ void Seed(g64::Matrix hi,g64::Matrix lo,const float* x,const f
     int i=__shfl_down(id,d,32);
     if (v>best) { best=v; id=i; }
   }
-  const float score=Score(hi,lo,x+r*k,__shfl(id,0,32));
+  const float score=Score(hi,lo,x+r*kScreenWidth,__shfl(id,0,32));
   if (!lane) table->peaks[r][shard]=score;
 }
 
 static __global__ void Prepare(const float* x,Table* table) {
   const int r=blockIdx.x,t=threadIdx.x;
   float xx=0,peak=-INFINITY;
-  for (int j=t;j<k;j+=32) {
-    const float v=x[r*k+j];
+  for (int j=t;j<kScreenWidth;j+=32) {
+    const float v=x[r*kScreenWidth+j];
     xx=Safe(v) ? fmaf(v,v,xx) : INFINITY;
   }
   for (int i=t;i<seeds;i+=32) peak=fmaxf(peak,table->peaks[r][i]);
@@ -177,7 +177,7 @@ static __global__ void Rescore(g64::Matrix hi,g64::Matrix lo,const float* x,cons
   float v=-INFINITY;
   while (mask) {
     const int j=__ffs(mask)-1;
-    const float total=Score(hi,lo,x+r*k,(i&~31)+j);
+    const float total=Score(hi,lo,x+r*kScreenWidth,(i&~31)+j);
     const float score=__shfl(total,0,32);
     if (lane==j) v=score;
     mask&=mask-1;
@@ -197,11 +197,11 @@ inline hipError_t Project(g64::Matrix hi,g64::Matrix lo,Table* table,const float
                           float* sparse,int rows,double margin) {
   if (!table || !g64::HeadShape(hi,lo) || hi.n+lo.n!=vocab || rows<1 || rows>max_rows)
     return hipErrorInvalidValue;
-  g64::Matrix a{table->codes,table->scales,vocab,k,false,4};
+  g64::Matrix a{table->codes,table->scales,vocab,kScreenWidth,false,4};
   auto launch=[&]<int R>() {
     constexpr int blocks=vocab/(4*g64::kLowCols<4,R,(R>4)>);
     if constexpr (R>4) {
-      g64::PackDecode<<<(rows*k+2047)/2048,256>>>(x,table->packed,rows*k);
+      g64::PackDecode<<<(rows*kScreenWidth+2047)/2048,256>>>(x,table->packed,rows*kScreenWidth);
       Coarse<R><<<blocks,128>>>(a,reinterpret_cast<float*>(table->packed),rough,rows);
     } else Coarse<R><<<blocks,128>>>(a,x,rough,rows);
     return hipGetLastError();

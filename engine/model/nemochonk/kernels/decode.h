@@ -174,7 +174,7 @@ __device__ __forceinline__ void ExpertRows(
     for (int c=0;c<Cols;++c) {
       const int row=ExpertRow<K,N,Cols>(c);
       const auto quad=row*(K/128)+min(lane,K/128-1);
-      if constexpr (Packed) exps[c]=expert_scales::Quad<K==4096>(scales,quad);
+      if constexpr (Packed) exps[c]=expert_scales::UnpackScaleQuad<K==4096>(scales,quad);
       else exps[c]=__builtin_amdgcn_raw_buffer_load_b32(StreamRsrc(scales,N*K/32),quad*4,0,Cache);
     }
   }

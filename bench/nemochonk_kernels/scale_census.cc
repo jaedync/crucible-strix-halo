@@ -15,15 +15,15 @@ struct Census {
   uint64_t raw_bytes=0,code_bytes=0,escapes=0;
 
   template<bool Down> size_t Check(const uint8_t* raw) {
-    const auto words=packed::Pack<Down>({raw,packed::kCount});
+    const auto words=packed::Pack<Down>({raw,packed::kScalesPerMatrix});
     constexpr unsigned width=Down ? 128 : 24;
-    constexpr size_t codes=packed::kCount/(Down ? 16 : 12);
+    constexpr size_t codes=packed::kScalesPerMatrix/(Down ? 16 : 12);
     escapes+=(words.size()-codes)/(Down ? 4 : 3);
-    raw_bytes+=packed::kCount;
+    raw_bytes+=packed::kScalesPerMatrix;
     code_bytes+=words.size()*sizeof(uint32_t);
     bool seen[256]={};
     int matrix=0;
-    for (unsigned i=0;i<packed::kCount;i+=width) {
+    for (unsigned i=0;i<packed::kScalesPerMatrix;i+=width) {
       bool row[256]={};
       int size=0, lo=255, hi=0;
       for (unsigned j=i;j<i+width;++j) {
@@ -34,7 +34,7 @@ struct Census {
         hi=std::max(hi,e);
         Require(packed::Read<Down>(words.data(),j)==e,"prefill mismatch");
         if (!(j%4)) {
-          auto quad=packed::Quad<Down>(words.data(),j/4);
+          auto quad=packed::UnpackScaleQuad<Down>(words.data(),j/4);
           Require(!std::memcmp(raw+j,&quad,sizeof(quad)),"decode mismatch");
         }
       }
@@ -46,7 +46,7 @@ struct Census {
   }
 
   void Print(const char* name) const {
-    Require(raw_bytes==uint64_t(kMoe+1)*kExperts*packed::kCount,"missing scale matrices");
+    Require(raw_bytes==uint64_t(kMoe+1)*kExperts*packed::kScalesPerMatrix,"missing scale matrices");
     std::printf("%s: verified=%zu packed_bytes=%zu escapes=%zu\n",name,raw_bytes,code_bytes,escapes);
     auto print=[](const char* label,const Histogram& h) {
       std::printf("  %s",label);
@@ -73,7 +73,7 @@ int main(int argc,char** argv) {
     const size_t base=header.size()+8;
     for (const auto& e:ParseNemoHeader(header,schema,file.size-base)) {
       if (!e.name.ends_with(".weight_scale")) continue;
-      uint8_t raw[packed::kCount];
+      uint8_t raw[packed::kScalesPerMatrix];
       Require(index.at(e.name)==i && e.end-e.start==sizeof(raw),"unexpected scale matrix");
       file.Read(base+e.start,raw,sizeof(raw));
       const auto bytes=e.name.ends_with(".w2.weight_scale") ? w2.Check<true>(raw) : w1.Check<false>(raw);
