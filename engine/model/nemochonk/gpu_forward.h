@@ -304,7 +304,17 @@ class Cache {
       if (context<=k::kDsaTopK) {
         ConsecutiveIds<<<dim3((count+255)/256,batch.queries),256>>>(a->ids,count);
       } else {
-        HIP_OK(k::launch_dsa_index_scores(a->queries+r,Pages(),a->scores,batch,nullptr));
+        if (tiled && context<=kPanelLimit) {
+          // Use the unused tail of the projection buffer. Keep the decoded
+          // prefix live until all the score batches finish this layer.
+          constexpr size_t panels=kPanelLimit/16+(kChunk+3)/4;
+          static_assert(kPanelLimit*sizeof(Decoded)+panels*sizeof(IndexPanel) <=
+                        size_t(k::kGdpInput)*kWidth*sizeof(uint16_t));
+          auto* packed=reinterpret_cast<IndexPanel*>(decoded+kPanelLimit);
+          HIP_OK(k::launch_dsa_panel_scores(a->queries+r,Pages(),a->scores,batch,packed,r==first,nullptr));
+        } else {
+          HIP_OK(k::launch_dsa_index_scores(a->queries+r,Pages(),a->scores,batch,nullptr));
+        }
         HIP_OK(k::launch_dsa_select(a->scores,a->ids,batch,count,nullptr));
       }
       auto attend = [&]<bool Prefill=false>(auto* rows) {

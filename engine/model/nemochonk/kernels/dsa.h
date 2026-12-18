@@ -538,6 +538,95 @@ __global__ void __launch_bounds__(256) merge(const Partial* __restrict__ partial
 // Reuse this expanded prefix across prompt queries only. The persistent
 // cache and all snapshots retain the original FP8 representation.
 constexpr int kPanelStart = 128, kPanelLimit = 32768;
+
+// Each panel contains sixteen keys or four queries of four heads each.
+// Store three balanced base-64 digits and their pair sums. Six signed-byte
+// WMMAs then recover the full product, including all cancellation bits.
+struct IndexPanel {
+  I32x4 data[8][6][16];  // [16-column group][digit or pair][key or head]
+};
+
+static __global__ void PackIndexPanels(const DsaIndexQuery* query, const DsaIndexPage* pages,
+                                       IndexPanel* keys, IndexPanel* queries, DsaBatch batch, int key_tiles) {
+  const int i = threadIdx.x / 8, j = threadIdx.x % 8;
+  const bool key = int(blockIdx.x) < key_tiles;
+  const int tile = key ? blockIdx.x : blockIdx.x - key_tiles;
+  DsaU32x4 raw = {};
+  if (key) {
+    const int p = tile * 16 + i;
+    if (p < batch.context) __builtin_memcpy(&raw, pages[p / 64].k[p % 64] + 16 * j, 16);
+  } else {
+    // WMMA gives alternating rows to the two half waves. Interleave two
+    // queries so that each lane gets all four heads in projection order.
+    const int r = tile * 4 + (i / 8) * 2 + (i & 1), h = (i / 2) % 4;
+    if (r < batch.queries) __builtin_memcpy(&raw, query[r].q[h] + 16 * j, 16);
+  }
+  using Bytes = signed char __attribute__((ext_vector_type(16)));
+  Bytes a, b, c;
+#pragma unroll
+  for (int d = 0; d < 4; ++d) {
+    const auto v = index_group(raw[d]);
+#pragma unroll
+    for (int l = 0; l < 4; ++l) {
+      // v = 4096*a + 64*b + c, |a| <= 56, b and c in [-32, 31].
+      const int mid = (v[l] + 32) >> 6, high = (mid + 32) >> 6;
+      a[4 * d + l] = high;
+      b[4 * d + l] = mid - high * 64;
+      c[4 * d + l] = v[l] - mid * 64;
+    }
+  }
+  const Bytes terms[6] = {a, b, c, a + b, a + c, b + c};
+  auto& panel = (key ? keys : queries)[tile];
+#pragma unroll
+  for (int d = 0; d < 6; ++d) panel.data[j][d][i] = __builtin_bit_cast(I32x4, terms[d]);
+}
+
+constexpr int kQueryTiles = 2;
+static __global__ void __launch_bounds__(256)
+    PanelIndexScores(const DsaIndexQuery* __restrict__ query, const DsaIndexPage* __restrict__ pages,
+                     const IndexPanel* __restrict__ keys, const IndexPanel* __restrict__ queries,
+                     float* __restrict__ scores, DsaBatch batch) {
+  const int tile = blockIdx.y * 8 + threadIdx.x / 32, lane = threadIdx.x % 16;
+  if (tile * 16 >= batch.context) return;
+  const int p = tile * 16 + lane, first = blockIdx.x * kQueryTiles;
+  using I8 = int __attribute__((ext_vector_type(8)));
+  I8 dot[kQueryTiles][6] = {};
+  // Each accumulator has magnitude <= 128 * 88^2. Reuse each key across queries.
+#pragma unroll 2
+  for (int j = 0; j < 8; ++j) {
+#pragma unroll
+    for (int t = 0; t < kQueryTiles; ++t) {
+      const auto& q = queries[min(first + t, (batch.queries - 1) / 4)];
+#pragma unroll
+      for (int d = 0; d < 6; ++d) {
+        dot[t][d] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(
+            true, q.data[j][d][lane], true, keys[tile].data[j][d][lane], dot[t][d], false);
+      }
+    }
+  }
+  if (p >= batch.context) return;
+#pragma unroll
+  for (int t = 0; t < kQueryTiles; ++t) {
+#pragma unroll
+    for (int pair = 0; pair < 2; ++pair) {
+      const int r = (first + t) * 4 + pair * 2 + (threadIdx.x / 16) % 2;
+      if (r >= batch.queries) continue;
+      float score = 0;
+#pragma unroll
+      for (int h = 0; h < 4; ++h) {
+        const int i = pair * 4 + h;
+        const int aa = dot[t][0][i], bb = dot[t][1][i], cc = dot[t][2][i];
+        // (a+b)(a'+b') - aa' - bb' recovers both cross terms.
+        const int ab = dot[t][3][i] - aa - bb, ac = dot[t][4][i] - aa - cc, bc = dot[t][5][i] - bb - cc;
+        const int64_t full = (int64_t(aa) * 4096 + (ab * 64 + ac + bb)) * 4096 + (bc * 64 + cc);
+        score += fmaxf(0.0f, index_dot(full)) * query[r].weight[h];
+      }
+      score *= pages[p / 64].scale[p % 64];
+      scores[size_t(r) * batch.context + p] = p < batch.visible(r) ? score : -inf;
+    }
+  }
+}
+
 using B16 = short __attribute__((ext_vector_type(16)));
 using F8 = float __attribute__((ext_vector_type(8)));
 struct alignas(32) Decoded {
@@ -555,6 +644,18 @@ static __global__ void DecodeKV(const DsaKvRow* rows, Decoded* decoded, int coun
     decoded[row].value[4 * j + i] = format::Bfloat(value[i]);
   }
 }
+// Only LDS needs ordering. Keep the read-only K/V data in the vector cache.
+__device__ __forceinline__ void panel_barrier() {
+  __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+  __builtin_amdgcn_s_barrier();
+  __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+}
+
+template <int Mask>
+__device__ __forceinline__ float panel_peer(float x) {
+  return __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x), 0x160 | Mask, 15, 15, true));
+}
+
 // A wave evaluates all sixteen query heads against sixteen selected keys.
 // Share the probabilities across the 256 value channels in the block.
 static __global__ void __launch_bounds__(256)
@@ -562,24 +663,30 @@ static __global__ void __launch_bounds__(256)
                     const int* __restrict__ ids, DsaBatch batch, int k, Partial* __restrict__ partials) {
   constexpr int Splits = 2;
   __shared__ B16 qs[16][16];
-  __shared__ float score[128][16];
-  __shared__ int key[128];
+  // Pad by four to spread consecutive keys across banks and keep head groups aligned.
+  __shared__ float score[128][20];
+  __shared__ unsigned value_offset[128];
   __shared__ float rescale[16];
   const int t = threadIdx.x, w = t / 32, l = t & 31, r = blockIdx.y, split = blockIdx.x;
   const int visible = batch.visible(r), span = min(k, visible);
+  const auto resource = __builtin_amdgcn_make_buffer_rsrc(
+      const_cast<Decoded*>(cache), short(0), unsigned(visible * sizeof(Decoded)), 0x31004000);
   // The query projection already rounded to BF16.
   B16 q;
 #pragma unroll
   for (int j = 0; j < 16; ++j) q[j] = __float_as_uint(query[r * 4096 + t * 16 + j]) >> 16;
   qs[t % 16][t / 16] = q;
   float maximum = -inf, denominator = 0;
-  float sums[16] = {};
+  // One lane accumulates four adjacent value channels for four heads.
+  // Each weight now serves four FMAs in the original key order.
+  const int head = (t / 64) * 4, channel = (t % 64) * 4;
+  float sums[4][4] = {};
   for (int base = split * 128; base < span; base += 128 * Splits) {
-    __syncthreads();
+    panel_barrier();
     const int i = w * 16 + (l & 15);
     int id = base + i < span ? ids[r * k + base + i] : -1;
     const bool valid = unsigned(id) < unsigned(visible);
-    if (l < 16) key[i] = valid ? id : 0;
+    if (l < 16) value_offset[i] = (valid ? id : 0) * sizeof(Decoded) + offsetof(Decoded, value);
     F8 acc = {};
 #pragma unroll 4
     for (int j = 0; j < 16; ++j) {
@@ -589,7 +696,7 @@ static __global__ void __launch_bounds__(256)
     }
 #pragma unroll
     for (int h = 0; h < 8; ++h) score[i][2 * h + l / 16] = valid ? acc[h] * 0.0625f : -inf;
-    __syncthreads();
+    panel_barrier();
     // A half wave normalizes one head over the current 128 keys.
     float peak = maximum;
     float s[8];
@@ -598,8 +705,10 @@ static __global__ void __launch_bounds__(256)
       s[j] = score[(t & 15) + 16 * j][t / 16];
       peak = fmaxf(peak, s[j]);
     }
-#pragma unroll
-    for (int d = 8; d; d /= 2) peak = fmaxf(peak, __shfl_xor(peak, d, 16));
+    peak = fmaxf(peak, panel_peer<8>(peak));
+    peak = fmaxf(peak, panel_peer<4>(peak));
+    peak = fmaxf(peak, panel_peer<2>(peak));
+    peak = fmaxf(peak, panel_peer<1>(peak));
     float local = 0;
     const float origin = peak == -inf ? 0 : peak;
 #pragma unroll
@@ -608,27 +717,41 @@ static __global__ void __launch_bounds__(256)
       local += p;
       score[(t & 15) + 16 * j][t / 16] = p;
     }
-#pragma unroll
-    for (int d = 8; d; d /= 2) local += __shfl_xor(local, d, 16);
+    local += panel_peer<8>(local);
+    local += panel_peer<4>(local);
+    local += panel_peer<2>(local);
+    local += panel_peer<1>(local);
     const float scale = expf(maximum - origin);
     denominator = fmaf(denominator, scale, local);
     maximum = peak;
     if (!(t % 16)) rescale[t / 16] = scale;
-    __syncthreads();
+    panel_barrier();
 #pragma unroll
-    for (int h = 0; h < 16; ++h) sums[h] *= rescale[h];
-#pragma unroll 4
+    for (int h = 0; h < 4; ++h) {
+#pragma unroll
+      for (int c = 0; c < 4; ++c) sums[h][c] *= rescale[head + h];
+    }
+#pragma unroll 8
     for (int j = 0; j < min(span - base, 128); ++j) {
-      const float v = format::Expand(cache[key[j]].value[t]);
+      using V4 = uint16_t __attribute__((ext_vector_type(4)));
+      const auto bits = __builtin_amdgcn_raw_buffer_load_b64(resource, value_offset[j] + channel * 2, 0, 0);
+      const auto values = __builtin_bit_cast(V4, bits);
 #pragma unroll
-      for (int h = 0; h < 16; ++h) sums[h] = fmaf(v, score[j][h], sums[h]);
+      for (int c = 0; c < 4; ++c) {
+        const float v = format::Expand(values[c]);
+#pragma unroll
+        for (int h = 0; h < 4; ++h) sums[h][c] = fmaf(v, score[j][head + h], sums[h][c]);
+      }
     }
   }
 #pragma unroll
-  for (int h = 0; h < 16; ++h) {
-    auto& partial = partials[(r * 16 + h) * Splits + split];
-    partial.numerator[t] = sums[h];
-    partial.residual[t] = 0;
+  for (int h = 0; h < 4; ++h) {
+    auto& partial = partials[(r * 16 + head + h) * Splits + split];
+#pragma unroll
+    for (int c = 0; c < 4; ++c) {
+      partial.numerator[channel + c] = sums[h][c];
+      partial.residual[channel + c] = 0;
+    }
   }
   if (!(t % 16)) {
     auto& partial = partials[(r * 16 + t / 16) * Splits + split];
@@ -638,6 +761,26 @@ static __global__ void __launch_bounds__(256)
   }
 }
 }  // namespace dsa_detail
+
+// Reuse the keys for all score batches in this prompt chunk, not across calls to Attend.
+// Provide ceil(context/16) + ceil(queries/4) panels and pack keys on the first batch.
+inline hipError_t launch_dsa_panel_scores(const DsaIndexQuery* query, const DsaIndexPage* pages,
+                                          float* scores, DsaBatch batch, dsa_detail::IndexPanel* panels,
+                                          bool pack_keys, hipStream_t stream) {
+  if (!batch.valid()) return hipErrorInvalidValue;
+  if (!batch.queries || !batch.context) return hipSuccess;
+  if (!query || !pages || !scores || !panels) return hipErrorInvalidValue;
+  const int keys = (batch.context + 15) / 16, queries = (batch.queries + 3) / 4;
+  const int count = pack_keys ? keys : 0;
+  dsa_detail::PackIndexPanels<<<count + queries, 128, 0, stream>>>(
+      query, pages, panels, panels + keys, batch, count);
+  auto status = hipGetLastError();
+  if (status != hipSuccess) return status;
+  constexpr int tiles = dsa_detail::kQueryTiles;
+  const dim3 grid((queries + tiles - 1) / tiles, (keys + 7) / 8);
+  dsa_detail::PanelIndexScores<<<grid, 256, 0, stream>>>(query, pages, panels, panels + keys, scores, batch);
+  return hipGetLastError();
+}
 
 // The selected IDs must form a compact causal list with padding at the end.
 inline hipError_t launch_dsa_panel(const float* q, const dsa_detail::Decoded* rows, const int* ids,
