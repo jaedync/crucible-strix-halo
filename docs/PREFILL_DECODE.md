@@ -1,6 +1,6 @@
 # Experimental remote prefill for Qwen4 MoE and Flash-Next
 
-Use two Linux hosts with equal engine binaries, checkpoints and numerical settings. The decoder runs the HTTP server. The producer has its own copy of the model and runs only the prompt. The engine uses two dedicated private IPv4 TCP paths for the snapshot. Only the decoder samples or publishes tokens.
+Use two Linux hosts with equal engine binaries, checkpoints and numerical settings. The decoder runs the HTTP server. The producer has its own copy of the model and runs only the prompt. By default the engine uses two dedicated private IPv4 TCP paths for the snapshot. Only the decoder samples or publishes tokens.
 
 With no PD options, normal serving remains local. This experiment requires the subprocess backend. Use the same revision on both sides. Check the engine reports batch-v1. Keep each host independently reachable while testing.
 
@@ -121,3 +121,51 @@ Other observations from [the tuning experiments](https://github.com/jaedync/cruc
 - A 24,576-row producer launch saved only 0.14 s on an 18,432-row cold prompt.
 - Overlapping sends could hide at most 2% of producer time in a separate agent trace.
 - Simulated shortest-first scheduling increased aggregate waiting time on that trace.
+
+## Experimental Linux USB4STREAM payloads
+
+Omit `transport` for the standard two TCP paths. An explicit `"transport": {"kind":"tcp"}` has the same effect. On Linux hosts already equipped with USB4STREAM, the operator can supply four dedicated host streams. This requires the subprocess backend and does not install a driver, change the kernel or configure devices.
+
+The [external USB4STREAM series](https://github.com/hyukudan/strix-halo-usb4-driver/tree/d5de947cb405d30db65f810c9248d825c1bcedc6) is an out-of-tree kernel change under GPL-2.0-only. Its 49 stable patches are pinned to Linux 7.3-rc5 commit `72d3fcf802c45d00b300f25b848a93c3a2bd7c7e`. The earlier hardware prototype also included graphics-driver KFD error-path reference fix `e6895021a328`. No driver source is included here. That prototype does not qualify this revision. Verify the driver, topology and independent management access before using any endpoint.
+
+Add this field to both PD configuration objects, using the actual inherited descriptor numbers on each host:
+
+```json
+{"transport": {"kind":"usb4stream-v1", "fds":[20,21,22,23]}}
+```
+
+1. Check independent management access. Keep the control listener and both authenticated TCP ports reachable. When the streams replace the USB network, use private management addresses for control. Repeat the same local address twice in `bind` and the remote address twice in `peer` when both control ports share an interface.
+2. Pair each endpoint with its peer using the installed driver's inventory. Select host byte streams in interrupt mode. Polling-only modes and GPU DMA buffers are unsupported. Each logical lane must have the same position on both hosts. For example, use cable A ring 0, B ring 0, A ring 1, B ring 1. Local device numbers may differ.
+3. Use a trusted supervisor to open each paired `/dev/tbstreamN` endpoint exclusively for the run with `O_RDWR | O_NONBLOCK`. Pass only these four descriptors in addition to standard I/O when executing the respective Rust program. The descriptor list names existing file descriptors, not device indices. Do not put a device path in the JSON. Never close or replace those descriptors while the process is running. Rust protects them from further exec and passes them to the engine. Both processes retain references until exit.
+4. Verify `pd_usb4` on both engines and positive payload bytes on all four lanes for a large snapshot. Compare output IDs and transfer times against the same TCP run. CPU tests use Unix sockets and cannot prove driver behavior, recovery or throughput.
+
+A shell redirect normally opens a blocking descriptor. The following example uses a private temporary config and passes the actual nonblocking descriptors. Save it as `launch.py`. Start the two launchers together after verifying the four peer mappings. Use the corresponding local device names on each host. Supply the normal producer or decoder command after the four paths. Omit its `--pd-config` argument because the launcher adds it. Use a trusted, local config with a key path and no duplicate fields.
+
+```python
+import contextlib, json, os, pathlib, subprocess, sys, tempfile
+
+source, *args = sys.argv[1:]
+devices, command = args[:4], args[4:]
+with contextlib.ExitStack() as stack:
+    fds = []
+    for name in devices:
+        fd = os.open(name, os.O_RDWR | os.O_NONBLOCK | os.O_CLOEXEC | os.O_NOFOLLOW)
+        stack.callback(os.close, fd)
+        fds.append(fd)
+    config = json.loads(pathlib.Path(source).read_text())
+    config["transport"] = {"kind": "usb4stream-v1", "fds": fds}
+    directory = stack.enter_context(tempfile.TemporaryDirectory())
+    path = pathlib.Path(directory) / "pd.json"
+    path.write_text(json.dumps(config))
+    subprocess.run([*command, "--pd-config", path], pass_fds=fds, check=True)
+```
+
+The control handshake checks transport agreement before opening a prompt. A distinct challenge domain authenticates USB4. The engine validates descriptors once at startup. A fresh direction- and lane-specific proof precedes each payload. Only bulk spans use the devices. Metadata, integrity roots, delta selection and acknowledgment still use TCP. Host byte I/O can copy data in the kernel. The payload remains unencrypted.
+
+### Recovery after a lane failure
+
+Lane proofs share a five-second deadline bounded by the transfer deadline. A wrong proof fails immediately. A stall during payload I/O can occupy the producer for up to 60 seconds even if the decoder falls back after 12 seconds without progress. An uninterruptible kernel call or final close can outlast the application timeout.
+
+A lane failure fences all four streams. The producer refuses subsequent opens before computing any rows. The decoder logs the signed fence notice once and routes new work locally until restart. If the notice was lost, the producer reports the fence at the next open. There is no TCP payload downgrade.
+
+Stop both programs and engines and close every supervisor reference. Check the driver and obtain fresh paired endpoints before restarting. The driver's README warns that the first exchange after a previous process exits can hit a receive CRC error. Verify a small transfer on fresh endpoints before accepting work. If it fails, keep local serving or restart both sides with the default TCP configuration. Never resume from a guessed byte offset.

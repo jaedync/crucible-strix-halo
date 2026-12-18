@@ -1,3 +1,4 @@
+#include <sys/mman.h>
 #include <numeric>
 #include "pd_loopback.h"
 #include "batch_snapshot_fixture.h"
@@ -180,8 +181,74 @@ void TestKeyFileMustBePrivate() {
   fs::remove(path);
 }
 
+static void TestPoisonedProducerRefusesBeforeAnyPrefill() {
+  MockEngine engine;
+  engine.context = 16384;
+  BatchSession<MockEngine> session(engine, 1);
+  pd::Options opts;
+  opts.usb4 = std::array<int,4>{3,4,5,6};
+  opts.streams = std::make_shared<pd::wire::HostStreams>(*opts.usb4);
+  int key = memfd_create("usb4-key", MFD_CLOEXEC);
+  assert(key >= 0);
+  std::string bytes(32, 'a');
+  assert(fchmod(key, 0600) == 0);
+  assert(write(key, bytes.data(), bytes.size()) == 32);
+  opts.key_file = "/proc/self/fd/" + std::to_string(key);
+  auto config = pd::LoadConfig(opts);
+  close(key);
+  assert(config.streams == opts.streams);
+  opts.streams->poisoned = true;
+  BatchCacheHooks cache;
+  pd::InstallExport(cache, config, [](auto&&...) -> std::function<void()> {
+    assert(false);
+    return {};
+  });
+  session.SetCacheHooks(cache);
+  ServeRequest request;
+  request.ids = {1,2,3};
+  request.spec = 0;
+  request.max_tokens = 8;
+  request.pd_ticket = std::string(64, 'e');
+  try {
+    session.Open(1, request, true);
+    assert(false);
+  } catch (const RecoverableOpenError& e) {
+    assert(std::string_view(e.what()).find("fenced") != std::string_view::npos);
+  }
+  assert(session.Active() == 0 && engine.calls == 0 && engine.chunks.empty());
+}
+
+static void TestTransferFenceReleasesRequest() {
+  MockEngine engine;
+  engine.context = 16384;
+  engine.prefill_rows = 4096;
+  BatchSession<MockEngine> session(engine, 1);
+  pd::Config cfg{};
+  cfg.streams = std::make_shared<pd::wire::HostStreams>(std::array<int,4>{});
+  BatchCacheHooks hooks;
+  hooks.pd_claim = [](const auto&) { return BatchCacheHooks::PdRestore{}; };
+  pd::InstallExport(hooks, cfg, [&](auto&&...) {
+    return [&] {
+      cfg.streams->poisoned = true;
+      throw std::runtime_error("lane lost");
+    };
+  });
+  session.SetCacheHooks(std::move(hooks));
+  ServeRequest request;
+  request.ids = {1, 2, 3};
+  request.spec = 0;
+  request.max_tokens = 1;
+  request.pd_ticket = std::string(64, 'd');
+  session.Open(1, request, true);
+  const auto events = session.Prefill(1);
+  assert(events.size() == 1 && events[0].error == "USB4 group fenced");
+  assert(!events[0].token && !session.Active() && !session.Poisoned());
+}
+
 int main() {
   TestKeyFileMustBePrivate();
+  TestTransferFenceReleasesRequest();
+  TestPoisonedProducerRefusesBeforeAnyPrefill();
   pd::Config cfg{};
   cfg.bind = {"127.0.0.1", "127.0.0.5"};
   cfg.peer = {"127.0.0.2", "127.0.0.6"};

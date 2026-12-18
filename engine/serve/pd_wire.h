@@ -4,10 +4,12 @@
 // immutable.
 #pragma once
 #include "../runtime/sha256.h"
+#include "pd_usb4.h"
 #include <arpa/inet.h>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdio>
 #include <functional>
 #include <future>
 #include <mutex>
@@ -40,10 +42,11 @@ struct Config {
   Hash key;
   int timeout_ms = 60000;
   const std::atomic<bool> *cancel = nullptr;
+  std::shared_ptr<HostStreams> streams{};
 };
 struct Stats {
   uint64_t bytes = 0, wire_bytes = 0, reused_blocks = 0;
-  std::array<uint64_t, 2> rail_bytes{};
+  std::array<uint64_t, 4> rail_bytes{};
   double wire_ms = 0, elapsed_ms = 0;
   std::vector<Hash> hashes;
 };
@@ -253,6 +256,7 @@ struct Link {
       if (i == 0) {
         remote = nonce;
         Buffer context{'P', 'D', 'W', '3'};
+        if (c.streams) context = {'P', 'D', 'U', '4', 4};
         for (const auto &n : {tx ? local : remote, tx ? remote : local})
           context.insert(context.end(), n.begin(), n.end());
         secret = Mac(c.key, 0, context);
@@ -286,6 +290,38 @@ struct Link {
       }
     Check();
     BeginPayload();
+  }
+  void BindStreams(bool tx, std::chrono::milliseconds timeout = std::chrono::seconds(5)) {
+    Require(!c.streams->poisoned, "USB4 requires fresh stream endpoints");
+    const auto end = WireClock::now() + timeout;
+    const auto check = [&] {
+      Check();
+      Require(WireClock::now() < end, "USB4 lane proof timeout");
+    };
+    const auto move_proof = [&](int i, Hash &tag, bool write) {
+      try {
+        c.streams->Move(i, fd[0], reinterpret_cast<char *>(tag.data()), tag.size(), write, check);
+      } catch (const HostStreams::ControlLost &) {
+        throw;
+      } catch (const std::runtime_error &e) {
+        throw std::runtime_error("USB4 lane " + std::to_string(i) + " proof: " + e.what());
+      }
+    };
+    // Both ends write every proof before checking replies. Crossed lanes
+    // cannot stall the first read waiting for an unsent proof on another lane.
+    for (int i = 0; i < 4; ++i) {
+      auto tag = Mac(secret, 32 + 2 * i + tx, {});
+      move_proof(i, tag, true);
+    }
+    for (int i = 0; i < 4; ++i) {
+      Hash tag{};
+      move_proof(i, tag, false);
+      try {
+        Verify(tag, Mac(secret, 32 + 2 * i + !tx, {}));
+      } catch (const std::runtime_error &) {
+        throw std::runtime_error("USB4 lane " + std::to_string(i) + " proof mismatch");
+      }
+    }
   }
   void Put(uint8_t type, Buffer &data) {
     Buffer size;
@@ -559,6 +595,11 @@ inline Stats Transfer(Link &link, const Snapshot &s, bool tx,
     Buffer response{uint8_t(delta)};
     link.Put(6, response);
   }
+  // Admit the destination and confirm geometry before touching any lane.
+  auto *streams = link.c.streams.get();
+  HostStreams::Lease lease(streams);
+  if (streams) link.BindStreams(tx);
+  const int lanes = streams ? 4 : 2;
   stats.bytes += layout.total;
   Buffer skip(s.blocks.size(), 0);
   // Use spare verifier cycles during the mandatory recurrent-state transfer.
@@ -574,7 +615,7 @@ inline Stats Transfer(Link &link, const Snapshot &s, bool tx,
     }
   }
   auto move = [&](size_t begin, size_t end) {
-    std::array<std::vector<size_t>, 2> rail;
+    std::array<std::vector<size_t>, 4> rail;
     for (size_t i = begin; i < end; ++i) {
       if (i && skip[i - 1]) {
         Require(skip[i - 1] == 1, "PD invalid delta flag");
@@ -584,36 +625,58 @@ inline Stats Transfer(Link &link, const Snapshot &s, bool tx,
         continue;
       }
       for (size_t j = layout.bounds[i]; j < layout.bounds[i + 1]; ++j) {
-        int k = stats.rail_bytes[0] > stats.rail_bytes[1];
+        auto first = stats.rail_bytes.begin();
+        auto k = std::min_element(first, first + lanes) - first;
         rail[k].push_back(j);
         stats.rail_bytes[k] += Size(layout.leaves[j].parts);
       }
     }
     auto start = WireClock::now();
-    std::exception_ptr errors[2]{};
+    std::exception_ptr errors[4]{};
+    std::atomic<int> first_error{-1};
     auto work = [&](int k) {
       try {
         for (auto j : rail[k]) {
-          for (auto p : layout.leaves[j].parts)
-            link.IO(k, p.data(), p.size(), tx);
+          for (auto p : layout.leaves[j].parts) {
+            if (streams)
+              streams->Move(k, link.fd[0], p.data(), p.size(), tx, [&] { link.Check(); });
+            else
+              link.IO(k, p.data(), p.size(), tx);
+          }
           if (!tx)
             verifier.Push(j);
         }
       } catch (...) {
         errors[k] = std::current_exception();
+        int none = -1;
+        first_error.compare_exchange_strong(none, k);
         link.failed = true;
       }
     };
     {
-      std::jthread b(work, 1);
-
+      std::array<std::jthread, 3> others;
+      try {
+        for (int i = 1; i < lanes; ++i)
+          others[i - 1] = std::jthread(work, i);
+      } catch (...) {
+        link.failed = true;
+        throw;
+      }
       work(0);
-      b.join();
+      for (int i = 1; i < lanes; ++i)
+        others[i - 1].join();
       stats.wire_ms += Millis(start);
     }
-    for (auto e : errors)
-      if (e)
-        std::rethrow_exception(e);
+    if (const int k = first_error.load(); k >= 0) {
+      try {
+        std::rethrow_exception(errors[k]);
+      } catch (const HostStreams::ControlLost &) {
+        throw;
+      } catch (const std::exception &e) {
+        if (!streams) throw;
+        throw std::runtime_error("USB4 lane " + std::to_string(k) + ": " + e.what());
+      }
+    }
   };
   // First send all compulsory bytes, including all KV on a cold miss.
   // SHA and payload transfer run concurrently on both hosts.
@@ -650,7 +713,7 @@ inline Stats Transfer(Link &link, const Snapshot &s, bool tx,
     }
     move(1, layout.sizes.size());
   }
-  stats.wire_bytes += stats.rail_bytes[0] + stats.rail_bytes[1];
+  for (auto bytes : stats.rail_bytes) stats.wire_bytes += bytes;
   if (tx) {
     Require(link.Get(7, 1) == Buffer{1}, "PD commit rejected");
   } else {
@@ -668,6 +731,11 @@ inline Stats Transfer(Link &link, const Snapshot &s, bool tx,
     link.Put(7, ack);
   }
   stats.elapsed_ms = Millis(link.start);
+  lease.committed = true;
+  if (streams)
+    std::fprintf(stderr, "pd_usb4 tx=%d lanes=%llu,%llu,%llu,%llu\n", int(tx),
+                 (unsigned long long)stats.rail_bytes[0], (unsigned long long)stats.rail_bytes[1],
+                 (unsigned long long)stats.rail_bytes[2], (unsigned long long)stats.rail_bytes[3]);
   return stats;
 }
 } // namespace detail

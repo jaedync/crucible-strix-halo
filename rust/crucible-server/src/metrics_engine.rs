@@ -9,7 +9,7 @@ pub const PREFIXES: [&str; 3] =
     ["duplicate request field: ", "MTP cache allocation failed: ", "MTP cache initialization failed: "];
 
 /// KNOWN: the engine's fixed serve messages (sorted; generated from server/engine_messages.py v0.42.11).
-pub const KNOWN: [&str; 333] = [
+pub const KNOWN: [&str; 334] = [
     "--dflash is only supported on Qwen4 GPU builds",
     "--pd-native send requires --session-replay 0 or a state directory with slot resume and checkpoints disabled",
     "BindSlotLoopBanks: bank ID out of range",
@@ -41,6 +41,7 @@ pub const KNOWN: [&str; 333] = [
     "StreamRope: no such stream",
     "Truncate cannot cross committed recurrent state",
     "Truncate cannot grow token history",
+    "USB4 group fenced",
     "a RoPE mode change needs an empty sequence",
     "a constrained request has no top_logprobs",
     "a frontier copy must restore the donor point",

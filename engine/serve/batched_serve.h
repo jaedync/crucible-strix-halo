@@ -147,7 +147,7 @@ class BatchPrefixCache {
       };
     }
     if (sender_) {
-      hooks.pd_export = [this](uint64_t id, const crucible::ServeRequest& r,
+      crucible::pd::InstallExport(hooks, *sender_, [this](uint64_t id, const crucible::ServeRequest& r,
                                int greedy, std::vector<float> logits) {
         auto& seq = engine_.ActiveSequence();
         crucible::ConversationResume resume;
@@ -170,7 +170,7 @@ class BatchPrefixCache {
                 greedy, logits = std::move(logits)] {
           crucible::pd::Publish(cfg, r, *snapshot, head, rows, greedy, logits);
         };
-      };
+      });
     }
     hooks.next_capture = [this](const crucible::ServeRequest& r, size_t cursor) { return NextCapture(r, cursor); };
     if (cut_) {

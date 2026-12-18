@@ -1,5 +1,6 @@
 // One caller owns the engine. The frontend selects ready requests without blocking peers.
 #pragma once
+#include <atomic>
 #include "../runtime/slot_checkpoints.h"
 #include "../runtime/fork_point.h"
 #include <cstdio>
@@ -445,6 +446,7 @@ struct BatchCacheHooks {
   // It releases its snapshot even when admission fails before device work.
   using PdRestore = std::function<BatchRestore(const ServeRequest&)>;
   std::function<PdRestore(const ServeRequest&)> pd_claim;
+  std::shared_ptr<const std::atomic<bool>> pd_fenced;
   std::function<bool(const ServeRequest&, bool front)> pd_skip_stage;
   std::function<bool(const std::string&, size_t, bool)> pd_reserve;
   std::function<void(const std::string&)> pd_cancel;
@@ -674,6 +676,8 @@ class BatchSession {
 
   std::vector<BatchEvent> Open(uint64_t id, const ServeRequest& submitted, bool deferred = false) {
     SettlePrompt();
+    if (cache_.pd_fenced && cache_.pd_fenced->load())
+      throw RecoverableOpenError("USB4 group fenced");
     ValidateOpen(id, submitted);
     // Before the slot lease: a constraint that does not compile or replay refuses only this open.
     auto grammar = OpenConstraint(submitted);
@@ -1302,6 +1306,7 @@ class BatchSession {
       } catch (const std::exception& error) {
         std::fprintf(stderr, "pd_send failed: %s\n", error.what());
         prefill_cursor_.reset();
+        if (cache_.pd_fenced && cache_.pd_fenced->load()) return FailRequest(id, "USB4 group fenced");
         return FailRequest(id, "PD transfer failed");
       }
     }

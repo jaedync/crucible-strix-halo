@@ -209,8 +209,19 @@ impl SubprocessLink {
         environment: &IndexMap<String, String>,
         observer: Arc<dyn LinkObserver>,
     ) -> SchedResult<Arc<SubprocessLink>> {
+        Self::spawn_with_streams(arguments, environment, observer, None)
+    }
+
+    pub(super) fn spawn_with_streams(
+        arguments: &[String],
+        environment: &IndexMap<String, String>,
+        observer: Arc<dyn LinkObserver>,
+        streams: Option<[i32; 4]>,
+    ) -> SchedResult<Arc<SubprocessLink>> {
         let (program, rest) = arguments.split_first().ok_or_else(|| SchedError::value("no engine command"))?;
-        let mut child = Command::new(program)
+        let mut command = Command::new(program);
+        super::pd::inherit_streams(&mut command, streams);
+        let mut child = command
             .args(rest)
             .env_clear()
             .envs(environment)

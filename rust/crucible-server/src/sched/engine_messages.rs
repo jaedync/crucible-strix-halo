@@ -8,7 +8,7 @@ pub const PREFIXES: [&str; 3] =
     ["duplicate request field: ", "MTP cache allocation failed: ", "MTP cache initialization failed: "];
 
 /// server/engine_messages.py: KNOWN
-pub const KNOWN: [&str; 354] = [
+pub const KNOWN: [&str; 355] = [
     "--dflash is only supported on Qwen4 GPU builds",
     "--pd-native send requires --session-replay 0 or a state directory with slot resume and checkpoints disabled",
     "BindSlotLoopBanks: bank ID out of range",
@@ -40,6 +40,7 @@ pub const KNOWN: [&str; 354] = [
     "StreamRope: no such stream",
     "Truncate cannot cross committed recurrent state",
     "Truncate cannot grow token history",
+    "USB4 group fenced",
     "a RoPE mode change needs an empty sequence",
     "a constrained request has no top_logprobs",
     "a frontier copy must restore the donor point",
@@ -418,7 +419,7 @@ mod tests {
 
     #[test]
     fn test_known_messages_are_sorted() {
-        assert_eq!(KNOWN.len(), 354);
+        assert_eq!(KNOWN.len(), 355);
         assert!(KNOWN.windows(2).all(|w| w[0] < w[1]), "sorted for the binary search");
     }
 

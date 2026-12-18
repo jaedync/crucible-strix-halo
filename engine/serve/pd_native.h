@@ -39,6 +39,9 @@ struct Config : wire::Config {
 
 inline Config LoadConfig(const Options& options) {
   Config c{};
+  if (options.usb4 && !options.streams)
+    throw std::invalid_argument("USB4 descriptors require startup validation");
+  c.streams = options.streams;
   c.bind = options.bind;
   c.peer = options.peer;
   c.port = options.port;
@@ -53,6 +56,13 @@ inline Config LoadConfig(const Options& options) {
   if (!key.read(reinterpret_cast<char*>(c.key.data()), c.key.size()) || key.get() != EOF || c.key == wire::Hash{})
     throw std::invalid_argument("--pd-key-file must contain exactly 32 bytes of nonzero key material");
   return c;
+}
+
+// Publish and its fence must be installed together. Aliasing retains the
+// shared group while the session reads its atomic health flag.
+inline void InstallExport(BatchCacheHooks& hooks, const Config& cfg, decltype(BatchCacheHooks::pd_export) publish) {
+  hooks.pd_export = std::move(publish);
+  if (cfg.streams) hooks.pd_fenced = std::shared_ptr<const std::atomic<bool>>(cfg.streams, &cfg.streams->poisoned);
 }
 
 inline wire::Snapshot Views(const ConversationSnapshot& s, uint64_t head, const std::vector<float>& logits) {
