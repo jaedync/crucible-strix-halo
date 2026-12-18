@@ -3,6 +3,15 @@
 Releases are numbered `v0.<train>.<fix>`. This file lists the newest release first.
 The same text is in the notes of each release on GitHub.
 
+## v0.46.2 (2026-12-17)
+
+### NemoChonk-Nano prefill kernel speedups (`+39.4%` at 2K, `+37.1%` at 16K) and `effort_word` fix
+
+- Packed NemoChonk prompt activation panels and dense streams, grouped expert rows for `W2`, switched attention sums to Wave32 DPP, parallelized the exact FP32-ordered GDP scan, and reused activations across two verification columns per wave (`engine/model/nemochonk/forward.h`, `engine/model/nemochonk/gpu_forward.h`, `engine/model/nemochonk/kernels/{decode,dsa,g64,gdp,panel,tiled}.h`, `141` zero-spill kernels).
+  - Measured live on Radeon 8060S (`gfx1151`, ROCm `10.2`, `1,048,576` context, `59.88 GiB` peak RAM during benchmark, `n=5` alternating pairs vs `v0.46.0` baseline `8f7c136`): cold `2K` prefill **`1,691.9 tok/s`** (`+39.4%` over `1,213.0`), cold `16K` prefill **`1,508.6 tok/s`** (`+37.1%` over `1,097.4`), Math `MTP-3` **`50.48 tok/s`** (`+1.38%`), Prose/code `MTP-3` **`50.70 tok/s`** (`+1.52%`), AR **`34.51` / `34.50 tok/s`**.
+  - Verified live quality and parity: `162`-row `KL(exact || Q8)` **`0.00575` nats** (`154/162` = `95.1%` Top-1), `12/12` rollback checks bit-exact at `T = 0` and `T = 0.7`, and live `nemochonk_cache_gpu` bit-exact at `83` and `26,718` tokens.
+- Normalized `request.effort_word` alongside `request.reasoning_effort` in `rust/crucible-server/src/api.rs` so `NativeTokenizer::nemochonk_segments` passes the mapped Tekken v15 level (`low`, `high`, or `max`) to `nemochonk::prompt` for all OpenAI effort aliases (`off`, `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`) and shares prefix cache keys across aliases.
+
 ## v0.46.1 (2026-12-17)
 
 ### NemoChonk-Nano native prefix caching, in-slot resume, and coupled sampled `MTP-3`
