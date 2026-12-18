@@ -214,7 +214,9 @@ inline void Network::DecodeBatch(std::span<const DecodeRow> rows,const AcceptRow
     Require(!r.slot && r.pos>0 && r.pos<=cap_-4,"invalid tree span");
     Select(0);
     const auto window=PlanTree(r.token,[&](int step,int token) {
-      Draft(token,step ? a_->feedback : slot_->Anchor(),r.pos+step-1);
+      // Only the verifier branches. Drafting still follows one path.
+      const auto* h=step ? a_->feedback : slot_->Anchor();
+      DecodeDraft({Embedding(token),nullptr,nullptr,h,nullptr},1,r.pos+step-1,a_->feedback);
       // Gather into the existing packet scratch, which aliases the scalar
       // draft logits. Use the separate packed-pass buffer for draft scores.
       DraftScores(Scores());
