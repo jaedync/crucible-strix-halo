@@ -13,8 +13,10 @@ pub const MAX_STREAMS: i64 = 8;
 pub const PREFILL: i64 = 16;
 pub const DEFAULT_CACHE_MIB: i64 = 2048;
 const MIB: u64 = 1 << 20;
-// The payload totals 63,283,851,710 bytes. The text plugin skips the vision tower, but loads MTP.
+// The payload totals 63,283,851,710 bytes. Vision adds 3,339,231,232 bytes of weights plus 528 MiB workspace.
 const TEXT_AND_MTP: u64 = 59_944_695_040;
+pub const VISION_WEIGHTS: u64 = 3_339_231_232;
+pub const VISION_WORKSPACE: u64 = 528 * MIB;
 const POINTERS: u64 = 475_136;
 const WORKSPACE: u64 = 880 * MIB; // Includes the extra 2K prefill rows, GDP and loader staging.
 const DSA_ROWS: u64 = 8 * (528 + 132) + (1024 + 132); // FP8 target, BF16 draft, FP8 index per layer.
@@ -62,12 +64,17 @@ pub fn check_snapshot(root: &Path) -> Result<(), String> {
     Ok(())
 }
 
-pub fn resident_bytes(ctx: i64) -> Result<u64, String> {
+pub fn resident_bytes_with_vision(ctx: i64, vision: bool) -> Result<u64, String> {
     if !(1..=MAX_CONTEXT).contains(&ctx) {
         return Err(format!("NemoChonk needs --ctx in 1..={MAX_CONTEXT}."));
     }
     // The bound above keeps both operations within u64. The DSA scratch uses one f32 per position.
-    Ok(TEXT_AND_MTP + POINTERS + WORKSPACE + DSA_SCRATCH + (DSA_ROWS + 4) * ctx as u64)
+    let base = TEXT_AND_MTP + POINTERS + WORKSPACE + DSA_SCRATCH + (DSA_ROWS + 4) * ctx as u64;
+    Ok(if vision { base + VISION_WEIGHTS + VISION_WORKSPACE } else { base })
+}
+
+pub fn resident_bytes(ctx: i64) -> Result<u64, String> {
+    resident_bytes_with_vision(ctx, false)
 }
 
 pub fn admit(host: &HostMemory, ctx: i64, reserve_mib: i64, cache_mib: i64) -> Result<(), String> {
@@ -90,12 +97,24 @@ pub fn admit_layout(
     reserve_mib: i64,
     cache_mib: i64,
 ) -> Result<u64, String> {
+    admit_layout_with_vision(host, ctx, streams, resume, reserve_mib, cache_mib, false)
+}
+
+pub fn admit_layout_with_vision(
+    host: &HostMemory,
+    ctx: i64,
+    streams: i64,
+    resume: bool,
+    reserve_mib: i64,
+    cache_mib: i64,
+    vision: bool,
+) -> Result<u64, String> {
     check_streams(streams)?;
     if !(0..=super::run::MAX_CONVERSATION_CACHE_MIB).contains(&cache_mib) {
         return Err("--conversation-cache-mib must be in [0,131072] MiB".into());
     }
     // A single slot can also use a packed pass with seven lookup proposals.
-    let mut device = resident_bytes(ctx)? + 64 * MIB;
+    let mut device = resident_bytes_with_vision(ctx, vision)? + 64 * MIB;
     // Reserve the full-context suffix index even for clients that enable it after startup.
     device += streams as u64 * (64 * ctx as u64 + MIB);
     if streams > 1 {
@@ -174,9 +193,7 @@ pub(super) fn preflight(root: &Path, args: &Args, host: &HostMemory) -> Result<L
     if !matches!(args.int("prefill"), None | Some(0 | PREFILL)) {
         return Err(format!("NemoChonk requires --prefill {PREFILL} or 0."));
     }
-    if args.flag("vision") {
-        return Err("NemoChonk does not support --vision. Use text input.".into());
-    }
+    let vision = args.flag("vision");
     if args.str("content_special_tokens").as_deref() == Some("parse") {
         return Err("NemoChonk requires --content-special-tokens text.".into());
     }
@@ -206,7 +223,7 @@ pub(super) fn preflight(root: &Path, args: &Args, host: &HostMemory) -> Result<L
     let cache = args.int("conversation_cache_mib").unwrap_or(DEFAULT_CACHE_MIB);
     let replay = args.int("session_replay").unwrap_or(i64::from(cache != 0));
     let resume = args.int("slot_resume").unwrap_or(replay) != 0;
-    let device = admit_layout(host, ctx, streams, resume, reserve, cache)?;
+    let device = admit_layout_with_vision(host, ctx, streams, resume, reserve, cache, vision)?;
     check_snapshot(root)?;
     Ok(Layout { ctx, streams, reserve, device })
 }

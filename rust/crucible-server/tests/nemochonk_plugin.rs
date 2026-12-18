@@ -457,3 +457,61 @@ fn pinned_headers_and_zero_config() {
     )
     .unwrap();
 }
+
+#[test]
+fn vision_resize_expand_prompt_and_admission() {
+    use crucible_chat::nemochonk::{self, Segment};
+    use crucible_server::cli::nemochonk::{
+        admit_layout_with_vision, resident_bytes, resident_bytes_with_vision, VISION_WEIGHTS, VISION_WORKSPACE,
+    };
+    use crucible_server::vision::{expand_pads, nemochonk_resize, VisionImage, VisionSettings, NEMOCHONK_VISION};
+
+    // Admission accounts for 3.34 GB vision weights + 528 MiB workspace only when vision is enabled.
+    let base = resident_bytes(1 << 20).unwrap();
+    let vis = resident_bytes_with_vision(1 << 20, true).unwrap();
+    assert_eq!(vis - base, VISION_WEIGHTS + VISION_WORKSPACE);
+    let mut h = host(128, 80);
+    let mib = 1u64 << 20;
+    let dev = admit_layout_with_vision(&h, 1 << 20, 1, true, 8192, 2048, true).unwrap();
+    assert_eq!(dev, admit_layout_with_vision(&h, 1 << 20, 1, true, 8192, 2048, false).unwrap() + VISION_WEIGHTS + VISION_WORKSPACE);
+    h.mem_available_kb = Some(((dev + (8192 + 2048) * mib) / 1024) - 1);
+    assert!(admit_layout_with_vision(&h, 1 << 20, 1, true, 8192, 2048, true).is_err());
+
+    // Resize matches mistral-common ImageEncoder._image_to_num_tokens.
+    assert_eq!(nemochonk_resize(28, 28, NEMOCHONK_VISION.max_pixels).unwrap(), (28, 28));
+    assert_eq!(nemochonk_resize(57, 29, NEMOCHONK_VISION.max_pixels).unwrap(), (84, 56));
+    assert_eq!(nemochonk_resize(3080, 1540, NEMOCHONK_VISION.max_pixels).unwrap(), (1540, 784));
+    assert_eq!(nemochonk_resize(2000, 2000, NEMOCHONK_VISION.max_pixels).unwrap(), (1540, 1540));
+
+    // VisionSettings round-trip recognizes NEMOCHONK_VISION.
+    let settings = VisionSettings { family: NEMOCHONK_VISION, reorder_tool_results: true, ..VisionSettings::default() };
+    assert_eq!(VisionSettings::from_value(&settings.to_value()).unwrap(), settings);
+
+    // Prompt framing emits Control(10) in exact part order for user and tool images.
+    let msgs = pyjson::loads(
+        r#"[{"role":"user","content":[{"type":"text","text":"Describe: "},{"type":"image"},{"type":"text","text":" in brief."}]}]"#,
+    )
+    .unwrap();
+    let segs = nemochonk::prompt(msgs.as_list().unwrap(), &[], Some("high"), true).unwrap();
+    assert!(segs.contains(&Segment::Control(nemochonk::IMAGE)));
+    assert_eq!(
+        nemochonk::render(&segs),
+        r#"<s>[MODEL_SETTINGS]{"reasoning_effort": "high"}[/MODEL_SETTINGS][INST]Describe: [IMG] in brief.[/INST]"#
+    );
+
+    // Expand one [IMG] placeholder for a 56x84 (2x3 merged) image -> [10,10,10,12, 10,10,10,13].
+    let img = VisionImage {
+        height: 56,
+        width: 84,
+        rgb: vec![0u8; 56 * 84 * 3].into(),
+        digest: "0".repeat(64),
+        unit: 28,
+        row_end: true,
+        downsample_ratio: 0,
+    };
+    assert_eq!(img.tokens(), 8);
+    let ids = vec![1, 3, 1000, 10, 1001, 4];
+    let (expanded, offsets) = expand_pads(&ids, &[img], &NEMOCHONK_VISION).unwrap();
+    assert_eq!(offsets, vec![3]);
+    assert_eq!(expanded, vec![1, 3, 1000, 10, 10, 10, 12, 10, 10, 10, 13, 1001, 4]);
+}

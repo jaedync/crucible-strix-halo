@@ -22,6 +22,9 @@ pub const VISION_END: i64 = 248054;
 pub const UNIT: i64 = 32;
 /// GLM-5.3-Flash: patch 14 x spatial merge 2.
 pub const GLM_UNIT: i64 = 28;
+/// NemoChonk Nano (Mistral 5 Nano Pixtral): patch 14 x spatial merge 2, max_image_size = 1540 (55x55 merged grid).
+pub const NEMOCHONK_UNIT: i64 = 28;
+pub const NEMOCHONK_MAX_IMAGE_SIZE: i64 = 1540;
 /// DeepSeek-V4.1-Flash (`deepseek_v41_vision`): patch 14, 3x3 aligner downsample, centered gray (127, 127, 127)
 /// padding, `<｜deepseek_image｜>` (129264) single-delimiter placeholder, up to 1024 tokens per image.
 pub const DEEPSEEKV41_PATCH: i64 = 14;
@@ -97,6 +100,18 @@ pub const DEEPSEEKV41_VISION: VisionFamily = VisionFamily {
     downsample_ratio: DEEPSEEKV41_DOWNSAMPLE,
     per_image_max_tokens: DEEPSEEKV41_MAX_IMAGE_TOKENS,
 };
+/// NemoChonk Nano (Mistral 5 Nano Pixtral): patch 14, merge 2, max 1540x1540, `[IMG]` (10) / `[IMG_BREAK]` (12) / `[IMG_END]` (13).
+pub const NEMOCHONK_VISION: VisionFamily = VisionFamily {
+    start: crucible_chat::nemochonk::IMAGE as i64,
+    pad: crucible_chat::nemochonk::IMAGE as i64,
+    end: crucible_chat::nemochonk::IMAGE as i64,
+    unit: NEMOCHONK_UNIT,
+    min_pixels: NEMOCHONK_UNIT * NEMOCHONK_UNIT,
+    max_pixels: NEMOCHONK_MAX_IMAGE_SIZE * NEMOCHONK_MAX_IMAGE_SIZE,
+    row_end: true,
+    downsample_ratio: 0,
+    per_image_max_tokens: 0,
+};
 pub const HY4_TOWER_MISSING: &str = "the engine does not run the Hy4-flash vision tower yet";
 pub const MAX_ASPECT: i64 = 200;
 /// Decoding cost is bounded before the resize, as Halogen does.
@@ -139,6 +154,9 @@ pub fn tower_fault(checkpoint: &Path) -> Option<&'static str> {
             Ok(cfg) if cfg.has_vision => None,
             _ => Some(DEEPSEEKV41_TOWER_MISSING),
         };
+    }
+    if crate::cli::nemochonk::is_nano(checkpoint) {
+        return None;
     }
     if crate::cli::formats::is_glm5next(checkpoint) {
         return match crate::cli::formats::glm5next_config(checkpoint) {
@@ -285,6 +303,8 @@ impl VisionSettings {
             }
             let base = if explicit_ds.is_some_and(|ds| ds > 0) || pad == DEEPSEEKV41_VISION.pad {
                 DEEPSEEKV41_VISION
+            } else if pad == NEMOCHONK_VISION.pad {
+                NEMOCHONK_VISION
             } else if pad == GLM5NEXT_VISION.pad {
                 GLM5NEXT_VISION
             } else {
@@ -405,6 +425,48 @@ struct ResizedCanvas {
     pad_color: [u8; 3],
     offset_x: usize,
     offset_y: usize,
+}
+
+/// Mistral mistral-common ImageEncoder._image_to_num_tokens: scale longest side to <= 1540,
+/// round each side up to a multiple of 28 (patch_size * spatial_merge_size), and respect max_pixels.
+pub fn nemochonk_resize(h0: i64, w0: i64, max_pixels: i64) -> Result<(i64, i64), ApiError> {
+    check_dimensions(h0, w0)?;
+    if max_pixels < NEMOCHONK_UNIT * NEMOCHONK_UNIT {
+        return Err(error("The image pixel limit must fit one vision patch."));
+    }
+    let max_side = NEMOCHONK_MAX_IMAGE_SIZE as f64;
+    let ratio = (h0 as f64 / max_side).max(w0 as f64 / max_side);
+    let (mut w, mut h) = if ratio > 1.0 {
+        (
+            ((w0 as f64 / ratio).round_ties_even() as i64).max(1),
+            ((h0 as f64 / ratio).round_ties_even() as i64).max(1),
+        )
+    } else {
+        (w0, h0)
+    };
+    let mut w_tok = (w - 1) / NEMOCHONK_UNIT + 1;
+    let mut h_tok = (h - 1) / NEMOCHONK_UNIT + 1;
+    while (h_tok * NEMOCHONK_UNIT) * (w_tok * NEMOCHONK_UNIT) > max_pixels && (h_tok > 1 || w_tok > 1) {
+        let cur = ((h_tok * NEMOCHONK_UNIT) * (w_tok * NEMOCHONK_UNIT)) as f64;
+        let scale = (max_pixels as f64 / cur).sqrt();
+        w = ((w as f64 * scale).floor() as i64).max(1);
+        h = ((h as f64 * scale).floor() as i64).max(1);
+        let nw = ((w - 1) / NEMOCHONK_UNIT + 1).min(w_tok);
+        let nh = ((h - 1) / NEMOCHONK_UNIT + 1).min(h_tok);
+        if nw == w_tok && nh == h_tok {
+            if w_tok >= h_tok && w_tok > 1 {
+                w_tok -= 1;
+            } else if h_tok > 1 {
+                h_tok -= 1;
+            } else {
+                break;
+            }
+        } else {
+            w_tok = nw;
+            h_tok = nh;
+        }
+    }
+    Ok((h_tok * NEMOCHONK_UNIT, w_tok * NEMOCHONK_UNIT))
 }
 
 /// Transformers Glm5NextImageProcessor: align the canvas upward, fit the content without stretching,
@@ -693,6 +755,9 @@ pub fn decode_bytes(raw: &[u8], settings: &VisionSettings, used_tokens: i64) -> 
                 family.downsample_ratio,
                 per_image_cap,
             )?
+        } else if family.pad == NEMOCHONK_VISION.pad {
+            let (height, width) = nemochonk_resize(height0, width0, settings.max_pixels)?;
+            ResizedCanvas { height, width, content_h: height, content_w: width, pad_color: [0, 0, 0], offset_x: 0, offset_y: 0 }
         } else if family.unit == GLM_UNIT {
             glm_resize(height0, width0, family.min_pixels, settings.max_pixels)?
         } else {
@@ -811,8 +876,43 @@ pub fn expand_pads(
     images: &[VisionImage],
     family: &VisionFamily,
 ) -> Result<(Vec<i64>, Vec<i64>), ApiError> {
+    if family.pad == NEMOCHONK_VISION.pad {
+        return expand_nemochonk_pads(ids, images);
+    }
     let tokens: Vec<i64> = images.iter().map(VisionImage::tokens).collect();
     expand_pads_tokens(ids, &tokens, family)
+}
+
+/// Tekken v15 image layout: each `[IMG]` (10) placeholder expands to `([10]*w + [12])*h` with final `13`.
+fn expand_nemochonk_pads(ids: &[i64], images: &[VisionImage]) -> Result<(Vec<i64>, Vec<i64>), ApiError> {
+    if images.is_empty() {
+        return Ok((ids.to_vec(), vec![]));
+    }
+    let img_id = i64::from(crucible_chat::nemochonk::IMAGE);
+    let break_id = i64::from(crucible_chat::nemochonk::IMAGE_BREAK);
+    let end_id = i64::from(crucible_chat::nemochonk::IMAGE_END);
+    let pads: Vec<usize> = ids.iter().enumerate().filter_map(|(i, &id)| (id == img_id).then_some(i)).collect();
+    if pads.len() != images.len() {
+        return Err(error(format!(
+            "The chat template wrote {} image placeholders for {} images.",
+            pads.len(),
+            images.len()
+        )));
+    }
+    let (mut out, mut offsets, mut previous) = (vec![], vec![], 0);
+    for (&index, img) in pads.iter().zip(images) {
+        out.extend_from_slice(&ids[previous..index]);
+        offsets.push(out.len() as i64);
+        let h_tok = (img.height / NEMOCHONK_UNIT).max(1) as usize;
+        let w_tok = (img.width / NEMOCHONK_UNIT).max(1) as usize;
+        for r in 0..h_tok {
+            out.extend(std::iter::repeat_n(img_id, w_tok));
+            out.push(if r + 1 == h_tok { end_id } else { break_id });
+        }
+        previous = index + 1;
+    }
+    out.extend_from_slice(&ids[previous..]);
+    Ok((out, offsets))
 }
 
 /// engine_images: one object per image, in prompt order. zip(strict=True) refuses lists of different lengths.

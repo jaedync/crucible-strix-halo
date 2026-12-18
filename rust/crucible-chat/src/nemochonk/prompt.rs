@@ -1,5 +1,5 @@
 //! Mistral v15 text framing. Inputs are the server's normalized OpenAI messages.
-use super::{control, ARGS, END_THINK, EOS, THINK, TOOL_CALLS};
+use super::{control, ARGS, END_THINK, EOS, IMAGE, THINK, TOOL_CALLS};
 use crate::pyjson::{self, DumpOptions};
 use crate::{Dict, Error, Result, Value};
 use std::collections::HashMap;
@@ -36,6 +36,64 @@ fn content(message: &Value) -> Result<String> {
         Some(Value::Str(s)) => Ok(s.clone()),
         Some(Value::List(parts)) => parts.iter().map(|p| field(p, "text")).collect(),
         _ => Err(Error::Value("NemoChonk requires text messages.".into())),
+    }
+}
+
+fn is_image_part(part: &Value) -> bool {
+    matches!(part.get("type").and_then(Value::as_str), Some("image" | "image_url"))
+        || part.get("image").is_some()
+        || part.get("image_url").is_some()
+}
+
+/// Emit text and image placeholders from one message. Consecutive non-empty text chunks across
+/// merged user messages are separated by `\n\n` while image parts emit `Control(IMAGE)` in order.
+fn emit_message_content(
+    out: &mut Vec<Segment>,
+    message: &Value,
+    text: &mut String,
+    had_content: &mut bool,
+    allow_images: bool,
+) -> Result<()> {
+    match message.get("content") {
+        None | Some(Value::Null) => Ok(()),
+        Some(Value::Str(s)) => {
+            if !s.is_empty() {
+                if *had_content && !text.is_empty() {
+                    text.push_str("\n\n");
+                }
+                text.push_str(s);
+                *had_content = true;
+            }
+            Ok(())
+        }
+        Some(Value::List(parts)) => {
+            let mut need_sep = *had_content && !text.is_empty();
+            for part in parts {
+                if is_image_part(part) {
+                    if !allow_images {
+                        return Err(Error::Value("Images are supported in user and tool messages only.".into()));
+                    }
+                    if !text.is_empty() {
+                        out.push(Text(std::mem::take(text)));
+                    }
+                    out.push(Control(IMAGE));
+                    *had_content = true;
+                    need_sep = false;
+                } else {
+                    let piece = field(part, "text")?;
+                    if !piece.is_empty() {
+                        if need_sep {
+                            text.push_str("\n\n");
+                            need_sep = false;
+                        }
+                        text.push_str(piece);
+                        *had_content = true;
+                    }
+                }
+            }
+            Ok(())
+        }
+        _ => Err(Error::Value("NemoChonk requires text or image messages.".into())),
     }
 }
 
@@ -105,6 +163,7 @@ pub fn prompt(
                     out.push(Control(3));
                 }
                 let mut text = String::new();
+                let mut had_content = false;
                 for m in group {
                     if role == "assistant" && preserve_thinking {
                         if let Some(s) = m
@@ -119,13 +178,7 @@ pub fn prompt(
                             out.extend([Control(THINK), Text(s.into()), Control(END_THINK)]);
                         }
                     }
-                    let body = content(m)?;
-                    if !body.is_empty() {
-                        if !text.is_empty() {
-                            text.push_str("\n\n");
-                        }
-                        text.push_str(&body);
-                    }
+                    emit_message_content(&mut out, m, &mut text, &mut had_content, role == "user")?;
                 }
                 if !text.is_empty() {
                     out.push(Text(text));
@@ -152,7 +205,14 @@ pub fn prompt(
                 for id in pending.drain(..) {
                     let m =
                         by_id.remove(id).ok_or_else(|| Error::Value("Tool result does not match a call.".into()))?;
-                    out.extend([Control(7), Text(content(m)?), Control(8)]);
+                    out.push(Control(7));
+                    let mut text = String::new();
+                    let mut had_content = false;
+                    emit_message_content(&mut out, m, &mut text, &mut had_content, true)?;
+                    if !text.is_empty() {
+                        out.push(Text(text));
+                    }
+                    out.push(Control(8));
                 }
             }
             _ => return Err(Error::Value("Unsupported role in NemoChonk chat.".into())),

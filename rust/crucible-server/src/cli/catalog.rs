@@ -473,6 +473,7 @@ fn has_mtp_assets(dir: &Path, family: &str) -> bool {
 fn has_vision_assets(dir: &Path, family: &str) -> bool {
     match family {
         "inkling2" | "hy4" => false,
+        "nemochonk" => super::nemochonk::is_nano(dir),
         "deepseekv41" => formats::deepseekv41_config(dir).is_ok_and(|c| c.has_vision),
         "qwen4" | "flashnext" | "glm5next" => {
             if formats::tower_fault(dir).is_some() {
