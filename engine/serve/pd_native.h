@@ -4,6 +4,7 @@
 #include "pd_wire.h"
 #include <charconv>
 #include <chrono>
+#include <filesystem>
 #include <thread>
 #include <fstream>
 #include <map>
@@ -43,6 +44,11 @@ inline Config LoadConfig(const Options& options) {
   c.port = options.port;
   c.identity = options.identity;
   c.mtp = options.mtp;
+  namespace fs = std::filesystem;
+  std::error_code error;
+  const auto mode = fs::status(options.key_file, error).permissions();
+  if (!error && (mode & (fs::perms::group_all | fs::perms::others_all)) != fs::perms::none)
+    throw std::invalid_argument("--pd-key-file must not be accessible by group or others; use chmod 600");
   std::ifstream key(options.key_file, std::ios::binary);
   if (!key.read(reinterpret_cast<char*>(c.key.data()), c.key.size()) || key.get() != EOF || c.key == wire::Hash{})
     throw std::invalid_argument("--pd-key-file must contain exactly 32 bytes of nonzero key material");

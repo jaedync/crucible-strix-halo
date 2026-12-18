@@ -191,9 +191,19 @@ fn parse_config(text: &str, sender: bool) -> io::Result<(Config, Vec<String>)> {
     let path = required("key-file")?;
     let identity = required("identity")?;
     let mut data = Vec::with_capacity(33);
-    std::fs::File::open(path)
-        .and_then(|f| f.take(33).read_to_end(&mut data))
+    let mode = std::fs::File::open(path)
+        .and_then(|f| {
+            let mode = std::os::unix::fs::MetadataExt::mode(&f.metadata()?);
+            f.take(33).read_to_end(&mut data)?;
+            Ok(mode)
+        })
         .map_err(|e| io::Error::new(e.kind(), format!("cannot read PD key-file {path:?}: {e}")))?;
+    if mode & 0o077 != 0 {
+        return Err(bad(&format!(
+            "PD key-file {path:?} has mode {:04o}. Group and others must have no access. Use chmod 600",
+            mode & 0o7777
+        )));
+    }
     if data.len() != 32 || data.iter().all(|b| *b == 0) {
         return Err(bad("PD key-file must contain 32 bytes of nonzero key material"));
     }
@@ -317,6 +327,15 @@ fn proof(key: &hmac::Key, label: &[u8], nonce: &[u8], data: &[u8]) -> Vec<u8> {
 struct Admission {
     queue: Mutex<Queue>,
     wake: std::sync::Condvar,
+    // Set once by the router. Wakes an idle decoder worker for a control.
+    worker: std::sync::OnceLock<Arc<super::sync::Event>>,
+}
+impl Admission {
+    fn wake_worker(&self) {
+        if let Some(event) = self.worker.get() {
+            event.set();
+        }
+    }
 }
 #[derive(Default)]
 struct Queue {
@@ -381,6 +400,7 @@ impl Lease {
                     reply,
                 });
             }
+            self.admission.wake_worker();
             loop {
                 match rx.recv_timeout(remaining(until, gone)?.min(POLL)) {
                     Ok(Some(true)) => {
@@ -435,6 +455,8 @@ impl Drop for Lease {
         queue.grants.retain(|(ticket, _)| ticket != &self.ticket);
         if self.outstanding {
             queue.control.push_back(Control::Cancel(std::mem::take(&mut self.ticket)));
+            drop(queue);
+            self.admission.wake_worker();
         }
     }
 }
@@ -752,8 +774,12 @@ impl Router {
         lock(&self.config.as_ref()?.admission.queue).control.pop_front()
     }
 
-    pub(super) fn from_options(options: &mut Vec<String>) -> io::Result<Option<Box<Self>>> {
+    pub(super) fn from_options(
+        options: &mut Vec<String>,
+        worker: &Arc<super::sync::Event>,
+    ) -> io::Result<Option<Box<Self>>> {
         let Some(config) = parse_options(options, false)? else { return Ok(None) };
+        config.admission.worker.get_or_init(|| worker.clone());
         let mtp = config.mtp;
         let mut router = Box::new(Self { config: Some(config), ..Self::default() });
         router.configure_mtp(mtp, options);
@@ -1286,6 +1312,7 @@ mod tests {
         fs::create_dir(&root).unwrap();
         let key = root.join("key");
         fs::write(&key, [1; 32]).unwrap();
+        std::fs::set_permissions(&key, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
         let probe = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = probe.local_addr().unwrap();
         let doc = include_str!("../../../../docs/PREFILL_DECODE.md");
@@ -1421,6 +1448,7 @@ echo '{"event":"batch_end","op":"close"}'
     fn only_wire_options_reach_the_engine() {
         let key = std::env::temp_dir().join(format!("pd-cli-key-{}", std::process::id()));
         let mut file = std::fs::File::create_new(&key).unwrap();
+        file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
         file.write_all(&[1; 32]).unwrap();
         let path = key.with_extension("json");
         let mut config = std::fs::File::create_new(&path).unwrap();
@@ -1521,6 +1549,7 @@ echo '{"event":"batch_end","op":"close"}'
         let scratch = super::super::testkit::Scratch::new();
         let key = scratch.file("sampling-key");
         std::fs::write(&key, [42; 32]).unwrap();
+        std::fs::set_permissions(&key, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
         for sender in [false, true] {
             let role = if sender { "send" } else { "recv" };
             let config = format!(
@@ -2227,6 +2256,62 @@ echo '{"event":"batch_end","op":"close"}'
         assert!(lock(&live.pd_lease).is_none());
         assert!(lock(&cfg.admission.queue).control.is_empty());
         assert!(s.sink.lines().iter().any(|l| l.contains("pd_duplicate rows=3 cached=0")));
+    }
+
+    #[test]
+    fn capacity_controls_wake_an_idle_decoder_worker() {
+        use super::super::sync::Event;
+        let scratch = super::super::testkit::Scratch::new();
+        let key = scratch.file("wake-key");
+        std::fs::write(&key, [42; 32]).unwrap();
+        std::fs::set_permissions(&key, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+        let config = scratch.file("wake.json");
+        let text = format!(
+            r#"{{"role":"recv","control":"127.0.0.1:7770","port":7771,"bind":"127.0.0.2,127.0.0.4",
+            "peer":"127.0.0.1,127.0.0.3","key-file":{},"identity":"{}"}}"#,
+            pyjson::dumps(&Value::str(&key)),
+            "a".repeat(64)
+        );
+        std::fs::write(&config, text).unwrap();
+        let ready = Arc::new(Event::new());
+        let mut options = vec!["--pd-config".to_owned(), config];
+        let router = Router::from_options(&mut options, &ready).unwrap().unwrap();
+        let admission = router.config.as_ref().unwrap().admission.clone();
+        let mut lease = Lease::new(&admission, "c".repeat(64));
+        let gone = &mut || {
+            if let Some(Control::Reserve { reply, .. }) = lock(&admission.queue).control.pop_front() {
+                // The wake must follow the enqueue, or the worker could miss it.
+                assert!(ready.is_set(), "a reservation must wake the worker");
+                ready.clear();
+                reply.send(Some(true)).unwrap();
+            }
+            false
+        };
+        lease.wait(3, false, 2, Instant::now() + Duration::from_secs(2), gone).unwrap();
+        assert!(!ready.is_set());
+        drop(lease);
+        assert!(ready.is_set(), "a cancelled reservation must wake the worker");
+        assert!(matches!(lock(&admission.queue).control.pop_front(), Some(Control::Cancel(_))));
+    }
+
+    #[test]
+    fn key_file_must_be_private() {
+        let scratch = super::super::testkit::Scratch::new();
+        let key = scratch.file("mode-key");
+        std::fs::write(&key, [42; 32]).unwrap();
+        let text = format!(
+            r#"{{"role":"recv","control":"127.0.0.1:7770","port":7771,"bind":"127.0.0.2,127.0.0.4",
+            "peer":"127.0.0.1,127.0.0.3","key-file":{},"identity":"{}"}}"#,
+            pyjson::dumps(&Value::str(&key)),
+            "a".repeat(64)
+        );
+        for (mode, private) in [(0o600, true), (0o400, true), (0o640, false), (0o604, false), (0o610, false)] {
+            std::fs::set_permissions(&key, std::os::unix::fs::PermissionsExt::from_mode(mode)).unwrap();
+            match parse_config(&text, false) {
+                Ok(_) => assert!(private, "{mode:o}"),
+                Err(e) => assert!(!private && e.to_string().contains("chmod 600"), "{mode:o} {e}"),
+            }
+        }
     }
 
     #[test]

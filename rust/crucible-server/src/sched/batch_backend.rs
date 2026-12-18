@@ -451,7 +451,7 @@ impl BatchedEngineBackend {
             ..EngineConfig::default()
         };
         let mut shared = Shared::new(config, clock, sink);
-        shared.pd = super::pd::Router::from_options(&mut plan.engine_options)?;
+        shared.pd = super::pd::Router::from_options(&mut plan.engine_options, &shared.work_ready)?;
         if let Some(pixels) = &options.pixels {
             shared.pixels = pixels.clone();
         }
@@ -866,6 +866,7 @@ mod tests {
         let scratch = Scratch::new();
         let key = scratch.file("key");
         std::fs::write(&key, [42; 32]).unwrap();
+        std::fs::set_permissions(&key, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let addr = listener.local_addr().unwrap();
@@ -919,6 +920,7 @@ mod tests {
         let scratch = Scratch::new();
         let key = scratch.file("key");
         std::fs::write(&key, [42; 32]).unwrap();
+        std::fs::set_permissions(&key, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let addr = listener.local_addr().unwrap();

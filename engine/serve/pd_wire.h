@@ -119,10 +119,11 @@ inline Hash Mac(const Hash &key, uint8_t type,
   return outer.Digest();
 }
 inline void Verify(const Hash &a, const Hash &b) {
-  int diff = 0;
+  // volatile keeps every comparison. The time must not show where a tag differs.
+  volatile uint8_t diff = 0;
   for (size_t i = 0; i < 32; ++i)
-    diff |= a[i] ^ b[i];
-  Require(!diff, "PD authentication or payload mismatch");
+    diff = uint8_t(diff | (a[i] ^ b[i]));
+  Require(diff == 0, "PD authentication or payload mismatch");
 }
 inline void Write32(Buffer &b, uint32_t n) {
   for (int i = 24; i >= 0; i -= 8)

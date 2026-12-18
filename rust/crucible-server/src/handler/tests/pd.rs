@@ -84,6 +84,7 @@ fn check_dead_producer(body: &str, sampled: bool) {
     let scratch = Scratch::new();
     let key = scratch.file("key");
     std::fs::write(&key, [42; 32]).unwrap();
+    std::fs::set_permissions(&key, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
     let socket = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = socket.local_addr().unwrap();
     let config = scratch.file("pd.json");
@@ -170,6 +171,7 @@ fn sampled_chat_with_ordinary_tools_gets_a_real_remote_ticket() {
     let scratch = Scratch::new();
     let key = scratch.file("key");
     std::fs::write(&key, [42; 32]).unwrap();
+    std::fs::set_permissions(&key, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let config = scratch.file("pd.json");

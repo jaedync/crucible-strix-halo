@@ -156,7 +156,32 @@ static void TestExpiredTicketDiskStage(pd::Receiver& listener, ServeRequest requ
   session.Close(1);
 }
 
+// The engine reads the key itself, so it repeats the server's check.
+void TestKeyFileMustBePrivate() {
+  namespace fs = std::filesystem;
+  char path[] = "/tmp/pd-key-XXXXXX";
+  const int fd = mkstemp(path);
+  assert(fd >= 0);
+  const std::string key(32, '*');
+  assert(write(fd, key.data(), key.size()) == ssize_t(key.size()));
+  close(fd);
+  crucible::pd::Options options;
+  options.key_file = path;
+  for (auto [mode, allowed] : {std::pair{0600, true}, {0400, true}, {0640, false}, {0604, false}, {0610, false}}) {
+    fs::permissions(path, fs::perms(mode));
+    bool refused = false;
+    try {
+      assert(crucible::pd::LoadConfig(options).key[0] == '*');
+    } catch (const std::invalid_argument& e) {
+      refused = std::string_view(e.what()).find("chmod 600") != std::string_view::npos;
+    }
+    assert(refused != allowed);
+  }
+  fs::remove(path);
+}
+
 int main() {
+  TestKeyFileMustBePrivate();
   pd::Config cfg{};
   cfg.bind = {"127.0.0.1", "127.0.0.5"};
   cfg.peer = {"127.0.0.2", "127.0.0.6"};

@@ -8,7 +8,7 @@ With no PD options, normal serving remains local. This experiment requires the s
 
 Build the Rust programs with `make crucible pd-prefill` and the standalone engine with `make qwen4-engine` or `make engine`. The experimental server option is `--pd-config FILE`. Omit it for local serving.
 
-Use one JSON object per host. Supply a separate private file containing exactly 32 cryptographically random bytes on both hosts over a trusted channel. Put only its path in the JSON. Use a new key for each isolated deployment. For `identity`, independently compute the same SHA-256 digest on both hosts from the checkpoint manifest, engine binary, tokenizer and numerical settings. Replace the example digest before use.
+Use one JSON object per host. Supply a separate private file containing exactly 32 cryptographically random bytes on both hosts over a trusted channel. Give it mode `0600` or `0400`. Startup fails if group or others have any access. Put only its path in the JSON. Use a new key for each isolated deployment. For `identity`, independently compute the same SHA-256 digest on both hosts from the checkpoint manifest, engine binary, tokenizer and numerical settings. Replace the example digest before use.
 
 Loopback example. Replace the addresses with those of the two isolated links for a two-host deployment.
 

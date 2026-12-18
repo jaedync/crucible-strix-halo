@@ -575,7 +575,7 @@ pub struct Shared {
     /// self.owned_jobs under self.ownership_lock: id(job) -> job.
     pub owned: Mutex<IndexMap<usize, Arc<SchedJob>>>,
     pub admission: Mutex<Admission>,
-    pub work_ready: Event,
+    pub work_ready: Arc<Event>,
     pub trace: Trace,
     pub watch: Mutex<Watch>,
     /// The worker counts jobs that hold an engine slot, not idle slots kept for a continuation.
@@ -606,7 +606,7 @@ impl Shared {
             jobs: BoundedQueue::new(64),
             owned: Mutex::new(IndexMap::new()),
             admission: Mutex::new(Admission::new(pending_limit)),
-            work_ready: Event::new(),
+            work_ready: Arc::new(Event::new()),
             trace: Trace::default(),
             watch: Mutex::new(Watch { last_event_at: now, ..Watch::default() }),
             active_count: AtomicUsize::new(0),
