@@ -158,12 +158,25 @@ __device__ __forceinline__ void ExpertRows(
   // One coalesced read per scale row. Wave-local row numbers belong in
   // voffset: a divergent soffset emits a serialized waterfall loop.
   unsigned exps[Cols];
+  if constexpr (Packed && K==768 && Cols==2) {
+    // One aligned vector covers both adjacent rows. Lanes 0..2 read the
+    // first twelve scales. Lanes 3..5 read the next twelve.
+    U32x4 pair;
+    __builtin_memcpy(&pair,scales+2*ExpertRow<K,N,Cols>(0),sizeof(pair));
+    const unsigned a=lane<3 ? pair[0] : pair[1], b=lane<3 ? pair[2] : pair[3];
+    const unsigned q=lane<3 ? lane : min(lane-3,2);
+    exps[0]=expert_scales::ExpandQuad(a,q,a>>24);
+    exps[1]=expert_scales::ExpandQuad(b,q,b>>24);
+    if (a>=expert_scales::kEscape) exps[0]=scales[(a&65535u)+q];
+    if (b>=expert_scales::kEscape) exps[1]=scales[(b&65535u)+q];
+  } else {
 #pragma unroll
-  for (int c=0;c<Cols;++c) {
-    const int row=ExpertRow<K,N,Cols>(c);
-    const auto quad=row*(K/128)+min(lane,K/128-1);
-    if constexpr (Packed) exps[c]=expert_scales::Quad<K==4096>(scales,quad);
-    else exps[c]=__builtin_amdgcn_raw_buffer_load_b32(StreamRsrc(scales,N*K/32),quad*4,0,Cache);
+    for (int c=0;c<Cols;++c) {
+      const int row=ExpertRow<K,N,Cols>(c);
+      const auto quad=row*(K/128)+min(lane,K/128-1);
+      if constexpr (Packed) exps[c]=expert_scales::Quad<K==4096>(scales,quad);
+      else exps[c]=__builtin_amdgcn_raw_buffer_load_b32(StreamRsrc(scales,N*K/32),quad*4,0,Cache);
+    }
   }
   // Use physical coordinates, never the route slot or token index. This
   // keeps the same tree when an expert moves between verify and AR calls.

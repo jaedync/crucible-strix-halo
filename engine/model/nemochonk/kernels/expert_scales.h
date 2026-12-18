@@ -54,15 +54,18 @@ inline std::vector<uint32_t> Pack(std::span<const uint8_t> raw) {
 
 // First split the two nibbles. Then spread the two fields in each nibble
 // to separate bytes. A single multiply would carry across adjacent fields.
+NEMO_SCALE_INLINE uint32_t ExpandQuad(uint32_t word,unsigned group,unsigned base) {
+  const uint32_t code=(word>>(8*group))&255u;
+  const uint32_t pair=(code*0x1001u)&0x000f000fu;
+  return ((pair*0x41u)&0x03030303u)+base*0x01010101u;
+}
+
 template<bool Down>
 NEMO_SCALE_INLINE uint32_t Quad(const uint32_t* words,unsigned q) {
   constexpr unsigned groups=Down ? 4 : 3;
   const uint32_t word=words[q/groups];
   if (word>=kEscape) return words[(word&65535u)+q%groups];
-  const unsigned base=Down ? kBase : word>>24;
-  const uint32_t code=(word>>(8*(q%groups)))&255u;
-  const uint32_t pair=(code*0x1001u)&0x000f000fu;
-  return ((pair*0x41u)&0x03030303u)+base*0x01010101u;
+  return ExpandQuad(word,q%groups,Down ? kBase : word>>24);
 }
 
 template<bool Down>
