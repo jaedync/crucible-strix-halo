@@ -3,6 +3,29 @@
 Releases are numbered `v0.<train>.<fix>`. This file lists the newest release first.
 The same text is in the notes of each release on GitHub.
 
+## v0.48.0 (2026-12-18)
+
+### Mistral 5 Nano runtime abliteration (`--ablate`), lossless decode roofline speedup (`+7.0%`), vision by default, remote prefill, DeepSeek Engram layout, unified KV pool core, and faster CI
+
+- Added opt-in runtime abliteration for Mistral 5 Nano and a unified `--ablate` CLI (`#153`, `engine/model/nemochonk/{ablation.h,forward.h,batch_forward.h,decode_forward.h,fused_decode.h,kernels/gdp.h}`, `engine/ffi/nemochonk_*`, `rust/crucible-server/src/cli/{options.rs,run.rs}`, `docs/ABLITERATED.md`):
+  - Loads the rank-3 orthonormal sidecar (`OpenUncensored/NemoChonk-Nano-95B-A7B-Uncensored`, `1.03 MB`, pinned SHA-256 `29b6c8b38d933396b2500a77ba1e0b3b6dd9c976b20017ec9aa3bc589165466b`) on blocks `8..35` (`50` sublayers, `72` dense residual writers).
+  - Isolates stock and `-ablit` requests in one server process (`CRUCIBLE_ABLATE_MODE=request`, default for `--ablate`): `447/447` bit-exact stock rows (`0.000000` nats KL), `0` cross-tenant prefix cache hits (`103/103` same-tenant hits), `+0.048 ms/pass` (`0.0479 ms`) kernel overhead, and `0` register spills across `441` kernels.
+  - Added `--ablate <PATH>` and `--ablate-mode request|all` across Flash-Next, Qwen4 MoE, GLM-5.3-Flash, Inkling-2-Mini, and Mistral 5 Nano, while keeping `CRUCIBLE_ABLATE` and `CRUCIBLE_ABLATE_MODE` compatible.
+  - Added a top-of-page quick-reference table and one-line launch commands to `docs/ABLITERATED.md`.
+- Added strictly lossless decode roofline optimizations for Mistral 5 Nano (`#150`, `engine/model/nemochonk/{forward.h,batch_forward.h,decode_forward.h,decode_rows.h,fused_decode.h,gpu_forward.h,weights.h,kernels/{g32.h,g64.h,gdp.h,head_screen.h}}`):
+  - Preserved `0.0000` nats KLD delta, bit-exact tokens, and `0` register spills across zero-copy `GdpBankMap`, 128-thread `OutputPair`/`LowDecode` with `WideGdp`, specialized `R=5` and `R=6` fused decode and head screen kernels, vectorized row-major `DraftTailKernel`, and dynamic single-slot MQA splits.
+  - Measured on Radeon 8060S (`gfx1151`, ROCm `10.2`): `C=1` prose `T=1` `spec=3` increased from `83.54` to **`89.35 tok/s`** (`+7.0%`), `C=1` prose `T=0` `spec=5` reached **`95.25 tok/s`**, `C=1` math `T=1` `spec=3/5` reached **`106.49 / 111.78 tok/s`**, `C=4` prose `T=1` `spec=3` reached **`170.85 tok/s`**, and `PREFILL n=2048` reached **`2,653.6 tok/s`**.
+- Enabled vision by default and simplified server defaults (`#149`):
+  - Turned on vision automatically across all multimodal families (Qwen4, Flash-Next, GLM-5.3-Flash, DeepSeek-V4.1-Flash, and Mistral 5 Nano) with `--no-vision` opt-out and graceful text-only fallback on tight UMA budgets.
+  - Set a `16 MiB` text-only `--max-body-mib` floor (`256 MiB` with vision), unified `--memory-reserve-gib`, and synchronized the Rust and Python onboarding catalogs.
+- Added experimental remote prompt prefill over two TCP links and optional `USB4STREAM` payloads (`#144` and `#145` by `@JCFrags`, `engine/serve/pd_*.h`, `rust/crucible-server/src/sched/pd.rs`, `docs/PREFILL_DECODE.md`):
+  - Routes eligible prompts to a remote producer with authenticated state transfer, decoder staging reservations, single-policy sampled decode support, private key file permission checks, local recovery on fenced groups, and optional `USB4STREAM` payload transport.
+- Accepted nested `external_engram/<shard>` paths alongside root-level Engram shard files for DeepSeek-V4.1 (`#152` by `@DravenRayne`, `engine/model/deepseekv41/engram_reader.h`, `tests/deepseekv41/test_deepseekv41_math_engram.cc`).
+- Added the Phase 2A unified dynamic paged KV pool core (`#151`, `engine/runtime/{kv_page_pool.h,kv_spill_budget.h}`, `tests/kv_page_pool_test.cpp`, `docs/UNIFIED_KV_POOL.md`):
+  - Implements a `64`-token refcounted page pool, a rate-limited SSD spill budget, a strict FIFO admission controller, and a `60,000`-step randomized state-machine fuzzer.
+- Sped up GitHub Actions CI and added local pre-push verification (`#148`, `.github/workflows/cpu.yml`, `tools/pre_push_check.sh`):
+  - Split Rust build, clippy, and test jobs in parallel, enabled `ccache` for `crucible-ffi` with main-only cache saves, expanded CPU suites to `8` C++ shards and `6` pytest shards, and added `tools/pre_push_check.sh`.
+
 ## v0.47.0 (2026-12-18)
 
 ### Mistral 5 Nano (NemoChonk) native vision (`--vision`), structured output (`xgrammar`), `logprobs`, packed admission, `512`-row prefill alignment, and Qwen4 `CRUCIBLE_EXACT=1` bulk-prefill fix

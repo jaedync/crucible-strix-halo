@@ -11,6 +11,18 @@ The v0.44.31 DeepSeek 1214 results are in the section below.
 The [four-family sweep](#unified-v04428-sweep) includes concurrent requests. DeepSeek uses one stream and longer inputs.
 Compare rates only for the same prompts, pack, settings and stream count. Some earlier tables cite commits from private development branches.
 
+## Mistral 5 Nano (NemoChonk) v0.48.0
+
+We measured the strictly lossless decode roofline optimizations (`0.0000` nats KLD delta, bit-exact tokens, `0` register spills) on the 128 GB Radeon 8060S (`gfx1151`, ROCm 10.2).
+
+| Workload | Speculation | Measured rate (tok/s) | Notes |
+|---|---|---:|---|
+| `C=1` prose, `T=1` | `MTP-3` (`spec=3`) | **89.35** | Up from `83.54 tok/s` (`+7.0%`) |
+| `C=1` prose, `T=0` | `MTP-5` (`spec=5`) | **95.25** | Single-stream greedy default |
+| `C=1` math, `T=1` | `MTP-3` / `MTP-5` | **106.49 / 111.78** | Sampled reasoning and math |
+| `C=4` prose, `T=1` | `MTP-3` (`spec=3`) | **170.85** | Four concurrent streams |
+| Cold prefill (`n=2048`) | Default | **2,653.6** | `2K` prompt prefill |
+
 ## Verbatim Copy Sweep v0.46.7
 
 We measured single-stream greedy (`T=0`) verbatim C++ snippet reproduction across all six model families on the 128 GB Radeon 8060S with ROCm 10.2.
