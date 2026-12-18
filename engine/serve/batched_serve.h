@@ -114,6 +114,10 @@ class BatchPrefixCache {
       if (pd_.role == "recv") {
         receiver_ = std::make_unique<crucible::pd::Receiver>(
             crucible::pd::LoadConfig(pd_), engine_.ActiveSequence(), rows_, pd_reserve_.bytes, pd_reserve_.rows);
+        hooks.pd_reserve = [this](const std::string& ticket, size_t rows, bool mtp) {
+          return receiver_->ReserveTicket(ticket, rows, mtp);
+        };
+        hooks.pd_cancel = [this](const std::string& ticket) { receiver_->Cancel(ticket); };
         if (disk_)
           hooks.pd_skip_stage = [this](const crucible::ServeRequest& r, bool front) {
             return receiver_->SkipStage(r, front);

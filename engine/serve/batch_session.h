@@ -38,7 +38,9 @@ class RecoverableOpenError : public std::invalid_argument {
   using std::invalid_argument::invalid_argument;
 };
 inline bool IsRecoverableBatchError(const std::exception& error, std::string_view op, bool poisoned) {
-  return op == "open" && !poisoned && dynamic_cast<const RecoverableOpenError*>(&error) != nullptr;
+  // A failed capacity probe never owns a device slot.
+  return !poisoned && (op == "pd_reserve" ||
+                       (op == "open" && dynamic_cast<const RecoverableOpenError*>(&error) != nullptr));
 }
 
 // A speculative request's draft counters over its whole life (BatchSpecDecoder): drafts proposed and accepted, and
@@ -444,6 +446,8 @@ struct BatchCacheHooks {
   using PdRestore = std::function<BatchRestore(const ServeRequest&)>;
   std::function<PdRestore(const ServeRequest&)> pd_claim;
   std::function<bool(const ServeRequest&, bool front)> pd_skip_stage;
+  std::function<bool(const std::string&, size_t, bool)> pd_reserve;
+  std::function<void(const std::string&)> pd_cancel;
   // Snapshot the device inside DeviceUpdate. The returned operation owns the completed
   // host snapshot and runs outside DeviceUpdate, where a transport failure is request-local.
   std::function<std::function<void()>(uint64_t, const ServeRequest&, int, std::vector<float>)> pd_export;
@@ -649,6 +653,14 @@ class BatchSession {
     return PlanStepBuckets(ids, addon_bucket_options_);
   }
   void SetCacheHooks(BatchCacheHooks hooks) { cache_ = std::move(hooks); }
+  bool PdReserve(const std::string& ticket, size_t rows, bool mtp) const {
+    if (!cache_.pd_reserve) throw std::runtime_error("PD queue is disabled");
+    return cache_.pd_reserve(ticket, rows, mtp);
+  }
+  void PdCancel(const std::string& ticket) const {
+    if (!cache_.pd_cancel) throw std::runtime_error("PD queue is disabled");
+    cache_.pd_cancel(ticket);
+  }
   size_t Active() const { return active_.size(); }
   // The prompt cursor after the last Prefill. The frontend ranks waiting turns by the rows that remain (SRPT).
   // An encoder slice moves no prompt row, so it leaves no cursor.

@@ -1106,7 +1106,10 @@ impl Batch {
     /// kept slot would make the engine lease that kept slot instead of a larger free slot. Wait for the kept slot
     /// to clear first.
     pub fn slot_for(&self, job: &SchedJob) -> Option<i64> {
-        let need = job.ids_len() + job.max_tokens() - 1;
+        self.slot_for_need(job.ids_len() + job.max_tokens() - 1)
+    }
+
+    fn slot_for_need(&self, need: i64) -> Option<i64> {
         let best = self.free_contexts.iter().copied().filter(|c| *c >= need).min()?;
         if self.kept.values().any(|(_, context, _)| need <= *context && *context < best) {
             return None;
@@ -1181,6 +1184,14 @@ impl Batch {
                     },
                     PdRetry::Staging(result) => result.map(|p| *p),
                 };
+                // The retry can observe a disconnect after our first check.
+                // A failed attachment must not start a local read or prefill.
+                if job.is_cancelled() || self.shared.closed.is_set() {
+                    self.take_waiting(job);
+                    self.shared.add_pending(-job.ids_len());
+                    self.forget_job(job);
+                    return Ok(true);
+                }
                 if self.state_disk && job.ids_len() >= self.stage_min_tokens {
                     let request = prepared.as_ref().unwrap_or(&job.payload);
                     if !self.poll_stage(job, request, STAGE_POLL_SECONDS, true, 0, true)? {
@@ -1303,6 +1314,9 @@ impl Batch {
 
     /// server/batch_backend.py: _forget_job
     pub fn forget_job(&mut self, job: &Arc<SchedJob>) {
+        if self.shared.pd.is_some() {
+            lock(&job.pd_lease).take();
+        }
         self.pd_retries.remove(&job.key());
         self.compile_waits.remove(&job.key());
         self.prefix_waits.remove(&job.key());
@@ -1653,6 +1667,12 @@ impl Batch {
         }
         self.run_command(payload, None, prompt)?;
         if let (Some(router), Some(entry)) = (&self.shared.pd, self.active.get(&id)) {
+            if let Some(lease) = lock(&job.pd_lease).take() {
+                if entry.prefilled < job.ids_len() {
+                    self.emit(&format!("pd_duplicate rows={} cached={}", job.ids_len(), entry.prefilled));
+                }
+                lease.claim();
+            }
             let threshold = job.pd_threshold.swap(0, std::sync::atomic::Ordering::Relaxed);
             let cached = entry.prefilled as usize;
             if threshold != 0 && (job.ids_len() as usize).saturating_sub(cached) >= threshold && !job.is_cancelled() {
@@ -2191,10 +2211,60 @@ impl Batch {
         (left > 0.0).then_some(left)
     }
 
+    fn capacity_commands(&self) -> SchedResult<()> {
+        use super::pd::Control;
+        let Some(router) = &self.shared.pd else { return Ok(()) };
+        for _ in 0..8 {
+            let Some(control) = router.control() else { break };
+            let (op, reply) = match control {
+                Control::Cancel(ticket) => {
+                    self.send(&Value::Dict(crate::dict! {"op"=>"pd_cancel","ticket"=>ticket}))?;
+                    ("pd_cancel", None)
+                }
+                Control::Reserve { ticket, rows, mtp, local_need, reply } => {
+                    self.send(&Value::Dict(crate::dict! {"op"=>"pd_reserve","ticket"=>ticket,
+                    "rows"=>rows as i64,"mtp"=>i64::from(mtp)}))?;
+                    let event = self.next()?;
+                    let accepted = match str_of(&event, "event") {
+                        Some("pd_capacity") => match event.get("accepted") {
+                            Some(Value::Bool(value)) => Some(*value),
+                            _ => return protocol("The engine returned an invalid PD capacity response."),
+                        },
+                        // The worker still owns the next boundary. Drain it
+                        // before waking the submitter to use local prefill.
+                        Some("error") if matches!(event.get("recoverable"), Some(Value::Bool(true))) => None,
+                        _ => return protocol("The engine returned an invalid PD capacity response."),
+                    };
+                    // Only a repeated full reply may bypass remote prefill.
+                    // No credit was granted. Use ordinary local admission
+                    // after the command boundary, without a link cooldown.
+                    let use_local = accepted == Some(false)
+                        && local_need.and_then(|need| self.slot_for_need(need)).is_some_and(|slot| {
+                            !router.earlier_grant_fits(|prior| prior <= slot && self.slot_for_need(prior).is_some())
+                        });
+                    if use_local {
+                        self.emit(&format!("pd_capacity_local rows={rows}"));
+                    }
+                    ("pd_reserve", Some((reply, if use_local { None } else { accepted })))
+                }
+            };
+            let end = self.next()?;
+            if str_of(&end, "event") != Some("batch_end") || str_of(&end, "op") != Some(op) {
+                return protocol("The engine returned the wrong PD boundary.");
+            }
+            if let Some((tx, accepted)) = reply {
+                let _ = tx.try_send(accepted);
+                break;
+            }
+        }
+        Ok(())
+    }
+
     /// One pass of the _work loop: cancellations, admissions, one scheduled command. True when it made progress.
     pub fn work_once(&mut self) -> SchedResult<bool> {
         self.apply_pending_slot_outcomes();
         let mut progress = self.cancelled()?;
+        self.capacity_commands()?;
         // Bound admissions per pass so a refusal stream cannot starve active decoders or shutdown.
         for _ in 0..WAITING_LIMIT {
             if !self.admit()? {

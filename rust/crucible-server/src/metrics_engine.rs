@@ -9,7 +9,7 @@ pub const PREFIXES: [&str; 3] =
     ["duplicate request field: ", "MTP cache allocation failed: ", "MTP cache initialization failed: "];
 
 /// KNOWN: the engine's fixed serve messages (sorted; generated from server/engine_messages.py v0.42.11).
-pub const KNOWN: [&str; 328] = [
+pub const KNOWN: [&str; 333] = [
     "--dflash is only supported on Qwen4 GPU builds",
     "--pd-native send requires --session-replay 0 or a state directory with slot resume and checkpoints disabled",
     "BindSlotLoopBanks: bank ID out of range",
@@ -25,8 +25,10 @@ pub const KNOWN: [&str; 328] = [
     "PD export requires single-request prefill",
     "PD prompt exceeds reserved capacity",
     "PD prompt has incompatible MTP history",
+    "PD queue is disabled",
     "PD requires a ticket and receiver refresh",
     "PD requires settled MTP pairs and final carry",
+    "PD reservation exceeds receiver limits",
     "PD speculation requires native MTP",
     "PD supports only unmodified greedy text; speculation requires --pd-mtp and max_tokens>1",
     "PD ticket already consumed",
@@ -171,6 +173,9 @@ pub const KNOWN: [&str; 328] = [
     "interleaved prefill cannot decode its own request",
     "interleaved prefill needs a layer interval and a sink",
     "interleaved prefill requires its request ID, other unique decoders, and every",
+    "invalid PD reservation fields",
+    "invalid PD reservation mtp",
+    "invalid PD reservation rows",
     "invalid PD ticket",
     "invalid batch context or stream count",
     "invalid batch request sampling, token IDs, or context bounds",

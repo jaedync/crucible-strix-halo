@@ -10,6 +10,7 @@ static void TestLayoutAndIdentityMismatch(pd::Receiver& listener, pd::Config con
   auto reject = [&](int prefill) {
     // The sender sees a disconnect for every rejection. Verify the actual
     // receiver diagnosis, not a staging-budget or connection failure.
+    assert(listener.ReserveTicket(request.pd_ticket, request.ids.size(), false));
     int log[2];
     assert(pipe(log) == 0);
     const int saved = dup(STDERR_FILENO);
@@ -39,7 +40,7 @@ static void TestLayoutAndIdentityMismatch(pd::Receiver& listener, pd::Config con
 }
 
 static void TestExpiredTicketLocalPrefill(pd::Receiver& listener, ServeRequest request) {
-  auto later = std::chrono::steady_clock::now() + std::chrono::seconds(61);
+  auto later = std::chrono::steady_clock::now() + std::chrono::seconds(601);
   request.cache_control = "refresh";
   request.max_tokens = 2;
   for (int id : {1, 2}) {
@@ -131,7 +132,7 @@ static void TestExpiredTicketDiskStage(pd::Receiver& listener, ServeRequest requ
   request.tenant[0] ^= 1;
   assert(session.Stage(request, 0, true, 42).state == "none" && polls == 0);
   request.tenant[0] ^= 1;
-  now += 62s;
+  now += 602s;
   assert(session.Stage(request, 0, true, 42).state == "reading");
   assert(session.Stage(request, 0, true, 42).state == "ready");
   assert(engine.calls == 0);
@@ -215,6 +216,7 @@ int main() {
     request.pd_ticket = std::string(64, rows == 8192 ? 'a' : 'b');
     if (rows == 8192)
       TestLayoutAndIdentityMismatch(listener, cfg, request, *source, ConversationStateIO::HeadBytes(a), logits);
+    assert(listener.ReserveTicket(request.pd_ticket, rows, false));
     pd::Publish(cfg, request, *source, ConversationStateIO::HeadBytes(a), 4096, 48, logits);
     auto refuse = [&] {
       try {
@@ -249,14 +251,111 @@ int main() {
       const auto push = [&] {
         pd::Publish(small_tx, request, *source, ConversationStateIO::HeadBytes(a), 4096, 48, logits);
       };
+      assert(small->ReserveTicket(request.pd_ticket, n, false));
       push();
       auto first = request;
       request.pd_ticket = std::string(64, 'e');
+      assert(!small->ReserveTicket(request.pd_ticket, n, false));
       Reject(push);
       assert(!small->Claim(request));
-      assert(small->Claim(first)->greedy == 48);
+      auto idle = small->Claim(first);
+      assert(idle && idle->greedy == 48);
+      assert(idle->expiry <= std::chrono::steady_clock::now() + std::chrono::seconds(60));
+      assert(!small->ReserveTicket(request.pd_ticket, n, false));
+      std::weak_ptr<pd::Ready> prior = idle;
+      idle.reset();
+      assert(small->ReserveTicket(request.pd_ticket, n, false));
+      assert(prior.expired());  // the sole idle delta base yielded its bytes
+      small->Cancel(request.pd_ticket);
+
+      // A claimed ticket is charged until the final reader leaves. The
+      // receiver must not waste producer work when the next import cannot fit.
+      auto credit_rx = rx, credit_tx = cfg;
+      auto credit = ListenForTest<pd::Receiver>(credit_rx, b, 4096, 2 * out->Charge(), receive.rows);
+      credit_tx.port = credit_rx.port;
+      auto publish = [&](char key) {
+        auto r = request;
+        r.pd_ticket.assign(64, key);
+        assert(credit->ReserveTicket(r.pd_ticket, n, false));
+        pd::Publish(credit_tx, r, *source, ConversationStateIO::HeadBytes(a), 4096, 48, logits);
+        return r;
+      };
+      using namespace std::chrono_literals;
+      auto expect_empty = [&] {
+        const auto until = std::chrono::steady_clock::now() + 2s;
+        while (credit->HeldBytes() && std::chrono::steady_clock::now() < until)
+          std::this_thread::sleep_for(1ms);
+        assert(credit->HeldBytes() == 0);
+      };
+      auto one = publish('1'), two = publish('2');
+      const std::string third(64, '3');
+      assert(!credit->ReserveTicket(third, n, false));
+      auto held = credit->Claim(one, std::chrono::steady_clock::now() + 90s);
+      assert(held && !credit->ReserveTicket(third, n, false));
+      std::weak_ptr<pd::Ready> reader = held;
+      held.reset();
+      // The acknowledgement may precede destruction of the listener's
+      // temporary delta reader. Its bytes must remain charged until then.
+      const auto deadline = std::chrono::steady_clock::now() + 2s;
+      while (credit->HeldBytes() > out->Charge() && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(1ms);
+      assert(reader.expired());
+      assert(credit->ReserveTicket(third, n, false));
+      credit->Cancel(third);
+      credit->Cancel(two.pd_ticket);
+      assert(!credit->Claim(two));
+      expect_empty();
+      const std::string fourth(64, '4');
+      const std::string fifth(64, '5');
+      assert(credit->ReserveTicket(third, n, false));
+      assert(credit->ReserveTicket(fourth, n, false));
+      assert(!credit->ReserveTicket(fifth, n, false));
+      credit->Cancel(third);
+      credit->Cancel(fourth);
+      // Exercise the same expiry sweep as the background timer.
+      assert(credit->ReserveTicket(third, n, false));
+      credit->Expire(std::chrono::steady_clock::now() + 11min);
+      assert(credit->ReserveTicket(third, n, false));
+      credit->Cancel(third);
+      auto late = request;
+      late.pd_ticket = third;
+      auto deliver = [&] {
+        pd::Publish(credit_tx, late, *source, ConversationStateIO::HeadBytes(a), 4096, 48, logits);
+      };
+      assert(credit->ReserveTicket(third, 1, false));
+      Reject(deliver);  // a larger transfer cannot use the smaller reservation
+      assert(!credit->Claim(late));
+      expect_empty();  // Socket close can precede release of the refused ticket.
+      assert(credit->ReserveTicket(third, n, false, std::chrono::steady_clock::now() - 11min));
+      Reject(deliver);
+      assert(!credit->Claim(late));
+      expect_empty();  // Socket close can precede release of the refused ticket.
+      // The mock's next pin happens after Prepare has transferred its
+      // promise to the in-flight credit but before the receiver can commit.
+      SnapshotChunkPool::Instance().SetPinnedLimit(0);
+      std::atomic<bool> hit{false};
+      std::function<void()> cancel = [&] {
+        assert(credit->ReserveTicket(fourth, n, false));  // no double charge
+        assert(!credit->ReserveTicket(fifth, n, false));
+        credit->Cancel(fourth);
+        credit->Cancel(third);
+        hit.store(true);
+      };
+      assert(credit->ReserveTicket(third, n, false));
+      before_pin.store(&cancel);
+      Reject(deliver);
+      assert(hit.load() && !credit->Claim(late));
+      expect_empty();
+      auto expired = publish('4');
+      assert(!credit->Claim(expired, std::chrono::steady_clock::now() + 11min));
+      expect_empty();
+      assert(credit->ReserveTicket(third, n, false));
+      auto next = publish('5');
+      credit->Cancel(third);
+      assert(credit->Claim(next));
 
       request.pd_ticket = std::string(64, 'c');
+      assert(listener.ReserveTicket(request.pd_ticket, n, false));
       pd::Publish(cfg, request, *source, ConversationStateIO::HeadBytes(a), 4096, 48, logits);
       TestExpiredTicketLocalPrefill(listener, request);
       // Keep this admission independent of the immutable reader and base
@@ -265,6 +364,7 @@ int main() {
       auto disk = ListenForTest<pd::Receiver>(disk_rx, b, 4096, receive.bytes, receive.rows);
       disk_tx.port = disk_rx.port;
       request.pd_ticket.assign(64, 'e');
+      assert(disk->ReserveTicket(request.pd_ticket, n, false));
       pd::Publish(disk_tx, request, *source, ConversationStateIO::HeadBytes(a), 4096, 48, logits);
       TestExpiredTicketDiskStage(*disk, request);
     }
@@ -315,6 +415,7 @@ int main() {
     auto invalid = *source;
     invalid.resume.pending_tokens.push_back(1);
     Reject([&]{ pd::Publish(cfg,request,invalid,ConversationStateIO::HeadBytes(a),4096,48,logits); });
+    assert(spec_rx->ReserveTicket(request.pd_ticket, n, true));
     publish();
     auto refuse=[&]{
       try {spec_rx->Claim(request);assert(false);} catch(const RecoverableOpenError&){}

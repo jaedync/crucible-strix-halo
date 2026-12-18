@@ -92,7 +92,7 @@ inline void Publish(const Config& cfg, const ServeRequest& r, const Conversation
 
 struct Ready {
   std::shared_ptr<ConversationSnapshot> snapshot = std::make_shared<ConversationSnapshot>();
-  std::shared_ptr<std::vector<float>> logits = std::make_shared<std::vector<float>>(kVocab);
+  std::shared_ptr<std::vector<float>> logits;
   int greedy = -1, spec = 0, window = 0;
   StateTenant tenant{};
   std::vector<wire::Hash> hashes;
@@ -112,11 +112,11 @@ struct Ready {
     }
     return true;
   }
-  size_t Charge() const {
-    const size_t chunk = SnapshotChunkPool::kChunkBytes;
-    return ((snapshot->bytes.size()+chunk-1)/chunk)*chunk + logits->size()*sizeof(float)
-           + snapshot->hist.size()*sizeof(int);
+  static size_t Charge(size_t bytes, size_t rows) {
+    // Per-import metadata covers history, extent tables, block hashes and queue bookkeeping.
+    return Reserve::Round(bytes) + sizeof(float)*kVocab + rows*sizeof(int) + (64u << 10);
   }
+  size_t Charge() const { return Charge(snapshot->bytes.size(), snapshot->hist.size()); }
 };
 
 // Only the first complete block can start a reusable causal prefix. If it
@@ -142,12 +142,32 @@ class Receiver {
   std::condition_variable wake_;
   std::map<std::string,std::shared_ptr<Ready>> staged_;
   std::shared_ptr<Ready> base_;
-  std::weak_ptr<Ready> restoring_;  // claimed by the one device worker, no longer in staged_
+  // Keep one charge per allocation even when the prior base, transfer
+  // verifier and device worker all hold the same immutable state.
+  struct Credit {
+    std::weak_ptr<ConversationSnapshot> snapshot;
+    std::weak_ptr<std::vector<float>> logits;
+    size_t charge;
+  };
+  struct Promise { size_t charge; Clock::time_point expiry; };
+  std::map<std::string, Promise> promised_;
+  std::vector<Credit> credits_;
+  size_t peak_ = 0;
+  static constexpr auto lifetime = std::chrono::minutes(10);
+
+  size_t Used() {
+    size_t held = 0;
+    std::erase_if(credits_, [](const Credit& c) { return c.snapshot.expired() && c.logits.expired(); });
+    for (const auto& c : credits_)
+      held += c.snapshot.expired() ? sizeof(float)*kVocab : c.charge;
+    for (const auto& entry : promised_) held += entry.second.charge;
+    return held;
+  }
   std::map<std::string,Clock::time_point> seen_;
   std::unique_ptr<wire::Listener> listener_;
   std::jthread worker_, expiry_;
 
-  std::shared_ptr<Ready> Prepare(const std::vector<char>& h) {
+  std::shared_ptr<Ready> Prepare(const std::vector<char>& h, const std::string& ticket) {
     const char* p=h.data();
     size_t left=h.size();
     auto read=[&](void* dst,size_t n) {
@@ -172,7 +192,6 @@ class Receiver {
     item->window = window;
     s.resume.mpos = mpos;
     s.resume.have_carry = carry;
-    s.hist.resize(n);
     s.resume.length=n;
     s.resume.prompt_only=true;
     s.qsa_layout=layout_;
@@ -186,19 +205,29 @@ class Receiver {
     for (auto [index,slots]:s.qsa_layout)
       for (auto span:QsaSnapshotSpans(kv_,slots,index==kLayers?size_t(mpos):n,pool_)) total+=span.bytes;
     if (total>budget_ || left<sizeof(int)*n+8+item->tenant.size()) throw std::runtime_error("invalid PD length");
+    const auto need = Ready::Charge(total, n);
+    {
+      std::lock_guard lock(mutex_);
+      auto it = promised_.find(ticket);
+      if (it == promised_.end() || it->second.expiry <= Clock::now() || need > it->second.charge)
+        throw std::runtime_error("PD missing or insufficient credit");
+    }
+    // Never initialize the logits buffer under the device worker's lock.
+    item->logits = std::make_shared<std::vector<float>>(kVocab);
+    {
+      std::lock_guard lock(mutex_);
+      auto it = promised_.find(ticket);
+      if (it == promised_.end()) throw std::runtime_error("PD credit cancelled");
+      // Preserve the zero-byte promise as a cancellation token through commit.
+      credits_.push_back({item->snapshot, item->logits, need});
+      it->second.charge = 0;
+    }
+    s.hist.resize(n);
     std::memcpy(s.hist.data(),p+left-sizeof(int)*n,sizeof(int)*n);
     std::memcpy(item->tenant.data(),p+left-sizeof(int)*n-8-item->tenant.size(),item->tenant.size());
     ServeRequest req;
     req.ids=s.hist;
     req.tenant=item->tenant;
-    {
-      std::lock_guard lock(mutex_);
-      size_t held=base_?base_->Charge():0;
-      for (const auto& [k,v]:staged_) if (v!=base_) held+=v->Charge();
-      if (auto restoring=restoring_.lock(); restoring && restoring!=base_) held+=restoring->Charge();
-      if (held+Reserve::Round(total)+sizeof(float)*kVocab+n*sizeof(int)>budget_)
-        throw std::runtime_error("PD staging full");
-    }
     s.bytes=SnapshotBytes(total);
     if (Prefix(req,s,prefill_,identity_)!=std::string_view(p,left)) throw std::runtime_error("PD metadata mismatch");
     return item;
@@ -212,10 +241,9 @@ class Receiver {
         const auto stats=listener_->Receive([&](const std::string& id,const std::vector<char>& h) {
           if (!ParseTenantHex(id)) throw std::runtime_error("invalid PD ticket");
           ticket=id;
-          next=Prepare(h);
+          next=Prepare(h, ticket);
           {
             std::lock_guard lock(mutex_);
-            if (seen_.contains(ticket)) throw std::runtime_error("duplicate PD ticket");
             held=base_;
           }
           if (held && held->tenant == next->tenant &&
@@ -230,8 +258,9 @@ class Receiver {
           return Views(*next->snapshot,head_,*next->logits);
         },&base,[&](const wire::Stats& received) {
           next->hashes=received.hashes;
-          next->expiry=Clock::now()+std::chrono::seconds(60);
+          next->expiry = Clock::now() + lifetime;
           std::lock_guard lock(mutex_);
+          if (!promised_.erase(ticket)) throw std::runtime_error("PD credit cancelled");
           seen_.emplace(ticket,next->expiry);
           staged_.emplace(ticket,next);
           base_=next;
@@ -240,11 +269,21 @@ class Receiver {
                      next->snapshot->hist.size(),stats.wire_ms,stats.elapsed_ms);
       } catch (const std::exception& ex) {
         if (cancelled_) break;
+        if (!ticket.empty()) {
+          std::lock_guard lock(mutex_);
+          promised_.erase(ticket);
+        }
         std::fprintf(stderr,"pd_receive refused: %s\n",ex.what());
         // Back off on persistent accept failures, such as exhausted file descriptors.
         if (ticket.empty()) std::this_thread::sleep_for(std::chrono::milliseconds(10));
       }
     }
+  }
+  void Sweep(Clock::time_point now) {
+    std::erase_if(promised_, [&](const auto& x) { return x.second.expiry <= now; });
+    std::erase_if(staged_, [&](const auto& x) { return x.second->expiry <= now; });
+    std::erase_if(seen_, [&](const auto& x) { return x.second <= now; });
+    if (base_ && base_->expiry <= now) base_.reset();
   }
  public:
   Receiver(Config cfg, const SequenceState& seq,int prefill,size_t budget, size_t rows = SIZE_MAX)
@@ -258,15 +297,63 @@ class Receiver {
       std::unique_lock lock(mutex_);
       while (!stop.stop_requested() && !cancelled_) {
         wake_.wait_for(lock,std::chrono::seconds(1));
-        auto now=Clock::now();
-        std::erase_if(staged_,[&](const auto& x){ return x.second->expiry<=now; });
-        std::erase_if(seen_,[&](const auto& x){ return x.second<=now; });
-        if (base_ && base_->expiry<=now) base_.reset();
+        Sweep(Clock::now());
       }
     });
     worker_=std::jthread([this]{Loop();});
   }
   ~Receiver() { cancelled_=true; wake_.notify_all(); }
+  void Expire(Clock::time_point now) {
+    std::lock_guard lock(mutex_);
+    Sweep(now);
+  }
+  size_t HeldBytes() {
+    std::lock_guard lock(mutex_);
+    return Used();
+  }
+  // Called by the decoder command worker before any producer work.
+  // The configured MTP capacity is an upper bound on the actual warm rows.
+  bool ReserveTicket(const std::string& ticket, size_t rows, bool mtp, Clock::time_point now = Clock::now()) {
+    if (!rows || rows > size_t(capacity_) || (mtp && !mtp_) || !ParseTenantHex(ticket))
+      throw std::invalid_argument("PD reservation exceeds receiver limits");
+    size_t total = head_ + ConversationStateIO::kTailBytes;
+    const auto add = [&](int slots, size_t count) {
+      for (auto span : QsaSnapshotSpans(kv_, slots, count, pool_)) total += span.bytes;
+    };
+    for (auto [index, slots] : layout_) {
+      if (index != kLayers) add(slots, rows);
+    }
+    if (mtp && rows > 1) add(mtp_slots_, std::min(rows - 1, size_t(mtp_capacity_)));
+    const size_t cost = Ready::Charge(total, rows);
+    std::lock_guard lock(mutex_);
+    if (cost > budget_ || seen_.contains(ticket) || promised_.contains(ticket))
+      throw std::invalid_argument("PD reservation exceeds receiver limits");
+    auto held = Used();
+    if (cost > budget_ - held) {
+      // Preserve the delta base if dropping it would still leave us short.
+      if (!base_ || base_.use_count() != 1 || base_->snapshot.use_count() != 1) return false;
+      size_t freed = base_->Charge();
+      if (base_->logits.use_count() != 1) freed -= sizeof(float) * kVocab;
+      if (cost > budget_ - held + freed) return false;
+      base_.reset();
+      held = Used();
+      if (cost > budget_ - held) return false;
+    }
+    promised_.emplace(ticket, Promise{cost, now + lifetime});
+    peak_ = std::max(peak_, held + cost);
+    std::fprintf(stderr, "pd_credit rows=%zu bytes=%zu held=%zu peak=%zu budget=%zu\n",
+                 rows, cost, held + cost, peak_, budget_);
+    return true;
+  }
+  void Cancel(const std::string& ticket) {
+    std::lock_guard lock(mutex_);
+    promised_.erase(ticket);
+    auto it = staged_.find(ticket);
+    if (it == staged_.end()) return;
+    if (base_ == it->second) base_.reset();
+    staged_.erase(it);
+    seen_.erase(ticket);
+  }
   // Stage must not consume a valid claim, or disclose a local cache hit
   // for a mismatched or previously claimed ticket. Open validates it again.
   bool SkipStage(const ServeRequest& r, bool front, Clock::time_point now = Clock::now()) {
@@ -292,6 +379,7 @@ class Receiver {
       return {};
     }
     if (it->second->expiry <= now) {
+      if (base_ == it->second) base_.reset();
       staged_.erase(it);
       return {};
     }
@@ -299,7 +387,9 @@ class Receiver {
       throw RecoverableOpenError("PD ticket missing or wrong prompt");
     auto item=std::move(it->second);
     staged_.erase(it);
-    restoring_=item;
+    // A consumed base is useful for deltas but must not be pinned for
+    // the whole waiting lifetime. The replay guard retains its deadline.
+    item->expiry = std::min(item->expiry, now + std::chrono::seconds(60));
     return item;
   }
 };

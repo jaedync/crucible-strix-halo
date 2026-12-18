@@ -44,3 +44,32 @@ fn stale_hint_retry_restages_disk_prefix_before_reopen() {
         assert!(s.batch.waiting.is_empty() && s.batch.pd_retries.is_empty());
     }
 }
+
+#[test]
+fn abandoned_retry_never_reopens_or_stages_a_local_prompt() {
+    use crate::sched::testkit::{job, scripted};
+
+    for shutdown in [false, true] {
+        let mut s = scripted();
+        s.batch.state_disk = true;
+        s.batch.stage_min_tokens = 3;
+        s.batch.free_contexts.push(128);
+        let job = job(r#"{"ids":[1,2,3],"cache_control":"auto","max_tokens":8}"#);
+        s.batch.shared.add_pending(job.ids_len());
+        s.batch.waiting.push_back(job.clone());
+        let (tx, rx) = mpsc::channel();
+        s.batch.pd_retries.insert(job.key(), PdRetry::Preparing(rx));
+        if shutdown {
+            s.batch.shared.closed.set();
+        } else {
+            job.cancel_job();
+        }
+        // The retry thread converted a failed lease attachment into None.
+        assert!(tx.send(None).is_ok());
+        s.batch.stage_stub = Some(Box::new(|_, _, _, _| panic!("abandoned disk read")));
+        s.batch.open_stub = Some(Box::new(|_, _| panic!("abandoned local prefill")));
+        assert!(s.batch.admit().unwrap());
+        assert_eq!(s.batch.shared.pending_tokens(), 0);
+        assert!(s.batch.waiting.is_empty() && s.batch.pd_retries.is_empty());
+    }
+}

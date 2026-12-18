@@ -303,7 +303,121 @@ struct Queue {
     tickets: VecDeque<u64>,
     retry_after: Option<Instant>,
     draining_until: Option<Instant>,
+    control: VecDeque<Control>,
+    // Track granted leases before HTTP publication and before a stale retry
+    // reaches the worker. The permit serializes transfers through READY.
+    grants: Vec<(String, i64)>,
 }
+// The existing FIFO permit admits only one capacity waiter. Its HTTP
+// thread waits for room while the decoder worker continues normal steps.
+pub(super) enum Control {
+    Reserve {
+        ticket: String,
+        rows: usize,
+        mtp: bool,
+        local_need: Option<i64>,
+        reply: std::sync::mpsc::SyncSender<Option<bool>>,
+    },
+    Cancel(String),
+}
+
+pub(super) struct Lease {
+    admission: Arc<Admission>,
+    ticket: String,
+    outstanding: bool,
+}
+impl Lease {
+    fn new(gate: &Arc<Admission>, ticket: String) -> Self {
+        Self { admission: gate.clone(), ticket, outstanding: false }
+    }
+    fn wait(
+        &mut self,
+        rows: usize,
+        mtp: bool,
+        max_tokens: i64,
+        until: Instant,
+        gone: &mut dyn FnMut() -> bool,
+    ) -> io::Result<()> {
+        use std::sync::mpsc::{sync_channel, RecvTimeoutError};
+        let start = Instant::now();
+        let need = rows as i64 + max_tokens - 1;
+        let mut polls = 0usize;
+        let result: io::Result<()> = (|| loop {
+            remaining(until, gone)?;
+            let (reply, rx) = sync_channel(1);
+            {
+                let mut queue = lock(&self.admission.queue);
+                if queue.control.len() >= super::batch::WAITING_LIMIT {
+                    return Err(io::ErrorKind::WouldBlock.into());
+                }
+                polls += 1;
+                self.outstanding = true;
+                queue.control.push_back(Control::Reserve {
+                    ticket: self.ticket.clone(),
+                    rows,
+                    mtp,
+                    local_need: (polls > 1).then_some(need),
+                    reply,
+                });
+            }
+            loop {
+                match rx.recv_timeout(remaining(until, gone)?.min(POLL)) {
+                    Ok(Some(true)) => {
+                        lock(&self.admission.queue).grants.push((self.ticket.clone(), need));
+                        return Ok(());
+                    }
+                    Ok(None) => {
+                        self.outstanding = false;
+                        return Err(bad("PD reservation refused"));
+                    }
+                    Ok(Some(false)) => {
+                        self.outstanding = false;
+                        break;
+                    }
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => return Err(broken()),
+                }
+            }
+            std::thread::sleep(remaining(until, gone)?.min(Duration::from_millis(50)));
+        })();
+        if polls > 1 || result.is_err() {
+            let outcome = match &result {
+                Ok(()) => "granted",
+                Err(e) if e.kind() == io::ErrorKind::TimedOut => "timeout",
+                Err(e) if e.kind() == io::ErrorKind::ConnectionAborted => "cancelled",
+                Err(_) => "refused",
+            };
+            eprintln!(
+                "pd_capacity_wait rows={rows} polls={polls} ms={:.3} outcome={outcome}",
+                start.elapsed().as_secs_f64() * 1000.
+            );
+        }
+        result
+    }
+
+    fn attach(self, job: &SchedJob, gone: &mut dyn FnMut() -> bool) -> SchedResult<()> {
+        let mut slot = lock(&job.pd_lease);
+        if job.is_cancelled() || gone() {
+            return Err(io::Error::from(io::ErrorKind::BrokenPipe).into());
+        }
+        *slot = Some(Box::new(self));
+        Ok(())
+    }
+
+    pub(super) fn claim(mut self) {
+        self.outstanding = false;
+    }
+}
+impl Drop for Lease {
+    fn drop(&mut self) {
+        let mut queue = lock(&self.admission.queue);
+        queue.grants.retain(|(ticket, _)| ticket != &self.ticket);
+        if self.outstanding {
+            queue.control.push_back(Control::Cancel(std::mem::take(&mut self.ticket)));
+        }
+    }
+}
+
 struct Permit<'a> {
     gate: &'a Admission,
     ticket: u64,
@@ -357,6 +471,7 @@ fn remote_until(payload: &[u8], config: &Config, until: Instant, gone: &mut dyn 
     submit_until(payload, config, until, Execution::for_rows(config.limit), gone)
 }
 
+#[cfg(test)]
 fn submit_until(
     payload: &[u8],
     config: &Config,
@@ -364,7 +479,20 @@ fn submit_until(
     budget: Execution,
     gone: &mut dyn FnMut() -> bool,
 ) -> io::Result<()> {
+    submit_reserved(payload, config, until, budget, gone, |_| Ok(()))
+}
+
+fn submit_reserved(
+    payload: &[u8],
+    config: &Config,
+    until: Instant,
+    budget: Execution,
+    gone: &mut dyn FnMut() -> bool,
+    reserve: impl FnOnce(&mut dyn FnMut() -> bool) -> io::Result<()>,
+) -> io::Result<()> {
     let _permit = config.admission.enter(until, gone)?;
+    reserve(gone)?;
+    remaining(until, gone)?;
     let now = Instant::now();
     let draining = lock(&config.admission.queue).draining_until.take().filter(|t| *t > now);
     let handshake = draining.unwrap_or(now) + HANDSHAKE;
@@ -546,6 +674,14 @@ fn prepare_source(fields: &crucible_chat::Dict, ids: &[i64], spec: i64) -> (Payl
 }
 
 impl Router {
+    pub(super) fn earlier_grant_fits(&self, fits: impl Fn(i64) -> bool) -> bool {
+        self.config.as_ref().is_some_and(|cfg| lock(&cfg.admission.queue).grants.iter().any(|(_, need)| fits(*need)))
+    }
+
+    pub(super) fn control(&self) -> Option<Control> {
+        lock(&self.config.as_ref()?.admission.queue).control.pop_front()
+    }
+
     pub(super) fn from_options(options: &mut Vec<String>) -> io::Result<Option<Box<Self>>> {
         let Some(config) = parse_options(options, false)? else { return Ok(None) };
         let mtp = config.mtp;
@@ -607,7 +743,7 @@ impl Router {
             }
             return Ok(());
         }
-        if let Some(prepared) = config.prepare_job(&job.payload, ids, r.spec, new, gone)? {
+        if let Some(prepared) = config.prepare_job(job, ids, r.spec, new, gone)? {
             Arc::get_mut(job).ok_or_else(invalid)?.payload = prepared;
         }
         Ok(())
@@ -639,14 +775,14 @@ impl Miss {
         let payload = &self.job.payload;
         let ids = payload.prompt.as_ref().ok_or_else(invalid)?.ids();
         eprintln!("pd_route stale rows={} new={}", ids.len(), self.new);
-        self.config.prepare_job(payload, ids, self.spec, self.new, gone)
+        self.config.prepare_job(&self.job, ids, self.spec, self.new, gone)
     }
 }
 
 impl Config {
     fn prepare_job(
         &self,
-        payload: &Payload,
+        job: &SchedJob,
         ids: &[i64],
         spec: i64,
         new: usize,
@@ -657,7 +793,8 @@ impl Config {
         }
         let start = Instant::now();
         // Keep the original job intact until the producer acknowledges verified staging.
-        let mut fields = payload.fields.clone();
+        let mut fields = job.payload.fields.clone();
+        let mut lease = None;
         let prepared = random().and_then(|nonce| {
             let ticket = nonce.iter().map(|v| format!("{v:02x}")).collect::<String>();
             fields.insert("pd_ticket".into(), Value::str(&ticket));
@@ -666,11 +803,18 @@ impl Config {
                 return Err(invalid());
             }
             let line = p.prompt.as_ref().ok_or_else(invalid)?.line();
-            submit_until(line.as_bytes(), self, start + QUEUE_WAIT, Execution::for_rows(ids.len()), gone)
+            let until = start + QUEUE_WAIT;
+            submit_reserved(line.as_bytes(), self, until, Execution::for_rows(ids.len()), gone, |gone| {
+                let mut credit = Lease::new(&self.admission, ticket);
+                credit.wait(ids.len(), spec > 0, job.max_tokens(), until, gone)?;
+                lease = Some(credit);
+                Ok(())
+            })
         });
         if !use_remote(prepared, gone)? {
             return Ok(None);
         }
+        lease.ok_or_else(invalid)?.attach(job, gone)?;
         fields.insert("cache_control".into(), Value::str("refresh"));
         eprintln!(
             "pd_route remote rows={} new={new} elapsed_ms={:.3} spec={spec}",
@@ -1720,6 +1864,282 @@ echo '{"event":"batch_end","op":"close"}'
         assert!(validate_payload(&text.replace("aaaa", "????"), false).is_err());
     }
     #[test]
+    fn capacity_error_is_request_local_and_drains_its_boundary() {
+        use super::super::testkit::{scripted, v};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let cfg = loopback_config(&listener);
+        let mut s = scripted();
+        Arc::get_mut(&mut s.batch.shared).unwrap().pd =
+            Some(Box::new(Router { config: Some(cfg.clone()), ..Router::default() }));
+        for accepted in [None, Some(true)] {
+            let (reply, rx) = std::sync::mpsc::sync_channel(1);
+            lock(&cfg.admission.queue).control.push_back(Control::Reserve {
+                ticket: "a".repeat(64),
+                rows: 3,
+                mtp: false,
+                local_need: None,
+                reply,
+            });
+            let event = if accepted.is_none() {
+                v(r#"{"event":"error","recoverable":true,"error":"PD reservation exceeds receiver limits"}"#)
+            } else {
+                v(r#"{"event":"pd_capacity","accepted":true}"#)
+            };
+            s.link.push([event, v(r#"{"event":"batch_end","op":"pd_reserve"}"#)]);
+            s.batch.work_once().unwrap();
+            assert_eq!(rx.try_recv().unwrap(), accepted);
+        }
+    }
+
+    #[test]
+    fn capacity_lease_release_and_local_recompute_are_visible() {
+        use super::super::testkit::{job, scripted, v};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let cfg = loopback_config(&listener);
+        let mut s = scripted();
+        Arc::get_mut(&mut s.batch.shared).unwrap().pd =
+            Some(Box::new(Router { config: Some(cfg.clone()), ..Router::default() }));
+        let lease = || Lease { admission: cfg.admission.clone(), ticket: "b".repeat(64), outstanding: true };
+        let queued = job(r#"{"ids":[1,2,3],"spec":0,"max_tokens":2}"#);
+        queued.cancel_job();
+        assert!(lease().attach(&queued, &mut || false).is_err());
+        assert!(lock(&queued.pd_lease).is_none());
+        assert!(lease().attach(&job(r#"{"ids":[1]}"#), &mut || true).is_err());
+        let waiting = job(r#"{"ids":[1,2,3],"spec":0,"max_tokens":2}"#);
+        lease().attach(&waiting, &mut || false).unwrap();
+        s.batch.shared.add_pending(3);
+        s.batch.waiting.push_back(waiting.clone());
+        waiting.cancel_job();
+        assert!(s.batch.sweep_cancelled());
+        assert!(lock(&waiting.pd_lease).is_none());
+        for _ in 0..3 {
+            assert!(matches!(lock(&cfg.admission.queue).control.pop_front(), Some(Control::Cancel(_))));
+        }
+        let live = job(r#"{"ids":[1,2,3],"spec":0,"max_tokens":2}"#);
+        lease().attach(&live, &mut || false).unwrap();
+        s.batch.free_contexts.push(128);
+        s.link.push([
+            v(r#"{"event":"opened","request_id":1,"slot_generation":1,"slot_context":128,"cached_tokens":0}"#),
+            v(r#"{"event":"batch_end","op":"open"}"#),
+        ]);
+        s.batch.open(&live, 128).unwrap();
+        assert!(lock(&live.pd_lease).is_none());
+        assert!(lock(&cfg.admission.queue).control.is_empty());
+        assert!(s.sink.lines().iter().any(|l| l.contains("pd_duplicate rows=3 cached=0")));
+    }
+
+    #[test]
+    fn capacity_shutdown_during_busy_wait_never_cancels_refused_credit() {
+        let admission = Arc::new(Admission::default());
+        let mut lease = Lease::new(&admission, "c".repeat(64));
+        let mut refused = false;
+        let gone = &mut || {
+            if refused {
+                return true;
+            }
+            if let Some(Control::Reserve { reply, .. }) = lock(&admission.queue).control.pop_front() {
+                reply.send(Some(false)).unwrap();
+                refused = true;
+            }
+            false
+        };
+        let err = lease.wait(3, false, 2, Instant::now() + Duration::from_secs(2), gone).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionAborted);
+        drop(lease);
+        assert!(lock(&admission.queue).control.is_empty());
+    }
+
+    #[test]
+    fn capacity_local_fallback_respects_short_slots_and_both_kinds_of_ready_ticket() {
+        use super::super::testkit::{job, scripted, v};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let cfg = loopback_config(&listener);
+        let mut s = scripted();
+        Arc::get_mut(&mut s.batch.shared).unwrap().pd =
+            Some(Box::new(Router { config: Some(cfg.clone()), ..Router::default() }));
+        // Direct submissions have a ticket in the original payload. A stale
+        // retry keeps the ticket only on its lease until admission.
+        let ready = |name: &str, turn: &SchedJob| {
+            let mut lease = Lease::new(&cfg.admission, name.repeat(64));
+            lease
+                .wait(3, false, turn.max_tokens(), Instant::now() + Duration::from_secs(2), &mut || {
+                    if let Some(Control::Reserve { reply, .. }) = lock(&cfg.admission.queue).control.pop_front() {
+                        reply.send(Some(true)).unwrap();
+                    }
+                    false
+                })
+                .unwrap();
+            lease.attach(turn, &mut || false).unwrap();
+        };
+        let full = |s: &mut super::super::testkit::Scripted, need| {
+            let (reply, rx) = std::sync::mpsc::sync_channel(1);
+            lock(&cfg.admission.queue).control.push_back(Control::Reserve {
+                ticket: "c".repeat(64),
+                rows: 3,
+                mtp: false,
+                local_need: need,
+                reply,
+            });
+            s.link.push([
+                v(r#"{"event":"pd_capacity","accepted":false}"#),
+                v(r#"{"event":"batch_end","op":"pd_reserve"}"#),
+            ]);
+            s.batch.work_once().unwrap();
+            rx.try_recv().unwrap()
+        };
+        assert_eq!(full(&mut s, Some(4)), Some(false)); // every slot busy
+        s.batch.free_contexts.push(4);
+        assert_eq!(full(&mut s, None), Some(false)); // never bypass the first probe
+        assert_eq!(full(&mut s, Some(5)), Some(false)); // insufficient output room
+        let long = job(r#"{"ids":[1,2,3],"max_tokens":3,"pd_ticket":"large"}"#);
+        ready("a", &long);
+        assert_eq!(full(&mut s, Some(4)), None); // the free short slot cannot hold the earlier turn
+        for direct in [true, false] {
+            let prior = if direct {
+                job(r#"{"ids":[1,2,3],"max_tokens":2,"pd_ticket":"ready"}"#)
+            } else {
+                job(r#"{"ids":[1,2,3],"max_tokens":2}"#)
+            };
+            ready("b", &prior);
+            assert_eq!(full(&mut s, Some(4)), Some(false));
+            lock(&prior.pd_lease).take().unwrap().claim();
+            assert_eq!(full(&mut s, Some(4)), None);
+        }
+        assert!(lock(&cfg.admission.queue).retry_after.is_none());
+        assert!(lock(&cfg.admission.queue).control.is_empty());
+    }
+
+    #[test]
+    fn capacity_local_decision_releases_fifo_and_checks_disconnect_and_shutdown() {
+        use super::super::testkit::{job, scripted, v};
+        for stop in ["live", "cancel", "shutdown"] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let cfg = loopback_config(&listener);
+            let mut s = scripted();
+            s.batch.free_contexts.push(4);
+            Arc::get_mut(&mut s.batch.shared).unwrap().pd =
+                Some(Box::new(Router { config: Some(cfg.clone()), ..Router::default() }));
+            let shared = s.batch.shared.clone();
+            let turn = job(r#"{"ids":[1,2,3],"spec":0,"max_tokens":2}"#);
+            let deciding_seen = std::sync::atomic::AtomicBool::new(false);
+            std::thread::scope(|scope| {
+                let submit = scope.spawn(|| {
+                    let start = Instant::now();
+                    cfg.prepare_job(&turn, &[1, 2, 3], 0, 3, &mut || {
+                        let deciding = lock(&cfg.admission.queue)
+                            .control
+                            .iter()
+                            .any(|msg| matches!(msg, Control::Reserve { local_need: Some(_), .. }));
+                        if deciding {
+                            if stop == "cancel" {
+                                turn.cancel_job();
+                            }
+                            if stop == "shutdown" {
+                                shared.closed.set();
+                            }
+                            deciding_seen.store(true, std::sync::atomic::Ordering::Release);
+                        }
+                        turn.is_cancelled() || shared.closed.is_set() || start.elapsed() > Duration::from_secs(3)
+                    })
+                });
+                let until = Instant::now() + Duration::from_secs(2);
+                for round in 0..2 {
+                    while lock(&cfg.admission.queue).control.is_empty()
+                        || (round == 1 && !deciding_seen.load(std::sync::atomic::Ordering::Acquire))
+                    {
+                        assert!(Instant::now() < until);
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    s.link.push([
+                        v(r#"{"event":"pd_capacity","accepted":false}"#),
+                        v(r#"{"event":"batch_end","op":"pd_reserve"}"#),
+                    ]);
+                    s.batch.work_once().unwrap();
+                }
+                let result = submit.join().unwrap();
+                if stop == "live" {
+                    assert!(result.unwrap().is_none());
+                } else {
+                    assert!(result.is_err());
+                }
+            });
+            assert_eq!(listener.accept().unwrap_err().kind(), io::ErrorKind::WouldBlock);
+            assert!(lock(&turn.pd_lease).is_none());
+            let queue = lock(&cfg.admission.queue);
+            assert!(queue.retry_after.is_none() && queue.tickets.is_empty());
+        }
+    }
+
+    #[test]
+    fn decoder_capacity_waits_before_connect_and_cancels_abandoned_ticket() {
+        use super::super::testkit::{scripted, v};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let config = loopback_config(&listener);
+        let mut s = scripted();
+        // Staging bytes and execution slots are independent. A submitted
+        // request waiting on a full receiver does not occupy this free slot.
+        s.batch.free_contexts.push(128);
+        Arc::get_mut(&mut s.batch.shared).unwrap().pd =
+            Some(Box::new(Router { config: Some(config.clone()), ..Router::default() }));
+        let job = super::super::testkit::job(r#"{"ids":[1,2,3],"max_tokens":2,"spec":0}"#);
+        std::thread::scope(|scope| {
+            let pending = scope.spawn(|| {
+                let start = Instant::now();
+                config.prepare_job(&job, &[1, 2, 3], 0, 3, &mut || start.elapsed() > Duration::from_secs(5))
+            });
+            for accepted in [false, true] {
+                s.link.push([
+                    Value::Dict(crate::dict! {"event"=>"pd_capacity", "accepted"=>accepted}),
+                    v(r#"{"event":"batch_end","op":"pd_reserve"}"#),
+                ]);
+                let n = s.link.ops().len();
+                let until = Instant::now() + Duration::from_secs(2);
+                while s.link.ops().len() == n {
+                    assert!(Instant::now() < until);
+                    s.batch.work_once().unwrap();
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                if !accepted {
+                    assert_eq!(listener.accept().unwrap_err().kind(), io::ErrorKind::WouldBlock);
+                    assert!(!pending.is_finished());
+                    assert_eq!(s.batch.free_contexts, [128]);
+                    assert!(s.batch.waiting.is_empty());
+                    // The submitter still holds its FIFO permit for another
+                    // capacity check. Other local work can use the slot.
+                    let local = super::super::testkit::job(r#"{"ids":[4],"max_tokens":1}"#);
+                    s.batch.shared.add_pending(local.ids_len());
+                    s.batch.waiting.push_back(local);
+                    s.batch.open_stub = Some(Box::new(|_, slot| {
+                        assert_eq!(slot, 128);
+                        true
+                    }));
+                    assert!(s.batch.admit().unwrap());
+                    assert!(s.batch.waiting.is_empty());
+                }
+            }
+            let until = Instant::now() + Duration::from_secs(2);
+            loop {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        drop(stream);
+                        break;
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock && Instant::now() < until => {
+                        std::thread::sleep(Duration::from_millis(1))
+                    }
+                    Err(e) => panic!("producer did not receive admitted request: {e}"),
+                }
+            }
+            assert!(pending.join().unwrap().unwrap().is_none());
+        });
+        s.link.push([v(r#"{"event":"batch_end","op":"pd_cancel"}"#)]);
+        s.batch.work_once().unwrap();
+        assert_eq!(s.link.ops(), ["pd_reserve", "pd_reserve", "pd_cancel"]);
+    }
+
+    #[test]
     fn stale_prefix_admission_rechecks_actual_rows_and_keeps_original_for_fallback() {
         use std::sync::atomic::Ordering;
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1753,12 +2173,27 @@ echo '{"event":"batch_end","op":"close"}'
             .as_slice();
             prepare(&mut stream, &key, false, 6, &mut Vec::new(), &mut events).unwrap();
         });
-        let ready = router.prepare_miss(&job, 1).unwrap().run(&mut || false).unwrap().unwrap();
+        let run = || {
+            std::thread::scope(|scope| {
+                let pending = scope.spawn(|| router.prepare_miss(&job, 1).unwrap().run(&mut || false));
+                let until = Instant::now() + Duration::from_secs(3);
+                loop {
+                    if let Some(Control::Reserve { reply, .. }) = router.control() {
+                        reply.send(Some(true)).unwrap();
+                        break;
+                    }
+                    assert!(Instant::now() < until);
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                pending.join().unwrap().unwrap()
+            })
+        };
+        let ready = run().unwrap();
         producer.join().unwrap();
         assert_eq!(ready.prompt.as_ref().unwrap().ids(), &ids);
         assert_eq!(ready.fields["cache_control"].as_str(), Some("refresh"));
         assert!(ready.fields.contains_key("pd_ticket"));
-        assert!(router.prepare_miss(&job, 0).unwrap().run(&mut || false).unwrap().is_none());
+        assert!(run().is_none());
         assert!(!job.payload.fields.contains_key("pd_ticket"));
         assert_eq!(job.payload.fields["cache_control"].as_str(), Some("auto"));
 

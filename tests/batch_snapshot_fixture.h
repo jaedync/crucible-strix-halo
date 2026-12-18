@@ -10,6 +10,7 @@
 #include <array>
 #include <cassert>
 #include <cstring>
+#include <functional>
 #include <cstdlib>
 #include <cstdint>
 #include <map>
@@ -37,7 +38,10 @@ bool IsPinned(const void* p, size_t n) {
     if (address >= base && address - base <= bytes && n <= bytes - (address - base)) return true;
   return false;
 }
+// One-shot receipt barrier, installed only while a loopback sender is running.
+std::atomic<std::function<void()>*> before_pin{nullptr};
 template<class T> int hipHostMalloc(T** out, size_t n) {
+  if (auto* hook = before_pin.exchange(nullptr)) (*hook)();
   if (fail_pinned_allocation) return 1;
   *out = static_cast<T*>(std::malloc(n));
   if (!*out) return 1;

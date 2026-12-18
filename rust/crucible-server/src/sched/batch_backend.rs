@@ -707,6 +707,9 @@ fn batch_submit_checked(
     let mut job = build_job(shared, ids, &request, options)?;
     if let Some(router) = &shared.pd {
         router.dispatch(&mut job, ids, &request, options, &mut || shared.closed.is_set() || gone())?;
+        if job.payload.fields.contains_key("pd_ticket") && (shared.closed.is_set() || gone()) {
+            return Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe).into());
+        }
     }
     enqueue(shared, &job, Some(reservation))?;
     shared.work_ready.set();

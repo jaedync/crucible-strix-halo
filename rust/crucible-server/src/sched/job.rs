@@ -34,6 +34,7 @@ pub struct SchedJob {
     session_key: AtomicU64,
     /// Nonzero only for a warm estimate that can be corrected once at open.
     pub(super) pd_threshold: AtomicUsize,
+    pub(super) pd_lease: Mutex<Option<Box<super::pd::Lease>>>,
 }
 
 /// Options of a new job (the dataclass fields that a caller sets).
@@ -86,6 +87,7 @@ impl SchedJob {
             tool_match: Mutex::new(0),
             session_key: AtomicU64::new(0),
             pd_threshold: AtomicUsize::new(0),
+            pd_lease: Mutex::new(None),
         });
         if let Some(first) = &job.after {
             *lock(&first.successor) = Some(Arc::downgrade(&job));
