@@ -322,11 +322,14 @@ class NemoServe final : public ServeBackend {
     session_ = engine_->CreateSession(settings.session);
     if (!session_ || session_->Poisoned()) throw Failure(CRUCIBLE_E_ENGINE, "NemoChonk session did not start");
     const auto si = session_->Info();
+    const int full_rows = si.full_pass_rows ? si.full_pass_rows : si.pass_rows;
     if (si.slots != settings.session.slots || si.context != info_.context || si.pass_rows < kGrid ||
-        si.pass_rows > (si.slots==1 ? nemochonk::kPromptRows : 2048) || si.pass_rows % kGrid != 0)
+        si.pass_rows > (si.slots==1 ? nemochonk::kPromptRows : 2048) || si.pass_rows % kGrid != 0 ||
+        full_rows < si.pass_rows || full_rows > nemochonk::kPromptRows || full_rows % kGrid != 0)
       throw Failure(CRUCIBLE_E_ENGINE, "invalid NemoChonk slot layout");
     capacity_ = si.slots;
     pass_rows_ = si.pass_rows;
+    full_pass_rows_ = full_rows;
     sink_(NemoReady(info_, si));
   }
 
@@ -429,6 +432,13 @@ class NemoServe final : public ServeBackend {
     sink_(EventLine(e, info_.context));
   }
 
+  bool HasActiveDecoder(uint64_t exclude_id) const {
+    for (const auto& [id, slot] : slots_) {
+      if (id != exclude_id && slot.generated > 0) return true;
+    }
+    return false;
+  }
+
   Slot& Active(uint64_t id, bool prefill) {
     auto it = slots_.find(id);
     if (it == slots_.end()) throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "no active request with that ID");
@@ -519,6 +529,7 @@ class NemoServe final : public ServeBackend {
     else if (cmd.op == "verify_step") return Publish(cmd.ids, session_->VerifyStep(cmd.ids), true);
     else {
       auto& slot = Active(cmd.id, true);
+      const size_t chunk_rows = (!cmd.ids.empty() || HasActiveDecoder(cmd.id)) ? pass_rows_ : full_pass_rows_;
       PartCallback part;
       if (!cmd.ids.empty()) part = [&](const Events& events) {
         const auto verified = Publish(cmd.ids, events, true);
@@ -526,10 +537,10 @@ class NemoServe final : public ServeBackend {
       };
       const auto events = session_->Prefill(cmd.id, cmd.ids, cmd.every, part);
       CheckSession();
-      const bool partial = slot.prompt - slot.cursor > pass_rows_;
+      const bool partial = slot.prompt - slot.cursor > chunk_rows;
       if (events.empty()) {
         if (!partial) throw Failure(CRUCIBLE_E_ENGINE, "NemoChonk omitted a token or completion");
-        slot.cursor += pass_rows_;
+        slot.cursor += chunk_rows;
         cursor = slot.cursor;
         return std::nullopt;
       }
@@ -546,7 +557,7 @@ class NemoServe final : public ServeBackend {
   std::unique_ptr<EngineBackend> engine_;
   std::unique_ptr<SessionBackend> session_;
   EngineInfo info_;
-  size_t capacity_, pass_rows_;
+  size_t capacity_, pass_rows_, full_pass_rows_;
   bool no_mtp_;
   std::map<uint64_t, Slot> slots_;
   std::optional<int> exit_;

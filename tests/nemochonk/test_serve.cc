@@ -58,7 +58,7 @@ struct Mock {
   bool poisoned = false;
   int loads = 0, opens = 0, closes = 0, settles = 0, prefills = 0, steps = 0;
   uint64_t generation = 0, stale_id = 0;
-  int batches = 0, draft_depth = 3, extra_leaves = 0;
+  int batches = 0, draft_depth = 3, extra_leaves = 0, full_pass_rows = 0;
   bool omit_last = false, early_token = false;
 };
 // Each Rust integration test runs the plugin on a dedicated owner thread.
@@ -68,7 +68,9 @@ class Session final : public SessionBackend {
  public:
   SessionInfo Info() const override {
     const int rows=mock.config.slots==1 && mock.load.context==(1<<20) ? 4096 : 256;
-    return {mock.config.slots, mock.load.context, mock.load.context > 256 ? rows : 16};
+    const int pass = mock.load.context > 256 ? rows : 16;
+    const int full = mock.full_pass_rows ? mock.full_pass_rows : pass;
+    return {mock.config.slots, mock.load.context, pass, full};
   }
   bool Poisoned() const override { return mock.poisoned; }
   Events Open(uint64_t id, const OpenRequest& request) override {
@@ -86,6 +88,12 @@ class Session final : public SessionBackend {
   Events Prefill(uint64_t id, const std::vector<uint64_t>& decoders, int every, const PartCallback& part) override {
     auto& slot = mock.active.at(id);
     CHECK(!slot.generated && (decoders.empty() ? !part : every > 0 && part));
+    const auto info = Info();
+    bool contended = !decoders.empty();
+    for (const auto& [other_id, other] : mock.active) {
+      if (other_id != id && other.generated > 0) contended = true;
+    }
+    const int chunk = contended ? info.pass_rows : info.full_pass_rows;
     ++mock.prefills;
     if (!decoders.empty()) part(VerifyStep(decoders));
     if (mock.prefill_error) {
@@ -94,7 +102,7 @@ class Session final : public SessionBackend {
       mock.active.erase(id);
       return {error};
     }
-    slot.cursor += Info().pass_rows;
+    slot.cursor += chunk;
     if (!mock.early_token && slot.cursor < slot.request.ids.size()) return {};
     return Generate(id, {1});
   }
@@ -418,6 +426,41 @@ void MultiSlot() {
   CHECK(t.serve->Finish() == 0 && mock.closes == 3 && mock.active.empty());
 }
 
+void UncontendedMultiSlotPrefill() {
+  mock = {};
+  mock.full_pass_rows = 4096;
+  std::vector<Object> lines;
+  auto serve = StartServeBackend({"model", {"--streams", "4", "--ctx", "8192", "--prefill", "16"}}, [&](auto line) {
+    lines.push_back(Fields(line));
+  });
+  CHECK(lines.size() == 1 && lines[0].at("prefill_rows") == "256" && lines[0].at("prefill_batch_rows") == "256");
+  auto send = [&](std::string_view line, std::string_view op) {
+    lines.clear();
+    CHECK(!serve->Command(line));
+    CHECK(!lines.empty() && lines.back().at("event") == "\"batch_end\"" && lines.back().at("op") == "\"" + std::string(op) + "\"");
+  };
+  // 1. Multi-slot with no active decoders advances by full_pass_rows (4096).
+  std::string big = R"({"op":"open","request_id":1,"request":{"ids":[7)";
+  for (int i = 1; i < 4200; ++i) big += ",7";
+  send(big + R"(],"max_tokens":2}})", "open");
+  send(R"({"op":"prefill","request_id":1})", "prefill");
+  CHECK(lines.size() == 1 && lines.back().at("cursor") == "4096");
+  send(R"({"op":"prefill","request_id":1})", "prefill");
+  CHECK(lines.size() == 2 && lines[0].at("event") == "\"token\"" && lines.back().at("cursor") == "4200");
+  // 2. With slot 1 decoding, slot 2 prefill drops back to pass_rows (256), even without request_ids
+  // and even when slot 1 finishes inside the interleaved verify callback.
+  std::string second = R"({"op":"open","request_id":2,"request":{"ids":[7)";
+  for (int i = 1; i < 600; ++i) second += ",7";
+  send(second + R"(],"max_tokens":1}})", "open");
+  send(R"({"op":"prefill","request_id":2})", "prefill");
+  CHECK(lines.size() == 1 && lines.back().at("cursor") == "256");
+  send(R"({"op":"prefill","request_id":2,"request_ids":[1],"every":10})", "prefill");
+  CHECK(lines.back().at("cursor") == "512");
+  send(R"({"op":"prefill","request_id":2})", "prefill");
+  CHECK(lines.back().at("cursor") == "600");
+  CHECK(serve->Finish() == 0 && mock.active.empty());
+}
+
 void AllSlots() {
   Test t({"--streams", "8"});
   CHECK(mock.load.context == 131072 && mock.config.slot_contexts == std::vector<int>(8, 131072));
@@ -615,6 +658,7 @@ int main() {
   RustRequest();
   ChunksAndCancellation();
   MultiSlot();
+  UncontendedMultiSlotPrefill();
   AllSlots();
   MalformedPeer();
   ExplicitStops();

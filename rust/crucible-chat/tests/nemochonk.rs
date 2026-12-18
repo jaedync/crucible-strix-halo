@@ -1,6 +1,8 @@
 //! Golden prompts from mistral-common 2.0.0rc1, ChatCompletionRequest.from_openai,
 //! MistralTokenizer.encode_chat_completion, and the Nano Preview v15 tekken.json.
 use crucible_chat::nemochonk::{prompt, render, Parser, Segment, Tekken};
+use crucible_chat::tools::output::{Flavor, ToolOutput, ToolRequest};
+use crucible_chat::tools::ToolError;
 use crucible_chat::{pyjson, Value};
 use std::path::PathBuf;
 
@@ -108,6 +110,26 @@ fn the_stream_distinguishes_control_ids_from_literal_text_and_validates_every_ca
         p.feed(32, "[ARGS]");
         p.feed(1001, raw);
         assert!(p.finish().is_err(), "{raw}");
+    }
+}
+
+#[test]
+fn checked_json_calls_rejects_non_object_and_non_finite_arguments_as_parameter_json() {
+    let tools = list(r#"[{"type":"function","function":{"name":"edit","parameters":{"type":"object"}}}]"#);
+    for bad_args in [r#"[1,2]"#, r#""str""#, r#"{"x":1e999}"#, r#"{"x":1,"x":2}"#, r#"{"x":"#] {
+        let req = ToolRequest {
+            tools: tools.clone(),
+            tool_choice: Value::str("auto"),
+            parallel_tool_calls: true,
+            constraint: false,
+        };
+        let mut out = ToolOutput::new(Flavor::Checkpoint, req, true, false).unwrap();
+        let call = list(&format!(
+            r#"[{{"id":"111111111","type":"function","function":{{"name":"edit","arguments":{}}}}}]"#,
+            pyjson::dumps_compact(&Value::str(bad_args)).unwrap()
+        ));
+        let err = out.checked_json_calls(call).unwrap_err();
+        assert!(matches!(err, ToolError::Malformed { code: "parameter_json", .. }), "bad_args={bad_args} err={err:?}");
     }
 }
 

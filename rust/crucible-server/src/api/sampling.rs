@@ -83,9 +83,23 @@ fn expanded(
             insert(&mut out, &key, &value)?;
         }
     }
+    chat_objects(&mut out)?;
     if let Some(alias) = out.shift_remove("think") {
+        let has_effort = out.get("reasoning_effort").is_some_and(|v| !v.is_null())
+            || out
+                .get("chat_template_kwargs")
+                .and_then(Value::as_dict)
+                .is_some_and(|kw| kw.get("reasoning_effort").is_some_and(|v| !v.is_null()));
+        let has_enable = out.get("enable_thinking").is_some_and(|v| !v.is_null())
+            || out
+                .get("chat_template_kwargs")
+                .and_then(Value::as_dict)
+                .is_some_and(|kw| kw.get("enable_thinking").is_some_and(|v| !v.is_null()));
         match alias {
             Value::Null => {}
+            // Open WebUI 0.14.2 leaks Ollama's default think: false alongside OpenAI
+            // reasoning_effort. Do not silently disable thinking when reasoning_effort is set.
+            Value::Bool(false) if has_effort && !has_enable => {}
             Value::Bool(enabled) => {
                 insert(&mut out, "enable_thinking", &Value::Bool(enabled))?;
             }
@@ -110,7 +124,6 @@ fn expanded(
             }
         }
     }
-    chat_objects(&mut out)?;
     Ok(out)
 }
 
