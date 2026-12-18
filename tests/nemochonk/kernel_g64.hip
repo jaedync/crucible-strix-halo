@@ -349,6 +349,12 @@ static void CheckTail() {
 // Force ties at the maximum and the exact min-p threshold. Exercise the
 // first and last token in each format and a row outside the FP32 proof.
 static void CheckScreen() {
+  // These FP32 scores straddle a half-ulp when subtracting the seed.
+  // Applying the allowance afterward would round away the correction.
+  const float score=0x1.000002p-54f, coarse=0x1.fffffep-55f;
+  const double threshold=double(score)-1;
+  assert(screen::MayWin(coarse,1,1,0x1p-72f,threshold));
+  assert(!screen::MayWin(coarse,1,1,0,threshold));
   constexpr int k=3072, high=65536, n=262144, low=n-high;
   Buffer<screen::Table> table(1);
   Buffer<uint8_t> codes(high*k+low*k*3/4);

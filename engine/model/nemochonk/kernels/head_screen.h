@@ -159,14 +159,21 @@ static __global__ void Prepare(const float* x,Table* table) {
   if (!t) table->cutoff[r]={peak,1.0005f*sqrtf(xx)};
 }
 
+// Form the upper score first. Rounding cannot move it below an exact
+// FP32 target. Then subtract the seed as in Gather. Subtracting the
+// seed first can lose the allowance for a very small target score.
+__host__ __device__ inline bool MayWin(float coarse,float peak,float norm,float radius,double margin) {
+  const double upper=double(coarse)+double(norm)*radius;
+  const double delta=upper-peak;
+  return !(delta<margin && delta>-INFINITY);
+}
+
 static __global__ void Rescore(g64::Matrix hi,g64::Matrix lo,const float* x,const float* rough,
                                float* y,const Table* table,double margin) {
   const int r=blockIdx.y,i=blockIdx.x*128+threadIdx.x,lane=i%32;
   const auto bound=table->cutoff[r];
-  const double delta=double(rough[r*vocab+i])-bound.x+double(bound.y)*table->radius[i];
-  // Strictly below: preserve all ties and every element Gather may read.
-  // Do not drop invalid candidates. The ordinary sampler handles them.
-  unsigned mask=__ballot(!(delta<margin) || !isfinite(delta));
+  // Keep ties and invalid candidates. The ordinary sampler handles them.
+  unsigned mask=__ballot(MayWin(rough[r*vocab+i],bound.x,bound.y,table->radius[i],margin));
   float v=-INFINITY;
   while (mask) {
     const int j=__ffs(mask)-1;
