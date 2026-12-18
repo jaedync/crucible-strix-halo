@@ -217,8 +217,119 @@ __global__ void __launch_bounds__(Rows)
   }
 }
 
+// Match Bfloat, including the sign and payload of a quieted NaN. Use a
+// select instead of changing the execution mask for each output element.
+__device__ __forceinline__ float GdpRound(float x) {
+  const unsigned bits = __float_as_uint(x);
+  const unsigned rounded = bits + 0x7fff + ((bits >> 16) & 1);
+  return __uint_as_float(((bits & 0x7fffffff) > 0x7f800000 ? bits | 0x400000 : rounded) & 0xffff0000);
+}
+
+// LowPrefill<4> rounds the scaled signed codes to BF16. Keep the same
+// rounding and pack two high halves with one byte permutation.
+__device__ __forceinline__ U32x4 GdpUnpack(unsigned word, float scale) {
+  U32x4 out;
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    unsigned pair[2];
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+      const int value = int(word << (28 - 4 * (2 * i + h))) >> 28;
+      const unsigned bits = __float_as_uint(float(value) * scale);
+      pair[h] = bits + 0x7fff + ((bits >> 16) & 1);
+    }
+    out[i] = __builtin_amdgcn_perm(pair[1], pair[0], 0x07060302u);
+  }
+  return out;
+}
+
+// Project a 256 x 128 tile without a global BF16 weight buffer. Each
+// thread loads 32 weights for one of two K slices. Both slices stay in
+// LDS while we stream one input slice at a time through the other 16 KiB.
+static __global__ void __launch_bounds__(256) GdpProduct(Matrix matrix, const uint16_t* __restrict__ x,
+                                                        float* __restrict__ y) {
+  using namespace linear;
+  constexpr int k = 3072, n = 18432;
+  __shared__ U32x4 a[2][4][128], b[2][4][128];
+  const int tile = blockIdx.x / 2;
+  const int cx = tile % (n / 128), ry = tile / (n / 128) * 2 + blockIdx.x % 2;
+  const int t = threadIdx.x, lane = t & 15;
+  const int r0 = t / 64 * 64, c0 = (t / 32 % 2) * 64 + lane * 4;
+  // A lane owns four adjacent output columns. Rotate the low bits to
+  // avoid a four-way bank conflict on the strided column reads.
+  auto bank = [](int col) { return col ^ ((col >> 3) & 3); };
+  const auto* in = reinterpret_cast<const uint32_t*>(x + ry * 256 * k);
+  const auto x0 = StreamRsrc(in, 128 * k * 2);
+  const auto x1 = StreamRsrc(in + 128 * k / 2, 128 * k * 2);
+  U32x4 ra[4];
+  auto read = [&](int j) {
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+      ra[i] = LoadB128<0>(i < 2 ? x0 : x1, (j * 512 + t + i % 2 * 256) * 16, 0);
+  };
+  Float8 acc[4][4] = {};
+  // The two halves of a wave fetch adjacent groups for the same 16
+  // columns. Prefetch the next pair while both current slices are in LDS.
+  const int stripe = t / 32 * 16 + lane, half = t / 16 % 2;
+  const int col = cx * 128 + stripe;
+  U32x4 weights;
+  float scale;
+  auto readWeights = [&](int j) {
+    const int start = (min(j, k / 32 - 2) + half) * 32;
+    weights = reinterpret_cast<const U32x4*>(matrix.values)[LowOffset(col, start, k) / 32];
+    scale = format::Expand(matrix.scales[(col * k + start) / 32]);
+  };
+  read(0);
+  readWeights(0);
+#pragma unroll 1
+  for (int j = 0; j < k / 32; j += 2) {
+    U32x4 rb[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) rb[i] = GdpUnpack(weights[i], scale);
+#pragma unroll
+    for (int slice = 0; slice < 2; ++slice) {
+      PanelSync();
+#pragma unroll
+      for (int i = 0; i < 4; ++i) a[i / 2][t / 128 + i % 2 * 2][t % 128] = ra[i];
+      if (!slice) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) b[half][i][bank(stripe)] = rb[i];
+        readWeights(j + 2);
+      }
+      read(j + slice + 1);
+      PanelSync();
+#pragma unroll
+      for (int p = 0; p < 4; p += 2) {
+        Short16 bb[4];
+#pragma unroll
+        for (int h = 0; h < 4; ++h) bb[h] = Join(b[slice], bank(c0 + h), p);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          const auto aa = Join(a[r0 / 128], r0 % 128 + 16 * i + lane, p);
+#pragma unroll
+          for (int h = 0; h < 4; ++h)
+            acc[i][h] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(aa, bb[h], acc[i][h]);
+        }
+      }
+    }
+  }
+#pragma unroll
+  for (int i = 0; i < 32; ++i) {
+    const int r = ry * 256 + r0 + 2 * i + half;
+    mx8::Four out;
+#pragma unroll
+    for (int h = 0; h < 4; ++h) out[h] = GdpRound(acc[i / 8][h][i % 8]);
+    *reinterpret_cast<mx8::Four*>(y + r * n + cx * 128 + c0) = out;
+  }
+}
+
 template <bool Round>
 inline hipError_t ProjectTiles(Matrix a, const uint16_t* packed, float* y, int rows, uint16_t* tile) {
+  // Longer batches amortize the separate expansion across more blocks.
+  if (Round && rows <= 2048 && a.bits == 4 && a.n == 18432 && a.k == 3072) {
+    GdpProduct<<<rows * a.n / (256 * 128), 256>>>(a, packed, y);
+    return hipGetLastError();
+  }
   const int grid = a.n * a.k / 4096;
   if (a.bits == 4)
     ExpandTile<4><<<grid, 256>>>({a}, tile, a.k);

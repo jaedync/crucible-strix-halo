@@ -178,8 +178,18 @@ static void CheckLow(int k) {
   std::printf("PASS Q%d_G32 n=%d k=%d\n",Bits,n,k);
 }
 
-// The GDP input has enough columns to reuse one LDS buffer. Compare it
-// against the regular two-stage kernel at the actual model dimensions.
+// Cover both sides of each tie, including signed zero and NaN payloads.
+__global__ void CheckGdpRound(int* bad) {
+  const unsigned upper=(blockIdx.x*256+threadIdx.x)<<16;
+  const unsigned lower[]={0,1,0x7fff,0x8000,0x8001,0xffff};
+  for (unsigned tail:lower) {
+    float x=__uint_as_float(upper|tail);
+    if (__float_as_uint(g64::GdpRound(x))!=(unsigned(format::Bfloat(x))<<16)) atomicExch(bad,1);
+  }
+}
+
+// Compare the fused GDP input against the regular two-stage kernel at
+// the actual model dimensions. Compare every FP32 output bit.
 static void CheckGdpPanel() {
   constexpr int n=18432,k=3072,m=512;
   std::mt19937 rng(26);
@@ -200,6 +210,11 @@ static void CheckGdpPanel() {
   NK_CHECK(g64::ProjectPanel(a,dx.ptr,y.ptr,m,packed.ptr,tile.ptr));
   const auto actual=y.Get();
   assert(std::memcmp(actual.data(),ref.data(),m*n*sizeof(float))==0);
+
+  Buffer<int> bad(std::vector<int>{0});
+  CheckGdpRound<<<256,256>>>(bad.ptr);
+  NK_CHECK(hipGetLastError());
+  assert(!bad.Get()[0]);
 
   // The 96-column Q8 projection reads the input pack from the Q4 projection.
   g64::Matrix logits{raw.ptr,scales.ptr,96,k};
