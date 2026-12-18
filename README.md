@@ -2,16 +2,16 @@
 
 A native C++/HIP and Rust inference engine for AMD Strix Halo (`gfx1151`), serving OpenAI and Anthropic APIs with exact speculative decoding.
 
-| Model | Pack (bold = measured and default) | 16K prefill | 1 stream (T=0 / Normal T)<br>real-world use | Multi-stream (T=0 / Normal T)<br>aggregate tok/s |
+| Model | Pack (bold = measured and default) | 16K prefill | 1 stream (T=0 / Normal T)<br>real-world use (tok/s) | Multi-stream (T=0 / Normal T)<br>aggregate tok/s |
 |---|---|---:|---:|---:|
 | **[Qwen4-35B-A3B](docs/QWEN4.md)**<br>MTP-7 · `v0.44.28` | EXL3 **`4.08 HQ`**, `4.5`, `5.05 bpw`<br>96 to 128 GB · 1M ctx | **4,518** | **128.0 / 119.5** | **412.5 / 403.6**<br>16 streams |
 | **[Qwen3.8-Flash-Next](docs/QUICKSTART.md)**<br>MTP-7 · `v0.44.28` | EXL3 `3.05`, **`4.05`**, `4.18 bpw`<br>96 to 128 GB · 524K ctx | **2,394** | **76.6 / 74.4** | **169.9 / 169.9**<br>8 streams |
 | **[Inkling-2-Mini](docs/BENCHMARKS.md)**<br>DFlash2 · `v0.44.28` | EXL3 **`4.09 SAGE`**, `5.10 bpw`<br>96 to 128 GB · 128K ctx | **1,025** | **92.1 / 87.6** | **190.7 / 156.4**<br>8 streams |
 | **[GLM-5.3-Flash](docs/GLM5.md)**<br>MTP-3 · `v0.44.28` | EXL3 **`2.60 bpw`**, `91 GB` (vision)<br>128 GB · 1M ctx | **686** | **27.1 / 24.5** | **43.0 / 41.6**<br>4 streams |
-| **[DeepSeek-V4.1-Flash](docs/DEEPSEEK_V41_DESIGN.md)**<br>DSpark 5 · `v0.44.30`\* | EXL3 **`1.68`**, `1.60`, `1.55 bpw` (vision)<br>128 GB + 189 GiB NVMe · 1M ctx | **1,108** | **28.5 / 26.3** | [Benchmarks](docs/BENCHMARKS.md#deepseek-v41-flash-v04430) |
-| **[NemoChonk-Nano-95B-A7B](docs/NEMOCHONK_DESIGN.md)**<br>MTP-3 · `v0.46.4` | **`4.41 bpw`** (`MXFP4` + `Q4/Q5/Q6`)<br>96 to 128 GB · 1M ctx | **1,785** | **70.2 / 65.7** | **148.9 / 147.7**<br>8 streams (AR) |
+| **[DeepSeek-V4.1-Flash](docs/DEEPSEEK_V41_DESIGN.md)**<br>DSpark 5 · `v0.44.31`\* | EXL3 `1.68`, **`1.60`**, `1.55 bpw` (vision)<br>128 GB + 189 GiB NVMe · 1M ctx | **930** | **31.4 / 25.7** | [Benchmarks](docs/BENCHMARKS.md#deepseek-v41-flash-v04431) |
+| **[NemoChonk-Nano-95B-A7B](docs/NEMOCHONK_DESIGN.md)**<br>MTP-3 · `v0.46.4` | **`4.41 bpw`** (`MXFP4` + `Q4/Q5/Q6`)<br>96 to 128 GB · 1M ctx | **1,776** | **70.2 / 65.8** | **148.9 / 147.7**<br>8 streams (AR) |
 
-*\* Technical prose and code; `crucible models` lists packs, see [benchmarks](docs/BENCHMARKS.md#deepseek-v41-flash-v04430).*
+*\* Technical prose and code; `crucible models` lists packs, see [benchmarks](docs/BENCHMARKS.md#deepseek-v41-flash-v04431).*
 
 ## Install and serve
 
@@ -65,7 +65,7 @@ curl -sS http://127.0.0.1:8790/v1/chat/completions -H 'Content-Type: application
 ## Greedy vs sampled
 
 Greedy decoding (`T=0`) selects the most likely token at each step.
-Sampling uses the vendor settings for each model.
+Normal T uses the vendor sampling settings for each model.
 The table shows total decode rates across streams. Inkling produced reasoning tokens.
 See [Benchmarks](docs/BENCHMARKS.md) for the prompts, sampling settings, power and GPU clocks.
 
