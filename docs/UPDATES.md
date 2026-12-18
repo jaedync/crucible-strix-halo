@@ -20,7 +20,7 @@ The unified Rust binary updates release bundles directly without Python:
 build/crucible update            # prompt and install the latest verified release
 build/crucible update --check    # check GitHub Releases without changing files
 build/crucible update --yes      # install without a confirmation prompt
-build/crucible update --tag v0.46.8
+build/crucible update --tag v0.47.0
 ```
 
 `build/crucible update` fetches `SHA256SUMS` and `crucible-<TAG>-linux-x86_64-gfx1151.tar.gz` over HTTPS from GitHub Releases.

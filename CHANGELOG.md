@@ -3,6 +3,24 @@
 Releases are numbered `v0.<train>.<fix>`. This file lists the newest release first.
 The same text is in the notes of each release on GitHub.
 
+## v0.47.0 (2026-12-18)
+
+### Mistral 5 Nano (NemoChonk) native vision (`--vision`), structured output (`xgrammar`), `logprobs`, packed admission, `512`-row prefill alignment, and Qwen4 `CRUCIBLE_EXACT=1` bulk-prefill fix
+
+- Added native Pixtral-30L vision support (`--vision`) for Mistral 5 Nano (`engine/model/nemochonk/{vision.h,vision_cache.h,vision_gpu.h,schema.h,weights.h,forward.h}`, `engine/ffi/{backend.h,nemochonk_backend.h,nemochonk_cache.h,nemochonk_serve.cc}`, `rust/crucible-chat/src/nemochonk/`, `rust/crucible-server/src/{vision/mod.rs,cli/}`):
+  - Loads the `3,339,231,232`-byte BF16 vision tower (`30` ViT layers, `2,048` hidden, `16` heads, `6,144` SwiGLU, `2D` interleaved RoPE `theta=10000`, `2x2` channel-major `patch_merger`, and `2`-layer GELU-tanh adapter) plus a `528 MiB` GPU workspace (`0` spills in `nemochonk_vision_gpu`).
+  - Expands Tekken v15 image spans (`[IMG]` `10`, `[IMG_BREAK]` `12`, `[IMG_END]` `13`) across OpenAI Chat, OpenAI Responses, and Anthropic Messages APIs, and injects `[N_img, 3072]` embeddings before wide-residual copies and MTP teacher forcing.
+  - Tracks `(offset, end, height, width, sha256_digest)` per image in host prefix snapshots and live slot resume so follow-up turns reuse cached visual KV without re-encoding the image while distinct same-size images miss cleanly.
+- Added native `xgrammar` structured output, `/v1/completions` `top_logprobs`, packed UMA admission, and `512`-row prefill alignment for Mistral 5 Nano (closes `#143`, `engine/runtime/{constraint.h,constraint_vocab.h,constraint_xgr.cc}`, `engine/ffi/{nemochonk_backend.h,nemochonk_serve.cc}`, `engine/model/nemochonk/{weights.h,forward.h}`, `rust/crucible-server/src/{structured/nemochonk.rs,cli/nemochonk.rs,anthropic.rs,api/sampling.rs}`, `rust/crucible-chat/src/tools/output.rs`):
+  - Enforces `json_schema`, `json_object`, and Tekken v15 token-ID `[TOOL_CALLS]`/`[ARGS]` strict tool grammars with optional `[THINK]`/`[/THINK]` 3-state gating (masking Tekken control tokens during reasoning), MTP verification, and multi-slot `constraint_dead_end` isolation.
+  - Wired `top_logprobs` on `/v1/completions` through `NemoSession::Logits(0)` with locale-independent finite JSON formatting.
+  - Updated default-mode UMA admission to charge packed weights (`52,690,170,560` bytes, `49.07 GiB`) plus `1,280 MiB` fixed workspace (and `+3,339,231,232` bytes + `528 MiB` with `--vision`), admitting `8 x 212,992` on `128 GB` systems with a `45 GiB` reserve while keeping `CRUCIBLE_EXACT=1` exact admission (`59,944,695,040` bytes).
+  - Split unaligned default-mode prefill chunks (`m > 512`, `m % 512 != 0`) into `(m / 512) * 512` aligned rows plus `m % 512` tail rows while slicing and shifting any visual embedding overrides across the split boundary (`+21.6%` on `2,900`-token cold prompts).
+  - Fixed `copy_prompt_controls` for Anthropic `/v1/messages/count_tokens` when `think: false` pairs with `output_config.effort` or `thinking`, and mapped `WorkBudget` `ToolError::Value` in `checked_json_calls` to `parameter_json` (HTTP `502`).
+- Fixed Qwen4 FP8 `CRUCIBLE_EXACT=1` bulk-prefill BF16 dispatch (`engine/layers/{bf16_dispatch.h,qwen4_kernels.h}`, `engine/runtime/prefill_engine.inc`, `tests/{stride_mall_v0452_test.cpp,verify16_dispatch_test.cpp}`, closes `#124`):
+  - Passed `bulk_prefill=true` from all bulk prefill `LaunchBf16LinearView` sites so `9..32`-row bulk prefill selects WMMA instead of FP32 GEMV, keeping solo prefill, `PrefillBatch`, and prefix-cache tail resumes bit-exact (`32/32` Qwen4 batch serve pass).
+- Added content-digest image keys to scheduler slot affinity (`rust/crucible-server/src/sched/{batch.rs,batch_tests.rs}`), sorting image spans by offset, hashing full Tekken v15 `[10, 12, 13]` spans and standard pad runs in `[0, 256)`, and gating tail image keys on full `256`-token heads so multi-turn multimodal requests hit hot slots while distinct same-size images isolate cleanly across GLM-5.3, Mistral 5 Nano, and other multimodal families.
+
 ## v0.46.8 (2026-12-18)
 
 ### Multi-slot Mistral 5 Nano uncontended prefill (`+54.6%`), non-strict tool-call passthrough, Open WebUI `think` compatibility, and README copy sweep
