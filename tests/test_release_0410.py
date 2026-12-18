@@ -16,7 +16,7 @@ import release_engine  # noqa: E402
 def test_the_version_is_0_41_0():
     assert (ROOT / "VERSION").read_text().strip() == "0.46.2"
     assert '#define ENGINE_BUILD_VERSION "0.46.2"' in (ROOT / "engine/cli/version.h").read_text()
-    assert re.search(r'^PIN_TAG="v0\.46\.1"$', (ROOT / "install.sh").read_text(), re.M)
+    assert re.search(r'^PIN_TAG="v0\.46\.2"$', (ROOT / "install.sh").read_text(), re.M)
 
 
 def test_the_pin_has_its_setup_option_record_equal_to_v0_40_0():
@@ -28,7 +28,7 @@ def test_the_pin_has_its_setup_option_record_equal_to_v0_40_0():
 
 
 def test_the_docker_build_and_guide_name_v0_41_0():
-    assert re.search(r"^ARG CRUCIBLE_VERSION=v0\.46\.1$", (ROOT / "Dockerfile").read_text(), re.M)
+    assert re.search(r"^ARG CRUCIBLE_VERSION=v0\.46\.2$", (ROOT / "Dockerfile").read_text(), re.M)
     guide = (ROOT / "docs/DOCKER.md").read_text()
     assert re.findall(r"crucible:v\d+\.\d+\.\d+", guide) and set(re.findall(r"crucible:v\d+\.\d+\.\d+", guide)) == {"crucible:v0.46.2"}
     assert "| `CRUCIBLE_VERSION` | `v0.46.2` |" in guide
