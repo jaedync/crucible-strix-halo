@@ -6,7 +6,10 @@ use crucible_chat::{value::py_eq, Dict, Value};
 fn is_control(key: &str) -> bool {
     OUTPUT_SAMPLING_FIELDS.contains(&key)
         || BUDGET_FIELDS.contains(&key)
-        || matches!(key, "seed" | "repeat_penalty" | "enable_thinking" | "reasoning_effort" | "chat_template_kwargs")
+        || matches!(
+            key,
+            "seed" | "repeat_penalty" | "enable_thinking" | "think" | "reasoning_effort" | "chat_template_kwargs"
+        )
         || matches!(key, "output_sampling" | "tool_sampling" | "think_moe_top_k" | "think_moe_alpha_norm")
 }
 
@@ -78,6 +81,33 @@ fn expanded(
                 return Err(ApiError::param("extra_body supports sampling and thinking controls only.", "extra_body"));
             }
             insert(&mut out, &key, &value)?;
+        }
+    }
+    if let Some(alias) = out.shift_remove("think") {
+        match alias {
+            Value::Null => {}
+            Value::Bool(enabled) => {
+                insert(&mut out, "enable_thinking", &Value::Bool(enabled))?;
+            }
+            _ => {
+                if let Some(level) = alias.as_str() {
+                    let normalized = level.trim().to_ascii_lowercase();
+                    if matches!(normalized.as_str(), "low" | "medium" | "high") {
+                        insert(&mut out, "enable_thinking", &Value::Bool(true))?;
+                        insert(&mut out, "reasoning_effort", &Value::str(normalized))?;
+                    } else {
+                        return Err(ApiError::param(
+                            "think must be a boolean or one of low, medium, high.",
+                            "think",
+                        ));
+                    }
+                } else {
+                    return Err(ApiError::param(
+                        "think must be a boolean or one of low, medium, high.",
+                        "think",
+                    ));
+                }
+            }
         }
     }
     chat_objects(&mut out)?;
