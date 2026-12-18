@@ -450,6 +450,7 @@ engine/runtime/phase_routing.h	engine/runtime/phase_routing.h	runtime	Expert job
 engine/serve/pd_handoff.h	engine/serve/pd_handoff.h	serve	Prompt snapshot metadata and KV block layout.	tests/pd_native_test.cpp
 engine/serve/pd_native.h	engine/serve/pd_native.h	serve	Native prefill export, bounded staging and single-use decoder claims.	tests/pd_native_test.cpp
 engine/serve/pd_options.h	engine/serve/pd_options.h	serve	Remote prefill engine options.	tests/batched_serve_settings_test.cpp
+engine/serve/pd_usb4.h	engine/serve/pd_usb4.h	serve	Optional USB4 host byte streams for remote prefill.	tests/pd_usb4_test.cpp
 engine/serve/pd_wire.h	engine/serve/pd_wire.h	serve	Authenticated two-path transport for full and incremental snapshots.	tests/pd_wire_test.cpp
 engine/serve/phase_protocol.h	engine/serve/phase_protocol.h	serve	Shared phase parser, sampling inheritance and routing cache identity.	Tests: tests/tool_phase_test.cpp, tests/phase_sampling_test.cpp.
 engine/layers/moe_routing_config.h	engine/layers/moe_routing_config.h	layers	Runtime MoE top-k override (CRUCIBLE_MOE_TOP_K) and per-token alpha_norm (CRUCIBLE_MOE_ALPHA_NORM, arXiv:2612.13386 Eq. 4) parser and CPU math reference.	Tests: tests/moe_alpha_norm_test.cpp, tests/moe_alpha_norm_gpu_test.hip.

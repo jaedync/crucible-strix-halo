@@ -477,10 +477,14 @@ impl BatchedEngineBackend {
             Some(prefix) => prefix.iter().cloned().chain(arguments.iter().skip(1).cloned()).collect(),
             None => arguments.clone(),
         };
+        let streams = shared.pd.as_ref().and_then(|router| router.streams());
+        if streams.is_some() && (custom_link.is_some() || options.launcher.is_some()) {
+            return Err(SchedError::value("USB4 transport requires a direct subprocess engine"));
+        }
         let (process, link): (Option<Arc<SubprocessLink>>, Arc<dyn EngineLink>) = match custom_link {
             Some(make) => (None, make(&argv, &environment, shared.clone())?),
             None => {
-                let p = SubprocessLink::spawn(&argv, &environment, shared.clone())?;
+                let p = SubprocessLink::spawn_with_streams(&argv, &environment, shared.clone(), streams)?;
                 let l: Arc<dyn EngineLink> = p.clone();
                 (Some(p), l)
             }

@@ -39,6 +39,9 @@ struct Config : wire::Config {
 
 inline Config LoadConfig(const Options& options) {
   Config c{};
+  if (options.usb4 && !options.streams)
+    throw std::invalid_argument("USB4 descriptors require startup validation");
+  c.streams = options.streams;
   c.bind = options.bind;
   c.peer = options.peer;
   c.port = options.port;
@@ -53,6 +56,13 @@ inline Config LoadConfig(const Options& options) {
   if (!key.read(reinterpret_cast<char*>(c.key.data()), c.key.size()) || key.get() != EOF || c.key == wire::Hash{})
     throw std::invalid_argument("--pd-key-file must contain exactly 32 bytes of nonzero key material");
   return c;
+}
+
+// Publish and its fence must be installed together. Aliasing retains the
+// shared group while the session reads its atomic health flag.
+inline void InstallExport(BatchCacheHooks& hooks, const Config& cfg, decltype(BatchCacheHooks::pd_export) publish) {
+  hooks.pd_export = std::move(publish);
+  if (cfg.streams) hooks.pd_fenced = std::shared_ptr<const std::atomic<bool>>(cfg.streams, &cfg.streams->poisoned);
 }
 
 inline wire::Snapshot Views(const ConversationSnapshot& s, uint64_t head, const std::vector<float>& logits) {
@@ -135,6 +145,7 @@ inline bool MayReuse(std::span<const int> prior, std::span<const int> incoming) 
 
 class Receiver {
   using Clock = std::chrono::steady_clock;
+  const std::shared_ptr<wire::HostStreams> streams_;
   const std::string identity_;
   const bool mtp_;
   const int capacity_, prefill_, mtp_capacity_, mtp_slots_;
@@ -293,7 +304,7 @@ class Receiver {
   }
  public:
   Receiver(Config cfg, const SequenceState& seq,int prefill,size_t budget, size_t rows = SIZE_MAX)
-      : identity_(cfg.identity), mtp_(cfg.mtp), capacity_(int(std::min(size_t(seq.capacity), rows))),prefill_(prefill),
+      : streams_(cfg.streams), identity_(cfg.identity), mtp_(cfg.mtp), capacity_(int(std::min(size_t(seq.capacity), rows))),prefill_(prefill),
         mtp_capacity_(seq.mtp_capacity),mtp_slots_(seq.compact_state ? kQsaRawSlots : 0),head_(ConversationStateIO::HeadBytes(seq)),
         layout_(ConversationStateIO::Layout(seq,false)),pool_(ConversationStateIO::StatePoolBf16(seq)),
         kv_(ConversationStateIO::StateKvLayout(seq)),budget_(budget) {
@@ -320,6 +331,8 @@ class Receiver {
   // Called by the decoder command worker before any producer work.
   // The configured MTP capacity is an upper bound on the actual warm rows.
   bool ReserveTicket(const std::string& ticket, size_t rows, bool mtp, Clock::time_point now = Clock::now()) {
+    // The producer may not know of this fence, for example after its own restart.
+    if (streams_ && streams_->poisoned) throw std::invalid_argument("USB4 group fenced");
     if (!rows || rows > size_t(capacity_) || (mtp && !mtp_) || !ParseTenantHex(ticket))
       throw std::invalid_argument("PD reservation exceeds receiver limits");
     size_t total = head_ + ConversationStateIO::kTailBytes;

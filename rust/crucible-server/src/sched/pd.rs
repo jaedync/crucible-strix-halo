@@ -73,6 +73,8 @@ fn control_key(data: &[u8], identity: &str) -> io::Result<hmac::Key> {
 #[derive(Clone)]
 pub(super) struct Config {
     admission: Arc<Admission>,
+    streams: Option<[i32; 4]>,
+    transport: Transport,
     pub(super) addr: SocketAddr,
     pub(super) bind: std::net::Ipv4Addr,
     pub(super) peer: std::net::Ipv4Addr,
@@ -85,6 +87,105 @@ pub(super) struct Config {
 
 fn bad(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message.to_owned())
+}
+
+// Separate challenge domains let the decoder diagnose incompatible
+// transports before sending any prompt. Keep the original TCP transcript.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Transport {
+    Tcp,
+    Usb,
+}
+impl Transport {
+    fn consumer_label(self) -> &'static [u8] {
+        match self {
+            Self::Tcp => b"consumer",
+            Self::Usb => b"consumer-usb4stream-v1",
+        }
+    }
+    fn label(self) -> &'static [u8] {
+        match self {
+            Self::Tcp => b"producer",
+            Self::Usb => b"producer-usb4stream-v1",
+        }
+    }
+}
+
+fn transport_fds(transport: Option<&Value>) -> io::Result<Option<[i32; 4]>> {
+    let Some(transport) = transport else { return Ok(None) };
+    let opts = transport.as_dict().ok_or_else(|| bad("PD transport must be an object"))?;
+    match opts.get("kind").and_then(Value::as_str) {
+        Some("tcp") if opts.len() == 1 => return Ok(None),
+        Some("usb4stream-v1") if opts.len() == 2 => {}
+        _ => return Err(bad("PD transport expects tcp or usb4stream-v1 with fds")),
+    }
+    let mut fds = [0; 4];
+    let values = opts
+        .get("fds")
+        .and_then(Value::as_list)
+        .filter(|v| v.len() == 4)
+        .ok_or_else(|| bad("PD transport needs four file descriptors"))?;
+    for (i, value) in values.iter().enumerate() {
+        let Value::Int(n) = value else { return Err(bad("PD descriptor must be an integer")) };
+        if !(3..=i32::MAX as i64).contains(n) || fds[..i].contains(&(*n as i32)) {
+            return Err(bad("PD descriptors must be distinct non-stdio file descriptors"));
+        }
+        fds[i] = *n as i32;
+    }
+    Ok(Some(fds))
+}
+
+fn descriptor_error(fd: i32) -> io::Error {
+    let err = io::Error::last_os_error();
+    io::Error::new(err.kind(), format!("PD transport descriptor {fd}: {err}"))
+}
+
+// The operator lends these open descriptors for the lifetime of the
+// process. Never close arbitrary descriptor numbers from a configuration.
+// Protect them from further exec and allow only the engine to inherit them.
+fn protect_streams(fds: [i32; 4]) -> io::Result<()> {
+    // Check every descriptor before changing any flags. The engine repeats
+    // this with the device path, but must not inherit an unrelated file.
+    for fd in fds {
+        let mut info = std::mem::MaybeUninit::<libc::stat>::uninit();
+        // SAFETY: fstat checks fd validity and fills the struct on success.
+        let info = unsafe {
+            if libc::fstat(fd, info.as_mut_ptr()) < 0 {
+                return Err(descriptor_error(fd));
+            }
+            info.assume_init()
+        };
+        let kind = info.st_mode & libc::S_IFMT;
+        let misc_device = kind == libc::S_IFCHR && libc::major(info.st_rdev) == 10;
+        // Unit tests have no such devices and lend sockets instead.
+        if !misc_device && !(cfg!(test) && kind == libc::S_IFSOCK) {
+            return Err(bad(&format!("PD transport descriptor {fd} is not a USB4STREAM device")));
+        }
+    }
+    for fd in fds {
+        // SAFETY: F_SETFD takes integer arguments only and checks fd validity.
+        if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+            return Err(descriptor_error(fd));
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn inherit_streams(cmd: &mut Command, streams: Option<[i32; 4]>) {
+    use std::os::unix::process::CommandExt;
+    let Some(fds) = streams else { return };
+    // SAFETY: the child only calls async-signal-safe fcntl and reads errno.
+    // The borrowed descriptors are validated and held open by the launcher.
+    unsafe {
+        cmd.pre_exec(move || {
+            for fd in fds {
+                if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        });
+    }
 }
 
 // The two Rust entry points consume the same file. Only validated wire
@@ -134,6 +235,7 @@ fn parse_config(text: &str, sender: bool) -> io::Result<(Config, Vec<String>)> {
                 | "max-rows"
                 | "mtp"
                 | "sampled"
+                | "transport"
         ) {
             return Err(bad(&format!("unknown PD configuration field {name:?}")));
         }
@@ -230,9 +332,18 @@ fn parse_config(text: &str, sender: bool) -> io::Result<(Config, Vec<String>)> {
     if mtp {
         wire.push("--pd-mtp".into());
     }
+    let streams = transport_fds(values.get("transport"))?;
+    let mut transport = Transport::Tcp;
+    if let Some(fds) = streams {
+        transport = Transport::Usb;
+        protect_streams(fds)?;
+        wire.extend(["--pd-usb4-fds".into(), fds.map(|fd| fd.to_string()).join(",")]);
+    }
     let first = |pair: &str| pair.split(',').next().and_then(|a| a.parse().ok()).ok_or_else(invalid);
     Ok((
         Config {
+            streams,
+            transport,
             addr,
             key,
             threshold,
@@ -325,12 +436,19 @@ fn proof(key: &hmac::Key, label: &[u8], nonce: &[u8], data: &[u8]) -> Vec<u8> {
 // budget. The queue holds only ticket numbers, no prompts or snapshots.
 #[derive(Default)]
 struct Admission {
+    fenced: std::sync::atomic::AtomicBool,
     queue: Mutex<Queue>,
     wake: std::sync::Condvar,
     // Set once by the router. Wakes an idle decoder worker for a control.
     worker: std::sync::OnceLock<Arc<super::sync::Event>>,
 }
 impl Admission {
+    // Either host can report the fence. Log it once and stay local.
+    fn fence(&self) {
+        if !self.fenced.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            eprintln!("pd_route USB4 group fenced; using local prefill until restart");
+        }
+    }
     fn wake_worker(&self) {
         if let Some(event) = self.worker.get() {
             event.set();
@@ -409,6 +527,9 @@ impl Lease {
                     }
                     Ok(None) => {
                         self.outstanding = false;
+                        if self.admission.fenced.load(std::sync::atomic::Ordering::Acquire) {
+                            return Err(fenced());
+                        }
                         return Err(bad("PD reservation refused"));
                     }
                     Ok(Some(false)) => {
@@ -534,13 +655,20 @@ fn submit_reserved(
     reserve: impl FnOnce(&mut dyn FnMut() -> bool) -> io::Result<()>,
 ) -> io::Result<()> {
     let _permit = config.admission.enter(until, gone)?;
+    // The previous FIFO owner may have fenced the group while we waited.
+    if config.admission.fenced.load(std::sync::atomic::Ordering::Acquire) {
+        return Err(fenced());
+    }
     reserve(gone)?;
     remaining(until, gone)?;
     let now = Instant::now();
     let draining = lock(&config.admission.queue).draining_until.take().filter(|t| *t > now);
     let handshake = draining.unwrap_or(now) + HANDSHAKE;
-    let result = exchange(payload, config.addr, config.bind, &config.key, handshake, budget, gone);
+    let result = exchange(payload, config.addr, config.bind, (&config.key, config.transport), handshake, budget, gone);
     if let Err(error) = &result {
+        if config.transport == Transport::Usb && is_fenced(error) {
+            config.admission.fence();
+        }
         let cancelled = gone();
         let mut q = lock(&config.admission.queue);
         if cancelled || error.kind() == io::ErrorKind::Interrupted {
@@ -597,7 +725,7 @@ fn dispatch_payload(
         payload,
         addr,
         std::net::Ipv4Addr::LOCALHOST,
-        &key,
+        (&key, Transport::Tcp),
         Instant::now() + HANDSHAKE,
         Execution::for_rows(23552),
         gone,
@@ -605,9 +733,28 @@ fn dispatch_payload(
 }
 
 // A signed row count is progress only if it advances. Bind every frame
-// to this exact request and handshake, including the two terminal states.
+// to this exact request and handshake, including the terminal states.
 const READY: u32 = 0;
 const REFUSED: u32 = u32::MAX;
+const FENCED: u32 = u32::MAX - 1;
+const FENCED_MESSAGE: &str = "USB4 group fenced";
+
+// Distinguish an authenticated terminal status from transient control
+// errors. A TCP disconnect by itself must not disable remote routing.
+#[derive(Debug)]
+struct Fenced;
+impl std::fmt::Display for Fenced {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(FENCED_MESSAGE)
+    }
+}
+impl std::error::Error for Fenced {}
+fn fenced() -> io::Error {
+    io::Error::other(Fenced)
+}
+fn is_fenced(error: &io::Error) -> bool {
+    error.get_ref().is_some_and(|inner| inner.is::<Fenced>())
+}
 
 fn status_frame(key: &hmac::Key, nonce: &[u8], tag: &[u8], cursor: u32) -> [u8; 36] {
     let mut frame = [0; 36];
@@ -642,6 +789,7 @@ fn await_status(
         }
         match u32::from_be_bytes(frame[..4].try_into().unwrap()) {
             READY => return Ok(()),
+            FENCED => return Err(fenced()),
             REFUSED => return Err(io::Error::new(io::ErrorKind::WouldBlock, "PD preparation refused")),
             n if n > last && n <= 262144 => last = n,
             _ => return Err(bad("PD invalid producer progress")),
@@ -653,7 +801,7 @@ fn exchange(
     payload: &[u8],
     addr: SocketAddr,
     bind: std::net::Ipv4Addr,
-    key: &hmac::Key,
+    (key, transport): (&hmac::Key, Transport),
     handshake: Instant,
     budget: Execution,
     gone: &mut dyn FnMut() -> bool,
@@ -666,10 +814,16 @@ fn exchange(
     receive(&mut s, &mut nonce, handshake, gone)?;
     let mut server_proof = [0; 32];
     receive(&mut s, &mut server_proof, handshake, gone)?;
-    if !verify(key, b"producer", &nonce, &challenge, &server_proof) {
+    if !verify(key, transport.label(), &nonce, &challenge, &server_proof) {
+        if [Transport::Tcp, Transport::Usb]
+            .iter()
+            .any(|mode| verify(key, mode.label(), &nonce, &challenge, &server_proof))
+        {
+            return Err(bad("PD transport mismatch: check USB4 mode on both hosts"));
+        }
         return Err(bad("PD producer authentication failed"));
     }
-    send(&mut s, &proof(key, b"consumer", &nonce, &challenge), handshake, gone)?;
+    send(&mut s, &proof(key, transport.consumer_label(), &nonce, &challenge), handshake, gone)?;
     let tag = proof(key, b"prepare", &nonce, payload);
     let upload = Instant::now() + Duration::from_secs(5);
     send(&mut s, &(payload.len() as u32).to_be_bytes(), upload, gone)?;
@@ -774,6 +928,19 @@ impl Router {
         lock(&self.config.as_ref()?.admission.queue).control.pop_front()
     }
 
+    // The decoder engine can find its own lanes fenced before any producer
+    // reports it. Record that before the waiting submitter wakes.
+    pub(super) fn reservation_refused(&self, error: Option<&str>) {
+        let Some(config) = &self.config else { return };
+        if config.transport == Transport::Usb && error == Some(FENCED_MESSAGE) {
+            config.admission.fence();
+        }
+    }
+
+    pub(super) fn streams(&self) -> Option<[i32; 4]> {
+        self.config.as_ref()?.streams
+    }
+
     pub(super) fn from_options(
         options: &mut Vec<String>,
         worker: &Arc<super::sync::Event>,
@@ -833,6 +1000,9 @@ impl Router {
         gone: &mut dyn FnMut() -> bool,
     ) -> SchedResult<()> {
         let Some(config) = &self.config else { return Ok(()) };
+        if config.admission.fenced.load(std::sync::atomic::Ordering::Acquire) {
+            return Ok(());
+        }
         let reason =
             if opts.after.is_some() { Some("continuation") } else { local_reason(r, self.mtp, config.sampled) };
         if let Some(reason) = reason {
@@ -865,6 +1035,9 @@ impl Router {
     // Do not serialize a prompt or wait for a producer on the worker.
     pub(super) fn prepare_miss(&self, job: &Arc<SchedJob>, cached: usize) -> Option<Miss> {
         let config = self.config.as_ref()?;
+        if config.admission.fenced.load(std::sync::atomic::Ordering::Acquire) {
+            return None;
+        }
         let rows = job.payload.prompt.as_ref()?.ids().len();
         let new = rows.checked_sub(cached)?;
         if new < config.threshold || rows > config.limit || job.payload.fields.contains_key("pd_ticket") {
@@ -942,7 +1115,9 @@ fn use_remote(result: io::Result<()>, gone: &mut dyn FnMut() -> bool) -> SchedRe
         return Err(io::Error::from(io::ErrorKind::BrokenPipe).into());
     }
     if let Err(err) = result {
-        eprintln!("pd_route local after remote preparation failed: {err}");
+        if !is_fenced(&err) {
+            eprintln!("pd_route local after remote preparation failed: {err}");
+        }
         return Ok(false);
     }
     Ok(true)
@@ -974,6 +1149,7 @@ enum Reply {
 fn command(input: &mut impl Write, output: &mut impl BufRead, op: &str, line: &str) -> io::Result<Reply> {
     writeln!(input, "{line}").and_then(|()| input.flush()).map_err(|_| broken())?;
     let mut failed = false;
+    let mut group_fenced = false;
     let mut released = false;
     let mut opened = false;
     loop {
@@ -982,6 +1158,9 @@ fn command(input: &mut impl Write, output: &mut impl BufRead, op: &str, line: &s
             Some("batch_end") => {
                 if response.get("op").and_then(Value::as_str) != Some(op) {
                     return Err(broken());
+                }
+                if group_fenced {
+                    return Err(fenced());
                 }
                 if released {
                     return Ok(Reply::Released);
@@ -1007,6 +1186,8 @@ fn command(input: &mut impl Write, output: &mut impl BufRead, op: &str, line: &s
             }
             Some("error") if !opened && !failed => {
                 failed = true;
+                group_fenced = response.get("error").and_then(Value::as_str) == Some(FENCED_MESSAGE)
+                    && (op == "open" || (op == "prefill" && response.get("request_id").is_some()));
                 if let Some(id) = response.get("request_id") {
                     if op != "prefill"
                         || !matches!(id, Value::Int(1))
@@ -1047,6 +1228,7 @@ fn validate_payload(payload: &str, mtp: bool) -> io::Result<usize> {
     Ok(ids.len())
 }
 
+#[cfg(test)]
 fn prepare(
     s: &mut TcpStream,
     key: &hmac::Key,
@@ -1055,16 +1237,30 @@ fn prepare(
     input: &mut impl Write,
     output: &mut impl BufRead,
 ) -> io::Result<()> {
+    prepare_mode(s, key, mtp, limit, input, output, Transport::Tcp)
+}
+
+fn prepare_mode(
+    s: &mut TcpStream,
+    key: &hmac::Key,
+    mtp: bool,
+    limit: usize,
+    input: &mut impl Write,
+    output: &mut impl BufRead,
+    transport: Transport,
+) -> io::Result<()> {
     s.set_nodelay(true)?;
     let start = Instant::now();
     let handshake = start + Duration::from_millis(500);
     let mut challenge = [0; 32];
     receive(s, &mut challenge, handshake, &mut || false)?;
     let nonce = random()?;
-    send(s, &[nonce.as_slice(), &proof(key, b"producer", &nonce, &challenge)].concat(), handshake, &mut || false)?;
+    send(s, &[nonce.as_slice(), &proof(key, transport.label(), &nonce, &challenge)].concat(), handshake, &mut || {
+        false
+    })?;
     let mut client_proof = [0; 32];
     receive(s, &mut client_proof, handshake, &mut || false)?;
-    if !verify(key, b"consumer", &nonce, &challenge, &client_proof) {
+    if !verify(key, transport.consumer_label(), &nonce, &challenge, &client_proof) {
         return Err(bad("PD consumer authentication failed"));
     }
     let upload = start + Duration::from_secs(5);
@@ -1121,7 +1317,7 @@ fn prepare(
             }
             Ok(())
         })();
-        if released || result.as_ref().is_err_and(fatal) {
+        if released || result.as_ref().is_err_and(|e| fatal(e) || is_fenced(e)) {
             return result;
         }
         command(input, output, "close", r#"{"op":"close","request_id":1}"#)?;
@@ -1131,7 +1327,8 @@ fn prepare(
     })();
     if let Err(error) = prepared {
         if !fatal(&error) {
-            let _ = send(s, &status_frame(key, &nonce, &tag, REFUSED), Instant::now() + HANDSHAKE, &mut || false);
+            let status = if transport == Transport::Usb && is_fenced(&error) { FENCED } else { REFUSED };
+            let _ = send(s, &status_frame(key, &nonce, &tag, status), Instant::now() + HANDSHAKE, &mut || false);
         }
         return Err(error);
     }
@@ -1232,7 +1429,7 @@ fn serve_request(
 ) -> io::Result<()> {
     input.until = Instant::now() + engine_budget(config.limit);
     output.get_mut().until = input.until;
-    prepare(stream, &config.key, config.mtp, config.limit, input, output)
+    prepare_mode(stream, &config.key, config.mtp, config.limit, input, output, config.transport)
 }
 
 /// One engine owner, no per-request processes or temporary files.
@@ -1246,6 +1443,7 @@ pub fn producer(args: Vec<std::ffi::OsString>) -> io::Result<()> {
     let listener = TcpListener::bind(addr)?;
     listener.set_nonblocking(true)?;
     let mut cmd = Command::new(args.first().ok_or_else(invalid)?);
+    inherit_streams(&mut cmd, config.streams);
     let (mut child, mut input, mut output) = spawn_engine(cmd.args(&args[1..]), Duration::from_secs(300))?;
     let ready =
         event(&mut output).map_err(|_| bad("PD producer engine failed to report readiness within 300 seconds"))?;
@@ -1417,6 +1615,304 @@ echo '{"event":"batch_end","op":"close"}'
             .unwrap()
             .to_string()
             .contains("key-file"));
+    }
+
+    #[test]
+    fn usb4_transport_is_authenticated_before_engine_open() {
+        for (producer_mode, consumer_mode) in [(Transport::Tcp, Transport::Usb), (Transport::Usb, Transport::Tcp)] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut cfg = loopback_config(&listener);
+            cfg.transport = consumer_mode;
+            let key = cfg.key.clone();
+            let producer = std::thread::spawn(move || {
+                let mut engine = Vec::new();
+                let mut stream = listener.accept().unwrap().0;
+                assert!(
+                    prepare_mode(&mut stream, &key, false, 6, &mut engine, &mut io::empty(), producer_mode).is_err()
+                );
+                assert!(engine.is_empty());
+            });
+            let error = remote(VALID, &cfg, &mut || false).unwrap_err();
+            assert!(error.to_string().contains("transport mismatch"), "{error}");
+            producer.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn usb4_signed_fence_disables_future_remote_offers() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut cfg = loopback_config(&listener);
+        cfg.transport = Transport::Usb;
+        let key = cfg.key.clone();
+        let producer = std::thread::spawn(move || {
+            let mut engine = Vec::new();
+            let mut stream = listener.accept().unwrap().0;
+            let mut events = br#"{"event":"error","recoverable":true,"error":"USB4 group fenced"}
+{"event":"batch_end","op":"open"}
+"#
+            .as_slice();
+            assert!(prepare_mode(&mut stream, &key, false, 6, &mut engine, &mut events, Transport::Usb).is_err());
+            assert!(!String::from_utf8(engine).unwrap().contains("prefill"));
+            listener
+        });
+        assert!(remote(VALID, &cfg, &mut || false).is_err());
+        let server = producer.join().unwrap();
+        assert!(cfg.admission.fenced.load(std::sync::atomic::Ordering::Acquire));
+        lock(&cfg.admission.queue).retry_after = None;
+        let router = Router { config: Some(cfg.clone()), ..Default::default() };
+        let ids = [1, 2, 3];
+        let (payload, _) = Payload::prepare(crate::dict! {"spec"=>0,"cache_control"=>"auto","max_tokens"=>8}, &ids);
+        let mut job = SchedJob::with_prompt(super::super::job::JobParts::new(payload.fields, 0.), payload.prompt);
+        router.remember(&job, &[]);
+        let request = Request::new("chat", "pd", 8, 0);
+        router.dispatch(&mut job, &ids, &request, &SubmitOptions::default(), &mut || false).unwrap();
+        assert_eq!(job.pd_threshold.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert!(router.prepare_miss(&job, 0).is_none());
+        let denied =
+            submit_reserved(VALID, &cfg, Instant::now() + HANDSHAKE, Execution::for_rows(3), &mut || false, |_| {
+                panic!("fenced waiter requested credits")
+            })
+            .unwrap_err();
+        assert!(is_fenced(&denied));
+        server.set_nonblocking(true).unwrap();
+        assert_eq!(server.accept().unwrap_err().kind(), io::ErrorKind::WouldBlock);
+    }
+
+    #[test]
+    fn usb4_transfer_fence_releases_credit_once_and_keeps_decoder_sampling() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut cfg = loopback_config(&listener);
+        cfg.transport = Transport::Usb;
+        cfg.sampled = true;
+        let key = cfg.key.clone();
+        let router = Router { config: Some(cfg.clone()), ..Default::default() };
+        let producer = std::thread::spawn(move || {
+            let mut commands = Vec::new();
+            let mut stream = listener.accept().unwrap().0;
+            let mut events = br#"{"event":"opened","request_id":1}
+{"event":"batch_end","op":"open"}
+{"event":"error","request_id":1,"recoverable":true,"error":"USB4 group fenced"}
+{"event":"batch_end","op":"prefill"}
+"#
+            .as_slice();
+            let error =
+                prepare_mode(&mut stream, &key, false, 6, &mut commands, &mut events, Transport::Usb).unwrap_err();
+            assert!(is_fenced(&error) && !fatal(&error));
+            let commands = String::from_utf8(commands).unwrap();
+            assert_eq!(commands.lines().count(), 2, "a released transfer must not close twice");
+            let open = pyjson::loads(commands.lines().next().unwrap()).unwrap();
+            let source = open.get("request").unwrap();
+            assert!(matches!(source.get("pd_full_logits"), Some(Value::Int(1))));
+            assert!(source.get("seed").is_none());
+        });
+        let ids = [1, 2, 3];
+        let fields = crate::dict! {"spec"=>0,"cache_control"=>"auto","max_tokens"=>8,"temperature"=>0.7,"seed"=>42};
+        let (payload, _) = Payload::prepare(fields, &ids);
+        let job = SchedJob::with_prompt(super::super::job::JobParts::new(payload.fields, 0.), payload.prompt);
+        let until = Instant::now() + Duration::from_secs(5);
+        let grant = std::thread::scope(|scope| {
+            let worker = scope.spawn(|| loop {
+                if let Some(Control::Reserve { ticket, reply, .. }) = router.control() {
+                    reply.send(Some(true)).unwrap();
+                    break ticket;
+                }
+                assert!(Instant::now() < until);
+                std::thread::sleep(Duration::from_millis(2));
+            });
+            assert!(cfg.prepare_job(&job, &ids, 0, 3, &mut || Instant::now() >= until).unwrap().is_none());
+            worker.join().unwrap()
+        });
+        producer.join().unwrap();
+        assert!(cfg.admission.fenced.load(std::sync::atomic::Ordering::Acquire));
+        assert!(matches!(router.control(), Some(Control::Cancel(ticket)) if ticket == grant));
+        assert!(router.control().is_none() && lock(&cfg.admission.queue).grants.is_empty());
+        assert!(lock(&job.pd_lease).is_none());
+        assert!(matches!(job.payload.fields.get("seed"), Some(Value::Int(42))));
+        assert_eq!(crate::pyval::as_f64(job.payload.fields.get("temperature")), Some(0.7));
+        assert!(!job.payload.fields.contains_key("pd_ticket"));
+    }
+
+    #[test]
+    fn usb4_both_roles_pass_only_the_validated_descriptors_to_the_direct_engine() {
+        use crate::sched::batch_backend::BatchedEngineBackend;
+        use crate::sched::testkit::{fake_options, Scratch};
+        use std::os::unix::fs::PermissionsExt;
+        let scratch = Scratch::new();
+        let key = scratch.file("key");
+        std::fs::write(&key, [7; 32]).unwrap();
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let pairs: Vec<_> = (0..4).map(|_| UnixStream::pair().unwrap()).collect();
+        let fds: [i32; 4] = std::array::from_fn(|i| pairs[i].0.as_raw_fd());
+        for (s, _) in &pairs {
+            s.set_nonblocking(true).unwrap();
+        }
+        let exe = scratch.file("engine");
+        std::fs::write(
+            &exe,
+            r#"#!/usr/bin/env python3
+import os,sys
+fds=list(map(int,sys.argv[sys.argv.index("--pd-usb4-fds")+1].split(",")))
+assert len(fds)==4
+for fd in fds: os.fstat(fd)
+open(sys.argv[0]+".received","w").write(str(fds))
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path = scratch.file("config");
+        let doc = include_str!("../../../../docs/PREFILL_DECODE.md");
+        let sample = doc.split_once("```json\n").unwrap().1.split_once("\n```").unwrap().0;
+        let mut fields = super::super::testkit::d(sample);
+        let socket = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = socket.local_addr().unwrap();
+        drop(socket);
+        fields.insert("control".into(), Value::str(addr.to_string()));
+        fields.insert("port".into(), Value::Int(12345));
+        fields.insert("key-file".into(), Value::str(key));
+        fields.insert(
+            "transport".into(),
+            pyjson::loads(&format!(r#"{{"kind":"usb4stream-v1","fds":{fds:?}}}"#)).unwrap(),
+        );
+        for role in ["send", "recv"] {
+            fields.insert("role".into(), Value::str(role));
+            if role == "recv" {
+                let bind = fields.insert("bind".into(), Value::str("127.0.0.3,127.0.0.4")).unwrap();
+                fields.insert("peer".into(), bind);
+            }
+            let text = pyjson::dumps(&Value::Dict(fields.clone()));
+            std::fs::write(&path, &text).unwrap();
+            let mut closed = fields.clone();
+            closed.insert(
+                "transport".into(),
+                pyjson::loads(r#"{"kind":"usb4stream-v1","fds":[2147483647,8,9,10]}"#).unwrap(),
+            );
+            let error = parse_config(&pyjson::dumps(&Value::Dict(closed)), role == "send").err().unwrap().to_string();
+            assert!(error.contains("transport") && error.contains("2147483647"), "{error}");
+            let (config, _) = parse_config(&text, role == "send").unwrap();
+            assert!(config.transport == Transport::Usb && config.streams == Some(fds));
+            if role == "send" {
+                assert!(producer(vec![exe.clone().into(), "--pd-config".into(), path.clone().into()]).is_err());
+            } else {
+                let mut opts = fake_options(&[]);
+                opts.executable = exe.clone();
+                opts.engine_options = vec!["--pd-config".into(), path.clone()];
+                let Err(error) = BatchedEngineBackend::start(opts.clone()) else { panic!("launcher accepted") };
+                assert!(format!("{error:?}").contains("direct subprocess"));
+                opts.launcher = None;
+                assert!(BatchedEngineBackend::start(opts).is_err());
+            }
+            assert_eq!(scratch.read("engine.received"), format!("{fds:?}"));
+            std::fs::remove_file(scratch.file("engine.received")).unwrap();
+        }
+    }
+
+    #[test]
+    fn usb4_child_inheritance_does_not_expose_other_cloexec_descriptors() {
+        let sockets: Vec<_> = (0..4).map(|_| UnixStream::pair().unwrap()).collect();
+        let lanes = std::array::from_fn(|i| sockets[i].0.as_raw_fd());
+        // A trusted supervisor leaves these descriptors inheritable on exec.
+        // Test the transition explicitly since UnixStream::pair starts CLOEXEC.
+        for fd in lanes {
+            // SAFETY: only the test-owned socket pairs have their flags changed.
+            assert_eq!(unsafe { libc::fcntl(fd, libc::F_SETFD, 0) }, 0);
+        }
+        protect_streams(lanes).unwrap();
+        let hidden = sockets[0].1.as_raw_fd();
+        let mut child = Command::new("sh");
+        child
+            .arg("-c")
+            .arg(format!(
+                "test ! -e /proc/self/fd/{hidden} || exit 1; for f do test -S /proc/self/fd/$f || exit 1; done"
+            ))
+            .arg("sh")
+            .args(lanes.map(|f| f.to_string()));
+        inherit_streams(&mut child, Some(lanes));
+        assert!(child.status().unwrap().success());
+        for fd in lanes {
+            // SAFETY: F_GETFD only reads the flags of the live socket.
+            assert_eq!(unsafe { libc::fcntl(fd, libc::F_GETFD) }, libc::FD_CLOEXEC);
+        }
+    }
+
+    #[test]
+    fn usb4_rejects_files_and_other_devices_before_changing_any_flags() {
+        let sockets: Vec<_> = (0..4).map(|_| UnixStream::pair().unwrap()).collect();
+        let mut lanes: [i32; 4] = std::array::from_fn(|i| sockets[i].0.as_raw_fd());
+        // SAFETY: only the test-owned socket has its flags changed.
+        assert_eq!(unsafe { libc::fcntl(lanes[0], libc::F_SETFD, 0) }, 0);
+        // A regular file, and a character device with another major number.
+        for path in [std::env::current_exe().unwrap(), "/dev/null".into()] {
+            let file = std::fs::File::open(path).unwrap();
+            lanes[3] = file.as_raw_fd();
+            let error = protect_streams(lanes).unwrap_err().to_string();
+            assert!(error.contains("not a USB4STREAM device"), "{error}");
+            // SAFETY: F_GETFD only reads the flags of the live socket.
+            assert_eq!(unsafe { libc::fcntl(lanes[0], libc::F_GETFD) }, 0);
+        }
+    }
+
+    #[test]
+    fn usb4_decoder_fence_refuses_credit_and_stops_remote_offers() {
+        use super::super::testkit::{scripted, v};
+        for (transport, message, expected) in [
+            (Transport::Usb, "USB4 group fenced", true),
+            (Transport::Usb, "PD reservation exceeds receiver limits", false),
+            (Transport::Tcp, "USB4 group fenced", false),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let mut cfg = loopback_config(&listener);
+            cfg.transport = transport;
+            let mut s = scripted();
+            Arc::get_mut(&mut s.batch.shared).unwrap().pd =
+                Some(Box::new(Router { config: Some(cfg.clone()), ..Router::default() }));
+            s.link.push([
+                v(&format!(r#"{{"event":"error","recoverable":true,"error":"{message}"}}"#)),
+                v(r#"{"event":"batch_end","op":"pd_reserve"}"#),
+            ]);
+            let until = Instant::now() + Duration::from_secs(5);
+            let error = std::thread::scope(|scope| {
+                let submitter = scope.spawn(|| {
+                    submit_reserved(VALID, &cfg, until, Execution::for_rows(3), &mut || false, |gone| {
+                        Lease::new(&cfg.admission, "c".repeat(64)).wait(3, false, 8, until, gone)
+                    })
+                    .unwrap_err()
+                });
+                while !submitter.is_finished() {
+                    s.batch.work_once().unwrap();
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                submitter.join().unwrap()
+            });
+            assert_eq!(is_fenced(&error), expected, "{error}");
+            assert_eq!(cfg.admission.fenced.load(std::sync::atomic::Ordering::Acquire), expected);
+            // No credit was granted, so there is no producer work or cancel.
+            assert_eq!(listener.accept().unwrap_err().kind(), io::ErrorKind::WouldBlock);
+            assert_eq!(s.link.ops(), ["pd_reserve"]);
+            assert!(lock(&cfg.admission.queue).control.is_empty());
+        }
+    }
+
+    #[test]
+    fn usb4_transport_is_explicit_and_rejects_malformed_descriptor_sets() {
+        let read = |s: &str| transport_fds(Some(&pyjson::loads(s).unwrap()));
+        assert_eq!(transport_fds(None).unwrap(), None);
+        assert_eq!(read(r#"{"kind":"tcp"}"#).unwrap(), None);
+        assert_eq!(read(r#"{"kind":"usb4stream-v1","fds":[20,21,22,23]}"#).unwrap(), Some([20, 21, 22, 23]));
+        for bad in [
+            "null",
+            r#"{"kind":"other"}"#,
+            r#"{"kind":"tcp","fds":[]}"#,
+            r#"{"kind":"usb4stream-v1","fds":[20,21,22]}"#,
+            r#"{"kind":"usb4stream-v1","fds":[20,21,22,20]}"#,
+            r#"{"kind":"usb4stream-v1","fds":[1,21,22,23]}"#,
+            r#"{"kind":"usb4stream-v1","fds":[20,21,22,23.0]}"#,
+            r#"{"kind":"usb4stream-v1","fds":[20,21,22,23],"spin":true}"#,
+            r#"{"kind":"usb4stream-v1","fds":[20,21,22,23],"fallback":"tcp"}"#,
+            r#"{"kind":"usb4stream-v1","fds":[20,21,22,23],"fallback":true}"#,
+        ] {
+            assert!(read(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]
@@ -1754,6 +2250,8 @@ echo '{"event":"batch_end","op":"close"}'
     }
     fn loopback_config(listener: &TcpListener) -> Config {
         Config {
+            streams: None,
+            transport: Transport::Tcp,
             admission: Default::default(),
             bind: std::net::Ipv4Addr::LOCALHOST,
             peer: std::net::Ipv4Addr::LOCALHOST,
