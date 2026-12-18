@@ -341,6 +341,20 @@ void CheckTreeSampling() {
   assert(child.fork.Key(3,1)==1 && child.fork.Key(3,2)==3 && child.fork.Key(3,3)==-1);
   const auto spine=PlanTree(6,[&](int,int) { return strong; },5,8);
   assert(spine.Valid() && spine.count==6 && !spine.fork.Branched());
+  // Exercise all three wider budgets. Both siblings are likely enough
+  // to keep, but neither can evict a stronger step from the spine.
+  for (int budget:{6,7,8}) {
+    auto wide=PlanTree(6,[&](int j,int) {
+      if (!j) return DraftPair{7,8,.75f,.25f};
+      if (j==1) return DraftPair{9,10,.68f,.32f};
+      return strong;
+    },5,budget);
+    assert(wide.Valid() && wide.count==budget && wide.fork.Depth(5)==5);
+    if (budget>=7) assert(wide.fork.Child(wide.Input(),0,8)==6);
+    if (budget==8) assert(wide.fork.Child(wide.Input(),1,10)==7);
+  }
+  const auto greedy=RankDraft(Packet{3,{{5,1.f},{3,1.f},{4,0.f}}},{},77,0);
+  assert(greedy.first==3 && greedy.second==5 && greedy.primary==greedy.alternate);
   TreeWindow both{{1,2,3,4,5,6,7,8},8,{1,6,0}};
   assert(both.Valid());
   auto f=both.fork;
