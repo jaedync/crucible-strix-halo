@@ -676,10 +676,11 @@ impl ToolOutput {
         self.check_policy(&calls)?;
         let mut budget = WorkBudget::new();
         for call in &calls {
-            let parameters = call_name(call)
+            let definition = call_name(call)
                 .and_then(|name| self.definitions.get(name))
-                .and_then(|function| function.get("parameters"))
                 .ok_or_else(|| malformed("the function is not advertised.", "unknown_function"))?;
+            let strict = matches!(definition.get("strict"), Some(Value::Bool(true)));
+            let parameters = dict_get(definition, "parameters", &EMPTY_DICT)?;
             let args = call
                 .get("function")
                 .and_then(|f| f.get("arguments"))
@@ -689,7 +690,10 @@ impl ToolOutput {
                 .map_err(|_| malformed("invalid function arguments.", "parameter_json"))?;
             json_value(&args, false, 0)?;
             if !matches(&args, parameters, parameters, &mut budget)? {
-                return Err(malformed("the arguments do not match the advertised schema.", "schema_mismatch"));
+                if strict {
+                    return Err(malformed("the arguments do not match the advertised schema.", "schema_mismatch"));
+                }
+                self.unchecked.push("schema_mismatch");
             }
         }
         self.streamed(calls)
