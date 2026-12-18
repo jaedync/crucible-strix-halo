@@ -452,9 +452,9 @@ fn nemochonk_stream_and_message_check_parallel_calls_before_release() {
         None,
         Arc::new(Lines::default()),
     );
-    let body = r#"{"messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function",
-        "function":{"name":"ping","parameters":{"type":"object","properties":{"n":{"type":"integer"}}}}}]}"#;
-    let mut request = validate(body, "chat", &opts("crucible")).unwrap();
+    let strict_body = r#"{"messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function",
+        "function":{"name":"ping","strict":true,"parameters":{"type":"object","properties":{"n":{"type":"integer"}}}}}]}"#;
+    let mut request = validate(strict_body, "chat", &opts("crucible")).unwrap();
     for stream in [false, true] {
         request.stream = stream;
         for (tail, finish, count) in [
@@ -489,6 +489,24 @@ fn nemochonk_stream_and_message_check_parallel_calls_before_release() {
             assert_eq!(text.matches("ping").count(), count);
             assert!(!text.contains("[THINK]") && !text.contains("[ARGS]"));
         }
+    }
+    // Non-strict tool calls with a schema mismatch must pass through so the client can return a tool error.
+    let non_strict_body = r#"{"messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function",
+        "function":{"name":"ping","parameters":{"type":"object","properties":{"n":{"type":"integer"}}}}}]}"#;
+    let mut non_strict_req = validate(non_strict_body, "chat", &opts("crucible")).unwrap();
+    for stream in [false, true] {
+        non_strict_req.stream = stream;
+        let (mut w, raw) = wire();
+        let mut response = CompletionResponse::new(&s, &non_strict_req, &[1], None).unwrap();
+        for token in [34, 1001, 35, 1002, 9, 1003, 32, 1005, 2] {
+            response.token(&mut w, &s, token, Value::Null).unwrap();
+        }
+        response.finish(&mut w, &s, &crucible_server::dict! {"finish_reason" => "stop"}).unwrap();
+        let m = response.message.unwrap();
+        assert_eq!(m.get("tool_calls").and_then(Value::as_list).map_or(0, <[_]>::len), 1);
+        assert_eq!(response.tools.as_ref().unwrap().unchecked, vec!["schema_mismatch"]);
+        let text = String::from_utf8(raw.lock().unwrap().clone()).unwrap();
+        assert!(text.contains("ping"));
     }
 }
 
@@ -547,7 +565,7 @@ fn inkling_withholds_parallel_calls_until_eos_at_the_token_limit() {
 #[test]
 fn inkling_checks_native_tool_blocks_before_returning_calls() {
     let body = r#"{"messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function",
-        "function":{"name":"ping","parameters":{"type":"object","properties":{"n":{"type":"integer"}}}}}]}"#;
+        "function":{"name":"ping","strict":true,"parameters":{"type":"object","properties":{"n":{"type":"integer"}}}}}]}"#;
     let initial = validate(body, "chat", &opts("crucible")).unwrap();
     for (name, args, choice, parallel, count, valid) in [
         ("ping", "{}", "auto", true, 1, true),
