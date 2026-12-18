@@ -304,7 +304,23 @@ void packed_wide(hipStream_t stream) {
     check(k::LaunchWideResidual(stream,rows,f.streams.p,f.a(),mode%2 ? f.b() : k::WideRead{},write,true));
     invalid(k::LaunchWideResidual(stream,rows,packed.p,g.a()));
     invalid(k::LaunchWideResidual(stream,rows,packed.p,{},g.b(),write,true));
-    check(k::LaunchWideResidual(stream,rows,packed.p,g.a(),mode%2 ? g.b() : k::WideRead{},write,true));
+    auto second=mode%2 ? g.b() : k::WideRead{};
+    if (!write.update) {
+      check(k::LaunchWideResidual(stream,rows,packed.p,g.a(),second,write,true));
+    } else {
+      WideGpu h(x);
+      Device<k::WideFactors> factors(1);
+      k::PrepareWide<<<1,32,0,stream>>>(g.a().logits,second.logits,write.logits,write.retention,factors.p);
+      check(hipGetLastError());
+      check(hipStreamSynchronize(stream));
+      const auto values=factors.get()[0];
+      check(k::ApplyWide(stream,rows,packed.p,g.a(),second,write,values));
+      check(k::ApplyWide(stream,rows,h.streams.p,h.a(),mode%2 ? h.b() : k::WideRead{},write,values));
+      check(hipStreamSynchronize(stream));
+      compare("prepared streams",h.streams.get(),f.streams.get(),true);
+      compare("prepared first",h.first.get(),f.first.get(),true);
+      if (mode%2) compare("prepared second",h.second.get(),f.second.get(),true);
+    }
     check(hipStreamSynchronize(stream));
     auto s=packed.get();
     std::transform(s.begin(),s.end(),x.streams.begin(),r::unpack);

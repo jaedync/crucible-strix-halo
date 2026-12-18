@@ -37,6 +37,7 @@ class Model {
   virtual void Save() = 0;
   virtual void Rollback(std::span<const int> kept, int pos) = 0;
   virtual void Synchronize() = 0;
+  // Return one to depth candidates. A close draft decision can shorten the pass.
   virtual std::vector<int> Propose(int token, int pos, int depth) = 0;
   virtual void Target(std::span<const int> tokens, int pos, int logit_rows) = 0;
   virtual void Commit(std::span<const int> tokens, int pos, bool mtp) = 0;

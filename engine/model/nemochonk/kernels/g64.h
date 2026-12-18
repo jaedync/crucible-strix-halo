@@ -1,15 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
-#include "mxfp8.h"
+#include "g32.h"
 
 namespace crucible::nemochonk::kernels::g64 {
-struct Matrix {
-  uint8_t* values;
-  uint16_t* scales;
-  int n,k;
-  bool panel=false;
-};
-
 // Group 32 rows by their 64-byte strips. A prefill wave reads both halves
 // of each strip in consecutive iterations. The two heads stay row-major.
 __device__ __forceinline__ unsigned PanelOffset(unsigned row, unsigned j) {
@@ -107,19 +100,25 @@ __global__ void __launch_bounds__(256) PackedDense(Matrix a,const uint16_t* x,fl
       x+first*K,y+first*a.n,128,a.n,K,a.n,false);
 }
 
-template<bool Prepare=false,bool Activate=false>
-inline hipError_t ProjectPanel(Matrix a,const float* x,float* y,int rows,uint16_t* packed) {
+template<bool Prepare=false,bool Activate=false,bool Round=true>
+inline hipError_t ProjectPanel(Matrix a,const float* x,float* y,int rows,uint16_t* packed,uint16_t* tile=nullptr) {
   if (a.n%128 || rows<=0 || rows%128) return hipErrorInvalidValue;
   auto launch=[&]<int K>() {
     PackPanel<K,Prepare,Activate><<<rows*K/(Prepare ? 256 : 2048),256>>>(x,packed);
     auto status=hipGetLastError();
     if (status!=hipSuccess) return status;
+    if (tile && a.bits!=8 && rows%512==0) return ProjectTiles<Round>(a,packed,y,rows,tile);
+    if constexpr (!Round) return hipErrorInvalidValue;
     dim3 grid(a.n/128,rows/128);
-    if constexpr (K==3072) Panel3072<true,true><<<grid,256>>>(a,packed,y,rows);
+    if (a.bits==4) LowPanel<4><<<grid,256>>>(a,packed,y);
+    else if (a.bits==5) LowPanel<5><<<grid,256>>>(a,packed,y);
+    else if (a.bits==6) LowPanel<6><<<grid,256>>>(a,packed,y);
+    else if constexpr (K==3072) Panel3072<true,true><<<grid,256>>>(a,packed,y,rows);
     else PackedDense<K><<<grid,256>>>(a,packed,y);
     return hipGetLastError();
   };
-  if (a.panel && a.k==3072) return launch.template operator()<3072>();
+  if ((a.panel || a.bits!=8) && a.k==3072) return launch.template operator()<3072>();
+  if (a.bits!=8 && a.k==1536 && tile && rows%512==0) return launch.template operator()<1536>();
   if (!a.panel && a.k==4096) return launch.template operator()<4096>();
   if (!a.panel && a.k==linear::kMaxDenseK) return launch.template operator()<linear::kMaxDenseK>();
   return hipErrorInvalidValue;
@@ -127,10 +126,10 @@ inline hipError_t ProjectPanel(Matrix a,const float* x,float* y,int rows,uint16_
 
 // Keep the same FMA and reduction trees for AR and verification. During
 // four-row verification a pair of panel columns shares the activation loads.
-template<int Rows,bool Four,bool Round,int K,bool Panel=false>
-__device__ __forceinline__ void Dot(Matrix a,const float* x,float* y) {
+template<int Rows,bool Four,bool Round,int K,bool Panel=false,bool Indexed=false>
+__device__ __forceinline__ void Dot(Matrix a,const float* x,float* y,unsigned id=0) {
   constexpr int width=Four ? 32 : 16, cols=Panel && Rows==4 ? 2 : 1;
-  const unsigned row=(blockIdx.x*linear::kWaves+threadIdx.x/32)*cols, lane=threadIdx.x&31;
+  const unsigned row=Indexed ? id : (blockIdx.x*linear::kWaves+threadIdx.x/32)*cols, lane=threadIdx.x&31;
   if (!Panel && row>=unsigned(a.n)) return;
   const int k=K ? K : a.k;
   const auto wr=StreamRsrc(reinterpret_cast<const uint32_t*>(a.values),a.n*k/(Four ? 2 : 1));
@@ -194,6 +193,29 @@ static __global__ void __launch_bounds__(linear::kNemoThreads) Q4G64DraftHead(Ma
   Dot<1,true,false,3072>(a,x,y);
 }
 
+// Rare tokens are not uniformly distributed among Tekken ranks. Keep
+// the best contextual candidate in each 32-token band outside the prefix.
+static __global__ void __launch_bounds__(linear::kNemoThreads) DraftTailKernel(
+    Matrix a,const float* x,float* y,const float* prior,int prefix) {
+  const int lane=threadIdx.x&31;
+  const unsigned first=prefix+blockIdx.x*linear::kNemoThreads+(threadIdx.x&~31u);
+  const float v=prior[first+lane];
+  float peak=v;
+#pragma unroll
+  for (int d=16;d;d/=2) peak=fmaxf(peak,__shfl_xor(peak,d,32));
+  const unsigned mask=__ballot(v==peak);
+  const int selected=mask ? __ffs(mask)-1 : 0;
+  if (lane!=selected) y[first+lane]=-INFINITY;
+  Dot<1,false,false,3072,false,true>(a,x,y,first+selected);
+}
+
+inline hipError_t DraftTail(Matrix a,const float* x,float* y,const float* prior,int prefix) {
+  if (prefix<0 || prefix>=a.n || (a.n-prefix)%linear::kNemoThreads || a.k!=3072 || a.panel || a.bits!=8)
+    return hipErrorInvalidValue;
+  DraftTailKernel<<<(a.n-prefix)/linear::kNemoThreads,linear::kNemoThreads>>>(a,x,y,prior,prefix);
+  return hipGetLastError();
+}
+
 inline hipError_t Draft(Matrix a,const float* x,float* y) {
   Q4G64DraftHead<<<(a.n+linear::kWaves-1)/linear::kWaves,linear::kNemoThreads>>>(a,x,y);
   return hipGetLastError();
@@ -201,6 +223,9 @@ inline hipError_t Draft(Matrix a,const float* x,float* y) {
 
 template<bool Round>
 inline hipError_t Project(Matrix a,const float* x,float* y,int rows,bool prefill=false) {
+  if (a.bits==4) return ProjectLow<4,Round>(a,x,y,rows,prefill);
+  if (a.bits==5) return ProjectLow<5,Round>(a,x,y,rows,prefill);
+  if (a.bits==6) return ProjectLow<6,Round>(a,x,y,rows,prefill);
   constexpr int threads=linear::kNemoThreads;
   const unsigned blocks=(a.n+linear::kWaves-1)/linear::kWaves;
   auto launch=[&]<int R>() {

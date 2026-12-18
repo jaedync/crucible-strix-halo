@@ -21,7 +21,7 @@ struct Fake : Model {
   }
   std::vector<float> scores = std::vector<float>(4*32);
   std::array<int,4> greedy{};
-  int fetched=0;
+  int fetched=0, draft_limit=3, proposed=0;
   std::span<const int> Greedy() const override { return greedy; }
   void Reset() override { end = 0; state = 0; }
   size_t SnapshotBytes(int, bool) const override { return sizeof(state); }
@@ -50,6 +50,8 @@ struct Fake : Model {
   std::vector<int> Propose(int id, int pos, int depth) override {
     assert(pos == end);
     auto s = state;
+    depth=std::min(depth,draft_limit);
+    proposed+=depth;
     std::vector<int> proposals;
     for (int i=0; i<depth; ++i) {
       id = Next(s, id);
@@ -294,6 +296,8 @@ int main() {
     req.ids.resize(1 + rng()%48);
     for (auto& v : req.ids) v = rng()%32;
     model.limit = rng()%4;
+    model.draft_limit = 1+rng()%3;
+    model.proposed = 0;
     if (trial%3==0) req.stop_ids = {6,10};
     if (trial%7==0) req.presence_penalty = .75;
     if (trial%9==0) req.temperature = .6;
@@ -312,6 +316,7 @@ int main() {
         assert(!done && e.request_id==uint64_t(trial));
         if (e.kind==CRUCIBLE_EVENT_DONE) {
           assert(e.completion_tokens==uint64_t(count));
+          assert(e.draft_proposed==model.proposed);
           assert(e.stopped || count == req.max_tokens);
           done = true;
         } else {

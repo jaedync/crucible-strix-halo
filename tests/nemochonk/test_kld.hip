@@ -95,7 +95,7 @@ int main(int argc, char** argv) {
     }
     const auto rows=cases[0].tokens.size()+cases[1].tokens.size();
     Require(rows>=64 && std::isfinite(sum),"insufficient valid logit rows");
-    std::printf("KL(exact||Q8) nats=%.17g top1=%d/%zu (%.10f%%) vocab=%d\n",sum/rows,matches,rows,100.*matches/rows,kVocab);
+    std::printf("KL(exact||runtime) nats=%.17g top1=%d/%zu (%.10f%%) vocab=%d\n",sum/rows,matches,rows,100.*matches/rows,kVocab);
   } catch (const std::exception& e) {
     std::fprintf(stderr,"KLD: %s\n",e.what());
     return 1;

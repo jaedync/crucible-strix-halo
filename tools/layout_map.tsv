@@ -476,6 +476,7 @@ engine/model/nemochonk/kernels/README.md	engine/model/nemochonk/kernels/README.m
 engine/model/nemochonk/kernels/decode.h	engine/model/nemochonk/kernels/decode.h	model/nemochonk/kernels	Wave32 R=1..4 dense and MXFP4 routed decode kernels.	Tests: tests/nemochonk/kernel_linear.hip.
 engine/model/nemochonk/kernels/dsa.h	engine/model/nemochonk/kernels/dsa.h	model/nemochonk/kernels	FP8 Lightning indexer and split-K sparse MQA kernels.	Tests: tests/nemochonk/kernel_dsa.hip.
 engine/model/nemochonk/kernels/formats.h	engine/model/nemochonk/kernels/formats.h	model/nemochonk/kernels	MXFP4 E2M1, MXFP8 E4M3, and UE8M0 conversion helpers.	Tests: tests/nemochonk/kernel_formats.cc.
+engine/model/nemochonk/kernels/g32.h	engine/model/nemochonk/kernels/g32.h	model/nemochonk/kernels	Mixed projection packing, Wave32 verification and tiled BF16 WMMA.	Tests: tests/nemochonk/kernel_g64.hip.
 engine/model/nemochonk/kernels/g64.h	engine/model/nemochonk/kernels/g64.h	model/nemochonk/kernels	Symmetric Q8 and Q4 pack, Wave32 decode and BF16 WMMA projection.	Tests: tests/nemochonk/kernel_g64.hip.
 engine/model/nemochonk/kernels/gdp.h	engine/model/nemochonk/kernels/gdp.h	model/nemochonk/kernels	Fused 3-Householder GDP recurrence and prefill kernels.	Tests: tests/nemochonk/kernel_gdp.hip.
 engine/model/nemochonk/kernels/huffman.h	engine/model/nemochonk/kernels/huffman.h	model/nemochonk/kernels	Host Wave32 BF16 Huffman encoder and table builder.	Tests: tests/nemochonk/kernel_huffman_test.cc.

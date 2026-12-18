@@ -94,7 +94,8 @@ int main(int argc,char** argv) try {
   SessionConfig cfg;
   cfg.cache_mib = 2048;
   auto session = engine->CreateSession(cfg);
-  for (int n : {83,26718}) Exercise(*engine,*session,n);
+  // The 125-token append crosses the first WMMA attention tile.
+  for (int n : {83,125,26718}) Exercise(*engine,*session,n);
   return 0;
 } catch (const std::exception& e) {
   std::fprintf(stderr,"Nano cache: %s\n",e.what());

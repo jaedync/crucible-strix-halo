@@ -82,7 +82,24 @@ class Network final : public Model {
 #ifdef __HIPCC__
         snapshot_(gpu::kSnapshots), cap_(capacity) {
     for (int i=0;i<=kDsa;++i) kv_[i].Allocate(cap_,i==kDsa);
-    if (!exact_) HIP_OK(kernels::linear::InitActivationTable(a_->gpu.activation));
+    if (!exact_) {
+      HIP_OK(kernels::linear::InitActivationTable(a_->gpu.activation));
+      // The concatenated GDP input is the largest packed projection.
+      static_assert(kernels::kGdpInput>=kDenseWidth);
+      static_assert(kernels::dsa_detail::kPanelLimit*sizeof(kernels::dsa_detail::Decoded) <=
+                    size_t(kernels::kGdpInput)*kWidth*sizeof(uint16_t));
+      tiles_.Allocate(size_t(kernels::kGdpInput)*kWidth*sizeof(uint16_t));
+      Buffer prepared(sizeof(wide_));
+      auto* factors=reinterpret_cast<kernels::WideFactors*>(prepared.Data());
+      for (size_t i=0;i<kPattern.size();++i) {
+        const auto& l=plan_.layers[i];
+        const auto& next=i+1<kPattern.size() ? plan_.layers[i+1].first : plan_.readout;
+        const auto shortcut=i+1<kPattern.size() ? plan_.layers[i+1].shortcut.read : nullptr;
+        kernels::PrepareWide<<<1,32>>>(next.read,shortcut,l.write,l.retention,factors+i);
+        HIP_OK(hipGetLastError());
+      }
+      Buffer::Fetch(wide_.data(),factors,sizeof(wide_));
+    }
 #else
         snapshot_(kBank), scratch_(dsa_scratch_bytes(capacity)), cap_(capacity) {
     for (int i=0;i<=kDsa;++i) kv_[i].Allocate(dsa_row_bytes(i==kDsa)*cap_);
@@ -244,7 +261,16 @@ class Network final : public Model {
         gpu::Select(&a_->gpu,a_->logits,a_->gpu.tokens+i,race_,pos+i+1);
       } else {
         HIP_OK(kernels::g64::Draft(plan_.draft_head,a_->feedback,a_->gpu.draft_logits));
+        // Rollback truncates logit_rows_ to the accepted prefix. Never rank
+        // tail tokens with a rejected row or advance the target sampler.
+        Require(logit_rows_>0,"proposal needs a target row");
+        const auto* prior=a_->logits+(logit_rows_-1)*kVocab;
+        HIP_OK(kernels::g64::DraftTail(plan_.target_head,a_->feedback,a_->gpu.draft_logits,prior,plan_.draft_head.n));
         gpu::Select(&a_->gpu,a_->gpu.draft_logits,a_->gpu.tokens+i,race_,pos+i+1);
+        if (i+1<depth && CloseDraft()) {
+          ids.resize(i+1);
+          break;
+        }
       }
 #else
       Draft(token,i ? a_->feedback : a_->anchor,pos+i-1);
@@ -283,6 +309,20 @@ class Network final : public Model {
   int LogitRows() const { return logit_rows_; }
  private:
 #ifdef __HIPCC__
+  // One score per block is enough to detect a close race across blocks.
+  // A tie within a block can only add verification work. It cannot change
+  // the target decision. For sampled drafts these are the perturbed scores.
+  bool CloseDraft() const {
+    constexpr float gap=1.f;
+    std::array<float,gpu::kCandidates> scores;
+    Buffer::Fetch(scores.data(),a_->gpu.maxima,sizeof(scores));
+    float best=-INFINITY, second=-INFINITY;
+    for (float value:scores) {
+      if (value>best) { second=best; best=value; }
+      else if (value>second) second=value;
+    }
+    return best-second<gap;
+  }
   uint8_t* PromptBank() {
     // Four decode rows use only the front of the 2K-row expert workspace.
     constexpr size_t offset = sizeof(a_->expert_mid)-kBank-sizeof(a_->anchor);
@@ -320,7 +360,10 @@ class Network final : public Model {
   void Bf(float* y, const float* x, Plain w, int m, int n, int k=kWidth, bool round=true) {
 #ifdef __HIPCC__
     if (!exact_) {
-      if (round) HIP_OK(kernels::g64::Project<true>(w.q8,x,y,m,prefill_));
+      if (round && m%512==0 && k==1536 && w.q8.bits!=8) {
+        auto* packed=reinterpret_cast<uint16_t*>(a_->gpu.prepared);
+        HIP_OK(kernels::g64::ProjectPanel(w.q8,x,y,m,packed,Tiles()));
+      } else if (round) HIP_OK(kernels::g64::Project<true>(w.q8,x,y,m,prefill_));
       else HIP_OK(kernels::g64::Project<false>(w.q8,x,y,m,prefill_));
       return;
     }
@@ -341,7 +384,12 @@ class Network final : public Model {
   void Mx(float* y, const float* prepared, Scaled w, int m) {
 #ifdef __HIPCC__
     if (exact_) HIP_OK(kernels::Mx8Project<true>(w.mx,prepared,y,m,w.n,true,nullptr));
-    else HIP_OK(kernels::g64::Project<true>(w.q8,prepared,y,m,prefill_));
+    else if (m%512==0 && w.q8.bits==6 && w.n>=kWidth) {
+      // The Q and O projections fit alongside a second, transposed input.
+      // Keep the original input intact for K and V.
+      auto* packed=Tiles()+size_t(w.n)*w.q8.k;
+      HIP_OK(kernels::g64::ProjectPanel(w.q8,prepared,y,m,packed,Tiles()));
+    } else HIP_OK(kernels::g64::Project<true>(w.q8,prepared,y,m,prefill_));
 #else
     Linear(y,prepared,w.weight,w.scales,m,w.n,w.k);
     Ops::Round(y,m*w.n);
@@ -359,7 +407,11 @@ class Network final : public Model {
     }
     kernels::WideRead second{};
     if (shortcut.read) second = {shortcut.read,shortcut.norm,a_->shortcut};
-    if (!exact_ && m>gpu::kMaxVerify)
+    if (!exact_ && i) {
+      if (m>gpu::kMaxVerify)
+        HIP_OK(kernels::ApplyWide(nullptr,m,a_->packed_streams,{r.read,r.norm,y},second,write,wide_[i-1]));
+      else HIP_OK(kernels::ApplyWide(nullptr,m,a_->streams,{r.read,r.norm,y},second,write,wide_[i-1]));
+    } else if (!exact_ && m>gpu::kMaxVerify)
       HIP_OK(kernels::LaunchWideResidual(nullptr,m,a_->packed_streams,{r.read,r.norm,y},second,write,true));
     else HIP_OK(kernels::LaunchWideResidual(nullptr,m,a_->streams,{r.read,r.norm,y},second,write,true));
   }
@@ -374,7 +426,7 @@ class Network final : public Model {
     kernels::GdpRows io{};
     if (!exact_ && m%128==0) {
       auto* packed=reinterpret_cast<uint16_t*>(a_->gpu.prepared);
-      HIP_OK(kernels::g64::ProjectPanel(w.input,a_->x,a_->expert_mid,m,packed));
+      HIP_OK(kernels::g64::ProjectPanel(w.input,a_->x,a_->expert_mid,m,packed,Tiles()));
       HIP_OK(kernels::g64::Project<true>(w.logits,a_->x,a_->routing,m));
       io={a_->expert_mid,a_->routing,a_->heads,kernels::kGdpInput,kernels::kGdpLogits,kernels::kGdpOutput,true};
     } else if (exact_) {
@@ -432,7 +484,7 @@ class Network final : public Model {
       Bf(a_->iw,a_->x,w.iw,m,4);
     }
 #ifdef __HIPCC__
-    kv_[layer].Attend(&a_->gpu.attention,a_->q,a_->k,a_->v,a_->iq,a_->ik,a_->iw,a_->heads,pos,m,layer==kDsa,exact_,prefill_);
+    kv_[layer].Attend(&a_->gpu.attention,a_->q,a_->k,a_->v,a_->iq,a_->ik,a_->iw,a_->heads,pos,m,layer==kDsa,exact_,prefill_,Tiles());
 #else
     for (int i=0;i<m;++i)
       Dsa(a_->heads+i*4096,a_->q+i*4096,a_->k+i*256,a_->v+i*256,a_->iq+i*512,
@@ -444,8 +496,8 @@ class Network final : public Model {
 #ifdef __HIPCC__
     if (!exact_ && m%128==0) {
       auto* packed=reinterpret_cast<uint16_t*>(a_->gpu.prepared);
-      HIP_OK(kernels::g64::ProjectPanel<true>(w.w1.q8,a_->x,a_->mid,m,packed));
-      HIP_OK((kernels::g64::ProjectPanel<true,true>(w.w2.q8,a_->mid,a_->update,m,packed)));
+      HIP_OK(kernels::g64::ProjectPanel<true>(w.w1.q8,a_->x,a_->mid,m,packed,Tiles()));
+      HIP_OK((kernels::g64::ProjectPanel<true,true>(w.w2.q8,a_->mid,a_->update,m,packed,Tiles())));
       return;
     }
 #endif
@@ -460,9 +512,20 @@ class Network final : public Model {
 #endif
   }
   void Mixture(const ExpertWeights& w, int m, bool draft) {
-    Bf(a_->routing,a_->shortcut,w.gate,m,kExperts,kWidth,false);
-    // The expert input preparation already rounds the latent projection.
-    Bf(a_->down,a_->shortcut,w.down,m,kLatent,kWidth,false);
+#ifdef __HIPCC__
+    if (!exact_ && !draft && m%512==0) {
+      // Routing and the latent projection read the same shortcut. Transpose
+      // it only once. Both outputs stay FP32 until expert preparation.
+      auto* packed=reinterpret_cast<uint16_t*>(a_->gpu.prepared);
+      HIP_OK((kernels::g64::ProjectPanel<false,false,false>(w.down.q8,a_->shortcut,a_->down,m,packed,Tiles())));
+      kernels::g64::Panel3072<false,true><<<dim3(kExperts/128,m/128),256>>>(w.gate.q8,packed,a_->routing,m);
+      HIP_OK(hipGetLastError());
+    } else
+#endif
+    {
+      Bf(a_->routing,a_->shortcut,w.gate,m,kExperts,kWidth,false);
+      Bf(a_->down,a_->shortcut,w.down,m,kLatent,kWidth,false);
+    }
     auto table = w.table;
 #ifdef __HIPCC__
     Ops::Route(a_->indices,a_->weights,a_->routing,w.bias,m);
@@ -543,6 +606,9 @@ class Network final : public Model {
   Workspace* a_;
   Buffer state_, snapshot_;
 #ifdef __HIPCC__
+  uint16_t* Tiles() const { return reinterpret_cast<uint16_t*>(tiles_.Data()); }
+  Buffer tiles_;
+  std::array<kernels::WideFactors,kPattern.size()> wide_{};
   std::array<gpu::Cache,kDsa+1> kv_;
   Race race_{};
   std::array<Packet,gpu::kMaxVerify> packets_;
