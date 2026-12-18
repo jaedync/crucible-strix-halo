@@ -7,7 +7,10 @@ GDP inputs use Q4. Dense and shared FFNs and routed down projections use Q5.
 GDP outputs and DSA query, key, value and output projections use Q6.
 Each group of 32 weights shares a signed BF16 scale fitted by least squares.
 The router, index projections and first 65,536 output IDs use `Q8_G64`. The other 196,608 output IDs use Q6 with 32 weights per scale.
-Both modes keep routed experts in native `MXFP4`. `CRUCIBLE_EXACT=1` keeps the original `MXFP8` and BF16 projections.
+Both modes keep the MXFP4 weight codes. The default path also packs the UE8M0 scales without rounding.
+W1 stores a base exponent and twelve 2-bit differences per word. W2 stores sixteen 2-bit differences from 119.
+A tagged word selects a raw block for outliers or a tag collision. Each projection reads the original exponents.
+`CRUCIBLE_EXACT=1` keeps raw scales and the original MXFP8 and BF16 projections.
 
 Sources: [Mistral's inference code](https://github.com/mistral/Mistral5-NemoChonk-Preview/tree/16916ca8d880553d3fa46e40715654c1b6d2f2c3/vllm/models/mistral/mistral_large5/nvidia),
 its `common/layer_pattern.py` and `transformers_utils/configs/mistral.py`, and
@@ -134,8 +137,17 @@ With six or more active requests, the default path skips MTP. It updates draft k
 Speculation resumes when the batch shrinks. Exact mode keeps the requested MTP depth.
 
 The first 16,384 IDs use a Q4 draft head. Each remaining band of 32 IDs contributes one candidate.
-The draft selects that ID from the last committed target row and scores it with the target weights.
-The target always verifies against the full vocabulary.
+The draft ranks each band with the previous committed row. It can use coarse scores for this ranking only.
+It scores the selected ID with the target weights.
+
+For eligible greedy or min-p requests, a Q4 screen bounds all target scores at widths one through eight.
+Each bound includes the residual norm times the hidden norm and a rounding allowance.
+A set of exact scores gives a lower bound on the maximum. The verifier keeps ties and nonfinite bounds.
+It skips an ID only if its upper bound falls below that lower bound plus the sampling margin.
+The verifier recomputes surviving scores with the original Q8 or Q6 projection before sampling.
+For a full logit request, it recomputes the complete row from the saved hidden vector.
+A tree commit preserves this vector for the selected leaf.
+
 For the vendor sampler, the target and draft use the same random key for each seed, absolute position and token ID.
 The target selects the largest `p_i / (-log U_i)` after filtering. Independent exponential clocks with rates `p_i` give each ID probability `p_i`.
 The verifier emits that draw even on a mismatch. The draft changes only the number of rows that the verifier can commit.
