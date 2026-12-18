@@ -266,7 +266,8 @@ class Network final : public Model {
 #ifdef __HIPCC__
       // The previous writer and both readers use the same three streams.
       // Read the shortcut before this mixer changes the streams.
-      if (!FuseDecode(m) || (i && kPattern[i-1]!='E')) Wide(a_->x,l.first,l.shortcut,m,i);
+      if (!FuseDecode(m) || (i && kPattern[i-1]!='E' && kPattern[i-1]!='-'))
+        Wide(a_->x,l.first,l.shortcut,m,i);
       if (FuseDecode(m)) {
         const auto* next=l.shortcut.read ? &plan_.layers[i+1].experts : nullptr;
         switch (kPattern[i]) {
@@ -274,7 +275,7 @@ class Network final : public Model {
           case '*': Attention(l.attention,m,pos,l.index,next); break;
           case '-':
             gpu::DenseInput(l.dense.w1.q8,a_->x,a_->mid,m);
-            Mx(a_->update,a_->mid,l.dense.w2,m);
+            FinishDense(l.dense,m,i);
             break;
           case 'E': DecodeMixture(l.experts,m,i); break;
         }
@@ -295,7 +296,7 @@ class Network final : public Model {
 #endif
     }
 #ifdef __HIPCC__
-    Wide(a_->hidden,plan_.readout,{},m,kPattern.size());
+    if (!FuseDecode(m)) Wide(a_->hidden,plan_.readout,{},m,kPattern.size());
 #else
     Wide(a_->hidden,plan_.readout,m);
 #endif
@@ -412,6 +413,7 @@ class Network final : public Model {
  private:
 #ifdef __HIPCC__
   bool FuseDecode(int m) const { return !exact_ && !prefill_ && m<=gpu::kMaxVerify; }
+  void FinishDense(const DenseWeights&,int,size_t);
   void DecodeGdp(const RecurrentWeights&,int,int,const ExpertWeights*);
   template<int Bits=5> void DecodeMixture(const ExpertWeights&,int,size_t layer=0);
   void DecodeDraft(gpu::DraftSource,int,int,float*);
@@ -446,7 +448,6 @@ class Network final : public Model {
                                    reinterpret_cast<uint32_t*>(a_->gpu.prepared)));
       return prior;
     }
-    Buffer::Copy(Screen()->hidden,h,rows*kWidth*sizeof(float));
     HIP_OK(kernels::screen::Project(plan_.target_head,plan_.target_tail,Screen(),h,prior,a_->x,rows,margin));
     return a_->x;
   }

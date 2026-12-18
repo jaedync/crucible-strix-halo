@@ -2,6 +2,25 @@
 #pragma once
 
 namespace crucible::nemochonk {
+// Each dense layer feeds a GDP reader or the final readout. Neither
+// needs an MX input, so the last W2 block can write the next row directly.
+inline void Network::FinishDense(const DenseWeights& w,int m,size_t layer) {
+  static_assert(kPattern.back()=='-' && [] {
+    for (size_t i=1;i<kPattern.size();++i)
+      if (kPattern[i-1]=='-' && kPattern[i]!='M') return false;
+    return true;
+  }());
+  const bool last=layer+1==kPattern.size();
+  const auto first=last ? plan_.readout : plan_.layers[layer+1].first;
+  kernels::WideRead second{};
+  if (!last) {
+    const auto extra=plan_.layers[layer+1].shortcut;
+    if (extra.read) second={extra.read,extra.norm,a_->shortcut};
+  }
+  gpu::ProjectWide<false>(a_->mid,{w.w2.q8,a_->update},nullptr,{},m,
+      {a_->streams,{first.read,first.norm,last ? a_->hidden : a_->x},second,wide_[layer],&a_->gpu.output_done});
+}
+
 // A shortcut reads the same streams as GDP (or DSA), before the
 // attention update. Schedule its two projections, routing and W1 in the
 // three grids that produce the attention update. Only independent blocks

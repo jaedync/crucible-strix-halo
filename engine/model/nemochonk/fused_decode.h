@@ -238,12 +238,12 @@ struct WideFinish {
 // The final block (not necessarily the highest ID) performs the next wide
 // read. Nobody spins or waits for unscheduled work. Arrival order cannot
 // affect the 256-thread RMS tree; each row still owns exactly eight waves.
-template<int Rows>
+template<int Rows,bool Routed>
 __global__ void __launch_bounds__(256*Rows) OutputWide(
     const float* x,Projection shared,const float* mixture,Projection up,WideFinish finish) {
   const unsigned tid=threadIdx.x+256*threadIdx.y;
   unsigned wave=blockIdx.x*(8*Rows)+tid/32;
-  if (!LowRange<Rows,5,true,true>(wave,shared,x)) Q8Range<Rows,false,true>(wave,up,mixture);
+  if (!LowRange<Rows,5,true,true>(wave,shared,x) && Routed) Q8Range<Rows,false,true>(wave,up,mixture);
   __shared__ bool last;
   __threadfence();
   __syncthreads();
@@ -257,15 +257,16 @@ __global__ void __launch_bounds__(256*Rows) OutputWide(
   const k::WideWrite w{shared.y,up.y,nullptr,nullptr};
   auto store=[](int,float* y,size_t i,float v) { y[i]=v; };
   if (finish.second.output)
-    k::gdp_detail::WideBody<true,true,false,Rows>(finish.streams,finish.first,finish.second,w,finish.factors,store);
-  else k::gdp_detail::WideBody<false,true,false,Rows>(finish.streams,finish.first,finish.second,w,finish.factors,store);
+    k::gdp_detail::WideBody<true,Routed,false,Rows>(finish.streams,finish.first,finish.second,w,finish.factors,store);
+  else k::gdp_detail::WideBody<false,Routed,false,Rows>(finish.streams,finish.first,finish.second,w,finish.factors,store);
 }
 
+template<bool Routed=true>
 inline void ProjectWide(const float* x,Projection shared,const float* mixture,Projection up,int rows,WideFinish finish) {
   DecodeWidth(rows,[&]<int R>() {
-    constexpr int waves=kWidth/k::g64::kLowCols<5,R>+kWidth;
+    constexpr int waves=kWidth/k::g64::kLowCols<5,R>+(Routed ? kWidth : 0);
     static_assert(waves%(8*R)==0);
-    OutputWide<R><<<waves/(8*R),dim3(256,R)>>>(x,shared,mixture,up,finish);
+    OutputWide<R,Routed><<<waves/(8*R),dim3(256,R)>>>(x,shared,mixture,up,finish);
   });
 }
 }  // namespace crucible::nemochonk::gpu

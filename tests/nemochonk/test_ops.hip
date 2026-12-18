@@ -155,6 +155,25 @@ void CheckOutputWide() {
   }
 }
 
+void CheckDenseFinish() {
+  std::vector<float> input(4*kDenseWidth);
+  for (size_t i=0;i<input.size();++i) input[i]=(int(i%137)-68)*0.0071f;
+  fixture::Buffer<float> ref(input),streams(input),src(input),first(input),second(input),a(input),b(input);
+  fixture::Buffer<uint16_t> gain(std::vector<uint16_t>(kWidth,0x3fc0));
+  fixture::Buffer<unsigned> done(std::vector<unsigned>{0});
+  DecodeProbe dense(kWidth,kDenseWidth,5);
+  kernels::WideFactors factors{{{.25f,.5f,.75f},{.125f,.25f,.5f},{1.f,.75f,.25f},{.95f,.99f,.91f}}};
+  for (int m:{1,4,2,3,1}) {
+    check(kernels::g64::Project<true>(dense.w,src.ptr,dense.expected.ptr,m));
+    const kernels::WideWrite w{dense.expected.ptr,nullptr,nullptr,nullptr};
+    check(kernels::ApplyWide(nullptr,m,ref.ptr,{nullptr,gain.ptr,first.ptr},{nullptr,gain.ptr,second.ptr},w,factors));
+    gpu::ProjectWide<false>(src.ptr,dense.Target(),nullptr,{},m,
+        {streams.ptr,{nullptr,gain.ptr,a.ptr},{nullptr,gain.ptr,b.ptr},factors,done.ptr});
+    if (streams.Get()!=ref.Get() || a.Get()!=first.Get() || b.Get()!=second.Get() || done.Get()[0])
+      throw std::runtime_error("last-block dense residual differs");
+  }
+}
+
 void CheckDenseAndEmbed() {
   constexpr int rows=4, n=rows*kWidth;
   std::vector<float> input(n);
@@ -338,6 +357,7 @@ int main() {
   CheckWideDecode();
   CheckDecodeGrids();
   CheckOutputWide();
+  CheckDenseFinish();
   CheckDenseAndEmbed();
   CheckDraftNorm();
   CheckWinners();

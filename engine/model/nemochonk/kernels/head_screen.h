@@ -128,6 +128,11 @@ __device__ __forceinline__ float Score(g64::Matrix hi,g64::Matrix lo,const float
 static __global__ void Seed(g64::Matrix hi,g64::Matrix lo,const float* x,const float* rough,Table* table) {
   const int r=blockIdx.y, shard=blockIdx.x*4+threadIdx.x/32;
   const int first=shard*(vocab/seeds), lane=threadIdx.x%32;
+  // Preserve the input for lazy full readout before teacher forcing
+  // reuses the workspace. Each lane copies at most one element.
+  static_assert(seeds*32>=kScreenWidth);
+  const int col=shard*32+lane;
+  if (col<kScreenWidth) table->hidden[r*kScreenWidth+col]=x[r*kScreenWidth+col];
   int id=first+lane;
   float best=-INFINITY;
 #pragma unroll
