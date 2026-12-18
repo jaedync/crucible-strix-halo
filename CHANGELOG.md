@@ -13,7 +13,7 @@ The same text is in the notes of each release on GitHub.
   - Enabled `GroupRoutes<true>` and `ExpertGroups` deduplication for `R = 2..4` (covering degenerate `span > 4` tails) and enforced unique history slots in `GdpBankMap::Commit`.
   - Compiled `443` kernels in `libcrucible_nemochonk.so` with `0` register spills and preserved `SWITCH_CEILING = 68` (`0` new `CRUCIBLE_*` switches).
   - Measured live on Radeon 8060S (`gfx1151`, ROCm `10.2`, `NemoChonk-Nano-95B-A7B-Preview`, default `4.41 bpw` packed, `n=256` direct engine benchmark):
-    - `C=1` `orig_prose` `T=1` `spec=3` (`lkp=0`, 3-seed mean): **`91.12 tok/s`** post-hardening (peak `96.14 tok/s`; paired `v0.48.0` to pre-hardening `89.55` to **`91.31 tok/s`**, `+1.76 tok/s`, peak `96.50 tok/s`, `2.37` to `2.42` tokens/pass).
+    - `C=1` `orig_prose` `T=1` `spec=3` (`lkp=0`, 3-seed mean): **`91.12 tok/s`** post-hardening (peak `96.14 tok/s`; paired `v0.48.0` to pre-hardening `89.55` to **`91.15 tok/s`**, `+1.60 tok/s`, peak `96.50 tok/s`, `2.37` to `2.42` tokens/pass).
     - `C=1` `orig_prose` `T=0` `spec=5`: **`99.22 tok/s`** post-rebase (`lkp=0`; paired `96.26` to **`99.49 tok/s`**) and **`102.47 tok/s`** (`2.87` tokens/pass) with `--lookup 7`.
     - `C=1` `prose / math / code` `T=0` `spec=3` (`lkp=0`): prose `77.13` to **`82.30 tok/s`** (`+5.17`), math `94.01` to **`97.35 tok/s`** (`+3.34`), code `84.94` to **`88.40 tok/s`** (`+3.46`; **`90.12 tok/s`** with `--lookup 7`).
     - Multi-stream and prefill (direct engine benchmark): `C=8` `T=1` **`173.15 tok/s`**, `C=8` `T=0` **`221.63 tok/s`**, and `26.7K` prefill **`2,454 tok/s`**.
