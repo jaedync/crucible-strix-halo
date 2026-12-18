@@ -323,7 +323,7 @@ class Network final : public Model {
     Require(m > 0 && m <= PassRows() && pos >= 0 && pos <= cap_-m && rows >= 0 && rows <= std::min(m,Workspace::kLogitRows),
             "invalid target span");
 #ifdef __HIPCC__
-    Require(!verifying_ || pass_ || m <= gpu::kLookupRows, "invalid verify span");
+    Require(!verifying_ || pass_ || m <= kLookupRows, "invalid verify span");
     gdp_mapped_verify_ = verifying_ && FuseDecode(m) && !pass_;
     if (!FuseDecode(m) && !pass_) MaterializeLive(*slot_);
     if (FuseDecode(m)) {
