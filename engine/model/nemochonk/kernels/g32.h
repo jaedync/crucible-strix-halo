@@ -266,68 +266,87 @@ __device__ __forceinline__ float DecodeRow(const float (&sums)[Rows], unsigned l
   return result;
 }
 
-// Share each unpack across rows, and each input fragment across two
-// columns. Keep the same reduction tree for AR and verification.
-template <int Bits, int Rows, bool Round>
-__global__ void __launch_bounds__(linear::kNemoThreads) LowDecode(Matrix a, const float* x, float* y) {
-  constexpr int width = 16, cols = Rows == 1 ? 1 : 2;
-  const unsigned row = (blockIdx.x * linear::kWaves + threadIdx.x / 32) * cols, lane = threadIdx.x & 31;
-  const unsigned k = a.k;
+// Four columns halve the input traffic on the wide Q4 projection and
+// packed batches. Keep two for 32 rows to bound the accumulator count.
+template <int Bits, int Rows, bool Packed = false>
+inline constexpr int kLowCols = Rows == 1 ? 1 :
+    (Packed ? Rows <= 16 : Bits == 4 && (Rows == 3 || Rows == 4 || Rows == 6)) ? 4 : 2;
+
+// Unpack each weight once per wave. Stage up to four rows at a time for
+// wide batches. Finish one row before the next to bound live FMA chains.
+template <int Bits, int Rows, bool Packed = false>
+__device__ __forceinline__ void LowDot(Matrix a, const float* x, float* y, unsigned row, int rows, int stride,
+                                       bool round) {
+  constexpr int cols = kLowCols<Bits, Rows, Packed>, bytes = Packed ? 2 : 4;
+  constexpr int slice = Rows > 6 ? 4 : cols == 4 && Rows % 2 == 0 ? 2 : Rows;
+  static_assert(Rows > 0 && Rows <= 32 && Rows % slice == 0);
   constexpr bool stream = Bits != 5 || Rows > 1;
-  // Stage all four verification rows before arithmetic. Larger input
-  // tiles increase register pressure, and smaller ones do not need it.
-  constexpr bool stage = Rows == 4;
-  const auto xr = StreamRsrc(reinterpret_cast<const uint32_t*>(x), Rows * k * sizeof(float));
+  const unsigned k = a.k, lane = threadIdx.x & 31;
+  const auto xr = StreamRsrc(reinterpret_cast<const uint32_t*>(x), rows * k * bytes);
   float sums[cols][Rows] = {};
 #pragma unroll 1
   for (unsigned j = lane * 16; j < k; j += 512) {
-    const Block<Bits, stream> first(a, row, j);
-    const Block<Bits, stream> second(a, row + cols - 1, j);
-    U32x4 input[Rows][4];
-    if constexpr (stage) {
+    float weight[cols][16], scale[cols];
 #pragma unroll
-      for (int r = 0; r < Rows; ++r)
+    for (int c = 0; c < cols; ++c) {
+      const Block<Bits, stream> block(a, row + c, j);
+      scale[c] = block.scale;
 #pragma unroll
-        for (int h = 0; h < 4; ++h) input[r][h] = LoadB128<0>(xr, (r * k + j + 4 * h) * 4, 0);
-      __builtin_amdgcn_sched_barrier(0);
+      for (int i = 0; i < 16; ++i) weight[c][i] = block.Value(i);
     }
-    float parts[cols][Rows][4] = {};
 #pragma unroll
-    for (int t = 0; t < width; t += 4) {
-      mx8::Four v[Rows];
+    for (int base = 0; base < Rows; base += slice) {
+      if constexpr (Packed && cols == 4) __builtin_amdgcn_sched_barrier(0);
+      if (base >= rows) continue;
+      // The descriptor zero-fills the last partial slice. PackDecode places
+      // each half of a 512-value BF16 strip in a contiguous wave load.
+      U32x4 input[slice][bytes];
 #pragma unroll
-      for (int r = 0; r < Rows; ++r)
-        v[r] = __builtin_bit_cast(mx8::Four, stage ? input[r][t / 4]
-                                                   : *reinterpret_cast<const U32x4*>(x + r * k + j + t));
+      for (int r = 0; r < slice; ++r) {
 #pragma unroll
-      for (int c = 0; c < cols; ++c) {
+        for (int h = 0; h < bytes; ++h) {
+          const unsigned off = Packed ? (j & ~511u) + 8 * (lane + 32 * h) : j + 4 * h;
+          input[r][h] = LoadB128<0>(xr, ((base + r) * k + off) * bytes, 0);
+        }
+      }
+      // Issue the whole slice before the first FMA consumes it.
+      if constexpr (slice > 2 || cols == 4) __builtin_amdgcn_sched_barrier(0);
 #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-          const float weight = (c ? second : first).Value(t + i);
+      for (int r = 0; r < slice; ++r) {
+        float parts[cols][4] = {};
 #pragma unroll
-          for (int r = 0; r < Rows; ++r) parts[c][r][i] = fmaf(weight, v[r][i], parts[c][r][i]);
+        for (int i = 0; i < 16; ++i) {
+          const float v = Packed ? format::Expand(input[r][i / 8][i / 2 % 4] >> (i % 2 * 16))
+                                 : __builtin_bit_cast(mx8::Four, input[r][i / 4])[i % 4];
+#pragma unroll
+          for (int c = 0; c < cols; ++c) parts[c][i % 4] = fmaf(weight[c][i], v, parts[c][i % 4]);
+        }
+#pragma unroll
+        for (int c = 0; c < cols; ++c) {
+          const auto& p = parts[c];
+          auto& sum = sums[c][base + r];
+          sum = fmaf((p[0] + p[1]) + (p[2] + p[3]), scale[c], sum);
         }
       }
     }
-#pragma unroll
-    for (int c = 0; c < cols; ++c)
-#pragma unroll
-      for (int r = 0; r < Rows; ++r) {
-        const auto& p = parts[c][r];
-        sums[c][r] = fmaf((p[0] + p[1]) + (p[2] + p[3]), (c ? second : first).scale, sums[c][r]);
-      }
   }
 #pragma unroll
   for (int c = 0; c < cols; ++c) {
     const float v = Rows == 1 ? linear::Sum(sums[c][0]) : DecodeRow(sums[c], lane);
-    if (lane < Rows) y[lane * (a.pitch ? a.pitch : a.n) + row + c] = Round ? format::Expand(format::Bfloat(v)) : v;
+    if (lane < unsigned(rows)) y[lane * stride + row + c] = round ? format::Expand(format::Bfloat(v)) : v;
   }
+}
+
+template <int Bits, int Rows, bool Round>
+__global__ void __launch_bounds__(linear::kNemoThreads) LowDecode(Matrix a, const float* x, float* y) {
+  const unsigned row = (blockIdx.x * linear::kWaves + threadIdx.x / 32) * kLowCols<Bits, Rows>;
+  LowDot<Bits, Rows>(a, x, y, row, Rows, a.pitch ? a.pitch : a.n, Round);
 }
 
 template <int Bits, bool Round>
 inline hipError_t ProjectLow(Matrix a, const float* x, float* y, int rows, bool prefill) {
   auto launch = [&]<int R>() {
-    const int blocks = a.n / linear::kWaves / (R == 1 ? 1 : 2);
+    const int blocks = a.n / (linear::kWaves * kLowCols<Bits, R>);
     LowDecode<Bits, R, Round><<<blocks, linear::kNemoThreads>>>(a, x, y);
   };
   switch (prefill ? 0 : rows) {
