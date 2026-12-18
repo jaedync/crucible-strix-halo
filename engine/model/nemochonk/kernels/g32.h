@@ -135,48 +135,64 @@ __global__ void ExpandTile(LowPrefill<Bits> source, uint16_t* dst, int k) {
   d[col * 256 + 128 + row] = v[1];
 }
 
-// Process adjacent row tiles together so they reuse the same weight lines.
-// The 16 KiB single-stage tile has higher occupancy for the GDP input.
-template <int Group, int Stages, bool Round>
-__global__ void __launch_bounds__(256)
+// A wave computes 64 x 64 outputs. Adjacent blocks share weights across
+// 512 rows. Issue the next global reads before WMMA on the current LDS
+// stage. The final, unused prefetch falls outside each buffer descriptor.
+template <int Rows, bool Round>
+__global__ void __launch_bounds__(Rows)
     TileProduct(const uint16_t* __restrict__ x, const uint16_t* __restrict__ w, float* __restrict__ y, int n,
                 int k) {
   using namespace linear;
-  __shared__ PanelStage stages[Stages];
-  const int tile = blockIdx.x / Group;
+  static_assert(Rows == 128 || Rows == 256);
+  constexpr int group = 512 / Rows;
+  __shared__ U32x4 a[Rows / 128][4][128], b[4][128];
+  const int tile = blockIdx.x / group;
   const int cx = tile % (n / 128);
-  const int ry = tile / (n / 128) * Group + blockIdx.x % Group;
+  const int ry = tile / (n / 128) * group + blockIdx.x % group;
   const int t = threadIdx.x, lane = t & 31;
-  const int r0 = (t / 128) * 64, c0 = ((t / 32) & 3) * 32 + (lane & 15);
-  const U32x4* in = reinterpret_cast<const U32x4*>(x + ry * 128 * k);
-  const U32x4* wt = reinterpret_cast<const U32x4*>(w + cx * 128 * k);
-  Float8 acc[4][2] = {};
-#pragma clang loop unroll_count(Stages)
+  const int r0 = (t / 64) * 64, c0 = ((t / 32) & 1) * 64 + (lane & 15);
+  const auto* in = reinterpret_cast<const uint32_t*>(x + ry * Rows * k);
+  const auto x0 = StreamRsrc(in, 128 * k * 2);
+  const auto x1 = StreamRsrc(in + 128 * k / 2, 128 * k * 2);
+  const auto wt = StreamRsrc(reinterpret_cast<const uint32_t*>(w + cx * 128 * k), 128 * k * 2);
+  U32x4 ra[4], rb[group];
+  auto read = [&](int j) {
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+      ra[i] = LoadB128<0>(i < group ? x0 : x1, (j * 512 + i % group * Rows + t) * 16, 0);
+#pragma unroll
+    for (int i = 0; i < group; ++i) rb[i] = LoadB128<0>(wt, (j * 512 + i * Rows + t) * 16, 0);
+  };
+  Float8 acc[4][4] = {};
+  read(0);
+#pragma unroll 1
   for (int j = 0; j < k / 32; ++j) {
-    auto& s = stages[j % Stages];
-    const auto a = in[j * 512 + t], b = wt[j * 512 + t], c = in[j * 512 + t + 256], d = wt[j * 512 + t + 256];
-    if constexpr (Stages == 1) PanelSync();
-    s.a[t / 128][t % 128] = a;
-    s.a[2 + t / 128][t % 128] = c;
-    s.b[t / 128][t % 128] = b;
-    s.b[2 + t / 128][t % 128] = d;
+    PanelSync();
+#pragma unroll
+    for (int i = 0; i < 4; ++i) a[i / group][(t + i * Rows) % 512 / 128][t % 128] = ra[i];
+#pragma unroll
+    for (int i = 0; i < group; ++i) b[(t + i * Rows) / 128][t % 128] = rb[i];
+    read(j + 1);
     PanelSync();
 #pragma unroll
     for (int p = 0; p < 4; p += 2) {
-      const auto b0 = Join(s.b, c0, p), b1 = Join(s.b, c0 + 16, p);
+      Short16 bb[4];
+#pragma unroll
+      for (int h = 0; h < 4; ++h) bb[h] = Join(b, c0 + 16 * h, p);
 #pragma unroll
       for (int i = 0; i < 4; ++i) {
-        const auto aa = Join(s.a, r0 + 16 * i + (lane & 15), p);
-        acc[i][0] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(aa, b0, acc[i][0]);
-        acc[i][1] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(aa, b1, acc[i][1]);
+        const auto aa = Join(a[r0 / 128], r0 % 128 + 16 * i + (lane & 15), p);
+#pragma unroll
+        for (int h = 0; h < 4; ++h)
+          acc[i][h] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(aa, bb[h], acc[i][h]);
       }
     }
   }
 #pragma unroll
   for (int i = 0; i < 32; ++i) {
-    int r = ry * 128 + r0 + 2 * i + (lane >> 4);
+    const int r = ry * Rows + r0 + 2 * i + (lane >> 4);
 #pragma unroll
-    for (int h = 0; h < 2; ++h) {
+    for (int h = 0; h < 4; ++h) {
       const float v = acc[i / 8][h][i % 8];
       y[r * n + cx * 128 + c0 + h * 16] = Round ? format::Expand(format::Bfloat(v)) : v;
     }
@@ -195,10 +211,11 @@ inline hipError_t ProjectTiles(Matrix a, const uint16_t* packed, float* y, int r
   auto status = hipGetLastError();
   if (status != hipSuccess) return status;
   const int blocks = rows * a.n / (128 * 128);
-  if (a.n > linear::kMaxDenseK)
-    TileProduct<4, 1, Round><<<blocks, 256>>>(packed, tile, y, a.n, a.k);
+  // Smaller matrices need more independent blocks to fill all SIMD units.
+  if (a.n <= 4096 && a.k <= 3072)
+    TileProduct<128, Round><<<blocks, 128>>>(packed, tile, y, a.n, a.k);
   else
-    TileProduct<4, 2, Round><<<blocks, 256>>>(packed, tile, y, a.n, a.k);
+    TileProduct<256, Round><<<blocks / 2, 256>>>(packed, tile, y, a.n, a.k);
   return hipGetLastError();
 }
 

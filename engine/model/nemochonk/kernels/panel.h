@@ -18,7 +18,8 @@ __device__ __forceinline__ void PanelSync() {
   __builtin_amdgcn_fence(__ATOMIC_ACQUIRE,"workgroup","local");
 }
 
-__device__ __forceinline__ Short16 Join(const U32x4 (&plane)[4][128],int row,int p) {
+template<int Rows>
+__device__ __forceinline__ Short16 Join(const U32x4 (&plane)[4][Rows],int row,int p) {
   const U32x4 pair[2]={plane[p][row],plane[p+1][row]};
   return __builtin_bit_cast(Short16,pair);
 }

@@ -84,12 +84,72 @@ __global__ void __launch_bounds__(256) Panel3072(Matrix a,const Input* x,float* 
 // tiles. Match the LDS plane order so every wave reads a contiguous strip.
 template<int K,bool Prepare,bool Activate>
 __global__ void PackPanel(const float* x,uint16_t* dst) {
-  const unsigned tid=blockIdx.x*256+threadIdx.x;
-  const unsigned i=Prepare ? tid/8 : tid;
-  const unsigned row=i/(K/8), col=i%(K/8);
+  // Transpose eight-value vectors in LDS. Each wave reads consecutive
+  // inputs, and neighboring lanes write complete cache lines together.
+  constexpr int rows=Prepare ? 64 : 8, cols=256/rows;
+  static_assert(K%(cols*8)==0);
+  __shared__ U32x4 tile[rows][cols+1];
+  const unsigned t=threadIdx.x;
+  const unsigned r0=blockIdx.x/(K/8/cols)*rows, c0=blockIdx.x%(K/8/cols)*cols;
+  if constexpr (Prepare) {
+    // Keep all 32 elements of each MX group in the same wave.
+#pragma unroll
+    for (int i=0;i<8;++i) {
+      const unsigned r=t/32+i*8;
+      const unsigned src=(r0+r)*K+c0*8+t%32;
+      reinterpret_cast<uint16_t*>(tile[r])[t%32]=linear::InputValue<Activate>(x,src,true);
+    }
+  } else tile[t/cols][t%cols]=linear::Prepared(x+(r0+t/cols)*K+(c0+t%cols)*8);
+  __syncthreads();
+  const unsigned row=r0+t%rows, col=c0+t/rows;
   const unsigned offset=(row/128*(K/8)+col)*128+row%128;
-  if constexpr (Prepare) dst[offset*8+tid%8]=linear::InputValue<Activate>(x,tid,true);
-  else reinterpret_cast<U32x4*>(dst)[offset]=linear::Prepared(x+i*8);
+  reinterpret_cast<U32x4*>(dst)[offset]=tile[t%rows][t/rows];
+}
+
+// Reuse the packed GDP input for decay and beta. The 96 columns fill
+// three 32-column blocks, with one 32-row output tile per wave.
+static __global__ void __launch_bounds__(64) LogitPanel(Matrix a,const uint16_t* x,float* y) {
+  using namespace linear;
+  struct Stage { U32x4 in[4][64], weight[4][32]; };
+  __shared__ Stage stages[2];
+  const int t=threadIdx.x, lane=t&31, first=blockIdx.y*64, col=blockIdx.x*32;
+  const auto* src=reinterpret_cast<const U32x4*>(x+first/128*128*3072);
+  Float8 acc[2][2]={};
+#pragma unroll 2
+  for (int j=0;j<3072;j+=32) {
+    auto& stage=stages[j/32%2];
+    const auto data=Q8G64Prefill<false>{a}((col+t/2)*3072+j+(t&1)*16);
+    U32x4 pair[2];
+    __builtin_memcpy(pair,&data,sizeof(data));
+    stage.weight[(t&1)*2][t/2]=pair[0];
+    stage.weight[(t&1)*2+1][t/2]=pair[1];
+#pragma unroll
+    for (int p=0;p<4;++p) stage.in[p][t]=src[(j/8+p)*128+first%128+t];
+    PanelSync();
+#pragma unroll
+    for (int p=0;p<4;p+=2) {
+      const auto b0=Join(stage.weight,lane&15,p), b1=Join(stage.weight,16+(lane&15),p);
+#pragma unroll
+      for (int i=0;i<2;++i) {
+        const auto u=Join(stage.in,(t/32)*32+16*i+(lane&15),p);
+        acc[i][0]=__builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(u,b0,acc[i][0]);
+        acc[i][1]=__builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(u,b1,acc[i][1]);
+      }
+    }
+  }
+#pragma unroll
+  for (int i=0;i<16;++i) {
+    const int row=first+(t/32)*32+2*i+(lane>>4);
+#pragma unroll
+    for (int h=0;h<2;++h)
+      y[row*96+col+(lane&15)+h*16]=format::Expand(format::Bfloat(acc[i/8][h][i%8]));
+  }
+}
+
+inline hipError_t ProjectLogits(Matrix a,const uint16_t* packed,float* y,int rows) {
+  if (a.n!=96 || a.k!=3072 || a.bits!=8 || a.panel || rows<=0 || rows%128) return hipErrorInvalidValue;
+  LogitPanel<<<dim3(3,rows/64),64>>>(a,packed,y);
+  return hipGetLastError();
 }
 
 template<int K>
@@ -104,7 +164,7 @@ template<bool Prepare=false,bool Activate=false,bool Round=true>
 inline hipError_t ProjectPanel(Matrix a,const float* x,float* y,int rows,uint16_t* packed,uint16_t* tile=nullptr) {
   if (a.n%128 || rows<=0 || rows%128) return hipErrorInvalidValue;
   auto launch=[&]<int K>() {
-    PackPanel<K,Prepare,Activate><<<rows*K/(Prepare ? 256 : 2048),256>>>(x,packed);
+    PackPanel<K,Prepare,Activate><<<rows*K/2048,256>>>(x,packed);
     auto status=hipGetLastError();
     if (status!=hipSuccess) return status;
     if (tile && a.bits!=8 && rows%512==0) return ProjectTiles<Round>(a,packed,y,rows,tile);

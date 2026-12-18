@@ -501,7 +501,7 @@ class Network final : public Model {
     if (!exact_ && m%128==0) {
       auto* packed=reinterpret_cast<uint16_t*>(a_->gpu.prepared);
       HIP_OK(kernels::g64::ProjectPanel(w.input,a_->x,a_->expert_mid,m,packed,Tiles()));
-      HIP_OK(kernels::g64::Project<true>(w.logits,a_->x,a_->routing,m));
+      HIP_OK(kernels::g64::ProjectLogits(w.logits,packed,a_->routing,m));
       io={a_->expert_mid,a_->routing,a_->heads,kernels::kGdpInput,kernels::kGdpLogits,kernels::kGdpOutput,true};
     } else if (exact_) {
       gpu::ProjectLossless(&a_->gpu,w.q,a_->x,a_->q,m,true);

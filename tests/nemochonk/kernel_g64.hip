@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cmath>
+#include <cstring>
 #include <random>
 
 using namespace crucible::nemochonk::kernels;
@@ -187,7 +188,9 @@ static void CheckGdpPanel() {
   for (auto& v:codes) v=rng();
   for (auto& v:x) v=(int(rng()%257)-128)/128.f;
   Buffer<uint8_t> raw(codes);
-  Buffer<uint16_t> scales(std::vector<uint16_t>(n*k/32,format::Bfloat(0.125f)));
+  std::vector<uint16_t> s(n*k/32);
+  for (auto& v:s) v=uint16_t((rng()&0x807f)|0x3b00);
+  Buffer<uint16_t> scales(s);
   Buffer<uint16_t> packed(x.size()), tile(n*k);
   Buffer<float> dx(x),y(m*n);
   g64::Matrix a{raw.ptr,scales.ptr,n,k,false,4};
@@ -195,7 +198,38 @@ static void CheckGdpPanel() {
   const auto ref=y.Get();
   NK_CHECK(hipMemset(y.ptr,0,y.n*sizeof(float)));
   NK_CHECK(g64::ProjectPanel(a,dx.ptr,y.ptr,m,packed.ptr,tile.ptr));
-  assert(y.Get()==ref);
+  const auto actual=y.Get();
+  assert(std::memcmp(actual.data(),ref.data(),m*n*sizeof(float))==0);
+
+  // The 96-column Q8 projection reads the input pack from the Q4 projection.
+  g64::Matrix logits{raw.ptr,scales.ptr,96,k};
+  Buffer<float> expected(m*96), got(m*96);
+  NK_CHECK(g64::Project<true>(logits,dx.ptr,expected.ptr,m));
+  NK_CHECK(g64::ProjectLogits(logits,packed.ptr,got.ptr,m));
+  assert(std::memcmp(expected.Get().data(),got.Get().data(),m*96*sizeof(float))==0);
+}
+
+// Dense W1 and W2 must use the same MX rounding as the row-major path.
+// Check the packed layout directly, including both sides of each 128-row seam.
+template<int K,bool Activate>
+static void CheckPackedInput() {
+  constexpr int m=256;
+  std::mt19937 rng(K);
+  std::vector<float> x(m*K);
+  for (auto& v:x) v=(int(rng()%8193)-4096)/257.f;
+  Buffer<float> dx(x), prepared(m*K);
+  Buffer<uint16_t> packed(m*K);
+  linear::InputKernel<Activate><<<m*K/256,256>>>(dx.ptr,prepared.ptr,m*K,true);
+  NK_CHECK(hipGetLastError());
+  g64::PackPanel<K,true,Activate><<<m*K/2048,256>>>(dx.ptr,packed.ptr);
+  NK_CHECK(hipGetLastError());
+  const auto want=prepared.Get();
+  const auto got=packed.Get();
+  for (int i=0;i<m*K;++i) {
+    const int row=i/K, col=i%K;
+    const int offset=row/128*128*K+(col/8*128+row%128)*8+col%8;
+    assert(got[offset]==format::Bfloat(want[i]));
+  }
 }
 
 // Every band admits one contextual candidate. A high logit left from an
@@ -231,6 +265,9 @@ static void CheckTail() {
 
 int main() {
   CheckGdpPanel();
+  CheckPackedInput<3072,false>();
+  CheckPackedInput<4096,true>();
+  CheckPackedInput<12288,true>();
   CheckTail();
   for (int k:{1536,3072,4096,12288}) {
     CheckLow<4>(k);
