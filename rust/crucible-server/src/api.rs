@@ -932,7 +932,9 @@ pub(crate) fn validate_with_recipe(
             MaxDefault::All => (MAX_COUNT, true),
         },
     };
-    let spec_default = Value::Int(defaults.spec);
+    // At positive temperatures the extra verification rows cost more than
+    // the passes they save. Only change the fallback, not an explicit depth.
+    let spec_default = Value::Int(if nemochonk && temperature > 0.0 { defaults.spec.min(3) } else { defaults.spec });
     let spec_value = get_or(body, "spec", &spec_default);
     if defaults.max_spec == 0 && matches!(spec_value, Value::Int(s) if *s > 0) {
         return Err(ApiError::param("spec: this model has no draft head. Send spec 0 or no spec.", "spec"));

@@ -131,7 +131,11 @@ impl ModelFamily {
             }
         }
         if self == Self::NemoChonk {
-            let (spec, max_spec) = if args.int("mtp_window") == Some(0) { (0, 0) } else { (3, 5) };
+            let (spec, max_spec) = match (args.int("mtp_window"), args.int("streams")) {
+                (Some(0), _) => (0, 0),
+                (_, Some(1)) => (5, 5),
+                _ => (3, 5),
+            };
             settings.set("spec", Field::Num(Num::Int(spec)));
             settings.set("max_spec", Field::Num(Num::Int(max_spec)));
         }

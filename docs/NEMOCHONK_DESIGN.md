@@ -120,7 +120,8 @@ Use BF16 for draft KV and FP8 for its index. Commit only tokens from the target 
 On rejection, the GPU commits the GDP snapshot at the last accepted input. The CPU restores its saved GDP bytes and replays those inputs.
 The committed length limits KV visibility.
 
-The server uses MTP-3 by default. Use `--mtp-window 0` at startup or send `"spec": 0` in a request to disable it.
+The server defaults to MTP-5 for greedy requests in one slot and MTP-3 for sampled requests or multiple slots.
+Use `--mtp-window 0` at startup or send `"spec": 0` in a request to disable it.
 `spec` sets an upper bound on the chain length. In one slot, a linear draft needs a lead of 2 to continue.
 The third linear proposal requires a lead of at least 3 on both previous decisions.
 
