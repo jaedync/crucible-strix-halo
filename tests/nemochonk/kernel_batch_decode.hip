@@ -4,6 +4,7 @@
 #include "../../engine/model/nemochonk/kernels/g64.h"
 #include "../../engine/model/nemochonk/kernels/batch_decode.h"
 
+#include <algorithm>
 #include <cassert>
 #include <cstring>
 #include <random>
@@ -88,6 +89,47 @@ static void DraftHeads() {
   }
 }
 
+// Compare both production panels with the original kernels on incomplete
+// strips, merged panels, padding IDs and consecutive full panels.
+static void PrefillExperts(ExpertTable table,bool down) {
+  const int k=down ? 4096 : 768;
+  std::vector<int> routes;
+  int expert=1;
+  for (int count:{1,16,17,32,33,48,49,64,65,79,80,81,95,96,97,127,128,129,253,509})
+    routes.insert(routes.end(),count,expert++);
+  routes.insert(routes.end(),135,-1);
+  std::shuffle(routes.begin(),routes.end(),rng);
+  const int slots=routes.size(),bound=TileBound(slots);
+  Buffer<int> ids(routes),perm(slots),ordinal(slots);
+  Buffer<Tile> tiles(bound);
+  NK_CHECK(GroupRoutes(ids.ptr,slots,tiles.ptr,perm.ptr,ordinal.ptr,nullptr));
+  std::vector<uint16_t> data(slots*k);
+  for (auto& v:data) v=format::Bfloat((int(rng()%8193)-4096)/4097.f);
+  Buffer<uint16_t> x(data);
+  if (down) {
+    Buffer<float> ref(slots*768),out(ref.n+768);
+    NK_CHECK(hipMemset(out.ptr,0xff,out.n*sizeof(float)));
+    const dim3 grid(12,bound);
+    linear::TiledKernel<4096,true,true><<<grid,128>>>(table,tiles.ptr,perm.ptr,x.ptr,ref.ptr,false,slots);
+    NK_CHECK(hipGetLastError());
+    linear::PackedW2<<<grid,128>>>(table,tiles.ptr,perm.ptr,x.ptr,out.ptr,slots);
+    NK_CHECK(hipGetLastError());
+    Check(out,ref.Get(),ref.n);
+  } else {
+    Buffer<uint16_t> activation(linear::kActivationCount),ref(slots*4096+4096),out(ref.n);
+    NK_CHECK(linear::InitActivationTable(activation.ptr));
+    // Both kernels leave the padding routes intact. W2 never reads them.
+    NK_CHECK(hipMemset(ref.ptr,0xff,ref.n*sizeof(uint16_t)));
+    NK_CHECK(hipMemset(out.ptr,0xff,out.n*sizeof(uint16_t)));
+    const dim3 grid(32,bound);
+    linear::ExpertPanelKernel<768><<<grid,128>>>(table,tiles.ptr,perm.ptr,x.ptr,ref.ptr,true,activation.ptr,slots);
+    NK_CHECK(hipGetLastError());
+    linear::PackedW1<<<grid,128>>>(table,tiles.ptr,x.ptr,out.ptr,activation.ptr,slots);
+    NK_CHECK(hipGetLastError());
+    assert(ref.Get()==out.Get());
+  }
+}
+
 static void Experts(bool down) {
   const int n=down ? 768 : 4096, k=down ? 4096 : 768;
   std::vector<uint8_t> raw(n*k/2), exponents(n*k/32);
@@ -101,6 +143,7 @@ static void Experts(bool down) {
     planes[base+512+id]=s.ptr;
   }
   Buffer<const uint8_t*> table(planes);
+  PrefillExperts(table.ptr,down);
   Buffer<float> x(Input(320*k)), y(321*n), one(320*n);
   Buffer<int> perm(320), ordinal(320);
   Buffer<Tile> tiles(TileBound(320));

@@ -214,11 +214,9 @@ inline void Experts(Scratch* a, k::ExpertTable table, const int* ids, float* dow
     auto* grouped_x=reinterpret_cast<uint16_t*>(out);
     k::linear::GroupInput<<<(slots*(kLatent/8)+255)/256,256>>>(down,grouped_x,a->perm,slots);
     HIP_OK(hipGetLastError());
-    k::linear::ExpertPanelKernel<kLatent><<<dim3(kInner/128,bound),128>>>(
-        table,a->tiles,a->perm,grouped_x,packed,true,a->activation,slots);
+    k::linear::PackedW1<<<dim3(kInner/128,bound),128>>>(table,a->tiles,grouped_x,packed,a->activation,slots);
     HIP_OK(hipGetLastError());
-    k::linear::TiledKernel<kInner,true,true><<<dim3(kLatent/64,bound),k::linear::kNemoThreads>>>(
-        table,a->tiles,a->perm,packed,out,false,slots);
+    k::linear::PackedW2<<<dim3(kLatent/64,bound),128>>>(table,a->tiles,a->perm,packed,out,slots);
     HIP_OK(hipGetLastError());
     return;
   }
