@@ -53,12 +53,17 @@ void StreamFixture() {
 
 int main(int argc, char** argv) {
   StreamFixture();
-  assert(Reservation(1048576) == 66966697216ULL);
+  assert(Reservation(1048576) == 67084137728ULL);
   constexpr uint64_t mib = 1ULL << 20;
-  assert(AdditionalReservation(1048576,1,true,2048)==(2048+64+112)*mib);
+  constexpr uint64_t saved=32ULL*(8*24*64*128 + 10*16896)*sizeof(float);
+  constexpr uint64_t packed=32ULL*262144*sizeof(float);
+  assert(Reservation(1)>=kResident+kTables+saved+31653888);
+  assert(AdditionalReservation(1048576,1,true,2048)==(2048+64)*mib);
   for (int n=2; n<=8; ++n) {
     const int ctx=1048576/n;
-    const uint64_t extra=(n-1)*(6440ULL*ctx+160*mib)+(64+112*n)*mib;
+    const uint64_t extra=(n-1)*(6440ULL*ctx+272*mib)+64*mib;
+    const uint64_t peer=6440ULL*ctx+saved+31653888+mib+3072*sizeof(float);
+    assert(AdditionalReservation(ctx,n,false,0)>=(n-1)*peer+packed);
     assert(AdditionalReservation(ctx,n,false,0)==extra);
     assert(AdditionalReservation(ctx,n,true,2048)==extra+(2048+32*n)*mib);
   }

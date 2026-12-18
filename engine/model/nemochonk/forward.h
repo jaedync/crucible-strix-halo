@@ -84,7 +84,7 @@ static_assert(kDsa*dsa_row_bytes(false) + dsa_row_bytes(true) == 6436);
 struct SlotState {
   Buffer live{kBank}, anchor{kWidth*sizeof(float)};
 #ifdef __HIPCC__
-  Buffer saved, prompt, prior;
+  Buffer saved{gpu::kSnapshots}, prompt, prior;
   std::array<gpu::Cache,kDsa+1> kv;
   Race race{};
 #else
@@ -139,7 +139,6 @@ class Network final : public Model {
     for (int i=1;i<slots;++i) slots_[i]=std::make_unique<SlotState>(cap_);
 #ifdef __HIPCC__
     for (int i=0;i<slots;++i) {
-      if (!slots_[i]->saved.Data()) slots_[i]->saved.Allocate(gpu::kSnapshots);
       if (slots>1 && !exact_) slots_[i]->prior.Allocate(kVocab*sizeof(float));
       if (slots>1 && resume && !exact_) slots_[i]->prompt.Allocate(kBank+kWidth*sizeof(float));
     }
@@ -214,8 +213,6 @@ class Network final : public Model {
 #endif
   void Save() override {
 #ifdef __HIPCC__
-    // Direct network tests can bypass session configuration.
-    if (!slot_->saved.Data()) slot_->saved.Allocate(gpu::kSnapshots);
     verifying_ = true;
 #else
     Buffer::Copy(slot_->saved.Data(),slot_->live.Data(),kBank);
