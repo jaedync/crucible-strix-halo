@@ -2,6 +2,7 @@
 
 #include <hip/hip_runtime.h>
 #include "formats.h"
+#include "../tree.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -168,8 +169,8 @@ struct Head {
 template <int Threads, bool Snapshots, bool Batched=false, bool Tree=false>
 __device__ __forceinline__ void scan_body(int rows, GdpWeights weights, GdpRows io,
                                                 GdpState initial, GdpState dest,
-                                                const GdpWindow* windows=nullptr, int layer=0, int parent=-1) {
-  static_assert(!Tree || (Snapshots && !Batched && kGdpWindowRows>=6));
+                                                const GdpWindow* windows=nullptr, int layer=0, TreeFork fork={}) {
+  static_assert(!Tree || (Snapshots && !Batched && kGdpWindowRows>=TreeRows(kTreeDepth)));
   if constexpr (Batched) {
     const auto w = windows[blockIdx.y];
     const int f=w.first;
@@ -227,7 +228,8 @@ __device__ __forceinline__ void scan_body(int rows, GdpWeights weights, GdpRows 
     // A sibling resumes *both* the matrix and the time convolution. Each
     // lane reloads its own snapshot writes. The update below is unchanged.
     if constexpr (Tree) {
-      if (t==rows-1) {
+      if (t>=fork.leaf) {
+        const int parent=fork.Parent(t);
         const float* src=dest.matrix+parent*kGdpMatrix+base;
 #pragma unroll
         for (int v=0;v<values;++v)
@@ -267,11 +269,9 @@ __device__ __forceinline__ void scan_body(int rows, GdpWeights weights, GdpRows 
         else raw = bf(io.value[t*kGdpOutput*kSteps+c-kQK]);
         a[i] = filters[i].next(raw);
         if constexpr (Snapshots) {
-          // The last two inputs overlap between consecutive history windows.
-          // Reserve the final lookup snapshot for the sibling. It gets a
-          // full history without overwriting any ordinary commit point.
-          if (Tree && t==rows-1) filters[i].save(dest.history+(kGdpWindowRows-1)*kGdpChannels,c);
-          else if (t == 0) filters[i].save(dest.history, c);
+          // Store each new input once, in physical row order. A leaf
+          // shares the other two history rows with its parent.
+          if (t == 0) filters[i].save(dest.history, c);
           else dest.history[(t + 2) * kGdpChannels + c] = filters[i].latest;
         }
       }
@@ -313,8 +313,7 @@ __device__ __forceinline__ void scan_body(int rows, GdpWeights weights, GdpRows 
       if (lane == 0) head.readout[v0 + v] = io.native ? format::Expand(format::Bfloat(y)) : y;
     }
     if (Snapshots || t + 1 == rows) {
-      const int slot=Tree && t==rows-1 ? kGdpWindowRows-1 : t;
-      float* dst = dest.matrix + (Snapshots ? slot * kGdpMatrix : 0) + base;
+      float* dst = dest.matrix + (Snapshots ? t * kGdpMatrix : 0) + base;
 #pragma unroll
       for (int v = 0; v < values; ++v)
 #pragma unroll
@@ -344,8 +343,8 @@ __device__ __forceinline__ void scan_body(int rows, GdpWeights weights, GdpRows 
 template <int Threads, bool Snapshots, bool Batched=false, bool Tree=false>
 __global__ void __launch_bounds__(Threads) scan(int rows, GdpWeights weights, GdpRows io,
                                                 GdpState initial, GdpState dest,
-                                                const GdpWindow* windows=nullptr, int layer=0, int parent=-1) {
-  scan_body<Threads,Snapshots,Batched,Tree>(rows,weights,io,initial,dest,windows,layer,parent);
+                                                const GdpWindow* windows=nullptr, int layer=0, TreeFork fork={}) {
+  scan_body<Threads,Snapshots,Batched,Tree>(rows,weights,io,initial,dest,windows,layer,fork);
 }
 
 // Each thread handles adjacent pairs for coalesced BF16 norm reads. A write
@@ -584,12 +583,12 @@ inline bool separate(int rows, GdpState s, GdpState snapshots) {
 }  // namespace gdp_detail
 
 // Use one disjoint allocation per buffer. Launches do not synchronize the stream.
-// For AR, omit snapshots and pass rows=1. For verification, pass 1..4 rows and
+// For AR, omit snapshots and pass rows=1. For verification, pass 1..8 rows and
 // disjoint snapshots: matrix[rows,24,64,128] and history[rows+2,16896].
 // Verification leaves state unchanged. Snapshot i uses history rows i..i+2.
 inline hipError_t LaunchGdpDecode(hipStream_t stream, int rows, GdpWeights w, GdpRows io,
                                   GdpState state, GdpState snapshots = {}) {
-  if (rows < 1 || rows > 4 || !gdp_detail::valid(w, io, state)) return hipErrorInvalidValue;
+  if (rows < 1 || rows > kGdpWindowRows || !gdp_detail::valid(w, io, state)) return hipErrorInvalidValue;
   if (!snapshots.matrix && !snapshots.history && rows == 1) {
     gdp_detail::scan<512, false><<<kGdpHeads, 512, 0, stream>>>(rows, w, io, state, state);
   } else {
@@ -603,7 +602,7 @@ inline hipError_t LaunchGdpDecode(hipStream_t stream, int rows, GdpWeights w, Gd
 // copies, use the selected matrix and history offsets as the next state instead.
 // Keep that view disjoint from the next window's destination buffers.
 inline hipError_t AcceptGdpPrefix(hipStream_t stream, int rows, int accepted, GdpState state, GdpState snapshots) {
-  if (rows < 1 || rows > 4 || accepted < 0 || accepted > rows || !gdp_detail::separate(rows, state, snapshots))
+  if (rows < 1 || rows > kGdpWindowRows || accepted < 0 || accepted > rows || !gdp_detail::separate(rows, state, snapshots))
     return hipErrorInvalidValue;
   if (!accepted) return hipSuccess;
   int i = accepted - 1;

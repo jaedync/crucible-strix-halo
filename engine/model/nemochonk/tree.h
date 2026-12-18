@@ -20,16 +20,29 @@ struct Packet {
   struct Item { int id; float value; } items[capacity];
 };
 
-// Lay out the main path first. Only the last physical row can be a
-// sibling. All its ancestors are contiguous, even after a partial commit.
+inline constexpr int kTreeDepth=5;
+// A depth of three retains the four-row ABI limit. Deeper requests
+// reserve two extra target rows, not two extra emitted tokens.
+inline constexpr int TreeRows(int depth) { return 1+depth+(depth>3 ? 2 : 0); }
+
+// The spine comes first. Up to two terminal siblings follow it. Both
+// parents are on the spine, so every commit needs at most one row move.
 struct TreeFork {
-  int parent=-1, leaf=-1;
+  int parent=-1, leaf=-1, second=-1;  // second is the parent of leaf+1
+  bool operator==(const TreeFork&) const = default;
   bool Branched() const { return leaf>=0; }
-  int Parent(int row) const { return row==leaf ? parent : row-1; }
+  bool Lateral(int row) const { return Branched() && row>=leaf; }
+#ifdef __HIPCC__
+  __host__ __device__
+#endif
+  int Parent(int row) const {
+    return leaf<0 || row<leaf ? row-1 : row==leaf ? parent : second;
+  }
   int Depth(int row) const { return Parent(row)+1; }
   int Child(std::span<const int> input,int row,int token) const {
-    if (row+1<int(input.size()) && row+1!=leaf && input[row+1]==token) return row+1;
+    if (row+1<int(input.size()) && !Lateral(row+1) && input[row+1]==token) return row+1;
     if (row==parent && input[leaf]==token) return leaf;
+    if (row==second && input[leaf+1]==token) return leaf+1;
     return -1;
   }
   // Dense attention indexes by logical rank. Replace the sibling's
@@ -38,8 +51,8 @@ struct TreeFork {
   __host__ __device__
 #endif
   int Key(int row,int rank) const {
-    if (row!=leaf || rank<=parent) return rank;
-    return rank==parent+1 ? leaf : -1;
+    if (leaf<0 || row<leaf || rank<=Parent(row)) return rank;
+    return rank==Parent(row)+1 ? row : -1;
   }
 };
 
@@ -60,9 +73,11 @@ inline DraftPair RankDraft(const Packet& p,Race race,int position,int step) {
   auto better=[](Entry a,Entry b) { return a.score>b.score || (a.score==b.score && a.id<b.id); };
   for (int i=0;i<p.count;++i) {
     const auto [id,value]=p.items[i];
-    const double logp=(value-peak)/race.temperature;
-    const double u=sampling::KeyedUniform(race.seed,position,id);
-    const double score=logp-std::log(-std::log(u));
+    double score=value-peak;
+    if (race.temperature>0) {
+      const double u=sampling::KeyedUniform(race.seed,position,id);
+      score=score/race.temperature-std::log(-std::log(u));
+    }
     const Entry item{id,score,std::exp((.7-.1*step)*score)};
     mass+=item.weight;
     if (better(item,first)) { second=first; first=item; }
@@ -73,46 +88,65 @@ inline DraftPair RankDraft(const Packet& p,Race race,int position,int step) {
 }
 
 struct TreeWindow {
-  std::array<int,4> tokens{};
+  std::array<int,TreeRows(kTreeDepth)> tokens{};
   int count=1;
   TreeFork fork{};
   std::span<const int> Input() const { return {tokens.data(),size_t(count)}; }
   void Append(int id) { tokens[count++]=id; }
-  void Split(int parent,int id) { fork={parent,count}; Append(id); }
+  void Split(int parent,int id) {
+    if (fork.Branched()) fork.second=parent;
+    else fork={parent,count};
+    Append(id);
+  }
+  bool Valid() const {
+    if (!fork.Branched()) return fork==TreeFork{} && count>=1 && count<=kTreeDepth+1;
+    const int spine=fork.leaf;
+    auto valid=[&](int p) { return p>=0 && p<=1 && p+1<spine; };
+    return spine>=2 && spine<=kTreeDepth+1 && valid(fork.parent) &&
+        (fork.second==-1 ? count==spine+1 :
+         count==spine+2 && valid(fork.second) && fork.second!=fork.parent);
+  }
 };
 
 // Eight sampled requests took about 14 ms/token. Another target row
 // cost about 3 ms. Score each node by the chance of reaching it. A sibling
 // reuses a draft score. Extending the chain also costs a draft pass.
 template<class Propose>
-TreeWindow PlanTree(int root,Propose propose) {
+TreeWindow PlanTree(int root,Propose propose,int depth=3,int budget=4) {
   TreeWindow w;
   w.tokens[0]=root;
+  budget=std::min(budget,int(w.tokens.size()));
+  depth=std::min({depth,kTreeDepth,budget-1});
+  if (depth<1) return w;
   const auto a=propose(0,root);
   constexpr float first=.25f, extend=.45f, extra=.22f;
   if (a.primary<first) return w;
   w.Append(a.first);
-  const auto b=a.primary>=extend ? propose(1,a.first) : DraftPair{};
-  const float path=a.primary*b.primary;
+  const auto b=depth>=2 && a.primary>=extend ? propose(1,a.first) : DraftPair{};
+  float path=a.primary*b.primary;
   if (path<extra) {
-    if (a.alternate>=first) w.Split(0,a.second);
+    if (w.count<budget && a.alternate>=first) w.Split(0,a.second);
     return w;
   }
   w.Append(b.first);
   const float child=a.primary*b.alternate, side=std::max(a.alternate,child);
-  // If another draft looks more useful than either sibling, compare its
-  // actual score before spending the last target row.
-  if (path>=extend && path*.5f>=side) {
-    const auto c=propose(2,b.first);
-    if (path*c.primary>=std::max(extra,side)) {
-      w.Append(c.first);
-      return w;
-    }
+  // A late step is useful only when every preceding draft agrees. Keep
+  // the final row for a better sibling if the two paths compete for it.
+  for (int j=2;j<depth && path>=extend;++j) {
+    const bool last=w.count+1==budget;
+    if (last && path*.5f<side) break;
+    const auto next=propose(j,w.tokens[w.count-1]);
+    path*=next.primary;
+    if (path<extra || (last && path<side)) break;
+    w.Append(next.first);
   }
-  if (side>=extra) {
-    if (a.alternate>child) w.Split(0,a.second);
-    else w.Split(1,b.second);
-  }
+  auto branch=[&](int parent) {
+    if (w.count<budget && (parent ? child : a.alternate)>=extra)
+      w.Split(parent,parent ? b.second : a.second);
+  };
+  const int best=child>=a.alternate;
+  branch(best);
+  if (depth>3) branch(1-best);
   return w;
 }
 }  // namespace crucible::nemochonk

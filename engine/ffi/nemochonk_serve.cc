@@ -2,6 +2,7 @@
 // reasoning effort and tool delimiters in the prompt. Only token IDs reach the model.
 #include "backend.h"
 #include "../model/nemochonk/schema.h"
+#include "../model/nemochonk/tree.h"
 #include "../runtime/batch_admission.h"
 #include "../serve/serve_line.h"
 #include "../serve/serve_settings.h"
@@ -20,7 +21,6 @@ namespace crucible::ffi {
 namespace {
 constexpr int kContextLimit = 1 << 20;
 constexpr int kGrid = nemochonk::kPrefillGrid;
-constexpr int kDraftDepth = 3;
 constexpr int kSlots = nemochonk::kMaxSlots;
 constexpr size_t kStopLimit = 1024;  // Same bound as the raw C ABI.
 
@@ -194,7 +194,7 @@ OpenRequest ParseRequest(std::string_view json, const EngineInfo& info) {
     throw std::runtime_error("a nonempty prompt and max_tokens must fit the slot");
   if (!fields.contains("default_stop")) r.default_stop = !fields.contains("stop_ids");
   if (r.default_stop && !r.stop_ids.empty()) throw std::runtime_error("default_stop cannot specify stop IDs");
-  if (r.spec < 0 || r.spec > kDraftDepth) throw std::runtime_error("spec must be in [0,3]");
+  if (r.spec < 0 || r.spec > nemochonk::kTreeDepth) throw std::runtime_error("spec must be in [0,5]");
   draft.spec = r.spec;
   CheckDecodePolicy(draft);
   r.lookup = draft.lookup;
@@ -395,7 +395,7 @@ class NemoServe final : public ServeBackend {
   struct Slot {
     uint64_t generation;
     size_t prompt, cursor;
-    int limit, generated, spec;
+    int limit, generated, spec, mtp;
     std::vector<int> stops;
     int64_t proposed = 0;
   };
@@ -423,7 +423,8 @@ class NemoServe final : public ServeBackend {
       if (e.kind != CRUCIBLE_EVENT_OPENED || !e.slot_generation || (e.slot_context && e.slot_context != info_.context) ||
           e.cached_tokens > request.ids.size()) throw Failure(CRUCIBLE_E_ENGINE, "invalid NemoChonk slot lease");
       slots_.emplace(cmd.id, Slot{e.slot_generation, request.ids.size(), e.cached_tokens, request.max_tokens, 0,
-                                 std::max(request.spec,request.lookup), request.default_stop ? std::vector<int>{info_.eos} : request.stop_ids});
+                                 std::max(request.spec,request.lookup), request.spec,
+                                 request.default_stop ? std::vector<int>{info_.eos} : request.stop_ids});
     }
     sink_(EventLine(e, info_.context));
   }
@@ -475,8 +476,10 @@ class NemoServe final : public ServeBackend {
       auto& slot = slots_.at(id);
       if (speculative && out.count) {
         // Each token carries the cumulative proposal count, including rejected drafts. Count its delta once per lease.
-        const int depth = std::min(slot.spec, slot.limit - slot.generated - 1);
-        if (out.proposed < slot.proposed + out.count - 1 || out.proposed > slot.proposed + depth)
+        const int remaining = slot.limit - slot.generated - 1;
+        const int tree = nemochonk::TreeRows(std::min(slot.mtp, remaining));
+        const int proposals = std::max(std::min(slot.spec, remaining), tree - 1);
+        if (out.proposed < slot.proposed + out.count - 1 || out.proposed > slot.proposed + proposals)
           throw Failure(CRUCIBLE_E_ENGINE, "invalid NemoChonk draft count");
         rows += 1 + out.proposed - slot.proposed;
         slot.proposed = out.proposed;

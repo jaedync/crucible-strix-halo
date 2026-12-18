@@ -42,7 +42,7 @@ inline void Network::DecodeGdp(const RecurrentWeights& w,int m,int layer,const E
     if (pass_) RunRecurrent(io,w.params,layer);
     else if (fork_.Branched()) {
       kernels::gdp_detail::scan<512,true,false,true><<<kernels::kGdpHeads,512>>>(
-          m,w.params,io,state,saved,nullptr,0,fork_.parent);
+          m,w.params,io,state,saved,nullptr,0,fork_);
       HIP_OK(hipGetLastError());
     }
     else if (verifying_) HIP_OK(kernels::LaunchGdpDecode(nullptr,m,w.params,io,state,saved));
@@ -53,7 +53,7 @@ inline void Network::DecodeGdp(const RecurrentWeights& w,int m,int layer,const E
   const dim3 blocks(kernels::kGdpHeads+m,pass_ ? pass_->sequences : 1);
   auto launch=[&]<bool Batch,bool Save,bool Tree=false>() {
     gpu::ScanRoute<Save,Batch,Tree><<<blocks,512>>>(m,w.params,io,state,saved,
-                                              Batch ? DevicePass()->gdp : nullptr,layer,route,fork_.parent);
+                                              Batch ? DevicePass()->gdp : nullptr,layer,route,fork_);
     HIP_OK(hipGetLastError());
   };
   if (pass_) {

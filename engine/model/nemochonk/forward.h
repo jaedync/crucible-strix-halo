@@ -62,11 +62,7 @@ struct Workspace {
 #endif
   float weights[kChunk*kTop];
   int indices[kChunk*kTop];
-#ifdef __HIPCC__
-  static constexpr int kLogitRows=gpu::kMaxVerify;
-#else
   static constexpr int kLogitRows=kLookupRows;
-#endif
   float logits[kLogitRows*kVocab];
 };
 inline constexpr size_t kBank = kGdp * gdp_state_bytes();
@@ -304,12 +300,13 @@ class Network final : public Model {
     CheckLaunch();
   }
   void Commit(std::span<const int> tokens, int pos, bool mtp) override {
+    CommitPath(tokens,pos,mtp,int(tokens.size())-1);
+  }
+  void CommitPath(std::span<const int> tokens,int pos,bool mtp,[[maybe_unused]] int last) {
 #ifdef __HIPCC__
     const bool proposed = verifying_;
     if (proposed) {
-      // Only a selected lateral leaf keeps fork_ set through commit.
-      const int snapshot=fork_.Branched() ? kLookupRows : int(tokens.size());
-      gpu::Accept(slot_->live.Data(),slot_->saved.Data(),snapshot);
+      gpu::Accept(slot_->live.Data(),slot_->saved.Data(),int(tokens.size()),last);
       verifying_ = false;
     }
 #endif
@@ -622,7 +619,7 @@ class Network final : public Model {
     else if (fork_.Branched()) {
       const auto saved=gpu::State(slot_->saved.Data(),layer,true);
       kernels::gdp_detail::scan<512,true,false,true><<<kernels::kGdpHeads,512>>>(
-          m,w.params,io,state,saved,nullptr,0,fork_.parent);
+          m,w.params,io,state,saved,nullptr,0,fork_);
       CheckLaunch();
     } else if (verifying_)
       HIP_OK(kernels::LaunchGdpDecode(nullptr,m,w.params,io,state,gpu::State(slot_->saved.Data(),layer,true)));

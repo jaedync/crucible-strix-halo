@@ -30,6 +30,7 @@ inline DraftAction PlanDraft(int step, float lead) {
 }
 
 inline constexpr int kLookupRows=8;
+static_assert(TreeRows(kTreeDepth)<=kLookupRows);
 inline constexpr int kPackedRows=kMaxSlots*4;
 
 struct DecodeRow {
@@ -59,8 +60,10 @@ class Model {
         input.insert(input.end(),r.lookup.begin(),r.lookup.end());
         Save();
       } else if (r.depth) {
-        auto proposal = Propose(r.token,r.pos,r.depth);
-        if (proposal.empty() || int(proposal.size())>r.depth) throw std::runtime_error("invalid MTP proposal length");
+        // Exact and CPU models keep the original three-step oracle.
+        const int depth=std::min(r.depth,3);
+        auto proposal = Propose(r.token,r.pos,depth);
+        if (proposal.empty() || int(proposal.size())>depth) throw std::runtime_error("invalid MTP proposal length");
         input.insert(input.end(),proposal.begin(),proposal.end());
         Save();
       }

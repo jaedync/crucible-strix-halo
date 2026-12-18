@@ -173,9 +173,8 @@ inline void Network::CommitBatch(std::span<const DecodeRow> rows,const gpu::Wind
 
 inline void Network::VerifyTree(int pos,TreeWindow window,const AcceptRows& accept) {
   const auto fork=window.fork;
-  Require(!exact_ && !slots_[1] && pos>0 && window.count>=1 && window.count<=4 &&
-          pos<=cap_-window.count && ((fork.leaf==-1 && fork.parent==-1) ||
-          (fork.leaf==window.count-1 && fork.parent>=0 && fork.parent<fork.leaf-1)),"invalid tree window");
+  Require(!exact_ && !slots_[1] && pos>0 && window.Valid() && pos<=cap_-window.count,
+          "invalid tree window");
   for (int token:window.Input()) Require(token>=0 && token<kVocab,"invalid tree input");
   Save();
   fork_=fork;
@@ -185,7 +184,7 @@ inline void Network::VerifyTree(int pos,TreeWindow window,const AcceptRows& acce
     Require(end>=1 && end<=window.count,"invalid tree commit");
     const int last=end-1;
     const int depth=fork.Depth(last);
-    if (last==fork.leaf) {
+    if (fork.Lateral(last)) {
       // Compact just the final node. Its hidden state becomes the next
       // anchor, its logits rank the next draft, and the ABI sees no holes.
       for (int j=0;j<kDsa;++j) slot_->kv[j].Promote(pos+depth,pos+last);
@@ -193,13 +192,14 @@ inline void Network::VerifyTree(int pos,TreeWindow window,const AcceptRows& acce
       // Lazy full logits read this copy after the ordinary workspace changes.
       if (screened_) Buffer::Copy(Screen()->hidden+depth*kWidth,Screen()->hidden+last*kWidth,kWidth*sizeof(float));
       Buffer::Copy(a_->logits+depth*kVocab,a_->logits+last*kVocab,kVocab*sizeof(float));
-      packets_[depth]=packets_[last];
+      if (slot_->race.temperature>0) packets_[depth]=packets_[last];
+      else selected_[depth]=selected_[last];
       host_.clear();
       window.tokens[depth]=window.tokens[last];
-    } else fork_={};
-    logit_rows_=depth+1;
-    Commit(window.Input().first(logit_rows_),pos,true);
+    }
     fork_={};
+    logit_rows_=depth+1;
+    CommitPath(window.Input().first(logit_rows_),pos,true,last);
   } catch (...) {
     fork_={};
     verifying_=false;
@@ -209,10 +209,10 @@ inline void Network::VerifyTree(int pos,TreeWindow window,const AcceptRows& acce
 }
 
 inline void Network::DecodeBatch(std::span<const DecodeRow> rows,const AcceptRows& accept) {
-  if (!exact_ && metadata_.Data() && !slots_[1] && rows.size()==1 && rows[0].depth==3 &&
-      rows[0].mtp && rows[0].lookup.empty() && slots_[0]->race.temperature>0) {
+  if (!exact_ && metadata_.Data() && !slots_[1] && rows.size()==1 && rows[0].depth>=3 &&
+      rows[0].mtp && rows[0].lookup.empty() && (slots_[0]->race.temperature>0 || rows[0].depth>3)) {
     const auto& r=rows.front();
-    Require(!r.slot && r.pos>0 && r.pos<=cap_-4,"invalid tree span");
+    Require(!r.slot && r.depth<=kTreeDepth && r.pos>0 && r.pos<cap_-r.depth,"invalid tree span");
     Select(0);
     const auto window=PlanTree(r.token,[&](int step,int token) {
       // Only the verifier branches. Drafting still follows one path.
@@ -221,9 +221,12 @@ inline void Network::DecodeBatch(std::span<const DecodeRow> rows,const AcceptRow
       // Gather into the existing packet scratch, which aliases the scalar
       // draft logits. Use the separate packed-pass buffer for draft scores.
       DraftScores(Scores());
-      gpu::SelectTarget(&a_->gpu,Scores(),1,selected_.data(),packets_.data(),slot_->race);
+      // Collect nearby greedy alternatives without perturbing the scores.
+      Race gather=slot_->race;
+      if (!gather.temperature) { gather.temperature=1; gather.margin=-6; }
+      gpu::SelectTarget(&a_->gpu,Scores(),1,selected_.data(),packets_.data(),gather);
       return RankDraft(packets_[0],slot_->race,r.pos+step+1,step);
-    });
+    },r.depth,std::min(cap_-r.pos,TreeRows(r.depth)));
     return VerifyTree(r.pos,window,accept);
   }
   if (!metadata_.Data() || (!slots_[1] && rows.size()==1 && rows[0].lookup.empty()))
