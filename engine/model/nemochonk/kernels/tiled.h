@@ -48,7 +48,7 @@ __device__ __forceinline__ void ExpandPairs(short* dst, const uint8_t* src, unsi
 template<int M,int K,bool Paired,bool Striped,class Input>
 __device__ __forceinline__ void TiledBody(ExpertTable table, const Tile tile, const int* perm,
                                           const Input* x, float* y, bool activate,
-                                          Strip* lhs, Strip* rhs) {
+                                          Strip* lhs, Strip* rhs,int slots) {
   constexpr int N = K==768 ? 4096 : 768;
   constexpr int aLoad = M*kStrip/kNemoThreads;
   const int t=threadIdx.x, lane=t&31, first=blockIdx.x*64;
@@ -61,8 +61,14 @@ __device__ __forceinline__ void TiledBody(ExpertTable table, const Tile tile, co
 #pragma unroll
   for (int i=0;i<(Paired ? M/8 : 1);++i) {
     int r=Paired ? t/16+8*i : row;
-    int slot=perm[tile.first+(r<tile.span ? r : 0)];
-    src[i]=x+size_t(K==768 ? slot/kTop : slot)*K+(Paired ? (t&15)*4 : kx);
+    const int grouped=tile.first+(r<tile.span ? r : 0);
+    if constexpr (std::is_same_v<Input,uint16_t>) {
+      static_assert(Paired && K==4096);
+      src[i]=x+grouped*kStrip+(t&15)*4;
+    } else {
+      const int slot=perm[grouped];
+      src[i]=x+size_t(K==768 ? slot/kTop : slot)*K+(Paired ? (t&15)*4 : kx);
+    }
   }
   const int col=(t/32)*16+(lane&15);
   Float8 acc[M/16] = {};
@@ -75,7 +81,7 @@ __device__ __forceinline__ void TiledBody(ExpertTable table, const Tile tile, co
       for (int i=0;i<M/8;++i) {
         // PrepareInput already produced BF16 values. Move pairs directly
         // to LDS without repeating the conversion for each output tile.
-        const Input* z=src[i]+j;
+        const Input* z=src[i]+j*(std::is_same_v<Input,uint16_t> ? slots : 1);
         auto* dst=lhs[t/16+i*8].value+(t&15)*4;
         if constexpr (std::is_same_v<Input,uint16_t>) {
           __builtin_memcpy(dst,z,4*sizeof(uint16_t));
@@ -120,7 +126,7 @@ __device__ __forceinline__ void TiledBody(ExpertTable table, const Tile tile, co
 
 template<int K,bool Paired=false,bool Striped=false,class Input>
 __global__ void __launch_bounds__(kNemoThreads) TiledKernel(
-    ExpertTable table, const Tile* tasks, const int* perm, const Input* x, float* y, bool activate) {
+    ExpertTable table, const Tile* tasks, const int* perm, const Input* x, float* y, bool activate,int slots) {
   const Tile tile = tasks[blockIdx.y];
   if (!tile.span) return;
   if (tile.expert==kExperts) {
@@ -130,8 +136,8 @@ __global__ void __launch_bounds__(kNemoThreads) TiledKernel(
     return;
   }
   __shared__ Strip lhs[64],rhs[64];
-  if (tile.span<=16) TiledBody<16,K,Paired,Striped>(table,tile,perm,x,y,activate,lhs,rhs);
-  else TiledBody<64,K,Paired,Striped>(table,tile,perm,x,y,activate,lhs,rhs);
+  if (tile.span<=16) TiledBody<16,K,Paired,Striped>(table,tile,perm,x,y,activate,lhs,rhs,slots);
+  else TiledBody<64,K,Paired,Striped>(table,tile,perm,x,y,activate,lhs,rhs,slots);
 }
 struct DenseBf {
   const uint16_t* w;
@@ -203,8 +209,8 @@ inline hipError_t LaunchTiles(ExpertTable table, const Tile* tiles, const int* p
   if (!table || !tiles || !perm || !bound || slots%linear::kTop || !x || !y || (down && activate))
     return hipErrorInvalidValue;
   const dim3 grid((down ? 768 : 4096)/64,bound);
-  if (down) linear::TiledKernel<4096,Paired,StripedW2><<<grid,linear::kNemoThreads,0,stream>>>(table,tiles,perm,x,y,false);
-  else linear::TiledKernel<768,Paired><<<grid,linear::kNemoThreads,0,stream>>>(table,tiles,perm,x,y,activate);
+  if (down) linear::TiledKernel<4096,Paired,StripedW2><<<grid,linear::kNemoThreads,0,stream>>>(table,tiles,perm,x,y,false,slots);
+  else linear::TiledKernel<768,Paired><<<grid,linear::kNemoThreads,0,stream>>>(table,tiles,perm,x,y,activate,slots);
   return hipGetLastError();
 }
 inline hipError_t ExpertPrefillLds(ExpertTable table, const Tile* tiles, const int* perm, int slots,

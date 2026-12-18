@@ -44,6 +44,38 @@ static void CheckMatrix(int n, int k) {
       dense[j+t]=scale*want;
     }
   }
+  if (!Four && n%128==0 && (a.panel || k==4096 || k==12288)) {
+    Buffer<uint16_t> packed(x.size());
+    NK_CHECK(g64::Project<true>(a,dx.ptr,dy.ptr,128));
+    auto expected=dy.Get();
+    NK_CHECK(hipMemset(dy.ptr,0,dy.n*sizeof(float)));
+    NK_CHECK(g64::ProjectPanel(a,dx.ptr,dy.ptr,128,packed.ptr));
+    assert(dy.Get()==expected);
+    Buffer<float> prepared(x.size());
+    linear::InputKernel<true><<<x.size()/256,256>>>(dx.ptr,prepared.ptr,x.size(),true);
+    NK_CHECK(hipGetLastError());
+    NK_CHECK(g64::Project<true>(a,prepared.ptr,dy.ptr,128));
+    expected=dy.Get();
+    NK_CHECK(hipMemset(dy.ptr,0,dy.n*sizeof(float)));
+    NK_CHECK((g64::ProjectPanel<true,true>(a,dx.ptr,dy.ptr,128,packed.ptr)));
+    assert(dy.Get()==expected);
+  }
+  // Use non-integer inputs so a different accumulation order in the
+  // two-column verifier cannot hide behind exactly representable sums.
+  if (a.panel) {
+    std::vector<float> probe(4*k);
+    for (auto& v:probe) v=(int(rng()%8193)-4096)/4097.f;
+    Buffer<float> input(probe), pair(4*n), single(n);
+    NK_CHECK(g64::Project<false>(a,input.ptr,pair.ptr,4));
+    const auto batch=pair.Get();
+    for (int r=0;r<4;++r) {
+      g64::Q8G64Decode<1,false,3072,true><<<n/linear::kWaves,linear::kNemoThreads>>>(
+          a,input.ptr+r*k,single.ptr);
+      NK_CHECK(hipGetLastError());
+      auto expected=single.Get();
+      assert(std::equal(expected.begin(),expected.end(),batch.begin()+r*n));
+    }
+  }
   std::vector<float> singles;
   for (int m:{1,2,3,4,67,128}) {
     if constexpr (Four) {
@@ -73,6 +105,7 @@ static void CheckMatrix(int n, int k) {
 
 int main() {
   for (int k:{768,1536,3072,4096,6144,12288}) CheckMatrix<false>(k==4096 ? 128 : 73,k);
-  CheckMatrix<false>(128,3072);
+  CheckMatrix<false>(256,3072);
+  CheckMatrix<false>(128,12288);
   CheckMatrix<true>(73,3072);
 }

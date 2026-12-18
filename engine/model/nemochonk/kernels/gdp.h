@@ -5,6 +5,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
+#include <algorithm>
 
 namespace crucible::nemochonk::kernels {
 
@@ -304,8 +306,8 @@ __device__ __forceinline__ float residual_sum(float x) {
   return x;
 }
 
-template <int Threads, bool Native = false>
-__global__ void __launch_bounds__(Threads) residual(float* streams, WideRead a, WideRead b, WideWrite w) {
+template <int Threads, bool Native = false, class Storage>
+__global__ void __launch_bounds__(Threads) residual(Storage* streams, WideRead a, WideRead b, WideWrite w) {
   constexpr int pairs = kWideWidth / (2 * Threads), waves = Threads / 32;
   static_assert(kWideWidth % (2 * Threads) == 0);
   const int tid = threadIdx.x, lane = tid % 32, wave = tid / 32;
@@ -334,13 +336,16 @@ __global__ void __launch_bounds__(Threads) residual(float* streams, WideRead a, 
     float u = 0, v = 0;
 #pragma unroll
     for (int s = 0; s < 3; ++s) {
-      float* stream = streams + row * 3 + s * kWideWidth + col;
+      Storage* stream = streams + row * 3 + s * kWideWidth + col;
       // Native streams start at BF16 embeddings. Every write below
       // restores that precision before the following mixer reads it.
-      float x = *stream;
+      float x;
+      if constexpr (std::is_same_v<Storage,uint16_t>) x=format::Expand(*stream);
+      else x=*stream;
       if (writing) {
         x = stream_value<Native>(fmaf(update, coefficients[2][s], x * coefficients[3][s]));
-        *stream = x;
+        if constexpr (std::is_same_v<Storage,uint16_t>) *stream=format::Bfloat(x);
+        else *stream=x;
       }
       u = fmaf(x, coefficients[0][s], u);
       if (two) v = fmaf(x, coefficients[1][s], v);
@@ -459,12 +464,146 @@ inline hipError_t LaunchGdpPrefill(hipStream_t stream, int rows, GdpWeights w, G
   return hipGetLastError();
 }
 
+namespace gdp_detail {
+struct alignas(16) PreparedRow {
+  float qk[1+kSteps][kKey], value[kSteps*kValue], beta[kSteps], alpha;
+};
+// Keep one tile of filtered rows (about 17 MiB) inside the 32 MiB MALL.
+constexpr int kTile = 256;
+
+// Compute each four-tap window independently of the state recurrence.
+// A wave uses the same lane order for the norm as scan().
+static __global__ void __launch_bounds__(192) FilterRows(int rows, GdpWeights w, GdpRows io,
+                                                          GdpState state, PreparedRow* table) {
+  const int tid=threadIdx.x, lane=tid%32, wave=tid/32, h=blockIdx.x, t=blockIdx.y;
+  PreparedRow& row=table[h*rows+t];
+  const float* logits=io.decay_beta+t*io.logit_stride;
+  if (!tid) {
+    const float a=logits[h]+w.dt_bias[h];
+    row.alpha=expf(-expf(w.a_log[h])*(a>20.f ? a : log1pf(expf(a))));
+  }
+  if (tid<3) row.beta[tid]=sigmoid(logits[kGdpHeads+h*3+tid]);
+  if (tid>=176) return;
+  const int first=wave==0 ? h*128+lane : wave<4 ? kQ+(h*3+wave-1)*128+lane
+                                               : kQK+h*192+tid-128;
+  float a[4];
+#pragma unroll
+  for (int i=0;i<4;++i) {
+    const int c=first+i*(wave<4 ? 32 : 48);
+    auto read=[&](int r) {
+      return r<0 ? state.history[(r+3)*kGdpChannels+c] : io.qkv_gate[r*io.qkv_stride+c];
+    };
+    auto taps=__builtin_amdgcn_raw_buffer_load_b64(buffer(w.conv,kGdpChannels*8),c*8,0,0);
+    Filter f{read(t-3),read(t-2),read(t-1),taps[0],taps[1]};
+    a[i]=f.next(read(t));
+  }
+  if (wave<4) {
+    float inv=1.f/sqrtf(gdp_dot(a,a)+1e-6f);
+    if (!wave) inv*=0.08838834764831844f;
+#pragma unroll
+    for (int i=0;i<4;++i) row.qk[wave][lane+32*i]=a[i]*inv;
+  } else {
+#pragma unroll
+    for (int i=0;i<4;++i) row.value[tid-128+i*48]=a[i];
+  }
+}
+
+// Each wave owns independent value rows for the whole tile. No workgroup
+// barrier is needed between tokens. Keep the scalar FMA and XOR trees.
+template<int Values>
+__global__ void __launch_bounds__(128) Columns(int rows,const PreparedRow* table,float* matrix,GdpRows io) {
+  const int lane=threadIdx.x%32, v0=(blockIdx.x*4+threadIdx.x/32)*Values, h=blockIdx.y;
+  float s[Values][4];
+  matrix+=(h*64+v0)*128+lane;
+#pragma unroll
+  for (int v=0;v<Values;++v)
+#pragma unroll
+    for (int i=0;i<4;++i) s[v][i]=matrix[v*128+i*32];
+#pragma unroll 1
+  for (int t=0;t<rows;++t) {
+    const PreparedRow& r=table[h*rows+t];
+#pragma unroll
+    for (int v=0;v<Values;++v)
+#pragma unroll
+      for (int i=0;i<4;++i) s[v][i]*=r.alpha;
+#pragma unroll
+    for (int j=0;j<4;++j) {
+      float key[4];
+#pragma unroll
+      for (int i=0;i<4;++i) key[i]=r.qk[(j+1)%4][lane+i*32];
+#pragma unroll
+      for (int v=0;v<Values;++v) {
+        float dot=gdp_dot(s[v],key);
+        if (j==3) {
+          if (!lane) io.output[t*io.output_stride+h*64+v0+v]=bf(dot);
+        } else {
+          const float delta=(r.value[j*kValue+v0+v]-dot)*r.beta[j];
+#pragma unroll
+          for (int i=0;i<4;++i) s[v][i]=fmaf(delta,key[i],s[v][i]);
+        }
+      }
+    }
+  }
+#pragma unroll
+  for (int v=0;v<Values;++v)
+#pragma unroll
+    for (int i=0;i<4;++i) matrix[v*128+i*32]=s[v][i];
+}
+
+static __global__ void GateRows(int rows,GdpWeights w,GdpRows io,float* history) {
+  const int h=blockIdx.x, t=blockIdx.y, pair=h*64+threadIdx.x*2;
+  float* y=io.output+t*io.output_stride+pair;
+  const float* gate=io.qkv_gate+t*io.qkv_stride+kGdpChannels+pair;
+  const float a=y[0]*silu(gate[0]), b=y[1]*silu(gate[1]);
+  const float inv=1.f/sqrtf(wave_sum(a*a+b*b)/64+kEps);
+  const auto norm=norm_pair(w.o_norm,kGdpOutput,pair);
+  y[0]=bf(a*inv*gdp_lo(norm));
+  y[1]=bf(b*inv*gdp_hi(norm));
+  for (int i=(t*kGdpHeads+h)*32+threadIdx.x;i<kGdpChannels;i+=rows*kGdpHeads*32) {
+#pragma unroll
+    for (int j=0;j<3;++j) {
+      const int r=rows-3+j;
+      history[j*kGdpChannels+i]=r<0 ? history[(r+3)*kGdpChannels+i] : io.qkv_gate[r*io.qkv_stride+i];
+    }
+  }
+}
+}  // namespace gdp_detail
+
+inline constexpr size_t kGdpWorkFloats=gdp_detail::kTile*kGdpHeads*sizeof(gdp_detail::PreparedRow)/sizeof(float);
+
+inline hipError_t LaunchGdpParallel(hipStream_t stream,int rows,GdpWeights w,GdpRows io,
+                                    GdpState state,float* scratch) {
+  using namespace gdp_detail;
+  if (rows<=0 || !scratch || !io.native || io.key || !valid(w,io,state)) return hipErrorInvalidValue;
+  auto* table=reinterpret_cast<PreparedRow*>(scratch);
+  for (int i=0;i<rows;i+=kTile) {
+    const int n=std::min(kTile,rows-i);
+    FilterRows<<<dim3(kGdpHeads,n),192,0,stream>>>(n,w,io,state,table);
+    auto err=hipGetLastError();
+    if (err!=hipSuccess) return err;
+    constexpr int values=2;
+    Columns<values><<<dim3(16/values,kGdpHeads),128,0,stream>>>(n,table,state.matrix,io);
+    err=hipGetLastError();
+    if (err!=hipSuccess) return err;
+    GateRows<<<dim3(kGdpHeads,n),32,0,stream>>>(n,w,io,state.history);
+    err=hipGetLastError();
+    if (err!=hipSuccess) return err;
+    if (i+n<rows) {
+      io.qkv_gate+=n*io.qkv_stride;
+      io.decay_beta+=n*io.logit_stride;
+      io.output+=n*io.output_stride;
+    }
+  }
+  return hipSuccess;
+}
+
 // streams[T,3,3072] initially contains three copies of each embedding. The
 // optional write changes it in place. The next sublayer can take either read.
 // Pass {} for unused descriptors. Only the streams can change in place.
-// For the BF16 checkpoint, set native=true. FP32 storage then carries BF16
-// stream values, read coefficients, mixes and normalized outputs.
-inline hipError_t LaunchWideResidual(hipStream_t stream, int rows, float* streams, WideRead first,
+// Native writes round to BF16. A packed prompt can keep only those bits
+// between layers without changing the 256-thread normalization tree.
+template<class Storage>
+inline hipError_t LaunchWideResidual(hipStream_t stream, int rows, Storage* streams, WideRead first,
                                      WideRead second = {}, WideWrite write = {}, bool native = false) {
   if (rows < 1 || !streams || !first.logits || !first.norm || !first.output) return hipErrorInvalidValue;
   if ((second.logits || second.norm || second.output) && (!second.logits || !second.norm || !second.output))
@@ -472,7 +611,9 @@ inline hipError_t LaunchWideResidual(hipStream_t stream, int rows, float* stream
   if ((write.update || write.extra || write.logits || write.retention) &&
       (!write.update || !write.logits || !write.retention)) return hipErrorInvalidValue;
   if (native) gdp_detail::residual<256,true><<<rows,256,0,stream>>>(streams,first,second,write);
-  else gdp_detail::residual<512><<<rows,512,0,stream>>>(streams,first,second,write);
+  else if constexpr (std::is_same_v<Storage,float>)
+    gdp_detail::residual<512><<<rows,512,0,stream>>>(streams,first,second,write);
+  else return hipErrorInvalidValue;
   return hipGetLastError();
 }
 
