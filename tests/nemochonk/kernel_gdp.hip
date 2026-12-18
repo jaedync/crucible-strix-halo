@@ -90,12 +90,12 @@ void parallel_prefill(hipStream_t stream) {
   r::Random rand;
   r::Weights w;
   r::State initial;
-  constexpr int count = 1025;
+  constexpr int count = 2049;
   r::Inputs in(count, 7);
   rand.init(w, in, initial);
   Fixture f(w, in, initial, count);
-  Device<float> scratch(k::kGdpWorkFloats);
-  for (int rows : {5, 127, 256, 1024, count}) {
+  invalid(k::LaunchGdpParallel(stream,count,f.weights(),f.rows(),f.live.view()));
+  for (int rows : {1, 2, 3, 4, 5, 6, 7, 8, 9, 127, 128, 129, 256, 1025, 2048, count}) {
     auto io = f.rows();
     io.native = true;
     f.live.upload(initial);
@@ -105,7 +105,7 @@ void parallel_prefill(hipStream_t stream) {
     auto matrix = f.live.matrix.get(), history = f.live.history.get();
     f.live.upload(initial);
     check(hipMemset(f.out.p, 0, f.out.count * sizeof(float)));
-    check(k::LaunchGdpParallel(stream, rows, f.weights(), io, f.live.view(), scratch.p));
+    check(k::LaunchGdpParallel(stream, rows, f.weights(), io, f.live.view()));
     check(hipStreamSynchronize(stream));
     compare("parallel output", f.out.get(y.size()), y, true);
     compare("parallel state", f.live.matrix.get(), matrix, true);

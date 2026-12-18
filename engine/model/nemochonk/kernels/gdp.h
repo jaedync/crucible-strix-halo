@@ -572,136 +572,145 @@ inline hipError_t LaunchGdpPrefill(hipStream_t stream, int rows, GdpWeights w, G
 }
 
 namespace gdp_detail {
-struct alignas(16) PreparedRow {
-  float qk[1+kSteps][kKey], value[kSteps*kValue], beta[kSteps], alpha;
-};
-// Keep one tile of filtered rows (about 17 MiB) inside the 32 MiB MALL.
-constexpr int kTile = 256;
-
-// Compute each four-tap window independently of the state recurrence.
-// A wave uses the same lane order for the norm as scan().
-static __global__ void __launch_bounds__(192) FilterRows(int rows, GdpWeights w, GdpRows io,
-                                                          GdpState state, PreparedRow* table) {
-  const int tid=threadIdx.x, lane=tid%32, wave=tid/32, h=blockIdx.x, t=blockIdx.y;
-  PreparedRow& row=table[h*rows+t];
-  const float* logits=io.decay_beta+t*io.logit_stride;
-  if (!tid) {
-    const float a=logits[h]+w.dt_bias[h];
-    row.alpha=expf(-expf(w.a_log[h])*(a>20.f ? a : log1pf(expf(a))));
-  }
-  if (tid<3) row.beta[tid]=sigmoid(logits[kGdpHeads+h*3+tid]);
-  if (tid>=176) return;
-  const int first=wave==0 ? h*128+lane : wave<4 ? kQ+(h*3+wave-1)*128+lane
-                                               : kQK+h*192+tid-128;
-  float a[4];
+// One block owns each head. Keep the history and the recurrent matrix
+// in registers while the waves prepare eight inputs at a time in LDS.
+constexpr int kScanTile=8;
+static __global__ void __launch_bounds__(512) FusedScan(int rows, GdpWeights w, GdpRows io, GdpState state) {
+  constexpr int channels=kGdpChannels/kGdpHeads, width=kKey*(1+kSteps), tile=kScanTile;
+  constexpr int threads=512, step=threads/kValue, parts=32/step, dims=4*parts;
+  constexpr int gateWave=(channels-width)/32+1;
+  static_assert(width==threads && parts==4 && tile*4==32);
+  __shared__ Head heads[tile];
+  const int h=blockIdx.x, tid=threadIdx.x, lane=tid%32, wave=tid/32, v0=tid/step, keyLane=tid%step;
+  float matrix[dims];
+  float* src=state.matrix+(h*kValue+v0)*kKey+keyLane;
 #pragma unroll
-  for (int i=0;i<4;++i) {
-    const int c=first+i*(wave<4 ? 32 : 48);
-    auto read=[&](int r) {
-      return r<0 ? state.history[(r+3)*kGdpChannels+c] : io.qkv_gate[r*io.qkv_stride+c];
-    };
-    auto taps=__builtin_amdgcn_raw_buffer_load_b64(buffer(w.conv,kGdpChannels*8),c*8,0,0);
-    Filter f{read(t-3),read(t-2),read(t-1),taps[0],taps[1]};
-    a[i]=f.next(read(t));
-  }
-  if (wave<4) {
-    float inv=1.f/sqrtf(gdp_dot(a,a)+1e-6f);
-    if (!wave) inv*=0.08838834764831844f;
+  for (int i=0;i<dims;++i) matrix[i]=src[i*step];
+  // Every lane filters one Q or K channel. Waves 0..5 also filter V.
+  // Wave 6 computes decay and beta. Waves 7..14 gate the eight results.
+  const int qk=tid<kKey ? h*kKey+tid : kQ+h*kSteps*kKey+tid-kKey;
+  const int value=kQK+h*kSteps*kValue+tid;
+  Filter fq, fv;
+  fq.load(w,state.history,qk);
+  if (tid<channels-width) fv.load(w,state.history,value);
+  const int pair=h*kValue+lane*2, g=wave-gateWave;
+  uint32_t norm=0;
+  if (g>=0 && g<tile) norm=norm_pair(w.o_norm,kGdpOutput,pair);
+  float rate=-expf(w.a_log[h]),bias=w.dt_bias[h];
+  float raw[tile], v[tile];
+  auto load=[&](int t) {
 #pragma unroll
-    for (int i=0;i<4;++i) row.qk[wave][lane+32*i]=a[i]*inv;
-  } else {
+    for (int i=0;i<tile;++i) raw[i]=io.qkv_gate[size_t(t+i)*io.qkv_stride+qk];
+    if (tid<channels-width) {
 #pragma unroll
-    for (int i=0;i<4;++i) row.value[tid-128+i*48]=a[i];
-  }
-}
-
-// Each wave owns independent value rows for the whole tile. No workgroup
-// barrier is needed between tokens. Keep the scalar FMA and XOR trees.
-template<int Values>
-__global__ void __launch_bounds__(128) Columns(int rows,const PreparedRow* table,float* matrix,GdpRows io) {
-  const int lane=threadIdx.x%32, v0=(blockIdx.x*4+threadIdx.x/32)*Values, h=blockIdx.y;
-  float s[Values][4];
-  matrix+=(h*64+v0)*128+lane;
-#pragma unroll
-  for (int v=0;v<Values;++v)
-#pragma unroll
-    for (int i=0;i<4;++i) s[v][i]=matrix[v*128+i*32];
+      for (int i=0;i<tile;++i) v[i]=io.qkv_gate[size_t(t+i)*io.qkv_stride+value];
+    }
+    if (wave==gateWave-1) {
+      const int col=lane%4 ? kGdpHeads+h*kSteps+lane%4-1 : h;
+      return make_float2(io.decay_beta[size_t(t+lane/4)*io.logit_stride+col],0.f);
+    } else if (g>=0 && g<tile) {
+      const float* gate=io.qkv_gate+size_t(t+g)*io.qkv_stride+kGdpChannels+pair;
+      return make_float2(gate[0],gate[1]);
+    }
+    return make_float2(0.f,0.f);
+  };
+  float2 z=load(0);
 #pragma unroll 1
-  for (int t=0;t<rows;++t) {
-    const PreparedRow& r=table[h*rows+t];
+  for (int t=0;t<rows;t+=tile) {
+    float gate0=0,gate1=0;
 #pragma unroll
-    for (int v=0;v<Values;++v)
+    for (int i=0;i<tile;++i) heads[i].qk[tid/kKey][tid%kKey]=fq.next(raw[i]);
+    if (tid<channels-width) {
 #pragma unroll
-      for (int i=0;i<4;++i) s[v][i]*=r.alpha;
+      for (int i=0;i<tile;++i) heads[i].v[tid]=fv.next(v[i]);
+    }
+    if (wave==gateWave-1) {
+      if (lane%4) heads[lane/4].beta[lane%4-1]=sigmoid(z.x);
+      else {
+        float x=z.x+bias;
+        heads[lane/4].alpha=expf(rate*(x>20.f ? x : log1pf(expf(x))));
+      }
+    } else if (g>=0 && g<tile) {
+      gate0=silu(z.x); gate1=silu(z.y);
+    }
+    __syncthreads();
 #pragma unroll
-    for (int j=0;j<4;++j) {
-      float key[4];
+    for (int j=0;j<tile;j+=threads/kKey) {
+      float* qk=heads[j+wave/4].qk[wave%4];
+      float a[4];
 #pragma unroll
-      for (int i=0;i<4;++i) key[i]=r.qk[(j+1)%4][lane+i*32];
+      for (int i=0;i<4;++i) a[i]=qk[lane+i*32];
+      float inv=1.f/sqrtf(gdp_dot(a,a)+1e-6f);
+      if (!(wave%4)) inv*=0.08838834764831844f;
 #pragma unroll
-      for (int v=0;v<Values;++v) {
-        float dot=gdp_dot(s[v],key);
+      for (int i=0;i<4;++i) qk[lane+i*32]=a[i]*inv;
+    }
+    __syncthreads();
+    // Overlap global reads for the next tile with the ordered recurrence.
+    if (t+tile<rows) z=load(t+tile);
+#pragma unroll 2
+    for (int n=0;n<tile;++n) {
+      const Head& head=heads[n];
+#pragma unroll
+      for (int i=0;i<dims;++i) matrix[i]*=head.alpha;
+#pragma unroll
+      for (int j=0;j<4;++j) {
+        float key[dims], x[parts]={};
+#pragma unroll
+        for (int i=0;i<dims;++i) key[i]=head.qk[(j+1)%4][keyLane+i*step];
+        // Eight lanes own one value. Each lane holds logical lanes
+        // l, l+8, l+16, l+24 from scan(). Execute XOR 1, 2, 4 via DPP,
+        // then XOR 8 and 16 locally, with the original FMA order.
+#pragma unroll
+        for (int p=0;p<parts;++p) {
+#pragma unroll
+          for (int i=0;i<4;++i) x[p]=fmaf(matrix[i*parts+p],key[i*parts+p],x[p]);
+          x[p]+=row_peer<1>(x[p]);
+          x[p]+=row_peer<2>(x[p]);
+          x[p]+=row_peer<4>(x[p]);
+        }
+        float dot=(x[0]+x[1])+(x[2]+x[3]);
         if (j==3) {
-          if (!lane) io.output[t*io.output_stride+h*64+v0+v]=bf(dot);
+          if (!keyLane) heads[n].readout[v0]=dot;
         } else {
-          const float delta=(r.value[j*kValue+v0+v]-dot)*r.beta[j];
+          const float delta=(head.v[j*kValue+v0]-dot)*head.beta[j];
 #pragma unroll
-          for (int i=0;i<4;++i) s[v][i]=fmaf(delta,key[i],s[v][i]);
+          for (int i=0;i<dims;++i) matrix[i]=fmaf(delta,key[i],matrix[i]);
         }
       }
     }
-  }
-#pragma unroll
-  for (int v=0;v<Values;++v)
-#pragma unroll
-    for (int i=0;i<4;++i) matrix[v*128+i*32]=s[v][i];
-}
-
-static __global__ void GateRows(int rows,GdpWeights w,GdpRows io,float* history) {
-  const int h=blockIdx.x, t=blockIdx.y, pair=h*64+threadIdx.x*2;
-  float* y=io.output+t*io.output_stride+pair;
-  const float* gate=io.qkv_gate+t*io.qkv_stride+kGdpChannels+pair;
-  const float a=y[0]*silu(gate[0]), b=y[1]*silu(gate[1]);
-  const float inv=1.f/sqrtf(wave_sum(a*a+b*b)/64+kEps);
-  const auto norm=norm_pair(w.o_norm,kGdpOutput,pair);
-  y[0]=bf(a*inv*gdp_lo(norm));
-  y[1]=bf(b*inv*gdp_hi(norm));
-  for (int i=(t*kGdpHeads+h)*32+threadIdx.x;i<kGdpChannels;i+=rows*kGdpHeads*32) {
-#pragma unroll
-    for (int j=0;j<3;++j) {
-      const int r=rows-3+j;
-      history[j*kGdpChannels+i]=r<0 ? history[(r+3)*kGdpChannels+i] : io.qkv_gate[r*io.qkv_stride+i];
+    __syncthreads();
+    if (g>=0 && g<tile) {
+      float a=RoundBf(heads[g].readout[lane*2])*gate0, b=RoundBf(heads[g].readout[lane*2+1])*gate1;
+      float inv=1.f/sqrtf(wave_sum(a*a+b*b)/kValue+kEps);
+      float* y=io.output+size_t(t+g)*io.output_stride+pair;
+      y[0]=RoundBf(a*inv*gdp_lo(norm));
+      y[1]=RoundBf(b*inv*gdp_hi(norm));
     }
   }
+  fq.save(state.history,qk);
+  if (tid<channels-width) fv.save(state.history,value);
+#pragma unroll
+  for (int i=0;i<dims;++i) src[i*step]=matrix[i];
 }
+
 }  // namespace gdp_detail
 
-inline constexpr size_t kGdpWorkFloats=gdp_detail::kTile*kGdpHeads*sizeof(gdp_detail::PreparedRow)/sizeof(float);
-
-inline hipError_t LaunchGdpParallel(hipStream_t stream,int rows,GdpWeights w,GdpRows io,
-                                    GdpState state,float* scratch) {
+// A full prompt chunk takes one launch. A short tail continues from the
+// same live state, without reading padding or inventing filter inputs.
+inline hipError_t LaunchGdpParallel(hipStream_t stream,int rows,GdpWeights w,GdpRows io,GdpState state) {
   using namespace gdp_detail;
-  if (rows<=0 || !scratch || !io.native || io.key || !valid(w,io,state)) return hipErrorInvalidValue;
-  auto* table=reinterpret_cast<PreparedRow*>(scratch);
-  for (int i=0;i<rows;i+=kTile) {
-    const int n=std::min(kTile,rows-i);
-    FilterRows<<<dim3(kGdpHeads,n),192,0,stream>>>(n,w,io,state,table);
+  if (rows<=0 || !io.native || io.key || !valid(w,io,state)) return hipErrorInvalidValue;
+  const int full=rows-rows%kScanTile;
+  if (full) {
+    FusedScan<<<kGdpHeads,512,0,stream>>>(full,w,io,state);
     auto err=hipGetLastError();
-    if (err!=hipSuccess) return err;
-    constexpr int values=2;
-    Columns<values><<<dim3(16/values,kGdpHeads),128,0,stream>>>(n,table,state.matrix,io);
-    err=hipGetLastError();
-    if (err!=hipSuccess) return err;
-    GateRows<<<dim3(kGdpHeads,n),32,0,stream>>>(n,w,io,state.history);
-    err=hipGetLastError();
-    if (err!=hipSuccess) return err;
-    if (i+n<rows) {
-      io.qkv_gate+=n*io.qkv_stride;
-      io.decay_beta+=n*io.logit_stride;
-      io.output+=n*io.output_stride;
-    }
+    if (err!=hipSuccess || full==rows) return err;
+    io.qkv_gate+=size_t(full)*io.qkv_stride;
+    io.decay_beta+=size_t(full)*io.logit_stride;
+    io.output+=size_t(full)*io.output_stride;
   }
-  return hipSuccess;
+  return LaunchGdpPrefill(stream,rows-full,w,io,state);
 }
 
 // The same checkpoint logits apply to every token. Compute on the device

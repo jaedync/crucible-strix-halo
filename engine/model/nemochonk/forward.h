@@ -531,10 +531,8 @@ class Network final : public Model {
     if (pass_) RunRecurrent(io,w.params,layer);
     else if (verifying_)
       HIP_OK(kernels::LaunchGdpDecode(nullptr,m,w.params,io,state,gpu::State(slot_->saved.Data(),layer,true)));
-    else if (!exact_ && m>=128) {
-      static_assert(kernels::kGdpWorkFloats<=kChunk*kDenseWidth);
-      HIP_OK(kernels::LaunchGdpParallel(nullptr,m,w.params,io,state,a_->gpu.prepared));
-    } else HIP_OK(kernels::LaunchGdpPrefill(nullptr,m,w.params,io,state));
+    else if (!exact_ && m>=128) HIP_OK(kernels::LaunchGdpParallel(nullptr,m,w.params,io,state));
+    else HIP_OK(kernels::LaunchGdpPrefill(nullptr,m,w.params,io,state));
 #else
     Bf(a_->q,a_->x,w.q,m,3072);
     Bf(a_->k,a_->x,w.k,m,9216);
