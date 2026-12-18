@@ -16,7 +16,7 @@ const MIB: u64 = 1 << 20;
 // The payload totals 63,283,851,710 bytes. The text plugin skips the vision tower, but loads MTP.
 const TEXT_AND_MTP: u64 = 59_944_695_040;
 const POINTERS: u64 = 475_136;
-const WORKSPACE: u64 = 368 * MIB; // Includes GDP and the loader's staging buffer.
+const WORKSPACE: u64 = 880 * MIB; // Includes the extra 2K prefill rows, GDP and loader staging.
 const DSA_ROWS: u64 = 8 * (528 + 132) + (1024 + 132); // FP8 target, BF16 draft, FP8 index per layer.
 const DSA_SCRATCH: u64 = 262_144;
 

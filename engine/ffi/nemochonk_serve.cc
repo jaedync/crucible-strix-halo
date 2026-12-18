@@ -323,7 +323,7 @@ class NemoServe final : public ServeBackend {
     if (!session_ || session_->Poisoned()) throw Failure(CRUCIBLE_E_ENGINE, "NemoChonk session did not start");
     const auto si = session_->Info();
     if (si.slots != settings.session.slots || si.context != info_.context || si.pass_rows < kGrid ||
-        si.pass_rows > 2048 || si.pass_rows % kGrid != 0)
+        si.pass_rows > (si.slots==1 ? nemochonk::kPromptRows : 2048) || si.pass_rows % kGrid != 0)
       throw Failure(CRUCIBLE_E_ENGINE, "invalid NemoChonk slot layout");
     capacity_ = si.slots;
     pass_rows_ = si.pass_rows;

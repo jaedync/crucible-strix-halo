@@ -53,7 +53,7 @@ void StreamFixture() {
 
 int main(int argc, char** argv) {
   StreamFixture();
-  assert(Reservation(1048576) == 67084137728ULL);
+  assert(Reservation(1048576) == 67621008640ULL);
   constexpr uint64_t mib = 1ULL << 20;
   constexpr uint64_t saved=32ULL*(8*24*64*128 + 10*16896)*sizeof(float);
   constexpr uint64_t packed=32ULL*262144*sizeof(float);

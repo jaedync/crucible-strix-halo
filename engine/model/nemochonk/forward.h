@@ -72,8 +72,8 @@ inline constexpr size_t kBank = kGdp * gdp_state_bytes();
 static_assert(gdp_scratch_bytes() == 0 && kBank == 31653888);
 #ifdef __HIPCC__
 // The exact MXFP8 pack saves more than the workspace and snapshot bank.
-static_assert(sizeof(Workspace)<(512 << 20));
-static_assert(kBank + gpu::kSnapshots + sizeof(Workspace) < (1ULL << 30));
+static_assert(sizeof(Workspace)<(1024ULL << 20));
+static_assert(kBank + gpu::kSnapshots + sizeof(Workspace) < (1280ULL << 20));
 #else
 static_assert(2*kBank + sizeof(Workspace) + kStage < (256 << 20));
 #endif

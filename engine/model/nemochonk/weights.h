@@ -69,7 +69,7 @@ class Buffer {
 
 inline uint64_t Reservation(int context) {
   Require(context > 0 && context <= kNemoContext, "context outside 1..1048576");
-  return kResident + kTables + (368ULL<<20) + 262144 + 6440ULL*context;
+  return kResident + kTables + (880ULL<<20) + 262144 + 6440ULL*context;
 }
 // Admission at session creation covers only allocations after engine load.
 // Each additional slot holds a GDP bank, eight verification states, a draft

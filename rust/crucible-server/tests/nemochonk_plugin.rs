@@ -82,7 +82,7 @@ fn name_or_tekken_alone_never_selects_the_nano_plugin() {
 
 #[test]
 fn admission_counts_the_draft_cache_even_when_speculation_is_off() {
-    assert_eq!(resident_bytes(1 << 20).unwrap(), 67_084_137_728);
+    assert_eq!(resident_bytes(1 << 20).unwrap(), 67_621_008_640);
     assert_eq!(resident_bytes(2).unwrap() - resident_bytes(1).unwrap(), 6_440);
     for bad in [0, -1, (1 << 20) + 1, i64::MAX] {
         assert!(resident_bytes(bad).is_err());
