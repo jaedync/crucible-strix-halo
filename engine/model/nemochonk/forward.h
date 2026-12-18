@@ -112,7 +112,7 @@ class Network final : public Model {
     Select(0);
 #ifdef __HIPCC__
     if (!exact_) {
-      HIP_OK(kernels::linear::InitActivationTable(a_->gpu.activation));
+      HIP_OK(kernels::linear::InitActivationTable(a_->gpu.activation,a_->gpu.dense_activation));
       // The concatenated GDP input is the largest packed projection.
       static_assert(kernels::kGdpInput>=kDenseWidth);
       static_assert(kernels::dsa_detail::kPanelLimit*sizeof(kernels::dsa_detail::Decoded) <=
@@ -580,6 +580,12 @@ class Network final : public Model {
 #ifdef __HIPCC__
     if (!exact_ && m%128==0) {
       auto* packed=reinterpret_cast<uint16_t*>(a_->gpu.prepared);
+      if (m%512==0 && w.w1.q8.bits==5 && w.w2.q8.bits==5) {
+        auto* mid=reinterpret_cast<uint16_t*>(a_->mid);
+        HIP_OK(kernels::g64::ProjectDensePair(w.w1.q8,w.w2.q8,a_->x,a_->update,m,packed,mid,Tiles(),
+                                             a_->gpu.dense_activation));
+        return;
+      }
       HIP_OK(kernels::g64::ProjectPanel<true>(w.w1.q8,a_->x,a_->mid,m,packed,Tiles()));
       HIP_OK((kernels::g64::ProjectPanel<true,true>(w.w2.q8,a_->mid,a_->update,m,packed,Tiles())));
       return;

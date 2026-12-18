@@ -76,18 +76,24 @@ __device__ __forceinline__ uint16_t RoundActivated(uint16_t raw,int biased) {
 // W1 rounds its accumulator before the clamp. Compute the exact device
 // result once per BF16 input instead of evaluating tanh for every route.
 constexpr int kActivationCount=1<<16;
-static __global__ void InitActivation(uint16_t* table) {
+static __global__ void InitActivation(uint16_t* table,uint16_t* dense) {
   const int i=blockIdx.x*256+threadIdx.x;
   table[i]=format::Bfloat(format::ClampedSquare(format::Expand(i)));
+  if (dense) {
+    // The dense path does not round the result of the clamp before squaring.
+    const float z=fmaxf(0.f,16.f*tanhf(format::Expand(i)/16.f));
+    dense[i]=format::Bfloat(z*z);
+  }
 }
 
-inline hipError_t InitActivationTable(uint16_t* table) {
-  InitActivation<<<kActivationCount/256,256>>>(table);
+inline hipError_t InitActivationTable(uint16_t* table,uint16_t* dense=nullptr) {
+  InitActivation<<<kActivationCount/256,256>>>(table,dense);
   return hipGetLastError();
 }
 
 // Each half-wave owns one activation group in two 16-column fragments.
 // Apply the same power-of-two rounding as InputKernel before the W2 read.
+template<int Gap=16>
 __device__ __forceinline__ void StoreActivated(uint16_t* dst,float a,float b,const uint16_t* activation) {
   const uint16_t x=activation[format::Bfloat(a)], y=activation[format::Bfloat(b)];
   int peak=max(int(x),int(y));
@@ -95,7 +101,7 @@ __device__ __forceinline__ void StoreActivated(uint16_t* dst,float a,float b,con
   for (int d=8;d;d/=2) peak=max(peak,__shfl_xor(peak,d,16));
   const int biased=max(0,(peak>>7)-8+((peak&127)>96));
   dst[0]=RoundActivated(x,biased);
-  dst[16]=RoundActivated(y,biased);
+  dst[Gap]=RoundActivated(y,biased);
 }
 
 template<int M,int K,bool Round=false,bool Full=false,class Weight,class Output,class Input>

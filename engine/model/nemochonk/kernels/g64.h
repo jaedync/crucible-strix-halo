@@ -184,6 +184,24 @@ inline hipError_t ProjectPanel(Matrix a,const float* x,float* y,int rows,uint16_
   return hipErrorInvalidValue;
 }
 
+// Dense and shared W1 use the same activation as InputValue<true>.
+// Their packed BF16 output replaces the FP32 intermediate and W2 pack.
+inline hipError_t ProjectDensePair(Matrix w1,Matrix w2,const float* x,float* y,int rows,
+                                   uint16_t* packed,uint16_t* mid,uint16_t* tile,const uint16_t* activation) {
+  if (rows<=0 || rows%512 || w1.k!=3072 || w2.n!=3072 || w1.bits!=5 || w2.bits!=5 ||
+      w1.n!=w2.k || (w1.n!=4096 && w1.n!=linear::kMaxDenseK)) return hipErrorInvalidValue;
+  PackPanel<3072,true,false><<<rows*3072/2048,256>>>(x,packed);
+  auto status=hipGetLastError();
+  if (status!=hipSuccess) return status;
+  ExpandTile<5><<<w1.n*w1.k/4096,256>>>({w1},tile,w1.k);
+  status=hipGetLastError();
+  if (status!=hipSuccess) return status;
+  TileProduct<128,true><<<rows*w1.n/(128*128),128>>>(packed,tile,mid,w1.n,w1.k,activation);
+  status=hipGetLastError();
+  if (status!=hipSuccess) return status;
+  return ProjectTiles<true>(w2,mid,y,rows,tile);
+}
+
 // Keep the same FMA and reduction trees for AR and verification. During
 // four-row verification a pair of panel columns shares the activation loads.
 template<int Rows,bool Four,bool Round,int K,bool Panel=false,bool Indexed=false>

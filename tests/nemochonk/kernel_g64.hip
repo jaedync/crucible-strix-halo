@@ -232,6 +232,56 @@ static void CheckPackedInput() {
   }
 }
 
+// The dense clamp rounds after squaring. Check every possible BF16 input
+// and every scale that a group containing that value can require.
+__global__ void CheckClamp(const float* x,const uint16_t* table,int* bad) {
+  const int i=blockIdx.x*256+threadIdx.x;
+  const auto raw=linear::InputValue<true>(x,i,false);
+  if (raw!=table[i]) atomicExch(bad,1);
+  const int first=max(0,(raw>>7)-8+((raw&127)>96));
+  for (int biased=first;biased<=127;++biased)
+    if (linear::RoundActivated(raw,biased)!=format::Prepare(raw,format::Scale(biased))) atomicExch(bad,1);
+}
+
+static void CheckDensePair(int n) {
+  constexpr int k=3072,m=512;
+  std::vector<float> probe(linear::kActivationCount);
+  for (int i=0;i<linear::kActivationCount;++i) probe[i]=format::Expand(i);
+  Buffer<float> values(probe);
+  Buffer<uint16_t> routed(probe.size()), table(probe.size());
+  Buffer<int> bad(std::vector<int>{0});
+  NK_CHECK(linear::InitActivationTable(routed.ptr,table.ptr));
+  CheckClamp<<<probe.size()/256,256>>>(values.ptr,table.ptr,bad.ptr);
+  NK_CHECK(hipGetLastError());
+  assert(!bad.Get()[0]);
+
+  std::mt19937 rng(n);
+  std::vector<uint8_t> codes(n*k*5/8);
+  std::vector<uint16_t> scales(n*k/32);
+  std::vector<float> x(m*k);
+  for (auto& v:codes) v=rng();
+  for (auto& v:scales) v=uint16_t((rng()&0x807f)|0x3b00);
+  for (auto& v:x) v=(int(rng()%8193)-4096)/4097.f;
+  Buffer<uint8_t> dc(codes);
+  Buffer<uint16_t> ds(scales),packed(m*n),mid(m*n),tile(n*k);
+  Buffer<float> dx(x),tmp(m*n),ref(m*k),out(m*k);
+  g64::Matrix w1{dc.ptr,ds.ptr,n,k,false,5},w2{dc.ptr,ds.ptr,k,n,false,5};
+  NK_CHECK(g64::ProjectDensePair(w1,w2,dx.ptr,out.ptr,m,packed.ptr,mid.ptr,tile.ptr,table.ptr));
+  NK_CHECK(g64::ProjectPanel<true>(w1,dx.ptr,tmp.ptr,m,packed.ptr,tile.ptr));
+  NK_CHECK((g64::ProjectPanel<true,true>(w2,tmp.ptr,ref.ptr,m,packed.ptr,tile.ptr)));
+  assert(mid.Get()==packed.Get());
+  const auto expected=ref.Get();
+  assert(std::memcmp(out.Get().data(),expected.data(),m*k*sizeof(float))==0);
+  // The same rows can straddle a prefix append and take the short paths.
+  for (int first:{0,128}) {
+    const int rows=first ? m-first : 128;
+    NK_CHECK(g64::ProjectPanel<true>(w1,dx.ptr+first*k,tmp.ptr,rows,packed.ptr,tile.ptr));
+    NK_CHECK((g64::ProjectPanel<true,true>(w2,tmp.ptr,out.ptr+first*k,rows,packed.ptr,tile.ptr)));
+  }
+  assert(std::memcmp(out.Get().data(),expected.data(),m*k*sizeof(float))==0);
+  std::printf("PASS dense pair n=%d k=%d\n",n,k);
+}
+
 // Every band admits one contextual candidate. A high logit left from an
 // earlier proposal must not remain eligible in a later band.
 static void CheckTail() {
@@ -268,6 +318,8 @@ int main() {
   CheckPackedInput<3072,false>();
   CheckPackedInput<4096,true>();
   CheckPackedInput<12288,true>();
+  CheckDensePair(4096);
+  CheckDensePair(12288);
   CheckTail();
   for (int k:{1536,3072,4096,12288}) {
     CheckLow<4>(k);

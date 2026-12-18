@@ -50,7 +50,7 @@ struct Scratch {
   int perm[kTop*kChunk], ordinal[kTop*kChunk];
   k::Tile tiles[kTop*kChunk];  // At most one descriptor per route.
   int tokens[kChunk];
-  uint16_t activation[k::linear::kActivationCount];
+  uint16_t activation[k::linear::kActivationCount], dense_activation[k::linear::kActivationCount];
   float maxima[kBatchRows*kCandidates];
   int winners[kBatchRows*kCandidates], winner, target[kBatchRows];
 };

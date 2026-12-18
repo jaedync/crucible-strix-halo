@@ -138,10 +138,10 @@ __global__ void ExpandTile(LowPrefill<Bits> source, uint16_t* dst, int k) {
 // A wave computes 64 x 64 outputs. Adjacent blocks share weights across
 // 512 rows. Issue the next global reads before WMMA on the current LDS
 // stage. The final, unused prefetch falls outside each buffer descriptor.
-template <int Rows, bool Round>
+template <int Rows, bool Round, class Output>
 __global__ void __launch_bounds__(Rows)
-    TileProduct(const uint16_t* __restrict__ x, const uint16_t* __restrict__ w, float* __restrict__ y, int n,
-                int k) {
+    TileProduct(const uint16_t* __restrict__ x, const uint16_t* __restrict__ w, Output* __restrict__ y, int n,
+                int k, const uint16_t* activation = nullptr) {
   using namespace linear;
   static_assert(Rows == 128 || Rows == 256);
   constexpr int group = 512 / Rows;
@@ -188,13 +188,30 @@ __global__ void __launch_bounds__(Rows)
       }
     }
   }
+  if constexpr (std::is_same_v<Output, uint16_t>) {
+    // Each half-wave holds one MX group across two WMMA fragments.
+    // Write the activated W1 results directly in the W2 panel layout.
+    static_assert(Rows == 128 && Round);
 #pragma unroll
-  for (int i = 0; i < 32; ++i) {
-    const int r = ry * Rows + r0 + 2 * i + (lane >> 4);
+    for (int h = 0; h < 4; h += 2) {
+      const int col = cx * 128 + c0 + h * 16;
 #pragma unroll
-    for (int h = 0; h < 4; ++h) {
-      const float v = acc[i / 8][h][i % 8];
-      y[r * n + cx * 128 + c0 + h * 16] = Round ? format::Expand(format::Bfloat(v)) : v;
+      for (int i = 0; i < 32; ++i) {
+        const int r = r0 + 2 * i + (lane >> 4);
+        const int off = ry * 128 * n + (col / 8 * 128 + r) * 8 + col % 8;
+        StoreActivated<16 * 128>(y + off, acc[i / 8][h][i % 8], acc[i / 8][h + 1][i % 8], activation);
+        __builtin_amdgcn_sched_barrier(0);
+      }
+    }
+  } else {
+#pragma unroll
+    for (int i = 0; i < 32; ++i) {
+      const int r = ry * Rows + r0 + 2 * i + (lane >> 4);
+#pragma unroll
+      for (int h = 0; h < 4; ++h) {
+        const float v = acc[i / 8][h][i % 8];
+        y[r * n + cx * 128 + c0 + h * 16] = Round ? format::Expand(format::Bfloat(v)) : v;
+      }
     }
   }
 }
