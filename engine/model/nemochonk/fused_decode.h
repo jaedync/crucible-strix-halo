@@ -295,49 +295,25 @@ __global__ void __launch_bounds__(256) WideGdp(WideFinish finish,k::WideWrite w)
     });
 }
 
-// All projection blocks publish their outputs before announcing arrival.
-// The final block (not necessarily the highest ID) performs the next wide
-// read. Nobody spins or waits for unscheduled work. Arrival order cannot
-// affect the 256-thread RMS tree; each row still owns exactly eight waves.
-template<int Rows,bool Routed>
-__global__ void __launch_bounds__(256*Rows) OutputWide(
-    const float* x,Projection shared,const float* mixture,Projection up,WideFinish finish) {
-  const unsigned tid=threadIdx.x+256*threadIdx.y;
-  unsigned wave=blockIdx.x*(8*Rows)+tid/32;
-  if (!LowRange<Rows,5,true,true>(wave,shared,x) && Routed) Q8Range<Rows,false,true>(wave,up,mixture);
-  __shared__ bool last;
-  __threadfence();
-  __syncthreads();
-  if (!tid) {
-    last=__hip_atomic_fetch_add(finish.done,1u,__ATOMIC_ACQ_REL,__HIP_MEMORY_SCOPE_AGENT)==gridDim.x-1;
-    if (last) __hip_atomic_store(finish.done,0u,__ATOMIC_RELAXED,__HIP_MEMORY_SCOPE_AGENT);
-  }
-  __syncthreads();
-  if (!last) return;
-  __atomic_thread_fence(__ATOMIC_ACQUIRE);
-  const k::WideWrite w{shared.y,up.y,nullptr,nullptr};
-  auto store=[](int,float* y,size_t i,float v) { y[i]=v; };
-  if (finish.second.output)
-    k::gdp_detail::WideBody<true,Routed,false,Rows>(finish.streams,finish.first,finish.second,w,finish.factors,store);
-  else k::gdp_detail::WideBody<false,Routed,false,Rows>(finish.streams,finish.first,finish.second,w,finish.factors,store);
-}
-
 template<bool Routed=true>
 inline void ProjectWide(const float* x,Projection shared,const float* mixture,Projection up,int rows,WideFinish finish) {
   DecodeWidth(rows,[&]<int R>() {
-    if constexpr (R<=4) {
-      constexpr int waves=kWidth/k::g64::kLowCols<5,R>+(Routed ? kWidth : 0);
-      static_assert(waves%(8*R)==0);
-      OutputWide<R,Routed><<<waves/(8*R),dim3(256,R)>>>(x,shared,mixture,up,finish);
-    } else {
-      // More than four RMS trees cannot fit in the last workgroup.
-      constexpr int waves=kWidth/k::g64::kLowCols<5,R,true>+(Routed ? kWidth/2 : 0);
+    constexpr bool packed=R>4;
+    if constexpr (Routed) {
+      constexpr int waves=kWidth/k::g64::kLowCols<5,R,packed>+kWidth/(R>4 ? 2 : 1);
       OutputPair<R,5><<<waves/k::linear::kWaves,k::linear::kNemoThreads>>>(x,shared,mixture,up,rows);
-      HIP_OK(hipGetLastError());
-      const k::WideWrite w{shared.y,up.y,nullptr,nullptr};
-      if (finish.second.output) WideGdp<Routed,true><<<rows,256>>>(finish,w);
-      else WideGdp<Routed,false><<<rows,256>>>(finish,w);
+    } else if constexpr (packed) {
+      constexpr int waves=kWidth/k::g64::kLowCols<5,R,true>;
+      OutputPair<R,5><<<waves/k::linear::kWaves,k::linear::kNemoThreads>>>(x,shared,nullptr,{},rows);
+    } else {
+      constexpr int waves=kWidth/k::g64::kLowCols<5,R,false>;
+      k::g64::LowDecode<5,R,true><<<waves/k::linear::kWaves,k::linear::kNemoThreads>>>(shared.w,x,shared.y);
     }
+    HIP_OK(hipGetLastError());
+    if constexpr (!packed) finish.packed=nullptr;
+    const k::WideWrite w{shared.y,up.y,nullptr,nullptr};
+    if (finish.second.output) WideGdp<Routed,true><<<rows,256>>>(finish,w);
+    else WideGdp<Routed,false><<<rows,256>>>(finish,w);
   });
 }
 }  // namespace crucible::nemochonk::gpu
