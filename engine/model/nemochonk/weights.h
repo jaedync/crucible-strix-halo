@@ -70,7 +70,8 @@ class Buffer {
 
 inline uint64_t Reservation(int context, bool exact = true) {
   Require(context > 0 && context <= kNemoContext, "context outside 1..1048576");
-  return (exact ? kResident : kPackedResident) + kTables + (880ULL<<20) + 262144 + 6440ULL*context;
+  // Covers sizeof(Workspace) + kBank + gpu::kSnapshots (< 1280 MiB per forward.h:73).
+  return (exact ? kResident : kPackedResident) + kTables + (1280ULL<<20) + 262144 + 6440ULL*context;
 }
 // Admission at session creation covers only allocations after engine load.
 // Each additional slot holds a GDP bank, eight verification states, a draft

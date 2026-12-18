@@ -21,7 +21,7 @@ const MIB: u64 = 1 << 20;
 const TEXT_AND_MTP: u64 = 59_944_695_040;
 const PACKED_TEXT_AND_MTP: u64 = 52_690_170_560;
 const POINTERS: u64 = 475_136;
-const WORKSPACE: u64 = 880 * MIB; // Includes the extra 2K prefill rows, GDP and loader staging.
+const WORKSPACE: u64 = 1280 * MIB; // Covers sizeof(Workspace) + kBank + gpu::kSnapshots (< 1280 MiB per forward.h:73).
 const DSA_ROWS: u64 = 8 * (528 + 132) + (1024 + 132); // FP8 target, BF16 draft, FP8 index per layer.
 const DSA_SCRATCH: u64 = 262_144;
 
@@ -67,8 +67,16 @@ pub fn check_snapshot(root: &Path) -> Result<(), String> {
     Ok(())
 }
 
-pub fn exact_mode() -> bool {
-    std::env::var("CRUCIBLE_EXACT").ok().as_deref() == Some("1")
+pub fn parse_exact_env(value: Option<&std::ffi::OsStr>) -> Result<bool, String> {
+    match value.map(std::ffi::OsStr::to_str) {
+        None | Some(Some("0")) => Ok(false),
+        Some(Some("1")) => Ok(true),
+        Some(_) => Err("CRUCIBLE_EXACT needs 0 or 1.".into()),
+    }
+}
+
+pub fn exact_mode() -> Result<bool, String> {
+    parse_exact_env(std::env::var_os("CRUCIBLE_EXACT").as_deref())
 }
 
 pub fn resident_bytes_for(ctx: i64, exact: bool) -> Result<u64, String> {
@@ -81,7 +89,7 @@ pub fn resident_bytes_for(ctx: i64, exact: bool) -> Result<u64, String> {
 }
 
 pub fn resident_bytes(ctx: i64) -> Result<u64, String> {
-    resident_bytes_for(ctx, exact_mode())
+    resident_bytes_for(ctx, exact_mode()?)
 }
 
 pub fn admit(host: &HostMemory, ctx: i64, reserve_mib: i64, cache_mib: i64) -> Result<(), String> {
@@ -104,7 +112,7 @@ pub fn admit_layout(
     reserve_mib: i64,
     cache_mib: i64,
 ) -> Result<u64, String> {
-    admit_layout_for(host, ctx, streams, resume, reserve_mib, cache_mib, exact_mode())
+    admit_layout_for(host, ctx, streams, resume, reserve_mib, cache_mib, exact_mode()?)
 }
 
 /// Return device bytes before the host cache and reserve for default (`exact = false`) or

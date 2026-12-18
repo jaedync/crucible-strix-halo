@@ -886,5 +886,26 @@ int main() {
   Real();
   Hy4Real();
   HelperAndParentHeapReclaimed();
+  // High #1: Constraint with think_min_token > 0 masks control tokens < think_min_token (except think_end) during kInThink.
+  {
+    struct AcceptAny final : GrammarState {
+      bool Accept(int) override { return true; }
+      void Rollback(int) override {}
+      void FillMask(std::span<uint32_t> words) override { std::fill(words.begin(), words.end(), ~0u); }
+      bool Terminated() const override { return false; }
+    };
+    Constraint c(std::make_unique<AcceptAny>(), 128, 2, true, 35, 34, 64);
+    assert(!c.Armed() && !c.Free());
+    assert(c.Accept(34));
+    assert(!c.Armed() && !c.Free());
+    for (int bad : {0, 2, 9, 10, 32, 34, 63}) {
+      assert(!c.Allows(bad) && !c.Accept(bad));
+    }
+    std::vector<uint32_t> mask;
+    c.FillMask(mask);
+    for (int bad : {0, 2, 9, 10, 32, 34, 63}) assert(!MaskAllows(mask, bad));
+    assert(MaskAllows(mask, 35) && MaskAllows(mask, 64) && MaskAllows(mask, 127));
+    assert(c.Accept(64) && c.Accept(35) && c.Armed());
+  }
   std::puts("PASS: constraint");
 }

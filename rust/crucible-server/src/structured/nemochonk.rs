@@ -11,11 +11,41 @@ use super::{const_string, crash, function_name, grammar_work_budget, is_strict, 
 use crate::dict;
 use crate::error::ApiError;
 use crucible_chat::nemochonk::{ARGS, TOOL_CALLS};
-use crucible_chat::tools::schema::{resolve, types};
+use crucible_chat::tools::schema::{resolve, types, TypeSet, WorkBudget};
+use crucible_chat::tools::ToolError;
 use crucible_chat::{Dict, Value};
 
 fn token(id: u32) -> Value {
     Value::Dict(dict! {"type" => "token", "token" => i64::from(id)})
+}
+
+/// True iff every value permitted by `schema` (after `check_exact`) is a JSON object.
+fn only_objects(schema: &Value, root: &Value, depth: usize, budget: &mut WorkBudget) -> Result<bool, ToolError> {
+    budget.visit(depth)?;
+    let resolved = resolve(schema, root, 0, budget)?;
+    let Value::Dict(d) = resolved else {
+        return Ok(false);
+    };
+    if let Some(value) = d.get("const") {
+        return Ok(matches!(value, Value::Dict(_)));
+    }
+    if let Some(Value::List(items)) = d.get("enum") {
+        return Ok(!items.is_empty() && items.iter().all(|v| matches!(v, Value::Dict(_))));
+    }
+    if let Some(Value::List(branches)) = d.get("anyOf") {
+        if branches.is_empty() {
+            return Ok(false);
+        }
+        for branch in branches {
+            if !only_objects(branch, root, depth + 1, budget)? {
+                return Ok(false);
+            }
+        }
+        return Ok(true);
+    }
+    let object_only = TypeSet::of("object").expect("object type");
+    let declared = types(resolved, root, depth, budget)?;
+    Ok(declared == object_only)
 }
 
 fn args_schema_for(tool: &Value, strict: bool) -> Result<Value, ApiError> {
@@ -36,14 +66,17 @@ fn args_schema_for(tool: &Value, strict: bool) -> Result<Value, ApiError> {
             .with_code("constraint_impossible"));
     }
     check_exact(parameters, "tools", false)?;
-    let declared = types(resolved, parameters, 0, &mut budget).map_err(limit_only("tools"))?;
-    if !declared.is_empty() && !declared.has("object") {
-        return Err(ApiError::param("A strict tool's parameters schema must describe a JSON object.", "tools")
-            .with_code("constraint_impossible"));
-    }
-    let schema = if matches!(resolved, Value::Bool(true)) || matches!(resolved, Value::Dict(d) if d.is_empty()) {
+    let unconstrained_root = matches!(resolved, Value::Bool(true))
+        || matches!(resolved, Value::Dict(d) if !["type", "$ref", "anyOf", "oneOf", "allOf", "const", "enum", "properties"]
+            .iter()
+            .any(|k| d.contains_key(*k)));
+    let schema = if unconstrained_root {
         default_object
     } else {
+        if !only_objects(parameters, parameters, 0, &mut budget).map_err(limit_only("tools"))? {
+            return Err(ApiError::param("A strict tool's parameters schema must describe a JSON object.", "tools")
+                .with_code("constraint_impossible"));
+        }
         let mut s = grammar_schema(parameters);
         if let Value::Dict(d) = &mut s {
             let has_combinator = ["type", "$ref", "anyOf", "oneOf", "allOf", "const", "enum"]
@@ -214,5 +247,25 @@ mod tests {
             .unwrap();
         let req_fmt = spec(&Some(req)).get("format").cloned().unwrap();
         assert_eq!(req_fmt.get("type").and_then(Value::as_str), Some("sequence"));
+    }
+
+    #[test]
+    fn strict_tool_refuses_any_non_object_root_branch() {
+        for bad_params in [
+            r#"{"anyOf": [{"type": "object", "properties": {"a": {"type": "integer"}}}, {"type": "string"}]}"#,
+            r#"{"anyOf": [{"type": "object", "properties": {"a": {"type": "integer"}}}, {}]}"#,
+            r#"{"oneOf": [{"type": "object"}, {"type": "integer"}]}"#,
+            r#"{"type": ["object", "string"]}"#,
+            r#"{"const": "not-an-object"}"#,
+            r#"{"enum": [{"a": 1}, "not-an-object"]}"#,
+        ] {
+            let body = v(&format!(
+                r#"{{"tools": [{{"type": "function", "function": {{"name": "f", "strict": true, "parameters": {bad_params}}}}}]}}"#
+            ));
+            let err = chat_form(&body, Some("nemochonk")).unwrap_err();
+            assert_eq!(err.status, 400, "expected 400 for {bad_params}, got {err:?}");
+        }
+        let all_obj = v(r#"{"tools": [{"type": "function", "function": {"name": "f", "strict": true, "parameters": {"anyOf": [{"type": "object", "properties": {"a": {"type": "integer"}}, "required": ["a"], "additionalProperties": false}, {"type": "object", "properties": {"b": {"type": "string"}}, "required": ["b"], "additionalProperties": false}]}}}]}"#);
+        assert!(chat_form(&all_obj, Some("nemochonk")).unwrap().is_some());
     }
 }

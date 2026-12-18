@@ -324,14 +324,17 @@ std::string EventLine(const Event& e, int context) {
   if (e.kind == CRUCIBLE_EVENT_TOKEN) {
     if (e.logprobs.empty())
       return R"({"event":"token")" + lease + R"(,"id":)" + std::to_string(e.token) + "}";
-    std::string scores;
+    std::ostringstream out;
+    out.imbue(std::locale::classic());
+    out << std::setprecision(9) << R"({"event":"token")" << lease << R"(,"id":)" << e.token << R"(,"logprobs":[)";
     for (size_t i = 0; i < e.logprobs.size(); ++i) {
-      char value[32];
-      std::snprintf(value, sizeof(value), "%.9g", static_cast<double>(e.logprobs[i].logprob));
-      scores += (i ? "," : R"(,"logprobs":[)") + ("[" + std::to_string(e.logprobs[i].id) + "," + value + "]");
+      const double lp = static_cast<double>(e.logprobs[i].logprob);
+      const double safe_lp = std::isfinite(lp) ? lp : 0.0;
+      if (i) out << ',';
+      out << '[' << e.logprobs[i].id << ',' << safe_lp << ']';
     }
-    scores += "]";
-    return R"({"event":"token")" + lease + R"(,"id":)" + std::to_string(e.token) + scores + "}";
+    out << "]}";
+    return std::move(out).str();
   }
   if (e.kind == CRUCIBLE_EVENT_OPENED)
     return R"({"event":"opened")" + lease + R"(,"slot_context":)" + std::to_string(context) +

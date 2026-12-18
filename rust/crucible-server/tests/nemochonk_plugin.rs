@@ -82,9 +82,16 @@ fn name_or_tekken_alone_never_selects_the_nano_plugin() {
 
 #[test]
 fn admission_counts_the_draft_cache_even_when_speculation_is_off() {
-    use crucible_server::cli::nemochonk::{admit_layout_for, resident_bytes_for};
-    assert_eq!(resident_bytes_for(1 << 20, true).unwrap(), 67_621_008_640);
-    assert_eq!(resident_bytes_for(1 << 20, false).unwrap(), 60_366_484_160);
+    use crucible_server::cli::nemochonk::{admit_layout_for, parse_exact_env, resident_bytes_for};
+    use std::ffi::OsStr;
+    assert!(!parse_exact_env(None).unwrap());
+    assert!(!parse_exact_env(Some(OsStr::new("0"))).unwrap());
+    assert!(parse_exact_env(Some(OsStr::new("1"))).unwrap());
+    for bad in ["", "2", "true", " 1", "01"] {
+        assert!(parse_exact_env(Some(OsStr::new(bad))).is_err(), "expected error for CRUCIBLE_EXACT={bad:?}");
+    }
+    assert_eq!(resident_bytes_for(1 << 20, true).unwrap(), 68_040_439_040);
+    assert_eq!(resident_bytes_for(1 << 20, false).unwrap(), 60_785_914_560);
     assert_eq!(resident_bytes_for(2, false).unwrap() - resident_bytes_for(1, false).unwrap(), 6_440);
     assert_eq!(resident_bytes(2).unwrap() - resident_bytes(1).unwrap(), 6_440);
     for bad in [0, -1, (1 << 20) + 1, i64::MAX] {

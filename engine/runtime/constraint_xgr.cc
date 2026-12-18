@@ -723,11 +723,12 @@ int ConstraintHelperMain(int fd) {
 
 // ---- The vocabulary, its cache and MakeConstraint ----
 struct ConstraintVocab {
-  ConstraintVocab(xgrammar::TokenizerInfo info, int rows, int stop, std::vector<uint8_t> special, std::string init)
-      : info(std::move(info)), rows(rows), stop(stop),
+  ConstraintVocab(xgrammar::TokenizerInfo info, int rows, int stop, std::vector<uint8_t> special, std::string init,
+                  int think_min_token = 0)
+      : info(std::move(info)), rows(rows), stop(stop), think_min_token(think_min_token),
         special(std::make_shared<const std::vector<uint8_t>>(std::move(special))), helper(std::move(init)) {}
   xgrammar::TokenizerInfo info;
-  int rows, stop;
+  int rows, stop, think_min_token;
   // Tokens the grammar never takes (empty texts: added tokens and pad rows), except the stop token.
   std::shared_ptr<const std::vector<uint8_t>> special;
   HelperClient helper;
@@ -803,18 +804,20 @@ struct ConstraintVocab {
     } catch (const std::exception&) {
       Refuse(HelperStatus::kMatcher);
     }
-    return std::make_shared<Constraint>(std::move(state), rows, stop, spec.reasoning, think_end, think_start);
+    return std::make_shared<Constraint>(std::move(state), rows, stop, spec.reasoning, think_end, think_start,
+                                        think_min_token);
   }
 };
 
 namespace {
-std::shared_ptr<ConstraintVocab> Build(const std::vector<std::string>& tokens, int rows, int stop, bool byte_level) {
+std::shared_ptr<ConstraintVocab> Build(const std::vector<std::string>& tokens, int rows, int stop, bool byte_level,
+                                       int think_min_token = 0) {
   if (rows < int(tokens.size()) || stop < 0 || stop >= rows) throw ConstraintError("constraint_vocab: bad vocabulary size or stop token");
   try {
     xgrammar::TokenizerInfo info(tokens, byte_level ? xgrammar::VocabType::BYTE_LEVEL : xgrammar::VocabType::RAW,
                                  rows, std::vector<int32_t>{stop}, false);
     return std::make_shared<ConstraintVocab>(std::move(info), rows, stop, SpecialRows(tokens, rows, stop),
-                                             InitMessage(tokens, byte_level, rows, stop));
+                                             InitMessage(tokens, byte_level, rows, stop), think_min_token);
   } catch (const ConstraintError&) {
     throw;
   } catch (const std::exception&) {
@@ -905,6 +908,7 @@ std::shared_ptr<ConstraintVocab> LoadTekkenConstraintVocab(const std::string& pa
   if (rows <= 0 || stop < 0 || stop >= rows)
     throw ConstraintError("constraint_vocab: bad vocabulary size or stop token");
   std::vector<std::string> tokens(static_cast<size_t>(rows));
+  int64_t specials = 0;
   {
     const std::string text = ReadFile(path);
     picojson::value root;
@@ -919,7 +923,7 @@ std::shared_ptr<ConstraintVocab> LoadTekkenConstraintVocab(const std::string& pa
     const auto spec_cnt_it = cfg.find("default_num_special_tokens");
     if (spec_cnt_it == cfg.end() || !spec_cnt_it->second.is<int64_t>())
       throw ConstraintError("constraint_vocab: no model vocabulary");
-    const int64_t specials = spec_cnt_it->second.get<int64_t>();
+    specials = spec_cnt_it->second.get<int64_t>();
     if (specials <= 0 || specials >= rows)
       throw ConstraintError("constraint_vocab: bad vocabulary size or stop token");
 
@@ -945,7 +949,7 @@ std::shared_ptr<ConstraintVocab> LoadTekkenConstraintVocab(const std::string& pa
     // Assign non-UTF-8 byte sentinels (0xFE 0xFF + id) to explicit grammar control tokens
     // so they are never special-rejected by xgrammar yet never match UTF-8 JSON or text rules.
     for (const int id : control_tokens) {
-      if (id < 0 || id >= specials || id == stop)
+      if (id < 0 || id >= specials || id == stop || id > 0xffff)
         throw ConstraintError("constraint_vocab: an added token ID is out of range");
       std::string sentinel(4, '\0');
       sentinel[0] = static_cast<char>(0xfe);
@@ -966,15 +970,16 @@ std::shared_ptr<ConstraintVocab> LoadTekkenConstraintVocab(const std::string& pa
       if (rank_it == f.end() || bytes_it == f.end() || !rank_it->second.is<int64_t>() ||
           !bytes_it->second.is<std::string>())
         throw ConstraintError("constraint_vocab: no model vocabulary");
-      const int64_t id = specials + rank_it->second.get<int64_t>();
-      if (id < specials || id >= rows)
+      const int64_t rank = rank_it->second.get<int64_t>();
+      if (rank < 0 || rank >= rows - specials)
         throw ConstraintError("constraint_vocab: a token ID is out of range");
+      const int64_t id = specials + rank;
       std::string decoded = DecodeBase64Strict(bytes_it->second.get<std::string>());
       if (decoded.empty()) throw ConstraintError("constraint_vocab: the library refused the vocabulary");
       tokens[size_t(id)] = std::move(decoded);
     }
   }
-  auto built = Build(tokens, rows, stop, false);
+  auto built = Build(tokens, rows, stop, false, static_cast<int>(specials));
   tokens.clear();
   tokens.shrink_to_fit();
   TrimHeap();

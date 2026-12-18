@@ -168,6 +168,9 @@ class Session final : public SessionBackend {
       if (verify && !out.empty()) ++slot.accepted;
       auto e = Make(id, CRUCIBLE_EVENT_TOKEN);
       e.token = token;
+      if (req.top_logprobs > 0 && slot.generated == 0) {
+        e.logprobs = {{token, -0.125f}, {token + 1, -2.5f}};
+      }
       if (mock.stale_token || mock.stale_id == id) ++e.slot_generation;
       out.push_back(e);
       ++slot.generated;
@@ -185,6 +188,13 @@ class Session final : public SessionBackend {
       e.restore_seconds = -1;
       e.capture_seconds = std::numeric_limits<double>::infinity();
       e.cache_bytes = 123;
+      if (req.constraint) {
+        crucible::ConstraintCounts cc;
+        cc.tokens = long(slot.generated);
+        cc.refusals = 1;
+        cc.cache_hit = 1;
+        e.constraint_counts = cc;
+      }
       out.push_back(e);
       mock.active.erase(id);  // The engine releases the request, not the bridge.
     }
@@ -667,20 +677,28 @@ int main() {
   DeepTree();
   Rejections();
   FatalErrors();
-  // Verify structured output and top_logprobs protocol fields.
+  // Verify structured output and top_logprobs protocol fields, emission, and JSON serialization.
   {
     Test t;
-    t.Send(R"({"op":"open","request_id":1,"request":{"ids":[7,8],"max_tokens":1,"temperature":0,"top_logprobs":3}})", "open");
+    t.Send(R"({"op":"open","request_id":1,"request":{"ids":[7,8],"max_tokens":1,"temperature":0,"top_logprobs":2}})", "open");
     CHECK(t.lines.size() == 2 && t.lines[0].at("event") == "\"opened\"");
-    t.Send(R"({"op":"close","request_id":1})", "close");
+    t.Send(R"({"op":"prefill","request_id":1})", "prefill");
+    CHECK(t.lines.size() == 3 && t.lines[0].at("event") == "\"token\"");
+    CHECK(t.lines[0].at("logprobs") == "[[1,-0.125],[2,-2.5]]");
+    CHECK(t.lines[1].at("event") == "\"done\"");
+
     t.Bad(R"({"op":"open","request_id":2,"request":{"ids":[7,8],"max_tokens":2,"temperature":0,"top_logprobs":3}})", "open", true);
     t.Bad(R"({"op":"open","request_id":3,"request":{"ids":[7,8],"max_tokens":1,"temperature":0,"top_logprobs":3,"constraint":{"kind":"json_object","spec":"","reasoning":0}}})", "open", true);
-    t.Send(R"({"op":"open","request_id":4,"request":{"ids":[7,8],"max_tokens":4,"constraint":{"kind":"json_schema","spec":"{\"type\":\"object\"}","reasoning":1},"constraint_from":2}})", "open");
+    t.Send(R"({"op":"open","request_id":4,"request":{"ids":[7,8],"max_tokens":1,"constraint":{"kind":"json_schema","spec":"{\"type\":\"object\"}","reasoning":1},"constraint_from":2}})", "open");
     CHECK(t.lines.size() == 2 && t.lines[0].at("event") == "\"opened\"");
     CHECK(mock.active.at(4).request.constraint.has_value());
     CHECK(mock.active.at(4).request.constraint->kind == "json_schema" && mock.active.at(4).request.constraint->reasoning);
     CHECK(mock.active.at(4).request.constraint_from == 2);
-    t.Send(R"({"op":"close","request_id":4})", "close");
+    t.Send(R"({"op":"prefill","request_id":4})", "prefill");
+    CHECK(t.lines.size() == 3 && t.lines[0].at("event") == "\"token\"");
+    CHECK(t.lines[1].at("event") == "\"done\"" && t.lines[1].contains("constraint"));
+    const auto cc = Fields(t.lines[1].at("constraint"));
+    CHECK(cc.at("tokens") == "1" && cc.at("refusals") == "1" && cc.at("cache_hit") == "1");
     t.Bad(R"({"op":"open","request_id":5,"request":{"ids":[7,8],"max_tokens":4,"constraint_from":1}})", "open", true);
   }
   std::puts("NemoChonk batch-v1 serve tests passed");

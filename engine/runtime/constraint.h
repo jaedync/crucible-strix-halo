@@ -71,17 +71,18 @@ struct ConstraintCounts {
 class Constraint {
  public:
   Constraint(std::unique_ptr<GrammarState> grammar, int vocab, int stop_token, bool reasoning,
-             int think_end = kConstraintThinkEnd, int think_start = -1)
+             int think_end = kConstraintThinkEnd, int think_start = -1, int think_min_token = 0)
       : grammar_(std::move(grammar)),
         vocab_(vocab),
         stop_(stop_token),
         think_end_(think_end),
         think_start_(think_start),
+        think_min_token_(think_min_token),
         phase_(!reasoning ? Phase::kArmed : (think_start >= 0 ? Phase::kPendingThink : Phase::kInThink)) {
     if (!grammar_ || vocab_ <= 0) throw std::invalid_argument("constraint needs a grammar and a vocabulary");
   }
   bool Armed() const { return phase_ == Phase::kArmed; }
-  bool Free() const { return phase_ == Phase::kInThink; }
+  bool Free() const { return phase_ == Phase::kInThink && think_min_token_ <= 0; }
   int Vocab() const { return vocab_; }
   int StopToken() const { return stop_; }
   bool Terminated() const { return phase_ == Phase::kArmed && grammar_->Terminated(); }
@@ -104,8 +105,9 @@ class Constraint {
       return true;
     }
     if (phase_ == Phase::kInThink) {
-      if (token == think_end_) { phase_ = Phase::kArmed; history_.push_back(kArm); }
-      else history_.push_back(kFree);
+      if (token == think_end_) { phase_ = Phase::kArmed; history_.push_back(kArm); return true; }
+      if (token < think_min_token_) return false;
+      history_.push_back(kFree);
       return true;
     }
     if (grammar_->Terminated() || !grammar_->Accept(token)) return false;
@@ -114,7 +116,8 @@ class Constraint {
     return true;
   }
   bool Allows(int token) {
-    if (phase_ == Phase::kInThink) return token >= 0 && token < vocab_;
+    if (phase_ == Phase::kInThink)
+      return token >= 0 && token < vocab_ && (token == think_end_ || token >= think_min_token_);
     if (!Accept(token)) return false;
     Rollback(1);
     return true;
@@ -156,7 +159,13 @@ class Constraint {
   void FillMask(std::vector<uint32_t>& words) {
     words.assign(size_t(vocab_ + 31) / 32, 0);
     if (phase_ == Phase::kInThink) {
-      for (int t = 0; t < vocab_; ++t) words[size_t(t) / 32] |= 1u << (t % 32);
+      if (think_min_token_ <= 0) {
+        for (int t = 0; t < vocab_; ++t) words[size_t(t) / 32] |= 1u << (t % 32);
+      } else {
+        if (think_end_ >= 0 && think_end_ < vocab_)
+          words[size_t(think_end_) / 32] |= 1u << (think_end_ % 32);
+        for (int t = think_min_token_; t < vocab_; ++t) words[size_t(t) / 32] |= 1u << (t % 32);
+      }
       return;
     }
     if (!grammar_->Terminated()) grammar_->FillMask(words);
@@ -171,7 +180,7 @@ class Constraint {
   enum class Phase : uint8_t { kPendingThink, kInThink, kArmed };
   static constexpr uint8_t kFree = 0, kArm = 1, kGrammar = 2, kEnterThink = 3, kEnterGrammar = 4;
   std::unique_ptr<GrammarState> grammar_;
-  int vocab_, stop_, think_end_, think_start_;
+  int vocab_, stop_, think_end_, think_start_, think_min_token_;
   Phase phase_;
   bool dead_end_ = false;
   std::vector<uint8_t> history_;
