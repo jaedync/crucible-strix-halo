@@ -95,7 +95,8 @@ class NemoSession final : public ffi::SessionBackend {
     s.progress.has_draft = r.spec > 0 || r.lookup > 0;
     s.lookup.reset();
     if (r.lookup) {
-      s.lookup.emplace(r.lookup_min);
+      // A copied span may start anywhere in the prompt, even after a prefix hit.
+      s.lookup.emplace(r.lookup_min,r.ids.size()+size_t(r.max_tokens));
       s.lookup->Append(r.ids);
     }
     s.progress.slot_generation = ++generation_;
@@ -248,6 +249,7 @@ class NemoSession final : public ffi::SessionBackend {
     cache_.Finish(s.cache,prompt);
     model_.Synchronize();
     if (s.cache.live && size_t(s.cursor)>s.request.ids.size()) s.progress.capture_seconds += Seconds(start);
+    s.lookup.reset();
     s.id = 0;
   }
   int Draw(Slot& s, int row, const sampling::Options& active) {

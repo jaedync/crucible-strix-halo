@@ -31,7 +31,7 @@ struct AttentionScratch {
     float scores[kScoreCount];
   };
   CacheRow batch[kBatchRows];
-  // Each pass consumes at most 256 queries, even in a 2K prompt chunk.
+  // An attention panel consumes at most 256 queries per pass.
   int ids[8*kSplits/2*k::kDsaTopK];
   k::DsaIndexQuery queries[kChunk];
 };

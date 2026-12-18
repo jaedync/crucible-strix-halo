@@ -399,9 +399,9 @@ class Network final : public Model {
   uint8_t* PromptBank() {
     // Another slot can prefill before this one finishes decoding.
     if (slot_->prompt.Data()) return slot_->prompt.Data();
-    // Four decode rows use only the front of the 2K-row expert workspace.
+    // The packed decode rows use only the front of the prompt workspace.
     constexpr size_t offset = sizeof(a_->expert_mid)-kBank-(kWidth*sizeof(float));
-    static_assert(offset >= gpu::kMaxVerify*kTop*kInner*sizeof(float));
+    static_assert(offset >= gpu::kBatchRows*kTop*kInner*sizeof(float));
     return reinterpret_cast<uint8_t*>(a_->expert_mid)+offset;
   }
 #endif

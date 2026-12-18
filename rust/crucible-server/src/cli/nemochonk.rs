@@ -96,6 +96,8 @@ pub fn admit_layout(
     }
     // A single slot can also use a packed pass with seven lookup proposals.
     let mut device = resident_bytes(ctx)? + 64 * MIB;
+    // Reserve the full-context suffix index even for clients that enable it after startup.
+    device += streams as u64 * (64 * ctx as u64 + MIB);
     if streams > 1 {
         // Slot zero is in the base allocation. Each peer needs its own KV, GDP and rollback banks.
         // The packed pass uses shared scratch. Resume also saves a prompt image per slot.

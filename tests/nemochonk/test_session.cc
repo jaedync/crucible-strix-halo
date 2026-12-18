@@ -673,12 +673,13 @@ void FuzzPacked() {
 // checksum includes all committed inputs, even when the output repeats.
 void CheckLookup() {
   struct Copy : Fake {
+    int prompt=10;
     void Target(std::span<const int> ids,int pos,int rows) override {
       Fake::Target(ids,pos,rows);
-      for (int i=0;i<rows;++i) greedy[i]=pos+int(ids.size())-rows+i==9 ? 31 : 3;
+      for (int i=0;i<rows;++i) greedy[i]=pos+int(ids.size())-rows+i==prompt-1 ? 31 : 3;
     }
   } model;
-  NemoSession session(model,256,true);
+  NemoSession session(model,65536,true);
   std::mt19937 rng(632);
   for (int trial=0;trial<128;++trial) {
     OpenRequest r;
@@ -689,10 +690,15 @@ void CheckLookup() {
     r.cache_control="bypass";
     r.default_stop=false;
     r.ids={31,3,3,3,3,3,3,3,10,11};
+    // Retrieve the only occurrence even if it precedes a long intervening file.
+    if (trial>=120) r.ids.resize(32791,11);
+    model.prompt=int(r.ids.size());
     const int match=trial%8;
     if (match<7) r.ids[1+match]=17;
     session.Open(1,r);
-    assert(session.PrefillBatch({1}).front().token==31);
+    Events start;
+    do { start=session.PrefillBatch({1}); } while (start.empty());
+    assert(start.front().token==31);
     auto events=session.SpecStep(1);
     assert(events.front().draft_proposed==7 && int(events.size())==1+match);
     int n=1;

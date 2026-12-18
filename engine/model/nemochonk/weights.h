@@ -78,10 +78,13 @@ inline uint64_t AdditionalReservation(int context, int slots, bool resume, int c
   Require(context>0 && context<=kNemoContext && slots>=1 && slots<=kMaxSlots && cache_mib>=0,
           "invalid session memory plan");
   constexpr uint64_t mib=1ULL<<20;
-  // Single-slot lookup also uses the packed pass. Four more rollback
-  // states per slot need 104.25 MiB, plus space for the suffix index.
+  // Single-slot lookup also uses the packed pass. Each peer needs
+  // 104.25 MiB beyond the previous four-row rollback bank.
   const uint64_t shared=(64 + (resume && slots>1 ? slots*32 : 0))*mib;
-  return cache_mib*mib + shared + (slots-1)*(6440ULL*context + 272*mib);
+  // LookupIndex uses up to two 14-byte chains plus a four-byte token per
+  // ring entry. Round up to a power of two and allow two bucket arrays.
+  const uint64_t lookup=slots*(64ULL*context + mib);
+  return cache_mib*mib + shared + lookup + (slots-1)*(6440ULL*context + 272*mib);
 }
 inline void CheckScales(const std::string& name, const uint8_t* src, size_t bytes) {
   if (name.ends_with(".qscale_weight")) {
@@ -224,7 +227,7 @@ class Weights {
   const bool exact_;
 #ifdef __HIPCC__
   using Offsets = std::unordered_map<std::string,uint64_t>;
-  // Preserve the target head, routing and index scores at eight bits.
+  // Preserve routing and index scores at eight bits. Pack the readout separately.
   // GDP output needs a finer scale than the concatenated input.
   static int ProjectionBits(const std::string& key,int n,int k) {
     if (key.starts_with("mtp")) return n%32==0 && k%512==0 && !key.ends_with(".gate") ? 4 : 8;
