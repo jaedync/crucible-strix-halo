@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <type_traits>
 #include <algorithm>
+#include <stdexcept>
 
 namespace crucible::nemochonk::kernels {
 
@@ -49,6 +50,9 @@ struct GdpBankMap {
   void Commit(int kept, int last = -1) {
     const int depth = kept - 1;
     const int row = last < 0 ? depth : last;
+    if (depth < 0 || depth >= kGdpWindowRows || row < 0 || row >= kGdpWindowRows) {
+      throw std::out_of_range("GdpBankMap::Commit: invalid kept/last bounds");
+    }
     live_mat = int8_t(PhysMat(row));
     const int8_t h0 = snap_hist[depth], h1 = snap_hist[depth + 1], h2 = snap_hist[row + 2];
     live_hist[0] = h0;

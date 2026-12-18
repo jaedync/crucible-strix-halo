@@ -160,6 +160,8 @@ class Network final : public Model {
     slot_->live.Zero(kBank);
 #ifdef __HIPCC__
     slot_->gdp_map.Reset();
+    verifying_ = false;
+    gdp_mapped_verify_ = false;
 #endif
     logit_rows_ = 0;
     // Position zero overwrites each KV prefix before it can be read.
@@ -175,8 +177,13 @@ class Network final : public Model {
       host += bytes;
     };
 #ifdef __HIPCC__
-    if (restore) slot_->gdp_map.Reset();
-    else MaterializeLive(*slot_);
+    if (restore) {
+      slot_->gdp_map.Reset();
+      verifying_ = false;
+      gdp_mapped_verify_ = false;
+    } else {
+      MaterializeLive(*slot_);
+    }
 #endif
     copy(slot_->live.Data(),kBank);
     copy(slot_->Anchor(),(kWidth*sizeof(float)));
@@ -311,6 +318,7 @@ class Network final : public Model {
     Require(m > 0 && m <= PassRows() && pos >= 0 && pos <= cap_-m && rows >= 0 && rows <= std::min(m,Workspace::kLogitRows),
             "invalid target span");
 #ifdef __HIPCC__
+    Require(!verifying_ || pass_ || m <= gpu::kLookupRows, "invalid verify span");
     gdp_mapped_verify_ = verifying_ && FuseDecode(m) && !pass_;
     if (!FuseDecode(m) && !pass_) MaterializeLive(*slot_);
     if (FuseDecode(m)) {
