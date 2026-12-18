@@ -244,6 +244,27 @@ __global__ void __launch_bounds__(256) LowPanel(Matrix a, const uint16_t* x, flo
                                         x + first * a.k, y + first * a.n, 128, a.n, a.k, a.n, false);
 }
 
+// Give each row to one lane for a single masked store per column. The
+// XOR partners of lane zero and its partial sums match Sum's descending
+// shifts. Read lane zero, not the other copies with reversed operands.
+template <int Rows>
+__device__ __forceinline__ float DecodeRow(const float (&sums)[Rows], unsigned lane) {
+  float result = 0;
+#pragma unroll
+  for (int r = 0; r < Rows; ++r) {
+    float x = sums[r];
+    const int bits = __float_as_int(x);
+    x += __int_as_float(__builtin_amdgcn_permlanex16(bits, bits, 0x76543210u, 0xfedcba98u, false, false));
+    x += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x), 0x168, 15, 15, true));
+    x += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x), 0x164, 15, 15, true));
+    x += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x), 0x162, 15, 15, true));
+    x += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x), 0x161, 15, 15, true));
+    const int total = __builtin_amdgcn_readfirstlane(__float_as_int(x));
+    if (lane == unsigned(r)) result = __int_as_float(total);
+  }
+  return result;
+}
+
 // Share each unpack across rows, and each input fragment across two
 // columns. Keep the same reduction tree for AR and verification.
 template <int Bits, int Rows, bool Round>
@@ -251,18 +272,32 @@ __global__ void __launch_bounds__(linear::kNemoThreads) LowDecode(Matrix a, cons
   constexpr int width = 16, cols = Rows == 1 ? 1 : 2;
   const unsigned row = (blockIdx.x * linear::kWaves + threadIdx.x / 32) * cols, lane = threadIdx.x & 31;
   const unsigned k = a.k;
+  constexpr bool stream = Bits != 5 || Rows > 1;
+  // Stage all four verification rows before arithmetic. Larger input
+  // tiles increase register pressure, and smaller ones do not need it.
+  constexpr bool stage = Rows == 4;
+  const auto xr = StreamRsrc(reinterpret_cast<const uint32_t*>(x), Rows * k * sizeof(float));
   float sums[cols][Rows] = {};
 #pragma unroll 1
   for (unsigned j = lane * 16; j < k; j += 512) {
-    const Block<Bits, Bits != 5> first(a, row, j);
-    const Block<Bits, Bits != 5> second(a, row + cols - 1, j);
+    const Block<Bits, stream> first(a, row, j);
+    const Block<Bits, stream> second(a, row + cols - 1, j);
+    U32x4 input[Rows][4];
+    if constexpr (stage) {
+#pragma unroll
+      for (int r = 0; r < Rows; ++r)
+#pragma unroll
+        for (int h = 0; h < 4; ++h) input[r][h] = LoadB128<0>(xr, (r * k + j + 4 * h) * 4, 0);
+      __builtin_amdgcn_sched_barrier(0);
+    }
     float parts[cols][Rows][4] = {};
 #pragma unroll
     for (int t = 0; t < width; t += 4) {
       mx8::Four v[Rows];
 #pragma unroll
       for (int r = 0; r < Rows; ++r)
-        v[r] = __builtin_bit_cast(mx8::Four, *reinterpret_cast<const U32x4*>(x + r * k + j + t));
+        v[r] = __builtin_bit_cast(mx8::Four, stage ? input[r][t / 4]
+                                                   : *reinterpret_cast<const U32x4*>(x + r * k + j + t));
 #pragma unroll
       for (int c = 0; c < cols; ++c) {
 #pragma unroll
@@ -282,12 +317,10 @@ __global__ void __launch_bounds__(linear::kNemoThreads) LowDecode(Matrix a, cons
       }
   }
 #pragma unroll
-  for (int c = 0; c < cols; ++c)
-#pragma unroll
-    for (int r = 0; r < Rows; ++r) {
-      const float v = linear::Sum(sums[c][r]);
-      if (!lane) y[r * a.n + row + c] = Round ? format::Expand(format::Bfloat(v)) : v;
-    }
+  for (int c = 0; c < cols; ++c) {
+    const float v = Rows == 1 ? linear::Sum(sums[c][0]) : DecodeRow(sums[c], lane);
+    if (lane < Rows) y[lane * a.n + row + c] = Round ? format::Expand(format::Bfloat(v)) : v;
+  }
 }
 
 template <int Bits, bool Round>

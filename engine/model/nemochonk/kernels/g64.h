@@ -318,7 +318,9 @@ __global__ void __launch_bounds__(linear::kNemoThreads) BatchDecode(
   const unsigned row=(blockIdx.x*linear::kWaves+threadIdx.x/32)*cols, lane=threadIdx.x&31;
   if (row>=unsigned(a.n)) return;
   const unsigned k=a.k;
-  constexpr int slice=Packed ? 4 : 2, bytes=Packed ? 2 : 4;
+  // Q4..Q6 amortize the unpack across four rows of either input type.
+  constexpr bool low=Bits>=4 && Bits<=6;
+  constexpr int slice=Packed || low ? 4 : 2, bytes=Packed ? 2 : 4;
   const auto xr=StreamRsrc(reinterpret_cast<const uint32_t*>(x),rows*k*bytes);
   float sums[cols][Rows]={};
 #pragma unroll 1
@@ -336,7 +338,7 @@ __global__ void __launch_bounds__(linear::kNemoThreads) BatchDecode(
 #pragma unroll
         for (int i=0;i<width;++i) weight[c][i]=Signed<Bits==0>(packed[i/(width/4)],i%(width/4));
       } else {
-        const Block<Bits,Bits!=5> block(a,row+c,j);
+        const Block<Bits,true> block(a,row+c,j);
         scale[c]=block.scale;
 #pragma unroll
         for (int i=0;i<width;++i) weight[c][i]=block.Value(i);
@@ -360,8 +362,8 @@ __global__ void __launch_bounds__(linear::kNemoThreads) BatchDecode(
             v[r][h]=LoadB128<0>(xr,((base+r)*k+off)*bytes,0);
           }
         }
-        // Issue eight independent loads before their first consumer. Without
-        // this barrier the compiler waits after each individual vector load.
+        // Issue the entire slice before its first consumer. Without this
+        // barrier the compiler waits after each individual vector load.
         __builtin_amdgcn_sched_barrier(0);
 #pragma unroll
         for (int c=0;c<cols;++c) {
@@ -389,11 +391,17 @@ __global__ void __launch_bounds__(linear::kNemoThreads) BatchDecode(
   }
 #pragma unroll
   for (int c=0;c<cols;++c) {
+    if constexpr (low) {
+      const float v=DecodeRow(sums[c],lane);
+      if (lane<unsigned(rows) && row+c<unsigned(a.n))
+        y[lane*stride+row+c]=round ? format::Expand(format::Bfloat(v)) : v;
+    } else {
 #pragma unroll
-    for (int r=0;r<Rows;++r) {
-      const float v=linear::Sum(sums[c][r]);
-      if (!lane && r<rows && row+c < unsigned(a.n))
-        y[r*stride+row+c]=round ? format::Expand(format::Bfloat(v)) : v;
+      for (int r=0;r<Rows;++r) {
+        const float v=linear::Sum(sums[c][r]);
+        if (!lane && r<rows && row+c < unsigned(a.n))
+          y[r*stride+row+c]=round ? format::Expand(format::Bfloat(v)) : v;
+      }
     }
   }
 }
@@ -412,13 +420,17 @@ static __global__ void PackDecode(const float* src,uint32_t* dst,int count) {
   __builtin_memcpy(dst+offset/2,&values,16);
 }
 
-inline hipError_t ProjectBf(Matrix a,const float* x,float* y,int rows,uint32_t* work,bool round) {
-  if (!work || rows<1 || rows>32 || a.k!=3072 || (a.bits!=4 && a.bits!=8) || a.panel || a.n%32)
+// A vocabulary slice starts at y and retains the pitch of the full logits.
+inline hipError_t ProjectBf(Matrix a,const float* x,float* y,int rows,uint32_t* work,bool round,int stride=0) {
+  if (!stride) stride=a.n;
+  if (!work || rows<1 || rows>32 || a.k!=3072 || a.panel || a.n<=0 || a.n%32 ||
+      (a.bits!=4 && a.bits!=5 && a.bits!=6 && a.bits!=8) || stride<a.n ||
+      int64_t(rows-1)*stride+a.n>INT32_MAX)
     return hipErrorInvalidValue;
   PackDecode<<<(rows*a.k+2047)/2048,256>>>(x,work,rows*a.k);
   auto launch=[&]<int Bits,int R>() {
     BatchDecode<Bits,R,true><<<a.n/(linear::kWaves*2),linear::kNemoThreads>>>(
-        a,reinterpret_cast<float*>(work),y,rows,a.n,round);
+        a,reinterpret_cast<float*>(work),y,rows,stride,round);
   };
   auto run=[&]<int Bits>() {
     if (rows<=8) launch.template operator()<Bits,8>();
@@ -426,6 +438,8 @@ inline hipError_t ProjectBf(Matrix a,const float* x,float* y,int rows,uint32_t* 
     else launch.template operator()<Bits,32>();
   };
   if (a.bits==4) run.template operator()<4>();
+  else if (a.bits==5) run.template operator()<5>();
+  else if (a.bits==6) run.template operator()<6>();
   else run.template operator()<8>();
   return hipGetLastError();
 }
