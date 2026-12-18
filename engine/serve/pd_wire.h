@@ -49,7 +49,7 @@ struct Stats {
 };
 using Prepare =
     std::function<Snapshot(const std::string &, const std::vector<char> &)>;
-using Commit = std::function<void(const Stats &)>;
+using CommitTransfer = std::function<void(const Stats &)>;
 class Listener {
 public:
   explicit Listener(const Config &);
@@ -57,7 +57,7 @@ public:
   Listener &operator=(const Listener &) = delete;
   ~Listener();
   Stats Receive(Prepare prepare, const Snapshot *base = nullptr,
-                Commit commit = {});
+                CommitTransfer commit = {});
 
 private:
   Config cfg_;
@@ -522,7 +522,7 @@ public:
   ~Verifier() { Join(true); }
 };
 inline Stats Transfer(Link &link, const Snapshot &s, bool tx,
-                      const Snapshot *base, Stats stats, Commit commit) {
+                      const Snapshot *base, Stats stats, CommitTransfer commit) {
   WireLayout layout(s);
   Verifier verifier(layout, link);
   std::future<std::vector<Hash>> sender;
@@ -692,7 +692,7 @@ inline Listener::~Listener() {
       ::close(fd);
 }
 inline Stats Listener::Receive(Prepare prepare, const Snapshot *base,
-                               Commit commit) {
+                               CommitTransfer commit) {
   detail::Link link(cfg_);
   link.Accept(0, listeners_[0]);
   link.Authenticate(false, listeners_[1]);
