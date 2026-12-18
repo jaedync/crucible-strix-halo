@@ -296,8 +296,16 @@ struct TreeSample : Fake {
     },r.depth,8);
     const auto input=w.Input();
     assert(w.Valid());
-    if (w.fork.Branched()) ++branches[w.fork.parent];
-    if (w.fork.second>=0) ++doubles;
+    int lat_count = 0;
+    if (w.fork.Branched()) {
+      for (int r = 1; r < int(input.size()); ++r) {
+        if (w.fork.Lateral(r)) {
+          ++lat_count;
+          if (w.fork.Parent(r) < 2) ++branches[w.fork.Parent(r)];
+        }
+      }
+    }
+    if (lat_count >= 2) ++doubles;
     std::fill(scores.begin(),scores.end(),-100.f);
     uint32_t path[8];
     for (int j=0;j<int(input.size());++j) {
@@ -308,9 +316,12 @@ struct TreeSample : Fake {
     assert(last>=0 && last<int(input.size()));
     if (last==0) ++misses;
     if (w.fork.Lateral(last)) {
-      if (last!=w.fork.leaf) ++second_hits;
-      ++lateral[w.fork.Parent(last)];
-      sibling_seed[w.fork.Parent(last)]=race.seed;
+      const int p = w.fork.Parent(last);
+      if (lat_count >= 2 && last == int(input.size()) - 1) ++second_hits;
+      if (p < 2) {
+        ++lateral[p];
+        sibling_seed[p]=race.seed;
+      }
     }
     state=path[last];
     end+=w.fork.Depth(last)+1;
@@ -322,24 +333,47 @@ void CheckTreeSampling() {
     return PlanTree(6,[&](int j,int token) { assert(token==(j ? 7 : 6)); return j ? second : first; });
   };
   auto root=plan(close,strong), child=plan(strong,close), short_tree=plan(close,diffuse);
-  assert(root.fork.parent==0 && root.fork.leaf==3 && root.Input()[3]==8);
-  assert(child.fork.parent==1 && child.fork.leaf==3 && child.Input()[3]==8);
-  assert(short_tree.fork.parent==0 && short_tree.fork.leaf==2 && short_tree.Input()[2]==8);
+  assert(root.fork.Parent(3)==0 && root.fork.Lateral(3) && root.Input()[3]==8);
+  assert(child.fork.Parent(3)==1 && child.fork.Lateral(3) && child.Input()[3]==8);
+  assert(short_tree.fork.Parent(2)==0 && short_tree.fork.Lateral(2) && short_tree.Input()[2]==8);
   assert(plan(strong,strong).Input().size()==4 && plan(diffuse,strong).Input().size()==1);
   // Both races are close. Use the more probable *path*, not just the
   // higher conditional probability, for the single free lateral row.
-  assert(plan({7,8,.65f,.28f},close).fork.parent==0);
-  assert(plan({7,8,.7f,.25f},close).fork.parent==1);
+  assert(plan({7,8,.65f,.28f},close).fork.Parent(3)==0);
+  assert(plan({7,8,.7f,.25f},close).fork.Parent(3)==1);
   const auto switch_path=PlanTree(6,[&](int j,int) {
     if (!j) return DraftPair{7,8,.7f,.27f};
     return j==1 ? strong : diffuse;
   });
-  assert(switch_path.fork.parent==0 && switch_path.fork.leaf==3);
+  assert(switch_path.fork.Parent(3)==0 && switch_path.fork.Lateral(3));
   assert(root.fork.Child(root.Input(),0,8)==3 && root.fork.Child(root.Input(),1,8)==-1);
   assert(child.fork.Child(child.Input(),0,8)==-1 && child.fork.Child(child.Input(),1,8)==3);
   // Rejected siblings must never appear in an attention tile, even as holes.
   assert(root.fork.Key(3,0)==0 && root.fork.Key(3,1)==3 && root.fork.Key(3,2)==-1);
   assert(child.fork.Key(3,1)==1 && child.fork.Key(3,2)==3 && child.fork.Key(3,3)==-1);
+  // Exercise PlanTree2 with a 2-step secondary branch [0->1->2->3, 0->4->5] (R=6).
+  {
+    int pair_calls = 0;
+    auto w2 = PlanTree2(6,
+        [&](int j, int) {
+          if (j == 0) return DraftPair{7, 8, .55f, .38f};
+          return strong;
+        },
+        [&](int t0, int t1) -> std::pair<DraftPair, DraftPair> {
+          ++pair_calls;
+          assert(t0 == 7 && t1 == 8);
+          return {DraftPair{9, 10, .85f, .10f}, DraftPair{11, 12, .85f, .10f}};
+        }, 3, 6, true);
+    assert(pair_calls == 1 && w2.Valid() && w2.count == 6);
+    const int alt_row = w2.fork.Child(w2.Input(), 0, 8);
+    assert(alt_row == 4);
+    const int alt_child = w2.fork.Child(w2.Input(), alt_row, 11);
+    assert(alt_child == 5 && w2.fork.Depth(alt_child) == 2);
+    assert(w2.fork.Key(5, 0) == 0 && w2.fork.Key(5, 1) == 4 && w2.fork.Key(5, 2) == 5 && w2.fork.Key(5, 3) == -1);
+    int h0, h1, h2;
+    w2.fork.HistorySlots(5, h0, h1, h2);
+    assert(h0 == 2 && h1 == 6 && h2 == 7);
+  }
   const auto spine=PlanTree(6,[&](int,int) { return strong; },5,8);
   assert(spine.Valid() && spine.count==6 && !spine.fork.Branched());
   // Exercise all three wider budgets. Both siblings are likely enough
@@ -356,7 +390,7 @@ void CheckTreeSampling() {
   }
   const auto greedy=RankDraft(Packet{3,{{5,1.f},{3,1.f},{4,0.f}}},{},77,0);
   assert(greedy.first==3 && greedy.second==5 && greedy.primary==greedy.alternate);
-  TreeWindow both{{1,2,3,4,5,6,7,8},8,{1,6,0}};
+  TreeWindow both{{1,2,3,4,5,6,7,8},8,TreeFork::Legacy(1,6,0)};
   assert(both.Valid());
   auto f=both.fork;
   assert(f.Child(both.Input(),0,8)==7 && f.Child(both.Input(),1,7)==6);
@@ -364,7 +398,7 @@ void CheckTreeSampling() {
   assert(f.Child(both.Input(),1,8)==-1 && f.Child(both.Input(),0,7)==-1);
   assert(f.Key(6,2)==6 && f.Key(7,1)==7 && f.Key(6,3)==-1 && f.Key(7,2)==-1);
   assert(f.Depth(6)==2 && f.Depth(7)==1);
-  both.fork.second=5;
+  both.fork.parent[7]=7;
   assert(!both.Valid());
   TreeSample model;
   model.competing=true;
@@ -421,6 +455,118 @@ void CheckTreeSampling() {
   }
   std::printf("tree draws=%d forks=%d/%d lateral=%d/%d double=%d second=%d misses=%d TVD=%.8f\n",draws,
       model.branches[0],model.branches[1],model.lateral[0],model.lateral[1],model.doubles,model.second_hits,model.misses,tv);
+  // Verify PlanTree2 2-step secondary branch [r0->d1->..., r0->d1_alt->d2b] preserves exact
+  // target marginal distribution P(X=x) and bit-exact G6b parity across 50,000 sampled draws.
+  struct TwoBranchSample : Fake {
+    Race race{};
+    int pair_calls = 0, alt_depth2_hits = 0;
+    uint64_t alt_depth2_seed = 0;
+    void SetRace(Race r) override { race = r; }
+    void DecodeBatch(std::span<const DecodeRow> rows, const AcceptRows& accept) override {
+      const auto r = rows.front();
+      if (!r.depth) return Model::DecodeBatch(rows, accept);
+      uint32_t s_cur = state, s0 = state;
+      auto make_pkt = [](int top) {
+        Packet p;
+        p.count = 3;
+        p.items[0] = {(top + 2) % 32, 97.f};
+        p.items[1] = {top, 99.f};
+        p.items[2] = {(top + 1) % 32, 100.f};
+        return p;
+      };
+      auto w = PlanTree2(r.token,
+          [&](int step, int token) {
+            if (step == 0) {
+              s0 = state;
+              const int top = Next(s0, token);
+              s_cur = s0;
+              return RankDraft(make_pkt(top), race, r.pos + 1, 0);
+            }
+            const int top = Next(s_cur, token);
+            return RankDraft(make_pkt(top), race, r.pos + step + 1, step);
+          },
+          [&](int t0, int t1) -> std::pair<DraftPair, DraftPair> {
+            ++pair_calls;
+            uint32_t sa = s0, sb = s0;
+            const int top_a = Next(sa, t0);
+            const int top_b = Next(sb, t1);
+            s_cur = sa;
+            return {RankDraft(make_pkt(top_a), race, r.pos + 2, 1),
+                    RankDraft(make_pkt(top_b), race, r.pos + 2, 1)};
+          }, r.depth, TreeRows(r.depth), true);
+      const auto input = w.Input();
+      assert(w.Valid());
+      std::fill(scores.begin(), scores.end(), -100.f);
+      uint32_t path[8];
+      for (int j = 0; j < int(input.size()); ++j) {
+        path[j] = j ? path[w.fork.Parent(j)] : state;
+        Score(j, Next(path[j], input[j]));
+      }
+      const int last = accept(0, 0, input, w.fork) - 1;
+      assert(last >= 0 && last < int(input.size()));
+      if (w.fork.Lateral(last) && w.fork.Depth(last) >= 2) {
+        ++alt_depth2_hits;
+        alt_depth2_seed = race.seed;
+      }
+      state = path[last];
+      end += w.fork.Depth(last) + 1;
+    }
+  };
+  TwoBranchSample m2;
+  m2.competing = true;
+  NemoSession s2(m2, 64, true);
+  OpenRequest r2 = r;
+  r2.ids = {1};
+  r2.spec = 3;
+  r2.max_tokens = 6;
+  constexpr int draws2 = 50000;
+  std::array<int, 32> count2{};
+  for (int seed = 0; seed < draws2; ++seed) {
+    r2.seed = seed;
+    s2.Open(1, r2);
+    auto first = s2.PrefillBatch({1});
+    uint32_t ref = 0;
+    int top = Fake::Next(ref, 1);
+    int position = 1;
+    auto check2 = [&](const Event& e) {
+      std::array<float, 32> logits;
+      logits.fill(-100.f);
+      logits[top] = 100.f; logits[(top + 1) % 32] = 99.75f;
+      auto p = crucible::sampling::FromLogits(logits, {1, 0, 1, .005});
+      assert(e.token == p.KeyedSample(seed, position));
+      if (position == 2) ++count2[(e.token - top + 32) % 32];
+      if (position < 6) top = Fake::Next(ref, e.token);
+      ++position;
+    };
+    check2(first.front());
+    auto events = s2.SpecStep(1);
+    for (;;) {
+      for (const auto& e : events) if (e.kind == CRUCIBLE_EVENT_TOKEN) check2(e);
+      if (events.back().kind == CRUCIBLE_EVENT_DONE) break;
+      events = s2.Step({1});
+    }
+    assert(position == 7 && m2.state == ref && m2.end == 6);
+  }
+  const double tv2 = std::abs(double(count2[0]) / draws2 - 1 / (1 + std::exp(-.25)));
+  assert(count2[0] + count2[1] == draws2 && tv2 < .008 && m2.pair_calls > 0 && m2.alt_depth2_hits > 0);
+  // Verify live-slot resume immediately after a depth-2 secondary-branch commit.
+  {
+    TwoBranchSample live2;
+    live2.competing = true;
+    NemoSession resume2(live2, 64, true, 0, true);
+    r2.ids = {1}; r2.seed = m2.alt_depth2_seed;
+    resume2.Open(1, r2);
+    const int first = resume2.PrefillBatch({1}).front().token;
+    auto out = resume2.SpecStep(1);
+    assert(out.size() == 3 && live2.alt_depth2_hits == 1);
+    resume2.Close(1);
+    r2.ids.push_back(first);
+    for (size_t j = 0; j + 1 < out.size(); ++j) r2.ids.push_back(out[j].token);
+    assert(resume2.Open(2, r2).front().cached_tokens == r2.ids.size());
+    resume2.Close(2);
+  }
+  std::printf("two-branch tree draws=%d pair_calls=%d alt_depth2_hits=%d TVD=%.8f\n",
+      draws2, m2.pair_calls, m2.alt_depth2_hits, tv2);
 }
 template<class F> void Refused(F run) {
   try { run(); assert(false); }

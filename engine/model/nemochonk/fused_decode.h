@@ -181,9 +181,9 @@ __global__ void __launch_bounds__(k::linear::kNemoThreads) ExpertProjection(Expe
   if (blockIdx.y<unsigned(groups)) {
     const int slots=(Rows>6 ? rows : Rows)*kTop;
     using namespace k::linear;
-    if constexpr (Rows>4) ExpertGroups<Down>(e,slots,groups);
-    else if constexpr (Down) ExpertBody<kCold,4096,768,true,(Rows>1),true,2,true>(e.table,e.ids,e.x,e.y,false,slots);
-    else ExpertBody<kCold,768,4096,false,(Rows>1),false,2,true>(e.table,e.ids,e.x,e.y,true,slots);
+    if constexpr (Rows>1) ExpertGroups<Down>(e,slots,groups);
+    else if constexpr (Down) ExpertBody<kCold,4096,768,true,false,true,2,true>(e.table,e.ids,e.x,e.y,false,slots);
+    else ExpertBody<kCold,768,4096,false,false,false,2,true>(e.table,e.ids,e.x,e.y,true,slots);
     return;
   }
   unsigned wave=((blockIdx.y-groups)*gridDim.x+blockIdx.x)*k::linear::kWaves+threadIdx.x/32;
@@ -195,9 +195,9 @@ inline void ProjectExperts(ExpertGrid e,Projection p,const float* x,int rows) {
   DecodeWidth(rows,[&]<int R>() {
     constexpr int waves=k::linear::kWaves, blocks=(Down ? kLatent : kInner)/(waves*2);
     const int extra=p.w.n/(waves*k::g64::kLowCols<Bits,R>);
-    if constexpr (R>4 && !Down)
+    if constexpr (R>1 && !Down)
       HIP_OK(k::GroupRoutes<true>(e.ids,rows*kTop,e.scratch->tiles,e.scratch->perm,e.scratch->ordinal,nullptr));
-    const int groups=R<=4 ? R*kTop : (rows*kTop+3)/4;
+    const int groups=R==1 ? kTop : R<=4 ? R*kTop : (rows*kTop+3)/4;
     const dim3 grid(blocks,groups+(extra+blocks-1)/blocks);
     ExpertProjection<R,Bits,Down><<<grid,k::linear::kNemoThreads>>>(e,p,x,rows,groups);
   });

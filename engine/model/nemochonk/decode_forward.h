@@ -75,7 +75,7 @@ inline void Network::DecodeGdp(const RecurrentWeights& w,int m,int layer,const E
                                {w.out.q8,a_->update},a_->heads,m);
 }
 
-template<int Bits> inline void Network::DecodeMixture(const ExpertWeights& w,int m,size_t layer) {
+template<int Bits,bool Draft> inline void Network::DecodeMixture(const ExpertWeights& w,int m,size_t layer) {
   // The ordinary shared and routed W1 outputs alias each other. DSA keys
   // are already cached, so reuse their space for the shared activation.
   static_assert(gpu::kFusedRows*kInner<=kExactChunk*9216);
@@ -86,8 +86,8 @@ template<int Bits> inline void Network::DecodeMixture(const ExpertWeights& w,int
   // hold the packed shared W1 activation without an in-place transpose.
   auto* packed=Bits==5 && m>6 ? reinterpret_cast<uint16_t*>(a_->mid) : nullptr;
   gpu::MixAndNormalize(a_->mixture,a_->gpu.expert_out,a_->weights,w.norm,m,shared,packed);
-  if constexpr (Bits==4) {
-    gpu::ProjectPair<Bits>(shared,{w.shared.w2.q8,a_->update},a_->mixture,{w.up.q8,a_->routed},m);
+  if constexpr (Draft) {
+    gpu::ProjectPair<Bits>(packed ? a_->mid : shared,{w.shared.w2.q8,a_->update},a_->mixture,{w.up.q8,a_->routed},m);
   } else {
     static_assert([] {
       for (size_t i=0;i<kPattern.size();++i)
@@ -123,7 +123,7 @@ inline void Network::DecodeDraft(gpu::DraftSource src,int m,int pos,float* out) 
   }
   Attention(w,m,pos,kDsa,&plan_.draft_experts);
   gpu::DraftResidual(a_->residual,a_->update,nullptr,plan_.ffn_norm,a_->x,a_->expert_mid,m);
-  DecodeMixture<4>(plan_.draft_experts,m);
+  DecodeMixture<4,true>(plan_.draft_experts,m);
   gpu::DraftResidual(a_->residual,a_->update,a_->routed,plan_.final_norm,out,nullptr,m);
 }
 }  // namespace crucible::nemochonk

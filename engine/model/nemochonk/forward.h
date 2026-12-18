@@ -404,12 +404,13 @@ class Network final : public Model {
   void Commit(std::span<const int> tokens, int pos, bool mtp) override {
     CommitPath(tokens,pos,mtp,int(tokens.size())-1);
   }
-  void CommitPath(std::span<const int> tokens,int pos,bool mtp,[[maybe_unused]] int last) {
+  void CommitPath(std::span<const int> tokens,int pos,bool mtp,[[maybe_unused]] int last,
+                  [[maybe_unused]] TreeFork fork={}) {
 #ifdef __HIPCC__
     const bool proposed = verifying_;
     if (proposed) {
-      if (gdp_mapped_verify_) slot_->gdp_map.Commit(int(tokens.size()),last);
-      else gpu::Accept(slot_->live.Data(),slot_->saved.Data(),int(tokens.size()),last);
+      if (gdp_mapped_verify_) slot_->gdp_map.Commit(int(tokens.size()),last,fork);
+      else gpu::Accept(slot_->live.Data(),slot_->saved.Data(),int(tokens.size()),last,fork);
       verifying_ = false;
       gdp_mapped_verify_ = false;
     }
@@ -531,16 +532,23 @@ class Network final : public Model {
   }
   void FinishDense(const DenseWeights&,int,size_t);
   void DecodeGdp(const RecurrentWeights&,int,int,const ExpertWeights*);
-  template<int Bits=5> void DecodeMixture(const ExpertWeights&,int,size_t layer=0);
+  template<int Bits=5,bool Draft=false> void DecodeMixture(const ExpertWeights&,int,size_t layer=0);
   void DecodeDraft(gpu::DraftSource,int,int,float*);
-  void DraftScores(float* logits) {
-    HIP_OK(kernels::g64::Draft(plan_.draft_head,a_->feedback,logits));
+  kernels::g64::Matrix DraftHeadMatrix() const {
+    return {Screen()->codes,Screen()->scales,32768,kWidth,false,4};
+  }
+  kernels::g64::Matrix ScreenFullMatrix() const {
+    return {Screen()->codes,Screen()->scales,kVocab,kWidth,false,4};
+  }
+  void DraftScores(float* logits,int rows=1,const float* h=nullptr) {
+    const float* hidden=h ? h : a_->feedback;
+    const auto head=DraftHeadMatrix();
+    HIP_OK(kernels::g64::Draft(head,hidden,logits,rows,kVocab));
     // Rollback truncates logit_rows_ to the accepted prefix. Never rank
     // tail tokens with a rejected row or advance the target sampler.
     Require(logit_rows_>0,"proposal needs a target row");
     const auto* prior=a_->logits+(compacted_ ? 0 : logit_rows_-1)*kVocab;
-    HIP_OK(kernels::g64::DraftBands(plan_.target_head,plan_.target_tail,a_->feedback,
-                                     logits,prior,plan_.draft_head.n,1));
+    HIP_OK(kernels::g64::DraftScreenBands(ScreenFullMatrix(),hidden,logits,prior,head.n,rows,true));
   }
   void BatchHead(const float*,int);
   kernels::screen::Table* Screen() const {
@@ -788,7 +796,7 @@ class Network final : public Model {
         auto attend=[&]<bool Draft>() {
           gpu::DecodeAttention<Draft>(&a_->gpu.attention,cache,a_->q,a_->k,a_->v,
               {nullptr,a_->ik,w.k_norm,w.k_bias,128,false},a_->heads,m,context,
-              {{a_->indices,a_->weights,a_->routing,next->bias},a_->down},Draft ? TreeFork{} : fork_);
+              {{a_->indices,a_->weights,a_->routing,next->bias},a_->down},Draft ? draft_fork_ : fork_);
           gpu::ProjectExperts<Draft ? 4 : 6,false>({next->table,a_->indices,a_->down,a_->expert_mid,&a_->gpu},
                                                    {w.out.q8,a_->update},a_->heads,m);
         };
@@ -820,7 +828,7 @@ class Network final : public Model {
     if (pass_) gpu::AttendBatch(pass_->attention[layer],&a_->gpu.attention,a_->q,a_->k,a_->v,a_->iq,a_->ik,
                                a_->iw,a_->heads,layer==kDsa,DevicePass()->attention[layer].rows);
     else slot_->kv[layer].Attend(&a_->gpu.attention,a_->q,a_->k,a_->v,a_->iq,a_->ik,a_->iw,a_->heads,
-                                  pos,m,layer==kDsa,exact_,prefill_,Tiles(),fork_);
+                                  pos,m,layer==kDsa,exact_,prefill_,Tiles(),layer==kDsa ? draft_fork_ : fork_);
 #else
     for (int i=0;i<m;++i)
       Dsa(a_->heads+i*4096,a_->q+i*4096,a_->k+i*256,a_->v+i*256,a_->iq+i*512,
@@ -1070,7 +1078,7 @@ class Network final : public Model {
   float* Scores() const { return reinterpret_cast<float*>(packed_logits_.Data()); }
   std::array<Packet,gpu::kBatchRows> packets_;
   std::array<int,gpu::kBatchRows> selected_, published_;
-  TreeFork fork_{};
+  TreeFork fork_{}, draft_fork_{};
   bool compacted_=false;
   bool verifying_ = false, prefill_ = false, gdp_mapped_verify_ = false;
   gpu::VisionGpuWorkspace vision_ws_;

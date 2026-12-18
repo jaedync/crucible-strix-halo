@@ -332,7 +332,7 @@ void CheckShortAttention() {
     };
     if (cache(a)!=cache(b) || ref.Get()!=out.Get()) throw std::runtime_error("decode attention or index differs");
     if (draft) continue;
-    for (auto fork:{TreeFork{0,3},TreeFork{1,3}}) {
+    for (auto fork:{TreeFork::Legacy(0,3),TreeFork::Legacy(1,3),TreeFork::Siblings()}) {
       a.Attend(scratch.ptr,in.ptr,in.ptr,in.ptr,nullptr,ik.ptr,nullptr,ref.ptr,0,m,false,false,false,nullptr,fork);
       check(kernels::PrepareInput(ref.ptr,ref.ptr,n,true,nullptr));
       // Poison the earlier ID list. The fused pack must supply the branch mask itself.

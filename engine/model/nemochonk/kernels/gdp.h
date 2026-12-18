@@ -47,14 +47,20 @@ struct GdpBankMap {
     live_hist[2] = kGdpWindowRows + 4;
     for (int i = 0; i < kGdpWindowRows + 2; ++i) snap_hist[i] = int8_t(i);
   }
-  void Commit(int kept, int last = -1) {
+  void Commit(int kept, int last = -1, TreeFork fork = {}) {
     const int depth = kept - 1;
     const int row = last < 0 ? depth : last;
     if (depth < 0 || depth >= kGdpWindowRows || row < 0 || row >= kGdpWindowRows) {
       throw std::out_of_range("GdpBankMap::Commit: invalid kept/last bounds");
     }
     live_mat = int8_t(PhysMat(row));
-    const int8_t h0 = snap_hist[depth], h1 = snap_hist[depth + 1], h2 = snap_hist[row + 2];
+    int s0, s1, s2;
+    fork.HistorySlots(row, s0, s1, s2);
+    if (s0 < 0 || s0 >= kGdpWindowRows + 2 || s1 < 0 || s1 >= kGdpWindowRows + 2 ||
+        s2 < 0 || s2 >= kGdpWindowRows + 2 || s0 == s1 || s0 == s2 || s1 == s2) {
+      throw std::out_of_range("GdpBankMap::Commit: invalid history slot bounds");
+    }
+    const int8_t h0 = snap_hist[s0], h1 = snap_hist[s1], h2 = snap_hist[s2];
     live_hist[0] = h0;
     live_hist[1] = h1;
     live_hist[2] = h2;
@@ -318,8 +324,8 @@ __device__ __forceinline__ void scan_body(int rows, GdpWeights weights, GdpRows 
     // A sibling resumes *both* the matrix and the time convolution. Each
     // lane reloads its own snapshot writes. The update below is unchanged.
     if constexpr (Tree) {
-      if (t>=fork.leaf) {
-        const int parent=fork.Parent(t);
+      const int parent = fork.Parent(t);
+      if (t > 0 && parent != t - 1) {
         const float* src = (Mapped ? bank_mat(live_base, saved_base, layer, map.PhysMat(parent))
                                    : dest.matrix + parent * kGdpMatrix) + base;
 #pragma unroll
@@ -327,15 +333,20 @@ __device__ __forceinline__ void scan_body(int rows, GdpWeights weights, GdpRows 
 #pragma unroll
           for (int i=0;i<4;++i) state[v][i]=src[v*kKey+i*32];
         if (tid<176) {
+          int s0, s1, s2;
+          fork.HistorySlots(parent, s0, s1, s2);
           if constexpr (Mapped) {
-            const float* h0 = bank_hist(live_base, saved_base, layer, map.snap_hist[parent]);
-            const float* h1 = bank_hist(live_base, saved_base, layer, map.snap_hist[parent + 1]);
-            const float* h2 = bank_hist(live_base, saved_base, layer, map.snap_hist[parent + 2]);
+            const float* h0 = bank_hist(live_base, saved_base, layer, map.snap_hist[s0]);
+            const float* h1 = bank_hist(live_base, saved_base, layer, map.snap_hist[s1]);
+            const float* h2 = bank_hist(live_base, saved_base, layer, map.snap_hist[s2]);
 #pragma unroll
             for (int i=0;i<4;++i) filters[i].load_rows(weights, h0, h1, h2, first+i*stride);
           } else {
+            const float* h0 = dest.history + s0 * kGdpChannels;
+            const float* h1 = dest.history + s1 * kGdpChannels;
+            const float* h2 = dest.history + s2 * kGdpChannels;
 #pragma unroll
-            for (int i=0;i<4;++i) filters[i].load(weights,dest.history+parent*kGdpChannels,first+i*stride);
+            for (int i=0;i<4;++i) filters[i].load_rows(weights, h0, h1, h2, first+i*stride);
           }
         }
       }

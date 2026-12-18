@@ -82,9 +82,10 @@ inline void Network::DraftRows(const gpu::Pass& p,int m) {
     // the last row that happened to occupy the shared result buffer.
     static_assert(sizeof(a_->expert_mid)>=kMaxSlots*kVocab*sizeof(float));
     gpu::GatherRows<<<dim3(kVocab/256,m),256>>>(a_->expert_mid,DevicePass()->prior,kVocab);
-    HIP_OK(kernels::g64::Draft(plan_.draft_head,a_->hidden,Scores(),m,kVocab));
-    HIP_OK(kernels::g64::DraftBands(plan_.target_head,plan_.target_tail,a_->hidden,Scores(),
-                                    a_->expert_mid,plan_.draft_head.n,m));
+    const auto head=DraftHeadMatrix();
+    HIP_OK(kernels::g64::Draft(head,a_->hidden,Scores(),m,kVocab));
+    HIP_OK(kernels::g64::DraftScreenBands(ScreenFullMatrix(),a_->hidden,Scores(),
+                                          a_->expert_mid,head.n,m,false));
   }
   gpu::SelectDraft(&a_->gpu,Scores(),m,DevicePass(),p.sampled);
 }
@@ -192,23 +193,25 @@ inline void Network::VerifyTree(int pos,TreeWindow window,const AcceptRows& acce
     const int end=accept(0,0,window.Input(),fork);
     Require(end>=1 && end<=window.count,"invalid tree commit");
     const int last=end-1;
-    const int depth=fork.Depth(last);
-    if (fork.Lateral(last)) {
-      // Compact just the final node. Its hidden state becomes the next
-      // anchor, its logits rank the next draft, and the ABI sees no holes.
-      for (int j=0;j<kDsa;++j) slot_->kv[j].Promote(pos+depth,pos+last);
-      Buffer::Copy(a_->hidden+depth*kWidth,a_->hidden+last*kWidth,kWidth*sizeof(float));
-      // Lazy full logits read this copy after the ordinary workspace changes.
-      if (screened_) Buffer::Copy(Screen()->hidden+depth*kWidth,Screen()->hidden+last*kWidth,kWidth*sizeof(float));
-      Buffer::Copy(a_->logits+depth*kVocab,a_->logits+last*kVocab,kVocab*sizeof(float));
-      if (slot_->race.temperature>0) packets_[depth]=packets_[last];
-      else selected_[depth]=selected_[last];
+    int8_t path[kTreeMaxRows];
+    const int depth=fork.Path(last,path);
+    for (int d=1;d<=depth;++d) {
+      const int src=path[d];
+      if (src==d) continue;
+      // Compact every off-spine node on the accepted path in topological order
+      // (src >= d always), so hidden states, KV, logits, and ABI stay hole-free.
+      for (int j=0;j<kDsa;++j) slot_->kv[j].Promote(pos+d,pos+src);
+      Buffer::Copy(a_->hidden+d*kWidth,a_->hidden+src*kWidth,kWidth*sizeof(float));
+      if (screened_) Buffer::Copy(Screen()->hidden+d*kWidth,Screen()->hidden+src*kWidth,kWidth*sizeof(float));
+      Buffer::Copy(a_->logits+d*kVocab,a_->logits+src*kVocab,kVocab*sizeof(float));
+      if (slot_->race.temperature>0) packets_[d]=packets_[src];
+      else selected_[d]=selected_[src];
       host_.clear();
-      window.tokens[depth]=window.tokens[last];
+      window.tokens[d]=window.tokens[src];
     }
     fork_={};
     logit_rows_=depth+1;
-    CommitPath(window.Input().first(logit_rows_),pos,true,last);
+    CommitPath(window.Input().first(logit_rows_),pos,true,last,fork);
   } catch (...) {
     fork_={};
     verifying_=false;
@@ -220,23 +223,43 @@ inline void Network::VerifyTree(int pos,TreeWindow window,const AcceptRows& acce
 
 inline void Network::DecodeBatch(std::span<const DecodeRow> rows,const AcceptRows& accept) {
   if (!exact_ && metadata_.Data() && !slots_[1] && rows.size()==1 && rows[0].depth>=3 &&
-      rows[0].mtp && rows[0].lookup.empty() && (slots_[0]->race.temperature>0 || rows[0].depth>3)) {
+      rows[0].mtp && rows[0].lookup.empty()) {
     const auto& r=rows.front();
     Require(!r.slot && r.depth<=kTreeDepth && r.pos>0 && r.pos<cap_-r.depth,"invalid tree span");
     Select(0);
-    const auto window=PlanTree(r.token,[&](int step,int token) {
-      // Only the verifier branches. Drafting still follows one path.
-      const auto* h=step ? a_->feedback : slot_->Anchor();
+    Race gather=slot_->race;
+    if (!gather.temperature) { gather.temperature=1; gather.margin=-6; }
+    bool paired_step1=false;
+    auto propose_one=[&](int step,int token) {
+      const auto* h=step==0 ? slot_->Anchor() : (step==2 && paired_step1 ? a_->anchor : a_->feedback);
       DecodeDraft({Embedding(token),nullptr,nullptr,h,nullptr},1,r.pos+step-1,a_->feedback);
-      // Gather into the existing packet scratch, which aliases the scalar
-      // draft logits. Use the separate packed-pass buffer for draft scores.
-      DraftScores(Scores());
-      // Collect nearby greedy alternatives without perturbing the scores.
-      Race gather=slot_->race;
-      if (!gather.temperature) { gather.temperature=1; gather.margin=-6; }
+      DraftScores(Scores(),1,a_->feedback);
       gpu::SelectTarget(&a_->gpu,Scores(),1,selected_.data(),packets_.data(),gather);
       return RankDraft(packets_[0],slot_->race,r.pos+step+1,step);
-    },r.depth,std::min(cap_-r.pos,TreeRows(r.depth)));
+    };
+    auto propose_pair=[&](int t0,int t1) -> std::pair<DraftPair,DraftPair> {
+      // Both siblings share step-0 feedback (h0) and attend independently to [0..r.pos-1] + self.
+      // Workspace stores anchor[kWidth] immediately before feedback[kWidth].
+      static_assert(offsetof(Workspace,feedback)-offsetof(Workspace,anchor)==kWidth*sizeof(float));
+      Buffer::Copy(a_->anchor,a_->feedback,kWidth*sizeof(float));
+      const int pair_ids[2]={t0,t1};
+      Buffer::Upload(a_->gpu.tokens,pair_ids,sizeof(pair_ids));
+      draft_fork_=TreeFork::Siblings();
+      try {
+        DecodeDraft({plan_.embedding,a_->gpu.tokens,nullptr,a_->anchor,nullptr},2,r.pos,a_->anchor);
+        draft_fork_={};
+      } catch (...) {
+        draft_fork_={};
+        throw;
+      }
+      paired_step1=true;
+      DraftScores(Scores(),2,a_->anchor);
+      gpu::SelectTarget(&a_->gpu,Scores(),2,selected_.data(),packets_.data(),gather);
+      return {RankDraft(packets_[0],slot_->race,r.pos+2,1), RankDraft(packets_[1],slot_->race,r.pos+2,1)};
+    };
+    const bool allow_pair=r.pos+2<cap_;
+    const auto window=PlanTree2(r.token,propose_one,propose_pair,r.depth,
+                                std::min(cap_-r.pos,TreeRows(r.depth)),allow_pair);
     return VerifyTree(r.pos,window,accept);
   }
   if (!metadata_.Data() || (!slots_[1] && rows.size()==1 && rows[0].lookup.empty()))
