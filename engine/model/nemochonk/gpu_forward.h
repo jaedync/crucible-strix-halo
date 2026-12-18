@@ -195,7 +195,7 @@ inline void Experts(Scratch* a, k::ExpertTable table, const int* ids, float* dow
                     float* out, int m, bool exact, bool prefill, bool batched=false) {
   const int slots = m*kTop;
   const bool grouped = (prefill || (!batched && m>kMaxVerify)) && !exact;
-  HIP_OK(k::PrepareInput(down,down,m*kLatent,true,nullptr));
+  if (exact) HIP_OK(k::PrepareInput(down,down,m*kLatent,true,nullptr));
   if (batched && m>kMaxVerify && m<=kBatchRows) {
     HIP_OK(k::GroupRoutes<true>(ids,slots,a->tiles,a->perm,a->ordinal,nullptr));
     HIP_OK(k::ExpertDecodeGrouped<true>(table,a->tiles,a->perm,slots,down,mid,false,true,nullptr));
@@ -329,4 +329,5 @@ class Cache {
 }  // namespace crucible::nemochonk::gpu
 
 #include "batch_attention.h"
+#include "fused_mixture.h"
 #include "batch_pass.h"

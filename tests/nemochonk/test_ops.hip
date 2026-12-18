@@ -41,6 +41,29 @@ template<size_t N> void compare(const float (&cpu)[N], const float (&gpu)[N], co
   }
   std::printf("%s max_abs=%.9g\n",label,worst);
 }
+void CheckFusedMixture() {
+  // Exercise entire ties, including a smaller ID in a different wave, and
+  // nonuniform route weights. Compare the FP32 bits before the up projection.
+  constexpr int m=32;
+  std::vector<float> scores(m*kExperts),bias(kExperts),input(m*kLatent),output(m*kTop*kLatent);
+  for (int i=0;i<m*kExperts;++i) scores[i]=(i/kExperts%3 ? (i*37)%73-36 : 0)*0.03125f;
+  for (int i=0;i<m*kLatent;++i) input[i]=(i%127-63)*0.055f;
+  for (int i=0;i<m*kTop*kLatent;++i) output[i]=(i%131-65)*0.037f;
+  fixture::Buffer<float> logits(scores),offset(bias),x(input),raw(output),prepared(input.size());
+  fixture::Buffer<float> weights(m*kTop),w(m*kTop),reference(m*kLatent),actual(m*kLatent);
+  fixture::Buffer<uint16_t> gain(std::vector<uint16_t>(kLatent,0x3fc0));
+  fixture::Buffer<int> ids(m*kTop),routes(m*kTop);
+  GpuOps::Route(ids.ptr,weights.ptr,logits.ptr,offset.ptr,m);
+  check(kernels::PrepareInput(x.ptr,prepared.ptr,input.size(),true,nullptr));
+  GpuOps::Mix(reference.ptr,raw.ptr,weights.ptr,kLatent,m);
+  GpuOps::Norm(reference.ptr,reference.ptr,gain.ptr,nullptr,m,kLatent,true);
+  gpu::RouteAndPrepare(routes.ptr,w.ptr,logits.ptr,offset.ptr,x.ptr,m);
+  gpu::MixAndNormalize(actual.ptr,raw.ptr,w.ptr,gain.ptr,m);
+  check(hipGetLastError());
+  if (ids.Get()!=routes.Get() || weights.Get()!=w.Get() || prepared.Get()!=x.Get() || reference.Get()!=actual.Get())
+    throw std::runtime_error("fused expert preparation or reduction differs");
+}
+
 void CheckWinners() {
   fixture::Buffer<gpu::Scratch> scratch(1);
   std::vector<float> scores(kVocab,-10.f);
@@ -125,6 +148,7 @@ void CheckDraftCache() {
 }  // namespace
 
 int main() {
+  CheckFusedMixture();
   CheckWinners();
   CheckDraftCache();
   CheckRaggedAttention();

@@ -611,9 +611,11 @@ class Network final : public Model {
     }
     auto table = w.table;
 #ifdef __HIPCC__
-    Ops::Route(a_->indices,a_->weights,a_->routing,w.bias,m);
+    if (exact_) Ops::Route(a_->indices,a_->weights,a_->routing,w.bias,m);
+    else gpu::RouteAndPrepare(a_->indices,a_->weights,a_->routing,w.bias,a_->down,m);
     gpu::Experts(&a_->gpu,table,a_->indices,a_->down,a_->expert_mid,a_->gpu.expert_out,m,exact_,prefill_,pass_!=nullptr);
-    Ops::Mix(a_->mixture,a_->gpu.expert_out,a_->weights,kLatent,m);
+    if (exact_) Ops::Mix(a_->mixture,a_->gpu.expert_out,a_->weights,kLatent,m);
+    else gpu::MixAndNormalize(a_->mixture,a_->gpu.expert_out,a_->weights,w.norm,m);
 #else
     for (int i=0;i<m;++i) {
       Ops::Route(a_->indices,a_->weights,a_->routing+i*kExperts,w.bias);
@@ -623,7 +625,7 @@ class Network final : public Model {
       Ops::Mix(a_->mixture+i*kLatent,a_->expert_out,a_->weights,kLatent);
     }
 #endif
-    Norm(a_->mixture,a_->mixture,w.norm,m,kLatent);
+    if (exact_) Norm(a_->mixture,a_->mixture,w.norm,m,kLatent);
     Bf(a_->routed,a_->mixture,w.up,m,kWidth,kLatent);
     Dense(w.shared,m);
     // Target wide writes add the branches in FP32. The draft has no wide writer.
