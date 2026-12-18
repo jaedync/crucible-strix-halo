@@ -19,6 +19,8 @@ inline constexpr int kGdpOutput = 1536;
 inline constexpr int kGdpInput = kGdpChannels + kGdpOutput;
 inline constexpr int kGdpLogits = 96;
 inline constexpr int kGdpMatrix = kGdpHeads * 64 * 128;
+inline constexpr int kGdpWindowRows = 8;
+inline constexpr size_t kGdpWindowFloats = kGdpWindowRows*kGdpMatrix + (kGdpWindowRows+2)*kGdpChannels;
 inline constexpr int kWideWidth = 3072;
 
 struct GdpWeights {
@@ -183,9 +185,9 @@ __global__ void __launch_bounds__(Threads) scan(int rows, GdpWeights weights, Gd
     auto* live=w.live+layer*(kGdpMatrix+3*kGdpChannels);
     initial={live,live+kGdpMatrix};
     if constexpr (Snapshots) {
-      auto* saved=w.saved+layer*(4*kGdpMatrix+6*kGdpChannels);
+      auto* saved=w.saved+layer*kGdpWindowFloats;
       // A sibling without a draft can publish its one row in place.
-      dest=rows==1 ? initial : GdpState{saved,saved+4*kGdpMatrix};
+      dest=rows==1 ? initial : GdpState{saved,saved+kGdpWindowRows*kGdpMatrix};
     } else dest=initial;
   }
   static_assert(Threads == 256 || Threads == 512);

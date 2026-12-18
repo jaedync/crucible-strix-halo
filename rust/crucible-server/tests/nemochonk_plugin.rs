@@ -427,7 +427,9 @@ fn pinned_headers_and_zero_config() {
     }
     assert!(prepare(host(96, 40), &["--no-auto-fit"]).is_err());
     prepare(host(128, 120), &["--lookup", "7"]).unwrap();
-    assert!(prepare(host(128, 120), &["--lookup", "8"]).is_err());
+    let parser = crucible_server::cli::options::parser("crucible", "", 80);
+    let invalid = [root.to_string_lossy().into_owned(), "--lookup".into(), "8".into()];
+    assert!(parser.parse_args(&invalid).is_err());
     assert!(prepare(host(128, 120), &["--max-thinking-tokens", "1"]).is_err());
     prepare(host(128, 120), &["--slot-resume", "1", "--session-replay", "1", "--conversation-cache-mib", "256"])
         .unwrap();

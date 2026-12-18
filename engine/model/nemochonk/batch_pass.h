@@ -4,7 +4,7 @@ namespace crucible::nemochonk::gpu {
 // Request order remains fixed. Draft passes compact only the still-active
 // lanes. Target passes concatenate the resulting variable-length windows.
 struct Window {
-  int input[kMaxVerify];
+  int input[kLookupRows];
   int first=0, count=1, kept=0;
   const float* feedback=nullptr;
   bool stopped=false;

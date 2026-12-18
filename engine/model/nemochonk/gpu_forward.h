@@ -10,13 +10,14 @@
 namespace crucible::nemochonk::gpu {
 namespace k = kernels;
 constexpr int kMaxVerify = 4;
-constexpr int kBatchRows = kMaxSlots*kMaxVerify;
+constexpr int kBatchRows = kPackedRows;
+static_assert(kLookupRows==k::kGdpWindowRows);
 struct CacheRow {
   void* kv;
   k::DsaIndexPage* pages;
   int pos;
 };
-constexpr size_t kSnapshotFloats = kMaxVerify*k::kGdpMatrix + (kMaxVerify+2)*k::kGdpChannels;
+constexpr size_t kSnapshotFloats = k::kGdpWindowFloats;
 constexpr size_t kSnapshots = kGdp*kSnapshotFloats*sizeof(float);
 constexpr int kCandidates = 256;
 
@@ -174,7 +175,7 @@ __global__ void AcceptPrefix(float* live, const float* snapshots, int last) {
   constexpr int matrix = k::kGdpMatrix, words = matrix + 3*k::kGdpChannels;
   int i = blockIdx.x*blockDim.x+threadIdx.x;
   const float* layer = snapshots+blockIdx.y*kSnapshotFloats;
-  int offset = i<matrix ? last*matrix : (kMaxVerify-1)*matrix + last*k::kGdpChannels;
+  int offset = i<matrix ? last*matrix : (kLookupRows-1)*matrix + last*k::kGdpChannels;
   if (i<words) live[blockIdx.y*words+i] = layer[offset+i];
 }
 
@@ -187,7 +188,7 @@ inline void Accept(uint8_t* state, const uint8_t* snapshots, int kept) {
 inline k::GdpState State(uint8_t* base, int layer, bool snapshot) {
   constexpr size_t live = k::kGdpMatrix+3*k::kGdpChannels;
   float* matrix = reinterpret_cast<float*>(base)+layer*(snapshot ? kSnapshotFloats : live);
-  return {matrix,matrix+(snapshot ? kMaxVerify : 1)*k::kGdpMatrix};
+  return {matrix,matrix+(snapshot ? kLookupRows : 1)*k::kGdpMatrix};
 }
 
 inline void Experts(Scratch* a, k::ExpertTable table, const int* ids, float* down, float* mid,

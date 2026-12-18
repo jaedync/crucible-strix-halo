@@ -908,7 +908,7 @@ fn actions() -> Vec<Action> {
             default: Arg::None,
             default_is_str: false,
             metavar: Some("0..7".into()),
-            help: Some("Prompt lookup depth for speculative requests. The default is 7. Set 0 to disable lookup. NemoChonk requires 0 and uses it by default.".into()),
+            help: Some("Prompt lookup depth for speculative requests. The default is 0 for NemoChonk and 7 for other models. Set 0 to disable lookup.".into()),
             required: false,
         },
         Action {

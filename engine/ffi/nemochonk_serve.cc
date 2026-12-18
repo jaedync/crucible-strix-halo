@@ -423,7 +423,7 @@ class NemoServe final : public ServeBackend {
       if (e.kind != CRUCIBLE_EVENT_OPENED || !e.slot_generation || (e.slot_context && e.slot_context != info_.context) ||
           e.cached_tokens > request.ids.size()) throw Failure(CRUCIBLE_E_ENGINE, "invalid NemoChonk slot lease");
       slots_.emplace(cmd.id, Slot{e.slot_generation, request.ids.size(), e.cached_tokens, request.max_tokens, 0,
-                                 request.spec, request.default_stop ? std::vector<int>{info_.eos} : request.stop_ids});
+                                 std::max(request.spec,request.lookup), request.default_stop ? std::vector<int>{info_.eos} : request.stop_ids});
     }
     sink_(EventLine(e, info_.context));
   }

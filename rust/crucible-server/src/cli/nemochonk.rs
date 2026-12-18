@@ -94,12 +94,13 @@ pub fn admit_layout(
     if !(0..=super::run::MAX_CONVERSATION_CACHE_MIB).contains(&cache_mib) {
         return Err("--conversation-cache-mib must be in [0,131072] MiB".into());
     }
-    let mut device = resident_bytes(ctx)?;
+    // A single slot can also use a packed pass with seven lookup proposals.
+    let mut device = resident_bytes(ctx)? + (64 + 112 * streams as u64) * MIB;
     if streams > 1 {
         // Slot zero is in the base allocation. Each peer needs its own KV, GDP and rollback banks.
         // The packed pass uses shared scratch. Resume also saves a prompt image per slot.
         let n = streams as u64;
-        device += (n - 1) * ((DSA_ROWS + 4) * ctx as u64 + 160 * MIB) + 64 * MIB;
+        device += (n - 1) * ((DSA_ROWS + 4) * ctx as u64 + 160 * MIB);
         if resume {
             device += n * 32 * MIB;
         }
@@ -165,8 +166,8 @@ pub(super) fn preflight(root: &Path, args: &Args, host: &HostMemory) -> Result<L
     if args.str("state_dir").is_some() || args.int("slot_checkpoints").unwrap_or(0) != 0 {
         return Err("NemoChonk supports in-memory replay without disk state or slot checkpoints.".into());
     }
-    if args.int("lookup").unwrap_or(0) != 0 || args.flag("draft_stats") {
-        return Err("NemoChonk requires --lookup 0 without --draft-stats.".into());
+    if args.flag("draft_stats") {
+        return Err("NemoChonk does not support --draft-stats.".into());
     }
     if !matches!(args.int("prefill"), None | Some(0 | PREFILL)) {
         return Err(format!("NemoChonk requires --prefill {PREFILL} or 0."));

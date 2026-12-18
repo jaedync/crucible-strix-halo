@@ -27,9 +27,13 @@ inline DraftAction PlanDraft(int step, float lead) {
   return step==2 || lead<continue_lead ? DraftAction::Last : DraftAction::Continue;
 }
 
+inline constexpr int kLookupRows=8;
+inline constexpr int kPackedRows=kMaxSlots*4;
+
 struct DecodeRow {
   int slot, token, pos, depth;
   bool mtp;
+  std::span<const int> lookup{};
 };
 // Return the committed length, including the initial input. Only the
 // callback can sample: it owns the per-request penalties and stop rules.
@@ -48,7 +52,10 @@ class Model {
     for (const auto& r : rows) {
       Select(r.slot);
       std::vector<int> input{r.token};
-      if (r.depth) {
+      if (!r.lookup.empty()) {
+        input.insert(input.end(),r.lookup.begin(),r.lookup.end());
+        Save();
+      } else if (r.depth) {
         auto proposal = Propose(r.token,r.pos,r.depth);
         if (proposal.empty() || int(proposal.size())>r.depth) throw std::runtime_error("invalid MTP proposal length");
         input.insert(input.end(),proposal.begin(),proposal.end());

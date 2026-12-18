@@ -132,7 +132,11 @@ inline void Network::CommitBatch(std::span<const DecodeRow> rows,const gpu::Wind
     if (w.count>1) gpu::Accept(s.live.Data(),s.saved.Data(),w.kept);
     const int last=w.first+w.kept-1;
     Buffer::Copy(s.Anchor(),a_->hidden+last*kWidth,kWidth*sizeof(float));
-    if (!exact_) Buffer::Copy(s.prior.Data(),Scores()+last*kVocab,kVocab*sizeof(float));
+    if (!exact_) {
+      // A one-slot lookup miss returns to scalar drafting on the next pass.
+      float* prior=slots_[1] ? reinterpret_cast<float*>(s.prior.Data()) : a_->logits;
+      Buffer::Copy(prior,Scores()+last*kVocab,kVocab*sizeof(float));
+    }
     // The ABI may copy only emitted rows, never a rejected suffix.
     for (int j=w.first;j<=last;++j) published_[logit_rows_++]=j;
   }
@@ -141,7 +145,8 @@ inline void Network::CommitBatch(std::span<const DecodeRow> rows,const gpu::Wind
 }
 
 inline void Network::DecodeBatch(std::span<const DecodeRow> rows,const AcceptRows& accept) {
-  if (!metadata_.Data()) return Model::DecodeBatch(rows,accept);
+  if (!metadata_.Data() || (!slots_[1] && rows.size()==1 && rows[0].lookup.empty()))
+    return Model::DecodeBatch(rows,accept);
   Require(!rows.empty() && rows.size()<=kMaxSlots,"invalid slot batch");
   gpu::Windows windows{};
   unsigned used=0;
@@ -150,7 +155,14 @@ inline void Network::DecodeBatch(std::span<const DecodeRow> rows,const AcceptRow
     Require(r.slot>=0 && r.slot<kMaxSlots && slots_[r.slot] && !(used&(1u<<r.slot)) &&
             r.depth>=0 && r.depth<=3 && r.pos>0 && r.pos<cap_-r.depth,"invalid slot window");
     used|=1u<<r.slot;
-    windows[i].input[0]=r.token;
+    auto& w=windows[i];
+    w.input[0]=r.token;
+    if (!r.lookup.empty()) {
+      Require(!r.depth && r.lookup.size()<kLookupRows && int(r.lookup.size())<cap_-r.pos,
+              "invalid lookup span");
+      std::copy(r.lookup.begin(),r.lookup.end(),w.input+1);
+      w.count+=int(r.lookup.size());
+    }
   }
   ProposeBatch(rows,windows);
   gpu::Pass p{};

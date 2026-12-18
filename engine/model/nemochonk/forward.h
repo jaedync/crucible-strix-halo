@@ -61,7 +61,12 @@ struct Workspace {
 #endif
   float weights[kChunk*kTop];
   int indices[kChunk*kTop];
-  float logits[4*kVocab];
+#ifdef __HIPCC__
+  static constexpr int kLogitRows=gpu::kMaxVerify;
+#else
+  static constexpr int kLogitRows=kLookupRows;
+#endif
+  float logits[kLogitRows*kVocab];
 };
 inline constexpr size_t kBank = kGdp * gdp_state_bytes();
 static_assert(gdp_scratch_bytes() == 0 && kBank == 31653888);
@@ -79,7 +84,7 @@ static_assert(kDsa*dsa_row_bytes(false) + dsa_row_bytes(true) == 6436);
 struct SlotState {
   Buffer live{kBank}, anchor{kWidth*sizeof(float)};
 #ifdef __HIPCC__
-  Buffer saved{gpu::kSnapshots}, prompt, prior;
+  Buffer saved, prompt, prior;
   std::array<gpu::Cache,kDsa+1> kv;
   Race race{};
 #else
@@ -130,12 +135,13 @@ class Network final : public Model {
   }
   void Configure(int slots, bool resume) override {
     Require(slots>0 && slots<=kMaxSlots,"invalid slot count");
-    if (slots==1) return;
+    // Even a single slot can verify an eight-row prompt match.
     for (int i=1;i<slots;++i) slots_[i]=std::make_unique<SlotState>(cap_);
 #ifdef __HIPCC__
     for (int i=0;i<slots;++i) {
-      if (!exact_) slots_[i]->prior.Allocate(kVocab*sizeof(float));
-      if (resume && !exact_) slots_[i]->prompt.Allocate(kBank+kWidth*sizeof(float));
+      if (!slots_[i]->saved.Data()) slots_[i]->saved.Allocate(gpu::kSnapshots);
+      if (slots>1 && !exact_) slots_[i]->prior.Allocate(kVocab*sizeof(float));
+      if (slots>1 && resume && !exact_) slots_[i]->prompt.Allocate(kBank+kWidth*sizeof(float));
     }
     packed_logits_.Allocate(gpu::kBatchRows*kVocab*sizeof(float));
     metadata_.Allocate(sizeof(gpu::Pass));
@@ -208,6 +214,8 @@ class Network final : public Model {
 #endif
   void Save() override {
 #ifdef __HIPCC__
+    // Direct network tests can bypass session configuration.
+    if (!slot_->saved.Data()) slot_->saved.Allocate(gpu::kSnapshots);
     verifying_ = true;
 #else
     Buffer::Copy(slot_->saved.Data(),slot_->live.Data(),kBank);
@@ -233,7 +241,7 @@ class Network final : public Model {
     if (pass_) Require(m>0 && m<=gpu::kBatchRows && rows==m,"invalid packed target");
     else
 #endif
-    Require(m > 0 && m <= PassRows() && pos >= 0 && pos <= cap_-m && rows >= 0 && rows <= std::min(m,4),
+    Require(m > 0 && m <= PassRows() && pos >= 0 && pos <= cap_-m && rows >= 0 && rows <= std::min(m,Workspace::kLogitRows),
             "invalid target span");
 #ifdef __HIPCC__
     if (pass_) {
@@ -313,7 +321,7 @@ class Network final : public Model {
         // Rollback truncates logit_rows_ to the accepted prefix. Never rank
         // tail tokens with a rejected row or advance the target sampler.
         Require(logit_rows_>0,"proposal needs a target row");
-        const auto* prior=a_->logits+(logit_rows_-1)*kVocab;
+        const auto* prior=a_->logits+(compacted_ ? 0 : logit_rows_-1)*kVocab;
         HIP_OK(kernels::g64::DraftTail(plan_.target_head,a_->feedback,a_->gpu.draft_logits,prior,plan_.draft_head.n));
         gpu::Select(&a_->gpu,a_->gpu.draft_logits,a_->gpu.tokens+i,slot_->race,pos+i+1);
         if (i+1<depth && CloseDraft()) {
