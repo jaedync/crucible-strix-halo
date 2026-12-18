@@ -26,7 +26,7 @@ template<bool Four>
 __global__ void PackGroups(const uint16_t* src, Matrix a, int* bad) {
   constexpr int limit=Four ? 7 : 127;
   const unsigned i=(blockIdx.x*blockDim.x+threadIdx.x)*2;
-  if (i>=a.n*a.k) return;
+  if (i>=unsigned(a.n*a.k)) return;
   const float x=format::Expand(src[i]), y=format::Expand(src[i+1]);
   if (!isfinite(x) || !isfinite(y)) atomicExch(bad,1);
   float peak=fmaxf(fabsf(x),fabsf(y));
@@ -125,60 +125,69 @@ inline hipError_t ProjectPanel(Matrix a,const float* x,float* y,int rows,uint16_
   return hipErrorInvalidValue;
 }
 
-// A wave computes one output column for every verify row. Scale each
-// lane's partial dot once, after 16 int8 or 32 signed nibble products.
-template<int Rows,bool Four,bool Round,int K>
+// Keep the same FMA and reduction trees for AR and verification. During
+// four-row verification a pair of panel columns shares the activation loads.
+template<int Rows,bool Four,bool Round,int K,bool Panel=false>
 __device__ __forceinline__ void Dot(Matrix a,const float* x,float* y) {
-  constexpr int width=Four ? 32 : 16;
-  const unsigned row=blockIdx.x*linear::kWaves+threadIdx.x/32, lane=threadIdx.x&31;
-  if (row>=a.n) return;
+  constexpr int width=Four ? 32 : 16, cols=Panel && Rows==4 ? 2 : 1;
+  const unsigned row=(blockIdx.x*linear::kWaves+threadIdx.x/32)*cols, lane=threadIdx.x&31;
+  if (!Panel && row>=unsigned(a.n)) return;
   const int k=K ? K : a.k;
   const auto wr=StreamRsrc(reinterpret_cast<const uint32_t*>(a.values),a.n*k/(Four ? 2 : 1));
   const auto xr=StreamRsrc(reinterpret_cast<const uint32_t*>(x),Rows*k*sizeof(float));
-  float sums[Rows]={};
-  // At 3072 columns a single input fits six stripes in registers. Keep
-  // only two stripes live when each load serves multiple verify rows.
-  constexpr int unroll=Four ? 3 : K==3072 ? (Rows==1 ? 6 : 2) : Rows==1 ? 3 : 1;
+  float sums[cols][Rows]={};
+  // Panel reads span more cache lines per wave than the row-major head.
+  constexpr int single=K==3072 && !Four && !Panel ? 6 : 3;
+  constexpr int unroll=Rows==1 ? single : K==3072 ? 2 : 1;
 #pragma clang loop unroll_count(unroll)
-  for (unsigned base=0;base<k;base+=32*width) {
+  for (unsigned base=0;base<unsigned(k);base+=32*width) {
     const unsigned j=base+lane*width;
-    if (!K && j>=k) break;
-    const unsigned off=Offset(row*k+j,k);
-    unsigned address=off/(Four ? 2 : 1);
-    if constexpr (K==3072 && !Four) {
-      if (a.panel) address=PanelOffset(row,j);
+    if (!K && j>=unsigned(k)) break;
+    U32x4 raw[cols];
+    float scale[cols];
+#pragma unroll
+    for (int c=0;c<cols;++c) {
+      const unsigned off=Offset((row+c)*k+j,k);
+      const unsigned address=Panel ? PanelOffset(row+c,j) : off/(Four ? 2 : 1);
+      raw[c]=LoadB128<linear::kCold>(wr,address,0);
+      scale[c]=format::Expand(a.scales[off/64]);
     }
-    const auto raw=LoadB128<linear::kCold>(wr,address,0);
-    const float scale=format::Expand(a.scales[off/64]);
-    float parts[Rows][4]={};
+    float parts[cols][Rows][4]={};
 #pragma unroll
     for (int t=0;t<width;t+=4) {
-      float weight[4];
+      mx8::Four v[Rows];
 #pragma unroll
-      for (int i=0;i<4;++i) weight[i]=Signed<Four>(raw[t/(width/4)],t%(width/4)+i);
+      for (int r=0;r<Rows;++r) v[r]=__builtin_bit_cast(mx8::Four,LoadB128<0>(xr,(r*k+j+t)*4,0));
 #pragma unroll
-      for (int r=0;r<Rows;++r) {
-        const auto v=__builtin_bit_cast(mx8::Four,LoadB128<0>(xr,(r*k+j+t)*4,0));
+      for (int c=0;c<cols;++c) {
 #pragma unroll
-        for (int i=0;i<4;++i) parts[r][i]=fmaf(weight[i],v[i],parts[r][i]);
+        for (int i=0;i<4;++i) {
+          const float weight=Signed<Four>(raw[c][t/(width/4)],t%(width/4)+i);
+#pragma unroll
+          for (int r=0;r<Rows;++r) parts[c][r][i]=fmaf(weight,v[r][i],parts[c][r][i]);
+        }
       }
     }
 #pragma unroll
-    for (int r=0;r<Rows;++r) {
-      const float dot=(parts[r][0]+parts[r][1])+(parts[r][2]+parts[r][3]);
-      sums[r]=fmaf(dot,scale,sums[r]);
-    }
+    for (int c=0;c<cols;++c)
+#pragma unroll
+      for (int r=0;r<Rows;++r) {
+        const auto& p=parts[c][r];
+        sums[c][r]=fmaf((p[0]+p[1])+(p[2]+p[3]),scale[c],sums[c][r]);
+      }
   }
 #pragma unroll
-  for (int r=0;r<Rows;++r) {
-    const float v=linear::Sum(sums[r]);
-    if (!lane) y[r*a.n+row]=Round ? format::Expand(format::Bfloat(v)) : v;
-  }
+  for (int c=0;c<cols;++c)
+#pragma unroll
+    for (int r=0;r<Rows;++r) {
+      const float v=linear::Sum(sums[c][r]);
+      if (!lane) y[r*a.n+row+c]=Round ? format::Expand(format::Bfloat(v)) : v;
+    }
 }
 
-template<int Rows,bool Round,int K>
+template<int Rows,bool Round,int K,bool Panel=false>
 __global__ void __launch_bounds__(linear::kNemoThreads) Q8G64Decode(Matrix a,const float* x,float* y) {
-  Dot<Rows,false,Round,K>(a,x,y);
+  Dot<Rows,false,Round,K,Panel>(a,x,y);
 }
 
 static __global__ void __launch_bounds__(linear::kNemoThreads) Q4G64DraftHead(Matrix a,const float* x,float* y) {
@@ -195,7 +204,8 @@ inline hipError_t Project(Matrix a,const float* x,float* y,int rows) {
   constexpr int threads=linear::kNemoThreads;
   const unsigned blocks=(a.n+linear::kWaves-1)/linear::kWaves;
   auto launch=[&]<int R>() {
-    if (a.k==3072) Q8G64Decode<R,Round,3072><<<blocks,threads>>>(a,x,y);
+    if (a.panel) Q8G64Decode<R,Round,3072,true><<<blocks/(R==4 ? 2 : 1),threads>>>(a,x,y);
+    else if (a.k==3072) Q8G64Decode<R,Round,3072><<<blocks,threads>>>(a,x,y);
     else if (a.k==4096) Q8G64Decode<R,Round,4096><<<blocks,threads>>>(a,x,y);
     else Q8G64Decode<R,Round,0><<<blocks,threads>>>(a,x,y);
   };

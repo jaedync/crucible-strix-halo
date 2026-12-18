@@ -82,10 +82,7 @@ class Network final : public Model {
 #ifdef __HIPCC__
         snapshot_(gpu::kSnapshots), cap_(capacity) {
     for (int i=0;i<=kDsa;++i) kv_[i].Allocate(cap_,i==kDsa);
-    if (!exact_) {
-      kernels::linear::InitActivation<<<kernels::linear::kActivationCount/256,256>>>(a_->gpu.activation);
-      CheckLaunch();
-    }
+    if (!exact_) HIP_OK(kernels::linear::InitActivationTable(a_->gpu.activation));
 #else
         snapshot_(kBank), scratch_(dsa_scratch_bytes(capacity)), cap_(capacity) {
     for (int i=0;i<=kDsa;++i) kv_[i].Allocate(dsa_row_bytes(i==kDsa)*cap_);
@@ -308,7 +305,12 @@ class Network final : public Model {
   void Recurrent(const RecurrentWeights& w, int m, int layer) {
 #ifdef __HIPCC__
     kernels::GdpRows io{};
-    if (exact_) {
+    if (!exact_ && m%128==0) {
+      auto* packed=reinterpret_cast<uint16_t*>(a_->gpu.prepared);
+      HIP_OK(kernels::g64::ProjectPanel(w.input,a_->x,a_->expert_mid,m,packed));
+      HIP_OK(kernels::g64::Project<true>(w.logits,a_->x,a_->routing,m));
+      io={a_->expert_mid,a_->routing,a_->heads,kernels::kGdpInput,kernels::kGdpLogits,kernels::kGdpOutput,true};
+    } else if (exact_) {
       gpu::ProjectLossless(&a_->gpu,w.q,a_->x,a_->q,m,true);
       gpu::ProjectLossless(&a_->gpu,w.k,a_->x,a_->k,m,true);
       gpu::ProjectLossless(&a_->gpu,w.v,a_->x,a_->v,m,true);
@@ -320,10 +322,7 @@ class Network final : public Model {
       // GDP and MoE run on separate layers. Reuse the two expert buffers
       // for the contiguous Q/K/V/gate and decay/beta projections.
       static_assert(kTop*kInner/2>=kernels::kGdpInput && kExperts>=kernels::kGdpLogits);
-      if (m%128==0) {
-        auto* packed=reinterpret_cast<uint16_t*>(a_->gpu.prepared);
-        HIP_OK(kernels::g64::ProjectPanel(w.input,a_->x,a_->expert_mid,m,packed));
-      } else HIP_OK(kernels::g64::Project<true>(w.input,a_->x,a_->expert_mid,m));
+      HIP_OK(kernels::g64::Project<true>(w.input,a_->x,a_->expert_mid,m));
       HIP_OK(kernels::g64::Project<true>(w.logits,a_->x,a_->routing,m));
       io={a_->expert_mid,a_->routing,a_->heads,kernels::kGdpInput,kernels::kGdpLogits,kernels::kGdpOutput,true};
     }

@@ -111,8 +111,7 @@ static void Experts(bool down, int rows, bool real, bool prefill) {
     assert(std::memcmp(dy.Get().data(),tiled.data(),tiled.size()*sizeof(float))==0);
     if (!down) {
       Buffer<uint16_t> packed(dy.n), table(linear::kActivationCount);
-      linear::InitActivation<<<linear::kActivationCount/256,256>>>(table.ptr);
-      NK_CHECK(hipGetLastError());
+      NK_CHECK(linear::InitActivationTable(table.ptr));
       NK_CHECK(ExpertPanel(dt.ptr,groups.ptr,perm.ptr,slots,dx.ptr,dy.ptr,false,true,nullptr));
       NK_CHECK(PrepareInput(dy.ptr,dy.ptr,dy.n,true,nullptr));
       const dim3 grid(n/128,TileBound(slots));

@@ -82,6 +82,11 @@ static __global__ void InitActivation(uint16_t* table) {
   table[i]=format::Bfloat(format::ClampedSquare(format::Expand(i)));
 }
 
+inline hipError_t InitActivationTable(uint16_t* table) {
+  InitActivation<<<kActivationCount/256,256>>>(table);
+  return hipGetLastError();
+}
+
 // Each half-wave owns one activation group in two 16-column fragments.
 // Apply the same power-of-two rounding as InputKernel before the W2 read.
 __device__ __forceinline__ void StoreActivated(uint16_t* dst,float a,float b,const uint16_t* activation) {
