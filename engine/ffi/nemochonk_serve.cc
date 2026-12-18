@@ -1,4 +1,4 @@
-// Single-slot batch-v1 bridge for the NemoChonk plugin. The Rust frontend encodes
+// Batch-v1 bridge for the NemoChonk plugin. The Rust frontend encodes
 // reasoning effort and tool delimiters in the prompt. Only token IDs reach the model.
 #include "backend.h"
 #include "../model/nemochonk/schema.h"
@@ -11,6 +11,7 @@
 #include <cmath>
 #include <iomanip>
 #include <locale>
+#include <map>
 #include <set>
 #include <sstream>
 #include <utility>
@@ -20,6 +21,7 @@ namespace {
 constexpr int kContextLimit = 1 << 20;
 constexpr int kGrid = nemochonk::kPrefillGrid;
 constexpr int kDraftDepth = 3;
+constexpr int kSlots = nemochonk::kMaxSlots;
 constexpr size_t kStopLimit = 1024;  // Same bound as the raw C ABI.
 
 struct Settings {
@@ -48,7 +50,8 @@ Settings ParseArgs(const ServeConfig& config) {
       load.context = ServeNumber<int>(value);
       if (load.context < 1 || load.context > kContextLimit) throw std::runtime_error("--ctx must be in [1,1048576]");
     } else if (flag == "--streams") {
-      if (ServeNumber<int>(value) != 1) throw std::runtime_error("NemoChonk requires --streams 1");
+      session.slots = ServeNumber<int>(value);
+      if (session.slots < 1 || session.slots > kSlots) throw std::runtime_error("--streams must be in [1,8]");
     } else if (flag == "--prefill") {
       const int rows = ServeNumber<int>(value);
       if (rows != 0 && rows != kGrid) throw std::runtime_error("--prefill must be 0 or 16");
@@ -77,23 +80,31 @@ Settings ParseArgs(const ServeConfig& config) {
       throw std::runtime_error("unsupported serve flag: " + flag);
     }
   }
-  if (!seen.contains("--streams")) throw std::runtime_error("batch-v1 requires --streams 1");
+  if (!seen.contains("--streams")) throw std::runtime_error("batch-v1 requires --streams");
+  if (!seen.contains("--ctx")) load.context = kContextLimit / session.slots;
   if (seen.contains("--no-mtp")) load.mtp_window = 0;
   if (replay && !session.cache_mib) throw std::runtime_error("session replay needs --conversation-cache-mib");
   if (!seen.contains("--slot-resume")) session.slot_resume = replay;
-  load.host_reserve_mib = session.host_reserve_mib + session.cache_mib;
-  session.slot_contexts = {load.context};
+  // The session admits the host cache with the extra slots after the model loads.
+  load.host_reserve_mib = session.host_reserve_mib;
+  session.slot_contexts.assign(session.slots, load.context);
   return settings;
 }
 
-std::string NemoReady(const EngineInfo& info) {
+std::string NemoReady(const EngineInfo& info, const SessionInfo& session) {
   const auto context = std::to_string(info.context);
+  auto contexts = context;
+  for (int i = 1; i < session.slots; ++i) contexts += "," + context;
+  const bool multi = session.slots > 1;
+  const auto rows = std::to_string(multi ? session.pass_rows : info.prefill_rows);
+  const auto features = multi ? R"("prefill_interleave":true,"prefill_batch":true,"prefill_batch_rows":)" + rows
+                              : R"("prefill_interleave":false)";
   const auto model = R"("vocab":)" + std::to_string(info.vocab) + R"(,"eos":)" + std::to_string(info.eos) +
                      R"(,"layers":)" + std::to_string(info.layers);
   return R"({"event":"ready","protocol":"batch-v1","family":"nemochonk",)" + model +
-         R"(,"context":)" + context + R"(,"streams":1,"slot_contexts":[)" + context +
-         R"(],"prefill_rows":)" + std::to_string(info.prefill_rows) + R"(,"ping":true,"cache_tail":false)"
-         R"(,"has_vision":false,"prefill_interleave":false,"line_bytes":)" + std::to_string(ServeLineBytes(info.context)) +
+         R"(,"context":)" + context + R"(,"streams":)" + std::to_string(session.slots) + R"(,"slot_contexts":[)" + contexts +
+         R"(],"prefill_rows":)" + rows + R"(,"ping":true,"cache_tail":false,"has_vision":false,)" + features +
+         R"(,"line_bytes":)" + std::to_string(ServeLineBytes(info.context)) +
          R"(,"model":{"arch":"nemochonk",)" + model + R"(,"hidden":)" + std::to_string(info.hidden) + "}}";
 }
 
@@ -203,6 +214,8 @@ OpenRequest ParseRequest(std::string_view json, const EngineInfo& info) {
 struct CommandLine {
   std::string op = "invalid";
   uint64_t id = 0;
+  std::vector<uint64_t> ids;
+  int every = 0;
   std::optional<OpenRequest> request;
 };
 
@@ -223,13 +236,18 @@ void ParseCommand(std::string_view line, const EngineInfo& info, CommandLine& cm
       if (!ProtocolName(op)) throw std::runtime_error("invalid operation name");
       cmd.op = op;
     } else if (k == "request_id") cmd.id = s.Uint();
-    else if (k == "every") throw std::runtime_error("NemoChonk does not support interleaved prefill");
+    else if (k == "every") cmd.every = RequestInt(s);
     else if (k == "request_ids") {
       s.Expect('[');
-      if (s.Peek(']')) throw std::runtime_error("request_ids cannot be empty");
-      cmd.id = s.Uint();
-      if (s.Peek(',')) throw std::runtime_error("NemoChonk supports one request at a time");
+      while (!s.Peek(']')) {
+        const auto id = s.Uint();
+        if (!id || cmd.ids.size() == kSlots || std::ranges::find(cmd.ids, id) != cmd.ids.end())
+          throw std::runtime_error("request_ids needs up to eight unique positive IDs");
+        cmd.ids.push_back(id);
+        s.Separator(']');
+      }
       s.Expect(']');
+      if (cmd.ids.empty()) throw std::runtime_error("request_ids cannot be empty");
     } else if (k == "request") {
       const auto start = s.pos();
       s.Skip();
@@ -245,12 +263,16 @@ void ParseCommand(std::string_view line, const EngineInfo& info, CommandLine& cm
     if (!cmd.id || fields != std::set<std::string>{"op", "request_id", "request"})
       throw std::runtime_error("open requires a positive request_id and a request");
     cmd.request = ParseRequest(request, info);
+  } else if (cmd.op == "prefill" && !cmd.ids.empty()) {
+    if (!cmd.id || cmd.every < 1 || cmd.every > 47 || std::ranges::find(cmd.ids, cmd.id) != cmd.ids.end() ||
+        fields != std::set<std::string>{"op", "request_id", "request_ids", "every"})
+      throw std::runtime_error("interleaved prefill requires its request ID, other unique decoders, and every in [1,47]");
   } else if (cmd.op == "prefill" || cmd.op == "close" || cmd.op == "spec_step") {
     if (!cmd.id || fields != std::set<std::string>{"op", "request_id"})
       throw std::runtime_error(cmd.op + " requires one positive request_id");
-  } else if (cmd.op == "step" || cmd.op == "verify_step") {
-    if (!cmd.id || fields != std::set<std::string>{"op", "request_ids"})
-      throw std::runtime_error(cmd.op + " requires one positive ID in request_ids");
+  } else if (cmd.op == "step" || cmd.op == "verify_step" || cmd.op == "prefill_batch") {
+    if (fields != std::set<std::string>{"op", "request_ids"})
+      throw std::runtime_error(cmd.op + " requires request_ids");
   } else throw std::runtime_error("unsupported batch operation: " + cmd.op);
 } catch (const std::runtime_error& e) {
   // Only the parser and explicit engine refusals can reject an open safely.
@@ -300,9 +322,12 @@ class NemoServe final : public ServeBackend {
     session_ = engine_->CreateSession(settings.session);
     if (!session_ || session_->Poisoned()) throw Failure(CRUCIBLE_E_ENGINE, "NemoChonk session did not start");
     const auto si = session_->Info();
-    if (si.slots != 1 || si.context != info_.context) throw Failure(CRUCIBLE_E_ENGINE, "invalid NemoChonk slot layout");
+    if (si.slots != settings.session.slots || si.context != info_.context || si.pass_rows < kGrid ||
+        si.pass_rows > 2048 || si.pass_rows % kGrid != 0)
+      throw Failure(CRUCIBLE_E_ENGINE, "invalid NemoChonk slot layout");
+    capacity_ = si.slots;
     pass_rows_ = si.pass_rows;
-    sink_(NemoReady(info_));
+    sink_(NemoReady(info_, si));
   }
 
   std::optional<int> Command(std::string_view line) override {
@@ -310,6 +335,7 @@ class NemoServe final : public ServeBackend {
     const auto start = Clock::now();
     CommandLine cmd;
     std::optional<size_t> cursor;
+    std::optional<int64_t> pass_rows;
     try {
       ParseCommand(line, info_, cmd);
       if (exit_) throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "the NemoChonk serve loop has ended");
@@ -318,7 +344,7 @@ class NemoServe final : public ServeBackend {
         Finish();
         CheckSession();
       } else if (cmd.op == "open") Open(cmd);
-      else if (cmd.op != "ping") Run(cmd, cursor);
+      else if (cmd.op != "ping") pass_rows = Run(cmd, cursor);
     } catch (const FatalError&) {
       exit_ = 1;
       throw;  // The C layer preserves the device status and ends the loop.
@@ -333,6 +359,7 @@ class NemoServe final : public ServeBackend {
     out.imbue(std::locale::classic());
     out << R"({"event":"batch_end","op":)" << JsonQuote(cmd.op);
     if (cursor) out << R"(,"cursor":)" << *cursor;
+    if (pass_rows) out << R"(,"pass_rows":)" << *pass_rows;
     out << R"(,"engine_s":)" << std::fixed << std::setprecision(6)
         << std::chrono::duration<double>(Clock::now() - start).count() << '}';
     sink_(std::move(out).str());
@@ -347,8 +374,11 @@ class NemoServe final : public ServeBackend {
     exit_ = 1;
     try {
       if (session_->Poisoned()) return 1;
-      if (slot_) session_->Close(slot_->id);
-      slot_.reset();
+      for (const auto& [id, slot] : slots_) {
+        session_->Close(id);
+        CheckSession();
+      }
+      slots_.clear();
       if (!session_->Poisoned()) session_->Settle();
       if (!session_->Poisoned()) exit_ = 0;
       return *exit_;
@@ -363,10 +393,11 @@ class NemoServe final : public ServeBackend {
 
  private:
   struct Slot {
-    uint64_t id, generation;
+    uint64_t generation;
     size_t prompt, cursor;
-    int limit, generated;
+    int limit, generated, spec;
     std::vector<int> stops;
+    int64_t proposed = 0;
   };
 
   void Error(const CommandLine& cmd, const std::string& text) {
@@ -379,7 +410,8 @@ class NemoServe final : public ServeBackend {
   }
 
   void Open(const CommandLine& cmd) {
-    if (slot_) throw Failure(CRUCIBLE_E_REFUSED, "the NemoChonk slot is busy");
+    if (slots_.contains(cmd.id)) throw Failure(CRUCIBLE_E_REFUSED, "duplicate active request ID");
+    if (slots_.size() == capacity_) throw Failure(CRUCIBLE_E_REFUSED, "all NemoChonk slots are busy");
     const auto& request = *cmd.request;
     if (request.spec && no_mtp_) throw Failure(CRUCIBLE_E_REFUSED, "spec requires MTP");
     const auto events = session_->Open(cmd.id, request);
@@ -390,76 +422,130 @@ class NemoServe final : public ServeBackend {
     if (e.kind != CRUCIBLE_EVENT_ERROR) {
       if (e.kind != CRUCIBLE_EVENT_OPENED || !e.slot_generation || (e.slot_context && e.slot_context != info_.context) ||
           e.cached_tokens > request.ids.size()) throw Failure(CRUCIBLE_E_ENGINE, "invalid NemoChonk slot lease");
-      slot_ = Slot{cmd.id, e.slot_generation, request.ids.size(), e.cached_tokens, request.max_tokens, 0,
-                   request.default_stop ? std::vector<int>{info_.eos} : request.stop_ids};
+      slots_.emplace(cmd.id, Slot{e.slot_generation, request.ids.size(), e.cached_tokens, request.max_tokens, 0,
+                                 request.spec, request.default_stop ? std::vector<int>{info_.eos} : request.stop_ids});
     }
     sink_(EventLine(e, info_.context));
   }
 
-  void Run(const CommandLine& cmd, std::optional<size_t>& cursor) {
-    if (!slot_ || cmd.id != slot_->id) throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "no active request with that ID");
+  Slot& Active(uint64_t id, bool prefill) {
+    auto it = slots_.find(id);
+    if (it == slots_.end()) throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "no active request with that ID");
+    if (prefill != (it->second.generated == 0))
+      throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "wrong operation for the current request phase");
+    return it->second;
+  }
+
+  // Validate every selected lease before publishing any token. Events from different slots may interleave.
+  int64_t Publish(const std::vector<uint64_t>& ids, const Events& events, bool speculative) {
+    CheckSession();
+    struct Output {
+      int count = 0;
+      int64_t proposed = 0;
+      bool stopped = false, done = false, error = false;
+    };
+    std::map<uint64_t, Output> outputs;
+    for (auto id : ids) outputs.emplace(id, Output{});
+    for (const auto& e : events) {
+      auto it = outputs.find(e.request_id);
+      if (it == outputs.end()) throw Failure(CRUCIBLE_E_ENGINE, "unselected NemoChonk request");
+      auto& out = it->second;
+      const auto& slot = slots_.at(e.request_id);
+      if (e.slot_generation != slot.generation || out.done || out.error)
+        throw Failure(CRUCIBLE_E_ENGINE, "invalid NemoChonk sequence event");
+      if (e.kind == CRUCIBLE_EVENT_TOKEN) {
+        if (out.stopped || e.token < 0 || e.token >= info_.vocab || out.count >= (speculative ? 1 + slot.spec : 1) ||
+            slot.generated + out.count >= slot.limit)
+          throw Failure(CRUCIBLE_E_ENGINE, "invalid NemoChonk token event");
+        out.proposed = e.draft_proposed;
+        ++out.count;
+        out.stopped = std::ranges::find(slot.stops, e.token) != slot.stops.end();
+      } else if (e.kind == CRUCIBLE_EVENT_DONE) {
+        if (e.stopped != out.stopped || e.prompt_tokens != slot.prompt ||
+            e.completion_tokens != uint64_t(slot.generated + out.count) || e.cached_tokens > slot.prompt ||
+            (e.slot_context && e.slot_context != info_.context))
+          throw Failure(CRUCIBLE_E_ENGINE, "invalid NemoChonk completion");
+        out.done = true;
+      } else if (e.kind == CRUCIBLE_EVENT_ERROR && !out.count) {
+        out.error = true;
+      } else throw Failure(CRUCIBLE_E_ENGINE, "invalid NemoChonk output span");
+    }
+    int64_t rows = 0;
+    for (const auto& [id, out] : outputs) {
+      auto& slot = slots_.at(id);
+      if (speculative && out.count) {
+        // Each token carries the cumulative proposal count, including rejected drafts. Count its delta once per lease.
+        const int depth = std::min(slot.spec, slot.limit - slot.generated - 1);
+        if (out.proposed < slot.proposed + out.count - 1 || out.proposed > slot.proposed + depth)
+          throw Failure(CRUCIBLE_E_ENGINE, "invalid NemoChonk draft count");
+        rows += 1 + out.proposed - slot.proposed;
+        slot.proposed = out.proposed;
+      }
+      slot.generated += out.count;
+      if (!out.error && ((!out.count && slot.limit) || out.done != (out.stopped || slot.generated == slot.limit)))
+        throw Failure(CRUCIBLE_E_ENGINE, "NemoChonk omitted a token or completion");
+      if (out.done || out.error) slots_.erase(id);  // The session already freed this request.
+    }
+    for (const auto& event : events) sink_(EventLine(event, info_.context));
+    return rows;
+  }
+
+  std::optional<int64_t> Run(const CommandLine& cmd, std::optional<size_t>& cursor) {
     if (cmd.op == "close") {
+      if (!slots_.contains(cmd.id)) throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "no active request with that ID");
       session_->Close(cmd.id);
       CheckSession();
-      slot_.reset();
-      return;
+      slots_.erase(cmd.id);
+      return std::nullopt;
     }
-    const bool prefill = cmd.op == "prefill";
-    if (prefill != (slot_->generated == 0))
-      throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "wrong operation for the current request phase");
-    Events events;
-    // Report the actual native cursor, not the negotiated grid size.
-    if (prefill) events = session_->Prefill(cmd.id, {}, kGrid, {});
-    else if (cmd.op == "step") events = session_->Step({cmd.id});
-    else if (cmd.op == "verify_step") events = session_->VerifyStep({cmd.id});
-    else events = session_->SpecStep(cmd.id);
-    CheckSession();
-    if (events.empty()) {
-      if (!prefill || slot_->prompt - slot_->cursor <= pass_rows_)
-        throw Failure(CRUCIBLE_E_ENGINE, "NemoChonk omitted a token or completion");
-      slot_->cursor += pass_rows_;
-      cursor = slot_->cursor;
-      return;
+    if (cmd.op == "spec_step") {
+      Active(cmd.id, false);
+      return Publish({cmd.id}, session_->SpecStep(cmd.id), true);
     }
-    // Validate the entire pass before publishing any token. A stale sequence or
-    // malformed completion leaves the state uncertain: never reuse its slot.
-    const bool error = events.back().kind == CRUCIBLE_EVENT_ERROR;
-    const bool done = events.back().kind == CRUCIBLE_EVENT_DONE;
-    const auto count = events.size() - (done || error);
-    const size_t span = prefill || cmd.op == "step" ? 1 : 1 + kDraftDepth;
-    if (count > span || (error && count) || (!error && !count && slot_->limit != 0))
-      throw Failure(CRUCIBLE_E_ENGINE, "invalid NemoChonk output span");
-    bool stopped = false;
-    for (size_t i = 0; i < events.size(); ++i) {
-      const auto& e = events[i];
-      if (e.request_id != cmd.id || e.slot_generation != slot_->generation)
-        throw Failure(CRUCIBLE_E_ENGINE, "invalid NemoChonk sequence event");
-      if (i < count) {
-        if (stopped || e.kind != CRUCIBLE_EVENT_TOKEN || e.token < 0 || e.token >= info_.vocab)
-          throw Failure(CRUCIBLE_E_ENGINE, "invalid NemoChonk token event");
-        stopped = std::ranges::find(slot_->stops, e.token) != slot_->stops.end();
+    // Validate all inputs before any slot can advance. A prefill_batch has no per-slot cursors,
+    // so every selected prompt must finish in this call.
+    size_t rows = 0;
+    for (auto id : cmd.ids) {
+      const auto& slot = Active(id, cmd.op == "prefill_batch");
+      rows += slot.prompt - slot.cursor;
+    }
+    if (cmd.op == "prefill_batch") {
+      if (rows > pass_rows_) throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "prefill_batch exceeds the pass row limit");
+      Publish(cmd.ids, session_->PrefillBatch(cmd.ids), false);
+    } else if (cmd.op == "step") Publish(cmd.ids, session_->Step(cmd.ids), false);
+    else if (cmd.op == "verify_step") return Publish(cmd.ids, session_->VerifyStep(cmd.ids), true);
+    else {
+      auto& slot = Active(cmd.id, true);
+      PartCallback part;
+      if (!cmd.ids.empty()) part = [&](const Events& events) {
+        const auto verified = Publish(cmd.ids, events, true);
+        sink_(R"({"event":"batch_part","op":"verify_step","pass_rows":)" + std::to_string(verified) + "}");
+      };
+      const auto events = session_->Prefill(cmd.id, cmd.ids, cmd.every, part);
+      CheckSession();
+      const bool partial = slot.prompt - slot.cursor > pass_rows_;
+      if (events.empty()) {
+        if (!partial) throw Failure(CRUCIBLE_E_ENGINE, "NemoChonk omitted a token or completion");
+        slot.cursor += pass_rows_;
+        cursor = slot.cursor;
+        return std::nullopt;
       }
+      const bool error = events.front().kind == CRUCIBLE_EVENT_ERROR;
+      if (partial && !error) throw Failure(CRUCIBLE_E_ENGINE, "NemoChonk emitted before prefill completed");
+      const auto end = slot.prompt;
+      Publish({cmd.id}, events, false);
+      if (!error) cursor = end;
     }
-    slot_->generated += int(count);
-    const auto& last = events.back();
-    const bool terminal = stopped || slot_->generated == slot_->limit;
-    if (slot_->generated > slot_->limit || (!error && done != terminal) ||
-        (done && (last.stopped != stopped || last.prompt_tokens != slot_->prompt ||
-                  last.completion_tokens != uint64_t(slot_->generated) || last.cached_tokens > slot_->prompt ||
-                  (last.slot_context && last.slot_context != info_.context))))
-      throw Failure(CRUCIBLE_E_ENGINE, "invalid NemoChonk completion");
-    if (prefill && !error) cursor = slot_->prompt;
-    if (done || error) slot_.reset();  // The session has already freed the request.
-    for (const auto& event : events) sink_(EventLine(event, info_.context));
+    return std::nullopt;
   }
 
   LineSink sink_;
   std::unique_ptr<EngineBackend> engine_;
   std::unique_ptr<SessionBackend> session_;
   EngineInfo info_;
-  size_t pass_rows_;
+  size_t capacity_, pass_rows_;
   bool no_mtp_;
-  std::optional<Slot> slot_;
+  std::map<uint64_t, Slot> slots_;
   std::optional<int> exit_;
 };
 }  // namespace

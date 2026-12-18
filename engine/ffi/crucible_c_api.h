@@ -179,8 +179,9 @@ int32_t crucible_session_free(crucible_session_t* session); /* NULL: no-op */
 /* request_id must be positive and not active. */
 int32_t crucible_session_open(crucible_session_t* session, uint64_t request_id, const crucible_open_req_t* req,
                               crucible_event_cb cb, void* user_data);
-/* One prefill chunk. With n_decoders > 0: verify passes for those requests run every `every` layers (1..47) of
- * the chunk; each pass's events end with a PART_END event. */
+/* One prefill chunk. With n_decoders > 0, set `every` to 1..47. By default, the engine runs a verify pass
+ * every `every` layers. NemoChonk Nano runs one verify pass before each chunk for any valid `every` value.
+ * A PART_END event ends each pass. */
 int32_t crucible_session_prefill(crucible_session_t* session, uint64_t request_id, const uint64_t* decoders,
                                  size_t n_decoders, int32_t every, crucible_event_cb cb, void* user_data);
 /* Multi-slot short-prefill batch over 1..16 unique active prefilling requests (falls back per-request when ineligible). */

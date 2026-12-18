@@ -310,23 +310,30 @@ impl ReadyCheck {
             return Err(SchedError::protocol("The engine did not return the selected batch protocol."));
         }
         let nano = config.model.arch == "nemochonk";
+        let rows = int_of(ready.get("prefill_rows"));
         if nano || config.markers == [35, 9, 2] {
+            use crate::cli::nemochonk::{MAX_STREAMS, PREFILL};
             let model = &config.model;
-            if !nano || !config.model_reported || self.streams != 1
+            // One slot keeps the 16-row grid. Peers need the actual pass size for scheduling.
+            let valid_rows = match self.streams {
+                1 => rows == Some(PREFILL),
+                2..=MAX_STREAMS => rows.is_some_and(|r| (PREFILL..=2048).contains(&r) && r % PREFILL == 0),
+                _ => false,
+            };
+            if !nano || !config.model_reported || !valid_rows || self.short_streams != 0
                 || (model.vocab, model.eos, model.layers, model.hidden) != (262144, 2, 72, 3072)
-                || int_of(ready.get("prefill_rows")) != Some(crate::cli::nemochonk::PREFILL)
             {
                 return Err(SchedError::protocol("The engine did not report a valid NemoChonk Nano layout."));
             }
         }
         // These plugins resolve --prefill 0 to their default grids before reporting ready.
         let requested = match self.requested_prefill {
-            Some(0) if config.model.arch == "nemochonk" => Some(crate::cli::nemochonk::PREFILL),
+            Some(0 | crate::cli::nemochonk::PREFILL) if nano => rows,
             Some(0) if config.model.arch == "glm5_next" => Some(config.context.min(2048)),
             Some(0) if config.model.arch == "deepseek_v41" => Some(config.context.min(4096)),
             other => other,
         };
-        match int_of(ready.get("prefill_rows")) {
+        match rows {
             Some(rows) if (0..=4096).contains(&rows) && requested.is_none_or(|p| p == rows) => {
                 self.prefill_rows = Some(rows)
             }
@@ -511,8 +518,12 @@ impl BatchedEngineBackend {
         batch.free_contexts = check.free_contexts.clone();
         batch.slot_lru.configure_slots(&check.free_contexts, shared.clock.monotonic());
         batch.prefill_rows = check.prefill_rows;
-        if options.conversation_cache_mib > 0 && check.streams > 1 && shared.config().model.arch == "glm5_next" {
-            batch.prefix_grid = check.prefill_rows.filter(|&grid| grid > 0).map(|grid| grid as usize);
+        if options.conversation_cache_mib > 0 && check.streams > 1 {
+            batch.prefix_grid = match shared.config().model.arch.as_str() {
+                "glm5_next" => check.prefill_rows.filter(|&grid| grid > 0).map(|grid| grid as usize),
+                "nemochonk" => Some(1), // The plugin captures a system prefix even inside a pass.
+                _ => None,
+            };
         }
         batch.prefill_batch_op = check.prefill_batch;
         batch.prefill_batch_rows = check.prefill_batch_rows;

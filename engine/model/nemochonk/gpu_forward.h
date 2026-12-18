@@ -3,12 +3,19 @@
 #include "weights.h"
 #include "ops.h"
 #include "kernels/dsa.h"
+#include "kernels/batch_decode.h"
 #include "../../layers/numerics.h"
 #include "../../layers/keyed_noise.h"
 
 namespace crucible::nemochonk::gpu {
 namespace k = kernels;
 constexpr int kMaxVerify = 4;
+constexpr int kBatchRows = kMaxSlots*kMaxVerify;
+struct CacheRow {
+  void* kv;
+  k::DsaIndexPage* pages;
+  int pos;
+};
 constexpr size_t kSnapshotFloats = kMaxVerify*k::kGdpMatrix + (kMaxVerify+2)*k::kGdpChannels;
 constexpr size_t kSnapshots = kGdp*kSnapshotFloats*sizeof(float);
 constexpr int kCandidates = 256;
@@ -16,9 +23,13 @@ constexpr int kCandidates = 256;
 struct AttentionScratch {
   static constexpr int kScoreCount = 8*kNemoContext;
   static constexpr int kSplits = 64;
-  static constexpr size_t kBytes = k::dsa_workspace_bytes(8,kSplits);
-  alignas(16) uint8_t partials[kBytes];
-  float scores[kScoreCount];
+  static constexpr size_t kBytes = k::dsa_workspace_bytes(kBatchRows,kSplits);
+  // Selection finishes before the first MQA block writes partials.
+  union {
+    alignas(16) uint8_t partials[kBytes];
+    float scores[kScoreCount];
+  };
+  CacheRow batch[kBatchRows];
   // Each pass consumes at most 256 queries, even in a 2K prompt chunk.
   int ids[8*kSplits/2*k::kDsaTopK];
   k::DsaIndexQuery queries[kChunk];
@@ -33,21 +44,28 @@ struct Scratch {
     AttentionScratch attention;
     float expert_out[kChunk*kTop*kLatent];
     float draft_logits[kVocab];
-    Packet packets[kMaxVerify];
+    Packet packets[kBatchRows];
   };
   int perm[kTop*kChunk], ordinal[kTop*kChunk];
   k::Tile tiles[kTop*kChunk];  // At most one descriptor per route.
   int tokens[kChunk];
   uint16_t activation[k::linear::kActivationCount];
-  float maxima[kMaxVerify*kCandidates];
-  int winners[kMaxVerify*kCandidates], winner, target[kMaxVerify];
+  float maxima[kBatchRows*kCandidates];
+  int winners[kBatchRows*kCandidates], winner, target[kBatchRows];
 };
 
 // The same tree selects a block winner and the final token. Ties use the
 // first vocabulary position, independent of the order of blocks and waves.
-template<bool Final,bool Target=false,bool Sample=false>
+template<bool Final,bool Target=false,bool Sample=false,bool Batch=false>
 __global__ void Argmax(const float* scores, const int* ids, float* maxima, int* winners,
-                       Race race={}, int position=0) {
+                       Race race={}, int position=0, const Race* policies=nullptr, const int* positions=nullptr) {
+  if constexpr (Batch) {
+    race=policies[blockIdx.y];
+    position=positions[blockIdx.y];
+    // A mixed batch already has the greedy maxima for this row.
+    if (!race.temperature) return;
+    ids+=blockIdx.y;
+  }
   __shared__ float values[8];
   __shared__ int indices[8];
   int t = threadIdx.x;
@@ -99,8 +117,14 @@ inline void Select(Scratch* a, const float* logits, int* token, Race race={}, in
 
 // A packet includes all ties at the conservative threshold. Overflow,
 // nonfinite peaks and empty packets fall back to the full target row.
-__global__ void Gather(const float* logits, const int* winners, Packet* packets, double margin) {
+template<bool Batch=false>
+__global__ void Gather(const float* logits, const int* winners, Packet* packets, double margin,
+                       const Race* policies=nullptr) {
   const int row = blockIdx.y;
+  if constexpr (Batch) {
+    if (!policies[row].temperature) return;
+    margin=policies[row].margin;
+  }
   const int winner = winners[row];
   if (winner<0) return;
   logits += row*kVocab;
@@ -117,7 +141,7 @@ inline void SelectTarget(Scratch* a, const float* logits, int rows, int* ids, Pa
   Argmax<true,true><<<dim3(1,rows),256>>>(a->maxima,a->winners,nullptr,a->target);
   if (race.temperature>0) {
     HIP_OK(hipMemsetAsync(a->packets,0,rows*sizeof(Packet),0));
-    Gather<<<dim3(kCandidates,rows),256>>>(logits,a->target,a->packets,race.margin);
+    Gather<><<<dim3(kCandidates,rows),256>>>(logits,a->target,a->packets,race.margin);
     Buffer::Fetch(packets,a->packets,rows*sizeof(Packet));
   } else Buffer::Fetch(ids,a->target,rows*sizeof(int));
 }
@@ -167,10 +191,17 @@ inline k::GdpState State(uint8_t* base, int layer, bool snapshot) {
 }
 
 inline void Experts(Scratch* a, k::ExpertTable table, const int* ids, float* down, float* mid,
-                    float* out, int m, bool exact, bool prefill) {
+                    float* out, int m, bool exact, bool prefill, bool batched=false) {
   const int slots = m*kTop;
-  const bool grouped = (prefill || m>kMaxVerify) && !exact;
+  const bool grouped = (prefill || (!batched && m>kMaxVerify)) && !exact;
   HIP_OK(k::PrepareInput(down,down,m*kLatent,true,nullptr));
+  if (batched && m>kMaxVerify && m<=kBatchRows) {
+    HIP_OK(k::GroupRoutes<true>(ids,slots,a->tiles,a->perm,a->ordinal,nullptr));
+    HIP_OK(k::ExpertDecodeGrouped<true>(table,a->tiles,a->perm,slots,down,mid,false,true,nullptr));
+    HIP_OK(k::PrepareInput(mid,mid,slots*kInner,true,nullptr));
+    HIP_OK(k::ExpertDecodeGrouped<true>(table,a->tiles,a->perm,slots,mid,out,true,false,nullptr));
+    return;
+  }
   if (grouped) {
     HIP_OK(k::GroupRoutes(ids,slots,a->tiles,a->perm,a->ordinal,nullptr));
     // The first panel rounds the activation and packs it for W2. Its
@@ -237,6 +268,7 @@ class Cache {
       copy(tail.scale,n%64*sizeof(float));
     }
   }
+  CacheRow Row(int pos) const { return {rows_.Data(),Pages(),pos}; }
   void StoreDraft(const float* key, const float* value, const float* ik, int pos, int m) {
     PackDraft<<<m,256>>>(key,value,Draft()+pos);
     k::dsa_detail::pack_index<><<<m,160>>>(nullptr,ik,nullptr,nullptr,Pages(),pos);
@@ -294,3 +326,6 @@ class Cache {
   Buffer rows_, index_;
 };
 }  // namespace crucible::nemochonk::gpu
+
+#include "batch_attention.h"
+#include "batch_pass.h"

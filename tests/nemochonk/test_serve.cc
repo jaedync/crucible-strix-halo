@@ -45,46 +45,57 @@ Object Fields(std::string_view line) {
 struct Mock {
   LoadConfig load;
   SessionConfig config;
-  OpenRequest request;
+  struct Lease {
+    OpenRequest request;
+    uint64_t generation, cursor = 0, generated = 0;
+    int proposed = 0, accepted = 0, draft_steps = 0;
+  };
+  std::map<uint64_t, Lease> active;
   int load_failure = 0, create_failure = 0, open_failure = 0;
   bool fail_after_open = false, prefill_error = false, poison_step = false, poison_reply = false;
   bool fatal_step = false, stale_token = false, bad_count = false;
   bool fail_settle = false, incomplete_context = false, ignore_stop = false, wrong_reason = false;
   bool poisoned = false;
   int loads = 0, opens = 0, closes = 0, settles = 0, prefills = 0, steps = 0;
-  uint64_t active = 0, generation = 0, cursor = 0, generated = 0;
-} mock;
+  uint64_t generation = 0, stale_id = 0;
+  int batches = 0, draft_depth = 3;
+  bool omit_last = false, early_token = false;
+};
+// Each Rust integration test runs the plugin on a dedicated owner thread.
+thread_local Mock mock;
 
 class Session final : public SessionBackend {
  public:
-  SessionInfo Info() const override { return {1, mock.load.context, mock.load.context > 256 ? 256 : 16}; }
+  SessionInfo Info() const override { return {mock.config.slots, mock.load.context, mock.load.context > 256 ? 256 : 16}; }
   bool Poisoned() const override { return mock.poisoned; }
   Events Open(uint64_t id, const OpenRequest& request) override {
-    CHECK(id && !mock.active);
+    CHECK(id && !mock.active.contains(id) && mock.active.size() < size_t(mock.config.slots));
     ++mock.opens;
     if (mock.open_failure) throw Failure(mock.open_failure, "cannot \"open\"\nthis request");
-    mock.request = request;
-    mock.active = id;
-    ++mock.generation;
-    mock.generated = mock.cursor = 0;
+    mock.active.emplace(id, Mock::Lease{request, ++mock.generation});
     if (mock.fail_after_open) throw std::runtime_error("failure after slot assignment");
-    return {Make(CRUCIBLE_EVENT_OPENED)};
+    return {Make(id, CRUCIBLE_EVENT_OPENED)};
+  }
+  Events PrefillBatch(const std::vector<uint64_t>& ids) override {
+    ++mock.batches;
+    return SessionBackend::PrefillBatch(ids);
   }
   Events Prefill(uint64_t id, const std::vector<uint64_t>& decoders, int every, const PartCallback& part) override {
-    CHECK(mock.active == id && decoders.empty() && every == 16 && !part);
+    auto& slot = mock.active.at(id);
+    CHECK(!slot.generated && (decoders.empty() ? !part : every > 0 && part));
     ++mock.prefills;
+    if (!decoders.empty()) part(VerifyStep(decoders));
     if (mock.prefill_error) {
-      Event error = Make(CRUCIBLE_EVENT_ERROR);
+      Event error = Make(id, CRUCIBLE_EVENT_ERROR);
       error.message = "a \"quoted\" error\nline";
-      mock.active = 0;
+      mock.active.erase(id);
       return {error};
     }
-    mock.cursor += Info().pass_rows;
-    if (mock.cursor < mock.request.ids.size()) return {};
-    return Generate({1});
+    slot.cursor += Info().pass_rows;
+    if (!mock.early_token && slot.cursor < slot.request.ids.size()) return {};
+    return Generate(id, {1});
   }
   Events Step(const std::vector<uint64_t>& ids) override {
-    CHECK(ids.size() == 1 && ids.front() == mock.active);
     ++mock.steps;
     if (mock.fatal_step) throw crucible::FatalError(crucible::FatalKind::kDevice, 1, "fatal");
     if (mock.poison_step) {
@@ -92,19 +103,12 @@ class Session final : public SessionBackend {
       throw Failure(CRUCIBLE_E_DEVICE, "device failure");
     }
     if (mock.poison_reply) mock.poisoned = true;
-    return Generate({2});
+    return Decode(ids, false);
   }
-  Events VerifyStep(const std::vector<uint64_t>& ids) override {
-    CHECK(ids.size() == 1 && ids.front() == mock.active);
-    return Generate({3, 4});
-  }
-  Events SpecStep(uint64_t id) override {
-    CHECK(mock.active == id);
-    return Generate({5, 6, 2});
-  }
+  Events VerifyStep(const std::vector<uint64_t>& ids) override { return Decode(ids, true); }
+  Events SpecStep(uint64_t id) override { return Generate(id, {5, 6, 2}, true); }
   void Close(uint64_t id) override {
-    CHECK(mock.active == id && !Poisoned());
-    mock.active = 0;
+    CHECK(!Poisoned() && mock.active.erase(id) == 1);
     ++mock.closes;
   }
   void Settle() override {
@@ -114,45 +118,64 @@ class Session final : public SessionBackend {
   }
 
  private:
-  Event Make(int kind) const {
+  Events Decode(const std::vector<uint64_t>& ids, bool verify) {
+    Events all;
+    for (uint64_t id : ids) {
+      const auto& slot = mock.active.at(id);
+      CHECK(slot.generated > 0);
+      if (mock.omit_last && id == ids.back()) continue;
+      auto events = verify && slot.request.spec ? Generate(id, {3, 4}, true) : Generate(id, {2});
+      all.insert(all.end(), events.begin(), events.end());
+    }
+    return all;
+  }
+  Event Make(uint64_t id, int kind) const {
     Event e;
     e.kind = kind;
-    e.request_id = mock.active;
-    e.slot_generation = mock.generation;
+    e.request_id = id;
+    const auto& slot = mock.active.at(id);
+    e.slot_generation = slot.generation;
+    e.has_draft = slot.request.spec != 0;
+    e.draft_proposed = slot.proposed;
+    e.draft_accepted = slot.accepted;
+    e.draft_steps = slot.draft_steps;
     e.slot_context = mock.incomplete_context ? 0 : mock.load.context;
     return e;
   }
-  Events Generate(std::initializer_list<int> ids) {
-    const auto& req = mock.request;
+  Events Generate(uint64_t id, std::initializer_list<int> ids, bool verify = false) {
+    auto& slot = mock.active.at(id);
+    const auto& req = slot.request;
+    if (verify) {
+      const int depth = std::min({mock.draft_depth, req.spec, req.max_tokens - int(slot.generated) - 1});
+      slot.proposed += depth;
+      if (depth) ++slot.draft_steps;
+    }
     Events out;
     bool stopped = false;
     for (const int token : ids) {
-      if (mock.generated == uint64_t(req.max_tokens)) break;
-      auto e = Make(CRUCIBLE_EVENT_TOKEN);
+      if (slot.generated == uint64_t(req.max_tokens)) break;
+      if (verify && !out.empty()) ++slot.accepted;
+      auto e = Make(id, CRUCIBLE_EVENT_TOKEN);
       e.token = token;
-      if (mock.stale_token) ++e.slot_generation;
+      if (mock.stale_token || mock.stale_id == id) ++e.slot_generation;
       out.push_back(e);
-      ++mock.generated;
+      ++slot.generated;
       stopped = req.default_stop ? token == 2 : std::ranges::find(req.stop_ids, token) != req.stop_ids.end();
       if (mock.ignore_stop) stopped = false;
       if (stopped) break;
     }
-    if (stopped || mock.generated == uint64_t(req.max_tokens)) {
-      auto e = Make(CRUCIBLE_EVENT_DONE);
+    if (stopped || slot.generated == uint64_t(req.max_tokens)) {
+      auto e = Make(id, CRUCIBLE_EVENT_DONE);
       e.prompt_tokens = req.ids.size();
-      e.completion_tokens = mock.generated + mock.bad_count;
+      e.completion_tokens = slot.generated + mock.bad_count;
       e.stopped = mock.wrong_reason ? !stopped : stopped;
       e.prefill_seconds = 0.125;
       e.decode_seconds = 0.25;
       e.restore_seconds = -1;
       e.capture_seconds = std::numeric_limits<double>::infinity();
       e.cache_bytes = 123;
-      e.has_draft = req.spec != 0;
-      e.draft_proposed = 4;
-      e.draft_accepted = 3;
-      e.draft_steps = 2;
       out.push_back(e);
-      mock.active = 0;  // The engine releases the request, not the bridge.
+      mock.active.erase(id);  // The engine releases the request, not the bridge.
     }
     return out;
   }
@@ -225,6 +248,7 @@ void Startup() {
   CHECK(t.serve->Finish() == 0 && mock.settles == 1);
   Test cached({"--streams", "1", "--conversation-cache-mib", "256", "--session-replay", "1", "--slot-resume", "1"});
   CHECK(mock.config.cache_mib == 256 && mock.config.slot_resume);
+  CHECK(mock.load.host_reserve_mib == mock.config.host_reserve_mib);
 }
 
 void StartupErrors() {
@@ -243,7 +267,7 @@ void StartupErrors() {
   };
   mock = {};
   for (const auto& args : std::vector<std::vector<std::string>>{
-           {"--streams", "0"}, {"--streams", "2"}, {"--streams", "1x"}, {"--streams", "1", "--ctx"},
+           {"--streams", "0"}, {"--streams", "9"}, {"--streams", "1x"}, {"--streams", "1", "--ctx"},
            {"--streams", "1", "--ctx", "0"}, {"--streams", "1", "--ctx", "1048577"},
            {"--streams", "1", "--prefill", "32"}, {"--streams", "1", "--mtp-window", "262145"},
            {"--streams", "1", "--vision", "1"}, {"--streams", "1", "--conversation-cache-mib", "-1"},
@@ -269,7 +293,7 @@ void RustRequest() {
          R"("tenant":"ab0123456789cdefab0123456789cdefab0123456789cdefab0123456789cdeF"}})", "open");
   CHECK(t.lines.size() == 2);
   CHECK(t.lines[0] == Fields(R"({"event":"opened","request_id":1,"slot_generation":1,"slot_context":64,"cached_tokens":0})"));
-  const auto& r = mock.request;
+  const auto& r = mock.active.at(1).request;
   CHECK(r.ids == std::vector<int>({1, 500, 262143}) && r.max_tokens == 8 && r.spec == 3 && r.slot_context == 64);
   CHECK(!r.default_stop && r.stop_ids == std::vector<int>{2} && r.seed == UINT64_MAX);
   CHECK(r.temperature == 0.7 && r.top_k == 12 && r.top_p == 0.95 && r.min_p == 0.02);
@@ -293,7 +317,10 @@ void RustRequest() {
   CHECK(mock.closes == 0 && mock.steps == 0 && mock.prefills == 1);
   t.Send(R"({"op":"verify_step","request_ids":[1]})", "verify_step");
   CHECK(t.lines.size() == 3 && t.lines[0].at("id") == "3" && t.lines[1].at("id") == "4");
+  CHECK(t.lines.back().contains("pass_rows") && t.lines.back().at("pass_rows") == "4");  // Two rejected drafts.
+  mock.draft_depth = 2;  // Adaptive depth. The second pass must not count the first pass again.
   t.Send(R"({"op":"spec_step","request_id":1})", "spec_step");
+  CHECK(t.lines.back().at("pass_rows") == "3");
   CHECK(t.lines.size() == 5 && t.lines[0].at("id") == "5" && t.lines[1].at("id") == "6" && t.lines[2].at("id") == "2");
   const auto& done = t.lines[3];
   CHECK(done.at("event") == "\"done\"" && done.at("request_id") == "1" && done.at("slot_generation") == "1");
@@ -302,9 +329,9 @@ void RustRequest() {
   CHECK(done.at("prefill_tokens") == "3" && done.at("cache_bytes") == "123");
   CHECK(std::stod(done.at("prefill_seconds")) == 0.125 && std::stod(done.at("decode_seconds")) == 0.25);
   CHECK(std::stod(done.at("restore_seconds")) == 0 && std::stod(done.at("capture_seconds")) == 0);
-  CHECK(done.at("draft_proposed") == "4" && done.at("draft_accepted") == "3" && done.at("spec_steps") == "2");
+  CHECK(done.at("draft_proposed") == "5" && done.at("draft_accepted") == "3" && done.at("spec_steps") == "2");
   t.Open();
-  CHECK(t.lines[0].at("slot_generation") == "2" && mock.request.default_stop && mock.request.spec == 0);
+  CHECK(t.lines[0].at("slot_generation") == "2" && mock.active.at(1).request.default_stop && !mock.active.at(1).request.spec);
   t.Send(R"({"op":"prefill","request_id":1})", "prefill");
   t.Send(R"({"op":"step","request_ids":[1]})", "step");
   CHECK(t.lines.size() == 3 && t.lines[0].at("id") == "2" && t.lines[1].at("finish_reason") == "\"stop\"");
@@ -319,7 +346,7 @@ void ChunksAndCancellation() {
                     R"(27,28,29,30,31,32,33],"max_tokens":1,"stop_ids":[]},"request_id":1,"op":"open"})";
   const auto prefill = R"({"op":"prefill","request_id":1})";
   t.Send(open, "open");
-  CHECK(!mock.request.default_stop && mock.request.stop_ids.empty());
+  CHECK(!mock.active.at(1).request.default_stop && mock.active.at(1).request.stop_ids.empty());
   t.Send(prefill, "prefill");
   CHECK(t.lines.size() == 1 && t.lines.back().at("cursor") == "16");
   t.Send(R"({"op":"close","request_id":1})", "close");
@@ -339,12 +366,102 @@ void ChunksAndCancellation() {
   CHECK(t.serve->Finish() == 0 && mock.closes == 2 && mock.settles == 1);
 }
 
+void MultiSlot() {
+  Test t({"--streams", "4", "--ctx", "4096", "--prefill", "16", "--slot-resume", "1"});
+  const auto& ready = t.lines.front();
+  CHECK(ready.at("streams") == "4" && ready.at("slot_contexts") == "[4096,4096,4096,4096]");
+  CHECK(ready.at("prefill_rows") == "256" && ready.at("prefill_interleave") == "true");
+  CHECK(ready.at("prefill_batch") == "true" && ready.at("prefill_batch_rows") == "256");
+  CHECK(mock.config.slot_contexts == std::vector<int>(4, 4096) && mock.config.slot_resume);
+  t.Open();
+  const auto second = R"({"op":"open","request_id":2,"request":{"ids":[7,8],"spec":3,"max_tokens":8}})";
+  t.Send(second, "open");
+  t.Bad(second, "open", true);
+  t.Send(R"({"op":"open","request_id":3,"request":{"ids":[7],"max_tokens":4}})", "open");
+  std::string long_prompt = R"({"op":"open","request_id":4,"request":{"ids":[7)";
+  for (int i = 0; i < 256; ++i) long_prompt += ",7";
+  t.Send(long_prompt + R"(],"max_tokens":1}})", "open");
+  t.Bad(R"({"op":"open","request_id":5,"request":{"ids":[7]}})", "open", true);
+  t.Bad(R"({"op":"prefill_batch","request_ids":[1,1]})", "prefill_batch", false);
+  t.Bad(R"({"op":"prefill_batch","request_ids":[1,4]})", "prefill_batch", false);
+  CHECK(!mock.batches && !mock.prefills && mock.opens == 4);
+  t.Send(R"({"op":"prefill_batch","request_ids":[2,1,3]})", "prefill_batch");
+  CHECK(mock.batches == 1 && t.lines.size() == 4 && t.lines[0].at("request_id") == "2");
+  CHECK(!t.lines.back().contains("cursor"));
+  t.Bad(R"({"op":"prefill","request_id":4,"request_ids":[1,4],"every":10})", "prefill", false);
+  t.Bad(R"({"op":"prefill","request_id":4,"request_ids":[1]})", "prefill", false);
+  t.Bad(R"({"op":"prefill","request_id":4,"request_ids":[1],"every":0})", "prefill", false);
+  t.Bad(R"({"op":"prefill","request_id":4,"request_ids":[1],"every":48})", "prefill", false);
+  t.Bad(R"({"op":"prefill","request_id":4,"every":10})", "prefill", false);
+  t.Bad(R"({"op":"step","request_ids":[1,4]})", "step", false);
+  t.Bad(R"({"op":"verify_step","request_ids":[1,2,2]})", "verify_step", false);
+  t.Bad(R"({"op":"step","request_ids":[1,0]})", "step", false);
+  CHECK(mock.prefills == 3 && !mock.steps);
+  t.Send(R"({"request_ids":[1,2],"op":"prefill","request_id":4,"every":47})", "prefill");
+  CHECK(t.lines.size() == 6 && t.lines[1].at("event") == "\"done\"" && t.lines[1].at("request_id") == "1");
+  CHECK(t.lines[2].at("request_id") == "2" && t.lines[3].at("id") == "4");
+  CHECK(t.lines[4] == Fields(R"({"event":"batch_part","op":"verify_step","pass_rows":5})"));
+  CHECK(t.lines.back().at("cursor") == "256" && !t.lines.back().contains("pass_rows"));
+  t.Send(R"({"op":"close","request_id":3})", "close");
+  t.Send(R"({"op":"prefill","request_id":4})", "prefill");
+  CHECK(t.lines.back().at("cursor") == "257" && t.lines[1].at("event") == "\"done\"");
+  t.Open();
+  CHECK(t.lines.front().at("slot_generation") == "5");
+  t.Send(R"({"op":"prefill","request_id":1})", "prefill");
+  t.Send(R"({"op":"step","request_ids":[2,1]})", "step");
+  CHECK(t.lines.size() == 5 && t.lines[1].at("completion_tokens") == "4" && t.lines[3].at("completion_tokens") == "2");
+  t.Open();
+  t.Send(second, "open");
+  CHECK(t.serve->Finish() == 0 && mock.closes == 3 && mock.active.empty());
+}
+
+void AllSlots() {
+  Test t({"--streams", "8"});
+  CHECK(mock.load.context == 131072 && mock.config.slot_contexts == std::vector<int>(8, 131072));
+  for (int i = 1; i <= 8; ++i) {
+    t.Send(R"({"op":"open","request_id":)" + std::to_string(i) + R"(,"request":{"ids":[7],"spec":3,"max_tokens":5}})", "open");
+  }
+  t.Send(R"({"op":"prefill_batch","request_ids":[1,2,3,4,5,6,7,8]})", "prefill_batch");
+  CHECK(t.lines.size() == 9);
+  const auto verify = R"({"op":"verify_step","request_ids":[8,7,6,5,4,3,2,1]})";
+  t.Send(verify, "verify_step");
+  CHECK(t.lines.size() == 17 && t.lines.back().at("pass_rows") == "32");
+  t.Send(verify, "verify_step");
+  CHECK(t.lines.size() == 25 && mock.active.empty() && t.lines.back().at("pass_rows") == "16");
+  for (int i = 0; i < 8; ++i) {
+    CHECK(t.lines[3*i].at("slot_generation") == std::to_string(8-i));
+    CHECK(t.lines[3*i+2].at("request_id") == std::to_string(8-i));
+    CHECK(t.lines[3*i+2].at("event") == "\"done\"");
+  }
+}
+
+void MalformedPeer() {
+  {
+    Test t({"--streams", "2", "--ctx", "64"});
+    t.Send(R"({"op":"open","request_id":1,"request":{"ids":[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17]}})", "open");
+    mock.early_token = true;
+    t.Send(R"({"op":"prefill","request_id":1})", "prefill", 1);
+    CHECK(t.lines.size() == 2 && t.lines[0].at("event") == "\"error\"");
+  }
+  for (bool missing : {false, true}) {
+    Test t({"--streams", "2", "--ctx", "512"});
+    t.Open();
+    t.Send(R"({"op":"open","request_id":2,"request":{"ids":[7],"max_tokens":3}})", "open");
+    t.Send(R"({"op":"prefill_batch","request_ids":[1,2]})", "prefill_batch");
+    if (missing) mock.omit_last = true;
+    else mock.stale_id = 2;
+    t.Send(R"({"op":"step","request_ids":[1,2]})", "step", 1);
+    // A malformed peer must suppress even the valid first request's tokens.
+    CHECK(t.lines.size() == 2 && t.lines[0].at("event") == "\"error\"" && t.serve->Finish() == 1);
+  }
+}
+
 void ExplicitStops() {
   Test t({"--streams", "1", "--ctx", "2"});
   mock.incomplete_context = true;  // Use the one selected slot even if an event omits its capacity.
   t.Send(R"({"op":"open","request_id":18446744073709551615,"request":{"ids":[1],"max_tokens":2,"stop_ids":[]}})",
          "open");
-  CHECK(mock.active == UINT64_MAX && t.lines[0].at("slot_context") == "2");
+  CHECK(mock.active.contains(UINT64_MAX) && t.lines[0].at("slot_context") == "2");
   t.Send(R"({"op":"prefill","request_id":18446744073709551615})", "prefill");
   t.Send(R"({"op":"step","request_ids":[18446744073709551615]})", "step");
   CHECK(t.lines.size() == 3 && t.lines[0].at("request_id") == "18446744073709551615" && t.lines[0].at("id") == "2");
@@ -362,7 +479,7 @@ void LongPrompt() {
   for (int i = 1; i < n; ++i) line += ",262143";
   line += "]}}";
   t.Send(line, "open");
-  CHECK(mock.request.ids.size() == n && mock.request.ids.back() == 262143);
+  CHECK(mock.active.at(1).request.ids.size() == n && mock.active.at(1).request.ids.back() == 262143);
   for (int pass=1;pass<=3;++pass) {
     t.Send(R"({"op":"prefill","request_id":1})", "prefill");
     CHECK(t.lines.size()==1 && t.lines.back().at("cursor")==std::to_string(pass*256));
@@ -480,6 +597,9 @@ int main() {
   StartupErrors();
   RustRequest();
   ChunksAndCancellation();
+  MultiSlot();
+  AllSlots();
+  MalformedPeer();
   ExplicitStops();
   LongPrompt();
   Rejections();

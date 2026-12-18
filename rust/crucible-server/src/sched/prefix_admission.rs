@@ -1,4 +1,4 @@
-//! A GLM snapshot becomes visible synchronously at the end of a grid command. Defer the
+//! A GLM or Nano snapshot becomes visible when the producer completes a pass. Defer the
 //! consumer's open, not a slot: its ordinary cache lookup then sees the completed frontier.
 use super::batch::Batch;
 use super::job::SchedJob;
@@ -80,7 +80,14 @@ impl Batch {
     pub(super) fn plan_prefix(&self, job: &SchedJob) -> (usize, Option<usize>) {
         let Some(grid) = self.prefix_grid else { return (0, None) };
         let Some(ids) = text(job) else { return (0, None) };
-        let bound = int_of(job.payload.fields.get("cache_prefix_tokens")).filter(|n| *n > 0).map_or(ids.len(), |n| n as usize);
+        let prefix = int_of(job.payload.fields.get("cache_prefix_tokens")).filter(|n| *n > 0);
+        if self.shared.config().model.arch == "nemochonk" {
+            // Only the explicit system/tools boundary is available while the producer is busy.
+            // A short settings header costs less than a pass. Do not serialize unrelated prompts on it.
+            let cut = prefix.filter(|&n| n >= 256 && n as usize <= ids.len()).unwrap_or(0);
+            return (cut as usize, None);
+        }
+        let bound = prefix.map_or(ids.len(), |n| n as usize);
         let stable = ids.len().min(bound) / grid * grid;
         if stable == 0 {
             return (0, None);

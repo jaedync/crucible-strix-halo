@@ -118,13 +118,36 @@ On rejection, the GPU commits the GDP snapshot at the last accepted input. The C
 The committed length limits KV visibility.
 
 The server uses MTP-3 by default. Use `--mtp-window 0` at startup or send `"spec": 0` in a request to disable it.
-MTP-3 sets an upper bound. The draft stops early when the two highest block scores differ by less than one.
+MTP-3 sets an upper bound. In one slot, the draft stops when the two highest block scores differ by less than one.
+With multiple slots, each extra row can require ten more expert reads per layer.
+The default path requires leads of 2, 3 and 4 on successive proposals. A lead below 3 also ends the window.
+The verifier can process an ordinary input and three proposals beside a peer with only one input.
 The first 16,384 IDs use a Q4 draft head. Each remaining band of 32 IDs contributes one candidate.
 The draft selects that ID from the last committed target row and scores it with the Q8 head.
 The target always verifies against the full vocabulary.
 For the vendor sampler, the target and draft use the same random key for each seed, absolute position and token ID.
 The target selects the largest `p_i / (-log U_i)` after filtering. Independent exponential clocks with rates `p_i` give each ID probability `p_i`.
 The verifier emits that draw even on a mismatch. The draft changes only the number of rows that the verifier can commit.
+
+## Concurrent decode
+
+Use `--streams 1` to `--streams 8`. The default is one stream.
+Each slot has the same capacity. Without `--ctx`, divide 1,048,576 by the stream count and round down.
+For example, these configurations allocate the same number of KV positions:
+
+```sh
+crucible serve "$CHECKPOINT" --streams 4 --ctx 262144
+crucible serve "$CHECKPOINT" --streams 8 --ctx 131072
+```
+
+Each slot has independent GDP, target KV, draft KV, index, anchor and sampling state.
+A decode pass concatenates the active windows in request order. The trunk and head share weight reads across rows.
+The GDP kernel advances one head per slot in token order. Each attention row has its own cache and absolute position.
+W1 and W2 share a permutation of all routes. Grouping does not change the order of the ten contributions to a token.
+Only committed rows appear in the logit API. The draft uses the last committed row of its own slot.
+
+With multiple slots, prefill yields after 512 tokens or 256 in exact mode.
+An interleaved command runs one decode pass before that chunk. It never interrupts a speculative update.
 
 ## Prefix reuse
 
@@ -137,8 +160,11 @@ The last emitted ID still needs a forward pass. A complete prompt hit needs only
 Each host snapshot contains the GDP bank, the final hidden row, target KV, draft KV, index keys and token IDs.
 The draft has one fewer row than the target because each row uses the next input.
 
-The default GPU path uses different reductions for prompt and decode rows. It saves the prompt bank in unused decode workspace.
-At completion it recomputes only the committed output rows with prompt reductions. Exact mode reuses the decode state directly.
+The default GPU path uses different reductions for prompt and decode rows.
+One slot can save the prompt bank in unused workspace. Multiple slots need separate prompt banks when resume is on.
+At completion or cancellation, the GPU recomputes the committed tail with prompt reductions.
+With multiple slots, it retains up to 512 such tokens. The next turn processes the rest as ordinary prefill.
+Exact mode reuses the decode state directly.
 Run `build/bin/nemochonk_cache_gpu CHECKPOINT` in each mode to compare all logits with cold requests.
 
 ## Tekken and chat
@@ -171,7 +197,14 @@ For one stream with capacity C, reserve these bytes:
 
 Each GDP state uses `4*(24*64*128 + 3*(3072+9216+4608)) = 989184` bytes. Two banks of 32 use 63,307,776 bytes.
 At `C = 1,048,576`, the resident base is 66,966,697,216 bytes (`--conversation-cache-mib 0`), and the default admission total with the 2,048 MiB host cache is 69,114,180,864 bytes. With 8 GiB for the host, 23.63 GiB remain on 96 GiB and 55.63 GiB on 128 GiB (25.63 GiB and 57.63 GiB with `--conversation-cache-mib 0`).
-These are reservations, not measured free memory. The driver must expose enough memory at load time.
+For N streams with N > 1, add these allowances to the one-stream reservation:
+
+- `(N - 1) × (6440 × C bytes + 160 MiB)` for the other caches, live banks, verification states and prior logits.
+- 64 MiB for shared buffers.
+- 32 MiB per slot if resume is on.
+
+The host cache has one budget for all slots. Admission checks both host and device memory before it allocates the extra slots.
+These are reservations, not measured free memory.
 
 ## Reproduce the operator checks
 
@@ -185,7 +218,7 @@ python3 tests/nemochonk/test_nemochonk_parity.py > build/nano.bin
 for exact in 0 1; do
   export CRUCIBLE_EXACT=$exact
   build/bin/nemochonk_parity_gpu < build/nano.bin
-  for op in linear gdp dsa ops; do build/bin/nemochonk_${op}_gpu; done
+  for op in linear gdp dsa ops batch_decode; do build/bin/nemochonk_${op}_gpu; done
 done
 ```
 
@@ -201,3 +234,7 @@ Thus the 1e-5 check applies to the specified operations and fixtures, not to eve
 For a real checkpoint, build the optional `nemochonk_rollback_gpu` target. Run `build/bin/nemochonk_rollback_gpu MODEL_DIR` in each exactness mode.
 This test compares all 262,144 FP32 logits on each of 48 steps with plain decoding, at draft depths one through three.
 It uses greedy and seeded sampling. It also checks that the C ABI refuses access to rejected rows.
+
+Run `build/bin/nemochonk_rollback_gpu MODEL_DIR --batch` to compare independent one-, four- and eight-slot engines.
+The test rotates the order of the requests and mixes draft depths, limits and sampling policies.
+It cancels one request, reuses its slot and checks every emitted logit row against single-stream AR.

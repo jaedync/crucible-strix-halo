@@ -99,6 +99,31 @@ fn admission_counts_the_draft_cache_even_when_speculation_is_off() {
 }
 
 #[test]
+fn all_slots_share_weights_but_pay_for_their_own_kv_state_and_resume() {
+    use crucible_server::cli::nemochonk::admit_layout;
+    let mib = 1u64 << 20;
+    for streams in 1..=8 {
+        let ctx = (1 << 20) / streams;
+        let extra = streams as u64 - 1;
+        let base = resident_bytes(ctx).unwrap() + extra * (6440 * ctx as u64 + 160 * mib);
+        for resume in [false, true] {
+            let expected =
+                if streams == 1 { base } else { base + (64 + 32 * streams as u64 * u64::from(resume)) * mib };
+            let mut h = host(96, 80);
+            let kb = (expected + (8192 + 2048) * mib).div_ceil(1024);
+            h.mem_available_kb = Some(kb);
+            assert_eq!(admit_layout(&h, ctx, streams, resume, 8192, 2048).unwrap(), expected);
+            h.mem_available_kb = Some(kb - 1);
+            assert!(admit_layout(&h, ctx, streams, resume, 8192, 2048).is_err());
+        }
+    }
+    for streams in [i64::MIN, -1, 0, 9, i64::MAX] {
+        assert!(admit_layout(&host(128, 128), 1, streams, true, 1024, 0).is_err());
+    }
+    assert!(admit_layout(&host(96, 88), 1 << 20, 8, true, 8192, 2048).is_err());
+}
+
+#[test]
 fn admission_excludes_cma_pages_and_fails_closed_on_bad_meminfo() {
     use crucible_server::cli::nemochonk::host_from_meminfo;
     let base = "MemTotal: 100663296 kB\nMemAvailable: 83886080 kB\n";
@@ -264,6 +289,69 @@ fn batch_v1_serves_real_chat_ids_through_the_cpu_bridge() {
 }
 
 #[test]
+#[ignore = "set NEMOCHONK_MOCK_PLUGIN to the CPU bridge fixture and NEMOCHONK_CHECKPOINT to a v15 checkpoint"]
+fn batch_v1_serves_mixed_lengths_on_eight_slots() {
+    use crucible_chat::{Dict, Value};
+    use crucible_server::cli::plugin_link::PluginServeLineLink;
+    use crucible_server::sched::backend::{os_environ, Shared};
+    use crucible_server::sched::batch_backend::{BatchOptions, BatchedEngineBackend};
+    use crucible_server::sched::lines::CaptureSink;
+    use crucible_server::traits::Backend;
+    use std::sync::Arc;
+    let root = PathBuf::from(std::env::var_os("NEMOCHONK_CHECKPOINT").unwrap());
+    let plugin = PathBuf::from(std::env::var_os("NEMOCHONK_MOCK_PLUGIN").unwrap());
+    let opts = BatchOptions {
+        executable: plugin.display().to_string(),
+        checkpoint: root.display().to_string(),
+        context: 4096,
+        streams: 8,
+        prefill: Some(16),
+        prefill_interleave: 10,
+        interleave_min_rows: 0,
+        lookup: 0,
+        mtp_window: 4096,
+        sink: Some(Arc::new(CaptureSink::default())),
+        environ: Some(os_environ()),
+        ..BatchOptions::default()
+    };
+    #[expect(clippy::result_large_err, reason = "start_with_link requires the unboxed scheduler error type")]
+    let backend = BatchedEngineBackend::start_with_link(opts, move |argv, _, shared: Arc<Shared>| {
+        Ok(PluginServeLineLink::start(&plugin, Some("nemochonk"), argv, shared)?)
+    })
+    .unwrap();
+    let jobs: Vec<_> = [32, 16, 80, 65, 2048, 1049, 300, 40]
+        .into_iter()
+        .enumerate()
+        .map(|(i, rows)| {
+            let mut request = chat(r#", "max_tokens":8"#).unwrap();
+            request.spec = if i % 2 == 0 { 3 } else { 0 };
+            backend.submit(&vec![7; rows], &request, &Dict::new()).unwrap()
+        })
+        .collect();
+    for (i, job) in jobs.into_iter().enumerate() {
+        let mut ids = Vec::new();
+        loop {
+            let event = job.next_event(15.0).unwrap().expect("event");
+            match event.get("event").and_then(Value::as_str) {
+                Some("token") => {
+                    let Some(Value::Int(id)) = event.get("id") else { panic!("{event:?}") };
+                    ids.push(*id);
+                }
+                Some("done") => break,
+                _ => panic!("unexpected event {event:?}"),
+            }
+        }
+        assert_eq!(ids.first(), Some(&1));
+        if i % 2 == 0 {
+            assert!(ids.len() == 8 || ids.last() == Some(&2));
+        } else {
+            assert_eq!(ids, [1, 2]);
+        }
+    }
+    backend.close().unwrap();
+}
+
+#[test]
 fn batch_v1_zero_prefill_selects_the_nano_grid() {
     let mut config = EngineConfig { context: 4096, stop_ids: vec![2], ..EngineConfig::default() };
     let mut check =
@@ -272,6 +360,35 @@ fn batch_v1_zero_prefill_selects_the_nano_grid() {
     check.validate(&mut config, &pyjson::loads(ready).unwrap()).unwrap();
     assert!(check.validate(&mut config, &pyjson::loads(&ready.replace(":16,", ":64,")).unwrap()).is_err());
     assert!(check.validate(&mut config, &pyjson::loads(&ready.replace("262144", "262143")).unwrap()).is_err());
+}
+
+#[test]
+fn batch_v1_checks_all_nano_slots_and_uses_the_native_pass_size() {
+    for n in 2..=8 {
+        for rows in [256, 512] {
+            let mut config = EngineConfig { context: 4096, stop_ids: vec![2], ..EngineConfig::default() };
+            let contexts = vec![4096; n];
+            let mut check = ReadyCheck {
+                streams: n as i64,
+                expected_contexts: contexts.clone(),
+                requested_prefill: Some(16),
+                ..ReadyCheck::default()
+            };
+            let ready = format!(
+                r#"{{"event":"ready","protocol":"batch-v1","streams":{n},"context":4096,"prefill_rows":{rows},"slot_contexts":{contexts:?},"prefill_interleave":true,"prefill_batch":true,"prefill_batch_rows":{rows},"model":{{"arch":"nemochonk","vocab":262144,"eos":2,"layers":72,"hidden":3072}}}}"#
+            );
+            check.validate(&mut config, &pyjson::loads(&ready).unwrap()).unwrap();
+            assert_eq!(check.prefill_rows, Some(rows));
+            assert_eq!(check.prefill_batch_rows, Some(rows));
+            assert!(check.prefill_interleave && check.prefill_batch);
+            assert!(check
+                .validate(&mut config, &pyjson::loads(&ready.replace(&format!("{contexts:?}"), "[4096]")).unwrap())
+                .is_err());
+            assert!(check
+                .validate(&mut config, &pyjson::loads(&ready.replace(&rows.to_string(), "257")).unwrap())
+                .is_err());
+        }
+    }
 }
 
 #[test]
@@ -298,8 +415,15 @@ fn pinned_headers_and_zero_config() {
             assert!(opts.argv.windows(2).any(|w| w == pair), "{:?}", opts.argv);
         }
     }
-    for opts in [["--ctx", "1048577"], ["--streams", "2"], ["--conversation-cache-mib", "131073"]] {
-        assert!(prepare(host(128, 120), &opts).is_err());
+    for (streams, ctx) in [("2", "524288"), ("4", "262144"), ("8", "131072")] {
+        let opts = prepare(host(96, 86), &["--streams", streams]).unwrap();
+        assert!(opts.argv.windows(2).any(|w| w == ["--ctx", ctx]));
+        assert_eq!(opts.argv.iter().filter(|s| s.as_str() == "--streams").count(), 1);
+    }
+    assert!(prepare(host(96, 86), &["--streams", "8", "--ctx", "1048576", "--no-auto-fit"]).is_err());
+    // The shared CLI parser rejects zero before the model-specific checks.
+    for opts in [["--ctx", "1048577"], ["--streams", "9"], ["--conversation-cache-mib", "131073"]] {
+        assert!(prepare(host(128, 120), &opts).is_err(), "{opts:?}");
     }
     assert!(prepare(host(96, 40), &["--no-auto-fit"]).is_err());
     assert!(prepare(host(128, 120), &["--lookup", "7"]).is_err());

@@ -281,15 +281,15 @@ fn hy4_start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Family, Ear
         // Direct crucible-server starts bypass zero_config. Check the final options and current free memory too.
         let meminfo = std::fs::read_to_string("/proc/meminfo").map_err(|e| m.error(&format!("/proc/meminfo: {e}")))?;
         let host = super::nemochonk::host_from_meminfo(&meminfo).map_err(|msg| m.error(&msg))?;
-        let (ctx, reserve) = super::nemochonk::preflight(&ckpt, args, &host).map_err(|msg| m.error(&msg))?;
-        args.set("host_reserve_mib", Arg::Int(reserve));
+        let layout = super::nemochonk::preflight(&ckpt, args, &host).map_err(|msg| m.error(&msg))?;
+        args.set("host_reserve_mib", Arg::Int(layout.reserve));
         if args.get("engine").is_none() {
             args.set("engine", Arg::Str(path_text(build.join("crucible-nemochonk"))));
         }
         if args.str("model_name").unwrap_or_default().is_empty() {
             args.set("model_name", Arg::Str("nemochonk-nano-95b-a7b-preview".into()));
         }
-        args.set("ctx", Arg::Int(ctx));
+        args.set("ctx", Arg::Int(layout.ctx));
         if args.int("conversation_cache_mib").is_none() {
             args.set("conversation_cache_mib", Arg::Int(super::nemochonk::DEFAULT_CACHE_MIB));
         }

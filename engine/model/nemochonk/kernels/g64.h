@@ -195,8 +195,14 @@ static __global__ void __launch_bounds__(linear::kNemoThreads) Q4G64DraftHead(Ma
 
 // Rare tokens are not uniformly distributed among Tekken ranks. Keep
 // the best contextual candidate in each 32-token band outside the prefix.
-static __global__ void __launch_bounds__(linear::kNemoThreads) DraftTailKernel(
+template<bool Batched=false>
+__global__ void __launch_bounds__(linear::kNemoThreads) DraftTailKernel(
     Matrix a,const float* x,float* y,const float* prior,int prefix) {
+  if constexpr (Batched) {
+    x+=blockIdx.y*3072;
+    y+=blockIdx.y*a.n;
+    prior+=blockIdx.y*a.n;
+  }
   const int lane=threadIdx.x&31;
   const unsigned first=prefix+blockIdx.x*linear::kNemoThreads+(threadIdx.x&~31u);
   const float v=prior[first+lane];
@@ -209,10 +215,12 @@ static __global__ void __launch_bounds__(linear::kNemoThreads) DraftTailKernel(
   Dot<1,false,false,3072,false,true>(a,x,y,first+selected);
 }
 
-inline hipError_t DraftTail(Matrix a,const float* x,float* y,const float* prior,int prefix) {
-  if (prefix<0 || prefix>=a.n || (a.n-prefix)%linear::kNemoThreads || a.k!=3072 || a.panel || a.bits!=8)
-    return hipErrorInvalidValue;
-  DraftTailKernel<<<(a.n-prefix)/linear::kNemoThreads,linear::kNemoThreads>>>(a,x,y,prior,prefix);
+inline hipError_t DraftTail(Matrix a,const float* x,float* y,const float* prior,int prefix,int rows=1) {
+  if (prefix<0 || prefix>=a.n || (a.n-prefix)%linear::kNemoThreads || a.k!=3072 || a.panel || a.bits!=8 ||
+      rows<1 || rows>8) return hipErrorInvalidValue;
+  const int blocks=(a.n-prefix)/linear::kNemoThreads;
+  if (rows==1) DraftTailKernel<><<<blocks,linear::kNemoThreads>>>(a,x,y,prior,prefix);
+  else DraftTailKernel<true><<<dim3(blocks,rows),linear::kNemoThreads>>>(a,x,y,prior,prefix);
   return hipGetLastError();
 }
 
@@ -221,8 +229,160 @@ inline hipError_t Draft(Matrix a,const float* x,float* y) {
   return hipGetLastError();
 }
 
+// Reuse an input across two output columns and each weight across all rows.
+// Keep the four FMA chains, scale application and wave reduction from Dot
+// and LowDecode. WMMA would round the operands and change routing decisions.
+// Bits==0 selects one wider Q4_G64 draft column, not the Q4_G32 trunk.
+template<int Bits,int Rows,bool Packed=false>
+__global__ void __launch_bounds__(linear::kNemoThreads) BatchDecode(
+    Matrix a,const float* x,float* y,int rows,int stride,bool round) {
+  constexpr int width=Bits==0 ? 32 : 16, cols=Bits==0 ? 1 : 2;
+  const unsigned row=(blockIdx.x*linear::kWaves+threadIdx.x/32)*cols, lane=threadIdx.x&31;
+  if (row>=unsigned(a.n)) return;
+  const unsigned k=a.k;
+  constexpr int slice=Packed ? 4 : 2, bytes=Packed ? 2 : 4;
+  const auto xr=StreamRsrc(reinterpret_cast<const uint32_t*>(x),rows*k*bytes);
+  float sums[cols][Rows]={};
+#pragma unroll 1
+  for (unsigned j=lane*width;j<k;j+=32*width) {
+    float weight[cols][width],scale[cols];
+#pragma unroll
+    for (int c=0;c<cols;++c) {
+      if constexpr (Bits==0 || Bits==8) {
+        const unsigned col=min(row+c,unsigned(a.n-1));
+        const auto wr=StreamRsrc(reinterpret_cast<const uint32_t*>(a.values),a.n*k/(Bits==0 ? 2 : 1));
+        const unsigned off=Offset(col*k+j,k);
+        const unsigned addr=a.panel ? PanelOffset(col,j) : off/(Bits==0 ? 2 : 1);
+        const auto packed=LoadB128<linear::kCold>(wr,addr,0);
+        scale[c]=format::Expand(a.scales[off/64]);
+#pragma unroll
+        for (int i=0;i<width;++i) weight[c][i]=Signed<Bits==0>(packed[i/(width/4)],i%(width/4));
+      } else {
+        const Block<Bits,Bits!=5> block(a,row+c,j);
+        scale[c]=block.scale;
+#pragma unroll
+        for (int i=0;i<width;++i) weight[c][i]=block.Value(i);
+      }
+    }
+#pragma unroll
+    for (int base=0;base<Rows;base+=slice) {
+      // The descriptor zero-fills missing rows in the final slice.
+      // Do not let the scheduler hoist all 32 rows of input into registers.
+      __builtin_amdgcn_sched_barrier(0);
+      if (base>=rows) continue;
+      float part[cols][slice][4]={};
+#pragma unroll
+      for (int t=0;t<width;t+=16) {
+        U32x4 v[slice][bytes];
+#pragma unroll
+        for (int r=0;r<slice;++r) {
+#pragma unroll
+          for (int h=0;h<bytes;++h) {
+            const unsigned off=Packed ? (j&~511u)+8*(lane+32*h) : j+t+4*h;
+            v[r][h]=LoadB128<0>(xr,((base+r)*k+off)*bytes,0);
+          }
+        }
+        // Issue eight independent loads before their first consumer. Without
+        // this barrier the compiler waits after each individual vector load.
+        __builtin_amdgcn_sched_barrier(0);
+#pragma unroll
+        for (int c=0;c<cols;++c) {
+#pragma unroll
+          for (int r=0;r<slice;++r) {
+#pragma unroll
+            for (int i=0;i<16;++i) {
+              auto& p=part[c][r][i%4];
+              const float value=Packed ? format::Expand(v[r][i/8][i/2%4]>>(i%2*16))
+                                       : __builtin_bit_cast(mx8::Four,v[r][i/4])[i%4];
+              p=fmaf(weight[c][t+i],value,p);
+            }
+          }
+        }
+      }
+#pragma unroll
+      for (int c=0;c<cols;++c) {
+#pragma unroll
+        for (int r=0;r<slice;++r) {
+          const auto& p=part[c][r];
+          sums[c][base+r]=fmaf((p[0]+p[1])+(p[2]+p[3]),scale[c],sums[c][base+r]);
+        }
+      }
+    }
+  }
+#pragma unroll
+  for (int c=0;c<cols;++c) {
+#pragma unroll
+    for (int r=0;r<Rows;++r) {
+      const float v=linear::Sum(sums[c][r]);
+      if (!lane && r<rows && row+c < unsigned(a.n))
+        y[r*stride+row+c]=round ? format::Expand(format::Bfloat(v)) : v;
+    }
+  }
+}
+
+// The wide residual reader already rounded these two inputs to BF16.
+// Lay out each 512-element strip as two contiguous wave loads. The extra
+// pack pays off on the two largest projections, GDP input and readout.
+static __global__ void PackDecode(const float* src,uint32_t* dst,int count) {
+  const int z=(blockIdx.x*blockDim.x+threadIdx.x)*8;
+  if (z>=count) return;
+  const int offset=(z/512)*512+(z%16)*32+(z%512/16)*8;
+  U32x4 values;
+#pragma unroll
+  for (int i=0;i<4;++i)
+    values[i]=format::Bfloat(src[z+2*i])|(uint32_t(format::Bfloat(src[z+2*i+1]))<<16);
+  __builtin_memcpy(dst+offset/2,&values,16);
+}
+
+inline hipError_t ProjectBf(Matrix a,const float* x,float* y,int rows,uint32_t* work,bool round) {
+  if (!work || rows<1 || rows>32 || a.k!=3072 || (a.bits!=4 && a.bits!=8) || a.panel || a.n%32)
+    return hipErrorInvalidValue;
+  PackDecode<<<(rows*a.k+2047)/2048,256>>>(x,work,rows*a.k);
+  auto launch=[&]<int Bits,int R>() {
+    BatchDecode<Bits,R,true><<<a.n/(linear::kWaves*2),linear::kNemoThreads>>>(
+        a,reinterpret_cast<float*>(work),y,rows,a.n,round);
+  };
+  auto run=[&]<int Bits>() {
+    if (rows<=8) launch.template operator()<Bits,8>();
+    else if (rows<=16) launch.template operator()<Bits,16>();
+    else launch.template operator()<Bits,32>();
+  };
+  if (a.bits==4) run.template operator()<4>();
+  else run.template operator()<8>();
+  return hipGetLastError();
+}
+
+template<int Bits>
+inline hipError_t ProjectBatch(Matrix a,const float* x,float* y,int rows,int stride,bool round) {
+  if (rows<1 || rows>(Bits==0 ? 8 : 32) || stride<a.n) return hipErrorInvalidValue;
+  constexpr int block=linear::kWaves*(Bits==0 ? 1 : 2);
+  const int blocks=(a.n+block-1)/block;
+  if (rows<=8) BatchDecode<Bits,8><<<blocks,linear::kNemoThreads>>>(a,x,y,rows,stride,round);
+  else if constexpr (Bits!=0) {
+    if (rows<=16) BatchDecode<Bits,16><<<blocks,linear::kNemoThreads>>>(a,x,y,rows,stride,round);
+    else BatchDecode<Bits,32><<<blocks,linear::kNemoThreads>>>(a,x,y,rows,stride,round);
+  }
+  return hipGetLastError();
+}
+
+inline hipError_t Draft(Matrix a,const float* x,float* y,int rows,int stride) {
+  if (rows<1 || rows>8 || stride<a.n || a.k!=3072 || a.panel) return hipErrorInvalidValue;
+  if (rows==1) return Draft(a,x,y);
+  return ProjectBatch<0>(a,x,y,rows,stride,false);
+}
+
 template<bool Round>
-inline hipError_t Project(Matrix a,const float* x,float* y,int rows,bool prefill=false) {
+inline hipError_t Project(Matrix a,const float* x,float* y,int rows,bool prefill=false,bool batched=false) {
+  // A direct multi-token Target call is a prompt, not a set of independent
+  // decode windows. In particular the KL replay starts with 28 prompt rows.
+  if (batched && rows>4 && rows<=32) {
+    if (a.bits==8) return ProjectBatch<8>(a,x,y,rows,a.n,Round);
+    if (rows>6) {
+      if (a.bits==4) return ProjectBatch<4>(a,x,y,rows,a.n,Round);
+      if (a.bits==5) return ProjectBatch<5>(a,x,y,rows,a.n,Round);
+      if (a.bits==6) return ProjectBatch<6>(a,x,y,rows,a.n,Round);
+    }
+  }
   if (a.bits==4) return ProjectLow<4,Round>(a,x,y,rows,prefill);
   if (a.bits==5) return ProjectLow<5,Round>(a,x,y,rows,prefill);
   if (a.bits==6) return ProjectLow<6,Round>(a,x,y,rows,prefill);

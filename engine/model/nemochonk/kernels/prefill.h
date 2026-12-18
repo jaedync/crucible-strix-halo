@@ -17,11 +17,16 @@ inline int TileBound(int slots) {
 namespace linear {
 // One workgroup, following the device grouping strategy in gpu_expert_groups.h.
 // The permutation can change, but each slot writes directly to its original row.
+template<bool Decode=false>
 static __global__ void __launch_bounds__(512) GroupKernel(
     const int* ids, int slots, int bound, Tile* tasks, int* perm, int* ordinal) {
-  __shared__ int count[kExperts+1], start[kExperts+1], next, groups;
+  __shared__ int count[kExperts+1], start[kExperts+1], next, groups, wide;
   const int t = threadIdx.x;
   count[t] = 0;
+  if constexpr (Decode) {
+    if (t<slots) tasks[t]={};
+    if (!t) wide=0;
+  }
   if (!t) next = groups = count[kExperts] = 0;
   __syncthreads();
   for (int i=t;i<slots;i+=kExperts) {
@@ -33,11 +38,18 @@ static __global__ void __launch_bounds__(512) GroupKernel(
     const int size = count[id];
     if (!size) continue;
     int pos = start[id] = atomicAdd(&next,size);
-    int task = atomicAdd(&groups,(size+15)/16);
-    for (int j=0;j<size;j+=16) tasks[task++] = {id,pos+j,min(size-j,16),j%64 ? 0 : min(size-j,64)};
+    if constexpr (Decode) {
+      // Pack the two queues from opposite ends. Each wide task costs at
+      // least five routes, so its launch needs at most slots/5 blocks in Y.
+      int task = size>4 ? slots-1-atomicAdd(&wide,1) : atomicAdd(&groups,1);
+      tasks[task]={id,pos,size,size};
+    } else {
+      int task = atomicAdd(&groups,(size+15)/16);
+      for (int j=0;j<size;j+=16) tasks[task++] = {id,pos+j,min(size-j,16),j%64 ? 0 : min(size-j,64)};
+    }
   }
   __syncthreads();
-  for (int i=groups+t;i<bound;i+=kExperts) tasks[i] = {};
+  if constexpr (!Decode) for (int i=groups+t;i<bound;i+=kExperts) tasks[i] = {};
   for (int i=t;i<slots;i+=kExperts) {
     int id = unsigned(ids[i])<kExperts ? ids[i] : kExperts;
     perm[start[id]+ordinal[i]] = i;
@@ -159,6 +171,7 @@ inline bool Overlap(const T* a, size_t n, const U* b, size_t m) {
 
 // Reuse the same tile plan for W1 and W2. Allocate TileBound(slots) descriptors
 // and two int[slots] arrays. Out-of-range IDs are padding: both projections write zeros.
+template<bool Decode=false>
 inline hipError_t GroupRoutes(const int* ids, int slots, Tile* tiles, int* perm, int* ordinal,
                               hipStream_t stream) {
   const int bound = TileBound(slots);
@@ -169,7 +182,8 @@ inline hipError_t GroupRoutes(const int* ids, int slots, Tile* tiles, int* perm,
   if (Overlap(ids,slots,perm,slots) || Overlap(ids,slots,ordinal,slots) || Overlap(perm,slots,ordinal,slots) ||
       Overlap(ids,slots,tiles,bound) || Overlap(perm,slots,tiles,bound) || Overlap(ordinal,slots,tiles,bound))
     return hipErrorInvalidValue;
-  linear::GroupKernel<<<1,512,0,stream>>>(ids,slots,bound,tiles,perm,ordinal);
+  if (Decode && slots>320) return hipErrorInvalidValue;
+  linear::GroupKernel<Decode><<<1,512,0,stream>>>(ids,slots,bound,tiles,perm,ordinal);
   return hipGetLastError();
 }
 

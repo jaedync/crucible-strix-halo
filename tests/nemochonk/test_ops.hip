@@ -75,6 +75,33 @@ void CheckWinners() {
   }
 }
 
+void CheckRaggedAttention() {
+  // Two disjoint sequences cross the sparse cutoff in different passes.
+  // With all index scores tied, the earliest 2048 values must win.
+  constexpr int count=6, prefix=kernels::kDsaTopK;
+  gpu::Cache slots[2];
+  fixture::Buffer<gpu::AttentionScratch> scratch(1);
+  fixture::Buffer<float> zero(std::vector<float>(prefix*256)), out(count*4096);
+  std::vector<float> values(count*256);
+  for (int i=0;i<count;++i) std::fill_n(values.data()+i*256,256,float(i+1));
+  fixture::Buffer<float> input(values), past(std::vector<float>(prefix*256,16.f));
+  for (bool sparse : {false,true}) {
+    const int pos=sparse ? prefix : 1;
+    const int split=4;
+    if (!sparse) for (auto& slot:slots) slot.Allocate(prefix+count,true);
+    slots[0].StoreDraft(zero.ptr,past.ptr,zero.ptr,0,pos);
+    gpu::AttentionMap map{};
+    for (int r=0;r<count;++r) map.Add(slots[r>=split],r<split ? pos+r : r-split);
+    gpu::AttendBatch(map,scratch.ptr,zero.ptr,zero.ptr,input.ptr,zero.ptr,zero.ptr,zero.ptr,out.ptr,true);
+    auto y=out.Get();
+    for (int r=0;r<count;++r) {
+      float mean = r>=split ? (r+6)*.5f : sparse ? 16.f : (16.f+(r+1)*(r+2)*.5f)/(r+2);
+      for (int j=0;j<4096;++j)
+        if (!(std::abs(y[r*4096+j]-mean)<1e-5f)) throw std::runtime_error("cross-slot attention");
+    }
+  }
+}
+
 void CheckDraftCache() {
   // Zero queries make the output the causal mean. Values below the E4M3
   // rounding interval distinguish draft BF16 from target storage.
@@ -87,7 +114,7 @@ void CheckDraftCache() {
   gpu::Cache cache;
   cache.Allocate(rows+1,true);
   cache.StoreDraft(zero.ptr,value.ptr,zero.ptr,0,1);
-  cache.Attend(a.ptr,zero.ptr,zero.ptr,value.ptr,zero.ptr,zero.ptr,zero.ptr,out.ptr,1,rows,true,false);
+  cache.Attend(a.ptr,zero.ptr,zero.ptr,value.ptr,zero.ptr,zero.ptr,zero.ptr,out.ptr,1,rows,true,false,false,nullptr);
   auto y = out.Get();
   for (int r=0;r<rows;++r) {
     const float expected = 1.f + r*(r+1)/(256.f*(r+2));
@@ -100,6 +127,7 @@ void CheckDraftCache() {
 int main() {
   CheckWinners();
   CheckDraftCache();
+  CheckRaggedAttention();
   Vectors expected{}, result{}, *gpu = nullptr;
   for (int i=0;i<kWidth;++i) {
     expected.streams[i] = i%2 ? 107.f/512 : 2.f;
