@@ -132,6 +132,51 @@ void CheckDecodeGrids() {
   }
 }
 
+void CheckOutputWide() {
+  std::vector<float> input(4*kWidth*3);
+  for (size_t i=0;i<input.size();++i) input[i]=(int(i%229)-114)*0.0071f;
+  fixture::Buffer<float> ref(input),streams(input),src(input),first(input),second(input),a(input),b(input);
+  fixture::Buffer<uint16_t> gain(std::vector<uint16_t>(kWidth,0x3fc0));
+  fixture::Buffer<unsigned> done(std::vector<unsigned>{0});
+  DecodeProbe shared(kWidth,kInner,5), up(kWidth,kLatent,8);
+  kernels::WideFactors factors{{{.25f,.5f,.75f},{.125f,.25f,.5f},{1.f,.75f,.25f},{.95f,.99f,.91f}}};
+  kernels::WideWrite w{shared.actual.ptr,up.actual.ptr,nullptr,nullptr};
+  for (int i=0;i<16;++i) {
+    const int m=1+(i%4);
+    auto* x=src.ptr+i*32;
+    gpu::ProjectPair<5>(x,shared.Target(),x+128,up.Target(),m);
+    check(kernels::ApplyWide(nullptr,m,ref.ptr,{nullptr,gain.ptr,first.ptr},{nullptr,gain.ptr,second.ptr},w,factors));
+    check(hipMemsetAsync(shared.actual.ptr,0,shared.actual.n*sizeof(float),0));
+    check(hipMemsetAsync(up.actual.ptr,0,up.actual.n*sizeof(float),0));
+    gpu::ProjectWide(x,shared.Target(),x+128,up.Target(),m,
+        {streams.ptr,{nullptr,gain.ptr,a.ptr},{nullptr,gain.ptr,b.ptr},factors,done.ptr});
+    if (streams.Get()!=ref.Get() || a.Get()!=first.Get() || b.Get()!=second.Get() || done.Get()[0])
+      throw std::runtime_error("last-block wide residual differs");
+  }
+}
+
+void CheckDenseAndEmbed() {
+  constexpr int rows=4, n=rows*kWidth;
+  std::vector<float> input(n);
+  std::vector<uint16_t> embed(n);
+  for (int i=0;i<n;++i) embed[i]=kernels::format::Bfloat(input[i]=(i%103-51)*0.015f);
+  fixture::Buffer<float> ref(3*n),streams(3*n),x(input),first(n),actual(n),weights(std::vector<float>{1.f,-.25f,.75f});
+  fixture::Buffer<uint16_t> e(embed),gain(std::vector<uint16_t>(kWidth,0x3fc0));
+  fixture::Buffer<int> ids(std::vector<int>{2,1,3,0});
+  gpu::EmbedRows<<<dim3(kWidth/256,rows),256>>>(ref.ptr,e.ptr,ids.ptr,3);
+  check(kernels::LaunchWideResidual(nullptr,rows,ref.ptr,{weights.ptr,gain.ptr,first.ptr},{},{},true));
+  gpu::EmbedWide<<<rows,256>>>(streams.ptr,e.ptr,ids.ptr,{weights.ptr,gain.ptr,actual.ptr});
+  if (streams.Get()!=ref.Get() || actual.Get()!=first.Get()) throw std::runtime_error("embedding RMS differs");
+  DecodeProbe dense(kDenseWidth,kWidth,5);
+  for (int m=1;m<=rows;++m) {
+    check(kernels::g64::Project<true>(dense.w,x.ptr,dense.expected.ptr,m));
+    kernels::linear::InputKernel<true><<<m*kDenseWidth/256,256>>>(dense.expected.ptr,dense.expected.ptr,m*kDenseWidth,true);
+    gpu::DenseInput(dense.w,x.ptr,dense.actual.ptr,m);
+    auto a=dense.actual.Get(),b=dense.expected.Get();
+    if (!std::equal(a.begin(),a.begin()+m*kDenseWidth,b.begin())) throw std::runtime_error("dense W1 pack differs");
+  }
+}
+
 void CheckDraftNorm() {
   constexpr int m=4, n=m*kWidth;
   std::vector<float> x(n);
@@ -282,6 +327,8 @@ int main() {
   CheckFusedMixture();
   CheckWideDecode();
   CheckDecodeGrids();
+  CheckOutputWide();
+  CheckDenseAndEmbed();
   CheckDraftNorm();
   CheckWinners();
   CheckDraftCache();

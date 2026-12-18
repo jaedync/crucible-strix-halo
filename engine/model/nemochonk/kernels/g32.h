@@ -420,7 +420,7 @@ inline constexpr int kLowCols = Rows == 1 ? 1 :
 // wide batches. Finish one row before the next to bound live FMA chains.
 template <int Bits, int Rows, bool Packed = false, bool Compact = false>
 __device__ __forceinline__ void LowDot(Matrix a, const float* x, float* y, unsigned row, int rows, int stride,
-                                       bool round) {
+                                       bool round, unsigned first = 0) {
   constexpr int cols = kLowCols<Bits, Rows, Packed>, bytes = Packed ? 2 : 4;
   // A mixed grid shares its VGPR allocation with all other paths.
   // Use shorter slices there without changing any FMA dependency.
@@ -479,7 +479,7 @@ __device__ __forceinline__ void LowDot(Matrix a, const float* x, float* y, unsig
 #pragma unroll
   for (int c = 0; c < cols; ++c) {
     const float v = Rows == 1 ? linear::Sum(sums[c][0]) : DecodeRow(sums[c], lane);
-    if (lane < unsigned(rows)) y[lane * stride + row + c] = round ? format::Expand(format::Bfloat(v)) : v;
+    if (lane < unsigned(rows)) y[lane * stride + row - first + c] = round ? format::Expand(format::Bfloat(v)) : v;
   }
 }
 

@@ -53,6 +53,7 @@ struct Scratch {
   uint16_t activation[k::linear::kActivationCount], dense_activation[k::linear::kActivationCount];
   float maxima[kBatchRows*kCandidates];
   int winners[kBatchRows*kCandidates], winner, target[kBatchRows];
+  unsigned output_done;
 };
 
 // The same tree selects a block winner and the final token. Ties use the

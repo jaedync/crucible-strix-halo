@@ -114,6 +114,7 @@ class Network final : public Model {
 #ifdef __HIPCC__
     if (!exact_) {
       HIP_OK(kernels::linear::InitActivationTable(a_->gpu.activation,a_->gpu.dense_activation));
+      HIP_OK(hipMemsetAsync(&a_->gpu.output_done,0,sizeof(unsigned),nullptr));
       // The concatenated GDP input is the largest packed projection.
       static_assert(kernels::kGdpInput>=kDenseWidth);
       static_assert(kernels::dsa_detail::kPanelLimit*sizeof(kernels::dsa_detail::Decoded) <=
@@ -244,7 +245,14 @@ class Network final : public Model {
     Require(m > 0 && m <= PassRows() && pos >= 0 && pos <= cap_-m && rows >= 0 && rows <= std::min(m,Workspace::kLogitRows),
             "invalid target span");
 #ifdef __HIPCC__
-    if (pass_) {
+    if (FuseDecode(m)) {
+      static_assert(kPattern.starts_with("M-"));
+      if (!pass_ && m>1) Buffer::Upload(a_->gpu.tokens,tokens.data(),tokens.size_bytes());
+      const int* ids=pass_ ? DevicePass()->tokens : m>1 ? a_->gpu.tokens : nullptr;
+      const auto& first=plan_.layers[0].first;
+      gpu::EmbedWide<<<m,256>>>(a_->streams,ids ? plan_.embedding : Embedding(tokens[0]),ids,
+                               {first.read,first.norm,a_->x});
+    } else if (pass_) {
       gpu::EmbedRows<<<dim3(kWidth/256,m),256>>>(a_->streams,plan_.embedding,DevicePass()->tokens,3);
     } else if (!exact_ && m>gpu::kMaxVerify) {
       Buffer::Upload(a_->gpu.tokens,tokens.data(),tokens.size_bytes());
@@ -258,14 +266,17 @@ class Network final : public Model {
 #ifdef __HIPCC__
       // The previous writer and both readers use the same three streams.
       // Read the shortcut before this mixer changes the streams.
-      Wide(a_->x,l.first,l.shortcut,m,i);
+      if (!FuseDecode(m) || (i && kPattern[i-1]!='E')) Wide(a_->x,l.first,l.shortcut,m,i);
       if (FuseDecode(m)) {
         const auto* next=l.shortcut.read ? &plan_.layers[i+1].experts : nullptr;
         switch (kPattern[i]) {
           case 'M': DecodeGdp(l.recurrent,m,l.index,next); break;
           case '*': Attention(l.attention,m,pos,l.index,next); break;
-          case '-': Mx(a_->mid,a_->x,l.dense.w1,m); DenseOutput(l.dense,m); break;
-          case 'E': DecodeMixture(l.experts,m); break;
+          case '-':
+            gpu::DenseInput(l.dense.w1.q8,a_->x,a_->mid,m);
+            Mx(a_->update,a_->mid,l.dense.w2,m);
+            break;
+          case 'E': DecodeMixture(l.experts,m,i); break;
         }
         continue;
       }
@@ -402,7 +413,7 @@ class Network final : public Model {
 #ifdef __HIPCC__
   bool FuseDecode(int m) const { return !exact_ && !prefill_ && !fork_.Branched() && m<=gpu::kMaxVerify; }
   void DecodeGdp(const RecurrentWeights&,int,int,const ExpertWeights*);
-  template<int Bits=5> void DecodeMixture(const ExpertWeights&,int);
+  template<int Bits=5> void DecodeMixture(const ExpertWeights&,int,size_t layer=0);
   void DecodeDraft(gpu::DraftSource,int,int,float*);
   void DraftScores(float* logits) {
     HIP_OK(kernels::g64::Draft(plan_.draft_head,a_->feedback,logits));
@@ -729,9 +740,6 @@ class Network final : public Model {
     }
 #endif
     Mx(a_->mid,Prepare(a_->x,m*kWidth),w.w1,m);
-    DenseOutput(w,m);
-  }
-  void DenseOutput(const DenseWeights& w,int m) {
     const int count=m*w.w1.n;
 #ifdef __HIPCC__
     kernels::linear::InputKernel<true><<<count/256,256>>>(a_->mid,a_->gpu.prepared,count,true);

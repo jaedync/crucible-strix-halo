@@ -474,13 +474,13 @@ __device__ __forceinline__ float RoundBf(float x) {
 // A decode row has only eight waves. Issue the independent reads before
 // any in-place writes so the GPU can overlap their memory latency. Keep
 // the same 12 FMAs per thread and the same RMS tree as residual().
-template<bool Two, bool Extra, bool Panel, class Storage, class Store>
+template<bool Two, bool Extra, bool Panel, int Group=0, class Storage, class Store>
 __device__ __forceinline__ void WideBody(Storage* __restrict__ streams, WideRead a, WideRead b,
                                          WideWrite w, WideFactors factors, Store store) {
   constexpr int Threads=256, reads=Two ? 2 : 1, count=kWideWidth/Threads;
-  constexpr int rows=Panel ? 2 : 1;
-  const int tid=threadIdx.x, rank=Panel ? threadIdx.y : 0;
-  const size_t row=(size_t(blockIdx.x)*rows+rank)*kWideWidth;
+  constexpr int rows=Panel ? 2 : Group ? Group : 1;
+  const int tid=threadIdx.x, rank=rows>1 ? threadIdx.y : 0;
+  const size_t row=((Group ? 0 : size_t(blockIdx.x)*rows)+rank)*kWideWidth;
   float mixed[reads][count], norm[reads][count], input[3][count], update[count];
   __shared__ float partial[rows][reads][Threads/32];
   __shared__ uint16_t tile[rows][reads][Panel ? kWideWidth : 1];

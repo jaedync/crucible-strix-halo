@@ -173,4 +173,99 @@ inline void ProjectPair(const float* x,Projection shared,const float* mixture,Pr
     OutputPair<R,Bits><<<waves/k::linear::kWaves,k::linear::kNemoThreads>>>(x,shared,mixture,up);
   });
 }
+
+// One block owns every output of one MX group. W1 retains its per-wave
+// reduction, then one wave per row applies the shared activation in LDS.
+template<int Rows>
+__global__ void __launch_bounds__((1024/k::g64::kLowCols<5,Rows>)) DenseActivated(
+    k::g64::Matrix w,const float* x,float* out) {
+  __shared__ float tile[Rows*32];
+  const unsigned first=blockIdx.x*32;
+  const unsigned col=first+(threadIdx.x/32)*k::g64::kLowCols<5,Rows>;
+  k::g64::LowDot<5,Rows,false,true>(w,x,tile,col,Rows,32,true,first);
+  __syncthreads();
+  const int t=threadIdx.x;
+  if (t<Rows*32)
+    out[(t/32)*kDenseWidth+first+t%32]=k::format::Expand(k::linear::InputValue<true>(tile,t,true));
+}
+
+inline void DenseInput(k::g64::Matrix w,const float* x,float* out,int rows) {
+  DecodeWidth(rows,[&]<int R>() {
+    constexpr int threads=1024/k::g64::kLowCols<5,R>;
+    DenseActivated<R><<<kDenseWidth/32,threads>>>(w,x,out);
+  });
+}
+
+// The first reader consumes three identical embedding streams. It has no
+// previous update or shortcut. The three FMAs still round separately.
+__global__ void EmbedWide(float* streams,const uint16_t* embedding,const int* ids,k::WideRead first) {
+  constexpr int threads=vector_ops::kNormThreads, cols=kWidth/threads;
+  const int t=threadIdx.x, row=blockIdx.x;
+  const auto* src=embedding+(ids ? ids[row]*kWidth : 0);
+  __shared__ float factors[3];
+  if (t<3) factors[t]=RoundBf(k::gdp_detail::sigmoid(first.logits[t]));
+  __syncthreads();
+  float x[cols],sum=0;
+#pragma unroll
+  for (int j=0;j<cols;++j) {
+    const int col=t+j*threads;
+    const float value=UnpackBf(src[col]);
+    float mixed=0;
+#pragma unroll
+    for (int s=0;s<3;++s) {
+      streams[(row*3+s)*kWidth+col]=value;
+      mixed=fmaf(value,factors[s],mixed);
+    }
+    x[j]=RoundBf(mixed);
+    sum=fmaf(x[j],x[j],sum);
+  }
+  const float inv=1.f/sqrtf(vector_ops::Sum(sum)/kWidth+k::gdp_detail::kEps);
+#pragma unroll
+  for (int j=0;j<cols;++j) {
+    const int col=t+j*threads;
+    first.output[row*kWidth+col]=RoundBf(x[j]*inv*UnpackBf(first.norm[col]));
+  }
+}
+
+struct WideFinish {
+  float* streams;
+  k::WideRead first,second;
+  k::WideFactors factors;
+  unsigned* done;
+};
+
+// All projection blocks publish their outputs before announcing arrival.
+// The final block (not necessarily the highest ID) performs the next wide
+// read. Nobody spins or waits for unscheduled work. Arrival order cannot
+// affect the 256-thread RMS tree; each row still owns exactly eight waves.
+template<int Rows>
+__global__ void __launch_bounds__(256*Rows) OutputWide(
+    const float* x,Projection shared,const float* mixture,Projection up,WideFinish finish) {
+  const unsigned tid=threadIdx.x+256*threadIdx.y;
+  unsigned wave=blockIdx.x*(8*Rows)+tid/32;
+  if (!LowRange<Rows,5,true,true>(wave,shared,x)) Q8Range<Rows,false,true>(wave,up,mixture);
+  __shared__ bool last;
+  __threadfence();
+  __syncthreads();
+  if (!tid) {
+    last=__hip_atomic_fetch_add(finish.done,1u,__ATOMIC_ACQ_REL,__HIP_MEMORY_SCOPE_AGENT)==gridDim.x-1;
+    if (last) __hip_atomic_store(finish.done,0u,__ATOMIC_RELAXED,__HIP_MEMORY_SCOPE_AGENT);
+  }
+  __syncthreads();
+  if (!last) return;
+  __atomic_thread_fence(__ATOMIC_ACQUIRE);
+  const k::WideWrite w{shared.y,up.y,nullptr,nullptr};
+  auto store=[](int,float* y,size_t i,float v) { y[i]=v; };
+  if (finish.second.output)
+    k::gdp_detail::WideBody<true,true,false,Rows>(finish.streams,finish.first,finish.second,w,finish.factors,store);
+  else k::gdp_detail::WideBody<false,true,false,Rows>(finish.streams,finish.first,finish.second,w,finish.factors,store);
+}
+
+inline void ProjectWide(const float* x,Projection shared,const float* mixture,Projection up,int rows,WideFinish finish) {
+  DecodeWidth(rows,[&]<int R>() {
+    constexpr int waves=kWidth/k::g64::kLowCols<5,R>+kWidth;
+    static_assert(waves%(8*R)==0);
+    OutputWide<R><<<waves/(8*R),dim3(256,R)>>>(x,shared,mixture,up,finish);
+  });
+}
 }  // namespace crucible::nemochonk::gpu
