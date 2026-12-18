@@ -247,13 +247,13 @@ class Weights {
     };
     // Pack complete rows into the final allocation. The two heads share
     // one BF16 upload per slice, without a second read of the checkpoint.
-    auto append=[&](const std::string& key, kernels::g64::Matrix dst, int first) {
+    auto append=[&](const std::string& key, kernels::g64::Matrix dst, int first, int source_row=0) {
       const auto name=key+".weight", scale=key+".qscale_weight";
-      const int n=schema.at(name).shape[0], k=dst.k;
+      const int n=std::min(dst.n-first,int(schema.at(name).shape[0])-source_row), k=dst.k;
       const int step=int(raw.size()/k/64)*64;
       for (int i=0;i<n;i+=step) {
         const int rows=std::min(n-i,step);
-        const size_t start=size_t(i)*k, count=size_t(rows)*k;
+        const size_t start=size_t(source_row+i)*k, count=size_t(rows)*k;
         read(name,start*2,count*2,raw.data());
         Buffer::Upload(w,raw.data(),count*2);
         if (schema.contains(scale)) {
@@ -271,7 +271,7 @@ class Weights {
           auto* extra=dst.values+size_t(dst.n)*k/2+offset*(dst.bits-4)/8;
           HIP_OK(kernels::g64::PackLow(w,{dst.values+offset/2,dst.scales+offset/32,rows,k,false,dst.bits},bad,extra));
         }
-        if (key=="output" && i<draft_.view.n) {
+        if (key=="output" && !source_row && i<draft_.view.n) {
           const auto d=draft_.view;
           HIP_OK(kernels::g64::Pack<true>(w,{d.values+start/2,d.scales+start/64,std::min(rows,d.n-i),k},bad));
         }
@@ -297,6 +297,15 @@ class Weights {
       if (!t.resident || t.dtype!="BF16" || t.shape.size()!=2 || t.shape[1]%64 ||
           !name.ends_with(".weight") || name=="tok_embeddings.weight") continue;
       const auto key=name.substr(0,name.size()-7);
+      if (key=="output") {
+        constexpr int high=65536;
+        auto& head=grouped_[key];
+        head.Allocate(high,kWidth);
+        head.view.panel=false;
+        append(key,head.view,0);
+        append(key,grouped_["output_tail"].Allocate(kVocab-high,kWidth,6),0,high);
+        continue;
+      }
       const int bits=ProjectionBits(key,t.shape[0],t.shape[1]);
       append(key,grouped_[key].Allocate(t.shape[0],t.shape[1],bits),0);
     }
@@ -466,6 +475,7 @@ struct WeightPlan {
 #ifdef __HIPCC__
     if (!w.Exact()) {
       target_head=w.Q8("output");
+      target_tail=w.Q8("output_tail");
       draft_head=w.DraftHead();
     } else head=View("output");
 #else
@@ -487,7 +497,7 @@ struct WeightPlan {
   BfWeight embedding,embed_norm,hidden_norm,final_norm,shortcut_norm,attention_norm,ffn_norm;
   Lossless head{};
 #ifdef __HIPCC__
-  Quantized target_head{},draft_head{};
+  Quantized target_head{},target_tail{},draft_head{};
 #endif
   Scaled input;
   AttentionWeights draft_attention;

@@ -322,7 +322,8 @@ class Network final : public Model {
         // tail tokens with a rejected row or advance the target sampler.
         Require(logit_rows_>0,"proposal needs a target row");
         const auto* prior=a_->logits+(compacted_ ? 0 : logit_rows_-1)*kVocab;
-        HIP_OK(kernels::g64::DraftTail(plan_.target_head,a_->feedback,a_->gpu.draft_logits,prior,plan_.draft_head.n));
+        HIP_OK(kernels::g64::DraftBands(plan_.target_head,plan_.target_tail,a_->feedback,
+                                         a_->gpu.draft_logits,prior,plan_.draft_head.n,1));
         gpu::Select(&a_->gpu,a_->gpu.draft_logits,a_->gpu.tokens+i,slot_->race,pos+i+1);
         if (i+1<depth) {
           minimum_lead=std::min(DraftLead(),minimum_lead);
@@ -418,7 +419,7 @@ class Network final : public Model {
     if (pass_) return BatchHead(h,m);
     compacted_=false;
     if (!exact_) {
-      HIP_OK(kernels::g64::Project<false>(plan_.target_head,h,a_->logits,m));
+      HIP_OK(kernels::g64::Readout(plan_.target_head,plan_.target_tail,h,a_->logits,m,nullptr));
       gpu::SelectTarget(&a_->gpu,a_->logits,m,selected_.data(),packets_.data(),slot_->race);
       if (slot_->prior.Data()) Buffer::Copy(slot_->prior.Data(),a_->logits+(m-1)*kVocab,kVocab*sizeof(float));
       host_.clear();

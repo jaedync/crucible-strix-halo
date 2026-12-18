@@ -9,6 +9,7 @@ struct Matrix {
   int n, k;
   bool panel = false;
   int bits = 8;
+  int pitch = 0;  // Split vocabulary projections write slices of a full logit row.
 };
 
 // Keep one cache line of nibbles together. A verify wave visits four
@@ -319,7 +320,7 @@ __global__ void __launch_bounds__(linear::kNemoThreads) LowDecode(Matrix a, cons
 #pragma unroll
   for (int c = 0; c < cols; ++c) {
     const float v = Rows == 1 ? linear::Sum(sums[c][0]) : DecodeRow(sums[c], lane);
-    if (lane < Rows) y[lane * a.n + row + c] = Round ? format::Expand(format::Bfloat(v)) : v;
+    if (lane < Rows) y[lane * (a.pitch ? a.pitch : a.n) + row + c] = Round ? format::Expand(format::Bfloat(v)) : v;
   }
 }
 

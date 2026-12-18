@@ -22,8 +22,8 @@ inline void Network::BatchHead(const float* h, int m) {
     return;
   }
   auto* a=&a_->gpu;
-  if (m>6) HIP_OK(kernels::g64::ProjectBf(plan_.target_head,h,Scores(),m,reinterpret_cast<uint32_t*>(a->prepared),false));
-  else HIP_OK(kernels::g64::Project<false>(plan_.target_head,h,Scores(),m,false,true));
+  HIP_OK(kernels::g64::Readout(plan_.target_head,plan_.target_tail,h,Scores(),m,
+                               reinterpret_cast<uint32_t*>(a->prepared)));
   gpu::SelectTarget(a,Scores(),m,selected_.data());
   if (!pass_->sampled) return;
   HIP_OK(hipMemsetAsync(a->packets,0,m*sizeof(Packet),0));
@@ -54,7 +54,8 @@ inline void Network::DraftRows(const gpu::Pass& p,int m) {
     static_assert(sizeof(a_->expert_mid)>=kMaxSlots*kVocab*sizeof(float));
     gpu::GatherRows<<<dim3(kVocab/256,m),256>>>(a_->expert_mid,DevicePass()->prior,kVocab);
     HIP_OK(kernels::g64::Draft(plan_.draft_head,a_->hidden,Scores(),m,kVocab));
-    HIP_OK(kernels::g64::DraftTail(plan_.target_head,a_->hidden,Scores(),a_->expert_mid,plan_.draft_head.n,m));
+    HIP_OK(kernels::g64::DraftBands(plan_.target_head,plan_.target_tail,a_->hidden,Scores(),
+                                    a_->expert_mid,plan_.draft_head.n,m));
   }
   gpu::SelectDraft(&a_->gpu,Scores(),m,DevicePass(),p.sampled);
 }

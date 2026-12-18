@@ -66,6 +66,39 @@ static void WideBf(int bits) {
   }
 }
 
+// The precision boundary must not change the row pitch or expose a
+// neighboring row when the batch ends inside a slice.
+static void SplitHead() {
+  constexpr int k=3072, first=128, high=256, low=384, n=high+low;
+  auto input=Input(32*k);
+  for (auto& v:input) v=format::Expand(format::Bfloat(v));
+  std::vector<uint8_t> codes(n*k);
+  for (auto& v:codes) v=rng();
+  Buffer<uint8_t> w(codes);
+  Buffer<uint16_t> scale(std::vector<uint16_t>(n*k/32,format::Bfloat(.117f)));
+  Buffer<float> x(input), ref(32*n), output(33*n);
+  Buffer<uint32_t> work(32*k/2);
+  g64::Matrix a{w.ptr,scale.ptr,high,k}, b{w.ptr+high*k,scale.ptr+high*k/64,low,k,false,6};
+  for (int r=0;r<32;++r) {
+    NK_CHECK(g64::Project<false>(a,x.ptr+r*k,ref.ptr+r*n,1));
+    NK_CHECK(g64::Project<false>(b,x.ptr+r*k,ref.ptr+r*n+high,1));
+  }
+  auto expected=ref.Get();
+  for (int m=1;m<=32;++m) {
+    NK_CHECK(hipMemset(output.ptr,0xff,output.n*4));
+    NK_CHECK(g64::Readout(a,b,x.ptr,output.ptr,m,work.ptr));
+    Check(output,expected,m*n);
+  }
+  NK_CHECK(hipMemset(output.ptr,0xff,output.n*4));
+  NK_CHECK(g64::DraftBands(a,b,x.ptr,output.ptr,ref.ptr,first,8));
+  auto values=output.Get();
+  for (int r=0;r<8;++r) for (int j=first;j<n;j+=32) {
+    auto start=expected.begin()+r*n+j;
+    int selected=int(std::max_element(start,start+32)-start);
+    for (int i=0;i<32;++i) assert(values[r*n+j+i]==(i==selected ? start[i] : -INFINITY));
+  }
+}
+
 static void DraftHeads() {
   constexpr int k=3072,n=384,prefix=128;
   std::vector<uint8_t> raw(n*k);
@@ -195,6 +228,7 @@ int main() {
   Projection<true>(8,128,3072,true);
   Projection<false>(8,257,3072);
   Projection<true>(5,128,12288);
+  SplitHead();
   WideBf(4);
   WideBf(8);
   DraftHeads();

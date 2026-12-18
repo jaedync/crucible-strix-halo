@@ -258,7 +258,7 @@ __device__ __forceinline__ void Dot(Matrix a,const float* x,float* y,unsigned id
 #pragma unroll
     for (int r=0;r<Rows;++r) {
       const float v=linear::Sum(sums[c][r]);
-      if (!lane) y[r*a.n+row+c]=Round ? format::Expand(format::Bfloat(v)) : v;
+      if (!lane) y[r*(a.pitch ? a.pitch : a.n)+row+c]=Round ? format::Expand(format::Bfloat(v)) : v;
     }
 }
 
@@ -273,13 +273,14 @@ static __global__ void __launch_bounds__(linear::kNemoThreads) Q4G64DraftHead(Ma
 
 // Rare tokens are not uniformly distributed among Tekken ranks. Keep
 // the best contextual candidate in each 32-token band outside the prefix.
-template<bool Batched=false>
+template<bool Batched=false,bool Low=false>
 __global__ void __launch_bounds__(linear::kNemoThreads) DraftTailKernel(
     Matrix a,const float* x,float* y,const float* prior,int prefix) {
   if constexpr (Batched) {
     x+=blockIdx.y*3072;
-    y+=blockIdx.y*a.n;
-    prior+=blockIdx.y*a.n;
+    const int pitch=a.pitch ? a.pitch : a.n;
+    y+=blockIdx.y*pitch;
+    prior+=blockIdx.y*pitch;
   }
   const int lane=threadIdx.x&31;
   const unsigned first=prefix+blockIdx.x*linear::kNemoThreads+(threadIdx.x&~31u);
@@ -290,7 +291,21 @@ __global__ void __launch_bounds__(linear::kNemoThreads) DraftTailKernel(
   const unsigned mask=__ballot(v==peak);
   const int selected=mask ? __ffs(mask)-1 : 0;
   if (lane!=selected) y[first+lane]=-INFINITY;
-  Dot<1,false,false,3072,false,true>(a,x,y,first+selected);
+  if constexpr (!Low) Dot<1,false,false,3072,false,true>(a,x,y,first+selected);
+  else {
+    // Match the four FMA chains in LowDecode for the selected tail ID.
+    float sum=0;
+#pragma unroll 2
+    for (int j=lane*16;j<3072;j+=512) {
+      const Block<6,true> group(a,first+selected,j);
+      float p[4]={};
+#pragma unroll
+      for (int i=0;i<16;++i) p[i%4]=fmaf(group.Value(i),x[j+i],p[i%4]);
+      sum=fmaf((p[0]+p[1])+(p[2]+p[3]),group.scale,sum);
+    }
+    const float score=linear::Sum(sum);
+    if (!lane) y[first+selected]=score;
+  }
 }
 
 inline hipError_t DraftTail(Matrix a,const float* x,float* y,const float* prior,int prefix,int rows=1) {
@@ -498,6 +513,31 @@ inline hipError_t Project(Matrix a,const float* x,float* y,int rows,bool prefill
       else linear::DensePanelKernel<Q8G64Prefill<false>,Round><<<grid,256>>>(
           Q8G64Prefill<false>{a},x,y,rows,a.n,a.k,a.n);
   }
+  return hipGetLastError();
+}
+// Keep the common Tekken ranks in Q8 and use Q6 groups for the remainder.
+// Both parts always score every row. The sampler sees one contiguous vector.
+inline bool HeadShape(Matrix high,Matrix low) {
+  return high.bits==8 && low.bits==6 && !high.panel && !low.panel && high.k==3072 && low.k==3072 &&
+         high.n>0 && low.n>0 && high.n%128==0 && low.n%128==0 && int64_t(high.n)+low.n<=262144;
+}
+inline hipError_t Readout(Matrix high,Matrix low,const float* x,float* y,int rows,uint32_t* work) {
+  if (!HeadShape(high,low) || rows<1 || rows>32) return hipErrorInvalidValue;
+  high.pitch=low.pitch=high.n+low.n;
+  auto part=[&](Matrix a,float* out) {
+    if (rows>4) return ProjectBf(a,x,out,rows,work,false,a.pitch);
+    return Project<false>(a,x,out,rows);
+  };
+  const auto status=part(high,y);
+  return status==hipSuccess ? part(low,y+high.n) : status;
+}
+inline hipError_t DraftBands(Matrix high,Matrix low,const float* x,float* y,const float* prior,int prefix,int rows) {
+  if (!HeadShape(high,low)) return hipErrorInvalidValue;
+  high.pitch=low.pitch=high.n+low.n;
+  const auto status=DraftTail(high,x,y,prior,prefix,rows);
+  if (status!=hipSuccess) return status;
+  DraftTailKernel<true,true><<<dim3(low.n/linear::kNemoThreads,rows),linear::kNemoThreads>>>(
+      low,x,y+high.n,prior+high.n,0);
   return hipGetLastError();
 }
 }  // namespace crucible::nemochonk::kernels::g64
