@@ -264,7 +264,7 @@ class Network final : public Model {
         case 'M': Recurrent(l.recurrent,m,l.index); break;
         case '*': Attention(l.attention,m,pos,l.index); break;
         case '-': Dense(l.dense,m); break;
-        case 'E': Mixture(l.experts,m,false); break;
+        case 'E': Mixture(l.experts,m,false,i>1 && kPattern[i-1]=='M'); break;
       }
 #ifndef __HIPCC__
       Ops::Write(a_->streams,a_->update,l.write,l.retention,m,kWidth);
@@ -486,7 +486,9 @@ class Network final : public Model {
     kernels::WideRead second{};
     if (shortcut.read) second = {shortcut.read,shortcut.norm,a_->shortcut};
     if (!exact_ && i) {
-      if (!pass_ && m>gpu::kMaxVerify)
+      if (m%512==0 && i<kPattern.size() && kPattern[i]=='M')
+        HIP_OK(kernels::ApplyWide<true>(nullptr,m,a_->packed_streams,{r.read,r.norm,y},second,write,wide_[i-1]));
+      else if (!pass_ && m>gpu::kMaxVerify)
         HIP_OK(kernels::ApplyWide(nullptr,m,a_->packed_streams,{r.read,r.norm,y},second,write,wide_[i-1]));
       else HIP_OK(kernels::ApplyWide(nullptr,m,a_->streams,{r.read,r.norm,y},second,write,wide_[i-1]));
     } else if (!exact_ && !pass_ && m>gpu::kMaxVerify)
@@ -504,7 +506,11 @@ class Network final : public Model {
     kernels::GdpRows io{};
     if (!exact_ && m%128==0) {
       auto* packed=reinterpret_cast<uint16_t*>(a_->gpu.prepared);
-      HIP_OK(kernels::g64::ProjectPanel(w.input,a_->x,a_->expert_mid,m,packed,Tiles()));
+      // The first GDP layer reads the embedding without a residual update.
+      if (layer && m%512==0) {
+        packed=reinterpret_cast<uint16_t*>(a_->x);
+        HIP_OK(kernels::g64::ProjectTiles<true>(w.input,packed,a_->expert_mid,m,Tiles()));
+      } else HIP_OK(kernels::g64::ProjectPanel(w.input,a_->x,a_->expert_mid,m,packed,Tiles()));
       HIP_OK(kernels::g64::ProjectLogits(w.logits,packed,a_->routing,m));
       io={a_->expert_mid,a_->routing,a_->heads,kernels::kGdpInput,kernels::kGdpLogits,kernels::kGdpOutput,true};
     } else if (exact_) {
@@ -602,13 +608,16 @@ class Network final : public Model {
     Mx(a_->update,a_->mid,w.w2,m);
 #endif
   }
-  void Mixture(const ExpertWeights& w, int m, bool draft) {
+  void Mixture(const ExpertWeights& w, int m, bool draft, [[maybe_unused]] bool after_gdp=false) {
 #ifdef __HIPCC__
     if (!exact_ && !draft && m%512==0) {
-      // Routing and the latent projection read the same shortcut. Transpose
-      // it only once. Both outputs stay FP32 until expert preparation.
+      // Both projections reuse the shortcut panel from the GDP reader.
+      // After attention the shortcut still needs a separate transpose.
       auto* packed=reinterpret_cast<uint16_t*>(a_->gpu.prepared);
-      HIP_OK((kernels::g64::ProjectPanel<false,false,false>(w.down.q8,a_->shortcut,a_->down,m,packed,Tiles())));
+      if (after_gdp) {
+        packed=reinterpret_cast<uint16_t*>(a_->shortcut);
+        HIP_OK(kernels::g64::ProjectTiles<false>(w.down.q8,packed,a_->down,m,Tiles()));
+      } else HIP_OK((kernels::g64::ProjectPanel<false,false,false>(w.down.q8,a_->shortcut,a_->down,m,packed,Tiles())));
       kernels::g64::Panel3072<false,true><<<dim3(kExperts/128,m/128),256>>>(w.gate.q8,packed,a_->routing,m);
       HIP_OK(hipGetLastError());
     } else

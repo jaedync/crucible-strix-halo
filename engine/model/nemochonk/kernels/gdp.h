@@ -62,7 +62,7 @@ struct WideFactors { float values[4][3]; };
 struct WideRead {
   const float* logits;   // [3]
   const uint16_t* norm;  // [3072], BF16 bits
-  float* output;         // [T,3072]
+  float* output;         // [T,3072], or BF16 panels with ApplyWide<true>
 };
 
 struct WideWrite {
@@ -447,14 +447,16 @@ __device__ __forceinline__ float RoundBf(float x) {
 // A decode row has only eight waves. Issue the independent reads before
 // any in-place writes so the GPU can overlap their memory latency. Keep
 // the same 12 FMAs per thread and the same RMS tree as residual().
-template<bool Two, bool Extra, class Storage>
-__global__ void __launch_bounds__(256) WidePrepared(Storage* __restrict__ streams, WideRead a,
+template<bool Two, bool Extra, bool Panel, class Storage>
+__global__ void __launch_bounds__(Panel ? 512 : 256) WidePrepared(Storage* __restrict__ streams, WideRead a,
                                                      WideRead b, WideWrite w, WideFactors factors) {
   constexpr int Threads=256, reads=Two ? 2 : 1, count=kWideWidth/Threads;
-  const int tid=threadIdx.x;
-  const size_t row=size_t(blockIdx.x)*kWideWidth;
+  constexpr int rows=Panel ? 2 : 1;
+  const int tid=threadIdx.x, rank=Panel ? threadIdx.y : 0;
+  const size_t row=(size_t(blockIdx.x)*rows+rank)*kWideWidth;
   float mixed[reads][count], norm[reads][count], input[3][count], update[count];
-  __shared__ float partial[reads][Threads/32];
+  __shared__ float partial[rows][reads][Threads/32];
+  __shared__ uint16_t tile[rows][reads][Panel ? kWideWidth : 1];
 #pragma unroll
   for (int i=0;i<count;++i) {
     const int col=tid+i*Threads;
@@ -490,18 +492,34 @@ __global__ void __launch_bounds__(256) WidePrepared(Storage* __restrict__ stream
 #pragma unroll
     for (int i=0;i<count;++i) sum=fmaf(mixed[r][i],mixed[r][i],sum);
     sum=residual_sum<true>(sum);
-    if (!(tid%32)) partial[r][tid/32]=sum;
+    if (!(tid%32)) partial[rank][r][tid/32]=sum;
   }
   __syncthreads();
 #pragma unroll
   for (int r=0;r<reads;++r) {
     float sum=0;
 #pragma unroll
-    for (int wave=0;wave<Threads/32;++wave) sum+=partial[r][wave];
+    for (int wave=0;wave<Threads/32;++wave) sum+=partial[rank][r][wave];
     float inv=1.f/sqrtf(sum/kWideWidth+kEps);
 #pragma unroll
-    for (int i=0;i<count;++i)
-      (r ? b : a).output[row+tid+i*Threads]=RoundBf(mixed[r][i]*inv*norm[r][i]);
+    for (int i=0;i<count;++i) {
+      const float value=RoundBf(mixed[r][i]*inv*norm[r][i]);
+      if constexpr (Panel) tile[rank][r][tid+i*Threads]=uint16_t(__float_as_uint(value)>>16);
+      else (r ? b : a).output[row+tid+i*Threads]=value;
+    }
+  }
+  if constexpr (Panel) {
+    // Adjacent lanes write a pair of rows in the 128-row WMMA layout.
+    // The 256 lanes of each row keep the original RMS reduction tree.
+    __syncthreads();
+    constexpr int vectors=kWideWidth/8;
+    for (int i=tid+rank*Threads;i<vectors*rows*reads;i+=rows*Threads) {
+      const int z=i%rows, col=i/rows%vectors, r=i/(vectors*rows);
+      const int index=blockIdx.x*rows+z;
+      const int offset=(index/128*vectors+col)*128+index%128;
+      auto* dst=reinterpret_cast<uint16_t*>((r ? b : a).output);
+      __builtin_memcpy(dst+8*offset,&tile[z][r][8*col],16);
+    }
   }
 }
 
@@ -726,11 +744,13 @@ static __global__ void PrepareWide(const float* a,const float* b,const float* wr
   out->values[3][i]=fmaf(-0.1f,sigmoid(-retention[i]),1.f);
 }
 
-template<class Storage>
+template<bool Panel=false,class Storage>
 inline hipError_t ApplyWide(hipStream_t stream,int rows,Storage* streams,WideRead a,WideRead b,
                             WideWrite w,WideFactors factors) {
+  if (Panel && (rows<=0 || rows%128)) return hipErrorInvalidValue;
+  constexpr int batch=Panel ? 2 : 1;
   auto launch=[&]<bool Two,bool Extra>() {
-    gdp_detail::WidePrepared<Two,Extra><<<rows,256,0,stream>>>(streams,a,b,w,factors);
+    gdp_detail::WidePrepared<Two,Extra,Panel><<<rows/batch,dim3(256,batch),0,stream>>>(streams,a,b,w,factors);
   };
   if (b.output) {
     if (w.extra) launch.template operator()<true,true>();

@@ -331,6 +331,43 @@ void packed_wide(hipStream_t stream) {
   }
 }
 
+void wide_panels(hipStream_t stream) {
+  constexpr int rows=512, width=k::kWideWidth;
+  r::Random random;
+  r::WideFixture x(rows);
+  random.init(x);
+  std::vector<uint16_t> bits(x.streams.size());
+  std::transform(x.streams.begin(),x.streams.end(),bits.begin(),r::bf16);
+  WideGpu ref(x), actual(x);
+  Device<k::WideFactors> factors(1);
+  for (bool two : {false,true}) for (bool extra : {false,true}) {
+    Device<uint16_t> a(bits), b(bits);
+    const auto w=ref.writer(extra);
+    auto second=two ? ref.b() : k::WideRead{};
+    k::PrepareWide<<<1,32,0,stream>>>(ref.a().logits,second.logits,w.logits,w.retention,factors.p);
+    check(hipGetLastError());
+    check(hipStreamSynchronize(stream));
+    const auto f=factors.get()[0];
+    check(k::ApplyWide(stream,rows,a.p,ref.a(),second,w,f));
+    second=two ? actual.b() : k::WideRead{};
+    invalid(k::ApplyWide<true>(stream,rows-1,b.p,actual.a(),second,w,f));
+    check(k::ApplyWide<true>(stream,rows,b.p,actual.a(),second,w,f));
+    check(hipStreamSynchronize(stream));
+    if (a.get()!=b.get()) throw std::runtime_error("packed residual stream changed");
+    auto verify=[](const auto& plain,const auto& panel) {
+      const auto values=plain.get();
+      std::vector<uint16_t> packed(rows*width);
+      check(hipMemcpy(packed.data(),panel.p,packed.size()*2,hipMemcpyDeviceToHost));
+      for (int i=0;i<rows;++i) for (int j=0;j<width;++j) {
+        const int at=i/128*128*width+(j/8*128+i%128)*8+j%8;
+        if (packed[at]!=r::bf16(values[i*width+j])) throw std::runtime_error("wide panel mismatch");
+      }
+    };
+    verify(ref.first,actual.first);
+    if (two) verify(ref.second,actual.second);
+  }
+}
+
 void native_wide(hipStream_t stream) {
   // A single changed channel distinguishes all three stream rounding rules.
   r::WideFixture x(1);
@@ -497,6 +534,7 @@ int main(int argc, char** argv) {
     wide(stream);
     native_wide(stream);
     packed_wide(stream);
+    wide_panels(stream);
     std::printf("PASS GDP R=1..4, 32 windows, T=137 splits, wide reads: max_abs=%.9g bitwise_checks=%zu\n",
                 maximum, exact_values);
     if (bench) benchmark(stream);
