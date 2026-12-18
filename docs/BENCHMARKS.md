@@ -11,6 +11,22 @@ The v0.44.31 DeepSeek 1214 results are in the section below.
 The [four-family sweep](#unified-v04428-sweep) includes concurrent requests. DeepSeek uses one stream and longer inputs.
 Compare rates only for the same prompts, pack, settings and stream count. Some earlier tables cite commits from private development branches.
 
+## Verbatim Copy Sweep v0.46.7
+
+We measured single-stream greedy (`T=0`) verbatim C++ snippet reproduction across all six model families on the 128 GB Radeon 8060S with ROCm 10.2 (`v0.46.7`, `256` output tokens, `0` reasoning tokens, `3`-run medians, strict-quiet server).
+This column shows the upper bound on prompt-copy workloads (`--lookup 7` on five families, DFlash2 on Inkling-2-Mini) alongside the real-world prose and code column in the [README](../README.md).
+
+| Model | Measured pack | Speculative mode | Copy `T=0` median (tok/s) | Trials (tok/s) |
+|---|---|---|---:|---|
+| **Qwen4-35B-A3B** | EXL3 `4.08 HQ` | `--lookup 7` | **310.8** | `310.99 / 310.81 / 310.83` |
+| **Qwen3.8-Flash-Next** | EXL3 `4.05` | `--lookup 7` | **164.8** | `164.18 / 164.82 / 166.70` |
+| **Mistral 5 Nano (NemoChonk)** | Native `4.41` (`MXFP4` + `Q4/Q5/Q6`) | `--lookup 7` (`[THINK][/THINK]` closed) | **155.9** | `155.86 / 154.66 / 155.88` |
+| **Inkling-2-Mini** | EXL3 `4.09 SAGE` | `--dflash` (`Thinking effort level: 0`) | **122.6** | `122.56 / 121.74 / 122.62` |
+| **GLM-5.3-Flash** | EXL3 `91 GB` | `--lookup 7` | **75.9** | `75.79 / 75.93 / 75.89` |
+| **DeepSeek-V4.1-Flash** | EXL3 `1.60` | `--lookup 7` | **57.6** | `57.52 / 57.64 / 57.64` |
+
+With normal short thinking enabled on Mistral 5 Nano, the same copy prompt measured `146.5 tok/s` (`v0.46.7`).
+
 ## DeepSeek-V4.1-Flash v0.44.31
 
 We measured the MIT `tekosML/DeepSeek-V4.1-Flash-1214-EXL3-1.60bpw` checkpoint (commit `4c50e518`) on the 128 GB Radeon 8060S with ROCm 10.2.
