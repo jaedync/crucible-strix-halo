@@ -1,16 +1,17 @@
 # Crucible
 
-A native C++/HIP and Rust EXL3 inference engine for AMD Strix Halo (`gfx1151`).
-It serves OpenAI and Anthropic APIs with exact speculative decoding and a tiered memory/SSD KV cache.
+A native C++/HIP and Rust inference engine for AMD Strix Halo (`gfx1151`), serving OpenAI and Anthropic APIs with exact speculative decoding.
 
-| Model | Pack and memory | Speed (tok/s)<br>Greedy / sampled |
-|---|---|---|
-| **[Qwen4-35B-A3B](docs/QWEN4.md)**<br>MTP-7 | EXL3 **`4.08`**, `5.05 bpw`<br>96 to 128 GB · 1M ctx | `v0.44.28`<br>16K prefill: **4,518**<br>1 stream: **128.0 / 119.5**<br>16 streams: **412.5 / 403.6** |
-| **[Qwen3.8-Flash-Next](docs/QUICKSTART.md)**<br>MTP-7 | EXL3 `3.05`, **`4.05`**, `4.18 bpw`<br>96 to 128 GB · 524K ctx | `v0.44.28`<br>16K prefill: **2,394**<br>1 stream: **76.6 / 74.4**<br>8 streams: **169.9 / 169.9** |
-| **[Inkling-2-Mini](docs/BENCHMARKS.md)**<br>DFlash2 | EXL3 **`4.09`**, `5.10 bpw`<br>96 GB · 128K ctx | `v0.44.28`<br>16K prefill: **1,025**<br>1 stream: **92.1 / 87.6**<br>8 streams: **190.7 / 156.4** |
-| **[GLM-5.3-Flash](docs/GLM5.md)**<br>MTP-3 | EXL3 **`2.60 bpw`** (vision)<br>128 GB · 1M ctx | `v0.44.28`<br>16K prefill: **686**<br>1 stream: **27.1 / 24.5**<br>4 streams: **43.0 / 41.6** |
-| **[DeepSeek-V4.1-Flash](docs/DEEPSEEK_V41_DESIGN.md)**<br>1017, 1214 | EXL3 **`1.68`**, `1.60`, `1.55 bpw` (vision)<br>128 GB UMA + 189 GiB NVMe Engram<br>1M native · 262K live verified | `v0.44.30` (1017)<br>16K prefill: **1,108** (64K: **1,058**)<br>[Approximate above 140 tokens](docs/BENCHMARKS.md#deepseek-v41-flash-v04430)<br>1 stream AR: **21.9 / 20.8**<br>1 stream DSpark 5: **28.5 / 26.3** |
-| **[NemoChonk-Nano-95B-A7B](docs/NEMOCHONK_DESIGN.md)**<br>MTP-3 | Native **`MXFP4`** experts + load-time `Q4/Q5/Q6` trunk (`59.9 GiB`)<br>96 to 128 GB · 1M ctx | `v0.46.3` (`Q4/Q5/Q6`)<br>2K / 16K prefill: **1,969 / 1,785**<br>1 stream MTP-3: **70.2 / 65.7** prose (**66.8 / 81.5** math)<br>1 stream AR: **45.2 / 45.3** prose |
+| Model | Pack (bold = measured) | 16K prefill | 1 stream (tok/s)<br>Greedy / sampled | Multi-stream (tok/s)<br>Greedy / sampled |
+|---|---|---:|---:|---:|
+| **[Qwen4-35B-A3B](docs/QWEN4.md)**<br>MTP-7 · `v0.44.28` | EXL3 **`4.08 HQ`**, `4.5`, `5.05 bpw`<br>96 to 128 GB · 1M ctx | **4,518** | **128.0 / 119.5** | **412.5 / 403.6**<br>16 streams |
+| **[Qwen3.8-Flash-Next](docs/QUICKSTART.md)**<br>MTP-7 · `v0.44.28` | EXL3 `3.05`, **`4.05`**, `4.18 bpw`<br>96 to 128 GB · 524K ctx | **2,394** | **76.6 / 74.4** | **169.9 / 169.9**<br>8 streams |
+| **[Inkling-2-Mini](docs/BENCHMARKS.md)**<br>DFlash2 · `v0.44.28` | EXL3 **`4.09 SAGE`**, `5.10 bpw`<br>96 to 128 GB · 128K ctx | **1,025** | **92.1 / 87.6** | **190.7 / 156.4**<br>8 streams |
+| **[GLM-5.3-Flash](docs/GLM5.md)**<br>MTP-3 · `v0.44.28` | EXL3 **`2.60 bpw`**, `91 GB` (vision)<br>128 GB · 1M ctx | **686** | **27.1 / 24.5** | **43.0 / 41.6**<br>4 streams |
+| **[DeepSeek-V4.1-Flash](docs/DEEPSEEK_V41_DESIGN.md)**<br>DSpark 5 · `v0.44.30`\* | EXL3 **`1.68`**, `1.60`, `1.55 bpw` (vision)<br>128 GB + 189 GiB NVMe · 1M ctx | **1,108** | **28.5 / 26.3** | [Benchmarks](docs/BENCHMARKS.md#deepseek-v41-flash-v04430) |
+| **[NemoChonk-Nano-95B-A7B](docs/NEMOCHONK_DESIGN.md)**<br>MTP-3 · `v0.46.3` | **`4.41 bpw`** (`MXFP4` + `Q4/Q5/Q6`)<br>96 to 128 GB · 1M ctx | **1,785** | **70.2 / 65.7** | 1 stream |
+
+*\* Run `crucible models` for all packs; see [benchmarks](docs/BENCHMARKS.md#deepseek-v41-flash-v04430) (`1017` vs `1214`, NemoChonk math/AR).*
 
 ## Install and serve
 

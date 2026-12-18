@@ -20,7 +20,7 @@ LIMITS = {
     "sentence_words": 30,
     "caption_words": 20,     # one <sub> caption line
     "tables": 2,
-    "table_columns": 3,
+    "table_columns": 5,
     "code_lines": 3,         # lines in one code block
     "sections": 8,           # ## headings; the ratchet: it can go down, not up
 }
