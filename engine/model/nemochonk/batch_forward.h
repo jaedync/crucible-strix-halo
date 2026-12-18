@@ -1,6 +1,26 @@
 #pragma once
 
 namespace crucible::nemochonk {
+// A pass points into the caller's stack. Drafts and interrupted target
+// passes must not leave any rows visible through the engine's logit API.
+class PassScope {
+ public:
+  PassScope(const gpu::Pass*& active,int& rows,const gpu::Pass& pass) : active_(active),rows_(rows) {
+    active_=&pass;
+  }
+  PassScope(const PassScope&)=delete;
+  PassScope& operator=(const PassScope&)=delete;
+  ~PassScope() {
+    active_=nullptr;
+    if (!committed_) rows_=0;
+  }
+  void Publish() { committed_=true; }
+ private:
+  const gpu::Pass*& active_;
+  int& rows_;
+  bool committed_=false;
+};
+
 inline void Network::RunRecurrent(kernels::GdpRows io,kernels::GdpWeights weights,int layer) {
   // The Y coordinate is a sequence, never a row. Each block advances the
   // complete interval for one head, including every tentative GDP state.
@@ -76,7 +96,7 @@ inline void Network::ProposeBatch(std::span<const DecodeRow> rows,gpu::Windows& 
       p.Append(w.input[step],r.pos+step+1,s.race);
     }
     if (!p.count) break;
-    pass_=&p;
+    PassScope scope(pass_,logit_rows_,p);
     Buffer::Upload(DevicePass(),&p,sizeof(p));
     DraftRows(p,p.count);
     int ids[kMaxSlots];
@@ -91,7 +111,6 @@ inline void Network::ProposeBatch(std::span<const DecodeRow> rows,gpu::Windows& 
       w.feedback=a_->hidden+i*kWidth;
       w.input[w.count++]=ids[i];
     }
-    pass_=nullptr;
   }
 }
 
@@ -182,7 +201,7 @@ inline void Network::DecodeBatch(std::span<const DecodeRow> rows,const AcceptRow
       p.Append(w.input[j],r.pos+j,s.race);
     }
   }
-  pass_=&p;
+  PassScope scope(pass_,logit_rows_,p);
   Buffer::Upload(DevicePass(),&p,sizeof(p));
   Target({p.tokens,size_t(p.count)},0,p.count);
   for (size_t i=0;i<rows.size();++i) {
@@ -191,6 +210,6 @@ inline void Network::DecodeBatch(std::span<const DecodeRow> rows,const AcceptRow
     Require(w.kept>0 && w.kept<=w.count,"invalid committed row count");
   }
   CommitBatch(rows,windows);
-  pass_=nullptr;
+  scope.Publish();
 }
 }  // namespace crucible::nemochonk

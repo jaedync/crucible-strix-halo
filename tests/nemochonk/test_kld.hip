@@ -23,6 +23,27 @@ constexpr int prose[]={
     5706,1046,19239,7048,14148,1263,29370,1413,1263,5483,1046,114556,2615,6217,1320,42182,
     12938,1413,6817,1263,6989,6518,1724,3644,11035,7231,1046,4};
 
+// The public session poisons itself after a sampling failure. Check the
+// underlying network separately so an expired batch cannot expose logits.
+static void CheckInterruptedPass(Network& net) {
+  net.Configure(1,false);
+  net.Reset();
+  net.Prefill(math,0,1,true);
+  const int lookup[]={1460};
+  const DecodeRow row{0,1032,int(std::size(math)),0,true,lookup};
+  struct Interrupted {};
+  try {
+    net.DecodeBatch({&row,1},[](int,int,std::span<const int>) -> int { throw Interrupted{}; });
+    throw std::runtime_error("accept callback did not run");
+  } catch (const Interrupted&) {
+    Require(net.LogitRows()==0,"interrupted pass exposed uncommitted logits");
+  }
+  net.Reset();
+  net.Prefill(math,0,1,false);
+  Require(net.LogitRows()==1,"scalar prefill retained a packed pass");
+  net.Synchronize();
+}
+
 struct Example {
   const char* name;
   std::span<const int> prompt;
@@ -121,6 +142,7 @@ int main(int argc, char** argv) {
       std::fflush(stdout);
       if (run_original) for (auto& e:original) Replay(net,e,exact,reference);
       if (run_heldout) for (auto& e:ood) Replay(net,e,exact,held_out);
+      if (run_original) CheckInterruptedPass(net);
     }
     if (run_original) reference.Report("original");
     if (run_heldout) held_out.Report("heldout");
