@@ -504,12 +504,16 @@ class Network final : public Model {
   void Recurrent(const RecurrentWeights& w, int m, int layer) {
 #ifdef __HIPCC__
     kernels::GdpRows io{};
+    const bool compact=!exact_ && layer && m%512==0 && !pass_ && !verifying_;
     if (!exact_ && m%128==0) {
       auto* packed=reinterpret_cast<uint16_t*>(a_->gpu.prepared);
       // The first GDP layer reads the embedding without a residual update.
       if (layer && m%512==0) {
         packed=reinterpret_cast<uint16_t*>(a_->x);
-        HIP_OK(kernels::g64::ProjectTiles<true>(w.input,packed,a_->expert_mid,m,Tiles()));
+        if (compact) {
+          auto* projected=reinterpret_cast<uint16_t*>(a_->expert_mid);
+          HIP_OK(kernels::g64::ProjectGdpTiles(w.input,packed,projected,m,Tiles(),m<=2048));
+        } else HIP_OK(kernels::g64::ProjectTiles<true>(w.input,packed,a_->expert_mid,m,Tiles()));
       } else HIP_OK(kernels::g64::ProjectPanel(w.input,a_->x,a_->expert_mid,m,packed,Tiles()));
       HIP_OK(kernels::g64::ProjectLogits(w.logits,packed,a_->routing,m));
       io={a_->expert_mid,a_->routing,a_->heads,kernels::kGdpInput,kernels::kGdpLogits,kernels::kGdpOutput,true};
@@ -535,6 +539,7 @@ class Network final : public Model {
     if (pass_) RunRecurrent(io,w.params,layer);
     else if (verifying_)
       HIP_OK(kernels::LaunchGdpDecode(nullptr,m,w.params,io,state,gpu::State(slot_->saved.Data(),layer,true)));
+    else if (compact) HIP_OK(kernels::LaunchGdpParallel<true>(nullptr,m,w.params,io,state));
     else if (!exact_ && m>=128) HIP_OK(kernels::LaunchGdpParallel(nullptr,m,w.params,io,state));
     else HIP_OK(kernels::LaunchGdpPrefill(nullptr,m,w.params,io,state));
 #else

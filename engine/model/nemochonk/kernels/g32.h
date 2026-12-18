@@ -139,7 +139,7 @@ __global__ void ExpandTile(LowPrefill<Bits> source, uint16_t* dst, int k) {
 // A wave computes 64 x 64 outputs. Adjacent blocks share weights across
 // 512 rows. Issue the next global reads before WMMA on the current LDS
 // stage. The final, unused prefetch falls outside each buffer descriptor.
-template <int Rows, bool Round, class Output>
+template <int Rows, bool Round, bool Compact=false, class Output>
 __global__ void __launch_bounds__(Rows)
     TileProduct(const uint16_t* __restrict__ x, const uint16_t* __restrict__ w, Output* __restrict__ y, int n,
                 int k, const uint16_t* activation = nullptr) {
@@ -189,7 +189,16 @@ __global__ void __launch_bounds__(Rows)
       }
     }
   }
-  if constexpr (std::is_same_v<Output, uint16_t>) {
+  if constexpr (Compact) {
+    static_assert(Round && std::is_same_v<Output, uint16_t>);
+#pragma unroll
+    for (int i = 0; i < 32; ++i) {
+      const int r = ry * Rows + r0 + 2 * i + (lane >> 4);
+#pragma unroll
+      for (int h = 0; h < 4; ++h)
+        y[r * n + cx * 128 + c0 + h * 16] = format::Bfloat(acc[i / 8][h][i % 8]);
+    }
+  } else if constexpr (std::is_same_v<Output, uint16_t>) {
     // Each half-wave holds one MX group across two WMMA fragments.
     // Write the activated W1 results directly in the W2 panel layout.
     static_assert(Rows == 128 && Round);
@@ -246,8 +255,9 @@ __device__ __forceinline__ U32x4 GdpUnpack(unsigned word, float scale) {
 // Project a 256 x 128 tile without a global BF16 weight buffer. Each
 // thread loads 32 weights for one of two K slices. Both slices stay in
 // LDS while we stream one input slice at a time through the other 16 KiB.
+template<class Output>
 static __global__ void __launch_bounds__(256) GdpProduct(Matrix matrix, const uint16_t* __restrict__ x,
-                                                        float* __restrict__ y) {
+                                                        Output* __restrict__ y) {
   using namespace linear;
   constexpr int k = 3072, n = 18432;
   __shared__ U32x4 a[2][4][128], b[2][4][128];
@@ -319,8 +329,31 @@ static __global__ void __launch_bounds__(256) GdpProduct(Matrix matrix, const ui
     mx8::Four out;
 #pragma unroll
     for (int h = 0; h < 4; ++h) out[h] = GdpRound(acc[i / 8][h][i % 8]);
-    *reinterpret_cast<mx8::Four*>(y + r * n + cx * 128 + c0) = out;
+    auto* dst = y + r * n + cx * 128 + c0;
+    if constexpr (std::is_same_v<Output, uint16_t>) {
+      uint16_t packed[4];
+#pragma unroll
+      for (int h = 0; h < 4; ++h) packed[h] = __float_as_uint(out[h]) >> 16;
+      __builtin_memcpy(dst, packed, sizeof(packed));
+    } else *reinterpret_cast<mx8::Four*>(dst) = out;
   }
+}
+
+// GDP uses the rounded projection only. Keep those BF16 bits through the
+// scan, including when the weight expansion spans several prompt panels.
+inline hipError_t ProjectGdpTiles(Matrix a, const uint16_t* packed, uint16_t* y, int rows,
+                                  uint16_t* tile, bool direct) {
+  if (a.bits != 4 || a.n != 18432 || a.k != 3072 || rows <= 0 || rows % 512) return hipErrorInvalidValue;
+  const int blocks = rows * a.n / (256 * 128);
+  if (direct) {
+    GdpProduct<<<blocks, 256>>>(a, packed, y);
+  } else {
+    ExpandTile<4><<<a.n * a.k / 4096, 256>>>({a}, tile, a.k);
+    const auto status = hipGetLastError();
+    if (status != hipSuccess) return status;
+    TileProduct<256, true, true><<<blocks, 256>>>(packed, tile, y, a.n, a.k);
+  }
+  return hipGetLastError();
 }
 
 template <bool Round>

@@ -111,6 +111,31 @@ void parallel_prefill(hipStream_t stream) {
     compare("parallel state", f.live.matrix.get(), matrix, true);
     compare("parallel history", f.live.history.get(), history, true);
   }
+  // The compact path transports only values already rounded by the projection.
+  std::vector<uint16_t> half;
+  for (auto& value:in.qkv_gate) {
+    half.push_back(k::format::Bfloat(value));
+    value=k::format::Expand(half.back());
+  }
+  f.qkv_gate.upload(in.qkv_gate);
+  Device<uint16_t> compact(half);
+  for (int rows:{8,512,2048}) {
+    auto io=f.rows();
+    io.native=true;
+    f.live.upload(initial);
+    check(k::LaunchGdpPrefill(stream,rows,f.weights(),io,f.live.view()));
+    check(hipStreamSynchronize(stream));
+    auto y=f.out.get(rows*in.output_stride),matrix=f.live.matrix.get(),history=f.live.history.get();
+    f.live.upload(initial);
+    check(hipMemset(f.out.p,0,f.out.count*sizeof(float)));
+    io.qkv_gate=reinterpret_cast<const float*>(compact.p);
+    invalid(k::LaunchGdpParallel<true>(stream,rows-1,f.weights(),io,f.live.view()));
+    check(k::LaunchGdpParallel<true>(stream,rows,f.weights(),io,f.live.view()));
+    check(hipStreamSynchronize(stream));
+    compare("compact output",f.out.get(y.size()),y,true);
+    compare("compact state",f.live.matrix.get(),matrix,true);
+    compare("compact history",f.live.history.get(),history,true);
+  }
 }
 
 void prefill(hipStream_t stream) {

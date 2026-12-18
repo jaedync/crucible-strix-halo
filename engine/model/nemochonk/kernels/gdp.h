@@ -593,6 +593,7 @@ namespace gdp_detail {
 // One block owns each head. Keep the history and the recurrent matrix
 // in registers while the waves prepare eight inputs at a time in LDS.
 constexpr int kScanTile=8;
+template<bool Compact>
 static __global__ void __launch_bounds__(512) FusedScan(int rows, GdpWeights w, GdpRows io, GdpState state) {
   constexpr int channels=kGdpChannels/kGdpHeads, width=kKey*(1+kSteps), tile=kScanTile;
   constexpr int threads=512, step=8, values=2, parts=32/step, dims=4*parts;
@@ -624,20 +625,24 @@ static __global__ void __launch_bounds__(512) FusedScan(int rows, GdpWeights w, 
   uint32_t norm=0;
   if (g>=0 && g<tile) norm=norm_pair(w.o_norm,kGdpOutput,pair);
   float rate=-expf(w.a_log[h]),bias=w.dt_bias[h];
+  auto projected=[&](size_t index) {
+    if constexpr (Compact) return format::Expand(reinterpret_cast<const uint16_t*>(io.qkv_gate)[index]);
+    else return io.qkv_gate[index];
+  };
   float raw[tile], v[tile];
   auto load=[&](int t) {
 #pragma unroll
-    for (int i=0;i<tile;++i) raw[i]=io.qkv_gate[size_t(t+i)*io.qkv_stride+qk];
+    for (int i=0;i<tile;++i) raw[i]=projected(size_t(t+i)*io.qkv_stride+qk);
     if (tid<channels-width) {
 #pragma unroll
-      for (int i=0;i<tile;++i) v[i]=io.qkv_gate[size_t(t+i)*io.qkv_stride+value];
+      for (int i=0;i<tile;++i) v[i]=projected(size_t(t+i)*io.qkv_stride+value);
     }
     if (wave==gateWave-1) {
       const int col=lane%4 ? kGdpHeads+h*kSteps+lane%4-1 : h;
       return make_float2(io.decay_beta[size_t(t+lane/4)*io.logit_stride+col],0.f);
     } else if (g>=0 && g<tile) {
-      const float* gate=io.qkv_gate+size_t(t+g)*io.qkv_stride+kGdpChannels+pair;
-      return make_float2(gate[0],gate[1]);
+      const size_t gate=size_t(t+g)*io.qkv_stride+kGdpChannels+pair;
+      return make_float2(projected(gate),projected(gate+1));
     }
     return make_float2(0.f,0.f);
   };
@@ -735,12 +740,14 @@ static __global__ void __launch_bounds__(512) FusedScan(int rows, GdpWeights w, 
 
 // A full prompt chunk takes one launch. A short tail continues from the
 // same live state, without reading padding or inventing filter inputs.
+template<bool Compact=false>
 inline hipError_t LaunchGdpParallel(hipStream_t stream,int rows,GdpWeights w,GdpRows io,GdpState state) {
   using namespace gdp_detail;
   if (rows<=0 || !io.native || io.key || !valid(w,io,state)) return hipErrorInvalidValue;
+  if (Compact && rows%kScanTile) return hipErrorInvalidValue;
   const int full=rows-rows%kScanTile;
   if (full) {
-    FusedScan<<<kGdpHeads,512,0,stream>>>(full,w,io,state);
+    FusedScan<Compact><<<kGdpHeads,512,0,stream>>>(full,w,io,state);
     auto err=hipGetLastError();
     if (err!=hipSuccess || full==rows) return err;
     io.qkv_gate+=size_t(full)*io.qkv_stride;

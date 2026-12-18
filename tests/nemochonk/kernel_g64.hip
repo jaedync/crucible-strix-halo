@@ -216,6 +216,15 @@ static void CheckGdpPanel() {
   NK_CHECK(hipGetLastError());
   assert(!bad.Get()[0]);
 
+  Buffer<uint16_t> compact(m*n+1);
+  for (bool direct:{true,false}) {
+    NK_CHECK(hipMemset(compact.ptr,0xff,compact.n*sizeof(uint16_t)));
+    NK_CHECK(g64::ProjectGdpTiles(a,packed.ptr,compact.ptr,m,tile.ptr,direct));
+    auto result=compact.Get();
+    for (int i=0;i<m*n;++i) assert((unsigned(result[i])<<16)==__builtin_bit_cast(unsigned,ref[i]));
+    assert(result.back()==0xffff);
+  }
+
   // The 96-column Q8 projection reads the input pack from the Q4 projection.
   g64::Matrix logits{raw.ptr,scales.ptr,96,k};
   Buffer<float> expected(m*96), got(m*96);
