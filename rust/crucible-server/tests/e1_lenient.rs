@@ -1558,13 +1558,32 @@ fn lenient_strict_mode_refuses_any_window() {
 
 #[test]
 fn open_webui_top_level_think_alias() {
-    // Open WebUI 0.14.2 sends top-level "think": false alongside mirostat: 0 and reasoning_effort.
+    // Open WebUI 0.14.2 sends top-level "think": false alongside mirostat: 0 and reasoning_effort: high.
+    // Explicit reasoning_effort takes precedence over leaked think: false so thinking stays enabled.
     check_served(
         r#"{"messages": [{"role": "user", "content": "hello"}], "max_tokens": 16, "seed": 42, "think": false, "mirostat": 0, "reasoning_effort": "high", "stream": true}"#,
         "chat",
         true,
         Expect::Full(
-            r#"{"kind": "chat", "model": "crucible", "max_tokens": 16, "spec": 7, "stream": true, "include_usage": false, "enable_thinking": false, "reasoning_effort": "xhigh", "return_token_ids": false, "prompt": null, "messages": [{"role": "user", "content": "hello", "reasoning_content": ""}], "temperature": 0.0, "top_k": 0, "top_p": 1.0, "min_p": 0.0, "seed": 42, "draft_q": 0.3, "draft_head": "64k", "mtp_prefix": 4096, "draft_adapt": null, "cache_control": "auto", "tools": [], "tool_choice": "auto", "parallel_tool_calls": true, "stop": [], "crucible_metrics": false, "preserve_thinking": null, "thinking_budget": null, "images": [], "top_logprobs": 0, "max_tokens_all": false, "thinking_skipped_by": null, "ablate": false, "constraint": null, "render_tools": null, "effort_word": "high", "rope_clamped_from": 0, "rope_mode": null, "presence_penalty": 0.0, "frequency_penalty": 0.0, "repetition_penalty": 1.0, "penalty_prompt": null, "supplied_sampling": []}"#,
+            r#"{"kind": "chat", "model": "crucible", "max_tokens": 16, "spec": 7, "stream": true, "include_usage": false, "enable_thinking": true, "reasoning_effort": "xhigh", "return_token_ids": false, "prompt": null, "messages": [{"role": "user", "content": "hello", "reasoning_content": ""}], "temperature": 0.0, "top_k": 0, "top_p": 1.0, "min_p": 0.0, "seed": 42, "draft_q": 0.3, "draft_head": "64k", "mtp_prefix": 4096, "draft_adapt": null, "cache_control": "auto", "tools": [], "tool_choice": "auto", "parallel_tool_calls": true, "stop": [], "crucible_metrics": false, "preserve_thinking": null, "thinking_budget": null, "images": [], "top_logprobs": 0, "max_tokens_all": false, "thinking_skipped_by": null, "ablate": false, "constraint": null, "render_tools": null, "effort_word": "high", "rope_clamped_from": 0, "rope_mode": null, "presence_penalty": 0.0, "frequency_penalty": 0.0, "repetition_penalty": 1.0, "penalty_prompt": null, "supplied_sampling": []}"#,
+        ),
+    );
+    // Standalone think: false disables thinking cleanly.
+    check_served(
+        r#"{"messages": [{"role": "user", "content": "hello"}], "max_tokens": 16, "seed": 42, "think": false, "stream": true}"#,
+        "chat",
+        true,
+        Expect::Full(
+            r#"{"kind": "chat", "model": "crucible", "max_tokens": 16, "spec": 7, "stream": true, "include_usage": false, "enable_thinking": false, "reasoning_effort": "xhigh", "return_token_ids": false, "prompt": null, "messages": [{"role": "user", "content": "hello", "reasoning_content": ""}], "temperature": 0.0, "top_k": 0, "top_p": 1.0, "min_p": 0.0, "seed": 42, "draft_q": 0.3, "draft_head": "64k", "mtp_prefix": 4096, "draft_adapt": null, "cache_control": "auto", "tools": [], "tool_choice": "auto", "parallel_tool_calls": true, "stop": [], "crucible_metrics": false, "preserve_thinking": null, "thinking_budget": null, "images": [], "top_logprobs": 0, "max_tokens_all": false, "thinking_skipped_by": null, "ablate": false, "constraint": null, "render_tools": null, "effort_word": null, "rope_clamped_from": 0, "rope_mode": null, "presence_penalty": 0.0, "frequency_penalty": 0.0, "repetition_penalty": 1.0, "penalty_prompt": null, "supplied_sampling": []}"#,
+        ),
+    );
+    // think: false alongside reasoning: {"effort": "high"} also keeps thinking enabled.
+    check_served(
+        r#"{"messages": [{"role": "user", "content": "hello"}], "max_tokens": 16, "seed": 42, "think": false, "reasoning": {"effort": "high"}}"#,
+        "chat",
+        true,
+        Expect::Full(
+            r#"{"kind": "chat", "model": "crucible", "max_tokens": 16, "spec": 7, "stream": false, "include_usage": false, "enable_thinking": true, "reasoning_effort": "xhigh", "return_token_ids": false, "prompt": null, "messages": [{"role": "user", "content": "hello", "reasoning_content": ""}], "temperature": 0.0, "top_k": 0, "top_p": 1.0, "min_p": 0.0, "seed": 42, "draft_q": 0.3, "draft_head": "64k", "mtp_prefix": 4096, "draft_adapt": null, "cache_control": "auto", "tools": [], "tool_choice": "auto", "parallel_tool_calls": true, "stop": [], "crucible_metrics": false, "preserve_thinking": null, "thinking_budget": null, "images": [], "top_logprobs": 0, "max_tokens_all": false, "thinking_skipped_by": null, "ablate": false, "constraint": null, "render_tools": null, "effort_word": "high", "rope_clamped_from": 0, "rope_mode": null, "presence_penalty": 0.0, "frequency_penalty": 0.0, "repetition_penalty": 1.0, "penalty_prompt": null, "supplied_sampling": []}"#,
         ),
     );
     check_served(
@@ -1589,6 +1608,12 @@ fn open_webui_top_level_think_alias() {
     );
     check_served(
         r#"{"messages": [{"role": "user", "content": "hello"}], "max_tokens": 16, "seed": 42, "think": true, "enable_thinking": false}"#,
+        "chat",
+        true,
+        Expect::Err("Conflicting values for enable_thinking.", Some("enable_thinking"), 400),
+    );
+    check_served(
+        r#"{"messages": [{"role": "user", "content": "hello"}], "max_tokens": 16, "seed": 42, "think": false, "enable_thinking": true}"#,
         "chat",
         true,
         Expect::Err("Conflicting values for enable_thinking.", Some("enable_thinking"), 400),

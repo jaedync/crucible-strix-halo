@@ -688,7 +688,11 @@ impl ToolOutput {
                 .ok_or_else(|| malformed("missing function arguments.", "parameter_json"))?;
             let args = pyjson::loads_with(args, strict_json())
                 .map_err(|_| malformed("invalid function arguments.", "parameter_json"))?;
-            json_value(&args, false, 0)?;
+            json_value(&args, false, 0)
+                .map_err(|_| malformed("invalid JSON value or parameter schema.", "parameter_json"))?;
+            if !matches!(args, Value::Dict(_)) {
+                return Err(malformed("function arguments must be a JSON object.", "parameter_json"));
+            }
             if !matches(&args, parameters, parameters, &mut budget)? {
                 if strict {
                     return Err(malformed("the arguments do not match the advertised schema.", "schema_mismatch"));

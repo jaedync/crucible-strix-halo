@@ -245,7 +245,8 @@ The ignored fields do not change the prompt or the sampling: the request is the 
 The server log gets one `crucible_lenient` line for each request that had ignored fields. The line holds the field
 names, never their values.
 The startup log says when the mode is on.
-Use `enable_thinking` or `thinking.type` for Chat. The types `enabled` and `adaptive` turn thinking on. The type `disabled` turns it off.
+Use `enable_thinking`, `think`, or `thinking.type` for Chat. The types `enabled` and `adaptive` turn thinking on. The type `disabled` turns it off.
+`think` accepts a boolean or `"low"`, `"medium"`, `"high"`; when `reasoning_effort` (or `reasoning.effort`) is also set without `enable_thinking`, a leaked `think: false` from Open WebUI does not disable thinking.
 Only `enabled` accepts `thinking.budget_tokens`. It sets `max_thinking_tokens` to an integer from 1 through 262144.
 Chat accepts `thinking` and `reasoning` inside `extra_body`. Conflicting values return HTTP 400.
 A different name, such as `think`, returns HTTP 400.
