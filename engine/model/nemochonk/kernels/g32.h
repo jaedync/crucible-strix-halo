@@ -78,14 +78,16 @@ inline hipError_t PackLow(const uint16_t* src, Matrix a, int* bad, uint8_t* extr
 
 // Sixteen codes use one aligned 64-bit load and, above four bits, a
 // parallel 16- or 32-bit load. Only two codes cross a word boundary.
-template <int Bits, bool Stream = false>
+template <int Bits, bool Stream = false, bool Head = false>
 struct Block {
   using PackedCodePair = unsigned __attribute__((ext_vector_type(2)));
   PackedCodePair lo;
   unsigned hi = 0;
   float scale;
   __device__ __forceinline__ Block(Matrix a, unsigned row, unsigned j) {
-    const unsigned i = LowOffset(row, j, a.k) / 16;
+    // The Q4 screen has ordinary row-major codes and one scale per 64.
+    static_assert(!Head || Bits == 4);
+    const unsigned i = (Head ? row * a.k + j : LowOffset(row, j, a.k)) / 16;
     const auto* extra = a.values + unsigned(a.n * a.k) / 2;
     if constexpr (Stream) {
       // Decode visits each weight once. Keep the cache for shared inputs.
@@ -95,7 +97,7 @@ struct Block {
       lo = reinterpret_cast<const PackedCodePair*>(a.values)[i];
     if constexpr (Bits == 5) hi = reinterpret_cast<const uint16_t*>(extra)[i];
     if constexpr (Bits == 6) hi = reinterpret_cast<const uint32_t*>(extra)[i];
-    scale = format::Expand(a.scales[(row * a.k + j) / 32]);
+    scale = format::Expand(a.scales[(row * a.k + j) / (Head ? 64 : 32)]);
   }
   __device__ __forceinline__ float Value(int t) const {
     const unsigned offset = (t & 7) * Bits;
@@ -418,7 +420,7 @@ inline constexpr int kLowCols = Rows == 1 ? 1 :
 
 // Unpack each weight once per wave. Stage up to four rows at a time for
 // wide batches. Finish one row before the next to bound live FMA chains.
-template <int Bits, int Rows, bool Packed = false, bool Compact = false>
+template <int Bits, int Rows, bool Packed = false, bool Compact = false, bool Head = false>
 __device__ __forceinline__ void LowDot(Matrix a, const float* x, float* y, unsigned row, int rows, int stride,
                                        bool round, unsigned first = 0) {
   constexpr int cols = kLowCols<Bits, Rows, Packed>, bytes = Packed ? 2 : 4;
@@ -435,7 +437,7 @@ __device__ __forceinline__ void LowDot(Matrix a, const float* x, float* y, unsig
     float weight[cols][16], scale[cols];
 #pragma unroll
     for (int c = 0; c < cols; ++c) {
-      const Block<Bits, stream> block(a, row + c, j);
+      const Block<Bits, stream, Head> block(a, row + c, j);
       scale[c] = block.scale;
 #pragma unroll
       for (int i = 0; i < 16; ++i) weight[c][i] = block.Value(i);

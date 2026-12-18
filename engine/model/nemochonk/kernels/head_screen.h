@@ -9,7 +9,7 @@ constexpr int k=3072, vocab=262144, max_rows=8, seeds=256;
 // vocabulary row in the runtime's Q8_G64 and Q6_G32 matrices.
 struct Table {
   uint8_t codes[vocab*k/2];
-  uint16_t scales[vocab*k/32];
+  uint16_t scales[vocab*k/64];
   uint32_t packed[max_rows*k/2];
   float hidden[max_rows*k];  // Unmodified input for a later full-logit request.
   float radius[vocab];
@@ -49,8 +49,8 @@ __global__ void Pack(g64::Matrix src,Table* dst,int first) {
     if (!Safe(scale)) { ee=INFINITY; u=v=0; }
     float peak=fabsf(u)>fabsf(v) ? u : v;
 #pragma unroll
-    for (int d=8;d;d/=2) {
-      const float z=__shfl_xor(peak,d,16);
+    for (int d=16;d;d/=2) {
+      const float z=__shfl_xor(peak,d,32);
       if (fabsf(z)>fabsf(peak) || (fabsf(z)==fabsf(peak) && z<peak)) peak=z;
     }
     auto code=[](float x,float s) {
@@ -61,17 +61,17 @@ __global__ void Pack(g64::Matrix src,Table* dst,int first) {
       const int a=code(u,s),b=code(v,s);
       float xy=a*u+b*v, xx=a*a+b*b;
 #pragma unroll
-      for (int d=8;d;d/=2) {
-        xy+=__shfl_xor(xy,d,16);
-        xx+=__shfl_xor(xx,d,16);
+      for (int d=16;d;d/=2) {
+        xy+=__shfl_xor(xy,d,32);
+        xx+=__shfl_xor(xx,d,32);
       }
       s=xx ? xy/xx : 0;
     }
     s=format::Expand(format::Bfloat(s));
     if (!Safe(s)) { ee=INFINITY; s=0; }
     const int a=code(u,s), b=code(v,s);
-    if (lane%16==0) dst->scales[(id*k+j)/32]=format::Bfloat(s);
-    dst->codes[g64::LowOffset(id,j,k)/2]=(a&15)|((b&15)<<4);
+    if (!lane) dst->scales[(id*k+j)/64]=format::Bfloat(s);
+    dst->codes[(id*k+j)/2]=(a&15)|((b&15)<<4);
     const float x=u-a*s,y=v-b*s;
     ee+=x*x+y*y;
     ww+=u*u+v*v;
@@ -185,13 +185,35 @@ static __global__ void Rescore(g64::Matrix hi,g64::Matrix lo,const float* x,cons
   y[r*vocab+i]=v;
 }
 
+// Reuse activation loads across several vocabulary rows and let each
+// batch row use the same 16-value FMA chains as the full low-bit path.
+template<int Rows>
+__global__ void Coarse(g64::Matrix a,const float* x,float* y,int rows) {
+  constexpr bool packed=Rows>4;
+  const unsigned row=(blockIdx.x*4+threadIdx.x/32)*g64::kLowCols<4,Rows,packed>;
+  g64::LowDot<4,Rows,packed,false,true>(a,x,y,row,rows,vocab,false);
+}
 inline hipError_t Project(g64::Matrix hi,g64::Matrix lo,Table* table,const float* x,float* rough,
                           float* sparse,int rows,double margin) {
   if (!table || !g64::HeadShape(hi,lo) || hi.n+lo.n!=vocab || rows<1 || rows>max_rows)
     return hipErrorInvalidValue;
   g64::Matrix a{table->codes,table->scales,vocab,k,false,4};
-  const auto status=rows<=4 ? g64::ProjectLow<4,false>(a,x,rough,rows,false) :
-      g64::ProjectBf(a,x,rough,rows,table->packed,false);
+  auto launch=[&]<int R>() {
+    constexpr int blocks=vocab/(4*g64::kLowCols<4,R,(R>4)>);
+    if constexpr (R>4) {
+      g64::PackDecode<<<(rows*k+2047)/2048,256>>>(x,table->packed,rows*k);
+      Coarse<R><<<blocks,128>>>(a,reinterpret_cast<float*>(table->packed),rough,rows);
+    } else Coarse<R><<<blocks,128>>>(a,x,rough,rows);
+    return hipGetLastError();
+  };
+  hipError_t status;
+  switch (rows) {
+    case 1: status=g64::Draft(a,x,rough); break;
+    case 2: status=launch.template operator()<2>(); break;
+    case 3: status=launch.template operator()<3>(); break;
+    case 4: status=launch.template operator()<4>(); break;
+    default: status=launch.template operator()<8>(); break;
+  }
   if (status!=hipSuccess) return status;
   Seed<<<dim3(seeds/4,rows),128>>>(hi,lo,x,rough,table);
   Prepare<<<rows,32>>>(x,table);
