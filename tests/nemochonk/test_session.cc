@@ -14,7 +14,7 @@ struct Fake : Model {
   int LogitRows() const { return 0; }
   uint32_t state = 0, saved = 0;
   int end = 0, rollbacks = 0, limit = 0, committed = 0, waits = 0;
-  bool fail_sync = false;
+  bool fail_sync = false, competing = false;
   void Synchronize() override {
     ++waits;
     if (fail_sync) throw Failure(CRUCIBLE_E_DEVICE,"deferred device error");
@@ -34,10 +34,14 @@ struct Fake : Model {
       std::memcpy(data,&state,sizeof(state));
     }
   }
+  void Score(int row, int top) {
+    greedy[row] = top;
+    scores[row*32+top] = 100.f;
+    if (competing) scores[row*32+(top+1)%32] = 99.75f;
+  }
   void Readout() override {
     std::fill(scores.begin(),scores.end(),-100.f);
-    greedy[0] = 3+state%29;
-    scores[greedy[0]] = 100.f;
+    Score(0,3+state%29);
   }
   void Save() override { saved = state; }
   void Rollback(std::span<const int> kept, int pos) override {
@@ -70,10 +74,7 @@ struct Fake : Model {
     int skip = int(ids.size()) - rows;
     for (int token : ids) {
       int top = Next(state,token);
-      if (skip <= 0) {
-        scores[-skip*32 + top] = 100.f;
-        greedy[-skip]=top;
-      }
+      if (skip <= 0) Score(-skip,top);
       --skip;
     }
   }
@@ -248,6 +249,10 @@ void CheckSampling() {
   std::printf("draws=%d accepted=%d TVD=%.8f\n",draws,accepted,tv);
   assert(tv<.006 && accepted>50000 && accepted<95000 && !count[3] && !count[4]);
 }
+template<class F> void Refused(F run) {
+  try { run(); assert(false); }
+  catch (const Failure& e) { assert(e.Status()==CRUCIBLE_E_REFUSED); }
+}
 void CheckOwnership() {
   LoadConfig cfg{"fixture",96,16,0};
   using Engine = NemoEngine<Fake>;
@@ -257,11 +262,20 @@ void CheckOwnership() {
     Engine first(cfg);
     try { Engine other(cfg); assert(false); }
     catch (const Failure& e) { assert(e.Status()==CRUCIBLE_E_BUSY); }
-    SessionConfig bad;
-    bad.slots = 2;
-    try { first.CreateSession(bad); assert(false); }
-    catch (const Failure& e) { assert(e.Status()==CRUCIBLE_E_REFUSED); }
-    auto session = first.CreateSession({});
+    SessionConfig sc;
+    for (int n : {-1,0,9}) {
+      sc.slots = n;
+      Refused([&] { first.CreateSession(sc); });
+    }
+    sc.slots = 2;
+    for (const auto& caps : std::vector<std::vector<int>>{{32},{32,0},{32,64},{97,97},{32,32,32}}) {
+      sc.slot_contexts = caps;
+      Refused([&] { first.CreateSession(sc); });
+    }
+    sc.slots = 8;
+    sc.slot_contexts.assign(sc.slots,64);
+    auto session = first.CreateSession(sc);
+    assert(session->Info().slots == 8 && session->Info().context == 64);
     session.reset();
     try { first.CreateSession({}); assert(false); }
     catch (const Failure& e) { assert(e.Status()==CRUCIBLE_E_BUSY); }
@@ -269,8 +283,409 @@ void CheckOwnership() {
   Engine after_free(cfg);
   assert(after_free.CreateSession({})->Info().context == 96);
 }
+// Each bank has its own checksum. Pack all target rows before sampling any
+// of them, then apply every rollback before the session can retire a slot.
+struct Packed : Fake {
+  struct Bank : Fake {
+    uint32_t prompt = 0;
+    Race race{};
+    int kept = 0;
+  };
+  std::array<Bank,kMaxSlots> banks;
+  std::array<int,kMaxSlots*4> packed{};
+  int selected = -1, slots = 0, batches = 0, restores = 0;
+  bool decoding = false, resume = false;
+  int PassRows() const override { return 2048; }
+  void Configure(int n, bool live) override {
+    assert(!slots && n>=1 && n<=kMaxSlots);
+    slots = n;
+    resume = live;
+    scores.resize(packed.size()*32);
+  }
+  void Select(int index) override {
+    assert(!decoding && index>=0 && index<slots);
+    selected = index;
+  }
+  void SetRace(Race r) override { banks[selected].race = r; }
+  void Reset() override { banks[selected].Reset(); }
+  void Prefill(std::span<const int> ids, int pos, int rows, bool mtp) override {
+    banks[selected].Prefill(ids,pos,rows,mtp);
+  }
+  void Readout() override { banks[selected].Readout(); }
+  void SavePrompt() override {
+    assert(resume);
+    banks[selected].prompt = banks[selected].state;
+  }
+  void FinishTail(std::span<const int> tail, int pos, bool) override {
+    auto& b = banks[selected];
+    assert(!decoding && resume && b.end==pos+int(tail.size()));
+    auto expected = b.prompt;
+    for (int token : tail) Next(expected,token);
+    assert(expected==b.state);
+  }
+  void Transfer(int n, uint8_t* data, bool restore, bool draft) override {
+    restores += restore;
+    banks[selected].Transfer(n,data,restore,draft);
+  }
+  void Synchronize() override { assert(!decoding); Fake::Synchronize(); }
+  std::span<const int> Greedy() const override {
+    if (decoding) return packed;
+    return banks[selected].Greedy();
+  }
+  std::span<const float> Logits(int row) override {
+    return decoding ? Fake::Logits(row) : banks[selected].Logits(row);
+  }
+  void DecodeBatch(std::span<const DecodeRow> rows, const AcceptRows& accept) override {
+    assert(!rows.empty() && rows.size()<=size_t(slots));
+    ++batches;
+    decoding = true;
+    std::vector<std::vector<int>> windows;
+    int offset = 0;
+    for (auto r : rows) {
+      auto& b = banks[r.slot];
+      auto& input = windows.emplace_back(1,r.token);
+      if (r.depth) {
+        assert(r.mtp);
+        auto drafts = b.Propose(r.token,r.pos,r.depth);
+        input.insert(input.end(),drafts.begin(),drafts.end());
+      }
+      b.Save();
+      b.Target(input,r.pos,int(input.size()));
+      for (size_t i=0;i<input.size();++i) {
+        // A mixed batch can lack a device argmax, even for a greedy row.
+        packed[offset] = r.slot%2 ? -2 : b.greedy[i];
+        std::copy_n(b.scores.data()+i*32,32,scores.data()+offset*32);
+        ++offset;
+      }
+    }
+    offset = 0;
+    for (size_t i=0;i<rows.size();++i) {
+      auto& b = banks[rows[i].slot];
+      b.kept = accept(int(i),offset,windows[i]);
+      assert(b.kept>=1 && b.kept<=int(windows[i].size()));
+      offset += int(windows[i].size());
+    }
+    for (size_t i=0;i<rows.size();++i) {
+      auto r = rows[i];
+      auto& b = banks[r.slot];
+      auto kept = std::span(windows[i]).first(b.kept);
+      if (kept.size()!=windows[i].size()) b.Rollback(kept,r.pos);
+      b.Commit(kept,r.pos,r.mtp);
+    }
+    decoding = false;
+  }
+};
+void CheckPacked() {
+  Packed model;
+  NemoSession session(model,2048,true,1,true,4);
+  assert(session.Info().slots==4 && session.Info().pass_rows==512);
+  OpenRequest r;
+  r.ids = {10,11,12};
+  r.spec = 3;
+  r.max_tokens = 5;
+  constexpr int accepted[]{3,0,2,1};
+  for (int i=0;i<4;++i) {
+    r.ids.back() = 12+i;
+    r.seed = i+100;
+    r.temperature = (i==2 ? 1 : 0);
+    r.min_p = .005;
+    session.Open(i+1,r);
+    assert(model.selected==i && model.banks[i].race.temperature==r.temperature);
+    if (i==2) assert(model.banks[i].race.seed==r.seed);
+    model.banks[i].limit = accepted[i];
+  }
+  Refused([&] { session.Open(5,r); });
+  Refused([&] { session.PrefillBatch({1,2,1}); });
+  Refused([&] { session.PrefillBatch({1,2,5}); });
+  Refused([&] { session.Step({1}); });
+  assert(model.banks[0].end==0);
+  auto prefill = session.PrefillBatch({1,2,3,4});
+  assert(prefill.size()==4);
+  Refused([&] { session.VerifyStep({3,4,1,4}); });
+  Refused([&] { session.Step({3,4,5}); });
+  assert(!session.Poisoned() && !model.batches);
+  auto events = session.VerifyStep({1,2,3,4});
+  assert(model.batches==1);
+  size_t event = 0;
+  for (int i=0;i<4;++i) {
+    const auto& b = model.banks[i];
+    assert(b.kept==1+accepted[i] && b.rollbacks==int(i!=0));
+    uint32_t state = 0;
+    for (int id : {10,11,12+i}) Fake::Next(state,id);
+    int next = prefill[i].token;
+    for (int j=0;j<b.kept;++j) {
+      const auto& e = events.at(event++);
+      next = Fake::Next(state,next);
+      assert(e.kind==CRUCIBLE_EVENT_TOKEN && e.request_id==uint64_t(i+1) && e.token==next);
+    }
+    if (i==0) {
+      const auto& done = events.at(event++);
+      assert(done.kind==CRUCIBLE_EVENT_DONE && done.request_id==1 && done.draft_steps==1);
+      assert(done.draft_proposed==3 && done.draft_accepted==3);
+    }
+    assert(state==b.state);
+  }
+  assert(event==events.size());
+  session.Close(2);
+  Refused([&] { session.Close(2); });
+  Refused([&] { session.Open(3,r); });
+  Refused([&] { session.VerifyStep({3,2}); });
+  // Slot zero is free. Resume the longer live state in slot one instead.
+  r.ids = {10,11,13,prefill[1].token,29};
+  const int restores = model.restores;
+  auto reopened = session.Open(2,r).front();
+  assert(reopened.cached_tokens==4 && reopened.slot_generation>prefill[1].slot_generation);
+  assert(model.selected==1 && model.restores==restores);
+  session.PrefillBatch({2});
+  session.Step({4,2,3});
+  session.Close(2);
+  session.Close(4);
+  assert(!session.Poisoned());
+}
+void CheckInterleave() {
+  Packed model;
+  NemoSession session(model,2048,true,0,true,3);
+  OpenRequest r;
+  r.ids = {5};
+  r.spec = 3;
+  r.max_tokens = 2;
+  session.Open(1,r);
+  r.max_tokens = 4;
+  session.Open(2,r);
+  session.PrefillBatch({1,2});
+  r.ids.assign(1025,25);
+  r.max_tokens = 1;
+  session.Open(3,r);
+  int calls = 0;
+  auto part = [&](const Events& ev) {
+    ++calls;
+    if (calls==1) {
+      assert(ev.size()==3 && ev[0].request_id==1 && ev[1].kind==CRUCIBLE_EVENT_DONE);
+    } else assert(ev.size()==size_t(calls==3 ? 2 : 1));
+    assert(ev.back().request_id==2 && (ev.back().kind==CRUCIBLE_EVENT_DONE)==(calls==3));
+  };
+  Refused([&] { session.Prefill(3,{2,3},10,part); });
+  Refused([&] { session.Prefill(3,{2,1},10,{}); });
+  assert(!calls && !model.batches && !model.banks[2].end);
+  assert(session.Prefill(3,{1,2},10,part).empty() && model.banks[2].end==512);
+  assert(session.Prefill(3,{2},10,part).empty() && model.banks[2].end==1024);
+  assert(session.Prefill(3,{2},10,part).back().kind==CRUCIBLE_EVENT_DONE);
+  assert(calls==3 && model.batches==3 && model.banks[2].end==1025);
+}
+void CheckBoundedClose() {
+  struct Replay : Packed {
+    bool NeedsRebase() const override { return true; }
+    void FinishTail(std::span<const int> tail,int pos,bool) override {
+      auto& b=banks[selected];
+      b.state=b.prompt;
+      b.end=pos;
+      b.Prefill(tail,pos,0,true);
+    }
+  } model;
+  NemoSession session(model,2048,true,0,true,2);
+  OpenRequest r;
+  r.default_stop=false;
+  r.ids={1,2,3};
+  r.max_tokens=1024;
+  session.Open(1,r);
+  r.ids[1]=7;
+  session.Open(2,r);
+  r.ids[1]=2;
+  r.ids.push_back(session.PrefillBatch({1,2})[0].token);
+  for (int i=0;i<600;++i) r.ids.push_back(session.Step({1})[0].token);
+  session.Close(1);
+  const size_t saved=3+session.Info().pass_rows;
+  assert(model.banks[0].end==int(saved));
+  assert(session.Open(3,r).front().cached_tokens==saved);
+  uint32_t state=0;
+  int next=0;
+  for (int token:r.ids) next=Fake::Next(state,token);
+  assert(session.PrefillBatch({3})[0].token==next);
+  assert(session.Step({2})[0].completion_tokens==2);
+  session.Close(2);
+  session.Close(3);
+}
+void CheckLiveChoice() {
+  Packed model;
+  NemoSession session(model,128,true,0,true,3);
+  OpenRequest r;
+  r.max_tokens = 1;
+  r.ids = {7,8};
+  session.Open(1,r);
+  r.ids.push_back(9);
+  session.Open(2,r);
+  r.ids.push_back(10);
+  r.tenant[0] = 1;
+  session.Open(3,r);
+  session.PrefillBatch({1,2,3});
+  r.ids.push_back(11);
+  r.tenant[0] = 0;
+  assert(session.Open(4,r).front().cached_tokens==3 && model.selected==1);
+  // Slot one is now busy. Do not reuse its state or another tenant's.
+  assert(session.Open(5,r).front().cached_tokens==2 && model.selected==0);
+  r.tenant[0] = 1;
+  assert(session.Open(6,r).front().cached_tokens==4 && model.selected==2);
+  assert(!model.restores);
+  auto events = session.PrefillBatch({6,5,4});
+  assert(events.size()==6 && events[0].token==events[2].token && events[2].token==events[4].token);
+}
+void CheckSharedCache() {
+  struct Large : Packed {
+    size_t SnapshotBytes(int, bool) const override { return 400*1024; }
+  } model;
+  NemoSession session(model,1024,true,1,false,3);
+  OpenRequest r;
+  r.ids={17,18,19};
+  r.shared_prefix_tokens=2;
+  r.max_tokens=5;
+  session.Open(1,r);
+  session.PrefillBatch({1});
+  // A second slot branches from a checkpoint while the producer decodes.
+  r.ids.back()=20;
+  assert(session.Open(2,r).front().cached_tokens==2 && model.restores==1);
+  session.PrefillBatch({2});
+  r.tenant[0]=1;
+  assert(!session.Open(3,r).front().cached_tokens);
+  session.Close(3);
+  r.tenant[0]=0;
+  r.ids.back()=19;
+  assert(session.Open(3,r).front().cached_tokens==2);  // slot 1's full prompt was LRU
+  session.PrefillBatch({3});
+  auto events = session.Step({3,2,1});
+  assert(events.size()==3 && events[0].token==events[2].token);
+  session.Close(3);
+  session.Close(2);
+  session.Close(1);
+  r.cache_control="bypass";
+  assert(!session.Open(3,r).front().cached_tokens);
+  session.PrefillBatch({3});
+  session.Close(3);
+  r.cache_control="auto";
+  assert(session.Open(1,r).front().cached_tokens==3);
+  session.Close(1);
+}
+// Compare every packed token and logprob to an uncached scalar AR run.
+// A close discards only the unread suffix of that client's reference.
+Events Scalar(const OpenRequest& r) {
+  Fake model;
+  model.competing = true;
+  NemoSession session(model,128,true);
+  session.Open(1,r);
+  Events expected = session.PrefillBatch({1});
+  while (expected.back().kind!=CRUCIBLE_EVENT_DONE) {
+    auto step = session.Step({1});
+    expected.insert(expected.end(),step.begin(),step.end());
+  }
+  return expected;
+}
+void FuzzPacked() {
+  Packed model;
+  for (auto& b : model.banks) b.competing = true;
+  NemoSession session(model,128,true,1,true,kMaxSlots);
+  struct Client {
+    Events expected;
+    uint64_t generation = 0;
+    size_t cursor = 0;
+    bool active = false;
+  };
+  std::array<Client,kMaxSlots> clients;
+  int finished = 0, cancelled = 0, hits = 0;
+  auto check = [&](const std::vector<uint64_t>& ids, const Events& events) {
+    size_t offset = 0;
+    for (auto id : ids) {
+      auto& c = clients[id-1];
+      assert(offset<events.size() && events[offset].request_id==id);
+      while (offset<events.size() && events[offset].request_id==id) {
+        const auto& e = events[offset++];
+        const auto& ref = c.expected.at(c.cursor++);
+        assert(c.active && e.slot_generation==c.generation && e.kind==ref.kind);
+        assert(e.completion_tokens==ref.completion_tokens && e.stopped==ref.stopped && e.token==ref.token);
+        assert(e.logprobs.size()==ref.logprobs.size());
+        for (size_t i=0;i<e.logprobs.size();++i) {
+          assert(e.logprobs[i].id==ref.logprobs[i].id && e.logprobs[i].logprob==ref.logprobs[i].logprob);
+        }
+        if (e.kind==CRUCIBLE_EVENT_DONE) {
+          assert(e.draft_proposed>=e.draft_accepted && c.cursor==c.expected.size());
+          c.active = false;
+          ++finished;
+        }
+      }
+    }
+    assert(offset==events.size());
+  };
+  std::mt19937 rng(2408);
+  for (int trial=0;trial<384;++trial) {
+    std::vector<uint64_t> pending, active;
+    for (size_t i=0;i<clients.size();++i) {
+      auto& c = clients[i];
+      if (c.active) continue;
+      OpenRequest r;
+      r.ids = {12,13,14,int(rng()%32)};
+      r.cache_prefix_tokens = 3;
+      r.tenant[0] = rng()%2;
+      if (rng()%5==0) r.cache_control = rng()%2 ? "refresh" : "bypass";
+      r.max_tokens = rng()%18;
+      r.spec = rng()%4;
+      r.stop_ids = {6,12};
+      r.seed = rng();
+      r.temperature = rng()%2 ? .7 : 0;
+      r.min_p = .005;
+      r.top_logprobs = 2;
+      if (rng()%4==0) r.presence_penalty = .5;
+      if (rng()%3==0) {
+        r.phases.in_thinking = true;
+        r.phases.think_end_id = 10;
+        r.phases.output_sampling = crucible::sampling::Options{1,0,1,.005,rng()};
+      }
+      c.expected = Scalar(r);
+      const auto opened = session.Open(i+1,r).front();
+      assert(opened.slot_generation>c.generation && opened.cached_tokens<=r.ids.size());
+      if (r.cache_control!="auto") assert(!opened.cached_tokens);
+      hits += opened.cached_tokens>0;
+      c.generation = opened.slot_generation;
+      c.cursor = 0;
+      c.active = true;
+      pending.push_back(i+1);
+    }
+    std::shuffle(pending.begin(),pending.end(),rng);
+    if (!pending.empty()) check(pending,session.PrefillBatch(pending));
+    for (size_t i=0;i<clients.size();++i) {
+      if (!clients[i].active) continue;
+      if (rng()%17==0) {
+        session.Close(i+1);
+        clients[i].active = false;
+        ++cancelled;
+      } else active.push_back(i+1);
+    }
+    if (active.empty()) continue;
+    for (auto& b : model.banks) {
+      b.limit = rng()%4;
+      b.draft_limit = 1+rng()%3;
+    }
+    std::shuffle(active.begin(),active.end(),rng);
+    if (rng()%3==0) active.resize(1+rng()%active.size());
+    check(active,rng()%4 ? session.VerifyStep(active) : session.Step(active));
+  }
+  for (size_t i=0;i<clients.size();++i) if (clients[i].active) session.Close(i+1);
+  assert(finished>200 && cancelled>50 && hits>200 && !session.Poisoned());
+}
 int main() {
+  // Batched proposals are optional. A near tie must not buy a target
+  // row merely to find out that the next draft token is uncertain.
+  assert(PlanDraft(0,1.99f)==DraftAction::Discard);
+  assert(PlanDraft(0,2.f)==DraftAction::Last);
+  assert(PlanDraft(0,3.f)==DraftAction::Continue);
+  assert(PlanDraft(1,2.99f)==DraftAction::Discard);
+  assert(PlanDraft(1,3.f)==DraftAction::Continue);
+  assert(PlanDraft(2,3.99f)==DraftAction::Discard);
+  assert(PlanDraft(2,4.f)==DraftAction::Last);
   CheckOwnership();
+  CheckPacked();
+  FuzzPacked();
+  CheckInterleave();
+  CheckBoundedClose();
+  CheckLiveChoice();
+  CheckSharedCache();
   CheckCache();
   CheckBoundedCache();
   CheckSampling();
@@ -342,4 +757,7 @@ int main() {
   assert(FitsNano(need, need+(8ULL<<30), 8192));
   assert(!FitsNano(need, need+(8ULL<<30)-1, 8192));
   assert(!FitsNano(need, 42, 8192));
+  assert(FitsSession(need, 2048, need+(10240ULL<<20), need, 8192));
+  assert(!FitsSession(need, 2048, need+(10240ULL<<20), need-1, 8192));
+  assert(!FitsSession(need, 2048, need+(10240ULL<<20)-1, need, 8192));
 }

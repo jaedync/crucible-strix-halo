@@ -520,18 +520,21 @@ pub fn prepare_serve_full(
 
     // 4. 96 GB / 128 GB Strix Halo UMA auto-fit for omitted layout flags (inserted before `--` at index 1).
     if is_nemochonk {
-        // The Nano Preview plugin has one fixed layout. Disabling auto-fit does not bypass admission.
-        let (ctx, _) = super::nemochonk::preflight(&ckpt, &parsed, host)?;
+        // Disabling auto-fit does not bypass admission.
+        let plan = super::nemochonk::preflight(&ckpt, &parsed, host)?;
         if !flags.no_auto_fit {
             let mut layout = Vec::new();
             let cache = super::nemochonk::DEFAULT_CACHE_MIB;
-            for (dest, value) in [("ctx", ctx), ("streams", 1), ("conversation_cache_mib", cache)] {
+            for (dest, value) in [("ctx", plan.ctx), ("streams", plan.streams), ("conversation_cache_mib", cache)] {
                 if parsed.get(dest).is_none() {
                     layout.extend([format!("--{}", dest.replace('_', "-")), value.to_string()]);
                 }
             }
             out.splice(1..1, layout);
-            notes.push(format!("crucible: NemoChonk Nano Preview, one slot, {ctx} positions, {} resident bytes before reserve", super::nemochonk::resident_bytes(ctx)?));
+            notes.push(format!(
+                "crucible: NemoChonk Nano Preview, {} x {} positions, {} resident bytes before cache and reserve",
+                plan.streams, plan.ctx, plan.device
+            ));
         }
     } else if !flags.no_auto_fit && !flags.serial {
         // The native parser resolves abbreviations, repeated flags and Python integer syntax.
@@ -2195,7 +2198,7 @@ mod tests {
         .unwrap();
         assert_eq!(chosen.as_ref().map(|(a, _)| a.as_str()), Some("qwen4"));
         assert_eq!(chosen.as_ref().map(|(_, p)| p.as_path()), Some(cache_dir.join("fake-snap").as_path()));
-        assert_eq!(pulled.as_deref(), Some("ProCreations/Qwen4-35B-A3B-EXL3-4.5bpw"));
+        assert_eq!(pulled.as_deref(), Some("heni86/Qwen4-35B-A3B-exl3-4.0bpw-hq"));
         let txt = String::from_utf8(out).unwrap();
         assert!(txt.contains("crucible serve qwen4") && txt.contains("73 C NVMe thermal pause"), "{txt}");
 

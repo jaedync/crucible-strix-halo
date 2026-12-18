@@ -461,6 +461,10 @@ engine/model/nemochonk/weights.h	engine/model/nemochonk/weights.h	model/nemochon
 engine/model/nemochonk/ops.h	engine/model/nemochonk/ops.h	model/nemochonk	Wide residual, normalization, router and activation operations.	Tests: tests/nemochonk/.
 engine/model/nemochonk/model.h	engine/model/nemochonk/model.h	model/nemochonk	Forward and speculative state interface.	Tests: tests/nemochonk/.
 engine/model/nemochonk/forward.h	engine/model/nemochonk/forward.h	model/nemochonk	Shared text and MTP forward schedule.	Tests: tests/nemochonk/.
+engine/model/nemochonk/batch_forward.h	engine/model/nemochonk/batch_forward.h	model/nemochonk	Batched draft, verification and commit across slots.	Tests: tests/nemochonk/.
+engine/model/nemochonk/batch_pass.h	engine/model/nemochonk/batch_pass.h	model/nemochonk	Row maps for packed decode and draft selection.	Tests: tests/nemochonk/.
+engine/model/nemochonk/batch_attention.h	engine/model/nemochonk/batch_attention.h	model/nemochonk	Per-row causal attention over independent KV caches.	Tests: tests/nemochonk/.
+engine/model/nemochonk/kernels/batch_decode.h	engine/model/nemochonk/kernels/batch_decode.h	model/nemochonk/kernels	Grouped expert decode for up to 32 rows.	Tests: tests/nemochonk/kernel_batch_decode.hip.
 engine/model/nemochonk/gpu_forward.h	engine/model/nemochonk/gpu_forward.h	model/nemochonk	GPU workspace, Huffman/MXFP8/MXFP4 dispatch, argmax, and DSA cache adapter.	Tests: tests/nemochonk/.
 engine/model/nemochonk/linear.h	engine/model/nemochonk/linear.h	model/nemochonk	CPU projection reference and HIP interface.	Tests: tests/nemochonk/.
 engine/model/nemochonk/linear.hip	engine/model/nemochonk/linear.hip	model/nemochonk	Wave32 dense and routed projections.	Tests: tests/nemochonk/.

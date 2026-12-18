@@ -413,7 +413,7 @@ fn pass_rows(op: &str, specs: &[i64], packed_rows: &str, streams: i64) -> (Vec<i
         s.batch.active.insert(id as u64, live(job.clone()));
         tokens.insert(id as u64, vec![1]);
     }
-    s.batch.count_rounds(&tokens, op).expect("count_rounds");
+    s.batch.count_rounds(&tokens, op, None).expect("count_rounds");
     let set = |key: &str| {
         let mut values: Vec<i64> = jobs.iter().map(|j| int_of(j.turn_get(key).as_ref()).expect(key)).collect();
         values.sort();
@@ -440,7 +440,7 @@ fn test_a_decoder_with_one_token_left_is_not_speculative() {
         s.batch.active.insert(id as u64, live(job.clone()));
     }
     let tokens: IndexMap<u64, Vec<i64>> = [(0, vec![1]), (1, vec![2])].into_iter().collect();
-    s.batch.count_rounds(&tokens, "verify_step").expect("count_rounds");
+    s.batch.count_rounds(&tokens, "verify_step", None).expect("count_rounds");
     assert_eq!(int_of(jobs[0].turn_get("pass_rows").as_ref()), Some(1 + 6));
 }
 
@@ -449,7 +449,7 @@ fn test_a_payload_without_spec_still_counts_one_row_each() {
     let mut s = scripted();
     let entry = job("{}");
     s.batch.active.insert(0, live(entry.clone()));
-    s.batch.count_rounds(&[(0, vec![1])].into_iter().collect(), "verify_step").expect("count_rounds");
+    s.batch.count_rounds(&[(0, vec![1])].into_iter().collect(), "verify_step", None).expect("count_rounds");
     assert_eq!(int_of(entry.turn_get("pass_rows").as_ref()), Some(1));
 }
 

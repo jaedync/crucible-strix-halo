@@ -593,6 +593,7 @@ impl Batch {
         &self,
         tokens: &IndexMap<u64, Vec<i64>>,
         op: &str,
+        reported_rows: Option<&Value>,
     ) -> SchedResult<Vec<(u64, Arc<SchedJob>)>> {
         let asked: i64 = tokens
             .keys()
@@ -601,7 +602,16 @@ impl Batch {
                 _ => 1,
             })
             .sum();
-        let rows = pass_row_cap(&self.packed_rows, tokens.len() as i64, self.streams).min(asked);
+        // Nano verifies drafts even at eight decoders. Rejected drafts use rows but emit no tokens.
+        let rows = if reported_rows.is_some() && self.shared.config().model.arch == "nemochonk" {
+            let emitted = tokens.values().map(|seen| seen.len() as i64).sum::<i64>();
+            match int_of(reported_rows) {
+                Some(rows) if (emitted..=asked).contains(&rows) => rows,
+                _ => return protocol("The engine returned an invalid decode row count."),
+            }
+        } else {
+            pass_row_cap(&self.packed_rows, tokens.len() as i64, self.streams).min(asked)
+        };
         let mut stepped = Vec::new();
         for (id, seen) in tokens {
             let job = &self.entry(*id)?.job;
@@ -870,7 +880,7 @@ impl Batch {
                     return protocol("The engine returned an unexpected decode pass boundary.");
                 }
                 self.check_complete("verify_step", &decoders, &part_tokens, &part_finished, &part_dead)?;
-                let stepped = self.count_rounds(&part_tokens, "verify_step")?;
+                let stepped = self.count_rounds(&part_tokens, "verify_step", event.get("pass_rows"))?;
                 self.publish(part.drain(..), &part_finished, &part_dead)?;
                 self.decode_lines(&stepped, &part_finished, &part_dead);
                 let end = self.now();
@@ -1008,7 +1018,11 @@ impl Batch {
             return protocol("The engine omitted a sequence lease.");
         }
         self.check_complete(op, &selected, &tokens, &finished, &dead)?;
-        let stepped = if STEP_OPS.contains(&op) { self.count_rounds(&tokens, op)? } else { Vec::new() };
+        let stepped = if STEP_OPS.contains(&op) {
+            self.count_rounds(&tokens, op, boundary.get("pass_rows"))?
+        } else {
+            Vec::new()
+        };
         if op == "close" && !events.is_empty() {
             return protocol("The engine returned output after cancellation.");
         }
@@ -1844,7 +1858,12 @@ impl Batch {
         if self.prefill_interleave == 0 || rows <= SMALL_ROW_CHUNK || rows < self.interleave_min_rows {
             return Ok(vec![]);
         }
-        let need = PASS_EVENTS * interleave_passes(self.prefill_interleave, self.model_layers);
+        // Nano runs one verify pass before a whole chunk, not one pass per layer interval.
+        let need = if self.shared.config().model.arch == "nemochonk" {
+            PASS_EVENTS
+        } else {
+            PASS_EVENTS * interleave_passes(self.prefill_interleave, self.model_layers)
+        };
         let ready = self.ready()?;
         let decoders: Vec<u64> = ready
             .into_iter()

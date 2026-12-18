@@ -16,7 +16,11 @@ Both modes keep the routed experts in MXFP4.
 
 Exact mode uses the original MXFP8 and BF16 projections.
 The GPU processes up to 2,048 prompt tokens per pass in default mode and 256 in exact mode.
-The CPU reference uses 256.
+The CPU reference uses 256. With multiple slots, the default GPU mode yields after 512 prompt tokens.
+
+A session can use one to eight slots. Each slot owns its KV and GDP state.
+The target packs up to 32 rows. The GPU groups expert routes across slots without a host synchronization.
+Use `nemochonk_rollback_gpu CHECKPOINT --batch` to check token and logit parity across layouts.
 
 Build `nemochonk_gpu_tests` to compile the device checks.
 Run `bin/nemochonk_kld_gpu CHECKPOINT` to compare full logits on the same token prefixes.

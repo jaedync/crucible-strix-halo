@@ -10,8 +10,10 @@
 #include "../model/nemochonk/weights.h"
 #endif
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
+#include <iterator>
 #include <span>
 
 namespace crucible::nemochonk {
@@ -19,25 +21,47 @@ inline bool FitsNano(uint64_t need, uint64_t available, int reserve_mib) {
   return reserve_mib >= 0 && available >= need && available-need >= (uint64_t(reserve_mib) << 20);
 }
 
+inline bool FitsSession(uint64_t extra, int cache_mib, uint64_t host, uint64_t device, int reserve_mib) {
+  const uint64_t cache=uint64_t(cache_mib)<<20;
+  return cache_mib>=0 && host>=cache && device>=extra && FitsNano(extra,host-cache,reserve_mib);
+}
+
 class NemoSession final : public ffi::SessionBackend {
   using Clock = std::chrono::steady_clock;
   using Events = ffi::Events;
   using Event = ffi::Event;
+  struct Slot {
+    int index = 0, cursor = 0, last = 0;
+    uint64_t id = 0;
+    Event progress;
+    ffi::OpenRequest request;
+    sampling::Options options;
+    sampling::PhaseState phase;
+    sampling::PenaltyHistory history;
+    PrefixCache::Resident cache;
+  };
  public:
-  NemoSession(Model& model, int capacity, bool draft, int cache_mib=0, bool resume=false)
-      : model_(model), cache_(model,cache_mib,resume,draft), capacity_(capacity), draft_(draft) {}
-  ffi::SessionInfo Info() const override { return {1,capacity_,model_.PassRows()}; }
+  NemoSession(Model& model, int capacity, bool draft, int cache_mib=0, bool resume=false, int slots=1)
+      : model_(model), cache_(model,cache_mib,resume,draft), capacity_(capacity), draft_(draft) {
+    Check(slots>=1 && slots<=kMaxSlots, "invalid slot count");
+    slots_.resize(slots);
+    for (int i=0;i<slots;++i) slots_[i].index = i;
+    model_.Configure(slots,resume);
+  }
+  ffi::SessionInfo Info() const override {
+    const int rows = model_.PassRows();
+    return {int(slots_.size()),capacity_,slots_.size()==1 ? rows : std::min(rows,512)};
+  }
   bool Poisoned() const override { return poisoned_; }
   void Settle() override {
     Guard([&] { model_.Synchronize(); return Events{}; });
   }
   void Close(uint64_t id) override {
-    Check(id_ == id && id, "unknown request");
-    Guard([&] { Release(); return Events{}; });
+    auto& s = Find(id);
+    Guard([&] { Release(s); return Events{}; });
   }
   Events Open(uint64_t id, const ffi::OpenRequest& r) override {
     CheckHealthy();
-    Check(!id_ && id, "one active request per session");
     Check(r.slot_context >= 0 && r.slot_context <= capacity_, "invalid slot context");
     int cap = r.slot_context ? r.slot_context : capacity_;
     Check(!r.ids.empty() && r.ids.size() <= size_t(cap) && r.max_tokens >= 0 &&
@@ -46,7 +70,8 @@ class NemoSession final : public ffi::SessionBackend {
           std::all_of(r.stop_ids.begin(), r.stop_ids.end(), Valid), "invalid token ID");
     Check(r.spec >= 0 && r.spec <= 3 && (!r.spec || draft_), "MTP depth must be enabled and at most three");
     Check(r.cache_control=="auto" || r.cache_control=="refresh" || r.cache_control=="bypass", "invalid cache policy");
-    Check(r.cache_prefix_tokens >= 0 && size_t(r.cache_prefix_tokens) <= r.ids.size(), "invalid cache prefix");
+    Check(r.cache_prefix_tokens >= 0 && size_t(r.cache_prefix_tokens) <= r.ids.size() &&
+          r.shared_prefix_tokens >= 0 && size_t(r.shared_prefix_tokens) <= r.ids.size(), "invalid cache prefix");
     Check(!r.ablate && !r.constraint && !r.lookup && !r.phases.think_moe_top_k,
           "unsupported request option");
     Check(r.top_logprobs >= 0 && r.top_logprobs <= kMaxTopLogprobs, "invalid logprob count");
@@ -55,19 +80,21 @@ class NemoSession final : public ffi::SessionBackend {
     Check(o.Error(kVocab).empty() && o.penalty_prompt <= int(r.ids.size()), "invalid sampling parameters");
     if (r.phases.output_sampling) Check(r.phases.output_sampling->Error(kVocab).empty(), "invalid output sampling");
     if (r.phases.tool_sampling) Check(r.phases.tool_sampling->Error(kVocab).empty(), "invalid tool sampling");
-    history_ = sampling::RequestPenalties(r.ids,o,r.phases,kVocab);
-    request_ = r;
-    options_ = o;
-    phase_ = r.phases.InitialState();
-    progress_ = {};
-    progress_.slot_context = cap;
-    progress_.prompt_tokens = r.ids.size();
-    progress_.has_draft = r.spec > 0;
-    progress_.slot_generation = ++generation_;
-    progress_.request_id = id;
-    progress_.kind = CRUCIBLE_EVENT_OPENED;
+    auto& s = Choose(id,r);
+    s.history = sampling::RequestPenalties(r.ids,o,r.phases,kVocab);
+    s.request = r;
+    s.options = o;
+    s.phase = r.phases.InitialState();
+    s.progress = {};
+    s.progress.slot_context = cap;
+    s.progress.prompt_tokens = r.ids.size();
+    s.progress.has_draft = r.spec > 0;
+    s.progress.slot_generation = ++generation_;
+    s.progress.request_id = id;
+    s.progress.kind = CRUCIBLE_EVENT_OPENED;
     return Guard([&]() -> Events {
       auto start = Clock::now();
+      model_.Select(s.index);
       // The compact path needs one unpenalized min-p filter for every row.
       // Other policies keep the full target sampler, including phase changes.
       Race race{};
@@ -76,42 +103,39 @@ class NemoSession final : public ffi::SessionBackend {
         race = {o.temperature,o.temperature*(std::log(o.min_p)-1e-6),o.seed};
       }
       model_.SetRace(race);
-      cursor_ = cache_.Open(r);
-      progress_.cached_tokens = cursor_;
-      if (cursor_) progress_.restore_seconds = Seconds(start);
-      id_ = id;
-      return {progress_};
+      s.cursor = cache_.Open(s.cache,r);
+      s.progress.cached_tokens = s.cursor;
+      if (s.cursor) s.progress.restore_seconds = Seconds(start);
+      s.id = id;
+      return {s.progress};
     });
   }
   Events PrefillBatch(const std::vector<uint64_t>& ids) override {
-    // Validate the entire batch before changing state or producing a completion.
-    Check(ids.size() == 1, "NemoChonk supports one prefill slot");
-    return Prefill(ids[0],{},0,{});
-  }
-  Events Prefill(uint64_t id, const std::vector<uint64_t>& decoders, int,
-                 const ffi::PartCallback&) override {
-    Check(id_ && id == id_ && !progress_.completion_tokens && decoders.empty(), "invalid prefill");
-    return Guard([&]() -> Events {
-      auto start = Clock::now();
-      if (!cursor_) model_.Reset();
-      auto prompt = std::span<const int>(request_.ids);
-      // A cache boundary can fall inside a native pass. Keep the externally
-      // reported cursor unchanged by finishing both pieces in this call.
-      const int end = std::min(cursor_ + model_.PassRows(),int(prompt.size()));
-      const bool final = end == int(prompt.size());
-      const int prefix = request_.cache_prefix_tokens;
-      if (cache_.Host() && cursor_ < prefix && prefix < end) PrefillTo(prompt,prefix,false);
-      PrefillTo(prompt,end,final);
-      if (final && cache_.Live() && request_.max_tokens>1) model_.SavePrompt();
+    auto batch = Resolve(ids,false);
+    return Guard([&] {
       Events out;
-      if (final && request_.max_tokens) Emit(out,0);
-      progress_.prefill_seconds += Seconds(start);
-      if (final) Finish(out);
+      for (size_t i=0;i<ids.size();++i) PrefillOne(*batch[i],out);
       return out;
     });
   }
-  Events Step(const std::vector<uint64_t>& ids) override { return Decode(ids,0); }
-  Events VerifyStep(const std::vector<uint64_t>& ids) override { return Decode(ids,request_.spec); }
+  Events Prefill(uint64_t id, const std::vector<uint64_t>& decoders, int every,
+                 const ffi::PartCallback& part) override {
+    auto& s = Find(id);
+    Check(!s.progress.completion_tokens, "invalid prefill");
+    // The native prefill pass is indivisible. Run one complete verification
+    // before each bounded chunk, never between target and commit.
+    if (!decoders.empty()) {
+      Check(every>0 && part, "interleaved prefill needs a callback and interval");
+      part(VerifyStep(decoders));
+    }
+    return Guard([&] {
+      Events out;
+      PrefillOne(s,out);
+      return out;
+    });
+  }
+  Events Step(const std::vector<uint64_t>& ids) override { return Decode(ids,false); }
+  Events VerifyStep(const std::vector<uint64_t>& ids) override { return Decode(ids,true); }
   Events SpecStep(uint64_t id) override { return VerifyStep({id}); }
 
  private:
@@ -129,30 +153,96 @@ class NemoSession final : public ffi::SessionBackend {
     CheckHealthy();
     try { return run(); } catch (...) { poisoned_ = true; throw; }
   }
-  void PrefillTo(std::span<const int> prompt, int end, bool final) {
-    if (cursor_ < end) {
-      auto chunk = prompt.subspan(cursor_,end-cursor_);
+  Slot& Choose(uint64_t id, const ffi::OpenRequest& r) {
+    Slot* best = nullptr;
+    size_t longest = 0;
+    // Prefer the longest matching live continuation. Break ties by using
+    // an empty slot first, then the oldest idle slot.
+    auto age = [](const Slot& s) { return s.cache.ids.empty() ? 0 : s.progress.slot_generation; };
+    for (auto& s : slots_) {
+      Check(id && s.id!=id,"invalid or duplicate request ID");
+      if (s.id) continue;
+      const size_t match = s.cache.Match(r);
+      if (!best || match>longest || (match==longest && age(s)<age(*best))) {
+        best = &s;
+        longest = match;
+      }
+    }
+    Check(best,"no free slot");
+    return *best;
+  }
+  Slot& Find(uint64_t id) {
+    CheckHealthy();
+    for (auto& s : slots_) if (id && s.id==id) return s;
+    throw ffi::Failure(CRUCIBLE_E_REFUSED,"unknown request");
+  }
+  // Validate every request before changing state or producing a completion.
+  std::array<Slot*,kMaxSlots> Resolve(const std::vector<uint64_t>& ids, bool decoding) {
+    CheckHealthy();
+    Check(!ids.empty() && ids.size()<=slots_.size(),"invalid batch size");
+    std::array<Slot*,kMaxSlots> batch{};
+    std::array<bool,kMaxSlots> seen{};
+    for (size_t i=0;i<ids.size();++i) {
+      auto& s = Find(ids[i]);
+      Check(!seen[s.index] && bool(s.progress.completion_tokens)==decoding,"duplicate or unready request");
+      seen[s.index] = true;
+      batch[i] = &s;
+    }
+    return batch;
+  }
+  void PrefillOne(Slot& s, Events& out) {
+    auto start = Clock::now();
+    model_.Select(s.index);
+    if (!s.cursor) model_.Reset();
+    auto prompt = std::span<const int>(s.request.ids);
+    const int end = std::min(s.cursor+Info().pass_rows,int(prompt.size()));
+    const bool final = end==int(prompt.size());
+    if (s.cache.host) {
+      // A capture can split the pass, but the externally reported cursor
+      // must advance by a whole chunk even if two frontiers lie inside it.
+      int a = s.request.cache_prefix_tokens, b = s.request.shared_prefix_tokens;
+      if (a>b) std::swap(a,b);
+      for (int prefix : {a,b}) {
+        if (s.cursor<prefix && prefix<end) PrefillTo(s,prompt,prefix,false);
+      }
+    }
+    PrefillTo(s,prompt,end,final);
+    if (final && s.cache.live && s.request.max_tokens>1) model_.SavePrompt();
+    if (final && s.request.max_tokens) Emit(s,out,0);
+    s.progress.prefill_seconds += Seconds(start);
+    if (final) Finish(s,out);
+  }
+  void PrefillTo(Slot& s, std::span<const int> prompt, int end, bool final) {
+    if (s.cursor<end) {
+      auto chunk = prompt.subspan(s.cursor,end-s.cursor);
       // A later request can enable MTP on a prefix produced with spec=0.
-      model_.Prefill(chunk,cursor_,final && request_.max_tokens ? 1 : 0,
-                     draft_ && (request_.spec || cache_.Host() || cache_.Live()));
-      cache_.Append(chunk);
-      cursor_ = end;
-    } else if (request_.max_tokens) model_.Readout();
-    if (cache_.Host() && (final || end==request_.cache_prefix_tokens)) {
+      model_.Prefill(chunk,s.cursor,final && s.request.max_tokens ? 1 : 0,
+                     draft_ && (s.request.spec || s.cache.host || s.cache.live));
+      s.cache.Append(chunk);
+      s.cursor = end;
+    } else if (s.request.max_tokens) model_.Readout();
+    if (s.cache.host && (final || end==s.request.cache_prefix_tokens || end==s.request.shared_prefix_tokens)) {
       auto start = Clock::now();
-      cache_.Capture(prompt.first(end),request_.cache_control=="refresh");
-      progress_.capture_seconds += Seconds(start);
+      cache_.Capture(s.cache,prompt.first(end),s.request.cache_control=="refresh");
+      s.progress.capture_seconds += Seconds(start);
     }
   }
-  void Release() {
+  void Release(Slot& s) {
     const auto start = Clock::now();
-    cache_.Finish(request_.ids.size());
+    model_.Select(s.index);
+    // A disconnect must not block the other slots for a full tail replay.
+    // Further committed tokens stay in the client transcript. The next
+    // turn prefills them under the usual interleave policy.
+    const size_t prompt=s.request.ids.size();
+    if (slots_.size()>1 && model_.NeedsRebase() && s.cache.ids.size()>prompt+Info().pass_rows)
+      s.cache.ids.resize(prompt+Info().pass_rows);
+    cache_.Finish(s.cache,prompt);
     model_.Synchronize();
-    if (cache_.Live() && size_t(cursor_)>request_.ids.size()) progress_.capture_seconds += Seconds(start);
-    id_ = 0;
+    if (s.cache.live && size_t(s.cursor)>s.request.ids.size()) s.progress.capture_seconds += Seconds(start);
+    s.id = 0;
   }
-  int Draw(int row, const sampling::Options& active) {
-    const auto position = request_.ids.size()+progress_.completion_tokens;
+  int Draw(Slot& s, int row, const sampling::Options& active) {
+    const auto position = s.request.ids.size()+s.progress.completion_tokens;
     const Packet* p = model_.Candidates(row);
     if (p && p->count>0 && p->count<=Packet::capacity) {
       std::vector<sampling::Candidate> candidates;
@@ -160,82 +250,86 @@ class NemoSession final : public ffi::SessionBackend {
       for (int i=0;i<p->count;++i) candidates.push_back({p->items[i].id,p->items[i].value});
       return sampling::FromCandidates(std::move(candidates),active).KeyedSample(active.seed,position);
     }
-    return sampling::Draw(model_.Logits(row),active,history_,position);
+    return sampling::Draw(model_.Logits(row),active,s.history,position);
   }
-  void Emit(Events& out, int row) {
-    const auto& active = request_.phases.Active(options_,phase_.phase);
+  void Emit(Slot& s, Events& out, int row) {
+    const auto& active = s.request.phases.Active(s.options,s.phase.phase);
     const auto greedy = model_.Greedy();
-    if (!active.HostDraw() && !greedy.empty()) {
+    if (!active.HostDraw() && !greedy.empty() && greedy[row]!=-2) {
       // Rejected rows never reach this point. Only a committed row can fail the request.
       sampling::RequireFiniteHeadIds(greedy.subspan(row,1));
-      last_ = greedy[row];
+      s.last = greedy[row];
     } else {
-      last_ = Draw(row,active);
+      s.last = Draw(s,row,active);
     }
-    if (history_.Active()) history_.Add(last_);
-    phase_ = request_.phases.Step(phase_,last_);
-    auto& stops = request_.stop_ids;
-    progress_.stopped = (request_.default_stop && last_ == 2) ||
-                        std::find(stops.begin(),stops.end(),last_) != stops.end();
-    ++progress_.completion_tokens;
-    auto event = progress_;
+    if (s.history.Active()) s.history.Add(s.last);
+    s.phase = s.request.phases.Step(s.phase,s.last);
+    auto& stops = s.request.stop_ids;
+    s.progress.stopped = (s.request.default_stop && s.last == 2) ||
+                         std::find(stops.begin(),stops.end(),s.last) != stops.end();
+    ++s.progress.completion_tokens;
+    auto event = s.progress;
     event.kind = CRUCIBLE_EVENT_TOKEN;
-    event.token = last_;
-    if (request_.top_logprobs) event.logprobs = TopLogprobs(model_.Logits(row),request_.top_logprobs);
+    event.token = s.last;
+    if (s.request.top_logprobs) event.logprobs = TopLogprobs(model_.Logits(row),s.request.top_logprobs);
     out.push_back(std::move(event));
   }
-  void Finish(Events& out) {
-    if (!progress_.stopped && progress_.completion_tokens < uint64_t(request_.max_tokens)) return;
-    Release();
-    progress_.cache_bytes = cache_.Bytes();
-    progress_.kind = CRUCIBLE_EVENT_DONE;
-    out.push_back(progress_);
+  void Finish(Slot& s, Events& out) {
+    if (!s.progress.stopped && s.progress.completion_tokens<uint64_t(s.request.max_tokens)) return;
+    Release(s);
+    s.progress.cache_bytes = cache_.Bytes();
+    s.progress.kind = CRUCIBLE_EVENT_DONE;
+    out.push_back(s.progress);
   }
-  Events Decode(const std::vector<uint64_t>& ids, int depth) {
-    Check(id_ && ids.size() == 1 && ids[0] == id_ && progress_.completion_tokens, "invalid decode");
+  int Accept(Slot& s, Events& out, int offset, std::span<const int> input) {
+    if (input.size()>1) {
+      s.progress.draft_proposed += int(input.size())-1;
+      ++s.progress.draft_steps;
+    }
+    for (size_t i=0;i<input.size();++i) {
+      Emit(s,out,offset+int(i));
+      if (i+1==input.size() || input[i+1]!=s.last) break;
+      ++s.progress.draft_accepted;
+      if (s.progress.stopped) break;
+    }
+    // The last emitted token is the next input, not part of this commit.
+    s.cache.Append(input.first(out.size()));
+    s.cursor += int(out.size());
+    return int(out.size());
+  }
+  Events Decode(const std::vector<uint64_t>& ids, bool verify) {
+    auto batch = Resolve(ids,true);
     return Guard([&] {
       auto start = Clock::now();
-      depth = std::min(depth,request_.max_tokens-int(progress_.completion_tokens)-1);
-      std::vector<int> input{last_};
-      if (depth) {
-        auto draft = model_.Propose(last_,cursor_,depth);
-        Check(!draft.empty() && draft.size()<=size_t(depth),"invalid MTP proposal length");
-        depth=int(draft.size());
-        input.insert(input.end(),draft.begin(),draft.end());
-        progress_.draft_proposed += depth;
-        ++progress_.draft_steps;
-        model_.Save();
+      std::array<DecodeRow,kMaxSlots> rows;
+      std::array<Events,kMaxSlots> events;
+      for (size_t i=0;i<ids.size();++i) {
+        const auto& s = *batch[i];
+        const int remaining = s.request.max_tokens-int(s.progress.completion_tokens);
+        const int depth = verify ? std::min(s.request.spec,remaining-1) : 0;
+        rows[i] = {s.index,s.last,s.cursor,depth,draft_ && (s.request.spec || s.cache.live)};
       }
-      model_.Target(input,cursor_,int(input.size()));
-      Events out;
-      for (int i = 0; i <= depth; ++i) {
-        Emit(out,i);
-        if (i == depth || input[i+1] != last_) break;
-        ++progress_.draft_accepted;
-        if (progress_.stopped) break;
+      model_.DecodeBatch(std::span(rows).first(ids.size()),[&](int i, int offset, std::span<const int> input) {
+        return Accept(*batch[i],events[i],offset,input);
+      });
+      // Releasing a slot can rebase its live tail and overwrite the shared
+      // workspace. Wait until every slot has sampled and committed its rows.
+      const double seconds = Seconds(start);
+      for (size_t i=0;i<ids.size();++i) {
+        batch[i]->progress.decode_seconds += seconds;
+        Finish(*batch[i],events[i]);
+        if (i) events[0].insert(events[0].end(),std::make_move_iterator(events[i].begin()),
+                                std::make_move_iterator(events[i].end()));
       }
-      input.resize(out.size());
-      if (int(input.size()) <= depth) {
-        model_.Rollback(input,cursor_);
-      }
-      model_.Commit(input,cursor_,draft_ && (request_.spec || cache_.Live()));
-      cache_.Append(input);
-      cursor_ += int(input.size());
-      progress_.decode_seconds += Seconds(start);
-      Finish(out);
-      return out;
+      return std::move(events[0]);
     });
   }
   Model& model_;
   PrefixCache cache_;
-  int capacity_, cursor_ = 0, last_ = 0;
+  int capacity_;
   bool draft_, poisoned_ = false;
-  uint64_t id_ = 0, generation_ = 0;
-  Event progress_;
-  ffi::OpenRequest request_;
-  sampling::Options options_;
-  sampling::PhaseState phase_;
-  sampling::PenaltyHistory history_;
+  uint64_t generation_ = 0;
+  std::vector<Slot> slots_;
 };
 class NemoClaim {
  public:
@@ -258,17 +352,28 @@ class NemoClaim {
 template<class Network> class NemoEngine final : public ffi::EngineBackend {
  public:
   explicit NemoEngine(const ffi::LoadConfig& cfg)
-      : context_(AdmitContext(cfg.context,cfg.host_reserve_mib)), draft_(cfg.mtp_window != 0), network_(cfg.checkpoint,context_) {}
+      : context_(AdmitContext(cfg.context,cfg.host_reserve_mib)), reserve_mib_(cfg.host_reserve_mib),
+        draft_(cfg.mtp_window != 0), network_(cfg.checkpoint,context_) {}
   ffi::EngineInfo Info() const override { return {kVocab,context_,kPrefillGrid,2,72,kWidth}; }
   std::unique_ptr<ffi::SessionBackend> CreateSession(const ffi::SessionConfig& cfg) override {
     if (created_) throw ffi::Failure(CRUCIBLE_E_BUSY,"reload the engine before creating another session");
     if (cfg.cache_mib < 0 || cfg.cache_mib > kServeMaxCacheMib)
       throw ffi::Failure(CRUCIBLE_E_REFUSED,"invalid conversation cache budget");
-    if (cfg.slots != 1 || cfg.slot_contexts.size() > 1)
-      throw ffi::Failure(CRUCIBLE_E_REFUSED,"NemoChonk supports one stream");
+    if (cfg.slots<1 || cfg.slots>kMaxSlots ||
+        (!cfg.slot_contexts.empty() && cfg.slot_contexts.size()!=size_t(cfg.slots)))
+      throw ffi::Failure(CRUCIBLE_E_REFUSED,"NemoChonk needs one to eight slots");
     const int cap = cfg.slot_contexts.empty() ? context_ : cfg.slot_contexts[0];
-    if (cap < 1 || cap > context_) throw ffi::Failure(CRUCIBLE_E_REFUSED,"invalid session capacity");
-    auto session = std::make_unique<NemoSession>(network_,cap,draft_,cfg.cache_mib,cfg.slot_resume);
+    if (cap<1 || cap>context_ || !std::all_of(cfg.slot_contexts.begin(),cfg.slot_contexts.end(),
+                                             [cap](int n) { return n==cap; }))
+      throw ffi::Failure(CRUCIBLE_E_REFUSED,"invalid or unequal session capacities");
+#ifdef __HIPCC__
+    const auto need = AdditionalReservation(context_,cfg.slots,cfg.slot_resume,0);
+    size_t available=0, total=0;
+    if (need) HIP_OK(hipMemGetInfo(&available,&total));
+    if (!FitsSession(need,cfg.cache_mib,AvailableHostMemory().value_or(0),available,reserve_mib_))
+      throw ffi::Failure(CRUCIBLE_E_REFUSED,"NemoChonk needs more free memory for these slots and cache");
+#endif
+    auto session = std::make_unique<NemoSession>(network_,cap,draft_,cfg.cache_mib,cfg.slot_resume,cfg.slots);
     created_ = true;
     return session;
   }
@@ -290,7 +395,7 @@ template<class Network> class NemoEngine final : public ffi::EngineBackend {
   }
   NemoClaim claim_;  // Release only after all device buffers are free.
   bool created_ = false;
-  int context_;
+  int context_, reserve_mib_;
   bool draft_;
   Network network_;
 };

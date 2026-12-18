@@ -74,14 +74,38 @@ static_assert(2*kBank + sizeof(Workspace) + kStage < (256 << 20));
 #endif
 static_assert(kDsa*dsa_row_bytes(false) + dsa_row_bytes(true) == 6436);
 
+// A slot owns everything that can affect a later pass. Activations, weights
+// and result buffers stay shared, even for independent prompt branches.
+struct SlotState {
+  Buffer live{kBank}, anchor{kWidth*sizeof(float)};
+#ifdef __HIPCC__
+  Buffer saved{gpu::kSnapshots}, prompt, prior;
+  std::array<gpu::Cache,kDsa+1> kv;
+  Race race{};
+#else
+  Buffer saved{kBank};
+  std::array<Buffer,kDsa+1> kv;
+#endif
+  explicit SlotState(int capacity) {
+    for (int i=0;i<=kDsa;++i) {
+#ifdef __HIPCC__
+      kv[i].Allocate(capacity,i==kDsa);
+#else
+      kv[i].Allocate(dsa_row_bytes(i==kDsa)*capacity);
+#endif
+    }
+  }
+  float* Anchor() const { return reinterpret_cast<float*>(anchor.Data()); }
+};
+
 class Network final : public Model {
  public:
   Network(const std::string& root, int capacity)
       : w_(root,capacity,exact_), plan_(w_), work_(sizeof(Workspace)), a_(reinterpret_cast<Workspace*>(work_.Data())),
-        state_(kBank),
+        cap_(capacity) {
+    slots_[0]=std::make_unique<SlotState>(cap_);
+    Select(0);
 #ifdef __HIPCC__
-        snapshot_(gpu::kSnapshots), cap_(capacity) {
-    for (int i=0;i<=kDsa;++i) kv_[i].Allocate(cap_,i==kDsa);
     if (!exact_) {
       HIP_OK(kernels::linear::InitActivationTable(a_->gpu.activation));
       // The concatenated GDP input is the largest packed projection.
@@ -101,18 +125,36 @@ class Network final : public Model {
       Buffer::Fetch(wide_.data(),factors,sizeof(wide_));
     }
 #else
-        snapshot_(kBank), scratch_(dsa_scratch_bytes(capacity)), cap_(capacity) {
-    for (int i=0;i<=kDsa;++i) kv_[i].Allocate(dsa_row_bytes(i==kDsa)*cap_);
+    scratch_.Allocate(dsa_scratch_bytes(capacity));
 #endif
+  }
+  void Configure(int slots, bool resume) override {
+    Require(slots>0 && slots<=kMaxSlots,"invalid slot count");
+    if (slots==1) return;
+    for (int i=1;i<slots;++i) slots_[i]=std::make_unique<SlotState>(cap_);
+#ifdef __HIPCC__
+    for (int i=0;i<slots;++i) {
+      if (!exact_) slots_[i]->prior.Allocate(kVocab*sizeof(float));
+      if (resume && !exact_) slots_[i]->prompt.Allocate(kBank+kWidth*sizeof(float));
+    }
+    packed_logits_.Allocate(gpu::kBatchRows*kVocab*sizeof(float));
+    metadata_.Allocate(sizeof(gpu::Pass));
+#else
+    (void)resume;
+#endif
+  }
+  void Select(int i) override {
+    Require(i>=0 && i<kMaxSlots && slots_[i],"invalid model slot");
+    slot_=slots_[i].get();
   }
   int PassRows() const override { return exact_ ? kExactChunk : kChunk; }
   void Reset() override {
-    state_.Zero(kBank);
+    slot_->live.Zero(kBank);
     logit_rows_ = 0;
     // Position zero overwrites each KV prefix before it can be read.
   }
   size_t SnapshotBytes(int rows, bool mtp) const override {
-    return kBank + sizeof(a_->anchor) + kDsa*dsa_row_bytes(false)*rows +
+    return kBank + (kWidth*sizeof(float)) + kDsa*dsa_row_bytes(false)*rows +
            (mtp ? dsa_row_bytes(true)*(rows-1) : 0);
   }
   void Transfer(int rows, uint8_t* host, bool restore, bool mtp) override {
@@ -121,22 +163,22 @@ class Network final : public Model {
       else Buffer::Fetch(host,device,bytes);
       host += bytes;
     };
-    copy(state_.Data(),kBank);
-    copy(a_->anchor,sizeof(a_->anchor));
+    copy(slot_->live.Data(),kBank);
+    copy(slot_->Anchor(),(kWidth*sizeof(float)));
     for (int i=0;i<kDsa+int(mtp);++i) {
       // Draft row j needs target hidden j and input j+1. The final
       // target hidden is the anchor, not a completed draft KV row.
       const int n = rows - (i==kDsa);
       if (!n) break;
 #ifdef __HIPCC__
-      kv_[i].Transfer(n,i==kDsa,copy);
+      slot_->kv[i].Transfer(n,i==kDsa,copy);
 #else
-      copy(kv_[i].Data(),dsa_row_bytes(i==kDsa)*n);
+      copy(slot_->kv[i].Data(),dsa_row_bytes(i==kDsa)*n);
 #endif
     }
     if (restore) logit_rows_ = 0;
   }
-  void Readout() override { Head(a_->anchor,1); }
+  void Readout() override { Head(slot_->Anchor(),1); }
 #ifdef __HIPCC__
   void Prefill(std::span<const int> ids, int pos, int logits, bool mtp) override {
     // Even a single appended row must use the cold prompt reduction order.
@@ -144,17 +186,18 @@ class Network final : public Model {
     Model::Prefill(ids,pos,logits,mtp);
     prefill_ = false;
   }
+  bool NeedsRebase() const override { return !exact_; }
   void SavePrompt() override {
     if (exact_) return;
-    Buffer::Copy(PromptBank(),state_.Data(),kBank);
-    Buffer::Copy(PromptBank()+kBank,a_->anchor,sizeof(a_->anchor));
+    Buffer::Copy(PromptBank(),slot_->live.Data(),kBank);
+    Buffer::Copy(PromptBank()+kBank,slot_->Anchor(),(kWidth*sizeof(float)));
   }
   void FinishTail(std::span<const int> ids, int pos, bool mtp) override {
     if (exact_) return;
     // WMMA prefill and GEMV decode round differently. The old KV rows
     // are immutable. Recompute only committed output rows in prompt order.
-    Buffer::Copy(state_.Data(),PromptBank(),kBank);
-    Buffer::Copy(a_->anchor,PromptBank()+kBank,sizeof(a_->anchor));
+    Buffer::Copy(slot_->live.Data(),PromptBank(),kBank);
+    Buffer::Copy(slot_->Anchor(),PromptBank()+kBank,(kWidth*sizeof(float)));
     while (!ids.empty()) {
       const auto part = ids.first(std::min(ids.size(),size_t(PassRows())));
       Prefill(part,pos,0,mtp);
@@ -167,7 +210,7 @@ class Network final : public Model {
 #ifdef __HIPCC__
     verifying_ = true;
 #else
-    Buffer::Copy(snapshot_.Data(),state_.Data(),kBank);
+    Buffer::Copy(slot_->saved.Data(),slot_->live.Data(),kBank);
 #endif
   }
   void Rollback(std::span<const int> kept, int pos) override {
@@ -175,7 +218,7 @@ class Network final : public Model {
     logit_rows_ = int(kept.size());
 #ifndef __HIPCC__
     // The CPU oracle replays the prefix. GPU verification leaves live state untouched.
-    Buffer::Copy(state_.Data(),snapshot_.Data(),kBank);
+    Buffer::Copy(slot_->live.Data(),slot_->saved.Data(),kBank);
     Target(kept,pos,0);
 #endif
   }
@@ -186,10 +229,16 @@ class Network final : public Model {
   }
   void Target(std::span<const int> tokens, int pos, int rows) override {
     int m = int(tokens.size());
+#ifdef __HIPCC__
+    if (pass_) Require(m>0 && m<=gpu::kBatchRows && rows==m,"invalid packed target");
+    else
+#endif
     Require(m > 0 && m <= PassRows() && pos >= 0 && pos <= cap_-m && rows >= 0 && rows <= std::min(m,4),
             "invalid target span");
 #ifdef __HIPCC__
-    if (!exact_ && m>gpu::kMaxVerify) {
+    if (pass_) {
+      gpu::EmbedRows<<<dim3(kWidth/256,m),256>>>(a_->streams,plan_.embedding,DevicePass()->tokens,3);
+    } else if (!exact_ && m>gpu::kMaxVerify) {
       Buffer::Upload(a_->gpu.tokens,tokens.data(),tokens.size_bytes());
       gpu::EmbedRows<<<dim3(kWidth/256,m),256>>>(a_->packed_streams,plan_.embedding,a_->gpu.tokens,3);
     } else Embed(a_->streams,tokens,3);
@@ -228,12 +277,12 @@ class Network final : public Model {
 #ifdef __HIPCC__
     const bool proposed = verifying_;
     if (proposed) {
-      gpu::Accept(state_.Data(),snapshot_.Data(),int(tokens.size()));
+      gpu::Accept(slot_->live.Data(),slot_->saved.Data(),int(tokens.size()));
       verifying_ = false;
     }
 #endif
     if (!mtp) {
-      Buffer::Copy(a_->anchor,a_->hidden+(tokens.size()-1)*kWidth,sizeof(a_->anchor));
+      Buffer::Copy(slot_->Anchor(),a_->hidden+(tokens.size()-1)*kWidth,(kWidth*sizeof(float)));
       return;
     }
     // Replace tentative feedback with true target states. The first prompt token has no predecessor.
@@ -243,9 +292,9 @@ class Network final : public Model {
     else Teach(tokens,pos-1,true);
 #else
     for (int i = pos ? 0 : 1; i < int(tokens.size()); ++i)
-      Draft(tokens[i],i ? a_->hidden + (i-1)*kWidth : a_->anchor,pos+i-1);
+      Draft(tokens[i],i ? a_->hidden + (i-1)*kWidth : slot_->Anchor(),pos+i-1);
 #endif
-    Buffer::Copy(a_->anchor,a_->hidden+(tokens.size()-1)*kWidth,kWidth*sizeof(float));
+    Buffer::Copy(slot_->Anchor(),a_->hidden+(tokens.size()-1)*kWidth,kWidth*sizeof(float));
     CheckLaunch();
   }
   std::vector<int> Propose(int token, int pos, int depth) override {
@@ -255,10 +304,10 @@ class Network final : public Model {
 #ifdef __HIPCC__
       if (i) gpu::EmbedRows<<<dim3(kWidth/256,1),256>>>(a_->concat,plan_.embedding,a_->gpu.tokens+i-1,1);
       else Ops::Embed(a_->concat,Embedding(token),1);
-      DraftBody(i ? a_->feedback : a_->anchor,pos+i-1);
+      DraftBody(i ? a_->feedback : slot_->Anchor(),pos+i-1);
       if (exact_) {
         Head(a_->feedback,1,false);
-        gpu::Select(&a_->gpu,a_->logits,a_->gpu.tokens+i,race_,pos+i+1);
+        gpu::Select(&a_->gpu,a_->logits,a_->gpu.tokens+i,slot_->race,pos+i+1);
       } else {
         HIP_OK(kernels::g64::Draft(plan_.draft_head,a_->feedback,a_->gpu.draft_logits));
         // Rollback truncates logit_rows_ to the accepted prefix. Never rank
@@ -266,14 +315,14 @@ class Network final : public Model {
         Require(logit_rows_>0,"proposal needs a target row");
         const auto* prior=a_->logits+(logit_rows_-1)*kVocab;
         HIP_OK(kernels::g64::DraftTail(plan_.target_head,a_->feedback,a_->gpu.draft_logits,prior,plan_.draft_head.n));
-        gpu::Select(&a_->gpu,a_->gpu.draft_logits,a_->gpu.tokens+i,race_,pos+i+1);
+        gpu::Select(&a_->gpu,a_->gpu.draft_logits,a_->gpu.tokens+i,slot_->race,pos+i+1);
         if (i+1<depth && CloseDraft()) {
           ids.resize(i+1);
           break;
         }
       }
 #else
-      Draft(token,i ? a_->feedback : a_->anchor,pos+i-1);
+      Draft(token,i ? a_->feedback : slot_->Anchor(),pos+i-1);
       Head(a_->feedback,1);
       auto scores = Logits(0);
       token = int(std::max_element(scores.begin(),scores.end()) - scores.begin());
@@ -288,44 +337,58 @@ class Network final : public Model {
   std::span<const float> Logits(int row) override {
     Require(row >= 0 && row < logit_rows_, "unavailable logits");
 #ifdef __HIPCC__
+    if (compacted_) row=published_[row];
     // Keep the full rows available for the C ABI and phase changes without
     // transferring 1 MiB per row for an ordinary greedy request.
     if (host_.empty()) {
-      host_.resize(logit_rows_*kVocab);
-      Buffer::Fetch(host_.data(),a_->logits,host_.size()*sizeof(float));
+      const int n=compacted_ ? published_[logit_rows_-1]+1 : logit_rows_;
+      host_.resize(n*kVocab);
+      Buffer::Fetch(host_.data(),(compacted_ || pass_) ? Scores() : a_->logits,host_.size()*sizeof(float));
     }
 #endif
     return {host_.data()+row*kVocab,kVocab};
   }
 #ifdef __HIPCC__
-  void SetRace(Race race) override { race_=race; }
+  void DecodeBatch(std::span<const DecodeRow>, const AcceptRows&) override;
+  void SetRace(Race race) override { slot_->race=race; }
   const Packet* Candidates(int row) const override {
-    return !exact_ && race_.temperature>0 ? &packets_[row] : nullptr;
+    return !exact_ && (pass_ ? selected_[row]==-2 : slot_->race.temperature>0) ? &packets_[row] : nullptr;
   }
   std::span<const int> Greedy() const override {
-    return {selected_.data(),exact_ || race_.temperature>0 ? 0u : size_t(logit_rows_)};
+    return {selected_.data(),exact_ || (!pass_ && slot_->race.temperature>0) ? 0u : size_t(logit_rows_)};
   }
 #endif
   int LogitRows() const { return logit_rows_; }
  private:
 #ifdef __HIPCC__
+  void BatchHead(const float*,int);
+  void ProposeBatch(std::span<const DecodeRow>,gpu::Windows&);
+  void DraftRows(const gpu::Pass&,int);
+  void CommitBatch(std::span<const DecodeRow>,const gpu::Windows&);
+  void TeachBatch(std::span<const DecodeRow>,const gpu::Windows&);
+  void RunRecurrent(kernels::GdpRows,kernels::GdpWeights,int);
   // One score per block is enough to detect a close race across blocks.
   // A tie within a block can only add verification work. It cannot change
   // the target decision. For sampled drafts these are the perturbed scores.
   bool CloseDraft() const {
-    constexpr float gap=1.f;
     std::array<float,gpu::kCandidates> scores;
     Buffer::Fetch(scores.data(),a_->gpu.maxima,sizeof(scores));
+    return ScoreLead(scores.data())<1.f;
+  }
+  static float ScoreLead(const float* maxima) {
+    std::span<const float> scores(maxima,gpu::kCandidates);
     float best=-INFINITY, second=-INFINITY;
     for (float value:scores) {
       if (value>best) { second=best; best=value; }
       else if (value>second) second=value;
     }
-    return best-second<gap;
+    return best-second;
   }
   uint8_t* PromptBank() {
+    // Another slot can prefill before this one finishes decoding.
+    if (slot_->prompt.Data()) return slot_->prompt.Data();
     // Four decode rows use only the front of the 2K-row expert workspace.
-    constexpr size_t offset = sizeof(a_->expert_mid)-kBank-sizeof(a_->anchor);
+    constexpr size_t offset = sizeof(a_->expert_mid)-kBank-(kWidth*sizeof(float));
     static_assert(offset >= gpu::kMaxVerify*kTop*kInner*sizeof(float));
     return reinterpret_cast<uint8_t*>(a_->expert_mid)+offset;
   }
@@ -341,9 +404,12 @@ class Network final : public Model {
   }
   void Head(const float* h, int m, bool fetch=true) {
 #ifdef __HIPCC__
+    if (pass_) return BatchHead(h,m);
+    compacted_=false;
     if (!exact_) {
       HIP_OK(kernels::g64::Project<false>(plan_.target_head,h,a_->logits,m));
-      gpu::SelectTarget(&a_->gpu,a_->logits,m,selected_.data(),packets_.data(),race_);
+      gpu::SelectTarget(&a_->gpu,a_->logits,m,selected_.data(),packets_.data(),slot_->race);
+      if (slot_->prior.Data()) Buffer::Copy(slot_->prior.Data(),a_->logits+(m-1)*kVocab,kVocab*sizeof(float));
       host_.clear();
       logit_rows_=m;
       return;
@@ -363,8 +429,8 @@ class Network final : public Model {
       if (round && m%512==0 && k==1536 && w.q8.bits!=8) {
         auto* packed=reinterpret_cast<uint16_t*>(a_->gpu.prepared);
         HIP_OK(kernels::g64::ProjectPanel(w.q8,x,y,m,packed,Tiles()));
-      } else if (round) HIP_OK(kernels::g64::Project<true>(w.q8,x,y,m,prefill_));
-      else HIP_OK(kernels::g64::Project<false>(w.q8,x,y,m,prefill_));
+      } else if (round) HIP_OK(kernels::g64::Project<true>(w.q8,x,y,m,prefill_,pass_!=nullptr));
+      else HIP_OK(kernels::g64::Project<false>(w.q8,x,y,m,prefill_,pass_!=nullptr));
       return;
     }
     gpu::Dense(w.bf,x,y,m,n,k,true);
@@ -389,7 +455,7 @@ class Network final : public Model {
       // Keep the original input intact for K and V.
       auto* packed=Tiles()+size_t(w.n)*w.q8.k;
       HIP_OK(kernels::g64::ProjectPanel(w.q8,prepared,y,m,packed,Tiles()));
-    } else HIP_OK(kernels::g64::Project<true>(w.q8,prepared,y,m,prefill_));
+    } else HIP_OK(kernels::g64::Project<true>(w.q8,prepared,y,m,prefill_,pass_!=nullptr));
 #else
     Linear(y,prepared,w.weight,w.scales,m,w.n,w.k);
     Ops::Round(y,m*w.n);
@@ -408,10 +474,10 @@ class Network final : public Model {
     kernels::WideRead second{};
     if (shortcut.read) second = {shortcut.read,shortcut.norm,a_->shortcut};
     if (!exact_ && i) {
-      if (m>gpu::kMaxVerify)
+      if (!pass_ && m>gpu::kMaxVerify)
         HIP_OK(kernels::ApplyWide(nullptr,m,a_->packed_streams,{r.read,r.norm,y},second,write,wide_[i-1]));
       else HIP_OK(kernels::ApplyWide(nullptr,m,a_->streams,{r.read,r.norm,y},second,write,wide_[i-1]));
-    } else if (!exact_ && m>gpu::kMaxVerify)
+    } else if (!exact_ && !pass_ && m>gpu::kMaxVerify)
       HIP_OK(kernels::LaunchWideResidual(nullptr,m,a_->packed_streams,{r.read,r.norm,y},second,write,true));
     else HIP_OK(kernels::LaunchWideResidual(nullptr,m,a_->streams,{r.read,r.norm,y},second,write,true));
   }
@@ -441,13 +507,16 @@ class Network final : public Model {
       // GDP and MoE run on separate layers. Reuse the two expert buffers
       // for the contiguous Q/K/V/gate and decay/beta projections.
       static_assert(kTop*kInner/2>=kernels::kGdpInput && kExperts>=kernels::kGdpLogits);
-      HIP_OK(kernels::g64::Project<true>(w.input,a_->x,a_->expert_mid,m,prefill_));
-      HIP_OK(kernels::g64::Project<true>(w.logits,a_->x,a_->routing,m,prefill_));
+      if (pass_ && m>6)
+        HIP_OK(kernels::g64::ProjectBf(w.input,a_->x,a_->expert_mid,m,reinterpret_cast<uint32_t*>(a_->gpu.prepared),true));
+      else HIP_OK(kernels::g64::Project<true>(w.input,a_->x,a_->expert_mid,m,prefill_,pass_!=nullptr));
+      HIP_OK(kernels::g64::Project<true>(w.logits,a_->x,a_->routing,m,prefill_,pass_!=nullptr));
       io={a_->expert_mid,a_->routing,a_->heads,kernels::kGdpInput,kernels::kGdpLogits,kernels::kGdpOutput,true};
     }
-    const auto state = gpu::State(state_.Data(),layer,false);
-    if (verifying_)
-      HIP_OK(kernels::LaunchGdpDecode(nullptr,m,w.params,io,state,gpu::State(snapshot_.Data(),layer,true)));
+    const auto state = gpu::State(slot_->live.Data(),layer,false);
+    if (pass_) RunRecurrent(io,w.params,layer);
+    else if (verifying_)
+      HIP_OK(kernels::LaunchGdpDecode(nullptr,m,w.params,io,state,gpu::State(slot_->saved.Data(),layer,true)));
     else if (!exact_ && m>=128) {
       static_assert(kernels::kGdpWorkFloats<=kChunk*kDenseWidth);
       HIP_OK(kernels::LaunchGdpParallel(nullptr,m,w.params,io,state,a_->gpu.prepared));
@@ -462,7 +531,7 @@ class Network final : public Model {
     for (int i=0;i<m;++i)
       Gdp(a_->heads+i*1536,a_->q+i*3072,a_->k+i*9216,a_->v+i*4608,a_->gate+i*1536,
           a_->decay+i*24,a_->beta+i*72,w.qc,w.kc,w.vc,w.log,w.bias,w.norm,
-          state_.Data()+layer*gdp_state_bytes(),nullptr);
+          slot_->live.Data()+layer*gdp_state_bytes(),nullptr);
 #endif
     Bf(a_->update,a_->heads,w.out,m,kWidth,1536);
   }
@@ -478,17 +547,23 @@ class Network final : public Model {
     Keys(w,prepared,m);
     // Before eviction, every visible position participates. Store index
     // keys for later queries, but omit queries and scores that cannot filter.
-    if (pos+m>dsa_detail::topk) {
+    int context=pos+m;
+#ifdef __HIPCC__
+    if (pass_) context=pass_->attention[layer].context;
+#endif
+    if (context>dsa_detail::topk) {
       Norm(a_->temp,a_->x,w.q_norm,m,kWidth,w.q_bias);
       Mx(a_->iq,Prepare(a_->temp,m*kWidth),w.iq,m);
       Bf(a_->iw,a_->x,w.iw,m,4);
     }
 #ifdef __HIPCC__
-    kv_[layer].Attend(&a_->gpu.attention,a_->q,a_->k,a_->v,a_->iq,a_->ik,a_->iw,a_->heads,pos,m,layer==kDsa,exact_,prefill_,Tiles());
+    if (pass_) gpu::AttendBatch(pass_->attention[layer],&a_->gpu.attention,a_->q,a_->k,a_->v,a_->iq,a_->ik,
+                               a_->iw,a_->heads,layer==kDsa,DevicePass()->attention[layer].rows);
+    else slot_->kv[layer].Attend(&a_->gpu.attention,a_->q,a_->k,a_->v,a_->iq,a_->ik,a_->iw,a_->heads,pos,m,layer==kDsa,exact_,prefill_,Tiles());
 #else
     for (int i=0;i<m;++i)
       Dsa(a_->heads+i*4096,a_->q+i*4096,a_->k+i*256,a_->v+i*256,a_->iq+i*512,
-          a_->ik+i*128,a_->iw+i*4,kv_[layer].Data(),scratch_.Data(),pos+i,layer==kDsa);
+          a_->ik+i*128,a_->iw+i*4,slot_->kv[layer].Data(),scratch_.Data(),pos+i,layer==kDsa);
 #endif
     Mx(a_->update,Prepare(a_->heads,m*4096),w.out,m);
   }
@@ -529,7 +604,7 @@ class Network final : public Model {
     auto table = w.table;
 #ifdef __HIPCC__
     Ops::Route(a_->indices,a_->weights,a_->routing,w.bias,m);
-    gpu::Experts(&a_->gpu,table,a_->indices,a_->down,a_->expert_mid,a_->gpu.expert_out,m,exact_,prefill_);
+    gpu::Experts(&a_->gpu,table,a_->indices,a_->down,a_->expert_mid,a_->gpu.expert_out,m,exact_,prefill_,pass_!=nullptr);
     Ops::Mix(a_->mixture,a_->gpu.expert_out,a_->weights,kLatent,m);
 #else
     for (int i=0;i<m;++i) {
@@ -566,7 +641,7 @@ class Network final : public Model {
     if (!use_anchor) {
       Buffer::Copy(a_->x,a_->hidden,m*kWidth*sizeof(float));
     } else {
-      Buffer::Copy(a_->x,a_->anchor,kWidth*sizeof(float));
+      Buffer::Copy(a_->x,slot_->Anchor(),kWidth*sizeof(float));
       if (m>1) Buffer::Copy(a_->x+kWidth,a_->hidden,(m-1)*kWidth*sizeof(float));
     }
     Norm(a_->x,a_->x,plan_.hidden_norm,m);
@@ -574,7 +649,7 @@ class Network final : public Model {
     Mx(a_->residual,Prepare(a_->concat,m*2*kWidth),plan_.input,m);
     Norm(a_->x,a_->residual,plan_.attention_norm,m);
     Keys(plan_.draft_attention,Prepare(a_->x,m*kWidth),m);
-    kv_[kDsa].StoreDraft(a_->k,a_->v,a_->ik,pos,m);
+    slot_->kv[kDsa].StoreDraft(a_->k,a_->v,a_->ik,pos,m);
   }
 #endif
   void Draft(int token, const float* h, int pos) {
@@ -604,21 +679,27 @@ class Network final : public Model {
   const WeightPlan plan_;
   Buffer work_;
   Workspace* a_;
-  Buffer state_, snapshot_;
+  std::array<std::unique_ptr<SlotState>,kMaxSlots> slots_;
+  SlotState* slot_=nullptr;
 #ifdef __HIPCC__
   uint16_t* Tiles() const { return reinterpret_cast<uint16_t*>(tiles_.Data()); }
   Buffer tiles_;
   std::array<kernels::WideFactors,kPattern.size()> wide_{};
-  std::array<gpu::Cache,kDsa+1> kv_;
-  Race race_{};
-  std::array<Packet,gpu::kMaxVerify> packets_;
-  std::array<int,gpu::kMaxVerify> selected_;
+  Buffer metadata_, packed_logits_;
+  const gpu::Pass* pass_=nullptr;
+  gpu::Pass* DevicePass() const { return reinterpret_cast<gpu::Pass*>(metadata_.Data()); }
+  float* Scores() const { return reinterpret_cast<float*>(packed_logits_.Data()); }
+  std::array<Packet,gpu::kBatchRows> packets_;
+  std::array<int,gpu::kBatchRows> selected_, published_;
+  bool compacted_=false;
   bool verifying_ = false, prefill_ = false;
 #else
   Buffer scratch_;
-  std::array<Buffer,kDsa+1> kv_;
 #endif
   int cap_, logit_rows_ = 0;
   std::vector<float> host_;
 };
 }  // namespace crucible::nemochonk
+#ifdef __HIPCC__
+#include "batch_forward.h"
+#endif

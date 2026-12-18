@@ -1,4 +1,4 @@
-//! Single-slot Nano Preview admission. The four header hashes bind the memory plan to all 60,861
+//! Nano Preview admission for uniform slots. The four header hashes bind the memory plan to all 60,861
 //! tensor names, shapes, dtypes and offsets at revision 9cd610c3f4de49ebdaed5ca745acee74757713d6.
 //! The hashes include the eight-byte length. No tensor data enters the server process here.
 use super::options::Args;
@@ -9,6 +9,7 @@ use std::io::Read;
 use std::path::Path;
 
 pub const MAX_CONTEXT: i64 = 1_048_576;
+pub const MAX_STREAMS: i64 = 8;
 pub const PREFILL: i64 = 16;
 pub const DEFAULT_CACHE_MIB: i64 = 2048;
 const MIB: u64 = 1 << 20;
@@ -70,10 +71,40 @@ pub fn resident_bytes(ctx: i64) -> Result<u64, String> {
 }
 
 pub fn admit(host: &HostMemory, ctx: i64, reserve_mib: i64, cache_mib: i64) -> Result<(), String> {
+    admit_layout(host, ctx, 1, false, reserve_mib, cache_mib).map(|_| ())
+}
+
+fn check_streams(streams: i64) -> Result<(), String> {
+    if !(1..=MAX_STREAMS).contains(&streams) {
+        return Err(format!("NemoChonk needs --streams in 1..={MAX_STREAMS}."));
+    }
+    Ok(())
+}
+
+/// Return device bytes before the host cache and reserve. Mirror the native session allocation.
+pub fn admit_layout(
+    host: &HostMemory,
+    ctx: i64,
+    streams: i64,
+    resume: bool,
+    reserve_mib: i64,
+    cache_mib: i64,
+) -> Result<u64, String> {
+    check_streams(streams)?;
     if !(0..=super::run::MAX_CONVERSATION_CACHE_MIB).contains(&cache_mib) {
         return Err("--conversation-cache-mib must be in [0,131072] MiB".into());
     }
-    let resident = resident_bytes(ctx)? + cache_mib as u64 * MIB;
+    let mut device = resident_bytes(ctx)?;
+    if streams > 1 {
+        // Slot zero is in the base allocation. Each peer needs its own KV, GDP and rollback banks.
+        // The packed pass uses shared scratch. Resume also saves a prompt image per slot.
+        let n = streams as u64;
+        device += (n - 1) * ((DSA_ROWS + 4) * ctx as u64 + 160 * MIB) + 64 * MIB;
+        if resume {
+            device += n * 32 * MIB;
+        }
+    }
+    let resident = device + cache_mib as u64 * MIB;
     let need = u64::try_from(reserve_mib)
         .ok()
         .and_then(|m| m.checked_mul(MIB))
@@ -85,9 +116,9 @@ pub fn admit(host: &HostMemory, ctx: i64, reserve_mib: i64, cache_mib: i64) -> R
         .and_then(|kb| kb.checked_mul(1024))
         .ok_or("NemoChonk: cannot determine available UMA memory")?;
     if need > budget {
-        return Err(format!("NemoChonk UMA memory fit refused: --ctx {ctx}, a {cache_mib} MiB cache and a {reserve_mib} MiB reserve need {need} bytes. Only {budget} bytes are available."));
+        return Err(format!("NemoChonk UMA memory fit refused: --streams {streams}, --ctx {ctx}, a {cache_mib} MiB cache and a {reserve_mib} MiB reserve need {need} bytes. Only {budget} bytes are available."));
     }
-    Ok(())
+    Ok(device)
 }
 
 /// Mirror HostMemoryFromMeminfo in engine/runtime/batch_admission.h. Linux includes free CMA
@@ -117,15 +148,19 @@ pub fn host_from_meminfo(text: &str) -> Result<HostMemory, String> {
     })
 }
 
+pub(super) struct Layout {
+    pub ctx: i64,
+    pub streams: i64,
+    pub reserve: i64,
+    pub device: u64,
+}
+
 /// Apply the same allocation checks to the zero-config CLI and direct server starts.
-/// Return the selected context and the reserve the plugin must enforce at allocation time.
-pub(super) fn preflight(root: &Path, args: &Args, host: &HostMemory) -> Result<(i64, i64), String> {
-    if args.int("streams").unwrap_or(1) != 1
-        || args.int("short_streams").unwrap_or(0) != 0
-        || args.int("short_ctx").unwrap_or(0) != 0
-        || args.flag("serial")
-    {
-        return Err("NemoChonk requires one batch slot. Use --streams 1 without --serial or short slots.".into());
+pub(super) fn preflight(root: &Path, args: &Args, host: &HostMemory) -> Result<Layout, String> {
+    let streams = args.int("streams").unwrap_or(1);
+    check_streams(streams)?;
+    if args.int("short_streams").unwrap_or(0) != 0 || args.int("short_ctx").unwrap_or(0) != 0 || args.flag("serial") {
+        return Err("NemoChonk requires equal batch slots. Do not use --serial or short slots.".into());
     }
     if args.str("state_dir").is_some() || args.int("slot_checkpoints").unwrap_or(0) != 0 {
         return Err("NemoChonk supports in-memory replay without disk state or slot checkpoints.".into());
@@ -154,7 +189,8 @@ pub(super) fn preflight(root: &Path, args: &Args, host: &HostMemory) -> Result<(
     if args.flag("moe_alpha_norm") {
         return Err("NemoChonk does not support --moe-alpha-norm.".into());
     }
-    let ctx = args.int("ctx").unwrap_or(MAX_CONTEXT);
+    // Keep the default total KV capacity at or below one million tokens.
+    let ctx = args.int("ctx").unwrap_or(MAX_CONTEXT / streams);
     let host_reserve = args.int("host_reserve_mib").unwrap_or_else(|| reserve_mib_for_class(host.class));
     if !(1024..=super::run::MAX_CONVERSATION_CACHE_MIB).contains(&host_reserve) {
         return Err("--host-reserve-mib must be in [1024,131072] MiB".into());
@@ -164,7 +200,10 @@ pub(super) fn preflight(root: &Path, args: &Args, host: &HostMemory) -> Result<(
         return Err("NemoChonk requires --admission-reserve-mib in [1024,131072] MiB".into());
     }
     let reserve = reserve.max(host_reserve);
-    admit(host, ctx, reserve, args.int("conversation_cache_mib").unwrap_or(DEFAULT_CACHE_MIB))?;
+    let cache = args.int("conversation_cache_mib").unwrap_or(DEFAULT_CACHE_MIB);
+    let replay = args.int("session_replay").unwrap_or(i64::from(cache != 0));
+    let resume = args.int("slot_resume").unwrap_or(replay) != 0;
+    let device = admit_layout(host, ctx, streams, resume, reserve, cache)?;
     check_snapshot(root)?;
-    Ok((ctx, reserve))
+    Ok(Layout { ctx, streams, reserve, device })
 }

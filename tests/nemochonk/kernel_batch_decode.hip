@@ -1,0 +1,149 @@
+// SPDX-License-Identifier: Apache-2.0
+// Standalone gfx1151 check. Compare the full FP32 bit patterns, not tolerances.
+#include "kernel_fixture.h"
+#include "../../engine/model/nemochonk/kernels/g64.h"
+#include "../../engine/model/nemochonk/kernels/batch_decode.h"
+
+#include <cassert>
+#include <cstring>
+#include <random>
+
+using namespace crucible::nemochonk::kernels;
+using fixture::Buffer;
+
+static std::mt19937 rng(4357);
+
+static std::vector<float> Input(int count) {
+  std::vector<float> x(count);
+  for (auto& v:x) v=(int(rng()%8193)-4096)/4097.f;
+  return x;
+}
+
+static void Check(const Buffer<float>& actual, const std::vector<float>& ref, int count) {
+  const auto got=actual.Get();
+  assert(std::memcmp(got.data(),ref.data(),count*sizeof(float))==0);
+  // Poison a guard row after the last live row. No masked store may reach it.
+  for (size_t i=count;i<got.size();++i) assert(std::isnan(got[i]));
+}
+
+template<bool Round>
+static void Projection(int bits, int n, int k, bool panel=false) {
+  std::vector<uint8_t> codes(n*k*bits/8);
+  for (auto& v:codes) v=rng();
+  std::vector<uint16_t> scales(n*k/(bits==8 ? 64 : 32));
+  for (auto& v:scales) v=format::Bfloat((int(rng()%513)-256)/257.f);
+  Buffer<uint8_t> dw(codes);
+  Buffer<uint16_t> ds(scales);
+  Buffer<float> x(Input(32*k)), y(33*n), one(32*n);
+  g64::Matrix a{dw.ptr,ds.ptr,n,k,panel,bits};
+  for (int r=0;r<32;++r) NK_CHECK(g64::Project<Round>(a,x.ptr+r*k,one.ptr+r*n,1));
+  const auto expected=one.Get();
+  for (int rows=1;rows<=32;++rows) {
+    NK_CHECK(hipMemset(y.ptr,0xff,y.n*sizeof(float)));
+    NK_CHECK(g64::Project<Round>(a,x.ptr,y.ptr,rows,false,true));
+    Check(y,expected,rows*n);
+  }
+}
+
+static void WideBf(int bits) {
+  constexpr int k=3072, n=256;
+  auto data=Input(32*k);
+  for (auto& v:data) v=format::Expand(format::Bfloat(v));
+  std::vector<uint8_t> codes(n*k*bits/8);
+  for (auto& v:codes) v=rng();
+  Buffer<float> x(data), y(33*n), one(32*n);
+  Buffer<uint32_t> work(32*k/2);
+  Buffer<uint8_t> w(codes);
+  Buffer<uint16_t> s(std::vector<uint16_t>(n*k/32,format::Bfloat(.117f)));
+  g64::Matrix a{w.ptr,s.ptr,n,k,false,bits};
+  for (int r=0;r<32;++r) NK_CHECK(g64::Project<false>(a,x.ptr+r*k,one.ptr+r*n,1));
+  auto ref=one.Get();
+  for (int m=7;m<=32;++m) {
+    NK_CHECK(hipMemset(y.ptr,0xff,y.n*sizeof(float)));
+    NK_CHECK(g64::ProjectBf(a,x.ptr,y.ptr,m,work.ptr,false));
+    Check(y,ref,m*n);
+  }
+}
+
+static void DraftHeads() {
+  constexpr int k=3072,n=384,prefix=128;
+  std::vector<uint8_t> raw(n*k);
+  for (auto& v:raw) v=rng();
+  std::vector<float> scores(8*n);
+  for (auto& v:scores) v=float(rng()%8);
+  Buffer<float> prior(scores), x(Input(8*k)), y(9*n), one(8*n);
+  Buffer<uint8_t> codes(raw);
+  Buffer<uint16_t> scales(std::vector<uint16_t>(n*k/64,format::Bfloat(0.17f)));
+  g64::Matrix a{codes.ptr,scales.ptr,prefix,k}, b{codes.ptr,scales.ptr,n,k};
+  for (int r=0;r<8;++r) {
+    NK_CHECK(g64::Draft(a,x.ptr+r*k,one.ptr+r*n));
+    NK_CHECK(g64::DraftTail(b,x.ptr+r*k,one.ptr+r*n,prior.ptr+r*n,prefix));
+  }
+  const auto expected=one.Get();
+  for (int rows=1;rows<=8;++rows) {
+    NK_CHECK(hipMemset(y.ptr,0xff,y.n*sizeof(float)));
+    NK_CHECK(g64::Draft(a,x.ptr,y.ptr,rows,n));
+    NK_CHECK(g64::DraftTail(b,x.ptr,y.ptr,prior.ptr,prefix,rows));
+    Check(y,expected,rows*n);
+  }
+}
+
+static void Experts(bool down) {
+  const int n=down ? 768 : 4096, k=down ? 4096 : 768;
+  std::vector<uint8_t> raw(n*k/2), exponents(n*k/32);
+  for (auto& v:raw) v=rng();
+  for (auto& v:exponents) v=110+rng()%16;
+  Buffer<uint8_t> w(raw), s(exponents), zero(std::vector<uint8_t>(raw.size()));
+  std::vector<const uint8_t*> planes(4*512);
+  const int base=down ? 1024 : 0;
+  for (int id=0;id<512;++id) {
+    planes[base+id]=id%3 ? w.ptr : zero.ptr;
+    planes[base+512+id]=s.ptr;
+  }
+  Buffer<const uint8_t*> table(planes);
+  Buffer<float> x(Input(320*k)), y(321*n), one(320*n);
+  Buffer<int> perm(320), ordinal(320);
+  Buffer<Tile> tiles(TileBound(320));
+  for (int rows:{5,7,8,9,13,16,17,23,31,32}) {
+    const int slots=rows*10;
+    std::vector<int> routes(slots);
+    for (int r=0;r<rows;++r) for (int j=0;j<10;++j) {
+      // Rotate the rank. Repeat one expert across all rows and others less often.
+      routes[r*10+(j+r)%10]=j==0 ? 1 : j==9 ? -1 : 10+j+10*(r%(j+1));
+    }
+    Buffer<int> ids(routes);
+    NK_CHECK(hipMemset(y.ptr,0xff,y.n*sizeof(float)));
+    NK_CHECK(GroupRoutes<true>(ids.ptr,slots,tiles.ptr,perm.ptr,ordinal.ptr,nullptr));
+    const auto plan=tiles.Get();
+    int covered=0;
+    for (int i=0;i<slots;++i) {
+      const auto& t=plan[i];
+      if (t.span>4) assert(i>=slots-slots/5);
+      covered+=t.span;
+    }
+    assert(covered==slots);
+    NK_CHECK(ExpertDecodeGrouped<true>(table.ptr,tiles.ptr,perm.ptr,slots,x.ptr,y.ptr,down,!down,nullptr));
+    for (int r=0;r<rows;++r)
+      NK_CHECK(ExpertDecode<true>(table.ptr,ids.ptr+10*r,1,x.ptr+r*k*(down ? 10 : 1),one.ptr+10*r*n,down,!down,nullptr));
+    Check(y,one.Get(),slots*n);
+  }
+}
+
+int main() {
+  for (int bits:{4,5,6}) {
+    Projection<false>(bits,128,3072);
+    Projection<true>(bits,128,4096);
+  }
+  Projection<false>(8,73,768);
+  Projection<true>(8,128,4096);
+  Projection<false>(8,128,3072,true);
+  Projection<true>(8,128,3072,true);
+  Projection<false>(8,257,3072);
+  Projection<true>(5,128,12288);
+  WideBf(4);
+  WideBf(8);
+  DraftHeads();
+  Experts(false);
+  Experts(true);
+  std::puts("PASS batched projections, draft heads and grouped experts match AR bitwise");
+}

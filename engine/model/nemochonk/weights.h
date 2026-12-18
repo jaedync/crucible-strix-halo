@@ -71,6 +71,16 @@ inline uint64_t Reservation(int context) {
   Require(context > 0 && context <= kNemoContext, "context outside 1..1048576");
   return kResident + kTables + (256ULL<<20) + 262144 + 6440ULL*context;
 }
+// Admission at session creation covers only allocations after engine load.
+// Each additional slot holds a GDP bank, four verification states, a draft
+// anchor and prior logits. Live tail replay also needs a prompt bank.
+inline uint64_t AdditionalReservation(int context, int slots, bool resume, int cache_mib) {
+  Require(context>0 && context<=kNemoContext && slots>=1 && slots<=kMaxSlots && cache_mib>=0,
+          "invalid session memory plan");
+  constexpr uint64_t mib=1ULL<<20;
+  const uint64_t shared=slots==1 ? 0 : (64 + (resume ? slots*32 : 0))*mib;
+  return cache_mib*mib + shared + (slots-1)*(6440ULL*context + 160*mib);
+}
 inline void CheckScales(const std::string& name, const uint8_t* src, size_t bytes) {
   if (name.ends_with(".qscale_weight")) {
     Require(bytes%4 == 0, "partial scale");

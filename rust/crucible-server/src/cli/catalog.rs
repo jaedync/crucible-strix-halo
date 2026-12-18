@@ -53,26 +53,26 @@ pub const CATALOG: &[CatalogEntry] = &[
         alias: "qwen4",
         family: "qwen4",
         display_name: "Qwen4-35B-A3B",
-        repo: "ProCreations/Qwen4-35B-A3B-EXL3-4.5bpw",
-        revision: "main",
-        bpw: "4.5",
-        min_ram_gb: 96,
-        ram_tier: "96 to 128 GB",
-        disk_gb: 39,
-        license: "Apache-2.0",
-        modifiers: &["-canon", "MTP-7", "vision"],
-        default_pick: true,
-    },
-    CatalogEntry {
-        alias: "qwen4-hq",
-        family: "qwen4",
-        display_name: "Qwen4-35B-A3B",
         repo: "heni86/Qwen4-35B-A3B-exl3-4.0bpw-hq",
         revision: "main",
         bpw: "4.08 HQ",
         min_ram_gb: 96,
         ram_tier: "96 to 128 GB",
         disk_gb: 31,
+        license: "Apache-2.0",
+        modifiers: &["-canon", "MTP-7", "vision"],
+        default_pick: true,
+    },
+    CatalogEntry {
+        alias: "qwen4-4.5",
+        family: "qwen4",
+        display_name: "Qwen4-35B-A3B",
+        repo: "ProCreations/Qwen4-35B-A3B-EXL3-4.5bpw",
+        revision: "main",
+        bpw: "4.5",
+        min_ram_gb: 96,
+        ram_tier: "96 to 128 GB",
+        disk_gb: 39,
         license: "Apache-2.0",
         modifiers: &["-canon", "MTP-7", "vision"],
         default_pick: false,
@@ -139,13 +139,13 @@ pub const CATALOG: &[CatalogEntry] = &[
         display_name: "NemoChonk-Nano-95B-A7B-Preview",
         repo: "mistralai/NemoChonk-Nano-95B-A7B-Preview",
         revision: "9cd610c3f4de49ebdaed5ca745acee74757713d6",
-        bpw: "MXFP4/FP8",
+        bpw: "4.41 (MXFP4+Q4/5/6)",
         min_ram_gb: 96,
-        ram_tier: "96 GB",
+        ram_tier: "96 to 128 GB",
         disk_gb: 64,
         license: "Mistral 5 Ecosystem Open-Weight License",
-        modifiers: &["MTP"],
-        default_pick: false,
+        modifiers: &["MTP-3"],
+        default_pick: true,
     },
     CatalogEntry {
         alias: "inkling2",
@@ -179,26 +179,26 @@ pub const CATALOG: &[CatalogEntry] = &[
         alias: "glm5",
         family: "glm5next",
         display_name: "GLM-5.3-Flash",
-        repo: "tekosML/GLM-5.3-Flash-EXL3-91GB",
-        revision: "main",
-        bpw: "91 GB",
-        min_ram_gb: 128,
-        ram_tier: "128 GB",
-        disk_gb: 98,
-        license: "MIT",
-        modifiers: &["MTP-3", "vision"],
-        default_pick: true,
-    },
-    CatalogEntry {
-        alias: "glm5-2.60",
-        family: "glm5next",
-        display_name: "GLM-5.3-Flash",
         repo: "turboderp/GLM-5.3-Flash-exl3",
         revision: "sc_2.60bpw",
         bpw: "2.60",
         min_ram_gb: 128,
         ram_tier: "128 GB",
         disk_gb: 109,
+        license: "MIT",
+        modifiers: &["MTP-3", "vision"],
+        default_pick: true,
+    },
+    CatalogEntry {
+        alias: "glm5-91g",
+        family: "glm5next",
+        display_name: "GLM-5.3-Flash",
+        repo: "tekosML/GLM-5.3-Flash-EXL3-91GB",
+        revision: "main",
+        bpw: "91 GB",
+        min_ram_gb: 128,
+        ram_tier: "128 GB",
+        disk_gb: 98,
         license: "MIT",
         modifiers: &["MTP-3", "vision"],
         default_pick: false,
@@ -868,7 +868,7 @@ mod tests {
     #[test]
     fn alias_resolution_supports_short_names_full_specs_and_prefers_existing_local_path() {
         let (spec, entry) = resolve_model_spec("qwen4").unwrap();
-        assert_eq!(spec.repo_id(), "ProCreations/Qwen4-35B-A3B-EXL3-4.5bpw");
+        assert_eq!(spec.repo_id(), "heni86/Qwen4-35B-A3B-exl3-4.0bpw-hq");
         assert_eq!(spec.revision, "main");
         assert_eq!(entry.unwrap().alias, "qwen4");
 
@@ -878,7 +878,11 @@ mod tests {
 
         let (spec_full, matched) = resolve_model_spec("turboderp/GLM-5.3-Flash-exl3@sc_2.60bpw").unwrap();
         assert_eq!(spec_full.repo_id(), "turboderp/GLM-5.3-Flash-exl3");
-        assert_eq!(matched.unwrap().alias, "glm5-2.60");
+        assert_eq!(matched.unwrap().alias, "glm5");
+
+        let (spec_glm_alt, matched_alt) = resolve_model_spec("glm5-91g").unwrap();
+        assert_eq!(spec_glm_alt.repo_id(), "tekosML/GLM-5.3-Flash-EXL3-91GB");
+        assert_eq!(matched_alt.unwrap().alias, "glm5-91g");
 
         let (spec_custom, matched_none) = resolve_model_spec("custom-org/custom-model@rev1").unwrap();
         assert_eq!(spec_custom.repo_id(), "custom-org/custom-model");
@@ -1034,7 +1038,9 @@ mod tests {
         assert_eq!(doc.get("checkpoints").and_then(Value::as_list).unwrap().len(), 3);
 
         // H7: resolve_pull_spec resolves alias even when a local directory matches the alias name.
-        assert_eq!(resolve_pull_spec("qwen4").unwrap().0.repo_id(), "ProCreations/Qwen4-35B-A3B-EXL3-4.5bpw");
+        assert_eq!(resolve_pull_spec("qwen4").unwrap().0.repo_id(), "heni86/Qwen4-35B-A3B-exl3-4.0bpw-hq");
+        assert_eq!(resolve_pull_spec("qwen4-4.5").unwrap().0.repo_id(), "ProCreations/Qwen4-35B-A3B-EXL3-4.5bpw");
+        assert!(find_alias("nemochonk").unwrap().default_pick);
         // L4: Hugging Face repos containing `--` in repo name are preserved.
         assert_eq!(parse_hf_model_dir_name("models--org--foo--bar").as_deref(), Some("org/foo--bar"));
         // M10: MemoryClass::Small excludes 128 GB and 328 GB models from starter picks.

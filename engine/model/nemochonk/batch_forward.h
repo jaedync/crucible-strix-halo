@@ -1,0 +1,181 @@
+#pragma once
+
+namespace crucible::nemochonk {
+inline void Network::RunRecurrent(kernels::GdpRows io,kernels::GdpWeights weights,int layer) {
+  // The Y coordinate is a sequence, never a row. Each block advances the
+  // complete interval for one head, including every tentative GDP state.
+  const dim3 grid(kernels::kGdpHeads,pass_->sequences);
+  auto launch=[&]<bool Save>() {
+    kernels::gdp_detail::scan<512,Save,true><<<grid,512>>>(0,weights,io,{}, {},DevicePass()->gdp,layer);
+    HIP_OK(hipGetLastError());
+  };
+  if (pass_->verify) launch.template operator()<true>();
+  else launch.template operator()<false>();
+}
+
+inline void Network::BatchHead(const float* h, int m) {
+  compacted_=false;
+  logit_rows_=m;
+  host_.clear();
+  if (exact_) {
+    gpu::ExactHead(plan_.head,h,Scores(),m);
+    return;
+  }
+  auto* a=&a_->gpu;
+  if (m>6) HIP_OK(kernels::g64::ProjectBf(plan_.target_head,h,Scores(),m,reinterpret_cast<uint32_t*>(a->prepared),false));
+  else HIP_OK(kernels::g64::Project<false>(plan_.target_head,h,Scores(),m,false,true));
+  gpu::SelectTarget(a,Scores(),m,selected_.data());
+  if (!pass_->sampled) return;
+  HIP_OK(hipMemsetAsync(a->packets,0,m*sizeof(Packet),0));
+  gpu::Gather<true><<<dim3(gpu::kCandidates,m),256>>>(Scores(),a->target,a->packets,0,DevicePass()->races);
+  Buffer::Fetch(packets_.data(),a->packets,m*sizeof(Packet));
+  for (int i=0;i<m;++i) if (pass_->races[i].temperature>0) selected_[i]=-2;
+}
+
+inline void Network::DraftRows(const gpu::Pass& p,int m) {
+  gpu::DraftInputs(DevicePass(),plan_.embedding,a_->temp,a_->x,m);
+  Norm(a_->temp,a_->temp,plan_.embed_norm,m);
+  Norm(a_->x,a_->x,plan_.hidden_norm,m);
+  gpu::Concat<<<dim3(kWidth/256,m),256>>>(a_->concat,a_->temp,a_->x);
+  Mx(a_->residual,Prepare(a_->concat,2*m*kWidth),plan_.input,m);
+  Norm(a_->shortcut,a_->residual,plan_.shortcut_norm,m);
+  Norm(a_->x,a_->residual,plan_.attention_norm,m);
+  Attention(plan_.draft_attention,m,0,kDsa);
+  Ops::Add(a_->residual,a_->residual,a_->update,m*kWidth,false);
+  Norm(a_->x,a_->residual,plan_.ffn_norm,m);
+  Ops::Round(a_->residual,m*kWidth);
+  Mixture(plan_.draft_experts,m,true);
+  Ops::Add(a_->residual,a_->residual,a_->update,m*kWidth,false);
+  Norm(a_->hidden,a_->residual,plan_.final_norm,m);
+  if (exact_) gpu::ExactHead(plan_.head,a_->hidden,Scores(),m);
+  else {
+    // The contextual tail must see the last committed target row, not
+    // the last row that happened to occupy the shared result buffer.
+    static_assert(sizeof(a_->expert_mid)>=kMaxSlots*kVocab*sizeof(float));
+    gpu::GatherRows<<<dim3(kVocab/256,m),256>>>(a_->expert_mid,DevicePass()->prior,kVocab);
+    HIP_OK(kernels::g64::Draft(plan_.draft_head,a_->hidden,Scores(),m,kVocab));
+    HIP_OK(kernels::g64::DraftTail(plan_.target_head,a_->hidden,Scores(),a_->expert_mid,plan_.draft_head.n,m));
+  }
+  gpu::SelectDraft(&a_->gpu,Scores(),m,DevicePass(),p.sampled);
+}
+
+inline void Network::ProposeBatch(std::span<const DecodeRow> rows,gpu::Windows& windows) {
+  for (int step=0;step<3;++step) {
+    gpu::Pass p{};
+    int active[kMaxSlots];
+    for (size_t i=0;i<rows.size();++i) {
+      const auto& r=rows[i];
+      const auto& w=windows[i];
+      if (w.stopped || step>=r.depth) continue;
+      auto& s=*slots_[r.slot];
+      active[p.count]=int(i);
+      p.source[p.count]=step ? w.feedback : s.Anchor();
+      p.prior[p.count]=reinterpret_cast<float*>(s.prior.Data());
+      p.attention[kDsa].Add(s.kv[kDsa],r.pos+step-1);
+      p.Append(w.input[step],r.pos+step+1,s.race);
+    }
+    if (!p.count) break;
+    pass_=&p;
+    Buffer::Upload(DevicePass(),&p,sizeof(p));
+    DraftRows(p,p.count);
+    int ids[kMaxSlots];
+    Buffer::Fetch(ids,a_->gpu.target,p.count*sizeof(int));
+    std::array<float,kMaxSlots*gpu::kCandidates> scores;
+    if (!exact_) Buffer::Fetch(scores.data(),a_->gpu.maxima,p.count*gpu::kCandidates*sizeof(float));
+    for (int i=0;i<p.count;++i) {
+      auto& w=windows[active[i]];
+      const auto action=exact_ ? DraftAction::Continue : PlanDraft(step,ScoreLead(scores.data()+i*gpu::kCandidates));
+      w.stopped=action!=DraftAction::Continue;
+      if (action==DraftAction::Discard) continue;
+      w.feedback=a_->hidden+i*kWidth;
+      w.input[w.count++]=ids[i];
+    }
+    pass_=nullptr;
+  }
+}
+
+inline void Network::TeachBatch(std::span<const DecodeRow> rows,const gpu::Windows& windows) {
+  gpu::Pass p{};
+  for (size_t i=0;i<rows.size();++i) {
+    const auto& r=rows[i];
+    if (!r.mtp) continue;
+    const auto& w=windows[i];
+    auto& s=*slots_[r.slot];
+    // Proposal zero already used the true anchor. Replace subsequent
+    // provisional rows with teacher-forced keys from this slot only.
+    for (int j=r.depth>0;j<w.kept;++j) {
+      p.source[p.count]=j ? a_->hidden+(w.first+j-1)*kWidth : s.Anchor();
+      p.attention[kDsa].Add(s.kv[kDsa],r.pos+j-1);
+      p.Append(w.input[j],0,{});
+    }
+  }
+  const int m=p.count;
+  if (!m) return;
+  Buffer::Upload(DevicePass(),&p,sizeof(p));
+  gpu::DraftInputs(DevicePass(),plan_.embedding,a_->temp,a_->x,m);
+  Norm(a_->temp,a_->temp,plan_.embed_norm,m);
+  Norm(a_->x,a_->x,plan_.hidden_norm,m);
+  gpu::Concat<<<dim3(kWidth/256,m),256>>>(a_->concat,a_->temp,a_->x);
+  Mx(a_->residual,Prepare(a_->concat,2*m*kWidth),plan_.input,m);
+  Norm(a_->x,a_->residual,plan_.attention_norm,m);
+  Keys(plan_.draft_attention,Prepare(a_->x,m*kWidth),m);
+  gpu::PackRows<true><<<m,160>>>(DevicePass()->attention[kDsa].rows,a_->k,a_->v,nullptr,a_->ik,nullptr,nullptr);
+  HIP_OK(hipGetLastError());
+}
+
+inline void Network::CommitBatch(std::span<const DecodeRow> rows,const gpu::Windows& windows) {
+  TeachBatch(rows,windows);
+  logit_rows_=0;
+  for (size_t i=0;i<rows.size();++i) {
+    const auto& w=windows[i];
+    auto& s=*slots_[rows[i].slot];
+    if (w.count>1) gpu::Accept(s.live.Data(),s.saved.Data(),w.kept);
+    const int last=w.first+w.kept-1;
+    Buffer::Copy(s.Anchor(),a_->hidden+last*kWidth,kWidth*sizeof(float));
+    if (!exact_) Buffer::Copy(s.prior.Data(),Scores()+last*kVocab,kVocab*sizeof(float));
+    // The ABI may copy only emitted rows, never a rejected suffix.
+    for (int j=w.first;j<=last;++j) published_[logit_rows_++]=j;
+  }
+  compacted_=true;
+  CheckLaunch();
+}
+
+inline void Network::DecodeBatch(std::span<const DecodeRow> rows,const AcceptRows& accept) {
+  if (!metadata_.Data()) return Model::DecodeBatch(rows,accept);
+  Require(!rows.empty() && rows.size()<=kMaxSlots,"invalid slot batch");
+  gpu::Windows windows{};
+  unsigned used=0;
+  for (size_t i=0;i<rows.size();++i) {
+    const auto& r=rows[i];
+    Require(r.slot>=0 && r.slot<kMaxSlots && slots_[r.slot] && !(used&(1u<<r.slot)) &&
+            r.depth>=0 && r.depth<=3 && r.pos>0 && r.pos<cap_-r.depth,"invalid slot window");
+    used|=1u<<r.slot;
+    windows[i].input[0]=r.token;
+  }
+  ProposeBatch(rows,windows);
+  gpu::Pass p{};
+  for (size_t i=0;i<rows.size();++i) {
+    const auto& r=rows[i];
+    auto& w=windows[i];
+    auto& s=*slots_[r.slot];
+    w.first=p.count;
+    p.verify|=w.count>1;
+    p.gdp[p.sequences++]={reinterpret_cast<float*>(s.live.Data()),reinterpret_cast<float*>(s.saved.Data()),
+                          w.first,w.count};
+    for (int j=0;j<w.count;++j) {
+      for (int l=0;l<kDsa;++l) p.attention[l].Add(s.kv[l],r.pos+j);
+      p.Append(w.input[j],r.pos+j,s.race);
+    }
+  }
+  pass_=&p;
+  Buffer::Upload(DevicePass(),&p,sizeof(p));
+  Target({p.tokens,size_t(p.count)},0,p.count);
+  for (size_t i=0;i<rows.size();++i) {
+    auto& w=windows[i];
+    w.kept=accept(int(i),w.first,{w.input,size_t(w.count)});
+    Require(w.kept>0 && w.kept<=w.count,"invalid committed row count");
+  }
+  CommitBatch(rows,windows);
+  pass_=nullptr;
+}
+}  // namespace crucible::nemochonk

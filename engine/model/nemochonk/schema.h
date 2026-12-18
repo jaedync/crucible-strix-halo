@@ -13,6 +13,7 @@ inline constexpr std::string_view kPattern =
 inline constexpr int kWidth = 3072, kVocab = 262144, kNemoContext = 1 << 20;
 inline constexpr int kDenseWidth = 4*kWidth, kVisionInner = 3*2048;
 inline constexpr int kExperts = 512, kTop = 10, kLatent = 768, kInner = 4096;
+inline constexpr int kMaxSlots = 8;
 inline constexpr int kGdp = 32, kDsa = 8, kMoe = 28, kExactChunk = 256;
 #ifdef __HIPCC__
 static constexpr int kChunk = 2048;

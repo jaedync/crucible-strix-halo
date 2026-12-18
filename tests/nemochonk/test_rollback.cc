@@ -3,6 +3,7 @@
 #include "../../engine/runtime/sha256.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -42,7 +43,7 @@ void Record(const crucible_event_t* e, void* data) {
   }
 }
 
-Run Generate(crucible_engine_t* engine, crucible_session_t* session, int vocab, int spec, double temperature) {
+Run Generate(crucible_engine_t* engine, crucible_session_t* session, int vocab, int spec, double temperature, double min_p=0) {
   Run run;
   run.tokens.reserve(kSteps);
   // A missing write must fail the finite check, even if both passes skip it.
@@ -57,6 +58,7 @@ Run Generate(crucible_engine_t* engine, crucible_session_t* session, int vocab, 
   r.spec = spec;
   r.top_p = r.repetition_penalty = 1;
   r.temperature = temperature;
+  r.min_p = min_p;
   r.seed = 1257;
   Check(crucible_session_open(session,id,&r,Record,&run));
   for (int pass=0; !run.done && pass<kSteps+2; ++pass) {
@@ -94,26 +96,107 @@ void Compare(crucible_engine_t* engine, crucible_session_t* session, int vocab, 
                 static_cast<long long>(mtp.accepted),static_cast<long long>(mtp.proposed));
   }
 }
+// Change the order, width, sampling policy and depth in the same session.
+// A single-row AR reference fixes every committed bit, including the logits
+// after a rejection and the first row after cancellation and reuse.
+struct Batch {
+  std::array<Run,8> runs;
+  static void Event(const crucible_event_t* e, void* opaque) {
+    auto& batch=*static_cast<Batch*>(opaque);
+    Record(e,&batch.runs.at(e->request_id-1));
+  }
+};
+
+struct Reference { Run greedy, sampled; };
+
+void Mixed(crucible_engine_t* engine, crucible_session_t* session, int vocab, int slots, const Reference& scalar) {
+  Batch batch;
+  std::vector<float> row(vocab);
+  auto check=[&](uint64_t id,size_t index,int offset) {
+    auto& r=batch.runs[id-1];
+    const auto& ref=id%2 ? scalar.sampled : scalar.greedy;
+    Check(crucible_engine_copy_logits(engine,offset,1,row.data(),row.size()));
+    if (r.error || r.tokens.at(index)!=ref.tokens.at(index) ||
+        std::memcmp(row.data(),ref.logits.data()+index*vocab,vocab*sizeof(float)))
+      throw std::runtime_error("cross-slot token or logit mismatch");
+  };
+  auto open=[&](uint64_t id) {
+    crucible_open_req_t r{};
+    r.struct_size=sizeof(r);
+    r.ids=prompt;
+    r.n_ids=std::size(prompt);
+    r.stop_mode=CRUCIBLE_STOP_LIST;
+    r.max_tokens=16+int(id);
+    r.spec=int(id%4);
+    r.top_p=r.repetition_penalty=1;
+    r.seed=1257;
+    if (id%2) { r.temperature=.7; r.min_p=.005; }
+    Check(crucible_session_open(session,id,&r,Batch::Event,&batch));
+    Check(crucible_session_prefill(session,id,nullptr,0,0,Batch::Event,&batch));
+    check(id,0,0);
+  };
+  std::vector<uint64_t> ids{1,2,3,4,5,6,7,8};
+  ids.resize(slots);
+  for (auto id:ids) open(id);
+  for (int pass=0;!ids.empty() && pass<kSteps;++pass) {
+    if (pass==2) {
+      Check(crucible_session_close(session,3));
+      batch.runs[2]={};
+      open(3);
+    }
+    std::rotate(ids.begin(),ids.begin()+1,ids.end());
+    std::array<size_t,8> first{};
+    for (auto id:ids) first[id-1]=batch.runs[id-1].tokens.size();
+    Check(crucible_session_verify_step(session,ids.data(),ids.size(),Batch::Event,&batch));
+    int offset=0;
+    for (auto id:ids) {
+      const auto& run=batch.runs[id-1];
+      if (run.tokens.size()<=first[id-1]) throw std::runtime_error("no decode progress");
+      for (size_t i=first[id-1];i<run.tokens.size();++i) check(id,i,offset++);
+    }
+    if (crucible_engine_copy_logits(engine,offset,1,row.data(),row.size())!=CRUCIBLE_E_INVALID_ARGUMENT)
+      throw std::runtime_error("uncommitted batch row visible");
+    std::erase_if(ids,[&](auto id){return batch.runs[id-1].done;});
+  }
+  for (size_t i=0;i<size_t(slots);++i)
+    if (!batch.runs[i].done || batch.runs[i].tokens.size()!=17+i) throw std::runtime_error("incomplete batch");
+  std::printf("PASS slots=%d vs one slot: mixed token and full-logit parity, cancellation and reuse\n",slots);
+}
+template<class F> void WithSession(const char* root,int slots,F test) {
+  crucible_load_cfg_t cfg{sizeof(cfg),root,1048576/slots,16,-1,0};
+  crucible_engine_t* engine = nullptr;
+  Check(crucible_engine_load(&cfg,&engine));
+  std::unique_ptr<crucible_engine_t,decltype(&crucible_engine_free)> owned(engine,crucible_engine_free);
+  crucible_engine_info_t info{};
+  info.struct_size = sizeof(info);
+  Check(crucible_engine_get_info(engine,&info));
+  if (info.is_fake || info.vocab != 262144) throw std::runtime_error("expected Nano");
+  crucible_session_cfg_t options{sizeof(options),slots,0,0};
+  crucible_session_t* session = nullptr;
+  Check(crucible_session_create(engine,&options,&session));
+  std::unique_ptr<crucible_session_t,decltype(&crucible_session_free)> active(session,crucible_session_free);
+  test(engine,session,info.vocab);
+  Check(crucible_session_free(active.release()));
+  Check(crucible_engine_free(owned.release()));
+}
 }  // namespace
 
 int main(int argc, char** argv) {
-  if (argc != 2) return 2;
+  const bool batch=argc==3 && !std::strcmp(argv[2],"--batch");
+  if (argc!=2 && !batch) return 2;
   try {
-    crucible_load_cfg_t cfg{sizeof(cfg),argv[1],1048576,16,-1,0};
-    crucible_engine_t* engine = nullptr;
-    Check(crucible_engine_load(&cfg,&engine));
-    std::unique_ptr<crucible_engine_t,decltype(&crucible_engine_free)> owned(engine,crucible_engine_free);
-    crucible_engine_info_t info{};
-    info.struct_size = sizeof(info);
-    Check(crucible_engine_get_info(engine,&info));
-    if (info.is_fake || info.vocab != 262144) throw std::runtime_error("expected Nano");
-    crucible_session_cfg_t options{sizeof(options),1,0,0};
-    crucible_session_t* session = nullptr;
-    Check(crucible_session_create(engine,&options,&session));
-    std::unique_ptr<crucible_session_t,decltype(&crucible_session_free)> active(session,crucible_session_free);
-    for (double temperature : {0.,0.7}) Compare(engine,session,info.vocab,temperature);
-    Check(crucible_session_free(active.release()));
-    Check(crucible_engine_free(owned.release()));
+    Reference scalar;
+    WithSession(argv[1],1,[&](auto* engine,auto* session,int vocab) {
+      if (batch) {
+        scalar.greedy=Generate(engine,session,vocab,0,0);
+        scalar.sampled=Generate(engine,session,vocab,0,.7,.005);
+      } else for (double temperature : {0.,0.7}) Compare(engine,session,vocab,temperature);
+    });
+    if (batch) for (int slots : {4,8}) {
+      WithSession(argv[1],slots,[&](auto* engine,auto* session,int vocab) {
+        Mixed(engine,session,vocab,slots,scalar);
+      });
+    }
   } catch (const std::exception& error) {
     std::fprintf(stderr,"Nano rollback: %s\n",error.what());
     return 1;

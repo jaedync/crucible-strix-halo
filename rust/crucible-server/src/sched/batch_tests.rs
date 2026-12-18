@@ -345,6 +345,30 @@ fn build_runs_outside_admission_and_queue_limits_still_apply() {
 }
 
 #[test]
+fn nano_branch_waits_for_the_exact_system_cut_not_a_whole_pass() {
+    use super::backend::build_job;
+    let mut s = scripted();
+    s.batch.shared.config_mut().model.arch = "nemochonk".into();
+    s.batch.prefix_grid = Some(1);
+    let options = SubmitOptions { cache_prefix_tokens: Some(Value::Int(513)), ..SubmitOptions::new() };
+    let job = |token| {
+        let mut ids = vec![7; 513];
+        ids.push(token);
+        build_job(&s.batch.shared, &ids, &request(1), &options).unwrap()
+    };
+    let (producer, consumer) = (job(6), job(7));
+    s.batch.free_contexts.push(2048);
+    s.link.respond(|_| {
+        vec![v(r#"{"event":"opened","request_id":1,"slot_generation":2,"slot_context":2048}"#), batch_end("open")]
+    });
+    s.batch.open(&producer, 2048).unwrap();
+    s.batch.active.get_mut(&1).unwrap().prefilled = 512;
+    assert!(s.batch.wait_for_prefix(&consumer));
+    s.batch.active.get_mut(&1).unwrap().prefilled = 513;
+    assert!(!s.batch.wait_for_prefix(&consumer));
+}
+
+#[test]
 fn late_glm_branch_waits_only_for_a_shared_snapshot() {
     use super::backend::build_job;
     for marked in [0, 1, 4] {
@@ -514,6 +538,73 @@ fn test_interleave_range() {
             plan(&BatchOptions { context: 128, streams: 2, prefill_interleave: bad, ..BatchOptions::default() }),
             Err(SchedError::Value(_))
         ));
+    }
+}
+
+#[test]
+fn nano_interleave_reserves_one_pass_per_chunk() {
+    let mut s = scripted();
+    s.batch.shared.config_mut().model.arch = "nemochonk".into();
+    s.batch.model_layers = 72;
+    s.batch.interleave_min_rows = 0;
+    let decoder = job_with(d(r#"{"ids":[1],"max_tokens":16}"#), super::scheduler::PASS_EVENTS);
+    let mut ready = live(decoder.clone());
+    ready.ready = true;
+    s.batch.active.insert(2, ready);
+    for every in 1..=47 {
+        s.batch.prefill_interleave = every;
+        assert_eq!(s.batch.interleave_decoders(1, 256).unwrap(), vec![2], "every={every}");
+    }
+    assert!(decoder.events.put_nowait(token(2, 2, 3)).is_ok());
+    assert!(s.batch.interleave_decoders(1, 256).unwrap().is_empty());
+}
+
+#[test]
+fn nano_counts_verified_rows_including_rejected_drafts() {
+    // A legacy Nano plugin omits pass_rows. Other architectures still use their own row caps.
+    let report = r#", "pass_rows": 26"#;
+    for (arch, field, expected) in [("nemochonk", report, 26), ("nemochonk", "", 8), ("qwen4_exp", report, 8)] {
+        let mut s = scripted();
+        s.batch.shared.config_mut().model.arch = arch.into();
+        for id in 1..=8 {
+            let mut entry = live(job(r#"{"ids":[1],"max_tokens":16,"spec":3}"#));
+            entry.generation = id;
+            s.batch.active.insert(id, entry);
+            s.link.push([token(id, id, 3)]);
+        }
+        s.link.push([v(&format!(r#"{{"event":"batch_end","op":"verify_step"{field}}}"#))]);
+        s.batch.command(d(r#"{"op":"verify_step","request_ids":[1,2,3,4,5,6,7,8]}"#), None).unwrap();
+        for entry in s.batch.active.values() {
+            assert_eq!(int_of(entry.job.turn_get("pass_rows").as_ref()), Some(expected));
+        }
+    }
+}
+
+#[test]
+fn nano_interleaved_rows_must_cover_the_tokens_and_fit_the_request() {
+    for rows in ["1", "3", "5", "true", "null", "3.0"] {
+        let mut s = scripted();
+        s.batch.shared.config_mut().model.arch = "nemochonk".into();
+        s.batch.active.insert(1, live(job(r#"{"ids":[1],"max_tokens":4}"#)));
+        let decoder = job(r#"{"ids":[1],"max_tokens":16,"spec":3}"#);
+        let mut entry = live(decoder.clone());
+        entry.generation = 2;
+        s.batch.active.insert(2, entry);
+        s.link.push([
+            token(2, 2, 3),
+            token(2, 2, 4),
+            v(&format!(r#"{{"event":"batch_part","op":"verify_step","pass_rows":{rows}}}"#)),
+            batch_end("prefill"),
+        ]);
+        let result = s.batch.command(d(r#"{"op":"prefill","request_id":1,"request_ids":[2],"every":1}"#), None);
+        if rows == "3" {
+            result.unwrap();
+            assert_eq!(int_of(decoder.turn_get("pass_rows").as_ref()), Some(3));
+        } else {
+            assert!(err_is_runtime(result), "{rows}");
+            assert!(decoder.events.is_empty());
+            assert!(decoder.turn_get("pass_rows").is_none());
+        }
     }
 }
 

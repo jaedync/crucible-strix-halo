@@ -103,15 +103,23 @@ __global__ void StripeW2(uint8_t* const* planes) {
 // As for the BF16 projections, use finite model activations (|x| < 2^122).
 template<int Cache, int K, int N, bool Stagger, int Count, bool Striped=false>
 __device__ __forceinline__ void ExpertRows(
-    ExpertTable table, int id, const int* slots, const float* x, float* y, bool activate) {
+    ExpertTable table, int id, const int* slots, const float* x, float* y, bool activate, int valid=Count) {
   const int lane = threadIdx.x & 31;
   const int row = blockIdx.x*kWaves+(threadIdx.x>>5);
   const int index = (K==768 ? 0 : 2*kExperts) + id;
   const auto wr = StreamRsrc(reinterpret_cast<const uint32_t*>(table[index]),N*K/2);
   const auto sr = StreamRsrc(reinterpret_cast<const uint32_t*>(table[index+kExperts]),N*K/32);
+  // Only wide grouped decode has a partial tile. Distribute those route
+  // IDs across the wave instead of reserving 32 scalar register pairs.
+  const int route=Count>4 ? slots[min(lane,valid-1)] : 0;
   const float* src[Count];
 #pragma unroll
-  for (int r=0;r<Count;++r) src[r]=x+(K==768 ? slots[r]/kTop : slots[r])*K;
+  for (int r=0;r<Count;++r) {
+    if constexpr (Count>4) {
+      const int slot=__shfl(route,r,32);
+      src[r]=x+(K==768 ? slot/kTop : slot)*K;
+    } else src[r]=x+(K==768 ? slots[r]/kTop : slots[r])*K;
+  }
   // One coalesced read per scale row. Wave-local row numbers belong in
   // voffset: a divergent soffset emits a serialized waterfall loop.
   const unsigned exps = __builtin_amdgcn_raw_buffer_load_b32(sr,row*(K/32)+min(lane,K/128-1)*4,0,Cache);
@@ -129,18 +137,40 @@ __device__ __forceinline__ void ExpertRows(
     const unsigned s = __shfl(exps,j/128+(lane>>4),32);
     const float scale = format::Scale(s >> ((lane & 12)*2));
     const NemoHalf8 a = Unpack(p);
+    if constexpr (Count>4) {
+      // Keep eight independent input loads in flight for each four routes.
 #pragma unroll
-    for (int r=0;r<Count;++r) {
-      float part=0;
+      for (int base=0;base<Count;base+=4) {
+        if (base>=valid) continue;
+        float v[4][8];
 #pragma unroll
-      for (int i=0;i<8;++i) part=fmaf(float(a[i]),src[r][j+lane*8+i],part);
-      sum[r]=fmaf(part,scale,sum[r]);
+        for (int r=0;r<4;++r) __builtin_memcpy(v[r],src[base+r]+j+lane*8,sizeof(v[r]));
+        __builtin_amdgcn_sched_barrier(0);
+#pragma unroll
+        for (int r=0;r<4;++r) {
+          float part=0;
+#pragma unroll
+          for (int i=0;i<8;++i) part=fmaf(float(a[i]),v[r][i],part);
+          sum[base+r]=fmaf(part,scale,sum[base+r]);
+        }
+      }
+    } else {
+#pragma unroll
+      for (int r=0;r<Count;++r) {
+        float part=0;
+#pragma unroll
+        for (int i=0;i<8;++i) part=fmaf(float(a[i]),src[r][j+lane*8+i],part);
+        sum[r]=fmaf(part,scale,sum[r]);
+      }
     }
   }
 #pragma unroll
   for (int r=0;r<Count;++r) {
     float value=Sum(sum[r]);
-    if (!lane) y[slots[r]*N+row]=activate ? format::ClampedSquare(format::Expand(format::Bfloat(value))) : value;
+    if constexpr (Count>4) {
+      const int dst=__shfl(route,r,32);
+      if (!lane && r<valid) y[dst*N+row]=activate ? format::ClampedSquare(format::Expand(format::Bfloat(value))) : value;
+    } else if (!lane) y[slots[r]*N+row]=activate ? format::ClampedSquare(format::Expand(format::Bfloat(value))) : value;
   }
 }
 

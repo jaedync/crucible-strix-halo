@@ -48,6 +48,13 @@ struct GdpState {
   float* history;  // [3,16896], raw QKV from the oldest to the latest token
 };
 
+// One descriptor per active sequence, not per token. The packed row
+// interval shares a single ordered convolution and recurrent history.
+struct GdpWindow {
+  float *live, *saved;
+  int first, count;
+};
+
 struct WideFactors { float values[4][3]; };
 
 struct WideRead {
@@ -156,9 +163,31 @@ struct Head {
 // Four waves prepare Q and K. The next 48 lanes prepare V. Wave 6 gates
 // and normalizes the result. Wave 7 prepares the scalar recurrence factors.
 // All waves participate in every update and readout.
-template <int Threads, bool Snapshots>
+template <int Threads, bool Snapshots, bool Batched=false>
 __global__ void __launch_bounds__(Threads) scan(int rows, GdpWeights weights, GdpRows io,
-                                                GdpState initial, GdpState dest) {
+                                                GdpState initial, GdpState dest,
+                                                const GdpWindow* windows=nullptr, int layer=0) {
+  if constexpr (Batched) {
+    const auto w = windows[blockIdx.y];
+    const int f=w.first;
+    rows=w.count;
+    io.qkv_gate += f*io.qkv_stride;
+    io.decay_beta += f*io.logit_stride;
+    io.output += f*io.output_stride;
+    if (io.key) {
+      io.key += f*kQ*kSteps;
+      io.value += f*kGdpOutput*kSteps;
+      io.gate += f*kGdpOutput;
+      io.beta += f*kGdpHeads*kSteps;
+    }
+    auto* live=w.live+layer*(kGdpMatrix+3*kGdpChannels);
+    initial={live,live+kGdpMatrix};
+    if constexpr (Snapshots) {
+      auto* saved=w.saved+layer*(4*kGdpMatrix+6*kGdpChannels);
+      // A sibling without a draft can publish its one row in place.
+      dest=rows==1 ? initial : GdpState{saved,saved+4*kGdpMatrix};
+    } else dest=initial;
+  }
   static_assert(Threads == 256 || Threads == 512);
   constexpr int values = kValue / (Threads / 32);
   __shared__ Head head;

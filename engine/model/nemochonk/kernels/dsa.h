@@ -196,12 +196,17 @@ __device__ __forceinline__ int64_t index_peer(int64_t x) {
 
 // Four groups of eight lanes per wave. Each lane owns 16 columns for all four heads.
 // Scan a page per block. Reuse the decoded Q over four independent groups of keys.
-template <int CacheHint>
+template <int CacheHint, class Batch=DsaBatch>
 __global__ void __launch_bounds__(128) index_scores(const DsaIndexQuery* __restrict__ query,
                                                     const DsaIndexPage* __restrict__ pages,
-                                                    float* __restrict__ scores, DsaBatch batch) {
+                                                    float* __restrict__ scores, Batch batch) {
   const int r = blockIdx.y, lane = threadIdx.x & 7;
   const int visible = batch.visible(r);
+  if constexpr (!std::is_same_v<Batch,DsaBatch>) {
+    // A shorter sibling may not even have a page at this index.
+    if (blockIdx.x*64 >= unsigned(visible)) return;
+    pages=batch.rows[r].pages;
+  }
   const auto& q = query[r];
   const auto resource = __builtin_amdgcn_make_buffer_rsrc(
       const_cast<DsaIndexPage*>(pages + blockIdx.x), short(0), sizeof(DsaIndexPage), 0x31004000);
@@ -272,9 +277,9 @@ __device__ __forceinline__ unsigned exclusive(unsigned x, unsigned* tails, unsig
 
 // Find the cutoff by four high-to-low radix passes. Scatter winners in cache
 // order. At the cutoff, consume only the first 'need' equal positions.
-template <class = void>
+template <class Batch=DsaBatch>
 __global__ void __launch_bounds__(256) select_ids(const float* __restrict__ scores,
-                                                  int* __restrict__ ids, DsaBatch batch, int k) {
+                                                  int* __restrict__ ids, Batch batch, int k) {
   __shared__ unsigned bins[256], tails[8], cutoff, ties;
   const int tid = threadIdx.x, r = blockIdx.x, n = batch.visible(r);
   ids += r * k;
@@ -362,10 +367,10 @@ __device__ __forceinline__ float prefill_sum(float x) {
 
 // Each block covers all 16 heads. Eight waves load K, and eight load V. Each
 // wave then owns one query head. Each lane owns four columns in each 128-group.
-template <class Row, bool Prefill>
+template <class Row, bool Prefill, class Batch=DsaBatch>
 __global__ void __launch_bounds__(512) mqa(const float* __restrict__ query, const Row* __restrict__ cache,
                                           const int* __restrict__ ids, float* __restrict__ out,
-                                          float* __restrict__ lse, DsaBatch batch, int k, int splits,
+                                          float* __restrict__ lse, Batch batch, int k, int splits,
                                           Partial* __restrict__ partials) {
   __shared__ F32x4 tile[2][8][2][32];  // [K/V][selected row][scale group][lane]
   __shared__ int live[8];
@@ -373,6 +378,10 @@ __global__ void __launch_bounds__(512) mqa(const float* __restrict__ query, cons
   const int slot = head & 7, part = head >> 3;
   const int split = blockIdx.x, r = blockIdx.y, h = r * 16 + head;
   const int visible = batch.visible(r);
+  if constexpr (!std::is_same_v<Batch,DsaBatch>) {
+    cache=static_cast<const Row*>(batch.rows[r].kv);
+    batch.context=visible;
+  }
   static_assert(std::is_same_v<Row,DsaKvRow> || std::is_same_v<Row,DsaDraftRow>);
   const auto resource = __builtin_amdgcn_make_buffer_rsrc(
       const_cast<Row*>(cache), short(0), unsigned(batch.context * sizeof(Row)), 0x31004000);
@@ -387,7 +396,7 @@ __global__ void __launch_bounds__(512) mqa(const float* __restrict__ query, cons
   const int span = Prefill ? min(k,visible) : k;
   for (int base = split * 8; base < span; base += splits * 8) {
     const int pos = base + slot;
-    const int id = pos < k ? ids[r * k + pos] : -1;
+    const int id = pos < k ? (ids ? ids[r * k + pos] : pos) : -1;
     const bool valid = unsigned(id) < unsigned(visible);
     if (!part && !lane) live[slot] = valid;
 #pragma unroll
