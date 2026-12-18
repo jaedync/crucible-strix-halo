@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 // Opt-in full-vocabulary comparison. Only one checkpoint lives on the GPU at a time.
+// Use --original for tuning. Run both gates together only on a frozen candidate.
+#include "kld_heldout.h"
 #include "../../engine/gfx1151/runtime_memory_policy.h"
 #include "../../engine/model/nemochonk/forward.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <string_view>
 
 namespace {
 using namespace crucible::nemochonk;
@@ -21,10 +24,24 @@ constexpr int prose[]={
     12938,1413,6817,1263,6989,6518,1724,3644,11035,7231,1046,4};
 
 struct Example {
+  const char* name;
   std::span<const int> prompt;
   int limit;
-  std::vector<int> tokens;
-  std::vector<float> logits;
+  std::vector<int> tokens{};
+  std::vector<float> logits{};
+};
+
+struct Score {
+  size_t rows=0;
+  int matches=0;
+  double sum=0;
+
+  double Mean() const { return sum/rows; }
+  void Report(const char* suite) const {
+    Require(rows>0 && std::isfinite(sum),"insufficient valid logit rows");
+    std::printf("KL(exact||runtime) nats=%.17g top1=%d/%zu (%.10f%%) vocab=%d suite=%s\n",
+                Mean(),matches,rows,100.*matches/rows,kVocab,suite);
+  }
 };
 
 int Best(std::span<const float> v) {
@@ -47,13 +64,14 @@ double Divergence(std::span<const float> p, std::span<const float> q, int a, int
   return diff/sp+std::log(sq/sp);
 }
 
-void Replay(Network& net, Example& e, bool exact, double& total, int& matches) {
+void Replay(Network& net, Example& e, bool exact, Score& score) {
   net.Reset();
   int pos=0;
   auto input=e.prompt;
   double sum=0;
   int hits=0;
   e.tokens.reserve(e.limit);
+  e.logits.reserve(size_t(e.limit)*kVocab);
   for (int r=0;r<(exact ? e.limit : int(e.tokens.size()));++r) {
     net.Target(input,pos,1);
     net.Commit(input,pos,false);
@@ -73,31 +91,43 @@ void Replay(Network& net, Example& e, bool exact, double& total, int& matches) {
     input=std::span<const int>(e.tokens).subspan(r,1);
   }
   if (exact) return;
-  std::printf("prompt=%zu rows=%zu KLD=%.17g top1=%d\n",e.prompt.size(),e.tokens.size(),sum/e.tokens.size(),hits);
-  total+=sum;
-  matches+=hits;
+  std::printf("prompt=%zu rows=%zu KLD=%.17g top1=%d case=%s\n",
+              e.prompt.size(),e.tokens.size(),sum/e.tokens.size(),hits,e.name);
+  score.rows+=e.tokens.size();
+  score.sum+=sum;
+  score.matches+=hits;
 }
 }  // namespace
 
 int main(int argc, char** argv) {
-  if (argc!=2) return 2;
+  const std::string_view option=argc==3 ? argv[2] : "";
+  const bool run_original=argc==2 || option=="--original";
+  const bool run_heldout=argc==2 || option=="--heldout";
+  if ((!run_original && !run_heldout) || std::string_view(argv[1]).starts_with("--")) {
+    std::fprintf(stderr,"usage: nemochonk_kld_gpu CHECKPOINT [--original|--heldout]\n");
+    return 2;
+  }
   try {
     Require(crucible::SetRuntimeMemoryDefaults(),"cannot configure HIP memory defaults");
-    Example cases[]={{math,48,{},{}},{prose,128,{},{}}};
-    double sum=0;
-    int matches=0;
+    Example original[]={{"original/math",math,48},{"original/prose",prose,128}};
+    // Cap each domain at 72 rows. Even with early EOS, a passing set needs at least 40 from each.
+    Example ood[]={{"heldout/code",heldout::code,72},{"heldout/prose",heldout::prose,72},
+                   {"heldout/json",heldout::json,72},{"heldout/math",heldout::math,72}};
+    Score reference, held_out;
     for (bool exact:{true,false}) {
       Require(setenv("CRUCIBLE_EXACT",exact ? "1" : "0",1)==0 && crucible::NumericsExact()==exact,"mode error");
       Network net(argv[1],kNemoContext);
       std::printf("loaded exact=%d workspace=%zu\n",exact,sizeof(Workspace));
       std::fflush(stdout);
-      for (auto& e:cases) Replay(net,e,exact,sum,matches);
+      if (run_original) for (auto& e:original) Replay(net,e,exact,reference);
+      if (run_heldout) for (auto& e:ood) Replay(net,e,exact,held_out);
     }
-    const auto rows=cases[0].tokens.size()+cases[1].tokens.size();
-    Require(rows>=64 && std::isfinite(sum),"insufficient valid logit rows");
-    std::printf("KL(exact||runtime) nats=%.17g top1=%d/%zu (%.10f%%) vocab=%d\n",sum/rows,matches,rows,100.*matches/rows,kVocab);
+    if (run_original) reference.Report("original");
+    if (run_heldout) held_out.Report("heldout");
     // A changed dispatch can improve mean KL while losing a top-1 match.
-    Require(rows==162 && sum/rows<=0.0115 && matches>=157,"Nano reference accuracy gate failed");
+    if (run_original) Require(reference.rows==162 && reference.Mean()<=0.0115 && reference.matches>=157,
+                              "Nano reference accuracy gate failed");
+    if (run_heldout) Require(held_out.rows>=256 && held_out.Mean()<=0.020,"Nano held-out accuracy gate failed");
   } catch (const std::exception& e) {
     std::fprintf(stderr,"KLD: %s\n",e.what());
     return 1;
