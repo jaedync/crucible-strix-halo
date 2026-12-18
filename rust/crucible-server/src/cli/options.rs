@@ -1119,6 +1119,14 @@ impl VisionMode {
     }
 }
 
+/// True when explicit CLI flags require active vision (vision limits or >64 MiB request body).
+pub fn vision_required_by_flags(args: &Args) -> bool {
+    args.int("vision_max_pixels").is_some()
+        || args.int("vision_max_images").is_some()
+        || args.int("vision_max_image_mib").is_some()
+        || args.int("max_body_mib").is_some_and(|b| b > 64)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1226,6 +1234,18 @@ mod tests {
         let off_then_on =
             Args(p.parse_args(&["/tmp/ckpt".into(), "--no-vision".into(), "--vision".into()]).expect("last on"));
         assert_eq!(VisionMode::from_args(&off_then_on), VisionMode::On);
+
+        assert!(!vision_required_by_flags(&auto));
+        let px = Args(p.parse_args(&["/tmp/ckpt".into(), "--vision-max-pixels".into(), "1000000".into()]).unwrap());
+        assert!(vision_required_by_flags(&px));
+        let imgs = Args(p.parse_args(&["/tmp/ckpt".into(), "--vision-max-images".into(), "4".into()]).unwrap());
+        assert!(vision_required_by_flags(&imgs));
+        let imib = Args(p.parse_args(&["/tmp/ckpt".into(), "--vision-max-image-mib".into(), "8".into()]).unwrap());
+        assert!(vision_required_by_flags(&imib));
+        let body64 = Args(p.parse_args(&["/tmp/ckpt".into(), "--max-body-mib".into(), "64".into()]).unwrap());
+        assert!(!vision_required_by_flags(&body64));
+        let body65 = Args(p.parse_args(&["/tmp/ckpt".into(), "--max-body-mib".into(), "65".into()]).unwrap());
+        assert!(vision_required_by_flags(&body65));
     }
 
     #[test]

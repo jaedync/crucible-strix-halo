@@ -14,7 +14,7 @@ These tests use recorded token scripts, not model quality or GPU performance tes
 - API: Chat Completions, or the Responses API with no server-side state.
 - Model discovery: `GET /v1/models` returns the loaded model and available variants. Query parameters do not change the list.
 - Chat Completions accepts a leading `developer` message in place of the leading `system` message.
-- Input: text and images. Vision is on by default for multimodal checkpoints that fit in UMA memory (Qwen4, Flash-Next, GLM-5.3-Flash, DeepSeek-V4.1-Flash, and Mistral 5 Nano; base64 `data:` URLs only). Pass `--no-vision` to disable image input and save RAM.
+- Input: text and images (base64 `data:` URLs only). Vision is on by default for multimodal checkpoints that fit in UMA memory. This covers Qwen4, Flash-Next, GLM-5.3-Flash, DeepSeek-V4.1-Flash, and Mistral 5 Nano. Pass `--no-vision` to disable image input and save RAM.
 
 - Token count: `POST /v1/messages/count_tokens` takes an Anthropic Messages body and returns `{"input_tokens": N}`,
   the prompt size that Chat Completions prefills for the same conversation. It does no generation. The field

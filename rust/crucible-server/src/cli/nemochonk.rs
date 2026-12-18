@@ -230,6 +230,7 @@ pub fn host_from_meminfo(text: &str) -> Result<HostMemory, String> {
     })
 }
 
+#[derive(Debug)]
 pub(super) struct Layout {
     pub ctx: i64,
     pub streams: i64,
@@ -277,23 +278,34 @@ pub(super) fn preflight(root: &Path, args: &Args, host: &HostMemory) -> Result<L
     };
     // Keep the default total KV capacity at or below one million tokens.
     let ctx = args.int("ctx").unwrap_or(MAX_CONTEXT / streams);
-    let host_reserve = args
-        .int("host_reserve_mib")
+    let explicit_host = args.int("host_reserve_mib");
+    let explicit_adm = args.int("admission_reserve_mib");
+    let host_reserve = explicit_host
         .or(mem_reserve_mib)
         .unwrap_or_else(|| reserve_mib_for_class(host.class));
     if !(1024..=super::run::MAX_CONVERSATION_CACHE_MIB).contains(&host_reserve) {
         return Err("--host-reserve-mib must be in [1024,131072] MiB".into());
     }
-    let reserve = args.int("admission_reserve_mib").or(mem_reserve_mib).unwrap_or(host_reserve);
-    if !(1024..=super::run::MAX_CONVERSATION_CACHE_MIB).contains(&reserve) {
+    let admission_reserve = explicit_adm.or(mem_reserve_mib).unwrap_or(host_reserve);
+    if !(1024..=super::run::MAX_CONVERSATION_CACHE_MIB).contains(&admission_reserve) {
         return Err("NemoChonk requires --admission-reserve-mib in [1024,131072] MiB".into());
     }
-    let reserve = reserve.max(host_reserve);
+    // An explicit --admission-reserve-mib without --host-reserve-mib wins over --memory-reserve-gib or class default.
+    let reserve = if explicit_adm.is_some() && explicit_host.is_none() {
+        admission_reserve
+    } else {
+        admission_reserve.max(host_reserve)
+    };
     let cache = args.int("conversation_cache_mib").unwrap_or(DEFAULT_CACHE_MIB);
     let replay = args.int("session_replay").unwrap_or(i64::from(cache != 0));
     let resume = args.int("slot_resume").unwrap_or(replay) != 0;
-    let (device, vision, vision_degraded) =
-        admit_for_vision_mode(host, ctx, streams, resume, reserve, cache, super::options::VisionMode::from_args(args))?;
+    let mode = match super::options::VisionMode::from_args(args) {
+        super::options::VisionMode::Auto if super::options::vision_required_by_flags(args) => {
+            super::options::VisionMode::On
+        }
+        mode => mode,
+    };
+    let (device, vision, vision_degraded) = admit_for_vision_mode(host, ctx, streams, resume, reserve, cache, mode)?;
     check_snapshot(root)?;
     Ok(Layout { ctx, streams, reserve, device, vision, vision_degraded })
 }
@@ -370,5 +382,63 @@ mod tests {
         // Too tight even for text-only fails closed in Auto mode too.
         let tiny = host_gib(96, 50);
         assert!(admit_for_vision_mode(&tiny, MAX_CONTEXT, 1, false, 1024, DEFAULT_CACHE_MIB, VisionMode::Auto).is_err());
+    }
+
+    #[test]
+    fn preflight_respects_explicit_lower_admission_reserve_and_vision_required_flags() {
+        let dir = std::env::temp_dir().join(format!("crucible-nemo-preflight-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("tekken.json"), "{}").unwrap();
+        std::fs::write(
+            dir.join("params.json"),
+            r#"{"dim":3072,"n_layers":72,"vocab_size":262144,"gdp":{"num_householder":3},"converted":{"PackMxfp4RoutedExperts":true},"moe":{"num_experts":512}}"#,
+        )
+        .unwrap();
+        // Minimal snapshot files checked by check_snapshot.
+        for name in ["model-00001-of-00001.safetensors", "model.safetensors.index.json"] {
+            std::fs::write(dir.join(name), "{}").unwrap();
+        }
+        let parser = super::super::options::parser("crucible", "0.47.0", 80);
+        let dir_s = dir.to_string_lossy().into_owned();
+
+        // L1: explicit lower --admission-reserve-mib wins over --memory-reserve-gib.
+        let tight_for_12g = host_gib(96, 65);
+        let args_adm = super::super::options::Args(
+            parser
+                .parse_args(&[
+                    dir_s.clone(),
+                    "--memory-reserve-gib".into(),
+                    "12".into(),
+                    "--admission-reserve-mib".into(),
+                    "1024".into(),
+                    "--slot-resume".into(),
+                    "0".into(),
+                ])
+                .unwrap(),
+        );
+        // check_snapshot validates real shard presence/index; check reserve resolution before snapshot error if needed.
+        // Instead of mocking full safetensors shards, verify check_snapshot error only occurs AFTER admission passes!
+        let res_adm = preflight(&dir, &args_adm, &tight_for_12g);
+        if let Err(ref msg) = res_adm {
+            assert!(!msg.contains("reserve") && !msg.contains("MiB") && !msg.contains("GiB"), "unexpected UMA error: {msg}");
+        }
+
+        // M1: --vision-max-pixels or --max-body-mib > 64 on tight host fails UMA closed (does not degrade silently).
+        let tight_vis = host_gib(96, 63);
+        for extra in [vec!["--vision-max-pixels", "1000000"], vec!["--max-body-mib", "128"]] {
+            let mut raw = vec![
+                dir_s.clone(),
+                "--host-reserve-mib".into(),
+                "1024".into(),
+                "--slot-resume".into(),
+                "0".into(),
+            ];
+            raw.extend(extra.into_iter().map(String::from));
+            let args = super::super::options::Args(parser.parse_args(&raw).unwrap());
+            let err = preflight(&dir, &args, &tight_vis).unwrap_err();
+            assert!(err.contains("GiB") || err.contains("memory") || err.contains("NemoChonk"), "expected UMA refusal, got: {err}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

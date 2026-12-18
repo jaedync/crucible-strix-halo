@@ -156,6 +156,11 @@ pub trait Startup {
     /// A stderr line writer that other threads may use (the notifier and the watchdog).
     fn log(&self) -> LogFn;
 
+    /// Host UMA memory facts for startup admission and vision fit checks (defaults to live `/proc` + `/sys` probe).
+    fn host_memory(&self) -> Option<super::uma_fit::HostMemory> {
+        Some(super::uma_fit::probe_host(std::path::Path::new("/proc"), std::path::Path::new("/sys")))
+    }
+
     /// api_key.CONTAINER_MARKERS
     fn container_markers(&mut self) -> Vec<String>;
     /// vision.tower_fault(checkpoint)

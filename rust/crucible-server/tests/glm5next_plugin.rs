@@ -125,7 +125,7 @@ fn write_glm53_ckpt(dir: &Path, weights_bytes: u64) {
     fs::write(dir.join("config.json"), glm53_flash_config_json()).unwrap();
     if weights_bytes > 0 {
         let index = format!(
-            r#"{{"metadata":{{"total_size":{weights_bytes}}},"weight_map":{{"model.embed_tokens.weight":"missing.safetensors"}}}}"#
+            r#"{{"metadata":{{"total_size":{weights_bytes}}},"weight_map":{{"model.embed_tokens.weight":"missing.safetensors","model.visual.patch_embed.proj.weight":"missing.safetensors"}}}}"#
         );
         fs::write(dir.join("model.safetensors.index.json"), index).unwrap();
     }

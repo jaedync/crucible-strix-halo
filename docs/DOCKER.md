@@ -233,7 +233,7 @@ docker run --rm --name crucible \
 ```
 
 - Without `--ctx`, the server uses 32,768 tokens. The model's native limit is 1,048,576.
-- The draft environment variables above are for Flash-Next packs. Vision is enabled by default on Qwen4, Flash-Next, GLM-5.3-Flash, DeepSeek-V4.1-Flash, and Mistral 5 Nano; pass `--no-vision` to disable it or `--vision` to require it.
+- The draft environment variables above are for Flash-Next packs. Vision is enabled by default on Qwen4, Flash-Next, GLM-5.3-Flash, DeepSeek-V4.1-Flash, and Mistral 5 Nano. Pass `--no-vision` to disable vision, or pass `--vision` to require it.
 
 ## Stop
 

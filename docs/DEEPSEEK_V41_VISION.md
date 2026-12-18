@@ -196,7 +196,8 @@ For each ViT block, Crucible resolves `qkv` and `mlp_in` with this deterministic
 4. Split dense (`attn.{q,k,v}_proj.weight` or `mlp.{gate,up}_proj.weight`)
 
 This rule supports `1214` dense BF16, `tekosML` `1.60bpw` dense BF16, `turboderp` `1.68bpw` split EXL3 `mul1` (saving `544.19 MiB` of VRAM by skipping leftover duplicates), and any future fused EXL3 checkpoint.
-When `crucible serve` runs without `--vision` (internal plugin `--vision 0`), Crucible loads zero vision tensors and allocates zero vision arena memory.
+Vision is enabled by default when the checkpoint has a vision tower and fits in UMA.
+With `--no-vision` (internal plugin `--vision 0`), Crucible loads zero vision tensors and allocates zero vision arena memory.
 When `crucible serve --vision` (internal plugin `--vision 1`) is passed on a checkpoint that lacks required vision tensors, loading fails closed with an explicit error.
 
 ## 7. Image-Aware Prefix Caching

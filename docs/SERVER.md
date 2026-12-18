@@ -634,7 +634,8 @@ The `think_moe_end` prefix length excludes the closing token. The worker uses th
 
 ## Image input
 
-Vision is enabled by default for every multimodal checkpoint that has a runnable vision tower and fits in UMA memory (Qwen4, Flash-Next, GLM-5.3-Flash, DeepSeek-V4.1-Flash, and Mistral 5 Nano).
+Vision is enabled by default for multimodal checkpoints that have a runnable vision tower and fit in UMA memory.
+This covers Qwen4, Flash-Next, GLM-5.3-Flash, DeepSeek-V4.1-Flash, and Mistral 5 Nano.
 Text-only checkpoints such as Inkling-2-Mini and Hy4-flash start silently in text-only mode.
 If UMA memory cannot fit the vision tower during automatic startup, the server logs one line and degrades to text-only mode.
 Use `--no-vision` to disable image input and reclaim RAM.
@@ -667,7 +668,7 @@ Send each image as an OpenAI `image_url` part with a base64 `data:` URL:
   or above four times the maximum pixel count before the resize.
 - The conversation cache keys each image by a SHA-256 of its resized pixels.
   Two different images never share a cache entry. A cached image is not encoded again.
-- Text-only requests give the same tokens with and without `--vision`.
+- Text-only requests give the same tokens with vision on or off (`--no-vision`).
 - Video parts are not supported.
 
 ## Tool calls
