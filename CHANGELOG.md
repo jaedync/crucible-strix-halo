@@ -3,6 +3,19 @@
 Releases are numbered `v0.<train>.<fix>`. This file lists the newest release first.
 The same text is in the notes of each release on GitHub.
 
+## v0.46.3 (2026-12-17)
+
+### NemoChonk-Nano mixed-precision trunk, adaptive contextual `MTP-3`, and WMMA prefill (`70.2` / `81.5 tok/s` `MTP-3`, `1,969` / `1,785 tok/s` prefill)
+
+- Added load-time least-squares per-`32` signed-BF16-scale packing (`engine/model/nemochonk/kernels/g32.h`, `weights.h`) for NemoChonk default mode (`CRUCIBLE_EXACT=0`): `Q4` GDP inputs, `Q5` dense/shared FFNs and latent down projections, and `Q6` GDP outputs and DSA `Q/K/V/O`, while keeping all `93B` routed experts in native lossless `MXFP4`, the router, index projections, and full `262,144`-vocab target `lm_head` in `Q8_G64`, and `CRUCIBLE_EXACT=1` untouched.
+- Upgraded the `MTP-3` draft path with a `16,384`-ID `Q4` prefix plus contextual `Q8` candidates (one per remaining `32`-ID band selected from the last committed target row) and confidence early-stop (`Draft head` `5.31 -> 0.67 ms` full pass, `0.42 ms` mean), verified losslessly against the full `262,144`-vocab target `lm_head` (`engine/model/nemochonk/forward.h`, `gpu_forward.h`, `engine/ffi/nemochonk_backend.h`).
+- Added BF16 WMMA prefill tiles, shared router/latent input panels, grouped `W1/W2` routes, and sparse prompt KV reuse at positions `128` to `32,767` (`engine/model/nemochonk/kernels/{dsa,g32,g64,gdp,panel,tiled}.h`, `216` zero-spill kernels in Bookworm ROCm `10.2`).
+- Measured live on Radeon 8060S (`gfx1151`, ROCm `10.2`, `1,048,576` context, `59.88 GiB` peak GPU+RSS during ABBA, `60.79 GiB` across all checks, `n=5` alternating ABBA pairs vs `v0.46.2` baseline `0e651bb`, `50/50` improved):
+  - Cold prefill: `2K` **`1,968.7`** vs `1,680.3 tok/s` (**`+17.2%`**), `16K` **`1,784.6`** vs `1,504.1 tok/s` (**`+18.7%`**).
+  - Prose/code (`128` tokens): AR **`45.16`** (`T=0`, `+31.0%`) / **`45.26 tok/s`** (`T=1`, `+31.2%`); `MTP-3` **`70.15`** (`T=0`, `+38.1%`) / **`65.72 tok/s`** (`T=1`, `+20.0%`).
+  - Math (`48` tokens): AR **`44.81`** (`T=0`, `+30.4%`) / **`45.17 tok/s`** (`T=1`, `+30.7%`); `MTP-3` **`66.82`** (`T=0`, `+32.6%`) / **`81.48 tok/s`** (`T=1`, `+67.3%`).
+- Verified live quality and parity: `162`-row `KL(exact || runtime)` **`0.01116` nats** (`157/162` = `96.9%` Top-1; `0.00837` math, `0.01190` prose/code), `12/12` bit-exact rollback checks (`T=0` and `T=0.7`, depths `1..3`, both modes), bit-exact `nemochonk_cache_gpu` at `83`, `125`, and `26,718` tokens in both modes plus `7` additional default boundary prefixes up to `32,764` tokens.
+
 ## v0.46.2 (2026-12-17)
 
 ### NemoChonk-Nano prefill kernel speedups (`+39.4%` at 2K, `+37.1%` at 16K) and `effort_word` fix
