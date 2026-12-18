@@ -395,6 +395,30 @@ mod tests {
     }
 
     #[test]
+    fn nano_depth_uses_the_resolved_temperature_and_preserves_overrides() {
+        use crate::api::{validate_request, ValidateOptions};
+        use crate::Value;
+        let checkpoint = std::env::temp_dir().join("unused-nano-depth");
+        for (slots, window, greedy, sampled) in [(1, 4096, 5, 3), (4, 4096, 3, 3), (1, 0, 0, 0)] {
+            let mut args = Args(Default::default());
+            args.set("streams", Arg::Int(slots));
+            args.set("mtp_window", Arg::Int(window));
+            let mut options = ValidateOptions::new("nano");
+            options.call_form = Some("nemochonk".into());
+            options.defaults = ModelFamily::NemoChonk.defaults(&checkpoint, &args, Field::Max).unwrap().native();
+            let check = |body| validate_request(&Value::Dict(body), "completion", &options).unwrap().spec;
+            assert_eq!(check(crate::dict! {"prompt" => "a"}), sampled);
+            assert_eq!(check(crate::dict! {"prompt" => "a", "temperature" => 0}), greedy);
+            assert_eq!(check(crate::dict! {"prompt" => "a", "temperature" => 0.01}), sampled);
+            assert_eq!(check(crate::dict! {"prompt" => "a", "temperature" => 0, "spec" => 0}), 0);
+            if window > 0 {
+                assert_eq!(check(crate::dict! {"prompt" => "a", "temperature" => 1, "spec" => 5}), 5);
+                assert_eq!(check(crate::dict! {"prompt" => "a", "temperature" => 0, "spec" => 2}), 2);
+            }
+        }
+    }
+
+    #[test]
     fn nemo_defaults_only_offer_speculation_when_the_draft_is_loaded() {
         let checkpoint = std::env::temp_dir().join("unused-nano-defaults");
         for (window, default_spec, max_spec) in [(4096, 3, 5), (0, 0, 0)] {
