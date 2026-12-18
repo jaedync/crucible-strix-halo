@@ -560,6 +560,29 @@ fn nano_interleave_reserves_one_pass_per_chunk() {
 }
 
 #[test]
+fn nano_lookup_can_verify_more_rows_than_the_mtp_depth() {
+    for rows in [8, 9] {
+        let mut s = scripted();
+        s.batch.shared.config_mut().model.arch = "nemochonk".into();
+        let request = job(r#"{"ids":[1],"max_tokens":16,"spec":3,"lookup":7}"#);
+        let mut entry = live(request.clone());
+        entry.generation = 1;
+        s.batch.active.insert(1, entry);
+        s.link.push([
+            token(1, 1, 3),
+            v(&format!(r#"{{"event":"batch_end","op":"spec_step","pass_rows":{rows}}}"#)),
+        ]);
+        let result = s.batch.command(d(r#"{"op":"spec_step","request_id":1}"#), None);
+        if rows == 8 {
+            result.unwrap();
+            assert_eq!(int_of(request.turn_get("pass_rows").as_ref()), Some(rows));
+        } else {
+            assert!(err_is_runtime(result));
+        }
+    }
+}
+
+#[test]
 fn nano_counts_verified_rows_including_rejected_drafts() {
     // A legacy Nano plugin omits pass_rows. Other architectures still use their own row caps.
     let report = r#", "pass_rows": 26"#;
