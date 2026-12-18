@@ -864,6 +864,12 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
         body_high.min((if vision_on { formats::VISION_BODY_MIB } else { 1 }).max(formats::context_body_mib(ctx)))
     });
     let mut engine_options: Vec<String> = if vision_on { vec!["--vision".into(), "1".into()] } else { vec![] };
+    if let Some(path) = args.str("pd_config") {
+        if serial {
+            return Err(m.error("remote prefill requires batch mode"));
+        }
+        engine_options.extend(["--pd-config".into(), path]);
+    }
     // Sent only when set, so the default engine command stays as before.
     if let Some(h) = host_reserve {
         engine_options.extend(["--host-reserve-mib".into(), h.to_string()]);

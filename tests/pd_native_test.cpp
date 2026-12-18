@@ -1,0 +1,523 @@
+#include <numeric>
+#include "pd_loopback.h"
+#include "batch_snapshot_fixture.h"
+#include "batch_mock_engine.h"
+#include "../engine/serve/pd_native.h"
+
+static void TestLayoutAndIdentityMismatch(pd::Receiver& listener, pd::Config config,
+                                          ServeRequest request, const ConversationSnapshot& snapshot,
+                                          size_t head, const std::vector<float>& logits) {
+  auto reject = [&](int prefill) {
+    // The sender sees a disconnect for every rejection. Verify the actual
+    // receiver diagnosis, not a staging-budget or connection failure.
+    assert(listener.ReserveTicket(request.pd_ticket, request.ids.size(), false));
+    int log[2];
+    assert(pipe(log) == 0);
+    const int saved = dup(STDERR_FILENO);
+    assert(saved >= 0 && dup2(log[1], STDERR_FILENO) >= 0);
+    close(log[1]);
+    bool rejected = false;
+    try {
+      pd::Publish(config, request, snapshot, head, prefill, 48, logits);
+    } catch (const std::runtime_error&) {
+      rejected = true;
+    }
+    pollfd ready{log[0], POLLIN, 0};
+    const int lines = poll(&ready, 1, 5000);
+    assert(dup2(saved, STDERR_FILENO) >= 0);
+    close(saved);
+    assert(rejected && lines == 1);
+    char line[256]{};
+    assert(read(log[0], line, sizeof(line) - 1) > 0);
+    close(log[0]);
+    assert(std::string_view(line) == "pd_receive refused: PD metadata mismatch\n");
+    assert(!listener.Claim(request));
+  };
+  request.pd_ticket = std::string(64, 'f');
+  reject(2048);  // receiver was constructed with a 4096-row prefill layout
+  config.identity[0] = 'b';
+  reject(4096);
+}
+
+static void TestExpiredTicketLocalPrefill(pd::Receiver& listener, ServeRequest request) {
+  auto later = std::chrono::steady_clock::now() + std::chrono::seconds(601);
+  request.cache_control = "refresh";
+  request.max_tokens = 2;
+  for (int id : {1, 2}) {
+    if (id == 2) request.pd_ticket = std::string(64, 'd');  // missing after index cleanup
+    MockEngine engine;
+    engine.context = 16384;
+    engine.prefill_rows = 4096;
+    BatchSession<MockEngine> session(engine, 1);
+    BatchCacheHooks cache;
+    bool missed = false, resumed = false;
+    cache.pd_claim = [&](const ServeRequest& r) -> BatchCacheHooks::PdRestore {
+      if (!r.pd_ticket.empty()) {
+        assert(!listener.Claim(r, later));
+        missed = true;
+      }
+      return {};
+    };
+    cache.restore = [](const ServeRequest&) { return BatchRestore{}; };
+    cache.tail = [&](const ServeRequest& r, std::span<const int>, int, BatchTailSource) {
+      assert(engine.histories[0] == r.ids);
+      return BatchResident{r.ids.size(), 0, false};
+    };
+    cache.resume = [&](const ServeRequest& local, BatchResident resident) {
+      assert(missed && local.cache_control == "auto" && local.pd_ticket.empty());
+      resumed = true;
+      return BatchRestore{resident.length, false, resident.replay, true, true, resident.guarded};
+    };
+    session.SetCacheHooks(cache);
+    // Generate one token from a real prefix so the slot retains its prompt.
+    auto prefix = request;
+    prefix.pd_ticket.clear();
+    prefix.cache_control = "auto";
+    prefix.max_tokens = 1;
+    prefix.ids.resize(8192);
+    assert(Complete(session, 3, prefix).size() == 1);
+    engine.chunks.clear();
+    auto opened = session.Open(id, request, true);
+    assert(missed && resumed && opened.at(0).cached_tokens == 8192);
+    auto first = session.Prefill(id);
+    // A tail starts with a short replay head before the remaining bulk rows.
+    for (size_t n = 0; first.empty() && n < request.ids.size() - 8192; ++n)
+      first = session.Prefill(id);
+    assert(!first.empty());
+    assert(first.at(0).token == (request.ids.back() + 1) % 16);
+    int computed = 0;
+    for (int chunk : engine.chunks) computed += std::abs(chunk);
+    assert(computed == 128);
+    assert(engine.histories[0] == request.ids);
+    session.Close(id);
+  }
+}
+
+static void TestExpiredTicketDiskStage(pd::Receiver& listener, ServeRequest request) {
+  request.cache_control = "refresh";
+  request.max_tokens = 2;
+  request.sampling.temperature = 1.;
+  // Pick a draw distinguishable from the default seed on this exact row.
+  MockEngine oracle;
+  oracle.last = {(request.ids.back() + 1) % 16};
+  const auto row = oracle.CopyLogits(1);
+  request.sampling.seed = 0;
+  const auto draw = [&] { return sampling::Draw(row, request.sampling, {}, request.ids.size()); };
+  const int zero = draw();
+  while (request.sampling.seed < 128 && draw() == zero) ++request.sampling.seed;
+  assert(draw() != zero);
+  auto now = std::chrono::steady_clock::now();
+  pd::Ready probe;
+  using namespace std::chrono_literals;
+  probe.expiry = now + 100ms;
+  assert(probe.AtAdmission(now, false) && probe.expiry == now + 100ms);
+  assert(probe.AtAdmission(now, true) && probe.expiry == now + 1s);
+  assert(probe.AtAdmission(now + 900ms, true) && probe.expiry == now + 1s);
+  assert(!probe.AtAdmission(now + 1s, true));
+  MockEngine engine;
+  engine.context = 16384;
+  engine.prefill_rows = 4096;
+  BatchSession<MockEngine> session(engine, 1);
+  BatchCacheHooks cache;
+  int polls = 0;
+  cache.pd_skip_stage = [&](const ServeRequest& r, bool front) { return listener.SkipStage(r, front, now); };
+  cache.stage = [&](const ServeRequest& local, size_t floor, const BatchStageQueue& queue) {
+    assert(local.pd_ticket.empty() && local.cache_control == "auto");
+    assert(local.ids == request.ids && floor == 0 && queue.job == 42 && queue.read);
+    return BatchStage{++polls == 1 ? "reading" : "ready", 8192};
+  };
+  cache.pd_claim = [&](const ServeRequest& r) -> BatchCacheHooks::PdRestore {
+    assert(!listener.Claim(r, now));
+    return {};
+  };
+  cache.restore = [&](const ServeRequest& local) {
+    assert(local.sampling.seed == request.sampling.seed);
+    assert(polls == 2 && local.pd_ticket.empty() && local.cache_control == "auto");
+    engine.histories[0].assign(local.ids.begin(), local.ids.begin() + 8192);
+    BatchRestore hit{8192};
+    hit.tier = BatchCacheTier::Disk;
+    return hit;
+  };
+  session.SetCacheHooks(cache);
+  assert(session.Stage(request, 0, true, 42).state == "none" && polls == 0);
+  request.tenant[0] ^= 1;
+  assert(session.Stage(request, 0, true, 42).state == "none" && polls == 0);
+  request.tenant[0] ^= 1;
+  now += 602s;
+  assert(session.Stage(request, 0, true, 42).state == "reading");
+  assert(session.Stage(request, 0, true, 42).state == "ready");
+  assert(engine.calls == 0);
+  auto opened = session.Open(1, request, true);
+  assert(opened.at(0).cached_tokens == 8192);
+  const auto first = session.Prefill(1).at(0).token;
+  const auto scores = engine.CopyLogits(1);
+  assert(scores == row && first == draw() && first != zero);
+  assert(engine.chunks.size() == 1 && std::abs(engine.chunks[0]) == 128);
+  session.Close(1);
+}
+
+// The engine reads the key itself, so it repeats the server's check.
+void TestKeyFileMustBePrivate() {
+  namespace fs = std::filesystem;
+  char path[] = "/tmp/pd-key-XXXXXX";
+  const int fd = mkstemp(path);
+  assert(fd >= 0);
+  const std::string key(32, '*');
+  assert(write(fd, key.data(), key.size()) == ssize_t(key.size()));
+  close(fd);
+  crucible::pd::Options options;
+  options.key_file = path;
+  for (auto [mode, allowed] : {std::pair{0600, true}, {0400, true}, {0640, false}, {0604, false}, {0610, false}}) {
+    fs::permissions(path, fs::perms(mode));
+    bool refused = false;
+    try {
+      assert(crucible::pd::LoadConfig(options).key[0] == '*');
+    } catch (const std::invalid_argument& e) {
+      refused = std::string_view(e.what()).find("chmod 600") != std::string_view::npos;
+    }
+    assert(refused != allowed);
+  }
+  fs::remove(path);
+}
+
+int main() {
+  TestKeyFileMustBePrivate();
+  pd::Config cfg{};
+  cfg.bind = {"127.0.0.1", "127.0.0.5"};
+  cfg.peer = {"127.0.0.2", "127.0.0.6"};
+  cfg.key.fill(42);
+  cfg.timeout_ms = 5000;
+  cfg.identity = std::string(64, 'a');
+  pd::Options options;
+  // A matching full causal block permits negotiation but never replaces a byte digest.
+  std::vector<int> prior(kStateBlockRows + 1, 7), incoming = prior;
+  assert(pd::MayReuse(prior, incoming));
+  incoming.back()++;
+  assert(pd::MayReuse(prior, incoming));
+  incoming[kStateBlockRows - 1]++;
+  assert(!pd::MayReuse(prior, incoming));
+  prior.resize(kStateBlockRows - 1);
+  assert(!pd::MayReuse(prior, prior));
+  assert(!pd::MayReuse(incoming, prior));
+  Engine e;
+  constexpr int n = 8320;
+  for (int i = 0; i < 2; ++i) {
+    auto& seq = *e.sequences_.emplace_back(std::make_unique<SequenceState>(n));
+    seq.compact_state = true;
+    seq.qc.erase(kLayers);
+    seq.qc.at(3).raw_slots = 16;
+  }
+  SequenceState& a = *e.sequences_[0];
+  SequenceState& b = *e.sequences_[1];
+  a.g[0] = 11;
+  a.h[0] = 12;
+  a.p[0] = 13;
+  a.ple[0] = 14;
+  std::iota(a.trunk_k.begin(), a.trunk_k.end(), 20);
+  std::iota(a.trunk_v.begin(), a.trunk_v.end(), 100);
+  std::iota(a.trunk_pool.begin(), a.trunk_pool.end(), 150);
+  std::fill_n(a.trunk_raw.begin(), 16 * 128, 19);
+  std::vector<float> stk((kMaxRows + 1) * kWide, 31), carry(kWide, 32);
+  std::vector<float> logits(kVocab);
+  std::iota(logits.begin(), logits.end(), 0.f);
+  ServeRequest request;
+  request.spec = 0;
+  {
+    const std::string prefix = R"({"ids":[1],"temperature":0,"spec":0,"stop_ids":[],"max_tokens":2,"pd_full_logits":)";
+    const auto suffix = std::string(R"(,"pd_ticket":")") + std::string(64, 'a') + R"("})";
+    assert(ParseServeRequest(prefix + "1" + suffix, 64).pd_full_logits);
+    Reject([&] { ParseServeRequest(prefix + "2" + suffix, 64); });
+    Reject([&] { ParseServeRequest(prefix + "1}", 64); });
+    auto sampled = request;
+    sampled.sampling.temperature = 0.7;
+    Reject([&] { pd::Check(sampled, false); });
+    pd::Check(sampled, false, true);
+    sampled.sampling.temperature = 0;
+    sampled.sampling.presence_penalty = 1.5;
+    Reject([&] { pd::Check(sampled, false); });
+    pd::Check(sampled, false, true);
+    sampled.think_moe_top_k = 1;
+    Reject([&] { pd::Check(sampled, false, true); });
+    sampled.think_moe_top_k = 0;
+    sampled.output_sampling = sampled.sampling;
+    Reject([&] { pd::Check(sampled, false, true); });
+    sampled.output_sampling.reset();
+    sampled.tool_sampling = sampled.sampling;
+    Reject([&] { pd::Check(sampled, false, true); });
+  }
+  auto rx = cfg;
+  std::swap(rx.peer, rx.bind);
+  const auto send = pd::Reserve::For(a, 256ULL << 20, false, options);
+  const auto receive = pd::Reserve::For(b, 256ULL << 20, true, options);
+  assert(receive.pinned == 2 * send.pinned);
+  assert(receive.bytes == 2 * send.bytes && send.bytes > send.pinned);
+  assert(receive.rows == n && receive.pinned % SnapshotChunkPool::kChunkBytes == 0);
+  try {
+    pd::Reserve::For(b, receive.bytes, true, options);
+    assert(false);
+  } catch (const std::invalid_argument&) {
+  }
+  options.max_rows = 4096;
+  assert(pd::Reserve::For(a, 256ULL << 20, false, options).rows == 4096);
+  options.max_rows = n;
+  auto receiver = ListenForTest<pd::Receiver>(rx, b, 4096, receive.bytes, receive.rows);
+  cfg.port = rx.port;
+  auto& listener = *receiver;
+  for (int rows : {8192, 8320}) {
+    a.g[0] += 1;  // Recurrent bytes must change even when every full KV block is identical.
+    a.hist.resize(rows);
+    std::iota(a.hist.begin(), a.hist.end(), 1);
+    a.retained.Reset();
+    assert(a.retained.Forward(rows, 0, rows).empty());
+    request.ids = a.hist;
+
+    ConversationResume r;
+    r.length = rows;
+    r.prompt_only = true;
+    auto source = ConversationStateIO::Save(e, a, r, stk.data(), carry.data());
+    request.pd_ticket = std::string(64, rows == 8192 ? 'a' : 'b');
+    if (rows == 8192) {
+      TestLayoutAndIdentityMismatch(listener, cfg, request, *source, ConversationStateIO::HeadBytes(a), logits);
+    }
+    request.pd_full_logits = true;
+    assert(listener.ReserveTicket(request.pd_ticket, rows, false));
+    if (rows == 8192) {
+      // The receiver is ready for this ticket. Only the producer's policy
+      // check should stop it, before it can consume the reservation.
+      auto bad = request;
+      bad.sampling.temperature = 0.7;
+      try {
+        pd::Publish(cfg, bad, *source, ConversationStateIO::HeadBytes(a), 4096, 48, logits);
+        assert(false);
+      } catch (const std::runtime_error& error) {
+        assert(std::string_view(error.what()).starts_with("PD supports single-policy text only;"));
+      }
+    }
+    pd::Publish(cfg, request, *source, ConversationStateIO::HeadBytes(a), 4096, 48, logits);
+    auto refuse = [&] {
+      try {
+        listener.Claim(request);
+        assert(false);
+      } catch (const RecoverableOpenError&) {
+      }
+    };
+    request.tenant[0] ^= 1;
+    refuse();
+    request.tenant[0] ^= 1;
+    request.ids[0]++;
+    refuse();
+    request.ids[0]--;
+    auto decoder = request;
+    decoder.pd_full_logits = false;
+    decoder.sampling.temperature = 0.7;
+    decoder.sampling.seed = 42;
+    decoder.sampling.presence_penalty = 1.5;
+    pd::Check(decoder, false, true);
+    auto out = listener.Claim(decoder);
+    refuse();
+    // Claim is strictly single-use, even if a client replays a signed transaction with the same ID.
+    if (rows == 8192) {
+      try {
+        pd::Publish(cfg, request, *source, ConversationStateIO::HeadBytes(a), 4096, 48, logits);
+        assert(false);
+      } catch (const std::runtime_error&) {
+      }
+      refuse();
+    }
+    if (rows == 8320) {
+      // Room for one pending ticket only. A rejected second transfer must not
+      // invalidate or overwrite the first, and cannot create a claim.
+      auto small_rx = rx, small_tx = cfg;
+      auto small = ListenForTest<pd::Receiver>(small_rx, b, 4096, out->Charge(), receive.rows);
+      small_tx.port = small_rx.port;
+      const auto push = [&] {
+        pd::Publish(small_tx, request, *source, ConversationStateIO::HeadBytes(a), 4096, 48, logits);
+      };
+      assert(small->ReserveTicket(request.pd_ticket, n, false));
+      push();
+      auto first = request;
+      request.pd_ticket = std::string(64, 'e');
+      assert(!small->ReserveTicket(request.pd_ticket, n, false));
+      Reject(push);
+      assert(!small->Claim(request));
+      auto idle = small->Claim(first);
+      assert(idle && idle->greedy == 48);
+      assert(idle->expiry <= std::chrono::steady_clock::now() + std::chrono::seconds(60));
+      assert(!small->ReserveTicket(request.pd_ticket, n, false));
+      std::weak_ptr<pd::Ready> prior = idle;
+      idle.reset();
+      assert(small->ReserveTicket(request.pd_ticket, n, false));
+      assert(prior.expired());  // the sole idle delta base yielded its bytes
+      small->Cancel(request.pd_ticket);
+
+      // A claimed ticket is charged until the final reader leaves. The
+      // receiver must not waste producer work when the next import cannot fit.
+      auto credit_rx = rx, credit_tx = cfg;
+      auto credit = ListenForTest<pd::Receiver>(credit_rx, b, 4096, 2 * out->Charge(), receive.rows);
+      credit_tx.port = credit_rx.port;
+      auto publish = [&](char key) {
+        auto r = request;
+        r.pd_ticket.assign(64, key);
+        assert(credit->ReserveTicket(r.pd_ticket, n, false));
+        pd::Publish(credit_tx, r, *source, ConversationStateIO::HeadBytes(a), 4096, 48, logits);
+        return r;
+      };
+      using namespace std::chrono_literals;
+      auto expect_empty = [&] {
+        const auto until = std::chrono::steady_clock::now() + 2s;
+        while (credit->HeldBytes() && std::chrono::steady_clock::now() < until)
+          std::this_thread::sleep_for(1ms);
+        assert(credit->HeldBytes() == 0);
+      };
+      auto one = publish('1'), two = publish('2');
+      const std::string third(64, '3');
+      assert(!credit->ReserveTicket(third, n, false));
+      auto held = credit->Claim(one, std::chrono::steady_clock::now() + 90s);
+      assert(held && !credit->ReserveTicket(third, n, false));
+      std::weak_ptr<pd::Ready> reader = held;
+      held.reset();
+      // The acknowledgement may precede destruction of the listener's
+      // temporary delta reader. Its bytes must remain charged until then.
+      const auto deadline = std::chrono::steady_clock::now() + 2s;
+      while (credit->HeldBytes() > out->Charge() && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(1ms);
+      assert(reader.expired());
+      assert(credit->ReserveTicket(third, n, false));
+      credit->Cancel(third);
+      credit->Cancel(two.pd_ticket);
+      assert(!credit->Claim(two));
+      expect_empty();
+      const std::string fourth(64, '4');
+      const std::string fifth(64, '5');
+      assert(credit->ReserveTicket(third, n, false));
+      assert(credit->ReserveTicket(fourth, n, false));
+      assert(!credit->ReserveTicket(fifth, n, false));
+      credit->Cancel(third);
+      credit->Cancel(fourth);
+      // Exercise the same expiry sweep as the background timer.
+      assert(credit->ReserveTicket(third, n, false));
+      credit->Expire(std::chrono::steady_clock::now() + 11min);
+      assert(credit->ReserveTicket(third, n, false));
+      credit->Cancel(third);
+      auto late = request;
+      late.pd_ticket = third;
+      auto deliver = [&] {
+        pd::Publish(credit_tx, late, *source, ConversationStateIO::HeadBytes(a), 4096, 48, logits);
+      };
+      assert(credit->ReserveTicket(third, 1, false));
+      Reject(deliver);  // a larger transfer cannot use the smaller reservation
+      assert(!credit->Claim(late));
+      expect_empty();  // Socket close can precede release of the refused ticket.
+      assert(credit->ReserveTicket(third, n, false, std::chrono::steady_clock::now() - 11min));
+      Reject(deliver);
+      assert(!credit->Claim(late));
+      expect_empty();  // Socket close can precede release of the refused ticket.
+      // The mock's next pin happens after Prepare has transferred its
+      // promise to the in-flight credit but before the receiver can commit.
+      SnapshotChunkPool::Instance().SetPinnedLimit(0);
+      std::atomic<bool> hit{false};
+      std::function<void()> cancel = [&] {
+        assert(credit->ReserveTicket(fourth, n, false));  // no double charge
+        assert(!credit->ReserveTicket(fifth, n, false));
+        credit->Cancel(fourth);
+        credit->Cancel(third);
+        hit.store(true);
+      };
+      assert(credit->ReserveTicket(third, n, false));
+      before_pin.store(&cancel);
+      Reject(deliver);
+      assert(hit.load() && !credit->Claim(late));
+      expect_empty();
+      auto expired = publish('4');
+      assert(!credit->Claim(expired, std::chrono::steady_clock::now() + 11min));
+      expect_empty();
+      assert(credit->ReserveTicket(third, n, false));
+      auto next = publish('5');
+      credit->Cancel(third);
+      assert(credit->Claim(next));
+
+      request.pd_ticket = std::string(64, 'c');
+      assert(listener.ReserveTicket(request.pd_ticket, n, false));
+      pd::Publish(cfg, request, *source, ConversationStateIO::HeadBytes(a), 4096, 48, logits);
+      TestExpiredTicketLocalPrefill(listener, request);
+      // Keep this admission independent of the immutable reader and base
+      // already charged to the first listener.
+      auto disk_rx = rx, disk_tx = cfg;
+      auto disk = ListenForTest<pd::Receiver>(disk_rx, b, 4096, receive.bytes, receive.rows);
+      disk_tx.port = disk_rx.port;
+      request.pd_ticket.assign(64, 'e');
+      assert(disk->ReserveTicket(request.pd_ticket, n, false));
+      pd::Publish(disk_tx, request, *source, ConversationStateIO::HeadBytes(a), 4096, 48, logits);
+      TestExpiredTicketDiskStage(*disk, request);
+    }
+    auto& target = *out->snapshot;
+    assert(out->greedy == 48 && *out->logits == logits);
+    assert(source->hist == target.hist);
+    assert(source->retained.Fields() == target.retained.Fields());
+    std::vector<StreamRange> all{{0, source->bytes.size()}};
+    assert(DigestRanges(source->bytes, all) == DigestRanges(target.bytes, all));
+    ConversationStateIO::Restore(e, b, target, stk.data(), carry.data());
+    assert(a.hist == b.hist && a.retained.Fields() == b.retained.Fields());
+    assert(a.g == b.g && a.h == b.h && a.p == b.p && a.ple == b.ple);
+  }
+  // Speculative prompt: the last verified trunk row stays in carry and
+  // the draft starts at the exact mpos, even with a bounded warm-up.
+  request.spec = 4;
+  request.max_tokens = 64;
+  Reject([&]{ pd::Check(request, options.mtp); });
+  options.mtp = cfg.mtp = rx.mtp = true;
+  pd::Check(request, options.mtp);
+  Reject([&]{ pd::CheckPairs(4,256,n,256,true,true, true); });
+  Reject([&]{ pd::CheckPairs(4,0,n,n,true,true, true); });
+  Reject([&]{ pd::CheckPairs(4,0,n,1,true,false, true); });
+  Reject([&]{ pd::CheckPairs(4,0,n,0,false,false, true); });
+  Reject([&]{ pd::CheckPairs(0,0,n,0,true,false, true); });
+  auto mtp = pd::Reserve::For(b, 256ULL << 20, true, options);
+  assert(mtp.pinned>receive.pinned);
+  auto spec_rx = ListenForTest<pd::Receiver>(rx, b, 4096, mtp.bytes, mtp.rows);
+  cfg.port = rx.port;
+  int ticket=0;
+  for (int window : {1,256,0,0}) {
+    request.mtp_prefix=window;
+    if(window!=1 && !a.qc.contains(kLayers)){
+      e.EnsureMtpCache(a,0);
+      std::fill(a.k.begin(),a.k.end(),77);
+      std::fill(a.v.begin(),a.v.end(),78);
+      std::fill(a.raw.begin(),a.raw.end(),79);
+      std::fill(a.pool.begin(),a.pool.end(),80);
+    }
+    request.pd_ticket=std::string(64, "cdef"[ticket++]);
+    ConversationResume r;
+    r.length=n;
+    r.mpos=window ? window-1 : n-1;
+    r.prompt_only=true;
+    r.have_carry=true;
+    auto source=ConversationStateIO::Save(e,a,r,stk.data(),carry.data());
+    auto publish=[&]{pd::Publish(cfg,request,*source,ConversationStateIO::HeadBytes(a),4096,48,logits);};
+    auto invalid = *source;
+    invalid.resume.pending_tokens.push_back(1);
+    Reject([&]{ pd::Publish(cfg,request,invalid,ConversationStateIO::HeadBytes(a),4096,48,logits); });
+    assert(spec_rx->ReserveTicket(request.pd_ticket, n, true));
+    publish();
+    auto refuse=[&]{
+      try {spec_rx->Claim(request);assert(false);} catch(const RecoverableOpenError&){}
+    };
+    request.spec=0;refuse();request.spec=4;
+    request.mtp_prefix++;refuse();request.mtp_prefix--;
+    request.max_tokens=1;refuse();request.max_tokens=64;
+    auto out=spec_rx->Claim(request);
+    assert(out->spec==4 && out->window==window && *out->logits==logits);
+    std::vector<StreamRange> all{{0,source->bytes.size()}};
+    assert(DigestRanges(source->bytes,all)==DigestRanges(out->snapshot->bytes,all));
+    std::vector<float> dst_stk(stk.size()),dst_carry(carry.size());
+    auto resumed=ConversationStateIO::Restore(e,b,*out->snapshot,dst_stk.data(),dst_carry.data());
+    assert(resumed.mpos==r.mpos && resumed.have_carry && resumed.pending_tokens.empty());
+    assert(stk==dst_stk && carry==dst_carry);
+    if(r.mpos){
+      assert(b.qc.contains(kLayers));
+      assert(b.k[512*r.mpos-1]==77 && b.v[512*r.mpos-1]==78);
+      assert(b.raw.back()==79 && b.pool[0]==80);
+    }
+  }
+  std::puts("PASS native loopback, updated recurrence, rejected tenant, prompt and duplicate claims");
+}

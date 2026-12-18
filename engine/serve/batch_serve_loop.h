@@ -228,6 +228,17 @@ class BatchCommandLoop {
                             static_cast<unsigned long long>(staged.tag), staged.best_tokens,
                             JsonQuote(staged.wait_cause).c_str()));
       }
+      else if (op == "pd_reserve") {
+        const bool accepted = session_.PdReserve(command.ticket, command.rows, command.mtp);
+        try {
+          out_.Line(accepted ? R"({"event":"pd_capacity","accepted":true})"
+                             : R"({"event":"pd_capacity","accepted":false})");
+        } catch (...) {
+          if (accepted) session_.PdCancel(command.ticket);
+          throw;
+        }
+      }
+      else if (op == "pd_cancel") session_.PdCancel(command.ticket);
       else if (op == "ping") {}  // the watchdog's liveness check: no state change, the batch_end below is the reply
       else session_.Close(command.request_id);
       for (const auto& event : events) out_.Line(BatchEventLine(event));

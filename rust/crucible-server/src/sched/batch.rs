@@ -10,6 +10,7 @@ use super::error::{SchedError, SchedResult};
 use super::job::SchedJob;
 use super::lines::{self, int_of, TraceEntry};
 use super::link::EngineLink;
+use super::payload::Payload;
 use super::scheduler::{
     choose_with, encoder_rows, interleave_passes, packed_mode, Action, ChooseOptions, PendingPrefill,
     BURST_SHORT_ROWS, ENCODER_SLICE_BAND, ENCODER_SLICE_SECONDS, INTERLEAVE_MIN_ROWS, PACK_ENTER, PASS_EVENTS,
@@ -20,7 +21,7 @@ use crucible_chat::value::py_eq;
 use crucible_chat::{Dict, Value};
 use indexmap::{IndexMap, IndexSet};
 use std::collections::{HashMap, VecDeque};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
 
 /// server/batch_backend.py: SMALL_ROW_CHUNK
 pub const SMALL_ROW_CHUNK: i64 = 8;
@@ -95,6 +96,7 @@ pub struct LiveRequest {
     pub generation: u64,
     pub ready: bool,
     pub count: i64,
+    pd_tail: Vec<i64>,
     pub paused_since: Option<f64>,
     pub admitted_at: f64,
     pub prefilled: i64,
@@ -116,6 +118,7 @@ impl LiveRequest {
             generation: 0,
             ready: false,
             count: 0,
+            pd_tail: Vec::new(),
             paused_since: None,
             admitted_at: 0.0,
             prefilled: 0,
@@ -202,12 +205,22 @@ fn key_error(at: &str) -> SchedError {
 
 const STEP_OPS: [&str; 3] = ["step", "spec_step", "verify_step"];
 
+enum PdRetry {
+    Preparing(mpsc::Receiver<Option<Payload>>),
+    Staging(Option<Box<Payload>>),
+}
+
 /// The worker state of server/batch_backend.py BatchedEngineBackend.
 pub struct Batch {
     pub shared: Arc<Shared>,
     pub link: Arc<dyn EngineLink>,
     pub active: IndexMap<u64, LiveRequest>,
     pub waiting: VecDeque<Arc<SchedJob>>,
+    // These jobs stay in waiting, with pending-token reservations but no device lease.
+    pd_retries: HashMap<usize, PdRetry>,
+    // Only the scheduler grants permits. A cancelled worker holds its permit
+    // until its socket closes, even after the waiter leaves admission.
+    pd_workers: Option<Arc<()>>,
     pub free_contexts: Vec<i64>,
     pub expected_contexts: Vec<i64>,
     /// Size-aware and heat-aware slot eviction tracker synchronized with physical slots.
@@ -284,6 +297,8 @@ impl Batch {
             link,
             active: IndexMap::new(),
             waiting: VecDeque::new(),
+            pd_retries: HashMap::new(),
+            pd_workers: None,
             free_contexts: vec![],
             expected_contexts: vec![],
             slot_lru: SlotEvictionTracker::default(),
@@ -840,6 +855,11 @@ impl Batch {
                 "token" => {
                     entry.ready = true;
                     entry.count += 1;
+                    if self.shared.pd.is_some() {
+                        if let Some(token) = int_of(event.get("id")) {
+                            entry.pd_tail.push(token);
+                        }
+                    }
                     if entry.last_step.is_none() {
                         entry.last_step = Some(mono);
                     }
@@ -865,6 +885,9 @@ impl Batch {
                     let Value::Dict(mut done) = event else {
                         return protocol("The engine returned a non-object batch event.");
                     };
+                    if let Some(router) = &self.shared.pd {
+                        router.remember(&job, &entry.pd_tail);
+                    }
                     let finish_reason = done.get("finish_reason").and_then(Value::as_str);
                     let outcome = entry.http_outcome.unwrap_or_else(|| {
                         let has_tool_calls = job.turn_get("tool_calls").is_some_and(|v| v.truthy());
@@ -1219,7 +1242,10 @@ impl Batch {
     /// kept slot would make the engine lease that kept slot instead of a larger free slot. Wait for the kept slot
     /// to clear first.
     pub fn slot_for(&self, job: &SchedJob) -> Option<i64> {
-        let need = job.ids_len() + job.max_tokens() - 1;
+        self.slot_for_need(job.ids_len() + job.max_tokens() - 1)
+    }
+
+    fn slot_for_need(&self, need: i64) -> Option<i64> {
         let best = self.free_contexts.iter().copied().filter(|c| *c >= need).min()?;
         if self.kept.values().any(|(_, context, _)| need <= *context && *context < best) {
             return None;
@@ -1277,8 +1303,39 @@ impl Batch {
                 }
             }
             let slot_context;
+            let mut prepared = None;
             if job.is_cancelled() {
                 slot_context = None;
+            } else if self.pd_retries.contains_key(&job.key()) {
+                let Some(slot) = self.slot_for(job) else { continue };
+                let retry = self.pd_retries.remove(&job.key()).expect("retry is owned by the worker");
+                prepared = match retry {
+                    PdRetry::Preparing(rx) => match rx.try_recv() {
+                        Ok(result) => result,
+                        Err(mpsc::TryRecvError::Empty) => {
+                            self.pd_retries.insert(job.key(), PdRetry::Preparing(rx));
+                            continue;
+                        }
+                        Err(mpsc::TryRecvError::Disconnected) => None,
+                    },
+                    PdRetry::Staging(result) => result.map(|p| *p),
+                };
+                // The retry can observe a disconnect after our first check.
+                // A failed attachment must not start a local read or prefill.
+                if job.is_cancelled() || self.shared.closed.is_set() {
+                    self.take_waiting(job);
+                    self.shared.add_pending(-job.ids_len());
+                    self.forget_job(job);
+                    return Ok(true);
+                }
+                if self.state_disk && job.ids_len() >= self.stage_min_tokens {
+                    let request = prepared.as_ref().unwrap_or(&job.payload);
+                    if !self.poll_stage(job, request, STAGE_POLL_SECONDS, true, 0, true)? {
+                        self.pd_retries.insert(job.key(), PdRetry::Staging(prepared.map(Box::new)));
+                        return Ok(false);
+                    }
+                }
+                slot_context = Some(slot);
             } else if let Some(wait) = self.compile_waits.get(&job.key()).copied() {
                 // A turn whose grammar compiles opens again at its time; until then a later turn may take a free slot.
                 if self.mono() < wait.1 {
@@ -1353,7 +1410,7 @@ impl Batch {
                 self.forget_job(job);
                 return Ok(true);
             };
-            return self.open_waiting(job, slot);
+            return self.open_waiting(job, slot, prepared);
         }
         Ok(false)
     }
@@ -1393,6 +1450,10 @@ impl Batch {
 
     /// server/batch_backend.py: _forget_job
     pub fn forget_job(&mut self, job: &Arc<SchedJob>) {
+        if self.shared.pd.is_some() {
+            lock(&job.pd_lease).take();
+        }
+        self.pd_retries.remove(&job.key());
         self.compile_waits.remove(&job.key());
         self.prefix_waits.remove(&job.key());
         if self.state_disk {
@@ -1406,8 +1467,9 @@ impl Batch {
     // ---- the disk tier
 
     /// server/batch_backend.py: _stageable
-    fn stageable(&self, job: &SchedJob) -> bool {
-        !job.is_cancelled()
+    fn stageable(&self, job: &Arc<SchedJob>) -> bool {
+        !self.pd_retries.contains_key(&job.key())
+            && !job.is_cancelled()
             && job.payload.fields.get("cache_control").and_then(Value::as_str) == Some("auto")
             && job.ids_len() >= self.stage_min_tokens
     }
@@ -1464,9 +1526,24 @@ impl Batch {
         position: i64,
         read: bool,
     ) -> SchedResult<bool> {
-        if !self.stageable(job) {
+        // Only probe a remote ticket at admission. The engine skips live
+        // imports and stages a local disk prefix if the ticket expired.
+        let ticket = opening && job.payload.fields.contains_key("pd_ticket") && job.ids_len() >= self.stage_min_tokens;
+        if !ticket && !self.stageable(job) {
             return Ok(true);
         }
+        self.poll_stage(job, &job.payload, poll_seconds, opening, position, read)
+    }
+
+    fn poll_stage(
+        &mut self,
+        job: &Arc<SchedJob>,
+        request: &Payload,
+        poll_seconds: f64,
+        opening: bool,
+        position: i64,
+        read: bool,
+    ) -> SchedResult<bool> {
         let now = self.mono();
         let key = job.key();
         let none_poll = if opening { STAGE_POLL_SECONDS } else { STAGE_NONE_POLL_SECONDS };
@@ -1480,7 +1557,7 @@ impl Batch {
         };
         if due {
             let tag = self.job_tag(job);
-            let reply = self.stage_request(&job.payload, position, read, tag)?;
+            let reply = self.stage_request(request, position, read, tag)?;
             if let Some(best) = reply.best {
                 job.turn_set("stage_best_tokens", Value::Int(best));
             }
@@ -1667,10 +1744,10 @@ impl Batch {
     }
 
     /// server/batch_backend.py: _open
-    fn open_waiting(&mut self, job: &Arc<SchedJob>, slot_context: i64) -> SchedResult<bool> {
+    fn open_waiting(&mut self, job: &Arc<SchedJob>, slot_context: i64, prepared: Option<Payload>) -> SchedResult<bool> {
         // A submitter can run while open waits on the engine. Keep the reservation until we know
         // whether compile_pending put this job back at the front. Never hold the lock over I/O.
-        let result = self.open(job, slot_context);
+        let result = self.open_with(job, slot_context, prepared);
         if !self.waiting.front().is_some_and(|head| Arc::ptr_eq(head, job)) {
             self.shared.add_pending(-job.ids_len());
         }
@@ -1678,6 +1755,10 @@ impl Batch {
     }
 
     pub fn open(&mut self, job: &Arc<SchedJob>, slot_context: i64) -> SchedResult<bool> {
+        self.open_with(job, slot_context, None)
+    }
+
+    fn open_with(&mut self, job: &Arc<SchedJob>, slot_context: i64, prepared: Option<Payload>) -> SchedResult<bool> {
         if let Some(stub) = self.open_stub.as_mut() {
             return Ok(stub(job, slot_context));
         }
@@ -1714,13 +1795,55 @@ impl Batch {
         });
         self.sync_count();
         let mut payload = crate::dict! {"op" => "open", "request_id" => id_value(id)};
-        let upgraded = upgraded_shared.map(|n| job.payload.with_shared_prefix(n));
+        let upgraded = prepared.or_else(|| upgraded_shared.map(|n| job.payload.with_shared_prefix(n)));
         let request = upgraded.as_ref().unwrap_or(&job.payload);
         let prompt = request.prompt.as_ref().filter(|_| self.command_stub.is_none());
         if prompt.is_none() {
             payload.insert("request".into(), Value::Dict((**request).clone()));
         }
         self.run_command(payload, None, prompt)?;
+        if let (Some(router), Some(entry)) = (&self.shared.pd, self.active.get(&id)) {
+            if let Some(lease) = lock(&job.pd_lease).take() {
+                if entry.prefilled < job.ids_len() {
+                    self.emit(&format!("pd_duplicate rows={} cached={}", job.ids_len(), entry.prefilled));
+                }
+                lease.claim();
+            }
+            let threshold = job.pd_threshold.swap(0, std::sync::atomic::Ordering::Relaxed);
+            let cached = entry.prefilled as usize;
+            if threshold != 0 && (job.ids_len() as usize).saturating_sub(cached) >= threshold && !job.is_cancelled() {
+                if let Some(task) = router.prepare_miss(job, cached) {
+                    const MAX_PD_WORKERS: usize = 16;
+                    let workers = self.pd_workers.get_or_insert_with(|| Arc::new(()));
+                    // One permanent owner plus up to one permit per helper.
+                    if Arc::strong_count(workers) > MAX_PD_WORKERS {
+                        return Ok(true); // Saturated: keep the current local lease.
+                    }
+                    let permit = workers.clone();
+                    // Open reported fewer cached rows than the hint predicted. Close
+                    // before prefill, keeping job ownership, cancellation and the queue
+                    // reservation. Only the worker can reopen the job or touch a slot.
+                    self.command(crate::dict! {"op" => "close", "request_id" => id_value(id)}, None)?;
+                    self.active.shift_remove(&id);
+                    self.slot_lru.release_if_busy(id, SlotFinishReason::Cancelled, self.mono());
+                    self.free_contexts.push(slot_context);
+                    self.waiting.push_front(job.clone());
+                    let (tx, rx) = mpsc::channel();
+                    self.pd_retries.insert(job.key(), PdRetry::Preparing(rx));
+                    let job = job.clone();
+                    let shared = self.shared.clone();
+                    // A failed spawn disconnects the channel and falls back locally.
+                    let _ = std::thread::Builder::new().name("pd-retry".into()).spawn(move || {
+                        let _permit = permit;
+                        let mut gone = || job.is_cancelled() || shared.closed.is_set();
+                        let prepared = if gone() { None } else { task.run(&mut gone).ok().flatten() };
+                        let _ = tx.send(prepared);
+                        shared.work_ready.set();
+                    });
+                    self.sync_count();
+                }
+            }
+        }
         Ok(true)
     }
 
@@ -1837,7 +1960,7 @@ impl Batch {
                         self.free_contexts.push(chosen);
                     }
                 }
-                return self.open_waiting(&follow, chosen);
+                return self.open_waiting(&follow, chosen, None);
             }
         }
         Ok(false)
@@ -2224,10 +2347,60 @@ impl Batch {
         (left > 0.0).then_some(left)
     }
 
+    fn capacity_commands(&self) -> SchedResult<()> {
+        use super::pd::Control;
+        let Some(router) = &self.shared.pd else { return Ok(()) };
+        for _ in 0..8 {
+            let Some(control) = router.control() else { break };
+            let (op, reply) = match control {
+                Control::Cancel(ticket) => {
+                    self.send(&Value::Dict(crate::dict! {"op"=>"pd_cancel","ticket"=>ticket}))?;
+                    ("pd_cancel", None)
+                }
+                Control::Reserve { ticket, rows, mtp, local_need, reply } => {
+                    self.send(&Value::Dict(crate::dict! {"op"=>"pd_reserve","ticket"=>ticket,
+                    "rows"=>rows as i64,"mtp"=>i64::from(mtp)}))?;
+                    let event = self.next()?;
+                    let accepted = match str_of(&event, "event") {
+                        Some("pd_capacity") => match event.get("accepted") {
+                            Some(Value::Bool(value)) => Some(*value),
+                            _ => return protocol("The engine returned an invalid PD capacity response."),
+                        },
+                        // The worker still owns the next boundary. Drain it
+                        // before waking the submitter to use local prefill.
+                        Some("error") if matches!(event.get("recoverable"), Some(Value::Bool(true))) => None,
+                        _ => return protocol("The engine returned an invalid PD capacity response."),
+                    };
+                    // Only a repeated full reply may bypass remote prefill.
+                    // No credit was granted. Use ordinary local admission
+                    // after the command boundary, without a link cooldown.
+                    let use_local = accepted == Some(false)
+                        && local_need.and_then(|need| self.slot_for_need(need)).is_some_and(|slot| {
+                            !router.earlier_grant_fits(|prior| prior <= slot && self.slot_for_need(prior).is_some())
+                        });
+                    if use_local {
+                        self.emit(&format!("pd_capacity_local rows={rows}"));
+                    }
+                    ("pd_reserve", Some((reply, if use_local { None } else { accepted })))
+                }
+            };
+            let end = self.next()?;
+            if str_of(&end, "event") != Some("batch_end") || str_of(&end, "op") != Some(op) {
+                return protocol("The engine returned the wrong PD boundary.");
+            }
+            if let Some((tx, accepted)) = reply {
+                let _ = tx.try_send(accepted);
+                break;
+            }
+        }
+        Ok(())
+    }
+
     /// One pass of the _work loop: cancellations, admissions, one scheduled command. True when it made progress.
     pub fn work_once(&mut self) -> SchedResult<bool> {
         self.apply_pending_slot_outcomes();
         let mut progress = self.cancelled()?;
+        self.capacity_commands()?;
         // Bound admissions per pass so a refusal stream cannot starve active decoders or shutdown.
         for _ in 0..WAITING_LIMIT {
             if !self.admit()? {
@@ -2255,6 +2428,7 @@ impl Batch {
         let mut admission = lock(&self.shared.admission);
         self.active.clear();
         self.waiting.clear();
+        self.pd_retries.clear();
         self.shared.jobs.drain();
         admission.pending = 0;
         drop(admission);
@@ -2264,3 +2438,7 @@ impl Batch {
         self.sync_count();
     }
 }
+
+#[cfg(test)]
+#[path = "batch_pd_tests.rs"]
+mod pd_tests;

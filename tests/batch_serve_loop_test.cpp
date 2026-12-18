@@ -352,9 +352,60 @@ void TestFatalErrorLeavesTheLoop() {
   CHECK(out.lines.size() == before);
 }
 
+void TestPdQueueControlIsPrivateAndStrict() {
+  Run run;
+  struct Lines : crucible::BatchServeOutput {
+    std::vector<std::string> lines;
+    bool fail_capacity = false;
+    void Line(std::string_view line) override {
+      if (fail_capacity && line.find("pd_capacity") != std::string_view::npos) throw std::bad_alloc();
+      lines.emplace_back(line);
+    }
+    void Flush() override {}
+  } out;
+  crucible::BatchCommandLoop<LoopEngine> loop(run.engine, run.session, kContext, out);
+  const std::string ticket(64, 'a');
+  const auto command = [&](const std::string& op) {
+    return R"({"op":")" + op + R"(","ticket":")" + ticket + (op == "pd_reserve" ? R"(","rows":7,"mtp":1})" : R"("})");
+  };
+  CHECK(loop.Handle(command("pd_reserve"), false));
+  CHECK(out.lines.at(0).find("PD queue is disabled") != std::string::npos);
+  out.lines.clear();
+  crucible::BatchCacheHooks hooks;
+  bool accepted = true;
+  hooks.pd_reserve = [&](const std::string& t, size_t rows, bool mtp) { CHECK(t == ticket && rows == 7 && mtp); return accepted; };
+  hooks.pd_cancel = [&](const std::string& t) { CHECK(t == ticket); accepted = false; };
+  run.session.SetCacheHooks(std::move(hooks));
+  CHECK(loop.Handle(command("pd_reserve"), false));
+  CHECK(loop.Handle(command("pd_cancel"), false));
+  CHECK(loop.Handle(command("pd_reserve"), false));
+  CHECK(out.lines.size() == 5);
+  CHECK(out.lines[0] == R"({"event":"pd_capacity","accepted":true})");
+  CHECK(out.lines[1].find(R"("event":"batch_end","op":"pd_reserve")") != std::string::npos);
+  CHECK(out.lines[2].find(R"("event":"batch_end","op":"pd_cancel")") != std::string::npos);
+  CHECK(out.lines[3] == R"({"event":"pd_capacity","accepted":false})");
+  accepted = true;
+  out.fail_capacity = true;
+  CHECK(loop.Handle(command("pd_reserve"), false));
+  CHECK(!accepted);  // Sending the response failed after reservation. Roll it back.
+  CHECK(out.lines[out.lines.size() - 2].find(R"("recoverable":true)") != std::string::npos);
+  out.fail_capacity = false;
+  for (const auto* bad : {R"({"op":"pd_reserve"})", R"({"op":"pd_cancel","ticket":"x"})",
+                          R"({"op":"pd_cancel","ticket":42})", R"({"op":"pd_reserve","ticket":"a","job":1})"}) {
+    CHECK(loop.Handle(bad, false));
+    CHECK(out.lines[out.lines.size() - 2].find(R"("event":"error")") != std::string::npos);
+  }
+  CHECK(loop.Handle(std::string(R"({"op":"pd_reserve","ticket":")") + ticket + R"(","rows":0,"mtp":0})", false));
+  CHECK(out.lines[out.lines.size()-2].find("invalid PD reservation rows") != std::string::npos);
+  CHECK(loop.Handle(std::string(R"({"op":"pd_reserve","ticket":")") + ticket + R"(","rows":1,"mtp":2})", false));
+  CHECK(out.lines[out.lines.size()-2].find("invalid PD reservation mtp") != std::string::npos);
+  for (const auto& line : out.lines) CHECK(line.find(ticket) == std::string::npos);
+}
+
 }  // namespace
 
 int main() {
+  TestPdQueueControlIsPrivateAndStrict();
   TestCommandLoopBytesMatchTheOldCode();
   TestPoisonedSessionStopsTheLoopAsBefore();
   TestReadyLineMatchesTheOldCode();

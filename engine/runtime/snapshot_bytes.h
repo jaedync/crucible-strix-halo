@@ -59,10 +59,11 @@ class SnapshotChunkPool {
   // every decoder of the batch worker for 0.65 s. A helper thread pins idle chunks before the saves instead: it keeps
   // `bytes` idle, inside the pinned limit, and pins a chunk only when `may_pin` allows it (the host reserve). A pin
   // failure or a refusal stops it until the next call. Zero stops the growth; idle chunks stay, as evicted ones do.
-  void Reserve(size_t bytes, std::function<bool()> may_pin = {}) {
+  void Reserve(size_t bytes, std::function<bool()> may_pin = {}, bool touch_pages = false) {
     {
       std::lock_guard lock(mutex_);
       reserve_ = bytes;
+      touch_pages_ = touch_pages;
       may_pin_ = std::move(may_pin);
       blocked_ = false;
       if (bytes && !helper_.joinable()) {
@@ -149,6 +150,7 @@ class SnapshotChunkPool {
   void Fill() {
     for (;;) {
       std::function<bool()> may_pin;
+      bool touch_pages;
       {
         std::unique_lock lock(mutex_);
         wake_.wait(lock, [&] { return stop_ || (!blocked_ && Short()); });
@@ -159,13 +161,22 @@ class SnapshotChunkPool {
           blocked_ = true;
           continue;
         }
+        touch_pages = touch_pages_;
         pinning_ = true;
       }
       // No exception leaves the helper (it would end the process): a failed check or pin stops it until the next
       // Reserve or SetPinnedLimit.
       std::optional<SnapshotChunk> chunk;
       try {
-        if (!may_pin || may_pin()) chunk = Pin();
+        if (!may_pin || may_pin()) {
+          chunk = Pin();
+          // HIP can defer host mappings until the first CPU write. For receive buffers,
+          // fault them in on the reserve helper before publication, outside the lock.
+          if (touch_pages) {
+            volatile uint8_t* dst = chunk->host;
+            for (size_t offset = 0; offset < kChunkBytes; offset += 4096) dst[offset] = 0;
+          }
+        }
       } catch (const std::exception&) {}
       std::vector<SnapshotChunk> excess;
       {
@@ -214,7 +225,7 @@ class SnapshotChunkPool {
   std::thread helper_;
   std::function<bool()> may_pin_;
   size_t reserve_ = 0;
-  bool stop_ = false, blocked_ = false, pinning_ = false;
+  bool stop_ = false, blocked_ = false, pinning_ = false, touch_pages_ = false;
 };
 
 // a lazy snapshot extent reads the device when a user walks it. The source ends when the slot

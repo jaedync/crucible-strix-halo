@@ -9,6 +9,7 @@ use std::collections::VecDeque;
 use std::sync::Mutex;
 
 mod models;
+mod pd;
 
 const CHAT: &str = "/v1/chat/completions";
 const CHAT_BODY: &str = r#"{"messages":[{"role":"user","content":"Show a small example."}],"seed":3}"#;

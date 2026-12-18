@@ -298,6 +298,7 @@ dependencies = [
  "indexmap",
  "libc",
  "proptest",
+ "ring",
  "sha2",
  "ureq",
 ]

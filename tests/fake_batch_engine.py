@@ -244,6 +244,12 @@ def done_event(id, state):
 
 
 for line in sys.stdin:
+    if '"pd_' in line and json.loads(line).get("op") in ("pd_reserve", "pd_cancel"):
+        op = json.loads(line)["op"]
+        if op == "pd_reserve":
+            print(json.dumps(dict(event="pd_capacity", accepted=True)), flush=True)
+        print(json.dumps(dict(event="batch_end", op=op)), flush=True)
+        continue
     if ping and json.loads(line).get("op") == "ping":
         if command_log:
             with open(command_log, "a") as file: file.write(json.dumps(dict(op="ping")) + "\n")

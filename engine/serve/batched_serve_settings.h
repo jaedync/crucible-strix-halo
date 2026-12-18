@@ -1,6 +1,7 @@
 // Keep startup validation independent from device allocation.
 #pragma once
 #include "serve_settings.h"
+#include "pd_options.h"
 #include "../model/flashnext/geometry.h"
 #include <algorithm>
 #include <string>
@@ -54,15 +55,30 @@ struct BatchedServeSettings {
   // Memory stage 2 (batch_admission.h FitServeLayout): a layout that does not fit the free memory at start becomes the
   // largest one that does. "--fit off" keeps the requested layout, which the start then refuses.
   bool fit=true;
+  pd::Options pd;
 };
 inline BatchedServeSettings ParseBatchedServeSettings(std::span<const std::string_view> args) {
-  if (args.size()%2) throw std::invalid_argument("batch options need a value after each switch");
+  bool has_pd = false;
   BatchedServeSettings result;
   std::set<std::string_view> seen;
-  for (size_t index=0;index<args.size();index+=2) {
-    const auto key=args[index],value=args[index+1];
+  for (size_t index=0;index<args.size();) {
+    const auto key=args[index++];
     if (!seen.insert(key).second) throw std::invalid_argument("duplicate batch option");
-    if (key=="--ctx") result.ctx=ServeNumber<int>(value);
+    if (key == "--pd-sampled") {
+      has_pd = result.pd.sampled = true;
+      continue;
+    }
+    if (key == "--pd-mtp") {
+      has_pd = result.pd.mtp = true;
+      continue;
+    }
+    if (index == args.size()) throw std::invalid_argument(std::string(key) + " needs a value");
+    const auto value=args[index++];
+    if (key.starts_with("--pd-")) {
+      has_pd = true;
+      result.pd.Parse(key, value);
+    }
+    else if (key=="--ctx") result.ctx=ServeNumber<int>(value);
     else if (key=="--streams") result.streams=ServeNumber<int>(value);
     else if (key=="--prefill") result.prefill_rows=ServeNumber<int>(value);
     else if (key=="--conversation-cache-mib") result.cache_mib=ServeNumber<int>(value);
@@ -196,6 +212,7 @@ inline BatchedServeSettings ParseBatchedServeSettings(std::span<const std::strin
   if (result.short_streams<0 || result.short_streams>=result.streams ||
       (result.short_streams ? result.short_ctx<1 || result.short_ctx>=result.ctx : result.short_ctx!=0))
     throw std::invalid_argument("short streams need 1..streams-1 slots and a short context below --ctx");
+  if (has_pd) result.pd.Validate();
   return result;
 }
 } // namespace crucible

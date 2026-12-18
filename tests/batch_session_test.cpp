@@ -244,7 +244,35 @@ void ForkPointTests() {
   assert(std::count(log.begin(), log.end(), "overwrite") == 1 && std::count(log.begin(), log.end(), "restore") == 1);
 }
 
+// A disconnected receiver after a successful device save ends only the affected request.
+void PdTransferFailureTest() {
+  MockEngine engine;
+  crucible::BatchSession<MockEngine> session(engine, 1);
+  crucible::BatchCacheHooks hooks;
+  int sends = 0;
+  std::weak_ptr<int> held;
+  hooks.pd_export = [&](uint64_t, const auto&, int, std::vector<float> logits) {
+    auto snapshot = std::make_shared<int>(1);
+    held = snapshot;
+    return [&, snapshot, scores = std::move(logits)] {
+      assert(*snapshot == 1 && !scores.empty());
+      if (++sends == 1) throw std::runtime_error("receiver disconnected");
+    };
+  };
+  session.SetCacheHooks(hooks);
+  session.Open(1, Request(3), true);
+  const auto failed = session.Prefill(1);
+  assert(failed.size() == 1 && failed.front().error == "PD transfer failed");
+  assert(!session.Poisoned() && !session.Active() && held.expired() && !session.PrefillCursor());
+  session.Open(2, Request(4), true);
+  assert(session.Prefill(2).empty());
+  assert(sends == 2 && held.expired() && !session.Poisoned());
+  session.Close(2);
+  assert(!session.Active());
+}
+
 int main() {
+  PdTransferFailureTest();
   JoinTests();
   ForkPointTests();
   // Boards 364 and 426: the done event carries the cache diagnosis and the per-tier counters as fixed words and

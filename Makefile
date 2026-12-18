@@ -35,6 +35,12 @@ all: engine
 engine: build/engine/crucible
 CRUCIBLE_STATIC_CODECS ?= 0
 crucible: build/crucible
+.PHONY: pd-prefill
+pd-prefill: build/pd-prefill
+build/pd-prefill: FORCE
+	@mkdir -p $(@D)
+	CRUCIBLE_STATIC_CODECS=$(CRUCIBLE_STATIC_CODECS) cargo build --manifest-path rust/Cargo.toml --locked --release -p crucible-server --bin pd-prefill
+	cp "$${CARGO_TARGET_DIR:-rust/target}/release/pd-prefill" $@
 build/crucible: FORCE
 	@mkdir -p $(@D)
 	CRUCIBLE_STATIC_CODECS=$(CRUCIBLE_STATIC_CODECS) cargo build --manifest-path rust/Cargo.toml --release -p crucible-server --bin crucible
@@ -341,6 +347,6 @@ test-gpu: engine
 	$(PYTHON) tools/gates.py $(GATE_ARGS)
 
 help:
-	@printf '%s\n' 'make: build the engine' 'make crucible: build the unified zero-Python Rust crucible binary at build/crucible' 'make update: move to the newest release (CKPT=<model folder> adds the GPU self-test); make rollback: undo it' 'make binaries: build standard C++ and HIP binaries' 'make release-engine: package the server and six plugins in dist/' 'make test-fast: C++ unit tests and tests/ on 8 workers (the edit loop)' 'make test-rust: Rust clippy and ASan/UBSan test suite' 'make test-service: systemd fault tests and the dry run of the night driver (needs a user session)' 'make test-cpu: run all offline CPU tests' 'make test-reference: run optional PyTorch CPU codec tests' 'make test-gpu GATE_ARGS="...": run shared manual gates' 'See docs/BUILD.md for dependencies and options.'
+	@printf '%s\n' 'make: build the engine' 'make crucible: build the unified zero-Python Rust crucible binary at build/crucible' 'make pd-prefill: build the experimental remote prefill producer at build/pd-prefill' 'make update: move to the newest release (CKPT=<model folder> adds the GPU self-test); make rollback: undo it' 'make binaries: build standard C++ and HIP binaries' 'make release-engine: package the server and six plugins in dist/' 'make test-fast: C++ unit tests and tests/ on 8 workers (the edit loop)' 'make test-rust: Rust clippy and ASan/UBSan test suite' 'make test-service: systemd fault tests and the dry run of the night driver (needs a user session)' 'make test-cpu: run all offline CPU tests' 'make test-reference: run optional PyTorch CPU codec tests' 'make test-gpu GATE_ARGS="...": run shared manual gates' 'See docs/BUILD.md for dependencies and options.'
 
 -include $(DEPFILES) build/engine/crucible.mono.d build/engine/crucible-qwen4.d

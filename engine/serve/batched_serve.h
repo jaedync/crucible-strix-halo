@@ -7,6 +7,7 @@
 #include "serve_line.h"
 #include "batch_conversation_cache.h"
 #include "batch_state_disk.h"
+#include "pd_native.h"
 #include "batch_mtp_history.h"
 #include "slot_base.h"
 #include "draft_tally.h"
@@ -14,6 +15,8 @@
 #include "state_stop.h"
 #include <atomic>
 #include <csignal>
+#include <chrono>
+#include <thread>
 #include "../runtime/draft_accept.h"
 #include "../runtime/draft_policy.h"
 #include "../runtime/draft_stop.h"
@@ -39,6 +42,7 @@ struct BatchMtpSlots {
   virtual void Restored(int slot, std::optional<crucible::MtpHeld> held) = 0;
   // The prefilling request on `slot` after prompt row `cursor`: its MTP history, when it is the whole prefix.
   virtual std::optional<crucible::MtpHeld> Live(int slot, size_t cursor) const = 0;
+  virtual crucible::MtpHeld Paired(uint64_t id, int slot, size_t cursor) const = 0;
   // The finished request on `slot` keeps a tail of `logical` rows: its pending pairs go through the MTP up to the
   // tail, and the slot then holds the returned MTP history (none: the request did not warm the whole prefix).
   virtual std::optional<crucible::MtpHeld> Settle(int slot, size_t logical) = 0;
@@ -61,20 +65,32 @@ class BatchPrefixCache {
                    bool slot_resume = true, bool checkpoints = false,
                    uint64_t host_reserve = crucible::kDefaultHostReserve,
                    std::optional<crucible::StateDiskOptions> disk = std::nullopt, bool probation = true,
-                   int idle_minutes = 30)
+                   int idle_minutes = 30, const crucible::pd::Options& pd = {})
       : engine_(engine), session_replay_(session_replay), slot_resume_(slot_resume),
         checkpoint_bytes_(session_replay && checkpoints ? CheckpointBytes(engine, streams, budget) : 0),
         cut_bytes_(CutBytes(engine, budget - checkpoint_bytes_)),
-        cache_(budget - checkpoint_bytes_ - cut_bytes_, {}, size_t(std::max(streams, 1)), host_reserve, probation, 60.0 * idle_minutes),
+        pd_(pd), pd_reserve_(PdReserve(engine, budget - checkpoint_bytes_ - cut_bytes_, pd)),
+        cache_(budget - checkpoint_bytes_ - cut_bytes_ - pd_reserve_.bytes, {}, size_t(std::max(streams, 1)), host_reserve, probation, 60.0 * idle_minutes),
         rows_(engine.PrefillRows() > 0 ? engine.PrefillRows() : kMaxRows),
         // The snapshot format carries request stacks. spec=0 never reads them, so one zeroed pair serves all slots.
         stk_(Zeros<float>(size_t(kMaxRows + 1) * kWide)), carry_(Zeros<float>(kWide)) {
     // Admission reserved the whole budget, so evicted snapshot chunks stay pinned for the next save, up to the cache's
     // own budget in all (the slot checkpoints are separate device memory).
-    crucible::SnapshotChunkPool::Instance().SetPinnedLimit(cache_.Budget());
+    crucible::SnapshotChunkPool::Instance().SetPinnedLimit(cache_.Budget() + pd_reserve_.pinned);
+    if (pd_reserve_.bytes) {
+      std::fprintf(stderr, "pd_reserve rows=%zu budget=%zu pinned=%zu cache=%zu\n",
+                   pd_reserve_.rows, pd_reserve_.bytes, pd_reserve_.pinned, cache_.Budget());
+      ReserveExpected();
+    }
     std::fprintf(stderr, "conversation cache: %zu bytes budget, host reserve %llu MiB\n", budget,
                  static_cast<unsigned long long>(host_reserve >> 20));
-    if (disk && session_replay_) OpenDisk(std::move(*disk), host_reserve);
+    if (disk && session_replay_) {
+      OpenDisk(std::move(*disk), host_reserve);
+      // A producer can spill prompt frontiers, but must never match a
+      // generated tail or install replay hooks on an export-only session.
+      if (pd_.role == "send" && !slot_resume && !checkpoints)
+        session_replay_ = false;
+    }
     // x4-tail: one cut buffer for the server (a joined launch uses it, and the worker saves it before the next one).
     if (cut_bytes_) {
       cut_ = std::make_unique<SlotCheckpointIO::Buffer>(cut_bytes_);
@@ -94,6 +110,68 @@ class BatchPrefixCache {
     crucible::BatchCacheHooks hooks{[this](const crucible::ServeRequest& r) { return Restore(r); },
                                     [this](const crucible::ServeRequest& r, size_t cursor) { Capture(r, cursor); },
                                     [this] { return cache_.Bytes(); }};
+    if (!pd_.role.empty()) {
+      if (pd_.role == "recv") {
+        receiver_ = std::make_unique<crucible::pd::Receiver>(
+            crucible::pd::LoadConfig(pd_), engine_.ActiveSequence(), rows_, pd_reserve_.bytes, pd_reserve_.rows);
+        hooks.pd_reserve = [this](const std::string& ticket, size_t rows, bool mtp) {
+          return receiver_->ReserveTicket(ticket, rows, mtp);
+        };
+        hooks.pd_cancel = [this](const std::string& ticket) { receiver_->Cancel(ticket); };
+        if (disk_)
+          hooks.pd_skip_stage = [this](const crucible::ServeRequest& r, bool front) {
+            return receiver_->SkipStage(r, front);
+          };
+      } else if (pd_.role == "send" && !session_replay_) {
+        sender_ = crucible::pd::LoadConfig(pd_);
+      } else throw std::invalid_argument("--pd-native send requires --session-replay 0 or a state directory with slot resume and checkpoints disabled");
+      hooks.pd_claim = [this](const crucible::ServeRequest& r) -> crucible::BatchCacheHooks::PdRestore {
+        if (receiver_ && r.pd_ticket.empty()) return {};
+        if (r.ids.size() > pd_reserve_.rows)
+          throw crucible::RecoverableOpenError("PD prompt exceeds reserved capacity");
+        if (r.pd_ticket.empty() || (receiver_ && r.cache_control != "refresh"))
+          throw crucible::RecoverableOpenError("PD requires a ticket and receiver refresh");
+        try { crucible::pd::Check(r, pd_.mtp, pd_.sampled); }
+        catch (const std::exception& ex) { throw crucible::RecoverableOpenError(ex.what()); }
+        if (r.spec && !mtp_) throw crucible::RecoverableOpenError("PD speculation requires native MTP");
+        if (receiver_) {
+          auto item = receiver_->Claim(r);
+          if (!item) return {};
+          if (r.spec && !crucible::PdPromptHistory(r, item->snapshot->resume))
+            throw crucible::RecoverableOpenError("PD prompt has incompatible MTP history");
+          return [this, item = std::move(item)](const crucible::ServeRequest& request) {
+            return Restore(request, item);
+          };
+        }
+        return {};
+      };
+    }
+    if (sender_) {
+      hooks.pd_export = [this](uint64_t id, const crucible::ServeRequest& r,
+                               int greedy, std::vector<float> logits) {
+        auto& seq = engine_.ActiveSequence();
+        crucible::ConversationResume resume;
+        resume.length = r.ids.size();
+        resume.prompt_only = true;
+        float* carry = carry_;
+        if (r.spec) {
+          const auto paired = mtp_->Paired(id, Slot(), resume.length);
+          resume.have_carry = true;
+          resume.mpos = paired.Mpos();
+          carry = mtp_->Carry(Slot());
+        }
+        // No pending pairs before First. Keep unused stack rows zero rather than
+        // transmitting stale draft scratch belonging to a previous request.
+        const double start = crucible::GenerationNow();
+        const auto snapshot = ConversationStateIO::Save(engine_, seq, resume, stk_, carry);
+        const double saved = crucible::GenerationNow();
+        std::fprintf(stderr, "pd_export rows=%zu save_ms=%.3f\n", r.ids.size(), (saved - start) * 1000);
+        return [cfg = *sender_, r, snapshot, head = ConversationStateIO::HeadBytes(seq), rows = rows_,
+                greedy, logits = std::move(logits)] {
+          crucible::pd::Publish(cfg, r, *snapshot, head, rows, greedy, logits);
+        };
+      };
+    }
     hooks.next_capture = [this](const crucible::ServeRequest& r, size_t cursor) { return NextCapture(r, cursor); };
     if (cut_) {
       // A full-window request saves its MTP rows with a host frontier; the cut buffer holds target state only.
@@ -232,7 +310,10 @@ class BatchPrefixCache {
     return hooks;
   }
   // The reserve helper pins host memory through the HIP runtime: it ends before the server does.
-  ~BatchPrefixCache() { crucible::SnapshotChunkPool::Instance().StopReserve(); }
+  ~BatchPrefixCache() {
+    receiver_.reset();
+    crucible::SnapshotChunkPool::Instance().StopReserve();
+  }
   // Part B (serve --state-disk-fork): fork points beside released tails. Set before Hooks().
   void SetForkPoints(bool on) { fork_points_ = on; }
   bool DiskOn() const { return disk_ != nullptr; }
@@ -403,11 +484,32 @@ class BatchPrefixCache {
     if (mtp_ && crucible::MtpResumeHeld(state)) return {mtp_->Stacks(slot), mtp_->Carry(slot)};
     return {stk_, carry_};
   }
-  crucible::BatchRestore Restore(const crucible::ServeRequest& r) {
+  crucible::BatchRestore Restore(const crucible::ServeRequest& r,
+                                 const std::shared_ptr<crucible::pd::Ready>& item = {}) {
     // Every host restore writes the slot, so the slot's MTP history is gone unless the restore brings it back.
     if (mtp_) mtp_->Restored(Slot(), std::nullopt);
     bases_.Clear(Slot());  // the open reset the slot; a restore below sets the base again
     LazyEnd(Slot());
+    if (item) {
+      crucible::BatchRestore hit{r.ids.size()};
+      hit.tier = crucible::BatchCacheTier::Host;
+      hit.pd_outputs = std::make_shared<const crucible::PromptOutputs>(
+          crucible::PromptOutputs{item->greedy,item->logits,r.spec > 0});
+      const double start = crucible::GenerationNow();
+      if (r.spec) {
+        const auto held = crucible::PdPromptHistory(r, item->snapshot->resume);
+        const int slot = Slot();
+        ConversationStateIO::Restore(engine_, engine_.ActiveSequence(), *item->snapshot,
+                                     mtp_->Stacks(slot), mtp_->Carry(slot));
+        mtp_->Restored(slot, held);
+        bases_.Hold(slot, item->snapshot);
+      } else {
+        RestoreSnapshot(item->snapshot);
+      }
+      std::fprintf(stderr, "PD restore rows=%zu ms=%.6f\n", r.ids.size(),
+                   (crucible::GenerationNow() - start) * 1000);
+      return hit;
+    }
     crucible::BatchRestore miss;
     miss.tier = crucible::BatchCacheTier::Host;
     if (r.ids.size() < 2) {
@@ -438,6 +540,15 @@ class BatchPrefixCache {
     // A disk state that a stage step read, when it is longer than the host cache's state. The device copy is the
     // same as a host restore: the bytes are the bytes that Save wrote.
     if (disk_) {
+      // The dedicated producer accepts one request at a time, with no HTTP
+      // scheduler to issue read-ahead. Use the ordinary tier admission and
+      // policy checks. A slow or failed disk read falls back to prefill.
+      if (sender_) {
+        using namespace std::chrono;
+        const auto until = steady_clock::now() + seconds(1);
+        while (Stage(r, 0, {}).state == "reading" && steady_clock::now() < until)
+          std::this_thread::sleep_for(milliseconds(5));
+      }
       const auto ready = disk_->Take(Query(r, key), Peek(r));
       if (ready.snapshot) {
         const double start = crucible::GenerationNow();
@@ -1136,9 +1247,18 @@ class BatchPrefixCache {
     const size_t whole = rows ? ConversationStateIO::SaveBytes(engine_.ActiveSequence(), rows, MtpHistory(r)) : 0;
     const size_t shared = rows ? ConversationStateIO::SharedBytes(engine_.ActiveSequence(), rows, Base(slot)) : 0;
     expected_.at(size_t(slot)) = whole > shared ? whole - shared : 0;
+    ReserveExpected();
+  }
+  static crucible::pd::Reserve PdReserve(Engine& engine, size_t budget, const crucible::pd::Options& pd) {
+    if (pd.role.empty()) return {};
+    engine.SelectStream(0);
+    return crucible::pd::Reserve::For(engine.ActiveSequence(), budget, pd.role == "recv", pd);
+  }
+  void ReserveExpected() {
     const uint64_t floor = cache_.HostReserve() + crucible::SnapshotChunkPool::kChunkBytes;
-    crucible::SnapshotChunkPool::Instance().Reserve(std::accumulate(expected_.begin(), expected_.end(), size_t(0)),
-                                                    [floor] { return crucible::AvailableHostMemory().value_or(0) >= floor; });
+    crucible::SnapshotChunkPool::Instance().Reserve(std::accumulate(expected_.begin(), expected_.end(), pd_reserve_.pinned),
+                                                    [floor] { return crucible::AvailableHostMemory().value_or(0) >= floor; },
+                                                    pd_reserve_.receiver);
   }
   // The tail that a slot keeps after its request (slot resume), with what Release needs to save it.
   // `hist`: the tail's tokens; `key`: its cache key; `tenant`: its request's tenant, the policy of its saves.
@@ -1148,11 +1268,16 @@ class BatchPrefixCache {
     bool trusted = false, guarded = false;
     crucible::StateTenant tenant = crucible::kLocalTenant;
   };
+  std::optional<crucible::pd::Config> sender_;
+  std::unique_ptr<crucible::pd::Receiver> receiver_;
   Engine& engine_;
   BatchMtpSlots* mtp_ = nullptr;
-  const bool session_replay_, slot_resume_;
+  bool session_replay_;
+  const bool slot_resume_;
   const size_t checkpoint_bytes_;
   const size_t cut_bytes_;  // x4-tail: the cut buffer, 0 without joins
+  const crucible::pd::Options pd_;
+  const crucible::pd::Reserve pd_reserve_;
   std::vector<std::unique_ptr<SlotCheckpointIO::Buffer>> buffers_;
   std::unique_ptr<SlotCheckpointIO::Buffer> cut_;
   std::array<std::optional<Held>, kMaxStreams> held_;
@@ -1298,6 +1423,13 @@ class BatchSpecDecoder : public BatchMtpSlots {
         return crucible::MtpHeld{cursor};
     return std::nullopt;
   }
+  crucible::MtpHeld Paired(uint64_t id, int slot, size_t cursor) const override {
+    const auto& s = states_.at(id);
+    if (s.slot != slot || s.dflash || !s.have_carry || s.mtp_off || s.mtp_needs_reset || s.mtp_restarts ||
+        !s.ctoks.empty() || s.replay || s.mpos < 0 || s.origin + size_t(s.mpos) + 1 != cursor)
+      throw std::logic_error("PD requires settled MTP pairs and final carry");
+    return {cursor, s.origin};
+  }
   std::optional<crucible::MtpHeld> Settle(int slot, size_t logical) override {
     const auto closed = std::exchange(closed_.at(size_t(slot)), std::nullopt);
     held_.at(size_t(slot)).reset();
@@ -1423,7 +1555,16 @@ class BatchSpecDecoder : public BatchMtpSlots {
     state.mtp_start = DraftWarmupStart(r.ids.size(), r.mtp_prefix);
     const auto held = std::exchange(held_.at(size_t(slot)), std::nullopt);
     closed_.at(size_t(slot)).reset();
-    if (crucible::MtpContinues(r, cached, held)) {
+    if (!r.pd_ticket.empty() && cached == r.ids.size()) {
+      // A complete PD prompt resumes without another Chunk. First must see the
+      // transferred last-row carry, even for a one-row bounded window.
+      if (!held || held->length != cached || held->origin < state.mtp_start || held->origin >= cached)
+        throw std::logic_error("missing paired MTP state for PD resume");
+      state.mpos = held->Mpos();
+      state.origin = held->origin;
+      state.have_carry = true;
+      state.continued = true;
+    } else if (crucible::MtpContinues(r, cached, held)) {
       // The restore wrote the MTP history of the whole prefix and its carry: the warm-up continues from there.
       state.mpos = held->Mpos();
       state.have_carry = true;
@@ -2441,7 +2582,7 @@ class BatchedServeLoop {
                         settings.state_disk_gib,settings.cache_probation,settings.state_write_gib_per_day,
                         settings.cache_idle_minutes,settings.mtp_window,draft_blocks,settings.state_write_delay_ms,
                         settings.state_disk_ladder,settings.state_disk_fork,settings.fit,cli,
-                        settings.dflash, lora_host ? &*lora_host : nullptr))
+                        settings.dflash, settings.pd, lora_host ? &*lora_host : nullptr))
       return status;
     loop = std::move(self);
     return 0;
@@ -2480,7 +2621,7 @@ class BatchedServeLoop {
             bool vision, int host_reserve_mib, const std::string& state_dir, int state_disk_gib,
             bool cache_probation, int state_write_gib_per_day, int cache_idle_minutes, int mtp_window,
             const std::vector<int>& draft_blocks, int state_write_delay_ms, bool state_disk_ladder,
-            bool state_disk_fork, bool fit, bool cli, const std::string& dflash,
+            bool state_disk_fork, bool fit, bool cli, const std::string& dflash, const crucible::pd::Options& pd,
             const crucible::LmHeadLoraHost* lora_host = nullptr) {
   // Each slot's MTP cache holds the positions that the server's default window needs, not the context.
   int mtp_rows = crucible::MtpSlotRows(context, mtp_window);
@@ -2530,6 +2671,8 @@ class BatchedServeLoop {
   // Engine::AblPass supports per-row stock+ablate masking in one GPU pass; looped/LoRA/steer still isolate.
   session.SetAddonBucketOptions(crucible::BucketPlannerOptions{crucible::kMaxStreams, true});
   engine.EnsureServeMtpCaches(crucible::MtpCacheCaller::kBatchedServe);
+  if (!pd.role.empty() && !cache_budget)
+    throw std::invalid_argument("native PD requires a conversation cache");
   if (cache_budget) {
     std::optional<crucible::StateDiskOptions> disk;
     if (!state_dir.empty())
@@ -2538,7 +2681,7 @@ class BatchedServeLoop {
                                    engine.LmHeadLoraSha256());
     cache_ = std::make_unique<BatchPrefixCache>(engine, cache_budget, session_replay, streams, slot_resume,
                                                 slot_checkpoints, uint64_t(host_reserve_mib) << 20, std::move(disk),
-                                                cache_probation, cache_idle_minutes);
+                                                cache_probation, cache_idle_minutes, pd);
     cache_->SetForkPoints(state_disk_fork && cache_->DiskOn());
     session.SetCacheHooks(cache_->Hooks());
   }

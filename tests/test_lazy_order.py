@@ -12,7 +12,7 @@ SOURCE = (Path(__file__).resolve().parent.parent / "engine/serve/batched_serve.h
 
 def body(start):
     """The text from `start` to the end of its brace block."""
-    begin = SOURCE.index(start)
+    begin = SOURCE.index(start) + len(start)
     depth, i = 0, SOURCE.index("{", begin)
     first = i
     while True:
@@ -61,7 +61,12 @@ class LazyOrderTest(unittest.TestCase):
         self.assertLess(text.index("LazyEnd(target)"), text.index("SlotCheckpointIO::CopyTo("))
 
     def test_host_restore_ends_reads_before_any_write(self):
-        text = body("crucible::BatchRestore Restore(const crucible::ServeRequest& r)")
+        # Skip the default empty shared_ptr initializer in the signature.
+        signature = re.search(r"crucible::BatchRestore Restore\(const crucible::ServeRequest& r[^)]*\)", SOURCE)
+        self.assertIsNotNone(signature)
+        text = body(signature.group())
+        self.assertLess(text.index("LazyEnd(Slot())"), text.index("ConversationStateIO::Restore("))
+        self.assertLess(text.index("LazyEnd(Slot())"), text.index("RestoreSnapshot("))
         self.assertLess(text.index("LazyEnd(Slot())"), text.index("miss.tier"))
 
     def test_snapshot_write_ends_reads_first(self):

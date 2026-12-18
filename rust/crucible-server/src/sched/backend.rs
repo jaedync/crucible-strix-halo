@@ -565,6 +565,7 @@ impl PixelStore for NoPixels {
 /// The state that the HTTP threads, the worker, the reader and the watchdog share (the EngineBackend attributes
 /// that more than one thread reads).
 pub struct Shared {
+    pub(super) pd: Option<Box<super::pd::Router>>,
     /// The EngineConfig; the start fills it from the ready event before any other thread reads it.
     pub config: std::sync::RwLock<EngineConfig>,
     pub closed: Event,
@@ -574,7 +575,7 @@ pub struct Shared {
     /// self.owned_jobs under self.ownership_lock: id(job) -> job.
     pub owned: Mutex<IndexMap<usize, Arc<SchedJob>>>,
     pub admission: Mutex<Admission>,
-    pub work_ready: Event,
+    pub work_ready: Arc<Event>,
     pub trace: Trace,
     pub watch: Mutex<Watch>,
     /// The worker counts jobs that hold an engine slot, not idle slots kept for a continuation.
@@ -598,13 +599,14 @@ impl Shared {
         // Keep the decimal-million budget for smaller contexts.
         let pending_limit = config.context.clamp(1_000_000, 1_048_576);
         Shared {
+            pd: None,
             config: std::sync::RwLock::new(config),
             closed: Event::new(),
             fatal: Mutex::new(None),
             jobs: BoundedQueue::new(64),
             owned: Mutex::new(IndexMap::new()),
             admission: Mutex::new(Admission::new(pending_limit)),
-            work_ready: Event::new(),
+            work_ready: Arc::new(Event::new()),
             trace: Trace::default(),
             watch: Mutex::new(Watch { last_event_at: now, ..Watch::default() }),
             active_count: AtomicUsize::new(0),

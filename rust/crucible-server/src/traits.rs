@@ -57,6 +57,16 @@ pub struct Load {
 pub trait Backend: Send + Sync {
     /// backend.submit(ids, request, **options)
     fn submit(&self, ids: &[i64], request: &Request, options: &Dict) -> Res<JobRef>;
+    /// A remote prefill can take seconds during submit. Let the caller interrupt that wait.
+    fn submit_checked(
+        &self,
+        ids: &[i64],
+        request: &Request,
+        options: &Dict,
+        _gone: &mut dyn FnMut() -> bool,
+    ) -> Res<JobRef> {
+        self.submit(ids, request, options)
+    }
     /// getattr(backend, "continue_job", None) is not None
     fn has_continue_job(&self) -> bool {
         false

@@ -6,6 +6,9 @@
 namespace crucible {
 struct BatchedServeCommand {
   std::string op;
+  size_t rows = 0;
+  bool mtp = false;
+  std::string ticket;  // Private queue control. Never echo or log.
   uint64_t request_id = 0;
   std::vector<uint64_t> request_ids;
   std::optional<ServeRequest> request;
@@ -30,6 +33,16 @@ inline BatchedServeCommand ParseBatchCommand(const std::string& line, int contex
     if (!fields.insert(key).second) throw std::runtime_error("duplicate batch command field");
     scanner.Expect(':');
     if (key == "op") command.op = scanner.Str();
+    else if (key == "rows") command.rows = scanner.Uint();
+    else if (key == "mtp") {
+      const auto n = scanner.Uint();
+      if (n > 1) throw std::runtime_error("invalid PD reservation mtp");
+      command.mtp = n != 0;
+    }
+    else if (key == "ticket") {
+      command.ticket = scanner.Str();
+      if (!ParseTenantHex(command.ticket)) throw std::runtime_error("invalid PD ticket");
+    }
     else if (key == "request_id") command.request_id = scanner.Uint();
     else if (key == "every") {
       const uint64_t every = scanner.Uint();
@@ -96,6 +109,12 @@ inline BatchedServeCommand ParseBatchCommand(const std::string& line, int contex
     fields.erase("job");
     if (fields != std::set<std::string>{"op", "request"} || (!command.request && !command.refusal))
       throw std::runtime_error("stage requires a request and no request ID");
+  } else if (command.op == "pd_reserve") {
+    if (fields != std::set<std::string>{"op", "ticket", "rows", "mtp"})
+      throw std::runtime_error("invalid PD reservation fields");
+    if (!command.rows || command.rows > 262144) throw std::runtime_error("invalid PD reservation rows");
+  } else if (command.op == "pd_cancel") {
+    if (fields != std::set<std::string>{"op", "ticket"}) throw std::runtime_error("invalid PD ticket");
   } else if (command.op == "ping") {
     // The service watchdog (ready event: "ping":true): no fields, no state change, only the batch_end reply.
     if (fields != std::set<std::string>{"op"}) throw std::runtime_error("ping takes no fields");

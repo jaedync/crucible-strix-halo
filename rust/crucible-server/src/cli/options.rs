@@ -112,6 +112,18 @@ pub fn parser(prog: &str, version: &str, columns: usize) -> Parser {
     for a in actions() {
         p.add(a);
     }
+    p.add(Action {
+        option_strings: vec!["--pd-config".into()],
+        dest: "pd_config".into(),
+        kind: Kind::Store,
+        convert: None,
+        choices: None,
+        default: Arg::None,
+        default_is_str: false,
+        metavar: Some("FILE".into()),
+        help: Some("Experimental remote prefill settings (JSON). Disabled by default.".into()),
+        required: false,
+    });
     p
 }
 

@@ -6,6 +6,41 @@ int main() {
   const auto parse=[](std::initializer_list<std::string_view> args) {
     const std::vector<std::string_view> values(args); return ParseBatchedServeSettings(values);
   };
+  const auto pd_args = std::vector<std::string_view>{
+      "--streams", "2", "--pd-native", "recv", "--pd-key-file", "key", "--pd-bind", "127.0.0.1,127.0.0.2",
+      "--pd-peer", "127.0.0.3,127.0.0.4", "--pd-port", "35880", "--pd-identity",
+      "1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef"};
+  const auto pd = ParseBatchedServeSettings(pd_args).pd;
+  assert(pd.role == "recv" && !pd.mtp && pd.max_rows == 23552 && pd.port == 35880);
+  assert(!pd.sampled);
+  auto sampled = pd_args;
+  sampled.push_back("--pd-sampled");
+  assert(ParseBatchedServeSettings(sampled).pd.sampled);
+  auto extended = pd_args;
+  extended.insert(extended.end(), {"--pd-mtp", "--pd-max-rows", "4096"});
+  const auto mtp = ParseBatchedServeSettings(extended).pd;
+  assert(mtp.mtp && mtp.max_rows == 4096);
+  const auto reject_pd = [](std::vector<std::string_view> args) {
+    try {
+      ParseBatchedServeSettings(args);
+      assert(false);
+    } catch (const std::invalid_argument&) {}
+  };
+  sampled[3] = "send";
+  reject_pd(sampled);
+  reject_pd({"--streams", "2", "--pd-mtp"});
+  extended.push_back("--pd-mtp");
+  reject_pd(extended);
+  for (auto bad : {"0", "262145", "8192bad", "-1", ""}) {
+    auto args = pd_args;
+    args.insert(args.end(), {"--pd-max-rows", bad});
+    reject_pd(args);
+  }
+  for (size_t i : {3, 5, 7, 9, 11, 13}) {
+    auto args = pd_args;
+    args[i] = "";
+    reject_pd(args);
+  }
   for (const char* option : {"--host", "--port", "--api-key-file"}) {
     bool rejected=false;
     try { parse({option, "value"}); }
