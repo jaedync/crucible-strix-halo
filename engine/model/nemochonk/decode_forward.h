@@ -27,7 +27,7 @@ inline void Network::FinishDense(const DenseWeights& w,int m,size_t layer) {
 // share a dispatch. The next wide read remains a kernel boundary.
 inline void Network::DecodeGdp(const RecurrentWeights& w,int m,int layer,const ExpertWeights* next) {
   // Unlike the prompt layout, decay/beta and routing are live together.
-  static_assert(std::size_t(gpu::kMaxVerify)*kernels::kGdpLogits<=kExactChunk*72);
+  static_assert(std::size_t(gpu::kFusedRows)*kernels::kGdpLogits<=kExactChunk*72);
   gpu::InputGrid grid{a_->x,a_->x,a_->shortcut,{w.input,a_->expert_mid},{},{},{w.logits,a_->beta},{},{}};
   if (next) {
     grid.gate={next->gate.q8,a_->routing};
@@ -62,16 +62,16 @@ inline void Network::DecodeGdp(const RecurrentWeights& w,int m,int layer,const E
   } else if (fork_.Branched()) launch.template operator()<false,true,true>();
   else if (verifying_) launch.template operator()<false,true>();
   else launch.template operator()<false,false>();
-  gpu::ProjectExperts<6,false>({next->table,a_->indices,a_->down,a_->expert_mid},
+  gpu::ProjectExperts<6,false>({next->table,a_->indices,a_->down,a_->expert_mid,&a_->gpu},
                                {w.out.q8,a_->update},a_->heads,m);
 }
 
 template<int Bits> inline void Network::DecodeMixture(const ExpertWeights& w,int m,size_t layer) {
   // The ordinary shared and routed W1 outputs alias each other. DSA keys
   // are already cached, so reuse their space for the shared activation.
-  static_assert(gpu::kMaxVerify*kInner<=kExactChunk*9216);
+  static_assert(gpu::kFusedRows*kInner<=kExactChunk*9216);
   auto* shared=a_->k;
-  gpu::ProjectExperts<Bits,true>({w.table,a_->indices,a_->expert_mid,a_->gpu.expert_out},
+  gpu::ProjectExperts<Bits,true>({w.table,a_->indices,a_->expert_mid,a_->gpu.expert_out,&a_->gpu},
                               {w.shared.w1.q8,shared},a_->x,m);
   gpu::MixAndNormalize(a_->mixture,a_->gpu.expert_out,a_->weights,w.norm,m,shared);
   if constexpr (Bits==4) {

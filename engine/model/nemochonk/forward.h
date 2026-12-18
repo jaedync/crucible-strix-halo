@@ -412,7 +412,7 @@ class Network final : public Model {
   int LogitRows() const { return logit_rows_; }
  private:
 #ifdef __HIPCC__
-  bool FuseDecode(int m) const { return !exact_ && !prefill_ && m<=gpu::kMaxVerify; }
+  bool FuseDecode(int m) const { return !exact_ && !prefill_ && m<=gpu::kFusedRows; }
   void FinishDense(const DenseWeights&,int,size_t);
   void DecodeGdp(const RecurrentWeights&,int,int,const ExpertWeights*);
   template<int Bits=5> void DecodeMixture(const ExpertWeights&,int,size_t layer=0);
@@ -518,8 +518,8 @@ class Network final : public Model {
       if (round && m%512==0 && k==1536 && w.q8.bits!=8) {
         auto* packed=reinterpret_cast<uint16_t*>(a_->gpu.prepared);
         HIP_OK(kernels::g64::ProjectPanel(w.q8,x,y,m,packed,Tiles()));
-      } else if (round) HIP_OK(kernels::g64::Project<true>(w.q8,x,y,m,prefill_,pass_!=nullptr));
-      else HIP_OK(kernels::g64::Project<false>(w.q8,x,y,m,prefill_,pass_!=nullptr));
+      } else if (round) HIP_OK(kernels::g64::Project<true>(w.q8,x,y,m,prefill_,pass_ || FuseDecode(m)));
+      else HIP_OK(kernels::g64::Project<false>(w.q8,x,y,m,prefill_,pass_ || FuseDecode(m)));
       return;
     }
     gpu::Dense(w.bf,x,y,m,n,k,true);
@@ -544,7 +544,7 @@ class Network final : public Model {
       // Keep the original input intact for K and V.
       auto* packed=Tiles()+size_t(w.n)*w.q8.k;
       HIP_OK(kernels::g64::ProjectPanel(w.q8,prepared,y,m,packed,Tiles()));
-    } else HIP_OK(kernels::g64::Project<true>(w.q8,prepared,y,m,prefill_,pass_!=nullptr));
+    } else HIP_OK(kernels::g64::Project<true>(w.q8,prepared,y,m,prefill_,pass_ || FuseDecode(m)));
 #else
     Linear(y,prepared,w.weight,w.scales,m,w.n,w.k);
     Ops::Round(y,m*w.n);
@@ -665,7 +665,7 @@ class Network final : public Model {
           gpu::DecodeAttention<Draft>(&a_->gpu.attention,cache,a_->q,a_->k,a_->v,
               {nullptr,a_->ik,w.k_norm,w.k_bias,128,false},a_->heads,m,context,
               {{a_->indices,a_->weights,a_->routing,next->bias},a_->down},Draft ? TreeFork{} : fork_);
-          gpu::ProjectExperts<Draft ? 4 : 6,false>({next->table,a_->indices,a_->down,a_->expert_mid},
+          gpu::ProjectExperts<Draft ? 4 : 6,false>({next->table,a_->indices,a_->down,a_->expert_mid,&a_->gpu},
                                                    {w.out.q8,a_->update},a_->heads,m);
         };
         if (draft) attend.template operator()<true>();
@@ -703,7 +703,7 @@ class Network final : public Model {
           a_->ik+i*128,a_->iw+i*4,slot_->kv[layer].Data(),scratch_.Data(),pos+i,layer==kDsa);
 #endif
 #ifdef __HIPCC__
-    if (!exact_ && pass_ && m>=8 && w.out.q8.bits==6) {
+    if (!next && !exact_ && pass_ && m>=8 && w.out.q8.bits==6) {
       HIP_OK((kernels::g64::PreparedBatch<6,false>(w.out.q8,a_->heads,a_->update,m,a_->gpu.prepared)));
       return;
     }
@@ -711,7 +711,7 @@ class Network final : public Model {
     const auto* input=Prepare(a_->heads,m*4096);
 #ifdef __HIPCC__
     if (next) {
-      const gpu::ExpertGrid grid{next->table,a_->indices,a_->down,a_->expert_mid};
+      const gpu::ExpertGrid grid{next->table,a_->indices,a_->down,a_->expert_mid,&a_->gpu};
       if (layer==kDsa) return gpu::ProjectExperts<4,false>(grid,{w.out.q8,a_->update},input,m);
       return gpu::ProjectExperts<6,false>(grid,{w.out.q8,a_->update},input,m);
     }

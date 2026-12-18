@@ -327,10 +327,10 @@ inline hipError_t Draft(Matrix a,const float* x,float* y) {
 // and LowDecode. WMMA would round the operands and change routing decisions.
 // Bits==0 selects one wider Q4_G64 draft column, not the Q4_G32 trunk.
 template<int Bits,int Rows,bool Packed=false>
-__global__ void __launch_bounds__(linear::kNemoThreads) BatchDecode(
-    Matrix a,const float* x,float* y,int rows,int stride,bool round) {
+__device__ __forceinline__ void BatchDot(
+    Matrix a,const float* x,float* y,int rows,int stride,bool round,unsigned wave) {
   constexpr int width=Bits==0 ? 32 : 16, cols=Bits==0 ? 1 : 2;
-  const unsigned wave=blockIdx.x*linear::kWaves+threadIdx.x/32, lane=threadIdx.x&31;
+  const unsigned lane=threadIdx.x&31;
   if constexpr (Bits>=4 && Bits<=6) {
     const unsigned first=wave*kLowCols<Bits,Rows,Packed>;
     if (first<unsigned(a.n)) LowDot<Bits,Rows,Packed>(a,x,y,first,rows,stride,round);
@@ -410,6 +410,12 @@ __global__ void __launch_bounds__(linear::kNemoThreads) BatchDecode(
         y[r*stride+row+c]=round ? format::Expand(format::Bfloat(v)) : v;
     }
   }
+}
+
+template<int Bits,int Rows,bool Packed=false>
+__global__ void __launch_bounds__(linear::kNemoThreads) BatchDecode(
+    Matrix a,const float* x,float* y,int rows,int stride,bool round) {
+  BatchDot<Bits,Rows,Packed>(a,x,y,rows,stride,round,blockIdx.x*linear::kWaves+threadIdx.x/32);
 }
 
 // The wide residual reader already rounded these two inputs to BF16.
