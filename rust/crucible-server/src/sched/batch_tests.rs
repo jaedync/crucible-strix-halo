@@ -1776,5 +1776,106 @@ fn test_slot_lru_admit_protects_hot_200k_tool_calls_slot_against_queued_helper()
     assert!(Arc::ptr_eq(&s.batch.waiting[0], &helper_job));
 }
 
+#[test]
+fn test_multimodal_image_digest_keys_hit_same_image_and_isolate_distinct_images() {
+    use super::slot_lru::SlotFinishReason;
+
+    let make_glm_image_job = |prefix_len: usize, pad_count: usize, digest: &str, extra_tokens: usize, second_img: Option<(usize, &str)>| {
+        let mut ids: Vec<i64> = (10..10 + prefix_len as i64).collect();
+        ids.push(154_830); // <|begin_of_image|>
+        let offset = ids.len() as i64;
+        ids.extend(std::iter::repeat_n(154_854_i64, pad_count)); // <|image|>
+        ids.push(154_831); // <|end_of_image|>
+        ids.extend((500..500 + extra_tokens as i64).map(|t| t % 1000 + 500));
+        let mut images = vec![Value::Dict(crate::dict! {
+            "offset" => Value::Int(offset),
+            "height" => Value::Int(448),
+            "width" => Value::Int(448),
+            "digest" => Value::str(digest),
+            "path" => Value::str("/dev/shm/crucible-vision-test/0.rgb"),
+        })];
+        if let Some((off2, dig2)) = second_img {
+            while ids.len() < off2 {
+                ids.push(777);
+            }
+            ids.extend(std::iter::repeat_n(154_854_i64, 16));
+            images.push(Value::Dict(crate::dict! {
+                "offset" => Value::Int(off2 as i64),
+                "height" => Value::Int(112),
+                "width" => Value::Int(112),
+                "digest" => Value::str(dig2),
+                "path" => Value::str("/dev/shm/crucible-vision-test/1.rgb"),
+            }));
+        }
+        SchedJob::new(crate::dict! {
+            "ids" => crate::pyval::ints(&ids),
+            "images" => Value::List(images),
+            "max_tokens" => 64i64,
+        })
+    };
+
+    let red = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
+    let red_upper = "ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789";
+    let blue = "2222222222222222222222222222222222222222222222222222222222222222";
+    let green = "3333333333333333333333333333333333333333333333333333333333333333";
+
+    // Case 1: Image starts inside [0..64) -> session_key AND prefix_tokens distinguish Red vs Blue,
+    // while Turn 1 -> Turn 2 (same Red image + follow-up text + optional 2nd image) match!
+    let t1_red = make_glm_image_job(8, 256, red, 12, None);
+    let t2_red = make_glm_image_job(8, 256, red_upper, 80, None);
+    let t2_red_plus_green = make_glm_image_job(8, 256, red, 80, Some((400, green)));
+    let t1_blue = make_glm_image_job(8, 256, blue, 12, None);
+
+    assert_eq!(super::batch::Batch::job_session_key(&t1_red), super::batch::Batch::job_session_key(&t2_red));
+    assert_eq!(
+        super::batch::Batch::job_session_key(&t1_red),
+        super::batch::Batch::job_session_key(&t2_red_plus_green)
+    );
+    assert_ne!(
+        super::batch::Batch::job_session_key(&t1_red),
+        super::batch::Batch::job_session_key(&t1_blue),
+        "distinct same-size images inside [0..64) must not share session_key"
+    );
+    assert_eq!(
+        super::batch::Batch::job_prefix_tokens(&t1_red),
+        super::batch::Batch::job_prefix_tokens(&t2_red)
+    );
+    assert_ne!(
+        super::batch::Batch::job_prefix_tokens(&t1_red),
+        super::batch::Batch::job_prefix_tokens(&t1_blue),
+        "distinct same-size images must not share prefix_tokens"
+    );
+
+    // Case 2: Image starts at offset 100 (inside [64..256)) and offset 300 (>= 256) ->
+    // SlotEvictionTracker matches Turn 1 -> Turn 2 and isolates distinct same-size images!
+    for prefix_len in [8usize, 100, 300] {
+        let mut tracker = super::slot_lru::SlotEvictionTracker::default();
+        tracker.configure_slots(&[262_144, 262_144], 0.0);
+
+        let j1 = make_glm_image_job(prefix_len, 256, red, 12, None);
+        let j2_same = make_glm_image_job(prefix_len, 256, red, 96, Some((700, green)));
+        let j_diff = make_glm_image_job(prefix_len, 256, blue, 12, None);
+
+        let k1 = super::batch::Batch::job_session_key(&j1);
+        let p1 = super::batch::Batch::job_prefix_tokens(&j1);
+        let s0 = tracker.acquire_in_class_with_prefix(262_144, 1, k1, 120_000, &p1, 1.0).unwrap();
+        assert_eq!(s0, 0);
+        tracker.finish_request(1, SlotFinishReason::Stop, Some(120_100), 2.0);
+
+        // Distinct Blue image MUST take free slot 1, NOT collide with Red's slot 0!
+        let k_diff = super::batch::Batch::job_session_key(&j_diff);
+        let p_diff = super::batch::Batch::job_prefix_tokens(&j_diff);
+        let s1 = tracker.acquire_in_class_with_prefix(262_144, 2, k_diff, 120_000, &p_diff, 3.0).unwrap();
+        assert_eq!(s1, 1, "prefix_len={prefix_len}: distinct image must isolate onto slot 1");
+        tracker.finish_request(2, SlotFinishReason::Stop, Some(120_100), 4.0);
+
+        // Returning Turn 2 (same Red image + new 2nd image) MUST reuse Red's slot 0!
+        let k2 = super::batch::Batch::job_session_key(&j2_same);
+        let p2 = super::batch::Batch::job_prefix_tokens(&j2_same);
+        let s2 = tracker.acquire_in_class_with_prefix(262_144, 3, k2, 120_500, &p2, 5.0).unwrap();
+        assert_eq!(s2, 0, "prefix_len={prefix_len}: Turn 2 with same image must hit slot 0");
+    }
+}
+
 #[allow(dead_code)] // a type check of the test seam
 fn _uses(_: LiveRequest, _: SubmitOptions) {}
