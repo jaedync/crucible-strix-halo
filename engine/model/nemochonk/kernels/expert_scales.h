@@ -69,12 +69,17 @@ NEMO_SCALE_INLINE uint32_t UnpackScaleQuad(const uint32_t* words,unsigned q) {
 }
 
 template<bool Down>
-NEMO_SCALE_INLINE uint8_t Read(const uint32_t* words,unsigned i) {
+NEMO_SCALE_INLINE uint8_t FromWord(const uint32_t* words,uint32_t word,unsigned i) {
   constexpr unsigned width=Down ? 16 : 12;
-  const uint32_t word=words[i/width];
   if (word>=kEscape) return words[(word&65535u)+(i%width)/4]>>(8*(i%4));
   const unsigned base=Down ? kBase : word>>24;
   return base+((word>>(2*(i%width)))&3u);
+}
+
+template<bool Down>
+NEMO_SCALE_INLINE uint8_t Read(const uint32_t* words,unsigned i) {
+  constexpr unsigned width=Down ? 16 : 12;
+  return FromWord<Down>(words,words[i/width],i);
 }
 }  // namespace crucible::nemochonk::kernels::expert_scales
 #undef NEMO_SCALE_INLINE
