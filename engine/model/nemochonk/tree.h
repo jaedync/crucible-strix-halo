@@ -173,8 +173,8 @@ TreeWindow PlanTree2(int root, ProposeOne propose_one, ProposePair propose_pair,
   for (int j = 2; j < depth && path >= kExtend; ++j) {
     const bool last = w.count + 1 == budget;
     if (last && path * .5f < side) break;
-    // Above R=6 (R=7,8), require a strong continuation to clear the wider pass cost.
-    const float floor = w.count >= 6 ? .34f : (w.count >= 4 ? kExtraWide : kExtra);
+    // Rows 5..6 (w.count == 4..5) need a stronger continuation to clear the wider pass cost.
+    const float floor = w.count >= 4 ? kExtraWide : kExtra;
     const auto next = propose_one(j, w.tokens[w.count - 1]);
     path *= next.primary;
     if (next.first < 0 || path < floor || (last && path < side)) break;

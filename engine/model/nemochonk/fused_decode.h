@@ -154,7 +154,7 @@ struct ExpertGrid {
 // Both projections reuse one route permutation. Keep the four-route
 // register budget even for popular experts. Only the tail of the queue
 // can contain groups that need a second set of weight loads.
-template<bool Down,bool Wide=true>
+template<bool Down>
 __device__ __forceinline__ void ExpertGroups(ExpertGrid e,int slots,int groups) {
   constexpr int K=Down ? kInner : kLatent, N=Down ? kLatent : kInner;
   auto run=[&](k::Tile tile) {
@@ -165,14 +165,12 @@ __device__ __forceinline__ void ExpertGroups(ExpertGrid e,int slots,int groups) 
     if (!tile.span || tile.span>4) break;
     run(tile);
   }
-  if constexpr (Wide) {
-    for (int i=slots-1-blockIdx.y;i>=0;i-=groups) {
-      const auto tile=e.scratch->tiles[i];
-      if (tile.span<=4) break;
-      for (int j=0;j<tile.span;j+=4) {
-        const int count=min(4,tile.span-j);
-        run({tile.expert,tile.first+j,count,count});
-      }
+  for (int i=slots-1-blockIdx.y;i>=0;i-=groups) {
+    const auto tile=e.scratch->tiles[i];
+    if (tile.span<=4) break;
+    for (int j=0;j<tile.span;j+=4) {
+      const int count=min(4,tile.span-j);
+      run({tile.expert,tile.first+j,count,count});
     }
   }
 }
@@ -183,7 +181,7 @@ __global__ void __launch_bounds__(k::linear::kNemoThreads) ExpertProjection(Expe
   if (blockIdx.y<unsigned(groups)) {
     const int slots=(Rows>6 ? rows : Rows)*kTop;
     using namespace k::linear;
-    if constexpr (Rows>1) ExpertGroups<Down,(Rows>4)>(e,slots,groups);
+    if constexpr (Rows>1) ExpertGroups<Down>(e,slots,groups);
     else if constexpr (Down) ExpertBody<kCold,4096,768,true,false,true,2,true>(e.table,e.ids,e.x,e.y,false,slots);
     else ExpertBody<kCold,768,4096,false,false,false,2,true>(e.table,e.ids,e.x,e.y,true,slots);
     return;

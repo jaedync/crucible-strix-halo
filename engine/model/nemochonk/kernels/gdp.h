@@ -57,7 +57,7 @@ struct GdpBankMap {
     int s0, s1, s2;
     fork.HistorySlots(row, s0, s1, s2);
     if (s0 < 0 || s0 >= kGdpWindowRows + 2 || s1 < 0 || s1 >= kGdpWindowRows + 2 ||
-        s2 < 0 || s2 >= kGdpWindowRows + 2) {
+        s2 < 0 || s2 >= kGdpWindowRows + 2 || s0 == s1 || s0 == s2 || s1 == s2) {
       throw std::out_of_range("GdpBankMap::Commit: invalid history slot bounds");
     }
     const int8_t h0 = snap_hist[s0], h1 = snap_hist[s1], h2 = snap_hist[s2];
