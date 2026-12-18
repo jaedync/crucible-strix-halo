@@ -57,7 +57,7 @@ inline void RouteAndPrepare(int* ids,float* weights,const float* logits,const fl
 // Keep the scalar mix order, BF16 boundaries and the RMS tree. Each
 // thread owns the same three columns as the separate normalization.
 __global__ void MixNorm(float* out,const float* x,const float* weights,const uint16_t* gain,
-                        int rows,float* shared) {
+                        int rows,float* shared,uint16_t* packed) {
   constexpr int step=vector_ops::kNormThreads,cols=kLatent/step;
   static_assert(kLatent%step==0 && kInner%step==0);
   const int row=blockIdx.x, lane=threadIdx.x;
@@ -65,7 +65,9 @@ __global__ void MixNorm(float* out,const float* x,const float* weights,const uin
   // Its activation and the routed reduction have no data dependency.
   if (row>=rows) {
     const int i=(row-rows)*step+lane;
-    shared[i]=k::format::Expand(k::linear::InputValue<true>(shared,i,true));
+    const auto bits=k::linear::InputValue<true>(shared,i,true);
+    if (packed) k::g64::StorePacked(packed,i,bits);
+    else shared[i]=k::format::Expand(bits);
     return;
   }
   x+=row*kTop*kLatent;
@@ -92,9 +94,9 @@ __global__ void MixNorm(float* out,const float* x,const float* weights,const uin
 }
 
 inline void MixAndNormalize(float* out,const float* x,const float* weights,const uint16_t* gain,int m,
-                            float* shared=nullptr) {
+                            float* shared=nullptr,uint16_t* packed=nullptr) {
   const int blocks=m+(shared ? m*kInner/vector_ops::kNormThreads : 0);
-  MixNorm<<<blocks,vector_ops::kNormThreads>>>(out,x,weights,gain,m,shared);
+  MixNorm<<<blocks,vector_ops::kNormThreads>>>(out,x,weights,gain,m,shared,packed);
   HIP_OK(hipGetLastError());
 }
 }  // namespace crucible::nemochonk::gpu

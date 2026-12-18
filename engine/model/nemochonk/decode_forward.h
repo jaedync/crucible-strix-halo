@@ -18,7 +18,8 @@ inline void Network::FinishDense(const DenseWeights& w,int m,size_t layer) {
     if (extra.read) second={extra.read,extra.norm,a_->shortcut};
   }
   gpu::ProjectWide<false>(a_->mid,{w.w2.q8,a_->update},nullptr,{},m,
-      {a_->streams,{first.read,first.norm,last ? a_->hidden : a_->x},second,wide_[layer],&a_->gpu.output_done});
+      {a_->streams,{first.read,first.norm,last ? a_->hidden : a_->x},second,wide_[layer],&a_->gpu.output_done,
+       last ? nullptr : reinterpret_cast<uint16_t*>(a_->gpu.prepared)});
 }
 
 // A shortcut reads the same streams as GDP (or DSA), before the
@@ -28,7 +29,9 @@ inline void Network::FinishDense(const DenseWeights& w,int m,size_t layer) {
 inline void Network::DecodeGdp(const RecurrentWeights& w,int m,int layer,const ExpertWeights* next) {
   // Unlike the prompt layout, decay/beta and routing are live together.
   static_assert(std::size_t(gpu::kFusedRows)*kernels::kGdpLogits<=kExactChunk*72);
-  gpu::InputGrid grid{a_->x,a_->x,a_->shortcut,{w.input,a_->expert_mid},{},{},{w.logits,a_->beta},{},{}};
+  static_assert(kPattern.find("MM")==std::string_view::npos && kPattern.find("*M")==std::string_view::npos);
+  const auto* input=m>4 ? a_->gpu.prepared : a_->x;
+  gpu::InputGrid grid{input,a_->x,a_->shortcut,{w.input,a_->expert_mid},{},{},{w.logits,a_->beta},{},{}};
   if (next) {
     grid.gate={next->gate.q8,a_->routing};
     grid.down={next->down.q8,a_->down};
@@ -73,7 +76,10 @@ template<int Bits> inline void Network::DecodeMixture(const ExpertWeights& w,int
   auto* shared=a_->k;
   gpu::ProjectExperts<Bits,true>({w.table,a_->indices,a_->expert_mid,a_->gpu.expert_out,&a_->gpu},
                               {w.shared.w1.q8,shared},a_->x,m);
-  gpu::MixAndNormalize(a_->mixture,a_->gpu.expert_out,a_->weights,w.norm,m,shared);
+  // W2 has consumed the routed W1 activation. Its storage can now
+  // hold the packed shared W1 activation without an in-place transpose.
+  auto* packed=Bits==5 && m>4 ? reinterpret_cast<uint16_t*>(a_->mid) : nullptr;
+  gpu::MixAndNormalize(a_->mixture,a_->gpu.expert_out,a_->weights,w.norm,m,shared,packed);
   if constexpr (Bits==4) {
     gpu::ProjectPair<Bits>(shared,{w.shared.w2.q8,a_->update},a_->mixture,{w.up.q8,a_->routed},m);
   } else {
@@ -86,8 +92,9 @@ template<int Bits> inline void Network::DecodeMixture(const ExpertWeights& w,int
     kernels::WideRead first{next.first.read,next.first.norm,a_->x};
     kernels::WideRead second{};
     if (next.shortcut.read) second={next.shortcut.read,next.shortcut.norm,a_->shortcut};
-    gpu::ProjectWide(shared,{w.shared.w2.q8,a_->update},a_->mixture,{w.up.q8,a_->routed},m,
-                     {a_->streams,first,second,wide_[layer],&a_->gpu.output_done});
+    gpu::ProjectWide(packed ? a_->mid : shared,{w.shared.w2.q8,a_->update},a_->mixture,{w.up.q8,a_->routed},m,
+                     {a_->streams,first,second,wide_[layer],&a_->gpu.output_done,
+                      reinterpret_cast<uint16_t*>(a_->gpu.prepared)});
   }
 }
 

@@ -113,20 +113,28 @@ struct DecodeProbe {
   }
 };
 
+const float* PackWideInput(fixture::Buffer<float>& work,const float* x,int count,int m) {
+  if (m<=4) return x;
+  kernels::g64::PackDecode<<<(count+2047)/2048,256>>>(x,reinterpret_cast<uint32_t*>(work.ptr),count);
+  check(hipGetLastError());
+  return work.ptr;
+}
+
 void CheckDecodeGrids() {
   std::vector<float> input(16*4096);
-  for (size_t i=0;i<input.size();++i) input[i]=(int(i%1031)-515)*0.0017f;
-  fixture::Buffer<float> src(input);
+  for (size_t i=0;i<input.size();++i) input[i]=RoundBf((int(i%1031)-515)*0.0017f);
+  fixture::Buffer<float> src(input),work(input.size());
   DecodeProbe q(384,kWidth,4), logits(96,kWidth,8), gate(kExperts,kWidth,8,true), down(kLatent,kWidth,5);
   DecodeProbe shared(384,kInner,5), up(384,kLatent,8);
   for (int m=1;m<=16;++m) {
     const float *x=src.ptr, *shortcut=src.ptr+128;
-    gpu::ProjectInput<4,5>({x,x,shortcut,q.Target(),{},{},logits.Target(),gate.Target(),down.Target()},m);
+    auto* packed=PackWideInput(work,x,m*4096,m);
+    gpu::ProjectInput<4,5>({packed,x,shortcut,q.Target(),{},{},logits.Target(),gate.Target(),down.Target()},m);
     q.Compare<true>(x,m);
     logits.Compare<true>(x,m);
     gate.Compare<false>(shortcut,m);
     down.Compare<false>(shortcut,m);
-    gpu::ProjectPair<5>(x,shared.Target(),shortcut,up.Target(),m);
+    gpu::ProjectPair<5>(packed,shared.Target(),shortcut,up.Target(),m);
     shared.Compare<true>(x,m);
     up.Compare<true>(shortcut,m);
   }
@@ -134,7 +142,8 @@ void CheckDecodeGrids() {
 
 void CheckOutputWide() {
   std::vector<float> input(16*kWidth*3);
-  for (size_t i=0;i<input.size();++i) input[i]=(int(i%229)-114)*0.0071f;
+  for (size_t i=0;i<input.size();++i) input[i]=RoundBf((int(i%229)-114)*0.0071f);
+  fixture::Buffer<float> work(input.size());
   fixture::Buffer<float> ref(input),streams(input),src(input),first(input),second(input),a(input),b(input);
   fixture::Buffer<uint16_t> gain(std::vector<uint16_t>(kWidth,0x3fc0));
   fixture::Buffer<unsigned> done(std::vector<unsigned>{0});
@@ -144,11 +153,12 @@ void CheckOutputWide() {
   for (int i=0;i<16;++i) {
     const int m=i+1;
     auto* x=src.ptr+i*32;
-    gpu::ProjectPair<5>(x,shared.Target(),x+128,up.Target(),m);
+    auto* packed=PackWideInput(work,x,m*kInner,m);
+    gpu::ProjectPair<5>(packed,shared.Target(),x+128,up.Target(),m);
     check(kernels::ApplyWide(nullptr,m,ref.ptr,{nullptr,gain.ptr,first.ptr},{nullptr,gain.ptr,second.ptr},w,factors));
     check(hipMemsetAsync(shared.actual.ptr,0,shared.actual.n*sizeof(float),0));
     check(hipMemsetAsync(up.actual.ptr,0,up.actual.n*sizeof(float),0));
-    gpu::ProjectWide(x,shared.Target(),x+128,up.Target(),m,
+    gpu::ProjectWide(packed,shared.Target(),x+128,up.Target(),m,
         {streams.ptr,{nullptr,gain.ptr,a.ptr},{nullptr,gain.ptr,b.ptr},factors,done.ptr});
     if (streams.Get()!=ref.Get() || a.Get()!=first.Get() || b.Get()!=second.Get() || done.Get()[0])
       throw std::runtime_error("last-block wide residual differs");
@@ -157,7 +167,8 @@ void CheckOutputWide() {
 
 void CheckDenseFinish() {
   std::vector<float> input(16*kDenseWidth);
-  for (size_t i=0;i<input.size();++i) input[i]=(int(i%137)-68)*0.0071f;
+  for (size_t i=0;i<input.size();++i) input[i]=RoundBf((int(i%137)-68)*0.0071f);
+  fixture::Buffer<float> work(input.size());
   fixture::Buffer<float> ref(input),streams(input),src(input),first(input),second(input),a(input),b(input);
   fixture::Buffer<uint16_t> gain(std::vector<uint16_t>(kWidth,0x3fc0));
   fixture::Buffer<unsigned> done(std::vector<unsigned>{0});
@@ -167,7 +178,7 @@ void CheckDenseFinish() {
     check(kernels::g64::Project<true>(dense.w,src.ptr,dense.expected.ptr,m,false,true));
     const kernels::WideWrite w{dense.expected.ptr,nullptr,nullptr,nullptr};
     check(kernels::ApplyWide(nullptr,m,ref.ptr,{nullptr,gain.ptr,first.ptr},{nullptr,gain.ptr,second.ptr},w,factors));
-    gpu::ProjectWide<false>(src.ptr,dense.Target(),nullptr,{},m,
+    gpu::ProjectWide<false>(PackWideInput(work,src.ptr,m*kDenseWidth,m),dense.Target(),nullptr,{},m,
         {streams.ptr,{nullptr,gain.ptr,a.ptr},{nullptr,gain.ptr,b.ptr},factors,done.ptr});
     if (streams.Get()!=ref.Get() || a.Get()!=first.Get() || b.Get()!=second.Get() || done.Get()[0])
       throw std::runtime_error("last-block dense residual differs");
@@ -187,12 +198,15 @@ void CheckDenseAndEmbed() {
   gpu::EmbedWide<<<rows,256>>>(streams.ptr,e.ptr,ids.ptr,{weights.ptr,gain.ptr,actual.ptr});
   if (streams.Get()!=ref.Get() || actual.Get()!=first.Get()) throw std::runtime_error("embedding RMS differs");
   DecodeProbe dense(kDenseWidth,kWidth,5);
+  fixture::Buffer<float> work(rows*kDenseWidth);
   for (int m=1;m<=rows;++m) {
     check(kernels::g64::Project<true>(dense.w,x.ptr,dense.expected.ptr,m,false,true));
     kernels::linear::InputKernel<true><<<m*kDenseWidth/256,256>>>(dense.expected.ptr,dense.expected.ptr,m*kDenseWidth,true);
     gpu::DenseInput(dense.w,x.ptr,dense.actual.ptr,m);
-    auto a=dense.actual.Get(),b=dense.expected.Get();
-    if (!std::equal(a.begin(),a.begin()+m*kDenseWidth,b.begin())) throw std::runtime_error("dense W1 pack differs");
+    PackWideInput(work,dense.expected.ptr,m*kDenseWidth,m);
+    auto a=dense.actual.Get(),b=m>4 ? work.Get() : dense.expected.Get();
+    if (std::memcmp(a.data(),b.data(),m*kDenseWidth*(m>4 ? sizeof(uint16_t) : sizeof(float))))
+      throw std::runtime_error("dense W1 pack differs");
   }
 }
 

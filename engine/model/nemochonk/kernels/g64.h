@@ -432,13 +432,17 @@ static __global__ void PackDecode(const float* src,uint32_t* dst,int count) {
   __builtin_memcpy(dst+offset/2,&values,16);
 }
 
+__device__ __forceinline__ void StorePacked(uint16_t* dst,unsigned i,uint16_t bits) {
+  const unsigned offset=i/512*512+(i%16/8)*256+(i%512/16)*8+i%8;
+  dst[offset]=bits;
+}
+
 // Prepare each MX group once. Store its BF16 bits in the same two
 // half-strips as PackDecode instead of expanding them to FP32 first.
 template<bool Activate>
 static __global__ void PackPrepared(const float* x,uint16_t* y) {
   const int i=blockIdx.x*256+threadIdx.x;
-  const int offset=i/512*512+(i%16/8)*256+(i%512/16)*8+i%8;
-  y[offset]=linear::InputValue<Activate>(x,i,true);
+  StorePacked(y,i,linear::InputValue<Activate>(x,i,true));
 }
 
 template<int Bits,bool Activate>

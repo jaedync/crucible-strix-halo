@@ -247,7 +247,7 @@ class Network final : public Model {
       const int* ids=pass_ ? DevicePass()->tokens : m>1 ? a_->gpu.tokens : nullptr;
       const auto& first=plan_.layers[0].first;
       gpu::EmbedWide<<<m,256>>>(a_->streams,ids ? plan_.embedding : Embedding(tokens[0]),ids,
-                               {first.read,first.norm,a_->x});
+                               {first.read,first.norm,a_->x},m>4 ? reinterpret_cast<uint16_t*>(a_->gpu.prepared) : nullptr);
     } else if (pass_) {
       gpu::EmbedRows<<<dim3(kWidth/256,m),256>>>(a_->streams,plan_.embedding,DevicePass()->tokens,3);
     } else if (!exact_ && m>gpu::kMaxVerify) {
