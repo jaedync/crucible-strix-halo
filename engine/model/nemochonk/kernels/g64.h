@@ -273,14 +273,14 @@ static __global__ void __launch_bounds__(linear::kNemoThreads) Q4G64DraftHead(Ma
 
 // Rare tokens are not uniformly distributed among Tekken ranks. Keep
 // the best contextual candidate in each 32-token band outside the prefix.
-template<bool Batched=false,bool Low=false>
+template<bool Batched=false,bool Low=false,bool SharedPrior=false,bool Four=false>
 __global__ void __launch_bounds__(linear::kNemoThreads) DraftTailKernel(
     Matrix a,const float* x,float* y,const float* prior,int prefix) {
   if constexpr (Batched) {
     x+=blockIdx.y*3072;
     const int pitch=a.pitch ? a.pitch : a.n;
     y+=blockIdx.y*pitch;
-    prior+=blockIdx.y*pitch;
+    if constexpr (!SharedPrior) prior+=blockIdx.y*pitch;
   }
   const int lane=threadIdx.x&31;
   const unsigned first=prefix+blockIdx.x*linear::kNemoThreads+(threadIdx.x&~31u);
@@ -291,7 +291,9 @@ __global__ void __launch_bounds__(linear::kNemoThreads) DraftTailKernel(
   const unsigned mask=__ballot(v==peak);
   const int selected=mask ? __ffs(mask)-1 : 0;
   if (lane!=selected) y[first+lane]=-INFINITY;
-  if constexpr (!Low) Dot<1,false,false,3072,false,true>(a,x,y,first+selected);
+  if constexpr (Four) {
+    Dot<1,true,false,3072,false,true>(a,x,y,first+selected);
+  } else if constexpr (!Low) Dot<1,false,false,3072,false,true>(a,x,y,first+selected);
   else {
     // Match the four FMA chains in LowDecode for the selected tail ID.
     const auto xr = StreamRsrc(reinterpret_cast<const uint32_t*>(x), 3072 * sizeof(float));
@@ -319,6 +321,18 @@ inline hipError_t DraftTail(Matrix a,const float* x,float* y,const float* prior,
   const int blocks=(a.n-prefix)/linear::kNemoThreads;
   if (rows==1) DraftTailKernel<><<<blocks,linear::kNemoThreads>>>(a,x,y,prior,prefix);
   else DraftTailKernel<true><<<dim3(blocks,rows),linear::kNemoThreads>>>(a,x,y,prior,prefix);
+  return hipGetLastError();
+}
+
+inline hipError_t DraftScreenBands(Matrix q4_full,const float* x,float* y,const float* prior,int prefix,
+                                   int rows=1,bool shared_prior=false) {
+  if (prefix<0 || prefix>=q4_full.n || (q4_full.n-prefix)%linear::kNemoThreads || q4_full.k!=3072 ||
+      q4_full.panel || q4_full.bits!=4 || rows<1 || rows>8) return hipErrorInvalidValue;
+  q4_full.pitch=q4_full.n;
+  const int blocks=(q4_full.n-prefix)/linear::kNemoThreads;
+  if (rows==1) DraftTailKernel<false,false,false,true><<<blocks,linear::kNemoThreads>>>(q4_full,x,y,prior,prefix);
+  else if (shared_prior) DraftTailKernel<true,false,true,true><<<dim3(blocks,rows),linear::kNemoThreads>>>(q4_full,x,y,prior,prefix);
+  else DraftTailKernel<true,false,false,true><<<dim3(blocks,rows),linear::kNemoThreads>>>(q4_full,x,y,prior,prefix);
   return hipGetLastError();
 }
 
@@ -575,8 +589,10 @@ inline hipError_t Readout(Matrix high,Matrix low,const float* x,float* y,int row
 inline hipError_t DraftBands(Matrix high,Matrix low,const float* x,float* y,const float* prior,int prefix,int rows) {
   if (!HeadShape(high,low)) return hipErrorInvalidValue;
   high.pitch=low.pitch=high.n+low.n;
-  const auto status=DraftTail(high,x,y,prior,prefix,rows);
-  if (status!=hipSuccess) return status;
+  if (prefix<high.n) {
+    const auto status=DraftTail(high,x,y,prior,prefix,rows);
+    if (status!=hipSuccess) return status;
+  }
   DraftTailKernel<true,true><<<dim3(low.n/linear::kNemoThreads,rows),linear::kNemoThreads>>>(
       low,x,y+high.n,prior+high.n,0);
   return hipGetLastError();

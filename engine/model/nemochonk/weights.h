@@ -237,7 +237,6 @@ class Weights {
   kernels::GdpWeights Gdp(int layer) const { return gdp_[layer]; }
   bool Exact() const { return exact_; }
   kernels::g64::Matrix Q8(const std::string& key) const { return grouped_.at(key).view; }
-  kernels::g64::Matrix DraftHead() const { return draft_.view; }
 #endif
  private:
   const bool exact_;
@@ -291,10 +290,6 @@ class Weights {
           auto* extra=dst.values+size_t(dst.n)*k/2+offset*(dst.bits-4)/8;
           HIP_OK(kernels::g64::PackLow(w,{dst.values+offset/2,dst.scales+offset/32,rows,k,false,dst.bits,0,dst.row_major},bad,extra));
         }
-        if (key=="output" && !source_row && i<draft_.view.n) {
-          const auto d=draft_.view;
-          HIP_OK(kernels::g64::Pack<true>(w,{d.values+start/2,d.scales+start/64,std::min(rows,d.n-i),k},bad));
-        }
       }
       return n;
     };
@@ -307,12 +302,6 @@ class Weights {
       const int beta_start=append(p+"w_decay",logits,0);
       append(p+"w_beta",logits,beta_start);
     }
-    // Only proposals use a prefix of the Tekken ranks. The target still
-    // verifies every row against the complete vocabulary.
-    constexpr int draft_rows=16384;
-    constexpr size_t count=size_t(draft_rows)*kWidth;
-    draft_.packed.Allocate(count/2+count/32);
-    draft_.view={draft_.packed.Data(),reinterpret_cast<uint16_t*>(draft_.packed.Data()+count/2),draft_rows,kWidth};
     for (const auto& [name,t]:schema) {
       if (!t.resident || t.dtype!="BF16" || t.shape.size()!=2 || t.shape[1]%64 ||
           !name.ends_with(".weight") || name=="tok_embeddings.weight" || schema::IsVisionTensor(name)) continue;
@@ -403,7 +392,6 @@ class Weights {
   }
   std::deque<Buffer> scale_slabs_;
   size_t scale_free_=0;
-  GroupedMatrix draft_;
   std::unordered_map<std::string,GroupedMatrix> grouped_;
   Buffer filters_;
   std::array<kernels::GdpWeights,kGdp> gdp_;
@@ -526,7 +514,6 @@ struct WeightPlan {
     if (!w.Exact()) {
       target_head=w.Q8("output");
       target_tail=w.Q8("output_tail");
-      draft_head=w.DraftHead();
     } else head=View("output");
 #else
     head=View("output");
@@ -570,7 +557,7 @@ struct WeightPlan {
   BfWeight embedding,embed_norm,hidden_norm,final_norm,shortcut_norm,attention_norm,ffn_norm;
   Lossless head{};
 #ifdef __HIPCC__
-  Quantized target_head{},target_tail{},draft_head{};
+  Quantized target_head{},target_tail{};
 #endif
   Scaled input;
   AttentionWeights draft_attention;

@@ -477,13 +477,14 @@ class NemoSession final : public ffi::SessionBackend {
       row=next;
     }
     // The last emitted token is the next input, not part of this commit.
-    // A lateral leaf replaces its sibling, never the shared ancestors.
+    // Append every accepted ancestor along the chosen tree path in root order.
+    int8_t path[kTreeMaxRows];
+    const int depth = fork.Path(row, path);
     if (fork.Lateral(row)) {
-      s.cache.Append(input.first(fork.Depth(row)));
-      s.cache.Append(input.subspan(row,1));
-    } else s.cache.Append(input.first(row+1));
-    s.cursor += fork.Depth(row)+1;
-    return row+1;
+      for (int d = 0; d <= depth; ++d) s.cache.Append(input.subspan(path[d], 1));
+    } else s.cache.Append(input.first(row + 1));
+    s.cursor += depth + 1;
+    return row + 1;
   }
   Events Decode(const std::vector<uint64_t>& ids, bool verify) {
     auto batch = Resolve(ids,true);

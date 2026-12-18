@@ -21,9 +21,37 @@ void Exercise(Network& net,int pos) {
     net.Readout();
   };
   int rows=0,commits=0;
-  for (auto fork:{TreeFork{0,2},TreeFork{0,3},TreeFork{1,3},TreeFork{0,4,1},
-                  TreeFork{1,5,0},TreeFork{0,6,1},TreeFork{1,6,0}}) {
-    TreeWindow window{{1032,1050,1043,1418,1034,1055,1077,1110},fork.leaf+1+(fork.second>=0),fork};
+  struct Case { int count; TreeFork fork; };
+  auto two_branch = []() {
+    TreeFork f;
+    f.branched = true;
+    // [0 -> 1 -> 2 -> 3] + [0 -> 4 -> 5]
+    f.parent[4] = 0;
+    f.parent[5] = 4;
+    return f;
+  }();
+  auto wide_two_branch = []() {
+    TreeFork f;
+    f.branched = true;
+    // [0 -> 1 -> 2] + [0 -> 3 -> 4] + [1 -> 5]
+    f.parent[3] = 0;
+    f.parent[4] = 3;
+    f.parent[5] = 1;
+    return f;
+  }();
+  const Case cases[] = {
+      {3, TreeFork::Legacy(0,2)},
+      {4, TreeFork::Legacy(0,3)},
+      {4, TreeFork::Legacy(1,3)},
+      {6, TreeFork::Legacy(0,4,1)},
+      {7, TreeFork::Legacy(1,5,0)},
+      {8, TreeFork::Legacy(0,6,1)},
+      {8, TreeFork::Legacy(1,6,0)},
+      {6, two_branch},
+      {6, wide_two_branch},
+  };
+  for (const auto& [count, fork] : cases) {
+    TreeWindow window{{1032,1050,1043,1418,1034,1055,1077,1110},count,fork};
     const auto input=window.Input();
     for (int last=-1;last<window.count;++last) {
       restore();
@@ -50,17 +78,18 @@ void Exercise(Network& net,int pos) {
         Require(cancelled==saved,"cancelled tree changed the live prefix");
         continue;
       }
-      const int kept=fork.Depth(last)+1;
+      int8_t path[kTreeMaxRows];
+      const int kept=fork.Path(last,path)+1;
       Require(net.LogitRows()==kept,"rejected row visible");
       std::vector<uint8_t> expected(net.SnapshotBytes(pos+kept,true)),actual(expected.size());
       net.Transfer(pos+kept,actual.data(),false,true);
       auto check=[&](int j,int row) {
         Require(!std::memcmp(raw.data()+j*kVocab,net.Logits(row).data(),kVocab*sizeof(float)),"tree logit mismatch");
       };
-      for (int j=0;j<kept;++j) check(j+1==kept ? last : j,j);
+      for (int j=0;j<kept;++j) check(path[j],j);
       restore();
       for (int j=0;j<kept;++j) {
-        const int index=j+1==kept ? last : j;
+        const int index=path[j];
         auto token=input.subspan(index,1);
         net.Target(token,pos+j,1);
         net.Commit(token,pos+j,true);
