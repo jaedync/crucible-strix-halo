@@ -10,7 +10,7 @@ It serves OpenAI and Anthropic APIs with exact speculative decoding and a tiered
 | **[Inkling-2-Mini](docs/BENCHMARKS.md)**<br>DFlash2 | EXL3 **`4.09`**, `5.10 bpw`<br>96 GB · 128K ctx | `v0.44.28`<br>16K prefill: **1,025**<br>1 stream: **92.1 / 87.6**<br>8 streams: **190.7 / 156.4** |
 | **[GLM-5.3-Flash](docs/GLM5.md)**<br>MTP-3 | EXL3 **`2.60 bpw`** (vision)<br>128 GB · 1M ctx | `v0.44.28`<br>16K prefill: **686**<br>1 stream: **27.1 / 24.5**<br>4 streams: **43.0 / 41.6** |
 | **[DeepSeek-V4.1-Flash](docs/DEEPSEEK_V41_DESIGN.md)**<br>1017, 1214 | EXL3 **`1.68`**, `1.60`, `1.55 bpw` (vision)<br>128 GB UMA + 189 GiB NVMe Engram<br>1M native · 262K live verified | `v0.44.30` (1017)<br>16K prefill: **1,108** (64K: **1,058**)<br>[Approximate above 140 tokens](docs/BENCHMARKS.md#deepseek-v41-flash-v04430)<br>1 stream AR: **21.9 / 20.8**<br>1 stream DSpark 5: **28.5 / 26.3** |
-| **[NemoChonk-Nano-95B-A7B](docs/NEMOCHONK_DESIGN.md)**<br>MTP-3 | Native **`MXFP4`** experts + load-time `Q8_G64` trunk (`59.9 GiB`)<br>96 to 128 GB · 1M ctx | `v0.46.0` (`Q8_G64`, greedy)<br>2K / 16K prefill: **1,213 / 1,097**<br>1 stream AR: **34.3** prose / **34.4** math<br>1 stream MTP-3: **49.9** prose / **50.0** math |
+| **[NemoChonk-Nano-95B-A7B](docs/NEMOCHONK_DESIGN.md)**<br>MTP-3 | Native **`MXFP4`** experts + load-time `Q8_G64` trunk (`59.9 GiB`)<br>96 to 128 GB · 1M ctx | `v0.46.1` (`Q8_G64`)<br>2K / 16K prefill: **1,213 / 1,097**<br>1 stream MTP-3: **50.0 / 51.4** prose<br>1 stream AR: **34.3 / 34.2** prose |
 
 ## Install and serve
 
@@ -38,7 +38,7 @@ build/crucible update
 
 <!-- results:start clone -->
 ```sh
-git clone --branch v0.46.0 https://github.com/jaedync/crucible-strix-halo.git
+git clone --branch v0.46.1 https://github.com/jaedync/crucible-strix-halo.git
 cd crucible-strix-halo
 ./crucible setup
 ```

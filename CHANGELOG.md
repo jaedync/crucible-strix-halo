@@ -3,6 +3,20 @@
 Releases are numbered `v0.<train>.<fix>`. This file lists the newest release first.
 The same text is in the notes of each release on GitHub.
 
+## v0.46.1 (2026-12-17)
+
+### NemoChonk-Nano native prefix caching, in-slot resume, and coupled sampled `MTP-3`
+
+- Added native in-slot incremental resume and a host snapshot prefix cache (`engine/ffi/nemochonk_cache.h`, `engine/ffi/nemochonk_backend.h`, `engine/model/nemochonk/forward.h`, default `--conversation-cache-mib 2048` accounted in UMA admission) saving the `30.19 MiB` GDP state and `6,436 B/tok` DSA KV at both system/tools `cache_prefix_tokens` and turn completion.
+  - Measured live on Radeon 8060S (`gfx1151`, ROCm `10.2`, `26,687`-token OpenAI prompt): cold TTFT **`25.798 s`**, append TTFT **`0.152 s`** (`26,718` cached), branch from system+tools TTFT **`0.156 s`** (`26,679` cached), retry TTFT **`0.014 s`** (`CRUCIBLE_EXACT=0`) and **`0.016 s`** (`CRUCIBLE_EXACT=1`), with all `2,097,152` FP32 logits matching cold prefill bit-for-bit in both modes.
+- Enabled native `MTP-3` (`spec = 3`) by default on NemoChonk (`rust/crucible-server/src/cli/defaults.rs`; pass `--mtp-window 0` or `"spec": 0` to disable) and coupled draft and target keyed sampling noise so vendor-sampled requests (`T = 1.0`, `top_p = 1.0`, `min_p = 0.005`) get lossless target-exact speculative decode (`100,000` CPU draws match serial sampling, `TVD = 0.00217`).
+  - Measured live (`n=5` alternating AR / `MTP-3` pairs, `117` zero-spill kernels, `59.83 GiB` peak RAM at `1M` ctx): Prose/code sampled **`51.44 tok/s`** (`47.4%` accepted; `48.03 tok/s` with cache recomputation) vs **`34.21 tok/s`** AR; Prose/code greedy **`49.99 tok/s`** (`47.1%`) vs **`34.30 tok/s`** AR; Math sampled **`53.22 tok/s`** (`50.9%`) vs **`34.35 tok/s`** AR.
+
+### OpenAI `reasoning_effort` normalization on NemoChonk and DeepSeek-V4.1 fractional `mtp_bits`
+
+- Mapped standard OpenAI `reasoning_effort` levels (`off`, `none`, `minimal`, `low` -> `low`; `medium`, `high` -> `high`; `xhigh`, `max` -> `max`) onto Mistral Tekken v15 native effort levels (`rust/crucible-server/src/api.rs`) while keeping `high` and `max` distinct.
+- Parsed `quantization_config.mtp_bits` as `double` in `[0, 16]` and allowed `vision_bits` up to `16` in `engine/model/deepseekv41/config.h` and `rust/crucible-server/src/cli/formats.rs` so adaptive `1214` packs (`mtp_bits = 1.5`, native BF16 `vision_bits = 16`) load cleanly.
+
 ## v0.46.0 (2026-12-17)
 
 ### NemoChonk-Nano-95B-A7B-Preview bundled plugin (`libcrucible_nemochonk.so`)
