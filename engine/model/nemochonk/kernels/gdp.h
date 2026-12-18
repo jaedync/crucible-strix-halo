@@ -2,7 +2,7 @@
 
 #include <hip/hip_runtime.h>
 #include "formats.h"
-#include "../tree.h"
+#include "tree_layout.h"
 
 #include <cstddef>
 #include <cstdint>

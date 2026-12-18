@@ -229,7 +229,7 @@ __global__ void __launch_bounds__((1024/k::g64::kLowCols<5,Rows>)) DenseActivate
   if (t<(Rows<=4 ? Rows : rows)*32) {
     const int col=(t/32)*kDenseWidth+first+t%32;
     const auto bits=k::linear::InputValue<true>(tile,t,true);
-    if constexpr (Rows>4) k::g64::StorePacked(reinterpret_cast<uint16_t*>(out),col,bits);
+    if constexpr (Rows>4) k::g64::StoreDecodeBits(reinterpret_cast<uint16_t*>(out),col,bits);
     else out[col]=k::format::Expand(bits);
   }
 }
@@ -271,7 +271,7 @@ __global__ void EmbedWide(float* streams,const uint16_t* embedding,const int* id
     const int col=t+j*threads;
     const float v=RoundBf(x[j]*inv*UnpackBf(first.norm[col]));
     first.output[row*kWidth+col]=v;
-    if (packed) k::g64::StorePacked(packed,row*kWidth+col,k::format::Bfloat(v));
+    if (packed) k::g64::StoreDecodeBits(packed,row*kWidth+col,k::format::Bfloat(v));
   }
 }
 
@@ -290,7 +290,7 @@ __global__ void __launch_bounds__(256) WideGdp(WideFinish finish,k::WideWrite w)
   k::gdp_detail::WideBody<Two,Routed,false>(finish.streams,finish.first,finish.second,w,finish.factors,
     [=](int r,float* y,size_t i,float v) {
       y[i]=v;
-      if (!r && finish.packed) k::g64::StorePacked(finish.packed,i,k::format::Bfloat(v));
+      if (!r && finish.packed) k::g64::StoreDecodeBits(finish.packed,i,k::format::Bfloat(v));
     });
 }
 

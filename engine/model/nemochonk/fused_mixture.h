@@ -66,7 +66,7 @@ __global__ void MixNorm(float* out,const float* x,const float* weights,const uin
   if (row>=rows) {
     const int i=(row-rows)*step+lane;
     const auto bits=k::linear::InputValue<true>(shared,i,true);
-    if (packed) k::g64::StorePacked(packed,i,bits);
+    if (packed) k::g64::StoreDecodeBits(packed,i,bits);
     else shared[i]=k::format::Expand(bits);
     return;
   }

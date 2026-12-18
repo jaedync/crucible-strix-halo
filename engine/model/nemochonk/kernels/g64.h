@@ -432,7 +432,7 @@ static __global__ void PackDecode(const float* src,uint32_t* dst,int count) {
   __builtin_memcpy(dst+offset/2,&values,16);
 }
 
-__device__ __forceinline__ void StorePacked(uint16_t* dst,unsigned i,uint16_t bits) {
+__device__ __forceinline__ void StoreDecodeBits(uint16_t* dst,unsigned i,uint16_t bits) {
   const unsigned offset=i/512*512+(i%16/8)*256+(i%512/16)*8+i%8;
   dst[offset]=bits;
 }
@@ -442,7 +442,7 @@ __device__ __forceinline__ void StorePacked(uint16_t* dst,unsigned i,uint16_t bi
 template<bool Activate>
 static __global__ void PackPrepared(const float* x,uint16_t* y) {
   const int i=blockIdx.x*256+threadIdx.x;
-  StorePacked(y,i,linear::InputValue<Activate>(x,i,true));
+  StoreDecodeBits(y,i,linear::InputValue<Activate>(x,i,true));
 }
 
 template<int Bits,bool Activate>
