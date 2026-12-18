@@ -7,17 +7,19 @@ namespace crucible::nemochonk::kernels {
 // the first descriptor of a coalesced group carries a nonzero span.
 struct Tile { int expert, first, count, span; };
 
-// The last partial tile for each active expert wastes at most 15 rows.
+// Each active expert can leave at most Rows-1 entries unused in its last tile.
+template<int Rows=16>
 inline int TileBound(int slots) {
+  static_assert(Rows==16 || Rows==128);
   if (slots<1 || slots>40960) return 0;
   // The extra bucket holds padding, including IDs that changed during replay.
-  return (slots + 15*(slots<513 ? slots : 513))/16;
+  return (slots + (Rows-1)*(slots<513 ? slots : 513))/Rows;
 }
 
 namespace linear {
 // One workgroup, following the device grouping strategy in gpu_expert_groups.h.
 // The permutation can change, but each slot writes directly to its original row.
-template<bool Decode=false>
+template<bool Decode=false,int Rows=16>
 static __global__ void __launch_bounds__(512) GroupKernel(
     const int* ids, int slots, int bound, Tile* tasks, int* perm, int* ordinal) {
   __shared__ int count[kExperts+1], start[kExperts+1], next, groups, wide;
@@ -44,8 +46,12 @@ static __global__ void __launch_bounds__(512) GroupKernel(
       int task = size>4 ? slots-1-atomicAdd(&wide,1) : atomicAdd(&groups,1);
       tasks[task]={id,pos,size,size};
     } else {
-      int task = atomicAdd(&groups,(size+15)/16);
-      for (int j=0;j<size;j+=16) tasks[task++] = {id,pos+j,min(size-j,16),j%64 ? 0 : min(size-j,64)};
+      // Packed W1 and W2 reuse the same 128-row panel. The smaller
+      // reference kernels still combine up to four 16-row tiles.
+      constexpr int span=Rows==16 ? 64 : Rows;
+      int task = atomicAdd(&groups,(size+Rows-1)/Rows);
+      for (int j=0;j<size;j+=Rows)
+        tasks[task++] = {id,pos+j,min(size-j,Rows),j%span ? 0 : min(size-j,span)};
     }
   }
   __syncthreads();
@@ -169,12 +175,13 @@ inline bool Overlap(const T* a, size_t n, const U* b, size_t m) {
 }
 }  // namespace linear
 
-// Reuse the same tile plan for W1 and W2. Allocate TileBound(slots) descriptors
-// and two int[slots] arrays. Out-of-range IDs are padding: both projections write zeros.
-template<bool Decode=false>
+// Reuse the same tile plan for W1 and W2. Allocate TileBound<Rows>(slots) descriptors
+// and two int[slots] arrays. The final projection writes zeros for padding IDs.
+template<bool Decode=false,int Rows=16>
 inline hipError_t GroupRoutes(const int* ids, int slots, Tile* tiles, int* perm, int* ordinal,
                               hipStream_t stream) {
-  const int bound = TileBound(slots);
+  static_assert(!Decode || Rows==16);
+  const int bound = TileBound<Rows>(slots);
   using linear::Overlap;
   if (!ids || !bound || !tiles || !perm || !ordinal) return hipErrorInvalidValue;
   // The scatter reads both ids and ordinal after the first pass. Any overlap
@@ -183,7 +190,7 @@ inline hipError_t GroupRoutes(const int* ids, int slots, Tile* tiles, int* perm,
       Overlap(ids,slots,tiles,bound) || Overlap(perm,slots,tiles,bound) || Overlap(ordinal,slots,tiles,bound))
     return hipErrorInvalidValue;
   if (Decode && slots>320) return hipErrorInvalidValue;
-  linear::GroupKernel<Decode><<<1,512,0,stream>>>(ids,slots,bound,tiles,perm,ordinal);
+  linear::GroupKernel<Decode,Rows><<<1,512,0,stream>>>(ids,slots,bound,tiles,perm,ordinal);
   return hipGetLastError();
 }
 

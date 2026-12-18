@@ -42,31 +42,34 @@ inline void Network::BatchHead(const float* h, int m) {
     return;
   }
   auto* a=&a_->gpu;
-  HIP_OK(kernels::g64::Readout(plan_.target_head,plan_.target_tail,h,Scores(),m,
-                               reinterpret_cast<uint32_t*>(a->prepared)));
-  gpu::SelectTarget(a,Scores(),m,selected_.data());
+  const auto* scores=TargetScores(h,Scores(),m);
+  gpu::SelectTarget(a,scores,m,selected_.data());
   if (!pass_->sampled) return;
   HIP_OK(hipMemsetAsync(a->packets,0,m*sizeof(Packet),0));
-  gpu::Gather<true><<<dim3(gpu::kCandidates,m),256>>>(Scores(),a->target,a->packets,0,DevicePass()->races);
+  gpu::Gather<true><<<dim3(gpu::kCandidates,m),256>>>(scores,a->target,a->packets,0,DevicePass()->races);
   Buffer::Fetch(packets_.data(),a->packets,m*sizeof(Packet));
   for (int i=0;i<m;++i) if (pass_->races[i].temperature>0) selected_[i]=-2;
 }
 
 inline void Network::DraftRows(const gpu::Pass& p,int m) {
-  gpu::DraftInputs(DevicePass(),plan_.embedding,a_->temp,a_->x,m);
-  Norm(a_->temp,a_->temp,plan_.embed_norm,m);
-  Norm(a_->x,a_->x,plan_.hidden_norm,m);
-  gpu::Concat<<<dim3(kWidth/256,m),256>>>(a_->concat,a_->temp,a_->x);
-  Mx(a_->residual,Prepare(a_->concat,2*m*kWidth),plan_.input,m);
-  Norm(a_->shortcut,a_->residual,plan_.shortcut_norm,m);
-  Norm(a_->x,a_->residual,plan_.attention_norm,m);
-  Attention(plan_.draft_attention,m,0,kDsa);
-  Ops::Add(a_->residual,a_->residual,a_->update,m*kWidth,false);
-  Norm(a_->x,a_->residual,plan_.ffn_norm,m);
-  Ops::Round(a_->residual,m*kWidth);
-  Mixture(plan_.draft_experts,m,true);
-  Ops::Add(a_->residual,a_->residual,a_->update,m*kWidth,false);
-  Norm(a_->hidden,a_->residual,plan_.final_norm,m);
+  if (FuseDecode(m)) {
+    DecodeDraft({plan_.embedding,DevicePass()->tokens,DevicePass()->source,nullptr,nullptr},m,0,a_->hidden);
+  } else {
+    gpu::DraftInputs(DevicePass(),plan_.embedding,a_->temp,a_->x,m);
+    Norm(a_->temp,a_->temp,plan_.embed_norm,m);
+    Norm(a_->x,a_->x,plan_.hidden_norm,m);
+    gpu::Concat<<<dim3(kWidth/256,m),256>>>(a_->concat,a_->temp,a_->x);
+    Mx(a_->residual,Prepare(a_->concat,2*m*kWidth),plan_.input,m);
+    Norm(a_->shortcut,a_->residual,plan_.shortcut_norm,m);
+    Norm(a_->x,a_->residual,plan_.attention_norm,m);
+    Attention(plan_.draft_attention,m,0,kDsa);
+    Ops::Add(a_->residual,a_->residual,a_->update,m*kWidth,false);
+    Norm(a_->x,a_->residual,plan_.ffn_norm,m);
+    Ops::Round(a_->residual,m*kWidth);
+    Mixture(plan_.draft_experts,m,true);
+    Ops::Add(a_->residual,a_->residual,a_->update,m*kWidth,false);
+    Norm(a_->hidden,a_->residual,plan_.final_norm,m);
+  }
   if (exact_) gpu::ExactHead(plan_.head,a_->hidden,Scores(),m);
   else {
     // The contextual tail must see the last committed target row, not
@@ -134,6 +137,8 @@ inline void Network::TeachBatch(std::span<const DecodeRow> rows,const gpu::Windo
   const int m=p.count;
   if (!m) return;
   Buffer::Upload(DevicePass(),&p,sizeof(p));
+  if (FuseDecode(m))
+    return DecodeDraft({plan_.embedding,DevicePass()->tokens,DevicePass()->source,nullptr,nullptr},m,0,nullptr);
   gpu::DraftInputs(DevicePass(),plan_.embedding,a_->temp,a_->x,m);
   Norm(a_->temp,a_->temp,plan_.embed_norm,m);
   Norm(a_->x,a_->x,plan_.hidden_norm,m);
@@ -166,7 +171,61 @@ inline void Network::CommitBatch(std::span<const DecodeRow> rows,const gpu::Wind
   CheckLaunch();
 }
 
+inline void Network::VerifyTree(int pos,TreeWindow window,const AcceptRows& accept) {
+  const auto fork=window.fork;
+  Require(!exact_ && !slots_[1] && pos>0 && window.count>=1 && window.count<=4 &&
+          pos<=cap_-window.count && ((fork.leaf==-1 && fork.parent==-1) ||
+          (fork.leaf==window.count-1 && fork.parent>=0 && fork.parent<fork.leaf-1)),"invalid tree window");
+  for (int token:window.Input()) Require(token>=0 && token<kVocab,"invalid tree input");
+  Save();
+  fork_=fork;
+  try {
+    Target(window.Input(),pos,window.count);
+    const int end=accept(0,0,window.Input(),fork);
+    Require(end>=1 && end<=window.count,"invalid tree commit");
+    const int last=end-1;
+    const int depth=fork.Depth(last);
+    if (last==fork.leaf) {
+      // Compact just the final node. Its hidden state becomes the next
+      // anchor, its logits rank the next draft, and the ABI sees no holes.
+      for (int j=0;j<kDsa;++j) slot_->kv[j].Promote(pos+depth,pos+last);
+      Buffer::Copy(a_->hidden+depth*kWidth,a_->hidden+last*kWidth,kWidth*sizeof(float));
+      // Lazy full logits read this copy after the ordinary workspace changes.
+      if (screened_) Buffer::Copy(Screen()->hidden+depth*kWidth,Screen()->hidden+last*kWidth,kWidth*sizeof(float));
+      Buffer::Copy(a_->logits+depth*kVocab,a_->logits+last*kVocab,kVocab*sizeof(float));
+      packets_[depth]=packets_[last];
+      host_.clear();
+      window.tokens[depth]=window.tokens[last];
+    } else fork_={};
+    logit_rows_=depth+1;
+    Commit(window.Input().first(logit_rows_),pos,true);
+    fork_={};
+  } catch (...) {
+    fork_={};
+    verifying_=false;
+    logit_rows_=0;
+    throw;
+  }
+}
+
 inline void Network::DecodeBatch(std::span<const DecodeRow> rows,const AcceptRows& accept) {
+  if (!exact_ && metadata_.Data() && !slots_[1] && rows.size()==1 && rows[0].depth==3 &&
+      rows[0].mtp && rows[0].lookup.empty() && slots_[0]->race.temperature>0) {
+    const auto& r=rows.front();
+    Require(!r.slot && r.pos>0 && r.pos<=cap_-4,"invalid tree span");
+    Select(0);
+    const auto window=PlanTree(r.token,[&](int step,int token) {
+      // Only the verifier branches. Drafting still follows one path.
+      const auto* h=step ? a_->feedback : slot_->Anchor();
+      DecodeDraft({Embedding(token),nullptr,nullptr,h,nullptr},1,r.pos+step-1,a_->feedback);
+      // Gather into the existing packet scratch, which aliases the scalar
+      // draft logits. Use the separate packed-pass buffer for draft scores.
+      DraftScores(Scores());
+      gpu::SelectTarget(&a_->gpu,Scores(),1,selected_.data(),packets_.data(),slot_->race);
+      return RankDraft(packets_[0],slot_->race,r.pos+step+1,step);
+    });
+    return VerifyTree(r.pos,window,accept);
+  }
   if (!metadata_.Data() || (!slots_[1] && rows.size()==1 && rows[0].lookup.empty()))
     return Model::DecodeBatch(rows,accept);
   Require(!rows.empty() && rows.size()<=kMaxSlots,"invalid slot batch");
@@ -206,7 +265,7 @@ inline void Network::DecodeBatch(std::span<const DecodeRow> rows,const AcceptRow
   Target({p.tokens,size_t(p.count)},0,p.count);
   for (size_t i=0;i<rows.size();++i) {
     auto& w=windows[i];
-    w.kept=accept(int(i),w.first,{w.input,size_t(w.count)});
+    w.kept=accept(int(i),w.first,{w.input,size_t(w.count)},{});
     Require(w.kept>0 && w.kept<=w.count,"invalid committed row count");
   }
   CommitBatch(rows,windows);

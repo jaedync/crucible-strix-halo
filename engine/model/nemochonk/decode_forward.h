@@ -1,0 +1,116 @@
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+
+namespace crucible::nemochonk {
+// Each dense layer feeds a GDP reader or the final readout. Neither
+// needs an MX input, so the last W2 block can write the next row directly.
+inline void Network::FinishDense(const DenseWeights& w,int m,size_t layer) {
+  static_assert(kPattern.back()=='-' && [] {
+    for (size_t i=1;i<kPattern.size();++i)
+      if (kPattern[i-1]=='-' && kPattern[i]!='M') return false;
+    return true;
+  }());
+  const bool last=layer+1==kPattern.size();
+  const auto first=last ? plan_.readout : plan_.layers[layer+1].first;
+  kernels::WideRead second{};
+  if (!last) {
+    const auto extra=plan_.layers[layer+1].shortcut;
+    if (extra.read) second={extra.read,extra.norm,a_->shortcut};
+  }
+  gpu::ProjectWide<false>(a_->mid,{w.w2.q8,a_->update},nullptr,{},m,
+      {a_->streams,{first.read,first.norm,last ? a_->hidden : a_->x},second,wide_[layer],&a_->gpu.output_done});
+}
+
+// A shortcut reads the same streams as GDP (or DSA), before the
+// attention update. Schedule its two projections, routing and W1 in the
+// three grids that produce the attention update. Only independent blocks
+// share a dispatch. The next wide read remains a kernel boundary.
+inline void Network::DecodeGdp(const RecurrentWeights& w,int m,int layer,const ExpertWeights* next) {
+  // Unlike the prompt layout, decay/beta and routing are live together.
+  static_assert(std::size_t(gpu::kMaxVerify)*kernels::kGdpLogits<=kExactChunk*72);
+  gpu::InputGrid grid{a_->x,a_->x,a_->shortcut,{w.input,a_->expert_mid},{},{},{w.logits,a_->beta},{},{}};
+  if (next) {
+    grid.gate={next->gate.q8,a_->routing};
+    grid.down={next->down.q8,a_->down};
+  }
+  gpu::ProjectInput<4,5>(grid,m);
+  kernels::GdpRows io{a_->expert_mid,a_->beta,a_->heads,kernels::kGdpInput,kernels::kGdpLogits,
+                      kernels::kGdpOutput,true};
+  const auto state=gpu::State(slot_->live.Data(),layer,false);
+  const auto saved=gpu::State(slot_->saved.Data(),layer,true);
+  if (!next) {
+    if (pass_) RunRecurrent(io,w.params,layer);
+    else if (fork_.Branched()) {
+      kernels::gdp_detail::scan<512,true,false,true><<<kernels::kGdpHeads,512>>>(
+          m,w.params,io,state,saved,nullptr,0,fork_.parent);
+      HIP_OK(hipGetLastError());
+    }
+    else if (verifying_) HIP_OK(kernels::LaunchGdpDecode(nullptr,m,w.params,io,state,saved));
+    else HIP_OK(kernels::LaunchGdpPrefill(nullptr,m,w.params,io,state));
+    return Bf(a_->update,a_->heads,w.out,m,kWidth,1536);
+  }
+  const gpu::Routing route{{a_->indices,a_->weights,a_->routing,next->bias},a_->down};
+  const dim3 blocks(kernels::kGdpHeads+m,pass_ ? pass_->sequences : 1);
+  auto launch=[&]<bool Batch,bool Save,bool Tree=false>() {
+    gpu::ScanRoute<Save,Batch,Tree><<<blocks,512>>>(m,w.params,io,state,saved,
+                                              Batch ? DevicePass()->gdp : nullptr,layer,route,fork_.parent);
+    HIP_OK(hipGetLastError());
+  };
+  if (pass_) {
+    if (pass_->verify) launch.template operator()<true,true>();
+    else launch.template operator()<true,false>();
+  } else if (fork_.Branched()) launch.template operator()<false,true,true>();
+  else if (verifying_) launch.template operator()<false,true>();
+  else launch.template operator()<false,false>();
+  gpu::ProjectExperts<6,false>({next->table,a_->indices,a_->down,a_->expert_mid},
+                               {w.out.q8,a_->update},a_->heads,m);
+}
+
+template<int Bits> inline void Network::DecodeMixture(const ExpertWeights& w,int m,size_t layer) {
+  // The ordinary shared and routed W1 outputs alias each other. DSA keys
+  // are already cached, so reuse their space for the shared activation.
+  static_assert(gpu::kMaxVerify*kInner<=kExactChunk*9216);
+  auto* shared=a_->k;
+  gpu::ProjectExperts<Bits,true>({w.table,a_->indices,a_->expert_mid,a_->gpu.expert_out},
+                              {w.shared.w1.q8,shared},a_->x,m);
+  gpu::MixAndNormalize(a_->mixture,a_->gpu.expert_out,a_->weights,w.norm,m,shared);
+  if constexpr (Bits==4) {
+    gpu::ProjectPair<Bits>(shared,{w.shared.w2.q8,a_->update},a_->mixture,{w.up.q8,a_->routed},m);
+  } else {
+    static_assert([] {
+      for (size_t i=0;i<kPattern.size();++i)
+        if (kPattern[i]=='E' && (i+1==kPattern.size() || kPattern[i+1]!='M')) return false;
+      return true;
+    }());
+    const auto& next=plan_.layers[layer+1];
+    kernels::WideRead first{next.first.read,next.first.norm,a_->x};
+    kernels::WideRead second{};
+    if (next.shortcut.read) second={next.shortcut.read,next.shortcut.norm,a_->shortcut};
+    gpu::ProjectWide(shared,{w.shared.w2.q8,a_->update},a_->mixture,{w.up.q8,a_->routed},m,
+                     {a_->streams,first,second,wide_[layer],&a_->gpu.output_done});
+  }
+}
+
+inline void Network::DecodeDraft(gpu::DraftSource src,int m,int pos,float* out) {
+  // A teacher only populates the draft cache. It must not touch the
+  // shortcut: that aliases the committed target hidden rows.
+  gpu::DraftInput<<<dim3(m,2),256>>>(src,plan_.embed_norm,plan_.hidden_norm,a_->concat);
+  Mx(a_->residual,a_->concat,plan_.input,m);
+  gpu::DraftBranches<<<dim3(m,out ? 2 : 1),256>>>(a_->residual,plan_.attention_norm,plan_.shortcut_norm,
+                                                 a_->x,a_->gpu.prepared,a_->shortcut);
+  HIP_OK(hipGetLastError());
+  const auto& w=plan_.draft_attention;
+  if (!out) {
+    gpu::ProjectInput<4,4>({a_->gpu.prepared,a_->x,nullptr,{},{w.k.q8,a_->k},{w.v.q8,a_->v},
+                           {w.ik.q8,a_->ik},{},{}},m);
+    gpu::CacheRows cache{slot_->kv[kDsa].Row(pos),pass_ ? DevicePass()->attention[kDsa].rows : nullptr};
+    gpu::PackRoute<true><<<m,512>>>(cache,a_->k,a_->v,{nullptr,a_->ik,w.k_norm,w.k_bias,128,false},m,{});
+    HIP_OK(hipGetLastError());
+    return;
+  }
+  Attention(w,m,pos,kDsa,&plan_.draft_experts);
+  gpu::DraftResidual(a_->residual,a_->update,nullptr,plan_.ffn_norm,a_->x,a_->expert_mid,m);
+  DecodeMixture<4>(plan_.draft_experts,m);
+  gpu::DraftResidual(a_->residual,a_->update,a_->routed,plan_.final_norm,out,nullptr,m);
+}
+}  // namespace crucible::nemochonk

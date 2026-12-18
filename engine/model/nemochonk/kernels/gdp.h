@@ -165,10 +165,11 @@ struct Head {
 // Four waves prepare Q and K. The next 48 lanes prepare V. Wave 6 gates
 // and normalizes the result. Wave 7 prepares the scalar recurrence factors.
 // All waves participate in every update and readout.
-template <int Threads, bool Snapshots, bool Batched=false>
-__global__ void __launch_bounds__(Threads) scan(int rows, GdpWeights weights, GdpRows io,
+template <int Threads, bool Snapshots, bool Batched=false, bool Tree=false>
+__device__ __forceinline__ void scan_body(int rows, GdpWeights weights, GdpRows io,
                                                 GdpState initial, GdpState dest,
-                                                const GdpWindow* windows=nullptr, int layer=0) {
+                                                const GdpWindow* windows=nullptr, int layer=0, int parent=-1) {
+  static_assert(!Tree || (Snapshots && !Batched && kGdpWindowRows>=6));
   if constexpr (Batched) {
     const auto w = windows[blockIdx.y];
     const int f=w.first;
@@ -223,6 +224,21 @@ __global__ void __launch_bounds__(Threads) scan(int rows, GdpWeights weights, Gd
 
   const bool separate = io.key != nullptr;
   for (int t = 0; t < rows; ++t) {
+    // A sibling resumes *both* the matrix and the time convolution. Each
+    // lane reloads its own snapshot writes. The update below is unchanged.
+    if constexpr (Tree) {
+      if (t==rows-1) {
+        const float* src=dest.matrix+parent*kGdpMatrix+base;
+#pragma unroll
+        for (int v=0;v<values;++v)
+#pragma unroll
+          for (int i=0;i<4;++i) state[v][i]=src[v*kKey+i*32];
+        if (tid<176) {
+#pragma unroll
+          for (int i=0;i<4;++i) filters[i].load(weights,dest.history+parent*kGdpChannels,first+i*stride);
+        }
+      }
+    }
     const float* x = io.qkv_gate + size_t(t) * io.qkv_stride;
     const float* logits = io.decay_beta + size_t(t) * io.logit_stride;
     if (tid == 224) {
@@ -252,7 +268,10 @@ __global__ void __launch_bounds__(Threads) scan(int rows, GdpWeights weights, Gd
         a[i] = filters[i].next(raw);
         if constexpr (Snapshots) {
           // The last two inputs overlap between consecutive history windows.
-          if (t == 0) filters[i].save(dest.history, c);
+          // Reserve the final lookup snapshot for the sibling. It gets a
+          // full history without overwriting any ordinary commit point.
+          if (Tree && t==rows-1) filters[i].save(dest.history+(kGdpWindowRows-1)*kGdpChannels,c);
+          else if (t == 0) filters[i].save(dest.history, c);
           else dest.history[(t + 2) * kGdpChannels + c] = filters[i].latest;
         }
       }
@@ -294,7 +313,8 @@ __global__ void __launch_bounds__(Threads) scan(int rows, GdpWeights weights, Gd
       if (lane == 0) head.readout[v0 + v] = io.native ? format::Expand(format::Bfloat(y)) : y;
     }
     if (Snapshots || t + 1 == rows) {
-      float* dst = dest.matrix + (Snapshots ? t * kGdpMatrix : 0) + base;
+      const int slot=Tree && t==rows-1 ? kGdpWindowRows-1 : t;
+      float* dst = dest.matrix + (Snapshots ? slot * kGdpMatrix : 0) + base;
 #pragma unroll
       for (int v = 0; v < values; ++v)
 #pragma unroll
@@ -319,6 +339,13 @@ __global__ void __launch_bounds__(Threads) scan(int rows, GdpWeights weights, Gd
       for (int i = 0; i < 4; ++i) filters[i].save(dest.history, first + i * stride);
     }
   }
+}
+
+template <int Threads, bool Snapshots, bool Batched=false, bool Tree=false>
+__global__ void __launch_bounds__(Threads) scan(int rows, GdpWeights weights, GdpRows io,
+                                                GdpState initial, GdpState dest,
+                                                const GdpWindow* windows=nullptr, int layer=0, int parent=-1) {
+  scan_body<Threads,Snapshots,Batched,Tree>(rows,weights,io,initial,dest,windows,layer,parent);
 }
 
 // Each thread handles adjacent pairs for coalesced BF16 norm reads. A write
@@ -447,13 +474,13 @@ __device__ __forceinline__ float RoundBf(float x) {
 // A decode row has only eight waves. Issue the independent reads before
 // any in-place writes so the GPU can overlap their memory latency. Keep
 // the same 12 FMAs per thread and the same RMS tree as residual().
-template<bool Two, bool Extra, bool Panel, class Storage>
-__global__ void __launch_bounds__(Panel ? 512 : 256) WidePrepared(Storage* __restrict__ streams, WideRead a,
-                                                     WideRead b, WideWrite w, WideFactors factors) {
+template<bool Two, bool Extra, bool Panel, int Group=0, class Storage, class Store>
+__device__ __forceinline__ void WideBody(Storage* __restrict__ streams, WideRead a, WideRead b,
+                                         WideWrite w, WideFactors factors, Store store) {
   constexpr int Threads=256, reads=Two ? 2 : 1, count=kWideWidth/Threads;
-  constexpr int rows=Panel ? 2 : 1;
-  const int tid=threadIdx.x, rank=Panel ? threadIdx.y : 0;
-  const size_t row=(size_t(blockIdx.x)*rows+rank)*kWideWidth;
+  constexpr int rows=Panel ? 2 : Group ? Group : 1;
+  const int tid=threadIdx.x, rank=rows>1 ? threadIdx.y : 0;
+  const size_t row=((Group ? 0 : size_t(blockIdx.x)*rows)+rank)*kWideWidth;
   float mixed[reads][count], norm[reads][count], input[3][count], update[count];
   __shared__ float partial[rows][reads][Threads/32];
   __shared__ uint16_t tile[rows][reads][Panel ? kWideWidth : 1];
@@ -505,7 +532,7 @@ __global__ void __launch_bounds__(Panel ? 512 : 256) WidePrepared(Storage* __res
     for (int i=0;i<count;++i) {
       const float value=RoundBf(mixed[r][i]*inv*norm[r][i]);
       if constexpr (Panel) tile[rank][r][tid+i*Threads]=uint16_t(__float_as_uint(value)>>16);
-      else (r ? b : a).output[row+tid+i*Threads]=value;
+      else store(r,(r ? b : a).output,row+tid+i*Threads,value);
     }
   }
   if constexpr (Panel) {
@@ -521,6 +548,12 @@ __global__ void __launch_bounds__(Panel ? 512 : 256) WidePrepared(Storage* __res
       __builtin_memcpy(dst+8*offset,&tile[z][r][8*col],16);
     }
   }
+}
+
+template<bool Two, bool Extra, bool Panel, class Storage>
+__global__ void __launch_bounds__(Panel ? 512 : 256) WidePrepared(Storage* __restrict__ streams, WideRead a,
+                                                     WideRead b, WideWrite w, WideFactors factors) {
+  WideBody<Two,Extra,Panel>(streams,a,b,w,factors,[](int,float* y,size_t i,float value) { y[i]=value; });
 }
 
 inline bool overlaps(float* a, size_t na, float* b, size_t nb) {
@@ -593,6 +626,7 @@ namespace gdp_detail {
 // One block owns each head. Keep the history and the recurrent matrix
 // in registers while the waves prepare eight inputs at a time in LDS.
 constexpr int kScanTile=8;
+template<bool Compact>
 static __global__ void __launch_bounds__(512) FusedScan(int rows, GdpWeights w, GdpRows io, GdpState state) {
   constexpr int channels=kGdpChannels/kGdpHeads, width=kKey*(1+kSteps), tile=kScanTile;
   constexpr int threads=512, step=8, values=2, parts=32/step, dims=4*parts;
@@ -624,20 +658,24 @@ static __global__ void __launch_bounds__(512) FusedScan(int rows, GdpWeights w, 
   uint32_t norm=0;
   if (g>=0 && g<tile) norm=norm_pair(w.o_norm,kGdpOutput,pair);
   float rate=-expf(w.a_log[h]),bias=w.dt_bias[h];
+  auto projected=[&](size_t index) {
+    if constexpr (Compact) return format::Expand(reinterpret_cast<const uint16_t*>(io.qkv_gate)[index]);
+    else return io.qkv_gate[index];
+  };
   float raw[tile], v[tile];
   auto load=[&](int t) {
 #pragma unroll
-    for (int i=0;i<tile;++i) raw[i]=io.qkv_gate[size_t(t+i)*io.qkv_stride+qk];
+    for (int i=0;i<tile;++i) raw[i]=projected(size_t(t+i)*io.qkv_stride+qk);
     if (tid<channels-width) {
 #pragma unroll
-      for (int i=0;i<tile;++i) v[i]=io.qkv_gate[size_t(t+i)*io.qkv_stride+value];
+      for (int i=0;i<tile;++i) v[i]=projected(size_t(t+i)*io.qkv_stride+value);
     }
     if (wave==gateWave-1) {
       const int col=lane%4 ? kGdpHeads+h*kSteps+lane%4-1 : h;
       return make_float2(io.decay_beta[size_t(t+lane/4)*io.logit_stride+col],0.f);
     } else if (g>=0 && g<tile) {
-      const float* gate=io.qkv_gate+size_t(t+g)*io.qkv_stride+kGdpChannels+pair;
-      return make_float2(gate[0],gate[1]);
+      const size_t gate=size_t(t+g)*io.qkv_stride+kGdpChannels+pair;
+      return make_float2(projected(gate),projected(gate+1));
     }
     return make_float2(0.f,0.f);
   };
@@ -735,12 +773,14 @@ static __global__ void __launch_bounds__(512) FusedScan(int rows, GdpWeights w, 
 
 // A full prompt chunk takes one launch. A short tail continues from the
 // same live state, without reading padding or inventing filter inputs.
+template<bool Compact=false>
 inline hipError_t LaunchGdpParallel(hipStream_t stream,int rows,GdpWeights w,GdpRows io,GdpState state) {
   using namespace gdp_detail;
   if (rows<=0 || !io.native || io.key || !valid(w,io,state)) return hipErrorInvalidValue;
+  if (Compact && rows%kScanTile) return hipErrorInvalidValue;
   const int full=rows-rows%kScanTile;
   if (full) {
-    FusedScan<<<kGdpHeads,512,0,stream>>>(full,w,io,state);
+    FusedScan<Compact><<<kGdpHeads,512,0,stream>>>(full,w,io,state);
     auto err=hipGetLastError();
     if (err!=hipSuccess || full==rows) return err;
     io.qkv_gate+=size_t(full)*io.qkv_stride;

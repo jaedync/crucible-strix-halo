@@ -501,7 +501,7 @@ __global__ void __launch_bounds__(512) mqa(const float* __restrict__ query, cons
 
 // Merge unnormalized partials relative to the global maximum. Empty splits have
 // maximum -inf and weight zero. This also handles more splits than populated tiles.
-template <class = void>
+template <class Transform = void>
 __global__ void __launch_bounds__(256) merge(const Partial* __restrict__ partials, float* __restrict__ out,
                                             float* __restrict__ lse, int splits) {
   __shared__ float weights[128], divisor;
@@ -532,7 +532,9 @@ __global__ void __launch_bounds__(256) merge(const Partial* __restrict__ partial
     add_product(weights[s], src[s].numerator[d], numerator, error);
     add_product(weights[s], src[s].residual[d], numerator, error);
   }
-  out[h * 256 + d] = (numerator + error) / divisor;
+  float value = (numerator + error) / divisor;
+  if constexpr (!std::is_void_v<Transform>) value = Transform{}(value);
+  out[h * 256 + d] = value;
 }
 
 // Reuse this expanded prefix across prompt queries only. The persistent

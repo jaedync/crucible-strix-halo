@@ -54,6 +54,26 @@ static void Projection(int bits, int n, int k, bool panel=false) {
   }
 }
 
+template<int Bits,bool Activate>
+static void PreparedProjection(int k) {
+  constexpr int n=128;
+  std::vector<uint8_t> codes(n*k*Bits/8);
+  for (auto& v:codes) v=rng();
+  Buffer<uint8_t> weights(codes);
+  Buffer<uint16_t> scales(std::vector<uint16_t>(n*k/32,format::Bfloat(.117f)));
+  Buffer<float> x(Input(32*k)),work(32*k),y(33*n),ref(32*n);
+  g64::Matrix a{weights.ptr,scales.ptr,n,k,false,Bits};
+  linear::InputKernel<Activate><<<32*k/256,256>>>(x.ptr,work.ptr,32*k,true);
+  NK_CHECK(hipGetLastError());
+  for (int i=0;i<32;++i) NK_CHECK(g64::Project<true>(a,work.ptr+i*k,ref.ptr+i*n,1));
+  const auto expected=ref.Get();
+  for (int rows:{8,9,12,16,17,31,32}) {
+    NK_CHECK(hipMemset(y.ptr,0xff,y.n*sizeof(float)));
+    NK_CHECK((g64::PreparedBatch<Bits,Activate>(a,x.ptr,y.ptr,rows,work.ptr)));
+    Check(y,expected,rows*n);
+  }
+}
+
 static void WideBf(int bits) {
   constexpr int k=3072, n=256;
   auto data=Input(32*k);
@@ -130,9 +150,53 @@ static void DraftHeads() {
   }
 }
 
+// Expand the compact plan for the original 16-row reference kernels.
+// Check that padding and real routes each occur once, independent of atomics.
+static std::vector<Tile> ReferenceTiles(const std::vector<Tile>& plan,const std::vector<int>& perm,
+                                        const std::vector<int>& routes) {
+  constexpr int padding=linear::kExperts;
+  auto bucket=[](int id){return unsigned(id)<linear::kExperts ? id : linear::kExperts;};
+  std::vector<int> seen(routes.size()),remaining(padding+1);
+  for (auto id:routes) ++remaining[bucket(id)];
+  std::vector<Tile> ref;
+  for (auto tile:plan) {
+    if (!tile.span) continue;
+    assert(unsigned(tile.expert)<=padding && tile.count==tile.span);
+    assert(tile.span==std::min(128,remaining[tile.expert]));
+    for (int i=0;i<tile.span;++i) {
+      const int slot=perm.at(tile.first+i),id=routes.at(slot);
+      assert(bucket(id)==tile.expert);
+      ++seen.at(slot);
+    }
+    remaining[tile.expert]-=tile.span;
+    for (int i=0;i<tile.span;i+=16) {
+      int count=std::min(16,tile.span-i);
+      ref.push_back({tile.expert,tile.first+i,count,count});
+    }
+  }
+  for (int n:remaining) assert(n==0);
+  for (int n:seen) assert(n==1);
+  return ref;
+}
+
+static void CompactPlans() {
+  std::mt19937 gen(349);
+  for (int slots:{1,127,128,129,512,513,514,20480,40960}) {
+    for (int experts:{1,13,512}) {
+      std::vector<int> routes(slots);
+      for (int& id:routes) id=gen()%experts;
+      for (int i=0;i<slots;i+=131) routes[i]=700;
+      Buffer<int> ids(routes),perm(slots),ordinal(slots);
+      Buffer<Tile> tiles(TileBound<128>(slots));
+      NK_CHECK((GroupRoutes<false,128>(ids.ptr,slots,tiles.ptr,perm.ptr,ordinal.ptr,nullptr)));
+      ReferenceTiles(tiles.Get(),perm.Get(),routes);
+    }
+  }
+}
+
 // Compare both production panels with the original kernels on incomplete
 // strips, merged panels, padding IDs and consecutive full panels.
-static void PrefillExperts(ExpertTable table,bool down) {
+static void PrefillExperts(ExpertTable table,ExpertTable packed,bool down) {
   const int k=down ? 4096 : 768;
   std::vector<int> routes;
   int expert=1;
@@ -140,10 +204,11 @@ static void PrefillExperts(ExpertTable table,bool down) {
     routes.insert(routes.end(),count,expert++);
   routes.insert(routes.end(),135,-1);
   std::shuffle(routes.begin(),routes.end(),rng);
-  const int slots=routes.size(),bound=TileBound(slots);
+  const int slots=routes.size(),bound=TileBound<128>(slots);
   Buffer<int> ids(routes),perm(slots),ordinal(slots);
   Buffer<Tile> tiles(bound);
-  NK_CHECK(GroupRoutes(ids.ptr,slots,tiles.ptr,perm.ptr,ordinal.ptr,nullptr));
+  NK_CHECK((GroupRoutes<false,128>(ids.ptr,slots,tiles.ptr,perm.ptr,ordinal.ptr,nullptr)));
+  Buffer<Tile> ref_tiles(ReferenceTiles(tiles.Get(),perm.Get(),routes));
   std::vector<uint16_t> data(slots*k);
   for (auto& v:data) v=format::Bfloat((int(rng()%8193)-4096)/4097.f);
   Buffer<uint16_t> x(data);
@@ -151,9 +216,9 @@ static void PrefillExperts(ExpertTable table,bool down) {
     Buffer<float> ref(slots*768),out(ref.n+768);
     NK_CHECK(hipMemset(out.ptr,0xff,out.n*sizeof(float)));
     const dim3 grid(12,bound);
-    linear::TiledKernel<4096,true,true><<<grid,128>>>(table,tiles.ptr,perm.ptr,x.ptr,ref.ptr,false,slots);
+    linear::TiledKernel<4096,true,true><<<dim3(12,ref_tiles.n),128>>>(table,ref_tiles.ptr,perm.ptr,x.ptr,ref.ptr,false,slots);
     NK_CHECK(hipGetLastError());
-    linear::PackedW2<<<grid,128>>>(table,tiles.ptr,perm.ptr,x.ptr,out.ptr,slots);
+    linear::PackedW2<true><<<grid,128>>>(packed,tiles.ptr,perm.ptr,x.ptr,out.ptr,slots);
     NK_CHECK(hipGetLastError());
     Check(out,ref.Get(),ref.n);
   } else {
@@ -163,9 +228,9 @@ static void PrefillExperts(ExpertTable table,bool down) {
     NK_CHECK(hipMemset(ref.ptr,0xff,ref.n*sizeof(uint16_t)));
     NK_CHECK(hipMemset(out.ptr,0xff,out.n*sizeof(uint16_t)));
     const dim3 grid(32,bound);
-    linear::ExpertPanelKernel<768><<<grid,128>>>(table,tiles.ptr,perm.ptr,x.ptr,ref.ptr,true,activation.ptr,slots);
+    linear::ExpertPanelKernel<768><<<dim3(32,ref_tiles.n),128>>>(table,ref_tiles.ptr,perm.ptr,x.ptr,ref.ptr,true,activation.ptr,slots);
     NK_CHECK(hipGetLastError());
-    linear::PackedW1<<<grid,128>>>(table,tiles.ptr,x.ptr,out.ptr,activation.ptr,slots);
+    linear::PackedW1<true><<<grid,128>>>(packed,tiles.ptr,x.ptr,out.ptr,activation.ptr,slots);
     NK_CHECK(hipGetLastError());
     assert(ref.Get()==out.Get());
   }
@@ -175,7 +240,14 @@ static void Experts(bool down) {
   const int n=down ? 768 : 4096, k=down ? 4096 : 768;
   std::vector<uint8_t> raw(n*k/2), exponents(n*k/32);
   for (auto& v:raw) v=rng();
-  for (auto& v:exponents) v=110+rng()%16;
+  for (auto& v:exponents) v=119+rng()%4;
+  // Force tag collisions and raw blocks next to packed blocks in both
+  // projections. Include the subnormal scale and the last scale in a row.
+  for (size_t i=0;i<exponents.size();i+=113) exponents[i]=i%2 ? 0 : 109;
+  exponents.back()=125;
+  if (down) std::fill_n(exponents.begin()+16,16,122);
+  const auto codes=down ? expert_scales::Pack<true>(exponents) : expert_scales::Pack<false>(exponents);
+  Buffer<uint32_t> encoded(codes);
   Buffer<uint8_t> w(raw), s(exponents), zero(std::vector<uint8_t>(raw.size()));
   std::vector<const uint8_t*> planes(4*512);
   const int base=down ? 1024 : 0;
@@ -184,7 +256,9 @@ static void Experts(bool down) {
     planes[base+512+id]=s.ptr;
   }
   Buffer<const uint8_t*> table(planes);
-  PrefillExperts(table.ptr,down);
+  for (int id=0;id<512;++id) planes[base+512+id]=reinterpret_cast<const uint8_t*>(encoded.ptr);
+  Buffer<const uint8_t*> packed(planes);
+  PrefillExperts(table.ptr,packed.ptr,down);
   Buffer<float> x(Input(320*k)), y(321*n), one(320*n);
   Buffer<int> perm(320), ordinal(320);
   Buffer<Tile> tiles(TileBound(320));
@@ -213,12 +287,13 @@ static void Experts(bool down) {
       NK_CHECK(ExpertDecode<true>(table.ptr,ids.ptr+10*r,1,x.ptr+r*k*(down ? 10 : 1),one.ptr+10*r*n,down,!down,nullptr));
     const auto ref=one.Get();
     if (rows<=4) {
-      NK_CHECK((ExpertDecode<true,2>(table.ptr,ids.ptr,rows,x.ptr,y.ptr,down,!down,nullptr)));
+      NK_CHECK((ExpertDecode<true,2,true>(packed.ptr,ids.ptr,rows,x.ptr,y.ptr,down,!down,nullptr)));
       Check(y,ref,slots*n);
       NK_CHECK(hipMemset(y.ptr,0xff,y.n*sizeof(float)));
     }
-    for (auto project:{ExpertDecodeGrouped<true>,ExpertDecodeGrouped<true,2>}) {
-      NK_CHECK(project(table.ptr,tiles.ptr,perm.ptr,slots,x.ptr,y.ptr,down,!down,nullptr));
+    for (bool compact:{false,true}) {
+      auto project=compact ? ExpertDecodeGrouped<true,2,true> : ExpertDecodeGrouped<true>;
+      NK_CHECK(project(compact ? packed.ptr : table.ptr,tiles.ptr,perm.ptr,slots,x.ptr,y.ptr,down,!down,nullptr));
       Check(y,ref,slots*n);
       NK_CHECK(hipMemset(y.ptr,0xff,y.n*sizeof(float)));
     }
@@ -237,9 +312,14 @@ int main() {
   Projection<false>(8,257,3072);
   Projection<true>(5,128,12288);
   SplitHead();
+  PreparedProjection<5,false>(3072);
+  PreparedProjection<5,true>(4096);
+  PreparedProjection<5,true>(12288);
+  PreparedProjection<6,false>(4096);
   WideBf(4);
   WideBf(8);
   DraftHeads();
+  CompactPlans();
   Experts(false);
   Experts(true);
   std::puts("PASS batched projections, draft heads and grouped experts match AR bitwise");

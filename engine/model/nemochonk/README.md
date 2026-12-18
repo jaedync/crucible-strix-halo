@@ -10,8 +10,13 @@ These projections use one fitted BF16 scale per 32 weights.
 The target uses Q8 for the router, index projections and first 65,536 vocabulary rows. The remaining rows use Q6.
 The draft uses Q4 for large projections and the first 16,384 vocabulary rows.
 For each remaining band of 32 IDs, the draft scores one candidate with the target weights.
-The previous committed target logits determine the candidate.
-The target verifies each proposal against all 262,144 tokens.
+The previous committed row ranks these candidates. It uses coarse scores when the target screens that row.
+
+The target checks all 262,144 IDs. For eligible greedy and min-p requests, it first scores the vocabulary in Q4.
+A Cauchy-Schwarz bound covers the difference from the stored Q8 and Q6 weights, including a rounding allowance.
+The target skips an ID only if its upper bound is strictly below the cutoff from an exact candidate.
+It computes the original score for every survivor. A full-logit request repeats the original projection from the saved input.
+Penalties, sampling changes, logprob requests, wide margins and batches above eight rows use the full projection directly.
 Both modes keep the routed experts in MXFP4.
 
 Exact mode uses the original MXFP8 and BF16 projections.

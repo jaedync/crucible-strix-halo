@@ -143,20 +143,6 @@ __global__ void __launch_bounds__(kNemoThreads) TiledKernel(
   else if (Paired && tile.span<=48) TiledBody<48,K,Paired,Striped>(table,tile,perm,x,y,activate,lhs,rhs,slots);
   else TiledBody<64,K,Paired,Striped>(table,tile,perm,x,y,activate,lhs,rhs,slots);
 }
-// Adjacent 64-row descriptors from the same expert can share a weight
-// panel. Pair aligned descriptors, never by route order or expert rank.
-__device__ __forceinline__ int PackedSpan(const Tile* tiles,int i,int bound) {
-  const Tile tile=tiles[i];
-  if (!tile.span) return 0;
-  if (i&4) {
-    if (tiles[i-4].expert==tile.expert && tiles[i-4].span==64) return 0;
-  } else if (tile.span==64 && i+4<bound) {
-    const Tile other=tiles[i+4];
-    if (other.expert==tile.expert) return 64+other.span;
-  }
-  return tile.span;
-}
-
 __device__ __forceinline__ void PackedSync() {
   __builtin_amdgcn_fence(__ATOMIC_RELEASE,"workgroup","local");
   __builtin_amdgcn_s_barrier();
@@ -169,7 +155,7 @@ struct W2Stage {
   U32x4 a[8][128], b[8][64];
 };
 
-template<int M>
+template<int M,bool Packed>
 __device__ __forceinline__ void PackedBody(ExpertTable table,Tile tile,const int* perm,const uint16_t* x,
                                            float* y,int slots,W2Stage& stage) {
   constexpr int aLoads=M/16;
@@ -189,7 +175,8 @@ __device__ __forceinline__ void PackedBody(ExpertTable table,Tile tile,const int
     // for another workgroup while each wave accumulates up to 64 dots.
     U32x4 raw;
     __builtin_memcpy(&raw,weight+W2Offset((base+j)/2),sizeof(raw));
-    const format::BfTable lut(scale[(base+j)/32]);
+    const auto* codes=reinterpret_cast<const uint32_t*>(scale);
+    const format::BfTable lut(Packed ? expert_scales::Read<true>(codes,(base+j)/32) : scale[(base+j)/32]);
     U32x4 input[aLoads];
 #pragma unroll
     for (int l=0;l<aLoads;++l) {
@@ -238,18 +225,18 @@ __device__ __forceinline__ void PackedBody(ExpertTable table,Tile tile,const int
   }
 }
 
-[[maybe_unused]] static __global__ void __launch_bounds__(128) PackedW2(
+template<bool Packed=false>
+static __global__ void __launch_bounds__(128) PackedW2(
     ExpertTable table,const Tile* tiles,const int* perm,
     const uint16_t* x,float* y,int slots) {
-  Tile tile=tiles[blockIdx.y];
-  tile.span=PackedSpan(tiles,blockIdx.y,gridDim.y);
+  const Tile tile=tiles[blockIdx.y];
   if (!tile.span) return;
   if (tile.expert==kExperts) {
     for (int i=threadIdx.x;i<tile.span*64;i+=128) y[perm[tile.first+i/64]*768+blockIdx.x*64+i%64]=0;
     return;
   }
   __shared__ W2Stage stage;
-  auto call=[&]<int M>() {PackedBody<M>(table,tile,perm,x,y,slots,stage);};
+  auto call=[&]<int M>() {PackedBody<M,Packed>(table,tile,perm,x,y,slots,stage);};
   if (tile.span<=16) call.template operator()<16>();
   else if (tile.span<=32) call.template operator()<32>();
   else if (tile.span<=48) call.template operator()<48>();

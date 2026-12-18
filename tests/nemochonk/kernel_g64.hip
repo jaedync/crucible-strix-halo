@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "kernel_fixture.h"
 #include "../../engine/model/nemochonk/kernels/g64.h"
+#include "../../engine/model/nemochonk/kernels/head_screen.h"
 
 #include <algorithm>
 #include <cassert>
@@ -216,6 +217,15 @@ static void CheckGdpPanel() {
   NK_CHECK(hipGetLastError());
   assert(!bad.Get()[0]);
 
+  Buffer<uint16_t> compact(m*n+1);
+  for (bool direct:{true,false}) {
+    NK_CHECK(hipMemset(compact.ptr,0xff,compact.n*sizeof(uint16_t)));
+    NK_CHECK(g64::ProjectGdpTiles(a,packed.ptr,compact.ptr,m,tile.ptr,direct));
+    auto result=compact.Get();
+    for (int i=0;i<m*n;++i) assert((unsigned(result[i])<<16)==__builtin_bit_cast(unsigned,ref[i]));
+    assert(result.back()==0xffff);
+  }
+
   // The 96-column Q8 projection reads the input pack from the Q4 projection.
   g64::Matrix logits{raw.ptr,scales.ptr,96,k};
   Buffer<float> expected(m*96), got(m*96);
@@ -244,6 +254,14 @@ static void CheckPackedInput() {
     const int row=i/K, col=i%K;
     const int offset=row/128*128*K+(col/8*128+row%128)*8+col%8;
     assert(got[offset]==format::Bfloat(want[i]));
+  }
+  // Batched decode visits each 512-value strip in two wave loads.
+  g64::PackPrepared<Activate><<<m*K/256,256>>>(dx.ptr,packed.ptr);
+  NK_CHECK(hipGetLastError());
+  const auto batch=packed.Get();
+  for (int i=0;i<m*K;++i) {
+    const int j=i/16, lane=j%32, half=i%16/8;
+    assert(batch[(j/32*64+half*32+lane)*8+i%8]==format::Bfloat(want[i]));
   }
 }
 
@@ -328,7 +346,64 @@ static void CheckTail() {
   std::puts("PASS contextual draft tail");
 }
 
+// Force ties at the maximum and the exact min-p threshold. Exercise the
+// first and last token in each format and a row outside the FP32 proof.
+static void CheckScreen() {
+  // These FP32 scores straddle a half-ulp when subtracting the seed.
+  // Applying the allowance afterward would round away the correction.
+  const float score=0x1.000002p-54f, coarse=0x1.fffffep-55f;
+  const double threshold=double(score)-1;
+  assert(screen::MayWin(coarse,1,1,0x1p-72f,threshold));
+  assert(!screen::MayWin(coarse,1,1,0,threshold));
+  constexpr int k=3072, high=65536, n=262144, low=n-high;
+  Buffer<screen::Table> table(1);
+  Buffer<uint8_t> codes(high*k+low*k*3/4);
+  Buffer<uint16_t> scales(high*k/64+low*k/32);
+  g64::Matrix a{codes.ptr,scales.ptr,high,k};
+  g64::Matrix b{codes.ptr+high*k,scales.ptr+high*k/64,low,k,false,6};
+  NK_CHECK(hipMemset(codes.ptr,0,codes.n));
+  NK_CHECK(hipMemset(scales.ptr,0,scales.n*2));
+  auto put=[&](int id,int value,float scale) {
+    const auto raw=format::Bfloat(scale);
+    if (id<high) {
+      NK_CHECK(hipMemset(a.values+id*k,value,1));
+      NK_CHECK(hipMemcpy(a.scales+id*k/64,&raw,2,hipMemcpyHostToDevice));
+    } else {
+      const int row=id-high, offset=(row/32*32*k+row%32*128)/2;
+      NK_CHECK(hipMemset(b.values+offset,value&63,1));
+      NK_CHECK(hipMemcpy(b.scales+row*k/32,&raw,2,hipMemcpyHostToDevice));
+    }
+  };
+  put(0,20,1); put(high-1,20,1); put(1,15,1);
+  put(high,-19,-1); put(n-1,15,1); put(2,1,0x1p-31f);
+  NK_CHECK(screen::Build(a,b,table.ptr));
+  std::vector<float> data(8*k);
+  for (int i=0;i<8;++i) data[i*k]=1;
+  data[5*k]=0; // No candidate cap, even for an all-zero row.
+  data[6*k]=0x1p31f; // Out-of-range activation: rescore the entire row.
+  Buffer<float> x(data), full(8*n), sparse(8*n), rough(8*n);
+  Buffer<uint32_t> work(8*k/2);
+  NK_CHECK(g64::Readout(a,b,x.ptr,full.ptr,8,work.ptr));
+  const auto ref=full.Get();
+  assert(ref[0]==20 && ref[high-1]==20 && ref[high]==19 && ref[1]==15 && ref[n-1]==15);
+  for (int rows:{1,4,8}) for (double margin:{0.,-5.}) {
+    NK_CHECK(screen::Project(a,b,table.ptr,x.ptr,rough.ptr,sparse.ptr,rows,margin));
+    const auto got=sparse.Get();
+    for (int r=0;r<rows;++r) {
+      const int start=r*n;
+      for (int i=start;i<start+n;++i) {
+        if (got[i]==-INFINITY) assert(double(ref[i])-ref[start]<margin);
+        else assert(std::memcmp(&got[i],&ref[i],sizeof(float))==0);
+      }
+      assert(got[start+2]==ref[start+2]);
+      assert(got[start+3]==(r==5 || r==6 ? 0 : -INFINITY));
+    }
+  }
+  std::puts("PASS bounded target: ties, both formats, exceptional scales and activations");
+}
+
 int main() {
+  CheckScreen();
   CheckGdpPanel();
   CheckPackedInput<3072,false>();
   CheckPackedInput<4096,true>();

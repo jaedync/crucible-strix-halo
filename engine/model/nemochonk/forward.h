@@ -7,6 +7,7 @@
 #include "linear.h"
 #ifdef __HIPCC__
 #include "gpu_forward.h"
+#include "kernels/head_screen.h"
 #endif
 
 namespace crucible::nemochonk {
@@ -113,6 +114,7 @@ class Network final : public Model {
 #ifdef __HIPCC__
     if (!exact_) {
       HIP_OK(kernels::linear::InitActivationTable(a_->gpu.activation,a_->gpu.dense_activation));
+      HIP_OK(hipMemsetAsync(&a_->gpu.output_done,0,sizeof(unsigned),nullptr));
       // The concatenated GDP input is the largest packed projection.
       static_assert(kernels::kGdpInput>=kDenseWidth);
       static_assert(kernels::dsa_detail::kPanelLimit*sizeof(kernels::dsa_detail::Decoded) <=
@@ -128,6 +130,8 @@ class Network final : public Model {
         HIP_OK(hipGetLastError());
       }
       Buffer::Fetch(wide_.data(),factors,sizeof(wide_));
+      screen_.Allocate(kernels::screen::kBytes);
+      HIP_OK(kernels::screen::Build(plan_.target_head,plan_.target_tail,Screen()));
     }
 #else
     scratch_.Allocate(dsa_scratch_bytes(capacity));
@@ -241,7 +245,14 @@ class Network final : public Model {
     Require(m > 0 && m <= PassRows() && pos >= 0 && pos <= cap_-m && rows >= 0 && rows <= std::min(m,Workspace::kLogitRows),
             "invalid target span");
 #ifdef __HIPCC__
-    if (pass_) {
+    if (FuseDecode(m)) {
+      static_assert(kPattern.starts_with("M-"));
+      if (!pass_ && m>1) Buffer::Upload(a_->gpu.tokens,tokens.data(),tokens.size_bytes());
+      const int* ids=pass_ ? DevicePass()->tokens : m>1 ? a_->gpu.tokens : nullptr;
+      const auto& first=plan_.layers[0].first;
+      gpu::EmbedWide<<<m,256>>>(a_->streams,ids ? plan_.embedding : Embedding(tokens[0]),ids,
+                               {first.read,first.norm,a_->x});
+    } else if (pass_) {
       gpu::EmbedRows<<<dim3(kWidth/256,m),256>>>(a_->streams,plan_.embedding,DevicePass()->tokens,3);
     } else if (!exact_ && m>gpu::kMaxVerify) {
       Buffer::Upload(a_->gpu.tokens,tokens.data(),tokens.size_bytes());
@@ -255,7 +266,21 @@ class Network final : public Model {
 #ifdef __HIPCC__
       // The previous writer and both readers use the same three streams.
       // Read the shortcut before this mixer changes the streams.
-      Wide(a_->x,l.first,l.shortcut,m,i);
+      if (!FuseDecode(m) || (i && kPattern[i-1]!='E' && kPattern[i-1]!='-'))
+        Wide(a_->x,l.first,l.shortcut,m,i);
+      if (FuseDecode(m)) {
+        const auto* next=l.shortcut.read ? &plan_.layers[i+1].experts : nullptr;
+        switch (kPattern[i]) {
+          case 'M': DecodeGdp(l.recurrent,m,l.index,next); break;
+          case '*': Attention(l.attention,m,pos,l.index,next); break;
+          case '-':
+            gpu::DenseInput(l.dense.w1.q8,a_->x,a_->mid,m);
+            FinishDense(l.dense,m,i);
+            break;
+          case 'E': DecodeMixture(l.experts,m,i); break;
+        }
+        continue;
+      }
 #else
       Wide(a_->x,l.first,m);
       if (l.shortcut.read) Wide(a_->shortcut,l.shortcut,m);
@@ -271,7 +296,7 @@ class Network final : public Model {
 #endif
     }
 #ifdef __HIPCC__
-    Wide(a_->hidden,plan_.readout,{},m,kPattern.size());
+    if (!FuseDecode(m)) Wide(a_->hidden,plan_.readout,{},m,kPattern.size());
 #else
     Wide(a_->hidden,plan_.readout,m);
 #endif
@@ -282,7 +307,9 @@ class Network final : public Model {
 #ifdef __HIPCC__
     const bool proposed = verifying_;
     if (proposed) {
-      gpu::Accept(slot_->live.Data(),slot_->saved.Data(),int(tokens.size()));
+      // Only a selected lateral leaf keeps fork_ set through commit.
+      const int snapshot=fork_.Branched() ? kLookupRows : int(tokens.size());
+      gpu::Accept(slot_->live.Data(),slot_->saved.Data(),snapshot);
       verifying_ = false;
     }
 #endif
@@ -310,20 +337,21 @@ class Network final : public Model {
 #endif
     for (int i=0;i<depth;++i) {
 #ifdef __HIPCC__
-      if (i) gpu::EmbedRows<<<dim3(kWidth/256,1),256>>>(a_->concat,plan_.embedding,a_->gpu.tokens+i-1,1);
-      else Ops::Embed(a_->concat,Embedding(token),1);
-      DraftBody(i ? a_->feedback : slot_->Anchor(),pos+i-1);
+      const auto* h=i ? a_->feedback : slot_->Anchor();
+      if (FuseDecode(1)) {
+        gpu::DraftSource src{i ? plan_.embedding : Embedding(token),i ? a_->gpu.tokens+i-1 : nullptr,
+                             nullptr,h,nullptr};
+        DecodeDraft(src,1,pos+i-1,a_->feedback);
+      } else {
+        if (i) gpu::EmbedRows<<<dim3(kWidth/256,1),256>>>(a_->concat,plan_.embedding,a_->gpu.tokens+i-1,1);
+        else Ops::Embed(a_->concat,Embedding(token),1);
+        DraftBody(h,pos+i-1);
+      }
       if (exact_) {
         Head(a_->feedback,1,false);
         gpu::Select(&a_->gpu,a_->logits,a_->gpu.tokens+i,slot_->race,pos+i+1);
       } else {
-        HIP_OK(kernels::g64::Draft(plan_.draft_head,a_->feedback,a_->gpu.draft_logits));
-        // Rollback truncates logit_rows_ to the accepted prefix. Never rank
-        // tail tokens with a rejected row or advance the target sampler.
-        Require(logit_rows_>0,"proposal needs a target row");
-        const auto* prior=a_->logits+(compacted_ ? 0 : logit_rows_-1)*kVocab;
-        HIP_OK(kernels::g64::DraftBands(plan_.target_head,plan_.target_tail,a_->feedback,
-                                         a_->gpu.draft_logits,prior,plan_.draft_head.n,1));
+        DraftScores(a_->gpu.draft_logits);
         gpu::Select(&a_->gpu,a_->gpu.draft_logits,a_->gpu.tokens+i,slot_->race,pos+i+1);
         if (i+1<depth) {
           minimum_lead=std::min(DraftLead(),minimum_lead);
@@ -355,13 +383,24 @@ class Network final : public Model {
     if (host_.empty()) {
       const int n=compacted_ ? published_[logit_rows_-1]+1 : logit_rows_;
       host_.resize(n*kVocab);
-      Buffer::Fetch(host_.data(),(compacted_ || pass_) ? Scores() : a_->logits,host_.size()*sizeof(float));
+      const float* source=(compacted_ || pass_) ? Scores() : a_->logits;
+      if (screened_) {
+        // Neither an overflow nor an ABI read may overwrite the prior for
+        // the next draft. Commit, rollback and tail replay can all reuse
+        // the ordinary hidden buffer before this call.
+        HIP_OK(kernels::g64::Readout(plan_.target_head,plan_.target_tail,Screen()->hidden,
+                                     a_->x,n,reinterpret_cast<uint32_t*>(a_->gpu.prepared)));
+        source=a_->x;
+      }
+      Buffer::Fetch(host_.data(),source,host_.size()*sizeof(float));
     }
 #endif
     return {host_.data()+row*kVocab,kVocab};
   }
 #ifdef __HIPCC__
   void DecodeBatch(std::span<const DecodeRow>, const AcceptRows&) override;
+  // The first draft has already stored its KV using the real anchor.
+  void VerifyTree(int pos,TreeWindow window,const AcceptRows&);
   void SetRace(Race race) override { slot_->race=race; }
   const Packet* Candidates(int row) const override {
     return !exact_ && (pass_ ? selected_[row]==-2 : slot_->race.temperature>0) ? &packets_[row] : nullptr;
@@ -373,7 +412,45 @@ class Network final : public Model {
   int LogitRows() const { return logit_rows_; }
  private:
 #ifdef __HIPCC__
+  bool FuseDecode(int m) const { return !exact_ && !prefill_ && m<=gpu::kMaxVerify; }
+  void FinishDense(const DenseWeights&,int,size_t);
+  void DecodeGdp(const RecurrentWeights&,int,int,const ExpertWeights*);
+  template<int Bits=5> void DecodeMixture(const ExpertWeights&,int,size_t layer=0);
+  void DecodeDraft(gpu::DraftSource,int,int,float*);
+  void DraftScores(float* logits) {
+    HIP_OK(kernels::g64::Draft(plan_.draft_head,a_->feedback,logits));
+    // Rollback truncates logit_rows_ to the accepted prefix. Never rank
+    // tail tokens with a rejected row or advance the target sampler.
+    Require(logit_rows_>0,"proposal needs a target row");
+    const auto* prior=a_->logits+(compacted_ ? 0 : logit_rows_-1)*kVocab;
+    HIP_OK(kernels::g64::DraftBands(plan_.target_head,plan_.target_tail,a_->feedback,
+                                     logits,prior,plan_.draft_head.n,1));
+  }
   void BatchHead(const float*,int);
+  kernels::screen::Table* Screen() const {
+    return reinterpret_cast<kernels::screen::Table*>(screen_.Data());
+  }
+  // The draft needs a score in every band, even if the target sampler
+  // excludes the entire band. Store coarse scores as the draft prior and
+  // put only exact scores in the selection buffer. Never expose either
+  // through Logits(). An ineligible row sends the whole batch to Readout.
+  const float* TargetScores(const float* h,float* prior,int rows) {
+    static_assert(sizeof(a_->x)>=kernels::screen::max_rows*kVocab*sizeof(float));
+    double margin=0;
+    screened_=rows<=kernels::screen::max_rows;
+    for (int i=0;i<rows && screened_;++i) {
+      const auto& race=pass_ ? pass_->races[i] : slot_->race;
+      screened_=race.screen && race.margin>=-6 && race.margin<=0;
+      margin=std::min(margin,race.margin);
+    }
+    if (!screened_) {
+      HIP_OK(kernels::g64::Readout(plan_.target_head,plan_.target_tail,h,prior,rows,
+                                   reinterpret_cast<uint32_t*>(a_->gpu.prepared)));
+      return prior;
+    }
+    HIP_OK(kernels::screen::Project(plan_.target_head,plan_.target_tail,Screen(),h,prior,a_->x,rows,margin));
+    return a_->x;
+  }
   void ProposeBatch(std::span<const DecodeRow>,gpu::Windows&);
   void DraftRows(const gpu::Pass&,int);
   void CommitBatch(std::span<const DecodeRow>,const gpu::Windows&);
@@ -419,8 +496,8 @@ class Network final : public Model {
     if (pass_) return BatchHead(h,m);
     compacted_=false;
     if (!exact_) {
-      HIP_OK(kernels::g64::Readout(plan_.target_head,plan_.target_tail,h,a_->logits,m,nullptr));
-      gpu::SelectTarget(&a_->gpu,a_->logits,m,selected_.data(),packets_.data(),slot_->race);
+      const auto* scores=TargetScores(h,a_->logits,m);
+      gpu::SelectTarget(&a_->gpu,scores,m,selected_.data(),packets_.data(),slot_->race);
       if (slot_->prior.Data()) Buffer::Copy(slot_->prior.Data(),a_->logits+(m-1)*kVocab,kVocab*sizeof(float));
       host_.clear();
       logit_rows_=m;
@@ -485,7 +562,12 @@ class Network final : public Model {
     }
     kernels::WideRead second{};
     if (shortcut.read) second = {shortcut.read,shortcut.norm,a_->shortcut};
-    if (!exact_ && i) {
+    if (FuseDecode(m) && i && i<kPattern.size() && kPattern[i]!='M') {
+      // Only the DSA index projection still needs the raw wide read.
+      float* mx=kPattern[i]=='*' ? a_->gpu.prepared : y;
+      float* mid=kPattern[i]=='E' ? a_->expert_mid : nullptr;
+      gpu::WideDecode(a_->streams,{r.read,r.norm,y},second,write,wide_[i-1],mx,mid,m);
+    } else if (!exact_ && i) {
       if (m%512==0 && i<kPattern.size() && kPattern[i]=='M')
         HIP_OK(kernels::ApplyWide<true>(nullptr,m,a_->packed_streams,{r.read,r.norm,y},second,write,wide_[i-1]));
       else if (!pass_ && m>gpu::kMaxVerify)
@@ -504,12 +586,16 @@ class Network final : public Model {
   void Recurrent(const RecurrentWeights& w, int m, int layer) {
 #ifdef __HIPCC__
     kernels::GdpRows io{};
+    const bool compact=!exact_ && layer && m%512==0 && !pass_ && !verifying_;
     if (!exact_ && m%128==0) {
       auto* packed=reinterpret_cast<uint16_t*>(a_->gpu.prepared);
       // The first GDP layer reads the embedding without a residual update.
       if (layer && m%512==0) {
         packed=reinterpret_cast<uint16_t*>(a_->x);
-        HIP_OK(kernels::g64::ProjectTiles<true>(w.input,packed,a_->expert_mid,m,Tiles()));
+        if (compact) {
+          auto* projected=reinterpret_cast<uint16_t*>(a_->expert_mid);
+          HIP_OK(kernels::g64::ProjectGdpTiles(w.input,packed,projected,m,Tiles(),m<=2048));
+        } else HIP_OK(kernels::g64::ProjectTiles<true>(w.input,packed,a_->expert_mid,m,Tiles()));
       } else HIP_OK(kernels::g64::ProjectPanel(w.input,a_->x,a_->expert_mid,m,packed,Tiles()));
       HIP_OK(kernels::g64::ProjectLogits(w.logits,packed,a_->routing,m));
       io={a_->expert_mid,a_->routing,a_->heads,kernels::kGdpInput,kernels::kGdpLogits,kernels::kGdpOutput,true};
@@ -533,8 +619,14 @@ class Network final : public Model {
     }
     const auto state = gpu::State(slot_->live.Data(),layer,false);
     if (pass_) RunRecurrent(io,w.params,layer);
-    else if (verifying_)
+    else if (fork_.Branched()) {
+      const auto saved=gpu::State(slot_->saved.Data(),layer,true);
+      kernels::gdp_detail::scan<512,true,false,true><<<kernels::kGdpHeads,512>>>(
+          m,w.params,io,state,saved,nullptr,0,fork_.parent);
+      CheckLaunch();
+    } else if (verifying_)
       HIP_OK(kernels::LaunchGdpDecode(nullptr,m,w.params,io,state,gpu::State(slot_->saved.Data(),layer,true)));
+    else if (compact) HIP_OK(kernels::LaunchGdpParallel<true>(nullptr,m,w.params,io,state));
     else if (!exact_ && m>=128) HIP_OK(kernels::LaunchGdpParallel(nullptr,m,w.params,io,state));
     else HIP_OK(kernels::LaunchGdpPrefill(nullptr,m,w.params,io,state));
 #else
@@ -557,10 +649,38 @@ class Network final : public Model {
     Bf(a_->ik,a_->x,w.ik,m,128);
     Norm(a_->ik,a_->ik,w.k_norm,m,128,w.k_bias);
   }
-  void Attention(const AttentionWeights& w, int m, int pos, int layer) {
-    const auto* prepared = Prepare(a_->x,m*kWidth);
-    Mx(a_->q,prepared,w.q,m);
-    Keys(w,prepared,m);
+  void Attention(const AttentionWeights& w, int m, int pos, int layer,
+                 [[maybe_unused]] const ExpertWeights* next=nullptr) {
+#ifdef __HIPCC__
+    if (next) {
+      const bool draft=layer==kDsa;
+      gpu::InputGrid grid{a_->gpu.prepared,a_->x,a_->shortcut,{w.q.q8,a_->q},{w.k.q8,a_->k},
+                          {w.v.q8,a_->v},{w.ik.q8,a_->ik},{next->gate.q8,a_->routing},{next->down.q8,a_->down}};
+      if (draft) gpu::ProjectInput<4,4>(grid,m);
+      else gpu::ProjectInput<6,5>(grid,m);
+      const int context=pass_ ? pass_->attention[layer].context : pos+m;
+      if (context<=kernels::kDsaTopK) {
+        gpu::CacheRows cache{slot_->kv[layer].Row(pos),pass_ ? DevicePass()->attention[layer].rows : nullptr};
+        auto attend=[&]<bool Draft>() {
+          gpu::DecodeAttention<Draft>(&a_->gpu.attention,cache,a_->q,a_->k,a_->v,
+              {nullptr,a_->ik,w.k_norm,w.k_bias,128,false},a_->heads,m,context,
+              {{a_->indices,a_->weights,a_->routing,next->bias},a_->down},Draft ? TreeFork{} : fork_);
+          gpu::ProjectExperts<Draft ? 4 : 6,false>({next->table,a_->indices,a_->down,a_->expert_mid},
+                                                   {w.out.q8,a_->update},a_->heads,m);
+        };
+        if (draft) attend.template operator()<true>();
+        else attend.template operator()<false>();
+        return;
+      }
+      Norm(a_->ik,a_->ik,w.k_norm,m,128,w.k_bias);
+      gpu::RouteAndPrepare(a_->indices,a_->weights,a_->routing,next->bias,a_->down,m);
+    } else
+#endif
+    {
+      const auto* prepared = Prepare(a_->x,m*kWidth);
+      Mx(a_->q,prepared,w.q,m);
+      Keys(w,prepared,m);
+    }
     // Before eviction, every visible position participates. Store index
     // keys for later queries, but omit queries and scores that cannot filter.
     int context=pos+m;
@@ -575,16 +695,38 @@ class Network final : public Model {
 #ifdef __HIPCC__
     if (pass_) gpu::AttendBatch(pass_->attention[layer],&a_->gpu.attention,a_->q,a_->k,a_->v,a_->iq,a_->ik,
                                a_->iw,a_->heads,layer==kDsa,DevicePass()->attention[layer].rows);
-    else slot_->kv[layer].Attend(&a_->gpu.attention,a_->q,a_->k,a_->v,a_->iq,a_->ik,a_->iw,a_->heads,pos,m,layer==kDsa,exact_,prefill_,Tiles());
+    else slot_->kv[layer].Attend(&a_->gpu.attention,a_->q,a_->k,a_->v,a_->iq,a_->ik,a_->iw,a_->heads,
+                                  pos,m,layer==kDsa,exact_,prefill_,Tiles(),fork_);
 #else
     for (int i=0;i<m;++i)
       Dsa(a_->heads+i*4096,a_->q+i*4096,a_->k+i*256,a_->v+i*256,a_->iq+i*512,
           a_->ik+i*128,a_->iw+i*4,slot_->kv[layer].Data(),scratch_.Data(),pos+i,layer==kDsa);
 #endif
-    Mx(a_->update,Prepare(a_->heads,m*4096),w.out,m);
+#ifdef __HIPCC__
+    if (!exact_ && pass_ && m>=8 && w.out.q8.bits==6) {
+      HIP_OK((kernels::g64::PreparedBatch<6,false>(w.out.q8,a_->heads,a_->update,m,a_->gpu.prepared)));
+      return;
+    }
+#endif
+    const auto* input=Prepare(a_->heads,m*4096);
+#ifdef __HIPCC__
+    if (next) {
+      const gpu::ExpertGrid grid{next->table,a_->indices,a_->down,a_->expert_mid};
+      if (layer==kDsa) return gpu::ProjectExperts<4,false>(grid,{w.out.q8,a_->update},input,m);
+      return gpu::ProjectExperts<6,false>(grid,{w.out.q8,a_->update},input,m);
+    }
+#endif
+    Mx(a_->update,input,w.out,m);
   }
   void Dense(const DenseWeights& w, int m) {
 #ifdef __HIPCC__
+    if (!exact_ && pass_ && m>=8 && w.w1.q8.bits==5 && w.w2.q8.bits==5) {
+      // The shared W1 at eight rows still fits the two-column path better.
+      if (m==8 && w.w1.n==kInner) Mx(a_->mid,Prepare(a_->x,m*kWidth),w.w1,m);
+      else HIP_OK((kernels::g64::PreparedBatch<5,false>(w.w1.q8,a_->x,a_->mid,m,a_->gpu.prepared)));
+      HIP_OK((kernels::g64::PreparedBatch<5,true>(w.w2.q8,a_->mid,a_->update,m,a_->gpu.prepared)));
+      return;
+    }
     if (!exact_ && m%128==0) {
       auto* packed=reinterpret_cast<uint16_t*>(a_->gpu.prepared);
       if (m%512==0 && w.w1.q8.bits==5 && w.w2.q8.bits==5) {
@@ -663,6 +805,12 @@ class Network final : public Model {
     // readout and the draft FFN, and project all committed predecessors together.
     const int m = int(tokens.size());
     if (!m) return;
+    if (FuseDecode(m)) {
+      if (m>1) Buffer::Upload(a_->gpu.tokens,tokens.data(),tokens.size_bytes());
+      gpu::DraftSource src{m>1 ? plan_.embedding : Embedding(tokens[0]),m>1 ? a_->gpu.tokens : nullptr,
+                           nullptr,a_->hidden,use_anchor ? slot_->Anchor() : nullptr};
+      return DecodeDraft(src,m,pos,nullptr);
+    }
     Embed(a_->temp,tokens,1);
     Norm(a_->temp,a_->temp,plan_.embed_norm,m);
     if (!use_anchor) {
@@ -712,12 +860,14 @@ class Network final : public Model {
   uint16_t* Tiles() const { return reinterpret_cast<uint16_t*>(tiles_.Data()); }
   Buffer tiles_;
   std::array<kernels::WideFactors,kPattern.size()> wide_{};
-  Buffer metadata_, packed_logits_;
+  Buffer metadata_, packed_logits_, screen_;
+  bool screened_=false;
   const gpu::Pass* pass_=nullptr;
   gpu::Pass* DevicePass() const { return reinterpret_cast<gpu::Pass*>(metadata_.Data()); }
   float* Scores() const { return reinterpret_cast<float*>(packed_logits_.Data()); }
   std::array<Packet,gpu::kBatchRows> packets_;
   std::array<int,gpu::kBatchRows> selected_, published_;
+  TreeFork fork_{};
   bool compacted_=false;
   bool verifying_ = false, prefill_ = false;
 #else
@@ -729,4 +879,5 @@ class Network final : public Model {
 }  // namespace crucible::nemochonk
 #ifdef __HIPCC__
 #include "batch_forward.h"
+#include "decode_forward.h"
 #endif

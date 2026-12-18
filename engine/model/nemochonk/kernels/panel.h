@@ -205,7 +205,7 @@ __host__ __device__ inline int PanelSpan(const Tile* tiles,int i,int bound) {
 
 // One LDS stage fits four workgroups. Prefetch the next 32-element strip
 // into registers while the other waves consume the current stage.
-template<int M>
+template<int M,bool Packed>
 __device__ __forceinline__ void FirstBody(PanelStage& stage,PanelExpert w,const uint16_t* x,uint16_t* y,int span) {
   constexpr int groups=M/16,loads=(M+31)/32;
   const int t=threadIdx.x,first=blockIdx.x*128;
@@ -222,7 +222,8 @@ __device__ __forceinline__ void FirstBody(PanelStage& stage,PanelExpert w,const 
     const int at=col*768+j;
     U32x4 raw;
     __builtin_memcpy(&raw,w.weight+at/2,sizeof(raw));
-    const format::BfTable lut(w.scale[at/32]);
+    const auto* codes=reinterpret_cast<const uint32_t*>(w.scale);
+    const format::BfTable lut(Packed ? expert_scales::Read<false>(codes,at/32) : w.scale[at/32]);
     if (j) PanelSync();
 #pragma unroll
     for (int i=0;i<loads;++i) {
@@ -257,16 +258,18 @@ __device__ __forceinline__ void FirstBody(PanelStage& stage,PanelExpert w,const 
   }
 }
 
-[[maybe_unused]] static __global__ void __launch_bounds__(128) PackedW1(
+template<bool Packed=false>
+static __global__ void __launch_bounds__(128) PackedW1(
     ExpertTable table,const Tile* tiles,const uint16_t* x,uint16_t* y,const uint16_t* activation,int slots) {
   const Tile tile=tiles[blockIdx.y];
-  const int span=PanelSpan(tiles,blockIdx.y,gridDim.y);
+  const int span=tile.span;
   if (!span || tile.expert==kExperts) return;
   __shared__ PanelStage stage;
   PanelExpert w{table[tile.expert],table[tile.expert+kExperts],activation,slots,tile.first};
-  if (span<=32) FirstBody<32>(stage,w,x,y,span);
-  else if (span<=64) FirstBody<64>(stage,w,x,y,span);
-  else FirstBody<80>(stage,w,x,y,span);
+  if (span<=32) FirstBody<32,Packed>(stage,w,x,y,span);
+  else if (span<=64) FirstBody<64,Packed>(stage,w,x,y,span);
+  else if (span<=96) FirstBody<96,Packed>(stage,w,x,y,span);
+  else FirstBody<128,Packed>(stage,w,x,y,span);
 }
 
 template<int K,class Output,class Input>

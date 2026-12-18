@@ -2,12 +2,14 @@
 #pragma once
 
 #include "formats.h"
+#include "expert_scales.h"
 #include "../../../gfx1151/cache_hints.h"
 #include "../../../gfx1151/channel_stagger.h"
 
 namespace crucible::nemochonk::kernels {
 // Device pointer planes in Weights::Experts order: W1, S1, W2, S2.
 // Each plane has 512 entries. Weight and scale rows need not be adjacent.
+// Packed=true reads the two scale planes in the expert_scales.h format.
 using ExpertTable = const uint8_t* const*;
 
 namespace linear {
@@ -41,8 +43,7 @@ __device__ __forceinline__ float Sum(float v) {
 }
 
 template<bool Activate>
-__device__ __forceinline__ uint16_t InputValue(const float* x,unsigned i,bool mx) {
-  uint16_t raw = format::Bfloat(x[i]);
+__device__ __forceinline__ uint16_t InputBits(uint16_t raw,bool mx) {
   if constexpr (Activate) {
     // Unlike routed W1, the shared and dense clamps round only after squaring.
     const float z = fmaxf(0.f,16.f*tanhf(format::Expand(raw)/16.f));
@@ -57,6 +58,11 @@ __device__ __forceinline__ uint16_t InputValue(const float* x,unsigned i,bool mx
     if (peak) raw = format::Prepare(raw,format::Scale(biased));
   }
   return raw;
+}
+
+template<bool Activate>
+__device__ __forceinline__ uint16_t InputValue(const float* x,unsigned i,bool mx) {
+  return InputBits<Activate>(format::Bfloat(x[i]),mx);
 }
 
 template<bool Activate=false>
@@ -131,13 +137,13 @@ __device__ __forceinline__ int ExpertRow(int c) {
 // Four adjacent lanes consume one 32-value block. Scale only once after
 // the eight products. This keeps tiny scales out of half arithmetic.
 // As for the BF16 projections, use finite model activations (|x| < 2^122).
-template<int Cache, int K, int N, bool Stagger, int Count, bool Striped=false, int Cols=1>
+template<int Cache, int K, int N, bool Stagger, int Count, bool Striped=false, int Cols=1, bool Packed=false>
 __device__ __forceinline__ void ExpertRows(
     ExpertTable table, int id, const int* slots, const float* x, float* y, bool activate, int valid=Count) {
   const int lane = threadIdx.x & 31;
   const int index = (K==768 ? 0 : 2*kExperts) + id;
   const auto wr = StreamRsrc(reinterpret_cast<const uint32_t*>(table[index]),N*K/2);
-  const auto sr = StreamRsrc(reinterpret_cast<const uint32_t*>(table[index+kExperts]),N*K/32);
+  const auto* scales=reinterpret_cast<const uint32_t*>(table[index+kExperts]);
   // Only wide grouped decode has a partial tile. Distribute those route
   // IDs across the wave instead of reserving 32 scalar register pairs.
   const int route=Count>4 ? slots[min(lane,valid-1)] : 0;
@@ -152,10 +158,25 @@ __device__ __forceinline__ void ExpertRows(
   // One coalesced read per scale row. Wave-local row numbers belong in
   // voffset: a divergent soffset emits a serialized waterfall loop.
   unsigned exps[Cols];
+  if constexpr (Packed && K==768 && Cols==2) {
+    // One aligned vector covers both adjacent rows. Lanes 0..2 read the
+    // first twelve scales. Lanes 3..5 read the next twelve.
+    U32x4 pair;
+    __builtin_memcpy(&pair,scales+2*ExpertRow<K,N,Cols>(0),sizeof(pair));
+    const unsigned a=lane<3 ? pair[0] : pair[1], b=lane<3 ? pair[2] : pair[3];
+    const unsigned q=lane<3 ? lane : min(lane-3,2);
+    exps[0]=expert_scales::ExpandQuad(a,q,a>>24);
+    exps[1]=expert_scales::ExpandQuad(b,q,b>>24);
+    if (a>=expert_scales::kEscape) exps[0]=scales[(a&65535u)+q];
+    if (b>=expert_scales::kEscape) exps[1]=scales[(b&65535u)+q];
+  } else {
 #pragma unroll
-  for (int c=0;c<Cols;++c) {
-    const int row=ExpertRow<K,N,Cols>(c);
-    exps[c]=__builtin_amdgcn_raw_buffer_load_b32(sr,row*(K/32)+min(lane,K/128-1)*4,0,Cache);
+    for (int c=0;c<Cols;++c) {
+      const int row=ExpertRow<K,N,Cols>(c);
+      const auto quad=row*(K/128)+min(lane,K/128-1);
+      if constexpr (Packed) exps[c]=expert_scales::UnpackScaleQuad<K==4096>(scales,quad);
+      else exps[c]=__builtin_amdgcn_raw_buffer_load_b32(StreamRsrc(scales,N*K/32),quad*4,0,Cache);
+    }
   }
   // Use physical coordinates, never the route slot or token index. This
   // keeps the same tree when an expert moves between verify and AR calls.
@@ -236,9 +257,9 @@ __device__ __forceinline__ void ExpertRows(
 // The first slot for each expert computes every matching route in the window.
 // A wave ballot covers slots 0..31 and a second one covers slots 32..39.
 // Use route IDs, not the top-k rank: ranks can change between draft rows.
-template<int Cache, int K, int N, bool Stagger=true, bool Merge=false, bool Striped=false, int Cols=1>
-__global__ void __launch_bounds__(kNemoThreads) ExpertKernel(
-    ExpertTable table, const int* ids, const float* x, float* y, bool activate) {
+template<int Cache, int K, int N, bool Stagger=true, bool Merge=false, bool Striped=false, int Cols=1, bool Packed=false>
+__device__ __forceinline__ void ExpertBody(
+    ExpertTable table, const int* ids, const float* x, float* y, bool activate, int count) {
   const int slot=blockIdx.y, lane=threadIdx.x&31;
   const int id=ids[slot];
   if (unsigned(id)>=kExperts) {
@@ -246,7 +267,6 @@ __global__ void __launch_bounds__(kNemoThreads) ExpertKernel(
     return;
   }
   if constexpr (Merge) {
-    const int count=gridDim.y;
     const uint64_t low=__ballot(lane<count && ids[lane]==id);
     const uint64_t high=__ballot(lane+32<count && ids[lane+32]==id);
     uint64_t mask=low|(high<<32);
@@ -261,13 +281,19 @@ __global__ void __launch_bounds__(kNemoThreads) ExpertKernel(
         if (r<n) selected[r]=__builtin_ctzll(mask);
         mask&=mask-1;
       }
-      if (n==2) ExpertRows<Cache,K,N,Stagger,2,Striped,Cols>(table,id,selected,x,y,activate);
-      else if (n==3) ExpertRows<Cache,K,N,Stagger,3,Striped,Cols>(table,id,selected,x,y,activate);
-      else ExpertRows<Cache,K,N,Stagger,4,Striped,Cols>(table,id,selected,x,y,activate);
+      if (n==2) ExpertRows<Cache,K,N,Stagger,2,Striped,Cols,Packed>(table,id,selected,x,y,activate);
+      else if (n==3) ExpertRows<Cache,K,N,Stagger,3,Striped,Cols,Packed>(table,id,selected,x,y,activate);
+      else ExpertRows<Cache,K,N,Stagger,4,Striped,Cols,Packed>(table,id,selected,x,y,activate);
       return;
     }
   }
-  ExpertRows<Cache,K,N,Stagger,1,Striped,Cols>(table,id,&slot,x,y,activate);
+  ExpertRows<Cache,K,N,Stagger,1,Striped,Cols,Packed>(table,id,&slot,x,y,activate);
+}
+
+template<int Cache, int K, int N, bool Stagger=true, bool Merge=false, bool Striped=false, int Cols=1, bool Packed=false>
+__global__ void __launch_bounds__(kNemoThreads) ExpertKernel(
+    ExpertTable table, const int* ids, const float* x, float* y, bool activate) {
+  ExpertBody<Cache,K,N,Stagger,Merge,Striped,Cols,Packed>(table,ids,x,y,activate,gridDim.y);
 }
 
 // Match the four streams of the lossless head decoder, including the
@@ -383,7 +409,7 @@ inline hipError_t DenseDecode(const uint16_t* w, const float* x, float* y, int r
 
 // ids[rows,10] selects a W1 or W2 table. W1 reads x[rows,768], W2 reads
 // x[rows,10,4096]. Both outputs keep the routing order y[rows,10,N].
-template<bool StripedW2=false,int Cols=1>
+template<bool StripedW2=false,int Cols=1,bool Packed=false>
 inline hipError_t ExpertDecode(ExpertTable table, const int* ids, int rows, const float* x,
                                float* y, bool down, bool activate, hipStream_t stream) {
   using namespace linear;
@@ -391,10 +417,10 @@ inline hipError_t ExpertDecode(ExpertTable table, const int* ids, int rows, cons
   const dim3 grid((down ? 768 : 4096)/(kWaves*Cols),rows*linear::kTop);
   // Only the 2048-byte W2 rows benefit from channel rotation.
   if (rows>=2 && rows<=4) {
-    if (down) ExpertKernel<kCold,4096,768,true,true,StripedW2,Cols><<<grid,kNemoThreads,0,stream>>>(table,ids,x,y,false);
-    else ExpertKernel<kCold,768,4096,false,true,false,Cols><<<grid,kNemoThreads,0,stream>>>(table,ids,x,y,activate);
-  } else if (down) ExpertKernel<kCold,4096,768,true,false,StripedW2,Cols><<<grid,kNemoThreads,0,stream>>>(table,ids,x,y,false);
-  else ExpertKernel<kCold,768,4096,false,false,false,Cols><<<grid,kNemoThreads,0,stream>>>(table,ids,x,y,activate);
+    if (down) ExpertKernel<kCold,4096,768,true,true,StripedW2,Cols,Packed><<<grid,kNemoThreads,0,stream>>>(table,ids,x,y,false);
+    else ExpertKernel<kCold,768,4096,false,true,false,Cols,Packed><<<grid,kNemoThreads,0,stream>>>(table,ids,x,y,activate);
+  } else if (down) ExpertKernel<kCold,4096,768,true,false,StripedW2,Cols,Packed><<<grid,kNemoThreads,0,stream>>>(table,ids,x,y,false);
+  else ExpertKernel<kCold,768,4096,false,false,false,Cols,Packed><<<grid,kNemoThreads,0,stream>>>(table,ids,x,y,activate);
   return hipGetLastError();
 }
 }  // namespace crucible::nemochonk::kernels

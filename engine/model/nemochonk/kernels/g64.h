@@ -426,6 +426,34 @@ static __global__ void PackDecode(const float* src,uint32_t* dst,int count) {
   __builtin_memcpy(dst+offset/2,&values,16);
 }
 
+// Prepare each MX group once. Store its BF16 bits in the same two
+// half-strips as PackDecode instead of expanding them to FP32 first.
+template<bool Activate>
+static __global__ void PackPrepared(const float* x,uint16_t* y) {
+  const int i=blockIdx.x*256+threadIdx.x;
+  const int offset=i/512*512+(i%16/8)*256+(i%512/16)*8+i%8;
+  y[offset]=linear::InputValue<Activate>(x,i,true);
+}
+
+template<int Bits,bool Activate>
+inline hipError_t PreparedBatch(Matrix a,const float* x,float* y,int rows,float* work) {
+  static_assert(Bits==5 || Bits==6);
+  if (a.bits!=Bits || a.panel || rows<1 || rows>32 || a.k<=0 || a.k%512 || a.n<=0 || a.n%16 ||
+      int64_t(a.k)*a.n>INT32_MAX || int64_t(rows)*a.k>INT32_MAX || !work || !x || !y)
+    return hipErrorInvalidValue;
+  PackPrepared<Activate><<<rows*a.k/256,256>>>(x,reinterpret_cast<uint16_t*>(work));
+  const auto status=hipGetLastError();
+  if (status!=hipSuccess) return status;
+  auto launch=[&]<int R>() {
+    constexpr int cols=kLowCols<Bits,R,true>;
+    BatchDecode<Bits,R,true><<<a.n/(linear::kWaves*cols),linear::kNemoThreads>>>(a,work,y,rows,a.n,true);
+  };
+  if (rows<=8) launch.template operator()<8>();
+  else if (rows<=16) launch.template operator()<16>();
+  else launch.template operator()<32>();
+  return hipGetLastError();
+}
+
 // A vocabulary slice starts at y and retains the pitch of the full logits.
 inline hipError_t ProjectBf(Matrix a,const float* x,float* y,int rows,uint32_t* work,bool round,int stride=0) {
   if (!stride) stride=a.n;

@@ -78,14 +78,16 @@ inline hipError_t PackLow(const uint16_t* src, Matrix a, int* bad, uint8_t* extr
 
 // Sixteen codes use one aligned 64-bit load and, above four bits, a
 // parallel 16- or 32-bit load. Only two codes cross a word boundary.
-template <int Bits, bool Stream = false>
+template <int Bits, bool Stream = false, bool Head = false>
 struct Block {
   using PackedCodePair = unsigned __attribute__((ext_vector_type(2)));
   PackedCodePair lo;
   unsigned hi = 0;
   float scale;
   __device__ __forceinline__ Block(Matrix a, unsigned row, unsigned j) {
-    const unsigned i = LowOffset(row, j, a.k) / 16;
+    // The Q4 screen has ordinary row-major codes and one scale per 64.
+    static_assert(!Head || Bits == 4);
+    const unsigned i = (Head ? row * a.k + j : LowOffset(row, j, a.k)) / 16;
     const auto* extra = a.values + unsigned(a.n * a.k) / 2;
     if constexpr (Stream) {
       // Decode visits each weight once. Keep the cache for shared inputs.
@@ -95,7 +97,7 @@ struct Block {
       lo = reinterpret_cast<const PackedCodePair*>(a.values)[i];
     if constexpr (Bits == 5) hi = reinterpret_cast<const uint16_t*>(extra)[i];
     if constexpr (Bits == 6) hi = reinterpret_cast<const uint32_t*>(extra)[i];
-    scale = format::Expand(a.scales[(row * a.k + j) / 32]);
+    scale = format::Expand(a.scales[(row * a.k + j) / (Head ? 64 : 32)]);
   }
   __device__ __forceinline__ float Value(int t) const {
     const unsigned offset = (t & 7) * Bits;
@@ -139,7 +141,7 @@ __global__ void ExpandTile(LowPrefill<Bits> source, uint16_t* dst, int k) {
 // A wave computes 64 x 64 outputs. Adjacent blocks share weights across
 // 512 rows. Issue the next global reads before WMMA on the current LDS
 // stage. The final, unused prefetch falls outside each buffer descriptor.
-template <int Rows, bool Round, class Output>
+template <int Rows, bool Round, bool Compact=false, class Output>
 __global__ void __launch_bounds__(Rows)
     TileProduct(const uint16_t* __restrict__ x, const uint16_t* __restrict__ w, Output* __restrict__ y, int n,
                 int k, const uint16_t* activation = nullptr) {
@@ -189,7 +191,16 @@ __global__ void __launch_bounds__(Rows)
       }
     }
   }
-  if constexpr (std::is_same_v<Output, uint16_t>) {
+  if constexpr (Compact) {
+    static_assert(Round && std::is_same_v<Output, uint16_t>);
+#pragma unroll
+    for (int i = 0; i < 32; ++i) {
+      const int r = ry * Rows + r0 + 2 * i + (lane >> 4);
+#pragma unroll
+      for (int h = 0; h < 4; ++h)
+        y[r * n + cx * 128 + c0 + h * 16] = format::Bfloat(acc[i / 8][h][i % 8]);
+    }
+  } else if constexpr (std::is_same_v<Output, uint16_t>) {
     // Each half-wave holds one MX group across two WMMA fragments.
     // Write the activated W1 results directly in the W2 panel layout.
     static_assert(Rows == 128 && Round);
@@ -246,8 +257,9 @@ __device__ __forceinline__ U32x4 GdpUnpack(unsigned word, float scale) {
 // Project a 256 x 128 tile without a global BF16 weight buffer. Each
 // thread loads 32 weights for one of two K slices. Both slices stay in
 // LDS while we stream one input slice at a time through the other 16 KiB.
+template<class Output>
 static __global__ void __launch_bounds__(256) GdpProduct(Matrix matrix, const uint16_t* __restrict__ x,
-                                                        float* __restrict__ y) {
+                                                        Output* __restrict__ y) {
   using namespace linear;
   constexpr int k = 3072, n = 18432;
   __shared__ U32x4 a[2][4][128], b[2][4][128];
@@ -319,8 +331,31 @@ static __global__ void __launch_bounds__(256) GdpProduct(Matrix matrix, const ui
     mx8::Four out;
 #pragma unroll
     for (int h = 0; h < 4; ++h) out[h] = GdpRound(acc[i / 8][h][i % 8]);
-    *reinterpret_cast<mx8::Four*>(y + r * n + cx * 128 + c0) = out;
+    auto* dst = y + r * n + cx * 128 + c0;
+    if constexpr (std::is_same_v<Output, uint16_t>) {
+      uint16_t packed[4];
+#pragma unroll
+      for (int h = 0; h < 4; ++h) packed[h] = __float_as_uint(out[h]) >> 16;
+      __builtin_memcpy(dst, packed, sizeof(packed));
+    } else *reinterpret_cast<mx8::Four*>(dst) = out;
   }
+}
+
+// GDP uses the rounded projection only. Keep those BF16 bits through the
+// scan, including when the weight expansion spans several prompt panels.
+inline hipError_t ProjectGdpTiles(Matrix a, const uint16_t* packed, uint16_t* y, int rows,
+                                  uint16_t* tile, bool direct) {
+  if (a.bits != 4 || a.n != 18432 || a.k != 3072 || rows <= 0 || rows % 512) return hipErrorInvalidValue;
+  const int blocks = rows * a.n / (256 * 128);
+  if (direct) {
+    GdpProduct<<<blocks, 256>>>(a, packed, y);
+  } else {
+    ExpandTile<4><<<a.n * a.k / 4096, 256>>>({a}, tile, a.k);
+    const auto status = hipGetLastError();
+    if (status != hipSuccess) return status;
+    TileProduct<256, true, true><<<blocks, 256>>>(packed, tile, y, a.n, a.k);
+  }
+  return hipGetLastError();
 }
 
 template <bool Round>
@@ -385,11 +420,13 @@ inline constexpr int kLowCols = Rows == 1 ? 1 :
 
 // Unpack each weight once per wave. Stage up to four rows at a time for
 // wide batches. Finish one row before the next to bound live FMA chains.
-template <int Bits, int Rows, bool Packed = false>
+template <int Bits, int Rows, bool Packed = false, bool Compact = false, bool Head = false>
 __device__ __forceinline__ void LowDot(Matrix a, const float* x, float* y, unsigned row, int rows, int stride,
-                                       bool round) {
+                                       bool round, unsigned first = 0) {
   constexpr int cols = kLowCols<Bits, Rows, Packed>, bytes = Packed ? 2 : 4;
-  constexpr int slice = Rows > 6 ? 4 : cols == 4 && Rows % 2 == 0 ? 2 : Rows;
+  // A mixed grid shares its VGPR allocation with all other paths.
+  // Use shorter slices there without changing any FMA dependency.
+  constexpr int slice = Compact ? (Rows%2 ? 1 : 2) : Rows > 6 ? 4 : cols == 4 && Rows % 2 == 0 ? 2 : Rows;
   static_assert(Rows > 0 && Rows <= 32 && Rows % slice == 0);
   constexpr bool stream = Bits != 5 || Rows > 1;
   const unsigned k = a.k, lane = threadIdx.x & 31;
@@ -400,7 +437,7 @@ __device__ __forceinline__ void LowDot(Matrix a, const float* x, float* y, unsig
     float weight[cols][16], scale[cols];
 #pragma unroll
     for (int c = 0; c < cols; ++c) {
-      const Block<Bits, stream> block(a, row + c, j);
+      const Block<Bits, stream, Head> block(a, row + c, j);
       scale[c] = block.scale;
 #pragma unroll
       for (int i = 0; i < 16; ++i) weight[c][i] = block.Value(i);
@@ -444,7 +481,7 @@ __device__ __forceinline__ void LowDot(Matrix a, const float* x, float* y, unsig
 #pragma unroll
   for (int c = 0; c < cols; ++c) {
     const float v = Rows == 1 ? linear::Sum(sums[c][0]) : DecodeRow(sums[c], lane);
-    if (lane < unsigned(rows)) y[lane * stride + row + c] = round ? format::Expand(format::Bfloat(v)) : v;
+    if (lane < unsigned(rows)) y[lane * stride + row - first + c] = round ? format::Expand(format::Bfloat(v)) : v;
   }
 }
 

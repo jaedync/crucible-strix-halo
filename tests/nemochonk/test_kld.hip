@@ -33,7 +33,7 @@ static void CheckInterruptedPass(Network& net) {
   const DecodeRow row{0,1032,int(std::size(math)),0,true,lookup};
   struct Interrupted {};
   try {
-    net.DecodeBatch({&row,1},[](int,int,std::span<const int>) -> int { throw Interrupted{}; });
+    net.DecodeBatch({&row,1},[](int,int,std::span<const int>,TreeFork) -> int { throw Interrupted{}; });
     throw std::runtime_error("accept callback did not run");
   } catch (const Interrupted&) {
     Require(net.LogitRows()==0,"interrupted pass exposed uncommitted logits");

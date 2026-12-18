@@ -58,10 +58,172 @@ void CheckFusedMixture() {
   GpuOps::Mix(reference.ptr,raw.ptr,weights.ptr,kLatent,m);
   GpuOps::Norm(reference.ptr,reference.ptr,gain.ptr,nullptr,m,kLatent,true);
   gpu::RouteAndPrepare(routes.ptr,w.ptr,logits.ptr,offset.ptr,x.ptr,m);
-  gpu::MixAndNormalize(actual.ptr,raw.ptr,w.ptr,gain.ptr,m);
+  fixture::Buffer<float> shared(output), activated(m*kInner);
+  kernels::linear::InputKernel<true><<<m*kInner/256,256>>>(shared.ptr,activated.ptr,m*kInner,true);
+  gpu::MixAndNormalize(actual.ptr,raw.ptr,w.ptr,gain.ptr,m,shared.ptr);
   check(hipGetLastError());
+  auto ref=activated.Get(), result=shared.Get();
+  if (!std::equal(ref.begin(),ref.end(),result.begin())) throw std::runtime_error("shared W2 input differs");
   if (ids.Get()!=routes.Get() || weights.Get()!=w.Get() || prepared.Get()!=x.Get() || reference.Get()!=actual.Get())
     throw std::runtime_error("fused expert preparation or reduction differs");
+}
+
+void CheckWideDecode() {
+  // Use different streams, nontrivial retention and uneven MX groups. Both
+  // the unquantized indexer input and the MX projection input must survive.
+  constexpr int m=4, n=m*kWidth;
+  std::vector<float> values(n*3), mid(m*kTop*kInner);
+  for (int i=0;i<n*3;++i) values[i]=(i%103-51)*0.0137f;
+  for (size_t i=0;i<mid.size();++i) mid[i]=(int(i%137)-68)*0.0271f;
+  fixture::Buffer<float> ref(values),streams(values),update(values),extra(values),input(mid),expected(mid.size());
+  fixture::Buffer<float> x(n),shortcut(n),prepared(n),y(n),second(n),packed(n);
+  fixture::Buffer<uint16_t> gain(std::vector<uint16_t>(kWidth,0x3fc0));
+  kernels::WideFactors factors{{{.25f,.5f,.75f},{.125f,.25f,.5f},{1.f,.75f,.25f},{.95f,.99f,.91f}}};
+  kernels::WideWrite w{update.ptr,extra.ptr,nullptr,nullptr};
+  check(kernels::ApplyWide(nullptr,m,ref.ptr,{nullptr,gain.ptr,x.ptr},{nullptr,gain.ptr,shortcut.ptr},w,factors));
+  check(kernels::PrepareInput(x.ptr,prepared.ptr,n,true,nullptr));
+  check(kernels::PrepareInput(input.ptr,expected.ptr,mid.size(),true,nullptr));
+  gpu::WideDecode(streams.ptr,{nullptr,gain.ptr,y.ptr},{nullptr,gain.ptr,second.ptr},w,factors,packed.ptr,input.ptr,m);
+  if (streams.Get()!=ref.Get() || x.Get()!=y.Get() || shortcut.Get()!=second.Get() ||
+      packed.Get()!=prepared.Get() || input.Get()!=expected.Get())
+    throw std::runtime_error("decode wide, shortcut or MX rounding differs");
+}
+
+// Exercise boundaries between projection grids. Include a 768-wide Q8
+// input with a partial wave and both the panel and plain Q8 layouts.
+struct DecodeProbe {
+  fixture::Buffer<uint8_t> codes;
+  fixture::Buffer<uint16_t> scales;
+  fixture::Buffer<float> expected,actual;
+  kernels::g64::Matrix w;
+  DecodeProbe(int n,int k,int bits,bool panel=false) :
+      codes(Codes(n*k*bits/8)), scales(std::vector<uint16_t>(n*k/(bits==8 ? 64 : 32),0x3a80)),
+      expected(n*4),actual(n*4),w{codes.ptr,scales.ptr,n,k,panel,bits} {}
+  static std::vector<uint8_t> Codes(int size) {
+    std::vector<uint8_t> data(size);
+    for (int i=0;i<size;++i) data[i]=uint8_t((i%1237)*47+(i/173)%229);
+    return data;
+  }
+  gpu::Projection Target() { return {w,actual.ptr}; }
+  template<bool Round> void Compare(const float* x,int rows) {
+    check(kernels::g64::Project<Round>(w,x,expected.ptr,rows));
+    auto ref=expected.Get(), result=actual.Get();
+    if (std::memcmp(ref.data(),result.data(),rows*w.n*sizeof(float)))
+      throw std::runtime_error("decode projection grid differs");
+  }
+};
+
+void CheckDecodeGrids() {
+  std::vector<float> input(4*4096);
+  for (size_t i=0;i<input.size();++i) input[i]=(int(i%1031)-515)*0.0017f;
+  fixture::Buffer<float> src(input);
+  DecodeProbe q(384,kWidth,4), logits(96,kWidth,8), gate(kExperts,kWidth,8,true), down(kLatent,kWidth,5);
+  DecodeProbe shared(384,kInner,5), up(384,kLatent,8);
+  for (int m=1;m<=4;++m) {
+    const float *x=src.ptr, *shortcut=src.ptr+128;
+    gpu::ProjectInput<4,5>({x,x,shortcut,q.Target(),{},{},logits.Target(),gate.Target(),down.Target()},m);
+    q.Compare<true>(x,m);
+    logits.Compare<true>(x,m);
+    gate.Compare<false>(shortcut,m);
+    down.Compare<false>(shortcut,m);
+    gpu::ProjectPair<5>(x,shared.Target(),shortcut,up.Target(),m);
+    shared.Compare<true>(x,m);
+    up.Compare<true>(shortcut,m);
+  }
+}
+
+void CheckOutputWide() {
+  std::vector<float> input(4*kWidth*3);
+  for (size_t i=0;i<input.size();++i) input[i]=(int(i%229)-114)*0.0071f;
+  fixture::Buffer<float> ref(input),streams(input),src(input),first(input),second(input),a(input),b(input);
+  fixture::Buffer<uint16_t> gain(std::vector<uint16_t>(kWidth,0x3fc0));
+  fixture::Buffer<unsigned> done(std::vector<unsigned>{0});
+  DecodeProbe shared(kWidth,kInner,5), up(kWidth,kLatent,8);
+  kernels::WideFactors factors{{{.25f,.5f,.75f},{.125f,.25f,.5f},{1.f,.75f,.25f},{.95f,.99f,.91f}}};
+  kernels::WideWrite w{shared.actual.ptr,up.actual.ptr,nullptr,nullptr};
+  for (int i=0;i<16;++i) {
+    const int m=1+(i%4);
+    auto* x=src.ptr+i*32;
+    gpu::ProjectPair<5>(x,shared.Target(),x+128,up.Target(),m);
+    check(kernels::ApplyWide(nullptr,m,ref.ptr,{nullptr,gain.ptr,first.ptr},{nullptr,gain.ptr,second.ptr},w,factors));
+    check(hipMemsetAsync(shared.actual.ptr,0,shared.actual.n*sizeof(float),0));
+    check(hipMemsetAsync(up.actual.ptr,0,up.actual.n*sizeof(float),0));
+    gpu::ProjectWide(x,shared.Target(),x+128,up.Target(),m,
+        {streams.ptr,{nullptr,gain.ptr,a.ptr},{nullptr,gain.ptr,b.ptr},factors,done.ptr});
+    if (streams.Get()!=ref.Get() || a.Get()!=first.Get() || b.Get()!=second.Get() || done.Get()[0])
+      throw std::runtime_error("last-block wide residual differs");
+  }
+}
+
+void CheckDenseFinish() {
+  std::vector<float> input(4*kDenseWidth);
+  for (size_t i=0;i<input.size();++i) input[i]=(int(i%137)-68)*0.0071f;
+  fixture::Buffer<float> ref(input),streams(input),src(input),first(input),second(input),a(input),b(input);
+  fixture::Buffer<uint16_t> gain(std::vector<uint16_t>(kWidth,0x3fc0));
+  fixture::Buffer<unsigned> done(std::vector<unsigned>{0});
+  DecodeProbe dense(kWidth,kDenseWidth,5);
+  kernels::WideFactors factors{{{.25f,.5f,.75f},{.125f,.25f,.5f},{1.f,.75f,.25f},{.95f,.99f,.91f}}};
+  for (int m:{1,4,2,3,1}) {
+    check(kernels::g64::Project<true>(dense.w,src.ptr,dense.expected.ptr,m));
+    const kernels::WideWrite w{dense.expected.ptr,nullptr,nullptr,nullptr};
+    check(kernels::ApplyWide(nullptr,m,ref.ptr,{nullptr,gain.ptr,first.ptr},{nullptr,gain.ptr,second.ptr},w,factors));
+    gpu::ProjectWide<false>(src.ptr,dense.Target(),nullptr,{},m,
+        {streams.ptr,{nullptr,gain.ptr,a.ptr},{nullptr,gain.ptr,b.ptr},factors,done.ptr});
+    if (streams.Get()!=ref.Get() || a.Get()!=first.Get() || b.Get()!=second.Get() || done.Get()[0])
+      throw std::runtime_error("last-block dense residual differs");
+  }
+}
+
+void CheckDenseAndEmbed() {
+  constexpr int rows=4, n=rows*kWidth;
+  std::vector<float> input(n);
+  std::vector<uint16_t> embed(n);
+  for (int i=0;i<n;++i) embed[i]=kernels::format::Bfloat(input[i]=(i%103-51)*0.015f);
+  fixture::Buffer<float> ref(3*n),streams(3*n),x(input),first(n),actual(n),weights(std::vector<float>{1.f,-.25f,.75f});
+  fixture::Buffer<uint16_t> e(embed),gain(std::vector<uint16_t>(kWidth,0x3fc0));
+  fixture::Buffer<int> ids(std::vector<int>{2,1,3,0});
+  gpu::EmbedRows<<<dim3(kWidth/256,rows),256>>>(ref.ptr,e.ptr,ids.ptr,3);
+  check(kernels::LaunchWideResidual(nullptr,rows,ref.ptr,{weights.ptr,gain.ptr,first.ptr},{},{},true));
+  gpu::EmbedWide<<<rows,256>>>(streams.ptr,e.ptr,ids.ptr,{weights.ptr,gain.ptr,actual.ptr});
+  if (streams.Get()!=ref.Get() || actual.Get()!=first.Get()) throw std::runtime_error("embedding RMS differs");
+  DecodeProbe dense(kDenseWidth,kWidth,5);
+  for (int m=1;m<=rows;++m) {
+    check(kernels::g64::Project<true>(dense.w,x.ptr,dense.expected.ptr,m));
+    kernels::linear::InputKernel<true><<<m*kDenseWidth/256,256>>>(dense.expected.ptr,dense.expected.ptr,m*kDenseWidth,true);
+    gpu::DenseInput(dense.w,x.ptr,dense.actual.ptr,m);
+    auto a=dense.actual.Get(),b=dense.expected.Get();
+    if (!std::equal(a.begin(),a.begin()+m*kDenseWidth,b.begin())) throw std::runtime_error("dense W1 pack differs");
+  }
+}
+
+void CheckDraftNorm() {
+  constexpr int m=4, n=m*kWidth;
+  std::vector<float> x(n);
+  std::vector<uint16_t> bits(n);
+  for (int i=0;i<n;++i) bits[i]=kernels::format::Bfloat(x[i]=(i%251-125)*0.029f);
+  fixture::Buffer<float> row(x),update(x),routed(x),mix(n),ref(n),expected(n),dst(n),hidden(n),embed(n);
+  fixture::Buffer<uint16_t> e(bits),gain(std::vector<uint16_t>(kWidth,0x3fb0));
+  fixture::Buffer<float> packed(2*n),pair(2*n);
+  fixture::Buffer<int> ids(std::vector<int>{2,1,3,0});
+  gpu::DraftInput<<<dim3(m,2),256>>>({e.ptr,ids.ptr,nullptr,row.ptr,nullptr},gain.ptr,gain.ptr,packed.ptr);
+  gpu::EmbedRows<<<dim3(kWidth/256,m),256>>>(embed.ptr,e.ptr,ids.ptr,1);
+  GpuOps::Norm(hidden.ptr,row.ptr,gain.ptr,nullptr,m,kWidth,true);
+  GpuOps::Norm(embed.ptr,embed.ptr,gain.ptr,nullptr,m,kWidth,true);
+  gpu::Concat<<<dim3(kWidth/256,m),256>>>(pair.ptr,embed.ptr,hidden.ptr);
+  check(kernels::PrepareInput(pair.ptr,pair.ptr,2*n,true,nullptr));
+  if (pair.Get()!=packed.Get()) throw std::runtime_error("draft input norm or concatenation differs");
+  for (bool final:{false,true}) {
+    if (final) GpuOps::Add(mix.ptr,update.ptr,routed.ptr,n,true);
+    GpuOps::Add(ref.ptr,row.ptr,final ? mix.ptr : update.ptr,n,false);
+    GpuOps::Norm(expected.ptr,ref.ptr,gain.ptr,nullptr,m,kWidth,true);
+    if (!final) {
+      GpuOps::Round(ref.ptr,n);
+      check(kernels::PrepareInput(expected.ptr,expected.ptr,n,true,nullptr));
+    }
+    gpu::DraftResidual(row.ptr,update.ptr,final ? routed.ptr : nullptr,gain.ptr,dst.ptr,nullptr,m);
+    if (expected.Get()!=dst.Get() || (!final && ref.Get()!=row.Get()))
+      throw std::runtime_error("draft residual or RMS order differs");
+  }
 }
 
 void CheckWinners() {
@@ -125,6 +287,49 @@ void CheckRaggedAttention() {
   }
 }
 
+void CheckShortAttention() {
+  constexpr int m=4, n=m*4096;
+  std::vector<float> x(n);
+  for (int i=0;i<n;++i) x[i]=(i%131-65)*0.01371f;
+  fixture::Buffer<float> in(x),ik(m*128),ref(n),out(n);
+  fixture::Buffer<uint16_t> gain(std::vector<uint16_t>(128,0x3f90)),bias(std::vector<uint16_t>(128,0x3d80));
+  fixture::Buffer<gpu::AttentionScratch> scratch(1);
+  GpuOps::Norm(ik.ptr,in.ptr,gain.ptr,bias.ptr,m,128,false);
+  for (bool draft:{false,true}) {
+    gpu::Cache a,b;
+    a.Allocate(m,draft);
+    b.Allocate(m,draft);
+    a.Attend(scratch.ptr,in.ptr,in.ptr,in.ptr,nullptr,ik.ptr,nullptr,ref.ptr,0,m,draft,false,false,nullptr);
+    check(kernels::PrepareInput(ref.ptr,ref.ptr,n,true,nullptr));
+    auto launch=[&]<bool Draft>() {
+      gpu::DecodeAttention<Draft>(scratch.ptr,{b.Row(0),nullptr},in.ptr,in.ptr,in.ptr,
+          {nullptr,in.ptr,gain.ptr,bias.ptr,128,false},out.ptr,m,m,{});
+    };
+    if (draft) launch.template operator()<true>();
+    else launch.template operator()<false>();
+    auto cache=[&](gpu::Cache& slot) {
+      std::vector<uint8_t> bytes;
+      slot.Transfer(m,draft,[&](void* data,size_t size) {
+        const size_t offset=bytes.size();
+        bytes.resize(offset+size);
+        Buffer::Fetch(bytes.data()+offset,data,size);
+      });
+      return bytes;
+    };
+    if (cache(a)!=cache(b) || ref.Get()!=out.Get()) throw std::runtime_error("decode attention or index differs");
+    if (draft) continue;
+    for (auto fork:{TreeFork{0,3},TreeFork{1,3}}) {
+      a.Attend(scratch.ptr,in.ptr,in.ptr,in.ptr,nullptr,ik.ptr,nullptr,ref.ptr,0,m,false,false,false,nullptr,fork);
+      check(kernels::PrepareInput(ref.ptr,ref.ptr,n,true,nullptr));
+      // Poison the earlier ID list. The fused pack must supply the branch mask itself.
+      check(hipMemset(scratch.ptr->ids,0xff,m*m*sizeof(int)));
+      gpu::DecodeAttention<false>(scratch.ptr,{b.Row(0),nullptr},in.ptr,in.ptr,in.ptr,
+          {nullptr,in.ptr,gain.ptr,bias.ptr,128,false},out.ptr,m,m,{},fork);
+      if (ref.Get()!=out.Get()) throw std::runtime_error("fused attention included a sibling");
+    }
+  }
+}
+
 void CheckDraftCache() {
   // Zero queries make the output the causal mean. Values below the E4M3
   // rounding interval distinguish draft BF16 from target storage.
@@ -149,9 +354,16 @@ void CheckDraftCache() {
 
 int main() {
   CheckFusedMixture();
+  CheckWideDecode();
+  CheckDecodeGrids();
+  CheckOutputWide();
+  CheckDenseFinish();
+  CheckDenseAndEmbed();
+  CheckDraftNorm();
   CheckWinners();
   CheckDraftCache();
   CheckRaggedAttention();
+  CheckShortAttention();
   Vectors expected{}, result{}, *gpu = nullptr;
   for (int i=0;i<kWidth;++i) {
     expected.streams[i] = i%2 ? 107.f/512 : 2.f;

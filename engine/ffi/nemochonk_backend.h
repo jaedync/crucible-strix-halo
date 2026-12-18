@@ -112,6 +112,7 @@ class NemoSession final : public ffi::SessionBackend {
         // Round outward. The host repeats the exact min-p comparison.
         race = {o.temperature,o.temperature*(std::log(o.min_p)-1e-6),o.seed};
       }
+      race.screen=!r.top_logprobs && !r.phases.HasSampling() && (!o.HostDraw() || race.temperature>0);
       model_.SetRace(race);
       s.cursor = cache_.Open(s.cache,r);
       s.progress.cached_tokens = s.cursor;
@@ -294,21 +295,28 @@ class NemoSession final : public ffi::SessionBackend {
     s.progress.kind = CRUCIBLE_EVENT_DONE;
     out.push_back(s.progress);
   }
-  int Accept(Slot& s, Events& out, int offset, std::span<const int> input) {
+  int Accept(Slot& s, Events& out, int offset, std::span<const int> input, TreeFork fork) {
     if (input.size()>1) {
       s.progress.draft_proposed += int(input.size())-1;
       ++s.progress.draft_steps;
     }
-    for (size_t i=0;i<input.size();++i) {
-      Emit(s,out,offset+int(i));
-      if (i+1==input.size() || input[i+1]!=s.last) break;
+    int row=0;
+    for (;;) {
+      Emit(s,out,offset+row);
+      const int next=fork.Child(input,row,s.last);
+      if (next<0) break;
       ++s.progress.draft_accepted;
       if (s.progress.stopped) break;
+      row=next;
     }
     // The last emitted token is the next input, not part of this commit.
-    s.cache.Append(input.first(out.size()));
-    s.cursor += int(out.size());
-    return int(out.size());
+    // A lateral leaf replaces its sibling, never the shared ancestors.
+    if (row==fork.leaf) {
+      s.cache.Append(input.first(fork.Depth(row)));
+      s.cache.Append(input.subspan(row,1));
+    } else s.cache.Append(input.first(row+1));
+    s.cursor += fork.Depth(row)+1;
+    return row+1;
   }
   Events Decode(const std::vector<uint64_t>& ids, bool verify) {
     auto batch = Resolve(ids,true);
@@ -326,8 +334,8 @@ class NemoSession final : public ffi::SessionBackend {
         rows[i] = {s.index,s.last,s.cursor,matches[i].empty() ? depth : 0,
                    draft_ && (s.request.spec || s.cache.live),matches[i]};
       }
-      model_.DecodeBatch(std::span(rows).first(ids.size()),[&](int i, int offset, std::span<const int> input) {
-        return Accept(*batch[i],events[i],offset,input);
+      model_.DecodeBatch(std::span(rows).first(ids.size()),[&](int i, int offset, std::span<const int> input, TreeFork fork) {
+        return Accept(*batch[i],events[i],offset,input,fork);
       });
       // Releasing a slot can rebase its live tail and overwrite the shared
       // workspace. Wait until every slot has sampled and committed its rows.
