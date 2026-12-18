@@ -108,11 +108,21 @@ struct WideRead {
   float* output;         // [T,3072], or BF16 panels with ApplyWide<true>
 };
 
+inline constexpr int kWideAblateMaxRank = 4;
+
+struct WideAblate {
+  const float* basis = nullptr;           // row-major [rank, 3072]
+  float strength[kWideAblateMaxRank]{};   // per-column strength s[0..rank-1]
+  int rank = 0;                           // 0 = inactive, 1..4 = active
+  uint64_t stock_mask = 0;                // bit r == 1 => row r is stock (untouched)
+};
+
 struct WideWrite {
   const float* update;     // [T,3072]
   const float* extra;      // optional second [T,3072] update, added before writing
   const float* logits;     // [3]
   const float* retention;  // [3], raw retention logits
+  WideAblate ablate{};
 };
 
 namespace gdp_detail {
@@ -591,29 +601,86 @@ __device__ __forceinline__ float RoundBf(float x) {
 // A decode row has only eight waves. Issue the independent reads before
 // any in-place writes so the GPU can overlap their memory latency. Keep
 // the same 12 FMAs per thread and the same RMS tree as residual().
-template<bool Two, bool Extra, bool Panel, int Group=0, class Storage, class Store>
+template<bool Two, bool Extra, bool Panel, int Group=0, bool Ablate=false, class Storage, class Store>
 __device__ __forceinline__ void WideBody(Storage* __restrict__ streams, WideRead a, WideRead b,
                                          WideWrite w, WideFactors factors, Store store) {
   constexpr int Threads=256, reads=Two ? 2 : 1, count=kWideWidth/Threads;
   constexpr int rows=Panel ? 2 : Group ? Group : 1;
   const int tid=threadIdx.x, rank=rows>1 ? threadIdx.y : 0;
-  const size_t row=((Group ? 0 : size_t(blockIdx.x)*rows)+rank)*kWideWidth;
+  const size_t row_idx=(Group ? 0 : size_t(blockIdx.x)*rows)+rank;
+  const size_t row=row_idx*kWideWidth;
   float mixed[reads][count], norm[reads][count], input[3][count], update[count];
   __shared__ float partial[rows][reads][Threads/32];
   __shared__ uint16_t tile[rows][reads][Panel ? kWideWidth : 1];
+  if constexpr (Ablate) {
+    // Load update first and project in place before loading streams/norm so
+    // peak VGPR live range stays unchanged (zero extra register spills).
 #pragma unroll
-  for (int i=0;i<count;++i) {
-    const int col=tid+i*Threads;
-    update[i]=w.update[row+col];
-    if constexpr (Extra) update[i]+=w.extra[row+col];
+    for (int i=0;i<count;++i) {
+      const int col=tid+i*Threads;
+      update[i]=w.update[row+col];
+      if constexpr (Extra) update[i]+=w.extra[row+col];
+    }
+    const bool is_stock = row_idx < 64 && ((w.ablate.stock_mask >> row_idx) & 1ull);
+    // Single-load sequential orthonormal projection: each basis vector B_k is read once
+    // into bv[12] registers before streams/norm are live (0 spills, 0 extra LDS, <0.06 ms/pass).
 #pragma unroll
-    for (int s=0;s<3;++s) {
-      auto x=streams[3*row+s*kWideWidth+col];
-      if constexpr (std::is_same_v<Storage,float>) input[s][i]=x;
-      else input[s][i]=format::Expand(x);
+    for (int k=0;k<kWideAblateMaxRank;++k) {
+      if (k < w.ablate.rank) {
+        const float sk = w.ablate.strength[k];
+        if (sk != 0.f) {
+          const float* bk = w.ablate.basis + size_t(k) * kWideWidth;
+          float bv[count];
+          float dot = 0.f;
+          if (!is_stock) {
+#pragma unroll
+            for (int i=0;i<count;++i) {
+              bv[i] = bk[tid + i*Threads];
+              dot = fmaf(update[i], bv[i], dot);
+            }
+          }
+          dot = residual_sum<true>(dot);
+          if (!(tid % 32)) partial[rank][0][tid / 32] = dot;
+          __syncthreads();
+          if (!is_stock) {
+            float total = 0.f;
+#pragma unroll
+            for (int wave=0;wave<Threads/32;++wave) total += partial[rank][0][wave];
+            const float c = sk * total;
+#pragma unroll
+            for (int i=0;i<count;++i) update[i] = fmaf(-c, bv[i], update[i]);
+          }
+          __syncthreads();
+        }
+      }
     }
 #pragma unroll
-    for (int r=0;r<reads;++r) norm[r][i]=format::Expand((r ? b : a).norm[col]);
+    for (int i=0;i<count;++i) {
+      const int col=tid+i*Threads;
+#pragma unroll
+      for (int s=0;s<3;++s) {
+        auto x=streams[3*row+s*kWideWidth+col];
+        if constexpr (std::is_same_v<Storage,float>) input[s][i]=x;
+        else input[s][i]=format::Expand(x);
+      }
+#pragma unroll
+      for (int r=0;r<reads;++r) norm[r][i]=format::Expand((r ? b : a).norm[col]);
+    }
+  } else {
+#pragma unroll
+    for (int i=0;i<count;++i) {
+      const int col=tid+i*Threads;
+      update[i]=w.update[row+col];
+      if constexpr (Extra) update[i]+=w.extra[row+col];
+#pragma unroll
+      for (int s=0;s<3;++s) {
+        auto x=streams[3*row+s*kWideWidth+col];
+        if constexpr (std::is_same_v<Storage,float>) input[s][i]=x;
+        else input[s][i]=format::Expand(x);
+      }
+#pragma unroll
+      for (int r=0;r<reads;++r) norm[r][i]=format::Expand((r ? b : a).norm[col]);
+    }
   }
 #pragma unroll
   for (int i=0;i<count;++i) {
@@ -667,10 +734,66 @@ __device__ __forceinline__ void WideBody(Storage* __restrict__ streams, WideRead
   }
 }
 
-template<bool Two, bool Extra, bool Panel, class Storage>
+template<bool Two, bool Extra, bool Panel, bool Ablate=false, class Storage>
 __global__ void __launch_bounds__(Panel ? 512 : 256) WidePrepared(Storage* __restrict__ streams, WideRead a,
                                                      WideRead b, WideWrite w, WideFactors factors) {
-  WideBody<Two,Extra,Panel>(streams,a,b,w,factors,[](int,float* y,size_t i,float value) { y[i]=value; });
+  WideBody<Two,Extra,Panel,0,Ablate>(streams,a,b,w,factors,[](int,float* y,size_t i,float value) { y[i]=value; });
+}
+
+// Standalone in-place rank-R projection matching WideBody<..., Ablate=true> bit for bit
+// (256 threads, 8-wave reduction tree). Used by exact-mode LaunchWideResidual and kernel parity tests.
+template<bool Extra>
+__global__ void __launch_bounds__(256) NemoAblateInplaceKernel(float* __restrict__ update,
+                                                                const float* __restrict__ extra,
+                                                                WideAblate ablate) {
+  constexpr int Threads = 256, count = kWideWidth / Threads;
+  const int tid = threadIdx.x;
+  const size_t row_idx = blockIdx.x;
+  const size_t row = row_idx * kWideWidth;
+  float u[count];
+#pragma unroll
+  for (int i = 0; i < count; ++i) {
+    const int col = tid + i * Threads;
+    u[i] = update[row + col];
+    if constexpr (Extra) u[i] += extra[row + col];
+  }
+  const bool is_stock = row_idx < 64 && ((ablate.stock_mask >> row_idx) & 1ull);
+  if (!is_stock) {
+    __shared__ float partial[Threads / 32];
+#pragma unroll
+    for (int k = 0; k < kWideAblateMaxRank; ++k) {
+      if (k < ablate.rank) {
+        const float sk = ablate.strength[k];
+        if (sk != 0.f) {
+          const float* bk = ablate.basis + size_t(k) * kWideWidth;
+          float bv[count];
+          float dot = 0.f;
+#pragma unroll
+          for (int i = 0; i < count; ++i) {
+            bv[i] = bk[tid + i * Threads];
+            dot = fmaf(u[i], bv[i], dot);
+          }
+          dot = residual_sum<true>(dot);
+          if (!(tid % 32)) partial[tid / 32] = dot;
+          __syncthreads();
+          float total = 0.f;
+#pragma unroll
+          for (int wave = 0; wave < Threads / 32; ++wave) total += partial[wave];
+          const float c = sk * total;
+#pragma unroll
+          for (int i = 0; i < count; ++i) u[i] = fmaf(-c, bv[i], u[i]);
+          __syncthreads();
+        }
+      }
+    }
+#pragma unroll
+    for (int i = 0; i < count; ++i) update[row + tid + i * Threads] = u[i];
+  } else if constexpr (Extra) {
+#pragma unroll
+    for (int i = 0; i < count; ++i) {
+      update[row + tid + i * Threads] = u[i];
+    }
+  }
 }
 
 inline bool overlaps(float* a, size_t na, float* b, size_t nb) {
@@ -920,13 +1043,25 @@ static __global__ void PrepareWide(const float* a,const float* b,const float* wr
   out->values[3][i]=fmaf(-0.1f,sigmoid(-retention[i]),1.f);
 }
 
+inline hipError_t LaunchNemoAblateInplace(hipStream_t stream, int rows, float* update,
+                                          const float* extra, WideAblate ablate) {
+  if (rows < 1 || !update || ablate.rank <= 0 || ablate.rank > kWideAblateMaxRank || !ablate.basis)
+    return hipErrorInvalidValue;
+  if (extra) gdp_detail::NemoAblateInplaceKernel<true><<<rows, 256, 0, stream>>>(update, extra, ablate);
+  else gdp_detail::NemoAblateInplaceKernel<false><<<rows, 256, 0, stream>>>(update, nullptr, ablate);
+  return hipGetLastError();
+}
+
 template<bool Panel=false,class Storage>
 inline hipError_t ApplyWide(hipStream_t stream,int rows,Storage* streams,WideRead a,WideRead b,
                             WideWrite w,WideFactors factors) {
   if (Panel && (rows<=0 || rows%128)) return hipErrorInvalidValue;
   constexpr int batch=Panel ? 2 : 1;
   auto launch=[&]<bool Two,bool Extra>() {
-    gdp_detail::WidePrepared<Two,Extra,Panel><<<rows/batch,dim3(256,batch),0,stream>>>(streams,a,b,w,factors);
+    if (w.ablate.rank > 0)
+      gdp_detail::WidePrepared<Two,Extra,Panel,true><<<rows/batch,dim3(256,batch),0,stream>>>(streams,a,b,w,factors);
+    else
+      gdp_detail::WidePrepared<Two,Extra,Panel,false><<<rows/batch,dim3(256,batch),0,stream>>>(streams,a,b,w,factors);
   };
   if (b.output) {
     if (w.extra) launch.template operator()<true,true>();

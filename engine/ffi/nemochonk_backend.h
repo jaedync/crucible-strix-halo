@@ -2,6 +2,7 @@
 #include "nemochonk_cache.h"
 #include "../model/nemochonk/model.h"
 #include "../model/nemochonk/schema.h"
+#include "../runtime/ablate_request.h"
 #include "../runtime/constraint_vocab.h"
 #include "../runtime/sampling_penalty.h"
 #include "../runtime/draft_policy.h"
@@ -87,7 +88,8 @@ class NemoSession final : public ffi::SessionBackend {
           r.shared_prefix_tokens >= 0 && size_t(r.shared_prefix_tokens) <= r.ids.size(), "invalid cache prefix");
     Check(r.lookup>=0 && r.lookup<kLookupRows && r.lookup_min>=1 && r.lookup_min<=32,
           "lookup must be in [0,7] and lookup_min in [1,32]");
-    Check(!r.ablate && !r.phases.think_moe_top_k, "unsupported request option");
+    Check(!r.phases.think_moe_top_k, "unsupported request option");
+    Check(!r.ablate || model_.AblateRequestMode(), "ablate needs an engine started with CRUCIBLE_ABLATE_MODE=request");
     Check(r.top_logprobs >= 0 && r.top_logprobs <= kMaxTopLogprobs, "invalid logprob count");
     if (r.top_logprobs > 0) {
       Check(!r.constraint, "constraint_scoring: a constrained request has no top_logprobs");
@@ -128,10 +130,12 @@ class NemoSession final : public ffi::SessionBackend {
         throw ffi::Failure(CRUCIBLE_E_REFUSED, e.what());
       }
     }
-    auto& s = Choose(id,r,imgs);
+    ffi::OpenRequest eff = r;
+    if (eff.ablate) eff.tenant = crucible::AblatedTenant(eff.tenant);
+    auto& s = Choose(id,eff,imgs);
     std::vector<StagedImage> staged(imgs.size());
     if (!imgs.empty()) {
-      const size_t planned = cache_.PlannedMatch(s.cache, r, imgs);
+      const size_t planned = cache_.PlannedMatch(s.cache, eff, imgs);
       const auto need = ImagesToEncode(imgs, planned);
       size_t kept_bytes = 0;
       try {
@@ -145,8 +149,8 @@ class NemoSession final : public ffi::SessionBackend {
         throw ffi::Failure(CRUCIBLE_E_REFUSED, e.what());
       }
     }
-    s.history = sampling::RequestPenalties(r.ids,o,r.phases,kVocab);
-    s.request = r;
+    s.history = sampling::RequestPenalties(eff.ids,o,eff.phases,kVocab);
+    s.request = eff;
     s.options = o;
     s.phase = r.phases.InitialState();
     s.grammar = std::move(grammar);
@@ -170,16 +174,17 @@ class NemoSession final : public ffi::SessionBackend {
     return Guard([&]() -> Events {
       auto start = Clock::now();
       model_.Select(s.index);
+      model_.SetAblate(s.request.ablate);
       // The compact path needs one unpenalized min-p filter for every row.
       // Constrained sampled requests need full exact logits before filtering.
       Race race{};
-      if (!s.grammar && o.temperature>0 && o.top_k==0 && o.top_p==1 && o.min_p>0 && !o.Penalized() && !r.phases.HasSampling()) {
+      if (!s.grammar && o.temperature>0 && o.top_k==0 && o.top_p==1 && o.min_p>0 && !o.Penalized() && !s.request.phases.HasSampling()) {
         // Round outward. The host repeats the exact min-p comparison.
         race = {o.temperature,o.temperature*(std::log(o.min_p)-1e-6),o.seed};
       }
-      race.screen=!r.top_logprobs && !r.phases.HasSampling() && (!o.HostDraw() || race.temperature>0);
+      race.screen=!s.request.top_logprobs && !s.request.phases.HasSampling() && (!o.HostDraw() || race.temperature>0);
       model_.SetRace(race);
-      s.cursor = cache_.Open(s.cache,r,s.images);
+      s.cursor = cache_.Open(s.cache,s.request,s.images);
       s.progress.cached_tokens = s.cursor;
       if (s.cursor) s.progress.restore_seconds = Seconds(start);
       s.id = id;
@@ -547,7 +552,7 @@ template<class Network> class NemoEngine final : public ffi::EngineBackend {
         })),
         network_(cfg.checkpoint,context_,cfg.vision) {}
   ffi::EngineInfo Info() const override {
-    return {kVocab,context_,kPrefillGrid,2,72,kWidth,false,false,network_.HasVision()};
+    return {kVocab,context_,kPrefillGrid,2,72,kWidth,false,network_.AblateRequestMode(),network_.HasVision()};
   }
   std::unique_ptr<ffi::SessionBackend> CreateSession(const ffi::SessionConfig& cfg) override {
     if (created_) throw ffi::Failure(CRUCIBLE_E_BUSY,"reload the engine before creating another session");

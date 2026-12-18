@@ -109,7 +109,9 @@ std::string NemoReady(const EngineInfo& info, const SessionInfo& session) {
   return R"({"event":"ready","protocol":"batch-v1","family":"nemochonk",)" + model +
          R"(,"context":)" + context + R"(,"streams":)" + std::to_string(session.slots) + R"(,"slot_contexts":[)" + contexts +
          R"(],"prefill_rows":)" + rows + R"(,"ping":true,"cache_tail":false,"has_vision":)" +
-         (info.has_vision ? "true," : "false,") + R"("constraint":1,)" + features +
+         (info.has_vision ? "true," : "false,") +
+         (info.ablate_request ? R"("ablate_request":1,)" : "") +
+         R"("constraint":1,)" + features +
          R"(,"line_bytes":)" + std::to_string(ServeLineBytes(info.context)) +
          R"(,"model":{"arch":"nemochonk",)" + model + R"(,"hidden":)" + std::to_string(info.hidden) + "}}";
 }
@@ -208,6 +210,12 @@ OpenRequest ParseRequest(std::string_view json, const EngineInfo& info) {
     else if (k == "mtp_prefix") draft.mtp_prefix = RequestInt(s);
     else if (k == "draft_adapt" || k == "draft_detail") {
       if (RequestInt(s) != 0) throw std::runtime_error("NemoChonk supports only " + k + " 0");
+    } else if (k == "ablate") {
+      const int v = RequestInt(s);
+      if (v != 0 && v != 1) throw std::runtime_error("ablate must be 0 or 1");
+      if (v == 1 && !info.ablate_request)
+        throw std::runtime_error("ablate needs an engine started with CRUCIBLE_ABLATE_MODE=request");
+      r.ablate = (v == 1);
     } else if (k == "top_logprobs") r.top_logprobs = RequestInt(s);
     else if (k == "constraint") r.constraint = ParseConstraintSpec(s);
     else if (k == "constraint_from") {

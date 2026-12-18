@@ -1,6 +1,7 @@
 // hipcc -std=c++20 -O3 --offload-arch=gfx1151 -I. tests/nemochonk/kernel_gdp.hip -o kernel_gdp
 // ./kernel_gdp [--bench]
 #include "kernel_gdp_ref.h"
+#include "../../engine/model/nemochonk/ablation.h"
 #include "../../engine/model/nemochonk/kernels/gdp.h"
 #include "../../bench/nemochonk_kernels/gdp.h"
 
@@ -546,6 +547,95 @@ void benchmark(hipStream_t stream) {
 
 }  // namespace
 
+void wide_ablate(hipStream_t stream) {
+  r::Random rand;
+  constexpr int rows = 4;
+  constexpr int rank = 3;
+  // Build deterministic orthonormal [3, 3072] basis.
+  std::vector<double> basis_d(size_t(rank) * crucible::nemochonk::kWidth);
+  std::mt19937 rng(2026);
+  std::normal_distribution<double> nd(0.0, 1.0);
+  for (int k_idx = 0; k_idx < rank; ++k_idx) {
+    for (int d = 0; d < crucible::nemochonk::kWidth; ++d) basis_d[size_t(k_idx) * crucible::nemochonk::kWidth + d] = nd(rng);
+    for (int p = 0; p < k_idx; ++p) {
+      double dot = 0.0;
+      for (int d = 0; d < crucible::nemochonk::kWidth; ++d)
+        dot += basis_d[size_t(k_idx) * crucible::nemochonk::kWidth + d] * basis_d[size_t(p) * crucible::nemochonk::kWidth + d];
+      for (int d = 0; d < crucible::nemochonk::kWidth; ++d)
+        basis_d[size_t(k_idx) * crucible::nemochonk::kWidth + d] -= dot * basis_d[size_t(p) * crucible::nemochonk::kWidth + d];
+    }
+    double norm = 0.0;
+    for (int d = 0; d < crucible::nemochonk::kWidth; ++d) {
+      const double v = basis_d[size_t(k_idx) * crucible::nemochonk::kWidth + d];
+      norm += v * v;
+    }
+    norm = std::sqrt(norm);
+    for (int d = 0; d < crucible::nemochonk::kWidth; ++d)
+      basis_d[size_t(k_idx) * crucible::nemochonk::kWidth + d] /= norm;
+  }
+  std::vector<float> basis(basis_d.size());
+  for (size_t i = 0; i < basis.size(); ++i) basis[i] = static_cast<float>(basis_d[i]);
+  Device<float> d_basis(basis);
+
+  // 1. Standalone LaunchNemoAblateInplace vs AblateNemoBatchCpu: 0-ULP bit-exact (mixed stock_mask + extra).
+  for (bool extra : {false, true}) {
+    r::WideFixture x(rows);
+    rand.init(x);
+    std::vector<float> cpu_u = x.update;
+    if (extra) {
+      for (size_t i = 0; i < cpu_u.size(); ++i) cpu_u[i] += x.extra[i];
+    }
+    const float s_vals[4] = {1.15f, 0.90f, 1.25f, 0.f};
+    const uint64_t stock_mask = 0b0101ull;  // rows 0, 2 stock; rows 1, 3 ablated
+    crucible::nemochonk::AblateNemoBatchCpu(cpu_u.data(), rows, basis.data(), s_vals, rank, stock_mask);
+
+    Device<float> d_u(x.update), d_e(x.extra);
+    k::WideAblate abl{d_basis.p, {1.15f, 0.90f, 1.25f, 0.f}, rank, stock_mask};
+    check(k::LaunchNemoAblateInplace(stream, rows, d_u.p, extra ? d_e.p : nullptr, abl));
+    check(hipStreamSynchronize(stream));
+    compare("nemo_ablate_inplace", d_u.get(), cpu_u, true);
+  }
+
+  // 2. ApplyWide with Ablate=true vs ApplyWide with pre-ablated update: 0-ULP bit-exact (also tests s=0 identity!).
+  for (bool zero_strength : {false, true}) {
+    for (bool extra : {false, true}) {
+      r::WideFixture x_ref(rows);
+      rand.init(x_ref);
+      r::WideFixture x_gpu = x_ref;
+      const float s_vals[4] = {zero_strength ? 0.f : 1.15f, zero_strength ? 0.f : 1.15f,
+                               zero_strength ? 0.f : 1.15f, 0.f};
+      const uint64_t stock_mask = 0b1010ull;  // rows 1, 3 stock; rows 0, 2 ablated
+      // Pre-compute CPU ablated update in x_ref.update (with extra folded in).
+      if (extra) {
+        for (size_t i = 0; i < x_ref.update.size(); ++i) x_ref.update[i] += x_ref.extra[i];
+      }
+      if (!zero_strength) {
+        crucible::nemochonk::AblateNemoBatchCpu(x_ref.update.data(), rows, basis.data(), s_vals, rank, stock_mask);
+      }
+
+      WideGpu f_ref(x_ref), f_gpu(x_gpu);
+      Device<k::WideFactors> factors(1);
+      k::PrepareWide<<<1, 32, 0, stream>>>(f_ref.a().logits, f_ref.b().logits, f_ref.writer(false).logits,
+                                           f_ref.writer(false).retention, factors.p);
+      check(hipGetLastError());
+      check(hipStreamSynchronize(stream));
+      const auto vals = factors.get()[0];
+
+      // Reference: stock ApplyWide (Ablate=false) on pre-ablated update.
+      check(k::ApplyWide(stream, rows, f_ref.streams.p, f_ref.a(), f_ref.b(), f_ref.writer(false), vals));
+      // Candidate: fused ApplyWide (Ablate=true) on raw update (+ extra).
+      auto w_abl = f_gpu.writer(extra);
+      w_abl.ablate = {d_basis.p, {s_vals[0], s_vals[1], s_vals[2], 0.f}, rank, stock_mask};
+      check(k::ApplyWide(stream, rows, f_gpu.streams.p, f_gpu.a(), f_gpu.b(), w_abl, vals));
+      check(hipStreamSynchronize(stream));
+
+      compare("wide_ablate streams", f_gpu.streams.get(), f_ref.streams.get(), true);
+      compare("wide_ablate first", f_gpu.first.get(), f_ref.first.get(), true);
+      compare("wide_ablate second", f_gpu.second.get(), f_ref.second.get(), true);
+    }
+  }
+}
+
 int main(int argc, char** argv) {
   bool bench = argc == 2 && std::strcmp(argv[1], "--bench") == 0;
   if (argc > 1 && !bench) return 2;
@@ -560,6 +650,7 @@ int main(int argc, char** argv) {
     native_wide(stream);
     packed_wide(stream);
     wide_panels(stream);
+    wide_ablate(stream);
     std::printf("PASS GDP R=1..4, 32 windows, T=137 splits, wide reads: max_abs=%.9g bitwise_checks=%zu\n",
                 maximum, exact_values);
     if (bench) benchmark(stream);

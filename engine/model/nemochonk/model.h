@@ -49,6 +49,8 @@ class Model {
   virtual ~Model() = default;
   virtual void Configure(int, bool) {}
   virtual void Select(int) {}
+  virtual bool AblateRequestMode() const { return false; }
+  virtual void SetAblate(bool) {}
   // The scalar oracle and one-slot engine finish a window before the next
   // one starts. The GPU override packs all windows into one target pass.
   virtual void DecodeBatch(std::span<const DecodeRow> rows, const AcceptRows& accept) {

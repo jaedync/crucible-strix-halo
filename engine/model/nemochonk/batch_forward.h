@@ -5,19 +5,25 @@ namespace crucible::nemochonk {
 // passes must not leave any rows visible through the engine's logit API.
 class PassScope {
  public:
-  PassScope(const gpu::Pass*& active,int& rows,const gpu::Pass& pass) : active_(active),rows_(rows) {
+  PassScope(const gpu::Pass*& active,int& rows,const gpu::Pass& pass,
+            bool* ablate_active=nullptr,uint64_t* stock_mask=nullptr)
+      : active_(active),rows_(rows),ablate_active_(ablate_active),stock_mask_(stock_mask) {
     active_=&pass;
   }
   PassScope(const PassScope&)=delete;
   PassScope& operator=(const PassScope&)=delete;
   ~PassScope() {
     active_=nullptr;
+    if (ablate_active_) *ablate_active_=false;
+    if (stock_mask_) *stock_mask_=0;
     if (!committed_) rows_=0;
   }
   void Publish() { committed_=true; }
  private:
   const gpu::Pass*& active_;
   int& rows_;
+  bool* ablate_active_;
+  uint64_t* stock_mask_;
   bool committed_=false;
 };
 
@@ -268,7 +274,21 @@ inline void Network::DecodeBatch(std::span<const DecodeRow> rows,const AcceptRow
       p.Append(w.input[j],r.pos+j,s.race);
     }
   }
-  PassScope scope(pass_,logit_rows_,p);
+  PassScope scope(pass_,logit_rows_,p,&batch_ablate_active_,&batch_stock_mask_);
+  if (ablation_active_) {
+    if (!ablate_request_mode_) {
+      batch_ablate_active_ = true;
+      batch_stock_mask_ = 0;
+    } else {
+      std::vector<bool> row_ablate;
+      row_ablate.reserve(size_t(p.count));
+      for (size_t i=0;i<rows.size();++i) {
+        const bool on = slots_[rows[i].slot]->ablate;
+        for (int j=0;j<windows[i].count;++j) row_ablate.push_back(on);
+      }
+      batch_stock_mask_ = BuildBatchStockMask(row_ablate, batch_ablate_active_);
+    }
+  }
   Buffer::Upload(DevicePass(),&p,sizeof(p));
   Target({p.tokens,size_t(p.count)},0,p.count);
   for (size_t i=0;i<rows.size();++i) {

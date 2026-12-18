@@ -59,7 +59,7 @@ struct Mock {
   int loads = 0, opens = 0, closes = 0, settles = 0, prefills = 0, steps = 0;
   uint64_t generation = 0, stale_id = 0;
   int batches = 0, draft_depth = 3, extra_leaves = 0, full_pass_rows = 0;
-  bool omit_last = false, early_token = false;
+  bool omit_last = false, early_token = false, ablate_request = false;
 };
 // Each Rust integration test runs the plugin on a dedicated owner thread.
 thread_local Mock mock;
@@ -204,7 +204,9 @@ class Session final : public SessionBackend {
 
 class Engine final : public EngineBackend {
  public:
-  EngineInfo Info() const override { return {262144, mock.load.context, 16, 2, 72, 3072, false, false, mock.load.vision}; }
+  EngineInfo Info() const override {
+    return {262144, mock.load.context, 16, 2, 72, 3072, false, mock.ablate_request, mock.load.vision};
+  }
   std::unique_ptr<SessionBackend> CreateSession(const SessionConfig& config) override {
     mock.config = config;
     if (mock.create_failure) throw Failure(mock.create_failure, "no room\nfor \"KV\"");
@@ -218,8 +220,9 @@ struct Test {
   std::string first;
   std::vector<Object> lines;
   std::unique_ptr<ServeBackend> serve;
-  explicit Test(std::vector<std::string> args = {"--ctx", "64", "--streams", "1"}) {
+  explicit Test(std::vector<std::string> args = {"--ctx", "64", "--streams", "1"}, bool ablate_req = false) {
     mock = {};
+    mock.ablate_request = ablate_req;
     serve = StartServeBackend({"model", std::move(args)}, [&](auto line) {
       if (lines.empty()) first = line;
       lines.push_back(Fields(line));
@@ -715,6 +718,16 @@ int main() {
     const auto cc = Fields(t.lines[1].at("constraint"));
     CHECK(cc.at("tokens") == "1" && cc.at("refusals") == "1" && cc.at("cache_hit") == "1");
     t.Bad(R"({"op":"open","request_id":5,"request":{"ids":[7,8],"max_tokens":4,"constraint_from":1}})", "open", true);
+  }
+  // Verify per-request abliteration ready advertisement and open field validation.
+  {
+    Test t({"--ctx", "64", "--streams", "2"}, /*ablate_req=*/true);
+    CHECK(t.lines[0].at("ablate_request") == "1");
+    t.Send(R"({"op":"open","request_id":1,"request":{"ids":[7,8],"max_tokens":1,"ablate":0}})", "open");
+    CHECK(t.lines[0].at("event") == "\"opened\"" && !mock.active.at(1).request.ablate);
+    t.Send(R"({"op":"open","request_id":2,"request":{"ids":[7,8],"max_tokens":1,"ablate":1}})", "open");
+    CHECK(t.lines[0].at("event") == "\"opened\"" && mock.active.at(2).request.ablate);
+    t.Bad(R"({"op":"open","request_id":3,"request":{"ids":[7,8],"max_tokens":1,"ablate":2}})", "open", true);
   }
   std::puts("NemoChonk batch-v1 serve tests passed");
 }
