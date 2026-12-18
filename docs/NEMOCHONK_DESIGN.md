@@ -6,7 +6,7 @@ The default `gfx1151` path packs projections at load time.
 GDP inputs use Q4. Dense and shared FFNs and routed down projections use Q5.
 GDP outputs and DSA query, key, value and output projections use Q6.
 Each group of 32 weights shares a signed BF16 scale fitted by least squares.
-The router, index projections and full output head of the target use `Q8_G64`.
+The router, index projections and first 65,536 output IDs use `Q8_G64`. The other 196,608 output IDs use Q6 with 32 weights per scale.
 Both modes keep routed experts in native `MXFP4`. `CRUCIBLE_EXACT=1` keeps the original `MXFP8` and BF16 projections.
 
 Sources: [Mistral's inference code](https://github.com/mistral/Mistral5-NemoChonk-Preview/tree/16916ca8d880553d3fa46e40715654c1b6d2f2c3/vllm/models/mistral/mistral_large5/nvidia),
@@ -118,16 +118,30 @@ On rejection, the GPU commits the GDP snapshot at the last accepted input. The C
 The committed length limits KV visibility.
 
 The server uses MTP-3 by default. Use `--mtp-window 0` at startup or send `"spec": 0` in a request to disable it.
-MTP-3 sets an upper bound. In one slot, the draft stops when the two highest block scores differ by less than one.
-With multiple slots, each extra row can require ten more expert reads per layer.
-The default path requires leads of 2, 3 and 4 on successive proposals. A lead below 3 also ends the window.
-The verifier can process an ordinary input and three proposals beside a peer with only one input.
+MTP-3 sets an upper bound. In one slot, the second proposal requires a score lead of at least 2.
+The third requires a lead of at least 3 on both previous decisions.
+With multiple slots, the minimum leads are 2, 3 and 4. A lead below 3 ends the window.
+With six or more active requests, the default path skips MTP. It updates draft keys from committed target states.
+Speculation resumes when the batch shrinks. Exact mode keeps the requested MTP depth.
+
 The first 16,384 IDs use a Q4 draft head. Each remaining band of 32 IDs contributes one candidate.
-The draft selects that ID from the last committed target row and scores it with the Q8 head.
+The draft selects that ID from the last committed target row and scores it with the target weights.
 The target always verifies against the full vocabulary.
 For the vendor sampler, the target and draft use the same random key for each seed, absolute position and token ID.
 The target selects the largest `p_i / (-log U_i)` after filtering. Independent exponential clocks with rates `p_i` give each ID probability `p_i`.
 The verifier emits that draw even on a mismatch. The draft changes only the number of rows that the verifier can commit.
+
+## Prompt lookup
+
+Set `--lookup 7` to propose up to seven tokens from a matching suffix before MTP. The default is 0.
+The HTTP scheduler enables lookup on speculative requests. The native protocol also accepts lookup without MTP.
+The index covers the complete prompt and committed output. It checks token IDs after a hash match.
+The default minimum is eight IDs. The longest match wins, up to 32 IDs. A tie uses the latest match.
+A miss falls back to the configured draft policy.
+
+Each request can use at most `floor(32 / active) - 1` proposals. The pass also respects the remaining output limit.
+The target samples each row with the original request settings. The first mismatch ends the span.
+Only accepted inputs advance the recurrent state. Rejected rows stay outside the next attention prefix and the visible logits.
 
 ## Concurrent decode
 
@@ -192,16 +206,21 @@ For one stream with capacity C, reserve these bytes:
 | Eight target KV and index caches | 8 × (512 + 16 + 128 + 4) × C |
 | MTP KV and index | (1024 + 128 + 4) × C |
 | Reusable DSA workspace | 262,144 + 4 × C |
-| Fixed allowance for staging, GDP and working buffers | 268,435,456 |
+| Fixed allowance for staging, GDP and working buffers | 922,746,880 |
 | Host snapshot prefix cache (default `--conversation-cache-mib 2048`) | 2,147,483,648 |
 
-Each GDP state uses `4*(24*64*128 + 3*(3072+9216+4608)) = 989184` bytes. Two banks of 32 use 63,307,776 bytes.
-At `C = 1,048,576`, the resident base is 66,966,697,216 bytes (`--conversation-cache-mib 0`), and the default admission total with the 2,048 MiB host cache is 69,114,180,864 bytes. With 8 GiB for the host, 23.63 GiB remain on 96 GiB and 55.63 GiB on 128 GiB (25.63 GiB and 57.63 GiB with `--conversation-cache-mib 0`).
-For N streams with N > 1, add these allowances to the one-stream reservation:
+Each live GDP bank uses 31,653,888 bytes. Eight rollback positions use 212.625 MiB per slot, including the shared history rows.
+The single-slot GPU path uses up to 4,096 rows per prompt pass. The exact path uses 256.
 
-- `(N - 1) × (6440 × C bytes + 160 MiB)` for the other caches, live banks, verification states and prior logits.
+For N slots, add these allowances to the base:
+
+- `(N - 1) × (6440 × C bytes + 272 MiB)` for the other caches, live banks, verification states and prior logits.
 - 64 MiB for shared buffers.
-- 32 MiB per slot if resume is on.
+- `N × (64 × C bytes + 1 MiB)` for suffix indexes.
+- 32 MiB per slot if N exceeds one and resume is on.
+
+At 1,048,576 positions in one slot, the total is 67,756,274,944 bytes before the host cache and reserve.
+The default host cache increases this to 69,903,758,592 bytes.
 
 The host cache has one budget for all slots. Admission checks both host and device memory before it allocates the extra slots.
 These are reservations, not measured free memory.
@@ -234,6 +253,11 @@ Thus the 1e-5 check applies to the specified operations and fixtures, not to eve
 For a real checkpoint, build the optional `nemochonk_rollback_gpu` target. Run `build/bin/nemochonk_rollback_gpu MODEL_DIR` in each exactness mode.
 This test compares all 262,144 FP32 logits on each of 48 steps with plain decoding, at draft depths one through three.
 It uses greedy and seeded sampling. It also checks that the C ABI refuses access to rejected rows.
+
+Build `nemochonk_lookup_gpu` to test file edits. Run `build/bin/nemochonk_lookup_gpu MODEL_DIR` in each mode.
+The test compares full FP32 rows against serial AR at temperatures 0, 0.7 and 1.
+Run `build/bin/nemochonk_kld_gpu MODEL_DIR` for the original 162 rows and the separate held-out gate.
+Use `--original` during tuning. Reserve the held-out prompts for the final evaluation.
 
 Run `build/bin/nemochonk_rollback_gpu MODEL_DIR --batch` to compare independent one-, four- and eight-slot engines.
 The test rotates the order of the requests and mixes draft depths, limits and sampling policies.
