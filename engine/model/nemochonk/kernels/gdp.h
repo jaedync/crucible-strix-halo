@@ -595,15 +595,24 @@ namespace gdp_detail {
 constexpr int kScanTile=8;
 static __global__ void __launch_bounds__(512) FusedScan(int rows, GdpWeights w, GdpRows io, GdpState state) {
   constexpr int channels=kGdpChannels/kGdpHeads, width=kKey*(1+kSteps), tile=kScanTile;
-  constexpr int threads=512, step=threads/kValue, parts=32/step, dims=4*parts;
+  constexpr int threads=512, step=8, values=2, parts=32/step, dims=4*parts;
   constexpr int gateWave=(channels-width)/32+1;
   static_assert(width==threads && parts==4 && tile*4==32);
-  __shared__ Head heads[tile];
-  const int h=blockIdx.x, tid=threadIdx.x, lane=tid%32, wave=tid/32, v0=tid/step, keyLane=tid%step;
-  float matrix[dims];
-  float* src=state.matrix+(h*kValue+v0)*kKey+keyLane;
+  alignas(16) __shared__ Head heads[tile];
+  const int h=blockIdx.x, tid=threadIdx.x, lane=tid%32, wave=tid/32;
+  // The first eight waves keep two value rows per eight lanes. Each
+  // group reads a key only once for both rows. A lane owns four adjacent
+  // columns of each 32-column stripe, one 128-bit LDS read per stripe.
+  const int v0=tid/step*values, keyLane=tid%step;
+  const auto column=[&](int i) { return keyLane*parts+(i/parts)*32+i%parts; };
+  float matrix[values][dims];
+  float* src=state.matrix+h*kValue*kKey;
+  if (v0<kValue) {
 #pragma unroll
-  for (int i=0;i<dims;++i) matrix[i]=src[i*step];
+    for (int v=0;v<values;++v)
+#pragma unroll
+      for (int i=0;i<dims;++i) matrix[v][i]=src[(v0+v)*kKey+column(i)];
+  }
   // Every lane filters one Q or K channel. Waves 0..5 also filter V.
   // Wave 6 computes decay and beta. Waves 7..14 gate the eight results.
   const int qk=tid<kKey ? h*kKey+tid : kQ+h*kSteps*kKey+tid-kKey;
@@ -666,34 +675,40 @@ static __global__ void __launch_bounds__(512) FusedScan(int rows, GdpWeights w, 
     __syncthreads();
     // Overlap global reads for the next tile with the ordered recurrence.
     if (t+tile<rows) z=load(t+tile);
-#pragma unroll 2
-    for (int n=0;n<tile;++n) {
-      const Head& head=heads[n];
+    if (v0<kValue) {
+#pragma unroll 1
+      for (int n=0;n<tile;++n) {
+        const Head& head=heads[n];
 #pragma unroll
-      for (int i=0;i<dims;++i) matrix[i]*=head.alpha;
+        for (int v=0;v<values;++v)
 #pragma unroll
-      for (int j=0;j<4;++j) {
-        float key[dims], x[parts]={};
+          for (int i=0;i<dims;++i) matrix[v][i]*=head.alpha;
 #pragma unroll
-        for (int i=0;i<dims;++i) key[i]=head.qk[(j+1)%4][keyLane+i*step];
-        // Eight lanes own one value. Each lane holds logical lanes
-        // l, l+8, l+16, l+24 from scan(). Execute XOR 1, 2, 4 via DPP,
-        // then XOR 8 and 16 locally, with the original FMA order.
+        for (int j=0;j<4;++j) {
+          float key[dims];
 #pragma unroll
-        for (int p=0;p<parts;++p) {
+          for (int i=0;i<dims;++i) key[i]=head.qk[(j+1)%4][column(i)];
 #pragma unroll
-          for (int i=0;i<4;++i) x[p]=fmaf(matrix[i*parts+p],key[i*parts+p],x[p]);
-          x[p]+=row_peer<1>(x[p]);
-          x[p]+=row_peer<2>(x[p]);
-          x[p]+=row_peer<4>(x[p]);
-        }
-        float dot=(x[0]+x[1])+(x[2]+x[3]);
-        if (j==3) {
-          if (!keyLane) heads[n].readout[v0]=dot;
-        } else {
-          const float delta=(head.v[j*kValue+v0]-dot)*head.beta[j];
+          for (int v=0;v<values;++v) {
+            // Keep scan()'s four FMAs per logical lane. XOR 1 and 2
+            // are local. Physical XOR 1, 2 and 4 do logical XOR 4, 8 and 16.
+            float x[parts]={};
 #pragma unroll
-          for (int i=0;i<dims;++i) matrix[i]=fmaf(delta,key[i],matrix[i]);
+            for (int p=0;p<parts;++p)
+#pragma unroll
+              for (int i=0;i<4;++i) x[p]=fmaf(matrix[v][i*parts+p],key[i*parts+p],x[p]);
+            float dot=(x[0]+x[1])+(x[2]+x[3]);
+            dot+=row_peer<1>(dot);
+            dot+=row_peer<2>(dot);
+            dot+=row_peer<4>(dot);
+            if (j==3) {
+              if (!keyLane) heads[n].readout[v0+v]=dot;
+            } else {
+              const float delta=(head.v[j*kValue+v0+v]-dot)*head.beta[j];
+#pragma unroll
+              for (int i=0;i<dims;++i) matrix[v][i]=fmaf(delta,key[i],matrix[v][i]);
+            }
+          }
         }
       }
     }
@@ -708,8 +723,12 @@ static __global__ void __launch_bounds__(512) FusedScan(int rows, GdpWeights w, 
   }
   fq.save(state.history,qk);
   if (tid<channels-width) fv.save(state.history,value);
+  if (v0<kValue) {
 #pragma unroll
-  for (int i=0;i<dims;++i) src[i*step]=matrix[i];
+    for (int v=0;v<values;++v)
+#pragma unroll
+      for (int i=0;i<dims;++i) src[(v0+v)*kKey+column(i)]=matrix[v][i];
+  }
 }
 
 }  // namespace gdp_detail
