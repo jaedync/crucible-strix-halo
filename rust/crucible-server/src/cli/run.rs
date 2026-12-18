@@ -312,6 +312,9 @@ fn hy4_start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Family, Ear
             if args.get("lora").str().is_some() {
                 return Err(m.error("--lora is only supported for Flash-Next and Qwen4 MoE checkpoints"));
             }
+            if args.str("ablate").is_some() || args.str("ablate_mode").is_some() {
+                return Err(m.error("--ablate is not supported for DeepSeek-V4.1 checkpoints"));
+            }
             if let Some(dt @ ("q8" | "q8-q4_1")) = args.str("kv_cache_dtype").as_deref() {
                 return Err(m.error(&format!("--kv-cache-dtype {dt} is only supported for Qwen4 MoE and Flash-Next checkpoints")));
             }
@@ -333,6 +336,9 @@ fn hy4_start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Family, Ear
             if args.get("lora").str().is_some() {
                 return Err(m.error("--lora is only supported for Flash-Next and Qwen4 MoE checkpoints"));
             }
+            if args.str("ablate").is_some() || args.str("ablate_mode").is_some() {
+                return Err(m.error("--ablate is not supported for DeepSeek-V4.1 checkpoints"));
+            }
             if let Some(dt @ ("q8" | "q8-q4_1")) = args.str("kv_cache_dtype").as_deref() {
                 return Err(m.error(&format!("--kv-cache-dtype {dt} is only supported for Qwen4 MoE and Flash-Next checkpoints")));
             }
@@ -353,6 +359,9 @@ fn hy4_start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Family, Ear
             }
             if args.get("lora").str().is_some() {
                 return Err(m.error("--lora is only supported for Flash-Next and Qwen4 MoE checkpoints"));
+            }
+            if args.str("ablate").is_some() || args.str("ablate_mode").is_some() {
+                return Err(m.error("--ablate is not supported for DeepSeek-V4.1 checkpoints"));
             }
             if let Some(dt @ ("q8" | "q8-q4_1")) = args.str("kv_cache_dtype").as_deref() {
                 return Err(m.error(&format!("--kv-cache-dtype {dt} is only supported for Qwen4 MoE and Flash-Next checkpoints")));
@@ -379,6 +388,9 @@ fn hy4_start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Family, Ear
             }
             if args.get("lora").str().is_some() {
                 return Err(m.error("--lora is only supported for Flash-Next and Qwen4 MoE checkpoints"));
+            }
+            if args.str("ablate").is_some() || args.str("ablate_mode").is_some() {
+                return Err(m.error("--ablate is not supported for DeepSeek-V4.1 checkpoints"));
             }
             if let Some(dt @ ("q8" | "q8-q4_1")) = args.str("kv_cache_dtype").as_deref() {
                 return Err(m.error(&format!("--kv-cache-dtype {dt} is only supported for Qwen4 MoE and Flash-Next checkpoints")));
@@ -438,6 +450,9 @@ fn hy4_start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Family, Ear
     }
     if let Some(dt @ ("q8" | "q8-q4_1")) = args.str("kv_cache_dtype").as_deref() {
         return Err(m.error(&format!("--kv-cache-dtype {dt} is only supported for Qwen4 MoE and Flash-Next checkpoints")));
+    }
+    if args.str("ablate").is_some() || args.str("ablate_mode").is_some() {
+        return Err(m.error("--ablate is not supported for Hy4-flash checkpoints"));
     }
     let set = |d: &str| !args.get(d).is_none();
     let refused = [
@@ -626,6 +641,23 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
         if !(size > 0 && size <= DRAFT_BLOCKS_FILE_MAX) {
             return Err(m.error(&format!("--draft-blocks must be a file of 1 to {DRAFT_BLOCKS_FILE_MAX} bytes")));
         }
+    }
+    if let Some(ablate_raw) = args.str("ablate") {
+        let ablate = m.expanduser(&ablate_raw).map_err(Flow::Raise)?;
+        if ablate.is_empty() || ablate.len() > 4096 || ablate.chars().any(char::is_control) {
+            return Err(m.error("--ablate must be a valid file path"));
+        }
+        let ablate_fs = m.fs(&ablate);
+        if !ablate_fs.is_file() {
+            return Err(m.error(&format!("--ablate must be an existing file: {}", ablate_fs.display())));
+        }
+        args.set("ablate", Arg::Str(normalize_path(&ablate_fs.to_string_lossy())));
+    }
+    if args.str("ablate_mode").is_some()
+        && args.str("ablate").is_none()
+        && m.s.env("CRUCIBLE_ABLATE").is_none_or(|v| v.is_empty())
+    {
+        return Err(m.error("--ablate-mode requires --ablate PATH (or CRUCIBLE_ABLATE)"));
     }
     let conversation_cache_mib = args.int("conversation_cache_mib").unwrap_or(0);
     if let Some(dflash) = args.str("dflash") {
@@ -1060,6 +1092,28 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
     }
     if args.flag("moe_alpha_norm") {
         m.s.env_set("CRUCIBLE_MOE_ALPHA_NORM", "1");
+    }
+    if let Some(ablate) = args.str("ablate") {
+        m.s.env_set("CRUCIBLE_ABLATE", &ablate);
+        match args.str("ablate_mode").as_deref() {
+            Some("all") => {
+                m.s.env_pop("CRUCIBLE_ABLATE_MODE");
+            }
+            Some("request") | None => {
+                m.s.env_set("CRUCIBLE_ABLATE_MODE", "request");
+            }
+            _ => unreachable!("argparse enforces choices"),
+        }
+    } else if let Some(mode) = args.str("ablate_mode") {
+        match mode.as_str() {
+            "all" => {
+                m.s.env_pop("CRUCIBLE_ABLATE_MODE");
+            }
+            "request" => {
+                m.s.env_set("CRUCIBLE_ABLATE_MODE", "request");
+            }
+            _ => unreachable!("argparse enforces choices"),
+        }
     }
     // REPORT C #8: the first SIGTERM or SIGINT starts the stop; later ones are ignored.
     let old_handlers = m.s.install_stop().map_err(Flow::Raise)?;

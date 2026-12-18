@@ -9,6 +9,8 @@ std::unique_ptr<EngineBackend> LoadEngineBackend(const LoadConfig& cfg) {
     return std::make_unique<nemochonk::NemoEngine<nemochonk::Network>>(cfg);
   } catch (const nemochonk::NemoCapacityError& e) {
     throw Failure(CRUCIBLE_E_REFUSED,e.what());
+  } catch (const std::invalid_argument& e) {
+    throw Failure(CRUCIBLE_E_CONFIG, std::string("CRUCIBLE_ABLATE error: ") + e.what());
   }
 }
 }  // namespace crucible::ffi

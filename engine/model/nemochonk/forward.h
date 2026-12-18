@@ -1,4 +1,5 @@
 #pragma once
+#include "ablation.h"
 #include "model.h"
 #include "weights.h"
 #include "ops.h"
@@ -81,6 +82,7 @@ static_assert(kDsa*dsa_row_bytes(false) + dsa_row_bytes(true) == 6436);
 // and result buffers stay shared, even for independent prompt branches.
 struct SlotState {
   Buffer live{kBank}, anchor{kWidth*sizeof(float)};
+  bool ablate = false;
 #ifdef __HIPCC__
   Buffer saved{gpu::kSnapshots}, prompt, prior;
   std::array<gpu::Cache,kDsa+1> kv;
@@ -109,6 +111,7 @@ class Network final : public Model {
         cap_(capacity) {
     slots_[0]=std::make_unique<SlotState>(cap_);
     Select(0);
+    InitAblationArena();
 #ifdef __HIPCC__
     if (vision) vision_ws_.Init();
     if (!exact_) {
@@ -155,6 +158,8 @@ class Network final : public Model {
     Require(i>=0 && i<kMaxSlots && slots_[i],"invalid model slot");
     slot_=slots_[i].get();
   }
+  bool AblateRequestMode() const override { return ablation_active_ && ablate_request_mode_; }
+  void SetAblate(bool on) override { slot_->ablate = on; }
   int PassRows() const override { return exact_ ? kExactChunk : kChunk; }
   void Reset() override {
     slot_->live.Zero(kBank);
@@ -384,6 +389,7 @@ class Network final : public Model {
         case 'E': Mixture(l.experts,m,false,i>1 && kPattern[i-1]=='M'); break;
       }
 #ifndef __HIPCC__
+      ApplyCpuAblate(i, a_->update, m);
       Ops::Write(a_->streams,a_->update,l.write,l.retention,m,kWidth);
 #endif
     }
@@ -668,7 +674,7 @@ class Network final : public Model {
     kernels::WideWrite write{};
     if (i) {
       const auto& previous = plan_.layers[i-1];
-      write = {a_->update,kPattern[i-1]=='E' ? a_->routed : nullptr,previous.write,previous.retention};
+      write = {a_->update,kPattern[i-1]=='E' ? a_->routed : nullptr,previous.write,previous.retention,LayerAblate(i-1)};
     }
     kernels::WideRead second{};
     if (shortcut.read) second = {shortcut.read,shortcut.norm,a_->shortcut};
@@ -683,9 +689,17 @@ class Network final : public Model {
       else if (!pass_ && m>gpu::kMaxVerify)
         HIP_OK(kernels::ApplyWide(nullptr,m,a_->packed_streams,{r.read,r.norm,y},second,write,wide_[i-1]));
       else HIP_OK(kernels::ApplyWide(nullptr,m,a_->streams,{r.read,r.norm,y},second,write,wide_[i-1]));
-    } else if (!exact_ && !pass_ && m>gpu::kMaxVerify)
-      HIP_OK(kernels::LaunchWideResidual(nullptr,m,a_->packed_streams,{r.read,r.norm,y},second,write,true));
-    else HIP_OK(kernels::LaunchWideResidual(nullptr,m,a_->streams,{r.read,r.norm,y},second,write,true));
+    } else {
+      if (write.ablate.rank > 0) {
+        HIP_OK(kernels::LaunchNemoAblateInplace(nullptr, m, a_->update,
+                                                kPattern[i-1]=='E' ? a_->routed : nullptr, write.ablate));
+        write.extra = nullptr;
+        write.ablate = {};
+      }
+      if (!exact_ && !pass_ && m>gpu::kMaxVerify)
+        HIP_OK(kernels::LaunchWideResidual(nullptr,m,a_->packed_streams,{r.read,r.norm,y},second,write,true));
+      else HIP_OK(kernels::LaunchWideResidual(nullptr,m,a_->streams,{r.read,r.norm,y},second,write,true));
+    }
   }
 #else
   void Wide(float* y, WideWeights r, int m) {
@@ -957,15 +971,92 @@ class Network final : public Model {
     Ops::Add(a_->residual,a_->residual,a_->update,kWidth,false);
     Norm(a_->feedback,a_->residual,plan_.final_norm,1);
   }
+  struct LoadedAblation {
+    std::optional<NemoAblationSet> set;
+    bool request_mode = false;
+    std::string path;
+    LoadedAblation() { set = LoadNemoAblationFromEnv(request_mode, path); }
+  };
+  struct BlockAblate {
+    const float* basis = nullptr;
+    std::array<float, kNemoAblateMaxRank> strength{};
+    int rank = 0;
+  };
+  void InitAblationArena() {
+    if (!loaded_ablation_.set) return;
+    const NemoAblationSet& set = *loaded_ablation_.set;
+    std::vector<float> flat;
+    std::vector<size_t> offsets;
+    offsets.reserve(set.blocks.size());
+    for (const NemoBlockEdit& edit : set.blocks) {
+      offsets.push_back(flat.size());
+      flat.insert(flat.end(), edit.basis.begin(), edit.basis.end());
+    }
+    if (!flat.empty()) {
+      ablation_arena_.Allocate(flat.size() * sizeof(float));
+      Buffer::Upload(ablation_arena_.Data(), flat.data(), flat.size() * sizeof(float));
+      const float* base = reinterpret_cast<const float*>(ablation_arena_.Data());
+      for (size_t i = 0; i < set.blocks.size(); ++i) {
+        const NemoBlockEdit& edit = set.blocks[i];
+        BlockAblate& dst = block_ablate_[size_t(edit.block)];
+        dst.basis = base + offsets[i];
+        dst.strength = edit.strength;
+        dst.rank = edit.rank;
+      }
+      ablation_active_ = true;
+      ablate_request_mode_ = loaded_ablation_.request_mode;
+    }
+    loaded_ablation_.set.reset();
+  }
+#ifdef __HIPCC__
+  kernels::WideAblate LayerAblate(size_t layer_idx) const noexcept {
+    if (!ablation_active_) return {};
+    const int block = BlockOfLayer(layer_idx);
+    const BlockAblate& b = block_ablate_[size_t(block)];
+    if (b.rank <= 0) return {};
+    if (pass_) {
+      if (!batch_ablate_active_) return {};
+      kernels::WideAblate out;
+      out.basis = b.basis;
+      for (int k = 0; k < kNemoAblateMaxRank; ++k) out.strength[k] = b.strength[size_t(k)];
+      out.rank = b.rank;
+      out.stock_mask = batch_stock_mask_;
+      return out;
+    }
+    if (ablate_request_mode_ && !slot_->ablate) return {};
+    kernels::WideAblate out;
+    out.basis = b.basis;
+    for (int k = 0; k < kNemoAblateMaxRank; ++k) out.strength[k] = b.strength[size_t(k)];
+    out.rank = b.rank;
+    out.stock_mask = 0;
+    return out;
+  }
+#else
+  void ApplyCpuAblate(size_t layer_idx, float* y, int m) const noexcept {
+    if (!ablation_active_) return;
+    if (ablate_request_mode_ && !slot_->ablate) return;
+    const int block = BlockOfLayer(layer_idx);
+    const BlockAblate& b = block_ablate_[size_t(block)];
+    if (b.rank <= 0) return;
+    AblateNemoBatchCpu(y, m, b.basis, b.strength.data(), b.rank, 0);
+  }
+#endif
 #ifdef __HIPCC__
   const bool exact_ = NumericsExact();
 #else
   static constexpr bool exact_ = true;
 #endif
+  LoadedAblation loaded_ablation_;  // Validate CRUCIBLE_ABLATE fail-closed before reading checkpoint weights.
   Weights w_;
   const WeightPlan plan_;
   Buffer work_;
   Workspace* a_;
+  Buffer ablation_arena_;
+  std::array<BlockAblate, kNemoBlocks> block_ablate_{};
+  bool ablation_active_ = false;
+  bool ablate_request_mode_ = false;
+  bool batch_ablate_active_ = false;
+  uint64_t batch_stock_mask_ = 0;
   std::array<std::unique_ptr<SlotState>,kMaxSlots> slots_;
   SlotState* slot_=nullptr;
 #ifdef __HIPCC__

@@ -19,7 +19,7 @@ inline void Network::FinishDense(const DenseWeights& w,int m,size_t layer) {
   }
   gpu::ProjectWide<false>(a_->mid,{w.w2.q8,a_->update},nullptr,{},m,
       {a_->streams,{first.read,first.norm,last ? a_->hidden : a_->x},second,wide_[layer],&a_->gpu.output_done,
-       last ? nullptr : reinterpret_cast<uint16_t*>(a_->gpu.prepared)});
+       last ? nullptr : reinterpret_cast<uint16_t*>(a_->gpu.prepared),LayerAblate(layer)});
 }
 
 // A shortcut reads the same streams as GDP (or DSA), before the
@@ -100,7 +100,7 @@ template<int Bits> inline void Network::DecodeMixture(const ExpertWeights& w,int
     if (next.shortcut.read) second={next.shortcut.read,next.shortcut.norm,a_->shortcut};
     gpu::ProjectWide(packed ? a_->mid : shared,{w.shared.w2.q8,a_->update},a_->mixture,{w.up.q8,a_->routed},m,
                      {a_->streams,first,second,wide_[layer],&a_->gpu.output_done,
-                      reinterpret_cast<uint16_t*>(a_->gpu.prepared)});
+                      reinterpret_cast<uint16_t*>(a_->gpu.prepared),LayerAblate(layer)});
   }
 }
 

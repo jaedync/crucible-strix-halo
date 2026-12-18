@@ -8,7 +8,7 @@ constexpr int kFusedRows=16;
 // before computing its peak, exactly as InputKernel does. Attention also
 // needs the unprepared version for the indexer. The extra blocks prepare
 // the routed W1 result while the reader prepares the shared W1 input.
-template<bool Two,bool Extra>
+template<bool Two,bool Extra,bool Ablate=false>
 __global__ void __launch_bounds__(256) WideMx(float* streams,k::WideRead a,k::WideRead b,k::WideWrite w,
                                               k::WideFactors factors,float* mx,float* mid,int rows) {
   if (blockIdx.x>=unsigned(rows)) {
@@ -16,7 +16,7 @@ __global__ void __launch_bounds__(256) WideMx(float* streams,k::WideRead a,k::Wi
     mid[i]=k::format::Expand(k::linear::InputValue<false>(mid,i,true));
     return;
   }
-  k::gdp_detail::WideBody<Two,Extra,false>(streams,a,b,w,factors,[=](int r,float* y,size_t i,float value) {
+  k::gdp_detail::WideBody<Two,Extra,false,0,Ablate>(streams,a,b,w,factors,[=](int r,float* y,size_t i,float value) {
     if (r || mx!=y) y[i]=value;
     if (!r) mx[i]=k::format::Expand(k::linear::InputBits<false>(k::format::Bfloat(value),true));
   });
@@ -27,7 +27,8 @@ inline void WideDecode(float* streams,k::WideRead a,k::WideRead b,k::WideWrite w
   static_assert(kInner%256==0);
   const int blocks=rows+(mid ? rows*kTop*kInner/256 : 0);
   auto launch=[&]<bool Two,bool Extra>() {
-    WideMx<Two,Extra><<<blocks,256>>>(streams,a,b,w,factors,mx,mid,rows);
+    if (w.ablate.rank > 0) WideMx<Two,Extra,true><<<blocks,256>>>(streams,a,b,w,factors,mx,mid,rows);
+    else WideMx<Two,Extra,false><<<blocks,256>>>(streams,a,b,w,factors,mx,mid,rows);
   };
   if (b.output) {
     if (w.extra) launch.template operator()<true,true>();
@@ -284,13 +285,14 @@ struct WideFinish {
   k::WideFactors factors;
   unsigned* done;
   uint16_t* packed=nullptr;
+  k::WideAblate ablate{};
 };
 
 // Wide GDP consumes a packed projection input and raw decay/beta input.
 // Both come from the same BF16 boundary in the residual reader.
-template<bool Routed,bool Two>
+template<bool Routed,bool Two,bool Ablate=false>
 __global__ void __launch_bounds__(256) WideGdp(WideFinish finish,k::WideWrite w) {
-  k::gdp_detail::WideBody<Two,Routed,false>(finish.streams,finish.first,finish.second,w,finish.factors,
+  k::gdp_detail::WideBody<Two,Routed,false,0,Ablate>(finish.streams,finish.first,finish.second,w,finish.factors,
     [=](int r,float* y,size_t i,float v) {
       y[i]=v;
       if (!r && finish.packed) k::g64::StoreDecodeBits(finish.packed,i,k::format::Bfloat(v));
@@ -313,9 +315,15 @@ inline void ProjectWide(const float* x,Projection shared,const float* mixture,Pr
     }
     HIP_OK(hipGetLastError());
     if constexpr (!packed) finish.packed=nullptr;
-    const k::WideWrite w{shared.y,up.y,nullptr,nullptr};
-    if (finish.second.output) WideGdp<Routed,true><<<rows,256>>>(finish,w);
-    else WideGdp<Routed,false><<<rows,256>>>(finish,w);
+    const k::WideWrite w{shared.y,up.y,nullptr,nullptr,finish.ablate};
+    const bool abl = finish.ablate.rank > 0;
+    if (finish.second.output) {
+      if (abl) WideGdp<Routed,true,true><<<rows,256>>>(finish,w);
+      else WideGdp<Routed,true,false><<<rows,256>>>(finish,w);
+    } else {
+      if (abl) WideGdp<Routed,false,true><<<rows,256>>>(finish,w);
+      else WideGdp<Routed,false,false><<<rows,256>>>(finish,w);
+    }
   });
 }
 }  // namespace crucible::nemochonk::gpu
