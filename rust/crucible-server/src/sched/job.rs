@@ -5,7 +5,7 @@ use super::payload::{Payload, Prompt};
 use super::sync::{lock, BoundedQueue, Event};
 use crate::error::Res;
 use crucible_chat::{Dict, Value};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 /// The pixel files of one image request (server/pixel_files.py PixelFiles). remove() is idempotent.
@@ -32,6 +32,8 @@ pub struct SchedJob {
     pub tool_seqs: Option<(Vec<i64>, Vec<i64>)>,
     pub tool_match: Mutex<usize>,
     session_key: AtomicU64,
+    /// Nonzero only for a warm estimate that can be corrected once at open.
+    pub(super) pd_threshold: AtomicUsize,
 }
 
 /// Options of a new job (the dataclass fields that a caller sets).
@@ -83,6 +85,7 @@ impl SchedJob {
             tool_seqs: parts.tool_seqs,
             tool_match: Mutex::new(0),
             session_key: AtomicU64::new(0),
+            pd_threshold: AtomicUsize::new(0),
         });
         if let Some(first) = &job.after {
             *lock(&first.successor) = Some(Arc::downgrade(&job));

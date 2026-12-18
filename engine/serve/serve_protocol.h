@@ -40,6 +40,7 @@ struct ServeRequest : DecodePolicy, sampling::Phases {
   std::vector<ImageInput> images;
   // 1: the done event adds per-token draft counters (serve --draft-stats).
   int draft_detail = 0;
+  std::string pd_ticket;
   // W1: the request's tenant key, 64 hex characters on the line; no field is the local tenant. Every cache,
   // slot and disk match stays inside it. Never logged.
   StateTenant tenant = kLocalTenant;
@@ -205,6 +206,10 @@ inline ServeRequest ParseServeRequest(const std::string& line, int ctx, const De
     // A tenant that is not one JSON string (another type, or a second tenant field) is a bad tenant: the empty value
     // fails ParseTenantHex below, so only this request is refused, with the fixed message.
     else if (key == "rope") rope_word = scanner.Str();
+    else if (key == "pd_ticket") {
+      request.pd_ticket = scanner.Str();
+      if (!ParseTenantHex(request.pd_ticket)) throw std::runtime_error("invalid PD ticket");
+    }
     else if (key == "tenant") tenant = !tenant && scanner.Peek('"') ? scanner.Str() : (scanner.Skip(), std::string());
     else throw std::runtime_error("unknown request field; check the serve protocol documentation");
     scanner.Separator('}');

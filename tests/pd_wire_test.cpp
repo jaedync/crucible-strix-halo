@@ -1,0 +1,301 @@
+#include "pd_loopback.h"
+#include <cassert>
+#include <future>
+#include <iostream>
+using namespace crucible::pd::wire;
+using Buffer = std::vector<char>;
+static WireBytes Split(Buffer &data, size_t stride) {
+  WireBytes out;
+  for (size_t i = 0; i < data.size(); i += stride)
+    out.emplace_back(data.data() + i, std::min(stride, data.size() - i));
+  return out;
+}
+struct Blob {
+  Buffer rest, kv, tail;
+  explicit Blob(size_t n, char c) : rest(n, c), kv(n, c + 1), tail(n, c + 2) {}
+  Snapshot View(size_t stride) {
+    return {Split(rest, stride),
+            {Split(kv, stride), Split(tail, stride)},
+            {},
+            {'h', 'i'}};
+  }
+  bool operator==(const Blob &) const = default;
+};
+template <class F> bool Fails(F fn) {
+  try {
+    fn();
+  } catch (const std::exception &) {
+    return true;
+  }
+  return false;
+}
+// Send through real sockets so EOF, length bounds and authentication all
+// exercise the same decoder as a network transfer.
+static void TestTransportFraming(const Config& config) {
+  for (int cut : {0, 3, 15, 36, 38, 39, -1}) {
+    detail::Link tx(config), rx(config);
+    int sockets[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, sockets) == 0);
+    tx.fd[0] = sockets[0];
+    rx.fd[0] = sockets[1];
+    rx.secret = tx.secret = config.key;
+    detail::Buffer payload{1, 2, 3};
+    if (cut == 39) {
+      tx.Put(8, payload);
+      assert(rx.Get(8, payload.size()) == payload);
+      tx.Put(8, payload);
+      assert(Fails([&] { rx.Get(8, payload.size() - 1); }));
+      continue;
+    }
+    detail::Buffer frame;
+    detail::Write32(frame, payload.size());
+    auto tag = detail::Mac(config.key, 8, payload);
+    frame.insert(frame.end(), tag.begin(), tag.end());
+    frame.insert(frame.end(), payload.begin(), payload.end());
+    if (cut < 0) {
+      frame[4] ^= 1;  // A complete frame with a corrupt authentication tag.
+      tx.IO(0, frame.data(), frame.size(), true);
+    } else {
+      tx.IO(0, frame.data(), cut, true);
+    }
+    assert(shutdown(tx.fd[0], SHUT_WR) == 0);
+    assert(Fails([&] { rx.Get(8, payload.size()); }));
+  }
+}
+
+static void TestHmacAuthentication(const Config& config) {
+  detail::Link tx(config), rx(config);
+  int sockets[2];
+  assert(socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, sockets) == 0);
+  tx.fd[0] = sockets[0];
+  rx.fd[0] = sockets[1];
+  tx.secret = rx.secret = config.key;
+  detail::Buffer payload{1, 2, 3}, frame;
+  detail::Write32(frame, payload.size());
+  auto tag = detail::Mac(tx.secret, 8, payload);
+  frame.insert(frame.end(), tag.begin(), tag.end());
+  frame.insert(frame.end(), payload.begin(), payload.end());
+  tx.IO(0, frame.data(), frame.size(), true);
+  assert(rx.Get(8, payload.size()) == payload);
+  frame.back() ^= 1;
+  tx.IO(0, frame.data(), frame.size(), true);
+  assert(Fails([&] { rx.Get(8, payload.size()); }));
+  rx.secret[0] ^= 1;
+  tx.Put(8, payload);
+  assert(Fails([&] { rx.Get(8, payload.size()); }));
+
+  // Replay the producer nonce and a proof valid for a previous receiver
+  // challenge. Reject on the first rail, before accepting a secondary.
+  Hash nonce{1}, previous{2}, fresh{};
+  detail::Buffer context{'P', 'D', 'W', '3'};
+  for (const auto& n : {nonce, previous}) context.insert(context.end(), n.begin(), n.end());
+  auto old = detail::Mac(detail::Mac(config.key, 0, context), 2, {});
+  tx.IO(0, nonce.data(), nonce.size(), true);
+  tx.IO(0, old.data(), old.size(), true);
+  try {
+    rx.Authenticate(false);
+    assert(false);
+  } catch (const std::runtime_error& err) {
+    assert(std::string_view(err.what()) == "PD authentication or payload mismatch");
+  }
+  tx.IO(0, fresh.data(), fresh.size(), false);
+  assert(fresh != previous);
+}
+
+int main(int argc, char **) {
+  size_t n = argc > 1 ? ((256ull << 20) / 3) : ((2ull << 20) + 253);
+  Config a{{"127.0.0.1", "127.0.0.5"},
+           {"127.0.0.2", "127.0.0.6"},
+           1,
+           {1},
+           5000};
+  TestTransportFraming(a);
+  TestHmacAuthentication(a);
+  Config b = a;
+  std::swap(b.bind, b.peer);
+  Blob source(n, 5), dest(n, 0), old(n, 0);
+  auto src = source.View(90003), dst = dest.View(133173),
+       base = old.View(234531);
+  auto listener = ListenForTest<Listener>(b);
+  a.port = b.port;
+  auto run = [&](int reused, bool reject = false) {
+    auto rx = std::async(std::launch::async, [&] {
+      return listener->Receive(
+          [&](const std::string &id, const std::vector<char> &header) {
+            assert(header == src.header && id == "test");
+            return dst;
+          },
+          &base,
+          [&](const Stats &st) {
+            if (reject)
+              throw std::runtime_error("blocked commit");
+            assert(st.reused_blocks == size_t(reused) && source == dest);
+          });
+    });
+    if (reused < 0) {
+      assert(Fails([&] { Send(a, "test", src); }));
+      assert(Fails([&] { rx.get(); }));
+      return;
+    }
+    Stats s = Send(a, "test", src), r = rx.get();
+    assert(s.hashes == r.hashes && s.rail_bytes == r.rail_bytes);
+    assert(s.wire_bytes == s.bytes - n * reused &&
+           s.reused_blocks == size_t(reused));
+    assert(s.rail_bytes[0] > 0 && s.rail_bytes[1] > 0 && source == dest);
+    std::cout << "reuse=" << reused << " bytes=" << s.wire_bytes
+              << " wire_ms=" << r.wire_ms << " elapsed_ms=" << r.elapsed_ms
+              << " ack_ms=" << s.elapsed_ms << std::endl;
+    std::copy(dest.kv.begin(), dest.kv.end(), old.kv.begin());
+    std::copy(dest.tail.begin(), dest.tail.end(), old.tail.begin());
+    base.hashes = r.hashes;
+  };
+  base.blocks.clear();
+  run(0);
+  base.blocks = old.View(234531).blocks;
+  source.rest[0] = 9;
+  source.tail[n - 1] = 42;
+  run(1);
+  run(2);
+  if (argc > 1) {
+    base.blocks.clear();
+    base.hashes.clear();
+    run(0);
+    return 0;
+  }
+  // A wrong first prediction and a subsequent unpredicted hit exercise
+  // overwrite and deferred reuse after draining the workers.
+  base.predicted_blocks = 1;
+  ++source.kv[17];
+  run(1);
+  run(2);
+  base.predicted_blocks = 0;
+  run(2);
+  base.predicted_blocks = SIZE_MAX;
+  old.kv[0] ^= 1;
+  run(-1);
+  old.kv[0] ^= 1;
+  run(-1, true);
+  a.key[0] = 3;
+  run(-1);
+  a.key[0] = 1;
+  run(2);
+  // A geometry mismatch or modified header aborts the handoff, never a partial
+  // commit.
+  dst.blocks.pop_back();
+  run(-1);
+  dst = dest.View(73113);
+  run(2);
+  // Authenticated peer with a damaged stream, abruptly closed second link,
+  // or receiver cancellation during transfer. Exercise real receive and
+  // verification pipeline. No staged snapshot may be published.
+  for (int failure = 0; failure < 3; ++failure) {
+    Config sender = a, receiver = b;
+    std::atomic<bool> cancelled{false}, published{false};
+    receiver.cancel = &cancelled;
+    auto rx = ListenForTest<Listener>(receiver);
+    sender.port = receiver.port;
+    Buffer target((2 << 20) + 111);
+    auto result = std::async(std::launch::async, [&] {
+      return Fails([&] {
+        rx->Receive(
+            [&](auto &, auto &) {
+              return Snapshot{Split(target, 14253), {}, {}, {}};
+            },
+            nullptr, [&](auto &) { published = true; });
+      });
+    });
+    {
+      detail::Link tx(sender);
+      tx.Connect(0);
+      tx.Connect(1);
+      tx.Authenticate(true);
+      detail::Buffer header{0, 0, 0, 1, 'a'};
+      tx.Put(8, header);
+      detail::Buffer geom;
+      detail::Write32(geom, 0);
+      detail::Write32(geom, target.size());
+      tx.Put(5, geom);
+      auto decision = tx.Get(6, 1);
+      assert(decision == detail::Buffer{0});
+      Buffer payload(1 << 20, 'x');
+      tx.IO(0, payload.data(), payload.size(), true);
+      if (failure == 0) {
+        tx.IO(1, payload.data(), payload.size(), true);
+        tx.IO(0, payload.data(), 111, true);
+        detail::Buffer corrupt(32, 0);
+        tx.Put(9, corrupt);
+      } else if (failure == 2) {
+        cancelled = true;
+        assert(result.wait_for(std::chrono::milliseconds(500)) ==
+               std::future_status::ready);
+      }
+    }
+    assert(result.get() && !published);
+  }
+  // A stalled peer must not own the listener for the payload timeout.
+  // Cover both a silent primary and a valid primary missing its second rail.
+  for (bool primary_ok : {false, true}) {
+    auto result = std::async(std::launch::async, [&] {
+      return Fails([&] { listener->Receive({}); });
+    });
+    detail::Link orphan(a);
+    orphan.Connect(0);
+    if (primary_ok) {
+      Hash local{1}, remote{};
+      orphan.IO(0, local.data(), 32, true);
+      orphan.IO(0, remote.data(), 32, false);
+      detail::Buffer ctx{'P', 'D', 'W', '3'};
+      for (const auto &n : {local, remote})
+        ctx.insert(ctx.end(), n.begin(), n.end());
+      auto session = detail::Mac(a.key, 0, ctx);
+      auto tag = detail::Mac(session, 2, {});
+      orphan.IO(0, tag.data(), 32, true);
+      orphan.IO(0, tag.data(), 32, false);
+      detail::Verify(tag, detail::Mac(session, 1, {}));
+    }
+    if (result.wait_for(std::chrono::milliseconds(1200)) !=
+        std::future_status::ready)
+      throw std::runtime_error("unbounded handshake");
+    assert(result.get());
+  }
+  // An earlier secondary has the expected IP but the wrong nonce. The
+  // legitimate pair still completes on the same listener.
+  {
+    detail::Link stale(a);
+    stale.Connect(1);
+    Hash wrong{99};
+    stale.IO(1, wrong.data(), 32, true);
+    run(2);
+  }
+  // A cancellable service can idle past both its data and handshake limits.
+  {
+    std::atomic<bool> cancelled{false};
+    Config idle = b;
+    idle.timeout_ms = 100;
+    idle.cancel = &cancelled;
+    auto service = ListenForTest<Listener>(idle);
+    auto result = std::async(std::launch::async, [&] {
+      return service->Receive([&](auto &, auto &) { return dst; });
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(600));
+    Config client = a;
+    client.port = idle.port;
+    auto stats = Send(client, "idle", src);
+    assert(stats.bytes == result.get().bytes && source == dest);
+  }
+  Config timed = b;
+  timed.timeout_ms = 50;
+  auto slow = ListenForTest<Listener>(timed);
+  assert(Fails([&] { slow->Receive({}); }));
+  std::atomic<bool> stop{false};
+  timed.timeout_ms = 5000;
+  timed.cancel = &stop;
+  auto interrupted = ListenForTest<Listener>(timed);
+  auto job = std::async(std::launch::async, [&] {
+    return Fails([&] { interrupted->Receive({}); });
+  });
+  std::this_thread::sleep_for(std::chrono::milliseconds(25));
+  stop = true;
+  assert(job.wait_for(std::chrono::seconds(1)) == std::future_status::ready &&
+         job.get());
+}

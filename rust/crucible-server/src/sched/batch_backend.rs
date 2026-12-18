@@ -433,7 +433,7 @@ impl BatchedEngineBackend {
         options: BatchOptions,
         custom_link: Option<Box<dyn FnOnce(&[String], &Environ, Arc<Shared>) -> SchedResult<Arc<dyn EngineLink>>>>,
     ) -> SchedResult<Arc<BatchedEngineBackend>> {
-        let plan = plan(&options)?;
+        let mut plan = plan(&options)?;
         let environ = options.environ.clone().unwrap_or_else(os_environ);
         let checkpoint = Path::new(&options.checkpoint);
         let clock = options.clock.clone().unwrap_or_else(|| Arc::new(SystemClock));
@@ -451,6 +451,7 @@ impl BatchedEngineBackend {
             ..EngineConfig::default()
         };
         let mut shared = Shared::new(config, clock, sink);
+        shared.pd = super::pd::Router::from_options(&mut plan.engine_options)?;
         if let Some(pixels) = &options.pixels {
             shared.pixels = pixels.clone();
         }
@@ -499,7 +500,11 @@ impl BatchedEngineBackend {
         let ready = shared.next_event(link.as_ref()).and_then(|ready| {
             dsv41_wants_engram_map = matches!(ready.get("engram_token_map"), Some(Value::Bool(true)));
             let mut config = shared.config_mut();
-            check.validate(&mut config, &ready)
+            check.validate(&mut config, &ready)?;
+            if shared.pd.is_some() {
+                super::pd::validate_model(&config)?;
+            }
+            Ok(())
         });
         if let Err(error) = ready {
             // A failed start stops the engine without masking the original startup/admission error.
@@ -666,6 +671,16 @@ pub fn batch_submit(
     request: &Request,
     options: &SubmitOptions,
 ) -> SchedResult<Arc<SchedJob>> {
+    batch_submit_checked(shared, ids, request, options, &mut || false)
+}
+
+fn batch_submit_checked(
+    shared: &Shared,
+    ids: &[i64],
+    request: &Request,
+    options: &SubmitOptions,
+    gone: &mut dyn FnMut() -> bool,
+) -> SchedResult<Arc<SchedJob>> {
     let mut request = request.clone();
     if request.spec != 0 && request.max_tokens > 1 {
         // G6a: solo speculative steps with one fixed head; serial serve is the reference.
@@ -689,7 +704,10 @@ pub fn batch_submit(
         request.draft_adapt = Some(0);
     }
     let reservation = Reservation::new(shared, ids.len() as i64)?;
-    let job = build_job(shared, ids, &request, options)?;
+    let mut job = build_job(shared, ids, &request, options)?;
+    if let Some(router) = &shared.pd {
+        router.dispatch(&mut job, ids, &request, options, &mut || shared.closed.is_set() || gone())?;
+    }
     enqueue(shared, &job, Some(reservation))?;
     shared.work_ready.set();
     Ok(job)
@@ -734,6 +752,16 @@ fn work(shared: &Arc<Shared>, state: &Arc<Mutex<Batch>>, closer: &Closer) {
 }
 
 impl Backend for BatchedEngineBackend {
+    fn submit_checked(
+        &self,
+        ids: &[i64],
+        request: &Request,
+        options: &Dict,
+        gone: &mut dyn FnMut() -> bool,
+    ) -> Res<JobRef> {
+        let job = batch_submit_checked(&self.shared, ids, request, &SubmitOptions::from_dict(options), gone)?;
+        Ok(job)
+    }
     fn submit(&self, ids: &[i64], request: &Request, options: &Dict) -> Res<JobRef> {
         let job = self.submit_job(ids, request, &SubmitOptions::from_dict(options))?;
         Ok(job)
@@ -804,6 +832,145 @@ impl Backend for BatchedEngineBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pd_disabled_uses_local_path_without_router_resources() {
+        use crate::sched::testkit::{collect, fake_options, request, start, Scratch};
+
+        let scratch = Scratch::new();
+        let opts = fake_options(&[("FAKE_COMMAND_LOG", &scratch.file("commands"))]);
+        let local = start(opts);
+        // None means the router (including its key, socket path and history) is
+        // never allocated. No producer or receiver thread can be started here.
+        assert!(local.shared.pd.is_none());
+        let job = batch_submit_checked(&local.shared, &[42], &request(3), &SubmitOptions::new(), &mut || {
+            panic!("local dispatch must not enter the remote preparation wait")
+        })
+        .unwrap();
+        assert_eq!(collect(&job), [43, 44, 45]);
+        let commands = scratch.read("commands");
+        assert!(!commands.contains("pd_ticket"));
+        assert!(local.shared.pd.is_none());
+    }
+
+    #[test]
+    fn shutdown_interrupts_submit_waiting_on_producer() {
+        use crate::sched::testkit::{fake_options, request_kind, start, Scratch};
+        use std::io::Read;
+        use std::net::TcpListener;
+        use std::time::{Duration, Instant};
+
+        let scratch = Scratch::new();
+        let key = scratch.file("key");
+        std::fs::write(&key, [42; 32]).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let config = scratch.file("pd.json");
+        let json = format!(
+            r#"{{
+            "role":"recv","control":"{addr}","bind":"127.0.0.2,127.0.0.4",
+            "peer":"127.0.0.1,127.0.0.3","port":23450,"key-file":{},
+            "identity":"{}","threshold":1
+        }}"#,
+            crucible_chat::pyjson::dumps(&Value::str(&key)),
+            "a".repeat(64)
+        );
+        std::fs::write(&config, json).unwrap();
+        let mut opts = fake_options(&[]);
+        opts.engine_options = vec!["--pd-config".into(), config];
+        let server = start(opts);
+        let req = request_kind(r#"{"prompt":"x","temperature":0,"spec":0,"max_tokens":2}"#, "completion");
+        std::thread::scope(|scope| {
+            let submit = scope.spawn(|| server.submit_job(&[1, 2, 3], &req, &SubmitOptions::new()));
+            let until = Instant::now() + Duration::from_secs(5);
+            let mut socket = loop {
+                match listener.accept() {
+                    Ok((s, _)) => break s,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < until => {
+                        std::thread::sleep(Duration::from_millis(5))
+                    }
+                    Err(e) => panic!("missing handshake: {e}"),
+                }
+            };
+            socket.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+            socket.read_exact(&mut [0; 32]).unwrap();
+            // No server reply and no HTTP disconnect. Only shutdown can wake
+            // the submitter before the normal handshake timeout.
+            let start = Instant::now();
+            server.shared.closed.set();
+            assert!(submit.join().unwrap().is_err());
+            assert!(start.elapsed() < Duration::from_secs(1));
+            assert_eq!(socket.read(&mut [0]).unwrap(), 0);
+            assert_eq!(server.pending_tokens(), 0);
+        });
+    }
+
+    #[test]
+    fn stale_pd_hint_closes_before_prefill_and_retries_once_without_blocking_peers() {
+        use crate::sched::testkit::{collect, fake_options, request_kind, start, Scratch};
+        use std::io::Read;
+        use std::net::TcpListener;
+        use std::time::{Duration, Instant};
+
+        let scratch = Scratch::new();
+        let key = scratch.file("key");
+        std::fs::write(&key, [42; 32]).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let config = scratch.file("pd.json");
+        let json = format!(
+            r#"{{
+            "role":"recv","control":"{addr}","bind":"127.0.0.2,127.0.0.4",
+            "peer":"127.0.0.1,127.0.0.3","port":23450,"key-file":{},
+            "identity":"{}","threshold":4
+        }}"#,
+            crucible_chat::pyjson::dumps(&Value::str(&key)),
+            "a".repeat(64)
+        );
+        std::fs::write(&config, json).unwrap();
+        let mut opts = fake_options(&[("FAKE_COMMAND_LOG", &scratch.file("commands")), ("FAKE_SLOT_CONTEXTS", "128")]);
+        opts.streams = 1;
+        opts.engine_options = vec!["--pd-config".into(), config];
+        let server = start(opts);
+        let req = request_kind(r#"{"prompt":"x","temperature":0,"spec":0,"max_tokens":2}"#, "completion");
+        let submit = |ids: &[i64]| server.submit_job(ids, &req, &SubmitOptions::new()).unwrap();
+
+        // The fake engine never caches, but the completed turn populates the hint.
+        assert_eq!(collect(&submit(&[1, 2, 3])), [4, 5]);
+        let stale = submit(&[1, 2, 3, 6, 7]);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut socket = loop {
+            match listener.accept() {
+                Ok((s, _)) => break s,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(5))
+                }
+                Err(e) => panic!("missing remote retry: {e}"),
+            }
+        };
+        socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        socket.read_exact(&mut [0; 32]).unwrap();
+        // The producer is stalled. Another turn can use the only slot.
+        assert_eq!(collect(&submit(&[10])), [11, 12]);
+        drop(socket);
+        assert_eq!(collect(&stale), [8, 9]);
+        assert_eq!(server.pending_tokens(), 0);
+        let commands = scratch.read("commands");
+        let ops: Vec<_> = commands
+            .lines()
+            .map(|s| {
+                let command = crucible_chat::pyjson::loads(s).unwrap();
+                command.get("op").unwrap().as_str().unwrap().to_owned()
+            })
+            .collect();
+        assert_eq!(
+            ops,
+            ["open", "prefill", "step", "open", "close", "open", "prefill", "step", "open", "prefill", "step"]
+        );
+        assert!(!commands.contains("pd_ticket"));
+    }
 
     #[test]
     fn plan_accepts_up_to_16_streams_and_rejects_17() {

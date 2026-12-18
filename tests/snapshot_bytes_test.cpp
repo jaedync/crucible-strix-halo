@@ -25,6 +25,7 @@ template<class T> int hipHostMalloc(T** out, size_t n) {
   if (fail_allocation) return 1;
   std::lock_guard lock(fake_runtime);
   *out = static_cast<T*>(std::malloc(n));
+  if (*out) std::memset(*out, 0x5a, n);
   pinned[uintptr_t(*out)] = n;
   ++allocations;
   if (std::this_thread::get_id() == worker) ++worker_allocations;
@@ -172,6 +173,20 @@ int main() {
   pool.SetPinnedLimit(0);
   assert(pool.IdleBytes() == 0 && pinned.empty());
   {
+    // Only newly reserved CPU destinations request a first write to each page.
+    for (bool touch : {false, true}) {
+      pool.SetPinnedLimit(kChunk);
+      pool.Reserve(kChunk, {}, touch);
+      Settle(pool);
+      pool.Reserve(0);
+      auto chunk = pool.Take();
+      for (size_t i = 0; i < kChunk; i += 4096) {
+        assert(chunk.host[i] == (touch ? 0 : 0x5a));
+        assert(chunk.host[i + 1] == 0x5a);
+      }
+      pool.Give(chunk);
+      pool.SetPinnedLimit(0);
+    }
     // a tail save that pinned its chunks on the device worker stopped every decoder (3.5 GB, 0.65 s at 128K).
     // The reserve helper pins the expected bytes on its own thread first; the save then takes idle chunks only.
     pool.SetPinnedLimit(8 * kChunk);

@@ -801,3 +801,22 @@ fn test_a_cancel_during_the_head_read_frees_admission_at_once() {
     assert_eq!(vec![tokens(&head), tokens(&new)], expected);
     assert_eq!(int_of(head.turn_get("opened_cached").as_ref()), Some(point.len() as i64));
 }
+
+#[test]
+fn expired_remote_ticket_can_stage_a_disk_only_prefix_at_admission() {
+    let mut s = scripted();
+    s.batch.state_disk = true;
+    let request = job(&format!(
+        r#"{{"ids": {}, "cache_control":"refresh", "pd_ticket":"{}", "max_tokens":8}}"#,
+        range_ids(STAGE_MIN_TOKENS),
+        "b".repeat(64)
+    ));
+    let mut replies = ["reading", "ready"].into_iter();
+    s.batch.stage_stub = Some(Box::new(move |payload, _, read, _| {
+        assert!(read && payload.contains_key("pd_ticket"));
+        reply(replies.next().unwrap(), "-", 8192)
+    }));
+    assert!(s.batch.staged(&request, 0.0, false, 0, true).unwrap());
+    assert!(!s.batch.staged(&request, 0.0, true, 0, true).unwrap());
+    assert!(s.batch.staged(&request, 0.0, true, 0, true).unwrap());
+}

@@ -12,6 +12,7 @@ These documents are part of the public source tree.
 | [NEMOCHONK_DESIGN.md](NEMOCHONK_DESIGN.md) | NemoChonk-Nano-95B-A7B-Preview tensor layout, text inference contract, and `Q8_G64` / `CRUCIBLE_EXACT=1` execution modes |
 | [WHY_CRUCIBLE.md](WHY_CRUCIBLE.md) | Five design choices: EXL3, KL gates, private ROCm runtime, unified memory, and runtime addons |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | The modules, the data flow, the exactness rules, serving, caches and speculative decoding |
+| [PREFILL_DECODE.md](PREFILL_DECODE.md) | Experimental remote prefill for two Linux hosts over private TCP links |
 | [how-it-got-fast.md](how-it-got-fast.md) | Six ideas behind the speed, in plain words |
 | [RESULTS.md](RESULTS.md) | Release data, method, hardware limits and the dated history of earlier tables |
 | [HISTORY.md](HISTORY.md) | Every measured value by release, made from [results.tsv](results.tsv) |

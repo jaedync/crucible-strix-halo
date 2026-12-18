@@ -817,7 +817,9 @@ impl<'s> Handler<'s> {
         if let Some(c) = &cap {
             first_options.insert("think_cap".into(), Value::Int(c.tokens));
         }
-        let job = service.backend.submit(&prompt_ids, &request, &first_options)?;
+        let job = service
+            .backend
+            .submit_checked(&prompt_ids, &request, &first_options, &mut || self.wire.conn.client_gone())?;
         self.wire.jobs.push(job);
         let sink = self.adapter.as_ref().map(|a| a.sink(&request, &self.api_body));
         let mut output = CompletionResponse::new(service, &request, &prompt_ids, sink)?;

@@ -682,6 +682,15 @@ impl Backend for BackendRef {
     ) -> crate::error::Res<crate::traits::JobRef> {
         self.0.submit(ids, request, options)
     }
+    fn submit_checked(
+        &self,
+        ids: &[i64],
+        request: &crate::request::Request,
+        options: &crucible_chat::Dict,
+        gone: &mut dyn FnMut() -> bool,
+    ) -> crate::error::Res<crate::traits::JobRef> {
+        self.0.submit_checked(ids, request, options, gone)
+    }
     fn has_continue_job(&self) -> bool {
         self.0.has_continue_job()
     }

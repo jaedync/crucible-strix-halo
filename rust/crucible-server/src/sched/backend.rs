@@ -565,6 +565,7 @@ impl PixelStore for NoPixels {
 /// The state that the HTTP threads, the worker, the reader and the watchdog share (the EngineBackend attributes
 /// that more than one thread reads).
 pub struct Shared {
+    pub(super) pd: Option<Box<super::pd::Router>>,
     /// The EngineConfig; the start fills it from the ready event before any other thread reads it.
     pub config: std::sync::RwLock<EngineConfig>,
     pub closed: Event,
@@ -598,6 +599,7 @@ impl Shared {
         // Keep the decimal-million budget for smaller contexts.
         let pending_limit = config.context.clamp(1_000_000, 1_048_576);
         Shared {
+            pd: None,
             config: std::sync::RwLock::new(config),
             closed: Event::new(),
             fatal: Mutex::new(None),

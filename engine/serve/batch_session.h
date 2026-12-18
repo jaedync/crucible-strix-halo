@@ -231,6 +231,7 @@ inline std::string BatchCacheFields(const BatchEvent& event) {
 
 // A restore result. `shared` marks a hit on a system-and-tools frontier (G7).
 struct BatchRestore {
+  std::shared_ptr<const PromptOutputs> pd_outputs;
   size_t tokens = 0;
   bool shared = false;
   // Session replay (G15): a generated tail can carry verified rows that still wait for GDN replay.
@@ -438,6 +439,14 @@ struct BatchCacheHooks {
   std::function<double()> drained;
   // Optional (start plan B1a, slots_durable): the disk holds the state of this full key on `slot`. It changes nothing.
   std::function<bool(int slot, std::span<const int> key, const StateTenant&)> durable;
+  // A successful import returns a restore operation owned by this Open only.
+  // It releases its snapshot even when admission fails before device work.
+  using PdRestore = std::function<BatchRestore(const ServeRequest&)>;
+  std::function<PdRestore(const ServeRequest&)> pd_claim;
+  std::function<bool(const ServeRequest&, bool front)> pd_skip_stage;
+  // Snapshot the device inside DeviceUpdate. The returned operation owns the completed
+  // host snapshot and runs outside DeviceUpdate, where a transport failure is request-local.
+  std::function<std::function<void()>(uint64_t, const ServeRequest&, int, std::vector<float>)> pd_export;
 };
 
 // Speculative decode callbacks (G6a). Each runs inside the command of the
@@ -651,12 +660,28 @@ class BatchSession {
   size_t PrefillRestored() const { return prefill_restored_; }
   bool Poisoned() const { return poisoned_; }
 
-  std::vector<BatchEvent> Open(uint64_t id, const ServeRequest& request, bool deferred = false) {
+  std::vector<BatchEvent> Open(uint64_t id, const ServeRequest& submitted, bool deferred = false) {
     SettlePrompt();
-    ValidateOpen(id, request);
+    ValidateOpen(id, submitted);
     // Before the slot lease: a constraint that does not compile or replay refuses only this open.
-    auto grammar = OpenConstraint(request);
-    const int slot = FreeSlot(request);
+    auto grammar = OpenConstraint(submitted);
+    // Check room before consuming a single-use ticket. A missing snapshot must
+    // not suppress the resident, checkpoint or host hits of the original job.
+    int slot = FreeSlot(submitted);
+    std::unique_ptr<ServeRequest> local;
+    BatchCacheHooks::PdRestore pd_restore;
+    if (cache_.pd_claim) {
+      pd_restore = cache_.pd_claim(submitted);
+      if (!pd_restore && !cache_.pd_export && !submitted.pd_ticket.empty()) {
+        local = std::make_unique<ServeRequest>(submitted);
+        local->pd_ticket.clear();
+        local->cache_control = "auto";
+        slot = FreeSlot(*local);
+      }
+    } else if (!submitted.pd_ticket.empty()) {
+      throw RecoverableOpenError("native PD is disabled");
+    }
+    const ServeRequest& request = local ? *local : submitted;
     AddonSet addons;
     try {
       addons = RequestAddons(request);
@@ -801,7 +826,8 @@ class BatchSession {
         } else {
           if (donor) hit = CopyFrontier(slot, owned.options, *donor);
           owned.frontier_copy = hit.tokens > 0;
-          if (!owned.frontier_copy)
+          if (pd_restore) hit = pd_restore(owned.options);
+          else if (!owned.frontier_copy)
             hit = resident ? cache_.resume(owned.options, *resident) : cache_.restore(owned.options);
         }
         // A host restore resets the stream itself; a miss after all must not keep the old slot state.
@@ -829,6 +855,7 @@ class BatchSession {
         }
         if (left && left->second > hit.tokens && cache_.diverged)
           cache_.diverged(owned.options.ids.size(), hit.tokens, left->first, left->second);
+        if (hit.pd_outputs) owned.end_outputs = std::move(hit.pd_outputs);
         owned.cached = owned.cursor = hit.tokens;
         owned.cache_shared = hit.shared;
         owned.replay = hit.replay;
@@ -914,7 +941,18 @@ class BatchSession {
   // and the device worker never waits for the disk. Reads no device state and changes no slot.
   BatchStage Stage(const ServeRequest& request, size_t position = 0, bool read = true, uint64_t job = 0) const {
     RequireHealthy();
-    if (!cache_.stage || request.cache_control != "auto" || request.ids.size() < 2) return {};
+    if (!cache_.stage || request.ids.size() < 2) return {};
+    if (!request.pd_ticket.empty()) {
+      if (!cache_.pd_skip_stage || request.cache_control != "refresh" ||
+          cache_.pd_skip_stage(request, position == 0 && read)) return {};
+      // Mirror Open on a missing claim. The ordinary scheduler polls this
+      // asynchronous disk read without holding up other decode work.
+      ServeRequest retry = request;
+      retry.pd_ticket.clear();
+      retry.cache_control = "auto";
+      return Stage(retry, position, read, job);
+    }
+    if (request.cache_control != "auto") return {};
     const std::vector<int> key = Key(request, request.ids);
     size_t floor = 0;
     for (int slot = 0; slot < slots_; ++slot) {
@@ -984,7 +1022,8 @@ class BatchSession {
       BindRoute(prompt, prompt.PromptPhase(prompt.cursor));
       part(std::move(events));
     }};
-    return DeviceUpdate([&]() -> std::vector<BatchEvent> {
+    std::function<void()> send;
+    auto events = DeviceUpdate([&]() -> std::vector<BatchEvent> {
     Request& state = *active_.at(id);
     engine_.SelectStream(state.slot);
     prefill_cursor_.reset();
@@ -1188,6 +1227,17 @@ class BatchSession {
     if (final && cache_.checkpoint_save && state.options.cache_control != "bypass")
       state.outputs = std::make_shared<const PromptOutputs>(PromptOutputs{
           output.back(), std::make_shared<const std::vector<float>>(engine_.CopyLogits(1, row)), state.spec});
+    if (final && cache_.pd_export) {
+      // Pairing can overwrite target logits. Retain the exact row first and
+      // stop before First appends the emitted token to the pending draft pairs.
+      auto scores = engine_.CopyLogits(1, row);
+      if (state.spec) spec_.chunk(id, state.cursor, rows, bulk);
+      send = cache_.pd_export(id, state.options, output.back(), std::move(scores));
+      state.cursor += rows;
+      prefill_cursor_ = state.cursor;
+      state.prefill += Clock() - start;
+      return {};  // Router closes this request. Only the decoder may sample and publish.
+    }
     const int token = final ? Sample(state, output.back(), row, state.outputs ? state.outputs->logits : nullptr) : -1;
     // A first token that does not end its request is published before the rest of the prompt end:
     // SettlePrompt runs it before any later device work, in the old order. Outputs do not depend on drafts.
@@ -1231,6 +1281,16 @@ class BatchSession {
     state.prefill += Clock() - start;
     return Publish(id, token);
     });
+    if (send) {
+      try {
+        send();
+      } catch (const std::exception& error) {
+        std::fprintf(stderr, "pd_send failed: %s\n", error.what());
+        prefill_cursor_.reset();
+        return FailRequest(id, "PD transfer failed");
+      }
+    }
+    return events;
   }
 
   // Multi-slot short-prefill batch: shares dense and MoE weight reads across >= 2 cold single-chunk short prompts
@@ -1239,6 +1299,7 @@ class BatchSession {
   std::vector<BatchEvent> PrefillBatch(const std::vector<uint64_t>& ids) {
     SettlePrompt();
     RequireHealthy();
+    if (cache_.pd_export) throw std::invalid_argument("PD export requires single-request prefill");
     if (ids.empty() || ids.size() > size_t(slots_))
       throw std::invalid_argument("prefill_batch must contain one to sixteen active requests");
     std::set<uint64_t> unique;
@@ -1788,7 +1849,7 @@ class BatchSession {
     if (spec) spec_.close(id);
     return {failed};
   }
-  // Ends a request before any device work of its command: one error event, then the slot is free.
+  // Ends a request outside DeviceUpdate: one error event, then the slot is free.
   std::vector<BatchEvent> FailRequest(uint64_t id, const char* message) {
     BatchEvent failed{id, active_.at(id)->generation};
     failed.error = message;

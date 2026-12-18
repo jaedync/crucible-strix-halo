@@ -23,6 +23,7 @@ flate2 = { version = "1", default-features = false, features = ["rust_backend"] 
 indexmap = "2"
 libc = "0.2"
 sha2 = "0.10"
+ring = "0.17"
 ureq = { version = "3", default-features = false, features = ["rustls"] }
 
 [build-dependencies]
