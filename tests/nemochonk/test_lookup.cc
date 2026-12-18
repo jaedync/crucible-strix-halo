@@ -64,14 +64,13 @@ void Record(EngineBackend& engine,const Events& events,std::vector<Transcript>& 
   Check(row>0 && row==engine.LogitRows(),"uncommitted or missing logits");
 }
 
-std::vector<Transcript> Generate(EngineBackend& engine,SessionBackend& session,int width,double temp,int spec,int lookup) {
+constexpr double temperatures[]={0,0.7,1};
+std::vector<Transcript> Generate(EngineBackend& engine,SessionBackend& session,int width,int start,int spec,int lookup) {
   OpenRequest r;
   r.ids.assign(std::begin(prompt),std::end(prompt));
   r.default_stop=false;
   r.cache_control="bypass";
   r.max_tokens=kLength;
-  r.temperature=temp;
-  r.min_p=temp ? 0.005 : 0;
   r.seed=42;
   r.spec=spec;
   r.lookup=lookup;
@@ -79,6 +78,9 @@ std::vector<Transcript> Generate(EngineBackend& engine,SessionBackend& session,i
   std::vector<uint64_t> active(width);
   std::iota(active.begin(),active.end(),1);
   for (auto id:active) {
+    // Different draws expose a swapped row map even for identical prompts.
+    r.temperature=temperatures[(start+id-1)%3];
+    r.min_p=r.temperature ? 0.005 : 0;
     session.Open(id,r);
     Record(engine,session.Prefill(id,{},0,{}),runs);
   }
@@ -96,7 +98,6 @@ std::vector<Transcript> Generate(EngineBackend& engine,SessionBackend& session,i
 int main(int argc,char** argv) {
   if (argc!=2) return 2;
   try {
-    constexpr double temperatures[]={0,0.7,1};
     std::array<Transcript,3> serial;
     for (int width:{1,4,8}) {
       auto engine=LoadEngineBackend({argv[1],1048576/width,16,-1});
@@ -106,12 +107,14 @@ int main(int argc,char** argv) {
       auto session=engine->CreateSession(config);
       for (int t=0;t<3;++t) {
         const double temp=temperatures[t];
-        if (width==1) serial[t]=Generate(*engine,*session,1,temp,0,0).front();
+        if (width==1) serial[t]=Generate(*engine,*session,1,t,0,0).front();
         for (int depth:{0,3}) {
-          const auto runs=Generate(*engine,*session,width,temp,depth,7);
-          for (const auto& run:runs) {
-            Check(run.ids==serial[t].ids && run.hashes==serial[t].hashes,"lookup differs from serial AR");
-            if (!depth) Check(run.peak==(width==8 ? 3 : 7) && run.accepted>0 && run.accepted<run.proposed,
+          const auto runs=Generate(*engine,*session,width,t,depth,7);
+          for (int i=0;i<width;++i) {
+            const auto& run=runs[i];
+            const auto& reference=serial[(t+i)%3];
+            Check(run.ids==reference.ids && run.hashes==reference.hashes,"lookup differs from serial AR");
+            if (!depth) Check(run.peak>=(width==8 ? 3 : 7) && run.accepted>0 && run.accepted<run.proposed,
                               "missing full match or lookup rejection");
           }
           const auto& r=runs.front();

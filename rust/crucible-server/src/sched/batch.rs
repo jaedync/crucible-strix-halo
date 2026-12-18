@@ -596,13 +596,16 @@ impl Batch {
         reported_rows: Option<&Value>,
     ) -> SchedResult<Vec<(u64, Arc<SchedJob>)>> {
         let nano_rows = reported_rows.is_some() && self.shared.config().model.arch == "nemochonk";
+        // Mirror the native per-slot split of the 32-row target buffer.
+        const NANO_ROWS: i64 = 32;
+        let lookup_limit = NANO_ROWS / tokens.len().max(1) as i64 - 1;
         let asked: i64 = tokens
             .keys()
             .map(|id| match self.active.get(id) {
                 Some(entry) if op != "step" && Self::speculative(entry) => {
                     let lookup =
                         if nano_rows { int_of(entry.job.payload.fields.get("lookup")).unwrap_or(0) } else { 0 };
-                    1 + entry.job.spec().max(lookup)
+                    1 + entry.job.spec().max(lookup.min(lookup_limit))
                 }
                 _ => 1,
             })
