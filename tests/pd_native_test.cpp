@@ -262,7 +262,7 @@ static void TestCacheBaseLookup(Engine& e, SequenceState& a, SequenceState& b,
     return p;
   };
   auto receiver = ListenForTest<pd::Receiver>(
-      rx, b, kPrefillRows, budget, max_rows,
+      rx, b, kPrefillRows, budget * 2, max_rows,
       [&](std::span<const int> ids, const StateTenant& tenant) {
         return cache.FindLongestPrefix(ids, policy_for(tenant), kStateBlockRows);
       });
@@ -328,6 +328,7 @@ static void TestCacheBaseLookup(Engine& e, SequenceState& a, SequenceState& b,
   assert(out_a2 != nullptr);
   std::vector<StreamRange> all_a2{{0, snap_a2->bytes.size()}};
   assert(DigestRanges(snap_a2->bytes, all_a2) == DigestRanges(out_a2->snapshot->bytes, all_a2));
+  out_a2.reset();
 
   // 3) Tenant isolation: identical tokens under tenant_b must NOT reuse tenant_a's cached prefix.
   ServeRequest req_other = req_a2;
