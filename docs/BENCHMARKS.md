@@ -10,6 +10,21 @@ The [README](../README.md) shows the `v0.44.28` four-family sweep, the `v0.44.31
 The [four-family sweep](#unified-v04428-sweep) includes concurrent requests. DeepSeek uses one stream and longer inputs.
 Compare rates only for the same prompts, pack, settings and stream count. Some earlier tables cite commits from private development branches.
 
+## Mistral 5 Nano (NemoChonk) v0.49.0
+
+As of `v0.49.0` (Dec 18, 2026), we verified the unified dynamic shared KV pool (Phases 2B and 2C) on the 128 GB Radeon 8060S (`gfx1151`, ROCm 10.2) with the default `4.41 bpw` packed `NemoChonk-Nano-95B-A7B-Preview` checkpoint.
+The build compiled `446` kernels in `libcrucible_nemochonk.so` with `0` register spills.
+See [UNIFIED_KV_POOL.md](UNIFIED_KV_POOL.md) for the segment layout, spill guards, and `GET /v1/crucible/kv-pool` schema.
+
+| Check | Result | Notes |
+|---|---|---|
+| Startup KV allocation | **0.79 GiB** (`2` segments) | Down from `62.4 GiB` Phase 2B upfront slab (`402.25 MiB` per `1,024`-page segment) |
+| Dynamic segment expand and shrink | **16/16 bitwise exact** | `1 -> 4 -> 1` segments with `CopyKvPageRowsKernel` relocation and `hipStreamSynchronize(0)` before `hipFree` |
+| Prefix sharing parity | **0.0000 nats KLD** | Exact across `12,582,912` FP32 logits (`C=1..16` bitwise exact vs `C=1`) |
+| 8-stream `crucible serve` A/B/B/A decode | **-0.01% (`T=0`) / +0.01% (`T=1`)** | Chunked Phase 2C vs Phase 2B monolithic slab: `66.94` vs `66.94` tok/s (`T=0`) and `71.04` vs `71.04` tok/s (`T=1`, `256` tokens, `6` runs per arm) |
+| Single-stream paged `nemochonk_unified_kv_gpu` | **90.05 / 89.48 tok/s** | `T=0 spec=5` / `T=1 spec=3` |
+| Mid-generation LIFO pause and resume | **8/8 bitwise exact** | SSE keepalives during pause; zero lost or duplicated tokens |
+
 ## Mistral 5 Nano (NemoChonk) v0.48.1
 
 As of `v0.48.1` (Dec 18, 2026), we measured the lossless 2-branch tree MTP, 32K LLSQ draft head (`-25 MB` VRAM), and `R<=4` expert deduplication on the 128 GB Radeon 8060S (`gfx1151`, ROCm 10.2).

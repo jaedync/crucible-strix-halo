@@ -3,6 +3,21 @@
 Releases are numbered `v0.<train>.<fix>`. This file lists the newest release first.
 The same text is in the notes of each release on GitHub.
 
+## v0.49.0 (2026-12-18)
+
+### Mistral 5 Nano unified dynamic shared KV pool (`0.79 GiB` startup, `GET /v1/crucible/kv-pool`, LIFO pause/resume) and single-stream `spec=3` tree-MTP fix
+
+- Added the unified dynamic shared KV pool for Mistral 5 Nano (Phases 2B and 2C, `#159`, `#161`, `engine/runtime/{kv_page_pool.h,kv_spill_budget.h,kv_spill_io.h}`, `engine/model/nemochonk/{batch_attention.h,decode_rows.h,dsa.h,forward.h,gpu_forward.h,model.h,weights.h,kernels/{batch_decode.h,dsa.h}}`, `engine/ffi/{backend.h,nemochonk_backend.h,nemochonk_serve.cc}`, `rust/crucible-server/src/{handler.rs,traits.rs,cli/{native.rs,nemochonk.rs,run.rs,zero_config.rs},sched/{backend.rs,batch.rs,batch_backend.rs,payload.rs}}`, `docs/UNIFIED_KV_POOL.md`):
+  - Replaced upfront per-slot KV arenas with chunked dynamic GPU segments (`1,024` 64-token pages = `402.25 MiB` per segment, power-of-2 bitshift addressing, `0` register spills across `446` kernels in `libcrucible_nemochonk.so`).
+  - Reduced startup KV memory from the `62.4 GiB` Phase 2B upfront slab to `0.79 GiB` (`2` initial segments). Expanded on demand with `hipMalloc` within `--memory-reserve-gib`. Contracted tail segments under `/proc/meminfo` pressure, optional `/proc/pressure/memory` (PSI `some avg10`), or `45 s` idle hysteresis by relocating active pages with `CopyKvPageRowsKernel` and calling `hipStreamSynchronize(0)` before `hipFree` (`1 -> 4 -> 1` segments, `16/16` tokens bitwise exact; A/B/B/A 8-stream decode delta vs Phase 2B monolithic slab `-0.01%` at `T=0` and `+0.01%` at `T=1`).
+  - Enabled content-addressed 64-token prefix sharing across concurrent streams with tenant and multimodal image isolation (`0.0000` nats KLD across `12,582,912` FP32 logits; `C=1..16` bitwise exact vs `C=1`).
+  - Wired thermal-safe async SSD spill (`--state-dir`) with SHA-256 identity-scoped `CRKVP002` and `CRGDP002` files, a persistent daily write-ledger, and a fail-closed NVMe `Sensor 2` `73.0 C` guard.
+  - Added live mid-generation LIFO pause and resume with SSE keepalives (`8/8` tokens bitwise exact, zero lost or duplicated tokens) and clean single-session `finish_reason: "length"` completion at the hard pool ceiling.
+  - Enabled a UMA-aware multi-stream auto-default on Mistral 5 Nano (`8` streams on 128 GB UMA hosts, `4` on 96 GB hosts, stepping down `2 -> 1` on tighter hosts; explicit `--streams N` overrides strictly).
+  - Added the read-only live telemetry endpoint `GET /v1/crucible/kv-pool` (`schema_version: 1`, `local_host()` and `authorize()` enforced, sanitized numeric metrics with per-segment `pages_shared`, returning `{"object": "crucible.kv_pool", "schema_version": 1, "supported": false}` on non-pooled families).
+- Fixed the single-stream `spec=3` tree-MTP decode row cap (`#160`, `rust/crucible-server/src/sched/{batch.rs,batch_tests.rs}`):
+  - Aligned `batch.rs::count_rounds` with `TreeRows(3..=5)` (`6` rows at `spec=3`) so single-stream (`--streams 1`) Mistral 5 Nano `T=1` turns with 2-branch tree MTP run without an invalid decode row count protocol error.
+
 ## v0.48.1 (2026-12-18)
 
 ### Mistral 5 Nano lossless 2-branch tree MTP (`99.2 / 91.1 tok/s` `C=1`), 32K LLSQ draft head (`-25 MB` VRAM), and `R<=4` expert deduplication
