@@ -380,6 +380,55 @@ Shifted draft page alignment (`pos_shift = 1` on MTP layers) stores MTP row `mpo
 O(1) fixed per-slot state unlocks `8` default concurrent streams on 128 GB UMA hosts (`4` on 96 GB hosts, `2` on smaller hosts) with automatic step-down when available memory admits fewer streams.
 `Glm5NextHostServe` exposes `kv_pool_status` (`ready.kv_pool: true`) so `GET /v1/crucible/kv-pool` serves `schema_version: 1` telemetry with `model: "glm-5.3-flash"` and `psi_some_avg10: null` when PSI data is absent.
 
+## Phase 3D unified dynamic paged KV pool for DeepSeek-V4.1 (in progress)
+
+Phase 3D brings the shared pool to DeepSeek-V4.1-Flash (`deepseek_v41`).
+The branch `feat/unified-kv-deepseekv41` has the host manager, the paged kernels and device state, and the GPU storage adapter.
+The serve session (`engine/ffi/deepseekv41_ffi.hip`) does not use the pool yet, and the Rust UMA sizing is unchanged.
+
+Files:
+
+- [kv_pool_layout.h](../engine/model/deepseekv41/kv_pool_layout.h): geometry, GPU page IDs `(segment << 13) | local`, and the segment tables.
+- [kv_paging.h](../engine/model/deepseekv41/kv_paging.h): leaf row addressing (`Dsv41KvPaging`, `Dsv41RowPtr`) shared by host code and kernels.
+- [deepseekv41_paged_kv.h](../engine/ffi/deepseekv41_paged_kv.h): `Dsv41PagedKvManager` (admission, prefix pages, turn checkpoints, SSD spill, LIFO pause, idle shrink, telemetry JSON).
+- [deepseekv41_gpu_paged_storage.h](../engine/ffi/deepseekv41_gpu_paged_storage.h): `Dsv41GpuPagedStorage`, the manager storage on `Dsv41UnifiedKvSlab` and paged `Dsv41DeviceState` slots.
+
+### DeepSeek-V4.1-Flash exact byte math
+
+Only the compressed attention rows and the indexer rows go into pool pages.
+The sliding-window rings, the DSpark windows, the compressor partial groups and the Engram n-gram tail stay in a fixed per-slot state.
+That fixed state is also the O(1) turn checkpoint.
+Each compression ratio is a power of two that divides 64, so a compressed group never crosses a page.
+
+| Component (native FP4/FP8 tier) | Rows per 64-token page | Bytes per page |
+|---|---:|---:|
+| KV sources with ratio 2 (`3` sources, `288 B` compressed + `68 B` index rows) | 32 each | 34,176 |
+| KV source with ratio 1 (`1` source) | 64 | 22,784 |
+| Page payload total | | 56,960 |
+
+- Segment: `4096` pages (`262,144` tokens) in one `hipMalloc` of `233,308,160` bytes.
+- Fixed slot state: `2,930,688` bytes. Verify rollback buffer: `305,152` bytes.
+- Turn checkpoint: `2,930,700` bytes (fixed state plus a 3-token Engram tail). Encoder-only checkpoint: `1,376,268` bytes.
+- Segment table slot `256` holds one private overflow page per slot.
+
+### Device paging
+
+- `Dsv41KvBank` and the store kernels resolve each row through an optional slot page table. A null table keeps the flat layout, so flat slots run the same code as before.
+- The page table has `capacity + 1` entries. Unused entries point at the slot overflow page, so a decode write past the bound pages is safe. The manager then moves those rows into a new page (`CopyOverflowToPage`).
+- The page table and the segment table stay at fixed device addresses and change in place, so captured graphs stay valid.
+- Page copies, extract, restore and partial tail transfers use `hipMemcpyAsync`. There are no new copy kernels.
+- The decode path reads a cached clock (`CheapClock`). Only `TickMaintenance` reads the wall clock and the NVMe temperature (issue #168).
+- The idle high-usage threshold equals the shrink cap, `(segments - 1) * pages_per_segment / 2` (same rule as #176).
+
+### Phase 3D verification so far
+
+- [test_deepseekv41_unified_kv.cc](../tests/deepseekv41/test_deepseekv41_unified_kv.cc): host suites, normal and ASan+UBSan clean, including the #176 idle threshold regression test (it fails with the old `3/4` threshold).
+- [test_deepseekv41_paged_kernels_gpu.hip](../tests/deepseekv41/test_deepseekv41_paged_kernels_gpu.hip): Flash HD=512 attention (scalar, WMMA 16/32, prefill, staged expansion, split, batched) and the indexer (tiled, byte, IU4). Paged and flat outputs are bit-identical (`3,847,488` values per mode) for both tiers at 32 and 64 rows per page. A wrong page table changes the scores (negative control).
+- [test_deepseekv41_unified_kv_gpu.hip](../tests/deepseekv41/test_deepseekv41_unified_kv_gpu.hip): the synthetic model on dirty, scattered pages across segments. Prefill, decode, cross-slot batch, DSpark verify and rollback, and the real manager with grid and off-grid turn checkpoint hits. `161,792` logits are bit-identical to the flat layout in default and `CRUCIBLE_EXACT=1` numerics (`0.0` KLD).
+- Register spill audit (`tools/kernel_regs.py check-spills` on `libcrucible_deepseekv41.so`): `245` kernels, `0` with scratch or spills.
+
+Remaining work: session wiring in `deepseekv41_ffi.hip` (open, prefill, step, verify, close, `TickMaintenance`, `KvPoolStatusJson`), backend `kv_pool_status` and `--state-dir`, Rust UMA sizing, live HTTP gates and A/B decode throughput.
+
 ## Verification
 
 Phase 2A, Phase 2B, and Phase 2C pass CPU unit tests (normal and AddressSanitizer plus UndefinedBehaviorSanitizer builds), the full Rust test and Clippy suite, the switch ratchet (`SWITCH_CEILING = 68`), and live GPU silicon gates:
