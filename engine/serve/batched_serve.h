@@ -113,7 +113,10 @@ class BatchPrefixCache {
     if (!pd_.role.empty()) {
       if (pd_.role == "recv") {
         receiver_ = std::make_unique<crucible::pd::Receiver>(
-            crucible::pd::LoadConfig(pd_), engine_.ActiveSequence(), rows_, pd_reserve_.bytes, pd_reserve_.rows);
+            crucible::pd::LoadConfig(pd_), engine_.ActiveSequence(), rows_, pd_reserve_.bytes, pd_reserve_.rows,
+            [this](std::span<const int> ids, const crucible::StateTenant& tenant) {
+              return cache_.FindLongestPrefix(ids, Policy(tenant), crucible::kStateBlockRows);
+            });
         hooks.pd_reserve = [this](const std::string& ticket, size_t rows, bool mtp) {
           return receiver_->ReserveTicket(ticket, rows, mtp);
         };

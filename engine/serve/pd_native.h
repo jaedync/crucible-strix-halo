@@ -77,8 +77,70 @@ inline wire::Snapshot Views(const ConversationSnapshot& s, uint64_t head, const 
   return out;
 }
 
-inline void Publish(const Config& cfg, const ServeRequest& r, const ConversationSnapshot& s,
-                    uint64_t head, int prefill, int greedy, const std::vector<float>& logits) {
+inline wire::Snapshot BlockViews(const ConversationSnapshot& s, uint64_t head) {
+  auto plan = Plan(s, head);
+  wire::Snapshot out;
+  for (auto& block : plan.blocks) {
+    auto& b = out.blocks.emplace_back();
+    Pieces(s, block.ranges, [&](char* p, size_t n) { b.emplace_back(p,n); });
+  }
+  return out;
+}
+
+inline std::vector<wire::Hash> HashBlocks(const std::vector<wire::WireBytes>& blocks) {
+  // Matches pd::wire::detail::WireLayout: 1 MiB SHA-256 leaves rolled into one root per block.
+  struct Leaf {
+    std::vector<std::span<char>> parts;
+    wire::Hash hash{};
+  };
+  std::vector<Leaf> leaves;
+  std::vector<size_t> bounds{0};
+  for (const auto& block : blocks) {
+    size_t left = 0;
+    for (auto p : block) {
+      while (!p.empty()) {
+        if (!left) {
+          leaves.emplace_back();
+          left = 1u << 20;
+        }
+        const size_t n = std::min(left, p.size());
+        leaves.back().parts.push_back(p.first(n));
+        left -= n;
+        p = p.subspan(n);
+      }
+    }
+    bounds.push_back(leaves.size());
+  }
+  std::atomic<size_t> next{0};
+  auto work = [&] {
+    for (;;) {
+      const size_t i = next.fetch_add(1, std::memory_order_relaxed);
+      if (i >= leaves.size()) return;
+      Sha256 sha;
+      for (auto p : leaves[i].parts)
+        sha.Update(reinterpret_cast<const uint8_t*>(p.data()), p.size());
+      leaves[i].hash = sha.Digest();
+    }
+  };
+  {
+    std::vector<std::jthread> team;
+    for (size_t i = 1; i < std::min<size_t>(8, leaves.size()); ++i)
+      team.emplace_back(work);
+    work();
+  }
+  std::vector<wire::Hash> hashes;
+  hashes.reserve(blocks.size());
+  for (size_t i = 0; i < blocks.size(); ++i) {
+    Sha256 sha;
+    for (size_t j = bounds[i]; j < bounds[i + 1]; ++j)
+      sha.Update(leaves[j].hash.data(), 32);
+    hashes.push_back(sha.Digest());
+  }
+  return hashes;
+}
+
+inline wire::Stats Publish(const Config& cfg, const ServeRequest& r, const ConversationSnapshot& s,
+                           uint64_t head, int prefill, int greedy, const std::vector<float>& logits) {
   Check(r, cfg.mtp);
   const int layer = std::any_of(s.qsa_layout.begin(), s.qsa_layout.end(),
                                 [](auto layout){ return layout.first == kLayers; });
@@ -104,6 +166,7 @@ inline void Publish(const Config& cfg, const ServeRequest& r, const Conversation
   std::fprintf(stderr,"pd_send rows=%zu bytes=%llu wire=%llu reused=%llu wire_ms=%.3f elapsed_ms=%.3f\n",
                r.ids.size(), (unsigned long long)stats.bytes, (unsigned long long)stats.wire_bytes,
                (unsigned long long)stats.reused_blocks, stats.wire_ms,stats.elapsed_ms);
+  return stats;
 }
 
 struct Ready {
@@ -144,6 +207,11 @@ inline bool MayReuse(std::span<const int> prior, std::span<const int> incoming) 
 }
 
 class Receiver {
+ public:
+  using BaseLookup = std::function<std::shared_ptr<const ConversationSnapshot>(
+      std::span<const int> ids, const StateTenant& tenant)>;
+
+ private:
   using Clock = std::chrono::steady_clock;
   const std::shared_ptr<wire::HostStreams> streams_;
   const std::string identity_;
@@ -154,6 +222,9 @@ class Receiver {
   const bool pool_;
   const int kv_;
   const size_t budget_;
+  const BaseLookup base_lookup_;
+  std::map<std::weak_ptr<const ConversationSnapshot>, std::vector<wire::Hash>,
+           std::owner_less<std::weak_ptr<const ConversationSnapshot>>> block_hashes_;
   std::atomic<bool> cancelled_{false};
   std::mutex mutex_;
   std::condition_variable wake_;
@@ -249,9 +320,19 @@ class Receiver {
     if (Prefix(req,s,prefill_,identity_)!=std::string_view(p,left)) throw std::runtime_error("PD metadata mismatch");
     return item;
   }
+  std::vector<wire::Hash> CachedHashes(const std::shared_ptr<const ConversationSnapshot>& snap,
+                                       const std::vector<wire::WireBytes>& blocks) {
+    std::erase_if(block_hashes_, [](const auto& kv) { return kv.first.expired(); });
+    if (auto it = block_hashes_.find(snap); it != block_hashes_.end() && it->second.size() == blocks.size())
+      return it->second;
+    auto hashes = HashBlocks(blocks);
+    block_hashes_.emplace(snap, hashes);
+    return hashes;
+  }
   void Loop() {
     while (!cancelled_) {
       std::shared_ptr<Ready> next,held;
+      std::shared_ptr<const ConversationSnapshot> cached_base;
       std::string ticket;
       wire::Snapshot base;
       try {
@@ -263,14 +344,36 @@ class Receiver {
             std::lock_guard lock(mutex_);
             held=base_;
           }
-          if (held && held->tenant == next->tenant &&
-              MayReuse(held->snapshot->hist, next->snapshot->hist)) {
+          const auto common_blocks = [](std::span<const int> a, std::span<const int> b) -> size_t {
+            if (!MayReuse(a, b)) return 0;
+            const auto common = std::mismatch(a.begin(), a.end(), b.begin(), b.end()).first - a.begin();
+            return size_t(common) / kStateBlockRows;
+          };
+          const size_t held_blocks = (held && held->tenant == next->tenant)
+                                         ? common_blocks(held->snapshot->hist, next->snapshot->hist)
+                                         : 0;
+          size_t cached_blocks = 0;
+          if (base_lookup_) {
+            cached_base = base_lookup_(next->snapshot->hist, next->tenant);
+            if (cached_base && cached_base->kv_layout == kv_ && cached_base->qsa_pool_bf16 == pool_)
+              cached_blocks = common_blocks(cached_base->hist, next->snapshot->hist);
+          }
+          if (cached_blocks > held_blocks) {
+            try {
+              base = BlockViews(*cached_base, head_);
+              if (!base.blocks.empty()) {
+                base.hashes = CachedHashes(cached_base, base.blocks);
+                base.predicted_blocks = std::min(cached_blocks, base.blocks.size());
+              }
+            } catch (const std::exception&) {
+              base = {};
+              cached_base.reset();
+            }
+          }
+          if (base.blocks.empty() && held_blocks > 0) {
             base=Views(*held->snapshot,head_,*held->logits);
             base.hashes=held->hashes;
-            const auto& a = held->snapshot->hist;
-            const auto& b = next->snapshot->hist;
-            const auto common = std::mismatch(a.begin(), a.end(), b.begin(), b.end()).first - a.begin();
-            base.predicted_blocks = size_t(common) / kStateBlockRows;
+            base.predicted_blocks = held_blocks;
           }
           return Views(*next->snapshot,head_,*next->logits);
         },&base,[&](const wire::Stats& received) {
@@ -303,11 +406,12 @@ class Receiver {
     if (base_ && base_->expiry <= now) base_.reset();
   }
  public:
-  Receiver(Config cfg, const SequenceState& seq,int prefill,size_t budget, size_t rows = SIZE_MAX)
+  Receiver(Config cfg, const SequenceState& seq,int prefill,size_t budget, size_t rows = SIZE_MAX,
+           BaseLookup base_lookup = {})
       : streams_(cfg.streams), identity_(cfg.identity), mtp_(cfg.mtp), capacity_(int(std::min(size_t(seq.capacity), rows))),prefill_(prefill),
         mtp_capacity_(seq.mtp_capacity),mtp_slots_(seq.compact_state ? kQsaRawSlots : 0),head_(ConversationStateIO::HeadBytes(seq)),
         layout_(ConversationStateIO::Layout(seq,false)),pool_(ConversationStateIO::StatePoolBf16(seq)),
-        kv_(ConversationStateIO::StateKvLayout(seq)),budget_(budget) {
+        kv_(ConversationStateIO::StateKvLayout(seq)),budget_(budget),base_lookup_(std::move(base_lookup)) {
     cfg.cancel=&cancelled_;
     listener_=std::make_unique<wire::Listener>(cfg);
     expiry_=std::jthread([this](std::stop_token stop){

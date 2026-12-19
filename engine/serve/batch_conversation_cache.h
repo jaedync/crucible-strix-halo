@@ -13,6 +13,7 @@
 #include <functional>
 #include <limits>
 #include <map>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <span>
@@ -189,6 +190,7 @@ class BatchConversationCache {
   void SetDirectMargin(uint64_t margin) { direct_margin_ = margin; }
   std::shared_ptr<const Entry> Find(std::span<const int> ids, const ConversationPolicy& policy,
                                    size_t boundary, size_t warmup_start, int rows, bool require_mtp_carry = false) {
+    std::lock_guard lock(index_mutex_);
     const size_t stable = boundary ? boundary : ids.size();
     return Confirm(cache_.FindEntry(ids, policy, std::min(stable, warmup_start), [&](const Entry& entry) {
       return (!require_mtp_carry || entry.snapshot->resume.have_carry) &&
@@ -198,6 +200,7 @@ class BatchConversationCache {
   // Session replay (G15): the longest generated tail this prompt repeats, leaving at least one row to predict.
   std::shared_ptr<const Entry> FindTail(std::span<const int> ids, const ConversationPolicy& policy) {
     if (ids.size() < 2) return {};
+    std::lock_guard lock(index_mutex_);
     return Confirm(cache_.FindEntry(ids, policy, ids.size() - 1,
                                     [](const Entry& entry) { return !entry.snapshot->resume.prompt_only; }));
   }
@@ -206,7 +209,35 @@ class BatchConversationCache {
   std::shared_ptr<const Entry> FindMatching(std::span<const int> ids, const ConversationPolicy& policy,
                                             size_t max_length, Accept accept) {
     if (ids.empty() || max_length == 0) return {};
+    std::lock_guard lock(index_mutex_);
     return Confirm(cache_.FindEntry(ids, policy, std::min(ids.size(), max_length), accept));
+  }
+  // Read-only, thread-safe lookup of the cached snapshot with the longest common token prefix
+  // (at least `min_tokens`) for `policy`. Retains an immutable `shared_ptr<const Snapshot>` before
+  // releasing `index_mutex_` so callers can hash or read its blocks without holding the lock.
+  std::shared_ptr<const Snapshot> FindLongestPrefix(std::span<const int> ids,
+                                                    const ConversationPolicy& policy,
+                                                    size_t min_tokens) const {
+    if (!min_tokens || ids.size() < min_tokens) return {};
+    std::lock_guard lock(index_mutex_);
+    std::shared_ptr<const Snapshot> best;
+    size_t best_common = 0;
+    cache_.ForEach(policy, [&](std::span<const int> key, const Entry& entry) {
+      if (!entry.snapshot) return;
+      const auto& hist = entry.snapshot->hist;
+      if (hist.size() < min_tokens || hist.size() != key.size()) return;
+      const size_t limit = std::min(hist.size(), ids.size());
+      if (limit <= best_common) return;
+      if (!std::equal(hist.begin(), hist.begin() + min_tokens, ids.begin())) return;
+      const size_t common = size_t(
+          std::mismatch(hist.begin() + min_tokens, hist.begin() + limit, ids.begin() + min_tokens).first -
+          hist.begin());
+      if (common > best_common) {
+        best_common = common;
+        best = entry.snapshot;
+      }
+    });
+    return best;
   }
   // What Find and FindTail would restore, without a change to the cache (in-slot checkpoints compare against it).
   size_t PeekFind(std::span<const int> ids, const ConversationPolicy& policy, size_t boundary, size_t warmup_start,
@@ -291,6 +322,7 @@ class BatchConversationCache {
         throw std::runtime_error("session replay needs a generated tail with target state or full MTP rows");
       auto entry = std::make_shared<Entry>(Entry{std::move(lease), std::move(snapshot), CacheRetention::Session, guarded,
                                                  ++serials_, parent, prompt_tokens, lineage});
+      std::lock_guard lock(index_mutex_);
       return Saved(cache_.Insert(hist, policy, bytes, std::move(entry), false, &replaced.fallback),
                    trusted, trusted || proven);
     } catch (const std::bad_alloc&) {
@@ -337,6 +369,7 @@ class BatchConversationCache {
       auto entry = std::make_shared<Entry>(Entry{std::move(lease), std::move(snapshot), frontier.retention, false,
                                                  ++serials_, 0, frontier.position, lineage});
       // A prompt frontier holds client tokens, so it is a confirmed resume point; a speculative one is not yet.
+      std::lock_guard lock(index_mutex_);
       return Saved(cache_.Insert(ids.first(frontier.position), policy, bytes, std::move(entry), false,
                                  &replaced.fallback), !frontier.speculative, proven);
     } catch (const std::bad_alloc&) {
@@ -1167,6 +1200,7 @@ class BatchConversationCache {
   // next turn of a session that has no slot (tests/slot_copy_soak_test.cpp).
   bool Admit(size_t bytes, uint64_t available, bool resident = false, bool speculative = false,
              const SharedSave& share = {}, DeferredEviction* deferred = nullptr) {
+    std::lock_guard lock(index_mutex_);
     const uint64_t reserve = std::max<uint64_t>(HostReserve(), keep_free_);
     const size_t host_bytes = share.host_bytes && share.host_bytes < bytes ? share.host_bytes : bytes;
     // The eviction hook records what each victim frees with the chunks that this save keeps. The plan's protected set
@@ -1296,5 +1330,7 @@ class BatchConversationCache {
   const Item* shared_floor_ = nullptr;
   // Whether the disk tier keeps a state (on disk, or an eviction would write it; review M1). Empty: no disk tier.
   std::function<bool(std::span<const int>, const ConversationPolicy&)> disk_keeps_;
+  // Guards `cache_` index mutations against concurrent read-only lookups (e.g. PD receiver base lookup).
+  mutable std::mutex index_mutex_;
 };
 }  // namespace crucible
