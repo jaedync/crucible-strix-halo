@@ -472,6 +472,7 @@ engine/runtime/qsa_kv_slab.h	engine/runtime/qsa_kv_slab.h	runtime	HIP dynamic pa
 engine/runtime/paged_snapshot_io.h	engine/runtime/paged_snapshot_io.h	runtime	64-token paged KV scatter/gather helpers bridging ConversationStateIO and QsaUnifiedKvController for native PD.	Tests: tests/pd_native_test.cpp.
 engine/model/nemochonk/schema.h	engine/model/nemochonk/schema.h	model/nemochonk	Checkpoint tensor names, types and dimensions.	Tests: tests/nemochonk/.
 engine/model/nemochonk/ablation.h	engine/model/nemochonk/ablation.h	model/nemochonk	Opt-in runtime abliteration sidecar parsing, pinning and reference projection.	Tests: tests/nemochonk/.
+engine/model/nemochonk/draft_loader.h	engine/model/nemochonk/draft_loader.h	model/nemochonk	Optional BF16 MTP draft overlay loader and SHA-256 validator.	Tests: tests/nemochonk/test_loader.cc.
 engine/model/nemochonk/loader.h	engine/model/nemochonk/loader.h	model/nemochonk	Bounded safetensors reader and parameter validation.	Tests: tests/nemochonk/.
 engine/model/nemochonk/weights.h	engine/model/nemochonk/weights.h	model/nemochonk	Weight storage, expert pointer tables and admission.	Tests: tests/nemochonk/.
 engine/model/nemochonk/ops.h	engine/model/nemochonk/ops.h	model/nemochonk	Wide residual, normalization, router and activation operations.	Tests: tests/nemochonk/.

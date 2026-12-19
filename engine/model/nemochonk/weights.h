@@ -1,4 +1,5 @@
 #pragma once
+#include "draft_loader.h"
 #include "loader.h"
 #include "vision.h"
 #include <array>
@@ -180,7 +181,9 @@ struct ScaledMatrix {
 struct NemoCapacityError : std::runtime_error { using std::runtime_error::runtime_error; };
 class Weights {
  public:
-  explicit Weights(const std::string& root, int context, bool exact=true, bool vision=false)
+  explicit Weights(const std::string& root, int context, bool exact=true, bool vision=false,
+                   [[maybe_unused]] const std::string& draft_overlay={},
+                   [[maybe_unused]] const std::string& draft_overlay_sha256={})
       : exact_(exact), vision_(vision) {
     ValidateParams(ReadText(root + "/params.json"));
     auto schema = Schema(vision_);
@@ -207,8 +210,10 @@ class Weights {
     size_t available = 0, total = 0;
     HIP_OK(hipMemGetInfo(&available,&total));
     if (available < need) throw NemoCapacityError("insufficient GPU memory for this context");
+    DraftOverlay draft(exact_,schema,draft_overlay,draft_overlay_sha256);
+    draft_overlay_sha256_ = draft.Sha256Hex();
     if (exact_) PackProjections(root,schema,index,offsets);
-    else PackG64(root,schema,index,offsets);
+    else PackG64(root,schema,index,offsets,draft);
 #else
     const long pages = sysconf(_SC_AVPHYS_PAGES), page = sysconf(_SC_PAGESIZE);
     Require(pages > 0 && page > 0 && uint64_t(pages)*page >= need, "insufficient host memory");
@@ -216,6 +221,7 @@ class Weights {
     Reserve(schema,index);
     Stream(root,schema,index,[&](const std::string& key, uint64_t offset, const uint8_t* src, size_t size) {
 #ifdef __HIPCC__
+      if (auto* trained=draft.Find(key,offset,size)) src=trained;
       if (CompactScales(key)) {
         Require(offset==0,"partial expert scale matrix");
         const std::span<const uint8_t> raw(src,size);
@@ -240,6 +246,7 @@ class Weights {
     });
     MakeTables();
 #ifdef __HIPCC__
+    draft.Finish();
     kernels::linear::StripeW2<><<<dim3(kLatent/16,kExperts,kMoe+1),256>>>(
         reinterpret_cast<uint8_t* const*>(tables_.Data()));
     HIP_OK(hipGetLastError());
@@ -256,6 +263,7 @@ class Weights {
     return reinterpret_cast<const uint8_t* const*>(tables_.Data()) + group*4*kExperts;
   }
   bool HasVision() const noexcept { return vision_; }
+  const std::string& DraftOverlaySha256() const noexcept { return draft_overlay_sha256_; }
 #ifdef __HIPCC__
   kernels::Mx8Matrix Mx8(const std::string& key) const { return scaled_.at(key).view; }
   kernels::huffman::View Lossless(const std::string& key) const { return lossless_.at(key).view; }
@@ -266,6 +274,7 @@ class Weights {
  private:
   const bool exact_;
   const bool vision_;
+  std::string draft_overlay_sha256_;
 #ifdef __HIPCC__
   using Offsets = std::unordered_map<std::string,uint64_t>;
   // Preserve routing and index scores at eight bits. Pack the readout separately.
@@ -277,7 +286,7 @@ class Weights {
     if (key.ends_with(".w1") || key.ends_with(".w2") || key.ends_with(".routed_expert_down_proj")) return 5;
     return 8;
   }
-  void PackG64(const std::string& root, Layout& schema, const Index& index, const Offsets& offsets) {
+  void PackG64(const std::string& root, Layout& schema, const Index& index, const Offsets& offsets, DraftOverlay& draft) {
     Buffer source(kStage), scales(kStage/16), error(sizeof(int));
     std::vector<uint16_t> raw(kStage/2);
     std::vector<float> qs(kStage/64);
@@ -298,9 +307,17 @@ class Weights {
       for (int i=0;i<n;i+=step) {
         const int rows=std::min(n-i,step);
         const size_t start=size_t(source_row+i)*k, count=size_t(rows)*k;
-        read(name,start*2,count*2,raw.data());
-        Buffer::Upload(w,raw.data(),count*2);
-        if (schema.contains(scale)) {
+        auto* trained=draft.Find(name,start*2,count*2);
+        if (trained) {
+          schema.at(name).resident=false;
+          if (schema.contains(scale)) schema.at(scale).resident=false;
+          Buffer::Upload(w,trained,count*2);
+        } else {
+          read(name,start*2,count*2,raw.data());
+          Buffer::Upload(w,raw.data(),count*2);
+        }
+        // The drafter file already supplies the learned BF16 values.
+        if (!trained && schema.contains(scale)) {
           // Match the official projection before requantizing. The BF16
           // source already carries the exponent, not an unscaled FP8 code.
           read(scale,start/8,count/8,qs.data());

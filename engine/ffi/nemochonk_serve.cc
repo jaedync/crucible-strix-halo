@@ -78,6 +78,12 @@ Settings ParseArgs(const ServeConfig& config) {
       const int on = ServeNumber<int>(value);
       if (on != 0 && on != 1) throw std::runtime_error("--vision must be 0 or 1");
       load.vision = on != 0;
+    } else if (flag == "--draft-overlay") {
+      if (value.empty()) throw std::runtime_error("--draft-overlay cannot be empty");
+      load.draft_overlay = value;
+    } else if (flag == "--draft-overlay-sha256") {
+      if (value.empty()) throw std::runtime_error("--draft-overlay-sha256 cannot be empty");
+      load.draft_overlay_sha256 = value;
     } else if (flag == "--state-dir") {
       if (value.empty()) throw std::runtime_error("--state-dir cannot be empty");
       session.state_dir = value;
@@ -105,6 +111,8 @@ Settings ParseArgs(const ServeConfig& config) {
   if (seen.contains("--no-mtp")) load.mtp_window = 0;
   if (replay && !session.cache_mib) throw std::runtime_error("session replay needs --conversation-cache-mib");
   if (!seen.contains("--slot-resume")) session.slot_resume = replay;
+  if (!load.draft_overlay_sha256.empty() && load.draft_overlay.empty())
+    throw std::runtime_error("--draft-overlay-sha256 requires --draft-overlay");
   // The session admits the host cache with the extra slots after the model loads.
   load.host_reserve_mib = session.host_reserve_mib;
   session.slot_contexts.assign(session.slots, load.context);
