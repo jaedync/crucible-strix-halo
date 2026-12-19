@@ -1869,6 +1869,8 @@ int main() {
       auto ev_cont = session.Open(3, r_cont);
       assert(ev_cont.front().cached_tokens == 128);
       session.Close(3);
+      // The prefix hit proves both pages shared, so Close(3) writes them through to SSD (#169).
+      assert(model.extract_kv_calls == 2);
 
       // 4. Async SSD spill of cold leaves -> persists to state_dir and frees UMA pages!
       session.SetNvmeTempOverrideForTest(45.0);
@@ -1877,7 +1879,7 @@ int main() {
       session.FlushSpills();
       assert(session.PagePool()->Counts().cold_cached_pages == 0);
       assert(session.PagePool()->Counts().free_pages == 8);
-      assert(model.extract_kv_calls == 2);
+      assert(model.extract_kv_calls == 4);
 
       // 5. Reopen stock prompt -> reloads BOTH pages + GDP checkpoint from SSD with SHA-256 verification!
       auto ev_reload = session.Open(4, r_cont);
