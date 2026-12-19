@@ -161,6 +161,7 @@ class QsaUnifiedKvController {
 
     kv_pool_ = std::make_unique<KvPagePool>(pcfg);
     admission_ = std::make_unique<FifoAdmissionController>(*kv_pool_);
+    RefreshGpuMem();
     slots_.resize(static_cast<size_t>(opts_.max_slots));
 
     if (!opts_.state_dir.empty()) {
@@ -206,6 +207,7 @@ class QsaUnifiedKvController {
   bool ShrinkTailSegmentNow(bool allow_spill_cold) { return ExecuteShrinkTailSegment(allow_spill_cold); }
 
   void TickMaintenance() {
+    RefreshGpuMem();
     DrainSpillCompletions();
     EnqueueProvenWriteThroughs();
     MaybeContractSegments();
@@ -265,6 +267,7 @@ class QsaUnifiedKvController {
     }
 
     PrefixPlan plan = kv_pool_->PlanPrefix(pool_tenant, prompt_tokens, images, matched_tokens);
+    RefreshGpuMem();  // open is a maintenance point: the decode path reuses this reading
     if (!kv_pool_->CanAdmitPlan(plan) || NeedsLowWaterExpand(plan.new_pages_needed, plan.cold_matched_pages)) {
       EnsurePagesOrExpand(plan.new_pages_needed, plan.cold_matched_pages);
       plan = kv_pool_->PlanPrefix(pool_tenant, prompt_tokens, images, matched_tokens);
@@ -885,6 +888,11 @@ class QsaUnifiedKvController {
     expand_backoff_until_s_ = ElapsedSeconds() + kExpandBackoffSeconds;
   }
 
+  void RefreshGpuMem() {
+    pressure_.RefreshGpuMem(uint64_t(kv_pool_->AllocatedSegments()) * kv_pool_->PagesPerSegment() *
+                            opts_.page_payload_bytes);
+  }
+
   bool NeedsLowWaterExpand(uint32_t need_pages, uint32_t cold_matched_pages) const noexcept {
     if (!kv_pool_->CanExpandSegment()) return false;
     const uint64_t avail = ExpandAvailablePages(cold_matched_pages);
@@ -919,6 +927,12 @@ class QsaUnifiedKvController {
       const nemochonk::HostPressureSample ps = pressure_.ReadFresh();
       if (ps.valid && (ps.host_available_bytes < opts_.reserve_bytes ||
                        ps.host_available_bytes - opts_.reserve_bytes < seg_bytes)) {
+        NoteExpandCeiling();
+        break;
+      }
+      // MemAvailable can miss GPU allocations (LXC containers), so the GPU counters must agree too.
+      const uint64_t pool_bytes = uint64_t(kv_pool_->AllocatedSegments()) * seg_bytes;
+      if (!nemochonk::GpuMemHasRoomForSegment(ps, pool_bytes, seg_bytes, opts_.reserve_bytes)) {
         NoteExpandCeiling();
         break;
       }

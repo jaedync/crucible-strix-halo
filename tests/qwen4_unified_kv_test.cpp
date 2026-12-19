@@ -1550,7 +1550,7 @@ void TestDecodeCommandsDoNoHostProbes() {
 void TestExpandBeforeEvictingColdPages() {
   constexpr size_t kPageBytes = 64 * 128;
   constexpr size_t kGdnBytes = 256;
-  auto run = [&](uint64_t host_available) {
+  auto run = [&](nemochonk::HostPressureSample sample) {
     MockQsaKvSlab slab(kPageBytes, kGdnBytes, 2);
     QsaKvPoolOptions opts;
     opts.max_slots = 2;
@@ -1561,7 +1561,7 @@ void TestExpandBeforeEvictingColdPages() {
     opts.recurrent_checkpoint_bytes = kGdnBytes;
     opts.reserve_bytes = 8ULL << 30;
     QsaUnifiedKvController ctrl(slab, opts);
-    ctrl.SetHostPressureOverrideForTest(nemochonk::HostPressureSample{host_available, 0.0, true});
+    ctrl.SetHostPressureOverrideForTest(sample);
     CHECK(ctrl.OpenRequest(1, 0, 1, kLocalTenant, MakeTokens(1000, 192), {}, "auto").ok);
     ctrl.CanonicalizeCompleted(0, 192);
     ctrl.ReleaseSlot(0, 192, /*keep_in_cache=*/true);
@@ -1571,12 +1571,18 @@ void TestExpandBeforeEvictingColdPages() {
     ctrl.Pool().CheckInvariants();
     return std::pair{ctrl.Pool().Stats().segment_expands, ctrl.Pool().Stats().cold_evictions};
   };
-  const auto [roomy_expands, roomy_evictions] = run(64ULL << 30);
+  const auto [roomy_expands, roomy_evictions] = run(nemochonk::HostPressureSample{64ULL << 30, 0.0, true});
   CHECK(roomy_expands >= 1);
   CHECK(roomy_evictions == 0);
-  const auto [tight_expands, tight_evictions] = run(4ULL << 30);
+  const auto [tight_expands, tight_evictions] = run(nemochonk::HostPressureSample{4ULL << 30, 0.0, true});
   CHECK(tight_expands == 0);
   CHECK(tight_evictions >= 1);
+  // LXC: MemAvailable shows the host total, but GTT is nearly full. No expand.
+  nemochonk::HostPressureSample lxc{120ULL << 30, 0.0, true};
+  lxc.gpu = nemochonk::GpuMemCounters{99ULL << 30, 100ULL << 30, 0, 0, 0};
+  const auto [gtt_expands, gtt_evictions] = run(lxc);
+  CHECK(gtt_expands == 0);
+  CHECK(gtt_evictions >= 1);
   std::printf("PASS TestExpandBeforeEvictingColdPages\n");
 }
 

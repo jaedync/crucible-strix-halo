@@ -37,11 +37,42 @@
 
 namespace crucible::nemochonk {
 
+// amdgpu memory counters (/sys/class/drm/card*/device/mem_info_*), plus the KV pool's own
+// allocation when they were read, so a later decision can add what the pool allocated since.
+struct GpuMemCounters {
+  uint64_t gtt_used = 0;
+  uint64_t gtt_total = 0;
+  uint64_t vram_used = 0;
+  uint64_t vram_total = 0;
+  uint64_t pool_bytes_at_sample = 0;
+};
+
 struct HostPressureSample {
   uint64_t host_available_bytes = 0;
   std::optional<double> psi_some_avg10;
   bool valid = false;
+  // Inside an LXC container MemAvailable reports the host total (about 127 GB on a 128 GB Strix
+  // Halo) and misses GPU allocations, so the expand decision also checks the GPU counters.
+  std::optional<GpuMemCounters> gpu;
 };
+
+// True when one more KV segment of seg_bytes fits in GPU memory above reserve_bytes. GPU use is
+// the last counter reading plus what the pool allocated since (the counters are read only on the
+// maintenance path, never in decode). Without counters (no amdgpu, unreadable) there is no limit
+// here; the host-RAM check and the allocation failure path still apply.
+inline bool GpuMemHasRoomForSegment(const HostPressureSample& ps, uint64_t pool_bytes_now, uint64_t seg_bytes,
+                                    uint64_t reserve_bytes) noexcept {
+  if (!ps.gpu.has_value()) return true;
+  const GpuMemCounters& g = *ps.gpu;
+  const uint64_t capacity = g.gtt_total + g.vram_total;
+  uint64_t used = g.gtt_used + g.vram_used;
+  if (pool_bytes_now >= g.pool_bytes_at_sample) {
+    used += pool_bytes_now - g.pool_bytes_at_sample;
+  } else {
+    used -= std::min(used, g.pool_bytes_at_sample - pool_bytes_now);
+  }
+  return used < capacity && capacity - used >= reserve_bytes && capacity - used - reserve_bytes >= seg_bytes;
+}
 
 // Reads live host available memory (MemAvailable - CmaFree from /proc/meminfo) and optional
 // Linux PSI (/proc/pressure/memory some avg10) with a 0.5 s cache TTL and test override hook.
@@ -52,12 +83,55 @@ class HostPressureReader {
     if (override_.has_value()) return *override_;
     const auto now = std::chrono::steady_clock::now();
     if (has_sample_ && std::chrono::duration<double>(now - last_sample_).count() < 0.5) {
-      return last_;
+      return WithGpu(last_);
     }
     last_sample_ = now;
     has_sample_ = true;
     last_ = probe_hook_ ? probe_hook_() : ProbeHost();
-    return last_;
+    return WithGpu(last_);
+  }
+
+  // Reads the amdgpu counters. Call it on the maintenance path (tick, open), never in decode.
+  void RefreshGpuMem(uint64_t pool_bytes) {
+    std::lock_guard<std::mutex> lock(mu_);
+    gpu_ = ProbeDrm(drm_root_);
+    if (gpu_.has_value()) gpu_->pool_bytes_at_sample = pool_bytes;
+  }
+
+  // DRM probes run on the calling thread. Tests use it to prove the decode thread does none.
+  static uint64_t DrmProbesOnThisThread() noexcept { return DrmProbes(); }
+
+  void SetDrmRootForTest(std::filesystem::path root) {
+    std::lock_guard<std::mutex> lock(mu_);
+    drm_root_ = std::move(root);
+  }
+
+  // The amdgpu card with the largest GTT (the APU); nullopt if no card exposes the counters.
+  static std::optional<GpuMemCounters> ProbeDrm(const std::filesystem::path& root = "/sys/class/drm") {
+    namespace fs = std::filesystem;
+    ++DrmProbes();
+    std::error_code ec;
+    fs::directory_iterator it(root, ec);
+    if (ec) return std::nullopt;
+    std::optional<GpuMemCounters> best;
+    for (const fs::directory_iterator end; it != end; it.increment(ec)) {
+      if (ec) break;
+      const std::string name = it->path().filename().string();
+      // card0 is a device; card0-DP-1 is a connector.
+      if (!name.starts_with("card") || name.find('-') != std::string::npos) continue;
+      const fs::path dev = it->path() / "device";
+      const auto gtt_total = ReadCounter(dev / "mem_info_gtt_total");
+      const auto gtt_used = ReadCounter(dev / "mem_info_gtt_used");
+      if (!gtt_total || !gtt_used || *gtt_total == 0) continue;
+      if (best.has_value() && best->gtt_total >= *gtt_total) continue;
+      GpuMemCounters g;
+      g.gtt_total = *gtt_total;
+      g.gtt_used = *gtt_used;
+      g.vram_used = ReadCounter(dev / "mem_info_vram_used").value_or(0);
+      g.vram_total = ReadCounter(dev / "mem_info_vram_total").value_or(0);
+      best = g;
+    }
+    return best;
   }
 
   void Invalidate() {
@@ -71,7 +145,7 @@ class HostPressureReader {
     last_sample_ = std::chrono::steady_clock::now();
     has_sample_ = true;
     last_ = probe_hook_ ? probe_hook_() : ProbeHost();
-    return last_;
+    return WithGpu(last_);
   }
 
   void SetOverrideForTest(std::optional<HostPressureSample> sample) {
@@ -101,12 +175,31 @@ class HostPressureReader {
   }
 
  private:
+  static uint64_t& DrmProbes() noexcept {
+    thread_local uint64_t probes = 0;
+    return probes;
+  }
+
+  HostPressureSample WithGpu(HostPressureSample s) const {
+    if (!s.gpu.has_value()) s.gpu = gpu_;
+    return s;
+  }
+
+  static std::optional<uint64_t> ReadCounter(const std::filesystem::path& p) {
+    std::ifstream f(p);
+    uint64_t v = 0;
+    if (!(f >> v)) return std::nullopt;
+    return v;
+  }
+
   std::mutex mu_;
   std::optional<HostPressureSample> override_;
   std::function<HostPressureSample()> probe_hook_;
   std::chrono::steady_clock::time_point last_sample_{};
   bool has_sample_ = false;
   HostPressureSample last_{};
+  std::optional<GpuMemCounters> gpu_;
+  std::filesystem::path drm_root_ = "/sys/class/drm";
 };
 
 // NVMe temperature for the spill thermal gate: the maximum across all NVMe hwmon devices,

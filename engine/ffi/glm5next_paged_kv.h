@@ -160,6 +160,7 @@ class Glm5NextPagedKvManager {
 
     kv_pool_ = std::make_unique<KvPagePool>(pcfg);
     admission_ = std::make_unique<FifoAdmissionController>(*kv_pool_);
+    RefreshGpuMem();
 
     if (!opts_.state_dir.empty()) {
       crucible::nemochonk::SpillStoreConfig scfg;
@@ -215,6 +216,7 @@ class Glm5NextPagedKvManager {
   }
 
   void TickMaintenance() {
+    RefreshGpuMem();
     DrainSpillCompletions();
     MaybeContractSegments();
   }
@@ -276,6 +278,7 @@ class Glm5NextPagedKvManager {
       out.error = "glm5next: prompt exceeds unified KV pool capacity";
       return out;
     }
+    RefreshGpuMem();  // open is a maintenance point: the decode path reuses this reading
     if (NeedsLowWaterExpand(plan.new_pages_needed, plan.cold_matched_pages)) {
       EnsurePagesOrExpand(plan.new_pages_needed, plan.cold_matched_pages);
     }
@@ -839,6 +842,11 @@ class Glm5NextPagedKvManager {
     expand_backoff_until_s_ = ElapsedSeconds() + kExpandBackoffSeconds;
   }
 
+  void RefreshGpuMem() {
+    pressure_.RefreshGpuMem(uint64_t(kv_pool_->AllocatedSegments()) *
+                            geom_.SegmentAllocBytes(kv_pool_->PagesPerSegment()));
+  }
+
   bool NeedsLowWaterExpand(uint32_t need_pages, uint32_t cold_matched_pages) const noexcept {
     if (!kv_pool_->CanExpandSegment()) return false;
     const uint64_t avail = ExpandAvailablePages(cold_matched_pages);
@@ -857,6 +865,12 @@ class Glm5NextPagedKvManager {
       // C2: Re-probe fresh host headroom on every expansion iteration.
       const auto ps = pressure_.ReadFresh();
       if (ps.valid && (ps.host_available_bytes < reserve_bytes_ || ps.host_available_bytes - reserve_bytes_ < seg_bytes)) {
+        NoteExpandCeiling();
+        break;
+      }
+      // MemAvailable can miss GPU allocations (LXC containers), so the GPU counters must agree too.
+      const uint64_t pool_bytes = uint64_t(kv_pool_->AllocatedSegments()) * seg_bytes;
+      if (!crucible::nemochonk::GpuMemHasRoomForSegment(ps, pool_bytes, seg_bytes, reserve_bytes_)) {
         NoteExpandCeiling();
         break;
       }

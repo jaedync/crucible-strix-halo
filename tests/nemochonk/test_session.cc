@@ -1177,6 +1177,7 @@ void CheckDecodeHotPathDoesNoHostProbes() {
     session.PrefillBatch({2});
 
     const uint64_t thread_probes = NvmeThermalReader::SysfsProbesOnThisThread();
+    const uint64_t drm_probes = HostPressureReader::DrmProbesOnThisThread();
     const int pressure_before = pressure_probes.load();
     const uint32_t expands_before = uint32_t(session.PagePool()->Stats().segment_expands);
     // Stop before the last token: request completion (Release) may contract, by design.
@@ -1186,6 +1187,7 @@ void CheckDecodeHotPathDoesNoHostProbes() {
     assert(uint32_t(session.PagePool()->Stats().segment_expands) == expands_before);
     assert(pressure_probes.load() == pressure_before);
     assert(NvmeThermalReader::SysfsProbesOnThisThread() == thread_probes);
+    assert(HostPressureReader::DrmProbesOnThisThread() == drm_probes);
     // The 1 Hz kv-pool status poll reports the temperature without a sysfs probe.
     assert(session.KvPoolStatusJson().find("\"nvme_temp_c\":41.0") != std::string::npos);
     assert(NvmeThermalReader::SysfsProbesOnThisThread() == thread_probes);
@@ -1202,9 +1204,10 @@ void CheckDecodeHotPathDoesNoHostProbes() {
     assert(thermal.CachedCelsius() == 52.0);
     assert(NvmeThermalReader::SysfsProbesOnThisThread() == thread_probes);
 
-    // The maintenance path still contracts segments.
+    // The maintenance path still contracts segments and reads the GPU counters.
     session.TickMaintenance();
     assert(pressure_probes.load() > pressure_before);
+    assert(HostPressureReader::DrmProbesOnThisThread() > drm_probes);
   }
   fs::remove_all(root);
   std::puts("NemoChonk decode hot path does no sysfs or procfs probes (#168) passed");
@@ -1213,7 +1216,7 @@ void CheckDecodeHotPathDoesNoHostProbes() {
 // evicted cached pages of active conversations although it could grow. It must grow a segment
 // while host headroom permits, and evict cold pages only at the host or GTT ceiling.
 void CheckExpandBeforeEvictingColdPages() {
-  auto run = [](uint64_t host_available) {
+  auto run = [](HostPressureSample sample) {
     HotPathPagedMock model;
     NemoPagedOptions opts;
     opts.kv_pages_per_segment = 4;
@@ -1221,7 +1224,7 @@ void CheckExpandBeforeEvictingColdPages() {
     opts.kv_max_segments = 4;
     opts.reserve_bytes = 8ULL << 30;
     NemoSession session(model, 1024, true, 64, true, 2, {}, opts);
-    session.SetHostPressureOverrideForTest(HostPressureSample{host_available, 0.0, true});
+    session.SetHostPressureOverrideForTest(sample);
     OpenRequest a;
     a.ids.resize(192);
     for (int i = 0; i < 192; ++i) a.ids[i] = 100 + i;
@@ -1241,15 +1244,116 @@ void CheckExpandBeforeEvictingColdPages() {
     assert(session.KvPoolStatusJson().find("\"nvme_temp_c\":null") != std::string::npos);
     return std::pair{session.PagePool()->Stats().segment_expands, session.PagePool()->Stats().cold_evictions};
   };
-  const auto [roomy_expands, roomy_evictions] = run(64ULL << 30);
+  const auto [roomy_expands, roomy_evictions] = run(HostPressureSample{64ULL << 30, 0.0, true});
   assert(roomy_expands >= 1);
   assert(roomy_evictions == 0);
   // At the host ceiling (available RAM below the reserve) cold pages are the only source.
-  const auto [tight_expands, tight_evictions] = run(4ULL << 30);
+  const auto [tight_expands, tight_evictions] = run(HostPressureSample{4ULL << 30, 0.0, true});
   assert(tight_expands == 0);
   assert(tight_evictions >= 1);
+  // Inside an LXC container MemAvailable shows the host total and misses GPU allocations. The
+  // GTT counters near their total must stop the expansion.
+  HostPressureSample lxc{120ULL << 30, 0.0, true};
+  lxc.gpu = GpuMemCounters{/*gtt_used=*/99ULL << 30, /*gtt_total=*/100ULL << 30, /*vram_used=*/0, /*vram_total=*/0,
+                           /*pool_bytes_at_sample=*/0};
+  const auto [gtt_expands, gtt_evictions] = run(lxc);
+  assert(gtt_expands == 0);
+  assert(gtt_evictions >= 1);
+  // The same counters with room to spare do not block it.
+  lxc.gpu->gtt_used = 40ULL << 30;
+  const auto [gtt_ok_expands, gtt_ok_evictions] = run(lxc);
+  assert(gtt_ok_expands >= 1);
+  assert(gtt_ok_evictions == 0);
+
+  // The amdgpu counters come from the card with the largest GTT; connectors are skipped. The
+  // reader keeps the last reading and the pool size at that time for later decisions.
+  {
+    namespace fs = std::filesystem;
+    const fs::path drm = fs::path("/tmp") / ("crucible-drm-test-" + std::to_string(::getpid()));
+    fs::remove_all(drm);
+    assert(!HostPressureReader::ProbeDrm(drm).has_value());
+    fs::create_directories(drm / "card0/device");
+    fs::create_directories(drm / "card0-DP-1/device");
+    fs::create_directories(drm / "card1/device");
+    WriteSmallFile(drm / "card0/device/mem_info_gtt_total", "107374182400\n");
+    WriteSmallFile(drm / "card0/device/mem_info_gtt_used", "53687091200\n");
+    WriteSmallFile(drm / "card0/device/mem_info_vram_total", "536870912\n");
+    WriteSmallFile(drm / "card0/device/mem_info_vram_used", "268435456\n");
+    WriteSmallFile(drm / "card0-DP-1/device/mem_info_gtt_total", "999999999999\n");
+    WriteSmallFile(drm / "card0-DP-1/device/mem_info_gtt_used", "0\n");
+    WriteSmallFile(drm / "card1/device/mem_info_gtt_total", "1073741824\n");
+    WriteSmallFile(drm / "card1/device/mem_info_gtt_used", "0\n");
+    const auto g = HostPressureReader::ProbeDrm(drm);
+    assert(g.has_value() && g->gtt_total == (100ULL << 30) && g->gtt_used == (50ULL << 30));
+    assert(g->vram_total == (512ULL << 20) && g->vram_used == (256ULL << 20));
+    HostPressureReader reader;
+    reader.SetDrmRootForTest(drm);
+    reader.SetProbeHookForTest([] { return HostPressureSample{120ULL << 30, 0.0, true}; });
+    assert(!reader.ReadFresh().gpu.has_value());
+    reader.RefreshGpuMem(/*pool_bytes=*/10ULL << 30);
+    const auto s = reader.ReadFresh();
+    assert(s.gpu.has_value() && s.gpu->pool_bytes_at_sample == (10ULL << 30));
+    // 100 GiB GTT + 0.5 GiB VRAM, 50.25 GiB used, 8 GiB reserve: a 40 GiB segment fits, until the
+    // pool itself grows by 10 GiB after the reading.
+    assert(GpuMemHasRoomForSegment(s, 10ULL << 30, 40ULL << 30, 8ULL << 30));
+    assert(!GpuMemHasRoomForSegment(s, 20ULL << 30, 40ULL << 30, 8ULL << 30));
+    fs::remove_all(drm);
+  }
   std::puts("NemoChonk expands segments before it evicts cold pages passed");
 }
+// Field report (v0.49.0, 4 sessions at 85K-210K tokens): the pool stayed at 8 of 121 segments and
+// evicted each session's cached tail with about 60 GB free, so the hit rate fell from 93-100% to 80%.
+// Four sessions that grow past the allocated segments must expand, not evict, while headroom remains.
+void CheckFourSessionsExpandWithoutEvicting() {
+  HotPathPagedMock model;
+  NemoPagedOptions opts;
+  opts.kv_pages_per_segment = 4;
+  opts.kv_min_segments = 1;
+  opts.kv_max_segments = 32;
+  opts.reserve_bytes = 8ULL << 30;
+  NemoSession session(model, 4096, true, 4096, true, 4, {}, opts);
+  session.SetHostPressureOverrideForTest(HostPressureSample{64ULL << 30, 0.0, true});
+  std::array<OpenRequest, 4> conv;
+  for (int c = 0; c < 4; ++c) {
+    conv[c].ids.resize(150);
+    for (int i = 0; i < 150; ++i) conv[c].ids[i] = 1000 * (c + 1) + i;
+    conv[c].max_tokens = 6;
+    conv[c].default_stop = false;
+  }
+  for (int turn = 0; turn < 3; ++turn) {
+    // All 4 sessions are live together, as in multi-agent traffic.
+    for (int c = 0; c < 4; ++c) {
+      const auto ev = session.Open(uint64_t(1000 + 100 * turn + c), conv[c]);
+      assert(ev.front().kind == CRUCIBLE_EVENT_OPENED);
+      if (turn > 0) assert(ev.front().cached_tokens > 0);
+    }
+    std::vector<uint64_t> ids;
+    for (int c = 0; c < 4; ++c) ids.push_back(uint64_t(1000 + 100 * turn + c));
+    std::array<std::vector<int>, 4> gen;
+    auto collect = [&](const Events& evs) {
+      for (const auto& e : evs) {
+        if (e.kind != CRUCIBLE_EVENT_TOKEN) continue;
+        for (int c = 0; c < 4; ++c) if (e.request_id == uint64_t(1000 + 100 * turn + c)) gen[c].push_back(e.token);
+      }
+    };
+    collect(session.PrefillBatch(ids));
+    for (int step = 0; step < 16; ++step) {
+      std::vector<uint64_t> live;
+      for (int c = 0; c < 4; ++c) if (int(gen[c].size()) < conv[c].max_tokens) live.push_back(ids[c]);
+      if (live.empty()) break;
+      collect(session.Step(live));
+    }
+    for (int c = 0; c < 4; ++c) {
+      conv[c].ids.insert(conv[c].ids.end(), gen[c].begin(), gen[c].end());
+      for (int i = 0; i < 90; ++i) conv[c].ids.push_back(50000 + 1000 * c + 100 * turn + i);
+    }
+  }
+  session.PagePool()->CheckInvariants();
+  assert(session.PagePool()->Stats().segment_expands > 0);
+  assert(session.PagePool()->Stats().cold_evictions == 0);
+  std::puts("NemoChonk 4 growing sessions expand without evicting passed");
+}
+
 // Runs one turn to completion and returns the generated tokens.
 static std::vector<int> RunTurn(NemoSession& session, uint64_t id, const OpenRequest& r, int* cached = nullptr) {
   const auto opened = session.Open(id, r);
@@ -2931,4 +3035,5 @@ int main() {
   CheckDecodeHotPathDoesNoHostProbes();
   CheckExpandBeforeEvictingColdPages();
   CheckOffGridCheckpointsSupersededAndPruned();
+  CheckFourSessionsExpandWithoutEvicting();
 }

@@ -1218,7 +1218,7 @@ static void TestDecodeCommitDoesNoThermalSysfsProbes() {
 // grow a segment while host headroom permits, and evict cold pages only at the ceiling.
 static void TestExpandBeforeEvictingColdPages() {
   const auto tiny = MakeTinyConfig();
-  auto run = [&](uint64_t host_available) {
+  auto run = [&](crucible::nemochonk::HostPressureSample sample) {
     FakePagedStorage storage(tiny, /*pps=*/4, /*init_segs=*/1, /*max_segs=*/4, /*slots=*/2);
     Glm5NextPagedKvOptions opts;
     opts.pages_per_segment = 4;
@@ -1230,7 +1230,7 @@ static void TestExpandBeforeEvictingColdPages() {
     opts.reserve_bytes = 8ULL << 30;
     opts.spill_identity = "glm5next-expand-v1";
     Glm5NextPagedKvManager mgr(tiny, storage, opts);
-    mgr.SetHostPressureOverrideForTest(crucible::nemochonk::HostPressureSample{host_available, 0.0, true});
+    mgr.SetHostPressureOverrideForTest(sample);
     std::vector<int> a(192);
     for (int i = 0; i < 192; ++i) a[size_t(i)] = 100 + i;
     CHECK(mgr.OpenSequence(0, 1, 1, kLocalTenant, a, {}, 16, "auto", false).admitted);
@@ -1245,12 +1245,18 @@ static void TestExpandBeforeEvictingColdPages() {
     mgr.Pool().CheckInvariants();
     return std::pair{mgr.Pool().Stats().segment_expands, mgr.Pool().Stats().cold_evictions};
   };
-  const auto [roomy_expands, roomy_evictions] = run(64ULL << 30);
+  const auto [roomy_expands, roomy_evictions] = run(crucible::nemochonk::HostPressureSample{64ULL << 30, 0.0, true});
   CHECK(roomy_expands >= 1u);
   CHECK(roomy_evictions == 0u);
-  const auto [tight_expands, tight_evictions] = run(4ULL << 30);
+  const auto [tight_expands, tight_evictions] = run(crucible::nemochonk::HostPressureSample{4ULL << 30, 0.0, true});
   CHECK(tight_expands == 0u);
   CHECK(tight_evictions >= 1u);
+  // LXC: MemAvailable shows the host total, but GTT is nearly full. No expand.
+  crucible::nemochonk::HostPressureSample lxc{120ULL << 30, 0.0, true};
+  lxc.gpu = crucible::nemochonk::GpuMemCounters{99ULL << 30, 100ULL << 30, 0, 0, 0};
+  const auto [gtt_expands, gtt_evictions] = run(lxc);
+  CHECK(gtt_expands == 0u);
+  CHECK(gtt_evictions >= 1u);
 }
 
 // #176: a turn whose active pages sit between the shrink cap (half of the remaining segments) and

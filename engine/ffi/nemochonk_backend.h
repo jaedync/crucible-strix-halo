@@ -138,6 +138,7 @@ class NemoSession final : public ffi::SessionBackend {
       pcfg.spill.max_nvme_temp_c = 73.0;
       kv_pool_ = std::make_unique<KvPagePool>(pcfg);
       admission_ = std::make_unique<FifoAdmissionController>(*kv_pool_);
+      RefreshGpuMem();
       if (!paged_opts.state_dir.empty()) {
         SpillStoreConfig scfg;
         scfg.state_dir = paged_opts.state_dir;
@@ -182,6 +183,7 @@ class NemoSession final : public ffi::SessionBackend {
   }
   void TickMaintenance() override {
     if (!paged_ || !kv_pool_ || poisoned_) return;
+    RefreshGpuMem();
     DrainSpillCompletions();
     MaybeContractSegments();
     PruneOrphanedOffGridCheckpoints();
@@ -501,6 +503,7 @@ class NemoSession final : public ffi::SessionBackend {
         paged_match = FindPagedMatch(pool_tenant, eff.ids, imgs, img_spans, best_off, best_full_cid);
       }
       PrefixPlan plan = kv_pool_->PlanPrefix(pool_tenant, eff.ids, img_spans, paged_match);
+      RefreshGpuMem();  // open is a maintenance point: the decode path reuses this reading
       if (!kv_pool_->CanAdmitPlan(plan) || NeedsLowWaterExpand(plan.new_pages_needed, plan.cold_matched_pages)) {
         EnsurePagesOrExpand(plan.new_pages_needed, plan.cold_matched_pages);
         plan = kv_pool_->PlanPrefix(pool_tenant, eff.ids, img_spans, paged_match);
@@ -1074,6 +1077,10 @@ class NemoSession final : public ffi::SessionBackend {
     pressure_ceiling_ = true;
     expand_backoff_until_s_ = ElapsedSeconds() + kExpandBackoffSeconds;
   }
+  void RefreshGpuMem() {
+    pressure_.RefreshGpuMem(uint64_t(kv_pool_->AllocatedSegments()) * kv_pool_->PagesPerSegment() *
+                            kNemoPagePayloadBytes);
+  }
   bool NeedsLowWaterExpand(uint32_t need_pages, uint32_t cold_matched_pages) const noexcept {
     if (!kv_pool_ || !kv_pool_->CanExpandSegment()) return false;
     const uint64_t avail = ExpandAvailablePages(cold_matched_pages);
@@ -1105,6 +1112,12 @@ class NemoSession final : public ffi::SessionBackend {
       const HostPressureSample ps = pressure_.ReadFresh();
       if (ps.valid && (ps.host_available_bytes < reserve_bytes_ ||
                        ps.host_available_bytes - reserve_bytes_ < seg_bytes)) {
+        NoteExpandCeiling();
+        break;
+      }
+      // MemAvailable can miss GPU allocations (LXC containers), so the GPU counters must agree too.
+      const uint64_t pool_bytes = uint64_t(kv_pool_->AllocatedSegments()) * seg_bytes;
+      if (!GpuMemHasRoomForSegment(ps, pool_bytes, seg_bytes, reserve_bytes_)) {
         NoteExpandCeiling();
         break;
       }
