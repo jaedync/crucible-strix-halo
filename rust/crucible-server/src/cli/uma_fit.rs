@@ -13,7 +13,9 @@ use crucible_chat::pyjson;
 use crucible_chat::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Read;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 const KIB_PER_GIB: u64 = 1024 * 1024;
@@ -480,8 +482,9 @@ pub(super) fn resolve_dsv41_expert_stream(
         return Err("--dsv41-expert-cache must be 0 or >= 512 MiB".into());
     }
     let store_dir = match store {
-        Some(dir) if !dir.is_empty() => PathBuf::from(dir),
-        _ => PathBuf::from(format!("{}-expert-sidecar", checkpoint.display())),
+        Some("") => return Err("--dsv41-expert-store must not be empty".into()),
+        Some(dir) => PathBuf::from(dir),
+        None => PathBuf::from(format!("{}-expert-sidecar", checkpoint.display())),
     };
     Ok(Some(Dsv41ExpertStream { cache_mib: cache_mib as u64, store_dir, trace }))
 }
@@ -525,6 +528,18 @@ fn parse_u64_field(text: &str, what: &str) -> Result<u64, String> {
     text.parse::<u64>().map_err(|_| format!("invalid {what} in schema"))
 }
 
+const DSV41_MAX_MANIFEST_BYTES: u64 = 64 << 20;
+const DSV41_MAX_EXPERT_RECORDS: u64 = 1 << 20;
+
+fn open_dsv41_sidecar_regular(path: &Path) -> std::io::Result<(fs::File, fs::Metadata)> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    let meta = file.metadata()?;
+    Ok((file, meta))
+}
+
 #[derive(Debug)]
 struct Dsv41ExpertSidecarAccounting {
     cache_bytes: u64,
@@ -548,7 +563,7 @@ fn dsv41_expert_sidecar_accounting(
 ) -> Result<Dsv41ExpertSidecarAccounting, String> {
     let store = &stream.store_dir;
     let bin = store.join("experts.bin");
-    let bin_meta = fs::metadata(&bin).map_err(|e| {
+    let (_, bin_meta) = open_dsv41_sidecar_regular(&bin).map_err(|e| {
         format!(
             "DeepSeek-V4.1 expert streaming sidecar missing {}: {e} \
              (build it with tools/build_dsv41_expert_sidecar.py or pass --dsv41-expert-store)",
@@ -559,8 +574,23 @@ fn dsv41_expert_sidecar_accounting(
         return Err(format!("DeepSeek-V4.1 expert streaming sidecar {} is not a non-empty regular file", bin.display()));
     }
     let manifest = store.join("manifest.tsv");
-    let text = fs::read_to_string(&manifest)
+    let (mut manifest_file, manifest_meta) = open_dsv41_sidecar_regular(&manifest)
         .map_err(|e| format!("DeepSeek-V4.1 expert streaming manifest unreadable {}: {e}", manifest.display()))?;
+    if !manifest_meta.is_file()
+        || manifest_meta.len() == 0
+        || manifest_meta.len() > DSV41_MAX_MANIFEST_BYTES
+    {
+        return Err(format!("DeepSeek-V4.1 expert streaming manifest has an invalid size or type: {}", manifest.display()));
+    }
+    let mut text = String::new();
+    manifest_file
+        .by_ref()
+        .take(DSV41_MAX_MANIFEST_BYTES + 1)
+        .read_to_string(&mut text)
+        .map_err(|e| format!("DeepSeek-V4.1 expert streaming manifest unreadable {}: {e}", manifest.display()))?;
+    if text.len() as u64 > DSV41_MAX_MANIFEST_BYTES {
+        return Err(format!("DeepSeek-V4.1 expert streaming manifest is too large: {}", manifest.display()));
+    }
     let layers = cfg.num_hidden_layers.max(0) as u64;
     let experts = cfg.n_routed_experts.max(0) as u64;
     let hidden = cfg.hidden_size.max(0) as u64;
@@ -568,12 +598,19 @@ fn dsv41_expert_sidecar_accounting(
     if layers == 0 || experts == 0 || hidden == 0 || inter == 0 {
         return Err("DeepSeek-V4.1 expert streaming needs a positive layer/expert/hidden/inter geometry".into());
     }
+    if !hidden.is_multiple_of(128) || !inter.is_multiple_of(128) {
+        return Err("DeepSeek-V4.1 expert streaming needs hidden and inter multiples of 128".into());
+    }
+    let total_experts = layers
+        .checked_mul(experts)
+        .filter(|&n| n <= DSV41_MAX_EXPERT_RECORDS)
+        .ok_or_else(|| format!("DeepSeek-V4.1 expert streaming geometry {layers}x{experts} is too large"))?;
     let expected_fp = dsv41_checkpoint_fingerprint(checkpoint);
     let mut meta = BTreeMap::<&str, &str>::new();
     let mut saw_columns = false;
     let mut rows = 0u64;
     let mut max_record = 0u64;
-    let mut seen = vec![false; (layers * experts) as usize];
+    let mut seen = vec![false; total_experts as usize];
     let in_dims = [hidden, inter, hidden];
     let out_dims = [inter, hidden, inter];
     for line in text.lines() {
@@ -687,14 +724,23 @@ fn dsv41_expert_sidecar_accounting(
     if !saw_columns {
         return Err(format!("{}: missing manifest header", manifest.display()));
     }
-    if rows != layers.saturating_mul(experts) {
-        return Err(format!("{}: manifest has {rows} of {} experts", manifest.display(), layers * experts));
+    if rows != total_experts {
+        return Err(format!("{}: manifest has {rows} of {total_experts} experts", manifest.display()));
     }
-    let staging_bytes = max_record.saturating_mul(2);
-    Ok(Dsv41ExpertSidecarAccounting {
-        cache_bytes: stream.cache_mib.saturating_mul(BYTES_PER_MIB),
-        staging_bytes,
-    })
+    let cache_bytes = stream
+        .cache_mib
+        .checked_mul(BYTES_PER_MIB)
+        .ok_or_else(|| "DeepSeek-V4.1 expert streaming cache size overflows".to_string())?;
+    if cache_bytes < max_record {
+        return Err(format!(
+            "DeepSeek-V4.1 expert streaming cache {} MiB is smaller than the largest expert record ({max_record} bytes)",
+            stream.cache_mib
+        ));
+    }
+    let staging_bytes = max_record
+        .checked_mul(2)
+        .ok_or_else(|| "DeepSeek-V4.1 expert streaming staging size overflows".to_string())?;
+    Ok(Dsv41ExpertSidecarAccounting { cache_bytes, staging_bytes })
 }
 
 struct StorageModes<'a> {
@@ -1689,6 +1735,49 @@ fn full_128g_defaults(class: MemoryClass) -> UmaDefaults {
 }
 
 #[cfg(test)]
+pub(super) fn write_dsv41_test_sidecar(
+    checkpoint: &Path,
+    store: &Path,
+    cfg: &formats::DeepseekV41Config,
+    cache_mib: u64,
+) -> Dsv41ExpertStream {
+    assert_eq!((cfg.hidden_size, cfg.moe_intermediate_size), (128, 128));
+    let layers = cfg.num_hidden_layers as u64;
+    let experts = cfg.n_routed_experts as u64;
+    assert!(layers > 0 && experts > 0);
+    let record_len = 8192u64;
+    let fp = dsv41_checkpoint_fingerprint(checkpoint);
+    let columns = "layer\texpert\toffset\tlength\tw1_k\tw1_tiles_off\tw1_tiles_bytes\tw1_in_off\t\
+                   w1_in_bytes\tw1_out_off\tw1_out_bytes\tw2_k\tw2_tiles_off\tw2_tiles_bytes\tw2_in_off\t\
+                   w2_in_bytes\tw2_out_off\tw2_out_bytes\tw3_k\tw3_tiles_off\tw3_tiles_bytes\tw3_in_off\t\
+                   w3_in_bytes\tw3_out_off\tw3_out_bytes";
+    let header = format!(
+        "# format=crucible-dsv41-expert-sidecar\n# version=2\n# layers={layers}\n# experts={experts}\n\
+         # hidden=128\n# inter=128\n# checkpoint_fingerprint={fp}\n{columns}\n"
+    );
+    let mut manifest = header;
+    for slot in 0..layers * experts {
+        let layer = slot / experts;
+        let expert = slot % experts;
+        let offset = slot * record_len;
+        manifest.push_str(&format!("{layer}\t{expert}\t{offset}\t{record_len}"));
+        for p in 0..3u64 {
+            let base = p * 2560;
+            manifest.push_str(&format!(
+                "\t1\t{base}\t2048\t{}\t256\t{}\t256",
+                base + 2048,
+                base + 2304
+            ));
+        }
+        manifest.push('\n');
+    }
+    fs::create_dir_all(store).unwrap();
+    fs::write(store.join("manifest.tsv"), manifest).unwrap();
+    fs::write(store.join("experts.bin"), vec![0u8; (layers * experts * record_len) as usize]).unwrap();
+    Dsv41ExpertStream { cache_mib, store_dir: store.to_path_buf(), trace: false }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -2212,6 +2301,111 @@ mod tests {
         let bad = fs::read_to_string(store.join("manifest.tsv")).unwrap().replace("\t1\t0\t2048", "\t9\t0\t2048");
         fs::write(store.join("manifest.tsv"), bad).unwrap();
         assert!(dsv41_expert_sidecar_accounting(&dir, &cfg, &stream).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dsv41_expert_sidecar_rejects_symlinks_bad_geometry_cap_and_small_cache() {
+        let dir = std::env::temp_dir().join(format!("crucible-uma-dsv41-harden-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("config.json"),
+            r#"{"model_type":"deepseek_v41","hidden_size":128,"num_hidden_layers":1,"n_routed_experts":1,"num_experts_per_tok":1,"moe_intermediate_size":128}"#,
+        )
+        .unwrap();
+        fs::write(dir.join("model.safetensors.index.json"), r#"{"weight_map":{}}"#).unwrap();
+        let cfg = formats::deepseekv41_config(&dir).unwrap();
+        let store = dir.join("sidecar");
+        let stream = write_dsv41_test_sidecar(&dir, &store, &cfg, 512);
+        assert!(dsv41_expert_sidecar_accounting(&dir, &cfg, &stream).is_ok());
+
+        let small = Dsv41ExpertStream { cache_mib: 0, ..stream.clone() };
+        let err = dsv41_expert_sidecar_accounting(&dir, &cfg, &small).unwrap_err();
+        assert!(err.contains("smaller than the largest expert record"), "{err}");
+
+        let mut bad_hidden = cfg.clone();
+        bad_hidden.hidden_size = 130;
+        let err = dsv41_expert_sidecar_accounting(&dir, &bad_hidden, &stream).unwrap_err();
+        assert!(err.contains("multiples of 128"), "{err}");
+        let mut bad_inter = cfg.clone();
+        bad_inter.moe_intermediate_size = 96;
+        let err = dsv41_expert_sidecar_accounting(&dir, &bad_inter, &stream).unwrap_err();
+        assert!(err.contains("multiples of 128"), "{err}");
+
+        let mut huge = cfg.clone();
+        huge.num_hidden_layers = 2048;
+        huge.n_routed_experts = 1024;
+        let err = dsv41_expert_sidecar_accounting(&dir, &huge, &stream).unwrap_err();
+        assert!(err.contains("too large"), "{err}");
+
+        // O_NOFOLLOW rejects symlinked sidecar files instead of following them.
+        fs::rename(store.join("manifest.tsv"), store.join("manifest.real")).unwrap();
+        std::os::unix::fs::symlink("manifest.real", store.join("manifest.tsv")).unwrap();
+        let err = dsv41_expert_sidecar_accounting(&dir, &cfg, &stream).unwrap_err();
+        assert!(err.contains("unreadable"), "{err}");
+        fs::remove_file(store.join("manifest.tsv")).unwrap();
+        fs::rename(store.join("manifest.real"), store.join("manifest.tsv")).unwrap();
+        fs::rename(store.join("experts.bin"), store.join("experts.real")).unwrap();
+        std::os::unix::fs::symlink("experts.real", store.join("experts.bin")).unwrap();
+        let err = dsv41_expert_sidecar_accounting(&dir, &cfg, &stream).unwrap_err();
+        assert!(err.contains("sidecar missing"), "{err}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn measure_storage_subtracts_routed_expert_bytes_and_charges_sidecar() {
+        let dir = std::env::temp_dir().join(format!("crucible-uma-dsv41-measure-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("config.json"),
+            r#"{"model_type":"deepseek_v41","hidden_size":128,"num_hidden_layers":1,"n_routed_experts":1,"num_experts_per_tok":1,"moe_intermediate_size":128}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("model.safetensors.index.json"),
+            r#"{"weight_map":{"model.layers.0.ffn.experts.0.w1.weight":"model.safetensors","model.layers.0.attn_norm.weight":"model.safetensors"}}"#,
+        )
+        .unwrap();
+        let header = r#"{"model.layers.0.ffn.experts.0.w1.weight":{"dtype":"BF16","shape":[128,128]},"model.layers.0.attn_norm.weight":{"dtype":"BF16","shape":[128]}}"#;
+        let mut shard = (header.len() as u64).to_le_bytes().to_vec();
+        shard.extend_from_slice(header.as_bytes());
+        fs::write(dir.join("model.safetensors"), shard).unwrap();
+        let cfg = formats::deepseekv41_config(&dir).unwrap();
+        let plain = measure_storage(
+            &dir,
+            true,
+            0,
+            StorageModes { exact: false, pool: "auto", head_screen: "auto", vision: false, expert_stream: None },
+            KvCacheLayout::Fp16,
+            8,
+        )
+        .unwrap()
+        .0;
+        let routed = 128 * 128 * 4; // deepseekv41_tensor_bytes budgets BF16 at 4 B/element
+        let norm = 128 * 4;
+        assert_eq!(plain.weights_bytes, routed + norm);
+
+        let store = dir.join("sidecar");
+        let stream = write_dsv41_test_sidecar(&dir, &store, &cfg, 512);
+        let cached = measure_storage(
+            &dir,
+            true,
+            0,
+            StorageModes {
+                exact: false,
+                pool: "auto",
+                head_screen: "auto",
+                vision: false,
+                expert_stream: Some(&stream),
+            },
+            KvCacheLayout::Fp16,
+            8,
+        )
+        .unwrap()
+        .0;
+        assert_eq!(cached.weights_bytes, norm + (512u64 << 20) + 16_384);
         let _ = fs::remove_dir_all(&dir);
     }
 }

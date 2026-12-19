@@ -500,7 +500,7 @@ inline Dsv41DeviceWeights LoadDeepseekV41GpuWeights(const std::string& dir, bool
   const DeepseekV41Geometry& g = out.cfg.geom;
   if (expert_stream.enabled) {
     expert_stream.checkpoint_dir = dir;
-    if (expert_stream.store_dir.empty()) expert_stream.store_dir = dir + "-expert-sidecar";
+    if (expert_stream.store_dir.empty()) expert_stream.store_dir = Dsv41DefaultExpertStoreDir(dir);
   }
 
   const std::filesystem::path root(dir);

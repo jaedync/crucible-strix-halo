@@ -37,9 +37,27 @@
 #include <vector>
 
 #include "../../exl3/host_exl3.h"
-#include "../../gfx1151/common.h"
+#include "../../runtime/fatal.h"
 #include "../../runtime/sha256.h"
+#include "arena_plan.h"
 #include "device_layout.h"
+
+// Same contract as engine/gfx1151/common.h. Repeated here so this pure-host header can be
+// included directly in a unit test without pulling in the gfx1151 device intrinsics.
+#ifndef HIP_OK
+#define HIP_OK(x)                                                                         \
+  do {                                                                                    \
+    hipError_t e_ = (x);                                                                  \
+    if (e_ != hipSuccess) crucible::HipFailed(hipGetErrorString(e_), __FILE__, __LINE__, #x); \
+  } while (0)
+#endif
+#ifndef HIP_OK_CLEANUP
+#define HIP_OK_CLEANUP(x)                                                                             \
+  do {                                                                                                \
+    hipError_t e_ = (x);                                                                              \
+    if (e_ != hipSuccess) crucible::HipCleanupFailed(hipGetErrorString(e_), __FILE__, __LINE__, #x); \
+  } while (0)
+#endif
 
 namespace crucible::deepseekv41 {
 
@@ -55,7 +73,7 @@ struct Dsv41ExpertStreamSettings {
 // This is the same digest tools/build_dsv41_expert_sidecar.py writes into manifest.tsv.
 inline std::string Dsv41CheckpointFingerprint(const std::string& checkpoint_dir) {
   std::string base = checkpoint_dir;
-  if (!base.empty() && base.back() == '/') base.pop_back();
+  while (base.size() > 1 && base.back() == '/') base.pop_back();
   base += "/";
   std::string text;
   for (const char* name : {"config.json", "quantization_config.json", "model.safetensors.index.json"}) {
@@ -76,6 +94,14 @@ inline std::string Dsv41CheckpointFingerprint(const std::string& checkpoint_dir)
   crucible::Sha256 hash;
   hash.Update(reinterpret_cast<const uint8_t*>(text.data()), text.size());
   return hash.HexDigest();
+}
+
+// Default sidecar directory next to the checkpoint, without a doubled slash when the caller passed
+// a checkpoint spelling that already ended in '/'.
+inline std::string Dsv41DefaultExpertStoreDir(const std::string& checkpoint_dir) {
+  size_t end = checkpoint_dir.size();
+  while (end > 1 && checkpoint_dir[end - 1] == '/') --end;
+  return checkpoint_dir.substr(0, end) + "-expert-sidecar";
 }
 
 struct Dsv41ExpertProjectionRecord {
@@ -117,14 +143,15 @@ class Dsv41ExpertStore {
       lru_iter_.resize(records_.size());
       LoadManifest();
       const std::string bin = settings_.store_dir + "/experts.bin";
-      fd_ = ::open(bin.c_str(), O_RDONLY | O_DIRECT | O_CLOEXEC);
+      const int open_flags = O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK;
+      fd_ = ::open(bin.c_str(), open_flags | O_DIRECT);
       if (fd_ >= 0) direct_ = true;
-      if (fd_ < 0) fd_ = ::open(bin.c_str(), O_RDONLY | O_CLOEXEC);
+      if (fd_ < 0) fd_ = ::open(bin.c_str(), open_flags);
       if (fd_ < 0) {
         throw std::runtime_error("deepseek_v41 expert_store: cannot open " + bin + ": " + std::strerror(errno));
       }
       struct stat sb{};
-      if (::fstat(fd_, &sb) != 0 || !S_ISREG(sb.st_mode)) {
+      if (::fstat(fd_, &sb) != 0 || !S_ISREG(sb.st_mode) || sb.st_size <= 0) {
         throw std::runtime_error("deepseek_v41 expert_store: invalid sidecar file " + bin);
       }
       const uint64_t file_size = static_cast<uint64_t>(sb.st_size);
@@ -169,11 +196,7 @@ class Dsv41ExpertStore {
       stage_cap_ = stage_cap;
       if (direct_ && ((reinterpret_cast<uintptr_t>(stage_) % 4096) != 0 ||
                       (reinterpret_cast<uintptr_t>(stage2_) % 4096) != 0)) {
-        const int new_fd = ::open(bin.c_str(), O_RDONLY | O_CLOEXEC);
-        if (new_fd < 0) throw std::runtime_error("deepseek_v41 expert_store: cannot reopen " + bin);
-        ::close(fd_);
-        fd_ = new_fd;
-        direct_ = false;
+        SwitchToBuffered();
       }
       HIP_OK(hipStreamCreateWithFlags(&load_stream_, hipStreamNonBlocking));
       for (int i = 0; i < 2; ++i) HIP_OK(hipEventCreateWithFlags(&load_ev_[i], hipEventDisableTiming));
@@ -321,6 +344,7 @@ class Dsv41ExpertStore {
       if (!misses.empty()) {
         if (load_stream_) (void)hipStreamSynchronize(load_stream_);
         for (const auto& m : misses) {
+          if (m.off == kNoOffset) continue;
           auto& ent = entries_[m.idx];
           if (ent.resident) continue;
           if (ent.arena_off == m.off) ent.arena_off = 0;
@@ -353,8 +377,6 @@ class Dsv41ExpertStore {
     uint64_t len;
     uint64_t file_off;
   };
-
-  static uint64_t Align256(uint64_t n) noexcept { return (n + 255ull) & ~255ull; }
 
   uint32_t Index(int layer, int expert) const noexcept {
     return static_cast<uint32_t>(layer * n_experts_ + expert);
@@ -443,8 +465,31 @@ class Dsv41ExpertStore {
 
   void LoadManifest() {
     const std::string path = settings_.store_dir + "/manifest.tsv";
-    std::ifstream in(path);
-    if (!in) throw std::runtime_error("deepseek_v41 expert_store: cannot open " + path);
+    const int manifest_fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (manifest_fd < 0) {
+      throw std::runtime_error("deepseek_v41 expert_store: cannot open " + path + ": " + std::strerror(errno));
+    }
+    struct ManifestFd {
+      int fd;
+      ~ManifestFd() {
+        if (fd >= 0) ::close(fd);
+      }
+    } guard{manifest_fd};
+    static constexpr uint64_t kMaxManifestBytes = 64ull << 20;
+    struct stat sb{};
+    if (::fstat(guard.fd, &sb) != 0 || !S_ISREG(sb.st_mode) || sb.st_size <= 0 ||
+        static_cast<uint64_t>(sb.st_size) > kMaxManifestBytes) {
+      throw std::runtime_error("deepseek_v41 expert_store: invalid manifest size or type " + path);
+    }
+    std::string content(static_cast<size_t>(sb.st_size), '\0');
+    size_t done = 0;
+    while (done < content.size()) {
+      const ssize_t got = ::pread(guard.fd, content.data() + done, content.size() - done, static_cast<off_t>(done));
+      if (got < 0 && errno == EINTR) continue;
+      if (got <= 0) throw std::runtime_error("deepseek_v41 expert_store: cannot read " + path);
+      done += static_cast<size_t>(got);
+    }
+    std::istringstream in(content);
     const std::string expected_fingerprint = Dsv41CheckpointFingerprint(settings_.checkpoint_dir);
     static constexpr const char* kColumns =
         "layer\texpert\toffset\tlength\t"
@@ -577,7 +622,7 @@ class Dsv41ExpertStore {
   }
 
   uint64_t AllocBlock(size_t bytes) {
-    const uint64_t need = Align256(bytes);
+    const uint64_t need = AlignUp256(bytes);
     auto best = free_.end();
     for (auto it = free_.begin(); it != free_.end(); ++it) {
       if (it->second >= need && (best == free_.end() || it->second < best->second)) best = it;
@@ -591,7 +636,7 @@ class Dsv41ExpertStore {
   }
 
   void FreeBlock(uint64_t off, size_t bytes) {
-    uint64_t sz = Align256(bytes);
+    uint64_t sz = AlignUp256(bytes);
     auto next = free_.lower_bound(off);
     if (next != free_.begin()) {
       auto prev = std::prev(next);
@@ -606,6 +651,38 @@ class Dsv41ExpertStore {
       free_.erase(next);
     }
     free_.emplace(off, sz);
+  }
+
+  // Recompute the free map from the resident entries after a failed compaction. The arena can be
+  // left with valid blocks only where entries_ points, so deriving the complement makes the
+  // store safe for future sessions even though an in-progress run is about to throw.
+  void RebuildFreeFromResident() {
+    std::vector<std::pair<uint64_t, uint64_t>> live;
+    live.reserve(entries_.size());
+    for (size_t i = 0; i < entries_.size(); ++i) {
+      if (!entries_[i].resident) continue;
+      const uint64_t off = entries_[i].arena_off;
+      const uint64_t len = records_[i].length;
+      if (off > arena_cap_ || len > arena_cap_ - off) continue;
+      live.emplace_back(off, off + len);
+    }
+    std::sort(live.begin(), live.end());
+    free_.clear();
+    uint64_t cursor = 0;
+    for (const auto& [start, end] : live) {
+      if (start > cursor) free_.emplace(cursor, start - cursor);
+      if (end > cursor) cursor = end;
+    }
+    if (cursor < arena_cap_) free_.emplace(cursor, static_cast<uint64_t>(arena_cap_) - cursor);
+  }
+
+  void DropResident(uint32_t idx) {
+    if (in_lru_[idx]) {
+      lru_.erase(lru_iter_[idx]);
+      in_lru_[idx] = 0;
+    }
+    entries_[idx].resident = 0;
+    entries_[idx].arena_off = 0;
   }
 
   void CompactArena(std::vector<Miss>& misses) {
@@ -627,21 +704,59 @@ class Dsv41ExpertStore {
       blocks.push_back({misses[j].off, misses[j].len, misses[j].idx, j, true});
     }
     std::sort(blocks.begin(), blocks.end(), [](const Block& a, const Block& b) { return a.off < b.off; });
+
+    // Validate every source and destination before touching the arena. A rejection here leaves
+    // entries_, misses and free_ exactly as they were.
+    std::vector<uint64_t> new_offsets(blocks.size());
     uint64_t cursor = 0;
-    for (const auto& b : blocks) {
+    for (size_t i = 0; i < blocks.size(); ++i) {
+      const auto& b = blocks[i];
       const uint64_t new_off = cursor;
-      const uint64_t aligned_len = Align256(b.len);
-      if (new_off > arena_cap_ || aligned_len > arena_cap_ - new_off) {
+      const uint64_t aligned_len = AlignUp256(b.len);
+      if (b.off > arena_cap_ || b.len > arena_cap_ - b.off || new_off > arena_cap_ ||
+          aligned_len > arena_cap_ - new_off) {
         throw std::runtime_error("deepseek_v41 expert_store: compaction exceeds arena");
       }
-      if (b.off != new_off && !b.miss) {
-        if (b.len > stage_cap_) throw std::runtime_error("deepseek_v41 expert_store: compaction staging too small");
-        HIP_OK(hipMemcpy(stage_, arena_ + b.off, static_cast<size_t>(b.len), hipMemcpyDeviceToHost));
-        HIP_OK(hipMemcpy(arena_ + new_off, stage_, static_cast<size_t>(b.len), hipMemcpyHostToDevice));
+      if (!b.miss && b.off != new_off && b.len > stage_cap_) {
+        throw std::runtime_error("deepseek_v41 expert_store: compaction staging too small");
       }
-      if (b.miss) misses[b.miss_index].off = new_off;
-      entries_[b.idx].arena_off = new_off;
+      new_offsets[i] = new_off;
       cursor = new_off + aligned_len;
+    }
+
+    size_t current = blocks.size();
+    try {
+      for (size_t i = 0; i < blocks.size(); ++i) {
+        current = i;
+        const auto& b = blocks[i];
+        const uint64_t new_off = new_offsets[i];
+        if (!b.miss && b.off != new_off) {
+          HIP_OK(hipMemcpy(stage_, arena_ + b.off, static_cast<size_t>(b.len), hipMemcpyDeviceToHost));
+          HIP_OK(hipMemcpy(arena_ + new_off, stage_, static_cast<size_t>(b.len), hipMemcpyHostToDevice));
+        }
+        if (b.miss) misses[b.miss_index].off = new_off;
+        entries_[b.idx].arena_off = new_off;
+      }
+    } catch (...) {
+      // Earlier blocks moved successfully and their entries point at the new copies. The block
+      // whose copy failed may overlap its old range, so drop that resident rather than risk
+      // serving partially overwritten bytes. All other blocks are untouched. Rebuild free_ from
+      // the surviving residents, and mark the pending misses superseded so PrepareLayer's
+      // rollback does not free them a second time.
+      if (current < blocks.size()) {
+        const auto& b = blocks[current];
+        if (b.miss) {
+          entries_[b.idx].arena_off = 0;
+        } else {
+          DropResident(b.idx);
+        }
+      }
+      RebuildFreeFromResident();
+      for (auto& m : misses) {
+        entries_[m.idx].arena_off = 0;
+        m.off = kNoOffset;
+      }
+      throw;
     }
     free_.clear();
     if (cursor < arena_cap_) free_.emplace(cursor, static_cast<uint64_t>(arena_cap_) - cursor);
@@ -672,14 +787,14 @@ class Dsv41ExpertStore {
 
   void SwitchToBuffered() {
     if (!direct_) return;
-    const std::string bin = settings_.store_dir + "/experts.bin";
-    const int new_fd = ::open(bin.c_str(), O_RDONLY | O_CLOEXEC);
-    if (new_fd < 0) {
-      throw std::runtime_error("deepseek_v41 expert_store: cannot reopen " + bin + " buffered: " +
+    const int flags = ::fcntl(fd_, F_GETFL);
+    if (flags < 0) {
+      throw std::runtime_error(std::string("deepseek_v41 expert_store: cannot read file flags: ") + std::strerror(errno));
+    }
+    if (::fcntl(fd_, F_SETFL, flags & ~O_DIRECT) != 0) {
+      throw std::runtime_error(std::string("deepseek_v41 expert_store: cannot switch to buffered I/O: ") +
                                std::strerror(errno));
     }
-    ::close(fd_);
-    fd_ = new_fd;
     direct_ = false;
   }
 
@@ -700,10 +815,19 @@ class Dsv41ExpertStore {
         throw std::runtime_error("deepseek_v41 expert_store: unexpected EOF at offset " +
                                  std::to_string(off + done));
       }
+      const size_t before = done;
       done += static_cast<size_t>(got);
-      // O_DIRECT requires aligned offset, length and buffer on every call. After a short read,
-      // switch to buffered I/O for the remainder rather than retrying at an unaligned offset.
-      if (direct_ && static_cast<size_t>(got) < want) SwitchToBuffered();
+      // O_DIRECT requires aligned offset, length and buffer on every call. A short read that
+      // is still 4 KiB-aligned can keep O_DIRECT; otherwise switch to buffered I/O for the rest.
+      if (direct_ && static_cast<size_t>(got) < want && (static_cast<size_t>(got) % 4096u) != 0) {
+        SwitchToBuffered();
+      }
+      if (!direct_) {
+        // Buffered reads populate the Linux page cache; drop those pages so the 128 GiB UMA
+        // machines keep that RAM for the model workspace.
+        (void)::posix_fadvise(fd_, static_cast<off_t>(off + before), static_cast<off_t>(got),
+                              POSIX_FADV_DONTNEED);
+      }
     }
   }
 

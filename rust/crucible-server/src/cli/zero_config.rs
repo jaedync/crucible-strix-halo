@@ -677,6 +677,35 @@ pub fn prepare_serve_with(
     prepare_serve_full(argv, existing_ple_env, host, hf_opts, mtp_opts, None)
 }
 
+/// Resolve `--dsv41-expert-store` the way `run.rs` resolves `m.expanduser` + `m.fs`: expand a
+/// leading `~`, then anchor a relative path at the current directory, matching `--dflash` / `--lora`.
+fn resolve_dsv41_expert_store_path(raw: &str) -> Result<String, String> {
+    if raw.is_empty() {
+        return Ok(String::new());
+    }
+    let expanded = if let Some(stripped) = raw.strip_prefix('~') {
+        let (user, rest) = match stripped.find('/') {
+            Some(i) => (&stripped[..i], &stripped[i..]),
+            None => (stripped, ""),
+        };
+        let home = if user.is_empty() {
+            std::env::var("HOME").ok().filter(|h| !h.is_empty())
+        } else {
+            super::run::home_of(Some(user))
+        };
+        let home = home.ok_or_else(|| "Could not determine home directory.".to_string())?;
+        format!("{}{}", home.trim_end_matches('/'), rest)
+    } else {
+        raw.to_string()
+    };
+    if expanded.starts_with('/') {
+        Ok(options::normalize_path(&expanded))
+    } else {
+        let cwd = std::env::current_dir().map_err(|e| format!("cannot determine current directory: {e}"))?;
+        Ok(options::normalize_path(&format!("{}/{}", cwd.to_string_lossy(), expanded)))
+    }
+}
+
 /// Same as [`prepare_serve_with`], with an optional injectable SSD state-dir probe for auto-managed KV spillover.
 pub fn prepare_serve_full(
     argv: &[String],
@@ -770,9 +799,13 @@ pub fn prepare_serve_full(
     };
     let parsed = options::Args(parsed);
     let dsv41_expert_stream = if is_deepseekv41 {
+        let expert_store = match parsed.str("dsv41_expert_store") {
+            Some(raw) => Some(resolve_dsv41_expert_store_path(&raw)?),
+            None => None,
+        };
         uma_fit::resolve_dsv41_expert_stream(
             parsed.int("dsv41_expert_cache"),
-            parsed.str("dsv41_expert_store").as_deref(),
+            expert_store.as_deref(),
             parsed.flag("dsv41_expert_trace"),
             &ckpt,
         )
@@ -2751,5 +2784,19 @@ mod tests {
         std::fs::create_dir_all(dir.join("unrelated_dir")).unwrap();
         assert!(state_dir_has_no_foreign_files(&dir, uid).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dsv41_expert_store_path_resolves_relative_and_absolute() {
+        assert_eq!(resolve_dsv41_expert_store_path("").unwrap(), "");
+        assert_eq!(
+            resolve_dsv41_expert_store_path("/tmp/./sidecar//").unwrap(),
+            options::normalize_path("/tmp/sidecar")
+        );
+        let cwd = std::env::current_dir().unwrap();
+        assert_eq!(
+            resolve_dsv41_expert_store_path("relative/sidecar").unwrap(),
+            cwd.join("relative/sidecar").to_string_lossy()
+        );
     }
 }

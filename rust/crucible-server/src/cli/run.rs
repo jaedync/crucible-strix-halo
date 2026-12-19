@@ -234,7 +234,7 @@ impl<S: Startup> Main<'_, S> {
 }
 
 /// The home folder of a user (pwd.getpwnam or getpwuid).
-fn home_of(user: Option<&str>) -> Option<String> {
+pub(super) fn home_of(user: Option<&str>) -> Option<String> {
     // SAFETY: getpwnam/getpwuid return a pointer into static storage or null; it is read at once.
     unsafe {
         let entry = match user {
@@ -515,9 +515,19 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
     let hy4 = family.model == ModelFamily::Hy4;
     let expert_stream = if family.model == ModelFamily::DeepseekV41 {
         let checkpoint = m.fs(&args.str("checkpoint").unwrap_or_default());
+        let expert_store = match args.str("dsv41_expert_store") {
+            Some(raw) if raw.is_empty() => Some(String::new()),
+            Some(raw) => {
+                let expanded = m.expanduser(&raw).map_err(Flow::Raise)?;
+                let resolved = normalize_path(&m.fs(&expanded).to_string_lossy());
+                args.set("dsv41_expert_store", Arg::Str(resolved.clone()));
+                Some(resolved)
+            }
+            None => None,
+        };
         let stream = super::uma_fit::resolve_dsv41_expert_stream(
             args.int("dsv41_expert_cache"),
-            args.str("dsv41_expert_store").as_deref(),
+            expert_store.as_deref(),
             args.flag("dsv41_expert_trace"),
             &checkpoint,
         )
@@ -2028,6 +2038,7 @@ mod tests {
         service_has_vision: Option<bool>,
         service_max_body_mib: Option<i64>,
         host_memory: Option<super::super::uma_fit::HostMemory>,
+        home: Option<String>,
     }
 
     impl SpyStartup {
@@ -2041,11 +2052,17 @@ mod tests {
                 service_has_vision: None,
                 service_max_body_mib: None,
                 host_memory: None,
+                home: None,
             }
         }
 
         fn with_host_memory(mut self, host: super::super::uma_fit::HostMemory) -> Self {
             self.host_memory = Some(host);
+            self
+        }
+
+        fn with_home(mut self, home: String) -> Self {
+            self.home = Some(home);
             self
         }
     }
@@ -2059,7 +2076,9 @@ mod tests {
         fn cwd(&self) -> PathBuf { std::env::temp_dir() }
         fn uid(&self) -> u32 { 1000 }
         fn root(&self) -> PathBuf { std::env::temp_dir() }
-        fn env(&self, _name: &str) -> Option<String> { None }
+        fn env(&self, name: &str) -> Option<String> {
+            if name == "HOME" { self.home.clone() } else { None }
+        }
         fn env_pop(&mut self, _name: &str) -> Option<String> { None }
         fn env_set(&mut self, _name: &str, _value: &str) {}
         fn write(&mut self, _stream: Stream, text: &str) { self.stderr.push_str(text); }
@@ -2229,6 +2248,61 @@ mod tests {
         assert_eq!(spy_dsv.vision_family.as_deref(), Some("deepseekv41"));
         assert_eq!(spy_dsv.service_has_vision, Some(true));
         assert_eq!(spy_dsv.service_max_body_mib, Some(256));
+    }
+
+    #[test]
+    fn dsv41_expert_stream_options_forward_resolved_store_and_trace() {
+        let s = Scratch::new("spy-dsv41-expert");
+        std::fs::write(
+            s.0.join("config.json"),
+            r#"{"model_type":"deepseek_v41","hidden_size":128,"num_hidden_layers":1,"n_routed_experts":1,"num_experts_per_tok":1,"moe_intermediate_size":128}"#,
+        )
+        .unwrap();
+        std::fs::write(s.0.join("model.safetensors.index.json"), r#"{"weight_map":{}}"#).unwrap();
+        let cfg = formats::deepseekv41_config(&s.0).unwrap();
+        super::super::uma_fit::write_dsv41_test_sidecar(&s.0, &s.0.join("sidecar"), &cfg, 512);
+        let ckpt = s.0.to_string_lossy().into_owned();
+
+        // Relative store path: m.fs anchors it at the process cwd and forwards the resolved path.
+        let rel = format!("{}/sidecar", s.0.file_name().unwrap().to_string_lossy());
+        let expected_rel = std::env::temp_dir().join(&rel).to_string_lossy().into_owned();
+        let mut spy = SpyStartup::new(vec![
+            "crucible".into(),
+            ckpt.clone(),
+            "--dsv41-expert-cache".into(),
+            "512".into(),
+            "--dsv41-expert-store".into(),
+            rel,
+            "--dsv41-expert-trace".into(),
+            "--no-update-check".into(),
+        ]);
+        assert_eq!(main(&mut spy), Flow::Return(0), "{}", spy.stderr);
+        assert!(spy.engine_options.windows(2).any(|w| w == ["--dsv41-expert-cache", "512"]), "{:?}", spy.engine_options);
+        assert!(
+            spy.engine_options.windows(2).any(|w| w[0] == "--dsv41-expert-store" && w[1] == expected_rel),
+            "{:?}",
+            spy.engine_options
+        );
+        assert!(spy.engine_options.iter().any(|x| x == "--dsv41-expert-trace"), "{:?}", spy.engine_options);
+
+        // Tilde expansion uses HOME (m.expanduser) before m.fs and validation.
+        let mut spy_home = SpyStartup::new(vec![
+            "crucible".into(),
+            ckpt,
+            "--dsv41-expert-cache".into(),
+            "512".into(),
+            "--dsv41-expert-store".into(),
+            "~/sidecar".into(),
+            "--no-update-check".into(),
+        ])
+        .with_home(s.0.to_string_lossy().into_owned());
+        assert_eq!(main(&mut spy_home), Flow::Return(0), "{}", spy_home.stderr);
+        let expected_home = s.0.join("sidecar").to_string_lossy().into_owned();
+        assert!(
+            spy_home.engine_options.windows(2).any(|w| w[0] == "--dsv41-expert-store" && w[1] == expected_home),
+            "{:?}",
+            spy_home.engine_options
+        );
     }
 
     #[test]

@@ -1404,7 +1404,7 @@ class DeepseekV41GpuEngine final : public EngineBackend {
           expert_stream.cache_bytes =
               static_cast<size_t>(config.dsv41_expert_cache_mib) * 1024ull * 1024ull;
           expert_stream.store_dir = config.dsv41_expert_store.empty()
-                                        ? config.checkpoint + "-expert-sidecar"
+                                        ? crucible::deepseekv41::Dsv41DefaultExpertStoreDir(config.checkpoint)
                                         : config.dsv41_expert_store;
           expert_stream.trace = config.dsv41_expert_trace;
         }
