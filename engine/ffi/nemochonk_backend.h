@@ -704,12 +704,21 @@ class NemoSession final : public ffi::SessionBackend {
       });
       if (paged_) {
         for (size_t i = 0; i < ids.size(); ++i) {
-          if (!CommitPagedDecode(*batch[i], committed[i])) {
-            batch[i]->dead_end = true;
-            auto ev = batch[i]->progress;
-            ev.kind = CRUCIBLE_EVENT_ERROR;
-            ev.message = "kv_pool_busy: unified KV pool capacity reached during decode";
-            events[i].push_back(std::move(ev));
+          Slot& s = *batch[i];
+          if (s.dead_end) continue;
+          if (!CommitPagedDecode(s, committed[i])) {
+            // Never run FinishTail or CapturePagedCheckpoint over tokens that kv_pool_ did not allocate.
+            s.cache.live = false;
+            s.cache.ids.clear();
+            const bool completed =
+                s.progress.stopped || s.progress.completion_tokens >= uint64_t(s.request.max_tokens);
+            if (!completed) {
+              s.dead_end = true;
+              auto ev = s.progress;
+              ev.kind = CRUCIBLE_EVENT_ERROR;
+              ev.message = "kv_pool_busy: unified KV pool capacity reached during decode";
+              events[i].push_back(std::move(ev));
+            }
           }
         }
       }

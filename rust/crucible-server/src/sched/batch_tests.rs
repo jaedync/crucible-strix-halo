@@ -2051,5 +2051,59 @@ fn test_kv_pool_busy_yields_without_busy_spin_and_cancel_unblocks_waiting_head()
     assert!(s.batch.waiting.is_empty());
 }
 
+#[test]
+fn test_decode_kv_pool_busy_ends_only_overflowing_request_without_protocol_error() {
+    // R2-H1 regression: on both `step` and `verify_step`, when request 2 emits
+    // [token, error(recoverable=true, "kv_pool_busy: ...")] while request 1 emits [token],
+    // request 2 receives a 503 capacity error (not constraint::DEAD_END) and releases only
+    // its own slot, while request 1 stays active with zero SchedError::Protocol.
+    for op in ["step", "verify_step"] {
+        let mut s = scripted();
+        s.batch.free_contexts = vec![];
+        let j1 = job(r#"{"ids": [1, 2, 3], "max_tokens": 8}"#);
+        let j2 = job(r#"{"ids": [4, 5, 6], "max_tokens": 8}"#);
+        let mut e1 = live(j1.clone());
+        e1.generation = 1;
+        e1.slot_context = 128;
+        e1.ready = true;
+        let mut e2 = live(j2.clone());
+        e2.generation = 2;
+        e2.slot_context = 128;
+        e2.ready = true;
+        s.batch.active.insert(1, e1);
+        s.batch.active.insert(2, e2);
+
+        let op_owned = op.to_string();
+        s.link.respond(move |_| {
+            vec![
+                token(1, 1, 10),
+                token(2, 2, 20),
+                v(r#"{"event":"error","request_id":2,"slot_generation":2,"recoverable":true,"error":"kv_pool_busy: unified KV pool capacity reached during decode"}"#),
+                batch_end(&op_owned),
+            ]
+        });
+
+        let payload = crate::dict! {"op" => op, "request_ids" => Value::List(vec![Value::Int(1), Value::Int(2)])};
+        s.batch.command(payload, None).expect("decode kv_pool_busy must not raise SchedError::Protocol");
+
+        // Request 1 remains active and received its token; request 2 released its slot.
+        assert!(s.batch.active.contains_key(&1));
+        assert!(!s.batch.active.contains_key(&2));
+        assert_eq!(s.batch.free_contexts, vec![128]);
+
+        let ev1 = j1.events.get_nowait().expect("peer token delivered");
+        assert_eq!(ev1.get("event").and_then(Value::as_str), Some("token"));
+        assert_eq!(int_of(ev1.get("id")), Some(10));
+
+        let ev2_tok = j2.events.get_nowait().expect("overflowing req emitted token before error");
+        assert_eq!(ev2_tok.get("event").and_then(Value::as_str), Some("token"));
+        let ev2_err = j2.events.get_nowait().expect("overflowing req error delivered");
+        assert_eq!(ev2_err.get("event").and_then(Value::as_str), Some("error"));
+        assert_eq!(int_of(ev2_err.get("status")), Some(503));
+        assert_ne!(ev2_err.get("error").and_then(Value::as_str), Some(super::constraint::DEAD_END));
+        assert!(ev2_err.get("error").and_then(Value::as_str).is_some_and(|m| m.contains("KV pool")));
+    }
+}
+
 #[allow(dead_code)] // a type check of the test seam
 fn _uses(_: LiveRequest, _: SubmitOptions) {}

@@ -662,11 +662,21 @@ impl Batch {
         Ok(())
     }
 
-    /// server/batch_backend.py: _dead_end. A grammar dead end in a command that publishes tokens.
+    /// server/batch_backend.py: _dead_end. A recoverable per-request failure (grammar dead end or
+    /// decode-time unified KV pool exhaustion) in a command that publishes tokens.
     fn dead_end(event: &Value, op: &str) -> bool {
-        ["step", "spec_step", "verify_step", "prefill", "prefill_batch"].contains(&op)
-            && is_true(event.get("recoverable"))
-            && str_of(event, "error") == Some(constraint::DEAD_END_TEXT)
+        if !is_true(event.get("recoverable")) {
+            return false;
+        }
+        let Some(error) = str_of(event, "error") else {
+            return false;
+        };
+        if ["step", "spec_step", "verify_step", "prefill", "prefill_batch"].contains(&op)
+            && error == constraint::DEAD_END_TEXT
+        {
+            return true;
+        }
+        ["step", "spec_step", "verify_step", "prefill"].contains(&op) && error.starts_with("kv_pool_busy:")
     }
 
     /// server/batch_backend.py: _check_dead
@@ -877,7 +887,12 @@ impl Batch {
                 "error" => {
                     let job = entry.job.clone();
                     self.slot_lru.finish_request(id, SlotFinishReason::Cancelled, None, mono);
-                    let error = crate::dict! {"event" => "error", "error" => constraint::DEAD_END, "status" => 503i64};
+                    let message = if str_of(&event, "error").is_some_and(|e| e.starts_with("kv_pool_busy:")) {
+                        "The unified KV pool reached capacity during decode. Retry once active requests finish."
+                    } else {
+                        constraint::DEAD_END
+                    };
+                    let error = crate::dict! {"event" => "error", "error" => message, "status" => 503i64};
                     self.deliver(&job, Value::Dict(error))?;
                 }
                 _ => {

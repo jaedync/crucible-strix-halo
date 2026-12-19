@@ -2094,6 +2094,84 @@ int main() {
       session.PagePool()->CheckInvariants();
     }
 
+    // R2-H1 companion C++ regressions:
+    // 1. Non-terminal decode overflow with resume=true must clear cache.live/cache.ids so FinishTail
+    //    never replays unallocated tokens during Release!
+    // 2. Terminal decode step (reaching max_tokens) when pool is full must still emit DONE cleanly
+    //    (not ERROR) and clear cache.live so FinishTail never touches unallocated pages!
+    {
+      struct TailTrackingMock final : Packed {
+        uint32_t pool_pages = 0;
+        int finish_tail_calls = 0;
+        bool SupportsPagedKv() const override { return true; }
+        bool NeedsRebase() const override { return true; }
+        uint32_t ConfigureKvPool(uint32_t requested_pages, int n, bool live) override {
+          pool_pages = requested_pages;
+          Configure(n, live);
+          return pool_pages;
+        }
+        void BindSlotPages(int, std::span<const int32_t>) override {}
+        void CopyOverflowToPage(int, int32_t, int, bool) override {}
+        void FinishTail(std::span<const int>, int, bool) override { ++finish_tail_calls; }
+        void ExtractGdpCheckpoint(int, uint8_t* dst) override {
+          std::memset(dst, 0, crucible::kNemoGdpCheckpointBytes);
+        }
+        void RestoreGdpCheckpoint(int, const uint8_t*) override {}
+        void ExtractKvPage(int32_t, uint8_t* dst) override {
+          std::memset(dst, 0, crucible::kNemoPagePayloadBytes);
+        }
+        void RestoreKvPage(int32_t, const uint8_t*) override {}
+        void TransferPartialTail(int, int, int, uint8_t*, bool, bool) override {}
+      };
+      TailTrackingMock model;
+      NemoPagedOptions opts;
+      opts.kv_pool_pages = 8;
+      NemoSession session(model, 1024, true, 128, /*resume=*/true, 2, {}, opts);
+
+      // Part A: Non-terminal overflow (max_tokens = 3, step emits token 2 of 3, needs page 5 while 8/8 full).
+      OpenRequest r_nonterm;
+      r_nonterm.ids.assign(256, 61);
+      r_nonterm.max_tokens = 3;
+      r_nonterm.default_stop = false;
+      OpenRequest r_peer = r_nonterm;
+      r_peer.ids.assign(256, 62);
+      session.Open(1, r_nonterm);
+      session.Open(2, r_peer);
+      session.PrefillBatch({1, 2});
+      auto ev_nt = session.Step({1});
+      bool saw_err = false, saw_done = false;
+      for (const auto& e : ev_nt) {
+        if (e.kind == CRUCIBLE_EVENT_ERROR) saw_err = true;
+        if (e.kind == CRUCIBLE_EVENT_DONE) saw_done = true;
+      }
+      assert(saw_err && !saw_done && !session.Poisoned());
+      assert(model.finish_tail_calls == 0);  // Must NOT call FinishTail on unallocated tokens!
+      session.Close(2);
+      model.finish_tail_calls = 0;
+
+      // Part B: Terminal decode step (max_tokens = 2 -> Prefill emits tok 1, Step emits tok 2 = final!)
+      // while 8/8 pages are active -> must emit DONE (not ERROR) and NOT run FinishTail on unallocated page 5!
+      OpenRequest r_term;
+      r_term.ids.assign(256, 63);
+      r_term.max_tokens = 2;
+      r_term.default_stop = false;
+      OpenRequest r_peer2 = r_term;
+      r_peer2.ids.assign(256, 64);
+      session.Open(3, r_term);
+      session.Open(4, r_peer2);
+      session.PrefillBatch({3, 4});
+      auto ev_t = session.Step({3});
+      bool term_err = false, term_done = false;
+      for (const auto& e : ev_t) {
+        if (e.kind == CRUCIBLE_EVENT_ERROR) term_err = true;
+        if (e.kind == CRUCIBLE_EVENT_DONE) term_done = true;
+      }
+      assert(term_done && !term_err && !session.Poisoned());
+      assert(model.finish_tail_calls == 0);
+      session.Close(4);
+      session.PagePool()->CheckInvariants();
+    }
+
     // C3: Prefill writes ONLY to private pages (active_ref==1) and never indexes refresh or !want_mtp blocks!
     {
       AuditPagedMock model;
