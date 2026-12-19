@@ -630,5 +630,6 @@ fn kv_pool_endpoint_enforces_auth_local_host_and_returns_pooled_and_non_pooled_s
     assert_eq!(unauth.status, [401]);
     let bad_host = get_pool(PoolBackend(Some(sample)), "evil.example.com:8080", None, None);
     assert_eq!(bad_host.status, [403]);
-    assert!(LOGGED_PATHS.contains(&"/v1/crucible/kv-pool"));
+    // The 1 Hz dashboard poll must not flood the access log.
+    assert!(!LOGGED_PATHS.contains(&"/v1/crucible/kv-pool"));
 }

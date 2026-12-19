@@ -22,13 +22,12 @@ pub const COUNT_TOKENS_PATH: &str = "/v1/messages/count_tokens";
 pub const DRAIN_LIMIT_BYTES: u64 = 256 * 1024 * 1024;
 pub const MESSAGES_PATH: &str = "/v1/messages";
 pub const RESPONSES_PATH: &str = "/v1/responses";
-pub const LOGGED_PATHS: [&str; 13] = [
+pub const LOGGED_PATHS: [&str; 12] = [
     "/v1/chat/completions",
     "/v1/completions",
     "/v1/models",
     "/v1/crucible/trace",
     "/v1/crucible/version",
-    "/v1/crucible/kv-pool",
     COUNT_TOKENS_PATH,
     "/tokenize",
     "/v1/tokenize",
@@ -37,6 +36,8 @@ pub const LOGGED_PATHS: [&str; 13] = [
     MESSAGES_PATH,
     RESPONSES_PATH,
 ];
+/// Dashboards poll these at 1 Hz: a successful response writes no access line. Errors still log.
+pub const QUIET_PATHS: [&str; 1] = ["/v1/crucible/kv-pool"];
 pub const REFUSED_HOST: &str = crate::hosts::REFUSED;
 
 /// The fixed client texts of the protocol errors (PROTOCOL_ERRORS).
