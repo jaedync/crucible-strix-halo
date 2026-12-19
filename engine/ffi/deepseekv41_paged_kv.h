@@ -1286,13 +1286,20 @@ class Dsv41PagedKvManager {
     best_full_cid = 0;
     const PrefixPlan plan = kv_pool_->PlanPrefix(tenant, ids, img_spans);
     const size_t avail_full = plan.matched_nodes.size();
+    // ids is the prompt without its last token. Same rule as Dsv41SnapshotEligible: a checkpoint without a valid
+    // MTP window serves a DSpark request only when the suffix prefill (>= 1 sliding window) rebuilds that window.
+    const size_t prompt_len = ids.size() + 1;
+    const size_t mtp_rebuild = size_t(std::max(1, cfg_.geom.sliding_window));
+    auto mtp_ok = [&](const std::vector<uint8_t>& ckpt, size_t n) {
+      return !need_mtp || CheckpointMtpValid(ckpt) || prompt_len - n >= mtp_rebuild;
+    };
     size_t match = 0;
     for (size_t b = avail_full; b-- > 0;) {
       const auto meta = kv_pool_->GetNodeGdpCheckpoint(plan.matched_nodes[b]);
       if (!meta.has_value()) continue;
       auto it = ckpt_store_.find(meta->checkpoint_id);
-      if (it == ckpt_store_.end() || (need_mtp && !CheckpointMtpValid(it->second))) continue;
       const size_t n = (b + 1) * kKvPageTokens;
+      if (it == ckpt_store_.end() || !mtp_ok(it->second, n)) continue;
       if (ClampDsv41CachedTokens(n, imgs, cfg_.vision) == n) {
         match = n;
         best_full_cid = meta->checkpoint_id;
@@ -1302,7 +1309,7 @@ class Dsv41PagedKvManager {
     for (auto it = off_grid_ckpts_.begin(); it != off_grid_ckpts_.end(); ++it) {
       const size_t n = it->ids.size();
       if (n <= match || (n / kKvPageTokens) > avail_full || it->tenant != tenant) continue;
-      if (need_mtp && !CheckpointMtpValid(it->ckpt_bytes)) continue;
+      if (!mtp_ok(it->ckpt_bytes, n)) continue;
       if (!PrefixMatches(it->ids, ids) || !dsv::Dsv41ImagesPrefixMatch(it->images, imgs, cfg_.vision, n)) continue;
       if (ClampDsv41CachedTokens(n, imgs, cfg_.vision) != n) continue;
       match = n;

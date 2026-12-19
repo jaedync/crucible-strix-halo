@@ -536,8 +536,25 @@ static void TestOffGridCheckpointPartialTailAndMtp() {
   CHECK(!mgr.CaptureCheckpoint(0, 3, r3.effective_tenant, p3, kNoImages, bad, false));
   CHECK(mgr.CheckpointStoreSizeForTest() == store_before);
   // A coherent state at the same boundary succeeds.
+  mgr.CanonicalizeCompletedBlocks(0, 3, 1);
   CHECK(mgr.CaptureCheckpoint(0, 3, r3.effective_tenant, p3, kNoImages, Coherent(80), false));
-  mgr.ReleaseSequence(0, 3, false);
+  mgr.ReleaseSequence(0, 3, true);
+
+  // Same rule as the flat cache (Dsv41SnapshotEligible): a DSpark request may use a checkpoint without a valid
+  // MTP window when its suffix is at least one sliding window, because the suffix prefill rebuilds that window.
+  const size_t window = size_t(tiny.geom.sliding_window);
+  CHECK(window == 6u);
+  auto short_suffix = p3;
+  for (size_t i = 0; i + 1 < window; ++i) short_suffix.push_back(int(30 + i));
+  auto r4 = mgr.OpenSequence(1, 4, 4, kLocalTenant, "", short_suffix, kNoImages, true, "auto", true);
+  CHECK(r4.admitted && r4.matched_tokens == 0u);
+  mgr.ReleaseSequence(1, 4, false);
+  auto long_suffix = p3;
+  for (size_t i = 0; i < window; ++i) long_suffix.push_back(int(30 + i));
+  CHECK(mgr.PeekMatchTokens(kLocalTenant, "", long_suffix, kNoImages, true) == 80u);
+  auto r5 = mgr.OpenSequence(1, 5, 5, kLocalTenant, "", long_suffix, kNoImages, true, "auto", true);
+  CHECK(r5.admitted && r5.matched_tokens == 80u && !r5.matched_mtp_valid);
+  mgr.ReleaseSequence(1, 5, false);
 }
 
 static void TestLifoPauseSingleSessionCeilingAndStatusJson() {
