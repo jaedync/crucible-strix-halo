@@ -18,10 +18,10 @@ See [UNIFIED_KV_POOL.md](UNIFIED_KV_POOL.md) for the segment layout, spill guard
 
 | Check | Result | Notes |
 |---|---|---|
-| Startup KV allocation | **0.79 GiB** (`2` segments) | Down from `62.4 GiB` upfront (`402.25 MiB` per `1,024`-page segment) |
+| Startup KV allocation | **0.79 GiB** (`2` segments) | Down from `62.4 GiB` Phase 2B upfront slab (`402.25 MiB` per `1,024`-page segment) |
 | Dynamic segment expand and shrink | **16/16 bitwise exact** | `1 -> 4 -> 1` segments with `CopyKvPageRowsKernel` relocation and `hipStreamSynchronize(0)` before `hipFree` |
 | Prefix sharing parity | **0.0000 nats KLD** | Exact across `12,582,912` FP32 logits (`C=1..16` bitwise exact vs `C=1`) |
-| 8-stream `crucible serve` A/B/B/A decode | **-0.01% (`T=0`) / +0.01% (`T=1`)** | `66.94` vs `66.94` tok/s (`T=0`) and `71.04` vs `71.04` tok/s (`T=1`, `256` tokens, `6` runs per arm) |
+| 8-stream `crucible serve` A/B/B/A decode | **-0.01% (`T=0`) / +0.01% (`T=1`)** | Chunked Phase 2C vs Phase 2B monolithic slab: `66.94` vs `66.94` tok/s (`T=0`) and `71.04` vs `71.04` tok/s (`T=1`, `256` tokens, `6` runs per arm) |
 | Single-stream paged `nemochonk_unified_kv_gpu` | **90.05 / 89.48 tok/s** | `T=0 spec=5` / `T=1 spec=3` |
 | Mid-generation LIFO pause and resume | **8/8 bitwise exact** | SSE keepalives during pause; zero lost or duplicated tokens |
 
