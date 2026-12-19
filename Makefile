@@ -26,6 +26,14 @@ CPU_SOURCES := $(filter-out tests/gen_cli_cpu_test.cpp tests/gen_jobs_cpu_test.c
 CPU_BINARIES := $(addprefix build/,$(basename $(CPU_SOURCES)))
 CPU_TESTS := $(filter-out build/tests/draft_vocab_test build/tests/gen_cli_cpu_test build/tests/gen_jobs_cpu_test,$(patsubst %.cpp,build/%,$(wildcard tests/*_test.cpp)))
 CPU_TESTS += build/bench/static_layout build/bench/test_migration_wait
+# Host tests in model folders (CMake names: nemochonk_<unit>_test, glm5next_unified_kv_test). Without this line CI
+# never ran them, and nemochonk_session_test failed on main unnoticed after #169. CMake keeps the other NemoChonk host
+# tests: serve and plugin need extra sources or the host plugin, and ops, linear, gdp and dsa have a .hip file of the
+# same name, which the build/%: %.hip rule would pick.
+NEMO_CPU_TESTS := $(addprefix build/tests/nemochonk/test_,session loader ablation)
+MODEL_CPU_TESTS := $(NEMO_CPU_TESTS) build/tests/glm5next/test_glm5next_unified_kv
+CPU_BINARIES += $(MODEL_CPU_TESTS)
+CPU_TESTS += $(MODEL_CPU_TESTS)
 # Header dependencies come from the -MMD files (DEPFILES, included at the end), per program. Do not list all
 # headers as prerequisites: one header edit would rebuild every program (34 min to 3 h).
 DEPFILES := $(addsuffix .d,$(HIP_BINARIES) $(PINNED_HC_BINARIES) $(CPU_BINARIES))
@@ -135,6 +143,8 @@ $(CONSTRAINT_SETTINGS): FORCE
 	@$(PYTHON) -I tools/release_engine.py lib-settings --out $@ --cxx='$(call shq,$(CXX))' --xgr-defines='$(call shq,$(XGR_DEFINES))' --xgr-includes='$(call shq,$(XGR_INCLUDES))'
 $(CONSTRAINT_OBJECTS) $(CONSTRAINT_HELPER): $(CONSTRAINT_SETTINGS)
 CONSTRAINT_TESTS := build/tests/constraint_test build/tests/constraint_property_test build/tests/constraint_session_test build/tests/constraint_guard_test build/tests/constraint_hostile_test build/tests/constraint_fuzz_runner build/tests/constraint_text_check build/tests/phase_sampling_test
+# The NemoChonk tests link the grammar library (structured output), so they run with the constraint tests.
+CONSTRAINT_TESTS += $(NEMO_CPU_TESTS)
 # The guard test compares the helper's grammars with an in-process compile, so it includes the library headers.
 build/tests/constraint_guard_test build/tests/constraint_fuzz_runner: CPPFLAGS += $(XGR_DEFINES) $(XGR_INCLUDES)
 $(CONSTRAINT_TESTS): $(CONSTRAINT_LIB)
