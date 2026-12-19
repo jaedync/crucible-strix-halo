@@ -1237,6 +1237,8 @@ void CheckExpandBeforeEvictingColdPages() {
     session.PrefillBatch({2});
     session.Close(2);
     session.PagePool()->CheckInvariants();
+    // No --state-dir: no thermal sampler, so the status reports no temperature.
+    assert(session.KvPoolStatusJson().find("\"nvme_temp_c\":null") != std::string::npos);
     return std::pair{session.PagePool()->Stats().segment_expands, session.PagePool()->Stats().cold_evictions};
   };
   const auto [roomy_expands, roomy_evictions] = run(64ULL << 30);

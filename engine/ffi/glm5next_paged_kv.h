@@ -982,7 +982,9 @@ class Glm5NextPagedKvManager {
     const double hit_rate = (hits + misses) > 0 ? double(hits) / double(hits + misses) : 0.0;
 
     const bool spill_enabled = (spill_store_ != nullptr);
-    const double nvme_temp = thermal_.CachedCelsius();
+    // Without --state-dir no sampler runs, so report null rather than a nominal 40 C.
+    const double nvme_temp =
+        spill_enabled ? thermal_.CachedCelsius() : std::numeric_limits<double>::quiet_NaN();
     const auto& sb = kv_pool_->GetSpillBudget();
     const auto& sbs = sb.Stats();
     const uint64_t dropped_total = sbs.drop_write_cap + sbs.drop_rate_limited + sbs.drop_queue_full + sbs.drop_thermal;
