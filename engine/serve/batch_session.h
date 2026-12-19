@@ -698,39 +698,27 @@ class BatchSession {
     // Check room before consuming a single-use ticket. A missing snapshot must
     // not suppress the resident, checkpoint or host hits of the original job.
     int slot = FreeSlot(submitted);
-    std::unique_ptr<ServeRequest> local;
-    BatchCacheHooks::PdRestore pd_restore;
-    if (cache_.pd_claim) {
-      pd_restore = cache_.pd_claim(submitted);
-      if (!pd_restore && !cache_.pd_export && !submitted.pd_ticket.empty()) {
-        local = std::make_unique<ServeRequest>(submitted);
-        local->pd_ticket.clear();
-        local->cache_control = "auto";
-        slot = FreeSlot(*local);
-      }
-    } else if (!submitted.pd_ticket.empty()) {
+    if (!cache_.pd_claim && !submitted.pd_ticket.empty()) {
       throw RecoverableOpenError("native PD is disabled");
     }
-    const ServeRequest& request = local ? *local : submitted;
     AddonSet addons;
     try {
-      addons = RequestAddons(request);
+      addons = RequestAddons(submitted);
     } catch (const std::invalid_argument& error) {
       throw RecoverableOpenError(error.what());
     }
     // Y2: a slot that last ran the other RoPE mode or a different AddonSet holds no state that this request may
     // resume: the open resets it, binds the mode/addons, then restores or prefills.
     LoopPassPool::ReclaimPlan loop_plan;
-    if (loop_pool_) {
-      loop_plan = loop_pool_->PlanReclaim(slot, addons.loop_passes());
+    auto plan_loop_reclaim = [&](int target_slot) {
+      if (!loop_pool_) return;
+      loop_plan = loop_pool_->PlanReclaim(target_slot, addons.loop_passes());
       if (loop_plan.status == LoopPassPool::Status::kImpossible)
         throw RecoverableOpenError("loop_passes exceeds available loop pass banks");
       if (loop_plan.status == LoopPassPool::Status::kBusy)
         throw RecoverableOpenError(kLoopBanksBusyMessage);
-    }
-    const bool rope_change = slot_rope_[size_t(slot)] != request.rope;
-    const bool addon_change = slot_addons_[size_t(slot)] != addons;
-    const size_t plain_tokens = request.rope == RopeMode::Plain ? 0 : PlainStateTokens(request);
+    };
+    plan_loop_reclaim(slot);
     if (generations_[slot] == std::numeric_limits<uint64_t>::max())
       throw std::overflow_error("sequence slot generation limit reached; restart the worker");
     QsaOpenResult paged_open;
@@ -739,25 +727,58 @@ class BatchSession {
       QsaUnifiedKvController* pool = nullptr;
       int slot = -1;
       bool committed = false;
-      ~PagedOpenGuard() {
+      void Release() {
         if (!committed && pool && slot >= 0) {
           try {
             pool->ReleaseSlot(slot, 0, /*keep_in_cache=*/false);
           } catch (...) {
           }
+          pool = nullptr;
+          slot = -1;
         }
       }
+      ~PagedOpenGuard() { Release(); }
     } paged_guard;
-    if (kv_pool_) {
+    auto open_paged_slot = [&](int target_slot, const ServeRequest& req) {
+      if (!kv_pool_) return;
       paged_restore_start = Clock();
-      const auto img_spans = ToImageSpanDescs(request.images);
-      const size_t max_safe_match = request.ids.size() > 1 ? request.ids.size() - 1 : 0;
-      paged_open = kv_pool_->OpenRequest(id, slot, generations_[slot] + 1, request.tenant, request.ids, img_spans,
-                                         request.cache_control, max_safe_match);
+      const auto img_spans = ToImageSpanDescs(req.images);
+      const size_t max_safe_match = req.ids.size() > 1 ? req.ids.size() - 1 : 0;
+      paged_open = kv_pool_->OpenRequest(id, target_slot, generations_[target_slot] + 1, req.tenant, req.ids,
+                                         img_spans, req.cache_control, max_safe_match);
       if (!paged_open.ok) throw RecoverableOpenError(paged_open.error);
       paged_guard.pool = kv_pool_;
-      paged_guard.slot = slot;
+      paged_guard.slot = target_slot;
+    };
+    // Admit into the unified KV pool before claiming the single-use PD ticket so a kv_pool_busy
+    // rejection leaves the ticket intact for scheduler retry.
+    open_paged_slot(slot, submitted);
+    std::unique_ptr<ServeRequest> local;
+    BatchCacheHooks::PdRestore pd_restore;
+    if (cache_.pd_claim) {
+      pd_restore = cache_.pd_claim(submitted);
+      if (!pd_restore && !cache_.pd_export && !submitted.pd_ticket.empty()) {
+        local = std::make_unique<ServeRequest>(submitted);
+        local->pd_ticket.clear();
+        local->cache_control = "auto";
+        const int fallback_slot = FreeSlot(*local);
+        if (fallback_slot != slot) {
+          paged_guard.Release();
+          slot = fallback_slot;
+          plan_loop_reclaim(slot);
+          if (generations_[slot] == std::numeric_limits<uint64_t>::max())
+            throw std::overflow_error("sequence slot generation limit reached; restart the worker");
+          open_paged_slot(slot, *local);
+        } else if (kv_pool_ && submitted.cache_control != "auto") {
+          paged_guard.Release();
+          open_paged_slot(slot, *local);
+        }
+      }
     }
+    const ServeRequest& request = local ? *local : submitted;
+    const bool rope_change = slot_rope_[size_t(slot)] != request.rope;
+    const bool addon_change = slot_addons_[size_t(slot)] != addons;
+    const size_t plain_tokens = request.rope == RopeMode::Plain ? 0 : PlainStateTokens(request);
     auto state = std::make_unique<Request>(id, slot, ++generations_[slot], request, std::move(grammar));
     state->cold_plan = request.images.empty();
     std::optional<BatchResident> resident;
@@ -856,7 +877,14 @@ class BatchSession {
       if (cache_.drained) owned.handover_drain_s = cache_.drained();
       owned.slots_durable = slots_durable;
       if (kv_pool_) {
-        if (paged_open.matched_tokens > 0) {
+        if (pd_restore) {
+          const double start = Clock();
+          const BatchRestore hit = pd_restore(owned.options);
+          if (hit.pd_outputs) owned.end_outputs = std::move(hit.pd_outputs);
+          owned.cached = owned.cursor = hit.tokens;
+          owned.cache_shared = hit.shared;
+          owned.restore = Clock() - start;
+        } else if (paged_open.matched_tokens > 0) {
           kv_pool_->RestoreSlotRecurrentCheckpoint(slot);
           if constexpr (requires { engine_.RestorePagedPrefixState(slot, std::span<const int>{}); }) {
             engine_.RestorePagedPrefixState(slot, std::span<const int>(owned.options.ids.data(), paged_open.matched_tokens));
@@ -1322,6 +1350,11 @@ class BatchSession {
       send = cache_.pd_export(id, state.options, output.back(), std::move(scores));
       state.cursor += rows;
       prefill_cursor_ = state.cursor;
+      if (kv_pool_) {
+        kv_pool_->CanonicalizeCompleted(state.slot, state.cursor);
+        if (state.cursor > 0 && state.cursor % kKvPageTokens == 0)
+          kv_pool_->SaveRecurrentCheckpointAt(state.slot, state.cursor);
+      }
       state.prefill += Clock() - start;
       return {};  // Router closes this request. Only the decoder may sample and publish.
     }

@@ -469,6 +469,7 @@ engine/exl3/head_screen.h	engine/exl3/head_screen.h	exl3	Wave32 gfx1151 front-or
 engine/exl3/head_screen_tu.hip	engine/exl3/head_screen_tu.hip	exl3	Standalone gfx1151 translation unit for 2-bit lm_head screening kernels (zero -fgpu-rdc).	Tests: tests/head_screen_gpu_test.hip; kernel_regs.py zero-spill gate.
 engine/model/flashnext/prefill_wide.h	engine/model/flashnext/prefill_wide.h	model/flashnext	Startup walk of wide K7/K8 group fuseability for ChoosePrefillRows.	New file (issue #102): ratchet R1 keeps layer walks out of engine/runtime/.
 engine/runtime/qsa_kv_slab.h	engine/runtime/qsa_kv_slab.h	runtime	HIP dynamic paged QSA KV segment slab, active-page relocation kernel, and spill serialization kernel.	Phase 3A Qwen4 unified KV pool.
+engine/runtime/paged_snapshot_io.h	engine/runtime/paged_snapshot_io.h	runtime	64-token paged KV scatter/gather helpers bridging ConversationStateIO and QsaUnifiedKvController for native PD.	Tests: tests/pd_native_test.cpp.
 engine/model/nemochonk/schema.h	engine/model/nemochonk/schema.h	model/nemochonk	Checkpoint tensor names, types and dimensions.	Tests: tests/nemochonk/.
 engine/model/nemochonk/ablation.h	engine/model/nemochonk/ablation.h	model/nemochonk	Opt-in runtime abliteration sidecar parsing, pinning and reference projection.	Tests: tests/nemochonk/.
 engine/model/nemochonk/loader.h	engine/model/nemochonk/loader.h	model/nemochonk	Bounded safetensors reader and parameter validation.	Tests: tests/nemochonk/.

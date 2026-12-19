@@ -4,6 +4,7 @@
 #include "../layers/cache_storage.h"
 #include "../gfx1151/pinned_allocator.h"
 #include "lazy_snapshot.h"
+#include "paged_snapshot_io.h"
 #include "snapshot_bytes.h"
 #include <memory>
 #include <span>
@@ -421,5 +422,176 @@ struct ConversationStateIO {
   // private, and this struct is its friend.
   static void EnsureMtpCache(Engine& e, SequenceState& state) {
     if (!state.qc.contains(kLayers)) e.EnsureMtpCache(state, 0);
+  }
+  // Paged-KV PD export: serializes FixedSpans, trunk ik_raw, optional MTP layer, stk/carry via GPU copy
+  // and scatters 64-token trunk QSA pages from `kv_pool` into the wire-compatible ConversationSnapshot format.
+  // Single-threaded on the engine loop (default HIP stream).
+  template <class KvPool>
+  static std::shared_ptr<const ConversationSnapshot> SavePaged(Engine& e, const SequenceState& state, KvPool& kv_pool,
+                                                               int slot, const ConversationResume& r, float* stk,
+                                                               float* carry) {
+    Validate(e, state, r, state.hist.size(), stk, carry);
+    auto snapshot = std::make_shared<ConversationSnapshot>();
+    snapshot->hist = state.hist;
+    snapshot->retained = state.retained;
+    snapshot->resume = r;
+    snapshot->qsa_layout = Layout(state);
+    snapshot->qsa_pool_bf16 = StatePoolBf16(state);
+    snapshot->kv_layout = StateKvLayout(state);
+
+    std::vector<SnapshotRange> ranges;
+    std::vector<crucible::PagedQsaLayerOffsets> paged_layers;
+    size_t offset = 0;
+    const auto add_dev = [&](const void* p, size_t bytes) {
+      if (!bytes) return;
+      ranges.push_back({p, bytes, offset});
+      offset += bytes;
+    };
+    for (const auto& span : state.FixedSpans()) add_dev(span.pointer, span.bytes);
+    for (const auto& [l, c] : state.qc) {
+      const size_t length = l == kLayers ? size_t(r.mpos) : r.length;
+      const auto sizes = QsaSnapshotSpans(CacheKvLayout(c), c.raw_slots, length, CachePoolBf16(c));
+      if (l < kLayers && c.k == nullptr) {
+        crucible::PagedQsaLayerOffsets lo;
+        lo.k_off = offset;
+        offset += sizes[0].bytes;
+        lo.v_off = offset;
+        offset += sizes[1].bytes;
+        add_dev(c.ik_raw, sizes[2].bytes);
+        lo.pool_off = offset;
+        offset += sizes[3].bytes;
+        paged_layers.push_back(lo);
+      } else {
+        add_dev(c.k, sizes[0].bytes);
+        add_dev(c.v, sizes[1].bytes);
+        add_dev(c.ik_raw, sizes[2].bytes);
+        add_dev(c.ik_pool, sizes[3].bytes);
+      }
+    }
+    add_dev(stk, sizeof(float) * (kMaxRows + 1) * kWide);
+    add_dev(carry, sizeof(float) * kWide);
+
+    snapshot->bytes = SnapshotBytes(offset);
+    CopySnapshotRanges(ranges, snapshot->bytes, /*to_host=*/true);
+
+    if (!paged_layers.empty() && r.length > 0) {
+      const auto pages = kv_pool.SlotPages(slot);
+      const size_t num_pages = (r.length + 63u) / 64u;
+      if (pages.size() < num_pages) {
+        throw std::runtime_error("SavePaged: slot page table shorter than prompt length");
+      }
+      const auto layout = crucible::PagedQsaLayout::Make(static_cast<int>(paged_layers.size()), StateKvLayout(state),
+                                                         StatePoolBf16(state), kIdxDim);
+      if (kv_pool.PagePayloadBytes() != layout.page_payload_bytes) {
+        throw std::runtime_error("SavePaged: KV pool page payload size mismatch");
+      }
+      std::vector<uint8_t> page_buf(layout.page_payload_bytes);
+      for (size_t p = 0; p < num_pages; ++p) {
+        kv_pool.ExtractPage(pages[p], page_buf.data());
+        crucible::ScatterPagedQsaPageToSnapshot(layout, p, r.length, paged_layers, page_buf.data(), snapshot->bytes);
+      }
+      crucible::ZeroTrailingHalfTileInSnapshot(layout, num_pages, paged_layers, snapshot->bytes);
+    }
+    return snapshot;
+  }
+
+  // Paged-KV PD import: restores FixedSpans, trunk ik_raw, optional MTP layer, stk/carry via GPU copy
+  // and gathers 64-token trunk QSA pages from `snapshot` into `kv_pool` on the engine loop (default HIP stream).
+  template <class KvPool>
+  static ConversationResume RestorePaged(Engine& e, SequenceState& state, KvPool& kv_pool, int slot,
+                                         const ConversationSnapshot& snapshot, float* stk, float* carry) {
+    Validate(e, state, snapshot.resume, snapshot.hist.size(), stk, carry, false);
+    const bool mtp = std::any_of(snapshot.qsa_layout.begin(), snapshot.qsa_layout.end(),
+                                 [](const auto& item) { return item.first == kLayers; });
+    auto trunk_layout = snapshot.qsa_layout;
+    std::erase_if(trunk_layout, [](const auto& item) { return item.first == kLayers; });
+    if (trunk_layout != Layout(state, false) || (snapshot.resume.mpos > 0 && !mtp))
+      throw std::runtime_error("snapshot cache layout or MTP presence changed");
+    if (mtp) {
+      auto expected = Layout(state, false);
+      expected.emplace_back(kLayers, state.compact_state ? kQsaRawSlots : 0);
+      std::sort(expected.begin(), expected.end());
+      if (expected != snapshot.qsa_layout) throw std::runtime_error("snapshot raw cache layout changed");
+    }
+    if (snapshot.qsa_pool_bf16 != StatePoolBf16(state))
+      throw std::runtime_error("snapshot QSA pool format changed");
+    if (snapshot.kv_layout != StateKvLayout(state))
+      throw std::runtime_error("snapshot QSA KV layout changed");
+    if (mtp && !state.qc.contains(kLayers)) e.EnsureMtpCache(state, 0);
+
+    std::vector<SnapshotRange> ranges;
+    std::vector<crucible::PagedQsaLayerOffsets> paged_layers;
+    size_t offset = 0;
+    const auto add_dev = [&](const void* p, size_t bytes) {
+      if (!bytes) return;
+      ranges.push_back({p, bytes, offset});
+      offset += bytes;
+    };
+    for (const auto& span : state.FixedSpans()) add_dev(span.pointer, span.bytes);
+    for (const auto& [l, c] : state.qc) {
+      if (l == kLayers && !mtp) continue;
+      const size_t length = l == kLayers ? size_t(snapshot.resume.mpos) : snapshot.hist.size();
+      const auto sizes = QsaSnapshotSpans(CacheKvLayout(c), c.raw_slots, length, CachePoolBf16(c));
+      if (l < kLayers && c.k == nullptr) {
+        crucible::PagedQsaLayerOffsets lo;
+        lo.k_off = offset;
+        offset += sizes[0].bytes;
+        lo.v_off = offset;
+        offset += sizes[1].bytes;
+        add_dev(c.ik_raw, sizes[2].bytes);
+        lo.pool_off = offset;
+        offset += sizes[3].bytes;
+        paged_layers.push_back(lo);
+      } else {
+        add_dev(c.k, sizes[0].bytes);
+        add_dev(c.v, sizes[1].bytes);
+        add_dev(c.ik_raw, sizes[2].bytes);
+        add_dev(c.ik_pool, sizes[3].bytes);
+      }
+    }
+    add_dev(stk, sizeof(float) * (kMaxRows + 1) * kWide);
+    add_dev(carry, sizeof(float) * kWide);
+    if (offset != snapshot.bytes.size()) throw std::runtime_error("snapshot state layout changed");
+
+    state.Reset();
+    CopySnapshotRanges(ranges, snapshot.bytes, /*to_host=*/false);
+
+    if (!paged_layers.empty() && !snapshot.hist.empty()) {
+      const auto pages = kv_pool.SlotPages(slot);
+      const size_t n = snapshot.hist.size();
+      const size_t num_pages = (n + 63u) / 64u;
+      if (pages.size() < num_pages) {
+        throw std::runtime_error("RestorePaged: slot page table shorter than snapshot length");
+      }
+      const auto layout = crucible::PagedQsaLayout::Make(static_cast<int>(paged_layers.size()), StateKvLayout(state),
+                                                         StatePoolBf16(state), kIdxDim);
+      if (kv_pool.PagePayloadBytes() != layout.page_payload_bytes) {
+        throw std::runtime_error("RestorePaged: KV pool page payload size mismatch");
+      }
+      std::vector<uint8_t> page_buf(layout.page_payload_bytes);
+      for (size_t p = 0; p < num_pages; ++p) {
+        crucible::GatherSnapshotToPagedQsaPage(layout, p, n, paged_layers, snapshot.bytes, page_buf.data());
+        kv_pool.RestorePage(pages[p], page_buf.data());
+      }
+      kv_pool.Synchronize();
+      kv_pool.CanonicalizeCompleted(slot, n);
+      kv_pool.PrepareSlotForDecode(slot);
+    }
+
+    state.gdn_lazy = true;  // the saved GDN state may hold a lazy scale
+    [](auto& s) {
+      if constexpr (requires { s.gdn_bf16; }) s.gdn_bf16 = false;
+      if constexpr (requires { s.gdn_bf16_unknown; }) s.gdn_bf16_unknown = true;
+    }(state);
+    state.hist = snapshot.hist;
+    state.retained = snapshot.retained;
+    e.overlap_logits_.Clear();
+    e.head_screen_ws_.active = false;
+    e.head_screen_plan_ = nullptr;
+    if (!snapshot.resume.logits.empty()) {
+      const PinnedVector<float> logits(snapshot.resume.logits.begin(), snapshot.resume.logits.end());
+      HIP_OK(hipMemcpy(e.logits_, logits.data(), sizeof(float) * kVocab, hipMemcpyHostToDevice));
+    }
+    return snapshot.resume;
   }
 };

@@ -1305,6 +1305,143 @@ class BatchPrefixCache {
   crucible::BatchCacheCounters counters_;
 };
 
+// Bridges native PD (--pd-native send/recv) onto the unified dynamic paged KV pool when use_paged_kv is active.
+// Invariants:
+// - pd::Receiver's background thread never touches QsaUnifiedKvController, KvPagePool, or HIP.
+// - All 64-token page scatter/gather runs single-threaded on the engine loop (default HIP stream).
+// - Host staging budget (pd_reserve_.bytes) is coordinated with QsaUnifiedKvController::reserve_bytes
+//   and SnapshotChunkPool::SetPinnedLimit.
+class PagedPdBridge {
+ public:
+  PagedPdBridge(Engine& engine, crucible::QsaUnifiedKvController& kv_pool, size_t budget,
+                const crucible::pd::Options& pd)
+      : engine_(engine),
+        kv_pool_(kv_pool),
+        pd_(pd),
+        pd_reserve_(crucible::pd::Reserve::For(engine.ActiveSequence(), budget, pd.role == "recv", pd)),
+        rows_(engine.PrefillRows() > 0 ? engine.PrefillRows() : kMaxRows),
+        stk_(Zeros<float>(size_t(kMaxRows + 1) * kWide)),
+        carry_(Zeros<float>(kWide)) {
+    crucible::SnapshotChunkPool::Instance().SetPinnedLimit(pd_reserve_.pinned);
+    if (pd_reserve_.bytes) {
+      std::fprintf(stderr, "pd_reserve rows=%zu budget=%zu pinned=%zu cache=0\n",
+                   pd_reserve_.rows, pd_reserve_.bytes, pd_reserve_.pinned);
+    }
+  }
+  ~PagedPdBridge() {
+    crucible::SnapshotChunkPool::Instance().StopReserve();
+    receiver_.reset();
+    if (stk_) HIP_OK_CLEANUP(hipFree(stk_));
+    if (carry_) HIP_OK_CLEANUP(hipFree(carry_));
+  }
+  PagedPdBridge(const PagedPdBridge&) = delete;
+  PagedPdBridge& operator=(const PagedPdBridge&) = delete;
+
+  void SetMtp(BatchMtpSlots* mtp) { mtp_ = mtp; }
+  const crucible::pd::Reserve& Reserve() const noexcept { return pd_reserve_; }
+
+  crucible::BatchCacheHooks Hooks() {
+    crucible::BatchCacheHooks hooks;
+    if (pd_.role == "recv") {
+      // BaseLookup is intentionally empty: Receiver's background thread must never touch KvPagePool or HIP.
+      // Delta reuse still works via Receiver's own immutable host `base_` snapshot.
+      receiver_ = std::make_unique<crucible::pd::Receiver>(
+          crucible::pd::LoadConfig(pd_), engine_.ActiveSequence(), rows_, pd_reserve_.bytes, pd_reserve_.rows);
+      hooks.pd_reserve = [this](const std::string& ticket, size_t rows, bool mtp) {
+        return receiver_->ReserveTicket(ticket, rows, mtp);
+      };
+      hooks.pd_cancel = [this](const std::string& ticket) { receiver_->Cancel(ticket); };
+    } else if (pd_.role == "send") {
+      sender_ = crucible::pd::LoadConfig(pd_);
+    }
+    hooks.pd_claim = [this](const crucible::ServeRequest& r) -> crucible::BatchCacheHooks::PdRestore {
+      if (receiver_ && r.pd_ticket.empty()) return {};
+      if (r.ids.size() > pd_reserve_.rows)
+        throw crucible::RecoverableOpenError("PD prompt exceeds reserved capacity");
+      if (r.pd_ticket.empty() || (receiver_ && r.cache_control != "refresh"))
+        throw crucible::RecoverableOpenError("PD requires a ticket and receiver refresh");
+      try {
+        crucible::pd::Check(r, pd_.mtp, pd_.sampled);
+      } catch (const std::exception& ex) {
+        throw crucible::RecoverableOpenError(ex.what());
+      }
+      if (r.spec && !mtp_) throw crucible::RecoverableOpenError("PD speculation requires native MTP");
+      if (receiver_) {
+        auto item = receiver_->Claim(r);
+        if (!item) return {};
+        if (r.spec && !crucible::PdPromptHistory(r, item->snapshot->resume))
+          throw crucible::RecoverableOpenError("PD prompt has incompatible MTP history");
+        return [this, item = std::move(item)](const crucible::ServeRequest& request) {
+          return Restore(request, item);
+        };
+      }
+      return {};
+    };
+    if (sender_) {
+      crucible::pd::InstallExport(hooks, *sender_, [this](uint64_t id, const crucible::ServeRequest& r,
+                                                          int greedy, std::vector<float> logits) {
+        auto& seq = engine_.ActiveSequence();
+        const int slot = Slot();
+        crucible::ConversationResume resume;
+        resume.length = r.ids.size();
+        resume.prompt_only = true;
+        float* carry = carry_;
+        if (r.spec) {
+          const auto paired = mtp_->Paired(id, slot, resume.length);
+          resume.have_carry = true;
+          resume.mpos = paired.Mpos();
+          carry = mtp_->Carry(slot);
+        }
+        const double start = crucible::GenerationNow();
+        const auto snapshot = ConversationStateIO::SavePaged(engine_, seq, kv_pool_, slot, resume, stk_, carry);
+        const double saved = crucible::GenerationNow();
+        std::fprintf(stderr, "pd_export rows=%zu save_ms=%.3f\n", r.ids.size(), (saved - start) * 1000);
+        return [cfg = *sender_, r, snapshot, head = ConversationStateIO::HeadBytes(seq), rows = rows_,
+                greedy, logits = std::move(logits)] {
+          crucible::pd::Publish(cfg, r, *snapshot, head, rows, greedy, logits);
+        };
+      });
+    }
+    return hooks;
+  }
+
+ private:
+  int Slot() const { return engine_.ActiveStream(); }
+
+  crucible::BatchRestore Restore(const crucible::ServeRequest& r, const std::shared_ptr<crucible::pd::Ready>& item) {
+    const int slot = Slot();
+    if (mtp_) mtp_->Restored(slot, std::nullopt);
+    crucible::BatchRestore hit{r.ids.size()};
+    hit.tier = crucible::BatchCacheTier::Host;
+    hit.pd_outputs = std::make_shared<const crucible::PromptOutputs>(
+        crucible::PromptOutputs{item->greedy, item->logits, r.spec > 0});
+    const double start = crucible::GenerationNow();
+    if (r.spec) {
+      const auto held = crucible::PdPromptHistory(r, item->snapshot->resume);
+      ConversationStateIO::RestorePaged(engine_, engine_.ActiveSequence(), kv_pool_, slot, *item->snapshot,
+                                        mtp_->Stacks(slot), mtp_->Carry(slot));
+      mtp_->Restored(slot, held);
+    } else {
+      ConversationStateIO::RestorePaged(engine_, engine_.ActiveSequence(), kv_pool_, slot, *item->snapshot,
+                                        stk_, carry_);
+    }
+    std::fprintf(stderr, "PD restore rows=%zu ms=%.6f\n", r.ids.size(),
+                 (crucible::GenerationNow() - start) * 1000);
+    return hit;
+  }
+
+  Engine& engine_;
+  crucible::QsaUnifiedKvController& kv_pool_;
+  crucible::pd::Options pd_;
+  crucible::pd::Reserve pd_reserve_;
+  int rows_ = 0;
+  BatchMtpSlots* mtp_ = nullptr;
+  float* stk_ = nullptr;
+  float* carry_ = nullptr;
+  std::unique_ptr<crucible::pd::Receiver> receiver_;
+  std::optional<crucible::pd::Config> sender_;
+};
+
 // Solo speculative steps for batch serving (G6a). Prompt pairing mirrors RunPrompt and
 // each step mirrors one greedy RunGen iteration with overlap and head_auto off. Draft state is per request.
 class BatchSpecDecoder : public BatchMtpSlots {
@@ -2635,7 +2772,7 @@ class BatchedServeLoop {
       std::fprintf(stderr, "serve error: --vision: %s\n", fault.c_str());
       return 2;
     }
-  const bool use_paged_kv = pd.role.empty() && short_streams == 0 && !crucible::SwitchText("CRUCIBLE_LOOP_ADAPTER");
+  const bool use_paged_kv = short_streams == 0 && !crucible::SwitchText("CRUCIBLE_LOOP_ADAPTER");
   engine_ = std::make_unique<Engine>(checkpoint, context, prefill_rows, mtp_rows, /*phase_routing=*/true,
                                      /*paged_kv=*/use_paged_kv);
   Engine& engine = *engine_;
@@ -2678,16 +2815,22 @@ class BatchedServeLoop {
   // Engine::AblPass supports per-row stock+ablate masking in one GPU pass; looped/LoRA/steer still isolate.
   session.SetAddonBucketOptions(crucible::BucketPlannerOptions{crucible::kMaxStreams, true});
   engine.EnsureServeMtpCaches(crucible::MtpCacheCaller::kBatchedServe);
+  if (!pd.role.empty() && !cache_budget)
+    throw std::invalid_argument("native PD requires a conversation cache");
   if (use_paged_kv) {
     const uint64_t page_bytes =
         crucible::QsaPagedPagePayloadBytes(kQsaTrunkLayers, engine.QsaKvLayout(), engine.QsaPoolBf16());
     const uint64_t seg_bytes = uint64_t(crucible::kQsaPagesPerSegment) * page_bytes;
     const uint64_t host_avail = crucible::AvailableHostMemory().value_or(0);
-    const uint64_t reserve_bytes = uint64_t(host_reserve_mib) << 20;
+    const uint64_t pd_reserve_bytes =
+        !pd.role.empty()
+            ? uint64_t(crucible::pd::Reserve::For(engine.ActiveSequence(), cache_budget, pd.role == "recv", pd).bytes)
+            : 0;
+    const uint64_t reserve_bytes = (uint64_t(host_reserve_mib) << 20) + pd_reserve_bytes;
     const uint64_t headroom = host_avail > reserve_bytes ? (host_avail - reserve_bytes) : 0;
     uint32_t max_segments = static_cast<uint32_t>(std::min<uint64_t>(headroom / seg_bytes, crucible::kQsaMaxSegments));
     if (max_segments == 0) {
-      if (host_avail >= seg_bytes + (uint64_t(512) << 20)) max_segments = 1;
+      if (host_avail >= seg_bytes + pd_reserve_bytes + (uint64_t(512) << 20)) max_segments = 1;
       else throw crucible::AdmissionRefused("unified KV pool: insufficient memory for minimum Qwen4 KV segment");
     }
     const uint32_t min_segments = std::min<uint32_t>(2u, max_segments);
@@ -2697,7 +2840,10 @@ class BatchedServeLoop {
     pool_opts.min_segments = min_segments;
     pool_opts.max_segments = max_segments;
     pool_opts.reserve_bytes = reserve_bytes;
-    pool_opts.cache_budget_bytes = cache_budget > 0 ? uint64_t(cache_budget) : (uint64_t(2048) << 20);
+    pool_opts.cache_budget_bytes =
+        cache_budget > 0
+            ? (uint64_t(cache_budget) > pd_reserve_bytes ? uint64_t(cache_budget) - pd_reserve_bytes : uint64_t(0))
+            : (uint64_t(2048) << 20);
     pool_opts.idle_shrink_seconds = 45.0;
     pool_opts.state_dir = state_dir;
     pool_opts.state_disk_gib = state_disk_gib;
@@ -2709,9 +2855,11 @@ class BatchedServeLoop {
     std::fprintf(stderr, "unified kv pool: arch=%s page_bytes=%llu seg_bytes=%llu min_seg=%u max_seg=%u slots=%d state_dir=%s\n",
                  kModelArch, static_cast<unsigned long long>(page_bytes), static_cast<unsigned long long>(seg_bytes),
                  min_segments, max_segments, streams, state_dir.empty() ? "off" : "on");
+    if (!pd.role.empty()) {
+      paged_pd_ = std::make_unique<PagedPdBridge>(engine, *engine.PagedKvController(), cache_budget, pd);
+      session.SetCacheHooks(paged_pd_->Hooks());
+    }
   }
-  if (!pd.role.empty() && !cache_budget)
-    throw std::invalid_argument("native PD requires a conversation cache");
   if (!use_paged_kv && cache_budget) {
     std::optional<crucible::StateDiskOptions> disk;
     if (!state_dir.empty())
@@ -2772,6 +2920,7 @@ class BatchedServeLoop {
   }
   std::fputs(crucible::PackedRowsNotice(pass_rows).c_str(), stderr);
   if (cache && dflash.empty()) cache->SetMtp(&spec);
+  if (paged_pd_ && dflash.empty()) paged_pd_->SetMtp(&spec);
   engine.WarmPlans(std::max(session.PassRows(),
                             crucible::PackedPassRowCap(session.PassRows(), session.WideFrom(), streams)));
   HIP_OK(hipDeviceSynchronize());
@@ -2817,6 +2966,7 @@ class BatchedServeLoop {
   std::unique_ptr<Engine> engine_;
   std::unique_ptr<crucible::BatchSession<Engine>> session_;
   std::unique_ptr<BatchPrefixCache> cache_;
+  std::unique_ptr<PagedPdBridge> paged_pd_;
   std::unique_ptr<BatchSpecDecoder> spec_;
   std::unique_ptr<crucible::BatchCommandLoop<Engine>> commands_;
   int context_ = 0;

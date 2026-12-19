@@ -73,3 +73,58 @@ fn abandoned_retry_never_reopens_or_stages_a_local_prompt() {
         assert!(s.batch.waiting.is_empty() && s.batch.pd_retries.is_empty());
     }
 }
+
+#[test]
+fn lifo_pause_resume_strips_consumed_pd_ticket_and_full_logits() {
+    use crate::sched::testkit::{job, scripted, v};
+
+    let mut s = scripted();
+    s.batch.free_contexts = vec![];
+    let ticket = "a".repeat(64);
+    let raw = format!(
+        r#"{{"ids":[1,2,3],"max_tokens":4,"cache_control":"auto","pd_ticket":"{ticket}","pd_full_logits":1}}"#
+    );
+    let pd_job = job(&raw);
+    let mut entry = LiveRequest::new(pd_job);
+    entry.generation = 1;
+    entry.slot_context = 128;
+    entry.ready = true;
+    s.batch.active.insert(1, entry);
+
+    // Emit one token, then pause LIFO under KV pressure.
+    s.link.respond(|_| {
+        vec![
+            v(r#"{"event":"token","request_id":1,"slot_generation":1,"id":42,"text":"x"}"#),
+            v(r#"{"event":"paused","request_id":1,"slot_generation":1,"reason":"kv_pool_lifo"}"#),
+            v(r#"{"event":"batch_end","op":"step"}"#),
+        ]
+    });
+    s.batch
+        .command(crate::dict! {"op" => "step", "request_ids" => Value::List(vec![Value::Int(1)])}, None)
+        .expect("LIFO pause accepted");
+    assert_eq!(s.batch.paused.len(), 1);
+    assert_eq!(s.batch.paused[0].generated_tokens, vec![42]);
+
+    // Advance completion_epoch so the paused job is eligible to resume.
+    s.batch.completion_epoch += 1;
+    s.batch.kv_pool_blocked = false;
+
+    let seen_open = std::sync::Arc::new(std::sync::Mutex::new(None::<Value>));
+    let seen_open_cb = seen_open.clone();
+    s.link.respond(move |cmd| {
+        *seen_open_cb.lock().unwrap() = Some(cmd.clone());
+        let rid = int_of(cmd.get("request_id")).unwrap();
+        vec![
+            v(&format!(r#"{{"event":"opened","request_id":{rid},"slot_generation":2,"slot_context":128,"cached_tokens":3}}"#)),
+            v(r#"{"event":"batch_end","op":"open"}"#),
+        ]
+    });
+    assert!(s.batch.admit().expect("paused PD job resumes cleanly"));
+    assert!(s.batch.paused.is_empty());
+
+    let open_cmd = seen_open.lock().unwrap().clone().expect("resumed open sent");
+    let req = open_cmd.get("request").expect("open has request");
+    assert!(req.get("pd_ticket").is_none(), "resumed payload must strip consumed pd_ticket");
+    assert!(req.get("pd_full_logits").is_none(), "resumed payload must strip pd_full_logits");
+    assert_eq!(int_of(req.get("max_tokens")), Some(3));
+}
