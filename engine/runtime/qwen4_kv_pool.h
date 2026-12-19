@@ -842,6 +842,11 @@ class QsaUnifiedKvController {
       const BlockDigest blk_h = ComputePrefixBlockHash(tenant, parent_hash, blk, img_d);
       const PageKey key{tenant, blk_h, img_d};
       if (!spill_store_->HasPage(key)) break;
+      // ReloadColdPage allocates with urgent allocation, which evicts cold pages of other
+      // conversations at once. While headroom permits, grow a segment first. The cold pages already
+      // matched or reloaded for this prompt do not count as available.
+      const uint32_t reload_matched = uint32_t(plan.cold_matched_pages + (b - plan.matched_nodes.size()));
+      if (NeedsLowWaterExpand(1, reload_matched)) EnsurePagesOrExpand(1, reload_matched);
       if (!spill_store_->TryReloadPage(key, page_buf.data(), page_buf.size())) break;
       int32_t pid = kInvalidPageId;
       bool already = false;

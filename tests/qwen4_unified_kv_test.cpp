@@ -1586,6 +1586,61 @@ void TestExpandBeforeEvictingColdPages() {
   std::printf("PASS TestExpandBeforeEvictingColdPages\n");
 }
 
+// Review: an SSD reload allocated each page with urgent allocation, which evicts cold pages of
+// other conversations at once, before the open path checked expansion. With headroom, the pool
+// must grow a segment for the reload instead.
+void TestSsdReloadExpandsBeforeEvicting() {
+  namespace fs = std::filesystem;
+  const fs::path tmp_dir = fs::temp_directory_path() / ("qwen4_kv_reload_expand_" + std::to_string(::getpid()));
+  fs::remove_all(tmp_dir);
+  fs::create_directories(tmp_dir);
+  ::chmod(tmp_dir.c_str(), 0700);
+  constexpr size_t kPageBytes = 64 * 128;
+  constexpr size_t kGdnBytes = 256;
+  MockQsaKvSlab slab(kPageBytes, kGdnBytes, 2);
+  QsaKvPoolOptions opts;
+  opts.max_slots = 2;
+  opts.pages_per_segment = 4;
+  opts.min_segments = 1;
+  opts.max_segments = 4;
+  opts.page_payload_bytes = kPageBytes;
+  opts.recurrent_checkpoint_bytes = kGdnBytes;
+  opts.cache_budget_bytes = 16 * kGdnBytes;
+  opts.reserve_bytes = 8ULL << 30;
+  opts.state_dir = tmp_dir.string();
+  opts.state_disk_gib = 1;
+  opts.state_disk_write_gib_per_day = 10;
+  opts.runtime_identity_key = "qwen4_moe|fp16|bf16|exact=0|ablate=off|v1";
+  {
+    QsaUnifiedKvController ctrl(slab, opts);
+    ctrl.SetNvmeTempOverrideForTest(48.0);
+    ctrl.SetHostPressureOverrideForTest(nemochonk::HostPressureSample{64ULL << 30, 0.0, true});
+    const auto a = MakeTokens(300, 192);
+    CHECK(ctrl.OpenRequest(1, 0, 1, kLocalTenant, a, {}, "auto").ok);
+    ctrl.CanonicalizeCompleted(0, 192);
+    ctrl.SaveRecurrentCheckpointAt(0, 192);
+    ctrl.ReleaseSlot(0, 192, /*keep_in_cache=*/true);
+    CHECK(ctrl.SpillColdPages(4) == 3);
+    ctrl.FlushSpills();
+    CHECK(ctrl.OpenRequest(2, 0, 2, kLocalTenant, MakeTokens(5000, 192), {}, "auto").ok);
+    ctrl.CanonicalizeCompleted(0, 192);
+    ctrl.ReleaseSlot(0, 192, /*keep_in_cache=*/true);
+    CHECK(ctrl.Pool().AllocatedSegments() == 1);
+    CHECK(ctrl.Pool().Counts().cold_cached_pages == 3);
+    const uint64_t evictions_before = ctrl.Pool().Stats().cold_evictions;
+    auto a_ext = a;
+    a_ext.push_back(9999);
+    const auto o = ctrl.OpenRequest(3, 0, 3, kLocalTenant, a_ext, {}, "auto");
+    CHECK(o.ok && o.matched_tokens == 192);
+    CHECK(ctrl.Pool().AllocatedSegments() == 2);
+    CHECK(ctrl.Pool().Stats().cold_evictions == evictions_before);
+    ctrl.ReleaseSlot(0, 193, /*keep_in_cache=*/true);
+    ctrl.Pool().CheckInvariants();
+  }
+  fs::remove_all(tmp_dir);
+  std::printf("PASS TestSsdReloadExpandsBeforeEvicting\n");
+}
+
 // #176: a turn whose active pages sit between the shrink cap (half of the remaining segments) and
 // the old 3/4 high-usage threshold did not reset the idle timer, so the tail segment shrank and
 // evicted its cache right after Close.
@@ -1640,6 +1695,7 @@ int main() {
   TestDecodeCommandsDoNoHostProbes();
   TestExpandBeforeEvictingColdPages();
   TestIdleTimerResetsAboveShrinkCap();
-  std::printf("ALL qwen4_unified_kv_test PASSED (20/20)\n");
+  TestSsdReloadExpandsBeforeEvicting();
+  std::printf("ALL qwen4_unified_kv_test PASSED (21/21)\n");
   return 0;
 }
