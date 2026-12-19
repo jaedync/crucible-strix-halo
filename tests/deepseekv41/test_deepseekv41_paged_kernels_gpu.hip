@@ -220,7 +220,23 @@ void TestAttention(bool native, int rows_shift, hipStream_t stream) {
   run("RunSplitAttention", [&](Dsv41KvBank b, Dsv41KvBank, float* o) {
     gpu_detail::RunSplitAttention(d_q, d_win, Wwin, b, d_sink, d_idx, Wr, Wh, Wtk, sc, work, o, stream);
   });
-  if (native) {
+  if (!native) {
+    // Exercise the model dispatch for a strip of a longer prefill. BF16 bypasses staging, so only
+    // the flat bank can take the expanded kernel, which reads directly through bank.data.
+    run("BF16 model prefill", [&](Dsv41KvBank b, Dsv41KvBank, float* o) {
+      const auto bank = gpu_detail::StagePrefillKeys(b, Wcomp, work, size_t(Wcomp) * Wd / 2, stream);
+      const bool expanded = gpu_detail::UseExpandedPrefillKeys(bank);
+      CHECK(expanded == !b.pg.Paged());
+      if (expanded && !bank.data) return;  // Fail the test without faulting the GPU.
+      auto launch = [&]<bool Expanded>() {
+        hipLaunchKernelGGL((Dsv41SparseAttnSplitWmmaKernel<32, true, Expanded>), dim3(Wh / 32, Wr), dim3(512), 0,
+                           stream, d_q, d_win, Wwin, bank, d_sink, d_idx, Wr, Wh, Wd, Wtk, sc, 1, o,
+                           static_cast<const int*>(nullptr));
+      };
+      if (expanded) launch.template operator()<true>();
+      else launch.template operator()<false>();
+    });
+  } else {
     // Pre-expansion reads the paged rows once into flat BF16 scratch.
     const size_t words = size_t(Wcomp) * Wd / 2;
     auto* st_flat = reinterpret_cast<float*>(arena.AllocBytes(words * sizeof(float)));

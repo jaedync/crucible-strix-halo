@@ -70,6 +70,13 @@ inline Dsv41KvBank StagePrefillKeys(Dsv41KvBank bank, int rows, float* scratch, 
   return reinterpret_cast<const uint16_t*>(scratch);
 }
 
+// The expanded prefill kernel reads 512-wide BF16 keys straight through bank.data. Only a flat BF16 bank (the
+// staged scratch or the unquantized tier) has that layout. A paged BF16 bank has no base pointer, so it must
+// take the Load8 path, which resolves each row through the page table.
+inline bool UseExpandedPrefillKeys(Dsv41KvBank bank) {
+  return !(bank.native && bank.HasRows()) && !bank.pg.Paged();
+}
+
 inline void RunByteIndex(const float* q, const float* weights, Dsv41KvBank keys, const int* lengths,
                          const uint8_t* mask, int rows, int cols, float scale, float* scratch, float* scores,
                          hipStream_t stream, int score_stride = 0, int mask_stride = 0) {
@@ -3229,8 +3236,8 @@ class DeepseekV41GpuModel {
                              n_topk_total, attn_scale, 1, ws_.attn_o, live_count);
         };
         if (seqlen <= 8) launch.template operator()<false, false>();
-        else if (bank.native && bank.HasRows()) launch.template operator()<true, false>();
-        else launch.template operator()<true, true>();
+        else if (gpu_detail::UseExpandedPrefillKeys(bank)) launch.template operator()<true, true>();
+        else launch.template operator()<true, false>();
         gpu_detail::CheckLaunch("Flash32");
       } else if (flash) {
         hipLaunchKernelGGL(Dsv41SparseAttnSplitWmmaKernel<16>,
