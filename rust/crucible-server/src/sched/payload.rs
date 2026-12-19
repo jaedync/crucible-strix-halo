@@ -53,6 +53,9 @@ impl Payload {
         let mut fields = self.fields.clone();
         fields.insert("max_tokens".into(), Value::Int(remaining_max_tokens));
         fields.shift_remove("ids");
+        // Single-use PD tickets are already consumed on the initial open; resumed turns recover locally.
+        fields.shift_remove("pd_ticket");
+        fields.shift_remove("pd_full_logits");
         if fields.contains_key("constraint") && !fields.contains_key("constraint_from") {
             fields.insert("constraint_from".into(), Value::Int(original_prompt_len));
         }

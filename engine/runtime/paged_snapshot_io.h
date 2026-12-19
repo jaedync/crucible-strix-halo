@@ -93,6 +93,9 @@ inline void ScatterPagedQsaPageToSnapshot(const PagedQsaLayout& layout, size_t p
   const int words = layout.PoolWordsPerDim();
   const size_t tile_words = size_t(words) * 32;
   const size_t half_row_bytes = size_t(16) * sizeof(uint32_t);
+  const size_t valid_blocks = (rows + 3) / 4;
+  const size_t valid_row_bytes = valid_blocks * sizeof(uint32_t);
+  const size_t pad_row_bytes = half_row_bytes - valid_row_bytes;
 
   for (int qi = 0; qi < layout.trunk_layers; ++qi) {
     const uint8_t* layer_flat = page_buf + size_t(qi) * layout.layer_page_bytes;
@@ -105,7 +108,10 @@ inline void ScatterPagedQsaPageToSnapshot(const PagedQsaLayout& layout, size_t p
     for (int w = 0; w < words; ++w) {
       const size_t dst_off = tile_byte_base + (size_t(w) * 32 + half * 16) * sizeof(uint32_t);
       const uint8_t* src_row = flat_p + size_t(w) * half_row_bytes;
-      WriteSnapshotRange(dst, dst_off, src_row, half_row_bytes);
+      WriteSnapshotRange(dst, dst_off, src_row, valid_row_bytes);
+      if (pad_row_bytes > 0) {
+        ZeroSnapshotRange(dst, dst_off + valid_row_bytes, pad_row_bytes);
+      }
     }
   }
 }

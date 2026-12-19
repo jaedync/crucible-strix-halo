@@ -2830,7 +2830,7 @@ class BatchedServeLoop {
     const uint64_t headroom = host_avail > reserve_bytes ? (host_avail - reserve_bytes) : 0;
     uint32_t max_segments = static_cast<uint32_t>(std::min<uint64_t>(headroom / seg_bytes, crucible::kQsaMaxSegments));
     if (max_segments == 0) {
-      if (host_avail >= seg_bytes + (uint64_t(512) << 20)) max_segments = 1;
+      if (host_avail >= seg_bytes + pd_reserve_bytes + (uint64_t(512) << 20)) max_segments = 1;
       else throw crucible::AdmissionRefused("unified KV pool: insufficient memory for minimum Qwen4 KV segment");
     }
     const uint32_t min_segments = std::min<uint32_t>(2u, max_segments);
@@ -2840,7 +2840,10 @@ class BatchedServeLoop {
     pool_opts.min_segments = min_segments;
     pool_opts.max_segments = max_segments;
     pool_opts.reserve_bytes = reserve_bytes;
-    pool_opts.cache_budget_bytes = cache_budget > 0 ? uint64_t(cache_budget) : (uint64_t(2048) << 20);
+    pool_opts.cache_budget_bytes =
+        cache_budget > 0
+            ? (uint64_t(cache_budget) > pd_reserve_bytes ? uint64_t(cache_budget) - pd_reserve_bytes : uint64_t(0))
+            : (uint64_t(2048) << 20);
     pool_opts.idle_shrink_seconds = 45.0;
     pool_opts.state_dir = state_dir;
     pool_opts.state_disk_gib = state_disk_gib;
