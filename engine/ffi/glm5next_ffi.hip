@@ -23,11 +23,14 @@
 #include "../serve/batch_conversation_cache.h"
 #include "glm5next_backend.h"
 #include "glm5next_drafting.h"
+#include "glm5next_paged_kv.h"
 
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
 #include <filesystem>
+#include <fstream>
+#include <limits>
 #include <map>
 #include <memory>
 #include <set>
@@ -132,19 +135,19 @@ void RunGlm5NextRestoreVerifyStepTu(const Glm5NextKdaRollbackBuffer& rb, int ste
 
 void RunGlm5NextInitDraftHeadQ2Tu(Glm5NextDeviceWeights& dw, size_t host_free, hipStream_t stream);
 
+void RunGlm5NextCopyKvPageRowsTu(const Glm5NextUnifiedKvSlab& slab, int32_t dst_pid, int dst_slot,
+                                 int32_t src_pid, int src_slot, int row_count, bool include_mtp,
+                                 hipStream_t stream);
+
+void RunGlm5NextSerializeKvPageTu(const Glm5NextUnifiedKvSlab& slab, int32_t gpu_pid, uint8_t* flat_dev_buf,
+                                  bool load_from_flat, hipStream_t stream);
+
 const void* Glm5NextKernelTableAnchor() noexcept;
 
 }  // namespace crucible::glm5next
 
 namespace crucible::ffi {
 namespace {
-
-struct Glm5NextCacheEntry {
-  std::vector<int> hist;
-  ConversationResume resume;
-  crucible::glm5next::PrefixSnapshot state;
-  std::vector<crucible::glm5next::Glm5NextCachedImageMeta> images;
-};
 
 struct Glm5NextGpuLogitView {
   std::vector<float> host_logits;
@@ -179,17 +182,243 @@ struct Glm5NextGpuLogitView {
   }
 };
 
-using GlmSlots = crucible::glm5next::ReservedFrontiers<crucible::glm5next::Glm5NextDeviceState,
-                                                      crucible::glm5next::Glm5NextPinnedBuffer>;
+std::string BuildGlm5NextSpillIdentity(const std::string& checkpoint_dir,
+                                       const crucible::glm5next::Glm5NextConfig& cfg, bool mtp_enabled,
+                                       bool vision_enabled, const std::optional<crucible::FamilyDeviceAblation>& abl) {
+  crucible::Sha256 sha;
+  auto feed = [&](std::string_view sv) {
+    sha.Update(reinterpret_cast<const uint8_t*>(sv.data()), sv.size());
+    const uint8_t sep = 0x1Fu;
+    sha.Update(&sep, 1);
+  };
+  feed("glm5next-spill-v1");
+  namespace fs = std::filesystem;
+  const fs::path ckpt(checkpoint_dir);
+  std::ifstream cfg_in(ckpt / "config.json", std::ios::binary);
+  if (cfg_in) {
+    std::string cfg_bytes((std::istreambuf_iterator<char>(cfg_in)), std::istreambuf_iterator<char>());
+    feed(cfg_bytes);
+  } else {
+    feed(ckpt.filename().string());
+  }
+  std::error_code ec;
+  const auto idx_path = ckpt / "model.safetensors.index.json";
+  const auto idx_sz = fs::file_size(idx_path, ec);
+  if (!ec) {
+    feed(std::to_string(idx_sz));
+    const auto mtime = fs::last_write_time(idx_path, ec).time_since_epoch().count();
+    if (!ec) feed(std::to_string(mtime));
+  }
+  feed(crucible::NumericsExact() ? "exact=1" : "exact=0");
+  feed(mtp_enabled ? "mtp=1" : "mtp=0");
+  feed(vision_enabled ? "vision=1" : "vision=0");
+  feed("topk=" + std::to_string(cfg.geom.num_experts_per_tok));
+  feed(cfg.geom.moe_alpha_norm ? "alpha=1" : "alpha=0");
+  if (abl.has_value()) {
+    feed(abl->request_mode ? "abl=request" : "abl=global");
+    feed(abl->sha256);
+  } else {
+    feed("abl=none");
+  }
+  const auto digest = sha.Digest();
+  static constexpr char kHex[] = "0123456789abcdef";
+  std::string hex;
+  hex.reserve(64);
+  for (uint8_t b : digest) {
+    hex.push_back(kHex[b >> 4]);
+    hex.push_back(kHex[b & 0x0Fu]);
+  }
+  return hex;
+}
+
+StateTenant EffectiveGlm5NextTenant(const OpenRequest& req, bool mtp_enabled) {
+  StateTenant t = crucible::PhaseTenant(req.tenant, req.phases);
+  if (req.ablate) t = crucible::AblatedTenant(t);
+  if (mtp_enabled && req.spec == 0) {
+    // Domain-separate non-MTP requests so spec==0 pays zero MTP warming cost and never collides with spec>0 pages.
+    static constexpr char kNoMtpTag[] = "crucible-glm5next-nomtp-v1";
+    crucible::Sha256 sha;
+    sha.Update(reinterpret_cast<const uint8_t*>(kNoMtpTag), sizeof(kNoMtpTag) - 1);
+    sha.Update(t.data(), t.size());
+    t = sha.Digest();
+  }
+  return t;
+}
+
+class Glm5NextGpuPagedStorage final : public glm5next::Glm5NextPagedStorage {
+ public:
+  Glm5NextGpuPagedStorage(const crucible::glm5next::Glm5NextConfig& cfg, const std::vector<int>& slot_contexts,
+                          int pages_per_segment, int initial_segments, int max_segments)
+      : slab_(cfg, pages_per_segment, max_segments, static_cast<int>(slot_contexts.size())),
+        slot_busy_(slot_contexts.size(), false) {
+    for (int seg = 0; seg < initial_segments; ++seg) {
+      if (!slab_.TryAllocateSegment(seg)) {
+        throw std::bad_alloc();
+      }
+    }
+    slots_.reserve(slot_contexts.size());
+    for (size_t s = 0; s < slot_contexts.size(); ++s) {
+      slots_.push_back(std::make_unique<crucible::glm5next::Glm5NextDeviceState>(
+          cfg, slot_contexts[s], &slab_, static_cast<int>(s)));
+    }
+  }
+
+  int AcquireFreeSlot(int req_ctx) noexcept {
+    int best = -1;
+    int best_ctx = std::numeric_limits<int>::max();
+    for (size_t s = 0; s < slots_.size(); ++s) {
+      if (slot_busy_[s]) continue;
+      const int c = slots_[s]->max_ctx;
+      if (c >= req_ctx && c < best_ctx) {
+        best = static_cast<int>(s);
+        best_ctx = c;
+      }
+    }
+    if (best >= 0) slot_busy_[static_cast<size_t>(best)] = true;
+    return best;
+  }
+
+  void ReleaseSlot(int s) noexcept {
+    if (s >= 0 && static_cast<size_t>(s) < slot_busy_.size()) {
+      slot_busy_[static_cast<size_t>(s)] = false;
+    }
+  }
+
+  crucible::glm5next::Glm5NextDeviceState& SlotState(int s) { return *slots_.at(static_cast<size_t>(s)); }
+  const crucible::glm5next::Glm5NextDeviceState& SlotState(int s) const { return *slots_.at(static_cast<size_t>(s)); }
+  const crucible::glm5next::Glm5NextUnifiedKvSlab& Slab() const noexcept { return slab_; }
+  size_t FixedSlotsBytes() const noexcept {
+    size_t total = slab_.overflow_bytes + slab_.geom.page_payload_bytes;
+    for (const auto& s : slots_) total += s->total_bytes;
+    return total;
+  }
+
+  bool TryAllocateSegment(uint32_t seg_id) override { return slab_.TryAllocateSegment(static_cast<int>(seg_id)); }
+  void FreeSegment(uint32_t seg_id) override { slab_.FreeSegment(static_cast<int>(seg_id)); }
+  void Synchronize() override { HIP_OK(hipDeviceSynchronize()); }
+
+  void BindSlotPages(int slot_idx, std::span<const int32_t> pool_pages) override {
+    if (slot_idx < 0 || static_cast<size_t>(slot_idx) >= slots_.size()) return;
+    slots_[static_cast<size_t>(slot_idx)]->BindPages(pool_pages, nullptr);
+  }
+
+  void CopyPageRows(int32_t dst_pool_pid, int dst_slot, int32_t src_pool_pid, int src_slot, int count,
+                    bool include_mtp) override {
+    if (count <= 0) return;
+    const uint32_t pps = static_cast<uint32_t>(slab_.pages_per_segment);
+    const int32_t d_pid = crucible::glm5next::EncodeGlm5NextGpuPageId(dst_pool_pid, pps);
+    const int32_t s_pid = crucible::glm5next::EncodeGlm5NextGpuPageId(src_pool_pid, pps);
+    crucible::glm5next::RunGlm5NextCopyKvPageRowsTu(slab_, d_pid, dst_slot, s_pid, src_slot, count, include_mtp,
+                                                    nullptr);
+    HIP_OK(hipStreamSynchronize(nullptr));
+  }
+
+  void CopyOverflowToPage(int slot_idx, int32_t dst_pool_pid, int rows, bool include_mtp) override {
+    if (rows <= 0) return;
+    const uint32_t pps = static_cast<uint32_t>(slab_.pages_per_segment);
+    const int32_t d_pid = crucible::glm5next::EncodeGlm5NextGpuPageId(dst_pool_pid, pps);
+    const int32_t s_pid = crucible::glm5next::Glm5NextOverflowGpuPageId(slot_idx);
+    crucible::glm5next::RunGlm5NextCopyKvPageRowsTu(slab_, d_pid, 0, s_pid, 0, rows, include_mtp, nullptr);
+    HIP_OK(hipStreamSynchronize(nullptr));
+  }
+
+  void ExtractKvPage(int32_t pool_pid, uint8_t* dst_host) override {
+    const uint32_t pps = static_cast<uint32_t>(slab_.pages_per_segment);
+    const int32_t pid = crucible::glm5next::EncodeGlm5NextGpuPageId(pool_pid, pps);
+    crucible::glm5next::RunGlm5NextSerializeKvPageTu(slab_, pid, slab_.stage_page_dev, /*load_from_flat=*/false,
+                                                    nullptr);
+    HIP_OK(hipMemcpy(dst_host, slab_.stage_page_dev, slab_.geom.page_payload_bytes, hipMemcpyDeviceToHost));
+  }
+
+  void RestoreKvPage(int32_t pool_pid, const uint8_t* src_host) override {
+    const uint32_t pps = static_cast<uint32_t>(slab_.pages_per_segment);
+    const int32_t pid = crucible::glm5next::EncodeGlm5NextGpuPageId(pool_pid, pps);
+    HIP_OK(hipMemcpy(slab_.stage_page_dev, src_host, slab_.geom.page_payload_bytes, hipMemcpyHostToDevice));
+    crucible::glm5next::RunGlm5NextSerializeKvPageTu(slab_, pid, slab_.stage_page_dev, /*load_from_flat=*/true,
+                                                    nullptr);
+    HIP_OK(hipStreamSynchronize(nullptr));
+  }
+
+  void ExtractKdaCheckpoint(int slot_idx, uint8_t* dst_host) override {
+    slots_.at(static_cast<size_t>(slot_idx))
+        ->TransferKdaCheckpoint(dst_host, slab_.geom.kda_checkpoint_bytes, /*restore=*/false, nullptr);
+  }
+
+  void RestoreKdaCheckpoint(int slot_idx, const uint8_t* src_host) override {
+    slots_.at(static_cast<size_t>(slot_idx))
+        ->TransferKdaCheckpoint(const_cast<uint8_t*>(src_host), slab_.geom.kda_checkpoint_bytes, /*restore=*/true,
+                                nullptr);
+  }
+
+  void TransferPartialTail(int slot_idx, int page_idx, int rem, uint8_t* host_buf, bool restore,
+                           bool include_mtp) override {
+    if (rem <= 0 || rem >= static_cast<int>(crucible::glm5next::kGlm5NextKvPageTokens) || !host_buf) return;
+    const auto& st = *slots_.at(static_cast<size_t>(slot_idx));
+    if (page_idx < 0 || static_cast<size_t>(page_idx) >= st.host_page_ids.size()) return;
+    const uint32_t pid = static_cast<uint32_t>(st.host_page_ids[static_cast<size_t>(page_idx)]);
+    const uint32_t seg = pid >> crucible::glm5next::kGlm5NextKvSegShift;
+    const uint32_t loc = pid & crucible::glm5next::kGlm5NextKvSegMask;
+    const size_t tok0 = static_cast<size_t>(loc) << crucible::glm5next::kGlm5NextKvPageShift;
+    const auto& g = slab_.cfg.geom;
+    const size_t r = static_cast<size_t>(rem);
+    const size_t blks = crucible::glm5next::CeilDiv(r, static_cast<size_t>(g.index_kpool));
+    const size_t fp8_b = r * static_cast<size_t>(g.kv_lora_rank);
+    const size_t sc_b = r * sizeof(float);
+    const size_t kp_b = blks * static_cast<size_t>(g.index_head_dim) * sizeof(uint16_t);
+    const hipMemcpyKind kind = restore ? hipMemcpyHostToDevice : hipMemcpyDeviceToHost;
+
+    size_t off = 0;
+    auto xfer = [&](void* dev, size_t sz) {
+      if (sz == 0) return;
+      if (restore) HIP_OK(hipMemcpyAsync(dev, host_buf + off, sz, kind, nullptr));
+      else HIP_OK(hipMemcpyAsync(host_buf + off, dev, sz, kind, nullptr));
+      off += sz;
+    };
+
+    for (int l = 0; l < slab_.num_mla; ++l) {
+      xfer(slab_.host_tables.mla_fp8[l][seg] + tok0 * static_cast<size_t>(g.kv_lora_rank), fp8_b);
+      xfer(slab_.host_tables.mla_scale[l][seg] + tok0, sc_b);
+      if (kp_b > 0 && slab_.host_tables.mla_kpool[l][seg]) {
+        const size_t blk0 = static_cast<size_t>(loc) * static_cast<size_t>(slab_.kpool_blocks_per_page);
+        xfer(slab_.host_tables.mla_kpool[l][seg] + blk0 * static_cast<size_t>(g.index_head_dim), kp_b);
+      }
+    }
+    if (include_mtp && slab_.num_mtp > 0) {
+      const size_t mtp_start = (page_idx == 0) ? 1u : 0u;
+      const size_t mtp_rows = (page_idx == 0) ? (r > 0 ? r - 1u : 0u) : r;
+      const size_t mtp_blks =
+          slab_.has_mtp_kpool ? crucible::glm5next::CeilDiv(mtp_rows, static_cast<size_t>(g.index_kpool)) : 0u;
+      const size_t m_fp8_b = mtp_rows * static_cast<size_t>(g.kv_lora_rank);
+      const size_t m_sc_b = mtp_rows * sizeof(float);
+      const size_t m_kp_b = mtp_blks * static_cast<size_t>(g.index_head_dim) * sizeof(uint16_t);
+      for (int m = 0; m < slab_.num_mtp; ++m) {
+        xfer(slab_.host_tables.mtp_fp8[m][seg] + (tok0 + mtp_start) * static_cast<size_t>(g.kv_lora_rank), m_fp8_b);
+        xfer(slab_.host_tables.mtp_scale[m][seg] + (tok0 + mtp_start), m_sc_b);
+        if (m_kp_b > 0 && slab_.host_tables.mtp_kpool[m][seg]) {
+          const size_t blk0 = static_cast<size_t>(loc) * static_cast<size_t>(slab_.kpool_blocks_per_page);
+          xfer(slab_.host_tables.mtp_kpool[m][seg] + blk0 * static_cast<size_t>(g.index_head_dim), m_kp_b);
+        }
+      }
+    }
+    HIP_OK(hipStreamSynchronize(nullptr));
+  }
+
+ private:
+  crucible::glm5next::Glm5NextUnifiedKvSlab slab_;
+  std::vector<std::unique_ptr<crucible::glm5next::Glm5NextDeviceState>> slots_;
+  std::vector<bool> slot_busy_;
+};
 
 struct Glm5NextGpuRequest {
-  ConversationPolicy cache_policy;
+  StateTenant eff_tenant{};
   uint64_t id = 0;
   uint64_t slot_generation = 0;
+  uint64_t pool_seq_id = 0;
+  int slot_idx = -1;
   OpenRequest req;
   glm5next::SamplingState sampling_opts;
   crucible::sampling::PenaltyHistory penalties;
-  GlmSlots::Lease slot;
+  crucible::glm5next::Glm5NextDeviceState* state = nullptr;
   crucible::glm5next::Glm5NextAdaptiveDraftState adaptive_draft;
   glm5next::DraftFeedback draft_feedback;
   std::vector<glm5next::Glm5NextImageInput> images;
@@ -198,19 +427,17 @@ struct Glm5NextGpuRequest {
   std::vector<glm5next::Glm5NextStagedImage> staged_images;
   std::vector<glm5next::Glm5NextEncodedImageSpan> encoded_spans;
   std::vector<uint8_t> encoded_image_flags;
+  std::vector<int> committed_tokens;  // Cache-key tokens committed in KV (size == state->pos after prefill).
   std::optional<LookupIndex> history;
 
-  crucible::glm5next::Glm5NextDeviceState& State() noexcept { return *slot->state; }
-  const crucible::glm5next::Glm5NextDeviceState& State() const noexcept { return *slot->state; }
+  crucible::glm5next::Glm5NextDeviceState& State() noexcept { return *state; }
+  const crucible::glm5next::Glm5NextDeviceState& State() const noexcept { return *state; }
 
   std::span<const int> CacheKey() const noexcept {
     return image_cache_key.empty() ? std::span<const int>(req.ids) : std::span<const int>(image_cache_key);
   }
 
-  void ClearImageState() noexcept {
-    images.clear();
-    image_cache_key.clear();
-    image_meta.clear();
+  void ClearImageBuffers() noexcept {
     staged_images.clear();
     encoded_spans.clear();
     encoded_image_flags.clear();
@@ -242,6 +469,9 @@ struct Glm5NextGpuRequest {
   int last_token = 0;
   bool prefill_started = false;
   bool prefilled = false;
+  bool can_cache = true;
+  bool warm_mtp = false;
+  double open_time_s = 0.0;
   double prefill_seconds = 0.0;
   double decode_seconds = 0.0;
   bool has_draft = false;
@@ -283,15 +513,21 @@ struct Glm5NextGpuRequest {
     event.restore_seconds = restore_seconds;
   }
 
-  Glm5NextGpuRequest(uint64_t req_id, uint64_t gen, OpenRequest r, const crucible::glm5next::Glm5NextConfig& cfg,
-                     GlmSlots::Lease owner)
-      : cache_policy(owner->policy),
+  Glm5NextGpuRequest(uint64_t req_id, uint64_t gen, uint64_t seq_id, int slot, StateTenant tenant, OpenRequest r,
+                     const crucible::glm5next::Glm5NextConfig& cfg, crucible::glm5next::Glm5NextDeviceState* st,
+                     bool mtp_on)
+      : eff_tenant(tenant),
         id(req_id),
         slot_generation(gen),
+        pool_seq_id(seq_id),
+        slot_idx(slot),
         req(std::move(r)),
         sampling_opts(glm5next::SamplingOptionsFromRequest(req), req.phases),
         penalties(crucible::sampling::RequestPenalties(req.ids, sampling_opts.base, req.phases, cfg.geom.vocab_size)),
-        slot(std::move(owner)) {
+        state(st),
+        can_cache(req.cache_control != "bypass"),
+        warm_mtp(mtp_on && req.spec > 0),
+        open_time_s(glm5next::SteadyNowSeconds()) {
     if (req.spec > 0 && req.lookup > 1) {
       history.emplace(req.lookup_min);
       history->Append(req.ids);
@@ -314,7 +550,7 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
 
   Glm5NextGpuSession(const crucible::glm5next::Glm5NextDeviceWeights& dw, int slots, int context, int prefill_rows,
                      bool mtp_enabled, Glm5NextGpuLogitView* logit_view, const SessionConfig& settings,
-                     const crucible::FamilyDeviceAblation* abl = nullptr)
+                     const crucible::FamilyDeviceAblation* abl = nullptr, std::string spill_identity = {})
       : Glm5NextSessionBase(slots, settings),
         dw_(dw),
         abl_(abl),
@@ -325,17 +561,70 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
         conc_rollbacks_(MakeConcRollbacks(dw.cfg, slots, mtp_enabled && !dw.mtp_layers.empty())),
         info_{slots, context, prefill_rows},
         mtp_enabled_(mtp_enabled && !dw.mtp_layers.empty()),
-        logit_view_(logit_view),
-        reserved_(dw.cfg, settings.slot_contexts.empty() ? std::vector<int>(slots, context) : settings.slot_contexts,
-                  settings.slot_checkpoints ? size_t(settings.cache_mib) << 20 : 0,
-                  (uint64_t(settings.host_reserve_mib) << 20) + PendingRollbackBytes(),
-                  AvailableHostMemory().value_or(0), !settings.slot_contexts.empty()),
-        cache_((size_t(settings.cache_mib) << 20) - reserved_.ReservedBytes(), {}, slots,
-               uint64_t(settings.host_reserve_mib) << 20, settings.cache_probation, 60.0 * settings.cache_idle_minutes) {
-    if (settings.slot_checkpoints) {
-      std::fprintf(stderr, "glm5next reserved_frontier_bytes=%zu regular_cache_budget=%zu slot_device_budget=%zu\n",
-                   reserved_.ReservedBytes(), cache_.Budget(), reserved_.PendingBytes());
+        logit_view_(logit_view) {
+    const std::vector<int> slot_ctxs =
+        settings.slot_contexts.empty() ? std::vector<int>(static_cast<size_t>(slots), context) : settings.slot_contexts;
+    const auto geom = crucible::glm5next::ComputeGlm5NextPagedKvGeometry(dw.cfg);
+
+    uint32_t pps = crucible::glm5next::kGlm5NextKvDefaultPagesPerSegment;
+    uint32_t min_segs = crucible::glm5next::kGlm5NextKvDefaultMinSegments;
+    uint32_t max_segs = crucible::glm5next::kGlm5NextKvDefaultMinSegments;
+    if (settings.kv_pages_per_segment > 0) {
+      pps = std::clamp<uint32_t>(settings.kv_pages_per_segment, 1u, crucible::glm5next::kGlm5NextKvMaxPagesPerSeg);
+    } else if (settings.kv_pool_pages > 0) {
+      pps = std::clamp<uint32_t>(settings.kv_pool_pages, 1u, crucible::glm5next::kGlm5NextKvMaxPagesPerSeg);
     }
+
+    const uint64_t seg_bytes = std::max<uint64_t>(1u, geom.SegmentAllocBytes(pps));
+    const uint64_t reserve_bytes = uint64_t(std::max(1024, settings.host_reserve_mib)) << 20;
+    const uint64_t fixed_est = uint64_t(slots) * geom.fixed_slot_bytes +
+                               uint64_t(slots) * geom.page_payload_bytes + geom.page_payload_bytes;
+    const uint64_t avail_now = AvailableHostMemory().value_or(0);
+    const uint64_t headroom = (avail_now > reserve_bytes + fixed_est) ? (avail_now - reserve_bytes - fixed_est) : 0u;
+    const uint32_t fit_segs = static_cast<uint32_t>(
+        std::min<uint64_t>(crucible::glm5next::kGlm5NextKvMaxSegments, headroom / seg_bytes));
+
+    if (settings.kv_max_segments > 0) {
+      max_segs = std::clamp<uint32_t>(settings.kv_max_segments, 1u, crucible::glm5next::kGlm5NextKvMaxSegments);
+    } else if (settings.kv_pool_pages > 0 && settings.kv_pages_per_segment == 0) {
+      max_segs = 1u;
+    } else {
+      max_segs = std::max<uint32_t>(1u, fit_segs);
+    }
+    if (settings.kv_min_segments > 0) {
+      min_segs = std::clamp<uint32_t>(settings.kv_min_segments, 1u, max_segs);
+    } else if (settings.kv_pool_pages > 0 && settings.kv_pages_per_segment == 0) {
+      min_segs = 1u;
+    } else {
+      min_segs = std::min<uint32_t>(crucible::glm5next::kGlm5NextKvDefaultMinSegments, max_segs);
+    }
+
+    storage_ = std::make_unique<Glm5NextGpuPagedStorage>(dw.cfg, slot_ctxs, static_cast<int>(pps),
+                                                         static_cast<int>(min_segs), static_cast<int>(max_segs));
+
+    glm5next::Glm5NextPagedKvOptions kopts;
+    kopts.pages_per_segment = pps;
+    kopts.min_segments = min_segs;
+    kopts.initial_segments = min_segs;
+    kopts.max_segments = max_segs;
+    kopts.max_slots = static_cast<uint32_t>(slots);
+    kopts.reserve_bytes = reserve_bytes;
+    kopts.cache_budget_bytes =
+        settings.cache_mib > 0 ? (size_t(settings.cache_mib) << 20) : std::max<size_t>(size_t(512) << 20, 4u * geom.kda_checkpoint_bytes);
+    kopts.idle_shrink_seconds = settings.kv_idle_shrink_seconds;
+    kopts.mtp_enabled = mtp_enabled_;
+    kopts.state_dir = settings.state_dir;
+    kopts.state_disk_gib = settings.state_disk_gib;
+    kopts.state_disk_write_gib_per_day = settings.state_disk_write_gib_per_day;
+    kopts.state_disk_write_delay_ms = settings.state_disk_write_delay_ms;
+    kopts.spill_identity = std::move(spill_identity);
+    kv_mgr_ = std::make_unique<glm5next::Glm5NextPagedKvManager>(dw.cfg, *storage_, std::move(kopts));
+
+    std::fprintf(stderr,
+                 "glm5next unified kv pool: pps=%u segs=%u..%u seg_mib=%.2f fixed_slots_mib=%.2f spill=%s\n",
+                 pps, min_segs, max_segs, double(seg_bytes) / double(1u << 20),
+                 double(storage_->FixedSlotsBytes()) / double(1u << 20),
+                 settings.state_dir.empty() ? "off" : "on");
   }
 
   ~Glm5NextGpuSession() override {
@@ -346,8 +635,30 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
   bool Poisoned() const override { return poisoned_; }
   uint64_t VisionImagesEncoded() const noexcept override { return vision_images_encoded_; }
 
-  // Legacy two-step multimodal attachment; production serve uses OpenWithImages atomically to preserve
-  // single-slot reserved cuts and OPENED/DONE cached_tokens parity.
+  void TickMaintenance() override {
+    if (kv_mgr_ && !poisoned_) kv_mgr_->TickMaintenance();
+  }
+
+  std::string KvPoolStatusJson() override {
+    if (!kv_mgr_) return {};
+    const double now_s = glm5next::SteadyNowSeconds();
+    std::vector<glm5next::Glm5NextSessionTelemetryItem> items;
+    items.reserve(requests_.size());
+    for (const auto& [id, r] : requests_) {
+      glm5next::Glm5NextSessionTelemetryItem item;
+      item.request_id = id;
+      item.pool_seq_id = r.pool_seq_id;
+      item.state = r.prefilled ? "decode" : "prefill";
+      item.prompt_tokens = r.req.ids.size();
+      item.generated_tokens = static_cast<uint64_t>(r.generated);
+      item.spilled_pages = 0;
+      item.age_s = std::max(0.0, now_s - r.open_time_s);
+      items.push_back(item);
+    }
+    return kv_mgr_->StatusJson("glm-5.3-flash", items, items.size());
+  }
+
+  // Legacy two-step multimodal attachment; production serve uses OpenWithImages atomically.
   void AttachImages(uint64_t id, std::vector<glm5next::Glm5NextImageInput> images) override {
     if (poisoned_) throw Failure(CRUCIBLE_E_POISONED, "glm5next GPU session: session is poisoned");
     auto it = requests_.find(id);
@@ -371,38 +682,11 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
       throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, e.what());
     }
 
-    const int slot_ctx = r.State().max_ctx;
-    const ConversationPolicy policy = r.cache_policy;
-    const bool reuse = (cache_.Budget() > 0 || reserved_.ReservedBytes() > 0) && r.req.cache_control == "auto";
-    const bool needs_mtp = mtp_enabled_ && r.req.spec > 0;
     std::vector<int> image_cache_key = glm5next::BuildGlm5NextCacheKey(r.req.ids, images, dw_.cfg.vision);
     std::vector<glm5next::Glm5NextCachedImageMeta> req_image_meta =
         glm5next::ExtractGlm5NextCachedImageMeta(images, dw_.cfg.vision, r.req.ids.size());
-    const std::span<const int> cache_key(image_cache_key);
-
-    auto hit = (reuse && cache_key.size() > 1)
-                   ? cache_.FindMatching(cache_key, policy, cache_key.size() - 1,
-                                         [&](const auto& entry) {
-                                           const auto& snap = *entry.snapshot;
-                                           if (needs_mtp && !snap.resume.have_carry) return false;
-                                           if (!BatchCacheConsumerCompatible(snap.resume, cache_key.size(), 0,
-                                                                             cache_key.size() - 1, info_.pass_rows)) {
-                                             return false;
-                                           }
-                                           const size_t len = snap.hist.size();
-                                           if (glm5next::ClampGlm5NextCachedTokens(len, images, dw_.cfg.vision) != len) {
-                                             return false;
-                                           }
-                                           return glm5next::Glm5NextImagesPrefixMatch(snap.images, images,
-                                                                                      dw_.cfg.vision, len);
-                                         })
-                   : nullptr;
-    const size_t host_hit_len = hit ? hit->snapshot->hist.size() : 0u;
-    const size_t slot_hit_len =
-        reuse ? reserved_.PeekMatchLength(slot_ctx, cache_key, policy, needs_mtp, host_hit_len, req_image_meta,
-                                          r.slot.get())
-              : 0u;
-    const size_t planned_restored = slot_hit_len > 0 ? slot_hit_len : host_hit_len;
+    const size_t planned_restored =
+        kv_mgr_->PeekMatchLength(r.eff_tenant, image_cache_key, images, r.req.cache_control);
 
     std::vector<glm5next::Glm5NextStagedImage> staged_images(images.size());
     std::vector<glm5next::Glm5NextEncodedImageSpan> encoded_spans(images.size());
@@ -422,13 +706,22 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
 
     const double start = glm5next::SteadyNowSeconds();
     try {
-      r.slot.reset();
-      r.slot = reserved_.Acquire(slot_ctx, reuse ? cache_key : std::span<const int>{}, policy, needs_mtp, host_hit_len,
-                                 req_image_meta);
-      if (hit && !r.slot->state->pos) hit->snapshot->state.Restore(*r.slot->state);
-      r.cache_policy = r.slot->policy;
-      r.cached_tokens = r.State().pos;
+      kv_mgr_->ReleaseSequence(r.slot_idx, r.pool_seq_id, /*keep_in_cache=*/false);
+      r.State().Reset(nullptr);
+      r.pool_seq_id = ++next_pool_seq_id_;
+      auto open_res = kv_mgr_->OpenSequence(r.slot_idx, r.id, r.pool_seq_id, r.eff_tenant, image_cache_key, images,
+                                            static_cast<uint32_t>(std::max(0, r.req.max_tokens)), r.req.cache_control,
+                                            /*allow_hit=*/true);
+      if (!open_res.admitted) {
+        throw Failure(CRUCIBLE_E_REFUSED, open_res.error);
+      }
+      r.State().pos = static_cast<int>(open_res.matched_tokens);
+      r.State().mtp_warmed_pos =
+          (open_res.matched_tokens > 0 && r.warm_mtp) ? static_cast<int>(open_res.matched_tokens - 1) : 0;
+      r.cached_tokens = static_cast<int>(open_res.matched_tokens);
       r.restore_seconds = r.cached_tokens ? (glm5next::SteadyNowSeconds() - start) : 0.0;
+    } catch (const Failure&) {
+      throw;
     } catch (...) {
       poisoned_ = true;
       throw;
@@ -439,6 +732,7 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
     r.staged_images = std::move(staged_images);
     r.encoded_spans = std::move(encoded_spans);
     r.encoded_image_flags = std::move(encoded_image_flags);
+    r.committed_tokens.assign(r.CacheKey().begin(), r.CacheKey().end());
   }
 
   Events Open(uint64_t id, const OpenRequest& request) override { return OpenWithImages(id, request, {}); }
@@ -469,13 +763,7 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
       }
     }
 
-    ConversationPolicy policy;
-    policy.prefill_rows = info_.pass_rows;
-    // Reserved cuts and portable snapshots use the same route and continuation boundary.
-    policy.tenant = crucible::PhaseTenant(request.tenant, request.phases);
-    const bool reuse = (cache_.Budget() > 0 || reserved_.ReservedBytes() > 0) && request.cache_control == "auto";
-    const bool needs_mtp = mtp_enabled_ && request.spec > 0;
-
+    const StateTenant eff_tenant = EffectiveGlm5NextTenant(request, mtp_enabled_);
     std::vector<int> image_cache_key;
     std::vector<glm5next::Glm5NextCachedImageMeta> req_image_meta;
     if (!images.empty()) {
@@ -485,34 +773,12 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
     const std::span<const int> cache_key =
         image_cache_key.empty() ? std::span<const int>(request.ids) : std::span<const int>(image_cache_key);
 
-    auto hit = (reuse && cache_key.size() > 1)
-                   ? cache_.FindMatching(cache_key, policy, cache_key.size() - 1,
-                                         [&](const auto& entry) {
-                                           const auto& snap = *entry.snapshot;
-                                           if (needs_mtp && !snap.resume.have_carry) return false;
-                                           if (!BatchCacheConsumerCompatible(snap.resume, cache_key.size(), 0,
-                                                                             cache_key.size() - 1, info_.pass_rows)) {
-                                             return false;
-                                           }
-                                           const size_t len = snap.hist.size();
-                                           if (glm5next::ClampGlm5NextCachedTokens(len, images, dw_.cfg.vision) != len) {
-                                             return false;
-                                           }
-                                           return glm5next::Glm5NextImagesPrefixMatch(snap.images, images,
-                                                                                      dw_.cfg.vision, len);
-                                         })
-                   : nullptr;
-    const size_t host_hit_len = hit ? hit->snapshot->hist.size() : 0u;
-
-    // Uncached images are read and SHA-256 verified before slot acquisition; cached images trust the
-    // digest produced by crucible-server's vision decoder (matching Flash-Next and DeepSeek-V4.1).
     std::vector<glm5next::Glm5NextStagedImage> staged_images;
     std::vector<glm5next::Glm5NextEncodedImageSpan> encoded_spans;
     std::vector<uint8_t> encoded_image_flags;
     if (!images.empty()) {
-      const size_t slot_hit_len =
-          reuse ? reserved_.PeekMatchLength(slot_ctx, cache_key, policy, needs_mtp, host_hit_len, req_image_meta) : 0u;
-      const size_t planned_restored = slot_hit_len > 0 ? slot_hit_len : host_hit_len;
+      const size_t planned_restored =
+          kv_mgr_->PeekMatchLength(eff_tenant, cache_key, images, request.cache_control);
       staged_images.resize(images.size());
       encoded_spans.resize(images.size());
       encoded_image_flags.assign(images.size(), 0u);
@@ -530,14 +796,31 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
       }
     }
 
+    const int slot_idx = storage_->AcquireFreeSlot(slot_ctx);
+    if (slot_idx < 0) {
+      throw Failure(CRUCIBLE_E_REFUSED, "glm5next GPU session: all slots are busy");
+    }
+
     const uint64_t gen = next_generation_++;
+    const uint64_t seq_id = ++next_pool_seq_id_;
     const double start = glm5next::SteadyNowSeconds();
     try {
-      auto owner = reserved_.Acquire(slot_ctx, reuse ? cache_key : std::span<const int>{}, policy, needs_mtp,
-                                     host_hit_len, req_image_meta);
-      if (hit && !owner->state->pos) hit->snapshot->state.Restore(*owner->state);
-      auto& r = requests_.try_emplace(id, id, gen, request, dw_.cfg, std::move(owner)).first->second;
-      r.cached_tokens = r.State().pos;
+      auto& st = storage_->SlotState(slot_idx);
+      st.Reset(nullptr);
+      auto open_res = kv_mgr_->OpenSequence(slot_idx, id, seq_id, eff_tenant, cache_key, images,
+                                            static_cast<uint32_t>(std::max(0, request.max_tokens)),
+                                            request.cache_control, /*allow_hit=*/true);
+      if (!open_res.admitted) {
+        storage_->ReleaseSlot(slot_idx);
+        throw Failure(CRUCIBLE_E_REFUSED, open_res.error);
+      }
+      const bool warm_req_mtp = (mtp_enabled_ && request.spec > 0);
+      st.pos = static_cast<int>(open_res.matched_tokens);
+      st.mtp_warmed_pos = (open_res.matched_tokens > 0 && warm_req_mtp) ? static_cast<int>(open_res.matched_tokens - 1) : 0;
+
+      auto& r = requests_.try_emplace(id, id, gen, seq_id, slot_idx, eff_tenant, request, dw_.cfg, &st, mtp_enabled_)
+                    .first->second;
+      r.cached_tokens = static_cast<int>(open_res.matched_tokens);
       if (r.cached_tokens) r.restore_seconds = glm5next::SteadyNowSeconds() - start;
       if (!images.empty()) {
         r.images = std::move(images);
@@ -547,8 +830,15 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
         r.encoded_spans = std::move(encoded_spans);
         r.encoded_image_flags = std::move(encoded_image_flags);
       }
+      r.committed_tokens.assign(r.CacheKey().begin(), r.CacheKey().end());
+    } catch (const Failure&) {
+      throw;
     } catch (const crucible::FatalError&) {
+      storage_->ReleaseSlot(slot_idx);
       poisoned_ = true;
+      throw;
+    } catch (...) {
+      storage_->ReleaseSlot(slot_idx);
       throw;
     }
     Event ev;
@@ -582,29 +872,35 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
       return FailRequestRecoverable(r, "glm5next GPU session: checkpoint has no loaded vision tower");
     }
 
-    const bool save_end = reserved_.ReservedBytes() && r.req.cache_control != "bypass";
-    const bool greedy = !r.sampling_opts.Active().HostDraw() && !save_end;
-    const bool warm_req_mtp = (mtp_enabled_ && r.req.spec > 0);
+    const bool greedy = !r.sampling_opts.Active().HostDraw();
+    const bool warm_req_mtp = r.warm_mtp;
     std::vector<float> logits;
     int greedy_tok = -1;
     bool mutated = false;
     try {
-      // A full hit supplies raw logits, never another request's first token or penalty history.
-      if (!r.slot->logits.empty()) logits.assign(r.slot->logits.begin(), r.slot->logits.end());
       std::vector<CacheFrontier> frontiers;
-      if ((cache_.Budget() > 0 || reserved_.ReservedBytes() > 0) && r.req.cache_control != "bypass" &&
-          r.req.ids.size() > 1) {
+      if (r.can_cache && r.req.ids.size() > 1) {
         const size_t limit = r.req.ids.size() - 1;
         const size_t boundary = r.req.cache_prefix_tokens ? std::min(size_t(r.req.cache_prefix_tokens), limit) : limit;
         frontiers = glm5next::Glm5NextCacheFrontiers(r.req.ids.size(), boundary, chunk,
                                                      size_t(r.req.shared_prefix_tokens), r.images, dw_.cfg.vision);
       }
-      // The state owns the committed position. cached_tokens counts only restored rows.
       while (size_t(r.State().pos) < r.req.ids.size()) {
         const size_t off = size_t(r.State().pos);
         const auto pass = r.sampling_opts.Prefill(dw_.cfg.geom, off, r.req.ids.size(), size_t(chunk));
         ws_.moe_route = pass.moe;
-        const size_t n = pass.rows;
+        size_t n = pass.rows;
+        bool split_for_frontier = false;
+        // Split only at page-aligned-eligible (>= 64 tokens) shared_prefix_tokens boundaries inside this chunk;
+        // sub-page boundaries have zero shareable 64-token KV pages and do not justify breaking the WMMA batch.
+        if (r.can_cache && r.req.ids.size() > 1 && r.req.shared_prefix_tokens >= int(crucible::glm5next::kGlm5NextKvPageTokens)) {
+          const size_t limit = r.req.ids.size() - 1;
+          const size_t bp = std::min(size_t(r.req.shared_prefix_tokens), limit);
+          if (bp > off && bp < off + n) {
+            n = bp - off;
+            split_for_frontier = true;
+          }
+        }
         std::vector<float> chunk_embeds;
         std::vector<int> chunk_slots;
         if (!r.images.empty()) {
@@ -645,29 +941,47 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
               /*last_row_only=*/true, /*warm_mtp=*/warm_req_mtp, nullptr, nullptr, abl_pass);
         }
         if (size_t(r.State().pos) != off + n) throw std::runtime_error("glm5next: unexpected forward position");
+        kv_mgr_->MarkWrittenTokens(r.pool_seq_id, size_t(r.State().pos));
         if (!r.images.empty()) ReleaseConsumedImageSpans(r, off + n);
-        for (const auto& frontier : frontiers) {
-          if (off + n == frontier.position) SavePrefix(r, frontier);
+
+        if (r.can_cache && r.State().pos > r.cached_tokens) {
+          CanonicalizeSlotBlocks(r);
+          const bool refresh = (r.req.cache_control == "refresh");
+          const size_t limit = r.req.ids.size() - 1;
+          bool saved_here = false;
+          for (const auto& frontier : frontiers) {
+            if (off + n == frontier.position) {
+              const double c0 = glm5next::SteadyNowSeconds();
+              kv_mgr_->CaptureCheckpoint(r.slot_idx, r.pool_seq_id, r.eff_tenant, r.CacheKey().first(off + n), r.images,
+                                         refresh);
+              r.capture_seconds += glm5next::SteadyNowSeconds() - c0;
+              saved_here = true;
+            }
+          }
+          if (!saved_here &&
+              ((r.req.shared_prefix_tokens > 0 && off + n == std::min(size_t(r.req.shared_prefix_tokens), limit)) ||
+               (r.req.cache_prefix_tokens > 0 && off + n == std::min(size_t(r.req.cache_prefix_tokens), limit)))) {
+            const double c0 = glm5next::SteadyNowSeconds();
+            kv_mgr_->CaptureCheckpoint(r.slot_idx, r.pool_seq_id, r.eff_tenant, r.CacheKey().first(off + n), r.images,
+                                       refresh);
+            r.capture_seconds += glm5next::SteadyNowSeconds() - c0;
+          }
+          if (is_last) {
+            const double c0 = glm5next::SteadyNowSeconds();
+            kv_mgr_->CaptureCheckpoint(r.slot_idx, r.pool_seq_id, r.eff_tenant, r.CacheKey(), r.images, refresh);
+            r.capture_seconds += glm5next::SteadyNowSeconds() - c0;
+          }
         }
-        if (is_last && save_end) {
-          const double start = glm5next::SteadyNowSeconds();
-          if (!r.slot->Save(r.CacheKey(), r.cache_policy, warm_req_mtp, logits, r.image_meta))
-            throw std::runtime_error("glm5next: inconsistent prompt-end checkpoint");
-          r.capture_seconds += glm5next::SteadyNowSeconds() - start;
-        }
-        // Vision embeddings live only for this call. Text can release the shared workspace between chunks.
-        if (!is_last && r.images.empty()) {
+        if (!is_last && !split_for_frontier && r.images.empty()) {
           if (logit_view_) logit_view_->ClearIfGpu(ws_.logits);
           r.prefill_seconds += std::max(0.0, glm5next::SteadyNowSeconds() - t0);
           return YieldPrefill(size_t(r.State().pos));
         }
       }
-      r.cache_bytes = cache_.Bytes() + reserved_.ReservedBytes();
-      r.device_bytes = reserved_.DeviceBytes();
-      r.checkpoint_bytes = reserved_.UsedBytes();
+      UpdateRequestPoolMetrics(r);
       r.prefill_seconds += std::max(0.0, glm5next::SteadyNowSeconds() - t0);
       r.prefilled = true;
-      r.ClearImageState();
+      r.ClearImageBuffers();
       if (greedy) {
         if (logit_view_) logit_view_->SetGpu(ws_.logits, {0});
         return EmitGreedyToken(r, greedy_tok);
@@ -687,96 +1001,163 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
   Events Step(const std::vector<uint64_t>& ids) override {
     if (poisoned_) throw Failure(CRUCIBLE_E_POISONED, "glm5next GPU session: session is poisoned");
     ValidateStepIds(ids);
-    const auto route = BatchRoute(ids);
-    if (!route) return SplitStep(ids, false);
-    ws_.moe_route = route->moe;
-    ScopedHeadScreenHint head(ws_, BatchTarget(ids).hint);
+
     Events out;
+    std::vector<uint64_t> live_ids = ids;
+    PrepareDecodeSlots(live_ids, out);
+    if (live_ids.empty()) return out;
+
+    const auto route = BatchRoute(live_ids);
+    if (!route) {
+      Events split_ev = SplitStep(live_ids, false);
+      out.insert(out.end(), std::make_move_iterator(split_ev.begin()), std::make_move_iterator(split_ev.end()));
+      return out;
+    }
+    ws_.moe_route = route->moe;
+    ScopedHeadScreenHint head(ws_, BatchTarget(live_ids).hint);
     const int vocab = dw_.cfg.geom.vocab_size;
     bool mutated = false;
     try {
-      if (ids.size() >= 2 && int(ids.size()) <= ws_.max_logit_rows && int(ids.size()) <= ws_.max_r) {
-        // Batched multi-slot decode: share all 101.3 GiB weight reads across active streams in one GPU pass!
+      if (live_ids.size() >= 2 && int(live_ids.size()) <= ws_.max_logit_rows && int(live_ids.size()) <= ws_.max_r) {
         std::vector<crucible::glm5next::Glm5NextDeviceState*> states;
         std::vector<int> toks;
         std::vector<bool> row_ablate;
-        states.reserve(ids.size());
-        toks.reserve(ids.size());
-        row_ablate.reserve(ids.size());
+        states.reserve(live_ids.size());
+        toks.reserve(live_ids.size());
+        row_ablate.reserve(live_ids.size());
         bool all_greedy = true;
-        bool any_spec = false;
-        for (uint64_t id : ids) {
+        bool any_warm_mtp = false;
+        for (uint64_t id : live_ids) {
           Glm5NextGpuRequest& r = requests_.at(id);
           states.push_back(&r.State());
           toks.push_back(r.last_token);
           row_ablate.push_back(r.req.ablate);
           if (r.sampling_opts.Active().HostDraw()) all_greedy = false;
-          if (r.req.spec > 0) any_spec = true;
+          if (r.warm_mtp) any_warm_mtp = true;
         }
         const crucible::FamilyAblationPass abl_pass = crucible::MakeBatchAblationPass(abl_, row_ablate);
-        const bool batch_warm_mtp = (mtp_enabled_ && any_spec);
         const double t0 = glm5next::SteadyNowSeconds();
         mutated = true;
         if (all_greedy) {
           const std::vector<int> batch_argmax = crucible::glm5next::RunGlm5NextBatchedDecodeArgmaxTu(
-              dw_, states, toks, ws_, /*warm_mtp=*/batch_warm_mtp, nullptr, abl_pass);
+              dw_, states, toks, ws_, /*warm_mtp=*/any_warm_mtp, nullptr, abl_pass);
           const double dt = std::max(0.0, glm5next::SteadyNowSeconds() - t0);
-          std::vector<int> gpu_rows(ids.size(), 0);
-          for (size_t i = 0; i < ids.size(); ++i) {
+          std::vector<int> gpu_rows(live_ids.size(), 0);
+          std::vector<std::pair<uint64_t, int>> post_commits;
+          post_commits.reserve(live_ids.size());
+          for (size_t i = 0; i < live_ids.size(); ++i) {
             if (batch_argmax[i] < 0) throw std::invalid_argument("nonfinite model logits");
             gpu_rows[i] = static_cast<int>(i);
-            Glm5NextGpuRequest& r = requests_.at(ids[i]);
+            const uint64_t req_id = live_ids[i];
+            const int prev_tok = toks[i];
+            Glm5NextGpuRequest& r = requests_.at(req_id);
             r.decode_seconds += dt;
-            Events evs = EmitGreedyToken(r, batch_argmax[i]);
-            out.insert(out.end(), evs.begin(), evs.end());
+            r.committed_tokens.push_back(prev_tok);
+            const bool done_now = WillFinishOnToken(r, batch_argmax[i]);
+            if (done_now) {
+              CommitAndFinishDecode(r, {&prev_tok, 1}, /*capture_ckpt=*/true);
+              Events evs = EmitGreedyTokenNoErase(r, batch_argmax[i]);
+              out.insert(out.end(), evs.begin(), evs.end());
+              requests_.erase(req_id);
+            } else {
+              Events evs = EmitGreedyTokenNoErase(r, batch_argmax[i]);
+              out.insert(out.end(), evs.begin(), evs.end());
+              post_commits.emplace_back(req_id, prev_tok);
+            }
           }
+          CommitSurvivingDecodeTokens(post_commits, out);
           if (logit_view_) logit_view_->SetGpu(ws_.logits, std::move(gpu_rows));
           return out;
         }
         const std::vector<float> batch_logits = crucible::glm5next::RunGlm5NextBatchedDecodeTu(
-            dw_, states, toks, ws_, /*warm_mtp=*/batch_warm_mtp, nullptr, abl_pass);
+            dw_, states, toks, ws_, /*warm_mtp=*/any_warm_mtp, nullptr, abl_pass);
         const double dt = std::max(0.0, glm5next::SteadyNowSeconds() - t0);
-        for (size_t i = 0; i < ids.size(); ++i) {
-          Glm5NextGpuRequest& r = requests_.at(ids[i]);
+        std::vector<std::pair<uint64_t, int>> post_commits;
+        post_commits.reserve(live_ids.size());
+        for (size_t i = 0; i < live_ids.size(); ++i) {
+          const uint64_t req_id = live_ids[i];
+          const int prev_tok = toks[i];
+          Glm5NextGpuRequest& r = requests_.at(req_id);
           r.decode_seconds += dt;
-          Events evs = EmitSampled(r, batch_logits.data() + i * size_t(vocab), vocab);
-          out.insert(out.end(), evs.begin(), evs.end());
+          r.committed_tokens.push_back(prev_tok);
+          const int sampled = glm5next::SampleGlm5NextToken(batch_logits.data() + i * size_t(vocab), vocab,
+                                                            r.sampling_opts.Active(), r.penalties, r.NextPosition());
+          const bool done_now = WillFinishOnToken(r, sampled);
+          if (done_now) {
+            CommitAndFinishDecode(r, {&prev_tok, 1}, /*capture_ckpt=*/true);
+            Events evs = EmitGreedyTokenNoErase(r, sampled);
+            out.insert(out.end(), evs.begin(), evs.end());
+            requests_.erase(req_id);
+          } else {
+            Events evs = EmitGreedyTokenNoErase(r, sampled);
+            out.insert(out.end(), evs.begin(), evs.end());
+            post_commits.emplace_back(req_id, prev_tok);
+          }
         }
+        CommitSurvivingDecodeTokens(post_commits, out);
         if (logit_view_) logit_view_->SetHost(batch_logits);
         return out;
       }
 
-      if (ids.size() == 1) {
-        Glm5NextGpuRequest& r = requests_.at(ids[0]);
+      if (live_ids.size() == 1) {
+        const uint64_t req_id = live_ids[0];
+        Glm5NextGpuRequest& r = requests_.at(req_id);
+        const int prev_tok = r.last_token;
         if (!r.sampling_opts.Active().HostDraw()) {
           const double t0 = glm5next::SteadyNowSeconds();
           mutated = true;
           const std::vector<int> am = crucible::glm5next::RunGlm5NextForwardArgmaxTu(
-              dw_, std::vector<int>{r.last_token}, nullptr, nullptr, r.State(), ws_, /*last_row_only=*/true,
-              /*warm_mtp=*/(mtp_enabled_ && r.req.spec > 0), nullptr, nullptr,
+              dw_, std::vector<int>{prev_tok}, nullptr, nullptr, r.State(), ws_, /*last_row_only=*/true,
+              /*warm_mtp=*/r.warm_mtp, nullptr, nullptr,
               crucible::MakeSingleRowAblationPass(abl_, r.req.ablate));
           r.decode_seconds += std::max(0.0, glm5next::SteadyNowSeconds() - t0);
           if (am.size() != 1u || am[0] < 0) throw std::invalid_argument("nonfinite model logits");
+          r.committed_tokens.push_back(prev_tok);
           if (logit_view_) logit_view_->SetGpu(ws_.logits, {0});
-          return EmitGreedyToken(r, am[0]);
+          if (WillFinishOnToken(r, am[0])) {
+            CommitAndFinishDecode(r, {&prev_tok, 1}, /*capture_ckpt=*/true);
+            Events evs = EmitGreedyTokenNoErase(r, am[0]);
+            out.insert(out.end(), evs.begin(), evs.end());
+            requests_.erase(req_id);
+          } else {
+            Events evs = EmitGreedyTokenNoErase(r, am[0]);
+            out.insert(out.end(), evs.begin(), evs.end());
+            CommitSurvivingDecodeTokens({{req_id, prev_tok}}, out);
+          }
+          return out;
         }
       }
 
       std::vector<float> step_logits;
-      step_logits.reserve(ids.size() * size_t(vocab));
-      for (uint64_t id : ids) {
-        Glm5NextGpuRequest& r = requests_.at(id);
+      step_logits.reserve(live_ids.size() * size_t(vocab));
+      std::vector<std::pair<uint64_t, int>> post_commits;
+      for (uint64_t req_id : live_ids) {
+        if (!requests_.contains(req_id)) continue;
+        Glm5NextGpuRequest& r = requests_.at(req_id);
+        const int prev_tok = r.last_token;
         const double t0 = glm5next::SteadyNowSeconds();
         mutated = true;
         const std::vector<float> logits = crucible::glm5next::RunGlm5NextForwardTu(
-            dw_, std::vector<int>{r.last_token}, nullptr, nullptr, r.State(), ws_, /*last_row_only=*/true,
-            /*warm_mtp=*/(mtp_enabled_ && r.req.spec > 0), nullptr, nullptr,
+            dw_, std::vector<int>{prev_tok}, nullptr, nullptr, r.State(), ws_, /*last_row_only=*/true,
+            /*warm_mtp=*/r.warm_mtp, nullptr, nullptr,
             crucible::MakeSingleRowAblationPass(abl_, r.req.ablate));
         r.decode_seconds += std::max(0.0, glm5next::SteadyNowSeconds() - t0);
         step_logits.insert(step_logits.end(), logits.begin(), logits.end());
-        Events evs = EmitSampled(r, logits.data(), vocab);
-        out.insert(out.end(), evs.begin(), evs.end());
+        r.committed_tokens.push_back(prev_tok);
+        const int sampled = glm5next::SampleGlm5NextToken(logits.data(), vocab, r.sampling_opts.Active(), r.penalties,
+                                                          r.NextPosition());
+        if (WillFinishOnToken(r, sampled)) {
+          CommitAndFinishDecode(r, {&prev_tok, 1}, /*capture_ckpt=*/true);
+          Events evs = EmitGreedyTokenNoErase(r, sampled);
+          out.insert(out.end(), evs.begin(), evs.end());
+          requests_.erase(req_id);
+        } else {
+          Events evs = EmitGreedyTokenNoErase(r, sampled);
+          out.insert(out.end(), evs.begin(), evs.end());
+          post_commits.emplace_back(req_id, prev_tok);
+        }
       }
+      CommitSurvivingDecodeTokens(post_commits, out);
       if (logit_view_) logit_view_->SetHost(std::move(step_logits));
       return out;
     } catch (...) {
@@ -796,25 +1177,43 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
       return (it->second.req.spec > 0) ? SpecStep(ids[0]) : Step(ids);
     }
 
-    const auto route = BatchRoute(ids);
-    if (!route) return SplitStep(ids, true);
-    if (route->single_step) return Step(ids);
+    Events pre_events;
+    std::vector<uint64_t> live_ids = ids;
+    PrepareDecodeSlots(live_ids, pre_events);
+    if (live_ids.empty()) return pre_events;
+    if (live_ids.size() == 1) {
+      auto it = requests_.find(live_ids[0]);
+      Events ev = (it != requests_.end() && it->second.req.spec > 0) ? SpecStep(live_ids[0]) : Step(live_ids);
+      pre_events.insert(pre_events.end(), std::make_move_iterator(ev.begin()), std::make_move_iterator(ev.end()));
+      return pre_events;
+    }
+
+    const auto route = BatchRoute(live_ids);
+    if (!route) {
+      Events ev = SplitStep(live_ids, true);
+      pre_events.insert(pre_events.end(), std::make_move_iterator(ev.begin()), std::make_move_iterator(ev.end()));
+      return pre_events;
+    }
+    if (route->single_step) {
+      Events ev = Step(live_ids);
+      pre_events.insert(pre_events.end(), std::make_move_iterator(ev.begin()), std::make_move_iterator(ev.end()));
+      return pre_events;
+    }
     ws_.moe_route = route->moe;
-    const auto plan = BatchTarget(ids);
+    const auto plan = BatchTarget(live_ids);
     ScopedHeadScreenHint head(ws_, plan.hint);
-    // Batched concurrent speculative verify across C = 2..8 streams in ONE shared-weight trunk pass!
-    const int B = static_cast<int>(ids.size());
+    const int B = static_cast<int>(live_ids.size());
     const int vocab = dw_.cfg.geom.vocab_size;
     const int H = dw_.cfg.geom.hidden_size;
     const bool exact_mode = crucible::NumericsExact();
 
-    // Safe per-slot fallback BEFORE any state mutation if B exceeds workspace bounds or unsupported config mode.
     if (B > ws_.max_r || B > ws_.max_logit_rows || B > crucible::glm5next::kGlm5NextDsaScoreBatch ||
         !dw_.cfg.geom.index_kpool_always_select_tail || dw_.cfg.geom.qk_rope_head_dim > 0) {
-      return SplitStep(ids, true, /*single=*/true);
+      Events ev = SplitStep(live_ids, true, /*single=*/true);
+      pre_events.insert(pre_events.end(), std::make_move_iterator(ev.begin()), std::make_move_iterator(ev.end()));
+      return pre_events;
     }
 
-    // Defensive guard: rollback buffers for all slots are pre-allocated in Glm5NextGpuSession.
     while (static_cast<int>(conc_rollbacks_.size()) + 1 < B) {
       conc_rollbacks_.push_back(std::make_unique<crucible::glm5next::Glm5NextKdaRollbackBuffer>(dw_.cfg));
     }
@@ -833,7 +1232,6 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
       std::vector<int> row_off(static_cast<size_t>(B), 0);
       int total_rows = 0;
 
-      // Batch MTP drafting across all eligible concurrent streams (reads Layer-45 + 475 MB lm_head ONCE per step!).
       std::vector<int> spec_k_cap(static_cast<size_t>(B), 0);
       std::vector<int> spec_k_draft(static_cast<size_t>(B), 0);
       std::vector<int> slot_to_di(static_cast<size_t>(B), -1);
@@ -848,16 +1246,20 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
       const int per_slot_ws = std::max(0, (ws_budget / B) - 1);
       const int max_copy_any = std::max(0, std::min(crucible::glm5next::Glm5NextKdaRollbackBuffer::kMaxDraftTokens,
                                                     ws_budget - B));
+      const bool pool_tight = kv_mgr_->IsPoolTight();
       int used_draft_rows = 0;
       for (int b = 0; b < B; ++b) {
-        Glm5NextGpuRequest& r = requests_.at(ids[static_cast<size_t>(b)]);
+        Glm5NextGpuRequest& r = requests_.at(live_ids[static_cast<size_t>(b)]);
         states[static_cast<size_t>(b)] = &r.State();
         saved_pos[static_cast<size_t>(b)] = r.State().pos;
         const int remaining = r.req.max_tokens - r.generated;
         const int room_ctx = r.State().max_ctx - r.State().pos;
+        const int page_room =
+            pool_tight ? std::max(1, kv_mgr_->SequenceRemainingInCurrentPage(r.pool_seq_id)) : room_ctx;
+        const int eff_room = std::min({room_ctx, page_room, int(crucible::glm5next::kGlm5NextKvPageTokens)});
         const int k_cap = std::min({r.req.spec, crucible::glm5next::Glm5NextAdaptiveDraftState::kMaxDepth,
-                                    remaining - 1, room_ctx - 1, per_slot_ws});
-        const int k_copy_room = std::min({r.req.lookup, max_copy_any, remaining - 1, room_ctx - 1});
+                                    remaining - 1, eff_room - 1, per_slot_ws});
+        const int k_copy_room = std::min({r.req.lookup, max_copy_any, remaining - 1, eff_room - 1});
         if (r.req.spec > 0 && k_copy_room > 0) {
           auto copy = r.CopyDraft(k_copy_room, dw_.cfg);
           if (!copy.empty()) {
@@ -888,7 +1290,6 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
           }
         }
       }
-      // Donate unused verify rows in mixed batches to zero-cost StackedDraft copies (capped by ws_budget).
       int slack = (ws_budget - B) - used_draft_rows;
       for (bool grew = true; slack > 0 && grew;) {
         grew = false;
@@ -902,7 +1303,7 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
       }
       for (int b = 0; b < B; ++b) {
         if (!copied[b]) continue;
-        Glm5NextGpuRequest& r = requests_.at(ids[static_cast<size_t>(b)]);
+        Glm5NextGpuRequest& r = requests_.at(live_ids[static_cast<size_t>(b)]);
         auto& copy = copy_cands[static_cast<size_t>(b)];
         copy.resize(static_cast<size_t>(copy_keep[static_cast<size_t>(b)]));
         get_rb(b)->CaptureMtpOnly(r.State(), nullptr);
@@ -915,12 +1316,10 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
 
       crucible::glm5next::Glm5NextMtpDraftBatchChainResult batch_chain;
       if (!draft_slots.empty() && max_k_batch > 0) {
-        // The selectors must leave scope before verification to undo tentative penalty counts.
         std::vector<std::unique_ptr<glm5next::DraftSampler>> samplers;
         std::vector<crucible::glm5next::DraftSelector*> selectors;
-        // A previously sampled request may now be greedy. Begin clears the preceding chain's feedback.
         for (int b : draft_slots) {
-          samplers.push_back(requests_.at(ids[size_t(b)]).NewSampler(spec_k_draft[size_t(b)]));
+          samplers.push_back(requests_.at(live_ids[size_t(b)]).NewSampler(spec_k_draft[size_t(b)]));
           selectors.push_back(samplers.back().get());
         }
         if (std::none_of(selectors.begin(), selectors.end(), [](auto* s) { return s != nullptr; })) selectors.clear();
@@ -930,7 +1329,7 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
 
       for (size_t di = 0; di < draft_slots.size(); ++di) {
         const int b = draft_slots[di];
-        Glm5NextGpuRequest& r = requests_.at(ids[static_cast<size_t>(b)]);
+        Glm5NextGpuRequest& r = requests_.at(live_ids[static_cast<size_t>(b)]);
         auto is_stop = [&](int tok) -> bool {
           const bool hit_eos = r.req.default_stop && glm5next::IsGlm5NextEos(dw_.cfg, tok);
           const bool hit_id = std::find(r.req.stop_ids.begin(), r.req.stop_ids.end(), tok) != r.req.stop_ids.end();
@@ -961,14 +1360,52 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
         }
       }
 
-      // C2: Batched pre-verify warm of mtp_mla[0] at saved_pos[b] - 1 for any k == 0 slot BEFORE verify overwrites last_hidden!
+      // Reserve/ensure page capacity for the full speculative batch length (1 + k per slot) BEFORE verify forward.
+      // Expand non-preemptively if headroom permits; at hard ceiling clamp newest slots' drafts to fit available pages.
+      {
+        uint32_t total_spec_pages = 0;
+        uint32_t total_base_pages = 0;
+        for (int b = 0; b < B; ++b) {
+          const auto& r = requests_.at(live_ids[static_cast<size_t>(b)]);
+          const size_t vlen = std::max<size_t>(1u, 1u + drafts_per_slot[static_cast<size_t>(b)].size());
+          total_base_pages += kv_mgr_->PagesNeededToAppend(r.pool_seq_id, 1);
+          total_spec_pages += kv_mgr_->PagesNeededToAppend(r.pool_seq_id, vlen);
+        }
+        if (total_spec_pages > total_base_pages) {
+          kv_mgr_->TryExpandForSpeculativePages(total_spec_pages);
+        }
+        const uint64_t avail_now = kv_mgr_->AllocatableAndEvictablePages();
+        uint64_t avail_extra = (avail_now > total_base_pages) ? (avail_now - total_base_pages) : 0u;
+        std::vector<int> slot_order(static_cast<size_t>(B));
+        for (int b = 0; b < B; ++b) slot_order[static_cast<size_t>(b)] = b;
+        std::sort(slot_order.begin(), slot_order.end(), [&](int a, int b) {
+          return kv_mgr_->SequenceAdmitOrder(requests_.at(live_ids[static_cast<size_t>(a)]).pool_seq_id) <
+                 kv_mgr_->SequenceAdmitOrder(requests_.at(live_ids[static_cast<size_t>(b)]).pool_seq_id);
+        });
+        for (int b : slot_order) {
+          auto& ds = drafts_per_slot[static_cast<size_t>(b)];
+          if (ds.empty()) continue;
+          Glm5NextGpuRequest& r = requests_.at(live_ids[static_cast<size_t>(b)]);
+          const int keep = kv_mgr_->ClampSpeculativeDraftsToCapacity(r.pool_seq_id, static_cast<int>(ds.size()),
+                                                                     avail_extra);
+          if (keep < static_cast<int>(ds.size())) {
+            ds.resize(static_cast<size_t>(keep));
+            tokens_per_slot[static_cast<size_t>(b)].resize(static_cast<size_t>(1 + keep));
+            if (ds.empty()) {
+              get_rb(b)->RestoreMtpOnly(r.State(), nullptr);
+              snaps[static_cast<size_t>(b)] = nullptr;
+            }
+          }
+        }
+      }
+
       std::vector<crucible::glm5next::Glm5NextMtpWarmSlot> pre_warm_slots;
       for (int b = 0; b < B; ++b) {
-        Glm5NextGpuRequest& r = requests_.at(ids[static_cast<size_t>(b)]);
+        Glm5NextGpuRequest& r = requests_.at(live_ids[static_cast<size_t>(b)]);
         if (tokens_per_slot[static_cast<size_t>(b)].empty()) {
           tokens_per_slot[static_cast<size_t>(b)] = {r.last_token};
         }
-        if (drafts_per_slot[b].empty() && r.req.spec > 0 && !dw_.mtp_layers.empty() &&
+        if (drafts_per_slot[b].empty() && r.warm_mtp && !dw_.mtp_layers.empty() &&
             !r.State().mtp_mla.empty() && saved_pos[static_cast<size_t>(b)] > 0 &&
             r.State().mtp_warmed_pos <= saved_pos[static_cast<size_t>(b)] - 1) {
           mutated = true;
@@ -992,7 +1429,7 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
       std::vector<bool> verify_row_ablate;
       verify_row_ablate.reserve(static_cast<size_t>(total_rows));
       for (int b = 0; b < B; ++b) {
-        const bool is_abl = requests_.at(ids[static_cast<size_t>(b)]).req.ablate;
+        const bool is_abl = requests_.at(live_ids[static_cast<size_t>(b)]).req.ablate;
         verify_row_ablate.insert(verify_row_ablate.end(), tokens_per_slot[static_cast<size_t>(b)].size(), is_abl);
       }
       const crucible::FamilyAblationPass abl_pass = crucible::MakeBatchAblationPass(abl_, verify_row_ablate);
@@ -1009,7 +1446,7 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
       }
 
       const bool device_tail = plan.all_greedy || !candidates.empty();
-      Events out;
+      Events out = std::move(pre_events);
       std::vector<float> agg_logits;
       std::vector<int> gpu_tail_rows;
       if (device_tail) {
@@ -1020,10 +1457,13 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
       const double dt = std::max(0.0, glm5next::SteadyNowSeconds() - t0);
       std::vector<crucible::glm5next::Glm5NextMtpWarmSlot> post_warm_slots;
       post_warm_slots.reserve(static_cast<size_t>(B));
+      std::vector<std::pair<uint64_t, std::vector<int>>> surviving_commits;
+      surviving_commits.reserve(static_cast<size_t>(B));
 
       for (int b = 0; b < B; ++b) {
-        const uint64_t req_id = ids[static_cast<size_t>(b)];
+        const uint64_t req_id = live_ids[static_cast<size_t>(b)];
         Glm5NextGpuRequest& r = requests_.at(req_id);
+        const int prev_last_tok = r.last_token;
         auto is_stop = [&](int tok) -> bool {
           const bool hit_eos = r.req.default_stop && glm5next::IsGlm5NextEos(dw_.cfg, tok);
           const bool hit_id = std::find(r.req.stop_ids.begin(), r.req.stop_ids.end(), tok) != r.req.stop_ids.end();
@@ -1061,7 +1501,7 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
           int anchor_rebuild = -1;
           if (rb->save_mtp_idx || copied[b]) {
             rb->RestoreMtpIdxAndPrevHidden(r.State(), prev_h_b, nullptr);
-            anchor_rebuild = r.last_token;
+            anchor_rebuild = prev_last_tok;
           }
           crucible::glm5next::Glm5NextMtpWarmSlot ws_slot;
           ws_slot.state = &r.State();
@@ -1090,6 +1530,12 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
           r.draft_steps += 1;
         }
 
+        std::vector<int> committed_kv;
+        committed_kv.reserve(static_cast<size_t>(1 + n_accepted));
+        committed_kv.push_back(prev_last_tok);
+        for (int ai = 0; ai < n_accepted; ++ai) committed_kv.push_back(emitted[static_cast<size_t>(ai)]);
+        r.committed_tokens.insert(r.committed_tokens.end(), committed_kv.begin(), committed_kv.end());
+
         for (int tok : emitted) {
           r.Record(tok);
           Event ev;
@@ -1103,6 +1549,8 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
           out.push_back(ev);
         }
         if (done) {
+          const bool exact_kda = (k == 0 || n_accepted == k);
+          CommitAndFinishDecode(r, committed_kv, /*capture_ckpt=*/exact_kda);
           Event d;
           d.kind = CRUCIBLE_EVENT_DONE;
           d.request_id = r.id;
@@ -1118,12 +1566,15 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
           d.draft_steps = r.draft_steps;
           out.push_back(d);
           requests_.erase(r.id);
+        } else {
+          surviving_commits.emplace_back(req_id, std::move(committed_kv));
         }
       }
       if (!post_warm_slots.empty()) {
         crucible::glm5next::RunGlm5NextWarmAcceptedMtpMultiSlotTu(dw_, post_warm_slots, ws_, nullptr,
                                                                   /*sync_stream=*/false);
       }
+      CommitSurvivingVerifyTokens(surviving_commits, out);
       if (logit_view_) {
         if (device_tail) {
           logit_view_->SetGpu(ws_.logits, std::move(gpu_tail_rows));
@@ -1143,15 +1594,23 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
     if (poisoned_) throw Failure(CRUCIBLE_E_POISONED, "glm5next GPU session: session is poisoned");
     auto it = requests_.find(id);
     if (it == requests_.end()) throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "glm5next GPU session: unknown request");
-    Glm5NextGpuRequest& r = it->second;
-    if (!r.prefilled) {
+    if (!it->second.prefilled) {
       throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "glm5next GPU session: request not prefilled");
     }
+
+    Events pre_events;
+    std::vector<uint64_t> live_ids = {id};
+    PrepareDecodeSlots(live_ids, pre_events);
+    if (live_ids.empty()) return pre_events;
+
+    Glm5NextGpuRequest& r = requests_.at(id);
     const int remaining = r.req.max_tokens - r.generated;
     const int room_ctx = r.State().max_ctx - r.State().pos;
     const auto route = r.sampling_opts.Route(dw_.cfg.geom);
     if (!mtp_enabled_ || !rollback_ || r.req.spec <= 0 || remaining <= 1 || room_ctx <= 1 || route.single_step) {
-      return Step({id});
+      Events ev = Step({id});
+      pre_events.insert(pre_events.end(), std::make_move_iterator(ev.begin()), std::make_move_iterator(ev.end()));
+      return pre_events;
     }
     ws_.moe_route = route.moe;
 
@@ -1164,24 +1623,35 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
     const int vocab = dw_.cfg.geom.vocab_size;
     const bool exact_mode = crucible::NumericsExact();
     const int max_ws_drafts = std::min(ws_.max_r, ws_.max_logit_rows) - 1;
+    const bool pool_tight = kv_mgr_->IsPoolTight();
+    const int page_room =
+        pool_tight ? std::max(1, kv_mgr_->SequenceRemainingInCurrentPage(r.pool_seq_id)) : room_ctx;
+    const int eff_room = std::min({room_ctx, page_room, int(crucible::glm5next::kGlm5NextKvPageTokens)});
     const int k_copy_cap = std::min({r.req.lookup, crucible::glm5next::Glm5NextKdaRollbackBuffer::kMaxDraftTokens,
-                                     remaining - 1, room_ctx - 1, max_ws_drafts});
+                                     remaining - 1, eff_room - 1, max_ws_drafts});
     const int k_cap = std::min({r.req.spec, crucible::glm5next::Glm5NextAdaptiveDraftState::kMaxDepth, remaining - 1,
-                                room_ctx - 1, max_ws_drafts});
-    if (k_copy_cap <= 0 && k_cap <= 0) return Step({id});
+                                eff_room - 1, max_ws_drafts});
+    if (k_copy_cap <= 0 && k_cap <= 0) {
+      Events ev = Step({id});
+      pre_events.insert(pre_events.end(), std::make_move_iterator(ev.begin()), std::make_move_iterator(ev.end()));
+      return pre_events;
+    }
 
     auto drafts = (k_copy_cap > 0) ? r.CopyDraft(k_copy_cap, dw_.cfg) : std::vector<int>{};
     const bool copied = !drafts.empty();
     const int k_draft = exact_mode ? k_cap : r.adaptive_draft.ChooseDraftDepth(k_cap, 1);
     if (!copied && k_draft <= 0) {
       r.adaptive_draft.Observe(0, 0, 0, nullptr, k_cap);
-      return Step({id});
+      Events ev = Step({id});
+      pre_events.insert(pre_events.end(), std::make_move_iterator(ev.begin()), std::make_move_iterator(ev.end()));
+      return pre_events;
     }
 
     const double t0 = glm5next::SteadyNowSeconds();
     bool mutated = false;
     try {
       const int saved_pos = r.State().pos;
+      const int prev_last_tok = r.last_token;
       rollback_->CaptureMtpOnly(r.State(), nullptr);
       mutated = true;
 
@@ -1198,7 +1668,7 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
             early_ptr = early_floors;
           }
           chain = crucible::glm5next::RunGlm5NextMtpDraftChainProbsTu(
-              dw_, r.State(), r.last_token, k_draft, ws_, /*compute_probs=*/!exact_mode, nullptr, sampler.get(),
+              dw_, r.State(), prev_last_tok, k_draft, ws_, /*compute_probs=*/!exact_mode, nullptr, sampler.get(),
               early_ptr);
         }
         if (!exact_mode) r.draft_feedback.Calibrate(chain.probs, r.adaptive_draft);
@@ -1216,13 +1686,38 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
         rollback_->RestoreMtpOnly(r.State(), nullptr);
         if (!exact_mode) r.adaptive_draft.Observe(static_cast<int>(chain.tokens.size()), 0, 0, chain.probs.data(), k_cap);
         mutated = false;
-        return Step({id});
+        Events ev = Step({id});
+        pre_events.insert(pre_events.end(), std::make_move_iterator(ev.begin()), std::make_move_iterator(ev.end()));
+        return pre_events;
+      }
+
+      // Reserve/ensure page capacity for the full speculative length (1 + k) BEFORE launching verify forward.
+      {
+        const uint32_t base_need = kv_mgr_->PagesNeededToAppend(r.pool_seq_id, 1);
+        const uint32_t spec_need = kv_mgr_->PagesNeededToAppend(r.pool_seq_id, 1u + drafts.size());
+        if (spec_need > base_need) {
+          kv_mgr_->TryExpandForSpeculativePages(spec_need);
+        }
+        const uint64_t avail_now = kv_mgr_->AllocatableAndEvictablePages();
+        uint64_t avail_extra = (avail_now > base_need) ? (avail_now - base_need) : 0u;
+        const int keep = kv_mgr_->ClampSpeculativeDraftsToCapacity(r.pool_seq_id, static_cast<int>(drafts.size()),
+                                                                   avail_extra);
+        if (keep < static_cast<int>(drafts.size())) {
+          drafts.resize(static_cast<size_t>(keep));
+        }
+      }
+      if (drafts.empty()) {
+        rollback_->RestoreMtpOnly(r.State(), nullptr);
+        mutated = false;
+        Events ev = Step({id});
+        pre_events.insert(pre_events.end(), std::make_move_iterator(ev.begin()), std::make_move_iterator(ev.end()));
+        return pre_events;
       }
 
       const int k = static_cast<int>(drafts.size());
       std::vector<int> verify_toks;
       verify_toks.reserve(static_cast<size_t>(k + 1));
-      verify_toks.push_back(r.last_token);
+      verify_toks.push_back(prev_last_tok);
       verify_toks.insert(verify_toks.end(), drafts.begin(), drafts.end());
 
       const auto plan = BatchTarget({&id, 1});
@@ -1257,11 +1752,9 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
               ws_.mtp_trunk_h + static_cast<size_t>(n_accepted) * static_cast<size_t>(H), nullptr);
         }
         int anchor_rebuild = -1;
-        // A copy skips the neural pass that normally writes the anchor. Warm it
-        // with the accepted rows, using the hidden state from before verification.
         if (rollback_->save_mtp_idx || copied) {
           rollback_->RestoreMtpIdxAndPrevHidden(r.State(), ws_.prev_last_hidden, nullptr);
-          anchor_rebuild = r.last_token;
+          anchor_rebuild = prev_last_tok;
         }
         crucible::glm5next::Glm5NextMtpWarmSlot ws_slot;
         ws_slot.state = &r.State();
@@ -1291,8 +1784,14 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
       r.draft_accepted += n_accepted;
       r.draft_steps += 1;
 
-      Events out;
-      out.reserve(emitted.size() + (done ? 1 : 0));
+      std::vector<int> committed_kv;
+      committed_kv.reserve(static_cast<size_t>(1 + n_accepted));
+      committed_kv.push_back(prev_last_tok);
+      for (int ai = 0; ai < n_accepted; ++ai) committed_kv.push_back(emitted[static_cast<size_t>(ai)]);
+      r.committed_tokens.insert(r.committed_tokens.end(), committed_kv.begin(), committed_kv.end());
+
+      Events out = std::move(pre_events);
+      out.reserve(out.size() + emitted.size() + (done ? 1 : 0));
       for (int tok : emitted) {
         r.Record(tok);
         Event ev;
@@ -1306,6 +1805,7 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
         out.push_back(ev);
       }
       if (done) {
+        CommitAndFinishDecode(r, committed_kv, /*capture_ckpt=*/(n_accepted == k));
         Event d;
         d.kind = CRUCIBLE_EVENT_DONE;
         d.request_id = r.id;
@@ -1321,6 +1821,10 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
         d.draft_steps = r.draft_steps;
         out.push_back(d);
         requests_.erase(r.id);
+      } else {
+        std::vector<std::pair<uint64_t, std::vector<int>>> one;
+        one.emplace_back(r.id, std::move(committed_kv));
+        CommitSurvivingVerifyTokens(one, out);
       }
       return out;
     } catch (...) {
@@ -1331,22 +1835,234 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
   }
 
   void Settle() override { HIP_OK(hipDeviceSynchronize()); }
-  void Close(uint64_t id) override { requests_.erase(id); }
+
+  void Close(uint64_t id) override {
+    auto it = requests_.find(id);
+    if (it == requests_.end()) return;
+    FinishRequest(it->second, /*keep_in_cache=*/it->second.can_cache, /*capture_ckpt=*/true);
+    requests_.erase(it);
+  }
 
  private:
-  Events FailRequestRecoverable(Glm5NextGpuRequest& r, std::string msg, bool truncate_slot = false) {
-    if (truncate_slot && r.slot) r.slot->Truncate(0);
+  void CanonicalizeSlotBlocks(Glm5NextGpuRequest& r) {
+    if (!r.can_cache || !kv_mgr_) return;
+    const int canon_toks =
+        r.warm_mtp ? std::min(r.State().pos, r.State().mtp_warmed_pos + 1) : r.State().pos;
+    if (canon_toks >= static_cast<int>(crucible::glm5next::kGlm5NextKvPageTokens)) {
+      kv_mgr_->CanonicalizeCompletedBlocks(
+          r.slot_idx, r.pool_seq_id, static_cast<size_t>(canon_toks) / crucible::glm5next::kGlm5NextKvPageTokens);
+    }
+  }
+
+  void UpdateRequestPoolMetrics(Glm5NextGpuRequest& r) const {
+    if (!kv_mgr_ || !storage_) return;
+    const auto counts = kv_mgr_->Pool().Counts();
+    r.cache_bytes = uint64_t(counts.cold_cached_pages) * kv_mgr_->Geom().page_payload_bytes;
+    r.device_bytes = uint64_t(kv_mgr_->Pool().AllocatedSegments()) *
+                         kv_mgr_->Geom().SegmentAllocBytes(kv_mgr_->Pool().PagesPerSegment()) +
+                     storage_->FixedSlotsBytes();
+    r.checkpoint_bytes = kv_mgr_->Geom().kda_checkpoint_bytes;
+  }
+
+  void FinishRequest(Glm5NextGpuRequest& r, bool keep_in_cache, bool capture_ckpt) {
+    if (kv_mgr_) {
+      if (keep_in_cache && r.State().pos > 0) {
+        CanonicalizeSlotBlocks(r);
+        if (capture_ckpt && r.State().pos > r.cached_tokens &&
+            size_t(r.State().pos) == kv_mgr_->SequencePoolTokenCount(r.pool_seq_id) &&
+            size_t(r.State().pos) <= r.committed_tokens.size() &&
+            (!r.warm_mtp || r.State().mtp_warmed_pos + 1 >= r.State().pos)) {
+          kv_mgr_->CaptureCheckpoint(r.slot_idx, r.pool_seq_id, r.eff_tenant,
+                                     std::span<const int>(r.committed_tokens).first(size_t(r.State().pos)),
+                                     r.images, r.req.cache_control == "refresh");
+        }
+      }
+      UpdateRequestPoolMetrics(r);
+      kv_mgr_->ReleaseSequence(r.slot_idx, r.pool_seq_id, keep_in_cache);
+    }
+    if (storage_ && r.slot_idx >= 0) {
+      storage_->ReleaseSlot(r.slot_idx);
+      r.slot_idx = -1;
+    }
+  }
+
+  void CommitAndFinishDecode(Glm5NextGpuRequest& r, std::span<const int> committed, bool capture_ckpt) {
+    bool commit_ok = true;
+    if (kv_mgr_ && !committed.empty() && r.can_cache) {
+      const bool can_canon = (!r.warm_mtp || r.State().mtp_warmed_pos + 1 >= r.State().pos);
+      const auto res = kv_mgr_->CommitDecodeTokens(r.slot_idx, r.pool_seq_id, committed, can_canon,
+                                                   /*allow_preempt=*/false, [](uint64_t) {});
+      commit_ok = (res == glm5next::Glm5NextPagedKvManager::CommitOutcome::Ok);
+    }
+    FinishRequest(r, r.can_cache, capture_ckpt && commit_ok);
+  }
+
+  void PauseVictimBySeq(uint64_t victim_seq_id, Events& out) {
+    uint64_t victim_req_id = 0;
+    for (const auto& [rid, req] : requests_) {
+      if (req.pool_seq_id == victim_seq_id) {
+        victim_req_id = rid;
+        break;
+      }
+    }
+    if (victim_req_id == 0) return;
+    Glm5NextGpuRequest& v = requests_.at(victim_req_id);
+    if (v.can_cache && v.State().pos > 0 && size_t(v.State().pos) <= v.committed_tokens.size()) {
+      CanonicalizeSlotBlocks(v);
+      // Only capture a checkpoint when GPU state and KvPagePool are synchronized (never mid-overflow-commit)
+      // and at least one token was computed beyond the restored prefix (replay > 0).
+      if (v.State().pos > v.cached_tokens &&
+          size_t(v.State().pos) == kv_mgr_->SequencePoolTokenCount(v.pool_seq_id) &&
+          (!v.warm_mtp || v.State().mtp_warmed_pos + 1 >= v.State().pos)) {
+        kv_mgr_->CaptureCheckpoint(v.slot_idx, v.pool_seq_id, v.eff_tenant,
+                                   std::span<const int>(v.committed_tokens).first(size_t(v.State().pos)),
+                                   v.images, /*refresh=*/true);
+      }
+    }
+    kv_mgr_->PauseSequence(v.slot_idx, v.pool_seq_id, /*keep_in_cache=*/v.can_cache);
+    storage_->ReleaseSlot(v.slot_idx);
+    v.slot_idx = -1;
+
+    Event pev;
+    pev.kind = kEventPaused;
+    pev.request_id = v.id;
+    pev.slot_generation = v.slot_generation;
+    pev.message = "kv_pool_lifo";
+    out.push_back(std::move(pev));
+    requests_.erase(victim_req_id);
+  }
+
+  Event MakePoolLimitDoneEvent(Glm5NextGpuRequest& r) {
+    UpdateRequestPoolMetrics(r);
+    Event d;
+    d.kind = CRUCIBLE_EVENT_DONE;
+    d.request_id = r.id;
+    d.slot_generation = r.slot_generation;
+    d.stopped = false;
+    d.pool_limit = true;
+    d.prompt_tokens = r.req.ids.size();
+    d.completion_tokens = uint64_t(r.generated);
+    d.slot_context = r.State().max_ctx;
+    r.SetDoneMetrics(d);
+    d.has_draft = r.has_draft;
+    d.draft_proposed = r.draft_proposed;
+    d.draft_accepted = r.draft_accepted;
+    d.draft_steps = r.draft_steps;
+    return d;
+  }
+
+  void PrepareDecodeSlots(std::vector<uint64_t>& live_ids, Events& out) {
+    if (!kv_mgr_ || live_ids.empty()) return;
+    std::vector<uint64_t> ordered = live_ids;
+    std::sort(ordered.begin(), ordered.end(), [&](uint64_t a, uint64_t b) {
+      return kv_mgr_->SequenceAdmitOrder(requests_.at(a).pool_seq_id) <
+             kv_mgr_->SequenceAdmitOrder(requests_.at(b).pool_seq_id);
+    });
+    uint32_t reserved_pages = 0;
+    for (uint64_t id : ordered) {
+      auto it = requests_.find(id);
+      if (it == requests_.end()) continue;
+      Glm5NextGpuRequest& r = it->second;
+      const uint32_t need_here = kv_mgr_->PagesNeededToAppend(r.pool_seq_id, 1);
+      const auto outcome = kv_mgr_->EnsureCapacityForStep(
+          r.pool_seq_id, 1, /*allow_preempt=*/true,
+          [&](uint64_t victim_seq) { PauseVictimBySeq(victim_seq, out); }, reserved_pages);
+      if (outcome == glm5next::Glm5NextPagedKvManager::CommitOutcome::Ok) {
+        reserved_pages += need_here;
+      } else if (outcome == glm5next::Glm5NextPagedKvManager::CommitOutcome::SingleSessionCeiling) {
+        if (requests_.contains(id)) {
+          Glm5NextGpuRequest& rr = requests_.at(id);
+          FinishRequest(rr, rr.can_cache, /*capture_ckpt=*/true);
+          out.push_back(MakePoolLimitDoneEvent(rr));
+          requests_.erase(id);
+        }
+      }
+    }
+    live_ids.erase(std::remove_if(live_ids.begin(), live_ids.end(),
+                                  [&](uint64_t id) { return !requests_.contains(id); }),
+                   live_ids.end());
+  }
+
+  void CommitSurvivingDecodeTokens(const std::vector<std::pair<uint64_t, int>>& commits, Events& out) {
+    if (commits.empty() || !kv_mgr_) return;
+    std::vector<std::pair<uint64_t, int>> ordered = commits;
+    std::sort(ordered.begin(), ordered.end(), [&](const auto& a, const auto& b) {
+      const uint64_t oa = requests_.contains(a.first) ? kv_mgr_->SequenceAdmitOrder(requests_.at(a.first).pool_seq_id) : UINT64_MAX;
+      const uint64_t ob = requests_.contains(b.first) ? kv_mgr_->SequenceAdmitOrder(requests_.at(b.first).pool_seq_id) : UINT64_MAX;
+      return oa < ob;
+    });
+    for (const auto& [req_id, tok] : ordered) {
+      auto it = requests_.find(req_id);
+      if (it == requests_.end()) continue;
+      Glm5NextGpuRequest& r = it->second;
+      const bool can_canon = r.can_cache && (!r.warm_mtp || r.State().mtp_warmed_pos + 1 >= r.State().pos);
+      const auto outcome = kv_mgr_->CommitDecodeTokens(
+          r.slot_idx, r.pool_seq_id, std::span<const int>(&tok, 1), can_canon, /*allow_preempt=*/true,
+          [&](uint64_t victim_seq) { PauseVictimBySeq(victim_seq, out); });
+      if (outcome == glm5next::Glm5NextPagedKvManager::CommitOutcome::SingleSessionCeiling) {
+        if (requests_.contains(req_id)) {
+          Glm5NextGpuRequest& rr = requests_.at(req_id);
+          FinishRequest(rr, rr.can_cache, /*capture_ckpt=*/true);
+          out.push_back(MakePoolLimitDoneEvent(rr));
+          requests_.erase(req_id);
+        }
+      } else if (outcome == glm5next::Glm5NextPagedKvManager::CommitOutcome::Ok && r.can_cache &&
+                 r.State().pos > 0 && (r.State().pos % 512) == 0 && can_canon) {
+        kv_mgr_->CaptureCheckpoint(r.slot_idx, r.pool_seq_id, r.eff_tenant,
+                                   std::span<const int>(r.committed_tokens).first(size_t(r.State().pos)),
+                                   r.images, /*refresh=*/false);
+      }
+    }
+  }
+
+  void CommitSurvivingVerifyTokens(std::vector<std::pair<uint64_t, std::vector<int>>>& commits, Events& out) {
+    if (commits.empty() || !kv_mgr_) return;
+    std::sort(commits.begin(), commits.end(), [&](const auto& a, const auto& b) {
+      const uint64_t oa = requests_.contains(a.first) ? kv_mgr_->SequenceAdmitOrder(requests_.at(a.first).pool_seq_id) : UINT64_MAX;
+      const uint64_t ob = requests_.contains(b.first) ? kv_mgr_->SequenceAdmitOrder(requests_.at(b.first).pool_seq_id) : UINT64_MAX;
+      return oa < ob;
+    });
+    for (const auto& [req_id, toks] : commits) {
+      auto it = requests_.find(req_id);
+      if (it == requests_.end()) continue;
+      Glm5NextGpuRequest& r = it->second;
+      const bool can_canon = r.can_cache && (!r.warm_mtp || r.State().mtp_warmed_pos + 1 >= r.State().pos);
+      const auto outcome = kv_mgr_->CommitDecodeTokens(
+          r.slot_idx, r.pool_seq_id, toks, can_canon, /*allow_preempt=*/true,
+          [&](uint64_t victim_seq) { PauseVictimBySeq(victim_seq, out); });
+      if (outcome == glm5next::Glm5NextPagedKvManager::CommitOutcome::SingleSessionCeiling) {
+        if (requests_.contains(req_id)) {
+          Glm5NextGpuRequest& rr = requests_.at(req_id);
+          FinishRequest(rr, rr.can_cache, /*capture_ckpt=*/true);
+          out.push_back(MakePoolLimitDoneEvent(rr));
+          requests_.erase(req_id);
+        }
+      } else if (outcome == glm5next::Glm5NextPagedKvManager::CommitOutcome::Ok && r.can_cache &&
+                 r.State().pos > 0 && (r.State().pos % 512) == 0 && can_canon) {
+        kv_mgr_->CaptureCheckpoint(r.slot_idx, r.pool_seq_id, r.eff_tenant,
+                                   std::span<const int>(r.committed_tokens).first(size_t(r.State().pos)),
+                                   r.images, /*refresh=*/false);
+      }
+    }
+  }
+
+  bool WillFinishOnToken(const Glm5NextGpuRequest& r, int tok) const noexcept {
+    if (r.req.max_tokens <= 0) return true;
+    const bool hit_eos = r.req.default_stop && glm5next::IsGlm5NextEos(dw_.cfg, tok);
+    const bool hit_stop = std::find(r.req.stop_ids.begin(), r.req.stop_ids.end(), tok) != r.req.stop_ids.end();
+    return hit_eos || hit_stop || (r.generated + 1 >= r.req.max_tokens);
+  }
+
+  Events FailRequestRecoverable(Glm5NextGpuRequest& r, std::string msg, bool /*truncate_slot*/ = false) {
     Event ev;
     ev.kind = CRUCIBLE_EVENT_ERROR;
     ev.request_id = r.id;
     ev.slot_generation = r.slot_generation;
     ev.message = std::move(msg);
-    requests_.erase(r.id);
+    const uint64_t rid = r.id;
+    FinishRequest(r, /*keep_in_cache=*/false, /*capture_ckpt=*/false);
+    requests_.erase(rid);
     return {ev};
-  }
-
-  size_t PendingRollbackBytes() const {
-    return rollback_ ? (size_t(info_.slots) - 1 - conc_rollbacks_.size()) * rollback_->total_bytes : 0;
   }
 
   glm5next::TargetPlan BatchTarget(std::span<const uint64_t> ids) const {
@@ -1436,47 +2152,6 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
     }
   }
 
-  void SavePrefix(Glm5NextGpuRequest& r, const CacheFrontier& frontier) {
-    // Key only the rows actually committed by the forward pass, even if its scheduling changes.
-    if (size_t(r.State().pos) != frontier.position) return;
-    if (glm5next::ClampGlm5NextCachedTokens(frontier.position, r.images, dw_.cfg.vision) != frontier.position) return;
-    const double start = glm5next::SteadyNowSeconds();
-    const auto key_prefix = r.CacheKey().first(frontier.position);
-    const auto ids = std::span<const int>(r.req.ids).first(frontier.position);
-    auto prefix_meta = r.image_meta.empty()
-                           ? std::vector<crucible::glm5next::Glm5NextCachedImageMeta>{}
-                           : glm5next::ExtractGlm5NextCachedImageMeta(r.images, dw_.cfg.vision, frontier.position);
-    // Other slots can use a shared prefix only if it has a portable host copy.
-    const bool local = r.slot->Save(key_prefix, r.cache_policy, mtp_enabled_ && r.req.spec > 0, {}, prefix_meta);
-    if (local && frontier.retention != CacheRetention::Shared) {
-      r.capture_seconds += glm5next::SteadyNowSeconds() - start;
-      return;
-    }
-    // Both the cache index and immutable snapshot keep the token key.
-    const size_t payload = crucible::glm5next::PrefixSnapshot::Bytes(r.State());
-    size_t meta_bytes = 0;
-    for (const auto& m : prefix_meta) meta_bytes += sizeof(m) + m.digest.capacity();
-    const size_t charge =
-        payload + 2 * ids.size_bytes() + sizeof(Glm5NextCacheEntry) + meta_bytes + kConversationPolicyBytes;
-    // MemAvailable already excludes allocated slots, including idle owners. Protect the remaining
-    // concurrency before admitting a portable host copy on a unified-memory machine.
-    const size_t pending = reserved_.PendingBytes() + PendingRollbackBytes();
-    const uint64_t free = AvailableHostMemory().value_or(0);
-    cache_.Capture(
-        r.CacheKey(), r.cache_policy, frontier, charge, free > pending ? free - pending : 0,
-        [&] {
-          auto resume = BatchFrontierResume(frontier.position, 0);
-          if (mtp_enabled_ && r.req.spec > 0) {
-            resume.have_carry = true;
-            resume.mpos = r.State().mtp_warmed_pos;
-          }
-          return std::make_shared<Glm5NextCacheEntry>(Glm5NextCacheEntry{
-              {ids.begin(), ids.end()}, std::move(resume), {r.State(), payload}, std::move(prefix_meta)});
-        },
-        r.req.ids);
-    r.capture_seconds += glm5next::SteadyNowSeconds() - start;
-  }
-
   void ValidateStepIds(const std::vector<uint64_t>& ids) const {
     if (ids.empty()) throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "glm5next GPU session: empty step request_ids");
     std::set<uint64_t> seen;
@@ -1504,7 +2179,7 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
     return result;
   }
 
-  Events EmitGreedyToken(Glm5NextGpuRequest& r, int tok) {
+  Events EmitGreedyTokenNoErase(Glm5NextGpuRequest& r, int tok) {
     Events out;
     if (r.req.max_tokens <= 0) {
       Event done;
@@ -1516,7 +2191,6 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
       done.slot_context = r.State().max_ctx;
       r.SetDoneMetrics(done);
       out.push_back(done);
-      requests_.erase(r.id);
       return out;
     }
     if (r.penalties.Active()) r.penalties.Add(tok);
@@ -1550,8 +2224,16 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
       done.draft_accepted = r.draft_accepted;
       done.draft_steps = r.draft_steps;
       out.push_back(done);
-      requests_.erase(r.id);
     }
+    return out;
+  }
+
+  Events EmitGreedyToken(Glm5NextGpuRequest& r, int tok) {
+    const uint64_t rid = r.id;
+    const bool done_now = WillFinishOnToken(r, tok);
+    if (done_now) FinishRequest(r, r.can_cache, /*capture_ckpt=*/true);
+    Events out = EmitGreedyTokenNoErase(r, tok);
+    if (done_now) requests_.erase(rid);
     return out;
   }
 
@@ -1571,9 +2253,10 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
   SessionInfo info_;
   bool mtp_enabled_ = false;
   Glm5NextGpuLogitView* logit_view_ = nullptr;
-  GlmSlots reserved_;
-  BatchConversationCache<Glm5NextCacheEntry> cache_;
+  std::unique_ptr<Glm5NextGpuPagedStorage> storage_;
+  std::unique_ptr<glm5next::Glm5NextPagedKvManager> kv_mgr_;
   uint64_t next_generation_ = 1;
+  uint64_t next_pool_seq_id_ = 0;
   uint64_t vision_images_encoded_ = 0;
   bool poisoned_ = false;
   std::map<uint64_t, Glm5NextGpuRequest> requests_;
@@ -1582,7 +2265,10 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
 class Glm5NextGpuEngine final : public EngineBackend {
  public:
   explicit Glm5NextGpuEngine(const LoadConfig& config, bool batch_serve = false)
-      : cfg_(glm5next::LoadValidatedConfig(config.checkpoint)), mtp_enabled_(config.mtp_window != 0) {
+      : cfg_(glm5next::LoadValidatedConfig(config.checkpoint)),
+        checkpoint_path_(config.checkpoint),
+        mtp_enabled_(config.mtp_window != 0),
+        vision_enabled_(config.vision) {
     if (cfg_.geom.n_routed_experts > 0 && cfg_.geom.num_experts_per_tok > 0) {
       const int group_cap = (cfg_.geom.n_group > 0)
                                 ? (cfg_.geom.n_routed_experts / cfg_.geom.n_group) * cfg_.geom.topk_group
@@ -1665,9 +2351,11 @@ class Glm5NextGpuEngine final : public EngineBackend {
     if (!device_weights_) {
       return std::make_unique<glm5next::Glm5NextHostSession>(cfg_, slots, info_.context, config);
     }
+    const std::string spill_id =
+        BuildGlm5NextSpillIdentity(checkpoint_path_, cfg_, mtp_enabled_, vision_enabled_, ablation_);
     return std::make_unique<Glm5NextGpuSession>(*device_weights_, slots, info_.context, info_.prefill_rows,
                                                 mtp_enabled_, &logit_view_, config,
-                                                ablation_ ? &(*ablation_) : nullptr);
+                                                ablation_ ? &(*ablation_) : nullptr, spill_id);
   }
 
   void CopyLogits(int first_row, int rows, float* dst) override {
@@ -1688,7 +2376,9 @@ class Glm5NextGpuEngine final : public EngineBackend {
 
  private:
   crucible::glm5next::Glm5NextConfig cfg_;
+  std::string checkpoint_path_;
   bool mtp_enabled_ = true;
+  bool vision_enabled_ = false;
   std::unique_ptr<crucible::glm5next::Glm5NextDeviceWeights> device_weights_;
   std::optional<crucible::FamilyDeviceAblation> ablation_;
   EngineInfo info_;

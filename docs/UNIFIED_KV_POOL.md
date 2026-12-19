@@ -319,6 +319,7 @@ On Mistral 5 Nano, the route returns sanitized numeric metrics and opaque reques
 
 In each `segments.items[]` entry, `pages_active` is the total count of active pages in that segment and `pages_shared` is the count of active pages with `active_ref > 1` (`unique = pages_active - pages_shared`).
 
+<<<<<<< HEAD
 ## Phase 3A dynamic unified KV pool for Qwen4 and Flash-Next
 
 Phase 3A brings the same unified 64-token paged KV pool, dynamic power-of-2 GPU segments, O(1) recurrent checkpoints, thermal-safe async SSD spill, live LIFO pause and resume, and `GET /v1/crucible/kv-pool` (`schema_version: 1`) telemetry to both Qwen4 (`qwen4_moe`, `qwen4_dense`) and Flash-Next (`qwen4_exp`) through shared engine code ([qwen4_kv_pool.h](../engine/runtime/qwen4_kv_pool.h), [qsa_kv_slab.h](../engine/runtime/qsa_kv_slab.h), [batch_session.h](../engine/serve/batch_session.h), and [batched_serve.h](../engine/serve/batched_serve.h)).
@@ -345,6 +346,40 @@ Dedicated segment table slot `256` (`kQsaOverflowSegId`) holds private per-slot 
 - **Interleaved prefill LIFO safety**: if an interleaved decode pass pauses the prefilling slot itself via LIFO preemption, `PrefillBetween::abort` stops the remaining trunk layers immediately before touching freed pages.
 - **Thermal-safe async SSD spill (`--state-dir`)**: `QsaUnifiedKvController` reuses `KvPageSpillStore` and `SpillBudget` with SHA-256 identity scoping, persistent write-ledger, `73.0 C` fail-closed NVMe Sensor 2 guard, and batched graceful shutdown flushing.
 
+## Phase 3C unified dynamic paged KV pool for GLM-5.3-Flash
+
+Phase 3C wires `KvPagePool`, `SpillBudget`, `FifoAdmissionController`, and `KvPageSpillStore` into GLM-5.3-Flash (`engine/model/glm5next/kv_pool_layout.h`, `engine/model/glm5next/gpu_state.h`, `engine/model/glm5next/gpu_mla_dsa_kernels.h`, `engine/model/glm5next/gpu_model.h`, `engine/ffi/glm5next_paged_kv.h`, `engine/ffi/glm5next_ffi.hip`, `engine/ffi/glm5next_backend.h`, and `rust/crucible-server/src/cli/{glm5next_fit,memory_fit,uma_fit}.rs`).
+
+### GLM-5.3-Flash exact byte math
+
+GLM-5.3-Flash (`glm5_next`) has 11 target MLA+DSA layers, 1 shared-index MTP draft layer (`index_share_for_mtp_iteration = true`), and 34 KDA linear-attention layers.
+The geometry matches [kv_pool_layout.h](../engine/model/glm5next/kv_pool_layout.h) and [glm5next_fit.rs](../rust/crucible-server/src/cli/glm5next_fit.rs).
+
+| Component | Exact formula | Bytes per token | Bytes per 64-token page |
+|---|---|---:|---:|
+| Target MLA FP8 latent KV (`11` layers) | `11 * (512 + 4)` | 5,676 | 363,264 |
+| Target DSA BF16 `kpool=4` index (`11` layers) | `11 * (128 * 2 / 4)` | 704 | 45,056 |
+| MTP draft FP8 latent KV (`1` layer, shared index) | `1 * (512 + 4)` | 516 | 33,024 |
+| Pure KV and index payload total | `11 * 580 + 516` | 6,896 | 441,344 |
+
+Each dynamic GPU segment holds `512` pages (`32,768` tokens, `225,968,128` bytes, `215.50 MiB`).
+Kernels address segment slots with power-of-2 bitshifts (`uint32_t(pid) >> 10`, `uint32_t(pid) & 1023`, and `kpool=4` block shifts) with zero integer division instructions.
+Segment table slot `256` holds private per-slot speculative overflow pages.
+Sessions start with `min_segments = 2` (`1,024` pages, `431.00 MiB`) and expand up to `max_segments = 256` as host headroom above `--host-reserve-mib` permits.
+
+### O(1) KDA recurrent state and multi-stream defaults
+
+Each active GLM-5.3-Flash slot holds O(1) fixed device state outside the paged KV pool:
+
+- `34` KDA layers (short-conv buffer plus BF16 recurrent state): `81,330,176` bytes.
+- `11` MLA rolling DSA tails (`2 * 4 * 128 * 4` bytes per layer): `45,056` bytes.
+- Final FP32 hidden state (`4,096 * 4` bytes): `16,384` bytes.
+- Total fixed per-slot state and KDA turn checkpoint payload: `81,391,616` bytes (`77.62 MiB`).
+
+Shifted draft page alignment (`pos_shift = 1` on MTP layers) stores MTP row `mpos` at logical slot `mpos + 1` so completed 64-token prefix pages stay immutable across target and draft branches.
+O(1) fixed per-slot state unlocks `8` default concurrent streams on 128 GB UMA hosts (`4` on 96 GB hosts, `2` on smaller hosts) with automatic step-down when available memory admits fewer streams.
+`Glm5NextHostServe` exposes `kv_pool_status` (`ready.kv_pool: true`) so `GET /v1/crucible/kv-pool` serves `schema_version: 1` telemetry with `model: "glm-5.3-flash"` and `psi_some_avg10: null` when PSI data is absent.
+
 ## Verification
 
 Phase 2A, Phase 2B, and Phase 2C pass CPU unit tests (normal and AddressSanitizer plus UndefinedBehaviorSanitizer builds), the full Rust test and Clippy suite, the switch ratchet (`SWITCH_CEILING = 68`), and live GPU silicon gates:
@@ -358,7 +393,6 @@ Phase 2A, Phase 2B, and Phase 2C pass CPU unit tests (normal and AddressSanitize
   - `nemochonk_unified_kv_gpu` passes all 6 suites: `C=1..16` concurrency soak (`16/16` streams bitwise-exact vs `C=1`), async SSD spill with SHA-256 reload parity, thermal O(1) drop at `>= 73.0 C`, strict FIFO admission under an 8-page pool, live runtime abliteration mixed-batch parity with `AblatedTenant` isolation, dynamic GPU segment expand/shrink (`1 -> 4 -> 1` segments, `16/16` tokens bitwise-exact after active-page relocation + `hipFree`), live GPU LIFO pause and resume (`8/8` tokens bitwise-exact), and single-session hard ceiling (`finish_reason: "length"`, `pool_limit: true`).
   - Live `crucible serve` HTTP verification: omitted `--streams` starts with `8` streams and `2` initial segments (`0.79 GiB`); non-local `Host` returns HTTP `403`; concurrent 3-stream shared-prefix SSE probe reports live `active_streams=3`, `pages_active=9`, `pages_shared=3`, `dedup_saved_tokens=384`, `prefix_page_hits=9`, `hit_rate=0.5625`, and NVMe Sensor 2 peak `48.9 C`.
   - A/B/B/A decode throughput vs Phase 2B (`2116724`, 8-stream server, 256 generated tokens, 6 timed runs per arm, exact `T=0` output parity): `T=0` measures `66.94` vs `66.94` tok/s (`-0.01%` delta); `T=1` measures `71.04` vs `71.04` tok/s (`+0.01%` delta); NVMe Sensor 2 peak `55.9 C`. Single-stream paged `nemochonk_unified_kv_gpu` measures `90.05` tok/s (`T=0 spec=5`) and `89.48` tok/s (`T=1 spec=3`).
-
 Phase 3A (Qwen4 and Flash-Next) passes CPU unit tests (normal and AddressSanitizer plus UndefinedBehaviorSanitizer builds), the full Rust test and Clippy suite, the switch ratchet (`SWITCH_CEILING = 68`), hygiene and secret scans, and live GPU silicon gates on gfx1151 (128 GB UMA host):
 
 - [qwen4_unified_kv_test.cpp](../tests/qwen4_unified_kv_test.cpp) (7/7 suites, ASan+UBSan clean): exact FP16-default byte math across `qwen4_moe`, `qwen4_exp`, and `qwen4_dense`, dynamic segment expand/shrink/relocation and OOM rollback, content-addressed 64-token prefix sharing with O(1) recurrent checkpoint restore and abliteration/bypass isolation, thermal-safe async SSD spill and SHA-256 reload with `73.0 C` fail-closed drop, LIFO pause and single-session `pool_limit` with speculative overflow promotion, `schema_version: 1` `KvPoolStatusJson` sanitization, and end-to-end `BatchSession` plus `BatchCommandLoop` integration including interleaved prefill LIFO abort.
@@ -375,3 +409,14 @@ Phase 3A (Qwen4 and Flash-Next) passes CPU unit tests (normal and AddressSanitiz
   - A/B/B/A decode throughput vs `v0.48.1` baseline (`128` generated tokens per stream): `C=1` `95.44` vs `97.07` tok/s (`-1.67%` delta); `C=4` `257.59` vs `262.25` tok/s (`-1.78%` delta), within the `< 2%` gate.
   - Flash-Next (`qwen4_exp`, `Qwen3.8-Flash-Next-exl3-3.05bpw_h5_ng5`, `libcrucible_flashnext.so`, 12 QSA layers): `316` kernels total with `0` spills across all QSA, paged KV, prefill, decode, relocation, and serialization kernels; `0.000000 nats` KLD and `100%` exact output parity (`T=0` and sampled `T=0.8`, `seed=42`) vs `v0.48.1`; live `GET /v1/crucible/kv-pool` reports `page_bytes = 1,622,016` (`FP16` default), `segment_bytes = 415,236,096`, `pages_per_segment = 256`.
   - NVMe Sensor 2 peak across all live GPU silicon gates: `34.9 C` on Qwen4 and `44.9 C` on Flash-Next (below `73.0 C` limit).
+
+Phase 3C GLM-5.3-Flash CPU, sanitizer, Rust, and live GPU silicon gates (as of `feat/unified-kv-glm5next` on gfx1151, 128 GB UMA host):
+
+- [test_glm5next_unified_kv.cc](../tests/glm5next/test_glm5next_unified_kv.cc) (7 suites, normal plus ASan+UBSan clean) and all 11 GLM-5.3-Flash plus `kv_page_pool_test` CPU CTests (including `glm5next_plugin_abi_test`) pass: exact Flash byte math (`441,344 B/page`, `225,968,128 B/segment`, `81,391,616 B` KDA checkpoint), dynamic expand with non-fatal OOM rollback and shrink relocation, prefix sharing with tenant isolation, async SSD spill/reload and `73.0 C` thermal drop, LIFO pause/resume and single-session `pool_limit: true`, `written_tokens` canonicalization guard, exact 64-token-multiple prompt cap (`prompt.size() - 1`), cumulative batch capacity reservation, and speculative verification capacity clamping.
+- Rust `cargo test --lib` (`982` tests: `52` `crucible-chat` plus `930` `crucible-server`) and `cargo clippy --all-targets -- -D warnings` pass.
+- Register spill audit (`tools/kernel_regs.py check-spills` on `libcrucible_glm5next.so`): `261` kernels checked, `0` kernels with scratch or spills.
+- Full-vocab KLD parity (flat contiguous baseline vs multi-segment paged layout across 16 steps): `2,478,080` logits checked, `max_abs = 0.00000000`, `max_kld = 0.00000000` nats.
+- `crucible_plugin_v1` token parity vs `v0.49.0` (`6ba3a52`): `32/32` tokens bitwise exact across `T=0 spec=0`, `T=0 spec=3`, and `T=0.7 seed=42 spec=3` (both within a page and crossing `pos=64`).
+- Live 6-suite GPU silicon verification on `GLM-5.3-Flash-EXL3-91GB`: dynamic GPU segment expand (`1 -> 4 -> 2` segments, `expands=3`, `shrinks=2`) with active-page relocation and `hipFree` (`16/16` tokens and logits bitwise exact), `C=8` concurrent `spec=3` soak (`8/8` streams `16/16` tokens bitwise exact, `active_shared_pages=2`, `dedup_saved_tokens=384`), async SSD spill and SHA-256 reload (tokens and logits bitwise exact, including idle-shrink `.kvp` plus `.gdp` reload), live LIFO pause and resume (`8/8` tokens bitwise exact), single-session ceiling (`finish_reason: "length"`, `pool_limit: true`), and sampled `C=4` (`T=0.7 seed=42 spec=3`, `4/4` streams bitwise exact).
+- Live `crucible serve` HTTP verification: omitted `--streams` starts with `8` streams and `2` initial segments (`431.00 MiB`, `max_segments=59`); concurrent `C=4` shared-prefix soak polls `GET /v1/crucible/kv-pool` (`schema_version: 1`, `model: "glm-5.3-flash"`, `peak_active=4`, `peak_shared_pages=1`, `peak_dedup_tokens=192`, `prefix_hits=6`, `hit_rate=0.3000`).
+- A/B/B/A decode throughput vs `v0.49.0` (`--streams 4`, 256 generated tokens, 3 runs per arm across A1/B1/B2/A2, exact 256-token `T=0` output parity): `T=0` measures `29.06` vs `29.10` tok/s (`-0.14%` delta); `T=0.7` measures `28.51` vs `28.45` tok/s (`+0.20%` delta); NVMe Sensor 2 peak `60.9 C` (`< 73.0 C`).

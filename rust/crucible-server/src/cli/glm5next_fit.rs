@@ -88,6 +88,71 @@ pub fn slot_with_widths(c: &Glm5NextConfig, ctx: i64, draft_kv: bool, state: u64
     u64::try_from(bytes).unwrap_or(u64::MAX)
 }
 
+pub const KV_PAGE_TOKENS: u64 = 64;
+pub const KV_PAGES_PER_SEGMENT: u64 = 512;
+pub const KV_MIN_SEGMENTS: u64 = 2;
+
+/// O(1) fixed per-slot device state (KDA BF16 recurrent state + conv + MLA/MTP rolling tails + last_hidden).
+/// Mirrors `engine/model/glm5next/kv_pool_layout.h::ComputeGlm5NextPagedKvGeometry().fixed_slot_bytes` byte-for-byte.
+pub fn fixed_slot_bytes(c: &Glm5NextConfig) -> u64 {
+    let pool = c.index_kpool.max(1) as u128;
+    let d = c.index_head_dim as u128;
+    let mla = c.num_mla_layers as u128;
+    let draft = c.num_nextn_predict_layers as u128;
+    let indices = if c.index_share_for_mtp_iteration && mla > 0 { mla } else { mla + draft };
+    let bytes = kda(c, 2) + indices * (2 * align(pool * d * 4)) + align(c.hidden_size as u128 * 4);
+    u64::try_from(bytes).unwrap_or(u64::MAX)
+}
+
+/// Exact payload bytes of one 64-token unified paged KV page across all MLA and MTP layers.
+/// Mirrors `engine/model/glm5next/kv_pool_layout.h::ComputeGlm5NextPagedKvGeometry().page_payload_bytes` byte-for-byte.
+pub fn page_payload_bytes(c: &Glm5NextConfig) -> u64 {
+    let pt = KV_PAGE_TOKENS as u128;
+    let pool = c.index_kpool.max(1) as u128;
+    let kp_blks = pt.div_ceil(pool);
+    let kv = c.kv_lora_rank as u128;
+    let d = c.index_head_dim as u128;
+    let mla = c.num_mla_layers as u128;
+    let draft = c.num_nextn_predict_layers as u128;
+    let mla_b = mla * (pt * kv + pt * 4 + kp_blks * d * 2);
+    let mtp_kp = if c.index_share_for_mtp_iteration && mla > 0 { 0 } else { kp_blks * d * 2 };
+    let mtp_b = draft * (pt * kv + pt * 4 + mtp_kp);
+    u64::try_from(mla_b + mtp_b).unwrap_or(u64::MAX)
+}
+
+/// Exact 256-byte-aligned allocation bytes for one dynamic GPU KV segment of `pages_per_segment` pages.
+/// Mirrors `engine/model/glm5next/kv_pool_layout.h::Glm5NextPagedKvGeometry::SegmentAllocBytes` byte-for-byte.
+pub fn segment_alloc_bytes(c: &Glm5NextConfig, pages_per_segment: u64) -> u64 {
+    let pps = pages_per_segment as u128;
+    let pt = KV_PAGE_TOKENS as u128;
+    let pool = c.index_kpool.max(1) as u128;
+    let kp_blks = pt.div_ceil(pool);
+    let kv = c.kv_lora_rank as u128;
+    let d = c.index_head_dim as u128;
+    let mla = c.num_mla_layers as u128;
+    let draft = c.num_nextn_predict_layers as u128;
+    let mla_b = mla * (align(pps * pt * kv) + align(pps * pt * 4) + align(pps * kp_blks * d * 2));
+    let mtp_kp = if c.index_share_for_mtp_iteration && mla > 0 { 0 } else { align(pps * kp_blks * d * 2) };
+    let mtp_b = draft * (align(pps * pt * kv) + align(pps * pt * 4) + mtp_kp);
+    u64::try_from(mla_b + mtp_b).unwrap_or(u64::MAX)
+}
+
+/// Unified dynamic paged KV pool admission footprint: O(1) fixed per-slot state across `streams`,
+/// per-slot speculative overflow pages plus one staging page, and the minimum pooled segment floor
+/// required so at least one full `full_ctx` sequence fits.
+pub fn pooled_kv_and_slots_bytes(c: &Glm5NextConfig, streams: i64, full_ctx: i64) -> u64 {
+    if streams <= 0 || full_ctx <= 0 {
+        return 0;
+    }
+    let s = streams as u128;
+    let fixed = s * fixed_slot_bytes(c) as u128;
+    let overflow_and_stage = (s + 1) * page_payload_bytes(c) as u128;
+    let min_pages = (full_ctx as u64).div_ceil(KV_PAGE_TOKENS);
+    let min_segs = min_pages.div_ceil(KV_PAGES_PER_SEGMENT).max(KV_MIN_SEGMENTS) as u128;
+    let pool_floor = min_segs * segment_alloc_bytes(c, KV_PAGES_PER_SEGMENT) as u128;
+    u64::try_from(fixed + overflow_and_stage + pool_floor).unwrap_or(u64::MAX)
+}
+
 pub fn slot(c: &Glm5NextConfig, ctx: i64) -> u64 {
     use super::memory_fit::{
         GLM5NEXT_INDEXER_KEY_ELEM_BYTES, GLM5NEXT_KDA_STATE_ELEM_BYTES, GLM5NEXT_MLA_KV_ELEM_BYTES,
@@ -287,8 +352,7 @@ mod tests {
                         glm5next_layout_fits_uma(budget, 141, 37, &cfg, 4 - short, 262_144, short, 65_537, 1, run)
                     };
                     let need = overhead
-                        + (4 - short) as u64 * slot_bytes
-                        + short as u64 * slot(&cfg, 65_537)
+                        + pooled_kv_and_slots_bytes(&cfg, 4, 262_144)
                         + (1 << 20)
                         + 178;
                     assert_eq!(fit(need - 1), Err(need));
@@ -296,6 +360,14 @@ mod tests {
                 }
             }
         }
+        // Verify exact Phase 3C paged KV constants match engine/model/glm5next/kv_pool_layout.h.
+        assert_eq!(fixed_slot_bytes(&cfg), 81_391_616);
+        assert_eq!(page_payload_bytes(&cfg), 441_344);
+        assert_eq!(segment_alloc_bytes(&cfg, KV_PAGES_PER_SEGMENT), 225_968_128);
+        assert_eq!(
+            pooled_kv_and_slots_bytes(&cfg, 8, 262_144),
+            8 * 81_391_616 + 9 * 441_344 + 8 * 225_968_128
+        );
     }
 
     #[test]

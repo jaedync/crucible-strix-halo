@@ -1330,7 +1330,7 @@ inline Glm5NextServeCommand ParseGlm5NextBatchCommand(std::string_view line, int
     if (fields != std::set<std::string>{"op", "request_id"} || cmd.request_id == 0) {
       throw std::runtime_error(cmd.op + " requires a positive request_id");
     }
-  } else if (cmd.op == "ping" || cmd.op == "shutdown") {
+  } else if (cmd.op == "ping" || cmd.op == "shutdown" || cmd.op == "kv_pool_status") {
     if (fields.size() != 1) throw std::runtime_error(cmd.op + " takes no extra fields");
   } else {
     throw std::runtime_error("glm5next serve: unsupported batch op \"" + cmd.op + "\"");
@@ -1350,6 +1350,11 @@ inline std::string FormatGlm5NextBatchEventJson(const Event& ev, int slot_contex
   if (ev.kind == CRUCIBLE_EVENT_TOKEN) {
     return "{\"event\":\"token\",\"request_id\":" + std::to_string(id) +
            ",\"slot_generation\":" + std::to_string(gen) + ",\"id\":" + std::to_string(ev.token) + "}";
+  }
+  if (ev.kind == kEventPaused) {
+    return "{\"event\":\"paused\",\"request_id\":" + std::to_string(id) +
+           ",\"slot_generation\":" + std::to_string(gen) + ",\"reason\":" +
+           JsonQuote(ev.message.empty() ? std::string("kv_pool_lifo") : ev.message) + "}";
   }
   if (ev.kind == CRUCIBLE_EVENT_DONE) {
     const unsigned long long pt = static_cast<unsigned long long>(ev.prompt_tokens);
@@ -1372,7 +1377,9 @@ inline std::string FormatGlm5NextBatchEventJson(const Event& ev, int slot_contex
     out += std::to_string(ct);
     out += ",\"finish_reason\":\"";
     out += (ev.stopped ? "stop" : "length");
-    out += "\",\"prefill_seconds\":";
+    out += "\"";
+    if (ev.pool_limit) out += ",\"pool_limit\":true";
+    out += ",\"prefill_seconds\":";
     out += pf_s;
     out += ",\"decode_seconds\":";
     out += dc_s;
@@ -1468,19 +1475,24 @@ class Glm5NextHostServe final : public ServeBackend {
       } else if (a == "--cache-idle-minutes") {
         sc.cache_idle_minutes = ParseStrictIntArg(need_val("--cache-idle-minutes"), 1, 10080, "--cache-idle-minutes");
       } else if (a == "--state-disk-gib") {
-        (void)ParseStrictIntArg(need_val("--state-disk-gib"), 1, 65536, "--state-disk-gib");
+        sc.state_disk_gib = ParseStrictIntArg(need_val("--state-disk-gib"), 1, 65536, "--state-disk-gib");
       } else if (a == "--state-disk-write-gib-per-day") {
-        (void)ParseStrictIntArg(need_val("--state-disk-write-gib-per-day"), 0, 65536, "--state-disk-write-gib-per-day");
+        sc.state_disk_write_gib_per_day =
+            ParseStrictIntArg(need_val("--state-disk-write-gib-per-day"), 0, 65536, "--state-disk-write-gib-per-day");
       } else if (a == "--state-disk-write-delay-ms") {
-        (void)ParseStrictIntArg(need_val("--state-disk-write-delay-ms"), 0, 60000, "--state-disk-write-delay-ms");
+        sc.state_disk_write_delay_ms =
+            ParseStrictIntArg(need_val("--state-disk-write-delay-ms"), 0, 60000, "--state-disk-write-delay-ms");
       } else if (a == "--mtp-window") {
         mtp_window = ParseStrictIntArg(need_val("--mtp-window"), 0, kGlm5NextMaxMtpWindow, "--mtp-window");
       } else if (a == "--conversation-cache-mib") {
         sc.cache_mib = ParseStrictIntArg(need_val("--conversation-cache-mib"), 0, 131072, "--conversation-cache-mib");
       } else if (a == "--host-reserve-mib") {
         sc.host_reserve_mib = ParseStrictIntArg(need_val("--host-reserve-mib"), 1024, 131072, "--host-reserve-mib");
-      } else if (a == "--state-dir" || a == "--fit") {
-        (void)need_val(a.c_str());
+      } else if (a == "--state-dir") {
+        sc.state_dir = std::string(need_val("--state-dir"));
+      } else if (a == "--fit") {
+        const std::string_view v = need_val("--fit");
+        sc.fit = (v == "1" || v == "true" || v == "on" || v == "auto");
       } else if (a == "--no-mtp") {
         mtp_window = 0;
       } else if (a == "--batched") {
@@ -1507,6 +1519,8 @@ class Glm5NextHostServe final : public ServeBackend {
     lc.context = ctx;
     lc.prefill_rows = prefill_rows;
     lc.mtp_window = mtp_window;
+    lc.host_reserve_mib = sc.host_reserve_mib;
+    lc.vision = vision_enabled_;
     try {
       engine_ = factory ? factory(lc) : std::make_unique<Glm5NextHostEngine>(lc);
       info_ = engine_->Info();
@@ -1529,6 +1543,7 @@ class Glm5NextHostServe final : public ServeBackend {
 
     const auto slot_bytes = crucible::glm5next::PlanGlm5NextSlotBytes(cfg_, info_.context).TotalBytes();
     const bool ready_vision = cfg_.has_vision && vision_enabled_;
+    const bool ready_kv_pool = session_ && !session_->KvPoolStatusJson().empty();
     const std::string ready =
         std::string(R"({"event":"ready","protocol":"batch-v1","family":"glm5next","vocab":)") +
         std::to_string(info_.vocab) + R"(,"context":)" + std::to_string(info_.context) + R"(,"eos":)" +
@@ -1539,6 +1554,7 @@ class Glm5NextHostServe final : public ServeBackend {
         R"(,"output_sampling":1,"tool_sampling":1,"think_moe_top_k_max":)" +
         std::to_string(crucible::glm5next::Glm5NextMaxThinkingTopK(cfg_.geom)) +
         (info_.ablate_request ? R"(,"ablate_request":1)" : "") +
+        (ready_kv_pool ? R"(,"kv_pool":true)" : "") +
         R"(,"ping":true,"cache_tail":false,"prefill_interleave":false,"line_bytes":)" + std::to_string(kGlm5NextServeLineBytes) +
         R"(,"model":{"arch":"glm5_next","vocab":)" + std::to_string(info_.vocab) + R"(,"eos":)" +
         std::to_string(info_.eos) + R"(,"layers":)" + std::to_string(info_.layers) + R"(,"hidden":)" +
@@ -1559,6 +1575,18 @@ class Glm5NextHostServe final : public ServeBackend {
       Glm5NextServeCommand cmd = ParseGlm5NextBatchCommand(line, info_.vocab, info_.layers);
       op = cmd.op;
       if (op == "ping") {
+        if (session_) session_->TickMaintenance();
+        Emit(FormatGlm5NextBatchEndJson(op, std::nullopt, SteadyNowSeconds() - start_s));
+        return std::nullopt;
+      }
+      if (op == "kv_pool_status") {
+        if (session_) session_->TickMaintenance();
+        const std::string status = session_ ? session_->KvPoolStatusJson() : std::string{};
+        if (!status.empty()) {
+          Emit(R"({"event":"kv_pool","data":)" + status + "}");
+        } else {
+          Emit(R"({"event":"kv_pool","data":{"object":"crucible.kv_pool","schema_version":1,"supported":false}})");
+        }
         Emit(FormatGlm5NextBatchEndJson(op, std::nullopt, SteadyNowSeconds() - start_s));
         return std::nullopt;
       }
@@ -1633,7 +1661,7 @@ class Glm5NextHostServe final : public ServeBackend {
           slot_ctx = it->second.slot_ctx;
         }
         Emit(FormatGlm5NextBatchEventJson(ev, slot_ctx));
-        if (ev.kind == CRUCIBLE_EVENT_DONE || ev.kind == CRUCIBLE_EVENT_ERROR) {
+        if (ev.kind == CRUCIBLE_EVENT_DONE || ev.kind == CRUCIBLE_EVENT_ERROR || ev.kind == kEventPaused) {
           ReleaseSlot(ev.request_id);
         }
       }

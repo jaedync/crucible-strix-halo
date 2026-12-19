@@ -211,6 +211,12 @@ target_link_libraries(glm5next_stream_loader_test PRIVATE crucible_host Threads:
 target_compile_options(glm5next_stream_loader_test PRIVATE -O2 -UNDEBUG)
 add_test(NAME glm5next_stream_loader_test COMMAND glm5next_stream_loader_test)
 
+add_executable(glm5next_unified_kv_test tests/glm5next/test_glm5next_unified_kv.cc)
+target_include_directories(glm5next_unified_kv_test PRIVATE "${CMAKE_SOURCE_DIR}")
+target_link_libraries(glm5next_unified_kv_test PRIVATE crucible_host Threads::Threads)
+target_compile_options(glm5next_unified_kv_test PRIVATE -O2 -UNDEBUG)
+add_test(NAME glm5next_unified_kv_test COMMAND glm5next_unified_kv_test)
+
 # DeepSeek-V4.1-Flash (deepseek_v41) pure-host C++20 unit tests and synthetic parity driver.
 add_executable(deepseekv41_config_arena_test tests/deepseekv41/test_deepseekv41_config_arena.cc)
 target_include_directories(deepseekv41_config_arena_test PRIVATE "${CMAKE_SOURCE_DIR}")

@@ -8,6 +8,7 @@
 #include "../../layers/numerics.h"
 #include "arena_plan.h"
 #include "config.h"
+#include "kv_pool_layout.h"
 #include "prefix_snapshot.h"
 
 #include <hip/hip_fp16.h>
@@ -17,6 +18,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <span>
 #include <stdexcept>
 #include <vector>
 
@@ -83,8 +85,255 @@ struct Glm5NextPinnedBuffer {
   }
 };
 
+// Dynamic chunked paged GPU KV slab shared by all concurrent GLM-5.3-Flash slots.
+// Owns:
+//  - Fixed-address device segment pointer table (`dev_tables`) so captured hipGraphs stay valid across expand/shrink.
+//  - Dynamically allocated segments `0..max_segments-1` (allocated non-fatally on demand, freed only after device sync).
+//  - Dedicated overflow segment at slot `kGlm5NextKvOverflowSeg` (`256`) with `max_slots` pages for speculative rollback.
+//  - One-page GPU staging buffer (`geom.page_payload_bytes`) for async SSD spill/reload serialization.
+struct Glm5NextUnifiedKvSlab {
+  Glm5NextConfig cfg;
+  Glm5NextPagedKvGeometry geom;
+  int pages_per_segment = kGlm5NextKvDefaultPagesPerSegment;
+  int max_segments = 0;
+  int max_slots = 1;
+  int num_mla = 0;
+  int num_mtp = 0;
+  bool has_mtp_kpool = false;
+  int kpool_blocks_per_page = 0;
+  std::vector<int> mla_layers;
+  std::vector<int> layer_to_mla_idx;
+
+  Glm5NextKvSegTables host_tables{};
+  Glm5NextKvSegTables* dev_tables = nullptr;
+  std::vector<uint8_t*> segment_bases;
+  uint8_t* overflow_base = nullptr;
+  size_t overflow_bytes = 0;
+  uint8_t* stage_page_dev = nullptr;
+  size_t segment_alloc_bytes = 0;
+
+  struct SegmentOffsets {
+    std::vector<size_t> mla_fp8;
+    std::vector<size_t> mla_scale;
+    std::vector<size_t> mla_kpool;
+    std::vector<size_t> mtp_fp8;
+    std::vector<size_t> mtp_scale;
+    std::vector<size_t> mtp_kpool;
+    size_t total_bytes = 0;
+  };
+
+  SegmentOffsets ComputeSegmentOffsets(int npages) const {
+    SegmentOffsets o;
+    o.mla_fp8.assign(static_cast<size_t>(num_mla), 0);
+    o.mla_scale.assign(static_cast<size_t>(num_mla), 0);
+    o.mla_kpool.assign(static_cast<size_t>(num_mla), 0);
+    o.mtp_fp8.assign(static_cast<size_t>(num_mtp), 0);
+    o.mtp_scale.assign(static_cast<size_t>(num_mtp), 0);
+    o.mtp_kpool.assign(static_cast<size_t>(num_mtp), 0);
+
+    const auto& g = cfg.geom;
+    const size_t toks = CheckedMulBytes(static_cast<size_t>(npages), static_cast<size_t>(kGlm5NextKvPageTokens));
+    const size_t fp8_b = CheckedMulBytes(toks, static_cast<size_t>(g.kv_lora_rank));
+    const size_t sc_b = CheckedMulBytes(toks, sizeof(float));
+    const size_t kp_blks = CheckedMulBytes(static_cast<size_t>(npages), static_cast<size_t>(kpool_blocks_per_page));
+    const size_t kp_b = CheckedMul3(kp_blks, static_cast<size_t>(g.index_head_dim), sizeof(uint16_t));
+
+    size_t off = 0;
+    auto bump = [&](size_t bytes) -> size_t {
+      const size_t cur = off;
+      off = CheckedAddBytes(off, Align256(bytes));
+      return cur;
+    };
+    for (int l = 0; l < num_mla; ++l) {
+      o.mla_fp8[static_cast<size_t>(l)] = bump(fp8_b);
+      o.mla_scale[static_cast<size_t>(l)] = bump(sc_b);
+      if (kp_b > 0) o.mla_kpool[static_cast<size_t>(l)] = bump(kp_b);
+    }
+    for (int m = 0; m < num_mtp; ++m) {
+      o.mtp_fp8[static_cast<size_t>(m)] = bump(fp8_b);
+      o.mtp_scale[static_cast<size_t>(m)] = bump(sc_b);
+      if (has_mtp_kpool && kp_b > 0) o.mtp_kpool[static_cast<size_t>(m)] = bump(kp_b);
+    }
+    o.total_bytes = off;
+    return o;
+  }
+
+  Glm5NextUnifiedKvSlab() = default;
+  Glm5NextUnifiedKvSlab(const Glm5NextConfig& c, int pps, int max_segs, int slots)
+      : cfg(c),
+        geom(ComputeGlm5NextPagedKvGeometry(c)),
+        pages_per_segment(pps),
+        max_segments(max_segs),
+        max_slots(std::max(1, slots)) {
+    if (pages_per_segment <= 0 || static_cast<uint32_t>(pages_per_segment) > kGlm5NextKvMaxPagesPerSeg) {
+      throw std::invalid_argument("glm5_next kv slab: pages_per_segment out of range");
+    }
+    if (max_segments <= 0 || static_cast<uint32_t>(max_segments) > kGlm5NextKvMaxSegments) {
+      throw std::invalid_argument("glm5_next kv slab: max_segments out of range");
+    }
+    const auto& g = cfg.geom;
+    layer_to_mla_idx.assign(static_cast<size_t>(g.num_hidden_layers), -1);
+    for (int l = 0; l < g.num_hidden_layers; ++l) {
+      if (cfg.layer_types[static_cast<size_t>(l)] == LayerKind::kMlaDsa) {
+        layer_to_mla_idx[static_cast<size_t>(l)] = static_cast<int>(mla_layers.size());
+        mla_layers.push_back(l);
+      }
+    }
+    num_mla = static_cast<int>(mla_layers.size());
+    num_mtp = g.num_nextn_predict_layers;
+    if (num_mla > kGlm5NextKvMaxMlaLayers || num_mtp > kGlm5NextKvMaxMtpLayers) {
+      throw std::invalid_argument("glm5_next kv slab: layer count exceeds fixed segment table capacity");
+    }
+    has_mtp_kpool = !g.index_share_for_mtp_iteration && num_mtp > 0;
+    kpool_blocks_per_page = geom.blocks_per_page;
+    host_tables.num_mla = num_mla;
+    host_tables.num_mtp = num_mtp;
+    host_tables.kv_lora_rank = g.kv_lora_rank;
+    host_tables.index_head_dim = g.index_head_dim;
+    host_tables.index_kpool = g.index_kpool;
+    host_tables.blocks_per_page = kpool_blocks_per_page;
+    host_tables.share_mtp_idx = has_mtp_kpool ? 0 : 1;
+    segment_bases.assign(static_cast<size_t>(max_segments), nullptr);
+
+    const SegmentOffsets seg_off = ComputeSegmentOffsets(pages_per_segment);
+    segment_alloc_bytes = seg_off.total_bytes;
+
+    const SegmentOffsets ovf_off = ComputeSegmentOffsets(max_slots);
+    overflow_bytes = ovf_off.total_bytes;
+
+    try {
+      HIP_OK(hipMalloc(&dev_tables, sizeof(Glm5NextKvSegTables)));
+      HIP_OK(hipMemset(dev_tables, 0, sizeof(Glm5NextKvSegTables)));
+
+      HIP_OK(hipMalloc(&overflow_base, overflow_bytes));
+      HIP_OK(hipMemset(overflow_base, 0, overflow_bytes));
+
+      HIP_OK(hipMalloc(&stage_page_dev, geom.page_payload_bytes));
+      HIP_OK(hipMemset(stage_page_dev, 0, geom.page_payload_bytes));
+
+      BindSlotPointers(kGlm5NextKvOverflowSeg, overflow_base, ovf_off);
+      HIP_OK(hipMemcpy(dev_tables, &host_tables, sizeof(Glm5NextKvSegTables), hipMemcpyHostToDevice));
+    } catch (...) {
+      Release();
+      throw;
+    }
+  }
+
+  ~Glm5NextUnifiedKvSlab() { Release(); }
+  Glm5NextUnifiedKvSlab(const Glm5NextUnifiedKvSlab&) = delete;
+  Glm5NextUnifiedKvSlab& operator=(const Glm5NextUnifiedKvSlab&) = delete;
+
+  void BindSlotPointers(int slot, uint8_t* ptr, const SegmentOffsets& o) noexcept {
+    for (int l = 0; l < num_mla; ++l) {
+      host_tables.mla_fp8[l][slot] = ptr ? (ptr + o.mla_fp8[static_cast<size_t>(l)]) : nullptr;
+      host_tables.mla_scale[l][slot] =
+          ptr ? reinterpret_cast<float*>(ptr + o.mla_scale[static_cast<size_t>(l)]) : nullptr;
+      host_tables.mla_kpool[l][slot] =
+          (ptr && kpool_blocks_per_page > 0)
+              ? reinterpret_cast<uint16_t*>(ptr + o.mla_kpool[static_cast<size_t>(l)])
+              : nullptr;
+    }
+    for (int m = 0; m < num_mtp; ++m) {
+      host_tables.mtp_fp8[m][slot] = ptr ? (ptr + o.mtp_fp8[static_cast<size_t>(m)]) : nullptr;
+      host_tables.mtp_scale[m][slot] =
+          ptr ? reinterpret_cast<float*>(ptr + o.mtp_scale[static_cast<size_t>(m)]) : nullptr;
+      host_tables.mtp_kpool[m][slot] =
+          (ptr && has_mtp_kpool && kpool_blocks_per_page > 0)
+              ? reinterpret_cast<uint16_t*>(ptr + o.mtp_kpool[static_cast<size_t>(m)])
+              : nullptr;
+    }
+  }
+
+  // Non-fatal segment allocation: leaves host_tables and dev_tables untouched on hipMalloc failure.
+  bool TryAllocateSegment(int seg_id) noexcept {
+    if (seg_id < 0 || seg_id >= max_segments) return false;
+    if (segment_bases[static_cast<size_t>(seg_id)] != nullptr) return true;
+    uint8_t* ptr = nullptr;
+    if (hipMalloc(&ptr, segment_alloc_bytes) != hipSuccess || !ptr) {
+      (void)hipGetLastError();
+      return false;
+    }
+    if (hipMemset(ptr, 0, segment_alloc_bytes) != hipSuccess) {
+      (void)hipGetLastError();
+      (void)hipFree(ptr);
+      return false;
+    }
+    const SegmentOffsets o = ComputeSegmentOffsets(pages_per_segment);
+    BindSlotPointers(seg_id, ptr, o);
+    if (hipMemcpy(dev_tables, &host_tables, sizeof(Glm5NextKvSegTables), hipMemcpyHostToDevice) != hipSuccess) {
+      (void)hipGetLastError();
+      BindSlotPointers(seg_id, nullptr, o);
+      (void)hipFree(ptr);
+      return false;
+    }
+    segment_bases[static_cast<size_t>(seg_id)] = ptr;
+    return true;
+  }
+
+  // Synchronizes all device work before clearing segment slot pointers and calling hipFree.
+  void FreeSegment(int seg_id) {
+    if (seg_id < 0 || seg_id >= max_segments) return;
+    uint8_t* ptr = segment_bases[static_cast<size_t>(seg_id)];
+    if (!ptr) return;
+    HIP_OK(hipDeviceSynchronize());
+    const SegmentOffsets o = ComputeSegmentOffsets(pages_per_segment);
+    BindSlotPointers(seg_id, nullptr, o);
+    HIP_OK(hipMemcpy(dev_tables, &host_tables, sizeof(Glm5NextKvSegTables), hipMemcpyHostToDevice));
+    HIP_OK(hipFree(ptr));
+    segment_bases[static_cast<size_t>(seg_id)] = nullptr;
+  }
+
+  uint16_t* HostResolveMlaKpoolBlockPtr(int mla_idx, int32_t gpu_pid, int blk_in_page) const noexcept {
+    if (mla_idx < 0 || mla_idx >= num_mla || kpool_blocks_per_page <= 0) return nullptr;
+    const uint32_t pid = static_cast<uint32_t>(gpu_pid);
+    const uint32_t seg = pid >> kGlm5NextKvSegShift;
+    const uint32_t loc = pid & kGlm5NextKvSegMask;
+    if (seg >= kGlm5NextKvTableSlots) return nullptr;
+    uint16_t* base = host_tables.mla_kpool[mla_idx][seg];
+    if (!base) return nullptr;
+    const size_t seg_blk =
+        static_cast<size_t>(loc) * static_cast<size_t>(kpool_blocks_per_page) + static_cast<size_t>(blk_in_page);
+    return base + seg_blk * static_cast<size_t>(cfg.geom.index_head_dim);
+  }
+
+  uint16_t* HostResolveMtpKpoolBlockPtr(int mtp_idx, int32_t gpu_pid, int blk_in_page) const noexcept {
+    if (!has_mtp_kpool || mtp_idx < 0 || mtp_idx >= num_mtp || kpool_blocks_per_page <= 0) return nullptr;
+    const uint32_t pid = static_cast<uint32_t>(gpu_pid);
+    const uint32_t seg = pid >> kGlm5NextKvSegShift;
+    const uint32_t loc = pid & kGlm5NextKvSegMask;
+    if (seg >= kGlm5NextKvTableSlots) return nullptr;
+    uint16_t* base = host_tables.mtp_kpool[mtp_idx][seg];
+    if (!base) return nullptr;
+    const size_t seg_blk =
+        static_cast<size_t>(loc) * static_cast<size_t>(kpool_blocks_per_page) + static_cast<size_t>(blk_in_page);
+    return base + seg_blk * static_cast<size_t>(cfg.geom.index_head_dim);
+  }
+
+  void Release() noexcept {
+    for (uint8_t*& p : segment_bases) {
+      if (p) {
+        (void)hipFree(p);
+        p = nullptr;
+      }
+    }
+    if (stage_page_dev) {
+      (void)hipFree(stage_page_dev);
+      stage_page_dev = nullptr;
+    }
+    if (overflow_base) {
+      (void)hipFree(overflow_base);
+      overflow_base = nullptr;
+    }
+    if (dev_tables) {
+      (void)hipFree(dev_tables);
+      dev_tables = nullptr;
+    }
+  }
+};
+
 // One contiguous GPU allocation holding all recurrent KDA + FP8 MLA/DSA states for one serving slot.
-// Exact size matches ComputeGlm5NextDeviceStateAllocBytes(cfg, max_ctx) <= PlanGlm5NextSlotBytes(cfg, max_ctx).
+// Contiguous mode allocates the full per-slot KV slab; paged mode allocates only O(1) KDA + DSA tail +
+// last_hidden + fixed d_page_ids and binds MLA/MTP KV/index storage to a shared Glm5NextUnifiedKvSlab.
 struct Glm5NextDeviceState {
   Glm5NextConfig cfg;
   int max_ctx = 0;
@@ -93,7 +342,14 @@ struct Glm5NextDeviceState {
   int last_mla_layer = -1;
   uint8_t* base = nullptr;
   size_t total_bytes = 0;
+  size_t fixed_checkpoint_bytes = 0;
   uint64_t state_uid = 0;
+
+  const Glm5NextUnifiedKvSlab* kv_slab = nullptr;
+  int kv_slot_index = -1;
+  int32_t* d_page_ids = nullptr;
+  int page_ids_cap = 0;
+  std::vector<int32_t> host_page_ids;
 
   std::vector<Glm5NextKdaSlotState> kda;
   std::vector<Glm5NextMlaSlotState> mla;
@@ -202,6 +458,111 @@ struct Glm5NextDeviceState {
     last_hidden = reinterpret_cast<float*>(base + last_h_off);
   }
 
+  // Paged constructor: allocates ONLY O(1) KDA recurrent/conv state + rolling DSA tails + last_hidden +
+  // fixed-address d_page_ids, binding MLA and MTP KV/index storage to the shared Glm5NextUnifiedKvSlab.
+  Glm5NextDeviceState(const Glm5NextConfig& c, int max_context, const Glm5NextUnifiedKvSlab* slab, int slot_index)
+      : cfg(c),
+        max_ctx(max_context),
+        pos(0),
+        state_uid(NextStateUid()),
+        kv_slab(slab),
+        kv_slot_index(slot_index) {
+    const auto& g = cfg.geom;
+    if (!g.IsValid() || max_ctx <= 0 || !kv_slab || slot_index < 0 || slot_index >= kv_slab->max_slots) {
+      throw std::invalid_argument("glm5_next paged state: invalid config, max_context, slab, or slot_index");
+    }
+    if (cfg.layer_types.size() != static_cast<size_t>(g.num_hidden_layers)) {
+      throw std::invalid_argument("glm5_next paged state: layer_types mismatch");
+    }
+    const size_t conv_bytes = CheckedMul3(static_cast<size_t>(std::max(0, g.kda_short_conv_kernel - 1)),
+                                          CheckedMulBytes(3u, static_cast<size_t>(g.KdaProjWidth())), sizeof(float));
+    const size_t kda_s_bytes = CheckedMul4(static_cast<size_t>(g.kda_num_heads), static_cast<size_t>(g.kda_head_dim),
+                                           static_cast<size_t>(g.kda_head_dim), sizeof(uint16_t));
+    const size_t tail_f32_bytes =
+        CheckedMul3(static_cast<size_t>(g.index_kpool), static_cast<size_t>(g.index_head_dim), sizeof(float));
+
+    size_t off = 0;
+    auto bump = [&](size_t b) -> size_t {
+      const size_t cur = off;
+      off = CheckedAddBytes(off, Align256(b));
+      return cur;
+    };
+
+    const size_t num_layers = static_cast<size_t>(g.num_hidden_layers);
+    const size_t num_mtp = static_cast<size_t>(g.num_nextn_predict_layers);
+    std::vector<size_t> kda_conv_off(num_layers, 0), kda_s_off(num_layers, 0);
+    std::vector<size_t> mla_tk_off(num_layers, 0), mla_tg_off(num_layers, 0);
+    std::vector<size_t> mtp_tk_off(num_mtp, 0), mtp_tg_off(num_mtp, 0);
+
+    for (size_t l = 0; l < num_layers; ++l) {
+      if (cfg.layer_types[l] == LayerKind::kLinearKda) {
+        kda_conv_off[l] = bump(conv_bytes);
+        kda_s_off[l] = bump(kda_s_bytes);
+      } else {
+        last_mla_layer = static_cast<int>(l);
+        mla_tk_off[l] = bump(tail_f32_bytes);
+        mla_tg_off[l] = bump(tail_f32_bytes);
+      }
+    }
+    const bool share_mtp_idx = g.index_share_for_mtp_iteration && (last_mla_layer >= 0);
+    for (size_t m = 0; m < num_mtp; ++m) {
+      if (!share_mtp_idx) {
+        mtp_tk_off[m] = bump(tail_f32_bytes);
+        mtp_tg_off[m] = bump(tail_f32_bytes);
+      }
+    }
+    const size_t last_h_off = bump(CheckedMulBytes(static_cast<size_t>(g.hidden_size), sizeof(float)));
+    fixed_checkpoint_bytes = off;
+
+    page_ids_cap = (max_ctx + kGlm5NextKvPageTokens - 1) / kGlm5NextKvPageTokens + 2;
+    const size_t page_ids_off = bump(static_cast<size_t>(page_ids_cap) * sizeof(int32_t));
+    total_bytes = off;
+
+    try {
+      HIP_OK(hipMalloc(&base, total_bytes));
+      HIP_OK(hipMemset(base, 0, total_bytes));
+    } catch (...) {
+      Release();
+      throw;
+    }
+
+    d_page_ids = reinterpret_cast<int32_t*>(base + page_ids_off);
+    const int32_t ovf_pid = Glm5NextOverflowGpuPageId(kv_slot_index);
+    host_page_ids.assign(static_cast<size_t>(page_ids_cap), ovf_pid);
+    HIP_OK(hipMemcpy(d_page_ids, host_page_ids.data(), host_page_ids.size() * sizeof(int32_t), hipMemcpyHostToDevice));
+
+    kda.resize(num_layers);
+    mla.resize(num_layers);
+    for (size_t l = 0; l < num_layers; ++l) {
+      if (cfg.layer_types[l] == LayerKind::kLinearKda) {
+        kda[l].conv_state = reinterpret_cast<float*>(base + kda_conv_off[l]);
+        kda[l].recurrent_state_bf16 = reinterpret_cast<uint16_t*>(base + kda_s_off[l]);
+      } else {
+        const int mla_idx = kv_slab->layer_to_mla_idx[l];
+        mla[l].idx_tail_k = reinterpret_cast<float*>(base + mla_tk_off[l]);
+        mla[l].idx_tail_gate = reinterpret_cast<float*>(base + mla_tg_off[l]);
+        mla[l].latent_kv_fp8_segs = kv_slab->dev_tables->mla_fp8[mla_idx];
+        mla[l].latent_kv_scale_segs = kv_slab->dev_tables->mla_scale[mla_idx];
+        mla[l].idx_kpool_bf16_segs = kv_slab->dev_tables->mla_kpool[mla_idx];
+        mla[l].page_ids = d_page_ids;
+        mla[l].pos_shift = 0;
+      }
+    }
+    mtp_mla.resize(num_mtp);
+    for (size_t m = 0; m < num_mtp; ++m) {
+      mtp_mla[m].latent_kv_fp8_segs = kv_slab->dev_tables->mtp_fp8[m];
+      mtp_mla[m].latent_kv_scale_segs = kv_slab->dev_tables->mtp_scale[m];
+      mtp_mla[m].page_ids = d_page_ids;
+      mtp_mla[m].pos_shift = 1;  // Shifted draft page alignment: row mpos lives at slot mpos + 1!
+      if (!share_mtp_idx) {
+        mtp_mla[m].idx_tail_k = reinterpret_cast<float*>(base + mtp_tk_off[m]);
+        mtp_mla[m].idx_tail_gate = reinterpret_cast<float*>(base + mtp_tg_off[m]);
+        mtp_mla[m].idx_kpool_bf16_segs = kv_slab->dev_tables->mtp_kpool[m];
+      }
+    }
+    last_hidden = reinterpret_cast<float*>(base + last_h_off);
+  }
+
   ~Glm5NextDeviceState() { Release(); }
   Glm5NextDeviceState(const Glm5NextDeviceState&) = delete;
   Glm5NextDeviceState& operator=(const Glm5NextDeviceState&) = delete;
@@ -213,14 +574,119 @@ struct Glm5NextDeviceState {
         last_mla_layer(o.last_mla_layer),
         base(o.base),
         total_bytes(o.total_bytes),
+        fixed_checkpoint_bytes(o.fixed_checkpoint_bytes),
         state_uid(o.state_uid),
+        kv_slab(o.kv_slab),
+        kv_slot_index(o.kv_slot_index),
+        d_page_ids(o.d_page_ids),
+        page_ids_cap(o.page_ids_cap),
+        host_page_ids(std::move(o.host_page_ids)),
         kda(std::move(o.kda)),
         mla(std::move(o.mla)),
         mtp_mla(std::move(o.mtp_mla)),
         last_hidden(o.last_hidden) {
     o.base = nullptr;
     o.total_bytes = 0;
+    o.fixed_checkpoint_bytes = 0;
+    o.kv_slab = nullptr;
+    o.d_page_ids = nullptr;
+    o.page_ids_cap = 0;
     o.last_hidden = nullptr;
+  }
+
+  bool IsPaged() const noexcept { return kv_slab != nullptr && d_page_ids != nullptr; }
+
+  void BindPages(std::span<const int32_t> pool_pages, hipStream_t stream = nullptr) {
+    if (!IsPaged()) return;
+    const int32_t ovf_pid = Glm5NextOverflowGpuPageId(kv_slot_index);
+    const size_t n_bind = std::min(pool_pages.size(), host_page_ids.size());
+    for (size_t i = 0; i < n_bind; ++i) {
+      host_page_ids[i] = EncodeGlm5NextGpuPageId(pool_pages[i], static_cast<uint32_t>(kv_slab->pages_per_segment));
+    }
+    for (size_t i = n_bind; i < host_page_ids.size(); ++i) {
+      host_page_ids[i] = ovf_pid;
+    }
+    if (stream == nullptr) {
+      HIP_OK(hipMemcpy(d_page_ids, host_page_ids.data(), host_page_ids.size() * sizeof(int32_t),
+                       hipMemcpyHostToDevice));
+    } else {
+      HIP_OK(hipMemcpyAsync(d_page_ids, host_page_ids.data(), host_page_ids.size() * sizeof(int32_t),
+                            hipMemcpyHostToDevice, stream));
+    }
+  }
+
+  uint16_t* ResolveMlaKpoolBlockPtr(size_t layer_idx, int blk) const noexcept {
+    if (layer_idx >= mla.size()) return nullptr;
+    if (!IsPaged()) {
+      return mla[layer_idx].idx_kpool_bf16 +
+             static_cast<size_t>(blk) * static_cast<size_t>(cfg.geom.index_head_dim);
+    }
+    const int bpp = kv_slab->kpool_blocks_per_page;
+    if (bpp <= 0 || host_page_ids.empty()) return nullptr;
+    const int page_idx = std::min(std::max(0, blk / bpp), static_cast<int>(host_page_ids.size()) - 1);
+    const int blk_in_page = blk % bpp;
+    const int mla_idx = kv_slab->layer_to_mla_idx[layer_idx];
+    return kv_slab->HostResolveMlaKpoolBlockPtr(mla_idx, host_page_ids[static_cast<size_t>(page_idx)], blk_in_page);
+  }
+
+  uint16_t* ResolveMtpKpoolBlockPtr(size_t m, int blk) const noexcept {
+    if (m >= mtp_mla.size()) return nullptr;
+    if (!IsPaged()) {
+      if (!mtp_mla[m].idx_kpool_bf16) return nullptr;
+      return mtp_mla[m].idx_kpool_bf16 +
+             static_cast<size_t>(blk) * static_cast<size_t>(cfg.geom.index_head_dim);
+    }
+    const int bpp = kv_slab->kpool_blocks_per_page;
+    if (!kv_slab->has_mtp_kpool || bpp <= 0 || host_page_ids.empty()) return nullptr;
+    const int page_idx = std::min(std::max(0, blk / bpp), static_cast<int>(host_page_ids.size()) - 1);
+    const int blk_in_page = blk % bpp;
+    return kv_slab->HostResolveMtpKpoolBlockPtr(static_cast<int>(m), host_page_ids[static_cast<size_t>(page_idx)],
+                                                blk_in_page);
+  }
+
+  void TransferKdaCheckpoint(uint8_t* host_buf, size_t nbytes, bool restore, hipStream_t stream = nullptr) const {
+    if (!IsPaged() || !host_buf || nbytes == 0) return;
+    const hipMemcpyKind kind = restore ? hipMemcpyHostToDevice : hipMemcpyDeviceToHost;
+    if (nbytes == fixed_checkpoint_bytes) {
+      if (restore) HIP_OK(hipMemcpyAsync(base, host_buf, nbytes, kind, stream));
+      else HIP_OK(hipMemcpyAsync(host_buf, base, nbytes, kind, stream));
+      HIP_OK(hipStreamSynchronize(stream));
+      return;
+    }
+    const auto& g = cfg.geom;
+    const size_t conv_bytes = CheckedMul3(static_cast<size_t>(std::max(0, g.kda_short_conv_kernel - 1)),
+                                          CheckedMulBytes(3u, static_cast<size_t>(g.KdaProjWidth())), sizeof(float));
+    const size_t kda_s_bytes = CheckedMul4(static_cast<size_t>(g.kda_num_heads), static_cast<size_t>(g.kda_head_dim),
+                                           static_cast<size_t>(g.kda_head_dim), sizeof(uint16_t));
+    const size_t tail_bytes =
+        CheckedMul3(static_cast<size_t>(g.index_kpool), static_cast<size_t>(g.index_head_dim), sizeof(float));
+    const size_t hidden_bytes = CheckedMulBytes(static_cast<size_t>(g.hidden_size), sizeof(float));
+    size_t off = 0;
+    auto xfer = [&](void* dev, size_t sz) {
+      if (sz == 0) return;
+      if (off + sz > nbytes) throw std::invalid_argument("glm5_next paged state: KDA checkpoint size mismatch");
+      if (restore) HIP_OK(hipMemcpyAsync(dev, host_buf + off, sz, kind, stream));
+      else HIP_OK(hipMemcpyAsync(host_buf + off, dev, sz, kind, stream));
+      off += sz;
+    };
+    for (size_t l = 0; l < cfg.layer_types.size(); ++l) {
+      if (cfg.layer_types[l] == LayerKind::kLinearKda) {
+        xfer(kda[l].conv_state, conv_bytes);
+        xfer(kda[l].recurrent_state_bf16, kda_s_bytes);
+      } else {
+        xfer(mla[l].idx_tail_k, tail_bytes);
+        xfer(mla[l].idx_tail_gate, tail_bytes);
+      }
+    }
+    const bool share_mtp_idx = g.index_share_for_mtp_iteration && (last_mla_layer >= 0);
+    if (!share_mtp_idx) {
+      for (size_t m = 0; m < mtp_mla.size(); ++m) {
+        xfer(mtp_mla[m].idx_tail_k, tail_bytes);
+        xfer(mtp_mla[m].idx_tail_gate, tail_bytes);
+      }
+    }
+    xfer(last_hidden, hidden_bytes);
+    HIP_OK(hipStreamSynchronize(stream));
   }
 
   static void CopyToHost(void* to, const void* from, size_t n) {
@@ -231,7 +697,17 @@ struct Glm5NextDeviceState {
   }
 
   void Reset(hipStream_t stream = nullptr) {
-    if (base && total_bytes > 0) HIP_OK(hipMemsetAsync(base, 0, total_bytes, stream));
+    if (IsPaged()) {
+      if (base && fixed_checkpoint_bytes > 0) HIP_OK(hipMemsetAsync(base, 0, fixed_checkpoint_bytes, stream));
+      const int32_t ovf_pid = Glm5NextOverflowGpuPageId(kv_slot_index);
+      std::fill(host_page_ids.begin(), host_page_ids.end(), ovf_pid);
+      if (d_page_ids && !host_page_ids.empty()) {
+        HIP_OK(hipMemcpyAsync(d_page_ids, host_page_ids.data(), host_page_ids.size() * sizeof(int32_t),
+                              hipMemcpyHostToDevice, stream));
+      }
+    } else if (base && total_bytes > 0) {
+      HIP_OK(hipMemsetAsync(base, 0, total_bytes, stream));
+    }
     pos = 0;
     mtp_warmed_pos = 0;
   }
@@ -242,6 +718,9 @@ struct Glm5NextDeviceState {
       base = nullptr;
     }
     total_bytes = 0;
+    fixed_checkpoint_bytes = 0;
+    d_page_ids = nullptr;
+    page_ids_cap = 0;
     last_hidden = nullptr;
   }
 };
@@ -310,11 +789,12 @@ struct Glm5NextKdaRollbackBuffer : Glm5NextRollbackLayout {
     return base + off;
   }
 
-  void CaptureVerifyMlaStep(int step_idx, size_t layer_idx, const Glm5NextMlaSlotState& m,
+  void CaptureVerifyMlaStep(int step_idx, size_t layer_idx, const Glm5NextDeviceState& st,
                             hipStream_t stream = nullptr) const {
     if (step_idx < 0 || step_idx >= max_drafts_cap || layer_idx >= layer_to_mla_idx.size()) return;
     const int mi = layer_to_mla_idx[layer_idx];
     if (mi < 0) return;
+    const auto& m = st.mla[layer_idx];
     size_t off = verify_mla_offset + static_cast<size_t>(step_idx) * verify_mla_step_stride +
                  static_cast<size_t>(mi) * per_mla_bytes;
     HIP_OK(hipMemcpyAsync(base + off, m.idx_tail_k, tail_bytes, hipMemcpyDeviceToDevice, stream));
@@ -323,8 +803,8 @@ struct Glm5NextKdaRollbackBuffer : Glm5NextRollbackLayout {
     off += Align256(tail_bytes);
     for (int bi = 0; bi < n_saved_blocks; ++bi) {
       const int blk = std::min(saved_tail_block + bi, saved_max_blocks - 1);
-      HIP_OK(hipMemcpyAsync(base + off, m.idx_kpool_bf16 + static_cast<size_t>(blk) * static_cast<size_t>(idx_dim),
-                            pool_row_bytes, hipMemcpyDeviceToDevice, stream));
+      HIP_OK(hipMemcpyAsync(base + off, st.ResolveMlaKpoolBlockPtr(layer_idx, blk), pool_row_bytes,
+                            hipMemcpyDeviceToDevice, stream));
       off += Align256(pool_row_bytes);
     }
   }
@@ -358,8 +838,10 @@ struct Glm5NextKdaRollbackBuffer : Glm5NextRollbackLayout {
       moff += Align256(tail_bytes);
       for (int bi = 0; bi < n_saved_blocks; ++bi) {
         const int blk = std::min(saved_tail_block + bi, saved_max_blocks - 1);
-        HIP_OK(hipMemcpyAsync(m.idx_kpool_bf16 + static_cast<size_t>(blk) * static_cast<size_t>(idx_dim), base + moff,
-                              pool_row_bytes, hipMemcpyDeviceToDevice, stream));
+        if (blk >= saved_pos / kpool) {
+          HIP_OK(hipMemcpyAsync(st.ResolveMlaKpoolBlockPtr(l, blk), base + moff, pool_row_bytes,
+                                hipMemcpyDeviceToDevice, stream));
+        }
         moff += Align256(pool_row_bytes);
       }
     }
@@ -378,7 +860,8 @@ struct Glm5NextKdaRollbackBuffer : Glm5NextRollbackLayout {
     saved_mtp_warmed_pos = st.mtp_warmed_pos;
     saved_tail_block = (st.pos > 0) ? ((st.pos - 1) / kpool) : 0;
     saved_mtp_block = (st.mtp_warmed_pos > 0) ? ((st.mtp_warmed_pos - 1) / kpool) : 0;
-    if (save_mtp_idx && !st.mtp_mla.empty() && st.mtp_mla[0].idx_kpool_bf16) {
+    if (save_mtp_idx && !st.mtp_mla.empty() &&
+        (st.mtp_mla[0].idx_kpool_bf16 || st.mtp_mla[0].idx_kpool_bf16_segs)) {
       size_t off = mtp_idx_offset;
       const auto& m = st.mtp_mla[0];
       HIP_OK(hipMemcpyAsync(base + off, m.idx_tail_k, tail_bytes, hipMemcpyDeviceToDevice, stream));
@@ -387,8 +870,8 @@ struct Glm5NextKdaRollbackBuffer : Glm5NextRollbackLayout {
       off += Align256(tail_bytes);
       for (int bi = 0; bi < n_saved_blocks; ++bi) {
         const int blk = std::min(saved_mtp_block + bi, saved_max_blocks - 1);
-        HIP_OK(hipMemcpyAsync(base + off, m.idx_kpool_bf16 + static_cast<size_t>(blk) * static_cast<size_t>(idx_dim),
-                              pool_row_bytes, hipMemcpyDeviceToDevice, stream));
+        HIP_OK(hipMemcpyAsync(base + off, st.ResolveMtpKpoolBlockPtr(0, blk), pool_row_bytes,
+                              hipMemcpyDeviceToDevice, stream));
         off += Align256(pool_row_bytes);
       }
     }
@@ -398,7 +881,8 @@ struct Glm5NextKdaRollbackBuffer : Glm5NextRollbackLayout {
   void RestoreMtpOnly(Glm5NextDeviceState& st, hipStream_t stream = nullptr) const {
     st.pos = saved_pos;
     st.mtp_warmed_pos = saved_mtp_warmed_pos;
-    if (save_mtp_idx && !st.mtp_mla.empty() && st.mtp_mla[0].idx_kpool_bf16) {
+    if (save_mtp_idx && !st.mtp_mla.empty() &&
+        (st.mtp_mla[0].idx_kpool_bf16 || st.mtp_mla[0].idx_kpool_bf16_segs)) {
       size_t off = mtp_idx_offset;
       auto& m = st.mtp_mla[0];
       HIP_OK(hipMemcpyAsync(m.idx_tail_k, base + off, tail_bytes, hipMemcpyDeviceToDevice, stream));
@@ -407,8 +891,8 @@ struct Glm5NextKdaRollbackBuffer : Glm5NextRollbackLayout {
       off += Align256(tail_bytes);
       for (int bi = 0; bi < n_saved_blocks; ++bi) {
         const int blk = std::min(saved_mtp_block + bi, saved_max_blocks - 1);
-        HIP_OK(hipMemcpyAsync(m.idx_kpool_bf16 + static_cast<size_t>(blk) * static_cast<size_t>(idx_dim), base + off,
-                              pool_row_bytes, hipMemcpyDeviceToDevice, stream));
+        HIP_OK(hipMemcpyAsync(st.ResolveMtpKpoolBlockPtr(0, blk), base + off, pool_row_bytes,
+                              hipMemcpyDeviceToDevice, stream));
         off += Align256(pool_row_bytes);
       }
     }
@@ -431,21 +915,32 @@ struct Glm5NextKdaRollbackBuffer : Glm5NextRollbackLayout {
       HIP_OK(hipMemcpyAsync(base + off, st.kda[l].recurrent_state_bf16, state_bytes, hipMemcpyDeviceToDevice, stream));
       off += Align256(state_bytes);
     }
-    auto cap_mla = [&](const Glm5NextMlaSlotState& m, int b0) {
+    for (size_t l : mla_layers) {
+      const auto& m = st.mla[l];
       HIP_OK(hipMemcpyAsync(base + off, m.idx_tail_k, tail_bytes, hipMemcpyDeviceToDevice, stream));
       off += Align256(tail_bytes);
       HIP_OK(hipMemcpyAsync(base + off, m.idx_tail_gate, tail_bytes, hipMemcpyDeviceToDevice, stream));
       off += Align256(tail_bytes);
       for (int bi = 0; bi < n_saved_blocks; ++bi) {
-        const int blk = std::min(b0 + bi, saved_max_blocks - 1);
-        HIP_OK(hipMemcpyAsync(base + off, m.idx_kpool_bf16 + static_cast<size_t>(blk) * static_cast<size_t>(idx_dim),
-                              pool_row_bytes, hipMemcpyDeviceToDevice, stream));
+        const int blk = std::min(saved_tail_block + bi, saved_max_blocks - 1);
+        HIP_OK(hipMemcpyAsync(base + off, st.ResolveMlaKpoolBlockPtr(l, blk), pool_row_bytes,
+                              hipMemcpyDeviceToDevice, stream));
         off += Align256(pool_row_bytes);
       }
-    };
-    for (size_t l : mla_layers) cap_mla(st.mla[l], saved_tail_block);
-    if (save_mtp_idx && !st.mtp_mla.empty() && st.mtp_mla[0].idx_kpool_bf16) {
-      cap_mla(st.mtp_mla[0], saved_mtp_block);
+    }
+    if (save_mtp_idx && !st.mtp_mla.empty() &&
+        (st.mtp_mla[0].idx_kpool_bf16 || st.mtp_mla[0].idx_kpool_bf16_segs)) {
+      const auto& m = st.mtp_mla[0];
+      HIP_OK(hipMemcpyAsync(base + off, m.idx_tail_k, tail_bytes, hipMemcpyDeviceToDevice, stream));
+      off += Align256(tail_bytes);
+      HIP_OK(hipMemcpyAsync(base + off, m.idx_tail_gate, tail_bytes, hipMemcpyDeviceToDevice, stream));
+      off += Align256(tail_bytes);
+      for (int bi = 0; bi < n_saved_blocks; ++bi) {
+        const int blk = std::min(saved_mtp_block + bi, saved_max_blocks - 1);
+        HIP_OK(hipMemcpyAsync(base + off, st.ResolveMtpKpoolBlockPtr(0, blk), pool_row_bytes,
+                              hipMemcpyDeviceToDevice, stream));
+        off += Align256(pool_row_bytes);
+      }
     }
     HIP_OK(hipMemcpyAsync(base + hidden_offset, st.last_hidden, hidden_bytes, hipMemcpyDeviceToDevice, stream));
   }
@@ -456,7 +951,10 @@ struct Glm5NextKdaRollbackBuffer : Glm5NextRollbackLayout {
     if (dst_prev_h && hidden_bytes > 0) {
       HIP_OK(hipMemcpyAsync(dst_prev_h, base + hidden_offset, hidden_bytes, hipMemcpyDeviceToDevice, stream));
     }
-    if (!save_mtp_idx || st.mtp_mla.empty() || !st.mtp_mla[0].idx_kpool_bf16) return;
+    if (!save_mtp_idx || st.mtp_mla.empty() ||
+        (!st.mtp_mla[0].idx_kpool_bf16 && !st.mtp_mla[0].idx_kpool_bf16_segs)) {
+      return;
+    }
     size_t off = mtp_idx_offset;
     auto& m = st.mtp_mla[0];
     HIP_OK(hipMemcpyAsync(m.idx_tail_k, base + off, tail_bytes, hipMemcpyDeviceToDevice, stream));
@@ -465,8 +963,8 @@ struct Glm5NextKdaRollbackBuffer : Glm5NextRollbackLayout {
     off += Align256(tail_bytes);
     for (int bi = 0; bi < n_saved_blocks; ++bi) {
       const int blk = std::min(saved_mtp_block + bi, saved_max_blocks - 1);
-      HIP_OK(hipMemcpyAsync(m.idx_kpool_bf16 + static_cast<size_t>(blk) * static_cast<size_t>(idx_dim), base + off,
-                            pool_row_bytes, hipMemcpyDeviceToDevice, stream));
+      HIP_OK(hipMemcpyAsync(st.ResolveMtpKpoolBlockPtr(0, blk), base + off, pool_row_bytes,
+                            hipMemcpyDeviceToDevice, stream));
       off += Align256(pool_row_bytes);
     }
     st.mtp_warmed_pos = saved_mtp_warmed_pos;
@@ -487,21 +985,32 @@ struct Glm5NextKdaRollbackBuffer : Glm5NextRollbackLayout {
       HIP_OK(hipMemcpyAsync(st.kda[l].recurrent_state_bf16, base + off, state_bytes, hipMemcpyDeviceToDevice, stream));
       off += Align256(state_bytes);
     }
-    auto rst_mla = [&](Glm5NextMlaSlotState& m, int b0) {
+    for (size_t l : mla_layers) {
+      auto& m = st.mla[l];
       HIP_OK(hipMemcpyAsync(m.idx_tail_k, base + off, tail_bytes, hipMemcpyDeviceToDevice, stream));
       off += Align256(tail_bytes);
       HIP_OK(hipMemcpyAsync(m.idx_tail_gate, base + off, tail_bytes, hipMemcpyDeviceToDevice, stream));
       off += Align256(tail_bytes);
       for (int bi = 0; bi < n_saved_blocks; ++bi) {
-        const int blk = std::min(b0 + bi, saved_max_blocks - 1);
-        HIP_OK(hipMemcpyAsync(m.idx_kpool_bf16 + static_cast<size_t>(blk) * static_cast<size_t>(idx_dim), base + off,
-                              pool_row_bytes, hipMemcpyDeviceToDevice, stream));
+        const int blk = std::min(saved_tail_block + bi, saved_max_blocks - 1);
+        HIP_OK(hipMemcpyAsync(st.ResolveMlaKpoolBlockPtr(l, blk), base + off, pool_row_bytes,
+                              hipMemcpyDeviceToDevice, stream));
         off += Align256(pool_row_bytes);
       }
-    };
-    for (size_t l : mla_layers) rst_mla(st.mla[l], saved_tail_block);
-    if (save_mtp_idx && !st.mtp_mla.empty() && st.mtp_mla[0].idx_kpool_bf16) {
-      rst_mla(st.mtp_mla[0], saved_mtp_block);
+    }
+    if (save_mtp_idx && !st.mtp_mla.empty() &&
+        (st.mtp_mla[0].idx_kpool_bf16 || st.mtp_mla[0].idx_kpool_bf16_segs)) {
+      auto& m = st.mtp_mla[0];
+      HIP_OK(hipMemcpyAsync(m.idx_tail_k, base + off, tail_bytes, hipMemcpyDeviceToDevice, stream));
+      off += Align256(tail_bytes);
+      HIP_OK(hipMemcpyAsync(m.idx_tail_gate, base + off, tail_bytes, hipMemcpyDeviceToDevice, stream));
+      off += Align256(tail_bytes);
+      for (int bi = 0; bi < n_saved_blocks; ++bi) {
+        const int blk = std::min(saved_mtp_block + bi, saved_max_blocks - 1);
+        HIP_OK(hipMemcpyAsync(st.ResolveMtpKpoolBlockPtr(0, blk), base + off, pool_row_bytes,
+                              hipMemcpyDeviceToDevice, stream));
+        off += Align256(pool_row_bytes);
+      }
     }
     HIP_OK(hipMemcpyAsync(st.last_hidden, base + hidden_offset, hidden_bytes, hipMemcpyDeviceToDevice, stream));
   }

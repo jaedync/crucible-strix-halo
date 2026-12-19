@@ -247,15 +247,13 @@ pub fn glm5next_layout_fits_uma(
     {
         return Err(u64::MAX);
     }
-    let full_bytes = (full_streams as u64).saturating_mul(glm5next_stream_bytes(cfg, full_ctx, run.mtp));
-    let short_bytes = (short_streams as u64).saturating_mul(glm5next_stream_bytes(cfg, short_ctx, run.mtp));
+    let pooled_slots = super::glm5next_fit::pooled_kv_and_slots_bytes(cfg, streams, full_ctx);
     let scratch = super::glm5next_fit::scratch(cfg, full_ctx, streams, run);
     let cache_bytes = (cache_mib as u64).saturating_mul(1u64 << 20);
     let need = weights_bytes
         .saturating_add(reserve_bytes)
         .saturating_add(scratch)
-        .saturating_add(full_bytes)
-        .saturating_add(short_bytes)
+        .saturating_add(pooled_slots)
         .saturating_add(cache_bytes);
     if need < u64::MAX && need <= budget_bytes {
         Ok(need)
@@ -998,9 +996,9 @@ mod tests {
     #[test]
     fn glm_fit_counts_shared_scratch_and_four_rollback_buffers() {
         let cfg = crate::cli::formats::Glm5NextConfig::flash_53(false);
-        let slots = 4 * glm5next_stream_bytes(&cfg, 262_144, true);
+        let pooled = crate::cli::glm5next_fit::pooled_kv_and_slots_bytes(&cfg, 4, 262_144);
         let rollback = 2 * 81_330_176 + 14 * 34 * (6 * 8192 * 4 + 256) + 16 * 11 * (4096 + 1280) + 4096 * 4;
-        let minimum = slots + (2240 << 20) + 4 * rollback;
+        let minimum = pooled + (2240 << 20) + 4 * rollback;
         let fit = |budget| glm5next_fits_uma(budget, 0, 0, &cfg, 4, 262_144, 0, true);
         let need = fit(u64::MAX).unwrap();
         assert!(need >= minimum, "{need} < {minimum}");

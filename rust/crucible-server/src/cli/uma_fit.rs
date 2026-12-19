@@ -997,24 +997,26 @@ fn recommend_glm5next_defaults(
     let cfg = ckpt.glm5next_config.clone().unwrap_or_else(|| formats::Glm5NextConfig::flash_53(true));
     let reserve_bytes = (reserve_mib as u64).saturating_mul(BYTES_PER_MIB);
     let cap = |c: i64| c.min(cfg.max_position_embeddings);
-    // Tight-headroom ladder for 101.3 GiB EXL3 sc_2.60bpw on 128 GB UMA (each 256K slot is ~1.76 GiB).
+    // Unified dynamic paged KV pool ladder: O(1) per-slot KDA state (~77.6 MiB) + shared 215.5 MiB KV segments
+    // unlocks 8 concurrent streams on 128 GB UMA (stepping down cleanly when RAM is tighter).
     let candidates: &[(i64, i64, i64)] = match host.class {
         MemoryClass::Full128G | MemoryClass::Unknown => &[
+            (8, cap(CTX_DEFAULT), CACHE_TIGHT_MIB),
             (4, cap(CTX_DEFAULT), CACHE_TIGHT_MIB),
-            (2, cap(524_288), CACHE_TIGHT_MIB),
             (2, cap(CTX_DEFAULT), CACHE_TIGHT_MIB),
-            (1, cap(524_288), 1024),
             (1, cap(CTX_DEFAULT), 1024),
             (1, cap(131_072), 0),
             (1, cap(65_536), 0),
         ],
         MemoryClass::Mid96G => &[
+            (4, cap(CTX_DEFAULT), CACHE_TIGHT_MIB),
             (2, cap(CTX_DEFAULT), CACHE_TIGHT_MIB),
             (1, cap(CTX_DEFAULT), 1024),
             (1, cap(131_072), 0),
             (1, cap(65_536), 0),
         ],
         MemoryClass::Small => &[
+            (2, cap(65_536), 0),
             (1, cap(65_536), 0),
             (1, cap(32_768), 0),
         ],
