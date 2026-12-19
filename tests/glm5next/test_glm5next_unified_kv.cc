@@ -1214,6 +1214,45 @@ static void TestDecodeCommitDoesNoThermalSysfsProbes() {
   fs::remove_all(root);
 }
 
+// Live traffic showed cold_evictions 168 with segment_expands 0 and 64 GiB free RAM. The pool must
+// grow a segment while host headroom permits, and evict cold pages only at the ceiling.
+static void TestExpandBeforeEvictingColdPages() {
+  const auto tiny = MakeTinyConfig();
+  auto run = [&](uint64_t host_available) {
+    FakePagedStorage storage(tiny, /*pps=*/4, /*init_segs=*/1, /*max_segs=*/4, /*slots=*/2);
+    Glm5NextPagedKvOptions opts;
+    opts.pages_per_segment = 4;
+    opts.min_segments = 1;
+    opts.initial_segments = 1;
+    opts.max_segments = 4;
+    opts.max_slots = 2;
+    opts.mtp_enabled = false;
+    opts.reserve_bytes = 8ULL << 30;
+    opts.spill_identity = "glm5next-expand-v1";
+    Glm5NextPagedKvManager mgr(tiny, storage, opts);
+    mgr.SetHostPressureOverrideForTest(crucible::nemochonk::HostPressureSample{host_available, 0.0, true});
+    std::vector<int> a(192);
+    for (int i = 0; i < 192; ++i) a[size_t(i)] = 100 + i;
+    CHECK(mgr.OpenSequence(0, 1, 1, kLocalTenant, a, {}, 16, "auto", false).admitted);
+    mgr.MarkWrittenTokens(1, 192);
+    mgr.CanonicalizeCompletedBlocks(0, 1, 3);
+    mgr.ReleaseSequence(0, 1, true);
+    CHECK(mgr.Pool().Counts().cold_cached_pages == 3u);
+    std::vector<int> b(192);
+    for (int i = 0; i < 192; ++i) b[size_t(i)] = 9000 + i;
+    CHECK(mgr.OpenSequence(0, 2, 2, kLocalTenant, b, {}, 16, "auto", false).admitted);
+    mgr.ReleaseSequence(0, 2, false);
+    mgr.Pool().CheckInvariants();
+    return std::pair{mgr.Pool().Stats().segment_expands, mgr.Pool().Stats().cold_evictions};
+  };
+  const auto [roomy_expands, roomy_evictions] = run(64ULL << 30);
+  CHECK(roomy_expands >= 1u);
+  CHECK(roomy_evictions == 0u);
+  const auto [tight_expands, tight_evictions] = run(4ULL << 30);
+  CHECK(tight_expands == 0u);
+  CHECK(tight_evictions >= 1u);
+}
+
 int main() {
   TestExactFlashByteMath();
   TestDynamicExpandOomRollbackAndShrinkRelocation();
@@ -1223,8 +1262,9 @@ int main() {
   TestWrittenGuardExactMultipleCapAndSpeculativeCapacity();
   TestRound1AuditRegressions();
   TestDecodeCommitDoesNoThermalSysfsProbes();
+  TestExpandBeforeEvictingColdPages();
   if (g_failures == 0) {
-    std::printf("PASS glm5next_unified_kv_test (all 8 suites)\n");
+    std::printf("PASS glm5next_unified_kv_test (all 9 suites)\n");
     return 0;
   }
   std::fprintf(stderr, "FAILED glm5next_unified_kv_test (%d failures)\n", g_failures);

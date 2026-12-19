@@ -1202,6 +1202,45 @@ void CheckDecodeHotPathDoesNoHostProbes() {
   fs::remove_all(root);
   std::puts("NemoChonk decode hot path does no sysfs or procfs probes (#168) passed");
 }
+// Live traffic showed cold_evictions 168 with segment_expands 0 and 64 GiB free RAM: the pool
+// evicted cached pages of active conversations although it could grow. It must grow a segment
+// while host headroom permits, and evict cold pages only at the host or GTT ceiling.
+void CheckExpandBeforeEvictingColdPages() {
+  auto run = [](uint64_t host_available) {
+    HotPathPagedMock model;
+    NemoPagedOptions opts;
+    opts.kv_pages_per_segment = 4;
+    opts.kv_min_segments = 1;
+    opts.kv_max_segments = 4;
+    opts.reserve_bytes = 8ULL << 30;
+    NemoSession session(model, 1024, true, 64, true, 2, {}, opts);
+    session.SetHostPressureOverrideForTest(HostPressureSample{host_available, 0.0, true});
+    OpenRequest a;
+    a.ids.resize(192);
+    for (int i = 0; i < 192; ++i) a.ids[i] = 100 + i;
+    a.max_tokens = 2;
+    a.default_stop = false;
+    session.Open(1, a);
+    session.PrefillBatch({1});
+    session.Close(1);
+    assert(session.PagePool()->Counts().cold_cached_pages == 3);
+    OpenRequest b = a;
+    for (int i = 0; i < 192; ++i) b.ids[i] = 9000 + i;
+    session.Open(2, b);
+    session.PrefillBatch({2});
+    session.Close(2);
+    session.PagePool()->CheckInvariants();
+    return std::pair{session.PagePool()->Stats().segment_expands, session.PagePool()->Stats().cold_evictions};
+  };
+  const auto [roomy_expands, roomy_evictions] = run(64ULL << 30);
+  assert(roomy_expands >= 1);
+  assert(roomy_evictions == 0);
+  // At the host ceiling (available RAM below the reserve) cold pages are the only source.
+  const auto [tight_expands, tight_evictions] = run(4ULL << 30);
+  assert(tight_expands == 0);
+  assert(tight_evictions >= 1);
+  std::puts("NemoChonk expands segments before it evicts cold pages passed");
+}
 int main() {
   CheckLookup();
   for (int width=1;width<=kMaxSlots;++width) {
@@ -2800,4 +2839,5 @@ int main() {
     std::puts("NemoChonk Phase 2C dynamic segments, LIFO pause, length ceiling, and telemetry passed");
   }
   CheckDecodeHotPathDoesNoHostProbes();
+  CheckExpandBeforeEvictingColdPages();
 }

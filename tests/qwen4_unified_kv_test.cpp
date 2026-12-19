@@ -1545,6 +1545,41 @@ void TestDecodeCommandsDoNoHostProbes() {
   std::printf("PASS TestDecodeCommandsDoNoHostProbes\n");
 }
 
+// Live traffic showed cold_evictions 168 with segment_expands 0 and 64 GiB free RAM. The pool must
+// grow a segment while host headroom permits, and evict cold pages only at the ceiling.
+void TestExpandBeforeEvictingColdPages() {
+  constexpr size_t kPageBytes = 64 * 128;
+  constexpr size_t kGdnBytes = 256;
+  auto run = [&](uint64_t host_available) {
+    MockQsaKvSlab slab(kPageBytes, kGdnBytes, 2);
+    QsaKvPoolOptions opts;
+    opts.max_slots = 2;
+    opts.pages_per_segment = 4;
+    opts.min_segments = 1;
+    opts.max_segments = 4;
+    opts.page_payload_bytes = kPageBytes;
+    opts.recurrent_checkpoint_bytes = kGdnBytes;
+    opts.reserve_bytes = 8ULL << 30;
+    QsaUnifiedKvController ctrl(slab, opts);
+    ctrl.SetHostPressureOverrideForTest(nemochonk::HostPressureSample{host_available, 0.0, true});
+    CHECK(ctrl.OpenRequest(1, 0, 1, kLocalTenant, MakeTokens(1000, 192), {}, "auto").ok);
+    ctrl.CanonicalizeCompleted(0, 192);
+    ctrl.ReleaseSlot(0, 192, /*keep_in_cache=*/true);
+    CHECK(ctrl.Pool().Counts().cold_cached_pages == 3);
+    CHECK(ctrl.OpenRequest(2, 0, 2, kLocalTenant, MakeTokens(5000, 192), {}, "auto").ok);
+    ctrl.ReleaseSlot(0, 192, /*keep_in_cache=*/false);
+    ctrl.Pool().CheckInvariants();
+    return std::pair{ctrl.Pool().Stats().segment_expands, ctrl.Pool().Stats().cold_evictions};
+  };
+  const auto [roomy_expands, roomy_evictions] = run(64ULL << 30);
+  CHECK(roomy_expands >= 1);
+  CHECK(roomy_evictions == 0);
+  const auto [tight_expands, tight_evictions] = run(4ULL << 30);
+  CHECK(tight_expands == 0);
+  CHECK(tight_evictions >= 1);
+  std::printf("PASS TestExpandBeforeEvictingColdPages\n");
+}
+
 int main() {
   TestQwen4ExactByteMath();
   TestDynamicExpandShrinkRelocationAndOomRollback();
@@ -1564,6 +1599,7 @@ int main() {
   TestEagerWriteThroughSharedPrefixAndThermalGate();
   TestBoundedProtectedDiskCapAndRestartPersistence();
   TestDecodeCommandsDoNoHostProbes();
-  std::printf("ALL qwen4_unified_kv_test PASSED (18/18)\n");
+  TestExpandBeforeEvictingColdPages();
+  std::printf("ALL qwen4_unified_kv_test PASSED (19/19)\n");
   return 0;
 }

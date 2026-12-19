@@ -864,12 +864,26 @@ class QsaUnifiedKvController {
     }
   }
 
+  // Pages that a new allocation can use without evicting cold cache. Cold pages count only while a
+  // recent expansion hit the host-RAM reserve or a failed GTT allocation: while headroom permits,
+  // the pool grows a segment rather than evict cached pages of live conversations. The backoff
+  // keeps a pool at the ceiling from re-probing /proc on every page boundary.
+  uint64_t ExpandAvailablePages(uint32_t cold_matched_pages) const noexcept {
+    uint64_t avail = kv_pool_->AllocatableFreePages();
+    if (ElapsedSeconds() < expand_backoff_until_s_) {
+      const uint32_t cold = kv_pool_->Counts().cold_cached_pages;
+      avail += cold >= cold_matched_pages ? cold - cold_matched_pages : 0;
+    }
+    return avail;
+  }
+  void NoteExpandCeiling() noexcept {
+    pressure_ceiling_ = true;
+    expand_backoff_until_s_ = ElapsedSeconds() + kExpandBackoffSeconds;
+  }
+
   bool NeedsLowWaterExpand(uint32_t need_pages, uint32_t cold_matched_pages) const noexcept {
     if (!kv_pool_->CanExpandSegment()) return false;
-    const auto counts = kv_pool_->Counts();
-    const uint32_t evictable_cold =
-        counts.cold_cached_pages >= cold_matched_pages ? counts.cold_cached_pages - cold_matched_pages : 0;
-    const uint64_t avail = uint64_t(kv_pool_->AllocatableFreePages()) + uint64_t(evictable_cold);
+    const uint64_t avail = ExpandAvailablePages(cold_matched_pages);
     const uint32_t low_water = std::max<uint32_t>(1u, kv_pool_->PagesPerSegment() / 4u);
     return avail < uint64_t(need_pages) + uint64_t(low_water);
   }
@@ -896,22 +910,18 @@ class QsaUnifiedKvController {
     const uint64_t seg_bytes = uint64_t(kv_pool_->PagesPerSegment()) * opts_.page_payload_bytes;
     const uint32_t low_water = std::max<uint32_t>(1u, kv_pool_->PagesPerSegment() / 4u);
     while (kv_pool_->CanExpandSegment()) {
-      const auto counts = kv_pool_->Counts();
-      const uint32_t evictable_cold =
-          counts.cold_cached_pages >= cold_matched_pages ? counts.cold_cached_pages - cold_matched_pages : 0;
-      const uint64_t avail = uint64_t(kv_pool_->AllocatableFreePages()) + uint64_t(evictable_cold);
-      if (avail >= uint64_t(need_pages) + uint64_t(low_water)) break;
+      if (ExpandAvailablePages(cold_matched_pages) >= uint64_t(need_pages) + uint64_t(low_water)) break;
       // Phase 2C C2: re-probe fresh host memory headroom on every expansion iteration.
       const nemochonk::HostPressureSample ps = pressure_.ReadFresh();
       if (ps.valid && (ps.host_available_bytes < opts_.reserve_bytes ||
                        ps.host_available_bytes - opts_.reserve_bytes < seg_bytes)) {
-        pressure_ceiling_ = true;
+        NoteExpandCeiling();
         break;
       }
       // Phase 2C C3: allocate GPU segment BEFORE mutating KvPagePool so OOM leaves pool intact.
       const uint32_t next_seg_id = kv_pool_->NextExpandSegmentId();
       if (!slab_.TryAllocateKvSegment(next_seg_id)) {
-        pressure_ceiling_ = true;
+        NoteExpandCeiling();
         break;
       }
       auto seg_id = kv_pool_->ExpandSegment();
@@ -1048,6 +1058,8 @@ class QsaUnifiedKvController {
   double idle_shrink_seconds_ = 45.0;
   double last_high_usage_s_ = 0.0;
   double last_expand_s_ = -100.0;
+  static constexpr double kExpandBackoffSeconds = 5.0;
+  double expand_backoff_until_s_ = -1e9;
   double last_shrink_s_ = -100.0;
   bool pressure_ceiling_ = false;
 
