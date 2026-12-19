@@ -1551,11 +1551,21 @@ class NemoSession final : public ffi::SessionBackend {
   void PruneOrphanedOffGridCheckpoints() {
     if (!kv_pool_) return;
     const uint64_t evictions = kv_pool_->Stats().cold_evictions;
-    if (evictions == pruned_at_evictions_) return;
+    if (evictions == pruned_at_evictions_ && !prune_recheck_) return;
     pruned_at_evictions_ = evictions;
+    prune_recheck_ = false;
     for (auto it = off_grid_ckpts_.begin(); it != off_grid_ckpts_.end();) {
-      const bool orphaned = it->last_full_key.has_value() && !kv_pool_->HasPrefixKey(*it->last_full_key) &&
-                            !(spill_store_ && spill_store_->HasPage(*it->last_full_key));
+      bool orphaned = it->last_full_key.has_value() && !kv_pool_->HasPrefixKey(*it->last_full_key);
+      if (orphaned && spill_store_) {
+        // A page on its way to SSD is not gone yet. Decide again after the write ends; a failed
+        // write leaves it absent, and the next check drops the checkpoint.
+        if (spill_store_->HasPendingPage(*it->last_full_key)) {
+          prune_recheck_ = true;
+          orphaned = false;
+        } else {
+          orphaned = !spill_store_->HasPage(*it->last_full_key);
+        }
+      }
       if (orphaned) {
         off_grid_used_bytes_ -= it->charge;
         it = off_grid_ckpts_.erase(it);
@@ -1687,6 +1697,7 @@ class NemoSession final : public ffi::SessionBackend {
   std::list<OffGridCheckpoint> off_grid_ckpts_;
   size_t off_grid_used_bytes_ = 0;
   uint64_t pruned_at_evictions_ = 0;
+  bool prune_recheck_ = false;  // a candidate waited for a pending spill write
   std::vector<Slot> slots_;
 };
 class NemoClaim {

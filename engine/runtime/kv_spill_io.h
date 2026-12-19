@@ -627,6 +627,18 @@ class KvPageSpillStore {
     done_cv_.wait(lock, [this] { return queue_.empty() && !writing_; });
   }
 
+  // True while a KV page write for key is queued or in progress. Check it before HasPage(): the
+  // worker records the disk entry before it clears the in-progress mark, so the two together see
+  // a page that is either on its way or on disk.
+  bool HasPendingPage(const PageKey& key) {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (writing_ && writing_key_.has_value() && *writing_key_ == key) return true;
+    for (const SpillJob& job : queue_) {
+      if (!job.is_gdp && job.key == key) return true;
+    }
+    return false;
+  }
+
   bool HasPage(const PageKey& key) {
     const std::string name = PageFileStem(key) + ".kvp";
     std::lock_guard<std::mutex> lock(disk_mu_);
@@ -1042,6 +1054,7 @@ class KvPageSpillStore {
         job = std::move(queue_.front());
         queue_.pop_front();
         writing_ = true;
+        writing_key_ = job.is_gdp ? std::nullopt : std::optional<PageKey>(job.key);
       }
       bool ok = false;
       const uint64_t payload_bytes = job.payload.size();
@@ -1064,6 +1077,7 @@ class KvPageSpillStore {
         std::lock_guard<std::mutex> lock(mu_);
         completed_.push_back(CompletedSpill{job.page_id, job.is_gdp, job.aux_ticket, ok, ok ? payload_bytes : 0});
         writing_ = false;
+        writing_key_.reset();
       }
       done_cv_.notify_all();
     }
@@ -1120,6 +1134,7 @@ class KvPageSpillStore {
   std::deque<SpillJob> queue_;
   std::vector<CompletedSpill> completed_;
   bool writing_ = false;
+  std::optional<PageKey> writing_key_;  // KV page of the job in progress; guarded by mu_
   bool stop_ = false;
   std::thread worker_;
 };

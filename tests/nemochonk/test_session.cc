@@ -1528,6 +1528,52 @@ void CheckBranchCheckpointsSurviveSupersede() {
   }
   std::puts("NemoChonk branch checkpoints survive supersede passed");
 }
+
+// Review of orphan pruning: a page under a checkpoint can be on its way to SSD (queued or being
+// written) with its tree node already gone. HasPage() is false until the write ends, so pruning
+// dropped the checkpoint (a shared one too), and the next request reloaded the page from SSD but
+// could not resume from the checkpoint.
+void CheckOrphanPruneWaitsForPendingSpills() {
+  namespace fs = std::filesystem;
+  const fs::path dir = fs::path("/tmp") / ("crucible-nemo-prune-pending-" + std::to_string(::getpid()));
+  fs::remove_all(dir);
+  {
+    HotPathPagedMock model;
+    NemoPagedOptions opts;
+    opts.kv_pool_pages = 64;
+    opts.state_dir = dir.string();
+    opts.state_disk_gib = 1;
+    opts.state_disk_write_gib_per_day = 10;
+    opts.state_disk_write_delay_ms = 250;
+    NemoSession session(model, 4096, true, 4096, true, 2, {}, opts);
+    session.SetNvmeTempOverrideForTest(45.0);
+    session.SetHostPressureOverrideForTest(HostPressureSample{64ULL << 30, 0.0, true});
+    OpenRequest s;
+    s.ids.resize(100);
+    for (int i = 0; i < 100; ++i) s.ids[i] = 800 + i;
+    s.shared_prefix_tokens = 70;
+    s.max_tokens = 5;
+    s.default_stop = false;
+    RunTurn(session, 1, s);
+    session.FlushSpills();  // write-throughs from Close
+    const size_t before = session.OffGridCheckpointCountForTest();
+    assert(before > 0);
+    assert(session.SpillColdPages(1000) > 0);
+    session.TickMaintenance();  // the spill writes are still queued (250 ms each)
+    assert(session.OffGridCheckpointCountForTest() == before);
+    session.FlushSpills();
+    session.TickMaintenance();
+    assert(session.OffGridCheckpointCountForTest() == before);
+    OpenRequest other = s;
+    other.ids.resize(70);
+    for (int i = 0; i < 20; ++i) other.ids.push_back(9300 + i);
+    int cached = 0;
+    RunTurn(session, 2, other, &cached);
+    assert(cached == 70);
+  }
+  fs::remove_all(dir);
+  std::puts("NemoChonk orphan prune waits for pending spills passed");
+}
 int main() {
   CheckLookup();
   for (int width=1;width<=kMaxSlots;++width) {
@@ -3133,4 +3179,5 @@ int main() {
   CheckFourSessionsExpandWithoutEvicting();
   CheckThermalGateStaysClosedAfterDeviceLoss();
   CheckBranchCheckpointsSurviveSupersede();
+  CheckOrphanPruneWaitsForPendingSpills();
 }
