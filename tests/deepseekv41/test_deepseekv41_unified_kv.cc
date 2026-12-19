@@ -1213,9 +1213,12 @@ static void TestM2_PoolCliValidationAndStartupHeadroom() {
   };
   // Reject --kv-min-segments > --kv-max-segments.
   expect_serve_rejected({"--kv-pages-per-segment", "4", "--kv-min-segments", "4", "--kv-max-segments", "2"});
-  // Reject --kv-min-segments / --kv-max-segments without --kv-pages-per-segment or --kv-pool-pages.
+  // Reject --kv-min-segments / --kv-max-segments without --kv-pages-per-segment.
   expect_serve_rejected({"--kv-min-segments", "2"});
   expect_serve_rejected({"--kv-max-segments", "4"});
+  // Reject --kv-pool-pages combined with --kv-min-segments or --kv-max-segments (R2-L1).
+  expect_serve_rejected({"--kv-pool-pages", "4", "--kv-min-segments", "1"});
+  expect_serve_rejected({"--kv-pool-pages", "4", "--kv-max-segments", "2"});
   // Reject passing both --kv-pool-pages and --kv-pages-per-segment.
   expect_serve_rejected({"--kv-pool-pages", "4", "--kv-pages-per-segment", "4"});
   fs::remove_all(cfg_dir);
@@ -1270,7 +1273,7 @@ static void TestM2_PoolCliValidationAndStartupHeadroom() {
   }
   CHECK(gpu_refused);
 
-  // Configured expert store arena reduces host UMA headroom.
+  // Configured expert store arena reduces host UMA headroom when DRM counters are absent.
   sc = {};
   sc.kv_pages_per_segment = 4096;
   sc.host_reserve_mib = 8192;
@@ -1279,6 +1282,75 @@ static void TestM2_PoolCliValidationAndStartupHeadroom() {
   auto o_exp = PlanDsv41PagedKvOptions(sc, geom, int(n_slots), true, KvPrecisionTier::kNativeFp4Fp8,
                                        avail_for_5, "", std::nullopt, expert_arena);
   CHECK(o_exp.max_segments == 3u);
+
+  // R2-H1: When DRM counters are present, hipMalloc'd expert_arena_bytes is ALREADY reflected in
+  // gtt_used and bare-metal MemAvailable, so PlanDsv41PagedKvOptions must not double-subtract it.
+  {
+    SessionConfig sc_r2;
+    sc_r2.kv_pages_per_segment = 4096;
+    sc_r2.kv_min_segments = 1;
+    sc_r2.host_reserve_mib = 8192;
+    const uint64_t host_40g = 40ULL << 30;
+    const uint64_t arena_48g = 48ULL << 30;
+    crucible::nemochonk::GpuMemCounters gpu_40g_free;
+    gpu_40g_free.gtt_total = 128ULL << 30;
+    gpu_40g_free.gtt_used = 88ULL << 30;  // 40 GiB free in GTT (already includes 48 GiB arena)
+    bool r2_ok = false;
+    uint32_t r2_max = 0;
+    try {
+      auto o_r2 = PlanDsv41PagedKvOptions(sc_r2, geom, int(n_slots), true, KvPrecisionTier::kNativeFp4Fp8,
+                                          host_40g, "", gpu_40g_free, arena_48g);
+      r2_ok = (o_r2.min_segments == 1u);
+      r2_max = o_r2.max_segments;
+    } catch (const Failure&) {
+      r2_ok = false;
+    }
+    // ~31.9 GiB headroom above 8 GiB reserve -> ~146 segments at 222.5 MiB each (must not collapse to 0).
+    CHECK(r2_ok && r2_max > 100u);
+
+    // Without DRM counters, expert_arena_bytes is still conservatively deducted from host_avail_bytes.
+    bool no_drm_refused = false;
+    try {
+      (void)PlanDsv41PagedKvOptions(sc_r2, geom, int(n_slots), true, KvPrecisionTier::kNativeFp4Fp8,
+                                    host_40g, "", std::nullopt, arena_48g);
+    } catch (const Failure& f) {
+      no_drm_refused = (f.Status() == CRUCIBLE_E_REFUSED);
+    }
+    CHECK(no_drm_refused);
+  }
+}
+
+// R2-M1: Releasing an opened sequence with keep_in_cache=true (e.g. after StageDsv41MissedImages throws)
+// preserves pre-existing matched prefix pages in ColdCached while freeing unwritten private pages.
+static void TestR2_M1_ReleaseKeepInCachePreservesMatchedPrefix() {
+  const auto tiny = MakeTinyConfig();
+  FakePagedStorage storage(tiny, false, 8, 1, 1, 2);
+  Dsv41PagedKvManager mgr(tiny, storage, Opts(8, 1, 1, 1));
+  const auto p64 = Seq(64, 91);
+  auto r1 = mgr.OpenSequence(0, 1, 1, kLocalTenant, "", p64, kNoImages, false, "auto", true);
+  CHECK(r1.admitted);
+  mgr.MarkWrittenTokens(1, 64);
+  mgr.CanonicalizeCompletedBlocks(0, 1, 1);
+  CHECK(mgr.CaptureCheckpoint(0, 1, r1.effective_tenant, p64, kNoImages, Coherent(64), false));
+  mgr.ReleaseSequence(0, 1, true);
+  CHECK(mgr.Pool().Counts().cold_cached_pages == 1u);
+
+  // Seq 2 matches block 0 (64 tokens) and allocates 1 unwritten private page for tokens 64..127.
+  auto p128 = p64;
+  const auto tail = Seq(64, 92);
+  p128.insert(p128.end(), tail.begin(), tail.end());
+  auto r2 = mgr.OpenSequence(1, 2, 2, kLocalTenant, "", p128, kNoImages, false, "auto", true);
+  CHECK(r2.admitted && r2.matched_tokens == 64u);
+  CHECK(mgr.Pool().Counts().active_unique_pages == 2u);
+  CHECK(mgr.Pool().Counts().cold_cached_pages == 0u);
+
+  // Abort open with keep_in_cache=true: matched block 0 returns to ColdCached, unwritten private page frees.
+  mgr.ReleaseSequence(1, 2, /*keep_in_cache=*/true);
+  CHECK(mgr.Pool().Counts().active_unique_pages == 0u);
+  CHECK(mgr.Pool().Counts().cold_cached_pages == 1u);
+  CHECK(mgr.Pool().Counts().free_pages == 7u);
+  CHECK(mgr.Pool().Counts().Conserved());
+  CHECK(mgr.PeekMatchTokens(kLocalTenant, "", p128, kNoImages, false) == 64u);
 }
 
 // M3: OpenSequence must still reload spilled prefix pages when free==0 && cold==0 but CanExpandSegment() is true.
@@ -1567,6 +1639,7 @@ int main() {
   TestH4_StageMissedImagesRange();
   TestM1_OrphanedOffGridCheckpointPruning();
   TestM2_PoolCliValidationAndStartupHeadroom();
+  TestR2_M1_ReleaseKeepInCachePreservesMatchedPrefix();
   TestM3_ReloadSpilledPrefixWhenCanExpand();
   TestM4_EngramTokenMapContentHash();
   TestL2_OverflowSegmentBounds();

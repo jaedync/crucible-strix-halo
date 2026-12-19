@@ -553,7 +553,8 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
       try {
         StageDsv41MissedImages(images, cfg_.vision, matched, planned_restored, staged_images);
       } catch (const std::exception& e) {
-        kv_mgr_->ReleaseSequence(slot_idx, seq_id, /*keep_in_cache=*/false);
+        // Keep pre-existing matched prefix pages in ColdCached; unwritten private pages still free.
+        kv_mgr_->ReleaseSequence(slot_idx, seq_id, /*keep_in_cache=*/true);
         throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, e.what());
       }
     }

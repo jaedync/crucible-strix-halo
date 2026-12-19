@@ -580,9 +580,9 @@ inline Dsv41PagedKvOptions PlanDsv41PagedKvOptions(
     throw Failure(CRUCIBLE_E_INVALID_ARGUMENT,
                   "deepseekv41: cannot specify both --kv-pool-pages and --kv-pages-per-segment");
   }
-  if ((sc.kv_min_segments > 0 || sc.kv_max_segments > 0) && sc.kv_pages_per_segment == 0 && sc.kv_pool_pages == 0) {
+  if ((sc.kv_min_segments > 0 || sc.kv_max_segments > 0) && sc.kv_pages_per_segment == 0) {
     throw Failure(CRUCIBLE_E_INVALID_ARGUMENT,
-                  "deepseekv41: --kv-min-segments/--kv-max-segments require --kv-pages-per-segment or --kv-pool-pages");
+                  "deepseekv41: --kv-min-segments/--kv-max-segments require --kv-pages-per-segment");
   }
   if (sc.kv_min_segments > 0 && sc.kv_max_segments > 0 && sc.kv_min_segments > sc.kv_max_segments) {
     throw Failure(CRUCIBLE_E_INVALID_ARGUMENT,
@@ -601,9 +601,9 @@ inline Dsv41PagedKvOptions PlanDsv41PagedKvOptions(
   const uint64_t fixed =
       n_slots * (uint64_t(geom.fixed_slot_bytes) + uint64_t(geom.rollback_bytes) + geom.page_payload_bytes) +
       geom.page_payload_bytes;
-  // MemAvailable can miss GPU allocations (LXC containers), so subtract any configured expert arena on the host
-  // side and take the minimum with GPU GTT+VRAM headroom when DRM counters are present.
-  const uint64_t host_fixed = fixed + expert_arena_bytes;
+  // When DRM counters are present, gtt_used + vram_used (and bare-metal MemAvailable) already reflect any
+  // hipMalloc'd expert arena, so deduct expert_arena_bytes from host_avail_bytes only when DRM counters are absent.
+  const uint64_t host_fixed = gpu_counters.has_value() ? fixed : (fixed + expert_arena_bytes);
   const uint64_t host_headroom =
       host_avail_bytes > reserve_bytes + host_fixed ? host_avail_bytes - reserve_bytes - host_fixed : 0u;
   uint64_t headroom = host_headroom;
@@ -2054,10 +2054,10 @@ class DeepseekV41HostServe final : public ServeBackend {
       throw ServeEnded(CRUCIBLE_E_INVALID_ARGUMENT, 2,
                        "deepseekv41 serve: cannot specify both --kv-pool-pages and --kv-pages-per-segment");
     }
-    if ((sc.kv_min_segments > 0 || sc.kv_max_segments > 0) && sc.kv_pages_per_segment == 0 && sc.kv_pool_pages == 0) {
+    if ((sc.kv_min_segments > 0 || sc.kv_max_segments > 0) && sc.kv_pages_per_segment == 0) {
       throw ServeEnded(
           CRUCIBLE_E_INVALID_ARGUMENT, 2,
-          "deepseekv41 serve: --kv-min-segments/--kv-max-segments require --kv-pages-per-segment or --kv-pool-pages");
+          "deepseekv41 serve: --kv-min-segments/--kv-max-segments require --kv-pages-per-segment");
     }
     if (sc.kv_min_segments > 0 && sc.kv_max_segments > 0 && sc.kv_min_segments > sc.kv_max_segments) {
       throw ServeEnded(CRUCIBLE_E_INVALID_ARGUMENT, 2,
