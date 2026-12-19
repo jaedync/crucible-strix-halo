@@ -416,6 +416,27 @@ static void TestCacheBaseLookup(Engine& e, SequenceState& a, SequenceState& b,
   }
   stop_mutator.store(true, std::memory_order_relaxed);
   mutator.join();
+
+  // Reuse a cancelled ticket after Prepare but before commit. Neither the old
+  // commit nor its error cleanup may consume the new one-row reservation.
+  auto old = req_b;
+  old.pd_ticket.assign(64, '7');
+  old.ids.resize(kPrefillRows);
+  auto stale = make_snapshot(old.ids);
+  auto replacement = old;
+  replacement.ids.resize(1);
+  auto fresh = make_snapshot(replacement.ids);
+  SnapshotChunkPool::Instance().SetPinnedLimit(0);
+  assert(receiver->ReserveTicket(old.pd_ticket, old.ids.size(), false));
+  std::function<void()> reuse = [&] {
+    receiver->Cancel(old.pd_ticket);
+    assert(receiver->ReserveTicket(replacement.pd_ticket, replacement.ids.size(), false));
+  };
+  before_pin.store(&reuse);
+  Reject([&] { pd::Publish(cfg, old, *stale, head, kPrefillRows, 48, logits); });
+  assert(!receiver->Claim(old));
+  pd::Publish(cfg, replacement, *fresh, head, kPrefillRows, 48, logits);
+  assert(receiver->Claim(replacement));
 }
 
 int main() {

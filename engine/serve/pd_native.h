@@ -237,8 +237,9 @@ class Receiver {
     std::weak_ptr<std::vector<float>> logits;
     size_t charge;
   };
-  struct Promise { size_t charge; Clock::time_point expiry; };
+  struct Promise { size_t charge; Clock::time_point expiry; uint64_t generation; };
   std::map<std::string, Promise> promised_;
+  uint64_t generation_ = 0;
   std::vector<Credit> credits_;
   size_t peak_ = 0;
   static constexpr auto lifetime = std::chrono::minutes(10);
@@ -255,7 +256,21 @@ class Receiver {
   std::unique_ptr<wire::Listener> listener_;
   std::jthread worker_, expiry_;
 
-  std::shared_ptr<Ready> Prepare(const std::vector<char>& h, const std::string& ticket) {
+  // The caller holds mutex_. A cancellation or expiry can make the ticket available for a new reservation.
+  bool ErasePromise(const std::string& ticket, uint64_t generation) {
+    auto it = promised_.find(ticket);
+    if (it == promised_.end() || it->second.generation != generation) return false;
+    promised_.erase(it);
+    return true;
+  }
+  std::shared_ptr<Ready> Prepare(const std::vector<char>& h, const std::string& ticket, Promise& promise) {
+    // Bind even a malformed transfer to the reservation that its error cleanup may release.
+    {
+      std::lock_guard lock(mutex_);
+      auto it = promised_.find(ticket);
+      if (it == promised_.end()) throw std::runtime_error("PD missing or insufficient credit");
+      promise = it->second;
+    }
     const char* p=h.data();
     size_t left=h.size();
     auto read=[&](void* dst,size_t n) {
@@ -294,18 +309,15 @@ class Receiver {
       for (auto span:QsaSnapshotSpans(kv_,slots,index==kLayers?size_t(mpos):n,pool_)) total+=span.bytes;
     if (total>budget_ || left<sizeof(int)*n+8+item->tenant.size()) throw std::runtime_error("invalid PD length");
     const auto need = Ready::Charge(total, n);
-    {
-      std::lock_guard lock(mutex_);
-      auto it = promised_.find(ticket);
-      if (it == promised_.end() || it->second.expiry <= Clock::now() || need > it->second.charge)
-        throw std::runtime_error("PD missing or insufficient credit");
-    }
+    if (promise.expiry <= Clock::now() || need > promise.charge)
+      throw std::runtime_error("PD missing or insufficient credit");
     // Never initialize the logits buffer under the device worker's lock.
     item->logits = std::make_shared<std::vector<float>>(kVocab);
     {
       std::lock_guard lock(mutex_);
       auto it = promised_.find(ticket);
-      if (it == promised_.end()) throw std::runtime_error("PD credit cancelled");
+      if (it == promised_.end() || it->second.generation != promise.generation)
+        throw std::runtime_error("PD credit cancelled");
       // Preserve the zero-byte promise as a cancellation token through commit.
       credits_.push_back({item->snapshot, item->logits, need});
       it->second.charge = 0;
@@ -334,12 +346,13 @@ class Receiver {
       std::shared_ptr<Ready> next,held;
       std::shared_ptr<const ConversationSnapshot> cached_base;
       std::string ticket;
+      Promise promise{};
       wire::Snapshot base;
       try {
         const auto stats=listener_->Receive([&](const std::string& id,const std::vector<char>& h) {
           if (!ParseTenantHex(id)) throw std::runtime_error("invalid PD ticket");
           ticket=id;
-          next=Prepare(h, ticket);
+          next=Prepare(h, ticket, promise);
           {
             std::lock_guard lock(mutex_);
             held=base_;
@@ -382,7 +395,7 @@ class Receiver {
           next->hashes=received.hashes;
           next->expiry = Clock::now() + lifetime;
           std::lock_guard lock(mutex_);
-          if (!promised_.erase(ticket)) throw std::runtime_error("PD credit cancelled");
+          if (!ErasePromise(ticket, promise.generation)) throw std::runtime_error("PD credit cancelled");
           seen_.emplace(ticket,next->expiry);
           staged_.emplace(ticket,next);
           base_=next;
@@ -393,7 +406,7 @@ class Receiver {
         if (cancelled_) break;
         if (!ticket.empty()) {
           std::lock_guard lock(mutex_);
-          promised_.erase(ticket);
+          ErasePromise(ticket, promise.generation);
         }
         std::fprintf(stderr,"pd_receive refused: %s\n",ex.what());
         // Back off on persistent accept failures, such as exhausted file descriptors.
@@ -464,7 +477,7 @@ class Receiver {
       held = Used();
       if (cost > budget_ - held) return false;
     }
-    promised_.emplace(ticket, Promise{cost, now + lifetime});
+    promised_.emplace(ticket, Promise{cost, now + lifetime, ++generation_});
     peak_ = std::max(peak_, held + cost);
     std::fprintf(stderr, "pd_credit rows=%zu bytes=%zu held=%zu peak=%zu budget=%zu\n",
                  rows, cost, held + cost, peak_, budget_);
