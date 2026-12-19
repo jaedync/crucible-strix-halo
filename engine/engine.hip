@@ -415,9 +415,9 @@ class Engine {
 
     for (int slot = 0; slot < opts.max_slots; ++slot) {
       SequenceState& s = *sequences_[size_t(slot)];
-      for (int l = 0; l < kLayers; ++l) {
-        if (IsQsa(l)) {
-          const int qi = QsaUnifiedKvSlab::TrunkQsaIndex(l);
+      for (const auto& [l, _] : s.qc) {
+        const int qi = QsaUnifiedKvSlab::TrunkQsaIndex(l);
+        if (qi >= 0) {
           s.BindPagedQsa(l, paged_kv_slab_->LayerSegsPtr(qi), paged_kv_slab_->SlotPageIdsPtr(slot));
         }
       }

@@ -3,12 +3,12 @@
 // content-addressed 64-token prefix sharing + O(1) GDN checkpoints, tenant/ablation/image/RoPE
 // isolation, thermal-safe async SSD spill/reload, LIFO pause & single-session pool_limit,
 // and exact schema_version: 1 KvPoolStatusJson contract.
-#include "engine/layers/cache_storage.h"
-#include "engine/runtime/ablate_request.h"
-#include "engine/runtime/kv_page_pool.h"
-#include "engine/runtime/qwen4_kv_pool.h"
-#include "engine/serve/batch_serve_loop.h"
-#include "tests/batch_mock_engine.h"
+#include "../engine/layers/cache_storage.h"
+#include "../engine/runtime/ablate_request.h"
+#include "../engine/runtime/kv_page_pool.h"
+#include "../engine/runtime/qwen4_kv_pool.h"
+#include "../engine/serve/batch_serve_loop.h"
+#include "batch_mock_engine.h"
 
 #include <algorithm>
 #include <cassert>
