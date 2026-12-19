@@ -424,8 +424,10 @@ Each compression ratio is a power of two that divides 64, so a compressed group 
 
 - [test_deepseekv41_unified_kv.cc](../tests/deepseekv41/test_deepseekv41_unified_kv.cc): host suites, normal and ASan+UBSan clean, including the #176 idle threshold regression test (it fails with the old `3/4` threshold).
 - [test_deepseekv41_paged_kernels_gpu.hip](../tests/deepseekv41/test_deepseekv41_paged_kernels_gpu.hip): Flash HD=512 attention (scalar, WMMA 16/32, prefill, staged expansion, split, batched) and the indexer (tiled, byte, IU4). Paged and flat outputs are bit-identical (`3,847,488` values per mode) for both tiers at 32 and 64 rows per page. A wrong page table changes the scores (negative control).
-- [test_deepseekv41_unified_kv_gpu.hip](../tests/deepseekv41/test_deepseekv41_unified_kv_gpu.hip): the synthetic model on dirty, scattered pages across segments. Prefill, decode, cross-slot batch, DSpark verify and rollback, and the real manager with grid and off-grid turn checkpoint hits. `161,792` logits are bit-identical to the flat layout in default and `CRUCIBLE_EXACT=1` numerics (`0.0` KLD).
+- [test_deepseekv41_unified_kv_gpu.hip](../tests/deepseekv41/test_deepseekv41_unified_kv_gpu.hip): the synthetic model on dirty, scattered pages across segments. Prefill, decode, cross-slot batch, DSpark verify and rollback, and the real manager with grid and off-grid turn checkpoint hits (the off-grid hit has an open ratio-2 compressor group). `161,280` logits are bit-identical to the flat layout in default and `CRUCIBLE_EXACT=1` numerics (`0.0` KLD).
 - Register spill audit (`tools/kernel_regs.py check-spills` on `libcrucible_deepseekv41.so`): `245` kernels, `0` with scratch or spills.
+
+Mutation checks: a restore that skips the Engram tail or the compressor groups fails the manager suite.
 
 Remaining work: session wiring in `deepseekv41_ffi.hip` (open, prefill, step, verify, close, `TickMaintenance`, `KvPoolStatusJson`), backend `kv_pool_status` and `--state-dir`, Rust UMA sizing, live HTTP gates and A/B decode throughput.
 

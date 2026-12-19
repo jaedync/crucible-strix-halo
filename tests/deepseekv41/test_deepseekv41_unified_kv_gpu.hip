@@ -334,8 +334,9 @@ static void TestManagerTurnCheckpoints(DeepseekV41GpuModel& m, const Dsv41Device
     mgr.MarkWrittenTokens(seq, size_t(st.pos));
   };
 
-  // Turn 1 on slot 0: 150-token prompt, then 42 decode steps to a 192-token page boundary.
-  const auto prompt = MakePrompt(150, V, 5150u);
+  // Turn 1 on slot 0: 151-token prompt (odd, so a ratio-2 compressor group is open at the checkpoint), then 41
+  // decode steps to a 192-token page boundary.
+  const auto prompt = MakePrompt(151, V, 5150u);
   Dsv41DeviceState ref;
   ref.Init(cfg, kCtx, true, w.engram_token_map, native);
   std::vector<float> lf, lp;
@@ -349,7 +350,7 @@ static void TestManagerTurnCheckpoints(DeepseekV41GpuModel& m, const Dsv41Device
   CHECK(mgr.CaptureCheckpoint(0, 1, o1.effective_tenant, prompt, no_images, coherent(prompt.size()), false));
   std::vector<int> hist = prompt;
   int tok = Argmax(lf, 0, V);
-  for (int step = 0; step < 42; ++step) {
+  for (int step = 0; step < 41; ++step) {
     const auto f = RunDsv41ForwardTu(m, {tok}, ref, false, exact, stream);
     const auto g = RunDsv41ForwardTu(m, {tok}, s0, false, exact, stream);
     commit(0, 1, tok, s0);
@@ -388,17 +389,17 @@ static void TestManagerTurnCheckpoints(DeepseekV41GpuModel& m, const Dsv41Device
   }
   mgr.ReleaseSequence(1, 2, true);
 
-  // Turn 3 on slot 0 (still holds turn 1 state): off-grid hit at 150 tokens restores a 22-token tail page.
+  // Turn 3 on slot 0 (still holds turn 1 state): off-grid hit at 151 tokens restores a 23-token tail page.
   std::vector<int> p3 = prompt;
   for (int i = 0; i < 6; ++i) p3.push_back((7 * i + 11) % (V - 4) + 3);
-  const std::vector<int> suffix(p3.begin() + 150, p3.end());
+  const std::vector<int> suffix(p3.begin() + 151, p3.end());
   Dsv41DeviceState ref3;
   ref3.Init(cfg, kCtx, true, w.engram_token_map, native);
   std::vector<float> l3;
   Prefill(m, prompt, ref3, exact, stream, l3);
   const auto f3 = RunDsv41ForwardTu(m, suffix, ref3, false, exact, stream);
   const auto o3 = mgr.OpenSequence(0, 3, 3, crucible::kLocalTenant, "", p3, no_images, false, "auto", true);
-  CHECK(o3.admitted && o3.matched_tokens == 150u);
+  CHECK(o3.admitted && o3.matched_tokens == 151u);
   storage.FinishRestore(0, o3.matched_tokens, o3.matched_mtp_valid);
   const auto g3 = RunDsv41ForwardTu(m, suffix, s0, false, exact, stream);
   CheckBits(g3, f3, "mgr_offgrid_restore");
