@@ -234,7 +234,7 @@ impl<S: Startup> Main<'_, S> {
 }
 
 /// The home folder of a user (pwd.getpwnam or getpwuid).
-fn home_of(user: Option<&str>) -> Option<String> {
+pub(super) fn home_of(user: Option<&str>) -> Option<String> {
     // SAFETY: getpwnam/getpwuid return a pointer into static storage or null; it is read at once.
     unsafe {
         let entry = match user {
@@ -513,6 +513,45 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
     }
     let family = hy4_start(m, args)?;
     let hy4 = family.model == ModelFamily::Hy4;
+    let mut expert_fingerprint: Option<String> = None;
+    let expert_stream = if family.model == ModelFamily::DeepseekV41 {
+        let checkpoint = m.fs(&args.str("checkpoint").unwrap_or_default());
+        let expert_store = match args.str("dsv41_expert_store") {
+            Some(raw) if raw.is_empty() => Some(String::new()),
+            Some(raw) => {
+                let expanded = m.expanduser(&raw).map_err(Flow::Raise)?;
+                let resolved = normalize_path(&m.fs(&expanded).to_string_lossy());
+                args.set("dsv41_expert_store", Arg::Str(resolved.clone()));
+                Some(resolved)
+            }
+            None => None,
+        };
+        let mut stream = super::uma_fit::resolve_dsv41_expert_stream(
+            args.int("dsv41_expert_cache"),
+            expert_store.as_deref(),
+            args.flag("dsv41_expert_trace"),
+            &checkpoint,
+        )
+        .map_err(|e| m.error(&e))?;
+        if let Some(stream) = stream.as_mut() {
+            let cfg = formats::deepseekv41_config(&checkpoint).map_err(|e| m.error(&e))?;
+            let fp = super::uma_fit::validate_dsv41_expert_stream(&checkpoint, &cfg, stream)
+                .map_err(|e| m.error(&e))?;
+            stream.fingerprint = Some(fp.clone());
+            expert_fingerprint = Some(fp);
+        }
+        stream
+    } else {
+        if args.int("dsv41_expert_cache").is_some()
+            || args.str("dsv41_expert_store").is_some()
+            || args.flag("dsv41_expert_trace")
+        {
+            return Err(m.error(
+                "--dsv41-expert-cache/--dsv41-expert-store/--dsv41-expert-trace are for DeepSeek-V4.1-Flash checkpoints only",
+            ));
+        }
+        None
+    };
     let default_thinking = args.str("default_thinking").map_or_else(|| family.model.thinking(), |s| s == "on");
     // The three service names leave the environment here, so that no later child process inherits them.
     let pid = m.s.pid();
@@ -866,7 +905,7 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
             Err(raised) => return Err(Flow::Raise(raised)),
         }
     }
-    if vision_on && family.model != ModelFamily::NemoChonk {
+    if family.model != ModelFamily::NemoChonk {
         if let Some(host) = m.s.host_memory() {
             let ckpt_path = m.fs(&checkpoint);
             let kv_dtype = args.str("kv_cache_dtype");
@@ -889,20 +928,31 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
                 short_ctx: if serial { 0 } else { short_ctx },
                 cache_mib: conversation_cache_mib,
                 reserve_override_mib: uma_reserve_override,
+                expert_stream: expert_stream.as_ref(),
             };
-            let vision_required =
-                vision_mode == options::VisionMode::On || options::vision_required_by_flags(args);
-            match super::uma_fit::check_serve_vision_uma(&check) {
-                super::uma_fit::VisionUmaOutcome::Fit => {}
-                super::uma_fit::VisionUmaOutcome::DegradeToText(msg) => {
-                    if vision_required {
+            if vision_on {
+                let vision_required =
+                    vision_mode == options::VisionMode::On || options::vision_required_by_flags(args);
+                match super::uma_fit::check_serve_vision_uma(&check) {
+                    super::uma_fit::VisionUmaOutcome::Fit => {}
+                    super::uma_fit::VisionUmaOutcome::DegradeToText(msg) => {
+                        if vision_required {
+                            return Err(m.error(&msg));
+                        }
+                        vision_on = false;
+                        m.say(formats::VISION_DEGRADED_NOTE);
+                    }
+                    super::uma_fit::VisionUmaOutcome::Refuse(msg) => {
                         return Err(m.error(&msg));
                     }
-                    vision_on = false;
-                    m.say(formats::VISION_DEGRADED_NOTE);
                 }
-                super::uma_fit::VisionUmaOutcome::Refuse(msg) => {
-                    return Err(m.error(&msg));
+            } else {
+                match super::uma_fit::check_serve_text_uma(&check) {
+                    super::uma_fit::VisionUmaOutcome::Fit => {}
+                    super::uma_fit::VisionUmaOutcome::Refuse(msg)
+                    | super::uma_fit::VisionUmaOutcome::DegradeToText(msg) => {
+                        return Err(m.error(&msg));
+                    }
                 }
             }
         }
@@ -993,6 +1043,18 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
     }
     if let Some(l) = args.str("lora") {
         engine_options.extend(["--lora".into(), l]);
+    }
+    if let Some(mib) = args.int("dsv41_expert_cache") {
+        engine_options.extend(["--dsv41-expert-cache".into(), mib.to_string()]);
+    }
+    if let Some(dir) = args.str("dsv41_expert_store") {
+        engine_options.extend(["--dsv41-expert-store".into(), dir]);
+    }
+    if args.flag("dsv41_expert_trace") {
+        engine_options.push("--dsv41-expert-trace".into());
+    }
+    if let Some(fp) = &expert_fingerprint {
+        engine_options.extend(["--dsv41-expert-fingerprint".into(), fp.clone()]);
     }
     if serial && !matches!(family.model, ModelFamily::Glm | ModelFamily::Inkling | ModelFamily::DeepseekV41) {
         engine_options.extend(["--mtp-prefix".into(), mtp_window.to_string()]);
@@ -1993,6 +2055,7 @@ mod tests {
         service_has_vision: Option<bool>,
         service_max_body_mib: Option<i64>,
         host_memory: Option<super::super::uma_fit::HostMemory>,
+        home: Option<String>,
     }
 
     impl SpyStartup {
@@ -2006,11 +2069,17 @@ mod tests {
                 service_has_vision: None,
                 service_max_body_mib: None,
                 host_memory: None,
+                home: None,
             }
         }
 
         fn with_host_memory(mut self, host: super::super::uma_fit::HostMemory) -> Self {
             self.host_memory = Some(host);
+            self
+        }
+
+        fn with_home(mut self, home: String) -> Self {
+            self.home = Some(home);
             self
         }
     }
@@ -2024,7 +2093,9 @@ mod tests {
         fn cwd(&self) -> PathBuf { std::env::temp_dir() }
         fn uid(&self) -> u32 { 1000 }
         fn root(&self) -> PathBuf { std::env::temp_dir() }
-        fn env(&self, _name: &str) -> Option<String> { None }
+        fn env(&self, name: &str) -> Option<String> {
+            if name == "HOME" { self.home.clone() } else { None }
+        }
         fn env_pop(&mut self, _name: &str) -> Option<String> { None }
         fn env_set(&mut self, _name: &str, _value: &str) {}
         fn write(&mut self, _stream: Stream, text: &str) { self.stderr.push_str(text); }
@@ -2197,6 +2268,130 @@ mod tests {
     }
 
     #[test]
+    fn dsv41_expert_stream_options_forward_resolved_store_and_trace() {
+        let s = Scratch::new("spy-dsv41-expert");
+        std::fs::write(
+            s.0.join("config.json"),
+            r#"{"model_type":"deepseek_v41","hidden_size":128,"num_hidden_layers":1,"n_routed_experts":1,"num_experts_per_tok":1,"moe_intermediate_size":128}"#,
+        )
+        .unwrap();
+        std::fs::write(s.0.join("model.safetensors.index.json"), r#"{"weight_map":{}}"#).unwrap();
+        let cfg = formats::deepseekv41_config(&s.0).unwrap();
+        super::super::uma_fit::write_dsv41_test_sidecar(&s.0, &s.0.join("sidecar"), &cfg, 512);
+        let ckpt = s.0.to_string_lossy().into_owned();
+
+        // Relative store path: m.fs anchors it at the process cwd and forwards the resolved path.
+        let rel = format!("{}/sidecar", s.0.file_name().unwrap().to_string_lossy());
+        let expected_rel = std::env::temp_dir().join(&rel).to_string_lossy().into_owned();
+        let mut spy = SpyStartup::new(vec![
+            "crucible".into(),
+            ckpt.clone(),
+            "--dsv41-expert-cache".into(),
+            "512".into(),
+            "--dsv41-expert-store".into(),
+            rel,
+            "--dsv41-expert-trace".into(),
+            "--no-update-check".into(),
+        ]);
+        assert_eq!(main(&mut spy), Flow::Return(0), "{}", spy.stderr);
+        assert!(spy.engine_options.windows(2).any(|w| w == ["--dsv41-expert-cache", "512"]), "{:?}", spy.engine_options);
+        assert!(
+            spy.engine_options.windows(2).any(|w| w[0] == "--dsv41-expert-store" && w[1] == expected_rel),
+            "{:?}",
+            spy.engine_options
+        );
+        assert!(spy.engine_options.iter().any(|x| x == "--dsv41-expert-trace"), "{:?}", spy.engine_options);
+        let fp_pos = spy
+            .engine_options
+            .iter()
+            .position(|x| x == "--dsv41-expert-fingerprint")
+            .expect("verified source fingerprint forwarded to plugin");
+        assert_eq!(spy.engine_options[fp_pos + 1].len(), 64);
+
+        // Tilde expansion uses HOME (m.expanduser) before m.fs and validation.
+        let mut spy_home = SpyStartup::new(vec![
+            "crucible".into(),
+            ckpt,
+            "--dsv41-expert-cache".into(),
+            "512".into(),
+            "--dsv41-expert-store".into(),
+            "~/sidecar".into(),
+            "--no-update-check".into(),
+        ])
+        .with_home(s.0.to_string_lossy().into_owned());
+        assert_eq!(main(&mut spy_home), Flow::Return(0), "{}", spy_home.stderr);
+        let expected_home = s.0.join("sidecar").to_string_lossy().into_owned();
+        assert!(
+            spy_home.engine_options.windows(2).any(|w| w[0] == "--dsv41-expert-store" && w[1] == expected_home),
+            "{:?}",
+            spy_home.engine_options
+        );
+    }
+
+    #[test]
+    fn direct_text_startup_enforces_uma_fit_and_default_store_strips_trailing_slash() {
+        use super::super::uma_fit::{self, HostMemory, MemoryClass};
+        let s = Scratch::new("spy-dsv41-text-uma");
+        std::fs::write(
+            s.0.join("config.json"),
+            r#"{"model_type":"deepseek_v41","hidden_size":128,"num_hidden_layers":1,"n_routed_experts":1,"num_experts_per_tok":1,"moe_intermediate_size":128}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            s.0.join("model.safetensors.index.json"),
+            r#"{"weight_map":{"model.layers.0.ffn.experts.0.w1.weight":"model.safetensors","model.layers.0.attn_norm.weight":"model.safetensors"}}"#,
+        )
+        .unwrap();
+        let header = r#"{"model.layers.0.ffn.experts.0.w1.weight":{"dtype":"BF16","shape":[128,128]},"model.layers.0.attn_norm.weight":{"dtype":"BF16","shape":[128]}}"#;
+        let mut shard = (header.len() as u64).to_le_bytes().to_vec();
+        shard.extend_from_slice(header.as_bytes());
+        std::fs::write(s.0.join("model.safetensors"), shard).unwrap();
+        let cfg = formats::deepseekv41_config(&s.0).unwrap();
+        // Place the sidecar at the default sibling path; --dsv41-expert-store is omitted.
+        let sidecar = std::path::PathBuf::from(format!("{}-expert-sidecar", s.0.to_string_lossy()));
+        let _ = std::fs::remove_dir_all(&sidecar);
+        uma_fit::write_dsv41_test_sidecar(&s.0, &sidecar, &cfg, 512);
+        let ckpt = format!("{}/", s.0.to_string_lossy());
+
+        let host = HostMemory {
+            mem_total_kb: Some((110u64 << 30) / 1024),
+            mem_available_kb: Some((110u64 << 30) / 1024),
+            kfd_gfx: vec!["gfx1151".into()],
+            class: MemoryClass::Full128G,
+        };
+        // A 256 GiB streaming cache exceeds 110 GiB available RAM and must be refused even text-only.
+        let mut spy = SpyStartup::new(vec![
+            "crucible".into(),
+            ckpt.clone(),
+            "--dsv41-expert-cache".into(),
+            "262144".into(),
+            "--no-update-check".into(),
+        ])
+        .with_host_memory(host);
+        assert_eq!(main(&mut spy), Flow::Exit(2), "{}", spy.stderr);
+        assert!(spy.stderr.contains("UMA memory fit refused"), "{}", spy.stderr);
+        assert!(!spy.engine_options.iter().any(|o| o == "--dsv41-expert-store"), "{:?}", spy.engine_options);
+
+        // The same trailing-slash checkpoint and 512 MiB cache pass with a generous host.
+        let host = HostMemory {
+            mem_total_kb: Some((512u64 << 30) / 1024),
+            mem_available_kb: Some((512u64 << 30) / 1024),
+            kfd_gfx: vec!["gfx1151".into()],
+            class: MemoryClass::Full128G,
+        };
+        let mut spy_ok = SpyStartup::new(vec![
+            "crucible".into(),
+            ckpt,
+            "--dsv41-expert-cache".into(),
+            "512".into(),
+            "--no-update-check".into(),
+        ])
+        .with_host_memory(host);
+        assert_eq!(main(&mut spy_ok), Flow::Return(0), "{}", spy_ok.stderr);
+        let _ = std::fs::remove_dir_all(&sidecar);
+    }
+
+    #[test]
     fn memory_reserve_gib_sets_both_reserves_and_respects_specific_overrides() {
         let q4 = Scratch::new("spy-mem-res");
         std::fs::write(q4.0.join("config.json"), r#"{"model_type":"qwen4_moe","hidden_size":2048}"#).unwrap();
@@ -2275,7 +2470,9 @@ mod tests {
             None,
             MoeFit::resolve(None, None, false),
             false,
-        );
+            None,
+        )
+        .unwrap();
         let text_need_1 = uma_fit::qwen_or_flashnext_need_bytes(
             &q4.0, &fp_txt, &st_txt, &moe_txt, false, false, 1, 262_144, 0, 0, 2048, 8192,
         );
@@ -2373,7 +2570,9 @@ mod tests {
             None,
             MoeFit::resolve(None, None, false),
             false,
-        );
+            None,
+        )
+        .unwrap();
         let fn_need = uma_fit::qwen_or_flashnext_need_bytes(
             &fn_dir.0, &fp_fn, &st_fn, &moe_fn, false, false, 1, 262_144, 0, 0, 2048, 8192,
         );

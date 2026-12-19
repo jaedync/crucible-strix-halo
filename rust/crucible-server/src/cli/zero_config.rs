@@ -677,6 +677,35 @@ pub fn prepare_serve_with(
     prepare_serve_full(argv, existing_ple_env, host, hf_opts, mtp_opts, None)
 }
 
+/// Resolve `--dsv41-expert-store` the way `run.rs` resolves `m.expanduser` + `m.fs`: expand a
+/// leading `~`, then anchor a relative path at the current directory, matching `--dflash` / `--lora`.
+fn resolve_dsv41_expert_store_path(raw: &str) -> Result<String, String> {
+    if raw.is_empty() {
+        return Ok(String::new());
+    }
+    let expanded = if let Some(stripped) = raw.strip_prefix('~') {
+        let (user, rest) = match stripped.find('/') {
+            Some(i) => (&stripped[..i], &stripped[i..]),
+            None => (stripped, ""),
+        };
+        let home = if user.is_empty() {
+            std::env::var("HOME").ok().filter(|h| !h.is_empty())
+        } else {
+            super::run::home_of(Some(user))
+        };
+        let home = home.ok_or_else(|| "Could not determine home directory.".to_string())?;
+        format!("{}{}", home.trim_end_matches('/'), rest)
+    } else {
+        raw.to_string()
+    };
+    if expanded.starts_with('/') {
+        Ok(options::normalize_path(&expanded))
+    } else {
+        let cwd = std::env::current_dir().map_err(|e| format!("cannot determine current directory: {e}"))?;
+        Ok(options::normalize_path(&format!("{}/{}", cwd.to_string_lossy(), expanded)))
+    }
+}
+
 /// Same as [`prepare_serve_with`], with an optional injectable SSD state-dir probe for auto-managed KV spillover.
 pub fn prepare_serve_full(
     argv: &[String],
@@ -769,6 +798,31 @@ pub fn prepare_serve_full(
         return Ok(PreparedServe { argv: out, set_ple_host, notes });
     };
     let parsed = options::Args(parsed);
+    let dsv41_expert_stream = if is_deepseekv41 {
+        let expert_store = match parsed.str("dsv41_expert_store") {
+            Some(raw) => Some(resolve_dsv41_expert_store_path(&raw)?),
+            None => None,
+        };
+        let mut stream = uma_fit::resolve_dsv41_expert_stream(
+            parsed.int("dsv41_expert_cache"),
+            expert_store.as_deref(),
+            parsed.flag("dsv41_expert_trace"),
+            &ckpt,
+        )
+        .map_err(|e| e.to_string())?;
+        if let Some(stream) = stream.as_mut() {
+            stream.fingerprint = Some(uma_fit::dsv41_checkpoint_fingerprint(&ckpt));
+        }
+        stream
+    } else {
+        if parsed.int("dsv41_expert_cache").is_some()
+            || parsed.str("dsv41_expert_store").is_some()
+            || parsed.flag("dsv41_expert_trace")
+        {
+            return Err("--dsv41-expert-cache/--dsv41-expert-store/--dsv41-expert-trace are for DeepSeek-V4.1-Flash checkpoints only".into());
+        }
+        None
+    };
     let explicit_window = parsed.int("mtp_window");
     let window = explicit_window.unwrap_or_else(|| crate::request::default_mtp_window(qwen4));
     if !(0..=crate::api::MAX_MTP_WINDOW).contains(&window) {
@@ -874,8 +928,15 @@ pub fn prepare_serve_full(
         let attempts: &[bool] = if can_degrade { &[true, false] } else { &[initial_vision] };
         let mut resolved: Option<(uma_fit::CheckpointFootprint, uma_fit::SlotStorage, super::moe_fit::MoeFit, uma_fit::UmaDefaults, bool, bool)> = None;
         for (idx_try, &try_vision) in attempts.iter().enumerate() {
-            let (fp, storage, moe) =
-                uma_fit::measure_checkpoint_for_run(&ckpt, window, dtype.as_deref(), moe_base, try_vision);
+            let (fp, storage, moe) = uma_fit::measure_checkpoint_for_run(
+                &ckpt,
+                window,
+                dtype.as_deref(),
+                moe_base,
+                try_vision,
+                dsv41_expert_stream.as_ref(),
+            )
+            .map_err(|e| e.to_string())?;
             let run = memory_fit::GlmRun {
                 prefill: moe.prefill.unwrap_or(0),
                 mtp: window != 0,
@@ -2446,7 +2507,9 @@ mod tests {
             None,
             super::super::moe_fit::MoeFit::default(),
             false,
-        );
+            None,
+        )
+        .unwrap();
         let text_need = fp_txt.weights_bytes
             + fp_txt.head_screen_bytes
             + moe_txt.stage_bytes(true)
@@ -2641,7 +2704,9 @@ mod tests {
             None,
             super::super::moe_fit::MoeFit::default(),
             true,
-        );
+            None,
+        )
+        .unwrap();
         let need_d_32k = uma_fit::qwen_or_flashnext_need_bytes(
             &dense, &fp_d, &st_d, &moe_d, false, true, 4, 32_768, 0, 0, 2048, 8192,
         );
@@ -2723,5 +2788,28 @@ mod tests {
         std::fs::create_dir_all(dir.join("unrelated_dir")).unwrap();
         assert!(state_dir_has_no_foreign_files(&dir, uid).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dsv41_expert_store_path_resolves_relative_and_absolute() {
+        assert_eq!(resolve_dsv41_expert_store_path("").unwrap(), "");
+        assert_eq!(
+            resolve_dsv41_expert_store_path("/tmp/./sidecar//").unwrap(),
+            options::normalize_path("/tmp/sidecar")
+        );
+        let cwd = std::env::current_dir().unwrap();
+        assert_eq!(
+            resolve_dsv41_expert_store_path("relative/sidecar").unwrap(),
+            cwd.join("relative/sidecar").to_string_lossy()
+        );
+        let stream = uma_fit::resolve_dsv41_expert_stream(
+            Some(512),
+            None,
+            false,
+            std::path::Path::new("/tmp/ckpt/"),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(stream.store_dir, std::path::PathBuf::from("/tmp/ckpt-expert-sidecar"));
     }
 }

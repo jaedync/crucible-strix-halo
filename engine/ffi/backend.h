@@ -45,6 +45,12 @@ struct LoadConfig {
   // Backends that allocate the entire slot at load need the reserve before CreateSession.
   int host_reserve_mib = 8192;
   bool vision = false;
+  // DeepSeek-V4.1-Flash routed-expert streaming (CLI --dsv41-expert-cache etc.).
+  uint64_t dsv41_expert_cache_mib = 0;
+  std::string dsv41_expert_store;
+  bool dsv41_expert_trace = false;
+  // Internal parent-verified source-weight fingerprint; empty means the plugin hashes source itself.
+  std::string dsv41_expert_fingerprint;
 };
 
 struct EngineInfo {

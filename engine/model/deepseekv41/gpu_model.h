@@ -787,7 +787,8 @@ inline void RunDeviceMoeSublayer(const Dsv41DeviceLinear& gate_proj, const float
                                  const uint8_t* d_image_mask, int rows, bool exact_mode, Dsv41DeviceWorkspace& ws,
                                  float* sub_out, hipStream_t stream, Dsv41PhaseProfiler* prof = nullptr,
                                  int route_skip = 0, int denom_k = 0, int native_k = 0,
-                                 const Dsv41RowMoeRouteArgs* mixed_routes = nullptr) {
+                                 const Dsv41RowMoeRouteArgs* mixed_routes = nullptr,
+                                 Dsv41ExpertStore* expert_store = nullptr, int expert_layer = -1) {
   const int H = g.hidden_size;
   const int I = g.moe_intermediate_size;
   if (rows <= route_skip || topk <= 0) return;
@@ -853,6 +854,14 @@ inline void RunDeviceMoeSublayer(const Dsv41DeviceLinear& gate_proj, const float
     }
     CheckLaunch("MoeGate");
     if (prof) prof->StopGpu(stream, prof->moe_gate_ms);
+
+    if (expert_store != nullptr) {
+      const size_t n_ids = static_cast<size_t>(total_slots);
+      std::vector<int> host_ids(n_ids);
+      HIP_OK(hipMemcpyAsync(host_ids.data(), ws.moe_topk_ids, n_ids * sizeof(int), hipMemcpyDeviceToHost, stream));
+      HIP_OK(hipStreamSynchronize(stream));
+      expert_store->PrepareLayer(expert_layer, host_ids, stream);
+    }
 
     // Use zero-sync channel-staggered fused GEMV for decode AND speculative verify/draft (rows <= 8);
     // A packed tile uses one 32-bit raw buffer descriptor for all transformed input rows.
@@ -1246,9 +1255,10 @@ class DeepseekV41GpuModel {
     // Only layers that mix dense and EXL3 experts copy routes to the host.
     // Different EXL3 widths in the same layer keep the route IDs on the GPU.
     const auto homogeneous = [](const auto& layer) { return layer.all_experts_dense || layer.all_experts_exl3; };
-    graphs_.target_safe = std::all_of(w_->layers.begin(), w_->layers.end(), [&](const auto& layer) {
-      return homogeneous(layer) && layer.compress_ratio <= 2;
-    });
+    graphs_.target_safe = w_->expert_store == nullptr &&
+                          std::all_of(w_->layers.begin(), w_->layers.end(), [&](const auto& layer) {
+                            return homogeneous(layer) && layer.compress_ratio <= 2;
+                          });
     graphs_.draft_safe = g.dspark_block_size <= gpu_detail::Dsv41GraphCache::kRows &&
                          std::all_of(w_->dspark.layers.begin(), w_->dspark.layers.end(), homogeneous);
     if (!w_->cfg.engram_layer_ids.empty() && w_->engram_table.IsOpen()) {
@@ -1919,7 +1929,7 @@ class DeepseekV41GpuModel {
                                        g.n_shared_experts > 0, g, gpu_detail::ScoringModeFromConfig(cfg.scoring_func),
                                        ws_.sub_in, nullptr, total_rows, exact_mode, ws_, ws_.sub_out, stream, nullptr,
                                        0, moe_denom_k, g.num_experts_per_tok,
-                                       uniform_route ? nullptr : &mixed_route_args);
+                                       uniform_route ? nullptr : &mixed_route_args, w_->expert_store.get(), layer_idx);
 
       hipLaunchKernelGGL(Dsv41HcPostResKernel, dim3(static_cast<unsigned>(total_rows * HC)), dim3(256), 0, stream,
                          ws_.sub_out, h_cur, ws_.ffn_post, ws_.ffn_comb, total_rows, HC, H, 1, h_nxt);
@@ -2729,7 +2739,8 @@ class DeepseekV41GpuModel {
                                        dl.shared_expert, g.n_routed_experts, eff_route.top_k,
                                        g.n_shared_experts > 0, g, gpu_detail::ScoringModeFromConfig(cfg.scoring_func),
                                        ws_.sub_in, d_img_ptr, seqlen, exact_mode, ws_, ws_.sub_out, stream, prof_ptr,
-                                       route_skip, moe_denom_k, g.num_experts_per_tok);
+                                       route_skip, moe_denom_k, g.num_experts_per_tok, nullptr,
+                                       w_->expert_store.get(), layer_idx);
 
       if (prof_ptr) prof_ptr->StartGpu(stream);
       const int next_layer = layer_idx + 1;

@@ -16,19 +16,23 @@
 
 // A failed HIP call: crucible::HipFailed prints the error and exits 1 (the CLI), or throws FatalError inside a C ABI
 // call (runtime/fatal.h), so a host process outlives a device failure.
+#ifndef HIP_OK
 #define HIP_OK(x)                                                                         \
   do {                                                                                    \
     hipError_t e_ = (x);                                                                  \
     if (e_ != hipSuccess) crucible::HipFailed(hipGetErrorString(e_), __FILE__, __LINE__, #x); \
   } while (0)
+#endif
 
 // HIP_OK for destructors and other cleanup: it never throws (crucible::HipCleanupFailed). In the CLI it exits 1 as
 // HIP_OK does; inside a C ABI call the failure is counted and the call returns CRUCIBLE_E_DEVICE.
+#ifndef HIP_OK_CLEANUP
 #define HIP_OK_CLEANUP(x)                                                                             \
   do {                                                                                                \
     hipError_t e_ = (x);                                                                              \
     if (e_ != hipSuccess) crucible::HipCleanupFailed(hipGetErrorString(e_), __FILE__, __LINE__, #x); \
   } while (0)
+#endif
 
 namespace crucible {
 

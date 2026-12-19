@@ -12,6 +12,7 @@
 #include <cstring>
 #include <filesystem>
 #include <limits>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -22,7 +23,9 @@
 #include "../../gfx1151/common.h"
 #include "arena_plan.h"
 #include "config.h"
+#include "device_layout.h"
 #include "engram_reader.h"
+#include "expert_store.h"
 #include "stream_loader.h"
 #include "moe_widths.h"
 
@@ -86,33 +89,6 @@ struct Dsv41DeviceArena {
     HIP_OK(hipMemcpy(dst, host.data(), bytes, hipMemcpyHostToDevice));
     return reinterpret_cast<T*>(dst);
   }
-};
-
-// Device-copyable linear weight descriptor supporting EXL3 mul1 (K=1, 15, 2, 25, 3, 35, 4..8),
-// native dense F16 (exl3_k == -1), and dense FP32 (exl3_k == 0).
-struct Dsv41DeviceLinear {
-  int striped = 0;  // Four 32-bit fields fit before the first pointer.
-  int in_dim = 0;
-  int out_dim = 0;
-  int exl3_k = 0;  // 0: F32, -1: F16, -2: block FP8, positive: EXL3
-  // FP8 and EXL3 are mutually exclusive. Keep the descriptor and expert tables the same size.
-  union { const uint32_t* tiles = nullptr; const uint8_t* weight_fp8; };
-  union { const __half* in_scale = nullptr; const uint8_t* block_scale; };
-  const __half* out_scale = nullptr;
-  const float* weight_f32 = nullptr;
-  const __half* weight_f16 = nullptr;
-
-  __host__ __device__ bool IsBlockFp8() const noexcept { return exl3_k == -2; }
-  __host__ __device__ bool IsExl3() const noexcept { return exl3_k > 0; }
-  __host__ __device__ bool IsDenseF16() const noexcept { return exl3_k == -1 && weight_f16 != nullptr; }
-};
-
-static_assert(sizeof(Dsv41DeviceLinear) == 56);
-
-struct Dsv41DeviceExpert {
-  Dsv41DeviceLinear w1;
-  Dsv41DeviceLinear w2;
-  Dsv41DeviceLinear w3;
 };
 
 struct Dsv41DeviceCompressor {
@@ -248,6 +224,10 @@ struct Dsv41DeviceWeights {
   EngramSsdTable engram_table;
   std::vector<int> engram_token_map;
   Dsv41StreamStats stream_stats;
+
+  // Optional runtime routed-expert cache (--dsv41-expert-cache). Null means all routed
+  // experts stay resident in arena0_moe_layers as before.
+  std::unique_ptr<Dsv41ExpertStore> expert_store;
 
   size_t AllocationCount() const noexcept {
     return arena0_moe_layers.size() + (arena1_attn_head.base ? 1u : 0u) + (arena2_small_embed.base ? 1u : 0u);
@@ -510,12 +490,18 @@ struct HipDeviceStreamSink {
 
 // Loads a DeepSeek-V4.1 checkpoint (dense and/or EXL3 mul1 K=1..8 + wo_a.slice.{0..7} + optional DSpark mtp.0..2)
 // into 3 UMA GPU arenas with <= 64 MiB host staging and POSIX_FADV_DONTNEED eviction.
-// Only Engram projections use VRAM. The table stays on NVMe.
+// Only Engram projections use VRAM. The table stays on NVMe. When expert_stream is enabled the
+// main-layer routed experts are served from the NVMe sidecar instead of arena0_moe_layers.
 inline Dsv41DeviceWeights LoadDeepseekV41GpuWeights(const std::string& dir, bool include_mtp = true,
-                                                    const Dsv41StreamConfig& stream_cfg = {}) {
+                                                    const Dsv41StreamConfig& stream_cfg = {},
+                                                    Dsv41ExpertStreamSettings expert_stream = {}) {
   Dsv41DeviceWeights out;
   out.cfg = LoadDeepseekV41Config(dir);
   const DeepseekV41Geometry& g = out.cfg.geom;
+  if (expert_stream.enabled) {
+    expert_stream.checkpoint_dir = dir;
+    if (expert_stream.store_dir.empty()) expert_stream.store_dir = Dsv41DefaultExpertStoreDir(dir);
+  }
 
   const std::filesystem::path root(dir);
   if (!std::filesystem::exists(root / "model.safetensors.index.json")) {
@@ -693,8 +679,15 @@ inline Dsv41DeviceWeights LoadDeepseekV41GpuWeights(const std::string& dir, bool
   index.EvictAndReleaseAll();
 
   // Pass 2: allocate arenas and build deterministic upload ops (zero disk I/O).
+  if (expert_stream.enabled) {
+    out.expert_store = std::make_unique<Dsv41ExpertStore>(expert_stream, g.num_hidden_layers, g.n_routed_experts,
+                                                          g.hidden_size, g.moe_intermediate_size);
+  }
   out.arena0_moe_layers.reserve(arena0_bytes.size());
-  for (size_t b : arena0_bytes) out.arena0_moe_layers.emplace_back(b);
+  for (size_t i = 0; i < arena0_bytes.size(); ++i) {
+    const bool streamed_layer = expert_stream.enabled && i < static_cast<size_t>(g.num_hidden_layers);
+    out.arena0_moe_layers.emplace_back(streamed_layer ? 0 : arena0_bytes[i]);
+  }
   out.arena1_attn_head = Dsv41DeviceArena(arena1_bytes);
   out.arena2_small_embed = Dsv41DeviceArena(arena2_bytes);
 
@@ -824,25 +817,33 @@ inline Dsv41DeviceWeights LoadDeepseekV41GpuWeights(const std::string& dir, bool
           ck, fp + ".gate.bias_vl", static_cast<size_t>(g.n_routed_experts), out.arena2_small_embed, ops);
     }
 
-    const size_t expert_start = ops.size();
-    dl.experts.resize(static_cast<size_t>(g.n_routed_experts));
-    bool all_exl3 = true;
-    bool all_dense = true;
-    Dsv41DeviceArena& moe_arena = out.arena0_moe_layers[static_cast<size_t>(layer_idx)];
-    for (int e = 0; e < g.n_routed_experts; ++e) {
-      const std::string ep = fp + ".experts." + std::to_string(e);
-      Dsv41DeviceExpert& ex = dl.experts[static_cast<size_t>(e)];
-      ex.w1 = gpu_weights_detail::PlanLinearUpload(ck, ep + ".w1", g.hidden_size, g.moe_intermediate_size, moe_arena, ops);
-      ex.w2 = gpu_weights_detail::PlanLinearUpload(ck, ep + ".w2", g.moe_intermediate_size, g.hidden_size, moe_arena, ops);
-      ex.w3 = gpu_weights_detail::PlanLinearUpload(ck, ep + ".w3", g.hidden_size, g.moe_intermediate_size, moe_arena, ops);
-      all_exl3 = all_exl3 && ex.w1.IsExl3() && ex.w2.IsExl3() && ex.w3.IsExl3();
-      all_dense = all_dense && !ex.w1.IsExl3() && !ex.w2.IsExl3() && !ex.w3.IsExl3();
+    if (expert_stream.enabled) {
+      out.expert_store->FillMetadata(layer_idx, dl.experts);
+      dl.all_experts_exl3 = true;
+      dl.all_experts_dense = false;
+      dl.moe_widths = Dsv41MoeWidths::Detect(dl.experts);
+      dl.d_experts = out.expert_store->DeviceTable();
+    } else {
+      const size_t expert_start = ops.size();
+      dl.experts.resize(static_cast<size_t>(g.n_routed_experts));
+      bool all_exl3 = true;
+      bool all_dense = true;
+      Dsv41DeviceArena& moe_arena = out.arena0_moe_layers[static_cast<size_t>(layer_idx)];
+      for (int e = 0; e < g.n_routed_experts; ++e) {
+        const std::string ep = fp + ".experts." + std::to_string(e);
+        Dsv41DeviceExpert& ex = dl.experts[static_cast<size_t>(e)];
+        ex.w1 = gpu_weights_detail::PlanLinearUpload(ck, ep + ".w1", g.hidden_size, g.moe_intermediate_size, moe_arena, ops);
+        ex.w2 = gpu_weights_detail::PlanLinearUpload(ck, ep + ".w2", g.moe_intermediate_size, g.hidden_size, moe_arena, ops);
+        ex.w3 = gpu_weights_detail::PlanLinearUpload(ck, ep + ".w3", g.hidden_size, g.moe_intermediate_size, moe_arena, ops);
+        all_exl3 = all_exl3 && ex.w1.IsExl3() && ex.w2.IsExl3() && ex.w3.IsExl3();
+        all_dense = all_dense && !ex.w1.IsExl3() && !ex.w2.IsExl3() && !ex.w3.IsExl3();
+      }
+      dl.all_experts_exl3 = all_exl3;
+      dl.all_experts_dense = all_dense;
+      dl.moe_widths = Dsv41MoeWidths::Detect(dl.experts);
+      if (all_exl3) gpu_weights_detail::PlanExpertStripes(dl.experts, ops, expert_start, stream_cfg.stage_bytes);
+      dl.d_experts = out.arena2_small_embed.UploadVector(dl.experts);
     }
-    dl.all_experts_exl3 = all_exl3;
-    dl.all_experts_dense = all_dense;
-    dl.moe_widths = Dsv41MoeWidths::Detect(dl.experts);
-    if (all_exl3) gpu_weights_detail::PlanExpertStripes(dl.experts, ops, expert_start, stream_cfg.stage_bytes);
-    dl.d_experts = out.arena2_small_embed.UploadVector(dl.experts);
 
     if (g.n_shared_experts > 0) {
       const int shared_inter = g.moe_intermediate_size * g.n_shared_experts;
