@@ -286,7 +286,7 @@ and the engine request are equal. The server keeps no state: send the whole conv
   joined with a blank line. A `system` or `developer` message after it returns HTTP 400.
 - `max_output_tokens`, `temperature` and `top_p`. A field that the request leaves out gets the server default.
   `top_k`, `min_p`, `seed` and the three penalties are Crucible extensions.
-- `tools` (function tools only), `tool_choice` (`auto`, `none`, `required` or a function by name) and
+- `tools` (functions and namespaces of functions), `tool_choice` (`auto`, `none`, `required` or a top-level function by name) and
   `parallel_tool_calls`. A function tool with `strict: true` gets the strict call grammar of Chat Completions.
   A function tool with `strict: false` gets no grammar.
   A function tool without `strict` (or with `null`) gets the strict grammar when the strict checks accept its schema.
@@ -311,7 +311,7 @@ and the engine request are equal. The server keeps no state: send the whole conv
   `service_tier` and `stream_options`.
 - Refused with HTTP 400 that names the field: `previous_response_id`, `conversation`, `prompt`, `store: true` and
   `background: true` (no conversation store), `truncation: auto`, `top_logprobs`, `max_tool_calls`, `response_format`
-  (use `text.format`), tools that are not functions, items other than the four above (for example `item_reference`),
+  (use `text.format`), other tool types, items other than the four above (for example `item_reference`),
   and any other field.
 - An error about a part of the input names its place and the supported values, for example
   `input[0].type must be message, reasoning, function_call, or function_call_output.` The `param` field holds the
@@ -344,6 +344,14 @@ response = client.responses.create(
 )
 print(response.output_text)
 ```
+
+### Codex CLI
+
+`/v1/responses` accepts [namespaces](https://developers.openai.com/api/docs/guides/function-calling#defining-namespaces)
+with one or more `function` tools. Each name uses 1 to 64 ASCII letters, digits, underscores or hyphens.
+The limit is 128 functions across all groups and top-level tools. A `function_call` returns the bare `name`
+and a separate `namespace`, including in streams. Send that item back with a `function_call_output` that uses
+the same `call_id`. Crucible returns HTTP 400 for `custom`, `web_search`, `tool_search` and deferred tools.
 
 ## Structured output on the adapters
 

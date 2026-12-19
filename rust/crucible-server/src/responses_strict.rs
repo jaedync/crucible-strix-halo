@@ -171,7 +171,12 @@ pub fn prompt_request(mut request: Request, body: &Value) -> Request {
     if request.render_tools.is_some() || request.tools.is_empty() {
         return request;
     }
-    let sent: Vec<bool> = tools.iter().map(|tool| !matches!(tool.get("strict"), None | Some(Value::Null))).collect();
+    // Match chat_tools' flattened order. A namespace has no strict flag of its own.
+    let sent: Vec<bool> = tools
+        .iter()
+        .flat_map(|tool| tool.get("tools").and_then(Value::as_list).unwrap_or_else(|| std::slice::from_ref(tool)))
+        .map(|tool| !matches!(tool.get("strict"), None | Some(Value::Null)))
+        .collect();
     if sent.iter().all(|&s| s) || sent.len() != request.tools.len() {
         return request;
     }

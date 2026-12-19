@@ -13,7 +13,7 @@ use crate::request::Request;
 use crate::wire::{Adapter, OutView, Sink, Wire};
 use crucible_chat::value::py_eq;
 use crucible_chat::{Dict, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 
@@ -220,27 +220,35 @@ fn echo_format(body: &Dict) -> Value {
     }
 }
 
-/// responses_api.echo_tools: the reply's tools, with strict at the value that the server applied (OpenAI shows
-/// strict false when a tool with no strict falls back to non-strict).
-fn echo_tools(body: &Dict, request: &Request) -> Value {
-    let tools = match body.get("tools") {
-        Some(v) if v.truthy() => v.clone(),
-        _ => Value::List(vec![]),
+/// Walk the original definitions in the same order as chat_tools. Echo the applied strict flags on the functions,
+/// not their containers. Only advertised aliases can map back to a namespace: never split a model-generated name.
+fn prepare_tools(body: &mut Dict, request: &Request) -> HashMap<String, (String, String)> {
+    let mut aliases = HashMap::new();
+    let Some(Value::List(tools)) = body.get_mut("tools") else {
+        return aliases;
     };
-    let Value::List(items) = &tools else {
-        return tools;
-    };
-    if items.len() != request.tools.len() {
-        return tools;
+    let mut chat = request.tools.iter();
+    for tool in tools {
+        let (namespace, functions) = match tool {
+            Value::Dict(group) if group.contains_key("tools") => {
+                let name = group.get("name").and_then(Value::as_str).map(str::to_owned);
+                let Some(Value::List(members)) = group.get_mut("tools") else { continue };
+                (name, members.as_mut_slice())
+            }
+            _ => (None, std::slice::from_mut(tool)),
+        };
+        for (function, flat) in functions.iter_mut().zip(&mut chat) {
+            let (Value::Dict(function), Some(flat)) = (function, flat.get("function")) else { continue };
+            let strict = matches!(flat.get("strict"), Some(Value::Bool(true)));
+            function.insert("strict".into(), Value::Bool(strict));
+            if let (Some(ns), Some(Value::Str(name)), Some(Value::Str(alias))) =
+                (&namespace, function.get("name"), flat.get("name"))
+            {
+                aliases.insert(alias.clone(), (ns.clone(), name.clone()));
+            }
+        }
     }
-    let mut echo = Vec::with_capacity(items.len());
-    for (tool, chat) in items.iter().zip(&request.tools) {
-        let strict = matches!(chat.get("function").and_then(|f| f.get("strict")), Some(Value::Bool(true)));
-        let mut tool = tool.as_dict().cloned().unwrap_or_default();
-        tool.insert("strict".into(), Value::Bool(strict));
-        echo.push(Value::Dict(tool));
-    }
-    Value::List(echo)
+    aliases
 }
 
 /// responses_api.text_parts: a string, or a part list of the given text kinds (and input_image) -> chat content.
@@ -351,7 +359,7 @@ impl History {
     }
 
     /// History.add
-    fn add(&mut self, item: &Value, i: usize, system: &mut Vec<String>) -> Result<(), ApiError> {
+    fn add(&mut self, item: &Value, i: usize, system: &mut Vec<String>, names: &mut ToolNames) -> Result<(), ApiError> {
         let place = format!("input[{i}]");
         let Value::Dict(item) = item else {
             return Err(fail(format!("{place} must be an object."), "input"));
@@ -400,6 +408,13 @@ impl History {
                 else {
                     return Err(fail(format!("{place}: a function_call needs call_id, name, and arguments."), "input"));
                 };
+                let name = if absent(item.get("namespace")) {
+                    name.to_owned()
+                } else {
+                    let namespace = checked_name(item.get("namespace"), &format!("{place}.namespace"))?;
+                    let name = checked_name(item.get("name"), &format!("{place}.name"))?;
+                    names.qualify(&namespace, &name)
+                };
                 let call = dict! {
                     "id" => call_id,
                     "type" => "function",
@@ -440,7 +455,7 @@ impl History {
 }
 
 /// responses_api.chat_messages
-fn chat_messages(body: &Dict) -> Result<Vec<Value>, ApiError> {
+fn chat_messages(body: &Dict, names: &mut ToolNames) -> Result<Vec<Value>, ApiError> {
     let mut system = vec![];
     match body.get("instructions") {
         None | Some(Value::Null) => {}
@@ -458,7 +473,7 @@ fn chat_messages(body: &Dict) -> Result<Vec<Value>, ApiError> {
     };
     let mut history = History::default();
     for (i, item) in items.iter().enumerate() {
-        history.add(item, i, &mut system)?;
+        history.add(item, i, &mut system, names)?;
     }
     history.end_reasoning();
     let mut messages = vec![];
@@ -469,36 +484,138 @@ fn chat_messages(body: &Dict) -> Result<Vec<Value>, ApiError> {
     Ok(messages)
 }
 
-/// responses_api.chat_tools: the chat tools of a Responses tools list. A tool with no strict (absent or null) has no
-/// strict key here: strict_default sets it (server/responses_strict.py).
-fn chat_tools(value: &Value) -> Result<Vec<Value>, ApiError> {
+/// Names are local to this request. Reserve plain names first, even when they appear after a namespace or only
+/// in history. Both components may contain `__`, and their combination may exceed chat's 64-byte limit.
+#[derive(Default)]
+struct ToolNames {
+    used: HashSet<String>,
+    aliases: HashMap<(String, String), String>,
+    next: usize,
+}
+
+impl ToolNames {
+    fn new(body: &Dict) -> Self {
+        let mut names = Self::default();
+        let list = |key: &str| body.get(key).and_then(Value::as_list).unwrap_or_default();
+        for item in list("tools").iter().chain(list("input")).chain(body.get("tool_choice")) {
+            if matches!(item.get("type").and_then(Value::as_str), Some("function" | "function_call"))
+                && absent(item.get("namespace"))
+            {
+                if let Some(Value::Str(name)) = item.get("name") {
+                    names.used.insert(name.clone());
+                }
+            }
+        }
+        names
+    }
+
+    fn qualify(&mut self, namespace: &str, name: &str) -> String {
+        let key = (namespace.to_owned(), name.to_owned());
+        if let Some(alias) = self.aliases.get(&key) {
+            return alias.clone();
+        }
+        let mut alias = format!("{namespace}__{name}");
+        while alias.len() > 64 || !self.used.insert(alias.clone()) {
+            self.next += 1;
+            let suffix = format!("__{}", self.next);
+            // Both inputs passed the chat name check, so every byte is an ASCII character.
+            alias = format!("{}__{name}", &namespace[..namespace.len().min(30)]);
+            alias.truncate(64 - suffix.len());
+            alias.push_str(&suffix);
+        }
+        self.aliases.insert(key, alias.clone());
+        alias
+    }
+}
+
+fn checked_name(value: Option<&Value>, at: &str) -> Result<String, ApiError> {
+    crate::tool_requests::function_name(value, at)
+        .map_err(|_| fail(format!("{at} must use 1 to 64 letters, digits, underscores, or hyphens."), at))
+}
+
+/// Leave out null strict flags: strict_default applies the same grammar budget to all functions.
+fn chat_function(
+    tool: &Value,
+    place: &str,
+    namespace: Option<&str>,
+    intro: Option<&str>,
+    names: &mut ToolNames,
+) -> Result<Value, ApiError> {
+    let tool = match tool {
+        Value::Dict(t) if t.get("type").and_then(Value::as_str) == Some("function") => t,
+        _ => {
+            let at = format!("{place}.type");
+            let types = if namespace.is_some() { "function" } else { "function or namespace" };
+            return Err(fail(format!("{at} must be {types}."), &at));
+        }
+    };
+    if !matches!(tool.get("defer_loading"), None | Some(Value::Null | Value::Bool(false))) {
+        let at = format!("{place}.defer_loading");
+        return Err(fail(format!("{at} must be false: Crucible does not support deferred tools."), &at));
+    }
+    if !keys_within(tool, &["type", "name", "description", "parameters", "strict", "defer_loading"]) {
+        return Err(fail(
+            format!("{place}: use only name, description, parameters, strict, and defer_loading: false for a function."),
+            place,
+        ));
+    }
+    let mut function = Dict::new();
+    if let Some(namespace) = namespace {
+        let name = checked_name(tool.get("name"), &format!("{place}.name"))?;
+        function.insert("name".into(), Value::Str(names.qualify(namespace, &name)));
+    } else if let Some(name) = tool.get("name") {
+        function.insert("name".into(), name.clone());
+    }
+    let description = tool.get("description").filter(|v| !v.is_null());
+    if let Some(intro) = intro {
+        let text = match description {
+            Some(Value::Str(text)) => format!("{intro}\n{text}"),
+            None => intro.to_owned(),
+            Some(_) => {
+                let at = format!("{place}.description");
+                return Err(fail(format!("{at} must be text."), &at));
+            }
+        };
+        function.insert("description".into(), Value::Str(text));
+    } else if let Some(description) = description {
+        function.insert("description".into(), description.clone());
+    }
+    for key in ["parameters", "strict"] {
+        if let Some(v) = tool.get(key).filter(|v| key == "parameters" || !v.is_null()) {
+            function.insert(key.into(), v.clone());
+        }
+    }
+    Ok(Value::Dict(dict! {"type" => "function", "function" => function}))
+}
+
+fn chat_tools(value: &Value, names: &mut ToolNames) -> Result<Vec<Value>, ApiError> {
     let Value::List(items) = value else {
         return Err(fail("tools must be a list.", "tools"));
     };
     let mut tools = Vec::with_capacity(items.len());
     for (i, tool) in items.iter().enumerate() {
-        let tool = match tool {
-            Value::Dict(t) if t.get("type").and_then(Value::as_str) == Some("function") => t,
-            _ => {
-                let at = format!("tools[{i}].type");
-                return Err(fail(format!("{at} must be function: Crucible supports function tools only."), &at));
-            }
+        let place = format!("tools[{i}]");
+        let Some(group) = tool.as_dict().filter(|t| t.get("type").and_then(Value::as_str) == Some("namespace")) else {
+            tools.push(chat_function(tool, &place, None, None, names)?);
+            continue;
         };
-        let mut function = Dict::new();
-        for key in ["name", "description", "parameters", "strict"] {
-            if let Some(v) = tool.get(key) {
-                if !(matches!(key, "strict" | "description") && v.is_null()) {
-                    function.insert(key.into(), v.clone());
-                }
-            }
+        if !keys_within(group, &["type", "name", "description", "tools"]) {
+            return Err(fail(format!("{place}: a namespace supports name, description, and tools only."), &place));
         }
-        if !keys_within(tool, &["type", "name", "description", "parameters", "strict"]) {
-            return Err(fail(
-                format!("tools[{i}]: a function tool supports name, description, parameters, and strict only."),
-                "tools",
-            ));
+        let namespace = checked_name(group.get("name"), &format!("{place}.name"))?;
+        if !matches!(group.get("description"), None | Some(Value::Str(_))) {
+            let at = format!("{place}.description");
+            return Err(fail(format!("{at} must be text."), &at));
         }
-        tools.push(Value::Dict(dict! {"type" => "function", "function" => function}));
+        let Some(members) = group.get("tools").and_then(Value::as_list).filter(|v| !v.is_empty()) else {
+            let at = format!("{place}.tools");
+            return Err(fail(format!("{at} must be a nonempty list of function tools."), &at));
+        };
+        // Keep the group description in the prompt once, without copying it into every member.
+        let mut intro = group.get("description").and_then(Value::as_str).filter(|s| !s.is_empty());
+        for (j, member) in members.iter().enumerate() {
+            tools.push(chat_function(member, &format!("{place}.tools[{j}]"), Some(&namespace), intro.take(), names)?);
+        }
     }
     Ok(tools)
 }
@@ -522,7 +639,9 @@ pub fn chat_body(body: &Value) -> Result<Value, ApiError> {
         return Err(ApiError::new("The request must be a JSON object."));
     };
     check_fields(body)?;
-    let mut result = dict! {"messages" => chat_messages(body)?};
+    let mut names = ToolNames::new(body);
+    let tools = body.get("tools").filter(|v| !v.is_null()).map(|v| chat_tools(v, &mut names)).transpose()?;
+    let mut result = dict! {"messages" => chat_messages(body, &mut names)?};
     crate::api::sampling::copy_controls(body, &mut result)?;
     for name in ["model", "parallel_tool_calls", "crucible_ablate", "crucible_loop", "crucible_loop_passes"] {
         if let Some(v) = body.get(name).filter(|v| !v.is_null()) {
@@ -532,8 +651,8 @@ pub fn chat_body(body: &Value) -> Result<Value, ApiError> {
     if let Some(v) = body.get("max_output_tokens").filter(|v| !v.is_null()) {
         result.insert("max_tokens".into(), v.clone());
     }
-    if let Some(v) = body.get("tools").filter(|v| !v.is_null()) {
-        result.insert("tools".into(), Value::List(chat_tools(v)?));
+    if let Some(tools) = tools {
+        result.insert("tools".into(), Value::List(tools));
     }
     if let Some(v) = body.get("tool_choice").filter(|v| !v.is_null()) {
         result.insert("tool_choice".into(), chat_choice(v)?);
@@ -651,18 +770,6 @@ fn message_item(text: Option<&str>, status: &str, item_id: Option<&Value>) -> Di
     }
 }
 
-/// responses_api.call_item
-fn call_item(call_id: Value, name: Value, arguments: Value, status: &str, item_id: Option<&Value>) -> Dict {
-    dict! {
-        "type" => "function_call",
-        "id" => item_id.cloned().unwrap_or_else(|| Value::Str(new_id("fc_"))),
-        "call_id" => call_id,
-        "name" => name,
-        "arguments" => arguments,
-        "status" => status,
-    }
-}
-
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Kind {
     Reasoning,
@@ -682,6 +789,7 @@ struct State {
 pub struct ResponsesSink {
     request: Request,
     body: Dict,
+    aliases: HashMap<String, (String, String)>,
     id: String,
     created: i64,
     /// The sequence number of the next event; shared with the adapter for stream_error.
@@ -698,9 +806,12 @@ pub struct ResponsesSink {
 
 impl ResponsesSink {
     pub fn new(request: &Request, body: &Value, sequence: Arc<AtomicI64>) -> ResponsesSink {
+        let mut body = body.as_dict().cloned().unwrap_or_default();
+        let aliases = prepare_tools(&mut body, request);
         ResponsesSink {
             request: request.clone(),
-            body: body.as_dict().cloned().unwrap_or_default(),
+            body,
+            aliases,
             id: new_id("resp_"),
             created: wall_time() as i64,
             sequence,
@@ -712,6 +823,23 @@ impl ResponsesSink {
             counts: Value::Dict(Dict::new()),
             started: false,
         }
+    }
+
+    fn call_item(&self, call_id: Value, name: Value, arguments: Value, status: &str) -> Dict {
+        let mut item = dict! {
+            "type" => "function_call",
+            "id" => new_id("fc_"),
+            "call_id" => call_id,
+        };
+        if let Some((namespace, bare)) = name.as_str().and_then(|n| self.aliases.get(n)) {
+            item.insert("name".into(), Value::str(bare));
+            item.insert("namespace".into(), Value::str(namespace));
+        } else {
+            item.insert("name".into(), name);
+        }
+        item.insert("arguments".into(), arguments);
+        item.insert("status".into(), Value::str(status));
+        item
     }
 
     /// ResponsesSink.response
@@ -739,7 +867,7 @@ impl ResponsesSink {
             "temperature" => request.temperature,
             "top_p" => request.top_p,
             "tool_choice" => body.get("tool_choice").cloned().unwrap_or_else(|| Value::str("auto")),
-            "tools" => echo_tools(body, request),
+            "tools" => body.get("tools").filter(|v| !v.is_null()).cloned().unwrap_or_else(|| Value::List(vec![])),
             "reasoning" => dict! {"effort" => effort, "summary" => Value::Null},
             "text" => dict! {"format" => echo_format(body)},
             "store" => false,
@@ -847,13 +975,9 @@ impl ResponsesSink {
             }
             Kind::FunctionCall => {
                 let name = or_null(item.get("name"));
-                let done = call_item(
-                    or_null(item.get("call_id")),
-                    name.clone(),
-                    Value::Str(text.clone()),
-                    status,
-                    Some(&item_id),
-                );
+                let mut done = item;
+                done.insert("arguments".into(), Value::Str(text.clone()));
+                done.insert("status".into(), Value::str(status));
                 self.emit(
                     wire,
                     "response.function_call_arguments.done",
@@ -924,7 +1048,7 @@ impl Sink for ResponsesSink {
                 let key = dumps_ascii(&or_null(call.get("index")));
                 if let Some(call_id) = call.get("id") {
                     let item =
-                        call_item(call_id.clone(), or_null(function.get("name")), Value::str(""), "in_progress", None);
+                        self.call_item(call_id.clone(), or_null(function.get("name")), Value::str(""), "in_progress");
                     let state = self.open_item(wire, Kind::FunctionCall, item)?;
                     self.calls.insert(key.clone(), state);
                 }
@@ -964,12 +1088,11 @@ impl Sink for ResponsesSink {
         if let Some(Value::List(calls)) = message.get("tool_calls") {
             for call in calls {
                 let function = call.get("function");
-                output.push(Value::Dict(call_item(
+                output.push(Value::Dict(self.call_item(
                     or_null(call.get("id")),
                     or_null(function.and_then(|f| f.get("name"))),
                     or_null(function.and_then(|f| f.get("arguments"))),
                     "completed",
-                    None,
                 )));
             }
         }
@@ -1299,6 +1422,192 @@ mod tests {
         assert!(call.get("id").and_then(Value::as_str).is_some_and(|id| id.starts_with("fc_")));
         assert_eq!(call.get("call_id").and_then(Value::as_str), Some("call_1"));
         assert_eq!(call.get("status").and_then(Value::as_str), Some("completed"));
+    }
+
+    const CODEX_TOOLS: &str = r#"{"tools":[{"type":"namespace","name":"mcp__codex_tui",
+        "description":"Tools in the mcp__codex_tui namespace.","tools":[
+          {"type":"function","name":"read","description":"Read a file.","strict":false,
+           "parameters":{"type":"object","properties":{"path":{"type":"string"}}}},
+          {"type":"function","name":"list","description":"List files.","parameters":{"type":"object"}}
+        ]}]}"#;
+
+    fn flat_tools(api: &Value) -> Vec<Value> {
+        let mut chat = chat_body(api).expect("Responses request");
+        crate::responses_strict::strict_default(&mut chat, false, None);
+        let tools = crate::tool_requests::validate_tools(chat.get("tools").unwrap()).expect("valid chat tools");
+        if let Some(choice) = chat.get("tool_choice") {
+            crate::tool_requests::validate_choice(choice, &tools).expect("valid chat choice");
+        }
+        tools
+    }
+
+    fn flat_name(tool: &Value) -> &str {
+        tool.get("function").unwrap().get("name").unwrap().as_str().unwrap()
+    }
+
+    #[test]
+    fn namespace_tools_flatten_and_echo_applied_strict_per_function() {
+        let api = body(CODEX_TOOLS);
+        let tools = flat_tools(&api);
+        assert_eq!(tools.iter().map(flat_name).collect::<Vec<_>>(), ["mcp__codex_tui__read", "mcp__codex_tui__list"]);
+        let read = tools[0].get("function").unwrap();
+        assert!(read.get("description").unwrap().as_str().unwrap().contains("Read a file."));
+        assert!(py_eq(
+            read.get("parameters").unwrap(),
+            &json(r#"{"type":"object","properties":{"path":{"type":"string"}}}"#)
+        ));
+        let rendered = crate::responses_strict::prompt_request(request(&tools), &api).render_tools.unwrap();
+        assert!(matches!(rendered[0].get("function").unwrap().get("strict"), Some(Value::Bool(false))));
+        assert!(rendered[1].get("function").unwrap().get("strict").is_none());
+
+        let message = r#"{"tool_calls":[{"id":"call_1","function":{"name":"mcp__codex_tui__read","arguments":"{\"path\":\"a\"}"}},
+            {"id":"call_2","function":{"name":"mcp__codex_tui__list","arguments":"{}"}}]}"#;
+        let reply = reply_of(message, "tool_calls", &tools, &api);
+        let group = &reply.get("tools").unwrap().as_list().unwrap()[0];
+        assert!(group.get("strict").is_none());
+        let members = group.get("tools").unwrap().as_list().unwrap();
+        let output = reply.get("output").unwrap().as_list().unwrap();
+        for (i, name) in ["read", "list"].iter().enumerate() {
+            assert_eq!(members[i].get("name").and_then(Value::as_str), Some(*name));
+            assert!(matches!(members[i].get("strict"), Some(Value::Bool(false))));
+            assert_eq!(output[i].get("type").and_then(Value::as_str), Some("function_call"));
+            assert_eq!(output[i].get("namespace").and_then(Value::as_str), Some("mcp__codex_tui"));
+            assert_eq!(output[i].get("name").and_then(Value::as_str), Some(*name));
+        }
+    }
+
+    #[test]
+    fn namespace_call_round_trips_with_result_even_without_current_tools() {
+        let api = body(CODEX_TOOLS);
+        let message = r#"{"tool_calls":[{"id":"call_1","function":{"name":"mcp__codex_tui__read","arguments":"{\"path\":\"a\"}"}}]}"#;
+        let reply = reply_of(message, "tool_calls", &flat_tools(&api), &api);
+        let call = &reply.get("output").unwrap().as_list().unwrap()[0];
+        assert_eq!(call.get("call_id").and_then(Value::as_str), Some("call_1"));
+        assert_eq!(call.get("arguments").and_then(Value::as_str), Some(r#"{"path":"a"}"#));
+        let input = json(&format!(
+            r#"[{{"role":"user","content":"Read a"}}, {},
+            {{"type":"function_call_output","call_id":"call_1","output":"file contents"}}]"#,
+            dumps(call)
+        ));
+        for mut next in [api, body("{}")] {
+            if let Value::Dict(next) = &mut next {
+                next.insert("input".into(), input.clone());
+            }
+            let chat = chat_body(&next).unwrap();
+            let messages = crate::tool_requests::chat_messages(chat.get("messages"), None, &mut vec![]).unwrap();
+            let replay = &messages[1].get("tool_calls").unwrap().as_list().unwrap()[0];
+            assert_eq!(flat_name(replay), "mcp__codex_tui__read");
+            assert_eq!(replay.get("id").and_then(Value::as_str), Some("call_1"));
+            assert_eq!(messages[2].get("tool_call_id").and_then(Value::as_str), Some("call_1"));
+            assert_eq!(messages[2].get("content").and_then(Value::as_str), Some("file contents"));
+        }
+    }
+
+    #[test]
+    fn namespace_collisions_do_not_rename_plain_tools_or_confuse_dispatch() {
+        let api = body(
+            r#"{"tools":[
+            {"type":"namespace","name":"a","tools":[{"type":"function","name":"read"},{"type":"function","name":"b__read"}]},
+            {"type":"namespace","name":"a__b","tools":[{"type":"function","name":"read"}]},
+            {"type":"function","name":"read","defer_loading":false},{"type":"function","name":"a__read"}],
+            "tool_choice":{"type":"function","name":"a__read"}}"#,
+        );
+        let tools = flat_tools(&api);
+        assert_eq!(flat_name(&tools[3]), "read");
+        assert_eq!(flat_name(&tools[4]), "a__read");
+        let calls: Vec<_> = tools
+            .iter()
+            .enumerate()
+            .map(|(i, tool)| {
+                format!(r#"{{"id":"call_{i}","function":{{"name":"{}","arguments":"{{}}"}}}}"#, flat_name(tool))
+            })
+            .collect();
+        let reply = reply_of(&format!(r#"{{"tool_calls":[{}]}}"#, calls.join(",")), "tool_calls", &tools, &api);
+        let identities: Vec<_> = reply
+            .get("output")
+            .unwrap()
+            .as_list()
+            .unwrap()
+            .iter()
+            .map(|item| (item.get("namespace").and_then(Value::as_str), item.get("name").unwrap().as_str().unwrap()))
+            .collect();
+        assert_eq!(
+            identities,
+            [(Some("a"), "read"), (Some("a"), "b__read"), (Some("a__b"), "read"), (None, "read"), (None, "a__read")]
+        );
+    }
+
+    #[test]
+    fn namespace_long_names_fit_chat_and_do_not_collide() {
+        let prefix = "m".repeat(64);
+        let api = body(&format!(
+            r#"{{"tools":[{{"type":"namespace","name":"{prefix}","tools":[
+            {{"type":"function","name":"read"}},{{"type":"function","name":"list"}}]}}]}}"#
+        ));
+        let tools = flat_tools(&api);
+        assert_eq!(tools.len(), 2);
+        assert_ne!(flat_name(&tools[0]), flat_name(&tools[1]));
+    }
+
+    #[test]
+    fn namespace_stream_uses_the_wire_identity_from_added_to_completed() {
+        let api = body(CODEX_TOOLS);
+        let (mut wire, out) = wire();
+        let mut sink = ResponsesSink::new(&request(&flat_tools(&api)), &api, Arc::new(AtomicI64::new(0)));
+        for text in [
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"mcp__codex_tui__list","arguments":"{"}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"}"}}]},"finish_reason":"tool_calls"}]}"#,
+        ] {
+            sink.chunk(&mut wire, &chunk(text), &view()).unwrap();
+        }
+        sink.done(&mut wire, &view()).unwrap();
+        let pairs = events(&out);
+        let event = |kind: &str| &pairs.iter().find(|(name, _)| name == kind).unwrap().1;
+        let added = event("response.output_item.added").get("item").unwrap();
+        let done = event("response.output_item.done").get("item").unwrap();
+        let args = event("response.function_call_arguments.done");
+        assert_eq!(args.get("name").and_then(Value::as_str), Some("list"));
+        assert_eq!(args.get("arguments").and_then(Value::as_str), Some("{}"));
+        for item in [added, done] {
+            assert_eq!(item.get("namespace").and_then(Value::as_str), Some("mcp__codex_tui"));
+            assert_eq!(item.get("name").and_then(Value::as_str), Some("list"));
+            assert_eq!(item.get("call_id").and_then(Value::as_str), Some("call_1"));
+            assert!(py_eq(item.get("id").unwrap(), args.get("item_id").unwrap()));
+        }
+        let completed = event("response.completed").get("response").unwrap();
+        assert!(py_eq(done, &completed.get("output").unwrap().as_list().unwrap()[0]));
+    }
+
+    #[test]
+    fn namespace_invalid_members_report_their_path_without_echoing_values() {
+        for (tool, path) in [
+            (r#"{"type":"namespace","tools":[]}"#, "tools[0].name"),
+            (r#"{"type":"namespace","name":"demo","tools":[]}"#, "tools[0].tools"),
+            (
+                r#"{"type":"namespace","name":"demo","tools":[{"type":"custom","name":"canary"}]}"#,
+                "tools[0].tools[0].type",
+            ),
+            (r#"{"type":"namespace","name":"demo","tools":[{"type":"namespace"}]}"#, "tools[0].tools[0].type"),
+            (
+                r#"{"type":"namespace","name":"demo","tools":[{"type":"function","name":"canary!"}]}"#,
+                "tools[0].tools[0].name",
+            ),
+            (
+                r#"{"type":"namespace","name":"demo","tools":[{"type":"function","name":"read","defer_loading":true}]}"#,
+                "tools[0].tools[0].defer_loading",
+            ),
+            (r#"{"type":"tool_search"}"#, "tools[0].type"),
+            (r#"{"type":"local_shell"}"#, "tools[0].type"),
+        ] {
+            let error = refused(&format!(r#"{{"tools":[{tool}]}}"#));
+            assert_eq!(error.status, 400);
+            assert_eq!(error.param.as_deref(), Some(path));
+            assert!(error.message.contains(path) && !error.message.contains("canary"));
+        }
+        let error = refused(
+            r#"{"input":[{"type":"function_call","namespace":[],"call_id":"c","name":"read","arguments":"{}"}]}"#,
+        );
+        assert_eq!(error.param.as_deref(), Some("input[0].namespace"));
     }
 
     #[test]

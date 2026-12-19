@@ -427,6 +427,45 @@ fn assert_private(run: &Trace) {
 }
 
 #[test]
+fn codex_namespace_survives_the_template_parser_and_replay() {
+    let mut body = json(
+        r#"{"input":[{"role":"user","content":"Read a"}],"stream":true,"store":false,"tool_choice":"auto",
+        "tools":[{"type":"namespace","name":"files","description":"Use relative paths.","tools":[
+            {"type":"function","name":"read","description":"Read a file.","strict":false,
+             "parameters":{"type":"object","properties":{"path":{"type":"string"}}}},
+            {"type":"function","name":"list","strict":false}]}]}"#,
+    );
+    let pieces = ["</think>", "<tool_call><function=files__read><parameter=path>a</parameter></function></tool_call>"];
+    let trace = post(RESPONSES_PATH, &body, false, &pieces);
+    assert_eq!(trace.status, [200]);
+    let prompt = |trace: &Trace| trace.submissions[0].0.iter().map(|&id| id as u8 as char).collect::<String>();
+    let rendered = prompt(&trace);
+    assert_eq!(rendered.matches("Use relative paths.").count(), 1);
+    assert!(rendered.contains("Read a file.") && rendered.contains("files__list"));
+    let events = trace.events();
+    let call = events
+        .iter()
+        .filter(|event| event.get("type").and_then(Value::as_str) == Some("response.output_item.done"))
+        .filter_map(|event| event.get("item"))
+        .find(|item| item.get("type").and_then(Value::as_str) == Some("function_call"))
+        .unwrap();
+    assert_eq!(call.get("namespace").and_then(Value::as_str), Some("files"));
+    assert_eq!(call.get("name").and_then(Value::as_str), Some("read"));
+    let Value::Dict(fields) = &mut body else { unreachable!() };
+    let Some(Value::List(input)) = fields.get_mut("input") else { unreachable!() };
+    input.push(call.clone());
+    input.push(Value::Dict(dict! {
+        "type" => "function_call_output",
+        "call_id" => call.get("call_id").unwrap().clone(),
+        "output" => "File contents.",
+    }));
+    let replay = post(RESPONSES_PATH, &body, false, &["</think>", "OK"]);
+    assert_eq!(replay.status, [200]);
+    let rendered = prompt(&replay);
+    assert!(rendered.contains("<function=files__read>") && rendered.contains("File contents."));
+}
+
+#[test]
 fn codex_client_metadata_does_not_change_responses_requests() {
     // Reduced Codex 0.177.3 HTTP projection: text, function declaration and completed tool exchange.
     let base = json(
