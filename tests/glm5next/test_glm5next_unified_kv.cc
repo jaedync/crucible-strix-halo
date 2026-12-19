@@ -1253,6 +1253,38 @@ static void TestExpandBeforeEvictingColdPages() {
   CHECK(tight_evictions >= 1u);
 }
 
+// #176: a turn whose active pages sit between the shrink cap (half of the remaining segments) and
+// the old 3/4 high-usage threshold did not reset the idle timer, so the tail segment shrank and
+// evicted its cache right after Close.
+static void TestIdleTimerResetsAboveShrinkCap() {
+  const auto tiny = MakeTinyConfig();
+  FakePagedStorage storage(tiny, /*pps=*/4, /*init_segs=*/1, /*max_segs=*/4, /*slots=*/2);
+  Glm5NextPagedKvOptions opts;
+  opts.pages_per_segment = 4;
+  opts.min_segments = 1;
+  opts.initial_segments = 1;
+  opts.max_segments = 4;
+  opts.max_slots = 2;
+  opts.mtp_enabled = false;
+  opts.spill_identity = "glm5next-idle-v1";
+  Glm5NextPagedKvManager mgr(tiny, storage, opts);
+  mgr.SetHostPressureOverrideForTest(crucible::nemochonk::HostPressureSample{64ULL << 30, 0.0, true});
+  std::vector<int> a(192, 10);
+  std::vector<int> b(192, 20);
+  CHECK(mgr.OpenSequence(0, 1, 1, kLocalTenant, a, {}, 16, "auto", false).admitted);
+  CHECK(mgr.OpenSequence(1, 2, 2, kLocalTenant, b, {}, 16, "auto", false).admitted);
+  CHECK(mgr.Pool().AllocatedSegments() == 2u);
+  mgr.ReleaseSequence(0, 1, true);
+  // Three active pages exceed the two-page idle threshold.
+  mgr.AdvanceTimeForTest(std::chrono::seconds(46));
+  mgr.TickMaintenance();
+  mgr.ReleaseSequence(1, 2, true);
+  CHECK(mgr.Pool().AllocatedSegments() == 2u);
+  mgr.AdvanceTimeForTest(std::chrono::seconds(46));
+  mgr.TickMaintenance();
+  CHECK(mgr.Pool().AllocatedSegments() == 1u);
+}
+
 int main() {
   TestExactFlashByteMath();
   TestDynamicExpandOomRollbackAndShrinkRelocation();
@@ -1263,8 +1295,9 @@ int main() {
   TestRound1AuditRegressions();
   TestDecodeCommitDoesNoThermalSysfsProbes();
   TestExpandBeforeEvictingColdPages();
+  TestIdleTimerResetsAboveShrinkCap();
   if (g_failures == 0) {
-    std::printf("PASS glm5next_unified_kv_test (all 9 suites)\n");
+    std::printf("PASS glm5next_unified_kv_test (all 10 suites)\n");
     return 0;
   }
   std::fprintf(stderr, "FAILED glm5next_unified_kv_test (%d failures)\n", g_failures);

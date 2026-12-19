@@ -1580,6 +1580,37 @@ void TestExpandBeforeEvictingColdPages() {
   std::printf("PASS TestExpandBeforeEvictingColdPages\n");
 }
 
+// #176: a turn whose active pages sit between the shrink cap (half of the remaining segments) and
+// the old 3/4 high-usage threshold did not reset the idle timer, so the tail segment shrank and
+// evicted its cache right after Close.
+void TestIdleTimerResetsAboveShrinkCap() {
+  constexpr size_t kPageBytes = 64 * 128;
+  constexpr size_t kGdnBytes = 256;
+  MockQsaKvSlab slab(kPageBytes, kGdnBytes, 2);
+  QsaKvPoolOptions opts;
+  opts.max_slots = 2;
+  opts.pages_per_segment = 4;
+  opts.min_segments = 1;
+  opts.max_segments = 4;
+  opts.page_payload_bytes = kPageBytes;
+  opts.recurrent_checkpoint_bytes = kGdnBytes;
+  QsaUnifiedKvController ctrl(slab, opts);
+  ctrl.SetHostPressureOverrideForTest(nemochonk::HostPressureSample{64ULL << 30, 0.0, true});
+  CHECK(ctrl.OpenRequest(1, 0, 1, kLocalTenant, MakeTokens(1000, 192), {}, "auto").ok);
+  CHECK(ctrl.OpenRequest(2, 1, 1, kLocalTenant, MakeTokens(5000, 192), {}, "auto").ok);
+  CHECK(ctrl.Pool().AllocatedSegments() == 2);
+  ctrl.ReleaseSlot(0, 192, /*keep_in_cache=*/true);
+  // Three active pages exceed the two-page idle threshold.
+  ctrl.AdvanceTimeForTest(std::chrono::seconds(46));
+  ctrl.TickMaintenance();
+  ctrl.ReleaseSlot(1, 192, /*keep_in_cache=*/true);
+  CHECK(ctrl.Pool().AllocatedSegments() == 2);
+  ctrl.AdvanceTimeForTest(std::chrono::seconds(46));
+  ctrl.TickMaintenance();
+  CHECK(ctrl.Pool().AllocatedSegments() == 1);
+  std::printf("PASS TestIdleTimerResetsAboveShrinkCap\n");
+}
+
 int main() {
   TestQwen4ExactByteMath();
   TestDynamicExpandShrinkRelocationAndOomRollback();
@@ -1600,6 +1631,7 @@ int main() {
   TestBoundedProtectedDiskCapAndRestartPersistence();
   TestDecodeCommandsDoNoHostProbes();
   TestExpandBeforeEvictingColdPages();
-  std::printf("ALL qwen4_unified_kv_test PASSED (19/19)\n");
+  TestIdleTimerResetsAboveShrinkCap();
+  std::printf("ALL qwen4_unified_kv_test PASSED (20/20)\n");
   return 0;
 }

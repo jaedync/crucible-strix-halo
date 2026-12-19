@@ -206,6 +206,7 @@ class Glm5NextPagedKvManager {
     pressure_.SetProbeHookForTest(std::move(hook));
   }
   void SetIdleShrinkSecondsForTest(double seconds) { idle_shrink_seconds_ = seconds; }
+  void AdvanceTimeForTest(std::chrono::seconds delta) { start_time_ -= delta; }
 
   void FlushSpills() {
     if (!spill_store_) return;
@@ -1142,7 +1143,8 @@ class Glm5NextPagedKvManager {
       last_high_usage_s_ = ElapsedSeconds();
       return;
     }
-    const uint32_t high_threshold = (segs - 1) * pps * 3 / 4;
+    // Equal to the idle shrink cap (#176): usage above the cap must restart the idle timer.
+    const uint32_t high_threshold = (segs - 1) * pps / 2;
     if (kv_pool_->Counts().active_unique_pages > high_threshold) {
       last_high_usage_s_ = ElapsedSeconds();
     }

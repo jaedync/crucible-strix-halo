@@ -199,6 +199,7 @@ class QsaUnifiedKvController {
     pressure_.SetProbeHookForTest(std::move(hook));
   }
   void SetIdleShrinkSecondsForTest(double seconds) { idle_shrink_seconds_ = seconds; }
+  void AdvanceTimeForTest(std::chrono::seconds delta) { start_time_ -= delta; }
   size_t CheckpointLruSizeForTest() const noexcept { return ckpt_lru_.size(); }
   size_t CheckpointStoreSizeForTest() const noexcept { return ckpt_store_.size(); }
 
@@ -858,7 +859,8 @@ class QsaUnifiedKvController {
       last_high_usage_s_ = ElapsedSeconds();
       return;
     }
-    const uint32_t high_threshold = (segs - 1) * pps * 3 / 4;
+    // Equal to the idle shrink cap (#176): usage above the cap must restart the idle timer.
+    const uint32_t high_threshold = (segs - 1) * pps / 2;
     if (kv_pool_->Counts().active_unique_pages > high_threshold) {
       last_high_usage_s_ = ElapsedSeconds();
     }
