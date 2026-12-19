@@ -783,14 +783,15 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
     }
     let memory_reserve_mib = memory_reserve_gib.map(|g| g * 1024);
     let mut host_reserve = args.int("host_reserve_mib");
-    if host_reserve.is_some_and(|h| (conversation_cache_mib == 0 && family.model != ModelFamily::NemoChonk) || !(1024..=MAX_CONVERSATION_CACHE_MIB).contains(&h)) {
+    let pool_uses_host_reserve = matches!(family.model, ModelFamily::NemoChonk | ModelFamily::DeepseekV41);
+    if host_reserve.is_some_and(|h| (conversation_cache_mib == 0 && !pool_uses_host_reserve) || !(1024..=MAX_CONVERSATION_CACHE_MIB).contains(&h)) {
         return Err(m.error(&format!(
             "--host-reserve-mib needs --conversation-cache-mib and a value in [1024,{MAX_CONVERSATION_CACHE_MIB}]"
         )));
     }
     if host_reserve.is_none()
         && memory_reserve_mib.is_some()
-        && (conversation_cache_mib != 0 || family.model == ModelFamily::NemoChonk)
+        && (conversation_cache_mib != 0 || pool_uses_host_reserve)
     {
         host_reserve = memory_reserve_mib;
     }
@@ -2681,5 +2682,73 @@ mod tests {
         assert_eq!(main(&mut spy_dsv), Flow::Return(0));
         assert_eq!(spy_dsv.service_has_vision, Some(false));
         assert!(spy_dsv.stderr.contains(formats::VISION_DEGRADED_NOTE), "{}", spy_dsv.stderr);
+    }
+
+    #[test]
+    fn deepseekv41_host_reserve_allowed_with_zero_cache_and_injected_on_stepdown() {
+        use super::super::uma_fit::{HostMemory, MemoryClass};
+        use super::super::zero_config;
+
+        let dsv = Scratch::new("r3-h1-dsv");
+        std::fs::write(dsv.0.join("config.json"), r#"{"model_type":"deepseek_v41"}"#).unwrap();
+        let weights_tight: u64 = 112u64 << 30; // Fits 1 x 1M at cache=0 (~121.5 GiB <= 121.6 GiB), exceeds at cache=1024
+        std::fs::write(
+            dsv.0.join("model.safetensors.index.json"),
+            format!(
+                r#"{{"metadata":{{"total_size":{weights_tight}}},"weight_map":{{"model.embed_tokens.weight":"missing.safetensors"}}}}"#,
+            ),
+        )
+        .unwrap();
+
+        // Repro A: explicit --streams 1 --ctx 1048576 --host-reserve-mib 6144 when cache steps down to 0.
+        let host = HostMemory {
+            mem_total_kb: Some(128 * 1024 * 1024),
+            mem_available_kb: Some(124_500 * 1024),
+            class: MemoryClass::Full128G,
+            kfd_gfx: vec![],
+        };
+        let argv_a = vec![
+            "crucible-server".into(),
+            dsv.0.to_string_lossy().into_owned(),
+            "--streams".into(),
+            "1".into(),
+            "--ctx".into(),
+            "1048576".into(),
+            "--host-reserve-mib".into(),
+            "6144".into(),
+            "--no-update-check".into(),
+        ];
+        let hf_opts = super::super::hf_hub::HfOptions { offline: true, ..Default::default() };
+        let mtp_opts = super::super::mtp_fetch::MtpFetchOptions { offline: true, ..Default::default() };
+        let prep_a = zero_config::prepare_serve_with(&argv_a, None, &host, &hf_opts, &mtp_opts).unwrap();
+        assert!(prep_a.argv.windows(2).any(|w| w == ["--conversation-cache-mib", "0"]), "{:?}", prep_a.argv);
+        let mut spy_a = SpyStartup::new(prep_a.argv.clone()).with_host_memory(host.clone());
+        assert_eq!(main(&mut spy_a), Flow::Return(0), "stderr={}", spy_a.stderr);
+        assert!(
+            spy_a.engine_options.windows(2).any(|w| w == ["--host-reserve-mib", "6144"]),
+            "{:?}",
+            spy_a.engine_options
+        );
+
+        // Repro B: without explicit --host-reserve-mib, step-down to cache=0 must still inject --host-reserve-mib 6144.
+        let argv_b = vec![
+            "crucible-server".into(),
+            dsv.0.to_string_lossy().into_owned(),
+            "--streams".into(),
+            "1".into(),
+            "--ctx".into(),
+            "1048576".into(),
+            "--no-update-check".into(),
+        ];
+        let prep_b = zero_config::prepare_serve_with(&argv_b, None, &host, &hf_opts, &mtp_opts).unwrap();
+        assert!(prep_b.argv.windows(2).any(|w| w == ["--conversation-cache-mib", "0"]), "{:?}", prep_b.argv);
+        assert!(prep_b.argv.windows(2).any(|w| w == ["--host-reserve-mib", "6144"]), "{:?}", prep_b.argv);
+        let mut spy_b = SpyStartup::new(prep_b.argv.clone()).with_host_memory(host);
+        assert_eq!(main(&mut spy_b), Flow::Return(0), "stderr={}", spy_b.stderr);
+        assert!(
+            spy_b.engine_options.windows(2).any(|w| w == ["--host-reserve-mib", "6144"]),
+            "{:?}",
+            spy_b.engine_options
+        );
     }
 }

@@ -965,7 +965,7 @@ pub fn prepare_serve_full(
                     let eff_short_ctx = flags.explicit_short_ctx.unwrap_or(rec.short_ctx);
                     let eff_reserve_mib = flags.explicit_uma_reserve_mib.unwrap_or(rec.host_reserve_mib);
                     let reserve_bytes = (eff_reserve_mib.max(0) as u64).saturating_mul(1u64 << 20);
-                    let full_streams = eff_streams - eff_short_streams;
+                    let full_streams = eff_streams.saturating_sub(eff_short_streams);
                     let mtp_on = run.mtp && cfg.num_nextn_predict_layers > 0;
                     for cand_cache in [rec.conversation_cache_mib, 1024, 0] {
                         if cand_cache > rec.conversation_cache_mib {
@@ -1131,7 +1131,7 @@ pub fn prepare_serve_full(
                 injected.push("--conversation-cache-mib".into());
                 injected.push(chosen_cache_mib.to_string());
                 applied.push(format!("--conversation-cache-mib {chosen_cache_mib}"));
-                if !flags.has_host_reserve && chosen_cache_mib > 0 {
+                if !flags.has_host_reserve && (chosen_cache_mib > 0 || fp.is_deepseekv41) {
                     injected.push("--host-reserve-mib".into());
                     injected.push(chosen_reserve_mib.to_string());
                     applied.push(format!("--host-reserve-mib {chosen_reserve_mib}"));
@@ -1139,10 +1139,11 @@ pub fn prepare_serve_full(
             } else if flags.has_cache_mib
                 && !flags.has_host_reserve
                 && !flags.has_dflash
-                && flags.explicit_cache_mib.is_some_and(|c| c > 0)
-                && ple_host_active
-                && fp.ple_bytes > 0
-                && chosen_reserve_mib > 8192
+                && (fp.is_deepseekv41
+                    || (flags.explicit_cache_mib.is_some_and(|c| c > 0)
+                        && ple_host_active
+                        && fp.ple_bytes > 0
+                        && chosen_reserve_mib > 8192))
             {
                 injected.push("--host-reserve-mib".into());
                 injected.push(chosen_reserve_mib.to_string());
