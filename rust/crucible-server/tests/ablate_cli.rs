@@ -55,7 +55,7 @@ fn write_minimal_tokenizer(dir: &Path) {
 
 #[test]
 fn parser_and_zero_config_accept_ablate_flags() {
-    let p = parser("crucible-server", "0.49.0", 80);
+    let p = parser("crucible-server", "0.50.0", 80);
 
     let default_args = p.parse_args(&["/ckpt".into()]).expect("default");
     assert!(matches!(default_args.get("ablate"), Some(Arg::None)));
