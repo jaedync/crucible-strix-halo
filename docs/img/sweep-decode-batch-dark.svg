@@ -1,43 +1,44 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 480 286" width="480" height="286" role="img" aria-label="Grouped bar chart: Multi-stream decode throughput (greedy vs vendor-sampled), in tokens per second: Qwen4 4.08 (C=16) 412.5 greedy / 403.6 sampled; Flash-Next 4.05 (C=8) 169.9 greedy / 169.9 sampled; Inkling-2 4.09 (B=8) 190.7 greedy / 156.4 sampled; GLM-5.3 2.60 (C=4) 43.0 greedy / 41.6 sampled. v0.44.28, Dec 15, 2026." font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif">
-<title>Grouped bar chart: Multi-stream decode throughput (greedy vs vendor-sampled), in tokens per second: Qwen4 4.08 (C=16) 412.5 greedy / 403.6 sampled; Flash-Next 4.05 (C=8) 169.9 greedy / 169.9 sampled; Inkling-2 4.09 (B=8) 190.7 greedy / 156.4 sampled; GLM-5.3 2.60 (C=4) 43.0 greedy / 41.6 sampled. v0.44.28, Dec 15, 2026.</title>
-<rect x="0.5" y="0.5" width="479" height="285" rx="6" fill="#0d1117" stroke="#30363d"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 480 336" width="480" height="336" role="img" aria-label="Grouped bar chart: Multi-stream decode throughput (greedy vs vendor-sampled), in tokens per second: NemoChonk (C=8) 194.7 greedy / 154.7 sampled; Qwen4-35B (C=16) 501.5 greedy / 458.9 sampled; Flash-Next (C=8) 176.1 greedy / 164.8 sampled; GLM-5.3 (C=4) 48.0 greedy / 43.9 sampled; DeepSeek-V4.1 (C=8) 42.2 greedy / 34.3 sampled. v0.50.0, Dec 19, 2026." font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif">
+<title>Grouped bar chart: Multi-stream decode throughput (greedy vs vendor-sampled), in tokens per second: NemoChonk (C=8) 194.7 greedy / 154.7 sampled; Qwen4-35B (C=16) 501.5 greedy / 458.9 sampled; Flash-Next (C=8) 176.1 greedy / 164.8 sampled; GLM-5.3 (C=4) 48.0 greedy / 43.9 sampled; DeepSeek-V4.1 (C=8) 42.2 greedy / 34.3 sampled. v0.50.0, Dec 19, 2026.</title>
+<rect x="0.5" y="0.5" width="479" height="335" rx="6" fill="#0d1117" stroke="#30363d"/>
 <text x="16" y="27" font-size="16" font-weight="600" fill="#e6edf3">Multi-stream decode: greedy vs sampled</text>
 <text x="464" y="27" font-size="14" text-anchor="end" fill="#9198a1">tok/s</text>
-<text x="16" y="46" font-size="13.5" fill="#9198a1">v0.44.28 · Dec 15, 2026 · ROCm 10.2 · performance</text>
+<text x="16" y="46" font-size="13.5" fill="#9198a1">v0.50.0 · Dec 19, 2026 · ROCm 10.2 · performance</text>
 <rect x="16.0" y="57" width="11" height="11" rx="2" fill="#f0875a"/>
 <text x="32.0" y="67" font-size="13" fill="#e6edf3">Greedy (T=0)</text>
 <rect x="141.2" y="57" width="11" height="11" rx="2" fill="#a5b8cb"/>
 <text x="157.2" y="67" font-size="13" fill="#e6edf3">Vendor-sampled</text>
-<line x1="166.0" y1="82" x2="166.0" y2="252" stroke="#21262d" stroke-width="1"/>
-<text x="166.0" y="271" font-size="13" text-anchor="middle" fill="#9198a1">0</text>
-<line x1="217.6" y1="82" x2="217.6" y2="252" stroke="#21262d" stroke-width="1"/>
-<text x="217.6" y="271" font-size="13" text-anchor="middle" fill="#9198a1">100</text>
-<line x1="269.2" y1="82" x2="269.2" y2="252" stroke="#21262d" stroke-width="1"/>
-<text x="269.2" y="271" font-size="13" text-anchor="middle" fill="#9198a1">200</text>
-<line x1="320.8" y1="82" x2="320.8" y2="252" stroke="#21262d" stroke-width="1"/>
-<text x="320.8" y="271" font-size="13" text-anchor="middle" fill="#9198a1">300</text>
-<line x1="372.4" y1="82" x2="372.4" y2="252" stroke="#21262d" stroke-width="1"/>
-<text x="372.4" y="271" font-size="13" text-anchor="middle" fill="#9198a1">400</text>
-<line x1="424.0" y1="82" x2="424.0" y2="252" stroke="#21262d" stroke-width="1"/>
-<text x="424.0" y="271" font-size="13" text-anchor="middle" fill="#9198a1">500</text>
-<text x="156" y="107.8" font-size="13" font-weight="600" text-anchor="end" fill="#e6edf3">Qwen4 4.08 (C=16)</text>
-<rect x="166" y="88.8" width="212.8" height="13.0" rx="2" fill="#f0875a"/>
-<text x="384.8" y="99.5" font-size="12.5" font-weight="600" fill="#e6edf3">412.5</text>
-<rect x="166" y="104.8" width="208.2" height="13.0" rx="2" fill="#a5b8cb"/>
-<text x="380.2" y="115.5" font-size="12.5" font-weight="600" fill="#e6edf3">403.6</text>
-<text x="156" y="150.2" font-size="13" font-weight="600" text-anchor="end" fill="#e6edf3">Flash-Next 4.05 (C=8)</text>
-<rect x="166" y="131.2" width="87.6" height="13.0" rx="2" fill="#f0875a"/>
-<text x="259.6" y="142.1" font-size="12.5" font-weight="600" fill="#e6edf3">169.9</text>
-<rect x="166" y="147.2" width="87.7" height="13.0" rx="2" fill="#a5b8cb"/>
-<text x="259.7" y="158.1" font-size="12.5" font-weight="600" fill="#e6edf3">169.9</text>
-<text x="156" y="192.8" font-size="13" font-weight="600" text-anchor="end" fill="#e6edf3">Inkling-2 4.09 (B=8)</text>
-<rect x="166" y="173.8" width="98.4" height="13.0" rx="2" fill="#f0875a"/>
-<text x="270.4" y="184.6" font-size="12.5" font-weight="600" fill="#e6edf3">190.7</text>
-<rect x="166" y="189.8" width="80.7" height="13.0" rx="2" fill="#a5b8cb"/>
-<text x="252.7" y="200.6" font-size="12.5" font-weight="600" fill="#e6edf3">156.4</text>
-<text x="156" y="235.2" font-size="13" font-weight="600" text-anchor="end" fill="#e6edf3">GLM-5.3 2.60 (C=4)</text>
-<rect x="166" y="216.2" width="22.2" height="13.0" rx="2" fill="#f0875a"/>
-<text x="194.2" y="227.1" font-size="12.5" font-weight="600" fill="#e6edf3">43.0</text>
-<rect x="166" y="232.2" width="21.5" height="13.0" rx="2" fill="#a5b8cb"/>
-<text x="193.5" y="243.1" font-size="12.5" font-weight="600" fill="#e6edf3">41.6</text>
+<line x1="166.0" y1="82" x2="166.0" y2="302" stroke="#21262d" stroke-width="1"/>
+<text x="166.0" y="321" font-size="13" text-anchor="middle" fill="#9198a1">0</text>
+<line x1="250.7" y1="82" x2="250.7" y2="302" stroke="#21262d" stroke-width="1"/>
+<text x="250.7" y="321" font-size="13" text-anchor="middle" fill="#9198a1">200</text>
+<line x1="335.3" y1="82" x2="335.3" y2="302" stroke="#21262d" stroke-width="1"/>
+<text x="335.3" y="321" font-size="13" text-anchor="middle" fill="#9198a1">400</text>
+<line x1="420.0" y1="82" x2="420.0" y2="302" stroke="#21262d" stroke-width="1"/>
+<text x="420.0" y="321" font-size="13" text-anchor="middle" fill="#9198a1">600</text>
+<text x="156" y="108.5" font-size="13" font-weight="600" text-anchor="end" fill="#e6edf3">NemoChonk (C=8)</text>
+<rect x="166" y="89.5" width="82.4" height="13.0" rx="2" fill="#f0875a"/>
+<text x="254.4" y="100.3" font-size="12.5" font-weight="600" fill="#e6edf3">194.7</text>
+<rect x="166" y="105.5" width="65.5" height="13.0" rx="2" fill="#a5b8cb"/>
+<text x="237.5" y="116.3" font-size="12.5" font-weight="600" fill="#e6edf3">154.7</text>
+<text x="156" y="152.5" font-size="13" font-weight="600" text-anchor="end" fill="#e6edf3">Qwen4-35B (C=16)</text>
+<rect x="166" y="133.5" width="212.3" height="13.0" rx="2" fill="#f0875a"/>
+<text x="384.3" y="144.3" font-size="12.5" font-weight="600" fill="#e6edf3">501.5</text>
+<rect x="166" y="149.5" width="194.3" height="13.0" rx="2" fill="#a5b8cb"/>
+<text x="366.3" y="160.3" font-size="12.5" font-weight="600" fill="#e6edf3">458.9</text>
+<text x="156" y="196.5" font-size="13" font-weight="600" text-anchor="end" fill="#e6edf3">Flash-Next (C=8)</text>
+<rect x="166" y="177.5" width="74.6" height="13.0" rx="2" fill="#f0875a"/>
+<text x="246.6" y="188.3" font-size="12.5" font-weight="600" fill="#e6edf3">176.1</text>
+<rect x="166" y="193.5" width="69.8" height="13.0" rx="2" fill="#a5b8cb"/>
+<text x="241.8" y="204.3" font-size="12.5" font-weight="600" fill="#e6edf3">164.8</text>
+<text x="156" y="240.5" font-size="13" font-weight="600" text-anchor="end" fill="#e6edf3">GLM-5.3 (C=4)</text>
+<rect x="166" y="221.5" width="20.3" height="13.0" rx="2" fill="#f0875a"/>
+<text x="192.3" y="232.3" font-size="12.5" font-weight="600" fill="#e6edf3">48.0</text>
+<rect x="166" y="237.5" width="18.6" height="13.0" rx="2" fill="#a5b8cb"/>
+<text x="190.6" y="248.3" font-size="12.5" font-weight="600" fill="#e6edf3">43.9</text>
+<text x="156" y="284.5" font-size="13" font-weight="600" text-anchor="end" fill="#e6edf3">DeepSeek-V4.1 (C=8)</text>
+<rect x="166" y="265.5" width="17.9" height="13.0" rx="2" fill="#f0875a"/>
+<text x="189.9" y="276.3" font-size="12.5" font-weight="600" fill="#e6edf3">42.2</text>
+<rect x="166" y="281.5" width="14.5" height="13.0" rx="2" fill="#a5b8cb"/>
+<text x="186.5" y="292.3" font-size="12.5" font-weight="600" fill="#e6edf3">34.3</text>
 </svg>

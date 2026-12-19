@@ -245,14 +245,31 @@ def alt_text(title, series, labels, digits, when):
     return f"Line chart: {title}, in tokens per second: " + "; ".join(parts) + f". {when}."
 
 
-def picture(spec):
-    base = f"docs/img/{spec['file']}"
+def picture(spec, img_prefix="docs/img"):
+    base = f"{img_prefix}/{spec['file']}"
     return (f'<picture><source media="(prefers-color-scheme: dark)" srcset="{base}-dark.svg">'
             f'<img src="{base}-light.svg" width="{IMG_WIDTH}" alt="{spec["alt"]}"></picture>')
 
 
-def blocks(rows, version):
-    """{block name: text} for the README."""
+def sweep_block(sweep_path):
+    """Rendered README sweep charts block from docs/results.json."""
+    import readme_charts
+    sweep = readme_charts.load_sweep(sweep_path)
+    specs = {s["file"]: s for s in readme_charts.sweep_specs(sweep)}
+    rel = sweep["release"]
+    when = readme_charts._sweep_date_words(sweep["date"])
+    c1 = specs["sweep-decode-c1"]
+    batch = specs["sweep-decode-batch"]
+    pf = specs["sweep-prefill-16k"]
+    return "\n".join([
+        "<p>", picture(c1), picture(batch), "</p>", "",
+        "<p>", picture(pf), "</p>", "",
+        f"<sub>As of {rel} ({when}): Radeon 8060S, ROCm {sweep['rocm_runtime']}, {sweep['platform_profile']} profile.</sub>",
+    ])
+
+
+def blocks(rows, version, sweep_path=None):
+    """{block name: text} for the README and docs/LONG_CONTEXT.md."""
     specs = {s["file"]: s for s in chart_specs(rows, version)}
     out = {}
     a, b = specs["prefill-by-context"], specs["decode-by-context"]
@@ -295,6 +312,8 @@ def blocks(rows, version):
 
     out["clone"] = "\n".join(["```sh", f"git clone --branch v{version} https://github.com/jaedync/crucible-strix-halo.git",
                               "cd crucible-strix-halo", "./crucible setup", "```"])
+    if sweep_path is not None and Path(sweep_path).is_file():
+        out["sweep"] = sweep_block(sweep_path)
     return out
 
 
@@ -323,13 +342,25 @@ def claim_problems(text, name):
             for line in SENTENCE.split(flat) if MERGE.search(line) and BIT_EQUAL.search(line)]
 
 
-def render_targets(readme, long_doc, rows, version):
-    """Map of {path: rendered_text} for README.md and (when `long` moved out of README) docs/LONG_CONTEXT.md."""
-    made = blocks(rows, version)
+HISTORY_ONLY_BLOCKS = ("charts", "releases", "table")
+
+
+def render_targets(readme, long_doc, rows, version, sweep_path=None):
+    """Map of {path: rendered_text} for README.md and (when `long` moved out of README) docs/LONG_CONTEXT.md.
+    Historical Flash-Next blocks (charts, releases, table) render into README.md only when their markers remain there;
+    otherwise docs/HISTORY.md holds them."""
+    made = blocks(rows, version, sweep_path=sweep_path)
     readme_text = readme.read_text()
+    readme_blocks = {"clone": made["clone"]}
+    if "sweep" in made and "<!-- results:start sweep -->" in readme_text:
+        readme_blocks["sweep"] = made["sweep"]
+    for name in HISTORY_ONLY_BLOCKS:
+        if f"<!-- results:start {name} -->" in readme_text:
+            readme_blocks[name] = made[name]
     if "<!-- results:start long -->" in readme_text:
-        return {readme: render(readme_text, made, target=readme.name)}
-    out = {readme: render(readme_text, {k: v for k, v in made.items() if k != "long"}, target=readme.name)}
+        readme_blocks["long"] = made["long"]
+        return {readme: render(readme_text, readme_blocks, target=readme.name)}
+    out = {readme: render(readme_text, readme_blocks, target=readme.name)}
     if long_doc is None or not long_doc.exists():
         raise DataError("the README has no 'long' marker and docs/LONG_CONTEXT.md is missing")
     long_target = f"{long_doc.parent.name}/{long_doc.name}" if long_doc.parent.name == "docs" else long_doc.name
@@ -344,12 +375,13 @@ def view_problems(root, version):
     import readme_charts
     root = Path(root)
     readme = root / "README.md"
+    sweep_path = root / "docs/results.json"
     try:
         rows = load(root / "docs/results.tsv")
         text = readme.read_text()
-        want = render_targets(readme, root / "docs/LONG_CONTEXT.md", rows, version)
-        want[root / "docs/HISTORY.md"] = history(rows)
-        for name, svg in readme_charts.files(rows, version, sweep_path=root / "docs/results.json").items():
+        want = render_targets(readme, root / "docs/LONG_CONTEXT.md", rows, version, sweep_path=sweep_path)
+        want[root / "docs/HISTORY.md"] = history(rows, version)
+        for name, svg in readme_charts.files(rows, version, sweep_path=sweep_path).items():
             want[root / "docs/img" / name] = svg
     except (DataError, OSError) as e:
         return [f"the view cannot be made: {e}"]
@@ -539,13 +571,21 @@ def render(text, made, target="README.md"):
     return new
 
 
-def history(rows):
-    """docs/HISTORY.md: every value of the data file, by pack and release. New releases add rows; old rows stay."""
+def history(rows, version=None):
+    """docs/HISTORY.md: every value of the data file, by pack and release, plus historical Flash-Next charts."""
+    specs = {s["file"]: s for s in chart_specs(rows, version or "0.0.0")}
+    a, b, c = specs["prefill-by-context"], specs["decode-by-context"], specs["prefill-by-release"]
+    both = a["rows"] + b["rows"]
     out = ["# Results history", "",
            "Made from [results.tsv](results.tsv) by the release tooling. Do not edit it by hand.",
            "Method and caveats: [Results](RESULTS.md). Each release ran with the settings of its own time.",
            "[Results](RESULTS.md#release-ladder) has every ladder run of each build. Where a release ran more than once, this",
-           "page holds the run of the date in its row.", ""]
+           "page holds the run of the date in its row.", "",
+           "## Qwen3.8-Flash-Next charts", "",
+           "<p>", picture(a, img_prefix="img"), picture(b, img_prefix="img"), "</p>", "",
+           f"<sub>As of {one(both, 'release')} ({date_words(both)}): 1 session, {one(both, 'config')}, {one(both, 'profile')}.</sub>", "",
+           "<p>", picture(c, img_prefix="img"), "</p>", "",
+           f"<sub>Through {c['release']} ({date_words(c['rows'])}): each release at its own settings, {one(c['rows'], 'profile')}.</sub>", ""]
     ladder = [r for r in rows if r["metric"] in LADDER and r["config"] == "default"]
     for pack in PACKS:
         out += [f"## Release ladder, {pack} bpw pack", "",
@@ -602,9 +642,9 @@ def main(argv=None):
         long_doc = Path(args.long_doc) if args.long_doc else readme.parent / "docs/LONG_CONTEXT.md"
         version = args.version or (Path(args.version_file).read_text() if args.version_file else clone_version(readme.read_text()))
         version = version.strip().removeprefix("v")
-        want = render_targets(readme, long_doc, rows, version)
-        want[Path(args.history)] = history(rows)
         sweep_path = Path(args.data).resolve().parent / "results.json"
+        want = render_targets(readme, long_doc, rows, version, sweep_path=sweep_path)
+        want[Path(args.history)] = history(rows, version)
         for name, text in readme_charts.files(rows, version, sweep_path=sweep_path).items():
             want[Path(args.img) / name] = text
     except DataError as e:

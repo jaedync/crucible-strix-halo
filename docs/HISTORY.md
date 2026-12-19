@@ -5,6 +5,21 @@ Method and caveats: [Results](RESULTS.md). Each release ran with the settings of
 [Results](RESULTS.md#release-ladder) has every ladder run of each build. Where a release ran more than once, this
 page holds the run of the date in its row.
 
+## Qwen3.8-Flash-Next charts
+
+<p>
+<picture><source media="(prefers-color-scheme: dark)" srcset="img/prefill-by-context-dark.svg"><img src="img/prefill-by-context-light.svg" width="412" alt="Line chart: Cold prefill by context length, in tokens per second: 4.05 bpw from 1,978 at 32K to 1,753 at 250K; 3.05 bpw from 1,996 at 32K to 1,785 at 250K. v0.40.0, Nov 27 to 28, 2026."></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset="img/decode-by-context-dark.svg"><img src="img/decode-by-context-light.svg" width="412" alt="Line chart: Decode by context length, in tokens per second: 4.05 bpw from 65.4 at 32K to 63.6 at 250K; 3.05 bpw from 77.4 at 32K to 71.0 at 250K. v0.40.0, Nov 27 to 28, 2026."></picture>
+</p>
+
+<sub>As of v0.40.0 (Nov 27 to 28, 2026): 1 session, default, balanced.</sub>
+
+<p>
+<picture><source media="(prefers-color-scheme: dark)" srcset="img/prefill-by-release-dark.svg"><img src="img/prefill-by-release-light.svg" width="412" alt="Line chart: Cold prefill of a 32K prompt, by release, in tokens per second: 4.05 bpw from 1,741 at v0.30.0 to 1,972 at v0.40.0; 3.05 bpw from 1,843 at v0.30.0 to 1,982 at v0.40.0. Oct 31 to Nov 28, 2026."></picture>
+</p>
+
+<sub>Through v0.40.0 (Oct 31 to Nov 28, 2026): each release at its own settings, balanced.</sub>
+
 ## Release ladder, 4.05 bpw pack
 
 | Release | Measured | Cold 32K prompt: first token (s) | Cold 32K prompt: prefill (tok/s) | Cold 130K prompt: first token (s) | Cold 130K prompt: prefill (tok/s) | Same 32K prompt again: first token (s) | Decode at 32K, 1 session, code (tok/s) | Decode at 32K, 1 session, prose (tok/s) | Decode, 4 sessions, total (tok/s) | Serial decode, no speculation (tok/s) |

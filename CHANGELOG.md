@@ -3,6 +3,30 @@
 Releases are numbered `v0.<train>.<fix>`. This file lists the newest release first.
 The same text is in the notes of each release on GitHub.
 
+## v0.50.0 (2026-12-19)
+
+### Unified dynamic GPU KV pools for Qwen4, Flash-Next, and GLM-5.3, decode-path NVMe/GPU sampler fix (`#168`), DeepSeek expert streaming (`#113`), Codex Responses `namespace` tools (`#181`), and unified five-family sweep
+
+- Added unified dynamic shared GPU KV pools and `GET /v1/crucible/kv-pool` telemetry for Qwen4, Qwen3.8-Flash-Next, and GLM-5.3-Flash (`#166`, `#167`):
+  - Replaced upfront per-slot KV slabs with dynamic chunked GPU segments, content-addressed 64-token prefix sharing, LIFO pause and resume, and rate-limited SSD spill.
+  - Added SIGTERM spill flushing, eager write-through for proven shared prefixes, and a protected disk LRU (`#169`).
+- Hardened the unified KV pool hot path and closed `#168` (`#173`, `#176`, `#182`):
+  - Moved NVMe thermal and `amdgpu` DRM GPU headroom probes onto dedicated fail-closed background sampler threads (`5 s` NVMe / `2 s` GPU max age). Increased live `--state-dir` NemoChonk decode on Radeon 8060S from `110-117 tok/s` to `119.0-119.2 tok/s` (`gpu_busy` `94.6-97.5%` to `98.8-99.0%`, `18/18` runs).
+  - Expanded segments before evicting cached pages (including SSD reloads and LXC GPU headroom accounting), superseded linear-turn checkpoints, promoted branch points, preserved in-flight spill pages, and aligned idle-shrink thresholds across NemoChonk (`#176` by `@zyf0717`), Qwen4, and GLM-5.3.
+  - Fixed NemoChonk `cache_prefix_tokens` reporting and enabled `shared_prefix_tokens` (`#173`).
+  - Silenced 1 Hz `kv-pool` access logs and added NemoChonk and GLM CPU suites to CI.
+- Sped up long-prompt NemoChonk prefill beyond 32K tokens (`#171` by `@giBiLatoR`):
+  - Windowed prompt index scoring cut `64.5K` wall time by `14.3%` (`+16.7%` prompt rate) and `130K` wall time by `26.9%` (`+36.9%` prompt rate) with bit-exact outputs and `0` register spills.
+- Added opt-in runtime routed-expert streaming cache for DeepSeek-V4.1-Flash (`#113` by `@DravenRayne`):
+  - Manifest v3 content fingerprints, per-record SHA-256 verification before H2D upload, atomic cache writes, and full-layer working-set admission.
+- Added OpenAI Responses API Codex `type: "namespace"` tool support and closed `#178` (`#181`):
+  - Accepts Codex `namespace` tool blocks, emits bare `name` and separate `namespace` on streaming and non-streaming `function_call` items, and omits default `{"type":"web_search","external_web_access":false}` with `X-Crucible-Adapted: responses:cached_web_search_omitted`. Verified against `codex-cli 0.179.0`.
+- Reused the decoder prefix cache as a PD delta base and hardened reservation lifetimes (`#174` by `@JCFrags`, `#179`):
+  - Added read-only `FindLongestPrefix` lookup with lazy Merkle hash memoization, kept leased PD snapshots in the cache budget, and bound transfers to reservation generation tokens.
+- Refreshed the README and published a unified five-family `v0.50.0` sweep (`NemoChonk Nano`, `Qwen 4 35B`, `Qwen 3.8 Flash Next`, `GLM 5.3 Flash`, `DeepSeek V4.1 Flash`):
+  - Replaced synthetic repeating-line prefill prompts with non-repeating Crucible source code (`16K` and `32K`, `3`-run medians, `cached=0`).
+  - Locked all three README sweep charts to the canonical 1 to 5 table order and moved legacy `v0.40.0` Flash-Next history charts to `docs/HISTORY.md`.
+
 ## v0.49.0 (2026-12-18)
 
 ### Mistral 5 Nano unified dynamic shared KV pool (`0.79 GiB` startup, `GET /v1/crucible/kv-pool`, LIFO pause/resume) and single-stream `spec=3` tree-MTP fix

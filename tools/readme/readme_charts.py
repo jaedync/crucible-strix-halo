@@ -218,20 +218,35 @@ def _sweep_date_words(iso_day):
     return f"{rr.MONTHS[m - 1]} {d}, {y}"
 
 
+CANONICAL_SWEEP_ORDER = ("nemochonk", "qwen4", "flashnext", "glm5", "deepseekv41")
+
+
 def load_sweep(path):
-    """Load and validate docs/results.json for the 4-family greedy vs vendor-sampled sweep."""
+    """Load and validate docs/results.json for the multi-family greedy vs vendor-sampled sweep."""
     import json
     data = json.loads(Path(path).read_text(encoding="utf-8"))
     for key in ("release", "date", "rocm_runtime", "platform_profile", "families"):
         if key not in data:
             raise rr.DataError(f"{path}: missing required key {key!r}")
-    if not data["families"]:
+    fams = data["families"]
+    if not fams:
         raise rr.DataError(f"{path}: families must be non-empty")
+    ids = tuple(f.get("id") for f in fams)
+    if len(set(ids)) != len(ids):
+        raise rr.DataError(f"{path}: duplicate family id in {ids!r}")
+    if set(ids) == set(CANONICAL_SWEEP_ORDER) and ids != CANONICAL_SWEEP_ORDER:
+        raise rr.DataError(
+            f"{path}: families must match canonical 1-5 README order {CANONICAL_SWEEP_ORDER}, got {ids}"
+        )
     return data
 
 
+def _count_word(n):
+    return {1: "one", 2: "two", 3: "three", 4: "four", 5: "five", 6: "six"}.get(n, str(n))
+
+
 def sweep_specs(sweep):
-    """Chart specs for the unified 4-family greedy vs vendor-sampled sweep in docs/results.json."""
+    """Chart specs for the unified multi-family greedy vs vendor-sampled sweep in docs/results.json."""
     rel = sweep["release"]
     when = _sweep_date_words(sweep["date"])
     sub = f"{rel} · {when} · ROCm {sweep['rocm_runtime']} · {sweep['platform_profile']}"
@@ -256,10 +271,14 @@ def sweep_specs(sweep):
                  + f". {rel}, {when}.")
 
     pf_rows = [
-        (f"{f['summary_chart']['label']} {f['pack']}", [float(f["summary_chart"]["prefill_16k_tok_s"])])
+        (f["summary_chart"].get("prefill_label") or f"{f['summary_chart']['label']} {f['pack']}",
+         [float(f["summary_chart"]["prefill_16k_tok_s"])])
         for f in fams
     ]
-    pf_alt = ("Bar chart: Cold 16K prefill throughput across four model families, in tokens per second: "
+    pf_series = ("Cold 16K source prefill (cache=0)" if "corpus" in sweep
+                 else "Cold 16K prefill (cache=0)")
+    pf_alt = (f"Bar chart: Cold 16K prefill throughput across {_count_word(len(fams))} model families, "
+              f"in tokens per second: "
               + "; ".join(f"{lbl} {v[0]:,.0f}" for lbl, v in pf_rows)
               + f". {rel}, {when}.")
 
@@ -289,7 +308,7 @@ def sweep_specs(sweep):
             "title": "Cold 16K prefill by model family",
             "subtitle": sub,
             "unit": "tok/s",
-            "series_names": ["Cold 16K prefill (cache=0)"],
+            "series_names": [pf_series],
             "rows": pf_rows,
             "digits": 0,
             "alt": pf_alt,
@@ -308,10 +327,10 @@ def grouped_bar_svg(spec, theme):
         raise ValueError(f"grouped_bar_svg supports 1 or 2 series, got {n_series}")
 
     left = 166
-    right = 56
+    right = 60
     top = 82
     bottom = 34
-    ch = H
+    ch = max(H, top + bottom + len(rows) * 44)
     pw = W - left - right
     ph = ch - top - bottom
 

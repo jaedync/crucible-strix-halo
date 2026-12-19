@@ -59,7 +59,9 @@ class ReadmeResultsTest(unittest.TestCase):
                 + "\n<!-- results:start long -->\nold\n<!-- results:end long -->\n",
                 encoding="utf-8",
             )
-            targets = rr.render_targets(readme, t / "docs/LONG_CONTEXT.md", rows, version)
+            targets = rr.render_targets(
+                readme, t / "docs/LONG_CONTEXT.md", rows, version, sweep_path=ROOT / "docs/results.json"
+            )
             self.assertEqual(list(targets.keys()), [readme])
             self.assertIn("As of v0.40.0", targets[readme])
 
@@ -74,7 +76,7 @@ class ReadmeResultsTest(unittest.TestCase):
             shutil.copy2(ROOT / "README.md", readme)
             long_doc.write_text("# Long context\nNo marker here.\n", encoding="utf-8")
             with self.assertRaises(rr.DataError) as ctx:
-                rr.render_targets(readme, long_doc, rows, version)
+                rr.render_targets(readme, long_doc, rows, version, sweep_path=ROOT / "docs/results.json")
             self.assertIn("docs/LONG_CONTEXT.md", str(ctx.exception))
             self.assertNotIn("the README", str(ctx.exception))
 
@@ -83,9 +85,52 @@ class ReadmeResultsTest(unittest.TestCase):
                 encoding="utf-8",
             )
             with self.assertRaises(rr.DataError) as ctx2:
-                rr.render_targets(readme, long_doc, rows, version)
+                rr.render_targets(readme, long_doc, rows, version, sweep_path=ROOT / "docs/results.json")
             self.assertIn("docs/LONG_CONTEXT.md", str(ctx2.exception))
             self.assertIn("bogus", str(ctx2.exception))
+
+    def test_history_holds_historical_flashnext_charts_and_readme_drops_them(self):
+        hist = (ROOT / "docs/HISTORY.md").read_text(encoding="utf-8")
+        self.assertIn("img/prefill-by-context-light.svg", hist)
+        self.assertIn("img/decode-by-context-light.svg", hist)
+        self.assertIn("img/prefill-by-release-light.svg", hist)
+        readme = (ROOT / "README.md").read_text(encoding="utf-8")
+        self.assertNotIn("prefill-by-release", readme)
+        self.assertIn("<!-- results:start sweep -->", readme)
+
+    def test_canonical_five_family_order_is_enforced_in_load_sweep(self):
+        import json
+        import readme_charts as rc
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "results.json"
+            sample = {
+                "release": "v0.50.0",
+                "date": "2026-12-19",
+                "rocm_runtime": "10.2",
+                "platform_profile": "performance",
+                "families": [
+                    {"id": fid, "pack": "p", "summary_chart": {
+                        "label": fid, "c1_label": f"{fid} (C=1)", "batch_label": f"{fid} (C=8)",
+                        "c1_greedy_tok_s": 10.0, "c1_sampled_tok_s": 9.0,
+                        "batch_greedy_tok_s": 20.0, "batch_sampled_tok_s": 18.0,
+                        "prefill_16k_tok_s": 1000.0,
+                    }}
+                    for fid in ("qwen4", "nemochonk", "flashnext", "glm5", "deepseekv41")
+                ],
+            }
+            p.write_text(json.dumps(sample), encoding="utf-8")
+            with self.assertRaises(rr.DataError):
+                rc.load_sweep(p)
+            sample["families"][0], sample["families"][1] = sample["families"][1], sample["families"][0]
+            p.write_text(json.dumps(sample), encoding="utf-8")
+            loaded = rc.load_sweep(p)
+            self.assertEqual(tuple(f["id"] for f in loaded["families"]), rc.CANONICAL_SWEEP_ORDER)
+            specs = rc.sweep_specs(loaded)
+            for spec in specs:
+                svg = rc.grouped_bar_svg(spec, "light")
+                self.assertIn('height="336"', svg)
+                self.assertIn("nemochonk", svg)
+            self.assertIn("five model families", specs[2]["alt"])
 
 
     def test_sweep_charts_from_results_json_and_detects_stale_svg(self):
@@ -94,7 +139,8 @@ class ReadmeResultsTest(unittest.TestCase):
         self.assertRegex(sweep["release"], r"^v\d+\.\d+\.\d+$")
         known_releases = {r["release"] for r in rr.load_releases(ROOT / "docs/releases.tsv")}
         self.assertIn(sweep["release"], known_releases)
-        self.assertEqual(len(sweep["families"]), 4)
+        self.assertEqual(len(sweep["families"]), 5)
+        self.assertEqual(tuple(f["id"] for f in sweep["families"]), rc.CANONICAL_SWEEP_ORDER)
         rows = rr.load(ROOT / "docs/results.tsv")
         version = (ROOT / "VERSION").read_text(encoding="utf-8").strip()
         svgs = rc.files(rows, version, sweep_path=ROOT / "docs/results.json")
