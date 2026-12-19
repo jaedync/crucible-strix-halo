@@ -49,8 +49,13 @@ def zero_axis(hi):
     return best
 
 
+from decimal import Decimal, ROUND_HALF_UP
+
+
 def fmt(v, digits):
-    return f"{v:,.{digits}f}"
+    q = Decimal(1) if digits == 0 else Decimal(10) ** (-digits)
+    d = Decimal(str(v)).quantize(q, rounding=ROUND_HALF_UP)
+    return f"{d:,.{digits}f}"
 
 
 def esc(s):
@@ -258,7 +263,7 @@ def sweep_specs(sweep):
         for f in fams
     ]
     c1_alt = ("Grouped bar chart: Single-stream decode throughput (greedy vs vendor-sampled), in tokens per second: "
-              + "; ".join(f"{lbl} {v[0]:.1f} greedy / {v[1]:.1f} sampled" for lbl, v in c1_rows)
+              + "; ".join(f"{lbl} {fmt(v[0], 1)} greedy / {fmt(v[1], 1)} sampled" for lbl, v in c1_rows)
               + f". {rel}, {when}.")
 
     batch_rows = [
@@ -267,7 +272,7 @@ def sweep_specs(sweep):
         for f in fams
     ]
     batch_alt = ("Grouped bar chart: Multi-stream decode throughput (greedy vs vendor-sampled), in tokens per second: "
-                 + "; ".join(f"{lbl} {v[0]:.1f} greedy / {v[1]:.1f} sampled" for lbl, v in batch_rows)
+                 + "; ".join(f"{lbl} {fmt(v[0], 1)} greedy / {fmt(v[1], 1)} sampled" for lbl, v in batch_rows)
                  + f". {rel}, {when}.")
 
     pf_rows = [
@@ -279,7 +284,7 @@ def sweep_specs(sweep):
                  else "Cold 16K prefill (cache=0)")
     pf_alt = (f"Bar chart: Cold 16K prefill throughput across {_count_word(len(fams))} model families, "
               f"in tokens per second: "
-              + "; ".join(f"{lbl} {v[0]:,.0f}" for lbl, v in pf_rows)
+              + "; ".join(f"{lbl} {fmt(v[0], 0)}" for lbl, v in pf_rows)
               + f". {rel}, {when}.")
 
     return [

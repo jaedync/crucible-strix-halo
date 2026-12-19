@@ -349,6 +349,10 @@ def render_targets(readme, long_doc, rows, version, sweep_path=None):
     """Map of {path: rendered_text} for README.md and (when `long` moved out of README) docs/LONG_CONTEXT.md.
     Historical Flash-Next blocks (charts, releases, table) render into README.md only when their markers remain there;
     otherwise docs/HISTORY.md holds them."""
+    if sweep_path is None:
+        candidate = Path(readme).resolve().parent / "docs/results.json"
+        if candidate.is_file():
+            sweep_path = candidate
     made = blocks(rows, version, sweep_path=sweep_path)
     readme_text = readme.read_text()
     readme_blocks = {"clone": made["clone"]}

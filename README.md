@@ -2,11 +2,11 @@
 
 A native C++/HIP and Rust inference engine for AMD Strix Halo (`gfx1151`), serving Mistral 5 Nano and four other MoE families.
 
-| Model | Pack (bold = measured and default) | 16K prefill | 1 stream (T=0 / Normal T)<br>real-world use (tok/s) | Copy (T=0)<br>benchmaxxed to compare (tok/s) | Multi-stream (T=0 / Normal T)<br>aggregate tok/s |
+| Model | Pack (bold = measured and default) | 16K prefill | 1 stream (T=0 / Normal T)<br>real-world use (tok/s) | Copy (T=0)\*<br>benchmaxxed to compare (tok/s) | Multi-stream (T=0 / Normal T)<br>aggregate tok/s |
 |---|---|---:|---:|---:|---:|
 | **[NemoChonk Nano (Mistral 5 Nano)](docs/NEMOCHONK_DESIGN.md)**<br>MTP-5/3 · `v0.50.0` | **`4.41 bpw`** (`MXFP4` + `Q4/Q5/Q6`) (vision)<br>96 to 128 GB · 1M ctx | **2,522** | **78.3 / 66.0** | **155.9**<br>`--lookup 7` | **194.7 / 154.7**<br>8 streams |
 | **[Qwen 4 35B](docs/QWEN4.md)**<br>MTP-7 · `v0.50.0` | EXL3 **`4.08 HQ`**, `4.5`, `5.05 bpw`<br>96 to 128 GB · 1M ctx | **4,052** | **125.2 / 116.7** | **310.8**<br>`--lookup 7` | **501.5 / 458.9**<br>16 streams |
-| **[Qwen 3.8 Flash Next](docs/QUICKSTART.md)**<br>MTP-7 · `v0.50.0` | EXL3 `3.05`, **`4.05`**, `4.18 bpw`<br>96 to 128 GB · 524K ctx | **2,193** | **81.3 / 77.4** | **164.8**<br>`--lookup 7` | **176.1 / 164.8**<br>8 streams |
+| **[Qwen 3.8 Flash Next](docs/QUICKSTART.md)**<br>MTP-7 · `v0.50.0` | EXL3 `3.05`, **`4.05`**, `4.18 bpw`<br>96 to 128 GB · 524K ctx | **2,193** | **81.3 / 77.4** | **164.8**<br>`--lookup 7` | **176.1 / 164.9**<br>8 streams |
 | **[GLM 5.3 Flash](docs/GLM5.md)**<br>MTP-3 · `v0.50.0` | EXL3 **`91 GB` (`2.32 bpw`)** (vision)<br>128 GB · 1M ctx | **687** | **28.7 / 26.7** | **75.9**<br>`--lookup 7` | **48.0 / 43.9**<br>4 streams |
 | **[DeepSeek V4.1 Flash](docs/DEEPSEEK_V41_DESIGN.md)**<br>DSpark 5 · `v0.50.0` | EXL3 `1.68`, **`1.60`**, `1.55 bpw` (vision)<br>128 GB + 189 GiB NVMe · 1M ctx | **1,105** | **31.6 / 25.4** | **57.6**<br>`--lookup 7` | **42.2 / 34.3**<br>8 streams |
 
@@ -63,7 +63,7 @@ See [Benchmarks](docs/BENCHMARKS.md) for prompts, sampling presets, power, and G
 <!-- results:start sweep -->
 <p>
 <picture><source media="(prefers-color-scheme: dark)" srcset="docs/img/sweep-decode-c1-dark.svg"><img src="docs/img/sweep-decode-c1-light.svg" width="412" alt="Grouped bar chart: Single-stream decode throughput (greedy vs vendor-sampled), in tokens per second: NemoChonk (C=1) 78.3 greedy / 66.0 sampled; Qwen4-35B (C=1) 125.2 greedy / 116.7 sampled; Flash-Next (C=1) 81.3 greedy / 77.4 sampled; GLM-5.3 (C=1) 28.7 greedy / 26.7 sampled; DeepSeek-V4.1 (C=1) 31.6 greedy / 25.4 sampled. v0.50.0, Dec 19, 2026."></picture>
-<picture><source media="(prefers-color-scheme: dark)" srcset="docs/img/sweep-decode-batch-dark.svg"><img src="docs/img/sweep-decode-batch-light.svg" width="412" alt="Grouped bar chart: Multi-stream decode throughput (greedy vs vendor-sampled), in tokens per second: NemoChonk (C=8) 194.7 greedy / 154.7 sampled; Qwen4-35B (C=16) 501.5 greedy / 458.9 sampled; Flash-Next (C=8) 176.1 greedy / 164.8 sampled; GLM-5.3 (C=4) 48.0 greedy / 43.9 sampled; DeepSeek-V4.1 (C=8) 42.2 greedy / 34.3 sampled. v0.50.0, Dec 19, 2026."></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset="docs/img/sweep-decode-batch-dark.svg"><img src="docs/img/sweep-decode-batch-light.svg" width="412" alt="Grouped bar chart: Multi-stream decode throughput (greedy vs vendor-sampled), in tokens per second: NemoChonk (C=8) 194.7 greedy / 154.7 sampled; Qwen4-35B (C=16) 501.5 greedy / 458.9 sampled; Flash-Next (C=8) 176.1 greedy / 164.9 sampled; GLM-5.3 (C=4) 48.0 greedy / 43.9 sampled; DeepSeek-V4.1 (C=8) 42.2 greedy / 34.3 sampled. v0.50.0, Dec 19, 2026."></picture>
 </p>
 
 <p>

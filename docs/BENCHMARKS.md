@@ -16,7 +16,7 @@ Every decode and source-code prefill value is the median of 3 runs. Cold `16K` a
 
 <p>
 <picture><source media="(prefers-color-scheme: dark)" srcset="img/sweep-decode-c1-dark.svg"><img src="img/sweep-decode-c1-light.svg" width="412" alt="Grouped bar chart: Single-stream decode throughput (greedy vs vendor-sampled), in tokens per second: NemoChonk (C=1) 78.3 greedy / 66.0 sampled; Qwen4-35B (C=1) 125.2 greedy / 116.7 sampled; Flash-Next (C=1) 81.3 greedy / 77.4 sampled; GLM-5.3 (C=1) 28.7 greedy / 26.7 sampled; DeepSeek-V4.1 (C=1) 31.6 greedy / 25.4 sampled. v0.50.0, Dec 19, 2026."></picture>
-<picture><source media="(prefers-color-scheme: dark)" srcset="img/sweep-decode-batch-dark.svg"><img src="img/sweep-decode-batch-light.svg" width="412" alt="Grouped bar chart: Multi-stream decode throughput (greedy vs vendor-sampled), in tokens per second: NemoChonk (C=8) 194.7 greedy / 154.7 sampled; Qwen4-35B (C=16) 501.5 greedy / 458.9 sampled; Flash-Next (C=8) 176.1 greedy / 164.8 sampled; GLM-5.3 (C=4) 48.0 greedy / 43.9 sampled; DeepSeek-V4.1 (C=8) 42.2 greedy / 34.3 sampled. v0.50.0, Dec 19, 2026."></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset="img/sweep-decode-batch-dark.svg"><img src="img/sweep-decode-batch-light.svg" width="412" alt="Grouped bar chart: Multi-stream decode throughput (greedy vs vendor-sampled), in tokens per second: NemoChonk (C=8) 194.7 greedy / 154.7 sampled; Qwen4-35B (C=16) 501.5 greedy / 458.9 sampled; Flash-Next (C=8) 176.1 greedy / 164.9 sampled; GLM-5.3 (C=4) 48.0 greedy / 43.9 sampled; DeepSeek-V4.1 (C=8) 42.2 greedy / 34.3 sampled. v0.50.0, Dec 19, 2026."></picture>
 </p>
 
 <p>
@@ -32,7 +32,7 @@ Every decode and source-code prefill value is the median of 3 runs. Cold `16K` a
 | Qwen 4 35B | `4.08 HQ` | 1 | MTP-7 | 125.22 | 116.71 | 117.2 / 116.1 | 2,896 / 2,898 |
 | Qwen 4 35B | `4.08 HQ` | 16 | MTP-7 | 501.51 | 458.89 | 121.5 / 125.0 | 2,858 / 2,879 |
 | Qwen 3.8 Flash Next | `4.05bpw_h6_ng6` | 1 | MTP-7 | 81.31 | 77.44 | 123.0 / 122.4 | 2,898 / 2,898 |
-| Qwen 3.8 Flash Next | `4.05bpw_h6_ng6` | 8 | MTP-7 | 176.11 | 164.85 | 124.8 / 127.4 | 2,884 / 2,881 |
+| Qwen 3.8 Flash Next | `4.05bpw_h6_ng6` | 8 | MTP-7 | 176.11 | 164.85 | 124.8 / 127.4 | 2,873 / 2,881 |
 | GLM 5.3 Flash | `91 GB` (`2.32 bpw`) | 1 | MTP-3 | 28.72 | 26.72 | 114.3 / 112.0 | 2,900 / 2,877 |
 | GLM 5.3 Flash | `91 GB` (`2.32 bpw`) | 4 | MTP-3 | 48.00 | 43.92 | 135.4 / 129.6 | 2,894 / 2,840 |
 | DeepSeek V4.1 Flash | `1214 EXL3 1.60 bpw` | 1 | DSpark 5 | 31.62 | 25.36 | 119.3 / 119.2 | 2,842 / 2,665 |

@@ -89,6 +89,18 @@ class ReadmeResultsTest(unittest.TestCase):
             self.assertIn("docs/LONG_CONTEXT.md", str(ctx2.exception))
             self.assertIn("bogus", str(ctx2.exception))
 
+    def test_render_targets_defaults_sweep_path_from_readme_parent(self):
+        rows = rr.load(ROOT / "docs/results.tsv")
+        version = (ROOT / "VERSION").read_text(encoding="utf-8").strip()
+        targets = rr.render_targets(ROOT / "README.md", ROOT / "docs/LONG_CONTEXT.md", rows, version)
+        self.assertIn(ROOT / "README.md", targets)
+        self.assertIn("sweep-decode-batch-light.svg", targets[ROOT / "README.md"])
+
+    def test_fmt_uses_half_up_rounding(self):
+        import readme_charts as rc
+        self.assertEqual(rc.fmt(164.85, 1), "164.9")
+        self.assertEqual(rc.fmt(139.95, 1), "140.0")
+
     def test_history_holds_historical_flashnext_charts_and_readme_drops_them(self):
         hist = (ROOT / "docs/HISTORY.md").read_text(encoding="utf-8")
         self.assertIn("img/prefill-by-context-light.svg", hist)
