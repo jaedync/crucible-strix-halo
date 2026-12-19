@@ -249,8 +249,11 @@ struct SlotState {
 
 class Network final : public Model {
  public:
-  Network(const std::string& root, int capacity, bool vision = false)
-      : checkpoint_root_(root), w_(root,capacity,exact_,vision), plan_(w_), work_(sizeof(Workspace)),
+  Network(const std::string& root, int capacity, bool vision = false,
+          const std::string& draft_overlay = {}, const std::string& draft_overlay_sha256 = {})
+      : checkpoint_root_(root),
+        w_(root,capacity,exact_,vision,draft_overlay,draft_overlay_sha256),
+        plan_(w_), work_(sizeof(Workspace)),
         a_(reinterpret_cast<Workspace*>(work_.Data())), cap_(capacity) {
     slots_[0]=std::make_unique<SlotState>();
     Select(0);
@@ -318,6 +321,9 @@ class Network final : public Model {
                       "|draft=" + (draft ? "1" : "0") + "|ablate=";
     if (!ablation_active_) key += "none";
     else key += std::string(ablate_request_mode_ ? "req:" : "proc:") + ablation_sha256_;
+    if (draft && !w_.DraftOverlaySha256().empty()) {
+      key += "|draft_overlay=" + w_.DraftOverlaySha256();
+    }
     return key;
   }
   uint32_t ConfigureKvPool(uint32_t requested_pages, int slots, bool resume) override {

@@ -51,6 +51,9 @@ struct LoadConfig {
   bool dsv41_expert_trace = false;
   // Internal parent-verified source-weight fingerprint; empty means the plugin hashes source itself.
   std::string dsv41_expert_fingerprint;
+  // Optional BF16 MTP draft overlay for NemoChonk (CLI --draft-overlay / --draft-overlay-sha256).
+  std::string draft_overlay;
+  std::string draft_overlay_sha256;
 };
 
 struct EngineInfo {

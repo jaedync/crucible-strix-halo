@@ -695,6 +695,32 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
     {
         return Err(m.error("--ablate-mode requires --ablate PATH (or CRUCIBLE_ABLATE)"));
     }
+    if let Some(overlay_raw) = args.str("draft_overlay") {
+        if family.model != ModelFamily::NemoChonk {
+            return Err(m.error("--draft-overlay is only supported for NemoChonk checkpoints"));
+        }
+        let overlay = m.expanduser(&overlay_raw).map_err(Flow::Raise)?;
+        if overlay.is_empty() || overlay.len() > 4096 || overlay.chars().any(char::is_control) {
+            return Err(m.error("--draft-overlay must be a valid file path"));
+        }
+        let overlay_fs = m.fs(&overlay);
+        if !overlay_fs.is_file() {
+            return Err(m.error(&format!("--draft-overlay must be an existing file: {}", overlay_fs.display())));
+        }
+        args.set("draft_overlay", Arg::Str(normalize_path(&overlay_fs.to_string_lossy())));
+    }
+    if let Some(sha_raw) = args.str("draft_overlay_sha256") {
+        if family.model != ModelFamily::NemoChonk {
+            return Err(m.error("--draft-overlay-sha256 is only supported for NemoChonk checkpoints"));
+        }
+        if args.str("draft_overlay").is_none() {
+            return Err(m.error("--draft-overlay-sha256 requires --draft-overlay PATH"));
+        }
+        if sha_raw.len() != 64 || !sha_raw.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(m.error("--draft-overlay-sha256 must be 64 hexadecimal characters"));
+        }
+        args.set("draft_overlay_sha256", Arg::Str(sha_raw.to_ascii_lowercase()));
+    }
     let conversation_cache_mib = args.int("conversation_cache_mib").unwrap_or(0);
     if let Some(dflash) = args.str("dflash") {
         let dflash = m.expanduser(&dflash).map_err(Flow::Raise)?;
@@ -1043,6 +1069,12 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
     }
     if let Some(l) = args.str("lora") {
         engine_options.extend(["--lora".into(), l]);
+    }
+    if let Some(p) = args.str("draft_overlay") {
+        engine_options.extend(["--draft-overlay".into(), p]);
+    }
+    if let Some(h) = args.str("draft_overlay_sha256") {
+        engine_options.extend(["--draft-overlay-sha256".into(), h]);
     }
     if let Some(mib) = args.int("dsv41_expert_cache") {
         engine_options.extend(["--dsv41-expert-cache".into(), mib.to_string()]);
