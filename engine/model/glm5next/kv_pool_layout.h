@@ -131,10 +131,18 @@ struct Glm5NextPagedKvGeometry {
         CheckedMul3(blks, size_t(index_head_dim), sizeof(uint16_t)));
     size_t total = CheckedMulBytes(size_t(num_mla), mla_one);
     if (include_mtp && num_mtp > 0) {
-      // Shifted draft alignment: page 0 holds MTP rows [0..rem-2] at shifted slots [1..rem-1];
-      // page_idx >= 1 holds MTP rows at shifted slots [0..rem-1] (`rem` rows).
+      // Shifted draft alignment: page 0 holds MTP rows [0..rem-2] at shifted slots [1..rem-1]
+      // and kpool blocks [1..ceil((rem-1)/kpool)] (capped at blocks_per_page - 1);
+      // page_idx >= 1 holds MTP rows at shifted slots [0..rem-1] and kpool blocks [0..min(bpp, 1+ceil((rem-1)/kpool))).
       const size_t mtp_rows = (page_idx == 0) ? (r > 0 ? r - 1u : 0u) : r;
-      const size_t mtp_blks = share_mtp_idx ? 0u : CeilDiv(mtp_rows, size_t(index_kpool));
+      const size_t mtp_blks =
+          share_mtp_idx
+              ? 0u
+              : (page_idx == 0
+                     ? std::min(size_t(blocks_per_page > 0 ? blocks_per_page - 1 : 0),
+                                CeilDiv(mtp_rows, size_t(index_kpool)))
+                     : std::min(size_t(blocks_per_page),
+                                size_t(1) + (r > 1u ? CeilDiv(r - 1u, size_t(index_kpool)) : 0u)));
       const size_t mtp_one = CheckedAddBytes(
           CheckedAddBytes(CheckedMulBytes(mtp_rows, size_t(kv_lora_rank)), CheckedMulBytes(mtp_rows, sizeof(float))),
           CheckedMul3(mtp_blks, size_t(index_head_dim), sizeof(uint16_t)));
@@ -248,6 +256,21 @@ inline constexpr int32_t Glm5NextOverflowGpuPageId(int slot_index) noexcept {
 // Returns true iff `v` is a power of two in [1, kGlm5NextKvMaxPagesPerSeg].
 inline constexpr bool IsValidGlm5NextPagesPerSegment(uint32_t v) noexcept {
   return v >= 1u && v <= kGlm5NextKvMaxPagesPerSeg && ((v & (v - 1u)) == 0u);
+}
+
+// Resolves a logical kpool block index `blk` with optional shift `blk_shift` (0 for target MLA,
+// 1 for unshared MTP) into `(logical_page_idx, blk_in_page)` so shared immutable Page 0 is never mutated.
+struct Glm5NextKpoolPageLoc {
+  int page_idx = 0;
+  int blk_in_page = 0;
+};
+
+inline constexpr Glm5NextKpoolPageLoc ResolveGlm5NextKpoolPageLoc(int blk, int blocks_per_page,
+                                                                  int blk_shift) noexcept {
+  if (blocks_per_page <= 0) return {0, 0};
+  const int sb = blk + blk_shift;
+  if (sb < 0) return {0, 0};
+  return {sb / blocks_per_page, sb % blocks_per_page};
 }
 
 }  // namespace crucible::glm5next

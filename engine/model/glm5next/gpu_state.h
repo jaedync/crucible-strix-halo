@@ -171,6 +171,9 @@ struct Glm5NextUnifiedKvSlab {
     if (max_segments <= 0 || static_cast<uint32_t>(max_segments) > kGlm5NextKvMaxSegments) {
       throw std::invalid_argument("glm5_next kv slab: max_segments out of range");
     }
+    if (slots <= 0 || static_cast<uint32_t>(slots) > kGlm5NextKvMaxPagesPerSeg) {
+      throw std::invalid_argument("glm5_next kv slab: max_slots out of range");
+    }
     const auto& g = cfg.geom;
     layer_to_mla_idx.assign(static_cast<size_t>(g.num_hidden_layers), -1);
     for (int l = 0; l < g.num_hidden_layers; ++l) {
@@ -638,10 +641,10 @@ struct Glm5NextDeviceState {
     }
     const int bpp = kv_slab->kpool_blocks_per_page;
     if (!kv_slab->has_mtp_kpool || bpp <= 0 || host_page_ids.empty()) return nullptr;
-    const int page_idx = std::min(std::max(0, blk / bpp), static_cast<int>(host_page_ids.size()) - 1);
-    const int blk_in_page = blk % bpp;
+    const auto loc = ResolveGlm5NextKpoolPageLoc(blk, bpp, mtp_mla[m].pos_shift);
+    const int page_idx = std::min(std::max(0, loc.page_idx), static_cast<int>(host_page_ids.size()) - 1);
     return kv_slab->HostResolveMtpKpoolBlockPtr(static_cast<int>(m), host_page_ids[static_cast<size_t>(page_idx)],
-                                                blk_in_page);
+                                                loc.blk_in_page);
   }
 
   void TransferKdaCheckpoint(uint8_t* host_buf, size_t nbytes, bool restore, hipStream_t stream = nullptr) const {
@@ -891,8 +894,10 @@ struct Glm5NextKdaRollbackBuffer : Glm5NextRollbackLayout {
       off += Align256(tail_bytes);
       for (int bi = 0; bi < n_saved_blocks; ++bi) {
         const int blk = std::min(saved_mtp_block + bi, saved_max_blocks - 1);
-        HIP_OK(hipMemcpyAsync(st.ResolveMtpKpoolBlockPtr(0, blk), base + off, pool_row_bytes,
-                              hipMemcpyDeviceToDevice, stream));
+        if (blk >= saved_mtp_warmed_pos / kpool) {
+          HIP_OK(hipMemcpyAsync(st.ResolveMtpKpoolBlockPtr(0, blk), base + off, pool_row_bytes,
+                                hipMemcpyDeviceToDevice, stream));
+        }
         off += Align256(pool_row_bytes);
       }
     }
@@ -963,8 +968,10 @@ struct Glm5NextKdaRollbackBuffer : Glm5NextRollbackLayout {
     off += Align256(tail_bytes);
     for (int bi = 0; bi < n_saved_blocks; ++bi) {
       const int blk = std::min(saved_mtp_block + bi, saved_max_blocks - 1);
-      HIP_OK(hipMemcpyAsync(st.ResolveMtpKpoolBlockPtr(0, blk), base + off, pool_row_bytes,
-                            hipMemcpyDeviceToDevice, stream));
+      if (blk >= saved_mtp_warmed_pos / kpool) {
+        HIP_OK(hipMemcpyAsync(st.ResolveMtpKpoolBlockPtr(0, blk), base + off, pool_row_bytes,
+                              hipMemcpyDeviceToDevice, stream));
+      }
       off += Align256(pool_row_bytes);
     }
     st.mtp_warmed_pos = saved_mtp_warmed_pos;
@@ -993,8 +1000,10 @@ struct Glm5NextKdaRollbackBuffer : Glm5NextRollbackLayout {
       off += Align256(tail_bytes);
       for (int bi = 0; bi < n_saved_blocks; ++bi) {
         const int blk = std::min(saved_tail_block + bi, saved_max_blocks - 1);
-        HIP_OK(hipMemcpyAsync(st.ResolveMlaKpoolBlockPtr(l, blk), base + off, pool_row_bytes,
-                              hipMemcpyDeviceToDevice, stream));
+        if (blk >= saved_pos / kpool) {
+          HIP_OK(hipMemcpyAsync(st.ResolveMlaKpoolBlockPtr(l, blk), base + off, pool_row_bytes,
+                                hipMemcpyDeviceToDevice, stream));
+        }
         off += Align256(pool_row_bytes);
       }
     }
@@ -1007,8 +1016,10 @@ struct Glm5NextKdaRollbackBuffer : Glm5NextRollbackLayout {
       off += Align256(tail_bytes);
       for (int bi = 0; bi < n_saved_blocks; ++bi) {
         const int blk = std::min(saved_mtp_block + bi, saved_max_blocks - 1);
-        HIP_OK(hipMemcpyAsync(st.ResolveMtpKpoolBlockPtr(0, blk), base + off, pool_row_bytes,
-                              hipMemcpyDeviceToDevice, stream));
+        if (blk >= saved_mtp_warmed_pos / kpool) {
+          HIP_OK(hipMemcpyAsync(st.ResolveMtpKpoolBlockPtr(0, blk), base + off, pool_row_bytes,
+                                hipMemcpyDeviceToDevice, stream));
+        }
         off += Align256(pool_row_bytes);
       }
     }

@@ -63,13 +63,14 @@ __device__ __forceinline__ float* Glm5NextResolveKvScaleMut(
 }
 
 __device__ __forceinline__ const uint16_t* Glm5NextResolveKpool(
-    const uint16_t* flat, uint16_t* const* segs, const int32_t* page_ids, int blk, int kpool, int dim) {
+    const uint16_t* flat, uint16_t* const* segs, const int32_t* page_ids, int blk, int kpool, int dim,
+    int blk_shift = 0) {
   if (!page_ids) return flat + static_cast<size_t>(blk) * static_cast<size_t>(dim);
   // Zero-udiv bitshift path for power-of-2 kpool (kpool=4 => shift=2, blocks_per_page=16 => bpp_shift=4).
   const uint32_t kp_shift = static_cast<uint32_t>(__ffs(kpool) - 1);
   const uint32_t bpp_shift = kGlm5NextKvPageShift - kp_shift;
   const uint32_t bpp_mask = (1u << bpp_shift) - 1u;
-  const uint32_t b = static_cast<uint32_t>(blk);
+  const uint32_t b = static_cast<uint32_t>(blk + blk_shift);
   const uint32_t pid = static_cast<uint32_t>(page_ids[b >> bpp_shift]);
   const uint32_t seg = pid >> kGlm5NextKvSegShift;
   const uint32_t loc = pid & kGlm5NextKvSegMask;
@@ -78,12 +79,13 @@ __device__ __forceinline__ const uint16_t* Glm5NextResolveKpool(
 }
 
 __device__ __forceinline__ uint16_t* Glm5NextResolveKpoolMut(
-    uint16_t* flat, uint16_t* const* segs, const int32_t* page_ids, int blk, int kpool, int dim) {
+    uint16_t* flat, uint16_t* const* segs, const int32_t* page_ids, int blk, int kpool, int dim,
+    int blk_shift = 0) {
   if (!page_ids) return flat + static_cast<size_t>(blk) * static_cast<size_t>(dim);
   const uint32_t kp_shift = static_cast<uint32_t>(__ffs(kpool) - 1);
   const uint32_t bpp_shift = kGlm5NextKvPageShift - kp_shift;
   const uint32_t bpp_mask = (1u << bpp_shift) - 1u;
-  const uint32_t b = static_cast<uint32_t>(blk);
+  const uint32_t b = static_cast<uint32_t>(blk + blk_shift);
   const uint32_t pid = static_cast<uint32_t>(page_ids[b >> bpp_shift]);
   const uint32_t seg = pid >> kGlm5NextKvSegShift;
   const uint32_t loc = pid & kGlm5NextKvSegMask;
@@ -1170,11 +1172,12 @@ __global__ void __launch_bounds__(128) Glm5NextDsaCompressOneBlockBf16Kernel(
     const float* __restrict__ ape_pxd, int count, int kpool, int dim,
     uint16_t* __restrict__ out_bf16_d, float* __restrict__ out_f32_d,
     uint16_t* const* __restrict__ kpool_segs = nullptr, const int32_t* __restrict__ page_ids = nullptr,
-    int blk_idx = 0) {
+    int blk_idx = 0, int blk_shift = 0) {
   if (count <= 0 || dim <= 0 || kpool <= 0 || kpool > kDsaMaxKpool || count > kpool) return;
   const int tid = static_cast<int>(threadIdx.x);
-  uint16_t* dst_bf16 =
-      page_ids ? Glm5NextResolveKpoolMut(out_bf16_d, kpool_segs, page_ids, blk_idx, kpool, dim) : out_bf16_d;
+  uint16_t* dst_bf16 = page_ids
+                           ? Glm5NextResolveKpoolMut(out_bf16_d, kpool_segs, page_ids, blk_idx, kpool, dim, blk_shift)
+                           : out_bf16_d;
 
   for (int d = tid; d < dim; d += 128) {
     float max_l = -1e30f;
@@ -1219,7 +1222,8 @@ __global__ void __launch_bounds__(128) Glm5NextDsaCompressAndSnapAtPosBf16Kernel
     const float* __restrict__ ape_pxd, float* __restrict__ tail_k_pxd, float* __restrict__ tail_gate_pxd,
     uint16_t* __restrict__ kpool_bf16_bxd, uint8_t* __restrict__ snap_mla_base, size_t snap_step_stride,
     size_t aligned_tail_bytes, size_t aligned_pool_row_bytes, int n_saved_blocks, int max_drafts_cap,
-    uint16_t* const* __restrict__ kpool_segs = nullptr, const int32_t* __restrict__ page_ids = nullptr) {
+    uint16_t* const* __restrict__ kpool_segs = nullptr, const int32_t* __restrict__ page_ids = nullptr,
+    int blk_shift = 0) {
   if (T <= 0 || dim <= 0 || kpool <= 0 || kpool > kDsaMaxKpool) return;
   const int tid = static_cast<int>(threadIdx.x);
   const int pos0 = d_pos[0];
@@ -1264,7 +1268,8 @@ __global__ void __launch_bounds__(128) Glm5NextDsaCompressAndSnapAtPosBf16Kernel
           if (isfinite(prob)) acc = fmaf(prob, kv, acc);
         }
       }
-      Glm5NextResolveKpoolMut(kpool_bf16_bxd, kpool_segs, page_ids, blk_idx, kpool, dim)[d] = DsaF32ToBf16(acc);
+      Glm5NextResolveKpoolMut(kpool_bf16_bxd, kpool_segs, page_ids, blk_idx, kpool, dim, blk_shift)[d] =
+          DsaF32ToBf16(acc);
 
       if (snap_mla_base && t < max_drafts_cap && t + 1 < T) {
         uint8_t* dst = snap_mla_base + static_cast<size_t>(t) * snap_step_stride;
@@ -1279,7 +1284,7 @@ __global__ void __launch_bounds__(128) Glm5NextDsaCompressAndSnapAtPosBf16Kernel
         for (int bi = 0; bi < n_saved_blocks; ++bi) {
           const int sb = (saved_tail_block + bi < max_blocks) ? (saved_tail_block + bi) : (max_blocks - 1);
           uint16_t* row_dst = reinterpret_cast<uint16_t*>(dst_p + static_cast<size_t>(bi) * aligned_pool_row_bytes);
-          row_dst[d] = Glm5NextResolveKpool(kpool_bf16_bxd, kpool_segs, page_ids, sb, kpool, dim)[d];
+          row_dst[d] = Glm5NextResolveKpool(kpool_bf16_bxd, kpool_segs, page_ids, sb, kpool, dim, blk_shift)[d];
         }
       }
     }
@@ -1304,6 +1309,7 @@ struct Glm5NextDsaSnapBatchArgs {
   int max_blocks[kMaxSnapSlots];
   int saved_tail_block[kMaxSnapSlots];
   int max_drafts_cap[kMaxSnapSlots];
+  int blk_shift[kMaxSnapSlots];
 };
 
 __global__ void __launch_bounds__(128) Glm5NextDsaCompressAndSnapBatchBf16Kernel(
@@ -1320,6 +1326,7 @@ __global__ void __launch_bounds__(128) Glm5NextDsaCompressAndSnapBatchBf16Kernel
   const int max_blocks = args.max_blocks[b];
   const int saved_tail_block = args.saved_tail_block[b];
   const int max_drafts_cap = args.max_drafts_cap[b];
+  const int blk_shift = args.blk_shift[b];
   float* tail_k_pxd = args.tail_k[b];
   float* tail_gate_pxd = args.tail_gate[b];
   uint16_t* kpool_bf16_bxd = args.kpool_bf16[b];
@@ -1366,7 +1373,8 @@ __global__ void __launch_bounds__(128) Glm5NextDsaCompressAndSnapBatchBf16Kernel
           if (isfinite(prob)) acc = fmaf(prob, kv, acc);
         }
       }
-      Glm5NextResolveKpoolMut(kpool_bf16_bxd, kpool_segs, page_ids, blk_idx, kpool, dim)[d] = DsaF32ToBf16(acc);
+      Glm5NextResolveKpoolMut(kpool_bf16_bxd, kpool_segs, page_ids, blk_idx, kpool, dim, blk_shift)[d] =
+          DsaF32ToBf16(acc);
 
       if (snap_mla_base && t < max_drafts_cap && t + 1 < tc) {
         uint8_t* dst = snap_mla_base + static_cast<size_t>(t) * snap_step_stride;
@@ -1381,7 +1389,7 @@ __global__ void __launch_bounds__(128) Glm5NextDsaCompressAndSnapBatchBf16Kernel
         for (int bi = 0; bi < n_saved_blocks; ++bi) {
           const int sb = (saved_tail_block + bi < max_blocks) ? (saved_tail_block + bi) : (max_blocks - 1);
           uint16_t* row_dst = reinterpret_cast<uint16_t*>(dst_p + static_cast<size_t>(bi) * aligned_pool_row_bytes);
-          row_dst[d] = Glm5NextResolveKpool(kpool_bf16_bxd, kpool_segs, page_ids, sb, kpool, dim)[d];
+          row_dst[d] = Glm5NextResolveKpool(kpool_bf16_bxd, kpool_segs, page_ids, sb, kpool, dim, blk_shift)[d];
         }
       }
     }
@@ -1456,7 +1464,7 @@ __global__ void __launch_bounds__(256) Glm5NextDsaScoreBlocksBf16Kernel(
     const uint16_t* __restrict__ k_pool_bf16_bxd, const float* __restrict__ tail_override_f32_d,
     int tail_block_idx, int n_blocks, int n_heads, int dim, float* __restrict__ out_scores_b,
     uint16_t* const* __restrict__ kpool_segs = nullptr, const int32_t* __restrict__ page_ids = nullptr,
-    int kpool = 4) {
+    int kpool = 4, int blk_shift = 0) {
   const int b = static_cast<int>(blockIdx.x);
   if (b >= n_blocks || dim <= 0 || dim > kMlaMaxHeadDim) return;
 
@@ -1464,7 +1472,7 @@ __global__ void __launch_bounds__(256) Glm5NextDsaScoreBlocksBf16Kernel(
   const int lane = tid & 31;
   const int warp = tid >> 5;
   const bool use_override = (tail_override_f32_d != nullptr && b == tail_block_idx);
-  const uint16_t* kb = Glm5NextResolveKpool(k_pool_bf16_bxd, kpool_segs, page_ids, b, kpool, dim);
+  const uint16_t* kb = Glm5NextResolveKpool(k_pool_bf16_bxd, kpool_segs, page_ids, b, kpool, dim, blk_shift);
   const float inv_sqrt_d = rsqrtf(static_cast<float>(dim));
   const float inv_sqrt_h = rsqrtf(static_cast<float>(n_heads));
 
@@ -1700,7 +1708,8 @@ __global__ void __launch_bounds__(128) Glm5NextDsaUpdateKpoolBatchKernel(
     const float* __restrict__ ape_pxd, int pos0, int T, int kpool, int dim,
     float* __restrict__ tail_k_pxd, float* __restrict__ tail_gate_pxd,
     uint16_t* __restrict__ kpool_bf16_bxd,
-    uint16_t* const* __restrict__ kpool_segs = nullptr, const int32_t* __restrict__ page_ids = nullptr) {
+    uint16_t* const* __restrict__ kpool_segs = nullptr, const int32_t* __restrict__ page_ids = nullptr,
+    int blk_shift = 0) {
   if (T <= 0 || dim <= 0 || kpool <= 0 || kpool > kDsaMaxKpool) return;
   const int first_blk = pos0 / kpool;
   const int last_pos = pos0 + T - 1;
@@ -1712,7 +1721,7 @@ __global__ void __launch_bounds__(128) Glm5NextDsaUpdateKpoolBatchKernel(
   const int blk_start = blk * kpool;
   const int blk_end = ((blk_start + kpool) <= (pos0 + T)) ? (blk_start + kpool) : (pos0 + T);
   const int count = blk_end - blk_start;
-  uint16_t* dst = Glm5NextResolveKpoolMut(kpool_bf16_bxd, kpool_segs, page_ids, blk, kpool, dim);
+  uint16_t* dst = Glm5NextResolveKpoolMut(kpool_bf16_bxd, kpool_segs, page_ids, blk, kpool, dim, blk_shift);
 
   for (int d = tid; d < dim; d += 128) {
     float max_l = -1e30f;
@@ -2461,7 +2470,8 @@ __global__ void __launch_bounds__(256) Glm5NextDsaScoreBlocksWmmaBf16BatchedKern
     const float* __restrict__ q_idx_qxhxd, const float* __restrict__ weights_qxh,
     const uint16_t* __restrict__ k_pool_bf16_bxd, int qb, int pos0, int kpool,
     int max_n_blocks, size_t score_stride, float* __restrict__ out_scores_qxb,
-    uint16_t* const* __restrict__ kpool_segs = nullptr, const int32_t* __restrict__ page_ids = nullptr) {
+    uint16_t* const* __restrict__ kpool_segs = nullptr, const int32_t* __restrict__ page_ids = nullptr,
+    int blk_shift = 0) {
 #if defined(__HIP_DEVICE_COMPILE__)
   static_assert(BQ >= 1 && BQ <= 16);
   using Bf16x16 = short __attribute__((ext_vector_type(16)));
@@ -2506,7 +2516,7 @@ __global__ void __launch_bounds__(256) Glm5NextDsaScoreBlocksWmmaBf16BatchedKern
     const int bg = b0 + lb;
     if (bg < max_blocks_grp) {
       *reinterpret_cast<uint4*>(&s_buf.k[lb * kStride + d8]) = *reinterpret_cast<const uint4*>(
-          Glm5NextResolveKpool(k_pool_bf16_bxd, kpool_segs, page_ids, bg, kpool, D) + d8);
+          Glm5NextResolveKpool(k_pool_bf16_bxd, kpool_segs, page_ids, bg, kpool, D, blk_shift) + d8);
     } else {
       *reinterpret_cast<uint4*>(&s_buf.k[lb * kStride + d8]) = make_uint4(0u, 0u, 0u, 0u);
     }
@@ -2582,7 +2592,8 @@ __global__ void __launch_bounds__(256) Glm5NextDsaScoreBlocksBatchBf16Kernel(
     const uint16_t* __restrict__ k_pool_bf16_bxd, int qb, int pos0, int kpool,
     int max_n_blocks, size_t score_stride, int index_n_heads, int index_head_dim,
     float* __restrict__ out_scores_qxb, const int* __restrict__ pos0_dev = nullptr,
-    uint16_t* const* __restrict__ kpool_segs = nullptr, const int32_t* __restrict__ page_ids = nullptr) {
+    uint16_t* const* __restrict__ kpool_segs = nullptr, const int32_t* __restrict__ page_ids = nullptr,
+    int blk_shift = 0) {
   const int p0 = pos0_dev ? *pos0_dev : pos0;
   const int n_blks = pos0_dev ? ((p0 + qb + kpool - 1) / kpool) : max_n_blocks;
   if (qb <= 0 || index_head_dim <= 0 || index_head_dim > kMlaMaxHeadDim) return;
@@ -2598,7 +2609,8 @@ __global__ void __launch_bounds__(256) Glm5NextDsaScoreBlocksBatchBf16Kernel(
   const size_t q_stride = static_cast<size_t>(index_n_heads) * static_cast<size_t>(index_head_dim);
 
   for (int b = static_cast<int>(blockIdx.x); b < n_blks; b += static_cast<int>(gridDim.x)) {
-    const uint16_t* kp = Glm5NextResolveKpool(k_pool_bf16_bxd, kpool_segs, page_ids, b, kpool, index_head_dim);
+    const uint16_t* kp =
+        Glm5NextResolveKpool(k_pool_bf16_bxd, kpool_segs, page_ids, b, kpool, index_head_dim, blk_shift);
     for (int d = tid; d < index_head_dim; d += 256) s_k[d] = DsaBf16ToF32(kp[d]);
     __syncthreads();
 
@@ -4502,10 +4514,29 @@ __global__ void __launch_bounds__(256) Glm5NextCopyKvPageRowsKernel(
   const size_t d_tok0 = (static_cast<size_t>(d_loc) << kGlm5NextKvPageShift) + static_cast<size_t>(dst_slot);
   const uint32_t kp_shift = (kpool > 0) ? static_cast<uint32_t>(__ffs(kpool) - 1) : 0u;
   const uint32_t bpp_shift = kGlm5NextKvPageShift - kp_shift;
-  const size_t s_blk0 = (static_cast<size_t>(s_loc) << bpp_shift) + (static_cast<size_t>(src_slot) >> kp_shift);
-  const size_t d_blk0 = (static_cast<size_t>(d_loc) << bpp_shift) + (static_cast<size_t>(dst_slot) >> kp_shift);
-  const int blk_count =
-      (kpool > 0) ? (((src_slot + row_count - 1) >> kp_shift) - (src_slot >> kp_shift) + 1) : 0;
+  const int bpp = (kpool > 0) ? (1 << bpp_shift) : 0;
+  int first_s_blk = 0;
+  int first_d_blk = 0;
+  int blk_count = 0;
+  if (kpool > 0) {
+    if (layer < num_mla) {
+      first_s_blk = src_slot >> kp_shift;
+      first_d_blk = dst_slot >> kp_shift;
+      blk_count = ((src_slot + row_count - 1) >> kp_shift) - first_s_blk + 1;
+    } else if (has_mtp_kpool) {
+      // Unshared MTP kpool uses blk_shift = 1: shifted slot 0 maps to local block 0, slots [1..row_count-1]
+      // map to local blocks [1..min(bpp-1, 1 + ((row_count - 2) >> kp_shift))].
+      first_s_blk = (src_slot == 0) ? 0 : (((src_slot - 1) >> kp_shift) + 1);
+      first_d_blk = (dst_slot == 0) ? 0 : (((dst_slot - 1) >> kp_shift) + 1);
+      const int last_slot = src_slot + row_count - 1;
+      int last_s_blk = (last_slot == 0) ? 0 : (((last_slot - 1) >> kp_shift) + 1);
+      if (last_s_blk >= bpp) last_s_blk = bpp - 1;
+      blk_count = (last_s_blk >= first_s_blk) ? (last_s_blk - first_s_blk + 1) : 0;
+      if (first_d_blk + blk_count > bpp) blk_count = (bpp > first_d_blk) ? (bpp - first_d_blk) : 0;
+    }
+  }
+  const size_t s_blk0 = (static_cast<size_t>(s_loc) << bpp_shift) + static_cast<size_t>(first_s_blk);
+  const size_t d_blk0 = (static_cast<size_t>(d_loc) << bpp_shift) + static_cast<size_t>(first_d_blk);
 
   const uint8_t* src_fp8 = nullptr;
   uint8_t* dst_fp8 = nullptr;

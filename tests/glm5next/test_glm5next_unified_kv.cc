@@ -2,6 +2,7 @@
 // chunked GPU segment expand/shrink/relocation, async SSD spill/reload, NVMe 73.0 C thermal guard,
 // strict FIFO admission, live LIFO pause/resume, single-session ceiling, and kv-pool telemetry API.
 #include "../../engine/ffi/glm5next_backend.h"
+#include "../../engine/ffi/glm5next_drafting.h"
 #include "../../engine/ffi/glm5next_paged_kv.h"
 #include "../../engine/model/glm5next/kv_pool_layout.h"
 
@@ -62,6 +63,8 @@ struct FakePagedStorage final : public Glm5NextPagedStorage {
   uint32_t max_segments = 0;
   int max_slots = 0;
   bool force_oom = false;
+  bool throw_on_bind_nonempty = false;
+  bool throw_on_restore_kda = false;
   int alloc_calls = 0;
   int free_calls = 0;
   int sync_calls = 0;
@@ -121,6 +124,9 @@ struct FakePagedStorage final : public Glm5NextPagedStorage {
   }
 
   void BindSlotPages(int slot_idx, std::span<const int32_t> pool_pages) override {
+    if (throw_on_bind_nonempty && !pool_pages.empty()) {
+      throw std::runtime_error("injected BindSlotPages failure");
+    }
     bound_pages[size_t(slot_idx)].assign(pool_pages.begin(), pool_pages.end());
     ++op_seq;
   }
@@ -170,6 +176,9 @@ struct FakePagedStorage final : public Glm5NextPagedStorage {
   }
 
   void RestoreKdaCheckpoint(int slot_idx, const uint8_t* src_host) override {
+    if (throw_on_restore_kda) {
+      throw std::runtime_error("injected RestoreKdaCheckpoint failure");
+    }
     std::memcpy(slot_kda[size_t(slot_idx)].data(), src_host, geom.kda_checkpoint_bytes);
   }
 
@@ -432,8 +441,11 @@ static void TestLifoPauseSingleSessionCeilingAndStatusJson() {
   CHECK(paused_seqs.size() == 1u && paused_seqs[0] == 2u);
 
   // Now seq 1 is the sole active sequence. Grow it past 4 pages -> must return SingleSessionCeiling!
-  std::vector<int> fill(127, 8);
-  CHECK(mgr.CommitDecodeTokens(0, 1, fill, true, true, [](uint64_t) {}) ==
+  std::vector<int> fill1(63, 8);
+  std::vector<int> fill2(64, 8);
+  CHECK(mgr.CommitDecodeTokens(0, 1, fill1, true, true, [](uint64_t) {}) ==
+        Glm5NextPagedKvManager::CommitOutcome::Ok);
+  CHECK(mgr.CommitDecodeTokens(0, 1, fill2, true, true, [](uint64_t) {}) ==
         Glm5NextPagedKvManager::CommitOutcome::Ok);
   const int tok2 = 9;
   auto ceil_res = mgr.CommitDecodeTokens(0, 1, std::span<const int>(&tok2, 1), true, true, [](uint64_t) {});
@@ -572,7 +584,15 @@ static void TestEnsureCapacityAndServeWireProtocol() {
           out.push_back(tev);
           return out;
         }
-        // Single request hits pool_limit!
+        // Single request hits pool_limit AFTER emitting its 1-token overflow step (batch-v1 invariant C1)!
+        Event tev;
+        tev.kind = CRUCIBLE_EVENT_TOKEN;
+        tev.request_id = ids[0];
+        tev.slot_generation = ids[0];
+        tev.token = 7;
+        tev.prompt_tokens = 2;
+        tev.completion_tokens = 3;
+        out.push_back(tev);
         Event done;
         done.kind = CRUCIBLE_EVENT_DONE;
         done.request_id = ids[0];
@@ -580,7 +600,7 @@ static void TestEnsureCapacityAndServeWireProtocol() {
         done.stopped = false;
         done.pool_limit = true;
         done.prompt_tokens = 2;
-        done.completion_tokens = 2;
+        done.completion_tokens = 3;
         out.push_back(done);
         return out;
       }
@@ -661,16 +681,19 @@ static void TestEnsureCapacityAndServeWireProtocol() {
     serve.Command(R"({"op":"open","request_id":3,"request":{"ids":[14,15],"max_tokens":16}})");
     CHECK(!lines.empty() && lines[0].find("\"event\":\"opened\"") != std::string::npos);
 
-    // Single step on req 1 emits done with pool_limit:true!
+    // Single step on req 1 emits BOTH token AND done with pool_limit:true in order (never zero-token done)!
     lines.clear();
     serve.Command(R"({"op":"step","request_ids":[1]})");
-    bool saw_pool_limit = false;
-    for (const auto& l : lines) {
-      if (l.find("\"event\":\"done\"") != std::string::npos && l.find("\"pool_limit\":true") != std::string::npos) {
-        saw_pool_limit = true;
+    int token_idx = -1;
+    int done_idx = -1;
+    for (int i = 0; i < int(lines.size()); ++i) {
+      if (lines[size_t(i)].find("\"event\":\"token\"") != std::string::npos) token_idx = i;
+      if (lines[size_t(i)].find("\"event\":\"done\"") != std::string::npos &&
+          lines[size_t(i)].find("\"pool_limit\":true") != std::string::npos) {
+        done_idx = i;
       }
     }
-    CHECK(saw_pool_limit);
+    CHECK(token_idx >= 0 && done_idx > token_idx);
     serve.Command(R"({"op":"close","request_id":3})");
     serve.Command(R"({"op":"shutdown"})");
     fs::remove_all(ckpt_dir);
@@ -821,6 +844,328 @@ static void TestWrittenGuardExactMultipleCapAndSpeculativeCapacity() {
   }
 }
 
+static void TestRound1AuditRegressions() {
+  const auto tiny = MakeTinyConfig();
+
+  // C1: Single-session ceiling leaves sole sequence active through EnsureCapacityForStep so 1-token forward
+  // can run into the slot's private overflow page and emit a token before CommitDecodeTokens returns ceiling.
+  {
+    FakePagedStorage storage(tiny, /*pps=*/1, /*init_segs=*/1, /*max_segs=*/1, /*slots=*/2);
+    Glm5NextPagedKvOptions opts;
+    opts.pages_per_segment = 1;
+    opts.min_segments = 1;
+    opts.initial_segments = 1;
+    opts.max_segments = 1;
+    opts.max_slots = 2;
+    opts.mtp_enabled = false;
+    Glm5NextPagedKvManager mgr(tiny, storage, opts);
+
+    std::vector<int> p64(64, 19);
+    CHECK(mgr.OpenSequence(0, 1, 1, kLocalTenant, p64, {}, 16, "auto", false).admitted);
+    // At pos=64 with 1-page pool, EnsureCapacityForStep returns SingleSessionCeiling without terminating seq 1.
+    auto pre = mgr.EnsureCapacityForStep(1, 1, true, [](uint64_t) {});
+    CHECK(pre == Glm5NextPagedKvManager::CommitOutcome::SingleSessionCeiling);
+    CHECK(mgr.Pool().ActiveSequenceCount() == 1u);  // Still active for 1-token overflow forward!
+    // After 1-token forward emits CRUCIBLE_EVENT_TOKEN, CommitDecodeTokens returns SingleSessionCeiling.
+    int next_tok = 99;
+    auto post = mgr.CommitDecodeTokens(0, 1, {&next_tok, 1}, true, true, [](uint64_t) {});
+    CHECK(post == Glm5NextPagedKvManager::CommitOutcome::SingleSessionCeiling);
+    mgr.ReleaseSequence(0, 1, true);
+    CHECK(mgr.Pool().ActiveSequenceCount() == 0u);
+    CHECK(mgr.Pool().Counts().Conserved());
+  }
+
+  // C2: SplitStepsLive handles BOTH cross-group and in-group LIFO preemption without throwing or OOB reads.
+  {
+    // Route map: req 1 & 2 share route A (group 0), req 3 has route B (group 1).
+    // When group 0 runs: req 2 is preempted in-group before forward (only req 1 produces a logit row!),
+    // AND req 3 is preempted cross-group before group 1 runs!
+    std::map<uint64_t, StepRoute> routes = {
+        {1, {{4, false}, false}},
+        {2, {{4, false}, false}},
+        {3, {{8, true}, false}},
+    };
+    std::set<uint64_t> live = {1, 2, 3};
+    const size_t vocab = 4;
+    std::vector<uint64_t> ids = {1, 2, 3};
+    std::vector<float> agg(ids.size() * vocab, -1.0f);
+    int run_calls = 0;
+
+    auto events = SplitStepsLive(
+        ids, /*single=*/false,
+        [&](uint64_t id) { return routes.at(id); },
+        [&](uint64_t id) { return live.contains(id); },
+        [&](const std::vector<uint64_t>& live_group, auto index) -> Events {
+          ++run_calls;
+          // Group 0 receives {1, 2}; simulate PrepareDecodeSlots pausing both req 2 (in-group) and req 3 (cross-group)!
+          CHECK(live_group.size() == 2u && live_group[0] == 1u && live_group[1] == 2u);
+          live.erase(2);
+          live.erase(3);
+          Events ev;
+          Event p2;
+          p2.kind = kEventPaused;
+          p2.request_id = 2;
+          ev.push_back(p2);
+          Event p3;
+          p3.kind = kEventPaused;
+          p3.request_id = 3;
+          ev.push_back(p3);
+          Event t1;
+          t1.kind = CRUCIBLE_EVENT_TOKEN;
+          t1.request_id = 1;
+          t1.token = 42;
+          ev.push_back(t1);
+          // Only 1 logit row was produced (for req 1); must NOT touch row 1 or OOB!
+          std::vector<float> group_logits = {1.5f, 2.5f, 3.5f, 4.5f};
+          std::vector<uint64_t> row_ids = {1};
+          const size_t n_rows = group_logits.size() / vocab;
+          const size_t count = std::min(n_rows, row_ids.size());
+          for (size_t i = 0; i < count; ++i) {
+            const size_t dst = index(row_ids[i]);
+            if (dst < ids.size()) {
+              std::copy_n(group_logits.data() + i * vocab, vocab, agg.data() + dst * vocab);
+            }
+          }
+          return ev;
+        });
+    CHECK(run_calls == 1);  // Group 1 ({3}) was filtered empty and skipped cleanly!
+    CHECK(events.size() == 3u);
+    CHECK(events[0].request_id == 1 && events[0].kind == CRUCIBLE_EVENT_TOKEN);
+    CHECK(events[1].request_id == 2 && events[1].kind == kEventPaused);
+    CHECK(events[2].request_id == 3 && events[2].kind == kEventPaused);
+    CHECK(agg[0] == 1.5f && agg[3] == 4.5f);  // Req 1 logits copied to index 0.
+    CHECK(agg[4] == -1.0f && agg[8] == -1.0f);  // Preempted slots untouched.
+  }
+
+  // H3: Idle tail-segment shrink (`ShrinkTailSegmentNow(true)`) spills BOTH .kvp AND .gdp BEFORE reclaiming KDA
+  // checkpoints, so a subsequent OpenSequence reloads from disk and matches the full 64-token prefix!
+  {
+    const fs::path state_dir = fs::temp_directory_path() / ("glm5_h3_shrink_gdp_" + std::to_string(::getpid()));
+    fs::remove_all(state_dir);
+    FakePagedStorage storage(tiny, /*pps=*/2, /*init_segs=*/1, /*max_segs=*/2, /*slots=*/4);
+    Glm5NextPagedKvOptions opts;
+    opts.pages_per_segment = 2;
+    opts.min_segments = 1;
+    opts.initial_segments = 1;
+    opts.max_segments = 2;
+    opts.max_slots = 4;
+    opts.reserve_bytes = 1ULL << 20;
+    opts.mtp_enabled = false;
+    opts.state_dir = state_dir.string();
+    opts.state_disk_gib = 1;
+    opts.state_disk_write_gib_per_day = 100;
+    Glm5NextPagedKvManager mgr(tiny, storage, opts);
+    mgr.SetNvmeTempOverrideForTest(40.0);
+    mgr.SetHostPressureOverrideForTest(crucible::nemochonk::HostPressureSample{64ULL << 30, 0.1, true});
+
+    // Pin segment 0 (2 pages) with seq 1 (128 tokens), then open seq 2 (65 tokens -> allocates in segment 1!).
+    std::vector<int> pin128(128, 31);
+    CHECK(mgr.OpenSequence(0, 1, 1, kLocalTenant, pin128, {}, 16, "auto", false).admitted);
+    std::vector<int> tail65(65);
+    for (int i = 0; i < 65; ++i) tail65[size_t(i)] = 100 + (i % 50);
+    CHECK(mgr.OpenSequence(1, 2, 2, kLocalTenant, tail65, {}, 16, "auto", true).admitted);
+    CHECK(mgr.Pool().AllocatedSegments() == 2u);
+
+    // Fill distinctive KV + KDA bytes for seq 2 block 0 (residing in segment 1!) and canonicalize + capture KDA.
+    const auto pages2 = mgr.PageSpan(2);
+    CHECK(pages2.size() == 2u && pages2[0] >= 2);  // Block 0 of seq 2 is in tail segment 1!
+    std::memset(storage.PageBuf(pages2[0]), 0x6D, storage.geom.page_payload_bytes);
+    std::memset(storage.slot_kda[1].data(), 0xA5, storage.geom.kda_checkpoint_bytes);
+    mgr.MarkWrittenTokens(2, 65);
+    mgr.CanonicalizeCompletedBlocks(1, 2, 1);
+    mgr.CaptureCheckpoint(1, 2, kLocalTenant, std::span<const int>(tail65).first(64), {}, false);
+
+    // Release seq 2 (keep block 0 ColdCached in tail segment 1) and release seq 1 (frees segment 0).
+    mgr.ReleaseSequence(1, 2, true);
+    mgr.ReleaseSequence(0, 1, false);
+
+    // Idle-shrink tail segment 1 with allow_spill_cold=true -> MUST spill BOTH .kvp and .gdp to disk!
+    (void)mgr.ShrinkTailSegmentNow(/*allow_spill_cold=*/true);
+    mgr.FlushSpills();
+    CHECK(mgr.Pool().AllocatedSegments() == 1u);
+    CHECK(mgr.KdaStoreSizeForTest() == 0u);
+    CHECK(mgr.KdaLruSizeForTest() == 0u);  // L9 check!
+
+    size_t kvp_files = 0;
+    size_t gdp_files = 0;
+    for (const auto& entry : fs::recursive_directory_iterator(state_dir)) {
+      if (!entry.is_regular_file()) continue;
+      if (entry.path().extension() == ".kvp") ++kvp_files;
+      if (entry.path().extension() == ".gdp") ++gdp_files;
+    }
+    CHECK(kvp_files >= 1u);
+    CHECK(gdp_files >= 1u);
+
+    // Reopen tail65 -> MUST reload BOTH .kvp AND .gdp from disk and match all 64 prefix tokens!
+    std::memset(storage.slot_kda[1].data(), 0x00, storage.geom.kda_checkpoint_bytes);
+    auto reopened = mgr.OpenSequence(1, 3, 3, kLocalTenant, tail65, {}, 16, "auto", true);
+    CHECK(reopened.admitted);
+    CHECK(reopened.matched_tokens == 64u);
+    CHECK(storage.slot_kda[1][0] == 0xA5);
+    CHECK(storage.PageBuf(mgr.PageSpan(3)[0])[0] == 0x6D);
+    mgr.ReleaseSequence(1, 3, false);
+    fs::remove_all(state_dir);
+  }
+
+  // H4: Storage throw during OpenSequence (BindSlotPages or RestoreKdaCheckpoint) rolls back cleanly with 0 leaks.
+  {
+    FakePagedStorage storage(tiny, /*pps=*/4, /*init_segs=*/1, /*max_segs=*/1, /*slots=*/2);
+    Glm5NextPagedKvOptions opts;
+    opts.pages_per_segment = 4;
+    opts.min_segments = 1;
+    opts.initial_segments = 1;
+    opts.max_segments = 1;
+    opts.max_slots = 2;
+    opts.mtp_enabled = false;
+    Glm5NextPagedKvManager mgr(tiny, storage, opts);
+
+    // 1. Throw inside BindSlotPages
+    std::vector<int> p70(70, 22);
+    storage.throw_on_bind_nonempty = true;
+    bool caught_bind = false;
+    try {
+      (void)mgr.OpenSequence(0, 1, 1, kLocalTenant, p70, {}, 16, "auto", true);
+    } catch (const std::runtime_error&) {
+      caught_bind = true;
+    }
+    storage.throw_on_bind_nonempty = false;
+    CHECK(caught_bind);
+    CHECK(mgr.Pool().ActiveSequenceCount() == 0u);
+    CHECK(mgr.Pool().Counts().free_pages == 4u);
+    CHECK(mgr.Pool().Counts().Conserved());
+    CHECK(storage.bound_pages[0].empty());
+
+    // 2. Populate a valid cached checkpoint, then throw inside RestoreKdaCheckpoint on reopen
+    auto ok1 = mgr.OpenSequence(0, 2, 2, kLocalTenant, p70, {}, 16, "auto", true);
+    CHECK(ok1.admitted);
+    mgr.MarkWrittenTokens(2, 70);
+    mgr.CanonicalizeCompletedBlocks(0, 2, 1);
+    mgr.CaptureCheckpoint(0, 2, kLocalTenant, std::span<const int>(p70).first(64), {}, false);
+    mgr.ReleaseSequence(0, 2, true);
+    CHECK(mgr.Pool().Counts().cold_cached_pages == 1u);
+
+    storage.throw_on_restore_kda = true;
+    bool caught_restore = false;
+    try {
+      (void)mgr.OpenSequence(0, 3, 3, kLocalTenant, p70, {}, 16, "auto", true);
+    } catch (const std::runtime_error&) {
+      caught_restore = true;
+    }
+    storage.throw_on_restore_kda = false;
+    CHECK(caught_restore);
+    CHECK(mgr.Pool().ActiveSequenceCount() == 0u);
+    CHECK(mgr.Pool().Counts().Conserved());
+    CHECK(storage.bound_pages[0].empty());
+  }
+
+  // H5: ReopenSequence preserves old sequence intact when replacement cannot fit, and fails closed if released.
+  {
+    FakePagedStorage storage(tiny, /*pps=*/2, /*init_segs=*/1, /*max_segs=*/1, /*slots=*/2);
+    Glm5NextPagedKvOptions opts;
+    opts.pages_per_segment = 2;
+    opts.min_segments = 1;
+    opts.initial_segments = 1;
+    opts.max_segments = 1;
+    opts.max_slots = 2;
+    opts.mtp_enabled = false;
+    Glm5NextPagedKvManager mgr(tiny, storage, opts);
+
+    // Seq 1 takes 1 page (60 tokens), seq 2 takes 1 page (60 tokens) -> 0 free pages left.
+    std::vector<int> p60(60, 11);
+    CHECK(mgr.OpenSequence(0, 1, 1, kLocalTenant, p60, {}, 16, "auto", false).admitted);
+    CHECK(mgr.OpenSequence(1, 2, 2, kLocalTenant, p60, {}, 16, "auto", false).admitted);
+
+    // Trying to reopen seq 1 with a 128-token replacement (needs 2 pages, only 1 available after releasing seq 1)
+    // MUST refuse WITHOUT releasing seq 1!
+    std::vector<int> p128(128, 33);
+    bool reset_called = false;
+    auto ref = mgr.ReopenSequence(0, 1, 1, 3, kLocalTenant, p128, {}, 16, "auto", true,
+                                  [&]() { reset_called = true; });
+    CHECK(!ref.admitted);
+    CHECK(!ref.old_released);
+    CHECK(!reset_called);
+    CHECK(mgr.Pool().ActiveSequenceCount() == 2u);
+    CHECK(mgr.PageSpan(1).size() == 1u);  // Original sequence still intact and bound!
+
+    // Release seq 2 -> now 2 pages available (1 free + 1 from seq 1) -> reopen succeeds cleanly!
+    mgr.ReleaseSequence(1, 2, false);
+    auto ok = mgr.ReopenSequence(0, 1, 1, 4, kLocalTenant, p128, {}, 16, "auto", true,
+                                 [&]() { reset_called = true; });
+    CHECK(ok.admitted);
+    CHECK(ok.old_released);
+    CHECK(reset_called);
+    CHECK(mgr.PageSpan(4).size() == 2u);
+    mgr.ReleaseSequence(0, 4, false);
+    CHECK(mgr.Pool().Counts().Conserved());
+  }
+
+  // H6: Unshared MTP kpool (index_share_for_mtp_iteration == false) shifted block resolution never mutates Page 0.
+  {
+    auto unshared = tiny;
+    unshared.geom.index_share_for_mtp_iteration = false;
+    const auto g = ComputeGlm5NextPagedKvGeometry(unshared);
+    CHECK(!g.share_mtp_idx);
+    CHECK(g.blocks_per_page == 16);
+    // Target MLA (blk_shift=0): blk=0..15 -> Page 0 blocks 0..15; blk=16 -> Page 1 block 0.
+    CHECK(ResolveGlm5NextKpoolPageLoc(0, 16, 0).page_idx == 0);
+    CHECK(ResolveGlm5NextKpoolPageLoc(15, 16, 0).page_idx == 0);
+    CHECK(ResolveGlm5NextKpoolPageLoc(15, 16, 0).blk_in_page == 15);
+    // Unshared MTP (blk_shift=1): blk=0..14 -> Page 0 blocks 1..15; blk=15 (mpos=60..63) -> Page 1 block 0!
+    CHECK(ResolveGlm5NextKpoolPageLoc(0, 16, 1).page_idx == 0);
+    CHECK(ResolveGlm5NextKpoolPageLoc(0, 16, 1).blk_in_page == 1);
+    CHECK(ResolveGlm5NextKpoolPageLoc(14, 16, 1).page_idx == 0);
+    CHECK(ResolveGlm5NextKpoolPageLoc(14, 16, 1).blk_in_page == 15);
+    CHECK(ResolveGlm5NextKpoolPageLoc(15, 16, 1).page_idx == 1);
+    CHECK(ResolveGlm5NextKpoolPageLoc(15, 16, 1).blk_in_page == 0);
+    // PartialTailBytes stays strictly <= page_payload_bytes for all rem in 1..63 and page_idx in {0, 1}.
+    for (int pidx = 0; pidx <= 1; ++pidx) {
+      for (int rem = 1; rem < int(kGlm5NextKvPageTokens); ++rem) {
+        const size_t tb = g.PartialTailBytes(pidx, rem, /*include_mtp=*/true);
+        CHECK(tb > 0u && tb <= g.page_payload_bytes);
+      }
+    }
+  }
+
+  // M7 & L9: CommitDecodeTokens rejects committed.size() > 64; kda_lru_ stays O(1)-bounded after reclaims.
+  {
+    FakePagedStorage storage(tiny, /*pps=*/2, /*init_segs=*/1, /*max_segs=*/1, /*slots=*/2);
+    Glm5NextPagedKvOptions opts;
+    opts.pages_per_segment = 2;
+    opts.min_segments = 1;
+    opts.initial_segments = 1;
+    opts.max_segments = 1;
+    opts.max_slots = 2;
+    opts.mtp_enabled = false;
+    Glm5NextPagedKvManager mgr(tiny, storage, opts);
+
+    std::vector<int> p64(64, 7);
+    CHECK(mgr.OpenSequence(0, 1, 1, kLocalTenant, p64, {}, 128, "auto", false).admitted);
+    std::vector<int> too_many(65, 8);
+    bool threw_m7 = false;
+    try {
+      (void)mgr.CommitDecodeTokens(0, 1, too_many, true, false, [](uint64_t) {});
+    } catch (const std::invalid_argument&) {
+      threw_m7 = true;
+    }
+    CHECK(threw_m7);
+    mgr.ReleaseSequence(0, 1, false);
+
+    // L9: Repeated capture + eviction must keep kda_lru_.size() == kda_store_.size() <= 2 (zero unbounded growth).
+    for (int round = 0; round < 10; ++round) {
+      std::vector<int> prompt(65, 200 + round);
+      CHECK(mgr.OpenSequence(0, uint64_t(10 + round), uint64_t(10 + round), kLocalTenant, prompt, {}, 16, "auto",
+                             true)
+                .admitted);
+      mgr.MarkWrittenTokens(uint64_t(10 + round), 65);
+      mgr.CanonicalizeCompletedBlocks(0, uint64_t(10 + round), 1);
+      mgr.CaptureCheckpoint(0, uint64_t(10 + round), kLocalTenant, std::span<const int>(prompt).first(64), {}, false);
+      mgr.ReleaseSequence(0, uint64_t(10 + round), true);
+      CHECK(mgr.KdaLruSizeForTest() == mgr.KdaStoreSizeForTest());
+      CHECK(mgr.KdaLruSizeForTest() <= 2u);
+    }
+  }
+}
+
 int main() {
   TestExactFlashByteMath();
   TestDynamicExpandOomRollbackAndShrinkRelocation();
@@ -828,8 +1173,9 @@ int main() {
   TestLifoPauseSingleSessionCeilingAndStatusJson();
   TestEnsureCapacityAndServeWireProtocol();
   TestWrittenGuardExactMultipleCapAndSpeculativeCapacity();
+  TestRound1AuditRegressions();
   if (g_failures == 0) {
-    std::printf("PASS glm5next_unified_kv_test (all 6 suites)\n");
+    std::printf("PASS glm5next_unified_kv_test (all 7 suites)\n");
     return 0;
   }
   std::fprintf(stderr, "FAILED glm5next_unified_kv_test (%d failures)\n", g_failures);

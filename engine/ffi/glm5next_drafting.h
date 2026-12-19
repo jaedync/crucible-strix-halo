@@ -55,6 +55,40 @@ inline Events SplitSteps(std::span<const uint64_t> ids, bool single, auto route_
   return out;
 }
 
+// Like SplitSteps, but resilient to cross-group and in-group LIFO preemption:
+// - filters each route group via `is_live(id)` before invoking `run(live_group)` and skips empty groups;
+// - copies logits ONLY for the exact `row_ids` returned by `copy_group_logits(dst_index_fn)`.
+inline Events SplitStepsLive(std::span<const uint64_t> ids, bool single, auto route_for, auto is_live, auto run) {
+  struct Group {
+    StepRoute route;
+    std::vector<uint64_t> ids;
+  };
+  std::vector<Group> groups;
+  for (uint64_t id : ids) {
+    const auto route = route_for(id);
+    const auto it = single ? groups.end() : std::find_if(groups.begin(), groups.end(),
+        [&](const Group& group) { return group.route == route; });
+    if (it == groups.end()) groups.push_back({route, {id}});
+    else it->ids.push_back(id);
+  }
+  const auto index = [&](uint64_t id) { return size_t(std::find(ids.begin(), ids.end(), id) - ids.begin()); };
+  Events out;
+  for (const auto& group : groups) {
+    std::vector<uint64_t> live_group;
+    live_group.reserve(group.ids.size());
+    for (uint64_t id : group.ids) {
+      if (is_live(id)) live_group.push_back(id);
+    }
+    if (live_group.empty()) continue;
+    auto events = run(live_group, index);
+    out.insert(out.end(), std::make_move_iterator(events.begin()), std::make_move_iterator(events.end()));
+  }
+  std::stable_sort(out.begin(), out.end(), [&](const Event& a, const Event& b) {
+    return index(a.request_id) < index(b.request_id);
+  });
+  return out;
+}
+
 struct PrefillPass {
   crucible::glm5next::Glm5NextMoeRoute moe;
   size_t rows;
