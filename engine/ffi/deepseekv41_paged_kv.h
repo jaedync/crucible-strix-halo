@@ -648,8 +648,11 @@ class Dsv41PagedKvManager {
       if (NeedsLowWaterExpand(need, 0)) EnsurePagesOrExpand(need, 0);
     }
 
+    // The forward pass already wrote these rows through the old page table (the tail page and the overflow
+    // page). Append without canonicalization, so a page that completes here cannot be replaced by a shared
+    // page before its rows are in place; canonicalize after the copy below.
     auto try_append = [&]() {
-      const auto gr = kv_pool_->AppendTokens(seq_id, committed, CheapClock(), can_canonicalize);
+      const auto gr = kv_pool_->AppendTokens(seq_id, committed, CheapClock(), /*canonicalize_completed=*/false);
       ReclaimEvictedCheckpoints();
       return gr;
     };
@@ -685,19 +688,23 @@ class Dsv41PagedKvManager {
     }
 
     if (need > 0) TouchHighUsageIfNeeded();
+    // A shared partial tail would mean that the forward pass already wrote this sequence's rows into a page
+    // that another reader holds. Partial tails are always private (only completed pages canonicalize, and an
+    // off-grid restore copies the tail into a fresh page), so this is a broken invariant, not a copy to do.
     if (gr.cow_copy.has_value()) {
-      storage_.CopyPageRows(gr.cow_copy->dst_page_id, 0, gr.cow_copy->src_page_id, 0, int(gr.cow_copy->partial_len));
+      throw std::logic_error("deepseekv41 paged kv: decode wrote rows into a shared tail page");
     }
     const auto next = kv_pool_->GetPageTableView(seq_id);
     seq_written_tokens_[seq_id] = size_t(std::max(0, next.token_count));
-    // Page IDs change only on copy-on-write, growth, or a completed page that canonicalizes to a shared page.
-    const bool table_changed = gr.cow_copy.has_value() || next.num_pages != prev_pages ||
-                               (prev_tokens / int(kKvPageTokens)) != (next.token_count / int(kKvPageTokens));
     if (next.num_pages > prev_pages) {
       const int overflow_tokens = std::min(next.token_count - prev_pages * int(kKvPageTokens), int(kKvPageTokens));
       if (overflow_tokens > 0) storage_.CopyOverflowToPage(slot_idx, next.page_ids[prev_pages], overflow_tokens);
     }
-    if (table_changed) storage_.BindSlotPages(slot_idx, PageSpan(seq_id));
+    // Page IDs change only on growth here; canonicalization below rebinds when a page becomes shared.
+    if (next.num_pages != prev_pages) storage_.BindSlotPages(slot_idx, PageSpan(seq_id));
+    if (can_canonicalize && (prev_tokens / int(kKvPageTokens)) != (next.token_count / int(kKvPageTokens))) {
+      CanonicalizeCompletedBlocks(slot_idx, seq_id, size_t(next.token_count) / kKvPageTokens);
+    }
     return CommitOutcome::Ok;
   }
 

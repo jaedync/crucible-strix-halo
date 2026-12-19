@@ -2,6 +2,7 @@
 // exact Flash byte math, bitshift page addressing, dynamic segment expand/shrink/relocation, prefix sharing
 // with O(1) turn checkpoints and tenant isolation, async SSD spill/reload, NVMe 73.0 C thermal guard,
 // strict FIFO admission, live LIFO pause, single-session ceiling, and kv-pool telemetry JSON.
+#include "../../engine/ffi/deepseekv41_backend.h"
 #include "../../engine/ffi/deepseekv41_paged_kv.h"
 #include "../../engine/model/deepseekv41/kv_pool_layout.h"
 #include "../../engine/runtime/ablate_request.h"
@@ -780,6 +781,74 @@ static void TestIdleShrinkHighUsageThreshold() {
   CHECK(mgr.Pool().Counts().Conserved());
 }
 
+// Review M2: the forward pass writes decode rows before CommitDecodeTokens runs. A commit that completes a page
+// whose tokens equal a cached shared page must not copy those rows into the shared page (dedup before copy).
+static void TestCommitNeverWritesIntoSharedPage() {
+  const auto tiny = MakeTinyConfig();
+  FakePagedStorage storage(tiny, false, 8, 1, 1, 2);
+  Dsv41PagedKvManager mgr(tiny, storage, Opts(8, 1, 1, 1));
+  const auto a = Seq(64, 11);
+  const auto b = Seq(64, 23);
+  auto fill_overflow = [&](int slot, uint8_t salt) {
+    for (size_t i = 0; i < storage.geom.page_payload_bytes; ++i) storage.overflow_pages[size_t(slot)][i] = uint8_t(salt ^ i);
+  };
+  // Sequence 1 writes A as its prompt and B by decode, then keeps both pages cached as shared pages.
+  CHECK(mgr.OpenSequence(0, 1, 1, kLocalTenant, "", a, kNoImages, false, "auto", true).admitted);
+  mgr.MarkWrittenTokens(1, a.size());
+  mgr.CanonicalizeCompletedBlocks(0, 1, 1);
+  fill_overflow(0, 0x11);
+  CHECK(mgr.CommitDecodeTokens(0, 1, b, true, false, [](uint64_t) {}) == Dsv41PagedKvManager::CommitOutcome::Ok);
+  const int32_t shared_b = Pages(mgr, 1).at(1);
+  mgr.ReleaseSequence(0, 1, true);
+  const std::vector<uint8_t> shared_before(storage.PageBuf(shared_b),
+                                           storage.PageBuf(shared_b) + storage.geom.page_payload_bytes);
+
+  // Sequence 2 (cache bypass is not set) repeats A and B on slot 1 with different device rows in its overflow page.
+  CHECK(mgr.OpenSequence(1, 2, 2, kLocalTenant, "", a, kNoImages, false, "auto", true).admitted);
+  mgr.MarkWrittenTokens(2, a.size());
+  fill_overflow(1, 0x77);
+  CHECK(mgr.CommitDecodeTokens(1, 2, b, true, false, [](uint64_t) {}) == Dsv41PagedKvManager::CommitOutcome::Ok);
+  const std::vector<uint8_t> shared_after(storage.PageBuf(shared_b),
+                                          storage.PageBuf(shared_b) + storage.geom.page_payload_bytes);
+  CHECK(shared_after == shared_before);
+  // The completed page still canonicalizes after the copy, so the slot ends up on the shared pages.
+  CHECK(Pages(mgr, 2).size() == 2u && Pages(mgr, 2)[1] == shared_b);
+  CHECK(storage.bound_pages[1] == Pages(mgr, 2));
+  mgr.ReleaseSequence(1, 2, true);
+  CHECK(mgr.Pool().Counts().Conserved());
+}
+
+// Session pool sizing: an explicit page count alone is one fixed segment; otherwise the host headroom sets the cap.
+static void TestSessionPoolPlan() {
+  const auto geom = ComputeDsv41PagedKvGeometry(MakeFlashConfig(), true);
+  crucible::ffi::SessionConfig sc;
+  CHECK(!crucible::ffi::deepseekv41::UseDsv41UnifiedKv(sc));
+  sc.kv_pool_pages = 512;
+  CHECK(crucible::ffi::deepseekv41::UseDsv41UnifiedKv(sc));
+  auto o = crucible::ffi::deepseekv41::PlanDsv41PagedKvOptions(sc, geom, 2, true, KvPrecisionTier::kNativeFp4Fp8,
+                                                               100ULL << 30);
+  CHECK(o.pages_per_segment == 512u && o.min_segments == 1u && o.max_segments == 1u && o.max_slots == 2u);
+  sc = {};
+  sc.kv_pages_per_segment = 4096;
+  sc.host_reserve_mib = 8192;
+  const uint64_t seg = geom.SegmentAllocBytes(4096);
+  const uint64_t fixed = 2 * (uint64_t(geom.fixed_slot_bytes) + geom.page_payload_bytes) + geom.page_payload_bytes;
+  o = crucible::ffi::deepseekv41::PlanDsv41PagedKvOptions(sc, geom, 2, true, KvPrecisionTier::kNativeFp4Fp8,
+                                                          (8192ULL << 20) + fixed + 10 * seg + seg / 2, "id");
+  CHECK(o.pages_per_segment == 4096u && o.max_segments == 10u && o.min_segments == 2u && o.initial_segments == 2u);
+  CHECK(o.spill_identity == "id" && o.tier == KvPrecisionTier::kNativeFp4Fp8 && o.mtp_enabled);
+  // No headroom still leaves one segment; explicit segment bounds win; page counts round down to a power of two.
+  o = crucible::ffi::deepseekv41::PlanDsv41PagedKvOptions(sc, geom, 2, true, KvPrecisionTier::kNativeFp4Fp8, 0);
+  CHECK(o.max_segments == 1u && o.min_segments == 1u);
+  sc.kv_pages_per_segment = 3000;
+  sc.kv_min_segments = 3;
+  sc.kv_max_segments = 5;
+  sc.state_dir = "/x";
+  o = crucible::ffi::deepseekv41::PlanDsv41PagedKvOptions(sc, geom, 1, false, KvPrecisionTier::kBf16, 0);
+  CHECK(o.pages_per_segment == 2048u && o.min_segments == 3u && o.max_segments == 5u && o.state_dir == "/x");
+  CHECK(IsValidDsv41PagesPerSegment(o.pages_per_segment));
+}
+
 int main() {
   TestExactFlashByteMath();
   TestTinyGeometryAndValidation();
@@ -791,6 +860,8 @@ int main() {
   TestWrittenGuardExactMultipleCapAndSpeculativeCapacity();
   TestImageBoundaryClamp();
   TestIdleShrinkHighUsageThreshold();
+  TestCommitNeverWritesIntoSharedPage();
+  TestSessionPoolPlan();
   if (g_failures) {
     std::fprintf(stderr, "deepseekv41_unified_kv_test: %d failures\n", g_failures);
     return 1;
