@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <cstdint>
 #include <cstring>
 #include <deque>
@@ -15,8 +16,10 @@
 #include <list>
 #include <optional>
 #include <span>
+#include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -33,6 +36,10 @@ namespace crucible {
 inline constexpr uint32_t kKvPageTokens = 64;
 inline constexpr uint32_t kKvPageShift = 6;
 inline constexpr uint32_t kKvPageMask = kKvPageTokens - 1;
+inline constexpr uint32_t kKvMaxSegments = 256;
+inline constexpr uint32_t kKvDefaultPagesPerSegment = 1024;
+inline constexpr uint32_t kKvSegmentShift = 10;
+inline constexpr uint32_t kKvSegmentMask = kKvDefaultPagesPerSegment - 1;
 inline constexpr int32_t kInvalidPageId = -1;
 inline constexpr uint32_t kInvalidTreeNode = std::numeric_limits<uint32_t>::max();
 
@@ -49,6 +56,8 @@ inline constexpr uint64_t kNemoBudgetBytesPerToken =
     kNemoKvIndexBytesPerToken + kNemoScoreSlotBytesPerToken;  // 6,440 B
 inline constexpr uint64_t kNemoPagePayloadBytes = kKvPageTokens * kNemoKvIndexBytesPerToken;  // 411,904 B
 inline constexpr uint64_t kNemoPageBudgetBytes = kKvPageTokens * kNemoBudgetBytesPerToken;    // 412,160 B
+inline constexpr uint64_t kNemoSegmentPayloadBytes =
+    uint64_t(kKvDefaultPagesPerSegment) * kNemoPagePayloadBytes;                              // 421,789,696 B
 inline constexpr uint64_t kNemoGdpBankBytes = 31653888ULL;    // 32 GDP layers * 989,184 B
 inline constexpr uint64_t kNemoAnchorBytes = 3072ULL * 4ULL;  // Final FP32 hidden row
 inline constexpr uint64_t kNemoGdpCheckpointBytes = kNemoGdpBankBytes + kNemoAnchorBytes;     // 31,666,176 B
@@ -57,6 +66,26 @@ static_assert(kNemoKvIndexBytesPerToken == 6436);
 static_assert(kNemoBudgetBytesPerToken == 6440);
 static_assert(kNemoPagePayloadBytes == 411904);
 static_assert(kNemoPageBudgetBytes == 412160);
+static_assert(kNemoSegmentPayloadBytes == 421789696ULL);
+
+// Parses "some avg10=<float> ..." from Linux /proc/pressure/memory (gracefully returns nullopt if absent/malformed).
+inline std::optional<double> ParsePsiSomeAvg10(std::string_view text) {
+  std::istringstream iss{std::string(text)};
+  for (std::string line; std::getline(iss, line);) {
+    if (!line.starts_with("some ")) continue;
+    const size_t pos = line.find("avg10=");
+    if (pos == std::string::npos) return std::nullopt;
+    const char* start = line.c_str() + pos + 6;
+    char* end = nullptr;
+    const double val = std::strtod(start, &end);
+    if (end == start || (*end != '\0' && !std::isspace(static_cast<unsigned char>(*end))) ||
+        !std::isfinite(val) || val < 0.0) {
+      return std::nullopt;
+    }
+    return val;
+  }
+  return std::nullopt;
+}
 
 using BlockDigest = std::array<uint8_t, 32>;
 
@@ -197,6 +226,44 @@ struct PoolCounts {
   }
 };
 
+enum class SegmentState : uint8_t {
+  Unallocated = 0,
+  Active = 1,
+  Retiring = 2,
+};
+
+struct SegmentSnapshot {
+  uint32_t id = 0;
+  SegmentState state = SegmentState::Unallocated;
+  uint32_t pages_total = 0;
+  uint32_t pages_active = 0;
+  uint32_t pages_shared = 0;
+  uint32_t pages_cold = 0;
+  uint32_t pages_spilling = 0;
+  uint32_t pages_free = 0;
+};
+
+struct PageRelocationDesc {
+  int32_t src_page_id = kInvalidPageId;
+  int32_t dst_page_id = kInvalidPageId;
+  uint32_t rows = kKvPageTokens;
+
+  bool operator==(const PageRelocationDesc&) const = default;
+};
+
+struct ShrinkResult {
+  bool started = false;
+  bool ready_to_finalize = false;
+  uint32_t segment_id = 0;
+  std::vector<PageRelocationDesc> relocations;
+  std::vector<uint64_t> remapped_seq_ids;
+};
+
+struct SequencePageBreakdown {
+  uint32_t private_pages = 0;
+  uint32_t shared_prefix_pages = 0;
+};
+
 struct PoolStats {
   uint64_t prefix_page_hits = 0;
   uint64_t prefix_page_misses = 0;
@@ -213,6 +280,9 @@ struct PoolStats {
   uint64_t preemptions = 0;
   uint64_t gdp_checkpoints_attached = 0;
   uint64_t gdp_checkpoints_evicted = 0;
+  uint64_t segment_expands = 0;
+  uint64_t segment_shrinks = 0;
+  uint64_t page_relocations = 0;
 };
 
 struct PoolClock {
@@ -225,6 +295,11 @@ struct KvPagePoolConfig {
   uint32_t total_pages = 0;
   uint64_t page_bytes = kNemoPageBudgetBytes;
   uint32_t max_active_sequences = 0;  // 0 means bounded only by pool pages
+  // Dynamic chunked segment geometry (pages_per_segment == 0 => legacy single fixed segment of total_pages).
+  uint32_t pages_per_segment = 0;
+  uint32_t min_segments = 1;
+  uint32_t initial_segments = 0;
+  uint32_t max_segments = 1;
   SpillBudgetConfig spill{};
 };
 
@@ -314,21 +389,53 @@ class KvPagePool {
   };
 
   explicit KvPagePool(KvPagePoolConfig config) : config_(config), spill_budget_(config.spill) {
-    if (config_.total_pages == 0 ||
-        config_.total_pages > static_cast<uint32_t>(std::numeric_limits<int32_t>::max())) {
-      throw std::invalid_argument("KvPagePool total_pages must be in [1, INT32_MAX]");
+    if (config_.pages_per_segment > 0) {
+      if (config_.min_segments == 0 || config_.max_segments < config_.min_segments ||
+          config_.max_segments > kKvMaxSegments) {
+        throw std::invalid_argument("KvPagePool invalid dynamic segment bounds");
+      }
+      const uint32_t init_segs = config_.initial_segments > 0 ? config_.initial_segments : config_.min_segments;
+      if (init_segs < config_.min_segments || init_segs > config_.max_segments) {
+        throw std::invalid_argument("KvPagePool initial_segments out of [min_segments, max_segments]");
+      }
+      if (uint64_t(config_.max_segments) * uint64_t(config_.pages_per_segment) >
+          static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
+        throw std::invalid_argument("KvPagePool max segment pages exceed INT32_MAX");
+      }
+      pages_per_segment_ = config_.pages_per_segment;
+      min_segments_ = config_.min_segments;
+      max_segments_ = config_.max_segments;
+      config_.total_pages = init_segs * pages_per_segment_;
+      for (uint32_t s = 0; s < init_segs; ++s) {
+        AppendSegmentInternal(/*count_as_expand=*/false);
+      }
+    } else {
+      if (config_.total_pages == 0 ||
+          config_.total_pages > static_cast<uint32_t>(std::numeric_limits<int32_t>::max())) {
+        throw std::invalid_argument("KvPagePool total_pages must be in [1, INT32_MAX]");
+      }
+      pages_per_segment_ = config_.total_pages;
+      min_segments_ = 1;
+      max_segments_ = 1;
+      AppendSegmentInternal(/*count_as_expand=*/false);
     }
-    pages_.resize(config_.total_pages);
-    free_list_.reserve(config_.total_pages);
-    for (int32_t id = static_cast<int32_t>(config_.total_pages) - 1; id >= 0; --id) {
-      pages_[static_cast<size_t>(id)].state = PageState::Free;
-      free_list_.push_back(id);
-    }
-    counts_.total_pages = config_.total_pages;
-    counts_.free_pages = config_.total_pages;
   }
 
   uint32_t TotalPages() const noexcept { return counts_.total_pages; }
+  uint32_t MaxTotalPages() const noexcept { return max_segments_ * pages_per_segment_; }
+  uint32_t PagesPerSegment() const noexcept { return pages_per_segment_; }
+  uint32_t AllocatedSegments() const noexcept { return static_cast<uint32_t>(segments_.size()); }
+  uint32_t MinSegments() const noexcept { return min_segments_; }
+  uint32_t MaxSegments() const noexcept { return max_segments_; }
+  std::optional<uint32_t> RetiringSegmentId() const noexcept { return retiring_seg_; }
+  bool HasRetiringSegment() const noexcept { return retiring_seg_.has_value(); }
+  uint32_t NextExpandSegmentId() const noexcept { return static_cast<uint32_t>(segments_.size()); }
+  bool CanFinalizeRetiringSegment() const noexcept {
+    if (!retiring_seg_.has_value() || segments_.empty() || *retiring_seg_ != segments_.size() - 1) return false;
+    const SegmentDesc& tail = segments_[*retiring_seg_];
+    return tail.pages_active == 0 && tail.pages_cold == 0 && tail.pages_spilling == 0 &&
+           tail.pages_free == pages_per_segment_;
+  }
   uint64_t PageBytes() const noexcept { return config_.page_bytes; }
   uint32_t MaxActiveSequences() const noexcept { return config_.max_active_sequences; }
   PoolCounts Counts() const noexcept { return counts_; }
@@ -340,6 +447,157 @@ class KvPagePool {
   size_t ProtectedLeafCount() const noexcept { return protected_leaves_.size(); }
   size_t GdpCheckpointCount() const noexcept { return gdp_checkpoint_count_; }
   uint64_t GdpCheckpointBytes() const noexcept { return gdp_checkpoint_bytes_; }
+
+  uint32_t AllocatableFreePages() const noexcept {
+    if (!retiring_seg_.has_value()) return counts_.free_pages;
+    const uint32_t retiring_free = segments_[*retiring_seg_].pages_free;
+    return counts_.free_pages >= retiring_free ? counts_.free_pages - retiring_free : 0;
+  }
+
+  bool CanExpandSegment() const noexcept {
+    return !retiring_seg_.has_value() && segments_.size() < max_segments_;
+  }
+
+  std::optional<uint32_t> ExpandSegment() {
+    if (!CanExpandSegment()) return std::nullopt;
+    const uint32_t seg_id = AppendSegmentInternal(/*count_as_expand=*/true);
+    return seg_id;
+  }
+
+  bool CanShrinkTailSegment() const noexcept {
+    if (retiring_seg_.has_value()) return false;
+    if (segments_.size() <= min_segments_) return false;
+    const uint32_t tail_id = static_cast<uint32_t>(segments_.size()) - 1;
+    const uint32_t remaining_cap = tail_id * pages_per_segment_;
+    const uint32_t spilling_outside_tail = counts_.spilling_pages >= segments_[tail_id].pages_spilling
+                                               ? counts_.spilling_pages - segments_[tail_id].pages_spilling
+                                               : 0;
+    return uint64_t(counts_.active_unique_pages) + uint64_t(spilling_outside_tail) <= uint64_t(remaining_cap);
+  }
+
+  // Begins retiring the highest active segment: freezes allocations to it, evicts cold subtrees
+  // touching it (spilling cold leaves in the retiring segment if allow_spill_cold), and relocates
+  // every active page in it to non-retiring segments. Caller must execute GPU copies for
+  // res.relocations, rebind res.remapped_seq_ids, synchronize GPU, and then call FinalizeShrinkTailSegment.
+  ShrinkResult BeginShrinkTailSegment(PoolClock clock, bool allow_spill_cold) {
+    ShrinkResult res;
+    if (!CanShrinkTailSegment()) return res;
+    const uint32_t tail_id = static_cast<uint32_t>(segments_.size()) - 1;
+    segments_[tail_id].state = SegmentState::Retiring;
+    retiring_seg_ = tail_id;
+    res.started = true;
+    res.segment_id = tail_id;
+
+    const int32_t seg_begin = static_cast<int32_t>(tail_id * pages_per_segment_);
+    const int32_t seg_end = seg_begin + static_cast<int32_t>(pages_per_segment_);
+
+    // Step 1: Evict all ColdCached pages residing in the retiring segment (bottom-up subtree detach).
+    for (int32_t pid = seg_begin; pid < seg_end; ++pid) {
+      if (pages_[static_cast<size_t>(pid)].state != PageState::ColdCached) continue;
+      const uint32_t nid = pages_[static_cast<size_t>(pid)].tree_node;
+      if (nid != kInvalidTreeNode) {
+        EvictColdSubtree(nid, tail_id, clock, allow_spill_cold);
+      }
+    }
+
+    // Step 2: Relocate every Active page in the retiring segment into free pages in segments < tail_id.
+    std::unordered_set<uint64_t> remapped_set;
+    for (int32_t src_pid = seg_begin; src_pid < seg_end; ++src_pid) {
+      if (pages_[static_cast<size_t>(src_pid)].state != PageState::Active) continue;
+      const int32_t dst_pid = AllocateOneFreePageOutsideRetiring(clock);
+      if (dst_pid == kInvalidPageId) {
+        // Should never happen because CanShrinkTailSegment verified active + spilling_outside <= remaining_cap.
+        break;
+      }
+      RelocateActivePage(src_pid, dst_pid, remapped_set);
+      res.relocations.push_back(PageRelocationDesc{src_pid, dst_pid, kKvPageTokens});
+    }
+    res.remapped_seq_ids.assign(remapped_set.begin(), remapped_set.end());
+    std::sort(res.remapped_seq_ids.begin(), res.remapped_seq_ids.end());
+
+    const SegmentDesc& tail = segments_[tail_id];
+    res.ready_to_finalize =
+        (tail.pages_active == 0 && tail.pages_cold == 0 && tail.pages_spilling == 0 &&
+         tail.pages_free == pages_per_segment_);
+    return res;
+  }
+
+  // Completes tail segment contraction after GPU relocation sync and async spill drain.
+  bool FinalizeShrinkTailSegment(uint32_t segment_id) {
+    if (!retiring_seg_.has_value() || *retiring_seg_ != segment_id) return false;
+    if (segments_.empty() || segment_id != segments_.size() - 1) return false;
+    const SegmentDesc& tail = segments_[segment_id];
+    if (tail.pages_active != 0 || tail.pages_cold != 0 || tail.pages_spilling != 0 ||
+        tail.pages_free != pages_per_segment_) {
+      return false;
+    }
+    counts_.total_pages -= pages_per_segment_;
+    counts_.free_pages -= pages_per_segment_;
+    pages_.resize(counts_.total_pages);
+    segments_.pop_back();
+    retiring_seg_.reset();
+    ++stats_.segment_shrinks;
+    return true;
+  }
+
+  std::vector<SegmentSnapshot> SegmentSnapshots() const {
+    std::vector<SegmentSnapshot> out;
+    out.reserve(segments_.size());
+    for (uint32_t i = 0; i < segments_.size(); ++i) {
+      const SegmentDesc& seg = segments_[i];
+      uint32_t shared = 0;
+      const uint32_t base = i * pages_per_segment_;
+      for (uint32_t off = 0; off < pages_per_segment_; ++off) {
+        const PageDesc& p = pages_[base + off];
+        if (p.state == PageState::Active && p.active_ref > 1) ++shared;
+      }
+      out.push_back(SegmentSnapshot{
+          i, seg.state, pages_per_segment_, seg.pages_active, shared, seg.pages_cold, seg.pages_spilling, seg.pages_free,
+      });
+    }
+    return out;
+  }
+
+  uint32_t ActiveSharedPageCount() const noexcept {
+    uint32_t shared = 0;
+    for (const auto& p : pages_) {
+      if (p.state == PageState::Active && p.active_ref > 1) ++shared;
+    }
+    return shared;
+  }
+
+  uint64_t DedupSavedTokens() const noexcept {
+    uint64_t saved_pages = 0;
+    for (const auto& p : pages_) {
+      if (p.state == PageState::Active && p.active_ref > 1) {
+        saved_pages += uint64_t(p.active_ref - 1);
+      }
+    }
+    return saved_pages * uint64_t(kKvPageTokens);
+  }
+
+  // Returns (probation_pages, protected_pages) across all ColdCached pages.
+  std::pair<uint32_t, uint32_t> ColdTierPageCounts() const noexcept {
+    uint32_t probation = 0, prot = 0;
+    for (const auto& p : pages_) {
+      if (p.state != PageState::ColdCached || p.tree_node == kInvalidTreeNode) continue;
+      if (nodes_[p.tree_node].proven) ++prot;
+      else ++probation;
+    }
+    return {probation, prot};
+  }
+
+  SequencePageBreakdown GetSequencePageBreakdown(uint64_t seq_id) const noexcept {
+    SequencePageBreakdown out;
+    const auto it = sequences_.find(seq_id);
+    if (it == sequences_.end()) return out;
+    for (int32_t pid : it->second.page_ids) {
+      if (pid < 0 || static_cast<uint32_t>(pid) >= counts_.total_pages) continue;
+      if (pages_[static_cast<size_t>(pid)].active_ref > 1) ++out.shared_prefix_pages;
+      else ++out.private_pages;
+    }
+    return out;
+  }
 
   bool HasSequence(uint64_t seq_id) const noexcept { return sequences_.contains(seq_id); }
 
@@ -424,7 +682,7 @@ class KvPagePool {
     }
     const uint32_t evictable_cold =
         counts_.cold_cached_pages >= plan.cold_matched_pages ? counts_.cold_cached_pages - plan.cold_matched_pages : 0;
-    return uint64_t(counts_.free_pages) + uint64_t(evictable_cold) >= uint64_t(plan.new_pages_needed);
+    return uint64_t(AllocatableFreePages()) + uint64_t(evictable_cold) >= uint64_t(plan.new_pages_needed);
   }
 
   // Opens an active sequence, sharing matched prefix pages (up to max_prefix_match_tokens) zero-copy
@@ -595,7 +853,7 @@ class KvPagePool {
     const uint32_t need = *PagesNeededToAppend(seq_id, new_tokens.size());
     std::vector<int32_t> fresh;
     if (need > 0) {
-      const uint64_t evictable = uint64_t(counts_.free_pages) + uint64_t(counts_.cold_cached_pages);
+      const uint64_t evictable = uint64_t(AllocatableFreePages()) + uint64_t(counts_.cold_cached_pages);
       if (evictable < need) {
         res.status = GrowStatus::WaitForSpill;
         return res;
@@ -960,6 +1218,9 @@ class KvPagePool {
       page.state = PageState::Spilling;
       --counts_.cold_cached_pages;
       ++counts_.spilling_pages;
+      SegmentDesc& seg = SegmentForPage(page_id);
+      --seg.pages_cold;
+      ++seg.pages_spilling;
       spilling_.emplace(page_id, SpillingEntry{key, ticket});
       enqueued_spills_.push_back(EnqueuedSpillDesc{page_id, key});
       ++stats_.spills_enqueued;
@@ -984,7 +1245,10 @@ class KvPagePool {
     page.partial_len = 0;
     --counts_.spilling_pages;
     ++counts_.free_pages;
-    free_list_.push_back(page_id);
+    SegmentDesc& seg = SegmentForPage(page_id);
+    --seg.pages_spilling;
+    ++seg.pages_free;
+    seg.free_list.push_back(page_id);
     if (succeeded) ++stats_.spills_completed;
     else ++stats_.spills_failed;
     return true;
@@ -1109,15 +1373,43 @@ class KvPagePool {
       throw std::logic_error("cached PoolCounts disagree with page scan");
     }
 
-    if (free_list_.size() != counts_.free_pages) {
-      throw std::logic_error("free_list size disagrees with free_pages");
+    if (segments_.size() * size_t(pages_per_segment_) != size_t(counts_.total_pages)) {
+      throw std::logic_error("segment count * pages_per_segment disagrees with total_pages");
     }
     std::unordered_set<int32_t> free_seen;
-    for (int32_t pid : free_list_) {
-      if (pid < 0 || static_cast<uint32_t>(pid) >= counts_.total_pages ||
-          pages_[static_cast<size_t>(pid)].state != PageState::Free || !free_seen.insert(pid).second) {
-        throw std::logic_error("free_list contains invalid or duplicate page");
+    uint32_t seg_sum_free = 0, seg_sum_active = 0, seg_sum_cold = 0, seg_sum_spilling = 0;
+    for (uint32_t s = 0; s < segments_.size(); ++s) {
+      const SegmentDesc& seg = segments_[s];
+      uint32_t sf = 0, sa = 0, sc = 0, ss = 0;
+      const uint32_t base = s * pages_per_segment_;
+      for (uint32_t off = 0; off < pages_per_segment_; ++off) {
+        switch (pages_[base + off].state) {
+          case PageState::Free: ++sf; break;
+          case PageState::Active: ++sa; break;
+          case PageState::ColdCached: ++sc; break;
+          case PageState::Spilling: ++ss; break;
+        }
       }
+      if (sf != seg.pages_free || sa != seg.pages_active || sc != seg.pages_cold || ss != seg.pages_spilling) {
+        throw std::logic_error("segment cached page counts disagree with page scan");
+      }
+      if (seg.free_list.size() != seg.pages_free) {
+        throw std::logic_error("segment free_list size disagrees with segment pages_free");
+      }
+      for (int32_t pid : seg.free_list) {
+        if (pid < static_cast<int32_t>(base) || pid >= static_cast<int32_t>(base + pages_per_segment_) ||
+            pages_[static_cast<size_t>(pid)].state != PageState::Free || !free_seen.insert(pid).second) {
+          throw std::logic_error("segment free_list contains invalid or duplicate page");
+        }
+      }
+      seg_sum_free += sf;
+      seg_sum_active += sa;
+      seg_sum_cold += sc;
+      seg_sum_spilling += ss;
+    }
+    if (seg_sum_free != counts_.free_pages || seg_sum_active != counts_.active_unique_pages ||
+        seg_sum_cold != counts_.cold_cached_pages || seg_sum_spilling != counts_.spilling_pages) {
+      throw std::logic_error("sum of segment counts disagrees with global PoolCounts");
     }
 
     if (spilling_.size() != counts_.spilling_pages || spill_budget_.PendingPages() != counts_.spilling_pages) {
@@ -1258,6 +1550,135 @@ class KvPagePool {
     }
   }
 
+  struct SegmentDesc {
+    SegmentState state = SegmentState::Active;
+    uint32_t pages_active = 0;
+    uint32_t pages_cold = 0;
+    uint32_t pages_spilling = 0;
+    uint32_t pages_free = 0;
+    std::vector<int32_t> free_list;
+  };
+
+  uint32_t SegmentIndex(int32_t page_id) const noexcept {
+    return static_cast<uint32_t>(page_id) / pages_per_segment_;
+  }
+
+  SegmentDesc& SegmentForPage(int32_t page_id) noexcept {
+    return segments_[SegmentIndex(page_id)];
+  }
+
+  uint32_t AppendSegmentInternal(bool count_as_expand) {
+    const uint32_t seg_id = static_cast<uint32_t>(segments_.size());
+    const uint32_t base = seg_id * pages_per_segment_;
+    pages_.resize(base + pages_per_segment_);
+    SegmentDesc seg;
+    seg.state = SegmentState::Active;
+    seg.pages_free = pages_per_segment_;
+    seg.free_list.reserve(pages_per_segment_);
+    for (int32_t id = static_cast<int32_t>(base + pages_per_segment_) - 1; id >= static_cast<int32_t>(base); --id) {
+      pages_[static_cast<size_t>(id)].state = PageState::Free;
+      seg.free_list.push_back(id);
+    }
+    segments_.push_back(std::move(seg));
+    counts_.total_pages += pages_per_segment_;
+    counts_.free_pages += pages_per_segment_;
+    if (count_as_expand) ++stats_.segment_expands;
+    return seg_id;
+  }
+
+  void EvictColdSubtree(uint32_t node_id, uint32_t retiring_seg_id, PoolClock clock, bool allow_spill_retiring) {
+    if (node_id == kInvalidTreeNode || !nodes_[node_id].alive) return;
+    // Post-order detach all cold children first so this node becomes a leaf.
+    while (!nodes_[node_id].children.empty()) {
+      const uint32_t child = nodes_[node_id].children.back();
+      EvictColdSubtree(child, retiring_seg_id, clock, allow_spill_retiring);
+    }
+    TreeNode& node = nodes_[node_id];
+    if (!node.alive) return;
+    const int32_t page_id = node.page_id;
+    PageDesc& page = pages_[static_cast<size_t>(page_id)];
+    if (page.state != PageState::ColdCached) return;
+
+    RemoveFromEvictionList(node_id);
+    const PageKey key = node.key;
+    (void)DetachColdLeafNode(node_id);
+    page.tree_node = kInvalidTreeNode;
+    page.partial_len = 0;
+    ++stats_.cold_evictions;
+
+    const bool in_retiring = (SegmentIndex(page_id) == retiring_seg_id);
+    if (in_retiring && allow_spill_retiring) {
+      SpillTicket ticket;
+      const SpillDecision decision =
+          spill_budget_.TryEnqueue(config_.page_bytes, clock.now_s, clock.day_id, clock.nvme_temp_c, ticket);
+      if (decision == SpillDecision::Enqueue) {
+        page.state = PageState::Spilling;
+        --counts_.cold_cached_pages;
+        ++counts_.spilling_pages;
+        SegmentDesc& seg = SegmentForPage(page_id);
+        --seg.pages_cold;
+        ++seg.pages_spilling;
+        spilling_.emplace(page_id, SpillingEntry{key, ticket});
+        enqueued_spills_.push_back(EnqueuedSpillDesc{page_id, key});
+        ++stats_.spills_enqueued;
+        return;
+      }
+    }
+    TransitionColdToFree(page_id);
+  }
+
+  int32_t PopLowestFreePage() noexcept {
+    for (uint32_t s = 0; s < segments_.size(); ++s) {
+      SegmentDesc& seg = segments_[s];
+      if (seg.state != SegmentState::Active || seg.free_list.empty()) continue;
+      const int32_t pid = seg.free_list.back();
+      seg.free_list.pop_back();
+      --seg.pages_free;
+      return pid;
+    }
+    return kInvalidPageId;
+  }
+
+  int32_t AllocateOneFreePageOutsideRetiring(PoolClock clock) {
+    while (AllocatableFreePages() == 0 && ColdLeafCount() > 0) {
+      EvictOneColdLeaf(clock, /*allow_spill=*/false);
+    }
+    const int32_t dst_pid = PopLowestFreePage();
+    if (dst_pid == kInvalidPageId) return kInvalidPageId;
+    --counts_.free_pages;
+    ++counts_.active_unique_pages;
+    ++SegmentForPage(dst_pid).pages_active;
+    return dst_pid;
+  }
+
+  void RelocateActivePage(int32_t src_pid, int32_t dst_pid, std::unordered_set<uint64_t>& remapped_set) {
+    PageDesc& src = pages_[static_cast<size_t>(src_pid)];
+    PageDesc& dst = pages_[static_cast<size_t>(dst_pid)];
+    dst = src;
+    if (dst.tree_node != kInvalidTreeNode) {
+      nodes_[dst.tree_node].page_id = dst_pid;
+    }
+    for (auto& [seq_id, seq] : sequences_) {
+      for (int32_t& pid : seq.page_ids) {
+        if (pid == src_pid) {
+          pid = dst_pid;
+          remapped_set.insert(seq_id);
+        }
+      }
+    }
+    src.state = PageState::Free;
+    src.active_ref = 0;
+    src.tree_node = kInvalidTreeNode;
+    src.partial_len = 0;
+    SegmentDesc& src_seg = SegmentForPage(src_pid);
+    --src_seg.pages_active;
+    ++src_seg.pages_free;
+    src_seg.free_list.push_back(src_pid);
+    --counts_.active_unique_pages;
+    ++counts_.free_pages;
+    ++stats_.page_relocations;
+  }
+
   void PinTreeNodeActive(uint32_t node_id, bool promote) noexcept {
     TreeNode& node = nodes_[node_id];
     RemoveFromEvictionList(node_id);
@@ -1267,6 +1688,9 @@ class KvPagePool {
       page.state = PageState::Active;
       --counts_.cold_cached_pages;
       ++counts_.active_unique_pages;
+      SegmentDesc& seg = SegmentForPage(node.page_id);
+      --seg.pages_cold;
+      ++seg.pages_active;
     }
     ++page.active_ref;
   }
@@ -1394,7 +1818,10 @@ class KvPagePool {
     page.partial_len = 0;
     --counts_.cold_cached_pages;
     ++counts_.free_pages;
-    free_list_.push_back(page_id);
+    SegmentDesc& seg = SegmentForPage(page_id);
+    --seg.pages_cold;
+    ++seg.pages_free;
+    seg.free_list.push_back(page_id);
   }
 
   void ReleaseActivePage(int32_t page_id, bool keep_in_cache) {
@@ -1403,11 +1830,14 @@ class KvPagePool {
     --page.active_ref;
     if (page.active_ref > 0) return;
 
+    SegmentDesc& seg = SegmentForPage(page_id);
     if (page.tree_node != kInvalidTreeNode) {
       if (keep_in_cache || !nodes_[page.tree_node].children.empty()) {
         page.state = PageState::ColdCached;
         --counts_.active_unique_pages;
         ++counts_.cold_cached_pages;
+        --seg.pages_active;
+        ++seg.pages_cold;
         AddToEvictionListIfColdLeaf(page.tree_node);
       } else {
         const uint32_t node_id = page.tree_node;
@@ -1418,30 +1848,35 @@ class KvPagePool {
         page.partial_len = 0;
         --counts_.active_unique_pages;
         ++counts_.free_pages;
-        free_list_.push_back(page_id);
+        --seg.pages_active;
+        ++seg.pages_free;
+        seg.free_list.push_back(page_id);
       }
     } else {
       page.state = PageState::Free;
       page.partial_len = 0;
       --counts_.active_unique_pages;
       ++counts_.free_pages;
-      free_list_.push_back(page_id);
+      --seg.pages_active;
+      ++seg.pages_free;
+      seg.free_list.push_back(page_id);
     }
   }
 
-  // Allocates `count` physical pages for an active sequence. Urgent demand allocation evicts only
-  // the exact deficit directly from ColdCached to Free (never draining unrelated cold pages into
-  // Spilling); async SSD spills run through explicit background EvictOneColdLeaf(clock, true).
+  // Allocates `count` physical pages for an active sequence (lowest active segment first).
+  // Urgent demand allocation evicts only the exact deficit directly from ColdCached to Free
+  // (never draining unrelated cold pages into Spilling); async SSD spills run through explicit
+  // background EvictOneColdLeaf(clock, true).
   std::vector<int32_t> AllocateUrgentPages(uint32_t count, PoolClock clock) {
     std::vector<int32_t> out;
     out.reserve(count);
-    while (counts_.free_pages < count && ColdLeafCount() > 0) {
+    while (AllocatableFreePages() < count && ColdLeafCount() > 0) {
       EvictOneColdLeaf(clock, /*allow_spill=*/false);
     }
-    if (counts_.free_pages < count) return out;
+    if (AllocatableFreePages() < count) return out;
     for (uint32_t i = 0; i < count; ++i) {
-      const int32_t pid = free_list_.back();
-      free_list_.pop_back();
+      const int32_t pid = PopLowestFreePage();
+      if (pid == kInvalidPageId) break;
       PageDesc& p = pages_[static_cast<size_t>(pid)];
       p.state = PageState::Active;
       p.active_ref = 1;
@@ -1449,6 +1884,7 @@ class KvPagePool {
       p.partial_len = 0;
       --counts_.free_pages;
       ++counts_.active_unique_pages;
+      ++SegmentForPage(pid).pages_active;
       out.push_back(pid);
     }
     return out;
@@ -1459,8 +1895,12 @@ class KvPagePool {
   PoolCounts counts_{};
   PoolStats stats_{};
 
+  uint32_t pages_per_segment_ = 0;
+  uint32_t min_segments_ = 1;
+  uint32_t max_segments_ = 1;
+  std::optional<uint32_t> retiring_seg_;
+  std::vector<SegmentDesc> segments_;
   std::vector<PageDesc> pages_;
-  std::vector<int32_t> free_list_;
   std::unordered_map<int32_t, SpillingEntry> spilling_;
   std::vector<EnqueuedSpillDesc> enqueued_spills_;
 
@@ -1508,7 +1948,7 @@ class FifoAdmissionController {
       return res;
     }
     const size_t prompt_pages = KvPagePool::PagesForTokens(request.prompt_tokens.size());
-    if (prompt_pages > pool_.TotalPages()) {
+    if (prompt_pages > pool_.MaxTotalPages()) {
       res.status = AdmitStatus::RejectedExceedsPool;
       return res;
     }
@@ -1587,7 +2027,7 @@ class FifoAdmissionController {
       const auto cur_need = pool_.PagesNeededToAppend(request_id, tokens.size());
       const PoolCounts counts = pool_.Counts();
       if (cur_need.has_value() &&
-          uint64_t(counts.free_pages) + uint64_t(counts.cold_cached_pages) >= uint64_t(*cur_need)) {
+          uint64_t(pool_.AllocatableFreePages()) + uint64_t(counts.cold_cached_pages) >= uint64_t(*cur_need)) {
         GrowResult retry = pool_.AppendTokens(request_id, tokens, clock, canonicalize_completed);
         retry.preempted_request_ids = std::move(preempted);
         return retry;

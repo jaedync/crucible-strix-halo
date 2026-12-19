@@ -65,6 +65,10 @@ struct SessionConfig {
   bool slot_checkpoints = false;
   std::vector<int> slot_contexts;  // Empty for sessions with caller-selected per-request capacities.
   uint32_t kv_pool_pages = 0;      // 0 => dynamic UMA sizing; >0 => explicit unified KV page pool count.
+  uint32_t kv_pages_per_segment = 0;  // 0 => default 1024 in dynamic segment mode.
+  uint32_t kv_min_segments = 0;       // 0 => default 2 (lean startup).
+  uint32_t kv_max_segments = 0;       // 0 => auto-fit from host UMA headroom.
+  double kv_idle_shrink_seconds = 45.0;  // Idle contraction hysteresis (30-60s).
   std::string state_dir;           // Optional async SSD spill directory (--state-dir).
   int state_disk_gib = 64;         // Max SSD spill disk usage in GiB.
   int state_disk_write_gib_per_day = 300;  // Daily SSD wear cap in GiB/day.
@@ -100,11 +104,15 @@ struct OpenRequest {
   std::vector<RequestImage> images;
 };
 
+// Internal session event kind for live mid-generation LIFO pause (not a public C ABI constant).
+inline constexpr int kEventPaused = 6;
+
 struct Event {
   int kind = 0;
   uint64_t request_id = 0, slot_generation = 0;
   int token = -1;
   bool stopped = false;
+  bool pool_limit = false;  // DONE ended cleanly with finish_reason="length" at hard KV pool ceiling.
   uint64_t prompt_tokens = 0, completion_tokens = 0, cached_tokens = 0;
   int slot_context = 0;
   double prefill_seconds = 0, decode_seconds = 0;
@@ -112,7 +120,7 @@ struct Event {
   int64_t draft_proposed = 0, draft_accepted = 0, draft_steps = 0;
   size_t cache_bytes = 0;
   double capture_seconds = 0, restore_seconds = 0;
-  std::string message;  // ERROR events
+  std::string message;  // ERROR events or pause reason
   size_t slot_device_bytes = 0, slot_checkpoint_bytes = 0;
   std::vector<TokenLogprob> logprobs;
   std::optional<ConstraintCounts> constraint_counts;
@@ -145,6 +153,10 @@ class SessionBackend {
   // Frees the slot of an active request. The C layer tracks the active requests and calls this only for one of them
   // (BatchSession::Close throws on an inactive request).
   virtual void Close(uint64_t id) = 0;
+  // Optional live KV pool telemetry JSON object (empty on non-pooled backends). Non-blocking, zero GPU sync.
+  virtual std::string KvPoolStatusJson() { return {}; }
+  // Optional periodic maintenance hook (idle segment contraction, async spill completion drain).
+  virtual void TickMaintenance() {}
 };
 
 class EngineBackend {

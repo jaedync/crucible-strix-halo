@@ -171,14 +171,164 @@ All Mistral 5 Nano DSA and MTP kernels in [kernels/dsa.h](../engine/model/nemoch
 - `NemoSession` wires `FifoAdmissionController` so requests exceeding active page capacity queue in strict FIFO order (`kv_pool_busy:` head-of-line requeue in [batch.rs](../rust/crucible-server/src/sched/batch.rs)) and wake as active sequences release pages.
 - [nemochonk.rs](../rust/crucible-server/src/cli/nemochonk.rs) sizes the unified UMA pool from free host memory after weights, optional vision tower, workspace, host reserve, and O(1) per-slot GDP banks. A 128 GB unified memory host unlocks `60+ GiB` (`10M+` token-positions) shared dynamically across 1 to 16 concurrent streams at 1M context.
 
+## Phase 2C dynamic GPU segments, LIFO pause and resume, and telemetry API
+
+Phase 2C replaces the monolithic startup KV slab with chunked dynamic GPU segments, adds live mid-generation LIFO pause and resume, sets a multi-stream default by host UMA class, and adds the live `GET /v1/crucible/kv-pool` telemetry endpoint.
+
+### Chunked dynamic GPU segments
+
+`UnifiedKvSlab` in [gpu_forward.h](../engine/model/nemochonk/gpu_forward.h) and `KvPagePool` in [kv_page_pool.h](../engine/runtime/kv_page_pool.h) manage memory in fixed power-of-2 segments:
+
+- **Segment geometry**: each segment holds `1,024` 64-token pages (`421,789,696` bytes, `402.25 MiB` pure payload). `kKvMaxSegments = 256` covers up to `262,144` pages (`16,777,216` token-positions, `100.56 GiB`).
+- **Bitshift kernel addressing**: GPU kernels index segment tables with `uint32_t(pid) >> 10` and `uint32_t(pid) & 1023`. This avoids integer division instructions and keeps register spills at zero.
+- **Dedicated overflow slot**: segment table slot `256` holds private per-slot speculative overflow pages (`<= 6.59 MiB`). Overflow pages stay fixed and never relocate during contraction.
+- **Lean startup and on-demand expansion**: sessions start with `min_segments = 2` (`2,048` pages, `0.79 GiB`). When allocatable free and evictable pages fall below demand and host headroom (`MemAvailable - CmaFree` from `/proc/meminfo`) stays above `--memory-reserve-gib`, the engine allocates a new segment with `hipMalloc`, updates device pointer tables, and registers its pages in `KvPagePool`.
+- **Host-pressure and idle contraction**: `HostPressureReader` in [kv_spill_io.h](../engine/runtime/kv_spill_io.h) samples `/proc/meminfo` and optional `/proc/pressure/memory` (PSI `some avg10`). When host headroom drops below the reserve or a tail segment stays idle past the `45s` hysteresis window, the engine retires the tail segment:
+  1. Mark the tail segment `Retiring` so new allocations skip it.
+  2. Evict cold pages in the retiring segment (spilling to `--state-dir` when `SpillBudget` permits, or dropping in O(1)).
+  3. Relocate active pages from the retiring segment to lower segments with `CopyKvPageRowsKernel`, remap slot page tables, and call `hipStreamSynchronize`.
+  4. Release the retiring segment back to the OS with `hipFree`.
+  5. Keep at least `min_segments` and all pages required by active sessions.
+
+### Live mid-generation LIFO pause and resume
+
+When multiple active sequences reach the hard pool ceiling and no segment expansion or cold eviction is possible, `NemoSession` pauses the newest active sequence (LIFO) instead of failing it:
+
+- The engine emits a `paused` event on `batch-v1`, optionally spills completed pages to `--state-dir`, and releases the paused sequence's GPU pages so the oldest sequence completes.
+- [batch.rs](../rust/crucible-server/src/sched/batch.rs) keeps the client HTTP/SSE connection open with `: keepalive` heartbeats while the request waits in `PausedLifo`.
+- Once an older sequence completes and frees pages, the scheduler re-opens the paused request with `prompt + generated_tokens` and `remaining_max_tokens`, reusing cached prefix pages and continuing the stream with zero lost or duplicated tokens.
+- If a single active sequence hits the hard pool ceiling with zero reclaimable pages, the engine ends it cleanly with `finish_reason: "length"` (`pool_limit: true`).
+- Client disconnects during `PausedLifo` or `QueuedFifo` release all bookkeeping immediately.
+
+### Multi-stream auto-default
+
+When `--streams` is omitted on Mistral 5 Nano, [nemochonk.rs](../rust/crucible-server/src/cli/nemochonk.rs) selects a default stream count by host UMA class: `8` streams on 128 GB hosts, `4` streams on 96 GB hosts, and `2` streams on smaller hosts, stepping down automatically to `1` if available memory admits fewer streams. An explicit `--streams N` flag overrides the default.
+
+### Live KV pool telemetry endpoint (`GET /v1/crucible/kv-pool`)
+
+`GET /v1/crucible/kv-pool` in [handler.rs](../rust/crucible-server/src/handler.rs) returns a read-only JSON snapshot (`schema_version: 1`) polled by Kiln without stalling GPU compute. The route enforces `local_host()` and `authorize()` and appears in `LOGGED_PATHS`.
+
+On non-pooled backends, the route returns:
+
+```json
+{"object": "crucible.kv_pool", "schema_version": 1, "supported": false}
+```
+
+On Mistral 5 Nano, the route returns sanitized numeric metrics and opaque request IDs (zero prompt text, zero file paths, zero tenant hashes, and zero auth tokens):
+
+```json
+{
+  "object": "crucible.kv_pool",
+  "schema_version": 1,
+  "supported": true,
+  "model": "nemochonk-nano-95b-a7b-preview",
+  "timestamp_s": 1797646574.173,
+  "pages": {
+    "page_tokens": 64,
+    "page_bytes": 412160,
+    "total_pages": 2048,
+    "active_unique_pages": 0,
+    "active_shared_pages": 0,
+    "cold_cached_pages": 7,
+    "probation_pages": 4,
+    "protected_pages": 3,
+    "spilling_pages": 0,
+    "free_pages": 2041,
+    "evictable_pages": 7
+  },
+  "tokens": {
+    "active_tokens": 0,
+    "cached_tokens": 448,
+    "free_tokens": 130624,
+    "total_tokens": 131072,
+    "dedup_saved_tokens": 0
+  },
+  "segments": {
+    "segment_bytes": 421789696,
+    "pages_per_segment": 1024,
+    "allocated_segments": 2,
+    "min_segments": 2,
+    "max_segments": 119,
+    "allocated_bytes": 843579392,
+    "max_bytes": 50192973824,
+    "host_available_bytes": 69645959168,
+    "reserve_bytes": 17179869184,
+    "pressure_state": "normal",
+    "psi_some_avg10": 0.29,
+    "items": [
+      {
+        "id": 0,
+        "state": "active",
+        "pages_total": 1024,
+        "pages_active": 9,
+        "pages_shared": 3,
+        "pages_cold": 0,
+        "pages_spilling": 0,
+        "pages_free": 1015
+      }
+    ]
+  },
+  "sessions": {
+    "active_streams": 3,
+    "max_streams": 8,
+    "paused_count": 0,
+    "fifo_queue_depth": 0,
+    "items": [
+      {
+        "id": "req-2",
+        "state": "decode",
+        "prompt_tokens": 255,
+        "generated_tokens": 11,
+        "private_pages": 2,
+        "shared_prefix_pages": 3,
+        "spilled_pages": 0,
+        "age_s": 0.48,
+        "queue_wait_s": 0.0,
+        "paused_count": 0
+      }
+    ]
+  },
+  "spill": {
+    "enabled": true,
+    "state": "idle",
+    "nvme_temp_c": 48.9,
+    "nvme_throttle_c": 73.0,
+    "spilled_pages_on_disk": 0,
+    "spilled_bytes_on_disk": 0,
+    "written_today_bytes": 0,
+    "daily_budget_bytes": 322122547200,
+    "write_rate_mb_s": 0.0,
+    "pending_bytes": 0,
+    "pages_spilled_total": 0,
+    "pages_reloaded_total": 0,
+    "pages_dropped_total": 0
+  },
+  "stats": {
+    "prefix_page_hits": 9,
+    "prefix_page_misses": 7,
+    "hit_rate": 0.5625,
+    "deduplicated_pages": 0,
+    "cow_copies": 0,
+    "cold_evictions": 0,
+    "preemptions": 0,
+    "segment_expands": 0,
+    "segment_shrinks": 0
+  }
+}
+```
+
+In each `segments.items[]` entry, `pages_active` is the total count of active pages in that segment and `pages_shared` is the count of active pages with `active_ref > 1` (`unique = pages_active - pages_shared`).
+
 ## Verification
 
-Phase 2A and Phase 2B pass CPU unit tests (normal and AddressSanitizer plus UndefinedBehaviorSanitizer builds) and live GPU silicon gates:
+Phase 2A, Phase 2B, and Phase 2C pass CPU unit tests (normal and AddressSanitizer plus UndefinedBehaviorSanitizer builds), the full Rust test and Clippy suite, the switch ratchet (`SWITCH_CEILING = 68`), and live GPU silicon gates:
 
-- [kv_page_pool_test.cpp](../tests/kv_page_pool_test.cpp): exact Mistral 5 Nano byte math, page conservation, zero use-after-evict, CoW fork and same-call deduplication, `ReloadColdPage`, tenant and multimodal image isolation, probation-first eviction, urgent allocation exactness, `SpillBudget` wear/rate/queue/thermal guards, strict FIFO anti-starvation, deadlock-freedom under 16 growing sequences, and a 60,000-step randomized fuzzer.
-- [test_session.cc](../tests/nemochonk/test_session.cc) and [test_serve.cc](../tests/nemochonk/test_serve.cc): 1 to 16 concurrent streams at 1M context, unified paged prefix sharing, abliteration tenant isolation, async SSD spill and SHA-256 reload, thermal drop at `>= 73.0 C`, and FIFO admission under constrained pools.
-- Live GPU silicon gates (as of Phase 2B on gfx1151, 128 GB UMA host):
+- [kv_page_pool_test.cpp](../tests/kv_page_pool_test.cpp) (14 suites, ASan+UBSan clean): exact Mistral 5 Nano byte math, page conservation, zero use-after-evict, CoW fork and same-call deduplication, `ReloadColdPage`, tenant and multimodal image isolation, probation-first eviction, urgent allocation exactness, `SpillBudget` wear/rate/queue/thermal guards, strict FIFO anti-starvation, deadlock-freedom under 16 growing sequences, a 60,000-step randomized fuzzer, and a 20,000-step dynamic segment expand/shrink/relocation fuzzer (`expands=1680`, `shrinks=1677`, `relocs=36`).
+- [test_session.cc](../tests/nemochonk/test_session.cc) and [test_serve.cc](../tests/nemochonk/test_serve.cc) (10/10 NemoChonk CPU CTests pass): 1 to 16 concurrent streams at 1M context, unified paged prefix sharing, abliteration tenant isolation, async SSD spill and SHA-256 reload, thermal drop at `>= 73.0 C`, FIFO admission, dynamic segment expand/shrink/relocation, LIFO multi-session pause, single-session `pool_limit` length ceiling, and `kv_pool_status` JSON telemetry.
+- Rust `cargo test` (`929` unit tests plus integration and doc tests pass) and `cargo clippy --all-targets -- -D warnings` (clean): LIFO pause/resume token continuity and cancel-while-paused cleanup, single-session `pool_limit` completion, UMA multi-stream defaults across 64 GB / 96 GB / 128 GB hosts, `BackendRef::kv_pool_snapshot` forwarding, and `GET /v1/crucible/kv-pool` auth, local-host, non-pooled fallback, and pooled schema checks.
+- Live GPU silicon gates (as of Phase 2C on gfx1151, 128 GB UMA host):
   - Register spill audit (`llvm-readelf --notes` on extracted gfx1151 fatbin of `libcrucible_nemochonk.so`): `446` kernels checked, `0` SGPR spills, `0` VGPR spills, `0` private stack bytes.
-  - Bitwise parity vs contiguous baseline (`2065ce0`): identical 48-token full-logit SHA-256 (`12,582,912` logits, `0.0000` nats KLD) at `T=0` and `T=0.7`; `nemochonk_dsa_gpu` (`capacity=1048576`), `nemochonk_ops_gpu`, `nemochonk_tree_gpu` (`pos=62, 2046, 2110`), `nemochonk_rollback_gpu` (`CRUCIBLE_EXACT=0` and `1`, single and `--batch` `slots=4,8`), and `nemochonk_cache_gpu` (`n=83, 125, 26718`) all pass with bitwise match.
-  - `nemochonk_unified_kv_gpu` passes all 5 suites: `C=1..16` concurrency soak (`16/16` streams bitwise-exact vs `C=1`), async SSD spill with SHA-256 reload parity, thermal O(1) drop at `>= 73.0 C`, strict FIFO admission under an 8-page pool, dynamic UMA sizing unlocking `162,549` pages (`62.40 GiB`, `10,403,136` token-positions), and live runtime abliteration mixed-batch parity with `AblatedTenant` prefix-cache isolation.
-  - Single-stream A/B/B/A decode speed vs contiguous baseline (`2065ce0`, 255 generated tokens, 6 timed runs each): `T=0 spec=5` measures `89.77` vs `89.88` tok/s (`-0.12%` delta); `T=1 spec=3` measures `82.06` vs `82.78` tok/s (`-0.87%` delta).
+  - Bitwise parity: `nemochonk_dsa_gpu` (`capacity=1048576`), `nemochonk_ops_gpu` (`max_abs=0`), `nemochonk_tree_gpu` (`pos=62, 2046, 2110`), `nemochonk_cache_gpu` (`n=83, 125, 26718`), and `nemochonk_rollback_gpu` (`T=0` `sha256=967110ae4edc089279dc4a5749054a871c6f897065ff2841aa0d2225b90ba12c` and `T=0.7` `sha256=0a607bc7e8284e6fb24b000171d197e48a2fcf237b3719c6c5360af6452c0d13`, `12,582,912` logits, `0.0000` nats KLD, single and `--batch` `slots=4,8`) all pass with bitwise match.
+  - `nemochonk_unified_kv_gpu` passes all 6 suites: `C=1..16` concurrency soak (`16/16` streams bitwise-exact vs `C=1`), async SSD spill with SHA-256 reload parity, thermal O(1) drop at `>= 73.0 C`, strict FIFO admission under an 8-page pool, live runtime abliteration mixed-batch parity with `AblatedTenant` isolation, dynamic GPU segment expand/shrink (`1 -> 4 -> 1` segments, `16/16` tokens bitwise-exact after active-page relocation + `hipFree`), live GPU LIFO pause and resume (`8/8` tokens bitwise-exact), and single-session hard ceiling (`finish_reason: "length"`, `pool_limit: true`).
+  - Live `crucible serve` HTTP verification: omitted `--streams` starts with `8` streams and `2` initial segments (`0.79 GiB`); non-local `Host` returns HTTP `403`; concurrent 3-stream shared-prefix SSE probe reports live `active_streams=3`, `pages_active=9`, `pages_shared=3`, `dedup_saved_tokens=384`, `prefix_page_hits=9`, `hit_rate=0.5625`, and NVMe Sensor 2 peak `48.9 C`.
+  - A/B/B/A decode throughput vs Phase 2B (`2116724`, 8-stream server, 256 generated tokens, 6 timed runs per arm, exact `T=0` output parity): `T=0` measures `66.94` vs `66.94` tok/s (`-0.01%` delta); `T=1` measures `71.04` vs `71.04` tok/s (`+0.01%` delta); NVMe Sensor 2 peak `55.9 C`. Single-stream paged `nemochonk_unified_kv_gpu` measures `90.05` tok/s (`T=0 spec=5`) and `89.48` tok/s (`T=1 spec=3`).

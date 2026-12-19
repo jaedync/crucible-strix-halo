@@ -525,3 +525,110 @@ fn client_metadata_must_be_a_bounded_string_map() {
         }
     }
 }
+
+#[test]
+fn kv_pool_endpoint_enforces_auth_local_host_and_returns_pooled_and_non_pooled_schema() {
+    struct PoolBackend(Option<Dict>);
+    impl Backend for PoolBackend {
+        fn submit(&self, _: &[i64], _: &Request, _: &Dict) -> Res<JobRef> {
+            unreachable!()
+        }
+        fn kv_pool_snapshot(&self) -> Option<Dict> {
+            self.0.clone()
+        }
+    }
+    struct StaticKeyGate(&'static str);
+    impl crate::service::KeyGate for StaticKeyGate {
+        fn check(&self, headers: &Headers) -> Result<(), ApiError> {
+            if headers.get("authorization").map(str::trim) == Some(self.0) {
+                Ok(())
+            } else {
+                Err(ApiError::status("unauthorized", 401))
+            }
+        }
+    }
+
+    let get_pool = |backend: PoolBackend, host: &str, api_key: Option<&'static str>, auth: Option<&str>| -> Trace {
+        let record = Arc::new(Recorder::default());
+        {
+            let script = Arc::new(Script {
+                record: record.clone(),
+                pieces: vec![],
+                family: "qwen4",
+                empty_polls: 0,
+                mask: 0,
+            });
+            let opt = ServiceOptions {
+                model: "nemochonk-nano-95b-a7b-preview".into(),
+                allowed_hosts: Some(vec![("127.0.0.1".into(), None)]),
+                ..ServiceOptions::default()
+            };
+            let gate: Option<Arc<dyn crate::service::KeyGate>> =
+                api_key.map(|k| Arc::new(StaticKeyGate(k)) as Arc<dyn crate::service::KeyGate>);
+            let service = Service::new(Arc::new(backend), script, opt, gate, None, record.clone());
+            let mut h = vec![("Host".into(), host.into())];
+            if let Some(a) = auth {
+                h.push(("Authorization".into(), a.into()));
+            }
+            let incoming = Incoming {
+                command: "GET".into(),
+                path: "/v1/crucible/kv-pool".into(),
+                headers: Some(Headers::new(h)),
+            };
+            let wire = Wire {
+                conn: Box::new(MemoryConn { record: record.clone(), body: vec![] }),
+                response_started: false,
+                close_connection: false,
+                last_write: 0.0,
+                jobs: vec![],
+                client_request_id: None,
+                log: record.clone(),
+                canary: false,
+            };
+            Handler::new(&service, wire, incoming).dispatch_raising().unwrap();
+        }
+        Arc::into_inner(record).unwrap().0.into_inner().unwrap()
+    };
+
+    // 1. Non-pooled backend returns supported: false.
+    let non_pooled = get_pool(PoolBackend(None), "127.0.0.1:8080", None, None);
+    assert_eq!(non_pooled.status, [200]);
+    let np_json = json(&non_pooled.writes[0]);
+    assert_eq!(np_json.get("object").and_then(Value::as_str), Some("crucible.kv_pool"));
+    assert!(matches!(np_json.get("schema_version"), Some(Value::Int(1))));
+    assert!(matches!(np_json.get("supported"), Some(Value::Bool(false))));
+
+    // 2. Pooled backend returns full schema with model injected and pages_shared preserved.
+    let sample = dict! {
+        "timestamp_s" => 1797645000.12f64,
+        "pages" => dict! {"page_tokens" => 64i64, "page_bytes" => 412160i64, "total_pages" => 2048i64},
+        "segments" => dict! {
+            "items" => Value::List(vec![Value::Dict(dict! {
+                "id" => 0i64, "state" => "active", "pages_total" => 1024i64,
+                "pages_active" => 120i64, "pages_shared" => 32i64, "pages_cold" => 40i64,
+                "pages_spilling" => 0i64, "pages_free" => 864i64
+            })])
+        }
+    };
+    let pooled = get_pool(
+        PoolBackend(Some(sample.clone())),
+        "127.0.0.1:8080",
+        Some("Bearer secret"),
+        Some("Bearer secret"),
+    );
+    assert_eq!(pooled.status, [200]);
+    let p_json = json(&pooled.writes[0]);
+    assert_eq!(p_json.get("object").and_then(Value::as_str), Some("crucible.kv_pool"));
+    assert!(matches!(p_json.get("schema_version"), Some(Value::Int(1))));
+    assert!(matches!(p_json.get("supported"), Some(Value::Bool(true))));
+    assert_eq!(p_json.get("model").and_then(Value::as_str), Some("nemochonk-nano-95b-a7b-preview"));
+    let seg0 = &p_json.get("segments").unwrap().get("items").unwrap().as_list().unwrap()[0];
+    assert!(matches!(seg0.get("pages_shared"), Some(Value::Int(32))));
+
+    // 3. Missing API key returns 401; non-local Host returns 403!
+    let unauth = get_pool(PoolBackend(Some(sample.clone())), "127.0.0.1:8080", Some("Bearer secret"), None);
+    assert_eq!(unauth.status, [401]);
+    let bad_host = get_pool(PoolBackend(Some(sample)), "evil.example.com:8080", None, None);
+    assert_eq!(bad_host.status, [403]);
+    assert!(LOGGED_PATHS.contains(&"/v1/crucible/kv-pool"));
+}

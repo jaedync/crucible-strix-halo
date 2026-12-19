@@ -2105,5 +2105,302 @@ fn test_decode_kv_pool_busy_ends_only_overflowing_request_without_protocol_error
     }
 }
 
+#[test]
+fn test_lifo_pause_resume_zero_lost_or_duplicated_tokens_and_cancel_while_paused() {
+    let mut s = scripted();
+    s.batch.free_contexts = vec![];
+    let j1 = job(r#"{"ids": [1, 2, 3], "max_tokens": 2}"#);
+    let j2 = job(r#"{"ids": [10, 11, 12], "max_tokens": 3}"#);
+    let mut e1 = live(j1.clone());
+    e1.generation = 1;
+    e1.slot_context = 128;
+    e1.ready = true;
+    let mut e2 = live(j2.clone());
+    e2.generation = 2;
+    e2.slot_context = 128;
+    e2.ready = true;
+    s.batch.active.insert(1, e1);
+    s.batch.active.insert(2, e2);
+
+    // Step 1: j1 emits token 50, j2 emits token 60 and is paused LIFO (NO error/done sent to j2!).
+    s.link.respond(|_| {
+        vec![
+            token(1, 1, 50),
+            token(2, 2, 60),
+            v(r#"{"event":"paused","request_id":2,"slot_generation":2,"reason":"kv_pool_lifo"}"#),
+            batch_end("step"),
+        ]
+    });
+    let payload = crate::dict! {"op" => "step", "request_ids" => Value::List(vec![Value::Int(1), Value::Int(2)])};
+    s.batch.command(payload, None).expect("LIFO pause event must be accepted cleanly");
+    assert!(s.batch.active.contains_key(&1));
+    assert!(!s.batch.active.contains_key(&2));
+    assert_eq!(s.batch.paused.len(), 1);
+    assert_eq!(s.batch.paused[0].generated_tokens, vec![60]);
+    assert_eq!(s.batch.free_contexts, vec![128]);
+    // j2 received token 60 and NO terminal error/done (SSE connection stays open with keepalives!).
+    let j2_ev0 = j2.events.get_nowait().expect("j2 token 60 delivered");
+    assert_eq!(int_of(j2_ev0.get("id")), Some(60));
+    assert!(j2.events.get_nowait().is_none(), "paused job must stay open without terminal event");
+
+    // While j1 is still active (completion_epoch == paused_epoch), j2 must NOT thrash re-admit.
+    assert!(!s.batch.admit().expect("admit waits for older completion"));
+    assert_eq!(s.batch.paused.len(), 1);
+
+    // Step 2: j1 finishes with token 51 + done -> completion_epoch advances!
+    s.link.respond(|_| {
+        vec![
+            token(1, 1, 51),
+            v(r#"{"event":"done","request_id":1,"slot_generation":1,"finish_reason":"length","prompt_tokens":3,"completion_tokens":2}"#),
+            batch_end("step"),
+        ]
+    });
+    s.batch
+        .command(crate::dict! {"op" => "step", "request_ids" => Value::List(vec![Value::Int(1)])}, None)
+        .expect("j1 finishes cleanly");
+    assert!(s.batch.active.is_empty());
+
+    // Now j2 resumes transparently with ids=[10,11,12,60] and max_tokens=2!
+    let seen_open = std::sync::Arc::new(std::sync::Mutex::new(None::<Value>));
+    let seen_open_cb = seen_open.clone();
+    s.link.respond(move |cmd| {
+        *seen_open_cb.lock().unwrap() = Some(cmd.clone());
+        let rid = int_of(cmd.get("request_id")).unwrap();
+        vec![
+            v(&format!(r#"{{"event":"opened","request_id":{rid},"slot_generation":3,"slot_context":128,"cached_tokens":3}}"#)),
+            batch_end("open"),
+        ]
+    });
+    assert!(s.batch.admit().expect("paused job resumes cleanly"));
+    assert!(s.batch.paused.is_empty());
+    assert_eq!(s.batch.active.len(), 1);
+    let open_cmd = seen_open.lock().unwrap().clone().expect("open sent");
+    let req = open_cmd.get("request").expect("open has request");
+    assert_eq!(int_of(req.get("max_tokens")), Some(2));
+    let ids_list = req.get("ids").and_then(Value::as_list).expect("ids list");
+    let ids_vals: Vec<i64> = ids_list.iter().filter_map(|x| int_of(Some(x))).collect();
+    assert_eq!(ids_vals, vec![10, 11, 12, 60]);
+
+    // Prefill resumed j2 -> emits exact next token 61, then step emits 62 + done!
+    let resumed_id = *s.batch.active.keys().next().unwrap();
+    s.link.respond(move |_| {
+        vec![
+            token(resumed_id, 3, 61),
+            v(r#"{"event":"batch_end","op":"prefill","cursor":4}"#),
+        ]
+    });
+    s.batch.prefill(resumed_id).expect("resumed prefill succeeds");
+    s.link.respond(move |_| {
+        vec![
+            token(resumed_id, 3, 62),
+            v(&format!(
+                r#"{{"event":"done","request_id":{resumed_id},"slot_generation":3,"finish_reason":"length","prompt_tokens":4,"completion_tokens":2}}"#
+            )),
+            batch_end("step"),
+        ]
+    });
+    s.batch
+        .command(crate::dict! {"op" => "step", "request_ids" => Value::List(vec![Value::Int(resumed_id as i64)])}, None)
+        .expect("resumed final step succeeds");
+
+    // Client j2 sees exact continuous stream [61, 62] (after 60) + done with original prompt_tokens=3 and total completion_tokens=3!
+    let ev1 = j2.events.get_nowait().expect("token 61");
+    let ev2 = j2.events.get_nowait().expect("token 62");
+    let ev_done = j2.events.get_nowait().expect("done");
+    assert_eq!(int_of(ev1.get("id")), Some(61));
+    assert_eq!(int_of(ev2.get("id")), Some(62));
+    assert_eq!(ev_done.get("event").and_then(Value::as_str), Some("done"));
+    assert_eq!(int_of(ev_done.get("prompt_tokens")), Some(3));
+    assert_eq!(int_of(ev_done.get("completion_tokens")), Some(3));
+
+    // Client disconnect while PausedLifo frees bookkeeping immediately!
+    let j3 = job(r#"{"ids": [20, 21], "max_tokens": 5}"#);
+    s.batch.paused.push_back(crate::sched::batch::PausedJob {
+        job: j3.clone(),
+        original_prompt_len: 2,
+        original_max_tokens: 5,
+        generated_tokens: vec![99],
+        paused_at: 1.0,
+        paused_count: 1,
+        paused_epoch: 10,
+        original_request_id: 9,
+    });
+    j3.cancel_job();
+    assert!(s.batch.sweep_cancelled());
+    assert!(s.batch.paused.is_empty());
+}
+
+#[test]
+fn test_single_session_pool_limit_and_kv_pool_status_refresh() {
+    let mut s = scripted();
+    s.batch.kv_pool_op = true;
+    let j1 = job(r#"{"ids": [1, 2, 3], "max_tokens": 10}"#);
+    let mut e1 = live(j1.clone());
+    e1.generation = 1;
+    e1.slot_context = 128;
+    e1.ready = true;
+    s.batch.active.insert(1, e1);
+
+    // Single-session hard pool ceiling emits DONE with finish_reason="length" and pool_limit=true before max_tokens!
+    s.link.respond(|_| {
+        vec![
+            token(1, 1, 42),
+            v(r#"{"event":"done","request_id":1,"slot_generation":1,"finish_reason":"length","pool_limit":true,"prompt_tokens":3,"completion_tokens":1}"#),
+            batch_end("step"),
+        ]
+    });
+    s.batch
+        .command(crate::dict! {"op" => "step", "request_ids" => Value::List(vec![Value::Int(1)])}, None)
+        .expect("pool_limit length completion must be accepted");
+    assert!(s.batch.active.is_empty());
+    let _tok = j1.events.get_nowait().expect("token");
+    let done = j1.events.get_nowait().expect("done");
+    assert_eq!(done.get("finish_reason").and_then(Value::as_str), Some("length"));
+
+    // Verify kv_pool_status refresh merges paused_count, fifo_queue_depth, and paused items cleanly.
+    let j_paused = job(r#"{"ids": [5, 6], "max_tokens": 4}"#);
+    s.batch.paused.push_back(crate::sched::batch::PausedJob {
+        job: j_paused,
+        original_prompt_len: 2,
+        original_max_tokens: 4,
+        generated_tokens: vec![77],
+        paused_at: 0.0,
+        paused_count: 1,
+        paused_epoch: 0,
+        original_request_id: 7,
+    });
+    s.batch.waiting.push_back(job(r#"{"ids": [8, 9], "max_tokens": 4}"#));
+    s.link.respond(|_| {
+        vec![
+            v(r#"{"event":"kv_pool","data":{"object":"crucible.kv_pool","schema_version":1,"supported":true,"sessions":{"active_streams":0,"max_streams":8,"paused_count":0,"fifo_queue_depth":0,"items":[]},"segments":{"items":[{"id":0,"state":"active","pages_total":1024,"pages_active":10,"pages_shared":4,"pages_cold":0,"pages_spilling":0,"pages_free":1014}]}}}"#),
+            batch_end("kv_pool_status"),
+        ]
+    });
+    s.batch.refresh_kv_pool().expect("kv_pool_status refresh");
+    let cached = super::sync::lock(&s.batch.shared.kv_pool_cache).clone().expect("cached snapshot").1;
+    let sess = cached.get("sessions").unwrap();
+    assert_eq!(int_of(sess.get("paused_count")), Some(1));
+    assert_eq!(int_of(sess.get("fifo_queue_depth")), Some(1));
+    let items = sess.get("items").and_then(Value::as_list).unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].get("state").and_then(Value::as_str), Some("paused"));
+    assert_eq!(int_of(items[0].get("generated_tokens")), Some(1));
+}
+
+#[test]
+fn test_phase2c_audit_regressions_c1_h2_m1_m4_l2() {
+    // 1. C1: Interleaved prefill where VerifyStep(decoders) LIFO-pauses the prefilling request_id
+    //    AND/OR a third peer outside `decoders` inside batch_part -> zero Protocol error, clean move to paused!
+    {
+        let mut s = ready_peer(super::scheduler::INTERLEAVE_MIN_ROWS);
+        s.batch.shared.config_mut().model.arch = "nemochonk".into();
+        s.batch.prefill_rows = Some(4096);
+        let j1 = job_with(d(&format!(r#"{{"ids": {}, "max_tokens": 10}}"#, range_ids(512))), 11);
+        let j2 = job_with(d(r#"{"ids": [1, 2, 3, 4], "max_tokens": 10}"#), 12);
+        let j3 = job_with(d(r#"{"ids": [5, 6, 7, 8], "max_tokens": 10}"#), 13);
+        let mut e1 = live(j1);
+        e1.generation = 1;
+        e1.slot_context = 1024;
+        e1.ready = false;
+        let mut e2 = live(j2);
+        e2.generation = 2;
+        e2.slot_context = 1024;
+        e2.ready = true;
+        let mut e3 = live(j3);
+        e3.generation = 3;
+        e3.slot_context = 1024;
+        e3.ready = false; // Third active peer outside `decoders = [2]`!
+        s.batch.active.clear();
+        s.batch.active.insert(1, e1);
+        s.batch.active.insert(2, e2);
+        s.batch.active.insert(3, e3);
+        s.batch.prefill_rate = 1234.0;
+
+        // Prefill of request 1 interleaves decoder 2; VerifyStep pauses BOTH third peer 3 and prefiller 1!
+        s.link.respond(|_| {
+            vec![
+                token(2, 2, 77),
+                v(r#"{"event":"paused","request_id":3,"slot_generation":3}"#),
+                v(r#"{"event":"paused","request_id":1,"slot_generation":1}"#),
+                v(r#"{"event":"batch_part","op":"verify_step","pass_rows":1}"#),
+                batch_end("prefill"),
+            ]
+        });
+        s.batch.prefill(1).expect("C1: interleaved prefill pause must not fail with Protocol error");
+        assert!(!s.batch.active.contains_key(&1));
+        assert!(!s.batch.active.contains_key(&3));
+        assert!(s.batch.active.contains_key(&2));
+        // M4: paused queue must be sorted ascending by original_request_id: [1, 3] (NOT [3, 1]!).
+        let paused_ids: Vec<u64> = s.batch.paused.iter().map(|p| p.original_request_id).collect();
+        assert_eq!(paused_ids, vec![1, 3], "M4: multi-step LIFO pauses must resume in ascending FIFO order");
+        assert_eq!(s.batch.prefill_rate, 1234.0, "paused prefill must not skew prefill_rate");
+    }
+
+    // 2. H2 + L2: Resumed LIFO-paused job is excluded from prefill_batch and logs effective_prompt_len!
+    {
+        let mut s = scripted();
+        s.batch.prefill_batch_op = true;
+        s.batch.prefill_rows = Some(512);
+        let j_res = job(r#"{"ids": [1,2,3,4,5,6,7,8,9,10,11,12], "max_tokens": 10}"#);
+        let mut e_res = live(j_res);
+        e_res.generation = 1;
+        e_res.slot_context = 256;
+        e_res.already_emitted = 3;
+        e_res.resumed_prompt_len = Some(15);
+        e_res.resumed_max_tokens = Some(7);
+        e_res.generated_tokens = vec![50, 51, 52];
+        s.batch.active.insert(1, e_res);
+        let pending = s.batch.pending_prefills();
+        assert!(s.batch.prefill_batch_candidates(1, &pending).unwrap().is_empty(),
+                "H2: resumed job must be excluded from prefill_batch");
+
+        // L2: prefill_line logs effective_prompt_len (15), not stale job.ids_len() (12).
+        s.link.respond(|_| {
+            vec![
+                token(1, 1, 53),
+                v(r#"{"event":"batch_end","op":"prefill","cursor":15,"engine_s":0.01}"#),
+            ]
+        });
+        s.batch.prefill(1).expect("resumed prefill succeeds");
+        let emitted = s.sink.lines();
+        assert!(
+            emitted.iter().any(|l| l.contains("crucible_prefill") && l.contains("\"total\": 15")),
+            "L2: expected prefill_line total=15, got {emitted:?}"
+        );
+    }
+
+    // 3. M1: compile_pending during open_resumed keeps PausedJob in self.paused with tokens intact!
+    {
+        let mut s = scripted();
+        s.batch.free_contexts = vec![256];
+        s.batch.completion_epoch = 5;
+        let jc = job(r#"{"ids": [10, 11, 12], "max_tokens": 8}"#);
+        s.batch.paused.push_back(crate::sched::batch::PausedJob {
+            job: jc.clone(),
+            original_prompt_len: 3,
+            original_max_tokens: 8,
+            generated_tokens: vec![80, 81],
+            paused_at: 0.0,
+            paused_count: 1,
+            paused_epoch: 1,
+            original_request_id: 4,
+        });
+        s.link.respond(|_| {
+            vec![
+                v(r#"{"event":"error","recoverable":true,"error":"constraint_pending: compiling"}"#),
+                batch_end("open"),
+            ]
+        });
+        assert!(s.batch.admit().expect("admit with compile_pending"));
+        assert!(s.batch.waiting.is_empty(), "M1: resumed job must NOT downgrade to self.waiting");
+        assert_eq!(s.batch.paused.len(), 1, "M1: resumed job must stay in self.paused");
+        assert_eq!(s.batch.paused[0].generated_tokens, vec![80, 81]);
+        assert_eq!(s.batch.paused[0].original_request_id, 4);
+        assert!(s.batch.resuming_job.is_none(), "M1: resuming_job must be cleared");
+        // Respects compile_waits backoff on immediate retry without hammering engine.
+        assert!(!s.batch.admit().expect("compile_waits backoff holds retry"));
+    }
+}
+
 #[allow(dead_code)] // a type check of the test seam
 fn _uses(_: LiveRequest, _: SubmitOptions) {}

@@ -159,21 +159,31 @@ inline float index_dot(const float* q, Fetch fetch) {
 }
 
 template <bool Mtp>
-inline const Row<Mtp>& paged_row_const(const Row<Mtp>* rows, const int32_t* page_ids, int pos) {
+inline const Row<Mtp>& paged_row_const(const Row<Mtp>* rows, void* const* seg_ptrs, const int32_t* page_ids, int pos) {
   if (!page_ids) return rows[pos];
   const int sp = pos + (Mtp ? 1 : 0);
-  return rows[size_t(page_ids[sp >> 6]) * 64 + size_t(sp & 63)];
+  const int phys = page_ids[sp >> 6];
+  if (seg_ptrs) {
+    const auto* seg = static_cast<const Row<Mtp>*>(seg_ptrs[phys >> 10]);
+    return seg[size_t(phys & 1023) * 64 + size_t(sp & 63)];
+  }
+  return rows[size_t(phys) * 64 + size_t(sp & 63)];
 }
 
 template <bool Mtp>
-inline Row<Mtp>& paged_row_mut(Row<Mtp>* rows, const int32_t* page_ids, int pos) {
+inline Row<Mtp>& paged_row_mut(Row<Mtp>* rows, void* const* seg_ptrs, const int32_t* page_ids, int pos) {
   if (!page_ids) return rows[pos];
   const int sp = pos + (Mtp ? 1 : 0);
-  return rows[size_t(page_ids[sp >> 6]) * 64 + size_t(sp & 63)];
+  const int phys = page_ids[sp >> 6];
+  if (seg_ptrs) {
+    auto* seg = static_cast<Row<Mtp>*>(seg_ptrs[phys >> 10]);
+    return seg[size_t(phys & 1023) * 64 + size_t(sp & 63)];
+  }
+  return rows[size_t(phys) * 64 + size_t(sp & 63)];
 }
 
 template <bool Mtp>
-inline void select(Work& w, uint32_t* keys, const Row<Mtp>* rows, const int32_t* page_ids, int n,
+inline void select(Work& w, uint32_t* keys, const Row<Mtp>* rows, void* const* seg_ptrs, const int32_t* page_ids, int n,
                    const float* iq, const float* iw) {
   for (int i = 0; i < std::min(n, topk); ++i) w.selected[i] = i;
   if (n <= topk) return;
@@ -188,7 +198,7 @@ inline void select(Work& w, uint32_t* keys, const Row<Mtp>* rows, const int32_t*
   auto better = [keys](int a, int b) { return keys[a] == keys[b] ? a < b : keys[a] > keys[b]; };
   auto* ids = w.selected;
   for (int i = 0; i < n; ++i) {
-    const auto& key = paged_row_const(rows, page_ids, i).index;
+    const auto& key = paged_row_const(rows, seg_ptrs, page_ids, i).index;
     float score = 0;
     for (int h = 0; h < 4; ++h) {
       const float d = index_dot<128, 4>(w.iq[h], [&](int j) { return unpack_fp8(key.codes[j]); });
@@ -209,19 +219,20 @@ inline void select(Work& w, uint32_t* keys, const Row<Mtp>* rows, const int32_t*
 }
 
 template <bool Mtp>
-inline void attend(float* y, const float* q, const Row<Mtp>* rows, const int32_t* page_ids, Work& w, int count) {
+inline void attend(float* y, const float* q, const Row<Mtp>* rows, void* const* seg_ptrs, const int32_t* page_ids,
+                   Work& w, int count) {
   for (int h = 0; h < 16; ++h) {
     auto* p = w.logits[h];
     float max_logit = -INFINITY;
     for (int i = 0; i < count; ++i) {
-      const auto& row = paged_row_const(rows, page_ids, w.selected[i]);
+      const auto& row = paged_row_const(rows, seg_ptrs, page_ids, w.selected[i]);
       p[i] = index_dot<256, 1>(q + h * 256, [&](int d) { return read_kv(row, 0, d); }) / 16.0f;
       max_logit = std::max(max_logit, p[i]);
     }
     float denom[256]{};
     float partial[16][256]{};
     for (int i = 0; i < count; ++i) {
-      const auto& row = paged_row_const(rows, page_ids, w.selected[i]);
+      const auto& row = paged_row_const(rows, seg_ptrs, page_ids, w.selected[i]);
       const float weight = std::exp(p[i] - max_logit);
       denom[i % 256] += weight;
       auto& sum = partial[i % 16];
@@ -239,23 +250,25 @@ inline void attend(float* y, const float* q, const Row<Mtp>* rows, const int32_t
 
 template <bool Mtp>
 inline void step(float* y, const float* q, const float* k, const float* v,
-                 const float* iq, const float* ik, const float* iw, void* cache, const int32_t* page_ids,
-                 void* scratch, int pos) {
+                 const float* iq, const float* ik, const float* iw, void* cache, void* const* seg_ptrs,
+                 const int32_t* page_ids, void* scratch, int pos) {
   auto* rows = static_cast<Row<Mtp>*>(cache);
   auto& work = *static_cast<Work*>(scratch);
-  store_row(paged_row_mut(rows, page_ids, pos), k, v, ik);
-  select(work, score_keys(scratch), rows, page_ids, pos + 1, iq, iw);
-  attend(y, q, rows, page_ids, work, std::min(pos + 1, topk));
+  store_row(paged_row_mut(rows, seg_ptrs, page_ids, pos), k, v, ik);
+  select(work, score_keys(scratch), rows, seg_ptrs, page_ids, pos + 1, iq, iw);
+  attend(y, q, rows, seg_ptrs, page_ids, work, std::min(pos + 1, topk));
 }
 
 }  // namespace dsa_detail
 
 inline void cpu_dsa(float* y, const float* q, const float* k, const float* v,
                     const float* iq, const float* ik, const float* iw,
-                    void* cache, void* scratch, int pos, bool mtp, const int32_t* page_ids = nullptr) {
-  dsa_detail::check_args(y, q, k, v, iq, ik, iw, cache, scratch, pos);
-  if (mtp) dsa_detail::step<true>(y, q, k, v, iq, ik, iw, cache, page_ids, scratch, pos);
-  else dsa_detail::step<false>(y, q, k, v, iq, ik, iw, cache, page_ids, scratch, pos);
+                    void* cache, void* scratch, int pos, bool mtp, const int32_t* page_ids = nullptr,
+                    void* const* seg_ptrs = nullptr) {
+  dsa_detail::check_args(y, q, k, v, iq, ik, iw, seg_ptrs ? const_cast<void*>(static_cast<const void*>(seg_ptrs)) : cache,
+                         scratch, pos);
+  if (mtp) dsa_detail::step<true>(y, q, k, v, iq, ik, iw, cache, seg_ptrs, page_ids, scratch, pos);
+  else dsa_detail::step<false>(y, q, k, v, iq, ik, iw, cache, seg_ptrs, page_ids, scratch, pos);
 }
 
 }  // namespace crucible::nemochonk

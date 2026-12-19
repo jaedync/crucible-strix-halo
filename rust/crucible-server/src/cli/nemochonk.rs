@@ -2,7 +2,7 @@
 //! tensor names, shapes, dtypes and offsets at revision 9cd610c3f4de49ebdaed5ca745acee74757713d6.
 //! The hashes include the eight-byte length. No tensor data enters the server process here.
 use super::options::Args;
-use super::uma_fit::{reserve_mib_for_class, HostMemory};
+use super::uma_fit::{reserve_mib_for_class, HostMemory, MemoryClass};
 pub use crucible_chat::nemochonk::is_nano;
 use sha2::{Digest, Sha256};
 use std::io::Read;
@@ -198,9 +198,13 @@ pub fn unified_kv_pool_pages(
         .checked_add(cache_mib as u64 * MIB)
         .and_then(|v| v.checked_add(reserve))
         .ok_or("NemoChonk: invalid admission reserve")?;
+    // M2: Reserve full 1024-page dynamic segments (ceil(min_pages / 1024) * 1024) so any admitted
+    // non-64K-aligned --ctx fits its full prompt inside dynamically allocated segments.
+    const PAGES_PER_SEGMENT: u64 = 1024;
     let min_pages = (ctx as u64).div_ceil(PAGE_TOKENS);
+    let min_seg_pages = min_pages.div_ceil(PAGES_PER_SEGMENT) * PAGES_PER_SEGMENT;
     let overflow_bytes = streams as u64 * PAGE_BUDGET_BYTES;
-    let min_kv_bytes = min_pages * PAGE_BUDGET_BYTES + overflow_bytes;
+    let min_kv_bytes = min_seg_pages * PAGE_BUDGET_BYTES + overflow_bytes;
     let budget = host
         .mem_available_kb
         .map(|a| a.min(host.mem_total_kb.unwrap_or(a)))
@@ -214,7 +218,7 @@ pub fn unified_kv_pool_pages(
     }
     let avail_for_kv = budget - fixed_total - overflow_bytes;
     let raw_pages = avail_for_kv / PAGE_BUDGET_BYTES;
-    Ok(raw_pages.max(min_pages))
+    Ok(raw_pages.max(min_seg_pages))
 }
 
 /// Return minimum device bytes before the host cache and reserve for default (`exact = false`) or
@@ -302,10 +306,68 @@ pub(super) struct Layout {
     pub vision_degraded: bool,
 }
 
+/// Target multi-stream default by host UMA memory class (auto-fitted downward on tight memory).
+pub fn default_streams_for_class(class: MemoryClass) -> i64 {
+    match class {
+        MemoryClass::Full128G => 8,
+        MemoryClass::Mid96G => 4,
+        MemoryClass::Small | MemoryClass::Unknown => 2,
+    }
+}
+
+/// Choose the highest multi-stream count up to the host class target that fits UMA admission.
+/// Explicit `--streams` callers bypass this helper and fail closed on the exact requested count.
+pub fn auto_fit_streams(
+    host: &HostMemory,
+    ctx: i64,
+    resume: bool,
+    reserve_mib: i64,
+    cache_mib: i64,
+    mode: super::options::VisionMode,
+) -> Result<(i64, u64, bool, bool), String> {
+    let target = default_streams_for_class(host.class);
+    let mut candidates = Vec::with_capacity(4);
+    for c in [target, 4, 2, 1] {
+        if c <= target && !candidates.contains(&c) {
+            candidates.push(c);
+        }
+    }
+    match mode {
+        super::options::VisionMode::On | super::options::VisionMode::Off => {
+            let mut last_err = String::new();
+            for s in candidates {
+                match admit_for_vision_mode(host, ctx, s, resume, reserve_mib, cache_mib, mode) {
+                    Ok((dev, vision, degraded)) => return Ok((s, dev, vision, degraded)),
+                    Err(e) => last_err = e,
+                }
+            }
+            Err(last_err)
+        }
+        super::options::VisionMode::Auto => {
+            // Prefer keeping vision ON at the highest stream count that fits; degrade vision only if even 1 stream cannot fit it.
+            for &s in &candidates {
+                if let Ok(dev) = admit_layout_with_vision(host, ctx, s, resume, reserve_mib, cache_mib, true) {
+                    return Ok((s, dev, true, false));
+                }
+            }
+            let mut last_err = String::new();
+            for s in candidates {
+                match admit_layout_with_vision(host, ctx, s, resume, reserve_mib, cache_mib, false) {
+                    Ok(dev) => return Ok((s, dev, false, true)),
+                    Err(e) => last_err = e,
+                }
+            }
+            Err(last_err)
+        }
+    }
+}
+
 /// Apply the same allocation checks to the zero-config CLI and direct server starts.
 pub(super) fn preflight(root: &Path, args: &Args, host: &HostMemory) -> Result<Layout, String> {
-    let streams = args.int("streams").unwrap_or(1);
-    check_streams(streams)?;
+    let explicit_streams = args.int("streams");
+    if let Some(s) = explicit_streams {
+        check_streams(s)?;
+    }
     if args.int("short_streams").unwrap_or(0) != 0 || args.int("short_ctx").unwrap_or(0) != 0 || args.flag("serial") {
         return Err("NemoChonk requires equal batch slots. Do not use --serial or short slots.".into());
     }
@@ -367,7 +429,13 @@ pub(super) fn preflight(root: &Path, args: &Args, host: &HostMemory) -> Result<L
         }
         mode => mode,
     };
-    let (device, vision, vision_degraded) = admit_for_vision_mode(host, ctx, streams, resume, reserve, cache, mode)?;
+    let (streams, device, vision, vision_degraded) = match explicit_streams {
+        Some(s) => {
+            let (dev, vis, deg) = admit_for_vision_mode(host, ctx, s, resume, reserve, cache, mode)?;
+            (s, dev, vis, deg)
+        }
+        None => auto_fit_streams(host, ctx, resume, reserve, cache, mode)?,
+    };
     check_snapshot(root)?;
     Ok(Layout { ctx, streams, reserve, device, vision, vision_degraded })
 }
@@ -525,5 +593,46 @@ mod tests {
 
         // 17 streams is rejected cleanly.
         assert!(unified_kv_pool_pages(&host_128, MAX_CONTEXT, 17, true, 4096, DEFAULT_CACHE_MIB, mode_text).is_err());
+    }
+
+    #[test]
+    fn default_streams_auto_fit_across_64g_96g_128g_uma_hosts() {
+        // 128 GB UMA host -> defaults to 8 streams with vision ON!
+        let h128 = host_gib(128, 120);
+        let (s128, _, v128, d128) =
+            auto_fit_streams(&h128, MAX_CONTEXT, true, 12288, DEFAULT_CACHE_MIB, VisionMode::Auto).unwrap();
+        assert_eq!(s128, 8);
+        assert!(v128 && !d128);
+
+        // 96 GB UMA host -> defaults to 4 streams with vision ON!
+        let h96 = host_gib(96, 88);
+        let (s96, _, v96, d96) =
+            auto_fit_streams(&h96, MAX_CONTEXT, true, 8192, DEFAULT_CACHE_MIB, VisionMode::Auto).unwrap();
+        assert_eq!(s96, 4);
+        assert!(v96 && !d96);
+
+        // Tight 96 GB host (63 GiB free) -> drops vision cleanly and fits multi-stream text-only!
+        let tight = host_gib(96, 63);
+        let (st, _, vt, dt) =
+            auto_fit_streams(&tight, MAX_CONTEXT, false, 1024, DEFAULT_CACHE_MIB, VisionMode::Auto).unwrap();
+        assert!((1..=4).contains(&st));
+        assert!(!vt && dt);
+
+        // Ultra-tight 96 GB host (exact headroom for 1 stream text-only, < 2 streams) -> steps down cleanly to 1!
+        let probe = host_gib(96, 88);
+        let need_1 = admit_layout_for(&probe, 32768, 1, false, 1024, 0, AdmissionMode { exact: false, vision: false }).unwrap();
+        let avail_kb_for_1 = (need_1 + 1024 * MIB + 64 * MIB).div_ceil(1024);
+        let mut ultra_tight = host_gib(96, 88);
+        ultra_tight.mem_available_kb = Some(avail_kb_for_1);
+        let (su, _, vu, du) =
+            auto_fit_streams(&ultra_tight, 32768, false, 1024, 0, VisionMode::Auto).unwrap();
+        assert_eq!(su, 1, "expected fallback to 1 stream when headroom only admits 1");
+        assert!(!vu && du);
+
+        // 64 GB small UMA host -> target is 2 streams (falls back cleanly to 1 if only 1 fits, or fails if < 1).
+        let h64 = host_gib(64, 62);
+        assert_eq!(default_streams_for_class(h64.class), 2);
+        let (s64, _, _, _) = auto_fit_streams(&h64, 32768, false, 1024, 0, VisionMode::Off).unwrap();
+        assert_eq!(s64, 2);
     }
 }

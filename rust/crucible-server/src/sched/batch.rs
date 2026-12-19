@@ -88,6 +88,19 @@ pub fn pass_row_cap(setting: &str, decoders: i64, slots: i64) -> i64 {
     PASS_ROWS
 }
 
+/// Mid-generation LIFO-paused request waiting to resume once KV pool pages free up.
+#[derive(Clone)]
+pub struct PausedJob {
+    pub job: Arc<SchedJob>,
+    pub original_prompt_len: i64,
+    pub original_max_tokens: i64,
+    pub generated_tokens: Vec<i64>,
+    pub paused_at: f64,
+    pub paused_count: u32,
+    pub paused_epoch: u64,
+    pub original_request_id: u64,
+}
+
 /// server/batch_backend.py: LiveRequest
 #[derive(Clone)]
 pub struct LiveRequest {
@@ -96,6 +109,13 @@ pub struct LiveRequest {
     pub generation: u64,
     pub ready: bool,
     pub count: i64,
+    pub already_emitted: i64,
+    pub original_prompt_len: i64,
+    pub resumed_prompt_len: Option<i64>,
+    pub resumed_max_tokens: Option<i64>,
+    pub generated_tokens: Vec<i64>,
+    pub paused_count: u32,
+    pub original_request_id: Option<u64>,
     pd_tail: Vec<i64>,
     pub paused_since: Option<f64>,
     pub admitted_at: f64,
@@ -112,12 +132,28 @@ pub struct LiveRequest {
 }
 
 impl LiveRequest {
+    pub fn effective_prompt_len(&self) -> i64 {
+        self.resumed_prompt_len.unwrap_or_else(|| self.job.ids_len())
+    }
+
+    pub fn effective_max_tokens(&self) -> i64 {
+        self.resumed_max_tokens.unwrap_or_else(|| self.job.max_tokens())
+    }
+
     pub fn new(job: Arc<SchedJob>) -> LiveRequest {
+        let prompt_len = job.ids_len();
         LiveRequest {
             job,
             generation: 0,
             ready: false,
             count: 0,
+            already_emitted: 0,
+            original_prompt_len: prompt_len,
+            resumed_prompt_len: None,
+            resumed_max_tokens: None,
+            generated_tokens: Vec::new(),
+            paused_count: 0,
+            original_request_id: None,
             pd_tail: Vec::new(),
             paused_since: None,
             admitted_at: 0.0,
@@ -216,6 +252,10 @@ pub struct Batch {
     pub link: Arc<dyn EngineLink>,
     pub active: IndexMap<u64, LiveRequest>,
     pub waiting: VecDeque<Arc<SchedJob>>,
+    pub paused: VecDeque<PausedJob>,
+    pub completion_epoch: u64,
+    /// Temporary holder while resuming a paused job across `open_resumed` -> `run_command`.
+    pub(super) resuming_job: Option<PausedJob>,
     // These jobs stay in waiting, with pending-token reservations but no device lease.
     pd_retries: HashMap<usize, PdRetry>,
     // Only the scheduler grants permits. A cancelled worker holds its permit
@@ -257,6 +297,7 @@ pub struct Batch {
     pub stage_job: bool,
     pub stage_jobs: i64,
     pub ping_op: bool,
+    pub kv_pool_op: bool,
     pub ping_idle_seconds: f64,
     /// metrics.py: DECODE_LINE_SECONDS (a field, so a test can change it as the Python tests patch it)
     pub decode_line_seconds: f64,
@@ -298,6 +339,9 @@ impl Batch {
             link,
             active: IndexMap::new(),
             waiting: VecDeque::new(),
+            paused: VecDeque::new(),
+            completion_epoch: 0,
+            resuming_job: None,
             pd_retries: HashMap::new(),
             pd_workers: None,
             free_contexts: vec![],
@@ -333,6 +377,7 @@ impl Batch {
             stage_job: false,
             stage_jobs: 0,
             ping_op: ping,
+            kv_pool_op: false,
             ping_idle_seconds: PING_IDLE_SECONDS,
             decode_line_seconds: lines::DECODE_LINE_SECONDS,
             stage_min_tokens: STAGE_MIN_TOKENS,
@@ -605,6 +650,82 @@ impl Batch {
         Ok(())
     }
 
+    /// Non-blocking refresh of live unified KV pool telemetry (`kv_pool_status` batch-v1 op).
+    pub fn refresh_kv_pool(&mut self) -> SchedResult<()> {
+        if !self.kv_pool_op {
+            return Ok(());
+        }
+        self.link.send(r#"{"op":"kv_pool_status"}"#)?;
+        let mut snapshot: Option<Dict> = None;
+        loop {
+            let reply = self.next()?;
+            if !matches!(reply, Value::Dict(_)) {
+                return protocol("The engine returned a non-object kv_pool_status reply.");
+            }
+            match str_of(&reply, "event") {
+                Some("kv_pool") => {
+                    if let Some(Value::Dict(d)) = reply.get("data").cloned() {
+                        snapshot = Some(d);
+                    } else {
+                        return protocol("The engine returned an invalid kv_pool payload.");
+                    }
+                }
+                Some("batch_end") if str_of(&reply, "op") == Some("kv_pool_status") => break,
+                _ => return protocol("The engine returned an unexpected kv_pool_status reply."),
+            }
+        }
+        if let Some(mut snap) = snapshot {
+            // Merge Rust-side FIFO queue depth, LIFO-paused sessions, and active resume counts.
+            if let Some(Value::Dict(sessions)) = snap.get_mut("sessions") {
+                let paused_count = self.paused.len() as i64;
+                let fifo_depth = self.waiting.len() as i64;
+                sessions.insert("paused_count".into(), Value::Int(paused_count));
+                sessions.insert("fifo_queue_depth".into(), Value::Int(fifo_depth));
+                let mono = self.mono();
+                if let Some(Value::List(items)) = sessions.get_mut("items") {
+                    // Patch active session paused_count & prompt/generated totals when resumed.
+                    for item in items.iter_mut() {
+                        if let Value::Dict(d) = item {
+                            let id_num = d
+                                .get("id")
+                                .and_then(Value::as_str)
+                                .and_then(|s| s.strip_prefix("req-"))
+                                .and_then(|s| s.parse::<u64>().ok());
+                            if let Some(entry) = id_num.and_then(|id| self.active.get(&id)) {
+                                d.insert("paused_count".into(), Value::Int(i64::from(entry.paused_count)));
+                                if entry.already_emitted > 0 {
+                                    d.insert("prompt_tokens".into(), Value::Int(entry.original_prompt_len));
+                                    d.insert(
+                                        "generated_tokens".into(),
+                                        Value::Int(entry.already_emitted + entry.count),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    for pj in &self.paused {
+                        let wait_s = (mono - pj.paused_at).max(0.0);
+                        items.push(Value::Dict(crate::dict! {
+                            "id" => format!("req-{}", pj.original_request_id),
+                            "state" => "paused",
+                            "prompt_tokens" => pj.original_prompt_len,
+                            "generated_tokens" => pj.generated_tokens.len() as i64,
+                            "private_pages" => 0i64,
+                            "shared_prefix_pages" => 0i64,
+                            "spilled_pages" => 0i64,
+                            "age_s" => wait_s,
+                            "queue_wait_s" => wait_s,
+                            "paused_count" => i64::from(pj.paused_count),
+                        }));
+                    }
+                }
+            }
+            *lock(&self.shared.kv_pool_cache) = Some((self.mono(), snap));
+            self.shared.kv_pool_ready.set();
+        }
+        Ok(())
+    }
+
     /// server/batch_backend.py: _validate_event
     pub fn validate_event(
         &self,
@@ -638,7 +759,7 @@ impl Batch {
                 || (!seen.is_empty() && !["spec_step", "verify_step"].contains(&op))
                 || seen.len() >= SPEC_SPAN_MAX
                 || !token.is_some_and(|t| (0..self.model_vocab).contains(&t))
-                || entry.count + seen.len() as i64 >= entry.job.max_tokens()
+                || entry.count + seen.len() as i64 >= entry.effective_max_tokens()
                 || seen.last().is_some_and(|last| entry.job.is_stop(*last));
             if invalid {
                 return protocol("The engine returned an invalid batch token.");
@@ -648,10 +769,11 @@ impl Batch {
             let seen = tokens.get(&id).map_or(&[][..], Vec::as_slice);
             let stopped = seen.last().is_some_and(|last| entry.job.is_stop(*last));
             let done = entry.count + seen.len() as i64;
+            let pool_limit = is_true(event.get("pool_limit")) && !stopped && done <= entry.effective_max_tokens();
             let invalid = seen.is_empty()
-                || int_of(event.get("prompt_tokens")) != Some(entry.job.ids_len())
+                || int_of(event.get("prompt_tokens")) != Some(entry.effective_prompt_len())
                 || int_of(event.get("completion_tokens")) != Some(done)
-                || !(stopped || done == entry.job.max_tokens())
+                || !(stopped || done == entry.effective_max_tokens() || pool_limit)
                 || str_of(event, "finish_reason") != Some(if stopped { "stop" } else { "length" });
             if invalid {
                 return protocol("The engine returned an invalid batch completion.");
@@ -695,29 +817,47 @@ impl Batch {
         }
     }
 
+    /// Validate a mid-generation LIFO pause event (may target a peer active slot not in `selected`).
+    fn check_paused(&self, event: &Value, finished: &IndexSet<u64>) -> SchedResult<u64> {
+        match as_id(event.get("request_id")) {
+            Some(id)
+                if !finished.contains(&id)
+                    && self.active.get(&id).is_some_and(|e| {
+                        event.get("slot_generation").is_some_and(|g| py_eq(g, &id_value(e.generation)))
+                    }) =>
+            {
+                Ok(id)
+            }
+            _ => protocol("The engine returned an invalid pause event."),
+        }
+    }
+
     /// server/batch_backend.py: _check_complete
     fn check_complete(
         &self,
         op: &str,
         selected: &[u64],
         tokens: &IndexMap<u64, Vec<i64>>,
-        finished: &IndexSet<u64>,
-        dead: &IndexSet<u64>,
+        outcomes: [&IndexSet<u64>; 4],
     ) -> SchedResult<()> {
-        // validate_event and check_dead already rejected IDs outside selected.
+        let [finished, dead, paused, pool_limited] = outcomes;
+        // validate_event, check_dead, and check_paused already rejected invalid IDs.
         if (STEP_OPS.contains(&op) || op == "prefill_batch")
-            && selected.iter().any(|id| !tokens.contains_key(id) && !dead.contains(id))
+            && selected.iter().any(|id| !tokens.contains_key(id) && !dead.contains(id) && !paused.contains(id))
         {
             return protocol("The engine omitted a batch token.");
         }
         let mut terminal = 0;
         for (id, seen) in tokens {
-            if dead.contains(id) {
+            if dead.contains(id) || paused.contains(id) {
                 continue;
             }
             let entry = self.entry(*id)?;
             let last = seen.last().copied().unwrap_or(-1);
-            if entry.job.is_stop(last) || entry.count + seen.len() as i64 == entry.job.max_tokens() {
+            if entry.job.is_stop(last)
+                || entry.count + seen.len() as i64 == entry.effective_max_tokens()
+                || pool_limited.contains(id)
+            {
                 if !finished.contains(id) {
                     return protocol("The engine omitted a required completion event.");
                 }
@@ -850,7 +990,7 @@ impl Batch {
                     );
                     entry.generation = as_id(event.get("slot_generation")).unwrap_or_default();
                     if let Some(cached) = int_of(event.get("cached_tokens")) {
-                        if (0..=entry.job.ids_len()).contains(&cached) {
+                        if (0..=entry.effective_prompt_len()).contains(&cached) {
                             entry.job.turn_set("opened_cached", Value::Int(cached));
                             entry.prefilled = cached;
                             entry.restored = cached > 0;
@@ -867,22 +1007,52 @@ impl Batch {
                 "token" => {
                     entry.ready = true;
                     entry.count += 1;
-                    if self.shared.pd.is_some() {
-                        if let Some(token) = int_of(event.get("id")) {
+                    if let Some(token) = int_of(event.get("id")) {
+                        entry.generated_tokens.push(token);
+                        if self.shared.pd.is_some() {
                             entry.pd_tail.push(token);
                         }
                     }
                     if entry.last_step.is_none() {
                         entry.last_step = Some(mono);
                     }
-                    if entry.job.think_cap_value() == Some(entry.count) {
+                    if entry.job.think_cap_value() == Some(entry.already_emitted + entry.count) {
                         entry.capped_at = Some(mono);
                     }
                     let job = entry.job.clone();
-                    let total_tokens = (job.ids_len() + entry.count).max(0) as u64;
+                    let total_tokens = (entry.effective_prompt_len() + entry.count).max(0) as u64;
                     self.slot_lru.record_progress(id, total_tokens, mono);
                     let stamped = self.shared.stamp(&job, event);
                     self.deliver(&job, stamped)?;
+                }
+                "paused" => {
+                    // Mid-generation LIFO pause: keep the client SchedJob open (SSE keepalive continues)
+                    // and move this lease into `self.paused` for transparent FIFO resume with zero lost tokens.
+                    let entry =
+                        self.active.shift_remove(&id).ok_or_else(|| key_error("batch_backend.py: active.pop"))?;
+                    self.slot_lru.release_if_busy(id, SlotFinishReason::Cancelled, mono);
+                    self.free_contexts.push(entry.slot_context);
+                    self.kv_pool_blocked = true;
+                    let orig_max = entry.already_emitted + entry.effective_max_tokens();
+                    let orig_id = entry.original_request_id.unwrap_or(id);
+                    let pj = PausedJob {
+                        job: entry.job,
+                        original_prompt_len: entry.original_prompt_len,
+                        original_max_tokens: orig_max,
+                        generated_tokens: entry.generated_tokens,
+                        paused_at: mono,
+                        paused_count: entry.paused_count.saturating_add(1),
+                        paused_epoch: self.completion_epoch,
+                        original_request_id: orig_id,
+                    };
+                    // M4: Insert ascending by original_request_id to preserve strict arrival-order FIFO resume.
+                    let pos = self
+                        .paused
+                        .iter()
+                        .position(|existing| existing.original_request_id > pj.original_request_id)
+                        .unwrap_or(self.paused.len());
+                    self.paused.insert(pos, pj);
+                    self.sync_count();
                 }
                 "error" => {
                     let job = entry.job.clone();
@@ -898,10 +1068,17 @@ impl Batch {
                 _ => {
                     let job = entry.job.clone();
                     let slot_context = entry.slot_context;
-                    let total_tokens = (job.ids_len() + entry.count).max(0) as u64;
+                    let already_emitted = entry.already_emitted;
+                    let original_prompt_len = entry.original_prompt_len;
+                    let total_tokens = (entry.effective_prompt_len() + entry.count).max(0) as u64;
                     let Value::Dict(mut done) = event else {
                         return protocol("The engine returned a non-object batch event.");
                     };
+                    if already_emitted > 0 {
+                        let engine_comp = int_of(done.get("completion_tokens")).unwrap_or(entry.count);
+                        done.insert("prompt_tokens".into(), Value::Int(original_prompt_len));
+                        done.insert("completion_tokens".into(), Value::Int(already_emitted + engine_comp));
+                    }
                     if let Some(router) = &self.shared.pd {
                         router.remember(&job, &entry.pd_tail);
                     }
@@ -929,7 +1106,7 @@ impl Batch {
     /// server/batch_backend.py: _copied_rows
     fn copied_rows(&mut self, id: u64, restored: Option<&Value>, cursor: bool) -> SchedResult<i64> {
         let entry = self.entry_mut(id)?;
-        let rest = entry.job.ids_len() - entry.prefilled;
+        let rest = entry.effective_prompt_len() - entry.prefilled;
         match int_of(restored) {
             Some(r) if 0 < r && r <= rest && (cursor || r == rest) => {
                 entry.prefilled += r;
@@ -944,11 +1121,11 @@ impl Batch {
         let entry = self.entry(id)?;
         match int_of(cursor) {
             // An exact cache hit can emit the first token from saved logits without computing a row.
-            Some(c) if entry.restored && emitted && c == entry.prefilled && c == entry.job.ids_len() => {
+            Some(c) if entry.restored && emitted && c == entry.prefilled && c == entry.effective_prompt_len() => {
                 self.prefill_cursor = Some(c);
                 Ok(0)
             }
-            Some(c) if entry.prefilled < c && c <= entry.job.ids_len() => {
+            Some(c) if entry.prefilled < c && c <= entry.effective_prompt_len() => {
                 let rows = c - entry.prefilled;
                 self.prefill_cursor = Some(c);
                 Ok(rows)
@@ -1024,12 +1201,15 @@ impl Batch {
         }
         let mut events: Vec<Value> = vec![];
         let mut tokens: IndexMap<u64, Vec<i64>> = IndexMap::new();
-        let (mut finished, mut dead) = (IndexSet::new(), IndexSet::new());
+        let (mut finished, mut dead, mut paused, mut pool_limited, mut paused_ever) =
+            (IndexSet::new(), IndexSet::new(), IndexSet::new(), IndexSet::new(), IndexSet::new());
         let mut part: Vec<Value> = vec![];
         let mut part_tokens: IndexMap<u64, Vec<i64>> = IndexMap::new();
-        let (mut part_finished, mut part_dead) = (IndexSet::new(), IndexSet::new());
+        let (mut part_finished, mut part_dead, mut part_paused, mut part_pool_limited) =
+            (IndexSet::new(), IndexSet::new(), IndexSet::new(), IndexSet::new());
         let mut part_start = start;
         let mut opened = false;
+        let mut prefill_paused_in_part = false;
         let mut rejection: Option<Value> = None;
         let mut passes = 0;
         let (boundary, engine_s) = loop {
@@ -1055,7 +1235,12 @@ impl Batch {
                 if decoders.is_empty() || !events.is_empty() || str_of(&event, "op") != Some("verify_step") {
                     return protocol("The engine returned an unexpected decode pass boundary.");
                 }
-                self.check_complete("verify_step", &decoders, &part_tokens, &part_finished, &part_dead)?;
+                self.check_complete(
+                    "verify_step",
+                    &decoders,
+                    &part_tokens,
+                    [&part_finished, &part_dead, &part_paused, &part_pool_limited],
+                )?;
                 let stepped = self.count_rounds(&part_tokens, "verify_step", event.get("pass_rows"))?;
                 self.publish(part.drain(..), &part_finished, &part_dead)?;
                 self.decode_lines(&stepped, &part_finished, &part_dead);
@@ -1069,10 +1254,15 @@ impl Batch {
                         entry.stepped = true;
                     }
                 }
-                decoders.retain(|id| !part_finished.contains(id) && !part_dead.contains(id));
+                decoders.retain(|id| !part_finished.contains(id) && !part_dead.contains(id) && !part_paused.contains(id));
+                if request_id.is_some_and(|rid| part_paused.contains(&rid)) {
+                    prefill_paused_in_part = true;
+                }
                 part_tokens.clear();
                 part_finished.clear();
                 part_dead.clear();
+                part_paused.clear();
+                part_pool_limited.clear();
                 part_start = end;
                 passes += 1;
                 continue;
@@ -1081,8 +1271,33 @@ impl Batch {
                 return protocol("The engine returned output after a rejected open.");
             }
             let id = as_id(event.get("request_id"));
-            if id.is_some_and(|id| dead.contains(&id) || part_dead.contains(&id)) {
+            if id.is_some_and(|id| {
+                dead.contains(&id)
+                    || part_dead.contains(&id)
+                    || paused.contains(&id)
+                    || part_paused.contains(&id)
+                    || paused_ever.contains(&id)
+            }) {
                 return protocol("The engine returned output after a dead end.");
+            }
+            if kind == Some("paused") && ["step", "spec_step", "verify_step", "prefill"].contains(&op) {
+                // C1: During interleaved prefill, route any paused event before batch_part (including the
+                // prefilling request_id or a third peer outside `decoders`) into `part` / `part_paused`.
+                let in_part = op == "prefill" && !decoders.is_empty() && events.is_empty();
+                let paused_id = if in_part {
+                    self.check_paused(&event, &part_finished)?
+                } else {
+                    self.check_paused(&event, &finished)?
+                };
+                paused_ever.insert(paused_id);
+                if in_part {
+                    part_paused.insert(paused_id);
+                    part.push(event);
+                } else {
+                    paused.insert(paused_id);
+                    events.push(event);
+                }
+                continue;
             }
             if kind == Some("error") && Self::dead_end(&event, op) {
                 // A grammar with no legal token ends only its own request; the peers of the command go on.
@@ -1145,6 +1360,9 @@ impl Batch {
                 self.validate_event(&event, "verify_step", &decoders, &mut part_tokens)?;
                 if kind == Some("done") {
                     let id = id.unwrap_or_default();
+                    if is_true(event.get("pool_limit")) {
+                        part_pool_limited.insert(id);
+                    }
                     if !part_finished.insert(id) {
                         return protocol("The engine returned duplicate completion events.");
                     }
@@ -1159,8 +1377,14 @@ impl Batch {
                 }
                 opened = true;
             }
-            if kind == Some("done") && !finished.insert(id.unwrap_or_default()) {
-                return protocol("The engine returned duplicate completion events.");
+            if kind == Some("done") {
+                let did = id.unwrap_or_default();
+                if is_true(event.get("pool_limit")) {
+                    pool_limited.insert(did);
+                }
+                if !finished.insert(did) {
+                    return protocol("The engine returned duplicate completion events.");
+                }
             }
             events.push(event);
         };
@@ -1175,18 +1399,25 @@ impl Batch {
             let error = rejection.get("error").and_then(Value::as_str);
             if op == "open" && constraint::pending(error) {
                 let entry = self.active.shift_remove(&id).ok_or_else(|| key_error("batch_backend.py: active.pop"))?;
-                self.compile_pending(entry)?;
+                let resumed = self.resuming_job.take();
+                self.compile_pending(entry, resumed)?;
                 self.sync_count();
                 return Ok((start, end));
             }
             if op == "open" && error.is_some_and(|e| e.starts_with("kv_pool_busy:")) {
                 let entry = self.active.shift_remove(&id).ok_or_else(|| key_error("batch_backend.py: active.pop"))?;
                 self.free_contexts.push(entry.slot_context);
-                self.waiting.push_front(entry.job);
+                if let Some(mut pj) = self.resuming_job.take() {
+                    pj.paused_epoch = self.completion_epoch;
+                    self.paused.push_front(pj);
+                } else {
+                    self.waiting.push_front(entry.job);
+                }
                 self.kv_pool_blocked = true;
                 self.sync_count();
                 return Ok((start, end));
             }
+            self.resuming_job = None;
             let refused = if op == "open" { constraint::engine_refusal(error) } else { None };
             let status = constraint::refusal_status(error);
             let job = self.entry(id)?.job.clone();
@@ -1203,7 +1434,8 @@ impl Batch {
         if op == "open" && !opened {
             return protocol("The engine omitted a sequence lease.");
         }
-        self.check_complete(op, &selected, &tokens, &finished, &dead)?;
+        self.resuming_job = None;
+        self.check_complete(op, &selected, &tokens, [&finished, &dead, &paused, &pool_limited])?;
         let stepped = if STEP_OPS.contains(&op) {
             self.count_rounds(&tokens, op, boundary.get("pass_rows"))?
         } else {
@@ -1213,7 +1445,9 @@ impl Batch {
             return protocol("The engine returned output after cancellation.");
         }
         let mut rows = rows;
-        if op == "prefill" {
+        let prefill_was_paused =
+            op == "prefill" && (prefill_paused_in_part || request_id.is_some_and(|rid| paused.contains(&rid)));
+        if op == "prefill" && !prefill_was_paused {
             let id = request_id.ok_or_else(|| key_error("batch_backend.py: payload request_id"))?;
             self.prefill_copied = if boundary.get("restored").is_some() {
                 self.copied_rows(id, boundary.get("restored"), boundary.get("cursor").is_some())?
@@ -1227,7 +1461,7 @@ impl Batch {
             }
         }
         self.trace(start, end, op, sorted(selected.iter().copied()), rows, engine_s);
-        if op == "prefill" {
+        if op == "prefill" && !prefill_was_paused {
             let id = request_id.unwrap_or_default();
             let job = self.entry(id)?.job.clone();
             job.with_turn(|turn| {
@@ -1240,7 +1474,7 @@ impl Batch {
             for &id in &selected {
                 let (job, req_rows) = {
                     let entry = self.entry(id)?;
-                    (entry.job.clone(), (entry.job.ids_len() - entry.prefilled).max(0))
+                    (entry.job.clone(), (entry.effective_prompt_len() - entry.prefilled).max(0))
                 };
                 job.with_turn(|turn| {
                     lines::add_chunk(turn, start, end, Some(req_rows));
@@ -1262,6 +1496,7 @@ impl Batch {
         self.forget_job(&entry.job);
         self.free_contexts.push(entry.slot_context);
         self.kv_pool_blocked = false;
+        self.completion_epoch = self.completion_epoch.saturating_add(1);
         Ok(())
     }
 
@@ -1316,6 +1551,14 @@ impl Batch {
         // Cancelled turns behind a head that waits for its disk read leave here and give back their tokens.
         if self.sweep_cancelled() {
             return Ok(true);
+        }
+        // Resume LIFO-paused sessions ahead of brand-new waiting sessions as soon as pages free up.
+        if self.admit_paused()? {
+            return Ok(true);
+        }
+        if !self.paused.is_empty() {
+            // Strict FIFO anti-starvation: keep brand-new waiting jobs behind paused sessions until they resume.
+            return Ok(false);
         }
         if self.state_disk {
             self.stage_ahead()?;
@@ -1447,11 +1690,24 @@ impl Batch {
         Ok(false)
     }
 
-    /// server/batch_backend.py: _sweep_cancelled. Remove the cancelled waiting turns and give back their tokens.
+    /// server/batch_backend.py: _sweep_cancelled. Remove the cancelled waiting and paused turns and give back their tokens.
     pub fn sweep_cancelled(&mut self) -> bool {
+        let mut removed_any = false;
+        let mut kept_paused = VecDeque::with_capacity(self.paused.len());
+        while let Some(pj) = self.paused.pop_front() {
+            if pj.job.is_cancelled() {
+                self.forget_job(&pj.job);
+                self.kv_pool_blocked = false;
+                removed_any = true;
+            } else {
+                kept_paused.push_back(pj);
+            }
+        }
+        self.paused = kept_paused;
+
         let cancelled: Vec<Arc<SchedJob>> = self.waiting.iter().filter(|j| j.is_cancelled()).cloned().collect();
         if cancelled.is_empty() {
-            return false;
+            return removed_any;
         }
         self.waiting.retain(|j| !j.is_cancelled() || !cancelled.iter().any(|c| Arc::ptr_eq(c, j)));
         self.kv_pool_blocked = false;
@@ -1462,11 +1718,88 @@ impl Batch {
         true
     }
 
+    /// Re-admit the oldest LIFO-paused session as soon as an older session completes or the pool clears.
+    fn admit_paused(&mut self) -> SchedResult<bool> {
+        let Some(front) = self.paused.front() else {
+            return Ok(false);
+        };
+        if front.job.is_cancelled() {
+            let pj = self.paused.pop_front().expect("checked front");
+            self.forget_job(&pj.job);
+            self.kv_pool_blocked = false;
+            return Ok(true);
+        }
+        // Prevent thrash re-admission until at least one active session finishes/cancels or zero remain.
+        if !self.active.is_empty() && self.completion_epoch <= front.paused_epoch {
+            return Ok(false);
+        }
+        // Respect grammar compilation backoff if a resumed constrained job hit compile_pending (M1).
+        if self.compile_waits.get(&front.job.key()).is_some_and(|w| self.mono() < w.1) {
+            return Ok(false);
+        }
+        let need = front.original_prompt_len + front.original_max_tokens - 1;
+        let Some(slot_context) = self.slot_for_need(need) else {
+            return Ok(false);
+        };
+        let pj = self.paused.pop_front().expect("checked front");
+        let already = pj.generated_tokens.len() as i64;
+        let remaining = pj.original_max_tokens - already;
+        if remaining <= 0 {
+            let done = crate::dict! {
+                "event" => "done",
+                "finish_reason" => "length",
+                "prompt_tokens" => pj.original_prompt_len,
+                "completion_tokens" => already,
+                "slot_context" => slot_context,
+            };
+            let stamped = self.shared.stamp(&pj.job, Value::Dict(done));
+            self.deliver(&pj.job, stamped)?;
+            self.forget_job(&pj.job);
+            return Ok(true);
+        }
+        let resumed_payload = pj.job.payload.with_resumed_tokens(&pj.generated_tokens, remaining, pj.original_prompt_len);
+        self.open_resumed(pj, slot_context, resumed_payload)
+    }
+
+    fn open_resumed(&mut self, pj: PausedJob, slot_context: i64, resumed_payload: Payload) -> SchedResult<bool> {
+        if self.next_id >= 1u128 << 64 {
+            return protocol("The request ID limit was reached. Restart the worker.");
+        }
+        let id = self.next_id as u64;
+        self.next_id += 1;
+        let index = self.free_contexts.iter().position(|c| *c == slot_context).ok_or_else(|| SchedError::Other {
+            kind: "ValueError".into(),
+            at: "batch_backend.py: free_contexts.remove".into(),
+        })?;
+        self.free_contexts.remove(index);
+        let already = pj.generated_tokens.len() as i64;
+        let mut entry = LiveRequest::new(pj.job.clone());
+        entry.already_emitted = already;
+        entry.original_prompt_len = pj.original_prompt_len;
+        entry.resumed_prompt_len = Some(pj.original_prompt_len + already);
+        entry.resumed_max_tokens = Some(pj.original_max_tokens - already);
+        entry.generated_tokens = pj.generated_tokens.clone();
+        entry.paused_count = pj.paused_count;
+        entry.original_request_id = Some(pj.original_request_id);
+        entry.admitted_at = self.mono();
+        entry.slot_context = slot_context;
+        self.active.insert(id, entry);
+        self.resuming_job = Some(pj);
+        self.sync_count();
+        let mut payload = crate::dict! {"op" => "open", "request_id" => id_value(id)};
+        let prompt = resumed_payload.prompt.as_ref().filter(|_| self.command_stub.is_none());
+        if prompt.is_none() {
+            payload.insert("request".into(), Value::Dict((*resumed_payload).clone()));
+        }
+        self.run_command(payload, None, prompt)?;
+        Ok(!(self.kv_pool_blocked && !self.active.contains_key(&id)))
+    }
+
     /// server/batch_backend.py: _compile_pending. The engine refused the open because the grammar still compiles:
     /// the turn holds no slot meanwhile, goes back to the head of the line and opens again after
     /// COMPILE_POLL_SECONDS. Other turns may take the free slot. After COMPILE_WAIT_SECONDS it ends with
     /// COMPILE_TIMEOUT.
-    fn compile_pending(&mut self, entry: LiveRequest) -> SchedResult<()> {
+    fn compile_pending(&mut self, entry: LiveRequest, resumed: Option<PausedJob>) -> SchedResult<()> {
         let job = entry.job.clone();
         self.free_contexts.push(entry.slot_context);
         let now = self.mono();
@@ -1477,7 +1810,12 @@ impl Batch {
             return Ok(());
         }
         self.compile_waits.insert(job.key(), (first, now + constraint::COMPILE_POLL_SECONDS));
-        self.waiting.push_front(job);
+        if let Some(pj) = resumed {
+            // M1: Preserve paused resume state (already_emitted + generated_tokens) instead of downgrading to waiting.
+            self.paused.push_front(pj);
+        } else {
+            self.waiting.push_front(job);
+        }
         Ok(())
     }
 
@@ -2041,10 +2379,10 @@ impl Batch {
             .iter()
             .filter(|(_, entry)| !entry.ready && !entry.job.is_cancelled())
             .map(|(id, entry)| PendingPrefill {
-                continuation: entry.job.after.is_some(),
+                continuation: entry.job.after.is_some() || entry.already_emitted > 0,
                 ..PendingPrefill::new(
                     *id,
-                    entry.job.ids_len() - entry.prefilled + self.encoder_rows_of(entry),
+                    entry.effective_prompt_len() - entry.prefilled + self.encoder_rows_of(entry),
                     entry.admitted_at,
                 )
             })
@@ -2065,7 +2403,7 @@ impl Batch {
         // A terminal reply releases its job immediately. Only these scalars feed the rate estimate.
         let (total, prefilled, head, vision_slices) = {
             let entry = self.entry(id)?;
-            (entry.job.ids_len(), entry.prefilled, entry.restored, entry.vision_slices)
+            (entry.effective_prompt_len(), entry.prefilled, entry.restored, entry.vision_slices)
         };
         let mut rows = 0;
         if let Some(grid) = self.prefill_rows {
@@ -2123,16 +2461,16 @@ impl Batch {
         if let Some(entry) = self.active.get_mut(&id) {
             entry.prefilled += rows;
             entry.restored = false;
-            let (job, done) = (entry.job.clone(), entry.prefilled);
+            let (job, done, eff_total) = (entry.job.clone(), entry.prefilled, entry.effective_prompt_len());
             // Without an engine cursor, rows are scheduled prompt rows: a restored tail's head chunk runs fewer.
             let first_id = job.after.as_ref().map(|first| first.turn_get("request_id").unwrap_or(Value::Null));
-            let line = lines::prefill_line(&lock(&job.turn), done, job.ids_len(), end, first_id.as_ref());
+            let line = lines::prefill_line(&lock(&job.turn), done, eff_total, end, first_id.as_ref());
             self.emit(&line);
         }
         // The rate feeds aging deadlines for bulk chunks. A small head chunk, or a head chunk of unknown size,
         // would skew it (an 8-row head counted as 4096 rows reads as 40K tok/s).
         let small = rows <= SMALL_ROW_CHUNK && self.prefill_rows.is_some_and(|r| r != 0);
-        if rows > 0 && elapsed > 0.0 && !small && (measured || !head) {
+        if alive && rows > 0 && elapsed > 0.0 && !small && (measured || !head) {
             self.prefill_rate = 0.7 * self.prefill_rate + 0.3 * (rows as f64 / elapsed).max(1.0);
         }
         Ok(())
@@ -2179,6 +2517,7 @@ impl Batch {
             || entry.prefilled != 0
             || entry.restored
             || entry.vision_slices != 0
+            || entry.already_emitted > 0
             || entry.job.after.is_some()
             // BatchSession runs routed prompts and non-stock addons in individual passes.
             || entry.job.thinking_routes().is_some()
@@ -2190,7 +2529,7 @@ impl Batch {
         {
             return None;
         }
-        let rem = entry.job.ids_len() - entry.prefilled;
+        let rem = entry.effective_prompt_len() - entry.prefilled;
         (rem > SMALL_ROW_CHUNK && rem <= BURST_SHORT_ROWS).then_some(rem)
     }
 
@@ -2247,7 +2586,7 @@ impl Batch {
         let mut total_rows = 0i64;
         for &id in ids {
             let entry = self.entry(id)?;
-            let rows = (entry.job.ids_len() - entry.prefilled).max(0);
+            let rows = (entry.effective_prompt_len() - entry.prefilled).max(0);
             planned.push((id, rows));
             total_rows += rows;
         }
@@ -2274,9 +2613,9 @@ impl Batch {
             if let Some(entry) = self.active.get_mut(&id) {
                 entry.prefilled += rows;
                 entry.restored = false;
-                let (job, done) = (entry.job.clone(), entry.prefilled);
+                let (job, done, eff_total) = (entry.job.clone(), entry.prefilled, entry.effective_prompt_len());
                 let first_id = job.after.as_ref().map(|first| first.turn_get("request_id").unwrap_or(Value::Null));
-                let line = lines::prefill_line(&lock(&job.turn), done, job.ids_len(), end, first_id.as_ref());
+                let line = lines::prefill_line(&lock(&job.turn), done, eff_total, end, first_id.as_ref());
                 self.emit(&line);
             }
         }
@@ -2439,6 +2778,9 @@ impl Batch {
     /// One pass of the _work loop: cancellations, admissions, one scheduled command. True when it made progress.
     pub fn work_once(&mut self) -> SchedResult<bool> {
         self.apply_pending_slot_outcomes();
+        if self.kv_pool_op && self.shared.kv_pool_requested.swap(false, std::sync::atomic::Ordering::AcqRel) {
+            self.refresh_kv_pool()?;
+        }
         let mut progress = self.cancelled()?;
         self.capacity_commands()?;
         // Bound admissions per pass so a refusal stream cannot starve active decoders or shutdown.
@@ -2468,6 +2810,8 @@ impl Batch {
         let mut admission = lock(&self.shared.admission);
         self.active.clear();
         self.waiting.clear();
+        self.paused.clear();
+        self.resuming_job = None;
         self.pd_retries.clear();
         self.shared.jobs.drain();
         admission.pending = 0;

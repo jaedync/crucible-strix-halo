@@ -28,6 +28,30 @@ class Buffer {
     ptr_ = static_cast<uint8_t*>(::operator new(n, std::align_val_t{256}));
 #endif
   }
+  bool TryAllocate(size_t n) noexcept {
+    if (ptr_ || !n) return false;
+#ifdef __HIPCC__
+    const hipError_t err = hipMalloc(reinterpret_cast<void**>(&ptr_), n);
+    if (err != hipSuccess) {
+      ptr_ = nullptr;
+      (void)hipGetLastError();
+      return false;
+    }
+    return ptr_ != nullptr;
+#else
+    ptr_ = static_cast<uint8_t*>(::operator new(n, std::align_val_t{256}, std::nothrow));
+    return ptr_ != nullptr;
+#endif
+  }
+  void Reset() {
+    if (!ptr_) return;
+#ifdef __HIPCC__
+    HIP_OK(hipFree(ptr_));
+#else
+    ::operator delete(ptr_, std::align_val_t{256});
+#endif
+    ptr_ = nullptr;
+  }
   ~Buffer() {
     if (!ptr_) return;
 #ifdef __HIPCC__

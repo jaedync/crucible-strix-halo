@@ -3,6 +3,7 @@
 // runtime-identity scoping, and SHA-256 verification.
 #pragma once
 
+#include "batch_admission.h"
 #include "kv_page_pool.h"
 #include "sha256.h"
 #include "state_private_dir.h"
@@ -20,6 +21,7 @@
 #include <fcntl.h>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <limits>
 #include <list>
 #include <mutex>
@@ -33,6 +35,78 @@
 #include <vector>
 
 namespace crucible::nemochonk {
+
+struct HostPressureSample {
+  uint64_t host_available_bytes = 0;
+  std::optional<double> psi_some_avg10;
+  bool valid = false;
+};
+
+// Reads live host available memory (MemAvailable - CmaFree from /proc/meminfo) and optional
+// Linux PSI (/proc/pressure/memory some avg10) with a 0.5 s cache TTL and test override hook.
+class HostPressureReader {
+ public:
+  HostPressureSample Read() {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (override_.has_value()) return *override_;
+    const auto now = std::chrono::steady_clock::now();
+    if (has_sample_ && std::chrono::duration<double>(now - last_sample_).count() < 0.5) {
+      return last_;
+    }
+    last_sample_ = now;
+    has_sample_ = true;
+    last_ = probe_hook_ ? probe_hook_() : ProbeHost();
+    return last_;
+  }
+
+  void Invalidate() {
+    std::lock_guard<std::mutex> lock(mu_);
+    has_sample_ = false;
+  }
+
+  HostPressureSample ReadFresh() {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (override_.has_value()) return *override_;
+    last_sample_ = std::chrono::steady_clock::now();
+    has_sample_ = true;
+    last_ = probe_hook_ ? probe_hook_() : ProbeHost();
+    return last_;
+  }
+
+  void SetOverrideForTest(std::optional<HostPressureSample> sample) {
+    std::lock_guard<std::mutex> lock(mu_);
+    override_ = sample;
+  }
+
+  void SetProbeHookForTest(std::function<HostPressureSample()> hook) {
+    std::lock_guard<std::mutex> lock(mu_);
+    probe_hook_ = std::move(hook);
+    has_sample_ = false;
+  }
+
+  static HostPressureSample ProbeHost() {
+    HostPressureSample s;
+    if (const auto avail = crucible::AvailableHostMemory(); avail.has_value()) {
+      s.host_available_bytes = *avail;
+      s.valid = true;
+    }
+    std::ifstream psi("/proc/pressure/memory");
+    if (psi) {
+      std::ostringstream ss;
+      ss << psi.rdbuf();
+      s.psi_some_avg10 = crucible::ParsePsiSomeAvg10(ss.str());
+    }
+    return s;
+  }
+
+ private:
+  std::mutex mu_;
+  std::optional<HostPressureSample> override_;
+  std::function<HostPressureSample()> probe_hook_;
+  std::chrono::steady_clock::time_point last_sample_{};
+  bool has_sample_ = false;
+  HostPressureSample last_{};
+};
 
 // Reads live NVMe Sensor 2 temperature in Celsius from /sys/class/hwmon with a 0.5 s cache TTL.
 // Takes the maximum across all NVMe hwmon devices, preferring Sensor 2 per device and failing
@@ -325,6 +399,7 @@ class KvPageSpillStore {
     }
     std::memcpy(dst, buf.data() + kHeaderBytes, dst_bytes);
     TouchDiskEntry(name);
+    pages_reloaded_.fetch_add(1, std::memory_order_relaxed);
     return true;
   }
 
@@ -353,6 +428,30 @@ class KvPageSpillStore {
   size_t DiskFileCount() {
     std::lock_guard<std::mutex> lock(disk_mu_);
     return disk_map_.size();
+  }
+
+  uint64_t SpilledPagesOnDisk() {
+    std::lock_guard<std::mutex> lock(disk_mu_);
+    return spilled_kv_pages_;
+  }
+
+  uint64_t SpilledBytesOnDisk() {
+    std::lock_guard<std::mutex> lock(disk_mu_);
+    return spilled_kv_bytes_;
+  }
+
+  uint64_t PagesReloadedTotal() const noexcept {
+    return pages_reloaded_.load(std::memory_order_relaxed);
+  }
+
+  double WriteRateMbPerSec() {
+    std::lock_guard<std::mutex> lock(rate_mu_);
+    const auto now = std::chrono::steady_clock::now();
+    PruneWriteSamplesLocked(now);
+    if (recent_writes_.empty()) return 0.0;
+    uint64_t bytes = 0;
+    for (const auto& s : recent_writes_) bytes += s.bytes;
+    return double(bytes) / (10.0 * 1024.0 * 1024.0);
   }
 
  private:
@@ -481,6 +580,10 @@ class KvPageSpillStore {
       disk_lru_.push_back(DiskEntry{name, bytes});
       disk_map_[name] = std::prev(disk_lru_.end());
       disk_used_bytes_ += bytes;
+      if (name.ends_with(".kvp")) {
+        ++spilled_kv_pages_;
+        spilled_kv_bytes_ += bytes;
+      }
     }
     ::closedir(dir);
     EnforceDiskCapLocked(0);
@@ -493,6 +596,10 @@ class KvPageSpillStore {
       disk_lru_.pop_front();
       disk_map_.erase(victim.name);
       disk_used_bytes_ = disk_used_bytes_ >= victim.bytes ? disk_used_bytes_ - victim.bytes : 0;
+      if (victim.name.ends_with(".kvp")) {
+        if (spilled_kv_pages_ > 0) --spilled_kv_pages_;
+        spilled_kv_bytes_ = spilled_kv_bytes_ >= victim.bytes ? spilled_kv_bytes_ - victim.bytes : 0;
+      }
       ::unlinkat(dir_fd_.Get(), victim.name.c_str(), 0);
     }
   }
@@ -501,6 +608,10 @@ class KvPageSpillStore {
     std::lock_guard<std::mutex> lock(disk_mu_);
     if (auto it = disk_map_.find(name); it != disk_map_.end()) {
       disk_used_bytes_ = disk_used_bytes_ >= it->second->bytes ? disk_used_bytes_ - it->second->bytes : 0;
+      if (name.ends_with(".kvp")) {
+        if (spilled_kv_pages_ > 0) --spilled_kv_pages_;
+        spilled_kv_bytes_ = spilled_kv_bytes_ >= it->second->bytes ? spilled_kv_bytes_ - it->second->bytes : 0;
+      }
       disk_lru_.erase(it->second);
       disk_map_.erase(it);
     }
@@ -508,6 +619,10 @@ class KvPageSpillStore {
     disk_lru_.push_back(DiskEntry{name, bytes});
     disk_map_[name] = std::prev(disk_lru_.end());
     disk_used_bytes_ += bytes;
+    if (name.ends_with(".kvp")) {
+      ++spilled_kv_pages_;
+      spilled_kv_bytes_ += bytes;
+    }
   }
 
   void TouchDiskEntry(const std::string& name) {
@@ -521,6 +636,10 @@ class KvPageSpillStore {
     std::lock_guard<std::mutex> lock(disk_mu_);
     if (auto it = disk_map_.find(name); it != disk_map_.end()) {
       disk_used_bytes_ = disk_used_bytes_ >= it->second->bytes ? disk_used_bytes_ - it->second->bytes : 0;
+      if (name.ends_with(".kvp")) {
+        if (spilled_kv_pages_ > 0) --spilled_kv_pages_;
+        spilled_kv_bytes_ = spilled_kv_bytes_ >= it->second->bytes ? spilled_kv_bytes_ - it->second->bytes : 0;
+      }
       disk_lru_.erase(it->second);
       disk_map_.erase(it);
     }
@@ -614,6 +733,7 @@ class KvPageSpillStore {
         ok = WriteVerifiedFile(name, magic, job.key, job.payload.data(), job.payload.size());
         if (ok) {
           PersistDailyLedgerWrite(job.day_id, payload_bytes);
+          RecordWriteRateSample(payload_bytes);
         }
       } catch (...) {
         ok = false;
@@ -637,10 +757,33 @@ class KvPageSpillStore {
   uint64_t ledger_day_id_ = 0;
   uint64_t ledger_written_bytes_ = 0;
 
+  struct WriteRateSample {
+    std::chrono::steady_clock::time_point at;
+    uint64_t bytes = 0;
+  };
+  void PruneWriteSamplesLocked(std::chrono::steady_clock::time_point now) {
+    while (!recent_writes_.empty() &&
+           std::chrono::duration<double>(now - recent_writes_.front().at).count() > 10.0) {
+      recent_writes_.pop_front();
+    }
+  }
+  void RecordWriteRateSample(uint64_t bytes) {
+    std::lock_guard<std::mutex> lock(rate_mu_);
+    const auto now = std::chrono::steady_clock::now();
+    recent_writes_.push_back(WriteRateSample{now, bytes});
+    PruneWriteSamplesLocked(now);
+  }
+
   std::mutex disk_mu_;
   std::list<DiskEntry> disk_lru_;
   std::unordered_map<std::string, std::list<DiskEntry>::iterator> disk_map_;
   uint64_t disk_used_bytes_ = 0;
+  uint64_t spilled_kv_pages_ = 0;
+  uint64_t spilled_kv_bytes_ = 0;
+  std::atomic<uint64_t> pages_reloaded_{0};
+
+  std::mutex rate_mu_;
+  std::deque<WriteRateSample> recent_writes_;
 
   std::mutex mu_;
   std::condition_variable cv_;

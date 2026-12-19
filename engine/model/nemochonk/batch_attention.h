@@ -27,22 +27,23 @@ __device__ __forceinline__ void PackRow(CacheRow row, const float* key, const fl
   const int sp = row.pos + (Draft && row.page_ids ? 1 : 0);
   const int lp = sp >> 6, sl = sp & 63;
   const int phys_page = row.page_ids ? row.page_ids[lp] : lp;
-  const size_t phys_row = size_t(phys_page) * 64 + size_t(sl);
   if (wave<4) {
     if constexpr (Draft) {
-      auto& dest=static_cast<k::DsaDraftRow*>(row.kv)[phys_row];
+      auto& dest = *k::dsa_detail::resolve_seg_row(
+          static_cast<k::DsaDraftRow*>(row.kv), row.page_ids ? row.kv_segs : nullptr, phys_page, sl);
       for (int i=t;i<256;i+=128) {
         dest.kv[0][i]=k::format::Bfloat(key[r*256+i]);
         dest.kv[1][i]=k::format::Bfloat(value[r*256+i]);
       }
     } else {
-      auto& dest=static_cast<k::DsaKvRow*>(row.kv)[phys_row];
+      auto& dest = *k::dsa_detail::resolve_seg_row(
+          static_cast<k::DsaKvRow*>(row.kv), row.page_ids ? row.kv_segs : nullptr, phys_page, sl);
       const int offset=(wave&1)*128;
       float scale=pack_group((wave<2 ? key : value)+r*256+offset,(wave<2 ? dest.k : dest.v)+offset);
       if (!(t&31)) dest.scale[wave]=scale;
     }
   } else if (wave==4) {
-    auto& page=row.pages[phys_page];
+    auto& page = *k::dsa_detail::resolve_seg_page(row.pages, row.page_ids ? row.idx_segs : nullptr, phys_page);
     float scale=pack_group(index,page.k[sl]);
     if (!(t&31)) page.scale[sl]=scale;
   } else {

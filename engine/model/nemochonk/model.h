@@ -119,6 +119,16 @@ class Model {
     return std::string("nemochonk-kv-v2|draft=") + (draft ? "1" : "0");
   }
   virtual uint32_t ConfigureKvPool(uint32_t /*requested_pages*/, int /*slots*/, bool /*resume*/) { return 0; }
+  virtual uint32_t ConfigureDynamicKvPool(uint32_t pages_per_segment, uint32_t initial_segments,
+                                          uint32_t /*max_segments*/, int slots, bool resume) {
+    return ConfigureKvPool(pages_per_segment * initial_segments, slots, resume);
+  }
+  virtual void AllocateKvSegment(uint32_t /*seg_id*/) {}
+  virtual bool TryAllocateKvSegment(uint32_t seg_id) {
+    AllocateKvSegment(seg_id);
+    return true;
+  }
+  virtual void FreeKvSegment(uint32_t /*seg_id*/) {}
   virtual void BindSlotPages(int /*slot*/, std::span<const int32_t> /*page_ids*/) {}
   virtual void CopyPageRows(int32_t /*dst_page*/, int /*dst_slot*/, int32_t /*src_page*/, int /*src_slot*/,
                             int /*count*/, bool /*include_draft*/) {}

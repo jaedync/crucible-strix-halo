@@ -1211,6 +1211,279 @@ void TestDeferredCanonicalizationAndAuxiliarySpillBudget() {
   pool.CheckInvariants();
 }
 
+// 13. Phase 2C: Dynamic segment expand, shrink, active-page relocation, spill-while-retiring, and telemetry counts.
+void TestDynamicSegmentExpandShrinkAndRelocation() {
+  static_assert(kKvDefaultPagesPerSegment == 1024);
+  static_assert(kKvMaxSegments == 256);
+  static_assert(kNemoSegmentPayloadBytes == 421789696ULL);
+
+  // Start lean with 2 segments of 4 pages each (8 pages), max 5 segments (20 pages).
+  KvPagePoolConfig cfg;
+  cfg.pages_per_segment = 4;
+  cfg.min_segments = 2;
+  cfg.initial_segments = 2;
+  cfg.max_segments = 5;
+  cfg.spill.max_pending_pages = 8;
+  cfg.spill.max_pending_bytes = 8 * kNemoPageBudgetBytes;
+  cfg.spill.max_rate_bytes_per_sec = 100ULL << 20;
+  cfg.spill.burst_bytes = 100ULL << 20;
+  cfg.spill.daily_write_cap_bytes = 100ULL << 20;
+  cfg.spill.thermal_gate_enabled = true;
+  KvPagePool pool(cfg);
+  PoolClock clk{1.0, 20261218, 45.0};
+
+  CHECK(pool.TotalPages() == 8);
+  CHECK(pool.AllocatedSegments() == 2);
+  CHECK(pool.MinSegments() == 2);
+  CHECK(pool.MaxSegments() == 5);
+  CHECK(pool.CanExpandSegment());
+  CHECK(!pool.CanShrinkTailSegment());  // already at min_segments
+  pool.CheckInvariants();
+
+  // Fill segment 0 and 1 with seq 1 (6 pages) and seq 2 (2 pages).
+  auto p1 = MakeTokens(100, 6 * kKvPageTokens);
+  auto p2 = MakeTokens(2000, 2 * kKvPageTokens);
+  CHECK(pool.OpenSequence(1, kLocalTenant, p1, {}, clk, 1));
+  CHECK(pool.OpenSequence(2, kLocalTenant, p2, {}, clk, 2));
+  CHECK(pool.Counts().free_pages == 0);
+  CHECK(pool.Counts().active_unique_pages == 8);
+
+  // Expand to segment 2 (total 12 pages) and grow seq 2 by 4 pages into segment 2!
+  auto s2 = pool.ExpandSegment();
+  CHECK(s2.has_value() && *s2 == 2);
+  CHECK(pool.TotalPages() == 12);
+  CHECK(pool.AllocatedSegments() == 3);
+  CHECK(pool.Stats().segment_expands == 1);
+  auto extra2 = MakeTokens(4000, 4 * kKvPageTokens);
+  auto gr = pool.AppendTokens(2, extra2, clk);
+  CHECK(gr.status == GrowStatus::Ok);
+  CHECK(pool.Counts().active_unique_pages == 12);
+  // Cannot shrink while all 12 pages are active (need <= 8 active to drop 1 segment).
+  CHECK(!pool.CanShrinkTailSegment());
+  pool.CheckInvariants();
+
+  // Release seq 1 (6 pages in segments 0..1 become ColdCached). Now active_unique == 6 <= 8,
+  // while seq 2 holds active pages inside segment 2!
+  CHECK(pool.ReleaseSequence(1, /*keep_in_cache=*/true));
+  CHECK(pool.Counts().cold_cached_pages == 6);
+  CHECK(pool.Counts().active_unique_pages == 6);
+  CHECK(pool.CanShrinkTailSegment());
+
+  // Record seq 2's pages in segment 2 BEFORE shrink so we verify every one relocates out of seg 2.
+  std::vector<int32_t> before_ids;
+  {
+    auto view = pool.GetPageTableView(2);
+    before_ids.assign(view.page_ids, view.page_ids + view.num_pages);
+  }
+  int in_seg2 = 0;
+  for (int32_t pid : before_ids) {
+    if (pid >= 8) ++in_seg2;
+  }
+  CHECK(in_seg2 == 4);
+
+  // Step 1 of shrink: retire segment 2 -> evicts cold pages as needed and relocates all 4 active pages!
+  auto shrink = pool.BeginShrinkTailSegment(clk, /*allow_spill_cold=*/false);
+  CHECK(shrink.started);
+  CHECK(shrink.segment_id == 2);
+  CHECK(shrink.relocations.size() == 4);
+  CHECK(shrink.remapped_seq_ids.size() == 1 && shrink.remapped_seq_ids[0] == 2);
+  CHECK(shrink.ready_to_finalize);
+  // Every relocated destination must lie strictly in [0, 8), and seq 2's page table must have zero pages >= 8!
+  for (const auto& rel : shrink.relocations) {
+    CHECK(rel.src_page_id >= 8 && rel.src_page_id < 12);
+    CHECK(rel.dst_page_id >= 0 && rel.dst_page_id < 8);
+    CHECK(rel.rows == kKvPageTokens);
+  }
+  {
+    auto view = pool.GetPageTableView(2);
+    CHECK(view.num_pages == 6);
+    for (int i = 0; i < view.num_pages; ++i) {
+      CHECK(view.page_ids[i] >= 0 && view.page_ids[i] < 8);
+    }
+  }
+  // Pool invariants MUST hold even mid-retire before FinalizeShrinkTailSegment!
+  pool.CheckInvariants();
+
+  // Finalize shrink after simulated GPU copy + sync -> segment 2 is freed and total_pages drops back to 8!
+  CHECK(pool.FinalizeShrinkTailSegment(2));
+  CHECK(pool.AllocatedSegments() == 2);
+  CHECK(pool.TotalPages() == 8);
+  CHECK(pool.Stats().segment_shrinks == 1);
+  CHECK(pool.Stats().page_relocations == 4);
+  pool.CheckInvariants();
+
+  // Verify shared active pages + cold probation/protected breakdown telemetry.
+  CHECK(pool.ForkSequence(2, 3, 3));
+  CHECK(pool.ActiveSharedPageCount() == 6);
+  CHECK(pool.DedupSavedTokens() == 6 * kKvPageTokens);
+  auto br = pool.GetSequencePageBreakdown(2);
+  CHECK(br.shared_prefix_pages == 6 && br.private_pages == 0);
+  auto segs = pool.SegmentSnapshots();
+  CHECK(segs.size() == 2);
+  CHECK(segs[0].pages_total == 4 && segs[1].pages_total == 4);
+  CHECK(segs[0].pages_active + segs[1].pages_active == 6);
+  CHECK(segs[0].pages_cold + segs[1].pages_cold == 2);
+
+  // Test spill-while-retiring: expand to seg 2, put cold pages into seg 2, retire with allow_spill=true ->
+  // must stay Retiring (ready_to_finalize == false) until CompleteSpill finishes, then finalize cleanly!
+  auto s2b = pool.ExpandSegment();
+  CHECK(s2b.has_value() && *s2b == 2);
+  auto p4 = MakeTokens(9000, 4 * kKvPageTokens);
+  CHECK(pool.OpenSequence(4, kLocalTenant, p4, {}, clk, 4));
+  CHECK(pool.ReleaseSequence(4, /*keep_in_cache=*/true));
+  auto shrink_spill = pool.BeginShrinkTailSegment(clk, /*allow_spill_cold=*/true);
+  CHECK(shrink_spill.started && shrink_spill.segment_id == 2);
+  auto spilling_ids = pool.SpillingPageIds();
+  if (!spilling_ids.empty()) {
+    CHECK(!shrink_spill.ready_to_finalize);
+    CHECK(!pool.FinalizeShrinkTailSegment(2));  // MUST refuse while pages are still Spilling!
+    for (int32_t pid : spilling_ids) {
+      CHECK(pool.CompleteSpill(pid, true));
+    }
+  }
+  CHECK(pool.FinalizeShrinkTailSegment(2));
+  CHECK(pool.AllocatedSegments() == 2);
+  CHECK(pool.Stats().segment_shrinks == 2);
+  pool.CheckInvariants();
+
+  // Verify PSI /proc/pressure/memory parser (including L3 trailing garbage rejection).
+  const auto psi_ok = ParsePsiSomeAvg10(
+      "some avg10=12.34 avg60=5.67 avg300=1.23 total=987654\n"
+      "full avg10=0.50 avg60=0.10 avg300=0.00 total=12345\n");
+  CHECK(psi_ok.has_value() && std::abs(*psi_ok - 12.34) < 1e-6);
+  CHECK(ParsePsiSomeAvg10("some avg10=4.5").has_value());
+  CHECK(!ParsePsiSomeAvg10("").has_value());
+  CHECK(!ParsePsiSomeAvg10("full avg10=1.00\n").has_value());
+  CHECK(!ParsePsiSomeAvg10("some avg10=1.23xyz avg60=0.00\n").has_value());
+  CHECK(!ParsePsiSomeAvg10("some avg10=-1.0 avg60=0.00\n").has_value());
+  CHECK(!ParsePsiSomeAvg10("some avg10=nan avg60=0.00\n").has_value());
+}
+
+// 14. Randomized dynamic segment expand/shrink + relocation + LIFO preemption fuzzer (20,000 steps).
+void TestDynamicSegmentRandomizedFuzzer() {
+  std::mt19937_64 rng(0xD7A41C5E9ULL);
+  KvPagePoolConfig cfg;
+  cfg.pages_per_segment = 4;
+  cfg.min_segments = 2;
+  cfg.initial_segments = 2;
+  cfg.max_segments = 6;
+  cfg.max_active_sequences = 8;
+  cfg.spill.max_pending_pages = 4;
+  cfg.spill.max_pending_bytes = 4 * kNemoPageBudgetBytes;
+  cfg.spill.max_rate_bytes_per_sec = 50ULL << 20;
+  cfg.spill.burst_bytes = 4 * kNemoPageBudgetBytes;
+  cfg.spill.daily_write_cap_bytes = 50ULL << 20;
+  cfg.spill.thermal_gate_enabled = true;
+
+  KvPagePool pool(cfg);
+  FifoAdmissionController ctrl(pool);
+  std::vector<uint64_t> active_ids;
+  uint64_t next_id = 1;
+  uint64_t expands = 0, shrinks = 0, relocs = 0;
+
+  for (int step = 0; step < 20000; ++step) {
+    PoolClock clk{static_cast<double>(step) * 0.05, 20261218 + static_cast<uint64_t>(step / 5000),
+                  (step % 17 == 0) ? 74.5 : 46.0};
+    const uint32_t op = static_cast<uint32_t>(rng() % 100);
+    if (op < 12 && pool.CanExpandSegment()) {
+      auto seg = pool.ExpandSegment();
+      CHECK(seg.has_value());
+      ++expands;
+      ctrl.TryAdmitFront(clk);
+    } else if (op < 24) {
+      if (auto ret = pool.RetiringSegmentId(); ret.has_value()) {
+        if (pool.FinalizeShrinkTailSegment(*ret)) ++shrinks;
+      } else if (pool.CanShrinkTailSegment()) {
+        auto sr = pool.BeginShrinkTailSegment(clk, (rng() % 2) == 0);
+        if (sr.started) {
+          relocs += sr.relocations.size();
+          if (sr.ready_to_finalize && pool.FinalizeShrinkTailSegment(sr.segment_id)) ++shrinks;
+        }
+      }
+    } else if (op < 48) {
+      const size_t len = static_cast<size_t>(64 + (rng() % 320));
+      auto toks = MakeTokens(static_cast<int32_t>((rng() % 8) * 1000 + 1), len);
+      const uint64_t id = next_id++;
+      auto res = ctrl.Submit({id, kLocalTenant, std::move(toks), {}, 32}, clk);
+      if (res.status == AdmitStatus::Admitted) active_ids.push_back(id);
+    } else if (op < 78 && !active_ids.empty()) {
+      const uint64_t id = active_ids[rng() % active_ids.size()];
+      if (pool.HasSequence(id)) {
+        auto add = MakeTokens(static_cast<int32_t>(rng() % 50000), 1 + static_cast<size_t>(rng() % 64));
+        auto gr = ctrl.AppendTokens(id, add, clk);
+        for (uint64_t p : gr.preempted_request_ids) {
+          std::erase(active_ids, p);
+        }
+      } else {
+        std::erase(active_ids, id);
+      }
+    } else if (op < 90 && !active_ids.empty()) {
+      // Complete oldest sequence first to punch holes in lower segments and exercise active-page relocation on shrink.
+      const size_t idx = (rng() % 4 != 0) ? 0 : (rng() % active_ids.size());
+      const uint64_t id = active_ids[idx];
+      active_ids.erase(active_ids.begin() + static_cast<std::ptrdiff_t>(idx));
+      auto admitted = ctrl.CompleteSequence(id, clk);
+      active_ids.insert(active_ids.end(), admitted.begin(), admitted.end());
+    } else {
+      auto sp = pool.SpillingPageIds();
+      if (!sp.empty()) {
+        auto admitted = ctrl.CompleteSpill(sp[rng() % sp.size()], (rng() % 4) != 0, clk);
+        active_ids.insert(active_ids.end(), admitted.begin(), admitted.end());
+      } else if (pool.ColdLeafCount() > 0) {
+        pool.EvictOneColdLeaf(clk, true);
+      }
+    }
+    if (step % 100 == 50 && pool.AllocatedSegments() < cfg.max_segments && pool.CanExpandSegment()) {
+      // Fill every free page in lower segments, expand tail segment, open seq in tail segment,
+      // complete the filler sequences to open room in lower segments, then shrink to force active relocation!
+      std::vector<uint64_t> fillers;
+      while (pool.AllocatableFreePages() >= 1 && pool.ActiveSequenceCount() < 12) {
+        auto tf = MakeTokens(static_cast<int32_t>(step * 17 + int(fillers.size()) * 997), kKvPageTokens);
+        const uint64_t fid = next_id++;
+        if (ctrl.Submit({fid, kLocalTenant, std::move(tf), {}, 8}, clk).status == AdmitStatus::Admitted) {
+          fillers.push_back(fid);
+          active_ids.push_back(fid);
+        } else {
+          break;
+        }
+      }
+      if (pool.CanExpandSegment() && pool.ExpandSegment().has_value()) {
+        ++expands;
+        auto t_burst = MakeTokens(static_cast<int32_t>(step * 31 + 11), 3 * kKvPageTokens);
+        const uint64_t bid = next_id++;
+        if (ctrl.Submit({bid, kLocalTenant, std::move(t_burst), {}, 32}, clk).status == AdmitStatus::Admitted) {
+          active_ids.push_back(bid);
+        }
+        for (uint64_t fid : fillers) {
+          std::erase(active_ids, fid);
+          auto adm = ctrl.CompleteSequence(fid, clk);
+          active_ids.insert(active_ids.end(), adm.begin(), adm.end());
+        }
+        if (pool.CanShrinkTailSegment()) {
+          auto sr = pool.BeginShrinkTailSegment(clk, false);
+          if (sr.started) {
+            relocs += sr.relocations.size();
+            if (sr.ready_to_finalize && pool.FinalizeShrinkTailSegment(sr.segment_id)) ++shrinks;
+          }
+        }
+      }
+    }
+    if (step % 50 == 0) ctrl.CheckInvariants();
+  }
+  // Drain remaining retiring segment & spills cleanly.
+  PoolClock end_clk{10000.0, 20261225, 45.0};
+  for (int32_t pid : pool.SpillingPageIds()) ctrl.CompleteSpill(pid, true, end_clk);
+  if (auto ret = pool.RetiringSegmentId(); ret.has_value()) {
+    CHECK(pool.FinalizeShrinkTailSegment(*ret));
+    ++shrinks;
+  }
+  ctrl.CheckInvariants();
+  std::printf("PASS dynamic segment fuzzer: 20,000 steps (expands=%llu shrinks=%llu relocs=%llu)\n",
+              static_cast<unsigned long long>(expands), static_cast<unsigned long long>(shrinks),
+              static_cast<unsigned long long>(relocs));
+  CHECK(expands > 50 && shrinks > 50 && relocs > 20);
+}
+
 }  // namespace
 
 int main() {
@@ -1226,6 +1499,8 @@ int main() {
   TestRandomizedStateMachineFuzzer();
   TestCowSameCallDedupClearsCowCopyAndReload();
   TestDeferredCanonicalizationAndAuxiliarySpillBudget();
-  std::printf("PASS kv_page_pool_test all 12 suites\n");
+  TestDynamicSegmentExpandShrinkAndRelocation();
+  TestDynamicSegmentRandomizedFuzzer();
+  std::printf("PASS kv_page_pool_test all 14 suites\n");
   return 0;
 }

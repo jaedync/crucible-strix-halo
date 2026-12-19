@@ -752,6 +752,9 @@ impl Backend for BackendRef {
     fn record_finish_outcome(&self, session_key: u64, finish_reason: &str) {
         self.0.record_finish_outcome(session_key, finish_reason);
     }
+    fn kv_pool_snapshot(&self) -> Option<crucible_chat::Dict> {
+        self.0.kv_pool_snapshot()
+    }
 }
 
 /// The watchdog's reads of a native backend and server.
@@ -1186,6 +1189,9 @@ mod tests {
             fn record_finish_outcome(&self, session_key: u64, finish_reason: &str) {
                 self.0.lock().unwrap().push((session_key, finish_reason.to_string()));
             }
+            fn kv_pool_snapshot(&self) -> Option<crucible_chat::Dict> {
+                Some(crate::dict! {"object" => "crucible.kv_pool", "supported" => true})
+            }
         }
         impl ServeBackend for OutcomeSpy {
             fn last_event_at(&self) -> f64 {
@@ -1221,5 +1227,7 @@ mod tests {
             *spy.0.lock().unwrap(),
             vec![(777, "tool_calls".to_string()), (777, "stop".to_string())]
         );
+        let snap = wrapped.kv_pool_snapshot().expect("BackendRef must forward kv_pool_snapshot");
+        assert_eq!(snap.get("object").and_then(Value::as_str), Some("crucible.kv_pool"));
     }
 }

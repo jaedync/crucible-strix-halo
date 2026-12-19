@@ -16,6 +16,10 @@ namespace crucible::nemochonk::kernels {
 
 inline constexpr int kDsaTopK = 2048;
 inline constexpr int kDsaContext = 1 << 20;
+inline constexpr int kDsaMaxSegments = 256;
+inline constexpr int kDsaSegmentTableSlots = kDsaMaxSegments + 1;  // Slot 256 holds private per-slot overflow pages.
+inline constexpr int kDsaSegShift = 10;                            // 1024 pages per segment (bitshift, zero udiv).
+inline constexpr int kDsaSegMask = (1 << kDsaSegShift) - 1;
 
 // All cache bytes encode finite E4M3FN (bias 7, maximum 448), not FNUZ.
 // Each scale is zero or a power of two in FP32. The decoded K/V times its scale must fit FP32.
@@ -47,6 +51,8 @@ struct DsaBatch {
   int context;  // 0..kDsaContext
   int first;    // First query position. Use -1 for an empty first prefix.
   const int32_t* page_ids = nullptr;
+  void* const* kv_segs = nullptr;
+  DsaIndexPage* const* idx_segs = nullptr;
 
   NEMO_DSA_HD constexpr int visible(int r) const {
     const int n = first + r + 1;
@@ -153,24 +159,46 @@ __device__ __forceinline__ float pack_group(const float* x, uint8_t* dst) {
   return s;
 }
 
+template <class T>
+__device__ __forceinline__ T* resolve_seg_row(T* flat, void* const* segs, int phys, int slot) {
+  return segs ? (static_cast<T*>(segs[phys >> kDsaSegShift]) + size_t(phys & kDsaSegMask) * 64 + size_t(slot))
+              : (flat + size_t(phys) * 64 + size_t(slot));
+}
+
+template <class T>
+__device__ __forceinline__ const T* resolve_seg_row_const(const T* flat, void* const* segs, int phys, int slot) {
+  return segs ? (static_cast<const T*>(segs[phys >> kDsaSegShift]) + size_t(phys & kDsaSegMask) * 64 + size_t(slot))
+              : (flat + size_t(phys) * 64 + size_t(slot));
+}
+
+__device__ __forceinline__ DsaIndexPage* resolve_seg_page(DsaIndexPage* flat, DsaIndexPage* const* segs, int phys) {
+  return segs ? (segs[phys >> kDsaSegShift] + size_t(phys & kDsaSegMask)) : (flat + size_t(phys));
+}
+
+__device__ __forceinline__ const DsaIndexPage* resolve_seg_page_const(const DsaIndexPage* flat,
+                                                                      DsaIndexPage* const* segs, int phys) {
+  return segs ? (segs[phys >> kDsaSegShift] + size_t(phys & kDsaSegMask)) : (flat + size_t(phys));
+}
+
 template <class = void>
 __global__ void __launch_bounds__(128) pack_kv(const float* __restrict__ k, const float* __restrict__ v,
                                                DsaKvRow* __restrict__ dst, const int32_t* __restrict__ page_ids = nullptr,
-                                               int first = 0) {
+                                               int first = 0, void* const* kv_segs = nullptr) {
   const int token = blockIdx.x, g = threadIdx.x >> 5;
   const int offset = (g & 1) * 128;
   const float* x = (g < 2 ? k : v) + token * 256 + offset;
   const int pos = first + token;
-  const size_t dst_idx = page_ids ? (size_t(page_ids[pos >> 6]) * 64 + (pos & 63)) : size_t(token);
-  const float s = pack_group(x, (g < 2 ? dst[dst_idx].k : dst[dst_idx].v) + offset);
-  if (!(threadIdx.x & 31)) dst[dst_idx].scale[g] = s;
+  DsaKvRow& row = page_ids ? *resolve_seg_row(dst, kv_segs, page_ids[pos >> 6], pos & 63) : dst[size_t(token)];
+  const float s = pack_group(x, (g < 2 ? row.k : row.v) + offset);
+  if (!(threadIdx.x & 31)) row.scale[g] = s;
 }
 
 template <class = void>
 __global__ void __launch_bounds__(160) pack_index(const float* __restrict__ q, const float* __restrict__ k,
                                                   const float* __restrict__ w, DsaIndexQuery* __restrict__ dst,
                                                   DsaIndexPage* __restrict__ cache, int first,
-                                                  const int32_t* __restrict__ page_ids = nullptr, int shift = 0) {
+                                                  const int32_t* __restrict__ page_ids = nullptr, int shift = 0,
+                                                  DsaIndexPage* const* idx_segs = nullptr) {
   const int t = blockIdx.x, h = threadIdx.x >> 5;
   if (h < 4) {
     if (!q) return;  // Teacher forcing only refreshes the keys.
@@ -180,7 +208,7 @@ __global__ void __launch_bounds__(160) pack_index(const float* __restrict__ q, c
     const int sp = first + t + (page_ids ? shift : 0);
     const int logical = sp >> 6;
     const int phys = page_ids ? page_ids[logical] : logical;
-    auto& page = cache[phys];
+    auto& page = page_ids ? *resolve_seg_page(cache, idx_segs, phys) : cache[phys];
     const int slot = sp & 63;
     const float s = pack_group(k + t * 128, page.k[slot]);
     if (!(threadIdx.x & 31)) page.scale[slot] = s;
@@ -212,23 +240,28 @@ __global__ void __launch_bounds__(128) index_scores(const DsaIndexQuery* __restr
   const int r = blockIdx.y, lane = threadIdx.x & 7;
   const int visible = batch.visible(r);
   const int32_t* pt = nullptr;
+  DsaIndexPage* const* idx_segs = nullptr;
   if constexpr (std::is_same_v<Batch, DsaBatch>) {
     pt = batch.page_ids;
+    idx_segs = batch.idx_segs;
   } else {
     // A shorter sibling may not even have a page at this index.
     if (blockIdx.x*64 >= unsigned(visible)) return;
     pages = batch.rows[r].pages;
     pt = batch.rows[r].page_ids;
+    idx_segs = batch.rows[r].idx_segs;
   }
   const bool shifted = DraftShift && (pt != nullptr);
   const int phys0 = pt ? __builtin_amdgcn_readfirstlane(pt[blockIdx.x]) : int(blockIdx.x);
   const bool has_next = shifted && (blockIdx.x * 64 + 63 < unsigned(visible));
   const int phys1 = has_next ? __builtin_amdgcn_readfirstlane(pt[blockIdx.x + 1]) : phys0;
+  const DsaIndexPage* pg0 = pt ? resolve_seg_page_const(pages, idx_segs, phys0) : (pages + size_t(phys0));
+  const DsaIndexPage* pg1 = pt ? resolve_seg_page_const(pages, idx_segs, phys1) : (pages + size_t(phys1));
   const auto& q = query[r];
   const auto resource = __builtin_amdgcn_make_buffer_rsrc(
-      const_cast<DsaIndexPage*>(pages + size_t(phys0)), short(0), sizeof(DsaIndexPage), 0x31004000);
+      const_cast<DsaIndexPage*>(pg0), short(0), sizeof(DsaIndexPage), 0x31004000);
   const auto resource1 = __builtin_amdgcn_make_buffer_rsrc(
-      const_cast<DsaIndexPage*>(pages + size_t(phys1)), short(0), sizeof(DsaIndexPage), 0x31004000);
+      const_cast<DsaIndexPage*>(pg1), short(0), sizeof(DsaIndexPage), 0x31004000);
   I32x4 qh[4][4];
 #pragma unroll
   for (int h = 0; h < 4; ++h) {
@@ -415,11 +448,14 @@ __global__ void __launch_bounds__(512) mqa(const float* __restrict__ query, cons
   const int split = blockIdx.x, r = blockIdx.y, h = r * 16 + head;
   const int visible = batch.visible(r);
   const int32_t* pt = nullptr;
+  void* const* kv_segs = nullptr;
   if constexpr (std::is_same_v<Batch, DsaBatch>) {
     pt = batch.page_ids;
+    kv_segs = batch.kv_segs;
   } else {
     cache = static_cast<const Row*>(batch.rows[r].kv);
     pt = batch.rows[r].page_ids;
+    kv_segs = batch.rows[r].kv_segs;
     batch.context = visible;
   }
   static_assert(std::is_same_v<Row,DsaKvRow> || std::is_same_v<Row,DsaDraftRow>);
@@ -433,7 +469,8 @@ __global__ void __launch_bounds__(512) mqa(const float* __restrict__ query, cons
   // The prefill planner emits a compact, causal prefix with padding only
   // at the end. The general control also accepts arbitrary holes and order.
   const int span = Prefill ? min(k,visible) : k;
-  int cached_lp = -1, cached_phys = 0;
+  int cached_lp = -1;
+  const Row* cached_page_ptr = nullptr;
   for (int base = split * 8; base < span; base += splits * 8) {
     const int pos = base + slot;
     const int id = pos < k ? (ids ? ids[r * k + pos] : pos) : -1;
@@ -442,17 +479,18 @@ __global__ void __launch_bounds__(512) mqa(const float* __restrict__ query, cons
     const Row* row_ptr = cache;
     if (valid) {
       const int uid = __builtin_amdgcn_readfirstlane(id);
-      size_t phys_row = size_t(uid);
       if (pt) {
         const int sp = uid + (kDraftShift ? 1 : 0);
         const int lp = sp >> 6;
         if (lp != cached_lp) {
           cached_lp = lp;
-          cached_phys = __builtin_amdgcn_readfirstlane(pt[lp]);
+          const int phys = __builtin_amdgcn_readfirstlane(pt[lp]);
+          cached_page_ptr = resolve_seg_row_const(cache, kv_segs, phys, 0);
         }
-        phys_row = size_t(cached_phys) * 64 + size_t(sp & 63);
+        row_ptr = cached_page_ptr + size_t(sp & 63);
+      } else {
+        row_ptr = cache + size_t(uid);
       }
-      row_ptr = cache + phys_row;
     }
     const auto resource = __builtin_amdgcn_make_buffer_rsrc(
         const_cast<Row*>(row_ptr), short(0), valid ? unsigned(sizeof(Row)) : 0u, 0x31004000);
@@ -613,8 +651,10 @@ static __global__ void PackIndexPanels(const DsaIndexQuery* query, const DsaInde
   if (key) {
     const int p = tile * 16 + i;
     if (p < batch.context) {
-      const int phys = batch.page_ids ? batch.page_ids[p >> 6] : (p >> 6);
-      __builtin_memcpy(&raw, pages[phys].k[p & 63] + 16 * j, 16);
+      const DsaIndexPage* pg = batch.page_ids
+          ? resolve_seg_page_const(pages, batch.idx_segs, batch.page_ids[p >> 6])
+          : (pages + size_t(p >> 6));
+      __builtin_memcpy(&raw, pg->k[p & 63] + 16 * j, 16);
     }
   } else {
     // WMMA gives alternating rows to the two half waves. Interleave two
@@ -667,7 +707,10 @@ static __global__ void __launch_bounds__(256)
   }
   if (p >= batch.context) return;
   const int phys_page = batch.page_ids ? __builtin_amdgcn_readfirstlane(batch.page_ids[(tile * 16) >> 6]) : ((tile * 16) >> 6);
-  const float page_scale = pages[phys_page].scale[p & 63];
+  const DsaIndexPage* pg = batch.page_ids
+      ? resolve_seg_page_const(pages, batch.idx_segs, phys_page)
+      : (pages + size_t(phys_page));
+  const float page_scale = pg->scale[p & 63];
 #pragma unroll
   for (int t = 0; t < kQueryTiles; ++t) {
 #pragma unroll
@@ -697,12 +740,13 @@ struct alignas(32) Decoded {
   uint16_t value[256];
 };
 static __global__ void DecodeKV(const DsaKvRow* rows, Decoded* decoded, int count,
-                                const int32_t* page_ids = nullptr) {
+                                const int32_t* page_ids = nullptr, void* const* kv_segs = nullptr) {
   int row = blockIdx.x * 4 + threadIdx.x / 64, j = threadIdx.x % 64;
   if (row >= count) return;
-  const size_t src = page_ids ? (size_t(page_ids[row >> 6]) * 64 + size_t(row & 63)) : size_t(row);
-  auto key = unpack4(reinterpret_cast<const unsigned*>(rows[src].k)[j], rows[src].scale[j / 32]);
-  auto value = unpack4(reinterpret_cast<const unsigned*>(rows[src].v)[j], rows[src].scale[2 + j / 32]);
+  const DsaKvRow& src = page_ids ? *resolve_seg_row_const(rows, kv_segs, page_ids[row >> 6], row & 63)
+                                 : rows[size_t(row)];
+  auto key = unpack4(reinterpret_cast<const unsigned*>(src.k)[j], src.scale[j / 32]);
+  auto value = unpack4(reinterpret_cast<const unsigned*>(src.v)[j], src.scale[2 + j / 32]);
 #pragma unroll
   for (int i = 0; i < 4; ++i) {
     reinterpret_cast<short*>(decoded[row].key)[4 * j + i] = format::Bfloat(key[i]);
@@ -834,7 +878,7 @@ inline hipError_t launch_dsa_panel_scores(const DsaIndexQuery* query, const DsaI
                                           bool pack_keys, hipStream_t stream) {
   if (!batch.valid()) return hipErrorInvalidValue;
   if (!batch.queries || !batch.context) return hipSuccess;
-  if (!query || !pages || !scores || !panels) return hipErrorInvalidValue;
+  if (!query || (!pages && !batch.idx_segs) || !scores || !panels) return hipErrorInvalidValue;
   const int keys = (batch.context + 15) / 16, queries = (batch.queries + 3) / 4;
   const int count = pack_keys ? keys : 0;
   dsa_detail::PackIndexPanels<<<count + queries, 128, 0, stream>>>(
@@ -866,11 +910,12 @@ inline hipError_t launch_dsa_panel(const float* q, const dsa_detail::Decoded* ro
 // Decoding would overflow FP32 even for finite BF16 input.
 // K and V are [count][256] FP32, usually BF16 projection results widened to FP32.
 inline hipError_t launch_dsa_pack_kv(const float* k, const float* v, DsaKvRow* dst, int count,
-                                     hipStream_t stream, const int32_t* page_ids = nullptr, int first = 0) {
+                                     hipStream_t stream, const int32_t* page_ids = nullptr, int first = 0,
+                                     void* const* kv_segs = nullptr) {
   if (count < 0 || count > kDsaContext) return hipErrorInvalidValue;
   if (!count) return hipSuccess;
-  if (!k || !v || !dst) return hipErrorInvalidValue;
-  dsa_detail::pack_kv<><<<count, 128, 0, stream>>>(k, v, dst, page_ids, first);
+  if (!k || !v || (!dst && !kv_segs)) return hipErrorInvalidValue;
+  dsa_detail::pack_kv<><<<count, 128, 0, stream>>>(k, v, dst, page_ids, first, kv_segs);
   return hipGetLastError();
 }
 
@@ -879,11 +924,12 @@ inline hipError_t launch_dsa_pack_kv(const float* k, const float* v, DsaKvRow* d
 // No RoPE, SSMax or sigmoid. Write dst[0:count] and cache positions [first, first+count).
 inline hipError_t launch_dsa_pack_index(const float* q, const float* k, const float* w,
                                         DsaIndexQuery* dst, DsaIndexPage* cache, int count, int first,
-                                        hipStream_t stream, const int32_t* page_ids = nullptr, int shift = 0) {
+                                        hipStream_t stream, const int32_t* page_ids = nullptr, int shift = 0,
+                                        DsaIndexPage* const* idx_segs = nullptr) {
   if (count < 0 || count > kDsaContext || first < 0 || first > kDsaContext - count) return hipErrorInvalidValue;
   if (!count) return hipSuccess;
-  if (!q || !k || !w || !dst || !cache) return hipErrorInvalidValue;
-  dsa_detail::pack_index<><<<count, 160, 0, stream>>>(q, k, w, dst, cache, first, page_ids, shift);
+  if (!q || !k || !w || !dst || (!cache && !idx_segs)) return hipErrorInvalidValue;
+  dsa_detail::pack_index<><<<count, 160, 0, stream>>>(q, k, w, dst, cache, first, page_ids, shift, idx_segs);
   return hipGetLastError();
 }
 
@@ -895,7 +941,7 @@ inline hipError_t launch_dsa_index_scores(const DsaIndexQuery* query, const DsaI
   static_assert(CacheHint == 6 || CacheHint == 0);
   if (!batch.valid()) return hipErrorInvalidValue;
   if (!batch.queries || !batch.context) return hipSuccess;
-  if (!query || !pages || !scores) return hipErrorInvalidValue;
+  if (!query || (!pages && !batch.idx_segs) || !scores) return hipErrorInvalidValue;
   const dim3 grid((batch.context + 63) / 64, batch.queries);
   dsa_detail::index_scores<CacheHint, DsaBatch, DraftShift><<<grid, 128, 0, stream>>>(query, pages, scores, batch);
   return hipGetLastError();
@@ -924,7 +970,7 @@ inline hipError_t launch_dsa_mqa(const float* query, const Row* cache, const int
                                  void* workspace, size_t bytes, hipStream_t stream) {
   if (!batch.valid() || k < 0 || k > kDsaTopK || splits < 1 || splits > 128) return hipErrorInvalidValue;
   if (!batch.queries) return hipSuccess;
-  if (!query || !out || (batch.context && !cache) || (k && !ids)) return hipErrorInvalidValue;
+  if (!query || !out || (batch.context && !cache && !batch.kv_segs) || (k && !ids)) return hipErrorInvalidValue;
   if (splits > 1 && (!workspace || (reinterpret_cast<uintptr_t>(workspace) & 15u) ||
                      bytes < dsa_workspace_bytes(batch.queries, splits))) return hipErrorInvalidValue;
   auto* partials = static_cast<dsa_detail::Partial*>(workspace);
