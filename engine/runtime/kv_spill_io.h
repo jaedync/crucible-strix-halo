@@ -345,19 +345,34 @@ class KvPageSpillStore {
   }
 
   // Enqueues an async write of `payload` (copied on host) for `page_id` and `key`.
-  void EnqueueSpill(int32_t page_id, const PageKey& key, std::vector<uint8_t> payload, uint64_t day_id = 0) {
+  void EnqueueSpill(int32_t page_id, const PageKey& key, std::vector<uint8_t> payload, uint64_t day_id = 0,
+                    bool is_protected = false) {
     {
       std::lock_guard<std::mutex> lock(mu_);
-      queue_.push_back(SpillJob{page_id, /*is_gdp=*/false, SpillTicket{}, day_id, key, std::move(payload)});
+      queue_.push_back(
+          SpillJob{page_id, /*is_gdp=*/false, is_protected, SpillTicket{}, day_id, key, std::move(payload)});
+    }
+    cv_.notify_one();
+  }
+
+  // Enqueues an async write-through of a RAM-resident KV page charged through SpillBudget's auxiliary write path.
+  void EnqueueWriteThrough(const PageKey& key, std::vector<uint8_t> payload, SpillTicket aux_ticket,
+                           uint64_t day_id = 0, bool is_protected = true) {
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      queue_.push_back(
+          SpillJob{kInvalidPageId, /*is_gdp=*/false, is_protected, aux_ticket, day_id, key, std::move(payload)});
     }
     cv_.notify_one();
   }
 
   // Enqueues an async O(1) GDP checkpoint write charged through SpillBudget's auxiliary write path.
-  void EnqueueGdpSpill(const PageKey& key, std::vector<uint8_t> payload, SpillTicket aux_ticket, uint64_t day_id = 0) {
+  void EnqueueGdpSpill(const PageKey& key, std::vector<uint8_t> payload, SpillTicket aux_ticket, uint64_t day_id = 0,
+                       bool is_protected = false) {
     {
       std::lock_guard<std::mutex> lock(mu_);
-      queue_.push_back(SpillJob{kInvalidPageId, /*is_gdp=*/true, aux_ticket, day_id, key, std::move(payload)});
+      queue_.push_back(
+          SpillJob{kInvalidPageId, /*is_gdp=*/true, is_protected, aux_ticket, day_id, key, std::move(payload)});
     }
     cv_.notify_one();
   }
@@ -440,6 +455,11 @@ class KvPageSpillStore {
     return spilled_kv_bytes_;
   }
 
+  uint64_t ProtectedBytesOnDisk() {
+    std::lock_guard<std::mutex> lock(disk_mu_);
+    return protected_used_bytes_;
+  }
+
   uint64_t PagesReloadedTotal() const noexcept {
     return pages_reloaded_.load(std::memory_order_relaxed);
   }
@@ -459,10 +479,12 @@ class KvPageSpillStore {
   static constexpr char kGdpMagic[8] = {'C', 'R', 'G', 'D', 'P', '0', '0', '2'};
   static constexpr size_t kHeaderBytes = 8 + 4 + 4 + 32 + 32 + 32 + 32;  // 144 bytes (includes runtime_identity)
   static constexpr size_t kDigestBytes = 32;
+  static constexpr uint32_t kFlagProtected = 1u;
 
   struct SpillJob {
     int32_t page_id = kInvalidPageId;
     bool is_gdp = false;
+    bool is_protected = false;
     SpillTicket aux_ticket{};
     uint64_t day_id = 0;
     PageKey key{};
@@ -577,8 +599,23 @@ class KvPageSpillStore {
         continue;
       }
       const uint64_t bytes = static_cast<uint64_t>(std::max<off_t>(0, st.st_size));
-      disk_lru_.push_back(DiskEntry{name, bytes});
-      disk_map_[name] = std::prev(disk_lru_.end());
+      bool is_protected = false;
+      const int fd = ::openat(dir_fd_.Get(), name.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+      if (fd >= 0) {
+        std::array<uint8_t, 16> prefix{};
+        if (ReadAll(fd, prefix.data(), prefix.size())) {
+          is_protected = (GetU32(prefix.data() + 12) & kFlagProtected) != 0;
+        }
+        ::close(fd);
+      }
+      if (is_protected) {
+        protected_lru_.push_back(DiskEntry{name, bytes});
+        disk_map_[name] = DiskMapEntry{std::prev(protected_lru_.end()), true};
+        protected_used_bytes_ += bytes;
+      } else {
+        probation_lru_.push_back(DiskEntry{name, bytes});
+        disk_map_[name] = DiskMapEntry{std::prev(probation_lru_.end()), false};
+      }
       disk_used_bytes_ += bytes;
       if (name.ends_with(".kvp")) {
         ++spilled_kv_pages_;
@@ -586,14 +623,35 @@ class KvPageSpillStore {
       }
     }
     ::closedir(dir);
+    DemoteProtectedToCapLocked();
     EnforceDiskCapLocked(0);
   }
 
+  uint64_t ProtectedCapBytes() const noexcept { return cfg_.max_disk_bytes / 2; }
+
+  void DemoteProtectedToCapLocked() {
+    const uint64_t cap = ProtectedCapBytes();
+    while (protected_used_bytes_ > cap && !protected_lru_.empty()) {
+      const DiskEntry demoted = protected_lru_.front();
+      protected_lru_.pop_front();
+      protected_used_bytes_ = protected_used_bytes_ >= demoted.bytes ? protected_used_bytes_ - demoted.bytes : 0;
+      probation_lru_.push_back(demoted);
+      disk_map_[demoted.name] = DiskMapEntry{std::prev(probation_lru_.end()), false};
+    }
+  }
+
   void EnforceDiskCapLocked(uint64_t incoming) {
-    while (!disk_lru_.empty() &&
+    while ((!probation_lru_.empty() || !protected_lru_.empty()) &&
            (cfg_.max_disk_bytes < incoming || disk_used_bytes_ > cfg_.max_disk_bytes - incoming)) {
-      const DiskEntry victim = disk_lru_.front();
-      disk_lru_.pop_front();
+      DiskEntry victim;
+      if (!probation_lru_.empty()) {
+        victim = probation_lru_.front();
+        probation_lru_.pop_front();
+      } else {
+        victim = protected_lru_.front();
+        protected_lru_.pop_front();
+        protected_used_bytes_ = protected_used_bytes_ >= victim.bytes ? protected_used_bytes_ - victim.bytes : 0;
+      }
       disk_map_.erase(victim.name);
       disk_used_bytes_ = disk_used_bytes_ >= victim.bytes ? disk_used_bytes_ - victim.bytes : 0;
       if (victim.name.ends_with(".kvp")) {
@@ -604,20 +662,33 @@ class KvPageSpillStore {
     }
   }
 
-  void RecordDiskEntry(const std::string& name, uint64_t bytes) {
+  void RecordDiskEntry(const std::string& name, uint64_t bytes, bool is_protected) {
     std::lock_guard<std::mutex> lock(disk_mu_);
     if (auto it = disk_map_.find(name); it != disk_map_.end()) {
-      disk_used_bytes_ = disk_used_bytes_ >= it->second->bytes ? disk_used_bytes_ - it->second->bytes : 0;
+      const uint64_t old_bytes = it->second.it->bytes;
+      disk_used_bytes_ = disk_used_bytes_ >= old_bytes ? disk_used_bytes_ - old_bytes : 0;
       if (name.ends_with(".kvp")) {
         if (spilled_kv_pages_ > 0) --spilled_kv_pages_;
-        spilled_kv_bytes_ = spilled_kv_bytes_ >= it->second->bytes ? spilled_kv_bytes_ - it->second->bytes : 0;
+        spilled_kv_bytes_ = spilled_kv_bytes_ >= old_bytes ? spilled_kv_bytes_ - old_bytes : 0;
       }
-      disk_lru_.erase(it->second);
+      if (it->second.is_protected) {
+        protected_used_bytes_ = protected_used_bytes_ >= old_bytes ? protected_used_bytes_ - old_bytes : 0;
+        protected_lru_.erase(it->second.it);
+      } else {
+        probation_lru_.erase(it->second.it);
+      }
       disk_map_.erase(it);
     }
     EnforceDiskCapLocked(bytes);
-    disk_lru_.push_back(DiskEntry{name, bytes});
-    disk_map_[name] = std::prev(disk_lru_.end());
+    if (is_protected) {
+      protected_lru_.push_back(DiskEntry{name, bytes});
+      disk_map_[name] = DiskMapEntry{std::prev(protected_lru_.end()), true};
+      protected_used_bytes_ += bytes;
+      DemoteProtectedToCapLocked();
+    } else {
+      probation_lru_.push_back(DiskEntry{name, bytes});
+      disk_map_[name] = DiskMapEntry{std::prev(probation_lru_.end()), false};
+    }
     disk_used_bytes_ += bytes;
     if (name.ends_with(".kvp")) {
       ++spilled_kv_pages_;
@@ -628,33 +699,48 @@ class KvPageSpillStore {
   void TouchDiskEntry(const std::string& name) {
     std::lock_guard<std::mutex> lock(disk_mu_);
     if (auto it = disk_map_.find(name); it != disk_map_.end()) {
-      disk_lru_.splice(disk_lru_.end(), disk_lru_, it->second);
+      if (it->second.is_protected) {
+        protected_lru_.splice(protected_lru_.end(), protected_lru_, it->second.it);
+      } else {
+        const DiskEntry promoted = *it->second.it;
+        probation_lru_.erase(it->second.it);
+        protected_lru_.push_back(promoted);
+        it->second = DiskMapEntry{std::prev(protected_lru_.end()), true};
+        protected_used_bytes_ += promoted.bytes;
+        DemoteProtectedToCapLocked();
+      }
     }
   }
 
   void RemoveDiskEntry(const std::string& name) {
     std::lock_guard<std::mutex> lock(disk_mu_);
     if (auto it = disk_map_.find(name); it != disk_map_.end()) {
-      disk_used_bytes_ = disk_used_bytes_ >= it->second->bytes ? disk_used_bytes_ - it->second->bytes : 0;
+      const uint64_t old_bytes = it->second.it->bytes;
+      disk_used_bytes_ = disk_used_bytes_ >= old_bytes ? disk_used_bytes_ - old_bytes : 0;
       if (name.ends_with(".kvp")) {
         if (spilled_kv_pages_ > 0) --spilled_kv_pages_;
-        spilled_kv_bytes_ = spilled_kv_bytes_ >= it->second->bytes ? spilled_kv_bytes_ - it->second->bytes : 0;
+        spilled_kv_bytes_ = spilled_kv_bytes_ >= old_bytes ? spilled_kv_bytes_ - old_bytes : 0;
       }
-      disk_lru_.erase(it->second);
+      if (it->second.is_protected) {
+        protected_used_bytes_ = protected_used_bytes_ >= old_bytes ? protected_used_bytes_ - old_bytes : 0;
+        protected_lru_.erase(it->second.it);
+      } else {
+        probation_lru_.erase(it->second.it);
+      }
       disk_map_.erase(it);
     }
     ::unlinkat(dir_fd_.Get(), name.c_str(), 0);
   }
 
   bool WriteVerifiedFile(const std::string& name, const char magic[8], const PageKey& key,
-                         const uint8_t* payload, size_t payload_bytes) {
+                         const uint8_t* payload, size_t payload_bytes, bool is_protected) {
     const uint64_t total_bytes = kHeaderBytes + payload_bytes + kDigestBytes;
     if (total_bytes > cfg_.max_disk_bytes || payload_bytes > std::numeric_limits<uint32_t>::max()) return false;
 
     std::array<uint8_t, kHeaderBytes> hdr{};
     std::memcpy(hdr.data(), magic, 8);
     PutU32(hdr.data() + 8, static_cast<uint32_t>(payload_bytes));
-    PutU32(hdr.data() + 12, 0u);
+    PutU32(hdr.data() + 12, is_protected ? kFlagProtected : 0u);
     std::memcpy(hdr.data() + 16, cfg_.runtime_identity.data(), 32);
     std::memcpy(hdr.data() + 48, key.tenant.data(), 32);
     std::memcpy(hdr.data() + 80, key.prefix_block_hash.data(), 32);
@@ -681,7 +767,7 @@ class KvPageSpillStore {
       ::unlinkat(dir_fd_.Get(), tmp_name.c_str(), 0);
       return false;
     }
-    RecordDiskEntry(name, total_bytes);
+    RecordDiskEntry(name, total_bytes, is_protected);
     return true;
   }
 
@@ -730,7 +816,7 @@ class KvPageSpillStore {
         const std::string ext = job.is_gdp ? ".gdp" : ".kvp";
         const char* magic = job.is_gdp ? kGdpMagic : kKvMagic;
         const std::string name = PageFileStem(job.key) + ext;
-        ok = WriteVerifiedFile(name, magic, job.key, job.payload.data(), job.payload.size());
+        ok = WriteVerifiedFile(name, magic, job.key, job.payload.data(), job.payload.size(), job.is_protected);
         if (ok) {
           PersistDailyLedgerWrite(job.day_id, payload_bytes);
           RecordWriteRateSample(payload_bytes);
@@ -774,10 +860,17 @@ class KvPageSpillStore {
     PruneWriteSamplesLocked(now);
   }
 
+  struct DiskMapEntry {
+    std::list<DiskEntry>::iterator it;
+    bool is_protected = false;
+  };
+
   std::mutex disk_mu_;
-  std::list<DiskEntry> disk_lru_;
-  std::unordered_map<std::string, std::list<DiskEntry>::iterator> disk_map_;
+  std::list<DiskEntry> probation_lru_;
+  std::list<DiskEntry> protected_lru_;
+  std::unordered_map<std::string, DiskMapEntry> disk_map_;
   uint64_t disk_used_bytes_ = 0;
+  uint64_t protected_used_bytes_ = 0;
   uint64_t spilled_kv_pages_ = 0;
   uint64_t spilled_kv_bytes_ = 0;
   std::atomic<uint64_t> pages_reloaded_{0};

@@ -1293,6 +1293,139 @@ void TestHR21MultiBucketVerifyLifoPauseAndLR21NonFinitePsi() {
   std::printf("PASS TestHR21MultiBucketVerifyLifoPauseAndLR21NonFinitePsi\n");
 }
 
+// 16. Eager async write-through for proven (shared-prefix) pages + 73.0 C thermal gate.
+void TestEagerWriteThroughSharedPrefixAndThermalGate() {
+  namespace fs = std::filesystem;
+  const fs::path tmp_dir = fs::temp_directory_path() / ("qwen4_wt_test_" + std::to_string(::getpid()));
+  fs::remove_all(tmp_dir);
+  fs::create_directories(tmp_dir);
+  ::chmod(tmp_dir.c_str(), 0700);
+  constexpr size_t kPageBytes = 64 * 128;
+  constexpr size_t kGdnBytes = 256;
+
+  MockQsaKvSlab slab(kPageBytes, kGdnBytes, 2);
+  QsaKvPoolOptions opts;
+  opts.max_slots = 2;
+  opts.pages_per_segment = 4;
+  opts.min_segments = 1;
+  opts.max_segments = 2;
+  opts.page_payload_bytes = kPageBytes;
+  opts.recurrent_checkpoint_bytes = kGdnBytes;
+  opts.state_dir = tmp_dir.string();
+  opts.state_disk_gib = 1;
+  opts.state_disk_write_gib_per_day = 10;
+  opts.runtime_identity_key = "qwen4-test-wt";
+
+  QsaUnifiedKvController ctrl(slab, opts);
+  ctrl.SetNvmeTempOverrideForTest(40.0);
+
+  const auto shared_prefix = MakeTokens(1000, 128);
+  // Request 1: cold probation pages -> NOT eagerly written through on release.
+  CHECK(ctrl.OpenRequest(1, 0, 1, kLocalTenant, shared_prefix, {}, "auto").ok);
+  const auto p1 = ctrl.SlotPages(0);
+  slab.StampPage(p1[0], 0x31);
+  slab.StampPage(p1[1], 0x32);
+  ctrl.CanonicalizeCompleted(0, 128);
+  ctrl.SaveRecurrentCheckpointAt(0, 128);
+  ctrl.ReleaseSlot(0, 128, /*keep_in_cache=*/true);
+  ctrl.SpillStore()->Flush();
+  CHECK(ctrl.SpillStore()->SpilledPagesOnDisk() == 0);
+  CHECK(ctrl.Pool().Counts().cold_cached_pages == 2);
+
+  // Request 2 hits shared_prefix -> promotes pages to proven -> eager async write-through on release
+  // WITHOUT calling FlushSpills() (so shared prefix survives SIGKILL while staying ColdCached in RAM).
+  auto req2 = shared_prefix;
+  req2.push_back(9999);
+  auto r2 = ctrl.OpenRequest(2, 0, 2, kLocalTenant, req2, {}, "auto");
+  CHECK(r2.ok && r2.matched_tokens == 128);
+  ctrl.ReleaseSlot(0, 128, /*keep_in_cache=*/true);
+  ctrl.SpillStore()->Flush();
+  CHECK(ctrl.SpillStore()->SpilledPagesOnDisk() == 2);
+  CHECK(ctrl.SpillStore()->ProtectedBytesOnDisk() > 0);
+  // Pages MUST remain ColdCached in RAM (write-through does not evict).
+  CHECK(ctrl.Pool().Counts().cold_cached_pages == 2);
+
+  // Thermal gate (>= 73.0 C) must block eager write-through for a new shared prefix.
+  ctrl.SetNvmeTempOverrideForTest(75.0);
+  const auto hot_prefix = MakeTokens(2000, 128);
+  CHECK(ctrl.OpenRequest(3, 0, 3, kLocalTenant, hot_prefix, {}, "auto").ok);
+  ctrl.CanonicalizeCompleted(0, 128);
+  ctrl.SaveRecurrentCheckpointAt(0, 128);
+  ctrl.ReleaseSlot(0, 128, /*keep_in_cache=*/true);
+  auto req4 = hot_prefix;
+  req4.push_back(8888);
+  CHECK(ctrl.OpenRequest(4, 0, 4, kLocalTenant, req4, {}, "auto").ok);
+  ctrl.ReleaseSlot(0, 128, /*keep_in_cache=*/true);
+  ctrl.SpillStore()->Flush();
+  CHECK(ctrl.SpillStore()->SpilledPagesOnDisk() == 2);  // Blocked by 73.0 C thermal gate.
+
+  fs::remove_all(tmp_dir);
+  std::printf("PASS TestEagerWriteThroughSharedPrefixAndThermalGate\n");
+}
+
+// 17. Bounded protected class in KvPageSpillStore::EnforceDiskCapLocked + restart flag persistence.
+void TestBoundedProtectedDiskCapAndRestartPersistence() {
+  namespace fs = std::filesystem;
+  const fs::path tmp_dir = fs::temp_directory_path() / ("qwen4_prot_cap_test_" + std::to_string(::getpid()));
+  fs::remove_all(tmp_dir);
+  fs::create_directories(tmp_dir);
+  ::chmod(tmp_dir.c_str(), 0700);
+  constexpr size_t kPayloadBytes = 4096;
+  constexpr size_t kFileBytes = 144 + kPayloadBytes + 32;  // Header + payload + digest.
+
+  crucible::nemochonk::SpillStoreConfig scfg;
+  scfg.state_dir = tmp_dir.string();
+  scfg.max_disk_bytes = 4 * kFileBytes;  // Fits 4 files total; protected cap = 2 files (50%).
+  scfg.page_payload_bytes = kPayloadBytes;
+  scfg.runtime_identity = crucible::nemochonk::KvPageSpillStore::ComputeRuntimeIdentity("prot-cap-test");
+
+  auto make_key = [](uint8_t tag) {
+    crucible::PageKey k{};
+    k.prefix_block_hash[0] = tag;
+    return k;
+  };
+  const std::vector<uint8_t> payload(kPayloadBytes, 0xAB);
+
+  {
+    crucible::nemochonk::KvPageSpillStore store(scfg);
+    // Write 2 protected pages (fills 50% protected cap).
+    store.EnqueueSpill(0, make_key(1), payload, 1, /*is_protected=*/true);
+    store.EnqueueSpill(1, make_key(2), payload, 1, /*is_protected=*/true);
+    store.Flush();
+    CHECK(store.HasPage(make_key(1)) && store.HasPage(make_key(2)));
+
+    // Burst 6 probation pages -> MUST evict only probation pages; protected keys 1 and 2 MUST survive.
+    for (uint8_t i = 10; i < 16; ++i) {
+      store.EnqueueSpill(i, make_key(i), payload, 1, /*is_protected=*/false);
+    }
+    store.Flush();
+    CHECK(store.HasPage(make_key(1)) && store.HasPage(make_key(2)));
+    CHECK(store.SpilledPagesOnDisk() <= 4);
+  }
+
+  // Reopen store (simulating restart) -> kFlagProtected must persist across ScanExistingFiles.
+  {
+    crucible::nemochonk::KvPageSpillStore store(scfg);
+    CHECK(store.HasPage(make_key(1)) && store.HasPage(make_key(2)));
+    for (uint8_t i = 20; i < 26; ++i) {
+      store.EnqueueSpill(i, make_key(i), payload, 1, /*is_protected=*/false);
+    }
+    store.Flush();
+    CHECK(store.HasPage(make_key(1)) && store.HasPage(make_key(2)));
+
+    // Writing 4 NEW protected pages must demote stale protected keys 1 and 2 so they age out cleanly.
+    for (uint8_t i = 30; i < 34; ++i) {
+      store.EnqueueSpill(i, make_key(i), payload, 1, /*is_protected=*/true);
+    }
+    store.Flush();
+    CHECK(!store.HasPage(make_key(1)) && !store.HasPage(make_key(2)));
+    CHECK(store.HasPage(make_key(32)) && store.HasPage(make_key(33)));
+  }
+
+  fs::remove_all(tmp_dir);
+  std::printf("PASS TestBoundedProtectedDiskCapAndRestartPersistence\n");
+}
+
 }  // namespace
 
 int main() {
@@ -1311,6 +1444,8 @@ int main() {
   TestH3OpenThrowRollsBackKvPoolSlot();
   TestM2M3L1L3RefreshCeilingLruAndNullPsi();
   TestHR21MultiBucketVerifyLifoPauseAndLR21NonFinitePsi();
-  std::printf("ALL qwen4_unified_kv_test PASSED (15/15)\n");
+  TestEagerWriteThroughSharedPrefixAndThermalGate();
+  TestBoundedProtectedDiskCapAndRestartPersistence();
+  std::printf("ALL qwen4_unified_kv_test PASSED (17/17)\n");
   return 0;
 }

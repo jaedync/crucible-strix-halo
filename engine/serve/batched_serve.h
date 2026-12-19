@@ -2777,8 +2777,9 @@ class BatchedServeLoop {
   std::string contexts;
   for (const int slot_context : session.SlotContexts()) contexts += (contexts.empty() ? "" : ",") + std::to_string(slot_context);
   const bool disk = cache && cache->DiskOn();
+  const bool paged_disk = engine.PagedKvController() && engine.PagedKvController()->SpillStore() != nullptr;
   // An in-process host owns its signals: it stops the loop with Finish (the C ABI's crucible_serve_stop).
-  if (disk && cli) KeepRunningOnTerm();
+  if ((disk || paged_disk) && cli) KeepRunningOnTerm();
   // "state_disk": the engine takes stage commands (the server sends them only then).
   // The line limit follows the largest slot context (serve_line.h); the server reads it from "line_bytes".
   context_ = context;

@@ -203,6 +203,7 @@ class QsaUnifiedKvController {
 
   void TickMaintenance() {
     DrainSpillCompletions();
+    EnqueueProvenWriteThroughs();
     MaybeContractSegments();
   }
 
@@ -483,7 +484,39 @@ class QsaUnifiedKvController {
     slab_.BindSlotPages(slot, {}, /*attach_overflow=*/false);
     entry = SlotEntry{};
     pressure_ceiling_ = false;
+    EnqueueProvenWriteThroughs();
     MaybeContractSegments();
+  }
+
+  // Enqueues eager async write-through for newly promoted (shared-prefix) ColdCached pages.
+  // Pages remain ColdCached in RAM; SpillBudget (73.0 C thermal gate + daily wear cap) is enforced.
+  size_t EnqueueProvenWriteThroughs(size_t max_pages = 64) {
+    if (!spill_store_) return 0;
+    DrainSpillCompletions();
+    const PoolClock clk = NowClock();
+    auto items = kv_pool_->DrainProvenWriteThroughs(clk, max_pages);
+    size_t enqueued = 0;
+    for (auto& item : items) {
+      if (spill_store_->HasPage(item.key)) {
+        kv_pool_->CompleteAuxiliarySpill(item.ticket, /*succeeded=*/false);
+        continue;
+      }
+      std::vector<uint8_t> buf(static_cast<size_t>(opts_.page_payload_bytes));
+      slab_.ExtractKvPage(item.page_id, buf.data());
+      if (item.gdp_checkpoint.has_value()) {
+        auto git = ckpt_store_.find(item.gdp_checkpoint->checkpoint_id);
+        if (git != ckpt_store_.end()) {
+          SpillTicket aux_ticket{};
+          if (kv_pool_->TryReserveAuxiliarySpill(git->second.data.size(), clk, aux_ticket) ==
+              SpillDecision::Enqueue) {
+            spill_store_->EnqueueGdpSpill(item.key, git->second.data, aux_ticket, clk.day_id, /*is_protected=*/true);
+          }
+        }
+      }
+      spill_store_->EnqueueWriteThrough(item.key, std::move(buf), item.ticket, clk.day_id, /*is_protected=*/true);
+      ++enqueued;
+    }
+    return enqueued;
   }
 
   size_t SpillColdPages(size_t max_pages) {
@@ -507,11 +540,11 @@ class QsaUnifiedKvController {
               SpillTicket aux_ticket{};
               if (kv_pool_->TryReserveAuxiliarySpill(git->second.data.size(), clk, aux_ticket) ==
                   SpillDecision::Enqueue) {
-                spill_store_->EnqueueGdpSpill(item.key, git->second.data, aux_ticket, clk.day_id);
+                spill_store_->EnqueueGdpSpill(item.key, git->second.data, aux_ticket, clk.day_id, item.is_protected);
               }
             }
           }
-          spill_store_->EnqueueSpill(item.page_id, item.key, std::move(buf), clk.day_id);
+          spill_store_->EnqueueSpill(item.page_id, item.key, std::move(buf), clk.day_id, item.is_protected);
         }
       }
       ReclaimEvictedCheckpoints();
@@ -998,7 +1031,7 @@ class QsaUnifiedKvController {
       if (!done.empty()) {
         const PoolClock clk = NowClock();
         for (auto& c : done) {
-          if (c.is_gdp) kv_pool_->CompleteAuxiliarySpill(c.aux_ticket, c.succeeded);
+          if (c.is_gdp || c.page_id == kInvalidPageId) kv_pool_->CompleteAuxiliarySpill(c.aux_ticket, c.succeeded);
           else admission_->CompleteSpill(c.page_id, c.succeeded, clk);
         }
       }

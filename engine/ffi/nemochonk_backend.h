@@ -330,11 +330,11 @@ class NemoSession final : public ffi::SessionBackend {
             if (git != gdp_store_.end()) {
               SpillTicket gdp_ticket{};
               if (kv_pool_->TryReserveAuxiliarySpill(git->second.size(), clk, gdp_ticket) == SpillDecision::Enqueue) {
-                spill_store_->EnqueueGdpSpill(item.key, git->second, gdp_ticket, clk.day_id);
+                spill_store_->EnqueueGdpSpill(item.key, git->second, gdp_ticket, clk.day_id, item.is_protected);
               }
             }
           }
-          spill_store_->EnqueueSpill(item.page_id, item.key, std::move(buf), clk.day_id);
+          spill_store_->EnqueueSpill(item.page_id, item.key, std::move(buf), clk.day_id, item.is_protected);
         }
       }
       ReclaimEvictedGdpCheckpoints();
@@ -1166,7 +1166,7 @@ class NemoSession final : public ffi::SessionBackend {
       if (!done.empty()) {
         const PoolClock clk = NowClock();
         for (auto& c : done) {
-          if (c.is_gdp) kv_pool_->CompleteAuxiliarySpill(c.aux_ticket, c.succeeded);
+          if (c.is_gdp || c.page_id == kInvalidPageId) kv_pool_->CompleteAuxiliarySpill(c.aux_ticket, c.succeeded);
           else admission_->CompleteSpill(c.page_id, c.succeeded, clk);
         }
       }
