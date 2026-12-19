@@ -161,7 +161,9 @@ class QsaUnifiedKvController {
 
     kv_pool_ = std::make_unique<KvPagePool>(pcfg);
     admission_ = std::make_unique<FifoAdmissionController>(*kv_pool_);
-    RefreshGpuMem();
+    NotePoolBytes();
+    // GPU counters refresh on a background thread, never on the decode thread.
+    pressure_.StartGpuSampler();
     slots_.resize(static_cast<size_t>(opts_.max_slots));
 
     if (!opts_.state_dir.empty()) {
@@ -207,7 +209,7 @@ class QsaUnifiedKvController {
   bool ShrinkTailSegmentNow(bool allow_spill_cold) { return ExecuteShrinkTailSegment(allow_spill_cold); }
 
   void TickMaintenance() {
-    RefreshGpuMem();
+    NotePoolBytes();
     DrainSpillCompletions();
     EnqueueProvenWriteThroughs();
     MaybeContractSegments();
@@ -267,7 +269,7 @@ class QsaUnifiedKvController {
     }
 
     PrefixPlan plan = kv_pool_->PlanPrefix(pool_tenant, prompt_tokens, images, matched_tokens);
-    RefreshGpuMem();  // open is a maintenance point: the decode path reuses this reading
+    NotePoolBytes();
     if (!kv_pool_->CanAdmitPlan(plan) || NeedsLowWaterExpand(plan.new_pages_needed, plan.cold_matched_pages)) {
       EnsurePagesOrExpand(plan.new_pages_needed, plan.cold_matched_pages);
       plan = kv_pool_->PlanPrefix(pool_tenant, prompt_tokens, images, matched_tokens);
@@ -897,8 +899,9 @@ class QsaUnifiedKvController {
     expand_backoff_until_s_ = ElapsedSeconds() + kExpandBackoffSeconds;
   }
 
-  void RefreshGpuMem() {
-    pressure_.RefreshGpuMem(uint64_t(kv_pool_->AllocatedSegments()) * kv_pool_->PagesPerSegment() *
+  // Records the pool size for the GPU headroom check. No I/O.
+  void NotePoolBytes() {
+    pressure_.NotePoolBytes(uint64_t(kv_pool_->AllocatedSegments()) * kv_pool_->PagesPerSegment() *
                             opts_.page_payload_bytes);
   }
 
@@ -918,6 +921,7 @@ class QsaUnifiedKvController {
     if (!kv_pool_->FinalizeShrinkTailSegment(*ret)) return false;
     slab_.FreeKvSegment(*ret);
     pressure_.Invalidate();
+    NotePoolBytes();
     pressure_ceiling_ = false;
     last_shrink_s_ = ElapsedSeconds();
     last_high_usage_s_ = last_shrink_s_;
@@ -958,6 +962,7 @@ class QsaUnifiedKvController {
         break;
       }
       pressure_.Invalidate();
+      NotePoolBytes();
       last_expand_s_ = ElapsedSeconds();
       last_high_usage_s_ = last_expand_s_;
       pressure_ceiling_ = false;

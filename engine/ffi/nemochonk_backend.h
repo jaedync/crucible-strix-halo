@@ -139,7 +139,9 @@ class NemoSession final : public ffi::SessionBackend {
       pcfg.spill.max_nvme_temp_c = 73.0;
       kv_pool_ = std::make_unique<KvPagePool>(pcfg);
       admission_ = std::make_unique<FifoAdmissionController>(*kv_pool_);
-      RefreshGpuMem();
+      NotePoolBytes();
+      // GPU counters refresh on a background thread, never on the decode thread.
+      pressure_.StartGpuSampler();
       if (!paged_opts.state_dir.empty()) {
         SpillStoreConfig scfg;
         scfg.state_dir = paged_opts.state_dir;
@@ -184,7 +186,7 @@ class NemoSession final : public ffi::SessionBackend {
   }
   void TickMaintenance() override {
     if (!paged_ || !kv_pool_ || poisoned_) return;
-    RefreshGpuMem();
+    NotePoolBytes();
     DrainSpillCompletions();
     MaybeContractSegments();
     PruneOrphanedOffGridCheckpoints();
@@ -505,7 +507,7 @@ class NemoSession final : public ffi::SessionBackend {
         paged_match = FindPagedMatch(pool_tenant, eff.ids, imgs, img_spans, best_off, best_full_cid);
       }
       PrefixPlan plan = kv_pool_->PlanPrefix(pool_tenant, eff.ids, img_spans, paged_match);
-      RefreshGpuMem();  // open is a maintenance point: the decode path reuses this reading
+      NotePoolBytes();
       if (!kv_pool_->CanAdmitPlan(plan) || NeedsLowWaterExpand(plan.new_pages_needed, plan.cold_matched_pages)) {
         EnsurePagesOrExpand(plan.new_pages_needed, plan.cold_matched_pages);
         plan = kv_pool_->PlanPrefix(pool_tenant, eff.ids, img_spans, paged_match);
@@ -1079,8 +1081,9 @@ class NemoSession final : public ffi::SessionBackend {
     pressure_ceiling_ = true;
     expand_backoff_until_s_ = ElapsedSeconds() + kExpandBackoffSeconds;
   }
-  void RefreshGpuMem() {
-    pressure_.RefreshGpuMem(uint64_t(kv_pool_->AllocatedSegments()) * kv_pool_->PagesPerSegment() *
+  // Records the pool size for the GPU headroom check. No I/O.
+  void NotePoolBytes() {
+    pressure_.NotePoolBytes(uint64_t(kv_pool_->AllocatedSegments()) * kv_pool_->PagesPerSegment() *
                             kNemoPagePayloadBytes);
   }
   bool NeedsLowWaterExpand(uint32_t need_pages, uint32_t cold_matched_pages) const noexcept {
@@ -1097,6 +1100,7 @@ class NemoSession final : public ffi::SessionBackend {
     if (!kv_pool_->FinalizeShrinkTailSegment(*ret)) return false;
     model_.FreeKvSegment(*ret);
     pressure_.Invalidate();
+    NotePoolBytes();
     last_shrink_s_ = ElapsedSeconds();
     last_high_usage_s_ = last_shrink_s_;
     return true;
@@ -1135,6 +1139,7 @@ class NemoSession final : public ffi::SessionBackend {
         break;
       }
       pressure_.Invalidate();
+      NotePoolBytes();
       last_expand_s_ = ElapsedSeconds();
       last_high_usage_s_ = last_expand_s_;
       pressure_ceiling_ = false;

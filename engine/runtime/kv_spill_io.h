@@ -45,6 +45,7 @@ struct GpuMemCounters {
   uint64_t vram_used = 0;
   uint64_t vram_total = 0;
   uint64_t pool_bytes_at_sample = 0;
+  std::chrono::steady_clock::time_point sampled_at{};
 };
 
 struct HostPressureSample {
@@ -54,6 +55,7 @@ struct HostPressureSample {
   // Inside an LXC container MemAvailable reports the host total (about 127 GB on a 128 GB Strix
   // Halo) and misses GPU allocations, so the expand decision also checks the GPU counters.
   std::optional<GpuMemCounters> gpu;
+  bool gpu_stale = false;
 };
 
 // True when one more KV segment of seg_bytes fits in GPU memory above reserve_bytes. GPU use is
@@ -62,15 +64,15 @@ struct HostPressureSample {
 // here; the host-RAM check and the allocation failure path still apply.
 inline bool GpuMemHasRoomForSegment(const HostPressureSample& ps, uint64_t pool_bytes_now, uint64_t seg_bytes,
                                     uint64_t reserve_bytes) noexcept {
+  // Counters that were readable and are now missing or expired: other processes may have taken
+  // the room, so do not grow.
+  if (ps.gpu_stale) return false;
   if (!ps.gpu.has_value()) return true;
   const GpuMemCounters& g = *ps.gpu;
   const uint64_t capacity = g.gtt_total + g.vram_total;
   uint64_t used = g.gtt_used + g.vram_used;
-  if (pool_bytes_now >= g.pool_bytes_at_sample) {
-    used += pool_bytes_now - g.pool_bytes_at_sample;
-  } else {
-    used -= std::min(used, g.pool_bytes_at_sample - pool_bytes_now);
-  }
+  // Growth since the reading counts; a shrink earns no credit until the next reading shows it.
+  if (pool_bytes_now > g.pool_bytes_at_sample) used += pool_bytes_now - g.pool_bytes_at_sample;
   return used < capacity && capacity - used >= reserve_bytes && capacity - used - reserve_bytes >= seg_bytes;
 }
 
@@ -91,11 +93,54 @@ class HostPressureReader {
     return WithGpu(last_);
   }
 
-  // Reads the amdgpu counters. Call it on the maintenance path (tick, open), never in decode.
+  HostPressureReader() = default;
+  HostPressureReader(const HostPressureReader&) = delete;
+  HostPressureReader& operator=(const HostPressureReader&) = delete;
+  ~HostPressureReader() { StopGpuSampler(); }
+
+  // Reads the amdgpu counters on the calling thread. Never call it in decode.
   void RefreshGpuMem(uint64_t pool_bytes) {
+    NotePoolBytes(pool_bytes);
+    SampleGpu();
+  }
+
+  // The pool's own allocation. The sampler records it with each reading, so a later decision can
+  // add only what the pool allocated after the reading. No I/O.
+  void NotePoolBytes(uint64_t bytes) noexcept { pool_bytes_.store(bytes, std::memory_order_relaxed); }
+
+  // Reads the counters once, then on a background thread. Other processes can allocate GPU memory
+  // during a long decode, so a reading from the last open or tick is not enough.
+  void StartGpuSampler(std::chrono::milliseconds period = std::chrono::milliseconds(500)) {
+    if (gpu_sampler_.joinable()) return;
+    SampleGpu();
+    {
+      std::lock_guard<std::mutex> lock(gpu_stop_mu_);
+      gpu_stop_ = false;
+      gpu_period_ = std::max(period, std::chrono::milliseconds(1));
+    }
+    gpu_sampler_ = std::thread([this] {
+      std::unique_lock<std::mutex> lock(gpu_stop_mu_);
+      while (!gpu_stop_) {
+        if (gpu_stop_cv_.wait_for(lock, gpu_period_, [this] { return gpu_stop_; })) break;
+        lock.unlock();
+        SampleGpu();
+        lock.lock();
+      }
+    });
+  }
+
+  void StopGpuSampler() {
+    {
+      std::lock_guard<std::mutex> lock(gpu_stop_mu_);
+      gpu_stop_ = true;
+    }
+    gpu_stop_cv_.notify_all();
+    if (gpu_sampler_.joinable()) gpu_sampler_.join();
+  }
+
+  void SetGpuMaxAgeForTest(std::chrono::milliseconds age) {
     std::lock_guard<std::mutex> lock(mu_);
-    gpu_ = ProbeDrm(drm_root_);
-    if (gpu_.has_value()) gpu_->pool_bytes_at_sample = pool_bytes;
+    gpu_max_age_ = age;
   }
 
   // DRM probes run on the calling thread. Tests use it to prove the decode thread does none.
@@ -127,8 +172,13 @@ class HostPressureReader {
       GpuMemCounters g;
       g.gtt_total = *gtt_total;
       g.gtt_used = *gtt_used;
-      g.vram_used = ReadCounter(dev / "mem_info_vram_used").value_or(0);
-      g.vram_total = ReadCounter(dev / "mem_info_vram_total").value_or(0);
+      // VRAM adds capacity only when its use is readable too; otherwise it would count as free.
+      const auto vram_used = ReadCounter(dev / "mem_info_vram_used");
+      const auto vram_total = ReadCounter(dev / "mem_info_vram_total");
+      if (vram_used && vram_total) {
+        g.vram_used = *vram_used;
+        g.vram_total = *vram_total;
+      }
       best = g;
     }
     return best;
@@ -181,8 +231,28 @@ class HostPressureReader {
   }
 
   HostPressureSample WithGpu(HostPressureSample s) const {
-    if (!s.gpu.has_value()) s.gpu = gpu_;
+    if (s.gpu.has_value()) return s;
+    s.gpu = gpu_;
+    if (gpu_seen_ && (!gpu_.has_value() || std::chrono::steady_clock::now() - gpu_->sampled_at > gpu_max_age_)) {
+      s.gpu_stale = true;
+    }
     return s;
+  }
+
+  void SampleGpu() {
+    std::filesystem::path root;
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      root = drm_root_;
+    }
+    auto g = ProbeDrm(root);  // outside mu_: a slow sysfs read must not block Read()
+    std::lock_guard<std::mutex> lock(mu_);
+    if (g.has_value()) {
+      g->pool_bytes_at_sample = pool_bytes_.load(std::memory_order_relaxed);
+      g->sampled_at = std::chrono::steady_clock::now();
+      gpu_seen_ = true;
+    }
+    gpu_ = g;
   }
 
   static std::optional<uint64_t> ReadCounter(const std::filesystem::path& p) {
@@ -199,7 +269,16 @@ class HostPressureReader {
   bool has_sample_ = false;
   HostPressureSample last_{};
   std::optional<GpuMemCounters> gpu_;
+  bool gpu_seen_ = false;  // counters were readable once; later gaps fail closed
+  // 4 sampler periods.
+  std::chrono::steady_clock::duration gpu_max_age_ = std::chrono::seconds(2);
   std::filesystem::path drm_root_ = "/sys/class/drm";
+  std::atomic<uint64_t> pool_bytes_{0};
+  std::mutex gpu_stop_mu_;  // guards gpu_stop_ and gpu_period_
+  std::condition_variable gpu_stop_cv_;
+  bool gpu_stop_ = false;
+  std::chrono::milliseconds gpu_period_{500};
+  std::thread gpu_sampler_;
 };
 
 // NVMe temperature for the spill thermal gate: the maximum across all NVMe hwmon devices,

@@ -1204,10 +1204,10 @@ void CheckDecodeHotPathDoesNoHostProbes() {
     assert(thermal.CachedCelsius() == 52.0);
     assert(NvmeThermalReader::SysfsProbesOnThisThread() == thread_probes);
 
-    // The maintenance path still contracts segments and reads the GPU counters.
+    // The maintenance path still contracts segments. The GPU counters refresh on their own thread.
     session.TickMaintenance();
     assert(pressure_probes.load() > pressure_before);
-    assert(HostPressureReader::DrmProbesOnThisThread() > drm_probes);
+    assert(HostPressureReader::DrmProbesOnThisThread() == drm_probes);
   }
   fs::remove_all(root);
   std::puts("NemoChonk decode hot path does no sysfs or procfs probes (#168) passed");
@@ -1573,6 +1573,58 @@ void CheckOrphanPruneWaitsForPendingSpills() {
   }
   fs::remove_all(dir);
   std::puts("NemoChonk orphan prune waits for pending spills passed");
+}
+
+// Review of the GTT check: the pool adds its own growth since the last reading, but other processes
+// can allocate GPU memory during long decode, and the counters were read only at open and tick.
+// They must refresh on a background thread, an expired reading must block growth once counters
+// were readable, and VRAM counts only when both of its counters are readable.
+void CheckGpuCountersRefreshInBackground() {
+  namespace fs = std::filesystem;
+  const fs::path drm = fs::path("/tmp") / ("crucible-drm-bg-" + std::to_string(::getpid()));
+  fs::remove_all(drm);
+  fs::create_directories(drm / "card0/device");
+  auto put = [&](const char* name, uint64_t gib) {
+    WriteSmallFile(drm / "card0/device" / (std::string(name) + ".new"), std::to_string(gib << 30) + "\n");
+    fs::rename(drm / "card0/device" / (std::string(name) + ".new"), drm / "card0/device" / name);
+  };
+  put("mem_info_gtt_total", 100);
+  put("mem_info_gtt_used", 90);
+  constexpr uint64_t kSeg = 1ULL << 30, kReserve = 8ULL << 30, kPool = 10ULL << 30;
+  {
+    HostPressureReader reader;
+    reader.SetDrmRootForTest(drm);
+    reader.SetProbeHookForTest([] { return HostPressureSample{120ULL << 30, 0.0, true}; });
+    reader.NotePoolBytes(kPool);
+    reader.StartGpuSampler(std::chrono::milliseconds(1));
+    assert(GpuMemHasRoomForSegment(reader.ReadFresh(), kPool, kSeg, kReserve));
+    // Another process allocates 2 GiB; the pool itself does not grow.
+    put("mem_info_gtt_used", 92);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (std::chrono::steady_clock::now() < deadline) {
+      const auto s = reader.ReadFresh();
+      if (s.gpu.has_value() && s.gpu->gtt_used == (92ULL << 30)) break;
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    assert(!GpuMemHasRoomForSegment(reader.ReadFresh(), kPool, kSeg, kReserve));
+    // Counters that were readable and are now gone block growth.
+    put("mem_info_gtt_used", 50);
+    reader.StopGpuSampler();
+    reader.SetGpuMaxAgeForTest(std::chrono::milliseconds(1));
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    assert(reader.ReadFresh().gpu_stale);
+    assert(!GpuMemHasRoomForSegment(reader.ReadFresh(), kPool, kSeg, kReserve));
+  }
+  // VRAM total without VRAM used must not add capacity.
+  put("mem_info_gtt_used", 92);
+  put("mem_info_vram_total", 16);
+  const auto g = HostPressureReader::ProbeDrm(drm);
+  assert(g.has_value() && g->vram_total == 0 && g->vram_used == 0);
+  put("mem_info_vram_used", 16);
+  const auto both = HostPressureReader::ProbeDrm(drm);
+  assert(both.has_value() && both->vram_total == (16ULL << 30) && both->vram_used == (16ULL << 30));
+  fs::remove_all(drm);
+  std::puts("NemoChonk GPU counters refresh in the background passed");
 }
 int main() {
   CheckLookup();
@@ -3180,4 +3232,5 @@ int main() {
   CheckThermalGateStaysClosedAfterDeviceLoss();
   CheckBranchCheckpointsSurviveSupersede();
   CheckOrphanPruneWaitsForPendingSpills();
+  CheckGpuCountersRefreshInBackground();
 }
