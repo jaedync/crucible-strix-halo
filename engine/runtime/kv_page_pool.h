@@ -1302,7 +1302,7 @@ class KvPagePool {
       }
       SpillTicket ticket{};
       if (TryReserveAuxiliarySpill(config_.page_bytes, clock, ticket) != SpillDecision::Enqueue) {
-        node.write_through_queued = false;
+        remaining.push_back(node_id);
         budget_stopped = true;
         continue;
       }

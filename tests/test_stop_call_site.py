@@ -34,7 +34,11 @@ def run_lines_body(text):
 def stop_path_faults(body, run_lines):
     """The faults of the stop path (an empty list when it is correct)."""
     faults = []
-    disk = re.search(r"const bool disk = cache && cache->DiskOn\(\);", body)
+    disk = re.search(
+        r"const bool disk = \(cache && cache->DiskOn\(\)\) \|\|\s*"
+        r"\(engine\.PagedKvController\(\) && engine\.PagedKvController\(\)->SpillStore\(\) != nullptr\);",
+        body,
+    )
     rule = re.search(r"^\s*if \(disk && cli\) KeepRunningOnTerm\(\);$", body, re.M)
     ready = body.find("out_.Line(crucible::BatchReadyLine(ready));")
     cli = re.search(r"BatchedServeLoop::Start\(argv\[2\], args, out, true, loop\)", body)

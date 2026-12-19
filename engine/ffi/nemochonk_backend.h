@@ -310,6 +310,33 @@ class NemoSession final : public ffi::SessionBackend {
         << R"(,"segment_shrinks":)" << stats.segment_shrinks << "}}";
     return std::move(out).str();
   }
+  size_t EnqueueProvenWriteThroughs(size_t max_pages = 64) {
+    if (!paged_ || !kv_pool_ || !spill_store_) return 0;
+    DrainSpillCompletions();
+    const PoolClock clk = NowClock();
+    auto items = kv_pool_->DrainProvenWriteThroughs(clk, max_pages);
+    size_t enqueued = 0;
+    for (auto& item : items) {
+      if (spill_store_->HasPage(item.key)) {
+        kv_pool_->CompleteAuxiliarySpill(item.ticket, /*succeeded=*/false);
+        continue;
+      }
+      std::vector<uint8_t> buf(kNemoPagePayloadBytes);
+      model_.ExtractKvPage(item.page_id, buf.data());
+      if (item.gdp_checkpoint.has_value()) {
+        auto git = gdp_store_.find(item.gdp_checkpoint->checkpoint_id);
+        if (git != gdp_store_.end()) {
+          SpillTicket gdp_ticket{};
+          if (kv_pool_->TryReserveAuxiliarySpill(git->second.size(), clk, gdp_ticket) == SpillDecision::Enqueue) {
+            spill_store_->EnqueueGdpSpill(item.key, git->second, gdp_ticket, clk.day_id, /*is_protected=*/true);
+          }
+        }
+      }
+      spill_store_->EnqueueWriteThrough(item.key, std::move(buf), item.ticket, clk.day_id, /*is_protected=*/true);
+      ++enqueued;
+    }
+    return enqueued;
+  }
   size_t SpillColdPages(size_t max_pages) {
     if (!paged_ || !kv_pool_) return 0;
     DrainSpillCompletions();
@@ -1513,6 +1540,7 @@ class NemoSession final : public ffi::SessionBackend {
       }
       kv_pool_->ReleaseSequence(s.pool_seq_id, keep_in_cache);
       ReclaimEvictedGdpCheckpoints();
+      EnqueueProvenWriteThroughs();
       if (spill_store_) {
         const uint32_t low_water = std::min<uint32_t>(std::max<uint32_t>(1u, kv_pool_->TotalPages() / 8u), 64u);
         if (kv_pool_->Counts().free_pages < low_water && kv_pool_->ColdLeafCount() > 0) {

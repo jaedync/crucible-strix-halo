@@ -1359,6 +1359,14 @@ void TestEagerWriteThroughSharedPrefixAndThermalGate() {
   ctrl.SpillStore()->Flush();
   CHECK(ctrl.SpillStore()->SpilledPagesOnDisk() == 2);  // Blocked by 73.0 C thermal gate.
 
+  // Transient thermal recovery: cooling below 73.0 C must drain ALL queued nodes (including the first one
+  // that tripped budget_stopped) without dropping any page.
+  ctrl.SetNvmeTempOverrideForTest(40.0);
+  CHECK(ctrl.EnqueueProvenWriteThroughs() == 2);
+  ctrl.SpillStore()->Flush();
+  CHECK(ctrl.SpillStore()->SpilledPagesOnDisk() == 4);
+  CHECK(ctrl.Pool().Counts().cold_cached_pages >= 2);
+
   fs::remove_all(tmp_dir);
   std::printf("PASS TestEagerWriteThroughSharedPrefixAndThermalGate\n");
 }
