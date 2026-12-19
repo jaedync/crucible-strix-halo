@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <charconv>
 #include <chrono>
 #include <cmath>
@@ -45,6 +46,7 @@
 #include "../serve/logprobs.h"
 #include "../serve/phase_protocol.h"
 #include "backend.h"
+#include "deepseekv41_paged_kv.h"
 
 namespace crucible::ffi::deepseekv41 {
 
@@ -537,6 +539,62 @@ inline size_t Dsv41CacheEntryCharge(size_t snapshot_bytes, size_t token_count, s
   return static_cast<size_t>(total);
 }
 
+// The unified paged KV pool stays opt-in until the live path proves paged-vs-flat parity: a GPU session uses it
+// only when its config asks for an explicit pool shape (serve flags --kv-pages-per-segment or --kv-pool-pages).
+// Without them the session keeps the flat fixed-slot layout and the host conversation cache.
+inline bool UseDsv41UnifiedKv(const SessionConfig& sc) noexcept {
+  return sc.kv_pages_per_segment > 0 || sc.kv_pool_pages > 0;
+}
+
+// Pool shape for a paged session, with the same sizing rules as the GLM-5.3 Flash pool: an explicit
+// kv_pool_pages alone is one fixed segment; otherwise the maximum segment count fits the host headroom above
+// the reserve and the fixed per-slot state. host_avail_bytes is read once at session creation, never on decode.
+inline Dsv41PagedKvOptions PlanDsv41PagedKvOptions(const SessionConfig& sc,
+                                                   const crucible::deepseekv41::Dsv41PagedKvGeometry& geom, int slots,
+                                                   bool mtp_enabled, crucible::deepseekv41::KvPrecisionTier tier,
+                                                   uint64_t host_avail_bytes, std::string spill_identity = {}) {
+  namespace dsv = crucible::deepseekv41;
+  const bool pool_pages_only = sc.kv_pool_pages > 0 && sc.kv_pages_per_segment == 0;
+  uint32_t pps = dsv::kDsv41KvDefaultPagesPerSegment;
+  if (sc.kv_pages_per_segment > 0) pps = sc.kv_pages_per_segment;
+  else if (sc.kv_pool_pages > 0) pps = sc.kv_pool_pages;
+  // Segment page IDs use bitshift addressing, so a segment holds a power-of-two page count.
+  pps = std::bit_floor(std::clamp<uint32_t>(pps, 1u, dsv::kDsv41KvMaxPagesPerSeg));
+
+  const uint64_t seg_bytes = std::max<uint64_t>(1u, geom.SegmentAllocBytes(pps));
+  const uint64_t reserve_bytes = uint64_t(std::max(1024, sc.host_reserve_mib)) << 20;
+  const uint64_t n_slots = uint64_t(std::max(1, slots));
+  const uint64_t fixed = n_slots * (uint64_t(geom.fixed_slot_bytes) + geom.page_payload_bytes) + geom.page_payload_bytes;
+  const uint64_t headroom = host_avail_bytes > reserve_bytes + fixed ? host_avail_bytes - reserve_bytes - fixed : 0u;
+  const uint32_t fit_segs = uint32_t(std::min<uint64_t>(dsv::kDsv41KvMaxSegments, headroom / seg_bytes));
+
+  uint32_t max_segs = 1u;
+  if (sc.kv_max_segments > 0) max_segs = std::clamp<uint32_t>(sc.kv_max_segments, 1u, dsv::kDsv41KvMaxSegments);
+  else if (!pool_pages_only) max_segs = std::max<uint32_t>(1u, fit_segs);
+  uint32_t min_segs = 1u;
+  if (sc.kv_min_segments > 0) min_segs = std::clamp<uint32_t>(sc.kv_min_segments, 1u, max_segs);
+  else if (!pool_pages_only) min_segs = std::min<uint32_t>(dsv::kDsv41KvDefaultMinSegments, max_segs);
+
+  Dsv41PagedKvOptions o;
+  o.pages_per_segment = pps;
+  o.min_segments = min_segs;
+  o.initial_segments = min_segs;
+  o.max_segments = max_segs;
+  o.max_slots = uint32_t(n_slots);
+  o.reserve_bytes = reserve_bytes;
+  o.cache_budget_bytes = sc.cache_mib > 0 ? (size_t(sc.cache_mib) << 20)
+                                          : std::max<size_t>(size_t(512) << 20, 4u * geom.checkpoint_bytes);
+  o.idle_shrink_seconds = sc.kv_idle_shrink_seconds;
+  o.mtp_enabled = mtp_enabled;
+  o.tier = tier;
+  o.state_dir = sc.state_dir;
+  o.state_disk_gib = sc.state_disk_gib;
+  o.state_disk_write_gib_per_day = sc.state_disk_write_gib_per_day;
+  o.state_disk_write_delay_ms = sc.state_disk_write_delay_ms;
+  o.spill_identity = std::move(spill_identity);
+  return o;
+}
+
 inline std::unique_ptr<Dsv41ConversationCache> MakeDsv41HostCache(const SessionConfig& sc) {
   const size_t budget = sc.cache_mib > 0 ? (static_cast<size_t>(sc.cache_mib) << 20) : 0u;
   const uint64_t reserve = static_cast<uint64_t>(std::max(0, sc.host_reserve_mib)) << 20;
@@ -667,8 +725,18 @@ class DeepseekV41Session : public SessionBackend {
   virtual void SetEngramTokenMap(std::vector<int> token_map) = 0;
   virtual bool HasVisionLoaded() const noexcept { return false; }
   virtual uint64_t VisionImagesEncoded() const noexcept { return 0; }
+  // True when the session keeps its compressed and indexer rows in the unified paged KV pool.
+  virtual bool UsesUnifiedKv() const noexcept { return false; }
+  // Test hook: receives every logits row that the session samples a committed token from, in order.
+  using LogitsTap = std::function<void(uint64_t request_id, std::span<const float> logits)>;
+  void SetLogitsTapForTest(LogitsTap tap) { logits_tap_ = std::move(tap); }
 
  protected:
+  void TapLogits(uint64_t request_id, std::span<const float> logits) const {
+    if (logits_tap_) logits_tap_(request_id, logits);
+  }
+  LogitsTap logits_tap_;
+
   // Verify commits each target token through the first mismatch. Drafts and discarded rows never change the phase.
   template <class Slot>
   static Event CommitTarget(Slot& sl, int token) {
@@ -1877,9 +1945,19 @@ class DeepseekV41HostServe final : public ServeBackend {
       else if (a == "--slot-checkpoints") sc.slot_checkpoints = ParseStrictIntArg(need("--slot-checkpoints"), 0, 1, "--slot-checkpoints") == 1;
       else if (a == "--cache-probation") sc.cache_probation = ParseStrictIntArg(need("--cache-probation"), 0, 1, "--cache-probation") == 1;
       else if (a == "--cache-idle-minutes") sc.cache_idle_minutes = ParseStrictIntArg(need("--cache-idle-minutes"), 1, 10080, "--cache-idle-minutes");
-      else if (a == "--state-disk-gib") (void)ParseStrictIntArg(need("--state-disk-gib"), 1, 65536, "--state-disk-gib");
-      else if (a == "--state-disk-write-gib-per-day") (void)ParseStrictIntArg(need("--state-disk-write-gib-per-day"), 0, 65536, "--state-disk-write-gib-per-day");
-      else if (a == "--state-disk-write-delay-ms") (void)ParseStrictIntArg(need("--state-disk-write-delay-ms"), 0, 60000, "--state-disk-write-delay-ms");
+      else if (a == "--state-disk-gib") sc.state_disk_gib = ParseStrictIntArg(need("--state-disk-gib"), 1, 65536, "--state-disk-gib");
+      else if (a == "--state-disk-write-gib-per-day") sc.state_disk_write_gib_per_day = ParseStrictIntArg(need("--state-disk-write-gib-per-day"), 0, 65536, "--state-disk-write-gib-per-day");
+      else if (a == "--state-disk-write-delay-ms") sc.state_disk_write_delay_ms = ParseStrictIntArg(need("--state-disk-write-delay-ms"), 0, 60000, "--state-disk-write-delay-ms");
+      else if (a == "--kv-pages-per-segment" || a == "--kv-pool-pages") {
+        const int v = ParseStrictIntArg(need(a.c_str()), 1, int(crucible::deepseekv41::kDsv41KvMaxPagesPerSeg), a.c_str());
+        if (!crucible::deepseekv41::IsValidDsv41PagesPerSegment(uint32_t(v))) {
+          throw ServeEnded(CRUCIBLE_E_INVALID_ARGUMENT, 2, "deepseekv41 serve: " + a + " must be a power of two");
+        }
+        (a == "--kv-pages-per-segment" ? sc.kv_pages_per_segment : sc.kv_pool_pages) = uint32_t(v);
+      } else if (a == "--kv-min-segments" || a == "--kv-max-segments") {
+        const int v = ParseStrictIntArg(need(a.c_str()), 1, int(crucible::deepseekv41::kDsv41KvMaxSegments), a.c_str());
+        (a == "--kv-min-segments" ? sc.kv_min_segments : sc.kv_max_segments) = uint32_t(v);
+      }
       else if (a == "--mtp-window") mtp_window = ParseStrictIntArg(need("--mtp-window"), 0, 262144, "--mtp-window");
       else if (a == "--conversation-cache-mib") sc.cache_mib = ParseStrictIntArg(need("--conversation-cache-mib"), 0, 131072, "--conversation-cache-mib");
       else if (a == "--host-reserve-mib") sc.host_reserve_mib = ParseStrictIntArg(need("--host-reserve-mib"), 1024, 131072, "--host-reserve-mib");
@@ -1906,7 +1984,10 @@ class DeepseekV41HostServe final : public ServeBackend {
                            "deepseekv41 serve: --dsv41-expert-fingerprint must be 64 lowercase hex characters");
         }
       }
-      else if (a == "--state-dir" || a == "--fit") (void)need(a.c_str());
+      else if (a == "--state-dir") {
+        sc.state_dir = std::string(need("--state-dir"));
+        if (sc.state_dir.empty()) throw ServeEnded(CRUCIBLE_E_INVALID_ARGUMENT, 2, "deepseekv41 serve: --state-dir cannot be empty");
+      } else if (a == "--fit") (void)need(a.c_str());
       else if (a == "--batch" || a == "--batched") continue;
       else if (a == "--no-mtp") no_mtp = true;
       else throw ServeEnded(CRUCIBLE_E_INVALID_ARGUMENT, 2, "deepseekv41 serve: unsupported flag " + a);
@@ -1950,6 +2031,7 @@ class DeepseekV41HostServe final : public ServeBackend {
     const SessionInfo si = session_->Info();
     const auto* dsv_sess = dynamic_cast<const DeepseekV41Session*>(session_.get());
     const bool ready_vision = dsv_sess != nullptr && dsv_sess->HasVisionLoaded();
+    const bool ready_kv_pool = dsv_sess != nullptr && dsv_sess->UsesUnifiedKv();
     std::string slot_ctxs = "[";
     for (int i = 0; i < si.slots; ++i) {
       if (i > 0) slot_ctxs += ',';
@@ -1967,6 +2049,7 @@ class DeepseekV41HostServe final : public ServeBackend {
          R"(,"slot_contexts":)" + slot_ctxs + R"(,"slot_bytes":)" + std::to_string(slot_bytes) +
          R"(,"output_sampling":1,"tool_sampling":1,"tool_sampling_multi":1,"constraint":1,"think_moe_top_k_max":)" +
          std::to_string(cfg_.geom.MaxRouteK()) + R"(,"has_vision":)" + (ready_vision ? "true" : "false") +
+         (ready_kv_pool ? R"(,"kv_pool":true)" : "") +
          R"(,"ping":true,"engram_token_map":true,"cache_tail":false,"prefill_interleave":false,"line_bytes":)" +
          std::to_string(kDsv41ServeLineBytes) + R"(,"model":{"arch":"deepseek_v41","vocab":)" +
          std::to_string(ei.vocab) + R"(,"eos":)" + std::to_string(ei.eos) + R"(,"layers":)" +
@@ -2157,6 +2240,17 @@ class DeepseekV41HostServe final : public ServeBackend {
       s.Finish();
 
       if (op == "ping") {
+        if (session_ && !session_->Poisoned()) session_->TickMaintenance();
+        emit_end(op);
+        return std::nullopt;
+      }
+      if (op == "kv_pool_status") {
+        if (session_ && !session_->Poisoned()) session_->TickMaintenance();
+        const std::string status = session_ ? session_->KvPoolStatusJson() : std::string{};
+        Emit(R"({"event":"kv_pool","data":)" +
+             (status.empty() ? std::string(R"({"object":"crucible.kv_pool","schema_version":1,"supported":false})")
+                             : status) +
+             "}");
         emit_end(op);
         return std::nullopt;
       }
@@ -2269,6 +2363,7 @@ class DeepseekV41HostServe final : public ServeBackend {
         if (ev.constraint_counts) {
           extra += ",\"constraint\":" + crucible::ConstraintCountsJson(*ev.constraint_counts);
         }
+        if (ev.pool_limit) extra += ",\"pool_limit\":true";
         Emit("{\"event\":\"done\",\"request_id\":" + std::to_string(id) +
              ",\"slot_generation\":" + std::to_string(gen) + ",\"prompt_tokens\":" + std::to_string(pt) +
              ",\"completion_tokens\":" + std::to_string(ev.completion_tokens) + ",\"finish_reason\":\"" +
