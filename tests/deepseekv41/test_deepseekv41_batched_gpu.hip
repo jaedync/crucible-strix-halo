@@ -8,7 +8,8 @@
 //      independent rollbacks, batched ProposeDsparkBatch, and batched UpdateDsparkKvBatched.
 //   3. Mixed-route (think_moe_top_k + alpha_norm) + mixed AR/DSpark verify rows in a single batched pass.
 //   4. Unquantized BF16-KV (native=false) AND native FP4-KV/FP4-Idx/FP8-Win (native=true) parity.
-//   5. Optional live dlopen(libcrucible_deepseekv41.so) batch-v1 serve E2E mixed C = 4 test when argv[1] is supplied.
+//   5. Uneven window banks (a multi-row slot before or after a decode slot) in the same bits as solo.
+//   6. Optional live dlopen(libcrucible_deepseekv41.so) batch-v1 serve E2E mixed C = 4 test when argv[1] is supplied.
 #ifndef MODULAR_BUILD
 #define MODULAR_BUILD 1
 #endif
@@ -81,6 +82,7 @@ namespace fs = std::filesystem;
 using namespace crucible::deepseekv41;
 
 static int g_failures = 0;
+static char g_ctx[128] = "";
 
 #define CHECK(cond)                                                        \
   do {                                                                     \
@@ -138,20 +140,20 @@ static void CheckLogitsParity(const std::vector<float>& got, const std::vector<f
   const double cos_sim = (n1 > 0.0 && n2 > 0.0) ? (dot / std::sqrt(n1 * n2)) : 1.0;
   if (exact_mode) {
     if (bit_mismatches != 0) {
-      std::fprintf(stderr, "FAIL %s (exact): bit_mismatches=%d max_diff=%.3e cos=%.7f\n", tag, bit_mismatches, max_diff,
-                   cos_sim);
+      std::fprintf(stderr, "FAIL %s (exact): bit_mismatches=%d max_diff=%.3e cos=%.7f [%s]\n", tag, bit_mismatches, max_diff,
+                   cos_sim, g_ctx);
       ++g_failures;
     }
   } else if (native_fp4) {
     // Fast-math GEMM vs solo GEMV 1-ULP differences before FP4 act/KV quant can flip E2M1 quantization buckets.
     if (max_diff > 3.5e-1f || cos_sim < 0.98) {
-      std::fprintf(stderr, "FAIL %s (fast native): max_diff=%.3e cos=%.7f\n", tag, max_diff, cos_sim);
+      std::fprintf(stderr, "FAIL %s (fast native): max_diff=%.3e cos=%.7f [%s]\n", tag, max_diff, cos_sim, g_ctx);
       ++g_failures;
     }
   } else {
     // Fast-math multi-row BF16 WMMA verify KV rows vs T=1 F32 GEMV oracle diverge slightly across AR steps.
     if (max_diff > 2.5e-1f || cos_sim < 0.985) {
-      std::fprintf(stderr, "FAIL %s (fast): max_diff=%.3e cos=%.7f\n", tag, max_diff, cos_sim);
+      std::fprintf(stderr, "FAIL %s (fast): max_diff=%.3e cos=%.7f [%s]\n", tag, max_diff, cos_sim, g_ctx);
       ++g_failures;
     }
   }
@@ -199,6 +201,7 @@ static void TestGpuArDecodeParity(DeepseekV41GpuModel& model, const Dsv41DeviceW
       for (int b = 0; b < C; ++b) {
         const auto ref_out = RunDsv41ForwardTu(model, {cur_tok[static_cast<size_t>(b)]}, ref_st[static_cast<size_t>(b)],
                                                false, exact_mode, stream);
+        std::snprintf(g_ctx, sizeof(g_ctx), "ar C=%d b=%d step=%d", C, b, step);
         CheckLogitsParity(bat_out[static_cast<size_t>(b)], ref_out, exact_mode, label, native);
         CHECK(bat_st[static_cast<size_t>(b)].pos == ref_st[static_cast<size_t>(b)].pos);
         cur_tok[static_cast<size_t>(b)] = ArgmaxRow(ref_out.data(), V);
@@ -310,6 +313,7 @@ static void TestGpuDsparkVerifyRollbackParity(DeepseekV41GpuModel& model, const 
       for (int i = 0; i < keep; ++i) {
         std::vector<float> got(vlogits[static_cast<size_t>(b)].begin() + static_cast<ptrdiff_t>(i * V),
                                vlogits[static_cast<size_t>(b)].begin() + static_cast<ptrdiff_t>((i + 1) * V));
+        std::snprintf(g_ctx, sizeof(g_ctx), "verify C=%d b=%d row=%d", C, b, i);
         CheckLogitsParity(got, ar_logits[static_cast<size_t>(b)][static_cast<size_t>(i)], exact_mode, "verify_row",
                           native);
       }
@@ -353,6 +357,7 @@ static void TestGpuDsparkVerifyRollbackParity(DeepseekV41GpuModel& model, const 
       const auto lg_b = RunDsv41BatchedForwardTu(model, aslots, false, exact_mode, stream);
       for (int b = 0; b < C; ++b) {
         const size_t idx = static_cast<size_t>(keep_steps[static_cast<size_t>(b)] + step);
+        std::snprintf(g_ctx, sizeof(g_ctx), "post_ar C=%d b=%d step=%d", C, b, step);
         CheckLogitsParity(lg_b[static_cast<size_t>(b)], ar_logits[static_cast<size_t>(b)][idx], exact_mode,
                           "post_rollback_ar", native);
       }
@@ -391,12 +396,59 @@ static void TestGpuMixedRouteAndLengthParity(DeepseekV41GpuModel& model, const D
     const auto ref_out = RunDsv41ForwardTu(model, slots[static_cast<size_t>(b)].input_ids, ref_st[static_cast<size_t>(b)],
                                            /*full_logits=*/true, exact_mode, stream, nullptr, false, nullptr, true,
                                            crucible::HeadScreenHint::kExact, 0, routes[b]);
+    std::snprintf(g_ctx, sizeof(g_ctx), "mixed b=%d", b);
     CheckLogitsParity(bat_out[static_cast<size_t>(b)], ref_out, exact_mode, label, native);
   }
   std::printf("  [OK] %s GPU mixed-route + mixed AR/DSpark batch parity (exact=%d)\n", label, exact_mode ? 1 : 0);
 }
 
-// 4. Optional live dlopen(libcrucible_deepseekv41.so) batch-v1 serve mixed C = 4 E2E test.
+// 4. Uneven window banks: a slot with 2 or more rows shifts the bank offsets of the slots after it.
+// Each slot must read its own per-slot arguments and give the same logits as a solo forward, in the same
+// bits on every run.
+static void TestGpuUnevenBankParity(DeepseekV41GpuModel& model, const Dsv41DeviceWeights& w, bool native,
+                                    bool exact_mode, hipStream_t stream, const char* label) {
+  const auto& cfg = w.cfg;
+  const int V = cfg.geom.vocab_size;
+  struct Shape {
+    int prompt_len;
+    int rows;
+  };
+  const std::vector<std::vector<Shape>> cases = {
+      {{7, 2}, {10, 1}}, {{7, 1}, {10, 2}}, {{7, 2}, {10, 2}}, {{7, 6}, {10, 4}}, {{3, 1}, {9, 1}, {12, 3}, {17, 1}}};
+  for (size_t ci = 0; ci < cases.size(); ++ci) {
+    const auto& shapes = cases[ci];
+    const int C = static_cast<int>(shapes.size());
+    std::vector<std::vector<std::vector<float>>> runs;
+    for (int trial = 0; trial < 2; ++trial) {
+      std::vector<Dsv41DeviceState> st(static_cast<size_t>(C));
+      std::vector<Dsv41GpuBatchSlot> slots(static_cast<size_t>(C));
+      for (int b = 0; b < C; ++b) {
+        const auto& s = shapes[static_cast<size_t>(b)];
+        st[static_cast<size_t>(b)].Init(cfg, 128, true, w.engram_token_map, native);
+        (void)RunDsv41ForwardTu(model, MakePrompt(s.prompt_len, V, 1500u + static_cast<uint32_t>(b * 13)),
+                                st[static_cast<size_t>(b)], false, exact_mode, stream, nullptr, false, nullptr, true);
+        slots[static_cast<size_t>(b)].state = &st[static_cast<size_t>(b)];
+        slots[static_cast<size_t>(b)].input_ids = MakePrompt(s.rows, V, 1700u + static_cast<uint32_t>(b * 7));
+      }
+      runs.push_back(RunDsv41BatchedForwardTu(model, slots, /*full_logits=*/true, exact_mode, stream));
+    }
+    for (int b = 0; b < C; ++b) {
+      const auto& s = shapes[static_cast<size_t>(b)];
+      Dsv41DeviceState ref;
+      ref.Init(cfg, 128, true, w.engram_token_map, native);
+      (void)RunDsv41ForwardTu(model, MakePrompt(s.prompt_len, V, 1500u + static_cast<uint32_t>(b * 13)), ref, false,
+                              exact_mode, stream, nullptr, false, nullptr, true);
+      const auto ref_out = RunDsv41ForwardTu(model, MakePrompt(s.rows, V, 1700u + static_cast<uint32_t>(b * 7)), ref,
+                                             /*full_logits=*/true, exact_mode, stream);
+      std::snprintf(g_ctx, sizeof(g_ctx), "uneven case=%zu b=%d", ci, b);
+      CHECK(runs[0][static_cast<size_t>(b)] == runs[1][static_cast<size_t>(b)]);
+      CheckLogitsParity(runs[0][static_cast<size_t>(b)], ref_out, exact_mode, "uneven_bank", native);
+    }
+  }
+  std::printf("  [OK] %s GPU uneven window bank parity (exact=%d)\n", label, exact_mode ? 1 : 0);
+}
+
+// 5. Optional live dlopen(libcrucible_deepseekv41.so) batch-v1 serve mixed C = 4 E2E test.
 struct LineCapture {
   std::vector<std::string> lines;
 };
@@ -565,6 +617,7 @@ int main(int argc, char** argv) {
     TestGpuArDecodeParity(*gm.p, gpu_w, native, exact_mode, stream, lbl);
     TestGpuDsparkVerifyRollbackParity(*gm.p, gpu_w, native, exact_mode, stream, lbl);
     TestGpuMixedRouteAndLengthParity(*gm.p, gpu_w, native, exact_mode, stream, lbl);
+    TestGpuUnevenBankParity(*gm.p, gpu_w, native, exact_mode, stream, lbl);
   }
 
   // Regression test for small workspace (max_batch_rows=6): exercises ProposeDsparkBatch sub-batch fallback
