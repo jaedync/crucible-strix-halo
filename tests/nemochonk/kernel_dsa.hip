@@ -171,6 +171,110 @@ void panel_index_test(hipStream_t stream, int n, int rows, bool bench) {
   }
 }
 
+// Verify windowed panel scoring for context > kPanelLimit against the scalar
+// fallback bit-for-bit across flat, permuted-page, and multi-segment layouts.
+void panel_window_test(hipStream_t stream) {
+  constexpr int n = 65551;  // > kPanelLimit (32768) and crosses kDsaSegShift (65536) boundary.
+  constexpr int rows = 37;  // Non-multiple of 4 and 8.
+  constexpr int pages_total = (n + 63) / 64;  // 1025 pages -> 2 segments.
+  std::vector<nk::DsaIndexPage> pages(pages_total + 16);  // +16 pages for overflow segment 256.
+  std::vector<nk::DsaIndexQuery> query(rows);
+  std::mt19937 rng(789);
+  const auto code = [&] { return uint8_t((rng() & 128u) | (rng() % 127)); };
+  const float scales[] = {0.0f, 0x1p-126f, 0x1p-8f, 0.25f, 1.0f, 8.0f};
+  for (auto& page : pages) {
+    for (auto& row : page.k) for (auto& value : row) value = code();
+    for (auto& scale : page.scale) scale = scales[rng() % 6];
+  }
+  for (auto& q : query) {
+    for (auto& head : q.q) for (auto& value : head) value = code();
+    for (auto& weight : q.weight) weight = (int(rng() % 65536) - 32768) * 1.231e-7f;
+  }
+  // Adversarial values across window boundaries (16383/16384, 32767/32768, 65535/65536).
+  std::fill_n(query[0].q[0], 128, 126);
+  std::fill_n(pages[0].k[0], 128, 126);
+  pages[0].scale[0] = 1.0f;
+  query[1] = {};
+  query[1].weight[0] = 1.0f;
+  query[1].weight[1] = -1.0f;
+  query[1].q[0][0] = query[1].q[0][1] = 126;
+  query[1].q[0][2] = 1;
+  for (int pos : {1, 16383, 16384, 32767, 32768, 65535, 65550}) {
+    const int pg = pos >> 6, sl = pos & 63;
+    std::fill_n(pages[pg].k[sl], 128, 0);
+    pages[pg].k[sl][0] = 126;
+    pages[pg].k[sl][1] = 254;
+    pages[pg].k[sl][2] = 1;
+    pages[pg].scale[sl] = 1.0f;
+  }
+  query[2] = {};
+  for (int h = 0; h < 4; ++h) query[2].weight[h] = -1.0f;
+  std::fill_n(pages[1].k[0], 128, 128);  // -0.0 in E4M3FN.
+  pages[1].scale[0] = 1.0f;
+
+  Buffer<nk::DsaIndexQuery> dq(query);
+  Buffer<nk::DsaIndexPage> dp(pages);
+  std::vector<nk::DsaIndexPage*> h_segs(nk::kDsaSegmentTableSlots, nullptr);
+  h_segs[0] = dp.data;
+  h_segs[1] = dp.data + 1024;
+  h_segs[256] = dp.data + pages_total;
+  Buffer<nk::DsaIndexPage*> d_segs(h_segs);
+
+  std::vector<int32_t> flat_pids(pages_total);
+  std::iota(flat_pids.begin(), flat_pids.end(), 0);
+  std::shuffle(flat_pids.begin(), flat_pids.end(), rng);
+  std::vector<int32_t> seg_pids = flat_pids;
+  seg_pids[0] = (256 << nk::kDsaSegShift) | 2;
+  seg_pids[256] = (256 << nk::kDsaSegShift) | 5;   // pos 16384
+  seg_pids[512] = (256 << nk::kDsaSegShift) | 9;   // pos 32768
+  seg_pids[1024] = (256 << nk::kDsaSegShift) | 13; // pos 65536
+  Buffer<int32_t> d_flat_pids(flat_pids), d_seg_pids(seg_pids);
+
+  const size_t win_panels = nk::dsa_panel_scratch_panels(n, rows, nk::dsa_detail::kPanelWindow);
+  Buffer<nk::dsa_detail::IndexPanel> panels(win_panels);
+  Buffer<float> scores(size_t(n) * rows);
+  Buffer<int> ids_ref(size_t(rows) * nk::kDsaTopK), ids_got(size_t(rows) * nk::kDsaTopK);
+
+  // Reject misaligned/negative key_window and reuse on multi-window calls.
+  const nk::DsaBatch full{rows, n, n - rows};
+  check(nk::launch_dsa_panel_scores(dq.data, dp.data, scores.data, full, panels.data, true, stream, -16) ==
+            hipErrorInvalidValue,
+        "negative key_window");
+  check(nk::launch_dsa_panel_scores(dq.data, dp.data, scores.data, full, panels.data, true, stream, 17) ==
+            hipErrorInvalidValue,
+        "misaligned key_window");
+  check(nk::launch_dsa_panel_scores(dq.data, dp.data, scores.data, full, panels.data, false, stream,
+                                    nk::dsa_detail::kPanelWindow) == hipErrorInvalidValue,
+        "multi-window cannot reuse prior keys");
+
+  struct Case { int ctx; int q; int first; int win; int mode; };
+  // mode 0 = contiguous flat, 1 = permuted flat page_ids, 2 = multi-segment idx_segs + overflow.
+  for (const auto& tc : {Case{34817, 19, 32000, nk::dsa_detail::kPanelWindow, 0},
+                         Case{34817, 19, 32000, 128, 1},
+                         Case{n, rows, n - rows, nk::dsa_detail::kPanelWindow, 2},
+                         Case{n, 1, -1, nk::dsa_detail::kPanelWindow, 2}}) {
+    const nk::DsaBatch batch{tc.q, tc.ctx, tc.first,
+                             tc.mode == 0 ? nullptr : (tc.mode == 1 ? d_flat_pids.data : d_seg_pids.data),
+                             nullptr,
+                             tc.mode == 2 ? d_segs.data : nullptr};
+    const nk::DsaIndexPage* pg_arg = tc.mode == 2 ? nullptr : dp.data;
+    const size_t bytes = size_t(tc.q) * tc.ctx * sizeof(float);
+    HIP_DSA(hipMemsetAsync(scores.data, 0xaa, bytes, stream));
+    HIP_DSA((nk::launch_dsa_index_scores<6, false>(dq.data, pg_arg, scores.data, batch, stream)));
+    HIP_DSA(nk::launch_dsa_select(scores.data, ids_ref.data, batch, nk::kDsaTopK, stream));
+    const auto control = scores.read(stream);
+    const auto ref_ids = ids_ref.read(stream);
+    HIP_DSA(hipMemsetAsync(scores.data, 0x55, bytes, stream));
+    HIP_DSA(nk::launch_dsa_panel_scores(dq.data, pg_arg, scores.data, batch, panels.data, true, stream, tc.win));
+    HIP_DSA(nk::launch_dsa_select(scores.data, ids_got.data, batch, nk::kDsaTopK, stream));
+    const auto actual = scores.read(stream);
+    const auto got_ids = ids_got.read(stream);
+    check(!std::memcmp(actual.data(), control.data(), bytes), "windowed WMMA index bit parity");
+    check(std::equal(ref_ids.begin(), ref_ids.begin() + size_t(tc.q) * nk::kDsaTopK, got_ids.begin()),
+          "windowed WMMA top-k ID parity");
+  }
+}
+
 void index_test(hipStream_t stream) {
   constexpr int n = 2115, count = 4, k = 2048;
   const nk::DsaBatch batch{count, n, n - count};
@@ -523,6 +627,7 @@ int main(int argc, char** argv) {
   index_test(stream);
   panel_index_test(stream, 2115, 19, false);
   panel_index_test(stream, 16384, 256, bench);
+  panel_window_test(stream);
   for (int stride : {16, 1}) {
     index_cutoff_test(stream, stride, 1, 0x1p-13f);
     index_cutoff_test(stream, stride, 448, 0x1p-9f);  // Largest and smallest nonzero E4M3FN values.
