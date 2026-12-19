@@ -6,6 +6,8 @@
 //   1. Chunked prefill (fast prefill above 140 tokens) and 80 decode steps across page boundaries.
 //   2. Cross-slot batched decode with one flat and one paged slot.
 //   3. DSpark verify, rollback across a page boundary, and continued decode.
+//   4. Dsv41PagedKvManager with Dsv41GpuPagedStorage: a turn, then a grid turn checkpoint hit on another slot
+//      and an off-grid hit (partial tail page) on a dirty slot. The restored continuation matches flat.
 // Runs for the native FP4/FP8 tier and the BF16 tier, in default and CRUCIBLE_EXACT=1 numerics.
 #ifndef MODULAR_BUILD
 #define MODULAR_BUILD 1
@@ -14,6 +16,7 @@
 #define MODULAR_SKIP_SHARED_GLOBALS 1
 #endif
 
+#include "../../engine/ffi/deepseekv41_gpu_paged_storage.h"
 #include "../../engine/layers/numerics.h"
 #include "../../engine/model/deepseekv41/dspark.h"
 #include "../../engine/model/deepseekv41/gpu_state.h"
@@ -283,6 +286,126 @@ static void TestVerifyRollbackAcrossPage(DeepseekV41GpuModel& m, const Dsv41Devi
   CHECK(ps.bound.size() >= 2u);
 }
 
+// The real pool manager drives the device: prompt pages at open, decode growth through the overflow page,
+// O(1) turn checkpoints, and prefix hits that restore a checkpoint into another, dirty slot.
+static void TestManagerTurnCheckpoints(DeepseekV41GpuModel& m, const Dsv41DeviceWeights& w, bool native, bool exact,
+                                       hipStream_t stream) {
+  namespace dff = crucible::ffi::deepseekv41;
+  const auto& cfg = w.cfg;
+  const int V = cfg.geom.vocab_size;
+  const auto tier = native ? KvPrecisionTier::kNativeFp4Fp8 : KvPrecisionTier::kBf16;
+  const auto geom = ComputeDsv41PagedKvGeometry(cfg, true, tier);
+  constexpr uint32_t pps = 4;
+  Dsv41UnifiedKvSlab slab;
+  slab.Init(geom, pps, 2);
+  CHECK(slab.TryAllocateSegment(0) && slab.TryAllocateSegment(1));
+  dff::Dsv41GpuPagedStorage storage(cfg, slab, 2, stream);
+  Dsv41DeviceState s0, s1;
+  s0.InitPaged(cfg, kCtx, true, slab.device, Dsv41OverflowGpuPageId(0), w.engram_token_map, native);
+  s1.InitPaged(cfg, kCtx, true, slab.device, Dsv41OverflowGpuPageId(1), w.engram_token_map, native);
+  storage.AttachSlot(0, &s0);
+  storage.AttachSlot(1, &s1);
+  CHECK(storage.TurnCheckpointBytes(s0) == geom.checkpoint_bytes);
+  dff::Dsv41PagedKvOptions o;
+  o.pages_per_segment = pps;
+  o.initial_segments = 2;
+  o.min_segments = 1;
+  o.max_segments = 6;
+  o.max_slots = 2;
+  o.reserve_bytes = 1ULL << 20;
+  o.idle_shrink_seconds = 1e9;
+  o.mtp_enabled = true;
+  o.tier = tier;
+  o.cache_budget_bytes = 64ULL << 20;
+  dff::Dsv41PagedKvManager mgr(cfg, storage, o);
+  mgr.SetHostPressureOverrideForTest(crucible::nemochonk::HostPressureSample{100ULL << 30, 0.1, true});
+  const std::vector<Dsv41ImageInput> no_images;
+  auto coherent = [](size_t n) {
+    dff::Dsv41CheckpointState c;
+    c.tokens = n;
+    c.written_tokens = n;
+    c.pos = int(n);
+    c.decoder_window_valid = true;
+    return c;
+  };
+  auto commit = [&](int slot, uint64_t seq, int tok, Dsv41DeviceState& st) {
+    CHECK(mgr.CommitDecodeTokens(slot, seq, std::span<const int>(&tok, 1), true, false, [](uint64_t) {}) ==
+          dff::Dsv41PagedKvManager::CommitOutcome::Ok);
+    mgr.MarkWrittenTokens(seq, size_t(st.pos));
+  };
+
+  // Turn 1 on slot 0: 150-token prompt, then 42 decode steps to a 192-token page boundary.
+  const auto prompt = MakePrompt(150, V, 5150u);
+  Dsv41DeviceState ref;
+  ref.Init(cfg, kCtx, true, w.engram_token_map, native);
+  std::vector<float> lf, lp;
+  Prefill(m, prompt, ref, exact, stream, lf);
+  const auto o1 = mgr.OpenSequence(0, 1, 1, crucible::kLocalTenant, "", prompt, no_images, false, "auto", true);
+  CHECK(o1.admitted && o1.matched_tokens == 0);
+  Prefill(m, prompt, s0, exact, stream, lp);
+  CheckBits(lp, lf, "mgr_prefill");
+  mgr.MarkWrittenTokens(1, prompt.size());
+  mgr.CanonicalizeCompletedBlocks(0, 1, prompt.size() / 64);
+  CHECK(mgr.CaptureCheckpoint(0, 1, o1.effective_tenant, prompt, no_images, coherent(prompt.size()), false));
+  std::vector<int> hist = prompt;
+  int tok = Argmax(lf, 0, V);
+  for (int step = 0; step < 42; ++step) {
+    const auto f = RunDsv41ForwardTu(m, {tok}, ref, false, exact, stream);
+    const auto g = RunDsv41ForwardTu(m, {tok}, s0, false, exact, stream);
+    commit(0, 1, tok, s0);
+    CheckBits(g, f, "mgr_decode");
+    hist.push_back(tok);
+    tok = Argmax(f, 0, V);
+  }
+  CHECK(hist.size() == 192u && mgr.SequencePoolTokenCount(1) == 192u);
+  mgr.CanonicalizeCompletedBlocks(0, 1, 3);
+  CHECK(mgr.CaptureCheckpoint(0, 1, o1.effective_tenant, hist, no_images, coherent(hist.size()), false));
+  mgr.ReleaseSequence(0, 1, true);
+
+  // Turn 2 on slot 1 (dirty window, compressor and Engram state): grid hit at 192 tokens.
+  {
+    std::vector<float> junk;
+    Prefill(m, MakePrompt(30, V, 31u), s1, exact, stream, junk);
+  }
+  std::vector<int> fresh{tok};
+  for (int i = 0; i < 9; ++i) fresh.push_back((tok + 17 * (i + 1)) % (V - 4) + 3);
+  std::vector<int> p2 = hist;
+  p2.insert(p2.end(), fresh.begin(), fresh.end());
+  const auto o2 = mgr.OpenSequence(1, 2, 2, crucible::kLocalTenant, "", p2, no_images, false, "auto", true);
+  CHECK(o2.admitted && o2.matched_tokens == 192u);
+  storage.FinishRestore(1, o2.matched_tokens, o2.matched_mtp_valid);
+  const auto f2 = RunDsv41ForwardTu(m, fresh, ref, false, exact, stream);
+  const auto g2 = RunDsv41ForwardTu(m, fresh, s1, false, exact, stream);
+  mgr.MarkWrittenTokens(2, size_t(s1.pos));
+  CheckBits(g2, f2, "mgr_grid_restore");
+  tok = Argmax(f2, 0, V);
+  for (int step = 0; step < 12; ++step) {
+    const auto f = RunDsv41ForwardTu(m, {tok}, ref, false, exact, stream);
+    const auto g = RunDsv41ForwardTu(m, {tok}, s1, false, exact, stream);
+    commit(1, 2, tok, s1);
+    CheckBits(g, f, "mgr_grid_decode");
+    tok = Argmax(f, 0, V);
+  }
+  mgr.ReleaseSequence(1, 2, true);
+
+  // Turn 3 on slot 0 (still holds turn 1 state): off-grid hit at 150 tokens restores a 22-token tail page.
+  std::vector<int> p3 = prompt;
+  for (int i = 0; i < 6; ++i) p3.push_back((7 * i + 11) % (V - 4) + 3);
+  const std::vector<int> suffix(p3.begin() + 150, p3.end());
+  Dsv41DeviceState ref3;
+  ref3.Init(cfg, kCtx, true, w.engram_token_map, native);
+  std::vector<float> l3;
+  Prefill(m, prompt, ref3, exact, stream, l3);
+  const auto f3 = RunDsv41ForwardTu(m, suffix, ref3, false, exact, stream);
+  const auto o3 = mgr.OpenSequence(0, 3, 3, crucible::kLocalTenant, "", p3, no_images, false, "auto", true);
+  CHECK(o3.admitted && o3.matched_tokens == 150u);
+  storage.FinishRestore(0, o3.matched_tokens, o3.matched_mtp_valid);
+  const auto g3 = RunDsv41ForwardTu(m, suffix, s0, false, exact, stream);
+  CheckBits(g3, f3, "mgr_offgrid_restore");
+  mgr.ReleaseSequence(0, 3, false);
+  CHECK(mgr.Pool().Counts().Conserved());
+}
+
 static void TestSlabHostOps(Dsv41UnifiedKvSlab& slab, hipStream_t stream) {
   const auto& g = slab.geom;
   std::vector<uint8_t> a(g.page_payload_bytes), b(g.page_payload_bytes, 0);
@@ -335,6 +458,7 @@ int main() {
     TestBatchedDecode(*gm.p, w, slab, native, exact, stream);
     TestVerifyRollbackAcrossPage(*gm.p, w, slab, native, exact, stream);
     TestSlabHostOps(slab, stream);
+    TestManagerTurnCheckpoints(*gm.p, w, native, exact, stream);
     HIP_OK(hipStreamSynchronize(stream));
     std::printf("  [%s] native=%d page_bytes=%zu logits_checked=%llu\n", g_failures ? "FAIL" : "OK", native ? 1 : 0,
                 geom.page_payload_bytes, static_cast<unsigned long long>(g_logits_checked));

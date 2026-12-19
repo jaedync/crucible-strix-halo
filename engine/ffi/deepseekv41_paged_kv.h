@@ -65,6 +65,8 @@ struct Dsv41PagedKvOptions {
   size_t cache_budget_bytes = 0;
   double idle_shrink_seconds = 45.0;
   bool mtp_enabled = true;
+  // Row format of the device pages; must match the slab and the paged device states.
+  dsv::KvPrecisionTier tier = dsv::KvPrecisionTier::kNativeFp4Fp8;
   std::string state_dir;
   int state_disk_gib = 64;
   int state_disk_write_gib_per_day = 300;
@@ -172,7 +174,7 @@ class Dsv41PagedKvManager {
 
   Dsv41PagedKvManager(const dsv::DeepseekV41Config& cfg, Dsv41PagedStorage& storage, Dsv41PagedKvOptions opts)
       : cfg_(cfg),
-        geom_(dsv::ComputeDsv41PagedKvGeometry(cfg, opts.mtp_enabled)),
+        geom_(dsv::ComputeDsv41PagedKvGeometry(cfg, opts.mtp_enabled, opts.tier)),
         storage_(storage),
         opts_(std::move(opts)),
         start_time_(Clock::now()),
