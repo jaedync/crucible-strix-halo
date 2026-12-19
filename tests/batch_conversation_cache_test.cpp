@@ -56,6 +56,32 @@ struct Cache {
   }
 };
 
+static void PdBaseLeases() {
+  const auto ids = Tokens(1, 40);
+  constexpr auto session = CacheRetention::Session;
+  // An exact-key replacement removes the old entry even when the budget has room.
+  Cache roomy(1, 2);
+  assert(roomy.Capture(ids, 8, session));
+  auto base = roomy.cache.FindLongestPrefix(ids, roomy.policy, 8);
+  assert(base && !roomy.Capture(ids, 8, session));
+  base.reset();
+  assert(roomy.Capture(ids, 8, session));
+
+  // The receiver can acquire a deferred victim between admission and insertion.
+  Cache full(1, 1);
+  assert(full.Capture(ids, 8, session));
+  assert(!full.cache.Capture(ids, full.policy, {16, session}, 64, kDefaultHostReserve + 64, [&] {
+    base = full.cache.FindLongestPrefix(ids, full.policy, 8);
+    auto s = std::make_shared<Snapshot>();
+    s->hist.assign(ids.begin(), ids.begin() + 16);
+    s->resume = BatchFrontierResume(16, 39);
+    return s;
+  }));
+  assert(base && !full.cache.Evictions());
+  base.reset();
+  assert(full.Capture(ids, 16, session));
+}
+
 // Cache policy: superseded Session frontiers leave first, Shared ones never become superseded.
 static void SupersededFirst() {
   const auto x = Tokens(1, 40), y = Tokens(101, 40);
@@ -1549,6 +1575,7 @@ int main() {
   SpillRoom();
   QueueInTheBudget();
   HostReserve();
+  PdBaseLeases();
   SupersededFirst();
   HeaderFrontier();
   KeyedEntries();
