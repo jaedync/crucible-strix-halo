@@ -18,8 +18,9 @@ is unchanged.
 
 The server forwards these options to the DeepSeek-V4.1 plugin through its engine options. The
 Rust memory-fit accounting validates the sidecar manifest and replaces the counted routed
-expert device bytes with the configured cache size, both 4 KiB-padded pinned staging buffers,
-and therefore admission counts the dense weights plus the cache and staging.
+expert device bytes with the configured cache size and both 4 KiB-padded pinned staging
+buffers, so admission conservatively counts the dense weights plus the cache and staging even
+when the plugin uses the integrated-UMA direct-arena path below.
 
 ## Sidecar
 
@@ -49,14 +50,27 @@ python3 tools/build_dsv41_expert_sidecar.py \
 
 The plugin validates the metadata, checkpoint/geometry fingerprint, section alignment, exact
 tensor sizes, EXL3 width codes and non-overlapping record spans before opening the arena. It
-verifies each record's SHA-256 digest after reading and before the H2D upload. It reads complete
-records with `O_DIRECT` (falling back to buffered reads on alignment/short-read errors), caches
-them in a byte-addressed UMA arena with global LRU eviction, compacts resident records if
-best-fit fragmentation exhausts the arena, and updates one shared `Dsv41DeviceExpert` table
-(zeroing unused slots) before each MoE sublayer. The existing MoE kernels and row partition
-run unchanged. The target decode graph is disabled while the cache is active because
-route-dependent host synchronization cannot be captured. DSpark drafting stays resident and
-keeps its graph.
+verifies each record's SHA-256 digest after reading and before the record becomes visible to
+the compute stream. On integrated UMA devices the arena is pinned host memory (`hipHostMalloc`),
+which the GPU can read at full memory bandwidth: buffered `pread` fills it directly (with
+`POSIX_FADV_DONTNEED` keeping the pages out of page cache), removing the staging copy and the
+per-record H2D transfer on the critical path. The store checks `hipDeviceAttributeIntegrated`
+and maps the arena with `hipHostGetDevicePointer` so descriptor pointers use the GPU view of
+the host memory. (The server sets `HSA_USE_SVM=0` before ROCr init, so Linux `O_DIRECT` cannot
+pin these pages; buffered reads into the arena are faster than staged `O_DIRECT`.) On discrete
+devices or if that allocation fails, the store falls back to device memory with two pinned
+staging buffers, `O_DIRECT` reads and the double-buffered H2D pipeline. Multiple misses in one
+MoE layer are loaded and digested concurrently on a bounded worker pool; a single miss runs
+inline. Eviction prefers the least-recently-used expert from the current layer before falling
+back to the global LRU, avoiding cyclic thrash when the cache is slightly smaller than all
+layers' hot working sets. The store keeps one `Dsv41DeviceExpert` descriptor table per layer
+and uploads only layers whose descriptors changed, so all-hit MoE layers and decode steps
+perform no table copy at all. Evicted slots are cleared and moved records refresh their
+descriptor pointers after compaction, dirtying only the affected layer tables. Records are
+compacted toward offset zero if best-fit fragmentation exhausts the arena. The existing MoE
+kernels and row partition run unchanged. The target decode graph is disabled while the cache
+is active because route-dependent host synchronization cannot be captured. DSpark drafting
+stays resident and keeps its graph.
 
 ## Mia 1214 pack compatibility
 

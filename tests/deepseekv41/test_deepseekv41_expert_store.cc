@@ -34,6 +34,8 @@ namespace {
 
 int g_fail_memcpy_call = 0;
 int g_memcpy_calls = 0;
+bool g_fail_host_malloc = false;
+bool g_integrated = true;
 
 }  // namespace
 
@@ -51,6 +53,35 @@ hipError_t hipFree(void* ptr) {
 
 hipError_t hipHostRegister(void*, size_t, unsigned int) { return hipSuccess; }
 hipError_t hipHostUnregister(void*) { return hipSuccess; }
+
+hipError_t hipHostMalloc(void** ptr, size_t bytes, unsigned int) {
+  if (g_fail_host_malloc) return 1;
+  void* p = nullptr;
+  if (posix_memalign(&p, 4096, bytes ? bytes : 1) != 0) return 1;
+  *ptr = p;
+  return hipSuccess;
+}
+
+hipError_t hipHostFree(void* ptr) {
+  std::free(ptr);
+  return hipSuccess;
+}
+
+hipError_t hipGetDevice(int* device) {
+  *device = 0;
+  return hipSuccess;
+}
+
+hipError_t hipDeviceGetAttribute(int* value, int attribute, int) {
+  if (attribute != hipDeviceAttributeIntegrated) return 1;
+  *value = g_integrated ? 1 : 0;
+  return hipSuccess;
+}
+
+hipError_t hipHostGetDevicePointer(void** ptr, void* host_ptr, unsigned int) {
+  *ptr = host_ptr;
+  return hipSuccess;
+}
 
 hipError_t hipMemset(void* ptr, int value, size_t bytes) {
   std::memset(ptr, value, bytes);
@@ -437,10 +468,12 @@ void TestEvictionCompactionAndRollback() {
     CHECK(store.DeviceTable() != nullptr);
   }
 
+  g_fail_host_malloc = true;
   {
     Dsv41ExpertStore store(settings, 2, 6, 128, 128);
     DriveCompactionSequence(store, stream);
     // Fail the second compaction move's H2D copy after one resident has already moved.
+    // Force the legacy device-arena fallback so compaction still runs through HIP copies.
     g_memcpy_calls = 0;
     g_fail_memcpy_call = 4;
     CHECK(ThrowsContaining([&] { store.PrepareLayer(1, {4, 0, 1, 2, 5}, stream); }, "HIP error"));
@@ -450,6 +483,7 @@ void TestEvictionCompactionAndRollback() {
     store.PrepareLayer(1, {4, 0, 1, 2}, stream);
     store.PrepareLayer(1, {4, 0, 1, 2, 5}, stream);
   }
+  g_fail_host_malloc = false;
 
   CHECK(hipStreamDestroy(stream) == hipSuccess);
 }
@@ -473,6 +507,41 @@ void TestPayloadDigestVerification() {
   CHECK(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking) == hipSuccess);
   const crucible::FatalScope fatal_scope(crucible::FatalMode::kThrow);
   CHECK(ThrowsContaining([&] { store.PrepareLayer(0, {0}, stream); }, "record digest mismatch"));
+  CHECK(hipStreamDestroy(stream) == hipSuccess);
+}
+
+void TestDeviceTableClearingAndFallbackArena() {
+  TempDir dir("device-table");
+  WriteCheckpoint(dir.path / "ckpt");
+  const auto data = MakeSidecar(dir.path / "ckpt", 2, 2, 128, 128, {1, 1, 1, 1});
+  WriteSidecar(dir.path / "sidecar", data);
+  const uint64_t record_len = std::stoull(data.rows[0][3]);
+  const auto settings = Settings(dir, 2ull * record_len);
+  hipStream_t stream = nullptr;
+  CHECK(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking) == hipSuccess);
+  const crucible::FatalScope fatal_scope(crucible::FatalMode::kThrow);
+  {
+    Dsv41ExpertStore store(settings, 2, 2, 128, 128);
+    CHECK(store.DeviceTable(0) != store.DeviceTable(1));
+    store.PrepareLayer(0, {0, 1}, stream);
+    CHECK(store.DeviceTable(0)[0].w1.tiles != nullptr);
+    CHECK(store.DeviceTable(1)[0].w1.tiles == nullptr);
+    // Loading layer 1 evicts layer 0 from the one-layer cache and clears its device slots.
+    store.PrepareLayer(1, {0, 1}, stream);
+    CHECK(store.DeviceTable(0)[0].w1.tiles == nullptr);
+    CHECK(store.DeviceTable(0)[0].w1.in_scale == nullptr);
+    CHECK(store.DeviceTable(1)[0].w1.tiles != nullptr);
+    store.PrepareLayer(0, {0}, stream);
+    CHECK(store.DeviceTable(0)[0].w1.tiles != nullptr);
+  }
+  // A discrete (non-integrated) device must skip the host-pinned arena and use the staged path.
+  g_integrated = false;
+  {
+    Dsv41ExpertStore store(settings, 2, 2, 128, 128);
+    store.PrepareLayer(0, {0}, stream);
+    CHECK(store.DeviceTable(0)[0].w1.tiles != nullptr);
+  }
+  g_integrated = true;
   CHECK(hipStreamDestroy(stream) == hipSuccess);
 }
 
@@ -505,6 +574,7 @@ int main() {
   TestManifestValidationRejectsBadSidecars();
   TestEvictionCompactionAndRollback();
   TestPayloadDigestVerification();
+  TestDeviceTableClearingAndFallbackArena();
   TestLayerWorkingSetAdmission();
   if (g_failures != 0) {
     std::fprintf(stderr, "%d expert_store test(s) failed\n", g_failures);

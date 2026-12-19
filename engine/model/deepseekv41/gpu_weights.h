@@ -822,7 +822,7 @@ inline Dsv41DeviceWeights LoadDeepseekV41GpuWeights(const std::string& dir, bool
       dl.all_experts_exl3 = true;
       dl.all_experts_dense = false;
       dl.moe_widths = Dsv41MoeWidths::Detect(dl.experts);
-      dl.d_experts = out.expert_store->DeviceTable();
+      dl.d_experts = out.expert_store->DeviceTable(layer_idx);
     } else {
       const size_t expert_start = ops.size();
       dl.experts.resize(static_cast<size_t>(g.n_routed_experts));
