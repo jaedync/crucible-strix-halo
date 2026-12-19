@@ -88,11 +88,13 @@ class Dsv41GpuPagedStorage final : public Dsv41PagedStorage {
       HIP_OK(hipMemcpyWithStream(dst_host + off, dev, n, hipMemcpyDeviceToHost, stream_));
       off += n;
     });
+    // The tail ends at the device position, even if the host cache still holds rejected draft tokens.
     const auto& cache = st.engram_hash.Cache();
+    const size_t end = std::min(cache.size(), size_t(std::max(0, st.pos)));
     const size_t tail = size_t(slab_.geom.engram_tail_tokens);
     for (size_t i = 0; i < tail; ++i) {
       const size_t from_end = tail - i;
-      const int32_t v = cache.size() >= from_end ? cache[cache.size() - from_end] : dsv::EngramHashState::kDead;
+      const int32_t v = end >= from_end ? cache[end - from_end] : dsv::EngramHashState::kDead;
       std::memcpy(dst_host + off + i * sizeof(int32_t), &v, sizeof(int32_t));
     }
   }
