@@ -281,6 +281,7 @@ struct GrowResult {
   GrowStatus status = GrowStatus::Ok;
   uint32_t cow_copies = 0;
   uint32_t allocated_pages = 0;
+  uint32_t deduplicated_pages = 0;
   std::optional<CowCopyDesc> cow_copy;
   std::vector<uint64_t> preempted_request_ids;
 };
@@ -378,13 +379,15 @@ class KvPagePool {
     return out;
   }
 
-  // Computes the longest exact prefix-tree match and exact page allocation requirement without mutating state.
+  // Computes the longest exact prefix-tree match (bounded by max_match_tokens) and exact page
+  // allocation requirement without mutating state.
   PrefixPlan PlanPrefix(const StateTenant& tenant, std::span<const int32_t> tokens,
-                        std::span<const ImageSpanDesc> images = {}) const {
+                        std::span<const ImageSpanDesc> images = {},
+                        size_t max_match_tokens = std::numeric_limits<size_t>::max()) const {
     PrefixPlan plan;
     const size_t total_pages = PagesForTokens(tokens.size());
     plan.total_pages_needed = static_cast<uint32_t>(total_pages);
-    const size_t full_blocks = tokens.size() / kKvPageTokens;
+    const size_t full_blocks = std::min(tokens.size(), max_match_tokens) / kKvPageTokens;
     BlockDigest parent_hash{};
     uint32_t parent_node = kInvalidTreeNode;
 
@@ -424,16 +427,21 @@ class KvPagePool {
     return uint64_t(counts_.free_pages) + uint64_t(evictable_cold) >= uint64_t(plan.new_pages_needed);
   }
 
-  // Opens an active sequence, sharing matched prefix pages zero-copy and allocating only unmatched blocks.
+  // Opens an active sequence, sharing matched prefix pages (up to max_prefix_match_tokens) zero-copy
+  // and allocating unmatched blocks. When canonicalize_unmatched=false, unmatched full blocks stay
+  // private (active_ref=1, tree_node=kInvalidTreeNode) until the caller finishes writing KV and calls
+  // CanonicalizeCompletedBlocks().
   bool OpenSequence(uint64_t seq_id, const StateTenant& tenant, std::span<const int32_t> tokens,
                     std::span<const ImageSpanDesc> images, PoolClock clock, uint64_t admit_order,
-                    AdmitResult* out_result = nullptr) {
+                    AdmitResult* out_result = nullptr,
+                    size_t max_prefix_match_tokens = std::numeric_limits<size_t>::max(),
+                    bool canonicalize_unmatched = true) {
     if (seq_id == 0 || tokens.empty() ||
         tokens.size() > static_cast<size_t>(std::numeric_limits<int32_t>::max()) ||
         sequences_.contains(seq_id)) {
       return false;
     }
-    const PrefixPlan plan = PlanPrefix(tenant, tokens, images);
+    const PrefixPlan plan = PlanPrefix(tenant, tokens, images, max_prefix_match_tokens);
     if (!CanAdmitPlan(plan)) return false;
 
     ActiveSequence seq;
@@ -474,14 +482,21 @@ class KvPagePool {
       for (size_t b = plan.matched_nodes.size(); b < full_blocks; ++b) {
         const size_t start = b * kKvPageTokens;
         const auto block_tokens = tokens.subspan(start, kKvPageTokens);
-        const BlockDigest img_digest = ComputeBlockImageDigest(images, start, kKvPageTokens);
-        const BlockDigest block_hash = ComputePrefixBlockHash(tenant, parent_hash, block_tokens, img_digest);
         const int32_t page_id = fresh[fresh_idx++];
-        const uint32_t node_id = AttachFullPageToTree(page_id, tenant, parent_node, block_hash, img_digest, block_tokens);
+        if (canonicalize_unmatched) {
+          const BlockDigest img_digest = ComputeBlockImageDigest(images, start, kKvPageTokens);
+          const BlockDigest block_hash = ComputePrefixBlockHash(tenant, parent_hash, block_tokens, img_digest);
+          const uint32_t node_id =
+              AttachFullPageToTree(page_id, tenant, parent_node, block_hash, img_digest, block_tokens);
+          seq.block_hashes.push_back(block_hash);
+          parent_hash = block_hash;
+          parent_node = node_id;
+        } else {
+          PageDesc& desc = pages_[static_cast<size_t>(page_id)];
+          desc.partial_len = kKvPageTokens;
+          std::copy(block_tokens.begin(), block_tokens.end(), desc.partial_tokens.begin());
+        }
         seq.page_ids.push_back(page_id);
-        seq.block_hashes.push_back(block_hash);
-        parent_hash = block_hash;
-        parent_node = node_id;
         ++stats_.prefix_page_misses;
         ++allocated;
       }
@@ -629,8 +644,9 @@ class KvPagePool {
 
       if (seq.partial_tokens == kKvPageTokens) {
         if (canonicalize_completed) {
-          const bool deduplicated = CanonicalizeCompletedTail(seq);
-          if (deduplicated && res.cow_copy.has_value() && res.cow_copy->dst_page_id == tail_id) {
+          bool tail_dedup = false;
+          res.deduplicated_pages += CanonicalizeUpToTail(seq, tail_dedup);
+          if (tail_dedup && res.cow_copy.has_value() && res.cow_copy->dst_page_id == tail_id) {
             res.cow_copy.reset();
           }
         }
@@ -654,7 +670,10 @@ class KvPagePool {
       tok_idx += take;
 
       if (take == kKvPageTokens) {
-        if (canonicalize_completed) CanonicalizeCompletedTail(seq);
+        if (canonicalize_completed) {
+          bool tail_dedup = false;
+          res.deduplicated_pages += CanonicalizeUpToTail(seq, tail_dedup);
+        }
         seq.partial_tokens = 0;
       } else {
         seq.partial_tokens = static_cast<uint32_t>(take);
@@ -669,16 +688,30 @@ class KvPagePool {
     return res;
   }
 
-  // Canonicalizes any full 64-token pages that were kept private during decode (e.g. before
-  // FinishTail rebased GEMV-decoded rows to WMMA-prefill rounding) into the prefix tree.
-  void CanonicalizeCompletedBlocks(uint64_t seq_id, size_t max_blocks = std::numeric_limits<size_t>::max()) {
+  // Canonicalizes any full 64-token pages that were kept private (e.g. during prefill before
+  // kernels finish writing, or during decode before FinishTail rebases GEMV rows to WMMA rounding).
+  // Returns the number of local private pages that deduplicated against existing prefix-tree nodes.
+  uint32_t CanonicalizeCompletedBlocks(uint64_t seq_id, size_t max_blocks = std::numeric_limits<size_t>::max()) {
     const auto it = sequences_.find(seq_id);
-    if (it == sequences_.end()) return;
+    if (it == sequences_.end()) return 0;
     ActiveSequence& seq = it->second;
     const size_t full_blocks = std::min(seq.tokens.size() / kKvPageTokens, max_blocks);
+    uint32_t dedup = 0;
     while (seq.block_hashes.size() < full_blocks) {
-      CanonicalizeBlockAt(seq, seq.block_hashes.size());
+      if (CanonicalizeBlockAt(seq, seq.block_hashes.size())) ++dedup;
     }
+    return dedup;
+  }
+
+  // Persisted daily wear ledger and auxiliary async write budget helpers (e.g. O(1) GDP checkpoints).
+  void RestoreDailyWrittenBytes(uint64_t day_id, uint64_t written_bytes) noexcept {
+    spill_budget_.RestoreDailyWrittenBytes(day_id, written_bytes);
+  }
+  SpillDecision TryReserveAuxiliarySpill(uint64_t bytes, PoolClock clock, SpillTicket& ticket_out) {
+    return spill_budget_.TryReserveAuxiliaryWrite(bytes, clock.now_s, clock.day_id, clock.nvme_temp_c, ticket_out);
+  }
+  bool CompleteAuxiliarySpill(SpillTicket& ticket, bool succeeded) noexcept {
+    return spill_budget_.Complete(ticket, succeeded);
   }
 
   // Attaches an O(1) GDP recurrent state checkpoint to a full 64-token prefix node of an active sequence.
@@ -979,7 +1012,7 @@ class KvPagePool {
         throw std::logic_error("active sequence page count mismatch");
       }
       const size_t full_blocks = seq.tokens.size() / kKvPageTokens;
-      if (seq.block_hashes.size() != full_blocks) {
+      if (seq.block_hashes.size() > full_blocks) {
         throw std::logic_error("active sequence block_hashes size mismatch");
       }
       if (seq.partial_tokens != static_cast<uint32_t>(seq.tokens.size() % kKvPageTokens)) {
@@ -1305,8 +1338,21 @@ class KvPagePool {
     return false;
   }
 
-  bool CanonicalizeCompletedTail(ActiveSequence& seq) {
-    return CanonicalizeBlockAt(seq, seq.block_hashes.size());
+  uint32_t CanonicalizeUpToTail(ActiveSequence& seq, bool& tail_deduplicated) {
+    tail_deduplicated = false;
+    const size_t full_blocks = seq.tokens.size() / kKvPageTokens;
+    if (full_blocks == 0) return 0;
+    const size_t tail_block = full_blocks - 1;
+    uint32_t dedup_count = 0;
+    while (seq.block_hashes.size() < full_blocks) {
+      const size_t idx = seq.block_hashes.size();
+      const bool d = CanonicalizeBlockAt(seq, idx);
+      if (d) {
+        ++dedup_count;
+        if (idx == tail_block) tail_deduplicated = true;
+      }
+    }
+    return dedup_count;
   }
 
   std::optional<GdpCheckpointMeta> DetachColdLeafNode(uint32_t node_id) {

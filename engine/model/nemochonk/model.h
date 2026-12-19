@@ -115,6 +115,9 @@ class Model {
   virtual std::span<const int> Greedy() const { return {}; }
   // Unified dynamic paged KV pool hooks (implemented by Network; no-op for unit-test fakes).
   virtual bool SupportsPagedKv() const { return false; }
+  virtual std::string SpillIdentityKey(bool draft) const {
+    return std::string("nemochonk-kv-v2|draft=") + (draft ? "1" : "0");
+  }
   virtual uint32_t ConfigureKvPool(uint32_t /*requested_pages*/, int /*slots*/, bool /*resume*/) { return 0; }
   virtual void BindSlotPages(int /*slot*/, std::span<const int32_t> /*page_ids*/) {}
   virtual void CopyPageRows(int32_t /*dst_page*/, int /*dst_slot*/, int32_t /*src_page*/, int /*src_slot*/,

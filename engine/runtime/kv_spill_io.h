@@ -1,5 +1,6 @@
 // Bounded async SSD spill store and NVMe Sensor 2 thermal monitor for unified paged KV eviction.
-// All directory and file I/O uses O_NOFOLLOW | O_CLOEXEC, atomic temp-file renames, and SHA-256 verification.
+// All directory and file I/O uses O_NOFOLLOW | O_CLOEXEC, atomic temp-file renames, owner checks,
+// runtime-identity scoping, and SHA-256 verification.
 #pragma once
 
 #include "kv_page_pool.h"
@@ -23,6 +24,7 @@
 #include <list>
 #include <mutex>
 #include <optional>
+#include <sstream>
 #include <string>
 #include <sys/stat.h>
 #include <thread>
@@ -33,8 +35,9 @@
 namespace crucible::nemochonk {
 
 // Reads live NVMe Sensor 2 temperature in Celsius from /sys/class/hwmon with a 0.5 s cache TTL.
-// Returns +inf (fail-closed -> DropThermal) if an NVMe sensor exists and fails to read; returns
-// nominal 40.0 C if the host exposes no NVMe hwmon device.
+// Takes the maximum across all NVMe hwmon devices, preferring Sensor 2 per device and failing
+// closed (+inf -> DropThermal) if hwmon enumeration fails or an NVMe Sensor 2 is unreadable.
+// Returns nominal 40.0 C only if the host exposes no NVMe hwmon device.
 class NvmeThermalReader {
  public:
   double ReadCelsius() {
@@ -46,13 +49,96 @@ class NvmeThermalReader {
     }
     last_sample_ = now;
     has_sample_ = true;
-    last_temp_c_ = ProbeSysfs();
+    last_temp_c_ = ProbeSysfs(hwmon_root_);
     return last_temp_c_;
   }
 
   void SetOverride(std::optional<double> temp_c) {
     std::lock_guard<std::mutex> lock(mu_);
     override_c_ = temp_c;
+  }
+
+  void SetHwmonRootForTest(std::filesystem::path root) {
+    std::lock_guard<std::mutex> lock(mu_);
+    hwmon_root_ = std::move(root);
+    has_sample_ = false;
+  }
+
+  static double ProbeSysfs(const std::filesystem::path& root = "/sys/class/hwmon") {
+    namespace fs = std::filesystem;
+    std::error_code root_ec;
+    if (!fs::exists(root, root_ec)) {
+      return root_ec ? std::numeric_limits<double>::infinity() : 40.0;
+    }
+
+    std::error_code dir_ec;
+    fs::directory_iterator it(root, dir_ec);
+    if (dir_ec) return std::numeric_limits<double>::infinity();
+
+    bool found_nvme = false;
+    double host_max = -std::numeric_limits<double>::infinity();
+    const fs::directory_iterator end;
+    for (; it != end; it.increment(dir_ec)) {
+      if (dir_ec) return std::numeric_limits<double>::infinity();
+      const auto name = ReadSmallFile(it->path() / "name");
+      if (!name || *name != "nvme") continue;
+      found_nvme = true;
+
+      bool dev_read_any = false;
+      bool dev_has_sensor2_label = false;
+      bool dev_sensor2_ok = false;
+      double dev_sensor2_max = -std::numeric_limits<double>::infinity();
+      double dev_fallback_max = -std::numeric_limits<double>::infinity();
+
+      for (int idx = 1; idx <= 16; ++idx) {
+        const fs::path input_path = it->path() / ("temp" + std::to_string(idx) + "_input");
+        const fs::path label_path = it->path() / ("temp" + std::to_string(idx) + "_label");
+        const auto label = ReadSmallFile(label_path);
+        const bool is_sensor2 = label && (*label == "Sensor 2" || *label == "sensor 2");
+        if (is_sensor2) dev_has_sensor2_label = true;
+
+        std::error_code file_ec;
+        const bool exists = fs::exists(input_path, file_ec);
+        if (file_ec || !exists) {
+          if (is_sensor2) return std::numeric_limits<double>::infinity();
+          continue;
+        }
+        const auto raw = ReadSmallFile(input_path);
+        if (!raw || raw->empty()) {
+          if (is_sensor2) return std::numeric_limits<double>::infinity();
+          continue;
+        }
+        try {
+          size_t parsed = 0;
+          const double temp_c = std::stod(*raw, &parsed) / 1000.0;
+          if (parsed != raw->size() || !std::isfinite(temp_c)) {
+            if (is_sensor2) return std::numeric_limits<double>::infinity();
+            continue;
+          }
+          dev_read_any = true;
+          dev_fallback_max = std::max(dev_fallback_max, temp_c);
+          if (is_sensor2) {
+            dev_sensor2_ok = true;
+            dev_sensor2_max = std::max(dev_sensor2_max, temp_c);
+          }
+        } catch (...) {
+          if (is_sensor2) return std::numeric_limits<double>::infinity();
+          continue;
+        }
+      }
+
+      if (dev_has_sensor2_label) {
+        if (!dev_sensor2_ok) return std::numeric_limits<double>::infinity();
+        host_max = std::max(host_max, dev_sensor2_max);
+      } else if (dev_read_any) {
+        host_max = std::max(host_max, dev_fallback_max);
+      } else {
+        return std::numeric_limits<double>::infinity();
+      }
+    }
+    if (dir_ec) return std::numeric_limits<double>::infinity();
+    if (!found_nvme) return 40.0;
+    return host_max;
   }
 
  private:
@@ -71,48 +157,8 @@ class NvmeThermalReader {
     return Trim(std::move(line));
   }
 
-  static double ProbeSysfs() {
-    namespace fs = std::filesystem;
-    std::error_code ec;
-    const fs::path root("/sys/class/hwmon");
-    if (!fs::exists(root, ec)) return 40.0;
-    bool found_nvme = false;
-    bool read_any = false;
-    bool found_sensor2 = false;
-    double sensor2_max = -std::numeric_limits<double>::infinity();
-    double fallback_max = -std::numeric_limits<double>::infinity();
-
-    for (const auto& entry : fs::directory_iterator(root, ec)) {
-      if (ec) break;
-      const auto name = ReadSmallFile(entry.path() / "name");
-      if (!name || *name != "nvme") continue;
-      found_nvme = true;
-      for (int idx = 1; idx <= 16; ++idx) {
-        const fs::path input_path = entry.path() / ("temp" + std::to_string(idx) + "_input");
-        if (!fs::exists(input_path, ec)) continue;
-        const auto raw = ReadSmallFile(input_path);
-        if (!raw || raw->empty()) continue;
-        try {
-          const double temp_c = std::stod(*raw) / 1000.0;
-          if (!std::isfinite(temp_c)) continue;
-          read_any = true;
-          fallback_max = std::max(fallback_max, temp_c);
-          const auto label = ReadSmallFile(entry.path() / ("temp" + std::to_string(idx) + "_label"));
-          if (label && (*label == "Sensor 2" || *label == "sensor 2")) {
-            found_sensor2 = true;
-            sensor2_max = std::max(sensor2_max, temp_c);
-          }
-        } catch (...) {
-          continue;
-        }
-      }
-    }
-    if (!found_nvme) return 40.0;
-    if (!read_any) return std::numeric_limits<double>::infinity();
-    return found_sensor2 ? sensor2_max : fallback_max;
-  }
-
   std::mutex mu_;
+  std::filesystem::path hwmon_root_ = "/sys/class/hwmon";
   std::optional<double> override_c_;
   std::chrono::steady_clock::time_point last_sample_{};
   bool has_sample_ = false;
@@ -124,11 +170,17 @@ struct SpillStoreConfig {
   uint64_t max_disk_bytes = uint64_t(64) << 30;
   uint32_t write_delay_ms = 0;
   uint64_t page_payload_bytes = crucible::kNemoPagePayloadBytes;
+  // Runtime identity digest scoping checkpoint, numerics mode (exact/packed), MTP enabled,
+  // ablation mode (stock/process/request), ablation sidecar SHA-256, and KV layout version.
+  BlockDigest runtime_identity{};
 };
 
 struct CompletedSpill {
   int32_t page_id = kInvalidPageId;
+  bool is_gdp = false;
+  SpillTicket aux_ticket{};
   bool succeeded = false;
+  uint64_t bytes_written = 0;
 };
 
 // Asynchronous bounded SSD spill writer and verified reader for 64-token KV pages and GDP checkpoints.
@@ -142,22 +194,10 @@ class KvPageSpillStore {
     if (!opened.Ok()) throw std::runtime_error("KvPageSpillStore: " + opened.message);
     root_fd_ = std::move(opened.fd);
 
-    constexpr char kSubdir[] = "kv_pages_v1";
-    if (::mkdirat(root_fd_.Get(), kSubdir, 0700) != 0 && errno != EEXIST) {
-      throw std::runtime_error("KvPageSpillStore: cannot create kv_pages_v1");
-    }
-    const int sub_fd = ::openat(root_fd_.Get(), kSubdir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-    if (sub_fd < 0) throw std::runtime_error("KvPageSpillStore: cannot open kv_pages_v1");
-    dir_fd_ = StateFd(sub_fd);
-    struct stat st{};
-    if (::fstat(dir_fd_.Get(), &st) != 0 || st.st_uid != ::geteuid()) {
-      throw std::runtime_error("KvPageSpillStore: kv_pages_v1 ownership check failed");
-    }
-    if ((st.st_mode & 07777) != 0700) {
-      if (::fchmod(dir_fd_.Get(), 0700) != 0) {
-        throw std::runtime_error("KvPageSpillStore: cannot chmod 0700 on kv_pages_v1");
-      }
-    }
+    kv_root_fd_ = OpenOwnedSubdir(root_fd_.Get(), "kv_pages_v1");
+    const std::string id_dir = IdentityDirName(cfg_.runtime_identity);
+    dir_fd_ = OpenOwnedSubdir(kv_root_fd_.Get(), id_dir.c_str());
+
     ScanExistingFiles();
     worker_ = std::thread([this] { WorkerLoop(); });
   }
@@ -174,21 +214,76 @@ class KvPageSpillStore {
   KvPageSpillStore(const KvPageSpillStore&) = delete;
   KvPageSpillStore& operator=(const KvPageSpillStore&) = delete;
 
-  static std::string PageFileStem(const PageKey& key) {
-    static constexpr char kTag[] = "crucible-kv-spill-file-v1";
+  static BlockDigest ComputeRuntimeIdentity(std::string_view key) {
+    static constexpr char kTag[] = "crucible-kv-runtime-identity-v2";
     Sha256 sha;
     sha.Update(reinterpret_cast<const uint8_t*>(kTag), sizeof(kTag) - 1);
+    sha.Update(reinterpret_cast<const uint8_t*>(key.data()), key.size());
+    return sha.Digest();
+  }
+
+  static std::string IdentityDirName(const BlockDigest& id) {
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out;
+    out.reserve(32);
+    for (size_t i = 0; i < 16; ++i) {
+      out.push_back(kHex[id[i] >> 4]);
+      out.push_back(kHex[id[i] & 0x0f]);
+    }
+    return out;
+  }
+
+  std::string PageFileStem(const PageKey& key) const {
+    return PageFileStemForIdentity(cfg_.runtime_identity, key);
+  }
+
+  static std::string PageFileStemForIdentity(const BlockDigest& runtime_identity, const PageKey& key) {
+    static constexpr char kTag[] = "crucible-kv-spill-file-v2";
+    Sha256 sha;
+    sha.Update(reinterpret_cast<const uint8_t*>(kTag), sizeof(kTag) - 1);
+    sha.Update(runtime_identity.data(), runtime_identity.size());
     sha.Update(key.tenant.data(), key.tenant.size());
     sha.Update(key.prefix_block_hash.data(), key.prefix_block_hash.size());
     sha.Update(key.image_digest.data(), key.image_digest.size());
     return sha.HexDigest();
   }
 
+  // Reads the persisted daily write ledger in kv_pages_v1/write-ledger for `today_day_id`.
+  uint64_t ReadDailyLedger(uint64_t today_day_id) {
+    std::lock_guard<std::mutex> lock(ledger_mu_);
+    const int fd = ::openat(kv_root_fd_.Get(), "write-ledger", O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return 0;
+    StateFd owned(fd);
+    struct stat st{};
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != ::geteuid() ||
+        st.st_size <= 0 || st.st_size > 256) {
+      return 0;
+    }
+    std::string text(static_cast<size_t>(st.st_size), '\0');
+    if (!ReadAll(fd, reinterpret_cast<uint8_t*>(text.data()), text.size())) return 0;
+    uint64_t day = 0, bytes = 0;
+    std::istringstream iss(text);
+    if (!(iss >> day >> bytes)) return 0;
+    if (day != today_day_id) return 0;
+    ledger_day_id_ = day;
+    ledger_written_bytes_ = bytes;
+    return bytes;
+  }
+
   // Enqueues an async write of `payload` (copied on host) for `page_id` and `key`.
-  void EnqueueSpill(int32_t page_id, const PageKey& key, std::vector<uint8_t> payload) {
+  void EnqueueSpill(int32_t page_id, const PageKey& key, std::vector<uint8_t> payload, uint64_t day_id = 0) {
     {
       std::lock_guard<std::mutex> lock(mu_);
-      queue_.push_back(SpillJob{page_id, key, std::move(payload)});
+      queue_.push_back(SpillJob{page_id, /*is_gdp=*/false, SpillTicket{}, day_id, key, std::move(payload)});
+    }
+    cv_.notify_one();
+  }
+
+  // Enqueues an async O(1) GDP checkpoint write charged through SpillBudget's auxiliary write path.
+  void EnqueueGdpSpill(const PageKey& key, std::vector<uint8_t> payload, SpillTicket aux_ticket, uint64_t day_id = 0) {
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      queue_.push_back(SpillJob{kInvalidPageId, /*is_gdp=*/true, aux_ticket, day_id, key, std::move(payload)});
     }
     cv_.notify_one();
   }
@@ -233,13 +328,6 @@ class KvPageSpillStore {
     return true;
   }
 
-  // Persists an O(1) GDP checkpoint alongside a prefix node key (best-effort, bounded by max_disk_bytes).
-  bool WriteGdpCheckpoint(const PageKey& key, std::span<const uint8_t> payload) {
-    if (payload.empty()) return false;
-    const std::string name = PageFileStem(key) + ".gdp";
-    return WriteVerifiedFile(name, kGdpMagic, key, payload.data(), payload.size());
-  }
-
   bool TryReloadGdpCheckpoint(const PageKey& key, std::vector<uint8_t>& out, size_t expected_bytes) {
     const std::string name = PageFileStem(key) + ".gdp";
     {
@@ -268,13 +356,16 @@ class KvPageSpillStore {
   }
 
  private:
-  static constexpr char kKvMagic[8] = {'C', 'R', 'K', 'V', 'P', '0', '0', '1'};
-  static constexpr char kGdpMagic[8] = {'C', 'R', 'G', 'D', 'P', '0', '0', '1'};
-  static constexpr size_t kHeaderBytes = 8 + 4 + 4 + 32 + 32 + 32;  // 112 bytes
+  static constexpr char kKvMagic[8] = {'C', 'R', 'K', 'V', 'P', '0', '0', '2'};
+  static constexpr char kGdpMagic[8] = {'C', 'R', 'G', 'D', 'P', '0', '0', '2'};
+  static constexpr size_t kHeaderBytes = 8 + 4 + 4 + 32 + 32 + 32 + 32;  // 144 bytes (includes runtime_identity)
   static constexpr size_t kDigestBytes = 32;
 
   struct SpillJob {
     int32_t page_id = kInvalidPageId;
+    bool is_gdp = false;
+    SpillTicket aux_ticket{};
+    uint64_t day_id = 0;
     PageKey key{};
     std::vector<uint8_t> payload;
   };
@@ -283,6 +374,25 @@ class KvPageSpillStore {
     std::string name;
     uint64_t bytes = 0;
   };
+
+  static StateFd OpenOwnedSubdir(int parent_fd, const char* subdir) {
+    if (::mkdirat(parent_fd, subdir, 0700) != 0 && errno != EEXIST) {
+      throw std::runtime_error(std::string("KvPageSpillStore: cannot create ") + subdir);
+    }
+    const int sub_fd = ::openat(parent_fd, subdir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (sub_fd < 0) throw std::runtime_error(std::string("KvPageSpillStore: cannot open ") + subdir);
+    StateFd fd(sub_fd);
+    struct stat st{};
+    if (::fstat(fd.Get(), &st) != 0 || st.st_uid != ::geteuid()) {
+      throw std::runtime_error(std::string("KvPageSpillStore: ownership check failed on ") + subdir);
+    }
+    if ((st.st_mode & 07777) != 0700) {
+      if (::fchmod(fd.Get(), 0700) != 0) {
+        throw std::runtime_error(std::string("KvPageSpillStore: cannot chmod 0700 on ") + subdir);
+      }
+    }
+    return fd;
+  }
 
   static bool WriteAll(int fd, const uint8_t* data, size_t bytes) {
     size_t off = 0;
@@ -323,6 +433,28 @@ class KvPageSpillStore {
     return uint32_t(src[0]) | (uint32_t(src[1]) << 8) | (uint32_t(src[2]) << 16) | (uint32_t(src[3]) << 24);
   }
 
+  void PersistDailyLedgerWrite(uint64_t day_id, uint64_t bytes) {
+    if (day_id == 0 || bytes == 0) return;
+    std::lock_guard<std::mutex> lock(ledger_mu_);
+    if (day_id > ledger_day_id_) {
+      ledger_day_id_ = day_id;
+      ledger_written_bytes_ = 0;
+    }
+    if (day_id == ledger_day_id_) {
+      ledger_written_bytes_ = KvSaturatingAdd(ledger_written_bytes_, bytes);
+    }
+    const std::string line = std::to_string(ledger_day_id_) + " " + std::to_string(ledger_written_bytes_) + "\n";
+    const uint64_t seq = tmp_seq_.fetch_add(1, std::memory_order_relaxed);
+    const std::string tmp = "write-ledger.tmp." + std::to_string(seq);
+    const int fd = ::openat(kv_root_fd_.Get(), tmp.c_str(),
+                            O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) return;
+    const bool ok = WriteAll(fd, reinterpret_cast<const uint8_t*>(line.data()), line.size()) && (::close(fd) == 0);
+    if (!ok || ::renameat(kv_root_fd_.Get(), tmp.c_str(), kv_root_fd_.Get(), "write-ledger") != 0) {
+      ::unlinkat(kv_root_fd_.Get(), tmp.c_str(), 0);
+    }
+  }
+
   void ScanExistingFiles() {
     const int dup_fd = ::dup(dir_fd_.Get());
     if (dup_fd < 0) return;
@@ -331,6 +463,7 @@ class KvPageSpillStore {
       ::close(dup_fd);
       return;
     }
+    const uid_t my_uid = ::geteuid();
     while (struct dirent* ent = ::readdir(dir)) {
       const std::string name(ent->d_name);
       if (name == "." || name == "..") continue;
@@ -340,7 +473,10 @@ class KvPageSpillStore {
       }
       if (!name.ends_with(".kvp") && !name.ends_with(".gdp")) continue;
       struct stat st{};
-      if (::fstatat(dir_fd_.Get(), name.c_str(), &st, AT_SYMLINK_NOFOLLOW) != 0 || !S_ISREG(st.st_mode)) continue;
+      if (::fstatat(dir_fd_.Get(), name.c_str(), &st, AT_SYMLINK_NOFOLLOW) != 0 ||
+          !S_ISREG(st.st_mode) || st.st_uid != my_uid) {
+        continue;
+      }
       const uint64_t bytes = static_cast<uint64_t>(std::max<off_t>(0, st.st_size));
       disk_lru_.push_back(DiskEntry{name, bytes});
       disk_map_[name] = std::prev(disk_lru_.end());
@@ -400,9 +536,10 @@ class KvPageSpillStore {
     std::memcpy(hdr.data(), magic, 8);
     PutU32(hdr.data() + 8, static_cast<uint32_t>(payload_bytes));
     PutU32(hdr.data() + 12, 0u);
-    std::memcpy(hdr.data() + 16, key.tenant.data(), 32);
-    std::memcpy(hdr.data() + 48, key.prefix_block_hash.data(), 32);
-    std::memcpy(hdr.data() + 80, key.image_digest.data(), 32);
+    std::memcpy(hdr.data() + 16, cfg_.runtime_identity.data(), 32);
+    std::memcpy(hdr.data() + 48, key.tenant.data(), 32);
+    std::memcpy(hdr.data() + 80, key.prefix_block_hash.data(), 32);
+    std::memcpy(hdr.data() + 112, key.image_digest.data(), 32);
 
     Sha256 sha;
     sha.Update(hdr.data(), hdr.size());
@@ -435,16 +572,17 @@ class KvPageSpillStore {
     if (fd < 0) return false;
     StateFd owned(fd);
     struct stat st{};
-    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != ::geteuid() ||
         static_cast<uint64_t>(st.st_size) != buf.size()) {
       return false;
     }
     if (!ReadAll(fd, buf.data(), buf.size())) return false;
     if (std::memcmp(buf.data(), magic, 8) != 0) return false;
     if (GetU32(buf.data() + 8) != expected_payload_bytes) return false;
-    if (std::memcmp(buf.data() + 16, expected_key.tenant.data(), 32) != 0 ||
-        std::memcmp(buf.data() + 48, expected_key.prefix_block_hash.data(), 32) != 0 ||
-        std::memcmp(buf.data() + 80, expected_key.image_digest.data(), 32) != 0) {
+    if (std::memcmp(buf.data() + 16, cfg_.runtime_identity.data(), 32) != 0 ||
+        std::memcmp(buf.data() + 48, expected_key.tenant.data(), 32) != 0 ||
+        std::memcmp(buf.data() + 80, expected_key.prefix_block_hash.data(), 32) != 0 ||
+        std::memcmp(buf.data() + 112, expected_key.image_digest.data(), 32) != 0) {
       return false;
     }
     Sha256 sha;
@@ -464,14 +602,25 @@ class KvPageSpillStore {
         queue_.pop_front();
         writing_ = true;
       }
-      if (cfg_.write_delay_ms > 0) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(cfg_.write_delay_ms));
+      bool ok = false;
+      const uint64_t payload_bytes = job.payload.size();
+      try {
+        if (cfg_.write_delay_ms > 0) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(cfg_.write_delay_ms));
+        }
+        const std::string ext = job.is_gdp ? ".gdp" : ".kvp";
+        const char* magic = job.is_gdp ? kGdpMagic : kKvMagic;
+        const std::string name = PageFileStem(job.key) + ext;
+        ok = WriteVerifiedFile(name, magic, job.key, job.payload.data(), job.payload.size());
+        if (ok) {
+          PersistDailyLedgerWrite(job.day_id, payload_bytes);
+        }
+      } catch (...) {
+        ok = false;
       }
-      const std::string name = PageFileStem(job.key) + ".kvp";
-      const bool ok = WriteVerifiedFile(name, kKvMagic, job.key, job.payload.data(), job.payload.size());
       {
         std::lock_guard<std::mutex> lock(mu_);
-        completed_.push_back(CompletedSpill{job.page_id, ok});
+        completed_.push_back(CompletedSpill{job.page_id, job.is_gdp, job.aux_ticket, ok, ok ? payload_bytes : 0});
         writing_ = false;
       }
       done_cv_.notify_all();
@@ -480,8 +629,13 @@ class KvPageSpillStore {
 
   SpillStoreConfig cfg_;
   StateFd root_fd_;
+  StateFd kv_root_fd_;
   StateFd dir_fd_;
   std::atomic<uint64_t> tmp_seq_{1};
+
+  std::mutex ledger_mu_;
+  uint64_t ledger_day_id_ = 0;
+  uint64_t ledger_written_bytes_ = 0;
 
   std::mutex disk_mu_;
   std::list<DiskEntry> disk_lru_;

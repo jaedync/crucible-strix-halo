@@ -1135,6 +1135,82 @@ void TestCowSameCallDedupClearsCowCopyAndReload() {
   pool.CheckInvariants();
 }
 
+// ============================================================================
+// Suite 12: Deferred canonicalization invariants (M1/M5) and auxiliary GDP budget (H2).
+// ============================================================================
+void TestDeferredCanonicalizationAndAuxiliarySpillBudget() {
+  KvPagePoolConfig cfg;
+  cfg.total_pages = 16;
+  cfg.max_active_sequences = 4;
+  cfg.spill.daily_write_cap_bytes = 64ULL << 20;  // 64 MiB cap
+  cfg.spill.max_rate_bytes_per_sec = 256ULL << 20;
+  cfg.spill.burst_bytes = 256ULL << 20;
+  cfg.spill.max_pending_bytes = 64ULL << 20;
+  KvPagePool pool(cfg);
+  PoolClock clk{1.0, 20261218, 45.0};
+
+  // Seed canonical block 0 in the prefix tree via seq 1.
+  const auto blk0 = MakeTokens(1000, 64);
+  const auto blk1 = MakeTokens(2000, 64);
+  std::vector<int32_t> two_blks = blk0;
+  two_blks.insert(two_blks.end(), blk1.begin(), blk1.end());
+  CHECK(pool.OpenSequence(1, kLocalTenant, two_blks, {}, clk, 1));
+  const int32_t canon0 = pool.GetPageTableView(1).page_ids[0];
+  const int32_t canon1 = pool.GetPageTableView(1).page_ids[1];
+  CHECK(pool.ReleaseSequence(1, true));
+  pool.CheckInvariants();
+
+  // M1: Open seq 2 with canonicalize_unmatched=false and max_prefix_match_tokens=0 ->
+  // all blocks stay private (tree_node == kInvalidTreeNode, active_ref == 1) and CheckInvariants() passes!
+  CHECK(pool.OpenSequence(2, kLocalTenant, blk0, {}, clk, 2, nullptr, /*max_prefix_match_tokens=*/0,
+                          /*canonicalize_unmatched=*/false));
+  const int32_t priv0 = pool.GetPageTableView(2).page_ids[0];
+  CHECK(priv0 != canon0);
+  CHECK(pool.GetPageActiveRef(priv0) == 1);
+  CHECK(pool.GetPageActiveRef(canon0) == 0);
+  pool.CheckInvariants();
+
+  // M1 + M5: Append 64 tokens deferred, then append 64 tokens with canonicalize_completed=true ->
+  // all deferred prior blocks canonicalize in parent->child order and dedup accurately!
+  const auto gr_def = pool.AppendTokens(2, blk1, clk, /*canonicalize_completed=*/false);
+  CHECK(gr_def.status == GrowStatus::Ok && gr_def.deduplicated_pages == 0);
+  pool.CheckInvariants();
+
+  const auto blk2 = MakeTokens(3000, 64);
+  const auto gr_mix = pool.AppendTokens(2, blk2, clk, /*canonicalize_completed=*/true);
+  CHECK(gr_mix.status == GrowStatus::Ok);
+  CHECK(gr_mix.deduplicated_pages == 2);
+  CHECK(pool.GetPageTableView(2).page_ids[0] == canon0);
+  CHECK(pool.GetPageTableView(2).page_ids[1] == canon1);
+  CHECK(pool.GetPageState(priv0) == PageState::Free);
+  pool.CheckInvariants();
+  CHECK(pool.ReleaseSequence(2, true));
+  pool.CheckInvariants();
+
+  // H2: Auxiliary GDP write charging + daily ledger restore without mutating PendingPages().
+  pool.RestoreDailyWrittenBytes(20261218, 40ULL << 20);  // 40 MiB already written today (24 MiB left).
+  SpillTicket t_over{};
+  CHECK(pool.TryReserveAuxiliarySpill(kNemoGdpCheckpointBytes, clk, t_over) == SpillDecision::DropWriteCap);
+  CHECK(!t_over.active);
+  CHECK(pool.GetSpillBudget().PendingPages() == 0);
+
+  // Next day resets cap -> 31.67 MB GDP write is admitted, PendingPages stays 0, PendingBytes tracks it!
+  PoolClock next_day{2.0, 20261219, 45.0};
+  SpillTicket t_ok{};
+  CHECK(pool.TryReserveAuxiliarySpill(kNemoGdpCheckpointBytes, next_day, t_ok) == SpillDecision::Enqueue);
+  CHECK(t_ok.active);
+  CHECK(pool.GetSpillBudget().PendingPages() == 0);
+  CHECK(pool.GetSpillBudget().PendingBytes() == kNemoGdpCheckpointBytes);
+  // Thermal gate still blocks auxiliary writes at >= 73 C.
+  PoolClock hot{2.5, 20261219, 73.5};
+  SpillTicket t_hot{};
+  CHECK(pool.TryReserveAuxiliarySpill(1ULL << 20, hot, t_hot) == SpillDecision::DropThermal);
+  CHECK(pool.CompleteAuxiliarySpill(t_ok, true));
+  CHECK(pool.GetSpillBudget().DayWrittenBytes() == kNemoGdpCheckpointBytes);
+  CHECK(pool.GetSpillBudget().PendingBytes() == 0);
+  pool.CheckInvariants();
+}
+
 }  // namespace
 
 int main() {
@@ -1149,6 +1225,7 @@ int main() {
   TestReviewRegressionsH1ToH4AndM1M2();
   TestRandomizedStateMachineFuzzer();
   TestCowSameCallDedupClearsCowCopyAndReload();
-  std::printf("PASS kv_page_pool_test all 11 suites\n");
+  TestDeferredCanonicalizationAndAuxiliarySpillBudget();
+  std::printf("PASS kv_page_pool_test all 12 suites\n");
   return 0;
 }

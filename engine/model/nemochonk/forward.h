@@ -184,8 +184,8 @@ struct SlotState {
 class Network final : public Model {
  public:
   Network(const std::string& root, int capacity, bool vision = false)
-      : w_(root,capacity,exact_,vision), plan_(w_), work_(sizeof(Workspace)), a_(reinterpret_cast<Workspace*>(work_.Data())),
-        cap_(capacity) {
+      : checkpoint_root_(root), w_(root,capacity,exact_,vision), plan_(w_), work_(sizeof(Workspace)),
+        a_(reinterpret_cast<Workspace*>(work_.Data())), cap_(capacity) {
     slots_[0]=std::make_unique<SlotState>();
     Select(0);
     InitAblationArena();
@@ -246,6 +246,14 @@ class Network final : public Model {
     }
   }
   bool SupportsPagedKv() const override { return true; }
+  std::string SpillIdentityKey(bool draft) const override {
+    std::string key = "nemochonk-kv-v2|ckpt=" + checkpoint_root_ +
+                      "|exact=" + (exact_ ? "1" : "0") +
+                      "|draft=" + (draft ? "1" : "0") + "|ablate=";
+    if (!ablation_active_) key += "none";
+    else key += std::string(ablate_request_mode_ ? "req:" : "proc:") + ablation_sha256_;
+    return key;
+  }
   uint32_t ConfigureKvPool(uint32_t requested_pages, int slots, bool resume) override {
     Require(requested_pages > 0 && slots >= 1 && slots <= kMaxSlots, "invalid KV pool config");
     Require(!kv_slab_.Allocated(), "KV pool already configured");
@@ -1192,6 +1200,7 @@ class Network final : public Model {
       }
       ablation_active_ = true;
       ablate_request_mode_ = loaded_ablation_.request_mode;
+      ablation_sha256_ = set.sha256;
     }
     loaded_ablation_.set.reset();
   }
@@ -1233,6 +1242,8 @@ class Network final : public Model {
 #else
   static constexpr bool exact_ = true;
 #endif
+  std::string checkpoint_root_;
+  std::string ablation_sha256_;
   LoadedAblation loaded_ablation_;  // Validate CRUCIBLE_ABLATE fail-closed before reading checkpoint weights.
   Weights w_;
   const WeightPlan plan_;

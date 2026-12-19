@@ -389,7 +389,9 @@ static_assert(kUnifiedPageBytes == 411904);
 class UnifiedKvSlab {
  public:
   void Allocate(uint32_t pool_pages, int max_slots) {
-    Require(pool_pages > 0 && max_slots >= 1 && max_slots <= kMaxSlots, "invalid unified KV slab size");
+    Require(pool_pages > 0 && max_slots >= 1 && max_slots <= kMaxSlots &&
+                pool_pages <= uint32_t(std::numeric_limits<int32_t>::max() - max_slots),
+            "invalid unified KV slab size");
     pool_pages_ = pool_pages;
     max_slots_ = max_slots;
     slab_pages_ = size_t(pool_pages) + size_t(max_slots);

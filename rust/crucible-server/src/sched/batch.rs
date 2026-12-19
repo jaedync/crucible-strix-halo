@@ -1439,6 +1439,7 @@ impl Batch {
             return false;
         }
         self.waiting.retain(|j| !j.is_cancelled() || !cancelled.iter().any(|c| Arc::ptr_eq(c, j)));
+        self.kv_pool_blocked = false;
         self.shared.add_pending(-cancelled.iter().map(|j| j.ids_len()).sum::<i64>());
         for job in &cancelled {
             self.forget_job(job);
@@ -1819,6 +1820,10 @@ impl Batch {
             payload.insert("request".into(), Value::Dict((**request).clone()));
         }
         self.run_command(payload, None, prompt)?;
+        if self.kv_pool_blocked && !self.active.contains_key(&id) {
+            // Requeued to waiting front due to kv_pool_busy; yield so the worker loop sleeps instead of spinning.
+            return Ok(false);
+        }
         if let (Some(router), Some(entry)) = (&self.shared.pd, self.active.get(&id)) {
             if let Some(lease) = lock(&job.pd_lease).take() {
                 if entry.prefilled < job.ids_len() {

@@ -136,7 +136,8 @@ fn all_slots_share_weights_and_unified_kv_pool_with_o1_peer_state() {
         for resume in [false, true] {
             let prompt = if streams > 1 && resume { 32 * streams as u64 } else { 0 };
             let lookup = streams as u64 * (64 * ctx as u64 + mib);
-            let expected = base + (64 + prompt) * mib + lookup;
+            let overflow = streams as u64 * 412_160;
+            let expected = base + (64 + prompt) * mib + lookup + overflow;
             let mut h = host(96, 80);
             let kb = (expected + (8192 + 2048) * mib).div_ceil(1024);
             h.mem_available_kb = Some(kb);

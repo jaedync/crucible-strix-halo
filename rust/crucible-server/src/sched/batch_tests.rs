@@ -1983,5 +1983,73 @@ fn test_nemochonk_image_spans_unsorted_and_short_prompt_tail_guard() {
     assert_eq!(super::batch::Batch::job_prefix_tokens(&j_short_oob), vec![1, 3, 200, 4]);
 }
 
+#[test]
+fn test_kv_pool_busy_yields_without_busy_spin_and_cancel_unblocks_waiting_head() {
+    // H1 regression:
+    // 1. When active is empty and open fails with kv_pool_busy (e.g. pages in PageState::Spilling),
+    //    admit() must return Ok(false) so the worker sleeps instead of 100% CPU busy-spinning.
+    // 2. When active is non-empty and a kv_pool_busy-blocked waiting head is cancelled,
+    //    sweep_cancelled() clears kv_pool_blocked so the next waiting job is admitted without starvation.
+    let mut s = scripted();
+    s.batch.free_contexts = vec![128, 128];
+    let busy_calls = Arc::new(Mutex::new(0usize));
+    let busy_calls_c = busy_calls.clone();
+    s.link.respond(move |command| {
+        let op = command.get("op").and_then(Value::as_str).unwrap_or("");
+        if op == "open" {
+            let mut n = busy_calls_c.lock().unwrap();
+            *n += 1;
+            if *n <= 2 {
+                return vec![
+                    v(r#"{"event": "error", "error": "kv_pool_busy: unified KV pool active pages full", "recoverable": true}"#),
+                    batch_end("open"),
+                ];
+            }
+            let id = command.get("request_id").and_then(|v| int_of(Some(v))).unwrap_or(1);
+            return vec![
+                v(&format!(r#"{{"event": "opened", "request_id": {id}, "slot_generation": {id}, "slot_context": 128, "cached_tokens": 0}}"#)),
+                batch_end("open"),
+            ];
+        }
+        vec![batch_end(op)]
+    });
+
+    let j1 = job(r#"{"ids": [1, 2, 3], "max_tokens": 4}"#);
+    let j2 = job(r#"{"ids": [4, 5, 6], "max_tokens": 4}"#);
+    s.batch.waiting.push_back(j1.clone());
+    s.batch.waiting.push_back(j2.clone());
+
+    // Part 1: active is empty, j1 hits kv_pool_busy -> must return Ok(false) (no busy spin) and keep j1 at head.
+    assert!(!s.batch.admit().expect("admit yields on kv_pool_busy"));
+    assert_eq!(*busy_calls.lock().unwrap(), 1);
+    assert_eq!(s.batch.waiting.len(), 2);
+    assert!(Arc::ptr_eq(s.batch.waiting.front().unwrap(), &j1));
+    assert!(s.batch.active.is_empty());
+
+    // Part 2: insert an active peer, let j1 hit kv_pool_busy again -> kv_pool_blocked holds while active!
+    let active_peer = job(r#"{"ids": [9, 10], "max_tokens": 4}"#);
+    let mut peer = live(active_peer);
+    peer.slot_context = 128;
+    s.batch.free_contexts = vec![128];
+    s.batch.active.insert(99, peer);
+    // Clear via an empty-active pass? No: Part 1 already set kv_pool_blocked=true, so admit() stays blocked!
+    assert!(!s.batch.admit().expect("blocked while active peer runs"));
+    assert_eq!(*busy_calls.lock().unwrap(), 1);
+
+    // Cancel blocked head j1 -> sweep_cancelled() clears kv_pool_blocked so j2 is tried on next admit()!
+    j1.cancel_job();
+    assert!(s.batch.admit().expect("sweep cancelled head"));
+    assert_eq!(s.batch.waiting.len(), 1);
+    // Call 2 hits kv_pool_busy once more on j2, returns Ok(false) cleanly.
+    assert!(!s.batch.admit().expect("j2 hits busy once"));
+    assert_eq!(*busy_calls.lock().unwrap(), 2);
+    // Now remove active peer (slot freed) and admit j2 cleanly on call 3!
+    s.batch.active.shift_remove(&99);
+    assert!(s.batch.admit().expect("admit j2 after pool frees"));
+    assert_eq!(*busy_calls.lock().unwrap(), 3);
+    assert_eq!(s.batch.active.len(), 1);
+    assert!(s.batch.waiting.is_empty());
+}
+
 #[allow(dead_code)] // a type check of the test seam
 fn _uses(_: LiveRequest, _: SubmitOptions) {}

@@ -1934,4 +1934,307 @@ int main() {
     std::filesystem::remove_all(spill_dir);
     std::puts("NemoChonk unified paged KV, SSD spill, thermal drop, and FIFO admission test passed");
   }
+
+  // Adversarial review regression suite: C1, C2, C3, C4, H2, H3.
+  {
+    struct AuditPagedMock final : Packed {
+      uint32_t pool_pages = 0;
+      std::string identity = "stock-exact0";
+      const crucible::KvPagePool* audit_pool = nullptr;
+      std::array<std::vector<int32_t>, kMaxSlots> bound_pages;
+      int active_slot = 0;
+      int extract_kv_calls = 0, restore_kv_calls = 0;
+      int prefill_calls = 0;
+      bool saw_shared_prefill_write = false;
+      void Select(int slot) override { active_slot = slot; Packed::Select(slot); }
+      bool SupportsPagedKv() const override { return true; }
+      bool AblateRequestMode() const override { return true; }
+      std::string SpillIdentityKey(bool draft) const override {
+        return identity + "|draft=" + (draft ? "1" : "0");
+      }
+      uint32_t ConfigureKvPool(uint32_t requested_pages, int n, bool live) override {
+        pool_pages = requested_pages;
+        Configure(n, live);
+        return pool_pages;
+      }
+      void BindSlotPages(int slot, std::span<const int32_t> pages) override {
+        bound_pages[slot].assign(pages.begin(), pages.end());
+      }
+      void Prefill(std::span<const int> ids, int pos, int logits, bool mtp) override {
+        ++prefill_calls;
+        if (audit_pool && !ids.empty()) {
+          const int first_pg = pos / int(crucible::kKvPageTokens);
+          const int last_pg = (pos + int(ids.size()) - 1) / int(crucible::kKvPageTokens);
+          for (int p = first_pg; p <= last_pg; ++p) {
+            const int32_t pid = bound_pages[active_slot].at(size_t(p));
+            if (audit_pool->GetPageActiveRef(pid) != 1) saw_shared_prefill_write = true;
+          }
+        }
+        Packed::Prefill(ids, pos, logits, mtp);
+      }
+      void CopyOverflowToPage(int, int32_t, int, bool) override {}
+      void ExtractGdpCheckpoint(int slot, uint8_t* dst) override {
+        std::memset(dst, 0, crucible::kNemoGdpCheckpointBytes);
+        std::memcpy(dst, &banks[slot].state, sizeof(uint32_t));
+        std::memcpy(dst + 4, &banks[slot].end, sizeof(int));
+      }
+      void RestoreGdpCheckpoint(int slot, const uint8_t* src) override {
+        std::memcpy(&banks[slot].state, src, sizeof(uint32_t));
+        std::memcpy(&banks[slot].end, src + 4, sizeof(int));
+      }
+      void ExtractKvPage(int32_t pid, uint8_t* dst) override {
+        ++extract_kv_calls;
+        std::memset(dst, uint8_t((pid + 33) & 0xff), crucible::kNemoPagePayloadBytes);
+      }
+      void RestoreKvPage(int32_t, const uint8_t*) override { ++restore_kv_calls; }
+      void TransferPartialTail(int, int, int rem, uint8_t* host, bool restore, bool) override {
+        if (!restore) std::memset(host, uint8_t(rem), 16);
+      }
+    };
+
+    // C1: Same-size decode deduplication (NeedsRebase()==false) MUST rebind DevPageIds to P_canon!
+    {
+      AuditPagedMock model;
+      NemoPagedOptions opts;
+      opts.kv_pool_pages = 8;
+      NemoSession session(model, 512, true, 128, true, 2, {}, opts);
+      model.audit_pool = session.PagePool();
+
+      OpenRequest r63;
+      r63.ids.resize(63);
+      for (int i = 0; i < 63; ++i) r63.ids[i] = 200 + i;
+      r63.max_tokens = 3;
+      r63.default_stop = false;
+      // Seq 1 prefills 63 tokens + decodes 1 token (completes 64-token page -> P_canon).
+      session.Open(1, r63);
+      const int s1_slot = model.active_slot;
+      auto pf1 = session.PrefillBatch({1});
+      session.Step({1});  // commits token 63 -> page 0 full -> canonical P_canon!
+      const int32_t p_canon = model.bound_pages[s1_slot].at(0);
+      session.Step({1});  // finishes seq 1 -> P_canon is ColdCached!
+      assert(session.PagePool()->GetPageState(p_canon) == crucible::PageState::ColdCached);
+
+      // Seq 2 prefills the SAME 63 tokens (gets private partial page P_priv), then Step({2})
+      // commits token 63 -> deduplicates P_priv -> P_canon with allocated_pages==0, cow_copy==nullopt!
+      session.Open(2, r63);
+      const int s2_slot = model.active_slot;
+      const int32_t p_priv = model.bound_pages[s2_slot].at(0);
+      assert(p_priv != p_canon);
+      session.PrefillBatch({2});
+      session.Step({2});
+      assert(model.bound_pages[s2_slot].at(0) == p_canon);
+      assert(session.PagePool()->GetPageState(p_priv) == crucible::PageState::Free);
+      session.Close(2);
+      session.PagePool()->CheckInvariants();
+    }
+
+    // C2: Up-front prompt reservation prevents Prefill poisoning, and active decode overflow never
+    // poisons the session or silently preempts a peer live GPU slot!
+    {
+      AuditPagedMock model;
+      NemoPagedOptions opts;
+      opts.kv_pool_pages = 10;
+      NemoSession session(model, 1024, true, 0, false, 2, {}, opts);
+      OpenRequest r6;
+      r6.ids.assign(384, 55);  // 6 pages
+      r6.max_tokens = 2;
+      r6.default_stop = false;
+      r6.cache_control = "bypass";
+      OpenRequest r6b = r6;
+      r6b.ids.assign(384, 56);
+      session.Open(1, r6);
+      bool busy = false;
+      try {
+        session.Open(2, r6b);
+      } catch (const Failure& e) {
+        busy = (e.Status() == CRUCIBLE_E_REFUSED && std::string_view(e.what()).starts_with("kv_pool_busy:"));
+      }
+      assert(busy && !session.Poisoned());
+      session.PrefillBatch({1});
+      session.Step({1});  // completes cleanly without poisoning!
+      assert(!session.Poisoned());
+      session.PagePool()->CheckInvariants();
+    }
+    {
+      AuditPagedMock model;
+      NemoPagedOptions opts;
+      opts.kv_pool_pages = 8;
+      NemoSession session(model, 1024, true, 0, false, 2, {}, opts);
+      OpenRequest r4a;
+      r4a.ids.assign(256, 71);  // 4 pages
+      r4a.max_tokens = 3;
+      r4a.default_stop = false;
+      r4a.cache_control = "bypass";
+      OpenRequest r4b = r4a;
+      r4b.ids.assign(256, 72);
+      session.Open(1, r4a);
+      session.Open(2, r4b);
+      const auto peer_pages_before = model.bound_pages[1];
+      assert(peer_pages_before.size() == 4);
+      session.PrefillBatch({1, 2});
+      // Both slots hold 4 pages each (8/8 full). Stepping seq 1 needs a 5th page -> must fail ONLY seq 1
+      // cleanly without poisoning session or freeing/touching seq 2's live pages!
+      auto ev = session.Step({1});
+      bool got_err = false;
+      for (const auto& e : ev) {
+        if (e.kind == CRUCIBLE_EVENT_ERROR && e.request_id == 1 &&
+            std::string_view(e.message).starts_with("kv_pool_busy:")) {
+          got_err = true;
+        }
+      }
+      assert(got_err && !session.Poisoned());
+      for (int32_t pid : peer_pages_before) {
+        assert(session.PagePool()->GetPageState(pid) == crucible::PageState::Active);
+        assert(session.PagePool()->GetPageActiveRef(pid) == 1);
+      }
+      // Seq 2 finishes cleanly now that seq 1 released its 4 pages!
+      session.Step({2});
+      session.Step({2});
+      assert(!session.Poisoned());
+      session.PagePool()->CheckInvariants();
+    }
+
+    // C3: Prefill writes ONLY to private pages (active_ref==1) and never indexes refresh or !want_mtp blocks!
+    {
+      AuditPagedMock model;
+      NemoPagedOptions opts;
+      opts.kv_pool_pages = 16;
+      NemoSession session(model, 512, true, 0, false, 2, {}, opts);  // draft=true, cache_mib=0, resume=false
+      model.audit_pool = session.PagePool();
+
+      // spec=0 with cache_mib=0, resume=false => want_mtp==false => must NOT index blocks into prefix tree!
+      OpenRequest no_mtp;
+      no_mtp.ids.assign(128, 88);
+      no_mtp.max_tokens = 1;
+      no_mtp.default_stop = false;
+      no_mtp.spec = 0;
+      session.Open(1, no_mtp);
+      session.PrefillBatch({1});
+      assert(!model.saw_shared_prefill_write);
+      assert(session.PagePool()->Counts().cold_cached_pages == 0);
+
+      // Two concurrent identical spec=1 prompts + one "refresh" prompt: Prefill must NEVER write to shared pages!
+      OpenRequest r_auto = no_mtp;
+      r_auto.spec = 1;
+      session.Open(2, r_auto);
+      session.Open(3, r_auto);
+      session.PrefillBatch({2, 3});
+      assert(!model.saw_shared_prefill_write);
+      assert(session.PagePool()->Counts().cold_cached_pages == 2);
+
+      OpenRequest r_ref = r_auto;
+      r_ref.cache_control = "refresh";
+      session.Open(4, r_ref);
+      session.PrefillBatch({4});
+      assert(!model.saw_shared_prefill_write);
+      session.PagePool()->CheckInvariants();
+    }
+
+    // C4 + H2: Cross-run runtime identity spill isolation + GDP spill budget charging + persisted daily ledger!
+    {
+      const std::string dir = "/tmp/crucible-nemo-c4-h2-" + std::to_string(::getpid());
+      std::filesystem::remove_all(dir);
+      OpenRequest r128;
+      r128.ids.resize(128);
+      for (int i = 0; i < 128; ++i) r128.ids[i] = 300 + i;
+      r128.max_tokens = 2;
+      r128.default_stop = false;
+
+      // Run 1: identity = stock-exact0, spill 2 pages + 1 GDP checkpoint (31.67 MB) asynchronously.
+      uint64_t written_run1 = 0;
+      {
+        AuditPagedMock m1;
+        m1.identity = "stock-exact0";
+        NemoPagedOptions opts;
+        opts.kv_pool_pages = 8;
+        opts.state_dir = dir;
+        opts.state_disk_gib = 1;
+        opts.state_disk_write_gib_per_day = 1;
+        NemoSession s1(m1, 512, true, 128, true, 2, {}, opts);
+        s1.SetNvmeTempOverrideForTest(45.0);
+        s1.Open(1, r128);
+        s1.PrefillBatch({1});
+        s1.Step({1});
+        assert(s1.SpillColdPages(2) == 2);
+        s1.FlushSpills();
+        written_run1 = s1.PagePool()->GetSpillBudget().DayWrittenBytes();
+        assert(written_run1 >= 2 * crucible::kNemoPagePayloadBytes + crucible::kNemoGdpCheckpointBytes);
+        assert(s1.PagePool()->GetSpillBudget().PendingPages() == 0);
+        assert(s1.PagePool()->GetSpillBudget().PendingBytes() == 0);
+      }
+
+      // Run 2: DIFFERENT runtime identity (exact1 / proc:ablate / draft=0) MUST NOT reload Run 1's pages,
+      // AND MUST inherit Run 1's persisted daily NVMe write ledger!
+      for (const char* other_id : {"stock-exact1", "proc:ablate_sha1", "proc:ablate_sha2"}) {
+        AuditPagedMock m2;
+        m2.identity = other_id;
+        NemoPagedOptions opts;
+        opts.kv_pool_pages = 8;
+        opts.state_dir = dir;
+        opts.state_disk_gib = 1;
+        opts.state_disk_write_gib_per_day = 1;
+        NemoSession s2(m2, 512, true, 128, true, 2, {}, opts);
+        assert(s2.PagePool()->GetSpillBudget().DayWrittenBytes() == written_run1);
+        auto ev = s2.Open(1, r128);
+        assert(ev.front().cached_tokens == 0);
+        assert(m2.restore_kv_calls == 0);
+        s2.Close(1);
+      }
+
+      // Run 3: SAME runtime identity (stock-exact0) reloads both pages + GDP checkpoint cleanly!
+      {
+        AuditPagedMock m3;
+        m3.identity = "stock-exact0";
+        NemoPagedOptions opts;
+        opts.kv_pool_pages = 8;
+        opts.state_dir = dir;
+        opts.state_disk_gib = 1;
+        opts.state_disk_write_gib_per_day = 1;
+        NemoSession s3(m3, 512, true, 128, true, 2, {}, opts);
+        auto ev = s3.Open(1, r128);
+        assert(ev.front().cached_tokens == 128);
+        assert(m3.restore_kv_calls == 2);
+        s3.Close(1);
+      }
+      std::filesystem::remove_all(dir);
+    }
+
+    // H3: NvmeThermalReader multi-device max, separate error_code, and fail-closed on unreadable Sensor 2.
+    {
+      namespace fs = std::filesystem;
+      const fs::path hw = "/tmp/crucible-hwmon-test-" + std::to_string(::getpid());
+      fs::remove_all(hw);
+      assert(crucible::nemochonk::NvmeThermalReader::ProbeSysfs(hw) == 40.0);
+
+      fs::create_directories(hw / "hwmon0");
+      fs::create_directories(hw / "hwmon1");
+      fs::create_directories(hw / "hwmon2");
+      auto write_str = [](const fs::path& p, const std::string& s) {
+        std::ofstream f(p);
+        f << s;
+      };
+      write_str(hw / "hwmon0/name", "nvme\n");
+      write_str(hw / "hwmon0/temp1_label", "Composite\n");
+      write_str(hw / "hwmon0/temp1_input", "35000\n");
+      write_str(hw / "hwmon0/temp2_label", "Sensor 2\n");
+      write_str(hw / "hwmon0/temp2_input", "45500\n");
+
+      write_str(hw / "hwmon1/name", "nvme\n");
+      write_str(hw / "hwmon1/temp3_label", "Sensor 2\n");
+      write_str(hw / "hwmon1/temp3_input", "68250\n");
+
+      write_str(hw / "hwmon2/name", "k10temp\n");
+      write_str(hw / "hwmon2/temp1_input", "99000\n");
+
+      const double t_multi = crucible::nemochonk::NvmeThermalReader::ProbeSysfs(hw);
+      assert(std::abs(t_multi - 68.25) < 1e-6);
+
+      // Corrupt/missing Sensor 2 input on hwmon1 -> fail closed (+inf)!
+      fs::remove(hw / "hwmon1/temp3_input");
+      assert(!std::isfinite(crucible::nemochonk::NvmeThermalReader::ProbeSysfs(hw)));
+      fs::remove_all(hw);
+    }
+
+    std::puts("NemoChonk Phase 2B adversarial regression suite (C1, C2, C3, C4, H2, H3) passed");
+  }
 }

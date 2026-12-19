@@ -199,7 +199,8 @@ pub fn unified_kv_pool_pages(
         .and_then(|v| v.checked_add(reserve))
         .ok_or("NemoChonk: invalid admission reserve")?;
     let min_pages = (ctx as u64).div_ceil(PAGE_TOKENS);
-    let min_kv_bytes = min_pages * PAGE_BUDGET_BYTES;
+    let overflow_bytes = streams as u64 * PAGE_BUDGET_BYTES;
+    let min_kv_bytes = min_pages * PAGE_BUDGET_BYTES + overflow_bytes;
     let budget = host
         .mem_available_kb
         .map(|a| a.min(host.mem_total_kb.unwrap_or(a)))
@@ -211,9 +212,9 @@ pub fn unified_kv_pool_pages(
             "NemoChonk UMA memory fit refused: --streams {streams}, --ctx {ctx}, a {cache_mib} MiB cache and a {reserve_mib} MiB reserve need {need} bytes. Only {budget} bytes are available."
         ));
     }
-    let avail_for_kv = budget - fixed_total;
+    let avail_for_kv = budget - fixed_total - overflow_bytes;
     let raw_pages = avail_for_kv / PAGE_BUDGET_BYTES;
-    Ok(raw_pages.saturating_sub(streams as u64).max(min_pages))
+    Ok(raw_pages.max(min_pages))
 }
 
 /// Return minimum device bytes before the host cache and reserve for default (`exact = false`) or
@@ -233,8 +234,9 @@ pub fn admit_layout_for(
         return Err("--conversation-cache-mib must be in [0,131072] MiB".into());
     }
     // A single slot can also use a packed pass with seven lookup proposals.
-    // resident_bytes_for(ctx) includes the minimum 1-context unified KV pool floor.
-    let mut device = resident_bytes_for(ctx, mode.exact, mode.vision)? + 64 * MIB;
+    // resident_bytes_for(ctx) includes the minimum 1-context unified KV pool floor;
+    // each stream also reserves one private 64-token speculative overflow page.
+    let mut device = resident_bytes_for(ctx, mode.exact, mode.vision)? + 64 * MIB + streams as u64 * PAGE_BUDGET_BYTES;
     // Reserve the full-context suffix index even for clients that enable it after startup.
     device += streams as u64 * (64 * ctx as u64 + MIB);
     if streams > 1 {

@@ -285,6 +285,9 @@ fn state_dir_has_no_foreign_files(path: &Path, my_uid: u32) -> Result<(), String
         if s == "write-ledger" && meta.file_type().is_file() {
             continue;
         }
+        if s == "kv_pages_v1" && meta.file_type().is_dir() {
+            continue;
+        }
         if is_state_identity_dir_name(s) && meta.file_type().is_dir() {
             continue;
         }
@@ -2706,5 +2709,19 @@ mod tests {
         assert!(prep_lower_adm.is_ok(), "explicit lower --admission-reserve-mib must win: {prep_lower_adm:?}");
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn state_dir_accepts_kv_pages_v1_subdir_for_shared_state_root() {
+        let dir = std::env::temp_dir().join(format!("crucible-zero-cfg-kv-pages-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("kv_pages_v1")).unwrap();
+        std::fs::write(dir.join("write-ledger"), b"20261218 0\n").unwrap();
+        let uid = unsafe { libc::geteuid() };
+        assert!(state_dir_has_no_foreign_files(&dir, uid).is_ok());
+        // Still rejects unrelated foreign directories.
+        std::fs::create_dir_all(dir.join("unrelated_dir")).unwrap();
+        assert!(state_dir_has_no_foreign_files(&dir, uid).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
