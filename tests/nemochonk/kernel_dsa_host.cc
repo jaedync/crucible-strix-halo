@@ -119,5 +119,29 @@ int main() {
   check(out[0] == 0, "serial FP32 cancellation fixture");
   dsa_ref::attention<true>(q.data(), cancelled.data(), all, 3, 3, out.data(), lse.data());
   check(out[0] == small / 3, "compensated FP32 softmax");
+  // Windowed panel scoring geometry and dispatch guards (context > kPanelLimit).
+  static_assert(dd::kPanelLimit == 32768);
+  static_assert(dd::kPanelWindow > 0 && dd::kPanelWindow <= dd::kPanelLimit && (dd::kPanelWindow % 64) == 0);
+  static_assert(dd::kPanelMinQueries == 4 * dd::kQueryTiles);
+  check(nk::dsa_panel_scratch_panels(0, 8, dd::kPanelWindow) == 0, "empty context panels");
+  check(nk::dsa_panel_scratch_panels(65536, 0, dd::kPanelWindow) == 0, "empty queries panels");
+  check(nk::dsa_panel_scratch_panels(65536, 8, -16) == 0, "negative window rejected");
+  check(nk::dsa_panel_scratch_panels(65536, 8, 17) == 0, "misaligned window rejected");
+  check(nk::dsa_panel_scratch_panels(2115, 19, 0) == (2115 + 15) / 16 + (19 + 3) / 4, "single window panels");
+  check(nk::dsa_panel_scratch_panels(2115, 19, dd::kPanelWindow) == (2115 + 15) / 16 + (19 + 3) / 4,
+        "context within window uses exact context panels");
+  check(nk::dsa_panel_scratch_panels(nk::kDsaContext, 256, dd::kPanelWindow) ==
+            size_t(dd::kPanelWindow / 16) + 64,
+        "1M context windowed panels stay bounded");
+  check(!nk::dsa_use_windowed_panel_scores(false, false, true, 65536, 128), "exact/decode stays scalar");
+  check(!nk::dsa_use_windowed_panel_scores(true, true, true, 65536, 128), "draft stays scalar");
+  check(!nk::dsa_use_windowed_panel_scores(true, false, false, 65536, 128), "null scratch stays scalar");
+  check(!nk::dsa_use_windowed_panel_scores(true, false, true, dd::kPanelLimit, 256), "context<=limit uses single panel");
+  check(!nk::dsa_use_windowed_panel_scores(true, false, true, dd::kPanelLimit + 1, dd::kPanelMinQueries - 1),
+        "small tail stays scalar");
+  check(nk::dsa_use_windowed_panel_scores(true, false, true, dd::kPanelLimit + 1, dd::kPanelMinQueries),
+        "context>limit at min queries uses windowed panel");
+  check(nk::dsa_use_windowed_panel_scores(true, false, true, nk::kDsaContext, 8),
+        "1M context at 8-query score limit uses windowed panel");
   std::puts("DSA host: finite FP8 pairs, rounding, scales, radix order, masks and oracle passed");
 }

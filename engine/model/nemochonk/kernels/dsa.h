@@ -2,6 +2,7 @@
 #pragma once
 
 #include "formats.h"
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <type_traits>
@@ -99,6 +100,17 @@ struct alignas(16) Partial {
   float maximum, denominator, denom_error;
 };
 
+// Reuse this expanded prefix across prompt queries only. The persistent
+// cache and all snapshots retain the original FP8 representation.
+inline constexpr int kPanelStart = 128, kPanelLimit = 32768;
+// Keep a long prompt's packed keys to 12 MiB per window on a 32 MiB MALL.
+inline constexpr int kPanelWindow = 16384;
+inline constexpr int kQueryTiles = 2;
+// One PanelIndexScores X-block scores 4 * kQueryTiles = 8 queries. Below this
+// width, per-batch key packing exceeds the scalar fallback cost.
+inline constexpr int kPanelMinQueries = 4 * kQueryTiles;
+static_assert(kPanelLimit % 64 == 0 && kPanelWindow % 64 == 0 && kPanelWindow <= kPanelLimit);
+
 }  // namespace dsa_detail
 #undef NEMO_DSA_HD
 
@@ -107,6 +119,23 @@ inline constexpr size_t dsa_workspace_bytes(int queries, int splits) {
   return queries > 0 && queries <= 65535 && splits > 1 && splits <= 128
              ? size_t(queries) * 16 * splits * sizeof(dsa_detail::Partial)
              : 0;
+}
+
+// IndexPanel scratch count required by launch_dsa_panel_scores.
+// key_window == 0 uses one window covering the full context.
+inline constexpr size_t dsa_panel_scratch_panels(int context, int queries, int key_window = 0) {
+  if (context <= 0 || queries <= 0) return 0;
+  if (key_window < 0 || (key_window & 15)) return 0;
+  const int span = (key_window > 0 && context > key_window) ? key_window : context;
+  return size_t((span + 15) / 16) + size_t((queries + 3) / 4);
+}
+
+// Dispatch windowed exact panel scoring for long prefixes (context > kPanelLimit)
+// only on non-exact, non-draft prompt batches with scratch and at least one full X-block.
+inline constexpr bool dsa_use_windowed_panel_scores(bool panel, bool draft, bool has_scratch,
+                                                    int context, int batch_queries) {
+  return panel && !draft && has_scratch && context > dsa_detail::kPanelLimit &&
+         batch_queries >= dsa_detail::kPanelMinQueries;
 }
 
 #if defined(__HIPCC__) || defined(__HIP__)
@@ -631,10 +660,6 @@ __global__ void __launch_bounds__(256) merge(const Partial* __restrict__ partial
   out[h * 256 + d] = value;
 }
 
-// Reuse this expanded prefix across prompt queries only. The persistent
-// cache and all snapshots retain the original FP8 representation.
-constexpr int kPanelStart = 128, kPanelLimit = 32768;
-
 // Each panel contains sixteen keys or four queries of four heads each.
 // Store three balanced base-64 digits and their pair sums. Six signed-byte
 // WMMAs then recover the full product, including all cancellation bits.
@@ -643,14 +668,15 @@ struct IndexPanel {
 };
 
 static __global__ void PackIndexPanels(const DsaIndexQuery* query, const DsaIndexPage* pages,
-                                       IndexPanel* keys, IndexPanel* queries, DsaBatch batch, int key_tiles) {
+                                       IndexPanel* keys, IndexPanel* queries, DsaBatch batch,
+                                       int key_tiles, int key_start, int key_end) {
   const int i = threadIdx.x / 8, j = threadIdx.x % 8;
   const bool key = int(blockIdx.x) < key_tiles;
   const int tile = key ? blockIdx.x : blockIdx.x - key_tiles;
   DsaU32x4 raw = {};
   if (key) {
-    const int p = tile * 16 + i;
-    if (p < batch.context) {
+    const int p = key_start + tile * 16 + i;
+    if (p < key_end) {
       const DsaIndexPage* pg = batch.page_ids
           ? resolve_seg_page_const(pages, batch.idx_segs, batch.page_ids[p >> 6])
           : (pages + size_t(p >> 6));
@@ -682,14 +708,13 @@ static __global__ void PackIndexPanels(const DsaIndexQuery* query, const DsaInde
   for (int d = 0; d < 6; ++d) panel.data[j][d][i] = __builtin_bit_cast(I32x4, terms[d]);
 }
 
-constexpr int kQueryTiles = 2;
 static __global__ void __launch_bounds__(256)
     PanelIndexScores(const DsaIndexQuery* __restrict__ query, const DsaIndexPage* __restrict__ pages,
                      const IndexPanel* __restrict__ keys, const IndexPanel* __restrict__ queries,
-                     float* __restrict__ scores, DsaBatch batch) {
+                     float* __restrict__ scores, DsaBatch batch, int key_start, int key_end) {
   const int tile = blockIdx.y * 8 + threadIdx.x / 32, lane = threadIdx.x % 16;
-  if (tile * 16 >= batch.context) return;
-  const int p = tile * 16 + lane, first = blockIdx.x * kQueryTiles;
+  if (tile * 16 >= key_end - key_start) return;
+  const int p = key_start + tile * 16 + lane, first = blockIdx.x * kQueryTiles;
   using I8 = int __attribute__((ext_vector_type(8)));
   I8 dot[kQueryTiles][6] = {};
   // Each accumulator has magnitude <= 128 * 88^2. Reuse each key across queries.
@@ -705,8 +730,10 @@ static __global__ void __launch_bounds__(256)
       }
     }
   }
-  if (p >= batch.context) return;
-  const int phys_page = batch.page_ids ? __builtin_amdgcn_readfirstlane(batch.page_ids[(tile * 16) >> 6]) : ((tile * 16) >> 6);
+  if (p >= key_end) return;
+  // A 16-key tile lies entirely within one 64-token page, even in later windows.
+  const int page = (key_start + tile * 16) >> 6;
+  const int phys_page = batch.page_ids ? __builtin_amdgcn_readfirstlane(batch.page_ids[page]) : page;
   const DsaIndexPage* pg = batch.page_ids
       ? resolve_seg_page_const(pages, batch.idx_segs, phys_page)
       : (pages + size_t(phys_page));
@@ -872,23 +899,38 @@ static __global__ void __launch_bounds__(256)
 }  // namespace dsa_detail
 
 // Reuse the keys for all score batches in this prompt chunk, not across calls to Attend.
-// Provide ceil(context/16) + ceil(queries/4) panels and pack keys on the first batch.
+// Single-window mode (key_window == 0 or context <= key_window) needs ceil(context/16) + ceil(queries/4)
+// panels and allows pack_keys=false reuse. Multi-window mode (key_window > 0 and context > key_window)
+// needs ceil(key_window/16) + ceil(queries/4) panels, packs queries once, and scans key windows of
+// key_window positions (must be a multiple of 16 so every 16-key tile stays inside one 64-token page).
 inline hipError_t launch_dsa_panel_scores(const DsaIndexQuery* query, const DsaIndexPage* pages,
                                           float* scores, DsaBatch batch, dsa_detail::IndexPanel* panels,
-                                          bool pack_keys, hipStream_t stream) {
+                                          bool pack_keys, hipStream_t stream, int key_window = 0) {
   if (!batch.valid()) return hipErrorInvalidValue;
+  if (key_window < 0 || (key_window & 15)) return hipErrorInvalidValue;
   if (!batch.queries || !batch.context) return hipSuccess;
   if (!query || (!pages && !batch.idx_segs) || !scores || !panels) return hipErrorInvalidValue;
-  const int keys = (batch.context + 15) / 16, queries = (batch.queries + 3) / 4;
-  const int count = pack_keys ? keys : 0;
-  dsa_detail::PackIndexPanels<<<count + queries, 128, 0, stream>>>(
-      query, pages, panels, panels + keys, batch, count);
-  auto status = hipGetLastError();
-  if (status != hipSuccess) return status;
+  const int width = key_window && key_window < batch.context ? key_window : batch.context;
+  if (!pack_keys && width < batch.context) return hipErrorInvalidValue;
+  const int queries = (batch.queries + 3) / 4;
+  // The final window can be short. Keep queries at a fixed offset and pack them only once.
+  auto* packed_queries = panels + (width + 15) / 16;
   constexpr int tiles = dsa_detail::kQueryTiles;
-  const dim3 grid((queries + tiles - 1) / tiles, (keys + 7) / 8);
-  dsa_detail::PanelIndexScores<<<grid, 256, 0, stream>>>(query, pages, panels, panels + keys, scores, batch);
-  return hipGetLastError();
+  for (int start = 0; start < batch.context; start += width) {
+    const int end = std::min(start + width, batch.context);
+    const int keys = (end - start + 15) / 16;
+    const int count = pack_keys ? keys : 0;
+    dsa_detail::PackIndexPanels<<<count + (start ? 0 : queries), 128, 0, stream>>>(
+        query, pages, panels, packed_queries, batch, count, start, end);
+    auto status = hipGetLastError();
+    if (status != hipSuccess) return status;
+    const dim3 grid((queries + tiles - 1) / tiles, (keys + 7) / 8);
+    dsa_detail::PanelIndexScores<<<grid, 256, 0, stream>>>(
+        query, pages, panels, packed_queries, scores, batch, start, end);
+    status = hipGetLastError();
+    if (status != hipSuccess) return status;
+  }
+  return hipSuccess;
 }
 
 // The selected IDs must form a compact causal list with padding at the end.
