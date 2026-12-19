@@ -312,6 +312,9 @@ class QsaUnifiedKvController {
       }
     }
 
+    // Decode commands skip TickMaintenance, so open and commit must restart the idle timer, as in
+    // NemoChonk and GLM; otherwise a busy pool looks idle and shrinks after the next release.
+    TouchHighUsageIfNeeded();
     res.ok = true;
     res.matched_tokens = matched_tokens;
     res.matched_checkpoint_id = best_ckpt_id;
@@ -468,6 +471,7 @@ class QsaUnifiedKvController {
     entry.written_tokens = entry.token_count;
     entry.generated_tokens += committed_tokens.size();
     slab_.BindSlotPages(slot, pages_after, /*attach_overflow=*/true);
+    TouchHighUsageIfNeeded();
     return out;
   }
 

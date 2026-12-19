@@ -1606,10 +1606,12 @@ void TestIdleTimerResetsAboveShrinkCap() {
   CHECK(ctrl.OpenRequest(2, 1, 1, kLocalTenant, MakeTokens(5000, 192), {}, "auto").ok);
   CHECK(ctrl.Pool().AllocatedSegments() == 2);
   ctrl.ReleaseSlot(0, 192, /*keep_in_cache=*/true);
-  // Three active pages exceed the two-page idle threshold.
+  // Three active pages exceed the two-page idle threshold. Decode commands skip TickMaintenance,
+  // so the commit itself must restart the idle timer.
   ctrl.AdvanceTimeForTest(std::chrono::seconds(46));
-  ctrl.TickMaintenance();
-  ctrl.ReleaseSlot(1, 192, /*keep_in_cache=*/true);
+  const std::vector<int32_t> tok{7};
+  CHECK(ctrl.CommitDecodeTokens(1, tok).outcome == QsaCommitOutcome::Ok);
+  ctrl.ReleaseSlot(1, 193, /*keep_in_cache=*/true);
   CHECK(ctrl.Pool().AllocatedSegments() == 2);
   ctrl.AdvanceTimeForTest(std::chrono::seconds(46));
   ctrl.TickMaintenance();
