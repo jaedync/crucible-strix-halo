@@ -2403,6 +2403,19 @@ int main() {
       assert(m.sync_calls > syncs_before);
       session.PagePool()->CheckInvariants();
       session.Close(2);
+
+      // Three active pages exceed the two-page idle threshold. Start the idle interval on release.
+      session.SetHostPressureOverrideForTest(HostPressureSample{64ULL << 30, 0.0, true});
+      session.Open(3, r1);
+      session.Open(4, r2);
+      session.Close(3);
+      session.AdvanceTimeForTest(std::chrono::seconds(46));
+      session.TickMaintenance();
+      session.Close(4);
+      assert(session.PagePool()->AllocatedSegments() == 2);
+      session.AdvanceTimeForTest(std::chrono::seconds(46));
+      session.TickMaintenance();
+      assert(session.PagePool()->AllocatedSegments() == 1);
     }
 
     // 2. Multi-session hard ceiling -> newest active session pauses LIFO (kEventPaused), older session progresses!

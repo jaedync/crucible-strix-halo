@@ -164,6 +164,7 @@ class NemoSession final : public ffi::SessionBackend {
     pressure_.SetProbeHookForTest(std::move(hook));
   }
   void SetIdleShrinkSecondsForTest(double seconds) { idle_shrink_seconds_ = seconds; }
+  void AdvanceTimeForTest(std::chrono::seconds delta) { start_time_ -= delta; }
   bool ShrinkTailSegmentNow(bool allow_spill_cold) {
     if (!paged_ || !kv_pool_) return false;
     return ExecuteShrinkTailSegment(allow_spill_cold);
@@ -1032,7 +1033,7 @@ class NemoSession final : public ffi::SessionBackend {
       last_high_usage_s_ = ElapsedSeconds();
       return;
     }
-    const uint32_t high_threshold = (segs - 1) * pps * 3 / 4;
+    const uint32_t high_threshold = (segs - 1) * pps / 2;
     if (kv_pool_->Counts().active_unique_pages > high_threshold) {
       last_high_usage_s_ = ElapsedSeconds();
     }
