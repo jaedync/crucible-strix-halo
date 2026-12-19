@@ -1854,6 +1854,7 @@ class DeepseekV41HostServe final : public ServeBackend {
     int64_t expert_cache_mib = 0;
     std::string expert_store;
     bool expert_trace = false;
+    std::string expert_fingerprint;
     bool no_mtp = false;
     bool enable_vision = false;
     SessionConfig sc;
@@ -1894,14 +1895,26 @@ class DeepseekV41HostServe final : public ServeBackend {
           throw ServeEnded(CRUCIBLE_E_INVALID_ARGUMENT, 2, "deepseekv41 serve: empty --dsv41-expert-store path");
         }
       } else if (a == "--dsv41-expert-trace") expert_trace = true;
+      else if (a == "--dsv41-expert-fingerprint") {
+        expert_fingerprint = std::string(need("--dsv41-expert-fingerprint"));
+        const bool hex = expert_fingerprint.size() == 64 &&
+                         std::all_of(expert_fingerprint.begin(), expert_fingerprint.end(), [](unsigned char c) {
+                           return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+                         });
+        if (!hex) {
+          throw ServeEnded(CRUCIBLE_E_INVALID_ARGUMENT, 2,
+                           "deepseekv41 serve: --dsv41-expert-fingerprint must be 64 lowercase hex characters");
+        }
+      }
       else if (a == "--state-dir" || a == "--fit") (void)need(a.c_str());
       else if (a == "--batch" || a == "--batched") continue;
       else if (a == "--no-mtp") no_mtp = true;
       else throw ServeEnded(CRUCIBLE_E_INVALID_ARGUMENT, 2, "deepseekv41 serve: unsupported flag " + a);
     }
-    if (expert_cache_mib == 0 && (!expert_store.empty() || expert_trace)) {
+    if (expert_cache_mib == 0 && (!expert_store.empty() || expert_trace || !expert_fingerprint.empty())) {
       throw ServeEnded(CRUCIBLE_E_INVALID_ARGUMENT, 2,
-                       "deepseekv41 serve: --dsv41-expert-store/--dsv41-expert-trace need --dsv41-expert-cache > 0");
+                       "deepseekv41 serve: --dsv41-expert-store/--dsv41-expert-trace/--dsv41-expert-fingerprint "
+                       "need --dsv41-expert-cache > 0");
     }
     if (short_streams > 0 && short_streams >= streams) {
       throw ServeEnded(CRUCIBLE_E_INVALID_ARGUMENT, 2, "deepseekv41 serve: --short-streams must be < --streams");
@@ -1922,6 +1935,7 @@ class DeepseekV41HostServe final : public ServeBackend {
     lc.dsv41_expert_cache_mib = static_cast<uint64_t>(expert_cache_mib);
     lc.dsv41_expert_store = expert_store;
     lc.dsv41_expert_trace = expert_trace;
+    lc.dsv41_expert_fingerprint = expert_fingerprint;
     try {
       engine_ = factory ? factory(lc, enable_vision) : std::make_unique<DeepseekV41HostEngine>(lc, enable_vision);
       sc.slots = streams;

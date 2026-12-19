@@ -1,6 +1,7 @@
 // Host-only unit tests for Dsv41ExpertStore (engine/model/deepseekv41/expert_store.h).
-// Covers standalone header compilation, manifest validation, eviction, compaction, and
-// exception-safe rollback when a HIP copy fails mid-compaction.
+// Covers standalone header compilation, manifest validation, payload digests, cache-sized
+// routing passes, eviction, compaction, and exception-safe rollback when a HIP copy fails
+// mid-compaction.
 #include "../../engine/model/deepseekv41/expert_store.h"
 
 #include <atomic>
@@ -159,17 +160,28 @@ RecLayout LayoutRecord(int hidden, int inter, int k) {
   return out;
 }
 
+std::string Sha256ZerosHex(uint64_t bytes) {
+  crucible::Sha256 hash;
+  std::vector<uint8_t> chunk(static_cast<size_t>(std::min<uint64_t>(bytes, 65536)), 0);
+  while (bytes > 0) {
+    const size_t take = static_cast<size_t>(std::min<uint64_t>(bytes, chunk.size()));
+    hash.Update(chunk.data(), take);
+    bytes -= take;
+  }
+  return hash.HexDigest();
+}
+
 SidecarData MakeSidecar(const fs::path& ckpt, int layers, int experts, int hidden, int inter,
                         const std::vector<int>& ks) {
   SidecarData d;
-  d.header = "# format=crucible-dsv41-expert-sidecar\n# version=2\n# layers=" + std::to_string(layers) +
+  d.header = "# format=crucible-dsv41-expert-sidecar\n# version=3\n# layers=" + std::to_string(layers) +
              "\n# experts=" + std::to_string(experts) + "\n# hidden=" + std::to_string(hidden) +
              "\n# inter=" + std::to_string(inter) +
              "\n# checkpoint_fingerprint=" + Dsv41CheckpointFingerprint(ckpt.string()) + "\n" +
              "layer\texpert\toffset\tlength\t"
              "w1_k\tw1_tiles_off\tw1_tiles_bytes\tw1_in_off\tw1_in_bytes\tw1_out_off\tw1_out_bytes\t"
              "w2_k\tw2_tiles_off\tw2_tiles_bytes\tw2_in_off\tw2_in_bytes\tw2_out_off\tw2_out_bytes\t"
-             "w3_k\tw3_tiles_off\tw3_tiles_bytes\tw3_in_off\tw3_in_bytes\tw3_out_off\tw3_out_bytes\n";
+             "w3_k\tw3_tiles_off\tw3_tiles_bytes\tw3_in_off\tw3_in_bytes\tw3_out_off\tw3_out_bytes\tsha256\n";
   uint64_t offset = 0;
   for (int layer = 0; layer < layers; ++layer) {
     for (int expert = 0; expert < experts; ++expert) {
@@ -188,6 +200,7 @@ SidecarData MakeSidecar(const fs::path& ckpt, int layers, int experts, int hidde
         row.push_back(std::to_string(lp.out_off));
         row.push_back(std::to_string(lp.out_bytes));
       }
+      row.push_back(Sha256ZerosHex(rec.length));
       d.rows.push_back(std::move(row));
       offset += rec.length;
     }
@@ -304,6 +317,61 @@ void TestManifestValidationRejectsBadSidecars() {
       "duplicate",
       [](SidecarData& d) { d.rows.push_back(d.rows[0]); },
       "duplicate manifest entry");
+  expect_rejected(
+      "bad-digest-format",
+      [](SidecarData& d) { d.rows[0][25] = "not-a-sha256"; },
+      "invalid record digest");
+
+  // Aliased record ranges are rejected instead of serving one expert's bytes for another.
+  {
+    TempDir dir("record-overlap");
+    WriteCheckpoint(dir.path / "ckpt");
+    auto data = MakeSidecar(dir.path / "ckpt", 1, 2, 128, 128, {1, 1});
+    data.rows[1][2] = "0";
+    WriteSidecar(dir.path / "sidecar", data);
+    CHECK(ThrowsContaining(
+        [&] { Dsv41ExpertStore store(Settings(dir, 8192), 1, 2, 128, 128); }, "overlapping manifest records"));
+  }
+
+  // A source weight change must invalidate the manifest fingerprint.
+  {
+    TempDir dir("source-change");
+    WriteCheckpoint(dir.path / "ckpt");
+    std::ofstream(dir.path / "ckpt" / "model.safetensors", std::ios::binary) << "weights-one";
+    const auto data = MakeSidecar(dir.path / "ckpt", 1, 1, 128, 128, {1});
+    WriteSidecar(dir.path / "sidecar", data);
+    std::ofstream(dir.path / "ckpt" / "model.safetensors", std::ios::binary | std::ios::trunc) << "weights-two";
+    CHECK(ThrowsContaining(
+        [&] { Dsv41ExpertStore store(Settings(dir, 8192), 1, 1, 128, 128); }, "does not match the checkpoint"));
+  }
+
+  // Hidden source-weight files are ignored consistently by builder and C++.
+  {
+    TempDir dir("hidden-source");
+    WriteCheckpoint(dir.path / "ckpt");
+    std::ofstream(dir.path / "ckpt" / ".tmp.safetensors", std::ios::binary) << "hidden-a";
+    const auto data = MakeSidecar(dir.path / "ckpt", 1, 1, 128, 128, {1});
+    WriteSidecar(dir.path / "sidecar", data);
+    std::ofstream(dir.path / "ckpt" / ".tmp.safetensors", std::ios::binary | std::ios::trunc) << "hidden-b";
+    Dsv41ExpertStore store(Settings(dir, 8192), 1, 1, 128, 128);
+    CHECK(store.DeviceTable() != nullptr);
+  }
+
+  // A parent-verified expected fingerprint is accepted only when it matches the manifest.
+  {
+    TempDir dir("expected-fp");
+    WriteCheckpoint(dir.path / "ckpt");
+    const auto data = MakeSidecar(dir.path / "ckpt", 1, 1, 128, 128, {1});
+    WriteSidecar(dir.path / "sidecar", data);
+    auto ok = Settings(dir, 8192);
+    ok.expected_fingerprint = Dsv41CheckpointFingerprint((dir.path / "ckpt").string());
+    Dsv41ExpertStore store(ok, 1, 1, 128, 128);
+    CHECK(store.DeviceTable() != nullptr);
+    auto bad = Settings(dir, 8192);
+    bad.expected_fingerprint = std::string(64, 'a');
+    CHECK(ThrowsContaining([&] { Dsv41ExpertStore store(bad, 1, 1, 128, 128); },
+                           "does not match the checkpoint"));
+  }
 
   // O_NOFOLLOW rejects a symlinked manifest and binary.
   {
@@ -336,43 +404,97 @@ void TestManifestValidationRejectsBadSidecars() {
   }
 }
 
+void DriveCompactionSequence(Dsv41ExpertStore& store, hipStream_t stream) {
+  store.PrepareLayer(0, {0, 1, 2, 3, 4, 5}, stream);
+  store.PrepareLayer(1, {4}, stream);
+  store.PrepareLayer(0, {1, 0, 2, 3, 4, 5}, stream);
+  store.PrepareLayer(1, {4, 0}, stream);
+  store.PrepareLayer(0, {3, 0, 2, 4, 5}, stream);
+  store.PrepareLayer(1, {4, 0, 1}, stream);
+  store.PrepareLayer(0, {4, 0, 2, 5}, stream);
+  store.PrepareLayer(1, {4, 0, 1, 2}, stream);
+}
+
 void TestEvictionCompactionAndRollback() {
   TempDir dir("compact");
   WriteCheckpoint(dir.path / "ckpt");
-  // Experts 0..3 and 5 are 8 KiB records; expert 4 is 16 KiB. Cache = 40 KiB.
-  const auto data = MakeSidecar(dir.path / "ckpt", 1, 6, 128, 128, {1, 1, 1, 1, 2, 1});
+  // Two layers: layer 0 has six 8 KiB records; layer 1 has five 8 KiB records and one 16 KiB
+  // record. Cache = 56 KiB (one full layer working set). Evicting alternating layer-0 records
+  // leaves fragmented 8 KiB holes around protected layer-1 records, forcing compaction.
+  const auto data = MakeSidecar(dir.path / "ckpt", 2, 6, 128, 128,
+                                {1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2});
   WriteSidecar(dir.path / "sidecar", data);
-  const auto settings = Settings(dir, 40960);
+  const auto settings = Settings(dir, 57344);
   hipStream_t stream = nullptr;
   CHECK(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking) == hipSuccess);
   const crucible::FatalScope fatal_scope(crucible::FatalMode::kThrow);
 
   {
-    Dsv41ExpertStore store(settings, 1, 6, 128, 128);
-    store.PrepareLayer(0, {0, 1, 2, 3}, stream);
-    // Free tail is one 8 KiB block. Requesting 16 KiB evicts expert 2, then compacts the
-    // surviving protected entries 0, 1, 3 to make one 16 KiB tail block for expert 4.
-    store.PrepareLayer(0, {0, 1, 3, 4}, stream);
-    store.PrepareLayer(0, {0, 1, 3, 4}, stream);
+    Dsv41ExpertStore store(settings, 2, 6, 128, 128);
+    DriveCompactionSequence(store, stream);
+    store.PrepareLayer(1, {4, 0, 1, 2, 5}, stream);
+    store.PrepareLayer(1, {4, 0, 1, 2, 5}, stream);
     CHECK(store.DeviceTable() != nullptr);
   }
 
   {
-    Dsv41ExpertStore store(settings, 1, 6, 128, 128);
-    store.PrepareLayer(0, {0, 1, 2, 3}, stream);
-    // Expert 5 claims the tail first, then expert 4 needs 16 KiB: eviction frees only an 8 KiB
-    // hole and compaction must move expert 3. Fail the H2D copy mid-compaction.
+    Dsv41ExpertStore store(settings, 2, 6, 128, 128);
+    DriveCompactionSequence(store, stream);
+    // Fail the second compaction move's H2D copy after one resident has already moved.
     g_memcpy_calls = 0;
-    g_fail_memcpy_call = 2;
-    CHECK(ThrowsContaining([&] { store.PrepareLayer(0, {0, 1, 3, 5, 4}, stream); }, "HIP error"));
+    g_fail_memcpy_call = 4;
+    CHECK(ThrowsContaining([&] { store.PrepareLayer(1, {4, 0, 1, 2, 5}, stream); }, "HIP error"));
     g_fail_memcpy_call = 0;
-    // The store must remain usable: existing residents still hit, and new allocations rebuild
-    // from a consistent free map instead of double-freeing the aborted miss.
-    store.PrepareLayer(0, {0, 1, 3}, stream);
-    store.PrepareLayer(0, {4}, stream);
-    store.PrepareLayer(0, {0, 1, 3, 4}, stream);
+    // The store must remain usable after partial compaction rollback.
+    store.PrepareLayer(0, {0, 2}, stream);
+    store.PrepareLayer(1, {4, 0, 1, 2}, stream);
+    store.PrepareLayer(1, {4, 0, 1, 2, 5}, stream);
   }
 
+  CHECK(hipStreamDestroy(stream) == hipSuccess);
+}
+
+void TestPayloadDigestVerification() {
+  TempDir dir("digest");
+  WriteCheckpoint(dir.path / "ckpt");
+  const auto data = MakeSidecar(dir.path / "ckpt", 1, 1, 128, 128, {1});
+  WriteSidecar(dir.path / "sidecar", data);
+  {
+    std::fstream bin(dir.path / "sidecar" / "experts.bin", std::ios::binary | std::ios::in | std::ios::out);
+    char byte = 1;
+    bin.seekg(0);
+    bin.read(&byte, 1);
+    byte ^= 0x5a;
+    bin.seekp(0);
+    bin.write(&byte, 1);
+  }
+  Dsv41ExpertStore store(Settings(dir, 16384), 1, 1, 128, 128);
+  hipStream_t stream = nullptr;
+  CHECK(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking) == hipSuccess);
+  const crucible::FatalScope fatal_scope(crucible::FatalMode::kThrow);
+  CHECK(ThrowsContaining([&] { store.PrepareLayer(0, {0}, stream); }, "record digest mismatch"));
+  CHECK(hipStreamDestroy(stream) == hipSuccess);
+}
+
+void TestLayerWorkingSetAdmission() {
+  TempDir dir("working-set");
+  WriteCheckpoint(dir.path / "ckpt");
+  // 200 x 8 KiB records in one layer; a 120-record cache cannot hold a full layer pass.
+  const auto data = MakeSidecar(dir.path / "ckpt", 1, 200, 128, 128, {});
+  WriteSidecar(dir.path / "sidecar", data);
+  const auto too_small = Settings(dir, 120ull * 8192ull);
+  CHECK(ThrowsContaining([&] { Dsv41ExpertStore store(too_small, 1, 200, 128, 128); },
+                         "one layer's routed-expert working set"));
+
+  const auto settings = Settings(dir, 200ull * 8192ull);
+  Dsv41ExpertStore store(settings, 1, 200, 128, 128);
+  hipStream_t stream = nullptr;
+  CHECK(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking) == hipSuccess);
+  const crucible::FatalScope fatal_scope(crucible::FatalMode::kThrow);
+  std::vector<int> ids(126);
+  for (int i = 0; i < 126; ++i) ids[static_cast<size_t>(i)] = i;
+  store.PrepareLayer(0, ids, stream);
+  store.PrepareLayer(0, {0, 1, 2, 3, 4, 5}, stream);
   CHECK(hipStreamDestroy(stream) == hipSuccess);
 }
 
@@ -382,6 +504,8 @@ int main() {
   TestStandaloneHeaderAndBasicMetadata();
   TestManifestValidationRejectsBadSidecars();
   TestEvictionCompactionAndRollback();
+  TestPayloadDigestVerification();
+  TestLayerWorkingSetAdmission();
   if (g_failures != 0) {
     std::fprintf(stderr, "%d expert_store test(s) failed\n", g_failures);
     return 1;

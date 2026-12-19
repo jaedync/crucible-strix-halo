@@ -803,13 +803,17 @@ pub fn prepare_serve_full(
             Some(raw) => Some(resolve_dsv41_expert_store_path(&raw)?),
             None => None,
         };
-        uma_fit::resolve_dsv41_expert_stream(
+        let mut stream = uma_fit::resolve_dsv41_expert_stream(
             parsed.int("dsv41_expert_cache"),
             expert_store.as_deref(),
             parsed.flag("dsv41_expert_trace"),
             &ckpt,
         )
-        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+        if let Some(stream) = stream.as_mut() {
+            stream.fingerprint = Some(uma_fit::dsv41_checkpoint_fingerprint(&ckpt));
+        }
+        stream
     } else {
         if parsed.int("dsv41_expert_cache").is_some()
             || parsed.str("dsv41_expert_store").is_some()
@@ -2798,5 +2802,14 @@ mod tests {
             resolve_dsv41_expert_store_path("relative/sidecar").unwrap(),
             cwd.join("relative/sidecar").to_string_lossy()
         );
+        let stream = uma_fit::resolve_dsv41_expert_stream(
+            Some(512),
+            None,
+            false,
+            std::path::Path::new("/tmp/ckpt/"),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(stream.store_dir, std::path::PathBuf::from("/tmp/ckpt-expert-sidecar"));
     }
 }

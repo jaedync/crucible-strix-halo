@@ -8,8 +8,10 @@ is unchanged.
 ## CLI options
 
 - `--dsv41-expert-cache MIB` — UMA cache size in MiB. Omitted or `0` disables streaming.
-  Values below `512` are rejected. `88064` (86 GiB) leaves ~20 GiB available on a 128 GiB
-  desktop while the server is loaded.
+  Values below `512` are rejected, and admission also requires room for one full layer of
+  routed experts so any MoE/prefill pass fits without changing its kernel dispatch or row
+  partition. `88064` (86 GiB) leaves ~20 GiB available on a 128 GiB desktop while the server
+  is loaded.
 - `--dsv41-expert-store DIR` — optional sidecar directory. Default:
   `<checkpoint>-expert-sidecar` (requires `--dsv41-expert-cache`).
 - `--dsv41-expert-trace` — one stderr line per MoE layer (hits, misses, evictions, load time).
@@ -25,9 +27,17 @@ The sidecar has one 4 KiB-aligned record per routed expert (`layers 0..39`, 384 
 
 - `experts.bin`: already-repacked EXL3 tiles (`[out/16, in/16, tile_dwords]`) plus F16
   `suh`/`svh` scales, with 256-byte section alignment.
-- `manifest.tsv`: a metadata header (format version 2, geometry, checkpoint fingerprint),
-  the column header, and 15,360 tab-separated rows consumed by the plugin.
+- `manifest.tsv`: a metadata header (format version 3, geometry, checkpoint fingerprint over
+  checkpoint metadata plus source weight shard content), the column header, and 15,360
+  tab-separated rows with per-record SHA-256 payload digests, consumed by the plugin.
 - `manifest.json`: the same data in JSON for tooling.
+
+The builder creates unique temporary files with `mkstemp` in the output directory, fsyncs
+them, and publishes via atomic `os.replace`. The checkpoint fingerprint covers all direct
+non-hidden, non-Engram `*.safetensors` shard content, and source tensor slices are
+bounds-checked against the shard mapping before bytes are copied. Source shard hashing drops
+read pages with `POSIX_FADV_DONTNEED`, and the preflight fingerprint is forwarded to the
+plugin so the C++ store does not hash the 100+ GiB source shards a second time.
 
 Build it from the checkpoint:
 
@@ -39,11 +49,12 @@ python3 tools/build_dsv41_expert_sidecar.py \
 
 The plugin validates the metadata, checkpoint/geometry fingerprint, section alignment, exact
 tensor sizes, EXL3 width codes and non-overlapping record spans before opening the arena. It
-reads complete records with `O_DIRECT` (falling back to buffered reads on alignment/short-read
-errors), caches them in a byte-addressed UMA arena with global LRU eviction, compacts resident
-records if best-fit fragmentation exhausts the arena, and updates one shared
-`Dsv41DeviceExpert` table (zeroing unused slots) before each MoE sublayer. The existing MoE
-kernels run unchanged. The target decode graph is disabled while the cache is active because
+verifies each record's SHA-256 digest after reading and before the H2D upload. It reads complete
+records with `O_DIRECT` (falling back to buffered reads on alignment/short-read errors), caches
+them in a byte-addressed UMA arena with global LRU eviction, compacts resident records if
+best-fit fragmentation exhausts the arena, and updates one shared `Dsv41DeviceExpert` table
+(zeroing unused slots) before each MoE sublayer. The existing MoE kernels and row partition
+run unchanged. The target decode graph is disabled while the cache is active because
 route-dependent host synchronization cannot be captured. DSpark drafting stays resident and
 keeps its graph.
 

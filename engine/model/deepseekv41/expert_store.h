@@ -10,6 +10,7 @@
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 
+#include <dirent.h>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -24,6 +25,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <functional>
 #include <limits>
 #include <list>
 #include <map>
@@ -67,30 +69,76 @@ struct Dsv41ExpertStreamSettings {
   std::string store_dir;
   std::string checkpoint_dir;
   bool trace = false;
+  // Optional internal hint from the parent Rust server after it verified the source-weight
+  // fingerprint. Empty means this store computes the fingerprint itself.
+  std::string expected_fingerprint;
 };
 
-// The sidecar is bound to the checkpoint metadata that determined its geometry and packing.
-// This is the same digest tools/build_dsv41_expert_sidecar.py writes into manifest.tsv.
+inline bool Dsv41IsEngramSidecarName(const std::string& name) {
+  static const std::string kSuffix = ".safetensors";
+  if (name.size() <= kSuffix.size() ||
+      name.compare(name.size() - kSuffix.size(), kSuffix.size(), kSuffix) != 0) {
+    return false;
+  }
+  const std::string stem = name.substr(0, name.size() - kSuffix.size());
+  if (stem == "ngram_embedding") return true;
+  const std::string sharded = "ngram_embedding-";
+  if (stem.size() > sharded.size() && stem.compare(0, sharded.size(), sharded) == 0) return true;
+  const std::string engram = "engram-";
+  return stem.size() > engram.size() && stem.compare(0, engram.size(), engram) == 0;
+}
+
+inline std::string Dsv41FileSha256(const std::string& path) {
+  const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return "-";
+  crucible::Sha256 hash;
+  uint8_t buf[65536];
+  uint64_t off = 0;
+  for (;;) {
+    const ssize_t got = ::pread(fd, buf, sizeof(buf), static_cast<off_t>(off));
+    if (got < 0 && errno == EINTR) continue;
+    if (got < 0) {
+      ::close(fd);
+      return "-";
+    }
+    if (got == 0) break;
+    hash.Update(buf, static_cast<size_t>(got));
+    // Source shards are read only to bind the sidecar fingerprint; do not leave their pages in
+    // the page cache on memory-tight UMA machines.
+    (void)::posix_fadvise(fd, static_cast<off_t>(off), got, POSIX_FADV_DONTNEED);
+    off += static_cast<uint64_t>(got);
+  }
+  ::close(fd);
+  return hash.HexDigest();
+}
+
+// The sidecar is bound to the checkpoint metadata and source weight content that determined its
+// geometry and packing. This is the same digest tools/build_dsv41_expert_sidecar.py writes into
+// manifest.tsv. The source weight lines cover every direct *.safetensors file except the Engram
+// sidecars (which are streamed separately and can exceed 128 GiB).
 inline std::string Dsv41CheckpointFingerprint(const std::string& checkpoint_dir) {
   std::string base = checkpoint_dir;
   while (base.size() > 1 && base.back() == '/') base.pop_back();
   base += "/";
   std::string text;
   for (const char* name : {"config.json", "quantization_config.json", "model.safetensors.index.json"}) {
-    std::string sha = "-";
-    std::ifstream in(base + name, std::ios::binary);
-    if (in) {
-      crucible::Sha256 hash;
-      char buf[65536];
-      while (in) {
-        in.read(buf, sizeof(buf));
-        const std::streamsize got = in.gcount();
-        if (got > 0) hash.Update(reinterpret_cast<const uint8_t*>(buf), static_cast<size_t>(got));
-      }
-      sha = hash.HexDigest();
-    }
-    text += std::string(name) + ":" + sha + "\n";
+    text += std::string(name) + ":" + Dsv41FileSha256(base + name) + "\n";
   }
+  std::vector<std::string> weights;
+  if (DIR* dir = ::opendir(base.c_str())) {
+    while (const dirent* ent = ::readdir(dir)) {
+      const std::string name = ent->d_name;
+      if (name.empty() || name[0] == '.' || !name.ends_with(".safetensors") ||
+          Dsv41IsEngramSidecarName(name)) {
+        continue;
+      }
+      struct stat sb{};
+      if (::stat((base + name).c_str(), &sb) == 0 && S_ISREG(sb.st_mode)) weights.push_back(name);
+    }
+    ::closedir(dir);
+  }
+  std::sort(weights.begin(), weights.end());
+  for (const auto& name : weights) text += name + ":" + Dsv41FileSha256(base + name) + "\n";
   crucible::Sha256 hash;
   hash.Update(reinterpret_cast<const uint8_t*>(text.data()), text.size());
   return hash.HexDigest();
@@ -118,6 +166,7 @@ struct Dsv41ExpertRecord {
   bool valid = false;
   uint64_t offset = 0;
   uint64_t length = 0;
+  std::string sha256;
   Dsv41ExpertProjectionRecord p[3];  // w1, w2, w3
 };
 
@@ -155,15 +204,43 @@ class Dsv41ExpertStore {
         throw std::runtime_error("deepseek_v41 expert_store: invalid sidecar file " + bin);
       }
       const uint64_t file_size = static_cast<uint64_t>(sb.st_size);
+      std::vector<std::pair<uint64_t, uint64_t>> record_spans;
+      record_spans.reserve(records_.size());
       for (const auto& r : records_) {
         if (!r.valid) throw std::runtime_error("deepseek_v41 expert_store: incomplete manifest");
         if (r.offset > file_size || r.length > file_size - r.offset) {
           throw std::runtime_error("deepseek_v41 expert_store: manifest record lies outside experts.bin");
         }
+        record_spans.emplace_back(r.offset, r.offset + r.length);
         max_record_ = std::max(max_record_, r.length);
+      }
+      std::sort(record_spans.begin(), record_spans.end());
+      for (size_t i = 1; i < record_spans.size(); ++i) {
+        if (record_spans[i].first < record_spans[i - 1].second) {
+          throw std::runtime_error("deepseek_v41 expert_store: overlapping manifest records");
+        }
       }
       if (settings_.cache_bytes < max_record_) {
         throw std::runtime_error("deepseek_v41 expert_store: cache is smaller than the largest expert record");
+      }
+      // The cache must hold one whole layer's routed experts: a single MoE pass (or a whole
+      // prefill row pass) may select any subset of them, and pinning all selected records must
+      // never exhaust the arena or force a dispatch-changing split inside a forward pass.
+      uint64_t max_layer_bytes = 0;
+      for (int layer = 0; layer < n_layers_; ++layer) {
+        uint64_t layer_bytes = 0;
+        for (int expert = 0; expert < n_experts_; ++expert) {
+          const uint64_t len = records_[Index(layer, expert)].length;
+          if (layer_bytes > std::numeric_limits<uint64_t>::max() - len) {
+            throw std::runtime_error("deepseek_v41 expert_store: layer record bytes overflow");
+          }
+          layer_bytes += len;
+        }
+        max_layer_bytes = std::max(max_layer_bytes, layer_bytes);
+      }
+      if (settings_.cache_bytes < max_layer_bytes) {
+        throw std::runtime_error(
+            "deepseek_v41 expert_store: cache is smaller than one layer's routed-expert working set");
       }
 
       const size_t arena_cap = static_cast<size_t>(AlignUp256(settings_.cache_bytes));
@@ -311,6 +388,13 @@ class Dsv41ExpertStore {
         uint8_t* buf = b ? stage2_ : stage_;
         const auto& m = misses[j];
         ReadExact(buf, static_cast<size_t>(m.len), m.file_off);
+        crucible::Sha256 record_hash;
+        record_hash.Update(buf, static_cast<size_t>(m.len));
+        if (record_hash.HexDigest() != records_[m.idx].sha256) {
+          throw std::runtime_error("deepseek_v41 expert_store: record digest mismatch for layer " +
+                                   std::to_string(m.idx / static_cast<uint32_t>(n_experts_)) + " expert " +
+                                   std::to_string(m.idx % static_cast<uint32_t>(n_experts_)));
+        }
         HIP_OK(hipMemcpyAsync(arena_ + m.off, buf, static_cast<size_t>(m.len), hipMemcpyHostToDevice, load_stream_));
         HIP_OK(hipEventRecord(load_ev_[b], load_stream_));
       }
@@ -393,6 +477,14 @@ class Dsv41ExpertStore {
     lin.out_scale = base ? reinterpret_cast<const __half*>(base + p.out_off) : nullptr;
     lin.weight_f32 = nullptr;
     lin.weight_f16 = nullptr;
+  }
+
+  static bool IsLowerHexSha256(const std::string& s) {
+    if (s.size() != 64) return false;
+    for (char c : s) {
+      if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+    }
+    return true;
   }
 
   void Cleanup() noexcept {
@@ -490,12 +582,20 @@ class Dsv41ExpertStore {
       done += static_cast<size_t>(got);
     }
     std::istringstream in(content);
-    const std::string expected_fingerprint = Dsv41CheckpointFingerprint(settings_.checkpoint_dir);
+    std::string expected_fingerprint;
+    if (!settings_.expected_fingerprint.empty()) {
+      if (!IsLowerHexSha256(settings_.expected_fingerprint)) {
+        throw std::runtime_error("deepseek_v41 expert_store: invalid expected checkpoint fingerprint");
+      }
+      expected_fingerprint = settings_.expected_fingerprint;
+    } else {
+      expected_fingerprint = Dsv41CheckpointFingerprint(settings_.checkpoint_dir);
+    }
     static constexpr const char* kColumns =
         "layer\texpert\toffset\tlength\t"
         "w1_k\tw1_tiles_off\tw1_tiles_bytes\tw1_in_off\tw1_in_bytes\tw1_out_off\tw1_out_bytes\t"
         "w2_k\tw2_tiles_off\tw2_tiles_bytes\tw2_in_off\tw2_in_bytes\tw2_out_off\tw2_out_bytes\t"
-        "w3_k\tw3_tiles_off\tw3_tiles_bytes\tw3_in_off\tw3_in_bytes\tw3_out_off\tw3_out_bytes";
+        "w3_k\tw3_tiles_off\tw3_tiles_bytes\tw3_in_off\tw3_in_bytes\tw3_out_off\tw3_out_bytes\tsha256";
     const int in_dims[3] = {hidden_, inter_, hidden_};
     const int out_dims[3] = {inter_, hidden_, inter_};
 
@@ -530,7 +630,7 @@ class Dsv41ExpertStore {
           return it->second;
         };
         if (metadata.size() != 7 || expect_meta("format") != "crucible-dsv41-expert-sidecar" ||
-            expect_meta("version") != "2" ||
+            expect_meta("version") != "3" ||
             ParseU64(expect_meta("layers"), "manifest layers") != static_cast<uint64_t>(n_layers_) ||
             ParseU64(expect_meta("experts"), "manifest experts") != static_cast<uint64_t>(n_experts_) ||
             ParseU64(expect_meta("hidden"), "manifest hidden") != static_cast<uint64_t>(hidden_) ||
@@ -552,7 +652,7 @@ class Dsv41ExpertStore {
         if (tab == std::string::npos) break;
         start = tab + 1;
       }
-      if (f.size() != 25) throw std::runtime_error("deepseek_v41 expert_store: bad manifest row in " + path);
+      if (f.size() != 26) throw std::runtime_error("deepseek_v41 expert_store: bad manifest row in " + path);
       const int layer = ParseInt(f[0], "manifest layer");
       const int expert = ParseInt(f[1], "manifest expert");
       if (layer < 0 || layer >= n_layers_ || expert < 0 || expert >= n_experts_) {
@@ -565,6 +665,10 @@ class Dsv41ExpertStore {
       if (rec.length == 0 || (rec.offset % 4096) != 0 || (rec.length % 4096) != 0) {
         throw std::runtime_error("deepseek_v41 expert_store: unaligned manifest record");
       }
+      if (!IsLowerHexSha256(f[25])) {
+        throw std::runtime_error("deepseek_v41 expert_store: invalid record digest in manifest");
+      }
+      rec.sha256 = f[25];
       std::vector<std::pair<uint64_t, uint64_t>> spans;
       spans.reserve(3);
       for (int p = 0; p < 3; ++p) {

@@ -49,6 +49,8 @@ struct LoadConfig {
   uint64_t dsv41_expert_cache_mib = 0;
   std::string dsv41_expert_store;
   bool dsv41_expert_trace = false;
+  // Internal parent-verified source-weight fingerprint; empty means the plugin hashes source itself.
+  std::string dsv41_expert_fingerprint;
 };
 
 struct EngineInfo {

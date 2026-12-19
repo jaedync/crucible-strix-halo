@@ -3,7 +3,8 @@
 
 Each expert becomes one O_DIRECT-friendly record containing w1/w2/w3 tiles
 already repacked to Crucible's [out/16, in/16, tile_dwords] layout, followed by
-their F16 input/output scales. A JSON manifest records the sections.
+their F16 input/output scales. A manifest records the sections and per-record
+payload digests.
 """
 from __future__ import annotations
 
@@ -14,6 +15,7 @@ import mmap
 import os
 import struct
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -23,19 +25,53 @@ ALIGN = 256
 RECORD_ALIGN = 4096
 MUL1_MARKER = 0x83DCD12D
 FORMAT = "crucible-dsv41-expert-sidecar"
-VERSION = 2
+VERSION = 3
 
 
 def file_sha256(path: Path) -> str:
+    if not path.is_file():
+        return "-"
     try:
-        return hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else "-"
+        h = hashlib.sha256()
+        with path.open("rb") as f:
+            while True:
+                chunk = f.read(1 << 20)
+                if not chunk:
+                    break
+                h.update(chunk)
+        return h.hexdigest()
     except OSError:
         return "-"
+
+
+def is_engram_sidecar(name: str) -> bool:
+    suffix = ".safetensors"
+    if not name.endswith(suffix):
+        return False
+    stem = name[: -len(suffix)]
+    return (
+        stem == "ngram_embedding"
+        or (stem.startswith("ngram_embedding-") and len(stem) > len("ngram_embedding-"))
+        or (stem.startswith("engram-") and len(stem) > len("engram-"))
+    )
 
 
 def checkpoint_fingerprint(root: Path) -> str:
     names = ("config.json", "quantization_config.json", "model.safetensors.index.json")
     text = "".join(f"{name}:{file_sha256(root / name)}\n" for name in names)
+    try:
+        weights = sorted(
+            p.name
+            for p in root.iterdir()
+            if not p.name.startswith(".")
+            and p.name.endswith(".safetensors")
+            and not is_engram_sidecar(p.name)
+            and p.is_file()
+        )
+    except OSError:
+        weights = []
+    for name in weights:
+        text += f"{name}:{file_sha256(root / name)}\n"
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
@@ -53,25 +89,48 @@ def width_code(words_u16: int) -> int:
 
 def open_shard(path: Path):
     f = open(path, "rb")
-    mm = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
-    n = struct.unpack_from("<Q", mm, 0)[0]
-    header = json.loads(mm[8 : 8 + n].decode("utf-8"))
-    header.pop("__metadata__", None)
-    base = 8 + n
-    return f, mm, header, base
+    mm = None
+    try:
+        mm = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
+        size = len(mm)
+        if size < 8:
+            raise ValueError(f"safetensors shard too short: {path}")
+        (n,) = struct.unpack_from("<Q", mm, 0)
+        if n > size - 8:
+            raise ValueError(f"safetensors header length out of range: {path}")
+        header = json.loads(mm[8 : 8 + n].decode("utf-8"))
+        header.pop("__metadata__", None)
+        base = 8 + n
+        return f, mm, header, base
+    except BaseException:
+        if mm is not None:
+            mm.close()
+        f.close()
+        raise
 
 
-def info(header, base, name):
+def info(header, base, file_size, name):
     try:
         t = header[name]
     except KeyError as e:
         raise KeyError(f"missing tensor {name}") from e
+    if not isinstance(t, dict) or "data_offsets" not in t or "dtype" not in t or "shape" not in t:
+        raise ValueError(f"bad tensor metadata for {name}")
     begin, end = t["data_offsets"]
+    if (
+        not isinstance(begin, int)
+        or not isinstance(end, int)
+        or begin < 0
+        or end < begin
+        or base > file_size
+        or end > file_size - base
+    ):
+        raise ValueError(f"tensor {name} data_offsets outside shard payload")
     return t["dtype"], tuple(t["shape"]), base + begin, base + end
 
 
-def check_scale(header, base, name, length):
-    dtype, shape, off, end = info(header, base, name)
+def check_scale(header, base, file_size, name, length):
+    dtype, shape, off, end = info(header, base, file_size, name)
     if dtype != "F16" or shape != (length,):
         raise ValueError(f"bad scale {name}: {dtype} {shape}, expected F16 ({length},)")
     if end - off != length * 2:
@@ -98,6 +157,37 @@ def build(root: Path, out_dir: Path, layers: int, experts: int, hidden: int, int
     out_dir.mkdir(parents=True, exist_ok=True)
     bin_path = out_dir / "experts.bin"
     manifest_path = out_dir / "manifest.json"
+    tsv_path = out_dir / "manifest.tsv"
+    tmp_paths = set()
+
+    def cleanup_temps():
+        for path in list(tmp_paths):
+            try:
+                path.unlink()
+            except OSError:
+                pass
+            tmp_paths.discard(path)
+
+    def write_text_temp(prefix, write_fn):
+        fd, name = tempfile.mkstemp(prefix=prefix, suffix=".tmp", dir=out_dir)
+        path = Path(name)
+        tmp_paths.add(path)
+        file_obj = None
+        try:
+            file_obj = os.fdopen(fd, "w")
+            with file_obj:
+                write_fn(file_obj)
+                file_obj.flush()
+                os.fsync(file_obj.fileno())
+            return path
+        except BaseException:
+            if file_obj is None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            cleanup_temps()
+            raise
 
     records = []
     shard_cache = {}
@@ -114,114 +204,163 @@ def build(root: Path, out_dir: Path, layers: int, experts: int, hidden: int, int
         except KeyError as e:
             raise KeyError(f"index has no {tensor_name}") from e
 
-    with open(bin_path, "wb", buffering=8 * 1024 * 1024) as out:
-        for layer in range(layers):
-            prefix = f"layers.{layer}.ffn.experts."
-            t0 = prefix + "0.w1.trellis"
-            layer_shards = {shard_for(t0)}
-            for e in range(experts):
-                for p in ("w1", "w2", "w3"):
-                    layer_shards.add(shard_for(f"{prefix}{e}.{p}.trellis"))
-            loaded = [(n, shard(n)) for n in sorted(layer_shards)]
-            layer_t0 = time.time()
+    bin_fd, bin_tmp_name = tempfile.mkstemp(prefix=f".{bin_path.name}.", suffix=".tmp", dir=out_dir)
+    bin_tmp = Path(bin_tmp_name)
+    tmp_paths.add(bin_tmp)
+    out = None
+    try:
+        out = os.fdopen(bin_fd, "wb", buffering=8 * 1024 * 1024)
+        with out:
+            for layer in range(layers):
+                prefix = f"layers.{layer}.ffn.experts."
+                t0 = prefix + "0.w1.trellis"
+                layer_shards = {shard_for(t0)}
+                for e in range(experts):
+                    for p in ("w1", "w2", "w3"):
+                        layer_shards.add(shard_for(f"{prefix}{e}.{p}.trellis"))
+                loaded = [(n, shard(n)) for n in sorted(layer_shards)]
+                layer_t0 = time.time()
 
-            for e in range(experts):
-                ep = f"{prefix}{e}"
-                record = {
-                    "layer": layer,
-                    "expert": e,
-                    "offset": align_abs(out.tell(), RECORD_ALIGN),
-                    "w1": None,
-                    "w2": None,
-                    "w3": None,
-                }
-                if record["offset"] != out.tell():
-                    out.write(b"\0" * (record["offset"] - out.tell()))
-                start = out.tell()
+                for e in range(experts):
+                    ep = f"{prefix}{e}"
+                    record_offset = align_abs(out.tell(), RECORD_ALIGN)
+                    if record_offset != out.tell():
+                        out.write(b"\0" * (record_offset - out.tell()))
+                    start = out.tell()
+                    hasher = hashlib.sha256()
 
-                for p, in_dim, out_dim in (
-                    ("w1", hidden, inter),
-                    ("w2", inter, hidden),
-                    ("w3", hidden, inter),
-                ):
-                    tn = f"{ep}.{p}.trellis"
-                    sn = shard_for(tn)
-                    _, (_, mm, header, base) = next(x for x in loaded if x[0] == sn)
+                    def emit(data):
+                        hasher.update(data)
+                        out.write(data)
 
-                    dtype, shape, off, end = info(header, base, tn)
-                    if dtype != "I16" or len(shape) != 3:
-                        raise ValueError(f"bad trellis {tn}: {dtype} {shape}")
-                    a_blocks, b_blocks, words = shape
-                    if a_blocks != in_dim // 16 or b_blocks != out_dim // 16:
-                        raise ValueError(f"bad trellis shape {tn}: {shape} for {in_dim}x{out_dim}")
-                    k = width_code(words)
-                    tile_bytes = a_blocks * b_blocks * words * 2
-                    if end - off != tile_bytes:
-                        raise ValueError(f"bad trellis byte count {tn}")
-
-                    mdtype, mshape, moff, mend = info(header, base, f"{ep}.{p}.mul1")
-                    if mdtype != "I32" or mshape != () or mend - moff != 4:
-                        raise ValueError(f"bad mul1 marker {ep}.{p}.mul1: {mdtype} {mshape}")
-                    marker = struct.unpack_from("<I", mm, moff)[0]
-                    if marker != MUL1_MARKER:
-                        raise ValueError(f"unexpected mul1 marker {marker:#x} on {ep}.{p}")
-
-                    suh_off, suh_end = check_scale(header, base, f"{ep}.{p}.suh", in_dim)
-                    svh_off, svh_end = check_scale(header, base, f"{ep}.{p}.svh", out_dim)
-
-                    pos = pad_to(out.tell(), start, ALIGN)
-                    if pos != out.tell():
-                        out.write(b"\0" * (pos - out.tell()))
-                    tiles_rel = out.tell() - start
-                    raw = np.frombuffer(
-                        mm, dtype=np.uint8, count=tile_bytes, offset=off
-                    ).reshape(a_blocks, b_blocks, words * 2)
-                    repacked = np.ascontiguousarray(raw.transpose(1, 0, 2))
-                    out.write(memoryview(repacked).cast("B"))
-                    del raw, repacked
-                    tiles_len = tile_bytes
-
-                    pos = pad_to(out.tell(), start, ALIGN)
-                    if pos != out.tell():
-                        out.write(b"\0" * (pos - out.tell()))
-                    in_rel = out.tell() - start
-                    out.write(mm[suh_off:suh_end])
-
-                    pos = pad_to(out.tell(), start, ALIGN)
-                    if pos != out.tell():
-                        out.write(b"\0" * (pos - out.tell()))
-                    out_rel = out.tell() - start
-                    out.write(mm[svh_off:svh_end])
-
-                    record[p] = {
-                        "k": k,
-                        "in_dim": in_dim,
-                        "out_dim": out_dim,
-                        "tiles_off": tiles_rel,
-                        "tiles_bytes": tiles_len,
-                        "in_scale_off": in_rel,
-                        "in_scale_bytes": in_dim * 2,
-                        "out_scale_off": out_rel,
-                        "out_scale_bytes": out_dim * 2,
+                    record = {
+                        "layer": layer,
+                        "expert": e,
+                        "offset": record_offset,
+                        "w1": None,
+                        "w2": None,
+                        "w3": None,
                     }
 
-                end = align_abs(out.tell(), RECORD_ALIGN)
-                if end != out.tell():
-                    out.write(b"\0" * (end - out.tell()))
-                record["length"] = end - start
-                records.append(record)
-                written += 1
+                    for p, in_dim, out_dim in (
+                        ("w1", hidden, inter),
+                        ("w2", inter, hidden),
+                        ("w3", hidden, inter),
+                    ):
+                        tn = f"{ep}.{p}.trellis"
+                        sn = shard_for(tn)
+                        _, (_, mm, header, base) = next(x for x in loaded if x[0] == sn)
+                        mm_size = len(mm)
 
-            dt = time.time() - layer_t0
-            print(
-                f"layer {layer + 1}/{layers}: {experts} experts in {dt:.1f}s "
-                f"({written} total, {out.tell() / 2**30:.2f} GiB written)",
-                flush=True,
-            )
-            for _, (f, mm, _h, _b) in loaded:
+                        dtype, shape, off, end = info(header, base, mm_size, tn)
+                        if dtype != "I16" or len(shape) != 3:
+                            raise ValueError(f"bad trellis {tn}: {dtype} {shape}")
+                        a_blocks, b_blocks, words = shape
+                        if a_blocks != in_dim // 16 or b_blocks != out_dim // 16:
+                            raise ValueError(f"bad trellis shape {tn}: {shape} for {in_dim}x{out_dim}")
+                        k = width_code(words)
+                        tile_bytes = a_blocks * b_blocks * words * 2
+                        if end - off != tile_bytes:
+                            raise ValueError(f"bad trellis byte count {tn}")
+
+                        mdtype, mshape, moff, mend = info(header, base, mm_size, f"{ep}.{p}.mul1")
+                        if mdtype != "I32" or mshape not in ((), (1,)) or mend - moff != 4:
+                            raise ValueError(f"bad mul1 marker {ep}.{p}.mul1: {mdtype} {mshape}")
+                        marker = struct.unpack_from("<I", mm, moff)[0]
+                        if marker != MUL1_MARKER:
+                            raise ValueError(f"unexpected mul1 marker {marker:#x} on {ep}.{p}")
+
+                        suh_off, suh_end = check_scale(
+                            header, base, mm_size, f"{ep}.{p}.suh", in_dim
+                        )
+                        svh_off, svh_end = check_scale(
+                            header, base, mm_size, f"{ep}.{p}.svh", out_dim
+                        )
+
+                        pos = pad_to(out.tell(), start, ALIGN)
+                        if pos != out.tell():
+                            emit(b"\0" * (pos - out.tell()))
+                        tiles_rel = out.tell() - start
+                        if off + tile_bytes > mm_size:
+                            raise ValueError(f"trellis slice outside shard for {tn}")
+                        raw = np.frombuffer(mm, dtype=np.uint8, count=tile_bytes, offset=off).reshape(
+                            a_blocks, b_blocks, words * 2
+                        )
+                        repacked = np.ascontiguousarray(raw.transpose(1, 0, 2))
+                        emit(memoryview(repacked).cast("B"))
+                        del raw, repacked
+                        tiles_len = tile_bytes
+
+                        pos = pad_to(out.tell(), start, ALIGN)
+                        if pos != out.tell():
+                            emit(b"\0" * (pos - out.tell()))
+                        in_rel = out.tell() - start
+                        in_data = mm[suh_off:suh_end]
+                        if len(in_data) != suh_end - suh_off:
+                            raise ValueError(f"short scale slice for {ep}.{p}.suh")
+                        emit(in_data)
+
+                        pos = pad_to(out.tell(), start, ALIGN)
+                        if pos != out.tell():
+                            emit(b"\0" * (pos - out.tell()))
+                        out_rel = out.tell() - start
+                        out_data = mm[svh_off:svh_end]
+                        if len(out_data) != svh_end - svh_off:
+                            raise ValueError(f"short scale slice for {ep}.{p}.svh")
+                        emit(out_data)
+
+                        record[p] = {
+                            "k": k,
+                            "in_dim": in_dim,
+                            "out_dim": out_dim,
+                            "tiles_off": tiles_rel,
+                            "tiles_bytes": tiles_len,
+                            "in_scale_off": in_rel,
+                            "in_scale_bytes": in_dim * 2,
+                            "out_scale_off": out_rel,
+                            "out_scale_bytes": out_dim * 2,
+                        }
+
+                    end_rec = align_abs(out.tell(), RECORD_ALIGN)
+                    if end_rec != out.tell():
+                        emit(b"\0" * (end_rec - out.tell()))
+                    record["length"] = end_rec - start
+                    record["sha256"] = hasher.hexdigest()
+                    records.append(record)
+                    written += 1
+
+                dt = time.time() - layer_t0
+                print(
+                    f"layer {layer + 1}/{layers}: {experts} experts in {dt:.1f}s "
+                    f"({written} total, {out.tell() / 2**30:.2f} GiB written)",
+                    flush=True,
+                )
+                for _, (f, mm, _h, _b) in loaded:
+                    mm.close()
+                    f.close()
+                shard_cache.clear()
+
+            bin_bytes = out.tell()
+            out.flush()
+            os.fsync(out.fileno())
+    except BaseException:
+        if out is None:
+            try:
+                os.close(bin_fd)
+            except OSError:
+                pass
+        for f, mm, _h, _b in list(shard_cache.values()):
+            try:
                 mm.close()
+            except Exception:
+                pass
+            try:
                 f.close()
-            shard_cache.clear()
+            except Exception:
+                pass
+        shard_cache.clear()
+        cleanup_temps()
+        raise
 
     manifest = {
         "format": FORMAT,
@@ -236,19 +375,17 @@ def build(root: Path, out_dir: Path, layers: int, experts: int, hidden: int, int
         "moe_intermediate_size": inter,
         "checkpoint_fingerprint": fingerprint,
         "records": written,
-        "bin_bytes": bin_path.stat().st_size,
+        "bin_bytes": bin_bytes,
         "experts": records,
     }
-    tmp = manifest_path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(manifest, separators=(",", ":")))
-    tmp.replace(manifest_path)
 
     cols = ["layer", "expert", "offset", "length"]
     for p in ("w1", "w2", "w3"):
         cols += [p + "_k", p + "_tiles_off", p + "_tiles_bytes", p + "_in_off", p + "_in_bytes",
                  p + "_out_off", p + "_out_bytes"]
-    tsv_tmp = (out_dir / "manifest.tsv.tmp")
-    with open(tsv_tmp, "w") as f:
+    cols.append("sha256")
+
+    def write_tsv(f):
         f.write(f"# format={FORMAT}\n")
         f.write(f"# version={VERSION}\n")
         f.write(f"# layers={layers}\n")
@@ -263,9 +400,29 @@ def build(root: Path, out_dir: Path, layers: int, experts: int, hidden: int, int
                 s = r[p]
                 row += [s["k"], s["tiles_off"], s["tiles_bytes"], s["in_scale_off"], s["in_scale_bytes"],
                         s["out_scale_off"], s["out_scale_bytes"]]
+            row.append(r["sha256"])
             f.write("\t".join(map(str, row)) + "\n")
-    tsv_tmp.replace(out_dir / "manifest.tsv")
-    print(f"done: {written} experts, {manifest['bin_bytes']} bytes -> {bin_path}")
+
+    try:
+        manifest_tmp = write_text_temp(
+            ".manifest.json.", lambda f: f.write(json.dumps(manifest, separators=(",", ":")))
+        )
+        tsv_tmp = write_text_temp(".manifest.tsv.", write_tsv)
+        os.replace(bin_tmp, bin_path)
+        tmp_paths.discard(bin_tmp)
+        os.replace(tsv_tmp, tsv_path)
+        tmp_paths.discard(tsv_tmp)
+        os.replace(manifest_tmp, manifest_path)
+        tmp_paths.discard(manifest_tmp)
+        dir_fd = os.open(out_dir, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    except BaseException:
+        cleanup_temps()
+        raise
+    print(f"done: {written} experts, {bin_bytes} bytes -> {bin_path}")
 
 
 def main():

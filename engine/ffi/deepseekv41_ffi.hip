@@ -1396,6 +1396,11 @@ class DeepseekV41GpuEngine final : public EngineBackend {
     enable_dspark_ = (config.mtp_window != 0 && cfg_.geom.num_nextn_predict_layers > 0);
 
     const std::filesystem::path root(config.checkpoint);
+    if (config.dsv41_expert_cache_mib > 0 &&
+        !std::filesystem::exists(root / "model.safetensors.index.json")) {
+      throw Failure(CRUCIBLE_E_CONFIG,
+                    "deepseekv41 gpu engine: --dsv41-expert-cache requires model.safetensors.index.json");
+    }
     if (std::filesystem::exists(root / "model.safetensors.index.json")) {
       try {
         crucible::deepseekv41::Dsv41ExpertStreamSettings expert_stream;
@@ -1407,6 +1412,7 @@ class DeepseekV41GpuEngine final : public EngineBackend {
                                         ? crucible::deepseekv41::Dsv41DefaultExpertStoreDir(config.checkpoint)
                                         : config.dsv41_expert_store;
           expert_stream.trace = config.dsv41_expert_trace;
+          expert_stream.expected_fingerprint = config.dsv41_expert_fingerprint;
         }
         auto loaded = std::make_shared<crucible::deepseekv41::Dsv41DeviceWeights>(
             crucible::deepseekv41::LoadDeepseekV41GpuWeights(config.checkpoint, enable_dspark_,
