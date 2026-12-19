@@ -584,7 +584,7 @@ fn nano_lookup_can_verify_more_rows_than_the_mtp_depth() {
 
 #[test]
 fn nano_counts_only_single_slot_tree_siblings() {
-    for (streams, spec, limit) in [(1, 3, 4), (1, 4, 7), (1, 5, 8), (4, 5, 4), (8, 4, 4)] {
+    for (streams, spec, limit) in [(1, 2, 3), (1, 3, 6), (1, 4, 7), (1, 5, 8), (4, 5, 4), (8, 4, 4)] {
         for rows in [limit, limit + 1] {
             let mut s = scripted();
             s.batch.shared.config_mut().model.arch = "nemochonk".into();
