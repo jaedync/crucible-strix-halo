@@ -6,9 +6,26 @@ These results come from one test machine, a Framework Desktop with a Ryzen AI Ma
 The GPU is a Radeon 8060S, gfx1151, with 40 compute units.
 [Calibration](CALIBRATION.md) records the measured limits and host setup.
 
-The [README](../README.md) shows the `v0.44.28` four-family sweep, the `v0.44.31` DeepSeek-V4.1-Flash 1214 measurements, the `v0.46.7` verbatim copy sweep, and the `v0.48.0` Mistral 5 Nano single-stream decode results (`v0.46.7` for `16K` prefill, copy, and `8`-stream concurrency).
+The [README](../README.md) shows the `v0.44.28` four-family sweep, the `v0.44.31` DeepSeek-V4.1-Flash 1214 measurements, the `v0.46.7` verbatim copy sweep, and the `v0.48.1` Mistral 5 Nano single-stream decode results (`v0.46.7` for `16K` prefill, copy, and `8`-stream concurrency).
 The [four-family sweep](#unified-v04428-sweep) includes concurrent requests. DeepSeek uses one stream and longer inputs.
 Compare rates only for the same prompts, pack, settings and stream count. Some earlier tables cite commits from private development branches.
+
+## Mistral 5 Nano (NemoChonk) v0.48.1
+
+As of `v0.48.1` (Dec 18, 2026), we measured the lossless 2-branch tree MTP, 32K LLSQ draft head (`-25 MB` VRAM), and `R<=4` expert deduplication on the 128 GB Radeon 8060S (`gfx1151`, ROCm 10.2).
+The runs used the default `4.41 bpw` packed `NemoChonk-Nano-95B-A7B-Preview` checkpoint in the direct engine benchmark (`n=256` output tokens).
+Parity and build checks confirmed `0.0000` nats KLD, `50,000`-draw `TwoBranchSample` `TVD = 0.00027650`, bit-exact `spec=0` parity on all `262,144` FP32 logits, and `0` register spills across `443` kernels.
+
+| Workload | Speculation | Measured rate (tok/s) | Notes |
+|---|---|---:|---|
+| `C=1` `orig_prose`, `T=0` | `MTP-5` (`spec=5`, `lkp=0`) | **99.22** | Post-rebase direct bench; paired `v0.48.0` to pre-hardening `96.26` to `99.49 tok/s` (`99.2` in README) |
+| `C=1` `orig_prose`, `T=0` | `MTP-5` + `--lookup 7` | **102.47** | `2.87` tokens/pass (direct bench) |
+| `C=1` `orig_prose`, `T=1` | `MTP-3` (`spec=3`, `lkp=0`) | **91.12** | Post-hardening 3-seed mean, peak `96.14 tok/s` (`91.1` in README); paired `89.55` to `91.15 tok/s` (`+1.60`, peak `96.50`, `2.37` to `2.42` tpp) |
+| `C=1` `prose`, `T=0` | `MTP-3` (`spec=3`, `lkp=0`) | **82.30** | Up from `77.13 tok/s` (`+5.17`, direct bench) |
+| `C=1` `math`, `T=0` | `MTP-3` (`spec=3`, `lkp=0`) | **97.35** | Up from `94.01 tok/s` (`+3.34`, direct bench) |
+| `C=1` `code`, `T=0` | `MTP-3` (`spec=3`, `lkp=0`) | **88.40** | Up from `84.94 tok/s` (`+3.46`, direct bench); `90.12 tok/s` with `--lookup 7` |
+| `C=8`, `T=0` / `T=1` | Default | **221.63 / 173.15** | Eight concurrent streams (direct bench; distinct from `v0.46.7` HTTP `8`-stream sweep) |
+| Cold prefill (`26.7K`) | Default | **2,454** | `26.7K` prompt prefill (direct bench) |
 
 ## Mistral 5 Nano (NemoChonk) v0.48.0
 

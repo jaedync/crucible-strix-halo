@@ -1238,7 +1238,7 @@ mod tests {
 
     #[test]
     fn vision_bool_optional_parses_auto_on_off_and_last_wins() {
-        let p = parser("crucible-server", "0.48.0", 80);
+        let p = parser("crucible-server", "0.48.1", 80);
         let auto = Args(p.parse_args(&["/tmp/ckpt".into()]).expect("auto"));
         assert_eq!(auto.opt_flag("vision"), None);
         assert_eq!(VisionMode::from_args(&auto), VisionMode::Auto);
@@ -1274,7 +1274,7 @@ mod tests {
 
     #[test]
     fn memory_reserve_gib_parses_integer_or_omitted() {
-        let p = parser("crucible-server", "0.48.0", 80);
+        let p = parser("crucible-server", "0.48.1", 80);
         let d0 = Args(p.parse_args(&["/tmp/ckpt".into()]).expect("default"));
         assert_eq!(d0.int("memory_reserve_gib"), None);
         let d1 = Args(p.parse_args(&["/tmp/ckpt".into(), "--memory-reserve-gib".into(), "12".into()]).expect("12"));

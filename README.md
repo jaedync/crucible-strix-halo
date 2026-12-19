@@ -9,7 +9,7 @@ A native C++/HIP and Rust inference engine for AMD Strix Halo (`gfx1151`), servi
 | **[Inkling-2-Mini](docs/BENCHMARKS.md)**<br>DFlash2 · `v0.44.28` | EXL3 **`4.09 SAGE`**, `5.10 bpw`<br>96 to 128 GB · 128K ctx | **1,025** | **92.1 / 87.6** | **122.6**<br>DFlash2 | **190.7 / 156.4**<br>8 streams |
 | **[GLM-5.3-Flash](docs/GLM5.md)**<br>MTP-3 · `v0.44.28` | EXL3 **`2.60 bpw`**, `91 GB` (vision)<br>128 GB · 1M ctx | **686** | **27.1 / 24.5** | **75.9**†<br>`--lookup 7` | **43.0 / 41.6**<br>4 streams |
 | **[DeepSeek-V4.1-Flash](docs/DEEPSEEK_V41_DESIGN.md)**<br>DSpark 5 · `v0.44.31`\* | EXL3 `1.68`, **`1.60`**, `1.55 bpw` (vision)<br>128 GB + 189 GiB NVMe · 1M ctx | **930** | **31.4 / 25.7** | **57.6**<br>`--lookup 7` | [Benchmarks](docs/BENCHMARKS.md#deepseek-v41-flash-v04431) |
-| **[Mistral 5 Nano (NemoChonk)](docs/NEMOCHONK_DESIGN.md)**<br>MTP-5/3 · `v0.48.0` | **`4.41 bpw`** (`MXFP4` + `Q4/Q5/Q6`) (vision)<br>96 to 128 GB · 1M ctx | **2,627**<br>`v0.46.7` | **95.3 / 89.4** | **155.9**<br>`--lookup 7` | **175.5 / 172.0**<br>8 streams (`v0.46.7`) |
+| **[Mistral 5 Nano (NemoChonk)](docs/NEMOCHONK_DESIGN.md)**<br>MTP-5/3 · `v0.48.1` | **`4.41 bpw`** (`MXFP4` + `Q4/Q5/Q6`) (vision)<br>96 to 128 GB · 1M ctx | **2,627**<br>`v0.46.7` | **99.2 / 91.1** | **155.9**<br>`--lookup 7` | **175.5 / 172.0**<br>8 streams (`v0.46.7`) |
 
 *\* Prose and code; copy on `v0.46.7` († GLM `91 GB`, [benchmarks](docs/BENCHMARKS.md#verbatim-copy-sweep-v0467)).*
 
@@ -39,7 +39,7 @@ build/crucible update
 
 <!-- results:start clone -->
 ```sh
-git clone --branch v0.48.0 https://github.com/jaedync/crucible-strix-halo.git
+git clone --branch v0.48.1 https://github.com/jaedync/crucible-strix-halo.git
 cd crucible-strix-halo
 ./crucible setup
 ```
