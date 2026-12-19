@@ -102,7 +102,11 @@ fn cli_rejects_missing_file_orphan_sha_bad_hex_and_non_nemochonk_family() {
     // NemoChonk-shaped directory for option validation checks (fails fast before engine launch).
     let nemo = s.0.join("nemochonk");
     fs::create_dir_all(&nemo).unwrap();
-    fs::write(nemo.join("params.json"), r#"{"model_type":"nemochonk"}"#).unwrap();
+    fs::write(
+        nemo.join("params.json"),
+        r#"{"dim":3072,"n_layers":72,"vocab_size":131072,"gdp":{"num_householder":3},"moe":{"num_experts":512},"converted":{"PackMxfp4RoutedExperts":true}}"#,
+    )
+    .unwrap();
     fs::write(
         nemo.join("tekken.json"),
         r#"{"config":{"default_vocab_size":131072},"vocab":[],"special_tokens":[]}"#,
@@ -124,7 +128,7 @@ fn cli_rejects_missing_file_orphan_sha_bad_hex_and_non_nemochonk_family() {
         .expect("spawn missing file");
     assert_eq!(miss_out.status.code(), Some(2));
     let miss_err = String::from_utf8_lossy(&miss_out.stderr);
-    assert!(miss_err.contains("--draft-overlay") || miss_err.contains("NemoChonk"), "{miss_err}");
+    assert!(miss_err.contains("--draft-overlay must be an existing file"), "{miss_err}");
 
     // Orphan --draft-overlay-sha256 without --draft-overlay -> exit 2.
     let orphan_out = std::process::Command::new(bin)
@@ -139,6 +143,8 @@ fn cli_rejects_missing_file_orphan_sha_bad_hex_and_non_nemochonk_family() {
         .output()
         .expect("spawn orphan sha");
     assert_eq!(orphan_out.status.code(), Some(2));
+    let orphan_err = String::from_utf8_lossy(&orphan_out.stderr);
+    assert!(orphan_err.contains("--draft-overlay-sha256 requires --draft-overlay PATH"), "{orphan_err}");
 
     // Bad hex SHA-256 -> exit 2.
     let badhex_out = std::process::Command::new(bin)
@@ -155,4 +161,6 @@ fn cli_rejects_missing_file_orphan_sha_bad_hex_and_non_nemochonk_family() {
         .output()
         .expect("spawn bad hex");
     assert_eq!(badhex_out.status.code(), Some(2));
+    let badhex_err = String::from_utf8_lossy(&badhex_out.stderr);
+    assert!(badhex_err.contains("--draft-overlay-sha256 must be 64 hexadecimal characters"), "{badhex_err}");
 }

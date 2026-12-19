@@ -183,6 +183,8 @@ void DraftOverlayFixture(const Layout& schema) {
     DraftOverlay ok(false, schema, p17, sha17);
     assert(ok.Loaded());
     assert(ok.Sha256Hex() == sha17);
+    // Non-sequential / out-of-order read rejected.
+    rejects([&] { ok.Find("mtp_norm.weight", 2, 2); });
     // Slice overrun rejected.
     rejects([&] { ok.Find("mtp_norm.weight", schema.at("mtp_norm.weight").Bytes(), 2); });
     for (const auto& name : bf16_names) {

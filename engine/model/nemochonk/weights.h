@@ -182,8 +182,8 @@ struct NemoCapacityError : std::runtime_error { using std::runtime_error::runtim
 class Weights {
  public:
   explicit Weights(const std::string& root, int context, bool exact=true, bool vision=false,
-                   [[maybe_unused]] const std::string& draft_overlay={},
-                   [[maybe_unused]] const std::string& draft_overlay_sha256={})
+                   const std::string& draft_overlay={},
+                   const std::string& draft_overlay_sha256={})
       : exact_(exact), vision_(vision) {
     ValidateParams(ReadText(root + "/params.json"));
     auto schema = Schema(vision_);
@@ -206,15 +206,16 @@ class Weights {
       }
     }
     const auto need = Reservation(context, exact_, vision_);
+    DraftOverlay draft(exact_,schema,draft_overlay,draft_overlay_sha256);
+    draft_overlay_sha256_ = draft.Sha256Hex();
 #ifdef __HIPCC__
     size_t available = 0, total = 0;
     HIP_OK(hipMemGetInfo(&available,&total));
     if (available < need) throw NemoCapacityError("insufficient GPU memory for this context");
-    DraftOverlay draft(exact_,schema,draft_overlay,draft_overlay_sha256);
-    draft_overlay_sha256_ = draft.Sha256Hex();
     if (exact_) PackProjections(root,schema,index,offsets);
     else PackG64(root,schema,index,offsets,draft);
 #else
+    Require(!draft.Loaded(), "draft overlay requires a HIP build");
     const long pages = sysconf(_SC_AVPHYS_PAGES), page = sysconf(_SC_PAGESIZE);
     Require(pages > 0 && page > 0 && uint64_t(pages)*page >= need, "insufficient host memory");
 #endif

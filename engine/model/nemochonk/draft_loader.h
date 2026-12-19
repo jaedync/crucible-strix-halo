@@ -119,6 +119,7 @@ class DraftOverlay {
     auto& s = it->second;
     const size_t len = s.end - s.start;
     Require(offset <= len && size <= len - offset, "draft overlay slice overrun");
+    Require(offset == s.consumed, "non-sequential draft overlay read");
     Require(size <= len - s.consumed, "unused or repeated draft overlay weights");
     s.consumed += size;
     used_ += size;
