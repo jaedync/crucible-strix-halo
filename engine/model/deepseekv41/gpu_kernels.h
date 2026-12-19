@@ -3725,10 +3725,14 @@ Dsv41SigmoidInplaceKernel(float* __restrict__ x, int n) {
 inline constexpr int kDsv41MaxBatchSlots = 8;
 inline constexpr int kDsv41MaxBatchRows = 64;
 
+// The kernels take these structs by value and index their arrays with a slot or row number that the kernel
+// computes. Keep every array element 4 or 8 bytes wide. With a byte array, the gfx1151 compiler (ROCm 10.2) can
+// form a scalar load whose base is the kernel argument address plus a byte index, and the hardware clears the
+// two low bits of that base. Slot b then reads the fields of slot b - 1 (win_bank_len, win_k, comp_k, ring).
 struct Dsv41RowMoeRouteArgs {
-  uint8_t topk[kDsv41MaxBatchRows];
-  uint8_t denom_k[kDsv41MaxBatchRows];
-  uint8_t do_norm[kDsv41MaxBatchRows];
+  int32_t topk[kDsv41MaxBatchRows];
+  int32_t denom_k[kDsv41MaxBatchRows];
+  int32_t do_norm[kDsv41MaxBatchRows];
 };
 
 struct Dsv41BatchedWindowArgs {
@@ -3739,8 +3743,8 @@ struct Dsv41BatchedWindowArgs {
   int row_cnt[kDsv41MaxBatchSlots];
   int prev_len[kDsv41MaxBatchSlots];
   int win_bank_off[kDsv41MaxBatchSlots];
-  uint8_t win_mode[kDsv41MaxBatchSlots];
-  uint8_t row_slot[kDsv41MaxBatchRows];
+  int32_t win_mode[kDsv41MaxBatchSlots];
+  int32_t row_slot[kDsv41MaxBatchRows];
 };
 
 struct Dsv41BatchedCompStepArgs {
@@ -3757,7 +3761,7 @@ struct Dsv41BatchedCompStepArgs {
 struct Dsv41BatchedStoreKeyArgs {
   uint8_t* dst_base[kDsv41MaxBatchSlots];
   int grp_idx[kDsv41MaxBatchRows];
-  uint8_t grp_slot[kDsv41MaxBatchRows];
+  int32_t grp_slot[kDsv41MaxBatchRows];
 };
 
 struct Dsv41BatchedAttnArgs {
@@ -3768,12 +3772,12 @@ struct Dsv41BatchedAttnArgs {
   int comp_k[kDsv41MaxBatchSlots];
   int start_pos[kDsv41MaxBatchSlots];
   int row_off[kDsv41MaxBatchSlots];
-  uint8_t win_mode[kDsv41MaxBatchSlots];
-  uint8_t row_slot[kDsv41MaxBatchRows];
+  int32_t win_mode[kDsv41MaxBatchSlots];
+  int32_t row_slot[kDsv41MaxBatchRows];
 };
 
 struct Dsv41GatherRowsArgs {
-  uint8_t src_row[kDsv41MaxBatchRows];
+  int32_t src_row[kDsv41MaxBatchRows];
 };
 
 // Per-row heterogeneous MoE gate supporting mixed (think_moe_top_k, alpha_norm) across slots in one batch.
