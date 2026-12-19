@@ -1473,6 +1473,61 @@ void CheckOffGridCheckpointsSupersededAndPruned() {
   }
   std::puts("NemoChonk off-grid checkpoints superseded and pruned passed");
 }
+
+// Review of the supersede rule: it dropped explicit branch points. The test_cache.cc n=83
+// sequence (prompt with cache_prefix_tokens=76, a follow-up turn, then a branch at 76) resumed
+// from 76 on main and from 0 with the rule. A checkpoint that a later request marks as shared must
+// gain the same protection, even when that request restores past the boundary and never captures.
+void CheckBranchCheckpointsSurviveSupersede() {
+  NemoPagedOptions opts;
+  opts.kv_pool_pages = 64;
+  {
+    HotPathPagedMock model;
+    NemoSession session(model, 4096, true, 4096, true, 2, {}, opts);
+    OpenRequest first;
+    first.ids = {1, 17};
+    for (int i = 2; i < 83 - 8; ++i) first.ids.push_back(1000 + (i * 719) % 13000);
+    first.ids.insert(first.ids.end(), {18, 3, 14603, 1460, 1032, 1050, 1063, 4});
+    first.max_tokens = 9;
+    first.default_stop = false;
+    first.cache_prefix_tokens = 83 - 7;
+    const auto reply = RunTurn(session, 1, first);
+    OpenRequest append = first;
+    append.ids.insert(append.ids.end(), reply.begin(), reply.end());
+    append.ids.insert(append.ids.end(), {2, 3, 110870, 4});
+    int append_cached = 0;
+    RunTurn(session, 2, append, &append_cached);
+    assert(append_cached == 83 + 9 - 1);
+    OpenRequest branch = first;
+    branch.ids.resize(size_t(first.cache_prefix_tokens));
+    branch.ids.insert(branch.ids.end(), {3, 1032, 4});
+    int branch_cached = 0;
+    RunTurn(session, 3, branch, &branch_cached);
+    assert(branch_cached == 76);
+  }
+  {
+    HotPathPagedMock model;
+    NemoSession session(model, 4096, true, 4096, true, 2, {}, opts);
+    OpenRequest first;
+    first.ids.resize(70);
+    for (int i = 0; i < 70; ++i) first.ids[i] = 400 + i;
+    first.max_tokens = 5;
+    first.default_stop = false;
+    const auto gen = RunTurn(session, 10, first);
+    // The second turn names the first prompt as shared after the fact.
+    OpenRequest second = first;
+    second.ids.insert(second.ids.end(), gen.begin(), gen.end());
+    for (int i = 0; i < 13; ++i) second.ids.push_back(6000 + i);
+    second.shared_prefix_tokens = 70;
+    RunTurn(session, 11, second);
+    OpenRequest other = first;
+    for (int i = 0; i < 20; ++i) other.ids.push_back(9200 + i);
+    int other_cached = 0;
+    RunTurn(session, 12, other, &other_cached);
+    assert(other_cached == 70);
+  }
+  std::puts("NemoChonk branch checkpoints survive supersede passed");
+}
 int main() {
   CheckLookup();
   for (int width=1;width<=kMaxSlots;++width) {
@@ -3077,4 +3132,5 @@ int main() {
   CheckOffGridCheckpointsSupersededAndPruned();
   CheckFourSessionsExpandWithoutEvicting();
   CheckThermalGateStaysClosedAfterDeviceLoss();
+  CheckBranchCheckpointsSurviveSupersede();
 }

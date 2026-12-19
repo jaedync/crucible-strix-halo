@@ -69,8 +69,9 @@ class NemoSession final : public ffi::SessionBackend {
     // from the spill tier the checkpoint can never match again. nullopt: no full page, or the page
     // was not in the prefix tree at capture; such a checkpoint is never pruned as an orphan.
     std::optional<PageKey> last_full_key;
-    // Captured at shared_prefix_tokens: other conversations reuse it, so it is never superseded.
-    bool shared_prefix = false;
+    // Captured at, or later named by, cache_prefix_tokens or shared_prefix_tokens: an explicit
+    // branch point that other requests resume from. Supersede never drops it; the LRU budget can.
+    bool branch_point = false;
   };
   struct Slot {
     int index = 0, cursor = 0, last = 0;
@@ -487,6 +488,7 @@ class NemoSession final : public ffi::SessionBackend {
       DrainSpillCompletions();
       img_spans = ToImageSpanDescs(imgs);
       if (eff.cache_control == "bypass") pool_tenant = EphemeralBypassTenant(generation_ + 1);
+      PromoteBranchPoints(pool_tenant, eff, imgs);
       // M3: check hard capacity and FIFO queue gate BEFORE touching SSD spill tier.
       if (KvPagePool::PagesForTokens(eff.ids.size()) > kv_pool_->MaxTotalPages()) {
         throw ffi::Failure(CRUCIBLE_E_REFUSED, "request exceeds unified KV pool capacity");
@@ -775,7 +777,7 @@ class NemoSession final : public ffi::SessionBackend {
       auto start = Clock::now();
       if (paged_) {
         CapturePagedCheckpoint(s, prompt.first(end), s.images, s.request.cache_control == "refresh",
-                               end == s.request.shared_prefix_tokens);
+                               end == s.request.shared_prefix_tokens || end == s.request.cache_prefix_tokens);
       }
       else cache_.Capture(s.cache,prompt.first(end),s.images,s.request.cache_control=="refresh");
       s.progress.capture_seconds += Seconds(start);
@@ -1513,7 +1515,7 @@ class NemoSession final : public ffi::SessionBackend {
   void SupersedeOffGridLineage(const StateTenant& tenant, std::span<const int> ids,
                                const std::vector<CachedImageMeta>& meta) {
     auto on_lineage = [&](const OffGridCheckpoint& c) {
-      return !c.shared_prefix && c.tenant == tenant && c.ids.size() < ids.size() && PrefixMatches(c.ids, ids) &&
+      return !c.branch_point && c.tenant == tenant && c.ids.size() < ids.size() && PrefixMatches(c.ids, ids) &&
              CachedImageMetaEqualPrefix(c.images, meta, c.ids.size());
     };
     auto keep = off_grid_ckpts_.end();
@@ -1526,6 +1528,21 @@ class NemoSession final : public ffi::SessionBackend {
         it = off_grid_ckpts_.erase(it);
       } else {
         ++it;
+      }
+    }
+  }
+  // A request can name a boundary as shared after an earlier request captured it there without
+  // the flag. The restore then skips that boundary, so no capture would set it: mark it here.
+  void PromoteBranchPoints(const StateTenant& tenant, const ffi::OpenRequest& r, const std::vector<ImageInput>& imgs) {
+    for (const int prefix : {r.cache_prefix_tokens, r.shared_prefix_tokens}) {
+      if (prefix <= 0 || size_t(prefix) > r.ids.size()) continue;
+      const auto ids = std::span<const int>(r.ids).first(size_t(prefix));
+      const auto meta = ExtractCachedImageMeta(imgs, ids.size());
+      for (OffGridCheckpoint& c : off_grid_ckpts_) {
+        if (c.tenant == tenant && c.ids.size() == ids.size() && PrefixMatches(c.ids, ids) &&
+            CachedImageMetaEqualPrefix(c.images, meta, ids.size())) {
+          c.branch_point = true;
+        }
       }
     }
   }
@@ -1548,7 +1565,7 @@ class NemoSession final : public ffi::SessionBackend {
     }
   }
   void CapturePagedCheckpoint(Slot& s, std::span<const int> ids, const std::vector<ImageInput>& imgs, bool refresh,
-                              bool shared_prefix = false) {
+                              bool branch_point = false) {
     if (!s.pool_seq_opened || ids.empty()) return;
     if (ClampCachedTokens(int(ids.size()), imgs) != int(ids.size())) return;
     auto meta = ExtractCachedImageMeta(imgs, ids.size());
@@ -1566,7 +1583,7 @@ class NemoSession final : public ffi::SessionBackend {
       const uint64_t cid = ++next_gdp_ckpt_id_;
       StoreGdpPayload(cid, std::move(gdp));
       kv_pool_->AttachGdpCheckpoint(s.pool_seq_id, block_idx, cid);
-      if (!shared_prefix) SupersedeOffGridLineage(s.pool_tenant, ids, meta);
+      if (!branch_point) SupersedeOffGridLineage(s.pool_tenant, ids, meta);
       return;
     }
     // Off-grid boundary: share all full 64-token pages zero-copy; save ONLY O(1) GDP + <= 63 tail rows!
@@ -1579,7 +1596,7 @@ class NemoSession final : public ffi::SessionBackend {
       if (it->tenant == s.pool_tenant && it->ids.size() == n && PrefixMatches(it->ids, ids) &&
           CachedImageMetaEqualPrefix(it->images, meta, n)) {
         off_grid_ckpts_.splice(off_grid_ckpts_.begin(), off_grid_ckpts_, it);
-        it->shared_prefix = it->shared_prefix || shared_prefix;
+        it->branch_point = it->branch_point || branch_point;
         if (refresh) {
           model_.ExtractGdpCheckpoint(s.index, it->gdp_bytes.data());
           it->tail_bytes.resize(tail_bytes_len);
@@ -1588,7 +1605,7 @@ class NemoSession final : public ffi::SessionBackend {
         return;
       }
     }
-    if (!shared_prefix) SupersedeOffGridLineage(s.pool_tenant, ids, meta);
+    if (!branch_point) SupersedeOffGridLineage(s.pool_tenant, ids, meta);
     while (off_grid_used_bytes_ + charge > eff_budget && !off_grid_ckpts_.empty()) {
       off_grid_used_bytes_ -= off_grid_ckpts_.back().charge;
       off_grid_ckpts_.pop_back();
@@ -1596,7 +1613,7 @@ class NemoSession final : public ffi::SessionBackend {
     OffGridCheckpoint ckpt;
     ckpt.tenant = s.pool_tenant;
     if (n >= kKvPageTokens) ckpt.last_full_key = kv_pool_->SequenceBlockKey(s.pool_seq_id, n / kKvPageTokens - 1);
-    ckpt.shared_prefix = shared_prefix;
+    ckpt.branch_point = branch_point;
     ckpt.ids.assign(ids.begin(), ids.end());
     ckpt.images = std::move(meta);
     ckpt.gdp_bytes.resize(kNemoGdpCheckpointBytes);
