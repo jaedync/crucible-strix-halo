@@ -1099,8 +1099,15 @@ struct HotPathPagedMock final : Packed {
   void CopyPageRows(int32_t, int, int32_t, int, int, bool) override {}
   void BindSlotPages(int, std::span<const int32_t>) override {}
   void CopyOverflowToPage(int, int32_t, int, bool) override {}
-  void ExtractGdpCheckpoint(int, uint8_t* dst) override { std::memset(dst, 0, crucible::kNemoGdpCheckpointBytes); }
-  void RestoreGdpCheckpoint(int, const uint8_t*) override {}
+  void ExtractGdpCheckpoint(int slot, uint8_t* dst) override {
+    std::memset(dst, 0, crucible::kNemoGdpCheckpointBytes);
+    std::memcpy(dst, &banks[slot].state, sizeof(uint32_t));
+    std::memcpy(dst + 4, &banks[slot].end, sizeof(int));
+  }
+  void RestoreGdpCheckpoint(int slot, const uint8_t* src) override {
+    std::memcpy(&banks[slot].state, src, sizeof(uint32_t));
+    std::memcpy(&banks[slot].end, src + 4, sizeof(int));
+  }
   void ExtractKvPage(int32_t, uint8_t* dst) override {
     ++extract_kv_calls;
     std::memset(dst, 0x5A, crucible::kNemoPagePayloadBytes);
@@ -1240,6 +1247,87 @@ void CheckExpandBeforeEvictingColdPages() {
   assert(tight_expands == 0);
   assert(tight_evictions >= 1);
   std::puts("NemoChonk expands segments before it evicts cold pages passed");
+}
+// Runs one turn to completion and returns the generated tokens.
+static std::vector<int> RunTurn(NemoSession& session, uint64_t id, const OpenRequest& r, int* cached = nullptr) {
+  const auto opened = session.Open(id, r);
+  assert(opened.front().kind == CRUCIBLE_EVENT_OPENED);
+  if (cached) *cached = opened.front().cached_tokens;
+  std::vector<int> out;
+  bool done = false;
+  for (const auto& e : session.PrefillBatch({id})) {
+    if (e.kind == CRUCIBLE_EVENT_TOKEN) out.push_back(e.token);
+    done = done || e.kind == CRUCIBLE_EVENT_DONE;
+  }
+  while (!done) {
+    for (const auto& e : session.Step({id})) {
+      if (e.kind == CRUCIBLE_EVENT_TOKEN) out.push_back(e.token);
+      done = done || e.kind == CRUCIBLE_EVENT_DONE;
+    }
+  }
+  return out;
+}
+
+// Live traffic grew by about 60 MiB per turn: each turn added 2 off-grid checkpoints (prompt end
+// and turn end) with a 30 MiB GDP state, and the older ones on the same conversation stayed.
+void CheckOffGridCheckpointsSupersededAndPruned() {
+  HotPathPagedMock model;
+  NemoPagedOptions opts;
+  opts.kv_pool_pages = 64;
+  NemoSession session(model, 4096, true, 4096, true, 2, {}, opts);
+  OpenRequest r;
+  r.ids.resize(100);
+  for (int i = 0; i < 100; ++i) r.ids[i] = 200 + i;
+  r.max_tokens = 9;
+  r.default_stop = false;
+  OpenRequest last_prompt;
+  size_t prev_turn_end = 0;
+  for (int turn = 0; turn < 5; ++turn) {
+    int cached = 0;
+    last_prompt = r;
+    const auto gen = RunTurn(session, uint64_t(10 + turn), r, &cached);
+    // Each turn resumes from the previous turn end (prompt + generated tokens except the last).
+    assert(size_t(cached) == prev_turn_end);
+    prev_turn_end = r.ids.size() + gen.size() - 1;
+    // Prompt end and turn end of the newest turn only, not 2 more per turn.
+    assert(session.OffGridCheckpointCountForTest() == 2);
+    r.ids.insert(r.ids.end(), gen.begin(), gen.end());
+    for (int i = 0; i < 13; ++i) r.ids.push_back(5000 + 31 * turn + i);
+  }
+  // A regenerate of the last turn still resumes from its prompt-end checkpoint.
+  int regen_cached = 0;
+  RunTurn(session, 99, last_prompt, &regen_cached);
+  assert(size_t(regen_cached) == last_prompt.ids.size());
+
+  // Once the pages under the checkpoints are evicted (no spill tier), maintenance drops them.
+  assert(session.OffGridCheckpointCountForTest() > 0);
+  session.SpillColdPages(1000);
+  assert(session.PagePool()->Counts().cold_cached_pages == 0);
+  session.TickMaintenance();
+  assert(session.OffGridCheckpointCountForTest() == 0);
+  assert(session.OffGridCheckpointBytesForTest() == 0);
+
+  // A shared_prefix_tokens checkpoint (a system prompt that other conversations reuse) stays.
+  {
+    HotPathPagedMock shared_model;
+    NemoSession shared_session(shared_model, 4096, true, 4096, true, 2, {}, opts);
+    OpenRequest s = r;
+    s.ids.resize(100);
+    s.shared_prefix_tokens = 70;
+    for (int turn = 0; turn < 3; ++turn) {
+      const auto gen = RunTurn(shared_session, uint64_t(200 + turn), s);
+      assert(shared_session.OffGridCheckpointCountForTest() == 3);
+      s.ids.insert(s.ids.end(), gen.begin(), gen.end());
+      for (int i = 0; i < 13; ++i) s.ids.push_back(7000 + 31 * turn + i);
+    }
+    OpenRequest other = s;
+    other.ids.resize(70);
+    for (int i = 0; i < 20; ++i) other.ids.push_back(9100 + i);
+    const auto hit = shared_session.Open(300, other);
+    assert(hit.front().cached_tokens == 70);
+    shared_session.Close(300);
+  }
+  std::puts("NemoChonk off-grid checkpoints superseded and pruned passed");
 }
 int main() {
   CheckLookup();
@@ -2840,4 +2928,5 @@ int main() {
   }
   CheckDecodeHotPathDoesNoHostProbes();
   CheckExpandBeforeEvictingColdPages();
+  CheckOffGridCheckpointsSupersededAndPruned();
 }
