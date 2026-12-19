@@ -22,12 +22,13 @@ pub const COUNT_TOKENS_PATH: &str = "/v1/messages/count_tokens";
 pub const DRAIN_LIMIT_BYTES: u64 = 256 * 1024 * 1024;
 pub const MESSAGES_PATH: &str = "/v1/messages";
 pub const RESPONSES_PATH: &str = "/v1/responses";
-pub const LOGGED_PATHS: [&str; 12] = [
+pub const LOGGED_PATHS: [&str; 13] = [
     "/v1/chat/completions",
     "/v1/completions",
     "/v1/models",
     "/v1/crucible/trace",
     "/v1/crucible/version",
+    "/v1/crucible/kv-pool",
     COUNT_TOKENS_PATH,
     "/tokenize",
     "/v1/tokenize",
@@ -434,6 +435,23 @@ impl<'s> Handler<'s> {
         if path == "/v1/crucible/version" {
             let body = dict! {"object" => "crucible.version", "version" => crate::version::server_version(),
             "commit" => crate::version::server_commit()};
+            return self.wire.send_json(200, &Value::Dict(body), &[]);
+        }
+        if path == "/v1/crucible/kv-pool" {
+            let body = match service.backend.kv_pool_snapshot() {
+                Some(mut snapshot) => {
+                    snapshot.insert("object".into(), Value::str("crucible.kv_pool"));
+                    snapshot.insert("schema_version".into(), Value::Int(1));
+                    snapshot.insert("supported".into(), Value::Bool(true));
+                    snapshot.insert("model".into(), Value::str(&service.opt.model));
+                    snapshot
+                }
+                None => dict! {
+                    "object" => "crucible.kv_pool",
+                    "schema_version" => 1i64,
+                    "supported" => false,
+                },
+            };
             return self.wire.send_json(200, &Value::Dict(body), &[]);
         }
         if path == "/health" {

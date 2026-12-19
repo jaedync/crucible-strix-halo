@@ -15,7 +15,7 @@ use crucible_chat::pyjson::{self, DumpOptions};
 use crucible_chat::{Dict, Value};
 use indexmap::IndexMap;
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// server/backend.py: QUEUED_SECONDS
@@ -331,6 +331,7 @@ pub struct EngineConfig {
     pub model: ModelInfo,
     pub model_reported: bool,
     pub ping_op: bool,
+    pub kv_pool_op: bool,
 }
 
 impl Default for EngineConfig {
@@ -362,6 +363,7 @@ impl Default for EngineConfig {
             model: legacy_model(),
             model_reported: false,
             ping_op: false,
+            kv_pool_op: false,
         }
     }
 }
@@ -590,6 +592,10 @@ pub struct Shared {
     pub made: Mutex<IndexMap<usize, std::sync::Weak<SchedJob>>>,
     /// Pending finish_reason notifications from HTTP handlers for size/heat-aware slot LRU heat tracking.
     pub slot_outcomes: Mutex<Vec<(u64, SlotFinishReason, f64)>>,
+    /// Cached live unified KV pool snapshot for non-blocking GET /v1/crucible/kv-pool polling.
+    pub kv_pool_cache: Mutex<Option<(f64, Dict)>>,
+    pub kv_pool_requested: AtomicBool,
+    pub kv_pool_ready: Arc<Event>,
 }
 
 impl Shared {
@@ -616,6 +622,9 @@ impl Shared {
             pixels: Arc::new(crate::vision::pixel_files::PixelStore::new(None, None)),
             made: Mutex::new(IndexMap::new()),
             slot_outcomes: Mutex::new(Vec::new()),
+            kv_pool_cache: Mutex::new(None),
+            kv_pool_requested: AtomicBool::new(false),
+            kv_pool_ready: Arc::new(Event::new()),
         }
     }
 

@@ -42,6 +42,36 @@ impl Payload {
         }
     }
 
+    /// Build a resumed open payload whose `ids` concatenate the original prompt and already-emitted tokens,
+    /// with `max_tokens` reduced to the remaining budget and `constraint_from` / `penalty_prompt` anchored.
+    pub(super) fn with_resumed_tokens(
+        &self,
+        generated: &[i64],
+        remaining_max_tokens: i64,
+        original_prompt_len: i64,
+    ) -> Self {
+        let mut fields = self.fields.clone();
+        fields.insert("max_tokens".into(), Value::Int(remaining_max_tokens));
+        fields.shift_remove("ids");
+        if fields.contains_key("constraint") && !fields.contains_key("constraint_from") {
+            fields.insert("constraint_from".into(), Value::Int(original_prompt_len));
+        }
+        if !fields.contains_key("penalty_prompt") {
+            fields.insert("penalty_prompt".into(), Value::Int(original_prompt_len));
+        }
+        let mut combined: Vec<i64> = match &self.prompt {
+            Some(prompt) => prompt.ids().to_vec(),
+            None => self
+                .fields
+                .get("ids")
+                .and_then(Value::as_list)
+                .map(|l| l.iter().filter_map(|v| super::lines::int_of(Some(v))).collect())
+                .unwrap_or_default(),
+        };
+        combined.extend_from_slice(generated);
+        Self::prepare(fields, &combined).0
+    }
+
     /// The size gate and the engine must see the same bytes. Only signed integers
     /// bypass pyjson; it still handles all strings, floats, constraints and schemas.
     pub(super) fn prepare(fields: Dict, ids: &[i64]) -> (Self, usize) {

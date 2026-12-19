@@ -417,6 +417,255 @@ void TestAblationMixedBatchAndTenantIsolation(const char* ckpt, const char* abla
   std::fflush(stdout);
 }
 
+void TestPhase2CDynamicSegmentsLifoAndCeiling(const char* ckpt) {
+  std::printf("[5/6] Testing Phase 2C dynamic GPU segment expand/shrink + relocation parity, LIFO pause/resume, and length ceiling...\n");
+  std::fflush(stdout);
+
+  const auto promptA = MakePrompt(132, 11);  // 3 pages
+  const auto promptB = MakePrompt(132, 73);  // 3 pages (distinct)
+  const auto promptL1 = MakePrompt(127, 211);  // 2 pages, crosses to page 3 on step 2
+  const auto promptL2 = MakePrompt(127, 307);  // 2 pages, distinct
+
+  // Scalar C=1 reference runs for promptB (16 tokens) and promptL2 (8 tokens).
+  RunOut refB, refL2;
+  {
+    auto engine = LoadEngineBackend({ckpt, 4096, 16, -1});
+    SessionConfig sc;
+    sc.slots = 1;
+    sc.cache_mib = 256;
+    sc.kv_pool_pages = 32;
+    auto session = engine->CreateSession(sc);
+    OpenRequest rb;
+    rb.ids = promptB;
+    rb.max_tokens = 16;
+    rb.default_stop = false;
+    rb.spec = 0;
+    rb.cache_control = "bypass";
+    refB = RunSingle(*engine, *session, 1, rb, true);
+
+    OpenRequest rl2;
+    rl2.ids = promptL2;
+    rl2.max_tokens = 8;
+    rl2.default_stop = false;
+    rl2.spec = 0;
+    rl2.cache_control = "bypass";
+    refL2 = RunSingle(*engine, *session, 2, rl2, true);
+  }
+
+  // 1. Lean startup -> dynamic GPU segment expand -> active-page relocation + hipFree shrink -> bitwise parity!
+  {
+    auto engine = LoadEngineBackend({ckpt, 4096, 16, -1});
+    const int vocab = engine->Info().vocab;
+    SessionConfig sc;
+    sc.slots = 6;
+    sc.cache_mib = 512;
+    sc.kv_pages_per_segment = 4;
+    sc.kv_min_segments = 1;
+    sc.kv_max_segments = 8;
+    sc.host_reserve_mib = 8192;
+    auto session = engine->CreateSession(sc);
+    auto* ns = dynamic_cast<NemoSession*>(session.get());
+    REQUIRE(ns && ns->PagePool(), "expected dynamic paged NemoSession");
+    ns->SetHostPressureOverrideForTest(HostPressureSample{64ULL << 30, 0.10, true});
+    REQUIRE(ns->PagePool()->AllocatedSegments() == 1, "expected lean startup with 1 segment");
+    REQUIRE(ns->PagePool()->TotalPages() == 4, "expected 4 initial pages");
+
+    // Open 2 shared-prefix sessions on promptA (2 shared + 2 partial = 4 pages in seg 0)
+    // and 2 distinct sessions on promptB (triggers dynamic hipMalloc expand to >= 2-3 segments!).
+    OpenRequest ra;
+    ra.ids = promptA;
+    ra.max_tokens = 16;
+    ra.default_stop = false;
+    ra.spec = 0;
+    OpenRequest rb = ra;
+    rb.ids = promptB;
+    rb.cache_control = "bypass";
+
+    session->Open(1, ra);
+    session->Open(2, ra);
+    session->Open(3, rb);
+    session->Open(4, rb);
+    const uint32_t peak_segs = ns->PagePool()->AllocatedSegments();
+    REQUIRE(peak_segs >= 3, "expected dynamic GPU segment expansion to >= 3 segments");
+
+    // Verify KvPoolStatusJson contains pages_shared and dynamic segment stats!
+    const std::string json_mid = session->KvPoolStatusJson();
+    REQUIRE(json_mid.find("\"object\":\"crucible.kv_pool\"") != std::string::npos, "missing object");
+    REQUIRE(json_mid.find("\"schema_version\":1") != std::string::npos, "missing schema_version");
+    REQUIRE(json_mid.find("\"supported\":true") != std::string::npos, "missing supported");
+    REQUIRE(json_mid.find("\"pages_shared\":") != std::string::npos, "missing segments.items[].pages_shared");
+
+    // Prefill all 4 and record initial logits for seq 3 & 4.
+    std::vector<int> tok3, tok4;
+    std::vector<float> logit_row(static_cast<size_t>(vocab));
+    for (uint64_t id : {uint64_t(1), uint64_t(2), uint64_t(3), uint64_t(4)}) {
+      auto ev = session->PrefillBatch({id});
+      for (const auto& e : ev) {
+        if (e.kind == CRUCIBLE_EVENT_TOKEN) {
+          if (id == 3) {
+            tok3.push_back(e.token);
+            engine->CopyLogits(0, 1, logit_row.data());
+            REQUIRE(e.token == refB.tokens[0] &&
+                    std::memcmp(logit_row.data(), refB.logits.data(), size_t(vocab) * sizeof(float)) == 0,
+                    "dynamic expand prefill seq 3 mismatch");
+          } else if (id == 4) {
+            tok4.push_back(e.token);
+          }
+        }
+      }
+    }
+
+    // Step 4 tokens across all 4 streams.
+    for (int step = 1; step < 5; ++step) {
+      auto ev = session->Step({1, 2, 3, 4});
+      int off = 0;
+      for (const auto& e : ev) {
+        if (e.kind != CRUCIBLE_EVENT_TOKEN) continue;
+        engine->CopyLogits(off++, 1, logit_row.data());
+        if (e.request_id == 3) {
+          REQUIRE(e.token == refB.tokens[size_t(step)] &&
+                  std::memcmp(logit_row.data(), refB.logits.data() + size_t(step) * size_t(vocab),
+                              size_t(vocab) * sizeof(float)) == 0,
+                  "pre-shrink decode seq 3 mismatch");
+          tok3.push_back(e.token);
+        } else if (e.request_id == 4) {
+          tok4.push_back(e.token);
+        }
+      }
+    }
+
+    // Close seq 1, 2, 4 -> leaves seq 3 active in upper segment while lower segments have free/cold pages!
+    session->Close(1);
+    session->Close(2);
+    session->Close(4);
+
+    // Trigger host memory pressure contraction -> CopyKvPageRowsKernel relocates seq 3's active pages + hipFree!
+    ns->SetHostPressureOverrideForTest(HostPressureSample{4ULL << 30, 14.2, true});
+    session->TickMaintenance();
+    session->TickMaintenance();
+    const uint32_t shrunk_segs = ns->PagePool()->AllocatedSegments();
+    REQUIRE(shrunk_segs < peak_segs, "expected GPU segment contraction under host pressure");
+    REQUIRE(ns->PagePool()->Stats().segment_shrinks >= 1, "expected segment_shrinks >= 1");
+
+    // Continue stepping seq 3 AFTER GPU active-page relocation + hipFree -> MUST remain BIT-FOR-BIT EXACT!
+    for (int step = 5; step < 16; ++step) {
+      auto ev = session->Step({3});
+      for (const auto& e : ev) {
+        if (e.kind != CRUCIBLE_EVENT_TOKEN) continue;
+        engine->CopyLogits(0, 1, logit_row.data());
+        REQUIRE(e.token == refB.tokens[size_t(step)], "post-relocation token mismatch vs C=1");
+        REQUIRE(std::memcmp(logit_row.data(), refB.logits.data() + size_t(step) * size_t(vocab),
+                            size_t(vocab) * sizeof(float)) == 0,
+                "post-relocation BITWISE logit mismatch vs C=1!");
+        tok3.push_back(e.token);
+      }
+    }
+    REQUIRE(tok3 == refB.tokens, "seq 3 full token sequence mismatch across expand+shrink+relocation");
+    ns->PagePool()->CheckInvariants();
+    std::printf("PASS dynamic GPU segments: 1 -> %u -> %u segs (expands=%llu shrinks=%llu), 16/16 tokens BITWISE EXACT after active-page relocation + hipFree\n",
+                peak_segs, shrunk_segs,
+                static_cast<unsigned long long>(ns->PagePool()->Stats().segment_expands),
+                static_cast<unsigned long long>(ns->PagePool()->Stats().segment_shrinks));
+    std::fflush(stdout);
+  }
+
+  // 2. Live multi-session hard ceiling -> newest session pauses LIFO, resumes after older finishes with exact continuity!
+  {
+    auto engine = LoadEngineBackend({ckpt, 4096, 16, -1});
+    SessionConfig sc;
+    sc.slots = 2;
+    sc.cache_mib = 256;
+    sc.kv_pages_per_segment = 4;
+    sc.kv_min_segments = 1;
+    sc.kv_max_segments = 1;  // Hard ceiling: 4 pages (256 tokens)!
+    auto session = engine->CreateSession(sc);
+    auto* ns = dynamic_cast<NemoSession*>(session.get());
+
+    OpenRequest r1;
+    r1.ids = promptL1;
+    r1.max_tokens = 8;
+    r1.default_stop = false;
+    r1.spec = 0;
+    r1.cache_control = "bypass";
+    OpenRequest r2 = r1;
+    r2.ids = promptL2;
+
+    session->Open(1, r1);
+    session->Open(2, r2);
+    std::vector<int> tok1, tok2;
+    for (uint64_t id : {uint64_t(1), uint64_t(2)}) {
+      for (const auto& e : session->PrefillBatch({id})) {
+        if (e.kind == CRUCIBLE_EVENT_TOKEN) (id == 1 ? tok1 : tok2).push_back(e.token);
+      }
+    }
+    bool seq2_paused = false;
+    bool seq1_done = false;
+    for (int step = 0; step < 12 && !seq1_done; ++step) {
+      std::vector<uint64_t> ids = seq2_paused ? std::vector<uint64_t>{1} : std::vector<uint64_t>{1, 2};
+      for (const auto& e : session->Step(ids)) {
+        REQUIRE(e.kind != CRUCIBLE_EVENT_ERROR, "unexpected error during LIFO ceiling");
+        if (e.kind == CRUCIBLE_EVENT_TOKEN) {
+          if (e.request_id == 1) tok1.push_back(e.token);
+          else if (e.request_id == 2) tok2.push_back(e.token);
+        } else if (e.kind == kEventPaused && e.request_id == 2) {
+          seq2_paused = true;
+        } else if (e.kind == CRUCIBLE_EVENT_DONE && e.request_id == 1) {
+          seq1_done = true;
+        }
+      }
+    }
+    REQUIRE(seq2_paused, "expected newest session 2 to emit kEventPaused on multi-session ceiling");
+    REQUIRE(seq1_done && tok1.size() == 8, "expected oldest session 1 to finish all 8 tokens");
+    REQUIRE(!tok2.empty() && tok2.size() < 8, "expected partial tokens emitted before pause");
+
+    // Transparent FIFO resume: re-open seq 2 with promptL2 + tok2 and remaining max_tokens!
+    OpenRequest r2_resume = r2;
+    r2_resume.ids.insert(r2_resume.ids.end(), tok2.begin(), tok2.end());
+    r2_resume.max_tokens = 8 - int(tok2.size());
+    auto resumed = RunSingle(*engine, *session, 3, r2_resume, false);
+    tok2.insert(tok2.end(), resumed.tokens.begin(), resumed.tokens.end());
+    REQUIRE(tok2 == refL2.tokens, "resumed LIFO session tokens mismatch vs uninterrupted C=1 reference!");
+    ns->PagePool()->CheckInvariants();
+    std::printf("PASS live GPU LIFO pause & resume: seq 2 paused after %zu tokens, resumed to %zu/8 tokens BITWISE EXACT\n",
+                8 - resumed.tokens.size(), tok2.size());
+    std::fflush(stdout);
+  }
+
+  // 3. Live single-session hard ceiling -> clean CRUCIBLE_EVENT_DONE (finish_reason=length, pool_limit=true, NO error!)
+  {
+    auto engine = LoadEngineBackend({ckpt, 4096, 16, -1});
+    SessionConfig sc;
+    sc.slots = 2;
+    sc.cache_mib = 256;
+    sc.kv_pages_per_segment = 2;
+    sc.kv_min_segments = 1;
+    sc.kv_max_segments = 1;  // Hard ceiling: 2 pages (128 tokens)!
+    auto session = engine->CreateSession(sc);
+
+    OpenRequest r;
+    r.ids = promptL1;  // 127 tokens
+    r.max_tokens = 20;
+    r.default_stop = false;
+    r.spec = 0;
+    r.cache_control = "bypass";
+    session->Open(1, r);
+    session->PrefillBatch({1});
+    bool saw_pool_limit = false;
+    for (int step = 0; step < 6 && !saw_pool_limit; ++step) {
+      for (const auto& e : session->Step({1})) {
+        REQUIRE(e.kind != CRUCIBLE_EVENT_ERROR, "single-session ceiling must NOT emit error");
+        if (e.kind == CRUCIBLE_EVENT_DONE) {
+          REQUIRE(!e.stopped && e.pool_limit, "expected pool_limit=true length termination");
+          saw_pool_limit = true;
+        }
+      }
+    }
+    REQUIRE(saw_pool_limit, "single-session ceiling did not terminate cleanly with pool_limit=true");
+    std::printf("PASS live GPU single-session hard ceiling: clean finish_reason=length (pool_limit=true)\n");
+    std::fflush(stdout);
+  }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) try {
@@ -428,7 +677,8 @@ int main(int argc, char** argv) try {
   TestSpillReloadThermalDropAndFifo(argv[1]);
   BenchSingleStream(argv[1]);
   if (argc == 3) TestAblationMixedBatchAndTenantIsolation(argv[1], argv[2]);
-  std::printf("[5/5] PASS nemochonk_unified_kv_gpu all suites\n");
+  TestPhase2CDynamicSegmentsLifoAndCeiling(argv[1]);
+  std::printf("[6/6] PASS nemochonk_unified_kv_gpu all suites\n");
   return 0;
 } catch (const std::exception& e) {
   std::fprintf(stderr, "FAIL: %s\n", e.what());

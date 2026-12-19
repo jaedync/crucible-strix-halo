@@ -15,6 +15,8 @@ static_assert(kLookupRows==k::kGdpWindowRows);
 struct CacheRow {
   void* kv;
   k::DsaIndexPage* pages;
+  void* const* kv_segs;
+  k::DsaIndexPage* const* idx_segs;
   const int32_t* page_ids;
   int pos;
 };
@@ -292,63 +294,76 @@ inline void ProjectLossless(Scratch* a, Lossless view, const float* x, float* y,
 }
 
 __global__ void PackDraft(const float* key, const float* value, k::DsaDraftRow* rows,
-                          const int32_t* page_ids = nullptr, int first = 0) {
+                          const int32_t* page_ids = nullptr, int first = 0, void* const* kv_segs = nullptr) {
   const int i = blockIdx.x*256 + threadIdx.x;
   const int sp = first + blockIdx.x + (page_ids ? 1 : 0);
-  const size_t dst = page_ids ? (size_t(page_ids[sp >> 6]) * 64 + size_t(sp & 63)) : size_t(blockIdx.x);
-  rows[dst].kv[0][threadIdx.x] = k::format::Bfloat(key[i]);
-  rows[dst].kv[1][threadIdx.x] = k::format::Bfloat(value[i]);
+  k::DsaDraftRow& dst = page_ids
+      ? *k::dsa_detail::resolve_seg_row(rows, kv_segs, page_ids[sp >> 6], sp & 63)
+      : rows[size_t(blockIdx.x)];
+  dst.kv[0][threadIdx.x] = k::format::Bfloat(key[i]);
+  dst.kv[1][threadIdx.x] = k::format::Bfloat(value[i]);
 }
+
+// Device pointer tables for chunked dynamic GPU KV segments (slot 256 is dedicated overflow).
+struct KvSegTables {
+  void* const* target_kv[kDsa];
+  k::DsaIndexPage* const* target_idx[kDsa];
+  void* const* draft_kv;
+  k::DsaIndexPage* const* draft_idx;
+};
 
 // Copies `count` rows [src_slot..src_slot+count) from `src_page` to [dst_slot..dst_slot+count)
 // in `dst_page` across all 8 target DSA layers and optional MTP draft layer in one launch.
+// Works across arbitrary segment pairs (including overflow -> pool and retiring -> active relocation).
 __global__ void __launch_bounds__(256) CopyKvPageRowsKernel(
-    k::DsaKvRow* __restrict__ target_kv, k::DsaIndexPage* __restrict__ target_idx,
-    k::DsaDraftRow* __restrict__ draft_kv, k::DsaIndexPage* __restrict__ draft_idx,
-    size_t slab_pages, int32_t dst_page, int dst_slot, int32_t src_page, int src_slot, int count) {
+    const KvSegTables* __restrict__ segs, int32_t dst_page, int dst_slot, int32_t src_page, int src_slot, int count) {
   const int layer = blockIdx.x, r = blockIdx.y, t = threadIdx.x;
   if (r >= count) return;
   const int ds = dst_slot + r, ss = src_slot + r;
+  const uint32_t dseg = uint32_t(dst_page) >> k::kDsaSegShift, dloc = uint32_t(dst_page) & k::kDsaSegMask;
+  const uint32_t sseg = uint32_t(src_page) >> k::kDsaSegShift, sloc = uint32_t(src_page) & k::kDsaSegMask;
   if (layer < kDsa) {
-    const size_t base = size_t(layer) * slab_pages;
-    auto* dst_row = reinterpret_cast<uint32_t*>(target_kv + (base + size_t(dst_page)) * 64 + size_t(ds));
-    const auto* src_row = reinterpret_cast<const uint32_t*>(target_kv + (base + size_t(src_page)) * 64 + size_t(ss));
+    auto* dst_row = reinterpret_cast<uint32_t*>(
+        static_cast<k::DsaKvRow*>(segs->target_kv[layer][dseg]) + size_t(dloc) * 64 + size_t(ds));
+    const auto* src_row = reinterpret_cast<const uint32_t*>(
+        static_cast<const k::DsaKvRow*>(segs->target_kv[layer][sseg]) + size_t(sloc) * 64 + size_t(ss));
     if (t < int(sizeof(k::DsaKvRow) / 4)) dst_row[t] = src_row[t];
-    auto& dp = target_idx[base + size_t(dst_page)];
-    const auto& sp = target_idx[base + size_t(src_page)];
+    auto& dp = segs->target_idx[layer][dseg][dloc];
+    const auto& sp = segs->target_idx[layer][sseg][sloc];
     if (t < 32) reinterpret_cast<uint32_t*>(dp.k[ds])[t] = reinterpret_cast<const uint32_t*>(sp.k[ss])[t];
     if (t == 0) dp.scale[ds] = sp.scale[ss];
   } else {
-    auto* dst_row = reinterpret_cast<uint32_t*>(draft_kv + size_t(dst_page) * 64 + size_t(ds));
-    const auto* src_row = reinterpret_cast<const uint32_t*>(draft_kv + size_t(src_page) * 64 + size_t(ss));
+    auto* dst_row = reinterpret_cast<uint32_t*>(
+        static_cast<k::DsaDraftRow*>(segs->draft_kv[dseg]) + size_t(dloc) * 64 + size_t(ds));
+    const auto* src_row = reinterpret_cast<const uint32_t*>(
+        static_cast<const k::DsaDraftRow*>(segs->draft_kv[sseg]) + size_t(sloc) * 64 + size_t(ss));
     if (t < int(sizeof(k::DsaDraftRow) / 4)) dst_row[t] = src_row[t];
-    auto& dp = draft_idx[size_t(dst_page)];
-    const auto& sp = draft_idx[size_t(src_page)];
+    auto& dp = segs->draft_idx[dseg][dloc];
+    const auto& sp = segs->draft_idx[sseg][sloc];
     if (t < 32) reinterpret_cast<uint32_t*>(dp.k[ds])[t] = reinterpret_cast<const uint32_t*>(sp.k[ss])[t];
     if (t == 0) dp.scale[ds] = sp.scale[ss];
   }
 }
 
 // Packs (restore=false) or unpacks (restore=true) one full 64-token physical page (411,904 bytes)
-// between the unified GPU slabs and a flat staging buffer for SSD spill/reload.
+// between chunked GPU segments and a flat staging buffer for SSD spill/reload.
 __global__ void __launch_bounds__(256) SerializeKvPageKernel(
-    k::DsaKvRow* __restrict__ target_kv, k::DsaIndexPage* __restrict__ target_idx,
-    k::DsaDraftRow* __restrict__ draft_kv, k::DsaIndexPage* __restrict__ draft_idx,
-    size_t slab_pages, int32_t page_id, uint8_t* __restrict__ flat, bool restore) {
+    const KvSegTables* __restrict__ segs, int32_t page_id, uint8_t* __restrict__ flat, bool restore) {
   constexpr size_t kTargetKvOff = 0;
   constexpr size_t kTargetIdxOff = size_t(kDsa) * 64 * sizeof(k::DsaKvRow);                // 270,336
   constexpr size_t kDraftKvOff = kTargetIdxOff + size_t(kDsa) * sizeof(k::DsaIndexPage);  // 337,920
   constexpr size_t kDraftIdxOff = kDraftKvOff + 64 * sizeof(k::DsaDraftRow);              // 403,456
   const int layer = blockIdx.x, s = blockIdx.y, t = threadIdx.x;
+  const uint32_t seg = uint32_t(page_id) >> k::kDsaSegShift, loc = uint32_t(page_id) & k::kDsaSegMask;
   if (layer < kDsa) {
-    const size_t base = size_t(layer) * slab_pages + size_t(page_id);
-    auto* slab_row = reinterpret_cast<uint32_t*>(target_kv + base * 64 + size_t(s));
+    auto* slab_row = reinterpret_cast<uint32_t*>(
+        static_cast<k::DsaKvRow*>(segs->target_kv[layer][seg]) + size_t(loc) * 64 + size_t(s));
     auto* flat_row = reinterpret_cast<uint32_t*>(flat + kTargetKvOff + (size_t(layer) * 64 + size_t(s)) * sizeof(k::DsaKvRow));
     if (t < int(sizeof(k::DsaKvRow) / 4)) {
       if (restore) slab_row[t] = flat_row[t];
       else flat_row[t] = slab_row[t];
     }
-    auto& slab_idx = target_idx[base];
+    auto& slab_idx = segs->target_idx[layer][seg][loc];
     auto& flat_idx = *reinterpret_cast<k::DsaIndexPage*>(flat + kTargetIdxOff + size_t(layer) * sizeof(k::DsaIndexPage));
     if (t < 32) {
       if (restore) reinterpret_cast<uint32_t*>(slab_idx.k[s])[t] = reinterpret_cast<uint32_t*>(flat_idx.k[s])[t];
@@ -359,13 +374,14 @@ __global__ void __launch_bounds__(256) SerializeKvPageKernel(
       else flat_idx.scale[s] = slab_idx.scale[s];
     }
   } else {
-    auto* slab_row = reinterpret_cast<uint32_t*>(draft_kv + size_t(page_id) * 64 + size_t(s));
+    auto* slab_row = reinterpret_cast<uint32_t*>(
+        static_cast<k::DsaDraftRow*>(segs->draft_kv[seg]) + size_t(loc) * 64 + size_t(s));
     auto* flat_row = reinterpret_cast<uint32_t*>(flat + kDraftKvOff + size_t(s) * sizeof(k::DsaDraftRow));
     if (t < int(sizeof(k::DsaDraftRow) / 4)) {
       if (restore) slab_row[t] = flat_row[t];
       else flat_row[t] = slab_row[t];
     }
-    auto& slab_idx = draft_idx[size_t(page_id)];
+    auto& slab_idx = segs->draft_idx[seg][loc];
     auto& flat_idx = *reinterpret_cast<k::DsaIndexPage*>(flat + kDraftIdxOff);
     if (t < 32) {
       if (restore) reinterpret_cast<uint32_t*>(slab_idx.k[s])[t] = reinterpret_cast<uint32_t*>(flat_idx.k[s])[t];
@@ -383,75 +399,223 @@ inline constexpr size_t kUnifiedPageBytes =
     64 * sizeof(k::DsaDraftRow) + sizeof(k::DsaIndexPage);
 static_assert(kUnifiedPageBytes == 411904);
 
-// One unified GPU UMA slab of 64-token physical pages shared across all active slots and cached prefixes.
-// Physical pages [0, pool_pages) are managed by KvPagePool; [pool_pages, pool_pages + max_slots) are
-// private per-slot speculative overflow pages so speculative lookahead never mutates shared pages.
+// Chunked dynamic GPU KV pool: allocates fixed-stride segments (default 1024 pages = 421,789,696 B = 402.25 MiB)
+// on demand via hipMalloc and releases retired segments back to the OS via hipFree after relocation sync.
+// Segment slot 256 holds dedicated per-slot speculative overflow pages so they never move or bloat pool segments.
 class UnifiedKvSlab {
  public:
-  void Allocate(uint32_t pool_pages, int max_slots) {
-    Require(pool_pages > 0 && max_slots >= 1 && max_slots <= kMaxSlots &&
-                pool_pages <= uint32_t(std::numeric_limits<int32_t>::max() - max_slots),
-            "invalid unified KV slab size");
-    pool_pages_ = pool_pages;
-    max_slots_ = max_slots;
-    slab_pages_ = size_t(pool_pages) + size_t(max_slots);
-    target_kv_.Allocate(size_t(kDsa) * slab_pages_ * 64 * sizeof(k::DsaKvRow));
-    target_idx_.Allocate(size_t(kDsa) * slab_pages_ * sizeof(k::DsaIndexPage));
-    draft_kv_.Allocate(slab_pages_ * 64 * sizeof(k::DsaDraftRow));
-    draft_idx_.Allocate(slab_pages_ * sizeof(k::DsaIndexPage));
-    staging_.Allocate(kUnifiedPageBytes);
-  }
-  bool Allocated() const noexcept { return slab_pages_ > 0; }
-  uint32_t PoolPages() const noexcept { return pool_pages_; }
-  size_t SlabPages() const noexcept { return slab_pages_; }
-  int32_t OverflowPage(int slot) const noexcept { return int32_t(pool_pages_) + slot; }
-  k::DsaKvRow* TargetKv(int layer) const noexcept {
-    return reinterpret_cast<k::DsaKvRow*>(target_kv_.Data()) + size_t(layer) * slab_pages_ * 64;
-  }
-  k::DsaIndexPage* TargetIdx(int layer) const noexcept {
-    return reinterpret_cast<k::DsaIndexPage*>(target_idx_.Data()) + size_t(layer) * slab_pages_;
-  }
-  k::DsaDraftRow* DraftKv() const noexcept { return reinterpret_cast<k::DsaDraftRow*>(draft_kv_.Data()); }
-  k::DsaIndexPage* DraftIdx() const noexcept { return reinterpret_cast<k::DsaIndexPage*>(draft_idx_.Data()); }
+  static constexpr uint32_t kMaxSegments = k::kDsaMaxSegments;          // 256
+  static constexpr uint32_t kOverflowSegId = kMaxSegments;              // 256
+  static constexpr uint32_t kTableSlots = k::kDsaSegmentTableSlots;     // 257
+  static constexpr uint32_t kMaxPagesPerSeg = 1u << k::kDsaSegShift;    // 1024
 
-  void CopyPageRows(int32_t dst_page, int dst_slot, int32_t src_page, int src_slot, int count, bool include_draft) {
+  // Legacy fixed-capacity entry point (used by direct non-session GPU tests like test_tree.hip / test_kld.hip).
+  void Allocate(uint32_t pool_pages, int max_slots) {
+    Require(pool_pages > 0 && max_slots >= 1 && max_slots <= kMaxSlots, "invalid unified KV slab size");
+    const uint32_t pps = std::min<uint32_t>(pool_pages, kMaxPagesPerSeg);
+    const uint32_t segs = (pool_pages + pps - 1) / pps;
+    ConfigureDynamic(pps, segs, segs, max_slots);
+  }
+
+  void ConfigureDynamic(uint32_t pages_per_segment, uint32_t initial_segments, uint32_t max_segments, int max_slots) {
+    Require(pages_per_segment > 0 && pages_per_segment <= kMaxPagesPerSeg &&
+                initial_segments >= 1 && max_segments >= initial_segments && max_segments <= kMaxSegments &&
+                max_slots >= 1 && max_slots <= kMaxSlots,
+            "invalid dynamic KV segment config");
+    pages_per_segment_ = pages_per_segment;
+    max_segments_ = max_segments;
+    max_slots_ = max_slots;
+    configured_ = true;
+
+    for (int l = 0; l < kDsa; ++l) {
+      host_target_kv_[l].fill(nullptr);
+      host_target_idx_[l].fill(nullptr);
+      dev_target_kv_[l].Allocate(kTableSlots * sizeof(void*));
+      dev_target_idx_[l].Allocate(kTableSlots * sizeof(k::DsaIndexPage*));
+      dev_target_kv_[l].Zero(kTableSlots * sizeof(void*));
+      dev_target_idx_[l].Zero(kTableSlots * sizeof(k::DsaIndexPage*));
+    }
+    host_draft_kv_.fill(nullptr);
+    host_draft_idx_.fill(nullptr);
+    dev_draft_kv_.Allocate(kTableSlots * sizeof(void*));
+    dev_draft_idx_.Allocate(kTableSlots * sizeof(k::DsaIndexPage*));
+    dev_draft_kv_.Zero(kTableSlots * sizeof(void*));
+    dev_draft_idx_.Zero(kTableSlots * sizeof(k::DsaIndexPage*));
+
+    // Dedicated tiny overflow segment in slot 256 (max_slots * 411,904 B <= 6.59 MiB).
+    overflow_buf_.Allocate(size_t(max_slots) * kUnifiedPageBytes);
+    BindSegmentBuffer(kOverflowSegId, overflow_buf_.Data(), size_t(max_slots));
+    staging_.Allocate(kUnifiedPageBytes);
+
+    KvSegTables host_tables{};
+    for (int l = 0; l < kDsa; ++l) {
+      host_tables.target_kv[l] = DevTargetKvSegs(l);
+      host_tables.target_idx[l] = DevTargetIdxSegs(l);
+    }
+    host_tables.draft_kv = DevDraftKvSegs();
+    host_tables.draft_idx = DevDraftIdxSegs();
+    dev_seg_tables_.Allocate(sizeof(KvSegTables));
+    Buffer::Upload(dev_seg_tables_.Data(), &host_tables, sizeof(KvSegTables));
+
+    for (uint32_t s = 0; s < initial_segments; ++s) {
+      AllocateSegment(s);
+    }
+  }
+
+  void AllocateSegment(uint32_t seg_id) {
+    Require(configured_ && seg_id < max_segments_ && !segments_[seg_id].Data(), "invalid AllocateSegment");
+    segments_[seg_id].Allocate(size_t(pages_per_segment_) * kUnifiedPageBytes);
+    BindSegmentBuffer(seg_id, segments_[seg_id].Data(), size_t(pages_per_segment_));
+    ++allocated_segments_;
+  }
+
+  void FreeSegment(uint32_t seg_id) {
+    Require(configured_ && seg_id < max_segments_ && segments_[seg_id].Data(), "invalid FreeSegment");
+    // Caller must have synchronized all kernels/copies referencing seg_id before calling FreeSegment.
+    UnbindSegmentSlot(seg_id);
+    HIP_OK(hipStreamSynchronize(0));
+    segments_[seg_id].Reset();
+    --allocated_segments_;
+  }
+
+  bool Allocated() const noexcept { return configured_; }
+  uint32_t PoolPages() const noexcept { return allocated_segments_ * pages_per_segment_; }
+  uint32_t PagesPerSegment() const noexcept { return pages_per_segment_; }
+  uint32_t AllocatedSegments() const noexcept { return allocated_segments_; }
+  uint32_t MaxSegments() const noexcept { return max_segments_; }
+
+  // Translates a dense KvPagePool page ID into the kernel bitshift-addressed ID `(seg << 10) | local`.
+  // When pages_per_segment_ == 1024 (production), this is the identity function!
+  int32_t EncodeGpuPageId(int32_t pool_pid) const noexcept {
+    if (pages_per_segment_ == kMaxPagesPerSeg) return pool_pid;
+    const uint32_t seg = uint32_t(pool_pid) / pages_per_segment_;
+    const uint32_t local = uint32_t(pool_pid) % pages_per_segment_;
+    return int32_t((seg << k::kDsaSegShift) | local);
+  }
+
+  int32_t OverflowPage(int slot) const noexcept {
+    return int32_t((kOverflowSegId << k::kDsaSegShift) | uint32_t(slot));
+  }
+
+  void* const* DevTargetKvSegs(int layer) const noexcept {
+    return reinterpret_cast<void* const*>(dev_target_kv_[layer].Data());
+  }
+  k::DsaIndexPage* const* DevTargetIdxSegs(int layer) const noexcept {
+    return reinterpret_cast<k::DsaIndexPage* const*>(dev_target_idx_[layer].Data());
+  }
+  void* const* DevDraftKvSegs() const noexcept {
+    return reinterpret_cast<void* const*>(dev_draft_kv_.Data());
+  }
+  k::DsaIndexPage* const* DevDraftIdxSegs() const noexcept {
+    return reinterpret_cast<k::DsaIndexPage* const*>(dev_draft_idx_.Data());
+  }
+  void* const* HostTargetKvSegs(int layer) const noexcept { return host_target_kv_[layer].data(); }
+  k::DsaIndexPage* const* HostTargetIdxSegs(int layer) const noexcept { return host_target_idx_[layer].data(); }
+  void* const* HostDraftKvSegs() const noexcept { return host_draft_kv_.data(); }
+  k::DsaIndexPage* const* HostDraftIdxSegs() const noexcept { return host_draft_idx_.data(); }
+
+  const KvSegTables* DeviceTablesPtr() const noexcept {
+    return reinterpret_cast<const KvSegTables*>(dev_seg_tables_.Data());
+  }
+
+  void CopyPageRows(int32_t dst_gpu_page, int dst_slot, int32_t src_gpu_page, int src_slot, int count,
+                    bool include_draft) {
     if (count <= 0) return;
-    Require(dst_page >= 0 && size_t(dst_page) < slab_pages_ && src_page >= 0 && size_t(src_page) < slab_pages_,
-            "CopyPageRows page out of range");
+    Require(ValidGpuPage(dst_gpu_page) && ValidGpuPage(src_gpu_page), "CopyPageRows page out of range");
     Require(dst_slot >= 0 && src_slot >= 0 && dst_slot + count <= 64 && src_slot + count <= 64,
             "CopyPageRows slot out of range");
     CopyKvPageRowsKernel<<<dim3(include_draft ? (kDsa + 1) : kDsa, count), 256>>>(
-        reinterpret_cast<k::DsaKvRow*>(target_kv_.Data()),
-        reinterpret_cast<k::DsaIndexPage*>(target_idx_.Data()),
-        DraftKv(), DraftIdx(), slab_pages_, dst_page, dst_slot, src_page, src_slot, count);
+        DeviceTablesPtr(), dst_gpu_page, dst_slot, src_gpu_page, src_slot, count);
     HIP_OK(hipGetLastError());
   }
 
-  void ExtractPage(int32_t page_id, uint8_t* dst_host) {
-    Require(page_id >= 0 && size_t(page_id) < slab_pages_ && dst_host, "invalid ExtractPage");
+  void ExtractPage(int32_t gpu_page_id, uint8_t* dst_host) {
+    Require(ValidGpuPage(gpu_page_id) && dst_host, "invalid ExtractPage");
     SerializeKvPageKernel<<<dim3(kDsa + 1, 64), 256>>>(
-        reinterpret_cast<k::DsaKvRow*>(target_kv_.Data()),
-        reinterpret_cast<k::DsaIndexPage*>(target_idx_.Data()),
-        DraftKv(), DraftIdx(), slab_pages_, page_id, staging_.Data(), /*restore=*/false);
+        DeviceTablesPtr(), gpu_page_id, staging_.Data(), /*restore=*/false);
     HIP_OK(hipGetLastError());
     Buffer::Fetch(dst_host, staging_.Data(), kUnifiedPageBytes);
   }
 
-  void RestorePage(int32_t page_id, const uint8_t* src_host) {
-    Require(page_id >= 0 && size_t(page_id) < slab_pages_ && src_host, "invalid RestorePage");
+  void RestorePage(int32_t gpu_page_id, const uint8_t* src_host) {
+    Require(ValidGpuPage(gpu_page_id) && src_host, "invalid RestorePage");
     Buffer::Upload(staging_.Data(), src_host, kUnifiedPageBytes);
     SerializeKvPageKernel<<<dim3(kDsa + 1, 64), 256>>>(
-        reinterpret_cast<k::DsaKvRow*>(target_kv_.Data()),
-        reinterpret_cast<k::DsaIndexPage*>(target_idx_.Data()),
-        DraftKv(), DraftIdx(), slab_pages_, page_id, staging_.Data(), /*restore=*/true);
+        DeviceTablesPtr(), gpu_page_id, staging_.Data(), /*restore=*/true);
     HIP_OK(hipGetLastError());
   }
 
  private:
-  uint32_t pool_pages_ = 0;
+  bool ValidGpuPage(int32_t gpu_pid) const noexcept {
+    if (gpu_pid < 0) return false;
+    const uint32_t seg = uint32_t(gpu_pid) >> k::kDsaSegShift;
+    const uint32_t local = uint32_t(gpu_pid) & k::kDsaSegMask;
+    if (seg == kOverflowSegId) return local < uint32_t(max_slots_);
+    return seg < max_segments_ && segments_[seg].Data() != nullptr && local < pages_per_segment_;
+  }
+
+  void BindSegmentBuffer(uint32_t seg_slot, uint8_t* base, size_t seg_pages) {
+    const size_t target_kv_layer_bytes = seg_pages * 64 * sizeof(k::DsaKvRow);
+    const size_t target_idx_layer_bytes = seg_pages * sizeof(k::DsaIndexPage);
+    const size_t draft_kv_bytes = seg_pages * 64 * sizeof(k::DsaDraftRow);
+    size_t off = 0;
+    for (int l = 0; l < kDsa; ++l) {
+      void* p = base + off;
+      host_target_kv_[l][seg_slot] = p;
+      Buffer::Upload(reinterpret_cast<void**>(dev_target_kv_[l].Data()) + seg_slot, &p, sizeof(void*));
+      off += target_kv_layer_bytes;
+    }
+    for (int l = 0; l < kDsa; ++l) {
+      auto* p = reinterpret_cast<k::DsaIndexPage*>(base + off);
+      host_target_idx_[l][seg_slot] = p;
+      Buffer::Upload(reinterpret_cast<k::DsaIndexPage**>(dev_target_idx_[l].Data()) + seg_slot, &p, sizeof(p));
+      off += target_idx_layer_bytes;
+    }
+    {
+      void* p = base + off;
+      host_draft_kv_[seg_slot] = p;
+      Buffer::Upload(reinterpret_cast<void**>(dev_draft_kv_.Data()) + seg_slot, &p, sizeof(void*));
+      off += draft_kv_bytes;
+    }
+    {
+      auto* p = reinterpret_cast<k::DsaIndexPage*>(base + off);
+      host_draft_idx_[seg_slot] = p;
+      Buffer::Upload(reinterpret_cast<k::DsaIndexPage**>(dev_draft_idx_.Data()) + seg_slot, &p, sizeof(p));
+    }
+  }
+
+  void UnbindSegmentSlot(uint32_t seg_slot) {
+    void* null_kv = nullptr;
+    k::DsaIndexPage* null_idx = nullptr;
+    for (int l = 0; l < kDsa; ++l) {
+      host_target_kv_[l][seg_slot] = nullptr;
+      host_target_idx_[l][seg_slot] = nullptr;
+      Buffer::Upload(reinterpret_cast<void**>(dev_target_kv_[l].Data()) + seg_slot, &null_kv, sizeof(void*));
+      Buffer::Upload(reinterpret_cast<k::DsaIndexPage**>(dev_target_idx_[l].Data()) + seg_slot, &null_idx, sizeof(null_idx));
+    }
+    host_draft_kv_[seg_slot] = nullptr;
+    host_draft_idx_[seg_slot] = nullptr;
+    Buffer::Upload(reinterpret_cast<void**>(dev_draft_kv_.Data()) + seg_slot, &null_kv, sizeof(void*));
+    Buffer::Upload(reinterpret_cast<k::DsaIndexPage**>(dev_draft_idx_.Data()) + seg_slot, &null_idx, sizeof(null_idx));
+  }
+
+  bool configured_ = false;
+  uint32_t pages_per_segment_ = 0;
+  uint32_t max_segments_ = 0;
+  uint32_t allocated_segments_ = 0;
   int max_slots_ = 0;
-  size_t slab_pages_ = 0;
-  Buffer target_kv_, target_idx_, draft_kv_, draft_idx_, staging_;
+
+  std::array<Buffer, kMaxSegments> segments_;
+  Buffer overflow_buf_, staging_;
+
+  std::array<std::array<void*, kTableSlots>, kDsa> host_target_kv_{};
+  std::array<std::array<k::DsaIndexPage*, kTableSlots>, kDsa> host_target_idx_{};
+  std::array<void*, kTableSlots> host_draft_kv_{};
+  std::array<k::DsaIndexPage*, kTableSlots> host_draft_idx_{};
+
+  std::array<Buffer, kDsa> dev_target_kv_;
+  std::array<Buffer, kDsa> dev_target_idx_;
+  Buffer dev_draft_kv_, dev_draft_idx_, dev_seg_tables_;
 };
 
 // All positions fit in the selection before the first eviction. The MQA
@@ -480,31 +644,49 @@ __global__ void MaskSiblings(float* scores,int context,int pos,TreeFork fork) {
 
 class Cache {
  public:
-  void Bind(void* rows, k::DsaIndexPage* pages, const int32_t* dev_page_ids,
-            const std::vector<int32_t>* host_page_ids) {
-    rows_ = rows;
+  void Bind(void* kv, k::DsaIndexPage* pages,
+            const int32_t* dev_page_ids, const std::vector<int32_t>* host_page_ids) {
+    kv_ = kv;
     pages_ = pages;
+    dev_kv_segs_ = nullptr;
+    dev_idx_segs_ = nullptr;
+    host_kv_segs_ = nullptr;
+    host_idx_segs_ = nullptr;
+    dev_page_ids_ = dev_page_ids;
+    host_page_ids_ = host_page_ids;
+  }
+  void Bind(void* const* dev_kv_segs, k::DsaIndexPage* const* dev_idx_segs,
+            void* const* host_kv_segs, k::DsaIndexPage* const* host_idx_segs,
+            const int32_t* dev_page_ids, const std::vector<int32_t>* host_page_ids) {
+    kv_ = nullptr;
+    pages_ = nullptr;
+    dev_kv_segs_ = dev_kv_segs;
+    dev_idx_segs_ = dev_idx_segs;
+    host_kv_segs_ = host_kv_segs;
+    host_idx_segs_ = host_idx_segs;
     dev_page_ids_ = dev_page_ids;
     host_page_ids_ = host_page_ids;
   }
   template<class Copy> void Transfer(size_t n, bool draft, Copy copy) {
     if (!n) return;
-    Require(host_page_ids_ && !host_page_ids_->empty(), "unbound paged cache");
+    Require(host_page_ids_ && !host_page_ids_->empty() &&
+                ((host_kv_segs_ && host_idx_segs_) || (kv_ && pages_)),
+            "unbound paged cache");
     const size_t row_bytes = draft ? sizeof(k::DsaDraftRow) : sizeof(k::DsaKvRow);
     // 1. Transfer KV rows in logical order [0..n), using shifted slot (j+1) for draft.
     if (!draft) {
       for (size_t base = 0; base < n; base += 64) {
         const size_t cnt = std::min<size_t>(64, n - base);
         const int32_t phys = host_page_ids_->at(base >> 6);
-        copy(Target() + size_t(phys) * 64, cnt * row_bytes);
+        copy(HostTarget(phys, 0), cnt * row_bytes);
       }
       // 2. Transfer target index pages in contiguous wire layout.
       const size_t full_pages = n / 64;
       for (size_t b = 0; b < full_pages; ++b) {
-        copy(Pages() + size_t(host_page_ids_->at(b)), sizeof(k::DsaIndexPage));
+        copy(HostPage(host_page_ids_->at(b)), sizeof(k::DsaIndexPage));
       }
       if (n % 64) {
-        auto& tail = Pages()[size_t(host_page_ids_->at(full_pages))];
+        auto& tail = *HostPage(host_page_ids_->at(full_pages));
         copy(tail.k, (n % 64) * sizeof(tail.k[0]));
         copy(tail.scale, (n % 64) * sizeof(float));
       }
@@ -514,14 +696,14 @@ class Cache {
         const int32_t phys = host_page_ids_->at(sp >> 6);
         const size_t slot = sp & 63;
         const size_t cnt = std::min<size_t>(64 - slot, n - base);
-        copy(Draft() + size_t(phys) * 64 + slot, cnt * row_bytes);
+        copy(HostDraft(phys, slot), cnt * row_bytes);
         base += cnt;
       }
       // Draft index pages: logical row j lives at storage position j + 1.
       const size_t full_pages = n / 64;
       for (size_t b = 0; b < full_pages; ++b) {
-        auto& p0 = Pages()[size_t(host_page_ids_->at(b))];
-        auto& p1 = Pages()[size_t(host_page_ids_->at(b + 1))];
+        auto& p0 = *HostPage(host_page_ids_->at(b));
+        auto& p1 = *HostPage(host_page_ids_->at(b + 1));
         copy(&p0.k[1][0], 63 * sizeof(p0.k[0]));
         copy(&p1.k[0][0], sizeof(p1.k[0]));
         copy(&p0.scale[1], 63 * sizeof(float));
@@ -529,54 +711,55 @@ class Cache {
       }
       if (n % 64) {
         const size_t rem = n % 64;
-        auto& p0 = Pages()[size_t(host_page_ids_->at(full_pages))];
+        auto& p0 = *HostPage(host_page_ids_->at(full_pages));
         copy(&p0.k[1][0], rem * sizeof(p0.k[0]));
         copy(&p0.scale[1], rem * sizeof(float));
       }
     }
   }
   template<class Copy> void TransferPartialPage(int page_idx, int rem_tokens, bool draft, Copy copy) {
-    Require(host_page_ids_ && size_t(page_idx) < host_page_ids_->size(), "invalid partial page index");
+    Require(host_page_ids_ && size_t(page_idx) < host_page_ids_->size() &&
+                ((host_kv_segs_ && host_idx_segs_) || (kv_ && pages_)),
+            "invalid partial page index");
     const int32_t phys = host_page_ids_->at(size_t(page_idx));
     if (!draft) {
-      copy(Target() + size_t(phys) * 64, size_t(rem_tokens) * sizeof(k::DsaKvRow));
-      auto& pg = Pages()[size_t(phys)];
+      copy(HostTarget(phys, 0), size_t(rem_tokens) * sizeof(k::DsaKvRow));
+      auto& pg = *HostPage(phys);
       copy(pg.k, size_t(rem_tokens) * sizeof(pg.k[0]));
       copy(pg.scale, size_t(rem_tokens) * sizeof(float));
     } else {
       const int start_slot = (page_idx == 0) ? 1 : 0;
       const int cnt = rem_tokens - start_slot;
       if (cnt <= 0) return;
-      copy(Draft() + size_t(phys) * 64 + size_t(start_slot), size_t(cnt) * sizeof(k::DsaDraftRow));
-      auto& pg = Pages()[size_t(phys)];
+      copy(HostDraft(phys, size_t(start_slot)), size_t(cnt) * sizeof(k::DsaDraftRow));
+      auto& pg = *HostPage(phys);
       copy(&pg.k[start_slot][0], size_t(cnt) * sizeof(pg.k[0]));
       copy(&pg.scale[start_slot], size_t(cnt) * sizeof(float));
     }
   }
-  CacheRow Row(int pos) const { return {rows_, pages_, dev_page_ids_, pos}; }
+  CacheRow Row(int pos) const { return {kv_, pages_, dev_kv_segs_, dev_idx_segs_, dev_page_ids_, pos}; }
   void Promote(int dst, int src) {
     const int32_t dst_pg = host_page_ids_->at(size_t(dst >> 6));
     const int32_t src_pg = host_page_ids_->at(size_t(src >> 6));
     const int dst_sl = dst & 63, src_sl = src & 63;
-    Buffer::Copy(Target() + size_t(dst_pg) * 64 + size_t(dst_sl),
-                 Target() + size_t(src_pg) * 64 + size_t(src_sl), sizeof(k::DsaKvRow));
-    Buffer::Copy(Pages()[dst_pg].k[dst_sl], Pages()[src_pg].k[src_sl], 128);
-    Buffer::Copy(&Pages()[dst_pg].scale[dst_sl], &Pages()[src_pg].scale[src_sl], sizeof(float));
+    Buffer::Copy(HostTarget(dst_pg, size_t(dst_sl)), HostTarget(src_pg, size_t(src_sl)), sizeof(k::DsaKvRow));
+    Buffer::Copy(HostPage(dst_pg)->k[dst_sl], HostPage(src_pg)->k[src_sl], 128);
+    Buffer::Copy(&HostPage(dst_pg)->scale[dst_sl], &HostPage(src_pg)->scale[src_sl], sizeof(float));
   }
   void StoreDraft(const float* key, const float* value, const float* ik, int pos, int m) {
-    PackDraft<<<m, 256>>>(key, value, Draft(), dev_page_ids_, pos);
-    k::dsa_detail::pack_index<><<<m, 160>>>(nullptr, ik, nullptr, nullptr, Pages(), pos, dev_page_ids_, 1);
+    PackDraft<<<m, 256>>>(key, value, static_cast<k::DsaDraftRow*>(kv_), dev_page_ids_, pos, dev_kv_segs_);
+    k::dsa_detail::pack_index<><<<m, 160>>>(nullptr, ik, nullptr, nullptr, pages_, pos, dev_page_ids_, 1, dev_idx_segs_);
   }
   void Attend(AttentionScratch* a, const float* q, const float* key, const float* value,
               const float* iq, const float* ik, const float* iw, float* out,
               int pos, int m, bool draft, bool exact, bool prefill, uint16_t* scratch, TreeFork fork = {}) {
-    if (draft) PackDraft<<<m, 256>>>(key, value, Draft(), dev_page_ids_, pos);
-    else HIP_OK(k::launch_dsa_pack_kv(key, value, Target(), m, nullptr, dev_page_ids_, pos));
+    if (draft) PackDraft<<<m, 256>>>(key, value, static_cast<k::DsaDraftRow*>(kv_), dev_page_ids_, pos, dev_kv_segs_);
+    else HIP_OK(k::launch_dsa_pack_kv(key, value, static_cast<k::DsaKvRow*>(kv_), m, nullptr, dev_page_ids_, pos, dev_kv_segs_));
     const int context = pos + m, count = std::min(context, k::kDsaTopK);
     const int shift = draft ? 1 : 0;
     if (context <= k::kDsaTopK)
-      k::dsa_detail::pack_index<><<<m, 160>>>(nullptr, ik, nullptr, nullptr, Pages(), pos, dev_page_ids_, shift);
-    else HIP_OK(k::launch_dsa_pack_index(iq, ik, iw, a->queries, Pages(), m, pos, nullptr, dev_page_ids_, shift));
+      k::dsa_detail::pack_index<><<<m, 160>>>(nullptr, ik, nullptr, nullptr, pages_, pos, dev_page_ids_, shift, dev_idx_segs_);
+    else HIP_OK(k::launch_dsa_pack_index(iq, ik, iw, a->queries, pages_, m, pos, nullptr, dev_page_ids_, shift, dev_idx_segs_));
     // Keep the reduction identical across verify widths. Limit temporary
     // scores at 1M to eight queries, independent of the prefill chunk size.
     const bool panel = !exact && (prefill || m > kLookupRows);
@@ -589,20 +772,20 @@ class Cache {
     const int end = std::min(m, kPanelLimit - pos);
     auto* decoded = reinterpret_cast<Decoded*>(scratch);
     if (first < end) {
-      DecodeKV<<<(pos + end + 3) / 4, 256>>>(Target(), decoded, pos + end, dev_page_ids_);
+      DecodeKV<<<(pos + end + 3) / 4, 256>>>(static_cast<const k::DsaKvRow*>(kv_), decoded, pos + end, dev_page_ids_, dev_kv_segs_);
       HIP_OK(hipGetLastError());
     }
     for (int r = 0; r < m;) {
       const bool tiled = r >= first && r < end;
       const int boundary = tiled ? end : r < first ? std::min(m, first) : m;
-      k::DsaBatch batch{std::min(limit, boundary - r), context, pos + r, dev_page_ids_};
+      k::DsaBatch batch{std::min(limit, boundary - r), context, pos + r, dev_page_ids_, dev_kv_segs_, dev_idx_segs_};
       if (fork.Branched()) {
         // An eight-row tree fits in a single score batch, even at 1M.
         Require(!panel && batch.queries == m, "invalid tree attention pass");
         if (context <= k::kDsaTopK) TreeIds<<<dim3((count + 255) / 256, m), 256>>>(a->ids, count, pos, fork);
         else {
-          if (draft) HIP_OK((k::launch_dsa_index_scores<6, true>(a->queries, Pages(), a->scores, batch, nullptr)));
-          else HIP_OK((k::launch_dsa_index_scores<6, false>(a->queries, Pages(), a->scores, batch, nullptr)));
+          if (draft) HIP_OK((k::launch_dsa_index_scores<6, true>(a->queries, pages_, a->scores, batch, nullptr)));
+          else HIP_OK((k::launch_dsa_index_scores<6, false>(a->queries, pages_, a->scores, batch, nullptr)));
           MaskSiblings<<<m, 32>>>(a->scores, context, pos, fork);
           HIP_OK(k::launch_dsa_select(a->scores, a->ids, batch, count, nullptr));
         }
@@ -616,32 +799,53 @@ class Cache {
           static_assert(kPanelLimit * sizeof(Decoded) + panels * sizeof(IndexPanel) <=
                         size_t(k::kGdpInput) * kWidth * sizeof(uint16_t));
           auto* packed = reinterpret_cast<IndexPanel*>(decoded + kPanelLimit);
-          HIP_OK(k::launch_dsa_panel_scores(a->queries + r, Pages(), a->scores, batch, packed, r == first, nullptr));
+          HIP_OK(k::launch_dsa_panel_scores(a->queries + r, pages_, a->scores, batch, packed, r == first, nullptr));
         } else {
-          if (draft) HIP_OK((k::launch_dsa_index_scores<6, true>(a->queries + r, Pages(), a->scores, batch, nullptr)));
-          else HIP_OK((k::launch_dsa_index_scores<6, false>(a->queries + r, Pages(), a->scores, batch, nullptr)));
+          if (draft) HIP_OK((k::launch_dsa_index_scores<6, true>(a->queries + r, pages_, a->scores, batch, nullptr)));
+          else HIP_OK((k::launch_dsa_index_scores<6, false>(a->queries + r, pages_, a->scores, batch, nullptr)));
         }
         HIP_OK(k::launch_dsa_select(a->scores, a->ids, batch, count, nullptr));
       }
-      auto attend = [&]<bool Prefill = false>(auto* rows) {
-        HIP_OK(k::launch_dsa_mqa<Prefill>(q + r * 4096, rows, a->ids, out + r * 4096, nullptr, batch, count, splits,
-                                          a->partials, sizeof(a->partials), nullptr));
+      auto attend = [&]<bool Prefill = false, class Row>() {
+        HIP_OK((k::launch_dsa_mqa<Prefill, Row>(q + r * 4096, static_cast<const Row*>(kv_), a->ids, out + r * 4096, nullptr, batch, count, splits,
+                                                a->partials, sizeof(a->partials), nullptr)));
       };
-      if (draft) attend(Draft());
-      else if (!panel) attend(Target());
+      if (draft) attend.template operator()<false, k::DsaDraftRow>();
+      else if (!panel) attend.template operator()<false, k::DsaKvRow>();
       else if (tiled) {
         HIP_OK(k::launch_dsa_panel(q + r * 4096, decoded, a->ids, out + r * 4096, batch, count,
                                    reinterpret_cast<Partial*>(a->partials), nullptr));
-      } else attend.template operator()<true>(Target());
+      } else attend.template operator()<true, k::DsaKvRow>();
       r += batch.queries;
     }
   }
  private:
-  k::DsaIndexPage* Pages() const { return pages_; }
-  k::DsaKvRow* Target() const { return reinterpret_cast<k::DsaKvRow*>(rows_); }
-  k::DsaDraftRow* Draft() const { return reinterpret_cast<k::DsaDraftRow*>(rows_); }
-  void* rows_ = nullptr;
+  k::DsaKvRow* HostTarget(int32_t phys, size_t slot) const {
+    if (host_kv_segs_) {
+      return static_cast<k::DsaKvRow*>(host_kv_segs_[uint32_t(phys) >> k::kDsaSegShift]) +
+             size_t(uint32_t(phys) & k::kDsaSegMask) * 64 + slot;
+    }
+    return static_cast<k::DsaKvRow*>(kv_) + size_t(phys) * 64 + slot;
+  }
+  k::DsaDraftRow* HostDraft(int32_t phys, size_t slot) const {
+    if (host_kv_segs_) {
+      return static_cast<k::DsaDraftRow*>(host_kv_segs_[uint32_t(phys) >> k::kDsaSegShift]) +
+             size_t(uint32_t(phys) & k::kDsaSegMask) * 64 + slot;
+    }
+    return static_cast<k::DsaDraftRow*>(kv_) + size_t(phys) * 64 + slot;
+  }
+  k::DsaIndexPage* HostPage(int32_t phys) const {
+    if (host_idx_segs_) {
+      return host_idx_segs_[uint32_t(phys) >> k::kDsaSegShift] + size_t(uint32_t(phys) & k::kDsaSegMask);
+    }
+    return pages_ + size_t(phys);
+  }
+  void* kv_ = nullptr;
   k::DsaIndexPage* pages_ = nullptr;
+  void* const* dev_kv_segs_ = nullptr;
+  k::DsaIndexPage* const* dev_idx_segs_ = nullptr;
+  void* const* host_kv_segs_ = nullptr;
+  k::DsaIndexPage* const* host_idx_segs_ = nullptr;
   const int32_t* dev_page_ids_ = nullptr;
   const std::vector<int32_t>* host_page_ids_ = nullptr;
 };

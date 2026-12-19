@@ -123,7 +123,7 @@ std::string NemoReady(const EngineInfo& info, const SessionInfo& session) {
                      R"(,"layers":)" + std::to_string(info.layers);
   return R"({"event":"ready","protocol":"batch-v1","family":"nemochonk",)" + model +
          R"(,"context":)" + context + R"(,"streams":)" + std::to_string(session.slots) + R"(,"slot_contexts":[)" + contexts +
-         R"(],"prefill_rows":)" + rows + R"(,"ping":true,"cache_tail":false,"has_vision":)" +
+         R"(],"prefill_rows":)" + rows + R"(,"ping":true,"kv_pool":true,"cache_tail":false,"has_vision":)" +
          (info.has_vision ? "true," : "false,") +
          (info.ablate_request ? R"("ablate_request":1,)" : "") +
          R"("constraint":1,)" + features +
@@ -336,7 +336,7 @@ void ParseCommand(std::string_view line, const EngineInfo& info, CommandLine& cm
   }
   s.Expect('}');
   s.Finish();
-  if (cmd.op == "ping" || cmd.op == "shutdown") {
+  if (cmd.op == "ping" || cmd.op == "shutdown" || cmd.op == "kv_pool_status") {
     if (fields.size() != 1) throw std::runtime_error(cmd.op + " takes no arguments");
   } else if (cmd.op == "open") {
     if (!cmd.id || fields != std::set<std::string>{"op", "request_id", "request"})
@@ -382,13 +382,17 @@ std::string EventLine(const Event& e, int context) {
            R"(,"cached_tokens":)" + std::to_string(e.cached_tokens) + "}";
   if (e.kind == CRUCIBLE_EVENT_ERROR)
     return R"({"event":"error")" + lease + R"(,"recoverable":true,"error":)" + JsonQuote(e.message) + "}";
+  if (e.kind == kEventPaused)
+    return R"({"event":"paused")" + lease + R"(,"reason":)" +
+           JsonQuote(e.message.empty() ? std::string("kv_pool_lifo") : e.message) + "}";
 
   const auto seconds = [](double t) { return std::isfinite(t) && t > 0 ? t : 0.0; };
   std::ostringstream out;
   out.imbue(std::locale::classic());
   out << std::fixed << std::setprecision(9) << std::boolalpha
-      << R"({"event":"done")" << lease << R"(,"finish_reason":)" << (e.stopped ? "\"stop\"" : "\"length\"")
-      << R"(,"prompt_tokens":)" << e.prompt_tokens << R"(,"completion_tokens":)" << e.completion_tokens
+      << R"({"event":"done")" << lease << R"(,"finish_reason":)" << (e.stopped ? "\"stop\"" : "\"length\"");
+  if (e.pool_limit) out << R"(,"pool_limit":true)";
+  out << R"(,"prompt_tokens":)" << e.prompt_tokens << R"(,"completion_tokens":)" << e.completion_tokens
       << R"(,"prefill_seconds":)" << seconds(e.prefill_seconds) << R"(,"decode_seconds":)" << seconds(e.decode_seconds)
       << R"(,"cache_hit":)" << (e.cached_tokens > 0) << R"(,"cached_tokens":)" << e.cached_tokens
       << R"(,"prefill_tokens":)" << e.prompt_tokens - e.cached_tokens << R"(,"cache_bytes":)" << e.cache_bytes
@@ -442,7 +446,17 @@ class NemoServe final : public ServeBackend {
         Finish();
         CheckSession();
       } else if (cmd.op == "open") Open(cmd);
-      else if (cmd.op != "ping") pass_rows = Run(cmd, cursor);
+      else if (cmd.op == "kv_pool_status") {
+        session_->TickMaintenance();
+        const std::string status = session_->KvPoolStatusJson();
+        if (!status.empty()) {
+          sink_(R"({"event":"kv_pool","data":)" + status + "}");
+        } else {
+          sink_(R"({"event":"kv_pool","data":{"object":"crucible.kv_pool","schema_version":1,"supported":false}})");
+        }
+      } else if (cmd.op == "ping") {
+        session_->TickMaintenance();
+      } else pass_rows = Run(cmd, cursor);
     } catch (const FatalError&) {
       exit_ = 1;
       throw;  // The C layer preserves the device status and ends the loop.
@@ -548,16 +562,24 @@ class NemoServe final : public ServeBackend {
     struct Output {
       int count = 0;
       int64_t proposed = 0;
-      bool stopped = false, done = false, error = false;
+      bool stopped = false, done = false, error = false, paused = false, pool_limit = false;
     };
     std::map<uint64_t, Output> outputs;
+    std::set<uint64_t> extra_paused;
     for (auto id : ids) outputs.emplace(id, Output{});
     for (const auto& e : events) {
       auto it = outputs.find(e.request_id);
-      if (it == outputs.end()) throw Failure(CRUCIBLE_E_ENGINE, "unselected NemoChonk request");
+      if (it == outputs.end()) {
+        // LIFO preemption can pause an active peer slot that was not in this command's selected ids.
+        if (e.kind == kEventPaused && slots_.contains(e.request_id) &&
+            e.slot_generation == slots_.at(e.request_id).generation && extra_paused.insert(e.request_id).second) {
+          continue;
+        }
+        throw Failure(CRUCIBLE_E_ENGINE, "unselected NemoChonk request");
+      }
       auto& out = it->second;
       const auto& slot = slots_.at(e.request_id);
-      if (e.slot_generation != slot.generation || out.done || out.error)
+      if (e.slot_generation != slot.generation || out.done || out.error || out.paused)
         throw Failure(CRUCIBLE_E_ENGINE, "invalid NemoChonk sequence event");
       if (e.kind == CRUCIBLE_EVENT_TOKEN) {
         if (out.stopped || e.token < 0 || e.token >= info_.vocab || out.count >= (speculative ? 1 + slot.spec : 1) ||
@@ -572,8 +594,11 @@ class NemoServe final : public ServeBackend {
             (e.slot_context && e.slot_context != info_.context))
           throw Failure(CRUCIBLE_E_ENGINE, "invalid NemoChonk completion");
         out.done = true;
+        out.pool_limit = e.pool_limit;
       } else if (e.kind == CRUCIBLE_EVENT_ERROR) {
         out.error = true;
+      } else if (e.kind == kEventPaused) {
+        out.paused = true;
       } else throw Failure(CRUCIBLE_E_ENGINE, "invalid NemoChonk output span");
     }
     int64_t rows = 0;
@@ -590,10 +615,12 @@ class NemoServe final : public ServeBackend {
         slot.proposed = out.proposed;
       }
       slot.generated += out.count;
-      if (!out.error && ((!out.count && slot.limit) || out.done != (out.stopped || slot.generated == slot.limit)))
+      const bool expect_done = out.stopped || slot.generated == slot.limit || out.pool_limit;
+      if (!out.error && !out.paused && ((!out.count && slot.limit) || out.done != expect_done))
         throw Failure(CRUCIBLE_E_ENGINE, "NemoChonk omitted a token or completion");
-      if (out.done || out.error) slots_.erase(id);  // The session already freed this request.
+      if (out.done || out.error || out.paused) slots_.erase(id);  // The session already freed this request.
     }
+    for (uint64_t pid : extra_paused) slots_.erase(pid);
     for (const auto& event : events) sink_(EventLine(event, info_.context));
     return rows;
   }

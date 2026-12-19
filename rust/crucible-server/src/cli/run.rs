@@ -294,6 +294,9 @@ fn hy4_start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Family, Ear
             args.set("model_name", Arg::Str("nemochonk-nano-95b-a7b-preview".into()));
         }
         args.set("ctx", Arg::Int(layout.ctx));
+        if args.int("streams").is_none() {
+            args.set("streams", Arg::Int(layout.streams));
+        }
         if args.int("conversation_cache_mib").is_none() {
             args.set("conversation_cache_mib", Arg::Int(super::nemochonk::DEFAULT_CACHE_MIB));
         }

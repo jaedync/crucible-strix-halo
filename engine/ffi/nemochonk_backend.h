@@ -19,10 +19,14 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <ctime>
+#include <iomanip>
 #include <iterator>
 #include <list>
+#include <locale>
 #include <span>
+#include <sstream>
 #include <unordered_map>
 
 namespace crucible::nemochonk {
@@ -39,6 +43,11 @@ inline bool FitsSession(uint64_t extra, int cache_mib, uint64_t host, uint64_t d
 
 struct NemoPagedOptions {
   uint32_t kv_pool_pages = 0;
+  uint32_t kv_pages_per_segment = 0;
+  uint32_t kv_min_segments = 0;
+  uint32_t kv_max_segments = 0;
+  uint64_t reserve_bytes = uint64_t(8192) << 20;
+  double idle_shrink_seconds = 45.0;
   std::string state_dir;
   int state_disk_gib = 64;
   int state_disk_write_gib_per_day = 300;
@@ -61,9 +70,12 @@ class NemoSession final : public ffi::SessionBackend {
     int index = 0, cursor = 0, last = 0;
     uint64_t id = 0;
     uint64_t pool_seq_id = 0;
+    uint64_t admit_order = 0;
     StateTenant pool_tenant{};
     std::vector<ImageSpanDesc> pool_images;
     bool pool_seq_opened = false;
+    Clock::time_point opened_at{};
+    uint32_t spilled_pages = 0;
     Event progress;
     ffi::OpenRequest request;
     sampling::Options options;
@@ -82,17 +94,33 @@ class NemoSession final : public ffi::SessionBackend {
               ConstraintFactory constraints={}, NemoPagedOptions paged_opts={})
       : model_(model), cache_(model,cache_mib,resume,draft), capacity_(capacity), draft_(draft),
         cache_budget_bytes_(size_t(std::max(0, cache_mib)) << 20), resume_(resume),
-        constraints_(std::move(constraints)), start_time_(Clock::now()) {
+        constraints_(std::move(constraints)), start_time_(Clock::now()),
+        reserve_bytes_(paged_opts.reserve_bytes),
+        idle_shrink_seconds_(paged_opts.idle_shrink_seconds > 0.0 ? paged_opts.idle_shrink_seconds : 45.0) {
     Check(slots>=1 && slots<=kMaxSlots, "invalid slot count");
     slots_.resize(slots);
     for (int i=0;i<slots;++i) slots_[i].index = i;
     if (model_.SupportsPagedKv()) {
-      const uint32_t req_pages = paged_opts.kv_pool_pages
-          ? paged_opts.kv_pool_pages
-          : std::max<uint32_t>(1, uint32_t(KvPagePool::PagesForTokens(size_t(capacity))) * uint32_t(slots));
-      const uint32_t actual_pages = model_.ConfigureKvPool(req_pages, slots, resume);
       KvPagePoolConfig pcfg;
-      pcfg.total_pages = actual_pages;
+      if (paged_opts.kv_pages_per_segment > 0) {
+        const uint32_t pps = std::min<uint32_t>(paged_opts.kv_pages_per_segment, kKvDefaultPagesPerSegment);
+        const uint32_t max_s = std::clamp<uint32_t>(
+            paged_opts.kv_max_segments > 0 ? paged_opts.kv_max_segments : 1u, 1u, kKvMaxSegments);
+        const uint32_t min_s = std::clamp<uint32_t>(
+            paged_opts.kv_min_segments > 0 ? paged_opts.kv_min_segments : std::min<uint32_t>(2u, max_s), 1u, max_s);
+        const uint32_t actual_pages = model_.ConfigureDynamicKvPool(pps, min_s, max_s, slots, resume);
+        pcfg.pages_per_segment = pps;
+        pcfg.min_segments = min_s;
+        pcfg.initial_segments = std::max<uint32_t>(min_s, actual_pages / pps);
+        pcfg.max_segments = max_s;
+        pcfg.total_pages = pcfg.initial_segments * pps;
+      } else {
+        const uint32_t req_pages = paged_opts.kv_pool_pages
+            ? paged_opts.kv_pool_pages
+            : std::max<uint32_t>(1, uint32_t(KvPagePool::PagesForTokens(size_t(capacity))) * uint32_t(slots));
+        const uint32_t actual_pages = model_.ConfigureKvPool(req_pages, slots, resume);
+        pcfg.total_pages = actual_pages;
+      }
       pcfg.page_bytes = kNemoPagePayloadBytes;
       pcfg.max_active_sequences = uint32_t(slots);
       pcfg.spill.daily_write_cap_bytes = uint64_t(std::max(0, paged_opts.state_disk_write_gib_per_day)) << 30;
@@ -131,6 +159,154 @@ class NemoSession final : public ffi::SessionBackend {
   FifoAdmissionController* AdmissionController() noexcept { return admission_.get(); }
   KvPageSpillStore* SpillStore() noexcept { return spill_store_.get(); }
   void SetNvmeTempOverrideForTest(std::optional<double> temp_c) { thermal_.SetOverride(temp_c); }
+  void SetHostPressureOverrideForTest(std::optional<HostPressureSample> sample) { pressure_.SetOverrideForTest(sample); }
+  void SetIdleShrinkSecondsForTest(double seconds) { idle_shrink_seconds_ = seconds; }
+  bool ShrinkTailSegmentNow(bool allow_spill_cold) {
+    if (!paged_ || !kv_pool_) return false;
+    return ExecuteShrinkTailSegment(allow_spill_cold);
+  }
+  void TickMaintenance() override {
+    if (!paged_ || !kv_pool_ || poisoned_) return;
+    DrainSpillCompletions();
+    MaybeContractSegments();
+  }
+  std::string KvPoolStatusJson() override {
+    if (!paged_ || !kv_pool_) return {};
+    DrainSpillCompletions();
+    const auto counts = kv_pool_->Counts();
+    const auto& stats = kv_pool_->Stats();
+    const auto segs = kv_pool_->SegmentSnapshots();
+    const auto [probation_pages, protected_pages] = kv_pool_->ColdTierPageCounts();
+    const uint32_t active_shared = kv_pool_->ActiveSharedPageCount();
+    const uint64_t dedup_saved = kv_pool_->DedupSavedTokens();
+    const HostPressureSample ps = pressure_.Read();
+    const double now_mono = ElapsedSeconds();
+    const double epoch_s = std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
+    const uint32_t pps = kv_pool_->PagesPerSegment();
+    const uint64_t seg_bytes = uint64_t(pps) * kNemoPagePayloadBytes;
+    const uint64_t alloc_bytes = uint64_t(kv_pool_->AllocatedSegments()) * seg_bytes;
+    const uint64_t max_bytes = uint64_t(kv_pool_->MaxSegments()) * seg_bytes;
+    const std::string pstate = ComputePressureState(now_mono, counts, ps);
+
+    const uint64_t hits = stats.prefix_page_hits;
+    const uint64_t misses = stats.prefix_page_misses;
+    const double hit_rate = (hits + misses) > 0 ? double(hits) / double(hits + misses) : 0.0;
+
+    const bool spill_enabled = (spill_store_ != nullptr);
+    const double nvme_temp = thermal_.ReadCelsius();
+    const auto& sb = kv_pool_->GetSpillBudget();
+    const auto& sbs = sb.Stats();
+    const uint64_t dropped_total = sbs.drop_write_cap + sbs.drop_rate_limited + sbs.drop_queue_full + sbs.drop_thermal;
+    const char* spill_state = "disabled";
+    if (spill_enabled) {
+      if (sb.Config().thermal_gate_enabled && (!std::isfinite(nvme_temp) || !(nvme_temp < sb.Config().max_nvme_temp_c))) {
+        spill_state = "throttled_thermal";
+      } else if (sb.Config().daily_write_cap_bytes == 0 ||
+                 sb.DayWrittenBytes() + sb.DayReservedBytes() >= sb.Config().daily_write_cap_bytes) {
+        spill_state = "throttled_cap";
+      } else if (counts.spilling_pages > 0 || sb.PendingBytes() > 0) {
+        spill_state = "spilling";
+      } else if (sb.Config().max_rate_bytes_per_sec == 0 || sb.AvailableTokens() < double(kNemoPagePayloadBytes)) {
+        spill_state = "throttled_rate";
+      } else {
+        spill_state = "idle";
+      }
+    }
+
+    size_t active_streams = 0;
+    for (const auto& s : slots_) if (s.id) ++active_streams;
+
+    std::ostringstream out;
+    out.imbue(std::locale::classic());
+    out << std::fixed << std::setprecision(4) << std::boolalpha;
+    out << R"({"object":"crucible.kv_pool","schema_version":1,"supported":true,"timestamp_s":)"
+        << std::setprecision(3) << epoch_s
+        << R"(,"pages":{"page_tokens":)" << kKvPageTokens
+        << R"(,"page_bytes":)" << kNemoPageBudgetBytes
+        << R"(,"total_pages":)" << counts.total_pages
+        << R"(,"active_unique_pages":)" << counts.active_unique_pages
+        << R"(,"active_shared_pages":)" << active_shared
+        << R"(,"cold_cached_pages":)" << counts.cold_cached_pages
+        << R"(,"probation_pages":)" << probation_pages
+        << R"(,"protected_pages":)" << protected_pages
+        << R"(,"spilling_pages":)" << counts.spilling_pages
+        << R"(,"free_pages":)" << counts.free_pages
+        << R"(,"evictable_pages":)" << counts.cold_cached_pages
+        << R"(},"tokens":{"active_tokens":)" << (uint64_t(counts.active_unique_pages) * kKvPageTokens)
+        << R"(,"cached_tokens":)" << (uint64_t(counts.cold_cached_pages) * kKvPageTokens)
+        << R"(,"free_tokens":)" << (uint64_t(counts.free_pages) * kKvPageTokens)
+        << R"(,"total_tokens":)" << (uint64_t(counts.total_pages) * kKvPageTokens)
+        << R"(,"dedup_saved_tokens":)" << dedup_saved
+        << R"(},"segments":{"segment_bytes":)" << seg_bytes
+        << R"(,"pages_per_segment":)" << pps
+        << R"(,"allocated_segments":)" << kv_pool_->AllocatedSegments()
+        << R"(,"min_segments":)" << kv_pool_->MinSegments()
+        << R"(,"max_segments":)" << kv_pool_->MaxSegments()
+        << R"(,"allocated_bytes":)" << alloc_bytes
+        << R"(,"max_bytes":)" << max_bytes
+        << R"(,"host_available_bytes":)" << ps.host_available_bytes
+        << R"(,"reserve_bytes":)" << reserve_bytes_
+        << R"(,"pressure_state":")" << pstate << R"(")"
+        << R"(,"psi_some_avg10":)" << std::setprecision(2) << ps.psi_some_avg10.value_or(0.0)
+        << R"(,"items":[)";
+    for (size_t i = 0; i < segs.size(); ++i) {
+      if (i) out << ',';
+      const char* st = segs[i].state == SegmentState::Retiring ? "retiring" : "active";
+      out << R"({"id":)" << segs[i].id << R"(,"state":")" << st << R"(")"
+          << R"(,"pages_total":)" << segs[i].pages_total
+          << R"(,"pages_active":)" << segs[i].pages_active
+          << R"(,"pages_shared":)" << segs[i].pages_shared
+          << R"(,"pages_cold":)" << segs[i].pages_cold
+          << R"(,"pages_spilling":)" << segs[i].pages_spilling
+          << R"(,"pages_free":)" << segs[i].pages_free << '}';
+    }
+    out << R"(]},"sessions":{"active_streams":)" << active_streams
+        << R"(,"max_streams":)" << slots_.size()
+        << R"(,"paused_count":0,"fifo_queue_depth":)" << (admission_ ? admission_->QueueSize() : 0)
+        << R"(,"items":[)";
+    bool first_sess = true;
+    for (const auto& s : slots_) {
+      if (!s.id) continue;
+      if (!first_sess) out << ',';
+      first_sess = false;
+      const auto br = s.pool_seq_opened ? kv_pool_->GetSequencePageBreakdown(s.pool_seq_id) : SequencePageBreakdown{};
+      const char* sstate = s.progress.completion_tokens > 0 ? "decode" : "prefill";
+      const double age_s = std::max(0.0, Seconds(s.opened_at));
+      out << R"({"id":"req-)" << s.id << R"(","state":")" << sstate << R"(")"
+          << R"(,"prompt_tokens":)" << s.progress.prompt_tokens
+          << R"(,"generated_tokens":)" << s.progress.completion_tokens
+          << R"(,"private_pages":)" << br.private_pages
+          << R"(,"shared_prefix_pages":)" << br.shared_prefix_pages
+          << R"(,"spilled_pages":)" << s.spilled_pages
+          << R"(,"age_s":)" << std::setprecision(2) << age_s
+          << R"(,"queue_wait_s":0.0,"paused_count":0})";
+    }
+    out << R"(]},"spill":{"enabled":)" << spill_enabled
+        << R"(,"state":")" << spill_state << R"(")"
+        << R"(,"nvme_temp_c":)";
+    if (std::isfinite(nvme_temp)) out << std::setprecision(1) << nvme_temp;
+    else out << "null";
+    out << R"(,"nvme_throttle_c":)" << std::setprecision(1) << sb.Config().max_nvme_temp_c
+        << R"(,"spilled_pages_on_disk":)" << (spill_store_ ? spill_store_->SpilledPagesOnDisk() : 0)
+        << R"(,"spilled_bytes_on_disk":)" << (spill_store_ ? spill_store_->SpilledBytesOnDisk() : 0)
+        << R"(,"written_today_bytes":)" << sb.DayWrittenBytes()
+        << R"(,"daily_budget_bytes":)" << sb.Config().daily_write_cap_bytes
+        << R"(,"write_rate_mb_s":)" << std::setprecision(2) << (spill_store_ ? spill_store_->WriteRateMbPerSec() : 0.0)
+        << R"(,"pending_bytes":)" << sb.PendingBytes()
+        << R"(,"pages_spilled_total":)" << stats.spills_completed
+        << R"(,"pages_reloaded_total":)" << (spill_store_ ? spill_store_->PagesReloadedTotal() : 0)
+        << R"(,"pages_dropped_total":)" << dropped_total
+        << R"(},"stats":{"prefix_page_hits":)" << hits
+        << R"(,"prefix_page_misses":)" << misses
+        << R"(,"hit_rate":)" << std::setprecision(4) << hit_rate
+        << R"(,"deduplicated_pages":)" << stats.deduplicated_pages
+        << R"(,"cow_copies":)" << stats.cow_copies
+        << R"(,"cold_evictions":)" << stats.cold_evictions
+        << R"(,"preemptions":)" << stats.preemptions
+        << R"(,"segment_expands":)" << stats.segment_expands
+        << R"(,"segment_shrinks":)" << stats.segment_shrinks << "}}";
+    return std::move(out).str();
+  }
   size_t SpillColdPages(size_t max_pages) {
     if (!paged_ || !kv_pool_) return 0;
     DrainSpillCompletions();
@@ -265,7 +441,7 @@ class NemoSession final : public ffi::SessionBackend {
       img_spans = ToImageSpanDescs(imgs);
       if (eff.cache_control == "bypass") pool_tenant = EphemeralBypassTenant(generation_ + 1);
       // M3: check hard capacity and FIFO queue gate BEFORE touching SSD spill tier.
-      if (KvPagePool::PagesForTokens(eff.ids.size()) > kv_pool_->TotalPages()) {
+      if (KvPagePool::PagesForTokens(eff.ids.size()) > kv_pool_->MaxTotalPages()) {
         throw ffi::Failure(CRUCIBLE_E_REFUSED, "request exceeds unified KV pool capacity");
       }
       if (admission_->QueueSize() > 0 || kv_pool_->ActiveSequenceCount() >= kv_pool_->MaxActiveSequences()) {
@@ -279,7 +455,11 @@ class NemoSession final : public ffi::SessionBackend {
       if (eff.cache_control == "auto") {
         paged_match = FindPagedMatch(pool_tenant, eff.ids, imgs, img_spans, best_off, best_full_cid);
       }
-      const PrefixPlan plan = kv_pool_->PlanPrefix(pool_tenant, eff.ids, img_spans, paged_match);
+      PrefixPlan plan = kv_pool_->PlanPrefix(pool_tenant, eff.ids, img_spans, paged_match);
+      if (!kv_pool_->CanAdmitPlan(plan) || NeedsLowWaterExpand(plan.new_pages_needed, plan.cold_matched_pages)) {
+        EnsurePagesOrExpand(plan.new_pages_needed, plan.cold_matched_pages);
+        plan = kv_pool_->PlanPrefix(pool_tenant, eff.ids, img_spans, paged_match);
+      }
       if (!kv_pool_->CanAdmitPlan(plan)) {
         throw ffi::Failure(CRUCIBLE_E_REFUSED, "kv_pool_busy: unified KV pool active pages full");
       }
@@ -302,17 +482,20 @@ class NemoSession final : public ffi::SessionBackend {
       }
     }
     const uint64_t next_gen = generation_ + 1;
+    const uint64_t next_admit_order = admit_seq_ + 1;
     // C2 + C3: Reserve and allocate all prompt pages up front OUTSIDE Guard(...) so kv_pool_busy
     // never poisons the session, and keep unmatched prefill blocks strictly private until after
     // model_.Prefill finishes writing them.
     if (paged_) {
       const bool ok = kv_pool_->OpenSequence(
-          next_gen, pool_tenant, eff.ids, img_spans, NowClock(), ++admit_seq_, nullptr,
+          next_gen, pool_tenant, eff.ids, img_spans, NowClock(), next_admit_order, nullptr,
           paged_match, /*canonicalize_unmatched=*/false);
       ReclaimEvictedGdpCheckpoints();
       if (!ok) {
         throw ffi::Failure(CRUCIBLE_E_REFUSED, "kv_pool_busy: unified KV pool active pages full");
       }
+      admit_seq_ = next_admit_order;
+      TouchHighUsageIfNeeded();
     }
     s.history = sampling::RequestPenalties(eff.ids,o,eff.phases,kVocab);
     s.request = eff;
@@ -326,6 +509,9 @@ class NemoSession final : public ffi::SessionBackend {
     s.pool_tenant = pool_tenant;
     s.pool_images = std::move(img_spans);
     s.pool_seq_opened = paged_;
+    s.admit_order = next_admit_order;
+    s.opened_at = Clock::now();
+    s.spilled_pages = 0;
     s.progress = {};
     s.progress.slot_context = cap;
     s.progress.prompt_tokens = r.ids.size();
@@ -571,10 +757,13 @@ class NemoSession final : public ffi::SessionBackend {
     s.pool_images.clear();
     s.pool_seq_opened = false;
     s.pool_seq_id = 0;
+    s.admit_order = 0;
+    s.spilled_pages = 0;
     s.lookup.reset();
     s.grammar.reset();
     s.dead_end = false;
     s.id = 0;
+    if (paged_) MaybeContractSegments();
   }
   int Draw(Slot& s, int row, const sampling::Options& active) {
     const auto position = s.request.ids.size()+s.progress.completion_tokens;
@@ -643,7 +832,8 @@ class NemoSession final : public ffi::SessionBackend {
       Release(s);
       return;
     }
-    if (!s.progress.stopped && s.progress.completion_tokens<uint64_t(s.request.max_tokens)) return;
+    if (!s.progress.stopped && !s.progress.pool_limit &&
+        s.progress.completion_tokens<uint64_t(s.request.max_tokens)) return;
     if (s.grammar) s.progress.constraint_counts = s.grammar->counts;
     Release(s);
     s.progress.cache_bytes = paged_ ? PagedCacheBytes() : cache_.Bytes();
@@ -702,35 +892,69 @@ class NemoSession final : public ffi::SessionBackend {
       model_.DecodeBatch(std::span(rows).first(ids.size()),[&](int i, int offset, std::span<const int> input, TreeFork fork) {
         return Accept(*batch[i],events[i],offset,input,fork, paged_ ? &committed[i] : nullptr);
       });
+      const double seconds = Seconds(start);
+      std::array<bool, kMaxSlots> done_or_paused{};
+      Events extra_events;
       if (paged_) {
+        // 1. Finish any slots that already reached EOS/stop/max_tokens or dead-ended first so their
+        //    GPU pages free immediately before growing peers allocate new pages.
         for (size_t i = 0; i < ids.size(); ++i) {
           Slot& s = *batch[i];
-          if (s.dead_end) continue;
-          if (!CommitPagedDecode(s, committed[i])) {
-            // Never run FinishTail or CapturePagedCheckpoint over tokens that kv_pool_ did not allocate.
+          const bool completed =
+              s.dead_end || s.progress.stopped || s.progress.completion_tokens >= uint64_t(s.request.max_tokens);
+          if (!completed) continue;
+          if (!s.dead_end && !CommitPagedDecode(s, committed[i], batch, ids.size(), events, done_or_paused, extra_events,
+                                                /*allow_preempt=*/false)) {
             s.cache.live = false;
             s.cache.ids.clear();
-            const bool completed =
-                s.progress.stopped || s.progress.completion_tokens >= uint64_t(s.request.max_tokens);
-            if (!completed) {
-              s.dead_end = true;
-              auto ev = s.progress;
-              ev.kind = CRUCIBLE_EVENT_ERROR;
-              ev.message = "kv_pool_busy: unified KV pool capacity reached during decode";
-              events[i].push_back(std::move(ev));
-            }
+          }
+          s.progress.decode_seconds += seconds;
+          Finish(s, events[i]);
+          done_or_paused[i] = true;
+        }
+        // 2. Process remaining growing slots in ascending admit_order (oldest first -> strict LIFO preemption!).
+        std::vector<size_t> order;
+        order.reserve(ids.size());
+        for (size_t i = 0; i < ids.size(); ++i) {
+          if (!done_or_paused[i]) order.push_back(i);
+        }
+        std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+          return batch[a]->admit_order < batch[b]->admit_order;
+        });
+        for (size_t i : order) {
+          if (done_or_paused[i]) continue;  // Preempted earlier in this same batch by an older peer!
+          Slot& s = *batch[i];
+          const CommitOutcome outcome =
+              CommitPagedDecodeOutcome(s, committed[i], batch, ids.size(), events, done_or_paused, extra_events);
+          if (outcome == CommitOutcome::SelfPaused) {
+            done_or_paused[i] = true;
+          } else if (outcome == CommitOutcome::SingleSessionCeiling) {
+            // Single active session reached the hard pool ceiling: end cleanly with finish_reason="length".
+            s.cache.live = false;
+            s.cache.ids.clear();
+            s.progress.stopped = false;
+            s.progress.pool_limit = true;
+            s.progress.decode_seconds += seconds;
+            Finish(s, events[i]);
+            done_or_paused[i] = true;
           }
         }
       }
       // Releasing a slot can rebase its live tail and overwrite the shared
       // workspace. Wait until every slot has sampled and committed its rows.
-      const double seconds = Seconds(start);
       for (size_t i=0;i<ids.size();++i) {
-        batch[i]->progress.decode_seconds += seconds;
-        Finish(*batch[i],events[i]);
+        if (!done_or_paused[i]) {
+          batch[i]->progress.decode_seconds += seconds;
+          Finish(*batch[i],events[i]);
+        }
         if (i) events[0].insert(events[0].end(),std::make_move_iterator(events[i].begin()),
                                 std::make_move_iterator(events[i].end()));
       }
+      if (!extra_events.empty()) {
+        events[0].insert(events[0].end(), std::make_move_iterator(extra_events.begin()),
+                         std::make_move_iterator(extra_events.end()));
+      }
+      if (paged_) MaybeContractSegments();
       return std::move(events[0]);
     });
   }
@@ -755,15 +979,167 @@ class NemoSession final : public ffi::SessionBackend {
     }
     return out;
   }
+  double ElapsedSeconds() const noexcept {
+    return std::chrono::duration<double>(Clock::now() - start_time_).count();
+  }
   PoolClock NowClock() {
-    if (!spill_store_) return PoolClock{0.0, 0, 0.0};
-    const double now_s = std::chrono::duration<double>(Clock::now() - start_time_).count();
+    const double now_s = ElapsedSeconds();
+    if (!spill_store_) return PoolClock{now_s, 0, 40.0};
     const std::time_t wall = std::time(nullptr);
     struct tm lt{};
     ::localtime_r(&wall, &lt);
     const uint64_t day_id = uint64_t(lt.tm_year + 1900) * 10000ULL + uint64_t(lt.tm_mon + 1) * 100ULL +
                             uint64_t(lt.tm_mday);
     return PoolClock{now_s, day_id, thermal_.ReadCelsius()};
+  }
+  void TouchHighUsageIfNeeded() {
+    if (!kv_pool_) return;
+    const uint32_t segs = kv_pool_->AllocatedSegments();
+    const uint32_t pps = kv_pool_->PagesPerSegment();
+    if (segs <= kv_pool_->MinSegments()) {
+      last_high_usage_s_ = ElapsedSeconds();
+      return;
+    }
+    const uint32_t high_threshold = (segs - 1) * pps * 3 / 4;
+    if (kv_pool_->Counts().active_unique_pages > high_threshold) {
+      last_high_usage_s_ = ElapsedSeconds();
+    }
+  }
+  bool NeedsLowWaterExpand(uint32_t need_pages, uint32_t cold_matched_pages) const noexcept {
+    if (!kv_pool_ || !kv_pool_->CanExpandSegment()) return false;
+    const auto counts = kv_pool_->Counts();
+    const uint32_t evictable_cold =
+        counts.cold_cached_pages >= cold_matched_pages ? counts.cold_cached_pages - cold_matched_pages : 0;
+    const uint64_t avail = uint64_t(kv_pool_->AllocatableFreePages()) + uint64_t(evictable_cold);
+    const uint32_t low_water = std::max<uint32_t>(1u, kv_pool_->PagesPerSegment() / 4u);
+    return avail < uint64_t(need_pages) + uint64_t(low_water);
+  }
+  bool EnsurePagesOrExpand(uint32_t need_pages, uint32_t cold_matched_pages) {
+    if (!kv_pool_) return false;
+    bool expanded_any = false;
+    const uint64_t seg_bytes = uint64_t(kv_pool_->PagesPerSegment()) * kNemoPagePayloadBytes;
+    const uint32_t low_water = std::max<uint32_t>(1u, kv_pool_->PagesPerSegment() / 4u);
+    while (kv_pool_->CanExpandSegment()) {
+      const auto counts = kv_pool_->Counts();
+      const uint32_t evictable_cold =
+          counts.cold_cached_pages >= cold_matched_pages ? counts.cold_cached_pages - cold_matched_pages : 0;
+      const uint64_t avail = uint64_t(kv_pool_->AllocatableFreePages()) + uint64_t(evictable_cold);
+      if (avail >= uint64_t(need_pages) + uint64_t(low_water)) break;
+      const HostPressureSample ps = pressure_.Read();
+      if (ps.valid && (ps.host_available_bytes < reserve_bytes_ ||
+                       ps.host_available_bytes - reserve_bytes_ < seg_bytes)) {
+        pressure_ceiling_ = true;
+        break;
+      }
+      auto seg_id = kv_pool_->ExpandSegment();
+      if (!seg_id.has_value()) break;
+      model_.AllocateKvSegment(*seg_id);
+      last_expand_s_ = ElapsedSeconds();
+      last_high_usage_s_ = last_expand_s_;
+      pressure_ceiling_ = false;
+      expanded_any = true;
+    }
+    return expanded_any;
+  }
+  bool ExecuteShrinkTailSegment(bool allow_spill_cold) {
+    if (!kv_pool_) return false;
+    DrainSpillCompletions();
+    if (auto ret = kv_pool_->RetiringSegmentId(); ret.has_value()) {
+      if (kv_pool_->FinalizeShrinkTailSegment(*ret)) {
+        model_.FreeKvSegment(*ret);
+        last_shrink_s_ = ElapsedSeconds();
+        last_high_usage_s_ = last_shrink_s_;
+        return true;
+      }
+      return false;
+    }
+    if (!kv_pool_->CanShrinkTailSegment()) return false;
+    const PoolClock clk = NowClock();
+    const auto sr = kv_pool_->BeginShrinkTailSegment(clk, allow_spill_cold);
+    if (!sr.started) return false;
+    // Enqueue any cold pages from the retiring segment that entered Spilling before relocation.
+    auto enqueued = kv_pool_->DrainEnqueuedSpills();
+    if (spill_store_ && !enqueued.empty()) {
+      for (const auto& item : enqueued) {
+        std::vector<uint8_t> buf(kNemoPagePayloadBytes);
+        model_.ExtractKvPage(item.page_id, buf.data());
+        spill_store_->EnqueueSpill(item.page_id, item.key, std::move(buf), clk.day_id);
+      }
+    }
+    // Relocate active pages out of the retiring segment, update device page tables, and sync BEFORE hipFree!
+    if (!sr.relocations.empty()) {
+      for (const auto& rel : sr.relocations) {
+        model_.CopyPageRows(rel.dst_page_id, 0, rel.src_page_id, 0, int(rel.rows), draft_);
+      }
+      for (uint64_t seq_id : sr.remapped_seq_ids) {
+        for (auto& s : slots_) {
+          if (s.id && s.pool_seq_opened && s.pool_seq_id == seq_id) {
+            model_.BindSlotPages(s.index, PageSpan(s.pool_seq_id));
+            break;
+          }
+        }
+      }
+      model_.Synchronize();
+    }
+    ReclaimEvictedGdpCheckpoints();
+    if (sr.ready_to_finalize && kv_pool_->FinalizeShrinkTailSegment(sr.segment_id)) {
+      model_.FreeKvSegment(sr.segment_id);
+      last_shrink_s_ = ElapsedSeconds();
+      last_high_usage_s_ = last_shrink_s_;
+      return true;
+    }
+    return false;
+  }
+  void MaybeContractSegments() {
+    if (!kv_pool_ || kv_pool_->MaxSegments() <= kv_pool_->MinSegments()) return;
+    if (auto ret = kv_pool_->RetiringSegmentId(); ret.has_value()) {
+      DrainSpillCompletions();
+      if (kv_pool_->FinalizeShrinkTailSegment(*ret)) {
+        model_.FreeKvSegment(*ret);
+        last_shrink_s_ = ElapsedSeconds();
+        last_high_usage_s_ = last_shrink_s_;
+      }
+      return;
+    }
+    TouchHighUsageIfNeeded();
+    if (!kv_pool_->CanShrinkTailSegment()) return;
+    const HostPressureSample ps = pressure_.Read();
+    const bool host_tight =
+        (ps.valid && ps.host_available_bytes < reserve_bytes_) ||
+        (ps.psi_some_avg10.has_value() && *ps.psi_some_avg10 >= 10.0);
+    if (host_tight) {
+      // Immediate pressure relief: drop cold pages in retiring tail segment(s) and hipFree!
+      while (kv_pool_->CanShrinkTailSegment()) {
+        if (!ExecuteShrinkTailSegment(/*allow_spill_cold=*/false)) break;
+        const HostPressureSample after = pressure_.Read();
+        if (after.valid && after.host_available_bytes >= reserve_bytes_ &&
+            (!after.psi_some_avg10.has_value() || *after.psi_some_avg10 < 10.0)) {
+          break;
+        }
+      }
+      return;
+    }
+    const double now_s = ElapsedSeconds();
+    const uint32_t segs = kv_pool_->AllocatedSegments();
+    const uint32_t pps = kv_pool_->PagesPerSegment();
+    const uint32_t idle_cap = (segs - 1) * pps / 2;
+    if (kv_pool_->Counts().active_unique_pages <= idle_cap && (now_s - last_high_usage_s_) >= idle_shrink_seconds_) {
+      ExecuteShrinkTailSegment(/*allow_spill_cold=*/spill_store_ != nullptr);
+    }
+  }
+  std::string ComputePressureState(double now_mono, const PoolCounts& counts, const HostPressureSample& ps) const {
+    if (kv_pool_->RetiringSegmentId().has_value() || (now_mono - last_shrink_s_) < 5.0) return "shrinking";
+    const uint64_t seg_bytes = uint64_t(kv_pool_->PagesPerSegment()) * kNemoPagePayloadBytes;
+    const bool at_seg_cap = kv_pool_->AllocatedSegments() >= kv_pool_->MaxSegments();
+    const bool host_capped = ps.valid && (ps.host_available_bytes < reserve_bytes_ ||
+                                          ps.host_available_bytes - reserve_bytes_ < seg_bytes);
+    const uint32_t low_water = std::max<uint32_t>(1u, kv_pool_->PagesPerSegment() / 8u);
+    if ((pressure_ceiling_ || at_seg_cap || host_capped) &&
+        uint64_t(kv_pool_->AllocatableFreePages()) + uint64_t(counts.cold_cached_pages) < uint64_t(low_water)) {
+      return "ceiling";
+    }
+    if ((now_mono - last_expand_s_) < 5.0) return "expanding";
+    return "normal";
   }
   void DrainSpillCompletions() {
     if (!spill_store_ || !admission_) return;
@@ -900,19 +1276,119 @@ class NemoSession final : public ffi::SessionBackend {
     }
     return int(match);
   }
-  bool CommitPagedDecode(Slot& s, std::span<const int> committed) {
-    if (committed.empty() || !s.pool_seq_opened) return true;
+  enum class CommitOutcome { Ok, SelfPaused, SingleSessionCeiling };
+
+  void PauseSlotLifo(Slot& victim, Events& target_events) {
+    // Emit structured pause event BEFORE clearing victim's slot fields so Rust preserves every emitted token.
+    auto ev = victim.progress;
+    ev.kind = ffi::kEventPaused;
+    ev.message = "kv_pool_lifo";
+    target_events.push_back(std::move(ev));
+
+    // Preserve any completed full prefix pages in ColdCached (and optionally spill if surplus room) and release GPU slot.
+    if (victim.pool_seq_opened) {
+      if (!model_.NeedsRebase() && victim.request.cache_control == "auto" &&
+          (!draft_ || victim.request.spec > 0 || victim.cache.live)) {
+        kv_pool_->CanonicalizeCompletedBlocks(victim.pool_seq_id, victim.cache.ids.size() / kKvPageTokens);
+      }
+      kv_pool_->ReleaseSequence(victim.pool_seq_id, /*keep_in_cache=*/victim.request.cache_control != "bypass");
+      kv_pool_->RecordPreemption();
+      ReclaimEvictedGdpCheckpoints();
+    }
+    model_.BindSlotPages(victim.index, {});
+    victim.cache.live = false;
+    victim.cache.ids.clear();
+    victim.cache.images.clear();
+    victim.images.clear();
+    victim.staged_images.clear();
+    victim.encoded_images.clear();
+    victim.pool_images.clear();
+    victim.pool_seq_opened = false;
+    victim.pool_seq_id = 0;
+    victim.admit_order = 0;
+    victim.spilled_pages = 0;
+    victim.lookup.reset();
+    victim.grammar.reset();
+    victim.dead_end = false;
+    victim.id = 0;
+  }
+
+  CommitOutcome CommitPagedDecodeOutcome(Slot& s, std::span<const int> committed,
+                                         const std::array<Slot*, kMaxSlots>& batch, size_t batch_len,
+                                         std::array<Events, kMaxSlots>& events,
+                                         std::array<bool, kMaxSlots>& done_or_paused,
+                                         Events& extra_events, bool allow_preempt = true) {
+    if (committed.empty() || !s.pool_seq_opened) return CommitOutcome::Ok;
     const auto prev = kv_pool_->GetPageTableView(s.pool_seq_id);
     const int prev_pages = prev.num_pages;
-    // C2: Call kv_pool_->AppendTokens directly so growing decode never silently preempts a live peer GPU slot.
-    // C3: Keep newly completed decode blocks private when NeedsRebase() or when draft KV was not populated.
     const bool can_canonicalize = !model_.NeedsRebase() && s.request.cache_control == "auto" &&
                                   (!draft_ || s.request.spec > 0 || s.cache.live);
-    const auto gr = kv_pool_->AppendTokens(s.pool_seq_id, committed, NowClock(), can_canonicalize);
-    ReclaimEvictedGdpCheckpoints();
-    if (gr.status != GrowStatus::Ok) {
-      return false;
+
+    const uint32_t need = kv_pool_->PagesNeededToAppend(s.pool_seq_id, committed.size()).value_or(0);
+    if (need > 0 && NeedsLowWaterExpand(need, 0)) {
+      EnsurePagesOrExpand(need, 0);
     }
+
+    auto try_append = [&]() {
+      const auto gr = kv_pool_->AppendTokens(s.pool_seq_id, committed, NowClock(), can_canonicalize);
+      ReclaimEvictedGdpCheckpoints();
+      return gr;
+    };
+
+    GrowResult gr = try_append();
+    if (gr.status != GrowStatus::Ok && spill_store_ && kv_pool_->Counts().spilling_pages > 0) {
+      spill_store_->Flush();
+      DrainSpillCompletions();
+      gr = try_append();
+    }
+
+    if (gr.status != GrowStatus::Ok && allow_preempt) {
+      pressure_ceiling_ = true;
+      // Multi-session ceiling: preempt newest active sequence (LIFO) until this older sequence fits or self-pauses.
+      while (gr.status != GrowStatus::Ok && kv_pool_->ActiveSequenceCount() > 1) {
+        const auto newest_seq = kv_pool_->NewestActiveSequence(0);
+        if (!newest_seq.has_value()) break;
+        if (*newest_seq == s.pool_seq_id) {
+          // Find our index in batch to attach the pause event directly after our token(s).
+          Events* dst = &extra_events;
+          for (size_t k = 0; k < batch_len; ++k) {
+            if (batch[k] == &s) {
+              dst = &events[k];
+              done_or_paused[k] = true;
+              break;
+            }
+          }
+          PauseSlotLifo(s, *dst);
+          return CommitOutcome::SelfPaused;
+        }
+        // Preempt newer peer slot so older `s` makes guaranteed forward progress!
+        Slot* victim = nullptr;
+        for (auto& cand : slots_) {
+          if (cand.id && cand.pool_seq_opened && cand.pool_seq_id == *newest_seq) {
+            victim = &cand;
+            break;
+          }
+        }
+        if (!victim) break;
+        Events* vdst = &extra_events;
+        for (size_t k = 0; k < batch_len; ++k) {
+          if (batch[k] == victim) {
+            vdst = &events[k];
+            done_or_paused[k] = true;
+            break;
+          }
+        }
+        PauseSlotLifo(*victim, *vdst);
+        gr = try_append();
+      }
+    }
+
+    if (gr.status != GrowStatus::Ok) {
+      pressure_ceiling_ = true;
+      return CommitOutcome::SingleSessionCeiling;
+    }
+
+    TouchHighUsageIfNeeded();
     if (gr.cow_copy.has_value()) {
       model_.CopyPageRows(gr.cow_copy->dst_page_id, 0, gr.cow_copy->src_page_id, 0,
                           int(gr.cow_copy->partial_len), draft_);
@@ -924,10 +1400,17 @@ class NemoSession final : public ffi::SessionBackend {
         model_.CopyOverflowToPage(s.index, next.page_ids[prev_pages], overflow_rows, draft_);
       }
     }
-    // C1: Always refresh BindSlotPages (SetPageIds diffs synced_page_ids and skips hipMemcpyAsync when unchanged)
-    // so same-size deduplication (P_priv -> P_canon) never leaves GPU DevPageIds pointing at a freed page.
     model_.BindSlotPages(s.index, PageSpan(s.pool_seq_id));
-    return true;
+    return CommitOutcome::Ok;
+  }
+
+  bool CommitPagedDecode(Slot& s, std::span<const int> committed,
+                         const std::array<Slot*, kMaxSlots>& batch, size_t batch_len,
+                         std::array<Events, kMaxSlots>& events,
+                         std::array<bool, kMaxSlots>& done_or_paused,
+                         Events& extra_events, bool allow_preempt = false) {
+    return CommitPagedDecodeOutcome(s, committed, batch, batch_len, events, done_or_paused, extra_events,
+                                    allow_preempt) == CommitOutcome::Ok;
   }
   void CapturePagedCheckpoint(Slot& s, std::span<const int> ids, const std::vector<ImageInput>& imgs, bool refresh) {
     if (!s.pool_seq_opened || ids.empty()) return;
@@ -1023,6 +1506,12 @@ class NemoSession final : public ffi::SessionBackend {
   bool resume_ = false;
   ConstraintFactory constraints_;
   Clock::time_point start_time_;
+  uint64_t reserve_bytes_ = uint64_t(8192) << 20;
+  double idle_shrink_seconds_ = 45.0;
+  double last_high_usage_s_ = 0.0;
+  double last_expand_s_ = -1e9;
+  double last_shrink_s_ = -1e9;
+  bool pressure_ceiling_ = false;
   uint64_t generation_ = 0;
   uint64_t admit_seq_ = 0;
   uint64_t next_gdp_ckpt_id_ = 0;
@@ -1030,6 +1519,7 @@ class NemoSession final : public ffi::SessionBackend {
   std::unique_ptr<FifoAdmissionController> admission_;
   std::unique_ptr<KvPageSpillStore> spill_store_;
   NvmeThermalReader thermal_;
+  HostPressureReader pressure_;
   std::unordered_map<uint64_t, std::vector<uint8_t>> gdp_store_;
   std::deque<uint64_t> gdp_lru_;
   std::list<OffGridCheckpoint> off_grid_ckpts_;
@@ -1079,6 +1569,11 @@ template<class Network> class NemoEngine final : public ffi::EngineBackend {
       throw ffi::Failure(CRUCIBLE_E_REFUSED,"invalid or unequal session capacities");
     NemoPagedOptions paged_opts;
     paged_opts.kv_pool_pages = cfg.kv_pool_pages;
+    paged_opts.kv_pages_per_segment = cfg.kv_pages_per_segment;
+    paged_opts.kv_min_segments = cfg.kv_min_segments;
+    paged_opts.kv_max_segments = cfg.kv_max_segments;
+    paged_opts.reserve_bytes = uint64_t(std::max(0, reserve_mib_)) << 20;
+    paged_opts.idle_shrink_seconds = cfg.kv_idle_shrink_seconds;
     paged_opts.state_dir = cfg.state_dir;
     paged_opts.state_disk_gib = cfg.state_disk_gib;
     paged_opts.state_disk_write_gib_per_day = cfg.state_disk_write_gib_per_day;
@@ -1090,7 +1585,7 @@ template<class Network> class NemoEngine final : public ffi::EngineBackend {
     const uint64_t host_avail = AvailableHostMemory().value_or(0);
     if (!FitsSession(need,cfg.cache_mib,host_avail,available,reserve_mib_))
       throw ffi::Failure(CRUCIBLE_E_REFUSED,"NemoChonk needs more free memory for these slots and cache");
-    if (paged_opts.kv_pool_pages == 0) {
+    if (paged_opts.kv_pool_pages == 0 && paged_opts.kv_pages_per_segment == 0) {
       const uint64_t min_pages = KvPagePool::PagesForTokens(size_t(cap));
       const uint64_t reserve_bytes = uint64_t(std::max(0, reserve_mib_)) << 20;
       const uint64_t cache_bytes = uint64_t(std::max(0, cfg.cache_mib)) << 20;
@@ -1102,15 +1597,18 @@ template<class Network> class NemoEngine final : public ffi::EngineBackend {
       if (max_uma_pages < min_pages) {
         throw ffi::Failure(CRUCIBLE_E_REFUSED,"NemoChonk unified KV pool needs more free UMA memory for this context");
       }
-      if (cfg.fit) {
-        // Dynamic UMA sizing: unlock all free UMA (up to ~10M+ tokens on 128 GB hosts) shared across all slots.
-        paged_opts.kv_pool_pages = uint32_t(std::min<uint64_t>(max_uma_pages, 262144ULL));
-      } else {
-        const uint64_t desired = std::max<uint64_t>(
-            min_pages * uint64_t(std::max(cfg.slots, 2)),
-            min_pages + cache_bytes / kNemoPagePayloadBytes);
-        paged_opts.kv_pool_pages = uint32_t(std::min<uint64_t>(std::max(min_pages, desired), max_uma_pages));
-      }
+      // Phase 2C: Chunked dynamic GPU segments (1024 pages = 402.25 MiB each).
+      // Start lean with min_segments=2 (~804.5 MiB) and expand smoothly on demand up to max_uma_pages!
+      const uint64_t target_pages = cfg.fit
+          ? std::min<uint64_t>(max_uma_pages, uint64_t(kKvMaxSegments) * kKvDefaultPagesPerSegment)
+          : std::min<uint64_t>(std::max<uint64_t>(min_pages * uint64_t(std::max(cfg.slots, 2)),
+                                                  min_pages + cache_bytes / kNemoPagePayloadBytes),
+                               max_uma_pages);
+      const uint32_t max_segs = std::clamp<uint32_t>(
+          uint32_t(target_pages / kKvDefaultPagesPerSegment), 1u, kKvMaxSegments);
+      paged_opts.kv_pages_per_segment = kKvDefaultPagesPerSegment;
+      paged_opts.kv_max_segments = max_segs;
+      paged_opts.kv_min_segments = std::min<uint32_t>(2u, max_segs);
     }
 #endif
     auto session = std::make_unique<NemoSession>(

@@ -738,6 +738,9 @@ int main() {
   {
     Test t({"--ctx", "64", "--streams", "2"}, /*ablate_req=*/true);
     CHECK(t.lines[0].at("ablate_request") == "1");
+    CHECK(t.lines[0].at("kv_pool") == "true");
+    t.Send(R"({"op":"kv_pool_status"})", "kv_pool_status");
+    CHECK(t.lines.size() == 2 && t.lines[0].at("event") == "\"kv_pool\"");
     t.Send(R"({"op":"open","request_id":1,"request":{"ids":[7,8],"max_tokens":1,"ablate":0}})", "open");
     CHECK(t.lines[0].at("event") == "\"opened\"" && !mock.active.at(1).request.ablate);
     t.Send(R"({"op":"open","request_id":2,"request":{"ids":[7,8],"max_tokens":1,"ablate":1}})", "open");

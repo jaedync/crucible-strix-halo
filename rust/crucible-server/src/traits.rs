@@ -146,6 +146,10 @@ pub trait Backend: Send + Sync {
     }
     /// Reports a parsed HTTP turn finish_reason (e.g. "tool_calls", "stop", "length") to slot LRU tracking.
     fn record_finish_outcome(&self, _session_key: u64, _finish_reason: &str) {}
+    /// Live unified KV pool telemetry snapshot (None on non-pooled backends).
+    fn kv_pool_snapshot(&self) -> Option<Dict> {
+        None
+    }
 }
 
 pub const LEGACY_VOCAB: i64 = 248320;

@@ -359,6 +359,7 @@ impl ReadyCheck {
             None
         };
         config.ping_op = matches!(ready.get("ping"), Some(Value::Bool(true)));
+        config.kv_pool_op = matches!(ready.get("kv_pool"), Some(Value::Bool(true)));
         Ok(())
     }
 }
@@ -546,6 +547,11 @@ impl BatchedEngineBackend {
         batch.spec_span = spec_span_rows(environ.get("CRUCIBLE_SPEC_SPAN").map(String::as_str).unwrap_or(""));
         batch.state_disk = check.state_disk;
         batch.stage_job = check.stage_job;
+        batch.kv_pool_op = shared.config().kv_pool_op;
+        if batch.kv_pool_op {
+            shared.kv_pool_requested.store(true, std::sync::atomic::Ordering::Release);
+            shared.work_ready.set();
+        }
         if let Some(t) = options.timings {
             batch.stage_min_tokens = t.stage_min_tokens;
             batch.stage_wait_seconds = t.stage_wait_seconds;
@@ -833,6 +839,23 @@ impl Backend for BatchedEngineBackend {
     fn record_finish_outcome(&self, session_key: u64, finish_reason: &str) {
         let outcome = super::slot_lru::SlotFinishReason::from_finish_reason(Some(finish_reason), false);
         self.shared.push_slot_outcome(session_key, outcome);
+    }
+    fn kv_pool_snapshot(&self) -> Option<Dict> {
+        if !self.shared.config().kv_pool_op || self.shared.closed.is_set() {
+            return None;
+        }
+        let now = self.shared.clock.monotonic();
+        if let Some((at, snap)) = lock(&self.shared.kv_pool_cache).as_ref() {
+            if now - *at < 0.4 {
+                return Some(snap.clone());
+            }
+        }
+        self.shared.kv_pool_ready.clear();
+        self.shared.kv_pool_requested.store(true, std::sync::atomic::Ordering::Release);
+        self.shared.work_ready.set();
+        // Wait briefly for a fresh non-blocking worker tick, never stalling HTTP behind long prefills.
+        self.shared.kv_pool_ready.wait(0.15);
+        lock(&self.shared.kv_pool_cache).as_ref().map(|(_, snap)| snap.clone())
     }
 }
 

@@ -79,53 +79,105 @@ static_assert(2*kBank + sizeof(Workspace) + kStage < (256 << 20));
 static_assert(kDsa*dsa_row_bytes(false) + dsa_row_bytes(true) == 6436);
 
 #ifndef __HIPCC__
-// CPU mirror of gpu::UnifiedKvSlab for exact CPU parity and host tests.
+// CPU mirror of chunked dynamic gpu::UnifiedKvSlab for exact CPU parity and host tests.
 class CpuUnifiedKvSlab {
  public:
+  static constexpr uint32_t kMaxSegments = 256;
+  static constexpr uint32_t kOverflowSegId = kMaxSegments;
+  static constexpr uint32_t kTableSlots = kMaxSegments + 1;
+  static constexpr uint32_t kMaxPagesPerSeg = 1024;
+
   void Allocate(uint32_t pool_pages, int max_slots) {
     Require(pool_pages > 0 && max_slots >= 1 && max_slots <= kMaxSlots, "invalid CPU unified KV slab size");
-    pool_pages_ = pool_pages;
-    slab_pages_ = size_t(pool_pages) + size_t(max_slots);
+    const uint32_t pps = std::min<uint32_t>(pool_pages, kMaxPagesPerSeg);
+    const uint32_t segs = (pool_pages + pps - 1) / pps;
+    ConfigureDynamic(pps, segs, segs, max_slots);
+  }
+  void ConfigureDynamic(uint32_t pages_per_segment, uint32_t initial_segments, uint32_t max_segments, int max_slots) {
+    Require(pages_per_segment > 0 && pages_per_segment <= kMaxPagesPerSeg &&
+                initial_segments >= 1 && max_segments >= initial_segments && max_segments <= kMaxSegments &&
+                max_slots >= 1 && max_slots <= kMaxSlots,
+            "invalid CPU dynamic KV segment config");
+    pages_per_segment_ = pages_per_segment;
+    max_segments_ = max_segments;
+    max_slots_ = max_slots;
+    configured_ = true;
     for (int l = 0; l <= kDsa; ++l) {
-      layers_[l].Allocate(slab_pages_ * 64 * dsa_row_bytes(l == kDsa));
+      seg_ptrs_[l].fill(nullptr);
+      overflow_[l].Allocate(size_t(max_slots) * 64 * dsa_row_bytes(l == kDsa));
+      seg_ptrs_[l][kOverflowSegId] = overflow_[l].Data();
+    }
+    for (uint32_t s = 0; s < initial_segments; ++s) {
+      AllocateSegment(s);
     }
   }
-  bool Allocated() const noexcept { return slab_pages_ > 0; }
-  uint32_t PoolPages() const noexcept { return pool_pages_; }
-  int32_t OverflowPage(int slot) const noexcept { return int32_t(pool_pages_) + slot; }
-  uint8_t* Layer(int l) const noexcept { return layers_[l].Data(); }
+  void AllocateSegment(uint32_t seg_id) {
+    Require(configured_ && seg_id < max_segments_ && !segments_[seg_id][0].Data(), "invalid CPU AllocateSegment");
+    for (int l = 0; l <= kDsa; ++l) {
+      segments_[seg_id][l].Allocate(size_t(pages_per_segment_) * 64 * dsa_row_bytes(l == kDsa));
+      seg_ptrs_[l][seg_id] = segments_[seg_id][l].Data();
+    }
+    ++allocated_segments_;
+  }
+  void FreeSegment(uint32_t seg_id) {
+    Require(configured_ && seg_id < max_segments_ && segments_[seg_id][0].Data(), "invalid CPU FreeSegment");
+    for (int l = 0; l <= kDsa; ++l) {
+      seg_ptrs_[l][seg_id] = nullptr;
+      segments_[seg_id][l].Reset();
+    }
+    --allocated_segments_;
+  }
+  bool Allocated() const noexcept { return configured_; }
+  uint32_t PoolPages() const noexcept { return allocated_segments_ * pages_per_segment_; }
+  int32_t EncodeGpuPageId(int32_t pool_pid) const noexcept {
+    if (pages_per_segment_ == kMaxPagesPerSeg) return pool_pid;
+    const uint32_t seg = uint32_t(pool_pid) / pages_per_segment_;
+    const uint32_t local = uint32_t(pool_pid) % pages_per_segment_;
+    return int32_t((seg << 10) | local);
+  }
+  int32_t OverflowPage(int slot) const noexcept { return int32_t((kOverflowSegId << 10) | uint32_t(slot)); }
+  void* const* LayerSegs(int l) const noexcept { return seg_ptrs_[l].data(); }
 
-  void CopyPageRows(int32_t dst_page, int dst_slot, int32_t src_page, int src_slot, int count, bool include_draft) {
+  void CopyPageRows(int32_t dst_gpu_page, int dst_slot, int32_t src_gpu_page, int src_slot, int count, bool include_draft) {
     if (count <= 0) return;
     const int n_layers = include_draft ? (kDsa + 1) : kDsa;
+    const uint32_t d_seg = uint32_t(dst_gpu_page) >> 10, d_loc = uint32_t(dst_gpu_page) & 1023;
+    const uint32_t s_seg = uint32_t(src_gpu_page) >> 10, s_loc = uint32_t(src_gpu_page) & 1023;
     for (int l = 0; l < n_layers; ++l) {
       const size_t rb = dsa_row_bytes(l == kDsa);
-      std::memcpy(layers_[l].Data() + (size_t(dst_page) * 64 + size_t(dst_slot)) * rb,
-                  layers_[l].Data() + (size_t(src_page) * 64 + size_t(src_slot)) * rb,
-                  size_t(count) * rb);
+      auto* dst = static_cast<uint8_t*>(seg_ptrs_[l][d_seg]) + (size_t(d_loc) * 64 + size_t(dst_slot)) * rb;
+      const auto* src = static_cast<const uint8_t*>(seg_ptrs_[l][s_seg]) + (size_t(s_loc) * 64 + size_t(src_slot)) * rb;
+      std::memcpy(dst, src, size_t(count) * rb);
     }
   }
-  void ExtractPage(int32_t page_id, uint8_t* dst) const {
+  void ExtractPage(int32_t gpu_page_id, uint8_t* dst) const {
+    const uint32_t seg = uint32_t(gpu_page_id) >> 10, loc = uint32_t(gpu_page_id) & 1023;
     size_t off = 0;
     for (int l = 0; l <= kDsa; ++l) {
       const size_t bytes = 64 * dsa_row_bytes(l == kDsa);
-      std::memcpy(dst + off, layers_[l].Data() + size_t(page_id) * bytes, bytes);
+      std::memcpy(dst + off, static_cast<const uint8_t*>(seg_ptrs_[l][seg]) + size_t(loc) * bytes, bytes);
       off += bytes;
     }
   }
-  void RestorePage(int32_t page_id, const uint8_t* src) {
+  void RestorePage(int32_t gpu_page_id, const uint8_t* src) {
+    const uint32_t seg = uint32_t(gpu_page_id) >> 10, loc = uint32_t(gpu_page_id) & 1023;
     size_t off = 0;
     for (int l = 0; l <= kDsa; ++l) {
       const size_t bytes = 64 * dsa_row_bytes(l == kDsa);
-      std::memcpy(layers_[l].Data() + size_t(page_id) * bytes, src + off, bytes);
+      std::memcpy(static_cast<uint8_t*>(seg_ptrs_[l][seg]) + size_t(loc) * bytes, src + off, bytes);
       off += bytes;
     }
   }
 
  private:
-  uint32_t pool_pages_ = 0;
-  size_t slab_pages_ = 0;
-  std::array<Buffer, kDsa + 1> layers_;
+  bool configured_ = false;
+  uint32_t pages_per_segment_ = 0;
+  uint32_t max_segments_ = 0;
+  uint32_t allocated_segments_ = 0;
+  int max_slots_ = 0;
+  std::array<std::array<Buffer, kDsa + 1>, kMaxSegments> segments_;
+  std::array<Buffer, kDsa + 1> overflow_;
+  std::array<std::array<void*, kTableSlots>, kDsa + 1> seg_ptrs_{};
 };
 #endif
 
@@ -145,7 +197,7 @@ struct SlotState {
   kernels::GdpBankMap gdp_map{};
 #else
   Buffer saved{kBank};
-  std::array<void*,kDsa+1> kv{};
+  std::array<void* const*, kDsa + 1> kv{};
 #endif
   SlotState() = default;
   float* Anchor() const { return reinterpret_cast<float*>(anchor.Data()); }
@@ -153,13 +205,17 @@ struct SlotState {
   int32_t* DevPageIds() const { return reinterpret_cast<int32_t*>(dev_page_ids.Data()); }
   void BindSlab(const gpu::UnifiedKvSlab& slab) {
     for (int l = 0; l < kDsa; ++l) {
-      kv[l].Bind(slab.TargetKv(l), slab.TargetIdx(l), DevPageIds(), &host_page_ids);
+      kv[l].Bind(slab.DevTargetKvSegs(l), slab.DevTargetIdxSegs(l),
+                 slab.HostTargetKvSegs(l), slab.HostTargetIdxSegs(l),
+                 DevPageIds(), &host_page_ids);
     }
-    kv[kDsa].Bind(slab.DraftKv(), slab.DraftIdx(), DevPageIds(), &host_page_ids);
+    kv[kDsa].Bind(slab.DevDraftKvSegs(), slab.DevDraftIdxSegs(),
+                  slab.HostDraftKvSegs(), slab.HostDraftIdxSegs(),
+                  DevPageIds(), &host_page_ids);
   }
 #else
   void BindSlab(const CpuUnifiedKvSlab& slab) {
-    for (int l = 0; l <= kDsa; ++l) kv[l] = slab.Layer(l);
+    for (int l = 0; l <= kDsa; ++l) kv[l] = slab.LayerSegs(l);
   }
 #endif
   void SetPageIds(std::span<const int32_t> pages, int32_t overflow_pid) {
@@ -240,7 +296,7 @@ class Network final : public Model {
       for (int i = 0; i < slots; ++i) {
         slots_[i]->BindSlab(kv_slab_);
         std::vector<int32_t> ident(per_slot);
-        for (uint32_t p = 0; p < per_slot; ++p) ident[p] = int32_t(uint32_t(i) * per_slot + p);
+        for (uint32_t p = 0; p < per_slot; ++p) ident[p] = kv_slab_.EncodeGpuPageId(int32_t(uint32_t(i) * per_slot + p));
         slots_[i]->SetPageIds(ident, kv_slab_.OverflowPage(i));
       }
     }
@@ -265,18 +321,41 @@ class Network final : public Model {
     }
     return kv_slab_.PoolPages();
   }
+  uint32_t ConfigureDynamicKvPool(uint32_t pages_per_segment, uint32_t initial_segments, uint32_t max_segments,
+                                  int slots, bool resume) override {
+    Require(!kv_slab_.Allocated(), "KV pool already configured");
+    kv_slab_.ConfigureDynamic(pages_per_segment, initial_segments, max_segments, slots);
+    Configure(slots, resume);
+    for (int i = 0; i < slots; ++i) {
+      slots_[i]->BindSlab(kv_slab_);
+      slots_[i]->SetPageIds({}, kv_slab_.OverflowPage(i));
+    }
+    return kv_slab_.PoolPages();
+  }
+  void AllocateKvSegment(uint32_t seg_id) override {
+    Require(kv_slab_.Allocated(), "KV pool not configured");
+    kv_slab_.AllocateSegment(seg_id);
+  }
+  void FreeKvSegment(uint32_t seg_id) override {
+    Require(kv_slab_.Allocated(), "KV pool not configured");
+    kv_slab_.FreeSegment(seg_id);
+  }
   void BindSlotPages(int slot, std::span<const int32_t> page_ids) override {
     Require(slot >= 0 && slot < configured_slots_ && slots_[slot] && kv_slab_.Allocated(), "invalid slot for page bind");
-    slots_[slot]->SetPageIds(page_ids, kv_slab_.OverflowPage(slot));
+    std::vector<int32_t> encoded;
+    encoded.reserve(page_ids.size());
+    for (int32_t pid : page_ids) encoded.push_back(kv_slab_.EncodeGpuPageId(pid));
+    slots_[slot]->SetPageIds(encoded, kv_slab_.OverflowPage(slot));
   }
   void CopyPageRows(int32_t dst_page, int dst_slot, int32_t src_page, int src_slot,
                     int count, bool include_draft) override {
     Require(kv_slab_.Allocated(), "KV pool not configured");
-    kv_slab_.CopyPageRows(dst_page, dst_slot, src_page, src_slot, count, include_draft);
+    kv_slab_.CopyPageRows(kv_slab_.EncodeGpuPageId(dst_page), dst_slot,
+                          kv_slab_.EncodeGpuPageId(src_page), src_slot, count, include_draft);
   }
   void CopyOverflowToPage(int slot, int32_t dst_page, int count, bool include_draft) override {
     Require(kv_slab_.Allocated() && slot >= 0 && slot < configured_slots_, "invalid overflow copy");
-    kv_slab_.CopyPageRows(dst_page, 0, kv_slab_.OverflowPage(slot), 0, count, include_draft);
+    kv_slab_.CopyPageRows(kv_slab_.EncodeGpuPageId(dst_page), 0, kv_slab_.OverflowPage(slot), 0, count, include_draft);
   }
   void ExtractGdpCheckpoint(int slot, uint8_t* dst_host) override {
     Require(slot >= 0 && slot < configured_slots_ && slots_[slot] && dst_host, "invalid GDP extract");
@@ -301,11 +380,11 @@ class Network final : public Model {
   }
   void ExtractKvPage(int32_t page_id, uint8_t* dst_host) override {
     Require(kv_slab_.Allocated(), "KV pool not configured");
-    kv_slab_.ExtractPage(page_id, dst_host);
+    kv_slab_.ExtractPage(kv_slab_.EncodeGpuPageId(page_id), dst_host);
   }
   void RestoreKvPage(int32_t page_id, const uint8_t* src_host) override {
     Require(kv_slab_.Allocated(), "KV pool not configured");
-    kv_slab_.RestorePage(page_id, src_host);
+    kv_slab_.RestorePage(kv_slab_.EncodeGpuPageId(page_id), src_host);
   }
   void TransferPartialTail(int slot, int page_idx, int rem_tokens, uint8_t* host,
                            bool restore, bool mtp) override {
@@ -323,12 +402,13 @@ class Network final : public Model {
     }
 #else
     const int32_t phys = s.host_page_ids.at(size_t(page_idx));
+    const uint32_t seg = uint32_t(phys) >> 10, loc = uint32_t(phys) & 1023;
     for (int i = 0; i < kDsa + int(mtp); ++i) {
       const size_t rb = dsa_row_bytes(i == kDsa);
       const int start_slot = (i == kDsa && page_idx == 0) ? 1 : 0;
       const int cnt = rem_tokens - start_slot;
       if (cnt <= 0) continue;
-      copy(static_cast<uint8_t*>(s.kv[i]) + (size_t(phys) * 64 + size_t(start_slot)) * rb, size_t(cnt) * rb);
+      copy(static_cast<uint8_t*>(s.kv[i][seg]) + (size_t(loc) * 64 + size_t(start_slot)) * rb, size_t(cnt) * rb);
     }
 #endif
   }
@@ -385,7 +465,8 @@ class Network final : public Model {
       for (int j = 0; j < n; ++j) {
         const int sp = j + (draft ? 1 : 0);
         const int32_t phys = slot_->host_page_ids.at(size_t(sp >> 6));
-        copy(static_cast<uint8_t*>(slot_->kv[i]) + (size_t(phys) * 64 + size_t(sp & 63)) * rb, rb);
+        const uint32_t seg = uint32_t(phys) >> 10, loc = uint32_t(phys) & 1023;
+        copy(static_cast<uint8_t*>(slot_->kv[i][seg]) + (size_t(loc) * 64 + size_t(sp & 63)) * rb, rb);
       }
 #endif
     }
@@ -1019,7 +1100,8 @@ class Network final : public Model {
 #else
     for (int i=0;i<m;++i)
       Dsa(a_->heads+i*4096,a_->q+i*4096,a_->k+i*256,a_->v+i*256,a_->iq+i*512,
-          a_->ik+i*128,a_->iw+i*4,slot_->kv[layer],scratch_.Data(),pos+i,layer==kDsa,slot_->host_page_ids.data());
+          a_->ik+i*128,a_->iw+i*4,nullptr,scratch_.Data(),pos+i,layer==kDsa,
+          slot_->host_page_ids.data(),slot_->kv[layer]);
 #endif
 #ifdef __HIPCC__
     if (!next && !exact_ && pass_ && m>=8 && w.out.q8.bits==6) {
