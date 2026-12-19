@@ -367,13 +367,15 @@ class Receiver {
               }
             } catch (const std::exception&) {
               base = {};
-              cached_base.reset();
             }
           }
-          if (base.blocks.empty() && held_blocks > 0) {
-            base=Views(*held->snapshot,head_,*held->logits);
-            base.hashes=held->hashes;
-            base.predicted_blocks = held_blocks;
+          if (base.blocks.empty()) {
+            cached_base.reset();
+            if (held_blocks > 0) {
+              base=Views(*held->snapshot,head_,*held->logits);
+              base.hashes=held->hashes;
+              base.predicted_blocks = held_blocks;
+            }
           }
           return Views(*next->snapshot,head_,*next->logits);
         },&base,[&](const wire::Stats& received) {

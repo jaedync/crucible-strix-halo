@@ -246,6 +246,46 @@ static void TestTransferFenceReleasesRequest() {
   assert(!events[0].token && !session.Active() && !session.Poisoned());
 }
 
+static void TestCacheBaseBudget() {
+  constexpr size_t rows = 16384, floor = 1ULL << 30;
+  Engine engine;
+  auto& seq = *engine.sequences_.emplace_back(std::make_unique<SequenceState>(rows));
+  seq.compact_state = true;
+  seq.qc.erase(kLayers);
+  seq.qc.at(3).raw_slots = 16;
+  std::vector<float> stk((kMaxRows + 1) * kWide), carry(kWide);
+  ConversationPolicy policy;
+  policy.prefill_rows = 4096;
+  const auto reserve = pd::Reserve::For(seq, 256ULL << 20, true, {});
+  const size_t capacity = reserve.pinned / 2;
+  auto& pool = SnapshotChunkPool::Instance();
+  pool.SetPinnedLimit(reserve.pinned + capacity);
+  SnapshotBytes previous(capacity), incoming(capacity);  // both PD buffers are occupied
+  BatchConversationCache<ConversationSnapshot> cache(capacity, {}, 1, floor);
+  auto save = [&](int value, size_t available) {
+    seq.hist.assign(rows, value);
+    seq.retained.Reset();
+    assert(seq.retained.Forward(rows, 0, rows).empty());
+    const auto state = BatchFrontierResume(rows, 0);
+    const size_t bytes = ConversationStateIO::Bytes(engine, seq, state, stk.data(), carry.data());
+    return cache.Capture(seq.hist, policy, {rows, CacheRetention::Shared}, bytes, available, [&] {
+      return ConversationStateIO::Save(engine, seq, state, stk.data(), carry.data());
+    });
+  };
+  assert(save(7, floor + capacity));
+  auto base = cache.FindLongestPrefix(seq.hist, policy, kStateBlockRows);
+  assert(base);
+  const bool admitted = save(8, floor);
+  assert(pool.PinnedBytes() <= reserve.bytes + capacity);
+  assert(!admitted && !cache.Evictions());
+  // Host memory is available, but the cache still has room for only one snapshot.
+  assert(!save(8, floor + capacity));
+  base.reset();
+  assert(save(8, floor) && cache.Evictions() == 1);
+  assert(pool.PinnedBytes() <= reserve.bytes + capacity);
+  pool.SetPinnedLimit(0);
+}
+
 static void TestCacheBaseLookup(Engine& e, SequenceState& a, SequenceState& b,
                                 pd::Config rx, pd::Config cfg, size_t budget, size_t max_rows,
                                 std::vector<float>& stk, std::vector<float>& carry,
@@ -379,6 +419,7 @@ static void TestCacheBaseLookup(Engine& e, SequenceState& a, SequenceState& b,
 }
 
 int main() {
+  TestCacheBaseBudget();
   TestKeyFileMustBePrivate();
   TestTransferFenceReleasesRequest();
   TestPoisonedProducerRefusesBeforeAnyPrefill();

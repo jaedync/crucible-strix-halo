@@ -124,6 +124,8 @@ class BatchConversationCache {
   struct MemoryLease {
     const std::shared_ptr<SnapshotMemoryLedger> ledger;
     const size_t bytes;
+    // PD readers alias this lease, not the snapshot's other owners (such as a slot save).
+    mutable std::shared_ptr<const Snapshot> pd_base;
     MemoryLease(std::shared_ptr<SnapshotMemoryLedger> ledger, size_t bytes) : ledger(std::move(ledger)), bytes(bytes) {
       if (this->ledger) this->ledger->Update(SnapshotMemoryAction::Allocate, bytes);
     }
@@ -220,7 +222,7 @@ class BatchConversationCache {
                                                     size_t min_tokens) const {
     if (!min_tokens || ids.size() < min_tokens) return {};
     std::lock_guard lock(index_mutex_);
-    std::shared_ptr<const Snapshot> best;
+    const Entry* best = nullptr;
     size_t best_common = 0;
     cache_.ForEach(policy, [&](std::span<const int> key, const Entry& entry) {
       if (!entry.snapshot) return;
@@ -234,10 +236,14 @@ class BatchConversationCache {
           hist.begin());
       if (common > best_common) {
         best_common = common;
-        best = entry.snapshot;
+        best = &entry;
       }
     });
-    return best;
+    if (!best) return {};
+    // The cache holds one reference. Each reader adds one, with a stable owner for the block hash cache.
+    const auto& lease = best->memory;
+    lease->pd_base = best->snapshot;
+    return {lease, lease->pd_base.get()};
   }
   // What Find and FindTail would restore, without a change to the cache (in-slot checkpoints compare against it).
   size_t PeekFind(std::span<const int> ids, const ConversationPolicy& policy, size_t boundary, size_t warmup_start,
@@ -322,9 +328,7 @@ class BatchConversationCache {
         throw std::runtime_error("session replay needs a generated tail with target state or full MTP rows");
       auto entry = std::make_shared<Entry>(Entry{std::move(lease), std::move(snapshot), CacheRetention::Session, guarded,
                                                  ++serials_, parent, prompt_tokens, lineage});
-      std::lock_guard lock(index_mutex_);
-      return Saved(cache_.Insert(hist, policy, bytes, std::move(entry), false, &replaced.fallback),
-                   trusted, trusted || proven);
+      return Insert(hist, policy, bytes, std::move(entry), replaced, trusted, trusted || proven);
     } catch (const std::bad_alloc&) {
       return Unmark(replaced.marked, "memory");
     }
@@ -369,9 +373,7 @@ class BatchConversationCache {
       auto entry = std::make_shared<Entry>(Entry{std::move(lease), std::move(snapshot), frontier.retention, false,
                                                  ++serials_, 0, frontier.position, lineage});
       // A prompt frontier holds client tokens, so it is a confirmed resume point; a speculative one is not yet.
-      std::lock_guard lock(index_mutex_);
-      return Saved(cache_.Insert(ids.first(frontier.position), policy, bytes, std::move(entry), false,
-                                 &replaced.fallback), !frontier.speculative, proven);
+      return Insert(ids.first(frontier.position), policy, bytes, std::move(entry), replaced, !frontier.speculative, proven);
     } catch (const std::bad_alloc&) {
       return Unmark(replaced.marked, "memory");
     }
@@ -961,8 +963,19 @@ class BatchConversationCache {
              std::ranges::equal(held.second.hist, item.ids);
     });
   }
+  static bool PdLeased(const Item& item) { return item.snapshot->memory.use_count() > 1; }
+  // Insert can remove an exact match or a deferred victim. A PD reader can take either while create() runs.
   // `proven`: the request itself continued its branch (a trusted tail). A save that extends a proven state is proven.
-  bool Saved(bool saved, bool confirmed, bool proven) {
+  bool Insert(std::span<const int> key, const ConversationPolicy& policy, size_t bytes,
+              std::shared_ptr<const Entry> entry, const Supersession& replaced, bool confirmed, bool proven) {
+    std::lock_guard lock(index_mutex_);
+    bool leased = false;
+    cache_.ForEachState(policy, [&](const Item& item) {
+      if (PdLeased(item) && ((replaced.fallback.tier >= 0 && replaced.fallback.entry == &item) ||
+                             std::ranges::equal(item.ids, key))) leased = true;
+    });
+    if (leased) return Unmark(replaced.marked, "protected");
+    const bool saved = cache_.Insert(key, policy, bytes, std::move(entry), false, &replaced.fallback);
     // An eviction outside Admit gets no room. None happens today: Insert evicts only tiers 0 and 1, which never spill.
     HandVictims(0);
     if (!saved) return Refuse("budget");
@@ -1230,7 +1243,7 @@ class BatchConversationCache {
           alone.insert(item);
     if (cache_.ReserveHost(bytes, host_bytes, available, reserve, [&](const Item& item) {
           const int tier = plan.at(&item);
-          if (Held(item)) return int(kKept);
+          if (Held(item) || PdLeased(item)) return int(kKept);
           // A speculative save never takes a client prompt's state that waits for its session's next turn, nor the
           // Shared floor (load-miss: the tail of short-1 turn 1 took the system prefix, then left itself).
           if ((resident && tier > kSuperseded) ||
