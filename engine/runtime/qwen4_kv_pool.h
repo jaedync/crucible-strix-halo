@@ -620,7 +620,8 @@ class QsaUnifiedKvController {
         << R"(,"reserve_bytes":)" << opts_.reserve_bytes
         << R"(,"pressure_state":")" << pstate << R"(")"
         << R"(,"psi_some_avg10":)";
-    if (ps.psi_some_avg10.has_value()) out << std::setprecision(2) << *ps.psi_some_avg10;
+    if (ps.psi_some_avg10.has_value() && std::isfinite(*ps.psi_some_avg10))
+      out << std::setprecision(2) << *ps.psi_some_avg10;
     else out << "null";
     out << R"(,"items":[)";
     for (size_t i = 0; i < segs.size(); ++i) {

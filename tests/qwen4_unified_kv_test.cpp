@@ -1162,6 +1162,137 @@ void TestM2M3L1L3RefreshCeilingLruAndNullPsi() {
   std::printf("PASS TestM2M3L1L3RefreshCeilingLruAndNullPsi\n");
 }
 
+// 15. Round 2 regressions (H-R2-1 & L-R2-1):
+//     (A) Multi-bucket VerifyStep({1, 2}) where Bucket 0 LIFO-pauses Bucket 1 (id=2) without throwing std::out_of_range.
+//     (B) Multi-bucket VerifyStep({1, 2}) while a 3rd active request (id=3, not in ids) is LIFO-paused and its
+//         paused=true event is preserved in the returned vector.
+//     (C) Non-finite psi_some_avg10 (NaN, +Inf, -Inf) emits valid JSON null.
+void TestHR21MultiBucketVerifyLifoPauseAndLR21NonFinitePsi() {
+  struct PooledMockEngine : MockEngine {
+    void RestorePagedPrefixState(int slot, std::span<const int> prefix) {
+      histories[slot].assign(prefix.begin(), prefix.end());
+    }
+  };
+  constexpr size_t kPageBytes = 64 * 128;
+  constexpr size_t kGdnBytes = 256;
+
+  // (A) 4-page pool: id=1 (2 pages, stock route -> Bucket 0) and id=2 (2 pages, think_moe_top_k=4 -> Bucket 1).
+  //     Bucket 0 grows 128 -> 129 and LIFO-pauses id=2 before Bucket 1 runs.
+  {
+    MockQsaKvSlab slab(kPageBytes, kGdnBytes, 2);
+    QsaKvPoolOptions opts;
+    opts.max_slots = 2;
+    opts.pages_per_segment = 4;
+    opts.min_segments = 1;
+    opts.max_segments = 1;
+    opts.page_payload_bytes = kPageBytes;
+    opts.page_budget_bytes = kPageBytes;
+    opts.recurrent_checkpoint_bytes = kGdnBytes;
+    opts.cache_budget_bytes = 16 * kGdnBytes;
+    QsaUnifiedKvController ctrl(slab, opts);
+
+    // L-R2-1: NaN, +Inf, -Inf PSI values must emit JSON null.
+    for (double bad_psi : {std::numeric_limits<double>::quiet_NaN(), std::numeric_limits<double>::infinity(),
+                           -std::numeric_limits<double>::infinity()}) {
+      ctrl.SetHostPressureOverrideForTest(nemochonk::HostPressureSample{64ULL << 30, bad_psi, true});
+      CHECK(ctrl.KvPoolStatusJson().find("\"psi_some_avg10\":null") != std::string::npos);
+    }
+
+    PooledMockEngine engine;
+    engine.context = 512;
+    engine.prefill_rows = 64;
+    BatchSession<PooledMockEngine> session(engine, 2);
+    session.SetUnifiedKvPool(&ctrl);
+
+    ServeRequest req1;
+    req1.ids = MakeTokens(10, 128);
+    req1.max_tokens = 16;
+    req1.spec = 0;
+    req1.stop_ids = {248044};
+    CHECK(!session.Open(1, req1, /*deferred=*/false).empty());
+
+    ServeRequest req2;
+    req2.ids = MakeTokens(1000, 128);
+    req2.max_tokens = 16;
+    req2.spec = 0;
+    req2.think_moe_top_k = 4;  // Distinct route -> Bucket 1!
+    req2.stop_ids = {248044};
+    CHECK(!session.Open(2, req2, /*deferred=*/false).empty());
+
+    const auto ev = session.VerifyStep({1, 2});
+    bool saw_tok_1 = false;
+    bool saw_paused_2 = false;
+    for (const auto& e : ev) {
+      if (e.request_id == 1 && e.token.has_value()) saw_tok_1 = true;
+      if (e.request_id == 2 && e.paused) saw_paused_2 = true;
+    }
+    CHECK(saw_tok_1 && saw_paused_2);
+    CHECK(!session.Poisoned());
+    CHECK(session.Active() == 1);
+    session.Close(1);
+  }
+
+  // (B) 6-page pool: id=1 (2 pages, Bucket 0), id=2 (2 pages, Bucket 1), id=3 (2 pages, newest admit_order, NOT in ids).
+  //     VerifyStep({1, 2}) grows id=1 (128 -> 129), LIFO-pausing id=3. id=3's paused=true event MUST be returned!
+  {
+    MockQsaKvSlab slab(kPageBytes, kGdnBytes, 3);
+    QsaKvPoolOptions opts;
+    opts.max_slots = 3;
+    opts.pages_per_segment = 6;
+    opts.min_segments = 1;
+    opts.max_segments = 1;
+    opts.page_payload_bytes = kPageBytes;
+    opts.page_budget_bytes = kPageBytes;
+    opts.recurrent_checkpoint_bytes = kGdnBytes;
+    opts.cache_budget_bytes = 16 * kGdnBytes;
+    QsaUnifiedKvController ctrl(slab, opts);
+
+    PooledMockEngine engine;
+    engine.context = 512;
+    engine.prefill_rows = 64;
+    BatchSession<PooledMockEngine> session(engine, 3);
+    session.SetUnifiedKvPool(&ctrl);
+
+    ServeRequest req1;
+    req1.ids = MakeTokens(10, 128);
+    req1.max_tokens = 16;
+    req1.spec = 0;
+    req1.stop_ids = {248044};
+    CHECK(!session.Open(1, req1, /*deferred=*/false).empty());
+
+    ServeRequest req2;
+    req2.ids = MakeTokens(1000, 128);
+    req2.max_tokens = 16;
+    req2.spec = 0;
+    req2.think_moe_top_k = 4;  // Distinct route -> Bucket 1!
+    req2.stop_ids = {248044};
+    CHECK(!session.Open(2, req2, /*deferred=*/false).empty());
+
+    ServeRequest req3;
+    req3.ids = MakeTokens(2000, 128);
+    req3.max_tokens = 16;
+    req3.spec = 0;
+    req3.stop_ids = {248044};
+    CHECK(!session.Open(3, req3, /*deferred=*/false).empty());
+
+    const auto ev = session.VerifyStep({1, 2});
+    bool saw_tok_1 = false;
+    bool saw_tok_2 = false;
+    bool saw_paused_3 = false;
+    for (const auto& e : ev) {
+      if (e.request_id == 1 && e.token.has_value()) saw_tok_1 = true;
+      if (e.request_id == 2 && e.token.has_value()) saw_tok_2 = true;
+      if (e.request_id == 3 && e.paused) saw_paused_3 = true;
+    }
+    CHECK(saw_tok_1 && saw_tok_2 && saw_paused_3);
+    CHECK(!session.Poisoned());
+    CHECK(session.Active() == 2);
+    session.Close(1);
+    session.Close(2);
+  }
+  std::printf("PASS TestHR21MultiBucketVerifyLifoPauseAndLR21NonFinitePsi\n");
+}
+
 }  // namespace
 
 int main() {
@@ -1179,6 +1310,7 @@ int main() {
   TestH1H2CommitDrainsSpillingPagesAndIdleShrinkSpillsGdp();
   TestH3OpenThrowRollsBackKvPoolSlot();
   TestM2M3L1L3RefreshCeilingLruAndNullPsi();
-  std::printf("ALL qwen4_unified_kv_test PASSED (14/14)\n");
+  TestHR21MultiBucketVerifyLifoPauseAndLR21NonFinitePsi();
+  std::printf("ALL qwen4_unified_kv_test PASSED (15/15)\n");
   return 0;
 }

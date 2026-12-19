@@ -740,7 +740,12 @@ class BatchSession {
       int slot = -1;
       bool committed = false;
       ~PagedOpenGuard() {
-        if (!committed && pool && slot >= 0) pool->ReleaseSlot(slot, 0, /*keep_in_cache=*/false);
+        if (!committed && pool && slot >= 0) {
+          try {
+            pool->ReleaseSlot(slot, 0, /*keep_in_cache=*/false);
+          } catch (...) {
+          }
+        }
       }
     } paged_guard;
     if (kv_pool_) {
@@ -1813,9 +1818,11 @@ class BatchSession {
       b_spec.reserve(bucket.slot_ids.size());
       for (int slot : bucket.slot_ids) {
         const size_t idx = slot_to_index.at(slot);
+        if (!active_.contains(ids[idx])) continue;
         b_ids.push_back(ids[idx]);
         b_spec.push_back(speculative[idx]);
       }
+      if (b_ids.empty()) continue;
       auto part = VerifyEventsBucket(b_ids, b_spec);
       for (auto& event : part) by_id[event.request_id].push_back(std::move(event));
     }
@@ -1825,6 +1832,11 @@ class BatchSession {
       if (it == by_id.end()) continue;
       all_events.insert(all_events.end(), std::make_move_iterator(it->second.begin()),
                         std::make_move_iterator(it->second.end()));
+      by_id.erase(it);
+    }
+    for (auto& [_, rest] : by_id) {
+      all_events.insert(all_events.end(), std::make_move_iterator(rest.begin()),
+                        std::make_move_iterator(rest.end()));
     }
     return all_events;
   }
