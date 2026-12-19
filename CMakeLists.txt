@@ -299,6 +299,13 @@ target_include_directories(deepseekv41_indexer_iu4_host_test PRIVATE "${CMAKE_SO
 target_compile_options(deepseekv41_indexer_iu4_host_test PRIVATE -O2 -UNDEBUG)
 add_test(NAME deepseekv41_indexer_iu4_host_test COMMAND deepseekv41_indexer_iu4_host_test)
 
+# Phase 3D unified dynamic paged KV pool, segment controller, spill, LIFO pause, and telemetry (deepseekv41_paged_kv.h).
+add_executable(deepseekv41_unified_kv_test tests/deepseekv41/test_deepseekv41_unified_kv.cc)
+target_include_directories(deepseekv41_unified_kv_test PRIVATE "${CMAKE_SOURCE_DIR}")
+target_link_libraries(deepseekv41_unified_kv_test PRIVATE crucible_host Threads::Threads)
+target_compile_options(deepseekv41_unified_kv_test PRIVATE -O2 -UNDEBUG)
+add_test(NAME deepseekv41_unified_kv_test COMMAND deepseekv41_unified_kv_test)
+
 add_executable(deepseekv41_parity_driver tests/deepseekv41/deepseekv41_parity_driver.cc)
 target_include_directories(deepseekv41_parity_driver PRIVATE "${CMAKE_SOURCE_DIR}")
 target_link_libraries(deepseekv41_parity_driver PRIVATE crucible_host Threads::Threads)
