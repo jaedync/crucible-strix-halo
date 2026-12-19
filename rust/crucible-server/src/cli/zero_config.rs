@@ -943,7 +943,7 @@ pub fn prepare_serve_full(
                 vision: try_vision,
                 ..Default::default()
             };
-            let Some(rec) = uma_fit::recommend_with_run(
+            let Some(mut rec) = uma_fit::recommend_with_run(
                 host,
                 &fp,
                 ple_host_active,
@@ -954,6 +954,45 @@ pub fn prepare_serve_full(
                 break;
             };
             let inject_ctx = !flags.has_ctx && !(flags.has_short_ctx && rec.ctx < CTX_DEFAULT);
+            // When the user explicitly sets --ctx or --streams on DeepSeek-V4.1 without an explicit
+            // --conversation-cache-mib, step the implicit cache down (e.g. 2048 -> 1024 -> 0 MiB) so a valid
+            // explicit 1M layout is not refused by a 256K default cache size.
+            if fp.is_deepseekv41 && !flags.has_cache_mib && (flags.has_ctx || flags.has_streams) && fp.weights_bytes > 0 {
+                if let (Some(budget), Some(ref cfg)) = (uma_fit::glm5next_budget_bytes(host), &fp.deepseekv41_config) {
+                    let eff_streams = flags.explicit_streams.unwrap_or(rec.streams);
+                    let eff_ctx = flags.explicit_ctx.unwrap_or(if inject_ctx { rec.ctx } else { CTX_DEFAULT });
+                    let eff_short_streams = flags.explicit_short_streams.unwrap_or(rec.short_streams);
+                    let eff_short_ctx = flags.explicit_short_ctx.unwrap_or(rec.short_ctx);
+                    let eff_reserve_mib = flags.explicit_uma_reserve_mib.unwrap_or(rec.host_reserve_mib);
+                    let reserve_bytes = (eff_reserve_mib.max(0) as u64).saturating_mul(1u64 << 20);
+                    let full_streams = eff_streams.saturating_sub(eff_short_streams);
+                    let mtp_on = run.mtp && cfg.num_nextn_predict_layers > 0;
+                    for cand_cache in [rec.conversation_cache_mib, 1024, 0] {
+                        if cand_cache > rec.conversation_cache_mib {
+                            continue;
+                        }
+                        if memory_fit::deepseekv41_layout_fits_uma_with_vision(
+                            budget,
+                            fp.weights_bytes,
+                            reserve_bytes,
+                            cfg,
+                            full_streams,
+                            eff_ctx,
+                            eff_short_streams,
+                            eff_short_ctx,
+                            cand_cache,
+                            run.prefill,
+                            mtp_on,
+                            run.vision,
+                        )
+                        .is_ok()
+                        {
+                            rec.conversation_cache_mib = cand_cache;
+                            break;
+                        }
+                    }
+                }
+            }
             let degrade_this = can_degrade && try_vision;
             match check_family_uma_fit(
                 &ckpt,
@@ -1092,7 +1131,7 @@ pub fn prepare_serve_full(
                 injected.push("--conversation-cache-mib".into());
                 injected.push(chosen_cache_mib.to_string());
                 applied.push(format!("--conversation-cache-mib {chosen_cache_mib}"));
-                if !flags.has_host_reserve && chosen_cache_mib > 0 {
+                if !flags.has_host_reserve && (chosen_cache_mib > 0 || fp.is_deepseekv41) {
                     injected.push("--host-reserve-mib".into());
                     injected.push(chosen_reserve_mib.to_string());
                     applied.push(format!("--host-reserve-mib {chosen_reserve_mib}"));
@@ -1100,10 +1139,11 @@ pub fn prepare_serve_full(
             } else if flags.has_cache_mib
                 && !flags.has_host_reserve
                 && !flags.has_dflash
-                && flags.explicit_cache_mib.is_some_and(|c| c > 0)
-                && ple_host_active
-                && fp.ple_bytes > 0
-                && chosen_reserve_mib > 8192
+                && (fp.is_deepseekv41
+                    || (flags.explicit_cache_mib.is_some_and(|c| c > 0)
+                        && ple_host_active
+                        && fp.ple_bytes > 0
+                        && chosen_reserve_mib > 8192))
             {
                 injected.push("--host-reserve-mib".into());
                 injected.push(chosen_reserve_mib.to_string());

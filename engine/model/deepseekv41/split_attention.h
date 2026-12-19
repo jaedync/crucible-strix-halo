@@ -73,7 +73,7 @@ __global__ void __launch_bounds__(256) Dsv41BatchedSplitScoreKernel(
   const int b = static_cast<int>(args.row_slot[row]);
   const float* win = win_base + static_cast<size_t>(args.win_bank_off[b]) * 512u;
   const int win_len = args.win_bank_len[b];
-  const Dsv41KvBank comp(args.comp_data[b], native);
+  const Dsv41KvBank comp(args.comp_data[b], native, args.comp_pg[b]);
   const int row_count = args.win_k[b] + args.comp_k[b];
   const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
   const int part = warp >> 1, col = (warp & 1) * 16 + (lane & 15);

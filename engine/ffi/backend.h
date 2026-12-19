@@ -75,6 +75,8 @@ struct SessionConfig {
   uint32_t kv_min_segments = 0;       // 0 => default 2 (lean startup).
   uint32_t kv_max_segments = 0;       // 0 => auto-fit from host UMA headroom.
   double kv_idle_shrink_seconds = 45.0;  // Idle contraction hysteresis (30-60s).
+  // Internal C++ test toggle (no CLI/env switch): false keeps flat slots for bit-exact parity tests.
+  bool kv_pool_enabled = true;
   std::string state_dir;           // Optional async SSD spill directory (--state-dir).
   int state_disk_gib = 64;         // Max SSD spill disk usage in GiB.
   int state_disk_write_gib_per_day = 300;  // Daily SSD wear cap in GiB/day.

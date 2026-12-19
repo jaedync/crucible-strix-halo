@@ -6,11 +6,13 @@
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <span>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -23,6 +25,8 @@
 #include "engram_prefetch.h"
 #include "engram_reader.h"
 #include "gpu_weights.h"
+#include "kv_paging.h"
+#include "kv_pool_layout.h"
 
 namespace crucible::deepseekv41 {
 
@@ -146,6 +150,29 @@ struct Dsv41DeviceState {
   // Host Engram n-gram rolling token cache (0 VRAM).
   EngramHashState engram_hash;
 
+  // Unified paged KV pool mode: compressed and indexer rows live in shared pool pages addressed through
+  // d_page_ids (GPU page IDs, capacity + 1 entries, unused entries point at this slot's overflow page).
+  // compress_kv and index_k stay null in this mode.
+  bool paged = false;
+  Dsv41DeviceArena page_table_arena;
+  int32_t* d_page_ids = nullptr;
+  int page_table_entries = 0;
+  const Dsv41KvSegTables* d_seg_tables = nullptr;
+  std::vector<int> kv_src_rows_shift;
+
+  Dsv41KvPaging CompPaging(int s) const noexcept {
+    if (!paged) return {};
+    const auto* base = reinterpret_cast<const uint8_t*>(d_seg_tables) + offsetof(Dsv41KvSegTables, comp) +
+                       size_t(s) * kDsv41KvTableSlots * sizeof(uint8_t*);
+    return {d_page_ids, reinterpret_cast<uint8_t* const*>(base), kv_src_rows_shift[size_t(s)]};
+  }
+  Dsv41KvPaging IndexPaging(int s) const noexcept {
+    if (!paged) return {};
+    const auto* base = reinterpret_cast<const uint8_t*>(d_seg_tables) + offsetof(Dsv41KvSegTables, index) +
+                       size_t(s) * kDsv41KvTableSlots * sizeof(uint8_t*);
+    return {d_page_ids, reinterpret_cast<uint8_t* const*>(base), kv_src_rows_shift[size_t(s)]};
+  }
+
   Dsv41DeviceState() = default;
   ~Dsv41DeviceState() { Release(); }
   Dsv41DeviceState(const Dsv41DeviceState&) = delete;
@@ -155,6 +182,12 @@ struct Dsv41DeviceState {
 
   void Release() noexcept {
     arena.Release();
+    page_table_arena.Release();
+    d_page_ids = nullptr;
+    page_table_entries = 0;
+    paged = false;
+    d_seg_tables = nullptr;
+    kv_src_rows_shift.clear();
     window_kv.clear();
     compress_kv.clear();
     index_k.clear();
@@ -175,9 +208,60 @@ struct Dsv41DeviceState {
     return plan.total_bytes - plan.engram_history_bytes;
   }
 
+  // Fixed O(1) device bytes of a paged slot: window rings, DSpark windows and compressor groups.
+  static uint64_t PagedDeviceBytes(const DeepseekV41Config& cfg, int max_len, bool include_mtp, bool packed = true) {
+    const auto plan = PlanDeepseekV41SlotBytes(cfg, max_len, include_mtp,
+        packed ? KvPrecisionTier::kNativeFp4Fp8 : KvPrecisionTier::kBf16);
+    return plan.window_kv_bytes + plan.mtp_window_kv_bytes + plan.compressor_state_bytes;
+  }
+
+  static int PageTableEntries(int max_len) noexcept {
+    return (std::max(1, max_len) + int(kDsv41KvPageTokens) - 1) / int(kDsv41KvPageTokens) + 1;
+  }
+
+  // Paged slot: rows live in the pool segments described by seg_tables (device pointer). Every page table
+  // entry starts at overflow_gpu_pid so writes past the bound pages land in this slot's overflow page.
+  void InitPaged(const DeepseekV41Config& cfg, int max_len, bool include_mtp, const Dsv41KvSegTables* seg_tables,
+                 int32_t overflow_gpu_pid, const std::vector<int>& engram_token_map = {}, bool packed = true) {
+    if (seg_tables == nullptr) throw std::invalid_argument("deepseek_v41 paged state: null segment tables");
+    InitImpl(cfg, max_len, include_mtp, engram_token_map, packed, true);
+    try {
+      d_seg_tables = seg_tables;
+      const auto geom = ComputeDsv41PagedKvGeometry(cfg, include_mtp,
+          packed ? KvPrecisionTier::kNativeFp4Fp8 : KvPrecisionTier::kBf16);
+      kv_src_rows_shift.assign(geom.rows_shift.begin(), geom.rows_shift.begin() + geom.num_sources);
+      page_table_entries = PageTableEntries(max_len);
+      page_table_arena = Dsv41DeviceArena(size_t(page_table_entries) * sizeof(int32_t));
+      d_page_ids = reinterpret_cast<int32_t*>(page_table_arena.AllocBytes(size_t(page_table_entries) * sizeof(int32_t)));
+      const std::vector<int32_t> init(size_t(page_table_entries), overflow_gpu_pid);
+      HIP_OK(hipMemcpy(d_page_ids, init.data(), init.size() * sizeof(int32_t), hipMemcpyHostToDevice));
+    } catch (...) {
+      Release();
+      throw;
+    }
+  }
+
+  // Uploads GPU page IDs for the bound pages and resets the rest of the table to the overflow page.
+  void BindPageTable(std::span<const int32_t> gpu_pids, int32_t overflow_gpu_pid, hipStream_t stream) {
+    if (!paged || d_page_ids == nullptr) throw std::logic_error("deepseek_v41 state: BindPageTable on a flat slot");
+    if (gpu_pids.size() + 1 > size_t(page_table_entries)) {
+      throw std::out_of_range("deepseek_v41 state: page table exceeds slot capacity");
+    }
+    std::vector<int32_t> table(size_t(page_table_entries), overflow_gpu_pid);
+    std::copy(gpu_pids.begin(), gpu_pids.end(), table.begin());
+    HIP_OK(hipMemcpyWithStream(d_page_ids, table.data(), table.size() * sizeof(int32_t), hipMemcpyHostToDevice, stream));
+  }
+
   void Init(const DeepseekV41Config& cfg, int max_len, bool include_mtp,
             const std::vector<int>& engram_token_map = {}, bool packed = true) {
+    InitImpl(cfg, max_len, include_mtp, engram_token_map, packed, false);
+  }
+
+ private:
+  void InitImpl(const DeepseekV41Config& cfg, int max_len, bool include_mtp, const std::vector<int>& engram_token_map,
+                bool packed, bool paged_mode) {
     Release();
+    paged = paged_mode;
     allocation_id = Dsv41NextAllocationId();
     const DeepseekV41Geometry& g = cfg.geom;
     max_seq_len = max_len;
@@ -199,7 +283,8 @@ struct Dsv41DeviceState {
       kv_src_ratios[static_cast<size_t>(s)] = r;
       kv_src_caps[static_cast<size_t>(s)] = cap;
     }
-    const size_t total_bytes = static_cast<size_t>(DeviceBytes(cfg, max_len, include_mtp, native));
+    const size_t total_bytes = static_cast<size_t>(paged ? PagedDeviceBytes(cfg, max_len, include_mtp, native)
+                                                         : DeviceBytes(cfg, max_len, include_mtp, native));
 
     try {
       arena = Dsv41DeviceArena(total_bytes);
@@ -218,8 +303,10 @@ struct Dsv41DeviceState {
       for (int s = 0; s < n_kv_sources; ++s) {
         const int r = kv_src_ratios[static_cast<size_t>(s)];
         const int cap = kv_src_caps[static_cast<size_t>(s)];
-        compress_kv[static_cast<size_t>(s)] = arena.AllocBytes(cap * row_bytes.compress_pos_bytes);
-        index_k[static_cast<size_t>(s)] = arena.AllocBytes(cap * row_bytes.indexer_pos_bytes);
+        if (!paged) {
+          compress_kv[static_cast<size_t>(s)] = arena.AllocBytes(cap * row_bytes.compress_pos_bytes);
+          index_k[static_cast<size_t>(s)] = arena.AllocBytes(cap * row_bytes.indexer_pos_bytes);
+        }
         if (r > 1) {
           const size_t st_b = static_cast<size_t>(r) * static_cast<size_t>(head_dim) * sizeof(float);
           comp_kv_state[static_cast<size_t>(s)] = reinterpret_cast<float*>(arena.AllocBytes(st_b));
@@ -235,6 +322,7 @@ struct Dsv41DeviceState {
     }
   }
 
+ public:
   void Reset(hipStream_t stream) {
     pos = 0;
     pending_decoder_begin = 0;
@@ -255,6 +343,159 @@ struct Dsv41DeviceState {
     engram_hash.Reset();
     HIP_OK(hipStreamSynchronize(stream));
   }
+};
+
+// Chunked dynamic GPU segments for the unified paged KV pool. One hipMalloc per segment holds, for every KV
+// source, its compressed rows and then its indexer rows (pages back to back, 256-byte aligned arrays).
+// Segment slot 256 holds one private overflow page per slot. The device pointer table stays at a fixed
+// address and is updated in place, so captured graphs and bound slots never need new pointers.
+struct Dsv41UnifiedKvSlab {
+  Dsv41PagedKvGeometry geom;
+  uint32_t pages_per_segment = 0;
+  int max_slots = 0;
+  Dsv41KvSegTables host{};
+  Dsv41KvSegTables* device = nullptr;
+  std::array<uint8_t*, kDsv41KvTableSlots> seg_mem{};
+
+  Dsv41UnifiedKvSlab() = default;
+  Dsv41UnifiedKvSlab(const Dsv41UnifiedKvSlab&) = delete;
+  Dsv41UnifiedKvSlab& operator=(const Dsv41UnifiedKvSlab&) = delete;
+  ~Dsv41UnifiedKvSlab() { Release(); }
+
+  void Init(const Dsv41PagedKvGeometry& g, uint32_t pps, int slots) {
+    Release();
+    if (!IsValidDsv41PagesPerSegment(pps)) throw std::invalid_argument("deepseek_v41 slab: invalid pages_per_segment");
+    if (slots <= 0 || slots > int(kDsv41KvMaxPagesPerSeg)) throw std::invalid_argument("deepseek_v41 slab: bad slots");
+    geom = g;
+    pages_per_segment = pps;
+    max_slots = slots;
+    std::memset(&host, 0, sizeof(host));
+    HIP_OK(hipMalloc(&device, sizeof(Dsv41KvSegTables)));
+    try {
+      Upload();
+      if (!AllocateSlot(kDsv41KvOverflowSeg, uint32_t(slots))) {
+        throw std::runtime_error("deepseek_v41 slab: overflow page allocation failed");
+      }
+    } catch (...) {
+      Release();
+      throw;
+    }
+  }
+
+  void Release() noexcept {
+    for (uint32_t s = 0; s < kDsv41KvTableSlots; ++s) {
+      if (seg_mem[s]) HIP_OK_CLEANUP(hipFree(seg_mem[s]));
+      seg_mem[s] = nullptr;
+    }
+    if (device) HIP_OK_CLEANUP(hipFree(device));
+    device = nullptr;
+    std::memset(&host, 0, sizeof(host));
+  }
+
+  bool HasSegment(uint32_t seg) const noexcept { return seg < kDsv41KvTableSlots && seg_mem[seg] != nullptr; }
+
+  // Non-fatal: returns false on device OOM and leaves the tables unchanged.
+  bool TryAllocateSegment(uint32_t seg) {
+    if (seg >= kDsv41KvMaxSegments || seg_mem[seg]) return false;
+    return AllocateSlot(seg, pages_per_segment);
+  }
+
+  void FreeSegment(uint32_t seg) {
+    if (seg >= kDsv41KvMaxSegments || !seg_mem[seg]) return;
+    for (int s = 0; s < kDsv41KvMaxSources; ++s) {
+      host.comp[s][seg] = nullptr;
+      host.index[s][seg] = nullptr;
+    }
+    Upload();
+    HIP_OK(hipFree(seg_mem[seg]));
+    seg_mem[seg] = nullptr;
+  }
+
+  // Host-side addresses of the compressed or indexer rows of one GPU page for source s.
+  uint8_t* CompPage(int s, int32_t gpu_pid) const noexcept {
+    return host.comp[s][uint32_t(gpu_pid) >> kDsv41KvSegShift] +
+           size_t(uint32_t(gpu_pid) & kDsv41KvSegMask) * geom.CompPageBytes(s);
+  }
+  uint8_t* IndexPage(int s, int32_t gpu_pid) const noexcept {
+    return host.index[s][uint32_t(gpu_pid) >> kDsv41KvSegShift] +
+           size_t(uint32_t(gpu_pid) & kDsv41KvSegMask) * geom.IndexPageBytes(s);
+  }
+
+  // Copies the complete rows of tokens [src_tok, src_tok + tokens) between pages (all sources, both kinds).
+  void CopyTokens(int32_t dst_pid, int dst_tok, int32_t src_pid, int src_tok, int tokens, hipStream_t stream) {
+    for (int s = 0; s < geom.num_sources; ++s) {
+      const int r = geom.ratio[size_t(s)];
+      const size_t rows = size_t(tokens / r);
+      if (rows == 0) continue;
+      const size_t c = geom.comp_row_bytes, x = geom.index_row_bytes;
+      HIP_OK(hipMemcpyAsync(CompPage(s, dst_pid) + size_t(dst_tok / r) * c, CompPage(s, src_pid) + size_t(src_tok / r) * c,
+                            rows * c, hipMemcpyDeviceToDevice, stream));
+      HIP_OK(hipMemcpyAsync(IndexPage(s, dst_pid) + size_t(dst_tok / r) * x, IndexPage(s, src_pid) + size_t(src_tok / r) * x,
+                            rows * x, hipMemcpyDeviceToDevice, stream));
+    }
+  }
+
+  // Serializes one page into the flat layout (per source: compressed rows, then indexer rows).
+  void ExtractPage(int32_t gpu_pid, uint8_t* dst, hipStream_t stream) {
+    for (int s = 0; s < geom.num_sources; ++s) {
+      HIP_OK(hipMemcpyWithStream(dst + geom.flat_comp_off[size_t(s)], CompPage(s, gpu_pid), geom.CompPageBytes(s),
+                                 hipMemcpyDeviceToHost, stream));
+      HIP_OK(hipMemcpyWithStream(dst + geom.flat_index_off[size_t(s)], IndexPage(s, gpu_pid), geom.IndexPageBytes(s),
+                                 hipMemcpyDeviceToHost, stream));
+    }
+  }
+  void RestorePage(int32_t gpu_pid, const uint8_t* src, hipStream_t stream) {
+    for (int s = 0; s < geom.num_sources; ++s) {
+      HIP_OK(hipMemcpyWithStream(CompPage(s, gpu_pid), src + geom.flat_comp_off[size_t(s)], geom.CompPageBytes(s),
+                                 hipMemcpyHostToDevice, stream));
+      HIP_OK(hipMemcpyWithStream(IndexPage(s, gpu_pid), src + geom.flat_index_off[size_t(s)], geom.IndexPageBytes(s),
+                                 hipMemcpyHostToDevice, stream));
+    }
+  }
+
+  // Packs (restore = false) or unpacks the complete rows of the first rem tokens of a page.
+  void TransferTail(int32_t gpu_pid, int rem, uint8_t* buf, bool restore, hipStream_t stream) {
+    size_t off = 0;
+    for (int s = 0; s < geom.num_sources; ++s) {
+      const size_t rows = size_t(geom.TailRows(s, rem));
+      for (int kind = 0; kind < 2; ++kind) {
+        uint8_t* dev = kind == 0 ? CompPage(s, gpu_pid) : IndexPage(s, gpu_pid);
+        const size_t n = rows * (kind == 0 ? geom.comp_row_bytes : geom.index_row_bytes);
+        if (n == 0) continue;
+        if (restore) HIP_OK(hipMemcpyWithStream(dev, buf + off, n, hipMemcpyHostToDevice, stream));
+        else HIP_OK(hipMemcpyWithStream(buf + off, dev, n, hipMemcpyDeviceToHost, stream));
+        off += n;
+      }
+    }
+  }
+
+ private:
+  bool AllocateSlot(uint32_t seg, uint32_t pages) {
+    const size_t bytes = geom.SegmentAllocBytes(pages);
+    void* mem = nullptr;
+    if (hipMalloc(&mem, bytes) != hipSuccess || mem == nullptr) {
+      (void)hipGetLastError();
+      return false;
+    }
+    if (hipMemset(mem, 0, bytes) != hipSuccess) {
+      (void)hipGetLastError();
+      HIP_OK_CLEANUP(hipFree(mem));
+      return false;
+    }
+    auto* p = static_cast<uint8_t*>(mem);
+    size_t off = 0;
+    for (int s = 0; s < geom.num_sources; ++s) {
+      host.comp[s][seg] = p + off;
+      off += size_t(AlignUp256(uint64_t(pages) * geom.CompPageBytes(s)));
+      host.index[s][seg] = p + off;
+      off += size_t(AlignUp256(uint64_t(pages) * geom.IndexPageBytes(s)));
+    }
+    seg_mem[seg] = p;
+    Upload();
+    return true;
+  }
+
+  void Upload() { HIP_OK(hipMemcpy(device, &host, sizeof(host), hipMemcpyHostToDevice)); }
 };
 
 // GPU StateView adapter for Dsv41PrefixSnapshot (D2H/H2D via hipMemcpyWithStream + explicit stream sync).
@@ -281,8 +522,15 @@ struct Dsv41GpuStateView {
 
   void* WindowKvPtr(int l) const noexcept { return st.window_kv[static_cast<size_t>(l)]; }
   void* MtpWindowKvPtr(int m) const noexcept { return st.mtp_window_kv[static_cast<size_t>(m)]; }
-  void* CompressKvPtr(int s) const noexcept { return st.compress_kv[static_cast<size_t>(s)]; }
-  void* IndexKPtr(int s) const noexcept { return st.index_k[static_cast<size_t>(s)]; }
+  // A paged slot keeps its rows in shared pool pages; the pool turn checkpoint replaces the flat snapshot.
+  void* CompressKvPtr(int s) const {
+    if (st.paged) throw std::logic_error("deepseek_v41 prefix snapshot: paged slot has no flat compressed rows");
+    return st.compress_kv[static_cast<size_t>(s)];
+  }
+  void* IndexKPtr(int s) const {
+    if (st.paged) throw std::logic_error("deepseek_v41 prefix snapshot: paged slot has no flat indexer rows");
+    return st.index_k[static_cast<size_t>(s)];
+  }
   void* CompKvStatePtr(int s) const noexcept { return st.comp_kv_state[static_cast<size_t>(s)]; }
   void* CompScoreStatePtr(int s) const noexcept { return st.comp_score_state[static_cast<size_t>(s)]; }
 

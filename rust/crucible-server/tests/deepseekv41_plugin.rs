@@ -227,7 +227,14 @@ fn deepseekv41_full_shard_admission_uses_available_memory() {
     };
     let budget = uma_fit::glm5next_budget_bytes(&host).unwrap();
     let reserve = uma_fit::DEEPSEEKV41_RESERVE_MIB_128G as u64 * MIB;
-    for (slots, ctx, need) in [(4, 262_144, 133_954_569_333), (1, 1_048_576, 133_944_861_813)] {
+    let base_4096 = memory_fit::deepseekv41_live_workspace_bytes(cfg, 4096, 1_048_576)
+        + 186_250_496
+        + (256 * MIB)
+        + 2 * 4096 * cfg.engram_concat_dim() * 4;
+    for (slots, ctx) in [(4, 262_144), (1, 1_048_576)] {
+        let ws = memory_fit::deepseekv41_live_workspace_bytes(cfg, 4096, ctx);
+        let pooled = memory_fit::deepseekv41_pooled_kv_and_slots_bytes(cfg, slots, ctx, true);
+        let need = fp.weights_bytes + reserve + ws + 186_250_496 + (256 * MIB) + 2 * 4096 * cfg.engram_concat_dim() * 4 + pooled;
         let fit = |bytes| memory_fit::deepseekv41_fits_uma(bytes, fp.weights_bytes, reserve, cfg, slots, ctx, 0, true);
         assert_eq!(fit(budget), Err(need));
         assert_eq!(fit(125 * 1024 * MIB), Ok(need));
@@ -237,7 +244,12 @@ fn deepseekv41_full_shard_admission_uses_available_memory() {
             budget, fp.weights_bytes, 4096 * MIB, cfg, 1, 1_048_576, 0, 0, 1, rows, true,
         )
     };
-    assert_eq!(fit(4096), Err(131_798_426_741));
+    let need_1m_4096 = fp.weights_bytes
+        + 4096 * MIB
+        + base_4096
+        + memory_fit::deepseekv41_pooled_kv_and_slots_bytes(cfg, 1, 1_048_576, true)
+        + MIB;
+    assert_eq!(fit(4096), Err(need_1m_4096));
     assert!(fit(3072).is_ok());
     assert!(fit(2048).is_ok());
     fs::remove_dir_all(dir).unwrap();
@@ -286,19 +298,26 @@ fn deepseekv41_128g_uma_fit_and_engram_ssd_exclusion() {
     assert_eq!(ws_4096, 2_165_817_344);
     assert_eq!(memory_fit::deepseekv41_live_workspace_bytes(&cfg, 256, 16_896), 259_656_192);
 
-    // From Dsv41DeviceState::DeviceBytes and Dsv41VerifyRollback::Init for Flash.
+    // Exact Phase 3D unified paged KV constants mirroring engine/model/deepseekv41/kv_pool_layout.h.
+    assert_eq!(memory_fit::deepseekv41_fixed_slot_bytes(&cfg, true), 2_930_688);
+    assert_eq!(memory_fit::deepseekv41_rollback_bytes(&cfg, true), 305_152);
+    assert_eq!(memory_fit::deepseekv41_page_payload_bytes(&cfg), 56_960);
+    assert_eq!(
+        memory_fit::deepseekv41_segment_alloc_bytes(&cfg, memory_fit::DEEPSEEKV41_KV_PAGES_PER_SEGMENT),
+        233_308_160
+    );
+    let pooled_1m = memory_fit::deepseekv41_pooled_kv_and_slots_bytes(&cfg, 1, 1_048_576, true);
+    assert_eq!(pooled_1m, (2_930_688 + 305_152) + 2 * 56_960 + 4 * 233_308_160);
+    // Flat Dsv41DeviceState::DeviceBytes checks remain valid for reference.
     let state = 936_163_328;
-    let rollback = 305_152;
     let history = 1_048_576 * 4;
     assert_eq!(memory_fit::deepseekv41_stream_bytes(&cfg, 1_048_576, true), state + history);
-    assert!(state + rollback + history < 900 * MIB);
-    let row_cache = 256 * MIB;
-    // Each source starts at a 256-byte boundary, even for a one-token context.
     assert_eq!(memory_fit::deepseekv41_stream_bytes(&cfg, 1, true),
                43 * 128 * 528 + 4 * (512 + 256) + 24 * 1024 + 256);
+    let row_cache = 256 * MIB;
     let pins = 2 * 256 * 6144 * 4;
     let screen = 186_250_496;
-    let need = weights_text_dspark + reserve_6g + ws_256 + state + rollback + history + pins + screen + row_cache;
+    let need = weights_text_dspark + reserve_6g + ws_256 + pooled_1m + pins + screen + row_cache;
     assert_eq!(memory_fit::deepseekv41_layout_fits_uma(
         need, weights_text_dspark, reserve_6g, &cfg, 1, 1_048_576, 0, 0, 0, 256, true
     ), Ok(need));
@@ -306,16 +325,19 @@ fn deepseekv41_128g_uma_fit_and_engram_ssd_exclusion() {
         need - 1, weights_text_dspark, reserve_6g, &cfg, 1, 1_048_576, 0, 0, 0, 256, true
     ), Err(need));
 
-    // Flash device arenas and rollback buffers from the native C++ layout.
-    // Exercise both sides of an alignment boundary and count the shared cache only once.
-    for (streams, ctx, expected) in [(4, 262_144, 130_924_643_744), (1, 1_048_575, 130_914_935_200)] {
+    // Pooled KV layout exact-byte boundary checks across 4x256K, 8x256K, and 1x1M.
+    for (streams, ctx) in [(4, 262_144), (8, 262_144), (1, 1_048_575)] {
+        let ws = memory_fit::deepseekv41_live_workspace_bytes(&cfg, 256, ctx);
+        let pooled = memory_fit::deepseekv41_pooled_kv_and_slots_bytes(&cfg, streams, ctx, true);
+        let expected = weights_text_dspark + reserve_6g + ws + pooled + pins + screen + row_cache;
         let fit = |budget| memory_fit::deepseekv41_layout_fits_uma(
             budget, weights_text_dspark, reserve_6g, &cfg, streams, ctx, 0, 0, 0, 256, true,
         );
         assert_eq!(fit(expected), Ok(expected));
         assert_eq!(fit(expected - 1), Err(expected));
     }
-    // Both 4 x 256K and 1 x 1M fit inside the budget at default prefill=4096.
+    // Unified paged KV unlocks 8 x 256K and 1 x 1M inside 128 GiB UMA at default prefill=4096.
+    assert!(memory_fit::deepseekv41_fits_uma(budget_128, weights_text_dspark, reserve_6g, &cfg, 8, 262_144, 0, true).is_ok());
     assert!(memory_fit::deepseekv41_fits_uma(budget_128, weights_text_dspark, reserve_6g, &cfg, 4, 262_144, 0, true).is_ok());
     assert!(memory_fit::deepseekv41_fits_uma(budget_128, weights_text_dspark, reserve_6g, &cfg, 1, 1_048_576, 0, true).is_ok());
     // Aliased v0.45.2 layout (2.017 GiB at T=4096) fits 256, 2048, and 4096 prefill rows at 1 x 1M.
@@ -331,10 +353,10 @@ fn deepseekv41_128g_uma_fit_and_engram_ssd_exclusion() {
         budget_128, weights_text_dspark, reserve_6g, &cfg, 1, 1_048_576, 0, 0, 0, 4096, true
     )
     .is_ok());
-    // Oversized 8 x 1M exceeds 128 GiB UMA and must be refused.
-    assert!(memory_fit::deepseekv41_fits_uma(budget_128, weights_text_dspark, reserve_6g, &cfg, 8, 1_048_576, 0, true).is_err());
+    // Oversized cache on 8 x 1M still exceeds 128 GiB UMA and must be refused.
+    assert!(memory_fit::deepseekv41_fits_uma(budget_128, weights_text_dspark, reserve_6g, &cfg, 8, 1_048_576, 4096, true).is_err());
 
-    // Recommendation on 128 GiB UMA picks 4 x 256K even with 188.833 GiB Engram sidecar present!
+    // Recommendation on 128 GiB UMA picks 8 x 256K even with 188.833 GiB Engram sidecar present!
     let fp = CheckpointFootprint {
         weights_bytes: weights_text_dspark,
         ple_bytes: engram_ssd_bytes,
@@ -357,12 +379,12 @@ fn deepseekv41_128g_uma_fit_and_engram_ssd_exclusion() {
         mtp_window: 0,
     };
     let rec = uma_fit::recommend_defaults(&host_128, &fp, false).unwrap();
-    // With default prefill=4096 (2.017 GiB WS), heavier 1.68 bpw weights (114.35 GiB) keep 4 x 256K + 1024 MiB cache;
-    // lighter 1.60 bpw weights (109.59 GiB) keep 4 x 256K + 2048 MiB cache.
-    assert_eq!((rec.streams, rec.ctx, rec.conversation_cache_mib), (4, 262_144, 1024));
+    // With unified dynamic paged KV (O(1) per-slot state + shared 222.5 MiB segments), 128 GiB UMA unlocks
+    // 8 x 256K + 1024 MiB cache at 1.68 bpw weights (114.35 GiB) and prefill=4096.
+    assert_eq!((rec.streams, rec.ctx, rec.conversation_cache_mib), (8, 262_144, 1024));
 
-    // Zero-config pre-flight injects 4 x 256K with 1024 MiB conversation cache, accepts 1 x 1M at default/2048/4096
-    // prefill rows, and refuses 8 x 1M.
+    // Zero-config pre-flight injects 8 x 256K with 1024 MiB conversation cache, accepts 1 x 1M at default/2048/4096
+    // prefill rows, and refuses oversized cache at 8 x 1M.
     let ckpt = scratch("zcfg");
     write_flash_ckpt(&ckpt, weights_text_dspark);
     let ckpt_s = ckpt.to_string_lossy().into_owned();
@@ -372,7 +394,7 @@ fn deepseekv41_128g_uma_fit_and_engram_ssd_exclusion() {
     let argv_default: Vec<String> = vec!["crucible-server".into(), ckpt_s.clone()];
     let prep = zero_config::prepare_serve_with(&argv_default, Some("1"), &host_128, &hf, &mtp).unwrap();
     assert!(!prep.set_ple_host);
-    assert!(prep.argv.windows(2).any(|p| p == ["--streams", "4"]));
+    assert!(prep.argv.windows(2).any(|p| p == ["--streams", "8"]));
     assert!(prep.argv.windows(2).any(|p| p == ["--ctx", "262144"]));
     assert!(prep.argv.windows(2).any(|p| p == ["--conversation-cache-mib", "1024"]));
     assert!(prep.argv.windows(2).any(|p| p == ["--host-reserve-mib", "6144"]));
@@ -395,8 +417,19 @@ fn deepseekv41_128g_uma_fit_and_engram_ssd_exclusion() {
             .collect();
     assert!(zero_config::prepare_serve_with(&argv_1m_p4096, None, &host_128, &hf, &mtp).is_ok());
 
-    let argv_oom: Vec<String> =
-        ["crucible-server", &ckpt_s, "--streams", "8", "--ctx", "1048576"].iter().map(|s| s.to_string()).collect();
+    let argv_oom: Vec<String> = [
+        "crucible-server",
+        &ckpt_s,
+        "--streams",
+        "8",
+        "--ctx",
+        "1048576",
+        "--conversation-cache-mib",
+        "4096",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
     assert!(zero_config::prepare_serve_with(&argv_oom, None, &host_128, &hf, &mtp).is_err());
 
     let _ = fs::remove_dir_all(&ckpt);

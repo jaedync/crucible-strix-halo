@@ -30,6 +30,7 @@
 #include "../model/deepseekv41/gpu_weights.h"
 #include "../model/deepseekv41/vision_gpu.h"
 #include "deepseekv41_backend.h"
+#include "deepseekv41_gpu_paged_storage.h"
 
 namespace crucible::deepseekv41 {
 
@@ -138,6 +139,12 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
     std::vector<float> pending_logits;
     Dsv41Sampler sampler;
     std::shared_ptr<crucible::Constraint> grammar;
+    // Unified paged KV pool bookkeeping (paged sessions only).
+    uint64_t pool_seq_id = 0;
+    crucible::StateTenant pool_tenant{};
+    bool pool_open = false;
+    bool pool_limited = false;
+    double open_time_s = 0.0;
   };
 
   DeepseekV41GpuSession(const crucible::deepseekv41::DeepseekV41Config& cfg,
@@ -147,7 +154,8 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
                         std::shared_ptr<crucible::deepseekv41::Dsv41VisionGpuWorkspace> vision_ws,
                         std::shared_ptr<std::mutex> model_mu, std::shared_ptr<Dsv41HipStream> stream, int default_ctx,
                         int prefill_rows, bool enable_dspark, const SessionConfig& sc,
-                        std::shared_ptr<Dsv41ConstraintBundle> constraints = nullptr)
+                        std::shared_ptr<Dsv41ConstraintBundle> constraints = nullptr, std::string spill_identity = {},
+                        uint64_t expert_cache_bytes = 0)
       : cfg_(cfg),
         weights_(std::move(weights)),
         model_(std::move(model)),
@@ -172,15 +180,43 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
     info_.pass_rows = 1;
     slots_.resize(static_cast<size_t>(sc.slots));
     const int max_verify = std::max(1, cfg_.geom.dspark_block_size) + 1;
+    paged_ = UseDsv41UnifiedKv(sc);
+    std::optional<Dsv41PagedKvOptions> pool_opts;
+    if (paged_) {
+      // The pool keeps prefixes as shared pages and O(1) turn checkpoints, so the flat host cache and the
+      // in-slot resume stay off.
+      slot_resume_ = false;
+      cache_.reset();
+      const auto geom = crucible::deepseekv41::ComputeDsv41PagedKvGeometry(cfg_, dspark_enabled_, kPagedTier);
+      pool_opts = PlanDsv41PagedKvOptions(sc, geom, sc.slots, dspark_enabled_, kPagedTier,
+                                          AvailableHostMemory().value_or(0), std::move(spill_identity),
+                                          crucible::nemochonk::HostPressureReader::ProbeDrm(), expert_cache_bytes);
+      slab_ = std::make_unique<crucible::deepseekv41::Dsv41UnifiedKvSlab>();
+      slab_->Init(geom, pool_opts->pages_per_segment, sc.slots);
+      for (uint32_t s = 0; s < pool_opts->initial_segments; ++s) {
+        if (!slab_->TryAllocateSegment(s)) {
+          throw Failure(CRUCIBLE_E_REFUSED, "deepseekv41 gpu session: unified KV pool segment allocation failed");
+        }
+      }
+      storage_ = std::make_unique<Dsv41GpuPagedStorage>(cfg_, *slab_, sc.slots, stream_->handle);
+    }
     for (int i = 0; i < sc.slots; ++i) {
       const int cap = sc.slot_contexts.empty() ? default_ctx : sc.slot_contexts[static_cast<size_t>(i)];
       if (cap <= 0 || cap > default_ctx || cap > cfg_.geom.max_position_embeddings) {
         throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "deepseekv41 gpu session: slot capacity out of range");
       }
-      slots_[static_cast<size_t>(i)].capacity = cap;
-      slots_[static_cast<size_t>(i)].dev_state.Init(cfg_, cap, dspark_enabled_, weights_->engram_token_map);
-      if (dspark_enabled_) slots_[static_cast<size_t>(i)].rollback.Init(cfg_, max_verify);
+      Slot& sl = slots_[static_cast<size_t>(i)];
+      sl.capacity = cap;
+      if (paged_) {
+        sl.dev_state.InitPaged(cfg_, cap, dspark_enabled_, slab_->device,
+                               crucible::deepseekv41::Dsv41OverflowGpuPageId(i), weights_->engram_token_map);
+        storage_->AttachSlot(i, &sl.dev_state);
+      } else {
+        sl.dev_state.Init(cfg_, cap, dspark_enabled_, weights_->engram_token_map);
+      }
+      if (dspark_enabled_) sl.rollback.Init(cfg_, max_verify);
     }
+    if (paged_) kv_mgr_ = std::make_unique<Dsv41PagedKvManager>(cfg_, *storage_, std::move(*pool_opts));
   }
 
   ~DeepseekV41GpuSession() override {
@@ -218,8 +254,9 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
       }
     }
     engram_token_map_ = std::move(token_map);
-    ++engram_map_gen_;
-    cache_ = MakeDsv41HostCache(session_cfg_);
+    engram_map_gen_ = HashDsv41EngramTokenMap(engram_token_map_);
+    // A paged pool keys every page and checkpoint by the policy tenant, which hashes engram_map_gen_.
+    if (!paged_) cache_ = MakeDsv41HostCache(session_cfg_);
     for (Slot& sl : slots_) {
       sl.resident_valid = false;
       sl.resident_history.clear();
@@ -281,6 +318,10 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
     const auto policy = Dsv41ConversationPolicy(request, exact_mode, engram_map_gen_);
     const bool reuse = (cache_ && cache_->Budget() > 0 && request.cache_control == "auto" && request.ids.size() > 1);
     std::vector<int> req_cache_key = crucible::deepseekv41::BuildDsv41CacheKey(request.ids, images, cfg_.vision);
+    if (paged_) {
+      return OpenPaged(id, request, std::move(images), std::move(grammar), Dsv41Sampler(request, opt, cfg_.geom.vocab_size),
+                       need_ctx, exact_mode, needs_mtp, policy, std::move(req_cache_key));
+    }
 
     Slot* in_slot_hit = nullptr;
     size_t in_slot_len = 0;
@@ -377,50 +418,171 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
       throw;
     }
 
-    chosen->resident_valid = false;
-    chosen->resident_history.clear();
-    chosen->resident_cache_key.clear();
-    chosen->resident_images.clear();
-    chosen->active = true;
-    chosen->request_id = id;
-    chosen->generation = ++next_gen_;
-    chosen->last_used_tick = ++slot_tick_;
-    chosen->req = request;
-    chosen->policy = policy;
-    chosen->exact_mode = exact_mode;
-    chosen->prefill_cursor = restored_tokens;
-    chosen->cached_tokens = restored_tokens;
-    chosen->decoder_contiguous_rows = dec_rows;
-    chosen->mtp_contiguous_rows = mtp_rows;
-    chosen->last_token = -1;
-    chosen->emitted = 0;
-    chosen->prefill_s = 0.0;
-    chosen->decode_s = 0.0;
-    chosen->restore_s = restore_s;
-    chosen->capture_s = 0.0;
-    chosen->has_draft = false;
-    chosen->draft_proposed = 0;
-    chosen->draft_accepted = 0;
-    chosen->draft_steps = 0;
-    chosen->history = std::move(restored_hist);
-    chosen->cache_key = std::move(restored_cache_key);
-    chosen->full_cache_key = std::move(req_cache_key);
-    chosen->images = std::move(images);
-    chosen->staged_images = std::move(staged_images);
-    chosen->encoded_spans.assign(chosen->images.size(), crucible::deepseekv41::Dsv41EncodedImageSpan{});
-    chosen->encoded_image_flags.assign(chosen->images.size(), 0u);
-    chosen->pending_logits.clear();
-    chosen->sampler = std::move(sampler);
-    chosen->grammar = std::move(grammar);
+    SlotStart start;
+    start.restored_tokens = restored_tokens;
+    start.restore_s = restore_s;
+    start.dec_rows = dec_rows;
+    start.mtp_rows = mtp_rows;
+    start.history = std::move(restored_hist);
+    start.cache_key = std::move(restored_cache_key);
+    return ActivateSlot(*chosen, id, request, policy, exact_mode, std::move(start), std::move(req_cache_key),
+                        std::move(images), std::move(staged_images), std::move(sampler), std::move(grammar));
+  }
+
+ private:
+  // Host state of a slot at open: the restored prefix (0 tokens on a miss) and its window continuity.
+  struct SlotStart {
+    size_t restored_tokens = 0;
+    double restore_s = 0.0;
+    int dec_rows = 0;
+    int mtp_rows = 0;
+    std::vector<int> history;
+    std::vector<int> cache_key;
+  };
+
+  Events ActivateSlot(Slot& chosen, uint64_t id, const OpenRequest& request,
+                      const crucible::ConversationPolicy& policy, bool exact_mode, SlotStart start,
+                      std::vector<int> req_cache_key, std::vector<crucible::deepseekv41::Dsv41ImageInput> images,
+                      std::vector<crucible::deepseekv41::Dsv41StagedImage> staged_images, Dsv41Sampler sampler,
+                      std::shared_ptr<crucible::Constraint> grammar) {
+    chosen.resident_valid = false;
+    chosen.resident_history.clear();
+    chosen.resident_cache_key.clear();
+    chosen.resident_images.clear();
+    chosen.active = true;
+    chosen.request_id = id;
+    chosen.generation = ++next_gen_;
+    chosen.last_used_tick = ++slot_tick_;
+    chosen.req = request;
+    chosen.policy = policy;
+    chosen.exact_mode = exact_mode;
+    chosen.prefill_cursor = start.restored_tokens;
+    chosen.cached_tokens = start.restored_tokens;
+    chosen.decoder_contiguous_rows = start.dec_rows;
+    chosen.mtp_contiguous_rows = start.mtp_rows;
+    chosen.last_token = -1;
+    chosen.emitted = 0;
+    chosen.prefill_s = 0.0;
+    chosen.decode_s = 0.0;
+    chosen.restore_s = start.restore_s;
+    chosen.capture_s = 0.0;
+    chosen.has_draft = false;
+    chosen.draft_proposed = 0;
+    chosen.draft_accepted = 0;
+    chosen.draft_steps = 0;
+    chosen.history = std::move(start.history);
+    chosen.cache_key = std::move(start.cache_key);
+    chosen.full_cache_key = std::move(req_cache_key);
+    chosen.images = std::move(images);
+    chosen.staged_images = std::move(staged_images);
+    chosen.encoded_spans.assign(chosen.images.size(), crucible::deepseekv41::Dsv41EncodedImageSpan{});
+    chosen.encoded_image_flags.assign(chosen.images.size(), 0u);
+    chosen.pending_logits.clear();
+    chosen.sampler = std::move(sampler);
+    chosen.grammar = std::move(grammar);
 
     Event ev;
     ev.kind = CRUCIBLE_EVENT_OPENED;
     ev.request_id = id;
-    ev.slot_generation = chosen->generation;
-    ev.slot_context = chosen->capacity;
-    ev.cached_tokens = restored_tokens;
+    ev.slot_generation = chosen.generation;
+    ev.slot_context = chosen.capacity;
+    ev.cached_tokens = start.restored_tokens;
     return {ev};
   }
+
+  // Paged open: the pool admits the request, binds its pages and restores the longest coherent turn
+  // checkpoint (grid or off-grid) into the slot. Device errors after admission poison the session.
+  Events OpenPaged(uint64_t id, const OpenRequest& request, std::vector<crucible::deepseekv41::Dsv41ImageInput> images,
+                   std::shared_ptr<crucible::Constraint> grammar, Dsv41Sampler sampler, uint64_t need_ctx,
+                   bool exact_mode, bool needs_mtp, const crucible::ConversationPolicy& policy,
+                   std::vector<int> req_cache_key) {
+    int slot_idx = -1;
+    for (int i = 0; i < static_cast<int>(slots_.size()); ++i) {
+      const Slot& sl = slots_[static_cast<size_t>(i)];
+      if (sl.active || (request.slot_context != 0 && sl.capacity != request.slot_context) ||
+          static_cast<uint64_t>(sl.capacity) < need_ctx) {
+        continue;
+      }
+      const Slot* best = slot_idx < 0 ? nullptr : &slots_[static_cast<size_t>(slot_idx)];
+      if (!best || sl.capacity < best->capacity ||
+          (sl.capacity == best->capacity && sl.last_used_tick < best->last_used_tick)) {
+        slot_idx = i;
+      }
+    }
+    if (slot_idx < 0) throw Failure(CRUCIBLE_E_REFUSED, "deepseekv41 open: no free slot with sufficient capacity");
+    Slot& chosen = slots_[static_cast<size_t>(slot_idx)];
+    const std::string_view policy_key = PagedPolicyKey(exact_mode);
+
+    size_t planned_restored = 0;
+    std::vector<crucible::deepseekv41::Dsv41StagedImage> staged_images(images.size());
+    if (!images.empty()) {
+      planned_restored = kv_mgr_->PeekMatchTokens(policy.tenant, policy_key, req_cache_key, images, needs_mtp,
+                                                  request.cache_control);
+      const auto need_encode = crucible::deepseekv41::Dsv41ImagesToEncode(images, cfg_.vision, planned_restored);
+      try {
+        size_t staged_bytes = 0;
+        for (size_t idx : need_encode) {
+          const size_t nbytes = images[idx].Bytes();
+          const bool keep_rgb = (staged_bytes + nbytes <= crucible::deepseekv41::kDsv41StagedRgbBudgetBytes);
+          staged_images[idx] = crucible::deepseekv41::VerifyAndStageDsv41Image(images[idx], keep_rgb);
+          if (keep_rgb) staged_bytes += nbytes;
+        }
+      } catch (const std::exception& e) {
+        throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, e.what());
+      }
+    }
+
+    const uint64_t seq_id = ++next_pool_seq_id_;
+    const double t0 = SteadyNowSeconds();
+    Dsv41PagedOpenResult res;
+    try {
+      chosen.dev_state.Reset(stream_->handle);
+      res = kv_mgr_->OpenSequence(slot_idx, id, seq_id, policy.tenant, policy_key, req_cache_key, images, needs_mtp,
+                                  request.cache_control, /*allow_hit=*/true);
+    } catch (...) {
+      poisoned_ = true;
+      throw;
+    }
+    if (!res.admitted) {
+      throw Failure(CRUCIBLE_E_REFUSED,
+                    res.error.empty() ? "deepseekv41 open: unified KV pool refused the request" : res.error);
+    }
+    const size_t matched = res.matched_tokens;
+    const bool mtp_valid = matched > 0 && res.matched_mtp_valid;
+    if (!images.empty() && matched < planned_restored) {
+      try {
+        StageDsv41MissedImages(images, cfg_.vision, matched, planned_restored, staged_images);
+      } catch (const std::exception& e) {
+        // Keep pre-existing matched prefix pages in ColdCached; unwritten private pages still free.
+        kv_mgr_->ReleaseSequence(slot_idx, seq_id, /*keep_in_cache=*/true);
+        throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, e.what());
+      }
+    }
+    try {
+      if (matched > 0) storage_->FinishRestore(slot_idx, matched, mtp_valid);
+    } catch (...) {
+      poisoned_ = true;
+      throw;
+    }
+
+    const int W = std::max(1, cfg_.geom.sliding_window);
+    SlotStart start;
+    start.restored_tokens = matched;
+    start.restore_s = matched > 0 ? std::max(0.0, SteadyNowSeconds() - t0) : 0.0;
+    start.dec_rows = matched > 0 ? std::min<int>(static_cast<int>(matched), W) : 0;
+    start.mtp_rows = mtp_valid ? std::min<int>(static_cast<int>(matched), W) : 0;
+    start.history.assign(request.ids.begin(), request.ids.begin() + static_cast<ptrdiff_t>(matched));
+    start.cache_key.assign(req_cache_key.begin(), req_cache_key.begin() + static_cast<ptrdiff_t>(matched));
+    chosen.pool_seq_id = seq_id;
+    chosen.pool_tenant = res.effective_tenant;
+    chosen.pool_open = true;
+    chosen.pool_limited = false;
+    chosen.open_time_s = t0;
+    return ActivateSlot(chosen, id, request, policy, exact_mode, std::move(start), std::move(req_cache_key),
+                        std::move(images), std::move(staged_images), std::move(sampler), std::move(grammar));
+  }
+
+ public:
 
   static crucible::HeadScreenHint ScreenHint(const Slot& sl, bool exact) {
     if (sl.req.top_logprobs > 0 || sl.grammar != nullptr) return HeadScreenHint::kExact;
@@ -447,9 +609,10 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
     const size_t chunk_end = std::min(total, sl.prefill_cursor + chunk);
     const bool use_dspark = dspark_enabled_ && sl.req.spec > 0;
     const bool can_cache = (cache_ && cache_->Budget() > 0 && sl.req.cache_control != "bypass");
+    const bool paged_capture = paged_ && sl.req.cache_control != "bypass";
     const int W = std::max(1, cfg_.geom.sliding_window);
     std::vector<Dsv41CapturePoint> points;
-    if (can_cache) {
+    if (can_cache || paged_capture) {
       points = Dsv41ChunkCapturePoints(sl.prefill_cursor, chunk_end, total, sl.req.shared_prefix_tokens,
                                        sl.req.cache_prefix_tokens);
     }
@@ -505,6 +668,7 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
         const bool need_dspark_kv = use_dspark && (plan.begin > 0 ? (dec_n > 0) : true);
         std::vector<int> slice(sl.req.ids.begin() + static_cast<ptrdiff_t>(sub_off),
                                sl.req.ids.begin() + static_cast<ptrdiff_t>(sub_end));
+        CheckPagedWriteRoom(sl, slice.size());
         device_mutated = true;
         std::vector<float> chunk_logits = crucible::deepseekv41::RunDsv41ForwardTu(
             *model_, slice, sl.dev_state, /*full_logits=*/false, exact_mode, stream_->handle,
@@ -531,6 +695,7 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
         ReleaseConsumedImageSpans(sl, sub_end);
         sub_off = sub_end;
         sl.prefill_cursor = sub_end;
+        if (paged_) CommitPagedPrefill(sl, has_capture && paged_capture, cont.dec_valid, cont.mtp_valid);
         if (has_capture && can_cache) {
           crucible::deepseekv41::Dsv41GpuStateView view(sl.dev_state, stream_->handle);
           Dsv41CaptureFrontier(*cache_, view, sl.req.ids, sl.policy, cap_pt, cont.dec_valid, cont.mtp_valid, exact_mode,
@@ -573,7 +738,19 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
       return SpecStepLocked(ids[0]);
     }
 
-    const size_t B = ids.size();
+    Events pre_events;
+    std::vector<uint64_t> live_ids = ids;
+    if (paged_) {
+      PrepareDecodeSlots(live_ids, pre_events);
+      if (live_ids.empty()) return pre_events;
+      if (live_ids.size() == 1u) {
+        Events evs = SpecStepLocked(live_ids[0], /*already_prepared=*/true);
+        pre_events.insert(pre_events.end(), std::make_move_iterator(evs.begin()), std::make_move_iterator(evs.end()));
+        return pre_events;
+      }
+    }
+
+    const size_t B = live_ids.size();
     const int V = cfg_.geom.vocab_size;
     const int W = std::max(1, cfg_.geom.sliding_window);
     const int blk_cap = std::max(1, cfg_.geom.dspark_block_size);
@@ -585,7 +762,7 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
     std::vector<size_t> draft_fast;
     std::vector<size_t> draft_exact;
     for (size_t b = 0; b < B; ++b) {
-      Slot& sl = FindSlot(ids[b]);
+      Slot& sl = FindSlot(live_ids[b]);
       slot_ptrs[b] = &sl;
       const int rem_tok = sl.req.max_tokens - static_cast<int>(sl.emitted);
       const int kv_used = static_cast<int>(sl.req.ids.size() + sl.emitted) - 1;
@@ -645,6 +822,37 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
       run_propose_group(draft_fast, false);
       run_propose_group(draft_exact, true);
 
+      // Reserve/ensure page capacity for the full speculative batch length (1 + k per slot) BEFORE verify forward.
+      // Expand non-preemptively if headroom permits; at hard ceiling clamp newest slots' drafts to fit available pages.
+      if (paged_ && kv_mgr_) {
+        uint32_t total_spec_pages = 0;
+        uint32_t total_base_pages = 0;
+        for (size_t b = 0; b < B; ++b) {
+          const Slot& sl = *slot_ptrs[b];
+          const size_t vlen = std::max<size_t>(1u, 1u + drafts_per_slot[b].size());
+          total_base_pages += kv_mgr_->PagesNeededToAppend(sl.pool_seq_id, 1);
+          total_spec_pages += kv_mgr_->PagesNeededToAppend(sl.pool_seq_id, vlen);
+        }
+        if (total_spec_pages > total_base_pages) {
+          kv_mgr_->TryExpandForSpeculativePages(total_spec_pages);
+        }
+        const uint64_t avail_now = kv_mgr_->AllocatableAndEvictablePages();
+        uint64_t avail_extra = (avail_now > total_base_pages) ? (avail_now - total_base_pages) : 0u;
+        std::vector<size_t> slot_order(B);
+        for (size_t b = 0; b < B; ++b) slot_order[b] = b;
+        std::sort(slot_order.begin(), slot_order.end(), [&](size_t a, size_t b) {
+          return kv_mgr_->SequenceAdmitOrder(slot_ptrs[a]->pool_seq_id) <
+                 kv_mgr_->SequenceAdmitOrder(slot_ptrs[b]->pool_seq_id);
+        });
+        for (size_t b : slot_order) {
+          auto& ds = drafts_per_slot[b];
+          if (ds.empty()) continue;
+          const int keep =
+              kv_mgr_->ClampSpeculativeDraftsToCapacity(slot_ptrs[b]->pool_seq_id, static_cast<int>(ds.size()), avail_extra);
+          if (keep < static_cast<int>(ds.size())) ds.resize(static_cast<size_t>(keep));
+        }
+      }
+
       // Phase 2: Unified cross-slot batched forward + per-sub-batch verify/rollback/DSpark KV update.
       std::vector<bool> is_spec(B, false);
       std::vector<bool> need_taps(B, false);
@@ -688,6 +896,7 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
             const size_t b = sub[0];
             Slot& sl = *slot_ptrs[b];
             const auto route = Dsv41RouteForPhase(cfg_, sl.req.phases, sl.sampler.Phase());
+            CheckPagedWriteRoom(sl, verify_ids[b].size());
             sub_logits.push_back(crucible::deepseekv41::RunDsv41ForwardTu(
                 *model_, verify_ids[b], sl.dev_state, /*full_logits=*/is_spec[b], exact_mode, stream_->handle, nullptr,
                 /*capture_dspark_taps=*/need_taps[b], is_spec[b] ? &sl.rollback : nullptr, /*compute_logits=*/true,
@@ -701,6 +910,7 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
               Slot& sl = *slot_ptrs[b];
               sub_row_off[i] = off;
               off += static_cast<int>(verify_ids[b].size());
+              CheckPagedWriteRoom(sl, verify_ids[b].size());
               bslots[i].state = &sl.dev_state;
               bslots[i].input_ids = verify_ids[b];
               bslots[i].capture_dspark_taps = need_taps[b];
@@ -731,6 +941,7 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
             for (int r = 0; r <= k_draft; ++r) {
               std::vector<float> row_logits(sub_logits[i].begin() + static_cast<ptrdiff_t>(r) * V,
                                             sub_logits[i].begin() + static_cast<ptrdiff_t>(r + 1) * V);
+              TapLogits(sl.request_id, row_logits);
               const int tok = sl.sampler.Draw(sl.req, row_logits, sl.emitted, sl.grammar.get(), nullptr);
               if (sl.grammar && sl.grammar->DeadEnd()) {
                 dead_end = true;
@@ -783,37 +994,31 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
       run_verify_group(fwd_fast, false);
       run_verify_group(fwd_exact, true);
 
-      // Phase 3: Update host slot state, finalize completed slots, and emit events in exact `ids` order.
+      // Phase 3: Update host slot state, finalize completed slots, commit surviving slots with LIFO preemption,
+      // and emit events in exact `live_ids` order.
       const double step_dt = SteadyNowSeconds() - t0;
-      Events out;
+      Events out = std::move(pre_events);
+      std::vector<std::pair<uint64_t, std::vector<int>>> surviving_commits;
+      surviving_commits.reserve(B);
       for (size_t b = 0; b < B; ++b) {
         Slot& sl = *slot_ptrs[b];
         if (!is_spec[b]) {
-          sl.history.push_back(sl.last_token);
-          sl.cache_key.push_back(sl.last_token);
+          const int prev_tok = sl.last_token;
+          sl.history.push_back(prev_tok);
+          sl.cache_key.push_back(prev_tok);
           sl.decoder_contiguous_rows = std::min(W, sl.decoder_contiguous_rows + 1);
           if (need_taps[b]) sl.mtp_contiguous_rows = std::min(W, sl.mtp_contiguous_rows + 1);
           else sl.mtp_contiguous_rows = 0;
           sl.decode_s += step_dt;
-          Events evs = EmitNextToken(sl);
+          bool survived = false;
+          Events evs = EmitNextToken(sl, std::span<const int>(&prev_tok, 1), &survived);
           out.insert(out.end(), std::make_move_iterator(evs.begin()), std::make_move_iterator(evs.end()));
+          if (survived && paged_) surviving_commits.emplace_back(sl.request_id, std::vector<int>{prev_tok});
           continue;
         }
         if (slot_dead_end[b]) {
-          sl.resident_valid = false;
-          sl.resident_history.clear();
-          sl.resident_cache_key.clear();
-          sl.resident_images.clear();
-          sl.active = false;
-          sl.request_id = 0;
-          sl.pending_logits.clear();
-          sl.grammar.reset();
-          sl.images.clear();
-          sl.staged_images.clear();
-          sl.encoded_spans.clear();
-          sl.encoded_image_flags.clear();
-          sl.full_cache_key.clear();
-          sl.cache_key.clear();
+          ClosePagedSequence(sl, /*capture=*/false);
+          ClearSlotAfterDeactivate(sl);
           out.insert(out.end(), std::make_move_iterator(slot_events[b].begin()),
                      std::make_move_iterator(slot_events[b].end()));
           continue;
@@ -830,13 +1035,18 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
         sl.decode_s += step_dt;
         out.insert(out.end(), std::make_move_iterator(slot_events[b].begin()),
                    std::make_move_iterator(slot_events[b].end()));
+        const auto kept_span = std::span<const int>(verify_ids[b].data(), static_cast<size_t>(keep_steps));
         if (slot_finished[b]) {
-          FinalizeCompletedSlot(sl);
+          if (paged_) CommitAndFinishPagedDecode(sl, kept_span, /*capture=*/true);
+          else FinalizeCompletedSlot(sl);
           out.push_back(MakeDoneEvent(sl, slot_finished_stop[b]));
           sl.active = false;
           sl.grammar.reset();
+        } else if (paged_) {
+          surviving_commits.emplace_back(sl.request_id, std::vector<int>(kept_span.begin(), kept_span.end()));
         }
       }
+      if (paged_) CommitSurvivingPagedTokens(surviving_commits, out);
       return out;
     } catch (...) {
       if (mutated) poisoned_ = true;
@@ -851,7 +1061,7 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
   }
 
  private:
-  Events StepLocked(const std::vector<uint64_t>& ids) {
+  Events StepLocked(const std::vector<uint64_t>& ids, bool already_prepared = false) {
     if (ids.empty()) {
       throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "deepseekv41 step: empty request_ids");
     }
@@ -866,21 +1076,28 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
       }
     }
     Events out;
+    std::vector<uint64_t> live_ids = ids;
+    if (!already_prepared && paged_) {
+      PrepareDecodeSlots(live_ids, out);
+      if (live_ids.empty()) return out;
+    }
     const int W = std::max(1, cfg_.geom.sliding_window);
     bool mutated = false;
     try {
-      if (ids.size() == 1u) {
-        Slot& sl = FindSlot(ids[0]);
+      if (live_ids.size() == 1u) {
+        Slot& sl = FindSlot(live_ids[0]);
         const bool exact_mode = sl.exact_mode;
         const double t0 = SteadyNowSeconds();
         mutated = true;
         const bool use_dspark = dspark_enabled_ && sl.req.spec > 0;
         const auto route = Dsv41RouteForPhase(cfg_, sl.req.phases, sl.sampler.Phase());
+        const int prev_tok = sl.last_token;
+        CheckPagedWriteRoom(sl, 1);
         sl.pending_logits = crucible::deepseekv41::RunDsv41ForwardTu(
-            *model_, {sl.last_token}, sl.dev_state, /*full_logits=*/false, exact_mode, stream_->handle, nullptr,
+            *model_, {prev_tok}, sl.dev_state, /*full_logits=*/false, exact_mode, stream_->handle, nullptr,
             /*capture_dspark_taps=*/use_dspark, nullptr, /*compute_logits=*/true, ScreenHint(sl, exact_mode), 0, route);
-        sl.history.push_back(sl.last_token);
-        sl.cache_key.push_back(sl.last_token);
+        sl.history.push_back(prev_tok);
+        sl.cache_key.push_back(prev_tok);
         sl.decoder_contiguous_rows = std::min(W, sl.decoder_contiguous_rows + 1);
         if (use_dspark) {
           crucible::deepseekv41::RunDsv41UpdateDsparkKvTu(*model_, sl.dev_state, 1, exact_mode, stream_->handle);
@@ -889,19 +1106,29 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
           sl.mtp_contiguous_rows = 0;
         }
         sl.decode_s += (SteadyNowSeconds() - t0);
-        return EmitNextToken(sl);
+        bool survived = false;
+        Events evs = EmitNextToken(sl, std::span<const int>(&prev_tok, 1), &survived);
+        out.insert(out.end(), std::make_move_iterator(evs.begin()), std::make_move_iterator(evs.end()));
+        if (survived && paged_) {
+          std::vector<std::pair<uint64_t, std::vector<int>>> one;
+          one.emplace_back(sl.request_id, std::vector<int>{prev_tok});
+          CommitSurvivingPagedTokens(one, out);
+        }
+        return out;
       }
 
-      const size_t B = ids.size();
+      const size_t B = live_ids.size();
       const int max_sub = std::min(kDsv41MaxServeStreams, std::max(prefill_rows_, 1));
       const double t0 = SteadyNowSeconds();
       std::vector<Slot*> slot_ptrs(B, nullptr);
+      std::vector<int> prev_toks(B, -1);
       std::vector<bool> use_dspark(B, false);
       std::vector<size_t> fast_idx;
       std::vector<size_t> exact_idx;
       for (size_t b = 0; b < B; ++b) {
-        Slot& sl = FindSlot(ids[b]);
+        Slot& sl = FindSlot(live_ids[b]);
         slot_ptrs[b] = &sl;
+        prev_toks[b] = sl.last_token;
         use_dspark[b] = (dspark_enabled_ && sl.req.spec > 0);
         if (sl.exact_mode) exact_idx.push_back(b);
         else fast_idx.push_back(b);
@@ -915,8 +1142,9 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
             const size_t b = group[pos];
             Slot& sl = *slot_ptrs[b];
             const auto route = Dsv41RouteForPhase(cfg_, sl.req.phases, sl.sampler.Phase());
+            CheckPagedWriteRoom(sl, 1);
             sl.pending_logits = crucible::deepseekv41::RunDsv41ForwardTu(
-                *model_, {sl.last_token}, sl.dev_state, /*full_logits=*/false, exact_mode, stream_->handle, nullptr,
+                *model_, {prev_toks[b]}, sl.dev_state, /*full_logits=*/false, exact_mode, stream_->handle, nullptr,
                 /*capture_dspark_taps=*/use_dspark[b], nullptr, /*compute_logits=*/true, ScreenHint(sl, exact_mode), 0,
                 route);
             if (use_dspark[b]) {
@@ -929,8 +1157,9 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
           for (size_t i = 0; i < S; ++i) {
             const size_t b = group[pos + i];
             Slot& sl = *slot_ptrs[b];
+            CheckPagedWriteRoom(sl, 1);
             bslots[i].state = &sl.dev_state;
-            bslots[i].input_ids = {sl.last_token};
+            bslots[i].input_ids = {prev_toks[b]};
             bslots[i].capture_dspark_taps = use_dspark[b];
             bslots[i].moe_route = Dsv41RouteForPhase(cfg_, sl.req.phases, sl.sampler.Phase());
             batch_hint = CombineHeadScreenHint(batch_hint, ScreenHint(sl, exact_mode));
@@ -955,17 +1184,22 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
       run_step_group(exact_idx, true);
 
       const double step_dt = SteadyNowSeconds() - t0;
+      std::vector<std::pair<uint64_t, std::vector<int>>> surviving_commits;
+      surviving_commits.reserve(B);
       for (size_t b = 0; b < B; ++b) {
         Slot& sl = *slot_ptrs[b];
-        sl.history.push_back(sl.last_token);
-        sl.cache_key.push_back(sl.last_token);
+        sl.history.push_back(prev_toks[b]);
+        sl.cache_key.push_back(prev_toks[b]);
         sl.decoder_contiguous_rows = std::min(W, sl.decoder_contiguous_rows + 1);
         if (use_dspark[b]) sl.mtp_contiguous_rows = std::min(W, sl.mtp_contiguous_rows + 1);
         else sl.mtp_contiguous_rows = 0;
         sl.decode_s += step_dt;
-        Events evs = EmitNextToken(sl);
+        bool survived = false;
+        Events evs = EmitNextToken(sl, std::span<const int>(&prev_toks[b], 1), &survived);
         out.insert(out.end(), std::make_move_iterator(evs.begin()), std::make_move_iterator(evs.end()));
+        if (survived && paged_) surviving_commits.emplace_back(sl.request_id, std::vector<int>{prev_toks[b]});
       }
+      if (paged_) CommitSurvivingPagedTokens(surviving_commits, out);
     } catch (...) {
       if (mutated) poisoned_ = true;
       throw;
@@ -973,17 +1207,25 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
     return out;
   }
 
-  Events SpecStepLocked(uint64_t id) {
+  Events SpecStepLocked(uint64_t id, bool already_prepared = false) {
     Slot& sl = FindSlot(id);
     if (sl.prefill_cursor != sl.req.ids.size()) {
       throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "deepseekv41 spec_step: request not prefilled");
+    }
+    Events pre_events;
+    if (!already_prepared && paged_) {
+      std::vector<uint64_t> live_ids = {id};
+      PrepareDecodeSlots(live_ids, pre_events);
+      if (live_ids.empty()) return pre_events;
     }
     const int rem_tok = sl.req.max_tokens - static_cast<int>(sl.emitted);
     const int kv_used = static_cast<int>(sl.req.ids.size() + sl.emitted) - 1;
     const int rem_ctx = sl.capacity - kv_used;
     const int rem = std::min(rem_tok, rem_ctx);
     if (!dspark_enabled_ || sl.req.spec <= 0 || rem <= 1) {
-      return StepLocked({id});
+      Events evs = StepLocked({id}, /*already_prepared=*/true);
+      pre_events.insert(pre_events.end(), std::make_move_iterator(evs.begin()), std::make_move_iterator(evs.end()));
+      return pre_events;
     }
 
     const double t0 = SteadyNowSeconds();
@@ -1006,9 +1248,21 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
     std::vector<int> no_buckets;
     sl.req.phases.LimitDrafts(drafts, sl.sampler.Phase(), cfg_.geom.num_experts_per_tok, no_buckets);
     if (sl.grammar) crucible::CutDrafts(*sl.grammar, drafts);
+    if (paged_ && kv_mgr_ && !drafts.empty()) {
+      const uint32_t base_need = kv_mgr_->PagesNeededToAppend(sl.pool_seq_id, 1);
+      const uint32_t spec_need = kv_mgr_->PagesNeededToAppend(sl.pool_seq_id, 1u + drafts.size());
+      if (spec_need > base_need) kv_mgr_->TryExpandForSpeculativePages(spec_need);
+      const uint64_t avail_now = kv_mgr_->AllocatableAndEvictablePages();
+      uint64_t avail_extra = (avail_now > base_need) ? (avail_now - base_need) : 0u;
+      const int keep =
+          kv_mgr_->ClampSpeculativeDraftsToCapacity(sl.pool_seq_id, static_cast<int>(drafts.size()), avail_extra);
+      if (keep < static_cast<int>(drafts.size())) drafts.resize(static_cast<size_t>(keep));
+    }
     k_draft = static_cast<int>(drafts.size());
     if (k_draft <= 0) {
-      return StepLocked({id});
+      Events evs = StepLocked({id}, /*already_prepared=*/true);
+      pre_events.insert(pre_events.end(), std::make_move_iterator(evs.begin()), std::make_move_iterator(evs.end()));
+      return pre_events;
     }
 
     std::vector<int> verify_ids;
@@ -1020,13 +1274,14 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
     try {
       mutated = true;
       const auto route = Dsv41RouteForPhase(cfg_, sl.req.phases, sl.sampler.Phase());
+      CheckPagedWriteRoom(sl, verify_ids.size());
       const std::vector<float> all_logits = crucible::deepseekv41::RunDsv41ForwardTu(
           *model_, verify_ids, sl.dev_state, /*full_logits=*/true, exact_mode, stream_->handle, nullptr,
           /*capture_dspark_taps=*/true, &sl.rollback, true, ScreenHint(sl, exact_mode), 0, route);
 
       const int V = cfg_.geom.vocab_size;
       const int W = std::max(1, cfg_.geom.sliding_window);
-      Events out;
+      Events out = std::move(pre_events);
       int accepted = 0;
       int keep_steps = 1;
       bool finished = false;
@@ -1035,6 +1290,7 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
       for (int i = 0; i <= k_draft; ++i) {
         std::vector<float> row_logits(all_logits.begin() + static_cast<ptrdiff_t>(i) * V,
                                       all_logits.begin() + static_cast<ptrdiff_t>(i + 1) * V);
+        TapLogits(sl.request_id, row_logits);
         const int tok = sl.sampler.Draw(sl.req, row_logits, sl.emitted, sl.grammar.get(), nullptr);
         if (sl.grammar && sl.grammar->DeadEnd()) {
           dead_end = true;
@@ -1074,20 +1330,8 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
       crucible::deepseekv41::RunDsv41RestoreVerifyStepTu(*model_, sl.dev_state, sl.rollback, keep_steps,
                                                          stream_->handle);
       if (dead_end) {
-        sl.resident_valid = false;
-        sl.resident_history.clear();
-        sl.resident_cache_key.clear();
-        sl.resident_images.clear();
-        sl.active = false;
-        sl.request_id = 0;
-        sl.pending_logits.clear();
-        sl.grammar.reset();
-        sl.images.clear();
-        sl.staged_images.clear();
-        sl.encoded_spans.clear();
-        sl.encoded_image_flags.clear();
-        sl.full_cache_key.clear();
-        sl.cache_key.clear();
+        ClosePagedSequence(sl, /*capture=*/false);
+        ClearSlotAfterDeactivate(sl);
         return out;
       }
       // Always update DSpark KV for kept rows, including on the final turn, so end-of-turn snapshots stay coherent.
@@ -1101,11 +1345,17 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
       sl.draft_accepted += accepted;
       ++sl.draft_steps;
       sl.decode_s += (SteadyNowSeconds() - t0);
+      const auto kept_span = std::span<const int>(verify_ids.data(), static_cast<size_t>(keep_steps));
       if (finished) {
-        FinalizeCompletedSlot(sl);
+        if (paged_) CommitAndFinishPagedDecode(sl, kept_span, /*capture=*/true);
+        else FinalizeCompletedSlot(sl);
         out.push_back(MakeDoneEvent(sl, finished_stop));
         sl.active = false;
         sl.grammar.reset();
+      } else if (paged_) {
+        std::vector<std::pair<uint64_t, std::vector<int>>> one;
+        one.emplace_back(sl.request_id, std::vector<int>(kept_span.begin(), kept_span.end()));
+        CommitSurvivingPagedTokens(one, out);
       }
       return out;
     } catch (...) {
@@ -1132,7 +1382,14 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
     std::lock_guard<std::mutex> model_lk(*model_mu_);
     for (Slot& sl : slots_) {
       if (sl.active && sl.request_id == id) {
-        if (!poisoned_ && sl.prefill_cursor == sl.req.ids.size() && sl.req.cache_control != "bypass" &&
+        if (paged_) {
+          // A closed request keeps its written pages; a complete prefill also leaves a turn checkpoint.
+          try {
+            ClosePagedSequence(sl, /*capture=*/!poisoned_ && sl.prefill_cursor == sl.req.ids.size());
+          } catch (...) {
+            poisoned_ = true;
+          }
+        } else if (!poisoned_ && sl.prefill_cursor == sl.req.ids.size() && sl.req.cache_control != "bypass" &&
             sl.dev_state.pending_decoder_begin == 0) {
           try {
             FinalizeCompletedSlot(sl);
@@ -1164,7 +1421,265 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
     }
   }
 
+  bool UsesUnifiedKv() const noexcept override { return paged_; }
+
+  void TickMaintenance() override {
+    std::lock_guard<std::mutex> model_lk(*model_mu_);
+    if (!kv_mgr_ || poisoned_) return;
+    try {
+      kv_mgr_->TickMaintenance();
+    } catch (...) {
+      poisoned_ = true;
+      throw;
+    }
+  }
+
+  std::string KvPoolStatusJson() override {
+    std::lock_guard<std::mutex> model_lk(*model_mu_);
+    if (!kv_mgr_ || poisoned_) return {};
+    const double now_s = SteadyNowSeconds();
+    std::vector<Dsv41SessionTelemetryItem> items;
+    for (const Slot& sl : slots_) {
+      if (!sl.active || !sl.pool_open) continue;
+      Dsv41SessionTelemetryItem item;
+      item.request_id = sl.request_id;
+      item.pool_seq_id = sl.pool_seq_id;
+      item.state = sl.prefill_cursor < sl.req.ids.size() ? "prefill" : "decode";
+      item.prompt_tokens = sl.req.ids.size();
+      item.generated_tokens = sl.emitted;
+      item.age_s = std::max(0.0, now_s - sl.open_time_s);
+      items.push_back(item);
+    }
+    return kv_mgr_->StatusJson("deepseek-v4.1-flash", items, items.size());
+  }
+
  private:
+  static constexpr auto kPagedTier = crucible::deepseekv41::KvPrecisionTier::kNativeFp4Fp8;
+
+  // Fast and exact numerics produce different rows, so their pages and checkpoints never mix.
+  static std::string_view PagedPolicyKey(bool exact_mode) noexcept { return exact_mode ? "exact" : "fast"; }
+
+  int SlotIndex(const Slot& sl) const noexcept { return static_cast<int>(&sl - slots_.data()); }
+
+  // A forward pass of rows tokens writes rows [pos, pos + rows). Rows past the bound pages land in the slot's
+  // single overflow page, so they must end inside it; otherwise they would wrap onto earlier overflow rows.
+  void CheckPagedWriteRoom(const Slot& sl, size_t rows) const {
+    if (!paged_ || !sl.pool_open) return;
+    const size_t bound = kv_mgr_->PageSpan(sl.pool_seq_id).size();
+    if (static_cast<size_t>(std::max(0, sl.dev_state.pos)) + rows > (bound + 1) * kKvPageTokens) {
+      throw std::logic_error("deepseekv41 paged session: forward pass would write past the slot overflow page");
+    }
+  }
+
+  Dsv41CheckpointState PagedCheckpointState(const Slot& sl, bool dec_valid, bool mtp_valid, int think_top_k) const {
+    Dsv41CheckpointState st;
+    st.tokens = sl.cache_key.size();
+    st.written_tokens = static_cast<size_t>(std::max(0, sl.dev_state.pos));
+    st.pos = sl.dev_state.pos;
+    st.pending_decoder_begin = sl.dev_state.pending_decoder_begin;
+    st.mtp_pos = sl.dev_state.mtp_pos;
+    st.decoder_window_valid = dec_valid && sl.dev_state.decoder_window_valid;
+    st.mtp_window_valid = mtp_valid;
+    st.think_moe_top_k = think_top_k;
+    return st;
+  }
+
+  void CapturePagedCheckpoint(Slot& sl, bool dec_valid, bool mtp_valid, int think_top_k) {
+    const double t0 = SteadyNowSeconds();
+    (void)kv_mgr_->CaptureCheckpoint(SlotIndex(sl), sl.pool_seq_id, sl.pool_tenant, sl.cache_key, sl.images,
+                                     PagedCheckpointState(sl, dec_valid, mtp_valid, think_top_k),
+                                     sl.req.cache_control == "refresh");
+    sl.capture_s += std::max(0.0, SteadyNowSeconds() - t0);
+  }
+
+  // After a prefill sub-chunk: the device holds rows for every token below pos. Completed pages may become
+  // shared prefix pages, and a capture point stores an O(1) turn checkpoint when the state is coherent.
+  void CommitPagedPrefill(Slot& sl, bool capture, bool dec_valid, bool mtp_valid) {
+    if (!sl.pool_open) return;
+    const size_t pos = static_cast<size_t>(std::max(0, sl.dev_state.pos));
+    kv_mgr_->MarkWrittenTokens(sl.pool_seq_id, pos);
+    if (sl.req.cache_control == "bypass") return;
+    kv_mgr_->CanonicalizeCompletedBlocks(SlotIndex(sl), sl.pool_seq_id, pos / kKvPageTokens);
+    if (capture) CapturePagedCheckpoint(sl, dec_valid, mtp_valid, /*think_top_k=*/0);
+  }
+
+  void ClearSlotAfterDeactivate(Slot& sl) noexcept {
+    sl.resident_valid = false;
+    sl.resident_history.clear();
+    sl.resident_cache_key.clear();
+    sl.resident_images.clear();
+    sl.active = false;
+    sl.request_id = 0;
+    sl.pool_open = false;
+    sl.pool_seq_id = 0;
+    sl.pool_limited = false;
+    sl.pending_logits.clear();
+    sl.grammar.reset();
+    sl.images.clear();
+    sl.staged_images.clear();
+    sl.encoded_spans.clear();
+    sl.encoded_image_flags.clear();
+    sl.full_cache_key.clear();
+    sl.cache_key.clear();
+  }
+
+  Slot* FindActiveSlotPtr(uint64_t id) noexcept {
+    for (Slot& sl : slots_) {
+      if (sl.active && sl.request_id == id) return &sl;
+    }
+    return nullptr;
+  }
+
+  void PauseVictimBySeq(uint64_t victim_seq_id, Events& out) {
+    Slot* victim = nullptr;
+    for (Slot& sl : slots_) {
+      if (sl.active && sl.pool_open && sl.pool_seq_id == victim_seq_id) {
+        victim = &sl;
+        break;
+      }
+    }
+    if (!victim) return;
+    Slot& sl = *victim;
+    const uint64_t req_id = sl.request_id;
+    const uint64_t gen = sl.generation;
+    const int idx = SlotIndex(sl);
+    const bool keep = sl.req.cache_control != "bypass" && !poisoned_;
+    if (keep && !sl.pool_limited) {
+      const int pos = sl.dev_state.pos;
+      const int W = std::max(1, cfg_.geom.sliding_window);
+      // Only capture a checkpoint when GPU state and KvPagePool are synchronized (never mid-overflow-commit)
+      // and at least one token was computed beyond the restored prefix.
+      if (pos > 0 && sl.dev_state.pending_decoder_begin == 0 && sl.history.size() == static_cast<size_t>(pos) &&
+          sl.cache_key.size() == static_cast<size_t>(pos) &&
+          kv_mgr_->SequencePoolTokenCount(sl.pool_seq_id) == static_cast<size_t>(pos)) {
+        const bool dec_ok = sl.dev_state.decoder_window_valid && sl.decoder_contiguous_rows >= std::min(pos, W);
+        const bool mtp_ok = dec_ok && dspark_enabled_ && sl.req.spec > 0 &&
+                            sl.mtp_contiguous_rows >= std::min(pos, W) && sl.dev_state.mtp_pos == pos;
+        const size_t canon_blocks =
+            Dsv41CloseCanonicalizeBlocks(static_cast<size_t>(pos), sl.req.ids.size(), sl.req.phases.think_moe_top_k);
+        kv_mgr_->CanonicalizeCompletedBlocks(idx, sl.pool_seq_id, canon_blocks);
+        if (static_cast<size_t>(pos) > sl.cached_tokens) {
+          CapturePagedCheckpoint(sl, dec_ok, mtp_ok, sl.req.phases.think_moe_top_k);
+        }
+      }
+    }
+    sl.pool_open = false;
+    kv_mgr_->PauseSequence(idx, sl.pool_seq_id, keep);
+    ClearSlotAfterDeactivate(sl);
+    Event pev;
+    pev.kind = kEventPaused;
+    pev.request_id = req_id;
+    pev.slot_generation = gen;
+    pev.message = "kv_pool_lifo";
+    out.push_back(std::move(pev));
+  }
+
+  void PrepareDecodeSlots(std::vector<uint64_t>& live_ids, Events& out) {
+    if (!paged_ || !kv_mgr_ || live_ids.empty()) return;
+    std::vector<uint64_t> ordered = live_ids;
+    std::sort(ordered.begin(), ordered.end(), [&](uint64_t a, uint64_t b) {
+      return kv_mgr_->SequenceAdmitOrder(FindSlot(a).pool_seq_id) <
+             kv_mgr_->SequenceAdmitOrder(FindSlot(b).pool_seq_id);
+    });
+    uint32_t reserved_pages = 0;
+    for (uint64_t id : ordered) {
+      Slot* sl = FindActiveSlotPtr(id);
+      if (!sl || !sl->pool_open) continue;
+      const uint32_t need_here = kv_mgr_->PagesNeededToAppend(sl->pool_seq_id, 1);
+      const auto outcome = kv_mgr_->EnsureCapacityForStep(
+          sl->pool_seq_id, 1, /*allow_preempt=*/true,
+          [&](uint64_t victim_seq) { PauseVictimBySeq(victim_seq, out); }, reserved_pages);
+      if (outcome == Dsv41PagedKvManager::CommitOutcome::Ok) {
+        reserved_pages += need_here;
+      }
+      // Never emit a zero-token done on SingleSessionCeiling here (batch-v1 requires a token before done):
+      // the sole surviving sequence runs 1-token forward into its private overflow page, emits its token,
+      // and CommitSurvivingPagedTokens then emits done (pool_limit: true).
+    }
+    live_ids.erase(std::remove_if(live_ids.begin(), live_ids.end(),
+                                  [&](uint64_t id) { return FindActiveSlotPtr(id) == nullptr; }),
+                   live_ids.end());
+  }
+
+  void CommitAndFinishPagedDecode(Slot& sl, std::span<const int> tokens, bool capture) {
+    bool commit_ok = true;
+    if (paged_ && sl.pool_open && !tokens.empty() && sl.req.cache_control != "bypass") {
+      const bool can_canon = Dsv41CanCanonicalizeDecode(sl.req.cache_control, sl.req.phases.think_moe_top_k);
+      const auto outcome = kv_mgr_->CommitDecodeTokens(SlotIndex(sl), sl.pool_seq_id, tokens, can_canon,
+                                                       /*allow_preempt=*/false, [](uint64_t) {});
+      commit_ok = (outcome == Dsv41PagedKvManager::CommitOutcome::Ok);
+      if (commit_ok) kv_mgr_->MarkWrittenTokens(sl.pool_seq_id, static_cast<size_t>(std::max(0, sl.dev_state.pos)));
+    }
+    sl.staged_images.clear();
+    sl.encoded_spans.clear();
+    sl.encoded_image_flags.clear();
+    ClosePagedSequence(sl, capture && commit_ok);
+    sl.resident_valid = false;
+    sl.images.clear();
+  }
+
+  // Commits tokens whose rows the last forward pass wrote (rows past the bound pages sit in the slot overflow
+  // page until this call moves them). Commits in ascending admit order with live LIFO preemption so older
+  // sequences finish cleanly; at a single-session hard ceiling the surviving request ends with pool_limit.
+  void CommitSurvivingPagedTokens(const std::vector<std::pair<uint64_t, std::vector<int>>>& commits, Events& out) {
+    if (!paged_ || !kv_mgr_ || commits.empty()) return;
+    std::vector<size_t> order(commits.size());
+    for (size_t i = 0; i < commits.size(); ++i) order[i] = i;
+    std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+      const Slot* sa = FindActiveSlotPtr(commits[a].first);
+      const Slot* sb = FindActiveSlotPtr(commits[b].first);
+      const uint64_t oa = (sa && sa->pool_open) ? kv_mgr_->SequenceAdmitOrder(sa->pool_seq_id) : UINT64_MAX;
+      const uint64_t ob = (sb && sb->pool_open) ? kv_mgr_->SequenceAdmitOrder(sb->pool_seq_id) : UINT64_MAX;
+      return oa < ob;
+    });
+    for (size_t idx : order) {
+      const uint64_t req_id = commits[idx].first;
+      const auto& tokens = commits[idx].second;
+      Slot* sl = FindActiveSlotPtr(req_id);
+      if (!sl || !sl->pool_open || sl->pool_limited || tokens.empty()) continue;
+      const bool can_canon = Dsv41CanCanonicalizeDecode(sl->req.cache_control, sl->req.phases.think_moe_top_k);
+      const auto outcome = kv_mgr_->CommitDecodeTokens(
+          SlotIndex(*sl), sl->pool_seq_id, tokens, can_canon, /*allow_preempt=*/true,
+          [&](uint64_t victim_seq) { PauseVictimBySeq(victim_seq, out); });
+      if (outcome == Dsv41PagedKvManager::CommitOutcome::Ok) {
+        kv_mgr_->MarkWrittenTokens(sl->pool_seq_id, static_cast<size_t>(std::max(0, sl->dev_state.pos)));
+      } else if (outcome == Dsv41PagedKvManager::CommitOutcome::SingleSessionCeiling) {
+        Slot* cur = FindActiveSlotPtr(req_id);
+        if (cur) {
+          cur->pool_limited = true;
+          FinalizeCompletedSlot(*cur);
+          out.push_back(MakeDoneEvent(*cur, /*stopped=*/false));
+          ClearSlotAfterDeactivate(*cur);
+        }
+      }
+    }
+  }
+
+  // Ends the pool sequence of a slot. With capture, a coherent end of turn stores a turn checkpoint first, so
+  // the next turn of the conversation restores it. Pages stay cached unless the request bypassed the cache.
+  void ClosePagedSequence(Slot& sl, bool capture) {
+    if (!paged_ || !sl.pool_open) return;
+    sl.pool_open = false;
+    const int idx = SlotIndex(sl);
+    const bool keep = sl.req.cache_control != "bypass" && !poisoned_;
+    if (capture && keep && !sl.pool_limited) {
+      const int pos = sl.dev_state.pos;
+      const int W = std::max(1, cfg_.geom.sliding_window);
+      if (pos > 0 && sl.dev_state.pending_decoder_begin == 0 && sl.history.size() == static_cast<size_t>(pos) &&
+          sl.cache_key.size() == static_cast<size_t>(pos) &&
+          kv_mgr_->SequencePoolTokenCount(sl.pool_seq_id) == static_cast<size_t>(pos)) {
+        const bool dec_ok = sl.dev_state.decoder_window_valid && sl.decoder_contiguous_rows >= std::min(pos, W);
+        const bool mtp_ok = dec_ok && dspark_enabled_ && sl.req.spec > 0 &&
+                            sl.mtp_contiguous_rows >= std::min(pos, W) && sl.dev_state.mtp_pos == pos;
+        const size_t canon_blocks =
+            Dsv41CloseCanonicalizeBlocks(static_cast<size_t>(pos), sl.req.ids.size(), sl.req.phases.think_moe_top_k);
+        kv_mgr_->CanonicalizeCompletedBlocks(idx, sl.pool_seq_id, canon_blocks);
+        CapturePagedCheckpoint(sl, dec_ok, mtp_ok, sl.req.phases.think_moe_top_k);
+      }
+    }
+    kv_mgr_->ReleaseSequence(idx, sl.pool_seq_id, keep);
+  }
+
   void EnsureChunkImagesEncoded(Slot& sl, size_t sub_off, size_t sub_end, bool exact_mode, bool& device_mutated) {
     for (size_t i = 0; i < sl.images.size(); ++i) {
       const auto& img = sl.images[i];
@@ -1205,6 +1720,12 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
     sl.staged_images.clear();
     sl.encoded_spans.clear();
     sl.encoded_image_flags.clear();
+    if (paged_) {
+      ClosePagedSequence(sl, /*capture=*/true);
+      sl.resident_valid = false;
+      sl.images.clear();
+      return;
+    }
     // Routed thinking turns may cross </think> and switch expert widths mid-generation, so never save generated tails.
     if (!cache_ || cache_->Budget() == 0 || sl.req.cache_control == "bypass" ||
         sl.req.phases.think_moe_top_k > 0) {
@@ -1260,38 +1781,29 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
     throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "deepseekv41 gpu session: unknown request_id");
   }
 
-  Events EmitNextToken(Slot& sl) {
+  Events EmitNextToken(Slot& sl, std::span<const int> decode_tokens = {}, bool* survived_out = nullptr) {
     Events out;
+    if (survived_out) *survived_out = false;
     if (sl.req.max_tokens <= 0) {
-      FinalizeCompletedSlot(sl);
+      if (paged_ && !decode_tokens.empty()) CommitAndFinishPagedDecode(sl, decode_tokens, /*capture=*/true);
+      else FinalizeCompletedSlot(sl);
       out.push_back(MakeDoneEvent(sl, /*stopped=*/false));
       sl.active = false;
       sl.grammar.reset();
       return out;
     }
     std::vector<crucible::TokenLogprob> logprobs;
+    TapLogits(sl.request_id, sl.pending_logits);
     const int tok = sl.sampler.Draw(sl.req, sl.pending_logits, sl.emitted, sl.grammar.get(), &logprobs);
     if (sl.grammar && sl.grammar->DeadEnd()) {
-      sl.resident_valid = false;
-      sl.resident_history.clear();
-      sl.resident_cache_key.clear();
-      sl.resident_images.clear();
+      ClosePagedSequence(sl, /*capture=*/false);
       Event err;
       err.kind = CRUCIBLE_EVENT_ERROR;
       err.request_id = sl.request_id;
       err.slot_generation = sl.generation;
       err.message = crucible::kConstraintDeadEndMessage;
       out.push_back(std::move(err));
-      sl.active = false;
-      sl.request_id = 0;
-      sl.pending_logits.clear();
-      sl.grammar.reset();
-      sl.images.clear();
-      sl.staged_images.clear();
-      sl.encoded_spans.clear();
-      sl.encoded_image_flags.clear();
-      sl.full_cache_key.clear();
-      sl.cache_key.clear();
+      ClearSlotAfterDeactivate(sl);
       return out;
     }
     Event tok_ev = CommitTarget(sl, tok);
@@ -1303,12 +1815,15 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
         (std::find(sl.req.stop_ids.begin(), sl.req.stop_ids.end(), tok) != sl.req.stop_ids.end()) ||
         (sl.grammar && sl.grammar->Terminated());
     const bool hit_limit = (static_cast<int>(sl.emitted) >= sl.req.max_tokens) ||
-                           (static_cast<int>(sl.req.ids.size() + sl.emitted) - 1 >= sl.capacity);
+                           (static_cast<int>(sl.req.ids.size() + sl.emitted) - 1 >= sl.capacity) || sl.pool_limited;
     if (is_stop || hit_limit) {
-      FinalizeCompletedSlot(sl);
+      if (paged_ && !decode_tokens.empty()) CommitAndFinishPagedDecode(sl, decode_tokens, /*capture=*/true);
+      else FinalizeCompletedSlot(sl);
       out.push_back(MakeDoneEvent(sl, is_stop));
       sl.active = false;
       sl.grammar.reset();
+    } else if (survived_out) {
+      *survived_out = true;
     }
     return out;
   }
@@ -1325,7 +1840,8 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
     ev.slot_context = sl.capacity;
     ev.prefill_seconds = sl.prefill_s;
     ev.decode_seconds = sl.decode_s;
-    ev.cache_bytes = cache_ ? cache_->Bytes() : 0u;
+    ev.cache_bytes = kv_mgr_ ? kv_mgr_->CachedBytes() : (cache_ ? cache_->Bytes() : 0u);
+    ev.pool_limit = sl.pool_limited && !stopped;
     ev.restore_seconds = sl.restore_s;
     ev.capture_seconds = sl.capture_s;
     ev.has_draft = sl.has_draft;
@@ -1358,6 +1874,12 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
   uint64_t next_gen_ = 0;
   uint64_t slot_tick_ = 0;
   uint64_t vision_images_encoded_ = 0;
+  // Unified paged KV pool (paged sessions only). Destroyed first: the manager uses the storage, which uses the slab.
+  bool paged_ = false;
+  uint64_t next_pool_seq_id_ = 0;
+  std::unique_ptr<crucible::deepseekv41::Dsv41UnifiedKvSlab> slab_;
+  std::unique_ptr<Dsv41GpuPagedStorage> storage_;
+  std::unique_ptr<Dsv41PagedKvManager> kv_mgr_;
 };
 
 class DeepseekV41GpuEngine final : public EngineBackend {
@@ -1394,7 +1916,9 @@ class DeepseekV41GpuEngine final : public EngineBackend {
     info_.hidden = cfg_.geom.hidden_size;
     info_.fake = false;
     enable_dspark_ = (config.mtp_window != 0 && cfg_.geom.num_nextn_predict_layers > 0);
+    expert_cache_bytes_ = config.dsv41_expert_cache_mib * 1024ull * 1024ull;
 
+    checkpoint_ = config.checkpoint;
     const std::filesystem::path root(config.checkpoint);
     if (config.dsv41_expert_cache_mib > 0 &&
         !std::filesystem::exists(root / "model.safetensors.index.json")) {
@@ -1451,9 +1975,15 @@ class DeepseekV41GpuEngine final : public EngineBackend {
 
   std::unique_ptr<SessionBackend> CreateSession(const SessionConfig& config) override {
     if (gpu_weights_ && gpu_model_ && shared_stream_) {
+      // Spilled pages are valid only for the same checkpoint, geometry, DSpark layout, and Engram token map.
+      const std::string spill_identity =
+          "deepseekv41-kv-v1|ckpt=" + checkpoint_ + "|layers=" + std::to_string(cfg_.geom.num_hidden_layers) +
+          "|mtp=" + (enable_dspark_ ? "1" : "0") +
+          "|engram=" + std::to_string(HashDsv41EngramTokenMap(gpu_weights_->engram_token_map));
       return std::make_unique<DeepseekV41GpuSession>(cfg_, gpu_weights_, gpu_model_, vision_weights_, vision_ws_,
                                                      model_mu_, shared_stream_, info_.context, info_.prefill_rows,
-                                                     enable_dspark_, config, constraints_);
+                                                     enable_dspark_, config, constraints_, spill_identity,
+                                                     expert_cache_bytes_);
     }
     return std::make_unique<DeepseekV41HostSession>(cfg_, nullptr, nullptr, info_.context, config, info_.prefill_rows,
                                                     constraints_);
@@ -1469,7 +1999,9 @@ class DeepseekV41GpuEngine final : public EngineBackend {
   std::shared_ptr<Dsv41HipStream> shared_stream_;
   std::shared_ptr<Dsv41ConstraintBundle> constraints_;
   bool enable_dspark_ = false;
+  uint64_t expert_cache_bytes_ = 0;
   EngineInfo info_;
+  std::string checkpoint_;
 };
 
 }  // namespace
