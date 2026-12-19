@@ -13,7 +13,7 @@ struct CacheRows {
   const CacheRow* batch;
   __device__ CacheRow Row(int r) const {
     if (batch) return batch[r];
-    return {first.kv,first.pages,first.pos+r};
+    return {first.kv,first.pages,first.page_ids,first.pos+r};
   }
 };
 
@@ -71,7 +71,7 @@ inline void DecodeAttention(AttentionScratch* a,CacheRows cache,const float* q,c
     AttentionView view{cache.batch,context};
     mqa<Row,false><<<grid,512>>>(q,nullptr,nullptr,out,nullptr,view,context,splits,partials);
   } else {
-    k::DsaBatch batch{rows,context,cache.first.pos};
+    k::DsaBatch batch{rows,context,cache.first.pos,cache.first.page_ids};
     mqa<Row,false><<<grid,512>>>(q,static_cast<const Row*>(cache.first.kv),ids,out,nullptr,
                                  batch,context,splits,partials);
   }

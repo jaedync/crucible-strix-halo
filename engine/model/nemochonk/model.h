@@ -17,7 +17,7 @@ inline bool ExtendDraft(int step, float minimum_lead) {
 // At large widths the routed weight traffic from rejected tokens costs
 // more than a serial step. Use the active batch, not the configured slots.
 inline bool UseBatchDraft(int active, bool exact) {
-  return exact || active<6;
+  return (exact && active<=8) || active<6;
 }
 
 // With several streams, a rejected row also costs routed expert reads.
@@ -31,7 +31,7 @@ inline DraftAction PlanDraft(int step, float lead) {
 
 inline constexpr int kLookupRows=8;
 static_assert(TreeRows(kTreeDepth)<=kLookupRows);
-inline constexpr int kPackedRows=kMaxSlots*4;
+inline constexpr int kPackedRows=32;
 
 struct DecodeRow {
   int slot, token, pos, depth;
@@ -113,5 +113,21 @@ class Model {
   virtual void Commit(std::span<const int> tokens, int pos, bool mtp) = 0;
   virtual std::span<const float> Logits(int row) = 0;
   virtual std::span<const int> Greedy() const { return {}; }
+  // Unified dynamic paged KV pool hooks (implemented by Network; no-op for unit-test fakes).
+  virtual bool SupportsPagedKv() const { return false; }
+  virtual std::string SpillIdentityKey(bool draft) const {
+    return std::string("nemochonk-kv-v2|draft=") + (draft ? "1" : "0");
+  }
+  virtual uint32_t ConfigureKvPool(uint32_t /*requested_pages*/, int /*slots*/, bool /*resume*/) { return 0; }
+  virtual void BindSlotPages(int /*slot*/, std::span<const int32_t> /*page_ids*/) {}
+  virtual void CopyPageRows(int32_t /*dst_page*/, int /*dst_slot*/, int32_t /*src_page*/, int /*src_slot*/,
+                            int /*count*/, bool /*include_draft*/) {}
+  virtual void CopyOverflowToPage(int /*slot*/, int32_t /*dst_page*/, int /*count*/, bool /*include_draft*/) {}
+  virtual void ExtractGdpCheckpoint(int /*slot*/, uint8_t* /*dst_host*/) {}
+  virtual void RestoreGdpCheckpoint(int /*slot*/, const uint8_t* /*src_host*/) {}
+  virtual void ExtractKvPage(int32_t /*page_id*/, uint8_t* /*dst_host*/) {}
+  virtual void RestoreKvPage(int32_t /*page_id*/, const uint8_t* /*src_host*/) {}
+  virtual void TransferPartialTail(int /*slot*/, int /*page_idx*/, int /*rem_tokens*/, uint8_t* /*host*/,
+                                   bool /*restore*/, bool /*mtp*/) {}
 };
 }  // namespace crucible::nemochonk

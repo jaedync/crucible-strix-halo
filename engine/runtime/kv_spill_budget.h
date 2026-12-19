@@ -116,10 +116,66 @@ class SpillBudget {
 
     const uint64_t ticket_id = next_ticket_id_++;
     const uint64_t recorded_day = current_day_id_;
-    active_tickets_.emplace(ticket_id, ActiveTicket{bytes, recorded_day});
+    active_tickets_.emplace(ticket_id, ActiveTicket{bytes, recorded_day, /*counts_as_page=*/true});
 
     tokens_ = std::max(0.0, tokens_ - need);
     ++pending_pages_;
+    pending_bytes_ += bytes;
+    day_reserved_bytes_ += bytes;
+    ++stats_.enqueued;
+
+    ticket_out.ticket_id = ticket_id;
+    ticket_out.budget_id = budget_id_;
+    ticket_out.bytes = bytes;
+    ticket_out.day_id = recorded_day;
+    ticket_out.active = true;
+    return SpillDecision::Enqueue;
+  }
+
+  // Seeds persisted daily write bytes from the state-dir write ledger on startup.
+  void RestoreDailyWrittenBytes(uint64_t day_id, uint64_t written_bytes) noexcept {
+    RollDay(day_id);
+    if (has_day_ && day_id == current_day_id_ && written_bytes > day_written_bytes_) {
+      day_written_bytes_ = written_bytes;
+    }
+  }
+
+  // Reserves spill budget (thermal, daily wear cap, pending byte cap, rate bucket) for an
+  // auxiliary async write (e.g. an O(1) GDP checkpoint) without changing pending_pages_.
+  SpillDecision TryReserveAuxiliaryWrite(uint64_t bytes, double now_s, uint64_t day_id, double nvme_temp_c,
+                                         SpillTicket& ticket_out) {
+    ticket_out = {};
+    AdvanceClock(now_s);
+    RollDay(day_id);
+
+    if (bytes == 0) {
+      ++stats_.drop_write_cap;
+      return SpillDecision::DropWriteCap;
+    }
+    if (config_.thermal_gate_enabled && (!std::isfinite(nvme_temp_c) || !(nvme_temp_c < config_.max_nvme_temp_c))) {
+      ++stats_.drop_thermal;
+      return SpillDecision::DropThermal;
+    }
+    if (config_.daily_write_cap_bytes == 0 ||
+        WillExceedCap(day_written_bytes_, day_reserved_bytes_, bytes, config_.daily_write_cap_bytes)) {
+      ++stats_.drop_write_cap;
+      return SpillDecision::DropWriteCap;
+    }
+    if (config_.max_pending_bytes == 0 || bytes > config_.max_pending_bytes ||
+        pending_bytes_ > config_.max_pending_bytes - bytes) {
+      ++stats_.drop_queue_full;
+      return SpillDecision::DropQueueFull;
+    }
+    const double need = static_cast<double>(bytes);
+    if (config_.max_rate_bytes_per_sec == 0 || tokens_ + 1e-9 < need) {
+      ++stats_.drop_rate_limited;
+      return SpillDecision::DropRateLimited;
+    }
+
+    const uint64_t ticket_id = next_ticket_id_++;
+    const uint64_t recorded_day = current_day_id_;
+    active_tickets_.emplace(ticket_id, ActiveTicket{bytes, recorded_day, /*counts_as_page=*/false});
+    tokens_ = std::max(0.0, tokens_ - need);
     pending_bytes_ += bytes;
     day_reserved_bytes_ += bytes;
     ++stats_.enqueued;
@@ -145,7 +201,7 @@ class SpillBudget {
     active_tickets_.erase(it);
     ticket.active = false;
 
-    if (pending_pages_ > 0) --pending_pages_;
+    if (record.counts_as_page && pending_pages_ > 0) --pending_pages_;
     pending_bytes_ = pending_bytes_ >= record.bytes ? pending_bytes_ - record.bytes : 0;
     if (has_day_ && record.day_id == current_day_id_) {
       day_reserved_bytes_ = day_reserved_bytes_ >= record.bytes ? day_reserved_bytes_ - record.bytes : 0;
@@ -175,6 +231,7 @@ class SpillBudget {
   struct ActiveTicket {
     uint64_t bytes = 0;
     uint64_t day_id = 0;
+    bool counts_as_page = true;
   };
 
   static uint64_t NextBudgetId() noexcept {

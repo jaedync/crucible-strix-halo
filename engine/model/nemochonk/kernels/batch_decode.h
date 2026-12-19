@@ -60,15 +60,20 @@ inline hipError_t ExpertDecodeGrouped(ExpertTable table, const Tile* tiles, cons
   auto launch=[&]<int Max>() {
     const int groups=Max==4 ? (slots+3)/4 : (slots+31)/32;
     const dim3 grid((down ? 768 : 4096)/(kWaves*Cols),groups);
-    if (down) GroupedDecodeKernel<4096,768,StripedW2,Max,Cols,Packed><<<grid,kNemoThreads,0,stream>>>(table,tiles,perm,x,y,false,slots);
-    else GroupedDecodeKernel<768,4096,false,Max,Cols,Packed><<<grid,kNemoThreads,0,stream>>>(table,tiles,perm,x,y,activate,slots);
+    if (down) {
+      if constexpr (!(Max==16 && Cols==2 && Packed && StripedW2))
+        GroupedDecodeKernel<4096,768,StripedW2,Max,Cols,Packed><<<grid,kNemoThreads,0,stream>>>(table,tiles,perm,x,y,false,slots);
+    } else GroupedDecodeKernel<768,4096,false,Max,Cols,Packed><<<grid,kNemoThreads,0,stream>>>(table,tiles,perm,x,y,activate,slots);
     return hipGetLastError();
   };
   auto status=launch.template operator()<4>();
   if (status!=hipSuccess) return status;
   if (slots<=8*kTop) return launch.template operator()<8>();
-  // With two columns, cap the accumulators at 32 to avoid spills. A
-  // larger group uses consecutive 16-route windows in DecodeGroup.
+  // With two columns, cap the accumulators so register pressure stays spill-free on gfx1151.
+  // Striped packed W2 (down) uses 8-route windows; W1 and unstriped paths use 16-route windows.
+  if constexpr (Cols==2 && Packed && StripedW2) {
+    if (down) return launch.template operator()<8>();
+  }
   if constexpr (Cols==1) {
     if (slots>16*kTop) return launch.template operator()<32>();
   }

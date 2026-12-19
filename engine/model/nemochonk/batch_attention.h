@@ -24,23 +24,27 @@ __device__ __forceinline__ void PackRow(CacheRow row, const float* key, const fl
                                        k::DsaIndexQuery* queries) {
   const int r=blockIdx.x, t=threadIdx.x, wave=t/32;
   using k::dsa_detail::pack_group;
+  const int sp = row.pos + (Draft && row.page_ids ? 1 : 0);
+  const int lp = sp >> 6, sl = sp & 63;
+  const int phys_page = row.page_ids ? row.page_ids[lp] : lp;
+  const size_t phys_row = size_t(phys_page) * 64 + size_t(sl);
   if (wave<4) {
     if constexpr (Draft) {
-      auto& dest=static_cast<k::DsaDraftRow*>(row.kv)[row.pos];
+      auto& dest=static_cast<k::DsaDraftRow*>(row.kv)[phys_row];
       for (int i=t;i<256;i+=128) {
         dest.kv[0][i]=k::format::Bfloat(key[r*256+i]);
         dest.kv[1][i]=k::format::Bfloat(value[r*256+i]);
       }
     } else {
-      auto& dest=static_cast<k::DsaKvRow*>(row.kv)[row.pos];
+      auto& dest=static_cast<k::DsaKvRow*>(row.kv)[phys_row];
       const int offset=(wave&1)*128;
       float scale=pack_group((wave<2 ? key : value)+r*256+offset,(wave<2 ? dest.k : dest.v)+offset);
       if (!(t&31)) dest.scale[wave]=scale;
     }
   } else if (wave==4) {
-    auto& page=row.pages[row.pos/64];
-    float scale=pack_group(index,page.k[row.pos%64]);
-    if (!(t&31)) page.scale[row.pos%64]=scale;
+    auto& page=row.pages[phys_page];
+    float scale=pack_group(index,page.k[sl]);
+    if (!(t&31)) page.scale[sl]=scale;
   } else {
     const int h=wave-5;
     float scale=pack_group(iq+(r*4+h)*128,queries[r].q[h]);
@@ -64,7 +68,8 @@ inline void AttendBatch(const AttentionMap& map, AttentionScratch* a, const floa
   }
   const bool sparse=map.context>k::kDsaTopK;
   auto launch=[&]<class Row>() {
-    PackRows<std::is_same_v<Row,k::DsaDraftRow>><<<map.count,sparse ? 288 : 160>>>(
+    constexpr bool kDraft = std::is_same_v<Row, k::DsaDraftRow>;
+    PackRows<kDraft><<<map.count,sparse ? 288 : 160>>>(
         rows,key,value,iq,ik,iw,a->queries);
     HIP_OK(hipGetLastError());
     const int count=std::min(map.context,k::kDsaTopK);
@@ -77,7 +82,7 @@ inline void AttendBatch(const AttentionMap& map, AttentionScratch* a, const floa
       const int n=std::min(limit,map.count-i);
       AttentionView view{rows+i,map.context};
       if (sparse) {
-        index_scores<6><<<dim3((map.context+63)/64,n),128>>>(a->queries+i,nullptr,a->scores,view);
+        index_scores<6, AttentionView, kDraft><<<dim3((map.context+63)/64,n),128>>>(a->queries+i,nullptr,a->scores,view);
         select_ids<<<n,256>>>(a->scores,a->ids,view,count);
       }
       mqa<Row,false><<<dim3(splits,n),512>>>(q+i*4096,nullptr,sparse ? a->ids : nullptr,

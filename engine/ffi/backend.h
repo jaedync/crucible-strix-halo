@@ -64,6 +64,11 @@ struct SessionConfig {
   bool slot_resume = true;
   bool slot_checkpoints = false;
   std::vector<int> slot_contexts;  // Empty for sessions with caller-selected per-request capacities.
+  uint32_t kv_pool_pages = 0;      // 0 => dynamic UMA sizing; >0 => explicit unified KV page pool count.
+  std::string state_dir;           // Optional async SSD spill directory (--state-dir).
+  int state_disk_gib = 64;         // Max SSD spill disk usage in GiB.
+  int state_disk_write_gib_per_day = 300;  // Daily SSD wear cap in GiB/day.
+  int state_disk_write_delay_ms = 0;       // Optional per-page SSD write delay in ms.
 };
 
 struct SessionInfo {

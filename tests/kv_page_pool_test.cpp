@@ -1077,6 +1077,140 @@ void TestRandomizedStateMachineFuzzer() {
               static_cast<unsigned long long>(total_steps_checked));
 }
 
+// 11. Phase 2B polish: CoW + same-call deduplication clears res.cow_copy, and ReloadColdPage preserves invariants.
+void TestCowSameCallDedupClearsCowCopyAndReload() {
+  KvPagePoolConfig cfg;
+  cfg.total_pages = 8;
+  cfg.spill.daily_write_cap_bytes = 0;
+  KvPagePool pool(cfg);
+  PoolClock clk{1.0, 1, 45.0};
+
+  // Pre-seed a canonical full 64-token page (tokens 100..163) in ColdCached.
+  const auto full_block = MakeTokens(100, 64);
+  CHECK(pool.OpenSequence(1, kLocalTenant, full_block, {}, clk, 1));
+  const int32_t canonical_pid = pool.GetPageTableView(1).page_ids[0];
+  CHECK(pool.ReleaseSequence(1, true));
+  CHECK(pool.GetPageState(canonical_pid) == PageState::ColdCached);
+
+  // Open seq 2 with the first 32 tokens (partial page), then fork into seq 3 so active_ref == 2.
+  const std::vector<int32_t> half(full_block.begin(), full_block.begin() + 32);
+  const std::vector<int32_t> rest(full_block.begin() + 32, full_block.end());
+  CHECK(pool.OpenSequence(2, kLocalTenant, half, {}, clk, 2));
+  CHECK(pool.ForkSequence(2, 3, 3));
+  const int32_t shared_partial_pid = pool.GetPageTableView(2).page_ids[0];
+  CHECK(pool.GetPageActiveRef(shared_partial_pid) == 2);
+
+  // Seq 3 appends the exact remaining 32 tokens in ONE AppendTokens call:
+  // CoW allocates a temporary page, then CanonicalizeCompletedTail deduplicates it against canonical_pid
+  // and frees the temporary page, so res.cow_copy MUST be cleared (nullopt)!
+  const auto grow = pool.AppendTokens(3, rest, clk);
+  CHECK(grow.status == GrowStatus::Ok);
+  CHECK(grow.cow_copies == 1);
+  CHECK(!grow.cow_copy.has_value());
+  CHECK(pool.GetPageTableView(3).page_ids[0] == canonical_pid);
+  CHECK(pool.GetPageState(canonical_pid) == PageState::Active);
+  CHECK(pool.GetPageActiveRef(canonical_pid) == 1);
+  CHECK(pool.GetPageActiveRef(shared_partial_pid) == 1);
+  pool.CheckInvariants();
+
+  // Evict everything and test ReloadColdPage for a 2-page chain.
+  CHECK(pool.ReleaseSequence(2, false));
+  CHECK(pool.ReleaseSequence(3, false));
+  CHECK(pool.Counts().free_pages == 8);
+  const auto two_blocks = MakeTokens(500, 128);
+  int32_t p0 = kInvalidPageId, p1 = kInvalidPageId;
+  bool already = true;
+  CHECK(pool.ReloadColdPage(kLocalTenant, std::span<const int32_t>(two_blocks).first(64), {}, clk, p0, &already));
+  CHECK(p0 >= 0 && !already);
+  CHECK(pool.ReloadColdPage(kLocalTenant, two_blocks, {}, clk, p1, &already));
+  CHECK(p1 >= 0 && p1 != p0 && !already);
+  pool.CheckInvariants();
+
+  AdmitResult res;
+  CHECK(pool.OpenSequence(4, kLocalTenant, two_blocks, {}, clk, 4, &res));
+  CHECK(res.matched_prefix_pages == 2 && res.allocated_new_pages == 0);
+  CHECK(pool.GetPageTableView(4).page_ids[0] == p0);
+  CHECK(pool.GetPageTableView(4).page_ids[1] == p1);
+  CHECK(pool.ReleaseSequence(4, true));
+  pool.CheckInvariants();
+}
+
+// ============================================================================
+// Suite 12: Deferred canonicalization invariants (M1/M5) and auxiliary GDP budget (H2).
+// ============================================================================
+void TestDeferredCanonicalizationAndAuxiliarySpillBudget() {
+  KvPagePoolConfig cfg;
+  cfg.total_pages = 16;
+  cfg.max_active_sequences = 4;
+  cfg.spill.daily_write_cap_bytes = 64ULL << 20;  // 64 MiB cap
+  cfg.spill.max_rate_bytes_per_sec = 256ULL << 20;
+  cfg.spill.burst_bytes = 256ULL << 20;
+  cfg.spill.max_pending_bytes = 64ULL << 20;
+  KvPagePool pool(cfg);
+  PoolClock clk{1.0, 20261218, 45.0};
+
+  // Seed canonical block 0 in the prefix tree via seq 1.
+  const auto blk0 = MakeTokens(1000, 64);
+  const auto blk1 = MakeTokens(2000, 64);
+  std::vector<int32_t> two_blks = blk0;
+  two_blks.insert(two_blks.end(), blk1.begin(), blk1.end());
+  CHECK(pool.OpenSequence(1, kLocalTenant, two_blks, {}, clk, 1));
+  const int32_t canon0 = pool.GetPageTableView(1).page_ids[0];
+  const int32_t canon1 = pool.GetPageTableView(1).page_ids[1];
+  CHECK(pool.ReleaseSequence(1, true));
+  pool.CheckInvariants();
+
+  // M1: Open seq 2 with canonicalize_unmatched=false and max_prefix_match_tokens=0 ->
+  // all blocks stay private (tree_node == kInvalidTreeNode, active_ref == 1) and CheckInvariants() passes!
+  CHECK(pool.OpenSequence(2, kLocalTenant, blk0, {}, clk, 2, nullptr, /*max_prefix_match_tokens=*/0,
+                          /*canonicalize_unmatched=*/false));
+  const int32_t priv0 = pool.GetPageTableView(2).page_ids[0];
+  CHECK(priv0 != canon0);
+  CHECK(pool.GetPageActiveRef(priv0) == 1);
+  CHECK(pool.GetPageActiveRef(canon0) == 0);
+  pool.CheckInvariants();
+
+  // M1 + M5: Append 64 tokens deferred, then append 64 tokens with canonicalize_completed=true ->
+  // all deferred prior blocks canonicalize in parent->child order and dedup accurately!
+  const auto gr_def = pool.AppendTokens(2, blk1, clk, /*canonicalize_completed=*/false);
+  CHECK(gr_def.status == GrowStatus::Ok && gr_def.deduplicated_pages == 0);
+  pool.CheckInvariants();
+
+  const auto blk2 = MakeTokens(3000, 64);
+  const auto gr_mix = pool.AppendTokens(2, blk2, clk, /*canonicalize_completed=*/true);
+  CHECK(gr_mix.status == GrowStatus::Ok);
+  CHECK(gr_mix.deduplicated_pages == 2);
+  CHECK(pool.GetPageTableView(2).page_ids[0] == canon0);
+  CHECK(pool.GetPageTableView(2).page_ids[1] == canon1);
+  CHECK(pool.GetPageState(priv0) == PageState::Free);
+  pool.CheckInvariants();
+  CHECK(pool.ReleaseSequence(2, true));
+  pool.CheckInvariants();
+
+  // H2: Auxiliary GDP write charging + daily ledger restore without mutating PendingPages().
+  pool.RestoreDailyWrittenBytes(20261218, 40ULL << 20);  // 40 MiB already written today (24 MiB left).
+  SpillTicket t_over{};
+  CHECK(pool.TryReserveAuxiliarySpill(kNemoGdpCheckpointBytes, clk, t_over) == SpillDecision::DropWriteCap);
+  CHECK(!t_over.active);
+  CHECK(pool.GetSpillBudget().PendingPages() == 0);
+
+  // Next day resets cap -> 31.67 MB GDP write is admitted, PendingPages stays 0, PendingBytes tracks it!
+  PoolClock next_day{2.0, 20261219, 45.0};
+  SpillTicket t_ok{};
+  CHECK(pool.TryReserveAuxiliarySpill(kNemoGdpCheckpointBytes, next_day, t_ok) == SpillDecision::Enqueue);
+  CHECK(t_ok.active);
+  CHECK(pool.GetSpillBudget().PendingPages() == 0);
+  CHECK(pool.GetSpillBudget().PendingBytes() == kNemoGdpCheckpointBytes);
+  // Thermal gate still blocks auxiliary writes at >= 73 C.
+  PoolClock hot{2.5, 20261219, 73.5};
+  SpillTicket t_hot{};
+  CHECK(pool.TryReserveAuxiliarySpill(1ULL << 20, hot, t_hot) == SpillDecision::DropThermal);
+  CHECK(pool.CompleteAuxiliarySpill(t_ok, true));
+  CHECK(pool.GetSpillBudget().DayWrittenBytes() == kNemoGdpCheckpointBytes);
+  CHECK(pool.GetSpillBudget().PendingBytes() == 0);
+  pool.CheckInvariants();
+}
+
 }  // namespace
 
 int main() {
@@ -1090,6 +1224,8 @@ int main() {
   TestSelfPrefixNonEvictionAndEdgeCases();
   TestReviewRegressionsH1ToH4AndM1M2();
   TestRandomizedStateMachineFuzzer();
-  std::printf("PASS kv_page_pool_test all 10 suites\n");
+  TestCowSameCallDedupClearsCowCopyAndReload();
+  TestDeferredCanonicalizationAndAuxiliarySpillBudget();
+  std::printf("PASS kv_page_pool_test all 12 suites\n");
   return 0;
 }

@@ -52,7 +52,7 @@ Settings ParseArgs(const ServeConfig& config) {
       if (load.context < 1 || load.context > kContextLimit) throw std::runtime_error("--ctx must be in [1,1048576]");
     } else if (flag == "--streams") {
       session.slots = ServeNumber<int>(value);
-      if (session.slots < 1 || session.slots > kSlots) throw std::runtime_error("--streams must be in [1,8]");
+      if (session.slots < 1 || session.slots > kSlots) throw std::runtime_error("--streams must be in [1,16]");
     } else if (flag == "--prefill") {
       const int rows = ServeNumber<int>(value);
       if (rows != 0 && rows != kGrid) throw std::runtime_error("--prefill must be 0 or 16");
@@ -78,6 +78,21 @@ Settings ParseArgs(const ServeConfig& config) {
       const int on = ServeNumber<int>(value);
       if (on != 0 && on != 1) throw std::runtime_error("--vision must be 0 or 1");
       load.vision = on != 0;
+    } else if (flag == "--state-dir") {
+      if (value.empty()) throw std::runtime_error("--state-dir cannot be empty");
+      session.state_dir = value;
+    } else if (flag == "--state-disk-gib") {
+      session.state_disk_gib = ServeNumber<int>(value);
+      if (session.state_disk_gib < 1 || session.state_disk_gib > 65536)
+        throw std::runtime_error("--state-disk-gib must be in [1,65536]");
+    } else if (flag == "--state-disk-write-gib-per-day") {
+      session.state_disk_write_gib_per_day = ServeNumber<int>(value);
+      if (session.state_disk_write_gib_per_day < 0 || session.state_disk_write_gib_per_day > 65536)
+        throw std::runtime_error("--state-disk-write-gib-per-day must be in [0,65536]");
+    } else if (flag == "--state-disk-write-delay-ms") {
+      session.state_disk_write_delay_ms = ServeNumber<int>(value);
+      if (session.state_disk_write_delay_ms < 0 || session.state_disk_write_delay_ms > 60000)
+        throw std::runtime_error("--state-disk-write-delay-ms must be in [0,60000]");
     } else if (flag == "--short-streams" || flag == "--short-ctx" ||
                flag == "--slot-checkpoints") {
       if (ServeNumber<int>(value) != 0) throw std::runtime_error("NemoChonk supports only " + flag + " 0");
@@ -86,7 +101,7 @@ Settings ParseArgs(const ServeConfig& config) {
     }
   }
   if (!seen.contains("--streams")) throw std::runtime_error("batch-v1 requires --streams");
-  if (!seen.contains("--ctx")) load.context = kContextLimit / session.slots;
+  if (!seen.contains("--ctx")) load.context = kContextLimit;
   if (seen.contains("--no-mtp")) load.mtp_window = 0;
   if (replay && !session.cache_mib) throw std::runtime_error("session replay needs --conversation-cache-mib");
   if (!seen.contains("--slot-resume")) session.slot_resume = replay;
@@ -306,7 +321,7 @@ void ParseCommand(std::string_view line, const EngineInfo& info, CommandLine& cm
       while (!s.Peek(']')) {
         const auto id = s.Uint();
         if (!id || cmd.ids.size() == kSlots || std::ranges::find(cmd.ids, id) != cmd.ids.end())
-          throw std::runtime_error("request_ids needs up to eight unique positive IDs");
+          throw std::runtime_error("request_ids needs up to sixteen unique positive IDs");
         cmd.ids.push_back(id);
         s.Separator(']');
       }

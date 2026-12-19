@@ -274,11 +274,28 @@ void CheckWinners() {
   }
 }
 
+struct OwnedCache : gpu::Cache {
+  void Allocate(int rows, bool draft) {
+    const int pages = (rows + 2 + 63) / 64;
+    const size_t row_bytes = draft ? sizeof(kernels::DsaDraftRow) : sizeof(kernels::DsaKvRow);
+    rows_buf_ = std::make_unique<fixture::Buffer<uint8_t>>(size_t(pages) * 64 * row_bytes);
+    pages_buf_ = std::make_unique<fixture::Buffer<kernels::DsaIndexPage>>(size_t(pages));
+    host_ids_.resize(size_t(pages));
+    for (int i = 0; i < pages; ++i) host_ids_[size_t(i)] = i;
+    dev_ids_ = std::make_unique<fixture::Buffer<int32_t>>(host_ids_);
+    Bind(rows_buf_->ptr, pages_buf_->ptr, dev_ids_->ptr, &host_ids_);
+  }
+  std::unique_ptr<fixture::Buffer<uint8_t>> rows_buf_;
+  std::unique_ptr<fixture::Buffer<kernels::DsaIndexPage>> pages_buf_;
+  std::vector<int32_t> host_ids_;
+  std::unique_ptr<fixture::Buffer<int32_t>> dev_ids_;
+};
+
 void CheckRaggedAttention() {
   // Two disjoint sequences cross the sparse cutoff in different passes.
   // With all index scores tied, the earliest 2048 values must win.
   constexpr int count=6, prefix=kernels::kDsaTopK;
-  gpu::Cache slots[2];
+  OwnedCache slots[2];
   fixture::Buffer<gpu::AttentionScratch> scratch(1);
   fixture::Buffer<float> zero(std::vector<float>(prefix*256)), out(count*4096);
   std::vector<float> values(count*256);
@@ -310,7 +327,7 @@ void CheckShortAttention() {
   fixture::Buffer<gpu::AttentionScratch> scratch(1);
   GpuOps::Norm(ik.ptr,in.ptr,gain.ptr,bias.ptr,m,128,false);
   for (bool draft:{false,true}) {
-    gpu::Cache a,b;
+    OwnedCache a,b;
     a.Allocate(m,draft);
     b.Allocate(m,draft);
     a.Attend(scratch.ptr,in.ptr,in.ptr,in.ptr,nullptr,ik.ptr,nullptr,ref.ptr,0,m,draft,false,false,nullptr);
@@ -353,7 +370,7 @@ void CheckDraftCache() {
   std::vector<float> v(rows*256);
   for (int r=0;r<rows;++r) std::fill_n(v.data()+r*256,256,1.f+r/128.f);
   fixture::Buffer<float> value(v);
-  gpu::Cache cache;
+  OwnedCache cache;
   cache.Allocate(rows+1,true);
   cache.StoreDraft(zero.ptr,value.ptr,zero.ptr,0,1);
   cache.Attend(a.ptr,zero.ptr,zero.ptr,value.ptr,zero.ptr,zero.ptr,zero.ptr,out.ptr,1,rows,true,false,false,nullptr);
