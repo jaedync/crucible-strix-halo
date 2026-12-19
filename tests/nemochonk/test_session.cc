@@ -2320,6 +2320,10 @@ int main() {
       int free_calls = 0;
       int copy_calls = 0;
       int sync_calls = 0;
+      int sync_before_free = 0;
+      std::optional<uint32_t> fail_alloc_seg;
+      std::function<void(uint32_t)> on_alloc;
+      std::function<void(uint32_t)> on_free;
       bool SupportsPagedKv() const override { return true; }
       uint32_t ConfigureKvPool(uint32_t req, int n, bool live) override {
         Configure(n, live);
@@ -2329,10 +2333,25 @@ int main() {
         Configure(n, live);
         return pps * init;
       }
-      void AllocateKvSegment(uint32_t) override { ++alloc_calls; }
-      void FreeKvSegment(uint32_t) override { ++free_calls; }
+      void AllocateKvSegment(uint32_t seg) override {
+        ++alloc_calls;
+        if (on_alloc) on_alloc(seg);
+      }
+      bool TryAllocateKvSegment(uint32_t seg) override {
+        if (fail_alloc_seg.has_value() && *fail_alloc_seg == seg) return false;
+        AllocateKvSegment(seg);
+        return true;
+      }
+      void FreeKvSegment(uint32_t seg) override {
+        sync_before_free = sync_calls;
+        ++free_calls;
+        if (on_free) on_free(seg);
+      }
       void CopyPageRows(int32_t, int, int32_t, int, int, bool) override { ++copy_calls; }
       void Synchronize() override { ++sync_calls; }
+      void ExtractKvPage(int32_t, uint8_t* dst) override {
+        std::memset(dst, 0x5A, crucible::kNemoPagePayloadBytes);
+      }
     };
 
     // 1. Lean startup -> auto-expand on demand -> host pressure shrink with active-page relocation + KvPoolStatusJson!
@@ -2454,6 +2473,185 @@ int main() {
       }
       assert(saw_done_length && "single-session hard ceiling must emit DONE with pool_limit=true");
       session.PagePool()->CheckInvariants();
+    }
+
+    // 4. C1 regression: interleaved Prefill where VerifyStep(decoders) LIFO-pauses the prefilling slot!
+    {
+      DynamicMock m;
+      NemoPagedOptions opts;
+      opts.kv_pages_per_segment = 2;
+      opts.kv_min_segments = 1;
+      opts.kv_max_segments = 1;  // Hard ceiling at 2 pages (128 tokens)!
+      NemoSession session(m, 512, true, 0, false, 2, {}, opts);
+
+      OpenRequest r1;
+      r1.ids.assign(63, 41);  // 63 tokens -> 1 page; after prefill + 1 step, sits at 64 tokens.
+      r1.max_tokens = 10;
+      r1.default_stop = false;
+      OpenRequest r2;
+      r2.ids.assign(63, 83);  // 63 tokens -> 1 page (fills 2/2 pages), NOT yet prefilled!
+      r2.max_tokens = 10;
+      r2.default_stop = false;
+
+      session.Open(1, r1);
+      session.PrefillBatch({1});
+      auto s1 = session.Step({1});  // seq 1 now at 64 tokens (page 0 full; next decode needs page 1!).
+      assert(!s1.empty());
+      session.Open(2, r2);  // seq 2 holds page 1 (pool 2/2 full!).
+
+      bool saw_seq2_paused_in_part = false;
+      auto part_cb = [&](const Events& part_ev) {
+        for (const auto& e : part_ev) {
+          if (e.request_id == 2 && e.kind == kEventPaused) saw_seq2_paused_in_part = true;
+        }
+      };
+      // Interleaved Prefill of seq 2 runs VerifyStep({1}), which crosses 64 -> 65 tokens and LIFO-pauses seq 2!
+      auto prefill_ev = session.Prefill(2, {1}, 4, part_cb);
+      assert(saw_seq2_paused_in_part && "C1: interleaved VerifyStep must pause newest prefilling seq 2");
+      assert(prefill_ev.empty() && "C1: Prefill must return empty without running PrefillOne on paused slot");
+      // Older seq 1 stays healthy and keeps stepping!
+      auto cont = session.Step({1});
+      assert(!cont.empty() && cont.front().kind == CRUCIBLE_EVENT_TOKEN);
+      session.Close(1);
+      session.PagePool()->CheckInvariants();
+    }
+
+    // 5. C2 regression: HostPressureReader invalidates on every expand/shrink so expand stops at reserve
+    //    and host-pressure shrink stops after freeing just enough segments to recover headroom!
+    {
+      DynamicMock m;
+      const uint64_t seg_bytes = 4ULL * crucible::kNemoPagePayloadBytes;
+      uint64_t fake_avail = (8ULL << 30) + seg_bytes;  // Room for ONLY 1 expand above 8 GiB reserve!
+      m.on_alloc = [&](uint32_t) { fake_avail = fake_avail >= seg_bytes ? fake_avail - seg_bytes : 0; };
+      m.on_free = [&](uint32_t) { fake_avail += seg_bytes; };
+
+      NemoPagedOptions opts;
+      opts.kv_pages_per_segment = 4;
+      opts.kv_min_segments = 1;
+      opts.kv_max_segments = 6;
+      opts.reserve_bytes = 8ULL << 30;
+      NemoSession session(m, 2048, true, 64, true, 4, {}, opts);
+      session.SetHostPressureProbeForTest([&]() {
+        return crucible::nemochonk::HostPressureSample{fake_avail, 0.0, true};
+      });
+
+      // Request needing 10 pages -> must expand ONLY 1 segment (1 -> 2), NOT blow past 8 GiB reserve!
+      OpenRequest r_big;
+      r_big.ids.assign(640, 12);  // 10 pages
+      r_big.max_tokens = 4;
+      r_big.default_stop = false;
+      bool busy = false;
+      try {
+        session.Open(1, r_big);
+      } catch (const Failure&) {
+        busy = true;
+      }
+      assert(busy && "C2: expansion must stop at reserve_bytes instead of blowing past via stale cache");
+      assert(session.PagePool()->AllocatedSegments() == 2);
+
+      // Now grant headroom to expand to 4 segments, then dip fake_avail by 1 segment below reserve:
+      // contraction must stop after freeing ONLY 1 segment (4 -> 3), NOT wipe down to min_segments=1!
+      fake_avail = (8ULL << 30) + 4 * seg_bytes;
+      OpenRequest r_fit;
+      r_fit.ids.assign(512, 19);  // 8 pages -> expands 2 -> 3 -> 4 (due to low-water)!
+      r_fit.max_tokens = 4;
+      r_fit.default_stop = false;
+      session.Open(2, r_fit);
+      session.Close(2);
+      const uint32_t segs_before_dip = session.PagePool()->AllocatedSegments();
+      assert(segs_before_dip >= 3);
+      fake_avail = (8ULL << 30) - seg_bytes / 2;  // 0.5 segment below reserve -> freeing 1 segment recovers!
+      session.TickMaintenance();
+      assert(session.PagePool()->AllocatedSegments() == segs_before_dip - 1 &&
+             "C2: host-pressure contraction must stop as soon as fresh meminfo recovers above reserve");
+      session.PagePool()->CheckInvariants();
+    }
+
+    // 6. C3 regression: non-fatal TryAllocateKvSegment OOM leaves KvPagePool untouched and sets ceiling!
+    {
+      DynamicMock m;
+      m.fail_alloc_seg = 1;  // Inject GPU hipMalloc OOM on segment 1!
+      NemoPagedOptions opts;
+      opts.kv_pages_per_segment = 4;
+      opts.kv_min_segments = 1;
+      opts.kv_max_segments = 4;
+      opts.reserve_bytes = 1ULL << 30;
+      NemoSession session(m, 1024, true, 64, true, 2, {}, opts);
+      session.SetHostPressureOverrideForTest(crucible::nemochonk::HostPressureSample{64ULL << 30, 0.0, true});
+
+      OpenRequest r;
+      r.ids.assign(256, 33);  // 4 pages (fills seg 0, triggers low-water expand attempt for seg 1 -> OOM!)
+      r.max_tokens = 4;
+      r.default_stop = false;
+      session.Open(1, r);
+      assert(session.PagePool()->AllocatedSegments() == 1 && "C3: failed TryAllocateKvSegment must NOT mutate KvPagePool");
+      assert(session.KvPoolStatusJson().find("\"pressure_state\":\"ceiling\"") != std::string::npos);
+      session.Close(1);
+      session.PagePool()->CheckInvariants();
+    }
+
+    // 7. H1 + H3 + M3 regressions:
+    //    - M3: ShrinkTailSegmentNow(true) without --state-dir drops cold pages directly to Free (0 Spilling) and syncs before FreeKvSegment!
+    //    - H1: With --state-dir, drained retiring segment finalizes automatically inside DrainSpillCompletions / EnsurePagesOrExpand!
+    {
+      // M3 + H3 (no spill store):
+      DynamicMock m;
+      NemoPagedOptions opts;
+      opts.kv_pages_per_segment = 4;
+      opts.kv_min_segments = 1;
+      opts.kv_max_segments = 4;
+      opts.reserve_bytes = 1ULL << 30;
+      NemoSession session(m, 1024, true, 64, true, 2, {}, opts);
+      session.SetHostPressureOverrideForTest(crucible::nemochonk::HostPressureSample{64ULL << 30, 0.0, true});
+      OpenRequest r;
+      r.ids.assign(320, 55);  // 5 pages -> expands to 2 segments
+      r.max_tokens = 2;
+      r.default_stop = false;
+      session.Open(1, r);
+      session.PrefillBatch({1});
+      session.Close(1);  // Cold pages in seg 0 and seg 1
+      assert(session.PagePool()->AllocatedSegments() >= 2);
+      const int syncs_before = m.sync_calls;
+      assert(session.ShrinkTailSegmentNow(/*allow_spill_cold=*/true));
+      assert(session.PagePool()->Counts().spilling_pages == 0 && "M3: must not spill without spill_store_");
+      assert(m.sync_before_free > syncs_before && "H3: Synchronize must run before FreeKvSegment even with 0 relocations");
+      session.PagePool()->CheckInvariants();
+    }
+    {
+      // H1 (with --state-dir): drained retiring segment finalizes in DrainSpillCompletions / EnsurePagesOrExpand!
+      const std::string spill_dir = "/tmp/crucible-test-h1-retire-" + std::to_string(::getpid());
+      std::filesystem::remove_all(spill_dir);
+      DynamicMock m;
+      NemoPagedOptions opts;
+      opts.kv_pages_per_segment = 4;
+      opts.kv_min_segments = 1;
+      opts.kv_max_segments = 4;
+      opts.reserve_bytes = 1ULL << 30;
+      opts.state_dir = spill_dir;
+      opts.state_disk_gib = 1;
+      opts.state_disk_write_gib_per_day = 10;
+      {
+        NemoSession session(m, 1024, true, 64, true, 2, {}, opts);
+        session.SetHostPressureOverrideForTest(crucible::nemochonk::HostPressureSample{64ULL << 30, 0.0, true});
+        session.SetNvmeTempOverrideForTest(45.0);
+        OpenRequest r;
+        r.ids.assign(320, 66);  // 5 pages -> expands to 2+ segments
+        r.max_tokens = 2;
+        r.default_stop = false;
+        session.Open(1, r);
+        session.PrefillBatch({1});
+        session.Close(1);  // Cold page(s) in tail segment
+        const uint32_t segs_peak = session.PagePool()->AllocatedSegments();
+        assert(segs_peak >= 2);
+        // Start retiring tail segment with cold spill -> enters Retiring while spill is in flight.
+        session.ShrinkTailSegmentNow(/*allow_spill_cold=*/true);
+        session.FlushSpills();  // Flushes disk writes and calls DrainSpillCompletions() -> must finalize retiring seg!
+        assert(!session.PagePool()->HasRetiringSegment() && "H1: drained retiring segment must finalize in DrainSpillCompletions");
+        assert(session.PagePool()->AllocatedSegments() == segs_peak - 1);
+        assert(session.PagePool()->CanExpandSegment());
+        session.PagePool()->CheckInvariants();
+      }
+      std::filesystem::remove_all(spill_dir);
     }
     std::puts("NemoChonk Phase 2C dynamic segments, LIFO pause, length ceiling, and telemetry passed");
   }

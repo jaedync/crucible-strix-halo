@@ -115,6 +115,7 @@ pub struct LiveRequest {
     pub resumed_max_tokens: Option<i64>,
     pub generated_tokens: Vec<i64>,
     pub paused_count: u32,
+    pub original_request_id: Option<u64>,
     pd_tail: Vec<i64>,
     pub paused_since: Option<f64>,
     pub admitted_at: f64,
@@ -152,6 +153,7 @@ impl LiveRequest {
             resumed_max_tokens: None,
             generated_tokens: Vec::new(),
             paused_count: 0,
+            original_request_id: None,
             pd_tail: Vec::new(),
             paused_since: None,
             admitted_at: 0.0,
@@ -253,7 +255,7 @@ pub struct Batch {
     pub paused: VecDeque<PausedJob>,
     pub completion_epoch: u64,
     /// Temporary holder while resuming a paused job across `open_resumed` -> `run_command`.
-    resuming_job: Option<PausedJob>,
+    pub(super) resuming_job: Option<PausedJob>,
     // These jobs stay in waiting, with pending-token reservations but no device lease.
     pd_retries: HashMap<usize, PdRetry>,
     // Only the scheduler grants permits. A cancelled worker holds its permit
@@ -1032,7 +1034,8 @@ impl Batch {
                     self.free_contexts.push(entry.slot_context);
                     self.kv_pool_blocked = true;
                     let orig_max = entry.already_emitted + entry.effective_max_tokens();
-                    self.paused.push_back(PausedJob {
+                    let orig_id = entry.original_request_id.unwrap_or(id);
+                    let pj = PausedJob {
                         job: entry.job,
                         original_prompt_len: entry.original_prompt_len,
                         original_max_tokens: orig_max,
@@ -1040,8 +1043,15 @@ impl Batch {
                         paused_at: mono,
                         paused_count: entry.paused_count.saturating_add(1),
                         paused_epoch: self.completion_epoch,
-                        original_request_id: id,
-                    });
+                        original_request_id: orig_id,
+                    };
+                    // M4: Insert ascending by original_request_id to preserve strict arrival-order FIFO resume.
+                    let pos = self
+                        .paused
+                        .iter()
+                        .position(|existing| existing.original_request_id > pj.original_request_id)
+                        .unwrap_or(self.paused.len());
+                    self.paused.insert(pos, pj);
                     self.sync_count();
                 }
                 "error" => {
@@ -1191,14 +1201,15 @@ impl Batch {
         }
         let mut events: Vec<Value> = vec![];
         let mut tokens: IndexMap<u64, Vec<i64>> = IndexMap::new();
-        let (mut finished, mut dead, mut paused, mut pool_limited) =
-            (IndexSet::new(), IndexSet::new(), IndexSet::new(), IndexSet::new());
+        let (mut finished, mut dead, mut paused, mut pool_limited, mut paused_ever) =
+            (IndexSet::new(), IndexSet::new(), IndexSet::new(), IndexSet::new(), IndexSet::new());
         let mut part: Vec<Value> = vec![];
         let mut part_tokens: IndexMap<u64, Vec<i64>> = IndexMap::new();
         let (mut part_finished, mut part_dead, mut part_paused, mut part_pool_limited) =
             (IndexSet::new(), IndexSet::new(), IndexSet::new(), IndexSet::new());
         let mut part_start = start;
         let mut opened = false;
+        let mut prefill_paused_in_part = false;
         let mut rejection: Option<Value> = None;
         let mut passes = 0;
         let (boundary, engine_s) = loop {
@@ -1244,6 +1255,9 @@ impl Batch {
                     }
                 }
                 decoders.retain(|id| !part_finished.contains(id) && !part_dead.contains(id) && !part_paused.contains(id));
+                if request_id.is_some_and(|rid| part_paused.contains(&rid)) {
+                    prefill_paused_in_part = true;
+                }
                 part_tokens.clear();
                 part_finished.clear();
                 part_dead.clear();
@@ -1257,16 +1271,25 @@ impl Batch {
                 return protocol("The engine returned output after a rejected open.");
             }
             let id = as_id(event.get("request_id"));
-            if id.is_some_and(|id| dead.contains(&id) || part_dead.contains(&id) || paused.contains(&id) || part_paused.contains(&id)) {
+            if id.is_some_and(|id| {
+                dead.contains(&id)
+                    || part_dead.contains(&id)
+                    || paused.contains(&id)
+                    || part_paused.contains(&id)
+                    || paused_ever.contains(&id)
+            }) {
                 return protocol("The engine returned output after a dead end.");
             }
             if kind == Some("paused") && ["step", "spec_step", "verify_step", "prefill"].contains(&op) {
-                let in_part = id.is_some_and(|id| decoders.contains(&id)) && events.is_empty();
+                // C1: During interleaved prefill, route any paused event before batch_part (including the
+                // prefilling request_id or a third peer outside `decoders`) into `part` / `part_paused`.
+                let in_part = op == "prefill" && !decoders.is_empty() && events.is_empty();
                 let paused_id = if in_part {
                     self.check_paused(&event, &part_finished)?
                 } else {
                     self.check_paused(&event, &finished)?
                 };
+                paused_ever.insert(paused_id);
                 if in_part {
                     part_paused.insert(paused_id);
                     part.push(event);
@@ -1376,7 +1399,8 @@ impl Batch {
             let error = rejection.get("error").and_then(Value::as_str);
             if op == "open" && constraint::pending(error) {
                 let entry = self.active.shift_remove(&id).ok_or_else(|| key_error("batch_backend.py: active.pop"))?;
-                self.compile_pending(entry)?;
+                let resumed = self.resuming_job.take();
+                self.compile_pending(entry, resumed)?;
                 self.sync_count();
                 return Ok((start, end));
             }
@@ -1421,7 +1445,9 @@ impl Batch {
             return protocol("The engine returned output after cancellation.");
         }
         let mut rows = rows;
-        if op == "prefill" {
+        let prefill_was_paused =
+            op == "prefill" && (prefill_paused_in_part || request_id.is_some_and(|rid| paused.contains(&rid)));
+        if op == "prefill" && !prefill_was_paused {
             let id = request_id.ok_or_else(|| key_error("batch_backend.py: payload request_id"))?;
             self.prefill_copied = if boundary.get("restored").is_some() {
                 self.copied_rows(id, boundary.get("restored"), boundary.get("cursor").is_some())?
@@ -1435,7 +1461,7 @@ impl Batch {
             }
         }
         self.trace(start, end, op, sorted(selected.iter().copied()), rows, engine_s);
-        if op == "prefill" {
+        if op == "prefill" && !prefill_was_paused {
             let id = request_id.unwrap_or_default();
             let job = self.entry(id)?.job.clone();
             job.with_turn(|turn| {
@@ -1448,7 +1474,7 @@ impl Batch {
             for &id in &selected {
                 let (job, req_rows) = {
                     let entry = self.entry(id)?;
-                    (entry.job.clone(), (entry.job.ids_len() - entry.prefilled).max(0))
+                    (entry.job.clone(), (entry.effective_prompt_len() - entry.prefilled).max(0))
                 };
                 job.with_turn(|turn| {
                     lines::add_chunk(turn, start, end, Some(req_rows));
@@ -1707,6 +1733,10 @@ impl Batch {
         if !self.active.is_empty() && self.completion_epoch <= front.paused_epoch {
             return Ok(false);
         }
+        // Respect grammar compilation backoff if a resumed constrained job hit compile_pending (M1).
+        if self.compile_waits.get(&front.job.key()).is_some_and(|w| self.mono() < w.1) {
+            return Ok(false);
+        }
         let need = front.original_prompt_len + front.original_max_tokens - 1;
         let Some(slot_context) = self.slot_for_need(need) else {
             return Ok(false);
@@ -1750,6 +1780,7 @@ impl Batch {
         entry.resumed_max_tokens = Some(pj.original_max_tokens - already);
         entry.generated_tokens = pj.generated_tokens.clone();
         entry.paused_count = pj.paused_count;
+        entry.original_request_id = Some(pj.original_request_id);
         entry.admitted_at = self.mono();
         entry.slot_context = slot_context;
         self.active.insert(id, entry);
@@ -1768,7 +1799,7 @@ impl Batch {
     /// the turn holds no slot meanwhile, goes back to the head of the line and opens again after
     /// COMPILE_POLL_SECONDS. Other turns may take the free slot. After COMPILE_WAIT_SECONDS it ends with
     /// COMPILE_TIMEOUT.
-    fn compile_pending(&mut self, entry: LiveRequest) -> SchedResult<()> {
+    fn compile_pending(&mut self, entry: LiveRequest, resumed: Option<PausedJob>) -> SchedResult<()> {
         let job = entry.job.clone();
         self.free_contexts.push(entry.slot_context);
         let now = self.mono();
@@ -1779,7 +1810,12 @@ impl Batch {
             return Ok(());
         }
         self.compile_waits.insert(job.key(), (first, now + constraint::COMPILE_POLL_SECONDS));
-        self.waiting.push_front(job);
+        if let Some(pj) = resumed {
+            // M1: Preserve paused resume state (already_emitted + generated_tokens) instead of downgrading to waiting.
+            self.paused.push_front(pj);
+        } else {
+            self.waiting.push_front(job);
+        }
         Ok(())
     }
 
@@ -2425,16 +2461,16 @@ impl Batch {
         if let Some(entry) = self.active.get_mut(&id) {
             entry.prefilled += rows;
             entry.restored = false;
-            let (job, done) = (entry.job.clone(), entry.prefilled);
+            let (job, done, eff_total) = (entry.job.clone(), entry.prefilled, entry.effective_prompt_len());
             // Without an engine cursor, rows are scheduled prompt rows: a restored tail's head chunk runs fewer.
             let first_id = job.after.as_ref().map(|first| first.turn_get("request_id").unwrap_or(Value::Null));
-            let line = lines::prefill_line(&lock(&job.turn), done, job.ids_len(), end, first_id.as_ref());
+            let line = lines::prefill_line(&lock(&job.turn), done, eff_total, end, first_id.as_ref());
             self.emit(&line);
         }
         // The rate feeds aging deadlines for bulk chunks. A small head chunk, or a head chunk of unknown size,
         // would skew it (an 8-row head counted as 4096 rows reads as 40K tok/s).
         let small = rows <= SMALL_ROW_CHUNK && self.prefill_rows.is_some_and(|r| r != 0);
-        if rows > 0 && elapsed > 0.0 && !small && (measured || !head) {
+        if alive && rows > 0 && elapsed > 0.0 && !small && (measured || !head) {
             self.prefill_rate = 0.7 * self.prefill_rate + 0.3 * (rows as f64 / elapsed).max(1.0);
         }
         Ok(())
@@ -2481,6 +2517,7 @@ impl Batch {
             || entry.prefilled != 0
             || entry.restored
             || entry.vision_slices != 0
+            || entry.already_emitted > 0
             || entry.job.after.is_some()
             // BatchSession runs routed prompts and non-stock addons in individual passes.
             || entry.job.thinking_routes().is_some()
@@ -2492,7 +2529,7 @@ impl Batch {
         {
             return None;
         }
-        let rem = entry.job.ids_len() - entry.prefilled;
+        let rem = entry.effective_prompt_len() - entry.prefilled;
         (rem > SMALL_ROW_CHUNK && rem <= BURST_SHORT_ROWS).then_some(rem)
     }
 
@@ -2549,7 +2586,7 @@ impl Batch {
         let mut total_rows = 0i64;
         for &id in ids {
             let entry = self.entry(id)?;
-            let rows = (entry.job.ids_len() - entry.prefilled).max(0);
+            let rows = (entry.effective_prompt_len() - entry.prefilled).max(0);
             planned.push((id, rows));
             total_rows += rows;
         }
@@ -2576,9 +2613,9 @@ impl Batch {
             if let Some(entry) = self.active.get_mut(&id) {
                 entry.prefilled += rows;
                 entry.restored = false;
-                let (job, done) = (entry.job.clone(), entry.prefilled);
+                let (job, done, eff_total) = (entry.job.clone(), entry.prefilled, entry.effective_prompt_len());
                 let first_id = job.after.as_ref().map(|first| first.turn_get("request_id").unwrap_or(Value::Null));
-                let line = lines::prefill_line(&lock(&job.turn), done, job.ids_len(), end, first_id.as_ref());
+                let line = lines::prefill_line(&lock(&job.turn), done, eff_total, end, first_id.as_ref());
                 self.emit(&line);
             }
         }

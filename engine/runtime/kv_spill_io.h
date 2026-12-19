@@ -21,6 +21,7 @@
 #include <fcntl.h>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <limits>
 #include <list>
 #include <mutex>
@@ -54,13 +55,33 @@ class HostPressureReader {
     }
     last_sample_ = now;
     has_sample_ = true;
-    last_ = ProbeHost();
+    last_ = probe_hook_ ? probe_hook_() : ProbeHost();
+    return last_;
+  }
+
+  void Invalidate() {
+    std::lock_guard<std::mutex> lock(mu_);
+    has_sample_ = false;
+  }
+
+  HostPressureSample ReadFresh() {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (override_.has_value()) return *override_;
+    last_sample_ = std::chrono::steady_clock::now();
+    has_sample_ = true;
+    last_ = probe_hook_ ? probe_hook_() : ProbeHost();
     return last_;
   }
 
   void SetOverrideForTest(std::optional<HostPressureSample> sample) {
     std::lock_guard<std::mutex> lock(mu_);
     override_ = sample;
+  }
+
+  void SetProbeHookForTest(std::function<HostPressureSample()> hook) {
+    std::lock_guard<std::mutex> lock(mu_);
+    probe_hook_ = std::move(hook);
+    has_sample_ = false;
   }
 
   static HostPressureSample ProbeHost() {
@@ -81,6 +102,7 @@ class HostPressureReader {
  private:
   std::mutex mu_;
   std::optional<HostPressureSample> override_;
+  std::function<HostPressureSample()> probe_hook_;
   std::chrono::steady_clock::time_point last_sample_{};
   bool has_sample_ = false;
   HostPressureSample last_{};

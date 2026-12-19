@@ -124,6 +124,10 @@ class Model {
     return ConfigureKvPool(pages_per_segment * initial_segments, slots, resume);
   }
   virtual void AllocateKvSegment(uint32_t /*seg_id*/) {}
+  virtual bool TryAllocateKvSegment(uint32_t seg_id) {
+    AllocateKvSegment(seg_id);
+    return true;
+  }
   virtual void FreeKvSegment(uint32_t /*seg_id*/) {}
   virtual void BindSlotPages(int /*slot*/, std::span<const int32_t> /*page_ids*/) {}
   virtual void CopyPageRows(int32_t /*dst_page*/, int /*dst_slot*/, int32_t /*src_page*/, int /*src_slot*/,

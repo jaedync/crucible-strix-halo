@@ -549,8 +549,9 @@ impl BatchedEngineBackend {
         batch.stage_job = check.stage_job;
         batch.kv_pool_op = shared.config().kv_pool_op;
         if batch.kv_pool_op {
-            shared.kv_pool_requested.store(true, std::sync::atomic::Ordering::Release);
-            shared.work_ready.set();
+            // L1: Prime initial snapshot synchronously before server health goes 200 so early
+            // GET /v1/crucible/kv-pool polls never race with a prefill and return supported: false.
+            let _ = batch.refresh_kv_pool();
         }
         if let Some(t) = options.timings {
             batch.stage_min_tokens = t.stage_min_tokens;
@@ -850,9 +851,12 @@ impl Backend for BatchedEngineBackend {
                 return Some(snap.clone());
             }
         }
-        self.shared.kv_pool_ready.clear();
-        self.shared.kv_pool_requested.store(true, std::sync::atomic::Ordering::Release);
-        self.shared.work_ready.set();
+        // L1: Only clear kv_pool_ready when transitioning requested false -> true so concurrent
+        // pollers do not race-clear an in-flight worker refresh wakeup.
+        if !self.shared.kv_pool_requested.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            self.shared.kv_pool_ready.clear();
+            self.shared.work_ready.set();
+        }
         // Wait briefly for a fresh non-blocking worker tick, never stalling HTTP behind long prefills.
         self.shared.kv_pool_ready.wait(0.15);
         lock(&self.shared.kv_pool_cache).as_ref().map(|(_, snap)| snap.clone())

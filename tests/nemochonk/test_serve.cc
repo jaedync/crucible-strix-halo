@@ -59,7 +59,7 @@ struct Mock {
   int loads = 0, opens = 0, closes = 0, settles = 0, prefills = 0, steps = 0;
   uint64_t generation = 0, stale_id = 0;
   int batches = 0, draft_depth = 3, extra_leaves = 0, full_pass_rows = 0;
-  bool omit_last = false, early_token = false, ablate_request = false;
+  bool omit_last = false, early_token = false, ablate_request = false, pause_prefiller_in_part = false;
 };
 // Each Rust integration test runs the plugin on a dedicated owner thread.
 thread_local Mock mock;
@@ -95,7 +95,15 @@ class Session final : public SessionBackend {
     }
     const int chunk = contended ? info.pass_rows : info.full_pass_rows;
     ++mock.prefills;
-    if (!decoders.empty()) part(VerifyStep(decoders));
+    if (!decoders.empty()) {
+      Events pev = VerifyStep(decoders);
+      if (mock.pause_prefiller_in_part && mock.active.contains(id)) {
+        pev.push_back(Make(id, kEventPaused));
+        mock.active.erase(id);
+      }
+      part(pev);
+      if (!mock.active.contains(id)) return {};
+    }
     if (mock.prefill_error) {
       Event error = Make(id, CRUCIBLE_EVENT_ERROR);
       error.message = "a \"quoted\" error\nline";
@@ -746,6 +754,25 @@ int main() {
     t.Send(R"({"op":"open","request_id":2,"request":{"ids":[7,8],"max_tokens":1,"ablate":1}})", "open");
     CHECK(t.lines[0].at("event") == "\"opened\"" && mock.active.at(2).request.ablate);
     t.Bad(R"({"op":"open","request_id":3,"request":{"ids":[7,8],"max_tokens":1,"ablate":2}})", "open", true);
+  }
+  // C1 regression: interleaved prefill where VerifyStep(decoders) LIFO-pauses the prefilling slot inside part().
+  {
+    Test t({"--ctx", "64", "--streams", "2"});
+    t.Send(R"({"op":"open","request_id":1,"request":{"ids":[7,8],"max_tokens":4,"stop_ids":[99]}})", "open");
+    t.Send(R"({"op":"prefill","request_id":1})", "prefill");
+    t.Send(R"({"op":"open","request_id":2,"request":{"ids":[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18],"max_tokens":4}})", "open");
+    mock.pause_prefiller_in_part = true;
+    t.Send(R"({"op":"prefill","request_id":2,"request_ids":[1],"every":4})", "prefill");
+    bool saw_paused_2 = false, saw_part = false;
+    for (const auto& l : t.lines) {
+      if (l.at("event") == "\"paused\"" && l.at("request_id") == "2") saw_paused_2 = true;
+      if (l.at("event") == "\"batch_part\"") saw_part = true;
+    }
+    CHECK(saw_paused_2 && saw_part);
+    CHECK(!t.lines.back().contains("cursor"));
+    // Request 1 remains alive and can still step cleanly.
+    t.Send(R"({"op":"step","request_ids":[1]})", "step");
+    CHECK(t.lines[0].at("event") == "\"token\"" && t.lines[0].at("request_id") == "1");
   }
   std::puts("NemoChonk batch-v1 serve tests passed");
 }

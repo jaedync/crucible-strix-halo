@@ -650,8 +650,9 @@ class NemoServe final : public ServeBackend {
     } else if (cmd.op == "step") Publish(cmd.ids, session_->Step(cmd.ids), false);
     else if (cmd.op == "verify_step") return Publish(cmd.ids, session_->VerifyStep(cmd.ids), true);
     else {
-      auto& slot = Active(cmd.id, true);
+      const auto& pre_slot = Active(cmd.id, true);
       const size_t chunk_rows = (!cmd.ids.empty() || HasActiveDecoder(cmd.id)) ? pass_rows_ : full_pass_rows_;
+      const bool partial = pre_slot.prompt - pre_slot.cursor > chunk_rows;
       PartCallback part;
       if (!cmd.ids.empty()) part = [&](const Events& events) {
         const auto verified = Publish(cmd.ids, events, true);
@@ -659,7 +660,10 @@ class NemoServe final : public ServeBackend {
       };
       const auto events = session_->Prefill(cmd.id, cmd.ids, cmd.every, part);
       CheckSession();
-      const bool partial = slot.prompt - slot.cursor > chunk_rows;
+      // Re-lookup slot after Prefill: an interleaved decode pass may have LIFO-paused and erased cmd.id (C1).
+      auto it = slots_.find(cmd.id);
+      if (it == slots_.end()) return std::nullopt;
+      auto& slot = it->second;
       if (events.empty()) {
         if (!partial) throw Failure(CRUCIBLE_E_ENGINE, "NemoChonk omitted a token or completion");
         slot.cursor += chunk_rows;

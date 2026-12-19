@@ -111,13 +111,23 @@ class CpuUnifiedKvSlab {
       AllocateSegment(s);
     }
   }
-  void AllocateSegment(uint32_t seg_id) {
-    Require(configured_ && seg_id < max_segments_ && !segments_[seg_id][0].Data(), "invalid CPU AllocateSegment");
+  bool TryAllocateSegment(uint32_t seg_id) {
+    if (!configured_ || seg_id >= max_segments_ || segments_[seg_id][0].Data()) return false;
     for (int l = 0; l <= kDsa; ++l) {
-      segments_[seg_id][l].Allocate(size_t(pages_per_segment_) * 64 * dsa_row_bytes(l == kDsa));
+      if (!segments_[seg_id][l].TryAllocate(size_t(pages_per_segment_) * 64 * dsa_row_bytes(l == kDsa))) {
+        for (int k = 0; k < l; ++k) {
+          seg_ptrs_[k][seg_id] = nullptr;
+          segments_[seg_id][k].Reset();
+        }
+        return false;
+      }
       seg_ptrs_[l][seg_id] = segments_[seg_id][l].Data();
     }
     ++allocated_segments_;
+    return true;
+  }
+  void AllocateSegment(uint32_t seg_id) {
+    Require(TryAllocateSegment(seg_id), "invalid or OOM CPU AllocateSegment");
   }
   void FreeSegment(uint32_t seg_id) {
     Require(configured_ && seg_id < max_segments_ && segments_[seg_id][0].Data(), "invalid CPU FreeSegment");
@@ -335,6 +345,10 @@ class Network final : public Model {
   void AllocateKvSegment(uint32_t seg_id) override {
     Require(kv_slab_.Allocated(), "KV pool not configured");
     kv_slab_.AllocateSegment(seg_id);
+  }
+  bool TryAllocateKvSegment(uint32_t seg_id) override {
+    if (!kv_slab_.Allocated()) return false;
+    return kv_slab_.TryAllocateSegment(seg_id);
   }
   void FreeKvSegment(uint32_t seg_id) override {
     Require(kv_slab_.Allocated(), "KV pool not configured");

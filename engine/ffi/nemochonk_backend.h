@@ -160,6 +160,9 @@ class NemoSession final : public ffi::SessionBackend {
   KvPageSpillStore* SpillStore() noexcept { return spill_store_.get(); }
   void SetNvmeTempOverrideForTest(std::optional<double> temp_c) { thermal_.SetOverride(temp_c); }
   void SetHostPressureOverrideForTest(std::optional<HostPressureSample> sample) { pressure_.SetOverrideForTest(sample); }
+  void SetHostPressureProbeForTest(std::function<HostPressureSample()> hook) {
+    pressure_.SetProbeHookForTest(std::move(hook));
+  }
   void SetIdleShrinkSecondsForTest(double seconds) { idle_shrink_seconds_ = seconds; }
   bool ShrinkTailSegmentNow(bool allow_spill_cold) {
     if (!paged_ || !kv_pool_) return false;
@@ -569,6 +572,8 @@ class NemoSession final : public ffi::SessionBackend {
     if (!decoders.empty()) {
       Check(every>0 && part, "interleaved prefill needs a callback and interval");
       part(VerifyStep(decoders));
+      // Interleaved decode may have LIFO-paused this prefilling slot (newest sequence) during VerifyStep (C1).
+      if (s.id != id) return {};
     }
     return Guard([&] {
       Events out;
@@ -1014,8 +1019,22 @@ class NemoSession final : public ffi::SessionBackend {
     const uint32_t low_water = std::max<uint32_t>(1u, kv_pool_->PagesPerSegment() / 4u);
     return avail < uint64_t(need_pages) + uint64_t(low_water);
   }
+  bool TryFinalizeRetiringSegment() {
+    if (!kv_pool_ || !kv_pool_->CanFinalizeRetiringSegment()) return false;
+    const auto ret = kv_pool_->RetiringSegmentId();
+    if (!ret.has_value()) return false;
+    model_.Synchronize();
+    if (!kv_pool_->FinalizeShrinkTailSegment(*ret)) return false;
+    model_.FreeKvSegment(*ret);
+    pressure_.Invalidate();
+    last_shrink_s_ = ElapsedSeconds();
+    last_high_usage_s_ = last_shrink_s_;
+    return true;
+  }
   bool EnsurePagesOrExpand(uint32_t need_pages, uint32_t cold_matched_pages) {
     if (!kv_pool_) return false;
+    // H1: Finalize any drained retiring segment first so expansion is not blocked by an empty retiring tail.
+    TryFinalizeRetiringSegment();
     bool expanded_any = false;
     const uint64_t seg_bytes = uint64_t(kv_pool_->PagesPerSegment()) * kNemoPagePayloadBytes;
     const uint32_t low_water = std::max<uint32_t>(1u, kv_pool_->PagesPerSegment() / 4u);
@@ -1025,15 +1044,25 @@ class NemoSession final : public ffi::SessionBackend {
           counts.cold_cached_pages >= cold_matched_pages ? counts.cold_cached_pages - cold_matched_pages : 0;
       const uint64_t avail = uint64_t(kv_pool_->AllocatableFreePages()) + uint64_t(evictable_cold);
       if (avail >= uint64_t(need_pages) + uint64_t(low_water)) break;
-      const HostPressureSample ps = pressure_.Read();
+      // C2: Re-probe fresh host memory headroom on every expansion iteration.
+      const HostPressureSample ps = pressure_.ReadFresh();
       if (ps.valid && (ps.host_available_bytes < reserve_bytes_ ||
                        ps.host_available_bytes - reserve_bytes_ < seg_bytes)) {
         pressure_ceiling_ = true;
         break;
       }
+      // C3: Allocate device memory BEFORE mutating KvPagePool so OOM leaves pool state intact.
+      const uint32_t next_seg_id = kv_pool_->NextExpandSegmentId();
+      if (!model_.TryAllocateKvSegment(next_seg_id)) {
+        pressure_ceiling_ = true;
+        break;
+      }
       auto seg_id = kv_pool_->ExpandSegment();
-      if (!seg_id.has_value()) break;
-      model_.AllocateKvSegment(*seg_id);
+      if (!seg_id.has_value() || *seg_id != next_seg_id) {
+        model_.FreeKvSegment(next_seg_id);
+        break;
+      }
+      pressure_.Invalidate();
       last_expand_s_ = ElapsedSeconds();
       last_high_usage_s_ = last_expand_s_;
       pressure_ceiling_ = false;
@@ -1044,18 +1073,14 @@ class NemoSession final : public ffi::SessionBackend {
   bool ExecuteShrinkTailSegment(bool allow_spill_cold) {
     if (!kv_pool_) return false;
     DrainSpillCompletions();
-    if (auto ret = kv_pool_->RetiringSegmentId(); ret.has_value()) {
-      if (kv_pool_->FinalizeShrinkTailSegment(*ret)) {
-        model_.FreeKvSegment(*ret);
-        last_shrink_s_ = ElapsedSeconds();
-        last_high_usage_s_ = last_shrink_s_;
-        return true;
-      }
-      return false;
+    if (kv_pool_->HasRetiringSegment()) {
+      return TryFinalizeRetiringSegment();
     }
     if (!kv_pool_->CanShrinkTailSegment()) return false;
     const PoolClock clk = NowClock();
-    const auto sr = kv_pool_->BeginShrinkTailSegment(clk, allow_spill_cold);
+    // M3: Never transition cold pages into Spilling when --state-dir is not configured.
+    const bool can_spill = allow_spill_cold && spill_store_ != nullptr;
+    const auto sr = kv_pool_->BeginShrinkTailSegment(clk, can_spill);
     if (!sr.started) return false;
     // Enqueue any cold pages from the retiring segment that entered Spilling before relocation.
     auto enqueued = kv_pool_->DrainEnqueuedSpills();
@@ -1066,7 +1091,7 @@ class NemoSession final : public ffi::SessionBackend {
         spill_store_->EnqueueSpill(item.page_id, item.key, std::move(buf), clk.day_id);
       }
     }
-    // Relocate active pages out of the retiring segment, update device page tables, and sync BEFORE hipFree!
+    // Relocate active pages out of the retiring segment and update device page tables.
     if (!sr.relocations.empty()) {
       for (const auto& rel : sr.relocations) {
         model_.CopyPageRows(rel.dst_page_id, 0, rel.src_page_id, 0, int(rel.rows), draft_);
@@ -1079,31 +1104,25 @@ class NemoSession final : public ffi::SessionBackend {
           }
         }
       }
-      model_.Synchronize();
     }
     ReclaimEvictedGdpCheckpoints();
-    if (sr.ready_to_finalize && kv_pool_->FinalizeShrinkTailSegment(sr.segment_id)) {
-      model_.FreeKvSegment(sr.segment_id);
-      last_shrink_s_ = ElapsedSeconds();
-      last_high_usage_s_ = last_shrink_s_;
-      return true;
+    if (sr.ready_to_finalize) {
+      // H3: Always synchronize GPU before finalizing and freeing the retiring segment.
+      return TryFinalizeRetiringSegment();
     }
     return false;
   }
   void MaybeContractSegments() {
     if (!kv_pool_ || kv_pool_->MaxSegments() <= kv_pool_->MinSegments()) return;
-    if (auto ret = kv_pool_->RetiringSegmentId(); ret.has_value()) {
+    if (kv_pool_->HasRetiringSegment()) {
       DrainSpillCompletions();
-      if (kv_pool_->FinalizeShrinkTailSegment(*ret)) {
-        model_.FreeKvSegment(*ret);
-        last_shrink_s_ = ElapsedSeconds();
-        last_high_usage_s_ = last_shrink_s_;
-      }
+      TryFinalizeRetiringSegment();
       return;
     }
     TouchHighUsageIfNeeded();
     if (!kv_pool_->CanShrinkTailSegment()) return;
-    const HostPressureSample ps = pressure_.Read();
+    // C2: Re-probe fresh host pressure so contraction reacts to current headroom.
+    const HostPressureSample ps = pressure_.ReadFresh();
     const bool host_tight =
         (ps.valid && ps.host_available_bytes < reserve_bytes_) ||
         (ps.psi_some_avg10.has_value() && *ps.psi_some_avg10 >= 10.0);
@@ -1111,7 +1130,7 @@ class NemoSession final : public ffi::SessionBackend {
       // Immediate pressure relief: drop cold pages in retiring tail segment(s) and hipFree!
       while (kv_pool_->CanShrinkTailSegment()) {
         if (!ExecuteShrinkTailSegment(/*allow_spill_cold=*/false)) break;
-        const HostPressureSample after = pressure_.Read();
+        const HostPressureSample after = pressure_.ReadFresh();
         if (after.valid && after.host_available_bytes >= reserve_bytes_ &&
             (!after.psi_some_avg10.has_value() || *after.psi_some_avg10 < 10.0)) {
           break;
@@ -1142,14 +1161,18 @@ class NemoSession final : public ffi::SessionBackend {
     return "normal";
   }
   void DrainSpillCompletions() {
-    if (!spill_store_ || !admission_) return;
-    auto done = spill_store_->DrainCompleted();
-    if (done.empty()) return;
-    const PoolClock clk = NowClock();
-    for (auto& c : done) {
-      if (c.is_gdp) kv_pool_->CompleteAuxiliarySpill(c.aux_ticket, c.succeeded);
-      else admission_->CompleteSpill(c.page_id, c.succeeded, clk);
+    if (spill_store_ && admission_) {
+      auto done = spill_store_->DrainCompleted();
+      if (!done.empty()) {
+        const PoolClock clk = NowClock();
+        for (auto& c : done) {
+          if (c.is_gdp) kv_pool_->CompleteAuxiliarySpill(c.aux_ticket, c.succeeded);
+          else admission_->CompleteSpill(c.page_id, c.succeeded, clk);
+        }
+      }
     }
+    // H1: Finalize retiring tail segment as soon as its in-flight spills drain.
+    TryFinalizeRetiringSegment();
   }
   void ReclaimEvictedGdpCheckpoints() {
     if (!kv_pool_) return;
@@ -1339,6 +1362,7 @@ class NemoSession final : public ffi::SessionBackend {
     if (gr.status != GrowStatus::Ok && spill_store_ && kv_pool_->Counts().spilling_pages > 0) {
       spill_store_->Flush();
       DrainSpillCompletions();
+      if (need > 0) EnsurePagesOrExpand(need, 0);
       gr = try_append();
     }
 
@@ -1587,6 +1611,9 @@ template<class Network> class NemoEngine final : public ffi::EngineBackend {
       throw ffi::Failure(CRUCIBLE_E_REFUSED,"NemoChonk needs more free memory for these slots and cache");
     if (paged_opts.kv_pool_pages == 0 && paged_opts.kv_pages_per_segment == 0) {
       const uint64_t min_pages = KvPagePool::PagesForTokens(size_t(cap));
+      const uint32_t min_ctx_segs = std::clamp<uint32_t>(
+          uint32_t((min_pages + kKvDefaultPagesPerSegment - 1) / kKvDefaultPagesPerSegment),
+          1u, kKvMaxSegments);
       const uint64_t reserve_bytes = uint64_t(std::max(0, reserve_mib_)) << 20;
       const uint64_t cache_bytes = uint64_t(std::max(0, cfg.cache_mib)) << 20;
       const uint64_t fixed_extra = need + cache_bytes + reserve_bytes;
@@ -1594,18 +1621,22 @@ template<class Network> class NemoEngine final : public ffi::EngineBackend {
       const uint64_t kv_avail = uma_avail > fixed_extra ? (uma_avail - fixed_extra) : 0;
       const uint64_t raw_pages = kv_avail / kNemoPageBudgetBytes;
       const uint64_t max_uma_pages = raw_pages > uint64_t(cfg.slots) ? (raw_pages - uint64_t(cfg.slots)) : 0;
-      if (max_uma_pages < min_pages) {
+      const uint64_t max_uma_segs = max_uma_pages / kKvDefaultPagesPerSegment;
+      if (max_uma_pages < min_pages || max_uma_segs < uint64_t(min_ctx_segs)) {
         throw ffi::Failure(CRUCIBLE_E_REFUSED,"NemoChonk unified KV pool needs more free UMA memory for this context");
       }
       // Phase 2C: Chunked dynamic GPU segments (1024 pages = 402.25 MiB each).
-      // Start lean with min_segments=2 (~804.5 MiB) and expand smoothly on demand up to max_uma_pages!
+      // Start lean with min_segments=2 (~804.5 MiB) and expand smoothly on demand up to max_uma_segs!
+      // M2: Always round up target_pages to full segments and guarantee max_segs >= min_ctx_segs.
       const uint64_t target_pages = cfg.fit
           ? std::min<uint64_t>(max_uma_pages, uint64_t(kKvMaxSegments) * kKvDefaultPagesPerSegment)
           : std::min<uint64_t>(std::max<uint64_t>(min_pages * uint64_t(std::max(cfg.slots, 2)),
                                                   min_pages + cache_bytes / kNemoPagePayloadBytes),
                                max_uma_pages);
+      const uint32_t target_segs = uint32_t((target_pages + kKvDefaultPagesPerSegment - 1) / kKvDefaultPagesPerSegment);
       const uint32_t max_segs = std::clamp<uint32_t>(
-          uint32_t(target_pages / kKvDefaultPagesPerSegment), 1u, kKvMaxSegments);
+          std::min<uint32_t>(target_segs, uint32_t(std::min<uint64_t>(max_uma_segs, kKvMaxSegments))),
+          min_ctx_segs, kKvMaxSegments);
       paged_opts.kv_pages_per_segment = kKvDefaultPagesPerSegment;
       paged_opts.kv_max_segments = max_segs;
       paged_opts.kv_min_segments = std::min<uint32_t>(2u, max_segs);

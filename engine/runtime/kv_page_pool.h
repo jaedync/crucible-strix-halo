@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <cstdint>
 #include <cstring>
 #include <deque>
@@ -77,7 +78,10 @@ inline std::optional<double> ParsePsiSomeAvg10(std::string_view text) {
     const char* start = line.c_str() + pos + 6;
     char* end = nullptr;
     const double val = std::strtod(start, &end);
-    if (end == start || !std::isfinite(val) || val < 0.0) return std::nullopt;
+    if (end == start || (*end != '\0' && !std::isspace(static_cast<unsigned char>(*end))) ||
+        !std::isfinite(val) || val < 0.0) {
+      return std::nullopt;
+    }
     return val;
   }
   return std::nullopt;
@@ -424,6 +428,14 @@ class KvPagePool {
   uint32_t MinSegments() const noexcept { return min_segments_; }
   uint32_t MaxSegments() const noexcept { return max_segments_; }
   std::optional<uint32_t> RetiringSegmentId() const noexcept { return retiring_seg_; }
+  bool HasRetiringSegment() const noexcept { return retiring_seg_.has_value(); }
+  uint32_t NextExpandSegmentId() const noexcept { return static_cast<uint32_t>(segments_.size()); }
+  bool CanFinalizeRetiringSegment() const noexcept {
+    if (!retiring_seg_.has_value() || segments_.empty() || *retiring_seg_ != segments_.size() - 1) return false;
+    const SegmentDesc& tail = segments_[*retiring_seg_];
+    return tail.pages_active == 0 && tail.pages_cold == 0 && tail.pages_spilling == 0 &&
+           tail.pages_free == pages_per_segment_;
+  }
   uint64_t PageBytes() const noexcept { return config_.page_bytes; }
   uint32_t MaxActiveSequences() const noexcept { return config_.max_active_sequences; }
   PoolCounts Counts() const noexcept { return counts_; }

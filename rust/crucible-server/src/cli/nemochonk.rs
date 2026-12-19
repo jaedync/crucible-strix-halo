@@ -198,9 +198,13 @@ pub fn unified_kv_pool_pages(
         .checked_add(cache_mib as u64 * MIB)
         .and_then(|v| v.checked_add(reserve))
         .ok_or("NemoChonk: invalid admission reserve")?;
+    // M2: Reserve full 1024-page dynamic segments (ceil(min_pages / 1024) * 1024) so any admitted
+    // non-64K-aligned --ctx fits its full prompt inside dynamically allocated segments.
+    const PAGES_PER_SEGMENT: u64 = 1024;
     let min_pages = (ctx as u64).div_ceil(PAGE_TOKENS);
+    let min_seg_pages = min_pages.div_ceil(PAGES_PER_SEGMENT) * PAGES_PER_SEGMENT;
     let overflow_bytes = streams as u64 * PAGE_BUDGET_BYTES;
-    let min_kv_bytes = min_pages * PAGE_BUDGET_BYTES + overflow_bytes;
+    let min_kv_bytes = min_seg_pages * PAGE_BUDGET_BYTES + overflow_bytes;
     let budget = host
         .mem_available_kb
         .map(|a| a.min(host.mem_total_kb.unwrap_or(a)))
@@ -214,7 +218,7 @@ pub fn unified_kv_pool_pages(
     }
     let avail_for_kv = budget - fixed_total - overflow_bytes;
     let raw_pages = avail_for_kv / PAGE_BUDGET_BYTES;
-    Ok(raw_pages.max(min_pages))
+    Ok(raw_pages.max(min_seg_pages))
 }
 
 /// Return minimum device bytes before the host cache and reserve for default (`exact = false`) or

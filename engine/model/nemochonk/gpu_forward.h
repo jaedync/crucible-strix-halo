@@ -462,18 +462,25 @@ class UnifiedKvSlab {
     }
   }
 
-  void AllocateSegment(uint32_t seg_id) {
-    Require(configured_ && seg_id < max_segments_ && !segments_[seg_id].Data(), "invalid AllocateSegment");
-    segments_[seg_id].Allocate(size_t(pages_per_segment_) * kUnifiedPageBytes);
+  bool TryAllocateSegment(uint32_t seg_id) {
+    if (!configured_ || seg_id >= max_segments_ || segments_[seg_id].Data()) return false;
+    if (!segments_[seg_id].TryAllocate(size_t(pages_per_segment_) * kUnifiedPageBytes)) {
+      return false;
+    }
     BindSegmentBuffer(seg_id, segments_[seg_id].Data(), size_t(pages_per_segment_));
     ++allocated_segments_;
+    return true;
+  }
+
+  void AllocateSegment(uint32_t seg_id) {
+    Require(TryAllocateSegment(seg_id), "invalid or OOM AllocateSegment");
   }
 
   void FreeSegment(uint32_t seg_id) {
     Require(configured_ && seg_id < max_segments_ && segments_[seg_id].Data(), "invalid FreeSegment");
-    // Caller must have synchronized all kernels/copies referencing seg_id before calling FreeSegment.
-    UnbindSegmentSlot(seg_id);
+    // Synchronize all in-flight GPU work BEFORE clearing segment pointers to nullptr (H3).
     HIP_OK(hipStreamSynchronize(0));
+    UnbindSegmentSlot(seg_id);
     segments_[seg_id].Reset();
     --allocated_segments_;
   }
