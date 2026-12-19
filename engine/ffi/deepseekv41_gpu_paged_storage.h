@@ -139,7 +139,11 @@ class Dsv41GpuPagedStorage final : public Dsv41PagedStorage {
 
   int32_t Gpu(int32_t pool_pid) const {
     const int32_t pid = dsv::EncodeDsv41GpuPageId(pool_pid, slab_.pages_per_segment);
-    if (pid < 0 || !slab_.HasSegment(uint32_t(pid) >> dsv::kDsv41KvSegShift)) {
+    if (pid < 0) {
+      throw std::out_of_range("deepseekv41 gpu paged storage: pool page has no device segment");
+    }
+    const uint32_t seg = uint32_t(pid) >> dsv::kDsv41KvSegShift;
+    if (seg >= dsv::kDsv41KvMaxSegments || !slab_.HasSegment(seg)) {
       throw std::out_of_range("deepseekv41 gpu paged storage: pool page has no device segment");
     }
     return pid;

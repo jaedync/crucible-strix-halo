@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <limits>
 #include <locale>
 #include <map>
@@ -849,21 +850,700 @@ static void TestSessionPoolPlan() {
   sc.kv_pages_per_segment = 4096;
   sc.host_reserve_mib = 8192;
   const uint64_t seg = geom.SegmentAllocBytes(4096);
-  const uint64_t fixed = 2 * (uint64_t(geom.fixed_slot_bytes) + geom.page_payload_bytes) + geom.page_payload_bytes;
+  const uint64_t fixed =
+      2 * (uint64_t(geom.fixed_slot_bytes) + uint64_t(geom.rollback_bytes) + geom.page_payload_bytes) +
+      geom.page_payload_bytes;
   o = crucible::ffi::deepseekv41::PlanDsv41PagedKvOptions(sc, geom, 2, true, KvPrecisionTier::kNativeFp4Fp8,
                                                           (8192ULL << 20) + fixed + 10 * seg + seg / 2, "id");
   CHECK(o.pages_per_segment == 4096u && o.max_segments == 10u && o.min_segments == 2u && o.initial_segments == 2u);
   CHECK(o.spill_identity == "id" && o.tier == KvPrecisionTier::kNativeFp4Fp8 && o.mtp_enabled);
-  // No headroom still leaves one segment; explicit segment bounds win; page counts round down to a power of two.
+  // No headroom without explicit min_segments still leaves one segment; explicit min_segments fails closed.
   o = crucible::ffi::deepseekv41::PlanDsv41PagedKvOptions(sc, geom, 2, true, KvPrecisionTier::kNativeFp4Fp8, 0);
   CHECK(o.max_segments == 1u && o.min_segments == 1u);
   sc.kv_pages_per_segment = 3000;
   sc.kv_min_segments = 3;
   sc.kv_max_segments = 5;
   sc.state_dir = "/x";
-  o = crucible::ffi::deepseekv41::PlanDsv41PagedKvOptions(sc, geom, 1, false, KvPrecisionTier::kBf16, 0);
+  bool min_refused = false;
+  try {
+    (void)crucible::ffi::deepseekv41::PlanDsv41PagedKvOptions(sc, geom, 1, false, KvPrecisionTier::kBf16, 0);
+  } catch (const Failure& f) {
+    min_refused = (f.Status() == CRUCIBLE_E_REFUSED);
+  }
+  CHECK(min_refused);
+  const auto geom_bf16 = ComputeDsv41PagedKvGeometry(MakeFlashConfig(), false, KvPrecisionTier::kBf16);
+  o = crucible::ffi::deepseekv41::PlanDsv41PagedKvOptions(sc, geom_bf16, 1, false, KvPrecisionTier::kBf16,
+                                                          100ULL << 30);
   CHECK(o.pages_per_segment == 2048u && o.min_segments == 3u && o.max_segments == 5u && o.state_dir == "/x");
   CHECK(IsValidDsv41PagesPerSegment(o.pages_per_segment));
+}
+
+// Minimal synthetic config.json on disk for DeepseekV41HostServe CLI/event tests.
+static fs::path WriteTinyServeConfig(const std::string& tag) {
+  const fs::path dir = fs::current_path() / ("dsv41-serve-cfg-" + tag + "-" + std::to_string(::getpid()));
+  fs::remove_all(dir);
+  fs::create_directories(dir);
+  std::ofstream f(dir / "config.json");
+  f << R"({
+    "model_type": "deepseek_v41",
+    "vocab_size": 256,
+    "hidden_size": 64,
+    "intermediate_size": 128,
+    "moe_intermediate_size": 64,
+    "num_hidden_layers": 6,
+    "num_attention_heads": 4,
+    "num_key_value_heads": 4,
+    "n_routed_experts": 4,
+    "n_shared_experts": 1,
+    "num_experts_per_tok": 2,
+    "first_k_dense_replace": 2,
+    "max_position_embeddings": 1024,
+    "sliding_window": 6,
+    "kv_lora_rank": 32,
+    "q_lora_rank": 32,
+    "qk_nope_head_dim": 16,
+    "qk_rope_head_dim": 16,
+    "v_head_dim": 16,
+    "index_head_dim": 32,
+    "index_n_heads": 2,
+    "compress_ratios": [0, 0, 2, 2, 1, 1],
+    "kv_source_layer_ids": [2, 4],
+    "index_source_layer_ids": [2, 4, 5],
+    "engram_layer_ids": [1],
+    "engram_num_embeddings": [1000],
+    "engram_compressed_vocab_size": 64,
+    "bos_token_id": 1,
+    "eos_token_id": 2
+  })";
+  return dir;
+}
+
+// H2: ReleaseSequence spill path must read fresh thermal state (not stale CheapClock temp).
+static void TestH2_ReleaseSequenceFreshThermalAndStaleSampler() {
+  const auto tiny = MakeTinyConfig();
+  // Case 1: temp starts at 55 C at OpenSequence, rises to 76 C before ReleaseSequence without TickMaintenance.
+  {
+    const fs::path spill_dir = fs::current_path() / ("dsv41-h2-hot-" + std::to_string(::getpid()));
+    fs::remove_all(spill_dir);
+    {
+      FakePagedStorage storage(tiny, false, 4, 1, 1, 4);
+      auto opts = Opts(4, 1, 1, 1);
+      opts.state_dir = spill_dir.string();
+      opts.state_disk_gib = 1;
+      opts.state_disk_write_gib_per_day = 10;
+      Dsv41PagedKvManager mgr(tiny, storage, opts);
+      mgr.SetNvmeTempOverrideForTest(55.0);
+
+      const auto p1 = Seq(128, 101);
+      auto r1 = mgr.OpenSequence(0, 1, 1, kLocalTenant, "", p1, kNoImages, false, "auto", true);
+      CHECK(r1.admitted);
+      mgr.MarkWrittenTokens(1, 128);
+      mgr.CanonicalizeCompletedBlocks(0, 1, 2);
+      mgr.ReleaseSequence(0, 1, true);
+      CHECK(mgr.Pool().Counts().cold_cached_pages == 2u);
+
+      // Fill remaining 2 pages so free_pages == 0 (< low_water) when seq 2 releases.
+      const auto p2 = Seq(128, 202);
+      auto r2 = mgr.OpenSequence(1, 2, 2, kLocalTenant, "", p2, kNoImages, false, "auto", true);
+      CHECK(r2.admitted);
+      mgr.MarkWrittenTokens(2, 128);
+      mgr.CanonicalizeCompletedBlocks(1, 2, 2);
+
+      // Advance NVMe temperature directly in the thermal reader (no OpenSequence/TickMaintenance).
+      mgr.ThermalReaderForTest().SetOverride(76.0);
+      mgr.ReleaseSequence(1, 2, true);
+      mgr.FlushSpills();
+      CHECK(mgr.Pool().GetSpillBudget().Stats().drop_thermal > 0u);
+      CHECK(mgr.Pool().Stats().spills_enqueued == 0u);
+      CHECK(mgr.SpillStore()->SpilledPagesOnDisk() == 0u);
+    }
+    fs::remove_all(spill_dir);
+  }
+  // Case 2: stale thermal sampler (> max_age) fails closed (+inf -> DropThermal, zero disk writes).
+  {
+    const fs::path spill_dir = fs::current_path() / ("dsv41-h2-stale-" + std::to_string(::getpid()));
+    fs::remove_all(spill_dir);
+    {
+      FakePagedStorage storage(tiny, false, 4, 1, 1, 4);
+      auto opts = Opts(4, 1, 1, 1);
+      opts.state_dir = spill_dir.string();
+      opts.state_disk_gib = 1;
+      opts.state_disk_write_gib_per_day = 10;
+      Dsv41PagedKvManager mgr(tiny, storage, opts);
+      mgr.SetNvmeTempOverrideForTest(55.0);
+
+      const auto p1 = Seq(128, 103);
+      CHECK(mgr.OpenSequence(0, 1, 1, kLocalTenant, "", p1, kNoImages, false, "auto", true).admitted);
+      mgr.MarkWrittenTokens(1, 128);
+      mgr.CanonicalizeCompletedBlocks(0, 1, 2);
+      mgr.ReleaseSequence(0, 1, true);
+
+      const auto p2 = Seq(128, 204);
+      CHECK(mgr.OpenSequence(1, 2, 2, kLocalTenant, "", p2, kNoImages, false, "auto", true).admitted);
+      mgr.MarkWrittenTokens(2, 128);
+      mgr.CanonicalizeCompletedBlocks(1, 2, 2);
+
+      // Stop sampler and expire the reading without refreshing cached_temp_c_.
+      mgr.ThermalReaderForTest().StopSampler();
+      mgr.ThermalReaderForTest().SetOverride(std::nullopt);
+      mgr.ThermalReaderForTest().SetMaxReadingAgeForTest(std::chrono::milliseconds(0));
+      usleep(2000);
+      mgr.ReleaseSequence(1, 2, true);
+      mgr.FlushSpills();
+      CHECK(mgr.Pool().GetSpillBudget().Stats().drop_thermal > 0u);
+      CHECK(mgr.Pool().Stats().spills_enqueued == 0u);
+      CHECK(mgr.SpillStore()->SpilledPagesOnDisk() == 0u);
+    }
+    fs::remove_all(spill_dir);
+  }
+}
+
+// H3 + L1: Serve EmitEvents emits {"event":"paused",...} for kEventPaused and never sets pool_limit on stop.
+static void TestH3AndL1_ServeEventsPausedAndStopPoolLimit() {
+  struct StubSession final : public DeepseekV41Session {
+    SessionInfo Info() const override { return {2, 1024, 1, 1}; }
+    bool Poisoned() const override { return false; }
+    bool HasVisionLoaded() const noexcept override { return false; }
+    uint64_t VisionImagesEncoded() const noexcept override { return 0; }
+    bool UsesUnifiedKv() const noexcept override { return true; }
+    void SetEngramTokenMap(std::vector<int>) override {}
+    Events Open(uint64_t id, const OpenRequest&) override {
+      Event ev;
+      ev.kind = CRUCIBLE_EVENT_OPENED;
+      ev.request_id = id;
+      ev.slot_generation = id;
+      ev.slot_context = 1024;
+      return {ev};
+    }
+    Events OpenWithImages(uint64_t id, const OpenRequest& r, std::vector<Dsv41ImageInput>) override {
+      return Open(id, r);
+    }
+    Events PrefillChunk(uint64_t id, size_t& cursor) override {
+      cursor = 1;
+      Event ev;
+      ev.kind = CRUCIBLE_EVENT_TOKEN;
+      ev.request_id = id;
+      ev.slot_generation = id;
+      ev.token = 5;
+      return {ev};
+    }
+    Events Step(const std::vector<uint64_t>& ids) override {
+      Events out;
+      if (ids.size() == 2u) {
+        Event p;
+        p.kind = kEventPaused;
+        p.request_id = ids[1];
+        p.slot_generation = ids[1];
+        p.message = "kv_pool_lifo";
+        out.push_back(std::move(p));
+        Event t;
+        t.kind = CRUCIBLE_EVENT_TOKEN;
+        t.request_id = ids[0];
+        t.slot_generation = ids[0];
+        t.token = 2;
+        out.push_back(std::move(t));
+        // L1: stopped=true with pool_limit=true must emit finish_reason="stop" WITHOUT pool_limit=true.
+        Event d;
+        d.kind = CRUCIBLE_EVENT_DONE;
+        d.request_id = ids[0];
+        d.slot_generation = ids[0];
+        d.stopped = true;
+        d.pool_limit = true;
+        d.prompt_tokens = 1;
+        d.completion_tokens = 2;
+        d.slot_context = 1024;
+        out.push_back(std::move(d));
+      }
+      return out;
+    }
+    Events VerifyStep(const std::vector<uint64_t>& ids) override { return Step(ids); }
+    Events SpecStep(uint64_t id) override { return Step({id}); }
+    void Settle() override {}
+    void Close(uint64_t) override {}
+  };
+  struct StubEngine final : public EngineBackend {
+    EngineInfo Info() const override { return {256, 1024, 64, 2, 6, 64, false, false, false}; }
+    std::unique_ptr<SessionBackend> CreateSession(const SessionConfig&) override {
+      return std::make_unique<StubSession>();
+    }
+    void CopyLogits(int, int, float*) override {}
+    int LogitRows() const override { return 0; }
+  };
+
+  const fs::path cfg_dir = WriteTinyServeConfig("h3l1");
+  std::vector<std::string> lines;
+  ServeConfig sc;
+  sc.checkpoint = cfg_dir.string();
+  sc.args = {"--ctx", "1024", "--streams", "2", "--kv-pages-per-segment", "2", "--kv-min-segments", "1",
+             "--kv-max-segments", "1"};
+  DeepseekV41HostServe srv(
+      sc, [&](std::string_view l) { lines.emplace_back(l); },
+      [](const LoadConfig&, bool) { return std::make_unique<StubEngine>(); });
+  (void)srv.Command(R"({"op":"open","request_id":1,"request":{"ids":[3],"max_tokens":4}})");
+  (void)srv.Command(R"({"op":"open","request_id":2,"request":{"ids":[4],"max_tokens":4}})");
+  const size_t before_step = lines.size();
+  (void)srv.Command(R"({"op":"step","request_ids":[1,2]})");
+  bool saw_paused = false;
+  bool saw_error = false;
+  bool saw_done_stop = false;
+  bool saw_done_pool_limit = false;
+  for (size_t i = before_step; i < lines.size(); ++i) {
+    if (lines[i].find(R"("event":"paused")") != std::string::npos &&
+        lines[i].find(R"("request_id":2)") != std::string::npos &&
+        lines[i].find(R"("reason":"kv_pool_lifo")") != std::string::npos) {
+      saw_paused = true;
+    }
+    if (lines[i].find(R"("event":"error")") != std::string::npos) saw_error = true;
+    if (lines[i].find(R"("event":"done")") != std::string::npos) {
+      if (lines[i].find(R"("finish_reason":"stop")") != std::string::npos) saw_done_stop = true;
+      if (lines[i].find(R"("pool_limit":true)") != std::string::npos) saw_done_pool_limit = true;
+    }
+  }
+  CHECK(saw_paused);
+  CHECK(!saw_error);
+  CHECK(saw_done_stop);
+  CHECK(!saw_done_pool_limit);
+  (void)srv.Command(R"({"op":"shutdown"})");
+  CHECK(srv.Finish() == 0);
+  fs::remove_all(cfg_dir);
+}
+
+// H4: Reloading an ineligible .gdp checkpoint inside OpenSequence must NOT evict a usable in-RAM
+// checkpoint matched by PeekMatchTokens.
+static void TestH4_ReloadPreservesMatchedInRamCheckpoint() {
+  const auto tiny = MakeTinyConfig();
+  const fs::path spill_dir = fs::current_path() / ("dsv41-h4-" + std::to_string(::getpid()));
+  fs::remove_all(spill_dir);
+  {
+    FakePagedStorage storage(tiny, false, 16, 1, 1, 4);
+    auto opts = Opts(16, 1, 1, 1, /*mtp=*/true);
+    opts.state_dir = spill_dir.string();
+    opts.state_disk_gib = 1;
+    opts.state_disk_write_gib_per_day = 10;
+    // Cap ckpt_store_ at its minimum of 4 entries so reloading 1 .gdp evicts the LRU front.
+    opts.cache_budget_bytes = 1;
+    Dsv41PagedKvManager mgr(tiny, storage, opts);
+    mgr.SetNvmeTempOverrideForTest(45.0);
+
+    // Seq 1: 128 tokens (2 blocks). Block 0 has an MTP-valid checkpoint; block 1 has an MTP-invalid one.
+    const auto p = Seq(128, 55);
+    auto r1 = mgr.OpenSequence(0, 1, 1, kLocalTenant, "", p, kNoImages, true, "auto", true);
+    CHECK(r1.admitted);
+    mgr.MarkWrittenTokens(1, 128);
+    mgr.CanonicalizeCompletedBlocks(0, 1, 2);
+    CHECK(mgr.CaptureCheckpoint(0, 1, r1.effective_tenant, std::span<const int>(p).first(64), kNoImages,
+                                Coherent(64, /*mtp=*/true), false));
+    CHECK(mgr.CaptureCheckpoint(0, 1, r1.effective_tenant, p, kNoImages, Coherent(128, /*mtp=*/false), false));
+    mgr.ReleaseSequence(0, 1, true);
+
+    // Spill ONLY the leaf (block 1, with MTP-invalid checkpoint) to SSD. Block 0 stays in RAM!
+    CHECK(mgr.SpillColdPages(1) == 1u);
+    mgr.FlushSpills();
+    CHECK(mgr.SpillStore()->SpilledPagesOnDisk() == 1u);
+
+    // Fill the remaining 3 slots of ckpt_store_ (cap == 4) so block 0's checkpoint sits at LRU front.
+    for (int k = 0; k < 3; ++k) {
+      const auto u = Seq(64, 100 + k);
+      const uint64_t sid = uint64_t(10 + k);
+      auto ru = mgr.OpenSequence(1, sid, sid, kLocalTenant, "", u, kNoImages, false, "auto", true);
+      CHECK(ru.admitted);
+      mgr.MarkWrittenTokens(sid, 64);
+      mgr.CanonicalizeCompletedBlocks(1, sid, 1);
+      CHECK(mgr.CaptureCheckpoint(1, sid, ru.effective_tenant, u, kNoImages, Coherent(64, false), false));
+      mgr.ReleaseSequence(1, sid, true);
+    }
+    CHECK(mgr.CheckpointStoreSizeForTest() == 4u);
+
+    // Prompt Q = p + [99] (129 tokens). Short suffix (1 < sliding_window=6) makes block 1's mtp=false
+    // checkpoint ineligible for need_mtp=true, while block 0's mtp=true checkpoint IS eligible!
+    auto q = p;
+    q.push_back(99);
+    const size_t peek = mgr.PeekMatchTokens(kLocalTenant, "", q, kNoImages, /*need_mtp=*/true);
+    CHECK(peek == 64u);
+
+    auto rq = mgr.OpenSequence(2, 99, 99, kLocalTenant, "", q, kNoImages, /*need_mtp=*/true, "auto", true);
+    CHECK(rq.admitted);
+    // Block 0's matched in-RAM checkpoint must survive reloading block 1's ineligible .gdp checkpoint!
+    CHECK(rq.matched_tokens == 64u);
+    CHECK(rq.matched_mtp_valid);
+    mgr.ReleaseSequence(2, 99, false);
+  }
+  fs::remove_all(spill_dir);
+}
+
+// M1: Orphaned off-grid checkpoints must be pruned once their ancestor full page leaves both RAM and SSD.
+static void TestM1_OrphanedOffGridCheckpointPruning() {
+  const auto tiny = MakeTinyConfig();
+  FakePagedStorage storage(tiny, false, 4, 1, 1, 2);
+  Dsv41PagedKvManager mgr(tiny, storage, Opts(4, 1, 1, 1));
+  const auto p1 = Seq(100, 31);  // 1 full page + 36 tail
+  auto r1 = mgr.OpenSequence(0, 1, 1, kLocalTenant, "", p1, kNoImages, false, "auto", true);
+  CHECK(r1.admitted);
+  mgr.MarkWrittenTokens(1, 100);
+  mgr.CanonicalizeCompletedBlocks(0, 1, 1);
+  CHECK(mgr.CaptureCheckpoint(0, 1, r1.effective_tenant, p1, kNoImages, Coherent(100), false));
+  mgr.ReleaseSequence(0, 1, true);
+  CHECK(mgr.CachedBytes() > 0u);
+
+  // Evict p1's cold ancestor full page by occupying all 4 pages of the pool.
+  const auto p2 = Seq(256, 77);
+  auto r2 = mgr.OpenSequence(1, 2, 2, kLocalTenant, "", p2, kNoImages, false, "auto", false);
+  CHECK(r2.admitted);
+  mgr.ReleaseSequence(1, 2, false);
+  mgr.TickMaintenance();
+  CHECK(mgr.Pool().Counts().cold_cached_pages == 0u);
+  CHECK(mgr.CachedBytes() == 0u);
+}
+
+// M2: Pool CLI validation and startup UMA/rollback/explicit min_segments headroom checks.
+static void TestM2_PoolCliValidationAndStartupHeadroom() {
+  const fs::path cfg_dir = WriteTinyServeConfig("m2");
+  auto expect_serve_rejected = [&](std::vector<std::string> extra) {
+    ServeConfig sc;
+    sc.checkpoint = cfg_dir.string();
+    sc.args = {"--ctx", "128", "--streams", "1"};
+    sc.args.insert(sc.args.end(), extra.begin(), extra.end());
+    bool rejected = false;
+    try {
+      DeepseekV41HostServe srv(sc, [](std::string_view) {});
+    } catch (const ServeEnded& e) {
+      rejected = (e.Status() == CRUCIBLE_E_INVALID_ARGUMENT && e.ExitStatus() == 2);
+    }
+    CHECK(rejected);
+  };
+  // Reject --kv-min-segments > --kv-max-segments.
+  expect_serve_rejected({"--kv-pages-per-segment", "4", "--kv-min-segments", "4", "--kv-max-segments", "2"});
+  // Reject --kv-min-segments / --kv-max-segments without --kv-pages-per-segment or --kv-pool-pages.
+  expect_serve_rejected({"--kv-min-segments", "2"});
+  expect_serve_rejected({"--kv-max-segments", "4"});
+  // Reject passing both --kv-pool-pages and --kv-pages-per-segment.
+  expect_serve_rejected({"--kv-pool-pages", "4", "--kv-pages-per-segment", "4"});
+  fs::remove_all(cfg_dir);
+
+  // Rollback bytes must be accounted for in startup headroom.
+  const auto geom = ComputeDsv41PagedKvGeometry(MakeFlashConfig(), /*include_mtp=*/true);
+  CHECK(geom.rollback_bytes > 0u);
+  const uint64_t seg = geom.SegmentAllocBytes(4096);
+  const uint64_t reserve = 8192ULL << 20;
+  const uint64_t n_slots = 4;
+  const uint64_t fixed_no_rb = n_slots * (uint64_t(geom.fixed_slot_bytes) + geom.page_payload_bytes) +
+                               geom.page_payload_bytes;
+  // Give enough headroom for 3 segments without rollback_bytes, but only 2 segments once n_slots*rollback_bytes counts.
+  const uint64_t avail_tight = reserve + fixed_no_rb + 3 * seg;
+  SessionConfig sc;
+  sc.kv_pages_per_segment = 4096;
+  sc.host_reserve_mib = 8192;
+  auto o = PlanDsv41PagedKvOptions(sc, geom, int(n_slots), true, KvPrecisionTier::kNativeFp4Fp8, avail_tight);
+  CHECK(o.max_segments == 2u);
+
+  // Explicit --kv-min-segments exceeding available headroom must fail closed.
+  sc.kv_min_segments = 4;
+  sc.kv_max_segments = 8;
+  bool refused = false;
+  try {
+    (void)PlanDsv41PagedKvOptions(sc, geom, int(n_slots), true, KvPrecisionTier::kNativeFp4Fp8, avail_tight);
+  } catch (const Failure& f) {
+    refused = (f.Status() == CRUCIBLE_E_REFUSED);
+  }
+  CHECK(refused);
+
+  // GPU GTT+VRAM headroom (HostPressureReader::ProbeDrm) constrains segments even when host RAM is huge.
+  sc = {};
+  sc.kv_pages_per_segment = 4096;
+  sc.host_reserve_mib = 8192;
+  const uint64_t fixed_with_rb = fixed_no_rb + n_slots * uint64_t(geom.rollback_bytes);
+  crucible::nemochonk::GpuMemCounters gpu;
+  gpu.gtt_total = reserve + fixed_with_rb + 5 * seg;
+  gpu.gtt_used = 3 * seg;  // Leaves room for exactly 2 segments above reserve + fixed_with_rb.
+  auto o_gpu = PlanDsv41PagedKvOptions(sc, geom, int(n_slots), true, KvPrecisionTier::kNativeFp4Fp8,
+                                       100ULL << 30, "", gpu);
+  CHECK(o_gpu.max_segments == 2u);
+  // Explicit --kv-min-segments exceeding GPU GTT headroom must also fail closed.
+  sc.kv_min_segments = 3;
+  sc.kv_max_segments = 5;
+  bool gpu_refused = false;
+  try {
+    (void)PlanDsv41PagedKvOptions(sc, geom, int(n_slots), true, KvPrecisionTier::kNativeFp4Fp8,
+                                  100ULL << 30, "", gpu);
+  } catch (const Failure& f) {
+    gpu_refused = (f.Status() == CRUCIBLE_E_REFUSED);
+  }
+  CHECK(gpu_refused);
+
+  // Configured expert store arena reduces host UMA headroom.
+  sc = {};
+  sc.kv_pages_per_segment = 4096;
+  sc.host_reserve_mib = 8192;
+  const uint64_t expert_arena = 2 * seg;
+  const uint64_t avail_for_5 = reserve + fixed_with_rb + 5 * seg;
+  auto o_exp = PlanDsv41PagedKvOptions(sc, geom, int(n_slots), true, KvPrecisionTier::kNativeFp4Fp8,
+                                       avail_for_5, "", std::nullopt, expert_arena);
+  CHECK(o_exp.max_segments == 3u);
+}
+
+// M3: OpenSequence must still reload spilled prefix pages when free==0 && cold==0 but CanExpandSegment() is true.
+static void TestM3_ReloadSpilledPrefixWhenCanExpand() {
+  const auto tiny = MakeTinyConfig();
+  const fs::path spill_dir = fs::current_path() / ("dsv41-m3-" + std::to_string(::getpid()));
+  fs::remove_all(spill_dir);
+  {
+    FakePagedStorage storage(tiny, false, 2, 1, 3, 4);
+    auto opts = Opts(2, 1, 1, 3);
+    opts.state_dir = spill_dir.string();
+    opts.state_disk_gib = 1;
+    opts.state_disk_write_gib_per_day = 10;
+    Dsv41PagedKvManager mgr(tiny, storage, opts);
+    mgr.SetNvmeTempOverrideForTest(45.0);
+    mgr.SetHostPressureOverrideForTest(crucible::nemochonk::HostPressureSample{100ULL << 30, 0.1, true});
+
+    // Seq 1 writes 128 tokens (2 pages) and spills them to SSD.
+    const auto p1 = Seq(128, 61);
+    auto r1 = mgr.OpenSequence(0, 1, 1, kLocalTenant, "", p1, kNoImages, false, "auto", true);
+    CHECK(r1.admitted);
+    mgr.MarkWrittenTokens(1, 128);
+    mgr.CanonicalizeCompletedBlocks(0, 1, 2);
+    CHECK(mgr.CaptureCheckpoint(0, 1, r1.effective_tenant, p1, kNoImages, Coherent(128), false));
+    mgr.ReleaseSequence(0, 1, true);
+    CHECK(mgr.SpillColdPages(2) == 2u);
+    mgr.FlushSpills();
+    CHECK(mgr.SpillStore()->SpilledPagesOnDisk() == 2u);
+
+    // Fill both pages of segment 0 with active seq 2 while host pressure prevents expansion so
+    // free_pages == 0 and cold_cached_pages == 0; then restore headroom so CanExpandSegment() succeeds on seq 3.
+    mgr.SetHostPressureOverrideForTest(crucible::nemochonk::HostPressureSample{0, 0.1, true});
+    const auto p2 = Seq(128, 62);
+    CHECK(mgr.OpenSequence(1, 2, 2, kLocalTenant, "", p2, kNoImages, false, "auto", false).admitted);
+    CHECK(mgr.Pool().AllocatedSegments() == 1u);
+    CHECK(mgr.Pool().Counts().free_pages == 0u);
+    CHECK(mgr.Pool().Counts().cold_cached_pages == 0u);
+    CHECK(mgr.Pool().CanExpandSegment());
+    mgr.SetHostPressureOverrideForTest(crucible::nemochonk::HostPressureSample{100ULL << 30, 0.1, true});
+
+    // Open seq 3 matching p1 + [88]: must expand a segment, reload p1 from SSD, and hit 128 tokens!
+    auto p3 = p1;
+    p3.push_back(88);
+    auto r3 = mgr.OpenSequence(2, 3, 3, kLocalTenant, "", p3, kNoImages, false, "auto", true);
+    CHECK(r3.admitted);
+    CHECK(r3.matched_tokens == 128u);
+    mgr.ReleaseSequence(1, 2, false);
+    mgr.ReleaseSequence(2, 3, false);
+  }
+  fs::remove_all(spill_dir);
+}
+
+// L2: Overflow-segment bounds check in EncodeDsv41GpuPageId.
+static void TestL2_OverflowSegmentBounds() {
+  CHECK(EncodeDsv41GpuPageId(int32_t(kDsv41KvMaxSegments * 4096u), 4096u) == -1);
+  CHECK(EncodeDsv41GpuPageId(int32_t(kDsv41KvMaxSegments * 1u), 1u) == -1);
+  CHECK(EncodeDsv41GpuPageId(int32_t((kDsv41KvMaxSegments - 1u) * 4096u + 4095u), 4096u) ==
+        int32_t(((kDsv41KvMaxSegments - 1u) << kDsv41KvSegShift) | 4095u));
+}
+
+// L3: ShrinkTailSegmentNow must preserve is_protected on spilled cold pages and checkpoints.
+static void TestL3_ShrinkTailPreservesProtectedFlag() {
+  const auto tiny = MakeTinyConfig();
+  const fs::path spill_dir = fs::current_path() / ("dsv41-l3-" + std::to_string(::getpid()));
+  fs::remove_all(spill_dir);
+  {
+    FakePagedStorage storage(tiny, false, 4, 2, 2, 4);
+    auto opts = Opts(4, 2, 1, 2);
+    opts.idle_shrink_seconds = 3600.0;
+    opts.state_dir = spill_dir.string();
+    opts.state_disk_gib = 1;
+    opts.state_disk_write_gib_per_day = 10;
+    Dsv41PagedKvManager mgr(tiny, storage, opts);
+    mgr.SetNvmeTempOverrideForTest(45.0);
+    mgr.SetHostPressureOverrideForTest(crucible::nemochonk::HostPressureSample{100ULL << 30, 0.1, true});
+
+    // Fill segment 0 (4 pages) with active seq 0 so seq 1's 2 pages land on tail segment 1, leaving 2 free pages.
+    const auto p0 = Seq(256, 70);
+    CHECK(mgr.OpenSequence(0, 1, 1, kLocalTenant, "", p0, kNoImages, false, "auto", false).admitted);
+
+    const auto p1 = Seq(128, 71);
+    auto r1 = mgr.OpenSequence(1, 2, 2, kLocalTenant, "", p1, kNoImages, false, "auto", true);
+    CHECK(r1.admitted);
+    mgr.MarkWrittenTokens(2, 128);
+    mgr.CanonicalizeCompletedBlocks(1, 2, 2);
+    CHECK(mgr.CaptureCheckpoint(1, 2, r1.effective_tenant, p1, kNoImages, Coherent(128), false));
+    mgr.ReleaseSequence(1, 2, true);
+
+    // Hit p1 once so its 2 cold pages on tail segment 1 promote to the protected tier.
+    auto p1_hit = p1;
+    p1_hit.push_back(42);
+    auto r1b = mgr.OpenSequence(1, 3, 3, kLocalTenant, "", p1_hit, kNoImages, false, "auto", true);
+    CHECK(r1b.admitted && r1b.matched_tokens == 128u);
+    mgr.ReleaseSequence(1, 3, true);
+    mgr.ReleaseSequence(0, 1, false);
+    const auto [prob, prot] = mgr.Pool().ColdTierPageCounts();
+    CHECK(prot >= 2u);
+    // Clear any files written by proven write-through so we inspect ONLY files written by ShrinkTailSegmentNow.
+    mgr.FlushSpills();
+    for (const auto& entry : fs::recursive_directory_iterator(spill_dir)) {
+      if (entry.is_regular_file() &&
+          (entry.path().extension() == ".kvp" || entry.path().extension() == ".gdp")) {
+        fs::remove(entry.path());
+      }
+    }
+    (void)mgr.ShrinkTailSegmentNow(/*allow_spill_cold=*/true);
+    mgr.FlushSpills();
+
+    int kvp_checked = 0;
+    int gdp_checked = 0;
+    for (const auto& entry : fs::recursive_directory_iterator(spill_dir)) {
+      if (!entry.is_regular_file()) continue;
+      const auto ext = entry.path().extension();
+      if (ext != ".kvp" && ext != ".gdp") continue;
+      std::ifstream f(entry.path(), std::ios::binary);
+      uint8_t hdr[16]{};
+      f.read(reinterpret_cast<char*>(hdr), 16);
+      CHECK(f.gcount() == 16);
+      // Byte 12 holds little-endian flags u32; bit 0 is kFlagProtected.
+      CHECK((hdr[12] & 1u) != 0u);
+      if (ext == ".kvp") ++kvp_checked;
+      if (ext == ".gdp") ++gdp_checked;
+    }
+    CHECK(kvp_checked >= 1);
+    CHECK(gdp_checked >= 1);
+  }
+  fs::remove_all(spill_dir);
+}
+
+// H1: Routed thinking (think_moe_top_k > 0) must not canonicalize decode blocks into the shared prefix tree.
+static void TestH1_RoutedThinkingDoesNotCanonicalizeDecodeBlocks() {
+  CHECK(Dsv41CanCanonicalizeDecode("auto", 0));
+  CHECK(!Dsv41CanCanonicalizeDecode("bypass", 0));
+  CHECK(!Dsv41CanCanonicalizeDecode("auto", 4));
+  CHECK(Dsv41CloseCanonicalizeBlocks(128, 64, 0) == 2u);
+  CHECK(Dsv41CloseCanonicalizeBlocks(128, 64, 4) == 1u);
+  CHECK(Dsv41CloseCanonicalizeBlocks(64, 128, 4) == 1u);
+
+  const auto tiny = MakeTinyConfig();
+  FakePagedStorage storage(tiny, false, 8, 1, 1, 2);
+  Dsv41PagedKvManager mgr(tiny, storage, Opts(8, 1, 1, 1));
+  const auto prompt = Seq(64, 13);
+  const auto decoded = Seq(64, 29);
+  auto r1 = mgr.OpenSequence(0, 1, 1, kLocalTenant, "", prompt, kNoImages, false, "auto", true);
+  CHECK(r1.admitted);
+  mgr.MarkWrittenTokens(1, prompt.size());
+  mgr.CanonicalizeCompletedBlocks(0, 1, prompt.size() / kKvPageTokens);
+  // Decode 64 tokens under think_moe_top_k = 4: can_canonicalize must be false.
+  CHECK(mgr.CommitDecodeTokens(0, 1, decoded, Dsv41CanCanonicalizeDecode("auto", /*think_moe_top_k=*/4),
+                               /*allow_preempt=*/false, [](uint64_t) {}) == Dsv41PagedKvManager::CommitOutcome::Ok);
+  // Close under think_moe_top_k = 4 caps canonicalization to prompt blocks (block 0 only).
+  mgr.CanonicalizeCompletedBlocks(0, 1, Dsv41CloseCanonicalizeBlocks(128, prompt.size(), /*think_moe_top_k=*/4));
+  mgr.ReleaseSequence(0, 1, true);
+
+  // Only prompt block 0 is cached in the prefix tree; decode block 1 was NOT canonicalized.
+  CHECK(mgr.Pool().Counts().cold_cached_pages == 1u);
+  std::vector<int> full = prompt;
+  full.insert(full.end(), decoded.begin(), decoded.end());
+  const PrefixPlan plan = mgr.Pool().PlanPrefix(r1.effective_tenant, full, {});
+  CHECK(plan.matched_nodes.size() == 1u);
+}
+
+// H3: With 2 active streams on a 2-page pool (max_segments=1), the newer sequence is LIFO-paused so the
+// older sequence completes instead of failing with SingleSessionCeiling / pool_limit.
+static void TestH3_TwoStreamTwoPagePoolLifoPause() {
+  const auto tiny = MakeTinyConfig();
+  FakePagedStorage storage(tiny, false, 2, 1, 1, 2);
+  Dsv41PagedKvManager mgr(tiny, storage, Opts(2, 1, 1, 1));
+  const auto p1 = Seq(64, 41);
+  const auto p2 = Seq(64, 42);
+  CHECK(mgr.OpenSequence(0, 1, 1, kLocalTenant, "", p1, kNoImages, false, "auto", false).admitted);
+  CHECK(mgr.OpenSequence(1, 2, 2, kLocalTenant, "", p2, kNoImages, false, "auto", false).admitted);
+  CHECK(mgr.Pool().Counts().free_pages == 0u);
+
+  std::vector<uint64_t> paused;
+  // Pre-step reservation for older seq 1 LIFO-pauses newer seq 2 before forward runs.
+  const auto cap = mgr.EnsureCapacityForStep(
+      1, 1, /*allow_preempt=*/true,
+      [&](uint64_t victim) {
+        paused.push_back(victim);
+        mgr.PauseSequence(1, victim, /*keep_in_cache=*/true);
+      },
+      /*extra_reserved_pages=*/0);
+  CHECK(cap == Dsv41PagedKvManager::CommitOutcome::Ok);
+  CHECK(paused.size() == 1u && paused[0] == 2u);
+  CHECK(mgr.Pool().ActiveSequenceCount() == 1u);
+
+  // Older seq 1 now commits all 64 decoded tokens cleanly without hitting pool_limit.
+  const auto dec = Seq(64, 43);
+  CHECK(mgr.CommitDecodeTokens(0, 1, dec, true, /*allow_preempt=*/true, [](uint64_t) {}) ==
+        Dsv41PagedKvManager::CommitOutcome::Ok);
+  CHECK(mgr.WrittenTokens(1) == 128u);
+  mgr.ReleaseSequence(0, 1, false);
+  CHECK(mgr.Pool().Counts().Conserved());
+}
+
+// H4: StageDsv41MissedImages stages [actual_matched, planned_restored) and fails cleanly on invalid files.
+static void TestH4_StageMissedImagesRange() {
+  const fs::path img_dir = fs::current_path() / ("dsv41-h4-img-" + std::to_string(::getpid()));
+  fs::remove_all(img_dir);
+  fs::create_directories(img_dir);
+  const DeepseekV41VisionGeometry vg = kDeepseekV41TinyVision;
+  auto write_rgb = [&](const std::string& name, uint8_t fill) -> Dsv41ImageInput {
+    const fs::path p = img_dir / name;
+    Dsv41ImageInput img;
+    img.height = 32;
+    img.width = 32;
+    img.path = p.string();
+    std::vector<uint8_t> raw(img.Bytes(), fill);
+    {
+      std::ofstream f(p, std::ios::binary);
+      f.write(reinterpret_cast<const char*>(raw.data()), static_cast<std::streamsize>(raw.size()));
+    }
+    img.digest = ComputeDsv41ImageDigest(img.height, img.width, raw.data(), raw.size());
+    return img;
+  };
+
+  Dsv41ImageInput img0 = write_rgb("img0.rgb", 0x11);
+  img0.offset = 10;  // Inside [0, 64): skipped when planned_restored == 64.
+  Dsv41ImageInput img1 = write_rgb("img1.rgb", 0x22);
+  img1.offset = 70;  // Past planned_restored == 64: already staged during PeekMatchTokens.
+  std::vector<Dsv41ImageInput> imgs;
+  imgs.push_back(img0);
+  imgs.push_back(img1);
+
+  std::vector<Dsv41StagedImage> staged(2);
+  staged[1] = VerifyAndStageDsv41Image(imgs[1], true);
+  CHECK(!staged[0].verified && staged[1].verified);
+
+  // Actual match fell back from 64 -> 0: StageDsv41MissedImages must stage img0 without re-staging img1.
+  StageDsv41MissedImages(imgs, vg, /*actual_matched=*/0, /*planned_restored=*/64, staged);
+  CHECK(staged[0].verified && staged[0].rgb.size() == img0.Bytes() && staged[0].rgb[0] == 0x11);
+  CHECK(staged[1].verified && staged[1].rgb[0] == 0x22);
+
+  // Corrupt digest on missed image throws cleanly.
+  imgs[0].digest[0] = (imgs[0].digest[0] == 'a') ? 'b' : 'a';
+  std::vector<Dsv41StagedImage> bad_staged(2);
+  bad_staged[1] = VerifyAndStageDsv41Image(imgs[1], true);
+  bool threw = false;
+  try {
+    StageDsv41MissedImages(imgs, vg, /*actual_matched=*/0, /*planned_restored=*/64, bad_staged);
+  } catch (const std::exception&) {
+    threw = true;
+  }
+  CHECK(threw);
+  fs::remove_all(img_dir);
+}
+
+// M4: Engram token map generation is a deterministic content hash, never a process-local counter.
+static void TestM4_EngramTokenMapContentHash() {
+  CHECK(HashDsv41EngramTokenMap({}) == 0u);
+  const std::vector<int> map_a = {0, 1, 2, 3, 4, 5, 6, 7};
+  const std::vector<int> map_b = {7, 6, 5, 4, 3, 2, 1, 0};
+  const uint64_t ha1 = HashDsv41EngramTokenMap(map_a);
+  const uint64_t ha2 = HashDsv41EngramTokenMap(map_a);
+  const uint64_t hb = HashDsv41EngramTokenMap(map_b);
+  CHECK(ha1 != 0u && hb != 0u);
+  CHECK(ha1 == ha2);
+  CHECK(ha1 != hb);
+  // Distinct maps across restarts produce distinct policy tenants (zero --state-dir spill collision).
+  const sampling::Phases empty_phases;
+  const StateTenant t_default = Dsv41PolicyTenant(kLocalTenant, empty_phases, 0);
+  const StateTenant t_a = Dsv41PolicyTenant(kLocalTenant, empty_phases, ha1);
+  const StateTenant t_b = Dsv41PolicyTenant(kLocalTenant, empty_phases, hb);
+  CHECK(t_a != t_default && t_b != t_default && t_a != t_b);
 }
 
 int main() {
@@ -879,6 +1559,18 @@ int main() {
   TestIdleShrinkHighUsageThreshold();
   TestCommitNeverWritesIntoSharedPage();
   TestSessionPoolPlan();
+  TestH1_RoutedThinkingDoesNotCanonicalizeDecodeBlocks();
+  TestH2_ReleaseSequenceFreshThermalAndStaleSampler();
+  TestH3_TwoStreamTwoPagePoolLifoPause();
+  TestH3AndL1_ServeEventsPausedAndStopPoolLimit();
+  TestH4_ReloadPreservesMatchedInRamCheckpoint();
+  TestH4_StageMissedImagesRange();
+  TestM1_OrphanedOffGridCheckpointPruning();
+  TestM2_PoolCliValidationAndStartupHeadroom();
+  TestM3_ReloadSpilledPrefixWhenCanExpand();
+  TestM4_EngramTokenMapContentHash();
+  TestL2_OverflowSegmentBounds();
+  TestL3_ShrinkTailPreservesProtectedFlag();
   if (g_failures) {
     std::fprintf(stderr, "deepseekv41_unified_kv_test: %d failures\n", g_failures);
     return 1;

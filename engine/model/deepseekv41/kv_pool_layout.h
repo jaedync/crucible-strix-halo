@@ -162,8 +162,8 @@ inline Dsv41PagedKvGeometry ComputeDsv41PagedKvGeometry(const DeepseekV41Config&
 // Translates a dense KvPagePool page ID into the kernel bitshift-addressed ID (seg << 13) | local.
 inline constexpr int32_t EncodeDsv41GpuPageId(int32_t pool_pid, uint32_t pages_per_segment) noexcept {
   if (pool_pid < 0 || pages_per_segment == 0) return -1;
-  if (pages_per_segment == kDsv41KvMaxPagesPerSeg) return pool_pid;
   const uint32_t seg = uint32_t(pool_pid) / pages_per_segment;
+  if (seg >= kDsv41KvMaxSegments) return -1;
   const uint32_t local = uint32_t(pool_pid) % pages_per_segment;
   return int32_t((seg << kDsv41KvSegShift) | local);
 }

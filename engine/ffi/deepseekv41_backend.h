@@ -451,6 +451,26 @@ struct Dsv41CacheEntry {
 
 using Dsv41ConversationCache = crucible::BatchConversationCache<Dsv41CacheEntry>;
 
+// Deterministic 64-bit content digest of an Engram token map (0 when empty/unset).
+// Distinct maps across restarts produce distinct digests so persisted --state-dir spill keys never collide.
+inline uint64_t HashDsv41EngramTokenMap(std::span<const int> token_map) {
+  if (token_map.empty()) return 0u;
+  static constexpr char kTag[] = "crucible-dsv41-engram-map-digest-v1";
+  crucible::Sha256 sha;
+  sha.Update(reinterpret_cast<const uint8_t*>(kTag), sizeof(kTag) - 1);
+  const uint64_t count = static_cast<uint64_t>(token_map.size());
+  sha.Update(reinterpret_cast<const uint8_t*>(&count), sizeof(count));
+  for (int cid : token_map) {
+    const int32_t v = static_cast<int32_t>(cid);
+    sha.Update(reinterpret_cast<const uint8_t*>(&v), sizeof(v));
+  }
+  const auto digest = sha.Digest();
+  uint64_t h = 0;
+  std::memcpy(&h, digest.data(), sizeof(h));
+  // Reserve 0 exclusively for "no custom token map set".
+  return h == 0 ? 1u : h;
+}
+
 inline crucible::StateTenant Dsv41PolicyTenant(const crucible::StateTenant& tenant,
                                                const crucible::sampling::Phases& phases, uint64_t engram_map_gen) {
   const crucible::StateTenant base = crucible::PhaseTenant(tenant, phases);
@@ -547,13 +567,27 @@ inline bool UseDsv41UnifiedKv(const SessionConfig& sc) noexcept {
 }
 
 // Pool shape for a paged session, with the same sizing rules as the GLM-5.3 Flash pool: an explicit
-// kv_pool_pages alone is one fixed segment; otherwise the maximum segment count fits the host headroom above
-// the reserve and the fixed per-slot state. host_avail_bytes is read once at session creation, never on decode.
-inline Dsv41PagedKvOptions PlanDsv41PagedKvOptions(const SessionConfig& sc,
-                                                   const crucible::deepseekv41::Dsv41PagedKvGeometry& geom, int slots,
-                                                   bool mtp_enabled, crucible::deepseekv41::KvPrecisionTier tier,
-                                                   uint64_t host_avail_bytes, std::string spill_identity = {}) {
+// kv_pool_pages alone is one fixed segment; otherwise the maximum segment count fits the host UMA and GPU
+// GTT+VRAM headroom above the reserve, fixed per-slot state, rollback buffers, and optional expert arena.
+// host_avail_bytes and gpu_counters are read once at session creation, never on decode.
+inline Dsv41PagedKvOptions PlanDsv41PagedKvOptions(
+    const SessionConfig& sc, const crucible::deepseekv41::Dsv41PagedKvGeometry& geom, int slots, bool mtp_enabled,
+    crucible::deepseekv41::KvPrecisionTier tier, uint64_t host_avail_bytes, std::string spill_identity = {},
+    std::optional<crucible::nemochonk::GpuMemCounters> gpu_counters = std::nullopt,
+    uint64_t expert_arena_bytes = 0) {
   namespace dsv = crucible::deepseekv41;
+  if (sc.kv_pool_pages > 0 && sc.kv_pages_per_segment > 0) {
+    throw Failure(CRUCIBLE_E_INVALID_ARGUMENT,
+                  "deepseekv41: cannot specify both --kv-pool-pages and --kv-pages-per-segment");
+  }
+  if ((sc.kv_min_segments > 0 || sc.kv_max_segments > 0) && sc.kv_pages_per_segment == 0 && sc.kv_pool_pages == 0) {
+    throw Failure(CRUCIBLE_E_INVALID_ARGUMENT,
+                  "deepseekv41: --kv-min-segments/--kv-max-segments require --kv-pages-per-segment or --kv-pool-pages");
+  }
+  if (sc.kv_min_segments > 0 && sc.kv_max_segments > 0 && sc.kv_min_segments > sc.kv_max_segments) {
+    throw Failure(CRUCIBLE_E_INVALID_ARGUMENT,
+                  "deepseekv41: --kv-min-segments cannot exceed --kv-max-segments");
+  }
   const bool pool_pages_only = sc.kv_pool_pages > 0 && sc.kv_pages_per_segment == 0;
   uint32_t pps = dsv::kDsv41KvDefaultPagesPerSegment;
   if (sc.kv_pages_per_segment > 0) pps = sc.kv_pages_per_segment;
@@ -564,16 +598,35 @@ inline Dsv41PagedKvOptions PlanDsv41PagedKvOptions(const SessionConfig& sc,
   const uint64_t seg_bytes = std::max<uint64_t>(1u, geom.SegmentAllocBytes(pps));
   const uint64_t reserve_bytes = uint64_t(std::max(1024, sc.host_reserve_mib)) << 20;
   const uint64_t n_slots = uint64_t(std::max(1, slots));
-  const uint64_t fixed = n_slots * (uint64_t(geom.fixed_slot_bytes) + geom.page_payload_bytes) + geom.page_payload_bytes;
-  const uint64_t headroom = host_avail_bytes > reserve_bytes + fixed ? host_avail_bytes - reserve_bytes - fixed : 0u;
+  const uint64_t fixed =
+      n_slots * (uint64_t(geom.fixed_slot_bytes) + uint64_t(geom.rollback_bytes) + geom.page_payload_bytes) +
+      geom.page_payload_bytes;
+  // MemAvailable can miss GPU allocations (LXC containers), so subtract any configured expert arena on the host
+  // side and take the minimum with GPU GTT+VRAM headroom when DRM counters are present.
+  const uint64_t host_fixed = fixed + expert_arena_bytes;
+  const uint64_t host_headroom =
+      host_avail_bytes > reserve_bytes + host_fixed ? host_avail_bytes - reserve_bytes - host_fixed : 0u;
+  uint64_t headroom = host_headroom;
+  if (gpu_counters.has_value()) {
+    const uint64_t gpu_cap = gpu_counters->gtt_total + gpu_counters->vram_total;
+    const uint64_t gpu_used = gpu_counters->gtt_used + gpu_counters->vram_used;
+    const uint64_t gpu_avail = gpu_cap > gpu_used ? (gpu_cap - gpu_used) : 0u;
+    const uint64_t gpu_headroom = gpu_avail > reserve_bytes + fixed ? gpu_avail - reserve_bytes - fixed : 0u;
+    headroom = std::min(headroom, gpu_headroom);
+  }
   const uint32_t fit_segs = uint32_t(std::min<uint64_t>(dsv::kDsv41KvMaxSegments, headroom / seg_bytes));
+  if (sc.kv_min_segments > 0 && sc.kv_min_segments > fit_segs) {
+    throw Failure(CRUCIBLE_E_REFUSED, "deepseekv41: --kv-min-segments exceeds available UMA/GTT headroom");
+  }
 
   uint32_t max_segs = 1u;
   if (sc.kv_max_segments > 0) max_segs = std::clamp<uint32_t>(sc.kv_max_segments, 1u, dsv::kDsv41KvMaxSegments);
   else if (!pool_pages_only) max_segs = std::max<uint32_t>(1u, fit_segs);
   uint32_t min_segs = 1u;
   if (sc.kv_min_segments > 0) min_segs = std::clamp<uint32_t>(sc.kv_min_segments, 1u, max_segs);
-  else if (!pool_pages_only) min_segs = std::min<uint32_t>(dsv::kDsv41KvDefaultMinSegments, max_segs);
+  else if (!pool_pages_only) {
+    min_segs = std::min<uint32_t>(dsv::kDsv41KvDefaultMinSegments, std::min<uint32_t>(max_segs, std::max<uint32_t>(1u, fit_segs)));
+  }
 
   Dsv41PagedKvOptions o;
   o.pages_per_segment = pps;
@@ -858,7 +911,7 @@ class DeepseekV41HostSession final : public DeepseekV41Session {
       }
     }
     engram_token_map_ = std::move(token_map);
-    ++engram_map_gen_;
+    engram_map_gen_ = HashDsv41EngramTokenMap(engram_token_map_);
     cache_ = MakeDsv41HostCache(session_cfg_);
     for (Slot& sl : slots_) {
       sl.resident_valid = false;
@@ -1997,6 +2050,19 @@ class DeepseekV41HostServe final : public ServeBackend {
                        "deepseekv41 serve: --dsv41-expert-store/--dsv41-expert-trace/--dsv41-expert-fingerprint "
                        "need --dsv41-expert-cache > 0");
     }
+    if (sc.kv_pool_pages > 0 && sc.kv_pages_per_segment > 0) {
+      throw ServeEnded(CRUCIBLE_E_INVALID_ARGUMENT, 2,
+                       "deepseekv41 serve: cannot specify both --kv-pool-pages and --kv-pages-per-segment");
+    }
+    if ((sc.kv_min_segments > 0 || sc.kv_max_segments > 0) && sc.kv_pages_per_segment == 0 && sc.kv_pool_pages == 0) {
+      throw ServeEnded(
+          CRUCIBLE_E_INVALID_ARGUMENT, 2,
+          "deepseekv41 serve: --kv-min-segments/--kv-max-segments require --kv-pages-per-segment or --kv-pool-pages");
+    }
+    if (sc.kv_min_segments > 0 && sc.kv_max_segments > 0 && sc.kv_min_segments > sc.kv_max_segments) {
+      throw ServeEnded(CRUCIBLE_E_INVALID_ARGUMENT, 2,
+                       "deepseekv41 serve: --kv-min-segments cannot exceed --kv-max-segments");
+    }
     if (short_streams > 0 && short_streams >= streams) {
       throw ServeEnded(CRUCIBLE_E_INVALID_ARGUMENT, 2, "deepseekv41 serve: --short-streams must be < --streams");
     }
@@ -2339,6 +2405,10 @@ class DeepseekV41HostServe final : public ServeBackend {
         if (!scores.empty()) scores += "]";
         Emit("{\"event\":\"token\",\"request_id\":" + std::to_string(id) +
              ",\"slot_generation\":" + std::to_string(gen) + ",\"id\":" + std::to_string(ev.token) + scores + "}");
+      } else if (ev.kind == kEventPaused) {
+        Emit("{\"event\":\"paused\",\"request_id\":" + std::to_string(id) +
+             ",\"slot_generation\":" + std::to_string(gen) + ",\"reason\":" +
+             JsonQuote(ev.message.empty() ? std::string("kv_pool_lifo") : ev.message) + "}");
       } else if (ev.kind == CRUCIBLE_EVENT_DONE) {
         const unsigned long long pt = static_cast<unsigned long long>(ev.prompt_tokens);
         const unsigned long long cached = static_cast<unsigned long long>(ev.cached_tokens);
@@ -2363,7 +2433,7 @@ class DeepseekV41HostServe final : public ServeBackend {
         if (ev.constraint_counts) {
           extra += ",\"constraint\":" + crucible::ConstraintCountsJson(*ev.constraint_counts);
         }
-        if (ev.pool_limit) extra += ",\"pool_limit\":true";
+        if (ev.pool_limit && !ev.stopped) extra += ",\"pool_limit\":true";
         Emit("{\"event\":\"done\",\"request_id\":" + std::to_string(id) +
              ",\"slot_generation\":" + std::to_string(gen) + ",\"prompt_tokens\":" + std::to_string(pt) +
              ",\"completion_tokens\":" + std::to_string(ev.completion_tokens) + ",\"finish_reason\":\"" +
