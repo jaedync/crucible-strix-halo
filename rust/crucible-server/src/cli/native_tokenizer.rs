@@ -729,7 +729,13 @@ impl Tokenizer for NativeTokenizer {
             // v15 generates its own channel markers.
             return matches!(
                 name,
-                "render_prompt" | "encode_images" | "cache_prefix_tokens" | "think_end_id" | "tool_start_id" | "tool_end_id"
+                "render_prompt"
+                    | "encode_images"
+                    | "cache_prefix_tokens"
+                    | "shared_prefix_tokens"
+                    | "think_end_id"
+                    | "tool_start_id"
+                    | "tool_end_id"
             );
         }
         // Inkling uses separate messages for reasoning and text. Injecting a Qwen
@@ -1049,8 +1055,16 @@ impl Tokenizer for NativeTokenizer {
             return Ok(Value::Int(0));
         }
         if self.flag("nemochonk") {
-            // The first [INST] follows the system, tools and model settings. Text IDs start at 1000.
-            return Ok(Value::Int(ids.iter().position(|&id| id == 3).unwrap_or(0) as i64));
+            // End of history: strip a trailing empty [THINK][/THINK] pair that history omits.
+            let cut = if ids.len() >= 2
+                && ids[ids.len() - 2] == i64::from(nemochonk::THINK)
+                && ids[ids.len() - 1] == i64::from(nemochonk::END_THINK)
+            {
+                ids.len() - 2
+            } else {
+                ids.len()
+            };
+            return Ok(Value::Int(cut as i64));
         }
         let mut prefix = self.encode_chat_ids(request, false, None)?;
         if !request.images.is_empty() {
@@ -1063,6 +1077,10 @@ impl Tokenizer for NativeTokenizer {
     fn shared_prefix_tokens(&self, request: &Request, ids: &[i64]) -> Res<Value> {
         if request.kind != "chat" {
             return Ok(Value::Int(0));
+        }
+        if self.flag("nemochonk") {
+            // The first [INST] follows the system, tools and model settings. Text IDs start at 1000.
+            return Ok(Value::Int(ids.iter().position(|&id| id == 3).unwrap_or(0) as i64));
         }
         let mut probe: Vec<Value> = Vec::new();
         if let Some(first) = request.messages.first() {
