@@ -319,6 +319,32 @@ On Mistral 5 Nano, the route returns sanitized numeric metrics and opaque reques
 
 In each `segments.items[]` entry, `pages_active` is the total count of active pages in that segment and `pages_shared` is the count of active pages with `active_ref > 1` (`unique = pages_active - pages_shared`).
 
+## Phase 3A dynamic unified KV pool for Qwen4 and Flash-Next
+
+Phase 3A brings the same unified 64-token paged KV pool, dynamic power-of-2 GPU segments, O(1) recurrent checkpoints, thermal-safe async SSD spill, live LIFO pause and resume, and `GET /v1/crucible/kv-pool` (`schema_version: 1`) telemetry to both Qwen4 (`qwen4_moe`, `qwen4_dense`) and Flash-Next (`qwen4_exp`) through shared engine code ([qwen4_kv_pool.h](../engine/runtime/qwen4_kv_pool.h), [qsa_kv_slab.h](../engine/runtime/qsa_kv_slab.h), [batch_session.h](../engine/serve/batch_session.h), and [batched_serve.h](../engine/serve/batched_serve.h)).
+
+### Qwen4 and Flash-Next exact byte math (FP16 default)
+
+The default QSA KV cache stays `FP16` (`2,048` bytes per position per QSA layer: `1,024 B` K and `1,024 B` V).
+Each 64-token page holds `64` K rows, `64` V rows, and `16` closed 4-token `ik_pool` indexer blocks (`64 % 4 == 0`, so indexer blocks never cross page boundaries).
+Each dynamic GPU segment holds `256` pages (`16,384` token-positions; `kQsaSegShift = 8`, zero integer division in HIP kernels), up to `kQsaMaxSegments = 256` (`4,194,304` token-positions).
+Dedicated segment table slot `256` (`kQsaOverflowSegId`) holds private per-slot speculative overflow pages.
+
+| Family | Trunk QSA layers | Index dim | Pool dtype | Bytes per 64-token page | Bytes per 256-page segment | O(1) recurrent checkpoint |
+|---|---:|---:|---|---:|---:|---:|
+| `qwen4_moe` (EXL3 default) | 10 | 128 | BF16 | 1,351,680 | 346,030,080 (330.0 MiB) | 86,876,928 (82.85 MiB) |
+| `qwen4_moe` (FP8 / exact) | 10 | 128 | FP32 | 1,392,640 | 356,515,840 (340.0 MiB) | 86,876,928 (82.85 MiB) |
+| `qwen4_exp` (Flash-Next EXL3) | 12 | 128 | BF16 | 1,622,016 | 415,236,096 (396.0 MiB) | 152,043,520 (145.0 MiB) |
+| `qwen4_exp` (FP8 / exact) | 12 | 128 | FP32 | 1,671,168 | 427,819,008 (408.0 MiB) | 152,043,520 (145.0 MiB) |
+| `qwen4_dense` (BF16 pool) | 10 | 256 | BF16 | 1,392,640 | 356,515,840 (340.0 MiB) | per-slot fixed slab |
+| `qwen4_dense` (FP32 pool) | 10 | 256 | FP32 | 1,474,560 | 377,487,360 (360.0 MiB) | per-slot fixed slab |
+
+- **Lean startup and dynamic sizing**: sessions start at `min_segments = min(2, max_segments)` (`660.0 MiB` for `qwen4_moe`, `792.0 MiB` for `qwen4_exp`) instead of reserving static `[streams * ctx]` KV arenas. Segments expand on demand up to `max_segments` within live host memory headroom above `--host-reserve-mib` and contract back toward `min_segments` after the `45 s` idle hysteresis window (or host pressure) via `QsaCopyKvPageRowsKernel` active-page relocation, `hipStreamSynchronize(0)`, and `hipFree`.
+- **O(1) GDN and PLE recurrent checkpoints**: each slot keeps its fixed-size GDN (`gstate`, `ghist`, `gpend`) and `ple_ring` slab plus its bounded MTP QSA cache (`--mtp-window`). Canonical FP32 recurrent checkpoints attach to 64-token prefix-tree nodes (`SaveRecurrentCheckpointAt`) so concurrent streams and returning turns share all ancestor QSA KV pages with zero copies.
+- **Tenant, addon, and multimodal isolation**: prefix keys include `StateTenant` (covering abliteration, runtime addons, and RoPE mode) and multimodal image span digests, and match boundaries never split inside an image span.
+- **Interleaved prefill LIFO safety**: if an interleaved decode pass pauses the prefilling slot itself via LIFO preemption, `PrefillBetween::abort` stops the remaining trunk layers immediately before touching freed pages.
+- **Thermal-safe async SSD spill (`--state-dir`)**: `QsaUnifiedKvController` reuses `KvPageSpillStore` and `SpillBudget` with SHA-256 identity scoping, persistent write-ledger, `73.0 C` fail-closed NVMe Sensor 2 guard, and batched graceful shutdown flushing.
+
 ## Verification
 
 Phase 2A, Phase 2B, and Phase 2C pass CPU unit tests (normal and AddressSanitizer plus UndefinedBehaviorSanitizer builds), the full Rust test and Clippy suite, the switch ratchet (`SWITCH_CEILING = 68`), and live GPU silicon gates:
@@ -332,3 +358,20 @@ Phase 2A, Phase 2B, and Phase 2C pass CPU unit tests (normal and AddressSanitize
   - `nemochonk_unified_kv_gpu` passes all 6 suites: `C=1..16` concurrency soak (`16/16` streams bitwise-exact vs `C=1`), async SSD spill with SHA-256 reload parity, thermal O(1) drop at `>= 73.0 C`, strict FIFO admission under an 8-page pool, live runtime abliteration mixed-batch parity with `AblatedTenant` isolation, dynamic GPU segment expand/shrink (`1 -> 4 -> 1` segments, `16/16` tokens bitwise-exact after active-page relocation + `hipFree`), live GPU LIFO pause and resume (`8/8` tokens bitwise-exact), and single-session hard ceiling (`finish_reason: "length"`, `pool_limit: true`).
   - Live `crucible serve` HTTP verification: omitted `--streams` starts with `8` streams and `2` initial segments (`0.79 GiB`); non-local `Host` returns HTTP `403`; concurrent 3-stream shared-prefix SSE probe reports live `active_streams=3`, `pages_active=9`, `pages_shared=3`, `dedup_saved_tokens=384`, `prefix_page_hits=9`, `hit_rate=0.5625`, and NVMe Sensor 2 peak `48.9 C`.
   - A/B/B/A decode throughput vs Phase 2B (`2116724`, 8-stream server, 256 generated tokens, 6 timed runs per arm, exact `T=0` output parity): `T=0` measures `66.94` vs `66.94` tok/s (`-0.01%` delta); `T=1` measures `71.04` vs `71.04` tok/s (`+0.01%` delta); NVMe Sensor 2 peak `55.9 C`. Single-stream paged `nemochonk_unified_kv_gpu` measures `90.05` tok/s (`T=0 spec=5`) and `89.48` tok/s (`T=1 spec=3`).
+
+Phase 3A (Qwen4 and Flash-Next) passes CPU unit tests (normal and AddressSanitizer plus UndefinedBehaviorSanitizer builds), the full Rust test and Clippy suite, the switch ratchet (`SWITCH_CEILING = 68`), hygiene and secret scans, and live GPU silicon gates on gfx1151 (128 GB UMA host):
+
+- [qwen4_unified_kv_test.cpp](../tests/qwen4_unified_kv_test.cpp) (7/7 suites, ASan+UBSan clean): exact FP16-default byte math across `qwen4_moe`, `qwen4_exp`, and `qwen4_dense`, dynamic segment expand/shrink/relocation and OOM rollback, content-addressed 64-token prefix sharing with O(1) recurrent checkpoint restore and abliteration/bypass isolation, thermal-safe async SSD spill and SHA-256 reload with `73.0 C` fail-closed drop, LIFO pause and single-session `pool_limit` with speculative overflow promotion, `schema_version: 1` `KvPoolStatusJson` sanitization, and end-to-end `BatchSession` plus `BatchCommandLoop` integration including interleaved prefill LIFO abort.
+- [kv_page_pool_test.cpp](../tests/kv_page_pool_test.cpp) (14/14 suites, ASan+UBSan clean) and [batch_session_test.cpp](../tests/batch_session_test.cpp) (ASan+UBSan clean) pass.
+- Rust `cargo test` (`931` unit tests plus all integration and doc tests, including Qwen4 FP16-default paged geometry checks in [uma_fit.rs](../rust/crucible-server/src/cli/uma_fit.rs)) and `cargo clippy --all-targets -- -D warnings` pass.
+- Live GPU silicon gates on `Qwen4-35B-A3B-EXL3-5.05bpw` (as of Phase 3A on gfx1151, 128 GB UMA host):
+  - Register spill audit (`llvm-readelf --notes` on extracted gfx1151 fatbin of `libcrucible_qwen4.so`): `541` kernels total; `0` SGPR spills, `0` VGPR spills, and `0` private stack bytes across all QSA, paged KV, prefill, decode, relocation, and serialization kernels.
+  - Bit-exact KLD parity vs `v0.48.1` (`main`) across `T=0` greedy, shared-prefix cold/hit, and sampled (`T=0.8`, `seed=42`) prompts: `100%` exact text and reasoning match, `max_kld = 0.000000 nats`, `page_bytes = 1,351,680` (`FP16` default).
+  - Live dynamic GPU segment expansion (`2 -> 3`), `QsaCopyKvPageRowsKernel` relocation of `8` active pages out of segment `2`, `45 s` idle hysteresis tail contraction (`3 -> 2`) with `hipStreamSynchronize(0)` and `hipFree`, and `25/25` decoded tokens bitwise-exact (`0.000000 nats`).
+  - Live single-session hard ceiling (`1` segment = `256` pages = `16,384` tokens): completes cleanly with `finish_reason: "length"` and `pool_limit: true`.
+  - Live HTTP `C=8` concurrent soak and `GET /v1/crucible/kv-pool`: `prefix_page_hits = 104`, `hit_rate = 0.8254`, live mid-flight `active_streams = 8`, `active_shared_pages = 13`, `dedup_saved_tokens = 5,824`, `spill.state = "idle"`, `nvme_throttle_c = 73.0`, zero path/prompt/tenant leaks.
+  - Live cross-restart async SSD spill and SHA-256 reload (`--state-dir`): `27` state files persisted on graceful shutdown; fresh server reloaded `13` pages (`prefix_page_hits = 13`, `hit_rate = 0.9286`) with bitwise-exact output.
+  - Live HTTP SSE mid-generation LIFO pause and resume under a 1-segment (`16,384`-token) pool: `preemptions = 1`, resumed stream `100%` bitwise-identical to solo unpaused baseline.
+  - A/B/B/A decode throughput vs `v0.48.1` baseline (`128` generated tokens per stream): `C=1` `95.44` vs `97.07` tok/s (`-1.67%` delta); `C=4` `257.59` vs `262.25` tok/s (`-1.78%` delta), within the `< 2%` gate.
+  - Flash-Next (`qwen4_exp`, `Qwen3.8-Flash-Next-exl3-3.05bpw_h5_ng5`, `libcrucible_flashnext.so`, 12 QSA layers): `316` kernels total with `0` spills across all QSA, paged KV, prefill, decode, relocation, and serialization kernels; `0.000000 nats` KLD and `100%` exact output parity (`T=0` and sampled `T=0.8`, `seed=42`) vs `v0.48.1`; live `GET /v1/crucible/kv-pool` reports `page_bytes = 1,622,016` (`FP16` default), `segment_bytes = 415,236,096`, `pages_per_segment = 256`.
+  - NVMe Sensor 2 peak across all live GPU silicon gates: `34.9 C` on Qwen4 and `44.9 C` on Flash-Next (below `73.0 C` limit).

@@ -16,6 +16,7 @@
 
 #include "model/flashnext/model.h"
 #include "model/flashnext/prefill_wide.h"
+#include "runtime/qsa_kv_slab.h"
 #include "switches.h"
 #include "runtime/bounds.h"
 #include "runtime/sampling.h"
@@ -135,8 +136,10 @@ class Engine {
   friend struct ::ConversationStateIO;
  public:
   // mtp_rows: positions of each slot's MTP cache (batch serve MtpSlotRows); 0 keeps the context.
-  Engine(const std::string& dir, int max_ctx, int prefill_rows = 0, int mtp_rows = 0, bool phase_routing = false)
-      : ctx_(max_ctx), mtp_rows_(mtp_rows) {
+  // paged_kv: skip static per-slot trunk QSA KV buffers and defer warmup until ConfigurePagedKvPool binds dynamic segments.
+  Engine(const std::string& dir, int max_ctx, int prefill_rows = 0, int mtp_rows = 0, bool phase_routing = false,
+         bool paged_kv = false)
+      : ctx_(max_ctx), mtp_rows_(mtp_rows), paged_kv_(paged_kv) {
     // The start switch checks (runtime/engine_start_switches.h, shared with the C ABI's CPU fake): a bad value is
     // fatal (exit 2 in the CLI, CRUCIBLE_E_CONFIG in a C ABI load).
     const EngineStartSwitches start = ReadEngineStartSwitches(hc_wmma_, ctx_);
@@ -316,9 +319,128 @@ class Engine {
                    SequenceState::FixedBytesWithExtra(SlotLoopExtraGdn()));
     if (mtp_rows_ > 0 && mtp_rows_ < ctx_) std::fprintf(stderr, "sequence storage: mtp_rows=%d of context %d\n", mtp_rows_, ctx_);
     const char* warmup = crucible::SwitchText("CRUCIBLE_WARMUP");
-    if (!warmup || std::string(warmup) != "0") WarmUp();
-    else std::fprintf(stderr, "warmup disabled by CRUCIBLE_WARMUP=0\n");
+    if (!paged_kv_ && (!warmup || std::string(warmup) != "0")) WarmUp();
+    else if (warmup && std::string(warmup) == "0") std::fprintf(stderr, "warmup disabled by CRUCIBLE_WARMUP=0\n");
     ReportMemory("ready");
+  }
+
+  bool PagedKvEnabled() const noexcept { return paged_kv_ && paged_kv_ctrl_ != nullptr; }
+  QsaUnifiedKvController* PagedKvController() noexcept { return paged_kv_ctrl_.get(); }
+  QsaUnifiedKvSlab* PagedKvSlab() noexcept { return paged_kv_slab_.get(); }
+  int QsaKvLayout() const noexcept { return qsa_kv_layout_; }
+  bool QsaPoolBf16() const noexcept { return qsa_pool_bf16_; }
+  size_t RecurrentCheckpointBytes() const noexcept {
+    return sequences_.empty() ? SequenceState::FixedBytes() : sequences_[0]->FixedSlabBytes();
+  }
+
+  std::string PagedSpillIdentityKey(const std::string& checkpoint, bool vision) const {
+    const char* abl_path = crucible::SwitchText("CRUCIBLE_ABLATE");
+    std::string abl_sha;
+    if (abl_path && *abl_path) {
+      std::ifstream in(abl_path, std::ios::binary);
+      if (in) {
+        Sha256 sha;
+        char buf[8192];
+        while (in.read(buf, sizeof(buf)) || in.gcount() > 0) {
+          sha.Update(reinterpret_cast<const uint8_t*>(buf), static_cast<size_t>(in.gcount()));
+        }
+        abl_sha = sha.HexDigest();
+      }
+    }
+    std::ostringstream oss;
+    oss << "qwen4-kv-v1|arch=" << kModelArch << "|layers=" << kLayers << "|hidden=" << kHidden
+        << "|ckpt=" << checkpoint << "|fp8=" << (m_.native_fp8_bf16 ? 1 : 0)
+        << "|exact=" << (NumericsExact() ? 1 : 0) << "|kvl=" << qsa_kv_layout_
+        << "|pool_bf16=" << (qsa_pool_bf16_ ? 1 : 0)
+        << "|gdn_bf16=" << (gdn_state_bf16_ ? 1 : 0)
+        << "|rope_start=" << RopeModeName(rope_.start)
+        << "|rope_forced=" << (rope_.Forced() ? 1 : 0)
+        << "|moe_k=" << moe_routing_.top_k
+        << "|moe_anorm=" << (moe_routing_.alpha_norm ? 1 : 0)
+        << "|abl_req=" << (abl_request_ ? 1 : 0)
+        << "|abl_sha=" << abl_sha << "|lora_sha=" << lm_head_lora_.sha256
+        << "|vision=" << (vision ? 1 : 0);
+    return oss.str();
+  }
+
+  void ConfigurePagedKvPool(QsaKvPoolOptions opts) {
+    if (!paged_kv_) throw std::logic_error("ConfigurePagedKvPool requires Engine constructed with paged_kv=true");
+    if (opts.max_slots < 1 || opts.max_slots > kMaxStreams)
+      throw std::invalid_argument("paged KV max_slots must be in [1,16]");
+    opts.page_payload_bytes = QsaPagedPagePayloadBytes(kQsaTrunkLayers, qsa_kv_layout_, qsa_pool_bf16_);
+    opts.page_budget_bytes = opts.page_payload_bytes;
+    opts.recurrent_checkpoint_bytes = RecurrentCheckpointBytes();
+
+    while (static_cast<int>(sequences_.size()) < opts.max_slots) {
+      AddSequence(ctx_);
+    }
+
+    paged_kv_slab_ = std::make_unique<QsaUnifiedKvSlab>(
+        qsa_kv_layout_, qsa_pool_bf16_, ctx_,
+        [this](int slot, uint8_t* host_buf, bool restore) -> bool {
+          SequenceState& s = *sequences_.at(size_t(slot));
+          if (restore) {
+            HIP_OK(hipMemcpy(const_cast<uint8_t*>(s.FixedSlabBase()), host_buf, s.FixedSlabBytes(),
+                             hipMemcpyHostToDevice));
+            s.gdn_lazy = false;
+            s.gdn_bf16 = false;
+            s.gdn_bf16_unknown = false;
+            return true;
+          } else {
+            // Never snapshot GDN state while speculative replay rows remain unfolded in gpend.
+            const auto rf = s.retained.Fields();
+            if (rf[0] != rf[1]) return false;
+            // Materialize lazy scale into FP32 without invoking MaterializeGdn()'s lossy FP32->BF16 pack
+            // (which would round live prefill GDN state to BF16 mid-prefill and break 0.000000 nats parity).
+            if (s.gdn_lazy) {
+              std::vector<float*> states;
+              for (const auto& [layer, state] : s.gstate) states.push_back(state);
+              prefill::LaunchGdnMaterialize(states);
+              s.gdn_lazy = false;
+            }
+            const bool was_bf16 = s.gdn_bf16;
+            EnsureGdnFp32(s);
+            HIP_OK(hipMemcpy(host_buf, s.FixedSlabBase(), s.FixedSlabBytes(), hipMemcpyDeviceToHost));
+            if (was_bf16 && gdn_state_bf16_) {
+              std::vector<float*> states;
+              for (const auto& [layer, state] : s.gstate) states.push_back(state);
+              LaunchGdnStateFp32ToBf16(states);
+              s.gdn_bf16 = true;
+              s.gdn_bf16_unknown = false;
+            }
+            return true;
+          }
+        });
+    paged_kv_ctrl_ = std::make_unique<QsaUnifiedKvController>(*paged_kv_slab_, opts);
+
+    for (int slot = 0; slot < opts.max_slots; ++slot) {
+      SequenceState& s = *sequences_[size_t(slot)];
+      for (const auto& [l, _] : s.qc) {
+        const int qi = QsaUnifiedKvSlab::TrunkQsaIndex(l);
+        if (qi >= 0) {
+          s.BindPagedQsa(l, paged_kv_slab_->LayerSegsPtr(qi), paged_kv_slab_->SlotPageIdsPtr(slot));
+        }
+      }
+    }
+
+    // Run deferred kernel warmup using page 0 of segment 0, then reset slot 0 cleanly.
+    const char* warmup = crucible::SwitchText("CRUCIBLE_WARMUP");
+    if (!warmup || std::string(warmup) != "0") {
+      const int32_t warm_page = 0;
+      paged_kv_slab_->BindSlotPages(0, std::span<const int32_t>(&warm_page, 1), /*attach_overflow=*/true);
+      SelectStream(0);
+      WarmUp();
+      paged_kv_slab_->BindSlotPages(0, {}, /*attach_overflow=*/false);
+    }
+  }
+
+  void RestorePagedPrefixState(int slot, std::span<const int> prefix_tokens) {
+    SequenceState& s = *sequences_.at(size_t(slot));
+    s.hist.assign(prefix_tokens.begin(), prefix_tokens.end());
+    const size_t n = prefix_tokens.size();
+    if (!RetainedPrefix::FromFields({n, n, n, 0}, s.retained)) {
+      throw std::logic_error("invalid paged prefix retained state");
+    }
   }
 
   // Retain full output-Hadamard blocks, not individual trellis columns.
@@ -1504,7 +1626,7 @@ class Engine {
     static const std::vector<std::pair<int, bool>> kNoExtra;
     const auto& extra = loop_pool_banks_ > 0 ? kNoExtra : loop_extra_layers_;
     auto state = std::make_unique<SequenceState>(m_, capacity ? capacity : ctx_, compact_state_, mtp_rows_, extra,
-                                                 qsa_pool_bf16_, qsa_kv_layout_);
+                                                 qsa_pool_bf16_, qsa_kv_layout_, paged_kv_);
     state->rope_mode = rope_.start;
     const auto spans = state->Spans();
     buffers_.insert(buffers_.end(), spans.begin(), spans.end());
@@ -4150,6 +4272,9 @@ class Engine {
   std::vector<LoopPassBankStorage> loop_banks_;
   std::vector<std::unique_ptr<SequenceState>> sequences_;
   SequenceState* sequence_ = nullptr;
+  bool paged_kv_ = false;
+  std::unique_ptr<QsaUnifiedKvSlab> paged_kv_slab_;
+  std::unique_ptr<QsaUnifiedKvController> paged_kv_ctrl_;
   std::unique_ptr<VisionEncoder> vision_;
   bool compact_state_ = false;
   RopeSetting rope_;               // CRUCIBLE_ROPE_MODE

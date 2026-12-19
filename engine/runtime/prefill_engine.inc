@@ -880,10 +880,12 @@ std::vector<int> Engine::Prefill(const int* tokens, int R, const std::string& du
   RunActiveTrunk(R, bulk_H, ldh,
                  [&](int) { Ple(R,pos0,bulk_H,ldh,h_fp16); PrefillCutPle(pos0); Mark("ple"); },
                  [&](int l) {
+                   if (between && between->abort && *between->abort) return;
                    const bool last=l==kLayers-1 && loop_pass_==0;
                    PrefillBlock(l,m_.L[l],plans.layers[l],R,pos0,prune && last,last ? first : 0);
                  },
                  [&](int l) {
+                   if (between && between->abort && *between->abort) return;
                    Dump(dump,l+1,R,bulk_H,ldh,h_fp16);
                    if (between && InterleaveAfterLayer(l,between->every,kLayers)) {
                      // The decode pass selects its own streams and profile scope; the chunk continues on this sequence.
@@ -898,6 +900,11 @@ std::vector<int> Engine::Prefill(const int* tokens, int R, const std::string& du
 #ifdef QWEN4_MODEL_TARGET
   prefill_draft_skip_ = 0;
 #endif
+  if (between && between->abort && *between->abort) {
+    pf_cut_={}; pf_cut_done_.clear();
+    SleepForDevice(); Collect(); HIP_OK(hipDeviceSynchronize()); FinishPleGather();
+    return {};
+  }
   // x4-tail: every cut copy ran once (a source that no part reached is a plan fault).
   for (const char done : pf_cut_done_) if (!done) std::abort();
   pf_cut_={}; pf_cut_done_.clear();

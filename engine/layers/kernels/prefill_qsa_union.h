@@ -138,7 +138,7 @@ __global__ void __launch_bounds__(256) QsaUnionFlashKernel(QsaPrefill a, QsaUnio
       const int pos = keypos[key];
       if constexpr (KvLayout == kQsaKvLayoutQ8Q4_1) {
         if (pos >= 0) {
-          const uint8_t* vh = reinterpret_cast<const uint8_t*>(q.c.v) + ((size_t)pos * kKvHeads + g) * kQsaQ4_1HeadBytes;
+          const uint8_t* vh = QsaCacheVPosPtr<kQsaQ4_1PosBytes>(q.c, pos) + size_t(g) * kQsaQ4_1HeadBytes;
           const uint32_t raw = *reinterpret_cast<const uint32_t*>(vh + (d0 >> 1));
           const _Float16 sc = static_cast<_Float16>(reinterpret_cast<const __half*>(vh + kQsaQ4_1ScaleOffset)[d0 >> 5]);
           const _Float16 mn = static_cast<_Float16>(reinterpret_cast<const __half*>(vh + kQsaQ4_1MinOffset)[d0 >> 5]);
@@ -153,7 +153,7 @@ __global__ void __launch_bounds__(256) QsaUnionFlashKernel(QsaPrefill a, QsaUnio
         }
       } else if constexpr (KvLayout == kQsaKvLayoutQ8) {
         if (pos >= 0) {
-          const uint8_t* vh = reinterpret_cast<const uint8_t*>(q.c.v) + ((size_t)pos * kKvHeads + g) * kQsaQ8HeadBytes;
+          const uint8_t* vh = QsaCacheVPosPtr<kQsaQ8PosBytes>(q.c, pos) + size_t(g) * kQsaQ8HeadBytes;
           const uint2 raw = *reinterpret_cast<const uint2*>(vh + d0);
           const _Float16 sc = static_cast<_Float16>(reinterpret_cast<const __half*>(vh + kHeadDim)[d0 >> 5]);
           const auto a0 = QsaQ8Unpack4(raw.x, sc), a1 = QsaQ8Unpack4(raw.y, sc);
@@ -168,7 +168,7 @@ __global__ void __launch_bounds__(256) QsaUnionFlashKernel(QsaPrefill a, QsaUnio
         }
       } else {
         uint4 raw = {};
-        if (pos >= 0) raw = *reinterpret_cast<const uint4*>(q.c.v + ((size_t)pos * 2 + g) * 256 + d0);
+        if (pos >= 0) raw = *reinterpret_cast<const uint4*>(QsaCacheVHalfPosPtr(q.c, pos) + g * 256 + d0);
         const _Float16* h = reinterpret_cast<const _Float16*>(&raw);
 #pragma unroll
         for (int k = 0; k < 8; ++k) vt[d0 + k][key] = h[k];
@@ -179,14 +179,14 @@ __global__ void __launch_bounds__(256) QsaUnionFlashKernel(QsaPrefill a, QsaUnio
       for (int z = 0; z < 8; ++z) score[mt * 16 + FragmentRow(z)][nt * 16 + (lane & 15)] = -INFINITY;
     } else if (wave < 2 * kUnionMTiles) {
       const int key = nt * 16 + (lane & 15), pos = keypos[key];
-      const __half* kp = q.c.k + ((size_t)max(pos, 0) * 2 + g) * 256;
+      const __half* kp = pos >= 0 ? (QsaCacheKHalfPosPtr(q.c, pos) + g * 256) : nullptr;
       F8 high = {}, low = {};
 #pragma unroll 4
       for (int k = 0; k < 256; k += 16) {
         const H16 ah = qvalid ? HalfFragment(a.q_hi + qi + k) : H16{};
         H16 b = {};
         if (pos >= 0) {
-          if constexpr (KvLayout == kQsaKvLayoutQ8 || KvLayout == kQsaKvLayoutQ8Q4_1) b = QsaQ8LoadH16(q.c.k, pos, g, k);
+          if constexpr (KvLayout == kQsaKvLayoutQ8 || KvLayout == kQsaKvLayoutQ8Q4_1) b = QsaQ8LoadH16(q.c, pos, g, k);
           else b = HalfFragment(kp + k);
         }
         high = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(ah, b, high);
@@ -1438,7 +1438,7 @@ __global__ void __launch_bounds__(256) QsaUnionStage8Kernel(QsaPrefill a, QsaUni
 constexpr bool kQsaUnionStage = true;
 
 inline bool UseQsaUnion8(const QsaPrefill& a) {
-  return kQsaUnionStage && a.allow_union8 && !a.q_lo && a.input.R > kUnionRows;
+  return kQsaUnionStage && !a.input.c.page_ids && a.allow_union8 && !a.q_lo && a.input.R > kUnionRows;
 }
 
 // Same work as LaunchQsaFlash for one part (pos0 + R <= context).
@@ -1456,10 +1456,16 @@ inline void LaunchQsaUnionFlash(QsaPrefill a, QsaUnion u, hipStream_t stream = n
   }
   const int tiles = (q.R + kUnionRows - 1) / kUnionRows;
   QsaUnionBuildKernel<<<tiles, 256, blocks, stream>>>(q, u);
-  if (a.q_lo) {
-    if (kvl == kQsaKvLayoutQ8Q4_1) QsaUnionFlashKernel<true, kQsaKvLayoutQ8Q4_1><<<dim3(tiles, 2), 256, 0, stream>>>(a, u);
-    else if (kvl == kQsaKvLayoutQ8) QsaUnionFlashKernel<true, kQsaKvLayoutQ8><<<dim3(tiles, 2), 256, 0, stream>>>(a, u);
-    else QsaUnionFlashKernel<true, kQsaKvLayoutFp16><<<dim3(tiles, 2), 256, 0, stream>>>(a, u);
+  if (a.q_lo || q.c.page_ids) {
+    if (a.q_lo) {
+      if (kvl == kQsaKvLayoutQ8Q4_1) QsaUnionFlashKernel<true, kQsaKvLayoutQ8Q4_1><<<dim3(tiles, 2), 256, 0, stream>>>(a, u);
+      else if (kvl == kQsaKvLayoutQ8) QsaUnionFlashKernel<true, kQsaKvLayoutQ8><<<dim3(tiles, 2), 256, 0, stream>>>(a, u);
+      else QsaUnionFlashKernel<true, kQsaKvLayoutFp16><<<dim3(tiles, 2), 256, 0, stream>>>(a, u);
+    } else {
+      if (kvl == kQsaKvLayoutQ8Q4_1) QsaUnionFlashKernel<false, kQsaKvLayoutQ8Q4_1><<<dim3(tiles, 2), 256, 0, stream>>>(a, u);
+      else if (kvl == kQsaKvLayoutQ8) QsaUnionFlashKernel<false, kQsaKvLayoutQ8><<<dim3(tiles, 2), 256, 0, stream>>>(a, u);
+      else QsaUnionFlashKernel<false, kQsaKvLayoutFp16><<<dim3(tiles, 2), 256, 0, stream>>>(a, u);
+    }
   } else if constexpr (kQsaUnionStage) {
     if (kvl == kQsaKvLayoutQ8Q4_1) QsaUnionStageKernel<false, 0, 1, kQsaKvLayoutQ8Q4_1><<<dim3(2, tiles), 256, 0, stream>>>(a, u);
     else if (kvl == kQsaKvLayoutQ8) QsaUnionStageKernel<false, 0, 1, kQsaKvLayoutQ8><<<dim3(2, tiles), 256, 0, stream>>>(a, u);
@@ -1479,7 +1485,7 @@ inline void LaunchQsaUnionFlashGate(QsaPrefill a, QsaUnion u, hipStream_t stream
   const auto q = a.input;
   const int blocks = (q.pos0 + q.R - 1) / 4 + 1;
   const int kvl = q.c.kv_layout;
-  if (a.q_lo) {
+  if (a.q_lo || q.c.page_ids) {
     LaunchQsaUnionFlash(a, u, stream);
     QsaPrefillGateKernel<<<dim3(kQHeads, q.R), 256, 0, stream>>>(a);
     return;

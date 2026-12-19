@@ -97,10 +97,10 @@ struct SequenceState {
     for (const auto& [l, c] : qc) {
       const int rows = l == kLayers ? mtp_capacity : (l >= kAddonLoopStateBase && borrowed_loop_ctx > 0 ? borrowed_loop_ctx : ctx);
       const auto kv_desc = KvqLayoutDesc(c.kv_layout);
-      spans.push_back({c.k, (size_t)rows * kv_desc.k_pos_bytes});
-      spans.push_back({c.v, (size_t)rows * kv_desc.v_pos_bytes});
-      spans.push_back({c.ik_raw, size_t(c.raw_slots ? c.raw_slots : rows) * 128 * sizeof(float)});
-      spans.push_back({c.ik_pool, QsaPoolBytes(rows, c.pool_bf16)});
+      if (c.k) spans.push_back({c.k, (size_t)rows * kv_desc.k_pos_bytes});
+      if (c.v) spans.push_back({c.v, (size_t)rows * kv_desc.v_pos_bytes});
+      if (c.ik_raw) spans.push_back({c.ik_raw, size_t(c.raw_slots ? c.raw_slots : rows) * 128 * sizeof(float)});
+      if (c.ik_pool) spans.push_back({c.ik_pool, QsaPoolBytes(rows, c.pool_bf16)});
     }
     for (const auto& span : FixedSpans()) spans.push_back(span);
     return spans;
@@ -108,7 +108,7 @@ struct SequenceState {
 
   SequenceState(const Model& model, int ctx, bool compact = false, int mtp_rows = 0,
                 const std::vector<std::pair<int, bool>>& extra_layers = {},
-                bool pool_bf16 = kQsaPoolBf16, int kv_layout = kQsaKvLayoutFp16)
+                bool pool_bf16 = kQsaPoolBf16, int kv_layout = kQsaKvLayoutFp16, bool paged_qsa = false)
       : capacity(ctx), mtp_capacity(MtpCapacity(ctx, mtp_rows)), compact_state(compact),
         qsa_pool_bf16(pool_bf16), qsa_kv_layout(kv_layout) {
     try {
@@ -145,11 +145,18 @@ struct SequenceState {
         if (qc.contains(layer_id)) throw std::invalid_argument("sequence state received duplicate QSA layer ID");
         QsaCache& c = qc[layer_id];
         c = QsaCache{};
-        c.k = reinterpret_cast<__half*>(Zeros<uint8_t>((size_t)rows * kv_desc.k_pos_bytes));
-        c.v = reinterpret_cast<__half*>(Zeros<uint8_t>((size_t)rows * kv_desc.v_pos_bytes));
-        c.raw_slots = compact ? kQsaRawSlots : 0;
-        c.ik_raw = Zeros<float>(size_t(c.raw_slots ? c.raw_slots : rows) * 128);
-        c.ik_pool = reinterpret_cast<QsaPoolElem*>(Zeros<uint8_t>(QsaPoolBytes(rows, pool_bf16)));
+        if (paged_qsa && layer_id < kLayers) {
+          // Unified dynamic paged KV pool owns K, V, and ik_pool in chunked GPU segments.
+          // Each active slot only keeps its O(1) 8 KiB raw indexer ring.
+          c.raw_slots = kQsaRawSlots;
+          c.ik_raw = Zeros<float>(size_t(kQsaRawSlots) * 128);
+        } else {
+          c.k = reinterpret_cast<__half*>(Zeros<uint8_t>((size_t)rows * kv_desc.k_pos_bytes));
+          c.v = reinterpret_cast<__half*>(Zeros<uint8_t>((size_t)rows * kv_desc.v_pos_bytes));
+          c.raw_slots = compact ? kQsaRawSlots : 0;
+          c.ik_raw = Zeros<float>(size_t(c.raw_slots ? c.raw_slots : rows) * 128);
+          c.ik_pool = reinterpret_cast<QsaPoolElem*>(Zeros<uint8_t>(QsaPoolBytes(rows, pool_bf16)));
+        }
         c.pool_bf16 = pool_bf16;
         c.kv_layout = kv_layout;
       }
@@ -192,6 +199,12 @@ struct SequenceState {
   }
   SequenceState(const SequenceState&) = delete;
   SequenceState& operator=(const SequenceState&) = delete;
+
+  void BindPagedQsa(int layer_id, const QsaPagedLayerSegs* segs, const int32_t* page_ids) {
+    QsaCache& c = qc.at(layer_id);
+    c.paged_segs = segs;
+    c.page_ids = page_ids;
+  }
 
   int EffectiveCapacity(int loop_passes) const noexcept {
     return (loop_passes >= 2 && borrowed_loop_ctx > 0) ? std::min(capacity, borrowed_loop_ctx) : capacity;

@@ -8,7 +8,7 @@ pub const PREFIXES: [&str; 3] =
     ["duplicate request field: ", "MTP cache allocation failed: ", "MTP cache initialization failed: "];
 
 /// server/engine_messages.py: KNOWN
-pub const KNOWN: [&str; 355] = [
+pub const KNOWN: [&str; 359] = [
     "--dflash is only supported on Qwen4 GPU builds",
     "--pd-native send requires --session-replay 0 or a state directory with slot resume and checkpoints disabled",
     "BindSlotLoopBanks: bank ID out of range",
@@ -18,6 +18,7 @@ pub const KNOWN: [&str; 355] = [
     "CRUCIBLE_ROPE_MODE=yarn:F or auto:F keeps states out of the disk tier: remove --state-dir",
     "CRUCIBLE_STATE_CACHE needs 0, 4, or 6",
     "CRUCIBLE_STATIC_CACHE needs 0 or 4",
+    "ConfigurePagedKvPool requires Engine constructed with paged_kv=true",
     "DetachSlotLoopBanks: no such stream",
     "MTP cache is absent; restart prompt warmup before a nonzero MTP position",
     "MtpLeadWait: the lead is not the latest",
@@ -70,7 +71,7 @@ pub const KNOWN: [&str; 355] = [
     "batch list has too many streams",
     "batch list is empty",
     "batch needs one token per stream and a supported row count",
-    "batch op must be open, prefill, prefill_batch, step, verify_step, spec_step, stage, ping, or close",
+    "batch op must be open, prefill, prefill_batch, step, verify_step, spec_step, stage, ping, kv_pool_status, or close",
     "batch options need values",
     "batch prefill rows exceed the supported range",
     "batch slots must be in [1,16]",
@@ -191,11 +192,13 @@ pub const KNOWN: [&str; 355] = [
     "invalid generation number",
     "invalid generation request; check prompt IDs, output length, chunk, spec, and context",
     "invalid in_tool_call phase",
+    "invalid paged prefix retained state",
     "invalid sampled draft head",
     "invalid sampled generation request; check sampling, IDs, lengths, and context",
     "invalid sampling logit count",
     "invalid sampling logit rows",
     "invalid verification limits",
+    "kv_pool_status takes no fields",
     "lookup history does not match the emitted tokens",
     "lookup minimum must be positive",
     "loop pass banks are busy; wait for an active looped request to finish",
@@ -225,6 +228,7 @@ pub const KNOWN: [&str; 355] = [
     "open requires a positive request ID and an explicit spec request",
     "output_sampling_unsupported: phase-dependent sampling needs the batch worker",
     "packed verify rows must be 8 to 32",
+    "paged KV max_slots must be in [1,16]",
     "penalized request without a penalty history",
     "penalty history has no such output token",
     "penalty prompt boundary is outside the IDs",
@@ -419,7 +423,7 @@ mod tests {
 
     #[test]
     fn test_known_messages_are_sorted() {
-        assert_eq!(KNOWN.len(), 355);
+        assert_eq!(KNOWN.len(), 359);
         assert!(KNOWN.windows(2).all(|w| w[0] < w[1]), "sorted for the binary search");
     }
 

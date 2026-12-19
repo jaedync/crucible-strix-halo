@@ -220,6 +220,36 @@ inline size_t KvqKPositionBytes(int kvl) { return KvqLayoutDesc(kvl).k_pos_bytes
 inline size_t KvqVPositionBytes(int kvl) { return KvqLayoutDesc(kvl).v_pos_bytes; }
 inline size_t KvqTotalPositionBytes(int kvl) { return KvqLayoutDesc(kvl).TotalPosBytes(); }
 
+// Exact unified paged KV payload bytes per 64-token page for Qwen4 trunk QSA layers.
+// Each 64-token page holds 64 K positions, 64 V positions, and 16 closed 4-token ik_pool blocks.
+#ifndef QSA_SEG_CONSTANTS_DEFINED
+#define QSA_SEG_CONSTANTS_DEFINED
+inline constexpr uint32_t kQsaSegShift = 8;
+inline constexpr uint32_t kQsaPagesPerSegment = 1u << kQsaSegShift;  // 256
+inline constexpr uint32_t kQsaSegMask = kQsaPagesPerSegment - 1;     // 255
+inline constexpr uint32_t kQsaMaxSegments = 256;
+inline constexpr uint32_t kQsaOverflowSegId = kQsaMaxSegments;       // 256
+inline constexpr uint32_t kQsaSegTableSlots = kQsaMaxSegments + 1;   // 257
+#endif
+
+struct QsaPagedLayerSegs {
+  uint8_t* k[kQsaSegTableSlots];
+  uint8_t* v[kQsaSegTableSlots];
+  uint8_t* pool[kQsaSegTableSlots];
+};
+
+inline uint64_t QsaPagedKPageBytes(int kvl) { return uint64_t(64) * uint64_t(KvqKPositionBytes(kvl)); }
+inline uint64_t QsaPagedVPageBytes(int kvl) { return uint64_t(64) * uint64_t(KvqVPositionBytes(kvl)); }
+inline constexpr uint64_t QsaPagedPoolPageBytes(bool pool_bf16, int idx_dim = kIdxDim) noexcept {
+  return uint64_t(16) * uint64_t(idx_dim) * (pool_bf16 ? 2ULL : 4ULL);
+}
+inline uint64_t QsaPagedLayerPageBytes(int kvl, bool pool_bf16, int idx_dim = kIdxDim) {
+  return QsaPagedKPageBytes(kvl) + QsaPagedVPageBytes(kvl) + QsaPagedPoolPageBytes(pool_bf16, idx_dim);
+}
+inline uint64_t QsaPagedPagePayloadBytes(int qsa_trunk_layers, int kvl, bool pool_bf16, int idx_dim = kIdxDim) {
+  return uint64_t(qsa_trunk_layers) * QsaPagedLayerPageBytes(kvl, pool_bf16, idx_dim);
+}
+
 // Legacy symmetric single-side byte helper; rejects asymmetric layouts so callers must split K and V strides.
 inline size_t KvqPositionBytes(int kvl) {
   const auto d = KvqLayoutDesc(kvl);

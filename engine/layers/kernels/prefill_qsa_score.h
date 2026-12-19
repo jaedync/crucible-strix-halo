@@ -43,7 +43,7 @@ __global__ void __launch_bounds__(128) QsaPrefillExactScoreKernel(QsaArgs a) {
           const int scalar = tile*4096*(int)kElemBytes+(dim/DW+j)*32*(int)sizeof(uint32_t);
           const uint32_t bits = __builtin_amdgcn_raw_buffer_load_b32(pool,lane*sizeof(float),scalar,0);
           keys[j][n] = QsaPoolWordFromBitsOf<PoolBf16>(bits);
-        } else keys[j][n] = b < total ? QsaPoolLoadWordOf<PoolBf16>(a.c.ik_pool,b,dim+j*DW) : QsaPoolWordOf<PoolBf16>{};
+        } else keys[j][n] = b < total ? QsaCachePoolLoadWordOf<PoolBf16>(a.c, b, dim + j * DW) : QsaPoolWordOf<PoolBf16>{};
       }
 #pragma unroll
     for (int j = 0; j < PF; ++j)

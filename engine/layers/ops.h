@@ -770,15 +770,18 @@ __global__ void __launch_bounds__(256) GdnKernel(Args args) {
 // The QSA geometry (heads, dims, RoPE, kSelBlocks) is in geometry.h.
 
 struct QsaCache {
-  __half* k;        // [ctx][2][256] (kv_layout==0) or byte buffer [ctx][2][272] (kv_layout==1 or 5)
-  __half* v;        // [ctx][2][256] (kv_layout==0), [ctx][2][272] (kv_layout==1), or [ctx][2][160] (kv_layout==5)
-  float* ik_raw;    // [ctx][128], or a retained raw ring
-  QsaPoolElem* ik_pool;  // [ceil(ctx/128)] tiles of 4096 FP32 or BF16 elements (cache_storage.h)
+  __half* k = nullptr;        // [ctx][2][256] (kv_layout==0) or byte buffer [ctx][2][272] (kv_layout==1 or 5)
+  __half* v = nullptr;        // [ctx][2][256] (kv_layout==0), [ctx][2][272] (kv_layout==1), or [ctx][2][160] (kv_layout==5)
+  float* ik_raw = nullptr;    // [ctx][128], or a retained raw ring
+  QsaPoolElem* ik_pool = nullptr;  // [ceil(ctx/128)] tiles of 4096 FP32 or BF16 elements (cache_storage.h)
   int raw_slots = 0;  // zero keeps the full-prefix layout
   bool pool_bf16 = kQsaPoolBf16;  // runtime pool element format (cache_storage.h)
   int kv_layout = kQsaKvLayoutFp16;  // 0: fp16 (512/512 B), 1: Q8_0-g32 (272/272 B), 5: Q8_0 K / Q4_1 V (272/160 B)
+  const QsaPagedLayerSegs* paged_segs = nullptr;  // non-null => chunked dynamic paged GPU KV segments
+  const int32_t* page_ids = nullptr;              // device page table [logical_pages], encoded `(seg << 8) | loc`
 };
 
+// Zero-udiv bitshift addressing for chunked dynamic paged QSA KV segments.
 // The unit of a pool load in the score kernels: one FP32 dim, or one word of two BF16 dims (CRUCIBLE_QSA_POOL_BF16).
 // Parameterized on PoolBf16 so host launch sites dispatch FP32 vs BF16 once per kernel with zero hot-loop branch.
 template <bool PoolBf16>
@@ -838,6 +841,63 @@ __device__ __forceinline__ void QsaPoolStoreDim(QsaPoolElem* pool, int b, int d,
     reinterpret_cast<QsaPoolBf16*>(pool)[QsaPoolOffsetDimOf<true, IdxDim>(b, d)].bits = FloatToBf16Rne(x);
   } else {
     reinterpret_cast<float*>(pool)[QsaPoolOffsetDimOf<false, IdxDim>(b, d)] = x;
+  }
+}
+
+// Unified dynamic paged QSA KV + indexer pool addressing helpers (zero udiv: pure bitshifts).
+template <size_t PosBytes>
+__device__ __forceinline__ uint8_t* QsaCacheKPosPtr(const QsaCache& c, int pos) {
+  if (!c.page_ids) return reinterpret_cast<uint8_t*>(c.k) + size_t(pos) * PosBytes;
+  const uint32_t pid = static_cast<uint32_t>(c.page_ids[pos >> 6]);
+  return c.paged_segs->k[pid >> kQsaSegShift] + (size_t(pid & kQsaSegMask) * 64 + size_t(pos & 63)) * PosBytes;
+}
+template <size_t PosBytes>
+__device__ __forceinline__ uint8_t* QsaCacheVPosPtr(const QsaCache& c, int pos) {
+  if (!c.page_ids) return reinterpret_cast<uint8_t*>(c.v) + size_t(pos) * PosBytes;
+  const uint32_t pid = static_cast<uint32_t>(c.page_ids[pos >> 6]);
+  return c.paged_segs->v[pid >> kQsaSegShift] + (size_t(pid & kQsaSegMask) * 64 + size_t(pos & 63)) * PosBytes;
+}
+__device__ __forceinline__ __half* QsaCacheKHalfPosPtr(const QsaCache& c, int pos) {
+  return reinterpret_cast<__half*>(QsaCacheKPosPtr<size_t(kKvHeads) * size_t(kHeadDim) * sizeof(__half)>(c, pos));
+}
+__device__ __forceinline__ __half* QsaCacheVHalfPosPtr(const QsaCache& c, int pos) {
+  return reinterpret_cast<__half*>(QsaCacheVPosPtr<size_t(kKvHeads) * size_t(kHeadDim) * sizeof(__half)>(c, pos));
+}
+template <bool PoolBf16, int IdxDim = kIdxDim>
+__device__ __forceinline__ uint8_t* QsaPoolPageBaseOf(const QsaCache& c, int b) {
+  const uint32_t pid = static_cast<uint32_t>(c.page_ids[b >> 4]);
+  constexpr size_t kPageBytes = size_t(16) * size_t(IdxDim) * (PoolBf16 ? 2u : 4u);
+  return c.paged_segs->pool[pid >> kQsaSegShift] + size_t(pid & kQsaSegMask) * kPageBytes;
+}
+template <bool PoolBf16, int IdxDim = kIdxDim>
+__device__ __forceinline__ QsaPoolWordOf<PoolBf16> QsaPoolLoadPagedWordOf(const uint8_t* page_base, int b_local, int d) {
+  if constexpr (PoolBf16) {
+    return reinterpret_cast<const uint32_t*>(page_base)[(d >> 1) * 16 + b_local];
+  } else {
+    return reinterpret_cast<const float*>(page_base)[d * 16 + b_local];
+  }
+}
+template <bool PoolBf16, int IdxDim = kIdxDim>
+__device__ __forceinline__ QsaPoolWordOf<PoolBf16> QsaCachePoolLoadWordOf(const QsaCache& c, int b, int d) {
+  if (!c.page_ids) {
+    if constexpr (IdxDim == kIdxDim) return QsaPoolLoadWordOf<PoolBf16>(c.ik_pool, b, d);
+    else return QsaPoolLoadWordDim<IdxDim, PoolBf16>(c.ik_pool, b, d);
+  }
+  return QsaPoolLoadPagedWordOf<PoolBf16, IdxDim>(QsaPoolPageBaseOf<PoolBf16, IdxDim>(c, b), b & 15, d);
+}
+template <bool PoolBf16, int IdxDim = kIdxDim>
+__device__ __forceinline__ void QsaCachePoolStoreOf(const QsaCache& c, int b, int d, float x) {
+  if (!c.page_ids) {
+    if constexpr (IdxDim == kIdxDim) QsaPoolStoreOf<PoolBf16>(c.ik_pool, b, d, x);
+    else QsaPoolStoreDim<IdxDim, PoolBf16>(c.ik_pool, b, d, x);
+    return;
+  }
+  uint8_t* page_base = QsaPoolPageBaseOf<PoolBf16, IdxDim>(c, b);
+  const int bl = b & 15;
+  if constexpr (PoolBf16) {
+    reinterpret_cast<QsaPoolBf16*>(page_base)[(d >> 1) * 32 + bl * 2 + (d & 1)].bits = FloatToBf16Rne(x);
+  } else {
+    reinterpret_cast<float*>(page_base)[d * 16 + bl] = x;
   }
 }
 
@@ -1047,8 +1107,7 @@ __device__ __forceinline__ float QsaWaveMax(float v) {
 
 // Inline affine Q4_1-g32 head write (160 B/head: uint8_t[128] nibbles, __half[8] scales at 128, __half[8] mins at 144).
 // Even channel j in bits 0..3, odd j+1 in bits 4..7. Wave32 == 32-element group (0 LDS, 0 barriers).
-__device__ __forceinline__ void QsaStoreQ4_1Head(__half* cache_base, int p, int g, int j, float val) {
-  uint8_t* dst = reinterpret_cast<uint8_t*>(cache_base) + ((size_t)p * kKvHeads + g) * kQsaQ4_1HeadBytes;
+__device__ __forceinline__ void QsaStoreQ4_1HeadPtr(uint8_t* dst, int j, float val) {
   // fminf/fmaxf drop NaN when paired with a finite lane; propagate any partial-wave NaN into scale_h and min_h.
   const bool any_nan = __any(isnan(val)) != 0;
   const float vmin = any_nan ? NAN : QsaWaveMin(val);
@@ -1070,11 +1129,14 @@ __device__ __forceinline__ void QsaStoreQ4_1Head(__half* cache_base, int p, int 
     reinterpret_cast<__half*>(dst + kQsaQ4_1MinOffset)[j >> 5] = min_h;
   }
 }
+__device__ __forceinline__ void QsaStoreQ4_1Head(__half* cache_base, int p, int g, int j, float val) {
+  uint8_t* dst = reinterpret_cast<uint8_t*>(cache_base) + ((size_t)p * kKvHeads + g) * kQsaQ4_1HeadBytes;
+  QsaStoreQ4_1HeadPtr(dst, j, val);
+}
 
 // Inline Q8_0-g32 head write (272 B/head: int8_t[256] followed by __half[8] scales).
 // Wave32 == 32-element group on gfx1151, so per-group absmax uses 5 wave shuffles (0 LDS, 0 barriers).
-__device__ __forceinline__ void QsaStoreQ8Head(__half* cache_base, int p, int g, int j, float val) {
-  uint8_t* dst = reinterpret_cast<uint8_t*>(cache_base) + ((size_t)p * kKvHeads + g) * kQsaQ8HeadBytes;
+__device__ __forceinline__ void QsaStoreQ8HeadPtr(uint8_t* dst, int j, float val) {
   const bool any_nan = __any(isnan(val)) != 0;
   const float amax = any_nan ? NAN : QsaWaveMaxAbs(val);
   const __half scale_h = __float2half(amax * (1.f / 127.f));
@@ -1085,6 +1147,10 @@ __device__ __forceinline__ void QsaStoreQ8Head(__half* cache_base, int p, int g,
   if ((j & 31) == 0) {
     reinterpret_cast<__half*>(dst + kHeadDim)[j >> 5] = scale_h;
   }
+}
+__device__ __forceinline__ void QsaStoreQ8Head(__half* cache_base, int p, int g, int j, float val) {
+  uint8_t* dst = reinterpret_cast<uint8_t*>(cache_base) + ((size_t)p * kKvHeads + g) * kQsaQ8HeadBytes;
+  QsaStoreQ8HeadPtr(dst, j, val);
 }
 
 // Blocks (unit, r): units 0..kQHeads-1 query heads, next kKvHeads key heads, next kKvHeads value
@@ -1122,19 +1188,19 @@ __global__ void __launch_bounds__(256) QsaPrepKernel(Args args) {
     CNormLds(x, 256, a.k_norm1, red);
     RopeAt(x, a.rope, a.mrope, p);
     if constexpr (KvLayout == kQsaKvLayoutQ8 || KvLayout == kQsaKvLayoutQ8Q4_1) {
-      QsaStoreQ8Head(a.c.k, p, g, j, x[j]);
+      QsaStoreQ8HeadPtr(QsaCacheKPosPtr<kQsaQ8PosBytes>(a.c, p) + size_t(g) * kQsaQ8HeadBytes, j, x[j]);
     } else {
-      a.c.k[((size_t)p * kKvHeads + g) * kHeadDim + j] = __float2half(x[j]);
+      QsaCacheKHalfPosPtr(a.c, p)[g * kHeadDim + j] = __float2half(x[j]);
     }
   } else if (u < kQHeads + 2 * kKvHeads) {
     const int g = u - (kQHeads + kKvHeads);
     const float val = a.v[(size_t)r * kQsaKvWidth + g * kHeadDim + j];
     if constexpr (KvLayout == kQsaKvLayoutQ8Q4_1) {
-      QsaStoreQ4_1Head(a.c.v, p, g, j, val);
+      QsaStoreQ4_1HeadPtr(QsaCacheVPosPtr<kQsaQ4_1PosBytes>(a.c, p) + size_t(g) * kQsaQ4_1HeadBytes, j, val);
     } else if constexpr (KvLayout == kQsaKvLayoutQ8) {
-      QsaStoreQ8Head(a.c.v, p, g, j, val);
+      QsaStoreQ8HeadPtr(QsaCacheVPosPtr<kQsaQ8PosBytes>(a.c, p) + size_t(g) * kQsaQ8HeadBytes, j, val);
     } else {
-      a.c.v[((size_t)p * kKvHeads + g) * kHeadDim + j] = __float2half(val);
+      QsaCacheVHalfPosPtr(a.c, p)[g * kHeadDim + j] = __float2half(val);
     }
   } else if (u < kQHeads + 2 * kKvHeads + kIdxHeads) {
     float* iq = a.idx + (size_t)r * kQsaIdxWidth + (u - (kQHeads + 2 * kKvHeads)) * kIdxDim;
@@ -1215,7 +1281,7 @@ __global__ void __launch_bounds__(256) QsaPoolKernel(Args args) {
     __syncthreads();
     CNormLds(x, kIdxDim, a.ik_norm1, red);
     RopeAt(x, a.rope, a.mrope, blk * 4);
-    if (j < kIdxDim) QsaPoolStoreOf<PoolBf16>(a.c.ik_pool, blk, j, x[j]);
+    if (j < kIdxDim) QsaCachePoolStoreOf<PoolBf16>(a.c, blk, j, x[j]);
     __syncthreads();
   }
 }
@@ -1241,7 +1307,7 @@ __device__ __forceinline__ void QsaPoolTail(const QsaArgs& a, float own, float* 
   __syncthreads();
   CNormLds(x, kIdxDim, a.ik_norm1, red);
   RopeAt(x, a.rope, a.mrope, blk * 4);
-  if (j < kIdxDim) QsaPoolStoreOf<PoolBf16>(a.c.ik_pool, blk, j, x[j]);
+  if (j < kIdxDim) QsaCachePoolStoreOf<PoolBf16>(a.c, blk, j, x[j]);
 }
 
 // ---- MoE ------------------------------------------------------------------------

@@ -2594,6 +2594,7 @@ class BatchedServeLoop {
 
   // End of input: the server stops this engine. Write the states that the next start of this binary can use.
   void Finish() {
+    if (engine_ && engine_->PagedKvController()) engine_->PagedKvController()->FlushSpills();
     if (cache_) cache_->FlushToDisk(kStateFlushSeconds, session_->FrontierPoints());
   }
 
@@ -2631,7 +2632,9 @@ class BatchedServeLoop {
       std::fprintf(stderr, "serve error: --vision: %s\n", fault.c_str());
       return 2;
     }
-  engine_ = std::make_unique<Engine>(checkpoint, context, prefill_rows, mtp_rows, /*phase_routing=*/true);
+  const bool use_paged_kv = pd.role.empty() && short_streams == 0 && !crucible::SwitchText("CRUCIBLE_LOOP_ADAPTER");
+  engine_ = std::make_unique<Engine>(checkpoint, context, prefill_rows, mtp_rows, /*phase_routing=*/true,
+                                     /*paged_kv=*/use_paged_kv);
   Engine& engine = *engine_;
   if (lora_host) engine.LoadLmHeadLora(*lora_host);
   if (vision) engine.EnableVision(checkpoint);
@@ -2647,7 +2650,7 @@ class BatchedServeLoop {
   std::fprintf(stderr, "%s\n", crucible::AdmissionReserveLine().c_str());
   // Memory stage 2: the layout that fits now. A layout that fits stays as requested, and the ready event is the same.
   std::string fit_json;
-  if (fit) {
+  if (fit && !use_paged_kv) {
     crucible::FitLayout layout = engine.FitServeLayout(streams, cache_budget, short_streams, short_ctx);
     if (layout.step != crucible::FitStep::kRequested) {
       bool measure_short = false;
@@ -2666,14 +2669,47 @@ class BatchedServeLoop {
       cache_budget = layout.cache_budget;
     }
   }
-  session_ = std::make_unique<crucible::BatchSession<Engine>>(engine, streams, cache_budget, short_streams, short_ctx);
+  session_ = std::make_unique<crucible::BatchSession<Engine>>(
+      engine, streams, use_paged_kv ? 0 : cache_budget, short_streams, short_ctx);
   crucible::BatchSession<Engine>& session = *session_;
   // Engine::AblPass supports per-row stock+ablate masking in one GPU pass; looped/LoRA/steer still isolate.
   session.SetAddonBucketOptions(crucible::BucketPlannerOptions{crucible::kMaxStreams, true});
   engine.EnsureServeMtpCaches(crucible::MtpCacheCaller::kBatchedServe);
+  if (use_paged_kv) {
+    const uint64_t page_bytes =
+        crucible::QsaPagedPagePayloadBytes(kQsaTrunkLayers, engine.QsaKvLayout(), engine.QsaPoolBf16());
+    const uint64_t seg_bytes = uint64_t(crucible::kQsaPagesPerSegment) * page_bytes;
+    const uint64_t host_avail = crucible::AvailableHostMemory().value_or(0);
+    const uint64_t reserve_bytes = uint64_t(host_reserve_mib) << 20;
+    const uint64_t headroom = host_avail > reserve_bytes ? (host_avail - reserve_bytes) : 0;
+    uint32_t max_segments = static_cast<uint32_t>(std::min<uint64_t>(headroom / seg_bytes, crucible::kQsaMaxSegments));
+    if (max_segments == 0) {
+      if (host_avail >= seg_bytes + (uint64_t(512) << 20)) max_segments = 1;
+      else throw crucible::AdmissionRefused("unified KV pool: insufficient memory for minimum Qwen4 KV segment");
+    }
+    const uint32_t min_segments = std::min<uint32_t>(2u, max_segments);
+    crucible::QsaKvPoolOptions pool_opts;
+    pool_opts.max_slots = streams;
+    pool_opts.pages_per_segment = crucible::kQsaPagesPerSegment;
+    pool_opts.min_segments = min_segments;
+    pool_opts.max_segments = max_segments;
+    pool_opts.reserve_bytes = reserve_bytes;
+    pool_opts.cache_budget_bytes = cache_budget > 0 ? uint64_t(cache_budget) : (uint64_t(2048) << 20);
+    pool_opts.idle_shrink_seconds = 45.0;
+    pool_opts.state_dir = state_dir;
+    pool_opts.state_disk_gib = state_disk_gib;
+    pool_opts.state_disk_write_gib_per_day = state_write_gib_per_day;
+    pool_opts.state_disk_write_delay_ms = state_write_delay_ms;
+    pool_opts.runtime_identity_key = engine.PagedSpillIdentityKey(checkpoint, vision);
+    engine.ConfigurePagedKvPool(std::move(pool_opts));
+    session.SetUnifiedKvPool(engine.PagedKvController());
+    std::fprintf(stderr, "unified kv pool: arch=%s page_bytes=%llu seg_bytes=%llu min_seg=%u max_seg=%u slots=%d state_dir=%s\n",
+                 kModelArch, static_cast<unsigned long long>(page_bytes), static_cast<unsigned long long>(seg_bytes),
+                 min_segments, max_segments, streams, state_dir.empty() ? "off" : "on");
+  }
   if (!pd.role.empty() && !cache_budget)
     throw std::invalid_argument("native PD requires a conversation cache");
-  if (cache_budget) {
+  if (!use_paged_kv && cache_budget) {
     std::optional<crucible::StateDiskOptions> disk;
     if (!state_dir.empty())
       disk = BatchStateDiskOptions(checkpoint, state_dir, state_disk_gib, engine.PrefillRows(), vision,
@@ -2758,6 +2794,7 @@ class BatchedServeLoop {
   ready.ablate_request = engine.AblateRequests();
   ready.prefill_batch = engine.CanPrefillBatch();
   ready.prefill_batch_rows = ready.prefill_batch ? engine.PrefillLaunchRows() : 0;
+  ready.kv_pool = session.UnifiedKvPoolOn();
   if (engine.LoopRequests()) {
     ready.loop = ",\"loop_request\":1,\"loop_max_passes\":" + std::to_string(engine.LoopMaxPasses());
     if (engine.LoopPassBanks() > 0) ready.loop += ",\"loop_pass_banks\":" + std::to_string(engine.LoopPassBanks());

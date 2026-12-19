@@ -2,6 +2,10 @@
  public:
   void ConfigureServeStreams(int count, uint64_t unused_cache_budget = 0, int short_count = 0, int short_ctx = 0) {
     CheckServeStreams(count, short_count, short_ctx);
+    if (paged_kv_) {
+      while (int(sequences_.size()) < count) AddSequence(ctx_);
+      return;
+    }
     const AdmissionMemory memory = ServeAdmission(count, unused_cache_budget, short_count, short_ctx);
     const auto try_setting = ServeTrial(short_count, short_ctx);
     const auto error = BatchAdmissionError(memory, try_setting);

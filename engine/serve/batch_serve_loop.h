@@ -69,6 +69,10 @@ inline std::string BatchEventLine(const BatchEvent& event) {
     // Only this request ends; the session continues (an image file failed its check after the open).
     return ServeText("{\"event\":\"error\",\"request_id\":%llu,\"slot_generation\":%llu,\"error\":%s,\"recoverable\":true}",
                      id, generation, JsonQuote(*event.error).c_str());
+  } else if (event.paused) {
+    const std::string& reason = event.pause_reason.empty() ? std::string("kv_pool_lifo") : event.pause_reason;
+    return ServeText("{\"event\":\"paused\",\"request_id\":%llu,\"slot_generation\":%llu,\"reason\":%s}",
+                     id, generation, JsonQuote(reason).c_str());
   } else if (event.token) {
     std::string scores;  // only a scoring request adds this field, so other token lines stay byte-identical
     for (size_t i = 0; i < event.logprobs.size(); ++i) {
@@ -84,11 +88,12 @@ inline std::string BatchEventLine(const BatchEvent& event) {
                      "\"prompt_tokens\":%zu,\"completion_tokens\":%zu,\"finish_reason\":\"%s\","
                      "\"prefill_seconds\":%.9f,\"decode_seconds\":%.9f,\"cache_hit\":%s,\"cached_tokens\":%zu,"
                      "\"prefill_tokens\":%zu,\"cache_bytes\":%zu,\"restore_seconds\":%.9f,\"capture_seconds\":%.9f,"
-                     "\"slot_context\":%d%s%s%s%s%s}",
+                     "\"slot_context\":%d%s%s%s%s%s%s}",
                      id, generation, event.prompt_tokens, event.completion_tokens, event.stopped ? "stop" : "length",
                      event.prefill_seconds, event.decode_seconds, event.cached_tokens ? "true" : "false",
                      event.cached_tokens, event.prompt_tokens - event.cached_tokens, event.cache_bytes,
                      event.restore_seconds, event.capture_seconds, event.slot_context,
+                     event.pool_limit ? ",\"pool_limit\":true" : "",
                      !event.cached_tokens ? "" : event.cache_tail ? ",\"cache_class\":\"replay\",\"session_replay\":true"
                      : event.cache_shared ? ",\"cache_class\":\"shared\"" : ",\"cache_class\":\"session\"",
                      event.cached_tokens && event.cache_tail ? (",\"replay_rows\":" + std::to_string(event.tail_replay)).c_str() : "",
@@ -109,7 +114,7 @@ struct BatchReadyFields {
   std::string slot_contexts;  // comma-separated
   size_t line_bytes = 0;
   std::string model;          // ReadyModelJson()
-  bool state_disk = false, ablate_request = false, prefill_batch = false;
+  bool state_disk = false, ablate_request = false, prefill_batch = false, kv_pool = false;
   int prefill_batch_rows = 0;
   std::string loop;           // the loop request fields, or empty
   std::string constraint;     // BatchReadyConstraintField()
@@ -124,10 +129,11 @@ inline std::string BatchReadyLine(const BatchReadyFields& f) {
              : std::string(",\"prefill_batch\":true"))
       : std::string();
   return ServeText("{\"event\":\"ready\",\"context\":%d,\"streams\":%d,\"prefill_rows\":%d,\"slot_contexts\":[%s],"
-                   "\"protocol\":\"batch-v1\",\"prefill_interleave\":true,\"cache_tail\":true,\"line_bytes\":%zu,\"ping\":true,%s%s%s%s%s%s%s%s}", f.context, f.streams,
+                   "\"protocol\":\"batch-v1\",\"prefill_interleave\":true,\"cache_tail\":true,\"line_bytes\":%zu,\"ping\":true,%s%s%s%s%s%s%s%s%s}", f.context, f.streams,
                    f.prefill_rows, f.slot_contexts.c_str(), f.line_bytes, f.model.c_str(),
                    f.state_disk ? ",\"state_disk\":true,\"stage_job\":true" : "", f.ablate_request ? ",\"ablate_request\":1" : "",
                    prefill_batch_fields.c_str(),
+                   f.kv_pool ? ",\"kv_pool\":true" : "",
                    f.loop.c_str(), f.constraint.c_str(), f.output_sampling.c_str(),
                    f.fit.empty() ? "" : (",\"fit\":" + f.fit).c_str());
 }
@@ -239,9 +245,16 @@ class BatchCommandLoop {
         }
       }
       else if (op == "pd_cancel") session_.PdCancel(command.ticket);
-      else if (op == "ping") {}  // the watchdog's liveness check: no state change, the batch_end below is the reply
+      else if (op == "ping") {
+        session_.TickMaintenance();
+      }  // the watchdog's liveness check: batch_end below is the reply
+      else if (op == "kv_pool_status") {
+        const std::string status_json = session_.KvPoolStatusJson();
+        out_.Line("{\"event\":\"kv_pool\",\"data\":" + status_json + "}");
+      }
       else session_.Close(command.request_id);
       for (const auto& event : events) out_.Line(BatchEventLine(event));
+      if (op != "ping" && op != "kv_pool_status") session_.TickMaintenance();
     } catch (const FatalError&) {
       // Only inside a C ABI call (runtime/fatal.h): the CLI would have exited here with no more lines. The C layer
       // maps it and ends the loop.

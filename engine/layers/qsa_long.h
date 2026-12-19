@@ -18,6 +18,9 @@ __global__ void __launch_bounds__(256) QsaScoreKernel(Args args) {
   for (int i = threadIdx.x; i < 512; i += 256) iq[i] = a.idx[(size_t)r*kQsaIdxWidth+i];
   __syncthreads();
   if (b >= nb) return;
+  const bool paged = a.c.page_ids != nullptr;
+  const uint8_t* pbase = paged ? QsaPoolPageBaseOf<PoolBf16>(a.c, b) : nullptr;
+  const int bl = b & 15;
   float d0 = 0, d1 = 0, d2 = 0, d3 = 0;
   constexpr int PF = 64;
   static_assert(PF == 16 || PF == 32 || PF == 64 || PF == 128);
@@ -27,7 +30,9 @@ __global__ void __launch_bounds__(256) QsaScoreKernel(Args args) {
       constexpr int DW = kQsaPoolDimsPerWordOf<true>;
       QsaPoolWordOf<true> keys[PF/DW];
 #pragma unroll
-      for (int j = 0; j < PF/DW; ++j) keys[j] = QsaPoolLoadWordOf<true>(a.c.ik_pool,b,tile+j*DW);
+      for (int j = 0; j < PF/DW; ++j)
+        keys[j] = paged ? QsaPoolLoadPagedWordOf<true>(pbase, bl, tile + j * DW)
+                        : QsaPoolLoadWordOf<true>(a.c.ik_pool, b, tile + j * DW);
 #pragma unroll
       for (int j = 0; j < PF; ++j) {
         const int i = tile+j; const float k = QsaPoolWordDimOf<true>(keys[j/DW],j%DW);
@@ -39,7 +44,9 @@ __global__ void __launch_bounds__(256) QsaScoreKernel(Args args) {
       const float* pool_f32 = reinterpret_cast<const float*>(a.c.ik_pool);
       float keys[PF];
 #pragma unroll
-      for (int j = 0; j < PF; ++j) keys[j] = pool_f32[QsaPoolOffsetOf<false>(b,tile+j)];
+      for (int j = 0; j < PF; ++j)
+        keys[j] = paged ? QsaPoolLoadPagedWordOf<false>(pbase, bl, tile + j)
+                        : pool_f32[QsaPoolOffsetOf<false>(b, tile + j)];
 #pragma unroll
       for (int j = 0; j < PF; ++j) {
         const int i = tile+j; const float k = keys[j];
@@ -61,9 +68,9 @@ __global__ void __launch_bounds__(256) QsaScoreKernel(Args args) {
 // t+1 are issued before the FMAs of tile t. Each (row, head) keeps the serial
 // dimension-order FMA chain of QsaScoreKernel, so the scores are bitwise equal
 // (bench/decode_long/score_rows.hip).
-template<int R, bool PoolBf16 = kQsaPoolBf16>
+template<int R, bool PoolBf16 = kQsaPoolBf16, bool Paged = false>
 __global__ void __launch_bounds__(256) QsaScoreRowsKernel(QsaArgs a) {
-  constexpr int PF = 32, DW = kQsaPoolDimsPerWordOf<PoolBf16>;
+  constexpr int PF = (R == 8 && Paged) ? 16 : 32, DW = kQsaPoolDimsPerWordOf<PoolBf16>;
   // R = 8 (rocm10-retune): a sched_barrier after every 4 keys keeps the scheduler from hoisting the LDS reads of
   // later keys (249 VGPR on 7.2.4; 10.1 spilled 24 B). Now 229 VGPR, no scratch on both; the FMA chains are unchanged.
   // bench/retune/rk.hip (5 rotated reps): ctx 32K 0.999 (7.2.4) and 0.834 (10.1) of the old kernel, ctx 128K 1.004 and
@@ -81,15 +88,25 @@ __global__ void __launch_bounds__(256) QsaScoreRowsKernel(QsaArgs a) {
   for (int i = threadIdx.x; i < R*512; i += 256) iq[i/512][i%512] = a.idx[(size_t)(i/512)*kQsaIdxWidth+i%512];
   __syncthreads();
   if (b >= nb_max) return;
+  const uint8_t* pbase = nullptr;
+  int bl = 0;
+  if constexpr (Paged) {
+    pbase = QsaPoolPageBaseOf<PoolBf16>(a.c, b);
+    bl = b & 15;
+  }
+  auto load_pool_word = [&](int dim) -> QsaPoolWordOf<PoolBf16> {
+    if constexpr (Paged) return QsaPoolLoadPagedWordOf<PoolBf16>(pbase, bl, dim);
+    else return QsaPoolLoadWordOf<PoolBf16>(a.c.ik_pool, b, dim);
+  };
   float d[R][4] = {};
   QsaPoolWordOf<PoolBf16> cur[PF/DW], nxt[PF/DW];
 #pragma unroll
-  for (int j = 0; j < PF/DW; ++j) cur[j] = QsaPoolLoadWordOf<PoolBf16>(a.c.ik_pool,b,j*DW);
+  for (int j = 0; j < PF/DW; ++j) cur[j] = load_pool_word(j*DW);
 #pragma unroll 1
   for (int tile = 0; tile < 128; tile += PF) {
     if (tile + PF < 128) {
 #pragma unroll
-      for (int j = 0; j < PF/DW; ++j) nxt[j] = QsaPoolLoadWordOf<PoolBf16>(a.c.ik_pool,b,tile+PF+j*DW);
+      for (int j = 0; j < PF/DW; ++j) nxt[j] = load_pool_word(tile+PF+j*DW);
     }
 #pragma unroll
     for (int j = 0; j < PF; ++j) {
@@ -125,21 +142,26 @@ inline
 #endif
 void LaunchQsaScore(QsaArgs a, hipStream_t stream = nullptr) {
   const int nb = (a.pos0+a.R)/4, grid = (nb+255)/256;
-  auto launch = [&]<bool PoolBf16>() {
+  auto launch = [&]<bool PoolBf16, bool Paged>() {
     switch (a.R) {
-      case 1: QsaScoreRowsKernel<1, PoolBf16><<<grid,256,0,stream>>>(a); break;
-      case 2: QsaScoreRowsKernel<2, PoolBf16><<<grid,256,0,stream>>>(a); break;
-      case 3: QsaScoreRowsKernel<3, PoolBf16><<<grid,256,0,stream>>>(a); break;
-      case 4: QsaScoreRowsKernel<4, PoolBf16><<<grid,256,0,stream>>>(a); break;
-      case 5: QsaScoreRowsKernel<5, PoolBf16><<<grid,256,0,stream>>>(a); break;
-      case 6: QsaScoreRowsKernel<6, PoolBf16><<<grid,256,0,stream>>>(a); break;
-      case 7: QsaScoreRowsKernel<7, PoolBf16><<<grid,256,0,stream>>>(a); break;
-      case 8: QsaScoreRowsKernel<8, PoolBf16><<<grid,256,0,stream>>>(a); break;
+      case 1: QsaScoreRowsKernel<1, PoolBf16, Paged><<<grid,256,0,stream>>>(a); break;
+      case 2: QsaScoreRowsKernel<2, PoolBf16, Paged><<<grid,256,0,stream>>>(a); break;
+      case 3: QsaScoreRowsKernel<3, PoolBf16, Paged><<<grid,256,0,stream>>>(a); break;
+      case 4: QsaScoreRowsKernel<4, PoolBf16, Paged><<<grid,256,0,stream>>>(a); break;
+      case 5: QsaScoreRowsKernel<5, PoolBf16, Paged><<<grid,256,0,stream>>>(a); break;
+      case 6: QsaScoreRowsKernel<6, PoolBf16, Paged><<<grid,256,0,stream>>>(a); break;
+      case 7: QsaScoreRowsKernel<7, PoolBf16, Paged><<<grid,256,0,stream>>>(a); break;
+      case 8: QsaScoreRowsKernel<8, PoolBf16, Paged><<<grid,256,0,stream>>>(a); break;
       default: QsaScoreKernel<QsaArgs, PoolBf16><<<dim3(grid,a.R),256,0,stream>>>(a);
     }
   };
-  if (a.c.pool_bf16) launch.template operator()<true>();
-  else launch.template operator()<false>();
+  if (a.c.page_ids) {
+    if (a.c.pool_bf16) launch.template operator()<true, true>();
+    else launch.template operator()<false, true>();
+  } else {
+    if (a.c.pool_bf16) launch.template operator()<true, false>();
+    else launch.template operator()<false, false>();
+  }
 }
 #endif  // MODULAR_BUILD && !MODULAR_QSA_TU
 
@@ -574,9 +596,9 @@ __device__ __forceinline__ void QsaGqaSplitBody(const QsaArgs& a, float* partial
     const int count = min(16,end-tile);
     for (int i = threadIdx.x; i < count*32; i += kGqaThreads) {
       const int p = QsaPosition(a,r,tile+i/32,ns,nb);
-      const size_t off = ((size_t)p*kKvHeads+g)*256+(i%32)*8;
-      keys[i/32][i%32] = *reinterpret_cast<const uint4*>(a.c.k+off);
-      values[i/32][i%32] = *reinterpret_cast<const uint4*>(a.c.v+off);
+      const size_t local = size_t(g) * 256 + size_t(i % 32) * 8;
+      keys[i/32][i%32] = *reinterpret_cast<const uint4*>(QsaCacheKHalfPosPtr(a.c, p) + local);
+      values[i/32][i%32] = *reinterpret_cast<const uint4*>(QsaCacheVHalfPosPtr(a.c, p) + local);
     }
     __syncthreads();
     for (int t = 0; t < count; ++t) {
@@ -630,9 +652,8 @@ __device__ __forceinline__ void QsaGqaSplitBodyQ8(const QsaArgs& a, float* parti
     for (int i = threadIdx.x; i < count * 32; i += kGqaThreads) {
       const int ti = i >> 5, li = i & 31;
       const int p = QsaPosition(a, r, tile + ti, ns, nb);
-      const size_t base = ((size_t)p * kKvHeads + g) * kQsaQ8HeadBytes;
-      const uint8_t* kp = reinterpret_cast<const uint8_t*>(a.c.k) + base;
-      const uint8_t* vp = reinterpret_cast<const uint8_t*>(a.c.v) + base;
+      const uint8_t* kp = QsaCacheKPosPtr<kQsaQ8PosBytes>(a.c, p) + size_t(g) * kQsaQ8HeadBytes;
+      const uint8_t* vp = QsaCacheVPosPtr<kQsaQ8PosBytes>(a.c, p) + size_t(g) * kQsaQ8HeadBytes;
       tile_mem.kq[ti][li] = *reinterpret_cast<const uint2*>(kp + li * 8);
       tile_mem.vq[ti][li] = *reinterpret_cast<const uint2*>(vp + li * 8);
       if (li == 0) {
@@ -711,9 +732,8 @@ __device__ __forceinline__ void QsaGqaSplitBodyQ8Q4_1(const QsaArgs& a, float* p
     for (int i = threadIdx.x; i < count * 32; i += kGqaThreads) {
       const int ti = i >> 5, li = i & 31;
       const int p = QsaPosition(a, r, tile + ti, ns, nb);
-      const size_t head = (size_t)p * kKvHeads + g;
-      const uint8_t* kp = reinterpret_cast<const uint8_t*>(a.c.k) + head * kQsaQ8HeadBytes;
-      const uint8_t* vp = reinterpret_cast<const uint8_t*>(a.c.v) + head * kQsaQ4_1HeadBytes;
+      const uint8_t* kp = QsaCacheKPosPtr<kQsaQ8PosBytes>(a.c, p) + size_t(g) * kQsaQ8HeadBytes;
+      const uint8_t* vp = QsaCacheVPosPtr<kQsaQ4_1PosBytes>(a.c, p) + size_t(g) * kQsaQ4_1HeadBytes;
       tile_mem.kq[ti][li] = *reinterpret_cast<const uint2*>(kp + li * 8);
       tile_mem.vq[ti][li] = *reinterpret_cast<const uint32_t*>(vp + li * 4);
       if (li == 0) {
