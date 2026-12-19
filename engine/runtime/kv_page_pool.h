@@ -549,8 +549,11 @@ class KvPagePool {
   }
 
   // Appends tokens to an active sequence with Copy-on-Write on shared/indexed partial pages and
-  // prefix-tree canonicalization on every completed 64-token page boundary.
-  GrowResult AppendTokens(uint64_t seq_id, std::span<const int32_t> new_tokens, PoolClock clock) {
+  // optional prefix-tree canonicalization on completed 64-token page boundaries.
+  // Passing canonicalize_completed=false keeps newly completed decode pages private until a
+  // post-decode rebase (FinishTail) makes their KV values canonical for prefix sharing.
+  GrowResult AppendTokens(uint64_t seq_id, std::span<const int32_t> new_tokens, PoolClock clock,
+                          bool canonicalize_completed = true) {
     GrowResult res;
     const auto it = sequences_.find(seq_id);
     if (it == sequences_.end()) {
@@ -575,17 +578,20 @@ class KvPagePool {
     }
 
     const uint32_t need = *PagesNeededToAppend(seq_id, new_tokens.size());
-    const uint64_t evictable = uint64_t(counts_.free_pages) + uint64_t(counts_.cold_cached_pages);
-    if (evictable < need) {
-      res.status = GrowStatus::WaitForSpill;
-      return res;
-    }
+    std::vector<int32_t> fresh;
+    if (need > 0) {
+      const uint64_t evictable = uint64_t(counts_.free_pages) + uint64_t(counts_.cold_cached_pages);
+      if (evictable < need) {
+        res.status = GrowStatus::WaitForSpill;
+        return res;
+      }
 
-    const std::vector<int32_t> fresh = AllocateUrgentPages(need, clock);
-    if (fresh.size() != need) {
-      for (int32_t pid : fresh) ReleaseActivePage(pid, /*keep_in_cache=*/false);
-      res.status = GrowStatus::WaitForSpill;
-      return res;
+      fresh = AllocateUrgentPages(need, clock);
+      if (fresh.size() != need) {
+        for (int32_t pid : fresh) ReleaseActivePage(pid, /*keep_in_cache=*/false);
+        res.status = GrowStatus::WaitForSpill;
+        return res;
+      }
     }
 
     size_t fresh_idx = 0;
@@ -622,7 +628,12 @@ class KvPagePool {
       tok_idx += take;
 
       if (seq.partial_tokens == kKvPageTokens) {
-        CanonicalizeCompletedTail(seq);
+        if (canonicalize_completed) {
+          const bool deduplicated = CanonicalizeCompletedTail(seq);
+          if (deduplicated && res.cow_copy.has_value() && res.cow_copy->dst_page_id == tail_id) {
+            res.cow_copy.reset();
+          }
+        }
         seq.partial_tokens = 0;
       }
     }
@@ -643,7 +654,7 @@ class KvPagePool {
       tok_idx += take;
 
       if (take == kKvPageTokens) {
-        CanonicalizeCompletedTail(seq);
+        if (canonicalize_completed) CanonicalizeCompletedTail(seq);
         seq.partial_tokens = 0;
       } else {
         seq.partial_tokens = static_cast<uint32_t>(take);
@@ -656,6 +667,18 @@ class KvPagePool {
     }
     res.status = GrowStatus::Ok;
     return res;
+  }
+
+  // Canonicalizes any full 64-token pages that were kept private during decode (e.g. before
+  // FinishTail rebased GEMV-decoded rows to WMMA-prefill rounding) into the prefix tree.
+  void CanonicalizeCompletedBlocks(uint64_t seq_id, size_t max_blocks = std::numeric_limits<size_t>::max()) {
+    const auto it = sequences_.find(seq_id);
+    if (it == sequences_.end()) return;
+    ActiveSequence& seq = it->second;
+    const size_t full_blocks = std::min(seq.tokens.size() / kKvPageTokens, max_blocks);
+    while (seq.block_hashes.size() < full_blocks) {
+      CanonicalizeBlockAt(seq, seq.block_hashes.size());
+    }
   }
 
   // Attaches an O(1) GDP recurrent state checkpoint to a full 64-token prefix node of an active sequence.
@@ -686,6 +709,12 @@ class KvPagePool {
     return true;
   }
 
+  // Queries the GDP checkpoint attached to a prefix-tree node (e.g. from PlanPrefix::matched_nodes).
+  std::optional<GdpCheckpointMeta> GetNodeGdpCheckpoint(uint32_t node_id) const noexcept {
+    if (node_id >= nodes_.size() || !nodes_[node_id].alive) return std::nullopt;
+    return nodes_[node_id].gdp_checkpoint;
+  }
+
   // Queries the GDP checkpoint attached to a sequence's matched full page (if present).
   std::optional<GdpCheckpointMeta> GetGdpCheckpoint(uint64_t seq_id, size_t logical_full_page_index) const {
     const auto it = sequences_.find(seq_id);
@@ -697,6 +726,90 @@ class KvPagePool {
     const uint32_t node_id = pages_[static_cast<size_t>(page_id)].tree_node;
     if (node_id == kInvalidTreeNode) return std::nullopt;
     return nodes_[node_id].gdp_checkpoint;
+  }
+
+  // Attaches an O(1) GDP recurrent state checkpoint to an existing ColdCached or Active prefix node by key.
+  bool AttachGdpCheckpointByKey(const PageKey& key, uint32_t token_pos, uint64_t checkpoint_id,
+                                uint64_t bytes = kNemoGdpCheckpointBytes) {
+    const auto it = hash_index_.find(key);
+    if (it == hash_index_.end()) return false;
+    TreeNode& node = nodes_[it->second];
+    if (!node.alive) return false;
+    if (node.gdp_checkpoint.has_value()) {
+      gdp_checkpoint_bytes_ -= node.gdp_checkpoint->bytes;
+    } else {
+      ++gdp_checkpoint_count_;
+    }
+    node.gdp_checkpoint = GdpCheckpointMeta{checkpoint_id, token_pos, bytes};
+    gdp_checkpoint_bytes_ = KvSaturatingAdd(gdp_checkpoint_bytes_, bytes);
+    ++stats_.gdp_checkpoints_attached;
+    return true;
+  }
+
+  // Inserts a full 64-token page reloaded from the SSD spill tier into ColdCached.
+  // Caller populates physical page `out_page_id` before opening any sequence that reads it.
+  bool ReloadColdPage(const StateTenant& tenant, std::span<const int32_t> full_prefix_tokens,
+                      std::span<const ImageSpanDesc> images, PoolClock clock, int32_t& out_page_id,
+                      bool* already_present = nullptr) {
+    out_page_id = kInvalidPageId;
+    if (already_present) *already_present = false;
+    if (full_prefix_tokens.empty() || (full_prefix_tokens.size() % kKvPageTokens) != 0) return false;
+    const size_t total_blocks = full_prefix_tokens.size() / kKvPageTokens;
+    BlockDigest parent_hash{};
+    uint32_t parent_node = kInvalidTreeNode;
+    for (size_t b = 0; b + 1 < total_blocks; ++b) {
+      const size_t start = b * kKvPageTokens;
+      const auto blk = full_prefix_tokens.subspan(start, kKvPageTokens);
+      const BlockDigest img_d = ComputeBlockImageDigest(images, start, kKvPageTokens);
+      const BlockDigest blk_h = ComputePrefixBlockHash(tenant, parent_hash, blk, img_d);
+      const auto it = hash_index_.find(PageKey{tenant, blk_h, img_d});
+      if (it == hash_index_.end()) return false;
+      const TreeNode& node = nodes_[it->second];
+      if (!node.alive || node.parent != parent_node ||
+          !std::equal(node.tokens.begin(), node.tokens.end(), blk.begin())) {
+        return false;
+      }
+      parent_hash = blk_h;
+      parent_node = it->second;
+    }
+
+    const size_t last_start = (total_blocks - 1) * kKvPageTokens;
+    const auto last_blk = full_prefix_tokens.subspan(last_start, kKvPageTokens);
+    const BlockDigest last_img = ComputeBlockImageDigest(images, last_start, kKvPageTokens);
+    const BlockDigest last_hash = ComputePrefixBlockHash(tenant, parent_hash, last_blk, last_img);
+    const PageKey key{tenant, last_hash, last_img};
+    if (const auto it = hash_index_.find(key); it != hash_index_.end()) {
+      const TreeNode& existing = nodes_[it->second];
+      if (existing.alive && existing.parent == parent_node &&
+          std::equal(existing.tokens.begin(), existing.tokens.end(), last_blk.begin())) {
+        out_page_id = existing.page_id;
+        if (already_present) *already_present = true;
+        return true;
+      }
+      return false;
+    }
+
+    // Never evict an ancestor of this reload while allocating the destination page.
+    std::vector<uint32_t> pinned_ancestors;
+    for (uint32_t cur = parent_node; cur != kInvalidTreeNode; cur = nodes_[cur].parent) {
+      PinTreeNodeActive(cur, /*promote=*/false);
+      pinned_ancestors.push_back(cur);
+    }
+    const std::vector<int32_t> fresh = AllocateUrgentPages(1, clock);
+    if (fresh.empty()) {
+      for (uint32_t nid : pinned_ancestors) {
+        ReleaseActivePage(nodes_[nid].page_id, /*keep_in_cache=*/true);
+      }
+      return false;
+    }
+    const int32_t pid = fresh[0];
+    AttachFullPageToTree(pid, tenant, parent_node, last_hash, last_img, last_blk);
+    ReleaseActivePage(pid, /*keep_in_cache=*/true);
+    for (uint32_t nid : pinned_ancestors) {
+      ReleaseActivePage(nodes_[nid].page_id, /*keep_in_cache=*/true);
+    }
+    out_page_id = pid;
+    return true;
   }
 
   // Releases an active sequence. Full indexed prefix pages become ColdCached when keep_in_cache is true;
@@ -887,7 +1000,7 @@ class KvPagePool {
           throw std::logic_error("active sequence references non-Active page (use-after-evict)");
         }
         ++computed_refs[static_cast<size_t>(pid)];
-        if (i < full_blocks) {
+        if (i < seq.block_hashes.size()) {
           if (p.tree_node == kInvalidTreeNode) {
             throw std::logic_error("committed full page missing prefix-tree node");
           }
@@ -907,6 +1020,10 @@ class KvPagePool {
             throw std::logic_error("image digest isolation violated in active sequence");
           }
           expected_parent = p.tree_node;
+        } else if (i < full_blocks) {
+          if (p.tree_node != kInvalidTreeNode) {
+            throw std::logic_error("deferred full decode page unexpectedly indexed in prefix tree");
+          }
         } else {
           if (p.tree_node != kInvalidTreeNode) {
             throw std::logic_error("partial tail page unexpectedly indexed in prefix tree");
@@ -1156,10 +1273,9 @@ class KvPagePool {
     return node_id;
   }
 
-  // Canonicalizes a sequence's newly filled 64-token tail page into the prefix tree,
-  // deduplicating against any identical existing node in O(1).
-  void CanonicalizeCompletedTail(ActiveSequence& seq) {
-    const size_t block_idx = seq.block_hashes.size();
+  // Canonicalizes a full 64-token page at `block_idx` into the prefix tree, deduplicating
+  // against any identical existing node in O(1). Returns true if deduplicated and freed.
+  bool CanonicalizeBlockAt(ActiveSequence& seq, size_t block_idx) {
     const size_t start = block_idx * kKvPageTokens;
     const auto block_tokens = std::span<const int32_t>(seq.tokens).subspan(start, kKvPageTokens);
     const BlockDigest parent_hash = seq.block_hashes.empty() ? BlockDigest{} : seq.block_hashes.back();
@@ -1169,23 +1285,28 @@ class KvPagePool {
     const BlockDigest block_hash = ComputePrefixBlockHash(seq.tenant, parent_hash, block_tokens, img_digest);
     const PageKey key{seq.tenant, block_hash, img_digest};
 
-    const int32_t local_page = seq.page_ids.back();
+    const int32_t local_page = seq.page_ids[block_idx];
     const auto it = hash_index_.find(key);
     if (it != hash_index_.end()) {
       const TreeNode& existing = nodes_[it->second];
       if (existing.alive && existing.parent == parent_node &&
           std::equal(existing.tokens.begin(), existing.tokens.end(), block_tokens.begin())) {
         PinTreeNodeActive(it->second, /*promote=*/true);
-        seq.page_ids.back() = existing.page_id;
+        seq.page_ids[block_idx] = existing.page_id;
         seq.block_hashes.push_back(block_hash);
         ReleaseActivePage(local_page, /*keep_in_cache=*/false);
         ++stats_.deduplicated_pages;
-        return;
+        return true;
       }
     }
 
     AttachFullPageToTree(local_page, seq.tenant, parent_node, block_hash, img_digest, block_tokens);
     seq.block_hashes.push_back(block_hash);
+    return false;
+  }
+
+  bool CanonicalizeCompletedTail(ActiveSequence& seq) {
+    return CanonicalizeBlockAt(seq, seq.block_hashes.size());
   }
 
   std::optional<GdpCheckpointMeta> DetachColdLeafNode(uint32_t node_id) {
@@ -1377,14 +1498,15 @@ class FifoAdmissionController {
   // Grows an active sequence by `tokens`. When active sequences fill 100% of pool capacity with
   // zero evictable cold pages, preempts the newest active sequence (LIFO) back to the FIFO queue
   // in original arrival order to guarantee deadlock-free forward progress.
-  GrowResult AppendTokens(uint64_t request_id, std::span<const int32_t> tokens, PoolClock clock) {
+  GrowResult AppendTokens(uint64_t request_id, std::span<const int32_t> tokens, PoolClock clock,
+                          bool canonicalize_completed = true) {
     if (!pool_.HasSequence(request_id)) {
       GrowResult res;
       res.status = GrowStatus::UnknownSequence;
       return res;
     }
 
-    GrowResult res = pool_.AppendTokens(request_id, tokens, clock);
+    GrowResult res = pool_.AppendTokens(request_id, tokens, clock, canonicalize_completed);
     if (res.status == GrowStatus::Ok || res.status == GrowStatus::ExceedsPoolCapacity) {
       return res;
     }
@@ -1420,14 +1542,14 @@ class FifoAdmissionController {
       const PoolCounts counts = pool_.Counts();
       if (cur_need.has_value() &&
           uint64_t(counts.free_pages) + uint64_t(counts.cold_cached_pages) >= uint64_t(*cur_need)) {
-        GrowResult retry = pool_.AppendTokens(request_id, tokens, clock);
+        GrowResult retry = pool_.AppendTokens(request_id, tokens, clock, canonicalize_completed);
         retry.preempted_request_ids = std::move(preempted);
         return retry;
       }
     }
 
     // Only one active sequence remains. Either it awaits in-flight SSD spills or exceeds total_pages.
-    GrowResult final_try = pool_.AppendTokens(request_id, tokens, clock);
+    GrowResult final_try = pool_.AppendTokens(request_id, tokens, clock, canonicalize_completed);
     final_try.preempted_request_ids = std::move(preempted);
     return final_try;
   }

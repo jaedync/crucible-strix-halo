@@ -939,7 +939,7 @@ add_custom_command(OUTPUT "${NEMO_SO}"
 add_custom_target(crucible_plugin_nemochonk DEPENDS "${NEMO_SO}")
 
 # Exercise private APIs without adding exports to the shared object.
-foreach(unit IN ITEMS rollback cache lookup)
+foreach(unit IN ITEMS rollback cache lookup unified_kv)
   add_library(nemochonk_${unit}_driver OBJECT EXCLUDE_FROM_ALL tests/nemochonk/test_${unit}.cc)
   set(NEMO_CHECK "${CMAKE_BINARY_DIR}/bin/nemochonk_${unit}_gpu")
   add_custom_command(OUTPUT "${NEMO_CHECK}"
@@ -973,6 +973,11 @@ foreach(unit IN ITEMS loader ops session plugin linear gdp dsa serve ablation)
     add_test(NAME ${check} COMMAND ${check})
   endif()
 endforeach()
+
+add_executable(kv_page_pool_test tests/kv_page_pool_test.cpp)
+target_compile_options(kv_page_pool_test PRIVATE -UNDEBUG)
+target_include_directories(kv_page_pool_test PRIVATE "${CMAKE_SOURCE_DIR}")
+add_test(NAME kv_page_pool_test COMMAND kv_page_pool_test)
 
 # ---------------------------------------------------------------------------
 # 9. Crucible v0.45.2 Wave32 BF16 Huffman-in-LDS & gfx1151 Silicon Suite

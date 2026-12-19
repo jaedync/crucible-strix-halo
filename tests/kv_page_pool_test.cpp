@@ -1077,6 +1077,64 @@ void TestRandomizedStateMachineFuzzer() {
               static_cast<unsigned long long>(total_steps_checked));
 }
 
+// 11. Phase 2B polish: CoW + same-call deduplication clears res.cow_copy, and ReloadColdPage preserves invariants.
+void TestCowSameCallDedupClearsCowCopyAndReload() {
+  KvPagePoolConfig cfg;
+  cfg.total_pages = 8;
+  cfg.spill.daily_write_cap_bytes = 0;
+  KvPagePool pool(cfg);
+  PoolClock clk{1.0, 1, 45.0};
+
+  // Pre-seed a canonical full 64-token page (tokens 100..163) in ColdCached.
+  const auto full_block = MakeTokens(100, 64);
+  CHECK(pool.OpenSequence(1, kLocalTenant, full_block, {}, clk, 1));
+  const int32_t canonical_pid = pool.GetPageTableView(1).page_ids[0];
+  CHECK(pool.ReleaseSequence(1, true));
+  CHECK(pool.GetPageState(canonical_pid) == PageState::ColdCached);
+
+  // Open seq 2 with the first 32 tokens (partial page), then fork into seq 3 so active_ref == 2.
+  const std::vector<int32_t> half(full_block.begin(), full_block.begin() + 32);
+  const std::vector<int32_t> rest(full_block.begin() + 32, full_block.end());
+  CHECK(pool.OpenSequence(2, kLocalTenant, half, {}, clk, 2));
+  CHECK(pool.ForkSequence(2, 3, 3));
+  const int32_t shared_partial_pid = pool.GetPageTableView(2).page_ids[0];
+  CHECK(pool.GetPageActiveRef(shared_partial_pid) == 2);
+
+  // Seq 3 appends the exact remaining 32 tokens in ONE AppendTokens call:
+  // CoW allocates a temporary page, then CanonicalizeCompletedTail deduplicates it against canonical_pid
+  // and frees the temporary page, so res.cow_copy MUST be cleared (nullopt)!
+  const auto grow = pool.AppendTokens(3, rest, clk);
+  CHECK(grow.status == GrowStatus::Ok);
+  CHECK(grow.cow_copies == 1);
+  CHECK(!grow.cow_copy.has_value());
+  CHECK(pool.GetPageTableView(3).page_ids[0] == canonical_pid);
+  CHECK(pool.GetPageState(canonical_pid) == PageState::Active);
+  CHECK(pool.GetPageActiveRef(canonical_pid) == 1);
+  CHECK(pool.GetPageActiveRef(shared_partial_pid) == 1);
+  pool.CheckInvariants();
+
+  // Evict everything and test ReloadColdPage for a 2-page chain.
+  CHECK(pool.ReleaseSequence(2, false));
+  CHECK(pool.ReleaseSequence(3, false));
+  CHECK(pool.Counts().free_pages == 8);
+  const auto two_blocks = MakeTokens(500, 128);
+  int32_t p0 = kInvalidPageId, p1 = kInvalidPageId;
+  bool already = true;
+  CHECK(pool.ReloadColdPage(kLocalTenant, std::span<const int32_t>(two_blocks).first(64), {}, clk, p0, &already));
+  CHECK(p0 >= 0 && !already);
+  CHECK(pool.ReloadColdPage(kLocalTenant, two_blocks, {}, clk, p1, &already));
+  CHECK(p1 >= 0 && p1 != p0 && !already);
+  pool.CheckInvariants();
+
+  AdmitResult res;
+  CHECK(pool.OpenSequence(4, kLocalTenant, two_blocks, {}, clk, 4, &res));
+  CHECK(res.matched_prefix_pages == 2 && res.allocated_new_pages == 0);
+  CHECK(pool.GetPageTableView(4).page_ids[0] == p0);
+  CHECK(pool.GetPageTableView(4).page_ids[1] == p1);
+  CHECK(pool.ReleaseSequence(4, true));
+  pool.CheckInvariants();
+}
+
 }  // namespace
 
 int main() {
@@ -1090,6 +1148,7 @@ int main() {
   TestSelfPrefixNonEvictionAndEdgeCases();
   TestReviewRegressionsH1ToH4AndM1M2();
   TestRandomizedStateMachineFuzzer();
-  std::printf("PASS kv_page_pool_test all 10 suites\n");
+  TestCowSameCallDedupClearsCowCopyAndReload();
+  std::printf("PASS kv_page_pool_test all 11 suites\n");
   return 0;
 }

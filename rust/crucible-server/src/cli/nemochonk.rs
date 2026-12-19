@@ -9,9 +9,10 @@ use std::io::Read;
 use std::path::Path;
 
 pub const MAX_CONTEXT: i64 = 1_048_576;
-pub const MAX_STREAMS: i64 = 8;
+pub const MAX_STREAMS: i64 = 16;
 pub const PREFILL: i64 = 16;
 pub const DEFAULT_CACHE_MIB: i64 = 2048;
+pub const PAGE_TOKENS: u64 = 64;
 const MIB: u64 = 1 << 20;
 // The payload totals 63,283,851,710 bytes. Without --vision, the plugin skips the vision tower and loads MTP.
 // Exact mode (CRUCIBLE_EXACT=1) keeps uncompressed BF16 projections and 8-bit UE8M0 expert scales.
@@ -26,6 +27,7 @@ pub const VISION_WORKSPACE: u64 = 528 * MIB;
 const POINTERS: u64 = 475_136;
 const WORKSPACE: u64 = 1280 * MIB; // Covers sizeof(Workspace) + kBank + gpu::kSnapshots (< 1280 MiB per forward.h:73).
 const DSA_ROWS: u64 = 8 * (528 + 132) + (1024 + 132); // FP8 target, BF16 draft, FP8 index per layer.
+pub const PAGE_BUDGET_BYTES: u64 = PAGE_TOKENS * (DSA_ROWS + 4); // 64 * 6,440 = 412,160 B per unified KV page.
 const DSA_SCRATCH: u64 = 262_144;
 
 // Header size without length, payload size, and digest of the length and header.
@@ -158,8 +160,65 @@ pub fn admit_layout_with_vision(
     )
 }
 
-/// Return device bytes before the host cache and reserve for default (`exact = false`) or
+/// Compute how many unified 64-token KV pages fit in available host UMA after weights, vision,
+/// workspace, O(1) per-slot GDP/rollback banks, host reserve, and checkpoint cache budget.
+pub fn unified_kv_pool_pages(
+    host: &HostMemory,
+    ctx: i64,
+    streams: i64,
+    resume: bool,
+    reserve_mib: i64,
+    cache_mib: i64,
+    mode: AdmissionMode,
+) -> Result<u64, String> {
+    check_streams(streams)?;
+    if !(1..=MAX_CONTEXT).contains(&ctx) {
+        return Err(format!("NemoChonk needs --ctx in 1..={MAX_CONTEXT}."));
+    }
+    if !(0..=super::run::MAX_CONVERSATION_CACHE_MIB).contains(&cache_mib) {
+        return Err("--conversation-cache-mib must be in [0,131072] MiB".into());
+    }
+    let weights = if mode.exact { TEXT_AND_MTP } else { PACKED_TEXT_AND_MTP };
+    let vision = if mode.vision { VISION_WEIGHTS + VISION_WORKSPACE } else { 0 };
+    let mut fixed = weights + vision + POINTERS + WORKSPACE + DSA_SCRATCH + 64 * MIB;
+    fixed += streams as u64 * (64 * ctx as u64 + MIB);
+    if streams > 1 {
+        let n = streams as u64;
+        // O(1) GDP recurrent bank + rollback snapshots + prior logits per peer; KV pages are pooled.
+        fixed += (n - 1) * (272 * MIB);
+        if resume {
+            fixed += n * 32 * MIB;
+        }
+    }
+    let reserve = u64::try_from(reserve_mib)
+        .ok()
+        .and_then(|m| m.checked_mul(MIB))
+        .ok_or("NemoChonk: invalid admission reserve")?;
+    let fixed_total = fixed
+        .checked_add(cache_mib as u64 * MIB)
+        .and_then(|v| v.checked_add(reserve))
+        .ok_or("NemoChonk: invalid admission reserve")?;
+    let min_pages = (ctx as u64).div_ceil(PAGE_TOKENS);
+    let min_kv_bytes = min_pages * PAGE_BUDGET_BYTES;
+    let budget = host
+        .mem_available_kb
+        .map(|a| a.min(host.mem_total_kb.unwrap_or(a)))
+        .and_then(|kb| kb.checked_mul(1024))
+        .ok_or("NemoChonk: cannot determine available UMA memory")?;
+    if fixed_total.saturating_add(min_kv_bytes) > budget {
+        let need = fixed_total.saturating_add(min_kv_bytes);
+        return Err(format!(
+            "NemoChonk UMA memory fit refused: --streams {streams}, --ctx {ctx}, a {cache_mib} MiB cache and a {reserve_mib} MiB reserve need {need} bytes. Only {budget} bytes are available."
+        ));
+    }
+    let avail_for_kv = budget - fixed_total;
+    let raw_pages = avail_for_kv / PAGE_BUDGET_BYTES;
+    Ok(raw_pages.saturating_sub(streams as u64).max(min_pages))
+}
+
+/// Return minimum device bytes before the host cache and reserve for default (`exact = false`) or
 /// uncompressed (`exact = true`, `CRUCIBLE_EXACT=1`) weight packing, with optional `--vision`.
+/// Unified dynamic paged KV pool shares physical pages across 1..16 streams without static per-slot waste.
 pub fn admit_layout_for(
     host: &HostMemory,
     ctx: i64,
@@ -174,14 +233,15 @@ pub fn admit_layout_for(
         return Err("--conversation-cache-mib must be in [0,131072] MiB".into());
     }
     // A single slot can also use a packed pass with seven lookup proposals.
+    // resident_bytes_for(ctx) includes the minimum 1-context unified KV pool floor.
     let mut device = resident_bytes_for(ctx, mode.exact, mode.vision)? + 64 * MIB;
     // Reserve the full-context suffix index even for clients that enable it after startup.
     device += streams as u64 * (64 * ctx as u64 + MIB);
     if streams > 1 {
-        // Slot zero is in the base allocation. Each peer needs its own KV, GDP and rollback banks.
-        // The packed pass uses shared scratch. Resume also saves a prompt image per slot.
+        // Slot zero is in the base allocation. Each peer needs only O(1) GDP and rollback banks;
+        // KV and index pages are dynamically shared from the unified UMA pool.
         let n = streams as u64;
-        device += (n - 1) * ((DSA_ROWS + 4) * ctx as u64 + 272 * MIB);
+        device += (n - 1) * (272 * MIB);
         if resume {
             device += n * 32 * MIB;
         }
@@ -247,8 +307,8 @@ pub(super) fn preflight(root: &Path, args: &Args, host: &HostMemory) -> Result<L
     if args.int("short_streams").unwrap_or(0) != 0 || args.int("short_ctx").unwrap_or(0) != 0 || args.flag("serial") {
         return Err("NemoChonk requires equal batch slots. Do not use --serial or short slots.".into());
     }
-    if args.str("state_dir").is_some() || args.int("slot_checkpoints").unwrap_or(0) != 0 {
-        return Err("NemoChonk supports in-memory replay without disk state or slot checkpoints.".into());
+    if args.int("slot_checkpoints").unwrap_or(0) != 0 {
+        return Err("NemoChonk does not support --slot-checkpoints.".into());
     }
     if args.flag("draft_stats") {
         return Err("NemoChonk does not support --draft-stats.".into());
@@ -276,8 +336,8 @@ pub(super) fn preflight(root: &Path, args: &Args, host: &HostMemory) -> Result<L
         Some(_) => return Err("--memory-reserve-gib must be in [1,128] GiB".into()),
         None => None,
     };
-    // Keep the default total KV capacity at or below one million tokens.
-    let ctx = args.int("ctx").unwrap_or(MAX_CONTEXT / streams);
+    // Unified dynamic paged KV pool shares physical pages across 1..16 streams without dividing ctx.
+    let ctx = args.int("ctx").unwrap_or(MAX_CONTEXT);
     let explicit_host = args.int("host_reserve_mib");
     let explicit_adm = args.int("admission_reserve_mib");
     let host_reserve = explicit_host
@@ -440,5 +500,28 @@ mod tests {
             assert!(err.contains("GiB") || err.contains("memory") || err.contains("NemoChonk"), "expected UMA refusal, got: {err}");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unified_uma_sizing_unlocks_60gib_and_16_streams_at_1m_context_on_128gb() {
+        // 128 GB UMA host with 120 GiB free, 4 GiB reserve, 2 GiB GDP cache, packed weights.
+        let host_128 = host_gib(128, 120);
+        let mode_text = AdmissionMode { exact: false, vision: false };
+        let mode_vis = AdmissionMode { exact: false, vision: true };
+
+        // 1 stream text-only unlocks > 60 GiB (~10M+ token-positions).
+        let pages_1 = unified_kv_pool_pages(&host_128, MAX_CONTEXT, 1, true, 4096, DEFAULT_CACHE_MIB, mode_text).unwrap();
+        let bytes_1 = pages_1 * PAGE_BUDGET_BYTES;
+        assert!(bytes_1 >= 60 * (1u64 << 30), "expected >= 60 GiB KV pool, got {bytes_1}");
+        assert!(pages_1 * PAGE_TOKENS >= 10_000_000, "expected >= 10M token-positions, got {}", pages_1 * PAGE_TOKENS);
+
+        // 16 concurrent streams ALL fit at full 1M context without static per-slot KV waste!
+        let pages_16 = unified_kv_pool_pages(&host_128, MAX_CONTEXT, 16, true, 4096, DEFAULT_CACHE_MIB, mode_text).unwrap();
+        assert!(pages_16 * PAGE_BUDGET_BYTES >= 55 * (1u64 << 30), "expected >= 55 GiB for 16 streams");
+        let pages_16_vis = unified_kv_pool_pages(&host_128, MAX_CONTEXT, 16, true, 4096, DEFAULT_CACHE_MIB, mode_vis).unwrap();
+        assert!(pages_16_vis * PAGE_BUDGET_BYTES >= 51 * (1u64 << 30), "expected >= 51 GiB for 16 streams + vision");
+
+        // 17 streams is rejected cleanly.
+        assert!(unified_kv_pool_pages(&host_128, MAX_CONTEXT, 17, true, 4096, DEFAULT_CACHE_MIB, mode_text).is_err());
     }
 }

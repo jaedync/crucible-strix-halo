@@ -116,21 +116,23 @@ fn admission_counts_the_draft_cache_even_when_speculation_is_off() {
     // Default mode with vision (+3.63 GiB) refuses 63 GiB free + 1 GiB reserve + 2 GiB cache and admits 65 GiB.
     assert!(admit_layout_for(&host(96, 63), 1 << 20, 1, false, 1024, 2048, packed_vision).is_err());
     assert!(admit_layout_for(&host(96, 65), 1 << 20, 1, false, 1024, 2048, packed_vision).is_ok());
-    // Issue #143 part 3: 8 x 212,992 on a 128 GB host (~115 GiB MemAvailable) with 45 GiB reserve
-    // admits in default packed mode and refuses accurately in exact mode (CRUCIBLE_EXACT=1).
-    let host_128_45g = host(128, 115);
-    assert!(admit_layout_for(&host_128_45g, 212_992, 8, true, 45 * 1024, 2048, packed_text).is_ok());
-    assert!(admit_layout_for(&host_128_45g, 212_992, 8, true, 45 * 1024, 2048, exact_text).is_err());
+    // Issue #143 part 3 + Unified dynamic paged KV: 8 x 212,992 on a 128 GB host (~115 GiB MemAvailable)
+    // shares one pooled KV slab across streams without static per-slot KV duplication. Packed mode
+    // admits with a 55 GiB reserve while uncompressed exact mode (CRUCIBLE_EXACT=1) refuses accurately.
+    let host_128_55g = host(128, 115);
+    assert!(admit_layout_for(&host_128_55g, 212_992, 8, true, 55 * 1024, 2048, packed_text).is_ok());
+    assert!(admit_layout_for(&host_128_55g, 212_992, 8, true, 55 * 1024, 2048, exact_text).is_err());
 }
 
 #[test]
-fn all_slots_share_weights_but_pay_for_their_own_kv_state_and_resume() {
+fn all_slots_share_weights_and_unified_kv_pool_with_o1_peer_state() {
     use crucible_server::cli::nemochonk::admit_layout;
     let mib = 1u64 << 20;
-    for streams in 1..=8 {
+    for streams in 1..=16 {
         let ctx = (1 << 20) / streams;
         let extra = streams as u64 - 1;
-        let base = resident_bytes(ctx).unwrap() + extra * (6440 * ctx as u64 + 272 * mib);
+        // Peer slots pay only O(1) GDP and rollback bank bytes; KV pages come from the unified pool.
+        let base = resident_bytes(ctx).unwrap() + extra * (272 * mib);
         for resume in [false, true] {
             let prompt = if streams > 1 && resume { 32 * streams as u64 } else { 0 };
             let lookup = streams as u64 * (64 * ctx as u64 + mib);
@@ -143,10 +145,13 @@ fn all_slots_share_weights_but_pay_for_their_own_kv_state_and_resume() {
             assert!(admit_layout(&h, ctx, streams, resume, 8192, 2048).is_err());
         }
     }
-    for streams in [i64::MIN, -1, 0, 9, i64::MAX] {
+    for streams in [i64::MIN, -1, 0, 17, i64::MAX] {
         assert!(admit_layout(&host(128, 128), 1, streams, true, 1024, 0).is_err());
     }
-    assert!(admit_layout(&host(96, 88), 1 << 20, 8, true, 8192, 2048).is_err());
+    // 16 concurrent 1M-context sessions admit on a 128 GB host via unified paged KV sharing.
+    assert!(admit_layout(&host(128, 118), 1 << 20, 16, true, 8192, 2048).is_ok());
+    // Still refuses when available UMA cannot cover weights + minimum 1-context pool + O(1) peer banks.
+    assert!(admit_layout(&host(96, 70), 1 << 20, 16, true, 8192, 2048).is_err());
 }
 
 #[test]

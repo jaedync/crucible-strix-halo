@@ -284,8 +284,12 @@ void Startup() {
              R"("images":[{"offset":2,"height":56,"width":56,"digest":")"
              R"(0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","path":"/tmp/img.rgb"}]}})",
              "open", true);
-  Test cached({"--streams", "1", "--conversation-cache-mib", "256", "--session-replay", "1", "--slot-resume", "1"});
+  Test cached({"--streams", "1", "--conversation-cache-mib", "256", "--session-replay", "1", "--slot-resume", "1",
+               "--state-dir", "/tmp/crucible-nemo-state-test", "--state-disk-gib", "32",
+               "--state-disk-write-gib-per-day", "150", "--state-disk-write-delay-ms", "5"});
   CHECK(mock.config.cache_mib == 256 && mock.config.slot_resume);
+  CHECK(mock.config.state_dir == "/tmp/crucible-nemo-state-test" && mock.config.state_disk_gib == 32);
+  CHECK(mock.config.state_disk_write_gib_per_day == 150 && mock.config.state_disk_write_delay_ms == 5);
   CHECK(mock.load.host_reserve_mib == mock.config.host_reserve_mib);
 }
 
@@ -305,11 +309,12 @@ void StartupErrors() {
   };
   mock = {};
   for (const auto& args : std::vector<std::vector<std::string>>{
-           {"--streams", "0"}, {"--streams", "9"}, {"--streams", "1x"}, {"--streams", "1", "--ctx"},
+           {"--streams", "0"}, {"--streams", "17"}, {"--streams", "1x"}, {"--streams", "1", "--ctx"},
            {"--streams", "1", "--ctx", "0"}, {"--streams", "1", "--ctx", "1048577"},
            {"--streams", "1", "--prefill", "32"}, {"--streams", "1", "--mtp-window", "262145"},
            {"--streams", "1", "--vision", "2"}, {"--streams", "1", "--conversation-cache-mib", "-1"},
-           {"--streams", "1", "--host-reserve-mib", "1000"}, {"--streams", "1", "--state-dir", "/states"},
+           {"--streams", "1", "--host-reserve-mib", "1000"}, {"--streams", "1", "--state-dir", ""},
+           {"--streams", "1", "--state-disk-gib", "0"}, {"--streams", "1", "--state-disk-write-gib-per-day", "-1"},
            {"--streams", "1", "--fit", "yes"}, {"--streams", "1", "--streams", "1"}, {"--streams", "1", "--bad"}}) {
     fail(args, CRUCIBLE_E_INVALID_ARGUMENT, 2);
   }
@@ -490,7 +495,7 @@ void UncontendedMultiSlotPrefill() {
 
 void AllSlots() {
   Test t({"--streams", "8"});
-  CHECK(mock.load.context == 131072 && mock.config.slot_contexts == std::vector<int>(8, 131072));
+  CHECK(mock.load.context == 1048576 && mock.config.slot_contexts == std::vector<int>(8, 1048576));
   for (int i = 1; i <= 8; ++i) {
     t.Send(R"({"op":"open","request_id":)" + std::to_string(i) + R"(,"request":{"ids":[7],"spec":3,"max_tokens":5}})", "open");
   }
@@ -506,6 +511,16 @@ void AllSlots() {
     CHECK(t.lines[3*i+2].at("request_id") == std::to_string(8-i));
     CHECK(t.lines[3*i+2].at("event") == "\"done\"");
   }
+  // Verify 16 concurrent streams at full 1M context via unified dynamic paged KV pool.
+  Test t16({"--streams", "16"});
+  CHECK(mock.load.context == 1048576 && mock.config.slot_contexts == std::vector<int>(16, 1048576));
+  for (int i = 1; i <= 16; ++i) {
+    t16.Send(R"({"op":"open","request_id":)" + std::to_string(i) + R"(,"request":{"ids":[7],"max_tokens":2}})", "open");
+  }
+  t16.Send(R"({"op":"prefill_batch","request_ids":[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16]})", "prefill_batch");
+  CHECK(t16.lines.size() == 17);
+  t16.Send(R"({"op":"step","request_ids":[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16]})", "step");
+  CHECK(mock.active.empty());
 }
 
 void MalformedPeer() {

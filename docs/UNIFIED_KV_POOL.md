@@ -130,62 +130,55 @@ When an async SSD write finishes or fails, `CompleteSpill` completes the `SpillT
    - A `completion_epoch` guard prevents a preempted sequence from re-admitting until at least one active sequence finishes or cancels, or zero active sequences remain.
    - Because the oldest active sequence is never preempted, every sequence that fits in `total_pages` finishes without deadlock or livelock.
 
-## Phase 2B GPU kernel interface for NemoChonk
+## Phase 2B GPU integration for Mistral 5 Nano
 
-Phase 2B wires `KvPagePool` into NemoChonk's `DSA` target layers and `MTP` draft layer without changing attention arithmetic or exactness rules.
+Phase 2B wires `KvPagePool`, `SpillBudget`, `FifoAdmissionController`, and `KvPageSpillStore` end-to-end into Mistral 5 Nano (`engine/model/nemochonk/`, `engine/ffi/nemochonk_backend.h`, `engine/ffi/nemochonk_serve.cc`, and `rust/crucible-server/src/cli/nemochonk.rs`).
+The attention math, radix selection, and exact verification rules stay unchanged.
 
-### Device `PageTableView`
+### Device `PageTableView` and physical slab layout
 
-[kv_page_pool.h](../engine/runtime/kv_page_pool.h) defines a trivially copyable `__host__ __device__` descriptor:
+[kv_page_pool.h](../engine/runtime/kv_page_pool.h) defines a trivially copyable `__host__ __device__` `PageTableView`.
+[gpu_forward.h](../engine/model/nemochonk/gpu_forward.h) allocates one unified `UnifiedKvSlab` per session in unified memory, indexed by `physical_page_id`:
 
-```cpp
-struct PageTableView {
-  const int32_t* page_ids;  // Device pointer to int32_t page_ids[max_pages]
-  int32_t num_pages;
-  int32_t token_count;
+- Target DSA KV slab (8 layers): `DsaKvRow target_kv[8][slab_pages][64]` (`270,336` bytes per physical page across 8 layers).
+- Target DSA index slab (8 layers): `DsaIndexPage target_idx[8][slab_pages]` (`67,584` bytes per physical page across 8 layers).
+- MTP draft KV slab (1 layer): `DsaDraftRow draft_kv[slab_pages][64]` (`65,536` bytes per physical page).
+- MTP draft index slab (1 layer): `DsaIndexPage draft_idx[slab_pages]` (`8,448` bytes per physical page).
+- Private speculative overflow pages: `max_slots` extra pages (`[pool_pages, pool_pages + max_slots)`) hold provisional lookahead tokens across 64-token page boundaries so speculative drafts never mutate shared or immutable prefix pages.
 
-  __host__ __device__ constexpr int32_t LogicalPage(int32_t pos) const noexcept { return pos >> 6; }
-  __host__ __device__ constexpr int32_t SlotInPage(int32_t pos) const noexcept { return pos & 63; }
-  __host__ __device__ constexpr int32_t PhysicalPage(int32_t pos) const noexcept {
-    if (pos < 0 || pos >= token_count || !page_ids) return -1;
-    const int32_t logical = pos >> 6;
-    return (logical >= 0 && logical < num_pages) ? page_ids[logical] : -1;
-  }
-};
-```
+Each `DsaIndexPage` in [kernels/dsa.h](../engine/model/nemochonk/kernels/dsa.h) uses a 64-token page layout (`uint8_t k[64][128]; float scale[64];`).
 
-### Physical slab layout in unified memory
+### Shifted draft page alignment for immutable prefix sharing
 
-Allocate one contiguous page slab per layer group, indexed by `physical_page_id`:
+Draft row `j` depends on target hidden state `j` and token `j + 1`.
+To keep every completed 64-token page 100 percent immutable across target and draft layers, Phase 2B stores draft row `j` at logical slot `j + 1` (`page_ids[(j + 1) >> 6]`, slot `(j + 1) & 63`).
+Target rows `64b..64b+63` and draft rows `64b-1..64b+62` depend on the exact same token prefix `[0..64b+63]`.
+Two branches that diverge at token `64` share page `0` with zero copies and write their distinct draft row `63` into their own private page `1`, slot `0`.
 
-- Target DSA KV slab (8 layers): `DsaKvRow kv_pages[8][total_pages][64]` (`270,336` bytes per physical page across 8 layers).
-- Target DSA index slab (8 layers): `DsaIndexPage idx_pages[8][total_pages]` (`67,584` bytes per physical page across 8 layers).
-- MTP draft KV slab (1 layer): `DsaDraftRow mtp_kv_pages[total_pages][64]` (`65,536` bytes per physical page).
-- MTP draft index slab (1 layer): `DsaIndexPage mtp_idx_pages[total_pages]` (`8,448` bytes per physical page).
+### Paged GPU kernel access sites
 
-Each `DsaIndexPage` in [kernels/dsa.h](../engine/model/nemochonk/kernels/dsa.h) already uses a 64-token page layout (`uint8_t k[64][128]; float scale[64];`).
+All Mistral 5 Nano DSA and MTP kernels in [kernels/dsa.h](../engine/model/nemochonk/kernels/dsa.h), [batch_attention.h](../engine/model/nemochonk/batch_attention.h), [decode_rows.h](../engine/model/nemochonk/decode_rows.h), and [gpu_forward.h](../engine/model/nemochonk/gpu_forward.h) translate logical positions through `page_ids`:
 
-### Required Phase 2B kernel updates
+1. `PackRow`, `pack_kv`, `PackDraft`, and `pack_index`: write target rows at `(page_ids[pos >> 6], pos & 63)` and draft rows at `(page_ids[(pos + 1) >> 6], (pos + 1) & 63)`.
+2. `index_scores`, `PackIndexPanels`, and `PanelIndexScores`: load `phys = __builtin_amdgcn_readfirstlane(page_ids[blockIdx.x])` once per page block into scalar registers and bind the buffer resource to `pages + phys`.
+3. `mqa` and `DecodeKV`: for each wave-uniform selected row `id`, compute the 64-bit row pointer `cache + size_t(phys_page) * 64 + slot` in scalar registers and bind a single-row buffer descriptor (`sizeof(Row)`). This avoids 32-bit byte-offset overflow across pools larger than 4 GiB and keeps register spills at zero.
+4. `CopyKvPageRowsKernel` and `SerializeKvPageKernel`: perform single-launch GPU copies for Copy-on-Write, speculative overflow promotion, and 411,904-byte page serialization for SSD spill and reload.
 
-Only four device access sites in [kernels/dsa.h](../engine/model/nemochonk/kernels/dsa.h) and [batch_attention.h](../engine/model/nemochonk/batch_attention.h) change from linear `pos` indexing to paged indexing:
+### Turn-boundary GDP checkpoints, async SSD spill, and dynamic UMA sizing
 
-1. `PackRow` / `pack_kv` (target `DsaKvRow` and draft `DsaDraftRow`): replace `row.kv[pos]` with `kv_slab[page_ids[pos >> 6] * 64 + (pos & 63)]`.
-2. `PackRow` / `pack_index` (`DsaIndexPage`): replace `pages[pos / 64]` with `idx_slab[page_ids[pos >> 6]]` and keep `slot = pos & 63`.
-3. `index_scores`: each block `blockIdx.x` scores one logical 64-token page. Load `const int32_t phys = view.page_ids[blockIdx.x];` once per block and bind the buffer resource to `idx_slab + phys`.
-4. `mqa` (both `DsaKvRow` and `DsaDraftRow`): for each selected position `id` in the top-2,048 set, load `kv_slab[view.page_ids[id >> 6] * 64 + (id & 63)]`.
+- `NemoSession` attaches O(1) GDP recurrent state checkpoints (`31,666,176` bytes) directly to full 64-token prefix-tree nodes (`AttachGdpCheckpoint`). Off-grid prefix boundaries share all full 64-token ancestor pages with zero copies and store only the O(1) GDP bank plus at most 63 partial tail rows.
+- When `--state-dir` is active, [kv_spill_io.h](../engine/runtime/kv_spill_io.h) opens the directory with `OpenPrivateDirectory` (`0700`, `O_NOFOLLOW | O_CLOEXEC`) and writes evicted cold leaves asynchronously via atomic temp-file renames with SHA-256 verification. `NvmeThermalReader` polls `/sys/class/hwmon` NVMe Sensor 2 temperature and fails closed (`DropThermal`) at `>= 73.0 C`. Saturated spills drop in O(1) to `Free`.
+- `NemoSession` wires `FifoAdmissionController` so requests exceeding active page capacity queue in strict FIFO order (`kv_pool_busy:` head-of-line requeue in [batch.rs](../rust/crucible-server/src/sched/batch.rs)) and wake as active sequences release pages.
+- [nemochonk.rs](../rust/crucible-server/src/cli/nemochonk.rs) sizes the unified UMA pool from free host memory after weights, optional vision tower, workspace, host reserve, and O(1) per-slot GDP banks. A 128 GB unified memory host unlocks `60+ GiB` (`10M+` token-positions) shared dynamically across 1 to 16 concurrent streams at 1M context.
 
 ## Verification
 
-Phase 2A runs on CPU with normal and AddressSanitizer plus UndefinedBehaviorSanitizer builds (`tests/kv_page_pool_test.cpp`):
+Phase 2A and Phase 2B pass CPU unit tests (normal and AddressSanitizer plus UndefinedBehaviorSanitizer builds) and live GPU silicon gates:
 
-- Exact Mistral 5 Nano byte math, `PageTableView` mapping, and GDP checkpoint attachment and drainable eviction.
-- Exact page conservation invariant after every operation.
-- Zero use-after-evict, Copy-on-Write on partial-page fork with `CowCopyDesc`, and full-block deduplication.
-- Tenant isolation (stock, abliterated, distinct tenants) and multimodal image digest isolation across page boundaries.
-- Probation-first then LRU protected cold-leaf eviction order.
-- Urgent allocation eviction exactness (H1): 1-page demand evicts 1 cold leaf directly to `Free` with zero spill thrash.
-- `SpillBudget` monotonic `day_id` wear guard (H2) and tracked `SpillTicket` rejection of copies, forgeries, and cross-budget tickets (H3).
-- Spill saturation under `0 MB/s`, `50 MB/s`, daily wear cap, queue full, and NVMe temperature `>= 73.0 C`.
-- Strict FIFO admission order, head-of-line anti-starvation against tiny arrivals and live forks (H4), and self-prefix non-eviction.
-- Deadlock-freedom under 16 concurrent growing sequences exceeding 100 percent of pool capacity (`128` peak pages on a `48`-page pool).
-- Randomized state-machine fuzzer (`60,000` steps across 6 seeds) checking every invariant after every step and draining every remaining sequence to completion.
+- [kv_page_pool_test.cpp](../tests/kv_page_pool_test.cpp): exact Mistral 5 Nano byte math, page conservation, zero use-after-evict, CoW fork and same-call deduplication, `ReloadColdPage`, tenant and multimodal image isolation, probation-first eviction, urgent allocation exactness, `SpillBudget` wear/rate/queue/thermal guards, strict FIFO anti-starvation, deadlock-freedom under 16 growing sequences, and a 60,000-step randomized fuzzer.
+- [test_session.cc](../tests/nemochonk/test_session.cc) and [test_serve.cc](../tests/nemochonk/test_serve.cc): 1 to 16 concurrent streams at 1M context, unified paged prefix sharing, abliteration tenant isolation, async SSD spill and SHA-256 reload, thermal drop at `>= 73.0 C`, and FIFO admission under constrained pools.
+- Live GPU silicon gates (as of Phase 2B on gfx1151, 128 GB UMA host):
+  - Register spill audit (`llvm-readelf --notes` on extracted gfx1151 fatbin of `libcrucible_nemochonk.so`): `446` kernels checked, `0` SGPR spills, `0` VGPR spills, `0` private stack bytes.
+  - Bitwise parity vs contiguous baseline (`2065ce0`): identical 48-token full-logit SHA-256 (`12,582,912` logits, `0.0000` nats KLD) at `T=0` and `T=0.7`; `nemochonk_dsa_gpu` (`capacity=1048576`), `nemochonk_ops_gpu`, `nemochonk_tree_gpu` (`pos=62, 2046, 2110`), `nemochonk_rollback_gpu` (`CRUCIBLE_EXACT=0` and `1`, single and `--batch` `slots=4,8`), and `nemochonk_cache_gpu` (`n=83, 125, 26718`) all pass with bitwise match.
+  - `nemochonk_unified_kv_gpu` passes all 5 suites: `C=1..16` concurrency soak (`16/16` streams bitwise-exact vs `C=1`), async SSD spill with SHA-256 reload parity, thermal O(1) drop at `>= 73.0 C`, strict FIFO admission under an 8-page pool, dynamic UMA sizing unlocking `162,549` pages (`62.40 GiB`, `10,403,136` token-positions), and live runtime abliteration mixed-batch parity with `AblatedTenant` prefix-cache isolation.
+  - Single-stream A/B/B/A decode speed vs contiguous baseline (`2065ce0`, 255 generated tokens, 6 timed runs each): `T=0 spec=5` measures `89.77` vs `89.88` tok/s (`-0.12%` delta); `T=1 spec=3` measures `82.06` vs `82.78` tok/s (`-0.87%` delta).

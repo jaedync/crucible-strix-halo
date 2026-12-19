@@ -76,8 +76,9 @@ inline uint64_t Reservation(int context, bool exact = true, bool vision = false)
   return vision ? base + kVisionResident + kVisionWorkspaceBytes : base;
 }
 // Admission at session creation covers only allocations after engine load.
-// Each additional slot holds a GDP bank, eight verification states, a draft
-// anchor and prior logits. Live tail replay also needs a prompt bank.
+// Unified dynamic paged KV pool shares physical pages across all 1..16 slots.
+// Each additional slot holds O(1) GDP bank, eight verification states, draft
+// anchor, prior logits, and a 64 KiB device page table (no static per-slot KV).
 inline uint64_t AdditionalReservation(int context, int slots, bool resume, int cache_mib) {
   Require(context>0 && context<=kNemoContext && slots>=1 && slots<=kMaxSlots && cache_mib>=0,
           "invalid session memory plan");
@@ -88,7 +89,7 @@ inline uint64_t AdditionalReservation(int context, int slots, bool resume, int c
   // LookupIndex uses up to two 14-byte chains plus a four-byte token per
   // ring entry. Round up to a power of two and allow two bucket arrays.
   const uint64_t lookup=slots*(64ULL*context + mib);
-  return cache_mib*mib + shared + lookup + (slots-1)*(6440ULL*context + 272*mib);
+  return cache_mib*mib + shared + lookup + uint64_t(slots-1)*(272*mib);
 }
 inline void CheckScales(const std::string& name, const uint8_t* src, size_t bytes) {
   if (name.ends_with(".qscale_weight")) {

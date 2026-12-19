@@ -103,17 +103,17 @@ int main(int argc, char** argv) {
   constexpr uint64_t packed=32ULL*262144*sizeof(float);
   assert(Reservation(1)>=kResident+kTables+saved+31653888);
   assert(AdditionalReservation(1048576,1,true,2048)==(2048+64+65)*mib);
-  for (int n=2; n<=8; ++n) {
-    const int ctx=1048576/n;
-    const uint64_t extra=(n-1)*(6440ULL*ctx+272*mib)+64*mib+n*(64ULL*ctx+mib);
-    const uint64_t peer=6440ULL*ctx+saved+31653888+mib+3072*sizeof(float);
-    assert(AdditionalReservation(ctx,n,false,0)>=(n-1)*peer+packed);
+  for (int n=2; n<=kMaxSlots; ++n) {
+    const int ctx=1048576;
+    const uint64_t extra=uint64_t(n-1)*(272*mib)+64*mib+uint64_t(n)*(64ULL*ctx+mib);
+    const uint64_t peer=saved+31653888+mib+3072*sizeof(float);
+    assert(AdditionalReservation(ctx,n,false,0)>=uint64_t(n-1)*peer+packed);
     assert(AdditionalReservation(ctx,n,false,0)==extra);
     assert(AdditionalReservation(ctx,n,true,2048)==extra+(2048+32*n)*mib);
   }
   rejects([] { AdditionalReservation(0,2,false,0); });
   rejects([] { AdditionalReservation(4096,0,false,0); });
-  rejects([] { AdditionalReservation(4096,9,false,0); });
+  rejects([] { AdditionalReservation(4096,kMaxSlots+1,false,0); });
   rejects([] { AdditionalReservation(4096,8,true,-1); });
   rejects([] { Reservation(0); });
   rejects([] { Reservation(1048577); });

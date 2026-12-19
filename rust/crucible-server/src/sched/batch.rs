@@ -230,6 +230,7 @@ pub struct Batch {
     pub staging: HashMap<usize, StageRecord>,
     /// id(job) -> (first refusal, next open)
     pub compile_waits: HashMap<usize, (f64, f64)>,
+    pub kv_pool_blocked: bool,
     pub queued_polls: HashMap<usize, f64>,
     pub next_id: u128,
     pub prefill_rows: Option<i64>,
@@ -305,6 +306,7 @@ impl Batch {
             kept: IndexMap::new(),
             staging: HashMap::new(),
             compile_waits: HashMap::new(),
+            kv_pool_blocked: false,
             queued_polls: HashMap::new(),
             next_id: 1,
             prefill_rows: None,
@@ -1093,8 +1095,10 @@ impl Batch {
             }
             if kind == Some("error") {
                 let error = event.get("error");
-                // A pending compile is no engine error (the normal path of a new grammar): no log line.
-                if !(op == "open" && constraint::pending(error.and_then(Value::as_str))) {
+                // A pending compile or kv_pool_busy FIFO wait is not an engine error: no log line.
+                let is_kv_busy = op == "open"
+                    && error.and_then(Value::as_str).is_some_and(|e| e.starts_with("kv_pool_busy:"));
+                if !(op == "open" && (constraint::pending(error.and_then(Value::as_str)) || is_kv_busy)) {
                     let request =
                         payload.get("request_id").or(payload.get("request_ids")).cloned().unwrap_or(Value::Null);
                     self.emit(&lines::engine_error_line_now(&request, op, error, is_true(event.get("recoverable"))));
@@ -1157,6 +1161,14 @@ impl Batch {
             if op == "open" && constraint::pending(error) {
                 let entry = self.active.shift_remove(&id).ok_or_else(|| key_error("batch_backend.py: active.pop"))?;
                 self.compile_pending(entry)?;
+                self.sync_count();
+                return Ok((start, end));
+            }
+            if op == "open" && error.is_some_and(|e| e.starts_with("kv_pool_busy:")) {
+                let entry = self.active.shift_remove(&id).ok_or_else(|| key_error("batch_backend.py: active.pop"))?;
+                self.free_contexts.push(entry.slot_context);
+                self.waiting.push_front(entry.job);
+                self.kv_pool_blocked = true;
                 self.sync_count();
                 return Ok((start, end));
             }
@@ -1234,6 +1246,7 @@ impl Batch {
         self.slot_lru.release_if_busy(id, SlotFinishReason::Stop, self.mono());
         self.forget_job(&entry.job);
         self.free_contexts.push(entry.slot_context);
+        self.kv_pool_blocked = false;
         Ok(())
     }
 
@@ -1293,6 +1306,10 @@ impl Batch {
             self.stage_ahead()?;
         }
         self.apply_pending_slot_outcomes();
+        if self.kv_pool_blocked && !self.active.is_empty() {
+            return Ok(false);
+        }
+        self.kv_pool_blocked = false;
         let mut looped_blocked = false;
         let snapshot: Vec<Arc<SchedJob>> = self.waiting.iter().cloned().collect();
         for (idx, job) in snapshot.iter().enumerate() {

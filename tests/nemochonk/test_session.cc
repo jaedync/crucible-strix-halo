@@ -582,7 +582,7 @@ void CheckOwnership() {
     try { Engine other(cfg); assert(false); }
     catch (const Failure& e) { assert(e.Status()==CRUCIBLE_E_BUSY); }
     SessionConfig sc;
-    for (int n : {-1,0,9}) {
+    for (int n : {-1,0,17}) {
       sc.slots = n;
       Refused([&] { first.CreateSession(sc); });
     }
@@ -1076,7 +1076,7 @@ void CheckLookup() {
 int main() {
   CheckLookup();
   for (int width=1;width<=kMaxSlots;++width) {
-    assert(UseBatchDraft(width,true));
+    assert(UseBatchDraft(width,true)==(width<=8));
     assert(UseBatchDraft(width,false)==(width<6));
   }
   assert(!ExtendDraft(0,1.99f) && ExtendDraft(0,2.f));
@@ -1792,5 +1792,146 @@ int main() {
 
     std::remove(p1.c_str());
     std::remove(p2.c_str());
+  }
+
+  // Unified dynamic paged KV pool + async SSD spill + thermal drop + FIFO admission integration test.
+  {
+    struct PagedMock final : Packed {
+      uint32_t pool_pages = 0;
+      std::array<std::vector<int32_t>, kMaxSlots> bound_pages;
+      int extract_kv_calls = 0, restore_kv_calls = 0, overflow_copies = 0;
+      bool SupportsPagedKv() const override { return true; }
+      bool AblateRequestMode() const override { return true; }
+      uint32_t ConfigureKvPool(uint32_t requested_pages, int n, bool live) override {
+        pool_pages = requested_pages;
+        Configure(n, live);
+        return pool_pages;
+      }
+      void BindSlotPages(int slot, std::span<const int32_t> pages) override {
+        bound_pages[slot].assign(pages.begin(), pages.end());
+      }
+      void CopyOverflowToPage(int, int32_t, int, bool) override { ++overflow_copies; }
+      void ExtractGdpCheckpoint(int slot, uint8_t* dst) override {
+        std::memset(dst, 0, crucible::kNemoGdpCheckpointBytes);
+        std::memcpy(dst, &banks[slot].state, sizeof(uint32_t));
+        std::memcpy(dst + 4, &banks[slot].end, sizeof(int));
+      }
+      void RestoreGdpCheckpoint(int slot, const uint8_t* src) override {
+        std::memcpy(&banks[slot].state, src, sizeof(uint32_t));
+        std::memcpy(&banks[slot].end, src + 4, sizeof(int));
+      }
+      void ExtractKvPage(int32_t pid, uint8_t* dst) override {
+        ++extract_kv_calls;
+        std::memset(dst, uint8_t((pid + 17) & 0xff), crucible::kNemoPagePayloadBytes);
+      }
+      void RestoreKvPage(int32_t, const uint8_t*) override { ++restore_kv_calls; }
+      void TransferPartialTail(int, int, int rem, uint8_t* host, bool restore, bool) override {
+        if (!restore) std::memset(host, uint8_t(rem), 16);
+      }
+    };
+
+    const std::string spill_dir = "/tmp/crucible-nemo-paged-spill-" + std::to_string(::getpid());
+    std::filesystem::remove_all(spill_dir);
+    {
+      PagedMock model;
+      NemoPagedOptions opts;
+      opts.kv_pool_pages = 8;
+      opts.state_dir = spill_dir;
+      opts.state_disk_gib = 1;
+      opts.state_disk_write_gib_per_day = 10;
+      NemoSession session(model, 512, true, 128, true, 4, {}, opts);
+      assert(session.PagePool() && session.PagePool()->TotalPages() == 8);
+      assert(session.SpillStore() != nullptr);
+
+      // 1. Open and prefill a 128-token prompt (2 full pages) -> attaches O(1) GDP checkpoint on page 1.
+      OpenRequest r;
+      r.ids.resize(128);
+      for (int i = 0; i < 128; ++i) r.ids[i] = 100 + i;
+      r.max_tokens = 2;
+      r.default_stop = false;
+      auto ev1 = session.Open(1, r);
+      assert(ev1.front().cached_tokens == 0);
+      session.PrefillBatch({1});
+      session.Step({1});  // finishes and releases to ColdCached (2 full pages, 1 GDP checkpoint)
+      assert(session.PagePool()->Counts().cold_cached_pages == 2);
+      assert(session.PagePool()->GdpCheckpointCount() >= 1);
+
+      // 2. Abliterated request with IDENTICAL tokens must NOT hit stock prefix pages!
+      OpenRequest r_abl = r;
+      r_abl.ablate = true;
+      auto ev_abl = session.Open(2, r_abl);
+      assert(ev_abl.front().cached_tokens == 0);
+      session.Close(2);
+
+      // 3. Stock continuation hits all 128 tokens zero-copy via O(1) GDP checkpoint!
+      OpenRequest r_cont = r;
+      r_cont.ids.push_back(777);
+      auto ev_cont = session.Open(3, r_cont);
+      assert(ev_cont.front().cached_tokens == 128);
+      session.Close(3);
+
+      // 4. Async SSD spill of cold leaves -> persists to state_dir and frees UMA pages!
+      session.SetNvmeTempOverrideForTest(45.0);
+      const size_t spilled = session.SpillColdPages(2);
+      assert(spilled == 2);
+      session.FlushSpills();
+      assert(session.PagePool()->Counts().cold_cached_pages == 0);
+      assert(session.PagePool()->Counts().free_pages == 8);
+      assert(model.extract_kv_calls == 2);
+
+      // 5. Reopen stock prompt -> reloads BOTH pages + GDP checkpoint from SSD with SHA-256 verification!
+      auto ev_reload = session.Open(4, r_cont);
+      assert(ev_reload.front().cached_tokens == 128);
+      assert(model.restore_kv_calls == 2);
+      session.Close(4);
+
+      // 6. Thermal saturation (>= 73.0 C) drops cold leaves in O(1) to Free without writing to SSD!
+      session.SetNvmeTempOverrideForTest(74.5);
+      const uint64_t prev_extracts = uint64_t(model.extract_kv_calls);
+      assert(session.SpillColdPages(2) == 2);
+      assert(session.PagePool()->Counts().free_pages == 8);
+      assert(session.PagePool()->Counts().spilling_pages == 0);
+      assert(uint64_t(model.extract_kv_calls) == prev_extracts);
+      assert(session.PagePool()->GetSpillBudget().Stats().drop_thermal == 2);
+
+      // 7. Strict FIFO admission under constrained 8-page pool:
+      // Active seq 10 takes 5 pages (320 tokens); seq 11 needing 5 pages queues cleanly!
+      OpenRequest big;
+      big.ids.assign(320, 42);
+      big.max_tokens = 2;
+      big.default_stop = false;
+      big.cache_control = "bypass";
+      OpenRequest big2 = big;
+      big2.ids.assign(320, 43);
+      auto a10 = session.SubmitFifo(10, big);
+      assert(a10.status == crucible::AdmitStatus::Admitted);
+      auto a11 = session.SubmitFifo(11, big2);
+      assert(a11.status == crucible::AdmitStatus::Queued);
+      assert(session.AdmissionController()->QueueSize() == 1);
+      // Tiny request arriving behind queued head MUST NOT jump ahead!
+      OpenRequest tiny = big;
+      tiny.ids.assign(64, 99);
+      auto a12 = session.SubmitFifo(12, tiny);
+      assert(a12.status == crucible::AdmitStatus::Queued);
+      assert(session.AdmissionController()->QueueSize() == 2);
+      // Synchronous Open also refuses cleanly with kv_pool_busy while FIFO head waits.
+      bool busy_refused = false;
+      try {
+        session.Open(13, tiny);
+      } catch (const Failure& e) {
+        busy_refused = (e.Status() == CRUCIBLE_E_REFUSED &&
+                        std::string_view(e.what()).starts_with("kv_pool_busy:"));
+      }
+      assert(busy_refused);
+      // Complete seq 10 -> admits seq 11 and seq 12 in strict FIFO order (5 + 1 <= 8).
+      auto woken = session.AdmissionController()->CompleteSequence(10, crucible::PoolClock{10.0, 1, 45.0});
+      assert(woken.size() == 2 && woken[0] == 11 && woken[1] == 12);
+      assert(session.AdmissionController()->QueueSize() == 0);
+      session.AdmissionController()->CompleteSequence(11, crucible::PoolClock{11.0, 1, 45.0});
+      session.AdmissionController()->CompleteSequence(12, crucible::PoolClock{12.0, 1, 45.0});
+      session.AdmissionController()->CheckInvariants();
+    }
+    std::filesystem::remove_all(spill_dir);
+    std::puts("NemoChonk unified paged KV, SSD spill, thermal drop, and FIFO admission test passed");
   }
 }
