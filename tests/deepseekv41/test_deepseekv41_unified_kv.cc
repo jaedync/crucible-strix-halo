@@ -836,16 +836,24 @@ static void TestCommitNeverWritesIntoSharedPage() {
   CHECK(mgr.Pool().Counts().Conserved());
 }
 
-// Session pool sizing: an explicit page count alone is one fixed segment; otherwise the host headroom sets the cap.
+// Session pool sizing: default-on dynamic 4096-page segments (kv_pool_enabled=false keeps flat slots for tests);
+// an explicit kv_pool_pages alone is one fixed segment; otherwise the host headroom sets the cap.
 static void TestSessionPoolPlan() {
   const auto geom = ComputeDsv41PagedKvGeometry(MakeFlashConfig(), true);
   crucible::ffi::SessionConfig sc;
+  CHECK(crucible::ffi::deepseekv41::UseDsv41UnifiedKv(sc));
+  sc.kv_pool_enabled = false;
   CHECK(!crucible::ffi::deepseekv41::UseDsv41UnifiedKv(sc));
   sc.kv_pool_pages = 512;
   CHECK(crucible::ffi::deepseekv41::UseDsv41UnifiedKv(sc));
   auto o = crucible::ffi::deepseekv41::PlanDsv41PagedKvOptions(sc, geom, 2, true, KvPrecisionTier::kNativeFp4Fp8,
                                                                100ULL << 30);
   CHECK(o.pages_per_segment == 512u && o.min_segments == 1u && o.max_segments == 1u && o.max_slots == 2u);
+  // Default config (no --kv-* flags) plans 4096-page dynamic segments starting at min_segments=2.
+  sc = {};
+  o = crucible::ffi::deepseekv41::PlanDsv41PagedKvOptions(sc, geom, 4, true, KvPrecisionTier::kNativeFp4Fp8,
+                                                          100ULL << 30);
+  CHECK(o.pages_per_segment == 4096u && o.min_segments == 2u && o.initial_segments == 2u && o.max_segments >= 2u);
   sc = {};
   sc.kv_pages_per_segment = 4096;
   sc.host_reserve_mib = 8192;
@@ -1213,14 +1221,21 @@ static void TestM2_PoolCliValidationAndStartupHeadroom() {
   };
   // Reject --kv-min-segments > --kv-max-segments.
   expect_serve_rejected({"--kv-pages-per-segment", "4", "--kv-min-segments", "4", "--kv-max-segments", "2"});
-  // Reject --kv-min-segments / --kv-max-segments without --kv-pages-per-segment.
-  expect_serve_rejected({"--kv-min-segments", "2"});
-  expect_serve_rejected({"--kv-max-segments", "4"});
+  expect_serve_rejected({"--kv-min-segments", "4", "--kv-max-segments", "2"});
   // Reject --kv-pool-pages combined with --kv-min-segments or --kv-max-segments (R2-L1).
   expect_serve_rejected({"--kv-pool-pages", "4", "--kv-min-segments", "1"});
   expect_serve_rejected({"--kv-pool-pages", "4", "--kv-max-segments", "2"});
   // Reject passing both --kv-pool-pages and --kv-pages-per-segment.
   expect_serve_rejected({"--kv-pool-pages", "4", "--kv-pages-per-segment", "4"});
+  // With unified paged KV default-on, --kv-min-segments / --kv-max-segments alone override the default 4096-page pool.
+  {
+    ServeConfig sc_ok;
+    sc_ok.checkpoint = cfg_dir.string();
+    sc_ok.args = {"--ctx", "128", "--streams", "1", "--kv-min-segments", "1", "--kv-max-segments", "4"};
+    DeepseekV41HostServe srv_ok(sc_ok, [](std::string_view) {});
+    (void)srv_ok.Command(R"({"op":"shutdown"})");
+    CHECK(srv_ok.Finish() == 0);
+  }
   fs::remove_all(cfg_dir);
 
   // Rollback bytes must be accounted for in startup headroom.

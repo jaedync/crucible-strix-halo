@@ -748,23 +748,23 @@ int main(int argc, char** argv) {
         CHECK(vt.serve_stop(psrv, &pfin) == CRUCIBLE_OK && pfin == 0);
         return out;
       };
-      const ServeRun flat = run_serve({});
+      const ServeRun def_paged = run_serve({});
       const std::string state_dir = (base / "kv_states").string();
       const ServeRun paged = run_serve({"--kv-pages-per-segment", "4", "--kv-min-segments", "2", "--kv-max-segments",
                                         "16", "--state-dir", state_dir});
-      CHECK(flat.ready.find("\"kv_pool\":true") == std::string::npos);
+      CHECK(def_paged.ready.find("\"kv_pool\":true") != std::string::npos);
       CHECK(paged.ready.find("\"kv_pool\":true") != std::string::npos);
-      CHECK(flat.pool_status.find("\"supported\":false") != std::string::npos);
+      CHECK(def_paged.pool_status.find("\"supported\":true") != std::string::npos);
       CHECK(paged.pool_status.find("\"supported\":true") != std::string::npos);
       CHECK(paged.pool_status.find("\"spill_enabled\":true") != std::string::npos ||
             paged.pool_status.find("\"enabled\":true") != std::string::npos);
-      CHECK(flat.tokens == paged.tokens);
-      CHECK(flat.cached == paged.cached);
+      CHECK(def_paged.tokens == paged.tokens);
+      CHECK(def_paged.cached == paged.cached);
       CHECK(paged.cached.size() == 4u && paged.cached.at(202) > 0 && paged.cached.at(203) > 0);
-      std::printf("  [OK] Paged serve vs flat serve: cached 201=%d 202=%d 203=%d 204=%d, tokens identical=%d\n",
+      std::printf("  [OK] Default-on paged serve vs small-seg paged+spill: cached 201=%d 202=%d 203=%d 204=%d, identical=%d\n",
                   paged.cached.count(201) ? paged.cached.at(201) : -1, paged.cached.count(202) ? paged.cached.at(202) : -1,
                   paged.cached.count(203) ? paged.cached.at(203) : -1, paged.cached.count(204) ? paged.cached.at(204) : -1,
-                  flat.tokens == paged.tokens ? 1 : 0);
+                  def_paged.tokens == paged.tokens ? 1 : 0);
     }
   } else {
     ++g_failures;

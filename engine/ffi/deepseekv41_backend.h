@@ -559,11 +559,12 @@ inline size_t Dsv41CacheEntryCharge(size_t snapshot_bytes, size_t token_count, s
   return static_cast<size_t>(total);
 }
 
-// The unified paged KV pool stays opt-in until the live path proves paged-vs-flat parity: a GPU session uses it
-// only when its config asks for an explicit pool shape (serve flags --kv-pages-per-segment or --kv-pool-pages).
-// Without them the session keeps the flat fixed-slot layout and the host conversation cache.
+// The unified paged KV pool is on by default for DeepSeek-V4.1 GPU sessions (4096 pages = 222.50 MiB per
+// segment, starting at 2 segments = 445.00 MiB). Only the internal C++ test toggle sc.kv_pool_enabled = false
+// (with no explicit pool flags) selects flat fixed slots for bit-exact parity tests.
 inline bool UseDsv41UnifiedKv(const SessionConfig& sc) noexcept {
-  return sc.kv_pages_per_segment > 0 || sc.kv_pool_pages > 0;
+  return sc.kv_pool_enabled || sc.kv_pages_per_segment > 0 || sc.kv_pool_pages > 0 ||
+         sc.kv_min_segments > 0 || sc.kv_max_segments > 0;
 }
 
 // Pool shape for a paged session, with the same sizing rules as the GLM-5.3 Flash pool: an explicit
@@ -580,9 +581,9 @@ inline Dsv41PagedKvOptions PlanDsv41PagedKvOptions(
     throw Failure(CRUCIBLE_E_INVALID_ARGUMENT,
                   "deepseekv41: cannot specify both --kv-pool-pages and --kv-pages-per-segment");
   }
-  if ((sc.kv_min_segments > 0 || sc.kv_max_segments > 0) && sc.kv_pages_per_segment == 0) {
+  if (sc.kv_pool_pages > 0 && (sc.kv_min_segments > 0 || sc.kv_max_segments > 0)) {
     throw Failure(CRUCIBLE_E_INVALID_ARGUMENT,
-                  "deepseekv41: --kv-min-segments/--kv-max-segments require --kv-pages-per-segment");
+                  "deepseekv41: --kv-min-segments/--kv-max-segments cannot be combined with --kv-pool-pages");
   }
   if (sc.kv_min_segments > 0 && sc.kv_max_segments > 0 && sc.kv_min_segments > sc.kv_max_segments) {
     throw Failure(CRUCIBLE_E_INVALID_ARGUMENT,
@@ -2054,10 +2055,10 @@ class DeepseekV41HostServe final : public ServeBackend {
       throw ServeEnded(CRUCIBLE_E_INVALID_ARGUMENT, 2,
                        "deepseekv41 serve: cannot specify both --kv-pool-pages and --kv-pages-per-segment");
     }
-    if ((sc.kv_min_segments > 0 || sc.kv_max_segments > 0) && sc.kv_pages_per_segment == 0) {
+    if (sc.kv_pool_pages > 0 && (sc.kv_min_segments > 0 || sc.kv_max_segments > 0)) {
       throw ServeEnded(
           CRUCIBLE_E_INVALID_ARGUMENT, 2,
-          "deepseekv41 serve: --kv-min-segments/--kv-max-segments require --kv-pages-per-segment");
+          "deepseekv41 serve: --kv-min-segments/--kv-max-segments cannot be combined with --kv-pool-pages");
     }
     if (sc.kv_min_segments > 0 && sc.kv_max_segments > 0 && sc.kv_min_segments > sc.kv_max_segments) {
       throw ServeEnded(CRUCIBLE_E_INVALID_ARGUMENT, 2,

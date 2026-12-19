@@ -489,7 +489,10 @@ struct SessionTurnLog {
   std::vector<float> logits;
   uint64_t cached = 0;
   bool done = false;
+  bool stopped = false;
   bool pool_limit = false;
+  bool paused = false;
+  std::string pause_reason;
   int64_t draft_proposed = 0, draft_accepted = 0;
 };
 using SessionLogs = std::map<uint64_t, SessionTurnLog>;
@@ -499,8 +502,13 @@ static void DrainEvents(SessionLogs& logs, const crucible::ffi::Events& evs) {
     auto& t = logs[ev.request_id];
     if (ev.kind == CRUCIBLE_EVENT_OPENED) t.cached = ev.cached_tokens;
     if (ev.kind == CRUCIBLE_EVENT_TOKEN) t.tokens.push_back(ev.token);
+    if (ev.kind == crucible::ffi::kEventPaused) {
+      t.paused = true;
+      t.pause_reason = ev.message;
+    }
     if (ev.kind == CRUCIBLE_EVENT_DONE) {
       t.done = true;
+      t.stopped = ev.stopped;
       t.pool_limit = ev.pool_limit;
       t.draft_proposed = ev.draft_proposed;
       t.draft_accepted = ev.draft_accepted;
@@ -528,11 +536,13 @@ struct SessionDriver {
       v.insert(v.end(), row.begin(), row.end());
     });
   }
-  void Open(uint64_t id, const std::vector<int>& ids, int max_tokens, int spec, const char* cc = "auto") {
+  void Open(uint64_t id, const std::vector<int>& ids, int max_tokens, int spec, const char* cc = "auto",
+            bool default_stop = true) {
     crucible::ffi::OpenRequest r;
     r.ids = ids;
     r.max_tokens = max_tokens;
     r.spec = spec;
+    r.default_stop = default_stop;
     r.temperature = 0;
     r.cache_control = cc;
     DrainEvents(logs, s.Open(id, r));
@@ -541,13 +551,13 @@ struct SessionDriver {
     size_t cursor = 0;
     do {
       DrainEvents(logs, dsv.PrefillChunk(id, cursor));
-    } while (cursor < n && !logs[id].done);
+    } while (cursor < n && !logs[id].done && !logs[id].paused);
   }
   void Run(std::vector<uint64_t> ids, bool verify, int max_steps = 1 << 20) {
     for (int step = 0; step < max_steps; ++step) {
       std::vector<uint64_t> live;
       for (uint64_t id : ids) {
-        if (!logs[id].done) live.push_back(id);
+        if (!logs[id].done && !logs[id].paused) live.push_back(id);
       }
       if (live.empty()) return;
       DrainEvents(logs, verify ? s.VerifyStep(live) : s.Step(live));
@@ -662,12 +672,24 @@ static void TestServeSessionPagedVsFlat(const fs::path& ckpt, int V, bool exact)
   flat_cfg.slots = 2;
   flat_cfg.slot_contexts = {1024, 1024};
   flat_cfg.cache_mib = 256;
+  flat_cfg.kv_pool_enabled = false;
+  // Default SessionConfig (no --kv-* flags) enables the unified paged KV pool automatically.
+  {
+    ff::SessionConfig def_cfg;
+    def_cfg.slots = 2;
+    def_cfg.slot_contexts = {1024, 1024};
+    auto def_sess = engine->CreateSession(def_cfg);
+    CHECK(dynamic_cast<ff::deepseekv41::DeepseekV41Session&>(*def_sess).UsesUnifiedKv());
+    CHECK(!def_sess->KvPoolStatusJson().empty());
+  }
   ff::SessionConfig paged_cfg = flat_cfg;
+  paged_cfg.kv_pool_enabled = true;
   paged_cfg.kv_pages_per_segment = 4;  // 256 tokens per segment: every conversation spans several segments
   paged_cfg.kv_min_segments = 2;
   paged_cfg.kv_max_segments = 24;
 
   ff::SessionConfig big_page_cfg = flat_cfg;
+  big_page_cfg.kv_pool_enabled = true;
   big_page_cfg.kv_pages_per_segment = 64;
   big_page_cfg.kv_min_segments = 1;
   big_page_cfg.kv_max_segments = 4;
@@ -778,6 +800,59 @@ static void TestServeSessionPagedVsFlat(const fs::path& ckpt, int V, bool exact)
               exact ? 1 : 0, (unsigned long long)rows);
 }
 
+// Live GPU-session H3 preemption + single-session pool_limit ceiling test on a 2-page fixed pool.
+static void TestServeSessionLifoPreemptionAndPoolLimit(const fs::path& ckpt, int V, bool exact) {
+  namespace ff = crucible::ffi;
+  const int before = g_failures;
+  ff::LoadConfig lc;
+  lc.checkpoint = ckpt.string();
+  lc.context = 1024;
+  auto engine = ff::LoadEngineBackend(lc);
+
+  // 1. Two concurrent streams on a 2-page pool (max_segments=1): both AR Step and DSpark VerifyStep
+  // must LIFO-pause the newer sequence (req 2) so the older sequence (req 1) finishes cleanly.
+  for (bool verify : {false, true}) {
+    ff::SessionConfig sc;
+    sc.slots = 2;
+    sc.slot_contexts = {1024, 1024};
+    sc.kv_pool_pages = 2;
+    auto sess = engine->CreateSession(sc);
+    SessionLogs logs;
+    SessionDriver d(*sess, V, logs);
+    const auto p1 = MakePrompt(64, V, verify ? 9101u : 9001u);
+    const auto p2 = MakePrompt(64, V, verify ? 9102u : 9002u);
+    const int spec = verify ? 3 : 0;
+    d.Open(1, p1, 12, spec, "auto", /*default_stop=*/false);
+    d.Open(2, p2, 12, spec, "auto", /*default_stop=*/false);
+    d.Prefill(1, p1.size());
+    d.Prefill(2, p2.size());
+    d.Run({1, 2}, verify);
+    CHECK(logs[2].paused && logs[2].pause_reason == "kv_pool_lifo" && !logs[2].done);
+    CHECK(logs[1].done && !logs[1].paused && !logs[1].pool_limit && logs[1].tokens.size() == 12u);
+    CHECK(!sess->Poisoned());
+  }
+
+  // 2. Single-sequence session on a 2-page pool hits SingleSessionCeiling and terminates cleanly
+  // with CRUCIBLE_EVENT_DONE, pool_limit=true, stopped=false, and zero session poisoning.
+  {
+    ff::SessionConfig sc;
+    sc.slots = 1;
+    sc.slot_contexts = {1024};
+    sc.kv_pool_pages = 2;
+    auto sess = engine->CreateSession(sc);
+    SessionLogs logs;
+    SessionDriver d(*sess, V, logs);
+    const auto p128 = MakePrompt(128, V, 9201u);
+    d.Open(1, p128, 8, 0, "auto", /*default_stop=*/false);
+    d.Prefill(1, p128.size());
+    d.Run({1}, false);
+    CHECK(logs[1].done && logs[1].pool_limit && !logs[1].stopped && logs[1].tokens.size() == 2u);
+    CHECK(!sess->Poisoned());
+  }
+  std::printf("  [%s] serve session LIFO preemption + pool_limit exact=%d\n",
+              g_failures != before ? "FAIL" : "OK", exact ? 1 : 0);
+}
+
 static void TestSlabHostOps(Dsv41UnifiedKvSlab& slab, hipStream_t stream) {
   const auto& g = slab.geom;
   std::vector<uint8_t> a(g.page_payload_bytes), b(g.page_payload_bytes, 0);
@@ -837,6 +912,7 @@ int main() {
   }
   HIP_OK(hipStreamDestroy(stream));
   TestServeSessionPagedVsFlat(base, w.cfg.geom.vocab_size, exact);
+  TestServeSessionLifoPreemptionAndPoolLimit(base, w.cfg.geom.vocab_size, exact);
   fs::remove_all(base);
   if (g_failures) {
     std::fprintf(stderr, "test_deepseekv41_unified_kv_gpu: %d failures\n", g_failures);
