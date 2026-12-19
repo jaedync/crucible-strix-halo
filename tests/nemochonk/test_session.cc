@@ -2202,6 +2202,8 @@ int main() {
       opts.state_disk_gib = 1;
       opts.state_disk_write_gib_per_day = 10;
       NemoSession session(model, 512, true, 128, true, 4, {}, opts);
+      // The write-through count below needs an open thermal gate, whatever the real drive reads.
+      session.SetNvmeTempOverrideForTest(45.0);
       assert(session.PagePool() && session.PagePool()->TotalPages() == 8);
       assert(session.SpillStore() != nullptr);
 
