@@ -259,8 +259,13 @@ fn native_chat_ids_stop_and_utf8_stream_match_tekken() {
         ]
     );
     let encoded = t.encode(&request).unwrap();
+    assert!(t.has("shared_prefix_tokens"));
+    assert!(matches!(t.shared_prefix_tokens(&request, &encoded).unwrap(), crucible_chat::Value::Int(41)));
     assert!(t.has("cache_prefix_tokens"));
-    assert!(matches!(t.cache_prefix_tokens(&request, &encoded).unwrap(), crucible_chat::Value::Int(41)));
+    assert!(matches!(
+        t.cache_prefix_tokens(&request, &encoded).unwrap(),
+        crucible_chat::Value::Int(n) if n == encoded.len() as i64
+    ));
     let ids = [34, 1240, 1159, 1144, 1172, 35, 21424, 2];
     let mut text = String::new();
     let stream = t.stream().unwrap();
