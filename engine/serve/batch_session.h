@@ -856,7 +856,14 @@ class BatchSession {
       if (cache_.drained) owned.handover_drain_s = cache_.drained();
       owned.slots_durable = slots_durable;
       if (kv_pool_) {
-        if (paged_open.matched_tokens > 0) {
+        if (pd_restore) {
+          const double start = Clock();
+          const BatchRestore hit = pd_restore(owned.options);
+          if (hit.pd_outputs) owned.end_outputs = std::move(hit.pd_outputs);
+          owned.cached = owned.cursor = hit.tokens;
+          owned.cache_shared = hit.shared;
+          owned.restore = Clock() - start;
+        } else if (paged_open.matched_tokens > 0) {
           kv_pool_->RestoreSlotRecurrentCheckpoint(slot);
           if constexpr (requires { engine_.RestorePagedPrefixState(slot, std::span<const int>{}); }) {
             engine_.RestorePagedPrefixState(slot, std::span<const int>(owned.options.ids.data(), paged_open.matched_tokens));
@@ -1322,6 +1329,11 @@ class BatchSession {
       send = cache_.pd_export(id, state.options, output.back(), std::move(scores));
       state.cursor += rows;
       prefill_cursor_ = state.cursor;
+      if (kv_pool_) {
+        kv_pool_->CanonicalizeCompleted(state.slot, state.cursor);
+        if (state.cursor > 0 && state.cursor % kKvPageTokens == 0)
+          kv_pool_->SaveRecurrentCheckpointAt(state.slot, state.cursor);
+      }
       state.prefill += Clock() - start;
       return {};  // Router closes this request. Only the decoder may sample and publish.
     }

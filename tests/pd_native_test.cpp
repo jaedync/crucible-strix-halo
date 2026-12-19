@@ -378,6 +378,177 @@ static void TestCacheBaseLookup(Engine& e, SequenceState& a, SequenceState& b,
   mutator.join();
 }
 
+static void TestPagedKvScatterGatherAndRoundTrip(Engine& e, pd::Config rx, pd::Config cfg,
+                                                 const std::vector<float>& stk, const std::vector<float>& carry,
+                                                 const std::vector<float>& logits) {
+  // 1. Pure scatter/gather round-trip parity across odd/even page counts, partial tails, multi-block
+  //    prompts (4096+), and both FP32 and BF16 ik_pool layouts, plus exact QsaPoolWordOffsetOf equivalence.
+  for (const bool pool_bf16 : {false, true}) {
+    const int trunk_layers = 2;
+    const auto layout = crucible::PagedQsaLayout::Make(trunk_layers, kQsaKvLayoutFp16, pool_bf16, 128);
+    for (const size_t total_tokens : {size_t(1), size_t(63), size_t(64), size_t(65), size_t(127), size_t(128),
+                                      size_t(129), size_t(4096), size_t(4160)}) {
+      const size_t num_pages = (total_tokens + 63u) / 64u;
+      std::vector<crucible::PagedQsaLayerOffsets> offsets;
+      size_t off = 128;  // simulate fixed head bytes
+      for (int qi = 0; qi < trunk_layers; ++qi) {
+        const auto sizes = QsaSnapshotSpans(kQsaKvLayoutFp16, kQsaRawSlots, total_tokens, pool_bf16);
+        crucible::PagedQsaLayerOffsets lo;
+        lo.k_off = off;
+        off += sizes[0].bytes;
+        lo.v_off = off;
+        off += sizes[1].bytes;
+        off += sizes[2].bytes;  // ik_raw
+        lo.pool_off = off;
+        off += sizes[3].bytes;
+        offsets.push_back(lo);
+      }
+      SnapshotBytes snap(off + 64);
+      std::vector<std::vector<uint8_t>> src_pages(num_pages, std::vector<uint8_t>(layout.page_payload_bytes, 0));
+      for (size_t p = 0; p < num_pages; ++p) {
+        const size_t rows = std::min<size_t>(64, total_tokens - p * 64);
+        for (int qi = 0; qi < trunk_layers; ++qi) {
+          uint8_t* lf = src_pages[p].data() + size_t(qi) * layout.layer_page_bytes;
+          for (size_t r = 0; r < rows * layout.k_pos_bytes; ++r)
+            lf[r] = static_cast<uint8_t>((p * 31 + qi * 17 + r) & 0xFF);
+          for (size_t r = 0; r < rows * layout.v_pos_bytes; ++r)
+            lf[layout.k_page_bytes + r] = static_cast<uint8_t>((p * 43 + qi * 23 + r + 5) & 0xFF);
+          auto* fp = reinterpret_cast<uint32_t*>(lf + layout.k_page_bytes + layout.v_page_bytes);
+          const int words = layout.PoolWordsPerDim();
+          for (int w = 0; w < words; ++w) {
+            for (int blk = 0; blk < 16; ++blk) {
+              fp[w * 16 + blk] = static_cast<uint32_t>((qi << 24) | (p << 16) | (w << 8) | blk);
+            }
+          }
+        }
+        crucible::ScatterPagedQsaPageToSnapshot(layout, p, total_tokens, offsets, src_pages[p].data(), snap);
+      }
+      crucible::ZeroTrailingHalfTileInSnapshot(layout, num_pages, offsets, snap);
+
+      // Verify exact QsaPoolWordOffsetOf equivalence for block b and dim d in contiguous snapshot.
+      const auto flat_snap = snap.Copy();
+      const int dims_per_word = pool_bf16 ? 2 : 1;
+      for (int qi = 0; qi < trunk_layers; ++qi) {
+        const auto* contig_pool = reinterpret_cast<const uint32_t*>(flat_snap.data() + offsets[size_t(qi)].pool_off);
+        for (size_t p = 0; p < num_pages; ++p) {
+          for (int blk = 0; blk < 16; ++blk) {
+            const int global_b = static_cast<int>(p * 16 + size_t(blk));
+            for (int w = 0; w < layout.PoolWordsPerDim(); ++w) {
+              const int d = w * dims_per_word;
+              const size_t word_off = pool_bf16 ? QsaPoolWordOffsetOf<true>(global_b, d)
+                                                : QsaPoolWordOffsetOf<false>(global_b, d);
+              const uint32_t expected = static_cast<uint32_t>((qi << 24) | (p << 16) | (w << 8) | blk);
+              assert(contig_pool[word_off] == expected);
+            }
+          }
+        }
+      }
+
+      // Gather back into 64-token pages and verify bit-exact parity.
+      std::vector<uint8_t> dst_page(layout.page_payload_bytes);
+      for (size_t p = 0; p < num_pages; ++p) {
+        crucible::GatherSnapshotToPagedQsaPage(layout, p, total_tokens, offsets, snap, dst_page.data());
+        assert(dst_page == src_pages[p]);
+      }
+    }
+  }
+
+  // 2. End-to-end SavePaged -> pd::Publish -> pd::Receiver (empty BaseLookup) -> RestorePaged with MtpHeld.
+  struct MockKvPool {
+    size_t payload_bytes;
+    std::vector<int32_t> pages;
+    std::vector<std::vector<uint8_t>> storage;
+    size_t canonicalized = 0;
+    bool prepared = false;
+    bool synced = false;
+    std::vector<int32_t> SlotPages(int) const { return pages; }
+    size_t PagePayloadBytes() const noexcept { return payload_bytes; }
+    void ExtractPage(int32_t pid, uint8_t* dst) {
+      std::memcpy(dst, storage.at(size_t(pid)).data(), payload_bytes);
+    }
+    void RestorePage(int32_t pid, const uint8_t* src) {
+      std::memcpy(storage.at(size_t(pid)).data(), src, payload_bytes);
+    }
+    void Synchronize() { synced = true; }
+    void CanonicalizeCompleted(int, size_t n) { canonicalized = n; }
+    void PrepareSlotForDecode(int) { prepared = true; }
+  };
+
+  auto src_seq = std::make_unique<SequenceState>(4096);
+  auto dst_seq = std::make_unique<SequenceState>(4096);
+  // Simulate paged trunk QSA: c.k == nullptr, c.v == nullptr, c.ik_pool == nullptr, c.ik_raw != nullptr.
+  src_seq->qc[3].k = nullptr;
+  src_seq->qc[3].v = nullptr;
+  src_seq->qc[3].ik_pool = nullptr;
+  dst_seq->qc[3].k = nullptr;
+  dst_seq->qc[3].v = nullptr;
+  dst_seq->qc[3].ik_pool = nullptr;
+  e.sequences_.push_back(std::move(src_seq));
+  e.sequences_.push_back(std::move(dst_seq));
+  auto& ps = *e.sequences_[e.sequences_.size() - 2];
+  auto& pd_dst = *e.sequences_[e.sequences_.size() - 1];
+
+  const size_t n = 192;  // 3 pages (odd page count)
+  const size_t num_pages = 3;
+  const auto layout = crucible::PagedQsaLayout::Make(1, kQsaKvLayoutFp16, kQsaPoolBf16, 128);
+  MockKvPool src_pool{layout.page_payload_bytes, {0, 1, 2},
+                      std::vector<std::vector<uint8_t>>(num_pages, std::vector<uint8_t>(layout.page_payload_bytes, 0))};
+  MockKvPool dst_pool{layout.page_payload_bytes, {0, 1, 2},
+                      std::vector<std::vector<uint8_t>>(num_pages, std::vector<uint8_t>(layout.page_payload_bytes, 0))};
+  for (size_t p = 0; p < num_pages; ++p) {
+    for (size_t i = 0; i < layout.page_payload_bytes; ++i)
+      src_pool.storage[p][i] = static_cast<uint8_t>((p * 53 + i * 7 + 11) & 0xFF);
+  }
+  ps.g[0] = 42;
+  ps.hist.resize(n);
+  std::iota(ps.hist.begin(), ps.hist.end(), 100);
+  ps.retained.Reset();
+  assert(ps.retained.Forward(n, 0, n).empty());
+  e.EnsureMtpCache(ps, 0);
+  std::fill(ps.k.begin(), ps.k.end(), 61);
+  std::fill(ps.v.begin(), ps.v.end(), 62);
+  std::fill(ps.raw.begin(), ps.raw.end(), 63);
+  std::fill(ps.pool.begin(), ps.pool.end(), 64);
+
+  ConversationResume r;
+  r.length = n;
+  r.mpos = 63;
+  r.prompt_only = true;
+  r.have_carry = true;
+  auto saved = ConversationStateIO::SavePaged(e, ps, src_pool, 0, r, const_cast<float*>(stk.data()),
+                                              const_cast<float*>(carry.data()));
+
+  rx.mtp = cfg.mtp = true;
+  const auto reserve = pd::Reserve::For(pd_dst, size_t(512) << 20, true, pd::Options{.max_rows = 4096, .mtp = true});
+  auto receiver = ListenForTest<pd::Receiver>(rx, pd_dst, 4096, reserve.bytes, reserve.rows);
+  cfg.port = rx.port;
+
+  ServeRequest req;
+  req.ids = ps.hist;
+  req.max_tokens = 64;
+  req.cache_control = "refresh";
+  req.spec = 4;
+  req.mtp_prefix = 64;
+  req.pd_ticket = std::string(64, 'f');
+  assert(receiver->ReserveTicket(req.pd_ticket, n, true));
+  pd::Publish(cfg, req, *saved, ConversationStateIO::HeadBytes(ps), 4096, 48, logits);
+  auto item = receiver->Claim(req);
+  assert(item && item->greedy == 48 && *item->logits == logits);
+
+  std::vector<float> dst_stk(stk.size(), 0.0f), dst_carry(carry.size(), 0.0f);
+  const auto resumed = ConversationStateIO::RestorePaged(e, pd_dst, dst_pool, 0, *item->snapshot,
+                                                         dst_stk.data(), dst_carry.data());
+  assert(resumed.length == n && resumed.mpos == 63 && resumed.have_carry);
+  assert(dst_stk == stk && dst_carry == carry);
+  assert(pd_dst.g[0] == 42 && pd_dst.hist == ps.hist);
+  assert(dst_pool.synced && dst_pool.prepared && dst_pool.canonicalized == n);
+  assert(dst_pool.storage == src_pool.storage);
+  assert(pd_dst.qc.contains(kLayers));
+  assert(pd_dst.k[512 * 63 - 1] == 61 && pd_dst.v[512 * 63 - 1] == 62);
+  e.sequences_.pop_back();
+  e.sequences_.pop_back();
+}
+
 int main() {
   TestKeyFileMustBePrivate();
   TestTransferFenceReleasesRequest();
@@ -738,5 +909,6 @@ int main() {
     }
   }
   TestCacheBaseLookup(e, a, b, rx, cfg, receive.bytes, receive.rows, stk, carry, logits);
-  std::puts("PASS native loopback, updated recurrence, rejected tenant, prompt, duplicate claims, and cache base lookup");
+  TestPagedKvScatterGatherAndRoundTrip(e, rx, cfg, stk, carry, logits);
+  std::puts("PASS native loopback, updated recurrence, rejected tenant, prompt, duplicate claims, cache base lookup, and paged KV round-trip");
 }
