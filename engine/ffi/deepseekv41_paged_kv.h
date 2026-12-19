@@ -22,6 +22,7 @@
 #include <ctime>
 #include <functional>
 #include <iomanip>
+#include <limits>
 #include <list>
 #include <locale>
 #include <memory>
@@ -207,6 +208,9 @@ class Dsv41PagedKvManager {
 
     kv_pool_ = std::make_unique<KvPagePool>(pcfg);
     admission_ = std::make_unique<FifoAdmissionController>(*kv_pool_);
+    NotePoolBytes();
+    // GPU counters refresh on a background thread, never on the decode thread (#168).
+    pressure_.StartGpuSampler();
 
     if (!opts_.state_dir.empty()) {
       crucible::nemochonk::SpillStoreConfig scfg;
@@ -217,6 +221,8 @@ class Dsv41PagedKvManager {
       scfg.runtime_identity = crucible::nemochonk::KvPageSpillStore::ComputeRuntimeIdentity(
           opts_.spill_identity.empty() ? "deepseekv41-v1" : opts_.spill_identity);
       spill_store_ = std::make_unique<crucible::nemochonk::KvPageSpillStore>(std::move(scfg));
+      // The decode path reads the temperature from an atomic; this thread does the sysfs probes.
+      thermal_.StartSampler();
       const PoolClock init_clk = NowClock();
       kv_pool_->RestoreDailyWrittenBytes(init_clk.day_id, spill_store_->ReadDailyLedger(init_clk.day_id));
     }
@@ -258,6 +264,7 @@ class Dsv41PagedKvManager {
     pressure_.SetProbeHookForTest(std::move(hook));
   }
   void SetIdleShrinkSecondsForTest(double seconds) { idle_shrink_seconds_ = seconds; }
+  crucible::nemochonk::NvmeThermalReader& ThermalReaderForTest() noexcept { return thermal_; }
   // Moves the last high-usage time back by seconds, as if the pool had been idle that long.
   void AgeIdleTimerForTest(double seconds) { last_high_usage_s_ -= seconds; }
 
@@ -270,6 +277,7 @@ class Dsv41PagedKvManager {
   // Maintenance path (between batch commands): refreshes the cached wall day and NVMe temperature, drains
   // spill completions, and contracts idle segments. Never called from the per-token decode path.
   void TickMaintenance() {
+    NotePoolBytes();
     RefreshCachedClock();
     DrainSpillCompletions();
     MaybeContractSegments();
@@ -335,6 +343,7 @@ class Dsv41PagedKvManager {
       out.error = "deepseekv41: prompt exceeds unified KV pool capacity";
       return out;
     }
+    NotePoolBytes();
     if (NeedsLowWaterExpand(plan.new_pages_needed, plan.cold_matched_pages)) {
       EnsurePagesOrExpand(plan.new_pages_needed, plan.cold_matched_pages);
     }
@@ -778,12 +787,32 @@ class Dsv41PagedKvManager {
     return enqueued_count;
   }
 
+  // Pages that a new allocation can use without evicting cold cache. Cold pages count only while a recent
+  // expansion hit the host-RAM reserve, the GPU headroom or a failed allocation (same rule as #182): while
+  // headroom permits, the pool grows a segment rather than evict cached pages of live conversations. The
+  // backoff keeps a pool at the ceiling from re-probing /proc on every page boundary.
+  uint64_t ExpandAvailablePages(uint32_t cold_matched_pages) const noexcept {
+    uint64_t avail = kv_pool_->AllocatableFreePages();
+    if (ElapsedSeconds() < expand_backoff_until_s_) {
+      const uint32_t cold = kv_pool_->Counts().cold_cached_pages;
+      avail += cold >= cold_matched_pages ? cold - cold_matched_pages : 0;
+    }
+    return avail;
+  }
+  void NoteExpandCeiling() noexcept {
+    pressure_ceiling_ = true;
+    expand_backoff_until_s_ = ElapsedSeconds() + kExpandBackoffSeconds;
+  }
+
+  // Records the pool size for the GPU headroom check. No I/O.
+  void NotePoolBytes() {
+    pressure_.NotePoolBytes(uint64_t(kv_pool_->AllocatedSegments()) *
+                            geom_.SegmentAllocBytes(kv_pool_->PagesPerSegment()));
+  }
+
   bool NeedsLowWaterExpand(uint32_t need_pages, uint32_t cold_matched_pages) const noexcept {
     if (!kv_pool_->CanExpandSegment()) return false;
-    const auto counts = kv_pool_->Counts();
-    const uint32_t evictable_cold =
-        counts.cold_cached_pages >= cold_matched_pages ? (counts.cold_cached_pages - cold_matched_pages) : 0;
-    const uint64_t avail = uint64_t(kv_pool_->AllocatableFreePages()) + uint64_t(evictable_cold);
+    const uint64_t avail = ExpandAvailablePages(cold_matched_pages);
     const uint32_t low_water = std::max<uint32_t>(1u, kv_pool_->PagesPerSegment() / 4u);
     return avail < uint64_t(need_pages) + uint64_t(low_water);
   }
@@ -795,21 +824,23 @@ class Dsv41PagedKvManager {
     const uint64_t seg_bytes = geom_.SegmentAllocBytes(kv_pool_->PagesPerSegment());
     const uint32_t low_water = std::max<uint32_t>(1u, kv_pool_->PagesPerSegment() / 4u);
     while (kv_pool_->CanExpandSegment()) {
-      const auto counts = kv_pool_->Counts();
-      const uint32_t evictable_cold =
-          counts.cold_cached_pages >= cold_matched_pages ? (counts.cold_cached_pages - cold_matched_pages) : 0;
-      const uint64_t avail = uint64_t(kv_pool_->AllocatableFreePages()) + uint64_t(evictable_cold);
-      if (avail >= uint64_t(need_pages) + uint64_t(low_water)) break;
+      if (ExpandAvailablePages(cold_matched_pages) >= uint64_t(need_pages) + uint64_t(low_water)) break;
       // Invariant 7: probe fresh host headroom on every expansion iteration.
       const auto ps = pressure_.ReadFresh();
       if (ps.valid && (ps.host_available_bytes < reserve_bytes_ || ps.host_available_bytes - reserve_bytes_ < seg_bytes)) {
-        pressure_ceiling_ = true;
+        NoteExpandCeiling();
+        break;
+      }
+      // MemAvailable can miss GPU allocations (LXC containers), so the GPU counters must agree too.
+      const uint64_t pool_bytes = uint64_t(kv_pool_->AllocatedSegments()) * seg_bytes;
+      if (!crucible::nemochonk::GpuMemHasRoomForSegment(ps, pool_bytes, seg_bytes, reserve_bytes_)) {
+        NoteExpandCeiling();
         break;
       }
       // Invariant 5: allocate device memory before the pool changes, so an OOM leaves the pool intact.
       const uint32_t next_seg_id = kv_pool_->NextExpandSegmentId();
       if (!storage_.TryAllocateSegment(next_seg_id)) {
-        pressure_ceiling_ = true;
+        NoteExpandCeiling();
         break;
       }
       auto seg_id = kv_pool_->ExpandSegment();
@@ -819,6 +850,7 @@ class Dsv41PagedKvManager {
         break;
       }
       pressure_.Invalidate();
+      NotePoolBytes();
       last_expand_s_ = ElapsedSeconds();
       last_high_usage_s_ = last_expand_s_;
       pressure_ceiling_ = false;
@@ -925,7 +957,8 @@ class Dsv41PagedKvManager {
     const double hit_rate = (hits + misses) > 0 ? double(hits) / double(hits + misses) : 0.0;
 
     const bool spill_enabled = (spill_store_ != nullptr);
-    const double nvme_temp = ReadThermal();
+    // Without --state-dir no sampler runs, so report null rather than a nominal 40 C.
+    const double nvme_temp = spill_enabled ? ReadThermal() : std::numeric_limits<double>::quiet_NaN();
     const auto& sb = kv_pool_->GetSpillBudget();
     const auto& sbs = sb.Stats();
     const uint64_t dropped_total = sbs.drop_write_cap + sbs.drop_rate_limited + sbs.drop_queue_full + sbs.drop_thermal;
@@ -1084,9 +1117,10 @@ class Dsv41PagedKvManager {
 
   double ElapsedSeconds() const noexcept { return std::chrono::duration<double>(Clock::now() - start_time_).count(); }
 
+  // The last reading of the background sampler: one atomic load, no sysfs access on this thread.
   double ReadThermal() {
     ++thermal_reads_;
-    return thermal_.ReadCelsius();
+    return thermal_.CachedCelsius();
   }
 
   static uint64_t LocalDayId() noexcept {
@@ -1139,6 +1173,7 @@ class Dsv41PagedKvManager {
     if (!kv_pool_->FinalizeShrinkTailSegment(*ret)) return false;
     storage_.FreeSegment(*ret);
     pressure_.Invalidate();
+    NotePoolBytes();
     last_shrink_s_ = ElapsedSeconds();
     last_high_usage_s_ = last_shrink_s_;
     return true;
@@ -1215,6 +1250,10 @@ class Dsv41PagedKvManager {
       const BlockDigest blk_h = ComputePrefixBlockHash(tenant, parent_hash, blk, img_d);
       const PageKey key{tenant, blk_h, img_d};
       if (!spill_store_->HasPage(key)) break;
+      // ReloadColdPage evicts cold pages of other conversations at once. While headroom permits, grow a
+      // segment first. The cold pages already matched or reloaded for this prompt do not count as available.
+      const uint32_t reload_matched = uint32_t(plan.cold_matched_pages + (b - plan.matched_nodes.size()));
+      if (NeedsLowWaterExpand(1, reload_matched)) EnsurePagesOrExpand(1, reload_matched);
       if (!spill_store_->TryReloadPage(key, page_buf.data(), page_buf.size())) break;
       int32_t pid = kInvalidPageId;
       bool already = false;
@@ -1292,6 +1331,8 @@ class Dsv41PagedKvManager {
   double idle_shrink_seconds_ = 45.0;
   double last_high_usage_s_ = 0.0;
   double last_expand_s_ = -1e9;
+  static constexpr double kExpandBackoffSeconds = 5.0;
+  double expand_backoff_until_s_ = -1e9;
   double last_shrink_s_ = -1e9;
   bool pressure_ceiling_ = false;
   uint64_t bypass_nonce_ = 0;
