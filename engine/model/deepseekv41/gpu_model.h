@@ -1573,11 +1573,17 @@ class DeepseekV41GpuModel {
       const int end_comp = (rb.saved_pos + rb.steps) / std::max(1, r);
       if (end_comp > keep_comp) {
         const size_t n_clear = static_cast<size_t>(end_comp - keep_comp);
-        const auto clear = [&](uint8_t* data, size_t bytes) {
-          HIP_OK(hipMemsetAsync(data + size_t(keep_comp) * bytes, 0, n_clear * bytes, stream));
+        const auto clear = [&](uint8_t* data, Dsv41KvPaging pg, size_t bytes) {
+          if (pg.Paged()) {
+            hipLaunchKernelGGL(Dsv41ClearPagedRowsKernel, dim3(static_cast<unsigned>(n_clear)), dim3(256), 0, stream,
+                               data, pg, keep_comp, static_cast<int>(bytes));
+            gpu_detail::CheckLaunch("ClearPagedRows");
+          } else {
+            HIP_OK(hipMemsetAsync(data + size_t(keep_comp) * bytes, 0, n_clear * bytes, stream));
+          }
         };
-        clear(st.compress_kv[s], st.row_bytes.compress_pos_bytes);
-        clear(st.index_k[s], st.row_bytes.indexer_pos_bytes);
+        clear(st.compress_kv[s], st.CompPaging(s), st.row_bytes.compress_pos_bytes);
+        clear(st.index_k[s], st.IndexPaging(s), st.row_bytes.indexer_pos_bytes);
       }
     }
 
@@ -2965,10 +2971,13 @@ class DeepseekV41GpuModel {
 
   // Layer 20 also produces global keys for the rows that have no decoder queries.
   void StoreKeys(const float* src, uint8_t* dst, int rows, int width, bool index, int first,
-                 const int* positions, int ratio, hipStream_t stream) {
+                 const int* positions, int ratio, hipStream_t stream, Dsv41KvPaging pg = {}) {
     if (simulate_act_quant_) {
       hipLaunchKernelGGL(Dsv41StoreFp4Kernel, dim3(rows), dim3(256), 0, stream, src, dst,
-                         rows, width, index, first, positions, ratio);
+                         rows, width, index, first, positions, ratio, pg);
+    } else if (pg.Paged()) {
+      hipLaunchKernelGGL(Dsv41StoreBf16PagedKernel, dim3(rows), dim3(256), 0, stream, src, dst, rows, width, first,
+                         positions, ratio, pg);
     } else {
       auto* bf = reinterpret_cast<uint16_t*>(dst) + (positions ? 0 : size_t(first) * width);
       hipLaunchKernelGGL(Dsv41F32ToBf16CopyKernel, dim3(rows), dim3(256), 0, stream, src, bf,
@@ -3074,7 +3083,7 @@ class DeepseekV41GpuModel {
         hipLaunchKernelGGL(Dsv41RopeAdjacentKernel, dim3(static_cast<unsigned>(n_new_groups)), dim3(128), 0, stream,
                            ws_.comp_latents, ws_.rope_comp_freqs, ws_.d_comp_positions, n_new_groups, 1, HD, RD, 0, 1);
         StoreKeys(ws_.comp_latents, st.compress_kv[shared_kv_src_slot], n_new_groups, HD,
-                  false, first_new_group, positions, ratio, stream);
+                  false, first_new_group, positions, ratio, stream, st.CompPaging(shared_kv_src_slot));
         if (prof_.enabled) prof_.StopGpu(stream, prof_.comp_ms);
       }
     }
@@ -3151,8 +3160,9 @@ class DeepseekV41GpuModel {
                        win_mode, win_k, win_bank_len, comp_k, ws_.attn_idxs, positions, ratio, live_count);
     gpu_detail::CheckLaunch("BuildAttnIdxs");
 
-    const Dsv41KvBank comp_bank(ratio > 0 && compress_len > 0 ? st.compress_kv[shared_kv_src_slot] : nullptr,
-                                st.native);
+    const Dsv41KvBank comp_bank = (ratio > 0 && compress_len > 0)
+        ? Dsv41KvBank(st.compress_kv[shared_kv_src_slot], st.native, st.CompPaging(shared_kv_src_slot))
+        : Dsv41KvBank(nullptr, st.native);
     const bool flash = !exact_mode && HD == 512 && (NH % 16) == 0;
     constexpr int max_split_keys = kDeepseekV41Flash.sliding_window + kDeepseekV41Flash.index_topk;
     const int strip_cap = std::max(1, ws_.attn_strip_rows);
@@ -3219,7 +3229,7 @@ class DeepseekV41GpuModel {
                              n_topk_total, attn_scale, 1, ws_.attn_o, live_count);
         };
         if (seqlen <= 8) launch.template operator()<false, false>();
-        else if (bank.native && bank.data) launch.template operator()<true, false>();
+        else if (bank.native && bank.HasRows()) launch.template operator()<true, false>();
         else launch.template operator()<true, true>();
         gpu_detail::CheckLaunch("Flash32");
       } else if (flash) {
@@ -3310,7 +3320,7 @@ class DeepseekV41GpuModel {
       hipLaunchKernelGGL(Dsv41RopeAdjacentKernel, dim3(static_cast<unsigned>(n_new_groups)), dim3(128), 0, stream,
                          ws_.idx_k_tmp, ws_.rope_comp_freqs, ws_.d_comp_positions, n_new_groups, 1, IHD, RD, 0, 1);
       StoreKeys(ws_.idx_k_tmp, st.index_k[kv_src_slot], n_new_groups, IHD,
-                true, first_new_group, positions, ratio, stream);
+                true, first_new_group, positions, ratio, stream, st.IndexPaging(kv_src_slot));
     }
 
     if (keys_only) {
@@ -3363,7 +3373,7 @@ class DeepseekV41GpuModel {
 
       const auto* queries = ws_.idx_q + static_cast<size_t>(r0) * INH * IHD;
       const auto* weights = ws_.idx_head_w + static_cast<size_t>(r0) * INH;
-      const Dsv41KvBank keys(st.index_k[kv_src_slot], st.native);
+      const Dsv41KvBank keys(st.index_k[kv_src_slot], st.native, st.IndexPaging(kv_src_slot));
       // The PHASE_ATTN partial buffer (280 MiB at T >= 2048) is free after projecting the head weights.
       // Default prefill uses the orthonormal Wht128 INT4 WMMA indexer (32 keys/wave, 68.52 MiB at 1M);
       // CRUCIBLE_EXACT=1 keeps exact FP32 scoring.
@@ -3434,6 +3444,8 @@ class DeepseekV41GpuModel {
         Dsv41DeviceState& st = *s.state;
         sk_kv.dst_base[b] = st.compress_kv[static_cast<size_t>(shared_kv_src_slot)];
         sk_idx.dst_base[b] = st.index_k[static_cast<size_t>(shared_kv_src_slot)];
+        sk_kv.dst_pg[b] = st.CompPaging(shared_kv_src_slot);
+        sk_idx.dst_pg[b] = st.IndexPaging(shared_kv_src_slot);
         cargs.start_pos[b] = start_pos[b];
         cargs.row_off[b] = row_off[b];
         cargs.row_cnt[b] = row_cnt[b];
@@ -3571,7 +3583,7 @@ class DeepseekV41GpuModel {
                                  : 0;
       const int kb = is_cand_src ? std::min(g.candidate_topk_blocks, num_blocks) : 0;
       const Dsv41KvBank keys(slots[static_cast<size_t>(b)].state->index_k[static_cast<size_t>(kv_src_slot)],
-                             simulate_act_quant_);
+                             simulate_act_quant_, slots[static_cast<size_t>(b)].state->IndexPaging(kv_src_slot));
 
       const IdxChunkPlan bplan = PlanIndexerStrides(end_comp, num_blocks, is_cand_src, uses_cand, g.candidate_block_size);
       const int chunk_rows = bplan.chunk_rows;
@@ -3737,6 +3749,9 @@ class DeepseekV41GpuModel {
       aargs.comp_k[b] = ck;
       aargs.comp_data[b] =
           (ratio > 0 && comp_len > 0) ? slots[static_cast<size_t>(b)].state->compress_kv[static_cast<size_t>(shared_kv_src_slot)] : nullptr;
+      aargs.comp_pg[b] = (ratio > 0 && comp_len > 0)
+                             ? slots[static_cast<size_t>(b)].state->CompPaging(shared_kv_src_slot)
+                             : Dsv41KvPaging{};
       max_n_topk = std::max(max_n_topk, aargs.win_k[b] + ck);
     }
 
@@ -3804,7 +3819,7 @@ class DeepseekV41GpuModel {
         hipLaunchKernelGGL(Dsv41BuildAttnIdxsKernel, dim3(static_cast<unsigned>(cnt)), dim3(256), 0, stream, topk_src,
                            std::max(1, g.index_topk), cnt, sp, W, wm, wk, bank_len, ck, ws_.attn_idxs, nullptr, ratio,
                            nullptr);
-        const Dsv41KvBank comp_bank(aargs.comp_data[b], simulate_act_quant_);
+        const Dsv41KvBank comp_bank(aargs.comp_data[b], simulate_act_quant_, aargs.comp_pg[b]);
         const float* q_b = ws_.q + static_cast<size_t>(row_off[b]) * static_cast<size_t>(NH * HD);
         float* o_b = ws_.attn_o + static_cast<size_t>(row_off[b]) * static_cast<size_t>(NH * HD);
         if (flash) {

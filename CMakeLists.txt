@@ -884,6 +884,47 @@ add_custom_command(
 )
 add_custom_target(test_deepseekv41_e2e_synthetic DEPENDS "${TEST_DEEPSEEKV41_E2E_SYNTH_BIN}")
 
+add_hip_tu(test_deepseekv41_unified_kv_gpu_obj tests/deepseekv41/test_deepseekv41_unified_kv_gpu.hip TEST_DSV41_UNIFIED_KV_GPU_OBJ)
+set(TEST_DEEPSEEKV41_UNIFIED_KV_GPU_BIN "${CMAKE_BINARY_DIR}/bin/test_deepseekv41_unified_kv_gpu")
+add_custom_command(
+  OUTPUT "${TEST_DEEPSEEKV41_UNIFIED_KV_GPU_BIN}"
+  COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/bin"
+  COMMAND "${HIPCC}" --offload-arch=${GPU_ARCH} --rocm-path=${ROCM_PATH}
+          "${TEST_DSV41_UNIFIED_KV_GPU_OBJ}"
+          "${DEEPSEEKV41_KERNELS_OBJ}"
+          "${DEEPSEEKV41_VISION_KERNELS_OBJ}"
+          -Wl,--start-group
+          "$<TARGET_FILE:crucible_host>"
+          -Wl,--end-group
+          ${CRUCIBLE_LINK_RPATH} -ldl -pthread
+          -o "${TEST_DEEPSEEKV41_UNIFIED_KV_GPU_BIN}"
+  DEPENDS test_deepseekv41_unified_kv_gpu_obj crucible_deepseekv41_kernels crucible_deepseekv41_vision_kernels crucible_host
+          "${TEST_DSV41_UNIFIED_KV_GPU_OBJ}" "${DEEPSEEKV41_KERNELS_OBJ}" "${DEEPSEEKV41_VISION_KERNELS_OBJ}"
+  COMMENT "LINK ${TEST_DEEPSEEKV41_UNIFIED_KV_GPU_BIN}"
+  COMMAND_EXPAND_LISTS
+)
+add_custom_target(test_deepseekv41_unified_kv_gpu DEPENDS "${TEST_DEEPSEEKV41_UNIFIED_KV_GPU_BIN}")
+
+add_hip_tu(test_deepseekv41_paged_kernels_gpu_obj tests/deepseekv41/test_deepseekv41_paged_kernels_gpu.hip TEST_DSV41_PAGED_KERNELS_GPU_OBJ)
+set(TEST_DEEPSEEKV41_PAGED_KERNELS_GPU_BIN "${CMAKE_BINARY_DIR}/bin/test_deepseekv41_paged_kernels_gpu")
+add_custom_command(
+  OUTPUT "${TEST_DEEPSEEKV41_PAGED_KERNELS_GPU_BIN}"
+  COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/bin"
+  COMMAND "${HIPCC}" --offload-arch=${GPU_ARCH} --rocm-path=${ROCM_PATH}
+          "${TEST_DSV41_PAGED_KERNELS_GPU_OBJ}"
+          "${DEEPSEEKV41_VISION_KERNELS_OBJ}"
+          -Wl,--start-group
+          "$<TARGET_FILE:crucible_host>"
+          -Wl,--end-group
+          ${CRUCIBLE_LINK_RPATH} -ldl -pthread
+          -o "${TEST_DEEPSEEKV41_PAGED_KERNELS_GPU_BIN}"
+  DEPENDS test_deepseekv41_paged_kernels_gpu_obj crucible_deepseekv41_vision_kernels crucible_host
+          "${TEST_DSV41_PAGED_KERNELS_GPU_OBJ}" "${DEEPSEEKV41_VISION_KERNELS_OBJ}"
+  COMMENT "LINK ${TEST_DEEPSEEKV41_PAGED_KERNELS_GPU_BIN}"
+  COMMAND_EXPAND_LISTS
+)
+add_custom_target(test_deepseekv41_paged_kernels_gpu DEPENDS "${TEST_DEEPSEEKV41_PAGED_KERNELS_GPU_BIN}")
+
 add_hip_tu(test_deepseekv41_batched_gpu_obj tests/deepseekv41/test_deepseekv41_batched_gpu.hip TEST_DSV41_BATCHED_GPU_OBJ)
 set(TEST_DEEPSEEKV41_BATCHED_GPU_BIN "${CMAKE_BINARY_DIR}/bin/test_deepseekv41_batched_gpu")
 add_custom_command(
