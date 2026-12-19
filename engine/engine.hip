@@ -351,7 +351,13 @@ class Engine {
     oss << "qwen4-kv-v1|arch=" << kModelArch << "|layers=" << kLayers << "|hidden=" << kHidden
         << "|ckpt=" << checkpoint << "|fp8=" << (m_.native_fp8_bf16 ? 1 : 0)
         << "|exact=" << (NumericsExact() ? 1 : 0) << "|kvl=" << qsa_kv_layout_
-        << "|pool_bf16=" << (qsa_pool_bf16_ ? 1 : 0) << "|abl_req=" << (abl_request_ ? 1 : 0)
+        << "|pool_bf16=" << (qsa_pool_bf16_ ? 1 : 0)
+        << "|gdn_bf16=" << (gdn_state_bf16_ ? 1 : 0)
+        << "|rope_start=" << RopeModeName(rope_.start)
+        << "|rope_forced=" << (rope_.Forced() ? 1 : 0)
+        << "|moe_k=" << moe_routing_.top_k
+        << "|moe_anorm=" << (moe_routing_.alpha_norm ? 1 : 0)
+        << "|abl_req=" << (abl_request_ ? 1 : 0)
         << "|abl_sha=" << abl_sha << "|lora_sha=" << lm_head_lora_.sha256
         << "|vision=" << (vision ? 1 : 0);
     return oss.str();
@@ -371,7 +377,7 @@ class Engine {
 
     paged_kv_slab_ = std::make_unique<QsaUnifiedKvSlab>(
         qsa_kv_layout_, qsa_pool_bf16_, ctx_,
-        [this](int slot, uint8_t* host_buf, bool restore) {
+        [this](int slot, uint8_t* host_buf, bool restore) -> bool {
           SequenceState& s = *sequences_.at(size_t(slot));
           if (restore) {
             HIP_OK(hipMemcpy(const_cast<uint8_t*>(s.FixedSlabBase()), host_buf, s.FixedSlabBytes(),
@@ -379,10 +385,30 @@ class Engine {
             s.gdn_lazy = false;
             s.gdn_bf16 = false;
             s.gdn_bf16_unknown = false;
+            return true;
           } else {
-            MaterializeGdn(s);
+            // Never snapshot GDN state while speculative replay rows remain unfolded in gpend.
+            const auto rf = s.retained.Fields();
+            if (rf[0] != rf[1]) return false;
+            // Materialize lazy scale into FP32 without invoking MaterializeGdn()'s lossy FP32->BF16 pack
+            // (which would round live prefill GDN state to BF16 mid-prefill and break 0.000000 nats parity).
+            if (s.gdn_lazy) {
+              std::vector<float*> states;
+              for (const auto& [layer, state] : s.gstate) states.push_back(state);
+              prefill::LaunchGdnMaterialize(states);
+              s.gdn_lazy = false;
+            }
+            const bool was_bf16 = s.gdn_bf16;
             EnsureGdnFp32(s);
             HIP_OK(hipMemcpy(host_buf, s.FixedSlabBase(), s.FixedSlabBytes(), hipMemcpyDeviceToHost));
+            if (was_bf16 && gdn_state_bf16_) {
+              std::vector<float*> states;
+              for (const auto& [layer, state] : s.gstate) states.push_back(state);
+              LaunchGdnStateFp32ToBf16(states);
+              s.gdn_bf16 = true;
+              s.gdn_bf16_unknown = false;
+            }
+            return true;
           }
         });
     paged_kv_ctrl_ = std::make_unique<QsaUnifiedKvController>(*paged_kv_slab_, opts);

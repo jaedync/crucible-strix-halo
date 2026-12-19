@@ -42,7 +42,7 @@ class QsaKvSlabBackend {
   virtual void CopyFromOverflow(int32_t dst_pool_pid, int slot, int count) = 0;
   virtual void ExtractKvPage(int32_t pool_pid, uint8_t* dst_host) = 0;
   virtual void RestoreKvPage(int32_t pool_pid, const uint8_t* src_host) = 0;
-  virtual void SaveRecurrentCheckpoint(int slot, uint8_t* dst_host) = 0;
+  virtual bool SaveRecurrentCheckpoint(int slot, uint8_t* dst_host) = 0;
   virtual void RestoreRecurrentCheckpoint(int slot, const uint8_t* src_host) = 0;
   virtual void Synchronize() = 0;
 };
@@ -120,6 +120,7 @@ class QsaUnifiedKvController {
     size_t prompt_tokens = 0;
     size_t generated_tokens = 0;
     size_t token_count = 0;
+    size_t written_tokens = 0;
     uint32_t spilled_pages = 0;
     uint64_t matched_ckpt_id = 0;
     Clock::time_point opened_at{};
@@ -195,6 +196,8 @@ class QsaUnifiedKvController {
     pressure_.SetProbeHookForTest(std::move(hook));
   }
   void SetIdleShrinkSecondsForTest(double seconds) { idle_shrink_seconds_ = seconds; }
+  size_t CheckpointLruSizeForTest() const noexcept { return ckpt_lru_.size(); }
+  size_t CheckpointStoreSizeForTest() const noexcept { return ckpt_store_.size(); }
 
   bool ShrinkTailSegmentNow(bool allow_spill_cold) { return ExecuteShrinkTailSegment(allow_spill_cold); }
 
@@ -247,7 +250,7 @@ class QsaUnifiedKvController {
 
     const auto counts_pre = kv_pool_->Counts();
     if (cache_control == "auto" && spill_store_ && (counts_pre.free_pages > 0 || counts_pre.cold_cached_pages > 0)) {
-      ReloadSpilledPrefixPages(pool_tenant, prompt_tokens, images);
+      ReloadSpilledPrefixPages(pool_tenant, prompt_tokens, images, max_safe_match_tokens);
     }
 
     size_t matched_tokens = 0;
@@ -289,6 +292,7 @@ class QsaUnifiedKvController {
     entry.cache_control = std::string(cache_control);
     entry.prompt_tokens = prompt_tokens.size();
     entry.token_count = prompt_tokens.size();
+    entry.written_tokens = matched_tokens;
     entry.opened_at = Clock::now();
     entry.matched_ckpt_id = best_ckpt_id;
 
@@ -296,7 +300,7 @@ class QsaUnifiedKvController {
     if (matched_tokens > 0 && best_ckpt_id != 0) {
       const auto it = ckpt_store_.find(best_ckpt_id);
       if (it != ckpt_store_.end()) {
-        slab_.RestoreRecurrentCheckpoint(slot, it->second.data());
+        slab_.RestoreRecurrentCheckpoint(slot, it->second.data.data());
       }
     }
 
@@ -312,7 +316,7 @@ class QsaUnifiedKvController {
     if (!entry.active || entry.matched_ckpt_id == 0) return;
     const auto it = ckpt_store_.find(entry.matched_ckpt_id);
     if (it != ckpt_store_.end()) {
-      slab_.RestoreRecurrentCheckpoint(slot, it->second.data());
+      slab_.RestoreRecurrentCheckpoint(slot, it->second.data.data());
     }
   }
 
@@ -324,8 +328,10 @@ class QsaUnifiedKvController {
   // Canonicalizes completed 64-token blocks after prefill writes finish into private pages (Phase 2B C3).
   void CanonicalizeCompleted(int slot, size_t written_tokens) {
     auto& entry = slots_.at(size_t(slot));
-    if (!entry.active || entry.cache_control != "auto") return;
-    const size_t done_blocks = written_tokens / kKvPageTokens;
+    if (!entry.active) return;
+    entry.written_tokens = std::max(entry.written_tokens, std::min(written_tokens, entry.token_count));
+    if (entry.cache_control != "auto") return;
+    const size_t done_blocks = entry.written_tokens / kKvPageTokens;
     if (done_blocks == 0) return;
     if (kv_pool_->CanonicalizeCompletedBlocks(entry.pool_seq_id, done_blocks) > 0) {
       slab_.BindSlotPages(slot, PageSpan(entry.pool_seq_id), /*attach_overflow=*/true);
@@ -336,11 +342,11 @@ class QsaUnifiedKvController {
   // it to that prefix-tree node so future turns or sibling streams can resume zero-copy.
   void SaveRecurrentCheckpointAt(int slot, size_t token_pos) {
     auto& entry = slots_.at(size_t(slot));
-    if (!entry.active || entry.cache_control == "bypass" || opts_.recurrent_checkpoint_bytes == 0) return;
+    if (!entry.active || entry.cache_control != "auto" || opts_.recurrent_checkpoint_bytes == 0) return;
     if (token_pos < kKvPageTokens || (token_pos % kKvPageTokens) != 0) return;
     const size_t block_idx = (token_pos / kKvPageTokens) - 1;
     std::vector<uint8_t> payload(static_cast<size_t>(opts_.recurrent_checkpoint_bytes));
-    slab_.SaveRecurrentCheckpoint(slot, payload.data());
+    if (!slab_.SaveRecurrentCheckpoint(slot, payload.data())) return;
     const uint64_t cid = ++next_ckpt_id_;
     if (kv_pool_->AttachGdpCheckpoint(entry.pool_seq_id, block_idx, cid, opts_.recurrent_checkpoint_bytes)) {
       StoreCheckpointPayload(cid, std::move(payload));
@@ -367,15 +373,24 @@ class QsaUnifiedKvController {
     const size_t prev_tokens = entry.token_count;
     const uint32_t need = kv_pool_->PagesNeededToAppend(entry.pool_seq_id, committed_tokens.size()).value_or(0);
     if (need > 0) {
+      DrainSpillCompletions();
       if (uint64_t(kv_pool_->AllocatableFreePages()) + uint64_t(kv_pool_->Counts().cold_cached_pages) <
               uint64_t(need) ||
           NeedsLowWaterExpand(need, 0)) {
+        EnsurePagesOrExpand(need, 0);
+      }
+      if (uint64_t(kv_pool_->AllocatableFreePages()) + uint64_t(kv_pool_->Counts().cold_cached_pages) <
+              uint64_t(need) &&
+          spill_store_ && kv_pool_->Counts().spilling_pages > 0) {
+        spill_store_->Flush();
+        DrainSpillCompletions();
         EnsurePagesOrExpand(need, 0);
       }
 
       while (uint64_t(kv_pool_->AllocatableFreePages()) + uint64_t(kv_pool_->Counts().cold_cached_pages) <
              uint64_t(need)) {
         if (!allow_preempt) {
+          pressure_ceiling_ = true;
           out.outcome = QsaCommitOutcome::SingleSessionCeiling;
           return out;
         }
@@ -392,12 +407,14 @@ class QsaUnifiedKvController {
           }
         }
         if (victim_slot < 0) {
+          pressure_ceiling_ = true;
           out.outcome = QsaCommitOutcome::SingleSessionCeiling;
           return out;
         }
         if (victim_slot == slot) {
           if (active_cnt <= 1) {
             // Single active session reached the hard pool ceiling -> clean finish_reason="length" (pool_limit=true).
+            pressure_ceiling_ = true;
             out.outcome = QsaCommitOutcome::SingleSessionCeiling;
             return out;
           }
@@ -412,9 +429,20 @@ class QsaUnifiedKvController {
 
     const int overflow_rows = QsaOverflowRowsToPromote(prev_tokens, committed_tokens.size());
     const bool can_canon = (entry.cache_control == "auto");
-    const auto gr = kv_pool_->AppendTokens(entry.pool_seq_id, committed_tokens, NowClock(), can_canon);
-    ReclaimEvictedCheckpoints();
+    const auto try_append = [&]() {
+      const auto res = kv_pool_->AppendTokens(entry.pool_seq_id, committed_tokens, NowClock(), can_canon);
+      ReclaimEvictedCheckpoints();
+      return res;
+    };
+    GrowResult gr = try_append();
+    if (gr.status != GrowStatus::Ok && spill_store_ && kv_pool_->Counts().spilling_pages > 0) {
+      spill_store_->Flush();
+      DrainSpillCompletions();
+      if (need > 0) EnsurePagesOrExpand(need, 0);
+      gr = try_append();
+    }
     if (gr.status != GrowStatus::Ok) {
+      pressure_ceiling_ = true;
       out.outcome = QsaCommitOutcome::SingleSessionCeiling;
       return out;
     }
@@ -429,6 +457,7 @@ class QsaUnifiedKvController {
     }
 
     entry.token_count += committed_tokens.size();
+    entry.written_tokens = entry.token_count;
     entry.generated_tokens += committed_tokens.size();
     slab_.BindSlotPages(slot, pages_after, /*attach_overflow=*/true);
     return out;
@@ -453,6 +482,7 @@ class QsaUnifiedKvController {
     ReclaimEvictedCheckpoints();
     slab_.BindSlotPages(slot, {}, /*attach_overflow=*/false);
     entry = SlotEntry{};
+    pressure_ceiling_ = false;
     MaybeContractSegments();
   }
 
@@ -470,12 +500,14 @@ class QsaUnifiedKvController {
         for (const auto& item : enqueued) {
           std::vector<uint8_t> buf(static_cast<size_t>(opts_.page_payload_bytes));
           slab_.ExtractKvPage(item.page_id, buf.data());
-          if (ev.evicted_gdp_checkpoint.has_value()) {
-            auto git = ckpt_store_.find(ev.evicted_gdp_checkpoint->checkpoint_id);
+          const auto& ckpt_meta = item.gdp_checkpoint.has_value() ? item.gdp_checkpoint : ev.evicted_gdp_checkpoint;
+          if (ckpt_meta.has_value()) {
+            auto git = ckpt_store_.find(ckpt_meta->checkpoint_id);
             if (git != ckpt_store_.end()) {
               SpillTicket aux_ticket{};
-              if (kv_pool_->TryReserveAuxiliarySpill(git->second.size(), clk, aux_ticket) == SpillDecision::Enqueue) {
-                spill_store_->EnqueueGdpSpill(item.key, git->second, aux_ticket, clk.day_id);
+              if (kv_pool_->TryReserveAuxiliarySpill(git->second.data.size(), clk, aux_ticket) ==
+                  SpillDecision::Enqueue) {
+                spill_store_->EnqueueGdpSpill(item.key, git->second.data, aux_ticket, clk.day_id);
               }
             }
           }
@@ -587,8 +619,10 @@ class QsaUnifiedKvController {
         << R"(,"host_available_bytes":)" << ps.host_available_bytes
         << R"(,"reserve_bytes":)" << opts_.reserve_bytes
         << R"(,"pressure_state":")" << pstate << R"(")"
-        << R"(,"psi_some_avg10":)" << std::setprecision(2) << ps.psi_some_avg10.value_or(0.0)
-        << R"(,"items":[)";
+        << R"(,"psi_some_avg10":)";
+    if (ps.psi_some_avg10.has_value()) out << std::setprecision(2) << *ps.psi_some_avg10;
+    else out << "null";
+    out << R"(,"items":[)";
     for (size_t i = 0; i < segs.size(); ++i) {
       if (i) out << ',';
       const char* st = segs[i].state == SegmentState::Retiring ? "retiring" : "active";
@@ -681,7 +715,7 @@ class QsaUnifiedKvController {
     auto& victim = slots_.at(size_t(victim_slot));
     QsaPausedSlot info{victim_slot, victim.request_id, victim.slot_generation, "kv_pool_lifo"};
     if (victim.cache_control == "auto") {
-      kv_pool_->CanonicalizeCompletedBlocks(victim.pool_seq_id, victim.token_count / kKvPageTokens);
+      kv_pool_->CanonicalizeCompletedBlocks(victim.pool_seq_id, victim.written_tokens / kKvPageTokens);
     }
     kv_pool_->ReleaseSequence(victim.pool_seq_id, /*keep_in_cache=*/victim.cache_control != "bypass");
     kv_pool_->RecordPreemption();
@@ -694,25 +728,36 @@ class QsaUnifiedKvController {
   void StoreCheckpointPayload(uint64_t cid, std::vector<uint8_t> payload) {
     const size_t ckpt_bytes = std::max<size_t>(1, static_cast<size_t>(opts_.recurrent_checkpoint_bytes));
     const size_t cap = std::max<size_t>(4, static_cast<size_t>(opts_.cache_budget_bytes) / ckpt_bytes);
+    if (const auto existing = ckpt_store_.find(cid); existing != ckpt_store_.end()) {
+      ckpt_lru_.erase(existing->second.lru_it);
+      ckpt_store_.erase(existing);
+    }
     while (ckpt_store_.size() >= cap && !ckpt_lru_.empty()) {
       const uint64_t oldest = ckpt_lru_.front();
       ckpt_lru_.pop_front();
       ckpt_store_.erase(oldest);
     }
-    ckpt_store_[cid] = std::move(payload);
     ckpt_lru_.push_back(cid);
+    ckpt_store_.emplace(cid, CkptEntry{std::move(payload), std::prev(ckpt_lru_.end())});
   }
 
   void ReclaimEvictedCheckpoints() {
     const auto evicted = kv_pool_->DrainEvictedGdpCheckpoints();
-    for (const auto& meta : evicted) ckpt_store_.erase(meta.checkpoint_id);
+    for (const auto& meta : evicted) {
+      const auto it = ckpt_store_.find(meta.checkpoint_id);
+      if (it != ckpt_store_.end()) {
+        ckpt_lru_.erase(it->second.lru_it);
+        ckpt_store_.erase(it);
+      }
+    }
   }
 
   size_t FindPrefixCheckpointMatch(const StateTenant& tenant, std::span<const int32_t> tokens,
                                    std::span<const ImageSpanDesc> images, size_t max_safe_match,
                                    uint64_t& out_ckpt_id) const {
     out_ckpt_id = 0;
-    const size_t bound = std::min(tokens.size(), max_safe_match);
+    if (tokens.size() <= 1 || max_safe_match == 0) return 0;
+    const size_t bound = std::min(tokens.size() - 1, max_safe_match);
     const PrefixPlan plan = kv_pool_->PlanPrefix(tenant, tokens, images, bound);
     for (size_t b = plan.matched_nodes.size(); b-- > 0;) {
       const auto meta = kv_pool_->GetNodeGdpCheckpoint(plan.matched_nodes[b]);
@@ -735,9 +780,10 @@ class QsaUnifiedKvController {
   }
 
   void ReloadSpilledPrefixPages(const StateTenant& tenant, std::span<const int32_t> tokens,
-                                std::span<const ImageSpanDesc> imgs) {
-    if (!spill_store_ || tokens.size() < kKvPageTokens) return;
-    const size_t full_blocks = tokens.size() / kKvPageTokens;
+                                std::span<const ImageSpanDesc> imgs, size_t max_safe_match) {
+    if (!spill_store_ || tokens.size() <= kKvPageTokens || max_safe_match < kKvPageTokens) return;
+    const size_t bound = std::min(tokens.size() - 1, max_safe_match);
+    const size_t full_blocks = bound / kKvPageTokens;
     const PrefixPlan plan = kv_pool_->PlanPrefix(tenant, tokens, imgs);
     BlockDigest parent_hash = plan.matched_hashes.empty() ? BlockDigest{} : plan.matched_hashes.back();
     std::vector<uint8_t> page_buf(static_cast<size_t>(opts_.page_payload_bytes));
@@ -862,6 +908,16 @@ class QsaUnifiedKvController {
       for (const auto& item : enqueued) {
         std::vector<uint8_t> buf(static_cast<size_t>(opts_.page_payload_bytes));
         slab_.ExtractKvPage(item.page_id, buf.data());
+        if (item.gdp_checkpoint.has_value()) {
+          auto git = ckpt_store_.find(item.gdp_checkpoint->checkpoint_id);
+          if (git != ckpt_store_.end()) {
+            SpillTicket aux_ticket{};
+            if (kv_pool_->TryReserveAuxiliarySpill(git->second.data.size(), clk, aux_ticket) ==
+                SpillDecision::Enqueue) {
+              spill_store_->EnqueueGdpSpill(item.key, git->second.data, aux_ticket, clk.day_id);
+            }
+          }
+        }
         spill_store_->EnqueueSpill(item.page_id, item.key, std::move(buf), clk.day_id);
       }
     }
@@ -965,11 +1021,16 @@ class QsaUnifiedKvController {
   nemochonk::HostPressureReader pressure_;
   std::vector<SlotEntry> slots_;
 
+  struct CkptEntry {
+    std::vector<uint8_t> data;
+    std::list<uint64_t>::iterator lru_it;
+  };
+
   uint64_t seq_nonce_ = 0;
   uint64_t admit_seq_ = 0;
   uint64_t bypass_nonce_ = 0;
   uint64_t next_ckpt_id_ = 0;
-  std::unordered_map<uint64_t, std::vector<uint8_t>> ckpt_store_;
+  std::unordered_map<uint64_t, CkptEntry> ckpt_store_;
   std::list<uint64_t> ckpt_lru_;
 };
 

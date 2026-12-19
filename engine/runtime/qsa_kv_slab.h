@@ -108,7 +108,7 @@ __global__ void __launch_bounds__(256) QsaSerializeKvPageKernel(
 
 class QsaUnifiedKvSlab final : public QsaKvSlabBackend {
  public:
-  using RecurrentHook = std::function<void(int slot, uint8_t* host_buf, bool restore)>;
+  using RecurrentHook = std::function<bool(int slot, uint8_t* host_buf, bool restore)>;
 
   QsaUnifiedKvSlab(int kv_layout, bool pool_bf16, int max_context, RecurrentHook recurrent_hook)
       : kv_layout_(kv_layout),
@@ -149,6 +149,7 @@ class QsaUnifiedKvSlab final : public QsaKvSlabBackend {
     for (int s = 0; s < max_slots_; ++s) {
       HIP_OK(hipMalloc(&dev_slot_page_ids_[s], size_t(max_logical_pages_) * sizeof(int32_t)));
       HIP_OK(hipMemset(dev_slot_page_ids_[s], 0, size_t(max_logical_pages_) * sizeof(int32_t)));
+      host_slot_pages_[size_t(s)].reserve(max_logical_pages_);
     }
 
     // Dedicated private overflow segment in slot kQsaOverflowSegId (256): never moves or bloats pool segments.
@@ -198,15 +199,16 @@ class QsaUnifiedKvSlab final : public QsaKvSlabBackend {
     if (slot < 0 || slot >= max_slots_) throw std::out_of_range("QsaUnifiedKvSlab slot out of range");
     const size_t count = pool_page_ids.size() + (attach_overflow ? 1u : 0u);
     if (count > max_logical_pages_) throw std::runtime_error("QsaUnifiedKvSlab page table exceeds max context");
-    host_tmp_pages_.resize(count);
+    auto& host_pages = host_slot_pages_[size_t(slot)];
+    host_pages.resize(count);
     for (size_t i = 0; i < pool_page_ids.size(); ++i) {
-      host_tmp_pages_[i] = EncodeGpuPageId(pool_page_ids[i]);
+      host_pages[i] = EncodeGpuPageId(pool_page_ids[i]);
     }
     if (attach_overflow) {
-      host_tmp_pages_[pool_page_ids.size()] = OverflowGpuPageId(slot);
+      host_pages[pool_page_ids.size()] = OverflowGpuPageId(slot);
     }
     if (count > 0) {
-      HIP_OK(hipMemcpyAsync(dev_slot_page_ids_[slot], host_tmp_pages_.data(), count * sizeof(int32_t),
+      HIP_OK(hipMemcpyAsync(dev_slot_page_ids_[slot], host_pages.data(), count * sizeof(int32_t),
                             hipMemcpyHostToDevice, 0));
     }
   }
@@ -243,12 +245,12 @@ class QsaUnifiedKvSlab final : public QsaKvSlabBackend {
     HIP_OK(hipGetLastError());
   }
 
-  void SaveRecurrentCheckpoint(int slot, uint8_t* dst_host) override {
-    if (recurrent_hook_) recurrent_hook_(slot, dst_host, /*restore=*/false);
+  bool SaveRecurrentCheckpoint(int slot, uint8_t* dst_host) override {
+    return recurrent_hook_ ? recurrent_hook_(slot, dst_host, /*restore=*/false) : true;
   }
 
   void RestoreRecurrentCheckpoint(int slot, const uint8_t* src_host) override {
-    if (recurrent_hook_) recurrent_hook_(slot, const_cast<uint8_t*>(src_host), /*restore=*/true);
+    if (recurrent_hook_) (void)recurrent_hook_(slot, const_cast<uint8_t*>(src_host), /*restore=*/true);
   }
 
   void Synchronize() override { HIP_OK(hipStreamSynchronize(0)); }
@@ -357,7 +359,7 @@ class QsaUnifiedKvSlab final : public QsaKvSlabBackend {
   std::array<QsaPagedLayerSegs, kQsaTrunkLayers> host_layer_segs_{};
   std::array<QsaPagedLayerSegs*, kQsaTrunkLayers> dev_layer_segs_{};
   std::array<int32_t*, kMaxStreams> dev_slot_page_ids_{};
-  std::vector<int32_t> host_tmp_pages_;
+  std::array<std::vector<int32_t>, kMaxStreams> host_slot_pages_{};
 };
 
 }  // namespace crucible

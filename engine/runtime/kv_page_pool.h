@@ -387,6 +387,7 @@ struct CowCopyDesc {
 struct EnqueuedSpillDesc {
   int32_t page_id = kInvalidPageId;
   PageKey key{};
+  std::optional<GdpCheckpointMeta> gdp_checkpoint;
 
   bool operator==(const EnqueuedSpillDesc&) const = default;
 };
@@ -1261,7 +1262,7 @@ class KvPagePool {
       --seg.pages_cold;
       ++seg.pages_spilling;
       spilling_.emplace(page_id, SpillingEntry{key, ticket});
-      enqueued_spills_.push_back(EnqueuedSpillDesc{page_id, key});
+      enqueued_spills_.push_back(EnqueuedSpillDesc{page_id, key, out.evicted_gdp_checkpoint});
       ++stats_.spills_enqueued;
     } else {
       TransitionColdToFree(page_id);
@@ -1640,7 +1641,7 @@ class KvPagePool {
 
     RemoveFromEvictionList(node_id);
     const PageKey key = node.key;
-    (void)DetachColdLeafNode(node_id);
+    const auto evicted_ckpt = DetachColdLeafNode(node_id);
     page.tree_node = kInvalidTreeNode;
     page.partial_len = 0;
     ++stats_.cold_evictions;
@@ -1658,7 +1659,7 @@ class KvPagePool {
         --seg.pages_cold;
         ++seg.pages_spilling;
         spilling_.emplace(page_id, SpillingEntry{key, ticket});
-        enqueued_spills_.push_back(EnqueuedSpillDesc{page_id, key});
+        enqueued_spills_.push_back(EnqueuedSpillDesc{page_id, key, evicted_ckpt});
         ++stats_.spills_enqueued;
         return;
       }

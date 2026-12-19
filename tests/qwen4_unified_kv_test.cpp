@@ -117,10 +117,15 @@ class MockQsaKvSlab final : public QsaKvSlabBackend {
     ++restore_calls;
   }
 
-  void SaveRecurrentCheckpoint(int slot, uint8_t* dst_host) override {
+  bool SaveRecurrentCheckpoint(int slot, uint8_t* dst_host) override {
+    if (refuse_next_save_gdn_) {
+      refuse_next_save_gdn_ = false;
+      return false;
+    }
     const auto& g = slot_gdn_.at(size_t(slot));
     std::memcpy(dst_host, g.data(), gdn_bytes_);
     ++save_gdn_calls;
+    return true;
   }
 
   void RestoreRecurrentCheckpoint(int slot, const uint8_t* src_host) override {
@@ -152,6 +157,7 @@ class MockQsaKvSlab final : public QsaKvSlabBackend {
   const std::vector<int32_t>& BoundPages(int slot) const { return slot_bound_pages_.at(size_t(slot)); }
 
   bool fail_next_alloc_ = false;
+  bool refuse_next_save_gdn_ = false;
   bool synced_since_last_copy_ = true;
   int alloc_calls = 0, free_calls = 0, bind_calls = 0, copy_calls = 0, overflow_promote_calls = 0;
   int extract_calls = 0, restore_calls = 0, save_gdn_calls = 0, restore_gdn_calls = 0, sync_calls = 0;
@@ -401,9 +407,11 @@ void TestThermalSafeSsdSpillAndReload() {
     CHECK(ctrl.Pool().Counts().cold_cached_pages == 0);
     CHECK(ctrl.Pool().Stats().spills_completed == 2);
 
-    // Reopen same prompt -> reloads both pages + GDN checkpoint from SSD with SHA-256 verification!
+    // Reopen continuation (128 cached + 1 new token) -> reloads both pages + GDN checkpoint from SSD!
+    auto prompt_ext = prompt;
+    prompt_ext.push_back(9999);
     slab.StampGdn(0, 0x00);
-    auto o2 = ctrl.OpenRequest(2, 0, 2, kLocalTenant, prompt, {}, "auto");
+    auto o2 = ctrl.OpenRequest(2, 0, 2, kLocalTenant, prompt_ext, {}, "auto");
     CHECK(o2.ok && o2.matched_tokens == 128);
     const auto reloaded = ctrl.SlotPages(0);
     CHECK(slab.ReadPage(reloaded[0]) == saved_p0);
@@ -652,6 +660,508 @@ void TestBatchSessionAndCommandLoopUnifiedKv() {
   std::printf("PASS TestBatchSessionAndCommandLoopUnifiedKv\n");
 }
 
+// 8. C1 regression: mid-prefill LIFO pause MUST NOT canonicalize unwritten or half-prefilled GPU pages.
+void TestC1MidPrefillLifoPauseNeverCanonicalizesUnwrittenPages() {
+  constexpr size_t kPageBytes = 64 * 128;
+  constexpr size_t kGdnBytes = 256;
+  MockQsaKvSlab slab(kPageBytes, kGdnBytes, 4);
+  QsaKvPoolOptions opts;
+  opts.max_slots = 4;
+  opts.pages_per_segment = 4;
+  opts.min_segments = 1;
+  opts.max_segments = 1;
+  opts.page_payload_bytes = kPageBytes;
+  opts.page_budget_bytes = kPageBytes;
+  opts.recurrent_checkpoint_bytes = kGdnBytes;
+  opts.cache_budget_bytes = 16 * kGdnBytes;
+  QsaUnifiedKvController ctrl(slab, opts);
+
+  const auto p1 = MakeTokens(1, 128);
+  const auto p2 = MakeTokens(500, 128);
+  CHECK(ctrl.OpenRequest(1, 0, 1, kLocalTenant, p1, {}, "auto").ok);
+  ctrl.CanonicalizeCompleted(0, 128);
+  ctrl.SaveRecurrentCheckpointAt(0, 128);
+
+  // Open req 2 (2 pages) and prefill ONLY the first 64 tokens (page 1 remains unwritten!).
+  CHECK(ctrl.OpenRequest(2, 1, 2, kLocalTenant, p2, {}, "auto").ok);
+  const auto p2_pages = ctrl.SlotPages(1);
+  slab.StampPage(p2_pages[0], 0x33);
+  slab.StampGdn(1, 0x44);
+  ctrl.CanonicalizeCompleted(1, 64);
+  ctrl.SaveRecurrentCheckpointAt(1, 64);
+
+  // Req 1 grows by 1 token -> LIFO pauses req 2. Only block 0 (64 tokens) may stay cold; block 1 MUST go Free!
+  const auto cr = ctrl.CommitDecodeTokens(0, MakeTokens(200, 1));
+  CHECK(cr.outcome == QsaCommitOutcome::Ok);
+  CHECK(cr.paused_slots.size() == 1 && cr.paused_slots[0].request_id == 2);
+  // Active: 3 pages for req 1. Remaining 1 page holds req 2's written block 0 (cold); unwritten block 1 was freed!
+  CHECK(ctrl.Pool().Counts().active_unique_pages == 3);
+  CHECK(ctrl.Pool().Counts().cold_cached_pages == 1);
+  CHECK(ctrl.Pool().Counts().free_pages == 0);
+
+  // Release req 1 without caching and reopen a 129-token prompt with p2's prefix -> MUST match 64, NEVER 128!
+  ctrl.ReleaseSlot(0, 129, /*keep_in_cache=*/false);
+  auto p2_ext = p2;
+  p2_ext.push_back(9001);
+  auto re = ctrl.OpenRequest(3, 0, 3, kLocalTenant, p2_ext, {}, "auto");
+  CHECK(re.ok && re.matched_tokens == 64);
+  ctrl.ReleaseSlot(0, 64, /*keep_in_cache=*/false);
+
+  // Also test pause at written_tokens == 0: ALL unwritten pages return directly to Free!
+  CHECK(ctrl.OpenRequest(4, 0, 4, kLocalTenant, p1, {}, "auto").ok);
+  ctrl.CanonicalizeCompleted(0, 128);
+  const auto p3 = MakeTokens(1500, 128);
+  CHECK(ctrl.OpenRequest(5, 1, 5, kLocalTenant, p3, {}, "auto").ok);  // written_tokens == 0!
+  const auto cr2 = ctrl.CommitDecodeTokens(0, MakeTokens(201, 1));
+  CHECK(cr2.outcome == QsaCommitOutcome::Ok && cr2.paused_slots.size() == 1);
+  // Neither unwritten block of req 5 may enter cold cache -> 3 active + 1 free + 0 cold!
+  CHECK(ctrl.Pool().Counts().active_unique_pages == 3);
+  CHECK(ctrl.Pool().Counts().cold_cached_pages == 0);
+  CHECK(ctrl.Pool().Counts().free_pages == 1);
+  ctrl.ReleaseSlot(0, 129, /*keep_in_cache=*/false);
+  std::printf("PASS TestC1MidPrefillLifoPauseNeverCanonicalizesUnwrittenPages\n");
+}
+
+// 9. C2 regression: exact 64-token-multiple prompt repeat MUST leave at least 1 token for Prefill (R > 0).
+void TestC2ExactMultiplePromptMatchNeverCrashesPrefill() {
+  struct PooledMockEngine : MockEngine {
+    void RestorePagedPrefixState(int slot, std::span<const int> prefix) {
+      histories[slot].assign(prefix.begin(), prefix.end());
+    }
+  };
+  constexpr size_t kPageBytes = 64 * 128;
+  constexpr size_t kGdnBytes = 256;
+  MockQsaKvSlab slab(kPageBytes, kGdnBytes, 2);
+  QsaKvPoolOptions opts;
+  opts.max_slots = 2;
+  opts.pages_per_segment = 8;
+  opts.min_segments = 1;
+  opts.max_segments = 1;
+  opts.page_payload_bytes = kPageBytes;
+  opts.page_budget_bytes = kPageBytes;
+  opts.recurrent_checkpoint_bytes = kGdnBytes;
+  opts.cache_budget_bytes = 16 * kGdnBytes;
+  QsaUnifiedKvController ctrl(slab, opts);
+
+  PooledMockEngine engine;
+  engine.context = 512;
+  engine.prefill_rows = 64;
+  BatchSession<PooledMockEngine> session(engine, 2);
+  session.SetUnifiedKvPool(&ctrl);
+
+  ServeRequest req;
+  req.ids = MakeTokens(100, 128);  // Exact 2 * 64 tokens.
+  req.max_tokens = 8;
+  req.spec = 0;
+  req.stop_ids = {248044};
+
+  auto open1 = session.Open(1, req, /*deferred=*/true);
+  CHECK(open1.size() == 1 && open1[0].cached_tokens == 0);
+  CHECK(session.Prefill(1).empty());          // First 64 tokens -> saves checkpoint at 64.
+  auto first1 = session.Prefill(1);           // Second 64 tokens -> saves checkpoint at 128 + emits token!
+  CHECK(!first1.empty() && first1[0].token.has_value());
+  session.Close(1);
+
+  // Reopen the EXACT SAME 128-token prompt -> MUST clamp match to 64 so 64 tokens remain to prefill!
+  auto open2 = session.Open(2, req, /*deferred=*/true);
+  CHECK(open2.size() == 1 && open2[0].cached_tokens == 64);
+  auto first2 = session.Prefill(2);
+  CHECK(!first2.empty() && first2[0].token.has_value());
+  CHECK(*first2[0].token == *first1[0].token);
+  session.Close(2);
+
+  // Reopen an exact 64-token prompt whose 64-token prefix is cached -> MUST clamp match to 0 (prefill all 64)!
+  ServeRequest req64 = req;
+  req64.ids = MakeTokens(100, 64);
+  auto open3 = session.Open(3, req64, /*deferred=*/true);
+  CHECK(open3.size() == 1 && open3[0].cached_tokens == 0);
+  auto first3 = session.Prefill(3);
+  CHECK(!first3.empty() && first3[0].token.has_value());
+  session.Close(3);
+  std::printf("PASS TestC2ExactMultiplePromptMatchNeverCrashesPrefill\n");
+}
+
+// 10. C3 regression: speculative decode with replay > 0 (unfolded gpend) MUST skip SaveRecurrentCheckpointAt,
+//     and slab returning false on SaveRecurrentCheckpoint MUST NOT attach a checkpoint.
+void TestC3SpeculativeReplaySkipsRecurrentCheckpointSave() {
+  struct PooledMockEngine : MockEngine {
+    void RestorePagedPrefixState(int slot, std::span<const int> prefix) {
+      histories[slot].assign(prefix.begin(), prefix.end());
+    }
+  };
+  constexpr size_t kPageBytes = 64 * 128;
+  constexpr size_t kGdnBytes = 256;
+  MockQsaKvSlab slab(kPageBytes, kGdnBytes, 2);
+  QsaKvPoolOptions opts;
+  opts.max_slots = 2;
+  opts.pages_per_segment = 8;
+  opts.min_segments = 1;
+  opts.max_segments = 1;
+  opts.page_payload_bytes = kPageBytes;
+  opts.page_budget_bytes = kPageBytes;
+  opts.recurrent_checkpoint_bytes = kGdnBytes;
+  opts.cache_budget_bytes = 16 * kGdnBytes;
+  QsaUnifiedKvController ctrl(slab, opts);
+
+  PooledMockEngine engine;
+  engine.context = 512;
+  engine.prefill_rows = 64;
+  int fake_replay = 2;
+  BatchSpecHooks hooks;
+  hooks.check = [](const ServeRequest&) { return std::string{}; };
+  hooks.open = [](uint64_t, int, const ServeRequest&, size_t) {};
+  hooks.chunk = [](uint64_t, size_t, int, bool) {};
+  hooks.first = [](uint64_t, int) {};
+  hooks.step = [](uint64_t, int, size_t, uint64_t) -> std::vector<int> { return {701, 702}; };  // 2 tokens -> lands on 64!
+  hooks.counts = [](uint64_t) { return BatchDraftCounts{1, 1, 1}; };
+  hooks.replay = [&](uint64_t) -> int { return fake_replay; };
+  hooks.close = [](uint64_t) {};
+
+  BatchSession<PooledMockEngine> session(engine, 2);
+  session.SetSpecHooks(hooks);
+  session.SetUnifiedKvPool(&ctrl);
+
+  ServeRequest req;
+  req.ids = MakeTokens(10, 62);  // 62 tokens; 2 accepted tokens in SpecStep land right on 64!
+  req.max_tokens = 16;
+  req.spec = 1;
+  req.stop_ids = {248044};
+
+  auto open1 = session.Open(1, req, /*deferred=*/false);
+  CHECK(!open1.empty());
+  CHECK(slab.save_gdn_calls == 0);
+
+  // SpecStep lands on token 64 with replay == 2 -> MUST skip SaveRecurrentCheckpointAt!
+  fake_replay = 2;
+  auto ev1 = session.SpecStep(1);
+  CHECK(!ev1.empty());
+  CHECK(ctrl.SlotTokenCount(0) == 64);
+  CHECK(slab.save_gdn_calls == 0);
+  session.Close(1);
+
+  // Now test replay == 0 -> SaveRecurrentCheckpointAt succeeds on 64-token boundary!
+  fake_replay = 0;
+  auto open2 = session.Open(2, req, /*deferred=*/false);
+  CHECK(!open2.empty());
+  auto ev2 = session.SpecStep(2);
+  CHECK(!ev2.empty());
+  CHECK(ctrl.SlotTokenCount(0) == 64);
+  CHECK(slab.save_gdn_calls == 1);
+  session.Close(2);
+
+  // Defense-in-depth: slab returning false on SaveRecurrentCheckpoint MUST NOT attach a checkpoint!
+  const auto p3 = MakeTokens(800, 64);
+  CHECK(ctrl.OpenRequest(3, 0, 3, kLocalTenant, p3, {}, "auto").ok);
+  ctrl.CanonicalizeCompleted(0, 64);
+  slab.refuse_next_save_gdn_ = true;
+  const int before = slab.save_gdn_calls;
+  ctrl.SaveRecurrentCheckpointAt(0, 64);
+  CHECK(slab.save_gdn_calls == before);
+  const auto plan = ctrl.Pool().PlanPrefix(kLocalTenant, p3, {});
+  CHECK(plan.matched_nodes.size() == 1);
+  CHECK(!ctrl.Pool().GetNodeGdpCheckpoint(plan.matched_nodes[0]).has_value());
+  ctrl.ReleaseSlot(0, 64, /*keep_in_cache=*/false);
+  std::printf("PASS TestC3SpeculativeReplaySkipsRecurrentCheckpointSave\n");
+}
+
+// 11. C4 regression: BatchSession::Step where spec_.commit LIFO-pauses a peer in BOTH [A, B] and [B, A] orders.
+void TestC4StepSpecCommitLifoPauseBothOrders() {
+  struct PooledMockEngine : MockEngine {
+    void RestorePagedPrefixState(int slot, std::span<const int> prefix) {
+      histories[slot].assign(prefix.begin(), prefix.end());
+    }
+  };
+  for (bool reverse_order : {false, true}) {
+    constexpr size_t kPageBytes = 64 * 128;
+    constexpr size_t kGdnBytes = 256;
+    MockQsaKvSlab slab(kPageBytes, kGdnBytes, 2);
+    QsaKvPoolOptions opts;
+    opts.max_slots = 2;
+    opts.pages_per_segment = 4;  // Tight 4-page pool: A=2 pages (128), B=2 pages (128) -> full!
+    opts.min_segments = 1;
+    opts.max_segments = 1;
+    opts.page_payload_bytes = kPageBytes;
+    opts.page_budget_bytes = kPageBytes;
+    opts.recurrent_checkpoint_bytes = kGdnBytes;
+    opts.cache_budget_bytes = 16 * kGdnBytes;
+    QsaUnifiedKvController ctrl(slab, opts);
+
+    PooledMockEngine engine;
+    engine.context = 512;
+    engine.prefill_rows = 64;
+    BatchSpecHooks hooks;
+    hooks.check = [](const ServeRequest&) { return std::string{}; };
+    hooks.open = [](uint64_t, int, const ServeRequest&, size_t) {};
+    hooks.chunk = [](uint64_t, size_t, int, bool) {};
+    hooks.first = [](uint64_t, int) {};
+    hooks.commit = [](uint64_t, int last) -> std::optional<int> { return (last + 1) % 1000; };
+    hooks.packed = [](const std::vector<uint64_t>&, const std::vector<int>&, const std::vector<int>&) {};
+    hooks.counts = [](uint64_t) { return BatchDraftCounts{}; };
+    hooks.replay = [](uint64_t) -> int { return 0; };
+    hooks.close = [](uint64_t) {};
+
+    BatchSession<PooledMockEngine> session(engine, 2);
+    session.SetSpecHooks(hooks);
+    session.SetUnifiedKvPool(&ctrl);
+
+    ServeRequest reqA;
+    reqA.ids = MakeTokens(10, 128);
+    reqA.max_tokens = 16;
+    reqA.spec = 1;
+    reqA.stop_ids = {248044};
+    CHECK(!session.Open(1, reqA, /*deferred=*/false).empty());
+
+    ServeRequest reqB;
+    reqB.ids = MakeTokens(1000, 128);
+    reqB.max_tokens = 16;
+    reqB.spec = 0;
+    reqB.stop_ids = {248044};
+    CHECK(!session.Open(2, reqB, /*deferred=*/false).empty());
+
+    // Step in [A, B] or [B, A] order: A's spec_.commit crosses 128 -> 129, LIFO-pausing B!
+    const std::vector<uint64_t> step_ids = reverse_order ? std::vector<uint64_t>{2, 1} : std::vector<uint64_t>{1, 2};
+    const auto ev = session.Step(step_ids);
+    bool saw_paused_b = false;
+    bool saw_token_a = false;
+    for (const auto& e : ev) {
+      if (e.request_id == 2 && e.paused) saw_paused_b = true;
+      if (e.request_id == 1 && e.token.has_value()) saw_token_a = true;
+    }
+    CHECK(saw_paused_b && saw_token_a);
+    CHECK(!session.Poisoned());
+    CHECK(session.Active() == 1);
+    session.Close(1);
+  }
+  std::printf("PASS TestC4StepSpecCommitLifoPauseBothOrders\n");
+}
+
+// 12. H1 & H2 regressions: CommitDecodeTokens drains in-flight SSD spills before ceiling/preemption,
+//     and ExecuteShrinkTailSegment(allow_spill_cold=true) spills attached GDN checkpoints so reload hits!
+void TestH1H2CommitDrainsSpillingPagesAndIdleShrinkSpillsGdp() {
+  namespace fs = std::filesystem;
+  const fs::path tmp_dir = fs::temp_directory_path() / ("qwen4_kv_h1h2_test_" + std::to_string(::getpid()));
+  fs::remove_all(tmp_dir);
+  fs::create_directories(tmp_dir);
+  ::chmod(tmp_dir.c_str(), 0700);
+
+  constexpr size_t kPageBytes = 64 * 128;
+  constexpr size_t kGdnBytes = 256;
+
+  // H1: in-flight spilling page is flushed & reclaimed by CommitDecodeTokens instead of hitting SingleSessionCeiling.
+  {
+    MockQsaKvSlab slab(kPageBytes, kGdnBytes, 2);
+    QsaKvPoolOptions opts;
+    opts.max_slots = 2;
+    opts.pages_per_segment = 2;  // 2 pages total!
+    opts.min_segments = 1;
+    opts.max_segments = 1;
+    opts.page_payload_bytes = kPageBytes;
+    opts.page_budget_bytes = kPageBytes;
+    opts.recurrent_checkpoint_bytes = kGdnBytes;
+    opts.cache_budget_bytes = 16 * kGdnBytes;
+    opts.state_dir = (tmp_dir / "h1").string();
+    fs::create_directories(opts.state_dir);
+    ::chmod(opts.state_dir.c_str(), 0700);
+    opts.state_disk_gib = 1;
+    opts.state_disk_write_gib_per_day = 10;
+    opts.state_disk_write_delay_ms = 30;
+    opts.runtime_identity_key = "qwen4_h1_test";
+
+    QsaUnifiedKvController ctrl(slab, opts);
+    ctrl.SetNvmeTempOverrideForTest(45.0);
+    // Create 1 cold page and start async spill (still in-flight for 30ms!).
+    CHECK(ctrl.OpenRequest(1, 0, 1, kLocalTenant, MakeTokens(1, 64), {}, "auto").ok);
+    ctrl.CanonicalizeCompleted(0, 64);
+    ctrl.ReleaseSlot(0, 64, /*keep_in_cache=*/true);
+    CHECK(ctrl.SpillColdPages(1) == 1);
+    CHECK(ctrl.Pool().Counts().spilling_pages == 1);
+
+    // Open req 2 on the remaining 1 free page (64 tokens) -> 0 free, 0 cold, 1 spilling!
+    CHECK(ctrl.OpenRequest(2, 0, 2, kLocalTenant, MakeTokens(200, 64), {}, "auto").ok);
+    ctrl.CanonicalizeCompleted(0, 64);
+    CHECK(ctrl.Pool().Counts().free_pages == 0);
+    CHECK(ctrl.Pool().Counts().spilling_pages == 1);
+
+    // Decode 1 token crossing page boundary -> MUST flush & drain the spilling page and succeed!
+    const auto cr = ctrl.CommitDecodeTokens(0, MakeTokens(300, 1));
+    CHECK(cr.outcome == QsaCommitOutcome::Ok);
+    CHECK(ctrl.Pool().Counts().spilling_pages == 0);
+    ctrl.ReleaseSlot(0, 65, /*keep_in_cache=*/false);
+  }
+
+  // H2: ExecuteShrinkTailSegment(allow_spill_cold=true) spills BOTH KV pages AND GDN checkpoints!
+  {
+    MockQsaKvSlab slab(kPageBytes, kGdnBytes, 4);
+    QsaKvPoolOptions opts;
+    opts.max_slots = 4;
+    opts.pages_per_segment = 2;
+    opts.min_segments = 1;
+    opts.max_segments = 2;
+    opts.page_payload_bytes = kPageBytes;
+    opts.page_budget_bytes = kPageBytes;
+    opts.recurrent_checkpoint_bytes = kGdnBytes;
+    opts.cache_budget_bytes = 16 * kGdnBytes;
+    opts.reserve_bytes = 1ULL << 30;
+    opts.state_dir = (tmp_dir / "h2").string();
+    fs::create_directories(opts.state_dir);
+    ::chmod(opts.state_dir.c_str(), 0700);
+    opts.state_disk_gib = 1;
+    opts.state_disk_write_gib_per_day = 10;
+    opts.runtime_identity_key = "qwen4_h2_test";
+
+    QsaUnifiedKvController ctrl(slab, opts);
+    ctrl.SetNvmeTempOverrideForTest(45.0);
+    ctrl.SetHostPressureOverrideForTest(nemochonk::HostPressureSample{64ULL << 30, 0.0, true});
+
+    // Req 1 fills segment 0 (pages 0, 1); Req 2 expands to segment 1 (pages 2, 3)!
+    const auto p1 = MakeTokens(1, 128);
+    const auto p2 = MakeTokens(500, 128);
+    CHECK(ctrl.OpenRequest(1, 0, 1, kLocalTenant, p1, {}, "auto").ok);
+    CHECK(ctrl.OpenRequest(2, 1, 2, kLocalTenant, p2, {}, "auto").ok);
+    CHECK(ctrl.Pool().AllocatedSegments() == 2);
+
+    const auto pages2 = ctrl.SlotPages(1);
+    slab.StampPage(pages2[0], 0xA1);
+    slab.StampPage(pages2[1], 0xB2);
+    const auto saved_p0 = slab.ReadPage(pages2[0]);
+    const auto saved_p1 = slab.ReadPage(pages2[1]);
+    slab.StampGdn(1, 0xC3);
+    const auto saved_gdn = slab.ReadGdn(1);
+    ctrl.CanonicalizeCompleted(1, 128);
+    ctrl.SaveRecurrentCheckpointAt(1, 128);
+
+    // Release req 2 to cold cache (in tail segment 1) and release req 1 without caching.
+    ctrl.ReleaseSlot(1, 128, /*keep_in_cache=*/true);
+    ctrl.ReleaseSlot(0, 128, /*keep_in_cache=*/false);
+
+    // Idle shrink tail segment 1 with allow_spill_cold=true -> spills pages2 + GDN checkpoint to SSD!
+    ctrl.ShrinkTailSegmentNow(/*allow_spill_cold=*/true);
+    ctrl.FlushSpills();
+    CHECK(ctrl.Pool().AllocatedSegments() == 1);
+    CHECK(ctrl.Pool().Counts().cold_cached_pages == 0);
+
+    // Reopen p2 + 1 token -> MUST reload BOTH KV pages AND GDN checkpoint spilled during idle shrink!
+    auto p2_ext = p2;
+    p2_ext.push_back(7777);
+    slab.StampGdn(0, 0x00);
+    auto re = ctrl.OpenRequest(3, 0, 3, kLocalTenant, p2_ext, {}, "auto");
+    CHECK(re.ok && re.matched_tokens == 128);
+    const auto rel = ctrl.SlotPages(0);
+    CHECK(slab.ReadPage(rel[0]) == saved_p0);
+    CHECK(slab.ReadPage(rel[1]) == saved_p1);
+    CHECK(slab.ReadGdn(0) == saved_gdn);
+    ctrl.ReleaseSlot(0, 128, /*keep_in_cache=*/false);
+  }
+
+  fs::remove_all(tmp_dir);
+  std::printf("PASS TestH1H2CommitDrainsSpillingPagesAndIdleShrinkSpillsGdp\n");
+}
+
+// 13. H3 regression: BatchSession::Open throwing after kv_pool_->OpenRequest MUST release slot and pages.
+void TestH3OpenThrowRollsBackKvPoolSlot() {
+  struct PooledMockEngine : MockEngine {
+    void RestorePagedPrefixState(int slot, std::span<const int> prefix) {
+      histories[slot].assign(prefix.begin(), prefix.end());
+    }
+  };
+  constexpr size_t kPageBytes = 64 * 128;
+  constexpr size_t kGdnBytes = 256;
+  MockQsaKvSlab slab(kPageBytes, kGdnBytes, 2);
+  QsaKvPoolOptions opts;
+  opts.max_slots = 2;
+  opts.pages_per_segment = 4;
+  opts.min_segments = 1;
+  opts.max_segments = 1;
+  opts.page_payload_bytes = kPageBytes;
+  opts.page_budget_bytes = kPageBytes;
+  opts.recurrent_checkpoint_bytes = kGdnBytes;
+  opts.cache_budget_bytes = 16 * kGdnBytes;
+  QsaUnifiedKvController ctrl(slab, opts);
+
+  PooledMockEngine engine;
+  engine.context = 512;
+  engine.prefill_rows = 64;
+  BatchSpecHooks hooks;
+  hooks.check = [](const ServeRequest&) { return std::string{}; };
+  hooks.open = [](uint64_t, int, const ServeRequest&, size_t) { throw std::runtime_error("injected open failure"); };
+  hooks.chunk = [](uint64_t, size_t, int, bool) {};
+  hooks.first = [](uint64_t, int) {};
+  hooks.step = [](uint64_t, int, size_t, uint64_t) -> std::vector<int> { return {1}; };
+  hooks.close = [](uint64_t) {};
+
+  BatchSession<PooledMockEngine> session(engine, 2);
+  session.SetSpecHooks(hooks);
+  session.SetUnifiedKvPool(&ctrl);
+
+  ServeRequest req;
+  req.ids = MakeTokens(10, 128);
+  req.max_tokens = 8;
+  req.spec = 1;
+
+  bool threw = false;
+  try {
+    (void)session.Open(1, req, /*deferred=*/true);
+  } catch (const std::runtime_error&) {
+    threw = true;
+  }
+  CHECK(threw);
+  CHECK(!ctrl.SlotActive(0));
+  CHECK(ctrl.Pool().Counts().active_unique_pages == 0);
+  CHECK(ctrl.Pool().Counts().free_pages == 4);
+  std::printf("PASS TestH3OpenThrowRollsBackKvPoolSlot\n");
+}
+
+// 14. M2, M3, L1, L3 regressions: refresh skips D2H GDN save, SingleSessionCeiling sets ceiling pressure_state,
+//     ckpt_lru_ stays bounded on evictions, and absent PSI emits null.
+void TestM2M3L1L3RefreshCeilingLruAndNullPsi() {
+  constexpr size_t kPageBytes = 64 * 128;
+  constexpr size_t kGdnBytes = 256;
+  MockQsaKvSlab slab(kPageBytes, kGdnBytes, 2);
+  QsaKvPoolOptions opts;
+  opts.max_slots = 2;
+  opts.pages_per_segment = 2;
+  opts.min_segments = 1;
+  opts.max_segments = 1;
+  opts.page_payload_bytes = kPageBytes;
+  opts.page_budget_bytes = kPageBytes;
+  opts.recurrent_checkpoint_bytes = kGdnBytes;
+  opts.cache_budget_bytes = 64 * kGdnBytes;
+  QsaUnifiedKvController ctrl(slab, opts);
+
+  // L3: absent PSI emits null (not 0.00).
+  ctrl.SetHostPressureOverrideForTest(nemochonk::HostPressureSample{64ULL << 30, std::nullopt, true});
+  CHECK(ctrl.KvPoolStatusJson().find("\"psi_some_avg10\":null") != std::string::npos);
+
+  // M2: cache_control == "refresh" skips synchronous D2H GDN checkpoint copy.
+  CHECK(ctrl.OpenRequest(1, 0, 1, kLocalTenant, MakeTokens(1, 64), {}, "refresh").ok);
+  ctrl.CanonicalizeCompleted(0, 64);
+  ctrl.SaveRecurrentCheckpointAt(0, 64);
+  CHECK(slab.save_gdn_calls == 0);
+  ctrl.ReleaseSlot(0, 64, /*keep_in_cache=*/false);
+
+  // L1: repeatedly creating & evicting checkpoints keeps ckpt_lru_.size() == ckpt_store_.size()!
+  for (int i = 0; i < 12; ++i) {
+    CHECK(ctrl.OpenRequest(uint64_t(10 + i), 0, uint64_t(10 + i), kLocalTenant, MakeTokens(1000 + i * 100, 64), {},
+                           "auto")
+              .ok);
+    ctrl.CanonicalizeCompleted(0, 64);
+    ctrl.SaveRecurrentCheckpointAt(0, 64);
+    ctrl.ReleaseSlot(0, 64, /*keep_in_cache=*/true);
+  }
+  CHECK(ctrl.CheckpointLruSizeForTest() == ctrl.CheckpointStoreSizeForTest());
+  CHECK(ctrl.CheckpointLruSizeForTest() <= 2);
+
+  // M3: SingleSessionCeiling sets pressure_ceiling_ = true -> pressure_state == "ceiling",
+  //     and releasing the slot restores pressure_state to "normal".
+  CHECK(ctrl.OpenRequest(99, 0, 99, kLocalTenant, MakeTokens(5000, 128), {}, "auto").ok);
+  const auto ceil = ctrl.CommitDecodeTokens(0, MakeTokens(6000, 1));
+  CHECK(ceil.outcome == QsaCommitOutcome::SingleSessionCeiling);
+  CHECK(ctrl.KvPoolStatusJson().find("\"pressure_state\":\"ceiling\"") != std::string::npos);
+  ctrl.ReleaseSlot(0, 128, /*keep_in_cache=*/false);
+  CHECK(ctrl.KvPoolStatusJson().find("\"pressure_state\":\"normal\"") != std::string::npos);
+  std::printf("PASS TestM2M3L1L3RefreshCeilingLruAndNullPsi\n");
+}
+
 }  // namespace
 
 int main() {
@@ -662,6 +1172,13 @@ int main() {
   TestLifoPauseSingleSessionCeilingAndOverflowPromotion();
   TestKvPoolStatusJsonSchemaAndSanitization();
   TestBatchSessionAndCommandLoopUnifiedKv();
-  std::printf("ALL qwen4_unified_kv_test PASSED (7/7)\n");
+  TestC1MidPrefillLifoPauseNeverCanonicalizesUnwrittenPages();
+  TestC2ExactMultiplePromptMatchNeverCrashesPrefill();
+  TestC3SpeculativeReplaySkipsRecurrentCheckpointSave();
+  TestC4StepSpecCommitLifoPauseBothOrders();
+  TestH1H2CommitDrainsSpillingPagesAndIdleShrinkSpillsGdp();
+  TestH3OpenThrowRollsBackKvPoolSlot();
+  TestM2M3L1L3RefreshCeilingLruAndNullPsi();
+  std::printf("ALL qwen4_unified_kv_test PASSED (14/14)\n");
   return 0;
 }
