@@ -3,6 +3,7 @@
 #include "pd_loopback.h"
 #include "batch_snapshot_fixture.h"
 #include "batch_mock_engine.h"
+#include "../engine/serve/batch_conversation_cache.h"
 #include "../engine/serve/pd_native.h"
 
 static void TestLayoutAndIdentityMismatch(pd::Receiver& listener, pd::Config config,
@@ -243,6 +244,138 @@ static void TestTransferFenceReleasesRequest() {
   const auto events = session.Prefill(1);
   assert(events.size() == 1 && events[0].error == "USB4 group fenced");
   assert(!events[0].token && !session.Active() && !session.Poisoned());
+}
+
+static void TestCacheBaseLookup(Engine& e, SequenceState& a, SequenceState& b,
+                                pd::Config rx, pd::Config cfg, size_t budget, size_t max_rows,
+                                std::vector<float>& stk, std::vector<float>& carry,
+                                const std::vector<float>& logits) {
+  rx.mtp = false;
+  cfg.mtp = false;
+  constexpr int kPrefillRows = 4096;
+  const size_t head = ConversationStateIO::HeadBytes(a);
+  BatchConversationCache<ConversationSnapshot> cache(budget, {}, 4, 0, false);
+  const auto policy_for = [](const StateTenant& tenant) {
+    ConversationPolicy p;
+    p.prefill_rows = kPrefillRows;
+    p.tenant = tenant;
+    return p;
+  };
+  auto receiver = ListenForTest<pd::Receiver>(
+      rx, b, kPrefillRows, budget * 2, max_rows,
+      [&](std::span<const int> ids, const StateTenant& tenant) {
+        return cache.FindLongestPrefix(ids, policy_for(tenant), kStateBlockRows);
+      });
+  cfg.port = rx.port;
+
+  auto make_snapshot = [&](std::vector<int> ids) {
+    a.hist = std::move(ids);
+    a.retained.Reset();
+    assert(a.retained.Forward(a.hist.size(), 0, a.hist.size()).empty());
+    ConversationResume r;
+    r.length = a.hist.size();
+    r.prompt_only = true;
+    return ConversationStateIO::Save(e, a, r, stk.data(), carry.data());
+  };
+
+  StateTenant tenant_a{};
+  tenant_a[0] = 0x11;
+  StateTenant tenant_b{};
+  tenant_b[0] = 0x22;
+
+  // Save session A's 8192-row shared prefix (2 full KV blocks) into the decoder's prefix cache.
+  std::vector<int> prefix_a(8192);
+  std::iota(prefix_a.begin(), prefix_a.end(), 100);
+  auto snap_a = make_snapshot(prefix_a);
+  const auto frontier_a = CacheFrontier{prefix_a.size(), CacheRetention::Shared, false};
+  assert(cache.Capture(prefix_a, policy_for(tenant_a), frontier_a, snap_a->bytes.size(),
+                       budget, [&] { return std::make_shared<ConversationSnapshot>(*snap_a); }));
+
+  // 1) Interleave a completely unrelated session B so Receiver::base_ becomes B.
+  std::vector<int> prompt_b(8192);
+  std::iota(prompt_b.begin(), prompt_b.end(), 500000);
+  auto snap_b = make_snapshot(prompt_b);
+  ServeRequest req_b;
+  req_b.spec = 0;
+  req_b.sampling.temperature = 0;
+  req_b.ids = prompt_b;
+  req_b.tenant = tenant_a;
+  req_b.pd_ticket = std::string(64, '1');
+  req_b.pd_full_logits = true;
+  assert(receiver->ReserveTicket(req_b.pd_ticket, req_b.ids.size(), false));
+  const auto stats_b = pd::Publish(cfg, req_b, *snap_b, head, kPrefillRows, 48, logits);
+  assert(stats_b.reused_blocks == 0);
+  assert(receiver->Claim(req_b) != nullptr);
+
+  // 2) Send session A's continuation (8320 rows sharing the first 8192 tokens with cached A).
+  // Receiver::base_ is B (0 matching blocks), so it must hit BatchConversationCache and reuse both blocks.
+  std::vector<int> prompt_a2(8320);
+  std::iota(prompt_a2.begin(), prompt_a2.end(), 100);
+  a.g[0] += 1;
+  auto snap_a2 = make_snapshot(prompt_a2);
+  ServeRequest req_a2;
+  req_a2.spec = 0;
+  req_a2.sampling.temperature = 0;
+  req_a2.ids = prompt_a2;
+  req_a2.tenant = tenant_a;
+  req_a2.pd_ticket = std::string(64, '2');
+  req_a2.pd_full_logits = true;
+  assert(receiver->ReserveTicket(req_a2.pd_ticket, req_a2.ids.size(), false));
+  const auto stats_a2 = pd::Publish(cfg, req_a2, *snap_a2, head, kPrefillRows, 48, logits);
+  assert(stats_a2.reused_blocks == 2);
+  assert(stats_a2.wire_bytes < stats_a2.bytes);
+  auto out_a2 = receiver->Claim(req_a2);
+  assert(out_a2 != nullptr);
+  std::vector<StreamRange> all_a2{{0, snap_a2->bytes.size()}};
+  assert(DigestRanges(snap_a2->bytes, all_a2) == DigestRanges(out_a2->snapshot->bytes, all_a2));
+  out_a2.reset();
+
+  // 3) Tenant isolation: identical tokens under tenant_b must NOT reuse tenant_a's cached prefix.
+  ServeRequest req_other = req_a2;
+  req_other.tenant = tenant_b;
+  req_other.pd_ticket = std::string(64, '3');
+  assert(receiver->ReserveTicket(req_other.pd_ticket, req_other.ids.size(), false));
+  const auto stats_other = pd::Publish(cfg, req_other, *snap_a2, head, kPrefillRows, 48, logits);
+  assert(stats_other.reused_blocks == 0);
+  assert(receiver->Claim(req_other) != nullptr);
+
+  // 4) Interleave B again and resend A' to exercise memoized block_hashes_ on the cached snapshot.
+  req_b.pd_ticket = std::string(64, '4');
+  assert(receiver->ReserveTicket(req_b.pd_ticket, req_b.ids.size(), false));
+  pd::Publish(cfg, req_b, *snap_b, head, kPrefillRows, 48, logits);
+  assert(receiver->Claim(req_b) != nullptr);
+
+  req_a2.pd_ticket = std::string(64, '5');
+  assert(receiver->ReserveTicket(req_a2.pd_ticket, req_a2.ids.size(), false));
+  const auto stats_a2_repeat = pd::Publish(cfg, req_a2, *snap_a2, head, kPrefillRows, 48, logits);
+  assert(stats_a2_repeat.reused_blocks == 2);
+  assert(receiver->Claim(req_a2) != nullptr);
+
+  // 5) Multi-threaded concurrent lookup + cache mutation under ASan/UBSan.
+  std::atomic<bool> stop_mutator{false};
+  std::jthread mutator([&] {
+    int iter = 0;
+    while (!stop_mutator.load(std::memory_order_relaxed)) {
+      std::vector<int> churn(4096);
+      std::iota(churn.begin(), churn.end(), 900000 + (iter++ % 16) * 4096);
+      auto s = std::make_shared<ConversationSnapshot>(*snap_a);
+      s->hist = churn;
+      s->resume.length = churn.size();
+      const auto f = CacheFrontier{churn.size(), CacheRetention::Session, false};
+      cache.Capture(churn, policy_for(tenant_a), f, s->bytes.size(), budget, [&] { return s; });
+      (void)cache.Find(prefix_a, policy_for(tenant_a), prefix_a.size(), prefix_a.size(), kPrefillRows);
+    }
+  });
+  for (int i = 0; i < 6; ++i) {
+    ServeRequest req = req_a2;
+    req.pd_ticket = std::string(63, '6') + char('a' + i);
+    assert(receiver->ReserveTicket(req.pd_ticket, req.ids.size(), false));
+    const auto st = pd::Publish(cfg, req, *snap_a2, head, kPrefillRows, 48, logits);
+    assert(st.reused_blocks == 2);
+    assert(receiver->Claim(req) != nullptr);
+  }
+  stop_mutator.store(true, std::memory_order_relaxed);
+  mutator.join();
 }
 
 int main() {
@@ -604,5 +737,6 @@ int main() {
       assert(b.raw.back()==79 && b.pool[0]==80);
     }
   }
-  std::puts("PASS native loopback, updated recurrence, rejected tenant, prompt and duplicate claims");
+  TestCacheBaseLookup(e, a, b, rx, cfg, receive.bytes, receive.rows, stk, carry, logits);
+  std::puts("PASS native loopback, updated recurrence, rejected tenant, prompt, duplicate claims, and cache base lookup");
 }
