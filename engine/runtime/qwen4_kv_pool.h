@@ -161,6 +161,9 @@ class QsaUnifiedKvController {
 
     kv_pool_ = std::make_unique<KvPagePool>(pcfg);
     admission_ = std::make_unique<FifoAdmissionController>(*kv_pool_);
+    NotePoolBytes();
+    // GPU counters refresh on a background thread, never on the decode thread.
+    pressure_.StartGpuSampler();
     slots_.resize(static_cast<size_t>(opts_.max_slots));
 
     if (!opts_.state_dir.empty()) {
@@ -171,6 +174,8 @@ class QsaUnifiedKvController {
       scfg.page_payload_bytes = static_cast<size_t>(opts_.page_payload_bytes);
       scfg.runtime_identity = nemochonk::KvPageSpillStore::ComputeRuntimeIdentity(opts_.runtime_identity_key);
       spill_store_ = std::make_unique<nemochonk::KvPageSpillStore>(std::move(scfg));
+      // The decode path reads the temperature from an atomic; this thread does the sysfs probes.
+      thermal_.StartSampler();
       const PoolClock init_clk = NowClock();
       kv_pool_->RestoreDailyWrittenBytes(init_clk.day_id, spill_store_->ReadDailyLedger(init_clk.day_id));
     }
@@ -189,6 +194,7 @@ class QsaUnifiedKvController {
   nemochonk::KvPageSpillStore* SpillStore() noexcept { return spill_store_.get(); }
 
   void SetNvmeTempOverrideForTest(std::optional<double> temp_c) { thermal_.SetOverride(temp_c); }
+  nemochonk::NvmeThermalReader& ThermalReaderForTest() noexcept { return thermal_; }
   void SetHostPressureOverrideForTest(std::optional<nemochonk::HostPressureSample> sample) {
     pressure_.SetOverrideForTest(sample);
   }
@@ -196,12 +202,14 @@ class QsaUnifiedKvController {
     pressure_.SetProbeHookForTest(std::move(hook));
   }
   void SetIdleShrinkSecondsForTest(double seconds) { idle_shrink_seconds_ = seconds; }
+  void AdvanceTimeForTest(std::chrono::seconds delta) { start_time_ -= delta; }
   size_t CheckpointLruSizeForTest() const noexcept { return ckpt_lru_.size(); }
   size_t CheckpointStoreSizeForTest() const noexcept { return ckpt_store_.size(); }
 
   bool ShrinkTailSegmentNow(bool allow_spill_cold) { return ExecuteShrinkTailSegment(allow_spill_cold); }
 
   void TickMaintenance() {
+    NotePoolBytes();
     DrainSpillCompletions();
     EnqueueProvenWriteThroughs();
     MaybeContractSegments();
@@ -261,6 +269,7 @@ class QsaUnifiedKvController {
     }
 
     PrefixPlan plan = kv_pool_->PlanPrefix(pool_tenant, prompt_tokens, images, matched_tokens);
+    NotePoolBytes();
     if (!kv_pool_->CanAdmitPlan(plan) || NeedsLowWaterExpand(plan.new_pages_needed, plan.cold_matched_pages)) {
       EnsurePagesOrExpand(plan.new_pages_needed, plan.cold_matched_pages);
       plan = kv_pool_->PlanPrefix(pool_tenant, prompt_tokens, images, matched_tokens);
@@ -305,6 +314,9 @@ class QsaUnifiedKvController {
       }
     }
 
+    // Decode commands skip TickMaintenance, so open and commit must restart the idle timer, as in
+    // NemoChonk and GLM; otherwise a busy pool looks idle and shrinks after the next release.
+    TouchHighUsageIfNeeded();
     res.ok = true;
     res.matched_tokens = matched_tokens;
     res.matched_checkpoint_id = best_ckpt_id;
@@ -461,6 +473,7 @@ class QsaUnifiedKvController {
     entry.written_tokens = entry.token_count;
     entry.generated_tokens += committed_tokens.size();
     slab_.BindSlotPages(slot, pages_after, /*attach_overflow=*/true);
+    TouchHighUsageIfNeeded();
     return out;
   }
 
@@ -598,7 +611,9 @@ class QsaUnifiedKvController {
     const double hit_rate = (hits + misses) > 0 ? double(hits) / double(hits + misses) : 0.0;
 
     const bool spill_enabled = (spill_store_ != nullptr);
-    const double nvme_temp = thermal_.ReadCelsius();
+    // Without --state-dir no sampler runs, so report null rather than a nominal 40 C.
+    const double nvme_temp =
+        spill_enabled ? thermal_.CachedCelsius() : std::numeric_limits<double>::quiet_NaN();
     const auto& sb = kv_pool_->GetSpillBudget();
     const auto& sbs = sb.Stats();
     const uint64_t dropped_total = sbs.drop_write_cap + sbs.drop_rate_limited + sbs.drop_queue_full + sbs.drop_thermal;
@@ -737,7 +752,7 @@ class QsaUnifiedKvController {
     ::localtime_r(&wall, &lt);
     const uint64_t day_id = uint64_t(lt.tm_year + 1900) * 10000ULL + uint64_t(lt.tm_mon + 1) * 100ULL +
                             uint64_t(lt.tm_mday);
-    return PoolClock{now_s, day_id, thermal_.ReadCelsius()};
+    return PoolClock{now_s, day_id, thermal_.CachedCelsius()};
   }
 
   std::span<const int32_t> PageSpan(uint64_t seq_id) const {
@@ -829,6 +844,11 @@ class QsaUnifiedKvController {
       const BlockDigest blk_h = ComputePrefixBlockHash(tenant, parent_hash, blk, img_d);
       const PageKey key{tenant, blk_h, img_d};
       if (!spill_store_->HasPage(key)) break;
+      // ReloadColdPage allocates with urgent allocation, which evicts cold pages of other
+      // conversations at once. While headroom permits, grow a segment first. The cold pages already
+      // matched or reloaded for this prompt do not count as available.
+      const uint32_t reload_matched = uint32_t(plan.cold_matched_pages + (b - plan.matched_nodes.size()));
+      if (NeedsLowWaterExpand(1, reload_matched)) EnsurePagesOrExpand(1, reload_matched);
       if (!spill_store_->TryReloadPage(key, page_buf.data(), page_buf.size())) break;
       int32_t pid = kInvalidPageId;
       bool already = false;
@@ -855,18 +875,39 @@ class QsaUnifiedKvController {
       last_high_usage_s_ = ElapsedSeconds();
       return;
     }
-    const uint32_t high_threshold = (segs - 1) * pps * 3 / 4;
+    // Equal to the idle shrink cap (#176): usage above the cap must restart the idle timer.
+    const uint32_t high_threshold = (segs - 1) * pps / 2;
     if (kv_pool_->Counts().active_unique_pages > high_threshold) {
       last_high_usage_s_ = ElapsedSeconds();
     }
   }
 
+  // Pages that a new allocation can use without evicting cold cache. Cold pages count only while a
+  // recent expansion hit the host-RAM reserve or a failed GTT allocation: while headroom permits,
+  // the pool grows a segment rather than evict cached pages of live conversations. The backoff
+  // keeps a pool at the ceiling from re-probing /proc on every page boundary.
+  uint64_t ExpandAvailablePages(uint32_t cold_matched_pages) const noexcept {
+    uint64_t avail = kv_pool_->AllocatableFreePages();
+    if (ElapsedSeconds() < expand_backoff_until_s_) {
+      const uint32_t cold = kv_pool_->Counts().cold_cached_pages;
+      avail += cold >= cold_matched_pages ? cold - cold_matched_pages : 0;
+    }
+    return avail;
+  }
+  void NoteExpandCeiling() noexcept {
+    pressure_ceiling_ = true;
+    expand_backoff_until_s_ = ElapsedSeconds() + kExpandBackoffSeconds;
+  }
+
+  // Records the pool size for the GPU headroom check. No I/O.
+  void NotePoolBytes() {
+    pressure_.NotePoolBytes(uint64_t(kv_pool_->AllocatedSegments()) * kv_pool_->PagesPerSegment() *
+                            opts_.page_payload_bytes);
+  }
+
   bool NeedsLowWaterExpand(uint32_t need_pages, uint32_t cold_matched_pages) const noexcept {
     if (!kv_pool_->CanExpandSegment()) return false;
-    const auto counts = kv_pool_->Counts();
-    const uint32_t evictable_cold =
-        counts.cold_cached_pages >= cold_matched_pages ? counts.cold_cached_pages - cold_matched_pages : 0;
-    const uint64_t avail = uint64_t(kv_pool_->AllocatableFreePages()) + uint64_t(evictable_cold);
+    const uint64_t avail = ExpandAvailablePages(cold_matched_pages);
     const uint32_t low_water = std::max<uint32_t>(1u, kv_pool_->PagesPerSegment() / 4u);
     return avail < uint64_t(need_pages) + uint64_t(low_water);
   }
@@ -880,6 +921,7 @@ class QsaUnifiedKvController {
     if (!kv_pool_->FinalizeShrinkTailSegment(*ret)) return false;
     slab_.FreeKvSegment(*ret);
     pressure_.Invalidate();
+    NotePoolBytes();
     pressure_ceiling_ = false;
     last_shrink_s_ = ElapsedSeconds();
     last_high_usage_s_ = last_shrink_s_;
@@ -893,22 +935,24 @@ class QsaUnifiedKvController {
     const uint64_t seg_bytes = uint64_t(kv_pool_->PagesPerSegment()) * opts_.page_payload_bytes;
     const uint32_t low_water = std::max<uint32_t>(1u, kv_pool_->PagesPerSegment() / 4u);
     while (kv_pool_->CanExpandSegment()) {
-      const auto counts = kv_pool_->Counts();
-      const uint32_t evictable_cold =
-          counts.cold_cached_pages >= cold_matched_pages ? counts.cold_cached_pages - cold_matched_pages : 0;
-      const uint64_t avail = uint64_t(kv_pool_->AllocatableFreePages()) + uint64_t(evictable_cold);
-      if (avail >= uint64_t(need_pages) + uint64_t(low_water)) break;
+      if (ExpandAvailablePages(cold_matched_pages) >= uint64_t(need_pages) + uint64_t(low_water)) break;
       // Phase 2C C2: re-probe fresh host memory headroom on every expansion iteration.
       const nemochonk::HostPressureSample ps = pressure_.ReadFresh();
       if (ps.valid && (ps.host_available_bytes < opts_.reserve_bytes ||
                        ps.host_available_bytes - opts_.reserve_bytes < seg_bytes)) {
-        pressure_ceiling_ = true;
+        NoteExpandCeiling();
+        break;
+      }
+      // MemAvailable can miss GPU allocations (LXC containers), so the GPU counters must agree too.
+      const uint64_t pool_bytes = uint64_t(kv_pool_->AllocatedSegments()) * seg_bytes;
+      if (!nemochonk::GpuMemHasRoomForSegment(ps, pool_bytes, seg_bytes, opts_.reserve_bytes)) {
+        NoteExpandCeiling();
         break;
       }
       // Phase 2C C3: allocate GPU segment BEFORE mutating KvPagePool so OOM leaves pool intact.
       const uint32_t next_seg_id = kv_pool_->NextExpandSegmentId();
       if (!slab_.TryAllocateKvSegment(next_seg_id)) {
-        pressure_ceiling_ = true;
+        NoteExpandCeiling();
         break;
       }
       auto seg_id = kv_pool_->ExpandSegment();
@@ -918,6 +962,7 @@ class QsaUnifiedKvController {
         break;
       }
       pressure_.Invalidate();
+      NotePoolBytes();
       last_expand_s_ = ElapsedSeconds();
       last_high_usage_s_ = last_expand_s_;
       pressure_ceiling_ = false;
@@ -1045,6 +1090,8 @@ class QsaUnifiedKvController {
   double idle_shrink_seconds_ = 45.0;
   double last_high_usage_s_ = 0.0;
   double last_expand_s_ = -100.0;
+  static constexpr double kExpandBackoffSeconds = 5.0;
+  double expand_backoff_until_s_ = -1e9;
   double last_shrink_s_ = -100.0;
   bool pressure_ceiling_ = false;
 

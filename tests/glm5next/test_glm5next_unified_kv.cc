@@ -1166,6 +1166,131 @@ static void TestRound1AuditRegressions() {
   }
 }
 
+// Issue #168: with --state-dir, every decode commit read NVMe hwmon sysfs (a SMART admin command
+// per temp*_input) on the GPU submission thread. Commits and the status poll must read the
+// sampler's published value instead.
+static void TestDecodeCommitDoesNoThermalSysfsProbes() {
+  const auto tiny = MakeTinyConfig();
+  const fs::path root = fs::temp_directory_path() / ("glm5next-hotpath-test-" + std::to_string(::getpid()));
+  fs::remove_all(root);
+  fs::create_directories(root / "hwmon/hwmon0");
+  { std::ofstream(root / "hwmon/hwmon0/name") << "nvme\n"; }
+  { std::ofstream(root / "hwmon/hwmon0/temp1_input") << "41000\n"; }
+
+  FakePagedStorage storage(tiny, /*pps=*/4, /*init_segs=*/2, /*max_segs=*/2, /*slots=*/2);
+  Glm5NextPagedKvOptions opts;
+  opts.pages_per_segment = 4;
+  opts.min_segments = 2;
+  opts.initial_segments = 2;
+  opts.max_segments = 2;
+  opts.max_slots = 2;
+  opts.mtp_enabled = false;
+  opts.state_dir = (root / "state").string();
+  opts.state_disk_gib = 1;
+  opts.state_disk_write_gib_per_day = 10;
+  opts.spill_identity = "glm5next-hotpath-v1";
+  {
+    Glm5NextPagedKvManager mgr(tiny, storage, opts);
+    auto& thermal = mgr.ThermalReaderForTest();
+    thermal.SetHwmonRootForTest(root / "hwmon");
+    thermal.SetSamplePeriodForTest(std::chrono::milliseconds(0));
+    CHECK(thermal.RefreshNow() == 41.0);
+
+    std::vector<int> prompt(60, 11);
+    auto r = mgr.OpenSequence(0, 1, 1, kLocalTenant, prompt, {}, 64, "auto", false);
+    CHECK(r.admitted);
+    mgr.MarkWrittenTokens(1, prompt.size());
+    const uint64_t thread_probes = crucible::nemochonk::NvmeThermalReader::SysfsProbesOnThisThread();
+    for (int i = 0; i < 30; ++i) {  // crosses the 64-token page boundary
+      const int tok = 100 + i;
+      CHECK(mgr.CommitDecodeTokens(0, 1, std::span<const int>(&tok, 1), true, true, [](uint64_t) {}) ==
+            Glm5NextPagedKvManager::CommitOutcome::Ok);
+    }
+    CHECK(crucible::nemochonk::NvmeThermalReader::SysfsProbesOnThisThread() == thread_probes);
+    CHECK(mgr.StatusJson("glm-5.3-flash", {}, 1).find("\"nvme_temp_c\":41.0") != std::string::npos);
+    CHECK(crucible::nemochonk::NvmeThermalReader::SysfsProbesOnThisThread() == thread_probes);
+    mgr.ReleaseSequence(0, 1, false);
+  }
+  fs::remove_all(root);
+}
+
+// Live traffic showed cold_evictions 168 with segment_expands 0 and 64 GiB free RAM. The pool must
+// grow a segment while host headroom permits, and evict cold pages only at the ceiling.
+static void TestExpandBeforeEvictingColdPages() {
+  const auto tiny = MakeTinyConfig();
+  auto run = [&](crucible::nemochonk::HostPressureSample sample) {
+    FakePagedStorage storage(tiny, /*pps=*/4, /*init_segs=*/1, /*max_segs=*/4, /*slots=*/2);
+    Glm5NextPagedKvOptions opts;
+    opts.pages_per_segment = 4;
+    opts.min_segments = 1;
+    opts.initial_segments = 1;
+    opts.max_segments = 4;
+    opts.max_slots = 2;
+    opts.mtp_enabled = false;
+    opts.reserve_bytes = 8ULL << 30;
+    opts.spill_identity = "glm5next-expand-v1";
+    Glm5NextPagedKvManager mgr(tiny, storage, opts);
+    mgr.SetHostPressureOverrideForTest(sample);
+    std::vector<int> a(192);
+    for (int i = 0; i < 192; ++i) a[size_t(i)] = 100 + i;
+    CHECK(mgr.OpenSequence(0, 1, 1, kLocalTenant, a, {}, 16, "auto", false).admitted);
+    mgr.MarkWrittenTokens(1, 192);
+    mgr.CanonicalizeCompletedBlocks(0, 1, 3);
+    mgr.ReleaseSequence(0, 1, true);
+    CHECK(mgr.Pool().Counts().cold_cached_pages == 3u);
+    std::vector<int> b(192);
+    for (int i = 0; i < 192; ++i) b[size_t(i)] = 9000 + i;
+    CHECK(mgr.OpenSequence(0, 2, 2, kLocalTenant, b, {}, 16, "auto", false).admitted);
+    mgr.ReleaseSequence(0, 2, false);
+    mgr.Pool().CheckInvariants();
+    return std::pair{mgr.Pool().Stats().segment_expands, mgr.Pool().Stats().cold_evictions};
+  };
+  const auto [roomy_expands, roomy_evictions] = run(crucible::nemochonk::HostPressureSample{64ULL << 30, 0.0, true});
+  CHECK(roomy_expands >= 1u);
+  CHECK(roomy_evictions == 0u);
+  const auto [tight_expands, tight_evictions] = run(crucible::nemochonk::HostPressureSample{4ULL << 30, 0.0, true});
+  CHECK(tight_expands == 0u);
+  CHECK(tight_evictions >= 1u);
+  // LXC: MemAvailable shows the host total, but GTT is nearly full. No expand.
+  crucible::nemochonk::HostPressureSample lxc{120ULL << 30, 0.0, true};
+  lxc.gpu = crucible::nemochonk::GpuMemCounters{99ULL << 30, 100ULL << 30, 0, 0, 0};
+  const auto [gtt_expands, gtt_evictions] = run(lxc);
+  CHECK(gtt_expands == 0u);
+  CHECK(gtt_evictions >= 1u);
+}
+
+// #176: a turn whose active pages sit between the shrink cap (half of the remaining segments) and
+// the old 3/4 high-usage threshold did not reset the idle timer, so the tail segment shrank and
+// evicted its cache right after Close.
+static void TestIdleTimerResetsAboveShrinkCap() {
+  const auto tiny = MakeTinyConfig();
+  FakePagedStorage storage(tiny, /*pps=*/4, /*init_segs=*/1, /*max_segs=*/4, /*slots=*/2);
+  Glm5NextPagedKvOptions opts;
+  opts.pages_per_segment = 4;
+  opts.min_segments = 1;
+  opts.initial_segments = 1;
+  opts.max_segments = 4;
+  opts.max_slots = 2;
+  opts.mtp_enabled = false;
+  opts.spill_identity = "glm5next-idle-v1";
+  Glm5NextPagedKvManager mgr(tiny, storage, opts);
+  mgr.SetHostPressureOverrideForTest(crucible::nemochonk::HostPressureSample{64ULL << 30, 0.0, true});
+  std::vector<int> a(192, 10);
+  std::vector<int> b(192, 20);
+  CHECK(mgr.OpenSequence(0, 1, 1, kLocalTenant, a, {}, 16, "auto", false).admitted);
+  CHECK(mgr.OpenSequence(1, 2, 2, kLocalTenant, b, {}, 16, "auto", false).admitted);
+  CHECK(mgr.Pool().AllocatedSegments() == 2u);
+  mgr.ReleaseSequence(0, 1, true);
+  // Three active pages exceed the two-page idle threshold.
+  mgr.AdvanceTimeForTest(std::chrono::seconds(46));
+  mgr.TickMaintenance();
+  mgr.ReleaseSequence(1, 2, true);
+  CHECK(mgr.Pool().AllocatedSegments() == 2u);
+  mgr.AdvanceTimeForTest(std::chrono::seconds(46));
+  mgr.TickMaintenance();
+  CHECK(mgr.Pool().AllocatedSegments() == 1u);
+}
+
 int main() {
   TestExactFlashByteMath();
   TestDynamicExpandOomRollbackAndShrinkRelocation();
@@ -1174,8 +1299,11 @@ int main() {
   TestEnsureCapacityAndServeWireProtocol();
   TestWrittenGuardExactMultipleCapAndSpeculativeCapacity();
   TestRound1AuditRegressions();
+  TestDecodeCommitDoesNoThermalSysfsProbes();
+  TestExpandBeforeEvictingColdPages();
+  TestIdleTimerResetsAboveShrinkCap();
   if (g_failures == 0) {
-    std::printf("PASS glm5next_unified_kv_test (all 7 suites)\n");
+    std::printf("PASS glm5next_unified_kv_test (all 10 suites)\n");
     return 0;
   }
   std::fprintf(stderr, "FAILED glm5next_unified_kv_test (%d failures)\n", g_failures);

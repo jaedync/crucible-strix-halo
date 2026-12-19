@@ -1054,6 +1054,24 @@ class KvPagePool {
     return nodes_[node_id].gdp_checkpoint;
   }
 
+  // The prefix-tree key of a sequence's full page, or nullopt if that page is not in the tree.
+  std::optional<PageKey> SequenceBlockKey(uint64_t seq_id, size_t logical_full_page_index) const {
+    const auto it = sequences_.find(seq_id);
+    if (it == sequences_.end()) return std::nullopt;
+    const ActiveSequence& seq = it->second;
+    if (logical_full_page_index >= seq.tokens.size() / kKvPageTokens) return std::nullopt;
+    const uint32_t node_id = pages_[static_cast<size_t>(seq.page_ids[logical_full_page_index])].tree_node;
+    if (node_id == kInvalidTreeNode || !nodes_[node_id].alive) return std::nullopt;
+    return nodes_[node_id].key;
+  }
+
+  // True while the prefix tree holds a page with this key. Leaves evict first, so a live node
+  // implies that its whole prefix chain is live too.
+  bool HasPrefixKey(const PageKey& key) const {
+    const auto it = hash_index_.find(key);
+    return it != hash_index_.end() && nodes_[it->second].alive;
+  }
+
   // Queries the GDP checkpoint attached to a sequence's matched full page (if present).
   std::optional<GdpCheckpointMeta> GetGdpCheckpoint(uint64_t seq_id, size_t logical_full_page_index) const {
     const auto it = sequences_.find(seq_id);

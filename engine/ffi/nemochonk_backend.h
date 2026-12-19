@@ -65,6 +65,13 @@ class NemoSession final : public ffi::SessionBackend {
     std::vector<uint8_t> gdp_bytes;
     std::vector<uint8_t> tail_bytes;
     size_t charge = 0;
+    // Key of the last full page. A restore needs that page, so once it is gone from the pool and
+    // from the spill tier the checkpoint can never match again. nullopt: no full page, or the page
+    // was not in the prefix tree at capture; such a checkpoint is never pruned as an orphan.
+    std::optional<PageKey> last_full_key;
+    // Captured at, or later named by, cache_prefix_tokens or shared_prefix_tokens: an explicit
+    // branch point that other requests resume from. Supersede never drops it; the LRU budget can.
+    bool branch_point = false;
   };
   struct Slot {
     int index = 0, cursor = 0, last = 0;
@@ -132,6 +139,9 @@ class NemoSession final : public ffi::SessionBackend {
       pcfg.spill.max_nvme_temp_c = 73.0;
       kv_pool_ = std::make_unique<KvPagePool>(pcfg);
       admission_ = std::make_unique<FifoAdmissionController>(*kv_pool_);
+      NotePoolBytes();
+      // GPU counters refresh on a background thread, never on the decode thread.
+      pressure_.StartGpuSampler();
       if (!paged_opts.state_dir.empty()) {
         SpillStoreConfig scfg;
         scfg.state_dir = paged_opts.state_dir;
@@ -140,6 +150,8 @@ class NemoSession final : public ffi::SessionBackend {
         scfg.page_payload_bytes = kNemoPagePayloadBytes;
         scfg.runtime_identity = KvPageSpillStore::ComputeRuntimeIdentity(model_.SpillIdentityKey(draft_));
         spill_store_ = std::make_unique<KvPageSpillStore>(std::move(scfg));
+        // The decode path reads the temperature from an atomic; this thread does the sysfs probes.
+        thermal_.StartSampler();
         const PoolClock init_clk = NowClock();
         kv_pool_->RestoreDailyWrittenBytes(init_clk.day_id, spill_store_->ReadDailyLedger(init_clk.day_id));
       }
@@ -159,6 +171,9 @@ class NemoSession final : public ffi::SessionBackend {
   FifoAdmissionController* AdmissionController() noexcept { return admission_.get(); }
   KvPageSpillStore* SpillStore() noexcept { return spill_store_.get(); }
   void SetNvmeTempOverrideForTest(std::optional<double> temp_c) { thermal_.SetOverride(temp_c); }
+  NvmeThermalReader& ThermalReaderForTest() noexcept { return thermal_; }
+  size_t OffGridCheckpointCountForTest() const noexcept { return off_grid_ckpts_.size(); }
+  size_t OffGridCheckpointBytesForTest() const noexcept { return off_grid_used_bytes_; }
   void SetHostPressureOverrideForTest(std::optional<HostPressureSample> sample) { pressure_.SetOverrideForTest(sample); }
   void SetHostPressureProbeForTest(std::function<HostPressureSample()> hook) {
     pressure_.SetProbeHookForTest(std::move(hook));
@@ -171,8 +186,10 @@ class NemoSession final : public ffi::SessionBackend {
   }
   void TickMaintenance() override {
     if (!paged_ || !kv_pool_ || poisoned_) return;
+    NotePoolBytes();
     DrainSpillCompletions();
     MaybeContractSegments();
+    PruneOrphanedOffGridCheckpoints();
   }
   std::string KvPoolStatusJson() override {
     if (!paged_ || !kv_pool_) return {};
@@ -197,7 +214,9 @@ class NemoSession final : public ffi::SessionBackend {
     const double hit_rate = (hits + misses) > 0 ? double(hits) / double(hits + misses) : 0.0;
 
     const bool spill_enabled = (spill_store_ != nullptr);
-    const double nvme_temp = thermal_.ReadCelsius();
+    // Without --state-dir no sampler runs, so report null rather than a nominal 40 C.
+    const double nvme_temp =
+        spill_enabled ? thermal_.CachedCelsius() : std::numeric_limits<double>::quiet_NaN();
     const auto& sb = kv_pool_->GetSpillBudget();
     const auto& sbs = sb.Stats();
     const uint64_t dropped_total = sbs.drop_write_cap + sbs.drop_rate_limited + sbs.drop_queue_full + sbs.drop_thermal;
@@ -471,6 +490,7 @@ class NemoSession final : public ffi::SessionBackend {
       DrainSpillCompletions();
       img_spans = ToImageSpanDescs(imgs);
       if (eff.cache_control == "bypass") pool_tenant = EphemeralBypassTenant(generation_ + 1);
+      PromoteBranchPoints(pool_tenant, eff, imgs);
       // M3: check hard capacity and FIFO queue gate BEFORE touching SSD spill tier.
       if (KvPagePool::PagesForTokens(eff.ids.size()) > kv_pool_->MaxTotalPages()) {
         throw ffi::Failure(CRUCIBLE_E_REFUSED, "request exceeds unified KV pool capacity");
@@ -487,6 +507,7 @@ class NemoSession final : public ffi::SessionBackend {
         paged_match = FindPagedMatch(pool_tenant, eff.ids, imgs, img_spans, best_off, best_full_cid);
       }
       PrefixPlan plan = kv_pool_->PlanPrefix(pool_tenant, eff.ids, img_spans, paged_match);
+      NotePoolBytes();
       if (!kv_pool_->CanAdmitPlan(plan) || NeedsLowWaterExpand(plan.new_pages_needed, plan.cold_matched_pages)) {
         EnsurePagesOrExpand(plan.new_pages_needed, plan.cold_matched_pages);
         plan = kv_pool_->PlanPrefix(pool_tenant, eff.ids, img_spans, paged_match);
@@ -756,7 +777,10 @@ class NemoSession final : public ffi::SessionBackend {
     } else if (s.request.max_tokens) model_.Readout();
     if (s.cache.host && (final || end==s.request.cache_prefix_tokens || end==s.request.shared_prefix_tokens)) {
       auto start = Clock::now();
-      if (paged_) CapturePagedCheckpoint(s, prompt.first(end), s.images, s.request.cache_control == "refresh");
+      if (paged_) {
+        CapturePagedCheckpoint(s, prompt.first(end), s.images, s.request.cache_control == "refresh",
+                               end == s.request.shared_prefix_tokens || end == s.request.cache_prefix_tokens);
+      }
       else cache_.Capture(s.cache,prompt.first(end),s.images,s.request.cache_control=="refresh");
       s.progress.capture_seconds += Seconds(start);
     }
@@ -987,7 +1011,10 @@ class NemoSession final : public ffi::SessionBackend {
         events[0].insert(events[0].end(), std::make_move_iterator(extra_events.begin()),
                          std::make_move_iterator(extra_events.end()));
       }
-      if (paged_) MaybeContractSegments();
+      // Contraction probes /proc and can copy pages and synchronize, so it runs on the maintenance
+      // path (TickMaintenance, Release), not once per decode step (#168). The high-usage mark is
+      // O(1) and keeps the idle-shrink timer exact.
+      if (paged_) TouchHighUsageIfNeeded();
       return std::move(events[0]);
     });
   }
@@ -1023,7 +1050,7 @@ class NemoSession final : public ffi::SessionBackend {
     ::localtime_r(&wall, &lt);
     const uint64_t day_id = uint64_t(lt.tm_year + 1900) * 10000ULL + uint64_t(lt.tm_mon + 1) * 100ULL +
                             uint64_t(lt.tm_mday);
-    return PoolClock{now_s, day_id, thermal_.ReadCelsius()};
+    return PoolClock{now_s, day_id, thermal_.CachedCelsius()};
   }
   void TouchHighUsageIfNeeded() {
     if (!kv_pool_) return;
@@ -1038,12 +1065,30 @@ class NemoSession final : public ffi::SessionBackend {
       last_high_usage_s_ = ElapsedSeconds();
     }
   }
+  // Pages that a new allocation can use without evicting cold cache. Cold pages count only while a
+  // recent expansion hit the host-RAM reserve or a failed GTT allocation: while headroom permits,
+  // the pool grows a segment rather than evict cached pages of live conversations. The backoff
+  // keeps a pool at the ceiling from re-probing /proc on every page boundary.
+  uint64_t ExpandAvailablePages(uint32_t cold_matched_pages) const noexcept {
+    uint64_t avail = kv_pool_->AllocatableFreePages();
+    if (ElapsedSeconds() < expand_backoff_until_s_) {
+      const uint32_t cold = kv_pool_->Counts().cold_cached_pages;
+      avail += cold >= cold_matched_pages ? cold - cold_matched_pages : 0;
+    }
+    return avail;
+  }
+  void NoteExpandCeiling() noexcept {
+    pressure_ceiling_ = true;
+    expand_backoff_until_s_ = ElapsedSeconds() + kExpandBackoffSeconds;
+  }
+  // Records the pool size for the GPU headroom check. No I/O.
+  void NotePoolBytes() {
+    pressure_.NotePoolBytes(uint64_t(kv_pool_->AllocatedSegments()) * kv_pool_->PagesPerSegment() *
+                            kNemoPagePayloadBytes);
+  }
   bool NeedsLowWaterExpand(uint32_t need_pages, uint32_t cold_matched_pages) const noexcept {
     if (!kv_pool_ || !kv_pool_->CanExpandSegment()) return false;
-    const auto counts = kv_pool_->Counts();
-    const uint32_t evictable_cold =
-        counts.cold_cached_pages >= cold_matched_pages ? counts.cold_cached_pages - cold_matched_pages : 0;
-    const uint64_t avail = uint64_t(kv_pool_->AllocatableFreePages()) + uint64_t(evictable_cold);
+    const uint64_t avail = ExpandAvailablePages(cold_matched_pages);
     const uint32_t low_water = std::max<uint32_t>(1u, kv_pool_->PagesPerSegment() / 4u);
     return avail < uint64_t(need_pages) + uint64_t(low_water);
   }
@@ -1055,6 +1100,7 @@ class NemoSession final : public ffi::SessionBackend {
     if (!kv_pool_->FinalizeShrinkTailSegment(*ret)) return false;
     model_.FreeKvSegment(*ret);
     pressure_.Invalidate();
+    NotePoolBytes();
     last_shrink_s_ = ElapsedSeconds();
     last_high_usage_s_ = last_shrink_s_;
     return true;
@@ -1067,22 +1113,24 @@ class NemoSession final : public ffi::SessionBackend {
     const uint64_t seg_bytes = uint64_t(kv_pool_->PagesPerSegment()) * kNemoPagePayloadBytes;
     const uint32_t low_water = std::max<uint32_t>(1u, kv_pool_->PagesPerSegment() / 4u);
     while (kv_pool_->CanExpandSegment()) {
-      const auto counts = kv_pool_->Counts();
-      const uint32_t evictable_cold =
-          counts.cold_cached_pages >= cold_matched_pages ? counts.cold_cached_pages - cold_matched_pages : 0;
-      const uint64_t avail = uint64_t(kv_pool_->AllocatableFreePages()) + uint64_t(evictable_cold);
-      if (avail >= uint64_t(need_pages) + uint64_t(low_water)) break;
+      if (ExpandAvailablePages(cold_matched_pages) >= uint64_t(need_pages) + uint64_t(low_water)) break;
       // C2: Re-probe fresh host memory headroom on every expansion iteration.
       const HostPressureSample ps = pressure_.ReadFresh();
       if (ps.valid && (ps.host_available_bytes < reserve_bytes_ ||
                        ps.host_available_bytes - reserve_bytes_ < seg_bytes)) {
-        pressure_ceiling_ = true;
+        NoteExpandCeiling();
+        break;
+      }
+      // MemAvailable can miss GPU allocations (LXC containers), so the GPU counters must agree too.
+      const uint64_t pool_bytes = uint64_t(kv_pool_->AllocatedSegments()) * seg_bytes;
+      if (!GpuMemHasRoomForSegment(ps, pool_bytes, seg_bytes, reserve_bytes_)) {
+        NoteExpandCeiling();
         break;
       }
       // C3: Allocate device memory BEFORE mutating KvPagePool so OOM leaves pool state intact.
       const uint32_t next_seg_id = kv_pool_->NextExpandSegmentId();
       if (!model_.TryAllocateKvSegment(next_seg_id)) {
-        pressure_ceiling_ = true;
+        NoteExpandCeiling();
         break;
       }
       auto seg_id = kv_pool_->ExpandSegment();
@@ -1091,6 +1139,7 @@ class NemoSession final : public ffi::SessionBackend {
         break;
       }
       pressure_.Invalidate();
+      NotePoolBytes();
       last_expand_s_ = ElapsedSeconds();
       last_high_usage_s_ = last_expand_s_;
       pressure_ceiling_ = false;
@@ -1242,6 +1291,11 @@ class NemoSession final : public ffi::SessionBackend {
       const BlockDigest blk_h = ComputePrefixBlockHash(tenant, parent_hash, blk, img_d);
       const PageKey key{tenant, blk_h, img_d};
       if (!spill_store_->HasPage(key)) break;
+      // ReloadColdPage allocates with urgent allocation, which evicts cold pages of other
+      // conversations at once. While headroom permits, grow a segment first. The cold pages already
+      // matched or reloaded for this prompt do not count as available.
+      const uint32_t reload_matched = uint32_t(plan.cold_matched_pages + (b - plan.matched_nodes.size()));
+      if (NeedsLowWaterExpand(1, reload_matched)) EnsurePagesOrExpand(1, reload_matched);
       if (!spill_store_->TryReloadPage(key, page_buf.data(), page_buf.size())) break;
       int32_t pid = kInvalidPageId;
       bool already = false;
@@ -1464,12 +1518,80 @@ class NemoSession final : public ffi::SessionBackend {
     return CommitPagedDecodeOutcome(s, committed, batch, batch_len, events, done_or_paused, extra_events,
                                     allow_preempt) == CommitOutcome::Ok;
   }
-  void CapturePagedCheckpoint(Slot& s, std::span<const int> ids, const std::vector<ImageInput>& imgs, bool refresh) {
+  // A linear conversation captures about 2 off-grid checkpoints per turn (prompt end and turn end),
+  // each with a 30 MiB GDP state, and every one is a prefix of the next turn. Live traffic grew by
+  // about 60 MiB per turn. When a checkpoint at ids is stored, keep only the longest strict prefix
+  // on the same lineage (it serves a regenerate of the last turn) and drop the older ones.
+  void SupersedeOffGridLineage(const StateTenant& tenant, std::span<const int> ids,
+                               const std::vector<CachedImageMeta>& meta) {
+    auto on_lineage = [&](const OffGridCheckpoint& c) {
+      return !c.branch_point && c.tenant == tenant && c.ids.size() < ids.size() && PrefixMatches(c.ids, ids) &&
+             CachedImageMetaEqualPrefix(c.images, meta, c.ids.size());
+    };
+    auto keep = off_grid_ckpts_.end();
+    for (auto it = off_grid_ckpts_.begin(); it != off_grid_ckpts_.end(); ++it) {
+      if (on_lineage(*it) && (keep == off_grid_ckpts_.end() || it->ids.size() > keep->ids.size())) keep = it;
+    }
+    for (auto it = off_grid_ckpts_.begin(); it != off_grid_ckpts_.end();) {
+      if (it != keep && on_lineage(*it)) {
+        off_grid_used_bytes_ -= it->charge;
+        it = off_grid_ckpts_.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
+  // A request can name a boundary as shared after an earlier request captured it there without
+  // the flag. The restore then skips that boundary, so no capture would set it: mark it here.
+  void PromoteBranchPoints(const StateTenant& tenant, const ffi::OpenRequest& r, const std::vector<ImageInput>& imgs) {
+    for (const int prefix : {r.cache_prefix_tokens, r.shared_prefix_tokens}) {
+      if (prefix <= 0 || size_t(prefix) > r.ids.size()) continue;
+      const auto ids = std::span<const int>(r.ids).first(size_t(prefix));
+      const auto meta = ExtractCachedImageMeta(imgs, ids.size());
+      for (OffGridCheckpoint& c : off_grid_ckpts_) {
+        if (c.tenant == tenant && c.ids.size() == ids.size() && PrefixMatches(c.ids, ids) &&
+            CachedImageMetaEqualPrefix(c.images, meta, ids.size())) {
+          c.branch_point = true;
+        }
+      }
+    }
+  }
+  // Drops off-grid checkpoints whose last full page left both the pool and the spill tier.
+  // Runs only after cold evictions, and never on the per-step decode path.
+  void PruneOrphanedOffGridCheckpoints() {
+    if (!kv_pool_) return;
+    const uint64_t evictions = kv_pool_->Stats().cold_evictions;
+    if (evictions == pruned_at_evictions_ && !prune_recheck_) return;
+    pruned_at_evictions_ = evictions;
+    prune_recheck_ = false;
+    for (auto it = off_grid_ckpts_.begin(); it != off_grid_ckpts_.end();) {
+      bool orphaned = it->last_full_key.has_value() && !kv_pool_->HasPrefixKey(*it->last_full_key);
+      if (orphaned && spill_store_) {
+        // A page on its way to SSD is not gone yet. Decide again after the write ends; a failed
+        // write leaves it absent, and the next check drops the checkpoint.
+        if (spill_store_->HasPendingPage(*it->last_full_key)) {
+          prune_recheck_ = true;
+          orphaned = false;
+        } else {
+          orphaned = !spill_store_->HasPage(*it->last_full_key);
+        }
+      }
+      if (orphaned) {
+        off_grid_used_bytes_ -= it->charge;
+        it = off_grid_ckpts_.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
+  void CapturePagedCheckpoint(Slot& s, std::span<const int> ids, const std::vector<ImageInput>& imgs, bool refresh,
+                              bool branch_point = false) {
     if (!s.pool_seq_opened || ids.empty()) return;
     if (ClampCachedTokens(int(ids.size()), imgs) != int(ids.size())) return;
     auto meta = ExtractCachedImageMeta(imgs, ids.size());
     const size_t n = ids.size();
     const int rem = int(n % kKvPageTokens);
+    PruneOrphanedOffGridCheckpoints();
     if (rem == 0) {
       // Full 64-token boundary: attach O(1) GDP checkpoint directly to the prefix-tree node (zero KV copy!).
       const size_t block_idx = n / kKvPageTokens - 1;
@@ -1481,6 +1603,7 @@ class NemoSession final : public ffi::SessionBackend {
       const uint64_t cid = ++next_gdp_ckpt_id_;
       StoreGdpPayload(cid, std::move(gdp));
       kv_pool_->AttachGdpCheckpoint(s.pool_seq_id, block_idx, cid);
+      if (!branch_point) SupersedeOffGridLineage(s.pool_tenant, ids, meta);
       return;
     }
     // Off-grid boundary: share all full 64-token pages zero-copy; save ONLY O(1) GDP + <= 63 tail rows!
@@ -1493,6 +1616,7 @@ class NemoSession final : public ffi::SessionBackend {
       if (it->tenant == s.pool_tenant && it->ids.size() == n && PrefixMatches(it->ids, ids) &&
           CachedImageMetaEqualPrefix(it->images, meta, n)) {
         off_grid_ckpts_.splice(off_grid_ckpts_.begin(), off_grid_ckpts_, it);
+        it->branch_point = it->branch_point || branch_point;
         if (refresh) {
           model_.ExtractGdpCheckpoint(s.index, it->gdp_bytes.data());
           it->tail_bytes.resize(tail_bytes_len);
@@ -1501,12 +1625,15 @@ class NemoSession final : public ffi::SessionBackend {
         return;
       }
     }
+    if (!branch_point) SupersedeOffGridLineage(s.pool_tenant, ids, meta);
     while (off_grid_used_bytes_ + charge > eff_budget && !off_grid_ckpts_.empty()) {
       off_grid_used_bytes_ -= off_grid_ckpts_.back().charge;
       off_grid_ckpts_.pop_back();
     }
     OffGridCheckpoint ckpt;
     ckpt.tenant = s.pool_tenant;
+    if (n >= kKvPageTokens) ckpt.last_full_key = kv_pool_->SequenceBlockKey(s.pool_seq_id, n / kKvPageTokens - 1);
+    ckpt.branch_point = branch_point;
     ckpt.ids.assign(ids.begin(), ids.end());
     ckpt.images = std::move(meta);
     ckpt.gdp_bytes.resize(kNemoGdpCheckpointBytes);
@@ -1563,6 +1690,8 @@ class NemoSession final : public ffi::SessionBackend {
   double idle_shrink_seconds_ = 45.0;
   double last_high_usage_s_ = 0.0;
   double last_expand_s_ = -1e9;
+  static constexpr double kExpandBackoffSeconds = 5.0;
+  double expand_backoff_until_s_ = -1e9;
   double last_shrink_s_ = -1e9;
   bool pressure_ceiling_ = false;
   uint64_t generation_ = 0;
@@ -1577,6 +1706,8 @@ class NemoSession final : public ffi::SessionBackend {
   std::deque<uint64_t> gdp_lru_;
   std::list<OffGridCheckpoint> off_grid_ckpts_;
   size_t off_grid_used_bytes_ = 0;
+  uint64_t pruned_at_evictions_ = 0;
+  bool prune_recheck_ = false;  // a candidate waited for a pending spill write
   std::vector<Slot> slots_;
 };
 class NemoClaim {

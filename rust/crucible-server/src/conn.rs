@@ -416,6 +416,10 @@ impl TcpConn {
     /// The access line of log_request (SH-3: known methods, paths and versions only).
     fn log_request(&self, code: u16) {
         let (command, path, version) = &self.log_parts;
+        let bare = path.as_deref().unwrap_or("").split('?').next().unwrap_or("");
+        if code < 400 && crate::handler::QUIET_PATHS.contains(&bare) {
+            return;
+        }
         let address = self.peer.clone().unwrap_or_default();
         (self.log_line)(&access_line(
             command.as_deref(),
@@ -553,6 +557,32 @@ mod tests {
         let _client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let conn = TcpConn::new(listener.accept().unwrap().0, Box::new(|_| {})).unwrap();
         assert!(conn.stream.nodelay().unwrap());
+    }
+
+    // The kv-pool dashboard polls at 1 Hz: a successful poll writes no access line.
+    #[test]
+    fn successful_kv_pool_polls_write_no_access_line() {
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let _client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let lines = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let sink = lines.clone();
+        let mut conn =
+            TcpConn::new(listener.accept().unwrap().0, Box::new(move |l| sink.lock().unwrap().push(l.into()))).unwrap();
+        let parts = |path: &str| (Some("GET".to_string()), Some(path.to_string()), Some("HTTP/1.1".to_string()));
+        conn.log_parts = parts("/v1/crucible/kv-pool");
+        conn.send_response(200);
+        assert!(lines.lock().unwrap().is_empty());
+        conn.log_parts = parts("/v1/crucible/kv-pool?x=1");
+        conn.send_response(200);
+        assert!(lines.lock().unwrap().is_empty());
+        // A refused poll still logs, under <other>.
+        conn.log_parts = parts("/v1/crucible/kv-pool");
+        conn.send_response(401);
+        assert_eq!(lines.lock().unwrap().len(), 1);
+        assert!(lines.lock().unwrap()[0].contains("\"GET <other> HTTP/1.1\" 401"));
+        conn.log_parts = parts("/health");
+        conn.send_response(200);
+        assert_eq!(lines.lock().unwrap().len(), 2);
     }
 
     fn head(bytes: &[u8]) -> HeadRead {

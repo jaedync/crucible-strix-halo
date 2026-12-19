@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -36,11 +37,44 @@
 
 namespace crucible::nemochonk {
 
+// amdgpu memory counters (/sys/class/drm/card*/device/mem_info_*), plus the KV pool's own
+// allocation when they were read, so a later decision can add what the pool allocated since.
+struct GpuMemCounters {
+  uint64_t gtt_used = 0;
+  uint64_t gtt_total = 0;
+  uint64_t vram_used = 0;
+  uint64_t vram_total = 0;
+  uint64_t pool_bytes_at_sample = 0;
+  std::chrono::steady_clock::time_point sampled_at{};
+};
+
 struct HostPressureSample {
   uint64_t host_available_bytes = 0;
   std::optional<double> psi_some_avg10;
   bool valid = false;
+  // Inside an LXC container MemAvailable reports the host total (about 127 GB on a 128 GB Strix
+  // Halo) and misses GPU allocations, so the expand decision also checks the GPU counters.
+  std::optional<GpuMemCounters> gpu;
+  bool gpu_stale = false;
 };
+
+// True when one more KV segment of seg_bytes fits in GPU memory above reserve_bytes. GPU use is
+// the last counter reading plus what the pool allocated since (the counters are read only on the
+// maintenance path, never in decode). Without counters (no amdgpu, unreadable) there is no limit
+// here; the host-RAM check and the allocation failure path still apply.
+inline bool GpuMemHasRoomForSegment(const HostPressureSample& ps, uint64_t pool_bytes_now, uint64_t seg_bytes,
+                                    uint64_t reserve_bytes) noexcept {
+  // Counters that were readable and are now missing or expired: other processes may have taken
+  // the room, so do not grow.
+  if (ps.gpu_stale) return false;
+  if (!ps.gpu.has_value()) return true;
+  const GpuMemCounters& g = *ps.gpu;
+  const uint64_t capacity = g.gtt_total + g.vram_total;
+  uint64_t used = g.gtt_used + g.vram_used;
+  // Growth since the reading counts; a shrink earns no credit until the next reading shows it.
+  if (pool_bytes_now > g.pool_bytes_at_sample) used += pool_bytes_now - g.pool_bytes_at_sample;
+  return used < capacity && capacity - used >= reserve_bytes && capacity - used - reserve_bytes >= seg_bytes;
+}
 
 // Reads live host available memory (MemAvailable - CmaFree from /proc/meminfo) and optional
 // Linux PSI (/proc/pressure/memory some avg10) with a 0.5 s cache TTL and test override hook.
@@ -51,12 +85,103 @@ class HostPressureReader {
     if (override_.has_value()) return *override_;
     const auto now = std::chrono::steady_clock::now();
     if (has_sample_ && std::chrono::duration<double>(now - last_sample_).count() < 0.5) {
-      return last_;
+      return WithGpu(last_);
     }
     last_sample_ = now;
     has_sample_ = true;
     last_ = probe_hook_ ? probe_hook_() : ProbeHost();
-    return last_;
+    return WithGpu(last_);
+  }
+
+  HostPressureReader() = default;
+  HostPressureReader(const HostPressureReader&) = delete;
+  HostPressureReader& operator=(const HostPressureReader&) = delete;
+  ~HostPressureReader() { StopGpuSampler(); }
+
+  // Reads the amdgpu counters on the calling thread. Never call it in decode.
+  void RefreshGpuMem(uint64_t pool_bytes) {
+    NotePoolBytes(pool_bytes);
+    SampleGpu();
+  }
+
+  // The pool's own allocation. The sampler records it with each reading, so a later decision can
+  // add only what the pool allocated after the reading. No I/O.
+  void NotePoolBytes(uint64_t bytes) noexcept { pool_bytes_.store(bytes, std::memory_order_relaxed); }
+
+  // Reads the counters once, then on a background thread. Other processes can allocate GPU memory
+  // during a long decode, so a reading from the last open or tick is not enough.
+  void StartGpuSampler(std::chrono::milliseconds period = std::chrono::milliseconds(500)) {
+    if (gpu_sampler_.joinable()) return;
+    SampleGpu();
+    {
+      std::lock_guard<std::mutex> lock(gpu_stop_mu_);
+      gpu_stop_ = false;
+      gpu_period_ = std::max(period, std::chrono::milliseconds(1));
+    }
+    gpu_sampler_ = std::thread([this] {
+      std::unique_lock<std::mutex> lock(gpu_stop_mu_);
+      while (!gpu_stop_) {
+        if (gpu_stop_cv_.wait_for(lock, gpu_period_, [this] { return gpu_stop_; })) break;
+        lock.unlock();
+        SampleGpu();
+        lock.lock();
+      }
+    });
+  }
+
+  void StopGpuSampler() {
+    {
+      std::lock_guard<std::mutex> lock(gpu_stop_mu_);
+      gpu_stop_ = true;
+    }
+    gpu_stop_cv_.notify_all();
+    if (gpu_sampler_.joinable()) gpu_sampler_.join();
+  }
+
+  void SetGpuMaxAgeForTest(std::chrono::milliseconds age) {
+    std::lock_guard<std::mutex> lock(mu_);
+    gpu_max_age_ = age;
+  }
+
+  // DRM probes run on the calling thread. Tests use it to prove the decode thread does none.
+  static uint64_t DrmProbesOnThisThread() noexcept { return DrmProbes(); }
+
+  void SetDrmRootForTest(std::filesystem::path root) {
+    std::lock_guard<std::mutex> lock(mu_);
+    drm_root_ = std::move(root);
+  }
+
+  // The amdgpu card with the largest GTT (the APU); nullopt if no card exposes the counters.
+  static std::optional<GpuMemCounters> ProbeDrm(const std::filesystem::path& root = "/sys/class/drm") {
+    namespace fs = std::filesystem;
+    ++DrmProbes();
+    std::error_code ec;
+    fs::directory_iterator it(root, ec);
+    if (ec) return std::nullopt;
+    std::optional<GpuMemCounters> best;
+    for (const fs::directory_iterator end; it != end; it.increment(ec)) {
+      if (ec) break;
+      const std::string name = it->path().filename().string();
+      // card0 is a device; card0-DP-1 is a connector.
+      if (!name.starts_with("card") || name.find('-') != std::string::npos) continue;
+      const fs::path dev = it->path() / "device";
+      const auto gtt_total = ReadCounter(dev / "mem_info_gtt_total");
+      const auto gtt_used = ReadCounter(dev / "mem_info_gtt_used");
+      if (!gtt_total || !gtt_used || *gtt_total == 0) continue;
+      if (best.has_value() && best->gtt_total >= *gtt_total) continue;
+      GpuMemCounters g;
+      g.gtt_total = *gtt_total;
+      g.gtt_used = *gtt_used;
+      // VRAM adds capacity only when its use is readable too; otherwise it would count as free.
+      const auto vram_used = ReadCounter(dev / "mem_info_vram_used");
+      const auto vram_total = ReadCounter(dev / "mem_info_vram_total");
+      if (vram_used && vram_total) {
+        g.vram_used = *vram_used;
+        g.vram_total = *vram_total;
+      }
+      best = g;
+    }
+    return best;
   }
 
   void Invalidate() {
@@ -70,7 +195,7 @@ class HostPressureReader {
     last_sample_ = std::chrono::steady_clock::now();
     has_sample_ = true;
     last_ = probe_hook_ ? probe_hook_() : ProbeHost();
-    return last_;
+    return WithGpu(last_);
   }
 
   void SetOverrideForTest(std::optional<HostPressureSample> sample) {
@@ -100,122 +225,299 @@ class HostPressureReader {
   }
 
  private:
+  static uint64_t& DrmProbes() noexcept {
+    thread_local uint64_t probes = 0;
+    return probes;
+  }
+
+  HostPressureSample WithGpu(HostPressureSample s) const {
+    if (s.gpu.has_value()) return s;
+    s.gpu = gpu_;
+    if (gpu_seen_ && (!gpu_.has_value() || std::chrono::steady_clock::now() - gpu_->sampled_at > gpu_max_age_)) {
+      s.gpu_stale = true;
+    }
+    return s;
+  }
+
+  void SampleGpu() {
+    std::filesystem::path root;
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      root = drm_root_;
+    }
+    auto g = ProbeDrm(root);  // outside mu_: a slow sysfs read must not block Read()
+    std::lock_guard<std::mutex> lock(mu_);
+    if (g.has_value()) {
+      g->pool_bytes_at_sample = pool_bytes_.load(std::memory_order_relaxed);
+      g->sampled_at = std::chrono::steady_clock::now();
+      gpu_seen_ = true;
+    }
+    gpu_ = g;
+  }
+
+  static std::optional<uint64_t> ReadCounter(const std::filesystem::path& p) {
+    std::ifstream f(p);
+    uint64_t v = 0;
+    if (!(f >> v)) return std::nullopt;
+    return v;
+  }
+
   std::mutex mu_;
   std::optional<HostPressureSample> override_;
   std::function<HostPressureSample()> probe_hook_;
   std::chrono::steady_clock::time_point last_sample_{};
   bool has_sample_ = false;
   HostPressureSample last_{};
+  std::optional<GpuMemCounters> gpu_;
+  bool gpu_seen_ = false;  // counters were readable once; later gaps fail closed
+  // 4 sampler periods.
+  std::chrono::steady_clock::duration gpu_max_age_ = std::chrono::seconds(2);
+  std::filesystem::path drm_root_ = "/sys/class/drm";
+  std::atomic<uint64_t> pool_bytes_{0};
+  std::mutex gpu_stop_mu_;  // guards gpu_stop_ and gpu_period_
+  std::condition_variable gpu_stop_cv_;
+  bool gpu_stop_ = false;
+  std::chrono::milliseconds gpu_period_{500};
+  std::thread gpu_sampler_;
 };
 
-// Reads live NVMe Sensor 2 temperature in Celsius from /sys/class/hwmon with a 0.5 s cache TTL.
-// Takes the maximum across all NVMe hwmon devices, preferring Sensor 2 per device and failing
-// closed (+inf -> DropThermal) if hwmon enumeration fails or an NVMe Sensor 2 is unreadable.
-// Returns nominal 40.0 C only if the host exposes no NVMe hwmon device.
+// NVMe temperature for the spill thermal gate: the maximum across all NVMe hwmon devices,
+// preferring Sensor 2 per device. It fails closed (+inf -> DropThermal) if hwmon enumeration fails
+// or an NVMe Sensor 2 is unreadable, and returns a nominal 40.0 C if the host has no NVMe hwmon.
+//
+// Readers never touch sysfs. A temp*_input read on an NVMe hwmon device issues a SMART admin
+// command to the drive and can block for milliseconds. When each decode step probed it on the GPU
+// submission thread, gpu_busy fell to 57% (issue #168). So the sensor paths are resolved once, a
+// background sampler thread refreshes them, and CachedCelsius() is one atomic load.
 class NvmeThermalReader {
  public:
-  double ReadCelsius() {
-    std::lock_guard<std::mutex> lock(mu_);
-    if (override_c_.has_value()) return *override_c_;
-    const auto now = std::chrono::steady_clock::now();
-    if (has_sample_ && std::chrono::duration<double>(now - last_sample_).count() < 0.5) {
-      return last_temp_c_;
+  NvmeThermalReader() = default;
+  NvmeThermalReader(const NvmeThermalReader&) = delete;
+  NvmeThermalReader& operator=(const NvmeThermalReader&) = delete;
+  ~NvmeThermalReader() { StopSampler(); }
+
+  // The last published reading, or the override. Safe on any thread; does no I/O. A reading older
+  // than the maximum age (a stalled sampler, a sysfs read that hangs) reads as +inf: fail closed.
+  double CachedCelsius() const noexcept {
+    if (has_override_.load(std::memory_order_acquire)) return override_c_.load(std::memory_order_relaxed);
+    const int64_t at = published_at_ns_.load(std::memory_order_acquire);
+    const double temp_c = published_c_.load(std::memory_order_relaxed);
+    if (at != 0 && SteadyNs() - at > max_age_ns_.load(std::memory_order_relaxed)) {
+      return std::numeric_limits<double>::infinity();
     }
-    last_sample_ = now;
-    has_sample_ = true;
-    last_temp_c_ = ProbeSysfs(hwmon_root_);
-    return last_temp_c_;
+    return temp_c;
+  }
+
+  // Probes sysfs on the calling thread and publishes the result. Call it at startup or from the
+  // sampler thread, never from the decode path.
+  double RefreshNow() {
+    std::lock_guard<std::mutex> lock(probe_mu_);
+    return RefreshLocked();
+  }
+
+  // Publishes a first reading synchronously, then refreshes it on a background thread.
+  void StartSampler() {
+    if (sampler_.joinable()) return;
+    RefreshNow();
+    {
+      std::lock_guard<std::mutex> lock(stop_mu_);
+      stop_ = false;
+    }
+    sampler_ = std::thread([this] { SamplerLoop(); });
+  }
+
+  void StopSampler() {
+    {
+      std::lock_guard<std::mutex> lock(stop_mu_);
+      stop_ = true;
+    }
+    stop_cv_.notify_all();
+    if (sampler_.joinable()) sampler_.join();
   }
 
   void SetOverride(std::optional<double> temp_c) {
-    std::lock_guard<std::mutex> lock(mu_);
-    override_c_ = temp_c;
+    if (temp_c.has_value()) override_c_.store(*temp_c, std::memory_order_relaxed);
+    has_override_.store(temp_c.has_value(), std::memory_order_release);
   }
 
   void SetHwmonRootForTest(std::filesystem::path root) {
-    std::lock_guard<std::mutex> lock(mu_);
+    std::lock_guard<std::mutex> lock(probe_mu_);
     hwmon_root_ = std::move(root);
-    has_sample_ = false;
+    layout_.reset();
+    max_devices_seen_ = 0;
   }
 
+  void SetMaxReadingAgeForTest(std::chrono::milliseconds age) {
+    max_age_ns_.store(std::chrono::duration_cast<std::chrono::nanoseconds>(age).count(), std::memory_order_relaxed);
+  }
+
+  void SetSamplePeriodForTest(std::chrono::milliseconds period) {
+    {
+      std::lock_guard<std::mutex> lock(stop_mu_);
+      period_ = period;
+    }
+    stop_cv_.notify_all();
+  }
+
+  // Sysfs probes run on the calling thread. Tests use it to prove the decode thread does none.
+  static uint64_t SysfsProbesOnThisThread() noexcept { return ThreadProbes(); }
+
+  // One full probe: resolve the sensor paths, then read them.
   static double ProbeSysfs(const std::filesystem::path& root = "/sys/class/hwmon") {
-    namespace fs = std::filesystem;
-    std::error_code root_ec;
-    if (!fs::exists(root, root_ec)) {
-      return root_ec ? std::numeric_limits<double>::infinity() : 40.0;
-    }
-
-    std::error_code dir_ec;
-    fs::directory_iterator it(root, dir_ec);
-    if (dir_ec) return std::numeric_limits<double>::infinity();
-
-    bool found_nvme = false;
-    double host_max = -std::numeric_limits<double>::infinity();
-    const fs::directory_iterator end;
-    for (; it != end; it.increment(dir_ec)) {
-      if (dir_ec) return std::numeric_limits<double>::infinity();
-      const auto name = ReadSmallFile(it->path() / "name");
-      if (!name || *name != "nvme") continue;
-      found_nvme = true;
-
-      bool dev_read_any = false;
-      bool dev_has_sensor2_label = false;
-      bool dev_sensor2_ok = false;
-      double dev_sensor2_max = -std::numeric_limits<double>::infinity();
-      double dev_fallback_max = -std::numeric_limits<double>::infinity();
-
-      for (int idx = 1; idx <= 16; ++idx) {
-        const fs::path input_path = it->path() / ("temp" + std::to_string(idx) + "_input");
-        const fs::path label_path = it->path() / ("temp" + std::to_string(idx) + "_label");
-        const auto label = ReadSmallFile(label_path);
-        const bool is_sensor2 = label && (*label == "Sensor 2" || *label == "sensor 2");
-        if (is_sensor2) dev_has_sensor2_label = true;
-
-        std::error_code file_ec;
-        const bool exists = fs::exists(input_path, file_ec);
-        if (file_ec || !exists) {
-          if (is_sensor2) return std::numeric_limits<double>::infinity();
-          continue;
-        }
-        const auto raw = ReadSmallFile(input_path);
-        if (!raw || raw->empty()) {
-          if (is_sensor2) return std::numeric_limits<double>::infinity();
-          continue;
-        }
-        try {
-          size_t parsed = 0;
-          const double temp_c = std::stod(*raw, &parsed) / 1000.0;
-          if (parsed != raw->size() || !std::isfinite(temp_c)) {
-            if (is_sensor2) return std::numeric_limits<double>::infinity();
-            continue;
-          }
-          dev_read_any = true;
-          dev_fallback_max = std::max(dev_fallback_max, temp_c);
-          if (is_sensor2) {
-            dev_sensor2_ok = true;
-            dev_sensor2_max = std::max(dev_sensor2_max, temp_c);
-          }
-        } catch (...) {
-          if (is_sensor2) return std::numeric_limits<double>::infinity();
-          continue;
-        }
-      }
-
-      if (dev_has_sensor2_label) {
-        if (!dev_sensor2_ok) return std::numeric_limits<double>::infinity();
-        host_max = std::max(host_max, dev_sensor2_max);
-      } else if (dev_read_any) {
-        host_max = std::max(host_max, dev_fallback_max);
-      } else {
-        return std::numeric_limits<double>::infinity();
-      }
-    }
-    if (dir_ec) return std::numeric_limits<double>::infinity();
-    if (!found_nvme) return 40.0;
-    return host_max;
+    return ReadLayout(ResolveLayout(root));
   }
 
  private:
+  struct Sensor {
+    std::filesystem::path input;
+    bool sensor2 = false;
+  };
+  struct Device {
+    std::vector<Sensor> sensors;
+    bool has_sensor2_label = false;
+    bool sensor2_input_missing = false;
+  };
+  struct Layout {
+    bool failed = false;  // enumeration failed: read as +inf
+    bool found_nvme = false;
+    std::vector<Device> devices;
+  };
+
+  static uint64_t& ThreadProbes() noexcept {
+    thread_local uint64_t probes = 0;
+    return probes;
+  }
+
+  // Scans the hwmon root once: name files, labels and which temp*_input files exist.
+  static Layout ResolveLayout(const std::filesystem::path& root) {
+    namespace fs = std::filesystem;
+    ++ThreadProbes();
+    Layout layout;
+    std::error_code root_ec;
+    if (!fs::exists(root, root_ec)) {
+      layout.failed = static_cast<bool>(root_ec);
+      return layout;
+    }
+    std::error_code dir_ec;
+    fs::directory_iterator it(root, dir_ec);
+    if (dir_ec) {
+      layout.failed = true;
+      return layout;
+    }
+    const fs::directory_iterator end;
+    for (; it != end; it.increment(dir_ec)) {
+      if (dir_ec) break;
+      const auto name = ReadSmallFile(it->path() / "name");
+      if (!name || *name != "nvme") continue;
+      layout.found_nvme = true;
+      Device dev;
+      for (int idx = 1; idx <= 16; ++idx) {
+        const fs::path input_path = it->path() / ("temp" + std::to_string(idx) + "_input");
+        const auto label = ReadSmallFile(it->path() / ("temp" + std::to_string(idx) + "_label"));
+        const bool is_sensor2 = label && (*label == "Sensor 2" || *label == "sensor 2");
+        if (is_sensor2) dev.has_sensor2_label = true;
+        std::error_code file_ec;
+        const bool exists = fs::exists(input_path, file_ec);
+        if (file_ec || !exists) {
+          if (is_sensor2) dev.sensor2_input_missing = true;
+          continue;
+        }
+        dev.sensors.push_back(Sensor{input_path, is_sensor2});
+      }
+      layout.devices.push_back(std::move(dev));
+    }
+    if (dir_ec) layout.failed = true;
+    return layout;
+  }
+
+  // Reads only the resolved temp*_input files.
+  static double ReadLayout(const Layout& layout) {
+    constexpr double kFailClosed = std::numeric_limits<double>::infinity();
+    ++ThreadProbes();
+    if (layout.failed) return kFailClosed;
+    if (!layout.found_nvme) return 40.0;
+    double host_max = -std::numeric_limits<double>::infinity();
+    for (const Device& dev : layout.devices) {
+      if (dev.sensor2_input_missing) return kFailClosed;
+      bool read_any = false;
+      bool sensor2_ok = false;
+      double sensor2_max = -std::numeric_limits<double>::infinity();
+      double fallback_max = -std::numeric_limits<double>::infinity();
+      for (const Sensor& s : dev.sensors) {
+        const auto temp_c = ReadMilliCelsius(s.input);
+        if (!temp_c) {
+          if (s.sensor2) return kFailClosed;
+          continue;
+        }
+        read_any = true;
+        fallback_max = std::max(fallback_max, *temp_c);
+        if (s.sensor2) {
+          sensor2_ok = true;
+          sensor2_max = std::max(sensor2_max, *temp_c);
+        }
+      }
+      if (dev.has_sensor2_label) {
+        if (!sensor2_ok) return kFailClosed;
+        host_max = std::max(host_max, sensor2_max);
+      } else if (read_any) {
+        host_max = std::max(host_max, fallback_max);
+      } else {
+        return kFailClosed;
+      }
+    }
+    return host_max;
+  }
+
+  static std::optional<double> ReadMilliCelsius(const std::filesystem::path& p) {
+    const auto raw = ReadSmallFile(p);
+    if (!raw || raw->empty()) return std::nullopt;
+    try {
+      size_t parsed = 0;
+      const double temp_c = std::stod(*raw, &parsed) / 1000.0;
+      if (parsed != raw->size() || !std::isfinite(temp_c)) return std::nullopt;
+      return temp_c;
+    } catch (...) {
+      return std::nullopt;
+    }
+  }
+
+  double RefreshLocked() {
+    // A failed read can mean the device set changed (hotplug, driver rebind), so resolve again.
+    // Without an NVMe device every sample retries discovery, so a drive that appears or comes
+    // back is read on the next sample. The periodic re-resolve catches other layout changes.
+    const auto now = std::chrono::steady_clock::now();
+    if (!layout_.has_value() || !layout_->found_nvme || !std::isfinite(published_c_.load(std::memory_order_relaxed)) ||
+        now - resolved_at_ >= std::chrono::seconds(60)) {
+      layout_ = ResolveLayout(hwmon_root_);
+      resolved_at_ = now;
+    }
+    double temp_c = ReadLayout(*layout_);
+    // A device that was seen and is now gone must not read as the nominal 40 C of a host without
+    // NVMe: keep the gate closed until discovery finds as many devices again.
+    max_devices_seen_ = std::max(max_devices_seen_, layout_->devices.size());
+    if (layout_->devices.size() < max_devices_seen_) temp_c = std::numeric_limits<double>::infinity();
+    published_c_.store(temp_c, std::memory_order_relaxed);
+    published_at_ns_.store(SteadyNs(), std::memory_order_release);
+    return temp_c;
+  }
+
+  static int64_t SteadyNs() noexcept {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+  }
+
+  void SamplerLoop() {
+    std::unique_lock<std::mutex> lock(stop_mu_);
+    while (!stop_) {
+      // Tests can set a 0 ms period; keep a floor so the thread does not spin.
+      const auto period = std::max(period_, std::chrono::milliseconds(1));
+      if (stop_cv_.wait_for(lock, period, [this] { return stop_; })) break;
+      lock.unlock();
+      RefreshNow();
+      lock.lock();
+    }
+  }
+
   static std::string Trim(std::string s) {
     while (!s.empty() && (s.back() == '\n' || s.back() == '\r' || s.back() == ' ' || s.back() == '\t')) s.pop_back();
     size_t i = 0;
@@ -231,12 +533,25 @@ class NvmeThermalReader {
     return Trim(std::move(line));
   }
 
-  std::mutex mu_;
+  std::mutex probe_mu_;  // guards hwmon_root_, layout_, resolved_at_
   std::filesystem::path hwmon_root_ = "/sys/class/hwmon";
-  std::optional<double> override_c_;
-  std::chrono::steady_clock::time_point last_sample_{};
-  bool has_sample_ = false;
-  double last_temp_c_ = 40.0;
+  std::optional<Layout> layout_;
+  std::chrono::steady_clock::time_point resolved_at_{};
+  size_t max_devices_seen_ = 0;
+  // 40.0 C until the first reading, as before the sampler existed; only spill-enabled backends
+  // consult the value, and they call StartSampler(), which publishes a reading first.
+  std::atomic<double> published_c_{40.0};
+  std::atomic<int64_t> published_at_ns_{0};  // 0: nothing published yet
+  // 10 sampler periods: a reading the sampler has not refreshed in that time is not trusted.
+  std::atomic<int64_t> max_age_ns_{int64_t(5'000'000'000)};
+  std::atomic<bool> has_override_{false};
+  std::atomic<double> override_c_{0.0};
+
+  std::mutex stop_mu_;  // guards stop_ and period_
+  std::condition_variable stop_cv_;
+  bool stop_ = false;
+  std::chrono::milliseconds period_{500};
+  std::thread sampler_;
 };
 
 struct SpillStoreConfig {
@@ -389,6 +704,18 @@ class KvPageSpillStore {
   void Flush() {
     std::unique_lock<std::mutex> lock(mu_);
     done_cv_.wait(lock, [this] { return queue_.empty() && !writing_; });
+  }
+
+  // True while a KV page write for key is queued or in progress. Check it before HasPage(): the
+  // worker records the disk entry before it clears the in-progress mark, so the two together see
+  // a page that is either on its way or on disk.
+  bool HasPendingPage(const PageKey& key) {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (writing_ && writing_key_.has_value() && *writing_key_ == key) return true;
+    for (const SpillJob& job : queue_) {
+      if (!job.is_gdp && job.key == key) return true;
+    }
+    return false;
   }
 
   bool HasPage(const PageKey& key) {
@@ -806,6 +1133,7 @@ class KvPageSpillStore {
         job = std::move(queue_.front());
         queue_.pop_front();
         writing_ = true;
+        writing_key_ = job.is_gdp ? std::nullopt : std::optional<PageKey>(job.key);
       }
       bool ok = false;
       const uint64_t payload_bytes = job.payload.size();
@@ -828,6 +1156,7 @@ class KvPageSpillStore {
         std::lock_guard<std::mutex> lock(mu_);
         completed_.push_back(CompletedSpill{job.page_id, job.is_gdp, job.aux_ticket, ok, ok ? payload_bytes : 0});
         writing_ = false;
+        writing_key_.reset();
       }
       done_cv_.notify_all();
     }
@@ -884,6 +1213,7 @@ class KvPageSpillStore {
   std::deque<SpillJob> queue_;
   std::vector<CompletedSpill> completed_;
   bool writing_ = false;
+  std::optional<PageKey> writing_key_;  // KV page of the job in progress; guarded by mu_
   bool stop_ = false;
   std::thread worker_;
 };

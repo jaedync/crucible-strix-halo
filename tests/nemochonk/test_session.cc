@@ -1,9 +1,14 @@
 #include "../../engine/ffi/nemochonk_backend.h"
 #include <array>
+#include <atomic>
 #include <cassert>
+#include <chrono>
 #include <cstring>
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
 #include <random>
+#include <thread>
 #include <unistd.h>
 using namespace crucible::ffi;
 using namespace crucible::nemochonk;
@@ -1073,6 +1078,554 @@ void CheckLookup() {
     assert(n==r.max_tokens && model.state==sum);
   }
 }
+// A paged mock with dynamic segments for the decode hot-path tests (issue #168).
+struct HotPathPagedMock final : Packed {
+  int alloc_calls = 0, extract_kv_calls = 0;
+  bool SupportsPagedKv() const override { return true; }
+  uint32_t ConfigureKvPool(uint32_t req, int n, bool live) override {
+    Configure(n, live);
+    return req;
+  }
+  uint32_t ConfigureDynamicKvPool(uint32_t pps, uint32_t init, uint32_t, int n, bool live) override {
+    Configure(n, live);
+    return pps * init;
+  }
+  void AllocateKvSegment(uint32_t) override { ++alloc_calls; }
+  bool TryAllocateKvSegment(uint32_t seg) override {
+    AllocateKvSegment(seg);
+    return true;
+  }
+  void FreeKvSegment(uint32_t) override {}
+  void CopyPageRows(int32_t, int, int32_t, int, int, bool) override {}
+  void BindSlotPages(int, std::span<const int32_t>) override {}
+  void CopyOverflowToPage(int, int32_t, int, bool) override {}
+  void ExtractGdpCheckpoint(int slot, uint8_t* dst) override {
+    std::memset(dst, 0, crucible::kNemoGdpCheckpointBytes);
+    std::memcpy(dst, &banks[slot].state, sizeof(uint32_t));
+    std::memcpy(dst + 4, &banks[slot].end, sizeof(int));
+  }
+  void RestoreGdpCheckpoint(int slot, const uint8_t* src) override {
+    std::memcpy(&banks[slot].state, src, sizeof(uint32_t));
+    std::memcpy(&banks[slot].end, src + 4, sizeof(int));
+  }
+  void ExtractKvPage(int32_t, uint8_t* dst) override {
+    ++extract_kv_calls;
+    std::memset(dst, 0x5A, crucible::kNemoPagePayloadBytes);
+  }
+  void RestoreKvPage(int32_t, const uint8_t*) override {}
+  void TransferPartialTail(int, int, int, uint8_t*, bool, bool) override {}
+};
+
+static void WriteSmallFile(const std::filesystem::path& p, const std::string& s) {
+  std::ofstream f(p);
+  f << s;
+}
+
+// Issue #168: with --state-dir, every decode step read NVMe hwmon sysfs (a temp*_input read is a
+// SMART admin command to the drive) and /proc pressure files on the GPU submission thread.
+// gpu_busy fell to 57%. The decode path must do no sysfs or procfs reads; a sampler thread
+// refreshes the temperature, and segment contraction runs only on the maintenance path.
+void CheckDecodeHotPathDoesNoHostProbes() {
+  namespace fs = std::filesystem;
+  const fs::path root = fs::path("/tmp") / ("crucible-nemo-hotpath-" + std::to_string(::getpid()));
+  fs::remove_all(root);
+  const fs::path hw = root / "hwmon";
+  fs::create_directories(hw / "hwmon0");
+  WriteSmallFile(hw / "hwmon0/name", "nvme\n");
+  WriteSmallFile(hw / "hwmon0/temp1_label", "Composite\n");
+  WriteSmallFile(hw / "hwmon0/temp1_input", "41000\n");
+  {
+    HotPathPagedMock model;
+    NemoPagedOptions opts;
+    opts.kv_pages_per_segment = 4;
+    opts.kv_min_segments = 1;
+    opts.kv_max_segments = 4;
+    opts.reserve_bytes = 1ULL << 30;
+    opts.state_dir = (root / "state").string();
+    opts.state_disk_gib = 1;
+    opts.state_disk_write_gib_per_day = 10;
+    NemoSession session(model, 1024, true, 64, true, 2, {}, opts);
+    std::atomic<int> pressure_probes{0};
+    session.SetHostPressureProbeForTest([&] {
+      ++pressure_probes;
+      return HostPressureSample{64ULL << 30, 0.0, true};
+    });
+    auto& thermal = session.ThermalReaderForTest();
+    thermal.SetHwmonRootForTest(hw);
+    thermal.SetSamplePeriodForTest(std::chrono::milliseconds(0));
+    assert(thermal.RefreshNow() == 41.0);
+
+    // Leave 2 segments with cold pages so a contraction check is possible on every step.
+    OpenRequest big;
+    big.ids.resize(320);
+    for (int i = 0; i < 320; ++i) big.ids[i] = 7000 + i;
+    big.max_tokens = 2;
+    big.default_stop = false;
+    session.Open(1, big);
+    session.PrefillBatch({1});
+    session.Close(1);
+    assert(session.PagePool()->AllocatedSegments() == 2);
+    assert(session.PagePool()->CanShrinkTailSegment());
+
+    OpenRequest r;
+    r.ids.resize(60);
+    for (int i = 0; i < 60; ++i) r.ids[i] = 300 + i;
+    r.max_tokens = 40;  // crosses the 64-token page boundary, needs no new segment
+    r.default_stop = false;
+    const auto ev = session.Open(2, r);
+    assert(ev.front().kind == CRUCIBLE_EVENT_OPENED);
+    session.PrefillBatch({2});
+
+    const uint64_t thread_probes = NvmeThermalReader::SysfsProbesOnThisThread();
+    const uint64_t drm_probes = HostPressureReader::DrmProbesOnThisThread();
+    const int pressure_before = pressure_probes.load();
+    const uint32_t expands_before = uint32_t(session.PagePool()->Stats().segment_expands);
+    // Stop before the last token: request completion (Release) may contract, by design.
+    for (int step = 0; step < 30; ++step) {
+      for (const auto& e : session.Step({2})) assert(e.kind != CRUCIBLE_EVENT_DONE);
+    }
+    assert(uint32_t(session.PagePool()->Stats().segment_expands) == expands_before);
+    assert(pressure_probes.load() == pressure_before);
+    assert(NvmeThermalReader::SysfsProbesOnThisThread() == thread_probes);
+    assert(HostPressureReader::DrmProbesOnThisThread() == drm_probes);
+    // The 1 Hz kv-pool status poll reports the temperature without a sysfs probe.
+    assert(session.KvPoolStatusJson().find("\"nvme_temp_c\":41.0") != std::string::npos);
+    assert(NvmeThermalReader::SysfsProbesOnThisThread() == thread_probes);
+
+    // The sampler thread still publishes fresh readings for the spill thermal gate. It reads the
+    // resolved temp*_input paths and does not scan the hwmon root again, so a missing name file
+    // does not matter now.
+    std::filesystem::remove(hw / "hwmon0/name");
+    // Replace the file atomically: the 1 ms sampler must not read it half-written.
+    WriteSmallFile(hw / "hwmon0/temp1_input.new", "52000\n");
+    std::filesystem::rename(hw / "hwmon0/temp1_input.new", hw / "hwmon0/temp1_input");
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (thermal.CachedCelsius() != 52.0 && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+    assert(thermal.CachedCelsius() == 52.0);
+    assert(NvmeThermalReader::SysfsProbesOnThisThread() == thread_probes);
+
+    // The maintenance path still contracts segments. The GPU counters refresh on their own thread.
+    session.TickMaintenance();
+    assert(pressure_probes.load() > pressure_before);
+    assert(HostPressureReader::DrmProbesOnThisThread() == drm_probes);
+  }
+  fs::remove_all(root);
+  std::puts("NemoChonk decode hot path does no sysfs or procfs probes (#168) passed");
+}
+// Review of #168: the gate failed open after hot removal. 87 C, then the device went away (inf),
+// then the next scan found no NVMe and published the nominal 40 C of a host without NVMe; when
+// the drive came back at 87 C the reader kept the empty layout for up to 60 s. A device that was
+// seen and then lost must keep the gate closed until discovery finds it again, and a reading that
+// the sampler failed to refresh must expire.
+void CheckThermalGateStaysClosedAfterDeviceLoss() {
+  namespace fs = std::filesystem;
+  const fs::path hw = fs::path("/tmp") / ("crucible-nemo-hwmon-loss-" + std::to_string(::getpid()));
+  fs::remove_all(hw);
+  fs::create_directories(hw);
+  auto attach = [&](const char* milli_c) {
+    fs::create_directories(hw / "hwmon0");
+    WriteSmallFile(hw / "hwmon0/name", "nvme\n");
+    WriteSmallFile(hw / "hwmon0/temp1_label", "Composite\n");
+    WriteSmallFile(hw / "hwmon0/temp1_input", milli_c);
+  };
+  NvmeThermalReader reader;
+  reader.SetHwmonRootForTest(hw);
+  // A host that never had an NVMe device keeps the nominal reading.
+  assert(reader.RefreshNow() == 40.0);
+  attach("87000\n");
+  assert(reader.RefreshNow() == 87.0);  // no NVMe before: every sample retries discovery
+  fs::remove_all(hw / "hwmon0");
+  assert(std::isinf(reader.RefreshNow()));
+  assert(std::isinf(reader.RefreshNow()));
+  assert(std::isinf(reader.CachedCelsius()));
+  attach("87000\n");
+  assert(reader.RefreshNow() == 87.0);
+  // A reading older than the maximum age reads as +inf, so a stalled sampler closes the gate.
+  reader.SetMaxReadingAgeForTest(std::chrono::milliseconds(1));
+  std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  assert(std::isinf(reader.CachedCelsius()));
+  reader.SetMaxReadingAgeForTest(std::chrono::seconds(5));
+  assert(reader.CachedCelsius() == 87.0);
+  fs::remove_all(hw);
+  std::puts("NemoChonk thermal gate stays closed after NVMe device loss passed");
+}
+
+// Live traffic showed cold_evictions 168 with segment_expands 0 and 64 GiB free RAM: the pool
+// evicted cached pages of active conversations although it could grow. It must grow a segment
+// while host headroom permits, and evict cold pages only at the host or GTT ceiling.
+void CheckExpandBeforeEvictingColdPages() {
+  auto run = [](HostPressureSample sample) {
+    HotPathPagedMock model;
+    NemoPagedOptions opts;
+    opts.kv_pages_per_segment = 4;
+    opts.kv_min_segments = 1;
+    opts.kv_max_segments = 4;
+    opts.reserve_bytes = 8ULL << 30;
+    NemoSession session(model, 1024, true, 64, true, 2, {}, opts);
+    session.SetHostPressureOverrideForTest(sample);
+    OpenRequest a;
+    a.ids.resize(192);
+    for (int i = 0; i < 192; ++i) a.ids[i] = 100 + i;
+    a.max_tokens = 2;
+    a.default_stop = false;
+    session.Open(1, a);
+    session.PrefillBatch({1});
+    session.Close(1);
+    assert(session.PagePool()->Counts().cold_cached_pages == 3);
+    OpenRequest b = a;
+    for (int i = 0; i < 192; ++i) b.ids[i] = 9000 + i;
+    session.Open(2, b);
+    session.PrefillBatch({2});
+    session.Close(2);
+    session.PagePool()->CheckInvariants();
+    // No --state-dir: no thermal sampler, so the status reports no temperature.
+    assert(session.KvPoolStatusJson().find("\"nvme_temp_c\":null") != std::string::npos);
+    return std::pair{session.PagePool()->Stats().segment_expands, session.PagePool()->Stats().cold_evictions};
+  };
+  const auto [roomy_expands, roomy_evictions] = run(HostPressureSample{64ULL << 30, 0.0, true});
+  assert(roomy_expands >= 1);
+  assert(roomy_evictions == 0);
+  // At the host ceiling (available RAM below the reserve) cold pages are the only source.
+  const auto [tight_expands, tight_evictions] = run(HostPressureSample{4ULL << 30, 0.0, true});
+  assert(tight_expands == 0);
+  assert(tight_evictions >= 1);
+  // Inside an LXC container MemAvailable shows the host total and misses GPU allocations. The
+  // GTT counters near their total must stop the expansion.
+  HostPressureSample lxc{120ULL << 30, 0.0, true};
+  lxc.gpu = GpuMemCounters{/*gtt_used=*/99ULL << 30, /*gtt_total=*/100ULL << 30, /*vram_used=*/0, /*vram_total=*/0,
+                           /*pool_bytes_at_sample=*/0};
+  const auto [gtt_expands, gtt_evictions] = run(lxc);
+  assert(gtt_expands == 0);
+  assert(gtt_evictions >= 1);
+  // The same counters with room to spare do not block it.
+  lxc.gpu->gtt_used = 40ULL << 30;
+  const auto [gtt_ok_expands, gtt_ok_evictions] = run(lxc);
+  assert(gtt_ok_expands >= 1);
+  assert(gtt_ok_evictions == 0);
+
+  // The amdgpu counters come from the card with the largest GTT; connectors are skipped. The
+  // reader keeps the last reading and the pool size at that time for later decisions.
+  {
+    namespace fs = std::filesystem;
+    const fs::path drm = fs::path("/tmp") / ("crucible-drm-test-" + std::to_string(::getpid()));
+    fs::remove_all(drm);
+    assert(!HostPressureReader::ProbeDrm(drm).has_value());
+    fs::create_directories(drm / "card0/device");
+    fs::create_directories(drm / "card0-DP-1/device");
+    fs::create_directories(drm / "card1/device");
+    WriteSmallFile(drm / "card0/device/mem_info_gtt_total", "107374182400\n");
+    WriteSmallFile(drm / "card0/device/mem_info_gtt_used", "53687091200\n");
+    WriteSmallFile(drm / "card0/device/mem_info_vram_total", "536870912\n");
+    WriteSmallFile(drm / "card0/device/mem_info_vram_used", "268435456\n");
+    WriteSmallFile(drm / "card0-DP-1/device/mem_info_gtt_total", "999999999999\n");
+    WriteSmallFile(drm / "card0-DP-1/device/mem_info_gtt_used", "0\n");
+    WriteSmallFile(drm / "card1/device/mem_info_gtt_total", "1073741824\n");
+    WriteSmallFile(drm / "card1/device/mem_info_gtt_used", "0\n");
+    const auto g = HostPressureReader::ProbeDrm(drm);
+    assert(g.has_value() && g->gtt_total == (100ULL << 30) && g->gtt_used == (50ULL << 30));
+    assert(g->vram_total == (512ULL << 20) && g->vram_used == (256ULL << 20));
+    HostPressureReader reader;
+    reader.SetDrmRootForTest(drm);
+    reader.SetProbeHookForTest([] { return HostPressureSample{120ULL << 30, 0.0, true}; });
+    assert(!reader.ReadFresh().gpu.has_value());
+    reader.RefreshGpuMem(/*pool_bytes=*/10ULL << 30);
+    const auto s = reader.ReadFresh();
+    assert(s.gpu.has_value() && s.gpu->pool_bytes_at_sample == (10ULL << 30));
+    // 100 GiB GTT + 0.5 GiB VRAM, 50.25 GiB used, 8 GiB reserve: a 40 GiB segment fits, until the
+    // pool itself grows by 10 GiB after the reading.
+    assert(GpuMemHasRoomForSegment(s, 10ULL << 30, 40ULL << 30, 8ULL << 30));
+    assert(!GpuMemHasRoomForSegment(s, 20ULL << 30, 40ULL << 30, 8ULL << 30));
+    fs::remove_all(drm);
+  }
+  std::puts("NemoChonk expands segments before it evicts cold pages passed");
+}
+// Field report (v0.49.0, 4 sessions at 85K-210K tokens): the pool stayed at 8 of 121 segments and
+// evicted each session's cached tail with about 60 GB free, so the hit rate fell from 93-100% to 80%.
+// Four sessions that grow past the allocated segments must expand, not evict, while headroom remains.
+void CheckFourSessionsExpandWithoutEvicting() {
+  HotPathPagedMock model;
+  NemoPagedOptions opts;
+  opts.kv_pages_per_segment = 4;
+  opts.kv_min_segments = 1;
+  opts.kv_max_segments = 32;
+  opts.reserve_bytes = 8ULL << 30;
+  NemoSession session(model, 4096, true, 4096, true, 4, {}, opts);
+  session.SetHostPressureOverrideForTest(HostPressureSample{64ULL << 30, 0.0, true});
+  std::array<OpenRequest, 4> conv;
+  for (int c = 0; c < 4; ++c) {
+    conv[c].ids.resize(150);
+    for (int i = 0; i < 150; ++i) conv[c].ids[i] = 1000 * (c + 1) + i;
+    conv[c].max_tokens = 6;
+    conv[c].default_stop = false;
+  }
+  for (int turn = 0; turn < 3; ++turn) {
+    // All 4 sessions are live together, as in multi-agent traffic.
+    for (int c = 0; c < 4; ++c) {
+      const auto ev = session.Open(uint64_t(1000 + 100 * turn + c), conv[c]);
+      assert(ev.front().kind == CRUCIBLE_EVENT_OPENED);
+      if (turn > 0) assert(ev.front().cached_tokens > 0);
+    }
+    std::vector<uint64_t> ids;
+    for (int c = 0; c < 4; ++c) ids.push_back(uint64_t(1000 + 100 * turn + c));
+    std::array<std::vector<int>, 4> gen;
+    auto collect = [&](const Events& evs) {
+      for (const auto& e : evs) {
+        if (e.kind != CRUCIBLE_EVENT_TOKEN) continue;
+        for (int c = 0; c < 4; ++c) if (e.request_id == uint64_t(1000 + 100 * turn + c)) gen[c].push_back(e.token);
+      }
+    };
+    collect(session.PrefillBatch(ids));
+    for (int step = 0; step < 16; ++step) {
+      std::vector<uint64_t> live;
+      for (int c = 0; c < 4; ++c) if (int(gen[c].size()) < conv[c].max_tokens) live.push_back(ids[c]);
+      if (live.empty()) break;
+      collect(session.Step(live));
+    }
+    for (int c = 0; c < 4; ++c) {
+      conv[c].ids.insert(conv[c].ids.end(), gen[c].begin(), gen[c].end());
+      for (int i = 0; i < 90; ++i) conv[c].ids.push_back(50000 + 1000 * c + 100 * turn + i);
+    }
+  }
+  session.PagePool()->CheckInvariants();
+  assert(session.PagePool()->Stats().segment_expands > 0);
+  assert(session.PagePool()->Stats().cold_evictions == 0);
+  std::puts("NemoChonk 4 growing sessions expand without evicting passed");
+}
+
+// Runs one turn to completion and returns the generated tokens.
+static std::vector<int> RunTurn(NemoSession& session, uint64_t id, const OpenRequest& r, int* cached = nullptr) {
+  const auto opened = session.Open(id, r);
+  assert(opened.front().kind == CRUCIBLE_EVENT_OPENED);
+  if (cached) *cached = opened.front().cached_tokens;
+  std::vector<int> out;
+  bool done = false;
+  for (const auto& e : session.PrefillBatch({id})) {
+    if (e.kind == CRUCIBLE_EVENT_TOKEN) out.push_back(e.token);
+    done = done || e.kind == CRUCIBLE_EVENT_DONE;
+  }
+  while (!done) {
+    for (const auto& e : session.Step({id})) {
+      if (e.kind == CRUCIBLE_EVENT_TOKEN) out.push_back(e.token);
+      done = done || e.kind == CRUCIBLE_EVENT_DONE;
+    }
+  }
+  return out;
+}
+
+// Live traffic grew by about 60 MiB per turn: each turn added 2 off-grid checkpoints (prompt end
+// and turn end) with a 30 MiB GDP state, and the older ones on the same conversation stayed.
+void CheckOffGridCheckpointsSupersededAndPruned() {
+  HotPathPagedMock model;
+  NemoPagedOptions opts;
+  opts.kv_pool_pages = 64;
+  NemoSession session(model, 4096, true, 4096, true, 2, {}, opts);
+  OpenRequest r;
+  r.ids.resize(100);
+  for (int i = 0; i < 100; ++i) r.ids[i] = 200 + i;
+  r.max_tokens = 9;
+  r.default_stop = false;
+  OpenRequest last_prompt;
+  size_t prev_turn_end = 0;
+  for (int turn = 0; turn < 5; ++turn) {
+    int cached = 0;
+    last_prompt = r;
+    const auto gen = RunTurn(session, uint64_t(10 + turn), r, &cached);
+    // Each turn resumes from the previous turn end (prompt + generated tokens except the last).
+    assert(size_t(cached) == prev_turn_end);
+    prev_turn_end = r.ids.size() + gen.size() - 1;
+    // Prompt end and turn end of the newest turn only, not 2 more per turn.
+    assert(session.OffGridCheckpointCountForTest() == 2);
+    r.ids.insert(r.ids.end(), gen.begin(), gen.end());
+    for (int i = 0; i < 13; ++i) r.ids.push_back(5000 + 31 * turn + i);
+  }
+  // A regenerate of the last turn still resumes from its prompt-end checkpoint.
+  int regen_cached = 0;
+  RunTurn(session, 99, last_prompt, &regen_cached);
+  assert(size_t(regen_cached) == last_prompt.ids.size());
+
+  // Once the pages under the checkpoints are evicted (no spill tier), maintenance drops them.
+  assert(session.OffGridCheckpointCountForTest() > 0);
+  session.SpillColdPages(1000);
+  assert(session.PagePool()->Counts().cold_cached_pages == 0);
+  session.TickMaintenance();
+  assert(session.OffGridCheckpointCountForTest() == 0);
+  assert(session.OffGridCheckpointBytesForTest() == 0);
+
+  // A shared_prefix_tokens checkpoint (a system prompt that other conversations reuse) stays.
+  {
+    HotPathPagedMock shared_model;
+    NemoSession shared_session(shared_model, 4096, true, 4096, true, 2, {}, opts);
+    OpenRequest s = r;
+    s.ids.resize(100);
+    s.shared_prefix_tokens = 70;
+    for (int turn = 0; turn < 3; ++turn) {
+      const auto gen = RunTurn(shared_session, uint64_t(200 + turn), s);
+      assert(shared_session.OffGridCheckpointCountForTest() == 3);
+      s.ids.insert(s.ids.end(), gen.begin(), gen.end());
+      for (int i = 0; i < 13; ++i) s.ids.push_back(7000 + 31 * turn + i);
+    }
+    OpenRequest other = s;
+    other.ids.resize(70);
+    for (int i = 0; i < 20; ++i) other.ids.push_back(9100 + i);
+    const auto hit = shared_session.Open(300, other);
+    assert(hit.front().cached_tokens == 70);
+    shared_session.Close(300);
+  }
+  std::puts("NemoChonk off-grid checkpoints superseded and pruned passed");
+}
+
+// Review of the supersede rule: it dropped explicit branch points. The test_cache.cc n=83
+// sequence (prompt with cache_prefix_tokens=76, a follow-up turn, then a branch at 76) resumed
+// from 76 on main and from 0 with the rule. A checkpoint that a later request marks as shared must
+// gain the same protection, even when that request restores past the boundary and never captures.
+void CheckBranchCheckpointsSurviveSupersede() {
+  NemoPagedOptions opts;
+  opts.kv_pool_pages = 64;
+  {
+    HotPathPagedMock model;
+    NemoSession session(model, 4096, true, 4096, true, 2, {}, opts);
+    OpenRequest first;
+    first.ids = {1, 17};
+    for (int i = 2; i < 83 - 8; ++i) first.ids.push_back(1000 + (i * 719) % 13000);
+    first.ids.insert(first.ids.end(), {18, 3, 14603, 1460, 1032, 1050, 1063, 4});
+    first.max_tokens = 9;
+    first.default_stop = false;
+    first.cache_prefix_tokens = 83 - 7;
+    const auto reply = RunTurn(session, 1, first);
+    OpenRequest append = first;
+    append.ids.insert(append.ids.end(), reply.begin(), reply.end());
+    append.ids.insert(append.ids.end(), {2, 3, 110870, 4});
+    int append_cached = 0;
+    RunTurn(session, 2, append, &append_cached);
+    assert(append_cached == 83 + 9 - 1);
+    OpenRequest branch = first;
+    branch.ids.resize(size_t(first.cache_prefix_tokens));
+    branch.ids.insert(branch.ids.end(), {3, 1032, 4});
+    int branch_cached = 0;
+    RunTurn(session, 3, branch, &branch_cached);
+    assert(branch_cached == 76);
+  }
+  {
+    HotPathPagedMock model;
+    NemoSession session(model, 4096, true, 4096, true, 2, {}, opts);
+    OpenRequest first;
+    first.ids.resize(70);
+    for (int i = 0; i < 70; ++i) first.ids[i] = 400 + i;
+    first.max_tokens = 5;
+    first.default_stop = false;
+    const auto gen = RunTurn(session, 10, first);
+    // The second turn names the first prompt as shared after the fact.
+    OpenRequest second = first;
+    second.ids.insert(second.ids.end(), gen.begin(), gen.end());
+    for (int i = 0; i < 13; ++i) second.ids.push_back(6000 + i);
+    second.shared_prefix_tokens = 70;
+    RunTurn(session, 11, second);
+    OpenRequest other = first;
+    for (int i = 0; i < 20; ++i) other.ids.push_back(9200 + i);
+    int other_cached = 0;
+    RunTurn(session, 12, other, &other_cached);
+    assert(other_cached == 70);
+  }
+  std::puts("NemoChonk branch checkpoints survive supersede passed");
+}
+
+// Review of orphan pruning: a page under a checkpoint can be on its way to SSD (queued or being
+// written) with its tree node already gone. HasPage() is false until the write ends, so pruning
+// dropped the checkpoint (a shared one too), and the next request reloaded the page from SSD but
+// could not resume from the checkpoint.
+void CheckOrphanPruneWaitsForPendingSpills() {
+  namespace fs = std::filesystem;
+  const fs::path dir = fs::path("/tmp") / ("crucible-nemo-prune-pending-" + std::to_string(::getpid()));
+  fs::remove_all(dir);
+  {
+    HotPathPagedMock model;
+    NemoPagedOptions opts;
+    opts.kv_pool_pages = 64;
+    opts.state_dir = dir.string();
+    opts.state_disk_gib = 1;
+    opts.state_disk_write_gib_per_day = 10;
+    opts.state_disk_write_delay_ms = 250;
+    NemoSession session(model, 4096, true, 4096, true, 2, {}, opts);
+    session.SetNvmeTempOverrideForTest(45.0);
+    session.SetHostPressureOverrideForTest(HostPressureSample{64ULL << 30, 0.0, true});
+    OpenRequest s;
+    s.ids.resize(100);
+    for (int i = 0; i < 100; ++i) s.ids[i] = 800 + i;
+    s.shared_prefix_tokens = 70;
+    s.max_tokens = 5;
+    s.default_stop = false;
+    RunTurn(session, 1, s);
+    session.FlushSpills();  // write-throughs from Close
+    const size_t before = session.OffGridCheckpointCountForTest();
+    assert(before > 0);
+    assert(session.SpillColdPages(1000) > 0);
+    session.TickMaintenance();  // the spill writes are still queued (250 ms each)
+    assert(session.OffGridCheckpointCountForTest() == before);
+    session.FlushSpills();
+    session.TickMaintenance();
+    assert(session.OffGridCheckpointCountForTest() == before);
+    OpenRequest other = s;
+    other.ids.resize(70);
+    for (int i = 0; i < 20; ++i) other.ids.push_back(9300 + i);
+    int cached = 0;
+    RunTurn(session, 2, other, &cached);
+    assert(cached == 70);
+  }
+  fs::remove_all(dir);
+  std::puts("NemoChonk orphan prune waits for pending spills passed");
+}
+
+// Review of the GTT check: the pool adds its own growth since the last reading, but other processes
+// can allocate GPU memory during long decode, and the counters were read only at open and tick.
+// They must refresh on a background thread, an expired reading must block growth once counters
+// were readable, and VRAM counts only when both of its counters are readable.
+void CheckGpuCountersRefreshInBackground() {
+  namespace fs = std::filesystem;
+  const fs::path drm = fs::path("/tmp") / ("crucible-drm-bg-" + std::to_string(::getpid()));
+  fs::remove_all(drm);
+  fs::create_directories(drm / "card0/device");
+  auto put = [&](const char* name, uint64_t gib) {
+    WriteSmallFile(drm / "card0/device" / (std::string(name) + ".new"), std::to_string(gib << 30) + "\n");
+    fs::rename(drm / "card0/device" / (std::string(name) + ".new"), drm / "card0/device" / name);
+  };
+  put("mem_info_gtt_total", 100);
+  put("mem_info_gtt_used", 90);
+  constexpr uint64_t kSeg = 1ULL << 30, kReserve = 8ULL << 30, kPool = 10ULL << 30;
+  {
+    HostPressureReader reader;
+    reader.SetDrmRootForTest(drm);
+    reader.SetProbeHookForTest([] { return HostPressureSample{120ULL << 30, 0.0, true}; });
+    reader.NotePoolBytes(kPool);
+    reader.StartGpuSampler(std::chrono::milliseconds(1));
+    assert(GpuMemHasRoomForSegment(reader.ReadFresh(), kPool, kSeg, kReserve));
+    // Another process allocates 2 GiB; the pool itself does not grow.
+    put("mem_info_gtt_used", 92);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (std::chrono::steady_clock::now() < deadline) {
+      const auto s = reader.ReadFresh();
+      if (s.gpu.has_value() && s.gpu->gtt_used == (92ULL << 30)) break;
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    assert(!GpuMemHasRoomForSegment(reader.ReadFresh(), kPool, kSeg, kReserve));
+    // Counters that were readable and are now gone block growth.
+    put("mem_info_gtt_used", 50);
+    reader.StopGpuSampler();
+    reader.SetGpuMaxAgeForTest(std::chrono::milliseconds(1));
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    assert(reader.ReadFresh().gpu_stale);
+    assert(!GpuMemHasRoomForSegment(reader.ReadFresh(), kPool, kSeg, kReserve));
+  }
+  // VRAM total without VRAM used must not add capacity.
+  put("mem_info_gtt_used", 92);
+  put("mem_info_vram_total", 16);
+  const auto g = HostPressureReader::ProbeDrm(drm);
+  assert(g.has_value() && g->vram_total == 0 && g->vram_used == 0);
+  put("mem_info_vram_used", 16);
+  const auto both = HostPressureReader::ProbeDrm(drm);
+  assert(both.has_value() && both->vram_total == (16ULL << 30) && both->vram_used == (16ULL << 30));
+  fs::remove_all(drm);
+  std::puts("NemoChonk GPU counters refresh in the background passed");
+}
 int main() {
   CheckLookup();
   for (int width=1;width<=kMaxSlots;++width) {
@@ -1840,6 +2393,8 @@ int main() {
       opts.state_disk_gib = 1;
       opts.state_disk_write_gib_per_day = 10;
       NemoSession session(model, 512, true, 128, true, 4, {}, opts);
+      // The write-through count below needs an open thermal gate, whatever the real drive reads.
+      session.SetNvmeTempOverrideForTest(45.0);
       assert(session.PagePool() && session.PagePool()->TotalPages() == 8);
       assert(session.SpillStore() != nullptr);
 
@@ -1869,6 +2424,8 @@ int main() {
       auto ev_cont = session.Open(3, r_cont);
       assert(ev_cont.front().cached_tokens == 128);
       session.Close(3);
+      // The prefix hit proves both pages shared, so Close(3) writes them through to SSD (#169).
+      assert(model.extract_kv_calls == 2);
 
       // 4. Async SSD spill of cold leaves -> persists to state_dir and frees UMA pages!
       session.SetNvmeTempOverrideForTest(45.0);
@@ -1877,7 +2434,7 @@ int main() {
       session.FlushSpills();
       assert(session.PagePool()->Counts().cold_cached_pages == 0);
       assert(session.PagePool()->Counts().free_pages == 8);
-      assert(model.extract_kv_calls == 2);
+      assert(model.extract_kv_calls == 4);
 
       // 5. Reopen stock prompt -> reloads BOTH pages + GDP checkpoint from SSD with SHA-256 verification!
       auto ev_reload = session.Open(4, r_cont);
@@ -2668,4 +3225,12 @@ int main() {
     }
     std::puts("NemoChonk Phase 2C dynamic segments, LIFO pause, length ceiling, and telemetry passed");
   }
+  CheckDecodeHotPathDoesNoHostProbes();
+  CheckExpandBeforeEvictingColdPages();
+  CheckOffGridCheckpointsSupersededAndPruned();
+  CheckFourSessionsExpandWithoutEvicting();
+  CheckThermalGateStaysClosedAfterDeviceLoss();
+  CheckBranchCheckpointsSurviveSupersede();
+  CheckOrphanPruneWaitsForPendingSpills();
+  CheckGpuCountersRefreshInBackground();
 }

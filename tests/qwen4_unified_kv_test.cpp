@@ -1436,6 +1436,244 @@ void TestBoundedProtectedDiskCapAndRestartPersistence() {
 
 }  // namespace
 
+// Issue #168: with --state-dir, every decode command read NVMe hwmon sysfs (a SMART admin command
+// per temp*_input) and /proc pressure files on the GPU submission thread. Decode commands must do
+// neither; the thermal sampler thread and the maintenance commands (open, close, ping) do them.
+void TestDecodeCommandsDoNoHostProbes() {
+  struct PooledMockEngine : MockEngine {
+    void EnableProfile(bool) {}
+    void Report(int) {}
+    void RestorePagedPrefixState(int slot, std::span<const int> prefix) {
+      histories[slot].assign(prefix.begin(), prefix.end());
+    }
+  };
+  struct VecOutput : BatchServeOutput {
+    std::vector<std::string> lines;
+    void Line(std::string_view line) override { lines.emplace_back(line); }
+    void Flush() override {}
+  };
+  namespace fs = std::filesystem;
+  const fs::path root = fs::temp_directory_path() / ("qwen4_hotpath_test_" + std::to_string(::getpid()));
+  fs::remove_all(root);
+  fs::create_directories(root / "hwmon/hwmon0");
+  fs::create_directories(root / "state");
+  ::chmod((root / "state").c_str(), 0700);
+  auto write_file = [](const fs::path& p, const char* s) {
+    std::FILE* fp = std::fopen(p.c_str(), "w");
+    CHECK(fp != nullptr);
+    std::fputs(s, fp);
+    std::fclose(fp);
+  };
+  write_file(root / "hwmon/hwmon0/name", "nvme\n");
+  write_file(root / "hwmon/hwmon0/temp1_input", "41000\n");
+
+  constexpr size_t kPageBytes = 64 * 128;
+  constexpr size_t kGdnBytes = 256;
+  MockQsaKvSlab slab(kPageBytes, kGdnBytes, 2);
+  QsaKvPoolOptions opts;
+  opts.max_slots = 2;
+  opts.pages_per_segment = 4;
+  opts.min_segments = 1;
+  opts.max_segments = 2;
+  opts.page_payload_bytes = kPageBytes;
+  opts.page_budget_bytes = kPageBytes;
+  opts.recurrent_checkpoint_bytes = kGdnBytes;
+  opts.cache_budget_bytes = 16 * kGdnBytes;
+  opts.state_dir = (root / "state").string();
+  opts.state_disk_gib = 1;
+  opts.state_disk_write_gib_per_day = 10;
+  opts.runtime_identity_key = "qwen4-test-hotpath";
+  {
+    QsaUnifiedKvController ctrl(slab, opts);
+    int pressure_probes = 0;
+    ctrl.SetHostPressureProbeForTest([&] {
+      ++pressure_probes;
+      return nemochonk::HostPressureSample{64ULL << 30, 0.0, true};
+    });
+    auto& thermal = ctrl.ThermalReaderForTest();
+    thermal.SetHwmonRootForTest(root / "hwmon");
+    thermal.SetSamplePeriodForTest(std::chrono::milliseconds(0));
+    CHECK(thermal.RefreshNow() == 41.0);
+
+    PooledMockEngine engine;
+    engine.context = 512;
+    engine.prefill_rows = 64;
+    BatchSession<PooledMockEngine> session(engine, 2);
+    session.SetUnifiedKvPool(&ctrl);
+    VecOutput out;
+    BatchCommandLoop<PooledMockEngine> loop(engine, session, 512, out);
+    auto open_cmd = [](uint64_t id, const std::vector<int32_t>& ids, int max_tok) {
+      std::string s = R"({"op":"open","request_id":)" + std::to_string(id) + R"(,"request":{"ids":[)";
+      for (size_t i = 0; i < ids.size(); ++i) {
+        if (i) s += ',';
+        s += std::to_string(ids[i]);
+      }
+      s += R"(],"max_tokens":)" + std::to_string(max_tok) + R"(,"spec":0,"stop_ids":[248044]}})";
+      return s;
+    };
+
+    // Leave 2 segments with cold pages so a contraction check is possible after every command.
+    CHECK(loop.Handle(open_cmd(1, MakeTokens(3000, 320), 2), false));
+    for (int chunk = 0; chunk < 5; ++chunk) CHECK(loop.Handle(R"({"op":"prefill","request_id":1})", false));
+    CHECK(loop.Handle(R"({"op":"close","request_id":1})", false));
+    CHECK(ctrl.Pool().AllocatedSegments() == 2);
+    CHECK(ctrl.Pool().CanShrinkTailSegment());
+
+    CHECK(loop.Handle(open_cmd(2, MakeTokens(500, 60), 40), false));
+    CHECK(loop.Handle(R"({"op":"prefill","request_id":2})", false));
+    out.lines.clear();
+
+    const uint64_t thread_probes = nemochonk::NvmeThermalReader::SysfsProbesOnThisThread();
+    const int pressure_before = pressure_probes;
+    const uint64_t expands_before = ctrl.Pool().Stats().segment_expands;
+    for (int step = 0; step < 30; ++step) CHECK(loop.Handle(R"({"op":"step","request_ids":[2]})", false));
+    for (const auto& l : out.lines) CHECK(l.find(R"("event":"done")") == std::string::npos);
+    CHECK(ctrl.Pool().Stats().segment_expands == expands_before);
+    CHECK(pressure_probes == pressure_before);
+    CHECK(nemochonk::NvmeThermalReader::SysfsProbesOnThisThread() == thread_probes);
+    out.lines.clear();
+    CHECK(loop.Handle(R"({"op":"kv_pool_status"})", false));
+    CHECK(out.lines[0].find(R"("nvme_temp_c":41.0)") != std::string::npos);
+    CHECK(nemochonk::NvmeThermalReader::SysfsProbesOnThisThread() == thread_probes);
+
+    // The idle ping still runs maintenance (contraction checks).
+    CHECK(loop.Handle(R"({"op":"ping"})", false));
+    CHECK(pressure_probes > pressure_before);
+    CHECK(loop.Handle(R"({"op":"close","request_id":2})", false));
+  }
+  fs::remove_all(root);
+  std::printf("PASS TestDecodeCommandsDoNoHostProbes\n");
+}
+
+// Live traffic showed cold_evictions 168 with segment_expands 0 and 64 GiB free RAM. The pool must
+// grow a segment while host headroom permits, and evict cold pages only at the ceiling.
+void TestExpandBeforeEvictingColdPages() {
+  constexpr size_t kPageBytes = 64 * 128;
+  constexpr size_t kGdnBytes = 256;
+  auto run = [&](nemochonk::HostPressureSample sample) {
+    MockQsaKvSlab slab(kPageBytes, kGdnBytes, 2);
+    QsaKvPoolOptions opts;
+    opts.max_slots = 2;
+    opts.pages_per_segment = 4;
+    opts.min_segments = 1;
+    opts.max_segments = 4;
+    opts.page_payload_bytes = kPageBytes;
+    opts.recurrent_checkpoint_bytes = kGdnBytes;
+    opts.reserve_bytes = 8ULL << 30;
+    QsaUnifiedKvController ctrl(slab, opts);
+    ctrl.SetHostPressureOverrideForTest(sample);
+    CHECK(ctrl.OpenRequest(1, 0, 1, kLocalTenant, MakeTokens(1000, 192), {}, "auto").ok);
+    ctrl.CanonicalizeCompleted(0, 192);
+    ctrl.ReleaseSlot(0, 192, /*keep_in_cache=*/true);
+    CHECK(ctrl.Pool().Counts().cold_cached_pages == 3);
+    CHECK(ctrl.OpenRequest(2, 0, 2, kLocalTenant, MakeTokens(5000, 192), {}, "auto").ok);
+    ctrl.ReleaseSlot(0, 192, /*keep_in_cache=*/false);
+    ctrl.Pool().CheckInvariants();
+    return std::pair{ctrl.Pool().Stats().segment_expands, ctrl.Pool().Stats().cold_evictions};
+  };
+  const auto [roomy_expands, roomy_evictions] = run(nemochonk::HostPressureSample{64ULL << 30, 0.0, true});
+  CHECK(roomy_expands >= 1);
+  CHECK(roomy_evictions == 0);
+  const auto [tight_expands, tight_evictions] = run(nemochonk::HostPressureSample{4ULL << 30, 0.0, true});
+  CHECK(tight_expands == 0);
+  CHECK(tight_evictions >= 1);
+  // LXC: MemAvailable shows the host total, but GTT is nearly full. No expand.
+  nemochonk::HostPressureSample lxc{120ULL << 30, 0.0, true};
+  lxc.gpu = nemochonk::GpuMemCounters{99ULL << 30, 100ULL << 30, 0, 0, 0};
+  const auto [gtt_expands, gtt_evictions] = run(lxc);
+  CHECK(gtt_expands == 0);
+  CHECK(gtt_evictions >= 1);
+  std::printf("PASS TestExpandBeforeEvictingColdPages\n");
+}
+
+// Review: an SSD reload allocated each page with urgent allocation, which evicts cold pages of
+// other conversations at once, before the open path checked expansion. With headroom, the pool
+// must grow a segment for the reload instead.
+void TestSsdReloadExpandsBeforeEvicting() {
+  namespace fs = std::filesystem;
+  const fs::path tmp_dir = fs::temp_directory_path() / ("qwen4_kv_reload_expand_" + std::to_string(::getpid()));
+  fs::remove_all(tmp_dir);
+  fs::create_directories(tmp_dir);
+  ::chmod(tmp_dir.c_str(), 0700);
+  constexpr size_t kPageBytes = 64 * 128;
+  constexpr size_t kGdnBytes = 256;
+  MockQsaKvSlab slab(kPageBytes, kGdnBytes, 2);
+  QsaKvPoolOptions opts;
+  opts.max_slots = 2;
+  opts.pages_per_segment = 4;
+  opts.min_segments = 1;
+  opts.max_segments = 4;
+  opts.page_payload_bytes = kPageBytes;
+  opts.recurrent_checkpoint_bytes = kGdnBytes;
+  opts.cache_budget_bytes = 16 * kGdnBytes;
+  opts.reserve_bytes = 8ULL << 30;
+  opts.state_dir = tmp_dir.string();
+  opts.state_disk_gib = 1;
+  opts.state_disk_write_gib_per_day = 10;
+  opts.runtime_identity_key = "qwen4_moe|fp16|bf16|exact=0|ablate=off|v1";
+  {
+    QsaUnifiedKvController ctrl(slab, opts);
+    ctrl.SetNvmeTempOverrideForTest(48.0);
+    ctrl.SetHostPressureOverrideForTest(nemochonk::HostPressureSample{64ULL << 30, 0.0, true});
+    const auto a = MakeTokens(300, 192);
+    CHECK(ctrl.OpenRequest(1, 0, 1, kLocalTenant, a, {}, "auto").ok);
+    ctrl.CanonicalizeCompleted(0, 192);
+    ctrl.SaveRecurrentCheckpointAt(0, 192);
+    ctrl.ReleaseSlot(0, 192, /*keep_in_cache=*/true);
+    CHECK(ctrl.SpillColdPages(4) == 3);
+    ctrl.FlushSpills();
+    CHECK(ctrl.OpenRequest(2, 0, 2, kLocalTenant, MakeTokens(5000, 192), {}, "auto").ok);
+    ctrl.CanonicalizeCompleted(0, 192);
+    ctrl.ReleaseSlot(0, 192, /*keep_in_cache=*/true);
+    CHECK(ctrl.Pool().AllocatedSegments() == 1);
+    CHECK(ctrl.Pool().Counts().cold_cached_pages == 3);
+    const uint64_t evictions_before = ctrl.Pool().Stats().cold_evictions;
+    auto a_ext = a;
+    a_ext.push_back(9999);
+    const auto o = ctrl.OpenRequest(3, 0, 3, kLocalTenant, a_ext, {}, "auto");
+    CHECK(o.ok && o.matched_tokens == 192);
+    CHECK(ctrl.Pool().AllocatedSegments() == 2);
+    CHECK(ctrl.Pool().Stats().cold_evictions == evictions_before);
+    ctrl.ReleaseSlot(0, 193, /*keep_in_cache=*/true);
+    ctrl.Pool().CheckInvariants();
+  }
+  fs::remove_all(tmp_dir);
+  std::printf("PASS TestSsdReloadExpandsBeforeEvicting\n");
+}
+
+// #176: a turn whose active pages sit between the shrink cap (half of the remaining segments) and
+// the old 3/4 high-usage threshold did not reset the idle timer, so the tail segment shrank and
+// evicted its cache right after Close.
+void TestIdleTimerResetsAboveShrinkCap() {
+  constexpr size_t kPageBytes = 64 * 128;
+  constexpr size_t kGdnBytes = 256;
+  MockQsaKvSlab slab(kPageBytes, kGdnBytes, 2);
+  QsaKvPoolOptions opts;
+  opts.max_slots = 2;
+  opts.pages_per_segment = 4;
+  opts.min_segments = 1;
+  opts.max_segments = 4;
+  opts.page_payload_bytes = kPageBytes;
+  opts.recurrent_checkpoint_bytes = kGdnBytes;
+  QsaUnifiedKvController ctrl(slab, opts);
+  ctrl.SetHostPressureOverrideForTest(nemochonk::HostPressureSample{64ULL << 30, 0.0, true});
+  CHECK(ctrl.OpenRequest(1, 0, 1, kLocalTenant, MakeTokens(1000, 192), {}, "auto").ok);
+  CHECK(ctrl.OpenRequest(2, 1, 1, kLocalTenant, MakeTokens(5000, 192), {}, "auto").ok);
+  CHECK(ctrl.Pool().AllocatedSegments() == 2);
+  ctrl.ReleaseSlot(0, 192, /*keep_in_cache=*/true);
+  // Three active pages exceed the two-page idle threshold. Decode commands skip TickMaintenance,
+  // so the commit itself must restart the idle timer.
+  ctrl.AdvanceTimeForTest(std::chrono::seconds(46));
+  const std::vector<int32_t> tok{7};
+  CHECK(ctrl.CommitDecodeTokens(1, tok).outcome == QsaCommitOutcome::Ok);
+  ctrl.ReleaseSlot(1, 193, /*keep_in_cache=*/true);
+  CHECK(ctrl.Pool().AllocatedSegments() == 2);
+  ctrl.AdvanceTimeForTest(std::chrono::seconds(46));
+  ctrl.TickMaintenance();
+  CHECK(ctrl.Pool().AllocatedSegments() == 1);
+  std::printf("PASS TestIdleTimerResetsAboveShrinkCap\n");
+}
+
 int main() {
   TestQwen4ExactByteMath();
   TestDynamicExpandShrinkRelocationAndOomRollback();
@@ -1454,6 +1692,10 @@ int main() {
   TestHR21MultiBucketVerifyLifoPauseAndLR21NonFinitePsi();
   TestEagerWriteThroughSharedPrefixAndThermalGate();
   TestBoundedProtectedDiskCapAndRestartPersistence();
-  std::printf("ALL qwen4_unified_kv_test PASSED (17/17)\n");
+  TestDecodeCommandsDoNoHostProbes();
+  TestExpandBeforeEvictingColdPages();
+  TestIdleTimerResetsAboveShrinkCap();
+  TestSsdReloadExpandsBeforeEvicting();
+  std::printf("ALL qwen4_unified_kv_test PASSED (21/21)\n");
   return 0;
 }

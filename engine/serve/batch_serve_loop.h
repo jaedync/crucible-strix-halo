@@ -254,7 +254,10 @@ class BatchCommandLoop {
       }
       else session_.Close(command.request_id);
       for (const auto& event : events) out_.Line(BatchEventLine(event));
-      if (op != "ping" && op != "kv_pool_status") session_.TickMaintenance();
+      // Decode commands run once per token on the GPU submission thread. Maintenance probes /proc and
+      // can contract KV segments, so it runs after the other commands and on the idle ping (#168).
+      const bool decode_op = op == "step" || op == "spec_step" || op == "verify_step";
+      if (!decode_op && op != "ping" && op != "kv_pool_status") session_.TickMaintenance();
     } catch (const FatalError&) {
       // Only inside a C ABI call (runtime/fatal.h): the CLI would have exited here with no more lines. The C layer
       // maps it and ends the loop.
