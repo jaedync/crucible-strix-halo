@@ -1055,16 +1055,7 @@ impl Tokenizer for NativeTokenizer {
             return Ok(Value::Int(0));
         }
         if self.flag("nemochonk") {
-            // End of history: strip a trailing empty [THINK][/THINK] pair that history omits.
-            let cut = if ids.len() >= 2
-                && ids[ids.len() - 2] == i64::from(nemochonk::THINK)
-                && ids[ids.len() - 1] == i64::from(nemochonk::END_THINK)
-            {
-                ids.len() - 2
-            } else {
-                ids.len()
-            };
-            return Ok(Value::Int(cut as i64));
+            return Ok(Value::Int(nemochonk_cache_prefix_tokens(ids)));
         }
         let mut prefix = self.encode_chat_ids(request, false, None)?;
         if !request.images.is_empty() {
@@ -1079,8 +1070,7 @@ impl Tokenizer for NativeTokenizer {
             return Ok(Value::Int(0));
         }
         if self.flag("nemochonk") {
-            // The first [INST] follows the system, tools and model settings. Text IDs start at 1000.
-            return Ok(Value::Int(ids.iter().position(|&id| id == 3).unwrap_or(0) as i64));
+            return Ok(Value::Int(nemochonk_shared_prefix_tokens(ids)));
         }
         let mut probe: Vec<Value> = Vec::new();
         if let Some(first) = request.messages.first() {
@@ -1267,6 +1257,24 @@ pub fn build_native_tokenizer(call: &Call<NativeObj>) -> R<Arc<dyn Tokenizer>> {
 
 #[cfg(test)]
 mod stream_properties;
+
+fn nemochonk_shared_prefix_tokens(ids: &[i64]) -> i64 {
+    // The first [INST] follows the system, tools and model settings. Text IDs start at 1000.
+    ids.iter().position(|&id| id == 3).unwrap_or(0) as i64
+}
+
+fn nemochonk_cache_prefix_tokens(ids: &[i64]) -> i64 {
+    // End of history: strip a trailing empty [THINK][/THINK] pair that history omits.
+    let cut = if ids.len() >= 2
+        && ids[ids.len() - 2] == i64::from(nemochonk::THINK)
+        && ids[ids.len() - 1] == i64::from(nemochonk::END_THINK)
+    {
+        ids.len() - 2
+    } else {
+        ids.len()
+    };
+    cut as i64
+}
 
 #[cfg(test)]
 mod tests {
@@ -1659,5 +1667,25 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let ids = tok.closed_think_ids("\x1cplan\x1f", &[]).unwrap().unwrap();
         assert_eq!(tok.decode(&ids).unwrap(), "plan</think>");
+    }
+
+    #[test]
+    fn nemochonk_prefix_boundaries_split_shared_and_history() {
+        let think = i64::from(nemochonk::THINK);
+        let end_think = i64::from(nemochonk::END_THINK);
+        // Standard prompt ending with [/INST] (4): shared prefix ends at first [INST] (3),
+        // cache prefix covers the full history.
+        let standard = [1, 36, 1001, 37, 3, 21424, 4, 3, 21425, 4];
+        assert_eq!(nemochonk_shared_prefix_tokens(&standard), 4);
+        assert_eq!(nemochonk_cache_prefix_tokens(&standard), standard.len() as i64);
+
+        // Non-thinking prompt with trailing empty [THINK][/THINK] strips that pair.
+        let non_thinking = [1, 36, 1001, 37, 3, 21424, 4, think, end_think];
+        assert_eq!(nemochonk_shared_prefix_tokens(&non_thinking), 4);
+        assert_eq!(nemochonk_cache_prefix_tokens(&non_thinking), (non_thinking.len() - 2) as i64);
+
+        // Edge cases: no [INST] marker, and prompt shorter than 2 tokens.
+        assert_eq!(nemochonk_shared_prefix_tokens(&[1, 1001]), 0);
+        assert_eq!(nemochonk_cache_prefix_tokens(&[think]), 1);
     }
 }
