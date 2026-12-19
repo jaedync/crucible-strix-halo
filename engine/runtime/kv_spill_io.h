@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -108,114 +109,221 @@ class HostPressureReader {
   HostPressureSample last_{};
 };
 
-// Reads live NVMe Sensor 2 temperature in Celsius from /sys/class/hwmon with a 0.5 s cache TTL.
-// Takes the maximum across all NVMe hwmon devices, preferring Sensor 2 per device and failing
-// closed (+inf -> DropThermal) if hwmon enumeration fails or an NVMe Sensor 2 is unreadable.
-// Returns nominal 40.0 C only if the host exposes no NVMe hwmon device.
+// NVMe temperature for the spill thermal gate: the maximum across all NVMe hwmon devices,
+// preferring Sensor 2 per device. It fails closed (+inf -> DropThermal) if hwmon enumeration fails
+// or an NVMe Sensor 2 is unreadable, and returns a nominal 40.0 C if the host has no NVMe hwmon.
+//
+// Readers never touch sysfs. A temp*_input read on an NVMe hwmon device issues a SMART admin
+// command to the drive and can block for milliseconds. When each decode step probed it on the GPU
+// submission thread, gpu_busy fell to 57% (issue #168). So the sensor paths are resolved once, a
+// background sampler thread refreshes them, and CachedCelsius() is one atomic load.
 class NvmeThermalReader {
  public:
-  double ReadCelsius() {
-    std::lock_guard<std::mutex> lock(mu_);
-    if (override_c_.has_value()) return *override_c_;
-    const auto now = std::chrono::steady_clock::now();
-    if (has_sample_ && std::chrono::duration<double>(now - last_sample_).count() < 0.5) {
-      return last_temp_c_;
+  NvmeThermalReader() = default;
+  NvmeThermalReader(const NvmeThermalReader&) = delete;
+  NvmeThermalReader& operator=(const NvmeThermalReader&) = delete;
+  ~NvmeThermalReader() { StopSampler(); }
+
+  // The last published reading, or the override. Safe on any thread; does no I/O.
+  double CachedCelsius() const noexcept {
+    if (has_override_.load(std::memory_order_acquire)) return override_c_.load(std::memory_order_relaxed);
+    return published_c_.load(std::memory_order_relaxed);
+  }
+
+  // Probes sysfs on the calling thread and publishes the result. Call it at startup or from the
+  // sampler thread, never from the decode path.
+  double RefreshNow() {
+    std::lock_guard<std::mutex> lock(probe_mu_);
+    return RefreshLocked();
+  }
+
+  // Publishes a first reading synchronously, then refreshes it on a background thread.
+  void StartSampler() {
+    if (sampler_.joinable()) return;
+    RefreshNow();
+    {
+      std::lock_guard<std::mutex> lock(stop_mu_);
+      stop_ = false;
     }
-    last_sample_ = now;
-    has_sample_ = true;
-    last_temp_c_ = ProbeSysfs(hwmon_root_);
-    return last_temp_c_;
+    sampler_ = std::thread([this] { SamplerLoop(); });
+  }
+
+  void StopSampler() {
+    {
+      std::lock_guard<std::mutex> lock(stop_mu_);
+      stop_ = true;
+    }
+    stop_cv_.notify_all();
+    if (sampler_.joinable()) sampler_.join();
   }
 
   void SetOverride(std::optional<double> temp_c) {
-    std::lock_guard<std::mutex> lock(mu_);
-    override_c_ = temp_c;
+    if (temp_c.has_value()) override_c_.store(*temp_c, std::memory_order_relaxed);
+    has_override_.store(temp_c.has_value(), std::memory_order_release);
   }
 
   void SetHwmonRootForTest(std::filesystem::path root) {
-    std::lock_guard<std::mutex> lock(mu_);
+    std::lock_guard<std::mutex> lock(probe_mu_);
     hwmon_root_ = std::move(root);
-    has_sample_ = false;
+    layout_.reset();
   }
 
+  void SetSamplePeriodForTest(std::chrono::milliseconds period) {
+    {
+      std::lock_guard<std::mutex> lock(stop_mu_);
+      period_ = period;
+    }
+    stop_cv_.notify_all();
+  }
+
+  // Sysfs probes run on the calling thread. Tests use it to prove the decode thread does none.
+  static uint64_t SysfsProbesOnThisThread() noexcept { return ThreadProbes(); }
+
+  // One full probe: resolve the sensor paths, then read them.
   static double ProbeSysfs(const std::filesystem::path& root = "/sys/class/hwmon") {
-    namespace fs = std::filesystem;
-    std::error_code root_ec;
-    if (!fs::exists(root, root_ec)) {
-      return root_ec ? std::numeric_limits<double>::infinity() : 40.0;
-    }
-
-    std::error_code dir_ec;
-    fs::directory_iterator it(root, dir_ec);
-    if (dir_ec) return std::numeric_limits<double>::infinity();
-
-    bool found_nvme = false;
-    double host_max = -std::numeric_limits<double>::infinity();
-    const fs::directory_iterator end;
-    for (; it != end; it.increment(dir_ec)) {
-      if (dir_ec) return std::numeric_limits<double>::infinity();
-      const auto name = ReadSmallFile(it->path() / "name");
-      if (!name || *name != "nvme") continue;
-      found_nvme = true;
-
-      bool dev_read_any = false;
-      bool dev_has_sensor2_label = false;
-      bool dev_sensor2_ok = false;
-      double dev_sensor2_max = -std::numeric_limits<double>::infinity();
-      double dev_fallback_max = -std::numeric_limits<double>::infinity();
-
-      for (int idx = 1; idx <= 16; ++idx) {
-        const fs::path input_path = it->path() / ("temp" + std::to_string(idx) + "_input");
-        const fs::path label_path = it->path() / ("temp" + std::to_string(idx) + "_label");
-        const auto label = ReadSmallFile(label_path);
-        const bool is_sensor2 = label && (*label == "Sensor 2" || *label == "sensor 2");
-        if (is_sensor2) dev_has_sensor2_label = true;
-
-        std::error_code file_ec;
-        const bool exists = fs::exists(input_path, file_ec);
-        if (file_ec || !exists) {
-          if (is_sensor2) return std::numeric_limits<double>::infinity();
-          continue;
-        }
-        const auto raw = ReadSmallFile(input_path);
-        if (!raw || raw->empty()) {
-          if (is_sensor2) return std::numeric_limits<double>::infinity();
-          continue;
-        }
-        try {
-          size_t parsed = 0;
-          const double temp_c = std::stod(*raw, &parsed) / 1000.0;
-          if (parsed != raw->size() || !std::isfinite(temp_c)) {
-            if (is_sensor2) return std::numeric_limits<double>::infinity();
-            continue;
-          }
-          dev_read_any = true;
-          dev_fallback_max = std::max(dev_fallback_max, temp_c);
-          if (is_sensor2) {
-            dev_sensor2_ok = true;
-            dev_sensor2_max = std::max(dev_sensor2_max, temp_c);
-          }
-        } catch (...) {
-          if (is_sensor2) return std::numeric_limits<double>::infinity();
-          continue;
-        }
-      }
-
-      if (dev_has_sensor2_label) {
-        if (!dev_sensor2_ok) return std::numeric_limits<double>::infinity();
-        host_max = std::max(host_max, dev_sensor2_max);
-      } else if (dev_read_any) {
-        host_max = std::max(host_max, dev_fallback_max);
-      } else {
-        return std::numeric_limits<double>::infinity();
-      }
-    }
-    if (dir_ec) return std::numeric_limits<double>::infinity();
-    if (!found_nvme) return 40.0;
-    return host_max;
+    return ReadLayout(ResolveLayout(root));
   }
 
  private:
+  struct Sensor {
+    std::filesystem::path input;
+    bool sensor2 = false;
+  };
+  struct Device {
+    std::vector<Sensor> sensors;
+    bool has_sensor2_label = false;
+    bool sensor2_input_missing = false;
+  };
+  struct Layout {
+    bool failed = false;  // enumeration failed: read as +inf
+    bool found_nvme = false;
+    std::vector<Device> devices;
+  };
+
+  static uint64_t& ThreadProbes() noexcept {
+    thread_local uint64_t probes = 0;
+    return probes;
+  }
+
+  // Scans the hwmon root once: name files, labels and which temp*_input files exist.
+  static Layout ResolveLayout(const std::filesystem::path& root) {
+    namespace fs = std::filesystem;
+    ++ThreadProbes();
+    Layout layout;
+    std::error_code root_ec;
+    if (!fs::exists(root, root_ec)) {
+      layout.failed = static_cast<bool>(root_ec);
+      return layout;
+    }
+    std::error_code dir_ec;
+    fs::directory_iterator it(root, dir_ec);
+    if (dir_ec) {
+      layout.failed = true;
+      return layout;
+    }
+    const fs::directory_iterator end;
+    for (; it != end; it.increment(dir_ec)) {
+      if (dir_ec) break;
+      const auto name = ReadSmallFile(it->path() / "name");
+      if (!name || *name != "nvme") continue;
+      layout.found_nvme = true;
+      Device dev;
+      for (int idx = 1; idx <= 16; ++idx) {
+        const fs::path input_path = it->path() / ("temp" + std::to_string(idx) + "_input");
+        const auto label = ReadSmallFile(it->path() / ("temp" + std::to_string(idx) + "_label"));
+        const bool is_sensor2 = label && (*label == "Sensor 2" || *label == "sensor 2");
+        if (is_sensor2) dev.has_sensor2_label = true;
+        std::error_code file_ec;
+        const bool exists = fs::exists(input_path, file_ec);
+        if (file_ec || !exists) {
+          if (is_sensor2) dev.sensor2_input_missing = true;
+          continue;
+        }
+        dev.sensors.push_back(Sensor{input_path, is_sensor2});
+      }
+      layout.devices.push_back(std::move(dev));
+    }
+    if (dir_ec) layout.failed = true;
+    return layout;
+  }
+
+  // Reads only the resolved temp*_input files.
+  static double ReadLayout(const Layout& layout) {
+    constexpr double kFailClosed = std::numeric_limits<double>::infinity();
+    ++ThreadProbes();
+    if (layout.failed) return kFailClosed;
+    if (!layout.found_nvme) return 40.0;
+    double host_max = -std::numeric_limits<double>::infinity();
+    for (const Device& dev : layout.devices) {
+      if (dev.sensor2_input_missing) return kFailClosed;
+      bool read_any = false;
+      bool sensor2_ok = false;
+      double sensor2_max = -std::numeric_limits<double>::infinity();
+      double fallback_max = -std::numeric_limits<double>::infinity();
+      for (const Sensor& s : dev.sensors) {
+        const auto temp_c = ReadMilliCelsius(s.input);
+        if (!temp_c) {
+          if (s.sensor2) return kFailClosed;
+          continue;
+        }
+        read_any = true;
+        fallback_max = std::max(fallback_max, *temp_c);
+        if (s.sensor2) {
+          sensor2_ok = true;
+          sensor2_max = std::max(sensor2_max, *temp_c);
+        }
+      }
+      if (dev.has_sensor2_label) {
+        if (!sensor2_ok) return kFailClosed;
+        host_max = std::max(host_max, sensor2_max);
+      } else if (read_any) {
+        host_max = std::max(host_max, fallback_max);
+      } else {
+        return kFailClosed;
+      }
+    }
+    return host_max;
+  }
+
+  static std::optional<double> ReadMilliCelsius(const std::filesystem::path& p) {
+    const auto raw = ReadSmallFile(p);
+    if (!raw || raw->empty()) return std::nullopt;
+    try {
+      size_t parsed = 0;
+      const double temp_c = std::stod(*raw, &parsed) / 1000.0;
+      if (parsed != raw->size() || !std::isfinite(temp_c)) return std::nullopt;
+      return temp_c;
+    } catch (...) {
+      return std::nullopt;
+    }
+  }
+
+  double RefreshLocked() {
+    // A failed read can mean the device set changed (hotplug, driver rebind), so resolve again.
+    // The periodic re-resolve also picks up an NVMe that appears after startup.
+    const auto now = std::chrono::steady_clock::now();
+    if (!layout_.has_value() || !std::isfinite(published_c_.load(std::memory_order_relaxed)) ||
+        now - resolved_at_ >= std::chrono::seconds(60)) {
+      layout_ = ResolveLayout(hwmon_root_);
+      resolved_at_ = now;
+    }
+    const double temp_c = ReadLayout(*layout_);
+    published_c_.store(temp_c, std::memory_order_relaxed);
+    return temp_c;
+  }
+
+  void SamplerLoop() {
+    std::unique_lock<std::mutex> lock(stop_mu_);
+    while (!stop_) {
+      // Tests can set a 0 ms period; keep a floor so the thread does not spin.
+      const auto period = std::max(period_, std::chrono::milliseconds(1));
+      if (stop_cv_.wait_for(lock, period, [this] { return stop_; })) break;
+      lock.unlock();
+      RefreshNow();
+      lock.lock();
+    }
+  }
+
   static std::string Trim(std::string s) {
     while (!s.empty() && (s.back() == '\n' || s.back() == '\r' || s.back() == ' ' || s.back() == '\t')) s.pop_back();
     size_t i = 0;
@@ -231,12 +339,21 @@ class NvmeThermalReader {
     return Trim(std::move(line));
   }
 
-  std::mutex mu_;
+  std::mutex probe_mu_;  // guards hwmon_root_, layout_, resolved_at_
   std::filesystem::path hwmon_root_ = "/sys/class/hwmon";
-  std::optional<double> override_c_;
-  std::chrono::steady_clock::time_point last_sample_{};
-  bool has_sample_ = false;
-  double last_temp_c_ = 40.0;
+  std::optional<Layout> layout_;
+  std::chrono::steady_clock::time_point resolved_at_{};
+  // 40.0 C until the first reading, as before the sampler existed; only spill-enabled backends
+  // consult the value, and they call StartSampler(), which publishes a reading first.
+  std::atomic<double> published_c_{40.0};
+  std::atomic<bool> has_override_{false};
+  std::atomic<double> override_c_{0.0};
+
+  std::mutex stop_mu_;  // guards stop_ and period_
+  std::condition_variable stop_cv_;
+  bool stop_ = false;
+  std::chrono::milliseconds period_{500};
+  std::thread sampler_;
 };
 
 struct SpillStoreConfig {

@@ -1,9 +1,14 @@
 #include "../../engine/ffi/nemochonk_backend.h"
 #include <array>
+#include <atomic>
 #include <cassert>
+#include <chrono>
 #include <cstring>
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
 #include <random>
+#include <thread>
 #include <unistd.h>
 using namespace crucible::ffi;
 using namespace crucible::nemochonk;
@@ -1072,6 +1077,130 @@ void CheckLookup() {
     for (int i=2;i<n;++i) Fake::Next(sum,3);
     assert(n==r.max_tokens && model.state==sum);
   }
+}
+// A paged mock with dynamic segments for the decode hot-path tests (issue #168).
+struct HotPathPagedMock final : Packed {
+  int alloc_calls = 0, extract_kv_calls = 0;
+  bool SupportsPagedKv() const override { return true; }
+  uint32_t ConfigureKvPool(uint32_t req, int n, bool live) override {
+    Configure(n, live);
+    return req;
+  }
+  uint32_t ConfigureDynamicKvPool(uint32_t pps, uint32_t init, uint32_t, int n, bool live) override {
+    Configure(n, live);
+    return pps * init;
+  }
+  void AllocateKvSegment(uint32_t) override { ++alloc_calls; }
+  bool TryAllocateKvSegment(uint32_t seg) override {
+    AllocateKvSegment(seg);
+    return true;
+  }
+  void FreeKvSegment(uint32_t) override {}
+  void CopyPageRows(int32_t, int, int32_t, int, int, bool) override {}
+  void BindSlotPages(int, std::span<const int32_t>) override {}
+  void CopyOverflowToPage(int, int32_t, int, bool) override {}
+  void ExtractGdpCheckpoint(int, uint8_t* dst) override { std::memset(dst, 0, crucible::kNemoGdpCheckpointBytes); }
+  void RestoreGdpCheckpoint(int, const uint8_t*) override {}
+  void ExtractKvPage(int32_t, uint8_t* dst) override {
+    ++extract_kv_calls;
+    std::memset(dst, 0x5A, crucible::kNemoPagePayloadBytes);
+  }
+  void RestoreKvPage(int32_t, const uint8_t*) override {}
+  void TransferPartialTail(int, int, int, uint8_t*, bool, bool) override {}
+};
+
+static void WriteSmallFile(const std::filesystem::path& p, const std::string& s) {
+  std::ofstream f(p);
+  f << s;
+}
+
+// Issue #168: with --state-dir, every decode step read NVMe hwmon sysfs (a temp*_input read is a
+// SMART admin command to the drive) and /proc pressure files on the GPU submission thread.
+// gpu_busy fell to 57%. The decode path must do no sysfs or procfs reads; a sampler thread
+// refreshes the temperature, and segment contraction runs only on the maintenance path.
+void CheckDecodeHotPathDoesNoHostProbes() {
+  namespace fs = std::filesystem;
+  const fs::path root = fs::path("/tmp") / ("crucible-nemo-hotpath-" + std::to_string(::getpid()));
+  fs::remove_all(root);
+  const fs::path hw = root / "hwmon";
+  fs::create_directories(hw / "hwmon0");
+  WriteSmallFile(hw / "hwmon0/name", "nvme\n");
+  WriteSmallFile(hw / "hwmon0/temp1_label", "Composite\n");
+  WriteSmallFile(hw / "hwmon0/temp1_input", "41000\n");
+  {
+    HotPathPagedMock model;
+    NemoPagedOptions opts;
+    opts.kv_pages_per_segment = 4;
+    opts.kv_min_segments = 1;
+    opts.kv_max_segments = 4;
+    opts.reserve_bytes = 1ULL << 30;
+    opts.state_dir = (root / "state").string();
+    opts.state_disk_gib = 1;
+    opts.state_disk_write_gib_per_day = 10;
+    NemoSession session(model, 1024, true, 64, true, 2, {}, opts);
+    std::atomic<int> pressure_probes{0};
+    session.SetHostPressureProbeForTest([&] {
+      ++pressure_probes;
+      return HostPressureSample{64ULL << 30, 0.0, true};
+    });
+    auto& thermal = session.ThermalReaderForTest();
+    thermal.SetHwmonRootForTest(hw);
+    thermal.SetSamplePeriodForTest(std::chrono::milliseconds(0));
+    assert(thermal.RefreshNow() == 41.0);
+
+    // Leave 2 segments with cold pages so a contraction check is possible on every step.
+    OpenRequest big;
+    big.ids.resize(320);
+    for (int i = 0; i < 320; ++i) big.ids[i] = 7000 + i;
+    big.max_tokens = 2;
+    big.default_stop = false;
+    session.Open(1, big);
+    session.PrefillBatch({1});
+    session.Close(1);
+    assert(session.PagePool()->AllocatedSegments() == 2);
+    assert(session.PagePool()->CanShrinkTailSegment());
+
+    OpenRequest r;
+    r.ids.resize(60);
+    for (int i = 0; i < 60; ++i) r.ids[i] = 300 + i;
+    r.max_tokens = 40;  // crosses the 64-token page boundary, needs no new segment
+    r.default_stop = false;
+    const auto ev = session.Open(2, r);
+    assert(ev.front().kind == CRUCIBLE_EVENT_OPENED);
+    session.PrefillBatch({2});
+
+    const uint64_t thread_probes = NvmeThermalReader::SysfsProbesOnThisThread();
+    const int pressure_before = pressure_probes.load();
+    const uint32_t expands_before = uint32_t(session.PagePool()->Stats().segment_expands);
+    // Stop before the last token: request completion (Release) may contract, by design.
+    for (int step = 0; step < 30; ++step) {
+      for (const auto& e : session.Step({2})) assert(e.kind != CRUCIBLE_EVENT_DONE);
+    }
+    assert(uint32_t(session.PagePool()->Stats().segment_expands) == expands_before);
+    assert(pressure_probes.load() == pressure_before);
+    assert(NvmeThermalReader::SysfsProbesOnThisThread() == thread_probes);
+    // The 1 Hz kv-pool status poll reports the temperature without a sysfs probe.
+    assert(session.KvPoolStatusJson().find("\"nvme_temp_c\":41.0") != std::string::npos);
+    assert(NvmeThermalReader::SysfsProbesOnThisThread() == thread_probes);
+
+    // The sampler thread still publishes fresh readings for the spill thermal gate. It reads the
+    // resolved temp*_input paths and does not scan the hwmon root again, so a missing name file
+    // does not matter now.
+    std::filesystem::remove(hw / "hwmon0/name");
+    // Replace the file atomically: the 1 ms sampler must not read it half-written.
+    WriteSmallFile(hw / "hwmon0/temp1_input.new", "52000\n");
+    std::filesystem::rename(hw / "hwmon0/temp1_input.new", hw / "hwmon0/temp1_input");
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (thermal.CachedCelsius() != 52.0 && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+    assert(thermal.CachedCelsius() == 52.0);
+    assert(NvmeThermalReader::SysfsProbesOnThisThread() == thread_probes);
+
+    // The maintenance path still contracts segments.
+    session.TickMaintenance();
+    assert(pressure_probes.load() > pressure_before);
+  }
+  fs::remove_all(root);
+  std::puts("NemoChonk decode hot path does no sysfs or procfs probes (#168) passed");
 }
 int main() {
   CheckLookup();
@@ -2670,4 +2799,5 @@ int main() {
     }
     std::puts("NemoChonk Phase 2C dynamic segments, LIFO pause, length ceiling, and telemetry passed");
   }
+  CheckDecodeHotPathDoesNoHostProbes();
 }

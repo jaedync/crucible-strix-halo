@@ -1166,6 +1166,54 @@ static void TestRound1AuditRegressions() {
   }
 }
 
+// Issue #168: with --state-dir, every decode commit read NVMe hwmon sysfs (a SMART admin command
+// per temp*_input) on the GPU submission thread. Commits and the status poll must read the
+// sampler's published value instead.
+static void TestDecodeCommitDoesNoThermalSysfsProbes() {
+  const auto tiny = MakeTinyConfig();
+  const fs::path root = fs::temp_directory_path() / ("glm5next-hotpath-test-" + std::to_string(::getpid()));
+  fs::remove_all(root);
+  fs::create_directories(root / "hwmon/hwmon0");
+  { std::ofstream(root / "hwmon/hwmon0/name") << "nvme\n"; }
+  { std::ofstream(root / "hwmon/hwmon0/temp1_input") << "41000\n"; }
+
+  FakePagedStorage storage(tiny, /*pps=*/4, /*init_segs=*/2, /*max_segs=*/2, /*slots=*/2);
+  Glm5NextPagedKvOptions opts;
+  opts.pages_per_segment = 4;
+  opts.min_segments = 2;
+  opts.initial_segments = 2;
+  opts.max_segments = 2;
+  opts.max_slots = 2;
+  opts.mtp_enabled = false;
+  opts.state_dir = (root / "state").string();
+  opts.state_disk_gib = 1;
+  opts.state_disk_write_gib_per_day = 10;
+  opts.spill_identity = "glm5next-hotpath-v1";
+  {
+    Glm5NextPagedKvManager mgr(tiny, storage, opts);
+    auto& thermal = mgr.ThermalReaderForTest();
+    thermal.SetHwmonRootForTest(root / "hwmon");
+    thermal.SetSamplePeriodForTest(std::chrono::milliseconds(0));
+    CHECK(thermal.RefreshNow() == 41.0);
+
+    std::vector<int> prompt(60, 11);
+    auto r = mgr.OpenSequence(0, 1, 1, kLocalTenant, prompt, {}, 64, "auto", false);
+    CHECK(r.admitted);
+    mgr.MarkWrittenTokens(1, prompt.size());
+    const uint64_t thread_probes = crucible::nemochonk::NvmeThermalReader::SysfsProbesOnThisThread();
+    for (int i = 0; i < 30; ++i) {  // crosses the 64-token page boundary
+      const int tok = 100 + i;
+      CHECK(mgr.CommitDecodeTokens(0, 1, std::span<const int>(&tok, 1), true, true, [](uint64_t) {}) ==
+            Glm5NextPagedKvManager::CommitOutcome::Ok);
+    }
+    CHECK(crucible::nemochonk::NvmeThermalReader::SysfsProbesOnThisThread() == thread_probes);
+    CHECK(mgr.StatusJson("glm-5.3-flash", {}, 1).find("\"nvme_temp_c\":41.0") != std::string::npos);
+    CHECK(crucible::nemochonk::NvmeThermalReader::SysfsProbesOnThisThread() == thread_probes);
+    mgr.ReleaseSequence(0, 1, false);
+  }
+  fs::remove_all(root);
+}
+
 int main() {
   TestExactFlashByteMath();
   TestDynamicExpandOomRollbackAndShrinkRelocation();
@@ -1174,8 +1222,9 @@ int main() {
   TestEnsureCapacityAndServeWireProtocol();
   TestWrittenGuardExactMultipleCapAndSpeculativeCapacity();
   TestRound1AuditRegressions();
+  TestDecodeCommitDoesNoThermalSysfsProbes();
   if (g_failures == 0) {
-    std::printf("PASS glm5next_unified_kv_test (all 7 suites)\n");
+    std::printf("PASS glm5next_unified_kv_test (all 8 suites)\n");
     return 0;
   }
   std::fprintf(stderr, "FAILED glm5next_unified_kv_test (%d failures)\n", g_failures);

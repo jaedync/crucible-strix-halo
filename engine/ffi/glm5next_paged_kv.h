@@ -170,6 +170,8 @@ class Glm5NextPagedKvManager {
       scfg.runtime_identity = crucible::nemochonk::KvPageSpillStore::ComputeRuntimeIdentity(
           opts_.spill_identity.empty() ? "glm5next-v1" : opts_.spill_identity);
       spill_store_ = std::make_unique<crucible::nemochonk::KvPageSpillStore>(std::move(scfg));
+      // The decode path reads the temperature from an atomic; this thread does the sysfs probes.
+      thermal_.StartSampler();
       const PoolClock init_clk = NowClock();
       kv_pool_->RestoreDailyWrittenBytes(init_clk.day_id, spill_store_->ReadDailyLedger(init_clk.day_id));
     }
@@ -196,6 +198,7 @@ class Glm5NextPagedKvManager {
   size_t KdaLruSizeForTest() const noexcept { return kda_lru_.size(); }
 
   void SetNvmeTempOverrideForTest(std::optional<double> temp_c) { thermal_.SetOverride(temp_c); }
+  crucible::nemochonk::NvmeThermalReader& ThermalReaderForTest() noexcept { return thermal_; }
   void SetHostPressureOverrideForTest(std::optional<crucible::nemochonk::HostPressureSample> sample) {
     pressure_.SetOverrideForTest(sample);
   }
@@ -968,7 +971,7 @@ class Glm5NextPagedKvManager {
     const double hit_rate = (hits + misses) > 0 ? double(hits) / double(hits + misses) : 0.0;
 
     const bool spill_enabled = (spill_store_ != nullptr);
-    const double nvme_temp = thermal_.ReadCelsius();
+    const double nvme_temp = thermal_.CachedCelsius();
     const auto& sb = kv_pool_->GetSpillBudget();
     const auto& sbs = sb.Stats();
     const uint64_t dropped_total = sbs.drop_write_cap + sbs.drop_rate_limited + sbs.drop_queue_full + sbs.drop_thermal;
@@ -1119,7 +1122,7 @@ class Glm5NextPagedKvManager {
     ::localtime_r(&wall, &lt);
     const uint64_t day_id = uint64_t(lt.tm_year + 1900) * 10000ULL + uint64_t(lt.tm_mon + 1) * 100ULL +
                             uint64_t(lt.tm_mday);
-    return PoolClock{now_s, day_id, thermal_.ReadCelsius()};
+    return PoolClock{now_s, day_id, thermal_.CachedCelsius()};
   }
 
   void TouchHighUsageIfNeeded() {

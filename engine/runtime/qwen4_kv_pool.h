@@ -171,6 +171,8 @@ class QsaUnifiedKvController {
       scfg.page_payload_bytes = static_cast<size_t>(opts_.page_payload_bytes);
       scfg.runtime_identity = nemochonk::KvPageSpillStore::ComputeRuntimeIdentity(opts_.runtime_identity_key);
       spill_store_ = std::make_unique<nemochonk::KvPageSpillStore>(std::move(scfg));
+      // The decode path reads the temperature from an atomic; this thread does the sysfs probes.
+      thermal_.StartSampler();
       const PoolClock init_clk = NowClock();
       kv_pool_->RestoreDailyWrittenBytes(init_clk.day_id, spill_store_->ReadDailyLedger(init_clk.day_id));
     }
@@ -189,6 +191,7 @@ class QsaUnifiedKvController {
   nemochonk::KvPageSpillStore* SpillStore() noexcept { return spill_store_.get(); }
 
   void SetNvmeTempOverrideForTest(std::optional<double> temp_c) { thermal_.SetOverride(temp_c); }
+  nemochonk::NvmeThermalReader& ThermalReaderForTest() noexcept { return thermal_; }
   void SetHostPressureOverrideForTest(std::optional<nemochonk::HostPressureSample> sample) {
     pressure_.SetOverrideForTest(sample);
   }
@@ -598,7 +601,7 @@ class QsaUnifiedKvController {
     const double hit_rate = (hits + misses) > 0 ? double(hits) / double(hits + misses) : 0.0;
 
     const bool spill_enabled = (spill_store_ != nullptr);
-    const double nvme_temp = thermal_.ReadCelsius();
+    const double nvme_temp = thermal_.CachedCelsius();
     const auto& sb = kv_pool_->GetSpillBudget();
     const auto& sbs = sb.Stats();
     const uint64_t dropped_total = sbs.drop_write_cap + sbs.drop_rate_limited + sbs.drop_queue_full + sbs.drop_thermal;
@@ -737,7 +740,7 @@ class QsaUnifiedKvController {
     ::localtime_r(&wall, &lt);
     const uint64_t day_id = uint64_t(lt.tm_year + 1900) * 10000ULL + uint64_t(lt.tm_mon + 1) * 100ULL +
                             uint64_t(lt.tm_mday);
-    return PoolClock{now_s, day_id, thermal_.ReadCelsius()};
+    return PoolClock{now_s, day_id, thermal_.CachedCelsius()};
   }
 
   std::span<const int32_t> PageSpan(uint64_t seq_id) const {

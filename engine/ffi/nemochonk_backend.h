@@ -140,6 +140,8 @@ class NemoSession final : public ffi::SessionBackend {
         scfg.page_payload_bytes = kNemoPagePayloadBytes;
         scfg.runtime_identity = KvPageSpillStore::ComputeRuntimeIdentity(model_.SpillIdentityKey(draft_));
         spill_store_ = std::make_unique<KvPageSpillStore>(std::move(scfg));
+        // The decode path reads the temperature from an atomic; this thread does the sysfs probes.
+        thermal_.StartSampler();
         const PoolClock init_clk = NowClock();
         kv_pool_->RestoreDailyWrittenBytes(init_clk.day_id, spill_store_->ReadDailyLedger(init_clk.day_id));
       }
@@ -159,6 +161,7 @@ class NemoSession final : public ffi::SessionBackend {
   FifoAdmissionController* AdmissionController() noexcept { return admission_.get(); }
   KvPageSpillStore* SpillStore() noexcept { return spill_store_.get(); }
   void SetNvmeTempOverrideForTest(std::optional<double> temp_c) { thermal_.SetOverride(temp_c); }
+  NvmeThermalReader& ThermalReaderForTest() noexcept { return thermal_; }
   void SetHostPressureOverrideForTest(std::optional<HostPressureSample> sample) { pressure_.SetOverrideForTest(sample); }
   void SetHostPressureProbeForTest(std::function<HostPressureSample()> hook) {
     pressure_.SetProbeHookForTest(std::move(hook));
@@ -197,7 +200,7 @@ class NemoSession final : public ffi::SessionBackend {
     const double hit_rate = (hits + misses) > 0 ? double(hits) / double(hits + misses) : 0.0;
 
     const bool spill_enabled = (spill_store_ != nullptr);
-    const double nvme_temp = thermal_.ReadCelsius();
+    const double nvme_temp = thermal_.CachedCelsius();
     const auto& sb = kv_pool_->GetSpillBudget();
     const auto& sbs = sb.Stats();
     const uint64_t dropped_total = sbs.drop_write_cap + sbs.drop_rate_limited + sbs.drop_queue_full + sbs.drop_thermal;
@@ -987,7 +990,10 @@ class NemoSession final : public ffi::SessionBackend {
         events[0].insert(events[0].end(), std::make_move_iterator(extra_events.begin()),
                          std::make_move_iterator(extra_events.end()));
       }
-      if (paged_) MaybeContractSegments();
+      // Contraction probes /proc and can copy pages and synchronize, so it runs on the maintenance
+      // path (TickMaintenance, Release), not once per decode step (#168). The high-usage mark is
+      // O(1) and keeps the idle-shrink timer exact.
+      if (paged_) TouchHighUsageIfNeeded();
       return std::move(events[0]);
     });
   }
@@ -1023,7 +1029,7 @@ class NemoSession final : public ffi::SessionBackend {
     ::localtime_r(&wall, &lt);
     const uint64_t day_id = uint64_t(lt.tm_year + 1900) * 10000ULL + uint64_t(lt.tm_mon + 1) * 100ULL +
                             uint64_t(lt.tm_mday);
-    return PoolClock{now_s, day_id, thermal_.ReadCelsius()};
+    return PoolClock{now_s, day_id, thermal_.CachedCelsius()};
   }
   void TouchHighUsageIfNeeded() {
     if (!kv_pool_) return;

@@ -1436,6 +1436,115 @@ void TestBoundedProtectedDiskCapAndRestartPersistence() {
 
 }  // namespace
 
+// Issue #168: with --state-dir, every decode command read NVMe hwmon sysfs (a SMART admin command
+// per temp*_input) and /proc pressure files on the GPU submission thread. Decode commands must do
+// neither; the thermal sampler thread and the maintenance commands (open, close, ping) do them.
+void TestDecodeCommandsDoNoHostProbes() {
+  struct PooledMockEngine : MockEngine {
+    void EnableProfile(bool) {}
+    void Report(int) {}
+    void RestorePagedPrefixState(int slot, std::span<const int> prefix) {
+      histories[slot].assign(prefix.begin(), prefix.end());
+    }
+  };
+  struct VecOutput : BatchServeOutput {
+    std::vector<std::string> lines;
+    void Line(std::string_view line) override { lines.emplace_back(line); }
+    void Flush() override {}
+  };
+  namespace fs = std::filesystem;
+  const fs::path root = fs::temp_directory_path() / ("qwen4_hotpath_test_" + std::to_string(::getpid()));
+  fs::remove_all(root);
+  fs::create_directories(root / "hwmon/hwmon0");
+  fs::create_directories(root / "state");
+  ::chmod((root / "state").c_str(), 0700);
+  auto write_file = [](const fs::path& p, const char* s) {
+    std::FILE* fp = std::fopen(p.c_str(), "w");
+    CHECK(fp != nullptr);
+    std::fputs(s, fp);
+    std::fclose(fp);
+  };
+  write_file(root / "hwmon/hwmon0/name", "nvme\n");
+  write_file(root / "hwmon/hwmon0/temp1_input", "41000\n");
+
+  constexpr size_t kPageBytes = 64 * 128;
+  constexpr size_t kGdnBytes = 256;
+  MockQsaKvSlab slab(kPageBytes, kGdnBytes, 2);
+  QsaKvPoolOptions opts;
+  opts.max_slots = 2;
+  opts.pages_per_segment = 4;
+  opts.min_segments = 1;
+  opts.max_segments = 2;
+  opts.page_payload_bytes = kPageBytes;
+  opts.page_budget_bytes = kPageBytes;
+  opts.recurrent_checkpoint_bytes = kGdnBytes;
+  opts.cache_budget_bytes = 16 * kGdnBytes;
+  opts.state_dir = (root / "state").string();
+  opts.state_disk_gib = 1;
+  opts.state_disk_write_gib_per_day = 10;
+  opts.runtime_identity_key = "qwen4-test-hotpath";
+  {
+    QsaUnifiedKvController ctrl(slab, opts);
+    int pressure_probes = 0;
+    ctrl.SetHostPressureProbeForTest([&] {
+      ++pressure_probes;
+      return nemochonk::HostPressureSample{64ULL << 30, 0.0, true};
+    });
+    auto& thermal = ctrl.ThermalReaderForTest();
+    thermal.SetHwmonRootForTest(root / "hwmon");
+    thermal.SetSamplePeriodForTest(std::chrono::milliseconds(0));
+    CHECK(thermal.RefreshNow() == 41.0);
+
+    PooledMockEngine engine;
+    engine.context = 512;
+    engine.prefill_rows = 64;
+    BatchSession<PooledMockEngine> session(engine, 2);
+    session.SetUnifiedKvPool(&ctrl);
+    VecOutput out;
+    BatchCommandLoop<PooledMockEngine> loop(engine, session, 512, out);
+    auto open_cmd = [](uint64_t id, const std::vector<int32_t>& ids, int max_tok) {
+      std::string s = R"({"op":"open","request_id":)" + std::to_string(id) + R"(,"request":{"ids":[)";
+      for (size_t i = 0; i < ids.size(); ++i) {
+        if (i) s += ',';
+        s += std::to_string(ids[i]);
+      }
+      s += R"(],"max_tokens":)" + std::to_string(max_tok) + R"(,"spec":0,"stop_ids":[248044]}})";
+      return s;
+    };
+
+    // Leave 2 segments with cold pages so a contraction check is possible after every command.
+    CHECK(loop.Handle(open_cmd(1, MakeTokens(3000, 320), 2), false));
+    for (int chunk = 0; chunk < 5; ++chunk) CHECK(loop.Handle(R"({"op":"prefill","request_id":1})", false));
+    CHECK(loop.Handle(R"({"op":"close","request_id":1})", false));
+    CHECK(ctrl.Pool().AllocatedSegments() == 2);
+    CHECK(ctrl.Pool().CanShrinkTailSegment());
+
+    CHECK(loop.Handle(open_cmd(2, MakeTokens(500, 60), 40), false));
+    CHECK(loop.Handle(R"({"op":"prefill","request_id":2})", false));
+    out.lines.clear();
+
+    const uint64_t thread_probes = nemochonk::NvmeThermalReader::SysfsProbesOnThisThread();
+    const int pressure_before = pressure_probes;
+    const uint64_t expands_before = ctrl.Pool().Stats().segment_expands;
+    for (int step = 0; step < 30; ++step) CHECK(loop.Handle(R"({"op":"step","request_ids":[2]})", false));
+    for (const auto& l : out.lines) CHECK(l.find(R"("event":"done")") == std::string::npos);
+    CHECK(ctrl.Pool().Stats().segment_expands == expands_before);
+    CHECK(pressure_probes == pressure_before);
+    CHECK(nemochonk::NvmeThermalReader::SysfsProbesOnThisThread() == thread_probes);
+    out.lines.clear();
+    CHECK(loop.Handle(R"({"op":"kv_pool_status"})", false));
+    CHECK(out.lines[0].find(R"("nvme_temp_c":41.0)") != std::string::npos);
+    CHECK(nemochonk::NvmeThermalReader::SysfsProbesOnThisThread() == thread_probes);
+
+    // The idle ping still runs maintenance (contraction checks).
+    CHECK(loop.Handle(R"({"op":"ping"})", false));
+    CHECK(pressure_probes > pressure_before);
+    CHECK(loop.Handle(R"({"op":"close","request_id":2})", false));
+  }
+  fs::remove_all(root);
+  std::printf("PASS TestDecodeCommandsDoNoHostProbes\n");
+}
+
 int main() {
   TestQwen4ExactByteMath();
   TestDynamicExpandShrinkRelocationAndOomRollback();
@@ -1454,6 +1563,7 @@ int main() {
   TestHR21MultiBucketVerifyLifoPauseAndLR21NonFinitePsi();
   TestEagerWriteThroughSharedPrefixAndThermalGate();
   TestBoundedProtectedDiskCapAndRestartPersistence();
-  std::printf("ALL qwen4_unified_kv_test PASSED (17/17)\n");
+  TestDecodeCommandsDoNoHostProbes();
+  std::printf("ALL qwen4_unified_kv_test PASSED (18/18)\n");
   return 0;
 }
