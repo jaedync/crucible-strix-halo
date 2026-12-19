@@ -50,7 +50,7 @@ __global__ void __launch_bounds__(256) QsaPrefillPoolKernel(QsaArgs a) {
   __syncthreads();
   CNormLds(x, 128, a.ik_norm1, red);
   RopeAt(x, a.rope, a.mrope, b * 4);
-  if (j < 128) QsaPoolStoreOf<PoolBf16>(a.c.ik_pool, b, j, x[j]);
+  if (j < 128) QsaCachePoolStoreOf<PoolBf16>(a.c, b, j, x[j]);
 }
 
 __device__ __forceinline__ int QsaPosition(QsaArgs a, int r, int index) {
@@ -65,9 +65,7 @@ __device__ __forceinline__ H16 HalfFragment(const __half* x) {
 }
 
 // Unpack 16 contiguous Q8_0-g32 elements [k..k+15] (always inside group k >> 5) to H16 (_Float16x16).
-__device__ __forceinline__ H16 QsaQ8LoadH16(const __half* cache_base, int pos, int group, int k) {
-  const uint8_t* head = reinterpret_cast<const uint8_t*>(cache_base) +
-                        ((size_t)pos * kKvHeads + group) * kQsaQ8HeadBytes;
+__device__ __forceinline__ H16 QsaQ8LoadH16Ptr(const uint8_t* head, int k) {
   const uint4 raw = *reinterpret_cast<const uint4*>(head + k);
   const _Float16 scale = static_cast<_Float16>(reinterpret_cast<const __half*>(head + kHeadDim)[k >> 5]);
   const auto a = QsaQ8Unpack4(raw.x, scale), b = QsaQ8Unpack4(raw.y, scale);
@@ -75,6 +73,10 @@ __device__ __forceinline__ H16 QsaQ8LoadH16(const __half* cache_base, int pos, i
   using U8 = uint32_t __attribute__((ext_vector_type(8)));
   const U8 packed{a.x, a.y, b.x, b.y, c.x, c.y, d.x, d.y};
   return __builtin_bit_cast(H16, packed);
+}
+__device__ __forceinline__ H16 QsaQ8LoadH16(const QsaCache& c, int pos, int group, int k) {
+  const uint8_t* head = QsaCacheKPosPtr<kQsaQ8PosBytes>(c, pos) + size_t(group) * kQsaQ8HeadBytes;
+  return QsaQ8LoadH16Ptr(head, k);
 }
 
 // Each adjacent lane pair loads two tokens of the same 16 dimensions.
@@ -86,8 +88,7 @@ struct QsaQ8ValueTile {
 };
 
 __device__ __forceinline__ QsaQ8ValueTile QsaLoadQ8Values(const QsaArgs& q, int group, int pos) {
-  const uint8_t* head = reinterpret_cast<const uint8_t*>(q.c.v) +
-                        ((size_t)pos * kKvHeads + group) * kQsaQ8HeadBytes;
+  const uint8_t* head = QsaCacheVPosPtr<kQsaQ8PosBytes>(q.c, pos) + size_t(group) * kQsaQ8HeadBytes;
   const int chunk = threadIdx.x >> 4;
   return {reinterpret_cast<const uint4*>(head)[chunk],
           reinterpret_cast<const uint16_t*>(head + kHeadDim)[chunk >> 1]};
@@ -127,8 +128,7 @@ struct QsaQ4_1ValueTile {
 };
 
 __device__ __forceinline__ QsaQ4_1ValueTile QsaLoadQ4_1Values(const QsaArgs& q, int group, int pos) {
-  const uint8_t* head = reinterpret_cast<const uint8_t*>(q.c.v) +
-                        ((size_t)pos * kKvHeads + group) * kQsaQ4_1HeadBytes;
+  const uint8_t* head = QsaCacheVPosPtr<kQsaQ4_1PosBytes>(q.c, pos) + size_t(group) * kQsaQ4_1HeadBytes;
   const int chunk = threadIdx.x >> 4;
   return {reinterpret_cast<const uint2*>(head)[chunk],
           reinterpret_cast<const uint16_t*>(head + kQsaQ4_1ScaleOffset)[chunk >> 1],
@@ -209,8 +209,8 @@ __global__ void __launch_bounds__(256) QsaPrefillFlashKernel(QsaPrefill a) {
         const H16 ah = valid ? HalfFragment(a.q_hi + qi + k) : H16{};
         H16 b = {};
         if (index < n) {
-          if constexpr (kQuantK) b = QsaQ8LoadH16(q.c.k, pos, group, k);
-          else b = HalfFragment(q.c.k + ((size_t)pos * 2 + group) * 256 + k);
+          if constexpr (kQuantK) b = QsaQ8LoadH16(q.c, pos, group, k);
+          else b = HalfFragment(QsaCacheKHalfPosPtr(q.c, pos) + group * 256 + k);
         }
         high = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(ah, b, high);
         if constexpr (LO) {
@@ -263,7 +263,7 @@ __global__ void __launch_bounds__(256) QsaPrefillFlashKernel(QsaPrefill a) {
         for (int kk = 0; kk < 16; ++kk) {
           const int index = start + k + kk, d = threadIdx.x;
           const int pos = index < n ? (Dense ? index : QsaPosition(q, r, index)) : 0;
-          values[d][kk] = index < n ? q.c.v[((size_t)pos * 2 + group) * 256 + d] : __float2half(0.f);
+          values[d][kk] = index < n ? QsaCacheVHalfPosPtr(q.c, pos)[group * 256 + d] : __float2half(0.f);
         }
       }
       __syncthreads();

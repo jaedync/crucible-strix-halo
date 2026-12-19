@@ -63,6 +63,7 @@ engine/runtime/draft_stop.h	engine/runtime/draft_stop.h	runtime	No draft row aft
 engine/runtime/gen_options.h	engine/runtime/gen_options.h	runtime	Generation options and draft selection rules (moved down from cli).	
 engine/runtime/kv_page_pool.h	engine/runtime/kv_page_pool.h	runtime	Unified dynamic 64-token paged KV pool, refcounted prefix tree, and strict FIFO admission controller.	Tests: tests/kv_page_pool_test.cpp.
 engine/runtime/kv_spill_budget.h	engine/runtime/kv_spill_budget.h	runtime	Daily wear cap, MB/s token bucket, bounded queue, and thermal gate for async KV spill.	Tests: tests/kv_page_pool_test.cpp.
+engine/runtime/qwen4_kv_pool.h	engine/runtime/qwen4_kv_pool.h	runtime	Qwen4 unified dynamic paged KV controller, prefix checkpoints, thermal SSD spill, LIFO pause, and kv-pool JSON.	Tests: tests/qwen4_unified_kv_test.cpp.
 engine/runtime/kv_spill_io.h	engine/runtime/kv_spill_io.h	runtime	Bounded async SSD spill writer, SHA-256 verified page reload, and NVMe Sensor 2 thermal reader.	Tests: tests/nemochonk/test_session.cc.
 engine/runtime/prefill_rows.h	engine/runtime/prefill_rows.h	runtime	Prefill row limits (moved down from engine.hip).	
 engine/draft_vocab.h	engine/runtime/draft_vocab.h	runtime	Embedded draft vocabulary selection.	
@@ -463,6 +464,7 @@ engine/exl3/head_screen_policy.h	engine/exl3/head_screen_policy.h	exl3	Pure host
 engine/exl3/head_screen.h	engine/exl3/head_screen.h	exl3	Wave32 gfx1151 front-ordered 2-bit coarse lm_head screen, top-B 128-token block selector, and sparse exact EXL3 rescore kernels.	Tests: tests/head_screen_gpu_test.hip.
 engine/exl3/head_screen_tu.hip	engine/exl3/head_screen_tu.hip	exl3	Standalone gfx1151 translation unit for 2-bit lm_head screening kernels (zero -fgpu-rdc).	Tests: tests/head_screen_gpu_test.hip; kernel_regs.py zero-spill gate.
 engine/model/flashnext/prefill_wide.h	engine/model/flashnext/prefill_wide.h	model/flashnext	Startup walk of wide K7/K8 group fuseability for ChoosePrefillRows.	New file (issue #102): ratchet R1 keeps layer walks out of engine/runtime/.
+engine/runtime/qsa_kv_slab.h	engine/runtime/qsa_kv_slab.h	runtime	HIP dynamic paged QSA KV segment slab, active-page relocation kernel, and spill serialization kernel.	Phase 3A Qwen4 unified KV pool.
 engine/model/nemochonk/schema.h	engine/model/nemochonk/schema.h	model/nemochonk	Checkpoint tensor names, types and dimensions.	Tests: tests/nemochonk/.
 engine/model/nemochonk/ablation.h	engine/model/nemochonk/ablation.h	model/nemochonk	Opt-in runtime abliteration sidecar parsing, pinning and reference projection.	Tests: tests/nemochonk/.
 engine/model/nemochonk/loader.h	engine/model/nemochonk/loader.h	model/nemochonk	Bounded safetensors reader and parameter validation.	Tests: tests/nemochonk/.

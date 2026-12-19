@@ -13,9 +13,12 @@
 namespace crucible {
 
 // run() executes between layers; it must leave the chunk's live data (pf_H_ and the prefilling sequence) intact.
+// If `abort` is set to true by run() (for example, when LIFO KV pool preemption pauses the prefilling request),
+// Prefill stops immediately before the next layer without reading the freed slot's KV pages.
 struct PrefillBetween {
   int every = 0;
   std::function<void()> run;
+  bool* abort = nullptr;
 };
 
 // Layer 0 consumes tok_ (embed) and layer 1 consumes rows_ (PLE), so the first pass can follow layer 1. No pass

@@ -58,6 +58,36 @@ pub enum KvCacheLayout {
     Q8Q4_1,
 }
 
+/// Unified dynamic paged KV pool geometry constants for Qwen4 (`engine/runtime/kv_page_pool.h`).
+pub const QWEN4_UNIFIED_KV_PAGE_TOKENS: u64 = 64;
+pub const QWEN4_UNIFIED_KV_PAGES_PER_SEGMENT: u64 = 256;
+pub const QWEN4_UNIFIED_KV_MAX_SEGMENTS: u64 = 256;
+
+/// Exact pure KV + indexer-pool bytes for one 64-token Qwen4 unified page across `qsa_trunk_layers`
+/// (`10` on `qwen4_moe` / `qwen4_dense`, `12` on `qwen4_exp`), keeping FP16 (`2,048 B/pos`) default.
+pub const fn qwen4_unified_kv_page_bytes(
+    qsa_trunk_layers: u64,
+    idx_dim: u64,
+    kv_layout: KvCacheLayout,
+    pool_bf16: bool,
+) -> u64 {
+    let kv_page = QWEN4_UNIFIED_KV_PAGE_TOKENS * kv_layout.pos_bytes();
+    let pool_blocks_per_page = QWEN4_UNIFIED_KV_PAGE_TOKENS / 4;
+    let pool_elem_bytes = if pool_bf16 { 2 } else { 4 };
+    let pool_page = pool_blocks_per_page * idx_dim * pool_elem_bytes;
+    qsa_trunk_layers * (kv_page + pool_page)
+}
+
+/// Exact GPU segment bytes (`256` 64-token pages = `16,384` tokens/segment) for Qwen4 dynamic segments.
+pub const fn qwen4_unified_kv_segment_bytes(
+    qsa_trunk_layers: u64,
+    idx_dim: u64,
+    kv_layout: KvCacheLayout,
+    pool_bf16: bool,
+) -> u64 {
+    QWEN4_UNIFIED_KV_PAGES_PER_SEGMENT * qwen4_unified_kv_page_bytes(qsa_trunk_layers, idx_dim, kv_layout, pool_bf16)
+}
+
 impl KvCacheLayout {
     pub const fn pos_bytes(self) -> u64 {
         match self {
@@ -1753,5 +1783,19 @@ mod tests {
         assert!(need_32k < need_short && need_short < need_256k && need_256k < need_524k);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn qwen4_unified_kv_pool_fp16_default_exact_geometry() {
+        // Default QSA KV layout stays FP16 (2,048 B/pos per QSA layer).
+        assert_eq!(KvCacheLayout::resolve(None, None), KvCacheLayout::Fp16);
+        assert_eq!(qwen4_unified_kv_page_bytes(10, 128, KvCacheLayout::Fp16, true), 1_351_680);
+        assert_eq!(qwen4_unified_kv_page_bytes(10, 128, KvCacheLayout::Fp16, false), 1_392_640);
+        assert_eq!(qwen4_unified_kv_page_bytes(12, 128, KvCacheLayout::Fp16, true), 1_622_016);
+        assert_eq!(qwen4_unified_kv_page_bytes(12, 128, KvCacheLayout::Fp16, false), 1_671_168);
+        assert_eq!(qwen4_unified_kv_page_bytes(10, 256, KvCacheLayout::Fp16, true), 1_392_640);
+        assert_eq!(qwen4_unified_kv_page_bytes(10, 256, KvCacheLayout::Fp16, false), 1_474_560);
+        assert_eq!(qwen4_unified_kv_segment_bytes(10, 128, KvCacheLayout::Fp16, true), 346_030_080);
+        assert_eq!(qwen4_unified_kv_segment_bytes(12, 128, KvCacheLayout::Fp16, true), 415_236_096);
     }
 }

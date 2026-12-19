@@ -68,6 +68,45 @@ static_assert(kNemoPagePayloadBytes == 411904);
 static_assert(kNemoPageBudgetBytes == 412160);
 static_assert(kNemoSegmentPayloadBytes == 421789696ULL);
 
+// Qwen4 (qwen4_moe / qwen4_exp / qwen4_dense) exact unified paged KV geometry.
+// QSA KV default STAYS FP16 (2,048 B/pos per QSA layer: 2 heads * 256 dim * 2 B * K/V).
+// Power-of-2 segment geometry (256 pages/seg, shift=8, mask=255) eliminates udiv in HIP kernels.
+#ifndef QSA_SEG_CONSTANTS_DEFINED
+#define QSA_SEG_CONSTANTS_DEFINED
+inline constexpr uint32_t kQsaSegShift = 8;
+inline constexpr uint32_t kQsaPagesPerSegment = 1u << kQsaSegShift;  // 256
+inline constexpr uint32_t kQsaSegMask = kQsaPagesPerSegment - 1;     // 255
+inline constexpr uint32_t kQsaMaxSegments = kKvMaxSegments;          // 256
+inline constexpr uint32_t kQsaOverflowSegId = kQsaMaxSegments;       // 256
+inline constexpr uint32_t kQsaSegTableSlots = kQsaMaxSegments + 1;   // 257
+#endif
+
+inline constexpr uint64_t kQwen4MoeTrunkQsaLayers = 10;    // 40-layer Qwen4-35B-A3B
+inline constexpr uint64_t kQwen4ExpTrunkQsaLayers = 12;    // 48-layer Qwen3.8-Flash-Next
+inline constexpr uint64_t kQwen4DenseTrunkQsaLayers = 10;  // 40-layer Qwen4-27B dense
+inline constexpr uint64_t kQwen4Fp16KvBytesPerPos = 2048;  // 2 * 256 * 2 (K) + 2 * 256 * 2 (V)
+inline constexpr uint64_t kQwen4PoolBlocksPerPage = kKvPageTokens / 4;  // 16 four-token blocks per 64-token page
+
+inline constexpr uint64_t kQwen4MoeFp16Bf16PageBytes =
+    kQwen4MoeTrunkQsaLayers * (kKvPageTokens * kQwen4Fp16KvBytesPerPos + kQwen4PoolBlocksPerPage * 128ULL * 2ULL);
+inline constexpr uint64_t kQwen4MoeFp16Fp32PageBytes =
+    kQwen4MoeTrunkQsaLayers * (kKvPageTokens * kQwen4Fp16KvBytesPerPos + kQwen4PoolBlocksPerPage * 128ULL * 4ULL);
+inline constexpr uint64_t kQwen4ExpFp16Bf16PageBytes =
+    kQwen4ExpTrunkQsaLayers * (kKvPageTokens * kQwen4Fp16KvBytesPerPos + kQwen4PoolBlocksPerPage * 128ULL * 2ULL);
+inline constexpr uint64_t kQwen4ExpFp16Fp32PageBytes =
+    kQwen4ExpTrunkQsaLayers * (kKvPageTokens * kQwen4Fp16KvBytesPerPos + kQwen4PoolBlocksPerPage * 128ULL * 4ULL);
+inline constexpr uint64_t kQwen4DenseFp16Bf16PageBytes =
+    kQwen4DenseTrunkQsaLayers * (kKvPageTokens * kQwen4Fp16KvBytesPerPos + kQwen4PoolBlocksPerPage * 256ULL * 2ULL);
+inline constexpr uint64_t kQwen4DenseFp16Fp32PageBytes =
+    kQwen4DenseTrunkQsaLayers * (kKvPageTokens * kQwen4Fp16KvBytesPerPos + kQwen4PoolBlocksPerPage * 256ULL * 4ULL);
+
+static_assert(kQwen4MoeFp16Bf16PageBytes == 1351680ULL);
+static_assert(kQwen4MoeFp16Fp32PageBytes == 1392640ULL);
+static_assert(kQwen4ExpFp16Bf16PageBytes == 1622016ULL);
+static_assert(kQwen4ExpFp16Fp32PageBytes == 1671168ULL);
+static_assert(kQwen4DenseFp16Bf16PageBytes == 1392640ULL);
+static_assert(kQwen4DenseFp16Fp32PageBytes == 1474560ULL);
+
 // Parses "some avg10=<float> ..." from Linux /proc/pressure/memory (gracefully returns nullopt if absent/malformed).
 inline std::optional<double> ParsePsiSomeAvg10(std::string_view text) {
   std::istringstream iss{std::string(text)};

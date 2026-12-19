@@ -19,6 +19,7 @@
 #include "../runtime/phase_routing.h"
 #include "../runtime/fatal.h"
 #include "../runtime/loop_pass_pool.h"
+#include "../runtime/qwen4_kv_pool.h"
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -113,6 +114,10 @@ struct BatchEvent {
   std::optional<BatchDraftCounts> step_draft;  // token events: the counts after this step (BatchDraftCounts)
   std::vector<TokenLogprob> logprobs;  // the first token's top-N, only when the request asked
   std::optional<ConstraintCounts> constraint;  // done events of constrained requests (structured output)
+  // Unified dynamic KV pool events (batch-v1): mid-generation LIFO pause and single-session ceiling.
+  bool paused = false;
+  bool pool_limit = false;
+  std::string pause_reason;
 };
 
 // The done event's structured-output counters (numbers only); empty for a request with no constraint, so its done
@@ -655,6 +660,15 @@ class BatchSession {
     return PlanStepBuckets(ids, addon_bucket_options_);
   }
   void SetCacheHooks(BatchCacheHooks hooks) { cache_ = std::move(hooks); }
+  void SetUnifiedKvPool(QsaUnifiedKvController* pool) { kv_pool_ = pool; }
+  bool UnifiedKvPoolOn() const { return kv_pool_ != nullptr; }
+  void TickMaintenance() {
+    if (kv_pool_) kv_pool_->TickMaintenance();
+  }
+  std::string KvPoolStatusJson() {
+    return kv_pool_ ? kv_pool_->KvPoolStatusJson()
+                    : std::string(R"({"object":"crucible.kv_pool","schema_version":1,"supported":false})");
+  }
   bool PdReserve(const std::string& ticket, size_t rows, bool mtp) const {
     if (!cache_.pd_reserve) throw std::runtime_error("PD queue is disabled");
     return cache_.pd_reserve(ticket, rows, mtp);
@@ -719,6 +733,15 @@ class BatchSession {
     const size_t plain_tokens = request.rope == RopeMode::Plain ? 0 : PlainStateTokens(request);
     if (generations_[slot] == std::numeric_limits<uint64_t>::max())
       throw std::overflow_error("sequence slot generation limit reached; restart the worker");
+    QsaOpenResult paged_open;
+    double paged_restore_start = 0.0;
+    if (kv_pool_) {
+      paged_restore_start = Clock();
+      const auto img_spans = ToImageSpanDescs(request.images);
+      paged_open = kv_pool_->OpenRequest(id, slot, generations_[slot] + 1, request.tenant, request.ids, img_spans,
+                                         request.cache_control);
+      if (!paged_open.ok) throw RecoverableOpenError(paged_open.error);
+    }
     auto state = std::make_unique<Request>(id, slot, ++generations_[slot], request, std::move(grammar));
     state->cold_plan = request.images.empty();
     std::optional<BatchResident> resident;
@@ -816,7 +839,17 @@ class BatchSession {
       active_.emplace(id, std::move(state));
       if (cache_.drained) owned.handover_drain_s = cache_.drained();
       owned.slots_durable = slots_durable;
-      if (cache_.restore) {
+      if (kv_pool_) {
+        if (paged_open.matched_tokens > 0) {
+          kv_pool_->RestoreSlotRecurrentCheckpoint(slot);
+          if constexpr (requires { engine_.RestorePagedPrefixState(slot, std::span<const int>{}); }) {
+            engine_.RestorePagedPrefixState(slot, std::span<const int>(owned.options.ids.data(), paged_open.matched_tokens));
+          }
+          owned.cached = owned.cursor = paged_open.matched_tokens;
+          owned.cache_shared = true;
+          owned.restore = Clock() - paged_restore_start;
+        }
+      } else if (cache_.restore) {
         const double start = Clock();
         BatchRestore hit;
         if (point) {
@@ -1028,16 +1061,21 @@ class BatchSession {
       // The host buffer of one image (up to 12 MB) is the only allocation here; no state changed.
       catch (const std::bad_alloc&) { return FailRequest(id, ImageBufferError()); }
     }
+    bool prefill_aborted = false;
     PrefillBetween between{every, [&] {
       std::vector<uint64_t> live;
       for (const uint64_t decoder : decoders) if (active_.contains(decoder)) live.push_back(decoder);
       if (live.empty()) return;
       auto events = VerifyEvents(live, CheckVerify(live));
       SaveTails(&events);
+      part(std::move(events));
+      if (!active_.contains(id)) {
+        prefill_aborted = true;
+        return;
+      }
       const auto& prompt = *active_.at(id);
       BindRoute(prompt, prompt.PromptPhase(prompt.cursor));
-      part(std::move(events));
-    }};
+    }, &prefill_aborted};
     std::function<void()> send;
     auto events = DeviceUpdate([&]() -> std::vector<BatchEvent> {
     Request& state = *active_.at(id);
@@ -1186,6 +1224,18 @@ class BatchSession {
       joined.reset();
       pre_cut = header_cut = false;
     }
+    // Unified paged KV pool: if a shared system-prompt boundary falls inside this bulk chunk on a
+    // 64-token page boundary with > kMaxRows trailing tokens, cut there to save a reusable GDN checkpoint.
+    if (kv_pool_ && bulk && state.options.cache_control == "auto" &&
+        state.options.shared_prefix_tokens >= int(kKvPageTokens)) {
+      const size_t shared_cut = (size_t(state.options.shared_prefix_tokens) / kKvPageTokens) * kKvPageTokens;
+      if (shared_cut > state.cursor && shared_cut < state.cursor + size_t(rows) &&
+          ids.size() - shared_cut > size_t(kMaxRows)) {
+        rows = int(shared_cut - state.cursor);
+        joined.reset();
+        pre_cut = header_cut = false;
+      }
+    }
     BindRoute(state, phase);
     const bool final = state.cursor + rows == ids.size();
     // The images that this chunk reads get their encoder slices first, one slice per command, so peers decode
@@ -1230,6 +1280,7 @@ class BatchSession {
     const auto output = bulk
         ? engine_.Prefill(ids.data() + state.cursor, rows, "", final, decoders.empty() ? nullptr : &between, keep)
         : engine_.Forward(ids.data() + state.cursor, rows, replay, rows);
+    if (prefill_aborted || !active_.contains(id)) return {};
     state.replay = 0;
     // x4-tail: the frontier inside the launch is saved first, as the launch that ended there saved it.
     if (joined && joined->cut) {
@@ -1264,6 +1315,11 @@ class BatchSession {
       prompt_ends_.push_back(PromptEnd{id, state.cursor, rows, bulk, token, -1});
       state.cursor += rows;
       prefill_cursor_ = state.cursor;
+      if (kv_pool_) {
+        kv_pool_->CanonicalizeCompleted(state.slot, state.cursor);
+        if (state.cursor > 0 && state.cursor % kKvPageTokens == 0)
+          kv_pool_->SaveRecurrentCheckpointAt(state.slot, state.cursor);
+      }
       // The MTP rows take token embeddings only (no image overlay), so the image rows go now.
       if constexpr (requires { engine_.ReleaseImageRows(engine_.ActiveSequence(), size_t{0}); })
         engine_.ReleaseImageRows(engine_.ActiveSequence(), state.cursor);
@@ -1273,6 +1329,11 @@ class BatchSession {
     if (state.spec) spec_.chunk(id, state.cursor, rows, bulk);
     state.cursor += rows;
     prefill_cursor_ = state.cursor;
+    if (kv_pool_) {
+      kv_pool_->CanonicalizeCompleted(state.slot, state.cursor);
+      if (state.cursor > 0 && state.cursor % kKvPageTokens == 0)
+        kv_pool_->SaveRecurrentCheckpointAt(state.slot, state.cursor);
+    }
     if constexpr (requires { engine_.ReleaseImageRows(engine_.ActiveSequence(), size_t{0}); })
       engine_.ReleaseImageRows(engine_.ActiveSequence(), state.cursor);
     if (!final) {
@@ -1433,6 +1494,11 @@ class BatchSession {
             const int rows = spans[i].rows;
             const int token = sampled[i];
             state.cursor += size_t(rows);
+            if (kv_pool_) {
+              kv_pool_->CanonicalizeCompleted(state.slot, state.cursor);
+              if (state.cursor > 0 && state.cursor % kKvPageTokens == 0)
+                kv_pool_->SaveRecurrentCheckpointAt(state.slot, state.cursor);
+            }
             if constexpr (requires { eng.ReleaseImageRows(eng.ActiveSequence(), size_t{0}); })
               eng.ReleaseImageRows(eng.ActiveSequence(), state.cursor);
             state.prefill += elapsed;
@@ -1529,17 +1595,37 @@ class BatchSession {
     std::vector<int> tokens, slots;
     for (uint64_t id : ids) {
       Request& state = *active_.at(id);
+      if (kv_pool_) kv_pool_->PrepareSlotForDecode(state.slot);
       if (state.spec) {
         engine_.SelectStream(state.slot);
         const double start = Clock();
         BindRoute(state);
         crucible::ScopedHeadScreenHint commit_hs(engine_, RequestHeadScreenHint(state));
         if (const auto greedy = spec_.commit(id, state.last)) {
+          const int32_t committed_tok = state.last;
           const int token = Sample(state, *greedy, 0);
           spec_.packed({id}, {0}, {token});
           state.decode += Clock() - start;
-          const auto one = Publish(id, token);
-          events.insert(events.end(), one.begin(), one.end());
+          if (kv_pool_) {
+            if (Ends(state, token)) {
+              const auto one = Publish(id, token);
+              events.insert(events.end(), one.begin(), one.end());
+            } else {
+              const auto cr = kv_pool_->CommitDecodeTokens(state.slot, std::span<const int32_t>(&committed_tok, 1));
+              ApplyPausedSlots(cr.paused_slots, events);
+              if (cr.outcome == QsaCommitOutcome::Ok) {
+                if (kv_pool_->SlotTokenCount(state.slot) % kKvPageTokens == 0)
+                  kv_pool_->SaveRecurrentCheckpointAt(state.slot, kv_pool_->SlotTokenCount(state.slot));
+                const auto one = Publish(id, token);
+                events.insert(events.end(), one.begin(), one.end());
+              } else if (cr.outcome == QsaCommitOutcome::SingleSessionCeiling) {
+                PublishPoolLimit(id, std::span<const int>(&token, 1), std::nullopt, events);
+              }
+            }
+          } else {
+            const auto one = Publish(id, token);
+            events.insert(events.end(), one.begin(), one.end());
+          }
           continue;
         }
       }
@@ -1548,6 +1634,8 @@ class BatchSession {
       slots.push_back(state.slot);
     }
     if (batch.empty()) return events;
+    std::map<uint64_t, int32_t> old_last;
+    for (uint64_t id : batch) old_last[id] = active_.at(id)->last;
     const auto buckets = PlanStepBuckets(batch, addon_bucket_options_);
     std::map<int, uint64_t> slot_to_id;
     for (uint64_t id : batch) slot_to_id[active_.at(id)->slot] = id;
@@ -1591,10 +1679,49 @@ class BatchSession {
         elapsed_by_id[b_ids[row]] = elapsed;
       }
     }
-    for (uint64_t id : batch) {
-      active_.at(id)->decode += elapsed_by_id.at(id);
-      const auto one = Publish(id, sampled.at(id));
-      events.insert(events.end(), one.begin(), one.end());
+    if (kv_pool_) {
+      // Phase 2C: release naturally completing requests first so their pages become available to growing peers.
+      std::vector<int> growing_slots;
+      std::map<int, uint64_t> growing_slot_to_id;
+      for (uint64_t id : batch) {
+        if (!active_.contains(id)) continue;
+        Request& state = *active_.at(id);
+        const int tok = sampled.at(id);
+        if (Ends(state, tok) || (state.options.grammar && state.options.grammar->DeadEnd() && tok == state.options.grammar->StopToken())) {
+          state.decode += elapsed_by_id.at(id);
+          const auto one = Publish(id, tok);
+          events.insert(events.end(), one.begin(), one.end());
+        } else {
+          growing_slots.push_back(state.slot);
+          growing_slot_to_id[state.slot] = id;
+        }
+      }
+      const auto ordered_slots = kv_pool_->ActiveSlotsByAdmitOrder(growing_slots);
+      for (const int slot : ordered_slots) {
+        const uint64_t id = growing_slot_to_id.at(slot);
+        if (!active_.contains(id)) continue;
+        Request& state = *active_.at(id);
+        state.decode += elapsed_by_id.at(id);
+        const int32_t committed_tok = old_last.at(id);
+        const auto cr = kv_pool_->CommitDecodeTokens(slot, std::span<const int32_t>(&committed_tok, 1));
+        ApplyPausedSlots(cr.paused_slots, events);
+        if (cr.outcome == QsaCommitOutcome::SelfPaused) continue;
+        if (cr.outcome == QsaCommitOutcome::SingleSessionCeiling) {
+          const int tok = sampled.at(id);
+          PublishPoolLimit(id, std::span<const int>(&tok, 1), std::nullopt, events);
+          continue;
+        }
+        if (kv_pool_->SlotTokenCount(slot) % kKvPageTokens == 0)
+          kv_pool_->SaveRecurrentCheckpointAt(slot, kv_pool_->SlotTokenCount(slot));
+        const auto one = Publish(id, sampled.at(id));
+        events.insert(events.end(), one.begin(), one.end());
+      }
+    } else {
+      for (uint64_t id : batch) {
+        active_.at(id)->decode += elapsed_by_id.at(id);
+        const auto one = Publish(id, sampled.at(id));
+        events.insert(events.end(), one.begin(), one.end());
+      }
     }
     return events;
     });
@@ -1711,8 +1838,11 @@ class BatchSession {
       if (proposed.size() != group.size()) throw std::logic_error("grouped proposal count does not match");
       for (size_t k = 0; k < group.size(); ++k) grouped.emplace(group[k], proposed[k]);
     }
+    std::vector<int32_t> old_lasts(ids.size(), 0);
     for (size_t i = 0; i < ids.size(); ++i) {
       Request& state = *active_.at(ids[i]);
+      old_lasts[i] = state.last;
+      if (kv_pool_) kv_pool_->PrepareSlotForDecode(state.slot);
       VerifySpan span{state.slot, {state.last}, 0, 1};
       if (state.spec && grouped.contains(ids[i])) {
         span = grouped.at(ids[i]);
@@ -1757,16 +1887,77 @@ class BatchSession {
     if (check_) CheckRows(ids, spans, firsts, outputs, checked);
     const double elapsed = Clock() - start;
     std::vector<BatchEvent> events;
-    for (size_t i = 0; i < ids.size(); ++i) {
-      active_.at(ids[i])->decode += elapsed;
-      // Read before Publish: a request that ends in this step loses its counters at its close.
-      auto counts = speculative[i] ? StepCounts(ids[i]) : std::nullopt;
-      for (const int token : outputs[i]) {
-        if (token < 0 || token >= kVocab) throw std::runtime_error("engine returned an invalid token ID");
-        auto one = Publish(ids[i], token);
-        if (counts) one.front().step_draft = std::exchange(counts, std::nullopt);
-        events.insert(events.end(), one.begin(), one.end());
-        if (!active_.contains(ids[i])) break;
+    if (kv_pool_) {
+      std::vector<int> growing_slots;
+      std::map<int, size_t> slot_to_idx;
+      for (size_t i = 0; i < ids.size(); ++i) {
+        if (!active_.contains(ids[i])) continue;
+        Request& state = *active_.at(ids[i]);
+        bool ends = false;
+        size_t cnt = state.count;
+        for (const int tok : outputs[i]) {
+          if (tok < 0 || tok >= kVocab) throw std::runtime_error("engine returned an invalid token ID");
+          if (Stops(state, tok) || cnt + 1 >= size_t(state.options.max_tokens) ||
+              (state.options.grammar && state.options.grammar->DeadEnd() && tok == state.options.grammar->StopToken())) {
+            ends = true;
+            break;
+          }
+          ++cnt;
+        }
+        if (ends) {
+          state.decode += elapsed;
+          auto counts = speculative[i] ? StepCounts(ids[i]) : std::nullopt;
+          for (const int token : outputs[i]) {
+            auto one = Publish(ids[i], token);
+            if (counts) one.front().step_draft = std::exchange(counts, std::nullopt);
+            events.insert(events.end(), one.begin(), one.end());
+            if (!active_.contains(ids[i])) break;
+          }
+        } else {
+          growing_slots.push_back(state.slot);
+          slot_to_idx[state.slot] = i;
+        }
+      }
+      const auto ordered_slots = kv_pool_->ActiveSlotsByAdmitOrder(growing_slots);
+      for (const int slot : ordered_slots) {
+        const size_t i = slot_to_idx.at(slot);
+        const uint64_t id = ids[i];
+        if (!active_.contains(id)) continue;
+        Request& state = *active_.at(id);
+        state.decode += elapsed;
+        auto counts = speculative[i] ? StepCounts(id) : std::nullopt;
+        std::vector<int32_t> committed;
+        committed.reserve(outputs[i].size());
+        committed.push_back(old_lasts[i]);
+        for (size_t k = 0; k + 1 < outputs[i].size(); ++k) committed.push_back(outputs[i][k]);
+        const auto cr = kv_pool_->CommitDecodeTokens(slot, committed);
+        ApplyPausedSlots(cr.paused_slots, events);
+        if (cr.outcome == QsaCommitOutcome::SelfPaused) continue;
+        if (cr.outcome == QsaCommitOutcome::SingleSessionCeiling) {
+          PublishPoolLimit(id, outputs[i], std::move(counts), events);
+          continue;
+        }
+        if (kv_pool_->SlotTokenCount(slot) % kKvPageTokens == 0)
+          kv_pool_->SaveRecurrentCheckpointAt(slot, kv_pool_->SlotTokenCount(slot));
+        for (const int token : outputs[i]) {
+          auto one = Publish(id, token);
+          if (counts) one.front().step_draft = std::exchange(counts, std::nullopt);
+          events.insert(events.end(), one.begin(), one.end());
+          if (!active_.contains(id)) break;
+        }
+      }
+    } else {
+      for (size_t i = 0; i < ids.size(); ++i) {
+        active_.at(ids[i])->decode += elapsed;
+        // Read before Publish: a request that ends in this step loses its counters at its close.
+        auto counts = speculative[i] ? StepCounts(ids[i]) : std::nullopt;
+        for (const int token : outputs[i]) {
+          if (token < 0 || token >= kVocab) throw std::runtime_error("engine returned an invalid token ID");
+          auto one = Publish(ids[i], token);
+          if (counts) one.front().step_draft = std::exchange(counts, std::nullopt);
+          events.insert(events.end(), one.begin(), one.end());
+          if (!active_.contains(ids[i])) break;
+        }
       }
     }
     return events;
@@ -1794,6 +1985,8 @@ class BatchSession {
       throw std::invalid_argument("spec_step needs an active speculative request after prefill");
     return DeviceUpdate([&] {
       Request& state = *active_.at(id);
+      const int32_t old_last = state.last;
+      if (kv_pool_) kv_pool_->PrepareSlotForDecode(state.slot);
       engine_.SelectStream(state.slot);
       const double start = Clock();
       BindRoute(state);
@@ -1804,6 +1997,34 @@ class BatchSession {
       state.decode += Clock() - start;
       std::vector<BatchEvent> events;
       auto counts = StepCounts(id);  // before Publish, as in VerifyEvents
+      if (kv_pool_) {
+        bool ends = false;
+        size_t cnt = state.count;
+        for (const int tok : tokens) {
+          if (tok < 0 || tok >= kVocab) throw std::runtime_error("engine returned an invalid token ID");
+          if (Stops(state, tok) || cnt + 1 >= size_t(state.options.max_tokens) ||
+              (state.options.grammar && state.options.grammar->DeadEnd() && tok == state.options.grammar->StopToken())) {
+            ends = true;
+            break;
+          }
+          ++cnt;
+        }
+        if (!ends) {
+          std::vector<int32_t> committed;
+          committed.reserve(tokens.size());
+          committed.push_back(old_last);
+          for (size_t k = 0; k + 1 < tokens.size(); ++k) committed.push_back(tokens[k]);
+          const auto cr = kv_pool_->CommitDecodeTokens(state.slot, committed);
+          ApplyPausedSlots(cr.paused_slots, events);
+          if (cr.outcome == QsaCommitOutcome::SelfPaused) return events;
+          if (cr.outcome == QsaCommitOutcome::SingleSessionCeiling) {
+            PublishPoolLimit(id, tokens, std::move(counts), events);
+            return events;
+          }
+          if (kv_pool_->SlotTokenCount(state.slot) % kKvPageTokens == 0)
+            kv_pool_->SaveRecurrentCheckpointAt(state.slot, kv_pool_->SlotTokenCount(state.slot));
+        }
+      }
       // Publish stops at the first stop ID or the token limit, as serial generation trims its window.
       for (const int token : tokens) {
         if (token < 0 || token >= kVocab) throw std::runtime_error("engine returned an invalid token ID");
@@ -1823,6 +2044,10 @@ class BatchSession {
     if (found == active_.end()) throw std::invalid_argument("request is not active");
     if (cache_.expect) cache_.expect(found->second->options, found->second->slot, 0);
     const int slot = found->second->slot;
+    const size_t written = found->second->last >= 0
+                               ? (kv_pool_ ? kv_pool_->SlotTokenCount(slot) : found->second->cursor)
+                               : found->second->cursor;
+    if (kv_pool_) kv_pool_->ReleaseSlot(slot, written, /*keep_in_cache=*/true);
     slot_used_[size_t(slot)] = ++resident_tick_;
     MarkSlotLoopIdle(slot);
     const bool spec = found->second->spec;
@@ -1862,12 +2087,75 @@ class BatchSession {
     failed.error = kConstraintDeadEndMessage;
     if (cache_.expect) cache_.expect(state.options, state.slot, 0);
     const int slot = state.slot;
+    const size_t written = state.last >= 0 ? (kv_pool_ ? kv_pool_->SlotTokenCount(slot) : state.cursor) : state.cursor;
+    if (kv_pool_) kv_pool_->ReleaseSlot(slot, written, /*keep_in_cache=*/true);
     slot_used_[size_t(slot)] = ++resident_tick_;
     MarkSlotLoopIdle(slot);
     const bool spec = state.spec;
     active_.erase(id);
     if (spec) spec_.close(id);
     return {failed};
+  }
+  static std::vector<ImageSpanDesc> ToImageSpanDescs(const std::vector<ImageInput>& imgs) {
+    std::vector<ImageSpanDesc> out;
+    out.reserve(imgs.size());
+    for (const auto& img : imgs) {
+      ImageSpanDesc desc;
+      desc.offset = img.offset;
+      desc.end = img.End();
+      desc.height = img.height;
+      desc.width = img.width;
+      if (auto parsed = ParseTenantHex(img.digest)) desc.digest = *parsed;
+      out.push_back(desc);
+    }
+    return out;
+  }
+  void ApplyPausedSlots(const std::vector<QsaPausedSlot>& paused, std::vector<BatchEvent>& events) {
+    for (const auto& p : paused) {
+      const auto found = active_.find(p.request_id);
+      if (found == active_.end()) continue;
+      const int slot = found->second->slot;
+      const bool spec = found->second->spec;
+      if (cache_.expect) cache_.expect(found->second->options, slot, 0);
+      slot_used_[size_t(slot)] = ++resident_tick_;
+      MarkSlotLoopIdle(slot);
+      active_.erase(found);
+      if (spec) spec_.close(p.request_id);
+      BatchEvent ev{p.request_id, p.slot_generation};
+      ev.paused = true;
+      ev.pause_reason = p.reason.empty() ? std::string("kv_pool_lifo") : p.reason;
+      events.push_back(std::move(ev));
+    }
+  }
+  void PublishPoolLimit(uint64_t id, std::span<const int> tokens, std::optional<BatchDraftCounts> counts,
+                        std::vector<BatchEvent>& events) {
+    for (const int token : tokens) {
+      if (token < 0 || token >= kVocab) throw std::runtime_error("engine returned an invalid token ID");
+      auto one = Publish(id, token);
+      if (counts) one.front().step_draft = std::exchange(counts, std::nullopt);
+      events.insert(events.end(), one.begin(), one.end());
+      if (!active_.contains(id)) return;
+    }
+    if (!active_.contains(id)) return;
+    Request& state = *active_.at(id);
+    BatchEvent done{id, state.generation, {}, true, false, state.options.ids.size(), state.count,
+                    state.prefill, state.decode, state.cached, kv_pool_ ? kv_pool_->CachedBytes() : 0,
+                    state.restore, state.capture, state.cache_shared};
+    done.slot_context = contexts_[size_t(state.slot)];
+    done.pool_limit = true;
+    done.rope = state.options.rope;
+    done.rope_report = rope_setting_.allow != RopeMode::Plain;
+    done.rope_counters = rope_counters_;
+    const bool spec = state.spec;
+    if (spec && spec_.stats) done.draft = spec_.stats(id);
+    if (state.options.grammar) done.constraint = state.options.grammar->counts;
+    events.push_back(std::move(done));
+    const int slot = state.slot;
+    if (kv_pool_) kv_pool_->ReleaseSlot(slot, kv_pool_->SlotTokenCount(slot), /*keep_in_cache=*/true);
+    slot_used_[size_t(slot)] = ++resident_tick_;
+    MarkSlotLoopIdle(slot);
+    active_.erase(id);
+    if (spec) spec_.close(id);
   }
   // Ends a request outside DeviceUpdate: one error event, then the slot is free.
   std::vector<BatchEvent> FailRequest(uint64_t id, const char* message) {
@@ -2904,7 +3192,8 @@ class BatchSession {
     state.phase = state.options.Next(state.phase, token);
     const bool stopped = Stops(state, token);
     const BatchEvent event{id, state.generation, token, false, stopped, state.options.ids.size(), state.count,
-                           state.prefill, state.decode, state.cached, cache_.bytes ? cache_.bytes() : 0,
+                           state.prefill, state.decode, state.cached,
+                           kv_pool_ ? kv_pool_->CachedBytes() : (cache_.bytes ? cache_.bytes() : 0),
                            state.restore, state.capture, state.cache_shared};
     std::vector<BatchEvent> events{event};
     events.back().cache_tail = state.from_tail;
@@ -2943,6 +3232,7 @@ class BatchSession {
                           spec && spec_.replay ? spec_.replay(id) : 0,
                           {state.from_tail && !state.from_checkpoint, state.tail_guarded, state.slot}});
       const int slot = state.slot;
+      if (kv_pool_) kv_pool_->ReleaseSlot(slot, kv_pool_->SlotTokenCount(slot), /*keep_in_cache=*/true);
       slot_used_[size_t(slot)] = ++resident_tick_;
       MarkSlotLoopIdle(slot);
       active_.erase(id);
@@ -2967,6 +3257,7 @@ class BatchSession {
   std::vector<PromptEnd> prompt_ends_;
   InterleaveCheck check_;
   BatchCacheHooks cache_;
+  QsaUnifiedKvController* kv_pool_ = nullptr;
   BatchSpecHooks spec_;
   ConstraintFactory constraint_factory_;
   std::vector<FinishedTail> tails_;

@@ -118,10 +118,13 @@ inline BatchedServeCommand ParseBatchCommand(const std::string& line, int contex
   } else if (command.op == "ping") {
     // The service watchdog (ready event: "ping":true): no fields, no state change, only the batch_end reply.
     if (fields != std::set<std::string>{"op"}) throw std::runtime_error("ping takes no fields");
+  } else if (command.op == "kv_pool_status") {
+    // Unified KV pool live telemetry (ready event: "kv_pool":true): no fields, returns kv_pool event + batch_end.
+    if (fields != std::set<std::string>{"op"}) throw std::runtime_error("kv_pool_status takes no fields");
   } else if (command.op == "close" || command.op == "prefill" || command.op == "spec_step") {
     if (fields != std::set<std::string>{"op", "request_id"} || !command.request_id)
       throw std::runtime_error("close and prefill require a positive request ID");
-  } else throw std::runtime_error("batch op must be open, prefill, prefill_batch, step, verify_step, spec_step, stage, ping, or close");
+  } else throw std::runtime_error("batch op must be open, prefill, prefill_batch, step, verify_step, spec_step, stage, ping, kv_pool_status, or close");
   return command;
 }
 }  // namespace crucible

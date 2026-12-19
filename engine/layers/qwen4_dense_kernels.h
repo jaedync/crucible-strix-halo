@@ -81,7 +81,7 @@ __global__ void __launch_bounds__(256) QsaDensePoolKernel(QsaArgs a) {
   __syncthreads();
   CNormLds(x, IdxDim, a.ik_norm1, red);
   RopeAt(x, a.rope, a.mrope, b * 4);
-  if (j < IdxDim) QsaPoolStoreDim<IdxDim>(a.c.ik_pool, b, j, x[j]);
+  if (j < IdxDim) QsaCachePoolStoreOf<kQsaPoolBf16, IdxDim>(a.c, b, j, x[j]);
 }
 
 // Retain trailing raw keys into the bounded ik_raw ring after a bulk chunk (raw_slots > 0, R > 8).
@@ -140,7 +140,7 @@ __global__ void __launch_bounds__(256) QsaDenseScoreRowsKernel(QsaArgs a, bool f
         QsaPoolWord keys[kPf / kDw];
 #pragma unroll
         for (int j = 0; j < kPf / kDw; ++j)
-          keys[j] = QsaPoolLoadWordDim<IdxDim>(a.c.ik_pool, b, d0 + p0 + j * kDw);
+          keys[j] = QsaCachePoolLoadWordOf<kQsaPoolBf16, IdxDim>(a.c, b, d0 + p0 + j * kDw);
 #pragma unroll
         for (int j = 0; j < kPf; ++j) {
           const float kv = QsaPoolWordDim(keys[j / kDw], j % kDw);

@@ -55,6 +55,7 @@ struct MockEngine {
       for (int layer = 0; layer < 48; ++layer)
         if (crucible::InterleaveAfterLayer(layer, between->every, 48)) {
           between->run(); ++between_runs; selected = prefilling;
+          if (between->abort && *between->abort) return {};
         }
     in_prefill = true;
     const auto output = Forward(ids, rows, 0, rows);

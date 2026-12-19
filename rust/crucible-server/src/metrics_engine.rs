@@ -9,7 +9,7 @@ pub const PREFIXES: [&str; 3] =
     ["duplicate request field: ", "MTP cache allocation failed: ", "MTP cache initialization failed: "];
 
 /// KNOWN: the engine's fixed serve messages (sorted; generated from server/engine_messages.py v0.42.11).
-pub const KNOWN: [&str; 334] = [
+pub const KNOWN: [&str; 338] = [
     "--dflash is only supported on Qwen4 GPU builds",
     "--pd-native send requires --session-replay 0 or a state directory with slot resume and checkpoints disabled",
     "BindSlotLoopBanks: bank ID out of range",
@@ -19,6 +19,7 @@ pub const KNOWN: [&str; 334] = [
     "CRUCIBLE_ROPE_MODE=yarn:F or auto:F keeps states out of the disk tier: remove --state-dir",
     "CRUCIBLE_STATE_CACHE needs 0, 4, or 6",
     "CRUCIBLE_STATIC_CACHE needs 0 or 4",
+    "ConfigurePagedKvPool requires Engine constructed with paged_kv=true",
     "DetachSlotLoopBanks: no such stream",
     "MTP cache is absent; restart prompt warmup before a nonzero MTP position",
     "MtpLeadWait: the lead is not the latest",
@@ -71,7 +72,7 @@ pub const KNOWN: [&str; 334] = [
     "batch list has too many streams",
     "batch list is empty",
     "batch needs one token per stream and a supported row count",
-    "batch op must be open, prefill, prefill_batch, step, verify_step, spec_step, stage, ping, or close",
+    "batch op must be open, prefill, prefill_batch, step, verify_step, spec_step, stage, ping, kv_pool_status, or close",
     "batch options need values",
     "batch prefill rows exceed the supported range",
     "batch slots must be in [1,16]",
@@ -186,11 +187,13 @@ pub const KNOWN: [&str; 334] = [
     "invalid distribution IDs or weights",
     "invalid generation number",
     "invalid generation request; check prompt IDs, output length, chunk, spec, and context",
+    "invalid paged prefix retained state",
     "invalid sampled draft head",
     "invalid sampled generation request; check sampling, IDs, lengths, and context",
     "invalid sampling logit count",
     "invalid sampling logit rows",
     "invalid verification limits",
+    "kv_pool_status takes no fields",
     "lookup history does not match the emitted tokens",
     "lookup minimum must be positive",
     "loop pass banks are busy; wait for an active looped request to finish",
@@ -219,6 +222,7 @@ pub const KNOWN: [&str; 334] = [
     "not enough device memory for the MTP cache; reduce the context, or use --spec 0 in gen",
     "open requires a positive request ID and an explicit spec request",
     "packed verify rows must be 8 to 32",
+    "paged KV max_slots must be in [1,16]",
     "penalized request without a penalty history",
     "penalty history has no such output token",
     "penalty prompt boundary is outside the IDs",

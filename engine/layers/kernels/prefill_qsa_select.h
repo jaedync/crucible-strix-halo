@@ -44,7 +44,7 @@ __global__ void __launch_bounds__(1024) QsaPrefillScoreTopKernel(QsaArgs a, floa
           const int scalar = tile*4096*(int)kElemBytes+(dim/DW+j)*32*(int)sizeof(uint32_t);
           const uint32_t bits = __builtin_amdgcn_raw_buffer_load_b32(pool,lane*sizeof(float),scalar,0);
           keys[j][n] = QsaPoolWordFromBitsOf<PoolBf16>(bits);
-        } else keys[j][n] = b < total ? QsaPoolLoadWordOf<PoolBf16>(a.c.ik_pool,b,dim+j*DW) : QsaPoolWordOf<PoolBf16>{};
+        } else keys[j][n] = b < total ? QsaCachePoolLoadWordOf<PoolBf16>(a.c, b, dim + j * DW) : QsaPoolWordOf<PoolBf16>{};
       }
 #pragma unroll
     for (int j = 0; j < PF; ++j)
@@ -126,6 +126,12 @@ static_assert(CRUCIBLE_PF_QSA_SCORE_MODE >= 0 && CRUCIBLE_PF_QSA_SCORE_MODE <= 2
 // grid keeps the current key tile in L2 for all resident row tiles.
 inline void LaunchQsaBlockedPrefillSelect(QsaArgs a, float* scratch, float* qtiles, hipStream_t stream) {
   if (a.R <= 8) { LaunchQsaSelect(a,scratch,stream); return; }
+  if (a.c.page_ids) {
+    // Paged unified KV pool uses per-page ik_pool blocks; exact serial FMA without flat StreamRsrc.
+    LaunchQsaPrefillScores<4,4,8,false,false>(a,stream);
+    LaunchQsaTop(a,scratch,stream);
+    return;
+  }
   if (qtiles) LaunchQsaPrefillSgprScores<8,4>(a,qtiles,stream);
   else LaunchQsaPrefillScores<4,8,2,true,true>(a,stream);
   LaunchQsaTop(a,scratch,stream);
@@ -135,6 +141,7 @@ inline void LaunchQsaBlockedPrefillSelect(QsaArgs a, float* scratch, float* qtil
 // mode 2 adds the slower tile-local fused selection prototype.
 inline void LaunchQsaPrefillSelect(QsaArgs a, float* scratch = nullptr, float* qtiles = nullptr,
     hipStream_t stream = nullptr) {
+  if (a.c.page_ids) { LaunchQsaBlockedPrefillSelect(a,scratch,qtiles,stream); return; }
   if constexpr (CRUCIBLE_PF_QSA_SCORE_MODE == 0) LaunchQsaSelect(a,scratch,stream);
   else if constexpr (CRUCIBLE_PF_QSA_SCORE_MODE == 1) LaunchQsaBlockedPrefillSelect(a,scratch,qtiles,stream);
   else if ((a.pos0+a.R)/4 <= kQsaCandidates) LaunchQsaBlockedPrefillSelect(a,scratch,qtiles,stream);
