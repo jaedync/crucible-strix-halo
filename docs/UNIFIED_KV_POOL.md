@@ -102,7 +102,7 @@ When a cold leaf detaches from the prefix tree, its parent enters the matching e
 `SpillBudget` in [kv_spill_budget.h](../engine/runtime/kv_spill_budget.h) evaluates each background cold-leaf spill in O(1) through four guards in order:
 
 1. **NVMe thermal gate**: when enabled, requires a finite temperature strictly below `73.0 C`. Higher or non-finite values return `SpillDecision::DropThermal`.
-2. **Daily write wear cap**: enforces `daily_write_cap_bytes` (`--state-disk-write-gib-per-day`, default `300 GiB`) across completed and reserved in-flight writes. Excess writes return `SpillDecision::DropWriteCap`. Calendar `day_id` advances only forward so backward clock jumps cannot reset daily counters.
+2. **Daily write wear cap**: enforces `daily_write_cap_bytes` (`--state-disk-write-gib-per-day`, default `300 GiB`) across completed and reserved in-flight writes. Excess writes return `SpillDecision::DropWriteCap`. `0` makes the tier read only: every spill and write-through is refused, as in the legacy `StateDisk` tier. Calendar `day_id` advances only forward so backward clock jumps cannot reset daily counters.
 3. **Bounded async queue depth**: enforces both `max_pending_pages` and `max_pending_bytes`. Full queues return `SpillDecision::DropQueueFull`.
 4. **Instantaneous MB/s token bucket**: refills at `max_rate_bytes_per_sec` up to `burst_bytes`. When tokens are below `page_bytes`, returns `SpillDecision::DropRateLimited`.
 
