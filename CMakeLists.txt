@@ -891,15 +891,20 @@ add_custom_command(
   COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/bin"
   COMMAND "${HIPCC}" --offload-arch=${GPU_ARCH} --rocm-path=${ROCM_PATH}
           "${TEST_DSV41_UNIFIED_KV_GPU_OBJ}"
+          "${DEEPSEEKV41_FFI_OBJ}"
           "${DEEPSEEKV41_KERNELS_OBJ}"
           "${DEEPSEEKV41_VISION_KERNELS_OBJ}"
           -Wl,--start-group
           "$<TARGET_FILE:crucible_host>"
+          "$<TARGET_FILE:crucible_constraint>"
+          "$<TARGET_FILE:crucible_xgr_core>"
           -Wl,--end-group
           ${CRUCIBLE_LINK_RPATH} -ldl -pthread
           -o "${TEST_DEEPSEEKV41_UNIFIED_KV_GPU_BIN}"
-  DEPENDS test_deepseekv41_unified_kv_gpu_obj crucible_deepseekv41_kernels crucible_deepseekv41_vision_kernels crucible_host
-          "${TEST_DSV41_UNIFIED_KV_GPU_OBJ}" "${DEEPSEEKV41_KERNELS_OBJ}" "${DEEPSEEKV41_VISION_KERNELS_OBJ}"
+  DEPENDS test_deepseekv41_unified_kv_gpu_obj crucible_deepseekv41_ffi crucible_deepseekv41_kernels
+          crucible_deepseekv41_vision_kernels crucible_host crucible_constraint crucible_xgr_core
+          "${TEST_DSV41_UNIFIED_KV_GPU_OBJ}" "${DEEPSEEKV41_FFI_OBJ}" "${DEEPSEEKV41_KERNELS_OBJ}"
+          "${DEEPSEEKV41_VISION_KERNELS_OBJ}"
   COMMENT "LINK ${TEST_DEEPSEEKV41_UNIFIED_KV_GPU_BIN}"
   COMMAND_EXPAND_LISTS
 )

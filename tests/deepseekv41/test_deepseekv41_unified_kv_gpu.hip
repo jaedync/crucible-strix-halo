@@ -8,6 +8,9 @@
 //   3. DSpark verify, rollback across a page boundary, and continued decode.
 //   4. Dsv41PagedKvManager with Dsv41GpuPagedStorage: a turn, then a grid turn checkpoint hit on another slot
 //      and an off-grid hit (partial tail page) on a dirty slot. The restored continuation matches flat.
+//   5. The real serve session (LoadEngineBackend, DeepseekV41GpuSession) with the pool on and off runs the same
+//      multi-turn script: prefix hits, cross-slot batched decode and DSpark verify, close mid-decode and reopen,
+//      cache bypass. Every sampled logits row, token and cached_tokens count must match the flat session.
 // Runs for the native FP4/FP8 tier and the BF16 tier, in default and CRUCIBLE_EXACT=1 numerics.
 #ifndef MODULAR_BUILD
 #define MODULAR_BUILD 1
@@ -16,6 +19,7 @@
 #define MODULAR_SKIP_SHARED_GLOBALS 1
 #endif
 
+#include "../../engine/ffi/deepseekv41_backend.h"
 #include "../../engine/ffi/deepseekv41_gpu_paged_storage.h"
 #include "../../engine/layers/numerics.h"
 #include "../../engine/model/deepseekv41/dspark.h"
@@ -28,9 +32,12 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cmath>
 #include <cstring>
 #include <filesystem>
+#include <map>
 #include <random>
+#include <span>
 #include <string>
 #include <unistd.h>
 #include <vector>
@@ -287,6 +294,64 @@ static void TestVerifyRollbackAcrossPage(DeepseekV41GpuModel& m, const Dsv41Devi
 }
 
 // The real pool manager drives the device: prompt pages at open, decode growth through the overflow page,
+static std::vector<uint8_t> D2H(const void* p, size_t n, hipStream_t stream) {
+  std::vector<uint8_t> out(n);
+  if (n) HIP_OK(hipMemcpyWithStream(out.data(), p, n, hipMemcpyDeviceToHost, stream));
+  return out;
+}
+
+// Review M1: logits alone can miss a wrong restored row (the synthetic indexer picks 3 of ~78 compressed rows).
+// After FinishRestore, the paged slot must hold the flat reference state byte for byte: window rings, DSpark
+// windows, compressor groups, the Engram tail, and every complete compressed and indexer row below pos.
+static void CheckRestoredState(Dsv41DeviceState& got, Dsv41DeviceState& ref, const Dsv41UnifiedKvSlab& slab,
+                               std::span<const int32_t> pool_pages, uint32_t pps, int engram_tail,
+                               hipStream_t stream, const char* tag) {
+  HIP_OK(hipStreamSynchronize(stream));
+  size_t bad = 0, checked = 0;
+  auto same = [&](const std::vector<uint8_t>& a, const std::vector<uint8_t>& b, const char* what, int i) {
+    ++checked;
+    if (a != b) {
+      if (bad < 4) std::fprintf(stderr, "FAIL %s: %s[%d] differs\n", tag, what, i);
+      ++bad;
+    }
+  };
+  CHECK(got.pos == ref.pos);
+  const size_t win = size_t(ref.sliding_window) * size_t(ref.row_bytes.window_pos_bytes);
+  for (size_t l = 0; l < ref.window_kv.size(); ++l)
+    same(D2H(got.window_kv[l], win, stream), D2H(ref.window_kv[l], win, stream), "window_kv", int(l));
+  for (size_t l = 0; l < ref.mtp_window_kv.size(); ++l)
+    same(D2H(got.mtp_window_kv[l], win, stream), D2H(ref.mtp_window_kv[l], win, stream), "mtp_window_kv", int(l));
+  for (int s = 0; s < ref.n_kv_sources; ++s) {
+    const int r = std::max(1, ref.kv_src_ratios[size_t(s)]);
+    if (r > 1) {
+      const size_t n = size_t(r) * size_t(ref.head_dim) * sizeof(float);
+      same(D2H(got.comp_kv_state[size_t(s)], n, stream), D2H(ref.comp_kv_state[size_t(s)], n, stream), "comp_kv", s);
+      same(D2H(got.comp_score_state[size_t(s)], n, stream), D2H(ref.comp_score_state[size_t(s)], n, stream),
+           "comp_score", s);
+    }
+    CHECK(size_t(ref.row_bytes.compress_pos_bytes) == slab.geom.comp_row_bytes);
+    CHECK(size_t(ref.row_bytes.indexer_pos_bytes) == slab.geom.index_row_bytes);
+    const int rpp = slab.geom.rows_per_page[size_t(s)];
+    for (int j = 0; j < ref.pos / r; ++j) {
+      const int32_t gpu = EncodeDsv41GpuPageId(pool_pages[size_t(j / rpp)], pps);
+      const size_t c = slab.geom.comp_row_bytes, x = slab.geom.index_row_bytes;
+      same(D2H(slab.CompPage(s, gpu) + size_t(j % rpp) * c, c, stream),
+           D2H(ref.compress_kv[size_t(s)] + size_t(j) * c, c, stream), "comp_row", s * 100000 + j);
+      same(D2H(slab.IndexPage(s, gpu) + size_t(j % rpp) * x, x, stream),
+           D2H(ref.index_k[size_t(s)] + size_t(j) * x, x, stream), "index_row", s * 100000 + j);
+    }
+  }
+  const auto& gc = got.engram_hash.Cache();
+  const auto& rc = ref.engram_hash.Cache();
+  CHECK(gc.size() == rc.size());
+  for (int i = 1; i <= engram_tail && size_t(i) <= std::min(gc.size(), rc.size()); ++i) CHECK(gc[gc.size() - i] == rc[rc.size() - i]);
+  if (bad) {
+    std::fprintf(stderr, "FAIL %s: %zu of %zu restored buffers differ\n", tag, bad, checked);
+    ++g_failures;
+  }
+  std::printf("    %s: %zu restored buffers byte-identical to flat\n", tag, checked - bad);
+}
+
 // O(1) turn checkpoints, and prefix hits that restore a checkpoint into another, dirty slot.
 static void TestManagerTurnCheckpoints(DeepseekV41GpuModel& m, const Dsv41DeviceWeights& w, bool native, bool exact,
                                        hipStream_t stream) {
@@ -300,6 +365,7 @@ static void TestManagerTurnCheckpoints(DeepseekV41GpuModel& m, const Dsv41Device
   slab.Init(geom, pps, 2);
   CHECK(slab.TryAllocateSegment(0) && slab.TryAllocateSegment(1));
   dff::Dsv41GpuPagedStorage storage(cfg, slab, 2, stream);
+  const Dsv41UnifiedKvSlab& storage_slab = slab;
   Dsv41DeviceState s0, s1;
   s0.InitPaged(cfg, kCtx, true, slab.device, Dsv41OverflowGpuPageId(0), w.engram_token_map, native);
   s1.InitPaged(cfg, kCtx, true, slab.device, Dsv41OverflowGpuPageId(1), w.engram_token_map, native);
@@ -375,6 +441,11 @@ static void TestManagerTurnCheckpoints(DeepseekV41GpuModel& m, const Dsv41Device
   const auto o2 = mgr.OpenSequence(1, 2, 2, crucible::kLocalTenant, "", p2, no_images, false, "auto", true);
   CHECK(o2.admitted && o2.matched_tokens == 192u);
   storage.FinishRestore(1, o2.matched_tokens, o2.matched_mtp_valid);
+  {
+    const auto pages = mgr.PageSpan(2);
+    const std::vector<int32_t> pids(pages.begin(), pages.end());
+    CheckRestoredState(s1, ref, storage_slab, pids, pps, geom.engram_tail_tokens, stream, "mgr_grid_restored_state");
+  }
   const auto f2 = RunDsv41ForwardTu(m, fresh, ref, false, exact, stream);
   const auto g2 = RunDsv41ForwardTu(m, fresh, s1, false, exact, stream);
   mgr.MarkWrittenTokens(2, size_t(s1.pos));
@@ -397,14 +468,314 @@ static void TestManagerTurnCheckpoints(DeepseekV41GpuModel& m, const Dsv41Device
   ref3.Init(cfg, kCtx, true, w.engram_token_map, native);
   std::vector<float> l3;
   Prefill(m, prompt, ref3, exact, stream, l3);
-  const auto f3 = RunDsv41ForwardTu(m, suffix, ref3, false, exact, stream);
   const auto o3 = mgr.OpenSequence(0, 3, 3, crucible::kLocalTenant, "", p3, no_images, false, "auto", true);
   CHECK(o3.admitted && o3.matched_tokens == 151u);
   storage.FinishRestore(0, o3.matched_tokens, o3.matched_mtp_valid);
+  {
+    const auto pages = mgr.PageSpan(3);
+    const std::vector<int32_t> pids(pages.begin(), pages.end());
+    CheckRestoredState(s0, ref3, storage_slab, pids, pps, geom.engram_tail_tokens, stream, "mgr_offgrid_restored_state");
+  }
+  const auto f3 = RunDsv41ForwardTu(m, suffix, ref3, false, exact, stream);
   const auto g3 = RunDsv41ForwardTu(m, suffix, s0, false, exact, stream);
   CheckBits(g3, f3, "mgr_offgrid_restore");
   mgr.ReleaseSequence(0, 3, false);
   CHECK(mgr.Pool().Counts().Conserved());
+}
+
+// ---- 5. Serve session: unified paged KV pool vs flat slots -------------------------------------------------
+struct SessionTurnLog {
+  std::vector<int> tokens;
+  std::vector<float> logits;
+  uint64_t cached = 0;
+  bool done = false;
+  bool pool_limit = false;
+  int64_t draft_proposed = 0, draft_accepted = 0;
+};
+using SessionLogs = std::map<uint64_t, SessionTurnLog>;
+
+static void DrainEvents(SessionLogs& logs, const crucible::ffi::Events& evs) {
+  for (const auto& ev : evs) {
+    auto& t = logs[ev.request_id];
+    if (ev.kind == CRUCIBLE_EVENT_OPENED) t.cached = ev.cached_tokens;
+    if (ev.kind == CRUCIBLE_EVENT_TOKEN) t.tokens.push_back(ev.token);
+    if (ev.kind == CRUCIBLE_EVENT_DONE) {
+      t.done = true;
+      t.pool_limit = ev.pool_limit;
+      t.draft_proposed = ev.draft_proposed;
+      t.draft_accepted = ev.draft_accepted;
+    }
+    if (ev.kind == CRUCIBLE_EVENT_ERROR) {
+      std::fprintf(stderr, "FAIL session error on request %llu: %s\n", (unsigned long long)ev.request_id,
+                   ev.message.c_str());
+      ++g_failures;
+      t.done = true;
+    }
+  }
+}
+
+// Drives one serve session the way the batch loop does, and taps every sampled logits row.
+struct SessionDriver {
+  crucible::ffi::SessionBackend& s;
+  crucible::ffi::deepseekv41::DeepseekV41Session& dsv;
+  SessionLogs& logs;
+  int V;
+
+  SessionDriver(crucible::ffi::SessionBackend& sb, int vocab, SessionLogs& l)
+      : s(sb), dsv(dynamic_cast<crucible::ffi::deepseekv41::DeepseekV41Session&>(sb)), logs(l), V(vocab) {
+    dsv.SetLogitsTapForTest([this](uint64_t id, std::span<const float> row) {
+      auto& v = logs[id].logits;
+      v.insert(v.end(), row.begin(), row.end());
+    });
+  }
+  void Open(uint64_t id, const std::vector<int>& ids, int max_tokens, int spec, const char* cc = "auto") {
+    crucible::ffi::OpenRequest r;
+    r.ids = ids;
+    r.max_tokens = max_tokens;
+    r.spec = spec;
+    r.temperature = 0;
+    r.cache_control = cc;
+    DrainEvents(logs, s.Open(id, r));
+  }
+  void Prefill(uint64_t id, size_t n) {
+    size_t cursor = 0;
+    do {
+      DrainEvents(logs, dsv.PrefillChunk(id, cursor));
+    } while (cursor < n && !logs[id].done);
+  }
+  void Run(std::vector<uint64_t> ids, bool verify, int max_steps = 1 << 20) {
+    for (int step = 0; step < max_steps; ++step) {
+      std::vector<uint64_t> live;
+      for (uint64_t id : ids) {
+        if (!logs[id].done) live.push_back(id);
+      }
+      if (live.empty()) return;
+      DrainEvents(logs, verify ? s.VerifyStep(live) : s.Step(live));
+    }
+  }
+  std::vector<int> History(const std::vector<int>& prompt, uint64_t id) {
+    std::vector<int> h = prompt;
+    h.insert(h.end(), logs[id].tokens.begin(), logs[id].tokens.end());
+    return h;
+  }
+  std::vector<int> Fresh(std::vector<int> h, int n, int salt) const {
+    for (int i = 0; i < n; ++i) h.push_back((salt + 13 * i) % (V - 4) + 3);
+    return h;
+  }
+};
+
+// The main multi-turn conversation script.
+static void ConversationScript(SessionDriver& d) {
+  // Turn 1: AR decode. Turn 2: two slots, batched DSpark verify (one continues turn 1, one is new).
+  const auto p1 = MakePrompt(151, d.V, 7001u);
+  d.Open(1, p1, 41, 0);
+  d.Prefill(1, p1.size());
+  d.Run({1}, false);
+  const auto p2 = d.Fresh(d.History(p1, 1), 9, 11);
+  const auto p3 = MakePrompt(90, d.V, 7003u);
+  d.Open(2, p2, 24, 3);
+  d.Open(3, p3, 24, 3);
+  d.Prefill(2, p2.size());
+  d.Prefill(3, p3.size());
+  d.Run({2, 3}, true);
+  // Turn 3: off-grid prefix of turn 1 with single-slot DSpark verify (spec_step path).
+  const auto p4 = d.Fresh(p1, 6, 17);
+  d.Open(4, p4, 12, 3);
+  d.Prefill(4, p4.size());
+  d.Run({4}, true);
+  // Turn 4: batched AR decode with a fresh request, then close one request mid-decode and reopen it.
+  const auto p5 = d.Fresh(d.History(p2, 2), 5, 19);
+  const auto p6 = MakePrompt(70, d.V, 7006u);
+  d.Open(5, p5, 20, 0);
+  d.Open(6, p6, 9, 0);
+  d.Prefill(5, p5.size());
+  d.Prefill(6, p6.size());
+  d.Run({5, 6}, false, 6);
+  d.s.Close(5);
+  d.logs[5].done = true;
+  d.Run({6}, false);
+  const auto p7 = d.Fresh(d.History(p5, 5), 4, 23);
+  d.Open(7, p7, 10, 3);
+  d.Prefill(7, p7.size());
+  d.Run({7}, true);
+  // Turn 5: cache bypass never hits.
+  const auto p8 = d.Fresh(p1, 3, 29);
+  d.Open(8, p8, 5, 0, "bypass");
+  d.Prefill(8, p8.size());
+  d.Run({8}, false);
+}
+
+// Isolation probes: each runs on fresh flat and paged sessions.
+static void ProbeRestoreThenVerify(SessionDriver& d) {
+  const auto p1 = MakePrompt(151, d.V, 7001u);
+  d.Open(1, p1, 41, 0);
+  d.Prefill(1, p1.size());
+  d.Run({1}, false);
+  const auto p2 = d.Fresh(d.History(p1, 1), 9, 11);
+  d.Open(2, p2, 24, 3);
+  d.Prefill(2, p2.size());
+  d.Run({2}, true);
+}
+static void ProbeRestoreThenAr(SessionDriver& d) {
+  const auto p1 = MakePrompt(151, d.V, 7001u);
+  d.Open(1, p1, 41, 0);
+  d.Prefill(1, p1.size());
+  d.Run({1}, false);
+  const auto p2 = d.Fresh(d.History(p1, 1), 9, 11);
+  d.Open(2, p2, 24, 0);
+  d.Prefill(2, p2.size());
+  d.Run({2}, false);
+}
+// Multi-slot DSpark verify with 2+ rows per slot (the case that the 4-byte batched argument arrays fix).
+static void ProbeBatchedVerify(SessionDriver& d) {
+  const auto p2 = MakePrompt(201, d.V, 7002u);
+  const auto p3 = MakePrompt(90, d.V, 7003u);
+  d.Open(2, p2, 24, 3);
+  d.Open(3, p3, 24, 3);
+  d.Prefill(2, p2.size());
+  d.Prefill(3, p3.size());
+  d.Run({2, 3}, true);
+}
+static void ProbeBatchedArLong(SessionDriver& d) {
+  const auto p2 = MakePrompt(201, d.V, 7002u);
+  const auto p3 = MakePrompt(90, d.V, 7003u);
+  d.Open(2, p2, 24, 0);
+  d.Open(3, p3, 24, 0);
+  d.Prefill(2, p2.size());
+  d.Prefill(3, p3.size());
+  d.Run({2, 3}, false);
+}
+static void ProbeSingleVerifyFresh(SessionDriver& d) {
+  const auto p2 = MakePrompt(201, d.V, 7002u);
+  d.Open(2, p2, 24, 3);
+  d.Prefill(2, p2.size());
+  d.Run({2}, true);
+}
+
+static void TestServeSessionPagedVsFlat(const fs::path& ckpt, int V, bool exact) {
+  namespace ff = crucible::ffi;
+  ff::LoadConfig lc;
+  lc.checkpoint = ckpt.string();
+  lc.context = 1024;
+  auto engine = ff::LoadEngineBackend(lc);
+  ff::SessionConfig flat_cfg;
+  flat_cfg.slots = 2;
+  flat_cfg.slot_contexts = {1024, 1024};
+  flat_cfg.cache_mib = 256;
+  ff::SessionConfig paged_cfg = flat_cfg;
+  paged_cfg.kv_pages_per_segment = 4;  // 256 tokens per segment: every conversation spans several segments
+  paged_cfg.kv_min_segments = 2;
+  paged_cfg.kv_max_segments = 24;
+
+  ff::SessionConfig big_page_cfg = flat_cfg;
+  big_page_cfg.kv_pages_per_segment = 64;
+  big_page_cfg.kv_min_segments = 1;
+  big_page_cfg.kv_max_segments = 4;
+  const ff::SessionConfig* pcfg = &paged_cfg;
+  auto compare = [&](const char* name, void (*script)(SessionDriver&), SessionLogs& flat_logs,
+                     SessionLogs& paged_logs) -> uint64_t {
+    const ff::SessionConfig& paged_cfg = *pcfg;
+    std::string flat_status, paged_status;
+    {
+      auto flat = engine->CreateSession(flat_cfg);
+      CHECK(!dynamic_cast<ff::deepseekv41::DeepseekV41Session&>(*flat).UsesUnifiedKv());
+      SessionDriver d(*flat, V, flat_logs);
+      script(d);
+      flat_status = flat->KvPoolStatusJson();
+    }
+    {
+      auto paged = engine->CreateSession(paged_cfg);
+      CHECK(dynamic_cast<ff::deepseekv41::DeepseekV41Session&>(*paged).UsesUnifiedKv() ==
+            ff::deepseekv41::UseDsv41UnifiedKv(paged_cfg));
+      SessionDriver d(*paged, V, paged_logs);
+      script(d);
+      paged_status = paged->KvPoolStatusJson();
+      paged->TickMaintenance();
+      CHECK(!paged->Poisoned());
+    }
+    CHECK(flat_status.empty());
+    CHECK(paged_status.empty() != ff::deepseekv41::UseDsv41UnifiedKv(paged_cfg));
+    CHECK(flat_logs.size() == paged_logs.size());
+    uint64_t rows = 0;
+    for (const auto& [id, f] : flat_logs) {
+      const auto& p = paged_logs[id];
+      char tag[96];
+      std::snprintf(tag, sizeof(tag), "%s_req%llu", name, (unsigned long long)id);
+      if (f.tokens != p.tokens || f.cached != p.cached || p.pool_limit) {
+        std::fprintf(stderr, "FAIL %s: tokens %zu/%zu cached flat=%llu paged=%llu pool_limit=%d\n", tag,
+                     f.tokens.size(), p.tokens.size(), (unsigned long long)f.cached, (unsigned long long)p.cached,
+                     p.pool_limit ? 1 : 0);
+        ++g_failures;
+      }
+      if (p.logits != f.logits && p.logits.size() == f.logits.size()) {
+        // Row mask: '.' identical, 'x' differs; plus the largest absolute difference.
+        std::string mask;
+        float maxd = 0;
+        for (size_t r0 = 0; r0 < f.logits.size(); r0 += size_t(V)) {
+          const bool same = std::memcmp(&p.logits[r0], &f.logits[r0], size_t(V) * sizeof(float)) == 0;
+          mask += same ? '.' : 'x';
+          for (size_t i = r0; i < r0 + size_t(V); ++i) maxd = std::max(maxd, std::fabs(p.logits[i] - f.logits[i]));
+        }
+        std::fprintf(stderr, "FAIL %s rows %s max_abs=%.3g drafts flat=%lld/%lld paged=%lld/%lld\n", tag,
+                     mask.c_str(), double(maxd), (long long)f.draft_accepted, (long long)f.draft_proposed,
+                     (long long)p.draft_accepted, (long long)p.draft_proposed);
+      }
+      CheckBits(p.logits, f.logits, tag);
+      rows += f.logits.size() / size_t(V);
+      std::printf("    %s: cached=%llu tokens=%zu drafts=%lld/%lld\n", tag, (unsigned long long)p.cached,
+                  p.tokens.size(), (long long)p.draft_accepted, (long long)p.draft_proposed);
+    }
+    return rows;
+  };
+
+  const int before = g_failures;
+  uint64_t rows = 0;
+  {
+    SessionLogs f, p;
+    rows += compare("probe_restore_verify", ProbeRestoreThenVerify, f, p);
+  }
+  {
+    SessionLogs f, p;
+    rows += compare("probe_restore_ar", ProbeRestoreThenAr, f, p);
+  }
+  {
+    SessionLogs f, p;
+    rows += compare("probe_single_verify", ProbeSingleVerifyFresh, f, p);
+  }
+  {
+    SessionLogs f, p;
+    rows += compare("probe_batched_ar", ProbeBatchedArLong, f, p);
+  }
+  {
+    // Determinism control: two flat sessions must agree before paged vs flat means anything.
+    SessionLogs f, p;
+    pcfg = &flat_cfg;
+    rows += compare("probe_flat_vs_flat_batched_verify", ProbeBatchedVerify, f, p);
+    pcfg = &paged_cfg;
+  }
+  {
+    SessionLogs f, p;
+    rows += compare("probe_batched_verify", ProbeBatchedVerify, f, p);
+  }
+  {
+    SessionLogs f, p;
+    pcfg = &big_page_cfg;
+    rows += compare("probe_batched_verify_1seg", ProbeBatchedVerify, f, p);
+    pcfg = &paged_cfg;
+  }
+  {
+    SessionLogs f, p;
+    pcfg = &big_page_cfg;
+    rows += compare("probe_batched_ar_1seg", ProbeBatchedArLong, f, p);
+    pcfg = &paged_cfg;
+  }
+  SessionLogs flat_logs, paged_logs;
+  rows += compare("session", ConversationScript, flat_logs, paged_logs);
+  // Prefix hits happened (turn-end, prompt-end and close checkpoints) and bypass never hits.
+  CHECK(paged_logs[2].cached > 0 && paged_logs[5].cached > 0 && paged_logs[7].cached > 0);
+  CHECK(paged_logs[8].cached == 0);
+  std::printf("  [%s] serve session paged vs flat exact=%d: %llu sampled rows\n", g_failures != before ? "FAIL" : "OK",
+              exact ? 1 : 0, (unsigned long long)rows);
 }
 
 static void TestSlabHostOps(Dsv41UnifiedKvSlab& slab, hipStream_t stream) {
@@ -465,6 +836,7 @@ int main() {
                 geom.page_payload_bytes, static_cast<unsigned long long>(g_logits_checked));
   }
   HIP_OK(hipStreamDestroy(stream));
+  TestServeSessionPagedVsFlat(base, w.cfg.geom.vocab_size, exact);
   fs::remove_all(base);
   if (g_failures) {
     std::fprintf(stderr, "test_deepseekv41_unified_kv_gpu: %d failures\n", g_failures);
