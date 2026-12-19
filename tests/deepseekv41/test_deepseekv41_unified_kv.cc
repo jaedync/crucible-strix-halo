@@ -754,6 +754,32 @@ static void TestImageBoundaryClamp() {
   CHECK(ClampDsv41CachedTokens(10, imgs, vg) == 10u);
 }
 
+static void TestIdleShrinkHighUsageThreshold() {
+  // 3 segments of 4 pages: the shrink cap and the high-usage threshold are both (3 - 1) * 4 / 2 = 4 pages.
+  const auto tiny = MakeTinyConfig();
+  FakePagedStorage storage(tiny, false, 4, 3, 3, 2);
+  auto opts = Opts(4, 3, 1, 3);
+  opts.idle_shrink_seconds = 30.0;
+  Dsv41PagedKvManager mgr(tiny, storage, opts);
+  mgr.SetHostPressureOverrideForTest(crucible::nemochonk::HostPressureSample{100ULL << 30, 0.1, true});
+  const auto p = Seq(256, 21);
+  CHECK(mgr.OpenSequence(0, 1, 1, kLocalTenant, "", p, kNoImages, false, "auto", false).admitted);
+  CHECK(mgr.Pool().AllocatedSegments() == 3u);
+  mgr.MarkWrittenTokens(1, 256);
+  mgr.CanonicalizeCompletedBlocks(0, 1, 4);
+  // Let the idle window expire, then grow to 5 active pages (between 50% and 75% of the remaining 8 pages).
+  mgr.AgeIdleTimerForTest(100.0);
+  const int tok = 9;
+  CHECK(mgr.CommitDecodeTokens(0, 1, std::span<const int>(&tok, 1), true, false, [](uint64_t) {}) ==
+        Dsv41PagedKvManager::CommitOutcome::Ok);
+  CHECK(mgr.Pool().Counts().active_unique_pages == 5u);
+  // That turn counts as high usage, so the close does not shrink the tail or evict its cached pages.
+  mgr.ReleaseSequence(0, 1, true);
+  CHECK(mgr.Pool().AllocatedSegments() == 3u);
+  CHECK(mgr.Pool().Counts().cold_cached_pages == 4u);
+  CHECK(mgr.Pool().Counts().Conserved());
+}
+
 int main() {
   TestExactFlashByteMath();
   TestTinyGeometryAndValidation();
@@ -764,6 +790,7 @@ int main() {
   TestDecodeHotPathAndOverflowPromotion();
   TestWrittenGuardExactMultipleCapAndSpeculativeCapacity();
   TestImageBoundaryClamp();
+  TestIdleShrinkHighUsageThreshold();
   if (g_failures) {
     std::fprintf(stderr, "deepseekv41_unified_kv_test: %d failures\n", g_failures);
     return 1;

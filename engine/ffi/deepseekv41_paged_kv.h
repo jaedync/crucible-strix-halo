@@ -256,6 +256,8 @@ class Dsv41PagedKvManager {
     pressure_.SetProbeHookForTest(std::move(hook));
   }
   void SetIdleShrinkSecondsForTest(double seconds) { idle_shrink_seconds_ = seconds; }
+  // Moves the last high-usage time back by seconds, as if the pool had been idle that long.
+  void AgeIdleTimerForTest(double seconds) { last_high_usage_s_ -= seconds; }
 
   void FlushSpills() {
     if (!spill_store_) return;
@@ -1121,7 +1123,9 @@ class Dsv41PagedKvManager {
       last_high_usage_s_ = ElapsedSeconds();
       return;
     }
-    const uint32_t high_threshold = (segs - 1) * pps * 3 / 4;
+    // Equal to the idle shrink cap (#176): a turn above half of the remaining segments resets the idle timer,
+    // so the tail segment does not shrink and evict right after the turn closes.
+    const uint32_t high_threshold = (segs - 1) * pps / 2;
     if (kv_pool_->Counts().active_unique_pages > high_threshold) last_high_usage_s_ = ElapsedSeconds();
   }
 
