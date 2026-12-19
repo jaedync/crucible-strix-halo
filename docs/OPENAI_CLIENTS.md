@@ -359,6 +359,12 @@ header and server log report `responses:cached_web_search_omitted`. Other web se
 `tool_search` and deferred tools return HTTP 400. To stop Codex from requesting search, set
 `web_search = "disabled"` in `config.toml`.
 
+Codex CLI 0.179.0 with a custom provider and an unknown model sends only `function` tools, namespaces of
+`function` tools and the cached web search. It sends no `apply_patch`, `custom` or `tool_search` tool.
+Codex sends the full conversation in each request and no `previous_response_id`.
+A `function_call_output` without a `call_id` returns HTTP 400. Codex sends this form only for messages
+that a hook or another thread delivers.
+
 ## Structured output on the adapters
 
 `/v1/responses` and `/v1/messages` map their answer format field to the chat field `response_format`

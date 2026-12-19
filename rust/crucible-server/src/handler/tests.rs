@@ -465,6 +465,63 @@ fn codex_namespace_survives_the_template_parser_and_replay() {
     assert!(rendered.contains("<function=files__read>") && rendered.contains("File contents."));
 }
 
+/// Codex CLI 0.179.0 default tools for a custom provider and an unknown model (fallback metadata), captured from
+/// \`codex exec\` and the TUI. Descriptions and schemas are reduced; the types, names, order and strict flags are as sent.
+const CODEX_0179_TOOLS: &str = r#"[{"type":"function","name":"exec_command","strict":false,"parameters":{"type":"object","properties":{}}},
+    {"type":"function","name":"write_stdin","strict":false,"parameters":{"type":"object","properties":{}}},
+    {"type":"function","name":"list_mcp_resources","strict":false,"parameters":{"type":"object","properties":{}}},
+    {"type":"function","name":"list_mcp_resource_templates","strict":false,"parameters":{"type":"object","properties":{}}},
+    {"type":"function","name":"read_mcp_resource","strict":false,"parameters":{"type":"object","properties":{}}},
+    {"type":"namespace","name":"message_user","description":"Ask the user questions.","tools":[{"type":"function","name":"request_user_input","strict":false,"parameters":{"type":"object","properties":{}}}]},
+    {"type":"function","name":"view_image","strict":false,"parameters":{"type":"object","properties":{}}},
+    {"type":"function","name":"list_agent_models","strict":false,"parameters":{"type":"object","properties":{}}},
+    {"type":"namespace","name":"multi_agent_v1","description":"Tools for spawning and managing sub-agents.","tools":[{"type":"function","name":"close_agent","strict":false,"parameters":{"type":"object","properties":{}}},{"type":"function","name":"resume_agent","strict":false,"parameters":{"type":"object","properties":{}}},{"type":"function","name":"send_input","strict":false,"parameters":{"type":"object","properties":{}}},{"type":"function","name":"spawn_agent","strict":false,"parameters":{"type":"object","properties":{}}},{"type":"function","name":"wait_agent","strict":false,"parameters":{"type":"object","properties":{}}}]},
+    {"type":"namespace","name":"mcp__codex_tui","description":"Tools in the mcp__codex_tui namespace.","tools":[{"type":"function","name":"create_thread","strict":false,"parameters":{"type":"object","properties":{}}},{"type":"function","name":"create_worktree","strict":false,"parameters":{"type":"object","properties":{}}},{"type":"function","name":"fork_thread","strict":false,"parameters":{"type":"object","properties":{}}},{"type":"function","name":"get_worktree_creation_status","strict":false,"parameters":{"type":"object","properties":{}}},{"type":"function","name":"list_archived_threads","strict":false,"parameters":{"type":"object","properties":{}}},{"type":"function","name":"list_threads","strict":false,"parameters":{"type":"object","properties":{}}},{"type":"function","name":"list_worktrees","strict":false,"parameters":{"type":"object","properties":{}}},{"type":"function","name":"read_thread","strict":false,"parameters":{"type":"object","properties":{}}},{"type":"function","name":"send_message_to_thread","strict":false,"parameters":{"type":"object","properties":{}}},{"type":"function","name":"set_thread_archived","strict":false,"parameters":{"type":"object","properties":{}}},{"type":"function","name":"set_thread_title","strict":false,"parameters":{"type":"object","properties":{}}},{"type":"function","name":"wait_threads","strict":false,"parameters":{"type":"object","properties":{}}}]},
+    {"type":"namespace","name":"goals","description":"Tools in the goals namespace.","tools":[{"type":"function","name":"create_goal","strict":false,"parameters":{"type":"object","properties":{}}},{"type":"function","name":"get_goal","strict":false,"parameters":{"type":"object","properties":{}}},{"type":"function","name":"update_goal","strict":false,"parameters":{"type":"object","properties":{}}}]},
+    {"type":"web_search","external_web_access":false}]"#;
+
+#[test]
+fn codex_0179_default_tools_round_trip_a_namespaced_call() {
+    let mut body = json(&format!(
+        r#"{{"model":"crucible","input":[{{"type":"message","role":"user","id":"msg_1","content":[{{"type":"input_text","text":"Reply OK."}}]}}],
+        "tools":{CODEX_0179_TOOLS},"tool_choice":"auto","parallel_tool_calls":true,"reasoning":{{"summary":"auto"}},
+        "store":false,"stream":true,"include":["reasoning.encrypted_content"],"prompt_cache_key":"k"}}"#
+    ));
+    let pieces = ["</think>", "<tool_call><function=mcp__codex_tui__list_threads></function></tool_call>"];
+    let trace = post(RESPONSES_PATH, &body, false, &pieces);
+    assert_eq!(trace.status, [200]);
+    assert_eq!(trace.adapted, ["responses:cached_web_search_omitted"]);
+    let prompt = |trace: &Trace| trace.submissions[0].0.iter().map(|&id| id as u8 as char).collect::<String>();
+    let rendered = prompt(&trace);
+    for name in ["exec_command", "message_user__request_user_input", "multi_agent_v1__spawn_agent", "goals__get_goal"] {
+        assert!(rendered.contains(name), "{name}");
+    }
+    assert!(!rendered.contains("web_search"));
+    let call = trace
+        .events()
+        .iter()
+        .filter(|event| event.get("type").and_then(Value::as_str) == Some("response.output_item.done"))
+        .filter_map(|event| event.get("item").cloned())
+        .find(|item| item.get("type").and_then(Value::as_str) == Some("function_call"))
+        .unwrap();
+    assert_eq!(call.get("namespace").and_then(Value::as_str), Some("mcp__codex_tui"));
+    assert_eq!(call.get("name").and_then(Value::as_str), Some("list_threads"));
+    // Codex 0.179.0 sends the call back with its id and status, and the output with an id of its own.
+    let Value::Dict(fields) = &mut body else { unreachable!() };
+    let Some(Value::List(input)) = fields.get_mut("input") else { unreachable!() };
+    input.push(call.clone());
+    input.push(Value::Dict(dict! {
+        "type" => "function_call_output",
+        "id" => "fco_1",
+        "call_id" => call.get("call_id").unwrap().clone(),
+        "output" => "No threads.",
+    }));
+    let replay = post(RESPONSES_PATH, &body, false, &["</think>", "OK"]);
+    assert_eq!(replay.status, [200]);
+    let rendered = prompt(&replay);
+    assert!(rendered.contains("<function=mcp__codex_tui__list_threads>") && rendered.contains("No threads."));
+}
+
 #[test]
 fn codex_cached_search_is_reported_but_not_offered_to_the_model() {
     for stream in [false, true] {
