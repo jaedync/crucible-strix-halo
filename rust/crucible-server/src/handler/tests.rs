@@ -466,6 +466,27 @@ fn codex_namespace_survives_the_template_parser_and_replay() {
 }
 
 #[test]
+fn codex_cached_search_is_reported_but_not_offered_to_the_model() {
+    for stream in [false, true] {
+        let body = json(&format!(
+            r#"{{"input":"Say OK","stream":{stream},"store":false,"tool_choice":"auto",
+            "tools":[{{"type":"namespace","name":"files","tools":[{{"type":"function","name":"read"}}]}},
+                     {{"type":"web_search","external_web_access":false}}]}}"#,
+        ));
+        let run = post(RESPONSES_PATH, &body, false, &["</think>", "OK"]);
+        assert_eq!(run.status, [200]);
+        assert_eq!(run.adapted, ["responses:cached_web_search_omitted"]);
+        assert!(run.logs.iter().any(|s| s.contains("crucible_adapted") && s.contains(&run.adapted[0])));
+        let prompt: String = run.submissions[0].0.iter().map(|&id| id as u8 as char).collect();
+        assert!(prompt.contains("files__read") && !prompt.contains("web_search"));
+        assert!(!run.writes.concat().contains("web_search"));
+        if stream {
+            assert_eq!(run.events().last().unwrap().get("type").and_then(Value::as_str), Some("response.completed"));
+        }
+    }
+}
+
+#[test]
 fn codex_client_metadata_does_not_change_responses_requests() {
     // Reduced Codex 0.177.3 HTTP projection: text, function declaration and completed tool exchange.
     let base = json(

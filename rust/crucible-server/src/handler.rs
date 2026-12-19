@@ -783,7 +783,16 @@ impl<'s> Handler<'s> {
             return Err(ApiError::status("This endpoint is not supported.", 404).into());
         };
         let options = self.validate_options(format_field, render_strict)?;
-        let (mut request, rules) = crate::api::validate_with_recipe(&body, kind, &options, service.canon.as_ref())?;
+        let (mut request, mut rules) = crate::api::validate_with_recipe(&body, kind, &options, service.canon.as_ref())?;
+        if route == RESPONSES_PATH
+            && self
+                .api_body
+                .get("tools")
+                .and_then(Value::as_list)
+                .is_some_and(|tools| tools.iter().any(crate::responses_api::cached_web_search))
+        {
+            rules.push("responses:cached_web_search_omitted".into());
+        }
         let adapted = (!rules.is_empty()).then(|| rules.join(", "));
         if let Some(names) = &adapted {
             let mut record = dict! {"rules" => names};

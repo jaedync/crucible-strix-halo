@@ -311,8 +311,8 @@ and the engine request are equal. The server keeps no state: send the whole conv
   `service_tier` and `stream_options`.
 - Refused with HTTP 400 that names the field: `previous_response_id`, `conversation`, `prompt`, `store: true` and
   `background: true` (no conversation store), `truncation: auto`, `top_logprobs`, `max_tool_calls`, `response_format`
-  (use `text.format`), other tool types, items other than the four above (for example `item_reference`),
-  and any other field.
+  (use `text.format`), other tool types (except the Codex default below), items other than the four above
+  (for example `item_reference`), and any other field.
 - An error about a part of the input names its place and the supported values, for example
   `input[0].type must be message, reasoning, function_call, or function_call_output.` The `param` field holds the
   same place. The error never repeats the value that the client sent.
@@ -351,7 +351,13 @@ print(response.output_text)
 with one or more `function` tools. Each name uses 1 to 64 ASCII letters, digits, underscores or hyphens.
 The limit is 128 functions across all groups and top-level tools. A `function_call` returns the bare `name`
 and a separate `namespace`, including in streams. Send that item back with a `function_call_output` that uses
-the same `call_id`. Crucible returns HTTP 400 for `custom`, `web_search`, `tool_search` and deferred tools.
+the same `call_id`.
+
+Crucible does not search the web. With `tool_choice` set to `auto` (the default) or `none`, it omits
+`{"type":"web_search","external_web_access":false}` from the prompt and reply. The `X-Crucible-Adapted`
+header and server log report `responses:cached_web_search_omitted`. Other web search requests, `custom`,
+`tool_search` and deferred tools return HTTP 400. To stop Codex from requesting search, set
+`web_search = "disabled"` in `config.toml`.
 
 ## Structured output on the adapters
 

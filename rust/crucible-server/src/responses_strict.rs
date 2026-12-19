@@ -174,6 +174,7 @@ pub fn prompt_request(mut request: Request, body: &Value) -> Request {
     // Match chat_tools' flattened order. A namespace has no strict flag of its own.
     let sent: Vec<bool> = tools
         .iter()
+        .filter(|tool| !crate::responses_api::cached_web_search(tool))
         .flat_map(|tool| tool.get("tools").and_then(Value::as_list).unwrap_or_else(|| std::slice::from_ref(tool)))
         .map(|tool| !matches!(tool.get("strict"), None | Some(Value::Null)))
         .collect();

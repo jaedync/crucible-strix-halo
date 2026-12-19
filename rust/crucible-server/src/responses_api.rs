@@ -227,6 +227,8 @@ fn prepare_tools(body: &mut Dict, request: &Request) -> HashMap<String, (String,
     let Some(Value::List(tools)) = body.get_mut("tools") else {
         return aliases;
     };
+    // The response advertises only the tools that the model could use.
+    tools.retain(|tool| !cached_web_search(tool));
     let mut chat = request.tools.iter();
     for tool in tools {
         let (namespace, functions) = match tool {
@@ -555,7 +557,9 @@ fn chat_function(
     }
     if !keys_within(tool, &["type", "name", "description", "parameters", "strict", "defer_loading"]) {
         return Err(fail(
-            format!("{place}: use only name, description, parameters, strict, and defer_loading: false for a function."),
+            format!(
+                "{place}: use only name, description, parameters, strict, and defer_loading: false for a function."
+            ),
             place,
         ));
     }
@@ -588,13 +592,34 @@ fn chat_function(
     Ok(Value::Dict(dict! {"type" => "function", "function" => function}))
 }
 
-fn chat_tools(value: &Value, names: &mut ToolNames) -> Result<Vec<Value>, ApiError> {
+/// Codex advertises this optional hosted tool even on a custom provider with an unknown model.
+/// Do not treat live search, filters, or other search options as the implicit cached default.
+pub(crate) fn cached_web_search(tool: &Value) -> bool {
+    tool.get("type").and_then(Value::as_str) == Some("web_search")
+        && matches!(tool.get("external_web_access"), Some(Value::Bool(false)))
+        && tool.as_dict().is_some_and(|fields| fields.len() == 2)
+}
+
+fn chat_tools(value: &Value, choice: Option<&Value>, names: &mut ToolNames) -> Result<Vec<Value>, ApiError> {
     let Value::List(items) = value else {
         return Err(fail("tools must be a list.", "tools"));
     };
     let mut tools = Vec::with_capacity(items.len());
     for (i, tool) in items.iter().enumerate() {
         let place = format!("tools[{i}]");
+        if tool.get("type").and_then(Value::as_str) == Some("web_search") {
+            if cached_web_search(tool)
+                && (absent(choice) || matches!(choice.and_then(Value::as_str), Some("auto" | "none")))
+            {
+                // The handler reports this omission in X-Crucible-Adapted and in the server log.
+                continue;
+            }
+            let at = format!("{place}.type");
+            return Err(fail(
+                format!("{at}: Crucible has no hosted web search. Remove this tool or disable web search in Codex."),
+                &at,
+            ));
+        }
         let Some(group) = tool.as_dict().filter(|t| t.get("type").and_then(Value::as_str) == Some("namespace")) else {
             tools.push(chat_function(tool, &place, None, None, names)?);
             continue;
@@ -640,7 +665,11 @@ pub fn chat_body(body: &Value) -> Result<Value, ApiError> {
     };
     check_fields(body)?;
     let mut names = ToolNames::new(body);
-    let tools = body.get("tools").filter(|v| !v.is_null()).map(|v| chat_tools(v, &mut names)).transpose()?;
+    let tools = body
+        .get("tools")
+        .filter(|v| !v.is_null())
+        .map(|v| chat_tools(v, body.get("tool_choice"), &mut names))
+        .transpose()?;
     let mut result = dict! {"messages" => chat_messages(body, &mut names)?};
     crate::api::sampling::copy_controls(body, &mut result)?;
     for name in ["model", "parallel_tool_calls", "crucible_ablate", "crucible_loop", "crucible_loop_passes"] {
@@ -1535,6 +1564,41 @@ mod tests {
             identities,
             [(Some("a"), "read"), (Some("a"), "b__read"), (Some("a__b"), "read"), (None, "read"), (None, "a__read")]
         );
+    }
+
+    #[test]
+    fn cached_web_search_does_not_shift_namespace_calls_or_strict_flags() {
+        let api = body(
+            r#"{"tools":[{"type":"web_search","external_web_access":false},
+            {"type":"namespace","name":"files","tools":[{"type":"function","name":"read"}]},
+            {"type":"function","name":"list","strict":false}]}"#,
+        );
+        let tools = flat_tools(&api);
+        assert_eq!(tools.iter().map(flat_name).collect::<Vec<_>>(), ["files__read", "list"]);
+        let rendered = crate::responses_strict::prompt_request(request(&tools), &api).render_tools.unwrap();
+        assert!(rendered[0].get("function").unwrap().get("strict").is_none());
+        assert!(matches!(rendered[1].get("function").unwrap().get("strict"), Some(Value::Bool(false))));
+        let message = r#"{"tool_calls":[{"id":"call_1","function":{"name":"files__read","arguments":"{}"}}]}"#;
+        let response = reply_of(message, "tool_calls", &tools, &api);
+        assert_eq!(response.get("tools").unwrap().as_list().unwrap().len(), 2);
+        let call = &response.get("output").unwrap().as_list().unwrap()[0];
+        assert_eq!(call.get("namespace").and_then(Value::as_str), Some("files"));
+        assert_eq!(call.get("name").and_then(Value::as_str), Some("read"));
+    }
+
+    #[test]
+    fn live_configured_or_required_web_search_is_not_dropped() {
+        for extra in [
+            r#"{"tools":[{"type":"web_search","external_web_access":true}]}"#,
+            r#"{"tools":[{"type":"web_search","external_web_access":false,"filters":{}}]}"#,
+            r#"{"tools":[{"type":"web_search","external_web_access":false}],"tool_choice":"required"}"#,
+            r#"{"tools":[{"type":"web_search","external_web_access":false}],"tool_choice":{"type":"web_search"}}"#,
+        ] {
+            let error = refused(extra);
+            assert_eq!(error.status, 400);
+            assert_eq!(error.param.as_deref(), Some("tools[0].type"));
+            assert!(error.message.contains("web search"));
+        }
     }
 
     #[test]
