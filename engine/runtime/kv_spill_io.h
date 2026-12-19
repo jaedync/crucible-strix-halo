@@ -217,10 +217,16 @@ class NvmeThermalReader {
   NvmeThermalReader& operator=(const NvmeThermalReader&) = delete;
   ~NvmeThermalReader() { StopSampler(); }
 
-  // The last published reading, or the override. Safe on any thread; does no I/O.
+  // The last published reading, or the override. Safe on any thread; does no I/O. A reading older
+  // than the maximum age (a stalled sampler, a sysfs read that hangs) reads as +inf: fail closed.
   double CachedCelsius() const noexcept {
     if (has_override_.load(std::memory_order_acquire)) return override_c_.load(std::memory_order_relaxed);
-    return published_c_.load(std::memory_order_relaxed);
+    const int64_t at = published_at_ns_.load(std::memory_order_acquire);
+    const double temp_c = published_c_.load(std::memory_order_relaxed);
+    if (at != 0 && SteadyNs() - at > max_age_ns_.load(std::memory_order_relaxed)) {
+      return std::numeric_limits<double>::infinity();
+    }
+    return temp_c;
   }
 
   // Probes sysfs on the calling thread and publishes the result. Call it at startup or from the
@@ -259,6 +265,11 @@ class NvmeThermalReader {
     std::lock_guard<std::mutex> lock(probe_mu_);
     hwmon_root_ = std::move(root);
     layout_.reset();
+    max_devices_seen_ = 0;
+  }
+
+  void SetMaxReadingAgeForTest(std::chrono::milliseconds age) {
+    max_age_ns_.store(std::chrono::duration_cast<std::chrono::nanoseconds>(age).count(), std::memory_order_relaxed);
   }
 
   void SetSamplePeriodForTest(std::chrono::milliseconds period) {
@@ -393,16 +404,27 @@ class NvmeThermalReader {
 
   double RefreshLocked() {
     // A failed read can mean the device set changed (hotplug, driver rebind), so resolve again.
-    // The periodic re-resolve also picks up an NVMe that appears after startup.
+    // Without an NVMe device every sample retries discovery, so a drive that appears or comes
+    // back is read on the next sample. The periodic re-resolve catches other layout changes.
     const auto now = std::chrono::steady_clock::now();
-    if (!layout_.has_value() || !std::isfinite(published_c_.load(std::memory_order_relaxed)) ||
+    if (!layout_.has_value() || !layout_->found_nvme || !std::isfinite(published_c_.load(std::memory_order_relaxed)) ||
         now - resolved_at_ >= std::chrono::seconds(60)) {
       layout_ = ResolveLayout(hwmon_root_);
       resolved_at_ = now;
     }
-    const double temp_c = ReadLayout(*layout_);
+    double temp_c = ReadLayout(*layout_);
+    // A device that was seen and is now gone must not read as the nominal 40 C of a host without
+    // NVMe: keep the gate closed until discovery finds as many devices again.
+    max_devices_seen_ = std::max(max_devices_seen_, layout_->devices.size());
+    if (layout_->devices.size() < max_devices_seen_) temp_c = std::numeric_limits<double>::infinity();
     published_c_.store(temp_c, std::memory_order_relaxed);
+    published_at_ns_.store(SteadyNs(), std::memory_order_release);
     return temp_c;
+  }
+
+  static int64_t SteadyNs() noexcept {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
+        .count();
   }
 
   void SamplerLoop() {
@@ -436,9 +458,13 @@ class NvmeThermalReader {
   std::filesystem::path hwmon_root_ = "/sys/class/hwmon";
   std::optional<Layout> layout_;
   std::chrono::steady_clock::time_point resolved_at_{};
+  size_t max_devices_seen_ = 0;
   // 40.0 C until the first reading, as before the sampler existed; only spill-enabled backends
   // consult the value, and they call StartSampler(), which publishes a reading first.
   std::atomic<double> published_c_{40.0};
+  std::atomic<int64_t> published_at_ns_{0};  // 0: nothing published yet
+  // 10 sampler periods: a reading the sampler has not refreshed in that time is not trusted.
+  std::atomic<int64_t> max_age_ns_{int64_t(5'000'000'000)};
   std::atomic<bool> has_override_{false};
   std::atomic<double> override_c_{0.0};
 

@@ -1212,6 +1212,44 @@ void CheckDecodeHotPathDoesNoHostProbes() {
   fs::remove_all(root);
   std::puts("NemoChonk decode hot path does no sysfs or procfs probes (#168) passed");
 }
+// Review of #168: the gate failed open after hot removal. 87 C, then the device went away (inf),
+// then the next scan found no NVMe and published the nominal 40 C of a host without NVMe; when
+// the drive came back at 87 C the reader kept the empty layout for up to 60 s. A device that was
+// seen and then lost must keep the gate closed until discovery finds it again, and a reading that
+// the sampler failed to refresh must expire.
+void CheckThermalGateStaysClosedAfterDeviceLoss() {
+  namespace fs = std::filesystem;
+  const fs::path hw = fs::path("/tmp") / ("crucible-nemo-hwmon-loss-" + std::to_string(::getpid()));
+  fs::remove_all(hw);
+  fs::create_directories(hw);
+  auto attach = [&](const char* milli_c) {
+    fs::create_directories(hw / "hwmon0");
+    WriteSmallFile(hw / "hwmon0/name", "nvme\n");
+    WriteSmallFile(hw / "hwmon0/temp1_label", "Composite\n");
+    WriteSmallFile(hw / "hwmon0/temp1_input", milli_c);
+  };
+  NvmeThermalReader reader;
+  reader.SetHwmonRootForTest(hw);
+  // A host that never had an NVMe device keeps the nominal reading.
+  assert(reader.RefreshNow() == 40.0);
+  attach("87000\n");
+  assert(reader.RefreshNow() == 87.0);  // no NVMe before: every sample retries discovery
+  fs::remove_all(hw / "hwmon0");
+  assert(std::isinf(reader.RefreshNow()));
+  assert(std::isinf(reader.RefreshNow()));
+  assert(std::isinf(reader.CachedCelsius()));
+  attach("87000\n");
+  assert(reader.RefreshNow() == 87.0);
+  // A reading older than the maximum age reads as +inf, so a stalled sampler closes the gate.
+  reader.SetMaxReadingAgeForTest(std::chrono::milliseconds(1));
+  std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  assert(std::isinf(reader.CachedCelsius()));
+  reader.SetMaxReadingAgeForTest(std::chrono::seconds(5));
+  assert(reader.CachedCelsius() == 87.0);
+  fs::remove_all(hw);
+  std::puts("NemoChonk thermal gate stays closed after NVMe device loss passed");
+}
+
 // Live traffic showed cold_evictions 168 with segment_expands 0 and 64 GiB free RAM: the pool
 // evicted cached pages of active conversations although it could grow. It must grow a segment
 // while host headroom permits, and evict cold pages only at the host or GTT ceiling.
@@ -3038,4 +3076,5 @@ int main() {
   CheckExpandBeforeEvictingColdPages();
   CheckOffGridCheckpointsSupersededAndPruned();
   CheckFourSessionsExpandWithoutEvicting();
+  CheckThermalGateStaysClosedAfterDeviceLoss();
 }
