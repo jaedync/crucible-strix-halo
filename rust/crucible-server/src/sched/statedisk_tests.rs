@@ -820,3 +820,27 @@ fn expired_remote_ticket_can_stage_a_disk_only_prefix_at_admission() {
     assert!(!s.batch.staged(&request, 0.0, true, 0, true).unwrap());
     assert!(s.batch.staged(&request, 0.0, true, 0, true).unwrap());
 }
+
+#[test]
+fn kv_pool_with_state_dir_enables_shutdown_flush_window() {
+    use super::backend::EngineConfig;
+    use super::batch_backend::ReadyCheck;
+
+    let mut check = ReadyCheck {
+        streams: 2,
+        expected_contexts: vec![4096, 4096],
+        requested_layout: (2, 4096, 1024),
+        requested_state_dir: Some("/tmp/kv-pool-states".into()),
+        ..ReadyCheck::default()
+    };
+    let ready = crucible_chat::pyjson::loads(
+        r#"{"event":"ready","protocol":"batch-v1","context":4096,"streams":2,"prefill_rows":128,"slot_contexts":[4096,4096],"state_disk":false,"kv_pool":true}"#,
+    )
+    .expect("ready json");
+
+    let mut config = EngineConfig { context: 4096, ..EngineConfig::default() };
+    check.validate(&mut config, &ready).expect("validate ready");
+    assert!(!check.state_disk, "kv_pool must not enable legacy stage commands");
+    assert!(config.kv_pool_op, "kv_pool_op must be enabled");
+    assert_eq!(config.flush_seconds, STATE_FLUSH_SECONDS, "kv_pool + state_dir must get shutdown flush window");
+}

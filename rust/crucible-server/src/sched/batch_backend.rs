@@ -345,9 +345,10 @@ impl ReadyCheck {
         }
         self.free_contexts = self.expected_contexts.clone();
         // An engine can refuse the tier (another engine holds the directory); then it gets no stage command.
-        self.state_disk = self.requested_state_dir.as_ref().is_some_and(|d| !d.is_empty())
-            && matches!(ready.get("state_disk"), Some(Value::Bool(true)));
-        if self.state_disk {
+        let has_state_dir = self.requested_state_dir.as_ref().is_some_and(|d| !d.is_empty());
+        self.state_disk = has_state_dir && matches!(ready.get("state_disk"), Some(Value::Bool(true)));
+        config.kv_pool_op = matches!(ready.get("kv_pool"), Some(Value::Bool(true)));
+        if self.state_disk || (config.kv_pool_op && has_state_dir) {
             config.flush_seconds = STATE_FLUSH_SECONDS;
         }
         self.stage_job = self.state_disk && matches!(ready.get("stage_job"), Some(Value::Bool(true)));
@@ -359,7 +360,6 @@ impl ReadyCheck {
             None
         };
         config.ping_op = matches!(ready.get("ping"), Some(Value::Bool(true)));
-        config.kv_pool_op = matches!(ready.get("kv_pool"), Some(Value::Bool(true)));
         Ok(())
     }
 }

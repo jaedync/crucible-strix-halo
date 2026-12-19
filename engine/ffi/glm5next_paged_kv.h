@@ -740,6 +740,7 @@ class Glm5NextPagedKvManager {
     if (IsSequenceActive(seq_id)) {
       kv_pool_->ReleaseSequence(seq_id, keep_in_cache);
       ReclaimEvictedKdaCheckpoints();
+      EnqueueProvenWriteThroughs();
       if (spill_store_) {
         const uint32_t low_water = std::min<uint32_t>(std::max<uint32_t>(1u, kv_pool_->TotalPages() / 8u), 64u);
         if (kv_pool_->Counts().free_pages < low_water && kv_pool_->ColdLeafCount() > 0) {
@@ -758,6 +759,34 @@ class Glm5NextPagedKvManager {
     MaybeContractSegments();
   }
 
+  size_t EnqueueProvenWriteThroughs(size_t max_pages = 64) {
+    if (!spill_store_) return 0;
+    DrainSpillCompletions();
+    const PoolClock clk = NowClock();
+    auto items = kv_pool_->DrainProvenWriteThroughs(clk, max_pages);
+    size_t enqueued = 0;
+    for (auto& item : items) {
+      if (spill_store_->HasPage(item.key)) {
+        kv_pool_->CompleteAuxiliarySpill(item.ticket, /*succeeded=*/false);
+        continue;
+      }
+      std::vector<uint8_t> buf(geom_.page_payload_bytes);
+      storage_.ExtractKvPage(item.page_id, buf.data());
+      if (item.gdp_checkpoint.has_value()) {
+        auto it = kda_store_.find(item.gdp_checkpoint->checkpoint_id);
+        if (it != kda_store_.end()) {
+          SpillTicket aux_ticket{};
+          if (kv_pool_->TryReserveAuxiliarySpill(it->second.size(), clk, aux_ticket) == SpillDecision::Enqueue) {
+            spill_store_->EnqueueGdpSpill(item.key, it->second, aux_ticket, clk.day_id, /*is_protected=*/true);
+          }
+        }
+      }
+      spill_store_->EnqueueWriteThrough(item.key, std::move(buf), item.ticket, clk.day_id, /*is_protected=*/true);
+      ++enqueued;
+    }
+    return enqueued;
+  }
+
   uint32_t SpillColdPages(uint32_t max_pages) {
     if (!spill_store_ || max_pages == 0) return 0;
     DrainSpillCompletions();
@@ -771,14 +800,14 @@ class Glm5NextPagedKvManager {
       for (const auto& item : spills) {
         std::vector<uint8_t> buf(geom_.page_payload_bytes);
         storage_.ExtractKvPage(item.page_id, buf.data());
-        spill_store_->EnqueueSpill(item.page_id, item.key, std::move(buf), clk.day_id);
+        spill_store_->EnqueueSpill(item.page_id, item.key, std::move(buf), clk.day_id, item.is_protected);
         ++enqueued_count;
         if (ev.evicted_gdp_checkpoint.has_value()) {
           auto it = kda_store_.find(ev.evicted_gdp_checkpoint->checkpoint_id);
           if (it != kda_store_.end()) {
             SpillTicket aux_ticket{};
             if (kv_pool_->TryReserveAuxiliarySpill(it->second.size(), clk, aux_ticket) == SpillDecision::Enqueue) {
-              spill_store_->EnqueueGdpSpill(item.key, it->second, aux_ticket, clk.day_id);
+              spill_store_->EnqueueGdpSpill(item.key, it->second, aux_ticket, clk.day_id, item.is_protected);
             }
           }
         }
@@ -1125,8 +1154,11 @@ class Glm5NextPagedKvManager {
       if (!done.empty()) {
         const PoolClock clk = NowClock();
         for (auto& c : done) {
-          if (c.is_gdp) kv_pool_->CompleteAuxiliarySpill(c.aux_ticket, c.succeeded);
-          else admission_->CompleteSpill(c.page_id, c.succeeded, clk);
+          if (c.is_gdp || c.page_id == crucible::kInvalidPageId) {
+            kv_pool_->CompleteAuxiliarySpill(c.aux_ticket, c.succeeded);
+          } else {
+            admission_->CompleteSpill(c.page_id, c.succeeded, clk);
+          }
         }
       }
     }

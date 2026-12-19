@@ -388,8 +388,16 @@ struct EnqueuedSpillDesc {
   int32_t page_id = kInvalidPageId;
   PageKey key{};
   std::optional<GdpCheckpointMeta> gdp_checkpoint;
+  bool is_protected = false;
 
   bool operator==(const EnqueuedSpillDesc&) const = default;
+};
+
+struct WriteThroughSpillDesc {
+  int32_t page_id = kInvalidPageId;
+  PageKey key{};
+  std::optional<GdpCheckpointMeta> gdp_checkpoint;
+  SpillTicket ticket{};
 };
 
 struct GrowResult {
@@ -1262,11 +1270,45 @@ class KvPagePool {
       --seg.pages_cold;
       ++seg.pages_spilling;
       spilling_.emplace(page_id, SpillingEntry{key, ticket});
-      enqueued_spills_.push_back(EnqueuedSpillDesc{page_id, key, out.evicted_gdp_checkpoint});
+      enqueued_spills_.push_back(EnqueuedSpillDesc{page_id, key, out.evicted_gdp_checkpoint, !out.from_probation});
       ++stats_.spills_enqueued;
     } else {
       TransitionColdToFree(page_id);
     }
+    return out;
+  }
+
+  // Drains proven (shared-prefix) ColdCached pages for eager async write-through to SSD.
+  // Pages remain ColdCached in RAM; SpillBudget (73.0 C thermal gate + daily wear cap) is enforced via auxiliary tickets.
+  std::vector<WriteThroughSpillDesc> DrainProvenWriteThroughs(PoolClock clock, size_t max_pages = 64) {
+    std::vector<WriteThroughSpillDesc> out;
+    if (write_through_nodes_.empty() || max_pages == 0) return out;
+    std::vector<uint32_t> remaining;
+    remaining.reserve(write_through_nodes_.size());
+    bool budget_stopped = false;
+    for (uint32_t node_id : write_through_nodes_) {
+      if (node_id >= nodes_.size()) continue;
+      TreeNode& node = nodes_[node_id];
+      if (!node.alive || !node.proven || node.page_id == kInvalidPageId) continue;
+      const PageDesc& page = pages_[static_cast<size_t>(node.page_id)];
+      if (page.state == PageState::Active) {
+        remaining.push_back(node_id);
+        continue;
+      }
+      if (page.state != PageState::ColdCached) continue;
+      if (budget_stopped || out.size() >= max_pages) {
+        remaining.push_back(node_id);
+        continue;
+      }
+      SpillTicket ticket{};
+      if (TryReserveAuxiliarySpill(config_.page_bytes, clock, ticket) != SpillDecision::Enqueue) {
+        remaining.push_back(node_id);
+        budget_stopped = true;
+        continue;
+      }
+      out.push_back(WriteThroughSpillDesc{node.page_id, node.key, node.gdp_checkpoint, ticket});
+    }
+    write_through_nodes_.swap(remaining);
     return out;
   }
 
@@ -1525,6 +1567,7 @@ class KvPagePool {
   struct TreeNode {
     bool alive = false;
     bool proven = false;
+    bool write_through_queued = false;
     int32_t page_id = kInvalidPageId;
     uint32_t parent = kInvalidTreeNode;
     PageKey key{};
@@ -1582,6 +1625,10 @@ class KvPagePool {
     if (!node.alive || node.proven) return;
     node.proven = true;
     ++stats_.probation_promotions;
+    if (!node.write_through_queued) {
+      node.write_through_queued = true;
+      write_through_nodes_.push_back(node_id);
+    }
     if (node.in_eviction_list == EvictionTier::Probation) {
       probation_leaves_.erase(node.list_it);
       protected_leaves_.push_back(node_id);
@@ -1943,6 +1990,7 @@ class KvPagePool {
   std::vector<PageDesc> pages_;
   std::unordered_map<int32_t, SpillingEntry> spilling_;
   std::vector<EnqueuedSpillDesc> enqueued_spills_;
+  std::vector<uint32_t> write_through_nodes_;
 
   std::vector<TreeNode> nodes_;
   std::vector<uint32_t> free_node_slots_;
