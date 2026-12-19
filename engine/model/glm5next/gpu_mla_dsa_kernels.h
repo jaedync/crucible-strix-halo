@@ -2,6 +2,8 @@
 // Engineered for SCRATCH=0: all latent accumulators and reductions live in LDS.
 #pragma once
 
+#include "kv_pool_layout.h"
+
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 
@@ -14,6 +16,82 @@ inline constexpr int kMlaMaxLoraRank = 512;
 inline constexpr int kMlaMaxHeadDim = 256;
 inline constexpr int kDsaMaxKpool = 16;
 inline constexpr int kDsaMaxSelectedBlocks = 512;  // 512 * kpool=4 => index_topk up to 2048
+
+// Zero-udiv dynamic paged segment row resolvers (64-token pages, 1024-entry bitshift segment stride).
+__device__ __forceinline__ const uint8_t* Glm5NextResolveKvFp8(
+    const uint8_t* flat, uint8_t* const* segs, const int32_t* page_ids, int pos_shift, int tok, int rank) {
+  if (!page_ids) return flat + static_cast<size_t>(tok) * static_cast<size_t>(rank);
+  const uint32_t sp = static_cast<uint32_t>(tok + pos_shift);
+  const uint32_t pid = static_cast<uint32_t>(page_ids[sp >> kGlm5NextKvPageShift]);
+  const uint32_t seg = pid >> kGlm5NextKvSegShift;
+  const uint32_t loc = pid & kGlm5NextKvSegMask;
+  const size_t row = (static_cast<size_t>(loc) << kGlm5NextKvPageShift) | static_cast<size_t>(sp & kGlm5NextKvPageMask);
+  return segs[seg] + row * static_cast<size_t>(rank);
+}
+
+__device__ __forceinline__ uint8_t* Glm5NextResolveKvFp8Mut(
+    uint8_t* flat, uint8_t* const* segs, const int32_t* page_ids, int pos_shift, int tok, int rank) {
+  if (!page_ids) return flat + static_cast<size_t>(tok) * static_cast<size_t>(rank);
+  const uint32_t sp = static_cast<uint32_t>(tok + pos_shift);
+  const uint32_t pid = static_cast<uint32_t>(page_ids[sp >> kGlm5NextKvPageShift]);
+  const uint32_t seg = pid >> kGlm5NextKvSegShift;
+  const uint32_t loc = pid & kGlm5NextKvSegMask;
+  const size_t row = (static_cast<size_t>(loc) << kGlm5NextKvPageShift) | static_cast<size_t>(sp & kGlm5NextKvPageMask);
+  return segs[seg] + row * static_cast<size_t>(rank);
+}
+
+__device__ __forceinline__ const float* Glm5NextResolveKvScale(
+    const float* flat, float* const* segs, const int32_t* page_ids, int pos_shift, int tok) {
+  if (!page_ids) return flat + tok;
+  const uint32_t sp = static_cast<uint32_t>(tok + pos_shift);
+  const uint32_t pid = static_cast<uint32_t>(page_ids[sp >> kGlm5NextKvPageShift]);
+  const uint32_t seg = pid >> kGlm5NextKvSegShift;
+  const uint32_t loc = pid & kGlm5NextKvSegMask;
+  const size_t row = (static_cast<size_t>(loc) << kGlm5NextKvPageShift) | static_cast<size_t>(sp & kGlm5NextKvPageMask);
+  return segs[seg] + row;
+}
+
+__device__ __forceinline__ float* Glm5NextResolveKvScaleMut(
+    float* flat, float* const* segs, const int32_t* page_ids, int pos_shift, int tok) {
+  if (!page_ids) return flat + tok;
+  const uint32_t sp = static_cast<uint32_t>(tok + pos_shift);
+  const uint32_t pid = static_cast<uint32_t>(page_ids[sp >> kGlm5NextKvPageShift]);
+  const uint32_t seg = pid >> kGlm5NextKvSegShift;
+  const uint32_t loc = pid & kGlm5NextKvSegMask;
+  const size_t row = (static_cast<size_t>(loc) << kGlm5NextKvPageShift) | static_cast<size_t>(sp & kGlm5NextKvPageMask);
+  return segs[seg] + row;
+}
+
+__device__ __forceinline__ const uint16_t* Glm5NextResolveKpool(
+    const uint16_t* flat, uint16_t* const* segs, const int32_t* page_ids, int blk, int kpool, int dim,
+    int blk_shift = 0) {
+  if (!page_ids) return flat + static_cast<size_t>(blk) * static_cast<size_t>(dim);
+  // Zero-udiv bitshift path for power-of-2 kpool (kpool=4 => shift=2, blocks_per_page=16 => bpp_shift=4).
+  const uint32_t kp_shift = static_cast<uint32_t>(__ffs(kpool) - 1);
+  const uint32_t bpp_shift = kGlm5NextKvPageShift - kp_shift;
+  const uint32_t bpp_mask = (1u << bpp_shift) - 1u;
+  const uint32_t b = static_cast<uint32_t>(blk + blk_shift);
+  const uint32_t pid = static_cast<uint32_t>(page_ids[b >> bpp_shift]);
+  const uint32_t seg = pid >> kGlm5NextKvSegShift;
+  const uint32_t loc = pid & kGlm5NextKvSegMask;
+  const size_t seg_blk = (static_cast<size_t>(loc) << bpp_shift) | static_cast<size_t>(b & bpp_mask);
+  return segs[seg] + seg_blk * static_cast<size_t>(dim);
+}
+
+__device__ __forceinline__ uint16_t* Glm5NextResolveKpoolMut(
+    uint16_t* flat, uint16_t* const* segs, const int32_t* page_ids, int blk, int kpool, int dim,
+    int blk_shift = 0) {
+  if (!page_ids) return flat + static_cast<size_t>(blk) * static_cast<size_t>(dim);
+  const uint32_t kp_shift = static_cast<uint32_t>(__ffs(kpool) - 1);
+  const uint32_t bpp_shift = kGlm5NextKvPageShift - kp_shift;
+  const uint32_t bpp_mask = (1u << bpp_shift) - 1u;
+  const uint32_t b = static_cast<uint32_t>(blk + blk_shift);
+  const uint32_t pid = static_cast<uint32_t>(page_ids[b >> bpp_shift]);
+  const uint32_t seg = pid >> kGlm5NextKvSegShift;
+  const uint32_t loc = pid & kGlm5NextKvSegMask;
+  const size_t seg_blk = (static_cast<size_t>(loc) << bpp_shift) | static_cast<size_t>(b & bpp_mask);
+  return segs[seg] + seg_blk * static_cast<size_t>(dim);
+}
 
 __device__ __forceinline__ float MlaWarpReduceSumF(float v) {
   for (int offset = 16; offset > 0; offset >>= 1) {
@@ -83,7 +161,9 @@ __device__ __forceinline__ uint8_t DevF32ToE4m3Fn(float x) {
 // Grid: T blocks, Block: 256 threads.
 __global__ void __launch_bounds__(256) Glm5NextFp8LatentQuantKernel(
     const float* __restrict__ c_kv_txr, int T, int rank,
-    uint8_t* __restrict__ out_codes_txr, float* __restrict__ out_scales_t) {
+    uint8_t* __restrict__ out_codes_txr, float* __restrict__ out_scales_t,
+    uint8_t* const* __restrict__ fp8_segs = nullptr, float* const* __restrict__ sc_segs = nullptr,
+    const int32_t* __restrict__ page_ids = nullptr, int pos0 = 0, int pos_shift = 0) {
   const int t = static_cast<int>(blockIdx.x);
   if (t >= T || rank <= 0) return;
   const int tid = static_cast<int>(threadIdx.x);
@@ -100,6 +180,7 @@ __global__ void __launch_bounds__(256) Glm5NextFp8LatentQuantKernel(
   amax = MlaWarpReduceMaxF(amax);
   if (lane == 0) s_max[warp] = amax;
   __syncthreads();
+  const int tok = page_ids ? (pos0 + t) : t;
   if (tid == 0) {
     float m = 0.0f;
     for (int w = 0; w < 8; ++w) {
@@ -107,11 +188,11 @@ __global__ void __launch_bounds__(256) Glm5NextFp8LatentQuantKernel(
     }
     const float sc = fmaxf(m / 448.0f, 1e-12f);
     s_max[0] = sc;
-    out_scales_t[t] = sc;
+    *Glm5NextResolveKvScaleMut(out_scales_t, sc_segs, page_ids, pos_shift, tok) = sc;
   }
   __syncthreads();
   const float inv = 1.0f / s_max[0];
-  uint8_t* dst = out_codes_txr + static_cast<size_t>(t) * static_cast<size_t>(rank);
+  uint8_t* dst = Glm5NextResolveKvFp8Mut(out_codes_txr, fp8_segs, page_ids, pos_shift, tok, rank);
   for (int i = tid; i < rank; i += 256) {
     dst[i] = DevF32ToE4m3Fn(row[i] * inv);
   }
@@ -121,7 +202,9 @@ __global__ void __launch_bounds__(256) Glm5NextFp8LatentQuantKernel(
 // Grid: T blocks, Block: 256 threads. SCRATCH=0.
 __global__ void __launch_bounds__(256) Glm5NextFp8LatentQuantAtPosKernel(
     const float* __restrict__ c_kv_txr, const int* __restrict__ d_pos, int T, int rank,
-    uint8_t* __restrict__ base_codes, float* __restrict__ base_scales) {
+    uint8_t* __restrict__ base_codes, float* __restrict__ base_scales,
+    uint8_t* const* __restrict__ fp8_segs = nullptr, float* const* __restrict__ sc_segs = nullptr,
+    const int32_t* __restrict__ page_ids = nullptr, int pos_shift = 0) {
   const int t = static_cast<int>(blockIdx.x);
   if (t >= T || rank <= 0) return;
   const int pos = d_pos[t];
@@ -146,11 +229,11 @@ __global__ void __launch_bounds__(256) Glm5NextFp8LatentQuantAtPosKernel(
     }
     const float sc = fmaxf(m / 448.0f, 1e-12f);
     s_max[0] = sc;
-    base_scales[pos] = sc;
+    *Glm5NextResolveKvScaleMut(base_scales, sc_segs, page_ids, pos_shift, pos) = sc;
   }
   __syncthreads();
   const float inv = 1.0f / s_max[0];
-  uint8_t* dst = base_codes + static_cast<size_t>(pos) * static_cast<size_t>(rank);
+  uint8_t* dst = Glm5NextResolveKvFp8Mut(base_codes, fp8_segs, page_ids, pos_shift, pos, rank);
   for (int i = tid; i < rank; i += 256) {
     dst[i] = DevF32ToE4m3Fn(row[i] * inv);
   }
@@ -190,7 +273,9 @@ __global__ void __launch_bounds__(256) Glm5NextMlaAbsorbedDecodeKernel(
     const float* __restrict__ w_uk_hxDxR, const float* __restrict__ w_uv_hxVxR,
     const int* __restrict__ selected_indices, int n_sel_scalar,
     int n_heads, int qk_dim, int v_dim, int kv_lora_rank,
-    float* __restrict__ out_hxv, const int* __restrict__ d_n_sel = nullptr) {
+    float* __restrict__ out_hxv, const int* __restrict__ d_n_sel = nullptr,
+    uint8_t* const* __restrict__ fp8_segs = nullptr, float* const* __restrict__ sc_segs = nullptr,
+    const int32_t* __restrict__ page_ids = nullptr, int pos_shift = 0) {
   const int h = static_cast<int>(blockIdx.x);
   const int n_sel = d_n_sel ? *d_n_sel : n_sel_scalar;
   if (h >= n_heads || n_sel <= 0 || qk_dim <= 0 || qk_dim > kMlaMaxHeadDim || v_dim <= 0 ||
@@ -240,15 +325,17 @@ __global__ void __launch_bounds__(256) Glm5NextMlaAbsorbedDecodeKernel(
   for (int s = 0; s < n_sel; ++s) {
     const int tok = selected_indices[s];
     const size_t base = static_cast<size_t>(tok) * static_cast<size_t>(kv_lora_rank);
-    const float sc = c_kv_f32 ? 1.0f : c_kv_scales[tok];
+    const float sc = c_kv_f32 ? 1.0f : *Glm5NextResolveKvScale(c_kv_scales, sc_segs, page_ids, pos_shift, tok);
+    const uint8_t* row_fp8 =
+        c_kv_f32 ? nullptr : Glm5NextResolveKvFp8(c_kv_fp8, fp8_segs, page_ids, pos_shift, tok, kv_lora_rank);
     float cv0 = 0.0f, cv1 = 0.0f;
     float dot = 0.0f;
     if (has0) {
-      cv0 = c_kv_f32 ? c_kv_f32[base + tid] : (DevE4m3FnToF32(c_kv_fp8[base + tid]) * sc);
+      cv0 = c_kv_f32 ? c_kv_f32[base + tid] : (DevE4m3FnToF32(row_fp8[tid]) * sc);
       dot = fmaf(qa0, cv0, dot);
     }
     if (has1) {
-      cv1 = c_kv_f32 ? c_kv_f32[base + tid + 256] : (DevE4m3FnToF32(c_kv_fp8[base + tid + 256]) * sc);
+      cv1 = c_kv_f32 ? c_kv_f32[base + tid + 256] : (DevE4m3FnToF32(row_fp8[tid + 256]) * sc);
       dot = fmaf(qa1, cv1, dot);
     }
     dot = MlaWarpReduceSumF(dot);
@@ -302,6 +389,11 @@ struct Glm5NextMlaDecodeBatchArgs {
   const int* sel[kGlm5NextMlaFastMaxBatch];        // nullptr => contiguous causal [0..fixed_n_sel[b]-1]
   const int* n_sel_dev[kGlm5NextMlaFastMaxBatch];  // optional device count pointer; if null uses fixed_n_sel[b]
   int fixed_n_sel[kGlm5NextMlaFastMaxBatch];
+  // Optional dynamic paged segment tables (nullptr page_ids => contiguous flat kv_fp8/kv_scale).
+  uint8_t* const* kv_fp8_segs[kGlm5NextMlaFastMaxBatch];
+  float* const* kv_scale_segs[kGlm5NextMlaFastMaxBatch];
+  const int32_t* page_ids[kGlm5NextMlaFastMaxBatch];
+  int pos_shift[kGlm5NextMlaFastMaxBatch];
 };
 
 // High-bandwidth 8-warp Wave32 zero-barrier FP8 MLA absorbed decode kernel for B in {1, 2, 3, 4} tokens/slots.
@@ -382,6 +474,10 @@ __global__ void __launch_bounds__(256) Glm5NextMlaAbsorbedDecodeFastKernel(
     const int n_sel = args.n_sel_dev[b] ? *args.n_sel_dev[b] : args.fixed_n_sel[b];
     const uint8_t* kv_fp8 = args.kv_fp8[b];
     const float* kv_sc = args.kv_scale[b];
+    uint8_t* const* kv_fp8_segs = args.kv_fp8_segs[b];
+    float* const* kv_sc_segs = args.kv_scale_segs[b];
+    const int32_t* page_ids = args.page_ids[b];
+    const int pos_shift = args.pos_shift[b];
     const int* sel = args.sel[b];
     const int base_r = lane * 16;
 
@@ -401,8 +497,9 @@ __global__ void __launch_bounds__(256) Glm5NextMlaAbsorbedDecodeFastKernel(
 
     for (int s = warp; s < n_sel; s += 8) {
       const int tok = sel ? sel[s] : s;
-      const float sc = kv_sc[tok];
-      const uint4 packed = reinterpret_cast<const uint4*>(kv_fp8 + static_cast<size_t>(tok) * static_cast<size_t>(R))[lane];
+      const float sc = *Glm5NextResolveKvScale(kv_sc, kv_sc_segs, page_ids, pos_shift, tok);
+      const uint4 packed =
+          reinterpret_cast<const uint4*>(Glm5NextResolveKvFp8(kv_fp8, kv_fp8_segs, page_ids, pos_shift, tok, R))[lane];
       const uint32_t w0 = packed.x, w1 = packed.y, w2 = packed.z, w3 = packed.w;
       float cv[16];
       cv[0] = s_fp8_lut[w0 & 0xFFu] * sc;
@@ -581,6 +678,10 @@ __global__ void __launch_bounds__(256) Glm5NextMlaAbsorbedDecodeFastBatchKernel(
     const int n_sel = args.n_sel_dev[b] ? *args.n_sel_dev[b] : args.fixed_n_sel[b];
     const uint8_t* kv_fp8 = args.kv_fp8[b];
     const float* kv_sc = args.kv_scale[b];
+    uint8_t* const* kv_fp8_segs = args.kv_fp8_segs[b];
+    float* const* kv_sc_segs = args.kv_scale_segs[b];
+    const int32_t* page_ids = args.page_ids[b];
+    const int pos_shift = args.pos_shift[b];
     const int* sel = args.sel[b];
     const int base_r = lane * 16;
 
@@ -600,8 +701,9 @@ __global__ void __launch_bounds__(256) Glm5NextMlaAbsorbedDecodeFastBatchKernel(
 
     for (int s = warp; s < n_sel; s += 8) {
       const int tok = sel ? sel[s] : s;
-      const float sc = kv_sc[tok];
-      const uint4 packed = reinterpret_cast<const uint4*>(kv_fp8 + static_cast<size_t>(tok) * static_cast<size_t>(R))[lane];
+      const float sc = *Glm5NextResolveKvScale(kv_sc, kv_sc_segs, page_ids, pos_shift, tok);
+      const uint4 packed =
+          reinterpret_cast<const uint4*>(Glm5NextResolveKvFp8(kv_fp8, kv_fp8_segs, page_ids, pos_shift, tok, R))[lane];
       const uint32_t w0 = packed.x, w1 = packed.y, w2 = packed.z, w3 = packed.w;
       float cv[16];
       cv[0] = s_fp8_lut[w0 & 0xFFu] * sc;
@@ -711,7 +813,9 @@ __global__ void __launch_bounds__(256) Glm5NextMlaAbsorbedDecodeF16Kernel(
     const __half* __restrict__ w_uk_hxDxR, const __half* __restrict__ w_uv_hxVxR,
     const int* __restrict__ selected_indices, int n_sel_scalar,
     int n_heads, int qk_dim, int v_dim, int kv_lora_rank,
-    float* __restrict__ out_hxv, const int* __restrict__ d_n_sel = nullptr) {
+    float* __restrict__ out_hxv, const int* __restrict__ d_n_sel = nullptr,
+    uint8_t* const* __restrict__ fp8_segs = nullptr, float* const* __restrict__ sc_segs = nullptr,
+    const int32_t* __restrict__ page_ids = nullptr, int pos_shift = 0) {
   const int h = static_cast<int>(blockIdx.x);
   const int n_sel = d_n_sel ? *d_n_sel : n_sel_scalar;
   if (h >= n_heads || qk_dim <= 0 || qk_dim > kMlaMaxHeadDim || v_dim <= 0 ||
@@ -766,15 +870,17 @@ __global__ void __launch_bounds__(256) Glm5NextMlaAbsorbedDecodeF16Kernel(
   for (int s = 0; s < n_sel; ++s) {
     const int tok = selected_indices[s];
     const size_t base = static_cast<size_t>(tok) * static_cast<size_t>(kv_lora_rank);
-    const float sc = c_kv_f32 ? 1.0f : c_kv_scales[tok];
+    const float sc = c_kv_f32 ? 1.0f : *Glm5NextResolveKvScale(c_kv_scales, sc_segs, page_ids, pos_shift, tok);
+    const uint8_t* row_fp8 =
+        c_kv_f32 ? nullptr : Glm5NextResolveKvFp8(c_kv_fp8, fp8_segs, page_ids, pos_shift, tok, kv_lora_rank);
     float cv0 = 0.0f, cv1 = 0.0f;
     float dot = 0.0f;
     if (has0) {
-      cv0 = c_kv_f32 ? c_kv_f32[base + tid] : (DevE4m3FnToF32(c_kv_fp8[base + tid]) * sc);
+      cv0 = c_kv_f32 ? c_kv_f32[base + tid] : (DevE4m3FnToF32(row_fp8[tid]) * sc);
       dot = fmaf(qa0, cv0, dot);
     }
     if (has1) {
-      cv1 = c_kv_f32 ? c_kv_f32[base + tid + 256] : (DevE4m3FnToF32(c_kv_fp8[base + tid + 256]) * sc);
+      cv1 = c_kv_f32 ? c_kv_f32[base + tid + 256] : (DevE4m3FnToF32(row_fp8[tid + 256]) * sc);
       dot = fmaf(qa1, cv1, dot);
     }
     dot = MlaWarpReduceSumF(dot);
@@ -1064,9 +1170,14 @@ __device__ __forceinline__ uint16_t DsaF32ToBf16(float f) {
 __global__ void __launch_bounds__(128) Glm5NextDsaCompressOneBlockBf16Kernel(
     const float* __restrict__ k_cxd, const float* __restrict__ gate_cxd,
     const float* __restrict__ ape_pxd, int count, int kpool, int dim,
-    uint16_t* __restrict__ out_bf16_d, float* __restrict__ out_f32_d) {
+    uint16_t* __restrict__ out_bf16_d, float* __restrict__ out_f32_d,
+    uint16_t* const* __restrict__ kpool_segs = nullptr, const int32_t* __restrict__ page_ids = nullptr,
+    int blk_idx = 0, int blk_shift = 0) {
   if (count <= 0 || dim <= 0 || kpool <= 0 || kpool > kDsaMaxKpool || count > kpool) return;
   const int tid = static_cast<int>(threadIdx.x);
+  uint16_t* dst_bf16 = page_ids
+                           ? Glm5NextResolveKpoolMut(out_bf16_d, kpool_segs, page_ids, blk_idx, kpool, dim, blk_shift)
+                           : out_bf16_d;
 
   for (int d = tid; d < dim; d += 128) {
     float max_l = -1e30f;
@@ -1097,7 +1208,7 @@ __global__ void __launch_bounds__(128) Glm5NextDsaCompressOneBlockBf16Kernel(
         if (isfinite(prob)) acc = fmaf(prob, kv, acc);
       }
     }
-    if (out_bf16_d) out_bf16_d[d] = DsaF32ToBf16(acc);
+    if (dst_bf16) dst_bf16[d] = DsaF32ToBf16(acc);
     if (out_f32_d) out_f32_d[d] = acc;
   }
 }
@@ -1110,7 +1221,9 @@ __global__ void __launch_bounds__(128) Glm5NextDsaCompressAndSnapAtPosBf16Kernel
     const float* __restrict__ dsa_k_txd, const float* __restrict__ dsa_gate_txd,
     const float* __restrict__ ape_pxd, float* __restrict__ tail_k_pxd, float* __restrict__ tail_gate_pxd,
     uint16_t* __restrict__ kpool_bf16_bxd, uint8_t* __restrict__ snap_mla_base, size_t snap_step_stride,
-    size_t aligned_tail_bytes, size_t aligned_pool_row_bytes, int n_saved_blocks, int max_drafts_cap) {
+    size_t aligned_tail_bytes, size_t aligned_pool_row_bytes, int n_saved_blocks, int max_drafts_cap,
+    uint16_t* const* __restrict__ kpool_segs = nullptr, const int32_t* __restrict__ page_ids = nullptr,
+    int blk_shift = 0) {
   if (T <= 0 || dim <= 0 || kpool <= 0 || kpool > kDsaMaxKpool) return;
   const int tid = static_cast<int>(threadIdx.x);
   const int pos0 = d_pos[0];
@@ -1155,7 +1268,7 @@ __global__ void __launch_bounds__(128) Glm5NextDsaCompressAndSnapAtPosBf16Kernel
           if (isfinite(prob)) acc = fmaf(prob, kv, acc);
         }
       }
-      kpool_bf16_bxd[static_cast<size_t>(blk_idx) * static_cast<size_t>(dim) + static_cast<size_t>(d)] =
+      Glm5NextResolveKpoolMut(kpool_bf16_bxd, kpool_segs, page_ids, blk_idx, kpool, dim, blk_shift)[d] =
           DsaF32ToBf16(acc);
 
       if (snap_mla_base && t < max_drafts_cap && t + 1 < T) {
@@ -1171,7 +1284,7 @@ __global__ void __launch_bounds__(128) Glm5NextDsaCompressAndSnapAtPosBf16Kernel
         for (int bi = 0; bi < n_saved_blocks; ++bi) {
           const int sb = (saved_tail_block + bi < max_blocks) ? (saved_tail_block + bi) : (max_blocks - 1);
           uint16_t* row_dst = reinterpret_cast<uint16_t*>(dst_p + static_cast<size_t>(bi) * aligned_pool_row_bytes);
-          row_dst[d] = kpool_bf16_bxd[static_cast<size_t>(sb) * static_cast<size_t>(dim) + static_cast<size_t>(d)];
+          row_dst[d] = Glm5NextResolveKpool(kpool_bf16_bxd, kpool_segs, page_ids, sb, kpool, dim, blk_shift)[d];
         }
       }
     }
@@ -1187,6 +1300,8 @@ struct Glm5NextDsaSnapBatchArgs {
   float* tail_k[kMaxSnapSlots];
   float* tail_gate[kMaxSnapSlots];
   uint16_t* kpool_bf16[kMaxSnapSlots];
+  uint16_t* const* kpool_segs[kMaxSnapSlots];
+  const int32_t* page_ids[kMaxSnapSlots];
   uint8_t* snap_mla_base[kMaxSnapSlots];
   int off[kMaxSnapSlots];
   int tc[kMaxSnapSlots];
@@ -1194,6 +1309,7 @@ struct Glm5NextDsaSnapBatchArgs {
   int max_blocks[kMaxSnapSlots];
   int saved_tail_block[kMaxSnapSlots];
   int max_drafts_cap[kMaxSnapSlots];
+  int blk_shift[kMaxSnapSlots];
 };
 
 __global__ void __launch_bounds__(128) Glm5NextDsaCompressAndSnapBatchBf16Kernel(
@@ -1210,9 +1326,12 @@ __global__ void __launch_bounds__(128) Glm5NextDsaCompressAndSnapBatchBf16Kernel
   const int max_blocks = args.max_blocks[b];
   const int saved_tail_block = args.saved_tail_block[b];
   const int max_drafts_cap = args.max_drafts_cap[b];
+  const int blk_shift = args.blk_shift[b];
   float* tail_k_pxd = args.tail_k[b];
   float* tail_gate_pxd = args.tail_gate[b];
   uint16_t* kpool_bf16_bxd = args.kpool_bf16[b];
+  uint16_t* const* kpool_segs = args.kpool_segs[b];
+  const int32_t* page_ids = args.page_ids[b];
   uint8_t* snap_mla_base = args.snap_mla_base[b];
 
   for (int t = 0; t < tc; ++t) {
@@ -1254,7 +1373,7 @@ __global__ void __launch_bounds__(128) Glm5NextDsaCompressAndSnapBatchBf16Kernel
           if (isfinite(prob)) acc = fmaf(prob, kv, acc);
         }
       }
-      kpool_bf16_bxd[static_cast<size_t>(blk_idx) * static_cast<size_t>(dim) + static_cast<size_t>(d)] =
+      Glm5NextResolveKpoolMut(kpool_bf16_bxd, kpool_segs, page_ids, blk_idx, kpool, dim, blk_shift)[d] =
           DsaF32ToBf16(acc);
 
       if (snap_mla_base && t < max_drafts_cap && t + 1 < tc) {
@@ -1270,7 +1389,7 @@ __global__ void __launch_bounds__(128) Glm5NextDsaCompressAndSnapBatchBf16Kernel
         for (int bi = 0; bi < n_saved_blocks; ++bi) {
           const int sb = (saved_tail_block + bi < max_blocks) ? (saved_tail_block + bi) : (max_blocks - 1);
           uint16_t* row_dst = reinterpret_cast<uint16_t*>(dst_p + static_cast<size_t>(bi) * aligned_pool_row_bytes);
-          row_dst[d] = kpool_bf16_bxd[static_cast<size_t>(sb) * static_cast<size_t>(dim) + static_cast<size_t>(d)];
+          row_dst[d] = Glm5NextResolveKpool(kpool_bf16_bxd, kpool_segs, page_ids, sb, kpool, dim, blk_shift)[d];
         }
       }
     }
@@ -1343,7 +1462,9 @@ __global__ void __launch_bounds__(256) Glm5NextRestoreVerifyKernel(
 __global__ void __launch_bounds__(256) Glm5NextDsaScoreBlocksBf16Kernel(
     const float* __restrict__ q_idx_hxd, const float* __restrict__ weights_proj_h,
     const uint16_t* __restrict__ k_pool_bf16_bxd, const float* __restrict__ tail_override_f32_d,
-    int tail_block_idx, int n_blocks, int n_heads, int dim, float* __restrict__ out_scores_b) {
+    int tail_block_idx, int n_blocks, int n_heads, int dim, float* __restrict__ out_scores_b,
+    uint16_t* const* __restrict__ kpool_segs = nullptr, const int32_t* __restrict__ page_ids = nullptr,
+    int kpool = 4, int blk_shift = 0) {
   const int b = static_cast<int>(blockIdx.x);
   if (b >= n_blocks || dim <= 0 || dim > kMlaMaxHeadDim) return;
 
@@ -1351,7 +1472,7 @@ __global__ void __launch_bounds__(256) Glm5NextDsaScoreBlocksBf16Kernel(
   const int lane = tid & 31;
   const int warp = tid >> 5;
   const bool use_override = (tail_override_f32_d != nullptr && b == tail_block_idx);
-  const uint16_t* kb = k_pool_bf16_bxd + static_cast<size_t>(b) * static_cast<size_t>(dim);
+  const uint16_t* kb = Glm5NextResolveKpool(k_pool_bf16_bxd, kpool_segs, page_ids, b, kpool, dim, blk_shift);
   const float inv_sqrt_d = rsqrtf(static_cast<float>(dim));
   const float inv_sqrt_h = rsqrtf(static_cast<float>(n_heads));
 
@@ -1586,7 +1707,9 @@ __global__ void __launch_bounds__(128) Glm5NextDsaUpdateKpoolBatchKernel(
     const float* __restrict__ new_k_txd, const float* __restrict__ new_gate_txd,
     const float* __restrict__ ape_pxd, int pos0, int T, int kpool, int dim,
     float* __restrict__ tail_k_pxd, float* __restrict__ tail_gate_pxd,
-    uint16_t* __restrict__ kpool_bf16_bxd) {
+    uint16_t* __restrict__ kpool_bf16_bxd,
+    uint16_t* const* __restrict__ kpool_segs = nullptr, const int32_t* __restrict__ page_ids = nullptr,
+    int blk_shift = 0) {
   if (T <= 0 || dim <= 0 || kpool <= 0 || kpool > kDsaMaxKpool) return;
   const int first_blk = pos0 / kpool;
   const int last_pos = pos0 + T - 1;
@@ -1598,7 +1721,7 @@ __global__ void __launch_bounds__(128) Glm5NextDsaUpdateKpoolBatchKernel(
   const int blk_start = blk * kpool;
   const int blk_end = ((blk_start + kpool) <= (pos0 + T)) ? (blk_start + kpool) : (pos0 + T);
   const int count = blk_end - blk_start;
-  uint16_t* dst = kpool_bf16_bxd + static_cast<size_t>(blk) * static_cast<size_t>(dim);
+  uint16_t* dst = Glm5NextResolveKpoolMut(kpool_bf16_bxd, kpool_segs, page_ids, blk, kpool, dim, blk_shift);
 
   for (int d = tid; d < dim; d += 128) {
     float max_l = -1e30f;
@@ -1715,7 +1838,9 @@ __global__ void __launch_bounds__(128) Glm5NextMlaAbsorbQBatchF16Kernel(
 __global__ void __launch_bounds__(256) Glm5NextMlaPrefillCausalLatentKernel(
     const float* __restrict__ qabs_txnhxr, const uint8_t* __restrict__ c_kv_fp8,
     const float* __restrict__ c_kv_scales, int pos0, int T, int n_heads, int qk_dim, int kv_lora_rank,
-    float* __restrict__ out_olat_txnhxr) {
+    float* __restrict__ out_olat_txnhxr,
+    uint8_t* const* __restrict__ fp8_segs = nullptr, float* const* __restrict__ sc_segs = nullptr,
+    const int32_t* __restrict__ page_ids = nullptr, int pos_shift = 0) {
   const int h = static_cast<int>(blockIdx.x);
   const int t = static_cast<int>(blockIdx.y);
   if (h >= n_heads || t >= T || kv_lora_rank <= 0 || kv_lora_rank > kMlaMaxLoraRank) return;
@@ -1747,16 +1872,16 @@ __global__ void __launch_bounds__(256) Glm5NextMlaPrefillCausalLatentKernel(
 
   float ol0 = 0.0f, ol1 = 0.0f;
   for (int tok = 0; tok < seq_len; ++tok) {
-    const size_t base = static_cast<size_t>(tok) * static_cast<size_t>(kv_lora_rank);
-    const float sc = c_kv_scales[tok];
+    const float sc = *Glm5NextResolveKvScale(c_kv_scales, sc_segs, page_ids, pos_shift, tok);
+    const uint8_t* row_fp8 = Glm5NextResolveKvFp8(c_kv_fp8, fp8_segs, page_ids, pos_shift, tok, kv_lora_rank);
     float cv0 = 0.0f, cv1 = 0.0f;
     float dot = 0.0f;
     if (has0) {
-      cv0 = DevE4m3FnToF32(c_kv_fp8[base + tid]) * sc;
+      cv0 = DevE4m3FnToF32(row_fp8[tid]) * sc;
       dot = fmaf(qa0, cv0, dot);
     }
     if (has1) {
-      cv1 = DevE4m3FnToF32(c_kv_fp8[base + tid + 256]) * sc;
+      cv1 = DevE4m3FnToF32(row_fp8[tid + 256]) * sc;
       dot = fmaf(qa1, cv1, dot);
     }
     dot = MlaWarpReduceSumF(dot);
@@ -1793,7 +1918,9 @@ __global__ void __launch_bounds__(256) Glm5NextMlaPrefillCausalLatentKernel(
 __global__ void __launch_bounds__(256) Glm5NextMlaSparseLatentOneKernel(
     const float* __restrict__ qabs_nhxr, const uint8_t* __restrict__ c_kv_fp8,
     const float* __restrict__ c_kv_scales, const int* __restrict__ selected_indices, const int* __restrict__ d_n_sel,
-    int n_heads, int qk_dim, int kv_lora_rank, float* __restrict__ out_olat_nhxr) {
+    int n_heads, int qk_dim, int kv_lora_rank, float* __restrict__ out_olat_nhxr,
+    uint8_t* const* __restrict__ fp8_segs = nullptr, float* const* __restrict__ sc_segs = nullptr,
+    const int32_t* __restrict__ page_ids = nullptr, int pos_shift = 0) {
   const int h = static_cast<int>(blockIdx.x);
   const int n_sel = *d_n_sel;
   if (h >= n_heads || n_sel <= 0 || kv_lora_rank <= 0 || kv_lora_rank > kMlaMaxLoraRank) return;
@@ -1824,16 +1951,16 @@ __global__ void __launch_bounds__(256) Glm5NextMlaSparseLatentOneKernel(
   float ol0 = 0.0f, ol1 = 0.0f;
   for (int s = 0; s < n_sel; ++s) {
     const int tok = selected_indices[s];
-    const size_t base = static_cast<size_t>(tok) * static_cast<size_t>(kv_lora_rank);
-    const float sc = c_kv_scales[tok];
+    const float sc = *Glm5NextResolveKvScale(c_kv_scales, sc_segs, page_ids, pos_shift, tok);
+    const uint8_t* row_fp8 = Glm5NextResolveKvFp8(c_kv_fp8, fp8_segs, page_ids, pos_shift, tok, kv_lora_rank);
     float cv0 = 0.0f, cv1 = 0.0f;
     float dot = 0.0f;
     if (has0) {
-      cv0 = DevE4m3FnToF32(c_kv_fp8[base + tid]) * sc;
+      cv0 = DevE4m3FnToF32(row_fp8[tid]) * sc;
       dot = fmaf(qa0, cv0, dot);
     }
     if (has1) {
-      cv1 = DevE4m3FnToF32(c_kv_fp8[base + tid + 256]) * sc;
+      cv1 = DevE4m3FnToF32(row_fp8[tid + 256]) * sc;
       dot = fmaf(qa1, cv1, dot);
     }
     dot = MlaWarpReduceSumF(dot);
@@ -2128,7 +2255,9 @@ __global__ void __launch_bounds__(128) Glm5NextMlaUnabsorbVWmmaKernel(
 __global__ void __launch_bounds__(256) Glm5NextMlaFlashCausalWmmaKernel(
     const float* __restrict__ qabs_txnhxr, const uint8_t* __restrict__ c_kv_fp8,
     const float* __restrict__ c_kv_scales, int pos0, int T, int n_heads, int qk_dim,
-    float* __restrict__ out_olat_txnhxr) {
+    float* __restrict__ out_olat_txnhxr,
+    uint8_t* const* __restrict__ fp8_segs = nullptr, float* const* __restrict__ sc_segs = nullptr,
+    const int32_t* __restrict__ page_ids = nullptr, int pos_shift = 0) {
 #if defined(__HIP_DEVICE_COMPILE__)
   using Bf16x16 = short __attribute__((ext_vector_type(16)));
   using F32x8 = float __attribute__((ext_vector_type(8)));
@@ -2196,9 +2325,9 @@ __global__ void __launch_bounds__(256) Glm5NextMlaFlashCausalWmmaKernel(
       uint4* dst4 = reinterpret_cast<uint4*>(&s_kv[c * kStride + r]);
       if (c < nk) {
         const int tok = k0 + c;
-        const float sc = c_kv_scales[tok];
+        const float sc = *Glm5NextResolveKvScale(c_kv_scales, sc_segs, page_ids, pos_shift, tok);
         const uint2 raw = *reinterpret_cast<const uint2*>(
-            c_kv_fp8 + static_cast<size_t>(tok) * static_cast<size_t>(R) + static_cast<size_t>(r));
+            Glm5NextResolveKvFp8(c_kv_fp8, fp8_segs, page_ids, pos_shift, tok, R) + static_cast<size_t>(r));
         const uint32_t lo = raw.x, hi = raw.y;
         const uint32_t p0 = static_cast<uint32_t>(DsaF32ToBf16(DevE4m3FnToF32(lo & 0xFFu) * sc)) |
                             (static_cast<uint32_t>(DsaF32ToBf16(DevE4m3FnToF32((lo >> 8) & 0xFFu) * sc)) << 16);
@@ -2340,7 +2469,9 @@ template <int BQ = 8>
 __global__ void __launch_bounds__(256) Glm5NextDsaScoreBlocksWmmaBf16BatchedKernel(
     const float* __restrict__ q_idx_qxhxd, const float* __restrict__ weights_qxh,
     const uint16_t* __restrict__ k_pool_bf16_bxd, int qb, int pos0, int kpool,
-    int max_n_blocks, size_t score_stride, float* __restrict__ out_scores_qxb) {
+    int max_n_blocks, size_t score_stride, float* __restrict__ out_scores_qxb,
+    uint16_t* const* __restrict__ kpool_segs = nullptr, const int32_t* __restrict__ page_ids = nullptr,
+    int blk_shift = 0) {
 #if defined(__HIP_DEVICE_COMPILE__)
   static_assert(BQ >= 1 && BQ <= 16);
   using Bf16x16 = short __attribute__((ext_vector_type(16)));
@@ -2384,8 +2515,8 @@ __global__ void __launch_bounds__(256) Glm5NextDsaScoreBlocksWmmaBf16BatchedKern
     const int d8 = (i & 15) << 3;
     const int bg = b0 + lb;
     if (bg < max_blocks_grp) {
-      *reinterpret_cast<uint4*>(&s_buf.k[lb * kStride + d8]) =
-          *reinterpret_cast<const uint4*>(k_pool_bf16_bxd + static_cast<size_t>(bg) * static_cast<size_t>(D) + d8);
+      *reinterpret_cast<uint4*>(&s_buf.k[lb * kStride + d8]) = *reinterpret_cast<const uint4*>(
+          Glm5NextResolveKpool(k_pool_bf16_bxd, kpool_segs, page_ids, bg, kpool, D, blk_shift) + d8);
     } else {
       *reinterpret_cast<uint4*>(&s_buf.k[lb * kStride + d8]) = make_uint4(0u, 0u, 0u, 0u);
     }
@@ -2460,7 +2591,9 @@ __global__ void __launch_bounds__(256) Glm5NextDsaScoreBlocksBatchBf16Kernel(
     const float* __restrict__ q_idx_qxhxd, const float* __restrict__ weights_qxh,
     const uint16_t* __restrict__ k_pool_bf16_bxd, int qb, int pos0, int kpool,
     int max_n_blocks, size_t score_stride, int index_n_heads, int index_head_dim,
-    float* __restrict__ out_scores_qxb, const int* __restrict__ pos0_dev = nullptr) {
+    float* __restrict__ out_scores_qxb, const int* __restrict__ pos0_dev = nullptr,
+    uint16_t* const* __restrict__ kpool_segs = nullptr, const int32_t* __restrict__ page_ids = nullptr,
+    int blk_shift = 0) {
   const int p0 = pos0_dev ? *pos0_dev : pos0;
   const int n_blks = pos0_dev ? ((p0 + qb + kpool - 1) / kpool) : max_n_blocks;
   if (qb <= 0 || index_head_dim <= 0 || index_head_dim > kMlaMaxHeadDim) return;
@@ -2476,7 +2609,8 @@ __global__ void __launch_bounds__(256) Glm5NextDsaScoreBlocksBatchBf16Kernel(
   const size_t q_stride = static_cast<size_t>(index_n_heads) * static_cast<size_t>(index_head_dim);
 
   for (int b = static_cast<int>(blockIdx.x); b < n_blks; b += static_cast<int>(gridDim.x)) {
-    const uint16_t* kp = k_pool_bf16_bxd + static_cast<size_t>(b) * static_cast<size_t>(index_head_dim);
+    const uint16_t* kp =
+        Glm5NextResolveKpool(k_pool_bf16_bxd, kpool_segs, page_ids, b, kpool, index_head_dim, blk_shift);
     for (int d = tid; d < index_head_dim; d += 256) s_k[d] = DsaBf16ToF32(kp[d]);
     __syncthreads();
 
@@ -2624,7 +2758,9 @@ __global__ void __launch_bounds__(256) Glm5NextDsaTopKSelectBatchKernel(
 __global__ void __launch_bounds__(256) Glm5NextMlaFlashSparseWmmaKernel(
     const float* __restrict__ qabs_qxnhxr, const uint8_t* __restrict__ c_kv_fp8,
     const float* __restrict__ c_kv_scales, const int* __restrict__ sel_qxtk, const int* __restrict__ n_sel_q,
-    int qb, int n_heads, int qk_dim, int sel_stride, float* __restrict__ out_olat_qxnhxr) {
+    int qb, int n_heads, int qk_dim, int sel_stride, float* __restrict__ out_olat_qxnhxr,
+    uint8_t* const* __restrict__ fp8_segs = nullptr, float* const* __restrict__ sc_segs = nullptr,
+    const int32_t* __restrict__ page_ids = nullptr, int pos_shift = 0) {
 #if defined(__HIP_DEVICE_COMPILE__)
   using Bf16x16 = short __attribute__((ext_vector_type(16)));
   using F32x8 = float __attribute__((ext_vector_type(8)));
@@ -2691,9 +2827,9 @@ __global__ void __launch_bounds__(256) Glm5NextMlaFlashSparseWmmaKernel(
       uint4* dst4 = reinterpret_cast<uint4*>(&s_kv[c * kStride + r]);
       if (c < nk) {
         const int tok = s_tok[c];
-        const float sc = c_kv_scales[tok];
+        const float sc = *Glm5NextResolveKvScale(c_kv_scales, sc_segs, page_ids, pos_shift, tok);
         const uint2 raw = *reinterpret_cast<const uint2*>(
-            c_kv_fp8 + static_cast<size_t>(tok) * static_cast<size_t>(R) + static_cast<size_t>(r));
+            Glm5NextResolveKvFp8(c_kv_fp8, fp8_segs, page_ids, pos_shift, tok, R) + static_cast<size_t>(r));
         const uint32_t lo = raw.x, hi = raw.y;
         const uint32_t p0 = static_cast<uint32_t>(DsaF32ToBf16(DevE4m3FnToF32(lo & 0xFFu) * sc)) |
                             (static_cast<uint32_t>(DsaF32ToBf16(DevE4m3FnToF32((lo >> 8) & 0xFFu) * sc)) << 16);
@@ -3125,14 +3261,18 @@ __global__ void __launch_bounds__(256) Glm5NextDsaSelectPools4Kernel(
   }
 }
 
-__global__ void __launch_bounds__(256) Glm5NextMlaExpandKvKernel(const uint8_t* kv, const float* scale, int n, uint16_t* expanded) {
+__global__ void __launch_bounds__(256) Glm5NextMlaExpandKvKernel(
+    const uint8_t* kv, const float* scale, int n, uint16_t* expanded,
+    uint8_t* const* __restrict__ fp8_segs = nullptr, float* const* __restrict__ sc_segs = nullptr,
+    const int32_t* __restrict__ page_ids = nullptr, int pos_shift = 0) {
   const int t = blockIdx.x;
   if (t >= n) return;
-  const int i = t * 512 + 2 * threadIdx.x;
-  const float s = scale[t];
-  const uchar2 v = *reinterpret_cast<const uchar2*>(kv + i);
-  *reinterpret_cast<ushort2*>(expanded + i) = make_ushort2(DsaF32ToBf16(DevE4m3FnToF32(v.x) * s),
-                                                         DsaF32ToBf16(DevE4m3FnToF32(v.y) * s));
+  const int col = 2 * static_cast<int>(threadIdx.x);
+  const float s = *Glm5NextResolveKvScale(scale, sc_segs, page_ids, pos_shift, t);
+  const uchar2 v =
+      *reinterpret_cast<const uchar2*>(Glm5NextResolveKvFp8(kv, fp8_segs, page_ids, pos_shift, t, 512) + col);
+  *reinterpret_cast<ushort2*>(expanded + static_cast<size_t>(t) * 512u + static_cast<size_t>(col)) =
+      make_ushort2(DsaF32ToBf16(DevE4m3FnToF32(v.x) * s), DsaF32ToBf16(DevE4m3FnToF32(v.y) * s));
 }
 
 template <bool F16_OUT, bool FAST_Q2 = false, bool EXPANDED = false>
@@ -3140,7 +3280,9 @@ __device__ __forceinline__ void Glm5NextMlaFlash64HeadWmmaBody(
     const uint16_t* __restrict__ qabs_bf16_qx64x512, const uint8_t* __restrict__ c_kv_fp8,
     const float* __restrict__ c_kv_scales, const int* __restrict__ sel_qxk, const int* __restrict__ n_sel_q,
     int pos0, int qb, int sel_stride, int qk_dim, void* __restrict__ out_olat_v,
-    const uint16_t* __restrict__ expanded = nullptr) {
+    const uint16_t* __restrict__ expanded = nullptr,
+    uint8_t* const* __restrict__ fp8_segs = nullptr, float* const* __restrict__ sc_segs = nullptr,
+    const int32_t* __restrict__ page_ids = nullptr, int pos_shift = 0) {
 #if defined(__HIP_DEVICE_COMPILE__)
   using Bf16x16 = short __attribute__((ext_vector_type(16)));
   using F32x8 = float __attribute__((ext_vector_type(8)));
@@ -3262,9 +3404,9 @@ __device__ __forceinline__ void Glm5NextMlaFlash64HeadWmmaBody(
         uint4* dst4 = reinterpret_cast<uint4*>(&s_shared.qk.kv[c * kStride + r]);
         if (c < nk) {
           const int tok = sel_q ? sel_q[k0 + c] : (k0 + c);
-          const float sc = c_kv_scales[tok];
+          const float sc = *Glm5NextResolveKvScale(c_kv_scales, sc_segs, page_ids, pos_shift, tok);
           const uint2 raw = *reinterpret_cast<const uint2*>(
-              c_kv_fp8 + static_cast<size_t>(tok) * static_cast<size_t>(R) + static_cast<size_t>(r));
+              Glm5NextResolveKvFp8(c_kv_fp8, fp8_segs, page_ids, pos_shift, tok, R) + static_cast<size_t>(r));
           const uint32_t lo = raw.x, hi = raw.y;
           const uint32_t p0 = static_cast<uint32_t>(DsaF32ToBf16(s_fp8_lut[lo & 0xFFu] * sc)) |
                               (static_cast<uint32_t>(DsaF32ToBf16(s_fp8_lut[(lo >> 8) & 0xFFu] * sc)) << 16);
@@ -3571,6 +3713,10 @@ __global__ void __launch_bounds__(512) Glm5NextMlaFlash64HeadSplitKWmmaKernel(
   const int n_keys = args.n_sel_dev[q] ? *args.n_sel_dev[q] : args.fixed_n_sel[q];
   const uint8_t* c_kv_fp8 = args.kv_fp8[q];
   const float* c_kv_scales = args.kv_scale[q];
+  uint8_t* const* fp8_segs = args.kv_fp8_segs[q];
+  float* const* sc_segs = args.kv_scale_segs[q];
+  const int32_t* page_ids = args.page_ids[q];
+  const int pos_shift = args.pos_shift[q];
   const int* sel_q = args.sel[q];
 
   const int tid = static_cast<int>(threadIdx.x);
@@ -3645,9 +3791,9 @@ __global__ void __launch_bounds__(512) Glm5NextMlaFlash64HeadSplitKWmmaKernel(
       uint4* dst4 = reinterpret_cast<uint4*>(&s_shared.qk.kv[c * kStride + r]);
       if (c < nk) {
         const int tok = sel_q ? sel_q[k0 + c] : (k0 + c);
-        const float sc = c_kv_scales[tok];
+        const float sc = *Glm5NextResolveKvScale(c_kv_scales, sc_segs, page_ids, pos_shift, tok);
         const uint2 raw = *reinterpret_cast<const uint2*>(
-            c_kv_fp8 + static_cast<size_t>(tok) * static_cast<size_t>(R) + static_cast<size_t>(r));
+            Glm5NextResolveKvFp8(c_kv_fp8, fp8_segs, page_ids, pos_shift, tok, R) + static_cast<size_t>(r));
         const uint32_t lo = raw.x, hi = raw.y;
         const uint32_t p0 = static_cast<uint32_t>(DsaF32ToBf16(s_fp8_lut[lo & 0xFFu] * sc)) |
                             (static_cast<uint32_t>(DsaF32ToBf16(s_fp8_lut[(lo >> 8) & 0xFFu] * sc)) << 16);
@@ -3965,9 +4111,12 @@ __global__ void __launch_bounds__(512) Glm5NextMlaFlashExpandedKernel(
 __global__ void __launch_bounds__(512) Glm5NextMlaFlash64HeadWmmaKernel(
     const uint16_t* __restrict__ qabs_bf16_qx64x512, const uint8_t* __restrict__ c_kv_fp8,
     const float* __restrict__ c_kv_scales, const int* __restrict__ sel_qxk, const int* __restrict__ n_sel_q,
-    int pos0, int qb, int sel_stride, int qk_dim, float* __restrict__ out_olat_qx64x512) {
+    int pos0, int qb, int sel_stride, int qk_dim, float* __restrict__ out_olat_qx64x512,
+    uint8_t* const* __restrict__ fp8_segs = nullptr, float* const* __restrict__ sc_segs = nullptr,
+    const int32_t* __restrict__ page_ids = nullptr, int pos_shift = 0) {
   Glm5NextMlaFlash64HeadWmmaBody<false, false>(qabs_bf16_qx64x512, c_kv_fp8, c_kv_scales, sel_qxk, n_sel_q, pos0, qb,
-                                               sel_stride, qk_dim, out_olat_qx64x512);
+                                               sel_stride, qk_dim, out_olat_qx64x512, nullptr, fp8_segs, sc_segs,
+                                               page_ids, pos_shift);
 }
 
 // 64-Head Shared-KV FlashMLA Wave32 BF16 WMMA (FP16 output, exact wk=0..1 reduction for CRUCIBLE_EXACT=1!).
@@ -3975,9 +4124,12 @@ __global__ void __launch_bounds__(512) Glm5NextMlaFlash64HeadWmmaKernel(
 __global__ void __launch_bounds__(512) Glm5NextMlaFlash64HeadWmmaF16Kernel(
     const uint16_t* __restrict__ qabs_bf16_qx64x512, const uint8_t* __restrict__ c_kv_fp8,
     const float* __restrict__ c_kv_scales, const int* __restrict__ sel_qxk, const int* __restrict__ n_sel_q,
-    int pos0, int qb, int sel_stride, int qk_dim, __half* __restrict__ out_olat_f16_qx64x512) {
+    int pos0, int qb, int sel_stride, int qk_dim, __half* __restrict__ out_olat_f16_qx64x512,
+    uint8_t* const* __restrict__ fp8_segs = nullptr, float* const* __restrict__ sc_segs = nullptr,
+    const int32_t* __restrict__ page_ids = nullptr, int pos_shift = 0) {
   Glm5NextMlaFlash64HeadWmmaBody<true, false>(qabs_bf16_qx64x512, c_kv_fp8, c_kv_scales, sel_qxk, n_sel_q, pos0, qb,
-                                              sel_stride, qk_dim, out_olat_f16_qx64x512);
+                                              sel_stride, qk_dim, out_olat_f16_qx64x512, nullptr, fp8_segs, sc_segs,
+                                              page_ids, pos_shift);
 }
 
 // 64-Head Shared-KV FlashMLA Wave32 BF16 WMMA (FP16 output + register-cached Q; sparse DSA default mode, off under CRUCIBLE_EXACT=1!).
@@ -3985,9 +4137,12 @@ __global__ void __launch_bounds__(512) Glm5NextMlaFlash64HeadWmmaF16Kernel(
 __global__ void __launch_bounds__(512) Glm5NextMlaFlash64HeadWmmaF16FastKernel(
     const uint16_t* __restrict__ qabs_bf16_qx64x512, const uint8_t* __restrict__ c_kv_fp8,
     const float* __restrict__ c_kv_scales, const int* __restrict__ sel_qxk, const int* __restrict__ n_sel_q,
-    int pos0, int qb, int sel_stride, int qk_dim, __half* __restrict__ out_olat_f16_qx64x512) {
+    int pos0, int qb, int sel_stride, int qk_dim, __half* __restrict__ out_olat_f16_qx64x512,
+    uint8_t* const* __restrict__ fp8_segs = nullptr, float* const* __restrict__ sc_segs = nullptr,
+    const int32_t* __restrict__ page_ids = nullptr, int pos_shift = 0) {
   Glm5NextMlaFlash64HeadWmmaBody<true, true>(qabs_bf16_qx64x512, c_kv_fp8, c_kv_scales, sel_qxk, n_sel_q, pos0, qb,
-                                             sel_stride, qk_dim, out_olat_f16_qx64x512);
+                                             sel_stride, qk_dim, out_olat_f16_qx64x512, nullptr, fp8_segs, sc_segs,
+                                             page_ids, pos_shift);
 }
 
 // BQ=2 Causal Shared-KV 64-Head FlashMLA Wave32 BF16 WMMA (block=1024 = 32 waves: waves 0..15 own q0, 16..31 own q1!).
@@ -3997,7 +4152,9 @@ __global__ void __launch_bounds__(512) Glm5NextMlaFlash64HeadWmmaF16FastKernel(
 __global__ void __launch_bounds__(1024) Glm5NextMlaFlash64HeadWmmaF16FastBq2Kernel(
     const uint16_t* __restrict__ qabs_bf16_qx64x512, const uint8_t* __restrict__ c_kv_fp8,
     const float* __restrict__ c_kv_scales, int pos0, int qb, int qk_dim,
-    __half* __restrict__ out_olat_f16_qx64x512) {
+    __half* __restrict__ out_olat_f16_qx64x512,
+    uint8_t* const* __restrict__ fp8_segs = nullptr, float* const* __restrict__ sc_segs = nullptr,
+    const int32_t* __restrict__ page_ids = nullptr, int pos_shift = 0) {
 #if defined(__HIP_DEVICE_COMPILE__)
   using Bf16x16 = short __attribute__((ext_vector_type(16)));
   using F32x8 = float __attribute__((ext_vector_type(8)));
@@ -4088,9 +4245,9 @@ __global__ void __launch_bounds__(1024) Glm5NextMlaFlash64HeadWmmaF16FastBq2Kern
       uint4* dst4 = reinterpret_cast<uint4*>(&s_shared.qk.kv[c * kStride + r]);
       if (c < nk_load) {
         const int tok = k0 + c;
-        const float sc = c_kv_scales[tok];
+        const float sc = *Glm5NextResolveKvScale(c_kv_scales, sc_segs, page_ids, pos_shift, tok);
         const uint2 raw = *reinterpret_cast<const uint2*>(
-            c_kv_fp8 + static_cast<size_t>(tok) * static_cast<size_t>(R) + static_cast<size_t>(r));
+            Glm5NextResolveKvFp8(c_kv_fp8, fp8_segs, page_ids, pos_shift, tok, R) + static_cast<size_t>(r));
         const uint32_t lo = raw.x, hi = raw.y;
         const uint32_t p0 = static_cast<uint32_t>(DsaF32ToBf16(s_fp8_lut[lo & 0xFFu] * sc)) |
                             (static_cast<uint32_t>(DsaF32ToBf16(s_fp8_lut[(lo >> 8) & 0xFFu] * sc)) << 16);
@@ -4327,6 +4484,170 @@ __global__ void __launch_bounds__(1024) Glm5NextMlaFlash64HeadWmmaF16FastBq2Kern
     }
   }
 #endif
+}
+
+// Copies `row_count` (1..64) token rows from `(src_pid, src_slot)` to `(dst_pid, dst_slot)` across all MLA + optional
+// MTP layers, including DSA `idx_kpool_bf16` blocks covering `[src_slot..src_slot+row_count)`.
+// Used for active-page relocation during tail contraction, COW copies, and overflow promotion.
+// Grid: (num_mla + (include_mtp ? num_mtp : 0)), Block: 256. Zero udiv, SCRATCH=0.
+__global__ void __launch_bounds__(256) Glm5NextCopyKvPageRowsKernel(
+    const Glm5NextKvSegTables* __restrict__ tables, int num_mla, int num_mtp, bool has_mtp_kpool,
+    int kv_lora_rank, int index_head_dim, int kpool,
+    int32_t dst_pid, int dst_slot, int32_t src_pid, int src_slot, int row_count, bool include_mtp) {
+  const int layer = static_cast<int>(blockIdx.x);
+  const int total_layers = num_mla + (include_mtp ? num_mtp : 0);
+  if (layer >= total_layers || row_count <= 0 || dst_slot < 0 || src_slot < 0 ||
+      dst_slot + row_count > static_cast<int>(kGlm5NextKvPageTokens) ||
+      src_slot + row_count > static_cast<int>(kGlm5NextKvPageTokens)) {
+    return;
+  }
+  const int tid = static_cast<int>(threadIdx.x);
+
+  const uint32_t spid = static_cast<uint32_t>(src_pid);
+  const uint32_t dpid = static_cast<uint32_t>(dst_pid);
+  const uint32_t s_seg = spid >> kGlm5NextKvSegShift;
+  const uint32_t s_loc = spid & kGlm5NextKvSegMask;
+  const uint32_t d_seg = dpid >> kGlm5NextKvSegShift;
+  const uint32_t d_loc = dpid & kGlm5NextKvSegMask;
+
+  const size_t s_tok0 = (static_cast<size_t>(s_loc) << kGlm5NextKvPageShift) + static_cast<size_t>(src_slot);
+  const size_t d_tok0 = (static_cast<size_t>(d_loc) << kGlm5NextKvPageShift) + static_cast<size_t>(dst_slot);
+  const uint32_t kp_shift = (kpool > 0) ? static_cast<uint32_t>(__ffs(kpool) - 1) : 0u;
+  const uint32_t bpp_shift = kGlm5NextKvPageShift - kp_shift;
+  const int bpp = (kpool > 0) ? (1 << bpp_shift) : 0;
+  int first_s_blk = 0;
+  int first_d_blk = 0;
+  int blk_count = 0;
+  if (kpool > 0) {
+    if (layer < num_mla) {
+      first_s_blk = src_slot >> kp_shift;
+      first_d_blk = dst_slot >> kp_shift;
+      blk_count = ((src_slot + row_count - 1) >> kp_shift) - first_s_blk + 1;
+    } else if (has_mtp_kpool) {
+      // Unshared MTP kpool uses blk_shift = 1: shifted slot 0 maps to local block 0, slots [1..row_count-1]
+      // map to local blocks [1..min(bpp-1, 1 + ((row_count - 2) >> kp_shift))].
+      first_s_blk = (src_slot == 0) ? 0 : (((src_slot - 1) >> kp_shift) + 1);
+      first_d_blk = (dst_slot == 0) ? 0 : (((dst_slot - 1) >> kp_shift) + 1);
+      const int last_slot = src_slot + row_count - 1;
+      int last_s_blk = (last_slot == 0) ? 0 : (((last_slot - 1) >> kp_shift) + 1);
+      if (last_s_blk >= bpp) last_s_blk = bpp - 1;
+      blk_count = (last_s_blk >= first_s_blk) ? (last_s_blk - first_s_blk + 1) : 0;
+      if (first_d_blk + blk_count > bpp) blk_count = (bpp > first_d_blk) ? (bpp - first_d_blk) : 0;
+    }
+  }
+  const size_t s_blk0 = (static_cast<size_t>(s_loc) << bpp_shift) + static_cast<size_t>(first_s_blk);
+  const size_t d_blk0 = (static_cast<size_t>(d_loc) << bpp_shift) + static_cast<size_t>(first_d_blk);
+
+  const uint8_t* src_fp8 = nullptr;
+  uint8_t* dst_fp8 = nullptr;
+  const float* src_sc = nullptr;
+  float* dst_sc = nullptr;
+  const uint16_t* src_kp = nullptr;
+  uint16_t* dst_kp = nullptr;
+  if (layer < num_mla) {
+    src_fp8 = tables->mla_fp8[layer][s_seg] + s_tok0 * static_cast<size_t>(kv_lora_rank);
+    dst_fp8 = tables->mla_fp8[layer][d_seg] + d_tok0 * static_cast<size_t>(kv_lora_rank);
+    src_sc = tables->mla_scale[layer][s_seg] + s_tok0;
+    dst_sc = tables->mla_scale[layer][d_seg] + d_tok0;
+    if (kpool > 0 && tables->mla_kpool[layer][s_seg] && tables->mla_kpool[layer][d_seg]) {
+      src_kp = tables->mla_kpool[layer][s_seg] + s_blk0 * static_cast<size_t>(index_head_dim);
+      dst_kp = tables->mla_kpool[layer][d_seg] + d_blk0 * static_cast<size_t>(index_head_dim);
+    }
+  } else {
+    const int m = layer - num_mla;
+    src_fp8 = tables->mtp_fp8[m][s_seg] + s_tok0 * static_cast<size_t>(kv_lora_rank);
+    dst_fp8 = tables->mtp_fp8[m][d_seg] + d_tok0 * static_cast<size_t>(kv_lora_rank);
+    src_sc = tables->mtp_scale[m][s_seg] + s_tok0;
+    dst_sc = tables->mtp_scale[m][d_seg] + d_tok0;
+    if (has_mtp_kpool && kpool > 0 && tables->mtp_kpool[m][s_seg] && tables->mtp_kpool[m][d_seg]) {
+      src_kp = tables->mtp_kpool[m][s_seg] + s_blk0 * static_cast<size_t>(index_head_dim);
+      dst_kp = tables->mtp_kpool[m][d_seg] + d_blk0 * static_cast<size_t>(index_head_dim);
+    }
+  }
+
+  const size_t fp8_bytes = static_cast<size_t>(row_count) * static_cast<size_t>(kv_lora_rank);
+  const size_t fp8_u4 = fp8_bytes >> 4;
+  const uint4* s4 = reinterpret_cast<const uint4*>(src_fp8);
+  uint4* d4 = reinterpret_cast<uint4*>(dst_fp8);
+  for (size_t i = static_cast<size_t>(tid); i < fp8_u4; i += 256u) d4[i] = s4[i];
+  for (size_t i = (fp8_u4 << 4) + static_cast<size_t>(tid); i < fp8_bytes; i += 256u) dst_fp8[i] = src_fp8[i];
+
+  if (tid < row_count) dst_sc[tid] = src_sc[tid];
+
+  if (src_kp && dst_kp && blk_count > 0) {
+    const size_t kp_bytes = static_cast<size_t>(blk_count) * static_cast<size_t>(index_head_dim) * sizeof(uint16_t);
+    const size_t kp_u4 = kp_bytes >> 4;
+    const uint4* ks4 = reinterpret_cast<const uint4*>(src_kp);
+    uint4* kd4 = reinterpret_cast<uint4*>(dst_kp);
+    for (size_t i = static_cast<size_t>(tid); i < kp_u4; i += 256u) kd4[i] = ks4[i];
+    const uint8_t* ksb = reinterpret_cast<const uint8_t*>(src_kp);
+    uint8_t* kdb = reinterpret_cast<uint8_t*>(dst_kp);
+    for (size_t i = (kp_u4 << 4) + static_cast<size_t>(tid); i < kp_bytes; i += 256u) kdb[i] = ksb[i];
+  }
+}
+
+// Packs (load_from_flat=false) or unpacks (load_from_flat=true) one complete 64-token page between chunked GPU
+// segments and a flat staging buffer matching Glm5NextPagedKvGeometry's exact flat_*_off layout.
+// Grid: (num_mla + num_mtp), Block: 256. Zero udiv, SCRATCH=0.
+__global__ void __launch_bounds__(256) Glm5NextSerializeKvPageKernel(
+    const Glm5NextKvSegTables* __restrict__ tables, int num_mla, int num_mtp, bool has_mtp_kpool,
+    int kv_lora_rank, int index_head_dim, int kpool,
+    int32_t gpu_pid, uint8_t* __restrict__ flat_buf, bool load_from_flat) {
+  const int layer = static_cast<int>(blockIdx.x);
+  if (layer >= num_mla + num_mtp || !flat_buf) return;
+  const int tid = static_cast<int>(threadIdx.x);
+
+  const uint32_t pid = static_cast<uint32_t>(gpu_pid);
+  const uint32_t seg = pid >> kGlm5NextKvSegShift;
+  const uint32_t loc = pid & kGlm5NextKvSegMask;
+  const size_t tok0 = static_cast<size_t>(loc) << kGlm5NextKvPageShift;
+  const uint32_t kp_shift = (kpool > 0) ? static_cast<uint32_t>(__ffs(kpool) - 1) : 0u;
+  const uint32_t bpp_shift = kGlm5NextKvPageShift - kp_shift;
+  const size_t kpool_blks = (kpool > 0) ? (static_cast<size_t>(1) << bpp_shift) : 0u;
+
+  const size_t fp8_bytes = static_cast<size_t>(kGlm5NextKvPageTokens) * static_cast<size_t>(kv_lora_rank);
+  const size_t sc_bytes = static_cast<size_t>(kGlm5NextKvPageTokens) * sizeof(float);
+  const size_t kp_bytes = kpool_blks * static_cast<size_t>(index_head_dim) * sizeof(uint16_t);
+
+  const size_t off_mla_fp8 = 0u;
+  const size_t off_mla_sc = off_mla_fp8 + static_cast<size_t>(num_mla) * fp8_bytes;
+  const size_t off_mla_kp = off_mla_sc + static_cast<size_t>(num_mla) * sc_bytes;
+  const size_t off_mtp_fp8 = off_mla_kp + static_cast<size_t>(num_mla) * kp_bytes;
+  const size_t off_mtp_sc = off_mtp_fp8 + static_cast<size_t>(num_mtp) * fp8_bytes;
+  const size_t off_mtp_kp = off_mtp_sc + static_cast<size_t>(num_mtp) * sc_bytes;
+
+  auto copy_vec = [&](uint8_t* seg_p, uint8_t* flat_p, size_t nbytes) {
+    uint8_t* dst = load_from_flat ? seg_p : flat_p;
+    const uint8_t* src = load_from_flat ? flat_p : seg_p;
+    const size_t n4 = nbytes >> 4;
+    uint4* d4 = reinterpret_cast<uint4*>(dst);
+    const uint4* s4 = reinterpret_cast<const uint4*>(src);
+    for (size_t i = static_cast<size_t>(tid); i < n4; i += 256u) d4[i] = s4[i];
+    for (size_t i = (n4 << 4) + static_cast<size_t>(tid); i < nbytes; i += 256u) dst[i] = src[i];
+  };
+
+  if (layer < num_mla) {
+    uint8_t* seg_fp8 = tables->mla_fp8[layer][seg] + tok0 * static_cast<size_t>(kv_lora_rank);
+    uint8_t* seg_sc = reinterpret_cast<uint8_t*>(tables->mla_scale[layer][seg] + tok0);
+    copy_vec(seg_fp8, flat_buf + off_mla_fp8 + static_cast<size_t>(layer) * fp8_bytes, fp8_bytes);
+    copy_vec(seg_sc, flat_buf + off_mla_sc + static_cast<size_t>(layer) * sc_bytes, sc_bytes);
+    if (kp_bytes > 0 && tables->mla_kpool[layer][seg]) {
+      uint8_t* seg_kp = reinterpret_cast<uint8_t*>(tables->mla_kpool[layer][seg] +
+                                                   (static_cast<size_t>(loc) << bpp_shift) * static_cast<size_t>(index_head_dim));
+      copy_vec(seg_kp, flat_buf + off_mla_kp + static_cast<size_t>(layer) * kp_bytes, kp_bytes);
+    }
+  } else {
+    const int m = layer - num_mla;
+    uint8_t* seg_fp8 = tables->mtp_fp8[m][seg] + tok0 * static_cast<size_t>(kv_lora_rank);
+    uint8_t* seg_sc = reinterpret_cast<uint8_t*>(tables->mtp_scale[m][seg] + tok0);
+    copy_vec(seg_fp8, flat_buf + off_mtp_fp8 + static_cast<size_t>(m) * fp8_bytes, fp8_bytes);
+    copy_vec(seg_sc, flat_buf + off_mtp_sc + static_cast<size_t>(m) * sc_bytes, sc_bytes);
+    if (has_mtp_kpool && kp_bytes > 0 && tables->mtp_kpool[m][seg]) {
+      uint8_t* seg_kp = reinterpret_cast<uint8_t*>(tables->mtp_kpool[m][seg] +
+                                                   (static_cast<size_t>(loc) << bpp_shift) * static_cast<size_t>(index_head_dim));
+      copy_vec(seg_kp, flat_buf + off_mtp_kp + static_cast<size_t>(m) * kp_bytes, kp_bytes);
+    }
+  }
 }
 
 }  // namespace crucible::glm5next

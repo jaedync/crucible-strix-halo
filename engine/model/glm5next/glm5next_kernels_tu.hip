@@ -358,6 +358,17 @@ void RunGlm5NextInitDraftHeadQ2Tu(Glm5NextDeviceWeights& dw, size_t host_free, h
   InitGlm5NextDraftHeadQ2Gpu(dw, host_free, stream);
 }
 
+void RunGlm5NextCopyKvPageRowsTu(const Glm5NextUnifiedKvSlab& slab, int32_t dst_pid, int dst_slot,
+                                 int32_t src_pid, int src_slot, int row_count, bool include_mtp,
+                                 hipStream_t stream) {
+  Glm5NextCopyKvPageRowsGpu(slab, dst_pid, dst_slot, src_pid, src_slot, row_count, include_mtp, stream);
+}
+
+void RunGlm5NextSerializeKvPageTu(const Glm5NextUnifiedKvSlab& slab, int32_t gpu_pid, uint8_t* flat_dev_buf,
+                                  bool load_from_flat, hipStream_t stream) {
+  Glm5NextSerializeKvPageGpu(slab, gpu_pid, flat_dev_buf, load_from_flat, stream);
+}
+
 // Kernel-table anchor referenced by glm5next_ffi.hip so the linker retains every glm5next gfx1151 kernel
 // inside libcrucible_glm5next.so for kernel_regs.py zero-spill verification and runtime dispatch.
 const void* Glm5NextKernelTableAnchor() noexcept {
@@ -408,6 +419,8 @@ const void* Glm5NextKernelTableAnchor() noexcept {
       reinterpret_cast<const void*>(&RunGlm5NextWarmMtpFromLastHiddenTu),
       reinterpret_cast<const void*>(&RunGlm5NextRestoreVerifyStepTu),
       reinterpret_cast<const void*>(&RunGlm5NextInitDraftHeadQ2Tu),
+      reinterpret_cast<const void*>(&RunGlm5NextCopyKvPageRowsTu),
+      reinterpret_cast<const void*>(&RunGlm5NextSerializeKvPageTu),
   };
   return kTable;
 }

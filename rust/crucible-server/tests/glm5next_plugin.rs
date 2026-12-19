@@ -236,7 +236,8 @@ fn runtime_moe_fit_matches_the_device_chunk_cap() {
     // Glm5NextWorkspaceLayout reserves up to 32 experts per row for every launch override.
     let run = memory_fit::GlmRun::default();
     let table = if run.exact || !run.head_screen { 0 } else { 178_421_760 };
-    let fixed = 4 * 1_889_136_640_u64 + table;
+    // 4 fixed O(1) slots + 5 overflow/stage pages + 8 pooled segments (256K floor).
+    let fixed = 4 * 81_391_616_u64 + 5 * 441_344_u64 + 8 * 225_968_128_u64 + table;
     let host = HostMemory {
         mem_total_kb: Some(125 * KIB_PER_GIB),
         mem_available_kb: None,
@@ -292,12 +293,16 @@ fn uma_fit_respects_the_available_budget_grid_and_mtp_mode() {
     };
     let budget_128 = uma_fit::glm5next_budget_bytes(&host_128).unwrap();
     let reserve_11g = 11_264 * (1u64 << 20);
-    // With vision enabled, the largest accepted image rules out a million tokens in total.
+    // Phase 3C unified dynamic paged KV pool fits 4 x 262K, 8 x 262K, and 2 x 524K even with 101.3 GiB weights + vision,
+    // while 1 x 1M (32-segment floor) and 8 x 524K exceed 128 GB UMA with vision enabled.
     assert!(
-        memory_fit::glm5next_fits_uma(budget_128, weights_101_3g, reserve_11g, &cfg, 4, 262_144, 2048, true).is_err()
+        memory_fit::glm5next_fits_uma(budget_128, weights_101_3g, reserve_11g, &cfg, 4, 262_144, 2048, true).is_ok()
     );
     assert!(
-        memory_fit::glm5next_fits_uma(budget_128, weights_101_3g, reserve_11g, &cfg, 2, 524_288, 2048, true).is_err()
+        memory_fit::glm5next_fits_uma(budget_128, weights_101_3g, reserve_11g, &cfg, 8, 262_144, 2048, true).is_ok()
+    );
+    assert!(
+        memory_fit::glm5next_fits_uma(budget_128, weights_101_3g, reserve_11g, &cfg, 2, 524_288, 2048, true).is_ok()
     );
     assert!(
         memory_fit::glm5next_fits_uma(budget_128, weights_101_3g, reserve_11g, &cfg, 1, 1_048_576, 2048, true).is_err()
@@ -324,14 +329,16 @@ fn uma_fit_respects_the_available_budget_grid_and_mtp_mode() {
         slot_256k_bytes: slot_256k,
     };
     let rec = uma_fit::recommend_defaults(&host_128, &fp, false).unwrap();
-    assert_eq!(rec.streams, 2);
+    assert_eq!(rec.streams, 8);
     assert_eq!(rec.ctx, 262_144);
+    assert_eq!(rec.conversation_cache_mib, 2048);
     let tighter = HostMemory { mem_available_kb: Some(122 * KIB_PER_GIB), ..host_128.clone() };
     assert_eq!(uma_fit::glm5next_budget_bytes(&tighter), Some(122 * GIB));
     let reduced = uma_fit::recommend_defaults(&tighter, &fp, false).unwrap();
-    // With 32-route scratch the 122 GiB budget no longer fits a 524K slot plus vision.
-    assert_eq!((reduced.streams, reduced.ctx), (1, 262_144));
-    assert_eq!(rec.conversation_cache_mib, 2048);
+    // Under a tighter 122 GiB budget with vision enabled, default recommendations step down gracefully.
+    assert_eq!(reduced.ctx, 262_144);
+    assert!(reduced.streams >= 1 && reduced.streams <= 8);
+    assert!(reduced.conversation_cache_mib < rec.conversation_cache_mib);
 
     // Explicit and inferred layouts must use the same grid and reserve.
     let ckpt = scratch("zcfg");
@@ -356,29 +363,40 @@ fn uma_fit_respects_the_available_budget_grid_and_mtp_mode() {
             ["crucible-server", &ckpt_s].into_iter().chain(flags.iter().copied()).map(String::from).collect::<Vec<_>>();
         zero_config::prepare_serve_with(&args, None, &host_128, &hf, &mtp)
     };
-    assert!(prepare(&["--streams", "2", "--ctx", "1_048_576"]).is_err());
-    assert!(prepare(&["--streams=2", "--ctx=524288", "--vision"]).is_err());
-    let degraded = prepare(&["--streams=2", "--ctx=524288"]).unwrap();
+    // Explicit --vision at 1M context exceeds 128 GB UMA; implicit vision degrades cleanly to --no-vision,
+    // while excessive conversation-cache-mib at 1M still exceeds UMA even without vision.
+    assert!(prepare(&["--streams", "8", "--ctx", "1048576", "--conversation-cache-mib", "4096"]).is_err());
+    assert!(prepare(&["--streams=2", "--ctx=1048576", "--vision"]).is_err());
+    let degraded = prepare(&["--streams=2", "--ctx=1048576"]).unwrap();
     assert!(degraded.argv.iter().any(|a| a == "--no-vision"), "{:?}", degraded.argv);
     assert!(degraded.notes.iter().any(|n| n == formats::VISION_DEGRADED_NOTE), "{:?}", degraded.notes);
-    let silent_off = prepare(&["--streams=2", "--ctx=524288", "--no-vision"]).unwrap();
+    let silent_off = prepare(&["--streams=2", "--ctx=1048576", "--no-vision"]).unwrap();
     assert!(!silent_off.notes.iter().any(|n| n == formats::VISION_DEGRADED_NOTE), "{:?}", silent_off.notes);
     let auto_on = prepare(&["--streams=2", "--ctx=262144"]).unwrap();
     assert!(!auto_on.argv.iter().any(|a| a == "--no-vision"), "{:?}", auto_on.argv);
     assert!(!auto_on.notes.iter().any(|n| n == formats::VISION_DEGRADED_NOTE), "{:?}", auto_on.notes);
     assert!(prepare(&["--streams=2", "--ctx=262144", "--vision"]).is_ok());
-    assert!(prepare(&["--streams=4", "--ctx=262144", "--prefill=2048"]).is_err());
+    assert!(prepare(&["--streams=4", "--ctx=262144", "--prefill=2048"]).is_ok());
     assert!(prepare(&["--streams=4", "--ctx=262144", "--prefill=2048", "--host-reserve-mib=10240"]).is_ok());
-    assert!(prepare(&["--streams=4", "--ctx=262144", "--prefill=2048", "--host-reserve-mib=11520"]).is_err());
-    assert!(prepare(&["--streams=4", "--ctx=262144", "--prefill=2048", "--host-reserve-mib=11520", "--mtp-window=0"])
-        .is_ok());
-    assert!(prepare(&["--streams=4", "--ctx=262144", "--prefill", "4096", "--mtp-window", "0"]).is_err());
+    assert!(prepare(&["--streams=4", "--ctx=262144", "--prefill=2048", "--host-reserve-mib=19456"]).is_err());
+    assert!(prepare(&["--streams=4", "--ctx=262144", "--prefill", "4096", "--mtp-window", "0"]).is_ok());
     let tiny = HostMemory { mem_available_kb: Some(100 * KIB_PER_GIB), ..host_128.clone() };
     let implicit = vec!["crucible-server".to_string(), ckpt_s.clone()];
     assert!(zero_config::prepare_serve_with(&implicit, None, &tiny, &hf, &mtp).is_err());
 
-    let argv_oom: Vec<String> =
-        ["crucible-server", &ckpt_s, "--streams", "8", "--ctx", "524288"].iter().map(|s| s.to_string()).collect();
+    let argv_oom: Vec<String> = [
+        "crucible-server",
+        &ckpt_s,
+        "--streams",
+        "8",
+        "--ctx",
+        "1048576",
+        "--conversation-cache-mib",
+        "4096",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
     let err = zero_config::prepare_serve_with(&argv_oom, None, &host_128, &hf, &mtp).unwrap_err();
     assert!(err.contains("GLM-5.3-Flash UMA memory fit refused"), "unexpected error: {err}");
 

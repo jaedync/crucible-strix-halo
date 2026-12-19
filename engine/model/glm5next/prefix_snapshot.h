@@ -11,11 +11,17 @@ struct Glm5NextKdaSlotState {
 };
 
 struct Glm5NextMlaSlotState {
-  uint8_t* latent_kv_fp8 = nullptr;       // [max_ctx, kv_lora_rank] FP8 E4M3FN
-  float* latent_kv_scale = nullptr;       // [max_ctx] FP32
-  uint16_t* idx_kpool_bf16 = nullptr;     // [ceil(max_ctx / index_kpool), index_head_dim] BF16 (null on shared MTP)
+  uint8_t* latent_kv_fp8 = nullptr;       // [max_ctx, kv_lora_rank] FP8 E4M3FN (contiguous mode)
+  float* latent_kv_scale = nullptr;       // [max_ctx] FP32 (contiguous mode)
+  uint16_t* idx_kpool_bf16 = nullptr;     // [ceil(max_ctx / index_kpool), index_head_dim] BF16 (contiguous mode)
   float* idx_tail_k = nullptr;            // [index_kpool, index_head_dim] FP32 rolling tail block
   float* idx_tail_gate = nullptr;         // [index_kpool, index_head_dim] FP32 rolling tail gate scores
+  // Dynamic paged segment tables (non-null in unified dynamic paged KV pool mode; slot 256 is private overflow).
+  uint8_t* const* latent_kv_fp8_segs = nullptr;
+  float* const* latent_kv_scale_segs = nullptr;
+  uint16_t* const* idx_kpool_bf16_segs = nullptr;
+  const int32_t* page_ids = nullptr;
+  int pos_shift = 0;                      // 0 for target MLA, 1 for MTP draft (shifted immutable 64-token page alignment)
 };
 
 struct PrefixSnapshot {
