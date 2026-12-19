@@ -383,8 +383,8 @@ O(1) fixed per-slot state unlocks `8` default concurrent streams on 128 GB UMA h
 ## Phase 3D unified dynamic paged KV pool for DeepSeek-V4.1 (in progress)
 
 Phase 3D brings the shared pool to DeepSeek-V4.1-Flash (`deepseek_v41`).
-The branch `feat/unified-kv-deepseekv41` has the host manager, the paged kernels and device state, and the GPU storage adapter.
-The serve session (`engine/ffi/deepseekv41_ffi.hip`) does not use the pool yet, and the Rust UMA sizing is unchanged.
+The host manager, the paged kernels and device state, the GPU storage adapter and the serve session wiring are done.
+The pool is opt-in: the flat slots stay the default, and the Rust UMA sizing is unchanged.
 
 Files:
 
@@ -420,16 +420,33 @@ Each compression ratio is a power of two that divides 64, so a compressed group 
 - The decode path reads a cached clock (`CheapClock`). Only `TickMaintenance` reads the wall clock and the NVMe temperature (issue #168).
 - The idle high-usage threshold equals the shrink cap, `(segments - 1) * pages_per_segment / 2` (same rule as #176).
 
+### Serve session wiring
+
+- Switch: the serve flags `--kv-pages-per-segment N` or `--kv-pool-pages N` (a power of two) turn the pool on. `--kv-min-segments` and `--kv-max-segments` set the segment range. There is no new `CRUCIBLE_*` variable (switch ratchet).
+- `PlanDsv41PagedKvOptions` (`deepseekv41_backend.h`) sizes the pool with the GLM-5.3 rules. The ready event carries `"kv_pool":true`, and the `kv_pool_status` op returns the manager JSON.
+- `--state-dir` gives the pool its SSD spill folder. The spill identity is `deepseekv41-kv-v1|ckpt=..|layers=..|mtp=..`.
+- In pool mode the flat host cache and in-slot resume are off. Prefix pages and turn checkpoints replace them.
+- `Open` calls `OpenSequence` with a policy key (`exact` or `fast`), and every hit calls `FinishRestore` (device position, MTP position, Engram tail).
+- Prefill marks written rows, canonicalizes completed pages, and captures checkpoints at the chunk capture points. Every forward pass (AR, batched AR, `spec_step`, batched verify) is followed by `CommitDecodeTokens`.
+- Before each forward pass, `CheckPagedWriteRoom` asserts `pos + rows <= (bound_pages + 1) * 64`, so a write never wraps in the overflow page.
+- `Close`, finish and dead ends capture a coherent end-of-turn checkpoint, then release the sequence. A `bypass` request never keeps pages.
+- At the pool ceiling a request ends with `finish_reason: "length"` and `pool_limit: true`.
+- `TickMaintenance` and `KvPoolStatusJson` take the model lock. The decode path uses the #182 background samplers (`CachedCelsius`, GPU memory sampler). It reads no sysfs or procfs (#168).
+- A DSpark request can use a checkpoint without a valid MTP window when its suffix is at least one sliding window. This is the flat-cache rule (`Dsv41SnapshotEligible`).
+
 ### Phase 3D verification so far
 
 - [test_deepseekv41_unified_kv.cc](../tests/deepseekv41/test_deepseekv41_unified_kv.cc): host suites, normal and ASan+UBSan clean, including the #176 idle threshold regression test (it fails with the old `3/4` threshold).
-- [test_deepseekv41_paged_kernels_gpu.hip](../tests/deepseekv41/test_deepseekv41_paged_kernels_gpu.hip): Flash HD=512 attention (scalar, WMMA 16/32, prefill, staged expansion, split, batched) and the indexer (tiled, byte, IU4). Paged and flat outputs are bit-identical (`3,847,488` values per mode) for both tiers at 32 and 64 rows per page. A wrong page table changes the scores (negative control).
+- [test_deepseekv41_paged_kernels_gpu.hip](../tests/deepseekv41/test_deepseekv41_paged_kernels_gpu.hip): Flash HD=512 attention (scalar, WMMA 16/32, prefill, staged expansion, split, batched) and the indexer (tiled, byte, IU4). Paged and flat outputs are bit-identical (`4,044,096` values per mode) for both tiers at 32 and 64 rows per page. The BF16 tier at HD=512 runs the model's own key selection (`UseExpandedPrefillKeys`), so a paged bank never takes the expanded flat-key path (it read a null pointer before the fix). A wrong page table changes the scores (negative control).
 - [test_deepseekv41_unified_kv_gpu.hip](../tests/deepseekv41/test_deepseekv41_unified_kv_gpu.hip): the synthetic model on dirty, scattered pages across segments. Prefill, decode, cross-slot batch, DSpark verify and rollback, and the real manager with grid and off-grid turn checkpoint hits (the off-grid hit has an open ratio-2 compressor group). `161,280` logits are bit-identical to the flat layout in default and `CRUCIBLE_EXACT=1` numerics (`0.0` KLD).
 - Register spill audit (`tools/kernel_regs.py check-spills` on `libcrucible_deepseekv41.so`): `245` kernels, `0` with scratch or spills.
 
-Mutation checks: a restore that skips the Engram tail or the compressor groups fails the manager suite.
+- Restored state (review M1): after each manager hit, the test compares the paged slot with the flat reference byte for byte. It compares the window rings, the DSpark windows, the compressor groups, the Engram tail and every complete compressed and indexer row below the position (`587` buffers at the grid hit, `463` at the off-grid hit). Logits alone can miss a wrong row, because the synthetic indexer selects only 3 rows.
+- Decode commit (review M2): `CommitDecodeTokens` appends without canonicalization, copies the overflow rows, binds the pages, and only then canonicalizes. A commit that would write into a shared page throws. `TestCommitNeverWritesIntoSharedPage` failed before the fix.
+- Serve session: `TestServeSessionPagedVsFlat` loads the real engine (`LoadEngineBackend`) and runs the same scripts on a flat session and a pooled session. A test tap records every sampled logits row. The scripts cover turn-end, prompt-end and close checkpoint hits, `spec_step` verify, batched AR, multi-slot batched DSpark verify with rollback, close mid-decode and reopen, `bypass`, and a pool of 4-page segments. All `526` sampled rows (`134,656` logits) are bit-identical in default and `CRUCIBLE_EXACT=1` numerics, with the same tokens and `cached_tokens` (hits at `191`, `224` and `230` tokens). A control run of two flat sessions must agree first. Multi-slot verify was not deterministic on the flat path until the batched kernel argument arrays became 4-byte (`fix/dsv41-batched-gpu-test`).
+- [test_deepseekv41_e2e_synthetic.hip](../tests/deepseekv41/test_deepseekv41_e2e_synthetic.hip): a flat serve and a pooled serve with `--state-dir` (through the plugin ABI) emit the same tokens and `cached_tokens`. The pooled ready event has `kv_pool:true`, and `kv_pool_status` reports `supported:true`.
 
-Remaining work: session wiring in `deepseekv41_ffi.hip` (open, prefill, step, verify, close, `TickMaintenance`, `KvPoolStatusJson`), backend `kv_pool_status` and `--state-dir`, Rust UMA sizing, live HTTP gates and A/B decode throughput.
+Remaining work: Rust UMA sizing (the server does not pass the pool flags yet), live HTTP gates, A/B decode throughput, and a combined expert streaming plus pool test.
 
 ## Verification
 
