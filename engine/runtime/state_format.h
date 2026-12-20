@@ -248,7 +248,7 @@ inline std::vector<StreamRange> ReadRanges(StateBytesIn& in) {
   return ranges;
 }
 inline uint64_t StateChunks(uint64_t bytes) {
-  return (bytes + SnapshotChunkPool::kChunkBytes - 1) / SnapshotChunkPool::kChunkBytes;
+  return bytes ? 1 + (bytes - 1) / SnapshotChunkPool::kChunkBytes : 0;
 }
 template<class Snapshot>
 std::vector<uint8_t> BuildStateHeader(const std::string& identity, const StateMeta& meta, const Snapshot& snapshot,
@@ -359,7 +359,13 @@ inline StateHeader ParseStateHeader(const uint8_t* bytes, size_t size, bool full
   std::vector<std::span<const StreamRange>> lists{header.rest};
   for (const auto& block : header.blocks) lists.emplace_back(block.ranges);
   if (!RangesCover(lists, header.meta.payload)) throw std::runtime_error("state header cover");
-  header.meta.file_bytes = header.header_bytes + StateRoundUp(RangeBytes(header.rest));
+  // Rebuild reads only the index. Even with no logits the resume section needs
+  // three vector lengths, the retained fields, a checksum, history and chunk sums.
+  const uint64_t rest = RangeBytes(header.rest);
+  const uint64_t minimum = (3 + header.retained.size() + 1 + StateChunks(rest)) * sizeof(uint64_t) +
+                           header.meta.key.size() * sizeof(int);
+  if (part.used - part.index_used < minimum) throw std::runtime_error("state header bounds");
+  header.meta.file_bytes = header.header_bytes + StateRoundUp(rest);
   if (!full) return header;
   std::memcpy(&sum, bytes + part.used - 8, 8);
   if (sum != StateChecksum(bytes + part.index_used, part.used - 8 - part.index_used))
@@ -370,7 +376,7 @@ inline StateHeader ParseStateHeader(const uint8_t* bytes, size_t size, bool full
   header.resume = header.meta.resume;
   header.resume.logits = resume.Vec<float>();
   header.sums = resume.Vec<uint64_t>();
-  if (header.sums.size() != StateChunks(RangeBytes(header.rest)) || header.hist.size() != header.meta.key.size())
+  if (header.sums.size() != StateChunks(rest) || header.hist.size() != header.meta.key.size())
     throw std::runtime_error("state header fields");
   return header;
 }

@@ -580,6 +580,7 @@ inline Stats Transfer(Link &link, const Snapshot &s, bool tx,
     link.Put(5, geometry);
     auto response = link.Get(6, 1);
     Require(response.size() == 1, "PD missing base flag");
+    Require(response[0] <= 1, "PD invalid base flag");
     delta = response[0] != 0;
   } else {
     Require(link.Get(5, geometry.size()) == geometry,

@@ -691,6 +691,7 @@ void QueueLimitAndMemory() {
   Spill(disk, second);
   second.reset();
   assert(disk.QueueFull(6000) && !disk.QueueFull(4000));
+  assert(disk.QueueFull(UINT64_MAX));
   Spill(disk, Make(Tokens(12, 2), 6000, 3), Policy(), false, "busy");
   // Fix 3: a newer state of the waiting state's own branch takes its place. The
   // waiting state leaves the queue and host memory; the state in the writer stays.
@@ -862,6 +863,21 @@ void IdentityText() {
 
 // SSD wear guards (design decision, Oct 8): byte counters, a daily write budget that survives a restart and also stops a stop
 // flush, and no second write of a state whose file is on disk.
+void FullWriteLedger() {
+  Logs logs;
+  auto options = Options("b", logs, "full-ledger");
+  options.today = [] { return "2026-10-08"; };
+  {
+    Disk initial(options);
+    assert(initial.Enabled());
+  }
+  std::ofstream(options.root / "write-ledger") << options.today() << " " << UINT64_MAX << "\n";
+  Disk disk(options);
+  assert(disk.DayWritten() == UINT64_MAX);
+  Spill(disk, Make(Tokens(10), 4096, 2), Policy(), false, "daily");
+  assert(disk.OverDailyBudget(4096));
+}
+
 void WearGuards() {
   Logs logs;
   std::string today = "2026-10-08";
@@ -872,6 +888,10 @@ void WearGuards() {
   options.write_per_day = 2 * file + 100;  // two files a day
   {
     Disk disk(options);
+    assert(!disk.OverDailyBudget(2 * file - kStateAlign));
+    assert(disk.OverDailyBudget(2 * file - kStateAlign + 1));
+    assert(disk.OverDailyBudget(SIZE_MAX));
+    assert(disk.OverDailyBudget(SIZE_MAX - kStateAlign + 1));
     Spill(disk, one);
     assert(disk.Drain(kDrainS));
     Spill(disk, one, Policy(), false, "present");  // the same full key: no second write
@@ -1121,6 +1141,36 @@ void Flip(const fs::path& path, uint64_t offset) {
   file.seekp(std::streamoff(offset));
   file.put(char(c ^ 0x10));
 }
+void OversizedRest() {
+  auto snapshot = Make(Tokens(5), 4096, 9);
+  StateMeta meta;
+  meta.key = snapshot->hist;
+  // Rebuild reads only the index. A payload this large cannot fit its
+  // chunk sums in the resume section, even if its ranges cover every byte.
+  const std::vector<StreamRange> rest{{0, UINT64_MAX}};
+  auto bytes = BuildStateHeader("test", meta, *snapshot, 0, {}, rest, {});
+  const auto part = ParseStateFixed(bytes.data(), bytes.size(), kStateMagic, kStateVersion);
+  const uint64_t payload = UINT64_MAX;
+  std::memcpy(bytes.data() + 32, &payload, 8);
+  const auto checksum = StateChecksum(bytes.data(), part.index_used - 8);
+  std::memcpy(bytes.data() + part.index_used - 8, &checksum, 8);
+  try {
+    ParseStateHeader(bytes.data(), part.index_used, false);
+    assert(false);
+  } catch (const std::runtime_error&) {}
+}
+
+void OversizedBlock() {
+  BlockHeader block;
+  block.payload = UINT64_MAX;
+  const auto bytes = BuildBlockHeader(block);
+  try {
+    ParseBlockHeader(bytes.data(), bytes.size());
+    assert(false);
+  } catch (const std::runtime_error&) {}
+  assert(StateChunks(UINT64_MAX) == UINT64_MAX / SnapshotChunkPool::kChunkBytes + 1);
+}
+
 void SizeAndHeaderChecks() {
   Logs logs;
   fs::path path;
@@ -1153,6 +1203,33 @@ void SizeAndHeaderChecks() {
 // the mutants that survived. N4: the writer reads the shared ledger before a write, so
 // another engine's writes count. N6 and N7: the superseded marks at insert and at removal. N10: the space that
 // eviction frees counts toward the free space. N11: a stop ends a write in progress at its next chunk.
+void ConcurrentLedger() {
+  Logs logs;
+  auto first = Options("s", logs, "ledger-concurrent");
+  first.write_per_day = 2 * kStateAlign;
+  first.today = [] { return "2026-10-10"; };
+  auto second = first;
+  second.directory = DirName('t');
+  second.identity = std::string(64, 't');
+  Disk b(second);
+  // Pause the first writer after admission but before it charges the file.
+  // If the root is unguarded, force the other write to finish in that gap.
+  first.before_chunk = [&] {
+    const StateFd probe(::open(first.root.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+    assert(probe.Valid());
+    const bool free = ::flock(probe.Get(), LOCK_EX | LOCK_NB) == 0;
+    if (free) assert(::flock(probe.Get(), LOCK_UN) == 0);
+    else assert(errno == EWOULDBLOCK);
+    Spill(b, Make(Tokens(10, 1), kStateAlign, 2));
+    if (free) assert(b.Drain(kDrainS));
+  };
+  Disk a(first);
+  Spill(a, Make(Tokens(10), kStateAlign, 1));
+  assert(a.Drain(kDrainS) && b.Drain(kDrainS));
+  assert(a.Stats().written == 1 && b.Stats().refused_daily == 1);
+  assert(a.DayWritten() == first.write_per_day && b.DayWritten() == first.write_per_day);
+}
+
 void SharedLedger() {
   Logs logs;
   const std::string today = "2026-10-10";
@@ -2191,7 +2268,13 @@ int main(int argc, char** argv) {
   // `state_disk_test NAME`: one of the review tests alone (a RED run of a test that stops the process).
   if (argc > 1) {
     const std::string name = argv[1];
-    if (name == "StageAcrossReplacement") StageAcrossReplacement();
+    if (name == "ConcurrentLedger") ConcurrentLedger();
+    else if (name == "OversizedRest") OversizedRest();
+    else if (name == "OversizedBlock") OversizedBlock();
+    else if (name == "FullWriteLedger") FullWriteLedger();
+    else if (name == "WearGuards") WearGuards();
+    else if (name == "QueueLimitAndMemory") QueueLimitAndMemory();
+    else if (name == "StageAcrossReplacement") StageAcrossReplacement();
     else if (name == "InterruptedStateFiles") InterruptedStateFiles();
     else if (name == "WalkErrorKeepsServing") WalkErrorKeepsServing();
     else if (name == "UnremovableFoldersLogOnce") UnremovableFoldersLogOnce();
@@ -2226,14 +2309,18 @@ int main(int argc, char** argv) {
   HostRoom();
   LogsHoldNoTokens();
   IdentityText();
+  FullWriteLedger();
   WearGuards();
   ReadStaysWhilePolled();
   EvictionScales();
   DirectoryModes();
   RootOutsideHome();
   FlushIgnoresQueueLimit();
+  OversizedBlock();
+  OversizedRest();
   SizeAndHeaderChecks();
   SharedLedger();
+  ConcurrentLedger();
   SupersededMarks();
   EvictionFreesSpace();
   StopEndsAWrite();

@@ -37,6 +37,10 @@ int main() {
                                "--draft-adapt", "0", "--ctx", "32"});
   assert(serial.ctx == 32 && serial.policy.spec == 0 && serial.policy.draft_q == 0 && serial.draft_q_set);
   assert(serial.policy.draft_head == "full" && serial.policy.mtp_prefix == 0 && serial.policy.draft_adapt == 0);
+  Rejected({"--dflash", "bad\npath"});
+  const std::string longest(4096, 'x');
+  assert(Settings({"--dflash", longest.c_str()}).dflash == longest);
+  Rejected({"--dflash", (longest + "x").c_str()});
   // Adaptive DFlash2 trimming uses the calibrated default (0.15) unless --draft-q is explicitly passed.
   const auto df_default = Settings({"--dflash", "/tmp/dflash"});
   assert(df_default.dflash == "/tmp/dflash" && !df_default.draft_q_set &&

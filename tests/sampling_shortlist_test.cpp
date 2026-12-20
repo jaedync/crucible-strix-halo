@@ -6,6 +6,14 @@
 using namespace crucible::sampling;
 
 int main() {
+  // With k equal to the row width, a different sum order shifts the nucleus
+  // by one token at the last representable cutoff below 1.
+  const float logits[] = {-1, -6, -36, 0};
+  const Options full{.temperature = 1, .top_k = 4, .top_p = std::nextafter(1., 0.)};
+  const auto dense = FromLogits(logits, full);
+  const auto compact = FromShortlist({{2, -36}, {3, 0}, {1, -6}, {0, -1}}, full);
+  assert(dense.Ids() == compact.Ids() && dense.Probabilities() == compact.Probabilities());
+
   Options options;
   options.temperature = 0.8;
   options.top_k = 40;
@@ -18,6 +26,23 @@ int main() {
     assert(!UseShortlist(options));
   }
   options.top_k = 1;
+  // A bad logit must fail even when it falls outside the top-k cut.
+  for (double invalid : {std::nan(""), std::numeric_limits<double>::infinity()}) {
+    try {
+      FromShortlist({{0, 2}, {1, invalid}}, options);
+      assert(false);
+    } catch (const std::invalid_argument& error) {
+      assert(std::string_view(error.what()) == "nonfinite model logits");
+    }
+  }
+  const double masked = -std::numeric_limits<double>::infinity();
+  assert(FromShortlist({{0, masked}, {1, 1}}, options).Ids() == std::vector<int>{1});
+  try {
+    FromShortlist({{1, masked}}, options);
+    assert(false);
+  } catch (const std::invalid_argument& error) {
+    assert(std::string_view(error.what()) == "model logits have no finite value");
+  }
   options.top_p = 2;
   bool rejected = false;
   try {

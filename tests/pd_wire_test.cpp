@@ -2,6 +2,7 @@
 #include <cassert>
 #include <future>
 #include <iostream>
+#include <random>
 using namespace crucible::pd::wire;
 using Buffer = std::vector<char>;
 static WireBytes Split(Buffer &data, size_t stride) {
@@ -63,6 +64,69 @@ static void TestTransportFraming(const Config& config) {
   }
 }
 
+static void GeneratedFrames(Config config) {
+  std::mt19937 rng(75281);
+  std::atomic<bool> cancelled{false};
+  config.cancel = &cancelled;
+  for (int trial = 0; trial < 4096; ++trial) {
+    detail::Link tx(config), rx(config);
+    int sockets[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, sockets) == 0);
+    tx.fd[0] = sockets[0];
+    rx.fd[0] = sockets[1];
+    rx.secret = tx.secret = config.key;
+    const uint8_t type = uint8_t(rng());
+    detail::Buffer payload(rng() % 513);
+    for (auto& byte : payload) byte = uint8_t(rng());
+    tx.Put(type, payload);
+    assert(rx.Get(type, payload.size()) == payload);
+    // Reuse the stream to detect any unread bytes from the first frame.
+    if (trial % 4 == 0) {
+      detail::Buffer frame;
+      detail::Write32(frame, payload.size());
+      const auto tag = detail::Mac(tx.secret, type, payload);
+      frame.insert(frame.end(), tag.begin(), tag.end());
+      frame.insert(frame.end(), payload.begin(), payload.end());
+      tx.IO(0, frame.data(), rng() % frame.size(), true);
+      assert(shutdown(tx.fd[0], SHUT_WR) == 0);
+      assert(Fails([&] { rx.Get(type, payload.size()); }));
+    } else if (trial % 4 == 1) {
+      tx.Put(type, payload);
+      cancelled = true;
+      assert(Fails([&] { rx.Get(type, payload.size()); }));
+      cancelled = false;
+      assert(rx.Get(type, payload.size()) == payload);
+    } else if (trial % 4 == 2) {
+      tx.Put(type, payload);
+      assert(Fails([&] { rx.Get(type ^ 1, payload.size()); }));
+    } else {
+      payload.push_back(0);
+      tx.Put(type, payload);
+      assert(Fails([&] { rx.Get(type, payload.size() - 1); }));
+    }
+  }
+}
+
+static void TestInvalidBaseFlag(const Config& config) {
+  detail::Link tx(config), rx(config);
+  int sockets[2];
+  assert(socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, sockets) == 0);
+  tx.fd[0] = sockets[0];
+  rx.fd[0] = sockets[1];
+  rx.secret = tx.secret = config.key;
+  detail::Buffer invalid{2};
+  rx.Put(6, invalid);
+  assert(shutdown(rx.fd[0], SHUT_WR) == 0);
+  Buffer rest(1, 'x');
+  Snapshot src;
+  src.rest = Split(rest, 1);
+  assert(Fails([&] { detail::Transfer(tx, src, true, nullptr, {}, {}); }));
+  // Only geometry may precede reservation of the payload lanes.
+  assert(rx.Get(5, 8).size() == 8);
+  char byte;
+  assert(recv(rx.fd[0], &byte, 1, MSG_DONTWAIT) == -1 && errno == EAGAIN);
+}
+
 static void TestHmacAuthentication(const Config& config) {
   detail::Link tx(config), rx(config);
   int sockets[2];
@@ -109,6 +173,8 @@ int main(int argc, char **) {
            1,
            {1},
            5000};
+  GeneratedFrames(a);
+  TestInvalidBaseFlag(a);
   TestTransportFraming(a);
   TestHmacAuthentication(a);
   Config b = a;

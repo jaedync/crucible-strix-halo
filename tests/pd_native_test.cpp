@@ -1,5 +1,6 @@
 #include <sys/mman.h>
 #include <numeric>
+#include <random>
 #include "pd_loopback.h"
 #include "batch_snapshot_fixture.h"
 #include "batch_mock_engine.h"
@@ -9,7 +10,7 @@
 static void TestLayoutAndIdentityMismatch(pd::Receiver& listener, pd::Config config,
                                           ServeRequest request, const ConversationSnapshot& snapshot,
                                           size_t head, const std::vector<float>& logits) {
-  auto reject = [&](int prefill) {
+  auto reject = [&](auto send, std::string_view expected) {
     // The sender sees a disconnect for every rejection. Verify the actual
     // receiver diagnosis, not a staging-budget or connection failure.
     assert(listener.ReserveTicket(request.pd_ticket, request.ids.size(), false));
@@ -20,7 +21,7 @@ static void TestLayoutAndIdentityMismatch(pd::Receiver& listener, pd::Config con
     close(log[1]);
     bool rejected = false;
     try {
-      pd::Publish(config, request, snapshot, head, prefill, 48, logits);
+      send();
     } catch (const std::runtime_error&) {
       rejected = true;
     }
@@ -32,13 +33,62 @@ static void TestLayoutAndIdentityMismatch(pd::Receiver& listener, pd::Config con
     char line[256]{};
     assert(read(log[0], line, sizeof(line) - 1) > 0);
     close(log[0]);
-    assert(std::string_view(line) == "pd_receive refused: PD metadata mismatch\n");
+    assert(std::string_view(line) == expected);
     assert(!listener.Claim(request));
   };
   request.pd_ticket = std::string(64, 'f');
-  reject(2048);  // receiver was constructed with a 4096-row prefill layout
+  constexpr auto mismatch = "pd_receive refused: PD metadata mismatch\n";
+  reject([&] { pd::Publish(config, request, snapshot, head, 2048, 48, logits); }, mismatch);
+  // Keep every field except the metadata version identical to a non-MTP publish.
+  auto view = pd::Views(snapshot, head, logits);
+  auto append = [&](const auto& field) {
+    const auto* bytes = reinterpret_cast<const char*>(&field);
+    view.header.insert(view.header.end(), bytes, bytes + sizeof(field));
+  };
+  append(uint64_t(request.ids.size()));
+  append(snapshot.retained.Fields());
+  append(int(48));
+  append(std::array<int, 5>{});
+  auto prefix = pd::Prefix(request, snapshot, 4096, config.identity);
+  assert(prefix.starts_with("PD_META3"));
+  prefix[7] = '2';
+  view.header.insert(view.header.end(), prefix.begin(), prefix.end());
+  const auto send = [&] { pd::wire::Send(config, request.pd_ticket, view); };
+  reject(send, mismatch);
+  view.header.resize(7);
+  reject(send, "pd_receive refused: truncated PD metadata\n");
   config.identity[0] = 'b';
-  reject(4096);
+  reject([&] { pd::Publish(config, request, snapshot, head, 4096, 48, logits); }, mismatch);
+}
+
+static void GeneratedReservations(pd::Receiver& receiver, size_t rows, size_t charge) {
+  using namespace std::chrono_literals;
+  std::mt19937 rng(40949);
+  auto now = std::chrono::steady_clock::now();
+  std::map<std::string, decltype(now)> live;
+  for (int step = 0; step < 2048; ++step) {
+    const std::string ticket(64, char('0' + rng() % 5));
+    if (rng() % 3 == 0) {
+      now += std::chrono::seconds(rng() % 601);
+      receiver.Expire(now);
+      std::erase_if(live, [&](const auto& entry) { return entry.second <= now; });
+    } else if (rng() % 2) {
+      receiver.Cancel(ticket);
+      live.erase(ticket);
+    } else if (live.contains(ticket)) {
+      try {
+        receiver.ReserveTicket(ticket, rows, false, now);
+        assert(false);
+      } catch (const std::invalid_argument&) {}
+    } else {
+      const bool room = live.size() < 2;
+      assert(receiver.ReserveTicket(ticket, rows, false, now) == room);
+      if (room) live.emplace(ticket, now + 10min);
+    }
+    assert(receiver.HeldBytes() == live.size() * charge);
+  }
+  receiver.Expire(now + 10min);
+  assert(receiver.HeldBytes() == 0);
 }
 
 static void TestExpiredTicketLocalPrefill(pd::Receiver& listener, ServeRequest request) {
@@ -825,6 +875,7 @@ int main() {
       auto credit_rx = rx, credit_tx = cfg;
       auto credit = ListenForTest<pd::Receiver>(credit_rx, b, 4096, 2 * out->Charge(), receive.rows);
       credit_tx.port = credit_rx.port;
+      GeneratedReservations(*credit, n, out->Charge());
       auto publish = [&](char key) {
         auto r = request;
         r.pd_ticket.assign(64, key);
