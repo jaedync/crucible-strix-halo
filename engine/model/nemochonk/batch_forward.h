@@ -223,7 +223,7 @@ inline void Network::VerifyTree(int pos,TreeWindow window,const AcceptRows& acce
 
 inline void Network::DecodeBatch(std::span<const DecodeRow> rows,const AcceptRows& accept) {
   if (!exact_ && metadata_.Data() && !slots_[1] && rows.size()==1 && rows[0].depth>=3 &&
-      rows[0].mtp && rows[0].lookup.empty()) {
+      rows[0].mtp && rows[0].lookup.empty() && rows[0].route.top_k==kTop) {
     const auto& r=rows.front();
     Require(!r.slot && r.depth<=kTreeDepth && r.pos>0 && r.pos<cap_-r.depth,"invalid tree span");
     Select(0);

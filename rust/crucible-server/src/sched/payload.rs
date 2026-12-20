@@ -62,6 +62,16 @@ impl Payload {
         if !fields.contains_key("penalty_prompt") {
             fields.insert("penalty_prompt".into(), Value::Int(original_prompt_len));
         }
+        if super::lines::int_of(fields.get("in_thinking")) == Some(1) {
+            if let Some(end_id) = super::lines::int_of(fields.get("think_end_id")) {
+                if let Some(idx) = generated.iter().position(|&tok| tok == end_id) {
+                    fields.insert("in_thinking".into(), Value::Int(0));
+                    if fields.contains_key("think_moe_top_k") {
+                        fields.insert("think_moe_end".into(), Value::Int(original_prompt_len + idx as i64));
+                    }
+                }
+            }
+        }
         let mut combined: Vec<i64> = match &self.prompt {
             Some(prompt) => prompt.ids().to_vec(),
             None => self
@@ -125,6 +135,53 @@ impl std::ops::Deref for Payload {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    #[test]
+    fn with_resumed_tokens_transitions_thinking_phase_and_sets_think_moe_end() {
+        let fields = crate::dict! {
+            "max_tokens" => 20i64,
+            "in_thinking" => 1i64,
+            "think_end_id" => 35i64,
+            "think_moe_top_k" => 16i64,
+            "think_moe_alpha_norm" => 1i64
+        };
+        let (payload, _) = Payload::prepare(fields, &[1, 34]);
+
+        // Still inside thinking: phase and think_moe_end remain unchanged.
+        let still_thinking = payload.with_resumed_tokens(&[9, 10], 18, 2);
+        assert_eq!(super::super::lines::int_of(still_thinking.fields.get("in_thinking")), Some(1));
+        assert!(!still_thinking.fields.contains_key("think_moe_end"));
+
+        // Crossed think_end_id at generated[1] (global index 2 + 1 = 3): switch to output and set think_moe_end.
+        let crossed = payload.with_resumed_tokens(&[9, 35, 100, 101], 16, 2);
+        assert_eq!(super::super::lines::int_of(crossed.fields.get("in_thinking")), Some(0));
+        assert_eq!(super::super::lines::int_of(crossed.fields.get("think_moe_end")), Some(3));
+        assert_eq!(crossed.prompt.as_ref().unwrap().ids(), &[1, 34, 9, 35, 100, 101]);
+
+        // Without think_moe_top_k, crossing think_end_id clears in_thinking without adding think_moe_end.
+        let plain_fields = crate::dict! {
+            "max_tokens" => 20i64,
+            "in_thinking" => 1i64,
+            "think_end_id" => 35i64
+        };
+        let (plain_payload, _) = Payload::prepare(plain_fields, &[1, 34]);
+        let plain_crossed = plain_payload.with_resumed_tokens(&[35, 100], 18, 2);
+        assert_eq!(super::super::lines::int_of(plain_crossed.fields.get("in_thinking")), Some(0));
+        assert!(!plain_crossed.fields.contains_key("think_moe_end"));
+
+        // Already in output phase with an existing think_moe_end: keep both intact on re-pause.
+        let cont_fields = crate::dict! {
+            "max_tokens" => 20i64,
+            "in_thinking" => 0i64,
+            "think_end_id" => 35i64,
+            "think_moe_top_k" => 16i64,
+            "think_moe_end" => 3i64
+        };
+        let (cont_payload, _) = Payload::prepare(cont_fields, &[1, 34, 9, 35, 100]);
+        let cont_resumed = cont_payload.with_resumed_tokens(&[101, 35, 102], 17, 5);
+        assert_eq!(super::super::lines::int_of(cont_resumed.fields.get("in_thinking")), Some(0));
+        assert_eq!(super::super::lines::int_of(cont_resumed.fields.get("think_moe_end")), Some(3));
+    }
 
     proptest! {
         #[test]
