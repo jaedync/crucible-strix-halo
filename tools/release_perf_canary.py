@@ -66,7 +66,7 @@ def regressions(reference, current, limit):
 
 
 def check_spills(paths):
-    if paths and kernel_regs.main(["check-spills", *map(str, paths)]):
+    if paths and kernel_regs.main(["check-spills", "--", *map(str, paths)]):
         raise ValueError("kernel_regs spill check failed. Inspect the build files above.")
 
 
@@ -106,8 +106,12 @@ def complete(client, ids, cap, phase, lane=0, gate=None):
 
     def packets(response):
         for line in response:
-            if line.startswith(b"data:") and b'"timings"' in line:
-                timings.update(json.loads(line[5:])["timings"])
+            if line.startswith(b"data:"):
+                raw = line[5:].strip()
+                if raw and raw != b"[DONE]":
+                    packet = json.loads(raw)
+                    if isinstance(packet, dict) and isinstance(packet.get("timings"), dict):
+                        timings.update(packet["timings"])
             yield line
 
     with client.connection() as conn:
@@ -122,10 +126,13 @@ def complete(client, ids, cap, phase, lane=0, gate=None):
     if row["prompt_tokens"] != len(ids) or row["completion_tokens"] != cap or row["finish"] != "length":
         raise ValueError("Prompt or output length mismatch. Check context and early stops.")
     if phase == "cold":
-        if row["cached_tokens"] or timings.get("prompt_n") != len(ids) or timings.get("cache_n") != 0:
+        if (type(row["cached_tokens"]) is not int or row["cached_tokens"] != 0
+                or type(timings.get("prompt_n")) is not int or timings.get("prompt_n") != len(ids)
+                or type(timings.get("cache_n")) is not int or timings.get("cache_n") != 0):
             raise ValueError("Expected a full cold prefill. Check cache counts and server timings.")
-    elif phase != "prime" and not row["cached_tokens"]:
-        raise ValueError("Warm cache miss. Check the prefix cache budget.")
+    elif phase != "prime" and (type(row["cached_tokens"]) is not int
+                               or row["cached_tokens"] < len(ids) - PAGE_TOKENS):
+        raise ValueError("Warm cache miss or partial hit. Check the prefix cache budget.")
     if phase == "cold" and not positive(timings.get("prompt_per_second")):
         raise ValueError("Missing or invalid timings.prompt_per_second")
     return dict(row, prefill_tok_s=timings.get("prompt_per_second"))
@@ -251,6 +258,30 @@ def parse(argv):
     return args
 
 
+def validate_baseline(baseline, report, args):
+    if (not isinstance(baseline, dict)
+            or type(baseline.get("status")) is not int or baseline.get("status") != 0
+            or type(baseline.get("schema")) is not int or baseline.get("schema") != report["schema"]
+            or baseline.get("hardware") != report["hardware"]
+            or type(baseline.get("decode_tokens")) is not int
+            or baseline.get("decode_tokens") != report["decode_tokens"]
+            or not isinstance(baseline.get("results"), dict)):
+        raise ValueError("Incompatible baseline schema, hardware or decode length")
+    for family in args.models:
+        fam_rows = baseline["results"].get(family)
+        if fam_rows is None:
+            continue
+        if not isinstance(fam_rows, dict):
+            raise ValueError(f"Invalid baseline results for {family}")
+        for length in args.lengths:
+            row = fam_rows.get(str(length))
+            if row is None:
+                continue
+            if (not isinstance(row, dict) or row.get("model") != MODELS[family]
+                    or not isinstance(row.get("runs"), list) or len(row["runs"]) != args.runs):
+                raise ValueError(f"{family} {length}: incompatible baseline model or run count")
+
+
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     args = parse(argv)
@@ -259,9 +290,8 @@ def main(argv=None):
         report = dict(schema=1, hardware=args.hardware, decode_tokens=args.decode_tokens, argv=argv,
                       date=datetime.now(timezone.utc).isoformat(), version=(ROOT / "VERSION").read_text().strip(),
                       commit=subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip())
-        if args.baseline and (not isinstance(baseline, dict) or baseline.get("status") != 0 or any(
-                baseline.get(k) != report[k] for k in ("schema", "hardware", "decode_tokens"))):
-            raise ValueError("Incompatible baseline schema, hardware or decode length")
+        if args.baseline:
+            validate_baseline(baseline, report, args)
         destination = args.record_baseline or args.output
         if destination and destination.exists():
             raise ValueError("Choose a new output path")

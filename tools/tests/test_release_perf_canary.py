@@ -93,7 +93,10 @@ def server(monkeypatch):
                 Mock.primed = False
                 cached = int(self.fault == "hit")
             else:
-                cached = p - 64 if Mock.primed and self.fault != "miss" else 0
+                if Mock.primed and self.fault == "partial-hit":
+                    cached = 64
+                else:
+                    cached = p - 64 if Mock.primed and self.fault != "miss" else 0
                 Mock.primed = True
             rate = next(self.cold_rates) if cold else 20
             if self.fault == "no-rate":
@@ -107,7 +110,14 @@ def server(monkeypatch):
 
             parallel = self.headers["X-Client-Request-Id"].startswith("c4-")
             for i in range(n):
-                emit(choices=[dict(token_id=i, text="parallel" if parallel else "", finish_reason=None)])
+                if parallel and i == 0:
+                    token_text = "parallel"
+                elif self.fault == "timings-token":
+                    token_text = "timings"
+                else:
+                    token_text = "parallel" if parallel else ""
+                emit(choices=[dict(token_id=i, text=token_text, finish_reason=None)],
+                     **({"timings": None} if self.fault == "timings-token" else {}))
             emit(choices=[dict(finish_reason="length", text="")])
             emit(choices=[], timings=dict(prompt_per_second=rate, prompt_n=p - cached, cache_n=cached),
                  usage=dict(prompt_tokens=p + int(self.fault == "length"), completion_tokens=n,
@@ -171,13 +181,38 @@ def test_long_context_per_family(server, family, tmp_path):
     assert all(p == length for policy, p, *_ in mock.calls if policy == "refresh")
 
 
-@pytest.mark.parametrize("fault", ["hit", "miss", "length", "truncated", "flat", "no-rate"])
+@pytest.mark.parametrize("fault", ["hit", "miss", "partial-hit", "length", "truncated", "flat", "no-rate"])
 def test_bad_stream_cannot_create_baseline(server, tmp_path, fault):
     mock, args = server
     mock.fault = fault
     path = tmp_path / "bad.json"
-    assert canary.main(args + ["--record-baseline", str(path)]) != 0
+    assert canary.main(args + ["--record-baseline", str(path)]) == 2
     assert not path.exists()
+
+
+def test_generated_timings_token_and_null_timings_field(server, tmp_path):
+    mock, args = server
+    mock.fault = "timings-token"
+    path = tmp_path / "timings-token.json"
+    assert canary.main(args + ["--runs", "1", "--output", str(path)]) == 0
+    assert path.exists()
+
+
+def test_baseline_validated_before_server_requests(server, tmp_path):
+    mock, args = server
+    bad = tmp_path / "bad-baseline.json"
+    bad.write_text(json.dumps({
+        "schema": True, "status": 0, "hardware": "test GPU", "decode_tokens": 8, "results": {},
+    }))
+    assert canary.main(args + ["--baseline", str(bad)]) == 2
+    assert not mock.calls
+    bad_runs = tmp_path / "bad-runs.json"
+    bad_runs.write_text(json.dumps({
+        "schema": 1, "status": 0, "hardware": "test GPU", "decode_tokens": 8,
+        "results": {"qwen4": {"30720": {"model": "qwen4-35b-a3b", "runs": []}}},
+    }))
+    assert canary.main(args + ["--baseline", str(bad_runs)]) == 2
+    assert not mock.calls
 
 
 def test_exact_threshold_decimal_and_missing_cell(capsys):
@@ -224,3 +259,5 @@ def test_spill_gate_checks_every_plugin(tmp_path):
     b.write_text(json.dumps({"kernels": {"shared": {"sgpr_spill": 1}}}))
     with pytest.raises(ValueError, match="spill"):
         canary.check_spills([a, b])
+    assert canary.main(["--models", "qwen4", "--port", "qwen4=9999", "--hardware", "test GPU",
+                        "--plugins", str(a), str(b)]) == 2
