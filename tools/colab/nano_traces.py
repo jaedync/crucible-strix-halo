@@ -185,11 +185,17 @@ def pack(output, states, temp, k):
     return row
 
 
+def temperatures(args, indices):
+    return [(0.7 if i % 10 == 8 else 0.0) if args.mix and i % 10 >= 8 else 1.0 for i in indices]
+
+
 def teacher(args):
-    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
-        raise RuntimeError("Select an H100 for generation. The pinned MXFP4 kernels exclude SM120.")
-    if torch.cuda.mem_get_info()[0] < 74 * 2**30:
-        raise RuntimeError("Start a fresh H100 runtime with at least 74 GiB free.")
+    from nemochonk_mtp_distill import check_gpu
+
+    if check_gpu(capture=True) == "packed":
+        from nano_teacher import portable_teacher
+
+        return portable_teacher(args)
     # Keep the RPC local. The hook returns CPU tensors, not serializable JSON.
     os.environ["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0"
     from vllm import LLM, SamplingParams
@@ -215,7 +221,7 @@ def teacher(args):
 
     def generate(args, start):
         indices = range(start, start + args.batch)
-        temps = [(0.7 if i % 10 == 8 else 0.0) if args.mix and i % 10 >= 8 else 1.0 for i in indices]
+        temps = temperatures(args, indices)
         params = [
             SamplingParams(
                 temperature=t,
@@ -258,6 +264,11 @@ def read_manifest(run):
     return p
 
 
+def stop_requested():
+    marker = os.environ.get("NANO_STOP_FILE")
+    return marker is not None and os.path.isfile(marker)
+
+
 def generate_traces(args):
     if not 0 < args.top_p <= 1 or not 0 <= args.min_p <= 1 or args.batch > 32 or args.max_new > 512:
         raise ValueError("Use top_p in (0,1], min_p in [0,1], batch <=32 and max_new <=512.")
@@ -287,6 +298,8 @@ def generate_traces(args):
     start = time.monotonic()
     before = progress["tokens"]
     while progress["tokens"] < args.tokens:
+        if stop_requested():
+            raise InterruptedError("Capture stopped at a shard boundary.")
         batch = generate(args, progress["samples"])
         tensors = {f"{i}.{k}": v for i, row in enumerate(batch) for k, v in row.items()}
         path = shard(args.run, progress["shards"])
@@ -299,6 +312,14 @@ def generate_traces(args):
         progress["tokens"] += added
         progress["parts"].append((len(batch), added))
         progress["shards"] += 1
+        if torch.cuda.is_available():
+            progress["peak_reserved_bytes"] = max(
+                progress.get("peak_reserved_bytes", 0), torch.cuda.max_memory_reserved()
+            )
+            if hasattr(generate, "max_sampled_device_bytes"):
+                progress["max_sampled_device_bytes"] = max(
+                    progress.get("max_sampled_device_bytes") or 0, generate.max_sampled_device_bytes
+                )
         atomic(manifest, lambda tmp: tmp.write_text(json.dumps(progress)))
         print(
             path.name,
