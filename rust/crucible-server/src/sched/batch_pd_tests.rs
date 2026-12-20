@@ -128,3 +128,41 @@ fn lifo_pause_resume_strips_consumed_pd_ticket_and_full_logits() {
     assert!(req.get("pd_full_logits").is_none(), "resumed payload must strip pd_full_logits");
     assert_eq!(int_of(req.get("max_tokens")), Some(3));
 }
+
+#[test]
+fn prefix_cache_logging_reports_pd_wire_refresh_override() {
+    use crate::sched::testkit::{job, scripted, v};
+
+    let mut s = scripted();
+    s.batch.shared.config_mut().log_prefix_cache = true;
+    s.batch.free_contexts = vec![128];
+    let j = job(r#"{"ids":[1,2,3,4],"cache_control":"auto","max_tokens":1}"#);
+    s.batch.shared.add_pending(j.ids_len());
+    s.batch.waiting.push_back(j.clone());
+    let (tx, rx) = mpsc::channel();
+    let fields = crate::dict! {"pd_ticket" => "a".repeat(64), "cache_control" => "refresh", "max_tokens" => 1i64};
+    assert!(tx.send(Some(Payload::prepare(fields, &[1, 2, 3, 4]).0)).is_ok());
+    s.batch.pd_retries.insert(j.key(), PdRetry::Preparing(rx));
+    s.link.respond(|cmd| match cmd.get("op").and_then(Value::as_str) {
+        Some("open") => vec![
+            v(r#"{"event":"opened","request_id":1,"slot_generation":1,"slot_context":128,"cached_tokens":4}"#),
+            v(r#"{"event":"batch_end","op":"open"}"#),
+        ],
+        _ => vec![
+            v(r#"{"event":"token","request_id":1,"slot_generation":1,"id":5}"#),
+            v(r#"{"event":"done","request_id":1,"slot_generation":1,"prompt_tokens":4,"completion_tokens":1,"finish_reason":"length","cached_tokens":4,"restore_seconds":0.002}"#),
+            v(r#"{"event":"batch_end","op":"prefill"}"#),
+        ],
+    });
+
+    assert!(s.batch.admit().expect("admit prepared PD retry"));
+    s.batch.command(crate::dict! {"op" => "prefill", "request_id" => 1i64}, Some(0)).expect("prefill+done");
+
+    let lines: Vec<String> =
+        s.sink.lines().into_iter().filter(|l| l.starts_with("crucible_prefix_cache ")).collect();
+    assert_eq!(lines.len(), 1, "expected 1 prefix cache line, got {lines:?}");
+    assert_eq!(
+        lines[0],
+        r#"crucible_prefix_cache {"request_id": 1, "prompt_tokens": 4, "cached_tokens": 4, "hit_pct": 100.0, "prefill_tokens": 0, "restore_ms": 2.0, "cache_control": "refresh"}"#
+    );
+}

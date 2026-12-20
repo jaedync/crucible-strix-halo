@@ -948,6 +948,18 @@ fn actions() -> Vec<Action> {
             required: false,
         },
         Action {
+            option_strings: vec!["--log-prefix-cache".into()],
+            dest: "log_prefix_cache".into(),
+            kind: Kind::StoreTrue,
+            convert: None,
+            choices: None,
+            default: Arg::Bool(false),
+            default_is_str: false,
+            metavar: None,
+            help: Some("Log one stderr line per completed request with prefix-cache hit and miss counts. CRUCIBLE_LOG_PREFIX_CACHE=1 does the same. Off by default.".into()),
+            required: false,
+        },
+        Action {
             option_strings: vec!["--content-special-tokens".into()],
             dest: "content_special_tokens".into(),
             kind: Kind::Store,
@@ -1340,5 +1352,14 @@ mod tests {
         let d1 = Args(p.parse_args(&["/tmp/ckpt".into(), "--memory-reserve-gib".into(), "12".into()]).expect("12"));
         assert_eq!(d1.int("memory_reserve_gib"), Some(12));
         assert!(p.parse_args(&["/tmp/ckpt".into(), "--memory-reserve-gib".into(), "nope".into()]).is_err());
+    }
+
+    #[test]
+    fn log_prefix_cache_flag_defaults_off_and_parses() {
+        let p = parser("crucible-server", "0.50.0", 80);
+        let d0 = Args(p.parse_args(&["/tmp/ckpt".into()]).expect("default"));
+        assert!(!d0.flag("log_prefix_cache"));
+        let d1 = Args(p.parse_args(&["/tmp/ckpt".into(), "--log-prefix-cache".into()]).expect("enabled"));
+        assert!(d1.flag("log_prefix_cache"));
     }
 }

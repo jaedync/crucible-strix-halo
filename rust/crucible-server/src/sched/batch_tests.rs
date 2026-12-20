@@ -2402,5 +2402,147 @@ fn test_phase2c_audit_regressions_c1_h2_m1_m4_l2() {
     }
 }
 
+#[test]
+fn test_prefix_cache_logging_default_off_emits_nothing() {
+    let mut s = scripted();
+    s.batch.free_contexts = vec![128];
+    s.link.respond(|cmd| match cmd.get("op").and_then(Value::as_str) {
+        Some("open") => vec![
+            v(r#"{"event":"opened","request_id":1,"slot_generation":1,"slot_context":128,"cached_tokens":3}"#),
+            batch_end("open"),
+        ],
+        _ => vec![
+            token(1, 1, 7),
+            v(r#"{"event":"done","request_id":1,"slot_generation":1,"prompt_tokens":5,"completion_tokens":1,"finish_reason":"length","cached_tokens":3,"restore_seconds":0.01}"#),
+            batch_end("prefill"),
+        ],
+    });
+    let j = job(r#"{"ids": [1, 2, 3, 4, 5], "max_tokens": 1, "cache_control": "auto"}"#);
+    assert!(s.batch.open(&j, 128).expect("open"));
+    assert!(s.batch.command(crate::dict! {"op" => "prefill", "request_id" => 1i64}, Some(2)).is_ok());
+    assert!(
+        !s.sink.lines().iter().any(|l| l.starts_with("crucible_prefix_cache ")),
+        "expected no prefix cache line when disabled, got {:?}",
+        s.sink.lines()
+    );
+}
+
+#[test]
+fn test_prefix_cache_logging_emits_once_on_done_with_restore_ms() {
+    let mut s = scripted();
+    s.batch.shared.config_mut().log_prefix_cache = true;
+    s.batch.free_contexts = vec![128, 128];
+    s.link.respond(|cmd| {
+        let op = cmd.get("op").and_then(Value::as_str).unwrap_or("");
+        let rid = int_of(cmd.get("request_id")).unwrap_or(1);
+        match (op, rid) {
+            ("open", 1) => vec![
+                v(r#"{"event":"opened","request_id":1,"slot_generation":1,"slot_context":128,"cached_tokens":4}"#),
+                batch_end("open"),
+            ],
+            ("prefill", 1) => vec![
+                token(1, 1, 7),
+                // Final done reports deferred cached_tokens (6) and restore_seconds (0.0125).
+                v(r#"{"event":"done","request_id":1,"slot_generation":1,"prompt_tokens":10,"completion_tokens":1,"finish_reason":"length","cached_tokens":6,"restore_seconds":0.0125}"#),
+                batch_end("prefill"),
+            ],
+            ("open", 2) => vec![
+                v(r#"{"event":"opened","request_id":2,"slot_generation":2,"slot_context":128,"cached_tokens":0}"#),
+                batch_end("open"),
+            ],
+            ("prefill", 2) => vec![
+                token(2, 2, 9),
+                v(r#"{"event":"done","request_id":2,"slot_generation":2,"prompt_tokens":8,"completion_tokens":1,"finish_reason":"length","cached_tokens":0}"#),
+                batch_end("prefill"),
+            ],
+            _ => vec![batch_end(op)],
+        }
+    });
+
+    let j1 = job(r#"{"ids": [1,2,3,4,5,6,7,8,9,10], "max_tokens": 1, "cache_control": "auto"}"#);
+    j1.turn_set("client_request_id", Value::str("sess-a-1"));
+    assert!(s.batch.open(&j1, 128).expect("open 1"));
+    // No line yet on opened alone; wait for final done.
+    assert!(
+        !s.sink.lines().iter().any(|l| l.starts_with("crucible_prefix_cache ")),
+        "must not emit on opened before final done: {:?}",
+        s.sink.lines()
+    );
+    s.batch.command(crate::dict! {"op" => "prefill", "request_id" => 1i64}, Some(6)).expect("prefill 1");
+
+    let j2 = job(r#"{"ids": [1,2,3,4,5,6,7,8], "max_tokens": 1, "cache_control": "bypass"}"#);
+    j2.turn_set("client_request_id", Value::str("bad\nsecret"));
+    assert!(s.batch.open(&j2, 128).expect("open 2"));
+    s.batch.command(crate::dict! {"op" => "prefill", "request_id" => 2i64}, Some(8)).expect("prefill 2");
+
+    let lines: Vec<String> =
+        s.sink.lines().into_iter().filter(|l| l.starts_with("crucible_prefix_cache ")).collect();
+    assert_eq!(lines.len(), 2, "expected one line per completed request, got {lines:?}");
+    assert_eq!(
+        lines[0],
+        r#"crucible_prefix_cache {"request_id": 1, "client_request_id": "sess-a-1", "prompt_tokens": 10, "cached_tokens": 6, "hit_pct": 60.0, "prefill_tokens": 4, "restore_ms": 12.5, "cache_control": "auto"}"#
+    );
+    assert_eq!(
+        lines[1],
+        r#"crucible_prefix_cache {"request_id": 2, "prompt_tokens": 8, "cached_tokens": 0, "hit_pct": 0.0, "prefill_tokens": 8, "cache_control": "bypass"}"#
+    );
+}
+
+#[test]
+fn test_prefix_cache_logging_lifo_pause_resume_emits_once_with_original_id_and_prompt() {
+    let mut s = scripted();
+    s.batch.shared.config_mut().log_prefix_cache = true;
+    s.batch.free_contexts = vec![128];
+    s.link.respond(|cmd| {
+        let op = cmd.get("op").and_then(Value::as_str).unwrap_or("");
+        let rid = int_of(cmd.get("request_id")).unwrap_or(1);
+        match (op, rid) {
+            ("open", 1) => vec![
+                v(r#"{"event":"opened","request_id":1,"slot_generation":1,"slot_context":128,"cached_tokens":6}"#),
+                batch_end("open"),
+            ],
+            ("prefill", 1) => vec![
+                token(1, 1, 42),
+                v(r#"{"event":"paused","request_id":1,"slot_generation":1,"reason":"kv_pool_lifo"}"#),
+                batch_end("prefill"),
+            ],
+            ("open", 2) => vec![
+                v(r#"{"event":"opened","request_id":2,"slot_generation":2,"slot_context":128,"cached_tokens":11}"#),
+                batch_end("open"),
+            ],
+            ("prefill", 2) => vec![
+                token(2, 2, 43),
+                v(r#"{"event":"done","request_id":2,"slot_generation":2,"prompt_tokens":11,"completion_tokens":1,"finish_reason":"length","cached_tokens":11,"restore_seconds":0.004}"#),
+                batch_end("prefill"),
+            ],
+            _ => vec![batch_end(op)],
+        }
+    });
+
+    let j = job(r#"{"ids": [1,2,3,4,5,6,7,8,9,10], "max_tokens": 2, "cache_control": "auto"}"#);
+    j.turn_set("client_request_id", Value::str("sess-pause"));
+    assert!(s.batch.open(&j, 128).expect("open 1"));
+    s.batch.command(crate::dict! {"op" => "prefill", "request_id" => 1i64}, Some(4)).expect("prefill+pause");
+    assert_eq!(s.batch.paused.len(), 1);
+    assert!(
+        !s.sink.lines().iter().any(|l| l.starts_with("crucible_prefix_cache ")),
+        "must not emit while paused: {:?}",
+        s.sink.lines()
+    );
+
+    // Resume via admit (frees slot_context=128 -> open_resumed uses engine request_id=2).
+    assert!(s.batch.admit().expect("admit paused"));
+    assert!(s.batch.active.contains_key(&2));
+    s.batch.command(crate::dict! {"op" => "prefill", "request_id" => 2i64}, Some(0)).expect("resumed prefill+done");
+
+    let lines: Vec<String> =
+        s.sink.lines().into_iter().filter(|l| l.starts_with("crucible_prefix_cache ")).collect();
+    assert_eq!(lines.len(), 1, "LIFO pause/resume must emit exactly one line, got {lines:?}");
+    assert_eq!(
+        lines[0],
+        r#"crucible_prefix_cache {"request_id": 1, "client_request_id": "sess-pause", "prompt_tokens": 10, "cached_tokens": 6, "hit_pct": 60.0, "prefill_tokens": 4, "restore_ms": 4.0, "cache_control": "auto"}"#
+    );
+}
+
 #[allow(dead_code)] // a type check of the test seam
 fn _uses(_: LiveRequest, _: SubmitOptions) {}

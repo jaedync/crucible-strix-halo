@@ -172,6 +172,9 @@ pub fn build_native_backend_with_mode(
         if let Some(lookup) = arg_int(call.get("lookup")) {
             opts.lookup = lookup;
         }
+        if let Some(v) = arg_bool(call.get("log_prefix_cache")) {
+            opts.log_prefix_cache = v;
+        }
         let backend = EngineBackend::start(opts).map_err(map_sched_error)?;
         return Ok(backend);
     }
@@ -218,6 +221,9 @@ pub fn build_native_backend_with_mode(
     }
     if let Some(v) = arg_str(call.get("fit")) {
         opts.fit = v;
+    }
+    if let Some(v) = arg_bool(call.get("log_prefix_cache")) {
+        opts.log_prefix_cache = v;
     }
     let ckpt_path = std::path::PathBuf::from(&opts.checkpoint);
     let plugin_env = std::env::var("CRUCIBLE_PLUGIN_DIR").ok();

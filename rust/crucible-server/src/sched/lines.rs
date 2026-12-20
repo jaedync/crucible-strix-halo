@@ -13,8 +13,8 @@ use std::sync::Mutex;
 pub use crate::metrics::{
     advance_seq_match, client_request_id as client_request_id_str, count_pass, count_token, count_token_seqs,
     decode_line, draft_position_fields, emit_turn, engine_error_line, engine_exit_line, file_id, final_decode_line,
-    finalize, load_fields, note_token, prefill_line, request_line, turn_line, Trace, TraceEntry, CHUNK_LIMIT,
-    DECODE_LINE_SECONDS, MARKERS, STAGE_STATES, STAGE_WAIT_CAUSES, TRACE_LIMIT,
+    finalize, load_fields, note_token, prefix_cache_line, prefill_line, request_line, restore_seconds_of, turn_line,
+    Trace, TraceEntry, CHUNK_LIMIT, DECODE_LINE_SECONDS, MARKERS, STAGE_STATES, STAGE_WAIT_CAUSES, TRACE_LIMIT,
 };
 pub use crate::metrics_load::ENGINE_ID_DIGITS;
 
