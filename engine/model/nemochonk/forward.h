@@ -291,7 +291,7 @@ class Network final : public Model {
 #ifdef __HIPCC__
     for (int i=0;i<slots;++i) {
       if (slots>1 && !exact_ && !slots_[i]->prior.Data()) slots_[i]->prior.Allocate(kVocab*sizeof(float));
-      if (slots>1 && resume && !exact_ && !slots_[i]->prompt.Data()) slots_[i]->prompt.Allocate(kBank+kWidth*sizeof(float));
+      if (slots>1 && resume && NeedsRebase() && !slots_[i]->prompt.Data()) slots_[i]->prompt.Allocate(kBank+kWidth*sizeof(float));
     }
     if (!packed_logits_.Data()) packed_logits_.Allocate(gpu::kBatchRows*kVocab*sizeof(float));
     if (!metadata_.Data()) metadata_.Allocate(sizeof(gpu::Pass));
@@ -318,6 +318,7 @@ class Network final : public Model {
                       "|draft=" + (draft ? "1" : "0") + "|ablate=";
     if (!ablation_active_) key += "none";
     else key += std::string(ablate_request_mode_ ? "req:" : "proc:") + ablation_sha256_;
+    if (!exact_ && !NeedsRebase()) key += "|reply=decode";
     return key;
   }
   uint32_t ConfigureKvPool(uint32_t requested_pages, int slots, bool resume) override {
@@ -552,6 +553,7 @@ class Network final : public Model {
       Model::Prefill(ids,pos,logits,mtp);
     }
   }
+#if !NEMOCHONK_REUSE_REPLY
   bool NeedsRebase() const override { return !exact_; }
   void SavePrompt() override {
     if (exact_) return;
@@ -573,6 +575,7 @@ class Network final : public Model {
       ids = ids.subspan(part.size());
     }
   }
+#endif  // !NEMOCHONK_REUSE_REPLY
 #endif
   void Save() override {
 #ifdef __HIPCC__

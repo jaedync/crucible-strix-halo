@@ -85,6 +85,32 @@ RunOut RunSingle(EngineBackend& engine, SessionBackend& session, uint64_t id, co
   return out;
 }
 
+// Reopening the committed prefix must reproduce its last prediction from the
+// saved hidden row. Check both a full page and a partial tail past 512 rows.
+void TestReplyReuse(const char* ckpt) {
+  auto engine = LoadEngineBackend({ckpt, 4096, 16, -1});
+  SessionConfig sc;
+  sc.slots = 2;
+  auto session = engine->CreateSession(sc);
+  for (int n : {128, 135}) {
+    OpenRequest r;
+    r.ids = MakePrompt(n, n);
+    r.max_tokens = 641;
+    r.default_stop = false;
+    r.spec = 3;
+    const auto reply = RunSingle(*engine, *session, 1, r, false);
+    REQUIRE(reply.tokens.size() == size_t(r.max_tokens), "short reply");
+    r.ids.insert(r.ids.end(), reply.tokens.begin(), reply.tokens.end() - 1);
+    r.max_tokens = 1;
+    const auto opened = session->Open(2, r);
+    REQUIRE(opened.at(0).cached_tokens == r.ids.size(), "truncated reply checkpoint");
+    const auto events = session->PrefillBatch({2});
+    REQUIRE(events.at(0).kind == CRUCIBLE_EVENT_TOKEN && events[0].token == reply.tokens.back(),
+            "wrong prediction from restored reply");
+  }
+  std::puts("PASS full and partial reply checkpoints");
+}
+
 void TestConcurrencyC16AndParity(const char* ckpt) {
   std::printf("[1/4] Testing C=1..16 concurrency soak and bitwise parity...\n");
   std::fflush(stdout);
@@ -670,8 +696,12 @@ void TestPhase2CDynamicSegmentsLifoAndCeiling(const char* ckpt) {
 
 int main(int argc, char** argv) try {
   if (argc != 2 && argc != 3) {
-    std::fprintf(stderr, "usage: %s <checkpoint_dir> [ablate_safetensors]\n", argv[0]);
+    std::fprintf(stderr, "usage: %s <checkpoint_dir> [ablate_safetensors|--reply-reuse]\n", argv[0]);
     return 2;
+  }
+  if (argc == 3 && std::strcmp(argv[2], "--reply-reuse") == 0) {
+    TestReplyReuse(argv[1]);
+    return 0;
   }
   TestConcurrencyC16AndParity(argv[1]);
   TestSpillReloadThermalDropAndFifo(argv[1]);
