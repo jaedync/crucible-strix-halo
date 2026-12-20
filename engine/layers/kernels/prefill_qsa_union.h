@@ -989,8 +989,8 @@ __global__ void __launch_bounds__(256) QsaUnionStageKernel(QsaPrefill a, QsaUnio
                                                              StageU4[kStageLoaderVecs]>>;
     KLoaderBuf kr;
     VLoaderBuf vr;
-    using Key = StageKeyRows<Paged>;
-    Key ka, kb;  // the StageLoad positions of kr
+    using KeyRows = StageKeyRows<Paged>;
+    KeyRows ka, kb;  // the StageLoad positions of kr
     auto publish = [&](int j, int pos, int mask) {
       if (slice == 0) {
         keypos[j & 3][lane] = pos; keymask[j & 3][lane] = mask;
@@ -1004,7 +1004,7 @@ __global__ void __launch_bounds__(256) QsaUnionStageKernel(QsaPrefill a, QsaUnio
       }
     };
     // The StageLoad positions of step j; publishes key `lane` of step j.
-    auto keys = [&](int j, Key& akey, Key& bkey) {
+    auto keys = [&](int j, KeyRows& akey, KeyRows& bkey) {
       int pa, pb, ma, mb;
       StageKey(slist, n, end, j, Map == 0 ? lane : lo, pa, ma);
       if (Map == 1) StageKey(slist, n, end, j, 16 + lo, pb, mb);
@@ -1013,11 +1013,11 @@ __global__ void __launch_bounds__(256) QsaUnionStageKernel(QsaPrefill a, QsaUnio
       akey = StageRows<Paged, KvLayout>(q.c, pa);
       bkey = StageRows<Paged, KvLayout>(q.c, pb);
     };
-    auto load_k = [&](Key pa, Key pb) {
+    auto load_k = [&](KeyRows pa, KeyRows pb) {
       if constexpr (kQuantK) StageLoadQ8<kStageLoaderVecs, kStageLoaderDims>(kr, krs, end, pa.k, pb.k, g, slice, hi);
       else StageLoad<Map>(kr, krs, end, pa.k, pb.k, g, slice, hi);
     };
-    auto load_v = [&](Key pa, Key pb) {
+    auto load_v = [&](KeyRows pa, KeyRows pb) {
       if constexpr (KvLayout == kQsaKvLayoutQ8Q4_1) StageLoadQ4_1<kStageLoaderVecs, kStageLoaderDims>(vr, vrs, end, pa.v, pb.v, g, slice, hi);
       else if constexpr (KvLayout == kQsaKvLayoutQ8) StageLoadQ8<kStageLoaderVecs, kStageLoaderDims>(vr, vrs, end, pa.v, pb.v, g, slice, hi);
       else StageLoad<Map>(vr, vrs, end, pa.v, pb.v, g, slice, hi);
@@ -1037,7 +1037,7 @@ __global__ void __launch_bounds__(256) QsaUnionStageKernel(QsaPrefill a, QsaUnio
       else StageStoreV<Map, kStageLoaderVecs, kStageLoaderDims>(vt, vr, slice, lane);
     };
     StageBarrier();  // slist
-    Key a0, b0, a1, b1;
+    KeyRows a0, b0, a1, b1;
     keys(0, a0, b0);
     keys(1, a1, b1);
     load_k(a0, b0);
@@ -1048,7 +1048,7 @@ __global__ void __launch_bounds__(256) QsaUnionStageKernel(QsaPrefill a, QsaUnio
     for (int s = 0; s < steps; ++s) {
       // QK phase: V(s) to LDS, V(s + 1) loads (the positions of K(s + 1)), keys of step s + 2.
       store_v();
-      Key a2, b2;
+      KeyRows a2, b2;
       keys(s + 2, a2, b2);
       load_v(ka, kb);
       StageBarrier();
@@ -1278,8 +1278,8 @@ __global__ void __launch_bounds__(256) QsaUnionStage8Kernel(QsaPrefill a, QsaUni
                                                              StageU4[kStage8LoaderVecs]>>;
     KLoaderBuf kr;
     VLoaderBuf vr;
-    using Key = StageKeyRows<Paged>;
-    Key ka, kb;
+    using KeyRows = StageKeyRows<Paged>;
+    KeyRows ka, kb;
     auto publish = [&](int j, int pos, int mask) {
       if (slice == 0) {
         keypos[j & 3][lane] = pos; keymask[j & 3][lane] = mask;
@@ -1293,7 +1293,7 @@ __global__ void __launch_bounds__(256) QsaUnionStage8Kernel(QsaPrefill a, QsaUni
       }
     };
     // Uniform SMEM s_load of 8 ints/step (lgkmcnt, zero vmcnt) keeps K/V buffer loads in flight.
-    auto keys = [&](int j, Key& akey, Key& bkey) {
+    auto keys = [&](int j, KeyRows& akey, KeyRows& bkey) {
       int pa, pb, ma, mb;
       if constexpr (Map == 1) {
         StageKeys8Scalar(list, n, end, j, lo, pa, ma, pb, mb);
@@ -1305,11 +1305,11 @@ __global__ void __launch_bounds__(256) QsaUnionStage8Kernel(QsaPrefill a, QsaUni
       akey = StageRows<Paged, KvLayout>(q.c, pa);
       bkey = StageRows<Paged, KvLayout>(q.c, pb);
     };
-    auto load_k = [&](Key pa, Key pb) {
+    auto load_k = [&](KeyRows pa, KeyRows pb) {
       if constexpr (kQuantK) StageLoadQ8<kStage8LoaderVecs, kStage8LoaderDims>(kr, krs, end, pa.k, pb.k, g, slice, hi);
       else StageLoad<Map, kStage8LoaderVecs>(kr, krs, end, pa.k, pb.k, g, slice, hi);
     };
-    auto load_v = [&](Key pa, Key pb) {
+    auto load_v = [&](KeyRows pa, KeyRows pb) {
       if constexpr (KvLayout == kQsaKvLayoutQ8Q4_1) StageLoadQ4_1<kStage8LoaderVecs, kStage8LoaderDims>(vr, vrs, end, pa.v, pb.v, g, slice, hi);
       else if constexpr (KvLayout == kQsaKvLayoutQ8) StageLoadQ8<kStage8LoaderVecs, kStage8LoaderDims>(vr, vrs, end, pa.v, pb.v, g, slice, hi);
       else StageLoad<Map, kStage8LoaderVecs>(vr, vrs, end, pa.v, pb.v, g, slice, hi);
@@ -1328,7 +1328,7 @@ __global__ void __launch_bounds__(256) QsaUnionStage8Kernel(QsaPrefill a, QsaUni
       else if constexpr (KvLayout == kQsaKvLayoutQ8) StageStoreVQ8<kStage8LoaderVecs, kStage8LoaderDims>(vt, vr, slice, lane);
       else StageStoreV<Map, kStage8LoaderVecs, kStage8LoaderDims>(vt, vr, slice, lane);
     };
-    Key a0, b0, a1, b1;
+    KeyRows a0, b0, a1, b1;
     keys(0, a0, b0);
     keys(1, a1, b1);
     load_k(a0, b0);
@@ -1353,7 +1353,7 @@ __global__ void __launch_bounds__(256) QsaUnionStage8Kernel(QsaPrefill a, QsaUni
         StageBarrier();
       } else {
         store_v();
-        Key a2, b2;
+        KeyRows a2, b2;
         keys(s + 2, a2, b2);
         load_v(ka, kb);
         StageBarrier();
