@@ -208,13 +208,17 @@ Phase 2C replaces the monolithic startup KV slab with chunked dynamic GPU segmen
 - **Segment geometry**: each segment holds `1,024` 64-token pages (`421,789,696` bytes, `402.25 MiB` pure payload). `kKvMaxSegments = 256` covers up to `262,144` pages (`16,777,216` token-positions, `100.56 GiB`).
 - **Bitshift kernel addressing**: GPU kernels index segment tables with `uint32_t(pid) >> 10` and `uint32_t(pid) & 1023`. This avoids integer division instructions and keeps register spills at zero.
 - **Dedicated overflow slot**: segment table slot `256` holds private per-slot speculative overflow pages (`<= 6.59 MiB`). Overflow pages stay fixed and never relocate during contraction.
-- **Lean startup and on-demand expansion**: sessions start with `min_segments = 2` (`2,048` pages, `0.79 GiB`). When allocatable free and evictable pages fall below demand and host headroom (`MemAvailable - CmaFree` from `/proc/meminfo`) stays above `--memory-reserve-gib`, the engine allocates a new segment with `hipMalloc`, updates device pointer tables, and registers its pages in `KvPagePool`.
-- **Host-pressure and idle contraction**: `HostPressureReader` in [kv_spill_io.h](../engine/runtime/kv_spill_io.h) samples `/proc/meminfo` and optional `/proc/pressure/memory` (PSI `some avg10`). When host headroom drops below the reserve or a tail segment stays idle past the `45s` hysteresis window, the engine retires the tail segment:
-  1. Mark the tail segment `Retiring` so new allocations skip it.
-  2. Evict cold pages in the retiring segment (spilling to `--state-dir` when `SpillBudget` permits, or dropping in O(1)).
-  3. Relocate active pages from the retiring segment to lower segments with `CopyKvPageRowsKernel`, remap slot page tables, and call `hipStreamSynchronize`.
-  4. Release the retiring segment back to the OS with `hipFree`.
-  5. Keep at least `min_segments` and all pages required by active sessions.
+- **Lean startup and on-demand expansion**: by default, sessions start with `min_segments = 2` (`2,048` pages, `0.79 GiB`). When allocatable free and evictable pages fall below demand and host headroom (`MemAvailable - CmaFree` from `/proc/meminfo`) stays above `--memory-reserve-gib`, the engine allocates a new segment with `hipMalloc`, updates device pointer tables, and registers its pages in `KvPagePool`.
+- **Segment floor**: `--kv-min-segments N` sets the minimum number of resident segments at startup and during contraction.
+  The default, `0`, selects the model default, usually two segments. The limit is 256.
+  The engine limits the floor to available memory or refuses a layout that does not fit.
+- **Idle contraction**: `--kv-idle-shrink-seconds` sets the delay in seconds (default `45`, `0` disables it).
+  Active and cold pages together must occupy at most half the capacity of the remaining segments throughout the delay.
+  The last segment must contain no cold pages. Active pages must fit in free space in earlier segments.
+- **Memory pressure**: the pool can contract immediately when available memory falls below the reserve or memory PSI `some avg10` reaches `10`.
+  The pool can evict cold subtrees without a disk write. It relocates active pages before it releases a segment.
+  The counters in `stats` count all cold pages that contraction evicts, including descendants in other segments.
+  The pool logs eviction counts and the reason to stderr at most once every 30 seconds.
 
 ### Live mid-generation LIFO pause and resume
 
@@ -340,6 +344,8 @@ On Mistral 5 Nano, the route returns sanitized numeric metrics and opaque reques
     "deduplicated_pages": 0,
     "cow_copies": 0,
     "cold_evictions": 0,
+    "idle_shrink_evicted_pages": 0,
+    "pressure_shrink_evicted_pages": 0,
     "preemptions": 0,
     "segment_expands": 0,
     "segment_shrinks": 0
@@ -369,7 +375,10 @@ Dedicated segment table slot `256` (`kQsaOverflowSegId`) holds private per-slot 
 | `qwen4_dense` (BF16 pool) | 10 | 256 | BF16 | 1,392,640 | 356,515,840 (340.0 MiB) | per-slot fixed slab |
 | `qwen4_dense` (FP32 pool) | 10 | 256 | FP32 | 1,474,560 | 377,487,360 (360.0 MiB) | per-slot fixed slab |
 
-- **Lean startup and dynamic sizing**: sessions start at `min_segments = min(2, max_segments)` (`660.0 MiB` for `qwen4_moe`, `792.0 MiB` for `qwen4_exp`) instead of reserving static `[streams * ctx]` KV arenas. Segments expand on demand up to `max_segments` within live host memory headroom above `--host-reserve-mib` and contract back toward `min_segments` after the `45 s` idle hysteresis window (or host pressure) via `QsaCopyKvPageRowsKernel` active-page relocation, `hipStreamSynchronize(0)`, and `hipFree`.
+- **Lean startup and dynamic sizing**: the default floor is `min(2, max_segments)` (`660.0 MiB` for `qwen4_moe`, `792.0 MiB` for `qwen4_exp`).
+  The pool expands on demand within the available memory above `--host-reserve-mib`.
+  Idle contraction preserves cold prefixes. Pressure can evict them.
+  Before `hipFree`, the engine moves active pages with `QsaCopyKvPageRowsKernel` and calls `hipStreamSynchronize(0)`.
 - **O(1) GDN and PLE recurrent checkpoints**: each slot keeps its fixed-size GDN (`gstate`, `ghist`, `gpend`) and `ple_ring` slab plus its bounded MTP QSA cache (`--mtp-window`). Canonical FP32 recurrent checkpoints attach to 64-token prefix-tree nodes (`SaveRecurrentCheckpointAt`) so concurrent streams and returning turns share all ancestor QSA KV pages with zero copies.
 - **Tenant, addon, and multimodal isolation**: prefix keys include `StateTenant` (covering abliteration, runtime addons, and RoPE mode) and multimodal image span digests, and match boundaries never split inside an image span.
 - **Interleaved prefill LIFO safety**: if an interleaved decode pass pauses the prefilling slot itself via LIFO preemption, `PrefillBetween::abort` stops the remaining trunk layers immediately before touching freed pages.
@@ -447,7 +456,7 @@ Each compression ratio is a power of two that divides 64, so a compressed group 
 - The page table and the segment table stay at fixed device addresses and change in place, so captured graphs stay valid.
 - Page copies, extract, restore and partial tail transfers use `hipMemcpyAsync`. There are no new copy kernels.
 - The decode path reads `CheapClock()` (one steady clock read and one lock-free atomic thermal read; zero sysfs or procfs reads, issue #168). Maintenance and release spill paths call `NowClock()` to refresh wall calendar day and temperature.
-- The idle high-usage threshold equals the shrink cap, `(segments - 1) * pages_per_segment / 2` (same rule as #176).
+- The pool counts active and cold pages against the idle cap, `(segments - 1) * pages_per_segment / 2` (same rule as #176).
 
 ### Serve session wiring and telemetry
 

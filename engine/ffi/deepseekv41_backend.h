@@ -2002,6 +2002,7 @@ class DeepseekV41HostServe final : public ServeBackend {
       else if (a == "--state-disk-gib") sc.state_disk_gib = ParseStrictIntArg(need("--state-disk-gib"), 1, 65536, "--state-disk-gib");
       else if (a == "--state-disk-write-gib-per-day") sc.state_disk_write_gib_per_day = ParseStrictIntArg(need("--state-disk-write-gib-per-day"), 0, 65536, "--state-disk-write-gib-per-day");
       else if (a == "--state-disk-write-delay-ms") sc.state_disk_write_delay_ms = ParseStrictIntArg(need("--state-disk-write-delay-ms"), 0, 60000, "--state-disk-write-delay-ms");
+      else if (a == "--kv-idle-shrink-seconds") sc.kv_idle_shrink_seconds = ParseKvIdleShrinkSeconds(need(a.c_str()));
       else if (a == "--kv-pages-per-segment" || a == "--kv-pool-pages") {
         const int v = ParseStrictIntArg(need(a.c_str()), 1, int(crucible::deepseekv41::kDsv41KvMaxPagesPerSeg), a.c_str());
         if (!crucible::deepseekv41::IsValidDsv41PagesPerSegment(uint32_t(v))) {
@@ -2009,7 +2010,8 @@ class DeepseekV41HostServe final : public ServeBackend {
         }
         (a == "--kv-pages-per-segment" ? sc.kv_pages_per_segment : sc.kv_pool_pages) = uint32_t(v);
       } else if (a == "--kv-min-segments" || a == "--kv-max-segments") {
-        const int v = ParseStrictIntArg(need(a.c_str()), 1, int(crucible::deepseekv41::kDsv41KvMaxSegments), a.c_str());
+        const int v = ParseStrictIntArg(need(a.c_str()), a == "--kv-min-segments" ? 0 : 1,
+                                        int(crucible::deepseekv41::kDsv41KvMaxSegments), a.c_str());
         (a == "--kv-min-segments" ? sc.kv_min_segments : sc.kv_max_segments) = uint32_t(v);
       }
       else if (a == "--mtp-window") mtp_window = ParseStrictIntArg(need("--mtp-window"), 0, 262144, "--mtp-window");

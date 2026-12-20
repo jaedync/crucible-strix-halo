@@ -8,8 +8,10 @@ pub const PREFIXES: [&str; 3] =
     ["duplicate request field: ", "MTP cache allocation failed: ", "MTP cache initialization failed: "];
 
 /// server/engine_messages.py: KNOWN
-pub const KNOWN: [&str; 359] = [
+pub const KNOWN: [&str; 361] = [
     "--dflash is only supported on Qwen4 GPU builds",
+    "--kv-idle-shrink-seconds must be finite and nonnegative",
+    "--kv-min-segments must be in [0,256]",
     "--pd-native send requires --session-replay 0 or a state directory with slot resume and checkpoints disabled",
     "BindSlotLoopBanks: bank ID out of range",
     "BindSlotLoopBanks: no such stream",
@@ -423,7 +425,7 @@ mod tests {
 
     #[test]
     fn test_known_messages_are_sorted() {
-        assert_eq!(KNOWN.len(), 359);
+        assert_eq!(KNOWN.len(), 361);
         assert!(KNOWN.windows(2).all(|w| w[0] < w[1]), "sorted for the binary search");
     }
 

@@ -103,7 +103,7 @@ class NemoSession final : public ffi::SessionBackend {
         cache_budget_bytes_(size_t(std::max(0, cache_mib)) << 20), resume_(resume),
         constraints_(std::move(constraints)), start_time_(Clock::now()),
         reserve_bytes_(paged_opts.reserve_bytes),
-        idle_shrink_seconds_(paged_opts.idle_shrink_seconds > 0.0 ? paged_opts.idle_shrink_seconds : 45.0) {
+        idle_shrink_seconds_(paged_opts.idle_shrink_seconds >= 0.0 ? paged_opts.idle_shrink_seconds : 45.0) {
     Check(slots>=1 && slots<=kMaxSlots, "invalid slot count");
     slots_.resize(slots);
     for (int i=0;i<slots;++i) slots_[i].index = i;
@@ -324,6 +324,8 @@ class NemoSession final : public ffi::SessionBackend {
         << R"(,"deduplicated_pages":)" << stats.deduplicated_pages
         << R"(,"cow_copies":)" << stats.cow_copies
         << R"(,"cold_evictions":)" << stats.cold_evictions
+        << R"(,"idle_shrink_evicted_pages":)" << stats.idle_shrink_evicted_pages
+        << R"(,"pressure_shrink_evicted_pages":)" << stats.pressure_shrink_evicted_pages
         << R"(,"preemptions":)" << stats.preemptions
         << R"(,"segment_expands":)" << stats.segment_expands
         << R"(,"segment_shrinks":)" << stats.segment_shrinks << "}}";
@@ -1067,17 +1069,7 @@ class NemoSession final : public ffi::SessionBackend {
     return PoolClock{now_s, day_id, thermal_.CachedCelsius()};
   }
   void TouchHighUsageIfNeeded() {
-    if (!kv_pool_) return;
-    const uint32_t segs = kv_pool_->AllocatedSegments();
-    const uint32_t pps = kv_pool_->PagesPerSegment();
-    if (segs <= kv_pool_->MinSegments()) {
-      last_high_usage_s_ = ElapsedSeconds();
-      return;
-    }
-    const uint32_t high_threshold = (segs - 1) * pps / 2;
-    if (kv_pool_->Counts().active_unique_pages > high_threshold) {
-      last_high_usage_s_ = ElapsedSeconds();
-    }
+    if (kv_pool_ && !kv_pool_->WithinIdleShrinkCap()) last_high_usage_s_ = ElapsedSeconds();
   }
   // Pages that a new allocation can use without evicting cold cache. Cold pages count only while a
   // recent expansion hit the host-RAM reserve or a failed GTT allocation: while headroom permits,
@@ -1170,7 +1162,7 @@ class NemoSession final : public ffi::SessionBackend {
     }
     return expanded_any;
   }
-  bool ExecuteShrinkTailSegment(bool allow_spill_cold) {
+  bool ExecuteShrinkTailSegment(bool allow_spill_cold, ShrinkReason reason = ShrinkReason::Manual) {
     if (!kv_pool_) return false;
     DrainSpillCompletions();
     if (kv_pool_->HasRetiringSegment()) {
@@ -1180,7 +1172,7 @@ class NemoSession final : public ffi::SessionBackend {
     const PoolClock clk = NowClock();
     // M3: Never transition cold pages into Spilling when --state-dir is not configured.
     const bool can_spill = allow_spill_cold && spill_store_ != nullptr;
-    const auto sr = kv_pool_->BeginShrinkTailSegment(clk, can_spill);
+    const auto sr = kv_pool_->BeginShrinkTailSegment(clk, can_spill, reason);
     if (!sr.started) return false;
     // Enqueue any cold pages from the retiring segment that entered Spilling before relocation.
     auto enqueued = kv_pool_->DrainEnqueuedSpills();
@@ -1227,7 +1219,7 @@ class NemoSession final : public ffi::SessionBackend {
     if (host_tight) {
       // Immediate pressure relief: drop cold pages in retiring tail segment(s) and hipFree!
       while (kv_pool_->CanShrinkTailSegment()) {
-        if (!ExecuteShrinkTailSegment(/*allow_spill_cold=*/false)) break;
+        if (!ExecuteShrinkTailSegment(/*allow_spill_cold=*/false, ShrinkReason::Pressure)) break;
         const HostPressureSample after = pressure_.ReadFresh();
         if (after.valid && after.host_available_bytes >= reserve_bytes_ &&
             (!after.psi_some_avg10.has_value() || *after.psi_some_avg10 < 10.0)) {
@@ -1236,12 +1228,9 @@ class NemoSession final : public ffi::SessionBackend {
       }
       return;
     }
-    const double now_s = ElapsedSeconds();
-    const uint32_t segs = kv_pool_->AllocatedSegments();
-    const uint32_t pps = kv_pool_->PagesPerSegment();
-    const uint32_t idle_cap = (segs - 1) * pps / 2;
-    if (kv_pool_->Counts().active_unique_pages <= idle_cap && (now_s - last_high_usage_s_) >= idle_shrink_seconds_) {
-      ExecuteShrinkTailSegment(/*allow_spill_cold=*/spill_store_ != nullptr);
+    if (idle_shrink_seconds_ > 0.0 && ElapsedSeconds() - last_high_usage_s_ >= idle_shrink_seconds_ &&
+        kv_pool_->CanIdleShrinkTailSegment()) {
+      ExecuteShrinkTailSegment(/*allow_spill_cold=*/false, ShrinkReason::Idle);
     }
   }
   std::string ComputePressureState(double now_mono, const PoolCounts& counts, const HostPressureSample& ps) const {
@@ -1886,7 +1875,7 @@ template<class Network> class NemoEngine final : public ffi::EngineBackend {
         throw ffi::Failure(CRUCIBLE_E_REFUSED,"NemoChonk unified KV pool needs more free UMA memory for this context");
       }
       // Phase 2C: Chunked dynamic GPU segments (1024 pages = 402.25 MiB each).
-      // Start lean with min_segments=2 (~804.5 MiB) and expand smoothly on demand up to max_uma_segs!
+      // An explicit floor can exceed the non-fit target, but never the UMA limit.
       // M2: Always round up target_pages to full segments and guarantee max_segs >= min_ctx_segs.
       const uint64_t target_pages = cfg.fit
           ? std::min<uint64_t>(max_uma_pages, uint64_t(kKvMaxSegments) * kKvDefaultPagesPerSegment)
@@ -1895,11 +1884,12 @@ template<class Network> class NemoEngine final : public ffi::EngineBackend {
                                max_uma_pages);
       const uint32_t target_segs = uint32_t((target_pages + kKvDefaultPagesPerSegment - 1) / kKvDefaultPagesPerSegment);
       const uint32_t max_segs = std::clamp<uint32_t>(
-          std::min<uint32_t>(target_segs, uint32_t(std::min<uint64_t>(max_uma_segs, kKvMaxSegments))),
+          std::min<uint32_t>(std::max(target_segs, cfg.kv_min_segments),
+                             uint32_t(std::min<uint64_t>(max_uma_segs, kKvMaxSegments))),
           min_ctx_segs, kKvMaxSegments);
       paged_opts.kv_pages_per_segment = kKvDefaultPagesPerSegment;
       paged_opts.kv_max_segments = max_segs;
-      paged_opts.kv_min_segments = std::min<uint32_t>(2u, max_segs);
+      paged_opts.kv_min_segments = std::min(cfg.kv_min_segments ? cfg.kv_min_segments : 2u, max_segs);
     }
 #endif
     auto session = std::make_unique<NemoSession>(

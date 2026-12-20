@@ -10,6 +10,16 @@ Crucible keeps the attention state of each conversation, so a later turn pays on
 | Host cache (`--conversation-cache-mib`) | Resume points of recent conversations | By real size: about 26.5 KB a token plus about 150 MB a state |
 | Disk cache (`--state-dir`) | Reusable pages and checkpoints, or legacy states, across restarts | By real size, up to `--state-disk-gib` |
 
+## Pauses between turns
+
+With normal memory headroom, idle contraction keeps cached prefixes in RAM, even without `--state-dir`.
+The paged KV pool can release unused capacity after 45 seconds.
+Use `--kv-idle-shrink-seconds 0` to disable idle contraction.
+Use `--kv-min-segments N` to keep at least N segments resident, subject to the memory limit.
+
+Memory pressure can still cause immediate eviction. Check `stats.pressure_shrink_evicted_pages` and
+`stats.idle_shrink_evicted_pages` at `GET /v1/crucible/kv-pool` to identify the cause.
+
 ## What the server writes to `--state-dir`
 
 **Unified paged KV pool.** In paged mode, NemoChonk, Qwen4, Flash-Next, GLM-5.3 and DeepSeek-V4.1 write to

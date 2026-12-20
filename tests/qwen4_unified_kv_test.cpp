@@ -1644,6 +1644,57 @@ void TestSsdReloadExpandsBeforeEvicting() {
   std::printf("PASS TestSsdReloadExpandsBeforeEvicting\n");
 }
 
+// #207: the two-page prefix spans the last two segments and fits exactly at the idle cap.
+static void CheckIdleContraction(double seconds, bool cache) {
+  MockQsaKvSlab slab(8192, 256, 2);
+  QsaKvPoolOptions opts;
+  opts.max_slots = 2;
+  opts.pages_per_segment = 2;
+  opts.min_segments = 2;
+  opts.max_segments = 3;
+  opts.page_payload_bytes = 8192;
+  opts.recurrent_checkpoint_bytes = 256;
+  opts.cache_budget_bytes = 8192;
+  opts.idle_shrink_seconds = seconds;
+  QsaUnifiedKvController ctrl(slab, opts);
+  ctrl.SetHostPressureOverrideForTest(crucible::nemochonk::HostPressureSample{64ULL << 30, 0.0, true});
+  auto prefix = MakeTokens(500, 128);
+  CHECK(ctrl.OpenRequest(1, 0, 1, kLocalTenant, MakeTokens(10, 192), {}, "auto").ok);
+  CHECK(ctrl.OpenRequest(2, 1, 2, kLocalTenant, prefix, {}, "auto").ok);
+  if (cache) {
+    ctrl.CanonicalizeCompleted(1, 128);
+    ctrl.SaveRecurrentCheckpointAt(1, 128);
+  }
+  ctrl.ReleaseSlot(1, 128, cache);
+  ctrl.ReleaseSlot(0, 192, false);
+  const auto& pool = ctrl.Pool();
+  CHECK(pool.AllocatedSegments() == 3);
+  CHECK(pool.Counts().cold_cached_pages == (cache ? 2u : 0u));
+  CHECK(pool.SegmentSnapshots().back().pages_cold == (cache ? 1u : 0u));
+  ctrl.AdvanceTimeForTest(std::chrono::seconds(3600));
+  ctrl.TickMaintenance();
+  CHECK(pool.AllocatedSegments() == (cache || seconds == 0.0 ? 3u : 2u));
+  CHECK(pool.Stats().cold_evictions == 0);
+  if (cache) {
+    prefix.push_back(42);
+    const auto hit = ctrl.OpenRequest(3, 1, 3, kLocalTenant, prefix, {}, "auto");
+    CHECK(hit.ok && hit.matched_tokens == 128);
+    ctrl.ReleaseSlot(1, 129, true);
+  }
+  CHECK(ctrl.OpenRequest(4, 0, 4, kLocalTenant, MakeTokens(900, 1), {}, "auto").ok);
+  ctrl.SetHostPressureOverrideForTest(crucible::nemochonk::HostPressureSample{64ULL << 30, 10.0, true});
+  ctrl.TickMaintenance();
+  CHECK(pool.AllocatedSegments() == 2);
+  CHECK(pool.Counts().active_unique_pages == 1);
+  CHECK(pool.Stats().cold_evictions == (cache ? 1u : 0u));
+  const auto json = ctrl.KvPoolStatusJson();
+  CHECK(json.find(R"("idle_shrink_evicted_pages":0)") != std::string::npos);
+  CHECK(json.find(cache ? R"("pressure_shrink_evicted_pages":1)" : R"("pressure_shrink_evicted_pages":0)") !=
+        std::string::npos);
+  ctrl.ReleaseSlot(0, 1, false);
+  pool.CheckInvariants();
+}
+
 // #176: a turn whose active pages sit between the shrink cap (half of the remaining segments) and
 // the old 3/4 high-usage threshold did not reset the idle timer, so the tail segment shrank and
 // evicted its cache right after Close.
@@ -1663,13 +1714,15 @@ void TestIdleTimerResetsAboveShrinkCap() {
   CHECK(ctrl.OpenRequest(1, 0, 1, kLocalTenant, MakeTokens(1000, 192), {}, "auto").ok);
   CHECK(ctrl.OpenRequest(2, 1, 1, kLocalTenant, MakeTokens(5000, 192), {}, "auto").ok);
   CHECK(ctrl.Pool().AllocatedSegments() == 2);
-  ctrl.ReleaseSlot(0, 192, /*keep_in_cache=*/true);
+  // Leave no cold pages behind, so only the timer can block retirement after the commit.
+  ctrl.ReleaseSlot(0, 192, /*keep_in_cache=*/false);
   // Three active pages exceed the two-page idle threshold. Decode commands skip TickMaintenance,
   // so the commit itself must restart the idle timer.
   ctrl.AdvanceTimeForTest(std::chrono::seconds(46));
   const std::vector<int32_t> tok{7};
   CHECK(ctrl.CommitDecodeTokens(1, tok).outcome == QsaCommitOutcome::Ok);
-  ctrl.ReleaseSlot(1, 193, /*keep_in_cache=*/true);
+  ctrl.ReleaseSlot(1, 193, /*keep_in_cache=*/false);
+  CHECK(ctrl.Pool().Counts().cold_cached_pages == 0);
   CHECK(ctrl.Pool().AllocatedSegments() == 2);
   ctrl.AdvanceTimeForTest(std::chrono::seconds(46));
   ctrl.TickMaintenance();
@@ -1814,6 +1867,10 @@ int main() {
   TestBoundedProtectedDiskCapAndRestartPersistence();
   TestDecodeCommandsDoNoHostProbes();
   TestExpandBeforeEvictingColdPages();
+  CheckIdleContraction(45.0, true);
+  CheckIdleContraction(45.0, false);
+  CheckIdleContraction(0.0, false);
+  CheckIdleContraction(0.0, true);
   TestIdleTimerResetsAboveShrinkCap();
   TestSsdReloadExpandsBeforeEvicting();
   TestBackoffSuppressesLowWaterProbesWithZeroColdPages();

@@ -1264,6 +1264,44 @@ void TestDeferredCanonicalizationAndAuxiliarySpillBudget() {
 }
 
 // 13. Phase 2C: Dynamic segment expand, shrink, active-page relocation, spill-while-retiring, and telemetry counts.
+void TestColdTailShrinkPolicy() {
+  KvPagePoolConfig cfg;
+  cfg.pages_per_segment = 2;
+  cfg.min_segments = cfg.initial_segments = 2;
+  cfg.max_segments = 3;
+  KvPagePool pool(cfg);
+  PoolClock clk{3600.0, 1, 45.0};
+  CHECK(pool.ExpandSegment());
+  const auto pin = MakeTokens(1, 4 * kKvPageTokens);
+  const auto prefix = MakeTokens(800, 2 * kKvPageTokens);
+  CHECK(pool.OpenSequence(1, kLocalTenant, pin, {}, clk, 1));
+  CHECK(pool.OpenSequence(2, kLocalTenant, std::span(prefix).first(kKvPageTokens), {}, clk, 2));
+  CHECK(pool.ReleaseSequence(1, false));
+  // The second block lands outside the tail. Retiring its parent also evicts this child.
+  CHECK(pool.AppendTokens(2, std::span(prefix).last(kKvPageTokens), clk).status == GrowStatus::Ok);
+  CHECK(pool.ReleaseSequence(2, true));
+  CHECK(pool.TailSegmentColdPages() == 1);
+  CHECK(!pool.BeginShrinkTailSegment(clk, false, ShrinkReason::Idle).started);
+  CHECK(pool.Stats().cold_evictions == 0);
+  CHECK(pool.PlanPrefix(kLocalTenant, prefix).matched_nodes.size() == 2);
+  const auto shrink = pool.BeginShrinkTailSegment(clk, false, ShrinkReason::Pressure);
+  CHECK(shrink.started && shrink.cold_pages_evicted == 2);
+  CHECK(pool.Stats().pressure_shrink_evicted_pages == 2);
+  CHECK(pool.Stats().idle_shrink_evicted_pages == 0);
+  CHECK(pool.FinalizeShrinkTailSegment(shrink.segment_id));
+  CHECK(!pool.CanShrinkTailSegment());
+
+  // An empty tail does not justify retirement if earlier segments exceed the occupancy cap.
+  CHECK(pool.OpenSequence(3, kLocalTenant, pin, {}, clk, 3));
+  CHECK(pool.ReleaseSequence(3, true));
+  CHECK(pool.ExpandSegment());
+  CHECK(pool.TailSegmentColdPages() == 0);
+  CHECK(!pool.WithinIdleShrinkCap());
+  CHECK(!pool.BeginShrinkTailSegment(clk, false, ShrinkReason::Idle).started);
+  CHECK(pool.PlanPrefix(kLocalTenant, pin).matched_nodes.size() == 4);
+  pool.CheckInvariants();
+}
+
 void TestDynamicSegmentExpandShrinkAndRelocation() {
   static_assert(kKvDefaultPagesPerSegment == 1024);
   static_assert(kKvMaxSegments == 256);
@@ -1446,7 +1484,16 @@ void TestDynamicSegmentRandomizedFuzzer() {
       if (auto ret = pool.RetiringSegmentId(); ret.has_value()) {
         if (pool.FinalizeShrinkTailSegment(*ret)) ++shrinks;
       } else if (pool.CanShrinkTailSegment()) {
-        auto sr = pool.BeginShrinkTailSegment(clk, (rng() % 2) == 0);
+        const auto before = pool.Stats();
+        const auto reason = op < 16 ? ShrinkReason::Idle : op < 20 ? ShrinkReason::Pressure : ShrinkReason::Manual;
+        const bool spill = (rng() % 2) == 0 && reason == ShrinkReason::Manual;
+        auto sr = pool.BeginShrinkTailSegment(clk, spill, reason);
+        const auto evicted = pool.Stats().cold_evictions - before.cold_evictions;
+        CHECK(sr.cold_pages_evicted == evicted);
+        CHECK(reason != ShrinkReason::Idle || evicted == 0);
+        CHECK(pool.Stats().idle_shrink_evicted_pages == 0);
+        CHECK(pool.Stats().pressure_shrink_evicted_pages - before.pressure_shrink_evicted_pages ==
+              (reason == ShrinkReason::Pressure ? evicted : 0));
         if (sr.started) {
           relocs += sr.relocations.size();
           if (sr.ready_to_finalize && pool.FinalizeShrinkTailSegment(sr.segment_id)) ++shrinks;
@@ -1611,8 +1658,9 @@ int main() {
   TestCowSameCallDedupClearsCowCopyAndReload();
   TestIncrementalColdReload();
   TestDeferredCanonicalizationAndAuxiliarySpillBudget();
+  TestColdTailShrinkPolicy();
   TestDynamicSegmentExpandShrinkAndRelocation();
   TestDynamicSegmentRandomizedFuzzer();
-  std::printf("PASS kv_page_pool_test all 17 suites\n");
+  std::printf("PASS kv_page_pool_test all 18 suites\n");
   return 0;
 }

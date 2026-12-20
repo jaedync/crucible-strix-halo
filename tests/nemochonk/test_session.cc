@@ -1357,6 +1357,55 @@ void CheckExpandBeforeEvictingColdPages() {
   }
   std::puts("NemoChonk expands segments before it evicts cold pages passed");
 }
+// #207: the two-page prefix spans the last two segments and fits exactly at the idle cap.
+static void CheckIdleContraction(double seconds, bool cache) {
+  HotPathPagedMock model;
+  NemoPagedOptions opts;
+  opts.kv_pages_per_segment = 2;
+  opts.kv_min_segments = 2;
+  opts.kv_max_segments = 3;
+  opts.idle_shrink_seconds = seconds;
+  NemoSession session(model, 1024, true, 64, true, 2, {}, opts);
+  session.SetHostPressureOverrideForTest(crucible::nemochonk::HostPressureSample{64ULL << 30, 0.0, true});
+  OpenRequest pin;
+  pin.ids.assign(192, 11);
+  pin.max_tokens = 2;
+  pin.default_stop = false;
+  OpenRequest prefix = pin;
+  prefix.ids.assign(128, 22);
+  session.Open(1, pin);
+  session.Open(2, prefix);
+  if (cache) session.PrefillBatch({2});
+  session.Close(2);
+  session.Close(1);
+  const auto& pool = *session.PagePool();
+  assert(pool.AllocatedSegments() == 3);
+  assert(pool.Counts().cold_cached_pages == (cache ? 2u : 0u));
+  assert(pool.SegmentSnapshots().back().pages_cold == (cache ? 1u : 0u));
+  session.AdvanceTimeForTest(std::chrono::seconds(3600));
+  session.TickMaintenance();
+  assert(pool.AllocatedSegments() == (cache || seconds == 0.0 ? 3u : 2u));
+  assert(pool.Stats().cold_evictions == 0);
+  if (cache) {
+    prefix.ids.push_back(42);
+    assert(session.Open(3, prefix).front().cached_tokens == 128);
+    session.Close(3);
+  }
+  pin.ids.assign(1, 91);
+  session.Open(4, pin);
+  session.SetHostPressureOverrideForTest(crucible::nemochonk::HostPressureSample{64ULL << 30, 10.0, true});
+  session.TickMaintenance();
+  assert(pool.AllocatedSegments() == 2);
+  assert(pool.Counts().active_unique_pages == 1);
+  assert(pool.Stats().cold_evictions == (cache ? 1u : 0u));
+  const auto json = session.KvPoolStatusJson();
+  assert(json.find(R"("idle_shrink_evicted_pages":0)") != std::string::npos);
+  assert(json.find(cache ? R"("pressure_shrink_evicted_pages":1)" : R"("pressure_shrink_evicted_pages":0)") !=
+        std::string::npos);
+  session.Close(4);
+  pool.CheckInvariants();
+}
+
 // Field report (v0.49.0, 4 sessions at 85K-210K tokens): the pool stayed at 8 of 121 segments and
 // evicted each session's cached tail with about 60 GB free, so the hit rate fell from 93-100% to 80%.
 // Four sessions that grow past the allocated segments must expand, not evict, while headroom remains.
@@ -3513,6 +3562,10 @@ int main() {
   CheckDecodeHotPathDoesNoHostProbes();
   CheckExpandBeforeEvictingColdPages();
   CheckOffGridCheckpointsSupersededAndPruned();
+  CheckIdleContraction(45.0, true);
+  CheckIdleContraction(45.0, false);
+  CheckIdleContraction(0.0, false);
+  CheckIdleContraction(0.0, true);
   CheckFourSessionsExpandWithoutEvicting();
   CheckThermalGateStaysClosedAfterDeviceLoss();
   CheckBranchCheckpointsSurviveSupersede();

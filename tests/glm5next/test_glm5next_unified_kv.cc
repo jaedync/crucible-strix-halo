@@ -1263,6 +1263,58 @@ static void TestExpandBeforeEvictingColdPages() {
   CHECK(gtt_evictions >= 1u);
 }
 
+// #207: the two-page prefix spans the last two segments and fits exactly at the idle cap.
+static void CheckIdleContraction(double seconds, bool cache) {
+  const auto tiny = MakeTinyConfig();
+  FakePagedStorage storage(tiny, 2, 2, 3, 2);
+  Glm5NextPagedKvOptions opts;
+  opts.pages_per_segment = 2;
+  opts.initial_segments = opts.min_segments = 2;
+  opts.max_segments = 3;
+  opts.max_slots = 2;
+  opts.mtp_enabled = false;
+  opts.cache_budget_bytes = 8ULL << 20;
+  opts.idle_shrink_seconds = seconds;
+  Glm5NextPagedKvManager mgr(tiny, storage, opts);
+  mgr.SetHostPressureOverrideForTest(crucible::nemochonk::HostPressureSample{64ULL << 30, 0.0, true});
+  std::vector<int> prefix(128, 22);
+  CHECK(mgr.OpenSequence(0, 1, 1, kLocalTenant, std::vector<int>(192, 11), {}, 1, "auto", false).admitted);
+  CHECK(mgr.OpenSequence(1, 2, 2, kLocalTenant, prefix, {}, 1, "auto", true).admitted);
+  if (cache) {
+    mgr.MarkWrittenTokens(2, 128);
+    mgr.CanonicalizeCompletedBlocks(1, 2, 2);
+    mgr.CaptureCheckpoint(1, 2, kLocalTenant, prefix, {}, false);
+  }
+  mgr.ReleaseSequence(1, 2, cache);
+  mgr.ReleaseSequence(0, 1, false);
+  const auto& pool = mgr.Pool();
+  CHECK(pool.AllocatedSegments() == 3);
+  CHECK(pool.Counts().cold_cached_pages == (cache ? 2u : 0u));
+  CHECK(pool.SegmentSnapshots().back().pages_cold == (cache ? 1u : 0u));
+  mgr.AdvanceTimeForTest(std::chrono::seconds(3600));
+  mgr.TickMaintenance();
+  CHECK(pool.AllocatedSegments() == (cache || seconds == 0.0 ? 3u : 2u));
+  CHECK(pool.Stats().cold_evictions == 0);
+  if (cache) {
+    prefix.push_back(42);
+    const auto hit = mgr.OpenSequence(1, 3, 3, kLocalTenant, prefix, {}, 1, "auto", true);
+    CHECK(hit.admitted && hit.matched_tokens == 128);
+    mgr.ReleaseSequence(1, 3, true);
+  }
+  CHECK(mgr.OpenSequence(0, 4, 4, kLocalTenant, std::vector<int>{91}, {}, 1, "auto", false).admitted);
+  mgr.SetHostPressureOverrideForTest(crucible::nemochonk::HostPressureSample{64ULL << 30, 10.0, true});
+  mgr.TickMaintenance();
+  CHECK(pool.AllocatedSegments() == 2);
+  CHECK(pool.Counts().active_unique_pages == 1);
+  CHECK(pool.Stats().cold_evictions == (cache ? 1u : 0u));
+  const auto json = mgr.StatusJson("test", {}, 1);
+  CHECK(json.find(R"("idle_shrink_evicted_pages":0)") != std::string::npos);
+  CHECK(json.find(cache ? R"("pressure_shrink_evicted_pages":1)" : R"("pressure_shrink_evicted_pages":0)") !=
+        std::string::npos);
+  mgr.ReleaseSequence(0, 4, false);
+  pool.CheckInvariants();
+}
+
 // #176: a turn whose active pages sit between the shrink cap (half of the remaining segments) and
 // the old 3/4 high-usage threshold did not reset the idle timer, so the tail segment shrank and
 // evicted its cache right after Close.
@@ -1495,10 +1547,14 @@ int main() {
   TestRound1AuditRegressions();
   TestDecodeCommitDoesNoThermalSysfsProbes();
   TestExpandBeforeEvictingColdPages();
+  CheckIdleContraction(45.0, true);
+  CheckIdleContraction(45.0, false);
+  CheckIdleContraction(0.0, false);
+  CheckIdleContraction(0.0, true);
   TestIdleTimerResetsAboveShrinkCap();
   TestBackoffZeroColdAndSharedCheckpointBudget();
   if (g_failures == 0) {
-    std::printf("PASS glm5next_unified_kv_test (all 13 suites)\n");
+    std::printf("PASS glm5next_unified_kv_test\n");
     return 0;
   }
   std::fprintf(stderr, "FAILED glm5next_unified_kv_test (%d failures)\n", g_failures);
