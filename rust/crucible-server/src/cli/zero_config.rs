@@ -409,18 +409,16 @@ enum FitCheck {
 
 #[allow(clippy::too_many_arguments)]
 fn check_family_uma_fit(
-    ckpt: &Path,
     host: &HostMemory,
     fp: &uma_fit::CheckpointFootprint,
-    storage: &uma_fit::SlotStorage,
+    qsa: Option<uma_fit::UmaBudget>,
     moe: &super::moe_fit::MoeFit,
     rec: &uma_fit::UmaDefaults,
     flags: &PreFlightFlags,
     parsed: &options::Args,
-    ple_host_active: bool,
     run: memory_fit::GlmRun,
     inject_ctx: bool,
-    check_qwen_text_fallback: bool,
+    check_qwen_text: bool,
     kv_delta: i64,
 ) -> FitCheck {
     if fp.is_deepseekv41 {
@@ -624,46 +622,59 @@ fn check_family_uma_fit(
         }
         return FitCheck::Ok;
     }
-    if (run.vision || check_qwen_text_fallback || kv_delta > 0) && fp.weights_bytes > 0 && !fp.is_inkling2 && !fp.is_hy4 {
-        if let Some(budget) = uma_fit::effective_budget_bytes(host) {
-            let eff_streams = flags.explicit_streams.unwrap_or(rec.streams).max(1);
-            let eff_ctx = flags.explicit_ctx.unwrap_or(if inject_ctx { rec.ctx } else { CTX_DEFAULT });
-            let inject_short_now = rec.short_streams > 0
-                && !flags.has_streams
-                && !flags.has_ctx
-                && !flags.has_short_streams
-                && !flags.has_short_ctx;
-            let short = if inject_short_now { rec.short_streams } else { flags.explicit_short_streams.unwrap_or(0) }
-                .clamp(0, eff_streams);
-            let short_ctx = if inject_short_now { rec.short_ctx } else { flags.explicit_short_ctx.unwrap_or(0) };
-            let eff_cache = flags.explicit_cache_mib.unwrap_or(rec.conversation_cache_mib);
-            let eff_reserve_mib = flags.explicit_uma_reserve_mib.unwrap_or(rec.host_reserve_mib);
-            let need = uma_fit::qwen_or_flashnext_need_bytes(
-                ckpt,
-                fp,
-                storage,
-                moe,
-                ple_host_active,
-                run.vision,
-                eff_streams,
-                eff_ctx,
-                short,
-                short_ctx,
-                eff_cache,
-                eff_reserve_mib,
-            )
-            .saturating_add_signed(kv_delta);
-            if need > budget {
+    if (run.vision || check_qwen_text) && fp.weights_bytes > 0 {
+        if let (Some(need), Some(budget)) = (qsa, uma_fit::effective_budget_bytes(host)) {
+            if need.total() > budget {
                 let mode = if run.vision { "layout with vision" } else { "text-only layout" };
-                return FitCheck::UmaRefused(format!(
-                    "UMA memory fit: {mode} needs {:.1} GiB, exceeding {:.1} GiB budget",
-                    need as f64 / (1u64 << 30) as f64,
-                    budget as f64 / (1u64 << 30) as f64
-                ));
+                return FitCheck::UmaRefused(need.refusal(&format!("UMA memory fit: {mode}"), budget));
             }
         }
     }
     FitCheck::Ok
+}
+
+/// Resolve the PLE margin before admission so both the check and the final argv use the same cache.
+fn apply_ple_margin(
+    host: &HostMemory,
+    flags: &PreFlightFlags,
+    explicit_margin: Option<i64>,
+    rec: &mut uma_fit::UmaDefaults,
+    need: &mut uma_fit::UmaBudget,
+) -> Option<String> {
+    use crate::sched::slot_lru::{
+        guard_prompt_cache_ram_margin, PromptCacheRamMarginRequest, DEFAULT_PROMPT_CACHE_RAM_MARGIN_GIB,
+    };
+    let available_for_cache_and_reserve_mib = uma_fit::effective_budget_bytes(host)
+        .map(|budget| budget.saturating_sub(need.device()) / (1u64 << 20));
+    let margin_gib = explicit_margin.unwrap_or(DEFAULT_PROMPT_CACHE_RAM_MARGIN_GIB);
+    let requested_cache_mib = flags.explicit_cache_mib.unwrap_or(rec.conversation_cache_mib);
+    let dec = guard_prompt_cache_ram_margin(PromptCacheRamMarginRequest {
+        available_for_cache_and_reserve_mib,
+        requested_cache_mib,
+        host_reserve_mib: flags.explicit_host_reserve_mib.unwrap_or(rec.host_reserve_mib),
+        explicit_host_reserve: flags.has_host_reserve,
+        ple_host_streaming: true,
+        prompt_cache_ram_margin_gib: margin_gib,
+        explicit_margin: explicit_margin.is_some(),
+    });
+    if !flags.has_cache_mib {
+        rec.conversation_cache_mib = dec.effective_cache_mib;
+        need.cache = (rec.conversation_cache_mib as u64) << 20;
+    }
+    let cache = flags.explicit_cache_mib.unwrap_or(rec.conversation_cache_mib);
+    let reserve = dec.effective_host_reserve_mib;
+    if !flags.has_host_reserve && cache > 0 {
+        rec.host_reserve_mib = reserve;
+        need.reserve = need.reserve.max((reserve as u64) << 20);
+    }
+    if !dec.raised_reserve && (flags.has_cache_mib || !dec.clamped_cache) {
+        return None;
+    }
+    let mut note = format!("crucible: PLE page-cache RAM margin ({margin_gib} GiB): --conversation-cache-mib {cache}");
+    if cache > 0 {
+        note.push_str(&format!(" --host-reserve-mib {reserve}"));
+    }
+    Some(note)
 }
 
 /// Run the M3b zero-config pre-flight on `serve` argv using injectable host memory, env, and fetch options.
@@ -878,14 +889,14 @@ pub fn prepare_serve_full(
             }
             out.splice(1..1, layout);
             notes.push(format!(
-                "crucible: NemoChonk Nano Preview, {} x {} positions, vision {}, {} resident bytes before cache and reserve",
+                "crucible: NemoChonk Nano Preview, {} x {} positions, vision {}, {} estimated bytes before cache and reserve",
                 plan.streams,
                 plan.ctx,
                 if plan.vision { "on" } else { "off" },
                 plan.device
             ));
         }
-    } else if !flags.no_auto_fit && !flags.serial {
+    } else if !flags.no_auto_fit && !parsed.flag("serial") {
         // The native parser resolves abbreviations, repeated flags and Python integer syntax.
         let mut flags = flags;
         let explicit_host = parsed.int("host_reserve_mib");
@@ -966,11 +977,34 @@ pub fn prepare_serve_full(
                 rec.short_streams = 0;
                 rec.short_ctx = 0;
             }
-            let kv_delta = uma_fit::kv_floor_delta(
-                &ckpt, &fp, storage,
-                flags.explicit_ctx.unwrap_or(if inject_ctx { rec.ctx } else { CTX_DEFAULT }),
-                flags.explicit_streams.unwrap_or(rec.streams), kv_min_segments,
-            );
+            let inject_short = rec.short_streams > 0
+                && !flags.has_streams
+                && !flags.has_ctx
+                && !flags.has_short_streams
+                && !flags.has_short_ctx;
+            let ctx = flags.explicit_ctx.unwrap_or(if inject_ctx { rec.ctx } else { CTX_DEFAULT });
+            let kv_delta = uma_fit::kv_floor_delta(&fp, ctx, kv_min_segments);
+            // Price only the slots that will reach the engine. Explicit --ctx or --streams suppresses
+            // recommended short slots. The PLE margin must use the same pool as the vision check.
+            let mut ple_margin_note = None;
+            let qsa = (!fp.is_deepseekv41 && !fp.is_glm5next && !fp.is_inkling2 && !fp.is_hy4).then(|| {
+                let mut need = uma_fit::QsaLayout {
+                    streams: flags.explicit_streams.unwrap_or(rec.streams),
+                    ctx,
+                    short_streams: if inject_short { rec.short_streams } else { flags.explicit_short_streams.unwrap_or(0) },
+                    short_ctx: if inject_short { rec.short_ctx } else { flags.explicit_short_ctx.unwrap_or(0) },
+                    static_backend: std::env::var_os("CRUCIBLE_LOOP_ADAPTER").is_some(),
+                    kv_min_segments,
+                    cache_mib: flags.explicit_cache_mib.unwrap_or(rec.conversation_cache_mib),
+                    reserve_mib: flags.explicit_uma_reserve_mib.unwrap_or(rec.host_reserve_mib),
+                    ple_host_active,
+                    vision: try_vision,
+                }.budget(&ckpt, &fp, storage, moe);
+                if ple_host_active && fp.ple_bytes > 0 && !flags.has_dflash {
+                    ple_margin_note = apply_ple_margin(host, &flags, explicit_margin, &mut rec, &mut need);
+                }
+                need
+            });
             // When the user explicitly sets --ctx or --streams on DeepSeek-V4.1 without an explicit
             // --conversation-cache-mib, step the implicit cache down (e.g. 2048 -> 1024 -> 0 MiB) so a valid
             // explicit 1M layout is not refused by a 256K default cache size.
@@ -1014,22 +1048,11 @@ pub fn prepare_serve_full(
             }
             let degrade_this = can_degrade && try_vision;
             match check_family_uma_fit(
-                &ckpt,
-                host,
-                &fp,
-                &storage,
-                &moe,
-                &rec,
-                &flags,
-                &parsed,
-                ple_host_active,
-                run,
-                inject_ctx,
-                idx_try > 0,
-                kv_delta,
+                host, &fp, qsa, &moe, &rec, &flags, &parsed, run, inject_ctx,
+                idx_try > 0 || kv_min_segments != 0, kv_delta,
             ) {
                 FitCheck::Ok => {
-                    resolved = Some((fp, storage, moe, rec, try_vision, idx_try > 0, kv_delta));
+                    resolved = Some((fp, rec, idx_try > 0, inject_short, ple_margin_note));
                     break;
                 }
                 FitCheck::UmaRefused(msg) => {
@@ -1041,93 +1064,15 @@ pub fn prepare_serve_full(
                 FitCheck::HardError(msg) => return Err(msg),
             }
         }
-        if let Some((fp, storage, moe, rec, resolved_vision, vision_degraded, kv_delta)) = resolved {
+        if let Some((fp, rec, vision_degraded, inject_short, ple_margin_note)) = resolved {
             if vision_degraded {
                 let insert_pos = usize::from(!out.is_empty());
                 out.insert(insert_pos, "--no-vision".into());
                 notes.push(formats::VISION_DEGRADED_NOTE.into());
             }
             let inject_ctx = !flags.has_ctx && !(flags.has_short_ctx && rec.ctx < CTX_DEFAULT);
-            let inject_short = rec.short_streams > 0
-                && !flags.has_streams
-                && !flags.has_ctx
-                && !flags.has_short_streams
-                && !flags.has_short_ctx;
-            let mut chosen_cache_mib = rec.conversation_cache_mib;
-            let mut chosen_reserve_mib = rec.host_reserve_mib;
-            let mut ple_margin_note: Option<String> = None;
-            if ple_host_active && fp.ple_bytes > 0 && !flags.has_dflash && !fp.is_deepseekv41 {
-                let eff_streams = flags.explicit_streams.unwrap_or(rec.streams).max(0);
-                let eff_ctx = flags.explicit_ctx.unwrap_or(if inject_ctx { rec.ctx } else { CTX_DEFAULT });
-                // Only charge short slots when the final argv requests them. Fixed state and bounded
-                // MTP do not scale with context. SlotContext adds one verify span to each short slot.
-                let short = if inject_short { rec.short_streams } else { flags.explicit_short_streams.unwrap_or(0) };
-                let short_ctx = if inject_short { rec.short_ctx } else { flags.explicit_short_ctx.unwrap_or(0) };
-                let full_ctx = eff_ctx.clamp(1, crate::rope::ROPE_MAX_POSITIONS);
-                let short_ctx = short_ctx.clamp(0, full_ctx) + crate::sched::batch::PASS_ROWS;
-                let short = short.clamp(0, eff_streams);
-                let full = eff_streams - short;
-                let slots_bytes = (full as u64)
-                    .saturating_mul(storage.serve_slot_bytes(fp.is_qwen4, full_ctx, full_ctx))
-                    .saturating_add(
-                        (short as u64).saturating_mul(storage.serve_slot_bytes(fp.is_qwen4, short_ctx, full_ctx)),
-                    );
-                let vision_scratch = if resolved_vision
-                    && !fp.is_qwen4_dense
-                    && !fp.is_glm5next
-                    && !fp.is_deepseekv41
-                    && !fp.is_inkling2
-                {
-                    uma_fit::QWEN_VISION_SCRATCH_BYTES
-                } else {
-                    0
-                };
-                let fixed = fp
-                    .weights_bytes
-                    .saturating_add(moe.stage_bytes(fp.is_qwen4))
-                    .saturating_add(vision_scratch)
-                    .saturating_add_signed(kv_delta);
-                let available_for_cache_and_reserve_mib = uma_fit::effective_budget_bytes(host)
-                    .map(|budget| budget.saturating_sub(fixed).saturating_sub(slots_bytes) / (1u64 << 20));
-                let margin_gib =
-                    explicit_margin.unwrap_or(crate::sched::slot_lru::DEFAULT_PROMPT_CACHE_RAM_MARGIN_GIB);
-                let req_cache = flags.explicit_cache_mib.unwrap_or(rec.conversation_cache_mib);
-                let req_reserve = flags.explicit_host_reserve_mib.unwrap_or(rec.host_reserve_mib);
-                let dec = crate::sched::slot_lru::guard_prompt_cache_ram_margin(
-                    crate::sched::slot_lru::PromptCacheRamMarginRequest {
-                        available_for_cache_and_reserve_mib,
-                        requested_cache_mib: req_cache,
-                        host_reserve_mib: req_reserve,
-                        explicit_host_reserve: flags.has_host_reserve,
-                        ple_host_streaming: true,
-                        prompt_cache_ram_margin_gib: margin_gib,
-                        explicit_margin: explicit_margin.is_some(),
-                    },
-                );
-                if !flags.has_cache_mib {
-                    chosen_cache_mib = dec.effective_cache_mib;
-                }
-                if !flags.has_host_reserve {
-                    chosen_reserve_mib = dec.effective_host_reserve_mib;
-                }
-                if dec.clamped_cache || dec.raised_reserve {
-                    let eff_cache = if flags.has_cache_mib { req_cache } else { chosen_cache_mib };
-                    let eff_reserve = if flags.has_host_reserve && explicit_margin.is_none() {
-                        req_reserve
-                    } else {
-                        dec.effective_host_reserve_mib
-                    };
-                    if eff_cache > 0 {
-                        ple_margin_note = Some(format!(
-                            "crucible: PLE page-cache RAM margin ({margin_gib} GiB): --conversation-cache-mib {eff_cache} --host-reserve-mib {eff_reserve}"
-                        ));
-                    } else {
-                        ple_margin_note = Some(format!(
-                            "crucible: PLE page-cache RAM margin ({margin_gib} GiB): --conversation-cache-mib 0"
-                        ));
-                    }
-                }
-            }
+            let chosen_cache_mib = rec.conversation_cache_mib;
+            let chosen_reserve_mib = rec.host_reserve_mib;
             let mut injected: Vec<String> = Vec::new();
             let mut applied = Vec::new();
             if !flags.has_streams {
@@ -1192,7 +1137,7 @@ pub fn prepare_serve_full(
                 && !fp.is_glm5next
                 && !fp.is_deepseekv41;
             if let Some(probe_fn) = auto_state_probe {
-                let eff_cache_mib = flags.explicit_cache_mib.unwrap_or(chosen_cache_mib);
+                let eff_cache_mib = flags.explicit_cache_mib.unwrap_or(rec.conversation_cache_mib);
                 let eff_ctx = flags.explicit_ctx.unwrap_or(if inject_ctx { rec.ctx } else { CTX_DEFAULT });
                 let native_ctx = if fp.is_qwen4 {
                     crate::rope::ROPE_MAX_POSITIONS
@@ -2269,6 +2214,32 @@ mod tests {
     }
 
     #[test]
+    fn colocated_qwen_keeps_vision_cache_and_ple_reserve() {
+        let dir = std::env::temp_dir().join(format!("crucible-zc-colocated-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("config.json"), r#"{"model_type":"qwen4_moe","hidden_size":2048}"#).unwrap();
+        std::fs::write(dir.join("model.safetensors.index.json"), r#"{"metadata":{"total_size":21474836480}}"#).unwrap();
+        std::fs::write(dir.join("ngram_embedding.safetensors"), [0; 64]).unwrap();
+        std::fs::write(dir.join("vision_k6.safetensors"), [0; 4096]).unwrap();
+        let host = HostMemory {
+            mem_total_kb: Some(128 << 20), mem_available_kb: Some(64 << 20),
+            kfd_gfx: vec![], class: MemoryClass::Full128G,
+        };
+        let argv = ["crucible", "--offline", "--no-state-dir", dir.to_str().unwrap(), "--streams", "3",
+            "--ctx", "524288", "--vision", "--fit", "off"].map(String::from);
+        let prepare = |args: &[String]| prepare_serve_with(args, Some("1"), &host, &HfOptions::default(), &MtpFetchOptions::default());
+        let prepared = prepare(&argv).unwrap();
+        for pair in [["--streams", "3"], ["--conversation-cache-mib", "9700"], ["--host-reserve-mib", "14336"]] {
+            assert!(prepared.argv.windows(2).any(|w| w == pair), "{:?}", prepared.argv);
+        }
+        let mut large = argv.to_vec();
+        large.extend(["--kv-min-segments".into(), "128".into()]);
+        let err = prepare(&large).unwrap_err();
+        assert!(err.contains("shared KV pool (segment floor)") && err.contains("cache 0 MiB"), "{err}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn ple_margin_charges_the_slots_that_serve_will_start() {
         let dir = std::env::temp_dir().join(format!("crucible-zc-layout-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -2297,10 +2268,22 @@ mod tests {
         // ServeBytes charges 20,741,830,656 bytes with one short slot, or 19,211,008,000 with bounded MTP.
         // Charge 428,371,200 more bytes for phase routes. Spans above eight double the pending GDN rows.
         let expected = match std::env::var("CRUCIBLE_SPEC_SPAN").as_deref() {
-            Ok("9" | "10" | "11" | "12" | "13") => [0, 260, 1720],
-            _ => [0, 290, 1750],
+            Ok("9" | "10" | "11" | "12" | "13") => [4096, 260, 1720],
+            _ => [4096, 290, 1750],
         };
         assert_eq!([cache(false, "0"), cache(true, "0"), cache(true, "4096")], expected);
+
+        // A floor below one full context must not cause a refusal before the implicit cache shrinks.
+        let clamped = |floor: &str| {
+            let argv = ["crucible", "--no-auto-mtp", dir.to_str().unwrap(), "--streams", "1", "--ctx", "262144",
+                "--mtp-window", "0", "--host-reserve-mib", "26624", "--no-vision", "--kv-min-segments", floor]
+                .map(String::from);
+            let prep = prepare_serve_with(&argv, None, &host, &HfOptions::default(), &MtpFetchOptions::default()).unwrap();
+            let pos = prep.argv.iter().position(|a| a == "--conversation-cache-mib").unwrap();
+            prep.argv[pos + 1].parse::<i64>().unwrap()
+        };
+        assert_eq!(clamped("0"), clamped("1"));
+        assert_eq!(clamped("16") - clamped("17"), 340);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -2597,11 +2580,9 @@ mod tests {
             None,
         )
         .unwrap();
-        let text_need = fp_txt.weights_bytes
-            + fp_txt.head_screen_bytes
-            + moe_txt.stage_bytes(true)
-            + 2 * storage_txt.serve_slot_bytes(true, CTX_DEFAULT, CTX_DEFAULT)
-            + ((2048 + 8192) << 20);
+        let text_need = uma_fit::QsaLayout {
+            streams: 2, ctx: CTX_DEFAULT, cache_mib: 2048, reserve_mib: 8192, ..Default::default()
+        }.budget(&q4, &fp_txt, storage_txt, moe_txt).total();
         let tight_host = HostMemory {
             mem_total_kb: Some((text_need + (64 << 20)) / 1024),
             mem_available_kb: Some((text_need + (64 << 20)) / 1024),
@@ -2799,12 +2780,11 @@ mod tests {
             None,
         )
         .unwrap();
-        let need_d_32k = uma_fit::qwen_or_flashnext_need_bytes(
-            &dense, &fp_d, &st_d, &moe_d, false, true, 4, 32_768, 0, 0, 2048, 8192,
-        );
-        let need_d_524k = uma_fit::qwen_or_flashnext_need_bytes(
-            &dense, &fp_d, &st_d, &moe_d, false, true, 4, 524_288, 0, 0, 2048, 8192,
-        );
+        let dense_need = |ctx| uma_fit::QsaLayout {
+            streams: 4, ctx, cache_mib: 2048, reserve_mib: 8192, vision: true, ..Default::default()
+        }.budget(&dense, &fp_d, st_d, moe_d).total();
+        let need_d_32k = dense_need(32_768);
+        let need_d_524k = dense_need(524_288);
         assert!(need_d_524k > need_d_32k + (8u64 << 30));
         let mid_dense_host = HostMemory {
             mem_total_kb: Some((need_d_32k + (512 << 20)) / 1024),

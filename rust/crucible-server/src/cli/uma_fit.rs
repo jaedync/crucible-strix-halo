@@ -65,6 +65,7 @@ pub enum KvCacheLayout {
 /// Unified dynamic paged KV pool geometry constants for Qwen4 (`engine/runtime/kv_page_pool.h`).
 pub const QWEN4_UNIFIED_KV_PAGE_TOKENS: u64 = 64;
 pub const QWEN4_UNIFIED_KV_PAGES_PER_SEGMENT: u64 = 256;
+const QWEN4_UNIFIED_KV_MIN_SEGMENTS: u64 = 2;
 pub const QWEN4_UNIFIED_KV_MAX_SEGMENTS: u64 = 256;
 
 /// Exact pure KV + indexer-pool bytes for one 64-token Qwen4 unified page across `qsa_trunk_layers`
@@ -162,18 +163,26 @@ impl SlotStorage {
         self.serve_slot_bytes(qwen4, CTX_DEFAULT, CTX_DEFAULT)
     }
 
-    pub(super) fn dense_slot_bytes(self, cfg: &formats::Qwen4DenseConfig, ctx: i64, full_ctx: i64) -> u64 {
+    fn dense_slot_bytes(self, cfg: &formats::Qwen4DenseConfig, ctx: i64, full_ctx: i64) -> u64 {
         let rows = if self.has_mtp { mtp_rows(full_ctx, self.window).min(ctx) } else { 0 };
         cfg.slot_state_bytes(ctx, self.pool_bf16, self.compact, rows)
     }
 
-    pub(super) fn serve_slot_bytes(self, qwen4: bool, ctx: i64, full_ctx: i64) -> u64 {
+    fn serve_slot_bytes(self, qwen4: bool, ctx: i64, full_ctx: i64) -> u64 {
+        self.trunk_bytes(qwen4, ctx) + self.private_slot_bytes(qwen4, ctx, full_ctx)
+    }
+
+    fn trunk_bytes(self, qwen4: bool, ctx: i64) -> u64 {
+        (if qwen4 { 10 } else { 12 }) * self.qsa_layer_bytes(ctx)
+    }
+
+    fn private_slot_bytes(self, qwen4: bool, ctx: i64, full_ctx: i64) -> u64 {
         let (qsa_layers, heads, wide) = if qwen4 { (10, 32, 8192) } else { (12, 48, 10240) };
         let rows = mtp_rows(full_ctx, self.window).min(ctx);
-        let qsa = qsa_layers * self.qsa_layer_bytes(ctx) + self.qsa_layer_bytes(rows);
+        let mtp = self.qsa_layer_bytes(rows);
         let gdn = (heads * 128 * 128 + 64 + 16 * wide + heads * self.pending_rows * 258) * 4;
         let ple_ring = 16 * wide * 4;
-        qsa + 3 * qsa_layers * gdn + ple_ring
+        mtp + 3 * qsa_layers * gdn + ple_ring
     }
 }
 
@@ -988,9 +997,8 @@ fn measure_storage(
                 memory_fit::glm5next_stream_bytes(&d, CTX_DEFAULT, window != 0)
             })
     } else if is_qwen4_dense {
-        let rows = if has_mtp { mtp_rows(CTX_DEFAULT, window) } else { 0 };
         formats::qwen4_dense_config(checkpoint)
-            .map(|cfg| cfg.slot_state_bytes(CTX_DEFAULT, pool_bf16, compact, rows))
+            .map(|cfg| storage.dense_slot_bytes(&cfg, CTX_DEFAULT, CTX_DEFAULT))
             .unwrap_or_else(|_| storage.moe_slot_bytes(true))
     } else {
         storage.moe_slot_bytes(is_qwen4)
@@ -1117,57 +1125,132 @@ pub fn reserve_mib_for_class(class: MemoryClass) -> i64 {
     }
 }
 
-/// Total UMA bytes needed by a Qwen4 (MoE or Dense) or Flash-Next layout.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn qwen_or_flashnext_need_bytes(
-    checkpoint: &Path,
+/// Stage 2 can resize static slots, but both --fit modes use the same paged pool.
+#[derive(Clone, Copy, Default)]
+pub(super) struct QsaLayout {
+    pub streams: i64,
+    pub ctx: i64,
+    pub short_streams: i64,
+    pub short_ctx: i64,
+    pub static_backend: bool,
+    pub kv_min_segments: u64,
+    pub cache_mib: i64,
+    pub reserve_mib: i64,
+    pub ple_host_active: bool,
+    pub vision: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct UmaBudget {
+    pub weights: u64,
+    pub state_and_scratch: u64,
+    pub kv: u64,
+    pub kv_label: &'static str,
+    pub cache: u64,
+    pub reserve: u64,
+}
+
+impl UmaBudget {
+    pub fn device(self) -> u64 {
+        self.weights.saturating_add(self.state_and_scratch).saturating_add(self.kv)
+    }
+
+    pub fn total(self) -> u64 {
+        self.device().saturating_add(self.cache).saturating_add(self.reserve)
+    }
+
+    pub fn refusal(self, layout: &str, budget: u64) -> String {
+        let gib = |bytes: u64| bytes as f64 / BYTES_PER_GIB as f64;
+        format!(
+            "{layout} needs {:.1} GiB, exceeding {:.1} GiB budget. Admission estimate: weights {:.1} GiB, \
+             {} {:.1} GiB, state and scratch {:.1} GiB, cache {} MiB, reserve {} MiB.",
+            gib(self.total()), gib(budget), gib(self.weights), self.kv_label, gib(self.kv),
+            gib(self.state_and_scratch), self.cache / BYTES_PER_MIB, self.reserve / BYTES_PER_MIB,
+        )
+    }
+}
+
+fn paged_qsa_bytes(
     fp: &CheckpointFootprint,
-    storage: &SlotStorage,
-    moe: &MoeFit,
-    ple_host_active: bool,
-    vision: bool,
-    streams: i64,
-    ctx: i64,
-    short_streams: i64,
-    short_ctx: i64,
-    cache_mib: i64,
-    reserve_mib: i64,
-) -> u64 {
-    let eff_streams = streams.max(1);
-    let short = short_streams.clamp(0, eff_streams);
-    let full = eff_streams - short;
-    let full_ctx = ctx.clamp(1, crate::rope::ROPE_MAX_POSITIONS);
-    let sc = short_ctx.clamp(0, full_ctx) + crate::sched::batch::PASS_ROWS;
-    let slots_bytes = if fp.is_qwen4_dense {
-        match formats::qwen4_dense_config(checkpoint) {
-            Ok(cfg) => {
-                let full_slot = storage.dense_slot_bytes(&cfg, full_ctx, full_ctx);
-                let short_slot = storage.dense_slot_bytes(&cfg, sc, full_ctx);
-                (full as u64)
-                    .saturating_mul(full_slot)
-                    .saturating_add((short as u64).saturating_mul(short_slot))
-            }
-            Err(_) => (full as u64)
-                .saturating_mul(storage.serve_slot_bytes(true, full_ctx, full_ctx))
-                .saturating_add((short as u64).saturating_mul(storage.serve_slot_bytes(true, sc, full_ctx))),
+    dense: Option<&formats::Qwen4DenseConfig>,
+    storage: SlotStorage,
+    streams: u64,
+    ctx: u64,
+    min_segments: u64,
+    private: u64,
+) -> (u64, u64, &'static str) {
+    // A dense checkpoint can have a wider KV projection than the two-head MoE layout.
+    let (layers, dim, page) = match dense {
+        Some(cfg) => {
+            let layers = cfg.qsa_layer_count() as u64;
+            let dim = cfg.indexer_head_dim as u64;
+            let width = (cfg.num_key_value_heads as u64).saturating_mul(cfg.head_dim as u64);
+            let blocks = QWEN4_UNIFIED_KV_PAGE_TOKENS.div_ceil(cfg.indexer_compress_ratio as u64);
+            let kv = width.saturating_mul(4 * QWEN4_UNIFIED_KV_PAGE_TOKENS);
+            let pool = blocks * dim * if storage.pool_bf16 { 2 } else { 4 };
+            (layers, dim, layers.saturating_mul(kv.saturating_add(pool)))
         }
-    } else {
-        (full as u64)
-            .saturating_mul(storage.serve_slot_bytes(fp.is_qwen4, full_ctx, full_ctx))
-            .saturating_add((short as u64).saturating_mul(storage.serve_slot_bytes(fp.is_qwen4, sc, full_ctx)))
+        None => {
+            let layers = if fp.is_qwen4 { 10 } else { 12 };
+            let dim = if fp.is_qwen4_dense { 256 } else { 128 };
+            let page = qwen4_unified_kv_page_bytes(layers, dim, storage.kv_layout, storage.pool_bf16);
+            (layers, dim, page)
+        }
     };
-    let ple_overhead = if !fp.is_qwen4_dense && !ple_host_active && fp.ple_bytes > 0 { fp.ple_bytes } else { 0 };
-    let vision_scratch = if vision { QWEN_VISION_SCRATCH_BYTES } else { 0 };
-    let eff_cache = (cache_mib.max(0) as u64).saturating_mul(BYTES_PER_MIB);
-    let eff_reserve = (reserve_mib.max(0) as u64).saturating_mul(BYTES_PER_MIB);
-    fp.weights_bytes
-        .saturating_add(ple_overhead)
-        .saturating_add(fp.head_screen_bytes)
-        .saturating_add(if fp.is_qwen4_dense { 0 } else { moe.stage_bytes(fp.is_qwen4) })
-        .saturating_add(vision_scratch)
-        .saturating_add(slots_bytes)
-        .saturating_add(eff_cache)
-        .saturating_add(eff_reserve)
+    let segment = page.saturating_mul(QWEN4_UNIFIED_KV_PAGES_PER_SEGMENT);
+    let required = ctx.div_ceil(QWEN4_UNIFIED_KV_PAGE_TOKENS * QWEN4_UNIFIED_KV_PAGES_PER_SEGMENT);
+    let floor = if min_segments == 0 { QWEN4_UNIFIED_KV_MIN_SEGMENTS } else { min_segments };
+    // SequenceState keeps raw rings even with non-compact MTP. QsaUnifiedKvSlab owns one overflow
+    // page and a page map per slot, plus one staging page and three segment tables per layer.
+    let raw = layers * 16 * dim * 4;
+    let page_map = (ctx.div_ceil(QWEN4_UNIFIED_KV_PAGE_TOKENS) + 2) * 4;
+    let tables = layers * 3 * (QWEN4_UNIFIED_KV_MAX_SEGMENTS + 1) * 8;
+    let slot = private.saturating_add(raw).saturating_add(page).saturating_add(page_map);
+    let state = streams.saturating_mul(slot).saturating_add(page).saturating_add(tables);
+    let label = if floor > required { "shared KV pool (segment floor)" } else { "shared KV pool (1x ctx)" };
+    (state, required.max(floor).saturating_mul(segment), label)
+}
+
+impl QsaLayout {
+    pub fn budget(self, checkpoint: &Path, fp: &CheckpointFootprint, storage: SlotStorage, moe: MoeFit) -> UmaBudget {
+        let streams = self.streams.max(1) as u64;
+        let ctx = self.ctx.clamp(1, crate::rope::ROPE_MAX_POSITIONS);
+        let dense = if fp.is_qwen4_dense { formats::qwen4_dense_config(checkpoint).ok() } else { None };
+        let private = |rows| match &dense {
+            Some(cfg) => {
+                let mtp = if storage.has_mtp { mtp_rows(ctx, storage.window).min(rows) } else { 0 };
+                cfg.private_slot_bytes(storage.pool_bf16, storage.compact, mtp)
+            }
+            None => storage.private_slot_bytes(fp.is_qwen4, rows, ctx),
+        };
+        let mut state = fp.head_screen_bytes
+            .saturating_add(if fp.is_qwen4_dense { 0 } else { moe.stage_bytes(fp.is_qwen4) })
+            .saturating_add(if self.vision { QWEN_VISION_SCRATCH_BYTES } else { 0 });
+        let (kv, kv_label) = if self.static_backend || self.short_streams > 0 {
+            let short = self.short_streams.clamp(0, self.streams.max(1)) as u64;
+            let full = streams - short;
+            let sc = self.short_ctx.clamp(0, ctx) + crate::sched::batch::PASS_ROWS;
+            let trunk = |rows| match &dense {
+                Some(cfg) => cfg.trunk_bytes(rows, storage.pool_bf16, storage.compact),
+                None => storage.trunk_bytes(fp.is_qwen4, rows),
+            };
+            let slots = |a: u64, b: u64| full.saturating_mul(a).saturating_add(short.saturating_mul(b));
+            state = state.saturating_add(slots(private(ctx), private(sc)));
+            (slots(trunk(ctx), trunk(sc)), "static KV")
+        } else {
+            let (slots, pool, label) = paged_qsa_bytes(
+                fp, dense.as_ref(), storage, streams, ctx as u64, self.kv_min_segments, private(ctx),
+            );
+            state = state.saturating_add(slots);
+            (pool, label)
+        };
+        let ple = if fp.is_qwen4_dense || self.ple_host_active { 0 } else { fp.ple_bytes };
+        UmaBudget {
+            weights: fp.weights_bytes.saturating_add(ple), state_and_scratch: state, kv, kv_label,
+            cache: (self.cache_mib.max(0) as u64).saturating_mul(BYTES_PER_MIB),
+            reserve: (self.reserve_mib.max(0) as u64).saturating_mul(BYTES_PER_MIB),
+        }
+    }
 }
 
 /// Outcome of the shared startup vision UMA check used on direct `crucible-server`, `--no-auto-fit`, and `--serial`.
@@ -1187,6 +1270,7 @@ pub(super) struct ServeVisionCheck<'a> {
     pub kv_cache_dtype: Option<&'a str>,
     pub moe_base: MoeFit,
     pub ple_host_active: bool,
+    pub static_backend: bool,
     pub streams: i64,
     pub ctx: i64,
     pub short_streams: i64,
@@ -1197,16 +1281,9 @@ pub(super) struct ServeVisionCheck<'a> {
     pub expert_stream: Option<&'a Dsv41ExpertStream>,
 }
 
-// The layout already budgets a context. Replace its pool floor once, not once per slot.
-// A one-segment override can also reduce the two-segment GLM and DeepSeek defaults.
-pub(super) fn kv_floor_delta(
-    checkpoint: &Path,
-    fp: &CheckpointFootprint,
-    storage: SlotStorage,
-    ctx: i64,
-    streams: i64,
-    segments: u64,
-) -> i64 {
+// GLM and DeepSeek include a two-segment minimum in their layout functions. Replace it once.
+// QSA prices the selected floor directly, including a one-segment override.
+pub(super) fn kv_floor_delta(fp: &CheckpointFootprint, ctx: i64, segments: u64) -> i64 {
     use super::glm5next_fit as glm;
     if segments == 0 || fp.is_inkling2 || fp.is_hy4 {
         return 0;
@@ -1228,21 +1305,7 @@ pub(super) fn kv_floor_delta(
         let pages = glm::KV_PAGES_PER_SEGMENT;
         return pooled(glm::KV_PAGE_TOKENS, pages, glm::KV_MIN_SEGMENTS, glm::segment_alloc_bytes(cfg, pages));
     }
-    // QSA layout estimates already include the trunk KV payload of every stream.
-    let (layers, dim) = if fp.is_qwen4_dense {
-        formats::qwen4_dense_config(checkpoint)
-            .map(|cfg| (cfg.qsa_layer_count() as u64, cfg.indexer_head_dim as u64))
-            .unwrap_or((10, 256))
-    } else if fp.is_qwen4 {
-        (10, 128)
-    } else {
-        (12, 128)
-    };
-    let segment_bytes = qwen4_unified_kv_segment_bytes(layers, dim, storage.kv_layout, storage.pool_bf16);
-    let segment_tokens = QWEN4_UNIFIED_KV_PAGES_PER_SEGMENT * QWEN4_UNIFIED_KV_PAGE_TOKENS;
-    let included = ctx.saturating_mul(streams.max(1) as u64);
-    let extra = (segments * segment_tokens).saturating_sub(included).saturating_mul(segment_bytes / segment_tokens);
-    i64::try_from(extra).unwrap_or(i64::MAX)
+    0
 }
 
 /// Shared UMA fit check for vision-enabled startup on Qwen4, Flash-Next, GLM-5.3-Flash, and DeepSeek-V4.1-Flash.
@@ -1270,7 +1333,7 @@ fn check_serve_uma(req: &ServeVisionCheck<'_>, vision: bool) -> VisionUmaOutcome
     if fp.weights_bytes == 0 || fp.is_inkling2 || fp.is_hy4 {
         return VisionUmaOutcome::Fit;
     }
-    let delta = kv_floor_delta(req.checkpoint, &fp, storage, req.ctx, req.streams, req.kv_min_segments);
+    let delta = kv_floor_delta(&fp, req.ctx, req.kv_min_segments);
     let eff_streams = req.streams.max(1);
     let short = req.short_streams.clamp(0, eff_streams);
     let full = eff_streams - short;
@@ -1419,36 +1482,16 @@ fn check_serve_uma(req: &ServeVisionCheck<'_>, vision: bool) -> VisionUmaOutcome
         return VisionUmaOutcome::Fit;
     };
     let reserve_mib = req.reserve_override_mib.unwrap_or_else(|| reserve_mib_for_class(req.host.class));
-    let need = qwen_or_flashnext_need_bytes(
-        req.checkpoint,
-        &fp,
-        &storage,
-        &moe,
-        req.ple_host_active,
-        vision,
-        eff_streams,
-        req.ctx,
-        short,
-        req.short_ctx,
-        req.cache_mib,
-        reserve_mib,
-    )
-    .saturating_add_signed(delta);
-    if need <= budget {
+    let qsa = QsaLayout {
+        streams: eff_streams, ctx: req.ctx, short_streams: short, short_ctx: req.short_ctx,
+        static_backend: req.static_backend, kv_min_segments: req.kv_min_segments,
+        cache_mib: req.cache_mib, reserve_mib, ple_host_active: req.ple_host_active, vision,
+    };
+    let need = qsa.budget(req.checkpoint, &fp, storage, moe);
+    if need.total() <= budget {
         return VisionUmaOutcome::Fit;
     }
-    let msg = match (vision, layout) {
-        (true, _) => format!(
-            "UMA memory fit: layout with vision needs {:.1} GiB, exceeding {:.1} GiB budget",
-            need as f64 / BYTES_PER_GIB as f64,
-            budget as f64 / BYTES_PER_GIB as f64
-        ),
-        (false, _) => format!(
-            "UMA memory fit: text-only layout needs {:.1} GiB, exceeding {:.1} GiB budget",
-            need as f64 / BYTES_PER_GIB as f64,
-            budget as f64 / BYTES_PER_GIB as f64
-        ),
-    };
+    let msg = need.refusal(&format!("UMA memory fit: {layout}"), budget);
     if !vision {
         return VisionUmaOutcome::Refuse(msg);
     }
@@ -1463,22 +1506,8 @@ fn check_serve_uma(req: &ServeVisionCheck<'_>, vision: bool) -> VisionUmaOutcome
         Ok(v) => v,
         Err(msg) => return VisionUmaOutcome::Refuse(msg),
     };
-    let need_txt = qwen_or_flashnext_need_bytes(
-        req.checkpoint,
-        &fp_txt,
-        &storage_txt,
-        &moe_txt,
-        req.ple_host_active,
-        false,
-        eff_streams,
-        req.ctx,
-        short,
-        req.short_ctx,
-        req.cache_mib,
-        reserve_mib,
-    )
-    .saturating_add_signed(delta);
-    if need_txt <= budget {
+    let text = QsaLayout { vision: false, ..qsa };
+    if text.budget(req.checkpoint, &fp_txt, storage_txt, moe_txt).total() <= budget {
         VisionUmaOutcome::DegradeToText(msg)
     } else {
         VisionUmaOutcome::Refuse(msg)
@@ -1779,6 +1808,8 @@ pub(super) fn recommend_with_run(
         .saturating_add(if ckpt.is_qwen4_dense { 0 } else { moe.stage_bytes(ckpt.is_qwen4) })
         .saturating_add((reserve_mib as u64).saturating_mul(BYTES_PER_MIB));
     let headroom = budget_bytes.saturating_sub(fixed_bytes);
+    // Choose concurrency conservatively: allow simultaneous full contexts, including the wide-stream
+    // scratch cushion. Only admission and the cache margin price the actual shared pool.
     let slot_bytes = if ckpt.slot_256k_bytes > 0 {
         ckpt.slot_256k_bytes
     } else if ckpt.is_qwen4 {
@@ -2409,16 +2440,75 @@ mod tests {
         assert_eq!(fp_txt.weights_bytes, 10_000);
 
         // M4: Qwen4-27B Dense slot scaling changes with ctx and short slots instead of hardcoding slot_256k_bytes.
-        let need_32k = qwen_or_flashnext_need_bytes(&dir, &fp_vis, &st_vis, &moe_vis, false, true, 2, 32_768, 0, 0, 0, 0);
-        let need_256k =
-            qwen_or_flashnext_need_bytes(&dir, &fp_vis, &st_vis, &moe_vis, false, true, 2, 262_144, 0, 0, 0, 0);
-        let need_524k =
-            qwen_or_flashnext_need_bytes(&dir, &fp_vis, &st_vis, &moe_vis, false, true, 2, 524_288, 0, 0, 0, 0);
-        let need_short =
-            qwen_or_flashnext_need_bytes(&dir, &fp_vis, &st_vis, &moe_vis, false, true, 2, 262_144, 1, 32_768, 0, 0);
-        assert!(need_32k < need_short && need_short < need_256k && need_256k < need_524k);
+        let need = |ctx, short_streams| QsaLayout {
+            streams: 2, ctx, short_streams, short_ctx: 32_768, vision: true, ..Default::default()
+        }.budget(&dir, &fp_vis, st_vis, moe_vis).total();
+        let need_32k = need(32_768, 0);
+        let need_256k = need(262_144, 0);
+        let need_524k = need(524_288, 0);
+        let need_short = need(262_144, 1);
+        assert!(need_32k < need_256k && need_256k < need_524k);
+        assert!(need_256k < need_short, "the short slot disables the shared pool");
+        let cfg = formats::qwen4_dense_config(&dir).unwrap();
+        let dense = QsaLayout { streams: 3, ctx: 524_288, ..Default::default() };
+        // This dense config has four 256-wide KV heads. The standard two-head page would omit 16 GiB.
+        let pool_bytes = if st_vis.pool_bf16 { 2 } else { 4 };
+        let segment = 16 * (16_384 * 4 * 256 * 4 + 4096 * 256 * pool_bytes);
+        assert_eq!(dense.budget(&dir, &fp_vis, st_vis, moe_vis).kv, 32 * segment);
+        let with_mtp = SlotStorage { has_mtp: true, window: 4096, ..st_vis };
+        let mtp = cfg.slot_state_bytes(524_288, st_vis.pool_bf16, st_vis.compact, 37_120)
+            - cfg.slot_state_bytes(524_288, st_vis.pool_bf16, st_vis.compact, 0);
+        assert_eq!(dense.budget(&dir, &fp_vis, with_mtp, moe_vis).total()
+            - dense.budget(&dir, &fp_vis, st_vis, moe_vis).total(), 3 * mtp);
+        let larger = QsaLayout { kv_min_segments: 33, ..dense };
+        assert_eq!(larger.budget(&dir, &fp_vis, st_vis, moe_vis).kv, 33 * segment);
+        assert_eq!(need_short, fp_vis.weights_bytes + QWEN_VISION_SCRATCH_BYTES
+            + st_vis.dense_slot_bytes(&cfg, 262_144, 262_144)
+            + st_vis.dense_slot_bytes(&cfg, 32_768 + crate::sched::batch::PASS_ROWS, 262_144));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn qsa_pool_shares_trunk_and_rounds_one_context_before_applying_floor() {
+        let dir = std::env::temp_dir().join(format!("crucible-qsa-fit-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        for (model, hidden, layers) in [("qwen4_moe", 2048, 10), ("qwen4_exp", 2560, 12)] {
+            fs::write(dir.join("config.json"), format!(r#"{{"model_type":"{model}","hidden_size":{hidden}}}"#)).unwrap();
+            let (fp, storage, moe) = measure_checkpoint_for_run(&dir, 4096, None, MoeFit::default(), false, None).unwrap();
+            let need = |streams, ctx, kv_min_segments| QsaLayout {
+                streams, ctx, kv_min_segments, ..Default::default()
+            }.budget(&dir, &fp, storage, moe).total();
+            let seg = qwen4_unified_kv_segment_bytes(layers, 128, storage.kv_layout, storage.pool_bf16);
+            for streams in [1, 3, 16] {
+                assert_eq!(need(streams, 16_384, 0) - need(streams, 16_384, 1), seg);
+                assert_eq!(need(streams, 16_385, 0), need(streams, 16_385, 1));
+                assert_eq!(need(streams, 524_288, 33) - need(streams, 524_288, 0), seg);
+                assert_eq!(need(streams, 524_289, 33), need(streams, 524_289, 0));
+            }
+            let mixed = QsaLayout {
+                streams: 3, ctx: 524_288, short_streams: 1, short_ctx: 32_768, ..Default::default()
+            }.budget(&dir, &fp, storage, moe).total();
+            assert_eq!(mixed, moe.stage_bytes(fp.is_qwen4) + 2 * storage.serve_slot_bytes(fp.is_qwen4, 524_288, 524_288)
+                + storage.serve_slot_bytes(fp.is_qwen4, 32_768 + crate::sched::batch::PASS_ROWS, 524_288));
+            assert!(need(3, 524_288, 0) < mixed);
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn other_pool_floors_replace_the_default_once() {
+        let mut fp = measure_checkpoint(Path::new("missing-test-checkpoint"));
+        assert_eq!(kv_floor_delta(&fp, 1, 7), 0);
+        fp.glm5next_config = Some(formats::Glm5NextConfig::flash_53(true));
+        assert_eq!(kv_floor_delta(&fp, 32_768, 1), -225_968_128);
+        assert_eq!(kv_floor_delta(&fp, 32_769, 1), 0);
+        assert_eq!(kv_floor_delta(&fp, 262_144, 9), 225_968_128);
+        fp.glm5next_config = None;
+        fp.deepseekv41_config = Some(formats::DeepseekV41Config::flash_41(true));
+        assert_eq!(kv_floor_delta(&fp, 262_144, 1), -233_308_160);
+        assert_eq!(kv_floor_delta(&fp, 262_145, 1), 0);
+        assert_eq!(kv_floor_delta(&fp, 1_048_576, 5), 233_308_160);
     }
 
     #[test]
