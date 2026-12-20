@@ -181,7 +181,7 @@ def test_real_signal(fake, monkeypatch, sig):
 
 def test_stop_must_be_verified(fake, monkeypatch):
     monkeypatch.setenv("FAKE_MODE", "stuck")
-    monkeypatch.setattr(catcher, "pause", lambda _: None)
+    monkeypatch.setattr(catcher.time, "sleep", lambda _: None)
     with pytest.raises(RuntimeError, match="stop"):
         catcher.main(["--max-units", "40"])
     assert sum(row[0] == "stop" for row in calls(fake)) >= 2
@@ -189,7 +189,7 @@ def test_stop_must_be_verified(fake, monkeypatch):
 
 def test_pilot_only_retries_stop(fake, monkeypatch):
     monkeypatch.setenv("FAKE_MODE", "retry-stop")
-    monkeypatch.setattr(catcher, "pause", lambda _: None)
+    monkeypatch.setattr(catcher.time, "sleep", lambda _: None)
     catcher.main(["--max-units", "40"])
     assert (fake / "pilot").exists() and not (fake / "full").exists()
     stopped(fake)
@@ -312,7 +312,7 @@ def test_small_budget_and_exclusive(fake):
 def test_ambiguous_assignment_needs_stable_zero(fake, monkeypatch):
     checks = []
     stops = []
-    monkeypatch.setattr(catcher, "pause", lambda _: None)
+    monkeypatch.setattr(catcher.time, "sleep", lambda _: None)
 
     def control(cmd, *args, **kw):
         if cmd == "new":
@@ -336,7 +336,7 @@ def test_ambiguous_assignment_needs_stable_zero(fake, monkeypatch):
 
 
 def test_stop_requires_zero_rate(fake, monkeypatch):
-    monkeypatch.setattr(catcher, "pause", lambda _: None)
+    monkeypatch.setattr(catcher.time, "sleep", lambda _: None)
     monkeypatch.setattr(catcher, "usage", lambda: (200, 10, 0))
     with pytest.raises(RuntimeError, match="stop"):
         catcher.stop("nano-123")
@@ -394,3 +394,79 @@ def test_meter_bounds_even_with_lag():
             assert left <= previous
             assert left <= min(total, limit * 3600 / rate) - elapsed + 1e-6
             previous = left
+
+
+def test_known_cli_banners_ignored_and_unknown_rejected(monkeypatch):
+    banner = (
+        "[colab] A new version (0.8.2) is available.\n"
+        "[colab] Notice: maintenance window tomorrow.\n"
+        "[colab] Pruned 2 stale local session(s).\n"
+    )
+    outputs = {
+        "usage": banner
+        + "Current balance: 199.50 compute units\nUsage rate: 10.00/hr\nActive assignments: 1\n",
+        "sessions": banner + "[colab] No active sessions found on server.\n",
+    }
+    monkeypatch.setattr(
+        catcher, "control", lambda cmd, *a, **kw: subprocess.CompletedProcess([], 0, outputs[cmd], "")
+    )
+    assert catcher.usage() == (199.5, 10.0, 1)
+    assert catcher.idle() is True
+
+    outputs["sessions"] = banner + "[nano-1] vm | Hardware: GPU\n"
+    assert catcher.idle() is False
+    outputs["usage"] = banner + "Unexpected extra line\n" + outputs["usage"]
+    with pytest.raises(RuntimeError, match="balance"):
+        catcher.usage()
+
+
+def test_stop_sleeps_even_when_cancelled(monkeypatch):
+    sleeps = []
+    monkeypatch.setattr(catcher.time, "sleep", lambda s: sleeps.append(s))
+    monkeypatch.setattr(catcher, "control", lambda *a, **kw: subprocess.CompletedProcess([], 0, "", ""))
+    monkeypatch.setattr(catcher, "idle", lambda: True)
+    monkeypatch.setattr(catcher, "usage", lambda: (200.0, 0.0, 0))
+    catcher.CANCEL.set()
+    try:
+        catcher.stop("nano-cancel", uncertain=True)
+    finally:
+        catcher.CANCEL.clear()
+    assert sleeps == [2]
+
+
+def test_first_session_check_retries_startup_meter_lag(monkeypatch):
+    readings = iter([(200.0, 0.0, 0), (200.0, 0.0, 1), (200.0, 10.0, 1)])
+    waits = []
+    monkeypatch.setattr(catcher, "usage", lambda: next(readings))
+    monkeypatch.setattr(catcher, "pause", lambda s: waits.append(s))
+    monkeypatch.setattr(catcher.time, "monotonic", lambda: 100.0)
+    session = catcher.Session("nano-lag", catcher.Meter(200.0, 40.0, 3600.0, 100.0))
+    session.check()
+    assert waits == [2, 2] and session.metered is True
+
+    # After initial metering succeeds, a drop to zero fails fast with no retry.
+    monkeypatch.setattr(catcher, "usage", lambda: (199.0, 0.0, 0))
+    monkeypatch.setattr(catcher.time, "monotonic", lambda: 200.0)
+    with pytest.raises(RuntimeError, match="billing rate"):
+        session.check()
+    assert waits == [2, 2]
+
+
+def test_skip_sleep_when_remaining_wall_window_too_small(fake, monkeypatch):
+    now = [0.0]
+    waits = []
+    monkeypatch.setattr(catcher.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(catcher, "pause", lambda s: waits.append(s))
+    monkeypatch.setattr(catcher, "usage", lambda: (200.0, 0.0, 0))
+    monkeypatch.setattr(catcher, "idle", lambda: True)
+
+    def fake_control(cmd, *a, **kw):
+        if cmd == "new":
+            now[0] += 40.0
+            return subprocess.CompletedProcess([], 1, "", "HTTP 503")
+        return subprocess.CompletedProcess([], 0, "Version: 0.8.1", "")
+
+    monkeypatch.setattr(catcher, "control", fake_control)
+    with pytest.raises(RuntimeError, match="wall time"):
+        catcher.main([*FULL, "--max-wall-s", "460"])
+    assert waits == []

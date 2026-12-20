@@ -41,6 +41,9 @@ ASSIGN = 130
 GRACE = 60
 RESERVE = POLL + CONTROL * 2 + GRACE + 3 * (3 * CONTROL + 3)
 IDLE = "[colab] No active sessions found on server."
+NOTICE = re.compile(
+    r"^\[colab\] (?:A new version\b.*|Notice:.*|Pruned \d+ stale local session\(s\)\.?)$"
+)
 ENV = {"COLAB_CLI_ASSIGN_RETRIES": "0", "COLAB_CLI_REQUEST_TIMEOUT": "60"}
 CANCEL = threading.Event()
 
@@ -93,10 +96,14 @@ def control(*args, timeout=CONTROL, check=True):
     return result
 
 
+def clean_lines(output):
+    return [line for raw in output.splitlines() if (line := raw.strip()) and not NOTICE.fullmatch(line)]
+
+
 def usage():
     match = re.fullmatch(
-        r"Current balance: (\d+\.\d+) compute units\s+Usage rate: (\d+\.\d+)/hr\s+Active assignments: (\d+)",
-        control("usage").stdout.strip(),
+        r"Current balance: (\d+\.\d+) compute units\nUsage rate: (\d+\.\d+)/hr\nActive assignments: (\d+)",
+        "\n".join(clean_lines(control("usage").stdout)),
     )
     if not match:
         raise RuntimeError("Cannot verify the Colab balance and rate.")
@@ -104,14 +111,14 @@ def usage():
 
 
 def idle():
-    return control("sessions").stdout.strip() == IDLE
+    return clean_lines(control("sessions").stdout) == [IDLE]
 
 
 def stop(name, uncertain=False):
     confirmations = 0
     for attempt in range(3):
         if attempt:
-            pause(2)
+            time.sleep(2)
         try:
             # Even an interrupted assignment can have created the named session.
             control("stop", "--session", name, check=False)
@@ -153,13 +160,23 @@ class Session:
         self.name = name
         self.meter = meter
         self.next_check = -math.inf
+        self.metered = False
 
     def check(self):
         interrupted()
         if time.monotonic() >= self.next_check:
-            balance, hourly, count = usage()
-            if count != 1 or hourly <= 0:
-                raise RuntimeError("Expected one assignment and a positive billing rate.")
+            attempts = 1 if self.metered else 3
+            for attempt in range(attempts):
+                balance, hourly, count = usage()
+                if count == 1 and hourly > 0:
+                    self.metered = True
+                    break
+                if count > 1 or attempt + 1 >= attempts:
+                    raise RuntimeError("Expected one assignment and a positive billing rate.")
+                if self.meter.deadline - time.monotonic() <= RESERVE + 2:
+                    raise RuntimeError("Budget or time limit near. Stopping the session.")
+                pause(2)
+                interrupted()
             now = time.monotonic()
             self.meter.remaining(balance, hourly, now)
             self.next_check = now + POLL
@@ -333,7 +350,9 @@ def main(argv=None):
     args.output.mkdir(parents=True, exist_ok=True)
     with exclusive():
         deadline = time.monotonic() + args.max_wall_s
-        version = re.fullmatch(r"Version: (\d+)\.(\d+)\.(\d+)", control("version").stdout.strip())
+        version = re.fullmatch(
+            r"Version: (\d+)\.(\d+)\.(\d+)", "\n".join(clean_lines(control("version").stdout))
+        )
         if not version or tuple(map(int, version.groups())) < (0, 8, 1):
             raise RuntimeError("Install google-colab-cli 0.8.1 or later.")
         while True:
@@ -341,7 +360,11 @@ def main(argv=None):
                 if attempt(args, gpu, deadline):
                     return
             interrupted()
-            pause(min(args.interval_s * random.uniform(0.9, 1.1), max(0, deadline - time.monotonic())))
+            left = deadline - time.monotonic()
+            min_window = ASSIGN + RESERVE + 2 * CONTROL
+            if left <= min_window:
+                raise RuntimeError("Insufficient wall time to check and start another assignment.")
+            pause(min(args.interval_s * random.uniform(0.9, 1.1), left - min_window))
 
 
 if __name__ == "__main__":

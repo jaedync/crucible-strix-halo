@@ -530,8 +530,8 @@ def check_gemv():
 
 
 def test_routed_non_sm90_memory_bounded_under_skew(monkeypatch):
+    torch = pytest.importorskip("torch")
     import nano_overlay as overlay
-    import torch
 
     monkeypatch.setattr(overlay, "use_grouped", lambda _: False)
     experts, rows, latent, hidden = 64, 32, 16, 128
