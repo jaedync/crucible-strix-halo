@@ -124,7 +124,7 @@ pub struct LiveRequest {
     pub generated_tokens: Vec<i64>,
     pub paused_count: u32,
     pub original_request_id: Option<u64>,
-    pd_tail: Vec<i64>,
+    resumed_cached: i64,
     pub paused_since: Option<f64>,
     pub admitted_at: f64,
     pub prefilled: i64,
@@ -162,7 +162,7 @@ impl LiveRequest {
             generated_tokens: Vec::new(),
             paused_count: 0,
             original_request_id: None,
-            pd_tail: Vec::new(),
+            resumed_cached: 0,
             paused_since: None,
             admitted_at: 0.0,
             prefilled: 0,
@@ -972,6 +972,19 @@ impl Batch {
         }
     }
 
+    // The last engine lease reports the replay prompt, not the client's prompt. Only the
+    // original opened count is known: the engine supplies the cache class at completion.
+    fn restore_prompt_counts(job: &SchedJob, prompt: i64, done: &mut Dict) {
+        for key in ["cache_class", "session_replay", "replay_rows"] {
+            done.shift_remove(key);
+        }
+        done.insert("cache_class_unknown".into(), Value::Bool(true));
+        let cached = int_of(job.turn_get("opened_cached").as_ref()).unwrap_or(0);
+        done.insert("cached_tokens".into(), Value::Int(cached));
+        done.insert("cache_hit".into(), Value::Bool(cached > 0));
+        done.insert("prefill_tokens".into(), Value::Int(prompt - cached));
+    }
+
     /// server/batch_backend.py: _publish. Deliver one command's (or one pass's) events; release its finished and
     /// dead turns.
     fn publish(
@@ -1001,9 +1014,11 @@ impl Batch {
                     entry.generation = as_id(event.get("slot_generation")).unwrap_or_default();
                     if let Some(cached) = int_of(event.get("cached_tokens")) {
                         if (0..=entry.effective_prompt_len()).contains(&cached) {
-                            entry.job.turn_set("opened_cached", Value::Int(cached));
-                            if entry.already_emitted == 0 {
-                                entry.job.turn_set("initial_opened_cached", Value::Int(cached));
+                            // A pause can precede the first token. Replay rows belong only to this lease.
+                            if entry.original_request_id.is_some() {
+                                entry.resumed_cached = cached;
+                            } else {
+                                entry.job.turn_set("opened_cached", Value::Int(cached));
                             }
                             entry.prefilled = cached;
                             entry.restored = cached > 0;
@@ -1022,9 +1037,6 @@ impl Batch {
                     entry.count += 1;
                     if let Some(token) = int_of(event.get("id")) {
                         entry.generated_tokens.push(token);
-                        if self.shared.pd.is_some() {
-                            entry.pd_tail.push(token);
-                        }
                     }
                     if entry.last_step.is_none() {
                         entry.last_step = Some(mono);
@@ -1088,13 +1100,14 @@ impl Batch {
                     let Value::Dict(mut done) = event else {
                         return protocol("The engine returned a non-object batch event.");
                     };
-                    if already_emitted > 0 {
+                    if entry.original_request_id.is_some() {
                         let engine_comp = int_of(done.get("completion_tokens")).unwrap_or(entry.count);
                         done.insert("prompt_tokens".into(), Value::Int(original_prompt_len));
                         done.insert("completion_tokens".into(), Value::Int(already_emitted + engine_comp));
+                        Self::restore_prompt_counts(&job, original_prompt_len, &mut done);
                     }
                     if let Some(router) = &self.shared.pd {
-                        router.remember(&job, &entry.pd_tail);
+                        router.remember(&job, &entry.generated_tokens);
                     }
                     let finish_reason = done.get("finish_reason").and_then(Value::as_str);
                     let outcome = entry.http_outcome.unwrap_or_else(|| {
@@ -1108,13 +1121,8 @@ impl Batch {
                         let prompt_tokens = int_of(done_val.get("prompt_tokens"))
                             .filter(|&p| p >= 0)
                             .unwrap_or(original_prompt_len);
-                        let raw_cached = if already_emitted > 0 {
-                            int_of(job.turn_get("initial_opened_cached").as_ref())
-                                .or_else(|| int_of(done_val.get("cached_tokens")))
-                        } else {
-                            int_of(done_val.get("cached_tokens"))
-                                .or_else(|| int_of(job.turn_get("opened_cached").as_ref()))
-                        };
+                        let raw_cached = int_of(done_val.get("cached_tokens"))
+                            .or_else(|| int_of(job.turn_get("opened_cached").as_ref()));
                         let cached_tokens =
                             raw_cached.filter(|&c| c >= 0).map(|c| c.clamp(0, prompt_tokens)).unwrap_or(0);
                         let restore_s = lines::restore_seconds_of(&done_val);
@@ -1151,6 +1159,14 @@ impl Batch {
         match int_of(restored) {
             Some(r) if 0 < r && r <= rest && (cursor || r == rest) => {
                 entry.prefilled += r;
+                // A twin copy advances the cursor without computing rows. Attribute it to
+                // this lease, never to the client's original prompt on a replay.
+                if entry.original_request_id.is_some() {
+                    entry.resumed_cached += r;
+                } else {
+                    let cached = int_of(entry.job.turn_get("opened_cached").as_ref()).unwrap_or(0);
+                    entry.job.turn_set("opened_cached", Value::Int(cached + r));
+                }
                 Ok(r)
             }
             _ => protocol("The engine returned invalid restored rows."),
@@ -1786,20 +1802,17 @@ impl Batch {
         let already = pj.generated_tokens.len() as i64;
         let remaining = pj.original_max_tokens - already;
         if remaining <= 0 {
-            let done = crate::dict! {
+            let mut done = crate::dict! {
                 "event" => "done",
                 "finish_reason" => "length",
                 "prompt_tokens" => pj.original_prompt_len,
                 "completion_tokens" => already,
                 "slot_context" => slot_context,
             };
+            Self::restore_prompt_counts(&pj.job, pj.original_prompt_len, &mut done);
             if self.shared.config().log_prefix_cache {
                 let prompt_tokens = pj.original_prompt_len.max(0);
-                let cached_tokens = int_of(pj.job.turn_get("initial_opened_cached").as_ref())
-                    .or_else(|| int_of(pj.job.turn_get("opened_cached").as_ref()))
-                    .filter(|&c| c >= 0)
-                    .map(|c| c.clamp(0, prompt_tokens))
-                    .unwrap_or(0);
+                let cached_tokens = int_of(done.get("cached_tokens")).unwrap_or(0);
                 let cache_control = pj.job.wire_cache_control();
                 let crid = pj.job.turn_get("client_request_id");
                 let line = lines::prefix_cache_line(
@@ -1859,7 +1872,13 @@ impl Batch {
             payload.insert("request".into(), Value::Dict((*resumed_payload).clone()));
         }
         self.run_command(payload, None, prompt)?;
-        Ok(!(self.kv_pool_blocked && !self.active.contains_key(&id)))
+        // A spill can finish after the last peer closes. A successful retry then
+        // clears the capacity block without another completion to advance the epoch.
+        if self.active.contains_key(&id) {
+            self.kv_pool_blocked = false;
+            return Ok(true);
+        }
+        Ok(!self.kv_pool_blocked)
     }
 
     /// server/batch_backend.py: _compile_pending. The engine refused the open because the grammar still compiles:
@@ -2305,7 +2324,11 @@ impl Batch {
                 // Start plan B1a: the prompt rows that this prefill computed and nobody uses.
                 let prefilled = entry.prefilled;
                 job.with_turn(|turn| {
-                    let opened = int_of(turn.get("opened_cached")).unwrap_or(0);
+                    let opened = if entry.original_request_id.is_some() {
+                        entry.resumed_cached
+                    } else {
+                        int_of(turn.get("opened_cached")).unwrap_or(0)
+                    };
                     turn.insert("cancel_prefill_tokens".into(), Value::Int((prefilled - opened).max(0)));
                 });
             }

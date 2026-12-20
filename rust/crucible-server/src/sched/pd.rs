@@ -1501,6 +1501,9 @@ pub(crate) fn serve_test_prompt(stream: &mut TcpStream, rows: usize) -> Value {
 }
 
 #[cfg(test)]
+mod resume_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

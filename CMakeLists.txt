@@ -1054,6 +1054,11 @@ target_compile_options(kv_page_pool_test PRIVATE -UNDEBUG)
 target_include_directories(kv_page_pool_test PRIVATE "${CMAKE_SOURCE_DIR}")
 add_test(NAME kv_page_pool_test COMMAND kv_page_pool_test)
 
+add_executable(kv_transition_test tests/kv_transition_test.cpp)
+target_compile_options(kv_transition_test PRIVATE -UNDEBUG)
+target_include_directories(kv_transition_test PRIVATE "${CMAKE_SOURCE_DIR}")
+add_test(NAME kv_transition_test COMMAND kv_transition_test)
+
 add_executable(kv_spill_thermal_test tests/kv_spill_thermal_test.cpp)
 target_compile_options(kv_spill_thermal_test PRIVATE -UNDEBUG)
 target_link_libraries(kv_spill_thermal_test PRIVATE crucible_host Threads::Threads)
