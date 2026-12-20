@@ -696,6 +696,7 @@ pub fn fetch_or_extract(target_dir: &Path, from_local: Option<&Path>, opts: &Mtp
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
     use std::io::{BufRead, BufReader};
     use std::net::TcpListener;
     use std::sync::Arc;
@@ -763,6 +764,34 @@ mod tests {
             }
         });
         (format!("http://127.0.0.1:{}", addr.port()), handle)
+    }
+
+    proptest! {
+        #[test]
+        fn prop_safetensors_length_is_little_endian_and_bounded(
+            n in prop_oneof![0u64..32, MAX_HEADER_BYTES-8..MAX_HEADER_BYTES+8, any::<u64>()], prefix in 0usize..8
+        ) {
+            let bytes = n.to_le_bytes();
+            prop_assert_eq!(parse_header_len(&bytes).ok(), (1..=MAX_HEADER_BYTES).contains(&n).then_some(n));
+            prop_assert!(parse_header_len(&bytes[..prefix]).is_err());
+        }
+
+        #[test]
+        fn prop_tensor_requires_exact_bf16_span(start in prop_oneof![-10i64..10, 0i64..1_000_000], delta in -3i64..=3) {
+            let end = start + EXPECTED_BYTES as i64 + delta;
+            let json = format!(
+                r#"{{"{TENSOR_NAME}":{{"dtype":"BF16","shape":[2048,2048],"data_offsets":[{start},{end}]}}}}"#
+            );
+            let result = validate_tensor_meta(&pyjson::loads(&json).unwrap());
+            prop_assert_eq!(result.ok(), (start >= 0 && delta == 0).then_some((start as u64, end as u64)));
+        }
+
+        #[test]
+        fn prop_shard_index_preserves_plain_file_names(stem in "[A-Za-z0-9_.-]{1,32}") {
+            let name = format!("{stem}.safetensors");
+            let index = format!(r#"{{"weight_map":{{"{TENSOR_NAME}":"{name}"}}}}"#);
+            prop_assert_eq!(shard_name_from_index(index.as_bytes()).unwrap(), name);
+        }
     }
 
     #[test]

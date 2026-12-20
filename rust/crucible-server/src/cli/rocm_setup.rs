@@ -73,7 +73,9 @@ fn parse_u64(v: Option<&Value>) -> Option<u64> {
 
 fn parse_member(v: &Value, top: &str) -> Result<PinMember, String> {
     let to = v.get("to").and_then(Value::as_str).unwrap_or("");
-    let method = parse_u64(v.get("method")).unwrap_or(99) as u32;
+    let method = parse_u64(v.get("method"))
+        .and_then(|m| u32::try_from(m).ok())
+        .ok_or_else(|| format!("bad method in pin entry {to:?}"))?;
     let sha256 = v.get("sha256").and_then(Value::as_str).unwrap_or("");
     let offset = parse_u64(v.get("offset")).ok_or_else(|| format!("bad offset in pin entry {to:?}"))?;
     let csize = parse_u64(v.get("csize")).ok_or_else(|| format!("bad csize in pin entry {to:?}"))?;
@@ -173,7 +175,7 @@ pub fn dir_has_usable_hip(dir: &Path) -> bool {
     entries.flatten().any(|e| {
         let name = e.file_name();
         let Some(s) = name.to_str() else { return false };
-        hip_soname_major(s).is_some_and(|maj| maj >= SONAME_MIN)
+        hip_soname_major(s).is_some_and(|maj| maj >= SONAME_MIN) && e.path().is_file()
     })
 }
 
@@ -204,7 +206,9 @@ fn version_from_lib_dir(dir: &Path) -> Option<String> {
     let entries = fs::read_dir(dir).ok()?;
     for e in entries.flatten() {
         if let Some(s) = e.file_name().to_str().and_then(version_from_hip_lib) {
-            return Some(s.to_string());
+            if e.path().is_file() {
+                return Some(s.to_string());
+            }
         }
     }
     None
@@ -212,15 +216,9 @@ fn version_from_lib_dir(dir: &Path) -> Option<String> {
 
 /// Classify a ROCm version string (`current` >= 10.2, else `other`).
 pub fn classify_rocm_version(version: &str) -> &'static str {
-    let nums: Vec<u32> = version
-        .trim()
-        .split(|c: char| !c.is_ascii_digit())
-        .filter(|s| !s.is_empty())
-        .take(3)
-        .filter_map(|s| s.parse::<u32>().ok())
-        .collect();
-    let Some(&major) = nums.first() else { return "other" };
-    let minor = nums.get(1).copied().unwrap_or(0);
+    let mut parts = version.split(|c: char| !c.is_ascii_digit()).filter(|s| !s.is_empty());
+    let Some(major) = parts.next().and_then(|s| s.parse::<u32>().ok()) else { return "other" };
+    let Ok(minor) = parts.next().unwrap_or("0").parse::<u32>() else { return "other" };
     if major > CURRENT_MAJOR || (major == CURRENT_MAJOR && minor >= CURRENT_MINOR) {
         return "current";
     }
@@ -288,29 +286,36 @@ pub fn detect_rocm_os(
         }
     }
 
-    for base in private_bases {
-        let lib = base.join("lib");
-        if dir_has_usable_hip(&lib) {
-            let ver = fs::read_to_string(base.join("runtime.json"))
-                .ok()
-                .and_then(|t| pyjson::loads(&t).ok())
-                .and_then(|d| d.get("rocm").and_then(Value::as_str).map(str::to_string))
-                .or_else(|| version_from_lib_dir(&lib));
-            let state = ver.as_deref().map(classify_rocm_version).unwrap_or("unknown");
-            let rt = DetectedRuntime {
-                root: Some(base.clone()),
-                lib: Some(lib),
-                version: ver,
-                state,
-                source: "private",
-            };
-            if matches!(state, "current" | "tested") || fallback.is_none() {
-                return rt;
-            }
+    if let Some(rt) = select_private_runtime(private_bases.iter().map(|base| base.join("lib"))) {
+        if matches!(rt.state, "current" | "tested") {
+            return rt;
         }
+        fallback.get_or_insert(rt);
     }
-
     fallback.unwrap_or(DetectedRuntime { root: None, lib: None, version: None, state: "none", source: "none" })
+}
+
+/// Detection and re-exec must prefer the same supported library over an earlier fallback.
+pub(super) fn select_private_runtime(libs: impl Iterator<Item = PathBuf>) -> Option<DetectedRuntime> {
+    let mut fallback = None;
+    for lib in libs {
+        if !dir_has_usable_hip(&lib) {
+            continue;
+        }
+        let root = lib.parent().map(Path::to_path_buf);
+        let version = root.as_ref()
+            .and_then(|base| fs::read_to_string(base.join("runtime.json")).ok())
+            .and_then(|t| pyjson::loads(&t).ok())
+            .and_then(|d| d.get("rocm").and_then(Value::as_str).map(str::to_string))
+            .or_else(|| version_from_lib_dir(&lib));
+        let state = version.as_deref().map(classify_rocm_version).unwrap_or("unknown");
+        let rt = DetectedRuntime { root, lib: Some(lib), version, state, source: "private" };
+        if matches!(state, "current" | "tested") {
+            return Some(rt);
+        }
+        fallback.get_or_insert(rt);
+    }
+    fallback
 }
 
 /// Detect KFD GPU target architectures (e.g. `gfx1151`) from `<sysfs>/class/kfd/kfd/topology/nodes/*/properties`.
@@ -521,11 +526,74 @@ pub fn install_pinned_runtime(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
     use flate2::write::DeflateEncoder;
     use flate2::Compression;
     use std::io::{BufRead, BufReader};
     use std::net::TcpListener;
     use std::sync::Arc;
+
+    #[test]
+    fn regression_pin_method_must_fit_before_conversion() {
+        for method in [1u64 << 32, (1u64 << 32) + 8] {
+            let sha = "0".repeat(64);
+            let json = format!(
+                r#"{{"to":"lib/a.so","offset":0,"csize":1,"size":1,"method":{method},"sha256":"{sha}"}}"#
+            );
+            assert!(parse_member(&pyjson::loads(&json).unwrap(), "lib").is_err());
+        }
+    }
+
+    #[test]
+    fn regression_version_overflow_does_not_shift_patch_into_minor() {
+        assert_eq!(classify_rocm_version("10.4294967296.3"), "other");
+    }
+
+    #[test]
+    fn regression_hip_lookup_requires_library_files() {
+        let dir = std::env::temp_dir().join(format!("crucible-hip-files-{}", std::process::id()));
+        fs::create_dir_all(dir.join("libamdhip64.so.7.17.26434")).unwrap();
+        std::os::unix::fs::symlink("missing", dir.join("libamdhip64.so.7")).unwrap();
+        let usable = dir_has_usable_hip(&dir);
+        let version = version_from_lib_dir(&dir);
+        fs::remove_dir_all(dir).unwrap();
+        assert!(!usable);
+        assert_eq!(version, None);
+    }
+
+    #[test]
+    fn regression_supported_private_runtime_precedes_unknown_fallback() {
+        let dir = std::env::temp_dir().join(format!("crucible-hip-order-{}", std::process::id()));
+        let bases = [dir.join("unknown"), dir.join("current")];
+        for (base, suffix) in bases.iter().zip(["7", "7.17.26434"]) {
+            fs::create_dir_all(base.join("lib")).unwrap();
+            fs::write(base.join(format!("lib/libamdhip64.so.{suffix}")), b"").unwrap();
+        }
+        let system = dir.join("system");
+        let detected = detect_rocm(&system, None, &bases);
+        let candidates = bases.each_ref().map(|base| base.join("lib"));
+        let ld_path =
+            super::super::plugin_link::private_runtime_reexec_ld_path_with_candidates(None, &candidates, &system);
+        fs::remove_dir_all(dir).unwrap();
+        assert_eq!(detected.root.as_ref(), Some(&bases[1]));
+        assert_eq!(detected.state, "current");
+        assert_eq!(ld_path, detected.lib.map(PathBuf::into_os_string));
+    }
+
+    proptest! {
+        #[test]
+        fn prop_rocm_version_order(major in 0..15u32, minor in 0..20u32, patch in any::<u32>()) {
+            let version = format!("{major}.{minor}.{patch}");
+            prop_assert_eq!(classify_rocm_version(&version) == "current", (major, minor) >= (10, 2));
+        }
+
+        #[test]
+        fn prop_hip_soname_numeric_segments(major in any::<u32>(), minor in any::<u16>()) {
+            let name = format!("libamdhip64.so.{major}.{minor}");
+            prop_assert_eq!(hip_soname_major(&name), Some(major));
+            prop_assert_eq!(hip_soname_major(&(name + ".bak")), None);
+        }
+    }
 
     #[test]
     fn embedded_runtime_pin_parses_and_matches_python_pin_id() {

@@ -900,6 +900,33 @@ pub fn wrap(text: &str, width: usize) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn prop_end_of_options_preserves_flag_like_checkpoint(name in "--[a-z=0-9-]{0,20}") {
+            let parser = super::super::options::parser("crucible", "test", 80);
+            let ns = parser.parse_args(&["--".into(), name.clone()]).unwrap();
+            prop_assert_eq!(&ns["checkpoint"], &Arg::Str(name));
+        }
+
+        #[test]
+        fn prop_append_preserves_order_and_embedded_equals(
+            values in prop::collection::vec("[a-z][a-z=0-9:]{0,16}", 1..6),
+        ) {
+            let parser = super::super::options::parser("crucible", "test", 80);
+            let mut args = vec!["model".to_owned()];
+            for (i, value) in values.iter().enumerate() {
+                if i % 2 == 0 {
+                    args.push(format!("--allowed-host={value}"));
+                } else {
+                    args.extend(["--allowed-host".into(), value.clone()]);
+                }
+            }
+            let ns = parser.parse_args(&args).unwrap();
+            prop_assert_eq!(&ns["allowed_host"], &Arg::List(values));
+        }
+    }
 
     #[test]
     fn chunks_follow_textwrap() {

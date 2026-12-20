@@ -47,20 +47,11 @@ fn is_hex(s: &str, len: usize) -> bool {
 pub fn parse_sums(data: &[u8], expected_asset: &str) -> Result<String, String> {
     let text = std::str::from_utf8(data).map_err(|_| "SHA256SUMS is not valid UTF-8".to_string())?;
     let trimmed = text.strip_suffix('\n').unwrap_or(text);
-    if trimmed.contains('\n') || trimmed.contains('\r') {
-        return Err(format!("SHA256SUMS must list only {expected_asset} with one SHA-256 hash."));
-    }
-    if trimmed.len() < 66 {
-        return Err(format!("SHA256SUMS must list only {expected_asset} with one SHA-256 hash."));
-    }
-    let (hash, rest) = trimmed.split_at(64);
-    let mut chars = rest.bytes();
-    let sep1 = chars.next();
-    let sep2 = chars.next();
-    let name = &rest[2..];
-    if !is_hex(hash, 64) || sep1 != Some(b' ') || !matches!(sep2, Some(b' ' | b'*')) || name != expected_asset {
-        return Err(format!("SHA256SUMS must list only {expected_asset} with one SHA-256 hash."));
-    }
+    let hash = trimmed
+        .strip_suffix(expected_asset)
+        .and_then(|line| line.strip_suffix("  ").or_else(|| line.strip_suffix(" *")))
+        .filter(|hash| is_hex(hash, 64) && !trimmed.contains(['\n', '\r']))
+        .ok_or_else(|| format!("SHA256SUMS must list only {expected_asset} with one SHA-256 hash."))?;
     Ok(hash.to_string())
 }
 
@@ -1013,6 +1004,7 @@ pub fn run_update(args: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
     use flate2::write::GzEncoder;
     use flate2::Compression;
     use std::io::Cursor;
@@ -1127,6 +1119,44 @@ mod tests {
     fn write_exec(path: &Path, content: &str) {
         fs::write(path, content).unwrap();
         fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[test]
+    fn regression_sums_rejects_non_ascii_at_field_boundaries() {
+        for offset in [63, 65] {
+            let line = format!("{}é  bundle", "0".repeat(offset));
+            assert!(parse_sums(line.as_bytes(), "bundle").is_err());
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn prop_flat_plugin_name_grammar(family in "[a-z0-9_]{0,35}", extra in "[A-Z./-]") {
+            let name = format!("libcrucible_{family}.so");
+            prop_assert_eq!(is_valid_member_name(&name), (1..=32).contains(&family.len()));
+            let other = format!("libcrucible_{family}{extra}.so");
+            prop_assert!(!is_valid_member_name(&other));
+        }
+
+        #[test]
+        fn prop_bundle_members_must_be_flat(dir in "[a-z0-9_]{0,16}", index in 0..CORE_FAMILIES.len()) {
+            let plugin = format!("libcrucible_{}.so", CORE_FAMILIES[index]);
+            for name in ["crucible", "manifest.json", &plugin] {
+                prop_assert!(is_valid_member_name(name));
+                let nested = format!("{dir}/{name}");
+                prop_assert!(!is_valid_member_name(&nested));
+            }
+        }
+
+        #[test]
+        fn prop_sums_matches_exactly_one_asset(hash in "[0-9a-f]{64}", binary in any::<bool>(), patch in any::<u16>()) {
+            let name = asset_name(&format!("v1.0.{patch}"));
+            let marker = if binary { '*' } else { ' ' };
+            let line = format!("{hash} {marker}{name}\n");
+            prop_assert_eq!(parse_sums(line.as_bytes(), &name).unwrap(), hash);
+            prop_assert!(parse_sums(line.as_bytes(), "another").is_err());
+            prop_assert!(parse_sums(line.repeat(2).as_bytes(), &name).is_err());
+        }
     }
 
     #[test]

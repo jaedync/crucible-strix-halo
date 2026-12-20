@@ -442,6 +442,7 @@ pub fn maybe_prompt_on_cli(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
     use std::io::Cursor;
     use std::net::TcpListener;
     use std::sync::atomic::AtomicUsize;
@@ -478,6 +479,52 @@ mod tests {
             }
         });
         (format!("http://127.0.0.1:{port}/repos/jaedync/crucible-strix-halo/releases/latest"), handle)
+    }
+
+    proptest! {
+        #[test]
+        fn prop_release_order_matches_numeric_components(
+            a in prop::array::uniform3(0..1_000_000u32), mut b in prop::array::uniform3(0..1_000_000u32),
+            common in 0..=3usize
+        ) {
+            b[..common].copy_from_slice(&a[..common]);
+            let left = SemVer::parse(&format!("v{}.{}.{}", a[0], a[1], a[2])).unwrap();
+            let right = SemVer::parse(&format!("{}.{}.{}", b[0], b[1], b[2])).unwrap();
+            prop_assert_eq!(left.cmp(&right), a.cmp(&b));
+            prop_assert_eq!(SemVer::parse(&right.tag_string()), Some(right));
+        }
+
+        #[test]
+        fn prop_only_stable_published_releases(
+            patch in 0..1_100_000u32, draft in any::<bool>(), prerelease in any::<bool>(), rc in any::<bool>()
+        ) {
+            let suffix = if rc { "-rc.1" } else { "" };
+            let tag = format!("v1.0.{patch}{suffix}");
+            let json = format!(r#"{{"tag_name":"{tag}","draft":{draft},"prerelease":{prerelease}}}"#);
+            let release = parse_github_release_json(json.as_bytes());
+            prop_assert_eq!(release.is_ok(), patch < 1_000_000 && !draft && !prerelease && !rc);
+            if let Ok(info) = release {
+                prop_assert_eq!(info.html_url, format!("{DEFAULT_RELEASE_TAG_BASE}/{tag}"));
+            }
+        }
+    }
+
+    #[test]
+    fn cache_expiry_and_clock_skew_boundaries() {
+        let path = temp_cache("boundary");
+        let now = 1_800_000_000;
+        let info = parse_github_release_json(br#"{"tag_name":"v1.2.3"}"#).unwrap();
+        write_cache(&path, &info, now);
+        for (time, ttl, hit) in [
+            (now - 301, 60, false),
+            (now - 300, 60, true),
+            (now, 0, false),
+            (now + 59, 60, true),
+            (now + 60, 60, false),
+        ] {
+            assert_eq!(read_cache(&path, time, ttl).is_some(), hit, "{time}, ttl={ttl}");
+        }
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
     #[test]

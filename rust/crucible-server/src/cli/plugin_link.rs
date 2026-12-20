@@ -152,11 +152,9 @@ pub fn private_runtime_reexec_ld_path_with_candidates(
     if matches!(active.state, "current" | "tested") {
         return None;
     }
-    let lib = candidates.iter().find(|dir| dir.is_absolute() && super::rocm_setup::dir_has_usable_hip(dir))?;
+    let eligible = candidates.iter().filter(|dir| dir.is_absolute() && !dir.as_os_str().as_bytes().contains(&b':'));
+    let lib = super::rocm_setup::select_private_runtime(eligible.cloned())?.lib?;
     let lib_bytes = lib.as_os_str().as_bytes();
-    if lib_bytes.is_empty() || lib_bytes.contains(&b':') {
-        return None;
-    }
     let existing = current_ld_path.map(OsStrExt::as_bytes).unwrap_or(b"");
     if existing.split(|&b| b == b':').filter(|p| !p.is_empty()).any(|p| p == lib_bytes) {
         return None;
@@ -490,6 +488,32 @@ impl EngineLink for PluginServeLineLink {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
+
+    #[test]
+    fn regression_unusable_ld_path_does_not_hide_next_candidate() {
+        let root = std::env::temp_dir().join(format!("crucible-plug-next-{}", std::process::id()));
+        let bad = root.join("bad:path");
+        let good = root.join("lib");
+        for lib in [&bad, &good] {
+            std::fs::create_dir_all(lib).unwrap();
+            std::fs::write(lib.join("libamdhip64.so.7"), b"").unwrap();
+        }
+        let path = private_runtime_reexec_ld_path_with_candidates(None, &[bad, good.clone()], &root.join("system"));
+        std::fs::remove_dir_all(root).unwrap();
+        assert_eq!(path, Some(good.into_os_string()));
+    }
+
+    proptest! {
+        #[test]
+        fn prop_plugin_detection_uses_basename_only(major in any::<u16>(), stem in "[a-z0-9_]{1,20}") {
+            let dir = format!("/opt/{stem}.so.{major}");
+            let program = format!("{dir}/{stem}");
+            let library = format!("{program}.SO.{major}");
+            prop_assert!(!is_plugin_path(&program));
+            prop_assert!(is_plugin_path(&library));
+        }
+    }
 
     #[test]
     fn default_engine_target_matches_only_repo_root_defaults() {
