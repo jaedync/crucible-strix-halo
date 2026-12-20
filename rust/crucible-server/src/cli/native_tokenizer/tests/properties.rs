@@ -1,0 +1,258 @@
+//! Exercise the real encoders and continuation path without loading model weights.
+use super::*;
+use crate::dict;
+use crate::sched::backend::{build_job, EngineConfig, Shared, SubmitOptions};
+use crate::sched::clock::FakeClock;
+use crate::sched::lines::{int_of, CaptureSink};
+use crate::vision::VisionImage;
+use proptest::prelude::*;
+use std::sync::LazyLock;
+
+const FLASH: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fixtures/qwen_chat_template.jinja"));
+const INKLING: &str =
+    include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../crucible-chat/tests/fixtures/inkling2_chat_template.jinja"));
+// Keep the GLM delimiters around the canonicalized text, including image parts and tool calls.
+const GLM: &str = concat!(
+    "{% for m in messages %}<|{{ m.role }}|>",
+    "{% if m.reasoning_content %}<think>{{ m.reasoning_content }}</think>{% endif %}",
+    "{% if m.content is string %}{{ m.content }}{% else %}",
+    "{% for part in m.content %}{{ part.text }}{% endfor %}{% endif %}",
+    "{% for call in m.tool_calls %}<tool_call>{{ call.function.name }}</tool_call>{% endfor %}{% endfor %}",
+    "{% if add_generation_prompt %}<|assistant|><think>{% endif %}"
+);
+
+fn load(model: &str, added: &[(&str, u32)], template: &str) -> NativeTokenizer {
+    let config = format!(r#"{{"model_type":"{model}","hidden_size":2048}}"#);
+    let dir = make_temp_ckpt(&format!("prop-{model}"), &config, &synthetic_hf_tokenizer_json(added));
+    std::fs::write(dir.join("chat_template.jinja"), template).unwrap();
+    let tok = NativeTokenizer::load(&dir, "text").unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+    tok
+}
+
+static FAMILIES: LazyLock<[NativeTokenizer; 6]> = LazyLock::new(|| {
+    let mut qwen = flash_added();
+    qwen.extend([("<|vision_start|>", 248053), ("<|image_pad|>", 248056), ("<|vision_end|>", 248054)]);
+    let mut glm = GLM5NEXT_REQUIRED.to_vec();
+    glm.extend([
+        ("<|image|>", 154854),
+        ("<think>", 154841),
+        ("</think>", 154842),
+        ("<tool_call>", 154843),
+        ("</tool_call>", 154844),
+    ]);
+    let mut families = [
+        load("qwen4_moe", &qwen, FLASH),
+        load("qwen4", &qwen, FLASH),
+        load("qwen4_exp", &qwen, FLASH),
+        load("glm5_next", &glm, GLM),
+        vision::deepseekv41::dsv41_tokenizer("prop-deepseek"),
+        load("inkling2_loop", &inkling2::SPECIAL_IDS, INKLING),
+    ];
+    for tok in &mut families {
+        tok.enable_piece_cache();
+    }
+    families
+});
+
+fn text() -> impl Strategy<Value = String> {
+    prop_oneof![
+        4 => prop::collection::vec(any::<char>(), 0..18).prop_map(|v| v.into_iter().collect()),
+        2 => prop::sample::select(vec!["", " \n", "雪🦀", "e\u{301}", "\0\t", "<|im_end|>", "</think>",
+            "<|user|>", "<|message_user|>", "[INST]", "<tool_call>", "<｜User｜>"]).prop_map(str::to_owned),
+    ]
+}
+
+fn message(role: &str, content: &str) -> Value {
+    Value::Dict(dict! {"role" => role, "content" => content})
+}
+
+fn chat(system: &str, user: &str, thinking: bool) -> Request {
+    let mut req = Request::new("chat", "crucible", 64, 0);
+    req.enable_thinking = thinking;
+    req.preserve_thinking = Some(true);
+    req.messages = vec![message("system", system), message("user", user)];
+    req
+}
+
+fn follow(req: &mut Request, reasoning: &str, response: &str, tool: bool) {
+    if tool {
+        let function = Value::Dict(dict! {"name" => "view", "arguments" => Value::Dict(dict! {"id" => 1})});
+        let id = format!("call_{}", req.messages.len());
+        let call = Value::Dict(dict! {"type" => "function", "id" => id.clone(), "function" => function});
+        req.messages
+            .push(Value::Dict(dict! {"role" => "assistant", "content" => "", "tool_calls" => Value::List(vec![call])}));
+        req.messages.push(Value::Dict(dict! {"role" => "tool", "tool_call_id" => id, "content" => response}));
+    }
+    req.messages
+        .push(Value::Dict(dict! {"role" => "assistant", "reasoning_content" => reasoning, "content" => response}));
+    req.messages.push(message("user", "Next?"));
+}
+
+fn boundaries(tok: &NativeTokenizer, req: &Request, ids: &[i64]) -> (usize, usize) {
+    let shared = tok.shared_prefix_tokens(req, ids).unwrap();
+    let cache = tok.cache_prefix_tokens(req, ids).unwrap();
+    let (Value::Int(shared), Value::Int(cache)) = (shared, cache) else { panic!("non-integer boundary") };
+    assert!((0..=cache).contains(&shared) && cache <= ids.len() as i64);
+    (shared as usize, cache as usize)
+}
+
+fn image(family: VisionFamily, h: i64, w: i64) -> VisionImage {
+    VisionImage {
+        height: h * family.unit,
+        width: w * family.unit,
+        unit: family.unit,
+        row_end: family.row_end,
+        downsample_ratio: family.downsample_ratio,
+        rgb: Arc::from([]),
+        digest: String::new(),
+    }
+}
+
+fn add_image(req: &mut Request, family: VisionFamily, h: i64, w: i64) {
+    let parts = vec![Value::Dict(dict! {"type" => "text", "text" => "look"}), Value::Dict(dict! {"type" => "image"})];
+    req.messages[1] = Value::Dict(dict! {"role" => "user", "content" => Value::List(parts)});
+    req.images.push(image(family, h, w));
+}
+
+// Tekken validates a complete 262144-entry vocabulary. Use its real prompt segments and
+// reserved single-byte ranks (1000..1255) to check control boundaries independently of merges.
+fn nano_ids(req: &Request) -> Vec<i64> {
+    let mut ids = vec![];
+    for segment in NativeTokenizer::nemochonk_segments(req, None).unwrap() {
+        match segment {
+            nemochonk::Segment::Control(id) => ids.push(i64::from(id)),
+            nemochonk::Segment::Text(s) => ids.extend(s.bytes().map(|b| 1000 + i64::from(b))),
+        }
+    }
+    expand_pads(&ids, &req.images, &NEMOCHONK_VISION).unwrap().0
+}
+
+#[test]
+fn history_only_suffix_does_not_invalidate_the_shared_prefix() {
+    // Some templates close a non-generating history with EOS instead of opening an assistant turn.
+    let template = concat!(
+        "{% for m in messages %}<|im_start|>{{ m.role }}:{{ m.content }}<|im_end|>{% endfor %}",
+        "{% if add_generation_prompt %}<|im_start|>assistant:{% else %}<|endoftext|>{% endif %}"
+    );
+    let tok = load("qwen4_exp_text", &flash_added(), template);
+    let req = chat("rules", &"x".repeat(4096), true);
+    let ids = tok.encode(&req).unwrap();
+    let (shared, cache) = boundaries(&tok, &req, &ids);
+    assert!(shared > 0);
+    assert!(cache / 256 >= 16);
+    assert_eq!(ids[cache], 248045);
+}
+
+proptest! {
+    #[test]
+    fn follow_up_keeps_the_history_not_the_generation_suffix(
+        family in 0usize..6, system in text(), user in text(), reasoning in text(), reply in text(),
+        thinking: bool, actions in prop::collection::vec(any::<bool>(), 1..=3),
+    ) {
+        let tok = &FAMILIES[family];
+        let mut req = chat(&system, &user, thinking);
+        if user.len() > 12 {
+            req.messages[1] = message("user", &user.repeat(12));
+        }
+        let mut first = tok.encode(&req).unwrap();
+        let (shared, mut cache) = boundaries(tok, &req, &first);
+        let history = tok.encode_chat_ids(&req, false, None).unwrap();
+        prop_assert_eq!(&first[..cache], history.as_slice());
+        prop_assert!(cache > 0);
+        for tool in actions {
+            follow(&mut req, &reasoning, &reply, tool);
+            let next = tok.encode(&req).unwrap();
+            let (again, end) = boundaries(tok, &req, &next);
+            req.cache_control = "bypass".into();
+            prop_assert_eq!(&tok.encode(&req).unwrap(), &next);
+            req.cache_control = "auto".into();
+            prop_assert_eq!(again, shared);
+            prop_assert!(end > cache);
+            prop_assert_eq!(&next[..cache], &first[..cache]);
+            first = next;
+            cache = end;
+        }
+    }
+
+    #[test]
+    fn complete_unicode_sequences_round_trip(family in 0usize..6, input in text()) {
+        let tok = &FAMILIES[family];
+        let mut req = Request::new("completion", "crucible", 8, 0);
+        // Use a final ASCII byte to flush a literal replacement character held by the HF decoder.
+        let input = format!("{input}.");
+        req.prompt = Value::str(&input);
+        let ids = tok.encode(&req).unwrap();
+        let decoded = tok.decode(&ids).unwrap();
+        // A recognized stop marker is omitted from both bulk and streaming output.
+        if ids.iter().any(|id| tok.stop_ids.contains(id)) {
+            prop_assert_eq!(&decoded, ".");
+        } else {
+            prop_assert_eq!(&decoded, &input);
+        }
+        let stream = tok.stream().unwrap();
+        let mut emitted = String::new();
+        for id in ids {
+            emitted.push_str(&tok.step(&stream, id).unwrap());
+            prop_assert!(decoded.starts_with(&emitted));
+        }
+        prop_assert_eq!(emitted, decoded);
+    }
+
+    #[test]
+    fn expanded_images_stay_inside_history(family in 0usize..5, height in 4i64..32, width in 4i64..32) {
+        let tok = &FAMILIES[family];
+        let mut req = chat("rules", "", true);
+        add_image(&mut req, tok.vision, height, width);
+        let (ids, offsets) = tok.encode_images(&req).unwrap();
+        let (shared, cache) = boundaries(tok, &req, &ids);
+        prop_assert_eq!(offsets.len(), 1);
+        let start = offsets[0] as usize;
+        let end = start + req.images[0].tokens() as usize;
+        prop_assert!(shared <= start && end <= cache);
+        prop_assert!(ids[start..end].iter().all(|id| *id == tok.vision.pad));
+        follow(&mut req, "reason", "description", false);
+        let (next, positions) = tok.encode_images(&req).unwrap();
+        prop_assert_eq!(positions, offsets);
+        prop_assert_eq!(&next[..cache], &ids[..cache]);
+    }
+
+    #[test]
+    fn nano_history_keeps_controls_separate(system in text(), user in text(), reply in text(),
+        thinking: bool, tool: bool, picture: bool, h in 1i64..16, w in 1i64..16) {
+        let mut req = chat(&system, &user, thinking);
+        if picture { add_image(&mut req, NEMOCHONK_VISION, h, w); }
+        let mut ids = nano_ids(&req);
+        let shared = nemochonk_shared_prefix_tokens(&ids);
+        prop_assert!(shared > 0 && ids[shared as usize] == 3);
+        prop_assert_eq!(ids.last(), Some(&4));
+        let length = ids.len();
+        if !thinking { ids.extend([34, 35]); }
+        prop_assert_eq!(nemochonk_cache_prefix_tokens(&ids), length as i64);
+        follow(&mut req, "because", &reply, tool);
+        let next = nano_ids(&req);
+        prop_assert_eq!(shared, nemochonk_shared_prefix_tokens(&next));
+        prop_assert_eq!(&next[..length], &ids[..length]);
+        prop_assert_eq!(next.contains(&9), tool);
+        prop_assert_eq!(next.iter().filter(|&&id| id == 10).count(), if picture { (h * w) as usize } else { 0 });
+    }
+
+    #[test]
+    fn routed_continuation_ignores_think_tags_in_history(family in 0usize..6, count in 0usize..64, closed: bool) {
+        let tok = &FAMILIES[family];
+        let mut req = chat("rules", "Q", true);
+        follow(&mut req, "prior plan", "answer", false);
+        req.think_moe_top_k = Some(8);
+        let prompt = tok.encode(&req).unwrap();
+        let end = tok.think_end_id.unwrap();
+        let mut ids = prompt.clone();
+        ids.extend(std::iter::repeat_n(42, count));
+        if closed { ids.extend([end, 42, end]); }
+        let resumed = crate::handler::continuation_request(&req, 8, &prompt, Some(!closed));
+        let config = EngineConfig { context: 8192, think_moe_top_k_max: 32, ..Default::default() };
+        let shared = Shared::new(config, Arc::new(FakeClock::at(0.0)), Arc::new(CaptureSink::default()));
+        let opts = SubmitOptions::from_dict(&dict! {"think_end_id" => end});
+        let job = build_job(&shared, &ids, &resumed, &opts).unwrap();
+        prop_assert_eq!(int_of(job.payload.get("think_moe_end")), closed.then_some((prompt.len() + count) as i64));
+    }
+}

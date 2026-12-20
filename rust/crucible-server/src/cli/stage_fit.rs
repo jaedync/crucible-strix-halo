@@ -134,6 +134,24 @@ impl Stage<'_> {
 mod tests {
     use super::*;
 
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn batch_scratch_covers_serial_launch_and_phase_plans(
+            rows in 0i64..=4096, k in 1i64..=32, qwen4: bool, unfused: bool,
+            exact_split: bool, legacy: bool, native_fp8: bool, mtp_fp8: bool,
+        ) {
+            let serial = Stage { qwen4, unfused, exact_split, legacy, native_fp8, mtp_fp8, ..Default::default() };
+            let batch = Stage { batch: true, ..serial };
+            let grid = Some(rows);
+            let plans = if native_fp8 { 0 } else { 384 << 20 };
+            prop_assert_eq!(serial.extra(grid, native_k(qwen4)), 0);
+            prop_assert!(batch.extra(grid, k) >= serial.extra(grid, k) + plans);
+            prop_assert!(batch.extra(grid, 32) >= batch.extra(grid, k));
+        }
+    }
+
     // CPU PlanAttention + PlanMoe with the engine's K-dependent scratch allocations.
     #[test]
     fn default_launch_includes_the_join_and_only_charges_growth() {
