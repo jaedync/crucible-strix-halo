@@ -21,6 +21,7 @@
 #include <locale>
 #include <map>
 #include <memory>
+#include <random>
 #include <string>
 #include <unistd.h>
 #include <vector>
@@ -1927,6 +1928,117 @@ static void TestBackoffZeroColdAndSharedCheckpointBudget() {
   }
 }
 
+static void TestIncrementalCheckpointKeys() {
+  KvPagePoolConfig cfg;
+  cfg.total_pages = 64;
+  KvPagePool pool(cfg);
+  PoolClock clk{1.0, 1, 45.0};
+  std::mt19937 rng(4192);
+  const std::vector<ImageSpanDesc> images = {{17, 80, 16, 32, {7}}};
+  std::vector<int> ids;
+  CHECK(!Dsv41PrivatePrefixKey(kLocalTenant, ids, images));
+  CHECK(!pool.SequenceBlockKey(1, 0));
+  for (int step = 0; step < 1000; ++step) {
+    // Rollback discards the speculative suffix. Resume through admission, as the runtime does.
+    if (!ids.empty() && (ids.size() > 1600 || rng() % 7 == 0)) {
+      CHECK(pool.ReleaseSequence(1, true));
+      CHECK(!pool.SequenceBlockKey(1, 0));
+      ids.resize(rng() % (ids.size() + 1));
+      if (!ids.empty()) CHECK(pool.OpenSequence(1, kLocalTenant, ids, images, clk, step + 1));
+    }
+    const size_t keep = ids.empty() ? kKvPageTokens : 1 + rng() % kKvPageTokens;
+    std::vector<int> draft(keep + rng() % 5);
+    for (auto& token : draft) token = int(rng() % 131072);
+    draft.resize(keep);
+    if (ids.empty()) {
+      CHECK(pool.OpenSequence(1, kLocalTenant, draft, images, clk, step + 1));
+    } else {
+      CHECK(pool.AppendTokens(1, draft, clk, false).status == GrowStatus::Ok);
+      pool.CanonicalizeCompletedBlocks(1, (ids.size() + keep) / kKvPageTokens);
+    }
+    ids.insert(ids.end(), draft.begin(), draft.end());
+    BlockDigest parent{};
+    const size_t blocks = ids.size() / kKvPageTokens;
+    for (size_t b = 0; b < blocks; ++b) {
+      const auto start = b * kKvPageTokens;
+      const auto img = ComputeBlockImageDigest(images, start, kKvPageTokens);
+      parent = ComputePrefixBlockHash(kLocalTenant, parent, std::span(ids).subspan(start, kKvPageTokens), img);
+      const PageKey expected{kLocalTenant, parent, img};
+      CHECK(pool.SequenceBlockKey(1, b) == expected);
+    }
+    const auto last = blocks ? pool.SequenceBlockKey(1, blocks - 1) : std::nullopt;
+    CHECK(Dsv41PrivatePrefixKey(kLocalTenant, ids, images) == last);
+    CHECK(!pool.SequenceBlockKey(1, blocks));
+  }
+}
+
+static void TestOffGridKeyBoundedStorage() {
+  const auto tiny = MakeTinyConfig();
+  FakePagedStorage storage(tiny, false, 32, 1, 1, 4);
+  Dsv41PagedKvManager mgr(tiny, storage, Opts(32, 1, 1, 1));
+  size_t charge = 0;
+  for (int id = 1; id <= 3; ++id) {
+    auto history = Seq(id == 1 ? 66 : 514, 42);
+    history[0] = id;  // Same partial tail, different ancestor.
+    auto r = mgr.OpenSequence(0, id, id, kLocalTenant, "", history, kNoImages, false, "auto", true);
+    CHECK(r.admitted && r.matched_tokens == 0);
+    mgr.MarkWrittenTokens(id, history.size());
+    mgr.CanonicalizeCompletedBlocks(0, id, history.size() / kKvPageTokens);
+    const size_t before = mgr.HostCheckpointBytesForTest();
+    CHECK(mgr.CaptureCheckpoint(0, id, r.effective_tenant, history, kNoImages, Coherent(history.size()), false));
+    if (id == 1) charge = mgr.HostCheckpointBytesForTest() - before;
+    CHECK(mgr.HostCheckpointBytesForTest() - before == charge);
+    CHECK(mgr.OffGridCheckpointCountForTest() == size_t(id));
+    mgr.ReleaseSequence(0, id, true);
+    history.push_back(11);
+    CHECK(mgr.PeekMatchTokens(kLocalTenant, "", history, kNoImages, false) == history.size() - 1);
+    history[history.size() - 2] ^= 1;
+    CHECK(mgr.PeekMatchTokens(kLocalTenant, "", history, kNoImages, false) == 0u);
+  }
+}
+
+static void TestPrivateRefreshReplacesKeyedCheckpoint() {
+  const auto tiny = MakeTinyConfig();
+  FakePagedStorage storage(tiny, true, 8, 1, 1, 1);
+  Dsv41PagedKvManager mgr(tiny, storage, Opts(8, 1, 1, 1, true));
+  auto history = Seq(66, 42);
+  for (int id : {1, 2}) {
+    auto r = mgr.OpenSequence(0, id, id, kLocalTenant, "", history, kNoImages, false, "refresh", true);
+    CHECK(r.admitted);
+    mgr.MarkWrittenTokens(id, history.size());
+    if (id == 1) mgr.CanonicalizeCompletedBlocks(0, id, 1);
+    CHECK(mgr.CaptureCheckpoint(0, id, r.effective_tenant, history, kNoImages, Coherent(66, id == 1), true));
+    mgr.ReleaseSequence(0, id, true);
+  }
+  CHECK(mgr.OffGridCheckpointCountForTest() == 1u);
+  history.push_back(222);
+  CHECK(mgr.PeekMatchTokens(kLocalTenant, "", history, kNoImages, true) == 0u);
+  CHECK(mgr.PeekMatchTokens(kLocalTenant, "", history, kNoImages, false) == 66u);
+}
+
+static void TestPrivateCheckpointKeyUpgrade() {
+  const auto tiny = MakeTinyConfig();
+  FakePagedStorage storage(tiny, false, 8, 1, 1, 1);
+  Dsv41PagedKvManager mgr(tiny, storage, Opts(8, 1, 1, 1));
+  auto history = Seq(130, 73);
+  auto r = mgr.OpenSequence(0, 1, 1, kLocalTenant, "", history, kNoImages, false, "auto", true);
+  CHECK(r.admitted);
+  mgr.MarkWrittenTokens(1, history.size());
+  CHECK(!mgr.Pool().SequenceBlockKey(1, 1));
+  CHECK(mgr.CaptureCheckpoint(0, 1, r.effective_tenant, history, kNoImages, Coherent(130), false));
+  const auto before = mgr.HostCheckpointBytesForTest();
+  mgr.CanonicalizeCompletedBlocks(0, 1, 2);
+  auto probe = history;
+  probe.push_back(74);
+  CHECK(mgr.PeekMatchTokens(kLocalTenant, "", probe, kNoImages, false) == 130u);
+  CHECK(mgr.CaptureCheckpoint(0, 1, r.effective_tenant, history, kNoImages, Coherent(130), true));
+  CHECK(mgr.OffGridCheckpointCountForTest() == 1u);
+  CHECK(mgr.HostCheckpointBytesForTest() + 128 * sizeof(int) == before);
+  mgr.ReleaseSequence(0, 1, true);
+  CHECK(mgr.PeekMatchTokens(kLocalTenant, "", history, kNoImages, false) == 0u);
+  CHECK(mgr.PeekMatchTokens(kLocalTenant, "", probe, kNoImages, false) == 130u);
+}
+
 static void TestPeriodicDecodeCheckpointPolicyAndManager() {
   // Pure predicate checks covering single-token crossing, multi-token spec crossing, gates, and non-crossings.
   CHECK(ShouldCaptureDsv41PeriodicDecodeCheckpoint(511, 512, true, true, 512, 512));
@@ -2303,6 +2415,10 @@ int main() {
   TestL2_OverflowSegmentBounds();
   TestL3_ShrinkTailPreservesProtectedFlag();
   TestBackoffZeroColdAndSharedCheckpointBudget();
+  TestIncrementalCheckpointKeys();
+  TestOffGridKeyBoundedStorage();
+  TestPrivateRefreshReplacesKeyedCheckpoint();
+  TestPrivateCheckpointKeyUpgrade();
   TestPeriodicDecodeCheckpointPolicyAndManager();
   if (g_failures) {
     std::fprintf(stderr, "deepseekv41_unified_kv_test: %d failures\n", g_failures);

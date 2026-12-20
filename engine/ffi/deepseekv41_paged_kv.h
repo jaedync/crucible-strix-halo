@@ -157,6 +157,20 @@ inline StateTenant Dsv41PolicyTenant(const StateTenant& base, std::string_view p
   return sha.Digest();
 }
 
+// A private refresh can replace a keyed checkpoint even if the canonical
+// pages have spilled. Only compare this key; it does not prove residency.
+inline std::optional<PageKey> Dsv41PrivatePrefixKey(const StateTenant& tenant, std::span<const int> ids,
+                                                     std::span<const ImageSpanDesc> images) {
+  if (ids.size() < kKvPageTokens) return std::nullopt;
+  BlockDigest parent{}, image{};
+  for (size_t b = 0; b < ids.size() / kKvPageTokens; ++b) {
+    const size_t start = b * kKvPageTokens;
+    image = ComputeBlockImageDigest(images, start, kKvPageTokens);
+    parent = ComputePrefixBlockHash(tenant, parent, ids.subspan(start, kKvPageTokens), image);
+  }
+  return PageKey{tenant, parent, image};
+}
+
 // Routed thinking (think_moe_top_k > 0) may cross </think> and change expert widths mid-decode, so
 // decode blocks under routed thinking must never be canonicalized into the shared prefix tree.
 inline bool Dsv41CanCanonicalizeDecode(std::string_view cache_control, int think_moe_top_k) noexcept {
@@ -195,7 +209,10 @@ class Dsv41PagedKvManager {
   struct OffGridCheckpoint {
     StateTenant tenant{};
     std::optional<PageKey> last_full_key;
-    std::vector<int> ids;
+    size_t tokens = 0;
+    // The pool chains complete pages at canonicalization. Keep only the unkeyed
+    // suffix, or the exact IDs if a private page has no tree key yet.
+    std::vector<int> suffix;
     std::vector<dsv::Dsv41CachedImageMeta> images;
     std::vector<uint8_t> ckpt_bytes;
     std::vector<uint8_t> tail_bytes;
@@ -530,16 +547,28 @@ class Dsv41PagedKvManager {
     auto meta = dsv::ExtractDsv41CachedImageMeta(imgs, cfg_.vision, n);
     const int page_idx = int(n / kKvPageTokens);
     const size_t tail_len = geom_.PartialTailBytes(rem);
-    const size_t charge = StoredCheckpointBytes() + tail_len + ids.size_bytes() + sizeof(OffGridCheckpoint);
+    const auto key = page_idx ? kv_pool_->SequenceBlockKey(seq_id, page_idx - 1) : std::nullopt;
+    const auto suffix = key ? ids.last(rem) : ids;
+    const size_t charge = StoredCheckpointBytes() + tail_len + suffix.size_bytes() + sizeof(OffGridCheckpoint);
     const size_t eff_budget = std::max<size_t>(cache_budget_bytes_, 2 * charge);
     if (charge > eff_budget) return false;
 
+    auto match_key = key;
     for (auto it = off_grid_ckpts_.begin(); it != off_grid_ckpts_.end(); ++it) {
-      if (it->tenant == eff_tenant && it->ids.size() == n && PrefixMatches(it->ids, ids) &&
-          dsv::Dsv41ImagesPrefixMatch(it->images, imgs, cfg_.vision, n)) {
+      if (it->tenant != eff_tenant || it->tokens != n) continue;
+      const auto candidate = it->last_full_key ? ids.last(rem) : ids;
+      if (!std::equal(it->suffix.begin(), it->suffix.end(), candidate.begin(), candidate.end()) ||
+          !dsv::Dsv41ImagesPrefixMatch(it->images, imgs, cfg_.vision, n)) continue;
+      if (it->last_full_key && !match_key) {
+        match_key = Dsv41PrivatePrefixKey(eff_tenant, ids, ToDsv41ImageSpanDescs(imgs, cfg_.vision));
+      }
+      if (!it->last_full_key || it->last_full_key == match_key) {
         off_grid_ckpts_.splice(off_grid_ckpts_.begin(), off_grid_ckpts_, it);
-        if (n >= kKvPageTokens && !it->last_full_key.has_value()) {
-          it->last_full_key = kv_pool_->SequenceBlockKey(seq_id, n / kKvPageTokens - 1);
+        if (key && !it->last_full_key) {
+          std::vector<int>(suffix.begin(), suffix.end()).swap(it->suffix);
+          it->last_full_key = key;
+          off_grid_used_bytes_ -= it->charge - charge;
+          it->charge = charge;
         }
         if (refresh || (mtp_valid && !CheckpointMtpValid(it->ckpt_bytes))) {
           storage_.ExtractTurnCheckpoint(slot_idx, it->ckpt_bytes.data());
@@ -553,8 +582,9 @@ class Dsv41PagedKvManager {
     EvictHostCheckpointsFor(charge, eff_budget, /*prefer_evict_off_grid=*/false);
     OffGridCheckpoint ckpt;
     ckpt.tenant = eff_tenant;
-    if (n >= kKvPageTokens) ckpt.last_full_key = kv_pool_->SequenceBlockKey(seq_id, n / kKvPageTokens - 1);
-    ckpt.ids.assign(ids.begin(), ids.end());
+    ckpt.tokens = n;
+    ckpt.last_full_key = key;
+    ckpt.suffix.assign(suffix.begin(), suffix.end());
     ckpt.images = std::move(meta);
     ckpt.ckpt_bytes.assign(StoredCheckpointBytes(), 0);
     ckpt.tail_bytes.resize(tail_len);
@@ -1089,10 +1119,6 @@ class Dsv41PagedKvManager {
     return seq_id != 0 && kv_pool_->GetPageTableView(seq_id).num_pages > 0;
   }
 
-  static bool PrefixMatches(std::span<const int> prefix, std::span<const int> ids) {
-    return prefix.size() <= ids.size() && std::equal(prefix.begin(), prefix.end(), ids.begin());
-  }
-
   int FindSlotForSeq(uint64_t seq_id) const noexcept {
     for (size_t i = 0; i < slot_seq_map_.size(); ++i) {
       if (slot_seq_map_[i] == seq_id) return int(i);
@@ -1398,10 +1424,15 @@ class Dsv41PagedKvManager {
       }
     }
     for (auto it = off_grid_ckpts_.begin(); it != off_grid_ckpts_.end(); ++it) {
-      const size_t n = it->ids.size();
-      if (n <= match || (n / kKvPageTokens) > avail_full || it->tenant != tenant) continue;
+      const size_t n = it->tokens;
+      if (n <= match || n > ids.size() || (n / kKvPageTokens) > avail_full || it->tenant != tenant) continue;
       if (!mtp_ok(it->ckpt_bytes, n)) continue;
-      if (!PrefixMatches(it->ids, ids) || !dsv::Dsv41ImagesPrefixMatch(it->images, imgs, cfg_.vision, n)) continue;
+      // PlanPrefix checked every full page against the tree, including the tokens
+      // and parent. Its last matched hash covers the entire canonical prefix.
+      if (it->last_full_key && it->last_full_key->prefix_block_hash != plan.matched_hashes[n / kKvPageTokens - 1]) continue;
+      const auto suffix = ids.first(n).last(it->suffix.size());
+      if (!std::equal(it->suffix.begin(), it->suffix.end(), suffix.begin()) ||
+          !dsv::Dsv41ImagesPrefixMatch(it->images, imgs, cfg_.vision, n)) continue;
       if (ClampDsv41CachedTokens(n, imgs, cfg_.vision) != n) continue;
       match = n;
       best_off = it;

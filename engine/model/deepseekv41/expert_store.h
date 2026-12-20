@@ -32,6 +32,7 @@
 #include <list>
 #include <map>
 #include <mutex>
+#include <span>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -336,7 +337,6 @@ class Dsv41ExpertStore {
       }
       if (!host_arena_) {
         HIP_OK(hipStreamCreateWithFlags(&load_stream_, hipStreamNonBlocking));
-        for (int i = 0; i < 2; ++i) HIP_OK(hipEventCreateWithFlags(&load_ev_[i], hipEventDisableTiming));
       }
       std::fprintf(stderr,
                    "deepseek_v41 expert_store: %d layers x %d experts, cache %.2f GiB, sidecar %s (%s%s)\n", n_layers_,
@@ -449,27 +449,9 @@ class Dsv41ExpertStore {
         misses.push_back({idx, off, rec.length, rec.offset});
       }
       if (host_arena_) {
-        LoadMissesHostArena(misses);
+        LoadVerified(misses);
       } else {
-        // Double-buffered load pipeline: pread the next record into the other aligned buffer while the
-        // previous hipMemcpyAsync is still transferring on the dedicated load stream.
-        for (size_t j = 0; j < misses.size(); ++j) {
-          const int b = static_cast<int>(j & 1u);
-          if (j >= 2) HIP_OK(hipEventSynchronize(load_ev_[b]));
-          uint8_t* buf = b ? stage2_ : stage_;
-          const auto& m = misses[j];
-          ReadExact(buf, static_cast<size_t>(m.len), m.file_off);
-          crucible::Sha256 record_hash;
-          record_hash.Update(buf, static_cast<size_t>(m.len));
-          if (record_hash.HexDigest() != records_[m.idx].sha256) {
-            throw std::runtime_error("deepseek_v41 expert_store: record digest mismatch for layer " +
-                                     std::to_string(m.idx / static_cast<uint32_t>(n_experts_)) + " expert " +
-                                     std::to_string(m.idx % static_cast<uint32_t>(n_experts_)));
-          }
-          HIP_OK(hipMemcpyAsync(arena_ + m.off, buf, static_cast<size_t>(m.len), hipMemcpyHostToDevice, load_stream_));
-          HIP_OK(hipEventRecord(load_ev_[b], load_stream_));
-        }
-        if (!misses.empty()) HIP_OK(hipStreamSynchronize(load_stream_));
+        UploadStaged(misses);
       }
       for (auto& m : misses) {
         Touch(m.idx);
@@ -589,12 +571,6 @@ class Dsv41ExpertStore {
   }
 
   void Cleanup() noexcept {
-    for (int i = 0; i < 2; ++i) {
-      if (load_ev_[i]) {
-        HIP_OK_CLEANUP(hipEventDestroy(load_ev_[i]));
-        load_ev_[i] = nullptr;
-      }
-    }
     if (load_stream_) {
       HIP_OK_CLEANUP(hipStreamDestroy(load_stream_));
       load_stream_ = nullptr;
@@ -1081,8 +1057,24 @@ class Dsv41ExpertStore {
            std::to_string(idx % static_cast<uint32_t>(n_experts_));
   }
 
-  RawRead LoadOneHostArena(const Miss& m, std::string& err) const {
-    uint8_t* dst = arena_ + m.off;
+  // Only the caller touches HIP. Reuse the two UMA-budgeted staging buffers after
+  // the previous DMA completes, and publish neither record until both digests match.
+  void UploadStaged(std::span<const Miss> pending) {
+    while (!pending.empty()) {
+      const auto batch = pending.first(std::min<size_t>(2, pending.size()));
+      LoadVerified(batch);
+      for (size_t i = 0; i < batch.size(); ++i) {
+        const auto& m = batch[i];
+        HIP_OK(hipMemcpyAsync(arena_ + m.off, i ? stage2_ : stage_, static_cast<size_t>(m.len),
+                              hipMemcpyHostToDevice, load_stream_));
+      }
+      HIP_OK(hipStreamSynchronize(load_stream_));
+      pending = pending.subspan(batch.size());
+    }
+  }
+
+  RawRead LoadOne(const Miss& m, size_t index, std::string& err) const {
+    uint8_t* dst = host_arena_ ? arena_ + m.off : (index ? stage2_ : stage_);
     const RawRead r = ReadRecordRaw(dst, static_cast<size_t>(m.len), m.file_off, err);
     if (r != RawRead::kOk) return r;
     crucible::Sha256 record_hash;
@@ -1095,7 +1087,7 @@ class Dsv41ExpertStore {
   }
 
   struct LoadJob {
-    const std::vector<Miss>* misses = nullptr;
+    std::span<const Miss> misses;
     std::atomic<size_t> next{0};
     std::atomic<bool> retry_buffered{false};
     std::atomic<bool> fatal{false};
@@ -1104,9 +1096,9 @@ class Dsv41ExpertStore {
   };
 
   void StartWorkers() {
-    if (!host_arena_ || !workers_.empty()) return;
+    if (!workers_.empty()) return;
     const unsigned hw = std::thread::hardware_concurrency();
-    const size_t count = std::min<size_t>(8u, std::max<size_t>(2u, hw ? static_cast<size_t>(hw) : size_t{2}));
+    const size_t count = host_arena_ ? std::clamp(hw, 2u, 8u) : 2u;
     workers_stop_ = false;
     job_generation_ = 0;
     active_workers_ = 0;
@@ -1137,11 +1129,11 @@ class Dsv41ExpertStore {
     workers_.clear();
     workers_stop_ = false;
     active_workers_ = 0;
-    job_.misses = nullptr;
+    job_.misses = {};
   }
 
   void RunWorkerJob() noexcept {
-    const auto& misses = *job_.misses;
+    const auto misses = job_.misses;
     for (;;) {
       // Once any worker has reported a fatal error or asked for the buffered retry, remaining
       // workers skip queued records instead of issuing reads that will be rolled back.
@@ -1154,7 +1146,7 @@ class Dsv41ExpertStore {
       std::string err;
       RawRead r;
       try {
-        r = LoadOneHostArena(misses[i], err);
+        r = LoadOne(misses[i], i, err);
       } catch (const std::exception& e) {
         err = e.what();
         r = RawRead::kFailed;
@@ -1174,7 +1166,7 @@ class Dsv41ExpertStore {
     }
   }
 
-  void StartWorkersJob(const std::vector<Miss>* misses) {
+  void StartWorkersJob(std::span<const Miss> misses) {
     {
       std::lock_guard<std::mutex> lk(job_mu_);
       job_.misses = misses;
@@ -1194,6 +1186,7 @@ class Dsv41ExpertStore {
   void WaitWorkersJob() {
     std::unique_lock<std::mutex> lk(job_mu_);
     job_done_cv_.wait(lk, [&] { return active_workers_ == 0; });
+    job_.misses = {};
   }
 
   void WorkerLoop() noexcept {
@@ -1215,79 +1208,26 @@ class Dsv41ExpertStore {
     }
   }
 
-  void LoadMissesHostArena(const std::vector<Miss>& misses) {
+  void LoadVerified(std::span<const Miss> misses) {
     if (misses.empty()) return;
-    auto load_serial = [&] {
-      for (;;) {
-        bool retry = false;
-        for (const auto& m : misses) {
-          std::string err;
-          const RawRead r = LoadOneHostArena(m, err);
-          if (r == RawRead::kRetryBuffered) {
-            retry = true;
-            break;
-          }
-          if (r == RawRead::kFailed) throw std::runtime_error(err);
-        }
-        if (!retry) return;
-        SwitchToBuffered();
-      }
-    };
-    if (misses.size() == 1 || workers_.empty()) {
-      load_serial();
-      return;
-    }
     for (;;) {
-      StartWorkersJob(&misses);
-      WaitWorkersJob();
-      if (job_.retry_buffered.load(std::memory_order_relaxed)) {
-        SwitchToBuffered();
-        continue;
-      }
-      if (job_.fatal.load(std::memory_order_relaxed)) {
-        std::string err;
-        {
-          std::lock_guard<std::mutex> elk(job_.err_mu);
-          err = job_.err;
+      if (misses.size() == 1 || workers_.empty()) {
+        size_t i = 0;
+        for (; i < misses.size(); ++i) {
+          std::string err;
+          const RawRead r = LoadOne(misses[i], i, err);
+          if (r == RawRead::kFailed) throw std::runtime_error(err);
+          if (r == RawRead::kRetryBuffered) break;
         }
-        throw std::runtime_error(err);
+        if (i == misses.size()) return;
+      } else {
+        StartWorkersJob(misses);
+        WaitWorkersJob();
+        if (job_.fatal.load(std::memory_order_relaxed)) throw std::runtime_error(job_.err);
+        if (!job_.retry_buffered.load(std::memory_order_relaxed)) return;
       }
-      return;
-    }
-  }
-
-  void ReadExact(uint8_t* dst, size_t n, uint64_t off) {
-    size_t done = 0;
-    while (done < n) {
-      const size_t want = n - done;
-      const ssize_t got = ::pread(fd_, dst + done, want, static_cast<off_t>(off + done));
-      if (got < 0 && errno == EINTR) continue;
-      if (got < 0 && (errno == EINVAL || errno == EFAULT) && direct_) {
-        SwitchToBuffered();
-        continue;
-      }
-      if (got < 0) {
-        const int saved_errno = errno;
-        throw std::runtime_error(std::string("deepseek_v41 expert_store: pread failed: ") +
-                                 std::system_category().message(saved_errno));
-      }
-      if (got == 0) {
-        throw std::runtime_error("deepseek_v41 expert_store: unexpected EOF at offset " +
-                                 std::to_string(off + done));
-      }
-      const size_t before = done;
-      done += static_cast<size_t>(got);
-      // O_DIRECT requires aligned offset, length and buffer on every call. A short read that
-      // is still 4 KiB-aligned can keep O_DIRECT; otherwise switch to buffered I/O for the rest.
-      if (direct_ && static_cast<size_t>(got) < want && (static_cast<size_t>(got) % 4096u) != 0) {
-        SwitchToBuffered();
-      }
-      if (!direct_) {
-        // Buffered reads populate the Linux page cache; drop those pages so the 128 GiB UMA
-        // machines keep that RAM for the model workspace.
-        (void)::posix_fadvise(fd_, static_cast<off_t>(off + before), static_cast<off_t>(got),
-                              POSIX_FADV_DONTNEED);
-      }
+      // Change descriptor flags only after all readers have stopped, then reread and verify.
+      SwitchToBuffered();
     }
   }
 
@@ -1320,7 +1260,6 @@ class Dsv41ExpertStore {
   bool stage2_pinned_ = false;
   size_t stage_cap_ = 0;
   hipStream_t load_stream_ = nullptr;
-  hipEvent_t load_ev_[2] = {nullptr, nullptr};
   uint64_t max_record_ = 0;
   LoadJob job_;
   std::vector<std::thread> workers_;

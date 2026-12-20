@@ -34,6 +34,7 @@ namespace {
 
 int g_fail_memcpy_call = 0;
 int g_memcpy_calls = 0;
+int g_async_copies = 0;
 bool g_fail_host_malloc = false;
 bool g_fail_host_get_device_pointer = false;
 int g_host_register_calls = 0;
@@ -123,6 +124,7 @@ hipError_t hipMemcpy(void* dst, const void* src, size_t bytes, hipMemcpyKind) {
 }
 
 hipError_t hipMemcpyAsync(void* dst, const void* src, size_t bytes, hipMemcpyKind, hipStream_t) {
+  ++g_async_copies;
   std::memcpy(dst, src, bytes);
   return hipSuccess;
 }
@@ -669,6 +671,35 @@ void TestWorkerPoolDigestFailure() {
   CHECK(hipStreamDestroy(stream) == hipSuccess);
 }
 
+void TestStagedPairVerification() {
+  TempDir dir("staged-pair");
+  WriteCheckpoint(dir.path / "ckpt");
+  auto data = MakeSidecar(dir.path / "ckpt", 1, 5, 128, 128, {1, 2, 1, 2, 1});
+  const auto path = dir.path / "sidecar" / "experts.bin";
+  const size_t flip = std::stoull(data.rows[1][2]) + 1;
+  data.bin[flip] ^= 1;
+  WriteSidecar(dir.path / "sidecar", data);
+  g_integrated = false;
+  Dsv41ExpertStore store(Settings(dir, data.bin.size()), 1, 5, 128, 128);
+  g_integrated = true;
+  const crucible::FatalScope fatal_scope(crucible::FatalMode::kThrow);
+  // Neither staging buffer may be uploaded until both workers verify the pair.
+  g_async_copies = 0;
+  CHECK(ThrowsContaining([&] { store.PrepareLayer(0, {0, 1, 2}, nullptr); }, "digest mismatch for layer 0 expert 1"));
+  CHECK(g_async_copies == 0);
+  CHECK(store.DeviceTable(0)[0].w1.tiles == nullptr);
+  data.bin[flip] ^= 1;
+  WriteSidecar(dir.path / "sidecar", data);
+  fs::resize_file(path, data.bin.size() - 4096);
+  CHECK(ThrowsContaining([&] { store.PrepareLayer(0, {3, 4}, nullptr); }, "unexpected EOF"));
+  WriteSidecar(dir.path / "sidecar", data);
+  store.PrepareLayer(0, {0, 1, 2, 3, 4}, nullptr);
+  for (int id = 0; id < 5; ++id) {
+    CHECK(store.DeviceTable(0)[id].w1.tiles != nullptr);
+    CheckResidentDescriptorPattern(store, data, 0, id, 5);
+  }
+}
+
 void TestLayerWorkingSetAdmission() {
   TempDir dir("working-set");
   WriteCheckpoint(dir.path / "ckpt");
@@ -700,6 +731,7 @@ int main() {
   TestPayloadDigestVerification();
   TestDeviceTableClearingAndFallbackArena();
   TestWorkerPoolDigestFailure();
+  TestStagedPairVerification();
   TestLayerWorkingSetAdmission();
   if (g_failures != 0) {
     std::fprintf(stderr, "%d expert_store test(s) failed\n", g_failures);

@@ -849,17 +849,15 @@ pub fn prepare_serve_full(
             Some(raw) => Some(resolve_dsv41_expert_store_path(&raw)?),
             None => None,
         };
-        let mut stream = uma_fit::resolve_dsv41_expert_stream(
+        // Auto-fit only needs the validated layout. Native admission hashes the current
+        // source bytes once and forwards that digest to the fit checks and plugin.
+        uma_fit::resolve_dsv41_expert_stream(
             parsed.int("dsv41_expert_cache"),
             expert_store.as_deref(),
             parsed.flag("dsv41_expert_trace"),
             &ckpt,
         )
-        .map_err(|e| e.to_string())?;
-        if let Some(stream) = stream.as_mut() {
-            stream.fingerprint = Some(uma_fit::dsv41_checkpoint_fingerprint(&ckpt));
-        }
-        stream
+        .map_err(|e| e.to_string())?
     } else {
         if parsed.int("dsv41_expert_cache").is_some()
             || parsed.str("dsv41_expert_store").is_some()
