@@ -241,6 +241,7 @@ fn runtime_moe_fit_matches_the_device_chunk_cap() {
     let host = HostMemory {
         mem_total_kb: Some(125 * KIB_PER_GIB),
         mem_available_kb: None,
+        hard_cap_kb: None,
         kfd_gfx: vec![],
         class: MemoryClass::Full128G,
     };
@@ -288,6 +289,7 @@ fn uma_fit_respects_the_available_budget_grid_and_mtp_mode() {
     let host_128 = HostMemory {
         mem_total_kb: Some(125 * KIB_PER_GIB),
         mem_available_kb: Some(125 * KIB_PER_GIB),
+        hard_cap_kb: None,
         kfd_gfx: vec!["gfx1151".into()],
         class: MemoryClass::Full128G,
     };

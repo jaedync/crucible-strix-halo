@@ -186,6 +186,7 @@ fn runtime_moe_fit_matches_inkling_workspace_and_grouped_slot_limit() {
     let host = HostMemory {
         mem_total_kb: Some(125 * KIB_PER_GIB),
         mem_available_kb: None,
+        hard_cap_kb: None,
         kfd_gfx: vec![],
         class: MemoryClass::Full128G,
     };
@@ -225,12 +226,14 @@ fn uma_fit_and_zero_config_enforce_96g_and_128g_inkling2_budgets() {
     let host_128 = HostMemory {
         mem_total_kb: Some(125 * KIB_PER_GIB),
         mem_available_kb: Some(120 * KIB_PER_GIB),
+        hard_cap_kb: None,
         kfd_gfx: vec!["gfx1151".into()],
         class: MemoryClass::Full128G,
     };
     let host_96 = HostMemory {
         mem_total_kb: Some(93 * KIB_PER_GIB),
         mem_available_kb: Some(88 * KIB_PER_GIB),
+        hard_cap_kb: None,
         kfd_gfx: vec!["gfx1151".into()],
         class: MemoryClass::Mid96G,
     };
@@ -266,6 +269,7 @@ fn uma_fit_and_zero_config_enforce_96g_and_128g_inkling2_budgets() {
     let host_96_busy = HostMemory {
         mem_total_kb: Some(93 * KIB_PER_GIB),
         mem_available_kb: Some(50 * KIB_PER_GIB),
+        hard_cap_kb: None,
         kfd_gfx: vec!["gfx1151".into()],
         class: MemoryClass::Mid96G,
     };

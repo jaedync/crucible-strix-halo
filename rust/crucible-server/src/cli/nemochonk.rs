@@ -234,7 +234,7 @@ impl Admission<'_> {
             cache: self.cache_mib as u64 * MIB, reserve,
         };
         let available = self.host.mem_available_kb
-            .map(|a| a.min(self.host.mem_total_kb.unwrap_or(a)))
+            .map(|a| a.min(self.host.mem_total_kb.unwrap_or(a)).min(self.host.hard_cap_kb.unwrap_or(a)))
             .and_then(|kb| kb.checked_mul(1024))
             .ok_or("NemoChonk: cannot determine available UMA memory")?;
         if need.total() > available {
@@ -302,6 +302,7 @@ pub fn host_from_meminfo(text: &str) -> Result<HostMemory, String> {
     Ok(HostMemory {
         mem_total_kb: total,
         mem_available_kb: Some(free),
+        hard_cap_kb: None,
         kfd_gfx: Vec::new(),
         class: super::uma_fit::classify_mem_kb(total),
     })
@@ -341,12 +342,6 @@ pub fn auto_fit_streams(
 
 /// Apply the same allocation checks to the zero-config CLI and direct server starts.
 pub(super) fn preflight(root: &Path, args: &Args, host: &HostMemory) -> Result<Layout, String> {
-    // Direct server starts pass only meminfo. Recheck the hard ceilings before admitting a snapshot.
-    let host = super::uma_fit::cap_host(host.clone(), Path::new("/proc"), Path::new("/sys"));
-    preflight_with_host(root, args, &host)
-}
-
-fn preflight_with_host(root: &Path, args: &Args, host: &HostMemory) -> Result<Layout, String> {
     let explicit_streams = args.int("streams");
     if let Some(s) = explicit_streams {
         check_streams(s)?;
@@ -436,11 +431,26 @@ mod tests {
     use crate::cli::options::VisionMode;
     use crate::cli::uma_fit::classify_mem_kb;
 
+    #[test]
+    fn preflight_uses_only_the_injected_memory_snapshot() {
+        use crate::cli::uma_fit::CAP_PROBES;
+        let parser = crate::cli::options::parser("crucible", "", 80);
+        let args = Args(parser.parse_args(&["nano".into(), "--streams=1".into()]).unwrap());
+        let probes = CAP_PROBES.get();
+        let run = |free| preflight(Path::new("missing-nano"), &args, &host_gib(128, free)).unwrap_err();
+        let ample = run(120);
+        let tight = run(32);
+        assert_eq!(CAP_PROBES.get(), probes);
+        assert!(ample.contains("params.json"), "{ample}");
+        assert!(tight.contains("32.0 GiB budget"), "{tight}");
+    }
+
     fn host_gib(total: u64, free: u64) -> HostMemory {
         let t = Some(total << 20);
         HostMemory {
             mem_total_kb: t,
             mem_available_kb: Some(free << 20),
+            hard_cap_kb: None,
             kfd_gfx: vec![],
             class: classify_mem_kb(t),
         }
@@ -455,6 +465,7 @@ mod tests {
             dim in prop::sample::select(vec![3072i64, -1, 4096]), householder in 2..=4i64,
         ) {
             let dir = std::env::temp_dir().join(format!("crucible-nano-metadata-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
             if tekken { std::fs::write(dir.join("tekken.json"), "{}").unwrap(); }
             let params = format!(r#"{{"dim":{dim},"n_layers":72,"vocab_size":262144,"gdp":{{"num_householder":{householder}}},"converted":{{"PackMxfp4RoutedExperts":{packed}}},"moe":{{"num_experts":{experts}}}}}"#);
@@ -474,7 +485,7 @@ mod tests {
             let host = host_gib(128, 32);
             let refused = |args: &[String]| {
                 let args = Args(parser.parse_args(args).unwrap());
-                preflight_with_host(Path::new("nano"), &args, &host).unwrap_err()
+                preflight(Path::new("nano"), &args, &host).unwrap_err()
             };
             let base = refused(&argv);
             argv.push("--draft-overlay=draft.safetensors".into());
@@ -618,14 +629,14 @@ mod tests {
         );
         // check_snapshot validates real shard presence/index; check reserve resolution before snapshot error if needed.
         // Instead of mocking full safetensors shards, verify check_snapshot error only occurs AFTER admission passes!
-        let res_adm = preflight_with_host(&dir, &args_adm, &tight_for_12g);
+        let res_adm = preflight(&dir, &args_adm, &tight_for_12g);
         if let Err(ref msg) = res_adm {
             assert!(!msg.contains("reserve") && !msg.contains("MiB") && !msg.contains("GiB"), "unexpected UMA error: {msg}");
         }
 
         let mut floor = args_adm;
         floor.set("kv_min_segments", super::super::argparse::Arg::Int(128));
-        let err = preflight_with_host(&dir, &floor, &tight_for_12g).unwrap_err();
+        let err = preflight(&dir, &floor, &tight_for_12g).unwrap_err();
         assert!(err.contains("UMA memory fit refused"), "{err}");
         assert!(err.contains("shared KV pool (segment floor) 50.3 GiB"), "{err}");
         assert!(err.contains("65.0 GiB budget"), "{err}");
@@ -642,7 +653,7 @@ mod tests {
             ];
             raw.extend(extra.into_iter().map(String::from));
             let args = super::super::options::Args(parser.parse_args(&raw).unwrap());
-            let err = preflight_with_host(&dir, &args, &tight_vis).unwrap_err();
+            let err = preflight(&dir, &args, &tight_vis).unwrap_err();
             assert!(err.contains("GiB") || err.contains("memory") || err.contains("NemoChonk"), "expected UMA refusal, got: {err}");
         }
         let _ = std::fs::remove_dir_all(&dir);
