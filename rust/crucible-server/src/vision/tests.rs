@@ -2,8 +2,51 @@
 //! InputLimitTests), and fixtures that Pillow decoded: each format goes through the C shim (libjpeg, zlib, libwebp).
 use super::*;
 use base64::Engine;
+use pixel_files::tests::Scratch;
 
 mod fixtures;
+mod properties;
+
+#[test]
+fn explicit_deepseek_grid_settings_survive_serialization() {
+    for family in [
+        VisionFamily { unit: UNIT, ..DEEPSEEKV41_VISION },
+        VisionFamily { downsample_ratio: 0, per_image_max_tokens: 0, ..DEEPSEEKV41_VISION },
+    ] {
+        let settings = VisionSettings { family, ..VisionSettings::default() };
+        assert_eq!(VisionSettings::from_value(&settings.to_value()), Ok(settings));
+    }
+}
+
+#[test]
+fn data_url_requires_a_complete_base64_flag() {
+    let url = png_rgb_url().replace(";base64,", ";base64=0,");
+    let err = decode_url(&url, &VisionSettings::default(), 0).unwrap_err();
+    assert_eq!(err.message, "Only base64 data: URLs are supported for images.");
+}
+
+#[test]
+fn data_url_scheme_and_flag_ignore_ascii_case() {
+    let settings = VisionSettings::default();
+    let url = png_rgb_url().replace("data:", "DATA:").replace(";base64,", ";BASE64,");
+    assert_eq!(decode_url(&url, &settings, 0).unwrap(), decode_bytes(&fixtures::png_rgb(), &settings, 0).unwrap());
+}
+
+#[test]
+fn qwen_scales_large_square_dimensions_before_narrowing() {
+    let side = i64::from(u32::MAX);
+    assert_eq!(smart_resize(side, side, 0, 1024 * 1024).unwrap(), (1024, 1024));
+}
+
+#[test]
+fn deepseek_one_cell_survives_large_downsampling() {
+    assert_eq!(image_tokens(28, 42, 14, true, i64::MAX), 4);
+}
+
+#[test]
+fn deepseek_refuses_a_patch_larger_than_the_pixel_budget() {
+    assert!(deepseekv41_resize(64, 64, 0, MAX_PIXELS, i64::MAX, 3, 1024).is_err());
+}
 
 fn b64(data: &str) -> Vec<u8> {
     base64::engine::general_purpose::STANDARD.decode(data).expect("fixture base64")
@@ -237,8 +280,8 @@ fn settings_round_trip_through_the_asdict_value() {
 
 #[test]
 fn tower_fault_reads_the_index() {
-    let root = std::env::temp_dir().join(format!("crucible-vision-test-{}", std::process::id()));
-    std::fs::create_dir_all(&root).expect("make the folder");
+    let scratch = Scratch::new();
+    let root = scratch.dir("tower");
     let index = r#"{"weight_map": {"model.visual.blocks.0.attn.qkv.weight": "a"}}"#;
     std::fs::write(root.join("model.safetensors.index.json"), index).expect("write the index");
     assert_eq!(tower_fault(&root), Some(TOWER_MISSING));
@@ -246,14 +289,12 @@ fn tower_fault_reads_the_index() {
     assert_eq!(tower_fault(&root), None);
     std::fs::write(root.join("config.json"), r#"{"model_type": "hy_v4_flash"}"#).expect("write the config");
     assert_eq!(tower_fault(&root), Some(HY4_TOWER_MISSING));
-    std::fs::remove_dir_all(&root).expect("remove the folder");
 }
 
 #[test]
 fn glm5next_tower_fault_accepts_bf16_vision_and_rejects_text_only() {
-    let with_vis = std::env::temp_dir().join(format!("crucible-glm5-vis-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&with_vis);
-    std::fs::create_dir_all(&with_vis).expect("make glm5 vis folder");
+    let scratch = Scratch::new();
+    let with_vis = scratch.dir("glm5-vis");
     std::fs::write(
         with_vis.join("config.json"),
         r#"{"model_type":"glm5_next","text_config":{"model_type":"glm5_next_text"},"vision_config":{"model_type":"glm5_next_vision"}}"#,
@@ -267,11 +308,8 @@ fn glm5next_tower_fault_accepts_bf16_vision_and_rejects_text_only() {
     .expect("write glm5 index");
     assert_eq!(tower_fault(&with_vis), None);
     assert_eq!(crate::cli::formats::tower_fault(&with_vis), None);
-    std::fs::remove_dir_all(&with_vis).expect("clean glm5 vis folder");
 
-    let text_only = std::env::temp_dir().join(format!("crucible-glm5-text-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&text_only);
-    std::fs::create_dir_all(&text_only).expect("make glm5 text folder");
+    let text_only = scratch.dir("glm5-text");
     std::fs::write(
         text_only.join("config.json"),
         r#"{"model_type":"glm5_next","text_config":{"model_type":"glm5_next_text"}}"#,
@@ -279,5 +317,4 @@ fn glm5next_tower_fault_accepts_bf16_vision_and_rejects_text_only() {
     .expect("write glm5 text config");
     assert_eq!(tower_fault(&text_only), Some(GLM5NEXT_TOWER_MISSING));
     assert_eq!(crate::cli::formats::tower_fault(&text_only), Some(GLM5NEXT_TOWER_MISSING));
-    std::fs::remove_dir_all(&text_only).expect("clean glm5 text folder");
 }

@@ -375,4 +375,4 @@ pub fn remove_stale(root: &Path) {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

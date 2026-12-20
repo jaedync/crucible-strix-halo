@@ -9,7 +9,38 @@ use crucible_server::wire::Wire;
 use e1_common::fakes::Lines;
 #[allow(unused_imports)]
 use e1_common::*;
+use proptest::prelude::*;
 use std::sync::{Arc, Mutex};
+
+proptest! {
+    #[test]
+    fn json_content_length_counts_encoded_bytes(text in ".{0,48}") {
+        let (mut w, recorded) = wire();
+        let body = crucible_chat::Value::Str(text);
+        w.send_json(200, &body, &[]).unwrap();
+        let lines = calls(&recorded);
+        let payload = lines.last().unwrap().strip_prefix("write ").unwrap();
+        let length = format!("send_header Content-Length: {}", payload.len());
+        prop_assert!(lines.contains(&length));
+        let parsed = crucible_chat::pyjson::loads(payload).unwrap();
+        prop_assert_eq!(parsed.as_str(), body.as_str());
+        prop_assert!(w.close_connection && w.response_started);
+    }
+
+    #[test]
+    fn event_payloads_remain_one_sse_record(text in ".{0,48}", name in "[a-z_]{1,16}") {
+        let (mut w, recorded) = wire();
+        let data = crucible_chat::Value::Str(format!("{text}\r\n\n{text}"));
+        w.event(&name, &data).unwrap();
+        let lines = calls(&recorded);
+        prop_assert_eq!(lines.len(), 1);
+        let prefix = format!("write event: {name}\ndata: ");
+        let payload = lines[0].strip_prefix(&prefix).unwrap().strip_suffix("\n\n").unwrap();
+        prop_assert!(!payload.contains(['\r', '\n']));
+        let parsed = crucible_chat::pyjson::loads(payload).unwrap();
+        prop_assert_eq!(parsed.as_str(), data.as_str());
+    }
+}
 
 /// The handler calls in order, as the Python fake handler records them.
 struct Recorder(Arc<Mutex<Vec<String>>>);

@@ -16,16 +16,13 @@ pub fn split_host(text: &str) -> Result<(String, Option<String>), String> {
     let text = crate::api::py_strip(text).to_lowercase();
     let (mut host, port): (String, Option<String>);
     if text.starts_with('[') {
-        let end = text.find(']');
-        let (h, rest) = match end {
-            Some(e) => (text[..e + 1].to_string(), text[e + 1..].to_string()),
-            None => (text[..text.len().saturating_sub(1)].to_string(), String::new()),
-        };
-        if end.is_none() || h.chars().count() < 3 || (!rest.is_empty() && !rest.starts_with(':')) {
+        let end = text.find(']').ok_or_else(|| format!("{} is not a host name", py_repr_str(&text)))?;
+        let (h, rest) = text.split_at(end + 1);
+        if h.len() < 3 || (!rest.is_empty() && !rest.starts_with(':')) {
             return Err(format!("{} is not a host name", py_repr_str(&text)));
         }
-        host = h;
-        port = if rest.is_empty() { None } else { Some(rest[1..].to_string()) };
+        host = h.to_string();
+        port = rest.strip_prefix(':').map(str::to_string);
         if port.as_deref() == Some("") {
             return Err(format!("{} has an empty port", py_repr_str(&text)));
         }
@@ -91,4 +88,39 @@ pub fn host_allowed(header: Option<&str>, allowed: Option<&[(String, Option<Stri
     let Some(header) = header else { return false };
     let Ok((host, port)) = split_host(header) else { return false };
     allowed.iter().any(|(name, limit)| *name == host && (limit.is_none() || *limit == port))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn dns_case_and_root_dot_preserve_the_port_rule(name in "[a-z]{1,15}", port in 1u16..=65535) {
+            let host = format!("{name}.example");
+            let qualified = format!("{}.:00{port}", host.to_ascii_uppercase());
+            let exact = parse_allowed_hosts(Some(&qualified)).unwrap();
+            let any_port = parse_allowed_hosts(Some(&host)).unwrap();
+            let canonical = format!("{host}:{port}");
+            prop_assert!(host_allowed(Some(&canonical), exact.as_deref()));
+            prop_assert!(!host_allowed(Some(&host), exact.as_deref()));
+            prop_assert!(host_allowed(Some(&qualified), any_port.as_deref()));
+        }
+
+        #[test]
+        fn ip_literals_round_trip_with_explicit_ports(ip in any::<u128>(), port in 1u16..=65535) {
+            let ipv6 = format!("[{}]", std::net::Ipv6Addr::from(ip));
+            let ipv4 = std::net::Ipv4Addr::from(ip as u32).to_string();
+            for host in [ipv4, ipv6] {
+                let text = format!("{}:{port}", host.to_ascii_uppercase());
+                prop_assert_eq!(split_host(&text).unwrap(), (host, Some(port.to_string())));
+            }
+        }
+    }
+
+    #[test]
+    fn unfinished_unicode_host_is_a_configuration_error() {
+        assert!(resolve_allowed_hosts(&["[café".into()], None).is_err());
+    }
 }

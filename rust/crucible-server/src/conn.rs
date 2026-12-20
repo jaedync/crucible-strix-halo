@@ -550,6 +550,55 @@ impl Conn for TcpConn {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn fixed_length_heads_preserve_the_body_and_next_request(
+            body in prop::collection::vec(any::<u8>(), 0..192), capacity in 1usize..64, path in "[a-z/]{1,16}",
+        ) {
+            let mut input = format!("POST ///{path} HTTP/1.1\r\nHost: example.org\r\ncOnTent-LeNgTh: {}\r\n\r\n", body.len()).into_bytes();
+            input.extend_from_slice(&body);
+            input.extend_from_slice(b"GET /next HTTP/1.1\r\nConnection: close\r\n\r\n");
+            let mut reader = BufReader::with_capacity(capacity, input.as_slice());
+            let HeadRead::Ok(head) = read_head(&mut reader).unwrap() else { panic!("valid POST") };
+            prop_assert_eq!(head.path, format!("/{}", path.trim_start_matches('/')));
+            prop_assert!(!head.close);
+            let len = crate::handler::declared_length(head.headers.as_ref()).unwrap();
+            prop_assert_eq!(len, body.len() as u64);
+            let mut actual = vec![0; len as usize];
+            reader.read_exact(&mut actual).unwrap();
+            prop_assert_eq!(actual, body);
+            let HeadRead::Ok(next) = read_head(&mut reader).unwrap() else { panic!("valid GET") };
+            prop_assert_eq!(next.path, "/next");
+            prop_assert!(next.close);
+        }
+
+        #[test]
+        fn chunked_heads_leave_chunk_framing_intact(data in "[a-z]{1,128}", capacity in 1usize..32) {
+            let chunks = format!("{:x}\r\n{data}\r\n0\r\n\r\n", data.len());
+            let input = format!("POST / HTTP/1.1\r\nHost: example.org\r\nTransfer-Encoding: chunked\r\n\r\n{chunks}");
+            let mut reader = BufReader::with_capacity(capacity, input.as_bytes());
+            let HeadRead::Ok(head) = read_head(&mut reader).unwrap() else { panic!("valid POST") };
+            prop_assert_eq!(crate::handler::declared_length(head.headers.as_ref()), None);
+            prop_assert_eq!(head.headers.as_ref().unwrap().get("transfer-encoding"), Some("chunked"));
+            let mut rest = String::new();
+            reader.read_to_string(&mut rest).unwrap();
+            prop_assert_eq!(rest, chunks);
+        }
+
+        #[test]
+        fn bounded_lines_consume_only_through_the_first_lf(
+            data in prop::collection::vec(any::<u8>(), 0..256), limit in 1usize..256, capacity in 1usize..64,
+        ) {
+            let mut reader = BufReader::with_capacity(capacity, data.as_slice());
+            let end = data.iter().position(|&b| b == b'\n').map_or(data.len(), |i| i + 1).min(limit);
+            prop_assert_eq!(read_line(&mut reader, limit).unwrap(), &data[..end]);
+            let mut rest = vec![];
+            reader.read_to_end(&mut rest).unwrap();
+            prop_assert_eq!(rest, &data[end..]);
+        }
+    }
 
     #[test]
     fn response_writes_do_not_wait_for_a_delayed_ack() {

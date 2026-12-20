@@ -519,7 +519,16 @@ impl DraftCapture {
         }
         shield_folder(&self.dir)?;
         let path = self.dir.join(format!("draft-tokens-{day}.bin"));
-        let is_new = !path.exists();
+        let is_new = match fs::symlink_metadata(&path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(CaptureErr::io(io::Error::from_raw_os_error(libc::ELOOP)));
+                }
+                meta.len() == 0
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => true,
+            Err(err) => return Err(CaptureErr::io(err)),
+        };
         if !is_new {
             self.upgrade_spool(&path, day)?;
         }
@@ -720,6 +729,11 @@ fn migrate_dir(dir: &Path) -> Result<(), CaptureErr> {
             let n = f.read(&mut head).map_err(CaptureErr::io)?;
             head.truncate(n);
             drop(f);
+            // A first write can stop after file creation. A bare canary trailer is not a spool header.
+            if head.is_empty() {
+                rewrite_preserving_times(dir, &path, |out| out.write_all(&header).map_err(CaptureErr::io))?;
+                continue;
+            }
             if head.get(..SPOOL_MAGIC.len()) != Some(SPOOL_MAGIC.as_slice()) {
                 if !bytes_contain(&head, cb) {
                     let data = fs::read(&path).map_err(CaptureErr::io)?;

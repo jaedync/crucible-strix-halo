@@ -398,3 +398,32 @@ impl DraftStats {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn miss_budget_preserves_counts_by_position(
+            budget in 0usize..10, misses in prop::collection::vec((0i64..8, 1i64..=K as i64, 1i64..64), 1..48),
+        ) {
+            let mut stats = ClassStats::empty();
+            let mut expected = [0i64; K];
+            for (id, position, count) in misses {
+                let detail = ParsedDetail {
+                    rows: vec![], misses: vec![[id, position, id + 1, count]], pos: [[0; K]; 3],
+                    len_hist: [0; K + 1], cut: 0, lookup_rounds: 0, tokens: 0,
+                };
+                DraftStats::add_detail(&mut stats, &detail, 0, budget);
+                expected[position as usize - 1] += count;
+                prop_assert!(stats.miss.len() <= budget);
+            }
+            for (i, total) in expected.into_iter().enumerate() {
+                let kept: i64 = stats.miss.values().map(|row| row[i]).sum();
+                prop_assert_eq!(kept + stats.overflow[i], total);
+            }
+        }
+    }
+}

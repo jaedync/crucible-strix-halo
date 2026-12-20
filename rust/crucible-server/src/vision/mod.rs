@@ -195,8 +195,11 @@ pub struct VisionImage {
 
 fn image_tokens(height: i64, width: i64, unit: i64, row_end: bool, downsample_ratio: i64) -> i64 {
     if downsample_ratio > 0 {
-        let nh = ((height / unit) + downsample_ratio - 1) / downsample_ratio;
-        let nw = ((width / unit) + downsample_ratio - 1) / downsample_ratio;
+        let cells = |side: i64| {
+            let patches = side / unit;
+            patches / downsample_ratio + i64::from(patches % downsample_ratio != 0)
+        };
+        let (nh, nw) = (cells(height), cells(width));
         return nh * (nw + 1) + 2;
     }
     (height / unit) * (width / unit + i64::from(row_end))
@@ -353,16 +356,18 @@ impl VisionSettings {
         family.insert("start".into(), Value::Int(f.start));
         family.insert("pad".into(), Value::Int(f.pad));
         family.insert("end".into(), Value::Int(f.end));
-        if f.unit != UNIT {
+        // The deserializer defaults to the DeepSeek grid for its pad or a positive ratio.
+        let deepseek = f.pad == DEEPSEEKV41_VISION.pad || f.downsample_ratio > 0;
+        if f.unit != UNIT || deepseek {
             family.insert("unit".into(), Value::Int(f.unit));
         }
         family.insert("min_pixels".into(), Value::Int(f.min_pixels));
         family.insert("max_pixels".into(), Value::Int(f.max_pixels));
         family.insert("row_end".into(), Value::Bool(f.row_end));
-        if f.downsample_ratio > 0 {
+        if deepseek {
             family.insert("downsample_ratio".into(), Value::Int(f.downsample_ratio));
         }
-        if f.per_image_max_tokens > 0 {
+        if f.per_image_max_tokens > 0 || deepseek {
             family.insert("per_image_max_tokens".into(), Value::Int(f.per_image_max_tokens));
         }
         let mut d = Dict::new();
@@ -399,18 +404,19 @@ pub fn smart_resize(height: i64, width: i64, min_pixels: i64, max_pixels: i64) -
         return Err(error("The image pixel limit must fit one vision patch."));
     }
     let unit = UNIT as f64;
-    let mut h_bar = UNIT.max((height as f64 / unit).round_ties_even() as i64 * UNIT);
-    let mut w_bar = UNIT.max((width as f64 / unit).round_ties_even() as i64 * UNIT);
-    if h_bar * w_bar < min_pixels {
-        let beta = (min_pixels as f64 / (height * width) as f64).sqrt();
+    let nearest = |side: i64| UNIT.max(((side as f64 / unit).round_ties_even() as i64).saturating_mul(UNIT));
+    let (mut h_bar, mut w_bar) = (nearest(height), nearest(width));
+    let area = |h: i64, w: i64| i128::from(h) * i128::from(w);
+    if area(h_bar, w_bar) < i128::from(min_pixels) {
+        let beta = (min_pixels as f64 / area(height, width) as f64).sqrt();
         h_bar = (height as f64 * beta / unit).ceil() as i64 * UNIT;
         w_bar = (width as f64 * beta / unit).ceil() as i64 * UNIT;
     }
-    if h_bar * w_bar > max_pixels {
-        let beta = ((height * width) as f64 / max_pixels as f64).sqrt();
+    if area(h_bar, w_bar) > i128::from(max_pixels) {
+        let beta = (area(height, width) as f64 / max_pixels as f64).sqrt();
         h_bar = UNIT.max((height as f64 / beta / unit).floor() as i64 * UNIT);
         w_bar = UNIT.max((width as f64 / beta / unit).floor() as i64 * UNIT);
-        if h_bar * w_bar > max_pixels {
+        if area(h_bar, w_bar) > i128::from(max_pixels) {
             if h_bar >= w_bar {
                 h_bar = UNIT.max((max_pixels / w_bar / UNIT) * UNIT);
             } else {
@@ -546,7 +552,7 @@ fn deepseekv41_resize(
     max_n_token: i64,
 ) -> Result<ResizedCanvas, ApiError> {
     check_dimensions(h0, w0)?;
-    if patch_size <= 0 || downsample_ratio <= 0 || max_n_token < 4 || max_pixels < patch_size * patch_size {
+    if patch_size <= 0 || downsample_ratio <= 0 || max_n_token < 4 || max_pixels / patch_size < patch_size {
         return Err(error("The image pixel limit must fit one vision patch."));
     }
     let mut w = w0;
@@ -691,15 +697,16 @@ pub fn decode_url(url: &str, settings: &VisionSettings, used_tokens: i64) -> Res
     if url.is_empty() {
         return Err(error("image_url.url must be a nonempty string."));
     }
-    if url.starts_with("http://") || url.starts_with("https://") {
+    let starts_with = |prefix: &str| url.get(..prefix.len()).is_some_and(|s| s.eq_ignore_ascii_case(prefix));
+    if starts_with("http://") || starts_with("https://") {
         return Err(error(
             "This server does not fetch image URLs. Send the image as a data: URL (data:image/png;base64,...).",
         ));
     }
     let mut payload = url;
-    if url.starts_with("data:") {
+    if starts_with("data:") {
         let (head, rest) = url.split_once(',').unwrap_or((url, ""));
-        if !head.contains(";base64") {
+        if !head.rsplit_once(';').is_some_and(|(_, flag)| flag.eq_ignore_ascii_case("base64")) {
             return Err(error("Only base64 data: URLs are supported for images."));
         }
         payload = rest;
