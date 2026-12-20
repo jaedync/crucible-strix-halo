@@ -1,0 +1,263 @@
+"""CPU contracts for the release canary. The HTTP server never loads a model."""
+import json
+import socket
+import threading
+from ipaddress import IPv4Address
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import pytest
+
+from tools import release_perf_canary as canary
+
+
+@pytest.mark.parametrize("metric,boundary,bad", [
+    ("prefill_tok_s", 97, 96.99), ("ttft_s", 103, 103.01),
+    ("decode_c1_tok_s", 97, 96.99), ("decode_c4_tok_s", 97, 96.99),
+])
+def test_threshold(metric, boundary, bad):
+    ref = dict.fromkeys(canary.METRICS, 100)
+    assert not canary.regressions(ref, dict(ref, **{metric: boundary}), 3.0)
+    assert canary.regressions(ref, dict(ref, **{metric: bad}), 3.0) == [metric]
+    assert not canary.regressions(ref, dict(ref, **{metric: bad}), 3.1)
+
+
+@pytest.mark.parametrize("bad", [None, True, 0, -1, float("inf"), float("nan"), "99"])
+def test_missing_or_invalid_never_passes(bad):
+    ref = dict.fromkeys(canary.METRICS, 100)
+    damaged = dict(ref, ttft_s=bad)
+    del damaged["decode_c4_tok_s"]
+    for left, right in [(damaged, ref), (ref, damaged)]:
+        assert set(canary.regressions(left, right, 3)) == {"ttft_s", "decode_c4_tok_s"}
+
+
+def test_exact_salted_prompts():
+    encode = lambda s: list(s.encode())
+    body = list(range(263000))
+    for length in (30720, 122880, 262144):
+        prompt = canary.prompt(encode, body, length, 2)
+        assert len(prompt) == length
+        assert prompt == canary.prompt(encode, body, length, 2)
+        assert prompt[:64] != canary.prompt(encode, body, length, 3)[:64]
+        assert prompt[-30:] == encode(canary.bench_prompts.TASKS["code"])[-30:]
+
+
+@pytest.fixture
+def server(monkeypatch):
+    # Rendezvous after each client's first ID, not a fixed delay in the mock.
+    barrier = threading.Barrier(4, timeout=5)
+    observe = canary.bench_http._observe
+    monkeypatch.setattr(canary.bench_parity, "MIN_WINDOW_S", 0)
+
+    def synced(choice, now, ids, events, tools):
+        observe(choice, now, ids, events, tools)
+        if len(ids) == 1 and choice.get("text") == "parallel":
+            barrier.wait()
+
+    monkeypatch.setattr(canary.bench_http, "_observe", synced)
+
+    class Mock(BaseHTTPRequestHandler):
+        calls = []
+        cold_rates = iter([777, 120, 900, 125])
+        fault = None
+        primed = False
+        model = "qwen4-35b-a3b"
+
+        def log_message(self, *args):
+            pass
+
+        def reply(self, obj):
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(json.dumps(obj).encode())
+
+        def do_GET(self):
+            data = {
+                "/health": dict(status="ok", sessions=4, context=300000),
+                "/v1/crucible/version": dict(version="1.2.3", commit="a" * 40),
+                "/v1/crucible/kv-pool": dict(schema_version=1, supported=self.fault != "flat", model=self.model,
+                                             pages={"page_tokens": 64}, stats={"prefix_hits": 4}),
+            }
+            self.reply(data[self.path])
+
+        def do_POST(self):
+            req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            if self.path == "/tokenize":
+                return self.reply({"tokens": list(req["content"].encode())})
+            assert self.path == "/v1/completions"
+            assert req["stream"] and req["stream_options"]["include_usage"] and req["return_token_ids"]
+            assert req["model"] == self.model
+            p, n = len(req["prompt"]), req["max_tokens"]
+            cold = req["cache_control"] == "refresh"
+            self.calls.append((req["cache_control"], p, n, req["prompt"][:60]))
+            if cold:
+                Mock.primed = False
+                cached = int(self.fault == "hit")
+            else:
+                if Mock.primed and self.fault == "partial-hit":
+                    cached = 64
+                else:
+                    cached = p - 64 if Mock.primed and self.fault != "miss" else 0
+                Mock.primed = True
+            rate = next(self.cold_rates) if cold else 20
+            if self.fault == "no-rate":
+                rate = None
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+
+            def emit(**packet):
+                self.wfile.write(b"data: " + json.dumps(packet).encode() + b"\n\n")
+
+            parallel = self.headers["X-Client-Request-Id"].startswith("c4-")
+            for i in range(n):
+                if parallel and i == 0:
+                    token_text = "parallel"
+                elif self.fault == "timings-token":
+                    token_text = "timings"
+                else:
+                    token_text = "parallel" if parallel else ""
+                emit(choices=[dict(token_id=i, text=token_text, finish_reason=None)],
+                     **({"timings": None} if self.fault == "timings-token" else {}))
+            emit(choices=[dict(finish_reason="length", text="")])
+            emit(choices=[], timings=dict(prompt_per_second=rate, prompt_n=p - cached, cache_n=cached),
+                 usage=dict(prompt_tokens=p + int(self.fault == "length"), completion_tokens=n,
+                            prompt_tokens_details=dict(cached_tokens=cached)))
+            if self.fault != "truncated":
+                self.wfile.write(b"data: [DONE]\n\n")
+
+    with ThreadingHTTPServer((str(IPv4Address(socket.INADDR_LOOPBACK)), 0), Mock) as httpd:
+        thread = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.01})
+        thread.start()
+        try:
+            yield Mock, ["--models", "qwen4", "--port", f"qwen4={httpd.server_port}",
+                         "--hardware", "test GPU", "--lengths", "30720", "--decode-tokens", "8"]
+        finally:
+            httpd.shutdown()
+            thread.join()
+
+
+def test_sse_cli_round_trip(server, tmp_path, capsys):
+    mock, args = server
+    path = tmp_path / "baseline.json"
+    assert canary.main(args + ["--record-baseline", str(path)]) == 0
+    report = json.loads(path.read_text())
+    assert report["hardware"] == "test GPU" and report["date"] and report["commit"] and report["version"]
+    assert report["argv"] == args + ["--record-baseline", str(path)]
+    row = report["results"]["qwen4"]["30720"]
+    assert row["metrics"]["prefill_tok_s"] == 125
+    assert all(row["metrics"][k] > 0 for k in canary.METRICS)
+    assert len(row["runs"]) == 3 and row["runs"][0]["pool"]["stats"]["prefix_hits"] == 4
+    assert len(mock.calls) == 28
+    for i in range(0, 28, 7):
+        cold, prime, *warm = mock.calls[i:i+7]
+        assert cold[:3] == ("refresh", 30720, 1)
+        assert prime == ("auto", 30720 - 64, 1, cold[3])
+        assert warm == [("auto", 30720, 8, cold[3])] * 5
+    assert len({tuple(call[3]) for call in mock.calls}) == 4
+    mock.cold_rates = iter([123] * 4)
+    row["metrics"]["prefill_tok_s"] = 200
+    path.write_text(json.dumps(report))
+    result = tmp_path / "failed.json"
+    assert canary.main(args + ["--baseline", str(path), "--output", str(result)]) == 1
+    assert json.loads(result.read_text())["status"] == 1
+    assert canary.main(args + ["--baseline", str(result)]) == 2
+    out = capsys.readouterr().out
+    assert "qwen4" in out and "prefill_tok_s" in out and "FAIL" in out
+
+
+@pytest.mark.parametrize("family", list(canary.MODELS))
+def test_long_context_per_family(server, family, tmp_path):
+    mock, args = server
+    mock.model = canary.MODELS[family]
+    args[1] = family
+    args[3] = args[3].replace("qwen4", family)
+    length = 262144 if family == "flashnext" else 122880
+    args[args.index("--lengths") + 1] = str(length)
+    path = tmp_path / f"{family}.json"
+    assert canary.main(args + ["--runs", "1", "--output", str(path)]) == 0
+    row = json.loads(path.read_text())["results"][family][str(length)]
+    assert row["model"] == mock.model and row["metrics"]["prefill_tok_s"] == 120
+    assert len(row["runs"][0]["c4"]["cached_tokens"]) == 4
+    assert all(p == length for policy, p, *_ in mock.calls if policy == "refresh")
+
+
+@pytest.mark.parametrize("fault", ["hit", "miss", "partial-hit", "length", "truncated", "flat", "no-rate"])
+def test_bad_stream_cannot_create_baseline(server, tmp_path, fault):
+    mock, args = server
+    mock.fault = fault
+    path = tmp_path / "bad.json"
+    assert canary.main(args + ["--record-baseline", str(path)]) == 2
+    assert not path.exists()
+
+
+def test_generated_timings_token_and_null_timings_field(server, tmp_path):
+    mock, args = server
+    mock.fault = "timings-token"
+    path = tmp_path / "timings-token.json"
+    assert canary.main(args + ["--runs", "1", "--output", str(path)]) == 0
+    assert path.exists()
+
+
+def test_baseline_validated_before_server_requests(server, tmp_path):
+    mock, args = server
+    bad = tmp_path / "bad-baseline.json"
+    bad.write_text(json.dumps({
+        "schema": True, "status": 0, "hardware": "test GPU", "decode_tokens": 8, "results": {},
+    }))
+    assert canary.main(args + ["--baseline", str(bad)]) == 2
+    assert not mock.calls
+    bad_runs = tmp_path / "bad-runs.json"
+    bad_runs.write_text(json.dumps({
+        "schema": 1, "status": 0, "hardware": "test GPU", "decode_tokens": 8,
+        "results": {"qwen4": {"30720": {"model": "qwen4-35b-a3b", "runs": []}}},
+    }))
+    assert canary.main(args + ["--baseline", str(bad_runs)]) == 2
+    assert not mock.calls
+
+
+def test_exact_threshold_decimal_and_missing_cell(capsys):
+    ref = dict.fromkeys(canary.METRICS, 0.1)
+    assert not canary.regressions(ref, dict(ref, ttft_s=0.103, decode_c1_tok_s=0.097), 3)
+    report = {"results": {"glm5next": {"122880": {"metrics": ref}}}}
+    assert canary.table(report, {"results": {}}, 3) == 1
+    assert capsys.readouterr().out.count("FAIL") == 4
+
+
+def test_paired_inputs_and_noisy_rates(capsys):
+    def report(scale=1, prompt="source"):
+        rates = {k: 100 * scale for k in canary.METRICS}
+        row = dict(model="test", metrics=rates, runs=[dict(prompt_hash=prompt)])
+        return {"results": {"flashnext": {"30720": row}}}
+
+    assert canary.table(report(0.99), report(), 3) == 0
+    assert capsys.readouterr().out.count("PASS") == 4
+    with pytest.raises(ValueError, match="prompts"):
+        canary.table(report(prompt="other"), report(), 3)
+
+
+def test_model_matrix():
+    ports = [arg for i, name in enumerate(canary.MODELS) for arg in ("--port", f"{name}={9000+i}")]
+    args = canary.parse(["--hardware", "test", "--models", "all", *ports])
+    assert len(args.models) == 5 and args.runs == 3 and tuple(args.lengths) == (30720, 122880)
+    with pytest.raises(SystemExit):
+        canary.parse(["--hardware", "test", "--models", "all", *ports[:-2]])
+
+
+def test_common_window_excludes_staggered_starts():
+    rows = [dict(start=0, events=[1, 2, 4, 5, 6, 7, 8], end=9) for _ in range(3)]
+    rows.append(dict(start=0, events=[4, 5, 6, 7], end=8))
+    assert canary.bench_parity.score(rows)["steady_tok_s"] == 4
+    rows[-1] = dict(start=0, events=[8, 9, 10], end=11)
+    with pytest.raises(ValueError, match="interval"):
+        canary.bench_parity.score(rows)
+
+
+def test_spill_gate_checks_every_plugin(tmp_path):
+    a, b = (tmp_path / name for name in ("a.json", "b.json"))
+    a.write_text(json.dumps({"kernels": {"shared": {"vgpr": 99}}}))
+    canary.check_spills([a])
+    b.write_text(json.dumps({"kernels": {"shared": {"sgpr_spill": 1}}}))
+    with pytest.raises(ValueError, match="spill"):
+        canary.check_spills([a, b])
+    assert canary.main(["--models", "qwen4", "--port", "qwen4=9999", "--hardware", "test GPU",
+                        "--plugins", str(a), str(b)]) == 2
