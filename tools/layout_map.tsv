@@ -497,6 +497,7 @@ engine/model/nemochonk/fused_decode.h	engine/model/nemochonk/fused_decode.h	mode
 engine/model/nemochonk/kernels/expert_scales.h	engine/model/nemochonk/kernels/expert_scales.h	model/nemochonk/kernels	Lossless UE8M0 code packing and escape handling.	Tests: tests/nemochonk/test_loader.cc.
 engine/model/nemochonk/kernels/head_screen.h	engine/model/nemochonk/kernels/head_screen.h	model/nemochonk/kernels	Certified candidate bounds and exact rescoring.	Tests: tests/nemochonk/kernel_g64.hip.
 engine/model/nemochonk/kernels/batch_decode.h	engine/model/nemochonk/kernels/batch_decode.h	model/nemochonk/kernels	Grouped expert decode for up to 32 rows.	Tests: tests/nemochonk/kernel_batch_decode.hip.
+engine/model/nemochonk/kernels/routed_grouped_decode.h	engine/model/nemochonk/kernels/routed_grouped_decode.h	model/nemochonk/kernels	Grouped expert decode with per-row route widths and normalization.	Tests: tests/nemochonk/test_routed_grouped_moe.cc and tests/nemochonk/kernel_routed_grouped_moe.hip.
 engine/model/nemochonk/fused_mixture.h	engine/model/nemochonk/fused_mixture.h	model/nemochonk	Fused expert routing, input preparation and mixture RMS normalization.	Tests: tests/nemochonk/test_ops.hip.
 engine/model/nemochonk/gpu_forward.h	engine/model/nemochonk/gpu_forward.h	model/nemochonk	GPU workspace, Huffman/MXFP8/MXFP4 dispatch, argmax, and DSA cache adapter.	Tests: tests/nemochonk/.
 engine/model/nemochonk/linear.h	engine/model/nemochonk/linear.h	model/nemochonk	CPU projection reference and HIP interface.	Tests: tests/nemochonk/.

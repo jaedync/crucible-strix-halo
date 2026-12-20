@@ -41,7 +41,9 @@ inline void Network::DecodeGdp(const RecurrentWeights& w,int m,int layer,const E
                       kernels::kGdpOutput,true};
   const kernels::GdpState live_base{reinterpret_cast<float*>(slot_->live.Data()),nullptr};
   const kernels::GdpState saved_base{reinterpret_cast<float*>(slot_->saved.Data()),nullptr};
-  if (!next) {
+  // ProjectInput also produced gate and down for variable-width routes.
+  // Their W1 must wait for the full permutation, not the ten-rank ScanRoute.
+  if (!next || Routed()) {
     if (pass_) RunRecurrent(io,w.params,layer);
     else if (fork_.Branched()) {
       kernels::gdp_detail::scan<512,true,false,true,true><<<kernels::kGdpHeads,512>>>(
@@ -80,12 +82,22 @@ template<int Bits,bool Draft> inline void Network::DecodeMixture(const ExpertWei
   // are already cached, so reuse their space for the shared activation.
   static_assert(gpu::kFusedRows*kInner<=kExactChunk*9216);
   auto* shared=a_->k;
-  gpu::ProjectExperts<Bits,true>({w.table,a_->indices,a_->expert_mid,a_->gpu.expert_out,&a_->gpu},
-                              {w.shared.w1.q8,shared},a_->x,m);
-  // W2 has consumed the routed W1 activation. Its storage can now
-  // hold the packed shared W1 activation without an in-place transpose.
   auto* packed=Bits==5 && m>6 ? reinterpret_cast<uint16_t*>(a_->mid) : nullptr;
-  gpu::MixAndNormalize(a_->mixture,a_->gpu.expert_out,a_->weights,w.norm,m,shared,packed);
+  if (!Draft && Routed()) {
+    // WideDecode already prepared x. Keep shared W1 live in the key buffer
+    // until routed W2 frees expert_mid for the packed shared activation.
+    static_assert(gpu::kFusedRows<=kernels::routed::kSharedRows);
+    if (m==1) {
+      Mx(shared,a_->x,w.shared.w1,m);
+      RoutedMixture(w,m);
+      kernels::linear::InputKernel<true><<<kInner/256,256>>>(shared,shared,kInner,true);
+      HIP_OK(hipGetLastError());
+    } else RoutedMixture(w,m,{w.shared.w1.q8,a_->x,shared,packed});
+  } else {
+    gpu::ProjectExperts<Bits,true>({w.table,a_->indices,a_->expert_mid,a_->gpu.expert_out,&a_->gpu},
+                                  {w.shared.w1.q8,shared},a_->x,m);
+    gpu::MixAndNormalize(a_->mixture,a_->gpu.expert_out,a_->weights,w.norm,m,shared,packed);
+  }
   if constexpr (Draft) {
     gpu::ProjectPair<Bits>(packed ? a_->mid : shared,{w.shared.w2.q8,a_->update},a_->mixture,{w.up.q8,a_->routed},m);
   } else {
