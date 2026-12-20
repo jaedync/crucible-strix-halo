@@ -914,6 +914,9 @@ class QsaUnifiedKvController {
   bool NeedsLowWaterExpand(uint32_t need_pages, uint32_t cold_matched_pages) const noexcept {
     if (!kv_pool_->CanExpandSegment()) return false;
     const uint64_t avail = ExpandAvailablePages(cold_matched_pages);
+    if (ElapsedSeconds() < expand_backoff_until_s_) {
+      return avail < uint64_t(need_pages);
+    }
     const uint32_t low_water = std::max<uint32_t>(1u, kv_pool_->PagesPerSegment() / 4u);
     return avail < uint64_t(need_pages) + uint64_t(low_water);
   }
@@ -929,6 +932,7 @@ class QsaUnifiedKvController {
     pressure_.Invalidate();
     NotePoolBytes();
     pressure_ceiling_ = false;
+    expand_backoff_until_s_ = -1e9;
     last_shrink_s_ = ElapsedSeconds();
     last_high_usage_s_ = last_shrink_s_;
     return true;

@@ -3119,9 +3119,10 @@ int main() {
       assert(busy && "C2: expansion must stop at reserve_bytes instead of blowing past via stale cache");
       assert(session.PagePool()->AllocatedSegments() == 2);
 
-      // Now grant headroom to expand to 4 segments, then dip fake_avail by 1 segment below reserve:
-      // contraction must stop after freeing ONLY 1 segment (4 -> 3), NOT wipe down to min_segments=1!
+      // Now grant headroom to expand to 4 segments (advance past the 5s ceiling backoff), then dip
+      // fake_avail by 1 segment below reserve: contraction must stop after freeing ONLY 1 segment!
       fake_avail = (8ULL << 30) + 4 * seg_bytes;
+      session.AdvanceTimeForTest(std::chrono::seconds(6));
       OpenRequest r_fit;
       r_fit.ids.assign(512, 19);  // 8 pages -> expands 2 -> 3 -> 4 (due to low-water)!
       r_fit.max_tokens = 4;
@@ -3233,4 +3234,99 @@ int main() {
   CheckBranchCheckpointsSurviveSupersede();
   CheckOrphanPruneWaitsForPendingSpills();
   CheckGpuCountersRefreshInBackground();
+  // RED tests for v0.51.0 stall hardening:
+  // 1) Low-water expand backoff must suppress repeated probes even when cold_cached_pages == 0.
+  {
+    HotPathPagedMock model;
+    NemoPagedOptions opts;
+    opts.kv_pages_per_segment = 8;  // low_water = 2
+    opts.kv_min_segments = 1;
+    opts.kv_max_segments = 4;
+    opts.reserve_bytes = 8ULL << 30;
+    NemoSession session(model, 2048, true, 128, true, 4, {}, opts);
+    int probes = 0;
+    session.SetHostPressureProbeForTest([&]() {
+      ++probes;
+      return HostPressureSample{4ULL << 30, 0.0, true};  // Below reserve -> ceiling backoff
+    });
+    // Slot 1 uses 6 pages (384 tok) -> free=2, cold=0; 8 >= 6 + 2 -> 0 probes so far.
+    OpenRequest r1;
+    r1.ids.resize(384);
+    for (int i = 0; i < 384; ++i) r1.ids[i] = 100 + i;
+    r1.max_tokens = 2;
+    r1.default_stop = false;
+    session.Open(1, r1);
+    session.PrefillBatch({1});
+    assert(session.PagePool()->Counts().cold_cached_pages == 0);
+    assert(probes == 0);
+    // Slot 2 uses 1 page -> free=2 < 1 + 2 -> triggers 1 probe and enters 5s backoff; leaves free=1, cold=0.
+    OpenRequest r2;
+    r2.ids.resize(64);
+    for (int i = 0; i < 64; ++i) r2.ids[i] = 9000 + i;
+    r2.max_tokens = 2;
+    r2.default_stop = false;
+    session.Open(2, r2);
+    session.PrefillBatch({2});
+    assert(session.PagePool()->Counts().cold_cached_pages == 0);
+    const int probes_after_r2 = probes;
+    assert(probes_after_r2 == 1);
+    // Slot 3 uses 1 page (free=1 >= 1, cold=0): still in 5s backoff -> must NOT re-probe!
+    OpenRequest r3;
+    r3.ids.resize(64);
+    for (int i = 0; i < 64; ++i) r3.ids[i] = 12000 + i;
+    r3.max_tokens = 2;
+    r3.default_stop = false;
+    r3.cache_control = "bypass";
+    session.Open(3, r3);
+    session.PrefillBatch({3});
+    assert(probes == probes_after_r2 && "backoff must suppress low-water probes when cold_cached_pages == 0");
+    // Release slot 3 (bypass -> free=1, cold=0), advance past 5s backoff -> next open probes again.
+    session.Close(3);
+    session.AdvanceTimeForTest(std::chrono::seconds(6));
+    OpenRequest r4;
+    r4.ids.resize(64);
+    for (int i = 0; i < 64; ++i) r4.ids[i] = 15000 + i;
+    r4.max_tokens = 2;
+    r4.default_stop = false;
+    r4.cache_control = "bypass";
+    session.Open(4, r4);
+    assert(probes > probes_after_r2 && "probe must resume after backoff expires");
+    session.Close(4);
+    session.Close(2);
+    session.Close(1);
+    std::puts("NemoChonk zero-cold expand backoff test passed");
+  }
+  // 2) Shared host checkpoint budget caps combined gdp_store_ + off_grid_ckpts_ to cache_mib.
+  {
+    HotPathPagedMock model;
+    NemoPagedOptions opts;
+    opts.kv_pool_pages = 128;
+    const int budget_mib = 128;
+    const size_t budget_bytes = size_t(budget_mib) << 20;
+    NemoSession session(model, 4096, true, budget_mib, true, 2, {}, opts);
+    for (int i = 0; i < 5; ++i) {
+      // Exact 64-token multiple prompt -> grid GDP checkpoint (~30.19 MiB each).
+      OpenRequest g;
+      g.ids.resize(64);
+      for (int t = 0; t < 64; ++t) g.ids[t] = 1000 * (i + 1) + t;
+      g.max_tokens = 1;
+      g.default_stop = false;
+      RunTurn(session, uint64_t(10 + i), g);
+      // Off-grid prompt (70 tokens) -> off-grid checkpoint (~30.2+ MiB each).
+      OpenRequest o;
+      o.ids.resize(70);
+      for (int t = 0; t < 70; ++t) o.ids[t] = 20000 * (i + 1) + t;
+      o.max_tokens = 1;
+      o.default_stop = false;
+      RunTurn(session, uint64_t(100 + i), o);
+      assert(session.HostCheckpointBytesForTest() <= budget_bytes);
+    }
+    assert(session.GdpCheckpointCountForTest() >= 1);
+    assert(session.OffGridCheckpointCountForTest() >= 1);
+    // Evicting all cold pages must also clean gdp_lru_ with no stale entries.
+    session.SpillColdPages(1000);
+    session.TickMaintenance();
+    assert(session.GdpLruSizeForTest() == session.GdpCheckpointCountForTest());
+    std::puts("NemoChonk shared host checkpoint budget test passed");
+  }
 }

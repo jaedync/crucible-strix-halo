@@ -337,6 +337,7 @@ static void TestDynamicExpandOomRollbackAndShrinkRelocation() {
   CHECK(mgr.PressureCeiling());
   CHECK(mgr.Pool().Counts().Conserved());
   storage.force_oom = false;
+  mgr.AdvanceTimeForTest(std::chrono::seconds(6));
 
   const auto p2 = Seq(256, 17);
   auto r2 = mgr.OpenSequence(1, 102, 2, kLocalTenant, "", p2, kNoImages, false, "auto", true);
@@ -1633,6 +1634,88 @@ static void TestM4_EngramTokenMapContentHash() {
   CHECK(t_a != t_default && t_b != t_default && t_a != t_b);
 }
 
+static void TestBackoffZeroColdAndSharedCheckpointBudget() {
+  const auto tiny = MakeTinyConfig();
+  // 1) Low-water expand backoff must suppress repeated probes even when cold_cached_pages == 0.
+  {
+    FakePagedStorage storage(tiny, false, /*pps=*/8, /*init_segs=*/1, /*max_segs=*/4, /*slots=*/4);
+    Dsv41PagedKvOptions opts;
+    opts.pages_per_segment = 8;  // low_water = 2
+    opts.min_segments = 1;
+    opts.initial_segments = 1;
+    opts.max_segments = 4;
+    opts.max_slots = 4;
+    opts.reserve_bytes = 8ULL << 30;
+    opts.mtp_enabled = false;
+    opts.spill_identity = "dsv41-backoff-zero-cold-v1";
+    Dsv41PagedKvManager mgr(tiny, storage, opts);
+    int probes = 0;
+    mgr.SetHostPressureProbeForTest([&]() {
+      ++probes;
+      return crucible::nemochonk::HostPressureSample{4ULL << 30, 0.0, true};
+    });
+    std::vector<int> p1(384, 11);  // 6 pages -> free=2, cold=0; 8 >= 6 + 2 -> 0 probes
+    CHECK(mgr.OpenSequence(0, 1, 1, kLocalTenant, "", p1, kNoImages, false, "auto", false).admitted);
+    CHECK(mgr.Pool().Counts().cold_cached_pages == 0u);
+    CHECK(probes == 0);
+    std::vector<int> p2(64, 22);  // 1 page; free=2 < 1 + 2 -> 1 probe, enters backoff; leaves free=1
+    CHECK(mgr.OpenSequence(1, 2, 2, kLocalTenant, "", p2, kNoImages, false, "auto", false).admitted);
+    CHECK(mgr.Pool().Counts().cold_cached_pages == 0u);
+    const int probes_after_second = probes;
+    CHECK(probes_after_second == 1);
+    std::vector<int> p3(64, 33);  // 1 page; free=1 >= 1, cold=0 -> must NOT re-probe during backoff
+    CHECK(mgr.OpenSequence(2, 3, 3, kLocalTenant, "", p3, kNoImages, false, "bypass", false).admitted);
+    CHECK(probes == probes_after_second);
+    mgr.ReleaseSequence(2, 3, false);
+    mgr.AdvanceTimeForTest(std::chrono::seconds(6));
+    std::vector<int> p4(64, 44);
+    CHECK(mgr.OpenSequence(2, 4, 4, kLocalTenant, "", p4, kNoImages, false, "bypass", false).admitted);
+    CHECK(probes > probes_after_second);
+    mgr.ReleaseSequence(2, 4, false);
+    mgr.ReleaseSequence(1, 2, false);
+    mgr.ReleaseSequence(0, 1, false);
+  }
+  // 2) Combined grid + off-grid checkpoint bytes must stay within cache_budget_bytes.
+  {
+    FakePagedStorage storage(tiny, false, /*pps=*/64, /*init_segs=*/1, /*max_segs=*/2, /*slots=*/2);
+    const auto geom = crucible::deepseekv41::ComputeDsv41PagedKvGeometry(tiny, false);
+    const size_t ckpt_bytes = geom.checkpoint_bytes + 4;
+    const size_t off_charge = ckpt_bytes + geom.PartialTailBytes(6) + 70 * sizeof(int) + 256;
+    const size_t budget = std::max<size_t>(5 * ckpt_bytes, 3 * off_charge);
+    Dsv41PagedKvOptions opts;
+    opts.pages_per_segment = 64;
+    opts.min_segments = 1;
+    opts.initial_segments = 1;
+    opts.max_segments = 2;
+    opts.max_slots = 2;
+    opts.cache_budget_bytes = budget;
+    opts.mtp_enabled = false;
+    opts.spill_identity = "dsv41-shared-budget-v1";
+    Dsv41PagedKvManager mgr(tiny, storage, opts);
+    for (int i = 0; i < 6; ++i) {
+      std::vector<int> g(64);
+      for (int t = 0; t < 64; ++t) g[t] = 1000 * (i + 1) + t;
+      auto rg = mgr.OpenSequence(0, uint64_t(10 + i), uint64_t(10 + i), kLocalTenant, "", g, kNoImages, false, "auto", false);
+      CHECK(rg.admitted);
+      mgr.MarkWrittenTokens(uint64_t(10 + i), g.size());
+      mgr.CanonicalizeCompletedBlocks(0, uint64_t(10 + i), g.size() / 64);
+      CHECK(mgr.CaptureCheckpoint(0, uint64_t(10 + i), rg.effective_tenant, g, kNoImages, Coherent(g.size()), true));
+      mgr.ReleaseSequence(0, uint64_t(10 + i), true);
+      std::vector<int> o(70);
+      for (int t = 0; t < 70; ++t) o[t] = 20000 * (i + 1) + t;
+      auto ro = mgr.OpenSequence(0, uint64_t(100 + i), uint64_t(100 + i), kLocalTenant, "", o, kNoImages, false, "auto", false);
+      CHECK(ro.admitted);
+      mgr.MarkWrittenTokens(uint64_t(100 + i), o.size());
+      mgr.CanonicalizeCompletedBlocks(0, uint64_t(100 + i), o.size() / 64);
+      CHECK(mgr.CaptureCheckpoint(0, uint64_t(100 + i), ro.effective_tenant, o, kNoImages, Coherent(o.size()), true));
+      mgr.ReleaseSequence(0, uint64_t(100 + i), true);
+      CHECK(mgr.HostCheckpointBytesForTest() <= budget);
+    }
+    CHECK(mgr.CheckpointStoreSizeForTest() >= 1u);
+    CHECK(mgr.OffGridCheckpointCountForTest() >= 1u);
+  }
+}
+
 int main() {
   TestExactFlashByteMath();
   TestTinyGeometryAndValidation();
@@ -1659,6 +1742,7 @@ int main() {
   TestM4_EngramTokenMapContentHash();
   TestL2_OverflowSegmentBounds();
   TestL3_ShrinkTailPreservesProtectedFlag();
+  TestBackoffZeroColdAndSharedCheckpointBudget();
   if (g_failures) {
     std::fprintf(stderr, "deepseekv41_unified_kv_test: %d failures\n", g_failures);
     return 1;
