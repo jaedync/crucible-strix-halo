@@ -21,6 +21,14 @@
 namespace crucible::spill_storage {
 using ZpoolList = std::vector<std::string> (*)(const std::string&);
 
+inline bool IsZfsStructuralToken(const std::string& name) {
+  if (name == "logs" || name == "special" || name == "dedup") return true;
+  for (const char* prefix : {"mirror-", "raidz", "draid", "replacing-", "spare-", "indirect-"}) {
+    if (name.starts_with(prefix)) return true;
+  }
+  return false;
+}
+
 inline std::vector<std::string> ParseZpool(const std::string& output) {
   std::istringstream rows(output);
   std::string line;
@@ -32,7 +40,7 @@ inline std::vector<std::string> ParseZpool(const std::string& output) {
     const auto name = line.substr(start, line.find('\t', start) - start);
     if (name == "cache" || name == "spare") break;  // Not write targets.
     if (name.starts_with("/dev/")) members.push_back(name);
-    else if (name.starts_with('/') || name.find_first_not_of("0123456789") == name.npos) return {};
+    else if (!IsZfsStructuralToken(name)) return {};
   }
   return members;
 }
@@ -70,15 +78,24 @@ inline std::vector<std::string> RunZpool(std::string pool, std::string program,
   using namespace std::chrono;
   const auto deadline = steady_clock::now() + timeout;
   const auto ready = [&](int fd) {
-    pollfd pfd{fd, POLLIN, 0};
-    const auto left = duration_cast<milliseconds>(deadline - steady_clock::now()).count();
-    return fd >= 0 && left > 0 && ::poll(&pfd, 1, static_cast<int>(left)) > 0;
+    if (fd < 0) return false;
+    while (true) {
+      pollfd pfd{fd, POLLIN, 0};
+      const auto left = duration_cast<milliseconds>(deadline - steady_clock::now()).count();
+      if (left <= 0) return false;
+      const int rc = ::poll(&pfd, 1, static_cast<int>(left));
+      if (rc < 0 && errno == EINTR) continue;
+      return rc > 0;
+    }
   };
   StateFd child(static_cast<int>(::syscall(SYS_pidfd_open, pid, 0)));
   bool complete = false;
   while (output.size() < kMaxOutput && ready(input.Get())) {
     char buf[4096];
-    const auto count = ::read(input.Get(), buf, std::min(sizeof buf, kMaxOutput - output.size()));
+    ssize_t count = -1;
+    do {
+      count = ::read(input.Get(), buf, std::min(sizeof buf, kMaxOutput - output.size()));
+    } while (count < 0 && errno == EINTR);
     if (count <= 0) {
       complete = count == 0 && ready(child.Get());
       break;

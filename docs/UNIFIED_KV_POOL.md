@@ -130,7 +130,7 @@ Each accepted batch flushes to disk before shutdown completes.
 
 At startup, the pool resolves the storage behind `--state-dir`.
 
-- For local NVMe storage, the pool uses the highest Sensor 2 temperature across the backing controllers. A missing or unreadable sensor stops spills.
+- For local NVMe storage, the pool uses the highest Sensor 2 temperature across the backing controllers (or the highest available temperature sensor on a backing controller without Sensor 2). A missing or unreadable required sensor stops spills.
 - For confirmed non-NVMe storage, including NFS and tmpfs, the pool skips polling. The status reports a nominal `40.0 C`.
 - For an unknown destination, the pool keeps the host-wide scan. This includes containers that hide the block topology and ZFS pools that `zpool list` cannot enumerate.
 

@@ -103,8 +103,11 @@ void TestBackingSensors() {
   Write(target / "temp3_input", "unreadable");
   assert(reader.RefreshNow() == INFINITY);
   Write(target / "temp3_input", "42000");
+  Write(target / "temp1_input", "85000");
+  assert(reader.RefreshNow() == 42);  // Sensor 2 takes precedence over Composite.
+  Write(target / "temp1_input", "32000");
   fs::remove(target / "temp3_label");
-  assert(reader.RefreshNow() == INFINITY);  // Composite is not Sensor 2.
+  assert(reader.RefreshNow() == INFINITY);  // Cached Sensor 2 label disappearance fails closed.
   Write(target / "temp3_label", "Sensor 2");
   assert(reader.RefreshNow() == 42);
   fs::remove(target / "temp3_input");
@@ -289,6 +292,9 @@ void TestZfs() {
   using namespace crucible::spill_storage;
   assert(Resolver(h.sys, h.proc, list).Resolve(h.state) == Controllers({"nvme0", "nvme2"}));
   assert(ParseZpool("tank\n\t/dev/sda\n\t/mnt/file\n").empty());
+  assert(ParseZpool("tank\n\t/dev/sda\n\tunknown-vdev\n").empty());
+  assert(ParseZpool("tank\n\traidz2-0\n\t/dev/sda\n\tlogs\n\t/dev/nvme0n1\n") ==
+         std::vector<std::string>({"/dev/sda", "/dev/nvme0n1"}));
   assert(RunZpool("tank", "/proc/self/exe") == std::vector<std::string>{"/dev/sda"});
   assert(RunZpool("failed", "/proc/self/exe").empty());
   assert(RunZpool("stalled", "/proc/self/exe", std::chrono::milliseconds(100)).empty());
@@ -312,6 +318,25 @@ void TestSensorChanges() {
     Write(other / "temp3_input", std::to_string(rng() % 100000));
     assert(reader.RefreshNow() == (readable ? temperature : INFINITY));
   }
+}
+
+void TestSingleSensorBackingDrive() {
+  Host h;
+  h.Block("nvme0n1p1", "259:1");
+  Write(h.proc / "self/mountinfo", "1 0 259:1 / / rw - ext4 /dev/nvme0n1p1 rw");
+  const auto hw = h.sys / "class/hwmon/hwmon3";
+  const auto dev = h.sys / "class/nvme/nvme0";
+  fs::create_directories(dev);
+  Write(hw / "name", "nvme");
+  fs::create_directory_symlink(dev, hw / "device");
+  Write(hw / "temp1_label", "Composite");
+  Write(hw / "temp1_input", "47000");
+  h.Sensor("nvme1", 0, 88000);
+  NvmeThermalReader reader;
+  reader.Configure(h.state, h.sys, h.proc);
+  assert(reader.RefreshNow() == 47.0);
+  Write(hw / "temp1_input", "unreadable");
+  assert(reader.RefreshNow() == INFINITY);
 }
 
 void TestFallback() {
@@ -350,6 +375,7 @@ int main(int argc, char** argv) {
   TestMultipathAndMountFallback();
   TestNestedMount();
   TestBtrfs();
+  TestSingleSensorBackingDrive();
   TestFallback();
   TestZfs();
   TestSensorChanges();

@@ -421,7 +421,7 @@ class NvmeThermalReader {
   }
 
   // Scans the hwmon root once: name files, labels and which temp*_input files exist.
-  static Layout ResolveLayout(const std::filesystem::path& root, const spill_storage::Target& target = std::nullopt) {
+  static Layout ResolveLayout(const std::filesystem::path& root, const spill_storage::BackingTarget& target = std::nullopt) {
     namespace fs = std::filesystem;
     ++ThreadProbes();
     Layout layout;
@@ -459,7 +459,6 @@ class NvmeThermalReader {
         const fs::path input_path = hwmon / ("temp" + std::to_string(idx) + "_input");
         const fs::path label = hwmon / ("temp" + std::to_string(idx) + "_label");
         const bool is_sensor2 = IsSensor2(label);
-        if (target && !is_sensor2) continue;
         if (is_sensor2) dev.has_sensor2_label = true;
         std::error_code file_ec;
         const bool exists = fs::exists(input_path, file_ec);
@@ -491,7 +490,7 @@ class NvmeThermalReader {
       double sensor2_max = -std::numeric_limits<double>::infinity();
       double fallback_max = -std::numeric_limits<double>::infinity();
       for (const Sensor& s : dev.sensors) {
-        if (!dev.controller.empty() && !IsSensor2(s.label)) return kFailClosed;
+        if (!dev.controller.empty() && s.sensor2 && !IsSensor2(s.label)) return kFailClosed;
         const auto temp_c = ReadMilliCelsius(s.input);
         if (!temp_c) {
           if (s.sensor2) return kFailClosed;
@@ -588,7 +587,7 @@ class NvmeThermalReader {
   }
 
   std::mutex probe_mu_;  // guards target_, hwmon_root_, layout_, resolved_at_
-  spill_storage::Target target_;
+  spill_storage::BackingTarget target_;
   std::filesystem::path hwmon_root_ = "/sys/class/hwmon";
   std::optional<Layout> layout_;
   std::chrono::steady_clock::time_point resolved_at_{};

@@ -22,7 +22,7 @@ namespace crucible::spill_storage {
 namespace fs = std::filesystem;
 using Controllers = std::set<std::string>;
 // nullopt: unknown topology (legacy host scan); empty: confirmed non-NVMe.
-using Target = std::optional<Controllers>;
+using BackingTarget = std::optional<Controllers>;
 
 inline std::string Unescape(std::string_view field) {
   std::string value;
@@ -113,7 +113,7 @@ class Resolver {
   Resolver(fs::path sys, fs::path proc, ZpoolList list = ListZpool, DeviceCount count = BtrfsDeviceCount)
       : sys_(std::move(sys)), mountinfo_(std::move(proc) / "self/mountinfo"), list_(list), count_(count) {}
 
-  Target Resolve(const fs::path& dir) {
+  BackingTarget Resolve(const fs::path& dir) {
     if (!MountAt(dir, 0)) return std::nullopt;
     return controllers_;
   }
@@ -182,13 +182,16 @@ class Resolver {
     const fs::directory_iterator end;
     for (fs::directory_iterator it(sys_ / "fs/btrfs", ec); !ec && it != end; it.increment(ec)) {
       const auto members = it->path() / "devices";
-      if (!fs::exists(members / block.filename(), ec)) continue;
+      std::error_code probe_ec;
+      if (!fs::exists(members / block.filename(), probe_ec) || probe_ec) continue;
       uint64_t count = 0;
-      for (fs::directory_iterator member(members, ec); !ec && member != end; member.increment(ec)) {
+      std::error_code member_ec;
+      for (fs::directory_iterator member(members, member_ec); !member_ec && member != end;
+           member.increment(member_ec)) {
         if (!Walk(member->path(), 0)) return false;
         ++count;
       }
-      return !ec && count == expected;
+      return !member_ec && count == expected;
     }
     return false;
   }

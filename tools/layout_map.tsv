@@ -66,6 +66,9 @@ engine/runtime/kv_spill_budget.h	engine/runtime/kv_spill_budget.h	runtime	Daily 
 engine/runtime/qwen4_kv_pool.h	engine/runtime/qwen4_kv_pool.h	runtime	Qwen4 unified dynamic paged KV controller, prefix checkpoints, thermal SSD spill, LIFO pause, and kv-pool JSON.	Tests: tests/qwen4_unified_kv_test.cpp.
 engine/runtime/kv_spill_policy.h	engine/runtime/kv_spill_policy.h	runtime	Shared paged KV write-through, checkpoint, shutdown and reload policy.	Tests: tests/nemochonk/test_session.cc, tests/qwen4_unified_kv_test.cpp.
 engine/runtime/kv_spill_io.h	engine/runtime/kv_spill_io.h	runtime	Bounded async SSD spill writer, SHA-256 verified page reload, and NVMe Sensor 2 thermal reader.	Tests: tests/nemochonk/test_session.cc.
+engine/runtime/kv_spill_storage.h	engine/runtime/kv_spill_storage.h	runtime	Resolve --state-dir mount, dm/md/Btrfs/ZFS/NVMe multipath topology to backing NVMe controllers.	Tests: tests/kv_spill_thermal_test.cpp.
+engine/runtime/kv_spill_zfs.h	engine/runtime/kv_spill_zfs.h	runtime	Bounded posix_spawn OpenZFS pool member enumeration for KV-spill thermal scoping.	Tests: tests/kv_spill_thermal_test.cpp.
+engine/runtime/nvme_controller.h	engine/runtime/nvme_controller.h	runtime	NVMe controller sysfs identity parsing shared by spill storage resolution and hwmon thermal reader.	Tests: tests/kv_spill_thermal_test.cpp.
 engine/runtime/prefill_rows.h	engine/runtime/prefill_rows.h	runtime	Prefill row limits (moved down from engine.hip).	
 engine/draft_vocab.h	engine/runtime/draft_vocab.h	runtime	Embedded draft vocabulary selection.	
 engine/draft_warmup.h	engine/runtime/draft_warmup.h	runtime	Bounded auxiliary prefix for proposals.	
