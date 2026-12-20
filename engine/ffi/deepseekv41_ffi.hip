@@ -30,6 +30,7 @@
 #include "../model/deepseekv41/gpu_weights.h"
 #include "../model/deepseekv41/vision_gpu.h"
 #include "deepseekv41_backend.h"
+#include "deepseekv41_decode_ckpt.h"
 #include "deepseekv41_gpu_paged_storage.h"
 
 namespace crucible::deepseekv41 {
@@ -1637,12 +1638,31 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
       const auto& tokens = commits[idx].second;
       Slot* sl = FindActiveSlotPtr(req_id);
       if (!sl || !sl->pool_open || sl->pool_limited || tokens.empty()) continue;
+      const bool can_cache = sl->req.cache_control != "bypass" && !poisoned_;
       const bool can_canon = Dsv41CanCanonicalizeDecode(sl->req.cache_control, sl->req.phases.think_moe_top_k);
       const auto outcome = kv_mgr_->CommitDecodeTokens(
           SlotIndex(*sl), sl->pool_seq_id, tokens, can_canon, /*allow_preempt=*/true,
           [&](uint64_t victim_seq) { PauseVictimBySeq(victim_seq, out); });
       if (outcome == Dsv41PagedKvManager::CommitOutcome::Ok) {
-        kv_mgr_->MarkWrittenTokens(sl->pool_seq_id, static_cast<size_t>(std::max(0, sl->dev_state.pos)));
+        const int new_pos = sl->dev_state.pos;
+        kv_mgr_->MarkWrittenTokens(sl->pool_seq_id, static_cast<size_t>(std::max(0, new_pos)));
+        const int prev_pos = new_pos - static_cast<int>(tokens.size());
+        if (sl->dev_state.pending_decoder_begin == 0 && new_pos > 0 &&
+            sl->history.size() == static_cast<size_t>(new_pos) &&
+            ShouldCaptureDsv41PeriodicDecodeCheckpoint(prev_pos, new_pos, can_cache, can_canon,
+                                                       kv_mgr_->SequencePoolTokenCount(sl->pool_seq_id),
+                                                       sl->cache_key.size())) {
+          const int W = std::max(1, cfg_.geom.sliding_window);
+          const bool dec_ok = sl->dev_state.decoder_window_valid && sl->decoder_contiguous_rows >= std::min(new_pos, W);
+          const bool mtp_ok = dec_ok && dspark_enabled_ && sl->req.spec > 0 &&
+                              sl->mtp_contiguous_rows >= std::min(new_pos, W) && sl->dev_state.mtp_pos == new_pos;
+          const double t0 = SteadyNowSeconds();
+          (void)MaybeCaptureDsv41PeriodicDecodeCheckpoint(
+              *kv_mgr_, SlotIndex(*sl), sl->pool_seq_id, sl->pool_tenant, sl->cache_key, sl->images,
+              PagedCheckpointState(*sl, dec_ok, mtp_ok, sl->req.phases.think_moe_top_k),
+              static_cast<int>(tokens.size()), can_cache, can_canon);
+          sl->capture_s += std::max(0.0, SteadyNowSeconds() - t0);
+        }
       } else if (outcome == Dsv41PagedKvManager::CommitOutcome::SingleSessionCeiling) {
         Slot* cur = FindActiveSlotPtr(req_id);
         if (cur) {
