@@ -81,7 +81,7 @@ def parse(raw, seed=None):
             for i, part in enumerate(delta.get("tool_calls") or []):
                 idx = part.get("index", i)
                 call = calls.setdefault(idx, {"type": "function", "function": {"name": "", "arguments": ""}})
-                if "type" in part:
+                if part.get("type") is not None:
                     call["type"] = part["type"]
                 for field in ("name", "arguments"):
                     call["function"][field] += part.get("function", {}).get(field) or ""
@@ -208,7 +208,7 @@ def profile(args, manifest):
         "concurrency": args.concurrency,
     }
     if args.split == "heldout":
-        if not args.confirm or args.k or args.alpha_norm:
+        if not args.confirm or args.k or args.alpha_norm is not None:
             raise ValueError("Use --confirm DEV.json without routing flags for heldout")
         report = json.loads(args.confirm.read_bytes())
         decision = args.cache / f"screen-{data.digest(report)}.json"
@@ -233,7 +233,7 @@ def profile(args, manifest):
         raise ValueError("Duplicate widths")
     arms = {"stock": {}}
     for k in widths:
-        arms[f"k{k}"] = {"think_moe_top_k": k, "think_moe_alpha_norm": args.alpha_norm}
+        arms[f"k{k}"] = {"think_moe_top_k": k, "think_moe_alpha_norm": bool(args.alpha_norm)}
     return dict(base, split="dev", arms=arms)
 
 
@@ -499,7 +499,7 @@ def main(argv=None):
     runner.add_argument("--confirm", type=Path, help="Dev score JSON for heldout")
     runner.add_argument("--k", "--think-moe-top-k", nargs="+", type=int, choices=range(1, 33))
     runner.add_argument(
-        "--alpha-norm", "--think-moe-alpha-norm", action=argparse.BooleanOptionalAction, default=False
+        "--alpha-norm", "--think-moe-alpha-norm", action=argparse.BooleanOptionalAction, default=None
     )
     runner.add_argument("--spec", type=int)
     runner.add_argument(

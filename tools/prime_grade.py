@@ -14,7 +14,7 @@ def answer(text, kind):
     value = rf"(?P<value>{token})"
     if kind == "mcq":
         value = rf"(?P<paren>\()?{value}(?(paren)\))"
-    label = r"(?i:(?:final[ \t]+)?answer[ \t]*:)"
+    label = r"(?i:(?<![\w-])(?:final[ \t]+)?answer[ \t]*:)"
     lead = r"(?:^|\n)[ \t]*+(?:(?i:therefore|thus|hence|so)[,.]?[ \t]++)?"
     box = r"\\boxed\s*\{"
     # A bare answer must stand alone. Worked solutions need a single final marker.
@@ -25,7 +25,8 @@ def answer(text, kind):
         prefix = lead + rf"(?:{label}|(?i:(?:the )?(?:final )?answer is))?[ \t]*+"
         delimiters = [("$", "$"), ("$$", "$$"), (r"\[", r"\]"), (r"\(", r"\)"), ("", "")]
         for left, right in delimiters:
-            pattern = prefix + re.escape(left) + r"[ \t]*+" + value + r"\s*+" + re.escape(right) + r"\.?\Z"
+            gap = r"\s*+" if left else r"[ \t]*+"
+            pattern = prefix + re.escape(left) + gap + value + r"\.?\s*+" + re.escape(right) + r"\.?\Z"
             if match := re.search(pattern, text):
                 break
         if match and re.search(label, text[: match.start()]):
@@ -195,9 +196,10 @@ def verify(task, receipt):
         return answer(text, kind) == gold
     if kind != "code":
         raise ValueError(f"Unknown task kind: {kind}")
-    blocks = re.findall(
-        r"^```(?:python3?|py)?[ \t]*\r?\n(.*?)^```[ \t]*\r?$", text, re.MULTILINE | re.DOTALL | re.IGNORECASE
-    )
-    if len(blocks) != 1 or "\0" in blocks[0] or len(blocks[0].encode()) > 96 * 1024:
+    blocks = re.findall(r"^```([^\r\n]*)\r?\n(.*?)^```[ \t]*\r?$", text, re.MULTILINE | re.DOTALL)
+    if len(blocks) != 1 or not re.fullmatch(r"(?:python3?|py)?[ \t]*", blocks[0][0], re.IGNORECASE):
         return False
-    return all(case(blocks[0], t["input"], t["output"]) for t in gold)
+    code = blocks[0][1]
+    if "\0" in code or len(code.encode()) > 96 * 1024:
+        return False
+    return all(case(code, t["input"], t["output"]) for t in gold)

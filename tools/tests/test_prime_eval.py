@@ -485,3 +485,72 @@ def test_interruption_sequences(tmp_path):
             f.seek(0)
             assert [r["id"] for r in cli.read_rows(f, repair=True)] == list(range(i))
         assert stream.read_bytes() == prefix
+
+
+def test_review_regressions_latex_fences_null_type_and_alpha_norm(tmp_path):
+    # M1: multiline display LaTeX and trailing period inside delimiter.
+    assert grade.answer("$$\n\\boxed{042}\n$$", "math") == "042"
+    assert grade.answer("\\[\n\\boxed{42}\n\\]", "math") == "042"
+    assert grade.answer("$$\n\\boxed{D}\n$$", "mcq") == "D"
+    assert grade.answer("$$\\boxed{042}.$$", "math") == "042"
+    # L2: hyphenated 'non-answer:' must not count as a second Answer: label.
+    assert grade.answer("Here is a non-answer: skip.\nAnswer: B", "mcq") == "B"
+    # M2: non-Python fenced block before Python block must not desynchronize fence matching.
+    task = {"kind": "code", "gold": [{"input": "2\n", "output": "4\n"}]}
+    mixed = "Example:\n```text\n2\n```\nSolution:\n```python\nprint(int(input()) * 2)\n```\n"
+    assert not grade.verify(task, {"finish_reason": "stop", "content": mixed, "tool_calls": []})
+    # L1: continuation tool-call delta with type=None must keep initial type='function'.
+    parsed = cli.parse(
+        [
+            {
+                "choices": [
+                    {
+                        "index": 0,
+                        "delta": {
+                            "tool_calls": [
+                                {"index": 0, "type": "function", "function": {"name": "f", "arguments": '{"a":'}}
+                            ]
+                        },
+                    }
+                ]
+            },
+            {
+                "choices": [
+                    {
+                        "index": 0,
+                        "delta": {"tool_calls": [{"index": 0, "type": None, "function": {"arguments": "1}"}}]},
+                        "finish_reason": "tool_calls",
+                    }
+                ]
+            },
+            {"choices": [], "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}},
+        ]
+    )
+    assert parsed["tool_calls"][0]["type"] == "function"
+    # L3: explicit --no-alpha-norm on heldout must be rejected.
+    import types
+
+    args = types.SimpleNamespace(
+        endpoint="http://localhost:9000/v1/chat/completions",
+        model="test-model",
+        split="heldout",
+        confirm=tmp_path / "dev.json",
+        cache=tmp_path,
+        k=None,
+        alpha_norm=False,
+        native_k=10,
+        temperature=1.0,
+        top_p=1.0,
+        top_k=0,
+        seed=1729,
+        max_tokens=16384,
+        concurrency=1,
+        timeout=60,
+        output_sampling=None,
+        tool_sampling=None,
+        spec=None,
+        reasoning_effort="high",
+        return_token_ids=None,
+    )
+    with pytest.raises(ValueError, match="routing flags"):
+        cli.profile(args, "manifest-sha")
