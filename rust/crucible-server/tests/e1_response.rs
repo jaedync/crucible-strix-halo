@@ -2,6 +2,12 @@
 //! The expected values are the Python outputs of the same calls (e1gen/gen_response.py). The Python handler is a
 //! SimpleNamespace; here a recording Conn under a Wire takes its place, and the test reads the JSON body that it wrote.
 mod e1_common;
+#[path = "e1_response/history.rs"]
+mod history;
+#[path = "e1_response/partitions.rs"]
+mod partitions;
+#[path = "e1_response/protocol.rs"]
+mod protocol;
 use crucible_chat::tools::output::Flavor;
 use crucible_server::conn::Conn;
 use crucible_server::error::{ApiError, Fail};

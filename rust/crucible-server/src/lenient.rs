@@ -208,3 +208,79 @@ pub fn request_body(service: &Service, body: Value, crid: Option<&str>) -> Res<V
     }
     Ok(body)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::{parse_body, validate_request, ValidateOptions};
+    use crucible_chat::pyjson::dumps;
+    use proptest::{prelude::*, sample::select};
+
+    proptest! {
+        #[test]
+        fn lenient_fields_leave_the_validated_request_unchanged(
+            hints in prop::collection::vec(select(&IGNORED), 0..10),
+            text in ".{1,24}", seed in any::<u64>(), temperature in 0.0..=2.0,
+            dependent in select(&DEPENDENT), number in any::<i64>(),
+        ) {
+            let known = dict! { "prompt" => &text, "seed" => seed, "temperature" => temperature };
+            let mut fields = known.clone();
+            let mut names = vec!["typical_p", "store", "modalities", dependent];
+            fields.extend(dict! {
+                "typical_p" => 1.0, "store" => false, "modalities" => vec![Value::str("text")], dependent => number,
+            });
+            for hint in hints {
+                names.push(hint);
+                fields.insert(hint.into(), Value::Dict(dict! { "value" => &text }));
+            }
+            names.sort_unstable();
+            names.dedup();
+            let parsed = parse_body(dumps(&Value::Dict(fields)).as_bytes()).unwrap();
+            let (clean, ignored) = lenient_body(parsed).unwrap();
+            prop_assert_eq!(ignored, names);
+            let expected = Value::Dict(known);
+            prop_assert_eq!(dumps(&clean), dumps(&expected));
+            let validate = |v| validate_request(v, "completion", &ValidateOptions::new("m")).unwrap().to_value();
+            prop_assert_eq!(dumps(&validate(&clean)), dumps(&validate(&expected)));
+            prop_assert!(lenient_body(clean).unwrap().1.is_empty());
+        }
+
+        #[test]
+        fn active_penalties_refuse_every_non_null_window(
+            phase in select(&[None, Some("output_sampling"), Some("tool_sampling")]),
+            name in select(&["presence_penalty", "frequency_penalty", "repetition_penalty"]),
+            wrapped in any::<bool>(), alias in any::<bool>(),
+            penalty in prop::option::of(select(&[-1.0, 0.0, 0.01, 1.0, 1.5, 2.0])),
+            window in prop::option::of(any::<i64>()),
+        ) {
+            let repetition = name == "repetition_penalty";
+            let key = if repetition && alias && phase.is_none() { "repeat_penalty" } else { name };
+            let mut fields = dict! { key => penalty };
+            if let Some(phase) = phase { fields = dict! { phase => fields }; }
+            if wrapped { fields = dict! { "extra_body" => fields }; }
+            let mut body = fields.clone();
+            body.extend(dict! { "repeat_last_n" => window });
+            let result = lenient_body(Value::Dict(body));
+            let neutral = if repetition { 1.0 } else { 0.0 };
+            if window.is_some() && penalty.is_some_and(|n| n != neutral) {
+                let error = result.unwrap_err();
+                prop_assert_eq!((error.status, error.param.as_deref()), (400, Some("repeat_last_n")));
+                prop_assert!(error.message.contains(name));
+            } else {
+                let (clean, ignored) = result.unwrap();
+                prop_assert_eq!(ignored, ["repeat_last_n"]);
+                prop_assert_eq!(dumps(&clean), dumps(&Value::Dict(fields)));
+            }
+        }
+
+        #[test]
+        fn leniency_does_not_coerce_booleans_or_hide_unsupported_fields(
+            name in select(&["typical_p", "best_of", "mirostat", "dry_multiplier", "n_probs"]),
+            flag in any::<bool>(), refused in select(&REFUSED), value in ".{0,16}",
+        ) {
+            let body = Value::Dict(dict! { refused => value, "user" => "x", name => flag });
+            let error = lenient_body(body).unwrap_err();
+            prop_assert_eq!((error.status, error.param.as_deref()), (400, Some(name.min(refused))));
+        }
+    }
+}

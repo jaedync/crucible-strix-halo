@@ -12,6 +12,9 @@ pub mod nemochonk;
 pub mod pattern_grammar;
 pub mod schema_exact;
 
+#[cfg(test)]
+mod properties;
+
 use crate::dict;
 use crate::error::ApiError;
 use crate::request::Request;
