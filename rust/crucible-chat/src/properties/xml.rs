@@ -112,20 +112,150 @@ fn glm_open_call_closes_on_raw_string_and_non_strict_unclosed_delimiters() {
 
 #[test]
 fn glm_trailing_prose_after_raw_quote_stays_separate() {
-    let input = format!("{} note \"</arg_value>", glm_call("\""));
-    for pieces in partitions(&input, &[30, 56, 68]) {
-        let mut parser = Glm5NextStreamParser::new(false);
-        let mut content = String::new();
-        for piece in pieces {
-            content.push_str(&parser.feed(piece).content);
+    for suffix in [
+        " note \"</arg_value>",
+        " note \"</arg_value><arg_key>",
+        " note \"</arg_value><arg_key>y</arg_key><arg_value>1</arg_value>",
+    ] {
+        let input = format!("{}{suffix}", glm_call("\""));
+        for pieces in partitions(&input, &[30, 56, 68]) {
+            let mut parser = Glm5NextStreamParser::new(false);
+            let mut content = String::new();
+            for piece in pieces {
+                content.push_str(&parser.feed(piece).content);
+            }
+            let done = parser.finish("stop");
+            content.push_str(&done.tail_content);
+            assert!(done.malformed.is_empty(), "{suffix}: {done:?}");
+            assert_eq!(functions(&done.tool_calls), [("f".into(), json!({"x": "\""}))], "{suffix}");
+            assert_eq!(done.content, suffix);
+            assert_eq!(content, done.content);
         }
-        let done = parser.finish("stop");
-        content.push_str(&done.tail_content);
-        assert!(done.malformed.is_empty(), "{done:?}");
-        assert_eq!(functions(&done.tool_calls), [("f".into(), json!({"x": "\""}))]);
-        assert_eq!(done.content, " note \"</arg_value>");
-        assert_eq!(content, done.content);
     }
+}
+
+#[test]
+fn glm_strict_nullable_untyped_and_typed_parameters_close_open_call() {
+    let tool = super::value(json!({"type":"function","function":{
+        "name":"f", "strict":true, "parameters":{"type":"object","additionalProperties":false,
+        "properties":{
+            "opt":{"type":["string","null"]},
+            "any":{},
+            "obj":{"type":"object"},
+            "arr":{"type":"array"},
+            "num":{"type":"integer"},
+            "flag":{"type":"boolean"}
+        }}
+    }}));
+    let req = crate::tools::output::ToolRequest {
+        tools: vec![tool],
+        tool_choice: crate::Value::str("auto"),
+        parallel_tool_calls: true,
+        constraint: false,
+    };
+    // Valid raw string values starting with quotes/braces on nullable or untyped strict parameters.
+    for (key, raw) in [("opt", "\"hello"), ("opt", "\""), ("opt", "{unclosed"), ("any", "\"hello"), ("any", "[item")] {
+        let input = format!("<tool_call>f<arg_key>{key}</arg_key><arg_value>{raw}</arg_value></tool_call>");
+        let batch = output::batch(Flavor::Glm5Next, &req, &input);
+        assert_eq!(batch.calls, [("f".into(), json!({key: raw}))], "{key} {raw:?}");
+        for pieces in partitions(&input, &[18, 37, 52]) {
+            assert_eq!(output::parse(Flavor::Glm5Next, &req, &pieces), batch, "{key} {raw:?}");
+        }
+    }
+    // Adjacent raw quotes on a strict nullable string parameter must stay separate calls.
+    let pair = "<tool_call>f<arg_key>opt</arg_key><arg_value>\"</arg_value></tool_call>\
+                <tool_call>f<arg_key>opt</arg_key><arg_value>\"</arg_value></tool_call>";
+    assert_eq!(
+        output::parse(Flavor::Glm5Next, &req, &partitions(pair, &[25, 60])[2]).calls,
+        [("f".into(), json!({"opt": "\""})), ("f".into(), json!({"opt": "\""}))]
+    );
+    // Malformed wrong-delimiter or invalid-escape values on non-string strict parameters must close open_call().
+    for (key, bad) in [
+        ("obj", "\"hello"),
+        ("obj", "\""),
+        ("obj", "{\"a\":\"\\u"),
+        ("arr", "\"hello"),
+        ("arr", "[item"),
+        ("num", "\"hello"),
+        ("flag", "{unclosed"),
+    ] {
+        let input = format!("<tool_call>f<arg_key>{key}</arg_key><arg_value>{bad}</arg_value></tool_call>");
+        for streaming in [false, true] {
+            let mut out =
+                crate::tools::output::ToolOutput::new(Flavor::Glm5Next, req.clone(), streaming, false).unwrap();
+            let _ = out.feed(&input).unwrap();
+            assert!(!out.open_call().unwrap(), "streaming={streaming} {key} {bad:?} must not stall open_call()");
+            let (_, _, reason) = out.finish("stop").unwrap();
+            assert_eq!(reason, if streaming { "length" } else { "stop" });
+            assert!(out.invalid.is_some(), "streaming={streaming} {key} {bad:?} must fail strict validation");
+        }
+    }
+}
+
+#[test]
+fn glm_long_multi_parameter_stream_keeps_streaming_without_budget_exhaustion() {
+    let mut props = serde_json::Map::new();
+    for i in 0..20 {
+        props.insert(format!("a{i}"), json!({"type": "string"}));
+    }
+    let tool = super::value(json!({"type":"function","function":{
+        "name":"f", "strict":true,
+        "parameters":{"type":"object","additionalProperties":false,"properties":props}
+    }}));
+    let req = crate::tools::output::ToolRequest {
+        tools: vec![tool],
+        tool_choice: crate::Value::str("auto"),
+        parallel_tool_calls: true,
+        constraint: false,
+    };
+    let mut out = crate::tools::output::ToolOutput::new(Flavor::Glm5Next, req, true, false).unwrap();
+    let mut deltas = Vec::new();
+    let mut prefix = String::from("<tool_call>f");
+    for i in 0..19 {
+        prefix.push_str(&format!("<arg_key>a{i}</arg_key><arg_value>v{i}</arg_value>"));
+    }
+    prefix.push_str("<arg_key>a19</arg_key><arg_value>");
+    let _ = out.feed(&prefix).unwrap();
+    deltas.extend(out.take_deltas());
+    for _ in 0..1700 {
+        let _ = out.feed("x").unwrap();
+        deltas.extend(out.take_deltas());
+    }
+    let _ = out.feed("</arg_value></tool_call><tool_call>f<arg_key>a0</arg_key><arg_value>second</arg_value></tool_call>").unwrap();
+    deltas.extend(out.take_deltas());
+    assert!(!out.open_call().unwrap());
+    let (message, tail, reason) = out.finish("stop").unwrap();
+    assert!(tail.is_empty(), "all deltas should have streamed before finish");
+    assert_eq!(reason, "tool_calls");
+    let calls = message.get("tool_calls").and_then(crate::Value::as_list).unwrap();
+    assert_eq!(calls.len(), 2);
+    assert!(!deltas.is_empty());
+}
+
+#[test]
+fn glm_repeated_cut_calls_and_long_trailing_prose_stay_linear() {
+    // MEDIUM-1: 2,000 repeated cut raw calls followed by one valid call in open_call().
+    let mut cut_seq = String::new();
+    for _ in 0..2000 {
+        cut_seq.push_str("<tool_call>f<arg_key>雪</arg_key><arg_value>a</tool_call>");
+    }
+    cut_seq.push_str("<tool_call>f<arg_key>雪</arg_key><arg_value>ok</arg_value></tool_call>");
+    for strict in [true, false] {
+        let mut out =
+            crate::tools::output::ToolOutput::new(Flavor::Glm5Next, output::request(strict), true, false).unwrap();
+        let _ = out.feed(&cut_seq).unwrap();
+        assert!(!out.open_call().unwrap());
+    }
+    // MEDIUM-2: 10,000 streamed prose chunks after a raw quote call stay O(N).
+    let mut parser = Glm5NextStreamParser::new(false);
+    let _ = parser.feed(&glm_call("\""));
+    for _ in 0..10_000 {
+        let _ = parser.feed("word ");
+    }
+    let done = parser.finish("stop");
+    assert!(done.malformed.is_empty());
+    assert_eq!(functions(&done.tool_calls), [("f".into(), json!({"x": "\""}))]);
+    assert_eq!(done.content.len(), 50_000);
 }
 
 #[test]

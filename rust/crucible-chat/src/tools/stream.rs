@@ -485,7 +485,20 @@ impl ToolCallStream {
             }
             State::CallEnd => {
                 let rest = &text[self.call_start..];
-                let Scan::At(rel) = crate::glm5next::tool_call_end(rest, &self.definitions, &mut self.budget)? else {
+                // Skip rescanning until a new `</tool_call>` arrives past the previous scan watermark
+                // so multi-argument or long streamed calls stay O(1) per chunk and never exhaust WorkBudget.
+                let mut search_from = self.pos.saturating_sub(self.call_start).saturating_sub(END.len() - 1);
+                while search_from > 0 && !rest.is_char_boundary(search_from) {
+                    search_from -= 1;
+                }
+                if !rest[search_from..].contains(END) {
+                    self.pos = text.len();
+                    return Ok(false);
+                }
+                let Scan::At(rel) =
+                    crate::glm5next::tool_call_end(rest, &self.definitions, &mut WorkBudget::new(), false)?
+                else {
+                    self.pos = text.len();
                     return Ok(false);
                 };
                 let block = &rest[..rel];

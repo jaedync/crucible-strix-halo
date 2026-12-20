@@ -202,15 +202,20 @@ pub(crate) fn delimited_end(body: &str, open: &str, close: &str) -> Option<usize
     loop {
         let Some(start) = body[cursor..end].find(open) else { return Some(end) };
         let value = cursor + start + open.len();
-        let stop = value + body[value..].find(close)?;
-        if stop > end {
-            if body[end..stop].contains(START) {
-                return Some(end);
-            }
-            cursor = stop + close.len();
+        if let Some(rel) = body[value..end].find(close) {
+            cursor = value + rel + close.len();
+            continue;
+        }
+        // Bound the scan past `end` at the next `<tool_call>` so repeated cut calls stay O(N).
+        let next_call = body[end..].find(START).map(|i| end + i);
+        let limit = next_call.unwrap_or(body.len());
+        if let Some(rel) = body[end..limit].find(close) {
+            cursor = end + rel + close.len();
             end = cursor + body[cursor..].find(END)?;
+        } else if next_call.is_some() {
+            return Some(end);
         } else {
-            cursor = stop + close.len();
+            return None;
         }
     }
 }

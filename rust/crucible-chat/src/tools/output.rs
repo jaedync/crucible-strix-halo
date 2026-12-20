@@ -376,6 +376,7 @@ impl ToolOutput {
                         &text[pos + START.len()..],
                         &self.definitions,
                         &mut WorkBudget::new(),
+                        true,
                     )? {
                         Scan::At(rel) => {
                             pos += START.len() + rel + END.len();
@@ -772,6 +773,7 @@ impl ToolOutput {
                         &remaining[START.len()..],
                         &self.definitions,
                         &mut b,
+                        true,
                     )? else {
                         return Err(malformed("the tool-call end tag is missing.", "incomplete_call"));
                     };
