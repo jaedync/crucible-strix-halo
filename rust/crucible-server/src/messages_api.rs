@@ -350,6 +350,11 @@ impl Sink for MessagesSink {
             }
             if let Some(arguments) = function.get("arguments").filter(|v| v.truthy()) {
                 if let Some(&index) = self.calls.get(&call_index) {
+                    if self.open != Some((BlockKind::ToolUse, index)) {
+                        return Err(
+                            ApiError::status("The server received arguments for a closed tool call.", 500).into()
+                        );
+                    }
                     if let Some(input) = &mut self.pending_input {
                         input.push_str(
                             arguments.as_str().ok_or_else(|| Fail::unexpected("TypeError", "tool arguments"))?,

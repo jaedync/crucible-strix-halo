@@ -1082,6 +1082,11 @@ impl Sink for ResponsesSink {
                     self.calls.insert(key.clone(), state);
                 }
                 if let (Some(arguments), Some(&state)) = (text_of(function, "arguments"), self.calls.get(&key)) {
+                    if self.open != Some(state) {
+                        return Err(
+                            ApiError::status("The server received arguments for a closed tool call.", 500).into()
+                        );
+                    }
                     self.delta(wire, state, "response.function_call_arguments.delta", arguments, false)?;
                 }
             }

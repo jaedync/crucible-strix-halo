@@ -328,3 +328,62 @@ fn qwen4_think_close_immediately_followed_by_tool_call_without_newline_parses_st
         }
     }
 }
+
+proptest::proptest! {
+    #[test]
+    fn adapted_streams_terminate_on_failure_or_disconnect(
+        responses in proptest::bool::ANY, disconnect in proptest::bool::ANY,
+        position in proptest::num::usize::ANY, client_error in proptest::bool::ANY, text in "[a-z水🦀]{1,24}",
+    ) {
+        let (route, body) = if responses {
+            ("/v1/responses", r#"{"input":"test","stream":true,"max_output_tokens":16}"#)
+        } else {
+            ("/v1/messages", CHAT)
+        };
+        let mut events = completion();
+        let output = format!("plan</think>{text}");
+        let cutoff = if disconnect {
+            // Choose a frame boundary, including the last write before completion, independent of envelope sizes.
+            let (control, _) = fixture(completion(), &output);
+            let full = send(&control, route, body, None);
+            let starts: Vec<_> = full.output.match_indices("event: ").map(|(i, _)| i).collect();
+            Some(starts[position % starts.len()])
+        } else {
+            let status = if client_error { 400 } else { 503 };
+            events[1] = Value::Dict(crucible_server::dict! {"event" => "error", "error" => "test", "status" => status});
+            events.drain(..position % 2);
+            None
+        };
+        let (svc, job) = fixture(events, &output);
+        let reply = send(&svc, route, body, cutoff);
+        if let Some(bytes) = cutoff {
+            assert_eq!(reply.output.len(), bytes);
+        }
+        assert_eq!(reply.status, 200, "{}", reply.output);
+        assert!(job.is_cancelled());
+        let address = Some("local".to_owned());
+        assert!(svc.admit_client(&address).unwrap());
+        svc.release_client(&address);
+        let mut saw_error = false;
+        for (i, frame) in reply.output.split_terminator("\n\n").enumerate() {
+            assert!(!saw_error);
+            let (event, data) = frame.split_once("\ndata: ").unwrap();
+            let kind = event.strip_prefix("event: ").unwrap();
+            let value = j(data);
+            assert_eq!(value.get("type").and_then(Value::as_str), Some(kind));
+            assert!(!matches!(kind, "message_stop" | "response.completed" | "response.incomplete"));
+            if responses {
+                assert_py_eq(value.get("sequence_number").unwrap(), &Value::Int(i as i64));
+            }
+            saw_error = kind == "error";
+            if saw_error && responses {
+                let code = if client_error { "invalid_request" } else { "server_error" };
+                assert_eq!(value.get("code").and_then(Value::as_str), Some(code));
+            } else if saw_error {
+                let code = if client_error { "invalid_request_error" } else { "overloaded_error" };
+                assert_eq!(value.get("error").unwrap().get("type").and_then(Value::as_str), Some(code));
+            }
+        }
+        assert_eq!(saw_error, !disconnect);
+    }
+}
