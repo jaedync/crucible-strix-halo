@@ -800,14 +800,20 @@ void CheckInterleave() {
   assert(calls==3 && model.batches==3 && model.banks[2].end==1025);
 }
 void CheckUncontendedMultiSlotPrefill() {
-  Packed model;
+  struct Wide : Packed {
+    int PassRows() const override { return 4096; }
+  } model;
   const int full = model.PassRows();
   NemoSession session(model,8192,true,0,true,4);
-  assert(session.Info().pass_rows==512 && session.Info().full_pass_rows==full && full>512);
+  const auto info = session.Info();
+  assert(info.PrefillChunkRows(false)==4096 && info.PrefillChunkRows(true)==512);
+  const SessionInfo exact{4,8192,256};
+  assert(exact.PrefillChunkRows(false)==256 && exact.PrefillChunkRows(true)==256);
   // 1. No active decoders: a multi-slot session must advance by full PassRows() chunks.
   OpenRequest big;
   big.ids.assign(full+500,25);
-  big.max_tokens = 2;
+  big.max_tokens = 34;
+  big.default_stop = false;
   session.Open(1,big);
   assert(session.Prefill(1,{},0,{}).empty() && model.banks[0].end==full);
   assert(session.Prefill(1,{},0,{}).front().kind==CRUCIBLE_EVENT_TOKEN && model.banks[0].end==full+500);
@@ -817,6 +823,10 @@ void CheckUncontendedMultiSlotPrefill() {
   second.ids.assign(1025,26);
   second.max_tokens = 1;
   session.Open(2,second);
+  for (int i=0; i<32; ++i) {
+    auto ev = session.VerifyStep({1});
+    assert(ev.size()==1 && ev.front().kind==CRUCIBLE_EVENT_TOKEN && !model.banks[1].end);
+  }
   assert(session.Prefill(2,{},0,{}).empty() && model.banks[1].end==512);
   // 3. Even if the last active decoder finishes inside the interleaved part callback,
   // this chunk must stay at 512 rows so NemoServe and NemoSession stay in lockstep.

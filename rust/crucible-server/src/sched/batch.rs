@@ -25,6 +25,14 @@ use std::sync::{mpsc, Arc};
 
 /// server/batch_backend.py: SMALL_ROW_CHUNK
 pub const SMALL_ROW_CHUNK: i64 = 8;
+
+// A short Nano tail can release the full prefill grid. Bound its extra turns by both work and elapsed time.
+const NANO_FULL_ROWS: i64 = 4096;
+const NANO_CONTENDED_ROWS: i64 = 512;
+const NANO_TAIL_TOKENS: i64 = 512;
+const NANO_BURST_STEPS: u8 = 32;
+const NANO_BURST_SECONDS: f64 = 0.75;
+
 /// server/batch_backend.py: SPEC_SPAN_MAX (kSpecSpanMax of engine/runtime/spec_span.h)
 pub const SPEC_SPAN_MAX: usize = 16;
 /// server/batch_backend.py: PASS_ROWS, DEFAULT_PACKED_ROWS, PACKED_ROWS, WIDE_DECODERS, AR_DECODERS (engine/runtime/packed_rows_option.h)
@@ -282,6 +290,7 @@ pub struct Batch {
     pub prefill_cursor: Option<i64>,
     pub prefill_copied: i64,
     pub last_step: f64,
+    nano_burst: Option<(f64, u8)>,
     pub pack_enter: usize,
     pub packed: bool,
     pub packed_op: String,
@@ -362,6 +371,7 @@ impl Batch {
             prefill_cursor: None,
             prefill_copied: 0,
             last_step: f64::NEG_INFINITY,
+            nano_burst: None,
             pack_enter: PACK_ENTER,
             packed: false,
             packed_op: "verify_step".into(),
@@ -2516,7 +2526,9 @@ impl Batch {
             let (job, done, eff_total) = (entry.job.clone(), entry.prefilled, entry.effective_prompt_len());
             // Without an engine cursor, rows are scheduled prompt rows: a restored tail's head chunk runs fewer.
             let first_id = job.after.as_ref().map(|first| first.turn_get("request_id").unwrap_or(Value::Null));
-            let line = lines::prefill_line(&lock(&job.turn), done, eff_total, end, first_id.as_ref());
+            let chunk_rows = (measured || self.prefill_copied != 0 || vision_slices != 0).then_some(rows);
+            let line =
+                lines::prefill_line_with_rows(&lock(&job.turn), done, eff_total, end, first_id.as_ref(), chunk_rows);
             self.emit(&line);
         }
         // The rate feeds aging deadlines for bulk chunks. A small head chunk, or a head chunk of unknown size,
@@ -2667,7 +2679,8 @@ impl Batch {
                 entry.restored = false;
                 let (job, done, eff_total) = (entry.job.clone(), entry.prefilled, entry.effective_prompt_len());
                 let first_id = job.after.as_ref().map(|first| first.turn_get("request_id").unwrap_or(Value::Null));
-                let line = lines::prefill_line(&lock(&job.turn), done, eff_total, end, first_id.as_ref());
+                let line =
+                    lines::prefill_line_with_rows(&lock(&job.turn), done, eff_total, end, first_id.as_ref(), Some(rows));
                 self.emit(&line);
             }
         }
@@ -2677,6 +2690,34 @@ impl Batch {
         Ok(())
     }
 
+    // Nano cannot yield inside a native prefill pass. Prefer a few ordinary steps to widening the
+    // contended chunk: every step rechecks cancellation, pauses, output room and new arrivals.
+    fn nano_tail(&self, ready: &[u64], pending: &[PendingPrefill]) -> bool {
+        let [id] = ready else { return false };
+        if pending.is_empty()
+            || self.prefill_interleave == 0
+            || self.prefill_rows != Some(NANO_CONTENDED_ROWS)
+            || self.interleave_min_rows > NANO_CONTENDED_ROWS
+            || self.shared.config().model.arch != "nemochonk"
+            // A decoder with a full output queue still keeps the engine on the contended grid.
+            || self.active.iter().any(|(peer, entry)| peer != id && entry.ready)
+            || pending.iter().any(|p| p.continuation || p.remaining <= NANO_FULL_ROWS)
+        {
+            return false;
+        }
+        let entry = &self.active[id];
+        (1..=NANO_TAIL_TOKENS).contains(&(entry.effective_max_tokens() - entry.count))
+    }
+
+    fn take_nano_step(&mut self, now: f64) -> bool {
+        let (deadline, left) = self.nano_burst.get_or_insert((now + NANO_BURST_SECONDS, NANO_BURST_STEPS));
+        if now >= *deadline || *left == 0 {
+            return false;
+        }
+        *left -= 1;
+        true
+    }
+
     /// server/batch_backend.py: _schedule. One command: a prefill chunk or a decode step.
     pub fn schedule(&mut self) -> SchedResult<bool> {
         let mut ready = self.ready()?;
@@ -2684,7 +2725,12 @@ impl Batch {
         let burst_fresh = !ready.is_empty() && ready.iter().all(|id| !self.active[id].stepped);
         let burst_short_rows = self.prefill_rows.filter(|g| *g >= 64).map_or(0, |g| g.min(BURST_SHORT_ROWS));
         let options = ChooseOptions { burst_fresh, burst_short_rows, ..Default::default() };
-        let action = choose_with(self.mono(), &ready, &pending, self.step_clock(&ready), self.prefill_rate, options);
+        let now = self.mono();
+        let nano_tail = self.nano_tail(&ready, &pending);
+        // A slow step can exceed the normal decode deadline. The interleaved chunk already gives
+        // this decoder a pass, so do not let that deadline postpone the chunk past the burst limit.
+        let last_step = if nano_tail { now } else { self.step_clock(&ready) };
+        let action = choose_with(now, &ready, &pending, last_step, self.prefill_rate, options);
         let Some(mut action) = action else { return Ok(false) };
         if let Action::Prefill(target) = action {
             if self.entry(target)?.job.after.is_none() && self.awaiting_continuation() {
@@ -2694,10 +2740,13 @@ impl Batch {
                     return Ok(false);
                 }
                 action = Action::Step(ready);
+            } else if nano_tail && self.take_nano_step(now) {
+                action = Action::Step(ready);
             }
         }
         match action {
             Action::Prefill(target) => {
+                self.nano_burst = None;
                 let batch = self.prefill_batch_candidates(target, &pending)?;
                 if batch.len() >= 2 {
                     self.prefill_batch(&batch)?;

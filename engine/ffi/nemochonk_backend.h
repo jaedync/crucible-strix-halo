@@ -623,7 +623,7 @@ class NemoSession final : public ffi::SessionBackend {
     Check(!s.progress.completion_tokens, "invalid prefill");
     // Choose chunk size before part() so a decoder finishing inside VerifyStep
     // cannot desynchronize NemoSession and NemoServe on this chunk.
-    const int chunk_rows = PrefillChunkRows(id, !decoders.empty());
+    const int chunk_rows = Info().PrefillChunkRows(!decoders.empty() || HasActiveDecoder(id));
     // The native prefill pass is indivisible. Run one complete verification
     // before each bounded chunk, never between target and commit.
     if (!decoders.empty()) {
@@ -699,10 +699,6 @@ class NemoSession final : public ffi::SessionBackend {
       if (s.id && s.id != exclude_id && s.progress.completion_tokens > 0) return true;
     }
     return false;
-  }
-  int PrefillChunkRows(uint64_t id, bool has_decoders) const {
-    const auto info = Info();
-    return (has_decoders || HasActiveDecoder(id)) ? info.pass_rows : info.full_pass_rows;
   }
   static MoeRoute RouteFor(const sampling::Phases& phases, sampling::Phase phase) {
     const int k=phases.RouteK(phase,kTop,kTop);

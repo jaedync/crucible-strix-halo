@@ -541,6 +541,168 @@ fn test_interleave_range() {
     }
 }
 
+fn nano_side_request(max_tokens: i64) -> Scripted {
+    let mut s = backend_with(&[(1, 8192, 8), (2, 40, max_tokens)]);
+    s.clock.set(0.0);
+    s.batch.shared.config_mut().model.arch = "nemochonk".into();
+    s.batch.prefill_rows = Some(512);
+    open_scripted(&mut s, 1, 0);
+    open_scripted(&mut s, 2, 0);
+    s.link.push([token(2, 2, 5), v(r#"{"event":"batch_end","op":"prefill","cursor":40}"#)]);
+    assert!(s.batch.schedule().unwrap());
+    assert!(s.batch.active[&2].ready);
+    let mut cursor = 0;
+    s.link.respond(move |cmd| {
+        let op = cmd.get("op").unwrap().as_str().unwrap();
+        let mut events = Vec::new();
+        for id in cmd.get("request_ids").and_then(Value::as_list).unwrap_or_default() {
+            let id = int_of(Some(id)).unwrap() as u64;
+            events.push(token(id, id, 6));
+        }
+        if op == "prefill" {
+            if !events.is_empty() {
+                events.push(v(r#"{"event":"batch_part","op":"verify_step"}"#));
+            }
+            cursor += 512;
+            events.push(v(&format!(r#"{{"event":"batch_end","op":"prefill","cursor":{cursor}}}"#)));
+        } else {
+            events.push(batch_end(op));
+        }
+        events
+    });
+    s
+}
+
+#[test]
+fn nano_short_decoder_yields_after_a_bounded_burst() {
+    let mut s = nano_side_request(300);
+    for _ in 0..2 {
+        let before = s.batch.active[&1].prefilled;
+        for _ in 0..32 {
+            assert!(s.batch.schedule().unwrap());
+            assert_eq!(s.batch.active[&1].prefilled, before);
+        }
+        assert!(s.batch.schedule().unwrap());
+        assert_eq!(s.batch.active[&1].prefilled, before + 512);
+    }
+    assert_eq!(s.batch.active[&2].count, 1 + 2 * 33);
+}
+
+#[test]
+fn nano_burst_expires_and_rechecks_the_live_set() {
+    let mut s = nano_side_request(300);
+    for tick in 0..=4 {
+        s.clock.set(tick as f64 * 0.2);
+        assert!(s.batch.schedule().unwrap());
+    }
+    assert_eq!(s.batch.active[&1].prefilled, 512);
+    s.batch.active[&2].job.cancel_job();
+    assert!(s.batch.cancelled().unwrap());
+    s.link.respond(|_| vec![v(r#"{"event":"batch_end","op":"prefill","cursor":4608}"#)]);
+    assert!(s.batch.schedule().unwrap());
+    let logs = s.sink.bodies("crucible_prefill");
+    let chunks: Vec<_> = logs.iter().map(|line| int_of(line.get("chunk_rows"))).collect();
+    assert_eq!(chunks, [Some(40), Some(512), Some(4096)]);
+}
+
+#[test]
+fn nano_burst_keeps_other_schedules_and_short_prefills() {
+    for case in ["long", "multiple", "blocked peer", "disabled", "other", "short prompt", "one grid", "exact"] {
+        let mut s = nano_side_request(if case == "long" { 4096 } else { 300 });
+        match case {
+            "multiple" | "blocked peer" => {
+                let mut other = live(job(r#"{"ids":[1],"max_tokens":4096,"spec":3}"#));
+                if case == "blocked peer" {
+                    let queue = &other.job.events;
+                    while queue.qsize() < queue.maxsize() - 8 {
+                        queue.put_nowait(token(3, 3, 7)).unwrap();
+                    }
+                }
+                other.generation = 3;
+                other.ready = true;
+                other.last_step = Some(0.0);
+                s.batch.active.insert(3, other);
+            }
+            "disabled" => s.batch.prefill_interleave = 0,
+            "other" => s.batch.shared.config_mut().model.arch = "qwen4_exp".into(),
+            "short prompt" => s.batch.active.get_mut(&1).unwrap().resumed_prompt_len = Some(1024),
+            "one grid" => s.batch.active.get_mut(&1).unwrap().resumed_prompt_len = Some(4096),
+            "exact" => {
+                s.batch.prefill_rows = Some(256);
+                s.batch.interleave_min_rows = 0;
+            }
+            _ => {}
+        }
+        assert!(s.batch.schedule().unwrap());
+        assert_eq!(s.link.ops().last().unwrap(), "prefill", "{case}");
+    }
+}
+
+#[test]
+fn nano_slow_steps_do_not_renew_the_burst() {
+    let mut s = nano_side_request(300);
+    for _ in 0..4 {
+        assert!(s.batch.schedule().unwrap());
+        s.clock.advance(0.28); // Longer than the normal 250 ms decode deadline.
+    }
+    assert_eq!(s.batch.active[&1].prefilled, 512);
+    assert_eq!(s.batch.active[&2].count, 5);
+}
+
+#[test]
+fn nano_burst_uses_the_resumed_budget_and_respects_backpressure() {
+    let mut s = nano_side_request(4096);
+    let entry = s.batch.active.get_mut(&2).unwrap();
+    entry.already_emitted = 4096 - 513;
+    entry.resumed_max_tokens = Some(513);
+    assert!(s.batch.schedule().unwrap());
+    assert_eq!(s.batch.active[&2].count, 2);
+    let queue = &s.batch.active[&2].job.events;
+    while queue.qsize() < queue.maxsize() - 2 {
+        queue.put_nowait(token(2, 2, 7)).unwrap();
+    }
+    assert!(s.batch.schedule().unwrap());
+    assert_eq!(s.batch.active[&2].count, 2);
+    assert_eq!(s.batch.active[&1].prefilled, 512);
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::test_runner::Config { cases: 48, failure_persistence: None, ..Default::default() })]
+    #[test]
+    fn nano_burst_bounds_hold_across_clock_advances(delays in proptest::collection::vec(0u16..400, 35..50)) {
+        let mut s = nano_side_request(300);
+        s.batch.active.get_mut(&1).unwrap().resumed_prompt_len = Some(32_768);
+        let mut start = None;
+        let mut steps = 0;
+        for delay in delays {
+            s.clock.advance(f64::from(delay) / 1000.0);
+            let now = s.clock.monotonic_now();
+            let before = s.batch.active[&1].prefilled;
+            assert!(s.batch.schedule().unwrap());
+            if s.batch.active[&1].prefilled > before {
+                steps = 0;
+                start = None;
+            } else {
+                steps += 1;
+                assert!(steps <= 32 && now < *start.get_or_insert(now) + 0.75);
+            }
+        }
+        assert!(s.batch.active[&1].prefilled > 0);
+    }
+}
+
+#[test]
+fn nano_burst_stops_when_a_step_pauses_the_prefiller() {
+    let mut s = nano_side_request(300);
+    s.link.respond(|_| {
+        vec![token(2, 2, 6), v(r#"{"event":"paused","request_id":1,"slot_generation":1}"#), batch_end("step")]
+    });
+    assert!(s.batch.schedule().unwrap());
+    assert!(!s.batch.active.contains_key(&1));
+    assert_eq!(s.batch.paused.front().unwrap().original_request_id, 1);
+    assert_eq!(s.batch.active[&2].count, 2);
+}
+
 #[test]
 fn nano_interleave_reserves_one_pass_per_chunk() {
     let mut s = scripted();
@@ -845,6 +1007,7 @@ fn test_engine_without_cursor_keeps_the_rate_after_a_restore() {
     chunk(&mut s, r#"{"event": "batch_end", "op": "prefill"}"#).expect("chunk");
     assert_eq!(s.batch.active[&1].prefilled, 100_000);
     assert_eq!(s.batch.prefill_rate, 1000.0);
+    assert!(s.sink.bodies("crucible_prefill")[0].get("chunk_rows").is_none());
 }
 
 #[test]
@@ -920,6 +1083,8 @@ fn test_partial_copy_counts_only_the_rows_that_ran() {
         .expect("chunk");
     assert_eq!(s.batch.active[&1].prefilled, 100_000);
     assert_eq!(last_rows(&s), Some(1_000));
+    let lines = s.sink.bodies("crucible_prefill");
+    assert_eq!(int_of(lines.last().unwrap().get("chunk_rows")), Some(1_000));
     assert!((s.batch.prefill_rate - (0.7 * 1000.0 + 0.3 * 10_000.0)).abs() < 1e-6);
 }
 
@@ -1662,6 +1827,9 @@ fn test_prefill_batch_command_updates_turns_and_requires_all_tokens() {
         assert_eq!(int_of(turn.get("chunk_count")), Some(1));
         assert!(turn.get("t_prefill_end").is_some_and(|v| !v.is_null()));
     }
+    let logs = s.sink.bodies("crucible_prefill");
+    assert_eq!(logs.len(), 2);
+    assert!(logs.iter().all(|line| int_of(line.get("chunk_rows")) == Some(384)));
     let mut s2 = backend_with(&[(1, 384, 100), (2, 384, 100)]);
     s2.batch.streams = 4;
     s2.batch.prefill_rows = Some(4096);

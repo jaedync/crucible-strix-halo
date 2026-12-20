@@ -88,6 +88,11 @@ struct SessionConfig {
 
 struct SessionInfo {
   int slots = 0, context = 0, pass_rows = 0, full_pass_rows = 0;
+
+  // Both the session and its protocol cursor must use the contention state before verification.
+  int PrefillChunkRows(bool contended) const {
+    return contended || !full_pass_rows ? pass_rows : full_pass_rows;
+  }
 };
 
 struct OpenRequest {

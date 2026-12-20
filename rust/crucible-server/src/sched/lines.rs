@@ -16,6 +16,7 @@ pub use crate::metrics::{
     finalize, load_fields, note_token, prefix_cache_line, prefill_line, request_line, restore_seconds_of, turn_line,
     Trace, TraceEntry, CHUNK_LIMIT, DECODE_LINE_SECONDS, MARKERS, STAGE_STATES, STAGE_WAIT_CAUSES, TRACE_LIMIT,
 };
+pub(crate) use crate::metrics_batch::prefill_line_with_rows;
 pub use crate::metrics_load::ENGINE_ID_DIGITS;
 
 /// metrics.py: LOG_ENGINE_TEXT (--log-engine-errors)
