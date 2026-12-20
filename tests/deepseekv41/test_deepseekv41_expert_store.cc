@@ -34,6 +34,12 @@ namespace {
 
 int g_fail_memcpy_call = 0;
 int g_memcpy_calls = 0;
+bool g_fail_host_malloc = false;
+bool g_fail_host_get_device_pointer = false;
+int g_host_register_calls = 0;
+int g_fail_host_register_from = -1;
+bool g_integrated = true;
+hipError_t g_last_error = hipSuccess;
 
 }  // namespace
 
@@ -49,8 +55,60 @@ hipError_t hipFree(void* ptr) {
   return hipSuccess;
 }
 
-hipError_t hipHostRegister(void*, size_t, unsigned int) { return hipSuccess; }
+hipError_t hipHostRegister(void*, size_t, unsigned int) {
+  const int call = g_host_register_calls++;
+  if (g_fail_host_register_from >= 0 && call >= g_fail_host_register_from) {
+    g_last_error = 1;
+    return 1;
+  }
+  return hipSuccess;
+}
 hipError_t hipHostUnregister(void*) { return hipSuccess; }
+
+hipError_t hipHostMalloc(void** ptr, size_t bytes, unsigned int) {
+  if (g_fail_host_malloc) {
+    g_last_error = 1;
+    return 1;
+  }
+  void* p = nullptr;
+  if (posix_memalign(&p, 4096, bytes ? bytes : 1) != 0) {
+    g_last_error = 1;
+    return 1;
+  }
+  *ptr = p;
+  return hipSuccess;
+}
+
+hipError_t hipHostFree(void* ptr) {
+  std::free(ptr);
+  return hipSuccess;
+}
+
+hipError_t hipGetDevice(int* device) {
+  *device = 0;
+  return hipSuccess;
+}
+
+hipError_t hipDeviceGetAttribute(int* value, int attribute, int) {
+  if (attribute != hipDeviceAttributeIntegrated) return 1;
+  *value = g_integrated ? 1 : 0;
+  return hipSuccess;
+}
+
+hipError_t hipHostGetDevicePointer(void** ptr, void* host_ptr, unsigned int) {
+  if (g_fail_host_get_device_pointer) {
+    g_last_error = 1;
+    return 1;
+  }
+  *ptr = host_ptr;
+  return hipSuccess;
+}
+
+hipError_t hipGetLastError(void) {
+  const hipError_t err = g_last_error;
+  g_last_error = hipSuccess;
+  return err;
+}
 
 hipError_t hipMemset(void* ptr, int value, size_t bytes) {
   std::memset(ptr, value, bytes);
@@ -113,10 +171,14 @@ struct TempDir {
   }
 };
 
+uint8_t PatternByte(size_t record, uint64_t pos) {
+  return static_cast<uint8_t>(((record + 1u) * 73u + pos * 29u + (pos >> 8) * 11u + (pos >> 16) * 5u) & 0xffu);
+}
+
 struct SidecarData {
   std::string header;
   std::vector<std::vector<std::string>> rows;
-  uint64_t bin_bytes = 0;
+  std::vector<uint8_t> bin;
 };
 
 struct ProjLayout {
@@ -160,17 +222,6 @@ RecLayout LayoutRecord(int hidden, int inter, int k) {
   return out;
 }
 
-std::string Sha256ZerosHex(uint64_t bytes) {
-  crucible::Sha256 hash;
-  std::vector<uint8_t> chunk(static_cast<size_t>(std::min<uint64_t>(bytes, 65536)), 0);
-  while (bytes > 0) {
-    const size_t take = static_cast<size_t>(std::min<uint64_t>(bytes, chunk.size()));
-    hash.Update(chunk.data(), take);
-    bytes -= take;
-  }
-  return hash.HexDigest();
-}
-
 SidecarData MakeSidecar(const fs::path& ckpt, int layers, int experts, int hidden, int inter,
                         const std::vector<int>& ks) {
   SidecarData d;
@@ -200,12 +251,16 @@ SidecarData MakeSidecar(const fs::path& ckpt, int layers, int experts, int hidde
         row.push_back(std::to_string(lp.out_off));
         row.push_back(std::to_string(lp.out_bytes));
       }
-      row.push_back(Sha256ZerosHex(rec.length));
+      std::vector<uint8_t> payload(static_cast<size_t>(rec.length));
+      for (size_t i = 0; i < payload.size(); ++i) payload[i] = PatternByte(idx, static_cast<uint64_t>(i));
+      crucible::Sha256 hash;
+      hash.Update(payload.data(), payload.size());
+      row.push_back(hash.HexDigest());
       d.rows.push_back(std::move(row));
+      d.bin.insert(d.bin.end(), payload.begin(), payload.end());
       offset += rec.length;
     }
   }
-  d.bin_bytes = offset;
   return d;
 }
 
@@ -235,9 +290,39 @@ void WriteSidecar(const fs::path& store, const SidecarData& d) {
   }
   {
     std::ofstream out(store / "experts.bin", std::ios::binary);
-    std::vector<char> zeros(static_cast<size_t>(d.bin_bytes), 0);
-    out.write(zeros.data(), static_cast<std::streamsize>(zeros.size()));
+    out.write(reinterpret_cast<const char*>(d.bin.data()), static_cast<std::streamsize>(d.bin.size()));
   }
+}
+
+void CheckResidentDescriptorPattern(const Dsv41ExpertStore& store, const SidecarData& data, int layer, int expert,
+                                    int experts) {
+  const size_t idx = static_cast<size_t>(layer) * static_cast<size_t>(experts) + static_cast<size_t>(expert);
+  const auto& row = data.rows[idx];
+  const auto col = [&](size_t c) { return std::stoull(row[c]); };
+  const Dsv41DeviceExpert& ex = store.DeviceTable(layer)[expert];
+  if (ex.w1.tiles == nullptr) {
+    CHECK(ex.w1.in_scale == nullptr && ex.w1.out_scale == nullptr);
+    CHECK(ex.w2.tiles == nullptr && ex.w3.tiles == nullptr);
+    return;
+  }
+  const auto check_span = [&](const void* p, size_t off_col, size_t bytes_col) {
+    const auto* b = static_cast<const uint8_t*>(p);
+    const uint64_t off = col(off_col);
+    const uint64_t bytes = col(bytes_col);
+    CHECK(b != nullptr && bytes > 0);
+    if (!b || bytes == 0) return;
+    CHECK(b[0] == PatternByte(idx, off));
+    CHECK(b[bytes - 1] == PatternByte(idx, off + bytes - 1));
+  };
+  check_span(ex.w1.tiles, 5, 6);
+  check_span(ex.w1.in_scale, 7, 8);
+  check_span(ex.w1.out_scale, 9, 10);
+  check_span(ex.w2.tiles, 12, 13);
+  check_span(ex.w2.in_scale, 14, 15);
+  check_span(ex.w2.out_scale, 16, 17);
+  check_span(ex.w3.tiles, 19, 20);
+  check_span(ex.w3.in_scale, 21, 22);
+  check_span(ex.w3.out_scale, 23, 24);
 }
 
 Dsv41ExpertStreamSettings Settings(const TempDir& dir, uint64_t cache_bytes) {
@@ -435,12 +520,21 @@ void TestEvictionCompactionAndRollback() {
     store.PrepareLayer(1, {4, 0, 1, 2, 5}, stream);
     store.PrepareLayer(1, {4, 0, 1, 2, 5}, stream);
     CHECK(store.DeviceTable() != nullptr);
+    // The integrated path compacts with host memmove; descriptor pointers must follow the moved
+    // records and still address each projection's exact payload bytes.
+    for (int layer = 0; layer < 2; ++layer) {
+      for (int expert = 0; expert < 6; ++expert) {
+        CheckResidentDescriptorPattern(store, data, layer, expert, 6);
+      }
+    }
   }
 
+  g_fail_host_malloc = true;
   {
     Dsv41ExpertStore store(settings, 2, 6, 128, 128);
     DriveCompactionSequence(store, stream);
     // Fail the second compaction move's H2D copy after one resident has already moved.
+    // Force the legacy device-arena fallback so compaction still runs through HIP copies.
     g_memcpy_calls = 0;
     g_fail_memcpy_call = 4;
     CHECK(ThrowsContaining([&] { store.PrepareLayer(1, {4, 0, 1, 2, 5}, stream); }, "HIP error"));
@@ -450,6 +544,7 @@ void TestEvictionCompactionAndRollback() {
     store.PrepareLayer(1, {4, 0, 1, 2}, stream);
     store.PrepareLayer(1, {4, 0, 1, 2, 5}, stream);
   }
+  g_fail_host_malloc = false;
 
   CHECK(hipStreamDestroy(stream) == hipSuccess);
 }
@@ -473,6 +568,104 @@ void TestPayloadDigestVerification() {
   CHECK(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking) == hipSuccess);
   const crucible::FatalScope fatal_scope(crucible::FatalMode::kThrow);
   CHECK(ThrowsContaining([&] { store.PrepareLayer(0, {0}, stream); }, "record digest mismatch"));
+  CHECK(hipStreamDestroy(stream) == hipSuccess);
+}
+
+void TestDeviceTableClearingAndFallbackArena() {
+  TempDir dir("device-table");
+  WriteCheckpoint(dir.path / "ckpt");
+  const auto data = MakeSidecar(dir.path / "ckpt", 2, 2, 128, 128, {1, 1, 1, 1});
+  WriteSidecar(dir.path / "sidecar", data);
+  const uint64_t record_len = std::stoull(data.rows[0][3]);
+  const auto settings = Settings(dir, 2ull * record_len);
+  hipStream_t stream = nullptr;
+  CHECK(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking) == hipSuccess);
+  const crucible::FatalScope fatal_scope(crucible::FatalMode::kThrow);
+  {
+    Dsv41ExpertStore store(settings, 2, 2, 128, 128);
+    CHECK(store.DeviceTable(0) != store.DeviceTable(1));
+    store.PrepareLayer(0, {0, 1}, stream);
+    CHECK(store.DeviceTable(0)[0].w1.tiles != nullptr);
+    CHECK(store.DeviceTable(1)[0].w1.tiles == nullptr);
+    // Loading layer 1 evicts layer 0 from the one-layer cache and clears its device slots.
+    store.PrepareLayer(1, {0, 1}, stream);
+    CHECK(store.DeviceTable(0)[0].w1.tiles == nullptr);
+    CHECK(store.DeviceTable(0)[0].w1.in_scale == nullptr);
+    CHECK(store.DeviceTable(1)[0].w1.tiles != nullptr);
+    store.PrepareLayer(0, {0}, stream);
+    CHECK(store.DeviceTable(0)[0].w1.tiles != nullptr);
+  }
+  // A discrete (non-integrated) device must skip the host-pinned arena and use the staged path.
+  g_integrated = false;
+  {
+    Dsv41ExpertStore store(settings, 2, 2, 128, 128);
+    store.PrepareLayer(0, {0}, stream);
+    CHECK(store.DeviceTable(0)[0].w1.tiles != nullptr);
+  }
+  g_integrated = true;
+
+  // Failed optional host-arena probes must consume their sticky HIP error before the fallback
+  // allocation/registration path or a later hipGetLastError() check would see a stale failure.
+  (void)hipGetLastError();
+  g_fail_host_malloc = true;
+  {
+    Dsv41ExpertStore store(settings, 2, 2, 128, 128);
+    CHECK(hipGetLastError() == hipSuccess);
+    store.PrepareLayer(0, {0}, stream);
+    CHECK(store.DeviceTable(0)[0].w1.tiles != nullptr);
+  }
+  g_fail_host_malloc = false;
+
+  (void)hipGetLastError();
+  g_fail_host_get_device_pointer = true;
+  g_host_register_calls = 0;
+  g_fail_host_register_from = 1;  // table staging succeeds; both optional staging registrations fail.
+  {
+    Dsv41ExpertStore store(settings, 2, 2, 128, 128);
+    CHECK(hipGetLastError() == hipSuccess);
+    store.PrepareLayer(0, {0}, stream);
+    CHECK(store.DeviceTable(0)[0].w1.tiles != nullptr);
+  }
+  g_fail_host_get_device_pointer = false;
+  g_fail_host_register_from = -1;
+  g_host_register_calls = 0;
+
+  CHECK(hipStreamDestroy(stream) == hipSuccess);
+}
+
+void TestWorkerPoolDigestFailure() {
+  TempDir dir("pool-digest");
+  WriteCheckpoint(dir.path / "ckpt");
+  const auto data = MakeSidecar(dir.path / "ckpt", 1, 4, 128, 128, {1, 1, 1, 1});
+  WriteSidecar(dir.path / "sidecar", data);
+  {
+    std::fstream bin(dir.path / "sidecar" / "experts.bin", std::ios::binary | std::ios::in | std::ios::out);
+    const uint64_t off = std::stoull(data.rows[2][2]);
+    char byte = 0;
+    bin.seekg(static_cast<std::streamoff>(off));
+    bin.read(&byte, 1);
+    byte ^= 0x5a;
+    bin.seekp(static_cast<std::streamoff>(off));
+    bin.write(&byte, 1);
+  }
+  const uint64_t record_len = std::stoull(data.rows[0][3]);
+  Dsv41ExpertStore store(Settings(dir, 4ull * record_len), 1, 4, 128, 128);
+  hipStream_t stream = nullptr;
+  CHECK(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking) == hipSuccess);
+  const crucible::FatalScope fatal_scope(crucible::FatalMode::kThrow);
+  // Four distinct misses exercise the parallel worker pool; one corrupted record must fail the
+  // whole pass and release every reserved arena block.
+  CHECK(ThrowsContaining([&] { store.PrepareLayer(0, {0, 1, 2, 3}, stream); },
+                         "record digest mismatch"));
+  bool recovered = true;
+  try {
+    store.PrepareLayer(0, {0, 3}, stream);
+  } catch (...) {
+    recovered = false;
+  }
+  CHECK(recovered);
+  CHECK(store.DeviceTable(0)[0].w1.tiles != nullptr);
+  CHECK(store.DeviceTable(0)[3].w1.tiles != nullptr);
   CHECK(hipStreamDestroy(stream) == hipSuccess);
 }
 
@@ -505,6 +698,8 @@ int main() {
   TestManifestValidationRejectsBadSidecars();
   TestEvictionCompactionAndRollback();
   TestPayloadDigestVerification();
+  TestDeviceTableClearingAndFallbackArena();
+  TestWorkerPoolDigestFailure();
   TestLayerWorkingSetAdmission();
   if (g_failures != 0) {
     std::fprintf(stderr, "%d expert_store test(s) failed\n", g_failures);
