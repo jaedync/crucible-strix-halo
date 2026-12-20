@@ -3,6 +3,7 @@
 // with O(1) turn checkpoints and tenant isolation, async SSD spill/reload, NVMe 73.0 C thermal guard,
 // strict FIFO admission, live LIFO pause, single-session ceiling, and kv-pool telemetry JSON.
 #include "../../engine/ffi/deepseekv41_backend.h"
+#include "../../engine/ffi/deepseekv41_decode_ckpt.h"
 #include "../../engine/ffi/deepseekv41_paged_kv.h"
 #include "../../engine/model/deepseekv41/kv_pool_layout.h"
 #include "../../engine/runtime/ablate_request.h"
@@ -1633,6 +1634,281 @@ static void TestM4_EngramTokenMapContentHash() {
   CHECK(t_a != t_default && t_b != t_default && t_a != t_b);
 }
 
+static void TestPeriodicDecodeCheckpointPolicyAndManager() {
+  // Pure predicate checks covering single-token crossing, multi-token spec crossing, gates, and non-crossings.
+  CHECK(ShouldCaptureDsv41PeriodicDecodeCheckpoint(511, 512, true, true, 512, 512));
+  CHECK(ShouldCaptureDsv41PeriodicDecodeCheckpoint(1023, 1024, true, true, 1024, 1024));
+  CHECK(ShouldCaptureDsv41PeriodicDecodeCheckpoint(510, 514, true, true, 514, 514));
+  CHECK(ShouldCaptureDsv41PeriodicDecodeCheckpoint(508, 512, true, true, 512, 512));
+  CHECK(ShouldCaptureDsv41PeriodicDecodeCheckpoint(1020, 1026, true, true, 1026, 1026));
+  // Routed thinking (can_canon == false) and cache disabled (can_cache == false) skip capture.
+  CHECK(!ShouldCaptureDsv41PeriodicDecodeCheckpoint(511, 512, true, false, 512, 512));
+  CHECK(!ShouldCaptureDsv41PeriodicDecodeCheckpoint(510, 514, true, false, 514, 514));
+  CHECK(!ShouldCaptureDsv41PeriodicDecodeCheckpoint(511, 512, false, true, 512, 512));
+  CHECK(!ShouldCaptureDsv41PeriodicDecodeCheckpoint(510, 514, false, false, 514, 514));
+  // Non-crossing steps skip capture.
+  CHECK(!ShouldCaptureDsv41PeriodicDecodeCheckpoint(510, 511, true, true, 511, 511));
+  CHECK(!ShouldCaptureDsv41PeriodicDecodeCheckpoint(512, 513, true, true, 513, 513));
+  CHECK(!ShouldCaptureDsv41PeriodicDecodeCheckpoint(508, 511, true, true, 511, 511));
+  CHECK(!ShouldCaptureDsv41PeriodicDecodeCheckpoint(512, 515, true, true, 515, 515));
+  CHECK(!ShouldCaptureDsv41PeriodicDecodeCheckpoint(0, 1, true, true, 1, 1));
+  CHECK(!ShouldCaptureDsv41PeriodicDecodeCheckpoint(511, 511, true, true, 511, 511));
+  // Synchronized pool/token counts required.
+  CHECK(!ShouldCaptureDsv41PeriodicDecodeCheckpoint(511, 512, true, true, 511, 512));
+  CHECK(!ShouldCaptureDsv41PeriodicDecodeCheckpoint(511, 512, true, true, 512, 511));
+  CHECK(!ShouldCaptureDsv41PeriodicDecodeCheckpoint(-1, 512, true, true, 512, 512));
+
+  const auto tiny = MakeTinyConfig();
+
+  // (a) + (e) Single-token decode: 510->511 skips, 511->512 captures on-grid checkpoint, 512->513 skips.
+  {
+    FakePagedStorage storage(tiny, false, 16, 1, 2, 4);
+    Dsv41PagedKvManager mgr(tiny, storage, Opts(16, 1, 1, 2));
+    mgr.SetHostPressureOverrideForTest(crucible::nemochonk::HostPressureSample{100ULL << 30, 0.1, true});
+
+    std::vector<int> history = Seq(510, 91);
+    auto r1 = mgr.OpenSequence(0, 1, 1, kLocalTenant, "", history, kNoImages, false, "auto", true);
+    CHECK(r1.admitted);
+    mgr.MarkWrittenTokens(1, history.size());
+    mgr.CanonicalizeCompletedBlocks(0, 1, history.size() / kKvPageTokens);
+    CHECK(mgr.CheckpointStoreSizeForTest() == 0u);
+    CHECK(mgr.OffGridCheckpointCountForTest() == 0u);
+
+    // 510 -> 511: does not cross 512.
+    const int tok511 = 777;
+    history.push_back(tok511);
+    CHECK(mgr.CommitDecodeTokens(0, 1, std::span<const int>(&tok511, 1), true, false, [](uint64_t) {}) ==
+          Dsv41PagedKvManager::CommitOutcome::Ok);
+    CHECK(!MaybeCaptureDsv41PeriodicDecodeCheckpoint(mgr, 0, 1, r1.effective_tenant, history, kNoImages,
+                                                     Coherent(history.size()), /*committed_count=*/1,
+                                                     /*can_cache=*/true, /*can_canon=*/true));
+    CHECK(mgr.CheckpointStoreSizeForTest() == 0u);
+    CHECK(mgr.OffGridCheckpointCountForTest() == 0u);
+
+    // 511 -> 512: crosses 512 on a 64-token grid boundary -> on-grid checkpoint captured.
+    std::memset(storage.slot_ckpt[0].data(), 0x5A, storage.geom.checkpoint_bytes);
+    const int tok512 = 778;
+    history.push_back(tok512);
+    CHECK(mgr.CommitDecodeTokens(0, 1, std::span<const int>(&tok512, 1), true, false, [](uint64_t) {}) ==
+          Dsv41PagedKvManager::CommitOutcome::Ok);
+    CHECK(MaybeCaptureDsv41PeriodicDecodeCheckpoint(mgr, 0, 1, r1.effective_tenant, history, kNoImages,
+                                                    Coherent(history.size()), /*committed_count=*/1,
+                                                    /*can_cache=*/true, /*can_canon=*/true));
+    CHECK(mgr.CheckpointStoreSizeForTest() == 1u);
+    CHECK(mgr.OffGridCheckpointCountForTest() == 0u);
+
+    // 512 -> 513: does not cross 512 -> no second checkpoint.
+    const int tok513 = 779;
+    history.push_back(tok513);
+    CHECK(mgr.CommitDecodeTokens(0, 1, std::span<const int>(&tok513, 1), true, false, [](uint64_t) {}) ==
+          Dsv41PagedKvManager::CommitOutcome::Ok);
+    CHECK(!MaybeCaptureDsv41PeriodicDecodeCheckpoint(mgr, 0, 1, r1.effective_tenant, history, kNoImages,
+                                                     Coherent(history.size()), /*committed_count=*/1,
+                                                     /*can_cache=*/true, /*can_canon=*/true));
+    CHECK(mgr.CheckpointStoreSizeForTest() == 1u);
+    CHECK(mgr.OffGridCheckpointCountForTest() == 0u);
+
+    // Release without end-of-turn capture: follow-up request still hits the periodic 512-token checkpoint.
+    mgr.ReleaseSequence(0, 1, /*keep_in_cache=*/true);
+    std::memset(storage.slot_ckpt[1].data(), 0x00, storage.geom.checkpoint_bytes);
+    auto probe = history;
+    probe.push_back(780);
+    auto r2 = mgr.OpenSequence(1, 2, 2, kLocalTenant, "", probe, kNoImages, false, "auto", true);
+    CHECK(r2.admitted);
+    CHECK(r2.matched_tokens == 512u);
+    CHECK(storage.slot_ckpt[1][0] == 0x5A);
+    mgr.ReleaseSequence(1, 2, false);
+  }
+
+  // (b) Multi-token speculative commit crossing 512 (510 -> 514): captures off-grid checkpoint safely and restores it.
+  {
+    FakePagedStorage storage(tiny, false, 16, 1, 2, 4);
+    Dsv41PagedKvManager mgr(tiny, storage, Opts(16, 1, 1, 2));
+    mgr.SetHostPressureOverrideForTest(crucible::nemochonk::HostPressureSample{100ULL << 30, 0.1, true});
+
+    std::vector<int> history = Seq(510, 92);
+    auto r1 = mgr.OpenSequence(0, 1, 1, kLocalTenant, "", history, kNoImages, false, "auto", true);
+    CHECK(r1.admitted);
+    mgr.MarkWrittenTokens(1, history.size());
+    mgr.CanonicalizeCompletedBlocks(0, 1, history.size() / kKvPageTokens);
+
+    const std::vector<int> spec_toks = {801, 802, 803, 804};
+    history.insert(history.end(), spec_toks.begin(), spec_toks.end());
+    std::memset(storage.slot_ckpt[0].data(), 0x7C, storage.geom.checkpoint_bytes);
+    std::memset(storage.overflow_pages[0].data(), 0x3E, storage.geom.page_payload_bytes);
+    CHECK(mgr.CommitDecodeTokens(0, 1, spec_toks, true, false, [](uint64_t) {}) ==
+          Dsv41PagedKvManager::CommitOutcome::Ok);
+    CHECK(MaybeCaptureDsv41PeriodicDecodeCheckpoint(mgr, 0, 1, r1.effective_tenant, history, kNoImages,
+                                                    Coherent(history.size()), static_cast<int>(spec_toks.size()),
+                                                    /*can_cache=*/true, /*can_canon=*/true));
+    CHECK(mgr.CheckpointStoreSizeForTest() == 0u);
+    CHECK(mgr.OffGridCheckpointCountForTest() == 1u);
+
+    // Release without end-of-turn capture: follow-up request hits all 514 tokens and restores turn ckpt + partial tail.
+    mgr.ReleaseSequence(0, 1, /*keep_in_cache=*/true);
+    std::memset(storage.slot_ckpt[1].data(), 0x00, storage.geom.checkpoint_bytes);
+    auto probe = history;
+    probe.push_back(805);
+    auto r2 = mgr.OpenSequence(1, 2, 2, kLocalTenant, "", probe, kNoImages, false, "auto", true);
+    CHECK(r2.admitted);
+    CHECK(r2.matched_tokens == 514u);
+    CHECK(storage.slot_ckpt[1][0] == 0x7C);
+    const auto pages = Pages(mgr, 2);
+    CHECK(pages.size() >= 9u);
+    CHECK(storage.PageBuf(pages[8])[0] == 0x3E);
+    mgr.ReleaseSequence(1, 2, false);
+  }
+
+  // (b2) M1 + L1/L2: Multi-token speculative crossing (510 -> 514) with MTP enabled:
+  // rejects incoherent mtp_window_valid && mtp_pos != pos, rejects committed_count > new_pos,
+  // captures coherent MTP off-grid checkpoint, restores matched_mtp_valid == true on need_mtp=true,
+  // and honors refresh=true forwarding.
+  {
+    FakePagedStorage storage(tiny, /*mtp=*/true, 16, 1, 2, 4);
+    Dsv41PagedKvManager mgr(tiny, storage, Opts(16, 1, 1, 2, /*mtp=*/true));
+    mgr.SetHostPressureOverrideForTest(crucible::nemochonk::HostPressureSample{100ULL << 30, 0.1, true});
+
+    std::vector<int> history = Seq(510, 95);
+    auto r1 = mgr.OpenSequence(0, 1, 1, kLocalTenant, "", history, kNoImages, /*need_mtp=*/true, "auto", true);
+    CHECK(r1.admitted);
+    mgr.MarkWrittenTokens(1, history.size());
+    mgr.CanonicalizeCompletedBlocks(0, 1, history.size() / kKvPageTokens);
+
+    const std::vector<int> spec_toks = {851, 852, 853, 854};
+    history.insert(history.end(), spec_toks.begin(), spec_toks.end());
+    std::memset(storage.slot_ckpt[0].data(), 0x6B, storage.geom.checkpoint_bytes);
+    std::memset(storage.overflow_pages[0].data(), 0x2D, storage.geom.page_payload_bytes);
+    CHECK(mgr.CommitDecodeTokens(0, 1, spec_toks, true, false, [](uint64_t) {}) ==
+          Dsv41PagedKvManager::CommitOutcome::Ok);
+
+    // L2 guard: committed_count > new_pos rejected before subtraction.
+    CHECK(!MaybeCaptureDsv41PeriodicDecodeCheckpoint(mgr, 0, 1, r1.effective_tenant, history, kNoImages,
+                                                     Coherent(history.size(), /*mtp=*/true),
+                                                     /*committed_count=*/int(history.size()) + 1,
+                                                     /*can_cache=*/true, /*can_canon=*/true));
+    // M1: incoherent MTP state (mtp_window_valid && mtp_pos != pos) must be rejected.
+    Dsv41CheckpointState bad_mtp = Coherent(history.size(), /*mtp=*/true);
+    bad_mtp.mtp_pos = int(history.size()) - 1;
+    CHECK(!MaybeCaptureDsv41PeriodicDecodeCheckpoint(mgr, 0, 1, r1.effective_tenant, history, kNoImages, bad_mtp,
+                                                     static_cast<int>(spec_toks.size()), /*can_cache=*/true,
+                                                     /*can_canon=*/true));
+    CHECK(mgr.CheckpointStoreSizeForTest() == 0u);
+    CHECK(mgr.OffGridCheckpointCountForTest() == 0u);
+
+    // Coherent MTP state captures off-grid checkpoint at 514 with valid MTP flag.
+    CHECK(MaybeCaptureDsv41PeriodicDecodeCheckpoint(mgr, 0, 1, r1.effective_tenant, history, kNoImages,
+                                                    Coherent(history.size(), /*mtp=*/true),
+                                                    static_cast<int>(spec_toks.size()), /*can_cache=*/true,
+                                                    /*can_canon=*/true, /*refresh=*/false));
+    CHECK(mgr.OffGridCheckpointCountForTest() == 1u);
+
+    // L1: refresh=true overwrites the existing off-grid checkpoint payload with updated bytes.
+    std::memset(storage.slot_ckpt[0].data(), 0x9E, storage.geom.checkpoint_bytes);
+    CHECK(MaybeCaptureDsv41PeriodicDecodeCheckpoint(mgr, 0, 1, r1.effective_tenant, history, kNoImages,
+                                                    Coherent(history.size(), /*mtp=*/true),
+                                                    static_cast<int>(spec_toks.size()), /*can_cache=*/true,
+                                                    /*can_canon=*/true, /*refresh=*/true));
+    CHECK(mgr.OffGridCheckpointCountForTest() == 1u);
+
+    mgr.ReleaseSequence(0, 1, /*keep_in_cache=*/true);
+    std::memset(storage.slot_ckpt[1].data(), 0x00, storage.geom.checkpoint_bytes);
+    auto probe = history;
+    probe.push_back(855);
+    auto r2 = mgr.OpenSequence(1, 2, 2, kLocalTenant, "", probe, kNoImages, /*need_mtp=*/true, "auto", true);
+    CHECK(r2.admitted);
+    CHECK(r2.matched_tokens == 514u);
+    CHECK(r2.matched_mtp_valid);
+    CHECK(storage.slot_ckpt[1][0] == 0x9E);
+    const auto pages = Pages(mgr, 2);
+    CHECK(pages.size() >= 9u);
+    CHECK(storage.PageBuf(pages[8])[0] == 0x2D);
+    mgr.ReleaseSequence(1, 2, false);
+  }
+
+  // (c) Routed thinking (can_canon == false, H1): skips periodic checkpoint on both single-token and spec commits.
+  {
+    FakePagedStorage storage(tiny, false, 16, 1, 2, 4);
+    Dsv41PagedKvManager mgr(tiny, storage, Opts(16, 1, 1, 2));
+    mgr.SetHostPressureOverrideForTest(crucible::nemochonk::HostPressureSample{100ULL << 30, 0.1, true});
+
+    std::vector<int> history = Seq(511, 93);
+    auto r1 = mgr.OpenSequence(0, 1, 1, kLocalTenant, "", history, kNoImages, false, "auto", true);
+    CHECK(r1.admitted);
+    mgr.MarkWrittenTokens(1, history.size());
+    mgr.CanonicalizeCompletedBlocks(0, 1, history.size() / kKvPageTokens);
+
+    const bool can_canon = Dsv41CanCanonicalizeDecode("auto", /*think_moe_top_k=*/4);
+    CHECK(!can_canon);
+    const int tok512 = 811;
+    history.push_back(tok512);
+    CHECK(mgr.CommitDecodeTokens(0, 1, std::span<const int>(&tok512, 1), can_canon, false, [](uint64_t) {}) ==
+          Dsv41PagedKvManager::CommitOutcome::Ok);
+    Dsv41CheckpointState routed_st = Coherent(history.size());
+    routed_st.think_moe_top_k = 4;
+    CHECK(!MaybeCaptureDsv41PeriodicDecodeCheckpoint(mgr, 0, 1, r1.effective_tenant, history, kNoImages, routed_st,
+                                                     /*committed_count=*/1, /*can_cache=*/true, can_canon));
+    // Defense in depth: even with can_canon forced true, Dsv41CheckpointCoherent rejects think_moe_top_k != 0.
+    CHECK(!MaybeCaptureDsv41PeriodicDecodeCheckpoint(mgr, 0, 1, r1.effective_tenant, history, kNoImages, routed_st,
+                                                     /*committed_count=*/1, /*can_cache=*/true, /*can_canon=*/true));
+    CHECK(mgr.CheckpointStoreSizeForTest() == 0u);
+    CHECK(mgr.OffGridCheckpointCountForTest() == 0u);
+    mgr.ReleaseSequence(0, 1, false);
+  }
+
+  // (d) can_cache == false (cache_control == "bypass" or poisoned): skips periodic checkpoint.
+  {
+    FakePagedStorage storage(tiny, false, 16, 1, 2, 4);
+    Dsv41PagedKvManager mgr(tiny, storage, Opts(16, 1, 1, 2));
+    mgr.SetHostPressureOverrideForTest(crucible::nemochonk::HostPressureSample{100ULL << 30, 0.1, true});
+
+    std::vector<int> history = Seq(511, 94);
+    auto r1 = mgr.OpenSequence(0, 1, 1, kLocalTenant, "", history, kNoImages, false, "bypass", true);
+    CHECK(r1.admitted);
+    mgr.MarkWrittenTokens(1, history.size());
+
+    const int tok512 = 821;
+    history.push_back(tok512);
+    const bool can_canon = Dsv41CanCanonicalizeDecode("bypass", 0);
+    CHECK(!can_canon);
+    CHECK(mgr.CommitDecodeTokens(0, 1, std::span<const int>(&tok512, 1), can_canon, false, [](uint64_t) {}) ==
+          Dsv41PagedKvManager::CommitOutcome::Ok);
+    CHECK(!MaybeCaptureDsv41PeriodicDecodeCheckpoint(mgr, 0, 1, r1.effective_tenant, history, kNoImages,
+                                                     Coherent(history.size()), /*committed_count=*/1,
+                                                     /*can_cache=*/false, can_canon));
+    // Also verify can_cache == false alone blocks capture even when can_canon == true.
+    CHECK(!MaybeCaptureDsv41PeriodicDecodeCheckpoint(mgr, 0, 1, r1.effective_tenant, history, kNoImages,
+                                                     Coherent(history.size()), /*committed_count=*/1,
+                                                     /*can_cache=*/false, /*can_canon=*/true));
+    CHECK(mgr.CheckpointStoreSizeForTest() == 0u);
+    CHECK(mgr.OffGridCheckpointCountForTest() == 0u);
+    mgr.ReleaseSequence(0, 1, false);
+  }
+
+  // Property sweep across varied speculative step sizes (1..8): fires once per 512-token crossing and never when gated.
+  for (uint32_t seed = 1; seed <= 8; ++seed) {
+    uint32_t rng = seed * 2654435761u;
+    int pos = 1;
+    int triggers = 0;
+    int last_bucket = 0;
+    while (pos < 2200) {
+      rng = rng * 1664525u + 1013904223u;
+      const int step = int(rng % 8u) + 1;
+      const int next = pos + step;
+      const bool fire = ShouldCaptureDsv41PeriodicDecodeCheckpoint(pos, next, true, true, size_t(next), size_t(next));
+      const int bucket = next / kDsv41PeriodicDecodeCheckpointTokens;
+      CHECK(fire == (bucket > last_bucket));
+      CHECK(!ShouldCaptureDsv41PeriodicDecodeCheckpoint(pos, next, true, false, size_t(next), size_t(next)));
+      CHECK(!ShouldCaptureDsv41PeriodicDecodeCheckpoint(pos, next, false, true, size_t(next), size_t(next)));
+      if (fire) {
+        ++triggers;
+        last_bucket = bucket;
+      }
+      pos = next;
+    }
+    CHECK(triggers == pos / kDsv41PeriodicDecodeCheckpointTokens);
+  }
+}
+
 int main() {
   TestExactFlashByteMath();
   TestTinyGeometryAndValidation();
@@ -1659,6 +1935,7 @@ int main() {
   TestM4_EngramTokenMapContentHash();
   TestL2_OverflowSegmentBounds();
   TestL3_ShrinkTailPreservesProtectedFlag();
+  TestPeriodicDecodeCheckpointPolicyAndManager();
   if (g_failures) {
     std::fprintf(stderr, "deepseekv41_unified_kv_test: %d failures\n", g_failures);
     return 1;
