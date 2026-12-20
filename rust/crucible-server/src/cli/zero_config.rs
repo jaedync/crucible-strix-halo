@@ -447,7 +447,6 @@ fn check_family_uma_fit(
     parsed: &options::Args,
     run: memory_fit::GlmRun,
     inject_ctx: bool,
-    check_qwen_text: bool,
     kv_delta: i64,
 ) -> FitCheck {
     if fp.is_deepseekv41 {
@@ -577,7 +576,8 @@ fn check_family_uma_fit(
         return FitCheck::Ok;
     }
     if fp.is_inkling2
-        && (flags.has_streams
+        && (moe.dflash
+            || flags.has_streams
             || flags.has_ctx
             || flags.has_cache_mib
             || flags.has_host_reserve
@@ -592,7 +592,6 @@ fn check_family_uma_fit(
             let eff_short_ctx = flags.explicit_short_ctx.unwrap_or(rec.short_ctx);
             let eff_cache = flags.explicit_cache_mib.unwrap_or(rec.conversation_cache_mib);
             let eff_reserve_mib = flags.explicit_uma_reserve_mib.unwrap_or(rec.host_reserve_mib);
-            let reserve_bytes = (eff_reserve_mib.max(0) as u64).saturating_mul(1u64 << 20);
             if eff_ctx > cfg.max_position_embeddings {
                 return FitCheck::HardError(format!(
                     "Inkling 2 requested --ctx {eff_ctx} exceeds model_max_length {}",
@@ -611,30 +610,12 @@ fn check_family_uma_fit(
             }
             if fp.weights_bytes > 0 {
                 let full_streams = eff_streams - eff_short_streams;
-                let dflash_bytes: u64 = if let Some(dir) = parsed.str("dflash") {
-                    let st_bytes = std::fs::metadata(Path::new(&dir).join("model.safetensors"))
-                        .map(|m| m.len())
-                        .unwrap_or(1_000_000_000);
-                    st_bytes
-                        .saturating_add(160 * (1u64 << 20))
-                        .saturating_add((eff_streams.max(1) as u64).saturating_mul(40 * (1u64 << 20)))
-                } else {
-                    0
+                let layout = uma_fit::UmaDefaults {
+                    class: host.class, streams: eff_streams, ctx: eff_ctx,
+                    short_streams: eff_short_streams, short_ctx: eff_short_ctx,
+                    conversation_cache_mib: eff_cache, host_reserve_mib: eff_reserve_mib,
                 };
-                if let Err(need) = memory_fit::inkling2_layout_fits_uma(
-                    budget,
-                    fp.weights_bytes.saturating_add(dflash_bytes),
-                    reserve_bytes
-                        .saturating_add(fp.head_screen_bytes)
-                        .saturating_add(moe.inkling_workspace(eff_streams, run.exact)),
-                    cfg,
-                    full_streams,
-                    eff_ctx,
-                    eff_short_streams,
-                    eff_short_ctx,
-                    eff_cache,
-                    cfg.has_mtp,
-                ) {
+                if let Err(need) = layout.inkling_fit(budget, fp, cfg, *moe, run.exact) {
                     return FitCheck::HardError(format!(
                         "Inkling 2 UMA memory fit refused: {full_streams} full x {eff_ctx} ctx + \
                          {eff_short_streams} short x {eff_short_ctx} ctx + {eff_cache} MiB cache + \
@@ -649,7 +630,7 @@ fn check_family_uma_fit(
         }
         return FitCheck::Ok;
     }
-    if (run.vision || check_qwen_text) && fp.weights_bytes > 0 {
+    if fp.weights_bytes > 0 {
         if let (Some(need), Some(budget)) = (qsa, uma_fit::effective_budget_bytes(host)) {
             if need.total() > budget {
                 let mode = if run.vision { "layout with vision" } else { "text-only layout" };
@@ -956,10 +937,11 @@ pub fn prepare_serve_full(
         flags.has_short_ctx = flags.explicit_short_ctx.is_some();
         flags.has_short_streams = flags.explicit_short_streams.is_some();
         let dtype = parsed.str("kv_cache_dtype");
+        flags.has_dflash = parsed.str("dflash").is_some();
         let moe_base = super::moe_fit::MoeFit::resolve(
             parsed.int("moe_top_k"),
             parsed.int("prefill"),
-            parsed.str("dflash").is_some(),
+            flags.has_dflash,
         );
         let has_vision = formats::has_runnable_vision_tower(&ckpt);
         let initial_vision = match vision_mode {
@@ -1030,7 +1012,7 @@ pub fn prepare_serve_full(
                     ple_host_active,
                     vision: try_vision,
                 }.budget(&ckpt, &fp, storage, moe);
-                if ple_host_active && fp.ple_bytes > 0 && !flags.has_dflash {
+                if ple_host_active && fp.ple_bytes > 0 {
                     ple_margin_note = apply_ple_margin(host, &flags, explicit_margin, &mut rec, &mut need);
                 }
                 need
@@ -1079,7 +1061,7 @@ pub fn prepare_serve_full(
             let degrade_this = can_degrade && try_vision;
             match check_family_uma_fit(
                 host, &fp, qsa, &moe, &mut rec, &flags, &parsed, run, inject_ctx,
-                idx_try > 0 || kv_min_segments != 0, kv_delta,
+                kv_delta,
             ) {
                 FitCheck::Ok => {
                     resolved = Some((fp, rec, idx_try > 0, inject_short, ple_margin_note));
@@ -1123,7 +1105,7 @@ pub fn prepare_serve_full(
                 injected.push(rec.short_ctx.to_string());
                 applied.push(format!("--short-streams {} --short-ctx {}", rec.short_streams, rec.short_ctx));
             }
-            if !flags.has_cache_mib && !flags.has_dflash {
+            if !flags.has_cache_mib {
                 injected.push("--conversation-cache-mib".into());
                 injected.push(chosen_cache_mib.to_string());
                 applied.push(format!("--conversation-cache-mib {chosen_cache_mib}"));
@@ -1134,7 +1116,6 @@ pub fn prepare_serve_full(
                 }
             } else if flags.has_cache_mib
                 && !flags.has_host_reserve
-                && !flags.has_dflash
                 && (fp.is_deepseekv41
                     || (flags.explicit_cache_mib.is_some_and(|c| c > 0)
                         && ple_host_active
@@ -2096,6 +2077,7 @@ mod tests {
         let host = HostMemory {
             mem_total_kb: Some(budget / 1024),
             mem_available_kb: None,
+            hard_cap_kb: None,
             kfd_gfx: vec![],
             class: MemoryClass::Full128G,
         };
@@ -2120,6 +2102,7 @@ mod tests {
         let host = HostMemory {
             mem_total_kb: Some(122 * 1024 * 1024),
             mem_available_kb: None,
+            hard_cap_kb: None,
             kfd_gfx: vec![],
             class: MemoryClass::Full128G,
         };
@@ -2149,6 +2132,7 @@ mod tests {
         let host = HostMemory {
             mem_total_kb: Some(94 * 1024 * 1024),
             mem_available_kb: Some(76 * 1024 * 1024),
+            hard_cap_kb: None,
             kfd_gfx: vec!["gfx1151".into()],
             class: MemoryClass::Mid96G,
         };
@@ -2177,6 +2161,7 @@ mod tests {
         let host_128 = HostMemory {
             mem_total_kb: Some(125 * 1024 * 1024),
             mem_available_kb: Some(120 * 1024 * 1024),
+            hard_cap_kb: None,
             kfd_gfx: vec!["gfx1151".into()],
             class: MemoryClass::Full128G,
         };
@@ -2191,6 +2176,7 @@ mod tests {
         let host_small = HostMemory {
             mem_total_kb: Some(64 * 1024 * 1024),
             mem_available_kb: Some(60 * 1024 * 1024),
+            hard_cap_kb: None,
             kfd_gfx: vec![],
             class: MemoryClass::Small,
         };
@@ -2253,6 +2239,7 @@ mod tests {
         std::fs::write(dir.join("vision_k6.safetensors"), [0; 4096]).unwrap();
         let host = HostMemory {
             mem_total_kb: Some(128 << 20), mem_available_kb: Some(64 << 20),
+            hard_cap_kb: None,
             kfd_gfx: vec![], class: MemoryClass::Full128G,
         };
         let argv = ["crucible", "--offline", "--no-state-dir", dir.to_str().unwrap(), "--streams", "3",
@@ -2299,6 +2286,7 @@ mod tests {
         let host = HostMemory {
             mem_total_kb: Some(94 * 1024 * 1024),
             mem_available_kb: None,
+            hard_cap_kb: None,
             kfd_gfx: vec![],
             class: MemoryClass::Mid96G,
         };
@@ -2354,6 +2342,7 @@ mod tests {
         let host_96 = HostMemory {
             mem_total_kb: Some(94 * 1024 * 1024),
             mem_available_kb: Some(90 * 1024 * 1024),
+            hard_cap_kb: None,
             kfd_gfx: vec!["gfx1151".into()],
             class: MemoryClass::Mid96G,
         };
@@ -2419,6 +2408,7 @@ mod tests {
         let host_128 = HostMemory {
             mem_total_kb: Some(125 * 1024 * 1024),
             mem_available_kb: Some(120 * 1024 * 1024),
+            hard_cap_kb: None,
             kfd_gfx: vec!["gfx1151".into()],
             class: MemoryClass::Full128G,
         };
@@ -2532,6 +2522,7 @@ mod tests {
         let host_128 = HostMemory {
             mem_total_kb: Some(125 * 1024 * 1024),
             mem_available_kb: Some(120 * 1024 * 1024),
+            hard_cap_kb: None,
             kfd_gfx: vec!["gfx1151".into()],
             class: MemoryClass::Full128G,
         };
@@ -2606,6 +2597,7 @@ mod tests {
         let host_128 = HostMemory {
             mem_total_kb: Some(125 * 1024 * 1024),
             mem_available_kb: Some(120 * 1024 * 1024),
+            hard_cap_kb: None,
             kfd_gfx: vec!["gfx1151".into()],
             class: MemoryClass::Full128G,
         };
@@ -2636,6 +2628,7 @@ mod tests {
         let tight_host = HostMemory {
             mem_total_kb: Some((text_need + (64 << 20)) / 1024),
             mem_available_kb: Some((text_need + (64 << 20)) / 1024),
+            hard_cap_kb: None,
             kfd_gfx: vec![],
             class: MemoryClass::Small,
         };
@@ -2784,6 +2777,7 @@ mod tests {
         let impossible_host = HostMemory {
             mem_total_kb: Some(16 * 1024 * 1024),
             mem_available_kb: Some(16 * 1024 * 1024),
+            hard_cap_kb: None,
             kfd_gfx: vec![],
             class: MemoryClass::Small,
         };
@@ -2839,6 +2833,7 @@ mod tests {
         let mid_dense_host = HostMemory {
             mem_total_kb: Some((need_d_32k + (512 << 20)) / 1024),
             mem_available_kb: Some((need_d_32k + (512 << 20)) / 1024),
+            hard_cap_kb: None,
             kfd_gfx: vec![],
             class: MemoryClass::Small,
         };

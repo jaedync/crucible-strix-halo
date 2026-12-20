@@ -308,6 +308,7 @@ fn hy4_start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Family, Ear
         // Direct crucible-server starts bypass zero_config. Check the final options and current free memory too.
         let meminfo = std::fs::read_to_string("/proc/meminfo").map_err(|e| m.error(&format!("/proc/meminfo: {e}")))?;
         let host = super::nemochonk::host_from_meminfo(&meminfo).map_err(|msg| m.error(&msg))?;
+        let host = super::uma_fit::cap_host(host, Path::new("/proc"), Path::new("/sys"));
         let layout = super::nemochonk::preflight(&ckpt, args, &host).map_err(|msg| m.error(&msg))?;
         if layout.vision_degraded {
             m.say(formats::VISION_DEGRADED_NOTE);
@@ -2432,6 +2433,7 @@ mod tests {
         let host = HostMemory {
             mem_total_kb: Some(512 << 20),
             mem_available_kb: Some(512 << 20),
+            hard_cap_kb: None,
             kfd_gfx: vec!["gfx1151".into()],
             class: MemoryClass::Full128G,
         };
@@ -2482,6 +2484,7 @@ mod tests {
         let host = HostMemory {
             mem_total_kb: Some((110u64 << 30) / 1024),
             mem_available_kb: Some((110u64 << 30) / 1024),
+            hard_cap_kb: None,
             kfd_gfx: vec!["gfx1151".into()],
             class: MemoryClass::Full128G,
         };
@@ -2502,6 +2505,7 @@ mod tests {
         let host = HostMemory {
             mem_total_kb: Some((512u64 << 30) / 1024),
             mem_available_kb: Some((512u64 << 30) / 1024),
+            hard_cap_kb: None,
             kfd_gfx: vec!["gfx1151".into()],
             class: MemoryClass::Full128G,
         };
@@ -2624,6 +2628,160 @@ mod tests {
         }
     }
 
+    fn qsa_checkpoint(tag: &str, model: &str, weights_gib: u64) -> Scratch {
+        let dir = Scratch::new(tag);
+        let config = format!(r#"{{"model_type":"{model}","hidden_size":2048}}"#);
+        std::fs::write(dir.0.join("config.json"), config).unwrap();
+        let index = format!(r#"{{"metadata":{{"total_size":{}}}}}"#, weights_gib << 30);
+        std::fs::write(dir.0.join("model.safetensors.index.json"), index).unwrap();
+        std::fs::File::create(dir.0.join("ngram_embedding.safetensors")).unwrap().set_len(10 << 30).unwrap();
+        std::fs::write(dir.0.join("vision_k6.safetensors"), [0; 4096]).unwrap();
+        dir
+    }
+
+    fn replay_qsa(dir: &Path, host: &super::super::uma_fit::HostMemory, extra: &[&str]) -> Result<(), String> {
+        let mut argv = ["crucible", "--offline", "--no-state-dir", dir.to_str().unwrap()].map(String::from).to_vec();
+        argv.extend(extra.iter().map(|s| s.to_string()));
+        let prepared = super::super::zero_config::prepare_serve_with(
+            &argv, Some("1"), host, &Default::default(), &Default::default(),
+        )?;
+        let mut spy = SpyStartup::new(prepared.argv).with_env("CRUCIBLE_PLE_HOST", "1").with_host_memory(host.clone());
+        assert_eq!(main(&mut spy), Flow::Return(0), "{:?}: {}", spy.argv, spy.stderr);
+        Ok(())
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn qsa_replay_admitted_layouts_across_host_and_device_limits(
+            flash: bool, weights in 16u64..=92, total in 88u64..=128, free in 20u64..=128,
+            cap in proptest::option::of(20u64..=128), vision: bool, streams in 1..=16i64,
+            ctx in 4096..=262_144i64, reserve in 1..=20i64, floor in 0..=32u64,
+        ) {
+            use super::super::uma_fit::{classify_mem_kb, HostMemory};
+            let model = if flash { "qwen4_exp" } else { "qwen4_moe" };
+            let dir = qsa_checkpoint("qsa-replay-grid", model, weights);
+            let total = Some(total << 20);
+            let host = HostMemory {
+                mem_total_kb: total, mem_available_kb: Some(free << 20), hard_cap_kb: cap.map(|gib| gib << 20),
+                kfd_gfx: vec![], class: classify_mem_kb(total),
+            };
+            let result = replay_qsa(&dir.0, &host, &[
+                if vision { "--vision" } else { "--no-vision" }, &format!("--streams={streams}"),
+                &format!("--ctx={ctx}"), &format!("--admission-reserve-mib={}", reserve * 1024),
+                &format!("--kv-min-segments={floor}"),
+            ]);
+            if let Err(error) = result {
+                proptest::prop_assert!(error.contains("UMA memory fit"), "{}", error);
+            }
+        }
+    }
+
+    #[test]
+    fn qsa_replay_flash_next_128g() {
+        use super::super::uma_fit::{HostMemory, MemoryClass};
+        let host = HostMemory {
+            mem_total_kb: Some(131_156_768), mem_available_kb: Some(120 << 20),
+            hard_cap_kb: None,
+            kfd_gfx: vec![], class: MemoryClass::Full128G,
+        };
+        for weights in 90..=92 {
+            let dir = qsa_checkpoint("flash-next", "qwen4_exp", weights);
+            replay_qsa(&dir.0, &host, &[]).unwrap();
+        }
+    }
+
+    #[test]
+    fn qsa_replay_flash_next_96g() {
+        use super::super::uma_fit::{HostMemory, MemoryClass};
+        let host = HostMemory {
+            mem_total_kb: Some(93 << 20), mem_available_kb: Some(88 << 20),
+            hard_cap_kb: None,
+            kfd_gfx: vec![], class: MemoryClass::Mid96G,
+        };
+        let dir = qsa_checkpoint("flash-next-96g", "qwen4_exp", 70);
+        replay_qsa(&dir.0, &host, &[]).unwrap();
+    }
+
+    #[test]
+    fn dflash_and_no_ple_qsa_replay_match_both_phases_in_run_main() {
+        use super::super::uma_fit::{HostMemory, MemoryClass};
+
+        // Repro 1 (R2-H1): 96 GB Inkling 2 with --dflash and no --conversation-cache-mib must not self-refuse in run::main.
+        let ink = Scratch::new("inkling-dflash-replay-96g");
+        std::fs::write(ink.0.join("config.json"), r#"{"model_type":"inkling2_loop"}"#).unwrap();
+        std::fs::write(ink.0.join("model.safetensors.index.json"), format!(r#"{{"metadata":{{"total_size":{}}}}}"#, 14u64 << 30)).unwrap();
+        let host_96 = HostMemory {
+            mem_total_kb: Some(93 << 20), mem_available_kb: Some(88 << 20),
+            hard_cap_kb: None, kfd_gfx: vec!["gfx1151".into()], class: MemoryClass::Mid96G,
+        };
+        let ink_s = ink.0.to_str().unwrap();
+        let argv = ["crucible", "--offline", "--no-state-dir", ink_s, "--dflash", ink_s].map(String::from);
+        let prepared = super::super::zero_config::prepare_serve_with(&argv, None, &host_96, &Default::default(), &Default::default()).unwrap();
+        assert!(prepared.argv.iter().any(|a| a == "--conversation-cache-mib"), "{:?}", prepared.argv);
+        let mut spy = SpyStartup::new(prepared.argv).with_host_memory(host_96.clone());
+        assert_eq!(main(&mut spy), Flow::Return(0), "{:?}: {}", spy.argv, spy.stderr);
+
+        // Repro 3 (R2-H1): busy 96 GB Qwen4 MoE with --dflash and no --conversation-cache-mib must not self-refuse in run::main.
+        let q4 = qsa_checkpoint("qwen4-dflash-replay-busy-96g", "qwen4_moe", 24);
+        let host_busy_96 = HostMemory {
+            mem_total_kb: Some(93 << 20), mem_available_kb: Some(42 << 20),
+            hard_cap_kb: None, kfd_gfx: vec!["gfx1151".into()], class: MemoryClass::Mid96G,
+        };
+        let q4_s = q4.0.to_str().unwrap();
+        replay_qsa(&q4.0, &host_busy_96, &["--dflash", q4_s]).unwrap();
+
+        // Repro M1: 128 GB qwen4_exp 93 GiB without a PLE sidecar must step down cleanly instead of over-committing 2 full + 2 short.
+        let fn_no_ple = Scratch::new("flash-next-93g-no-ple");
+        std::fs::write(fn_no_ple.0.join("config.json"), r#"{"model_type":"qwen4_exp","hidden_size":2048}"#).unwrap();
+        std::fs::write(
+            fn_no_ple.0.join("model.safetensors.index.json"),
+            format!(r#"{{"metadata":{{"total_size":{}}}}}"#, 93u64 << 30),
+        ).unwrap();
+        let host_128 = HostMemory {
+            mem_total_kb: Some(131_156_768), mem_available_kb: Some(120 << 20),
+            hard_cap_kb: None, kfd_gfx: vec![], class: MemoryClass::Full128G,
+        };
+        replay_qsa(&fn_no_ple.0, &host_128, &[]).unwrap();
+    }
+
+    #[test]
+    fn qsa_replay_colocated_vision() {
+        use super::super::uma_fit::{HostMemory, MemoryClass};
+        let host = HostMemory {
+            mem_total_kb: Some(128 << 20), mem_available_kb: Some(53 << 20),
+            hard_cap_kb: None,
+            kfd_gfx: vec![], class: MemoryClass::Full128G,
+        };
+        let dir = qsa_checkpoint("colocated-53", "qwen4_moe", 20);
+        replay_qsa(&dir.0, &host, &["--streams=3", "--ctx=524288", "--vision", "--fit=off",
+            "--admission-reserve-mib=20480"]).unwrap();
+    }
+
+    #[test]
+    fn qsa_replay_hard_caps_limit_cache_and_reject_oversized_text() {
+        use super::super::uma_fit;
+        let dir = qsa_checkpoint("qsa-hard-cap", "qwen4_moe", 27);
+        let root = &dir.0;
+        std::fs::write(root.join("meminfo"), "MemTotal: 134217728 kB\nMemAvailable: 125829120 kB\n").unwrap();
+        let group = root.join("fs/cgroup");
+        let dev = root.join("class/drm/card0/device");
+        for path in [root.join("self"), group.clone(), dev.clone()] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        std::fs::write(root.join("self/cgroup"), "0::/\n").unwrap();
+        for (max, gtt) in [(60u64, 90u64), (90, 60)] {
+            std::fs::write(group.join("memory.max"), (max << 30).to_string()).unwrap();
+            std::fs::write(group.join("memory.current"), (10u64 << 30).to_string()).unwrap();
+            std::fs::write(dev.join("mem_info_gtt_total"), (gtt << 30).to_string()).unwrap();
+            std::fs::write(dev.join("mem_info_gtt_used"), (10u64 << 30).to_string()).unwrap();
+            let host = uma_fit::probe_host(root, root);
+            replay_qsa(root, &host, &["--streams=2", "--ctx=262144"]).unwrap();
+            let err = replay_qsa(root, &host, &["--no-vision", "--conversation-cache-mib=16384"]).unwrap_err();
+            assert!(err.contains("50.0 GiB budget"), "{err}");
+            assert_eq!(uma_fit::effective_budget_bytes(&host), Some(50 << 30));
+        }
+    }
+
     #[test]
     fn qsa_pool_admits_colocated_vision_but_static_slots_exceed_budget() {
         use super::super::uma_fit::{HostMemory, MemoryClass};
@@ -2643,6 +2801,7 @@ mod tests {
             ];
             SpyStartup::new(argv.map(String::from).to_vec()).with_env("CRUCIBLE_PLE_HOST", "1").with_host_memory(HostMemory {
                 mem_total_kb: Some(128 << 20), mem_available_kb: Some(available << 20),
+                hard_cap_kb: None,
                 kfd_gfx: vec![], class: MemoryClass::Full128G,
             })
         };
@@ -2677,7 +2836,7 @@ mod tests {
             let mut argv = vec!["crucible-server", dir.0.to_str().unwrap(), "--ctx", "524288", "--vision", "--no-update-check"];
             argv.extend_from_slice(extra);
             SpyStartup::new(argv.into_iter().map(String::from).collect()).with_host_memory(HostMemory {
-                mem_total_kb: Some(gib << 20), mem_available_kb: None, kfd_gfx: vec![], class: MemoryClass::Small,
+                mem_total_kb: Some(gib << 20), mem_available_kb: None, hard_cap_kb: None, kfd_gfx: vec![], class: MemoryClass::Small,
             })
         };
         for config in [
@@ -2705,6 +2864,7 @@ mod tests {
         let host_kb = |bytes: u64, class: MemoryClass| HostMemory {
             mem_total_kb: Some(bytes / 1024),
             mem_available_kb: Some(bytes / 1024),
+            hard_cap_kb: None,
             kfd_gfx: vec!["gfx1151".into()],
             class,
         };
@@ -2977,6 +3137,7 @@ mod tests {
         let host = HostMemory {
             mem_total_kb: Some(128 * 1024 * 1024),
             mem_available_kb: Some(124_500 * 1024),
+            hard_cap_kb: None,
             class: MemoryClass::Full128G,
             kfd_gfx: vec![],
         };

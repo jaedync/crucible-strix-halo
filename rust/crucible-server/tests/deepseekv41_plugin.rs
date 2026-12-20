@@ -222,6 +222,7 @@ fn deepseekv41_full_shard_admission_uses_available_memory() {
     let host = HostMemory {
         mem_total_kb: Some(131_156_768),
         mem_available_kb: Some(128_480_636),
+        hard_cap_kb: None,
         kfd_gfx: vec!["gfx1151".into()],
         class: MemoryClass::Full128G,
     };
@@ -281,6 +282,7 @@ fn deepseekv41_128g_uma_fit_and_engram_ssd_exclusion() {
     let host_128 = HostMemory {
         mem_total_kb: Some(131_156_768),      // 125.08 GiB MemTotal on Strix Halo 128 GB
         mem_available_kb: Some(125 * KIB_PER_GIB),
+        hard_cap_kb: None,
         kfd_gfx: vec!["gfx1151".into()],
         class: MemoryClass::Full128G,
     };
@@ -2628,6 +2630,7 @@ fn deepseekv41_vision_config_and_uma_fit() {
     let host = HostMemory {
         mem_total_kb: Some(128 * KIB_PER_GIB),
         mem_available_kb: Some(124 * KIB_PER_GIB),
+        hard_cap_kb: None,
         class: MemoryClass::Full128G,
         kfd_gfx: vec![],
     };

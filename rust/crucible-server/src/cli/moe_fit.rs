@@ -24,14 +24,46 @@ impl MoeFit {
         super::stage_fit::batch_extra_bytes(qwen4, self.prefill, self.top_k, self.pack)
     }
 
+    // The Mini loader requires the pinned 81-tensor BF16 manifest (test_inkling2_dflash.cc).
+    pub fn inkling_draft_bytes(self, slots: i64, exact: bool) -> u64 {
+        if !self.dflash {
+            return 0;
+        }
+        const WEIGHTS: u64 = 989_966_848;
+        const FEATURE_BYTES: u64 = 4 * 2304 * 4;
+        const VERIFY: u64 = (48 * (1024 + 2304) + 40 * 1024) * 2 * 17 * 4;
+        let batch = slots.clamp(1, 8) as u64;
+        // The session also keeps a solo verification buffer. Each open slot owns its
+        // draft ring and 256 pending tap rows, including slots outside the current batch.
+        let taps = self.inkling_rows(exact).max(17 * batch) * FEATURE_BYTES;
+        let shared = WEIGHTS + inkling_draft_workspace(batch) + (1 + batch) * VERIFY + taps;
+        (slots.max(0) as u64).saturating_mul((40 << 20) + 256 * FEATURE_BYTES).saturating_add(shared)
+    }
+
+    fn inkling_rows(self, exact: bool) -> u64 {
+        let requested = self.prefill.unwrap_or(if exact { 256 } else { 2048 }).clamp(0, 4096);
+        inkling_prefill(requested, self.top_k) as u64
+    }
+
     // Inkling2GpuSession reserves one shared target pool. DFlash can verify eight slots in one pass.
     pub fn inkling_workspace(self, slots: i64, exact: bool) -> u64 {
         let k = self.top_k.unwrap_or(8);
         let logit_rows = 17 * if self.dflash { slots.clamp(1, 8) as u64 } else { 1 };
-        let requested = self.prefill.unwrap_or(if exact { 256 } else { 2048 }).clamp(0, 4096);
-        let rows = inkling_prefill(requested, self.top_k) as u64;
-        inkling_pool(rows.max(logit_rows), logit_rows, k as u64)
+        inkling_pool(self.inkling_rows(exact).max(logit_rows), logit_rows, k as u64)
     }
+}
+
+// Inkling2DFlashDeviceWorkspace pads each float or int span by 16 bytes before alignment.
+fn inkling_draft_workspace(batch: u64) -> u64 {
+    let block = 8 * batch;
+    let proposals = 7 * batch;
+    let span = |n: u64| (4 * n + 16).next_multiple_of(256);
+    let commit = span(64 * 9216) + 2 * span(256 * 2304) + 2 * span(256 * 1024);
+    let layers = 4 * span(block * 2304) + 2 * span(block * 576) + 2 * span(block * 4096)
+        + 2 * span(block * 1024) + 2 * span(block * 6912);
+    let head = span(proposals * 2304) + span(proposals * 201_088) + 2 * span(proposals * 32 * 16)
+        + 3 * span(proposals * 16) + 2 * span(proposals * 256);
+    commit + layers + head + span(block) + 2 * span(proposals) + 3 * span(64)
 }
 
 // The reported grid and the fit must both match Inkling2MaxPrefillRowsForTopK.
@@ -74,6 +106,34 @@ fn inkling_pool(r: u64, logits: u64, k: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn grouped_routing_respects_capacity_and_draft_workspace(
+            rows in 1i64..=4096, k in 1i64..=32, slots in 1i64..=16, exact: bool,
+        ) {
+            let run = MoeFit { top_k: Some(k), prefill: Some(rows), ..Default::default() };
+            let effective = inkling_prefill(rows, Some(k));
+            prop_assert_eq!(effective, if k == 8 { rows } else { rows.min(16_384 / k) });
+            let draft = MoeFit { dflash: true, ..run };
+            prop_assert!(draft.inkling_workspace(slots, exact) >= run.inkling_workspace(slots, exact));
+            prop_assert!(draft.inkling_workspace(slots, exact) >= draft.inkling_workspace(slots - 1, exact));
+            let capped = MoeFit { prefill: Some(effective), ..draft };
+            prop_assert_eq!(draft.inkling_workspace(slots, exact), capped.inkling_workspace(slots, exact));
+        }
+    }
+
+    #[test]
+    fn eight_drafts_include_verification_and_pending_taps() {
+        let run = MoeFit { dflash: true, prefill: Some(4096), ..Default::default() };
+        // Inkling2GpuSession allocates one extra staging buffer for solo verification.
+        let staging = 9 * 27_295_744;
+        let taps = (4096 + 8 * 256) * 9216 * 4;
+        let draft = 989_966_848 + 8 * (40 << 20) + 63_913_472;
+        assert_eq!(run.inkling_draft_bytes(8, false), draft + staging + taps);
+    }
 
     #[test]
     fn mini_workspace_uses_the_effective_prefill_and_verify_rows() {

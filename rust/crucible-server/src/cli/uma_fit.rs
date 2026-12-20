@@ -234,6 +234,8 @@ impl MemoryClass {
 pub struct HostMemory {
     pub mem_total_kb: Option<u64>,
     pub mem_available_kb: Option<u64>,
+    /// The host cache allowance cannot increase free cgroup or device capacity.
+    pub hard_cap_kb: Option<u64>,
     pub kfd_gfx: Vec<String>,
     pub class: MemoryClass,
 }
@@ -276,19 +278,106 @@ pub fn classify_mem_kb(mem_total_kb: Option<u64>) -> MemoryClass {
     }
 }
 
-/// Parse `MemTotal` and `MemAvailable` (in KiB) from `/proc/meminfo` text.
+/// Parse total and pinnable memory in KiB. Free CMA pages cannot back GTT or pinned allocations.
 pub fn parse_meminfo(text: &str) -> (Option<u64>, Option<u64>) {
     let mut total = None;
     let mut avail = None;
+    let mut cma = 0;
     for line in text.lines() {
         let mut parts = line.split_whitespace();
         match (parts.next(), parts.next().and_then(|s| s.parse::<u64>().ok())) {
             (Some("MemTotal:"), Some(v)) => total = Some(v),
-            (Some("MemAvailable:"), Some(v)) => avail = Some(v),
+            (Some(key @ ("MemAvailable:" | "CmaFree:")), value) => {
+                let valid = value.filter(|&kb| kb <= u64::MAX / 1024)
+                    .filter(|_| parts.next() == Some("kB") && parts.next().is_none());
+                if key == "CmaFree:" {
+                    cma = valid.unwrap_or(u64::MAX);
+                } else {
+                    avail = Some(valid.unwrap_or(0));
+                }
+            }
             _ => {}
         }
     }
-    (total, avail)
+    (total, avail.map(|kb| kb.saturating_sub(cma)))
+}
+
+fn counter(path: &Path, name: &str) -> Option<u64> {
+    fs::read_to_string(path.join(name)).ok()?.trim().parse().ok()
+}
+
+// Only inactive file pages that need no writeback can be reclaimed immediately.
+// Missing counters give no credit. v1 limits cover descendants, so use the totals.
+fn clean_inactive_file(dir: &Path, unified: bool) -> Option<u64> {
+    let stat = fs::read_to_string(dir.join("memory.stat")).ok()?;
+    let field = |name: &str| {
+        let mut fields = stat.lines().map(str::split_whitespace);
+        let mut row = fields.find(|parts| parts.clone().next() == Some(name))?;
+        let value = row.nth(1)?.parse::<u64>().ok()?;
+        row.next().is_none().then_some(value)
+    };
+    let (inactive, dirty, writeback) = if unified {
+        ("inactive_file", "file_dirty", "file_writeback")
+    } else {
+        ("total_inactive_file", "total_dirty", "total_writeback")
+    };
+    Some(field(inactive)?.saturating_sub(field(dirty)?.saturating_add(field(writeback)?)))
+}
+
+// A container may expose host meminfo even when an ancestor limits the process. Each limit
+// must use its own usage counter, including siblings. A namespaced mount can start at the leaf.
+fn cgroup_room(proc_root: &Path, sysfs_root: &Path) -> Option<u64> {
+    let groups = fs::read_to_string(proc_root.join("self/cgroup")).ok()?;
+    let root = sysfs_root.join("fs/cgroup");
+    let mut room = None;
+    for line in groups.lines() {
+        let Some((id, rest)) = line.split_once(':') else { continue };
+        let Some((controllers, path)) = rest.split_once(':') else { continue };
+        let unified = id == "0" && controllers.is_empty();
+        let (base, limit, usage) = if unified {
+            (root.clone(), "memory.max", "memory.current")
+        } else if controllers.split(',').any(|c| c == "memory") {
+            (root.join("memory"), "memory.limit_in_bytes", "memory.usage_in_bytes")
+        } else {
+            continue;
+        };
+        let relative = Path::new(path.trim_start_matches('/'));
+        let mut dir = base.clone();
+        if relative.components().all(|c| matches!(c, std::path::Component::Normal(_))) {
+            dir.push(relative);
+        }
+        loop {
+            if let Some(max) = counter(&dir, limit) {
+                // An unreadable usage counter is not evidence that the group is empty.
+                let free = counter(&dir, usage).map_or(0, |used| {
+                    let reclaimable = clean_inactive_file(&dir, unified).unwrap_or(0);
+                    max.saturating_sub(used.saturating_sub(reclaimable))
+                });
+                room = Some(room.unwrap_or(free).min(free));
+            }
+            if dir == base || !dir.pop() {
+                break;
+            }
+        }
+    }
+    room
+}
+
+// Match HostPressureReader::ProbeDrm: use the largest GTT, never add cards or count a
+// connector. Both counters must be present before VRAM can contribute capacity.
+fn gpu_room(sysfs_root: &Path) -> Option<u64> {
+    fs::read_dir(sysfs_root.join("class/drm")).ok()?.filter_map(|entry| {
+        let card = entry.ok()?;
+        card.file_name().to_str()?.strip_prefix("card")?.parse::<u32>().ok()?;
+        let dev = card.path().join("device");
+        let total = counter(&dev, "mem_info_gtt_total").filter(|&n| n != 0)?;
+        // A missing use reading must not remove a known capacity ceiling.
+        let used = counter(&dev, "mem_info_gtt_used").unwrap_or(total);
+        let (vram, busy) = counter(&dev, "mem_info_vram_total")
+            .zip(counter(&dev, "mem_info_vram_used")).unwrap_or_default();
+        let free = (total as u128 + vram as u128).saturating_sub(used as u128 + busy as u128);
+        Some((total, u64::try_from(free).unwrap_or(u64::MAX)))
+    }).max().map(|(_, free)| free)
 }
 
 /// Probe host memory from `<proc_root>/meminfo` and `<sysfs_root>/class/kfd/kfd/topology/nodes`.
@@ -297,7 +386,22 @@ pub fn probe_host(proc_root: &Path, sysfs_root: &Path) -> HostMemory {
         fs::read_to_string(proc_root.join("meminfo")).map(|t| parse_meminfo(&t)).unwrap_or((None, None));
     let kfd_gfx = rocm_setup::kfd_gfx_targets(sysfs_root);
     let class = classify_mem_kb(mem_total_kb);
-    HostMemory { mem_total_kb, mem_available_kb, kfd_gfx, class }
+    cap_host(HostMemory { mem_total_kb, mem_available_kb, hard_cap_kb: None, kfd_gfx, class }, proc_root, sysfs_root)
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static CAP_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub(super) fn cap_host(host: HostMemory, proc_root: &Path, sysfs_root: &Path) -> HostMemory {
+    #[cfg(test)]
+    CAP_PROBES.set(CAP_PROBES.get() + 1);
+    // Setup derives its GTT target from physical RAM, not current device headroom.
+    let hard_cap_kb = [cgroup_room(proc_root, sysfs_root), gpu_room(sysfs_root)]
+        .into_iter().flatten().map(|bytes| bytes / 1024).chain(host.hard_cap_kb).min();
+    let mem_available_kb = host.mem_available_kb.into_iter().chain(hard_cap_kb).min();
+    HostMemory { mem_available_kb, hard_cap_kb, ..host }
 }
 
 /// Compute checkpoint weight footprint and n-gram PLE table size on disk using the active `CRUCIBLE_COMPACT_STATE`
@@ -1127,16 +1231,21 @@ fn measure_storage(
     Ok((footprint, storage, pack))
 }
 
-/// Effective UMA budget in bytes using `MemTotal` capped by `MemAvailable + 4 GiB` when both are known.
+fn budget_bytes(host: &HostMemory, reclaim_kb: u64) -> Option<u64> {
+    let available = match (host.mem_total_kb, host.mem_available_kb) {
+        (Some(_), Some(kb)) if kb > 0 => Some(kb.saturating_add(reclaim_kb)),
+        _ => host.mem_available_kb,
+    };
+    [host.mem_total_kb, available, host.hard_cap_kb].into_iter().flatten().min().map(|kb| kb.saturating_mul(1024))
+}
+
+/// QSA and Inkling planning, the PLE margin and final admission share one host cache allowance.
 pub fn effective_budget_bytes(host: &HostMemory) -> Option<u64> {
-    let total_bytes = host.mem_total_kb.map(|kb| kb.saturating_mul(1024));
-    let avail_bytes = host.mem_available_kb.map(|kb| kb.saturating_mul(1024));
-    match (total_bytes, avail_bytes) {
-        (Some(t), Some(a)) => Some(t.min(a.saturating_add(4 * BYTES_PER_GIB))),
-        (Some(t), None) => Some(t),
-        (None, Some(a)) => Some(a),
-        (None, None) => None,
-    }
+    budget_bytes(host, 4 * KIB_PER_GIB)
+}
+
+fn admission_budget_bytes(host: &HostMemory) -> Option<u64> {
+    budget_bytes(host, 0)
 }
 
 pub fn reserve_mib_for_class(class: MemoryClass) -> i64 {
@@ -1352,7 +1461,7 @@ fn check_serve_uma(req: &ServeVisionCheck<'_>, vision: bool) -> VisionUmaOutcome
         Ok(v) => v,
         Err(msg) => return VisionUmaOutcome::Refuse(msg),
     };
-    if fp.weights_bytes == 0 || fp.is_inkling2 || fp.is_hy4 {
+    if fp.weights_bytes == 0 || fp.is_hy4 {
         return VisionUmaOutcome::Fit;
     }
     let delta = kv_floor_delta(&fp, req.ctx, req.kv_min_segments);
@@ -1360,6 +1469,27 @@ fn check_serve_uma(req: &ServeVisionCheck<'_>, vision: bool) -> VisionUmaOutcome
     let short = req.short_streams.clamp(0, eff_streams);
     let full = eff_streams - short;
     let layout = if vision { "layout with vision" } else { "text-only layout" };
+    if fp.is_inkling2 {
+        // Direct and serial starts bypass the default ladder. Check the final split slots too.
+        let Some(budget) = effective_budget_bytes(req.host) else { return VisionUmaOutcome::Fit };
+        let Some(cfg) = &fp.inkling2_config else {
+            return VisionUmaOutcome::Refuse("Inkling 2 needs a valid config.json".into());
+        };
+        let reserve = req.reserve_override_mib.unwrap_or_else(|| reserve_mib_for_class(req.host.class));
+        let exact = std::env::var("CRUCIBLE_EXACT").as_deref() == Ok("1");
+        let layout = UmaDefaults {
+            class: req.host.class, streams: eff_streams, ctx: req.ctx, short_streams: short,
+            short_ctx: req.short_ctx, conversation_cache_mib: req.cache_mib, host_reserve_mib: reserve,
+        };
+        return match layout.inkling_fit(budget, &fp, cfg, moe, exact) {
+            Ok(_) => VisionUmaOutcome::Fit,
+            Err(need) => VisionUmaOutcome::Refuse(format!(
+                "Inkling 2 UMA memory fit refused: layout needs {:.1} GiB, exceeding {:.1} GiB budget. \
+                 Lower --streams, --ctx or --conversation-cache-mib.",
+                need as f64 / BYTES_PER_GIB as f64, budget as f64 / BYTES_PER_GIB as f64,
+            )),
+        };
+    }
     if fp.is_deepseekv41 {
         let (Some(budget), Some(ref cfg)) = (glm5next_budget_bytes(req.host), &fp.deepseekv41_config) else {
             return VisionUmaOutcome::Fit;
@@ -1536,6 +1666,28 @@ fn check_serve_uma(req: &ServeVisionCheck<'_>, vision: bool) -> VisionUmaOutcome
     }
 }
 
+impl UmaDefaults {
+    // DFlash replaces the MTP cache. Price its own buffers at the actual batch width
+    // for the default ladder, explicit options, and the final server layout.
+    pub(super) fn inkling_fit(
+        &self,
+        budget: u64,
+        fp: &CheckpointFootprint,
+        cfg: &formats::Inkling2Config,
+        moe: MoeFit,
+        exact: bool,
+    ) -> Result<u64, u64> {
+        let weights = fp.weights_bytes.saturating_add(moe.inkling_draft_bytes(self.streams, exact));
+        let fixed = (self.host_reserve_mib.max(0) as u64).saturating_mul(BYTES_PER_MIB)
+            .saturating_add(fp.head_screen_bytes)
+            .saturating_add(moe.inkling_workspace(self.streams, exact));
+        memory_fit::inkling2_layout_fits_uma(
+            budget, weights, fixed, cfg, self.streams - self.short_streams, self.ctx,
+            self.short_streams, self.short_ctx, self.conversation_cache_mib, cfg.has_mtp && !moe.dflash,
+        )
+    }
+}
+
 fn recommend_inkling2_defaults(
     moe: MoeFit,
     exact: bool,
@@ -1545,7 +1697,6 @@ fn recommend_inkling2_defaults(
     reserve_mib: i64,
 ) -> UmaDefaults {
     let cfg = ckpt.inkling2_config.clone().unwrap_or_else(|| formats::Inkling2Config::mini(true));
-    let reserve_bytes = (reserve_mib as u64).saturating_mul(BYTES_PER_MIB);
     let candidates: &[(i64, i64, i64)] = match host.class {
         MemoryClass::Full128G | MemoryClass::Unknown => &[
             (4, CTX_DEFAULT.min(cfg.max_position_embeddings), CONVERSATION_CACHE_MIB_DEFAULT),
@@ -1567,30 +1718,13 @@ fn recommend_inkling2_defaults(
         ],
     };
     for &(streams, ctx, cache_mib) in candidates {
-        if ckpt.weights_bytes == 0
-            || memory_fit::inkling2_fits_uma(
-                budget_bytes,
-                ckpt.weights_bytes,
-                reserve_bytes
-                    .saturating_add(ckpt.head_screen_bytes)
-                    .saturating_add(moe.inkling_workspace(streams, exact)),
-                &cfg,
-                streams,
-                ctx,
-                cache_mib,
-                cfg.has_mtp,
-            )
-            .is_ok()
-        {
-            return UmaDefaults {
-                class: host.class,
-                streams,
-                ctx,
-                short_streams: 0,
-                short_ctx: 0,
-                conversation_cache_mib: cache_mib,
-                host_reserve_mib: reserve_mib,
-            };
+        let layout = UmaDefaults {
+            class: host.class, streams, ctx, short_streams: 0, short_ctx: 0,
+            conversation_cache_mib: cache_mib,
+            host_reserve_mib: reserve_mib,
+        };
+        if ckpt.weights_bytes == 0 || layout.inkling_fit(budget_bytes, ckpt, &cfg, moe, exact).is_ok() {
+            return layout;
         }
     }
     UmaDefaults {
@@ -1606,7 +1740,7 @@ fn recommend_inkling2_defaults(
 
 /// The GLM layout already includes the reserve. Do not borrow another 4 GiB from it.
 pub fn glm5next_budget_bytes(host: &HostMemory) -> Option<u64> {
-    [host.mem_total_kb, host.mem_available_kb].into_iter().flatten().min().map(|kb| kb.saturating_mul(1024))
+    admission_budget_bytes(host)
 }
 
 // Match Glm5NextHeadQ2Bytes: one uint4 and one FP16 scale per 64 values, shared by all slots and MTP.
@@ -1867,8 +2001,9 @@ pub(super) fn recommend_with_run(
             }
             if ckpt.weights_bytes == 0 || headroom >= slot_bytes.saturating_mul(4).saturating_add(cache_bytes) {
                 Some(UmaDefaults { host_reserve_mib: reserve_mib, ..full_128g_defaults(host.class) })
-            } else if headroom >= slot_bytes.saturating_mul(2).saturating_add((CACHE_96G_MIB as u64) * BYTES_PER_MIB) {
+            } else if headroom >= slot_bytes.saturating_mul(3).saturating_add((CACHE_96G_MIB as u64) * BYTES_PER_MIB) {
                 // Tighter headroom on 128 GB (e.g. 80-95 GB pack with background memory pressure): 2 full + 2 short.
+                // Require 3 full-slot equivalents so static KV (2 full + 2 short 64K slots) stays inside budget.
                 Some(UmaDefaults {
                     class: host.class,
                     streams: 4,
@@ -2025,6 +2160,488 @@ pub(super) fn write_dsv41_test_sidecar(
 mod tests {
     use super::*;
 
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn shared_qsa_budget_conserves_bytes(
+            family in 0..3usize, ctx in 4096i64..=1_048_576, streams in 1i64..=16,
+            floor in 0u64..=256, cache_mib in 0i64..=131072, reserve_mib in 1024i64..=131072,
+            compact: bool, pool_bf16: bool, quant in 0..3usize, vision: bool, ple_host_active: bool,
+            static_backend: bool, has_mtp: bool,
+        ) {
+            let dir = std::env::temp_dir().join(format!("crucible-grid-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            let model = ["qwen4_moe", "qwen4", "qwen4_exp"][family];
+            fs::write(dir.join("config.json"), format!(r#"{{"model_type":"{model}","hidden_size":2048}}"#)).unwrap();
+            let mut fp = measure_checkpoint_with(&dir, compact);
+            prop_assert_eq!(fp.is_qwen4_dense, family == 1);
+            prop_assert_eq!(fp.is_qwen4, family != 2);
+            fp.weights_bytes = 24 << 30;
+            fp.ple_bytes = 10 << 30;
+            let kind = if family == 1 { 0 } else { quant };
+            let kv_layout = [KvCacheLayout::Fp16, KvCacheLayout::Q8, KvCacheLayout::Q8Q4_1][kind];
+            let storage = SlotStorage { pending_rows: 8, compact, pool_bf16, kv_layout, window: 4096, has_mtp };
+            let layout = QsaLayout { streams, ctx, static_backend, kv_min_segments: floor, cache_mib, reserve_mib,
+                ple_host_active, vision, ..Default::default() };
+            let budget = |l: QsaLayout| l.budget(&dir, &fp, storage, MoeFit::default());
+            let need = budget(layout);
+            let bytes = need.total();
+            let weights = if family == 1 || ple_host_active { 24 } else { 34 };
+            prop_assert_eq!(need.weights, weights << 30);
+            let host_bytes = (cache_mib + reserve_mib) as u64 * BYTES_PER_MIB;
+            prop_assert_eq!(bytes, need.weights + need.state_and_scratch + need.kv + host_bytes);
+            prop_assert_eq!(need.cache, cache_mib as u64 * BYTES_PER_MIB);
+            prop_assert_eq!(need.reserve, reserve_mib as u64 * BYTES_PER_MIB);
+            let smaller = budget(QsaLayout { ctx: ctx / 2, ..layout });
+            let fewer = budget(QsaLayout { streams: streams.max(2) - 1, ..layout });
+            let text = budget(QsaLayout { vision: false, ..layout });
+            prop_assert!(bytes >= smaller.total() && bytes >= fewer.total());
+            prop_assert_eq!(bytes - text.total(), if vision { 448 << 20 } else { 0 });
+            if !static_backend {
+                // QsaUnifiedKvSlab: one pool, independent of slot count. Zero selects the default, not one.
+                let (layers, dim) = [(10, 128), (10, 256), (12, 128)][family];
+                let element = if pool_bf16 { 2 } else { 4 };
+                let row = [2048, 1088, 864][kind] + dim * element / 4;
+                let segment = 256 * 64 * layers * row;
+                let floor = if floor == 0 { 2 } else { floor };
+                prop_assert_eq!(need.kv, segment * (ctx as u64).div_ceil(16384).max(floor));
+                prop_assert_eq!(need.kv, fewer.kv);
+                let raised = budget(QsaLayout { kv_min_segments: (floor + 1).min(256), ..layout });
+                prop_assert!(raised.total() >= bytes);
+            }
+            let why = need.refusal("layout", bytes - BYTES_PER_GIB);
+            let gib = |n| format!("{:.1} GiB", n as f64 / BYTES_PER_GIB as f64);
+            for (name, amount) in [("needs", bytes), ("exceeding", bytes - BYTES_PER_GIB), ("weights", need.weights),
+                (need.kv_label, need.kv), ("state and scratch", need.state_and_scratch)] {
+                let item = format!("{name} {}", gib(amount));
+                prop_assert!(why.contains(&item));
+            }
+            let suffix = format!("cache {cache_mib} MiB, reserve {reserve_mib} MiB");
+            prop_assert!(why.contains(&suffix));
+            prop_assert!(why.contains(need.kv_label));
+            fs::remove_dir_all(dir).unwrap();
+        }
+
+        #[test]
+        fn offline_auto_fit_rechecks_the_emitted_layout(
+            family in 0usize..3, ram in 32u64..=128, free in 0u64..=128,
+            weights in 12u64..=76, floor in 1u64..=256, reserve in 1i64..=16,
+        ) {
+            use crate::cli::{options, zero_config};
+            let dir = std::env::temp_dir().join(format!("crucible-offline-grid-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            let model = ["glm5_next", "deepseek_v41", "inkling2_loop"][family];
+            fs::write(dir.join("config.json"), format!(r#"{{"model_type":"{model}"}}"#)).unwrap();
+            let index = format!(r#"{{"metadata":{{"total_size":{}}}}}"#, weights << 30);
+            fs::write(dir.join("model.safetensors.index.json"), index).unwrap();
+            let total = Some(ram << 20);
+            let host = HostMemory { mem_total_kb: total, mem_available_kb: Some(free.min(ram) << 20),
+                hard_cap_kb: None,
+                kfd_gfx: vec![], class: classify_mem_kb(total) };
+            let mut argv = ["crucible", "--offline", "--no-state-dir", "--no-vision", dir.to_str().unwrap()].map(String::from).to_vec();
+            argv.push(format!("--memory-reserve-gib={reserve}"));
+            if family != 2 { argv.push(format!("--kv-min-segments={floor}")); }
+            let result = zero_config::prepare_serve_with(&argv, None, &host, &Default::default(), &Default::default());
+            match result {
+                Ok(prepared) => {
+                    let parsed = options::Args(options::parser("crucible", "", 80).parse_args(&prepared.argv[1..]).unwrap());
+                    let streams = parsed.int("streams").unwrap();
+                    let ctx = parsed.int("ctx").unwrap();
+                    prop_assert!((1..=8).contains(&streams) && (16_384..=1_048_576).contains(&ctx));
+                    let req = ServeVisionCheck {
+                        checkpoint: &dir, host: &host, streams, ctx, short_streams: 0, short_ctx: 0,
+                        cache_mib: parsed.int("conversation_cache_mib").unwrap(), reserve_override_mib: Some(reserve * 1024),
+                        static_backend: false, kv_min_segments: parsed.kv_pool_controls().unwrap().1,
+                        moe_base: MoeFit::default(), ple_host_active: false, mtp_window: parsed.int("mtp_window").unwrap_or(0),
+                        kv_cache_dtype: None, expert_stream: None,
+                    };
+                    // The ladder emits the minimum even on an impossible host. Only the
+                    // final native check admits the run. Compare that decision with slot bytes.
+                    let decision = check_serve_text_uma(&req);
+                    if family == 2 {
+                        let cfg = formats::Inkling2Config::mini(false);
+                        let exact = std::env::var("CRUCIBLE_EXACT").as_deref() == Ok("1");
+                        let work = req.moe_base.inkling_workspace(streams, exact);
+                        let slots = streams as u64 * memory_fit::inkling2_stream_bytes(&cfg, ctx, false);
+                        let need = ((weights + reserve as u64) << 30) + work + slots + ((req.cache_mib as u64) << 20);
+                        let budget_gib = if free == 0 { 0 } else { ram.min(free + 4) };
+                        let fits = need <= budget_gib << 30;
+                        prop_assert_eq!(matches!(decision, VisionUmaOutcome::Fit), fits);
+                        if !fits {
+                            prop_assert_eq!((streams, ctx, req.cache_mib), (1, 32_768, 0));
+                        }
+                    } else {
+                        prop_assert!(matches!(decision, VisionUmaOutcome::Fit));
+                    }
+                }
+                Err(msg) => prop_assert!(msg.contains("UMA") && msg.contains("--ctx"), "{}", msg),
+            }
+            fs::remove_dir_all(dir).unwrap();
+        }
+
+        #[test]
+        fn adapter_flags_keep_the_requested_qsa_layout(
+            qwen4: bool, serial: bool, lora: bool, ablate: bool, ctx in 4096i64..=1_048_576, streams in 1i64..=16,
+        ) {
+            use crate::cli::{options, zero_config};
+            let dir = std::env::temp_dir().join(format!("crucible-adapters-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            let model = if qwen4 { "qwen4_moe" } else { "qwen4_exp" };
+            fs::write(dir.join("config.json"), format!(r#"{{"model_type":"{model}","hidden_size":2048}}"#)).unwrap();
+            let host = HostMemory { mem_total_kb: Some(128 << 20), mem_available_kb: Some(120 << 20),
+                hard_cap_kb: None,
+                kfd_gfx: vec![], class: MemoryClass::Full128G };
+            let mut args = ["crucible", "--offline", "--no-state-dir", "--no-vision", dir.to_str().unwrap()].map(String::from).to_vec();
+            args.push(format!("--ctx={ctx}"));
+            args.push(if serial { "--serial".into() } else { format!("--streams={streams}") });
+            let prepare = |argv: &[String]| {
+                let p = zero_config::prepare_serve_with(argv, None, &host, &Default::default(), &Default::default()).unwrap();
+                options::Args(options::parser("crucible", "", 80).parse_args(&p.argv[1..]).unwrap())
+            };
+            let base = prepare(&args);
+            if lora { args.push("--lora=adapter".into()); }
+            if ablate { args.push("--ablate=sidecar".into()); }
+            let extra = prepare(&args);
+            prop_assert_eq!(extra.flag("serial"), serial);
+            prop_assert_eq!(extra.str("lora").is_some(), lora);
+            prop_assert_eq!(extra.str("ablate").is_some(), ablate);
+            for key in ["ctx", "streams", "conversation_cache_mib", "host_reserve_mib"] {
+                prop_assert_eq!(extra.int(key), base.int(key));
+            }
+            prop_assert_eq!(extra.int("ctx"), Some(ctx));
+            prop_assert_eq!(extra.int("streams"), (!serial).then_some(streams));
+            fs::remove_dir_all(dir).unwrap();
+        }
+
+        #[test]
+        fn segment_override_replaces_the_default_once(ctx in 4096i64..=1_048_576, floor in 0u64..=256, glm: bool) {
+            let mut fp = measure_checkpoint(Path::new("missing-test-checkpoint"));
+            let (tokens, segment) = if glm {
+                fp.glm5next_config = Some(formats::Glm5NextConfig::flash_53(true));
+                (32_768, 225_968_128i64)
+            } else {
+                fp.deepseekv41_config = Some(formats::DeepseekV41Config::flash_41(true));
+                (262_144, 233_308_160i64)
+            };
+            let required = (ctx - 1) / tokens + 1;
+            let default = required.max(2) * segment;
+            let selected = if floor == 0 { 2 } else { floor as i64 };
+            prop_assert_eq!(default + kv_floor_delta(&fp, ctx, floor), required.max(selected) * segment);
+        }
+
+        #[test]
+        fn combined_caps_use_the_tightest_snapshot(
+            ram in 32u64..=128, free in 0u64..=128, cma in 0u64..=8, limit in 0u64..=128,
+            charged in 0u64..=130, gtt in 1u64..=128, vram in 0u64..=32, busy in 0u64..=160,
+        ) {
+            let root = std::env::temp_dir().join(format!("crucible-uma-caps-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&root);
+            let dev = root.join("class/drm/card0/device");
+            let group = root.join("fs/cgroup");
+            for dir in [root.join("self"), group.clone(), dev.clone()] {
+                fs::create_dir_all(dir).unwrap();
+            }
+            fs::write(root.join("self/cgroup"), "0::/\n").unwrap();
+            fs::write(root.join("meminfo"), format!("MemTotal: {} kB\nMemAvailable: {} kB\nCmaFree: {} kB\n",
+                ram << 20, free << 20, cma << 20)).unwrap();
+            fs::write(group.join("memory.max"), (limit << 30).to_string()).unwrap();
+            fs::write(group.join("memory.current"), (charged << 30).to_string()).unwrap();
+            for (name, n) in [("gtt_total", gtt), ("gtt_used", busy / 2), ("vram_total", vram), ("vram_used", busy - busy / 2)] {
+                fs::write(dev.join(format!("mem_info_{name}")), (n << 30).to_string()).unwrap();
+            }
+            let host = probe_host(&root, &root);
+            fs::remove_dir_all(root).unwrap();
+            let cap = ram.min(limit.saturating_sub(charged)).min((gtt + vram).saturating_sub(busy));
+            let available = free.saturating_sub(cma);
+            prop_assert_eq!(host.mem_available_kb, Some(available.min(limit.saturating_sub(charged))
+                .min((gtt + vram).saturating_sub(busy)) << 20));
+            prop_assert_eq!(admission_budget_bytes(&host), Some(cap.min(available) << 30));
+            let reclaim = if available == 0 { 0 } else { 4 };
+            prop_assert_eq!(effective_budget_bytes(&host), Some(cap.min(available + reclaim) << 30));
+            prop_assert_eq!(host.mem_total_kb, Some(ram << 20));
+        }
+    }
+
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("{name}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn inkling_dflash_matches_both_phases_at_the_kib_boundary() {
+        use crate::cli::zero_config;
+        let tmp = TempDir::new("crucible-dflash-boundary");
+        let dir = &tmp.0;
+        fs::write(dir.join("config.json"), r#"{"model_type":"inkling2_loop"}"#).unwrap();
+        fs::write(dir.join("model.safetensors.index.json"), r#"{"metadata":{"total_size":15032385536}}"#).unwrap();
+        fs::write(dir.join("mtp.safetensors"), [0; 1024]).unwrap();
+        let cfg = formats::inkling2_config(dir).unwrap();
+        assert!(cfg.has_mtp);
+        let moe = MoeFit::resolve(None, Some(4096), true);
+        let draft = 1_861_578_752;
+        assert_eq!(moe.inkling_draft_bytes(8, false), draft);
+        for ctx in [4096, 262_144] {
+            let slots = 8 * memory_fit::inkling2_stream_bytes(&cfg, ctx, false);
+            // Include the standalone sidecar in measured weights, but not a second draft KV cache.
+            let need = 15 * BYTES_PER_GIB + 1024 + slots + moe.inkling_workspace(8, false) + draft;
+            let kb = need.div_ceil(1024);
+            let path = dir.to_str().unwrap();
+            let argv = ["crucible", "--offline", "--no-state-dir", path, "--dflash", path, "--streams=8",
+                "--prefill=4096", "--memory-reserve-gib=1", &format!("--ctx={ctx}"), "--conversation-cache-mib=0"]
+                .map(String::from);
+            for (limit, fits, capped) in [(kb, true, true), (kb - 1, false, true), (kb, true, false), (kb - 1, false, false)] {
+                // A host can reclaim 4 GiB. A cgroup cannot reclaim above its remaining capacity.
+                let available = if capped { limit } else { limit - 4 * KIB_PER_GIB };
+                let host = HostMemory {
+                    mem_total_kb: Some(192 << 20), mem_available_kb: Some(available), hard_cap_kb: capped.then_some(limit),
+                    kfd_gfx: vec![], class: MemoryClass::Full128G,
+                };
+                let outcome = check_serve_text_uma(&ServeVisionCheck {
+                    checkpoint: dir, host: &host, streams: 8, ctx, short_streams: 0, short_ctx: 0,
+                    cache_mib: 0, reserve_override_mib: Some(1024), static_backend: false, kv_min_segments: 0,
+                    moe_base: moe, ple_host_active: false, mtp_window: 0, kv_cache_dtype: None, expert_stream: None,
+                });
+                assert_eq!(matches!(outcome, VisionUmaOutcome::Fit), fits, "ctx {ctx}, {host:?}");
+                let result = zero_config::prepare_serve_with(&argv, None, &host, &Default::default(), &Default::default());
+                assert_eq!(result.is_ok(), fits, "{argv:?}, limit {limit} KiB: {result:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn inkling_dflash_replaces_mtp_and_charges_the_draft_once() {
+        let tmp = TempDir::new("crucible-dflash-admission");
+        let dir = &tmp.0;
+        fs::write(dir.join("config.json"), r#"{"model_type":"inkling2_loop"}"#).unwrap();
+        fs::write(dir.join("model.safetensors.index.json"), r#"{"metadata":{"total_size":15032385536}}"#).unwrap();
+        let moe = MoeFit { dflash: true, prefill: Some(256), ..Default::default() };
+        let ctx = 262_144;
+        let cfg = formats::Inkling2Config::mini(false);
+        let target = memory_fit::inkling2_stream_bytes(&cfg, ctx, false);
+        // 81 BF16 tensors, two rings and pending buffers, three verify buffers, taps and workspace.
+        let draft = 1_206_917_632;
+        let need = 15 * BYTES_PER_GIB + moe.inkling_workspace(2, false) + 2 * target + draft;
+        let check = |kb| {
+            let host = HostMemory { mem_total_kb: Some(kb), mem_available_kb: None, hard_cap_kb: None, kfd_gfx: vec![], class: MemoryClass::Small };
+            check_serve_text_uma(&ServeVisionCheck {
+                checkpoint: dir, host: &host, streams: 2, ctx, short_streams: 0, short_ctx: 0,
+                cache_mib: 0, reserve_override_mib: Some(1024), static_backend: false, kv_min_segments: 0,
+                moe_base: moe, ple_host_active: false, mtp_window: 0, kv_cache_dtype: None, expert_stream: None,
+            })
+        };
+        let kb = need.div_ceil(1024);
+        let tight = check(kb - 1);
+        let exact = check(kb);
+        fs::write(dir.join("config.json"), r#"{"model_type":"inkling2_loop","mtp_config":{}}"#).unwrap();
+        let with_mtp = check(kb);
+        assert!(matches!(tight, VisionUmaOutcome::Refuse(_)));
+        assert!(matches!(exact, VisionUmaOutcome::Fit));
+        assert!(matches!(with_mtp, VisionUmaOutcome::Fit));
+    }
+
+    #[test]
+    fn direct_inkling_refuses_when_even_one_stream_exceeds_the_budget() {
+        let tmp = TempDir::new("crucible-direct-inkling");
+        let dir = &tmp.0;
+        fs::write(dir.join("config.json"), r#"{"model_type":"inkling2_loop"}"#).unwrap();
+        fs::write(dir.join("model.safetensors.index.json"), r#"{"metadata":{"total_size":15032385536}}"#).unwrap();
+        let host = HostMemory {
+            mem_total_kb: Some(32 << 20), mem_available_kb: Some(32 << 20), hard_cap_kb: None, kfd_gfx: vec![], class: MemoryClass::Small,
+        };
+        let mut req = ServeVisionCheck {
+            checkpoint: dir, host: &host, streams: 1, ctx: 1_048_576, short_streams: 0, short_ctx: 0,
+            cache_mib: 0, reserve_override_mib: None, static_backend: true, kv_min_segments: 0, moe_base: MoeFit::default(),
+            ple_host_active: false, mtp_window: 0, kv_cache_dtype: None, expert_stream: None,
+        };
+        let large = check_serve_text_uma(&req);
+        req.ctx = 32_768;
+        let small = check_serve_text_uma(&req);
+        assert!(matches!(small, VisionUmaOutcome::Fit));
+        assert!(matches!(large, VisionUmaOutcome::Refuse(msg) if msg.contains("Inkling") && msg.contains("--ctx")));
+    }
+
+    #[test]
+    fn cgroup_v2_credits_only_clean_inactive_files() {
+        let tmp = TempDir::new("crucible-v2-clean");
+        let root = &tmp.0;
+        let group = root.join("fs/cgroup/job");
+        fs::create_dir_all(root.join("self")).unwrap();
+        fs::create_dir_all(&group).unwrap();
+        fs::write(root.join("self/cgroup"), "0::/job\n").unwrap();
+        fs::write(group.join("memory.max"), (120 * BYTES_PER_GIB).to_string()).unwrap();
+        fs::write(group.join("memory.current"), (115 * BYTES_PER_GIB).to_string()).unwrap();
+        let room = || cgroup_room(root, root).unwrap();
+        let stat = group.join("memory.stat");
+        assert_eq!(room(), 5 * BYTES_PER_GIB);
+        fs::write(&stat, "inactive_file 4096\nfile_dirty invalid\nfile_writeback 0").unwrap();
+        assert_eq!(room(), 5 * BYTES_PER_GIB);
+        fs::write(&stat, format!("inactive_file {}\nfile_dirty {}\nfile_writeback {}\nshmem {}\nunevictable {}\n",
+            110 * BYTES_PER_GIB, 2 * BYTES_PER_GIB, BYTES_PER_GIB, BYTES_PER_GIB, BYTES_PER_GIB)).unwrap();
+        assert_eq!(room(), 112 * BYTES_PER_GIB);
+        fs::write(&stat, format!("inactive_file 4096\nfile_dirty {}\nfile_writeback 1", u64::MAX)).unwrap();
+        assert_eq!(room(), 5 * BYTES_PER_GIB);
+    }
+
+    #[test]
+    fn cgroup_v1_credits_only_clean_inactive_files_in_the_subtree() {
+        let tmp = TempDir::new("crucible-v1-clean");
+        let root = &tmp.0;
+        let group = root.join("fs/cgroup/memory/job");
+        fs::create_dir_all(root.join("self")).unwrap();
+        fs::create_dir_all(&group).unwrap();
+        fs::write(root.join("self/cgroup"), "5:memory:/job/child\n").unwrap();
+        fs::write(group.join("memory.limit_in_bytes"), (64 * BYTES_PER_GIB).to_string()).unwrap();
+        fs::write(group.join("memory.usage_in_bytes"), (65 * BYTES_PER_GIB).to_string()).unwrap();
+        assert_eq!(cgroup_room(root, root), Some(0));
+        fs::write(group.join("memory.stat"), format!(
+            "inactive_file 0\ntotal_inactive_file {}\ntotal_dirty {}\ntotal_writeback {}\n",
+            56 * BYTES_PER_GIB, BYTES_PER_GIB, 2 * BYTES_PER_GIB)).unwrap();
+        assert_eq!(cgroup_room(root, root), Some(52 * BYTES_PER_GIB));
+    }
+
+    #[test]
+    fn incomplete_pressure_counters_do_not_create_free_ram() {
+        let tmp = TempDir::new("crucible-bad-usage");
+        let root = &tmp.0;
+        let group = root.join("fs/cgroup");
+        fs::create_dir_all(root.join("self")).unwrap();
+        fs::create_dir_all(&group).unwrap();
+        fs::write(root.join("self/cgroup"), "0::/\n").unwrap();
+        fs::write(group.join("memory.max"), (64 * BYTES_PER_GIB).to_string()).unwrap();
+        fs::write(group.join("memory.current"), "invalid").unwrap();
+        let available = probe_host(root, root).mem_available_kb;
+        assert_eq!(available, Some(0));
+        assert_eq!(parse_meminfo("MemAvailable: 7 kB\nCmaFree: -1 kB\n").1, Some(0));
+    }
+
+    #[test]
+    fn zero_pinnable_memory_cannot_be_reclaimed() {
+        let host = HostMemory {
+            mem_total_kb: Some(128 << 20), mem_available_kb: Some(0), hard_cap_kb: None, kfd_gfx: vec![], class: MemoryClass::Full128G,
+        };
+        assert_eq!(effective_budget_bytes(&host), Some(0));
+    }
+
+    #[test]
+    fn cma_is_not_pinnable() {
+        assert_eq!(parse_meminfo("MemAvailable: 7 kB\nCmaFree: 8 kB\n"), (None, Some(0)));
+    }
+
+    #[test]
+    fn legacy_memory_limit_can_be_lower_than_lxc_meminfo() {
+        let tmp = TempDir::new("crucible-legacy-limit");
+        let root = &tmp.0;
+        let group = root.join("fs/cgroup/memory/job");
+        fs::create_dir_all(root.join("self")).unwrap();
+        fs::create_dir_all(&group).unwrap();
+        fs::write(root.join("meminfo"), "MemTotal: 134217728 kB\nMemAvailable: 125829120 kB\n").unwrap();
+        fs::write(root.join("self/cgroup"), "5:memory:/job\n").unwrap();
+        fs::write(group.join("memory.limit_in_bytes"), (64 * BYTES_PER_GIB).to_string()).unwrap();
+        fs::write(group.join("memory.usage_in_bytes"), (9 * BYTES_PER_GIB).to_string()).unwrap();
+        let budget = admission_budget_bytes(&probe_host(root, root));
+        assert_eq!(budget, Some(55 * BYTES_PER_GIB));
+    }
+
+    #[test]
+    fn low_gtt_limits_admission_not_the_setup_target() {
+        let tmp = TempDir::new("crucible-gtt-target");
+        let root = &tmp.0;
+        let dev = root.join("class/drm/card0/device");
+        fs::create_dir_all(&dev).unwrap();
+        fs::write(root.join("meminfo"), "MemTotal: 98566144 kB\nMemAvailable: 94371840 kB\n").unwrap();
+        fs::write(dev.join("mem_info_gtt_total"), (47 * BYTES_PER_GIB).to_string()).unwrap();
+        fs::write(dev.join("mem_info_gtt_used"), "0").unwrap();
+        let host = probe_host(root, root);
+        let status = crate::cli::zero_config::check_kernel_gtt(root, root, &host);
+        assert_eq!(admission_budget_bytes(&host), Some(47 * BYTES_PER_GIB));
+        assert_eq!(host.mem_total_kb, Some(94 * KIB_PER_GIB));
+        assert!(status.contains("below"), "{status}");
+    }
+
+    #[test]
+    fn unreadable_gtt_usage_cannot_turn_host_ram_into_device_capacity() {
+        let tmp = TempDir::new("crucible-gtt-usage");
+        let root = &tmp.0;
+        let dev = root.join("class/drm/card0/device");
+        fs::create_dir_all(&dev).unwrap();
+        fs::write(root.join("meminfo"), "MemTotal: 134217728 kB\nMemAvailable: 125829120 kB\n").unwrap();
+        fs::write(dev.join("mem_info_gtt_total"), (47 * BYTES_PER_GIB).to_string()).unwrap();
+        let missing = probe_host(root, root);
+        fs::write(dev.join("mem_info_gtt_used"), "unknown").unwrap();
+        fs::write(dev.join("mem_info_vram_total"), (4 * BYTES_PER_GIB).to_string()).unwrap();
+        fs::write(dev.join("mem_info_vram_used"), BYTES_PER_GIB.to_string()).unwrap();
+        let partial = probe_host(root, root);
+        assert_eq!(admission_budget_bytes(&missing), Some(0));
+        assert_eq!(admission_budget_bytes(&partial), Some(3 * BYTES_PER_GIB));
+    }
+
+    #[test]
+    fn exhausted_gtt_without_vram_usage_does_not_count_vram_as_free() {
+        let tmp = TempDir::new("crucible-gtt-limit");
+        let root = &tmp.0;
+        let dev = root.join("class/drm/card0/device");
+        fs::create_dir_all(&dev).unwrap();
+        fs::write(root.join("meminfo"), "MemTotal: 134217728 kB\nMemAvailable: 125829120 kB\n").unwrap();
+        fs::write(dev.join("mem_info_gtt_total"), (96 * BYTES_PER_GIB).to_string()).unwrap();
+        fs::write(dev.join("mem_info_gtt_used"), u64::MAX.to_string()).unwrap();
+        fs::write(dev.join("mem_info_vram_total"), (4 * BYTES_PER_GIB).to_string()).unwrap();
+        let budget = effective_budget_bytes(&probe_host(root, root));
+        assert_eq!(budget, Some(0));
+    }
+
+    #[test]
+    fn hard_limits_survive_the_reclaimable_memory_allowance() {
+        let tmp = TempDir::new("crucible-hard-limits");
+        let root = &tmp.0;
+        let group = root.join("fs/cgroup/parent/job");
+        let dev = root.join("class/drm/card0/device");
+        for dir in [root.join("self"), group.clone(), dev.clone()] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        fs::write(root.join("meminfo"), "MemTotal: 134217728 kB\nMemAvailable: 125829120 kB\nCmaFree: 1048576 kB\n").unwrap();
+        fs::write(root.join("self/cgroup"), "0::/parent/job\n").unwrap();
+        fs::write(group.join("memory.max"), "max").unwrap();
+        let check = |gib: u64| {
+            let host = probe_host(root, root);
+            assert_eq!(host.mem_available_kb, Some(gib * KIB_PER_GIB));
+            assert_eq!(admission_budget_bytes(&host), Some(gib * BYTES_PER_GIB));
+        };
+        let parent = group.parent().unwrap();
+        fs::write(parent.join("memory.max"), (72 * BYTES_PER_GIB).to_string()).unwrap();
+        fs::write(parent.join("memory.current"), (8 * BYTES_PER_GIB).to_string()).unwrap();
+        check(64);
+        for (key, gib) in [("gtt_total", 96u64), ("gtt_used", 48), ("vram_total", 4), ("vram_used", 2)] {
+            fs::write(dev.join(format!("mem_info_{key}")), (gib * BYTES_PER_GIB).to_string()).unwrap();
+        }
+        check(50);
+        // The QSA planning allowance cannot turn a 50 GiB physical ceiling into 54 GiB at startup.
+        fs::write(root.join("config.json"), r#"{"model_type":"qwen4"}"#).unwrap();
+        fs::write(root.join("model.safetensors.index.json"), r#"{"metadata":{"total_size":53687091200}}"#).unwrap();
+        let host = probe_host(root, root);
+        let decision = check_serve_text_uma(&ServeVisionCheck {
+            checkpoint: root, host: &host, streams: 1, ctx: 4096, short_streams: 0, short_ctx: 0,
+            cache_mib: 0, reserve_override_mib: Some(1024), static_backend: false, kv_min_segments: 1,
+            moe_base: MoeFit::default(), ple_host_active: false, mtp_window: 0, kv_cache_dtype: None, expert_stream: None,
+        });
+        assert!(matches!(decision, VisionUmaOutcome::Refuse(msg) if msg.contains("50.0 GiB budget")));
+        fs::write(parent.join("memory.current"), u64::MAX.to_string()).unwrap();
+        check(0);
+    }
+
     #[test]
     fn parse_meminfo_and_classify_tiers() {
         let txt = "MemTotal:       131156768 kB\nMemFree:         2000000 kB\nMemAvailable:   120000000 kB\n";
@@ -2040,12 +2657,14 @@ mod tests {
         let host_128 = HostMemory {
             mem_total_kb: Some(125 * KIB_PER_GIB),
             mem_available_kb: Some(120 * KIB_PER_GIB),
+            hard_cap_kb: None,
             kfd_gfx: vec!["gfx1151".into()],
             class: MemoryClass::Full128G,
         };
         let host_96 = HostMemory {
             mem_total_kb: Some(93 * KIB_PER_GIB),
             mem_available_kb: Some(88 * KIB_PER_GIB),
+            hard_cap_kb: None,
             kfd_gfx: vec!["gfx1151".into()],
             class: MemoryClass::Mid96G,
         };
@@ -2300,6 +2919,7 @@ mod tests {
         let host = HostMemory {
             mem_total_kb: Some(128 * KIB_PER_GIB),
             mem_available_kb: Some((base + mtp + (6 << 30) + 3_762_492_672 + 222_797_824) / 1024),
+            hard_cap_kb: None,
             kfd_gfx: vec![],
             class: MemoryClass::Full128G,
         };

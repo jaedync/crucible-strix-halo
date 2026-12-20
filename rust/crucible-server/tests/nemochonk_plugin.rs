@@ -28,6 +28,7 @@ fn host(gib: u64, free: u64) -> HostMemory {
     HostMemory {
         mem_total_kb: total,
         mem_available_kb: Some(free << 20),
+        hard_cap_kb: None,
         class: classify_mem_kb(total),
         kfd_gfx: vec![],
     }

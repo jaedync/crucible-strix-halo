@@ -234,7 +234,7 @@ impl Admission<'_> {
             cache: self.cache_mib as u64 * MIB, reserve,
         };
         let available = self.host.mem_available_kb
-            .map(|a| a.min(self.host.mem_total_kb.unwrap_or(a)))
+            .map(|a| a.min(self.host.mem_total_kb.unwrap_or(a)).min(self.host.hard_cap_kb.unwrap_or(a)))
             .and_then(|kb| kb.checked_mul(1024))
             .ok_or("NemoChonk: cannot determine available UMA memory")?;
         if need.total() > available {
@@ -245,6 +245,10 @@ impl Admission<'_> {
     }
 
     fn select(&self, explicit: Option<i64>, mode: VisionMode) -> Result<(i64, u64, bool, bool), String> {
+        // The backend allocates whole segments even when the requested floor is smaller than one context.
+        let context_segments = (self.ctx.max(0) as u64).div_ceil(PAGE_TOKENS * PAGES_PER_SEGMENT);
+        let floor = if self.min_segments == 0 { 2 } else { self.min_segments };
+        let startup = Admission { min_segments: floor.max(context_segments), ..*self };
         let target = default_streams_for_class(self.host.class);
         let mut candidates = Vec::with_capacity(4);
         if let Some(streams) = explicit {
@@ -266,7 +270,7 @@ impl Admission<'_> {
         let mut last_err = String::new();
         for &vision in attempts {
             for &streams in &candidates {
-                match self.check(streams, AdmissionMode { exact, vision }) {
+                match startup.check(streams, AdmissionMode { exact, vision }) {
                     Ok((need, _)) => return Ok((streams, need.device(), vision, !vision && mode == VisionMode::Auto)),
                     Err(e) => last_err = e,
                 }
@@ -298,6 +302,7 @@ pub fn host_from_meminfo(text: &str) -> Result<HostMemory, String> {
     Ok(HostMemory {
         mem_total_kb: total,
         mem_available_kb: Some(free),
+        hard_cap_kb: None,
         kfd_gfx: Vec::new(),
         class: super::uma_fit::classify_mem_kb(total),
     })
@@ -426,14 +431,122 @@ mod tests {
     use crate::cli::options::VisionMode;
     use crate::cli::uma_fit::classify_mem_kb;
 
+    #[test]
+    fn preflight_uses_only_the_injected_memory_snapshot() {
+        use crate::cli::uma_fit::CAP_PROBES;
+        let parser = crate::cli::options::parser("crucible", "", 80);
+        let args = Args(parser.parse_args(&["nano".into(), "--streams=1".into()]).unwrap());
+        let probes = CAP_PROBES.get();
+        let run = |free| preflight(Path::new("missing-nano"), &args, &host_gib(128, free)).unwrap_err();
+        let ample = run(120);
+        let tight = run(32);
+        assert_eq!(CAP_PROBES.get(), probes);
+        assert!(ample.contains("params.json"), "{ample}");
+        assert!(tight.contains("32.0 GiB budget"), "{tight}");
+    }
+
     fn host_gib(total: u64, free: u64) -> HostMemory {
         let t = Some(total << 20);
         HostMemory {
             mem_total_kb: t,
             mem_available_kb: Some(free << 20),
+            hard_cap_kb: None,
             kfd_gfx: vec![],
             class: classify_mem_kb(t),
         }
+    }
+
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn nano_requires_tekken_and_all_mxfp4_markers(
+            tekken: bool, packed: bool, experts in prop::sample::select(vec![0i64, 512, i64::MAX]),
+            dim in prop::sample::select(vec![3072i64, -1, 4096]), householder in 2..=4i64,
+        ) {
+            let dir = std::env::temp_dir().join(format!("crucible-nano-metadata-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            if tekken { std::fs::write(dir.join("tekken.json"), "{}").unwrap(); }
+            let params = format!(r#"{{"dim":{dim},"n_layers":72,"vocab_size":262144,"gdp":{{"num_householder":{householder}}},"converted":{{"PackMxfp4RoutedExperts":{packed}}},"moe":{{"num_experts":{experts}}}}}"#);
+            std::fs::write(dir.join("params.json"), params).unwrap();
+            let expected = tekken && packed && experts == 512 && dim == 3072 && householder == 3;
+            prop_assert_eq!(is_nano(&dir), expected);
+            prop_assert_eq!(crucible_chat::template::model_family(&dir) == "nemochonk", expected);
+            prop_assert_eq!(crate::cli::formats::has_runnable_vision_tower(&dir), expected);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+
+        #[test]
+        fn draft_overlay_cannot_bypass_admission(ctx in 4096i64..=MAX_CONTEXT, streams in 1i64..=16, floor in 1i64..=256) {
+            let parser = crate::cli::options::parser("crucible", "", 80);
+            let mut argv = vec!["nano".into(), format!("--ctx={ctx}"), format!("--streams={streams}"),
+                format!("--kv-min-segments={floor}")];
+            let host = host_gib(128, 32);
+            let refused = |args: &[String]| {
+                let args = Args(parser.parse_args(args).unwrap());
+                preflight(Path::new("nano"), &args, &host).unwrap_err()
+            };
+            let base = refused(&argv);
+            argv.push("--draft-overlay=draft.safetensors".into());
+            prop_assert!(base.contains("UMA memory fit refused"));
+            prop_assert_eq!(refused(&argv), base);
+        }
+
+        #[test]
+        fn selected_layout_fits_whole_segments_or_refuses(
+            total in 32u64..=128, free in 0u64..=128, ctx in 4096i64..=MAX_CONTEXT,
+            explicit in prop::option::of(1i64..=16), resume: bool, reserve_mib in 1024i64..=16384,
+            cache_mib in 0i64..=12288, min_segments in 0u64..=256,
+        ) {
+            let host = host_gib(total, free);
+            let fit = Admission { host: &host, ctx, resume, reserve_mib, cache_mib, min_segments };
+            let exact = exact_mode().unwrap();
+            let floor = if min_segments == 0 { 2 } else { min_segments };
+            let minimum = (ctx as u64).div_ceil(65_536).max(floor) * 1024 * 412_160;
+            let available = total.min(free) << 30;
+            let budget = |n: i64, vision| {
+                let mut bytes = resident_bytes_for(ctx, exact, vision).unwrap() - ctx as u64 * 6440 + minimum;
+                bytes += 64 * MIB + n as u64 * (412_160 + 64 * ctx as u64 + MIB) + (n as u64 - 1) * 272 * MIB;
+                if resume && n > 1 { bytes += n as u64 * 32 * MIB; }
+                bytes
+            };
+            let extra = (cache_mib + reserve_mib) as u64 * MIB;
+            let min_slots = explicit.unwrap_or(1);
+            match fit.select(explicit, VisionMode::Auto) {
+                Ok((n, bytes, vision, degraded)) => {
+                    prop_assert!((1..=explicit.unwrap_or(default_streams_for_class(host.class))).contains(&n));
+                    prop_assert_eq!(explicit.unwrap_or(n), n);
+                    prop_assert_eq!(bytes, budget(n, vision));
+                    prop_assert!(bytes + extra <= available);
+                    prop_assert_eq!(vision, budget(min_slots, true) + extra <= available);
+                    prop_assert_ne!(vision, degraded);
+                }
+                Err(msg) => {
+                    prop_assert!(budget(min_slots, false) + extra > available);
+                    prop_assert!(msg.contains("shared KV pool") && msg.contains("state and scratch"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn default_floor_prices_two_segments_even_for_one_short_context() {
+        let host = host_gib(128, 120);
+        let one = Admission { host: &host, ctx: 65_536, resume: false, reserve_mib: 1024, cache_mib: 0, min_segments: 1 };
+        let default = Admission { min_segments: 0, ..one };
+        let bytes = |plan: Admission<'_>| plan.select(Some(1), VisionMode::Off).unwrap().1;
+        assert_eq!(bytes(default) - bytes(one), 1024 * 412_160);
+    }
+
+    #[test]
+    fn startup_requires_room_for_the_last_partial_segment() {
+        let mut host = host_gib(128, 120);
+        let context = 65_537;
+        let raw = admit_layout(&host, context, 1, false, 1024, 0).unwrap();
+        host.mem_available_kb = Some((raw + 1024 * MIB).div_ceil(1024));
+        let fit = Admission { host: &host, ctx: context, resume: false, reserve_mib: 1024, cache_mib: 0, min_segments: 1 };
+        assert!(fit.select(Some(1), VisionMode::Off).is_err());
     }
 
     #[test]
@@ -595,7 +708,9 @@ mod tests {
         // Ultra-tight 96 GB host (exact headroom for 1 stream text-only, < 2 streams) -> steps down cleanly to 1!
         let probe = host_gib(96, 88);
         let need_1 = admit_layout_for(&probe, 32768, 1, false, 1024, 0, AdmissionMode { exact: false, vision: false }).unwrap();
-        let avail_kb_for_1 = (need_1 + 1024 * MIB + 64 * MIB).div_ceil(1024);
+        // The raw layout prices 512 pages. Startup reserves two whole segments by default.
+        let extra_pages = 2 * PAGES_PER_SEGMENT - 512;
+        let avail_kb_for_1 = (need_1 + extra_pages * PAGE_BUDGET_BYTES + 1024 * MIB + 64 * MIB).div_ceil(1024);
         let mut ultra_tight = host_gib(96, 88);
         ultra_tight.mem_available_kb = Some(avail_kb_for_1);
         let (su, _, vu, du) =

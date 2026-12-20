@@ -162,7 +162,7 @@ pub fn inkling2_layout_fits_uma(
         .saturating_add(full_bytes)
         .saturating_add(short_bytes)
         .saturating_add(cache_bytes);
-    if need <= budget_bytes {
+    if need < u64::MAX && need <= budget_bytes {
         Ok(need)
     } else {
         Err(need)
@@ -1064,6 +1064,81 @@ mod tests {
     //! Mirrors the helper tests of server/tests/test_memory_fit.py.
     use super::*;
     const GIB: i64 = 1 << 30;
+
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn inkling_charges_each_slot_and_one_shared_cache(
+            ctx in 4096i64..=1_048_576, streams in 1i64..=16, split in 0i64..16,
+            cache in 0i64..=131_072, reserve in 1024u64..=131_072, draft: bool,
+        ) {
+            let cfg = crate::cli::formats::Inkling2Config::mini(true);
+            let short = split % streams;
+            // Inkling2 state.h and mtp_geometry.h: 48 short-conv rings, FP32 K and V.
+            let slot = |rows: u64| {
+                let swa = rows.min(1024);
+                let mtp = if draft { 2 * swa + rows } else { 0 };
+                48 * 6656 * 4 * 4 + (40 * swa + 8 * rows + mtp) * 8192
+            };
+            let need = (14 << 30) + ((reserve + cache as u64) << 20)
+                + (streams - short) as u64 * slot(ctx as u64) + short as u64 * slot(ctx as u64 / 2);
+            let fit = |budget, mtp| inkling2_layout_fits_uma(
+                budget, 14 << 30, reserve << 20, &cfg, streams - short, ctx, short, ctx / 2, cache, mtp,
+            );
+            prop_assert_eq!(fit(need, draft), Ok(need));
+            prop_assert_eq!(fit(need - 1, draft), Err(need));
+            prop_assert!(fit(need, false).is_ok());
+        }
+
+        #[test]
+        fn deepseek_charges_one_shared_pool_and_private_rollback(
+            ctx in 4096i64..=1_048_576, streams in 1i64..=16, prefill in 0i64..=4096,
+            cache in 0i64..=131_072, reserve in 1024u64..=131_072, draft: bool, vision: bool,
+        ) {
+            let cfg = crate::cli::formats::DeepseekV41Config::flash_41(true);
+            // kv_pool_layout.h: three ratio-2 sources and one uncompressed source.
+            let page = (3 * 32 + 64) * (288 + 68);
+            let pool = (ctx as u64).div_ceil(262_144).max(2) * 4096 * page;
+            let slot = deepseekv41_fixed_slot_bytes(&cfg, draft) + deepseekv41_rollback_bytes(&cfg, draft);
+            let pooled = streams as u64 * (slot + page) + page + pool;
+            prop_assert_eq!(deepseekv41_pooled_kv_and_slots_bytes(&cfg, streams, ctx, draft), pooled);
+            let fit = |budget, n, c, mtp, tower| deepseekv41_layout_fits_uma_with_vision(
+                budget, 48 << 30, reserve << 20, &cfg, n, c, 0, 0, cache, prefill, mtp, tower,
+            );
+            let result = fit(u64::MAX, streams, ctx, draft, vision);
+            if streams > 8 {
+                prop_assert_eq!(result, Err(u64::MAX));
+            } else {
+                let need = result.unwrap();
+                prop_assert!(need >= pooled + (48 << 30) + ((reserve + cache as u64) << 20));
+                prop_assert_eq!(fit(need, streams, ctx, draft, vision), Ok(need));
+                prop_assert_eq!(fit(need - 1, streams, ctx, draft, vision), Err(need));
+                // PlanDeepseekV41WorkspaceLayout reduces the integer row count at the 32 MiB
+                // score cap. Only the three aligned index buffers may shrink as context grows.
+                let index = |c: i64| {
+                    let rows = if prefill == 0 { 4096 } else { prefill.max(6) } as u64;
+                    let width = (c as u64).max(rows + 1);
+                    let scores = rows.min((32 << 20) / (4 * width));
+                    [width * 4, width.div_ceil(8) * 4, width].into_iter()
+                        .map(|stride| (scores * stride).next_multiple_of(256)).sum::<u64>()
+                };
+                let small = (ctx / 2).max(4096);
+                let previous = fit(u64::MAX, streams, small, draft, vision).unwrap();
+                prop_assert!(previous <= need + index(small).saturating_sub(index(ctx)));
+                prop_assert!(fit(need, streams.max(2) - 1, ctx, draft, vision).is_ok());
+                prop_assert!(fit(need, streams, ctx, false, vision).is_ok());
+                let text = fit(need, streams, ctx, draft, false).unwrap();
+                prop_assert_eq!(need - text, if vision { deepseekv41_vision_workspace_bytes(&cfg) } else { 0 });
+            }
+        }
+    }
+
+    #[test]
+    fn inkling_saturated_need_is_not_an_exact_fit() {
+        let cfg = super::super::formats::Inkling2Config::mini(true);
+        assert_eq!(inkling2_fits_uma(u64::MAX, u64::MAX, 0, &cfg, 1, 4096, 0, true), Err(u64::MAX));
+    }
 
     fn holder(pid: i64, name: &str, rss_gb: f64, gtt_gb: f64) -> Holder {
         Holder { pid: pid.to_string(), name: name.into(), rss: (rss_gb * 1e9).trunc(), gtt: (gtt_gb * 1e9).trunc() }

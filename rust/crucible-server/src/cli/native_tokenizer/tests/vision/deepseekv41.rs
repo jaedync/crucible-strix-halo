@@ -5,7 +5,7 @@ use crucible_chat::deepseekv41::{
     ASSISTANT, BOS, DSML, EOS, IMAGE, IMAGE_TOKEN_ID, PAD, REMINDER, SYSTEM, THINK_END, THINK_OPEN, USER,
 };
 
-fn dsv41_tokenizer(tag: &str) -> NativeTokenizer {
+pub(in crate::cli::native_tokenizer::tests) fn dsv41_tokenizer(tag: &str) -> NativeTokenizer {
     // Use high IDs for BOS/EOS/PAD so they do not collide with synthetic_hf_tokenizer_json's ASCII IDs 0..95.
     let added = [
         (BOS, 128_000),

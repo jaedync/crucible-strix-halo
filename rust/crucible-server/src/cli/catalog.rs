@@ -899,6 +899,7 @@ mod tests {
         let host_96 = HostMemory {
             mem_total_kb: Some(94 * 1024 * 1024),
             mem_available_kb: Some(90 * 1024 * 1024),
+            hard_cap_kb: None,
             kfd_gfx: vec!["gfx1151".into()],
             class: MemoryClass::Mid96G,
         };
@@ -1048,6 +1049,7 @@ mod tests {
         let small = HostMemory {
             mem_total_kb: Some(40 * 1024 * 1024),
             mem_available_kb: Some(20 * 1024 * 1024),
+            hard_cap_kb: None,
             kfd_gfx: vec![],
             class: MemoryClass::Small,
         };

@@ -1196,10 +1196,13 @@ pub fn glm5next_config(checkpoint: &Path) -> Result<Glm5NextConfig, String> {
             "glm5_next requires mla_use_nope=true and qk_rope_head_dim=0, got mla_use_nope={mla_use_nope} qk_rope_head_dim={qk_rope_head_dim}"
         ));
     }
+    // Compressed groups must fit entirely inside one paged KV block.
+    if !(1..=64).contains(&index_kpool) || 64 % index_kpool != 0 {
+        return Err(format!("glm5_next index_kpool must divide 64, got {index_kpool}"));
+    }
     if index_n_heads <= 0
         || index_head_dim <= 0
         || index_head_dim % 2 != 0
-        || !(1..=64).contains(&index_kpool)
         || index_topk <= 0
         || index_topk % index_kpool != 0
     {
@@ -1215,8 +1218,9 @@ pub fn glm5next_config(checkpoint: &Path) -> Result<Glm5NextConfig, String> {
     if max_pos <= 0 || max_pos > GLM5NEXT_MAX_POSITION_EMBEDDINGS {
         return Err(format!("glm5_next max_position_embeddings must be in [1, {GLM5NEXT_MAX_POSITION_EMBEDDINGS}], got {max_pos}"));
     }
-    if !(0..=8).contains(&num_nextn_predict_layers) {
-        return Err(format!("glm5_next num_nextn_predict_layers out of range: {num_nextn_predict_layers}"));
+    // Glm5NextKvSegTables has four draft rows and 32 MLA rows.
+    if !(0..=4).contains(&num_nextn_predict_layers) {
+        return Err(format!("glm5_next num_nextn_predict_layers must be in 0..=4, got {num_nextn_predict_layers}"));
     }
     if first_k_dense_replace < num_layers
         && (n_routed_experts <= 0 || num_experts_per_tok <= 0 || num_experts_per_tok > n_routed_experts)
@@ -1273,6 +1277,9 @@ pub fn glm5next_config(checkpoint: &Path) -> Result<Glm5NextConfig, String> {
         Some(_) => return Err("glm5_next layer_types must be a list of length num_hidden_layers".into()),
     };
     let num_mla_layers = layer_is_mla.iter().filter(|&&b| b).count() as i64;
+    if num_mla_layers > 32 {
+        return Err(format!("glm5_next supports at most 32 MLA layers, got {num_mla_layers}"));
+    }
     let num_kda_layers = num_layers - num_mla_layers;
 
     if let Some(lac) = lac_dict {
@@ -1647,16 +1654,30 @@ pub fn deepseekv41_config(checkpoint: &Path) -> Result<DeepseekV41Config, String
         vec![]
     };
     let kv_source_layer_ids = parse_dsv41_int_list(text_cfg, "kv_source_layer_ids", default_kv_sources)?;
-    let mut kv_seen = std::collections::BTreeSet::new();
+    // Dsv41KvSegTables has space for eight sources. Each page must contain whole groups.
+    // Small uncompressed configs used for standalone expert accounting have no KV sources.
+    if kv_source_layer_ids.len() > 8 || (kv_source_layer_ids.is_empty() && compress_ratios.iter().any(|&r| r > 0)) {
+        return Err("deepseek_v41 kv_source_layer_ids must contain 1 to 8 layers".into());
+    }
+    if kv_source_layer_ids.windows(2).any(|pair| pair[0] >= pair[1]) {
+        return Err("deepseek_v41 kv_source_layer_ids must be strictly increasing".into());
+    }
+    if text_cfg.contains_key("index_source_layer_ids") {
+        let index = parse_dsv41_int_list(text_cfg, "index_source_layer_ids", vec![])?;
+        if index.windows(2).any(|pair| pair[0] >= pair[1])
+            || index.iter().any(|&id| !(0..num_layers).contains(&id) || compress_ratios[id as usize] == 0)
+            || kv_source_layer_ids.iter().any(|id| !index.contains(id))
+        {
+            return Err("deepseek_v41 index_source_layer_ids must be increasing compressed layers including all KV sources".into());
+        }
+    }
     for &lid in &kv_source_layer_ids {
         if lid < 0 || lid >= num_layers {
             return Err(format!("deepseek_v41 kv_source_layer_id out of range: {lid}"));
         }
-        if !kv_seen.insert(lid) {
-            return Err(format!("deepseek_v41 duplicate kv_source_layer_id: {lid}"));
-        }
-        if compress_ratios[lid as usize] <= 0 {
-            return Err(format!("deepseek_v41 kv_source_layer_id {lid} has compress_ratio 0"));
+        let ratio = compress_ratios[lid as usize];
+        if ratio == 0 || 64 % ratio != 0 {
+            return Err(format!("deepseek_v41 kv_source_layer_id {lid} compress_ratio must divide 64, got {ratio}"));
         }
     }
 
@@ -2025,6 +2046,146 @@ pub fn context_body_mib(context: i64) -> i64 {
 mod tests {
     //! Mirrors the helper tests of server/tests/test_hy4_start.py (GenerationDefaultsTest, K4McStartTest's reads).
     use super::*;
+
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn family_and_projector_follow_metadata_not_folder_names(
+            kind in 0usize..6, text: bool, nested: bool, valid_hidden: bool,
+            tower: bool, patch: bool, trellis: bool, sidecar: bool, noise in prop::collection::vec(any::<u8>(), 0..64),
+        ) {
+            let dir = folder("family");
+            let model = ["qwen4_moe", "qwen4", "qwen4_exp", "glm5_next", "deepseek_v41", "inkling2_loop"][kind];
+            let suffix = if text && kind != 5 { "_text" } else { "" };
+            let hidden = if valid_hidden { 2048 } else { 0 };
+            let fields = match (kind, nested) {
+                (0, true) => format!(r#", "text_config":{{"hidden_size":{hidden}}}"#),
+                (0, false) => format!(r#", "hidden_size":{hidden}"#),
+                (3 | 4, _) if tower => r#", "vision_config":{}"#.to_string(),
+                _ => String::new(),
+            };
+            std::fs::write(dir.join("config.json"), format!(r#"{{"model_type":"{model}{suffix}"{fields}}}"#)).unwrap();
+            std::fs::write(dir.join("pack.json"), noise).unwrap();
+            let mut wm = crucible_chat::Dict::new();
+            if patch {
+                let name = if kind == 4 { "vision.patch_embed.proj.weight" } else { "model.visual.patch_embed.proj.weight" };
+                wm.insert(name.into(), Value::str("vision.safetensors"));
+            }
+            if trellis {
+                wm.insert("model.visual.blocks.0.attn.q_proj.trellis".into(), Value::str("vision.safetensors"));
+            }
+            let index = Value::Dict(crate::dict! {"weight_map" => Value::Dict(wm)});
+            std::fs::write(dir.join("model.safetensors.index.json"), crucible_chat::pyjson::dumps(&index)).unwrap();
+            if sidecar { std::fs::write(dir.join("vision_k6.safetensors"), [0]).unwrap(); }
+            let flags = || [is_qwen4_moe(&dir), is_qwen4_dense(&dir), is_flashnext(&dir), is_glm5next(&dir),
+                is_deepseekv41(&dir), is_inkling2(&dir)];
+            let mut expected = [false; 6];
+            expected[kind] = kind != 0 || valid_hidden;
+            prop_assert_eq!(flags(), expected);
+            let runnable = match kind { 3 | 4 => tower && patch, 5 => false, _ => sidecar || (patch && trellis) };
+            prop_assert_eq!(has_runnable_vision_tower(&dir), runnable);
+            prop_assert_eq!(flags(), expected);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+
+        #[test]
+        fn invalid_dimensions_and_broken_documents_fail_closed(
+            dimension in prop_oneof![Just("null".to_string()), Just("1.5".into()), Just("false".into()),
+                Just("[]".into()), Just("1e999".into()), Just("18446744073709551616".into()),
+                any::<i64>().prop_map(|n| n.to_string())], bytes in prop::collection::vec(any::<u8>(), 0..128),
+        ) {
+            let dir = folder("bad-dimensions");
+            for model in ["qwen4", "glm5_next", "deepseek_v41", "inkling2_loop"] {
+                let config = format!(r#"{{"model_type":"{model}","num_hidden_layers":{dimension}}}"#);
+                std::fs::write(dir.join("config.json"), config).unwrap();
+                let error = match model {
+                    "qwen4" => qwen4_dense_config(&dir).err(),
+                    "glm5_next" => glm5next_config(&dir).err(),
+                    "deepseek_v41" => deepseekv41_config(&dir).err(),
+                    _ => inkling2_config(&dir).err(),
+                };
+                if !dimension.parse::<i64>().is_ok_and(|n| (1..=1024).contains(&n)) {
+                    let family = model.trim_end_matches("_loop");
+                    prop_assert!(error.is_some_and(|msg| msg.contains(family)));
+                }
+            }
+            let bytes = [bytes.as_slice(), b"!"].concat();
+            std::fs::write(dir.join("tekken.json"), "{}").unwrap();
+            for file in ["config.json", "crucible_pack.json", "params.json"] {
+                std::fs::write(dir.join(file), &bytes).unwrap();
+            }
+            prop_assert!(!is_k4mc(&dir) && !crate::cli::nemochonk::is_nano(&dir));
+            prop_assert!(!is_qwen4(&dir) && !is_inkling2(&dir) && !is_glm5next(&dir) && !is_deepseekv41(&dir));
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+
+        #[test]
+        fn exl3_widths_and_sidecar_precedence(
+            key in prop::sample::select(vec!["vision_bits", "head_bits", "mtp_bits"]),
+            bits in -2i64..=18, mul1: bool, indexed: bool, raw: bool, quant: bool, mtp: bool, mc: bool,
+        ) {
+            let dir = folder("exl3");
+            let codebook = if mul1 { "mul1" } else { "unknown" };
+            for model in ["glm5_next", "deepseek_v41"] {
+                let config = format!(r#"{{"model_type":"{model}","quantization_config":{{"quant_method":"exl3","codebook":"{codebook}","{key}":{bits}}}}}"#);
+                std::fs::write(dir.join("config.json"), config).unwrap();
+                let (err, max) = if model == "glm5_next" { (glm5next_config(&dir).err(), 8) }
+                    else { (deepseekv41_config(&dir).err(), 16) };
+                prop_assert_eq!(err.is_none(), mul1 && (0..=max).contains(&bits));
+                if let Some(msg) = err {
+                    let field = if mul1 { key } else { "codebook" };
+                    prop_assert!(msg.contains(field));
+                }
+            }
+            let pack = if mc { K4MC_FORMAT } else { "other" };
+            std::fs::write(dir.join("crucible_pack.json"), format!(r#"{{"format":"{pack}"}}"#)).unwrap();
+            let expected = if mc { "config.k6.json" } else { "config.json" };
+            prop_assert_eq!(config_path(&dir, Some("k6-compact")), dir.join(expected));
+            std::fs::write(dir.join("config.json"), r#"{"model_type":"inkling2_loop"}"#).unwrap();
+            if mtp { std::fs::write(dir.join("mtp.safetensors"), [1]).unwrap(); }
+            prop_assert_eq!(inkling2_config(&dir).unwrap().has_mtp, mtp);
+            if indexed {
+                std::fs::write(dir.join("model.safetensors.index.json"), r#"{"weight_map":{"mtp.fc_hidden.trellis":"trunk.safetensors"}}"#).unwrap();
+            }
+            let mut fields = crucible_chat::Dict::new();
+            if raw { fields.insert("mtp.fc_hidden.weight".into(), Value::Null); }
+            if quant { fields.insert("mtp.fc_hidden.trellis".into(), Value::Null); }
+            let header = crucible_chat::pyjson::dumps(&Value::Dict(fields));
+            let mut shard = (header.len() as u64).to_le_bytes().to_vec();
+            shard.extend(header.as_bytes());
+            std::fs::write(dir.join("mtp4.safetensors"), shard).unwrap();
+            prop_assert_eq!(crate::cli::mtp_fetch::has_quantized_mtp_fc_hidden(&dir), !raw && (quant || indexed));
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn reject_geometry_outside_paged_kv_tables() {
+        // engine/model/{glm5next,deepseekv41}/kv_pool_layout.h: compressed groups cannot span pages.
+        let dir = folder("paged-geometry");
+        let invalid = [
+            ("glm5_next", r#""index_kpool":3,"index_topk":2046"#, "index_kpool"),
+            ("glm5_next", r#""num_nextn_predict_layers":5"#, "num_nextn_predict_layers"),
+            ("glm5_next", r#""num_hidden_layers":132"#, "MLA"),
+            ("deepseek_v41", r#""kv_source_layer_ids":[]"#, "kv_source_layer_ids"),
+            ("deepseek_v41", r#""kv_source_layer_ids":[8,2,14,20]"#, "kv_source_layer_ids"),
+            ("deepseek_v41", r#""index_source_layer_ids":[2,8,14]"#, "index_source_layer_ids"),
+            ("deepseek_v41", r#""kv_source_layer_ids":[2,3,4,5,6,7,8,9,10]"#, "kv_source_layer_ids"),
+            ("deepseek_v41", r#""num_hidden_layers":1,"compress_ratios":[3],"kv_source_layer_ids":[0]"#, "compress_ratio"),
+        ];
+        let mut missed = Vec::new();
+        for (model, fields, field) in invalid {
+            let config = format!(r#"{{"model_type":"{model}",{fields}}}"#);
+            std::fs::write(dir.join("config.json"), config).unwrap();
+            let error = if model == "glm5_next" { glm5next_config(&dir).err() } else { deepseekv41_config(&dir).err() };
+            if !error.as_ref().is_some_and(|msg| msg.contains(field)) {
+                missed.push((fields, error));
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(missed.is_empty(), "{missed:?}");
+    }
 
     fn folder(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("crs-fmt-{}-{tag}", std::process::id()));

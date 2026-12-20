@@ -11,7 +11,7 @@ use base64::Engine;
 use flate2::{write::ZlibEncoder, Compression, Crc};
 use std::io::Write;
 
-mod deepseekv41;
+pub(super) mod deepseekv41;
 mod glm;
 
 fn settings(family: &str) -> VisionSettings {

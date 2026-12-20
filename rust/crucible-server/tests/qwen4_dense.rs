@@ -355,6 +355,7 @@ fn qwen4_dense_uma_fit_zero_config_and_plugin_routing_end_to_end() {
     let host_96 = HostMemory {
         mem_total_kb: Some(93 * 1024 * 1024),
         mem_available_kb: Some(88 * 1024 * 1024),
+        hard_cap_kb: None,
         kfd_gfx: vec!["gfx1151".into()],
         class: MemoryClass::Mid96G,
     };
@@ -384,6 +385,7 @@ fn qwen4_dense_uma_fit_zero_config_and_plugin_routing_end_to_end() {
     let host_128 = HostMemory {
         mem_total_kb: Some(125 * 1024 * 1024),
         mem_available_kb: Some(120 * 1024 * 1024),
+        hard_cap_kb: None,
         kfd_gfx: vec!["gfx1151".into()],
         class: MemoryClass::Full128G,
     };

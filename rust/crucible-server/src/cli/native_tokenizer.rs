@@ -1061,8 +1061,17 @@ impl Tokenizer for NativeTokenizer {
         if !request.images.is_empty() {
             prefix = expand_pads(&prefix, &request.images, &self.vision)?.0;
         }
-        let n = if ids.len() >= prefix.len() && ids[..prefix.len()] == prefix[..] { prefix.len() as i64 } else { 0 };
-        Ok(Value::Int(n))
+        if ids.starts_with(&prefix) {
+            return Ok(Value::Int(prefix.len() as i64));
+        }
+        // Some templates add an EOS only to non-generating history. Keep the complete
+        // preceding turn, but never guess a cut inside a tag or a multibyte character.
+        if let Some((last, history)) = prefix.split_last() {
+            if self.stop_ids.contains(last) && ids.starts_with(history) {
+                return Ok(Value::Int(history.len() as i64));
+            }
+        }
+        self.shared_prefix_tokens(request, ids)
     }
 
     fn shared_prefix_tokens(&self, request: &Request, ids: &[i64]) -> Res<Value> {
@@ -1281,6 +1290,7 @@ mod tests {
     use super::*;
 
     mod vision;
+    mod properties;
 
     #[test]
     fn drain_utf8_buffers_incomplete_sequences() {
@@ -1309,7 +1319,7 @@ mod tests {
         assert!(tok.encode(&chat).is_err());
     }
 
-    /// Build a minimal valid ByteLevel HF tokenizer JSON covering printable ASCII + newline and the given added tokens.
+    /// Keep the original ASCII IDs and cover all 256 bytes for Unicode round trips.
     fn synthetic_hf_tokenizer_json(added: &[(&str, u32)]) -> String {
         let mut vocab = Dict::new();
         let mut id = 0i64;
@@ -1321,6 +1331,15 @@ mod tests {
         for b in 0x21u8..=0x7Eu8 {
             vocab.insert((b as char).to_string(), Value::Int(id));
             id += 1;
+        }
+        let mut alphabet: Vec<_> = crucible_chat::tokenizers::pre_tokenizers::byte_level::ByteLevel::alphabet()
+            .into_iter().collect();
+        alphabet.sort_unstable();
+        for c in alphabet {
+            if !vocab.contains_key(&c.to_string()) {
+                vocab.insert(c.to_string(), Value::Int(id));
+                id += 1;
+            }
         }
         for &(tok, tid) in added {
             vocab.insert(tok.to_string(), Value::Int(i64::from(tid)));

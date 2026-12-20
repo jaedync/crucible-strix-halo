@@ -317,6 +317,41 @@ mod tests {
     use super::*;
     use crate::cli::memory_fit::glm5next_layout_fits_uma;
 
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn paged_glm_geometry_and_admission(
+            ctx in 4096i64..=1_048_576, streams in 1i64..=16, prefill in 0i64..=4096,
+            cache in 0i64..=131_072, reserve in 1024u64..=131_072, mtp: bool, vision: bool, exact: bool,
+        ) {
+            let cfg = Glm5NextConfig::flash_53(true);
+            let run = GlmRun { prefill, mtp, vision, exact, ..Default::default() };
+            // kv_pool_layout.h: 11 MLA layers, one draft layer sharing the target index.
+            let page = 64 * (11 * (516 + 64) + 516);
+            let pool = (ctx as u64).div_ceil(32_768).max(2) * 512 * page;
+            let slots = streams as u64 * fixed_slot_bytes(&cfg) + (streams as u64 + 1) * page;
+            prop_assert_eq!(pooled_kv_and_slots_bytes(&cfg, streams, ctx), slots + pool);
+            let fit = |budget, n, c, opts| glm5next_layout_fits_uma(
+                budget, 48 << 30, reserve << 20, &cfg, n, c, 0, 0, cache, opts,
+            );
+            let result = fit(u64::MAX, streams, ctx, run);
+            if streams > 8 {
+                prop_assert_eq!(result, Err(u64::MAX));
+            } else {
+                let need = (48 << 30) + ((reserve + cache as u64) << 20) + slots + pool + scratch(&cfg, ctx, streams, run);
+                prop_assert_eq!(fit(need, streams, ctx, run), Ok(need));
+                prop_assert_eq!(fit(need - 1, streams, ctx, run), Err(need));
+                prop_assert!(fit(need, streams, ctx / 2, run).is_ok());
+                prop_assert!(fit(need, streams.max(2) - 1, ctx, run).is_ok());
+                let text = GlmRun { vision: false, ..run };
+                let target = GlmRun { mtp: false, ..run };
+                prop_assert!(fit(need, streams, ctx, text).is_ok());
+                prop_assert!(fit(need, streams, ctx, target).is_ok());
+            }
+        }
+    }
+
     #[test]
     fn exact_constructor_sizes_and_one_byte_boundaries() {
         let cfg = Glm5NextConfig::flash_53(false);
