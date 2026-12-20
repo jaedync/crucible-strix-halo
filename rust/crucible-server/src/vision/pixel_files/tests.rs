@@ -35,12 +35,12 @@ const SIZE: u64 = 256 * 256 * 3;
 proptest::proptest! {
     #[test]
     fn staging_accounts_for_pending_bytes_and_margin(
-        size in 1u64..=SIZE, pending in 0u64..=SIZE, free in SHM_MARGIN..=SHM_MARGIN + 2 * SIZE,
+        size in 1u64..=SIZE, pending in 0u64..=SIZE, free in 0u64..=SHM_MARGIN + 2 * SIZE,
     ) {
         let store = PixelStore::new(None, None).with_free_bytes(move |_| Some(free));
         let mut state = store.lock();
         state.pending = pending;
-        proptest::prop_assert_eq!(store.has_room(&state, size), free - SHM_MARGIN >= size + pending);
+        proptest::prop_assert_eq!(store.has_room(&state, size), free.saturating_sub(SHM_MARGIN) >= size + pending);
     }
 }
 

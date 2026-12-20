@@ -812,3 +812,18 @@ fn close_releases_flock_while_spawned_child_is_alive() {
     cap2.close().unwrap();
 }
 
+#[test]
+fn empty_spool_recovers_during_live_append() {
+    let s = Scratch::new("empty-spool-live");
+    let path = s.0.join(format!("draft-tokens-{}.bin", format_utc_day(DAY)));
+    let budget = (spool_header().len() + RECORD_HEADER_SIZE + 8) as u64;
+    let cap = DraftCapture::with_clock(s.0.clone(), "tokens", budget, false, fixed_clock(DAY)).unwrap();
+    // Simulate a 0-byte spool file left after O_CREAT + failed write_all on a live server.
+    fs::write(&path, b"").unwrap();
+    cap.record_turn(false, false, &[1], &[2]).unwrap();
+    cap.close().unwrap();
+    let raw = fs::read(&path).unwrap();
+    assert!(raw.windows(canary_bytes().len()).any(|w| w == canary_bytes()));
+    assert_eq!(read_spool(&path).unwrap(), vec![("chat".into(), vec![1], vec![2])]);
+}
+

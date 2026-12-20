@@ -519,7 +519,16 @@ impl DraftCapture {
         }
         shield_folder(&self.dir)?;
         let path = self.dir.join(format!("draft-tokens-{day}.bin"));
-        let is_new = !path.exists();
+        let is_new = match fs::symlink_metadata(&path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(CaptureErr::io(io::Error::from_raw_os_error(libc::ELOOP)));
+                }
+                meta.len() == 0
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => true,
+            Err(err) => return Err(CaptureErr::io(err)),
+        };
         if !is_new {
             self.upgrade_spool(&path, day)?;
         }

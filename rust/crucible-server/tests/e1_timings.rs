@@ -111,7 +111,7 @@ fn finite(result: &Dict) -> bool {
 
 #[test]
 fn timings_keep_unrepresentable_intervals_and_rates_out_of_json() {
-    for first in [f64::MAX, f64::MIN_POSITIVE, f64::INFINITY] {
+    for first in [f64::MAX, f64::MIN_POSITIVE, f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
         let job = turn(Some(0.0), Some(first), Some(2.0));
         let result = timings(&[job], 1000, 1, None, None, None).unwrap();
         assert!(finite(&result), "{result:?}");

@@ -84,7 +84,7 @@ pub fn reserve_word(word: Option<&str>) -> bool {
 
 /// plain_max_tokens: the max_tokens of a plain request, or None when the request runs YaRN.
 pub fn plain_max_tokens(prompt_count: i64, max_tokens: i64, reserve: i64) -> Option<i64> {
-    let room = ROPE_NATIVE_POSITIONS - prompt_count + 1;
+    let room = ROPE_NATIVE_POSITIONS.saturating_sub(prompt_count).saturating_add(1);
     if max_tokens.min(reserve) > room {
         return None;
     }
