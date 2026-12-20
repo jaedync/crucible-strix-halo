@@ -101,7 +101,12 @@ impl Payload {
         fields.insert("max_tokens".into(), Value::Int(remaining_max_tokens));
         fields.shift_remove("ids");
         // Single-use PD tickets are already consumed on the initial open; resumed turns recover locally.
-        fields.shift_remove("pd_ticket");
+        if fields.shift_remove("pd_ticket").is_some()
+            && fields.get("cache_control").and_then(Value::as_str) == Some("refresh")
+        {
+            // Only auto requests qualify for PD. The refresh override belongs to the ticket.
+            fields.insert("cache_control".into(), Value::str("auto"));
+        }
         fields.shift_remove("pd_full_logits");
         if fields.contains_key("constraint") && !fields.contains_key("constraint_from") {
             fields.insert("constraint_from".into(), Value::Int(original_prompt_len));
