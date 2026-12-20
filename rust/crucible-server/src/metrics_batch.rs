@@ -170,7 +170,10 @@ pub fn prefix_cache_line(
     fields.insert("hit_pct".into(), Value::Float(hit_pct));
     fields.insert("prefill_tokens".into(), Value::Int(prefill));
     if let Some(s) = restore_s.filter(|s| s.is_finite() && *s >= 0.0) {
-        fields.insert("restore_ms".into(), Value::Float(round_float(s * 1000.0, 2)));
+        let ms = round_float(s * 1000.0, 2);
+        if ms.is_finite() {
+            fields.insert("restore_ms".into(), Value::Float(ms));
+        }
     }
     fields.insert("cache_control".into(), Value::str(mode));
     let options = DumpOptions { allow_nan: false, ..DumpOptions::python(true) };
@@ -419,6 +422,14 @@ mod tests {
         assert_eq!(
             neg,
             r#"crucible_prefix_cache {"request_id": 11, "prompt_tokens": 0, "cached_tokens": 0, "hit_pct": 0.0, "prefill_tokens": 0, "cache_control": "auto"}"#
+        );
+
+        // Huge restore_s that overflows f64 when multiplied by 1000 must omit restore_ms cleanly.
+        let huge = prefix_cache_line(&Value::Int(12), None, 100, 50, Some(1e306), Some("auto"));
+        assert!(!huge.contains("unloggable metrics"), "{huge}");
+        assert_eq!(
+            huge,
+            r#"crucible_prefix_cache {"request_id": 12, "prompt_tokens": 100, "cached_tokens": 50, "hit_pct": 50.0, "prefill_tokens": 50, "cache_control": "auto"}"#
         );
     }
 

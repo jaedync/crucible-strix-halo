@@ -125,15 +125,9 @@ pub const SERVER_ONLY_VARIABLES: [&str; 6] = [
 ];
 
 /// Resolve opt-in prefix-cache telemetry logging from `--log-prefix-cache` or `CRUCIBLE_LOG_PREFIX_CACHE`.
-/// Default off; explicit CLI flag wins over a falsy env value.
+/// Default off; explicit CLI flag wins over env value.
 pub fn log_prefix_cache_enabled(flag: bool, env_value: Option<&str>) -> bool {
-    if flag {
-        return true;
-    }
-    let Some(v) = env_value.map(str::trim) else {
-        return false;
-    };
-    !v.is_empty() && !matches!(v.to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off")
+    flag || env_value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
 }
 /// server/hosts.py: ALLOWED_HOSTS_ENV
 pub const ALLOWED_HOSTS_ENV: &str = "CRUCIBLE_ALLOWED_HOSTS";
@@ -1799,7 +1793,7 @@ mod tests {
         for truthy in ["1", "true", "TRUE", "yes", "on", " 1 "] {
             assert!(log_prefix_cache_enabled(false, Some(truthy)), "{truthy}");
         }
-        for falsy in ["", "   ", "0", "false", "FALSE", "no", "off"] {
+        for falsy in ["", "   ", "0", "false", "FALSE", "no", "off", "disabled", "2", "invalid"] {
             assert!(!log_prefix_cache_enabled(false, Some(falsy)), "{falsy}");
         }
     }

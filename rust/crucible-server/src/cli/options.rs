@@ -956,7 +956,7 @@ fn actions() -> Vec<Action> {
             default: Arg::Bool(false),
             default_is_str: false,
             metavar: None,
-            help: Some("Log one stderr line per opened request with prefix-cache hit and miss counts. CRUCIBLE_LOG_PREFIX_CACHE=1 does the same. Off by default.".into()),
+            help: Some("Log one stderr line per completed request with prefix-cache hit and miss counts. CRUCIBLE_LOG_PREFIX_CACHE=1 does the same. Off by default.".into()),
             required: false,
         },
         Action {

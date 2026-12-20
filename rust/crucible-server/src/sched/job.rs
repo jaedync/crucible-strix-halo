@@ -35,6 +35,8 @@ pub struct SchedJob {
     /// Nonzero only for a warm estimate that can be corrected once at open.
     pub(super) pd_threshold: AtomicUsize,
     pub(super) pd_lease: Mutex<Option<Box<super::pd::Lease>>>,
+    /// Effective wire `cache_control` sent on the latest open (captures PD `"refresh"` overrides across resume).
+    wire_cache_control: Mutex<Option<String>>,
 }
 
 /// Options of a new job (the dataclass fields that a caller sets).
@@ -88,6 +90,7 @@ impl SchedJob {
             session_key: AtomicU64::new(0),
             pd_threshold: AtomicUsize::new(0),
             pd_lease: Mutex::new(None),
+            wire_cache_control: Mutex::new(None),
         });
         if let Some(first) = &job.after {
             *lock(&first.successor) = Some(Arc::downgrade(&job));
@@ -198,6 +201,16 @@ impl SchedJob {
             0 => None,
             k => Some(k),
         }
+    }
+
+    pub fn set_wire_cache_control(&self, mode: Option<&str>) {
+        *lock(&self.wire_cache_control) = mode.map(str::to_string);
+    }
+
+    pub fn wire_cache_control(&self) -> Option<String> {
+        lock(&self.wire_cache_control)
+            .clone()
+            .or_else(|| self.payload.fields.get("cache_control").and_then(Value::as_str).map(str::to_string))
     }
 
     /// token in payload["stop_ids"]

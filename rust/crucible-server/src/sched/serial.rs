@@ -259,7 +259,8 @@ fn serial_run(shared: &Shared, link: &dyn EngineLink, job: &Arc<SchedJob>) -> Sc
                 .filter(|&p| p >= 0)
                 .unwrap_or_else(|| job.ids_len());
             let cached_tokens = lines::int_of(event.get("cached_tokens"))
-                .filter(|c| (0..=prompt_tokens).contains(c))
+                .filter(|&c| c >= 0)
+                .map(|c| c.clamp(0, prompt_tokens))
                 .unwrap_or(0);
             let restore_s = lines::restore_seconds_of(&event);
             let cache_control = job.payload.fields.get("cache_control").and_then(Value::as_str);
