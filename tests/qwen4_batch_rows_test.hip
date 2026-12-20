@@ -8,6 +8,8 @@
 #include "../engine/layers/hc_int8.h"
 #include "../engine/layers/hc_wmma.h"
 #include "../engine/layers/qwen4_kernels.h"
+#include "../engine/layers/ops.h"
+#include "../engine/runtime/batch_spec_contract.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -106,6 +108,27 @@ void CheckRows(const std::string& name, Dev<float>& out, int ld, int width, cons
     if (rows_bad) bad += " R=" + std::to_string(R) + "(" + std::to_string(rows_bad) + " rows)";
   }
   Expect(bad.empty(), name + (bad.empty() ? ": every row of R = 1..16 equals its 1-row launch" : ": differs at" + bad));
+}
+
+void MtpStackCase() {
+  Dev<uint16_t> embed(kHidden);
+  Dev<int> tok(kRows);
+  Dev<float> stacks(kRows * kWide), ne(kHidden), nh(kWide);
+  Dev<float> e(kRows * kHidden), n(kRows * kWide);
+  embed.Fill(0, 71, 1.f);
+  stacks.Fill(4, 72, 1.f);
+  ne.Fill(5, 73, 1.f);
+  nh.Fill(5, 74, 1.f);
+  MtpPrepKernel<<<kRows, 1024>>>(embed.p, tok.p, static_cast<const float*>(stacks.p), ne.p, nh.p, e.p, n.p);
+  const auto ref = n.Get();
+  MtpStackRows rows{};
+  for (int r = 0; r < kRows; ++r) rows.Bind(r, stacks.p + (kRows - 1 - r) * kWide, 1);
+  MtpPrepKernel<<<kRows, 1024>>>(embed.p, tok.p, rows, ne.p, nh.p, e.p, n.p);
+  const auto got = n.Get();
+  bool same = true;
+  for (int r = 0; r < kRows; ++r)
+    same &= std::memcmp(got.data() + r * kWide, ref.data() + (kRows - 1 - r) * kWide, sizeof(float) * kWide) == 0;
+  Expect(same, "MTP indirect stack rows equal contiguous rows in reverse order");
 }
 
 void OprojCases() {
@@ -392,6 +415,7 @@ void HcCase() {
 }  // namespace
 
 int main() {
+  MtpStackCase();
   OprojCases();
   ProjCases();
   MoeCase();

@@ -83,7 +83,29 @@ void LifetimeTest() {
   }
 }
 
+void TestQsaFlatPrefix() {
+  std::vector<int32_t> ids;
+  assert(!QsaFlatPrefix(ids, 1));
+  for (int first : {0, 7, 255, 256, 511, 65535, 65536, -1}) {
+    ids.clear();
+    for (int n = 1; n <= 257; ++n) {
+      ids.push_back(first + n - 1);
+      const bool fits = first >= 0 && first < 65536 && first / 256 == ids.back() / 256;
+      for (int end : {64 * n - 63, 64 * n}) assert(QsaFlatPrefix(ids, end) == fits);
+      assert(!QsaFlatPrefix(ids, 64 * n + 1));
+      if (n > 1) {
+        ++ids[n / 2];
+        assert(!QsaFlatPrefix(ids, 64 * n));
+        assert(QsaFlatPrefix(ids, 1) == (first >= 0 && first < 65536));
+        --ids[n / 2];
+      }
+    }
+  }
+  assert(!QsaFlatPrefix(ids, 0));
+}
+
 int main() {
+  TestQsaFlatPrefix();
   assert(CompactStateFlag(nullptr) && !CompactStateFlag("0") && CompactStateFlag("1"));
   Reject([] { CompactStateFlag("yes"); });
   // Compact state is default on (unset or 1); 0 opts out to full storage, and malformed values still fail.

@@ -66,10 +66,9 @@ bool Check(int width, bool mapped) {
   }
   return true;
 }
-// The production Q8 checkpoint exercises all five layer boundaries. The two contexts
-// have different absolute positions, ring wrap, and different attention split counts.
-bool CheckPair(const char* dir) {
-  DFlash2Drafter drafter(dir, true, 2);
+// Compare both packed layouts against solo proposals across wrap and split boundaries.
+bool CheckPacked(const char* dir) {
+  DFlash2Drafter drafter(dir, true, 4);
   Buffer<uint16_t> embed(size_t(kDFlashMaskTokenId + 1) * kHidden);
   Buffer<float> aux(8 * kWide), output(kDFlashProposals * kHidden), logits(kDFlashProposals * 128);
   std::mt19937 rng(901);
@@ -77,7 +76,7 @@ bool CheckPair(const char* dir) {
   for (auto& x : input) x = (int(rng() % 1024) - 512) / 512.f;
   HIP_OK(hipMemcpy(aux.ptr, input.data(), input.size() * sizeof(float), hipMemcpyHostToDevice));
   HIP_OK(hipMemset(logits.ptr, 0, kDFlashProposals * 128 * sizeof(float)));
-  for (int token : {31, 47, kDFlashMaskTokenId}) {
+  for (int token : {31, 47, 53, 73, kDFlashMaskTokenId}) {
     std::vector<uint16_t> row(kHidden);
     for (auto& x : row) x = DFlashFloatToBf16((int(rng() % 1024) - 512) / 4096.f);
     HIP_OK(hipMemcpy(embed.ptr + size_t(token) * kHidden, row.data(), row.size() * sizeof(uint16_t), hipMemcpyHostToDevice));
@@ -85,27 +84,52 @@ bool CheckPair(const char* dir) {
   for (int layer : kDFlashTargetLayers) drafter.CaptureLayer(layer, aux.ptr, kWide, 8);
   drafter.CommitContext(0, 4, 8);
   for (int i = 0; i < 40; ++i) drafter.CommitContext(1, 1984 + i * 8, 8);
-  const DFlashStep a = drafter.Step(0, 12, 31), b = drafter.Step(1, 2304, 47);
-  auto run = [&](int slot, DFlashStep step, DFlashPartner peer = {}) {
-    drafter.ForwardBlock(embed.ptr, nullptr, true, slot, step, output.ptr, nullptr, peer);
-    drafter.LaunchSelector(output.ptr, logits.ptr, 128, 128, nullptr, step, nullptr,
-                           peer.slot < 0 ? -1 : peer.step.anchor);
+  drafter.CommitContext(2, 256, 3);
+  drafter.CommitContext(3, 2046, 7);
+  const std::array steps{drafter.Step(0, 12, 31), drafter.Step(1, 2304, 47),
+                         drafter.Step(2, 259, 53), drafter.Step(3, 2053, 73)};
+  auto run = [&](int slot, std::span<const DFlashPartner> peers = {}) {
+    drafter.ForwardBlock(embed.ptr, nullptr, true, slot, steps[slot], output.ptr, nullptr, peers);
+    drafter.LaunchSelector(output.ptr, logits.ptr, 128, 128, nullptr, steps[slot], nullptr, peers);
     std::vector<float> h(kDFlashProposals * kHidden);
     HIP_OK(hipMemcpy(h.data(), output.ptr, h.size() * sizeof(float), hipMemcpyDeviceToHost));
     return std::pair{h, drafter.ReadSelection()};
   };
-  const auto [packed, selection] = run(0, a, {1, b});
-  const auto pair = DFlashUnpackPair(selection);
-  for (int slot = 0; slot < 2; ++slot) {
-    const auto [solo, ref] = run(slot, slot ? b : a);
-    for (int r = 0; r < kDFlashHalf - 1; ++r) {
-      const int row = slot * kDFlashHalf + r;
-      if (std::memcmp(packed.data() + row * kHidden, solo.data() + r * kHidden, kHidden * sizeof(float)) ||
-          ref.tokens[r] < 0 || ref.tokens[r] != pair[slot].tokens[r] || ref.margins[r] != pair[slot].margins[r]) {
-        std::fprintf(stderr, "paired DFlash2 mismatch at slot %d row %d\n", slot, r);
-        return false;
+  // Project adjacent, gapped and wrapped slices. Compare after resetting the
+  // windows and projecting exactly the same rows one slot at a time.
+  const std::array<DFlashCommitSpan, 4> slices{{{0, 4, 0, 2}, {1, 2300, 2, 1}, {2, 8, 4, 2}, {3, 2047, 6, 2}}};
+  for (int n : {2, 4}) {
+    const int width = kDFlashBlock / n;
+    std::vector<DFlashPartner> peers;
+    for (int i = 1; i < n; ++i) peers.push_back({i, steps[i]});
+    const auto [packed, selection] = run(0, peers);
+    for (int slot = 0; slot < n; ++slot) {
+      const auto [solo, ref] = run(slot);
+      if (slot && selection.tokens[slot * width - 1] != -1) return false;
+      for (int r = 0; r < width - 1; ++r) {
+        const int row = slot * width + r;
+        if (std::memcmp(packed.data() + row * kHidden, solo.data() + r * kHidden, kHidden * sizeof(float)) ||
+            ref.tokens[r] < 0 || ref.tokens[r] != selection.tokens[row] || ref.margins[r] != selection.margins[row]) {
+          std::fprintf(stderr, "packed DFlash2 mismatch at width %d slot %d row %d\n", width, slot, r);
+          return false;
+        }
       }
     }
+  }
+  for (const auto& s : slices) drafter.Reset(s.slot);
+  drafter.CommitPacked(slices);
+  for (const auto& s : slices) {
+    auto probe = [&] {
+      const auto step = drafter.Step(s.slot, s.pos + s.count, steps[s.slot].anchor);
+      drafter.ForwardBlock(embed.ptr, nullptr, true, s.slot, step, output.ptr);
+      std::vector<float> h(kDFlashProposals * kHidden);
+      HIP_OK(hipMemcpy(h.data(), output.ptr, h.size() * sizeof(float), hipMemcpyDeviceToHost));
+      return h;
+    };
+    const auto packed = probe();
+    drafter.Reset(s.slot);
+    drafter.CommitContext(s.slot, s.pos, s.count, s.first);
+    if (packed != probe()) return false;
   }
   return true;
 }
@@ -114,6 +138,6 @@ bool CheckPair(const char* dir) {
 int main(int argc, char** argv) {
   for (int width : {128, 65536, 66816, 98304, kVocab})
     if (!Check(width, width != kVocab)) return 1;
-  if (argc == 2 && !CheckPair(argv[1])) return 1;
+  if (argc == 2 && !CheckPacked(argv[1])) return 1;
   std::puts("qwen4_dflash2_selector_test: PASS");
 }

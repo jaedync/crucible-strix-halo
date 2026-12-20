@@ -147,6 +147,21 @@ void CheckDispatch(int end) {
   run(storage.paged, true, &window);
   Equal(expected, xh, "gathered prefill order");
   if (window.copied != end) std::abort();
+
+  // A contiguous prefix may start inside a nonzero segment. Cache writes and
+  // index scoring stay paged even when flash reads directly from that segment.
+  std::vector<int32_t> ids(storage.ids.size());
+  std::iota(ids.begin(), ids.end(), 259);
+  if (!QsaFlatPrefix(ids, end)) std::abort();
+  storage.table.Set(ids);
+  FillKv(storage.k, storage.pk, ids, 11);
+  FillKv(storage.v, storage.pv, ids, 13);
+  FillPool<true><<<end / 4, 128>>>(storage.flat, storage.paged);
+  const size_t offset = size_t(ids.front()) * 64 * kQsaKvWidth;
+  QsaKvWindow direct{reinterpret_cast<__half*>(storage.pk.p) + offset,
+                     reinterpret_cast<__half*>(storage.pv.p) + offset, end, end};
+  run(storage.paged, true, &direct);
+  Equal(expected, xh, "direct prefill order");
 }
 
 void Check(int end, int layout, bool bf16) {

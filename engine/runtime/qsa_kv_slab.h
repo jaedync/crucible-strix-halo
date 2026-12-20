@@ -257,6 +257,19 @@ class QsaUnifiedKvSlab final : public QsaKvSlabBackend {
 
   const QsaPagedLayerSegs* LayerSegsPtr(int qsa_idx) const noexcept { return dev_layer_segs_.at(size_t(qsa_idx)); }
   const int32_t* SlotPageIdsPtr(int slot) const noexcept { return dev_slot_page_ids_.at(size_t(slot)); }
+  // Only the flash stage can use these addresses. The index pool keeps its paged layout.
+  std::pair<__half*, __half*> FlatPrefix(int slot, int layer, int end) const {
+    const int qi = TrunkQsaIndex(layer);
+    if (slot < 0 || slot >= max_slots_ || qi < 0 || kv_layout_ != kQsaKvLayoutFp16) return {};
+    const auto& ids = host_slot_pages_[slot];
+    if (!QsaFlatPrefix(ids, end)) return {};
+    const uint32_t seg = uint32_t(ids.front()) >> kQsaSegShift;
+    const size_t page = uint32_t(ids.front()) & kQsaSegMask;
+    const auto& layer_segs = host_layer_segs_[qi];
+    if (!layer_segs.k[seg] || !layer_segs.v[seg]) return {};
+    return {reinterpret_cast<__half*>(layer_segs.k[seg] + page * k_page_bytes_),
+            reinterpret_cast<__half*>(layer_segs.v[seg] + page * v_page_bytes_)};
+  }
   size_t PagePayloadBytes() const noexcept { return page_payload_bytes_; }
   int KvLayout() const noexcept { return kv_layout_; }
   bool PoolBf16() const noexcept { return pool_bf16_; }

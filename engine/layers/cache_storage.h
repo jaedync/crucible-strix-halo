@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <exception>
 #include <functional>
+#include <span>
 #include <stdexcept>
 #include <string_view>
 #include <type_traits>
@@ -231,6 +232,20 @@ inline constexpr uint32_t kQsaMaxSegments = 256;
 inline constexpr uint32_t kQsaOverflowSegId = kQsaMaxSegments;       // 256
 inline constexpr uint32_t kQsaSegTableSlots = kQsaMaxSegments + 1;   // 257
 #endif
+
+// A flat view is valid only within one allocation. Consecutive encoded IDs
+// across a segment boundary do not imply consecutive K or V addresses.
+inline bool QsaFlatPrefix(std::span<const int32_t> ids, int end) {
+  if (end <= 0) return false;
+  const size_t pages = (size_t(end) + 63) / 64;
+  if (pages > ids.size()) return false;
+  const auto first = static_cast<uint32_t>(ids.front());
+  if ((first >> kQsaSegShift) >= kQsaMaxSegments || (first & kQsaSegMask) + pages > kQsaPagesPerSegment)
+    return false;
+  for (size_t i = 1; i < pages; ++i)
+    if (static_cast<uint32_t>(ids[i]) != first + i) return false;
+  return true;
+}
 
 struct QsaPagedLayerSegs {
   uint8_t* k[kQsaSegTableSlots];
