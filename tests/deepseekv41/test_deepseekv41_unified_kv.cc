@@ -8,6 +8,8 @@
 #include "../../engine/model/deepseekv41/kv_pool_layout.h"
 #include "../../engine/runtime/ablate_request.h"
 
+#include "../spill_test_helpers.h"
+
 #include <algorithm>
 #include <cassert>
 #include <cmath>
@@ -443,6 +445,7 @@ static void TestPrefixSharingCheckpointsTenantIsolationAndSsdSpill() {
     CHECK(json_hot.find("\"state\":\"throttled_thermal\"") != std::string::npos);
     mgr.SpillColdPages(4);
     CHECK(mgr.Pool().Stats().spills_enqueued == spills_before);
+    spill_test::CheckDropCounters(mgr.StatusJson("deepseek", {}, 0), mgr.Pool().GetSpillBudget().Stats());
     mgr.SetNvmeTempOverrideForTest(45.0);
     // Spill everything cold so a fresh process must reload from disk.
     mgr.SpillColdPages(8);
@@ -1456,6 +1459,8 @@ static void TestL3_ShrinkTailPreservesProtectedFlag() {
     CHECK(mgr.CaptureCheckpoint(1, 2, r1.effective_tenant, p1, kNoImages, Coherent(128), false));
     mgr.ReleaseSequence(1, 2, true);
 
+    // Block eager writes so the shrink alone must persist the protected page and checkpoint.
+    mgr.SetNvmeTempOverrideForTest(75);
     // Hit p1 once so its 2 cold pages on tail segment 1 promote to the protected tier.
     auto p1_hit = p1;
     p1_hit.push_back(42);
@@ -1465,14 +1470,9 @@ static void TestL3_ShrinkTailPreservesProtectedFlag() {
     mgr.ReleaseSequence(0, 1, false);
     const auto [prob, prot] = mgr.Pool().ColdTierPageCounts();
     CHECK(prot >= 2u);
-    // Clear any files written by proven write-through so we inspect ONLY files written by ShrinkTailSegmentNow.
-    mgr.FlushSpills();
-    for (const auto& entry : fs::recursive_directory_iterator(spill_dir)) {
-      if (entry.is_regular_file() &&
-          (entry.path().extension() == ".kvp" || entry.path().extension() == ".gdp")) {
-        fs::remove(entry.path());
-      }
-    }
+    mgr.SpillStore()->Flush();
+    CHECK(mgr.SpillStore()->DiskFileCount() == 0);
+    mgr.SetNvmeTempOverrideForTest(45);
     (void)mgr.ShrinkTailSegmentNow(/*allow_spill_cold=*/true);
     mgr.FlushSpills();
 
@@ -2152,7 +2152,77 @@ static void TestPeriodicDecodeCheckpointPolicyAndManager() {
   }
 }
 
+static void TestSpillUpgradesDSparkWindow() {
+  const auto tiny = MakeTinyConfig();
+  const auto dir = fs::current_path() / ("dsv41-upgrade-" + std::to_string(::getpid()));
+  auto opts = Opts(16, 1, 1, 1, /*mtp=*/true);
+  opts.state_dir = dir.string();
+  opts.state_disk_gib = 1;
+  opts.state_disk_write_gib_per_day = 10;
+  auto ids = Seq(128, 55);
+  for (bool mtp : {false, true}) {
+    FakePagedStorage storage(tiny, false, 16, 1, 1, 4);
+    Dsv41PagedKvManager mgr(tiny, storage, opts);
+    mgr.SetNvmeTempOverrideForTest(40);
+    const auto r = mgr.OpenSequence(0, 1, 1, kLocalTenant, "", ids, kNoImages, mtp, "auto", false);
+    CHECK(r.admitted);
+    mgr.MarkWrittenTokens(1, 128);
+    mgr.CanonicalizeCompletedBlocks(0, 1, 2);
+    CHECK(mgr.CaptureCheckpoint(0, 1, r.effective_tenant, ids, kNoImages, Coherent(128, mtp), false));
+    mgr.ReleaseSequence(0, 1, true);
+    CHECK(mgr.SpillColdPages(2) == 2);
+    mgr.FlushSpills();
+  }
+  {
+    FakePagedStorage storage(tiny, false, 16, 1, 1, 4);
+    Dsv41PagedKvManager mgr(tiny, storage, opts);
+    ids.push_back(99);
+    const auto hit = mgr.OpenSequence(0, 3, 3, kLocalTenant, "", ids, kNoImages, true, "auto", true);
+    CHECK(hit.admitted && hit.matched_tokens == 128);
+    mgr.ReleaseSequence(0, 3, false);
+  }
+  fs::remove_all(dir);
+}
+
+static void TestShutdownWriteThrough() {
+  const auto tiny = MakeTinyConfig();
+  const auto dir = fs::current_path() / ("dsv41-stop-" + std::to_string(::getpid()));
+  auto opts = Opts(4, 2, 2, 2);
+  opts.state_dir = dir.string();
+  opts.state_disk_gib = 1;
+  opts.state_disk_write_gib_per_day = 10;
+  opts.spill_identity = "deepseekv41-stop";
+  auto ids = Seq(128, 5);
+  {
+    FakePagedStorage storage(tiny, false, 4, 2, 2, 4);
+    Dsv41PagedKvManager mgr(tiny, storage, opts);
+    mgr.SetNvmeTempOverrideForTest(75);
+    const auto r = mgr.OpenSequence(0, 1, 1, kLocalTenant, "exact=0", ids, kNoImages, false, "auto", true);
+    CHECK(r.admitted);
+    mgr.MarkWrittenTokens(1, 128);
+    mgr.CanonicalizeCompletedBlocks(0, 1, 2);
+    CHECK(mgr.CaptureCheckpoint(0, 1, r.effective_tenant, ids, kNoImages, Coherent(128), false));
+    mgr.ReleaseSequence(0, 1, true);
+    ids.push_back(13);
+    CHECK(mgr.OpenSequence(0, 2, 2, kLocalTenant, "exact=0", ids, kNoImages, false, "auto", true).matched_tokens == 128);
+    mgr.ReleaseSequence(0, 2, true);
+    CHECK(mgr.SpillStore()->SpilledPagesOnDisk() == 0);
+    mgr.SetNvmeTempOverrideForTest(40);
+    mgr.FlushSpills();
+    CHECK(mgr.SpillStore()->DiskFileCount() == 3);
+  }
+  {
+    FakePagedStorage storage(tiny, false, 4, 2, 2, 4);
+    Dsv41PagedKvManager mgr(tiny, storage, opts);
+    CHECK(mgr.OpenSequence(0, 3, 3, kLocalTenant, "exact=0", ids, kNoImages, false, "auto", true).matched_tokens == 128);
+    mgr.ReleaseSequence(0, 3, false);
+  }
+  fs::remove_all(dir);
+}
+
 int main() {
+  TestShutdownWriteThrough();
+  TestSpillUpgradesDSparkWindow();
   TestExactFlashByteMath();
   TestTinyGeometryAndValidation();
   TestDynamicExpandOomRollbackAndShrinkRelocation();

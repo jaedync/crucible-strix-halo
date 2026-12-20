@@ -709,11 +709,21 @@ class KvPageSpillStore {
   // True while a KV page write for key is queued or in progress. Check it before HasPage(): the
   // worker records the disk entry before it clears the in-progress mark, so the two together see
   // a page that is either on its way or on disk.
-  bool HasPendingPage(const PageKey& key) {
+  bool HasPendingPage(const PageKey& key) { return HasPending(key, false); }
+  bool HasPendingGdp(const PageKey& key) { return HasPending(key, true); }
+  size_t PagePayloadBytes() const noexcept { return cfg_.page_payload_bytes; }
+
+  bool HasGdpCheckpoint(const PageKey& key) {
+    const std::string name = PageFileStem(key) + ".gdp";
+    std::lock_guard<std::mutex> lock(disk_mu_);
+    return disk_map_.contains(name);
+  }
+
+  bool HasPending(const PageKey& key, bool gdp) {
     std::lock_guard<std::mutex> lock(mu_);
-    if (writing_ && writing_key_.has_value() && *writing_key_ == key) return true;
+    if (writing_ && writing_gdp_ == gdp && writing_key_ == key) return true;
     for (const SpillJob& job : queue_) {
-      if (!job.is_gdp && job.key == key) return true;
+      if (job.is_gdp == gdp && job.key == key) return true;
     }
     return false;
   }
@@ -1133,7 +1143,8 @@ class KvPageSpillStore {
         job = std::move(queue_.front());
         queue_.pop_front();
         writing_ = true;
-        writing_key_ = job.is_gdp ? std::nullopt : std::optional<PageKey>(job.key);
+        writing_key_ = job.key;
+        writing_gdp_ = job.is_gdp;
       }
       bool ok = false;
       const uint64_t payload_bytes = job.payload.size();
@@ -1213,7 +1224,8 @@ class KvPageSpillStore {
   std::deque<SpillJob> queue_;
   std::vector<CompletedSpill> completed_;
   bool writing_ = false;
-  std::optional<PageKey> writing_key_;  // KV page of the job in progress; guarded by mu_
+  bool writing_gdp_ = false;
+  std::optional<PageKey> writing_key_;  // Guarded by mu_.
   bool stop_ = false;
   std::thread worker_;
 };

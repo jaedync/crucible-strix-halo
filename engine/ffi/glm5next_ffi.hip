@@ -950,17 +950,12 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
         const auto pass = r.sampling_opts.Prefill(dw_.cfg.geom, off, r.req.ids.size(), size_t(chunk));
         ws_.moe_route = pass.moe;
         size_t n = pass.rows;
-        bool split_for_frontier = false;
-        // Split only at page-aligned-eligible (>= 64 tokens) shared_prefix_tokens boundaries inside this chunk;
-        // sub-page boundaries have zero shareable 64-token KV pages and do not justify breaking the WMMA batch.
-        if (r.can_cache && r.req.ids.size() > 1 && r.req.shared_prefix_tokens >= int(crucible::glm5next::kGlm5NextKvPageTokens)) {
-          const size_t limit = r.req.ids.size() - 1;
-          const size_t bp = std::min(size_t(r.req.shared_prefix_tokens), limit);
-          if (bp > off && bp < off + n) {
-            n = bp - off;
-            split_for_frontier = true;
-          }
-        }
+        const size_t next_capture = r.can_cache
+            ? kv_mgr_->NextPrefillCapture(off, r.req.ids.size(), size_t(r.req.cache_prefix_tokens),
+                                          size_t(r.req.shared_prefix_tokens))
+            : r.req.ids.size();
+        const bool split_for_frontier = next_capture < off + n;
+        if (split_for_frontier) n = next_capture - off;
         std::vector<float> chunk_embeds;
         std::vector<int> chunk_slots;
         if (!r.images.empty()) {
@@ -1007,28 +1002,12 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
         if (r.can_cache && r.State().pos > r.cached_tokens) {
           CanonicalizeSlotBlocks(r);
           const bool refresh = (r.req.cache_control == "refresh");
-          const size_t limit = r.req.ids.size() - 1;
-          bool saved_here = false;
-          for (const auto& frontier : frontiers) {
-            if (off + n == frontier.position) {
-              const double c0 = glm5next::SteadyNowSeconds();
-              kv_mgr_->CaptureCheckpoint(r.slot_idx, r.pool_seq_id, r.eff_tenant, r.CacheKey().first(off + n), r.images,
-                                         refresh);
-              r.capture_seconds += glm5next::SteadyNowSeconds() - c0;
-              saved_here = true;
-            }
-          }
-          if (!saved_here &&
-              ((r.req.shared_prefix_tokens > 0 && off + n == std::min(size_t(r.req.shared_prefix_tokens), limit)) ||
-               (r.req.cache_prefix_tokens > 0 && off + n == std::min(size_t(r.req.cache_prefix_tokens), limit)))) {
+          const bool at_frontier = off + n == next_capture || std::any_of(
+              frontiers.begin(), frontiers.end(), [&](const auto& f) { return f.position == off + n; });
+          if (at_frontier) {
             const double c0 = glm5next::SteadyNowSeconds();
             kv_mgr_->CaptureCheckpoint(r.slot_idx, r.pool_seq_id, r.eff_tenant, r.CacheKey().first(off + n), r.images,
                                        refresh);
-            r.capture_seconds += glm5next::SteadyNowSeconds() - c0;
-          }
-          if (is_last) {
-            const double c0 = glm5next::SteadyNowSeconds();
-            kv_mgr_->CaptureCheckpoint(r.slot_idx, r.pool_seq_id, r.eff_tenant, r.CacheKey(), r.images, refresh);
             r.capture_seconds += glm5next::SteadyNowSeconds() - c0;
           }
         }
@@ -1325,7 +1304,8 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
         const int room_ctx = r.State().max_ctx - r.State().pos;
         const int page_room =
             pool_tight ? std::max(1, kv_mgr_->SequenceRemainingInCurrentPage(r.pool_seq_id)) : room_ctx;
-        const int eff_room = std::min({room_ctx, page_room, int(crucible::glm5next::kGlm5NextKvPageTokens)});
+        int eff_room = std::min({room_ctx, page_room, int(crucible::glm5next::kGlm5NextKvPageTokens)});
+        if (r.can_cache && kv_mgr_->SpillStore()) eff_room = std::min(eff_room, 512 - r.State().pos % 512);
         const int k_cap = std::min({r.req.spec, crucible::glm5next::Glm5NextAdaptiveDraftState::kMaxDepth,
                                     remaining - 1, eff_room - 1, per_slot_ws});
         const int k_copy_room = std::min({r.req.lookup, max_copy_any, remaining - 1, eff_room - 1});
@@ -1698,7 +1678,8 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
     const bool pool_tight = kv_mgr_->IsPoolTight();
     const int page_room =
         pool_tight ? std::max(1, kv_mgr_->SequenceRemainingInCurrentPage(r.pool_seq_id)) : room_ctx;
-    const int eff_room = std::min({room_ctx, page_room, int(crucible::glm5next::kGlm5NextKvPageTokens)});
+    int eff_room = std::min({room_ctx, page_room, int(crucible::glm5next::kGlm5NextKvPageTokens)});
+    if (r.can_cache && kv_mgr_->SpillStore()) eff_room = std::min(eff_room, 512 - r.State().pos % 512);
     const int k_copy_cap = std::min({r.req.lookup, crucible::glm5next::Glm5NextKdaRollbackBuffer::kMaxDraftTokens,
                                      remaining - 1, eff_room - 1, max_ws_drafts});
     const int k_cap = std::min({r.req.spec, crucible::glm5next::Glm5NextAdaptiveDraftState::kMaxDepth, remaining - 1,

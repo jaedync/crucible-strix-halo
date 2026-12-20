@@ -97,19 +97,45 @@ Eviction pops from two O(1) doubly linked lists:
 
 When a cold leaf detaches from the prefix tree, its parent enters the matching eviction list immediately if `active_ref == 0` and zero children remain.
 
+## Disk layout and restart
+
+In paged mode, NemoChonk, Qwen4, Flash-Next, GLM-5.3 and DeepSeek-V4.1 write to
+`kv_pages_v1/<identity>/` under `--state-dir`. Each `.kvp` file holds 64 tokens (411,904 payload bytes for NemoChonk).
+A `.gdp` file holds a checkpoint: GDP for NemoChonk, KDA for GLM-5.3, GDN for Qwen4 and Flash-Next,
+or the DeepSeek-V4.1 state. The legacy host cache uses a small state file and 4,096-token block files instead.
+See [Conversation cache](CONVERSATION_CACHE.md) for non-paged families and the legacy `--exact` path.
+
+NemoChonk and GLM-5.3 save state at the last full page before a partial prompt boundary.
+The exact partial state stays in RAM. Before a disk read, these controllers check the in-memory file index.
+They load only contiguous pages through the last usable checkpoint. A matching partial state in RAM also permits a reload.
+If pages exist without a checkpoint, the server logs `restore_miss reason=no_checkpoint` and reads zero pages.
+
+On prefix reuse, the pool writes proven cold pages without eviction. It can also write pages on eviction.
+At a clean stop, the server finishes queued writes and tries to save more cold pages in small batches.
+The temperature, daily write budget, queue size and write rate limit all three paths.
+The pool retries a blocked checkpoint on a later maintenance pass, even when the page is already on disk.
+When queued checkpoints fill the allowance, background eviction leaves the next checkpoint page in RAM for a later pass.
+At shutdown, the pool checks protected pages again. Qwen4 and Flash-Next also check probation pages.
+The pool adds up to 1,024 pages in batches of 16. It stops adding batches after two seconds or when the guards prevent progress.
+Each accepted batch flushes to disk before shutdown completes.
+
 ## Rate-limited, wear-capped, and thermally gated async SSD spill
 
 `SpillBudget` in [kv_spill_budget.h](../engine/runtime/kv_spill_budget.h) evaluates each background cold-leaf spill in O(1) through four guards in order:
 
 1. **NVMe thermal gate**: when enabled, requires a finite temperature strictly below `73.0 C`. Higher or non-finite values return `SpillDecision::DropThermal`.
 2. **Daily write wear cap**: enforces `daily_write_cap_bytes` (`--state-disk-write-gib-per-day`, default `300 GiB`) across completed and reserved in-flight writes. Excess writes return `SpillDecision::DropWriteCap`. `0` makes the tier read only: every spill and write-through is refused, as in the legacy `StateDisk` tier. Calendar `day_id` advances only forward so backward clock jumps cannot reset daily counters.
-3. **Bounded async queue depth**: enforces both `max_pending_pages` and `max_pending_bytes`. Full queues return `SpillDecision::DropQueueFull`.
+3. **Queue limits**: eviction and write-through share `max_pending_pages` and `max_pending_bytes`. Checkpoints have a separate 256 MiB allowance (512 MiB for Qwen4 and Flash-Next). Both queues use the same temperature, wear and rate limits.
 4. **Instantaneous MB/s token bucket**: refills at `max_rate_bytes_per_sec` up to `burst_bytes`. When tokens are below `page_bytes`, returns `SpillDecision::DropRateLimited`.
+
+In `GET /v1/crucible/kv-pool`, `spill.pages_dropped_total` counts rejected reservations, including checkpoint writes and retries.
+It equals the sum of `dropped_thermal`, `dropped_write_cap`, `dropped_queue_full` and `dropped_rate_limited`.
+Each pool logs cumulative counts to stderr on a rejection, at most once every 30 seconds.
 
 Each accepted spill issues a tracked `SpillTicket` bound to a unique `budget_id` and `ticket_id`.
 Duplicate, fabricated, or cross-budget tickets are rejected safely by `Complete`.
 
-Async SSD spills run only through explicit background eviction (`EvictOneColdLeaf(clock, true)`).
+For background eviction, the pool calls `EvictOneColdLeaf(clock, true)`.
 When all four guards allow the write, the page moves from `ColdCached` to `Spilling` and records `{page_id, PageKey}` in `DrainEnqueuedSpills()`.
 When any guard saturates, the evicted page drops directly from `ColdCached` to `Free` in O(1) without blocking active requests.
 Urgent active allocation (`AllocateUrgentPages`) evicts only the exact free-page deficit directly from `ColdCached` to `Free` (`allow_spill = false`).
@@ -301,7 +327,11 @@ On Mistral 5 Nano, the route returns sanitized numeric metrics and opaque reques
     "pending_bytes": 0,
     "pages_spilled_total": 0,
     "pages_reloaded_total": 0,
-    "pages_dropped_total": 0
+    "pages_dropped_total": 0,
+    "dropped_thermal": 0,
+    "dropped_write_cap": 0,
+    "dropped_queue_full": 0,
+    "dropped_rate_limited": 0
   },
   "stats": {
     "prefix_page_hits": 9,

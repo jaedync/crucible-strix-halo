@@ -187,7 +187,8 @@ inline StateRootVerdict ContentProblem(const std::filesystem::path& real, uid_t 
   for (const auto& name : names) {
     struct stat info{};
     if (::lstat((real / name).c_str(), &info) != 0) { foreign.push_back(name); continue; }
-    if (name != "write-ledger" && !(StateIdentityDirectoryName(name) && S_ISDIR(info.st_mode))) foreign.push_back(name);
+    if (name != "write-ledger" && !((name == "kv_pages_v1" || StateIdentityDirectoryName(name)) && S_ISDIR(info.st_mode)))
+      foreign.push_back(name);
     else if (info.st_uid != uid) other_owner.push_back(name);
   }
   if (!foreign.empty())

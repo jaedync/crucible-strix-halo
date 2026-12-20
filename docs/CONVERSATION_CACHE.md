@@ -8,14 +8,27 @@ Crucible keeps the attention state of each conversation, so a later turn pays on
 |---|---|---|
 | Session slot (GPU memory) | The live state of a running conversation | Reserved at start: about 6.85 GB for a slot of 262,144 tokens |
 | Host cache (`--conversation-cache-mib`) | Resume points of recent conversations | By real size: about 26.5 KB a token plus about 150 MB a state |
-| Disk cache (`--state-dir`) | States that left the host cache or a slot, also across a restart | By real size, up to `--state-disk-gib` |
+| Disk cache (`--state-dir`) | Reusable pages and checkpoints, or legacy states, across restarts | By real size, up to `--state-disk-gib` |
 
-## When the disk is written
+## What the server writes to `--state-dir`
 
-Nothing is written at each turn. A state goes to the disk when it leaves the host cache or a slot, and when the
-server stops. Only states of 16,384 tokens or more go to the disk. A state is one small file plus block files of
-4,096 tokens. States with equal blocks share the files, so a later turn of the same conversation adds only its new
-blocks.
+**Unified paged KV pool.** In paged mode, NemoChonk, Qwen4, Flash-Next, GLM-5.3 and DeepSeek-V4.1 write to
+`kv_pages_v1/<identity>/` under `--state-dir`. Each `.kvp` file holds 64 tokens (411,904 payload bytes for NemoChonk).
+A `.gdp` file holds a checkpoint: GDP for NemoChonk, KDA for GLM-5.3, GDN for Qwen4 and Flash-Next,
+or the DeepSeek-V4.1 state.
+
+On prefix reuse, the pool writes proven cold pages without eviction. It can also write pages on eviction.
+At a clean stop, the server finishes queued writes and tries to save more cold pages in small batches.
+The temperature, daily write budget, queue size and write rate limit all three paths.
+A restart needs both the prefix pages and a matching checkpoint. For example, a 200-token prompt can reuse
+192 tokens after a restart and all 200 while the partial page and its state remain in RAM.
+See [Unified KV pool](UNIFIED_KV_POOL.md) for the shutdown limits and drop counters.
+
+**Legacy host cache.** Non-paged families and configurations that select the legacy path with `--exact` use a different layout.
+Each state has a small file and shared 4,096-token block files. The server writes eligible states of at least
+16,384 tokens on eviction from the host cache or a slot, and at shutdown.
+
+The following queue sizes, speed estimates and folder cleanup rules apply to the legacy layout.
 
 ## What a slow disk does
 
@@ -64,8 +77,8 @@ States with equal blocks share the block files, so the disk gets fewer bytes tha
 ## SSD wear
 
 - A guard limits the state writes to 300 GiB (322 GB) in one local calendar day
-  (server option `--state-disk-write-gib-per-day`, 0 to 65536, default 300). The count is in the file `write-ledger`
-  in the state folder, so a restart does not reset it. Above the limit every state write is refused, also at a stop.
+  (server option `--state-disk-write-gib-per-day`, 0 to 65536, default 300). The paged pool uses `kv_pages_v1/write-ledger`.
+  The legacy cache uses `write-ledger` in the state folder. Both files preserve the count across restarts. Above the limit every state write is refused, also at a stop.
   A refused state costs one cold prompt later. `0` makes the folder read only.
 - The largest possible wear is 300 GiB x 365 = 118 TB a year. Compare it with the rating of your SSD (TBW divided by
   the warranty years). A 2 TB drive rated 1,200 TBW over 5 years allows 240 TB a year: the limit is 49% of it.
@@ -91,7 +104,7 @@ The engine, setup, doctor and uninstall use the same rule:
    where all users have the same main group (for example `users`), use parent folders with no group write access.
    A folder with the sticky bit (as `/tmp`) is accepted as a parent, also when other users can write it.
 6. The state folder belongs to you, is not shared (no sticky bit), and holds only the `write-ledger` file and
-   state identity folders. The engine sets its mode to 0700 and makes missing parent folders with mode 0700.
+   state identity folders or the `kv_pages_v1` folder. The engine sets its mode to 0700 and makes missing parent folders with mode 0700.
    Then it checks the path again. When the real path changed between the two checks, the server does not start.
 7. The engine and setup make and open the folder one name at a time from `/`. They do not follow a link at any
    depth, and they check each parent folder again with rule 5. Thus a link that another user puts in a shared folder

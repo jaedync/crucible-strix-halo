@@ -596,7 +596,7 @@ fn actions() -> Vec<Action> {
             default: Arg::None,
             default_is_str: false,
             metavar: Some("DIR".into()),
-            help: Some("Batch serve with session replay: write conversation states that the host cache evicts, and the states at a stop, to this directory (mode 0700; any folder that only you can change, also on another disk, but not a system folder), so a later turn or a restarted server continues without a full prefill. Off by default. DIR must be a folder of its own: a file of anything else in it stops the engine start. Example: ~/.cache/crucible/states".into()),
+            help: Some("Use a private directory for conversation state across restarts (absolute path, mode 0700). Paged models write 64-token .kvp pages and .gdp checkpoints in kv_pages_v1/<identity>/ on prefix reuse, eviction and bounded shutdown. Thermal and write limits apply. The legacy host cache writes a small state file and 4,096-token blocks. Example: ~/.cache/crucible/states".into()),
             required: false,
         },
         Action {
@@ -1246,6 +1246,15 @@ mod tests {
         assert_eq!(to_float("-Infinity").ok(), Some(Arg::Float(f64::NEG_INFINITY)));
         for t in ["", "e5", ".", "1e", "x", "--1", "1_"] {
             assert!(to_float(t).is_err(), "{t}");
+        }
+    }
+
+    #[test]
+    fn state_dir_help_distinguishes_paged_and_legacy_files() {
+        let help = parser("crucible-server", "test", 80).format_help();
+        let text = help.split_whitespace().collect::<Vec<_>>().join(" ");
+        for term in ["kv_pages_v1", "64-token", ".kvp", ".gdp", "4,096-token"] {
+            assert!(text.contains(term), "Missing {term} in --state-dir help");
         }
     }
 

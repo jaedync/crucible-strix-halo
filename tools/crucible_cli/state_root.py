@@ -154,7 +154,7 @@ def _content_problem(real, uid):
         except OSError:
             foreign.append(name)
             continue
-        if name != LEDGER and not (IDENTITY.match(name) and stat.S_ISDIR(st.st_mode)):
+        if name != LEDGER and not ((name == "kv_pages_v1" or IDENTITY.match(name)) and stat.S_ISDIR(st.st_mode)):
             foreign.append(name)
         elif st.st_uid != uid:
             other_owner.append(name)

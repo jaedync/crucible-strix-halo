@@ -1,4 +1,7 @@
 #include "../../engine/ffi/nemochonk_backend.h"
+#include "../spill_test_helpers.h"
+
+#include <numeric>
 #include <array>
 #include <atomic>
 #include <cassert>
@@ -1094,7 +1097,7 @@ void CheckLookup() {
   }
 }
 // A paged mock with dynamic segments for the decode hot-path tests (issue #168).
-struct HotPathPagedMock final : Packed {
+struct HotPathPagedMock : Packed {
   int alloc_calls = 0, extract_kv_calls = 0;
   bool SupportsPagedKv() const override { return true; }
   uint32_t ConfigureKvPool(uint32_t req, int n, bool live) override {
@@ -1748,7 +1751,162 @@ void CheckRoutedPages() {
   session.Close(4);
 }
 
+static void CheckSpillRestart() {
+  namespace fs = std::filesystem;
+  using namespace crucible::spill_test;
+  const auto dir = fs::temp_directory_path() / ("nemo-restart-" + std::to_string(::getpid()));
+  NemoPagedOptions opts;
+  opts.kv_pool_pages = 16;
+  opts.state_disk_gib = 1;
+  opts.state_disk_write_gib_per_day = 10;
+  OpenRequest r;
+  r.max_tokens = 1;
+  r.default_stop = false;
+  r.ids.resize(200);
+  std::iota(r.ids.begin(), r.ids.end(), 100);
+  for (bool shutdown : {false, true}) {
+    opts.state_dir = (dir / (shutdown ? "stop" : "eager")).string();
+    {
+      HotPathPagedMock model;
+      NemoSession session(model, 1024, true, 256, true, 2, {}, opts);
+      session.SetNvmeTempOverrideForTest(shutdown ? 75 : 40);
+      RunTurn(session, 1, r);
+      int cached = 0;
+      RunTurn(session, 2, r, &cached);
+      assert(cached == 200);
+      if (shutdown) {
+        assert(session.SpillStore()->SpilledPagesOnDisk() == 0);
+        session.SetNvmeTempOverrideForTest(40);
+        session.FlushSpills();
+      } else {
+        session.SpillStore()->Flush();
+      }
+      assert(session.SpillStore()->SpilledPagesOnDisk() == 3);
+      assert(session.SpillStore()->DiskFileCount() == 4);
+      assert(session.SpillStore()->HasGdpCheckpoint(BlockKey(r.ids, 3)));
+    }
+    HotPathPagedMock model;
+    NemoSession restart(model, 1024, true, 256, true, 2, {}, opts);
+    assert(restart.Open(3, r).front().cached_tokens == 192);
+    assert(model.banks[model.selected].end == 192);
+    assert(restart.SpillStore()->PagesReloadedTotal() == 3);
+    restart.Close(3);
+  }
+  r.ids.resize(257, 9);
+  for (int expected : {0, 128}) {
+    opts.state_dir = (dir / std::to_string(expected)).string();
+    {
+      HotPathPagedMock model;
+      NemoSession session(model, 1024, true, 256, true, 2, {}, opts);
+      SeedFourPages(*session.SpillStore(), r.ids, crucible::kNemoPagePayloadBytes,
+                    expected ? crucible::kNemoGdpCheckpointBytes : 0);
+    }
+    HotPathPagedMock model;
+    NemoSession restart(model, 1024, true, 256, true, 2, {}, opts);
+    assert(restart.Open(3, r).front().cached_tokens == expected);
+    assert(restart.SpillStore()->PagesReloadedTotal() == size_t(expected / 64));
+    restart.Close(3);
+  }
+  fs::remove_all(dir);
+}
+
+static void CheckMaintenanceCompletesProvenPrefix() {
+  namespace fs = std::filesystem;
+  const auto dir = fs::temp_directory_path() / ("nemo-maintenance-" + std::to_string(::getpid()));
+  NemoPagedOptions opts;
+  opts.kv_pool_pages = 96;
+  opts.state_dir = dir.string();
+  opts.state_disk_gib = 1;
+  opts.state_disk_write_gib_per_day = 10;
+  OpenRequest r;
+  r.ids.resize(66 * 64 + 8, 13);
+  r.max_tokens = 1;
+  r.default_stop = false;
+  {
+    HotPathPagedMock model;
+    NemoSession session(model, 8192, true, 256, true, 1, {}, opts);
+    session.SetNvmeTempOverrideForTest(40);
+    session.Open(1, r);
+    for (size_t pos = 0; pos < r.ids.size(); pos += session.Info().pass_rows) session.PrefillBatch({1});
+    RunTurn(session, 2, r);
+    session.SpillStore()->Flush();
+    assert(session.SpillStore()->SpilledPagesOnDisk() == 64);
+    session.TickMaintenance();
+    session.SpillStore()->Flush();
+    assert(session.SpillStore()->SpilledPagesOnDisk() == 66);
+    assert(session.SpillStore()->HasGdpCheckpoint(crucible::spill_test::BlockKey(r.ids, 66)));
+  }
+  fs::remove_all(dir);
+}
+
+static void CheckGridAtChunkEnd(int resume) {
+  HotPathPagedMock model;
+  NemoPagedOptions opts;
+  opts.kv_pool_pages = 16;
+  NemoSession session(model, 1024, true, 256, true, 2, {}, opts);
+  OpenRequest r;
+  const int chunk = session.Info().pass_rows;
+  r.ids.resize(resume + chunk + 4, 19);
+  r.max_tokens = 1;
+  r.default_stop = false;
+  if (resume) {
+    auto prefix = r;
+    prefix.ids.resize(resume);
+    RunTurn(session, 10, prefix);
+  }
+  assert(session.Open(1, r).front().cached_tokens == resume);
+  session.PrefillBatch({1});
+  session.PrefillBatch({1});
+  r.ids.back() = 20;
+  assert(session.Open(2, r).front().cached_tokens == int(r.ids.size() / 64 * 64));
+  session.Close(2);
+}
+
+static void CheckDecodeGridCapture() {
+  namespace fs = std::filesystem;
+  struct RebaseMock : HotPathPagedMock {
+    bool NeedsRebase() const override { return true; }
+    void FinishTail(std::span<const int> ids, int pos, bool mtp) override {
+      auto& bank = banks[selected];
+      bank.state = bank.prompt;
+      bank.end = pos;
+      Prefill(ids, pos, 0, mtp);
+    }
+  };
+  const auto dir = fs::temp_directory_path() / ("nemo-decode-grid-" + std::to_string(::getpid()));
+  NemoPagedOptions opts;
+  opts.kv_pool_pages = 16;
+  opts.state_dir = dir.string();
+  opts.state_disk_gib = 1;
+  opts.state_disk_write_gib_per_day = 10;
+  for (bool rebase : {true, false}) {
+    RebaseMock replay;
+    HotPathPagedMock live;
+    opts.state_dir = (dir / (rebase ? "replay" : "live")).string();
+    HotPathPagedMock& model = rebase ? replay : live;
+    NemoSession session(model, 1024, true, 256, true, 2, {}, opts);
+    session.SetNvmeTempOverrideForTest(40);
+    OpenRequest r;
+    r.ids.resize(455, 17);
+    r.default_stop = false;
+    r.max_tokens = 80;
+    const auto reply = RunTurn(session, 1, r);
+    r.ids.insert(r.ids.end(), reply.begin(), reply.end());
+    r.ids.resize(513);
+    r.ids.back() = 999;
+    assert(session.Open(2, r).front().cached_tokens == 512);
+    assert(model.banks[model.selected].end == 512);
+    session.Close(2);
+  }
+  fs::remove_all(dir);
+}
+
 int main() {
+  CheckGridAtChunkEnd(0);
+  CheckGridAtChunkEnd(200);
+  CheckMaintenanceCompletesProvenPrefix();
+  CheckDecodeGridCapture();
+  CheckSpillRestart();
   CheckRouteSpans();
   CheckThinkingRoutes();
   CheckRoutedPages();
@@ -2575,6 +2733,7 @@ int main() {
       assert(session.PagePool()->Counts().spilling_pages == 0);
       assert(uint64_t(model.extract_kv_calls) == prev_extracts);
       assert(session.PagePool()->GetSpillBudget().Stats().drop_thermal == 2);
+      crucible::spill_test::CheckDropCounters(session.KvPoolStatusJson(), session.PagePool()->GetSpillBudget().Stats());
 
       // 7. Strict FIFO admission under constrained 8-page pool:
       // Active seq 10 takes 5 pages (320 tokens); seq 11 needing 5 pages queues cleanly!

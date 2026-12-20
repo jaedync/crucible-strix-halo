@@ -12,6 +12,9 @@
 #   unreadable (the path cannot be read: a path fault), contents-unreadable (the list of the folder cannot be read).
 home-new	-	H/.cache/crucible/states	self	self	ok
 home-existing	dir H/s 0700;dir H/s/ID 0700;file H/s/write-ledger	H/s	self	self	ok
+home-kv-pages-v1-dir	dir H/s 0700;dir H/s/kv_pages_v1 0700	H/s	self	self	ok
+home-kv-pages-v1-file	dir H/s 0700;file H/s/kv_pages_v1	H/s	self	self	foreign
+home-kv-pages-v1-link	dir T/real 0700;dir H/s 0700;link H/s/kv_pages_v1 T/real	H/s	self	self	foreign
 home-ledger-folder	dir H/s 0700;dir H/s/write-ledger 0700	H/s	self	self	ok
 home-open-own-folder	dir H/s 0777	H/s	self	self	ok
 home-itself	-	H	self	self	home
