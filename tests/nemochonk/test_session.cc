@@ -1765,9 +1765,9 @@ void CheckThinkingRoutes() {
   Refused([&] { session.Open(1,r); });
   r.phases.think_moe_end=3;
   model.widths.clear();
-  assert(!session.Open(1,r).front().cached_tokens);
+  assert(session.Open(1,r).front().cached_tokens==2);
   session.PrefillBatch({1});
-  assert(model.widths==std::vector<int>({12,12,12,10,10}));
+  assert(model.widths==std::vector<int>({12,10,10}));
   session.Close(1);
   r.phases={};
   assert(!session.Open(1,r).front().cached_tokens);
@@ -1920,6 +1920,354 @@ void CheckPhaseSpeculation() {
   }
 }
 
+// Unlike the general paging mock, include every routing decision in the recurrent
+// state. Keep both halves in the logits so equal predictions cannot hide a mismatch.
+struct RoutedModel : HotPathPagedMock {
+  bool paged = true, rebase = false, ablated = false;
+  int close_at = -1;
+  std::vector<std::array<float, 40>> logits;
+  bool SupportsPagedKv() const override { return paged; }
+  bool NeedsRebase() const override { return rebase; }
+  bool AblateRequestMode() const override { return true; }
+  void SetAblate(bool value) override { ablated = value; }
+  static uint32_t Advance(uint32_t state, int token, MoeRoute route, bool ablate) {
+    const uint32_t mode = route.top_k + 64u * route.alpha_norm + 128u * ablate;
+    return (state ^ (mode * 1000003u + token)) * 16777619u;
+  }
+  static auto Head(uint32_t state, bool close) {
+    std::array<float, 40> scores{};
+    scores[0] = float(state >> 16);
+    scores[1] = float(state & 65535);
+    scores[close ? kThinkEnd : 10 + state % 20] = 65536;
+    return scores;
+  }
+  void Readout() override {
+    auto& b = banks[selected];
+    const auto& scores = logits.emplace_back(Head(b.state, b.end == close_at));
+    b.greedy[0] = int(std::max_element(scores.begin(), scores.end()) - scores.begin());
+  }
+  std::span<const float> Logits(int row) override { assert(row == 0); return logits.back(); }
+  void Prefill(std::span<const int> ids, int pos, int rows, bool mtp) override {
+    Model::Prefill(ids, pos, rows, mtp);
+  }
+  void DecodeBatch(std::span<const DecodeRow> rows, const AcceptRows& accept) override {
+    Model::DecodeBatch(rows, accept);
+  }
+  void Target(std::span<const int> ids, int pos, int rows) override {
+    auto& b = banks[selected];
+    assert(b.end == pos && rows <= 1);
+    for (int token : ids) {
+      b.state = Advance(b.state, token, RouteAt(0), ablated);
+      ++b.end;
+    }
+    if (rows) Readout();
+  }
+  void Commit(std::span<const int>, int, bool) override {}
+  void FinishTail(std::span<const int>, int, bool) override { assert(false && "routed tail replay"); }
+};
+
+// Compute the cold result independently of session chunking, phase changes and snapshots.
+static int CheckRouteTurn(NemoSession& session, RoutedModel& model, const OpenRequest& r) {
+  model.logits.clear();
+  int cached = -1;
+  const auto reply = RunTurn(session, 1, r, &cached);
+  assert(reply.size() == size_t(r.max_tokens) && model.logits.size() == reply.size());
+  const int k = r.phases.think_moe_top_k;
+  const MoeRoute thinking{k, k != kTop && r.phases.think_moe_alpha_norm};
+  const int split = r.phases.in_thinking ? int(r.ids.size()) : std::max(0, r.phases.think_moe_end);
+  if (k != kTop) assert(cached <= split);
+  if (r.cache_control != "auto") assert(cached == 0);
+  uint32_t state = 0;
+  for (int i = 0; i < int(r.ids.size()); ++i)
+    state = RoutedModel::Advance(state, r.ids[i], i < split ? thinking : MoeRoute{}, r.ablate);
+  bool active = r.phases.in_thinking;
+  for (int i = 0; i < r.max_tokens; ++i) {
+    const auto head = RoutedModel::Head(state, int(r.ids.size()) + i == model.close_at);
+    assert(model.logits[i] == head);
+    assert(reply[i] == std::max_element(head.begin(), head.end()) - head.begin());
+    if (reply[i] == kThinkEnd) active = false;
+    if (i + 1 < r.max_tokens)
+      state = RoutedModel::Advance(state, reply[i], active ? thinking : MoeRoute{}, r.ablate);
+  }
+  assert(model.banks[model.selected].state == state);
+  return cached;
+}
+
+static OpenRequest RoutedPrompt(int n, int k = 12) {
+  OpenRequest r;
+  r.ids.resize(n);
+  std::iota(r.ids.begin(), r.ids.end(), 100);
+  r.max_tokens = 1;
+  r.default_stop = false;
+  r.phases.in_thinking = true;
+  r.phases.think_end_id = kThinkEnd;
+  r.phases.think_moe_top_k = k;
+  return r;
+}
+
+static void CheckRouteIsolation(bool paged) {
+  RoutedModel model;
+  model.paged = paged;
+  NemoSession session(model, 1024, false, paged ? 320 : 1, true);
+  auto base = RoutedPrompt(128);
+  auto alpha = base, ablated = base, other = base;
+  alpha.phases.think_moe_alpha_norm = true;
+  ablated.ablate = true;
+  other.tenant[0] = 1;
+  const std::array cases{RoutedPrompt(128, kTop), base, RoutedPrompt(128, 16), alpha, ablated, other};
+  for (int hit : {0, 128}) {
+    for (const auto& r : cases) assert(CheckRouteTurn(session, model, r) == hit);
+  }
+  if (paged) {
+    const auto admitted = session.SubmitFifo(100, ablated);
+    assert(admitted.status == crucible::AdmitStatus::Admitted && admitted.matched_prefix_tokens == 128);
+    session.AdmissionController()->CompleteSequence(100, {});
+  }
+  auto output = base;
+  output.phases.in_thinking = false;
+  assert(CheckRouteTurn(session, model, output) == 0);
+  assert(CheckRouteTurn(session, model, base) == 128);
+  auto split = output;
+  split.phases.think_moe_end = 77;
+  split.cache_prefix_tokens = 31;
+  split.shared_prefix_tokens = 109;
+  assert(CheckRouteTurn(session, model, split) == 0);
+  assert(CheckRouteTurn(session, model, split) == 77);
+  assert(CheckRouteTurn(session, model, base) == 128);
+  auto branch = RoutedPrompt(160);
+  branch.ids[31]++;
+  assert(CheckRouteTurn(session, model, branch) == 31);
+  branch.cache_control = "bypass";
+  branch.ids[0]++;
+  assert(CheckRouteTurn(session, model, branch) == 0);
+  branch.cache_control = "auto";
+  assert(CheckRouteTurn(session, model, branch) == 0);
+  branch.cache_control = "refresh";
+  branch.ids[0]++;
+  assert(CheckRouteTurn(session, model, branch) == 0);
+  branch.cache_control = "auto";
+  assert(CheckRouteTurn(session, model, branch) == 160);
+}
+
+static void CheckRoutedFifo() {
+  RoutedModel model;
+  NemoSession session(model, 1024, false, 128, true, 1);
+  auto r = RoutedPrompt(128);
+  assert(CheckRouteTurn(session, model, r) == 0);
+  auto invalid = r;
+  invalid.phases.think_moe_top_k += 256;
+  Refused([&] { session.SubmitFifo(100, invalid); });
+  auto submit = [&](int match) {
+    auto admitted = session.SubmitFifo(100, r);
+    assert(admitted.status == crucible::AdmitStatus::Admitted);
+    assert(int(admitted.matched_prefix_tokens) == match);
+    session.AdmissionController()->CompleteSequence(100, {});
+    assert(session.PagePool()->Counts().cold_cached_pages == 2);
+  };
+  r.phases.in_thinking = false;
+  submit(0);
+  r.phases.think_moe_end = 77;
+  submit(64);
+  r.phases.think_moe_end = 128;
+  submit(128);
+  r.cache_control = "refresh";
+  submit(0);
+  r.cache_control = "bypass";
+  submit(0);
+  r.cache_control = "auto";
+  r.ids[0]++;
+  submit(0);  // Admission alone must not publish unwritten pages.
+
+  auto warm = RoutedPrompt(128);
+  assert(session.SubmitFifo(101, r).status == crucible::AdmitStatus::Admitted);
+  warm.phases.in_thinking = false;
+  warm.phases.think_moe_end = 77;
+  assert(session.SubmitFifo(102, warm).status == crucible::AdmitStatus::Queued);
+  assert(session.SubmitFifo(102, warm).status == crucible::AdmitStatus::RejectedDuplicate);
+  auto& fifo = *session.AdmissionController();
+  assert(session.SubmitFifo(103, r).status == crucible::AdmitStatus::Queued);
+  assert(fifo.CancelSequence(103, {}).empty());
+  assert(fifo.QueueSize() == 1 && !fifo.IsQueued(103));
+  assert(fifo.CompleteSequence(101, {}) == std::vector<uint64_t>{102});
+  assert(session.PagePool()->GetSequenceView(102)->token_count == 128);
+  assert(session.PagePool()->SequenceBlockKey(102, 0));
+  assert(!session.PagePool()->SequenceBlockKey(102, 1));
+  fifo.CompleteSequence(102, {});
+  fifo.CheckInvariants();
+}
+
+static void CheckRouteTail(bool paged, bool rebase) {
+  namespace fs = std::filesystem;
+  NemoPagedOptions opts;
+  opts.kv_pool_pages = 20;
+  opts.state_dir = (fs::temp_directory_path() / ("nemo-tail-" + std::to_string(::getpid()))).string();
+  {
+    RoutedModel model;
+    model.paged = paged;
+    model.rebase = rebase;
+    model.close_at = 450;
+    NemoSession session(model, 1024, false, 192, true, 1, {}, opts);
+    session.SetNvmeTempOverrideForTest(40);
+    auto r = RoutedPrompt(447);
+    r.max_tokens = 140;
+    const auto reply = RunTurn(session, 1, r);
+    assert(reply.size() == 140 && reply[3] == kThinkEnd);
+    if (paged) {
+      assert(session.PagePool()->Counts().cold_cached_pages == 6);
+      assert(session.GdpCheckpointCountForTest() == 1 && session.OffGridCheckpointCountForTest() == 1);
+      assert(session.SpillColdPages(20) == 6);
+      session.FlushSpills();
+      assert(session.SpillStore()->SpilledPagesOnDisk() == 6);
+      assert(session.SpillStore()->DiskFileCount() == 7);
+    }
+    r.ids.insert(r.ids.end(), reply.begin(), reply.end());
+    r.max_tokens = 2;
+    assert(CheckRouteTurn(session, model, r) == 447);
+  }
+  if (paged) fs::remove_all(opts.state_dir);
+}
+
+static void CheckRoutedPause() {
+  RoutedModel model;
+  model.close_at = 67;
+  NemoPagedOptions opts;
+  opts.kv_pool_pages = 5;
+  NemoSession session(model, 1024, false, 192, true, 2, {}, opts);
+  session.Open(2, RoutedPrompt(128, 16));
+  auto r = RoutedPrompt(65);
+  r.max_tokens = 200;
+  session.Open(1, r);
+  auto events = session.PrefillBatch({1});
+  for (;;) {
+    assert(events.front().kind == CRUCIBLE_EVENT_TOKEN);
+    r.ids.push_back(events.front().token);
+    if (events.back().kind == kEventPaused) break;
+    events = session.Step({1});
+  }
+  assert(r.ids[67] == kThinkEnd && r.ids.size() > 192);
+  session.Close(2);
+  assert(session.PagePool()->Counts().cold_cached_pages == 1);
+  r.max_tokens = 2;
+  r.phases.in_thinking = false;
+  r.phases.think_moe_end = 67;
+  assert(CheckRouteTurn(session, model, r) == 65);
+  assert(session.PagePool()->Counts().cold_cached_pages == 1);
+  r.phases.in_thinking = true;
+  r.phases.think_moe_end = -1;
+  assert(CheckRouteTurn(session, model, r) == 67);
+}
+
+static void CheckRandomRouteTurns() {
+  std::mt19937 rng(0x7a11);
+  RoutedModel model;
+  model.paged = false;
+  NemoSession session(model, 1024, false, 1, true);
+  int hits = 0;
+  auto r = RoutedPrompt(128);
+  for (int turn = 0; turn < 2048; ++turn) {
+    if (turn % 8 == 0) r = RoutedPrompt(64 + rng() % 96);
+    if (rng() % 3 == 0) {
+      r.ids.resize(32 + rng() % (r.ids.size() - 31));
+      r.ids.push_back(1000 + rng() % 4);
+    }
+    auto& p = r.phases;
+    if (rng() % 2) {
+      p.think_moe_top_k = rng() % 2 ? 12 : 16;
+      p.think_moe_alpha_norm = rng() % 2;
+      r.ablate = rng() % 2;
+      r.tenant[0] = rng() % 3;
+    }
+    p.in_thinking = rng() % 3 != 0;
+    p.think_moe_end = p.in_thinking || rng() % 4 == 0 ? -1 : int(rng() % (r.ids.size() + 1));
+    r.cache_prefix_tokens = 31;
+    r.shared_prefix_tokens = rng() % (r.ids.size() + 1);
+    r.cache_control = rng() % 5 ? "auto" : rng() % 2 ? "bypass" : "refresh";
+    r.max_tokens = 1 + rng() % 9;
+    model.close_at = int(r.ids.size()) + int(rng() % 7);
+    hits += CheckRouteTurn(session, model, r) > 0;
+    if (rng() % 2) {
+      for (const auto& head : model.logits)
+        r.ids.push_back(int(std::max_element(head.begin(), head.end()) - head.begin()));
+    }
+  }
+  assert(hits > 500);
+}
+
+// Keep the working set small enough for eight real 30 MiB GDP snapshots.
+// Change the transcript periodically so reuse and replacement both occur.
+static void CheckRandomPagedRouteTurns() {
+  std::mt19937 rng(0x512);
+  RoutedModel model;
+  NemoPagedOptions opts;
+  opts.kv_pool_pages = 160;  // 16 transcripts x 8 routes, plus private suffixes. No page evictions.
+  NemoSession session(model, 1024, true, 256, false, 1, {}, opts);
+  std::array<bool, 8> stored{};
+  int hits = 0;
+  for (int turn = 0; turn < 2048; ++turn) {
+    if (turn % 128 == 0) stored.fill(false);
+    const int policy = rng() % 8;
+    auto r = RoutedPrompt(64, policy == 0 ? kTop : policy == 1 ? 16 : 12);
+    r.ids[0] += turn / 128;
+    r.tenant[0] = policy / 4;
+    r.ablate = (policy & 2) != 0;
+    r.phases.think_moe_alpha_norm = policy & 1;
+    if (policy && rng() % 2) {
+      r.phases.in_thinking = false;
+      r.phases.think_moe_end = rng() % 4 ? 64 : 0;
+      r.ids.resize(65 + rng() % 128, 314);
+    }
+    r.max_tokens = 1 + rng() % 6;
+    model.close_at = int(r.ids.size()) + int(rng() % 4);
+    if (rng() % 8 == 0) r.cache_control = (policy && rng() % 2) ? "refresh" : "bypass";
+    const bool reusable = r.phases.think_moe_end != 0 && r.cache_control != "bypass";
+    const bool expect = reusable && stored[policy] && r.cache_control == "auto";
+    assert(CheckRouteTurn(session, model, r) == (expect ? 64 : 0));
+    if (reusable) stored[policy] = true;
+    hits += expect;
+    session.PagePool()->CheckInvariants();
+  }
+  assert(hits > 1200 && session.PagePool()->Stats().cold_evictions == 0);
+}
+
+static void CheckRoutedRestart() {
+  namespace fs = std::filesystem;
+  NemoPagedOptions opts;
+  opts.kv_pool_pages = 16;
+  opts.state_dir = (fs::temp_directory_path() / ("nemo-route-" + std::to_string(::getpid()))).string();
+  auto r = RoutedPrompt(192);
+  int cold = -1, warm = -1, disk = -1;
+  {
+    RoutedModel model;
+    NemoSession session(model, 1024, true, 128, true, 1, {}, opts);
+    session.SetNvmeTempOverrideForTest(40);
+    cold = CheckRouteTurn(session, model, r);
+    warm = CheckRouteTurn(session, model, r);
+    session.FlushSpills();
+  }
+  {
+    RoutedModel model;
+    NemoSession session(model, 1024, true, 128, true, 1, {}, opts);
+    auto alpha = r, ablated = r;
+    alpha.phases.think_moe_alpha_norm = true;
+    ablated.ablate = true;
+    for (const auto& other : {RoutedPrompt(192, kTop), RoutedPrompt(192, 16), alpha, ablated}) {
+      assert(session.Open(2, other).front().cached_tokens == 0);
+      session.Close(2);
+    }
+    auto split = r;
+    split.phases.in_thinking = false;
+    split.phases.think_moe_end = 77;
+    assert(session.Open(2, split).front().cached_tokens == 0);
+    assert(session.SpillStore()->PagesReloadedTotal() == 0);
+    session.Close(2);
+    disk = CheckRouteTurn(session, model, r);
+    std::fprintf(stderr, "k=12 cached tokens: cold=%d RAM=%d restart=%d\n", cold, warm, disk);
+    assert(cold == 0 && warm == 192 && disk == 192);
+    assert(session.SpillStore()->PagesReloadedTotal() == 3);
+  }
+  fs::remove_all(opts.state_dir);
+}
+
 void CheckRoutedPages() {
   HotPathPagedMock model;
   NemoPagedOptions opts;
@@ -1937,8 +2285,8 @@ void CheckRoutedPages() {
   const int first=session.PrefillBatch({1}).front().token;
   session.VerifyStep({1});
   session.Close(1);
-  assert(!session.GdpCheckpointCountForTest() && !session.OffGridCheckpointCountForTest());
-  assert(!session.PagePool()->Counts().cold_cached_pages);
+  assert(session.GdpCheckpointCountForTest()==1 && session.OffGridCheckpointCountForTest()==1);
+  assert(session.PagePool()->Counts().cold_cached_pages==1);
   r.ids.push_back(first);
   r.phases={};
   assert(!session.Open(2,r).front().cached_tokens);
@@ -2143,6 +2491,15 @@ static void CheckFullPoolReload() {
 }
 
 int main() {
+  CheckRoutedRestart();
+  for (bool paged : {false, true}) {
+    CheckRouteIsolation(paged);
+    for (bool rebase : {false, true}) CheckRouteTail(paged, rebase);
+  }
+  CheckRoutedPause();
+  CheckRandomRouteTurns();
+  CheckRandomPagedRouteTurns();
+  CheckRoutedFifo();
   CheckFullPoolReload();
   CheckGridAtChunkEnd(0);
   CheckGridAtChunkEnd(200);
