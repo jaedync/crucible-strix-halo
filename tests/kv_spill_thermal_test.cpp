@@ -25,6 +25,7 @@ void Write(const fs::path& path, const std::string& value) {
 
 struct Host {
   fs::path root, sys, proc, state;
+  unsigned synth_major = 900;
 
   Host() {
     std::string pattern = (fs::temp_directory_path() / "kv-thermal-XXXXXX").string();
@@ -35,8 +36,14 @@ struct Host {
     proc = root / "proc";
     state = root / "state";
     fs::create_directories(state);
+    struct stat st{};
+    assert(::stat(root.c_str(), &st) == 0);
+    if (major(st.st_dev) == synth_major) synth_major = 901;
   }
   ~Host() { fs::remove_all(root); }
+
+  // Synthetic major:minor guaranteed not to match the real /tmp st_dev (e.g. NVMe 259:1, dm 253:0, tmpfs 0:XX).
+  std::string Dev(int minor) const { return std::to_string(synth_major) + ":" + std::to_string(minor); }
 
   fs::path Block(const std::string& name, const std::string& number = {}) {
     const auto path = sys / "class/block" / name;
@@ -68,8 +75,8 @@ SpillDecision Spill(double celsius) {
 
 void TestDestination() {
   Host h;
-  h.Block("nvme0n1p2", "259:2");
-  Write(h.proc / "self/mountinfo", "1 0 259:2 / / rw - ext4 /dev/nvme0n1p2 rw");
+  h.Block("nvme0n1p2", h.Dev(2));
+  Write(h.proc / "self/mountinfo", "1 0 " + h.Dev(2) + " / / rw - ext4 /dev/nvme0n1p2 rw");
   h.Sensor("nvme0", 7, 42000);
   h.Sensor("nvme1", 0, 85800);
   NvmeThermalReader reader;
@@ -83,8 +90,8 @@ void TestDestination() {
 
 void TestBackingSensors() {
   Host h;
-  h.Block("nvme0n1p2", "259:2");
-  Write(h.proc / "self/mountinfo", "1 0 259:2 / / rw - ext4 /dev/root rw");
+  h.Block("nvme0n1p2", h.Dev(2));
+  Write(h.proc / "self/mountinfo", "1 0 " + h.Dev(2) + " / / rw - ext4 /dev/root rw");
   auto target = h.Sensor("nvme0", 4, 78000);
   auto other = h.Sensor("nvme10", 5, 40000);
   NvmeThermalReader reader;
@@ -134,8 +141,8 @@ void Slave(const fs::path& parent, const fs::path& child) {
 
 void TestStack() {
   Host h;
-  Write(h.proc / "self/mountinfo", "1 0 253:0 / / rw - xfs /dev/mapper/data rw");
-  auto dm = h.Block("dm-0", "253:0");
+  Write(h.proc / "self/mountinfo", "1 0 " + h.Dev(10) + " / / rw - xfs /dev/mapper/data rw");
+  auto dm = h.Block("dm-0", h.Dev(10));
   auto md = h.Block("md0");
   Slave(dm, md);
   const auto disk = h.Block("nvme0n1");
@@ -181,46 +188,46 @@ void CheckUngated(Host& h) {
 void TestNonNvme() {
   Host h;
   h.Sensor("nvme1", 1, 85800);
-  auto dm = h.Block("dm-0", "253:0");
-  Write(h.proc / "self/mountinfo", "1 0 253:0 / / rw - xfs /dev/mapper/data rw");
+  auto dm = h.Block("dm-0", h.Dev(10));
+  Write(h.proc / "self/mountinfo", "1 0 " + h.Dev(10) + " / / rw - xfs /dev/mapper/data rw");
   for (auto name : {"nbd0", "sda1", "vda", "rbd1", "xvda2"}) {
     Slave(dm, h.Block(name));
     CheckUngated(h);
   }
   for (std::string type : {"nfs", "nfs4", "cifs", "smb3", "tmpfs", "ramfs", "9p", "virtiofs", "ceph",
                            "glusterfs", "lustre", "sshfs", "fuse.sshfs", "fuse.rclone"}) {
-    Write(h.proc / "self/mountinfo", "1 0 0:42 / / rw - " + type + " server:/dir rw");
+    Write(h.proc / "self/mountinfo", "1 0 " + h.Dev(42) + " / / rw - " + type + " server:/dir rw");
     CheckUngated(h);
   }
 }
 
 void TestMounts() {
   Host h;
-  h.Block("nvme0n1", "259:0");
-  h.Block("nvme1n1", "259:1");
+  h.Block("nvme0n1", h.Dev(0));
+  h.Block("nvme1n1", h.Dev(1));
   h.Sensor("nvme0", 8, 42000);
   h.Sensor("nvme1", 2, 85800);
   auto escaped = h.root / "mnt2" / "dir \t\n\\";
   fs::create_directories(escaped);
   fs::create_directory_symlink(escaped, h.root / "alias");
   Write(h.proc / "self/mountinfo",
-        "3 1 259:0 /bind " + h.root.string() + "/mnt2/dir\\040\\011\\012\\134 rw shared:2 - ext4 /dev/root rw\n"
-        "2 1 259:0 / " + h.root.string() + "/mnt rw - ext4 /dev/root rw\n"
-        "1 0 259:1 / / rw - xfs /dev/root rw");
+        "3 1 " + h.Dev(0) + " /bind " + h.root.string() + "/mnt2/dir\\040\\011\\012\\134 rw shared:2 - ext4 /dev/root rw\n"
+        "2 1 " + h.Dev(0) + " / " + h.root.string() + "/mnt rw - ext4 /dev/root rw\n"
+        "1 0 " + h.Dev(1) + " / / rw - xfs /dev/root rw");
   NvmeThermalReader reader;
   reader.Configure(h.root / "alias/not/created", h.sys, h.proc);
   assert(reader.RefreshNow() == 42);
   reader.Configure(h.root / "mnt2", h.sys, h.proc);
   assert(reader.RefreshNow() == 85.8);
-  Write(h.proc / "self/mountinfo", "1 0 0:35 / / rw - overlay overlay rw,lowerdir=/,upperdir=" +
-        h.state.string() + ",workdir=/work\n2 1 259:0 / " + h.state.string() + " rw - ext4 /dev/root rw");
+  Write(h.proc / "self/mountinfo", "1 0 " + h.Dev(35) + " / / rw - overlay overlay rw,lowerdir=/,upperdir=" +
+        h.state.string() + ",workdir=/work\n2 1 " + h.Dev(0) + " / " + h.state.string() + " rw - ext4 /dev/root rw");
   reader.Configure(h.root, h.sys, h.proc);
   assert(reader.RefreshNow() == 42);
 
   // Mounting a device over a parent can hide a longer child mount in mountinfo.
-  Write(h.proc / "self/mountinfo", "1 0 259:1 / / rw - xfs /dev/root rw\n2 1 0:42 / " +
+  Write(h.proc / "self/mountinfo", "1 0 " + h.Dev(1) + " / / rw - xfs /dev/root rw\n2 1 " + h.Dev(42) + " / " +
         h.state.string() + " rw - tmpfs tmpfs rw");
-  const auto visible = crucible::spill_storage::FindMount(h.proc / "self/mountinfo", h.state.string(), "259:1");
+  const auto visible = crucible::spill_storage::FindMount(h.proc / "self/mountinfo", h.state.string(), h.Dev(1));
   assert(visible.type == "xfs");
 }
 
@@ -229,20 +236,20 @@ void TestMultipathAndMountFallback() {
   h.Sensor("nvme0", 0, 42000);
   h.Sensor("nvme1", 1, 88000);
   h.Sensor("nvme2", 2, 76000);
-  h.Block("nvme0c2n1", "259:7");
-  Write(h.proc / "self/mountinfo", "1 0 259:7 / / rw - ext4 /dev/root rw");
+  h.Block("nvme0c2n1", h.Dev(7));
+  Write(h.proc / "self/mountinfo", "1 0 " + h.Dev(7) + " / / rw - ext4 /dev/root rw");
   NvmeThermalReader reader;
   reader.Configure(h.state, h.sys, h.proc);
   assert(reader.RefreshNow() == 76);
-  const auto head = h.Block("nvme0n1", "259:8");
+  const auto head = h.Block("nvme0n1", h.Dev(8));
   const auto subsystem = h.sys / "class/nvme-subsystem/nvme-subsys0";
   fs::create_directories(subsystem);
   fs::create_directory_symlink(subsystem, head / "device");
   for (auto name : {"nvme0", "nvme2"}) fs::create_directory_symlink(h.sys / "class/nvme" / name, subsystem / name);
-  Write(h.proc / "self/mountinfo", "1 0 259:8 / / rw - ext4 /dev/root rw");
+  Write(h.proc / "self/mountinfo", "1 0 " + h.Dev(8) + " / / rw - ext4 /dev/root rw");
   reader.Configure(h.state, h.sys, h.proc);
   assert(reader.RefreshNow() == 76);
-  Write(h.proc / "self/mountinfo", "1 0 0:77 / / rw - fuse.gocryptfs data rw");
+  Write(h.proc / "self/mountinfo", "1 0 " + h.Dev(77) + " / / rw - fuse.gocryptfs data rw");
   reader.Configure(h.state, h.sys, h.proc);
   assert(reader.RefreshNow() == 88);
 }
@@ -250,8 +257,8 @@ void TestMultipathAndMountFallback() {
 void TestNestedMount() {
   Host h;
   h.Sensor("nvme0", 0, 78000);
-  h.Block("nvme0n1", "259:0");
-  Write(h.proc / "self/mountinfo", "1 0 0:42 / / rw - tmpfs tmpfs rw\n2 1 259:0 / " +
+  h.Block("nvme0n1", h.Dev(0));
+  Write(h.proc / "self/mountinfo", "1 0 " + h.Dev(42) + " / / rw - tmpfs tmpfs rw\n2 1 " + h.Dev(0) + " / " +
          h.state.string() + "/kv_pages_v1 rw - ext4 /dev/root rw");
   crucible::nemochonk::SpillStoreConfig config;
   config.state_dir = h.state.string();
@@ -263,7 +270,7 @@ void TestNestedMount() {
 
 void TestBtrfs() {
   Host h;
-  Write(h.proc / "self/mountinfo", "1 0 0:27 /@ / rw - btrfs /dev/nvme0n1p2 rw,subvol=/@");
+  Write(h.proc / "self/mountinfo", "1 0 " + h.Dev(27) + " /@ / rw - btrfs /dev/nvme0n1p2 rw,subvol=/@");
   h.Sensor("nvme0", 7, 42000);
   h.Sensor("nvme1", 1, 90000);
   h.Sensor("nvme2", 2, 76000);
@@ -286,7 +293,7 @@ void TestBtrfs() {
 
 void TestZfs() {
   Host h;
-  Write(h.proc / "self/mountinfo", "1 0 0:61 / / rw - zfs tank/states rw");
+  Write(h.proc / "self/mountinfo", "1 0 " + h.Dev(61) + " / / rw - zfs tank/states rw");
   h.Block("nvme0n1p1");
   auto dm = h.Block("dm-0");
   Slave(dm, h.Block("nvme2n1"));
@@ -310,7 +317,7 @@ void TestZfs() {
 
 void TestSensorChanges() {
   Host h;
-  Write(h.proc / "self/mountinfo", "1 0 259:0 / / rw - ext4 /dev/nvme0n1 rw");
+  Write(h.proc / "self/mountinfo", "1 0 " + h.Dev(0) + " / / rw - ext4 /dev/nvme0n1 rw");
   auto target = h.Sensor("nvme0", 7, 42000);
   auto other = h.Sensor("nvme1", 1, 90000);
   NvmeThermalReader reader;
@@ -327,8 +334,8 @@ void TestSensorChanges() {
 
 void TestSingleSensorBackingDrive() {
   Host h;
-  h.Block("nvme0n1p1", "259:1");
-  Write(h.proc / "self/mountinfo", "1 0 259:1 / / rw - ext4 /dev/nvme0n1p1 rw");
+  h.Block("nvme0n1p1", h.Dev(1));
+  Write(h.proc / "self/mountinfo", "1 0 " + h.Dev(1) + " / / rw - ext4 /dev/nvme0n1p1 rw");
   const auto hw = h.sys / "class/hwmon/hwmon3";
   const auto dev = h.sys / "class/nvme/nvme0";
   fs::create_directories(dev);
@@ -351,7 +358,7 @@ void TestFallback() {
   NvmeThermalReader reader;
   reader.SetHwmonRootForTest(h.sys / "class/hwmon");
   assert(reader.RefreshNow() == 85.8);
-  Write(h.proc / "self/mountinfo", "1 0 253:9 / / rw - ext4 /dev/mapper/hidden rw");
+  Write(h.proc / "self/mountinfo", "1 0 " + h.Dev(19) + " / / rw - ext4 /dev/mapper/hidden rw");
   reader.Configure(h.state, h.sys, h.proc);
   assert(reader.RefreshNow() == 85.8);
   fs::remove(h.proc / "self/mountinfo");
